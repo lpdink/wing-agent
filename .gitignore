@@ -17,8 +17,14 @@ target/
 # 构建输入（CI 写入的 commit，见 crates/wing/build.rs）
 crates/wing/build_commit
 
+# Node / TypeScript 产物
+# 本仓库不再维护前端扩展（VSCode 扩展已移除），但本地可能残留 node_modules：
+# 它们不该因为「没有别人引用」就被 git status 或 git add -A 扫进来。
+node_modules/
+
 # IDE
 .idea/
+.vscode/
 *.swp
 *.swo
 

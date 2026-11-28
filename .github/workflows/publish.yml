@@ -91,7 +91,9 @@ jobs:
   build-cli-macos:
     name: wing-cli macOS arm64
     needs: [resolve-version]
-    runs-on: macos-14
+    # arm64 托管 runner：macOS 14 已退役（当前 arm64 镜像是 macos-15 / macos-26 / macos-latest）。
+    # 钉 26 而不是 latest：runner 换代不该顺带换掉发布构建的工具链。
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
