@@ -183,8 +183,8 @@ PTY 要点
 | `WING_TEST_BIN="$PWD/target/debug/wing" .venv/bin/pytest libs/wing-probe/scenarios/test_terminal_gateway.py` | 2 通过。真网关验证 Origin、`nohup` 作业跨停机存活，以及慢启动时终端内的 `wing restart --json`。 |
 | `.venv/bin/ruff check`、`.venv/bin/ruff format --check`、`.venv/bin/ty check`（终端代码、测试及网关接线范围）和 `.venv/bin/vulture libs/ .vulture_whitelist.py` | 通过。 |
 | `npm run check` | SDK、渲染器和桌面壳类型检查通过。 |
-| `npm test` | SDK 247 通过，渲染器 165 通过，含 import 边界检查。 |
-| `npm run test:browser` | 27 通过，含生产 Web 构建与终端夹具。覆盖创建请求的会话和工作区、⌘J/Ctrl+J、Esc/⌘K 焦点、拖高和窗口宽度、隐藏时不发尺寸、刷新复用与回放、主题、退出禁用输入及新建。 |
+| `npm test` | SDK 247 通过，渲染器 169 通过，含 import 边界检查。 |
+| `npm run test:browser` | 29 通过，含生产 Web 构建与终端夹具。覆盖创建请求的会话和工作区、⌘J/Ctrl+J、Esc/⌘K 焦点、拖高和窗口宽度、隐藏时不发尺寸、刷新复用与回放、主题、退出禁用输入及新建。 |
 | `npm run build -w @wing/desktop` | Electron 主进程编译通过。 |
 | `caddy adapt --config apps/web/Caddyfile.example --adapter caddyfile` | 成功生成含 `/ws/term` 的代理路由。Caddy 提示示例中已有的 `basicauth` 指令已弃用。 |
 | `git diff --check` | 两仓均通过。 |
