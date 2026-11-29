@@ -1690,6 +1690,8 @@ pub async fn run_app(
                     app.turn.working,
                     app.chat.header_in_view(),
                 )
+                // A missed transition stays due, but wakes at most once per drawable frame.
+                .map(|due| due.max(app.last_draw + MIN_FRAME_INTERVAL))
             })) => {
                 app.chat_dirty = true;
             }

@@ -1382,6 +1382,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn backplate_centres_the_wordmark_and_adds_the_gull_at_sixty_three_columns() {
+        let palette = ThemePalette::default();
+        for (width, cursor_x, gull) in [(62, 43, false), (63, 60, true)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, BACKPLATE_ROWS)).unwrap();
+            terminal
+                .draw(|frame| draw_backplate(frame, frame.area(), &palette))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(
+                buffer
+                    .content
+                    .iter()
+                    .any(|cell| cell.fg == Color::Rgb(247, 249, 252)),
+                gull
+            );
+            for x in cursor_x..cursor_x + 3 {
+                let cell = &buffer[(x, 7)];
+                assert_eq!(cell.symbol(), "▀");
+                assert_eq!(cell.fg, Color::Rgb(199, 255, 174));
+            }
+        }
+    }
+
     // ── ③ 保存后 valid → Ready ─────────────────────────────────
 
     #[tokio::test]

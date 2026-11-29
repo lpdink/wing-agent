@@ -331,7 +331,7 @@ impl Welcome {
         {
             // Draw can finish just before a transition that has already passed by the next select.
             if self.built_wordmark != Some(frame) {
-                due = due.min(ms);
+                return Some(self.epoch + Duration::from_millis(wordmark::Frame::last_change(ms)));
             } else if let Some(change) = wordmark::Frame::next_change(ms) {
                 due = due.min(change);
             }
@@ -757,10 +757,11 @@ fn with_commands(text: &str, base: Style, cmds: Style) -> Vec<Span<'static>> {
     out
 }
 
-/// 最窄档：静态的 `❯ wing_` + 版本，空间不足时缩成品牌名。
+/// 最窄档优先给版本留空间，再尝试加上提示符和光标。
 fn wordmark_line(palette: &ThemePalette, width: usize) -> Line<'static> {
+    let version = version_label();
     let mut line = wordmark::plain_line(palette.appearance);
-    if line.width() > width {
+    if line.width() + 2 + version.width() > width {
         line = Line::from(Span::styled(
             elide("wing", width),
             Style::default()
@@ -769,7 +770,6 @@ fn wordmark_line(palette: &ThemePalette, width: usize) -> Line<'static> {
         ));
     }
     let used = line.width();
-    let version = version_label();
     if used + 2 <= width {
         let tail = if used + 2 + version.width() <= width {
             format!("  {version}")
@@ -1180,10 +1180,27 @@ mod tests {
         let start = w.epoch;
         let view = Viewport::width_only(39);
         let lines = w.build(&palette(), view, start, false, true, None);
-        assert!(text_of(&lines).contains("❯ wing_"));
+        assert!(text_of(&lines).contains("wing"));
         assert!(
             w.next_frame(start, false, true)
                 .is_some_and(|due| w.ms(due) > wordmark::INTRO_MS)
+        );
+    }
+
+    #[test]
+    fn single_line_prefers_a_full_version_over_prompt_and_cursor() {
+        let version = version_label();
+        let narrow = "wing  ".width() + version.width();
+        let roomy = "❯ wing_  ".width() + version.width();
+        for width in narrow..roomy {
+            assert_eq!(
+                wordmark_line(&palette(), width).to_string(),
+                format!("wing  {version}")
+            );
+        }
+        assert_eq!(
+            wordmark_line(&palette(), roomy).to_string(),
+            format!("❯ wing_  {version}")
         );
     }
 
@@ -1833,10 +1850,12 @@ mod tests {
             true,
             None,
         );
-        assert_eq!(
-            w.next_frame(end, false, true),
-            Some(end + Duration::from_millis(1))
-        );
+        for delay in [0, 1, 12, 60] {
+            assert_eq!(
+                w.next_frame(end + Duration::from_millis(delay), false, true),
+                Some(end)
+            );
+        }
         assert!(w.needs_rebuild(view, end, false, true, None));
         w.build(&palette(), view, end, false, true, None);
         assert!(!w.needs_rebuild(view, end, false, true, None));

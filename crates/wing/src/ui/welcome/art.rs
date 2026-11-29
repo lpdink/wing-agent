@@ -377,4 +377,21 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn wordmark_grids_match_their_pixel_dimensions_and_alphabet() {
+        let sizes: [(&[&str], usize, &str); 2] = [
+            (&WORDMARK_WIDE, 66, "wide"),
+            (&WORDMARK_COMPACT, 51, "compact"),
+        ];
+        for (grid, cols, size) in sizes {
+            for (row, pixels) in grid.iter().enumerate() {
+                assert_eq!(pixels.len(), cols, "{size} wordmark row {row}");
+                assert!(
+                    pixels.bytes().all(|byte| b".Pwing".contains(&byte)),
+                    "{size} wordmark row {row}: {pixels}"
+                );
+            }
+        }
+    }
 }

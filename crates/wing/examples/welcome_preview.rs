@@ -47,6 +47,13 @@ mod preview_lines;
 
 use preview_lines::{Preview, render_line};
 
+fn sample_ms(phase: Option<f32>, ms: Option<u64>) -> u64 {
+    match phase {
+        Some(p) => ((p.clamp(0.0, 1.0) * INTRO_MS as f32) as u64).max(ms.unwrap_or(0)),
+        None => ms.unwrap_or(INTRO_MS),
+    }
+}
+
 /// 画一块：宽度 `width`，字标开场进度 `phase`（`None` = 已定格）。
 ///
 /// `working` = agent 在干活（海鸥切飞行扇翅）；`ms` = 开屏后多久（落在哪个
@@ -67,17 +74,18 @@ fn draw(
     let palette = ThemePalette::default();
     let started = Instant::now();
     let mut welcome = Welcome::new(2, started);
-    let at = match phase {
-        Some(p) => (p.clamp(0.0, 1.0) * INTRO_MS as f32) as u64,
-        None => ms.unwrap_or(INTRO_MS),
-    };
+    let at = sample_ms(phase, ms);
     let now = started + Duration::from_millis(at);
     let view = Viewport { width, empty };
     let lines = welcome.build(&palette, view, now, working, true, facts);
 
-    let label = match phase {
-        Some(p) => format!("width={width} intro={:.0}%", p.clamp(0.0, 1.0) * 100.0),
-        None => format!("width={width} @{at}ms"),
+    let label = if at < INTRO_MS {
+        format!(
+            "width={width} intro={:.0}%",
+            at as f32 * 100.0 / INTRO_MS as f32
+        )
+    } else {
+        format!("width={width} @{at}ms")
     };
     let label = if working {
         format!("{label} working")
@@ -189,4 +197,13 @@ fn main() {
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(out.as_bytes());
     let _ = stdout.flush();
+}
+
+#[cfg(test)]
+#[test]
+fn phase_and_ms_sample_the_later_time() {
+    assert_eq!(sample_ms(None, None), INTRO_MS);
+    assert_eq!(sample_ms(None, Some(250)), 250);
+    assert_eq!(sample_ms(Some(0.5), Some(250)), INTRO_MS / 2);
+    assert_eq!(sample_ms(Some(0.5), Some(5_000)), 5_000);
 }

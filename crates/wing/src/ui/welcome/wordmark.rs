@@ -34,8 +34,19 @@ impl Frame {
         }
     }
 
+    fn changes() -> impl Iterator<Item = u64> {
+        TYPE_AT.into_iter().chain(BLINK_AT)
+    }
+
     pub(super) fn next_change(ms: u64) -> Option<u64> {
-        TYPE_AT.into_iter().chain(BLINK_AT).find(|&at| at > ms)
+        Self::changes().find(|&at| at > ms)
+    }
+
+    pub(super) fn last_change(ms: u64) -> u64 {
+        Self::changes()
+            .take_while(|&at| at <= ms)
+            .last()
+            .unwrap_or(0)
     }
 }
 
@@ -226,6 +237,42 @@ mod tests {
                         assert!(colors.clone().zip(colors.skip(1)).all(|(a, b)| a == b));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn every_typed_letter_renders_all_its_pixels() {
+        let ink = Ink::Text.style(Appearance::Dark);
+        for size in [Size::Compact, Size::Wide] {
+            let mut previous = 0;
+            for (letters, ms) in [0].into_iter().chain(TYPE_AT).enumerate() {
+                let expected = size
+                    .grid()
+                    .iter()
+                    .flat_map(|row| row.bytes())
+                    .filter(|byte| b"wing"[..letters].contains(byte))
+                    .count();
+                let actual: u32 = size
+                    .lines(Frame::at(ms), Appearance::Dark)
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .filter(|span| span.style == ink)
+                    .flat_map(|span| span.content.chars())
+                    .map(|glyph| {
+                        QUADRANTS
+                            .iter()
+                            .position(|&symbol| symbol == glyph)
+                            .unwrap()
+                            .count_ones()
+                    })
+                    .sum();
+                assert_eq!(
+                    actual as usize, expected,
+                    "{size:?} after {letters} letters"
+                );
+                assert!(letters == 0 || actual > previous);
+                previous = actual;
             }
         }
     }
