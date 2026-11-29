@@ -24,7 +24,7 @@ from wing.media import (
     plan_request_media,
     sniff_image_mime,
 )
-from wing.schema import MediaRef, Message
+from wing.schema import MediaRef, Message, TextBlock
 
 
 ########## 构造测试用图片头部（纯字节，不解码）
@@ -336,7 +336,7 @@ class TestPlanRequestMedia:
         msgs = [
             Message(role="user", content="q"),
             _msg(_ref(), _ref()),
-            Message(role="assistant", content="a"),
+            Message(role="assistant", content_blocks=[TextBlock(text="a")]),
             _msg(_ref()),
         ]
         plans = plan_request_media(msgs, policy=MediaPolicy(), vision=True)

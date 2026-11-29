@@ -9,8 +9,7 @@
 - 请求值恰是某声明的**调用名**时给出 ``note: … is the call name of model id …``
   提示（列出该名字对应的 id 与 provider）——**只提示，不自动生效**；
 - 失败**零副作用**：会话三元组不变、不落任何新记录、不发状态变更事件；
-- legacy 字段（``model`` / ``provider``）被静默忽略：纯 legacy body 等价于
-  "没有任何更新字段"，与合法字段并存时不干扰（不报错、不生效）。
+- 空更新体（没有任何更新字段）→ 400，不猜默认值。
 """
 
 from __future__ import annotations
@@ -91,28 +90,16 @@ async def test_unknown_model_id_is_self_explanatory_and_side_effect_free(
 @pytest.mark.probe_env(models=[FLASH_SPEC, PRO_SPEC])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_legacy_update_fields_are_silently_ignored(probe: Probe) -> None:
-    """legacy ``{model, provider}`` 静默忽略：纯 legacy = 无更新字段；不干扰合法字段。"""
-    http = probe.driver_required.http
+async def test_empty_update_body_is_rejected(probe: Probe) -> None:
+    """没有任何更新字段 → 400（不猜默认值，也不把请求当成功）。"""
     session = await probe.session(model=FLASH_ID)
 
-    # 纯 legacy body：字段被忽略后没有任何更新字段 → 400（不是"未知模型"）。
-    with pytest.raises(DriverHttpError) as legacy:
-        await _update(probe, session.session_id, model="ghost", provider="ghost")
-    assert legacy.value.status == 400, legacy.value.call.render()
+    with pytest.raises(DriverHttpError) as empty:
+        await _update(probe, session.session_id)
+    assert empty.value.status == 400, empty.value.call.render()
     assert (
-        legacy.value.call.response["detail"] == "at least one update field is required"
-    ), legacy.value.call.response
-
-    # 与合法字段并存：合法字段生效，legacy 字段既不报错也不生效。
-    payload = await _update(
-        probe, session.session_id, model_id=PRO_ID, model="ghost", provider="ghost"
-    )
-    assert payload.get("ok") is True, payload
-    info = await http.get_session_info(session.session_id)
-    assert info["model_id"] == PRO_ID, info
-    assert info["model"] == PRO_NAME, info
-    assert info["provider_name"] == "probe", info
+        empty.value.call.response["detail"] == "at least one update field is required"
+    ), empty.value.call.response
 
 
 @pytest.mark.probe_env(models=WIDE_MODELS)

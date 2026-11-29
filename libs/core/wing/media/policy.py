@@ -45,7 +45,7 @@ NO_VISION_USER_PLACEHOLDER = (
     "(image omitted: this model does not accept image input; "
     "the image is saved at {path})"
 )
-"""user 贴图的 no_vision 占位（D6）：告知图片存在与**保存路径**——模型可自行换路
+"""user 贴图的 no_vision 占位：告知图片存在与**保存路径**——模型可自行换路
 （换视觉模型 / 让用户换带视觉的模型 / 对文件做 OCR），比"不可见"有出路。
 
 ``{path}`` 取 ``MediaAccess.path``（纯查询、不读字节）；memory 后端与存储不可用
@@ -81,7 +81,7 @@ def drop_placeholder(reason: DropReason, *, role: str, path: str | None = None) 
 
     - tool / system：``PLACEHOLDER_BY_REASON`` 的冻结文案（tool 读图链路逐字节
       不变）；
-    - user（贴图，D6）：no_vision 附保存路径（``path`` 缺失 → 存在性降级文案）；
+    - user（贴图）：no_vision 附保存路径（``path`` 缺失 → 存在性降级文案）；
       budget 改述为"仍在会话中"（见 ``BUDGET_USER_PLACEHOLDER``）；too_large 与
       tool 同文（"图过大"对两者语义相同）。
 
@@ -143,7 +143,7 @@ class MediaAccess:
     SessionStore——同一实例共享同一存储池。
 
     ``path`` 是**只读查询**（不读字节、不物化）：占位文案要告知"图存在且在哪"
-    时用它（D6）；None = 该后端没有本地文件（memory）或不支持该查询 → 文案降级。
+    时用它；None = 该后端没有本地文件（memory）或不支持该查询 → 文案降级。
     """
 
     read: Callable[[str], bytes | None]
@@ -175,7 +175,7 @@ def plan_request_media(
     文本 part，anthropic 的 system 段只取文本）——忽略是两协议的共同语义，
     "占位"文案的语义（被丢弃 / 不可用）与之无关。
 
-    算法（严格按任务书，按序）：
+    算法（按序）：
 
     0. ``vision=False`` → 全部 ``no_vision``（模型不读图，工具早已拒绝，
        此处是"会话中切到文本模型"的兜底投影）。

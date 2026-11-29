@@ -527,7 +527,7 @@ class TestFilesystemAliases:
 
 
 class TestIgnoredOverrideWarnings:
-    """被忽略的覆盖字段必须出声（N1/S3；``caplog`` 抓不到 wing logger）。"""
+    """被忽略的覆盖字段必须出声（``caplog`` 抓不到 wing logger）。"""
 
     @pytest.mark.asyncio
     async def test_resume_override_warns_about_ignored_fields(
@@ -550,52 +550,6 @@ class TestIgnoredOverrideWarnings:
             assert field in text, wing_warnings
         # 生效的字段不进 warning。
         assert "resume override ignores model_id" not in text
-
-    @pytest.mark.asyncio
-    async def test_legacy_fields_are_silently_ignored_on_resume(
-        self, sm: SessionManager, wing_warnings: list[str]
-    ):
-        """旧字段 `model` / `provider` 被 pydantic 静默丢弃：不生效、不出声。"""
-        session = materialize(sm.create_session())
-        before = session.agent.model
-        override = AgentOverride.model_validate(
-            {"model": "gpt-4o-mini", "provider": "alt"}
-        )
-        assert override.model_id is None
-
-        sm.resume_session(session.session_id, agent_override=override)
-
-        assert session.agent.model == before
-        assert not [line for line in wing_warnings if "override" in line], wing_warnings
-
-    @pytest.mark.asyncio
-    async def test_legacy_fields_are_silently_ignored_on_adopt(
-        self, sm: SessionManager, wing_warnings: list[str]
-    ):
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
-        adopted = sm.create_session(
-            session_id=CUSTOM_ID,
-            agent_override=AgentOverride.model_validate(
-                {"model": "gpt-4o-mini", "provider": "alt"}
-            ),
-        )
-        materialize(adopted)
-        assert adopted is created
-        assert adopted.agent.model == created.agent.model
-        assert not [line for line in wing_warnings if "override" in line], wing_warnings
-
-    @pytest.mark.asyncio
-    async def test_legacy_fields_are_silently_ignored_on_create(
-        self, sm: SessionManager, wing_warnings: list[str]
-    ):
-        session = sm.create_session(
-            agent_override=AgentOverride.model_validate(
-                {"model": "gpt-4o-mini", "provider": "alt"}
-            )
-        )
-        materialize(session)
-        assert session.agent.model == "gpt-4"  # 模板默认，未被旧字段影响
-        assert not [line for line in wing_warnings if "override" in line], wing_warnings
 
     @pytest.mark.asyncio
     async def test_model_id_override_is_silent(

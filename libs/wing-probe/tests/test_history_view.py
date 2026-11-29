@@ -53,15 +53,15 @@ def message(
     tool_calls: list[dict[str, Any]] | None = None,
     tool_call_id: str | None = None,
     raw_arguments: Any = None,
+    # raw_arguments：手工构造**损坏记录**（tool_calls 里带半截 JSON 文本），
+    # 只服务不变量自身的单元测试。
     unzip: str | None = None,
     boundary: str | None = None,
-    legacy: bool = False,
 ) -> dict[str, Any]:
     """一条 Message 记录。
 
-    默认产出**落盘规范形**：assistant 只带 ``content_blocks``（派生扁平字段
-    不落盘，见 ``store/records.py`` 的 ``canonical_record``）。``legacy=True`` 还原本变更
-    之前的旧形态（同时带扁平字段），用于存量兼容断言。
+    产出**落盘规范形**：assistant 只带 ``content_blocks``（派生扁平字段不落盘，
+    见 ``store/records.py`` 的 ``canonical_record``）。
     """
     record: dict[str, Any] = {
         "role": role,
@@ -92,14 +92,8 @@ def message(
             )
         if blocks:
             record["content_blocks"] = blocks
-        if legacy:
-            if content:
-                record["content"] = content
-            if reasoning:
-                record["reasoning_content"] = reasoning
-            if tool_calls:
-                record["tool_calls"] = tool_calls
         if raw_arguments is not None:
+            # 手工构造**损坏记录**（tool_calls 带半截 JSON 文本）：只服务不变量自测。
             record["tool_calls"] = raw_arguments
             record.pop("content_blocks", None)
     else:
@@ -450,7 +444,7 @@ def test_tool_pairing_detects_truncated_arguments(tmp_path: Path) -> None:
                 {
                     "id": "call_1",
                     "name": "Bash",
-                    # 半截参数：流式中断时被切断的 JSON 文本（旧形态落盘）
+                    # 损坏记录：半截参数（流式中断被切断的 JSON 文本）
                     "arguments": '{"command": "ls',
                 }
             ],
@@ -468,19 +462,21 @@ def test_tool_pairing_detects_truncated_arguments(tmp_path: Path) -> None:
 def test_tool_pairing_detects_arguments_error(tmp_path: Path) -> None:
     records = [
         message("user", uuid="u1", content="跑"),
-        message(
-            "assistant",
-            uuid="a1",
-            parent="u1",
-            raw_arguments=[
+        {
+            "role": "assistant",
+            "uuid": "a1",
+            "parent_uuid": "u1",
+            "ts": TS,
+            "content_blocks": [
                 {
+                    "type": "tool_use",
                     "id": "call_1",
                     "name": "Bash",
-                    "arguments": {},
-                    "arguments_error": 'Expecting \',\' delimiter: {"command": "ls',
+                    "input": {},
+                    "input_error": 'Expecting \',\' delimiter: {"command": "ls',
                 }
             ],
-        ),
+        },
         message(
             "tool", uuid="t1", parent="a1", content="bad json", tool_call_id="call_1"
         ),
@@ -602,32 +598,20 @@ def test_derive_flat_fields_mirrors_message_accessors() -> None:
     assert derive_flat_fields(redacted)["reasoning_content"] is None
 
 
-def test_facts_views_fill_derived_fields_for_both_shapes(tmp_path: Path) -> None:
-    """存量旧形态与规范形在事实视图上等价（records 保持原始形态）。"""
+def test_facts_views_fill_derived_fields_from_blocks(tmp_path: Path) -> None:
+    """事实视图按 blocks 现算派生字段（records 保持原始形态）。"""
     canonical = message(
         "assistant", uuid="a1", parent="u1", content="hello", reasoning="think"
     )
-    legacy = message(
-        "assistant",
-        uuid="a2",
-        parent="u1",
-        content="hello",
-        reasoning="think",
-        legacy=True,
-    )
-    assert "content" in legacy and "content" not in canonical
     user = message("user", uuid="u1", content="hi")
     view = view_of(tmp_path, [user, canonical])
-    legacy_view = view_of(tmp_path / "legacy", [user, legacy])
 
     assert view.messages()[1]["content"] == "hello"
-    canonical_record = view.find("a1")
-    legacy_record = legacy_view.find("a2")
-    assert canonical_record is not None and legacy_record is not None
-    assert node_semantics(canonical_record) == node_semantics(legacy_record)
+    record = view.find("a1")
+    assert record is not None
+    assert node_semantics(record)["reasoning_content"] == "think"
     # 原始记录仍是落盘形态（形状断言只看这个）
     assert "content" not in view.records[1]
-    assert "content" in legacy_view.records[1]
 
 
 def test_record_shape_passes_on_canonical_records(tmp_path: Path) -> None:
@@ -637,10 +621,9 @@ def test_record_shape_passes_on_canonical_records(tmp_path: Path) -> None:
 
 
 def test_record_shape_detects_stored_derived_fields(tmp_path: Path) -> None:
-    records = [
-        message("user", uuid="u1", content="hi"),
-        message("assistant", uuid="a1", parent="u1", content="ok", legacy=True),
-    ]
+    offending = message("assistant", uuid="a1", parent="u1", content="ok")
+    offending["content"] = "ok"  # 派生字段不该落盘
+    records = [message("user", uuid="u1", content="hi"), offending]
     view = view_of(tmp_path, records)
     with pytest.raises(HistoryAssertionError) as excinfo:
         view.assert_record_shape()
@@ -663,14 +646,21 @@ def test_record_shape_detects_null_valued_keys(tmp_path: Path) -> None:
     assert "null-valued key(s) ['stop_reason']" in str(excinfo.value)
 
 
-def test_record_shape_tolerates_legacy_flat_only_records(tmp_path: Path) -> None:
-    """无 content_blocks 的存量记录里扁平字段是唯一存储——不算违规。"""
+def test_record_shape_flags_flat_fields_on_assistant_records(tmp_path: Path) -> None:
+    """assistant 记录带派生扁平字段即违规（块数组是唯一存储）。"""
     records = [
         message("user", uuid="u1", content="hi"),
-        {"role": "assistant", "uuid": "a1", "parent_uuid": "u1", "content": "ok"},
+        {
+            "role": "assistant",
+            "uuid": "a1",
+            "parent_uuid": "u1",
+            "content": "ok",
+            "content_blocks": [{"type": "text", "text": "ok"}],
+        },
     ]
     view = view_of(tmp_path, records)
-    view.assert_record_shape()
+    with pytest.raises(HistoryAssertionError, match="derived field"):
+        view.assert_record_shape()
 
 
 # ── aux kv 通道 ─────────────────────────────────────────────────

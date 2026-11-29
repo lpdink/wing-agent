@@ -132,6 +132,7 @@ def _sync_session_wire_sample() -> bytes:
     可用同一路径再生成样本。
     """
     event = SyncSessionEvent(
+        pending_user_messages=[],
         session_id="wire-fixture",
         status="idle",
         created_at=datetime(2026, 9, 13, tzinfo=UTC),

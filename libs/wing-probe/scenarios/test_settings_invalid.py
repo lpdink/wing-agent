@@ -2,7 +2,7 @@
 
 保存事务的核心承诺是**全有或全无**：④ 校验失败时既不能写盘、也不能
 备份、更不能动在跑的会话。协议层的取舍是"校验失败走 HTTP 200 + ``ok=false``"
-（D16）——请求本身合法，是用户填的内容不合法，所以这里连状态码都要钉住：
+——请求本身合法，是用户填的内容不合法，所以这里连状态码都要钉住：
 一旦有人把它改成 4xx，前端保存路径就会开始报"网络/协议错误"。
 
 覆盖的断言点：
@@ -56,7 +56,7 @@ async def test_invalid_values_are_rejected_without_touching_the_file(
         body={"base": current["fingerprint"], "document": document},
     )
 
-    # D16：校验失败是业务结果，HTTP 200（不是 4xx）。
+    # 校验失败是业务结果，HTTP 200（不是 4xx）。
     call = probe.last_http_call(path="/api/settings/set")
     assert call is not None and call.status == 200, call.render() if call else "no call"
 

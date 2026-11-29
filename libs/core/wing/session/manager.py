@@ -56,12 +56,7 @@ from wing.store import (
     validate_file_name,
 )
 
-from .fork import (
-    _copy_session_media,
-    _fork_slice,
-    _materialize_loaded_media,
-    _remap_record_uuids,
-)
+from .fork import _copy_session_media, _fork_slice, _remap_record_uuids
 from .model_binding import resolve_model_binding
 from .override import AgentOverride, validate_override_utf8
 from .session import Session, tool_refs, validate_media_refs, validate_tool_refs
@@ -585,9 +580,6 @@ class SessionManager:
         messages: TrackedList[ChainNode] = TrackedList.load(
             store.open_log(resolved), Message
         )
-        # 会话自包含：把活跃链引用的媒体对象幂等物化进会话目录（老池兼容面；
-        # 见 _materialize_loaded_media）。失败 WARN 不阻断加载。
-        _materialize_loaded_media(store, resolved, messages)
         # workspace 从 metadata 恢复，使 CM 构造时即以正确工作目录加载相对路径的
         # rules/skills。漏传会让 CM 以 workspace=None 构建、patterns 退化到进程
         # cwd 展开，把错误文件加载进系统提示词（Session.__init__ 的事后回填救不
@@ -879,7 +871,7 @@ class SessionManager:
 
         与 ``upload_media`` 同款解析：被逐出的会话不该因一次读图被换入内存。字节
         缺失（合法 id 但对象不在）返回 None——两个 404（会话 / 对象）由路由分开报。
-        老池回退与物化是 ``store.read_media`` 的既有语义，原样透传。
+        字节只来自该会话的媒体目录（``store.read_media`` 的唯一来源）。
 
         Raises:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）

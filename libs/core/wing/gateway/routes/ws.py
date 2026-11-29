@@ -12,7 +12,7 @@
   - 角色只决定"还能做什么"：tool_runtime 是纯工具执行远端——不得投递用户
     消息、不接收事件；admin 不受限（既可注册工具又可订阅事件）。
   - 入站帧按 call_id 分流：含 call_id 的是工具调用结果（→ RemoteToolManager，
-    带归属校验），其余按 ClientRequest 处理（向后兼容）。
+    带归属校验），其余按 ClientRequest 处理。
   - 断连时 fail_client：在途调用立即失败 + 注销该 client 的远程工具。
   - setup mode：**accept 之前**直接以 1013 关闭——配置不可用时 WS 没有任何
     可用功能，客户端看到的是握手失败而不是连上就断。

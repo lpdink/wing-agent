@@ -543,9 +543,9 @@ async def test_rules_change_is_an_external_avoidable_fork(probe: Probe) -> None:
         f" {live['cache_diverged']!r} vs {fork['label']!r}"
     )
     # wire 出口剥除值为 null 的字段（`event.wire_dump`）：没有理论水位时该键
-    # **完全不出现**，与「旧网关没有这个字段」是同一形态（缓存账本口径「缺省/旧网关
-    # = 无」）。`is None` 不够——它对「键缺席」与「键在、值为 null」都成立，而下发
-    # null 会让按「键是否存在」判定的消费方走错分支。
+    # **完全不出现**（缓存账本口径「缺省 = 无」）。`is None` 不够——它对「键缺席」
+    # 与「键在、值为 null」都成立，而下发 null 会让按「键是否存在」判定的消费方
+    # 走错分支。
     assert "cache_expected_tokens" not in live, (
         f"前缀破碎没有理论水位 → 该键必须完全不出现（不是下发 null）: {live}"
     )

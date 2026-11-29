@@ -27,6 +27,8 @@ from typing import Any
 import pytest
 
 from wing.event import (
+    AskOption,
+    AskQuestion,
     AskEvent,
     DiffContentEvent,
     InterruptedEvent,
@@ -181,7 +183,12 @@ class TestMidTurnSubscribe:
         # 工具执行期间发射的即时事实事件（落盘进链）
         agent.emit(
             DiffContentEvent(
-                path="f", old_text=None, new_text="new content", tool_call_id="tc-1"
+                old_start_line=1,
+                new_start_line=1,
+                path="f",
+                old_text=None,
+                new_text="new content",
+                tool_call_id="tc-1",
             )
         )
 
@@ -254,7 +261,8 @@ class TestPersistedEventsOnChain:
         session = runtime.create_session()
         agent = session.agent
         runtime._emit_session_event(
-            InterruptedEvent(session_id=session.session_id), session=session
+            InterruptedEvent(dropped_request_ids=[], session_id=session.session_id),
+            session=session,
         )
         chain_events = agent.context_manager.get_active_events()
         assert any(isinstance(e, InterruptedEvent) for e in chain_events)
@@ -275,7 +283,8 @@ class TestPersistedEventsOnChain:
         token = set_request_context(request_id="req-int", session_id=sid)
         try:
             runtime._emit_session_event(
-                InterruptedEvent(session_id=sid), session=session
+                InterruptedEvent(dropped_request_ids=[], session_id=sid),
+                session=session,
             )
         finally:
             reset_request_context(token)
@@ -293,6 +302,17 @@ class TestPersistedEventsOnChain:
         await session.agent.shutdown()
 
 
+#: 提问载荷（AskEvent 的唯一形状）。
+_QUESTIONS = [
+    AskQuestion(
+        id="q1",
+        header="Proceed",
+        question="proceed?",
+        options=[AskOption(label="y"), AskOption(label="n")],
+    ).model_dump(by_alias=True, exclude_none=True)
+]
+
+
 class TestPendingAskFiltering:
     """6.9：pending ask 过滤——只下发仍挂起的提问（源自 inbox feedback waiters）。"""
 
@@ -302,9 +322,7 @@ class TestPendingAskFiltering:
         session = runtime.create_session()
         agent = session.agent
 
-        agent.emit(
-            AskEvent(tool_call_id="ask-1", question="proceed?", choices=["y", "n"])
-        )
+        agent.emit(AskEvent(tool_call_id="ask-1", questions=_QUESTIONS))
         agent._inbox.register_waiter("ask-1")
 
         events = _collect()
@@ -323,7 +341,7 @@ class TestPendingAskFiltering:
         session = runtime.create_session()
         agent = session.agent
 
-        agent.emit(AskEvent(tool_call_id="ask-1", question="proceed?"))
+        agent.emit(AskEvent(tool_call_id="ask-1", questions=_QUESTIONS))
         agent._inbox.register_waiter("ask-1")
         agent._inbox.unregister_waiter("ask-1")  # 已答
 
@@ -340,8 +358,8 @@ class TestPendingAskFiltering:
         session = runtime.create_session()
         agent = session.agent
 
-        agent.emit(AskEvent(tool_call_id="ask-a", question="A?"))
-        agent.emit(AskEvent(tool_call_id="ask-b", question="B?"))
+        agent.emit(AskEvent(tool_call_id="ask-a", questions=_QUESTIONS))
+        agent.emit(AskEvent(tool_call_id="ask-b", questions=_QUESTIONS))
         agent._inbox.register_waiter("ask-a")
         agent._inbox.register_waiter("ask-b")
         agent._inbox.unregister_waiter("ask-a")  # A 已答
@@ -359,7 +377,7 @@ class TestPendingAskFiltering:
         session = runtime.create_session()
         agent = session.agent
 
-        agent.emit(AskEvent(tool_call_id="ask-1", question="proceed?"))
+        agent.emit(AskEvent(tool_call_id="ask-1", questions=_QUESTIONS))
         agent._inbox.register_waiter("ask-1")
         agent._inbox.cancel_all_waiters()  # 中断
 

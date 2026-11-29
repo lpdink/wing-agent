@@ -19,7 +19,14 @@ from wing.chain import TrackedList
 from wing.event import AssistantTurnEvent, DiffContentEvent
 from wing.event_bus import event_bus
 from wing.request_context import reset_request_context, set_request_context
-from wing.schema import ChainNode, Message, ToolCall
+from wing.schema import (
+    ChainNode,
+    ContentBlock,
+    Message,
+    TextBlock,
+    ToolCall,
+    ToolUseBlock,
+)
 from wing.store.file import FileMessageLog
 
 
@@ -50,7 +57,15 @@ class TestPersistSplit:
 
         sink.llm_text("hello ")  # persist=false → 纯广播
         sink.llm_text("world")
-        sink.emit(DiffContentEvent(path="f", new_text="x"))  # persist=true → 落盘
+        sink.emit(
+            DiffContentEvent(
+                old_start_line=1,
+                new_start_line=1,
+                tool_call_id="tc",
+                path="f",
+                new_text="x",
+            )
+        )  # persist=true → 落盘
 
         # 落盘：只有 diff 事件（流式 delta 不落盘、也不进任何缓冲）
         assert len(persisted) == 1
@@ -76,7 +91,15 @@ class TestPersistSplit:
         broadcast: list = []
         sink = AgentEventSink(session_id="s", append_event=None)
         event_bus.subscribe(broadcast.append)
-        sink.emit(DiffContentEvent(path="f", new_text="x"))
+        sink.emit(
+            DiffContentEvent(
+                old_start_line=1,
+                new_start_line=1,
+                tool_call_id="tc",
+                path="f",
+                new_text="x",
+            )
+        )
         assert len(broadcast) == 1
 
 
@@ -95,7 +118,15 @@ class TestRequestIdFinalization:
         sink = AgentEventSink(session_id="s", append_event=tl.append)
         token = set_request_context(request_id="req-from-client", session_id="s")
         try:
-            sink.emit(DiffContentEvent(path="f", new_text="x"))
+            sink.emit(
+                DiffContentEvent(
+                    old_start_line=1,
+                    new_start_line=1,
+                    tool_call_id="tc",
+                    path="f",
+                    new_text="x",
+                )
+            )
         finally:
             reset_request_context(token)
 
@@ -111,7 +142,15 @@ class TestRequestIdFinalization:
         """ctx 无 request_id 时保留后端生成值，内存与磁盘一致。"""
         tl: TrackedList[ChainNode] = TrackedList(FileMessageLog(tmp_path))
         sink = AgentEventSink(session_id="s", append_event=tl.append)
-        sink.emit(DiffContentEvent(path="f", new_text="x"))
+        sink.emit(
+            DiffContentEvent(
+                old_start_line=1,
+                new_start_line=1,
+                tool_call_id="tc",
+                path="f",
+                new_text="x",
+            )
+        )
 
         (record,) = _read_log_lines(tmp_path)
         assert record["request_id"]  # 非空：后端生成的 uuid4 hex
@@ -129,7 +168,15 @@ class TestRequestIdFinalization:
         event_bus.subscribe(broadcast.append)
         token = set_request_context(request_id="req-shared", session_id="s")
         try:
-            sink.emit(DiffContentEvent(path="f", new_text="x"))
+            sink.emit(
+                DiffContentEvent(
+                    old_start_line=1,
+                    new_start_line=1,
+                    tool_call_id="tc",
+                    path="f",
+                    new_text="x",
+                )
+            )
         finally:
             reset_request_context(token)
 
@@ -163,7 +210,7 @@ class TestAssistantTurnStopReason:
             ("length", None, "max_tokens"),  # OpenAI 截断
             ("stop", None, "end_turn"),  # OpenAI 正常收尾
             ("tool_calls", tool_calls, "tool_use"),  # OpenAI 工具轮
-            ("function_call", tool_calls, "tool_use"),  # 旧版 function calling
+            ("function_call", tool_calls, "tool_use"),  # OpenAI 旧 finish_reason
             ("content_filter", None, "refusal"),  # OpenAI 内容过滤
             ("max_tokens", None, "max_tokens"),  # Anthropic 原值原样通过
             ("pause_turn", None, "pause_turn"),
@@ -177,11 +224,14 @@ class TestAssistantTurnStopReason:
             (None, tool_calls, "tool_use"),
         ]
         for stop_reason, calls, _ in cases:
+            blocks: list[ContentBlock] = ([] if calls else [TextBlock(text="x")]) + [
+                ToolUseBlock(id=c.id, name=c.name, input=c.arguments)
+                for c in calls or []
+            ]
             sink.assistant_turn(
                 Message(
                     role="assistant",
-                    content="x" if not calls else "",
-                    tool_calls=calls,
+                    content_blocks=blocks,
                     stop_reason=stop_reason,
                 ),
                 "m",
@@ -199,7 +249,12 @@ class TestAssistantTurnStopReason:
         event_bus.subscribe(turns.append)
 
         sink.assistant_turn(
-            Message(role="assistant", content="partial", stop_reason="interrupted"), "m"
+            Message(
+                role="assistant",
+                content_blocks=[TextBlock(text="partial")],
+                stop_reason="interrupted",
+            ),
+            "m",
         )
 
         (turn,) = [event for event in turns if isinstance(event, AssistantTurnEvent)]

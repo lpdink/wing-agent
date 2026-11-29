@@ -59,13 +59,15 @@ async def write_file(path: str, content: str, ctx: ToolContext) -> str:
         # Emit DiffContentEvent for frontend diff rendering.
         # Write keeps the full payload (not windowed): `old_text=None` for a
         # new file (all green), the whole old content on overwrite. Both
-        # windows start at line 1, so the default start lines apply.
+        # revisions therefore start at line 1.
         ctx.emit(
             DiffContentEvent(
                 session_id=ctx.session_id,
                 path=path,
                 old_text=old_text,
                 new_text=content,
+                old_start_line=1,
+                new_start_line=1,
                 tool_call_id=current_tool_call_id() or "",
             )
         )

@@ -4,10 +4,7 @@
 锁定行为（参考 test_anthropic_usage.py 的真实形态 payload 风格）：
 - 多块 thinking + 各自 signature + 顺序的流式构建与回放 round-trip
 - 无签名 thinking 原样回放（发空签名 signature:""，MUST NOT 降级 text）——
-  此类数据产生于不下发签名的推理 provider 或存量旧会话，回放官方 Anthropic
-  被拒是预期行为
-- 存量兼容：develop 基线旧格式（content/reasoning_content/tool_calls）干净加载、
-  回放保持 thinking 原样
+  此类块产生于不下发签名的推理 provider，回放官方 Anthropic 被拒是预期行为
 - redacted 块 round-trip
 - cache_control 与 OpenAI 路径同构（最后一个 block，不规避 thinking）
 - 跨 provider 切模型不打断在途、旧 client 未关闭、切回同名复用
@@ -84,37 +81,6 @@ def _make_anthropic(extra_body: dict | None = None) -> AnthropicProvider:
 
 
 class TestContentBlockModel:
-    def test_legacy_flat_message_builds_blocks(self):
-        """develop 基线旧格式（无块数组/无 signature）能干净加载并映射出块数组。"""
-        data = {
-            "role": "assistant",
-            "content": "hello",
-            "reasoning_content": "hmm",
-            "tool_calls": [{"id": "t1", "name": "Bash", "arguments": {"cmd": "ls"}}],
-        }
-        m = Message.model_validate(data)
-        assert m.content_blocks is not None
-        kinds = [type(b).__name__ for b in m.content_blocks]
-        assert kinds == ["ThinkingBlock", "TextBlock", "ToolUseBlock"]
-        # 旧数据 thinking 无 signature
-        assert isinstance(m.content_blocks[0], ThinkingBlock)
-        assert m.content_blocks[0].signature is None
-
-    def test_legacy_ignores_unknown_reasoning_signature(self):
-        """旧数据若残留 reasoning_signature 字段（extra=ignore）应被忽略，不报错。"""
-        data = {
-            "role": "assistant",
-            "content": "hi",
-            "reasoning_content": "r",
-            "reasoning_signature": "stale-sig",
-        }
-        m = Message.model_validate(data)
-        assert m.content_blocks is not None
-        # thinking 块不带签名（stale-sig 被忽略）
-        thinking = m.content_blocks[0]
-        assert isinstance(thinking, ThinkingBlock)
-        assert thinking.signature is None
-
     def test_blocks_round_trip_persistence(self):
         """块数组（含 per-block signature）经 model_dump/model_validate 无损 round-trip。"""
         m = Message(
@@ -231,16 +197,20 @@ class TestAnthropicReplay:
             await p.aclose()
 
     @pytest.mark.asyncio
-    async def test_legacy_replay_preserves_thinking(self):
-        """存量旧格式回放：thinking 保持原样（空签名），不降级 text。
+    async def test_replay_preserves_unsigned_thinking(self):
+        """无签名 thinking 回放：保持原样（空签名），不降级 text。
 
-        旧数据非官方 Anthropic 产出（官方必下发签名），回放官方被拒是预期；
-        回放不下发签名的推理 provider 则保真。
+        这类块产生于不下发签名的推理 provider——回放官方 Anthropic 被拒是预期
+        行为，回放原 provider 则保真。
         """
         p = _make_anthropic()
         try:
-            m = Message.model_validate(
-                {"role": "assistant", "content": "hi", "reasoning_content": "old"}
+            m = Message(
+                role="assistant",
+                content_blocks=[
+                    ThinkingBlock(thinking="old"),
+                    TextBlock(text="hi"),
+                ],
             )
             ser = p._serialize_assistant(m)
             assert ser[0] == {"type": "thinking", "thinking": "old", "signature": ""}
@@ -253,9 +223,10 @@ class TestAnthropicReplay:
         """序列化零块的 assistant 整条丢弃——content:[] 会使本次及该
         session 后续所有请求 400（Anthropic 要求 content 至少一个块）。
 
-        零块来源：存量历史的空 assistant / 旧版本 clear_reasoning 剥离
-        thinking 的产物（该开关已随本修复移除，不再产生新记录）。丢弃是
-        配对安全的：零块即无 tool_use，不会有后续 tool_result 引用本条。
+        本版本的写入路径不产生零块 assistant（流式结束无块即
+        ``InvalidGenerationError``）；这道闸门防的是任何来源的空记录把会话
+        毒死后整条请求链持续 400。丢弃是配对安全的：零块即无 tool_use，
+        不会有后续 tool_result 引用本条。
         """
         p = _make_anthropic()
         try:
@@ -304,7 +275,10 @@ class TestAnthropicReplay:
             _, am = p._serialize_messages(
                 [
                     Message(role="user", content="go"),
-                    Message(role="assistant", content="let me check"),
+                    Message(
+                        role="assistant",
+                        content_blocks=[TextBlock(text="let me check")],
+                    ),
                     Message(
                         role="assistant",
                         content_blocks=[
@@ -1060,9 +1034,9 @@ class TestOpenAICompat:
                 Message(role="user", content="hi"),
                 Message(
                     role="assistant",
-                    content="yo",
-                    tool_calls=[
-                        ToolCall(id="t1", name="Bash", arguments={"cmd": "ls"})
+                    content_blocks=[
+                        TextBlock(text="yo"),
+                        ToolUseBlock(id="t1", name="Bash", input={"cmd": "ls"}),
                     ],
                 ),
             ]

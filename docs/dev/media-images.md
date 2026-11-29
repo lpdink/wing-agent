@@ -32,7 +32,7 @@ Message(role="user", content=…, media=[MediaRef])      ToolOutput(信封, medi
                               ▼
 plan_request_media(messages, policy, vision, cap)      请求期投影（确定性、不读字节）
    │ kept → 按线格式发射；dropped → 原文本块后追加占位文本（user / tool 文案分流）
-   │ text 模型：user 图的 no_vision 占位附**保存路径**（D6）
+   │ text 模型：user 图的 no_vision 占位附**保存路径**
    ▼
 openai: followup(默认) / inline      anthropic: inline(默认) / followup
    ▼
@@ -84,36 +84,29 @@ class Message(ChainNode):
   `after_tool_call` hook **只作用于文本**，media 是引用元数据、原样透传。
 - 存储 API（`SessionStore`）——媒体对象是**会话私有**资产（session 自包含，见下）：
   - `write_media(session_id, media_id, data)` / `read_media(session_id, media_id) -> bytes | None`
-    / `media_exists(session_id, media_id) -> bool` / `media_path(session_id, media_id) -> str | None`
-    / `materialize(session_id, media_id) -> bool`。
+    / `media_exists(session_id, media_id) -> bool` / `media_path(session_id, media_id) -> str | None`。
   - id 必须是 64 位小写 hex（**防路径穿越的唯一防线**，session id 同样过闸门）；首写校验
     `sha256(data) == id`，已存在即跳过（内容寻址下已存在必然同内容）。
   - file 后端布局 `<sessions-root>/<sid>/media/<id>`（**平铺**：单会话引用对象量级小，
     不需要池时代的两级散列）；memory 后端 per-session 桶，与 store 实例同生命周期。
   - 读取失败（对象缺失 / I/O 错误）**绝不抛**：WARN + 返回 None，序列化层降级为占位文本。
 - **会话自包含（为什么 session 私有）**：整个 `<sessions-root>/<sid>/` 目录就是一个可搬运
-  单元——拷到另一台机器（新 `WING_HOME`）后 resume，历史引用的图片全部可用。反过来，共享池
-  模式下漏拷池目录会让图片集体降级为占位：上下文与源机器不一致、前缀 cache 必然碎裂。
-  同图跨会话各存一份（无去重承诺）、fork 复制一份字节——代价被"图片不大"交换掉。
-- **老池只读兼容 + 物化**：老布局的共享池 `<sessions-root>/.media/<id[:2]>/<id>` 仍在读路径上
-  ——session 目录 miss 时回退老池，命中即**物化**（原子复制进 `<sid>/media/`，幂等；失败只
-  WARN，本次读取照常返回字节）。写路径**只写会话目录**，老池永不写入。
-  - **加载期物化**：`SessionManager.resume_session`（`ensure_loaded` / create-or-adopt 都收敛
-    到它）在加载消息后把活跃链引用的对象逐个物化（先 stat 快路径，miss 才碰老池）；对象通常
-    已在目录里，老会话首次加载即完成迁移。失败 WARN 不阻断加载。
+  单元——拷到另一台机器（新 `WING_HOME`）后 resume，历史引用的图片全部可用（引用一旦脱离
+  会话目录，就被降级成占位：上下文与源机器不一致、前缀 cache 必然碎裂）。同图跨会话各存
+  一份（无去重承诺）、fork 复制一份字节——代价被"图片不大"交换掉。
+- **只用会话目录**：读、写、查询都只看 `<sessions-root>/<sid>/media/`——root 下别处的同名对象
+  不算数（既不可读，也不会被搬进会话目录）。
   - **fork 复制**：`fork_session` 把**子会话记录整体**（含压缩区间——用户仍可回退到压缩点
-    之前）引用的对象复制进子目录（源会话目录优先、老池回退）；失败 WARN 不阻断 fork。
-    子会话因此独立自包含：删掉源会话的副本也不影响子会话。
-  - `media_path` / `media_exists` 是**纯查询**（不物化）：前者供"无视觉能力"时的占位文案
-    附保存路径，后者供消息入口校验引用可兑现。memory 后端 `media_path` 恒 None（没有本地文件）。
-- **永不删除**：没有 `delete_media`，不清理老池、不做 GC，也没有按引用的反向索引——对象只增
-  不减（孤儿对象保留）。老池在全部引用物化后仍是"只读历史"（不删是刻意策略：任何删除都可能
-  让一条历史引用变悬空，而字节代价极小）。
+    之前）引用的对象复制进子目录；失败 WARN 不阻断 fork。子会话因此独立自包含：删掉源会话的
+    副本也不影响子会话。
+  - `media_path` / `media_exists` 是**纯查询**：前者供"无视觉能力"时的占位文案附保存路径，
+    后者供消息入口校验引用可兑现。memory 后端 `media_path` 恒 None（没有本地文件）。
+- **永不删除**：没有 `delete_media`，不做 GC，也没有按引用的反向索引——对象只增不减（孤儿对象
+  保留；任何删除都可能让一条历史引用变悬空，而字节代价极小）。
 
 ## 用户贴图（user 消息携带媒体）
 
-用户侧整条入口的服务端部分（前端 composer / 终端协议 / 压缩见前端侧文档）。语义由总任务书
-D5/D6/D7 拍板：
+用户侧整条入口的服务端部分（前端 composer / 终端协议 / 压缩见前端侧文档）。语义：
 
 - **用户贴图（字节侧入口）**：`POST /api/session/media?session_id=<sid>[&name=<n>]`，body = **原始图片字节**
   （非 JSON / 非 multipart；`name` 是展示素材，缺省 / 空串 = 不记录，建议给 basename，长度上限
@@ -131,7 +124,7 @@ D5/D6/D7 拍板：
   mime；四类受支持图片的 magic bytes 就是事实，嗅探不出回落 `application/octet-stream`）+
   `ETag: "<id>"` + `Cache-Control: private, max-age=31536000, immutable`（内容寻址 ⇒ 内容永不
   变更，白拿强缓存）+ `X-Content-Type-Options: nosniff`。读路径 = `store.read_media` 原样复用
-  （会话目录优先、老池回退并**物化**）；**非法 id 与不存在同价 404**（`validate_media_id` 的闸门在
+  （只认会话目录）；**非法 id 与不存在同价 404**（`validate_media_id` 的闸门在
   路径拼接之前）；归档会话 404 + `error="session_archived"`；memory 后端天然可读（字节在进程内桶）。
   鉴权开启时 `?api_key=` 可用（`<img>` 带不了请求头，见 `docs/dev/http-api.md` 的鉴权章节）。
 - **文件上传端点（非图片，文件系统通道）**：`POST /api/session/files?session_id=<sid>&name=<n>`——
@@ -148,12 +141,12 @@ D5/D6/D7 拍板：
   端点级细节见 `docs/dev/http-api.md` 的 session 端点表。
 - **引用（引用侧入口）**：客户端把 refs 放进消息——WS `ClientRequest.media` 或 HTTP
   `POST /api/session/send` 的 `media`（两条等价路径共用同一透传链：`WingRuntime.post → SM._post →
-  Session.post → Agent.post → Inbox.post → Message(media=…)`）。字段缺省 / null = 无媒体——旧客户端
-  / 旧帧与引入 media 之前**逐字节一致**。
+  Session.post → Agent.post → Inbox.post → Message(media=…)`）。字段缺省 / null = 无媒体——
+  无媒体消息的记录里没有 `media` 键。
 - **入口闸门**（`session.validate_media_refs`，在 `SM._post` 里、`DeliveredEvent` **之前**）：
   每个 ref 的 id 必须是 64 位小写 hex、mime 必须在读图支持列表内（`SUPPORTED_IMAGE_MIMES`——
   它原样进线格式 `data:{mime};base64` / anthropic `media_type`，写错会让整次请求被上游打死），
-  且对象必须已存在（会话目录或老池；`media_exists` 是纯查询，不物化）。不合规 →
+  且对象必须已存在（会话目录；`media_exists` 是纯查询）。不合规 →
   `InvalidInputError`：HTTP 400 / WS `error` 帧；消息**不进历史、不进队列、没有送达 ack**。
   `bytes` / 尺寸仍是提示性元数据（只进驱逐启发式），不读字节复核。WS 错误帧携带客户端随帧发来的
   `request_id` 与 `session_id`——前端据此把"拒绝"关联回刚发出的那条消息。
@@ -163,10 +156,10 @@ D5/D6/D7 拍板：
   content 或 media 非空（否则纯图消息的 pending 会卡到 turn end）。定向答复（`tool_call_id`）
   是纯文本通道：同时携带 media 时记 WARN 并按文本 resolve。
 - **steer**：完整工具批次入链后，如果当前 turn 还有下一次模型调用，排队文本与附件合并为独立 user 消息。OpenAI 请求中该消息紧随工具结果。Anthropic 请求把 `tool_result` 块放在同一个 user 消息首部，其后追加输入文本和图片。中断丢弃排队输入时，媒体对象仍由会话保管。
-- **无 vision 降级（D6）**：text 模型收到贴图 → 不发 image part，改发占位文本并**告知图片存在与
+- **无 vision 降级**：text 模型收到贴图 → 不发 image part，改发占位文本并**告知图片存在与
   保存路径**（`MediaAccess.path` → `store.media_path`，纯查询不读字节）。memory 后端 / 路径不可得
   → 降级为"仍在会话中"文案（不编路径）。模型据此可换路（换视觉模型 / 让用户换模型 / 对文件 OCR）。
-- **user 图参与请求期驱逐（D5）**：字节高水位 / 计数规则对 user 图与 tool 图一视同仁（都按最旧
+- **user 图参与请求期驱逐**：字节高水位 / 计数规则对 user 图与 tool 图一视同仁（都按最旧
   优先、量子批量）；user 文本**永不被驱逐**，被驱逐的 user 图用 user 变体占位（见「请求期图片
   投影」的占位表）。
 
@@ -204,7 +197,7 @@ app/images/media.rs：屏幕上有、本机没有、也没在飞 → AppIntent::
 ## 事件与序列化面
 
 - `ToolCallResultEvent.tool_media: list[dict]`（`MediaRef.model_dump()` 列表）——只服务
-  直播 / 前端渲染 / probe 断言；字节永不进事件。旧前端忽略新字段。
+  直播 / 前端渲染 / probe 断言；字节永不进事件。
 - `serialize_message(msg)["media"]`：`SyncSessionEvent`（重放）与直播共用同一投影——
   **重放 == 直播**。`history.jsonl` 里 tool 记录的 `media` 数组就是同一份引用。
 
@@ -216,7 +209,7 @@ app/images/media.rs：屏幕上有、本机没有、也没在飞 → AppIntent::
 providers:
   - name: my-provider
     models:
-      - legacy-model                       # 存量：纯字符串 = id 与调用名同为 legacy-model，无能力声明
+      - plain-model                        # 纯字符串 = id 与调用名同为 plain-model，无能力声明
       - id: ds-flash                       # 显式 id = 全局唯一引用词（缺省 = name）
         name: dfmodel-2026                 # name = 实际调用名（发给 provider API 的值）
         display_name: DeepSeek-Flash       # 展示名（缺省前端回落 name）
@@ -285,7 +278,7 @@ def plan_request_media(messages, *, policy: MediaPolicy, vision: bool,
 | 字节缺失（独立路径） | `(image unavailable: stored image bytes could not be read; re-read the file to attach it again)` | 同 tool（存储故障与角色无关） |
 
   user 侧改述的理由：tool 原文案 "re-read the file to attach it again" 只对"模型自己读过文件"
-  成立，贴图没有可重读的文件；no_vision 附路径是 D6 的兑现（`MediaAccess.path` 只在 user +
+  成立，贴图没有可重读的文件；no_vision 附路径就是为此（`MediaAccess.path` 只在 user +
   no_vision 时查询——要渲染才查，且不读字节）。`drop_placeholder(reason, role=…, path=…)` 是唯一
   分流点（`wing/media/policy.py`）。
 
@@ -368,7 +361,7 @@ providers:
 - **读时缩图（read-time downscale）未做**：超限图片是"拒绝 + `sips` 提示"，模型自己转换/
   降采样后再读。
 - **媒体 GC 未做（刻意）**：对象只增不减（孤儿对象保留），没有 `delete_media` 入口，也没有按引用
-  的反向索引；老共享池物化后也**不清理**（只读历史）。语义是"任何对上下文的操作都不删字节"——
+  的反向索引。语义是"任何对上下文的操作都不删字节"——
   删除会让历史引用悬空，是比磁盘占用差得多的失败模式；当前量级下收益不足。后续若要清理，
   只能以「会话目录整体删除」为粒度（session 即搬运单元）。
 - **Files API / file_id 引用模式未做**（DeepSeek Files API 这类"先上传再引用"的上游优化）——
@@ -422,8 +415,7 @@ providers:
 | `test_model_switch_downgrades_to_placeholder`（红线） | vision 读图 → `POST /api/session/update` 切 text 模型 → 下一轮无 image part、图片位为 `no_vision` 占位；**原信封 part 逐字节未改** |
 | `test_high_water_quantum_eviction`（红线） | `images={"max_images": 3, "count_quantum": 2}` 连读 4 张 → 恰最新 2 张为图、旧 2 条为 `budget` 占位；连续两次请求媒体形态签名全等（确定性） |
 | `test_compact_request_strips_media`（红线） | 压缩请求（非流式）无 image part 也无占位；压缩后仍可续跑 |
-| `test_fork_keeps_media_usable` | 子会话请求图片仍为 image part；对象在源/子会话目录各有一份**独立副本**（fork 复制、自包含），老共享池不参与 |
-| `test_legacy_history_without_media_resumes` | 逐出 → 裁掉 `history.jsonl` 的 `media` 键 → resume 续跑成功；请求无图无占位 |
+| `test_fork_keeps_media_usable` | 子会话请求图片仍为 image part；对象在源/子会话目录各有一份**独立副本**（fork 复制、自包含） |
 | `test_provider_image_max_bytes_degrades_too_large` | `provider_extra={"image_max_bytes": 100}`：工具仍成功入库（`tool_media` 带引用、对象文件在），请求期该位为 `too_large` 占位、整条无 image part |
 | `test_images_max_bytes_refuses_read_without_writing` | `images={"max_bytes": 100}`：读时拒绝（文案含大小与上限 + `images.max_bytes`）；会话媒体目录不存在（零写入）；请求无图无占位 |
 | `test_missing_media_object_degrades_to_unavailable` | 删除 `<sid>/media/<id>` 对象后再发一轮：该位为 `UNAVAILABLE` 占位、请求成功、无 error 事件 |
@@ -436,9 +428,8 @@ providers:
 
 | 场景 | 断言要点 |
 |------|----------|
-| `test_session_dir_copies_to_fresh_home_with_images` | 读图落 `<sid>/media/<id>` → 整个会话目录拷进**全新**临时 `WING_HOME`/sessions-root（第二个 `ProbeEnv`：新网关 + 新假 Provider）→ resume → 请求体 image part 解码**逐字节 == 原文件**；新环境没有 `.media` 池（对象只能来自会话目录） |
-| `test_legacy_pool_object_is_materialized_on_load` | 对象搬到老布局 `<root>/.media/<id[:2]>/<id>` → 逐出内存态 → resume：**发消息之前**对象已出现在 `<sid>/media/`（加载期物化），老对象保留；请求体 image part 逐字节 == 原文件 |
-| `test_fork_copies_media_into_child` | fork 后子会话目录有独立副本（inode 不同）；删掉源会话副本（且无老池）后子会话请求仍成功——子会话自包含 |
+| `test_session_dir_copies_to_fresh_home_with_images` | 读图落 `<sid>/media/<id>` → 整个会话目录拷进**全新**临时 `WING_HOME`/sessions-root（第二个 `ProbeEnv`：新网关 + 新假 Provider）→ resume → 请求体 image part 解码**逐字节 == 原文件**（对象只能来自会话目录） |
+| `test_fork_copies_media_into_child` | fork 后子会话目录有独立副本（inode 不同）；删掉源会话副本后子会话请求仍成功——子会话自包含 |
 
 上传端点（`libs/wing-probe/scenarios/test_session_media_upload.py`，03 upload_endpoint；响应 / 文件系统 /
 假 Provider 请求 / history 四个取证面）：
@@ -455,7 +446,7 @@ providers:
 | `test_upload_without_name_is_referencable` | 不带 `name` → `name: null`；对象照样可被引用（`name` 不是寻址键） |
 | `test_alias_spelling_lands_in_the_canonical_session_dir` | 别名拼写（大小写不敏感 FS）：200 + 对象落**真名目录**、目录清单只一份；敏感 FS（CI）：404 + 同样不产生第二套目录（两分支各自断言） |
 
-字节读取端点（`libs/wing-probe/scenarios/test_session_media_read.py`，B1；HTTP 响应 / 文件系统 /
+字节读取端点（`libs/wing-probe/scenarios/test_session_media_read.py`；HTTP 响应 / 文件系统 /
 列表投影三个取证面）：
 
 | 场景 | 断言要点 |
@@ -464,11 +455,11 @@ providers:
 | `test_404_faces_leave_no_trace` | 不存在的 64-hex id → 404 `media not found`；非法 id（非 hex / 路径穿越）同价 404；幽灵会话 404 `session not found`；媒体目录清单不增、无越界目录 |
 | `test_archived_session_read_is_frozen` | 归档后读 → 404 + `error="session_archived"`（含 restore 提示）；对象随目录进 `.archive` 且字节不变；**恢复后同一 id 立刻可读** |
 | `test_evicted_session_can_read_without_being_hydrated` | 逐出后读 200 + 字节相等，且 `/api/session/list` 里仍是 `inactive`（读端点不水合） |
-| `test_legacy_pool_object_is_served_and_materialized` | 只有 `.media/<id[:2]>/<id>` 有对象时照常 200；读路径把它物化进 `<sid>/media/`；老池对象保留（只读不删） |
+| `test_object_outside_session_dir_is_not_served` | 只有 root 下的 `.media/<id[:2]>/<id>` 有对象时 404（`media not found`）；不会在读取路径上被搬进 `<sid>/media/`，也不删它 |
 | `test_memory_backend_serves_bytes_from_its_bucket` | memory 后端天然可读（200 + 字节）；桶里没有的 id 仍 404 |
 | `test_query_api_key_serves_bytes_without_headers` | 鉴权开启：无 key 401；`?api_key=` 200 + 字节相等；坏 key 401（`<img>` 通道的存在前提） |
 
-文件上传端点（`libs/wing-probe/scenarios/test_session_files_upload.py`，B2；响应 / 文件系统 /
+文件上传端点（`libs/wing-probe/scenarios/test_session_files_upload.py`；响应 / 文件系统 /
 假 Provider 请求 / HTTP 留档四个取证面）：
 
 | 场景 | 断言要点 |

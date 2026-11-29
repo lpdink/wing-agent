@@ -14,8 +14,8 @@
 （``history.jsonl`` 首条记录的时刻，毫秒）→ ``meta``（``last_interaction``，兜底）。
 三档都拿不到就**跳过**——不发明时间，这一行留给下一次回填。
 
-创建时刻只是目录自己的溯源事实（``created_source`` / ``created_ts``）：它**不再**投影成
-任何产品度量（旧的 ``sessions_created`` 已删除——「建过多少会话」对用户没有意义）。
+创建时刻只是目录自己的溯源事实（``created_source`` / ``created_ts``）：它**不**投影成
+任何产品度量（「建过多少会话」对用户没有意义）。
 
 写失败绝不影响 agent：``wing.db`` 降级时写语句一律返回 ``False``、事务句柄拿到
 ``live=False``（写不了就什么都没发生），本层再兜一层 ``try/except``（与

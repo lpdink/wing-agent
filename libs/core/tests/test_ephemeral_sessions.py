@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from wing.schema import Message
+from wing.schema import Message, TextBlock
 from wing.session import SessionManager
 from wing.store import MemorySessionStore
 from _support import materialize
@@ -63,7 +63,7 @@ class TestMemorySessionNoDisk:
         session = runtime.create_session(backend="memory")
         cm = session.context_manager
         cm.add_message(Message(role="user", content="hello"))
-        cm.add_message(Message(role="assistant", content="hi"))
+        cm.add_message(Message(role="assistant", content_blocks=[TextBlock(text="hi")]))
         cm.add_message(Message(role="user", content="q"))
 
         # metadata 写入路径（正常流程由 post 触发）

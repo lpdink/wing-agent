@@ -474,11 +474,11 @@ class TestSessionDimension:
 
     def test_active_session_without_catalog_row_appears(self) -> None:
         """目录里没有但有审计行（旧数据）：行照样出，parent 为 null。"""
-        seed_llm_call("legacy-1", local_time(YESTERDAY))
+        seed_llm_call("prev-1", local_time(YESTERDAY))
 
         report = _report(group_by="session")
 
-        assert [row["key"] for row in report["rows"]] == ["legacy-1"]
+        assert [row["key"] for row in report["rows"]] == ["prev-1"]
         assert report["rows"][0]["parent_session_id"] is None
 
 
@@ -562,9 +562,9 @@ class TestValidation:
 
     def test_session_with_audit_rows_only_is_not_unknown(self) -> None:
         """404 判据 = 目录里没有**且**审计表也没有——有行就算存在。"""
-        seed_llm_call("legacy-1", local_time(YESTERDAY))
+        seed_llm_call("prev-1", local_time(YESTERDAY))
 
-        report = usage_report(group_by="session", session_id="legacy-1")
+        report = usage_report(group_by="session", session_id="prev-1")
 
         assert report["totals"]["llm_calls"] == 1
 

@@ -11,8 +11,8 @@
 
     from wing.media import plan_request_media, MediaPolicy, media_id, ...
 
-（MediaRef / Message 的本体在 wing.schema；本包为兼容旧 `wing/media.py` 的命名空间
-一并 re-export——新代码应继续从 wing.schema 导入。）
+（MediaRef / Message 的本体在 wing.schema，这里一并 re-export；它们的所有者仍是
+``wing.schema``。）
 """
 
 from wing.schema import MediaRef, Message

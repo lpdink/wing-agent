@@ -6,7 +6,7 @@
   合法 id 但对象不在返回 None、非法 id 抛 ``ValueError``（路径穿越闸门在 store 的
   路径拼接之前）、幽灵会话 LookupError、归档会话 SessionArchivedError；
 - 路由：原始字节响应 + 三个缓存头 + ``nosniff``；非法 / 不存在同价 404；
-  归档 404 + ``session_archived``；老池对象经端点可读并物化；memory 后端天然可读。
+  归档 404 + ``session_archived``；会话目录之外的同名对象不认；memory 后端天然可读。
 
 鉴权面（``?api_key=`` 回退）测在 ``test_gateway_http.py``（与 headers 优先级同处）。
 整机链路由 probe 场景 ``libs/wing-probe/scenarios/test_session_media_read.py`` 钉住。
@@ -129,19 +129,19 @@ class TestManagerReadMedia:
         assert isolated_runtime.read_media(session.session_id, "0" * 64) is None
 
     @pytest.mark.asyncio
-    async def test_legacy_pool_object_is_readable_and_materialized(
+    async def test_object_outside_session_dir_is_not_served(
         self, isolated_runtime: WingRuntime
     ) -> None:
-        """老共享池里的对象经读路径回退命中并物化进会话目录（既有存储契约）。"""
+        """媒体只从会话目录读：root 下别处的同名对象不算数（没有跨会话媒体池）。"""
         sid = _seed_session(isolated_runtime)
         data = png(2, 2, tint=0x55)
         object_id = sha256(data)
-        legacy = sessions_root() / ".media" / object_id[:2] / object_id
-        legacy.parent.mkdir(parents=True, exist_ok=True)
-        legacy.write_bytes(data)
+        stray = sessions_root() / ".media" / object_id[:2] / object_id
+        stray.parent.mkdir(parents=True, exist_ok=True)
+        stray.write_bytes(data)
 
-        assert isolated_runtime.read_media(sid, object_id) == data
-        assert (media_dir(sid) / object_id).read_bytes() == data
+        assert isolated_runtime.read_media(sid, object_id) is None
+        assert not (media_dir(sid) / object_id).exists()
 
 
 # ── 2. 路由层 ──────────────────────────────────────────────────

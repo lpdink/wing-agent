@@ -64,25 +64,17 @@ def ask_envelope(
     *,
     session_id: str,
     tool_call_id: str,
-    questions: list[dict] | None = None,
-    question: str = "",
-    choices: list[str] | None = None,
+    questions: list[dict],
 ) -> str:
-    """source 提问信封（多问题与 legacy 单问题两种载荷）。
-
-    legacy（Bash 危险命令确认）只有 ``question`` + ``choices``，没有 header：那一行退化成
-    ``- <question>  (y / n / yolo)``。
-    """
+    """source 提问信封（每题一行 ``- <text>  (选项 / 选项)``）。"""
     lines: list[str] = []
-    for item in questions or []:
+    for item in questions:
         header = str(item.get("header") or "").strip()
         text = str(item.get("question") or "").strip()
         if not text:
             continue
         prefix = f"[{header}] " if header else ""
         lines.append(f"- {prefix}{text}{_options(item.get('options'))}")
-    if not lines and question.strip():
-        lines.append(f"- {question.strip()}{_choices(choices)}")
     if not lines:
         lines.append(f"- {_EMPTY_TEXT}")
 
@@ -122,8 +114,3 @@ def _field(item: object, key: str) -> str:
         return ""
     entry = cast("dict[str, object]", item)
     return str(entry.get(key) or "").strip()
-
-
-def _choices(choices: list[str] | None) -> str:
-    labels = [str(c).strip() for c in (choices or []) if str(c).strip()]
-    return f"  ({' / '.join(labels)})" if labels else ""

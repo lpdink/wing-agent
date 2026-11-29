@@ -379,7 +379,7 @@ class TestManagerSetTags:
 
 
 class TestStorePathClearLastTag:
-    """B1 回归：store 路径（未加载会话）清掉最后一个标签必须真的落盘。
+    """回归：store 路径（未加载会话）清掉最后一个标签必须真的落盘。
 
     旧缺陷：这次变更把 metadata 整体清空（tags-only 记录）时，
     ``save_metadata`` 因"序列化后为空"早退 → 端点回报 removed、磁盘却保留
@@ -567,9 +567,7 @@ class TestTagMetaProjection:
         return d
 
     @pytest.mark.asyncio
-    async def test_legacy_session_without_records_projects_empty_meta(
-        self, tmp_path: Path
-    ):
+    async def test_session_without_tag_meta_projects_empty_meta(self, tmp_path: Path):
         store = FileSessionStore(tmp_path / "sessions")
         sm = SessionManager({"file": store})
         sid = "20250101-000000-abcdef05"
@@ -580,7 +578,7 @@ class TestTagMetaProjection:
 
         entry = {i.id: i for i in sm.list_sessions()}[sid]
         assert entry.tags == ["favorite"]
-        assert entry.tag_meta == {}  # 老数据无记录 = 时间未知，不影响标签本身
+        assert entry.tag_meta == {}  # 无记录 = 时间未知，不影响标签本身
 
     @pytest.mark.asyncio
     async def test_stray_records_and_corrupt_values_never_reach_projection(

@@ -1,6 +1,6 @@
 """缓存账本（探针 + 账本 + 归因 + 端点）测试。
 
-覆盖步骤任务书 `01_backend` 的 12 条必须测试，外加三条实现级契约：直播字段与
+覆盖账本的 12 条行为契约，外加三条实现级契约：直播字段与
 账本记录与直播同源、压缩调用同样进账本（§8.8）、`src` 元信息在加载期
 采集（热路径不扫目录）。口径唯一来源是代码与 `docs/dev/cache-accounting.md`——
 任何断言都不该比它更宽。
@@ -85,7 +85,9 @@ def make_tool(name: str) -> Tool:
 
 SYSTEM = Message(role="system", content="SYS-PROMPT", uuid="sys")
 USER = Message(role="user", content="first ask", uuid="u1")
-ASSISTANT = Message(role="assistant", content="first answer", uuid="a1")
+ASSISTANT = Message(
+    role="assistant", content_blocks=[TextBlock(text="first answer")], uuid="a1"
+)
 
 
 def write_rules(directory: Path, name: str, text: str) -> Path:
@@ -704,7 +706,7 @@ class TestAttribution:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 8b. fork detail 的「对照侧」：说「这里变了」的那一行必须对得上证据（cloud S2/N4）
+# 8b. fork detail 的「对照侧」：说「这里变了」的那一行必须对得上证据
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -1772,7 +1774,9 @@ class TestLiveMetricsAndCompact:
         cm.add_messages(
             [
                 Message(role="user", content="first question"),
-                Message(role="assistant", content="first answer"),
+                Message(
+                    role="assistant", content_blocks=[TextBlock(text="first answer")]
+                ),
             ]
         )
         await cm.do_manual_compact(
@@ -1824,7 +1828,7 @@ class TestProbeIsolation:
         cm.add_messages(
             [
                 Message(role="user", content="x" * 400),
-                Message(role="assistant", content="y" * 400),
+                Message(role="assistant", content_blocks=[TextBlock(text="y" * 400)]),
                 Message(role="user", content="z" * 400),
             ]
         )

@@ -1,6 +1,6 @@
 """收口事实（``last_turn_end`` / ``last_turn_subtype``）——「已完成」收件箱的服务端底座。
 
-被守的语义（任务书 §数据模型 / §写点 / §probe 场景）：
+被守的语义：
 
 - **收口即落盘**：回合以 ``turn_result`` 收尾时，会话 metadata 记下结束时刻与
   该轮 subtype（``success`` / ``error_during_execution`` / ``error_max_turns``，
@@ -11,8 +11,8 @@
 - **中断不是交付**：中断沿 CancelledError 收场、不发 ``turn_result``——先核实
   事件序列（首轮即中断的会话整条时间线里没有 ``turn_result``），再断言字段
   保持上一轮值 / 仍为 null；
-- **旧记录读出 null**：手写的 metadata.json（引入前的形态）在列表里两字段为
-  null，永不伪装成已完成。
+- **未收口的会话读出 null**：没有这两个字段的 metadata.json（会话从没跑完一轮）
+  在列表里两字段为 null，永不伪装成已完成。
 
 时间口径：两字段与 ``last_interaction`` 同为本地 naive ISO；两轮之间用短
 sleep 保证可分辨（与 ``test_session_list_order`` 同口径）。
@@ -209,19 +209,19 @@ async def test_interrupted_turns_never_record_a_turn_end(probe: Probe) -> None:
 
 @pytest.mark.timeout(60)
 @pytest.mark.asyncio
-async def test_legacy_metadata_without_fields_reads_null(probe: Probe) -> None:
-    """引入前的 metadata.json（无字段）在列表里读出 null。"""
-    session_id = "legacy-done-field"
+async def test_metadata_without_turn_fields_reads_null(probe: Probe) -> None:
+    """还没收口过的会话（metadata 无这两个字段）在列表里读出 null。"""
+    session_id = "unsettled-done-field"
     session_dir = probe.env.session_dir(session_id)
     session_dir.mkdir(parents=True, exist_ok=True)
     (session_dir / "metadata.json").write_text(
         json.dumps(
-            {"session_name": "legacy", "last_interaction": "2025-01-01T00:00:00"}
+            {"session_name": "unsettled", "last_interaction": "2025-01-01T00:00:00"}
         ),
         encoding="utf-8",
     )
     (session_dir / "history.jsonl").write_text(
-        json.dumps({"role": "user", "content": "old", "uuid": "u-legacy"}) + "\n",
+        json.dumps({"role": "user", "content": "hi", "uuid": "u-first"}) + "\n",
         encoding="utf-8",
     )
 

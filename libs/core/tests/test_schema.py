@@ -6,7 +6,13 @@ Every field that matters to the LLM must survive the round-trip.
 
 import json
 
-from wing.schema import Message, ThinkingBlock, ToolCall
+from wing.schema import (
+    Message,
+    TextBlock,
+    ThinkingBlock,
+    ToolUseBlock,
+    ToolCall,
+)
 
 
 class TestMessageToOpenai:
@@ -19,7 +25,7 @@ class TestMessageToOpenai:
         assert o["content"] == "你好世界"
 
     def test_assistant_content_only(self):
-        msg = Message(role="assistant", content="Hello")
+        msg = Message(role="assistant", content_blocks=[TextBlock(text="Hello")])
         o = msg.to_openai()
         assert o["role"] == "assistant"
         assert o["content"] == "Hello"
@@ -29,8 +35,10 @@ class TestMessageToOpenai:
         """The bug that cost us 2 months: content was overwritten to None when tool_calls existed."""
         msg = Message(
             role="assistant",
-            content="Let me search for that.",
-            tool_calls=[ToolCall(id="tc_1", name="Bash", arguments={"command": "ls"})],
+            content_blocks=[
+                TextBlock(text="Let me search for that."),
+                ToolUseBlock(id="tc_1", name="Bash", input={"command": "ls"}),
+            ],
         )
         o = msg.to_openai()
         assert o["content"] == "Let me search for that.", (
@@ -47,17 +55,18 @@ class TestMessageToOpenai:
         """
         msg = Message(
             role="assistant",
-            content=None,
-            tool_calls=[ToolCall(id="tc_2", name="Bash", arguments={"command": "pwd"})],
+            content_blocks=[
+                ToolUseBlock(id="tc_2", name="Bash", input={"command": "pwd"})
+            ],
         )
         o = msg.to_openai()
         assert o["content"] == ""
         assert len(o["tool_calls"]) == 1
 
     def test_assistant_no_content_no_tool_calls(self):
-        """Edge case: assistant with neither content nor tool_calls (存量零块
-        ghost 记录的形态)。content 字段必须存在且为非 null 字符串。"""
-        msg = Message(role="assistant", content=None)
+        """Edge case: assistant with neither content nor tool_calls（空块数组）。
+        content 字段必须存在且为非 null 字符串。"""
+        msg = Message(role="assistant")
         o = msg.to_openai()
         assert o["role"] == "assistant"
         assert o["content"] == ""
@@ -93,19 +102,6 @@ class TestMessageToOpenai:
         assert o["content"] == ""
         assert o["reasoning_content"] == "truncated thought"
 
-    def test_legacy_flat_thinking_only_record(self):
-        """存量旧格式记录（扁平 reasoning_content、无块数组）加载后同样不回 null。"""
-        msg = Message.model_validate(
-            {
-                "role": "assistant",
-                "reasoning_content": "old reasoning",
-                "stop_reason": "interrupted",
-            }
-        )
-        o = msg.to_openai()
-        assert o["content"] == ""
-        assert o["reasoning_content"] == "old reasoning"
-
     def test_tool_message_empty_content_is_empty_string(self):
         """tool 消息空结果：严格网关同样要求 content 存在且非 null。"""
         msg = Message(role="tool", tool_call_id="tc_1", content="")
@@ -116,9 +112,11 @@ class TestMessageToOpenai:
         """Full real-world scenario: reasoning + content + tool_calls all at once."""
         msg = Message(
             role="assistant",
-            reasoning_content="Let me update the plan.",
-            content="I found the issue.",
-            tool_calls=[ToolCall(id="tc_3", name="TodoWrite", arguments={"todos": []})],
+            content_blocks=[
+                ThinkingBlock(thinking="Let me update the plan."),
+                TextBlock(text="I found the issue."),
+                ToolUseBlock(id="tc_3", name="TodoWrite", input={"todos": []}),
+            ],
         )
         o = msg.to_openai()
         assert o["content"] == "I found the issue."
@@ -152,16 +150,21 @@ class TestMessageToOpenai:
             Message(role="user", content="Analyze this code"),
             Message(
                 role="assistant",
-                content="I'll look at it.",
-                reasoning_content="Thinking about approach...",
-                tool_calls=[
-                    ToolCall(
-                        id="call_abc", name="Bash", arguments={"command": "cat file.py"}
-                    )
+                content_blocks=[
+                    ThinkingBlock(thinking="Thinking about approach..."),
+                    TextBlock(text="I'll look at it."),
+                    ToolUseBlock(
+                        id="call_abc", name="Bash", input={"command": "cat file.py"}
+                    ),
                 ],
             ),
             Message(role="tool", tool_call_id="call_abc", content="file contents here"),
-            Message(role="assistant", content="Here's my analysis: the code is fine."),
+            Message(
+                role="assistant",
+                content_blocks=[
+                    TextBlock(text="Here's my analysis: the code is fine.")
+                ],
+            ),
         ]
 
         openai_msgs = [m.to_openai() for m in messages]

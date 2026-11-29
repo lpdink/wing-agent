@@ -7,7 +7,7 @@ history.jsonl 的混合日志承担，遗留快照文件不读不写不删）：
     <root>/<session_id>/
     ├── metadata.json        SessionMetadata（exclude_none）
     ├── history.jsonl        append-only 混合记录（Message + 事件，每行一条 dict + ts）
-    ├── media/<sha256>       session 私有媒体对象（内容寻址；会话自包含的关键）
+    ├── media/<sha256>       session 私有媒体对象（内容寻址；会话自包含的唯一落点）
     ├── files/<name>         session 私有用户文件（按名寻址；同名异字节带 -N 后缀）
     ├── <aux-key>.json       aux kv（如 pending_compact.json）
     └── subagents/           遗留：旧子 agent 历史（写入方已删除；不再写入，现有数据不读不删）
@@ -16,8 +16,6 @@ history.jsonl 的混合日志承担，遗留快照文件不读不写不删）：
     ├── index.json           归档索引（条目 = 归档时刻的事实快照；列表的唯一读取口）
     └── <session_id>/        被归档的会话目录（结构与 live 区一致，字节不变）
 
-    <root>/.media/<id[:2]>/<id>   遗留共享媒体池（**只读**：老会话的引用仍解析
-                                  到这里；读 miss 时物化进会话目录。不删、不写）
 """
 
 from __future__ import annotations
@@ -246,7 +244,6 @@ class FileSessionStore(SessionStore):
     _METADATA = "metadata.json"
     _MEDIA_DIR = "media"
     _FILES_DIR = "files"
-    _LEGACY_MEDIA_DIR = ".media"
     _ARCHIVE_DIR = ".archive"
     _ARCHIVE_INDEX = "index.json"
 
@@ -338,14 +335,6 @@ class FileSessionStore(SessionStore):
             / validate_media_id(media_id)
         )
 
-    def _legacy_media_path(self, media_id: str) -> Path:
-        """遗留共享池路径：<root>/.media/<id[:2]>/<id>（只读兼容，永不写入）。
-
-        id 校验必须发生在拼接路径之前——它是文件名本身，脏 id 即路径穿越。
-        """
-        safe_id = validate_media_id(media_id)
-        return self._root / self._LEGACY_MEDIA_DIR / safe_id[:2] / safe_id
-
     def write_media(self, session_id: str, media_id: str, data: bytes) -> None:
         """原子写入会话媒体目录（幂等：内容寻址下已存在即同内容，跳过）。
 
@@ -359,76 +348,25 @@ class FileSessionStore(SessionStore):
         atomic_write_bytes(path, data)
 
     def read_media(self, session_id: str, media_id: str) -> bytes | None:
-        """读取媒体字节：会话目录优先，miss 回退老池并物化（best-effort）。"""
+        """读取该会话的媒体字节（缺对象返回 None）。"""
         path = self._media_path(session_id, media_id)
-        if path.exists():
-            try:
-                return path.read_bytes()
-            except OSError as e:
-                # 损坏/权限问题按"读不到"降级（序列化侧转占位文本），不打断请求。
-                log.warning(f"Failed to read media '{media_id}' at {path}: {e}")
-                return None
-        data = self._read_legacy_media(media_id)
-        if data is not None:
-            # 物化失败时，当前读取仍可使用老池字节。
-            self._materialize_into(session_id, media_id, path, data)
-        return data
+        if not path.exists():
+            return None
+        try:
+            return path.read_bytes()
+        except OSError as e:
+            # 损坏/权限问题按"读不到"降级（序列化侧转占位文本），不打断请求。
+            log.warning(f"Failed to read media '{media_id}' at {path}: {e}")
+            return None
 
     def media_exists(self, session_id: str, media_id: str) -> bool:
-        """对象是否可寻址（会话目录或老池任一存在）。纯查询，不物化。"""
-        return (
-            self._media_path(session_id, media_id).exists()
-            or self._legacy_media_path(media_id).exists()
-        )
+        """对象是否可寻址。纯查询。"""
+        return self._media_path(session_id, media_id).exists()
 
     def media_path(self, session_id: str, media_id: str) -> str | None:
-        """对象的本地绝对路径（会话目录优先、老池兜底）；不可寻址为 None。
-
-        纯查询（不物化）：物化时机统一归加载路径与读路径。
-        """
+        """对象的本地绝对路径；不存在为 None。纯查询。"""
         path = self._media_path(session_id, media_id)
-        if path.exists():
-            return str(path)
-        legacy = self._legacy_media_path(media_id)
-        return str(legacy) if legacy.exists() else None
-
-    def materialize(self, session_id: str, media_id: str) -> bool:
-        """把老池对象幂等复制进会话目录（见 SessionStore.materialize）。"""
-        target = self._media_path(session_id, media_id)
-        if target.exists():
-            return True  # 快路径：对象已在会话目录，不碰老池
-        data = self._read_legacy_media(media_id)
-        return data is not None and self._materialize_into(
-            session_id, media_id, target, data
-        )
-
-    def _read_legacy_media(self, media_id: str) -> bytes | None:
-        legacy = self._legacy_media_path(media_id)
-        if not legacy.exists():
-            return None
-        try:
-            return legacy.read_bytes()
-        except OSError as e:
-            log.warning(f"Failed to read media '{media_id}' at {legacy}: {e}")
-            return None
-
-    def _materialize_into(
-        self, session_id: str, media_id: str, target: Path, data: bytes
-    ) -> bool:
-        """（内部）把字节原子写进会话媒体目录（失败 WARN + False，不抛）。
-
-        不做内容校验：老池对象在首写时已校验（``validate_media_content``），
-        物化只保证"读回什么就存什么"——与读路径的字节等价是迁移的正确性要求。
-        """
-        try:
-            atomic_write_bytes(target, data)
-            return True
-        except OSError as e:
-            log.warning(
-                f"Failed to materialize media '{media_id}' into session "
-                f"'{session_id}' at {target}: {e} (legacy copy remains readable)"
-            )
-            return False
+        return str(path) if path.exists() else None
 
     # ── 用户文件（按名寻址，session 私有）─────────
 
@@ -608,12 +546,11 @@ class FileSessionStore(SessionStore):
 
         目录名不过 session id 闸门的一律跳过：它们不是会话（也无法经任何
         API 寻址——解析闸门同样拒绝），可能只是 root 里的杂物，或是存储
-        自己的点命名空间（``.media`` 遗留媒体池）。闸门只防穿越与卫生，因此
+        自己的点命名空间（``.archive``）。闸门只防穿越与卫生，因此
         "点开头 / 含 ``..`` / 控制字符 / 超长"之外的名字都可能是合法会话
         （编排方可自带 UUID 等任意 id）。
         标题回退从 history.jsonl 提取第一条 user 消息；history.jsonl 不可读
         时仍列出该 session（first_user_message 为 None）。
-        遗留的 newest.json 文件不读不删（快照已废弃）。
         """
         if not self._root.exists():
             return []

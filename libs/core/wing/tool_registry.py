@@ -176,24 +176,24 @@ class ToolRegistry:
         return decorator
 
     def _is_agent_type(self, t: Any) -> bool:
-        """Detect injectable context parameter (ToolContext or legacy WingAgent)."""
+        """Detect injectable context parameter (``ToolContext``)."""
         if t is None:
             return False
 
-        _INJECTABLE_NAMES = ("WingAgent", "ToolContext")
+        injectable = "ToolContext"
 
         if isinstance(t, str):
-            return any(n in t for n in _INJECTABLE_NAMES)
+            return injectable in t
 
         if isinstance(t, ForwardRef):
-            return any(n in t.__forward_arg__ for n in _INJECTABLE_NAMES)
+            return injectable in t.__forward_arg__
 
         origin = get_origin(t)
         if origin is Union or isinstance(t, UnionType):
             return any(self._is_agent_type(a) for a in get_args(t))
 
         try:
-            return t.__name__ in _INJECTABLE_NAMES
+            return bool(t.__name__ == injectable)
         except AttributeError:
             return False
 

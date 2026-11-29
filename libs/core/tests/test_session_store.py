@@ -89,10 +89,10 @@ class TestMetadata:
         assert loaded.provider_name is None
 
 
-class TestFileCompat:
-    """文件后端专属：老格式与未知字段兼容。"""
+class TestFileEdges:
+    """文件后端专属：未知字段忽略与损坏文件降级。"""
 
-    def test_legacy_metadata_unknown_fields(self, tmp_path: Path):
+    def test_metadata_unknown_fields_ignored(self, tmp_path: Path):
         root = tmp_path / "sessions"
         sid = "20260101-000000-aaaaaaaa"
         session_dir = root / sid

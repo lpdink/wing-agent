@@ -34,7 +34,13 @@ class TestForkCarriesEvents:
         seed_messages(source, "hello", "hi")
         # 在 fork 点之前落盘事件节点（模拟工具执行期间的 diff）
         source.agent.sink.emit(
-            DiffContentEvent(path="f.txt", new_text="content", tool_call_id="tc-1")
+            DiffContentEvent(
+                old_start_line=1,
+                new_start_line=1,
+                path="f.txt",
+                new_text="content",
+                tool_call_id="tc-1",
+            )
         )
         cm.add_message(Message(role="user", content="question"))
 
@@ -212,18 +218,20 @@ class TestResumeTemplate:
             )
 
     @pytest.mark.asyncio
-    async def test_resume_legacy_metadata_falls_back_default(self, tmp_path: Path):
-        """老 metadata（无 template_name）回退默认模板。"""
+    async def test_resume_metadata_without_template_falls_back_default(
+        self, tmp_path: Path
+    ):
+        """没有 template_name 的 metadata 回退默认模板。"""
         store = FileSessionStore(tmp_path / "sessions")
         sm = SessionManager({"file": store})
         session = materialize(sm.create_session())
         seed_messages(session, "hello")
         materialize(session)
-        # 抹掉 template_name 模拟老数据
+        # 抹掉 template_name（从未显式选过模板）
         meta = store.load_metadata(session.session_id)
         assert meta is not None
         meta.template_name = None
-        meta.session_name = "legacy"
+        meta.session_name = "renamed"
         store.save_metadata(session.session_id, meta)
 
         del sm._sessions[session.session_id]
@@ -231,13 +239,12 @@ class TestResumeTemplate:
         assert resumed.template_name == "default"
 
 
-class TestLegacyCompat:
-    """重构前磁盘布局零迁移兼容。"""
+class TestHandWrittenSparseSession:
+    """手写的稀疏 metadata（缺席即默认）与规范形 history 一样可 resume / 列表。"""
 
     @pytest.mark.asyncio
-    async def test_resume_legacy_session_layout(self, tmp_path: Path):
-        """手工构造重构前的老 session（history.jsonl + 老格式 metadata.json），
-        resume 与 list 行为正确。"""
+    async def test_resume_sparse_metadata_session(self, tmp_path: Path):
+        """手工构造一个只带 name / workspace 的会话（无 template_name 等可选字段）。"""
         import json
         from uuid import uuid4
 
@@ -246,13 +253,11 @@ class TestLegacyCompat:
         session_dir = root / sid
         session_dir.mkdir(parents=True)
 
-        # 老格式 metadata：无 template_name / forked_from 字段
         (session_dir / "metadata.json").write_text(
             json.dumps({"session_name": "old session", "workspace": "/tmp/oldws"}),
             encoding="utf-8",
         )
 
-        # history.jsonl：两条链式消息（ts 为老格式附加字段）
         u1, u2 = str(uuid4()), str(uuid4())
         records = [
             {
@@ -265,7 +270,7 @@ class TestLegacyCompat:
             },
             {
                 "role": "assistant",
-                "content": "hi",
+                "content_blocks": [{"type": "text", "text": "hi"}],
                 "uuid": u2,
                 "parent_uuid": u1,
                 "unzip_last_uuid": None,

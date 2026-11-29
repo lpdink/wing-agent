@@ -21,6 +21,7 @@ import uuid as uuid_mod
 from datetime import datetime
 from typing import Any, Generic, Iterator, List, Type, TypeVar, Union, overload
 
+from wing.common.logger import log as logger
 from wing.schema import ChainNode, Message
 from wing.store import MessageLog, canonical_record
 
@@ -180,8 +181,9 @@ class TrackedList(Generic[T]):
         2. 从内存 map 重建活跃链（trace_chain）——事件节点与消息同链
 
         记录按流式消费（``MessageLog.iter_all``）：raw dict 列表与类型化对象
-        不同时整份在世——MiB 级历史的装载峰值因此显著下降。逐条容错不变
-        ——未知事件 type 跳过、校验失败的记录跳过。
+        不同时整份在世——MiB 级历史的装载峰值因此显著下降。逐条容错：未知事件
+        type 静默跳过（前向容忍），校验失败的记录跳过并留一行 WARN（它会让其上
+        游的链前缀断开，不能无声）。
         """
         from wing.event import EVENT_TYPES
 
@@ -196,7 +198,19 @@ class TrackedList(Generic[T]):
                     item: ChainNode = event_cls.model_validate(record)
                 else:
                     item = item_type.model_validate(record)
-            except Exception:
+            except Exception as e:
+                # 读不回来的记录会切断它之前的链前缀（重放缺一片），所以留一行可
+                # grep 的 WARN；未知事件 type 走上面的静默跳过（前向容忍）。
+                kind = (
+                    f" type={record.get('type')!r}"
+                    if record.get("role") == "event"
+                    else ""
+                )
+                logger.warning(
+                    f"history record skipped (unreadable):"
+                    f" role={record.get('role')!r} uuid={record.get('uuid')!r}{kind}:"
+                    f" {str(e).splitlines()[0]}"
+                )
                 continue
             # 恢复路径把事件与消息混排进同一条链（T 在此退化为 ChainNode）
             tl._update_memory(item)  # ty: ignore[invalid-argument-type]

@@ -251,7 +251,7 @@ class CreateSessionResponse(BaseModel):
         default=None,
         description=(
             "**读回的**父会话 id（血缘——不是请求值的回声，同 tags 的读回惯例）："
-            "None = 该会话无父（根会话 / 旧网关不带此字段），调用方据此对账请求是否"
+            "None = 该会话无父（根会话），调用方据此对账请求是否"
             "被记录。收养路径请求里的 parent 被忽略（resume 语义），这里反映的是"
             "**既有记录**。"
         ),

@@ -134,8 +134,8 @@ def test_prune_older_than_retention(tmp_path: Path, _restore_logger) -> None:
     cutoff = today - timedelta(days=RETENTION_DAYS - 1)
 
     expired = [
-        tmp_path / "wing_2026-08-30.log",  # current naming, too old
-        tmp_path / "wing_2026-08-31-01-02-03.log",  # legacy per-process naming
+        tmp_path / "wing_2026-08-30.log",  # too old
+        tmp_path / "wing_2026-08-31.log",  # too old (one day younger)
     ]
     kept = [
         tmp_path / f"wing_{cutoff:%Y-%m-%d}.log",  # exactly on the cutoff
@@ -166,7 +166,7 @@ def test_malformed_date_names_never_crash(tmp_path: Path, _restore_logger) -> No
     malformed = [
         "wing_2026-13-45.log",  # month 13, day 45
         "wing_2026-02-30.log",  # Feb 30
-        "wing_2026-13-45-01-02-03.log",  # legacy per-process shape
+        "wing_2026-09-08-01-02-03.log",  # 非本版本的日志命名 → 外来文件
     ]
     for name in malformed:
         (tmp_path / name).write_text("", encoding="utf-8")

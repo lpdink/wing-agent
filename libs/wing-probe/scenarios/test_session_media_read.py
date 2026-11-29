@@ -12,14 +12,14 @@
   结构化 ``error="session_archived"``（可行动提示，与"真不存在"区分）；
 - **不水合**：被逐出的会话读自己的图照常 200，且读完之后**仍不在内存**
   （``/api/session/list`` 里仍是 ``inactive``）——读图不该把冷会话翻成活跃；
-- **老池回退 + 物化**：只有 ``.media/<id[:2]>/<id>`` 有对象时照常可读，且读路径把
-  它幂等物化进 ``<sid>/media/``（既有存储契约）；
+- **只认会话目录**：``<sid>/media/<id>`` 之外的同名对象（如 root 下的 ``.media/``）
+  不算数——404，且不会在读取路径上被搬进会话目录；
 - **memory 后端天然可读**：字节在进程内桶里 → 200 + 字节相等（不是 404 面）；
 - **鉴权开启时 `?api_key=` 可读**：``<img>`` 标签带不了请求头，query key 是这条
   通道的存在前提（与 WS 既有模式一致）；无 key / 坏 key 仍 401。
 
 断言锚定三个取证面：**HTTP 响应**（状态码 / 头 / 字节，留档在 ``http.calls``）、
-**文件系统**（对象落点与物化）、**列表投影**（inactive 痕迹）。图片字节由场景现场
+**文件系统**（对象落点）、**列表投影**（inactive 痕迹）。图片字节由场景现场
 生成（stdlib zlib + struct 构造的合法 PNG），独立成文件、不 import 其它场景模块。
 """
 
@@ -270,41 +270,27 @@ async def test_evicted_session_can_read_without_being_hydrated(probe: Probe) -> 
     )
 
 
-# ── 场景 5：老池回退 + 物化 ─────────────────────────────────────
+# ── 场景 5：会话目录之外的对象不算数 ─────────────────────────────
 
 
 @pytest.mark.probe_env(models=[MEDIA_SPEC])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_legacy_pool_object_is_served_and_materialized(probe: Probe) -> None:
-    """只有老共享池有对象时照常可读；读路径把它幂等物化进会话目录。"""
+async def test_object_outside_session_dir_is_not_served(probe: Probe) -> None:
+    """媒体只从会话目录读：root 下别处的同名对象既不可读，也不会被搬进来。"""
     session = await seed(probe)
     data = png(2, 2, tint=0x88)
     media_id = sha256(data)
-    legacy = probe.env.sessions_path / ".media" / media_id[:2] / media_id
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    legacy.write_bytes(data)
-    target_dir = media_dir(probe, session.session_id)
-    assert not target_dir.exists()
+    stray = probe.env.sessions_path / ".media" / media_id[:2] / media_id
+    stray.parent.mkdir(parents=True, exist_ok=True)
+    stray.write_bytes(data)
 
-    # 普通文件占用目录路径时无法物化，HTTP 仍能返回已读取的老池对象。
-    blocker = b"not a media directory"
-    target_dir.write_bytes(blocker)
-    call, body = await read_media(probe, session.session_id, media_id)
-    assert call.status == 200, call.render()
-    assert body == data
-    assert target_dir.read_bytes() == blocker
-    target_dir.unlink()
+    with pytest.raises(DriverHttpError) as failure:
+        await read_media(probe, session.session_id, media_id)
 
-    call, body = await read_media(probe, session.session_id, media_id)
-
-    assert call.status == 200, call.render()
-    assert body == data
-    assert (media_dir(probe, session.session_id) / media_id).read_bytes() == data, (
-        "老池对象没有被物化进会话目录"
-    )
-    # 老池只读不删（既有契约）：读完之后两份都在。
-    assert legacy.read_bytes() == data
+    assert failure.value.status == 404, failure.value.call.render()
+    assert not (media_dir(probe, session.session_id) / media_id).exists()
+    assert stray.read_bytes() == data  # 不删、不搬、不认
 
 
 # ── 场景 6：memory 后端天然可读 ─────────────────────────────────

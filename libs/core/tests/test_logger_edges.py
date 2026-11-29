@@ -278,12 +278,15 @@ class TestSetupLogger:
         assert "loop fallback" in text
 
 
-def test_expired_dates_are_parsed_from_legacy_names(tmp_path: Path):
-    """旧的按进程命名（wing_YYYY-MM-DD-HH-MM-SS.log）也能被清理识别。"""
+def test_expired_daily_logs_are_pruned(tmp_path: Path):
+    """当前日命名的过期文件被清理；非本版本的命名是外来文件，原地不动。"""
     today = date(2026, 1, 10)
-    legacy = tmp_path / "wing_2026-01-01-12-30-45.log"
-    legacy.write_text("old", encoding="utf-8")
+    expired = tmp_path / "wing_2026-01-01.log"
+    expired.write_text("old", encoding="utf-8")
+    foreign = tmp_path / "wing_2026-01-01-12-30-45.log"
+    foreign.write_text("foreign", encoding="utf-8")
 
     _prune_old_logs(tmp_path, today - timedelta(days=0))
 
-    assert not legacy.exists()
+    assert not expired.exists()
+    assert foreign.exists()

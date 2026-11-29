@@ -44,7 +44,8 @@
 
 - **`chain → store.base.MessageLog`、`chain → event.EVENT_TYPES`**：链拓扑引擎把 I/O 全部委托
   `MessageLog` 抽象，并按 `role` 分发事件记录——这两条上向边是 chain 的设计依赖。
-  `chain` 在层次表里标 L1，但**不受 R5 叶子约束**（07 已迁出 `wing/common/`，自然解除）。
+  `chain` 在层次表里标 L1，但**不受 R5 叶子约束**——R5 按物理路径判定，`chain.py` 不在叶子组里
+  （`wing/common/**` / `wing/media*` / `wing/schema*`），它依赖 `logger` 不违反任何规则。
 - **`runtime` / `background` 的 gateway 依赖**：R1 豁免（L4 内部依赖）。
   `AgentOverride` 已于 07 归位 `wing.session.override`（域层类型不再住在传输层）；
   豁免本身保留——R1 的豁免集精确为 `{gateway, runtime, background}`（`system` 不在内）。

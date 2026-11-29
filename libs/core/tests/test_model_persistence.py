@@ -357,17 +357,17 @@ class TestPersistFailureIsBestEffort:
         assert any("model record not persisted" in r.getMessage() for r in wing_logs)
 
 
-class TestCompatibility:
-    """旧数据与「未显式动作不写记录」。"""
+class TestSparseMetadata:
+    """稀疏 metadata（缺席即默认）与「未显式动作不写记录」。"""
 
     @pytest.mark.asyncio
-    async def test_legacy_metadata_resumes_with_template_model(self, sm, root):
+    async def test_metadata_without_model_resumes_with_template_model(self, sm, root):
         template_model = sm.template_manager.default.model
         session = materialize(sm.create_session())
         sid = session.session_id
         seed_messages(session, "hello")
 
-        # 模拟模型字段引入前写下的 metadata
+        # 手写一份没有模型字段的 metadata（从未显式切过模型）
         (root / sid / "metadata.json").write_text(
             json.dumps({"session_name": "old"}), encoding="utf-8"
         )

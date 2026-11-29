@@ -68,17 +68,27 @@ PYTEST_WORKER_ARGS = $(if $(filter 1,$(PYTEST_WORKERS)),,--dist loadfile -n $(PY
 
 # 本地日常：不带覆盖率（`--cov` 让同一套用例多花 ~10s）。覆盖率数据只有 CI 的
 # patch 门禁与 PR 评论要，走 test-python-cov。
+#
+# `libs/wing_hooks` 也在门禁里，但**独立进程**跑：它是独立包（不在 uv workspace
+# 成员里），hook 与 core 的事件/序列化边界强耦合——不纳入就会在 core 改动打挂它时
+# 无人发现；而它与 core 同进程会互相污染全局 EventBus / hooks 注册表（见
+# libs/wing_hooks/tests/conftest.py）。
 test-python:
+	uv run pytest libs/wing_hooks/tests/ $(PYTEST_WORKER_ARGS)
 	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ $(PYTEST_WORKER_ARGS)
 
 test-python-cov:
-	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ --cov $(PYTEST_WORKER_ARGS)
+	uv run pytest libs/wing_hooks/tests/ --cov --cov-report= $(PYTEST_WORKER_ARGS)
+	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ --cov --cov-append \
+		$(PYTEST_WORKER_ARGS)
 
 # 覆盖率 HTML 报告（本地排查用；总量口径见 pyproject 的 [tool.coverage.*] ——
 # 总量只作参考，PR 门禁是增量覆盖率：make patch-cov-python）
 test-python-html:
-	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ --cov \
-		--cov-report=term-missing --cov-report=html:target/coverage-python
+	uv run pytest libs/wing_hooks/tests/ --cov --cov-report= $(PYTEST_WORKER_ARGS)
+	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ --cov --cov-append \
+		--cov-report=term-missing --cov-report=html:target/coverage-python \
+		$(PYTEST_WORKER_ARGS)
 
 # 确定性集成测试（假 Provider + 临时 WING_HOME，离线、无外部 API key）。
 # 场景见 libs/wing-probe/scenarios/，说明见 docs/dev/probe-testing.md。

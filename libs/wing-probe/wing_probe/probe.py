@@ -608,7 +608,7 @@ class Probe:
         return [DUMP_REQUESTS]
 
     def _disk_session_dirs(self) -> list[tuple[str, Path]]:
-        """磁盘上的**会话**目录（去掉存储保留的点命名空间：``.media`` / ``.archive``）。
+        """磁盘上的**会话**目录（去掉存储保留的点命名空间：``.archive``）。
 
         ``_session_dirs()`` 是「现场真相」（dump 连非会话目录一起收），这里要的是
         「该跑不变量的会话集」：点前缀是存储的保留命名空间（``store/file.py``），

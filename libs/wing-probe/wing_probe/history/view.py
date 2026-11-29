@@ -119,7 +119,11 @@ def describe_record(
     line: int | None = None,
     limit: int = 120,
 ) -> str:
-    """失败报告用的一条记录描述（含角色 / uuid / 内容摘要 / 链定位）。"""
+    """失败报告用的一条记录描述（含角色 / uuid / 内容摘要 / 链定位）。
+
+    摘要按块数组现算（``_record_label``）：失败报告里既会出现事实视图的记录，
+    也会出现 ``records`` 里的原始记录。
+    """
     parts: list[str] = []
     if line is not None:
         parts.append(f"line {line}")
@@ -133,10 +137,17 @@ def describe_record(
             if isinstance(value, str) and value:
                 parts.append(f"{key}={truncate(value, limit)!r}")
     else:
+        # 标签同时服务事实视图（已补派生字段）与原始记录（`records`，只有
+        # blocks）——先取存储值，缺失时按块数组现算（一次算完，两个字段共用）。
+        derived = derive_flat_fields(record)
         content = record.get("content")
+        if content is None:
+            content = derived.get("content")
         if isinstance(content, str) and content:
             parts.append(f"content={truncate(content, limit)!r}")
         calls = record.get("tool_calls")
+        if calls is None:
+            calls = derived.get("tool_calls")
         if isinstance(calls, list) and calls:
             names: list[str] = []
             for call in calls:
@@ -194,10 +205,9 @@ def _normalize_blocks(blocks: Any) -> Any:
 def derive_flat_fields(record: Mapping[str, Any]) -> dict[str, Any]:
     """assistant 记录的派生扁平字段（镜像实现：``content_blocks`` 是唯一真相）。
 
-    落盘只存事实：assistant 记录不再携带 ``content`` / ``reasoning_content`` /
+    落盘只存事实：assistant 记录不携带 ``content`` / ``reasoning_content`` /
     ``tool_calls``（见 ``store/records.py`` 的 ``canonical_record``），读出来的值由实现按块
-    数组现算。断言口径必须同构——否则同一份上下文在"存量旧形态（带扁平字段）"
-    与"新记录（只带 blocks）"之间会呈现成两种语义。
+    数组现算。断言口径必须与实现同构——否则同一份上下文会呈现成两种语义。
 
     派生规则（与 ``Message.content`` / ``reasoning_content`` / ``tool_calls``
     逐字一致）：
@@ -207,7 +217,7 @@ def derive_flat_fields(record: Mapping[str, Any]) -> dict[str, Any]:
     - ``tool_calls``：``tool_use`` 块 → ``{id, name, arguments, arguments_error}``，
       无则 None。
 
-    记录没有 ``content_blocks`` 时返回空 dict（扁平字段就是它的事实）。
+    记录没有 ``content_blocks`` 时返回空 dict。
     """
     blocks = record.get("content_blocks")
     if not isinstance(blocks, list):
@@ -245,9 +255,8 @@ def derive_flat_fields(record: Mapping[str, Any]) -> dict[str, Any]:
 def _fill_derived_fields(record: Mapping[str, Any]) -> dict[str, Any]:
     """记录的**事实视图**：assistant 的派生扁平字段按 ``content_blocks`` 现算。
 
-    镜像实现的读取口径（``Message._route_flat``：**blocks 在则扁平字段忽略**，
-    blocks 缺才用扁平值）——存量记录同时带 blocks 与过时扁平值时，事实以
-    blocks 为准；没有 blocks 的记录（develop 基线格式）保留它自己的扁平字段。
+    镜像实现的读取口径（``Message._route_flat``：assistant 只认块数组）——
+    记录上残留的扁平值一律以 blocks 为准。
     """
     filled = dict(record)
     if filled.get("role") != "assistant":
@@ -262,7 +271,7 @@ def _normalize_tool_calls(calls: Any) -> Any:
     """tool_calls 归一化：``arguments`` 保持原样（dict / JSON 文本都不改写）。
 
     ``arguments`` 在历史记录里是已解析的 dict（``ToolCall.arguments``）；
-    手工构造的旧形态（JSON 文本）原样保留——参数合法性由
+    其它形态（如 JSON 文本）原样保留——参数合法性由
     :func:`wing_probe.history.invariants.assert_tool_pairing` 单独断言，
     这里只做比较口径的归一化。
     """
@@ -300,8 +309,7 @@ def message_semantics(record: Mapping[str, Any]) -> dict[str, Any]:
     ``scenarios/test_rewind.py`` 直接对**原始记录**断言。
 
     assistant 的派生扁平字段先按 ``content_blocks`` 补齐（见
-    :func:`derive_flat_fields`）：存量旧形态与新的规范形因此呈现同一份事实，
-    "fork 复制前缀 vs 源前缀"这类对账不会因落盘形态不同而误报。
+    :func:`derive_flat_fields`）：记录与实现因此呈现同一份事实。
     """
     record = _fill_derived_fields(record)
     blocks = record.get("content_blocks")

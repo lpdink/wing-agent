@@ -14,9 +14,18 @@ import pytest
 from wing.agent import InactiveFeedbackWaiterError, WingAgent
 from wing.agent.tool_executor import _current_tool_call_id
 from wing.common.utils import InvalidInputError
-from wing.event import AskEvent
+from wing.event import AskEvent, AskOption, AskQuestion
 from wing.request_context import set_request_context, reset_request_context
 from wing.runtime import WingRuntime
+
+
+#: 提问载荷（线上形状的唯一声明在 ``event.react.AskQuestion``）。
+_QUESTION = AskQuestion(
+    id="q1",
+    header="Proceed",
+    question="proceed?",
+    options=[AskOption(label="y"), AskOption(label="n")],
+).model_dump(by_alias=True, exclude_none=True)
 
 
 @pytest.fixture
@@ -30,7 +39,7 @@ async def _ask(agent: WingAgent, tc_id: str, timeout: float = 1.0) -> str:
     token = _current_tool_call_id.set(tc_id)
     try:
         return await agent.ask_feedback(
-            AskEvent(question="proceed?", choices=["y", "n"], required=True),
+            AskEvent(questions=[_QUESTION]),
             timeout=timeout,
         )
     finally:

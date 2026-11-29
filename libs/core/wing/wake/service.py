@@ -478,8 +478,6 @@ class WakeService:
                 session_id=trigger.source_session_id or "",
                 tool_call_id=event.tool_call_id,
                 questions=event.questions,
-                question=event.question,
-                choices=event.choices,
             )
         content = envelope.session_payload(trigger, envelope_text)
         if not await self._deliver(trigger, content):

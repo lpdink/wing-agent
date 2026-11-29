@@ -329,14 +329,14 @@ async def read_session_media(
 ) -> Response:
     """按 id 读取会话媒体对象的**原始字节**（图片预览的字节源，非 JSON）。
 
-    响应头：``Content-Type`` 由字节嗅探（池里只有四种受支持图片，magic bytes 就是
+    响应头：``Content-Type`` 由字节嗅探（支持的就是四种图片格式，magic bytes 就是
     事实）+ ``ETag``（= media id，内容寻址 ⇒ 字节永不变更）+ ``Cache-Control: private,
     max-age=31536000, immutable`` + ``X-Content-Type-Options: nosniff``。
 
     非法 ``media_id``（不是 64 位小写 hex）与对象不存在同价（404）：闸门在
     ``store.read_media`` 的路径拼接之前（防路径穿越），路由把它的 ``ValueError``
     折成同一个 404。**不水合**已逐出会话（与上传 / tag 同款纯解析）——读一张图不该
-    把 inactive 会话翻成活跃；老池对象走 ``store.read_media`` 的既有回退 + 物化路径。
+    把 inactive 会话翻成活跃；字节只从 ``<sessions-root>/<sid>/media/`` 读。
     归档命中的 ``SessionArchivedError`` 刻意逃逸（app handler 回 404 +
     ``session_archived``）。
     """
@@ -353,7 +353,7 @@ async def read_session_media(
         raise HTTPException(status_code=404, detail="media not found")
     return Response(
         content=data,
-        # 嗅探失败（老池里不可识别的手工对象）如实回落——不猜 mime，也不拒绝可读字节。
+        # 嗅探失败（非四种受支持格式的字节）如实回落——不猜 mime，也不拒绝可读字节。
         media_type=sniff_image_mime(data) or "application/octet-stream",
         headers={
             "ETag": f'"{media_id}"',

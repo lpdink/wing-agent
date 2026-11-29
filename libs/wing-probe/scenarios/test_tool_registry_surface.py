@@ -3,17 +3,16 @@
 两条相关但**不同**的路径：
 
 - **配置路径**（`agents[].tools`，`AgentTemplate.from_agent_config`）：不可解析的名字
-  **静默丢弃**——存量配置里留着已删除的工具名（历史包袱）不该让会话起不来，这是
-  "删除工具"这一行为变化的**向后兼容契约**；声明集因此恒等于"配置名 ∩ 注册表名"，
+  **静默丢弃**——配置里留着已退役的工具名不该让会话起不来；声明集因此恒等于
+  "配置名 ∩ 注册表名"，
   而注册表名由 `GET /api/tools` 实时给出（探针不写死任何名字清单）；
 - **显式覆盖路径**（`AgentOverride.tools` → `WingAgent.set_tools`）：**严格**——不可解析
   的名字是 400（"你要的东西不存在"是调用方的错误，不能静默吞掉）。
 
 断言面：`GET /api/tools`（注册表视图）、请求体声明集、HTTP 状态码、workspace 文件。
 
-> **删除钉子已落地**：本场景在集成分支上运行
-> （`03_delete_legacy_tools` 已并入），断言 `Explorer` / `BetterEdit` **不在**
-> 注册表里——两个名字在删除前后分别是"可解析"与"不可解析"，本文件两个方向都钉。
+> **删除钉子**：本场景断言 `Explorer` / `BetterEdit` **不在**注册表里——它们是已退役的
+> 工具名，配置里留着不再让会话起不来（静默丢弃），而显式覆盖路径仍严格拒绝。
 """
 
 from __future__ import annotations
@@ -26,13 +25,13 @@ from wing_probe import DriverHttpError, Probe, ToolCall, Turn
 from wing_probe.env import DEFAULT_AGENT_TOOLS
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
-TOLERANT_MODEL = "probe/registry-legacy-names"
+TOLERANT_MODEL = "probe/registry-retired-names"
 STRICT_MODEL = "probe/registry-unknown-override"
 
-#: 配置里的"存量名字"：两个真实工具名（`Explorer` / `BetterEdit`——删除落地前后
-#: 分别是"可解析"与"不可解析"，两种世界都要走通）+ 一个从来不存在的名字。
-LEGACY_NAMES = ("Explorer", "BetterEdit", "GhostTool")
-CONFIG_TOOLS = (*DEFAULT_AGENT_TOOLS, *LEGACY_NAMES)
+#: 配置里的"不可解析名字"：两个已退役的真实工具名（`Explorer` / `BetterEdit`）
+#: + 一个从来不存在的名字。
+RETIRED_NAMES = ("Explorer", "BetterEdit", "GhostTool")
+CONFIG_TOOLS = (*DEFAULT_AGENT_TOOLS, *RETIRED_NAMES)
 
 #: 工具真的跑过（"其余工具照常生效"）的 workspace 证据。
 WRITTEN_FILE = "registry-surface.txt"
@@ -47,7 +46,7 @@ async def _registry_names(probe: Probe) -> set[str]:
 @pytest.mark.probe_env(models=[TOLERANT_MODEL], tools=list(CONFIG_TOOLS))
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_config_legacy_tool_names_are_tolerated(probe: Probe) -> None:
+async def test_config_retired_tool_names_are_tolerated(probe: Probe) -> None:
     """配置路径：不可解析的工具名静默忽略，其余工具照常生效（红线）。
 
     WHEN `agents[0].tools` 里混进 `Explorer` / `BetterEdit` / `GhostTool`

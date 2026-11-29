@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid as _uuid
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from wing.schema import MediaRef, usage_wire
 
@@ -93,11 +93,10 @@ class ToolCallResultEvent(WingEvent):
     tool_result: str
     tool_success: bool
     model: str = ""
-    tool_media: list[dict] = Field(default_factory=list)
+    tool_media: list[dict]
     """工具结果携带的图片引用（MediaRef.model_dump() 列表）。
 
-    只服务直播/前端渲染与 probe 断言；字节不进事件（在 SessionStore）。
-    默认空列表——旧前端忽略新字段。"""
+    服务直播/前端渲染与 probe 断言；字节不进事件（在 SessionStore）。"""
     duration_ms: int | None = None
     """本次工具执行的时长（毫秒；工具执行器测量）。
 
@@ -137,7 +136,7 @@ class LLMCallMetricsEvent(WingEvent):
     persist: ClassVar[bool] = False
     model: str = ""
     provider: str = ""
-    """本次调用实际使用的 provider 名（池条目的 name）。空串 = 未填（旧构造方）。"""
+    """本次调用实际使用的 provider 名（池条目的 name）。空串 = 构造方未填。"""
     prompt_tokens: int
     completion_tokens: int
     cached_tokens: int
@@ -164,20 +163,43 @@ class LLMCallMetricsEvent(WingEvent):
     """分叉处的段 label（如 `skills:pdf-tools`）。空串 = 本次没有分叉。"""
 
 
+class AskOption(BaseModel):
+    """提问的一个可选项：label（回写值）+ 可选的长描述。"""
+
+    label: str
+    description: str = ""
+
+
+class AskQuestion(BaseModel):
+    """一条提问的形状声明——两个产出方（AskUserQuestion 工具与 Bash 确认）共用。
+
+    ``AskEvent.questions`` 的元素是它的 ``model_dump(by_alias=True)``：``multiSelect``
+    的 camelCase 是 wire 键。事件字段本身保持 ``list[dict]``（wire 直通，不二次编码）。
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    header: str = ""
+    question: str
+    multi_select: bool = Field(default=False, alias="multiSelect")
+    options: list[AskOption] = Field(default_factory=list)
+
+
 class AskEvent(WingEvent):
+    """一次提问（Bash 危险命令确认与 AskUserQuestion 工具共用同一形状）。
+
+    每条 question 由 :class:`AskQuestion` 声明（id / header（tab 短标签）/
+    question / multiSelect / options[{label, description}]）。前端渲染为可交互
+    面板，回复文本为 `header: answer` 逐行（多选 = 逗号连接的选项 label 原文；
+    确认页 Cancel 发 ``ASK_CANCEL_TOKEN`` 哨兵）。
+    """
+
     type: Literal["ask"] = "ask"
     # 关联的工具调用 id。客户端回复时经 post(tool_call_id=...) 定向 resolve
     # 对应的 feedback waiter（并发 ask 场景下区分回复归属）。
     tool_call_id: str = ""
-    # Multi-question format (AskUserQuestion tool)：每条含 id / header（tab
-    # 短标签）/ question / multiSelect / options[{label, description}]。
-    # 前端渲染为可交互面板，回复文本为 `header: answer` 逐行（多选 = 逗号
-    # 连接的选项 label 原文；确认页 Cancel 发 ASK_CANCEL_TOKEN 哨兵）。
-    questions: list[dict] = Field(default_factory=list)
-    # Legacy single-question format (Bash dangerous command confirmation)
-    question: str = ""
-    choices: list[str] = Field(default_factory=list)
-    required: bool = False
+    questions: list[dict]
 
 
 class DoneEvent(WingEvent):
@@ -224,7 +246,7 @@ class UserMessagesDroppedEvent(WingEvent):
 
 
 class UserMessageAcceptedEvent(WingEvent):
-    """Per-input compatibility and accounting event after its batch commits."""
+    """Per-input accounting event after its batch commits."""
 
     type: Literal["user_message_accepted"] = "user_message_accepted"
     content: str
@@ -254,9 +276,9 @@ class DiffContentEvent(WingEvent):
     path: str
     old_text: str | None = None  # None 表示新文件（全绿）
     new_text: str
-    old_start_line: int = 1  # 窗口首行在旧修订版中的 1 起绝对行号
-    new_start_line: int = 1  # 窗口首行在新修订版中的 1 起绝对行号
-    tool_call_id: str = ""
+    old_start_line: int  # 窗口首行在旧修订版中的 1 起绝对行号
+    new_start_line: int  # 窗口首行在新修订版中的 1 起绝对行号
+    tool_call_id: str
 
 
 # ── Turn-level events (for stdio / SDK consumers) ──────────────────────

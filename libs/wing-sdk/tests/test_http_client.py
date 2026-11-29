@@ -4,8 +4,8 @@
   - 请求契约（路径 / body / query / header）：用记录型替身锁住，不需要真实网关；
   - 生命周期（api_key header、close、async with）：直接查 httpx.AsyncClient 的实例状态。
 
-协议里模型标识是单一引用词 `model_id`：客户端不得再发 legacy 的 `model` /
-`provider` 字段——网关对它们静默忽略，发了等于切换失效。
+协议里模型标识是单一引用词 `model_id`：客户端只发 `model_id`，不发调用名 /
+provider——切换只认引用词。
 """
 
 from __future__ import annotations

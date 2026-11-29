@@ -1,20 +1,16 @@
-"""媒体存储布局 probe 场景（01 storage_layout）。
+"""媒体存储布局 probe 场景。
 
-被守的语义（proposal D1：媒体对象是**会话私有**资产，session 自包含）：
+被守的语义（媒体对象是**会话私有**资产，session 自包含）：
 
-- **新写入**落 `<sessions-root>/<sid>/media/<sha256>`（老共享池 `.media/` 不再是
-  写入目标）；
+- **写入**只落 `<sessions-root>/<sid>/media/<sha256>`（root 下没有跨会话的池）；
 - **跨机器拷贝**：整个会话目录拷进一个**全新 WING_HOME / sessions-root**（新网关
   进程、新假 Provider）→ resume → 请求体里的 image part 解码后**逐字节 == 原文件**
-  ——对象只能来自会话目录（新环境里没有 `.media` 池）；
-- **老池兼容 + 物化**：老布局对象（`<root>/.media/<id[:2]>/<id>`）+ 引用它的历史
-  → 加载会话即把对象**物化**进会话目录（发消息之前就可断言）→ 请求照常带图；
-  老对象**不删**；
+  ——对象只能来自会话目录；
 - **fork 自包含**：fork 把被引用对象复制进子会话目录；删掉源会话的副本后，子会话
   请求仍成功（子目录独立可用）。
 
 断言只锚定三个取证面：**假 Provider 请求留档**（请求体 image part 的字节）、
-**文件系统**（对象落点 / 老池是否参与）、**history.jsonl**（引用 id）。图片字节由
+**文件系统**（对象落点）、**history.jsonl**（引用 id）。图片字节由
 场景现场生成（stdlib zlib + struct 构造的合法 PNG），独立成文件、不 import 其它
 场景模块（probe 场景之间零共享）。
 """
@@ -184,7 +180,7 @@ async def test_session_dir_copies_to_fresh_home_with_images(
     session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
     await session.chat("look")
 
-    # 前提：对象在会话目录内，老共享池整个不存在。
+    # 前提：对象在会话目录内，root 下没有跨会话的媒体池。
     source_object = media_object_path(probe, session.session_id, ref_id)
     assert source_object.read_bytes() == data, source_object
     assert not (probe.env.sessions_path / ".media").exists()
@@ -207,64 +203,6 @@ async def test_session_dir_copies_to_fresh_home_with_images(
         assert bearer_image_bytes(context.body) == [data], context.describe()
     finally:
         await other.stop()
-
-
-# ── 场景 B：老池兼容 + 物化 ───────────────────────────────────────
-
-
-@pytest.mark.probe_env(models=[VISION_SPEC], sessions=FAST_EVICTION)
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_legacy_pool_object_is_materialized_on_load(probe: Probe) -> None:
-    """老会话（对象只在 `<root>/.media/`）：加载即物化进会话目录，请求照常带图。
-
-    步骤：读图入库（新布局）→ 逐出内存态 → 把对象**搬到**老布局（模拟迁移前落盘
-    的老会话）→ resume → 发消息之前就能断言对象已回到 `<sid>/media/`（加载期物化）
-    → 请求体 image part 逐字节 == 原文件；老对象保留（永不删除）。
-    """
-    data = png(2, 2, tint=0x22)
-    write_image(probe, "old.png", data)
-    ref_id = media_id(data)
-
-    probe.register(
-        VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "old.png"})]),
-        Turn.of(text="seen"),
-        Turn.of(text="after migration"),
-    )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
-    await session.chat("look")
-
-    session_object = media_object_path(probe, session.session_id, ref_id)
-    assert session_object.read_bytes() == data, session_object
-
-    # 逐出：退订 → 状态转 inactive（磁盘成为唯一事实来源）。
-    driver = probe.driver_required
-    await driver.http.unsubscribe(session.session_id, driver.client_id)
-    await _wait_status(probe, session.session_id, "inactive")
-
-    # 模拟迁移前的老会话：对象搬到老共享池，会话目录里没有。
-    legacy = probe.env.sessions_path / ".media" / ref_id[:2] / ref_id
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(session_object), str(legacy))
-    assert session_object.exists() is False
-    assert legacy.read_bytes() == data
-
-    # 加载（resume）→ 物化：**发消息之前**对象已在会话目录里。
-    resumed = await probe.resume(session.session_id)
-    assert session_object.read_bytes() == data, sorted(
-        item.relative_to(probe.env.session_dir(session.session_id)).as_posix()
-        for item in probe.env.session_dir(session.session_id).rglob("*")
-    )
-    assert legacy.read_bytes() == data, "物化是复制：老对象不删"
-
-    # 请求照常带图，字节逐字节 == 原文件（resume 端点不代订阅；句柄已在驱动
-    # 注册表中，重新订阅才收得到本轮事件）。
-    await driver.http.subscribe(session.session_id, driver.client_id)
-    result = await resumed.chat("continue")
-    assert result.data["subtype"] == "success", result.data
-    context = probe.last_request(VISION_MODEL).context()
-    assert bearer_image_bytes(context.body) == [data], context.describe()
 
 
 # ── 场景 C：fork 自包含 ───────────────────────────────────────────
@@ -299,7 +237,7 @@ async def test_fork_copies_media_into_child(probe: Probe) -> None:
     # 独立副本（不是共享同一 inode）：子目录拷走即可用。
     assert child_object.stat().st_ino != source_object.stat().st_ino
 
-    # 破坏源会话的副本（老共享池也不存在）→ 子会话请求仍成功。
+    # 破坏源会话的副本（也没有别处可回退）→ 子会话请求仍成功。
     source_object.unlink()
     assert not (probe.env.sessions_path / ".media").exists()
 

@@ -1,13 +1,13 @@
 # wing/session/fork.py
-"""fork 的数据搬迁：记录前缀切片、链拓扑重映射、媒体对象复制与物化。
+"""fork 的数据搬迁：记录前缀切片、链拓扑重映射、媒体对象复制。
 
-全部是无 ``self`` 的纯函数（外加两个经 ``SessionStore`` 的 best-effort 复制），
+全部是无 ``self`` 的纯函数（外加一个经 ``SessionStore`` 的 best-effort 复制），
 与 ``SessionManager`` 的生命周期 / 逐出 / 归档簿记无关。共同前提：fork 与加载
 都是**读路径**——任何一条坏记录都不该炸掉整单（降级或跳过，见各函数说明）。
 
-``session.manager`` 转发 import 前四个（它自己调用 `_fork_slice` /
-`_remap_record_uuids` / `_materialize_loaded_media` / `_copy_session_media`），
-因此这四个名字在 ``wing.session.manager`` 命名空间里仍可达。
+``session.manager`` 转发 import 前三个（它自己调用 `_fork_slice` /
+`_remap_record_uuids` / `_copy_session_media`），因此这三个名字在
+``wing.session.manager`` 命名空间里仍可达。
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from uuid import uuid4
 
 from wing.common.logger import log
-from wing.schema import ChainNode, Message
+from wing.schema import Message
 from wing.store import SessionStore, canonical_record
 
 
@@ -94,8 +94,8 @@ def _remap_record_uuids(records: list[dict]) -> list[dict]:
     节点（删键 = 缺席即默认），也不留跨 session 的引用。
 
     ``canonical_record`` 让**复制也走落盘规范形**：fork 直接复用源记录的原始
-    dict（不经 ``TrackedList._to_record``），不过这一道，存量旧形态的冗余字段
-    （派生扁平字段 / null）就会被逐字节搬进子会话，越 fork 越多。
+    dict（不经 ``TrackedList._to_record``），不过这一道，冗余字段（派生扁平字段 /
+    null）就会被逐字节搬进子会话，越 fork 越多。
 
     只做**顶层浅拷贝**：重写的键都在顶层，而记录（含嵌套值）对读取方
     一律只读（``MessageLog`` 的记录契约：file 后端每次重新解析，memory
@@ -142,19 +142,6 @@ def _remap_record_uuids(records: list[dict]) -> list[dict]:
     return clones
 
 
-def _message_media_ids(nodes: Iterable[ChainNode]) -> list[str]:
-    """链节点引用的媒体 id（去重、保持出现序）。
-
-    ``ChainNode`` 家族里只有 ``Message`` 带 ``media``（事件没有）——按属性
-    探测，加载路径对两类记录混排的链无感。
-    """
-    seen: dict[str, None] = {}
-    for node in nodes:
-        for ref in getattr(node, "media", None) or []:
-            seen.setdefault(ref.id, None)
-    return list(seen)
-
-
 def _record_media_ids(records: Iterable[dict]) -> list[str]:
     """raw 记录引用的媒体 id（去重、保持出现序；坏形态跳过）。
 
@@ -173,36 +160,14 @@ def _record_media_ids(records: Iterable[dict]) -> list[str]:
     return list(seen)
 
 
-def _materialize_loaded_media(
-    store: SessionStore, session_id: str, nodes: Iterable[ChainNode]
-) -> None:
-    """加载路径：把活跃链引用的媒体对象幂等物化进会话目录（best-effort）。
-
-    老会话的对象在遗留共享池（``<root>/.media/``）里，读路径虽能双读兜底，
-    但"会话自包含"要求对象在**首次加载**时就搬进 ``<sid>/media/``——此后
-    整个会话目录拷贝到另一台机器即可用。对象通常已在目录里（快路径 stat
-    即返回），miss 时才碰老池。失败只 WARN（含历史里的非法 id）：读取侧
-    双读仍在，最坏是该位降级为占位文本，绝不阻断加载。
-    """
-    for media_id in _message_media_ids(nodes):
-        try:
-            store.materialize(session_id, media_id)
-        except Exception as e:  # noqa: BLE001 —— 迁移失败不能阻断会话加载
-            log.warning(
-                f"Session {session_id}: materialize media '{media_id[:8]}' "
-                f"failed: {e} (read path keeps its fallback)"
-            )
-
-
 def _copy_session_media(
     store: SessionStore, source_id: str, child_id: str, records: Iterable[dict]
 ) -> None:
     """fork：把子会话记录引用的媒体对象复制进子会话目录（自包含；best-effort）。
 
-    复制源是**源会话目录优先、老池回退**（经 ``read_media``，顺带把老池命中
-    物化进源目录）。失败只 WARN 不阻断 fork——读取侧双读兜底仍在，代价是复制
-    失败的那个对象在子会话里会降级为占位（回退池不含源会话目录，这是刻意的：
-    不给"自包含"留第二条隐式依赖）。判据是常规路径全部复制成功（probe 钉住）。
+    复制源是**源会话目录**（经 ``read_media``）。失败只 WARN 不阻断 fork——
+    代价是复制失败的那个对象在子会话里会降级为占位。判据是常规路径全部复制
+    成功（probe 钉住）。
     """
     for media_id in _record_media_ids(records):
         try:
@@ -210,7 +175,7 @@ def _copy_session_media(
             if data is None:
                 log.warning(
                     f"fork: media '{media_id[:8]}' referenced by session "
-                    f"'{source_id}' not found (session dir or legacy pool); "
+                    f"'{source_id}' not found in its media dir; "
                     f"child '{child_id}' will degrade it to a placeholder"
                 )
                 continue

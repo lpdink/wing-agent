@@ -4,8 +4,8 @@
 
 - 非 yolo 会话里，未命中 `safe_command_patterns` 白名单的命令一律走**用户确认**
   （probe 的 `safe_command_patterns=[]` → 任何非空命令都算危险）；
-- 确认走 `ctx.ask_feedback(AskEvent(...))`：事件带 `question`（含命令原文）、
-  `choices=["y","n","yolo"]` 与**当前工具调用的 `tool_call_id`**（定向答复的地址）；
+- 确认走 `ctx.ask_feedback(AskEvent(...))`：单问题载荷，问句含命令原文、选项
+  `y` / `n` / `yolo`，并带**当前工具调用的 `tool_call_id`**（定向答复的地址）；
 - 答 `n` → `ToolError("❌ Command rejected by user.")`：命令**不执行**（零副作用）；
   答 `y` → 正常执行并返回结果。回答串台（把 y/n 送错调用）是这条路径的典型回归。
 
@@ -33,6 +33,12 @@ REJECT_ANCHOR = "Command rejected by user."
 CHOICES = ["y", "n", "yolo"]
 
 
+def _question(ask: Event) -> dict:
+    """Ask 事件的单问题载荷（只有 questions 一种形状）。"""
+    ((question,),) = [ask.data["questions"]]
+    return question
+
+
 def _dangerous_turn(command: str) -> Turn:
     return Turn.of(tool_calls=[ToolCall("Bash", {"command": command})])
 
@@ -44,7 +50,7 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
     """非 yolo：危险命令先问后跑——答 n 不执行、答 y 执行（红线）。
 
     WHEN `yolo=false` 的会话里同一剧本连发两条危险命令
-    THEN 两条命令各触发一次 Ask（`choices` 齐全、`tool_call_id` 与各自的调用对齐）；
+    THEN 两条命令各触发一次 Ask（单问题 + `y`/`n`/`yolo` 选项、`tool_call_id` 与各自的调用对齐）；
     答 `n` 的那条只留拒绝文案且**文件不存在**，答 `y` 的那条真的执行且文件内容逐字；
     ask 落链、assistant/tool 配对完整、没有任何 error 收场。
     """
@@ -60,11 +66,12 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
     # ── 第一次：答 n ──
     await session.send("run the first dangerous command")
     first_ask = await session.watch.expect("ask", within=15)
-    assert ASK_ANCHOR in first_ask.data["question"], first_ask.data
-    assert f"printf denied > {REJECTED_FILE}" in first_ask.data["question"], (
+    first_question = _question(first_ask)
+    assert ASK_ANCHOR in first_question["question"], first_ask.data
+    assert f"printf denied > {REJECTED_FILE}" in first_question["question"], (
         first_ask.data
     )
-    assert first_ask.data["choices"] == CHOICES, first_ask.data
+    assert [o["label"] for o in first_question["options"]] == CHOICES, first_ask.data
     first_call_id = first_ask.data["tool_call_id"]
     assert first_call_id, first_ask.data
 
@@ -81,9 +88,10 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
     # ── 第二次：答 y（同一会话，回答必须回到**这一次**的调用上） ──
     await session.send("run the second dangerous command")
     second_ask = await session.watch.expect("ask", within=15)
-    assert second_ask.data["choices"] == CHOICES, second_ask.data
+    second_question = _question(second_ask)
+    assert [o["label"] for o in second_question["options"]] == CHOICES, second_ask.data
     assert second_ask.data["tool_call_id"] not in ("", first_call_id), second_ask.data
-    assert f"printf approved > {APPROVED_FILE}" in second_ask.data["question"], (
+    assert f"printf approved > {APPROVED_FILE}" in second_question["question"], (
         second_ask.data
     )
 

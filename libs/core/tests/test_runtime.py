@@ -387,23 +387,27 @@ class TestSessionSerialization:
     @pytest.mark.asyncio
     async def test_serialize_messages_projects_turn_results(self, runtime: Any):
         from wing.event import InterruptedEvent, TurnResultEvent
-        from wing.schema import Message
+        from wing.schema import Message, TextBlock
 
         session = materialize(runtime.create_session())
         cm = session.agent.context_manager
         cm.add_messages(
             [
                 Message(role="user", content="initial input"),
-                Message(role="assistant", content="working on it"),
+                Message(
+                    role="assistant", content_blocks=[TextBlock(text="working on it")]
+                ),
                 Message(role="user", content="steer input"),
-                Message(role="assistant", content="final answer"),
+                Message(
+                    role="assistant", content_blocks=[TextBlock(text="final answer")]
+                ),
             ]
         )
         cm.append_event(TurnResultEvent(duration_ms=1234))
         cm.add_message(Message(role="user", content="failed input"))
         cm.append_event(TurnResultEvent(duration_ms=0, is_error=True))
         cm.add_message(Message(role="user", content="interrupted input"))
-        cm.append_event(InterruptedEvent())
+        cm.append_event(InterruptedEvent(dropped_request_ids=[]))
         cm.append_event(TurnResultEvent(duration_ms=100, is_error=True))
 
         messages = session.serialize_messages()
