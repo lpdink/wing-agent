@@ -95,6 +95,12 @@ def _readable_records(records: list[dict]) -> list[dict]:
             if role == "event":
                 event_cls = EVENT_TYPES.get(record.get("type", ""))
                 if event_cls is None:
+                    # 与下面 ValidationError 同一归宿，但失败原因不同：先留一行
+                    # 可 grep 的 WARN，别让「未知 type」静默消失。
+                    log.warning(
+                        f"history record skipped during fork (unknown event type):"
+                        f" type={record.get('type')!r} uuid={record.get('uuid')!r}"
+                    )
                     continue
                 event_cls.model_validate(record)
             else:

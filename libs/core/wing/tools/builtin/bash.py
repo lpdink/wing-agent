@@ -11,7 +11,7 @@ from wing.common.logger import log, utf8_safe
 from wing.common.process import kill_process_group
 from wing.schema import ToolError
 from wing.tool_registry import tool_registry
-from wing.event import ASK_CANCEL_TOKEN
+from wing.event import ASK_CANCEL_TOKEN, UNANSWERED_ANSWER
 from wing.tools.internal.feedback import FEEDBACK_TIMEOUT
 from wing.tools.internal.shell_safety import is_dangerous_command
 
@@ -84,6 +84,11 @@ async def _handle_dangerous_command(
 
         action = _parse_feedback(feedback)
         if action is None:
+            # 「未答」不是「答错」：客户端取消卡片 / 跳过本题都落到占位符上，把它们判成
+            # 答错会重问同一张卡——用户再取消就成死循环，安全确认的拒绝路径打不通。
+            # 未答按拒绝收场：只有明确的 y / yolo 才执行。
+            if _is_unanswered(feedback):
+                raise ToolError("❌ Command rejected by user.")
             question = "⚠️ Please choose one of the options."
             continue
 
@@ -95,6 +100,18 @@ async def _handle_dangerous_command(
             return await _execute_command(command, ctx, timeout)
 
         raise ToolError("❌ Command rejected by user.")
+
+
+def _is_unanswered(feedback: str) -> bool:
+    """答复里每一行都是「未答」占位——客户端取消卡片 / 跳过本题，而不是答错。"""
+    answers: list[str] = []
+    for line in feedback.strip().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        prefix = f"{_CONFIRM_HEADER}: "
+        answers.append(line[len(prefix) :].strip() if line.startswith(prefix) else line)
+    return bool(answers) and all(answer == UNANSWERED_ANSWER for answer in answers)
 
 
 def _parse_feedback(feedback: str) -> str | None:

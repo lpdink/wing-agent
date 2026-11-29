@@ -533,6 +533,12 @@ fn option_id_for(question_index: usize, option_index: usize) -> String {
 ///   顺带让选项数 ≥2 且含 `reject_*`，这类客户端会直接渲染选项卡而不是二态卡。
 fn fallback_options(question: &AskQuestion, question_index: usize) -> Vec<PermissionOption> {
     let options = enum_options(question);
+    // 题目选项一律 `AllowOnce`：`kind` 是给客户端的渲染提示（allow / reject 两族），而
+    // 通用 ask 的选项是「浅色 / 深色 / 名字」这类取值，没有批准语义——wire 上也不区分
+    // 「批准 vs 提问」（bash 危险命令确认同样是单问题的普通 ask），所以这里不猜。
+    // 「拒绝」的落点是下面那条 `Skip`（`RejectOnce`）；回退路径上取消卡片 / 选 Skip
+    // 都回写「未答」占位，后端把未答按拒绝收场（见 `bash.py::_is_unanswered`），
+    // 不会再重问同一张卡。
     let mut fallback: Vec<PermissionOption> = options
         .iter()
         .enumerate()

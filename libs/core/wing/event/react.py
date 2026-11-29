@@ -168,6 +168,11 @@ class LLMCallMetricsEvent(WingEvent):
 #: 哨兵原文不会透传给模型。
 ASK_CANCEL_TOKEN = "__wing_ask_cancelled__"
 
+#: 面板对「本题未答」的回写占位（与 Rust 侧 `shared::panels::ask::UNANSWERED_PLACEHOLDER`
+#: 同一字面量）：跳过本题 / ACP 回退卡片被取消都落到它。AskUserQuestion 原样透传，
+#: Bash 确认把它当拒绝——安全确认只有明确的 `y` 才执行，把「未答」判成答错会重问同一张卡。
+UNANSWERED_ANSWER = "(user did not answer)"
+
 
 class AskOption(BaseModel):
     """提问的一个可选项：label（回写值）+ 可选的长描述。"""

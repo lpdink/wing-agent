@@ -16,7 +16,7 @@ import pytest
 
 from _support import wait_until_async
 from wing.schema import ToolError
-from wing.event import ASK_CANCEL_TOKEN
+from wing.event import ASK_CANCEL_TOKEN, UNANSWERED_ANSWER
 from wing.tools.builtin.bash import (
     FEEDBACK_TIMEOUT,
     _drain_pipes,
@@ -198,6 +198,21 @@ class TestDangerousCommandAnswers:
 
         with pytest.raises(ToolError, match="Command rejected by user"):
             await execute_shell("echo cancelled", ctx=ctx)
+
+    async def test_unanswered_confirm_rejects_without_reprompting(self, tmp_path):
+        """「未答」（取消卡片 / 跳过本题）按拒绝收场，不重问。
+
+        ACP 回退路径上客户端取消 permission 卡片、或选 Skip，回写的都是这个占位；
+        判成「答错」会重问同一张卡——用户再取消就成死循环。
+        """
+        ctx = _StubCtx(
+            cwd=tmp_path, answers=[f"Dangerous command: {UNANSWERED_ANSWER}"]
+        )
+
+        with pytest.raises(ToolError, match="Command rejected by user"):
+            await execute_shell("echo unanswered", ctx=ctx)
+
+        assert len(ctx.asks) == 1
 
 
 # ── 执行：成功 / 失败 / 超时 / 异常 ────────────────────────────
