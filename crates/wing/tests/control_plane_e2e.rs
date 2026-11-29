@@ -1739,7 +1739,7 @@ mod gateway_lifecycle {
         };
         let pid_file = PathBuf::from(std::env::var_os("WING_HOME").unwrap()).join("gateway.pid");
         std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
-        if Path::new(&pid_file).with_file_name("delay-health").exists() {
+        if pid_file.with_file_name("delay-health").exists() {
             tokio::time::sleep(Duration::from_secs(6)).await;
         }
         let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))

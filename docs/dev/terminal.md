@@ -117,7 +117,7 @@ PTY 要点
 
 历史缓冲保留最多 **8 MiB / 5000 行**。分块队列从头淘汰，优先保留完整行，并跳过裁剪位置的 UTF-8 续字节。回放发送终端复位序列、可选的截断提示和剩余历史。服务端直接等待 WebSocket 发送，慢接收端会通过传输层暂停 PTY 读取。
 
-测试（`libs/core/tests/test_terminal_*.py`，真 PTY，Linux/macOS）：
+测试（`libs/core/tests/test_terminal.py` 和 `libs/wing-probe/scenarios/test_terminal_gateway.py`，真 PTY，Linux/macOS）：
 
 - `printf` 的字节序、退出码
 - `stty size` 随 resize 变化
@@ -180,7 +180,7 @@ PTY 要点
 | 命令 | 结果 |
 |---|---|
 | `.venv/bin/pytest libs/core/tests -k terminal` | 15 通过，其中终端模块 12 个。覆盖大段粘贴、会话工作区解析、历史裁剪、PTY 生命周期、鉴权与 Origin。 |
-| `WING_TEST_BIN="$PWD/target/debug/wing" .venv/bin/pytest libs/wing-probe/scenarios/test_terminal_gateway.py` | 真网关验证 Origin、`nohup` 作业跨停机存活，以及慢启动时终端内的 `wing restart --json`。 |
+| `WING_TEST_BIN="$PWD/target/debug/wing" .venv/bin/pytest libs/wing-probe/scenarios/test_terminal_gateway.py` | 2 通过。真网关验证 Origin、`nohup` 作业跨停机存活，以及慢启动时终端内的 `wing restart --json`。 |
 | `.venv/bin/ruff check`、`.venv/bin/ruff format --check`、`.venv/bin/ty check`（终端代码、测试及网关接线范围）和 `.venv/bin/vulture libs/ .vulture_whitelist.py` | 通过。 |
 | `npm run check` | SDK、渲染器和桌面壳类型检查通过。 |
 | `npm test` | SDK 247 通过，渲染器 165 通过，含 import 边界检查。 |
