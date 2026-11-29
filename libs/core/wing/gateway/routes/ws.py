@@ -105,7 +105,12 @@ async def handle_ws(ws: WebSocket) -> None:
         if declared_id:
             manager.attach(client_id, ws, receives_events=not is_tool_host)
 
-        await ws.send_json(ConnectResponse(client_id=client_id).model_dump())
+        response = ConnectResponse(
+            client_id=client_id, session_list_watch=None if is_tool_host else 1
+        )
+        await ws.send_json(response.model_dump(exclude_none=True))
+        if not is_tool_host:
+            server.session_list.attach(ws)
         log.info(f"Client connected: {client_id} (role={role or 'no-auth'})")
 
         while True:

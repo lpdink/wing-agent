@@ -368,6 +368,28 @@ pub struct SessionListResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionListRow {
+    #[serde(flatten)]
+    pub info: SessionInfo,
+    pub sort_time: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionListSnapshot {
+    pub generation: u64,
+    pub seq: u64,
+    pub sessions: Vec<SessionListRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionListDelta {
+    pub generation: u64,
+    pub seq: u64,
+    pub upsert: Vec<SessionListRow>,
+    pub remove: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionGetResponse {
     pub session_id: String,
     pub name: Option<String>,

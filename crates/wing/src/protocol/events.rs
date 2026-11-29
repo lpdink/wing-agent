@@ -287,6 +287,12 @@ pub enum WingEvent {
         meta: EventMeta,
     },
 
+    #[serde(rename = "session_list_changed")]
+    SessionListChanged(wing_api_client::models::SessionListDelta),
+
+    #[serde(rename = "session_list_reset")]
+    SessionListReset { generation: Option<u64> },
+
     // ---- react ----
     /// Assistant text output (streaming chunks).
     #[serde(rename = "text")]
@@ -763,6 +769,8 @@ impl WingEvent {
             Self::ToolResultTurn { .. } => "tool_result_turn",
             Self::TurnResult { .. } => "turn_result",
             Self::SessionInit { .. } => "session_init",
+            Self::SessionListChanged(_) => "session_list_changed",
+            Self::SessionListReset { .. } => "session_list_reset",
             Self::Unknown => "unknown",
         }
     }
@@ -801,7 +809,7 @@ impl WingEvent {
             Self::SyncSession(snapshot) | Self::SessionHistoryRefreshed(snapshot) => {
                 Some(&snapshot.meta)
             }
-            Self::Unknown => None,
+            Self::SessionListChanged(_) | Self::SessionListReset { .. } | Self::Unknown => None,
         }
     }
 

@@ -9,6 +9,8 @@ interrupt / release / rewind）。字段与文案即线格式：改动等于改�
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from wing.event import AgentInfo, SessionInfo
@@ -313,6 +315,19 @@ class FileUploadResponse(BaseModel):
     file: FileRef = Field(
         description="入库的文件（name = 实际落盘名；path = 绝对路径；bytes = 字节数）"
     )
+
+
+class SessionListGeneration(BaseModel):
+    generation: int = Field(strict=True, ge=1, le=2**53 - 1)
+
+
+class SessionListRow(SessionInfo):
+    sort_time: float
+
+
+class SessionListSnapshot(SessionListGeneration):
+    seq: Literal[0] = 0
+    sessions: list[SessionListRow]
 
 
 class SessionListResponse(BaseModel):

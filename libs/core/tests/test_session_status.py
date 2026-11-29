@@ -37,6 +37,8 @@ def _make_agent(working: bool = False) -> WingAgent:
     """
     agent = object.__new__(WingAgent)
     agent._inbox = Inbox()
+    agent._turn_started_at = None
+    agent.on_status_change = None
     agent._set_working(working)
     return agent
 

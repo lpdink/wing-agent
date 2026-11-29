@@ -550,3 +550,156 @@ fn a_failed_width_save_reports_the_error_and_retains_the_live_width() {
     );
     assert_eq!(app.config.layout.session_sidebar.width, 31);
 }
+
+fn watched_row(id: &str, status: &str, sort_time: f64) -> wing_api_client::models::SessionListRow {
+    wing_api_client::models::SessionListRow {
+        info: row(id, None, status, "2026-11-30T12:00:00"),
+        sort_time,
+    }
+}
+
+#[test]
+fn sidebar_watch_commits_early_deltas_and_shares_its_rows_with_picker() {
+    use crate::app::session_sidebar::WatchAction;
+    use ratatui::layout::Rect;
+    use wing_api_client::models::{SessionListDelta, SessionListSnapshot};
+
+    let mut app = test_app();
+    app.session_sidebar.frame.area = Rect::new(0, 0, 24, 12);
+    assert!(matches!(
+        app.session_sidebar.watch_action(true),
+        Some(WatchAction::Subscribe(1))
+    ));
+    let delta = SessionListDelta {
+        generation: 1,
+        seq: 1,
+        upsert: vec![watched_row("waiting", "waiting", 2.0)],
+        remove: vec!["archived".into()],
+    };
+    app.handle_event(WingEvent::SessionListChanged(delta.clone()));
+    assert!(!app.apply_watched_session_picker());
+    assert!(app.session_sidebar.begin_fetch(Some("test-session")));
+    app.handle_fetch_result(FetchResult {
+        session_id: "old-chat".into(),
+        payload: FetchPayload::SessionListWatch {
+            generation: 1,
+            result: Ok(SessionListSnapshot {
+                generation: 1,
+                seq: 0,
+                sessions: vec![
+                    watched_row("archived", "idle", 3.0),
+                    watched_row("cold", "inactive", 4.0),
+                ],
+            }),
+        },
+    });
+    assert!(app.session_sidebar.watch_deadline(true).is_none());
+    finish(
+        &mut app,
+        "test-session",
+        Ok(vec![watched_row("stale", "idle", 0.0).info]),
+    );
+    assert!(
+        app.popup
+            .cache
+            .sessions
+            .iter()
+            .any(|row| row.id == "waiting")
+    );
+    assert!(
+        app.popup
+            .cache
+            .sessions
+            .iter()
+            .all(|row| row.id != "archived" && row.id != "stale")
+    );
+    app.handle_event(WingEvent::SessionListChanged(delta.clone()));
+    assert!(app.session_sidebar.watch_deadline(true).is_none());
+    app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+        seq: 2,
+        upsert: vec![watched_row("waiting", "inactive", 2.0)],
+        remove: Vec::new(),
+        ..delta.clone()
+    }));
+    assert!(app.apply_watched_session_picker());
+    let waiting = app
+        .popup
+        .cache
+        .sessions
+        .iter()
+        .find(|row| row.id == "waiting")
+        .unwrap();
+    assert_eq!(waiting.status, "inactive");
+    app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+        seq: 4,
+        ..delta
+    }));
+    assert!(app.session_sidebar.watch_deadline(true).unwrap() > Instant::now());
+    assert!(!app.apply_watched_session_picker());
+    app.session_sidebar.frame.area = Rect::default();
+    assert!(matches!(
+        app.session_sidebar.watch_action(true),
+        Some(WatchAction::Unsubscribe(1))
+    ));
+    assert!(app.session_sidebar.watch_deadline(true).is_none());
+    app.session_sidebar.frame.area = Rect::new(0, 0, 24, 12);
+    assert!(matches!(
+        app.session_sidebar.watch_action(true),
+        Some(WatchAction::Subscribe(2))
+    ));
+    app.handle_event(WingEvent::SessionListReset {
+        generation: Some(1),
+    });
+    assert!(app.session_sidebar.watch_deadline(true).is_none());
+    app.handle_event(WingEvent::SessionListReset {
+        generation: Some(2),
+    });
+    assert!(app.session_sidebar.watch_deadline(true).unwrap() > Instant::now());
+}
+
+#[test]
+fn sidebar_watch_discards_invalid_baselines_and_frames_and_fences_disconnect() {
+    use crate::app::session_sidebar::WatchAction;
+    use ratatui::layout::Rect;
+    use wing_api_client::models::{SessionListDelta, SessionListSnapshot};
+
+    let mut app = test_app();
+    app.session_sidebar.frame.area = Rect::new(0, 0, 24, 12);
+    for (index, result) in [
+        Err("cannot fetch baseline".into()),
+        Ok(SessionListSnapshot {
+            generation: 2,
+            seq: 0,
+            sessions: vec![watched_row("bad", "unknown", 3.0)],
+        }),
+        Ok(SessionListSnapshot {
+            generation: 3,
+            seq: 0,
+            sessions: Vec::new(),
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let generation = (index + 1) as u64;
+        assert!(
+            matches!(app.session_sidebar.watch_action(true), Some(WatchAction::Subscribe(g)) if g == generation)
+        );
+        if index == 2 {
+            for seq in 1..=129 {
+                app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+                    generation,
+                    seq,
+                    upsert: Vec::new(),
+                    remove: Vec::new(),
+                }));
+            }
+        }
+        app.session_sidebar.finish_watch(generation, result);
+        assert!(!app.apply_watched_session_picker());
+        assert!(app.session_sidebar.watch_action(true).is_none());
+        app.set_connected(false);
+        assert!(app.session_sidebar.watch_deadline(false).is_none());
+        app.set_connected(true);
+    }
+}

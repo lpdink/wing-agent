@@ -29,6 +29,7 @@ class ConnectResponse(BaseModel):
 
     type: str = Field(default="connected", description="消息类型，固定为 'connected'")
     client_id: str = Field(description="Gateway 分配的客户端唯一标识")
+    session_list_watch: Literal[1] | None = None
 
 
 class ClientRequest(BaseModel):

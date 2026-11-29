@@ -352,12 +352,18 @@ pub async fn execute_intent(
                 }
             }
         }
-        AppIntent::FetchSessionList | AppIntent::RefreshSessionSidebar => dispatch_session_list(
-            app,
-            transport.as_ref().map(|t| &t.http),
-            fetch_tx,
-            matches!(intent, AppIntent::FetchSessionList),
-        ),
+        AppIntent::FetchSessionList => {
+            if !app.apply_watched_session_picker() {
+                dispatch_session_list(app, transport.as_ref().map(|t| &t.http), fetch_tx, true);
+            }
+        }
+        AppIntent::RefreshSessionSidebar => match transport.as_ref() {
+            Some(t) if t.ws.supports_session_list_watch() => {
+                dispatch_session_list_watch(app, &t.http, &t.client_id, fetch_tx)
+            }
+            Some(t) => dispatch_session_list(app, Some(&t.http), fetch_tx, false),
+            None => {}
+        },
         AppIntent::SaveSidebarWidth { width } => {
             app.finish_sidebar_width_save(save_sidebar_width(width));
         }
@@ -692,6 +698,43 @@ fn save_sidebar_width(width: u16) -> Result<(), crate::config::store::StoreError
     crate::config::store::update_interface_int(key, width, |doc| {
         set_path(doc, &steps, serde_json::Value::from(width), Policy::Strict)
     })
+}
+
+fn dispatch_session_list_watch(
+    app: &mut App,
+    http: &wing_api_client::GatewayClient,
+    client_id: &str,
+    fetch_tx: &mpsc::Sender<FetchResult>,
+) {
+    use super::session_sidebar::WatchAction;
+
+    match app.session_sidebar.watch_action(app.connected) {
+        Some(WatchAction::Subscribe(generation)) => {
+            let client_id = client_id.to_owned();
+            spawn_fetch_result(
+                http.clone(),
+                app.session_id.clone(),
+                fetch_tx,
+                move |http| async move { http.subscribe_session_list(&client_id, generation).await },
+                move |result| {
+                    Some(FetchPayload::SessionListWatch {
+                        generation,
+                        result: result.map_err(|error| error.to_string()),
+                    })
+                },
+            );
+        }
+        Some(WatchAction::Unsubscribe(generation)) => {
+            let http = http.clone();
+            let client_id = client_id.to_owned();
+            tokio::spawn(async move {
+                if let Err(error) = http.unsubscribe_session_list(&client_id, generation).await {
+                    tracing::debug!(%error, "session list unsubscribe failed");
+                }
+            });
+        }
+        None => {}
+    }
 }
 
 fn dispatch_session_list(
@@ -1179,6 +1222,73 @@ mod tests {
     use super::*;
     use crate::config::AppConfig;
     use crate::shared::session_list::SessionCandidate;
+
+    #[tokio::test]
+    async fn session_list_watch_dispatches_subscribe_and_unsubscribe() {
+        use ratatui::layout::Rect;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = wing_api_client::GatewayClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for (path, body) in [
+                ("subscribe", r#"{"generation":1,"seq":0,"sessions":[]}"#),
+                ("unsubscribe", r#"{"ok":true}"#),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut read = BufReader::new(&mut stream);
+                let mut line = String::new();
+                read.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(&format!("POST /api/session/list/{path} ")));
+                let mut length = 0;
+                let mut matched_client = false;
+                loop {
+                    line.clear();
+                    read.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let header = line.to_ascii_lowercase();
+                    if let Some(size) = header.strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                    matched_client |= header.trim() == "x-client-id: test-client";
+                }
+                assert!(matched_client);
+                let mut request = vec![0; length];
+                read.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, br#"{"generation":1}"#);
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut app = App::new("test-session".into(), AppConfig::default(), None);
+        app.session_sidebar.frame.area = Rect::new(0, 0, 24, 10);
+        dispatch_session_list_watch(&mut app, &http, "test-client", &tx);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result.payload,
+            FetchPayload::SessionListWatch {
+                generation: 1,
+                result: Ok(_)
+            }
+        ));
+        app.handle_fetch_result(result);
+        assert!(app.apply_watched_session_picker());
+        app.session_sidebar.frame.area = Rect::default();
+        dispatch_session_list_watch(&mut app, &http, "test-client", &tx);
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn session_list_dispatch_shares_the_http_result_with_the_picker() {

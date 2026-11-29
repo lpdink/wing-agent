@@ -147,6 +147,10 @@ class SessionStore(ABC):
         """列举所有有消息的 session。"""
 
     @abstractmethod
+    def read_summary(self, session_id: str) -> SessionSummary | None:
+        """Read one list candidate by its canonical store ID."""
+
+    @abstractmethod
     def exists(self, session_id: str) -> bool:
         """该 session 是否存在（精确匹配 session id）。"""
 

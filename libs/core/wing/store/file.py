@@ -624,23 +624,25 @@ class FileSessionStore(SessionStore):
                 continue
             if not is_valid_session_id(session_dir.name):
                 continue
-            metadata = self.load_metadata(session_dir.name) or SessionMetadata()
-            history = session_dir / FileMessageLog._HISTORY
-            if not history.exists() and not metadata.tags:
-                continue
-
-            first_user: str | None = None
-            if metadata.session_name is None:
-                first_user = self._first_user_message(session_dir.name)
-
-            result.append(
-                SessionSummary(
-                    id=session_dir.name,
-                    metadata=metadata,
-                    first_user_message=first_user,
-                )
-            )
+            summary = self.read_summary(session_dir.name)
+            if summary is not None:
+                result.append(summary)
         return result
+
+    def read_summary(self, session_id: str) -> SessionSummary | None:
+        session_dir = self._session_dir(session_id)
+        metadata = self.load_metadata(session_id) or SessionMetadata()
+        if not self._looks_like_session(session_dir, metadata):
+            return None
+        return SessionSummary(
+            id=session_id,
+            metadata=metadata,
+            first_user_message=(
+                self._first_user_message(session_id)
+                if metadata.session_name is None
+                else None
+            ),
+        )
 
     def _first_user_message(self, session_id: str) -> str | None:
         """会话标题回退素材（截断 100 字符）；规则见 ``first_user_title``。

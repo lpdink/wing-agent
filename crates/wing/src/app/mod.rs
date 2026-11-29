@@ -1434,9 +1434,15 @@ pub async fn run_app(
         };
 
         let snapshot_deadline = app.snapshot_deadline();
-        let sidebar_deadline = app
-            .session_sidebar
-            .deadline(app.connected && transport.is_some());
+        let sidebar_deadline = if transport
+            .as_ref()
+            .is_some_and(|t| t.ws.supports_session_list_watch())
+        {
+            app.session_sidebar.watch_deadline(app.connected)
+        } else {
+            app.session_sidebar
+                .deadline(app.connected && transport.is_some())
+        };
 
         // Select from term events and gateway events.
         tokio::select! {

@@ -36,6 +36,7 @@ from wing.event import (
     ToolCallResultEvent,
     TurnResultEvent,
     UserMessageAcceptedEvent,
+    UserMessageCommittedEvent,
     wire_dump,
 )
 from wing.event_bus import event_bus
@@ -281,6 +282,7 @@ class Session:
         # 构造时已在盘上，直接放行；新建会话在第一条用户消息到来前零落盘。
         self._materialized = store.exists(session_id)
         self._on_materialize = on_materialize
+        self.on_list_change: Callable[[str], None] | None = None
         self._template_name: str | None = None
         # 模型身份三元组的引用词（内存态）：id 是唯一引用词，provider/name 是
         # agent 持有的运行期事实。构造期由 _restore_persisted_model 填充；无
@@ -291,10 +293,12 @@ class Session:
         if workspace is not None:
             metadata.workspace = workspace
         self._metadata = metadata
+        self._saved_completion = (metadata.last_turn_end, metadata.last_turn_subtype)
 
         self._context_manager = context_manager
         self._agent = agent
         context_manager.on_history_refresh = self._publish_history_refresh
+        agent.on_status_change = self._list_changed
 
         # 将 workspace 注入 agent 作为 Bash 工具的 cwd。
         # 无论是新建（workspace 参数）还是磁盘恢复（metadata），
@@ -390,6 +394,8 @@ class Session:
             self._metadata.workspace,
             input_request_ids=old_agent.input_request_ids,
         )
+        old_agent.on_status_change = None
+        self._agent.on_status_change = self._list_changed
         self._context_manager.on_history_refresh = self._publish_history_refresh
         # 追加系统提示词是会话级内容（hook 注入的环境信息 + 追加指令），
         # 与模板无关：新 CM 上重新挂载持久化值（否则重启/切换后丢失）。
@@ -828,6 +834,8 @@ class Session:
         """
         self._detached = True
         self._on_materialize = None
+        self.on_list_change = None
+        self._agent.on_status_change = None
         self._usage.seal()
         self._messages.seal()
 
@@ -863,6 +871,8 @@ class Session:
             )
         elif isinstance(event, ToolCallResultEvent):
             self._usage.record_tool_call(duration_ms=event.duration_ms)
+        elif isinstance(event, UserMessageCommittedEvent):
+            self._list_changed()
         elif isinstance(event, UserMessageAcceptedEvent):
             self._usage.record_user_message()
         elif isinstance(event, TurnResultEvent):
@@ -884,7 +894,7 @@ class Session:
         """
         self._metadata.usage = usage
         try:
-            self._save_metadata()
+            self._save_metadata(list_changed=False)
         except Exception as e:
             log.warning(
                 f"Session {self._session_id}: usage not persisted ({e}); will retry"
@@ -937,13 +947,18 @@ class Session:
         self._materialized = True
         if self._on_materialize is not None:
             self._on_materialize(self)
+        self._list_changed()
 
     @property
     def materialized(self) -> bool:
         """会话是否已物化（第一条用户消息之后为真；既有会话构造时即为真）。"""
         return self._materialized
 
-    def _save_metadata(self) -> None:
+    def _list_changed(self) -> None:
+        if self._materialized and self.on_list_change is not None:
+            self.on_list_change(self._session_id)
+
+    def _save_metadata(self, *, list_changed: bool = True) -> None:
         """将当前 metadata 模型保存到 store（摘除 / 未物化时是 no-op）。"""
         if self._detached:
             log.warning(
@@ -953,6 +968,10 @@ class Session:
         if not self._materialized:
             return
         self._store.save_metadata(self._session_id, self._metadata)
+        completion = (self._metadata.last_turn_end, self._metadata.last_turn_subtype)
+        if list_changed or completion != self._saved_completion:
+            self._saved_completion = completion
+            self._list_changed()
 
     def set_title(self, title: str) -> None:
         """设置 session 标题（草稿上只改内存，随首条消息落盘）。
@@ -1075,7 +1094,7 @@ class Session:
         for name, value in fields.items():
             setattr(self._metadata, name, value)
         try:
-            self._save_metadata()
+            self._save_metadata(list_changed=False)
         except (OSError, UnicodeEncodeError) as e:
             log.warning(f"Session {self._session_id}: state not persisted ({e})")
 
@@ -1147,6 +1166,7 @@ class Session:
                 f"Session {self._session_id}: model record not persisted ({e}); "
                 "switch stays in effect for this process"
             )
+            self._list_changed()
 
     # ── 持久状态还原（构造时统一应用）─────────────
 

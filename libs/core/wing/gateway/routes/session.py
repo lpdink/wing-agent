@@ -43,7 +43,9 @@ from wing.gateway.protocol import (
     SessionCacheResponse,
     SessionGetResponse,
     SessionInfoResponse,
+    SessionListGeneration,
     SessionListResponse,
+    SessionListSnapshot,
     SubscribeRequest,
     TagSessionRequest,
     TagSessionResponse,
@@ -557,6 +559,38 @@ async def list_sessions(
         statuses=statuses, tags=tags, parent=parent_filter
     )
     return SessionListResponse(sessions=sessions)
+
+
+@router.post("/api/session/list/subscribe", response_model=SessionListSnapshot)
+async def subscribe_session_list(
+    body: SessionListGeneration,
+    request: Request,
+    x_client_id: str = Depends(require_client_id),
+) -> SessionListSnapshot:
+    server = get_server(request)
+    try:
+        return server.session_list.subscribe(
+            server.clients.get(x_client_id),
+            body.generation,
+            server.runtime.list_sessions,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/api/session/list/unsubscribe", response_model=OkResponse)
+async def unsubscribe_session_list(
+    body: SessionListGeneration,
+    request: Request,
+    x_client_id: str = Depends(require_client_id),
+) -> OkResponse:
+    server = get_server(request)
+    ws = server.clients.get(x_client_id)
+    if ws is not None:
+        server.session_list.unsubscribe(ws, body.generation)
+    return OkResponse()
 
 
 @router.get(

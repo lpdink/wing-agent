@@ -10,7 +10,8 @@
 
 use wing_api_client::models::{
     AgentsResponse, BranchesResponse, CommandsResponse, ModelsResponse, SessionInfoResponse,
-    SessionListResponse, SettingsGetResponse, SettingsSchemaResponse, SettingsSetResponse,
+    SessionListResponse, SessionListSnapshot, SettingsGetResponse, SettingsSchemaResponse,
+    SettingsSetResponse,
 };
 
 use crate::util::image_compress::CompressOptions;
@@ -37,6 +38,10 @@ pub enum FetchPayload {
     Agents(AgentsResponse),
     /// Session list.
     SessionList(Result<SessionListResponse, String>),
+    SessionListWatch {
+        generation: u64,
+        result: Result<SessionListSnapshot, String>,
+    },
     /// Context stats display text.
     ContextInfo(String),
     /// Skills info display text.

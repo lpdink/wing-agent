@@ -675,6 +675,11 @@ impl App {
             return;
         }
 
+        if let FetchPayload::SessionListWatch { generation, result } = payload {
+            self.session_sidebar.finish_watch(generation, result);
+            return;
+        }
+
         // Session guard: discard results from a previous session.
         if session_id != self.session_id {
             tracing::debug!(
@@ -814,7 +819,8 @@ impl App {
             | FetchPayload::CompactDone { .. }
             | FetchPayload::CompactFailed { .. }
             | FetchPayload::MediaBytes { .. }
-            | FetchPayload::SessionList(_) => {}
+            | FetchPayload::SessionList(_)
+            | FetchPayload::SessionListWatch { .. } => {}
         }
     }
 }

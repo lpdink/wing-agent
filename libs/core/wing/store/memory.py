@@ -206,24 +206,25 @@ class MemorySessionStore(SessionStore):
         """
         result: list[SessionSummary] = []
         for session_id in set(self._metadata) | set(self._logs):
-            metadata = self.load_metadata(session_id) or SessionMetadata()
-            message_log = self._logs.get(session_id)
-            has_records = (
-                message_log is not None
-                and next(message_log.iter_all(), None) is not None
-            )
-            if not has_records and not metadata.tags:
-                continue
-
-            first_user: str | None = None
-            if metadata.session_name is None and message_log is not None:
-                first_user = first_user_title(message_log.iter_all())
-
-            result.append(
-                SessionSummary(
-                    id=session_id,
-                    metadata=metadata,
-                    first_user_message=first_user,
-                )
-            )
+            summary = self.read_summary(session_id)
+            if summary is not None:
+                result.append(summary)
         return result
+
+    def read_summary(self, session_id: str) -> SessionSummary | None:
+        metadata = self.load_metadata(session_id) or SessionMetadata()
+        message_log = self._logs.get(session_id)
+        has_records = (
+            message_log is not None and next(message_log.iter_all(), None) is not None
+        )
+        if not has_records and not metadata.tags:
+            return None
+        return SessionSummary(
+            id=session_id,
+            metadata=metadata,
+            first_user_message=(
+                first_user_title(message_log.iter_all())
+                if metadata.session_name is None and message_log is not None
+                else None
+            ),
+        )
