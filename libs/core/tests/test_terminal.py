@@ -161,14 +161,14 @@ def test_terminal_large_paste_preserves_every_byte(
     payload = b"".join(frames)
     captured = tmp_path / "paste.bin"
     reader = (
-        "import sys, time, tty; tty.setraw(0); print('PASTE-READY', flush=True); "
+        "import os, sys, time, tty; tty.setraw(0); os.write(1, b'\\x00PASTE-READY\\n'); "
         f"time.sleep(0.2); data = sys.stdin.buffer.read({len(payload)}); "
         f"open({str(captured)!r}, 'wb').write(data)"
     )
     with terminals.websocket_connect(_attach(id)) as ws:
         _replay(ws, id)
         _command(ws, f"exec {shlex.quote(sys.executable)} -c {shlex.quote(reader)}")
-        _until(ws, b"\r\nPASTE-READY\n")
+        _until(ws, b"\x00PASTE-READY\n")
         for frame in frames:
             ws.send_bytes(frame)
         assert _exit_status(ws) == {"type": "exit", "code": 0, "signal": None}
