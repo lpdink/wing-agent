@@ -157,21 +157,12 @@ pub fn create_api_client(host: &str, port: u16) -> Result<GatewayApiClient> {
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))
 }
 
-/// Print a value as JSON to stdout.
-/// Ignore SIGHUP/SIGTERM for the window in which this command takes the
-/// gateway down.
-///
-/// The command often runs *inside a terminal hosted by that gateway* (the web
-/// terminal, or a shell the TUI spawned): the gateway's shutdown tears the PTY
-/// down, which sends a hangup to the session and a cleanup signal to the
-/// process groups in it — i.e. straight at this process. Without this guard
-/// `wing restart` dies between `stop` and `start`, leaving no gateway at all,
-/// and `wing stop && wing start` never reaches the second half.
-///
-/// Only for the stop/restart window: `SIGINT` is untouched, so Ctrl-C still
-/// works, and the window is a few seconds at most.
-#[cfg(unix)]
+/// Keep `stop` and `restart` alive through their gateway's terminal hangup.
+/// SIGINT stays available for Ctrl-C while the terminal is open. SIGPIPE
+/// suppression lets an abandoned receipt keep the command's exit status.
 pub fn ignore_terminal_hangup() {
+    crate::util::sigpipe::ignore();
+    #[cfg(unix)]
     // SAFETY: `signal(2)` only installs a disposition; nothing is dereferenced.
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
@@ -179,19 +170,13 @@ pub fn ignore_terminal_hangup() {
     }
 }
 
-#[cfg(not(unix))]
-pub fn ignore_terminal_hangup() {}
-
-/// `println!` that does not panic when the terminal is already gone.
-///
-/// A command whose own terminal died (see [`ignore_terminal_hangup`]) would
-/// otherwise abort with "failed printing to stdout" *after* doing its work,
-/// turning a successful restart into exit code 101.
+/// Write a receipt when stdout is still available.
 pub fn println_or_ignore(line: std::fmt::Arguments<'_>) {
     use std::io::Write;
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
+/// Print a value as JSON to stdout.
 pub fn print_json<T: serde::Serialize>(value: &T) {
     match serde_json::to_string_pretty(value) {
         Ok(s) => println!("{s}"),
@@ -391,7 +376,8 @@ pub async fn connect() -> Result<GatewayApiClient> {
 /// `cmd` 是用户敲的那个名字（`ps` / `info` / `interrupt` / `compact` …）——与
 /// clap 的子命令名一致，`wing <cmd> error:` 是各命令既有的文案形状。
 pub fn fail(cmd: &str, error: impl std::fmt::Display) -> ExitCode {
-    eprintln!("wing {cmd} error: {error}");
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "wing {cmd} error: {error}");
     ExitCode::FAILURE
 }
 

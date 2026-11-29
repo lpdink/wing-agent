@@ -5,8 +5,8 @@
 
 ## 0. 一句话
 
-网关自己持有 PTY，浏览器用 xterm.js 通过**一条二进制 WS 直通字节**；4 个 HTTP 端点管生命周期。
-**不做持久化**：网关重启 = 所有终端被杀，这是明确的产品语义，不是缺陷。
+网关自己持有 PTY，浏览器用 xterm.js 通过**一条二进制 WS 直通字节**；3 个 HTTP 端点管生命周期。
+PTY 和回放驻留内存。网关重启会挂断现有终端，终端 ID 随进程失效。
 
 ## 1. 非目标（本次不做，别偷偷做）
 
@@ -30,18 +30,12 @@ Windows/ConPTY、把终端内容喂给 agent。
 - **单 viewer**：一个 terminal 同时只允许一条 WS。新 attach 关闭旧连接（close code 4009, `superseded`）。
   不做 fan-out，不做 ro/rw。
 - **生命周期**：`create` → attach/detach（多次）→ 进程退出 → `close`（幂等）。
-  进程退出后条目保留，`list` 仍可见（带 `exit`），直到显式 close 或被上限挤出。
+  进程退出后条目保留，`list` 仍可见（带 `exit`），直到显式 close。
 - **上限**：最多 8 个终端；超限时拒绝 `create`（409），不自动淘汰。
-- **网关退出**：显式 kill 所有 PTY（SIGTERM 进程组 → 1s → SIGKILL）。
-  同时 PTY 本身也提供兜底语义：master fd 一关，内核给前台进程组发 SIGHUP。
-- **鉴权**：与 `/ws`、`/api/session/*` 完全一致——同一个 `AuthMiddleware`、
-  同一个 `extract_key_from_ws`（浏览器用 `?api_key=` 兜底）。不新造 ticket。
-- **Origin**：只做一条最简校验（5 行）——请求带 `Origin` 时，只放行
-  loopback（`localhost` / `127.0.0.1` / `::1`，任意端口，照顾 vite dev 的跨端口）
-  或**与本次请求同 host:port** 的来源（scheme 取 Origin 自己的，http/https 默认端口
-  各自对齐，所以反代在 8080 上终止 TLS、或在 443 上转发明文都成立）；否则拒绝握手。
-  不引入配置项。**这条不能省**：CORS 管不到 WS，本机任意网页都能连过来。
-  判据用 `Host` 头——它由浏览器按连接目标填写，跨站页面无法伪造。
+- **网关退出**：关闭 master，让内核执行终端挂断并发送 SIGHUP。等待 shell 退出，超过 1 秒则对 shell 自身的进程组发 SIGTERM，再等 1 秒仍未退出则向该组发 SIGKILL。其他作业进程组遵循系统与 shell 的挂断行为，能忽略 HUP 的作业可以继续运行。
+- **显式 close**：关闭 master 并为挂断留 1 秒。对同一 Unix session 内仍存活的进程组发 SIGTERM，再等 1 秒后向该 session 内仍存活的组发 SIGKILL。进入其他 Unix session 的进程由其自身管理。
+- **鉴权**：HTTP 使用 `AuthMiddleware`，WS 使用 `extract_key_from_ws`（浏览器可用 `?api_key=`）。开启鉴权时终端端点仅对 admin 开放。
+- **Origin**：带 `Origin` 的请求接受 HTTP(S) loopback（`localhost` / `127.0.0.1` / `::1`，任意端口）或与请求 `Host` 的主机和端口匹配的来源。此规则支持 LAN/VPN 同源反代，安全边界见 §8。
 
 ### 进程与环境
 
@@ -51,7 +45,7 @@ Windows/ConPTY、把终端内容喂给 agent。
   - `TERM=xterm-256color`、`COLORTERM=truecolor`（不要用 `screen-*`）
   - `LANG` / `LC_ALL`：网关环境缺失时显式兜底 `en_US.UTF-8`（launchd 拉起的进程常常没有）
   - `WING_SESSION_ID`：`create` 传了 `session_id` 才注入（用户在终端里跑 `wing` 会成为该会话的**子会话**，这是血缘设计，不是 attach）
-- cwd：`create.cwd` > 该 session 的 workspace > `$HOME`；不存在则 400。
+- cwd：提供 `session_id` 时先读取其工作区，解析不到返回 404（归档为 `session_archived`）。通过校验后显式 `cwd` 优先。两项都省略时使用 `$HOME`。目录无效返回 400。
 
 ## 3. HTTP（OpenAPI，按现有路由风格给 `response_model` / `tags=["terminal"]`）
 
@@ -98,7 +92,7 @@ WS   /ws/term?id=&cols=&rows=
 attach 后立刻发一次 `resize` 对齐尺寸；`fit()` 之后再发。
 
 **重连语义**：同一 id 重新发起 WS，就是「再看一眼这个终端」——回放 + 继续直播。
-POC 客户端不自动重连（刷新页面重连即可），SDK 里留好接缝。
+刷新页面可发起重连。
 
 ## 5. 后端实现要点
 
@@ -110,34 +104,29 @@ libs/core/wing/gateway/terminal/
   pty.py          # spawn / read / write / resize / kill
   history.py      # 上限缓冲 + 回放字节
   service.py      # 注册表、上限、attach 抢占、退出收尾
-  routes.py       # 4 个端点 + /ws/term
+  routes.py       # 3 个 HTTP 端点和 /ws/term
 ```
 
-PTY 要点（踩坑清单，别自己发明）：
+PTY 要点
 
-1. `pty.openpty()` → `asyncio.create_subprocess_exec(shell, "-l", "-i", stdin=slave, stdout=slave, stderr=slave, start_new_session=True)`；父进程立刻关掉 slave fd。
-2. 读：`loop.add_reader(master, …)` + `os.read`。**macOS 上子进程退出后读 master 返回 `EIO`，按 EOF 处理**。
-3. 写：`os.write(master, data)`，捕获 `EAGAIN`（POC 可直接丢/重试一次）。
-4. resize：`fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))`。
-5. 关闭：先关 master（内核发 SIGHUP），1s 后 `killpg` SIGTERM，再 1s SIGKILL；`waitpid` 收尸。
-6. 若 `Ctrl-Z` / `fg` 报 “no job control”，说明没拿到控制终端：补一次 `preexec_fn` 里的 `ioctl(slave, TIOCSCTTY, 0)`。
+1. `pty.openpty()` 后在子进程中执行 `setsid()` 和 `TIOCSCTTY`，建立控制终端，再启动 `shell -l -i`。父进程关闭 slave fd。
+2. 读通过 `loop.add_reader` 和 `os.read` 等待数据。macOS 和 Linux 上的 PTY `EIO` 按 EOF 处理。
+3. 输入以最多 64 KiB 暂存在待写缓冲。遇到短写或 `EAGAIN` 时由 `loop.add_writer` 续写，当前块排空后才处理下一块，接收协程在待写期间暂停读取后续 WebSocket 帧。
+4. resize 使用 `fcntl.ioctl` 和 `TIOCSWINSZ`。回放后向前台进程组补发 `SIGWINCH`，让全屏程序在尺寸相同时也重绘。
+5. 关闭 master 后按 §2 的规则收尾并回收 shell 进程。
 
-历史缓冲（`history.py`）：
-
-- 上限 **8MB / 5000 行**，内存 `bytearray`，溢出从头部裁到**行边界**，并跳过 UTF-8 续字节（`b & 0xC0 == 0x80`）以免从半个字符开始。
-- 回放字节 = `b"\x1b[0m\x1b[2J\x1b[H"` + 尾部；发生截断时先插一行 `\x1b[2m—— 更早的历史已滚出 ——\x1b[0m`。
-- 回放后**发一次同尺寸 resize**，逼 TUI 走 SIGWINCH 重绘（不发，刷新后 `wing` 界面是一片空白）。
-
-并发与背压：POC 单 viewer，读任务直接 `await ws.send_bytes()`——不写队列，浏览器慢就自然停在 PTY 缓冲上（这就是背压）。不做 ack 窗口。
+历史缓冲保留最多 **8 MiB / 5000 行**。分块队列从头淘汰，优先保留完整行，并跳过裁剪位置的 UTF-8 续字节。回放发送终端复位序列、可选的截断提示和剩余历史。服务端直接等待 WebSocket 发送，慢接收端会通过传输层暂停 PTY 读取。
 
 测试（`libs/core/tests/test_terminal_*.py`，真 PTY，Linux/macOS）：
 
 - `printf` 的字节序、退出码
 - `stty size` 随 resize 变化
+- 分两帧粘贴 320 KiB，逐字节核对 PTY 读取结果
 - 回放：attach → 产生输出 → 再 attach，第二路能看到历史
 - 抢占：第二路 attach 后第一路收到 4009
 - 未知 id / 非法尺寸 / 超上限
-- close 后 `list` 不再有它；进程组无残留（`ps` 校验）
+- 显式 close 清理抗 HUP/TERM 的作业，优雅停机回收 shell 并保留 `nohup` 作业
+- 真 PTY 内运行 `wing restart --json`，替换网关延迟启动 2 秒，再验证退出码、回执、health 和空终端列表
 
 ## 6. 前端实现要点（`~/ws/wing-app`）
 
@@ -151,7 +140,7 @@ PTY 要点（踩坑清单，别自己发明）：
   - `⌘J` / `Ctrl+J` 开合；高度可拖（持久化到 localStorage）；面板隐藏时**不要** resize 到 0。
   - 首次打开时 `create({session_id: 当前会话, cwd: 当前会话 workspace})`；关闭抽屉不杀进程。
   - `ResizeObserver` + `fit()` 防抖 60ms → 发 `{"type":"resize"}`。
-  - 字体：POC 用系统等宽栈（不打包字体）；`document.fonts.ready` 之后再 `open()` + `fit()`，否则列数会算错。
+  - 字体：使用系统等宽栈（不打包字体）；`document.fonts.ready` 之后再 `open()` + `fit()`，否则列数会算错。
   - 主题：从现有 CSS 变量取 8–10 个色值映射 `theme`，明暗切换时重设 `term.options.theme`。
   - 焦点：终端聚焦时全局快捷键让路（Esc 不中断 agent、⌘K 不搜会话）。做法：焦点进入时给 `document.body` 加标记，全局 handler 首行判断。
   - 死亡态：收到 `exit` 显示一行 `—— 进程已退出（code 0）——` 并禁用输入。
@@ -172,7 +161,9 @@ PTY 要点（踩坑清单，别自己发明）：
 6. 重启网关 → `GET /api/terminal/list` 为空（这是预期语义）。
 7. Electron 里同样跑一遍（复制粘贴、TUI、resize）。
 
-## 8. 已知缺口（写在这里，本次不做）
+## 8. 已知缺口
+
+**DNS rebinding**。同源反代允许 `Origin` 与请求 `Host` 匹配，保留 LAN/VPN 部署的现有接入方式。DNS rebinding 下浏览器可能同时发送匹配的 `Origin` 和 `Host`，所以匹配规则无法为关闭鉴权的网关提供针对 DNS rebinding 的保护。终端执行权限由网关 admin 鉴权或部署侧的访问控制提供。
 
 一次性票据（key 目前走 `?api_key=`）、Origin 配置化、ack 流控、多观察者与只读模式、
 落盘与跨重启恢复、tmux/其他 multiplexer 后端、字体子集、终端内容供 agent 读取、
@@ -188,9 +179,8 @@ PTY 要点（踩坑清单，别自己发明）：
 
 | 命令 | 结果 |
 |---|---|
-| `.venv/bin/pytest libs/core/tests -k terminal` | 11 通过，其中 8 个为新增终端测试。覆盖真实 PTY 字节、退出码与环境、尺寸、同尺寸 SIGWINCH、回放、抢占、鉴权与 Origin、容量、进程组回收和历史截断。 |
-| `.venv/bin/pytest libs/core/tests -k 'terminal or layering or gateway_workspace or gateway_server_lifecycle or gateway_setup_mode'` | 152 通过，1 个既有工作区用例跳过。 |
-| `.venv/bin/pytest libs/wing-probe/scenarios/test_terminal_gateway.py` | 1 通过。用真网关验证了跨 Origin 升级被拒、允许的 loopback 来源、活跃 WS 下的优雅重启、抗 HUP/TERM 的 shell 被清理、重启后列表为空。 |
+| `.venv/bin/pytest libs/core/tests -k terminal` | 15 通过，其中终端模块 12 个。覆盖大段粘贴、会话工作区解析、历史裁剪、PTY 生命周期、鉴权与 Origin。 |
+| `WING_TEST_BIN="$PWD/target/debug/wing" .venv/bin/pytest libs/wing-probe/scenarios/test_terminal_gateway.py` | 真网关验证 Origin、`nohup` 作业跨停机存活，以及慢启动时终端内的 `wing restart --json`。 |
 | `.venv/bin/ruff check`、`.venv/bin/ruff format --check`、`.venv/bin/ty check`（终端代码、测试及网关接线范围）和 `.venv/bin/vulture libs/ .vulture_whitelist.py` | 通过。 |
 | `npm run check` | SDK、渲染器和桌面壳类型检查通过。 |
 | `npm test` | SDK 247 通过，渲染器 165 通过，含 import 边界检查。 |
@@ -203,18 +193,15 @@ PTY 要点（踩坑清单，别自己发明）：
 
 ### 与本文不一致的地方及原因
 
-- 第 3 节线协议只列出 `list`、`create`、`close` 三个 HTTP 路径和 `/ws/term`。实现以这四个已定义的入口为准。
 - 网关默认使用 uvloop，它在 `setsid()` 和标准流重定向前调用 `preexec_fn`。子进程在 `preexec_fn` 内直接用原始 slave fd 执行 `setsid()` 和 `TIOCSCTTY`，再由原 `create_subprocess_exec` 启动 `shell -l -i`。回放后在同尺寸 ioctl 外向前台进程组补发 SIGWINCH，因为同尺寸 ioctl 本身不会触发重绘。
 - Origin 拒绝在 `accept` 前提交 ASGI `4003`。Uvicorn 按 WebSocket 握手机制在线上返回 HTTP 403，浏览器得不到私有关闭码。合法握手上的未知 ID、非法尺寸和抢占分别走 `4004`、`4008` 和 `4009`。普通 HTTP 校验使用现有 FastAPI 错误响应，`create` 的尺寸错误单独映射为 400。
-- `close` 按第 5 节先关 master 并给 HUP 留最多 1 秒，再按需 TERM → 1 秒 → KILL。网关优雅退出按第 2 节在关 master 后立即 TERM → 1 秒 → KILL。交互 shell 的前台和后台 job 可以各有独立进程组，收尾按同一 Unix session 找进程组。达到八条时按第 2 节拒绝创建，已退出条目由显式 `close` 释放。
 - 抽屉只在 `sessionStorage` 记当前标签页的终端 ID 和开合状态，高度记在 `localStorage`。刷新时先用 `list` 核对 ID，再向网关请求回放。PTY 和终端内容均驻留网关内存。当前 `wing` TUI 的退出手势是 500ms 内按两次 Ctrl+C，实测遵循现有行为。
-- HTTPS 反代示例接入了 `/ws/term`。从非 loopback 的明文 HTTP 页面发起终端连接会命中冻结的 Origin 限制，原局域网明文演示配置适用范围见该限制。
 
 ### 未覆盖 / 留坑
 
 - 本机运行的是 macOS。Linux 真 PTY 和 Linux Electron 仍待实机复核。Electron 剪贴板验证用了渲染器事件和读取权限调用。若要验原生快捷键，可在终端选中一段无敏感内容，用 ⌘C、⌘V（Linux 用 Ctrl+Shift+C、Ctrl+Shift+V）确认选区能复制且粘贴进入 shell，再用 Ctrl+C 清掉输入行。
 - 重启验收走网关优雅停机。`kill -9` 会跳过显式收尾，只剩 master fd 关闭产生的内核挂断语义。脱离该 Unix session 的子进程由其自身生命周期管理。
-- 慢客户端只使用 ASGI 发送的传输背压，实测覆盖正常浏览器连接。极慢连接上的抢占关闭帧延迟、持续大流量和触发 EAGAIN 的大段粘贴没有压力测试。超长无换行输出会按字节上限保留尾部并跳过 UTF-8 续字节。
+- 慢客户端只使用 ASGI 发送的传输背压，实测覆盖正常浏览器连接。极慢连接上的抢占关闭帧延迟和持续大流量待测。超长无换行输出会按字节上限保留尾部并跳过 UTF-8 续字节。
 - 抽屉恢复面向同一标签页。关标签页后 PTY 按 detach 语义继续运行，可用 `list` 和 `close` 管理。重启网关前创建的终端 ID 在服务端失效。
 ### 2026-11-29 线上首轮排障：两条修正
 
@@ -229,29 +216,9 @@ PTY 要点（踩坑清单，别自己发明）：
    下一帧是 `exit`，而濒死的 shell 可能再冲出一帧输出；改为跳过二进制帧取 exit
    （`_exit_status`）。
 
-### 2026-11-29 网关守护化：`process_group(0)` 不是 `setsid`
+### 网关守护进程与重启回执
 
-**症状**：在网关托管的终端里执行 `wing restart`（或 `wing stop && wing start`），网关确实被关掉，
-但**永远不会再起来**；把一个从终端里 `wing start` 的网关连同终端窗口一起关掉，网关也跟着没了。
-
-**根因**：`start.rs` 从开源首提交起就写着「新 session，避免终端关闭时被 SIGHUP 带走」，
-但用的是 `process_group(0)`（只建新**进程组**，仍留在调用者的 session 里，仍带着那个控制终端）。
-于是：① 网关收尾拆 PTY 时，挂断/清理信号打到同一 session 里的 `wing restart` 自己身上，
-它死在 `stop` 与 `start` 之间；② 终端窗口关闭时，网关的存活取决于终端到底发什么信号。
-
-**修复**（`crates/wing/src/cmd/`）：
-
-- `start.rs::spawn_detached`：`pre_exec` 里 `libc::setsid()`，stdin 置空；顺手把 `SIGHUP`/`SIGTERM`
-  在子进程里复位成 `SIG_DFL`（`SIG_IGN` 会跨 exec 继承，不然新网关会刀枪不入）。
-  单测 `cmd::start::tests::detached_child_leads_its_own_session` 断言子进程 `getsid() == pid`。
-- `common::ignore_terminal_hangup`：`wing restart` / `wing stop` 在窗口内忽略 `SIGHUP`/`SIGTERM`
-  （`SIGINT` 不动，Ctrl-C 照常），让 stop→start 走完。
-- `common::println_or_ignore`：终端已经消失时打印不再 panic（`println!` 写失败会 abort，
-  把一次成功的重启变成退出码 101，`&&` 链也跟着断）。
-
-**验收**（真网关 + 真 PTY）：终端里 `wing restart` → 网关约 1s 后回来；PTY 里 `wing start` 后
-`killpg(shell, SIGHUP)` + 关 master → 网关仍在，且 `sid == pid`；新网关收到 `kill -TERM` 会死
-（证明没有继承忽略位）。
+`wing start` 拉起的子进程用 `setsid()` 建立独立 Unix session，stdin 指向 `/dev/null`，日志写入 `gateway.log`。`wing restart` 和 `wing stop` 忽略终端挂断与清理信号，CLI 仍可在终端关闭后完成。新网关会恢复默认 HUP 和 TERM 处置。重启成功与失败的文本和 JSON 回执都使用可失败的写入，命令退出码由重启结果决定。
 
 ### 终端抽屉多标签
 

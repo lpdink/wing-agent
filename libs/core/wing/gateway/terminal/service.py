@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from uuid import uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
+
+from wing.common.logger import log
 
 from .history import TerminalHistory
 from .pty import Pty
@@ -97,9 +98,9 @@ class Terminal:
                 if not self._closed:
                     self._output = asyncio.create_task(self._pump())
 
-    def input(self, viewer: Viewer, data: bytes) -> None:
+    async def input(self, viewer: Viewer, data: bytes) -> None:
         if self._owns_input(viewer):
-            self.pty.write(data)
+            await self.pty.write(data)
 
     def resize(self, viewer: Viewer, cols: int, rows: int) -> None:
         if self._owns_input(viewer):
@@ -118,7 +119,7 @@ class Terminal:
 
     async def _pump(self, viewer: Viewer | None = None) -> None:
         ws = viewer.ws if viewer is not None else None
-        with suppress(WebSocketDisconnect, OSError):
+        try:
             if ws is not None:
                 await ws.send_json(
                     {
@@ -142,6 +143,10 @@ class Terminal:
             status = self.exit
             if ws is not None and status is not None:
                 await ws.send_json({"type": "exit", **asdict(status)})
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            log.exception("terminal %s output pump failed", self.id)
 
 
 class TerminalService:

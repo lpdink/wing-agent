@@ -13,12 +13,17 @@ import termios
 from contextlib import suppress
 from functools import partial
 
+INPUT_BUFFER_BYTES = 64 * 1024
+HANGUP_GRACE_SECONDS = 1
+
 
 class Pty:
     def __init__(self, master: int, process: asyncio.subprocess.Process) -> None:
         self.master: int | None = master
         self.process = process
         self.exited = asyncio.create_task(process.wait())
+        self._input_lock = asyncio.Lock()
+        self._input_done: asyncio.Future[OSError | None] | None = None
 
     @classmethod
     async def spawn(
@@ -75,16 +80,48 @@ class Pty:
                 self.exited.remove_done_callback(wake)
                 loop.remove_reader(master)
 
-    def write(self, data: bytes) -> None:
-        if self.master is None or self.exited.done():
-            return
-        try:
-            written = os.write(self.master, data)
-            if written < len(data):
-                os.write(self.master, data[written:])
-        except OSError as exc:
-            if exc.errno not in (errno.EAGAIN, errno.EIO):
-                raise
+    async def write(self, data: bytes) -> None:
+        async with self._input_lock:
+            # A staged chunk drains even if its viewer disconnects. Finish it
+            # before accepting bytes from a replacement viewer.
+            if self._input_done is not None:
+                await asyncio.shield(self._input_done)
+            for offset in range(0, len(data), INPUT_BUFFER_BYTES):
+                master = self.master
+                if master is None or self.exited.done():
+                    return
+                chunk = data[offset : offset + INPUT_BUFFER_BYTES]
+                error = await asyncio.shield(self._stage_input(master, chunk))
+                if error is not None:
+                    if error.errno == errno.EIO:
+                        return
+                    raise error
+
+    def _stage_input(self, master: int, chunk: bytes) -> asyncio.Future[OSError | None]:
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        pending = memoryview(chunk)
+
+        def flush() -> None:
+            nonlocal pending
+            error = None
+            try:
+                pending = pending[os.write(master, pending) :]
+            except BlockingIOError:
+                return
+            except OSError as exc:
+                error = exc
+            if not pending or error is not None:
+                if self._input_done is not None:
+                    loop.remove_writer(master)
+                    self._input_done = None
+                done.set_result(error)
+
+        flush()
+        if not done.done():
+            loop.add_writer(master, flush)
+            self._input_done = done
+        return done
 
     def resize(self, cols: int, rows: int, *, redraw: bool = False) -> None:
         if self.master is None or self.exited.done():
@@ -99,21 +136,37 @@ class Pty:
                     os.killpg(foreground, signal.SIGWINCH)
 
     def close_master(self) -> None:
-        if self.master is not None:
-            os.close(self.master)
-            self.master = None
+        if self.master is None:
+            return
+        if self._input_done is not None:
+            asyncio.get_running_loop().remove_writer(self.master)
+            self._input_done.set_result(None)
+            self._input_done = None
+        os.close(self.master)
+        self.master = None
 
     async def kill(self, *, shutdown: bool) -> None:
         self.close_master()
-        groups = await self._process_groups()
-        if groups and not shutdown:
-            await asyncio.sleep(1)
+        if shutdown:
+            # Hang up like a physical terminal. Independent job groups keep
+            # their own HUP semantics, including the CLI restarting us.
+            if not await self._shell_exited_after_grace():
+                groups = {self.process.pid}
+                _signal_groups(groups, signal.SIGTERM)
+                if not await self._shell_exited_after_grace():
+                    _signal_groups(groups, signal.SIGKILL)
+        elif await self._process_groups():
+            await asyncio.sleep(HANGUP_GRACE_SECONDS)
             groups = await self._process_groups()
-        if groups:
-            _signal_groups(groups, signal.SIGTERM)
-            await asyncio.sleep(1)
-            _signal_groups(await self._process_groups(), signal.SIGKILL)
+            if groups:
+                _signal_groups(groups, signal.SIGTERM)
+                await asyncio.sleep(HANGUP_GRACE_SECONDS)
+                _signal_groups(await self._process_groups(), signal.SIGKILL)
         await self.exited
+
+    async def _shell_exited_after_grace(self) -> bool:
+        done, _ = await asyncio.wait((self.exited,), timeout=HANGUP_GRACE_SECONDS)
+        return bool(done)
 
     async def _process_groups(self) -> set[int]:
         # Interactive job control can create several process groups in the

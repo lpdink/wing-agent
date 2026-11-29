@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import signal
+import shlex
+import sys
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -14,9 +16,13 @@ from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 
+from wing.common.logger import log
 from wing.config import ApiKeyEntry, AuthConfig, get_config, reset_config
 from wing.gateway.server import GatewayServer
 from wing.gateway.terminal.history import RESET, TRUNCATED, TerminalHistory
+from wing.gateway.terminal.pty import Pty
+from wing.store import SessionMetadata
+from wing.store.file import FileSessionStore
 
 pytestmark = pytest.mark.timeout(20)
 
@@ -147,6 +153,60 @@ def test_terminal_bytes_exit_and_workspace(
         _until(ws, b"parent=unset\r\n")
 
 
+def test_terminal_large_paste_preserves_every_byte(
+    terminals: TestClient, tmp_path: Path
+) -> None:
+    id = _create(terminals)["id"]
+    frames = [bytes(range(256)) * 768, bytes(reversed(range(256))) * 512]
+    payload = b"".join(frames)
+    captured = tmp_path / "paste.bin"
+    reader = (
+        "import sys, time, tty; tty.setraw(0); print('PASTE-READY', flush=True); "
+        f"time.sleep(0.2); data = sys.stdin.buffer.read({len(payload)}); "
+        f"open({str(captured)!r}, 'wb').write(data)"
+    )
+    with terminals.websocket_connect(_attach(id)) as ws:
+        _replay(ws, id)
+        _command(ws, f"exec {shlex.quote(sys.executable)} -c {shlex.quote(reader)}")
+        _until(ws, b"\r\nPASTE-READY\n")
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert _exit_status(ws) == {"type": "exit", "code": 0, "signal": None}
+    assert captured.read_bytes() == payload
+
+
+def test_terminal_rejects_unresolved_parent_and_reads_cold_workspace(
+    terminals: TestClient, tmp_path: Path
+) -> None:
+    store = FileSessionStore(tmp_path / "sessions")
+    for sid in ("cold", "archived"):
+        store.save_metadata(
+            sid, SessionMetadata(workspace=str(tmp_path), tags=["terminal-test"])
+        )
+    archived = terminals.post("/api/session/archive", json={"session_id": "archived"})
+    assert archived.status_code == 200 and archived.json()["changed"]
+
+    for sid, error in (("missing", "not_found"), ("archived", "session_archived")):
+        for override in ({}, {"cwd": str(tmp_path)}):
+            response = terminals.post(
+                "/api/terminal/create",
+                json={"cols": 80, "rows": 24, "session_id": sid, **override},
+            )
+            assert response.status_code == 404 and response.json()["error"] == error
+    assert terminals.get("/api/terminal/list").json() == {"terminals": []}
+
+    override = tmp_path / "override"
+    override.mkdir()
+    assert _create(terminals, session_id="cold")["cwd"] == str(tmp_path)
+    assert _create(terminals, session_id="cold", cwd=str(override))["cwd"] == str(
+        override
+    )
+    assert (
+        terminals.get("/api/session/info", params={"session_id": "cold"}).status_code
+        == 404
+    )
+
+
 def test_terminal_resize_and_replay_redraw(terminals: TestClient) -> None:
     id = _create(terminals)["id"]
     with terminals.websocket_connect(_attach(id, 96, 31)) as ws:
@@ -193,7 +253,14 @@ def test_terminal_validation_and_capacity(
     ):
         assert terminals.post("/api/terminal/create", json=body).status_code == 400
     bad_cwd = {"cols": 80, "rows": 24, "cwd": str(tmp_path / "missing")}
-    assert terminals.post("/api/terminal/create", json=bad_cwd).status_code == 400
+    for options in (
+        bad_cwd,
+        {"cwd": ""},
+        {"shell": str(tmp_path / "missing-shell")},
+        {"session_id": "../invalid"},
+    ):
+        body = {"cols": 80, "rows": 24, **options}
+        assert terminals.post("/api/terminal/create", json=body).status_code == 400
     assert (
         terminals.post("/api/terminal/close", json={"id": "../../x"}).status_code == 400
     )
@@ -238,7 +305,11 @@ def test_terminal_close_kills_jobs_and_is_idempotent(terminals: TestClient) -> N
     id, pid = terminal["id"], terminal["pid"]
     with terminals.websocket_connect(_attach(id)) as ws:
         _replay(ws, id)
-        _command(ws, "sleep 30 & child=$!")
+        _command(
+            ws,
+            "sh -c 'trap \"\" HUP TERM; echo stubborn-ready; exec sleep 30' & child=$!",
+        )
+        _until(ws, b"stubborn-ready\r\n")
         _command(ws, 'printf "\\nchild:%s:end\\n" "$child"')
         child = int(_until(ws, b":end\r\n").rsplit(b"child:", 1)[1].split(b":")[0])
         assert os.getpgid(child) != pid  # job control put sleep in its own group
@@ -267,8 +338,9 @@ def test_terminal_shutdown_signals_process_group(
         assert _running(terminal["pid"])
     with pytest.raises(ProcessLookupError):
         os.killpg(terminal["pid"], signal.SIGCONT)
-    with TestClient(GatewayServer()._app) as client:
-        assert client.get("/api/terminal/list").json() == {"terminals": []}
+    service = terminal_server._app.state.terminals
+    assert service.terminals == {}
+    assert service._closing == {}
 
 
 def test_terminal_auth_and_origin(terminal_server: GatewayServer) -> None:
@@ -303,6 +375,7 @@ def test_terminal_auth_and_origin(terminal_server: GatewayServer) -> None:
             "http://localhost.evil.example:5199",
             "null",
             "https://testserver:444",
+            "http://[invalid",
         ):
             with (
                 pytest.raises(WebSocketDisconnect) as closed,
@@ -356,3 +429,34 @@ def test_terminal_history_bounds_marker_and_utf8() -> None:
     history.append(b"\xe4\xbd")
     history.append(b"\xa0")
     assert history.replay() == RESET + TRUNCATED
+
+    history = TerminalHistory(max_bytes=12, max_lines=0)
+    for chunk in (b"one\n", b"two", b"\n", b"thr", b"ee", b""):
+        history.append(chunk)
+    assert history.replay() == RESET + TRUNCATED + b"three"
+
+    history = TerminalHistory(max_bytes=9)
+    for chunk in (b"abc\n", b"def\n", b"ghi", b"j", b"klmnopq"):
+        history.append(chunk)
+    assert history.replay() == RESET + TRUNCATED + b"ijklmnopq"
+
+
+def test_terminal_output_failure_is_logged(
+    terminals: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def fail_read(_pty: Pty) -> bytes:
+        raise RuntimeError("output failed")
+
+    monkeypatch.setattr(Pty, "read", fail_read)
+    log.addHandler(caplog.handler)
+    try:
+        terminal = _create(terminals)
+        assert terminals.post(
+            "/api/terminal/close", json={"id": terminal["id"]}
+        ).is_success
+    finally:
+        log.removeHandler(caplog.handler)
+    assert f"terminal {terminal['id']} output pump failed" in caplog.text
+    assert "RuntimeError: output failed" in caplog.text

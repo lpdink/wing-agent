@@ -1,6 +1,6 @@
 # HTTP API 与 WebSocket 协议
 
-Gateway 是一个 FastAPI 服务。**HTTP 负责生命周期 / 查询 / 状态变更（RPC 风格），WebSocket 只负责实时事件流。** 会话创建与 WS 握手解耦：客户端先经 HTTP 创建会话，再订阅事件。
+Gateway 是一个 FastAPI 服务。HTTP 负责生命周期、查询和状态变更。`/ws` 承载会话事件与请求，`/ws/term` 承载终端输入和输出。 会话创建与 WS 握手解耦：客户端先经 HTTP 创建会话，再订阅事件。
 
 默认监听 `127.0.0.1:32523`（`gateway.host` / `gateway.port`）。OpenAPI 文档由 `wing/gateway/openapi.py` 提供元数据。
 
@@ -252,6 +252,19 @@ failed`，后三个都是终态（不再武装、不再重试，且 `next_fire_a
   不读文件内容）。RBAC：对 `tool_runtime` 默认关闭（allowlist 之外，403）；setup mode
   下随其余端点一律 503。
 
+### Terminal（`gateway/terminal/`）
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/terminal/list` | 返回 `{terminals: Terminal[]}`，包含已退出但尚未关闭的终端。|
+| POST | `/api/terminal/create` | `{cols, rows, cwd?, session_id?, shell?}` → `{terminal: Terminal}`。尺寸须为 1..500 的整数，无效目录或尺寸返回 400，无法解析 `session_id` 的工作区返回 404，归档会话返回 `error="session_archived"`，达到 8 个终端上限返回 409。提供 `session_id` 时先校验其工作区，再应用显式 `cwd` 覆盖。|
+| POST | `/api/terminal/close` | `{id}` → `{ok: true, closed: bool}`，幂等。格式非法的终端 ID 返回 400。|
+| WS | `/ws/term?id=…&cols=…&rows=…` | 二进制帧传输原始 PTY 字节，文本帧传输 `attached`、`resize` 和 `exit` 控制消息。新连接接管同一终端，旧连接以 4009 关闭。未知终端和非法尺寸分别用 4004、4008 关闭。|
+
+`Terminal` 包含 `id`、`title`、`cwd`、`shell`、`pid`、`cols`、`rows`、`created_at`、`alive` 和 `exit`。
+鉴权开启时终端端点仅对 admin 开放。`/ws/term` 在升级前检查 Origin，拒绝时握手返回 HTTP 403。
+完整帧格式、输入背压、停机及部署语义见 [Web 终端](terminal.md)。
+
 ## WebSocket 协议（`/ws`）
 
 握手成功后服务端推送 `ConnectResponse { type: "connected", client_id }`。之后是**双向**通道：
@@ -411,7 +424,9 @@ gateway:
 
 **部署口径：推荐同源部署**——前端静态文件与 API 走**同一个反向代理**（同源），该形态下
 CORS 完全不被用到、网关零配置（也是唯一的推荐形态；跨源只服务本机开发与边缘场景）。
-WebSocket（`/ws`）不受 CORS 约束，不需要也不提供任何跨源处理。
+浏览器的 CORS 预检适用于 HTTP。WebSocket 升级的跨源处理由各入口决定。`/ws` 接受跨源连接，
+`/ws/term` 单独校验 `Origin`，允许 loopback 来源和与请求 `Host` 匹配的来源。该校验独立于
+`gateway.cors.origins`，使用同源反代时的 DNS rebinding 边界见 [Web 终端 §8](terminal.md#8-已知缺口)。
 
 | 来源 | 是否放通 | 说明 |
 |------|----------|------|

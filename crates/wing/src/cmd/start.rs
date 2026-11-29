@@ -1,6 +1,7 @@
 //! `wing start` — spawn gateway daemon.
 
 use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -21,7 +22,8 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
     {
         // 走 stderr：headless 前端（`wing acp` / `wing -p`）的 stdout 只承载协议帧
         // （ACP 的 JSON-RPC / NDJSON），拉起过程的消息插进去就是首行 parse error。
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "Gateway already running (ws://{host}:{port}/ws, v{}, commit {})",
             health.version,
             health.commit.as_deref().unwrap_or("unknown"),
@@ -63,12 +65,6 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         .open(&log_path)?;
     let log_err = log_out.try_clone()?;
 
-    // Spawn the gateway as a real daemon: its own session, no controlling
-    // terminal, stdio off the caller's terminal. `process_group(0)` is **not**
-    // enough — it only starts a new process group, so the child stays in the
-    // caller's session and is still reached by the PTY teardown that kills a
-    // terminal-hosted gateway (and by anything else the terminal sends on
-    // close). See `spawn_detached`.
     #[cfg(unix)]
     let mut child = {
         let mut cmd = std::process::Command::new(&gateway_bin);
@@ -130,28 +126,24 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
     }
 
     if ready {
-        // 同「already running」：消息保留，但走 stderr（见上）。
-        eprintln!("Gateway started (PID {pid}, ws://{host}:{port}/ws)");
+        // Restart can reach this receipt after the caller’s PTY hangs up.
+        let _ = writeln!(
+            io::stderr(),
+            "Gateway started (PID {pid}, ws://{host}:{port}/ws)"
+        );
     } else {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "⚠ Gateway process spawned (PID {pid}) but not yet reachable after 5s. \
              Check logs: {}",
             log_path.display()
         );
     }
-    eprintln!("Log: {}", log_path.display());
+    let _ = writeln!(io::stderr(), "Log: {}", log_path.display());
     Ok(())
 }
 
 /// Spawn `cmd` as a session leader with no controlling terminal — a daemon.
-///
-/// `Command::process_group(0)` only starts a new **process group**; the child
-/// stays in the caller's session and keeps the caller's controlling terminal.
-/// That is exactly how a gateway started from a terminal (Ghostty, a web
-/// terminal hosted by another gateway, an ssh session) ends up being torn down
-/// together with it. `setsid()` is the primitive that actually detaches: new
-/// session, no controlling terminal, so a hangup of the caller's PTY cannot
-/// reach it.
 ///
 /// The dispositions of `SIGHUP`/`SIGTERM` are reset to default here because
 /// `Ignore` is inherited across `exec`: `wing restart` ignores both while it
@@ -178,12 +170,10 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::proce
 mod tests {
     use std::time::{Duration, Instant};
 
-    /// The daemon must lead its own session — that is the property the old
-    /// `process_group(0)` only looked like it had.
     #[test]
     fn detached_child_leads_its_own_session() {
         let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 5"]);
+        cmd.args(["-c", "exec sleep 5"]);
         let mut child = super::spawn_detached(&mut cmd).expect("spawn");
 
         let ours = unsafe { libc::getsid(0) };

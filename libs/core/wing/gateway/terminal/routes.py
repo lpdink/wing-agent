@@ -1,4 +1,4 @@
-"""HTTP lifecycle and binary PTY WebSocket for the terminal POC."""
+"""HTTP lifecycle and binary PTY WebSocket."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from starlette.websockets import WebSocketState
 
 from wing.common.utils import validate_session_id
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
-from wing.gateway.routes._common import get_server
+from wing.gateway.routes._common import get_server, missing_session
 
 from .service import ExitStatus, Terminal, TerminalLimitError, TerminalService, Viewer
 
@@ -114,10 +114,12 @@ async def create_terminal(
     try:
         if body.session_id is not None:
             validate_session_id(body.session_id, field="session_id")
+            server = get_server(request)
+            workspace = server.runtime.sm.read_session_workspace(body.session_id)
+            if workspace is None:
+                raise missing_session(server, body.session_id)
             if cwd is None:
-                cwd = get_server(request).runtime.sm.read_session_workspace(
-                    body.session_id
-                )
+                cwd = workspace
         if cwd == "":
             raise ValueError("cwd must be a directory")
         directory = (
@@ -220,7 +222,7 @@ async def _receive(terminal: Terminal, viewer: Viewer) -> None:
         if message["type"] == "websocket.disconnect":
             return
         if (data := message.get("bytes")) is not None:
-            terminal.input(viewer, data)
+            await terminal.input(viewer, data)
             continue
         try:
             control = json.loads(message["text"])
@@ -240,12 +242,10 @@ LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def _allowed_origin(ws: WebSocket) -> bool:
-    """同源白名单：loopback 任意端口，或与本次请求同一 host:port。
+    """Allow loopback or matching Host for same-origin proxy deployments.
 
-    同一 host:port 的判据用 `Host` 头——它由浏览器按连接目标填写，跨站页面
-    无法伪造（恶意页面的 Origin 只能是它自己的站点）。scheme 取 Origin 自己的，
-    这样 http/https 的默认端口各自对齐：反代在 8080 上终止 TLS、或 Caddy 在 443
-    上转发明文，两种部署都成立。
+    Host matching checks the request authority. See terminal.md §8 for the
+    DNS rebinding risk on unauthenticated gateways.
     """
     origin = ws.headers.get("origin")
     if origin is None:
