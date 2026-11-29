@@ -63,23 +63,26 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         .open(&log_path)?;
     let log_err = log_out.try_clone()?;
 
-    // Spawn gateway process in a new session so it survives parent exit
-    // and doesn't receive SIGHUP when the terminal closes.
+    // Spawn the gateway as a real daemon: its own session, no controlling
+    // terminal, stdio off the caller's terminal. `process_group(0)` is **not**
+    // enough — it only starts a new process group, so the child stays in the
+    // caller's session and is still reached by the PTY teardown that kills a
+    // terminal-hosted gateway (and by anything else the terminal sends on
+    // close). See `spawn_detached`.
     #[cfg(unix)]
     let mut child = {
-        use std::os::unix::process::CommandExt;
-        std::process::Command::new(&gateway_bin)
-            .args(["-H", host, "-p", &port.to_string()])
+        let mut cmd = std::process::Command::new(&gateway_bin);
+        cmd.args(["-H", host, "-p", &port.to_string()])
+            .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err))
-            .process_group(0) // setsid equivalent: new process group
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))?
+            .stderr(Stdio::from(log_err));
+        spawn_detached(&mut cmd).map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))?
     };
 
     #[cfg(not(unix))]
     let mut child = std::process::Command::new(&gateway_bin)
         .args(["-H", host, "-p", &port.to_string()])
+        .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err))
         .spawn()
@@ -138,4 +141,70 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
     }
     eprintln!("Log: {}", log_path.display());
     Ok(())
+}
+
+/// Spawn `cmd` as a session leader with no controlling terminal — a daemon.
+///
+/// `Command::process_group(0)` only starts a new **process group**; the child
+/// stays in the caller's session and keeps the caller's controlling terminal.
+/// That is exactly how a gateway started from a terminal (Ghostty, a web
+/// terminal hosted by another gateway, an ssh session) ends up being torn down
+/// together with it. `setsid()` is the primitive that actually detaches: new
+/// session, no controlling terminal, so a hangup of the caller's PTY cannot
+/// reach it.
+///
+/// The dispositions of `SIGHUP`/`SIGTERM` are reset to default here because
+/// `Ignore` is inherited across `exec`: `wing restart` ignores both while it
+/// watches its own gateway die, and the replacement must not inherit that.
+#[cfg(unix)]
+fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the forked child before `exec` and only calls
+    // async-signal-safe functions (`setsid`, `signal`).
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    /// The daemon must lead its own session — that is the property the old
+    /// `process_group(0)` only looked like it had.
+    #[test]
+    fn detached_child_leads_its_own_session() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let mut child = super::spawn_detached(&mut cmd).expect("spawn");
+
+        let ours = unsafe { libc::getsid(0) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut theirs = 0;
+        while Instant::now() < deadline {
+            theirs = unsafe { libc::getsid(child.id() as libc::pid_t) };
+            if theirs != 0 && theirs != ours {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ours > 0, "getsid(0) failed");
+        assert_eq!(
+            theirs,
+            child.id() as libc::pid_t,
+            "child must be its own session leader (ours={ours}, child={})",
+            child.id()
+        );
+    }
 }

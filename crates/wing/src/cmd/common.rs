@@ -158,6 +158,40 @@ pub fn create_api_client(host: &str, port: u16) -> Result<GatewayApiClient> {
 }
 
 /// Print a value as JSON to stdout.
+/// Ignore SIGHUP/SIGTERM for the window in which this command takes the
+/// gateway down.
+///
+/// The command often runs *inside a terminal hosted by that gateway* (the web
+/// terminal, or a shell the TUI spawned): the gateway's shutdown tears the PTY
+/// down, which sends a hangup to the session and a cleanup signal to the
+/// process groups in it — i.e. straight at this process. Without this guard
+/// `wing restart` dies between `stop` and `start`, leaving no gateway at all,
+/// and `wing stop && wing start` never reaches the second half.
+///
+/// Only for the stop/restart window: `SIGINT` is untouched, so Ctrl-C still
+/// works, and the window is a few seconds at most.
+#[cfg(unix)]
+pub fn ignore_terminal_hangup() {
+    // SAFETY: `signal(2)` only installs a disposition; nothing is dereferenced.
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn ignore_terminal_hangup() {}
+
+/// `println!` that does not panic when the terminal is already gone.
+///
+/// A command whose own terminal died (see [`ignore_terminal_hangup`]) would
+/// otherwise abort with "failed printing to stdout" *after* doing its work,
+/// turning a successful restart into exit code 101.
+pub fn println_or_ignore(line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
 pub fn print_json<T: serde::Serialize>(value: &T) {
     match serde_json::to_string_pretty(value) {
         Ok(s) => println!("{s}"),

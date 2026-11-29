@@ -44,6 +44,11 @@ struct RestartOutput {
 
 /// Entry point for `wing restart`.
 pub async fn run(host: Option<String>, port: Option<u16>, json: bool) -> ExitCode {
+    // 这条命令可能正跑在**网关托管的终端**里（web 终端 / TUI 拉起的 shell）。
+    // 网关收尾会拆掉那个 PTY，把挂断和清理信号打到本进程；不挡一下，stop 之后
+    // 的 start 根本轮不到执行，网关就永久下线了。窗口只有几秒，Ctrl-C 不受影响。
+    common::ignore_terminal_hangup();
+
     let gw = read_backend_gateway_config();
     let host = host.unwrap_or(gw.host);
     let port = port.unwrap_or(gw.port);
@@ -71,10 +76,11 @@ pub async fn run(host: Option<String>, port: Option<u16>, json: bool) -> ExitCod
     if json {
         super::common::print_json_compact(&output);
     } else {
-        println!(
+        // 终端可能已经随旧网关一起消失：打印失败不能把一次成功的重启变成 101。
+        common::println_or_ignore(format_args!(
             "restart: gateway ready at ws://{}:{}/ws (stop: {})",
             output.host, output.port, output.stop
-        );
+        ));
     }
     ExitCode::SUCCESS
 }
@@ -90,11 +96,11 @@ fn report_unreplaced(host: String, port: u16, json: bool) -> ExitCode {
     if json {
         super::common::print_json_compact(&output);
     } else {
-        println!(
+        common::println_or_ignore(format_args!(
             "restart: FAILED — the gateway at ws://{}:{}/ws did not exit; \
              no new gateway was started",
             output.host, output.port
-        );
+        ));
     }
     eprintln!(
         "wing restart error: the previous gateway process at ws://{}:{}/ws was still reachable \

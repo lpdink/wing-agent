@@ -26,13 +26,17 @@ pub enum StopOutcome {
 /// Sends POST /api/shutdown, then polls /api/health until the gateway
 /// is no longer reachable (up to 5 seconds).
 pub async fn stop_gateway() -> anyhow::Result<()> {
+    // 同 `wing restart`：命令可能跑在网关托管的终端里，收尾信号会打到自己身上。
+    super::common::ignore_terminal_hangup();
     let config = read_backend_gateway_config();
     match stop_gateway_quiet(&config.host, config.port).await? {
-        StopOutcome::Stopped => println!("Gateway stopped"),
-        StopOutcome::NotRunning => println!("Gateway is not running"),
-        StopOutcome::ShutdownInitiated => {
-            println!("Gateway shutdown initiated (still reachable after 5s)")
+        StopOutcome::Stopped => super::common::println_or_ignore(format_args!("Gateway stopped")),
+        StopOutcome::NotRunning => {
+            super::common::println_or_ignore(format_args!("Gateway is not running"))
         }
+        StopOutcome::ShutdownInitiated => super::common::println_or_ignore(format_args!(
+            "Gateway shutdown initiated (still reachable after 5s)"
+        )),
     }
     Ok(())
 }
