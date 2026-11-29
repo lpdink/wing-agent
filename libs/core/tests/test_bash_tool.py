@@ -16,7 +16,7 @@ import pytest
 
 from _support import wait_until_async
 from wing.schema import ToolError
-from wing.tools.internal.feedback import ASK_CANCEL_TOKEN
+from wing.event import ASK_CANCEL_TOKEN
 from wing.tools.builtin.bash import (
     FEEDBACK_TIMEOUT,
     _drain_pipes,
@@ -117,7 +117,7 @@ class TestExecuteShellRouting:
         assert "safe" in result and ctx.asks == []
 
     async def test_dangerous_command_asks_before_running(self, tmp_path):
-        ctx = _StubCtx(yolo=False, cwd=tmp_path, answers=["y"])
+        ctx = _StubCtx(yolo=False, cwd=tmp_path, answers=["Dangerous command: y"])
 
         result = await execute_shell("echo confirmed", ctx=ctx)
 
@@ -135,13 +135,13 @@ class TestExecuteShellRouting:
 
 class TestDangerousCommandAnswers:
     async def test_no_rejects_command(self, tmp_path):
-        ctx = _StubCtx(cwd=tmp_path, answers=["n"])
+        ctx = _StubCtx(cwd=tmp_path, answers=["Dangerous command: n"])
 
         with pytest.raises(ToolError, match="Command rejected by user"):
             await execute_shell("echo nope", ctx=ctx)
 
     async def test_yolo_answer_enables_yolo_and_runs(self, tmp_path):
-        ctx = _StubCtx(cwd=tmp_path, answers=["yolo"])
+        ctx = _StubCtx(cwd=tmp_path, answers=["Dangerous command: yolo"])
 
         result = await execute_shell("echo yolo-run", ctx=ctx)
 
@@ -149,7 +149,7 @@ class TestDangerousCommandAnswers:
         assert ctx.yolo is True  # 记忆到会话，后续命令不再询问
 
     async def test_invalid_answer_reprompts(self, tmp_path):
-        ctx = _StubCtx(cwd=tmp_path, answers=["maybe", "Y"])
+        ctx = _StubCtx(cwd=tmp_path, answers=["maybe", "Dangerous command: y"])
 
         result = await execute_shell("echo retried", ctx=ctx)
 
@@ -168,13 +168,14 @@ class TestDangerousCommandAnswers:
     @pytest.mark.parametrize(
         ("raw", "expected"),
         [
-            ("y", "y"),
-            (" Y ", "y"),
-            ("N", "n"),
-            ("YOLO", "yolo"),
-            # 面板的逐字回写格式（单问题也一行）
+            # 唯一契约：`header: answer`（单问题也一行）
             ("Dangerous command: y", "y"),
-            ("Dangerous command: yolo", "yolo"),
+            ("Dangerous command:  Y ", "y"),
+            ("Dangerous command: N", "n"),
+            ("Dangerous command: YOLO", "yolo"),
+            # 裸 token 是已退役的面板回写格式，不再接受
+            ("y", None),
+            ("YOLO", None),
             ("yes", None),
             ("", None),
         ],

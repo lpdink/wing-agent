@@ -197,13 +197,23 @@ class Session:
         )
 
     async def answer(self, ask: Event | str, text: str) -> str:
-        """定向答复一个 ask 事件（``ask`` 可以是事件对象，也可以直接给 tool_call_id）。"""
+        """定向答复一个 ask 事件（``ask`` 可以是事件对象，也可以直接给 tool_call_id）。
+
+        事件对象会按最新协议补上首问的 ``header: `` 前缀；调用方仍可传完整
+        ``header: answer``（多问场景）。只给 id 时原样发送。
+        """
         tool_call_id = ask.data.get("tool_call_id") if isinstance(ask, Event) else ask
         if not tool_call_id:
             raise DriverError(
                 "answer() needs a tool_call_id: pass the ask event (its "
                 "tool_call_id field) or the id itself"
             )
+        if isinstance(ask, Event) and ": " not in text:
+            questions = ask.data.get("questions") or []
+            if questions:
+                header = questions[0].get("header") or questions[0].get("id")
+                if header:
+                    text = f"{header}: {text}"
         return await self.send(text, tool_call_id=str(tool_call_id))
 
     # ── HTTP 动作 ─────────────────────────────────────────────

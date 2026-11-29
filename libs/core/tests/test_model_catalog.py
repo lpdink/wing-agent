@@ -2,13 +2,12 @@
 
 锁定行为：
 
-- effective id = ``spec.id or spec.name``：存量字符串 / ``{name, display_name}`` 形态
-  零改动可用；
+- effective id = ``spec.id or spec.name``：``{name, display_name}`` 是唯一声明形态；
 - id 跨 provider **全局唯一**（冲突即加载失败，错误含两个 provider 名 + 修复示例）；
 - ``providers[].models`` 非空、``agents[].model ∈ id 空间``（错误文案 = C7）；
 - id 校验：首尾空白 / 控制字符 / 空串 / 超长拒绝，``:`` ``/`` ``@`` 放行；
 - 解析 = **单键查表**：``find_model`` 命中 / 未命中二值（无候选集合、无优先级、无回落）；
-- ``identify`` 是反查（旧数据迁移 / 补 id 用），未命中 None；
+- ``identify`` 是反查（补 id 用），未命中 None；
 - ``get_provider`` 必填 name（「默认 provider」概念已消灭）；
 - 远端 ``/models`` 发现零残留（ABC / 池都没有对应能力）。
 """

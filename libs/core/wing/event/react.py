@@ -163,6 +163,12 @@ class LLMCallMetricsEvent(WingEvent):
     """分叉处的段 label（如 `skills:pdf-tools`）。空串 = 本次没有分叉。"""
 
 
+#: 用户在提问面板选 Cancel 时前端回写的哨兵内容（提问协议的一部分，不是展示文案）。
+#: 各工具自己决定归宿：AskUserQuestion 翻译成取消说明，Bash 确认按「拒绝执行」收场。
+#: 哨兵原文不会透传给模型。
+ASK_CANCEL_TOKEN = "__wing_ask_cancelled__"
+
+
 class AskOption(BaseModel):
     """提问的一个可选项：label（回写值）+ 可选的长描述。"""
 

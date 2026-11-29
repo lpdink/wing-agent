@@ -865,8 +865,8 @@ class ContextManager:
         读法：**所有可解析边界里最靠后的那个起点**（不是"链序最后一条"——压缩节点在
         链序上位于保留区之前，把起点往回拉会复活保留区里压缩前的 usage）。最后一条
         边界不可解析（被 rewind 剪断 / 日志损坏）→ 一条都不采信：无法证明任何一条
-        usage 度量在当前窗口上。链上没有任何边界（本字段引入之前的存量记录）→ 整链
-        可采信，即历史口径。
+        usage 度量在当前窗口上。链上没有任何边界（从未压缩 / rewind 的会话）→ 整链可采信，
+        即历史口径。
         """
         positions = {node.uuid: index for index, node in enumerate(chain)}
         start = 0

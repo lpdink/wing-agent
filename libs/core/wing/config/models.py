@@ -165,7 +165,7 @@ class ModelSpec(BaseModel):
 
     @property
     def effective_id(self) -> str:
-        """生效的引用词：显式 id，缺省回落调用名（存量形态零改动）。
+        """生效的引用词：显式 id，缺省回落调用名。
 
         两个来源都保证无首尾空白（``name`` / ``id`` 校验），所以 id 空间的键就是
         ``Config.find_model()`` trim 查找时用的键。

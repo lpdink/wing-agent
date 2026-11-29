@@ -11,7 +11,8 @@ from wing.common.logger import log, utf8_safe
 from wing.common.process import kill_process_group
 from wing.schema import ToolError
 from wing.tool_registry import tool_registry
-from wing.tools.internal.feedback import ASK_CANCEL_TOKEN, FEEDBACK_TIMEOUT
+from wing.event import ASK_CANCEL_TOKEN
+from wing.tools.internal.feedback import FEEDBACK_TIMEOUT
 from wing.tools.internal.shell_safety import is_dangerous_command
 
 
@@ -99,21 +100,19 @@ async def _handle_dangerous_command(
 def _parse_feedback(feedback: str) -> str | None:
     """答复 → ``y`` / ``n`` / ``yolo``；认不出的答复返回 None。
 
-    面板的逐字契约是 `header: answer` 逐行（单问题也一行；header 为空时面板的
-    tab label 回落到 question id，两种前缀都剥），而编排方经
-    ``wing run -r <sid> --tool-call-id <id> -p "<answer>"`` 答复时是裸 token
-    ——这些回写格式都接受，其余一律判无效（调用方重问）。
+    唯一回写契约是 `header: answer` 逐行（单问题也一行），与 Rust 面板 / ACP /
+    ``wing run -r <sid> --tool-call-id <id> -p "<answer>"`` 的示例一致；裸 token
+    不是最新协议，直接判无效（调用方重问）。
     """
     lines = [line for line in feedback.strip().splitlines() if line.strip()]
     if not lines:
         return None
     answer = lines[-1].strip()
-    for label in (_CONFIRM_HEADER, _CONFIRM_QUESTION_ID):
-        prefix = f"{label}: "
-        if answer.startswith(prefix):
-            answer = answer[len(prefix) :].strip()
-            break
-    value = answer.lower()
+    prefix = f"{_CONFIRM_HEADER}: "
+    if not answer.startswith(prefix):
+        log.info("_parse_feedback('%s') -> None", utf8_safe(feedback))
+        return None
+    value = answer[len(prefix) :].strip().lower()
     if value in _CONFIRM_CHOICES:
         log.info("_parse_feedback('%s') -> '%s'", utf8_safe(feedback), value)
         return value

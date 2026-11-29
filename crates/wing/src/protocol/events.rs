@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::media::tool_media_refs;
 use wing_api_client::models::SessionUsage;
 use wing_api_client::models::{MediaRef, SessionListDelta};
 
@@ -340,8 +341,9 @@ pub enum WingEvent {
         tool_success: bool,
         #[serde(default)]
         model: String,
-        /// 工具产生的媒体引用（如 ReadImage 的图片）。必填：网关恒发该键
-        /// （空表 = 没有媒体），解码因此不猜形状。
+        /// 工具产生的媒体引用（如 ReadImage 的图片）。键必填（空表 = 没有媒体）；
+        /// 条目级宽容：一条坏引用只跳过该条，整帧结果照常解码。
+        #[serde(deserialize_with = "tool_media_refs")]
         tool_media: Vec<MediaRef>,
         #[serde(flatten)]
         meta: EventMeta,
@@ -1216,6 +1218,17 @@ mod tests {
             Ok(WingEvent::ToolCallResult { tool_media, .. }) => {
                 assert_eq!(tool_media[0].name, None, "absent key degrades to None");
                 assert_eq!(tool_media[0].mime, "image/webp");
+            }
+            other => panic!("expected ToolCallResult, got {other:?}"),
+        }
+
+        // One malformed entry is dropped; the frame and its sibling survive.
+        match frame(Some(
+            r#"[{"id":"bad"},{"id":"cc","mime":"image/png","bytes":9,"width":1,"height":1}]"#,
+        )) {
+            Ok(WingEvent::ToolCallResult { tool_media, .. }) => {
+                assert_eq!(tool_media.len(), 1);
+                assert_eq!(tool_media[0].id, "cc");
             }
             other => panic!("expected ToolCallResult, got {other:?}"),
         }

@@ -138,7 +138,7 @@ pub enum ConfigCommand {
         /// Raw JSON item value, bypassing the local kind coercion entirely.
         #[arg(long = "json-value")]
         json_value: Option<String>,
-        /// Element shape for `variants` lists (`models`: simple = bare string, object = full spec).
+        /// Element shape for reserved union-element lists (no current config field is a union).
         #[arg(long)]
         variant: Option<String>,
         /// Skip the fingerprint check (`base: null`).

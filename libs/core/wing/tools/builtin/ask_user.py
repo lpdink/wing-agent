@@ -11,7 +11,8 @@ from wing.agent import ToolContext
 from wing.event import AskEvent, AskOption, AskQuestion
 from wing.schema import ToolError, ToolParam
 from wing.tool_registry import tool_registry
-from wing.tools.internal.feedback import ASK_CANCEL_TOKEN, FEEDBACK_TIMEOUT
+from wing.event import ASK_CANCEL_TOKEN
+from wing.tools.internal.feedback import FEEDBACK_TIMEOUT
 
 #: 用户取消提问时返回给模型的说明（哨兵原文不会透传给模型）。
 CANCEL_RESULT = "User cancelled the questions. Proceed with your best judgment."
@@ -193,4 +194,21 @@ async def ask_user(
 
     if (feedback or "").strip() == ASK_CANCEL_TOKEN:
         return CANCEL_RESULT
-    return feedback or "(user gave no answer)"
+    return _answer_text(feedback or "", normalized)
+
+
+def _answer_text(feedback: str, questions: list[AskQuestion]) -> str:
+    """把面板的逐行 `header: answer` 回写还原成答案正文。
+
+    最新协议每问一行、以该问的 tab label（header，缺省 id）为前缀；答案本身可能
+    含冒号，因此只剥已知前缀。没有前缀的输入按原文返回（例如调用方直接给出答案）。
+    """
+    lines = feedback.strip().splitlines()
+    if not lines:
+        return "(user gave no answer)"
+    answers: list[str] = []
+    for index, line in enumerate(lines):
+        question = questions[min(index, len(questions) - 1)]
+        prefix = f"{question.header or question.id}: "
+        answers.append(line[len(prefix) :] if line.startswith(prefix) else line)
+    return "\n".join(answers).strip() or "(user gave no answer)"

@@ -29,6 +29,32 @@ pub fn is_media_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// `tool_call_result.tool_media`：键必填，条目宽容。
+///
+/// 键必须存在且是数组（最新网关恒发）；数组里单条畸形只跳过该条并打 warn——
+/// 一条坏引用不该让整帧 `tool_call_result` 消失、把工具卡片永远留在 Pending。
+pub(super) fn tool_media_refs<'de, D>(deserializer: D) -> Result<Vec<MediaRef>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(entries) = value else {
+        return Err(D::Error::custom("tool_media must be an array"));
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match serde_json::from_value::<MediaRef>(entry) {
+            Ok(media) => Some(media),
+            Err(err) => {
+                tracing::warn!(error = %err, "skipping malformed tool media entry");
+                None
+            }
+        })
+        .collect())
+}
+
 /// 历史记录里用户消息的媒体引用：宽容解码。
 ///
 /// 图片是渲染装饰，一条坏数据不该让整条历史消息消失——`null` / 缺席 / 非数组当空表，

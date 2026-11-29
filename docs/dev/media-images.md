@@ -197,7 +197,9 @@ app/images/media.rs：屏幕上有、本机没有、也没在飞 → AppIntent::
 ## 事件与序列化面
 
 - `ToolCallResultEvent.tool_media: list[dict]`（`MediaRef.model_dump()` 列表）——只服务
-  直播 / 前端渲染 / probe 断言；字节永不进事件。该键必填（空表 = 没有媒体）。
+  直播 / 前端渲染 / probe 断言；字节永不进事件。该键必填（空表 = 没有媒体）；
+  条目级宽容：单条畸形只跳过该条并打 WARN，整帧 `tool_call_result` 照常解码
+  （否则工具卡片会永远停在 Pending）。
 - `serialize_message(msg)["media"]`：`SyncSessionEvent`（重放）与直播共用同一投影——
   **重放 == 直播**。`history.jsonl` 里 tool 记录的 `media` 数组就是同一份引用。
 

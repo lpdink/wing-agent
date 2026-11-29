@@ -6,10 +6,9 @@ from typing import Any
 
 import pytest
 
-from wing.event import AskEvent
+from wing.event import ASK_CANCEL_TOKEN, AskEvent
 from wing.schema import ToolError
 from wing.tools.builtin.ask_user import (
-    ASK_CANCEL_TOKEN,
     CANCEL_RESULT,
     ask_user,
 )
@@ -50,7 +49,7 @@ async def test_new_schema_normalized_into_event():
         ],
         ctx,
     )
-    assert result == "配色方案: 深色主题"
+    assert result == "深色主题"
     assert ctx.event is not None
     assert ctx.timeout == 6000
     (q,) = ctx.event.questions

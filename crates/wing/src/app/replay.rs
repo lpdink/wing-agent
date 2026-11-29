@@ -53,7 +53,13 @@ pub fn replay_events(chat: &mut ChatView, events: &[serde_json::Value]) -> Vec<A
         let ev = match WingEvent::deserialize(ev_val) {
             Ok(e) => e,
             Err(e) => {
-                tracing::warn!("Failed to decode replay event: {e}");
+                let event_type = ev_val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let uuid = ev_val.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+                tracing::warn!(
+                    event_type,
+                    uuid,
+                    "history record skipped (unreadable replay event): {e}"
+                );
                 continue;
             }
         };
@@ -832,11 +838,11 @@ mod tests {
     }
 
     #[test]
-    fn test_replay_events_without_meta_still_render() {
-        // Chain records carry the event meta (created_at / request_id), but
-        // replay never reads it — payload-only records decode.
+    fn test_replay_events_require_wire_meta() {
+        // Chain records always carry the event meta (created_at / request_id).
+        // A payload-only record is not a WireEvent and must be skipped.
         let mut chat = ChatView::new();
-        let events = vec![json!({
+        let mut events = vec![json!({
             "type": "ask",
             "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-meta",
@@ -851,6 +857,12 @@ mod tests {
         assert_eq!(asks.len(), 1);
         assert_eq!(asks[0].tool_call_id, "ask-meta");
         assert_eq!(asks[0].questions[0].options.len(), 2);
+
+        events[0].as_object_mut().unwrap().remove("request_id");
+        let mut chat = ChatView::new();
+        let asks = replay_events(&mut chat, &events);
+        assert_eq!(chat.len(), 0, "payload-only records no longer decode");
+        assert_eq!(asks.len(), 0);
     }
 
     #[test]
