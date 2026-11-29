@@ -75,6 +75,14 @@ impl App {
             }
         }
         match event {
+            WingEvent::SessionListChanged(delta) => {
+                self.session_sidebar.apply_watch_delta(delta);
+                return;
+            }
+            WingEvent::SessionListReset { generation } => {
+                self.session_sidebar.reset_watch(generation);
+                return;
+            }
             WingEvent::SyncSession(snapshot) => {
                 if snapshot.session_id == self.subscription_target() {
                     self.pending_session_snapshot = None;
@@ -166,7 +174,6 @@ impl App {
                 ..
             } => {
                 self.user_input_sync = true;
-                self.session_sidebar.request_refresh();
                 self.chat.remove_pending(&origin_request_ids);
                 self.chat.push_committed_user_message(
                     Some(message_uuid),

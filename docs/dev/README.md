@@ -8,6 +8,7 @@
 | [backend-layout.md](backend-layout.md) | 后端分层规范（`libs/core/wing/**`）：分层图与依赖方向、每包职责一句话、迁移映射表、分层守门测试（`test_layering.py`）与白名单；Rust 侧对应 `crates/wing/tests/layer_guard.rs` |
 | [http-api.md](http-api.md) | 完整 HTTP 端点表、WebSocket 事件协议、Gateway 鉴权 |
 | [wake.md](wake.md) | 会话唤醒：语义表（收口 / 提问 / 失败 / 归档联动）、同一订阅重复登记 = 刷新、时间语义与重启后的错过补偿、内置信封逐字形状、HTTP / CLI、后端包结构与已知边界 |
+| [session-list-watch.md](session-list-watch.md) | 会话列表的 HTTP 快照与 WS 增量、状态来源、客户端接入与重同步 |
 | [session-lineage.md](session-lineage.md) | 会话血缘：父子关联字段语义、采集机制（CLI / TUI / 外部前端）、树序与 pin 规则的产品语义参照点 |
 | [glossary.md](glossary.md) | 核心概念速查：SessionStore / MessageLog / TrackedList、工具命名空间、prompt 命令、压缩等 |
 | [config-logging.md](config-logging.md) | WING_HOME 布局、config.yaml 顶层键、TUI 配置、日志轮转与查询、环境变量 |

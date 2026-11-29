@@ -216,6 +216,9 @@ impl Reassembler {
                     && let Some(t) = val.get("type").and_then(|v| v.as_str())
                 {
                     tracing::warn!("unparseable event type: {t}");
+                    if let Some(reset) = WingEvent::list_reset_on_parse_failure(&val) {
+                        return Outcome::Deliver(vec![reset]);
+                    }
                 }
                 Outcome::Deliver(Vec::new())
             }
@@ -336,7 +339,12 @@ impl Reassembler {
                     tracing::warn!(
                         "failed to parse buffered event: {e}, raw: {}",
                         truncate(&text)
-                    )
+                    );
+                    if let Ok(value) = serde_json::from_str(&text)
+                        && let Some(reset) = WingEvent::list_reset_on_parse_failure(&value)
+                    {
+                        events.push(reset);
+                    }
                 }
             }
         }
@@ -477,6 +485,41 @@ mod tests {
     fn malformed_json_is_dropped_without_delivery() {
         let mut r = Reassembler::default();
         assert!(delivered(r.on_text("{not json")).is_empty());
+    }
+
+    #[test]
+    fn malformed_list_delta_requests_resync_and_preserves_wire_order() {
+        let changed = r#"{"type":"session_list_changed","generation":7,"seq":1,"upsert":[],"remove":[],"archive_changed":null}"#;
+        let malformed =
+            r#"{"type":"session_list_changed","generation":7,"seq":2,"upsert":null,"remove":[]}"#;
+        let mut r = Reassembler::default();
+        let list_event = delivered(r.on_text(changed)).remove(0);
+        assert_eq!(list_event.event_type(), "session_list_changed");
+        assert!(list_event.meta().is_none());
+        assert!(matches!(
+            delivered(r.on_text(malformed)).as_slice(),
+            [WingEvent::SessionListReset {
+                generation: Some(7)
+            }]
+        ));
+        assert!(delivered(r.on_text(r#"{"type":"text","content":false}"#)).is_empty());
+
+        let (first, last) = split_payload(&sync_payload(32), "list");
+        assert!(is_pending(&r.on_text(&first)));
+        assert!(is_pending(&r.on_text(malformed)));
+        assert!(is_pending(&r.on_text(&text_payload("tail"))));
+        let events = delivered(r.on_text(&last));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                WingEvent::SyncSession(_),
+                WingEvent::SessionListReset {
+                    generation: Some(7)
+                },
+                WingEvent::Text { .. }
+            ]
+        ));
+        assert_eq!(events[1].event_type(), "session_list_reset");
     }
 
     #[test]

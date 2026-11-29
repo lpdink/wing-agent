@@ -17,10 +17,11 @@ wing/session/manager.py — SessionManager
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import time
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Generator, Iterable, Sequence
 from datetime import datetime
+from typing import Protocol
 
 from wing.chain import TrackedList
 from wing.context.cache_store import CacheStore
@@ -33,7 +34,7 @@ from wing.common.utils import (
     require_utf8,
     validate_session_id,
 )
-from wing.config import get_config
+from wing.config import Config, get_config
 from wing.hooks import hooks
 from wing.media import file_too_large_message, upload_image_ref
 from wing.metrics import backfill_catalog, record_session_created
@@ -51,6 +52,7 @@ from wing.store import (
     FileRef,
     SessionMetadata,
     SessionStore,
+    SessionSummary,
     validate_file_name,
 )
 
@@ -129,6 +131,18 @@ def _session_epoch(session_id: str, last_interaction: str | None) -> float | Non
     return stamped.timestamp() if stamped is not None else None
 
 
+def session_sort_time(row: SessionInfo) -> float:
+    return _session_epoch(row.id, row.last_interaction) or 0.0
+
+
+class SessionListObserver(Protocol):
+    """会话层同步报告已生效的变化，观察者按 ID 重读列表事实。"""
+
+    def changed(self, session_id: str) -> None: ...
+    def archive_changed(self) -> None: ...
+    def reset(self) -> None: ...
+
+
 class SessionManager:
     """管理 session 生命周期、消息路由、prompt 命令展开。
 
@@ -153,6 +167,8 @@ class SessionManager:
         self,
         stores: dict[str, SessionStore],
         default_backend: str = "file",
+        *,
+        list_observer: SessionListObserver | None = None,
     ) -> None:
         if not stores:
             raise ValueError("stores cannot be empty")
@@ -163,6 +179,9 @@ class SessionManager:
         self._sessions: dict[str, Session] = {}
         self._stores = stores
         self._default_backend = default_backend
+        self._list_observer = list_observer
+        self._archive_notification_batches = 0
+        self._archive_notification_pending = False
 
         # 逐出（eviction）簿记：空闲计时器 + 在途拆解任务。
         # `_last_active` 是纯内存管理数据（不是持久状态）——任何会话状态
@@ -192,6 +211,12 @@ class SessionManager:
         """
         config = get_config()
         self._template_manager = AgentTemplateManager(config.agents, config)
+        if self._list_observer is not None:
+            self._list_observer.reset()
+
+    def _list_changed(self, session_id: str) -> None:
+        if self._list_observer is not None:
+            self._list_observer.changed(session_id)
 
     def _template_or_default(self, name: str | None) -> AgentTemplate:
         """按记录里的模板名取模板；缺失 / 已不存在（config 演化）→ 默认模板。
@@ -401,6 +426,10 @@ class SessionManager:
         session_id = session.session_id
         self._sessions[session_id] = session
         session.activate_usage()
+        if self._list_observer is not None:
+            session.on_list_change = self._list_changed
+            if session.materialized:
+                self._list_changed(session_id)
         self.touch(session_id)
 
     def _record_session_catalog(
@@ -812,6 +841,7 @@ class SessionManager:
             metadata.tags = mutation.tags or None
             metadata.tag_meta = mutation.tag_meta or None
             store.save_metadata(resolved_id, metadata)
+            self._list_changed(resolved_id)
         return mutation
 
     # ── 媒体（上行字节） ─────────────────────
@@ -944,6 +974,8 @@ class SessionManager:
         self._last_active.pop(session_id, None)
         self._teardowns.add(task)
         task.add_done_callback(self._teardowns.discard)
+        if session.materialized:
+            self._list_changed(session_id)
         return True
 
     async def _teardown(self, session: Session, reason: str) -> None:
@@ -1044,6 +1076,26 @@ class SessionManager:
     # 外部方法：归档（archive）
     # ============================================================
 
+    def _archive_changed(self) -> None:
+        if self._list_observer is None:
+            return
+        if self._archive_notification_batches:
+            self._archive_notification_pending = True
+        else:
+            self._archive_notification_pending = False
+            self._list_observer.archive_changed()
+
+    @contextmanager
+    def _batch_archive_notifications(self) -> Generator[None]:
+        # sweep 让出事件循环期间，其他请求的归档通知也等索引批量写入完成。
+        self._archive_notification_batches += 1
+        try:
+            yield
+        finally:
+            self._archive_notification_batches -= 1
+            if self._archive_notification_pending:
+                self._archive_changed()
+
     def archive_session(self, session_id: str) -> tuple[bool, str]:
         """把会话移入归档区（幂等；用户显式动作 / sweep 共用本入口）。
 
@@ -1114,6 +1166,8 @@ class SessionManager:
         # 归档即冻结：账本行没人再读得到（端点不解析归档会话），留着只会让进程级
         # 库随"曾经存在过"的会话数线性长大（每会话几百 KB）。会话仍可 unarchive，
         # 恢复后账本从空开始——它本来就是滚动窗口，而归档前的参照早就过了 72h TTL。
+        self._list_changed(resolved_id)
+        self._archive_changed()
         CacheStore(resolved_id).clear()
         log.info(f"Session archived: {resolved_id}")
         return True, "archived"
@@ -1164,6 +1218,8 @@ class SessionManager:
             # 用户"刚恢复的会话又消失"。落盘失败只 WARN——移动已完成，
             # 报错只会让调用方以为没恢复（脏状态自愈路径：下一轮 sweep 再看）。
             self._refresh_last_interaction(store, canonical)
+            self._list_changed(canonical)
+            self._archive_changed()
             log.info(f"Session restored from archive: {canonical}")
             return True, "restored"
         if live is not None:
@@ -1242,7 +1298,7 @@ class SessionManager:
             return []
         candidates = await asyncio.to_thread(self._collect_stale, idle_days)
         archived: list[str] = []
-        with ExitStack() as index_batches:
+        with self._batch_archive_notifications(), ExitStack() as index_batches:
             # 索引批量写：n 条候选只读改写一次（不做的话每条都要读+写整份
             # index.json，O(n²) 且 n 次 fsync）。目录移动仍逐条即时、原子。
             for store in self._distinct_stores(candidates):
@@ -1381,45 +1437,18 @@ class SessionManager:
         """
         config = get_config()
         result = []
+        seen = set()
         for store in self._stores.values():
             for summary in store.list_summaries():
-                metadata = summary.metadata
-                name = metadata.session_name or summary.first_user_message
-                # 无名且无标的照旧隐藏——"带标"按**清洗后**的集合判定（仅含
-                # 非法标签的脏会话不当作带标，避免空标题噪音；store 层的
-                # 原始字段判定只负责把候选交给这里）。
-                if not name and not sanitize_tags(metadata.tags):
-                    continue
-
                 loaded = self._sessions.get(summary.id)
-                binding = (
-                    loaded.model_binding()
-                    if loaded is not None
-                    else resolve_model_binding(
-                        metadata,
-                        config,
-                        self._template_or_default(metadata.template_name),
-                    )
-                )
-                row_tags = sanitize_tags(metadata.tags)
-                result.append(
-                    SessionInfo(
-                        id=summary.id,
-                        name=name,
-                        workspace=metadata.workspace,
-                        parent_session_id=metadata.parent_session_id,
-                        last_interaction=metadata.last_interaction,
-                        last_turn_end=metadata.last_turn_end,
-                        last_turn_subtype=metadata.last_turn_subtype,
-                        status=loaded.status if loaded is not None else "inactive",
-                        tags=row_tags,
-                        tag_meta=sanitize_tag_meta(metadata.tag_meta, row_tags),
-                        model_id=binding.model_id,
-                        model_name=binding.model_name,
-                        provider_name=binding.provider_name,
-                        model_display_name=binding.model_display_name,
-                    )
-                )
+                if summary.id in seen or (
+                    loaded is not None and loaded.store is not store
+                ):
+                    continue
+                seen.add(summary.id)
+                row = self._list_row(summary, config)
+                if row is not None:
+                    result.append(row)
 
         if statuses is not None:
             result = [s for s in result if s.status in statuses]
@@ -1432,12 +1461,53 @@ class SessionManager:
         result.sort(
             key=lambda s: (
                 s.status == "inactive",
-                -(_session_epoch(s.id, s.last_interaction) or 0.0),
+                -session_sort_time(s),
                 s.id,
             )
         )
 
         return result
+
+    def read_list_session(self, session_id: str) -> SessionInfo | None:
+        """按规范 ID 投影单行，读取目标会话的存储摘要与现有运行态。"""
+        loaded = self._sessions.get(session_id)
+        stores = (loaded.store,) if loaded is not None else self._stores.values()
+        for store in stores:
+            summary = store.read_summary(session_id)
+            if summary is not None:
+                return self._list_row(summary, get_config())
+        return None
+
+    def _list_row(self, summary: SessionSummary, config: Config) -> SessionInfo | None:
+        metadata = summary.metadata
+        name = metadata.session_name or summary.first_user_message
+        tags = sanitize_tags(metadata.tags)
+        if not name and not tags:
+            return None
+        loaded = self._sessions.get(summary.id)
+        binding = (
+            loaded.model_binding()
+            if loaded is not None
+            else resolve_model_binding(
+                metadata, config, self._template_or_default(metadata.template_name)
+            )
+        )
+        return SessionInfo(
+            id=summary.id,
+            name=name,
+            workspace=metadata.workspace,
+            parent_session_id=metadata.parent_session_id,
+            last_interaction=metadata.last_interaction,
+            last_turn_end=metadata.last_turn_end,
+            last_turn_subtype=metadata.last_turn_subtype,
+            status=loaded.status if loaded is not None else "inactive",
+            tags=tags,
+            tag_meta=sanitize_tag_meta(metadata.tag_meta, tags),
+            model_id=binding.model_id,
+            model_name=binding.model_name,
+            provider_name=binding.provider_name,
+            model_display_name=binding.model_display_name,
+        )
 
     # ============================================================
     # 外部方法：消息路由入口

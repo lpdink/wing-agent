@@ -88,6 +88,7 @@ from wing.store import (
 
 if TYPE_CHECKING:
     from wing.session import AgentOverride, AgentTemplateManager
+    from wing.session.manager import SessionListObserver
 
 
 # ============================================================
@@ -264,7 +265,7 @@ class WingRuntime:
     将请求路由到 Session/ContextManager，管理事件发射。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, list_observer: SessionListObserver | None = None) -> None:
         # 显式安装内置能力（顶层 wing/__init__ 不再有 import 副作用）：
         #   - import wing.tools：装饰器注册内置工具（第一次 tool_registry.resolve
         #     之前必须完成，否则 AgentTemplate.from_config 解析不到任何工具）
@@ -281,7 +282,7 @@ class WingRuntime:
             "file": FileSessionStore(get_config().sessions.resolved_path()),
             "memory": MemorySessionStore(),
         }
-        self.sm = SessionManager(stores)
+        self.sm = SessionManager(stores, list_observer=list_observer)
         self.reaper = SessionReaper(self.sm)
         """空闲会话逐出器（gateway lifespan 负责 attach/detach）。"""
         self.archiver = SessionArchiver(self.sm)
@@ -653,6 +654,9 @@ class WingRuntime:
         口径见 :meth:`SessionManager.list_sessions`——结果是全量列表的子序列。
         """
         return self.sm.list_sessions(statuses=statuses, tags=tags, parent=parent)
+
+    def read_list_session(self, session_id: str) -> SessionInfo | None:
+        return self.sm.read_list_session(session_id)
 
     def get_session_state(self, session_id: str) -> dict | None:
         """获取 session 完整状态。返回 dict 或 None。"""

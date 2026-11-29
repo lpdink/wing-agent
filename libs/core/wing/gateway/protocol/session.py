@@ -9,6 +9,8 @@ interrupt / release / rewind）。字段与文案即线格式：改动等于改�
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from wing.event import AgentInfo, SessionInfo
@@ -313,6 +315,51 @@ class FileUploadResponse(BaseModel):
     file: FileRef = Field(
         description="入库的文件（name = 实际落盘名；path = 绝对路径；bytes = 字节数）"
     )
+
+
+class SessionListGeneration(BaseModel):
+    """订阅或取消订阅请求。"""
+
+    generation: int = Field(
+        strict=True, ge=1, le=2**53 - 1, description="连接内递增的订阅代号"
+    )
+
+
+class SessionListSubscriptionRequest(SessionListGeneration):
+    token: str = Field(pattern=r"^[a-f0-9]{32}$", description="WS 握手提供的连接凭据")
+
+
+class SessionListRow(SessionInfo):
+    """列表行及网关解析后的基准排序时间。"""
+
+    sort_time: float = Field(description="排序用 epoch 秒数，缺失时按会话 ID 回退")
+
+
+class SessionListSnapshot(SessionListGeneration):
+    """与后续推送原子衔接的未归档列表快照。"""
+
+    seq: Literal[0] = Field(default=0, description="本代序号起点")
+    sessions: list[SessionListRow]
+
+
+class SessionListChanged(SessionListGeneration):
+    """按 ID 替换整行或移除，单帧中的两组 ID 互斥。"""
+
+    type: Literal["session_list_changed"] = "session_list_changed"
+    seq: int = Field(description="本代连续递增的序号，从 1 起")
+    upsert: list[SessionListRow]
+    remove: list[str]
+    archive_changed: Literal[True] | None = Field(
+        default=None,
+        description="归档列表发生变化",
+    )
+
+
+class SessionListReset(SessionListGeneration):
+    """结束本代订阅，客户端可以请求新快照。"""
+
+    type: Literal["session_list_reset"] = "session_list_reset"
+    seq: int = Field(description="本代的最后一个序号")
 
 
 class SessionListResponse(BaseModel):

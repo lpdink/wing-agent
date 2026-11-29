@@ -29,6 +29,12 @@ class ConnectResponse(BaseModel):
 
     type: str = Field(default="connected", description="消息类型，固定为 'connected'")
     client_id: str = Field(description="Gateway 分配的客户端唯一标识")
+    session_list_token: str | None = Field(
+        default=None, description="列表订阅及退订的连接凭据"
+    )
+    session_list_watch: Literal[1] | None = Field(
+        default=None, description="1 表示支持会话列表订阅"
+    )
 
 
 class ClientRequest(BaseModel):

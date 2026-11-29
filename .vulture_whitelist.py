@@ -23,6 +23,12 @@ skills_info
 service
 default_agent
 
+# 会话列表推送能力与跨端排序键由客户端读取。
+session_list_watch
+session_list_token
+archive_changed
+sort_time
+
 # 链上事件与工具 schema 字段
 created_at
 error_code

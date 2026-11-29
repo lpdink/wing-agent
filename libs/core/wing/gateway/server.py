@@ -3,9 +3,8 @@
 """
 Gateway 服务器——生命周期管理器 + EventBus 事件路由。
 
-Gateway 不感知 session_id，只感知 client_id：维护 {client_id: ws} 与
-{ws: client_id} 两张表，subscribe EventBus 后按 EventTarget 转发到对应 ws，
-断连时清理 Gateway 与 EventBus 的路由表。
+聊天事件由 EventBus 按 client_id 路由，网关维护连接映射并在断连时清理路由。
+列表订阅通过 runtime 按会话 ID 读取摘要。
 
 FastAPI app 创建和路由注册在 app.py 中完成（App Factory 模式）。
 """
@@ -46,6 +45,7 @@ from .app import create_app
 from .frames import HARD_LIMIT_BYTES, Frame, build_frames
 from .remote_tools import RemoteToolManager
 from .setup_guard import SetupModeError
+from .session_list import SessionListWatch
 
 #: 默认监听地址 = 声明层 ``GatewayConfig.host`` / ``port`` 的默认值（不抄第二份字面量）。
 #: 配置不可用时 cli 回落它——两边读同一份文件、同一个默认。
@@ -174,6 +174,10 @@ class GatewayServer:
         self._ws_to_client: dict[WebSocket, str] = {}
         self._event_senders: dict[WebSocket, _EventSender] = {}
         self._remote_tools = RemoteToolManager()
+        self.session_list = SessionListWatch(
+            lambda session_id: self.runtime.read_list_session(session_id),
+            self._send_session_list_frame,
+        )
         # 后台周期任务宿主（job：空闲会话逐出 + 过期会话自动归档）。interval 在
         # **进入正常模式**时读取一次——config 热重载不改变已注册 job 的间隔；
         # 阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
@@ -277,7 +281,7 @@ class GatewayServer:
 
         # ④ runtime（hooks 随之加载；providers 池按需懒建）。
         try:
-            runtime = WingRuntime()
+            runtime = WingRuntime(list_observer=self.session_list)
         except Exception as e:
             items.append(ReloadResultItem(name="runtime", ok=False, detail=str(e)))
             log.error(f"setup mode: cannot enter operational mode — {e}")
@@ -535,28 +539,32 @@ class GatewayServer:
                 if ws is not None and self._receives_events(cid):
                     self._schedule_send(ws, frames, event.type)
 
-    def _schedule_send(self, ws: WebSocket, frames: list[Frame], of_type: str) -> None:
+    def _send_session_list_frame(self, ws: WebSocket, kind: str, payload: str) -> bool:
+        return self._schedule_send(ws, build_frames(payload, kind), kind)
+
+    def _schedule_send(self, ws: WebSocket, frames: list[Frame], of_type: str) -> bool:
         """调度一个事件的投递（每事件一次 task，同一事件的帧在该 task 内按序发出）。"""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return
+            return False
         if ws not in self._ws_to_client:
-            return
+            return False
         sender = self._event_senders.get(ws)
         if sender is None:
             sender = self._event_senders[ws] = _EventSender()
         if sender.recycling:
-            return
+            return False
         size = sum(frame.size for frame in frames)
         if sender.pending_bytes + size > MAX_PENDING_EVENT_BYTES:
             sender.recycling = True
             loop.create_task(
                 self._recycle_client(ws, "event backlog exceeds byte limit")
             )
-            return
+            return False
         sender.pending_bytes += size
         loop.create_task(self._send_event(ws, sender, frames, of_type, size))
+        return True
 
     async def _send_event(
         self,
@@ -602,6 +610,7 @@ class GatewayServer:
             return None
         self._client_to_ws.pop(client_id, None)
         self._event_senders.pop(ws, None)
+        self.session_list.detach(ws)
         event_bus.route_detach_client(client_id)
         if self._remote_tools.is_attached(client_id):
             # 在途调用立即失败 + 注销远程工具（敏锐检测断连）

@@ -123,6 +123,8 @@ class WingAgent:
         self._reasoning_effort: str | None = None
 
         # ── 内部部件组装 ──
+        # 运行状态从轮次与 waiter 推导。两处变更完成后同步通知 Session。
+        self.on_status_change: Callable[[], None] | None = None
         self._inbox = Inbox(input_request_ids)
         self._sink = AgentEventSink(
             session_id=self.session_id,
@@ -234,11 +236,15 @@ class WingAgent:
             event.session_id = self.session_id
         self.emit(event)
 
+        previous = self.status
         future = self._inbox.register_waiter(tool_call_id)
+        self._notify_status(previous)
         try:
             return await asyncio.wait_for(future, timeout=timeout)
         finally:
+            previous = self.status
             self._inbox.unregister_waiter(tool_call_id)
+            self._notify_status(previous)
 
     def emit(self, event: WingEvent) -> None:
         """通过 EventBus 广播事件（工具侧 emit 入口）。
@@ -600,7 +606,7 @@ class WingAgent:
         另有 ERROR + notice。
         """
         started = time.monotonic()
-        self._inbox.cancel_all_waiters()
+        self._cancel_feedback_waiters()
         dropped = [
             b.request_id for b in self._inbox.clear() if b.request_id is not None
         ]
@@ -658,7 +664,7 @@ class WingAgent:
         await self._cancel_compaction()
         async with self._interrupt_lock:
             self._fire_interrupt_hooks()
-            self._inbox.cancel_all_waiters()
+            self._cancel_feedback_waiters()
             preparing_ids = self._loop.preparing_request_ids()
             worker = self._worker
             try:
@@ -842,7 +848,18 @@ class WingAgent:
     # ── 内部 ──
 
     def _set_working(self, value: bool) -> None:
+        previous = self.status
         self._turn_started_at = datetime.now(timezone.utc) if value else None
+        self._notify_status(previous)
+
+    def _cancel_feedback_waiters(self) -> None:
+        previous = self.status
+        self._inbox.cancel_all_waiters()
+        self._notify_status(previous)
+
+    def _notify_status(self, previous: str) -> None:
+        if self.on_status_change is not None and self.status != previous:
+            self.on_status_change()
 
     def _fire_interrupt_hooks(self) -> None:
         """触发 interrupt hooks（如杀子进程）。"""

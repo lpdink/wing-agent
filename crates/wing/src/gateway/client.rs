@@ -30,6 +30,7 @@ use crate::protocol::WingEvent;
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub client_id: String,
+    session_list_token: Option<String>,
 }
 
 /// Why the event stream ended.
@@ -232,6 +233,9 @@ impl GatewayClient {
 
         let info = ConnectionInfo {
             client_id: connect_resp.client_id,
+            session_list_token: connect_resp
+                .session_list_token
+                .filter(|_| connect_resp.session_list_watch == Some(1)),
         };
 
         // Create channels for async communication with the WS tasks.
@@ -433,6 +437,10 @@ impl GatewayClient {
     /// Returns the client_id from the initial handshake.
     pub fn client_id(&self) -> &str {
         &self.info.client_id
+    }
+
+    pub fn session_list_token(&self) -> Option<&str> {
+        self.info.session_list_token.as_deref()
     }
 
     /// Why the event stream ended, or `None` while the read task is running.

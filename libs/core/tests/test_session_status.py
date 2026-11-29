@@ -37,6 +37,8 @@ def _make_agent(working: bool = False) -> WingAgent:
     """
     agent = object.__new__(WingAgent)
     agent._inbox = Inbox()
+    agent._turn_started_at = None
+    agent.on_status_change = None
     agent._set_working(working)
     return agent
 
@@ -165,6 +167,7 @@ def _mark_active(sm, session_id: str, status: str = "idle") -> None:
 
     live = MagicMock()
     live.status = status
+    live.store = sm._stores["file"]
     live.model_binding.return_value = ModelBinding(
         model_id=None,
         model_name="stub-model",

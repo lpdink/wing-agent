@@ -153,7 +153,6 @@ pub async fn execute_intent(
                     Ok(resp) => {
                         // 以服务端回读为准（而不是点击时的乐观值）。
                         app.status.pinned = is_pinned(&resp.tags);
-                        app.session_sidebar.request_refresh();
                         tracing::debug!(pinned = app.status.pinned, "session pin toggled");
                     }
                     Err(e) => {
@@ -352,12 +351,6 @@ pub async fn execute_intent(
                 }
             }
         }
-        AppIntent::FetchSessionList | AppIntent::RefreshSessionSidebar => dispatch_session_list(
-            app,
-            transport.as_ref().map(|t| &t.http),
-            fetch_tx,
-            matches!(intent, AppIntent::FetchSessionList),
-        ),
         AppIntent::SaveSidebarWidth { width } => {
             app.finish_sidebar_width_save(save_sidebar_width(width));
         }
@@ -694,29 +687,33 @@ fn save_sidebar_width(width: u16) -> Result<(), crate::config::store::StoreError
     })
 }
 
-fn dispatch_session_list(
+pub(super) fn dispatch_session_list_watch(
     app: &mut App,
-    http: Option<&wing_api_client::GatewayClient>,
+    http: &wing_api_client::GatewayClient,
+    client_id: &str,
+    token: &str,
     fetch_tx: &mpsc::Sender<FetchResult>,
-    from_popup: bool,
 ) {
-    let Some(http) = http.filter(|_| from_popup || app.connected) else {
+    let Some(generation) = app.session_sidebar.watch_action(app.connected) else {
         return;
     };
-    let popup_session = from_popup.then_some(app.session_id.as_str());
-    if app.session_sidebar.begin_fetch(popup_session) {
-        spawn_fetch_result(
-            http.clone(),
-            app.session_id.clone(),
-            fetch_tx,
-            |http| async move { http.list_sessions().await },
-            |result| {
-                Some(FetchPayload::SessionList(
-                    result.map_err(|error| error.to_string()),
-                ))
-            },
-        );
-    }
+    let client_id = client_id.to_owned();
+    let token = token.to_owned();
+    spawn_fetch_result(
+        http.clone(),
+        app.session_id.clone(),
+        fetch_tx,
+        move |http| async move {
+            http.subscribe_session_list(&client_id, generation, &token)
+                .await
+        },
+        move |result| {
+            Some(FetchPayload::SessionListWatch {
+                generation,
+                result: result.map_err(|error| error.to_string()),
+            })
+        },
+    );
 }
 
 /// Run a background query and send its success to the event loop.
@@ -1180,9 +1177,39 @@ mod tests {
     use crate::config::AppConfig;
     use crate::shared::session_list::SessionCandidate;
 
+    async fn list_transport(
+        http: wing_api_client::GatewayClient,
+        hello: &str,
+    ) -> (
+        Transport,
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::{
+            WebSocketStream,
+            tungstenite::{Message, protocol::Role},
+        };
+
+        let (client, server) = tokio::io::duplex(4096);
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        peer.send(Message::Text(hello.into())).await.unwrap();
+        let socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let ws = crate::gateway::GatewayClient::from_websocket(socket, Default::default())
+            .await
+            .unwrap();
+        (
+            Transport {
+                client_id: ws.client_id().to_owned(),
+                ws,
+                http,
+            },
+            peer,
+        )
+    }
+
     #[tokio::test]
-    async fn session_list_dispatch_shares_the_http_result_with_the_picker() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    async fn session_list_watch_dispatches_subscribe() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = wing_api_client::GatewayClient::new(
@@ -1191,53 +1218,72 @@ mod tests {
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            for (status, body) in [
-                (
-                    "200 OK",
-                    r#"{"sessions":[{"id":"from-http","status":"idle"}]}"#,
-                ),
-                ("503 Service Unavailable", r#"{"detail":"offline"}"#),
-            ] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut input = BufReader::new(&mut stream);
-                let mut line = String::new();
-                input.read_line(&mut line).await.unwrap();
-                assert_eq!(line, "GET /api/session/list HTTP/1.1\r\n");
-                loop {
-                    line.clear();
-                    if input.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut read = BufReader::new(&mut stream);
+            let mut line = String::new();
+            read.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /api/session/list/subscribe "));
+            let mut length = 0;
+            let mut matched_client = false;
+            loop {
+                line.clear();
+                read.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
                 }
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
+                let header = line.to_ascii_lowercase();
+                if let Some(size) = header.strip_prefix("content-length:") {
+                    length = size.trim().parse().unwrap();
+                }
+                matched_client |= header.trim() == "x-client-id: test-client";
             }
+            assert!(matched_client);
+            let mut request = vec![0; length];
+            read.read_exact(&mut request).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request).unwrap(),
+                serde_json::json!({"generation": 1, "token": "fixture-token"})
+            );
+            let body = r#"{"generation":1,"seq":0,"sessions":[]}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
         });
+        let (tx, mut rx) = mpsc::channel(1);
         let mut app = App::new("test-session".into(), AppConfig::default(), None);
-        let (tx, mut results) = mpsc::channel(2);
-        dispatch_session_list(&mut app, Some(&http), &tx, false);
-        dispatch_session_list(&mut app, Some(&http), &tx, true);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), results.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(result.payload, FetchPayload::SessionList(Ok(_))));
-        app.handle_fetch_result(result);
-        assert_eq!(app.popup.cache.sessions[0].id, "from-http");
-        dispatch_session_list(&mut app, Some(&http), &tx, false);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), results.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(&result.payload, FetchPayload::SessionList(Err(message)) if message.contains("503"))
+        let (transport, _peer) = list_transport(http, r#"{"type":"connected","client_id":"test-client","session_list_watch":1,"session_list_token":"fixture-token"}"#).await;
+        assert!(app.session_sidebar_deadline(Some(&transport)).is_some());
+        dispatch_session_list_watch(
+            &mut app,
+            &transport.http,
+            &transport.client_id,
+            "fixture-token",
+            &tx,
         );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result.payload,
+            FetchPayload::SessionListWatch {
+                generation: 1,
+                result: Ok(_)
+            }
+        ));
         app.handle_fetch_result(result);
-        assert_eq!(app.popup.cache.sessions[0].id, "from-http");
-        server.await.unwrap();
+        assert!(app.session_sidebar_deadline(Some(&transport)).is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     fn app_with_cached_sessions() -> App {

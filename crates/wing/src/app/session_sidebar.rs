@@ -5,14 +5,14 @@
 //! the entire old reply. Successful list snapshots belong to the gateway and
 //! survive switches between sessions in the same connection.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use tokio::time::Instant;
-use wing_api_client::models::SessionListResponse;
+use wing_api_client::models::{SessionListDelta, SessionListRow, SessionListSnapshot};
 
 use super::mouse::MouseOutcome;
 use super::{App, AppIntent};
@@ -29,10 +29,6 @@ const MIN_MAIN_WIDTH: u16 = 64;
 const MIN_TERMINAL_WIDTH: u16 = MIN_MAIN_WIDTH + SessionSidebarConfig::MIN_WIDTH;
 const MIN_HEIGHT: u16 = 8;
 const WHEEL_SCROLL_SESSIONS: isize = 3;
-const ACTIVE_REFRESH: Duration = Duration::from_secs(8);
-const IDLE_REFRESH: Duration = Duration::from_secs(30);
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
-
 fn split(area: Rect, open: bool, side: SidebarSide, preferred_width: u16) -> (Rect, Option<Rect>) {
     if !open || session_sidebar_too_small(area) {
         return (area, None);
@@ -95,11 +91,59 @@ struct TreeRow {
     folded: bool,
 }
 
-#[derive(Default)]
-struct ListRequest {
-    popup_session: Option<String>,
-    disconnected: bool,
-    invalidated: bool,
+enum WatchPhase {
+    Snapshot {
+        deltas: Vec<SessionListDelta>,
+        bytes: usize,
+    },
+    Live {
+        seq: u64,
+        rows: HashMap<String, SessionListRow>,
+    },
+    Retry(Instant),
+}
+
+const MAX_WATCH_DELTAS: usize = 128;
+const MAX_WATCH_BYTES: usize = 16 * 1024 * 1024;
+
+fn valid_list_row(row: &SessionListRow) -> bool {
+    !row.info.id.is_empty() && row.sort_time.is_finite()
+}
+
+fn merge_watch_delta(
+    rows: &mut HashMap<String, SessionListRow>,
+    seq: &mut u64,
+    delta: SessionListDelta,
+) -> bool {
+    if delta.seq == 0 {
+        return false;
+    }
+    if delta.seq <= *seq {
+        return true;
+    }
+    if Some(delta.seq) != seq.checked_add(1) {
+        return false;
+    }
+    let mut ids = HashSet::new();
+    if !delta
+        .remove
+        .iter()
+        .all(|id| !id.is_empty() && ids.insert(id))
+        || !delta
+            .upsert
+            .iter()
+            .all(|row| valid_list_row(row) && ids.insert(&row.info.id))
+    {
+        return false;
+    }
+    for id in delta.remove {
+        rows.remove(&id);
+    }
+    for row in delta.upsert {
+        rows.insert(row.info.id.clone(), row);
+    }
+    *seq = delta.seq;
+    true
 }
 
 #[derive(Default)]
@@ -109,11 +153,9 @@ pub(super) struct SessionSidebar {
     press: Option<(String, RowAction)>,
     resize: Option<SidebarResize>,
     snapshot: Option<Vec<SessionCandidate>>,
-    last_fetch: Option<Instant>,
-    active_sessions: bool,
-    fetch: Option<ListRequest>,
-    refresh_requested: bool,
     consecutive_failures: u32,
+    watch_generation: u64,
+    watch_phase: Option<WatchPhase>,
     expanded: HashSet<String>,
     candidates: Vec<SessionCandidate>,
     rows: Vec<TreeRow>,
@@ -148,63 +190,136 @@ impl SessionSidebar {
         self.resize = None;
     }
 
-    pub fn request_refresh(&mut self) {
-        self.refresh_requested = true;
-    }
-
-    pub fn invalidate_list(&mut self) {
-        self.request_refresh();
-        if let Some(fetch) = &mut self.fetch {
-            fetch.invalidated = true;
-        }
-    }
-
     pub fn cancel_press(&mut self) {
         self.press = None;
     }
 
     pub fn connection_changed(&mut self, connected: bool) {
-        self.request_refresh();
         self.cancel_press();
-        if !connected && let Some(fetch) = &mut self.fetch {
-            fetch.disconnected = true;
+        if !connected {
+            self.watch_phase = None;
         }
     }
 
-    pub fn deadline(&self, can_fetch: bool) -> Option<Instant> {
-        if !can_fetch || self.frame.area.is_empty() || self.fetch.is_some() {
+    pub fn watch_deadline(&self, connected: bool) -> Option<Instant> {
+        if !connected {
             return None;
         }
-        if self.refresh_requested {
-            return Some(Instant::now());
+        match self.watch_phase {
+            None => Some(Instant::now()),
+            Some(WatchPhase::Retry(deadline)) => Some(deadline),
+            _ => None,
         }
-        let interval =
-            if self.active_sessions || self.current.as_ref().is_some_and(session_in_flight) {
-                ACTIVE_REFRESH
-            } else {
-                IDLE_REFRESH
-            };
-        let multiplier = 1 << self.consecutive_failures.min(3);
-        let delay = interval.saturating_mul(multiplier).min(MAX_RETRY_DELAY);
-        Some(
-            self.last_fetch
-                .map_or_else(Instant::now, |last| last + delay),
-        )
     }
 
-    pub fn begin_fetch(&mut self, popup_session: Option<&str>) -> bool {
-        if let Some(fetch) = &mut self.fetch {
-            if let Some(session_id) = popup_session {
-                fetch.popup_session = Some(session_id.to_owned());
-            }
-            return false;
+    /// 连接上就只有一种动作：订阅（新代号）。行集只来自这条流。
+    pub fn watch_action(&mut self, connected: bool) -> Option<u64> {
+        if self.watch_deadline(connected)? > Instant::now() {
+            return None;
         }
-        self.fetch = Some(ListRequest {
-            popup_session: popup_session.map(str::to_owned),
-            ..ListRequest::default()
+        self.watch_generation += 1;
+        self.watch_phase = Some(WatchPhase::Snapshot {
+            deltas: Vec::new(),
+            bytes: 0,
         });
-        self.refresh_requested = false;
-        true
+        Some(self.watch_generation)
+    }
+
+    pub fn reset_watch(&mut self, generation: Option<u64>) {
+        if generation.is_some_and(|generation| generation != self.watch_generation)
+            || matches!(self.watch_phase, None | Some(WatchPhase::Retry(_)))
+        {
+            return;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = Duration::from_millis(250 * (1 << self.consecutive_failures.min(5)));
+        self.watch_phase = Some(WatchPhase::Retry(Instant::now() + delay));
+    }
+
+    pub fn finish_watch(&mut self, generation: u64, result: Result<SessionListSnapshot, String>) {
+        if generation != self.watch_generation
+            || !matches!(self.watch_phase, Some(WatchPhase::Snapshot { .. }))
+        {
+            return;
+        }
+        let snapshot = match result {
+            Ok(snapshot) if snapshot.generation == generation && snapshot.seq == 0 => snapshot,
+            result => {
+                tracing::warn!(error = ?result.err(), "session list synchronization failed");
+                self.reset_watch(Some(generation));
+                return;
+            }
+        };
+        let mut rows = HashMap::new();
+        for row in snapshot.sessions {
+            if !valid_list_row(&row) || rows.insert(row.info.id.clone(), row).is_some() {
+                self.reset_watch(Some(generation));
+                return;
+            }
+        }
+        let Some(WatchPhase::Snapshot { deltas, .. }) = self.watch_phase.take() else {
+            unreachable!();
+        };
+        let mut seq = 0;
+        let valid = deltas
+            .into_iter()
+            .all(|delta| merge_watch_delta(&mut rows, &mut seq, delta));
+        self.watch_phase = Some(WatchPhase::Live { seq, rows });
+        if valid {
+            self.consecutive_failures = 0;
+            self.publish_watch();
+        } else {
+            self.reset_watch(Some(generation));
+        }
+    }
+
+    pub fn apply_watch_delta(&mut self, delta: SessionListDelta) {
+        if delta.generation != self.watch_generation {
+            return;
+        }
+        match &mut self.watch_phase {
+            Some(WatchPhase::Snapshot { deltas, bytes }) => {
+                let size =
+                    serde_json::to_vec(&delta).map_or(MAX_WATCH_BYTES, |encoded| encoded.len());
+                if deltas.len() == MAX_WATCH_DELTAS || *bytes + size > MAX_WATCH_BYTES {
+                    self.reset_watch(None);
+                } else {
+                    *bytes += size;
+                    deltas.push(delta);
+                }
+            }
+            Some(WatchPhase::Live { seq, rows }) => {
+                let previous = *seq;
+                if !merge_watch_delta(rows, seq, delta) {
+                    self.reset_watch(None);
+                } else if *seq != previous {
+                    self.publish_watch();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn publish_watch(&mut self) {
+        let Some(WatchPhase::Live { rows, .. }) = &self.watch_phase else {
+            return;
+        };
+        let mut rows: Vec<_> = rows.values().collect();
+        rows.sort_unstable_by(|a, b| {
+            (a.info.status == "inactive")
+                .cmp(&(b.info.status == "inactive"))
+                .then_with(|| b.sort_time.total_cmp(&a.sort_time))
+                .then_with(|| a.info.id.cmp(&b.info.id))
+        });
+        let candidates = rows
+            .into_iter()
+            .map(|row| SessionCandidate::from(row.info.clone()))
+            .collect();
+        self.set_snapshot(candidates);
+    }
+
+    fn watching_live(&self) -> bool {
+        matches!(self.watch_phase, Some(WatchPhase::Live { .. }))
     }
 
     fn set_snapshot(&mut self, candidates: Vec<SessionCandidate>) {
@@ -213,7 +328,6 @@ impl SessionSidebar {
                 let ids: HashSet<_> = candidates.iter().map(|row| row.id.as_str()).collect();
                 self.expanded.retain(|id| ids.contains(id.as_str()));
             }
-            self.active_sessions = candidates.iter().any(session_in_flight);
             self.snapshot = Some(candidates);
             self.tree_dirty = true;
         }
@@ -402,9 +516,6 @@ impl App {
             sidebar.frame = SidebarFrame::default();
             return;
         };
-        if sidebar.frame.area.is_empty() {
-            sidebar.request_refresh();
-        }
         let status = if self
             .pending_session_snapshot
             .as_ref()
@@ -450,7 +561,9 @@ impl App {
             Some("离线")
         } else if sidebar.consecutive_failures > 0 {
             Some("更新失败")
-        } else if sidebar.snapshot.is_none() {
+        } else if sidebar.snapshot.is_none()
+            || matches!(sidebar.watch_phase, Some(WatchPhase::Snapshot { .. }))
+        {
             Some("加载中…")
         } else {
             range.as_deref()
@@ -550,52 +663,18 @@ impl App {
         }
     }
 
-    pub(super) fn finish_session_list(&mut self, result: Result<SessionListResponse, String>) {
-        let Some(request) = self.session_sidebar.fetch.take() else {
-            tracing::debug!("ignoring session list result without an in-flight request");
-            return;
-        };
-        let popup = request.popup_session.as_deref() == Some(self.session_id.as_str())
-            && self.subscription_target() == self.session_id;
-        if request.disconnected {
-            if popup && self.connected {
-                self.push_intent(AppIntent::FetchSessionList);
-            }
-            return;
+    pub(super) fn apply_watched_session_picker(&mut self) -> bool {
+        if !self.session_sidebar.watching_live() {
+            return false;
         }
-        if popup && request.invalidated {
-            self.push_intent(AppIntent::FetchSessionList);
-        }
-        self.session_sidebar.last_fetch = Some(Instant::now());
-        match result {
-            Ok(response) => {
-                let candidates: Vec<_> = response
-                    .sessions
-                    .into_iter()
-                    .map(SessionCandidate::from)
-                    .collect();
-                if popup && !request.invalidated {
-                    self.apply_popup_sessions(&candidates);
-                }
-                self.session_sidebar.set_snapshot(candidates);
-                self.session_sidebar.consecutive_failures = 0;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "list sessions failed");
-                self.session_sidebar.consecutive_failures =
-                    self.session_sidebar.consecutive_failures.saturating_add(1);
-            }
-        }
+        let candidates = self.session_sidebar.snapshot.clone().unwrap_or_default();
+        self.apply_popup_sessions(&candidates);
+        true
     }
 }
 
 fn session_sidebar_too_small(area: Rect) -> bool {
     area.width < MIN_TERMINAL_WIDTH || area.height < MIN_HEIGHT
-}
-
-fn session_in_flight(row: &SessionCandidate) -> bool {
-    row.parsed_status()
-        .is_some_and(SessionStatus::turn_in_flight)
 }
 
 #[cfg(test)]

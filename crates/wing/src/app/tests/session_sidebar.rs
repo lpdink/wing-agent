@@ -2,10 +2,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent
 use ratatui::layout::Position;
 use serde_json::json;
 use tokio::time::Instant;
-use wing_api_client::models::{SessionInfo, SessionListResponse};
+use wing_api_client::models::{SessionInfo, SessionListRow, SessionListSnapshot};
 
 use super::support::*;
-use crate::app::intent::{FetchPayload, FetchResult};
 use crate::app::mouse::PointerOwner;
 use crate::app::{App, AppIntent, MouseOutcome};
 use crate::config::{AppConfig, SidebarSide};
@@ -25,16 +24,32 @@ fn row(id: &str, parent: Option<&str>, status: &str, last_interaction: &str) -> 
     .unwrap()
 }
 
-fn finish(app: &mut App, from: &str, result: Result<Vec<SessionInfo>, String>) {
-    app.handle_fetch_result(FetchResult {
-        session_id: from.into(),
-        payload: FetchPayload::SessionList(result.map(|sessions| SessionListResponse { sessions })),
-    });
+fn feed(app: &mut App, sessions: Vec<SessionInfo>) {
+    app.session_sidebar.connection_changed(false);
+    app.session_sidebar.connection_changed(true);
+    let generation = app
+        .session_sidebar
+        .watch_action(true)
+        .expect("the subscription is due");
+    let sessions = sessions
+        .into_iter()
+        .map(|info| SessionListRow {
+            info,
+            sort_time: 0.0,
+        })
+        .collect();
+    app.session_sidebar.finish_watch(
+        generation,
+        Ok(SessionListSnapshot {
+            generation,
+            seq: 0,
+            sessions,
+        }),
+    );
 }
 
 fn refresh(app: &mut App, sessions: Vec<SessionInfo>) {
-    assert!(app.session_sidebar.begin_fetch(None));
-    finish(app, "test-session", Ok(sessions));
+    feed(app, sessions);
 }
 
 fn visible_hit(app: &App, id: &str, action: RowAction) -> Option<(u16, u16)> {
@@ -55,7 +70,6 @@ fn startup_toggle_and_resize_use_the_conversation_width() {
     let mut wide = test_terminal(104, 24);
     draw(&mut app, &mut wide);
     assert!(app.session_sidebar.frame.area.is_empty());
-    assert!(app.session_sidebar.deadline(true).is_none());
     let original = app.input.rendered_area();
 
     app.handle_key(key(KeyCode::F(2)));
@@ -86,7 +100,6 @@ fn startup_toggle_and_resize_use_the_conversation_width() {
     let mut narrow = test_terminal(83, 24);
     draw(&mut app, &mut narrow);
     assert!(app.session_sidebar.frame.area.is_empty());
-    assert!(app.session_sidebar.deadline(true).is_none());
     assert_eq!(app.geometry.chat_band().width, 83);
     draw(&mut app, &mut wide);
     assert_eq!(app.session_sidebar.frame.area, right);
@@ -238,100 +251,6 @@ fn wheel_routing_and_press_identity_survive_refreshes() {
 }
 
 #[test]
-fn polling_coalesces_with_popup_and_discards_pre_reconnect_responses() {
-    let mut app = app_with_message();
-    app.toggle_session_sidebar();
-    let mut terminal = test_terminal(105, 18);
-    draw(&mut app, &mut terminal);
-    assert!(app.session_sidebar.deadline(true).unwrap() <= Instant::now());
-    assert!(app.session_sidebar.begin_fetch(None));
-    assert!(app.session_sidebar.deadline(true).is_none());
-    assert!(!app.session_sidebar.begin_fetch(Some("test-session")));
-    finish(
-        &mut app,
-        "old-session",
-        Ok(vec![row("Other", None, "working", "")]),
-    );
-    assert!(app.popup.cache.sessions_fetched);
-    assert_eq!(app.popup.cache.sessions[0].id, "Other");
-    draw(&mut app, &mut terminal);
-    let remaining = app.session_sidebar.deadline(true).unwrap() - Instant::now();
-    assert!(remaining.as_secs_f64() > 5.0 && remaining.as_secs_f64() <= 8.0);
-
-    assert!(app.session_sidebar.begin_fetch(None));
-    finish(&mut app, "test-session", Err("timeout".into()));
-    draw(&mut app, &mut terminal);
-    let text = frame_text(terminal.backend().buffer());
-    assert!(text.contains("更 新 失 败"), "{text}");
-    assert!(text.contains("Other"), "{text}");
-    let remaining = app.session_sidebar.deadline(true).unwrap() - Instant::now();
-    assert!(remaining.as_secs_f64() > 13.0 && remaining.as_secs_f64() <= 16.0);
-    for _ in 0..3 {
-        assert!(app.session_sidebar.begin_fetch(None));
-        finish(&mut app, "test-session", Err("timeout".into()));
-    }
-    let remaining = app.session_sidebar.deadline(true).unwrap() - Instant::now();
-    assert!(remaining.as_secs_f64() > 55.0 && remaining.as_secs_f64() <= 60.0);
-    assert!(app.session_sidebar.begin_fetch(Some("test-session")));
-    app.set_connected(false);
-    assert!(app.session_sidebar.deadline(false).is_none());
-    draw(&mut app, &mut terminal);
-    let text = frame_text(terminal.backend().buffer());
-    assert!(text.contains("离 线"), "{text}");
-    app.set_connected(true);
-    finish(&mut app, "test-session", Ok(vec![]));
-    assert!(matches!(
-        app.drain_intents().as_slice(),
-        [AppIntent::FetchSessionList]
-    ));
-    assert_eq!(app.popup.cache.sessions[0].id, "Other");
-    assert!(app.session_sidebar.deadline(true).unwrap() <= Instant::now());
-
-    refresh(&mut app, vec![row("Idle", None, "idle", "")]);
-    draw(&mut app, &mut terminal);
-    let remaining = app.session_sidebar.deadline(true).unwrap() - Instant::now();
-    assert!(remaining.as_secs_f64() > 24.0 && remaining.as_secs_f64() <= 30.0);
-    let text = frame_text(terminal.backend().buffer());
-    assert!(text.contains("Idle"));
-    assert!(!text.contains("更 新 失 败"));
-    assert_eq!(app.popup.cache.sessions[0].id, "Other");
-
-    app.toggle_session_sidebar();
-    draw(&mut app, &mut terminal);
-    assert!(app.session_sidebar.deadline(true).is_none());
-}
-
-#[test]
-fn mutations_during_an_inflight_list_request_keep_a_follow_up() {
-    let mut app = app_with_message();
-    app.toggle_session_sidebar();
-    let mut terminal = test_terminal(105, 18);
-    draw(&mut app, &mut terminal);
-    assert!(app.session_sidebar.begin_fetch(Some("test-session")));
-    app.invalidate_session_cache();
-    finish(
-        &mut app,
-        "test-session",
-        Ok(vec![row("Old name", None, "idle", "")]),
-    );
-    assert!(!app.popup.cache.sessions_fetched);
-    assert!(matches!(
-        app.drain_intents().as_slice(),
-        [AppIntent::FetchSessionList]
-    ));
-    assert!(app.session_sidebar.deadline(true).unwrap() <= Instant::now());
-
-    assert!(app.session_sidebar.begin_fetch(Some("test-session")));
-    finish(
-        &mut app,
-        "test-session",
-        Ok(vec![row("New name", None, "idle", "")]),
-    );
-    assert_eq!(app.popup.cache.sessions[0].id, "New name");
-    assert!(app.drain_intents().is_empty());
-}
-
-#[test]
 fn a_sidebar_switch_closes_the_old_picker_and_keeps_the_draft() {
     let mut app = app_with_message();
     let mut terminal = test_terminal(104, 22);
@@ -358,21 +277,14 @@ fn a_sidebar_switch_closes_the_old_picker_and_keeps_the_draft() {
 }
 
 #[test]
-fn the_current_row_uses_the_list_until_sync_and_shows_live_asks() {
+fn the_current_row_shows_the_list_status_and_live_asks() {
     let mut app = app_with_message();
     let mut terminal = test_terminal(104, 22);
     draw(&mut app, &mut terminal);
     app.toggle_session_sidebar();
     app.await_session_snapshot("test-session".into());
-    finish(
-        &mut app,
-        "test-session",
-        Ok(vec![row("unexpected", None, "idle", "")]),
-    );
-    draw(&mut app, &mut terminal);
-    assert!(visible_hit(&app, "unexpected", RowAction::Open).is_none());
 
-    refresh(&mut app, vec![row("test-session", None, "working", "")]);
+    feed(&mut app, vec![row("test-session", None, "working", "")]);
     draw(&mut app, &mut terminal);
     let (x, y) = visible_hit(&app, "test-session", RowAction::Open).unwrap();
     assert_eq!(
@@ -549,4 +461,151 @@ fn a_failed_width_save_reports_the_error_and_retains_the_live_width() {
             .contains("侧栏宽度保存失败")
     );
     assert_eq!(app.config.layout.session_sidebar.width, 31);
+}
+
+fn watched_row(id: &str, status: &str, sort_time: f64) -> wing_api_client::models::SessionListRow {
+    wing_api_client::models::SessionListRow {
+        info: row(id, None, status, "2026-11-30T12:00:00"),
+        sort_time,
+    }
+}
+
+#[test]
+fn sidebar_watch_commits_early_deltas_and_shares_its_rows_with_picker() {
+    use ratatui::layout::Rect;
+    use wing_api_client::models::{SessionListDelta, SessionListSnapshot};
+
+    let mut app = test_app();
+    app.session_sidebar.frame.area = Rect::new(0, 0, 24, 12);
+    assert_eq!(app.session_sidebar.watch_action(true), Some(1));
+    let delta = SessionListDelta {
+        generation: 1,
+        seq: 1,
+        upsert: vec![watched_row("waiting", "waiting", 2.0)],
+        remove: vec!["archived".into()],
+        archive_changed: Some(true),
+    };
+    app.handle_event(WingEvent::SessionListChanged(delta.clone()));
+    assert!(!app.apply_watched_session_picker());
+    app.session_sidebar.finish_watch(
+        1,
+        Ok(SessionListSnapshot {
+            generation: 1,
+            seq: 0,
+            sessions: vec![
+                watched_row("archived", "idle", 3.0),
+                watched_row("cold", "inactive", 4.0),
+            ],
+        }),
+    );
+    app.apply_watched_session_picker();
+    assert!(app.session_sidebar.watch_deadline(true).is_none());
+    assert!(
+        app.popup
+            .cache
+            .sessions
+            .iter()
+            .any(|row| row.id == "waiting")
+    );
+    assert!(
+        app.popup
+            .cache
+            .sessions
+            .iter()
+            .all(|row| row.id != "archived")
+    );
+    app.handle_event(WingEvent::SessionListChanged(delta.clone()));
+    assert!(app.session_sidebar.watch_deadline(true).is_none());
+    app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+        seq: 2,
+        upsert: vec![watched_row("waiting", "inactive", 2.0)],
+        remove: Vec::new(),
+        ..delta.clone()
+    }));
+    assert!(app.apply_watched_session_picker());
+    let waiting = app
+        .popup
+        .cache
+        .sessions
+        .iter()
+        .find(|row| row.id == "waiting")
+        .unwrap();
+    assert_eq!(waiting.status, "inactive");
+    app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+        seq: 3,
+        upsert: vec![watched_row("future", "compacting", 5.0)],
+        remove: Vec::new(),
+        ..delta.clone()
+    }));
+    assert!(app.apply_watched_session_picker());
+    assert!(
+        app.popup
+            .cache
+            .sessions
+            .iter()
+            .any(|row| row.id == "future" && row.parsed_status().is_none())
+    );
+    app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+        seq: 5,
+        ..delta
+    }));
+    assert!(app.session_sidebar.watch_deadline(true).unwrap() > Instant::now());
+    assert!(!app.apply_watched_session_picker());
+    // 重连：新连接重新订阅（代号 +1）。
+    app.session_sidebar.connection_changed(false);
+    app.session_sidebar.connection_changed(true);
+    assert_eq!(app.session_sidebar.watch_action(true), Some(2));
+    app.handle_event(WingEvent::SessionListReset {
+        generation: Some(1),
+    });
+    assert!(app.session_sidebar.watch_deadline(true).is_none());
+    app.handle_event(WingEvent::SessionListReset {
+        generation: Some(2),
+    });
+    assert!(app.session_sidebar.watch_deadline(true).unwrap() > Instant::now());
+}
+
+#[test]
+fn sidebar_watch_discards_invalid_baselines_and_frames_and_fences_disconnect() {
+    use ratatui::layout::Rect;
+    use wing_api_client::models::{SessionListDelta, SessionListSnapshot};
+
+    let mut app = test_app();
+    app.session_sidebar.frame.area = Rect::new(0, 0, 24, 12);
+    for (index, result) in [
+        Err("cannot fetch baseline".into()),
+        Ok(SessionListSnapshot {
+            generation: 2,
+            seq: 0,
+            sessions: vec![watched_row("", "idle", 3.0)],
+        }),
+        Ok(SessionListSnapshot {
+            generation: 3,
+            seq: 0,
+            sessions: Vec::new(),
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let generation = (index + 1) as u64;
+        assert_eq!(app.session_sidebar.watch_action(true), Some(generation));
+        if index == 2 {
+            for seq in 1..=129 {
+                app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+                    generation,
+                    seq,
+                    upsert: Vec::new(),
+                    remove: Vec::new(),
+                    archive_changed: None,
+                }));
+            }
+        }
+        app.session_sidebar.finish_watch(generation, result);
+        assert!(!app.apply_watched_session_picker());
+        assert!(app.session_sidebar.watch_action(true).is_none());
+        app.set_connected(false);
+        assert!(app.session_sidebar.watch_deadline(false).is_none());
+        app.set_connected(true);
+    }
 }

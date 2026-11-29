@@ -14,6 +14,7 @@ import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from starlette.websockets import WebSocket
 
 from typing import TYPE_CHECKING, get_args
 
@@ -44,6 +45,8 @@ from wing.gateway.protocol import (
     SessionGetResponse,
     SessionInfoResponse,
     SessionListResponse,
+    SessionListSnapshot,
+    SessionListSubscriptionRequest,
     SubscribeRequest,
     TagSessionRequest,
     TagSessionResponse,
@@ -557,6 +560,49 @@ async def list_sessions(
         statuses=statuses, tags=tags, parent=parent_filter
     )
     return SessionListResponse(sessions=sessions)
+
+
+def _session_list_connection(
+    server: GatewayServer, client_id: str, token: str
+) -> WebSocket:
+    ws = server.clients.get(client_id)
+    if ws is None:
+        raise HTTPException(status_code=400, detail="client not connected")
+    try:
+        server.session_list.authorize(ws, token)
+    except LookupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return ws
+
+
+@router.post("/api/session/list/subscribe", response_model=SessionListSnapshot)
+async def subscribe_session_list(
+    body: SessionListSubscriptionRequest,
+    request: Request,
+    x_client_id: str = Depends(require_client_id),
+) -> SessionListSnapshot:
+    server = get_server(request)
+    ws = _session_list_connection(server, x_client_id, body.token)
+    try:
+        return server.session_list.subscribe(
+            ws, body.generation, server.runtime.list_sessions
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/api/session/list/unsubscribe", response_model=OkResponse)
+async def unsubscribe_session_list(
+    body: SessionListSubscriptionRequest,
+    request: Request,
+    x_client_id: str = Depends(require_client_id),
+) -> OkResponse:
+    server = get_server(request)
+    ws = _session_list_connection(server, x_client_id, body.token)
+    server.session_list.unsubscribe(ws, body.generation)
+    return OkResponse()
 
 
 @router.get(

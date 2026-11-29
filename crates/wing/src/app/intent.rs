@@ -10,7 +10,7 @@
 
 use wing_api_client::models::{
     AgentsResponse, BranchesResponse, CommandsResponse, ModelsResponse, SessionInfoResponse,
-    SessionListResponse, SettingsGetResponse, SettingsSchemaResponse, SettingsSetResponse,
+    SessionListSnapshot, SettingsGetResponse, SettingsSchemaResponse, SettingsSetResponse,
 };
 
 use crate::util::image_compress::CompressOptions;
@@ -36,7 +36,10 @@ pub enum FetchPayload {
     /// Available agent templates.
     Agents(AgentsResponse),
     /// Session list.
-    SessionList(Result<SessionListResponse, String>),
+    SessionListWatch {
+        generation: u64,
+        result: Result<SessionListSnapshot, String>,
+    },
     /// Context stats display text.
     ContextInfo(String),
     /// Skills info display text.
@@ -176,12 +179,6 @@ pub enum AppIntent {
 
     /// Fork from a branch target via HTTP API.
     ForkSession { target_uuid: String },
-
-    /// Fetch session list via HTTP API for popup candidates.
-    FetchSessionList,
-
-    /// Refresh the visible session sidebar.
-    RefreshSessionSidebar,
 
     /// Persist a completed sidebar resize in the local TUI config.
     SaveSidebarWidth { width: u16 },
