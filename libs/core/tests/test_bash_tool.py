@@ -16,6 +16,7 @@ import pytest
 
 from _support import wait_until_async
 from wing.schema import ToolError
+from wing.tools.internal.feedback import ASK_CANCEL_TOKEN
 from wing.tools.builtin.bash import (
     FEEDBACK_TIMEOUT,
     _drain_pipes,
@@ -123,9 +124,13 @@ class TestExecuteShellRouting:
         assert "confirmed" in result
         ((event, timeout),) = ctx.asks
         assert timeout == FEEDBACK_TIMEOUT
-        assert event.required is True
-        assert "Dangerous command detected" in event.question
-        assert "echo confirmed" in event.question
+        ((question,),) = [event.questions]
+        assert question["id"] == "dangerous_command"
+        assert question["header"] == "Dangerous command"
+        assert question["multiSelect"] is False
+        assert [o["label"] for o in question["options"]] == ["y", "n", "yolo"]
+        assert "Dangerous command detected" in question["question"]
+        assert "echo confirmed" in question["question"]
 
 
 class TestDangerousCommandAnswers:
@@ -150,8 +155,9 @@ class TestDangerousCommandAnswers:
 
         assert "retried" in result
         assert len(ctx.asks) == 2
-        assert ctx.asks[0][0].question.startswith("⚠️ Dangerous command detected")
-        assert ctx.asks[1][0].question == "⚠️ Please choose one of the options."
+        first, second = (ask[0].questions[0]["question"] for ask in ctx.asks)
+        assert first.startswith("⚠️ Dangerous command detected")
+        assert second == "⚠️ Please choose one of the options."
 
     async def test_feedback_timeout_fails_closed(self, tmp_path):
         ctx = _StubCtx(cwd=tmp_path, answers=asyncio.TimeoutError())
@@ -166,12 +172,31 @@ class TestDangerousCommandAnswers:
             (" Y ", "y"),
             ("N", "n"),
             ("YOLO", "yolo"),
+            # 面板的逐字回写格式（单问题也一行）
+            ("Dangerous command: y", "y"),
+            ("Dangerous command: yolo", "yolo"),
             ("yes", None),
             ("", None),
         ],
     )
     async def test_parse_feedback(self, raw, expected):
         assert _parse_feedback(raw) == expected
+
+    async def test_panel_shaped_answer_is_accepted(self, tmp_path):
+        """面板回写 `header: answer`（questions 形态的逐字契约）同样生效。"""
+        ctx = _StubCtx(cwd=tmp_path, answers=["Dangerous command: y"])
+
+        result = await execute_shell("echo panel-answer", ctx=ctx)
+
+        assert "panel-answer" in result
+        assert ctx.yolo is False
+
+    async def test_cancel_rejects_command(self, tmp_path):
+        """用户取消提问 → 命令不执行（最保守归宿，等价于拒绝）。"""
+        ctx = _StubCtx(cwd=tmp_path, answers=[ASK_CANCEL_TOKEN])
+
+        with pytest.raises(ToolError, match="Command rejected by user"):
+            await execute_shell("echo cancelled", ctx=ctx)
 
 
 # ── 执行：成功 / 失败 / 超时 / 异常 ────────────────────────────

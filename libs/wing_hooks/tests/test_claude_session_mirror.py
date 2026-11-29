@@ -1,6 +1,6 @@
 """claude_session_mirror hook 的单元测试。
 
-覆盖任务书要求的四类断言：**事件 → 转录行映射**（user / assistant（含
+覆盖四类断言：**事件 → 转录行映射**（user / assistant（含
 tool_use / thinking）/ tool_result）、**文件路径与目录编码生成**、**幂等订阅**
 （重复 install 不产生第二个订阅者、不写重复行），外加 cwd 来源链与挂起补写、
 异常隔离、标题行（custom-title / last-prompt）。
@@ -34,7 +34,7 @@ from wing.event import (
 )
 from wing.event_bus import EventBus, event_bus
 from wing.hooks import HookRegistry, hooks
-from wing.schema import Message, ToolCall
+from wing.schema import Message, TextBlock, ThinkingBlock, ToolCall, ToolUseBlock
 
 from wing_hooks import claude_session_mirror as mirror_mod
 
@@ -102,9 +102,11 @@ def _assistant_event(
 ) -> AssistantTurnEvent:
     message = Message(
         role="assistant",
-        content=text,
-        reasoning_content="thinking hard",
-        tool_calls=[ToolCall(id="call_1", name="Bash", arguments={"command": "ls"})],
+        content_blocks=[
+            ThinkingBlock(thinking="thinking hard"),
+            TextBlock(text=text),
+            ToolUseBlock(id="call_1", name="Bash", input={"command": "ls"}),
+        ],
     )
     return AssistantTurnEvent.from_message(message, model, SESSION_ID)
 
@@ -292,6 +294,7 @@ def test_cwd_from_sync_session_workspace(mirror, project):
         SyncSessionEvent(
             session_id=SESSION_ID,
             status="idle",
+            pending_user_messages=[],
             agent=AgentInfo(model_name="m", workspace=project),
         )
     )
@@ -588,7 +591,7 @@ def test_seed_last_uuid_reads_tail_and_skips_junk(tmp_path):
     )
     assert seed(ghost) == "u-real"
 
-    # U+2028 / U+0085 不是 JSONL 的行界（消费端 readline 只认 \n）——行切分不能被切碎（R2/N1'）
+    # U+2028 / U+0085 不是 JSONL 的行界（消费端 readline 只认 \n）——行切分不能被切碎
     exotic = tmp_path / "exotic.jsonl"
     exotic.write_text(
         json.dumps({"type": "user", "uuid": "u-old"})

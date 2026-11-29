@@ -10,7 +10,7 @@ import pytest
 
 from _support import default_compactor, make_cm
 from wing.context import Compactor, ContextManager, PendingCompact
-from wing.schema import LLMResponse, LLMUsage, MediaRef, Message
+from wing.schema import LLMResponse, LLMUsage, MediaRef, Message, TextBlock
 
 
 # ---------------------------------------------------------------------------
@@ -99,7 +99,9 @@ class TestEarlyTrigger:
         # Add messages that exceed 150 tokens (need at least user+assistant pair
         # so head is non-empty after preserving last user message)
         cm.add_message(Message(role="user", content="x" * 800))
-        cm.add_message(Message(role="assistant", content="y" * 800))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="y" * 800)])
+        )
         cm.add_message(Message(role="user", content="z" * 100))
         prov = _mock_provider()
         await cm.get_messages_for_llm(
@@ -122,7 +124,9 @@ class TestEarlyTrigger:
         cm = _make_cm(tmp_dir, compactor=compactor)
 
         cm.add_message(Message(role="user", content="x" * 800))
-        cm.add_message(Message(role="assistant", content="y" * 800))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="y" * 800)])
+        )
         cm.add_message(Message(role="user", content="z" * 100))
         prov = _mock_provider()
         await cm.get_messages_for_llm(
@@ -168,7 +172,9 @@ class TestApplyFlow:
             await cm._pending_compact_task
 
         # Now add more messages to reach context_window_tokens
-        cm.add_message(Message(role="assistant", content="y" * 800))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="y" * 800)])
+        )
         cm.add_message(Message(role="user", content="z" * 800))
 
         msgs = (
@@ -220,7 +226,9 @@ class TestUUIDValidation:
         cm = _make_cm(tmp_dir, compactor=compactor)
 
         cm.add_message(Message(role="user", content="x" * 800))
-        cm.add_message(Message(role="assistant", content="y" * 800))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="y" * 800)])
+        )
         prov = _mock_provider()
         await cm.get_messages_for_llm(
             model="m", model_provider=prov, current_tools=lambda: []
@@ -241,7 +249,9 @@ class TestUUIDValidation:
         cm = _make_cm(tmp_dir, compactor=compactor)
 
         cm.add_message(Message(role="user", content="x" * 800))
-        cm.add_message(Message(role="assistant", content="y" * 800))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="y" * 800)])
+        )
         prov = _mock_provider()
         await cm.get_messages_for_llm(
             model="m", model_provider=prov, current_tools=lambda: []
@@ -314,7 +324,9 @@ class TestAwaitRunningTask:
 
         # Add messages to trigger early compact
         cm.add_message(Message(role="user", content="x" * 800))
-        cm.add_message(Message(role="assistant", content="y" * 800))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="y" * 800)])
+        )
         cm.add_message(Message(role="user", content="z" * 100))
         prov = _mock_provider(delay=2.0)  # long delay so task is still running
         await cm.get_messages_for_llm(
@@ -347,7 +359,9 @@ class TestAwaitRunningTask:
         cm = _make_cm(tmp_dir, compactor=compactor)
 
         cm.add_message(Message(role="user", content="x" * 800))
-        cm.add_message(Message(role="assistant", content="y" * 800))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="y" * 800)])
+        )
         cm.add_message(Message(role="user", content="z" * 100))
         prov = _mock_provider()
         await cm.get_messages_for_llm(
@@ -362,7 +376,9 @@ class TestAwaitRunningTask:
         assert cm._pending_compact_result is not None
 
         # Add more messages to reach apply threshold
-        cm.add_message(Message(role="assistant", content="a" * 800))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="a" * 800)])
+        )
         cm.add_message(Message(role="user", content="b" * 800))
 
         msgs = (
@@ -420,10 +436,12 @@ class TestRelinkPreservesTailFacts:
         )
         media = MediaRef(id="a" * 64, mime="image/png", bytes=3, width=1, height=1)
         head_user = Message(role="user", content="alpha")
-        head_reply = Message(role="assistant", content="reply one")
+        head_reply = Message(
+            role="assistant", content_blocks=[TextBlock(text="reply one")]
+        )
         tail_reply = Message(
             role="assistant",
-            content="tail reply",
+            content_blocks=[TextBlock(text="tail reply")],
             usage=LLMUsage(prompt_tokens=12, completion_tokens=7, stop_reason="length"),
             stop_reason="length",
             media=[media],

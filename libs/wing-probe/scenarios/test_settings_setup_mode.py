@@ -68,7 +68,7 @@ EXPECTED_PROBLEMS = {
     ("agents[0].model", "unknown_reference"),
 }
 
-#: 「进入正常模式」六步的明细名字序（04 D3：与 reload_system 的六项不是同一份）。
+#: 「进入正常模式」六步的明细名字序（与 reload_system 的六项不是同一份）。
 SETUP_RELOAD_ITEMS = [
     "config.yaml",
     "log level",
@@ -337,7 +337,7 @@ async def test_syntax_error_file_repairs_through_the_api(probe: Probe) -> None:
     """YAML 语法错：``set`` 是真正的修复路径——写盘 + ``.bak`` 留坏文件 + 转正常模式。
 
     修这条之前事务在 ① 步就返回 ``ok=false``，产品内**没有任何**路径能修好语法错的文件
-    （面板 / ``wing config set`` 全走这个事务），用户只能手改 YAML——与 D1「用户永远
+    （面板 / ``wing config set`` 全走这个事务），用户只能手改 YAML——与「用户永远
     见不到 YAML」正面冲突。
     """
     probe.register(SETUP_MODEL, Turn.of(text="repaired"))

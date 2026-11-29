@@ -17,7 +17,7 @@ from _support import default_compactor, make_cm
 from wing.context import ContextManager
 from wing.chain import TrackedList
 from wing.store.file import FileMessageLog
-from wing.schema import ChainNode, LLMUsage, Message
+from wing.schema import ChainNode, LLMUsage, Message, TextBlock
 
 
 def _contents(nodes: list) -> list:
@@ -63,7 +63,7 @@ class TestBasicMessageManagement:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="hello"),
-            Message(role="assistant", content="hi"),
+            Message(role="assistant", content_blocks=[TextBlock(text="hi")]),
         ]
         cm.add_messages(msgs)
 
@@ -123,7 +123,7 @@ class TestBasicMessageManagement:
     def test_get_context_window(self, tmp_dir):
         cm = _make_cm(tmp_dir)
         cm.add_message(Message(role="user", content="hello"))
-        cm.add_message(Message(role="assistant", content="hi"))
+        cm.add_message(Message(role="assistant", content_blocks=[TextBlock(text="hi")]))
 
         window = cm.get_context_window()
         assert len(window) == 2
@@ -140,9 +140,9 @@ class TestCompact:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="old1"),
-            Message(role="assistant", content="old2"),
+            Message(role="assistant", content_blocks=[TextBlock(text="old2")]),
             Message(role="user", content="tail1"),
-            Message(role="assistant", content="tail2"),
+            Message(role="assistant", content_blocks=[TextBlock(text="tail2")]),
         ]
         cm.add_messages(msgs)
 
@@ -150,7 +150,7 @@ class TestCompact:
         cut_idx = 2
         compact_node = Message(
             role="assistant",
-            content="[Compact] summary of old1 and old2",
+            content_blocks=[TextBlock(text="[Compact] summary of old1 and old2")],
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -160,11 +160,7 @@ class TestCompact:
         prev_uuid = compact_node.uuid
         for i in range(cut_idx, len(msgs)):
             original = msgs[i]
-            relinked = Message(
-                role=original.role,
-                content=original.content,
-                parent_uuid=prev_uuid,
-            )
+            relinked = original.model_copy(update={"parent_uuid": prev_uuid})
             relinked.uuid = f"relink-{i}"
             relink_tail.append(relinked)
             prev_uuid = relinked.uuid
@@ -193,14 +189,14 @@ class TestCompact:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="old1"),
-            Message(role="assistant", content="old2"),
+            Message(role="assistant", content_blocks=[TextBlock(text="old2")]),
             Message(role="user", content="tail1"),
         ]
         cm.add_messages(msgs)
 
         compact_node = Message(
             role="assistant",
-            content="[Compact] summary",
+            content_blocks=[TextBlock(text="[Compact] summary")],
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -227,7 +223,7 @@ class TestRewind:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="hello"),
-            Message(role="assistant", content="hi"),
+            Message(role="assistant", content_blocks=[TextBlock(text="hi")]),
             Message(role="user", content="question"),
         ]
         cm.add_messages(msgs)
@@ -262,12 +258,14 @@ class TestRewind:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="old1"),
-            Message(role="assistant", content="old2"),
+            Message(role="assistant", content_blocks=[TextBlock(text="old2")]),
         ]
         cm.add_messages(msgs)
 
         compact_node = Message(
-            role="assistant", content="[Compact] summary", parent_uuid=None
+            role="assistant",
+            content_blocks=[TextBlock(text="[Compact] summary")],
+            parent_uuid=None,
         )
         compact_node.uuid = "cu"
         compact_node.unzip_last_uuid = msgs[1].uuid
@@ -297,7 +295,7 @@ class TestRewind:
         cm.add_message(
             Message(
                 role="assistant",
-                content="post rewind",
+                content_blocks=[TextBlock(text="post rewind")],
                 usage=LLMUsage(prompt_tokens=42, completion_tokens=1),
             )
         )
@@ -313,7 +311,7 @@ class TestRewind:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="hello"),
-            Message(role="assistant", content="hi"),
+            Message(role="assistant", content_blocks=[TextBlock(text="hi")]),
             Message(role="user", content="question"),
         ]
         cm.add_messages(msgs)
@@ -330,7 +328,7 @@ class TestRewind:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="hello"),
-            Message(role="assistant", content="hi"),
+            Message(role="assistant", content_blocks=[TextBlock(text="hi")]),
         ]
         cm.add_messages(msgs)
 
@@ -353,14 +351,16 @@ class TestRewind:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="hello"),
-            Message(role="assistant", content="hi"),
+            Message(role="assistant", content_blocks=[TextBlock(text="hi")]),
             Message(role="user", content="question"),
         ]
         cm.add_messages(msgs)
 
         cm.rewind(msgs[2].uuid)  # ty: ignore[invalid-argument-type]
 
-        new_msg = Message(role="assistant", content="new answer")
+        new_msg = Message(
+            role="assistant", content_blocks=[TextBlock(text="new answer")]
+        )
         cm.add_message(new_msg)
 
         window = cm.get_context_window()
@@ -374,7 +374,7 @@ class TestRewind:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="old1"),
-            Message(role="assistant", content="old2"),
+            Message(role="assistant", content_blocks=[TextBlock(text="old2")]),
             Message(role="user", content="tail1"),
         ]
         cm.add_messages(msgs)
@@ -382,7 +382,7 @@ class TestRewind:
         # 模拟 compact
         compact_node = Message(
             role="assistant",
-            content="[Compact]",
+            content_blocks=[TextBlock(text="[Compact]")],
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -412,7 +412,7 @@ class TestGetBranchTargets:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="hello"),
-            Message(role="assistant", content="hi"),
+            Message(role="assistant", content_blocks=[TextBlock(text="hi")]),
             Message(role="user", content="question"),
         ]
         cm.add_messages(msgs)
@@ -430,7 +430,7 @@ class TestGetBranchTargets:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="hello"),
-            Message(role="assistant", content="hi"),
+            Message(role="assistant", content_blocks=[TextBlock(text="hi")]),
             Message(role="user", content="question"),
         ]
         cm.add_messages(msgs)
@@ -450,7 +450,7 @@ class TestGetBranchTargets:
         cm = _make_cm(tmp_dir)
         msgs = [
             Message(role="user", content="old1"),
-            Message(role="assistant", content="old2"),
+            Message(role="assistant", content_blocks=[TextBlock(text="old2")]),
             Message(role="user", content="tail1"),
         ]
         cm.add_messages(msgs)
@@ -458,7 +458,7 @@ class TestGetBranchTargets:
         # 模拟 compact
         compact_node = Message(
             role="assistant",
-            content="[Compact]",
+            content_blocks=[TextBlock(text="[Compact]")],
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )

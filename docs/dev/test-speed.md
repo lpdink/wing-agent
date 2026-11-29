@@ -8,7 +8,7 @@
 
 | 组 | 跑什么 | 独占时的并行度 | 与另外两组同时跑时 |
 |---|---|---|---|
-| `make test-python` | `libs/core/tests` + `libs/wing-sdk/tests`（xdist，`--dist loadfile`） | `min(8, 核数)`（`PYTEST_WORKERS`） | `max(2, min(4, 核数/3))`（`WING_TEST_BUDGET_PYTEST`） |
+| `make test-python` | 两段串行：`libs/wing_hooks/tests`（独立进程），然后 `libs/core/tests` + `libs/wing-sdk/tests`（xdist，`--dist loadfile`） | `min(8, 核数)`（`PYTEST_WORKERS`） | `max(2, min(4, 核数/3))`（`WING_TEST_BUDGET_PYTEST`） |
 | `make test-probe` | `libs/wing-probe`（xdist，`--dist loadfile`） | `1.5 × 核数`（`PROBE_WORKERS`） | 同左（见 §2.1，它要的是延迟覆盖不是算力） |
 | `make test-rust` | 55 个测试二进制 + doctests（`scripts/test_rust_parallel.py`） | `--cores 核数` | `max(2, min(4, 核数/3))`（`WING_TEST_BUDGET_RUST`） |
 

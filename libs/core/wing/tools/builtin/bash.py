@@ -11,7 +11,7 @@ from wing.common.logger import log, utf8_safe
 from wing.common.process import kill_process_group
 from wing.schema import ToolError
 from wing.tool_registry import tool_registry
-from wing.tools.internal.feedback import FEEDBACK_TIMEOUT
+from wing.tools.internal.feedback import ASK_CANCEL_TOKEN, FEEDBACK_TIMEOUT
 from wing.tools.internal.shell_safety import is_dangerous_command
 
 
@@ -35,25 +35,40 @@ async def execute_shell(command: str, ctx: ToolContext, timeout: int = 30) -> st
     return await _execute_command(command, ctx, timeout)
 
 
-_DANGEROUS_CHOICES = ["y", "n", "yolo"]
+#: 危险命令确认的提问坐标与选项（label 即回写 token）。answer 的 tab 标签取
+#: header，回写据此剥前缀。
+_CONFIRM_QUESTION_ID = "dangerous_command"
+_CONFIRM_HEADER = "Dangerous command"
+_CONFIRM_CHOICES = {
+    "y": "Run this command once.",
+    "n": "Reject it; nothing is executed.",
+    "yolo": "Run it and skip this check for the session.",
+}
 
 
 async def _handle_dangerous_command(
     command: str, ctx: ToolContext, timeout: int
 ) -> str:
     """Handle dangerous command by requesting user confirmation."""
-    from wing.event import AskEvent
+    from wing.event import AskEvent, AskOption, AskQuestion
 
     question = f"⚠️ Dangerous command detected:\n```bash\n{command}\n```\nProceed?"
 
     while True:
+        ask = AskQuestion(
+            id=_CONFIRM_QUESTION_ID,
+            header=_CONFIRM_HEADER,
+            question=question,
+            options=[
+                AskOption(label=label, description=description)
+                for label, description in _CONFIRM_CHOICES.items()
+            ],
+        )
         try:
             feedback = await ctx.ask_feedback(
                 AskEvent(
                     session_id=ctx.session_id,
-                    question=question,
-                    choices=_DANGEROUS_CHOICES,
-                    required=True,
+                    questions=[ask.model_dump(by_alias=True, exclude_none=True)],
                 ),
                 timeout=FEEDBACK_TIMEOUT,
             )
@@ -62,6 +77,9 @@ async def _handle_dangerous_command(
                 "⚠️ Feedback timeout. The command was considered dangerous. "
                 "Please try a different approach or ask user to respond in time."
             )
+
+        if feedback.strip() == ASK_CANCEL_TOKEN:
+            raise ToolError("❌ Command rejected by user.")
 
         action = _parse_feedback(feedback)
         if action is None:
@@ -79,9 +97,24 @@ async def _handle_dangerous_command(
 
 
 def _parse_feedback(feedback: str) -> str | None:
-    """Parse user feedback for dangerous command."""
-    value = feedback.strip().lower()
-    if value in ("y", "n", "yolo"):
+    """答复 → ``y`` / ``n`` / ``yolo``；认不出的答复返回 None。
+
+    面板的逐字契约是 `header: answer` 逐行（单问题也一行；header 为空时面板的
+    tab label 回落到 question id，两种前缀都剥），而编排方经
+    ``wing run -r <sid> --tool-call-id <id> -p "<answer>"`` 答复时是裸 token
+    ——这些回写格式都接受，其余一律判无效（调用方重问）。
+    """
+    lines = [line for line in feedback.strip().splitlines() if line.strip()]
+    if not lines:
+        return None
+    answer = lines[-1].strip()
+    for label in (_CONFIRM_HEADER, _CONFIRM_QUESTION_ID):
+        prefix = f"{label}: "
+        if answer.startswith(prefix):
+            answer = answer[len(prefix) :].strip()
+            break
+    value = answer.lower()
+    if value in _CONFIRM_CHOICES:
         log.info("_parse_feedback('%s') -> '%s'", utf8_safe(feedback), value)
         return value
     log.info("_parse_feedback('%s') -> None", utf8_safe(feedback))

@@ -59,7 +59,7 @@ class TestClaudeParamNames:
         ]
         assert params["required"] == ["path", "old_string", "new_string"]
 
-    def test_legacy_dialect_absent_from_schema(self):
+    def test_retired_dialect_absent_from_schema(self):
         tool = tool_registry.get_tool("Edit")
         assert tool is not None
         properties = tool.to_openai()["function"]["parameters"]["properties"]

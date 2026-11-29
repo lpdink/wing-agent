@@ -77,7 +77,7 @@ I/O），所以由 app lane 检查：
 | 参数 | 值 | 理由 |
 |---|---|---|
 | 触发点 | 事件循环的 select 臂（`image_freshness_tick`） | **不在 draw / 不在 paint**：渲染路径零 I/O 是硬约束；帧率与新鲜度无关 |
-| 节流 | `FRESHNESS_INTERVAL` = **1 s**（`app/images/mod.rs`） | 任务书给的界；够快（重写后最多 1 s，通常下一帧）、够省（≤ N 次 stat/秒） |
+| 节流 | `FRESHNESS_INTERVAL` = **1 s**（`app/images/mod.rs`） | 重写后最多 1 s 换图（通常下一帧），同时把 stat 压到 ≤ N 次/秒 |
 | 目标集 | **当前可见的锚点**（去重后 ≤ band 行数，实测个位数） | 有界：会话里有一千张图也只 stat 屏幕上那几张；滚回视口时下一次窗口就会读 |
 | 时钟 | `Instant` 由调用方注入 | 生产传 `Instant::now()`，测试传合成时间 → 节流无需 sleep 即可断言 |
 | 空闲成本 | 无可见锚点时 `freshness_deadline` 返回 `None` → 臂停车 | 没有图的会话这个 lane 一次都不唤醒 |

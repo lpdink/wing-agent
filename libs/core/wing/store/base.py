@@ -300,14 +300,10 @@ class SessionStore(ABC):
     # ── 媒体字节（内容寻址，**session 私有**）──────
     #
     # 媒体对象是会话的私有资产：file 后端落 <root>/<sid>/media/<id>，memory
-    # 后端是"实例内 per-session 键空间"——session 目录自此**自包含**（整个
-    # 目录拷贝到另一台机器后历史引用全部可用，不依赖任何共享池）。会话消息
-    # 只持有 MediaRef 引用，字节随会话可恢复性走（durable 后端跨进程存活，
-    # memory 后端重启即消失，与既有语义一致）。
-    #
-    # 兼容：老布局的共享池（file 后端 <root>/.media/<id[:2]>/<id>）**只读不删**
-    # ——读路径 miss 会话目录时回退老池并**物化**（复制进会话目录）。写路径
-    # 一律只写会话目录。没有任何删除 API，也不清理老池（媒体永不删除）。
+    # 后端是"实例内 per-session 键空间"——session 目录**自包含**（整个目录拷贝
+    # 到另一台机器后历史引用全部可用，不依赖任何共享池）。会话消息只持有
+    # MediaRef 引用，字节随会话可恢复性走（durable 后端跨进程存活，memory
+    # 后端重启即消失）。没有任何跨会话的媒体池。
 
     @abstractmethod
     def write_media(self, session_id: str, media_id: str, data: bytes) -> None:
@@ -322,40 +318,26 @@ class SessionStore(ABC):
 
     @abstractmethod
     def read_media(self, session_id: str, media_id: str) -> bytes | None:
-        """读取媒体字节：session 目录优先，miss 回退老池并**物化**。
+        """读取**该 session 的**媒体字节。
 
-        合法 id 但两处都缺失返回 None；非法 id / session_id 抛 ValueError。
+        合法 id 但对象缺失返回 None；非法 id / session_id 抛 ValueError。
         读取 I/O 失败（权限/损坏）按"读不到"处理：WARN + None——序列化侧据此
-        降级为占位文本，绝不打断模型请求。回退命中的**物化是 best-effort**：
-        复制失败只 WARN，本次读取照常返回字节（下次再试，幂等）。
+        降级为占位文本，绝不打断模型请求。
         """
 
     @abstractmethod
     def media_exists(self, session_id: str, media_id: str) -> bool:
-        """该媒体对象是否可寻址（session 目录或老池任一存在）。**无副作用**。
+        """该 session 的媒体对象是否存在。**无副作用**。
 
-        供消息入口校验（引用的对象必须可兑现）：只回答"在不在"，不物化
-        （存在性查询不该产生写）。
+        供消息入口校验（引用的对象必须可兑现）：只回答"在不在"。
         """
 
     @abstractmethod
     def media_path(self, session_id: str, media_id: str) -> str | None:
-        """该媒体对象的**本地绝对路径**（session 目录优先、老池兜底）；不可寻址返回 None。
+        """该媒体对象的**本地绝对路径**；不存在返回 None。
 
-        供无视觉能力时的占位文案（"图片保存在哪"）。**纯查询，不物化**——物化
-        时机统一归加载路径与读路径。没有本地文件的后端（memory）恒返回 None，
-        调用方自行降级（不带路径的占位文本）。
-        """
-
-    @abstractmethod
-    def materialize(self, session_id: str, media_id: str) -> bool:
-        """把老池对象幂等物化进该 session 的媒体目录。
-
-        返回 ``True`` = 调用后 session 目录内已有该对象（本来就在，或刚从老池
-        复制成功）；``False`` = 两处都缺或复制失败（实现已 WARN）。先 stat 目标
-        （快路径，命中即返回），miss 才碰老池——加载路径的对象量级 = 单会话引用
-        数。不含内容校验：老池对象在首写时已校验，物化只保证"读回什么就存什么"
-        （与读路径等价）。
+        供无视觉能力时的占位文案（"图片保存在哪"）。**纯查询**。没有本地文件的
+        后端（memory）恒返回 None，调用方自行降级（不带路径的占位文本）。
         """
 
     # ── 用户文件（按名寻址，**session 私有**）──────

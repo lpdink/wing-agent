@@ -32,6 +32,8 @@ from wing.agent.inbox import Inbound
 from wing.agent.tool_executor import INTERRUPTED_RESULT as _INTERRUPTED_RESULT
 from wing.event import (
     AskEvent,
+    AskOption,
+    AskQuestion,
     DoneEvent,
     ToolCallResultEvent,
     ToolResultTurnEvent,
@@ -191,7 +193,16 @@ class TestInterruptDuringToolExec:
 
         async def asking_tool(input: str = "") -> str:
             await agent.ask_feedback(
-                AskEvent(question="proceed?", choices=["y", "n"], required=True),
+                AskEvent(
+                    questions=[
+                        AskQuestion(
+                            id="q1",
+                            header="Proceed",
+                            question="proceed?",
+                            options=[AskOption(label="y"), AskOption(label="n")],
+                        ).model_dump(by_alias=True, exclude_none=True)
+                    ]
+                ),
                 timeout=30,
             )
             return "never"

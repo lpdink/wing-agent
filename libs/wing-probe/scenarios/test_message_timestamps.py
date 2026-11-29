@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from datetime import datetime
 
 import pytest
@@ -45,18 +44,10 @@ async def test_message_timestamps_match_live_history_and_resume(probe: Probe) ->
     assert [first.data["ts"], last.data["ts"]] == [tool_request["ts"], assistant["ts"]]
 
     await evict(probe, session.session_id)
-    # Simulate a legacy record without a timestamp while the session is unloaded.
-    path = probe.env.sessions_path / session.session_id / "history.jsonl"
-    records = [json.loads(line) for line in path.read_text().splitlines()]
-    for record in records:
-        if record["uuid"] == tool_result["uuid"]:
-            del record["ts"]
-    path.write_text("".join(json.dumps(record) + "\n" for record in records))
 
     await probe.resume(session.session_id)
     driver = probe.driver_required
     await driver.http.subscribe(session.session_id, driver.client_id)
     sync = await session.watch.expect("sync_session")
-    del tool_result["ts"]
     assert sync.data["messages"] == history["messages"]
     assert (await session.get())["messages"] == history["messages"]

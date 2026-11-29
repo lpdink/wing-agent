@@ -10,14 +10,10 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
-    SerializationInfo,
     field_validator,
     model_serializer,
     model_validator,
 )
-
-
-_HISTORY_DUMP = object()
 
 
 class TextBlock(BaseModel):
@@ -39,7 +35,7 @@ class ThinkingBlock(BaseModel):
     thinking: str = ""
     signature: str | None = None
     """per-block 签名。None/空串表示该块产生于不下发签名的推理 provider
-    或存量旧数据——回放时原样发空签名（AnthropicProvider 回放契约）。"""
+    ——回放时原样发空签名（AnthropicProvider 回放契约）。"""
     redacted: bool = False
 
 
@@ -60,34 +56,6 @@ ContentBlock = Annotated[
     Field(discriminator="type"),
 ]
 """assistant 消息的有序 content block（真相源）。顺序即数组下标。"""
-
-
-def _blocks_from_flat(
-    reasoning_content: str | None,
-    content: str | None,
-    tool_calls: list | None,
-) -> list[TextBlock | ThinkingBlock | ToolUseBlock] | None:
-    """存量映射：扁平字段 → 块数组（thinking 无 signature）。
-
-    develop 基线 JSONL 只有 content / reasoning_content / tool_calls，无块
-    数组、无 signature。加载时自然映射进块数组作为唯一存储——无签名 thinking
-    回放时原样发空签名（见 AnthropicProvider 回放契约）。
-    """
-    blocks: list[TextBlock | ThinkingBlock | ToolUseBlock] = []
-    if reasoning_content:
-        blocks.append(ThinkingBlock(thinking=reasoning_content))
-    if content:
-        blocks.append(TextBlock(text=content))
-    for tc in tool_calls or []:
-        if isinstance(tc, ToolCall):
-            blocks.append(ToolUseBlock(id=tc.id, name=tc.name, input=tc.arguments))
-        else:
-            blocks.append(
-                ToolUseBlock(
-                    id=tc["id"], name=tc["name"], input=tc.get("arguments", {})
-                )
-            )
-    return blocks or None
 
 
 class ChainNode(BaseModel):
@@ -137,7 +105,7 @@ class MediaRef(BaseModel):
 class Message(ChainNode):
     role: Literal["system", "user", "assistant", "tool"]
     ts: str | None = None
-    """消息的历史时间戳。存量没有该字段时保持未知。"""
+    """消息的历史时间戳。缺席即未知（不落盘）。"""
     content_blocks: list[ContentBlock] | None = None
     """assistant 消息的有序 content block 数组——assistant 的唯一存储。
     顺序即数组下标。非 assistant 消息不携带。"""
@@ -154,8 +122,7 @@ class Message(ChainNode):
     stop_reason: str | None = None
     """assistant 消息的终止原因（正常 stop / max_tokens 截断 / interrupted 补提交）。
 
-    审计元数据——不进入 LLM 请求体（to_openai 不导出）。extra="ignore"
-    容忍存量记录缺失。"""
+    审计元数据——不进入 LLM 请求体（to_openai 不导出）。"""
     usage_boundary_uuid: str | None = None
     """服务端 usage 的边界（链拓扑字段）：**此后**落链的 usage 才度量在
     当前窗口上。
@@ -165,8 +132,8 @@ class Message(ChainNode):
     在链序上位于压缩节点之后，其 usage 却产生于换入之前）、手动压缩（值 = 节点
     自己）、rewind 回退行（值 = 回退行自己）。
 
-    不进入 LLM 请求体。读取侧取所有可解析边界里最靠后的起点；链上没有边界（本字段
-    引入之前的存量记录）→ 按历史口径全链可采信；**最后一条**边界不可解析（被 rewind
+    不进入 LLM 请求体。读取侧取所有可解析边界里最靠后的起点；链上没有边界（从未
+    压缩 / rewind 的会话）→ 全链可采信；**最后一条**边界不可解析（被 rewind
     剪断 / 日志损坏）→ 一条都不采信。见 ``ContextManager._usage_trust_start``。"""
 
     # 扁平存储：仅非 assistant 消息（user/tool/system）使用。assistant 的
@@ -218,23 +185,30 @@ class Message(ChainNode):
         **extra: Any,
     ) -> None:
         """显式签名供类型检查器识别扁平入参；路由逻辑在 `_route_flat`
-        wrap validator（构造与 model_validate 加载共用）。**extra 透传
-        未知键，由 extra="ignore" 丢弃。"""
+        wrap validator（构造与 model_validate 加载共用）。assistant 的
+        content / reasoning_content / tool_calls 一律不接受（块数组是唯一
+        存储）。**extra 透传未知键，由 extra="ignore" 丢弃。"""
+        # 只在给了值时才进 dict：缺席即"没传"，`_route_flat` 据此区分「显式传了
+        # 空值」与「没传」（assistant 三份扁平字段一律拒绝）。
         data: dict[str, Any] = {
-            "role": role,
-            "content": content,
-            "reasoning_content": reasoning_content,
-            "content_blocks": content_blocks,
-            "media": media,
-            "tool_calls": tool_calls,
-            "tool_call_id": tool_call_id,
-            "usage": usage,
-            "stop_reason": stop_reason,
-            "uuid": uuid,
-            "ts": ts,
-            "parent_uuid": parent_uuid,
-            "unzip_last_uuid": unzip_last_uuid,
-            "usage_boundary_uuid": usage_boundary_uuid,
+            key: value
+            for key, value in (
+                ("role", role),
+                ("content", content),
+                ("reasoning_content", reasoning_content),
+                ("content_blocks", content_blocks),
+                ("media", media),
+                ("tool_calls", tool_calls),
+                ("tool_call_id", tool_call_id),
+                ("usage", usage),
+                ("stop_reason", stop_reason),
+                ("uuid", uuid),
+                ("ts", ts),
+                ("parent_uuid", parent_uuid),
+                ("unzip_last_uuid", unzip_last_uuid),
+                ("usage_boundary_uuid", usage_boundary_uuid),
+            )
+            if value is not None
         }
         data.update(extra)
         super().__init__(**data)
@@ -245,27 +219,33 @@ class Message(ChainNode):
         """单一存储路由：扁平入参（content / reasoning_content / tool_calls）
         不进字段，按 role 分流——
 
-        - assistant：无 content_blocks 时由扁平值构建块数组（存量旧格式映射，
-          thinking 无 signature）；有 content_blocks 时扁平值忽略（派生）。
+        - assistant：块数组是唯一存储，携带扁平内容即 raise（构造传 ``None``
+          等于没传，记录里**显式出现**该键——含 ``null``——都算携带；records
+          读回时由 ``TrackedList.load`` 的逐条容错跳过）。
         - 非 assistant：写入私有存储，property 直通。
 
         构造（__init__）与加载（model_validate）共用此路径，业务代码无
-        `if 旧格式` 特判。
+        「哪种格式」特判。
         """
         if not isinstance(data, dict):
             return handler(data)
         data = dict(data)
+        flat_given = [
+            k for k in ("content", "reasoning_content", "tool_calls") if k in data
+        ]
         content = data.pop("content", None)
-        reasoning_content = data.pop("reasoning_content", None)
+        data.pop("reasoning_content", None)
         tool_calls = data.pop("tool_calls", None)
 
         if data.get("role") == "assistant":
-            if data.get("content_blocks") is None:
-                data["content_blocks"] = _blocks_from_flat(
-                    reasoning_content, content, tool_calls
+            # 判据是「有没有给」（不是真值）：`content=""` / `tool_calls=[]`
+            # 同样是旧形态的入参，不能被静默吞掉。
+            if flat_given:
+                raise ValueError(
+                    "assistant messages store content_blocks only; "
+                    "content / reasoning_content / tool_calls are derived from it"
                 )
-            msg = handler(data)
-            return msg
+            return handler(data)
 
         msg = handler(data)
         msg._content = content
@@ -277,19 +257,16 @@ class Message(ChainNode):
         return msg
 
     def dump_for_history(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", exclude_none=True, context=_HISTORY_DUMP)
+        return self.model_dump(mode="json", exclude_none=True)
 
     @model_serializer(mode="wrap")
-    def _serialize_flat(
-        self, handler: Callable[[Any], dict], info: SerializationInfo
-    ) -> dict:
-        """导出兼容用的扁平字段。内层 handler 返回后注入，需在此过滤 null。"""
+    def _serialize_flat(self, handler: Callable[[Any], dict]) -> dict:
+        """非 assistant 的扁平字段是存储值，导出时注入；assistant 只导出块数组。
+
+        内层 handler 返回后注入，需在此过滤 null。
+        """
         data = handler(self)
-        if (
-            info.context is _HISTORY_DUMP
-            and self.role == "assistant"
-            and data.get("content_blocks") is not None
-        ):
+        if self.role == "assistant":
             return data
         if self.content is not None:
             data["content"] = self.content

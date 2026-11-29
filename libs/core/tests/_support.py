@@ -46,8 +46,12 @@ from wing.store.file import FileMessageLog
 def seed_messages(session: Any, *contents: str) -> None:
     """向会话上下文写入若干消息（不经 LLM）：偶数下标 = user，奇数 = assistant。"""
     for i, content in enumerate(contents):
-        role = "user" if i % 2 == 0 else "assistant"
-        session.context_manager.add_message(Message(role=role, content=content))
+        if i % 2 == 0:
+            session.context_manager.add_message(Message(role="user", content=content))
+        else:
+            session.context_manager.add_message(
+                Message(role="assistant", content_blocks=[TextBlock(text=content)])
+            )
 
 
 def default_compactor() -> Compactor:
@@ -335,6 +339,7 @@ def seed_tool_call(
             tool_call_id="tc",
             tool_result="ok",
             tool_success=success,
+            tool_media=[],
             duration_ms=duration_ms,
             created_at=at,
         )

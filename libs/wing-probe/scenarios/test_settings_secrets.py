@@ -171,7 +171,7 @@ async def test_secrets_are_never_echoed_and_null_keeps_the_value(probe: Probe) -
     assert probe.request(SECRETS_MODEL, 2).context().messages[-1].content == (
         "after the null round-trip"
     )
-    # 任务书点名的子项：改别的字段后再跑一轮，旧凭据照旧可用——可观测形态就是
+    # 改别的字段后再跑一轮，旧凭据照旧可用——可观测形态就是
     # "这一轮实际发出的还是那把 key"（`null` 若被误当成清空/删键，这里就会变成
     # `Bearer None` / 空串 / 保存直接失败）。
     assert _wire_credential(probe, 2) == f"Bearer {NEW_KEY}", probe.request(
@@ -268,7 +268,7 @@ async def test_secret_follows_its_provider_when_the_first_is_deleted(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# B1 回归（rev-r1）：(b) 等长下标回落**不许**把已认领槽位的密钥抄给新项
+# 回归：(b) 等长下标回落**不许**把已认领槽位的密钥抄给新项
 #
 # 旧 (b) 只看「长度相等」，不看哪些槽位已被 (a) 身份配对认领：删 p1 + 同一次保存里
 # 追加新项 p3（api_key 是 null 哨兵、长度仍相等）时，p3 会静默继承 p2 的密钥——
@@ -313,7 +313,7 @@ async def test_appending_a_null_item_is_refused_not_hijacked(probe: Probe) -> No
             "name": P3_NAME,
             "protocol": "openai",
             "base_url": document["providers"][0]["base_url"],  # 复用 p2 的端点
-            "api_key": None,  # 新项的密钥是 null 哨兵——B1 的触发形态
+            "api_key": None,  # 新项的密钥是 null 哨兵——触发形态
             "models": [P3_MODEL],
         }
     )

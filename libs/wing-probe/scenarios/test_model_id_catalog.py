@@ -26,8 +26,8 @@ import pytest
 
 from wing_probe import Probe, Turn
 
-#: 存量形态：字符串声明（id = name）。
-LEGACY_ID = "probe/catalog-legacy"
+#: 纯字符串声明形态（id = name）。
+PLAIN_ID = "probe/catalog-plain"
 #: 对象形态：只给展示元信息（id = name）。
 NAMED_ID = "probe/catalog-named"
 #: 对象形态：显式 id ≠ name（引用词与调用名分列）。
@@ -67,7 +67,7 @@ def _entry(model_id: str, name: str, **overrides: object) -> dict:
     return entry
 
 
-@pytest.mark.probe_env(models=[LEGACY_ID, NAMED_SPEC, ALIAS_SPEC])
+@pytest.mark.probe_env(models=[PLAIN_ID, NAMED_SPEC, ALIAS_SPEC])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_catalog_shape_and_usable_ids(probe: Probe) -> None:
@@ -83,7 +83,7 @@ async def test_catalog_shape_and_usable_ids(probe: Probe) -> None:
             {
                 "provider": "probe",
                 "models": [
-                    _entry(LEGACY_ID, LEGACY_ID),
+                    _entry(PLAIN_ID, PLAIN_ID),
                     _entry(
                         NAMED_ID,
                         NAMED_ID,
@@ -112,7 +112,7 @@ async def test_catalog_shape_and_usable_ids(probe: Probe) -> None:
     assert len(ids) == len(set(ids)), ids
 
     # ④ 每个 id 都是可用的引用词：切换成功，且生效的调用名 = 目录里的 name。
-    session = await probe.session(model=LEGACY_ID)
+    session = await probe.session(model=PLAIN_ID)
     for entry in catalog["providers"][0]["models"]:
         await http.update_session(session.session_id, model_id=entry["id"])
         info = await http.get_session_info(session.session_id)

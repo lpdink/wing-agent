@@ -16,7 +16,7 @@
 7. 声明层**不携带**分组（``section`` / ``section_doc`` 已移出 ``SettingMeta``；
    分组表见 ``config/groups.py`` 与 ``test_config_groups.py``）。
 8. 容器节点的 ``apply`` = 子树**最粗**的一档（声明层只给了叶子，容器约定见 `config/spec.py`）。
-9. 任务书点名的声明（secret / min_items / summary_fields / choices）逐条钉住。
+9. 每个声明维度（secret / min_items / summary_fields / choices）逐条钉住。
 """
 
 from __future__ import annotations
@@ -338,7 +338,7 @@ def test_required_fields_are_declared_without_default() -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 9. 任务书点名的声明（防漂移）
+# 9. 声明维度逐条钉住（防漂移）
 # ─────────────────────────────────────────────────────────────────────────────
 
 

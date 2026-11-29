@@ -217,9 +217,9 @@ class _SerializeMixin:
         忠实回放契约：
         - thinking 有 signature → 原样按序发出，一个字节都不改
           （改了会签名失配 + 击穿 prompt cache）
-        - thinking 无 signature → 原样发空签名（signature:""）。此类数据
-          产生于不下发签名的推理 provider 或存量旧会话——回放官方 Anthropic
-          被拒是预期行为（官方必下发签名），MUST NOT 降级 text 破坏内容语义
+        - thinking 无 signature → 原样发空签名（signature:""）。此类块产生于
+          不下发签名的推理 provider——回放官方 Anthropic 被拒是预期行为（官方
+          必下发签名），MUST NOT 降级 text 破坏内容语义
         - thinking 文本为空且无 signature → 整块丢弃
         - redacted → redacted_thinking + data（不透明黑盒原样回放）
         """

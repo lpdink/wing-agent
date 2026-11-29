@@ -366,6 +366,7 @@ async def test_closed_session_ignores_late_events(runtime):
             tool_call_id="c1",
             tool_result="late",
             tool_success=True,
+            tool_media=[],
             duration_ms=5,
         )
     )

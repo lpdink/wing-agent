@@ -83,28 +83,6 @@ async def test_multi_select_flag_serialized_camel_case():
 
 
 @pytest.mark.asyncio
-async def test_legacy_choices_coerced_to_options():
-    ctx = FakeCtx()
-    await ask_user(
-        [
-            {
-                "id": "q1",
-                "question": "continue?",
-                "choices": ["y", "n"],
-            }
-        ],
-        ctx,
-    )
-    assert ctx.event is not None
-    (q,) = ctx.event.questions
-    assert q["header"] == "q1"  # missing header falls back to id
-    assert q["options"] == [
-        {"label": "y", "description": ""},
-        {"label": "n", "description": ""},
-    ]
-
-
-@pytest.mark.asyncio
 async def test_cancel_sentinel_translated():
     ctx = FakeCtx(feedback=ASK_CANCEL_TOKEN)
     result = await ask_user(

@@ -369,7 +369,7 @@ def test_render_config_defaults_models_to_template_model() -> None:
 def test_render_config_model_declarations() -> None:
     """models 原样写进 providers[0].models（元素 str 或 dict）+ 追加模板 model。"""
     declarations: list[Any] = [
-        "legacy-model",
+        "plain-model",
         {
             "name": "probe/vision",
             "display_name": "Vision",
@@ -497,13 +497,13 @@ def test_env_render_config_passes_models_and_images(tmp_path: Path) -> None:
     """ProbeEnv 的 models / images 参数进入生成的配置文本（probe_env 标记透传的落点）。"""
     env = ProbeEnv(
         tmp_path,
-        models=["legacy", {"name": "probe/vision", "capabilities": {"vision": True}}],
+        models=["plain", {"name": "probe/vision", "capabilities": {"vision": True}}],
         images={"max_images": 4},
     )
     config = yaml.safe_load(env._render_config(45124))
     assert config["gateway"]["port"] == 45124
     assert config["providers"][0]["models"] == [
-        "legacy",
+        "plain",
         {"name": "probe/vision", "capabilities": {"vision": True}},
         DEFAULT_PROBE_MODEL,  # 模板 model 不在声明里 → 追加（否则网关起不来）
     ]

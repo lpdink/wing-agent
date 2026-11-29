@@ -58,7 +58,8 @@ jobs:
       - name: Static checks (ruff / ty / vulture)
         run: make check-python
 
-      # core + SDK 两套单测（总量覆盖率只作参考，见 docs/dev/coverage.md）。
+      # core + SDK + hooks（hooks 独立进程，见 Makefile）；总量覆盖率只作参考，
+      # 见 docs/dev/coverage.md。
       # 必须走带覆盖率的 target：本地的 `make test-python` 为提速不带 `--cov`，
       # 下游的 patch 门禁与评论要用 .coverage。
       - name: Unit tests

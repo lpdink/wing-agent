@@ -27,6 +27,8 @@ from .query_response import (
 )
 from .react import (
     AskEvent,
+    AskOption,
+    AskQuestion,
     AssistantTurnEvent,
     DiffContentEvent,
     DoneEvent,
@@ -148,6 +150,8 @@ __all__ = [
     "ToolCallResultEvent",
     "LLMCallMetricsEvent",
     "AskEvent",
+    "AskOption",
+    "AskQuestion",
     "DoneEvent",
     "TurnStartedEvent",
     "PendingUserMessage",

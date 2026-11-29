@@ -1,4 +1,4 @@
-"""用户贴图（user 消息携带媒体引用）probe 场景（02 message_chain）。
+"""用户贴图（user 消息携带媒体引用）probe 场景。
 
 被守的语义（服务端侧）：
 
@@ -11,10 +11,10 @@
 - **多消息合并**：同一轮 drain 出的多条带图消息合并成**一条** user 消息，media
   顺序 = 消息序 × 消息内序；
 - **steer**：工具执行期间到达的文本和图片按入队顺序合并，作为独立 user 消息参加本轮的后续请求；
-- **no_vision 附路径（D6）**：text 模型收到贴图 → 无 image part，占位文本携带对象
+- **no_vision 附路径**：text 模型收到贴图 → 无 image part，占位文本携带对象
   保存路径（`<sessions-root>/<sid>/media/<id>`）；对象仍在（永不删除）；
 - **memory 后端**：`media_path` 恒 None → 降级为"仍在会话中"文案（不报路径）；
-- **budget 驱逐（D5）**：user 图与 tool 图混合超字节预算 → 按最旧驱逐，user 位用
+- **budget 驱逐**：user 图与 tool 图混合超字节预算 → 按最旧驱逐，user 位用
   user 变体占位（"仍在会话中"），原文本 part 逐字节不动；
 - **幽灵引用拒绝**：不存在的 ref 被拒（HTTP 400 / WS error 帧），不进历史、没有
   送达 ack；id 格式非法 / mime 不在支持列表同样 400；WS 错误帧携带客户端
@@ -154,7 +154,7 @@ def media_ref(
 def seed_media(
     probe: Probe, session_id: str, data: bytes, *, name: str
 ) -> dict[str, Any]:
-    """把媒体对象预置进会话媒体目录（02 尚无上传端点；布局是 01 的冻结契约）。"""
+    """把媒体对象预置进会话媒体目录（不经过上传端点，直接写存储布局）。"""
     ref = media_ref(name, data)
     target = media_object_path(probe, session_id, ref["id"])
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -296,7 +296,7 @@ async def test_pure_image_message_is_accepted(probe: Probe) -> None:
     records = [m for m in view.messages() if m["role"] == "user"]
     assert records[0]["content"] == "" and records[0]["media"] == [ref], records[0]
 
-    # 只有一张图的首条消息不让会话在列表里消失：标题回退为短标记（N3）。
+    # 只有一张图的首条消息不让会话在列表里消失：标题回退为短标记。
     listing = await probe.driver_required.http.request("GET", "/api/session/list")
     entry = next(
         (
@@ -414,7 +414,7 @@ async def test_steer_merges_text_before_and_after_media(probe: Probe) -> None:
     ], view.describe()
 
 
-# ── 场景 5：no_vision 占位附保存路径（D6 红线） ────────────────────
+# ── 场景 5：no_vision 占位附保存路径（红线） ───────────────────────
 
 
 @pytest.mark.probe_env(models=[VISION_SPEC, TEXT_SPEC])
@@ -494,7 +494,7 @@ async def test_memory_backend_no_vision_placeholder_has_no_path(probe: Probe) ->
     assert NO_VISION_TOOL_PLACEHOLDER in wire
 
 
-# ── 场景 7：字节预算驱逐包含 user 图（D5 红线） ────────────────────
+# ── 场景 7：字节预算驱逐包含 user 图（红线） ───────────────────────
 
 
 @pytest.mark.probe_env(models=[VISION_SPEC], images=BUDGET_IMAGES)

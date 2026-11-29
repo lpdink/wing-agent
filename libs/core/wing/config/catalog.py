@@ -275,7 +275,7 @@ def _stamp_groups(node: SettingNode, root: type[BaseModel]) -> None:
     """root 的直接子节点盖上 ``section`` / ``section_doc``（分组表 → 目录节点）。
 
     - ``section`` = 组的 ``title``（emitter 的分隔行、``wing config list`` 的分组头、
-      旧客户端的分组渲染都读它，形状不变）；
+      面板的左栏分组都读它）；
     - ``section_doc`` 只盖在**声明序首个**成员上（写多处 = 重复）；
     - ``root`` 不是 :class:`Config`（单测的手工小模型）时没有分组表，一切留 ``None``；
       是 ``Config`` 而有顶层键没被任何组认领 → ``ValueError``（界面里它会无处可去）。

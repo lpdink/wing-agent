@@ -476,7 +476,7 @@ def test_single_line_mapping_unknown_key_stays_valid_yaml(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# B1 回归（Rework r1）：容器载荷不许被当成标量内联
+# 回归：容器载荷不许被当成标量内联
 #
 # `safe_dump` 给出单行的**非空容器**（`a: 1` / `- 1`）是块结构的首行，不是标量；
 # 拼在 `key: ` 后面会产出 `key: a: 1` 这种解析不了的文件（数据损坏级）。
@@ -484,7 +484,7 @@ def test_single_line_mapping_unknown_key_stays_valid_yaml(
 
 
 def test_single_key_map_payload_is_emitted_as_a_block(catalog: SettingNode) -> None:
-    """B1 的原始复现（生产路径①）：``extra_body`` 写单键平铺 map。"""
+    """原始复现（生产路径①）：``extra_body`` 写单键平铺 map。"""
     doc = {
         "providers": [
             {
@@ -506,7 +506,7 @@ def test_single_key_map_payload_is_emitted_as_a_block(catalog: SettingNode) -> N
 def test_single_element_list_payload_is_emitted_as_a_block(
     catalog: SettingNode,
 ) -> None:
-    """B1 的另一半（生产路径②）：未知键的值是**单元素 list**。"""
+    """另一半（生产路径②）：未知键的值是**单元素 list**。"""
     doc = {"providers": [], "agents": []}
     text = emit_config_yaml(doc, catalog, extra=[ExtraKey("", "future_knob", [1])])
     assert "future_knob:\n  - 1\n" in text
@@ -705,7 +705,7 @@ def test_list_item_nested_sequence_payload_keeps_depth() -> None:
     """没有元素形态声明的 list（防御路径）：嵌套序列项不多包一层。
 
     这条路径用紧凑形态（`- - 1`）就够——它正是 ``safe_dump([[1]])`` 自己的写法
-    （变异验证：改成"dash 独占一行 + 整体缩进"解析结果不变，所以这里不是 B1 的同族缺陷）。
+    （变异验证：改成"dash 独占一行 + 整体缩进"解析结果不变，所以不是同一族缺陷）。
     """
     bare = SettingNode(
         key="bare", path="bare", title="bare", doc="", kind=SettingKind.LIST

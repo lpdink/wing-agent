@@ -60,7 +60,7 @@ class TestAgentParamDetection:
         [
             (None, False),
             ("ToolContext", True),  # 字符串注解（from __future__ import annotations）
-            ("WingAgent", True),
+            ("WingAgent", False),  # 旧注入面已删除：只认 ToolContext
             ("SomeOtherType", False),
             (ForwardRef("ToolContext"), True),
             (ForwardRef("Read"), False),

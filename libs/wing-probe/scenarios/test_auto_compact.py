@@ -316,7 +316,8 @@ async def hold_delta(content):
             "turn_result", where={"result": "reply to queued input"}
         )
         assert result.data["subtype"] == "success"
-        # Legacy subscribers ignore the refresh type and receive no mid-turn replacement.
+        # refresh 只发给新订阅者：轮中换链不向既有连接重发完整 sync_session 快照，
+        # 因此老连接全程只有订阅时那一条。
         assert len(old_view.watch.events("sync_session")) == 1
     finally:
         await old_driver.close()

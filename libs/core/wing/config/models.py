@@ -1058,9 +1058,9 @@ class Config(BaseModel):
     def identify(self, provider_name: str, name: str) -> str | None:
         """反查 ``(provider, name) → effective id``；未命中返回 None。
 
-        **仅用于旧数据迁移与模板切换补 id**——绝不出现在请求解析路径（请求携带的
-        是 id，解析走 :meth:`find_model`）。同 provider 内调用名唯一（ProviderConfig
-        校验）保证至多一个命中。
+        **仅用于记录 / 模板补 id**（会话记录只有调用名、模板只声明调用名时）——
+        绝不出现在请求解析路径（请求携带的是 id，解析走 :meth:`find_model`）。
+        同 provider 内调用名唯一（ProviderConfig 校验）保证至多一个命中。
         """
         for ref in self._iter_model_refs():
             if ref.provider_name == provider_name and ref.name == name:

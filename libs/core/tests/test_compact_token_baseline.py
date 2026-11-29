@@ -27,7 +27,7 @@ import pytest
 from _support import make_cm
 from wing.context import Compactor, ContextManager
 from wing.event import DiffContentEvent
-from wing.schema import ChainNode, LLMResponse, LLMUsage, Message
+from wing.schema import ChainNode, LLMResponse, LLMUsage, Message, TextBlock
 
 #: 双阈值（apply = 窗口，early = 窗口 − 保留区 = 600）。
 CONTEXT_WINDOW = 1000
@@ -99,7 +99,7 @@ def _turn_reply(text: str, prompt_tokens: int = PRE_COMPACT_TOKENS) -> Message:
     """一轮主调用的 assistant 落链（真实 usage = 服务端回带的 prompt_tokens）。"""
     return Message(
         role="assistant",
-        content=text,
+        content_blocks=[TextBlock(text=text)],
         usage=LLMUsage(prompt_tokens=prompt_tokens, completion_tokens=20),
     )
 
@@ -182,7 +182,7 @@ async def test_no_spurious_compact_when_post_apply_turn_has_no_usage(tmp_dir):
     assert sum(1 for c in contents if c and c.startswith("[Compact]")) == 1, contents
 
 
-# ── 边界的降级 / 持久化语义（design D1–D4）──────────────
+# ── 边界的降级 / 持久化语义 ────────────────────────────
 
 
 def _compact_node(
@@ -194,7 +194,7 @@ def _compact_node(
     """造一个压缩节点（`parent_uuid=None` + `unzip_last_uuid`，活跃链的根）。"""
     node = Message(
         role="assistant",
-        content=content,
+        content_blocks=[TextBlock(text=content)],
         parent_uuid=None,
         unzip_last_uuid=unzip_uuid,
         usage_boundary_uuid=boundary,
@@ -298,19 +298,19 @@ async def test_second_compaction_rebases_boundary(tmp_dir):
 
 
 @pytest.mark.asyncio
-async def test_legacy_compact_node_keeps_historical_baseline(tmp_dir):
-    """存量记录（本次修复前落盘、压缩节点没有边界指针）按历史口径降级（D4）。"""
+async def test_compact_node_without_boundary_trusts_whole_chain(tmp_dir):
+    """压缩节点没有边界指针（手写记录）：按「链上没有边界」的口径全链采信。"""
     cm = _make_cm(tmp_dir)
     compressed = Message(role="user", content="alpha")
     cm.add_message(compressed)
-    legacy = _compact_node(compressed.uuid)
-    cm._messages.append_detached(legacy)
-    cm._messages.set_tip(legacy.uuid)  # ty: ignore[invalid-argument-type]
+    compact_node = _compact_node(compressed.uuid)
+    cm._messages.append_detached(compact_node)
+    cm._messages.set_tip(compact_node.uuid)  # ty: ignore[invalid-argument-type]
     cm.add_message(Message(role="user", content="beta"))
     cm.add_message(_turn_reply("beta reply"))
 
-    assert legacy.usage_boundary_uuid is None
-    # 旧口径：压缩节点之后的 usage 仍被采信（存量记录证明不了，只能按旧行为）。
+    assert compact_node.usage_boundary_uuid is None
+    # 链上没有边界 → 全链可采信（压缩节点之后的 usage 照常是当前窗口口径）。
     assert cm._last_prompt_tokens() == PRE_COMPACT_TOKENS
 
     # 自愈路径：下一次压缩产出的节点带边界，口径从此按新规则判定。
@@ -327,7 +327,16 @@ def test_usage_boundary_resolves_last_duplicate_event_in_message_coordinates(tmp
     fresh = _turn_reply("fresh", prompt_tokens=42)
     zero = _turn_reply("zero", prompt_tokens=0)
     cm.add_messages([marker, boundary, stale])
-    cm.append_event(DiffContentEvent(uuid="same", path="f", new_text="x"))
+    cm.append_event(
+        DiffContentEvent(
+            old_start_line=1,
+            new_start_line=1,
+            tool_call_id="tc",
+            uuid="same",
+            path="f",
+            new_text="x",
+        )
+    )
 
     assert cm._usage_window() == (3, None)
     cm.add_messages([fresh, zero])
@@ -378,7 +387,9 @@ async def test_relinked_declaration_is_remapped(tmp_dir):
     cm = _make_cm(tmp_dir)
     cm.add_message(Message(role="user", content="alpha"))
     # 早期消息够长：这一轮压缩的切点（估算 ≥ compact_window）落在它之后。
-    cm.add_message(Message(role="assistant", content="x" * 4000))
+    cm.add_message(
+        Message(role="assistant", content_blocks=[TextBlock(text="x" * 4000)])
+    )
     cm.add_message(Message(role="user", content="beta"))
     cm.add_message(_turn_reply("beta reply", prompt_tokens=0))
 

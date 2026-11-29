@@ -46,7 +46,7 @@ def _config(provider: ProviderConfig) -> Config:
 class TestProviderModelDeclarations:
     """``ProviderConfig.models`` 两种形态的解析与访问口。"""
 
-    def test_legacy_string_models_unchanged(self):
+    def test_plain_string_models_unchanged(self):
         cfg = _provider(models=["a", "b"])
         assert cfg.model_names() == ["a", "b"]
         assert cfg.find_model("a") == ModelSpec(name="a")
@@ -114,8 +114,8 @@ class TestProviderModelDeclarations:
         assert not hasattr(agent, "keep_recent_tokens")
 
     def test_mixed_forms_preserve_declaration_order(self):
-        cfg = _provider(models=["legacy", {"name": "new", "display_name": "New"}])
-        assert cfg.model_names() == ["legacy", "new"]
+        cfg = _provider(models=["plain", {"name": "new", "display_name": "New"}])
+        assert cfg.model_names() == ["plain", "new"]
 
     def test_find_model_unknown_returns_none(self):
         cfg = _provider(models=["a"])
@@ -174,8 +174,8 @@ class TestResolveModelCapabilities:
 
     def test_undeclared_model_is_text_only(self):
         """不在列表内 / 字符串形态 / 空列表——一律全 false（安全默认）。"""
-        cfg = _provider(models=["legacy"])
-        assert resolve_model_capabilities(cfg, "legacy").vision is False
+        cfg = _provider(models=["plain"])
+        assert resolve_model_capabilities(cfg, "plain").vision is False
         assert resolve_model_capabilities(cfg, "other").vision is False
         assert resolve_model_capabilities(_provider(), "any").vision is False
 
@@ -193,8 +193,8 @@ class TestResolveModelDisplayName:
         assert resolve_model_display_name(cfg, "dfmodel") == "DeepSeek-Flash"
 
     def test_string_form_has_no_display_name(self):
-        cfg = _provider(models=["legacy"])
-        assert resolve_model_display_name(cfg, "legacy") is None
+        cfg = _provider(models=["plain"])
+        assert resolve_model_display_name(cfg, "plain") is None
 
     def test_undeclared_or_missing_display_name_falls_back_to_none(self):
         cfg = _provider(

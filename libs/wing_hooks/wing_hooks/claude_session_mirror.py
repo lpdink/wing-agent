@@ -305,7 +305,7 @@ def _cursor_of(row: dict[str, Any], known_uuids: set[str]) -> str | None:
     ``leafUuid`` 是"声明的叶子"而不是"文件里存在的行"（部分写事故会留下指向
     不存在 uuid 的孤儿 ``last-prompt``）；只有它真的出现在本次扫描到的
     ``uuid`` 集合里才接受，否则跳过、继续往前找自带 ``uuid`` 的行——宁可
-    产生一次 fork，也绝不让种子把悬空带进重启后的第一行（见 design R2/S-b）。
+    产生一次 fork，也绝不让种子把悬空带进重启后的第一行。
     """
     uuid = row.get("uuid")
     if isinstance(uuid, str) and uuid:
@@ -352,7 +352,7 @@ def _seed_last_uuid(path: Path) -> str | None:
 
     行切分只用 ``\\n``（与消费端 ``readline`` 对齐）：JSON 里 U+2028 / U+0085
     这类字符不是 JSONL 的行界，``str.splitlines()`` 会把它们切碎、让种子
-    错误地回退到更旧的行（见 design R2/N1'）。
+    错误地回退到更旧的行。
     """
     size = _size_of(path)
     if size <= 0:
@@ -596,7 +596,7 @@ class ClaudeSessionMirror:
             ctx = _SessionCtx(session_id=session_id)
             self._sessions[session_id] = ctx
         if ctx.cwd is not None:
-            return  # 已冻结：不迁移历史文件（见 design D3）
+            return  # 已冻结：会话的 cwd 只取首次出现的值，不追历史迁移
         ctx.cwd = workspace
         if ctx.pending:
             rows, ctx.pending = ctx.pending, []

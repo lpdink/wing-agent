@@ -20,6 +20,7 @@ from wing.schema import (
     ChainNode,
     LLMUsage,
     Message,
+    TextBlock,
     Tool,
 )
 from wing.schema.cache import (
@@ -621,7 +622,7 @@ class ContextManager:
 
         compact_node = Message(
             role="assistant",
-            content=pc.compact_content,
+            content_blocks=[TextBlock(text=pc.compact_content)],
             parent_uuid=None,
             unzip_last_uuid=pc.end_uuid,
         )
@@ -738,7 +739,7 @@ class ContextManager:
         last_compressed_uuid = msgs[-1].uuid if msgs else None
         compact_node = Message(
             role="assistant",
-            content=compacted.content,
+            content_blocks=[TextBlock(text=compacted.content or "")],
             parent_uuid=None,
             unzip_last_uuid=last_compressed_uuid,
         )
@@ -999,12 +1000,17 @@ class ContextManager:
             # 上下文事实行——provider 审计字段（usage / stop_reason）不复制，
             # 与 `HistoryView.message_semantics` 的比较口径同源（红线场景
             # `scenarios/test_rewind.py` 逐键钉住）。
+            # assistant 的三份扁平字段是 content_blocks 的派生物（不是存储值
+            # ——照抄会给它喂重复入参，schema 直接拒绝）。
+            stored_flat = parent_msg.role != "assistant"
             rewind_msg = Message(
                 role=parent_msg.role,
-                content=parent_msg.content,
-                reasoning_content=parent_msg.reasoning_content,
+                content=parent_msg.content if stored_flat else None,
+                reasoning_content=(
+                    parent_msg.reasoning_content if stored_flat else None
+                ),
                 content_blocks=parent_msg.content_blocks,
-                tool_calls=parent_msg.tool_calls,
+                tool_calls=parent_msg.tool_calls if stored_flat else None,
                 tool_call_id=parent_msg.tool_call_id,
                 media=parent_msg.media,
                 parent_uuid=parent_msg.parent_uuid,

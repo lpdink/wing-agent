@@ -74,9 +74,9 @@ class SessionMetadata(BaseModel):
     （∈ 配置声明的 id 空间），resume 以它为唯一入口——命中即用当前映射（name / provider 跟随配置演
     化），未命中才回落到快照；``model_name`` / ``provider_name`` 是写入时刻的**运行期事实快照**
     （发给上游的调用名 + 承载它的 provider），id 被删 / 改时的兜底恢复线索；三者由
-    ``Session._persist_model`` 一次写全（整个 metadata 幂等落盘）。``model_id`` 缺失但快照齐全 = 旧记
-    录：恢复时经 ``Config.identify`` 反查补 id，内存态与记录不一致才落盘对齐（一次性迁移，不产生写
-    噪声）。
+    ``Session._persist_model`` 一次写全（整个 metadata 幂等落盘）。``model_id`` 解析不出（配置里删掉 /
+    改名了该 id）但快照齐全时，恢复经 ``Config.identify`` 反查补 id，内存态与记录不一致才落盘对齐
+    （不产生写噪声）。
 
     写入时机是**显式模型动作**——模型切换、模板切换、创建 override、fork 快照；resume 时记录优先于
     模板默认模型，是模型选择跨进程重启的唯一恢复来源。model_name 与 AgentInfo.model_name 同义（当前
@@ -105,7 +105,8 @@ class SessionMetadata(BaseModel):
       护：tag 被添加时记录一次加入时间，移除时删除记录。值是对象（当前只有 ``added_at``），**面向增
       量**：后续要加审计字段（来源 / actor / 变更历史）时往 ``TagMeta`` 里加即可。空字典与 None 等价。
     - usage：会话用量 / 运行时长的累计账本（计数 + token + 时长），由 ``session.usage.UsageTracker``
-      在回合收尾、会话释放与进程退出前落盘；旧会话没有这个记录，读出即零。语义见 ``SessionUsage``。
+      在回合收尾、会话释放与进程退出前落盘；还没有产生过用量的会话没有这个记录，读出即零。语义见
+      ``SessionUsage``。
     - parent_session_id：创建者会话 id（血缘——谁创建了我，产品语义见 docs/dev/session-lineage.md）。
       **弱引用**：创建时只做格式卫生（同 session id 规则），不校验父是否存在；创建时刻写进内存
       metadata、随**物化**（第一条用户消息）落盘，此后没有修改路径（树是创建时刻的事实）。与 ``forked_from``（内容血统：fork 的源会话）正交——它记录的是

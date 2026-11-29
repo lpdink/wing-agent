@@ -94,12 +94,13 @@ def test_allow_arguments_error_requires_reason_and_is_scoped(tmp_path: Path) -> 
                 "uuid": "a1",
                 "parent_uuid": "u1",
                 "role": "assistant",
-                "tool_calls": [
+                "content_blocks": [
                     {
+                        "type": "tool_use",
                         "id": "call_1",
                         "name": "Bash",
-                        "arguments": {},
-                        "arguments_error": "boom",
+                        "input": {},
+                        "input_error": "boom",
                     }
                 ],
             },
@@ -293,7 +294,12 @@ def test_run_invariants_aggregates_named_checks(tmp_path: Path) -> None:
         healthy / SESSION_ID,
         [
             {"uuid": "u1", "role": "user", "content": "hi"},
-            {"uuid": "u2", "parent_uuid": "u1", "role": "assistant", "content": "ok"},
+            {
+                "uuid": "u2",
+                "parent_uuid": "u1",
+                "role": "assistant",
+                "content_blocks": [{"type": "text", "text": "ok"}],
+            },
         ],
     )
     assert run_invariants([HistoryView(healthy / SESSION_ID)]) == []
@@ -316,7 +322,7 @@ def test_run_invariants_aggregates_named_checks(tmp_path: Path) -> None:
                 "uuid": "u3",
                 "parent_uuid": "missing",
                 "role": "assistant",
-                "content": "ok",
+                "content_blocks": [{"type": "text", "text": "ok"}],
             },
             # 孤儿 tool 消息
             {

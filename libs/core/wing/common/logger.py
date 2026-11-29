@@ -37,8 +37,8 @@ from typing import IO, Any, Protocol
 _LOGGER_NAME = "wing"
 RETENTION_DAYS = 7
 
-# Current `wing_YYYY-MM-DD.log` and legacy per-process `wing_YYYY-MM-DD-HH-MM-SS.log`.
-_LOG_NAME_RE = re.compile(r"^wing_(\d{4}-\d{2}-\d{2})(?:-\d{2}-\d{2}-\d{2})?\.log$")
+#: 每日日志文件名（本地日期）。除它之外没有别的日志命名。
+_LOG_NAME_RE = re.compile(r"^wing_(\d{4}-\d{2}-\d{2})\.log$")
 
 _COLORS = {
     "DEBUG": "\033[90m",
@@ -184,9 +184,8 @@ def _update_new_symlink(log_dir: Path, target: Path) -> None:
 
 
 def _parse_log_date(name: str) -> date | None:
-    """Extract the day encoded in a log file name, if any.
+    """Extract the day encoded in a daily log file name, if any.
 
-    Accepts the current daily naming and the legacy per-process naming.
     Malformed dates (e.g. ``wing_2026-13-45.log`` — regex-shaped but not a
     real calendar day) yield ``None`` so pruning never raises on foreign
     files, mirroring the Rust side's ``parse_log_date``.

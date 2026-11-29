@@ -15,7 +15,7 @@ import pytest
 
 from _support import make_tool
 from wing.agent import WingAgent
-from wing.schema import Message, Tool
+from wing.schema import Message, TextBlock, Tool
 from wing.tool_registry import tool_registry
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
@@ -99,7 +99,9 @@ class TestHotSwitch:
         agent.set_tools(["Alpha"])
         cm.add_message(Message(role="user", content="hello"))
         if has_reply:
-            cm.add_message(Message(role="assistant", content="hi there"))
+            cm.add_message(
+                Message(role="assistant", content_blocks=[TextBlock(text="hi there")])
+            )
 
         agent.set_tools(["Beta"])
 

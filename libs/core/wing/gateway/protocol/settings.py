@@ -274,8 +274,7 @@ class SettingsSetResponse(BaseModel):
         default_factory=list,
         description="非致命告知：如「原配置文件无法解析，其中的密钥无法保留，请重新填写」，"
         "或「密钥已被丢弃 / 按位置保留」。"
-        "与 problems 的区别：problems 让保存失败，warnings 只是提醒；"
-        "旧前端忽略该字段即可",
+        "与 problems 的区别：problems 让保存失败，warnings 只是提醒。",
     )
 
 

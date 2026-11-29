@@ -1,6 +1,6 @@
 """model-id 目录（id 空间）测试——``ModelSpec.id`` / 全局唯一 / 解析入口 / 错误文案。
 
-锁定行为（任务书 01 步骤 Verification 的 ①–⑩、⑫）：
+锁定行为：
 
 - effective id = ``spec.id or spec.name``：存量字符串 / ``{name, display_name}`` 形态
   零改动可用；
@@ -59,8 +59,8 @@ def _config(*providers: ProviderConfig, agent_model: str = "m") -> Config:
 class TestModelIdDeclaration:
     """``ModelSpec.id`` 的形态与取值域。"""
 
-    def test_legacy_forms_keep_id_equal_to_name(self):
-        """存量两形态（字符串 / {name, display_name}）零改动：effective id = name。"""
+    def test_plain_forms_keep_id_equal_to_name(self):
+        """两种纯声明形态（字符串 / {name, display_name}）：effective id = name。"""
         provider = _provider(
             models=["dfmodel", {"name": "sd-x", "display_name": "SD X"}]
         )
@@ -193,7 +193,7 @@ class TestCatalogValidation:
             )
 
     def test_duplicate_id_within_one_provider_names_it_once(self):
-        """同一 provider 内两条声明撞 id：错误信息只说一次 provider（N4）。
+        """同一 provider 内两条声明撞 id：错误信息只说一次 provider。
 
         跨 provider 的模板（"... provider 'a' and provider 'b'"）落到单 provider
         场景会读成 bug（'a' and 'a'）；这里换成 "declared twice by provider 'a'"，修复示例不变。
@@ -381,8 +381,8 @@ class TestResolveEntryPoints:
 # ============================================================
 
 
-class TestLegacyConfigStillLoads:
-    """存量配置（声明里没有 id）经真实加载路径零改动可加载。"""
+class TestPlainStringModelDeclaration:
+    """纯字符串模型声明（没有 id，id 缺省 = 调用名）经真实加载路径可加载。"""
 
     @pytest.fixture(autouse=True)
     def _reset(self):
@@ -390,8 +390,8 @@ class TestLegacyConfigStillLoads:
         yield
         reset_config()
 
-    def test_legacy_config_file_loads(self):
-        legacy = {
+    def test_plain_string_config_file_loads(self):
+        plain = {
             "providers": [
                 {
                     "name": "default",
@@ -404,13 +404,11 @@ class TestLegacyConfigStillLoads:
                 {
                     "name": "default",
                     "model": "dfmodel",
-                    # 已删除字段：用户继续写，静默忽略
-                    "provider": "default",
                 }
             ],
         }
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            yaml.dump(legacy, f)
+            yaml.dump(plain, f)
             temp_path = f.name
         try:
             with mock.patch(
@@ -424,8 +422,8 @@ class TestLegacyConfigStillLoads:
         assert declared is not None and declared.name == "sd-x"
         assert config.agents[0].model == "dfmodel"
 
-    def test_cross_provider_legacy_collision_fails_at_load(self):
-        """存量配置里的隐性冲突（两个 provider 都只写裸名）现在会加载失败。"""
+    def test_cross_provider_duplicate_id_fails_at_load(self):
+        """两个 provider 都只写裸名时的隐性冲突（同名 id）在加载期失败。"""
         collision = {
             "providers": [
                 {"name": "a", "base_url": "http://a", "api_key": "k", "models": ["m"]},

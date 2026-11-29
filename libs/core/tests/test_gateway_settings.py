@@ -4,7 +4,7 @@
 真的重建 provider / 重挂日志 handler」，mock 掉 runtime 就只剩 route 的胶水。
 WING_HOME 指到 tmp（config.yaml 写在那里），sessions 走 conftest 的临时目录。
 
-覆盖任务书点名的三条硬验证（另在最终消息里给了真机 curl 输出）：
+覆盖三条硬验证：
 密文不回显 / 409 指纹 / 全有或全无。
 """
 
@@ -475,7 +475,7 @@ class TestSettingsSet:
         assert config.providers[0].extra_body == {"top_p": 0.9}
 
     def test_set_keeps_unknown_keys(self, gateway):
-        """未知键由服务端回填（D17：新版本写的键，旧版本编辑时不能吃掉）。"""
+        """未知键由服务端回填（写它的版本之外也要保住，编辑时不能吃掉）。"""
         client, config_path, _ = gateway
         config_path.write_text(
             VALID_YAML + "\nfuture_section:\n  future_key: keep-me\n", encoding="utf-8"
@@ -591,7 +591,7 @@ class TestSettingsSecretPairing:
         """整表替换（长度相等）：consumed 守卫关不掉，回执必须**出声**。
 
         两条警告各点名一个路径，并把两种读法（重命名 / 替换成新的）都写出来——
-        这既是 N1 残余的处置，也是「保留 (b) 而不是撤掉它」的代价说明。
+        这也是「保留 (b) 而不是撤掉它」的代价说明。
         """
         client, config_path, _ = two_provider_gateway
         values, fingerprint = _get_doc(client)
