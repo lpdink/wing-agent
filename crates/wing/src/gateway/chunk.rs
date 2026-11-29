@@ -488,6 +488,42 @@ mod tests {
     }
 
     #[test]
+    fn malformed_list_delta_requests_resync_and_preserves_wire_order() {
+        let changed =
+            r#"{"type":"session_list_changed","generation":7,"seq":1,"upsert":[],"remove":[]}"#;
+        let malformed =
+            r#"{"type":"session_list_changed","generation":7,"seq":2,"upsert":null,"remove":[]}"#;
+        let mut r = Reassembler::default();
+        let list_event = delivered(r.on_text(changed)).remove(0);
+        assert_eq!(list_event.event_type(), "session_list_changed");
+        assert!(list_event.meta().is_none());
+        assert!(matches!(
+            delivered(r.on_text(malformed)).as_slice(),
+            [WingEvent::SessionListReset {
+                generation: Some(7)
+            }]
+        ));
+        assert!(delivered(r.on_text(r#"{"type":"text","content":false}"#)).is_empty());
+
+        let (first, last) = split_payload(&sync_payload(32), "list");
+        assert!(is_pending(&r.on_text(&first)));
+        assert!(is_pending(&r.on_text(malformed)));
+        assert!(is_pending(&r.on_text(&text_payload("tail"))));
+        let events = delivered(r.on_text(&last));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                WingEvent::SyncSession(_),
+                WingEvent::SessionListReset {
+                    generation: Some(7)
+                },
+                WingEvent::Text { .. }
+            ]
+        ));
+        assert_eq!(events[1].event_type(), "session_list_reset");
+    }
+
+    #[test]
     fn gateway_wire_fixture_reassembles_before_the_live_event() {
         // The Python frame test owns and regenerates these gateway wire bytes.
         let mut lines = include_str!("../../tests/fixtures/sync_session_chunked.jsonl").lines();

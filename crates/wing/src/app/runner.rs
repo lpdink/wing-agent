@@ -352,20 +352,12 @@ pub async fn execute_intent(
                 }
             }
         }
-        AppIntent::FetchSessionList => {
-            if !app.apply_watched_session_picker() {
-                dispatch_session_list(app, transport.as_ref().map(|t| &t.http), fetch_tx, true);
-            }
-        }
-        AppIntent::RefreshSessionSidebar => {
-            if let Some(t) = transport.as_ref() {
-                if let Some(token) = t.ws.session_list_token() {
-                    dispatch_session_list_watch(app, &t.http, &t.client_id, token, fetch_tx);
-                } else {
-                    dispatch_session_list(app, Some(&t.http), fetch_tx, false);
-                }
-            }
-        }
+        AppIntent::FetchSessionList | AppIntent::RefreshSessionSidebar => dispatch_listing(
+            app,
+            transport.as_ref(),
+            fetch_tx,
+            matches!(intent, AppIntent::FetchSessionList),
+        ),
         AppIntent::SaveSidebarWidth { width } => {
             app.finish_sidebar_width_save(save_sidebar_width(width));
         }
@@ -700,6 +692,26 @@ fn save_sidebar_width(width: u16) -> Result<(), crate::config::store::StoreError
     crate::config::store::update_interface_int(key, width, |doc| {
         set_path(doc, &steps, serde_json::Value::from(width), Policy::Strict)
     })
+}
+
+fn dispatch_listing(
+    app: &mut App,
+    transport: Option<&Transport>,
+    fetch_tx: &mpsc::Sender<FetchResult>,
+    from_popup: bool,
+) {
+    let Some(t) = transport else {
+        return;
+    };
+    if from_popup {
+        if !app.apply_watched_session_picker() {
+            dispatch_session_list(app, Some(&t.http), fetch_tx, true);
+        }
+    } else if let Some(token) = t.ws.session_list_token() {
+        dispatch_session_list_watch(app, &t.http, &t.client_id, token, fetch_tx);
+    } else {
+        dispatch_session_list(app, Some(&t.http), fetch_tx, false);
+    }
 }
 
 fn dispatch_session_list_watch(
@@ -1234,6 +1246,36 @@ mod tests {
     use crate::config::AppConfig;
     use crate::shared::session_list::SessionCandidate;
 
+    async fn list_transport(
+        http: wing_api_client::GatewayClient,
+        hello: &str,
+    ) -> (
+        Transport,
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::{
+            WebSocketStream,
+            tungstenite::{Message, protocol::Role},
+        };
+
+        let (client, server) = tokio::io::duplex(4096);
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        peer.send(Message::Text(hello.into())).await.unwrap();
+        let socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let ws = crate::gateway::GatewayClient::from_websocket(socket, Default::default())
+            .await
+            .unwrap();
+        (
+            Transport {
+                client_id: ws.client_id().to_owned(),
+                ws,
+                http,
+            },
+            peer,
+        )
+    }
+
     #[tokio::test]
     async fn session_list_watch_dispatches_subscribe_and_unsubscribe() {
         use ratatui::layout::Rect;
@@ -1282,7 +1324,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let mut app = App::new("test-session".into(), AppConfig::default(), None);
         app.session_sidebar.frame.area = Rect::new(0, 0, 24, 10);
-        dispatch_session_list_watch(&mut app, &http, "test-client", "fixture-token", &tx);
+        let (transport, _peer) = list_transport(http, r#"{"type":"connected","client_id":"test-client","session_list_watch":1,"session_list_token":"fixture-token"}"#).await;
+        assert!(app.session_sidebar_deadline(Some(&transport)).is_some());
+        dispatch_listing(&mut app, Some(&transport), &tx, false);
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
             .await
             .unwrap()
@@ -1295,9 +1339,12 @@ mod tests {
             }
         ));
         app.handle_fetch_result(result);
-        assert!(app.apply_watched_session_picker());
+        assert!(app.session_sidebar_deadline(Some(&transport)).is_none());
+        dispatch_listing(&mut app, Some(&transport), &tx, true);
+        assert!(app.popup.cache.sessions_fetched);
         app.session_sidebar.frame.area = Rect::default();
-        dispatch_session_list_watch(&mut app, &http, "test-client", "fixture-token", &tx);
+        assert!(app.session_sidebar_deadline(Some(&transport)).is_some());
+        dispatch_listing(&mut app, Some(&transport), &tx, false);
         tokio::time::timeout(std::time::Duration::from_secs(3), server)
             .await
             .unwrap()
@@ -1342,8 +1389,14 @@ mod tests {
         });
         let mut app = App::new("test-session".into(), AppConfig::default(), None);
         let (tx, mut results) = mpsc::channel(2);
-        dispatch_session_list(&mut app, Some(&http), &tx, false);
-        dispatch_session_list(&mut app, Some(&http), &tx, true);
+        let (transport, _peer) =
+            list_transport(http, r#"{"type":"connected","client_id":"test-client"}"#).await;
+        app.session_sidebar.frame.area = ratatui::layout::Rect::new(0, 0, 24, 10);
+        assert!(app.session_sidebar_deadline(None).is_none());
+        assert!(app.session_sidebar_deadline(Some(&transport)).is_some());
+        dispatch_listing(&mut app, None, &tx, true);
+        dispatch_listing(&mut app, Some(&transport), &tx, false);
+        dispatch_listing(&mut app, Some(&transport), &tx, true);
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), results.recv())
             .await
             .unwrap()
@@ -1351,7 +1404,7 @@ mod tests {
         assert!(matches!(result.payload, FetchPayload::SessionList(Ok(_))));
         app.handle_fetch_result(result);
         assert_eq!(app.popup.cache.sessions[0].id, "from-http");
-        dispatch_session_list(&mut app, Some(&http), &tx, false);
+        dispatch_listing(&mut app, Some(&transport), &tx, false);
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), results.recv())
             .await
             .unwrap()

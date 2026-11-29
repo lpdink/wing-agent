@@ -705,6 +705,18 @@ impl App {
         self.connected && self.pending_session_snapshot.is_none()
     }
 
+    fn session_sidebar_deadline(
+        &self,
+        transport: Option<&Transport>,
+    ) -> Option<tokio::time::Instant> {
+        let transport = transport?;
+        if transport.ws.session_list_token().is_some() {
+            self.session_sidebar.watch_deadline(self.connected)
+        } else {
+            self.session_sidebar.deadline(self.connected)
+        }
+    }
+
     fn snapshot_deadline(&self) -> Option<tokio::time::Instant> {
         self.pending_session_snapshot
             .as_ref()
@@ -1434,15 +1446,7 @@ pub async fn run_app(
         };
 
         let snapshot_deadline = app.snapshot_deadline();
-        let sidebar_deadline = if transport
-            .as_ref()
-            .is_some_and(|t| t.ws.session_list_token().is_some())
-        {
-            app.session_sidebar.watch_deadline(app.connected)
-        } else {
-            app.session_sidebar
-                .deadline(app.connected && transport.is_some())
-        };
+        let sidebar_deadline = app.session_sidebar_deadline(transport.as_ref());
 
         // Select from term events and gateway events.
         tokio::select! {
