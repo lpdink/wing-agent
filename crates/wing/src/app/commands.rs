@@ -527,10 +527,13 @@ impl App {
         }
 
         // Streaming guard: defer *refreshes* while the agent is busy.
-        let streaming = self.turn.working;
         // 面板身份必须在更新**之前**读：进入（上一次不在面板里）才是边沿。
         let was_session_panel = self.popup.active.session_panel_command().is_some();
         let text = self.input.text().to_string();
+        // 打开面板：行集来自订阅，先填缓存让首帧就有行——不发任何请求。
+        if from_input && !was_session_panel && self.popup.cache.sessions.is_empty() {
+            self.apply_watched_session_picker();
+        }
         if let Some(action) = self.popup.update_from_input(&text, &self.session_id) {
             // 流式守卫**不拦**这一支：`update_from_input` 只在候选缺失时返回
             // action，所以这条 fetch 就是**面板的首帧**（各命令的等待态画不画
@@ -547,20 +550,12 @@ impl App {
                 PopupAction::FetchAgents => {
                     self.push_intent(AppIntent::FetchAgents);
                 }
-                PopupAction::FetchSessionList => {
-                    self.push_intent(AppIntent::FetchSessionList);
-                }
             }
             return;
         }
-        // 刚打开面板（且这次是输入路径）→ 刷新一次。等待首帧列表的路径已经
-        // 由上面的 action 分支发过请求，不会走到这里。
-        if from_input
-            && !streaming
-            && !was_session_panel
-            && self.popup.active.session_panel_command().is_some()
-        {
-            self.push_intent(AppIntent::FetchSessionList);
+        // 刚打开面板（且这次是输入路径）→ 用列表订阅的行集填一次（同步，不发请求）。
+        if from_input && !was_session_panel && self.popup.active.session_panel_command().is_some() {
+            self.apply_watched_session_picker();
         }
     }
 
@@ -577,7 +572,6 @@ impl App {
     /// 重新抓（见 `CandidateCache::sessions_fetched`）。
     pub(super) fn invalidate_session_cache(&mut self) {
         self.popup.cache.invalidate_sessions();
-        self.session_sidebar.invalidate_list();
     }
 
     pub(super) fn apply_popup_sessions(&mut self, candidates: &[SessionCandidate]) {
@@ -670,13 +664,12 @@ impl App {
             return;
         }
 
-        if let FetchPayload::SessionList(result) = payload {
-            self.finish_session_list(result);
-            return;
-        }
-
         if let FetchPayload::SessionListWatch { generation, result } = payload {
             self.session_sidebar.finish_watch(generation, result);
+            // 面板开着就跟着推送走：订阅是唯一的活动行集来源。
+            if self.popup.active.session_panel_command().is_some() {
+                self.apply_watched_session_picker();
+            }
             return;
         }
 
@@ -819,7 +812,6 @@ impl App {
             | FetchPayload::CompactDone { .. }
             | FetchPayload::CompactFailed { .. }
             | FetchPayload::MediaBytes { .. }
-            | FetchPayload::SessionList(_)
             | FetchPayload::SessionListWatch { .. } => {}
         }
     }

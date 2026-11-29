@@ -12,9 +12,7 @@ use chrono::{Local, NaiveDate};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use tokio::time::Instant;
-use wing_api_client::models::{
-    SessionListDelta, SessionListResponse, SessionListRow, SessionListSnapshot,
-};
+use wing_api_client::models::{SessionListDelta, SessionListRow, SessionListSnapshot};
 
 use super::mouse::MouseOutcome;
 use super::{App, AppIntent};
@@ -31,10 +29,6 @@ const MIN_MAIN_WIDTH: u16 = 64;
 const MIN_TERMINAL_WIDTH: u16 = MIN_MAIN_WIDTH + SessionSidebarConfig::MIN_WIDTH;
 const MIN_HEIGHT: u16 = 8;
 const WHEEL_SCROLL_SESSIONS: isize = 3;
-const ACTIVE_REFRESH: Duration = Duration::from_secs(8);
-const IDLE_REFRESH: Duration = Duration::from_secs(30);
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
-
 fn split(area: Rect, open: bool, side: SidebarSide, preferred_width: u16) -> (Rect, Option<Rect>) {
     if !open || session_sidebar_too_small(area) {
         return (area, None);
@@ -95,18 +89,6 @@ struct TreeRow {
     depth: usize,
     crew: Crew,
     folded: bool,
-}
-
-#[derive(Default)]
-struct ListRequest {
-    popup_session: Option<String>,
-    disconnected: bool,
-    invalidated: bool,
-}
-
-pub(super) enum WatchAction {
-    Subscribe(u64),
-    Unsubscribe(u64),
 }
 
 enum WatchPhase {
@@ -171,11 +153,6 @@ pub(super) struct SessionSidebar {
     press: Option<(String, RowAction)>,
     resize: Option<SidebarResize>,
     snapshot: Option<Vec<SessionCandidate>>,
-    last_fetch: Option<Instant>,
-    active_sessions: bool,
-    fetch: Option<ListRequest>,
-    // Explicit invalidation feeds the legacy HTTP polling path.
-    refresh_requested: bool,
     consecutive_failures: u32,
     watch_generation: u64,
     watch_phase: Option<WatchPhase>,
@@ -213,59 +190,20 @@ impl SessionSidebar {
         self.resize = None;
     }
 
-    pub fn request_refresh(&mut self) {
-        self.refresh_requested = true;
-    }
-
-    pub fn invalidate_list(&mut self) {
-        self.request_refresh();
-        if let Some(fetch) = &mut self.fetch {
-            fetch.invalidated = true;
-        }
-    }
-
     pub fn cancel_press(&mut self) {
         self.press = None;
     }
 
     pub fn connection_changed(&mut self, connected: bool) {
-        self.request_refresh();
         self.cancel_press();
         if !connected {
             self.watch_phase = None;
-            if let Some(fetch) = &mut self.fetch {
-                fetch.disconnected = true;
-            }
         }
-    }
-
-    pub fn deadline(&self, can_fetch: bool) -> Option<Instant> {
-        if !can_fetch || self.frame.area.is_empty() || self.fetch.is_some() {
-            return None;
-        }
-        if self.refresh_requested {
-            return Some(Instant::now());
-        }
-        let interval =
-            if self.active_sessions || self.current.as_ref().is_some_and(session_in_flight) {
-                ACTIVE_REFRESH
-            } else {
-                IDLE_REFRESH
-            };
-        let multiplier = 1 << self.consecutive_failures.min(3);
-        let delay = interval.saturating_mul(multiplier).min(MAX_RETRY_DELAY);
-        Some(
-            self.last_fetch
-                .map_or_else(Instant::now, |last| last + delay),
-        )
     }
 
     pub fn watch_deadline(&self, connected: bool) -> Option<Instant> {
         if !connected {
             return None;
-        }
-        if self.frame.area.is_empty() {
-            return self.watch_phase.as_ref().map(|_| Instant::now());
         }
         match self.watch_phase {
             None => Some(Instant::now()),
@@ -274,20 +212,17 @@ impl SessionSidebar {
         }
     }
 
-    pub fn watch_action(&mut self, connected: bool) -> Option<WatchAction> {
+    /// 连接上就只有一种动作：订阅（新代号）。行集只来自这条流。
+    pub fn watch_action(&mut self, connected: bool) -> Option<u64> {
         if self.watch_deadline(connected)? > Instant::now() {
             return None;
-        }
-        if self.frame.area.is_empty() {
-            self.watch_phase = None;
-            return Some(WatchAction::Unsubscribe(self.watch_generation));
         }
         self.watch_generation += 1;
         self.watch_phase = Some(WatchPhase::Snapshot {
             deltas: Vec::new(),
             bytes: 0,
         });
-        Some(WatchAction::Subscribe(self.watch_generation))
+        Some(self.watch_generation)
     }
 
     pub fn reset_watch(&mut self, generation: Option<u64>) {
@@ -387,28 +322,12 @@ impl SessionSidebar {
         matches!(self.watch_phase, Some(WatchPhase::Live { .. }))
     }
 
-    pub fn begin_fetch(&mut self, popup_session: Option<&str>) -> bool {
-        if let Some(fetch) = &mut self.fetch {
-            if let Some(session_id) = popup_session {
-                fetch.popup_session = Some(session_id.to_owned());
-            }
-            return false;
-        }
-        self.fetch = Some(ListRequest {
-            popup_session: popup_session.map(str::to_owned),
-            ..ListRequest::default()
-        });
-        self.refresh_requested = false;
-        true
-    }
-
     fn set_snapshot(&mut self, candidates: Vec<SessionCandidate>) {
         if self.snapshot.as_ref() != Some(&candidates) {
             if !self.expanded.is_empty() {
                 let ids: HashSet<_> = candidates.iter().map(|row| row.id.as_str()).collect();
                 self.expanded.retain(|id| ids.contains(id.as_str()));
             }
-            self.active_sessions = candidates.iter().any(session_in_flight);
             self.snapshot = Some(candidates);
             self.tree_dirty = true;
         }
@@ -597,9 +516,6 @@ impl App {
             sidebar.frame = SidebarFrame::default();
             return;
         };
-        if sidebar.frame.area.is_empty() {
-            sidebar.request_refresh();
-        }
         let status = if self
             .pending_session_snapshot
             .as_ref()
@@ -755,59 +671,10 @@ impl App {
         self.apply_popup_sessions(&candidates);
         true
     }
-
-    pub(super) fn finish_session_list(&mut self, result: Result<SessionListResponse, String>) {
-        let Some(request) = self.session_sidebar.fetch.take() else {
-            tracing::debug!("ignoring session list result without an in-flight request");
-            return;
-        };
-        let popup = request.popup_session.as_deref() == Some(self.session_id.as_str())
-            && self.subscription_target() == self.session_id;
-        if request.disconnected {
-            if popup && self.connected {
-                self.push_intent(AppIntent::FetchSessionList);
-            }
-            return;
-        }
-        if self.session_sidebar.watching_live() {
-            if popup {
-                self.apply_watched_session_picker();
-            }
-            return;
-        }
-        if popup && request.invalidated {
-            self.push_intent(AppIntent::FetchSessionList);
-        }
-        self.session_sidebar.last_fetch = Some(Instant::now());
-        match result {
-            Ok(response) => {
-                let candidates: Vec<_> = response
-                    .sessions
-                    .into_iter()
-                    .map(SessionCandidate::from)
-                    .collect();
-                if popup && !request.invalidated {
-                    self.apply_popup_sessions(&candidates);
-                }
-                self.session_sidebar.set_snapshot(candidates);
-                self.session_sidebar.consecutive_failures = 0;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "list sessions failed");
-                self.session_sidebar.consecutive_failures =
-                    self.session_sidebar.consecutive_failures.saturating_add(1);
-            }
-        }
-    }
 }
 
 fn session_sidebar_too_small(area: Rect) -> bool {
     area.width < MIN_TERMINAL_WIDTH || area.height < MIN_HEIGHT
-}
-
-fn session_in_flight(row: &SessionCandidate) -> bool {
-    row.parsed_status()
-        .is_some_and(SessionStatus::turn_in_flight)
 }
 
 #[cfg(test)]

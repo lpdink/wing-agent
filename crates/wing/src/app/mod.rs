@@ -710,11 +710,8 @@ impl App {
         transport: Option<&Transport>,
     ) -> Option<tokio::time::Instant> {
         let transport = transport?;
-        if transport.ws.session_list_token().is_some() {
-            self.session_sidebar.watch_deadline(self.connected)
-        } else {
-            self.session_sidebar.deadline(self.connected)
-        }
+        transport.ws.session_list_token()?;
+        self.session_sidebar.watch_deadline(self.connected)
     }
 
     fn snapshot_deadline(&self) -> Option<tokio::time::Instant> {
@@ -1447,7 +1444,6 @@ pub async fn run_app(
 
         let snapshot_deadline = app.snapshot_deadline();
         let sidebar_deadline = app.session_sidebar_deadline(transport.as_ref());
-
         // Select from term events and gateway events.
         tokio::select! {
             Some(term_event) = term_events.recv() => {
@@ -1716,12 +1712,19 @@ pub async fn run_app(
                     app.chat_dirty = true;
                 }
             }
+            // Session list: the one live source of rail rows. This arm only
+            // (re)subscribes — it never polls.
             _ = async {
-                if let Some(deadline) = sidebar_deadline {
-                    tokio::time::sleep_until(deadline).await;
+                match sidebar_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
                 }
-            }, if sidebar_deadline.is_some() => {
-                app.push_intent(AppIntent::RefreshSessionSidebar);
+            } => {
+                if let Some(t) = transport.as_ref()
+                    && let Some(token) = t.ws.session_list_token()
+                {
+                    runner::dispatch_session_list_watch(&mut app, &t.http, &t.client_id, token, &fetch_tx);
+                }
             }
             // Background fetch results (non-blocking HTTP queries).
             Some(result) = fetch_rx.recv() => {

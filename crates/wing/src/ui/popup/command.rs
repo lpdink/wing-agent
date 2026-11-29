@@ -30,8 +30,6 @@ pub enum PopupAction {
     FetchBranches,
     /// Fetch agent template list via HTTP API for popup candidates.
     FetchAgents,
-    /// Fetch session list via HTTP API (Phase 3c).
-    FetchSessionList,
 }
 
 /// Commands that have sub-command candidates fetched via HTTP.

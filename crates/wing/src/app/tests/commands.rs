@@ -530,8 +530,7 @@ fn test_every_table_row_is_reachable_through_the_router() {
 
 #[test]
 fn test_stale_fetch_results_are_discarded() {
-    use crate::app::intent::FetchPayload;
-    use crate::app::intent::FetchResult;
+    use crate::app::intent::{FetchPayload, FetchResult};
 
     let mut app = test_app();
     app.handle_fetch_result(FetchResult {
@@ -714,8 +713,6 @@ fn test_info_carries_model_id_and_provider_without_a_clearing_hack() {
 mod session_list {
     use crate::app::App;
     use crate::app::intent::AppIntent;
-    use crate::app::intent::FetchPayload;
-    use crate::app::intent::FetchResult;
     use crate::app::tests::support::key;
     use crate::config::AppConfig;
     use crate::config::ThemePalette;
@@ -729,7 +726,6 @@ mod session_list {
     use ratatui::layout::Rect;
     use ratatui::widgets::Widget;
     use wing_api_client::models::SessionInfo;
-    use wing_api_client::models::SessionListResponse;
     use wing_api_client::models::TagMeta;
 
     /// `Ctrl+<letter>`：层视图的翻页键。
@@ -789,13 +785,31 @@ mod session_list {
         )
     }
 
+    /// 一次订阅快照（重连语义：先断开再连上），并把行喂给打开的面板。
     fn feed(app: &mut App, sessions: Vec<SessionInfo>) {
-        let session_id = app.session_id.clone();
-        assert!(app.session_sidebar.begin_fetch(Some(&session_id)));
-        app.handle_fetch_result(FetchResult {
-            session_id,
-            payload: FetchPayload::SessionList(Ok(SessionListResponse { sessions })),
-        });
+        use wing_api_client::models::{SessionListRow, SessionListSnapshot};
+        app.session_sidebar.connection_changed(false);
+        app.session_sidebar.connection_changed(true);
+        let generation = app
+            .session_sidebar
+            .watch_action(true)
+            .expect("the subscription is due");
+        let sessions = sessions
+            .into_iter()
+            .map(|info| SessionListRow {
+                info,
+                sort_time: 0.0,
+            })
+            .collect();
+        app.session_sidebar.finish_watch(
+            generation,
+            Ok(SessionListSnapshot {
+                generation,
+                seq: 0,
+                sessions,
+            }),
+        );
+        app.apply_watched_session_picker();
     }
 
     fn ids(app: &App) -> Vec<&str> {
@@ -1744,178 +1758,10 @@ mod session_list {
     }
 }
 
-// ── The `/ss` panel refreshes on open (#147) ──
+// ── The `/ss` panel renders the subscribed rows; it never fetches ──
 
 #[test]
-fn test_opening_the_session_panel_refreshes_the_cached_list_once() {
-    use crate::app::intent::AppIntent;
-    use crate::shared::session_list::SessionCandidate;
-
-    let mut app = test_app();
-    app.popup.cache.sessions = vec![SessionCandidate {
-        id: "s1".into(),
-        title: "Test".into(),
-        workspace: "/tmp".into(),
-        status: "idle".into(),
-        last_interaction: "2025-01-01T00:00:00Z".into(),
-        pinned: false,
-        parent: None,
-        pin_added_at: None,
-    }];
-    app.popup.cache.sessions_fetched = true;
-
-    // 进入面板：即使有缓存也刷新一次（缓存只负责"先渲染旧行"）。
-    app.input.set_text("/ss");
-    app.update_popup_from_input();
-    assert!(
-        matches!(
-            app.drain_intents().as_slice(),
-            [AppIntent::FetchSessionList]
-        ),
-        "opening the panel must ask for a fresh list"
-    );
-
-    // 面板已开：继续打字（过滤词）不再触发请求。
-    app.input.set_text("/ss work");
-    app.update_popup_from_input();
-    assert!(
-        app.drain_intents().is_empty(),
-        "a keystroke inside the open panel must not refetch"
-    );
-
-    // 关闭再打开：新的一次打开 = 新的一次刷新。
-    app.input.clear();
-    app.update_popup_from_input();
-    app.input.set_text("/ss");
-    app.update_popup_from_input();
-    assert!(
-        matches!(
-            app.drain_intents().as_slice(),
-            [AppIntent::FetchSessionList]
-        ),
-        "reopening the panel refreshes again"
-    );
-}
-
-#[test]
-fn test_the_refresh_response_does_not_trigger_another_request() {
-    use crate::shared::session_list::SessionCandidate;
-    use wing_api_client::models::SessionListResponse;
-
-    let mut app = test_app();
-    app.popup.cache.sessions = vec![SessionCandidate {
-        id: "s1".into(),
-        title: "Test".into(),
-        workspace: "/tmp".into(),
-        status: "idle".into(),
-        last_interaction: "2025-01-01T00:00:00Z".into(),
-        pinned: false,
-        parent: None,
-        pin_added_at: None,
-    }];
-    app.popup.cache.sessions_fetched = true;
-    app.input.set_text("/ss");
-    app.update_popup_from_input();
-    assert_eq!(app.drain_intents().len(), 1);
-
-    // 响应路径（update_popup，非输入路径）原地换行：不得再发一次请求。
-    let session_id = app.session_id.clone();
-    assert!(app.session_sidebar.begin_fetch(Some(&session_id)));
-    app.handle_fetch_result(crate::app::intent::FetchResult {
-        session_id,
-        payload: crate::app::intent::FetchPayload::SessionList(Ok(SessionListResponse {
-            sessions: vec![],
-        })),
-    });
-    assert!(
-        app.drain_intents().is_empty(),
-        "the refresh response must land in place, not spawn another fetch"
-    );
-}
-
-#[test]
-fn test_opening_the_panel_with_an_empty_cache_requests_the_list_once() {
-    use crate::app::intent::AppIntent;
-    use wing_api_client::models::SessionListResponse;
-
-    let mut app = test_app();
-    assert!(!app.popup.cache.has_sessions());
-
-    // 等待首帧列表的路径自己发请求（一次）。
-    app.input.set_text("/ss");
-    app.update_popup_from_input();
-    assert!(matches!(
-        app.drain_intents().as_slice(),
-        [AppIntent::FetchSessionList]
-    ));
-
-    // 列表到达 → 原地建面板；响应路径不得再次请求。
-    let session_id = app.session_id.clone();
-    assert!(app.session_sidebar.begin_fetch(Some(&session_id)));
-    app.handle_fetch_result(crate::app::intent::FetchResult {
-        session_id,
-        payload: crate::app::intent::FetchPayload::SessionList(Ok(SessionListResponse {
-            sessions: vec![],
-        })),
-    });
-    let intents = app.drain_intents();
-    assert!(intents.is_empty(), "unexpected intents: {intents:?}");
-}
-
-// ── The streaming guard vs. a panel's first frame ──
-
-#[test]
-fn test_a_panels_first_fetch_survives_a_running_turn() {
-    // 回归（集成测试发现 + bot 复核补上 `/session` 全拼写）：流式守卫曾把
-    // "等待首帧候选"的那条 fetch 一并丢掉——那条请求是**打开面板的前提**，
-    // 而没有任何路径会在 turn 结束时补发（响应路径挂在 fetch 结果上，不挂在
-    // turn 状态上），于是"agent 干活时敲 /ss（缓存空）"面板永远停在占位上，
-    // 直到用户再敲一个键。
-    //
-    // 四个入口逐一锚定：等待态的可见性各不相同（`/ss` 的占位列表无行，
-    // `/session`、`/fork`、`/agents` 画得出一条命令占位行），这正是"按有没有
-    // 画出来做判据"会在全拼写上失手的原因。
-    use crate::app::intent::AppIntent;
-
-    type Matcher = fn(&AppIntent) -> bool;
-    let cases: [(&str, Matcher); 4] = [
-        ("/ss", |intent| {
-            matches!(intent, AppIntent::FetchSessionList)
-        }),
-        ("/session", |intent| {
-            matches!(intent, AppIntent::FetchSessionList)
-        }),
-        ("/fork ", |intent| {
-            matches!(intent, AppIntent::FetchBranches)
-        }),
-        ("/agents ", |intent| {
-            matches!(intent, AppIntent::FetchAgents)
-        }),
-    ];
-    for (input, expected) in cases {
-        let mut app = test_app();
-        app.turn.working = true;
-        assert!(!app.popup.cache.sessions_fetched, "前提：缓存是冷的");
-
-        app.input.set_text(input);
-        app.update_popup_from_input();
-        let intents = app.drain_intents();
-        assert_eq!(
-            intents.len(),
-            1,
-            "{input}: 首帧请求必须发出去（流式不是把它丢掉的理由），got {intents:?}"
-        );
-        assert!(
-            expected(&intents[0]),
-            "{input}: 请求了错误的资源 {intents:?}"
-        );
-    }
-}
-
-#[test]
-fn test_a_panel_refresh_still_waits_for_an_idle_agent() {
-    // 反向锚定：有缓存时面板照常渲染旧行，但"打开即刷新"（#147）不在
-    // turn 进行中发请求——刷新**不排队**（不补发），下次打开面板自然会再刷。
+fn test_opening_the_session_panel_applies_the_watched_rows() {
     use crate::shared::session_list::SessionCandidate;
     use crate::ui::popup::ActivePopup;
 
@@ -1931,18 +1777,84 @@ fn test_a_panel_refresh_still_waits_for_an_idle_agent() {
         pin_added_at: None,
     }];
     app.popup.cache.sessions_fetched = true;
-    app.turn.working = true;
 
     app.input.set_text("/ss");
     app.update_popup_from_input();
     assert!(
         matches!(app.popup.active, ActivePopup::SubCommand { .. }),
-        "有缓存的面板照常弹出（用旧行）"
+        "the cached rows render the panel"
     );
     assert!(
         app.drain_intents().is_empty(),
-        "agent 忙碌时不刷新——刷新留到下一次打开"
+        "opening the panel must not ask the gateway for the list"
     );
+
+    app.input.set_text("/ss work");
+    app.update_popup_from_input();
+    assert!(
+        app.drain_intents().is_empty(),
+        "typing filters, it does not fetch"
+    );
+
+    app.input.clear();
+    app.update_popup_from_input();
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert!(
+        app.drain_intents().is_empty(),
+        "reopening does not fetch either"
+    );
+}
+
+#[test]
+fn test_opening_the_panel_with_an_empty_cache_waits_for_the_subscription() {
+    use crate::ui::popup::ActivePopup;
+
+    let mut app = test_app();
+    assert!(!app.popup.cache.has_sessions());
+
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert!(
+        matches!(app.popup.active, ActivePopup::Command { .. }),
+        "with no rows yet the panel waits on the command list"
+    );
+    let intents = app.drain_intents();
+    assert!(
+        intents.is_empty(),
+        "nothing to request: rows arrive by push, got {intents:?}"
+    );
+}
+
+// ── The streaming guard vs. the panels that still fetch ──
+
+#[test]
+fn test_a_panels_first_fetch_survives_a_running_turn() {
+    use crate::app::intent::AppIntent;
+
+    type Matcher = fn(&AppIntent) -> bool;
+    let cases: [(&str, Matcher); 2] = [
+        ("/fork ", |intent| {
+            matches!(intent, AppIntent::FetchBranches)
+        }),
+        ("/agents ", |intent| {
+            matches!(intent, AppIntent::FetchAgents)
+        }),
+    ];
+    for (input, expected) in cases {
+        let mut app = test_app();
+        app.turn.working = true;
+
+        app.input.set_text(input);
+        app.update_popup_from_input();
+        let intents = app.drain_intents();
+        assert_eq!(
+            intents.len(),
+            1,
+            "{input}: the first frame must be requested even while streaming, got {intents:?}"
+        );
+        assert!(expected(&intents[0]), "{input}: wrong resource {intents:?}");
+    }
 }
 
 // ── 手动压缩的交互守卫（准入 / 压缩中禁发 / 回执收口）──

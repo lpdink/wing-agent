@@ -132,7 +132,7 @@ impl ActivePopup {
                 rows,
                 state: SelectionState::new(count),
             };
-            return Some(PopupAction::FetchSessionList);
+            return None;
         }
 
         // Check if we're in sub-command mode for local-only candidates (e.g. /copy).
@@ -365,8 +365,7 @@ impl ActivePopup {
     ///
     /// 「打开面板即刷新一次」（#147）靠它判断面板的进入 / 离开：**同一个
     /// 面板身份内只刷新一次**，刷新响应原地换行不再次触发。
-    /// 注意等待首帧列表的 `Command` 等待态不算面板本体——那条路径自己
-    /// 返回 [`PopupAction::FetchSessionList`]，重复计数会多打一次请求。
+    /// 注意等待首帧列表的 `Command` 等待态不算面板本体：行集由列表订阅推送。
     pub fn session_panel_command(&self) -> Option<&str> {
         match self {
             Self::SubCommand { command, .. } if is_session_command(command) => Some(command),
@@ -623,23 +622,25 @@ mod tests {
     }
 
     #[test]
-    fn test_session_empty_cache_returns_fetch_action() {
-        use command::PopupAction;
-
+    fn test_session_empty_cache_returns_no_action() {
         let mut popup = ActivePopup::default();
         let cache = CandidateCache::default(); // sessions empty
         let action = popup.update_from_input("/session ", &cache, SessionQuery::default());
-        assert!(matches!(action, Some(PopupAction::FetchSessionList)));
+        assert!(
+            action.is_none(),
+            "the list comes from the subscription, not a fetch"
+        );
     }
 
     #[test]
-    fn test_ss_empty_cache_returns_fetch_action() {
-        use command::PopupAction;
-
+    fn test_ss_empty_cache_returns_no_action() {
         let mut popup = ActivePopup::default();
         let cache = CandidateCache::default();
         let action = popup.update_from_input("/ss ", &cache, SessionQuery::default());
-        assert!(matches!(action, Some(PopupAction::FetchSessionList)));
+        assert!(
+            action.is_none(),
+            "the list comes from the subscription, not a fetch"
+        );
     }
 
     #[test]

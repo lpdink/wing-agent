@@ -355,20 +355,6 @@ impl GatewayClient {
         Self::send_json(req).await
     }
 
-    pub async fn unsubscribe_session_list(
-        &self,
-        client_id: &str,
-        generation: u64,
-        token: &str,
-    ) -> Result<OkResponse, ApiClientError> {
-        let req = self
-            .http
-            .post(format!("{}/api/session/list/unsubscribe", self.base_url))
-            .header("X-Client-Id", client_id)
-            .json(&serde_json::json!({ "generation": generation, "token": token }));
-        Self::send_json(req).await
-    }
-
     /// 获取指定 session 的完整状态。
     pub async fn get_session(
         &self,
