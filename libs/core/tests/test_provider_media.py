@@ -1,6 +1,6 @@
 """provider 请求期媒体序列化测试（openai / anthropic 两条线格式）。
 
-覆盖 step 05 验证清单：inline / followup 线格式、能力投影（vision=False）、
+覆盖：inline / followup 线格式、能力投影（vision=False）、
 单图上限（image_max_bytes）、高水位量子驱逐、字节缺失降级、压缩剥离、
 cache_control 落点，以及无媒体快路径的字节级不变性。
 """
@@ -39,7 +39,7 @@ from wing.provider.media import (
     resolve_media_policy,
 )
 from wing.provider.openai.provider import OpenAICompatProvider
-from wing.schema import LLMResponse, MediaRef, Message, ToolUseBlock
+from wing.schema import LLMResponse, MediaRef, Message, TextBlock, ToolUseBlock
 
 VISION_MODEL = "vl-model"
 TEXT_MODEL = "text-model"
@@ -81,7 +81,7 @@ def openai_cfg(**overrides: Any) -> ProviderConfig:
         "explicit_cache_mode": False,
         "models": [
             ModelSpec(name=VISION_MODEL, capabilities=ModelCapabilities(vision=True)),
-            TEXT_MODEL,
+            ModelSpec(name=TEXT_MODEL),
         ],
     }
     base.update(overrides)
@@ -97,7 +97,7 @@ def anthropic_cfg(**overrides: Any) -> ProviderConfig:
         "explicit_cache_mode": False,
         "models": [
             ModelSpec(name=VISION_MODEL, capabilities=ModelCapabilities(vision=True)),
-            TEXT_MODEL,
+            ModelSpec(name=TEXT_MODEL),
         ],
     }
     base.update(overrides)
@@ -520,7 +520,7 @@ class TestOpenAIMediaSerialization:
         assert wire[2]["content"] == "steer!"
 
     @pytest.mark.asyncio
-    async def test_no_media_messages_keep_legacy_shape(self):
+    async def test_no_media_messages_keep_flat_shape(self):
         """无媒体快路径：请求体与逐条 to_openai() 完全一致（含 tool_call_id 等）。"""
         msgs = [
             Message(role="system", content="s"),
@@ -794,8 +794,8 @@ class TestAnthropicMediaSerialization:
         assert caplog_log.warnings
 
     @pytest.mark.asyncio
-    async def test_no_media_messages_keep_legacy_shape(self):
-        """无媒体快路径：tool_result 的 content 仍是字符串（既有形态）。"""
+    async def test_no_media_messages_keep_flat_shape(self):
+        """无媒体快路径：tool_result 的 content 仍是字符串。"""
         msgs = [
             Message(role="user", content="q"),
             Message(
@@ -891,7 +891,7 @@ class TestPlanForRequest:
 
 
 class TestSystemMessageMediaIgnored:
-    """`Message.media` 挂在 system 消息上时两协议行为对齐：不发图、也不加占位（N1）。
+    """`Message.media` 挂在 system 消息上时两协议行为对齐：不发图、也不加占位。
 
     system 消息的 media 在真实链路里不产生（user 贴图与 ReadImage 都只写
     user / tool 消息）——本组是扩展对齐锚点：任何协议都不得把 image part /
@@ -903,7 +903,7 @@ class TestSystemMessageMediaIgnored:
         return [
             Message(role="system", content="sys", media=[make_ref(data)]),
             Message(role="user", content="q"),
-            Message(role="assistant", content="a"),
+            Message(role="assistant", content_blocks=[TextBlock(text="a")]),
         ]
 
     @pytest.mark.asyncio
@@ -941,7 +941,7 @@ class TestSystemMessageMediaIgnored:
             assert placeholder not in wire
 
 
-########## user 贴图的占位分流（D6）
+########## user 贴图的占位分流
 
 
 class TestUserMessagePlaceholderVariants:
@@ -1142,7 +1142,7 @@ class TestCompactStripsMedia:
         full = [
             Message(role="user", content="", media=[ref]),
             Message(role="user", content="text after the image"),
-            Message(role="assistant", content="ok"),
+            Message(role="assistant", content_blocks=[TextBlock(text="ok")]),
         ]
         provider = _CapturingProvider()
         c = Compactor(context_window_tokens=100_000, keep_recent_tokens=20_000)

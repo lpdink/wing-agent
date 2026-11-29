@@ -1,4 +1,4 @@
-"""上传端点（``POST /api/session/media``）probe 场景（03 upload_endpoint）。
+"""上传端点（``POST /api/session/media``）probe 场景。
 
 被守的语义（服务端侧）：
 

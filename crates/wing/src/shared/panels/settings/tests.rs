@@ -924,7 +924,7 @@ fn nullable_enum_offers_an_unset_row_that_writes_null() {
         version: "0".into(),
         root: catalog,
         config_path: "p".into(),
-        groups: Vec::new(),
+        groups: fx::sample_groups(),
     };
     let mut panel = SettingsPanel::new(&schema, state(), None, View::Tree);
     goto(&mut panel, "providers");
@@ -1969,27 +1969,20 @@ fn anchors_come_from_the_declaration_not_from_hardcoded_names() {
 }
 
 #[test]
-fn an_old_gateway_without_groups_still_gets_anchors() {
-    // 老网关不发 groups[] → 按 root 子节点的 section 推导（没有 section 就一键一组）。
+fn an_undeclared_schema_falls_back_to_one_anchor() {
+    // groups[] 是左列的唯一事实；没有声明时只剩兜底锚点（顶层键一个都不消失，
+    // 但也不按 section 猜分组）。
     let panel = panel();
     assert_eq!(panel.anchors().len(), 3, "sample_groups 的三组");
-    let catalog = fx::sample_catalog();
     let schema = SettingsSchemaResponse {
         version: "0".into(),
         config_path: "p".into(),
         groups: Vec::new(),
-        root: catalog,
+        root: fx::sample_catalog(),
     };
     let panel = SettingsPanel::new(&schema, state(), None, View::Tree);
-    assert_eq!(
-        panel
-            .anchors()
-            .iter()
-            .map(|anchor| anchor.title.as_str())
-            .collect::<Vec<_>>(),
-        ["providers", "gateway", "tools", "extra_body"],
-        "兜底：每个顶层键自成一组"
-    );
+    assert_eq!(panel.anchors().len(), 1);
+    assert_eq!(panel.anchors()[0].title, "Gateway", "兜底锚点用根名");
 }
 
 #[test]
@@ -2053,7 +2046,7 @@ fn delete_confirm_prompt_shows_consequences() {
         version: "0".into(),
         root: catalog,
         config_path: "p".into(),
-        groups: Vec::new(),
+        groups: fx::sample_groups(),
     };
     let mut panel = SettingsPanel::new(&schema, state(), None, View::Tree);
     goto(&mut panel, "providers");
@@ -2191,7 +2184,7 @@ fn every_row_action_variant_is_reachable_from_the_tree() {
         version: "0".into(),
         root: catalog,
         config_path: "p".into(),
-        groups: Vec::new(),
+        groups: fx::sample_groups(),
     };
     let mut panel = SettingsPanel::new(&schema, state(), None, View::Tree);
     goto(&mut panel, "providers");
@@ -2209,8 +2202,7 @@ fn every_row_action_variant_is_reachable_from_the_tree() {
 
     let mut kinds = Vec::new();
     // 选择项行只在"它自己那一组 + 展开着"的时候存在（换组会收起），先收这一组。
-    // （这个用例的 schema 没有 groups[] ⇒ 兜底锚点的标题就是顶层键名。）
-    goto_title(&mut panel, "providers");
+    goto_title(&mut panel, "Providers");
     goto(&mut panel, "providers[0].protocol");
     press_code(&mut panel, KeyCode::Enter);
     kinds.extend(panel.rows().iter().map(action_name_of));

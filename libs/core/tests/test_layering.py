@@ -802,7 +802,7 @@ def test_bypass_shapes_are_detected() -> None:
             "wing/tools/probe.py",
             set(),
         ),
-        # N1（r2）：R5 例外只对**函数体内**懒加载生效——同一对写成模块级必须变红
+        # R5 例外只对**函数体内**懒加载生效——同一对写成模块级必须变红
         ("from wing.config import get_config\n", "wing/common/logger.py", {"R5"}),
         (
             "def f():\n    from wing.config import get_config\n",

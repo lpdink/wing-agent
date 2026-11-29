@@ -154,10 +154,10 @@ async def test_evicted_tagging_records_time_without_hydration(probe: Probe) -> N
 @pytest.mark.probe_env(models=[TAG_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_legacy_metadata_without_records_projects_empty(probe: Probe) -> None:
-    """老数据（只有 tags、无 tag_meta）：投影为空记录，标签照常可用并自愈。
+async def test_metadata_without_tag_meta_projects_empty(probe: Probe) -> None:
+    """只有 tags、没有 tag_meta 的 metadata：投影为空记录，标签照常可用并自愈。
 
-    WHEN 手写一份"老版本" metadata.json（tags-only）给逐出会话
+    WHEN 手写一份 tags-only 的 metadata.json 给逐出会话
     THEN list / tag 端点读到标签本身、记录为空；再 add 新标签时写出的是
     清洗后的集合——老标签没有时间、新标签有（不凭空补时间）。
     """
@@ -167,7 +167,7 @@ async def test_legacy_metadata_without_records_projects_empty(probe: Probe) -> N
     await session.chat(HELLO)
     await evict(probe, sid)
 
-    # 模拟老版本 / 手改数据：有标签，没有任何记录。
+    # 手改数据：有标签，没有任何记录。
     meta_path = probe.env.session_dir(sid) / "metadata.json"
     raw = json.loads(meta_path.read_text(encoding="utf-8"))
     raw["tags"] = ["favorite"]

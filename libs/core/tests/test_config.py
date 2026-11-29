@@ -37,7 +37,7 @@ def minimal_config_dict() -> dict:
                 "name": "default",
                 "base_url": "https://api.example.com/v1",
                 "api_key": "test-key-123",
-                "models": ["gpt-4"],
+                "models": [{"name": "gpt-4"}],
             },
         ],
         "agents": [
@@ -126,7 +126,12 @@ class TestConfigModels:
         """`agents[].provider` 已删除：继续写不报错、不生效（extra=ignore 契约）。"""
         config = Config(
             providers=[
-                {"name": "a", "base_url": "http://a", "api_key": "k", "models": ["m"]},
+                {
+                    "name": "a",
+                    "base_url": "http://a",
+                    "api_key": "k",
+                    "models": [{"name": "m"}],
+                },
             ],
             agents=[
                 {"name": "default", "model": "m", "provider": "nonexistent"},
@@ -305,7 +310,7 @@ class TestLoadConfig:
                             "name": "default",
                             "base_url": "https://new.example.com",
                             "api_key": "test-key-123",
-                            "models": ["gpt-4"],
+                            "models": [{"name": "gpt-4"}],
                         },
                     ],
                     "agents": [{"name": "default", "model": "gpt-4"}],

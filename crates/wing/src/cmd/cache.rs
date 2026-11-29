@@ -154,16 +154,14 @@ fn parse_ts(raw: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(raw, TS_FORMAT).ok()
 }
 
-/// `session <id>: <gateway error>`，404/405 额外说明"网关太旧"（契约 §6 之后 404 只剩
-/// 这一个含义：会话不存在 / 无账本都是 200 + 空账本）。
+/// `session <id>: <gateway error>`；404/405 额外点名"这个路由不存在"（会话不存在与
+/// 空账本都是 200，所以 404 只剩"路由/端点对不上"这一个含义）。
 fn cache_error(session_id: &str, error: &ApiClientError) -> anyhow::Error {
     match error {
         ApiClientError::Api {
             status: 404 | 405, ..
         } => anyhow::anyhow!(
-            "session {session_id}: {error} — the running gateway does not serve \
-             /api/session/cache (does it predate the cache ledger? restart it: \
-             wing stop && wing start)"
+            "session {session_id}: {error} — the gateway does not serve /api/session/cache"
         ),
         _ => common::session_failed(session_id, error),
     }

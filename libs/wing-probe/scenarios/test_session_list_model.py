@@ -11,7 +11,6 @@
 - **active / inactive 给同一个答案**：同一个会话在内存时取 live agent、逐出后按
   resume 链解析盘上记录，两次列表的模型四件套必须逐字段相同（并且与 resume 之后
   ``/api/session/info`` 相同——列表说 A、resume 真跑 B 是同一件事的两种说法）；
-- **旧记录**（无 ``model_id``）：反查补 id 见 ``test_model_id_legacy_record.py``；
 - **解析不出的降级**：id 与调用名都不在声明里 → ``model_id`` 为 null、调用名照旧
   下发（旧 id 与快照是恢复线索，不能被展示层当"没有模型"）；记录整体缺失 →
   模板默认（与 resume 同一条出口）。

@@ -211,11 +211,11 @@ UTC 与 CST 下每天差几十行），且两种写法都不可索引。代价�
 | `origin` 全是 `me` | 子会话创建时没带 `parent_session_id`（软机制，CLI 从 `WING_SESSION_ID` 填）；`SELECT session_id, parent_session_id FROM session_catalog` 里有没有非空 |
 | 端点 404 但会话明明存在 | 404 判据是「目录里没有**且**审计表没有」。新建的会话在**物化**（第一条用户消息）时写目录行，但那是 250ms 的 best-effort（另一个进程攥着写锁时这一行可能丢，要等到下一轮回填 / 重启才补上）；只开不用的空会话本来就不该有行（见 architecture.md「会话物化」）。更要紧的是**存量**会话里「id 不自带时间戳 + 没有 history + 没有 `last_interaction`」的那批永远补不出时间（回填跳过它们）。`SELECT count(*) FROM session_catalog WHERE session_id = '<id>'` 一看即知。另注：单次读失败（等锁超时 / 磁盘错）也会让这一判据落到 404 —— 见 §2 |
 | 与服务端 `info` 的 usage 对不上 | 见 §6 第三行（两条账本，口径不同） |
-| `wing usage` 说 `does not serve /api/usage` | 运行中的网关是本特性之前构建的：`wing stop && wing start` |
+| `wing usage` 说 `does not serve /api/usage` | 网关没有这个路由（路由缺失就是错误，不做版本猜测） |
 | `wing usage` 的热力图几乎全是 `·`，但明明有会话 | 审计流水从 `wing.db` 建库那天起——看输出的 `token / call / message audit starts …` 那一行；`--since all` 会拉长窗口但补不出更早的读数 |
 | `wing usage` 的 `today` 行不见了 | 命令启动时的 CLI 本地日期在响应窗口内**且有活动**时才显示。若 `-w` 跨过午夜，重新运行命令可切换到新一天 |
 | `wing usage --by session` 的 `title` / `who` 是 `—` | 那个会话不在 `/api/session/list` 里（已归档 / 已删除 / 还没物化）：id 仍可拷贝，展示素材不猜 |
-| `wing usage --session` 报 `session not found` | 404 = 目录与审计表都没有这个 id；若是老网关（路由都没有），文案会改说 `does not serve /api/usage` |
+| `wing usage --session` 报 `session not found` | 404 = 目录与审计表都没有这个 id；路由本身不存在时文案改说 `does not serve /api/usage` |
 
 ## 10. CLI（`wing usage` 与 `wing info` 的用量块）
 
@@ -250,7 +250,7 @@ CLI 在命令启动时采样一次**客户端本地日期**。`today`、`yesterd
 标题（范围 + 周数）、热力图、`active days · streak · longest`、`today`、`who`（`me` / `agents` + `total`）与 `model` 两张表。
 `streak` 以 CLI 启动日为基准。`today` 行仅在同一天位于响应窗口内**且**有活动时显示。
 `range.data_since` 晚于 `range.since` 时打一行
-`token / call / message audit starts …; earlier days have no readings`（字段缺席 = 老网关，不打印）。
+`token / call / message audit starts …; earlier days have no readings`（字段缺席 = 审计起点未知，不打印）。
 
 **记法**（本命令与退出摘要；其它子命令的表头尚未 sweep）：表头与行标签小写（全大写难
 辨识）；token 用 `k / M / B / T` 紧凑记法、保留**两位**小数（`1.36B` / `120.50k`）；命中率

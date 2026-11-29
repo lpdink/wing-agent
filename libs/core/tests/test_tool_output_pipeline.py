@@ -23,7 +23,7 @@ from wing.event import ToolCallResultEvent
 from wing.event_bus import event_bus
 from wing.hooks import hooks
 from wing.media import MediaAccess, estimate_image_tokens
-from wing.schema import ChainNode, MediaRef, Message, ToolCall, ToolOutput
+from wing.schema import ChainNode, MediaRef, Message, TextBlock, ToolCall, ToolOutput
 from wing.session import serialize_message
 from wing.store import FileSessionStore
 from wing.store.memory import MemoryMessageLog
@@ -269,23 +269,25 @@ class TestPersistence:
         tracked.append(
             Message(role="tool", tool_call_id="c", content="x", media=[_REF])
         )
-        tracked.extend([Message(role="assistant", content="ok")])
+        tracked.extend(
+            [Message(role="assistant", content_blocks=[TextBlock(text="ok")])]
+        )
 
         loaded = TrackedList.load(log, Message)
         msgs = [m for m in loaded.active_chain if isinstance(m, Message)]
         assert msgs[0].media == [_REF]
         assert msgs[1].media is None
 
-    def test_legacy_record_without_media_loads(self):
-        """旧会话（无 media 键）必须照常加载。"""
+    def test_record_without_media_key_loads(self):
+        """无媒体消息的记录里没有 `media` 键（缺席即默认）——照常加载。"""
         log = MemoryMessageLog()
         log.append(
-            [{"role": "tool", "content": "old", "tool_call_id": "c", "uuid": "u1"}]
+            [{"role": "tool", "content": "out", "tool_call_id": "c", "uuid": "u1"}]
         )
         loaded = TrackedList.load(log, Message)
         msgs = [m for m in loaded.active_chain if isinstance(m, Message)]
         assert len(msgs) == 1
-        assert msgs[0].content == "old"
+        assert msgs[0].content == "out"
         assert msgs[0].media is None
 
     def test_message_validate_without_media_key(self):
@@ -294,7 +296,9 @@ class TestPersistence:
 
     def test_assistant_message_accepts_media_field(self):
         """assistant 消息也接受 media 字段（预留 user/assistant 的形态宽容）。"""
-        msg = Message(role="assistant", content="hi", media=[_REF])
+        msg = Message(
+            role="assistant", content_blocks=[TextBlock(text="hi")], media=[_REF]
+        )
         assert msg.media == [_REF]
         assert msg.content == "hi"
 

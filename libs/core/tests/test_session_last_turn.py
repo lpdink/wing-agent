@@ -1,6 +1,6 @@
 """收口事实（``last_turn_end`` / ``last_turn_subtype``）——落盘、投影与顺序红线。
 
-锚点（任务书 §数据模型 / §写点）：
+锚点：
 
 - 写点搭 ``_on_usage_event`` 的 ``TurnResultEvent`` 分支既有 flush 便车：回合收口
   即落盘，每轮零新增写盘；
@@ -81,17 +81,17 @@ def test_metadata_round_trip_and_none_exclusion(tmp_path: Path):
     assert "last_turn_subtype" not in raw_none
 
 
-def test_legacy_metadata_without_fields_reads_none(tmp_path: Path):
-    """旧文件（引入前的形态）读出的就是 None（不发明数字、不冒充已完成）。"""
+def test_metadata_without_turn_fields_reads_none(tmp_path: Path):
+    """没有这两个字段的 metadata（会话从没跑完一轮）读出的就是 None。"""
     store = FileSessionStore(tmp_path / "sessions")
-    session_dir = store._root / "sess-legacy"
+    session_dir = store._root / "sess-unsettled"
     session_dir.mkdir(parents=True)
     (session_dir / "metadata.json").write_text(
         json.dumps({"session_name": "old", "last_interaction": "2025-01-01T00:00:00"}),
         encoding="utf-8",
     )
 
-    metadata = store.load_metadata("sess-legacy")
+    metadata = store.load_metadata("sess-unsettled")
     assert metadata is not None
     assert metadata.last_turn_end is None
     assert metadata.last_turn_subtype is None

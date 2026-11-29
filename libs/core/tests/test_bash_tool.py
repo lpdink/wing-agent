@@ -16,6 +16,7 @@ import pytest
 
 from _support import wait_until_async
 from wing.schema import ToolError
+from wing.event import ASK_CANCEL_TOKEN, UNANSWERED_ANSWER
 from wing.tools.builtin.bash import (
     FEEDBACK_TIMEOUT,
     _drain_pipes,
@@ -116,27 +117,31 @@ class TestExecuteShellRouting:
         assert "safe" in result and ctx.asks == []
 
     async def test_dangerous_command_asks_before_running(self, tmp_path):
-        ctx = _StubCtx(yolo=False, cwd=tmp_path, answers=["y"])
+        ctx = _StubCtx(yolo=False, cwd=tmp_path, answers=["Dangerous command: y"])
 
         result = await execute_shell("echo confirmed", ctx=ctx)
 
         assert "confirmed" in result
         ((event, timeout),) = ctx.asks
         assert timeout == FEEDBACK_TIMEOUT
-        assert event.required is True
-        assert "Dangerous command detected" in event.question
-        assert "echo confirmed" in event.question
+        ((question,),) = [event.questions]
+        assert question["id"] == "dangerous_command"
+        assert question["header"] == "Dangerous command"
+        assert question["multiSelect"] is False
+        assert [o["label"] for o in question["options"]] == ["y", "n", "yolo"]
+        assert "Dangerous command detected" in question["question"]
+        assert "echo confirmed" in question["question"]
 
 
 class TestDangerousCommandAnswers:
     async def test_no_rejects_command(self, tmp_path):
-        ctx = _StubCtx(cwd=tmp_path, answers=["n"])
+        ctx = _StubCtx(cwd=tmp_path, answers=["Dangerous command: n"])
 
         with pytest.raises(ToolError, match="Command rejected by user"):
             await execute_shell("echo nope", ctx=ctx)
 
     async def test_yolo_answer_enables_yolo_and_runs(self, tmp_path):
-        ctx = _StubCtx(cwd=tmp_path, answers=["yolo"])
+        ctx = _StubCtx(cwd=tmp_path, answers=["Dangerous command: yolo"])
 
         result = await execute_shell("echo yolo-run", ctx=ctx)
 
@@ -144,14 +149,15 @@ class TestDangerousCommandAnswers:
         assert ctx.yolo is True  # 记忆到会话，后续命令不再询问
 
     async def test_invalid_answer_reprompts(self, tmp_path):
-        ctx = _StubCtx(cwd=tmp_path, answers=["maybe", "Y"])
+        ctx = _StubCtx(cwd=tmp_path, answers=["maybe", "Dangerous command: y"])
 
         result = await execute_shell("echo retried", ctx=ctx)
 
         assert "retried" in result
         assert len(ctx.asks) == 2
-        assert ctx.asks[0][0].question.startswith("⚠️ Dangerous command detected")
-        assert ctx.asks[1][0].question == "⚠️ Please choose one of the options."
+        first, second = (ask[0].questions[0]["question"] for ask in ctx.asks)
+        assert first.startswith("⚠️ Dangerous command detected")
+        assert second == "⚠️ Please choose one of the options."
 
     async def test_feedback_timeout_fails_closed(self, tmp_path):
         ctx = _StubCtx(cwd=tmp_path, answers=asyncio.TimeoutError())
@@ -162,16 +168,51 @@ class TestDangerousCommandAnswers:
     @pytest.mark.parametrize(
         ("raw", "expected"),
         [
-            ("y", "y"),
-            (" Y ", "y"),
-            ("N", "n"),
-            ("YOLO", "yolo"),
+            # 唯一契约：`header: answer`（单问题也一行）
+            ("Dangerous command: y", "y"),
+            ("Dangerous command:  Y ", "y"),
+            ("Dangerous command: N", "n"),
+            ("Dangerous command: YOLO", "yolo"),
+            # 裸 token 是已退役的面板回写格式，不再接受
+            ("y", None),
+            ("YOLO", None),
             ("yes", None),
             ("", None),
         ],
     )
     async def test_parse_feedback(self, raw, expected):
         assert _parse_feedback(raw) == expected
+
+    async def test_panel_shaped_answer_is_accepted(self, tmp_path):
+        """面板回写 `header: answer`（questions 形态的逐字契约）同样生效。"""
+        ctx = _StubCtx(cwd=tmp_path, answers=["Dangerous command: y"])
+
+        result = await execute_shell("echo panel-answer", ctx=ctx)
+
+        assert "panel-answer" in result
+        assert ctx.yolo is False
+
+    async def test_cancel_rejects_command(self, tmp_path):
+        """用户取消提问 → 命令不执行（最保守归宿，等价于拒绝）。"""
+        ctx = _StubCtx(cwd=tmp_path, answers=[ASK_CANCEL_TOKEN])
+
+        with pytest.raises(ToolError, match="Command rejected by user"):
+            await execute_shell("echo cancelled", ctx=ctx)
+
+    async def test_unanswered_confirm_rejects_without_reprompting(self, tmp_path):
+        """「未答」（取消卡片 / 跳过本题）按拒绝收场，不重问。
+
+        ACP 回退路径上客户端取消 permission 卡片、或选 Skip，回写的都是这个占位；
+        判成「答错」会重问同一张卡——用户再取消就成死循环。
+        """
+        ctx = _StubCtx(
+            cwd=tmp_path, answers=[f"Dangerous command: {UNANSWERED_ANSWER}"]
+        )
+
+        with pytest.raises(ToolError, match="Command rejected by user"):
+            await execute_shell("echo unanswered", ctx=ctx)
+
+        assert len(ctx.asks) == 1
 
 
 # ── 执行：成功 / 失败 / 超时 / 异常 ────────────────────────────

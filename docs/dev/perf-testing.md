@@ -52,7 +52,7 @@ job 只在基础设施故障时红（构建/测量失败、报告渲染失败）
 
 ## 2. 四个套件与指标
 
-契约（冻结，见任务书 §1–§4）：suite CLI 是
+契约（冻结）：suite CLI 是
 `<python> scripts/perf/suite_<name>.py --side <side.json> --out <out.json> --round <n> [--quick]`；
 输出 JSON 是 `{suite, side, round, ok, error, metrics, samples, meta{duration_s,notes,config}}`；
 指标 id 是 `<suite>.<case...>.<stat><unit>`，单位后缀 `_ns/_us/_ms/_ratio/_pct`。

@@ -18,13 +18,12 @@
 │   ├── sessions/       会话持久化（metadata + history.jsonl + aux）
 │   │                   ├── <sid>/media/   会话私有图片媒体对象（内容寻址，session 自包含）
 │   │                   ├── <sid>/files/   会话私有用户文件（按名寻址；同名异字节带 -N 后缀）
-│   │                   ├── .media/        遗留共享媒体池（只读：老会话引用回退读取 + 物化；不删不写）
 │   │                   └── .archive/      归档区（index.json 索引 + 被归档会话目录；纯 rename，字节不变）
 │   ├── wing.db         进程级 SQLite（WAL）：审计行 audit_llm_call / audit_tool_call /
 │   │                   audit_compaction / audit_user_message + 会话目录 session_catalog
 │   │                   + 唤醒触发器 wake_trigger + 缓存账本 cache_call / cache_segment
 │   │                   （+ wing.db-wal / -shm 运行时旁文件；表结构与降级语义见下）
-│   └── metrics.json    **【废止】** 旧指标聚合（历史文件不再读也不再写，可自行删除）
+│   └── metrics.json    **【废止】**（历史文件不再读也不再写，留在原地）
 └── tui/
     ├── config.yaml     TUI 配置（colors / layout / rendering / api_key；`wing tui --dump-config` 输出它的规范形，密文默认掩码）
     ├── config.yaml.bak 最近一次保存前的原文（同上）
@@ -88,7 +87,7 @@ schema 之外的未知键**保留并写回**（前向兼容）。
 
 | 键 | 说明 |
 |----|------|
-| `providers` | LLM provider 列表（**必填非空**）。每项声明 `protocol: openai \| anthropic`、`base_url`、`api_key`，以及超时（`timeout_first_chunk` = **响应头**超时、`timeout_total` = 总时长；另有硬编码 120s 的**响应体停滞**判定，见 `provider/transport.py` 的 `STREAM_IDLE_TIMEOUT`——响应头到达后两次读取间隔超过它即判停滞并走 `with_retry`）、重试（`max_retries` / `max_retry_delay`）、连接池（`max_connections`：单 provider 的并发连接上限，**默认 2000** / keepalive 取 `min(该值, 20)`；显式写 `null` 才是 httpx 默认池的 100 —— 容量依据见 [capacity.md](capacity.md) §3.1；SSE 是长连接，超上限的调用在本地池排队，表现为首帧延迟——排队时长计入 `timeout_first_chunk`，超过它即按首块超时失败并重试）、`explicit_cache_mode`、`reasoning_effort`、`extra_body` 等；Anthropic 需 `max_tokens` / `anthropic_version`。`models`（**必填非空**）= 模型目录的**唯一来源**（远端 `/models` 发现已退役），三种声明形态：字符串 `- dfmodel`（id = name，存量零改动）/ `name: dfmodel-2026`（id = name）/ `id: ds-flash` + `name: dfmodel-2026`（显式 id = 全局唯一**引用词**，`agents[].model` / 协议 / metadata 引用它，id 缺省 = name）；可选 `display_name`（展示名，缺省前端回落 name）/ `description` / `capabilities: {vision: true}`（未声明 = text-only，键名拼错静默忽略）/ `context_window_tokens`（上下文窗口，默认 256000）/ `keep_recent_tokens`（压缩保留区，默认 50000）——后两者是压缩双阈值的**唯一来源**，跟随当前模型（换模型即换阈值）。**id 跨 provider 全局唯一**（冲突即加载失败，错误含修复示例）；同 provider 内 `name` 唯一。图片相关：`image_delivery`（`inline \| followup`，缺省按协议：openai → followup、anthropic → inline）、`image_max_bytes`（单图请求期兜底，见 [media-images.md](media-images.md)） |
+| `providers` | LLM provider 列表（**必填非空**）。每项声明 `protocol: openai \| anthropic`、`base_url`、`api_key`，以及超时（`timeout_first_chunk` = **响应头**超时、`timeout_total` = 总时长；另有硬编码 120s 的**响应体停滞**判定，见 `provider/transport.py` 的 `STREAM_IDLE_TIMEOUT`——响应头到达后两次读取间隔超过它即判停滞并走 `with_retry`）、重试（`max_retries` / `max_retry_delay`）、连接池（`max_connections`：单 provider 的并发连接上限，**默认 2000** / keepalive 取 `min(该值, 20)`；显式写 `null` 才是 httpx 默认池的 100 —— 容量依据见 [capacity.md](capacity.md) §3.1；SSE 是长连接，超上限的调用在本地池排队，表现为首帧延迟——排队时长计入 `timeout_first_chunk`，超过它即按首块超时失败并重试）、`explicit_cache_mode`、`reasoning_effort`、`extra_body` 等；Anthropic 需 `max_tokens` / `anthropic_version`。`models`（**必填非空**）= 模型目录的**唯一来源**（远端 `/models` 发现已退役），每项是对象：`name: dfmodel-2026`（id = name）/ `id: ds-flash` + `name: dfmodel-2026`（显式 id = 全局唯一**引用词**，`agents[].model` / 协议 / metadata 引用它，id 缺省 = name）；可选 `display_name`（展示名，缺省前端回落 name）/ `description` / `capabilities: {vision: true}`（未声明 = text-only，键名拼错静默忽略）/ `context_window_tokens`（上下文窗口，默认 256000）/ `keep_recent_tokens`（压缩保留区，默认 50000）——后两者是压缩双阈值的**唯一来源**，跟随当前模型（换模型即换阈值）。**id 跨 provider 全局唯一**（冲突即加载失败，错误含修复示例）；同 provider 内 `name` 唯一。图片相关：`image_delivery`（`inline \| followup`，缺省按协议：openai → followup、anthropic → inline）、`image_max_bytes`（单图请求期兜底，见 [media-images.md](media-images.md)） |
 | `agents` | Agent 模板列表（**必填**）：`model`（引用 `providers[].models` 的 **id**；配置加载期校验，查不中即失败并列出 available ids + 调用名提示）、`default`、`system_prompt`、`tools`、`skills` / `rules` glob。`provider` 字段已删除——写了被**静默忽略**（pydantic `extra="ignore"`，不报错、不 warning）；`context_window_tokens` / `keep_recent_tokens` 已迁到模型声明，写在 agent 里同样被静默忽略 |
 | `hooks` | Hook 文件 glob |
 | `safe_command_patterns` | Bash 自动放行的正则（白名单外的命令默认拦截） |
@@ -108,7 +107,7 @@ schema 之外的未知键**保留并写回**（前向兼容）。
 
 ## TUI 配置（`~/.wing/tui/config.yaml`）
 
-`colors`（`preset` = `auto` | `dark` | `light` 选底色：`auto`（默认）在启动时探测终端背景，亮底用 `light`、暗底用 `dark`、探测不到用 `dark`；`dark` 是给暗底终端设计的一套 hex 灰阶 + cyan accent（旧名 `wing` 仍可读）；`light` 是同一套色相按白底校准；逐槽覆盖不改变 `appearance`；其余每个槽位键**覆盖该槽**：灰阶 `text` / `thinking` / `thinking_label`（思考块标题行）/ `tool_result` / `dim`，品牌与交互 `accent`，状态 `success` / `warning` / `danger`，markdown 角色 `heading`（标题）/ `strong`（加粗）/ `inline_code`（行内代码与未高亮代码块）/ `marker`（列表符、表头文字）/ `quote`（引文）/ `math`（公式），`surface`（用户消息底）与 diff 行背景 tint（`diff_add_bg` / `diff_del_bg` 及词级强调 `diff_*_bg_strong`），命名色或 24-bit hex 都行，非法值 warn 后回落该预设槽位；`heading_bright` 是唯一的**派生值**——跟着 `heading` 提亮（亮底终端反向压深），不是 YAML 键）、`layout`（会话侧栏与输入区 / 弹窗 / 工具输出的行数上限）、`rendering`、`api_key`（网关鉴权，空则不发送；**密文**——面板只写不回显、`--dump-config` 默认掩码，见下）。调色 / 对色用 `cargo run -p wing --example theme_preview`（整条 transcript 的真 cell 画廊，`--preset` 切预设、`--html` 导出）。
+`colors`（`preset` = `auto` | `dark` | `light` 选底色：`auto`（默认）在启动时探测终端背景，亮底用 `light`、暗底用 `dark`、探测不到用 `dark`；`dark` 是给暗底终端设计的一套 hex 灰阶 + cyan accent；`light` 是同一套色相按白底校准；逐槽覆盖不改变 `appearance`；其余每个槽位键**覆盖该槽**：灰阶 `text` / `thinking` / `thinking_label`（思考块标题行）/ `tool_result` / `dim`，品牌与交互 `accent`，状态 `success` / `warning` / `danger`，markdown 角色 `heading`（标题）/ `strong`（加粗）/ `inline_code`（行内代码与未高亮代码块）/ `marker`（列表符、表头文字）/ `quote`（引文）/ `math`（公式），`surface`（用户消息底）与 diff 行背景 tint（`diff_add_bg` / `diff_del_bg` 及词级强调 `diff_*_bg_strong`），命名色或 24-bit hex 都行，非法值 warn 后回落该预设槽位；`heading_bright` 是唯一的**派生值**——跟着 `heading` 提亮（亮底终端反向压深），不是 YAML 键）、`layout`（会话侧栏与输入区 / 弹窗 / 工具输出的行数上限）、`rendering`、`api_key`（网关鉴权，空则不发送；**密文**——面板只写不回显、`--dump-config` 默认掩码，见下）。调色 / 对色用 `cargo run -p wing --example theme_preview`（整条 transcript 的真 cell 画廊，`--preset` 切预设、`--html` 导出）。
 
 `rendering` 的键：
 
@@ -147,7 +146,7 @@ TUI 配置使用 `config/catalog.rs::interface_catalog()` 声明。配置入口�
 - **手写文件**（仍然支持）：外部改动在面板 `R` 重新载入时读入。
 - **拖动会话侧栏分隔线**在松手时更新一个宽度值，保留文件中的注释和其他键。配置保存使用 `.config.yaml.lock` 串行化协作写入，检测到冲突时提示重试。
 
-> 颜色槽「注释掉的默认值」是 `preset: wing` 下的值；改 `preset` 后它们仅供参考（不随预设重算）。
+> 颜色槽「注释掉的默认值」是 `preset: dark` 下的值；改 `preset` 后它们仅供参考（不随预设重算）。
 > 取消注释 = 一份合法值：嵌套块（`colors:` / `paste:` 等）也是整块注释的，取消整块即可。
 
 > `gateway.host/port` 只影响独立启动 `wing-gateway` 的场景；Rust TUI 读的是 backend config，不会读 TUI config 里的网关地址。
@@ -156,7 +155,7 @@ TUI 配置使用 `config/catalog.rs::interface_catalog()` 声明。配置入口�
 
 ## 日志策略（前后端统一）
 
-- 双方都按**本地日期**一天一个文件：`wing_YYYY-MM-DD.log`，append 模式打开——网关 / TUI 重启绝不截断或分裂日志；启动与每次轮转时 prune 7 天前的文件（含遗留命名）。
+- 双方都按**本地日期**一天一个文件：`wing_YYYY-MM-DD.log`，append 模式打开——网关 / TUI 重启绝不截断或分裂日志；启动与每次轮转时 prune 7 天前的文件。TUI 侧只认自己写出的命名，目录里的其它文件不读不删。
 - 后端日志在 `~/.wing/core/logs/`（`new.log` 始终指向活跃后端日志）；TUI 日志在 `~/.wing/tui/logs/`（命名相同，**无**符号链接）。
 - 日志初始化是显式的：网关 CLI（`wing-gateway` → `wing.common.logger.setup_logger`）与 `wing` 二进制（`cmd::dispatch` 入口统一初始化，TUI / stdio / 全部编排子命令共用同一份 `util/logging.rs`，幂等）在启动时挂 handler。**import `wing` 没有任何日志副作用**——测试与脚本永远不会在 `~/.wing` 创建文件。
 - 网关 lifespan 里把 asyncio 未处理异常的兜底接进 wing 日志：`asyncio unhandled: message=… task=…`（带 traceback），随后原样转发给原处理器（stderr 行为不变）——「Task exception was never retrieved / Task was destroyed but it is pending」这类暗角不再只沉在 `gateway.log`（`common/logger.py::install_loop_exception_logger`）。

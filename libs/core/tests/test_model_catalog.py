@@ -1,14 +1,13 @@
 """model-id 目录（id 空间）测试——``ModelSpec.id`` / 全局唯一 / 解析入口 / 错误文案。
 
-锁定行为（任务书 01 步骤 Verification 的 ①–⑩、⑫）：
+锁定行为：
 
-- effective id = ``spec.id or spec.name``：存量字符串 / ``{name, display_name}`` 形态
-  零改动可用；
+- effective id = ``spec.id or spec.name``：``{name, display_name}`` 是唯一声明形态；
 - id 跨 provider **全局唯一**（冲突即加载失败，错误含两个 provider 名 + 修复示例）；
 - ``providers[].models`` 非空、``agents[].model ∈ id 空间``（错误文案 = C7）；
 - id 校验：首尾空白 / 控制字符 / 空串 / 超长拒绝，``:`` ``/`` ``@`` 放行；
 - 解析 = **单键查表**：``find_model`` 命中 / 未命中二值（无候选集合、无优先级、无回落）；
-- ``identify`` 是反查（旧数据迁移 / 补 id 用），未命中 None；
+- ``identify`` 是反查（补 id 用），未命中 None；
 - ``get_provider`` 必填 name（「默认 provider」概念已消灭）；
 - 远端 ``/models`` 发现零残留（ABC / 池都没有对应能力）。
 """
@@ -59,10 +58,10 @@ def _config(*providers: ProviderConfig, agent_model: str = "m") -> Config:
 class TestModelIdDeclaration:
     """``ModelSpec.id`` 的形态与取值域。"""
 
-    def test_legacy_forms_keep_id_equal_to_name(self):
-        """存量两形态（字符串 / {name, display_name}）零改动：effective id = name。"""
+    def test_bare_forms_keep_id_equal_to_name(self):
+        """没有显式 id 的声明：effective id = name。"""
         provider = _provider(
-            models=["dfmodel", {"name": "sd-x", "display_name": "SD X"}]
+            models=[{"name": "dfmodel"}, {"name": "sd-x", "display_name": "SD X"}]
         )
         assert provider.model_specs()[0].effective_id == "dfmodel"
         assert provider.model_specs()[1].effective_id == "sd-x"
@@ -89,7 +88,7 @@ class TestModelIdDeclaration:
         `require_model` 的 trim 语义——不会出现「配置加载通过、运行期构造报未知」。
         """
         config = Config(
-            providers=[_provider("p", models=["m"])],
+            providers=[_provider("p", models=[{"name": "m"}])],
             agents=[AgentConfig(name="default", model="  m  ")],
         )
         resolved = config.require_model(config.agents[0].model)
@@ -100,7 +99,7 @@ class TestModelIdDeclaration:
         """空白变体只在「trim 后命中」时合法：查不中时加载与解析给同一条错。"""
         with pytest.raises(ValueError, match="unknown model id ' ghost '"):
             Config(
-                providers=[_provider("p", models=["m"])],
+                providers=[_provider("p", models=[{"name": "m"}])],
                 agents=[AgentConfig(name="default", model=" ghost ")],
             )
 
@@ -109,7 +108,7 @@ class TestModelIdDeclaration:
         provider = _provider(
             models=[
                 ModelSpec(id="ds-flash", name="dfmodel-2026", display_name="Flash"),
-                "plain",
+                ModelSpec(name="plain"),
             ]
         )
         config = _config(provider, agent_model="ds-flash")
@@ -167,8 +166,8 @@ class TestCatalogValidation:
         with pytest.raises(ValueError) as failure:
             Config(
                 providers=[
-                    _provider("dashscope", models=["gpt-4o"]),
-                    _provider("azure", models=["gpt-4o"]),
+                    _provider("dashscope", models=[{"name": "gpt-4o"}]),
+                    _provider("azure", models=[{"name": "gpt-4o"}]),
                 ],
                 agents=[AgentConfig(name="default", model="gpt-4o")],
             )
@@ -193,7 +192,7 @@ class TestCatalogValidation:
             )
 
     def test_duplicate_id_within_one_provider_names_it_once(self):
-        """同一 provider 内两条声明撞 id：错误信息只说一次 provider（N4）。
+        """同一 provider 内两条声明撞 id：错误信息只说一次 provider。
 
         跨 provider 的模板（"... provider 'a' and provider 'b'"）落到单 provider
         场景会读成 bug（'a' and 'a'）；这里换成 "declared twice by provider 'a'"，修复示例不变。
@@ -201,7 +200,10 @@ class TestCatalogValidation:
         with pytest.raises(ValueError) as failure:
             Config(
                 providers=[
-                    _provider("a", models=["x", ModelSpec(id="x", name="y")]),
+                    _provider(
+                        "a",
+                        models=[ModelSpec(name="x"), ModelSpec(id="x", name="y")],
+                    ),
                 ],
                 agents=[AgentConfig(name="default", model="x")],
             )
@@ -216,7 +218,7 @@ class TestCatalogValidation:
         """跨 provider 同名**调用名**合法：只要 id 不同（各自可切换）。"""
         config = Config(
             providers=[
-                _provider("a", models=["shared-name"]),
+                _provider("a", models=[{"name": "shared-name"}]),
                 _provider("b", models=[ModelSpec(id="b-shared", name="shared-name")]),
             ],
             agents=[AgentConfig(name="default", model="shared-name")],
@@ -255,7 +257,7 @@ class TestCatalogValidation:
     def test_agents_provider_field_is_ignored_not_validated(self):
         """``agents[].provider`` 已删除：写了不报错、不做引用校验。"""
         config = Config(
-            providers=[_provider("a", models=["m"])],
+            providers=[_provider("a", models=[{"name": "m"}])],
             agents=[
                 AgentConfig(name="default", model="m", provider="ghost")  # ty: ignore[pydantic-discarded-extra-argument]
             ],
@@ -278,7 +280,7 @@ class TestResolveEntryPoints:
                 _provider(
                     "local",
                     models=[
-                        "dfmodel",
+                        ModelSpec(name="dfmodel"),
                         ModelSpec(
                             id="ds-flash",
                             name="sonnet",
@@ -334,7 +336,8 @@ class TestResolveEntryPoints:
     def test_unknown_message_truncates_available_ids(self):
         """available ids 超过 10 个截断为前 10 + ``…``。"""
         config = _config(
-            _provider("p", models=[f"m{i}" for i in range(12)]), agent_model="m0"
+            _provider("p", models=[ModelSpec(name=f"m{i}") for i in range(12)]),
+            agent_model="m0",
         )
         message = config.describe_unknown_model("ghost")
         assert "available ids: m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, …" in message
@@ -377,12 +380,12 @@ class TestResolveEntryPoints:
 
 
 # ============================================================
-# 存量配置零改动 + 远端发现零残留
+# 配置加载 + 远端发现零残留
 # ============================================================
 
 
-class TestLegacyConfigStillLoads:
-    """存量配置（声明里没有 id）经真实加载路径零改动可加载。"""
+class TestModelConfigFileLoads:
+    """没有显式 id 的模型声明（id 缺省 = 调用名）经真实加载路径可加载。"""
 
     @pytest.fixture(autouse=True)
     def _reset(self):
@@ -390,27 +393,28 @@ class TestLegacyConfigStillLoads:
         yield
         reset_config()
 
-    def test_legacy_config_file_loads(self):
-        legacy = {
+    def test_model_config_file_loads(self):
+        plain = {
             "providers": [
                 {
                     "name": "default",
                     "base_url": "https://api.example.com/v1",
                     "api_key": "k",
-                    "models": ["dfmodel", {"name": "sd-x", "display_name": "SD X"}],
+                    "models": [
+                        {"name": "dfmodel"},
+                        {"name": "sd-x", "display_name": "SD X"},
+                    ],
                 }
             ],
             "agents": [
                 {
                     "name": "default",
                     "model": "dfmodel",
-                    # 已删除字段：用户继续写，静默忽略
-                    "provider": "default",
                 }
             ],
         }
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            yaml.dump(legacy, f)
+            yaml.dump(plain, f)
             temp_path = f.name
         try:
             with mock.patch(
@@ -424,12 +428,22 @@ class TestLegacyConfigStillLoads:
         assert declared is not None and declared.name == "sd-x"
         assert config.agents[0].model == "dfmodel"
 
-    def test_cross_provider_legacy_collision_fails_at_load(self):
-        """存量配置里的隐性冲突（两个 provider 都只写裸名）现在会加载失败。"""
+    def test_cross_provider_duplicate_id_fails_at_load(self):
+        """两个 provider 都只写裸名时的隐性冲突（同名 id）在加载期失败。"""
         collision = {
             "providers": [
-                {"name": "a", "base_url": "http://a", "api_key": "k", "models": ["m"]},
-                {"name": "b", "base_url": "http://b", "api_key": "k", "models": ["m"]},
+                {
+                    "name": "a",
+                    "base_url": "http://a",
+                    "api_key": "k",
+                    "models": [{"name": "m"}],
+                },
+                {
+                    "name": "b",
+                    "base_url": "http://b",
+                    "api_key": "k",
+                    "models": [{"name": "m"}],
+                },
             ],
             "agents": [{"name": "default", "model": "m"}],
         }

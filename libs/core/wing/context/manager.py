@@ -20,6 +20,7 @@ from wing.schema import (
     ChainNode,
     LLMUsage,
     Message,
+    TextBlock,
     Tool,
 )
 from wing.schema.cache import (
@@ -621,7 +622,7 @@ class ContextManager:
 
         compact_node = Message(
             role="assistant",
-            content=pc.compact_content,
+            content_blocks=[TextBlock(text=pc.compact_content)],
             parent_uuid=None,
             unzip_last_uuid=pc.end_uuid,
         )
@@ -738,7 +739,7 @@ class ContextManager:
         last_compressed_uuid = msgs[-1].uuid if msgs else None
         compact_node = Message(
             role="assistant",
-            content=compacted.content,
+            content_blocks=[TextBlock(text=compacted.content or "")],
             parent_uuid=None,
             unzip_last_uuid=last_compressed_uuid,
         )
@@ -864,8 +865,8 @@ class ContextManager:
         读法：**所有可解析边界里最靠后的那个起点**（不是"链序最后一条"——压缩节点在
         链序上位于保留区之前，把起点往回拉会复活保留区里压缩前的 usage）。最后一条
         边界不可解析（被 rewind 剪断 / 日志损坏）→ 一条都不采信：无法证明任何一条
-        usage 度量在当前窗口上。链上没有任何边界（本字段引入之前的存量记录）→ 整链
-        可采信，即历史口径。
+        usage 度量在当前窗口上。链上没有任何边界（从未压缩 / rewind 的会话）→ 整链可采信，
+        即历史口径。
         """
         positions = {node.uuid: index for index, node in enumerate(chain)}
         start = 0
@@ -913,7 +914,7 @@ class ContextManager:
         过滤策略归属后端单点（前端只做能力分发，不编码"某类不得渲染"）：
         - 仅事实类事件（`FACT_EVENTS`，与 persist 标记同处一文件）下发；
           存量日志里已写入的孪生记录（tool_call_result / llm_call_metrics）
-          能加载进链但不在集合中，自然不下发（零迁移，前向容忍）；
+          能加载进链但不在集合中，自然不下发；
         - `AskEvent` 额外按 `pending_ask_ids` 过滤——只下发**仍挂起**的提问
           （已答/已失效的 ask 重放会渲染出活的 Ask 卡，用户回答进虚空）。
           pending_ask_ids 为 None 时不下发任何 ask（调用方未提供待答集合）。
@@ -999,12 +1000,17 @@ class ContextManager:
             # 上下文事实行——provider 审计字段（usage / stop_reason）不复制，
             # 与 `HistoryView.message_semantics` 的比较口径同源（红线场景
             # `scenarios/test_rewind.py` 逐键钉住）。
+            # assistant 的三份扁平字段是 content_blocks 的派生物（不是存储值
+            # ——照抄会给它喂重复入参，schema 直接拒绝）。
+            stored_flat = parent_msg.role != "assistant"
             rewind_msg = Message(
                 role=parent_msg.role,
-                content=parent_msg.content,
-                reasoning_content=parent_msg.reasoning_content,
+                content=parent_msg.content if stored_flat else None,
+                reasoning_content=(
+                    parent_msg.reasoning_content if stored_flat else None
+                ),
                 content_blocks=parent_msg.content_blocks,
-                tool_calls=parent_msg.tool_calls,
+                tool_calls=parent_msg.tool_calls if stored_flat else None,
                 tool_call_id=parent_msg.tool_call_id,
                 media=parent_msg.media,
                 parent_uuid=parent_msg.parent_uuid,

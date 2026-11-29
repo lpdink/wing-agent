@@ -19,11 +19,11 @@ from wing_probe import Probe, ToolCall, Turn
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 DESCRIBED_MODEL = "probe/bash-description-arg"
-LEGACY_MODEL = "probe/bash-legacy-purpose-arg"
+EXTRA_ARG_MODEL = "probe/bash-extra-purpose-arg"
 
 #: workspace 证据：命令真的跑过。
 DESCRIBED_FILE = "described.txt"
-LEGACY_FILE = "legacy-purpose.txt"
+EXTRA_ARG_FILE = "purpose-arg.txt"
 
 
 def _bash_function_schema(probe: Probe, model: str) -> dict:
@@ -86,28 +86,28 @@ async def test_bash_schema_exposes_description_param(probe: Probe) -> None:
     session.history.assert_tool_pairing()
 
 
-@pytest.mark.probe_env(models=[LEGACY_MODEL])
+@pytest.mark.probe_env(models=[EXTRA_ARG_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_bash_call_with_legacy_purpose_arg_still_executes(probe: Probe) -> None:
+async def test_bash_call_with_extra_purpose_arg_still_executes(probe: Probe) -> None:
     """沿用旧字段名 ``purpose`` 的调用不因改名炸掉（容忍契约）。
 
     WHEN 剧本按改名前的习惯发一次带 ``purpose`` 的 Bash 调用
     THEN 调用照常执行（附加参数被签名过滤消化）、无 error、落盘链完整。
     """
     probe.register(
-        LEGACY_MODEL,
+        EXTRA_ARG_MODEL,
         Turn.of(
             tool_calls=[
                 ToolCall(
                     "Bash",
-                    {"command": f"printf ok > {LEGACY_FILE}", "purpose": "旧字段名"},
+                    {"command": f"printf ok > {EXTRA_ARG_FILE}", "purpose": "旧字段名"},
                 )
             ]
         ),
         Turn.of(text="done"),
     )
-    session = await probe.session(model=LEGACY_MODEL, yolo=True)
+    session = await probe.session(model=EXTRA_ARG_MODEL, yolo=True)
 
     result = await session.chat("write the file")
     assert result.data["subtype"] == "success", result.data
@@ -115,6 +115,6 @@ async def test_bash_call_with_legacy_purpose_arg_still_executes(probe: Probe) ->
     tool_result = session.watch.events("tool_call_result")[0]
     assert tool_result.data["tool_success"] is True, tool_result.data
     session.watch.assert_never("error")
-    probe.files.assert_content(LEGACY_FILE, equals="ok")
+    probe.files.assert_content(EXTRA_ARG_FILE, equals="ok")
 
     session.history.assert_tool_pairing()

@@ -509,7 +509,7 @@ fn preset_node() -> SettingNode {
 fn preset_doc(preset: ColorPreset) -> &'static str {
     match preset {
         ColorPreset::Auto => {
-            "跟随终端：启动时探测背景明暗，亮底用 light、暗底用 wing，探测不到用 wing（默认）"
+            "跟随终端：启动时探测背景明暗，亮底用 light、暗底用 dark，探测不到用 dark（默认）"
         }
         ColorPreset::Dark => "为暗底终端设计的 hex 灰阶 + cyan accent",
         ColorPreset::Light => "为亮底终端设计的同一套色相（白底校准）",
@@ -1840,22 +1840,17 @@ mod tests {
         );
 
         // `Serialize` 的变体名（`Dark` / `Hidden` / `Off` / `Auto`）也读得回来——这是既有行为，
-        // 也正是"文件里已经写下的值原样输出"能 round-trip 的原因。旧名 `wing` / `terminal`
-        // 仍然可读（分别落到 `dark` / `auto`）。
+        // 也正是"文件里已经写下的值原样输出"能 round-trip 的原因；不认识的拼写回落到默认值
+        // （`Auto`）并记一条 warn。
         let parse = |yaml: &str| -> AppConfig { serde_yaml_ng::from_str(yaml).expect("yaml") };
         assert_eq!(
             parse("colors:\n  preset: Dark\n").colors.preset,
             ColorPreset::Dark
         );
         assert_eq!(
-            parse("colors:\n  preset: wing\n").colors.preset,
-            ColorPreset::Dark,
-            "旧名 wing = dark"
-        );
-        assert_eq!(
-            parse("colors:\n  preset: terminal\n").colors.preset,
+            parse("colors:\n  preset: neon\n").colors.preset,
             ColorPreset::Auto,
-            "已移除的 terminal 回落到 auto"
+            "不认识的拼写回落到 auto"
         );
         assert_eq!(
             parse("rendering:\n  thinking: Visible\n")

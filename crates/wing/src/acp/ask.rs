@@ -1,20 +1,16 @@
-//! Ask 映射：wing 的两类 `ask` 事件 → ACP 的正式交互面。
+//! Ask 映射：`ask` 事件（`questions` 形态）→ ACP 的正式交互面。
 //!
-//! 三径分流（形态判据 = `Ask` 事件的字段，沿用占位实现）：
+//! 两径分流：
 //!
-//! | 形态 | 出路 |
+//! | 情形 | 出路 |
 //! |------|------|
-//! | `required` + `choices`（Bash 危险命令确认，retired 形态） | `session/request_permission`：choices 恰为 `{y,n,yolo}` 时三选项友好映射（token 回写）；其它 choices 按 label 生成选项并回 label |
-//! | `questions`（AskUserQuestion，1–4 题） | `elicitation/create`（form 模式，**能力门控**） |
-//! | 同上但客户端无 elicitation 能力（或回 `-32601`） | 回退：逐题串行 `session/request_permission` |
+//! | 客户端有 elicitation 能力 | `elicitation/create`（form 模式，**能力门控**） |
+//! | 客户端无 elicitation 能力（或回 `-32601`） | 回退：逐题串行 `session/request_permission` |
 //!
 //! 答案经 WS `ClientRequest{content, tool_call_id}` 定向回写 feedback waiter，内容格式是
-//! **逐字契约**（常量直接复用 TUI 面板的 `shared::panels::ask`）：
-//!
-//! - `questions` 形态：每题一行 `header: answer`（header 空回退 id）；多选 label 以 `", "`
-//!   连接；未答 `(user did not answer)`；取消 `__wing_ask_cancelled__`；
-//! - Bash 形态：**裸 token**（`y` / `n` / `yolo`）——后端 `_parse_feedback` 只认这三个，
-//!   取消哨兵会被判成无效选项并**反复追问**（等价于把轮次挂到 6000s 超时）。
+//! **逐字契约**（常量直接复用 TUI 面板的 `shared::panels::ask`）：每题一行
+//! `header: answer`（header 空回退 id）；多选 label 以 `", "` 连接；未答
+//! `(user did not answer)`；取消 `__wing_ask_cancelled__`。
 //!
 //! 并发语义：ask 处理**就地 await** 在轮次事件循环里——同一会话至多一个在途
 //! agent→client 请求，后续 ask 留在会话事件缓冲里排队（与 TUI `ask_panels` 的 FIFO 队列
@@ -65,21 +61,6 @@ use super::session::SessionHub;
 // 常量
 // ============================================================
 
-/// Bash 确认的回写 token 之一：执行（`allow_once`）。
-const BASH_TOKEN_Y: &str = "y";
-
-/// Bash 确认的回写 token：执行并打开 yolo 模式（`allow_always`）。
-const BASH_TOKEN_YOLO: &str = "yolo";
-
-/// Bash 确认的回写 token：拒绝（`reject_once`）。也是**任何**异常结果的默认值。
-const BASH_TOKEN_N: &str = "n";
-
-/// Bash 危险命令确认的 token 集合（`bash.py` 的 `_DANGEROUS_CHOICES`）。
-///
-/// 只有 `choices` 恰好是这一组时才走友好映射（三选项 + 回 token）：后端
-/// `_parse_feedback` 只认这三个，别的词回过去会被判无效并反复追问。
-const DANGEROUS_CHOICES: [&str; 3] = [BASH_TOKEN_Y, BASH_TOKEN_N, BASH_TOKEN_YOLO];
-
 /// 回退路径里「跳过本题」选项的 `optionId`（`reject_once`）。
 const SKIP_OPTION_ID: &str = "__wing_skip__";
 
@@ -104,36 +85,19 @@ const OPTION_ID_PREFIX: &str = "__wing_opt_";
 const FREE_FORM_HINT: &str = "Type your answer";
 
 // ============================================================
-// 形态分类
+// 分类
 // ============================================================
 
-/// `ask` 事件的形态视图（借自事件字段）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AskView<'a> {
-    /// AskUserQuestion：`questions` 形态（1–4 题）。
-    Questions(&'a [AskQuestion]),
-    /// retired 单问题形态（`questions` 空 + `required` + `choices` 非空）：
-    /// Bash 危险命令确认，或未来别的「必须从这些 label 里选一个」的询问。
-    RequiredChoice {
-        /// 必须被选中的 label 集合（Bash 形态 = `["y","n","yolo"]`）。
-        choices: &'a [String],
-    },
-    /// 未分类形态（当前后端不会产生）：防御性回退（回取消哨兵，见 `resolve_with`）。
-    Unclassified,
-}
-
-/// 识别一条 `ask` 事件：返回 `(tool_call_id, 形态)`。
+/// 识别一条 `ask` 事件：返回 `(tool_call_id, questions)`。
 ///
 /// `None` = 不可应答（非 `ask` 事件 / 空 `tool_call_id`），已记日志。
 /// 空 id 的判据：后端 `ToolContext::ask_feedback` 恒注入非空 id
 /// （`_current_tool_call_id.get() or uuid.uuid4().hex`，`agent/core.py`），
 /// 空 id 只可能来自异常来源——回不了 waiter，跳过而不是瞎答。
-pub fn classify(event: &WingEvent) -> Option<(&str, AskView<'_>)> {
+pub fn classify(event: &WingEvent) -> Option<(&str, &[AskQuestion])> {
     let WingEvent::Ask {
         tool_call_id,
         questions,
-        choices,
-        required,
         ..
     } = event
     else {
@@ -143,14 +107,7 @@ pub fn classify(event: &WingEvent) -> Option<(&str, AskView<'_>)> {
         tracing::warn!("acp: ask event without a tool_call_id; dropped (cannot route an answer)");
         return None;
     }
-    let view = if !questions.is_empty() {
-        AskView::Questions(questions)
-    } else if *required && !choices.is_empty() {
-        AskView::RequiredChoice { choices }
-    } else {
-        AskView::Unclassified
-    };
-    Some((tool_call_id, view))
+    Some((tool_call_id, questions))
 }
 
 // ============================================================
@@ -221,7 +178,7 @@ impl AskOutcome {
     }
 }
 
-/// 处理一条 `ask` 事件：分类 → 三径分流 → 返回要回写的答案。
+/// 处理一条 `ask` 事件：分类 → 表单 / 回退 → 返回要回写的答案。
 ///
 /// `None` = 该事件不可应答（非 `ask` / 空 `tool_call_id`，已记 warn）。
 pub async fn resolve(
@@ -230,7 +187,7 @@ pub async fn resolve(
     session_id: &SessionId,
     event: &WingEvent,
 ) -> Option<AskOutcome> {
-    let (tool_call_id, view) = classify(event)?;
+    let (tool_call_id, questions) = classify(event)?;
     let interaction = ConnectionAsk { connection };
     Some(
         resolve_with(
@@ -238,196 +195,66 @@ pub async fn resolve(
             hub.elicitation_form_supported(),
             session_id,
             tool_call_id,
-            view,
+            questions,
         )
         .await,
     )
 }
 
-/// [`resolve`] 的内层：与 hub / 真实连接无关的分流流程（单测直接驱动这一层）。
+/// [`resolve`] 的内层：与 hub / 真实连接无关的应答流程（单测直接驱动这一层）。
 async fn resolve_with(
     interaction: &impl AskInteraction,
     elicitation_ok: bool,
     session_id: &SessionId,
     tool_call_id: &str,
-    view: AskView<'_>,
+    questions: &[AskQuestion],
 ) -> AskOutcome {
-    match view {
-        AskView::RequiredChoice { choices } => AskOutcome::answer(
-            required_choice(interaction, session_id, tool_call_id, choices).await,
-        ),
-        AskView::Questions(questions) => {
-            questions_answer(
-                interaction,
-                elicitation_ok,
-                session_id,
-                tool_call_id,
-                questions,
-            )
-            .await
-        }
-        AskView::Unclassified => {
-            // 当前后端不会产生这种形态（只有 bash.py / ask_user.py 两个 ask 生产者）：
-            // 记 warn 并按「用户取消」收口，与占位同口径——绝不悬挂轮次。
-            tracing::warn!(
-                tool_call_id,
-                "acp: ask without questions nor required choices; answering as cancelled"
-            );
-            AskOutcome::answer(ASK_CANCEL_CONTENT)
-        }
+    if questions.is_empty() {
+        return AskOutcome::answer(unanswerable_answer(tool_call_id));
     }
+    questions_answer(
+        interaction,
+        elicitation_ok,
+        session_id,
+        tool_call_id,
+        questions,
+    )
+    .await
 }
 
-/// 事件流已死（`hub` 已进入收尾）而询问还没答完时的**默认答案**。
+/// 一条没有题目的 `ask` 的答案：取消哨兵。
 ///
-/// 与「无人可问」的语义一致：Bash / required 形态 = 拒绝（已知 token 形态）或取消哨兵
-/// （泛化形态）；`questions` = 逐题未答占位；未分类 = 取消哨兵。轮次随后会走到既有的
-/// 「gateway event stream ended」错误分支，答案本身多半已递不出去（WS 已断）——它的作用是
-/// 让这条路径与正常收口共用同一段代码（绝不留一个悬挂的 waiter）。
+/// 空表不是「问过了但用户没答」，而是生产者的形状错误——空答复会被后端判成无效选项并
+/// 重新追问，而完全不答会把轮次挂到 feedback 超时。取消是唯一既不悬挂也不伪造答案的收口。
+fn unanswerable_answer(tool_call_id: &str) -> String {
+    tracing::warn!(
+        tool_call_id,
+        "acp: ask carries no questions; answering as cancelled"
+    );
+    ASK_CANCEL_CONTENT.to_string()
+}
+
+/// 事件流已死（`hub` 已进入收尾）而询问还没答完时的**默认答案**：逐题未答占位。
+///
+/// 轮次随后会走到既有的「gateway event stream ended」错误分支，答案本身多半已递不出去
+/// （WS 已断）——它的作用是让这条路径与正常收口共用同一段代码（绝不留一个悬挂的 waiter）。
 ///
 /// `None` = 这条事件本来就不该应答（非 `ask` / 空 `tool_call_id`）。
 pub fn default_answer(event: &WingEvent) -> Option<AskOutcome> {
-    let (_, view) = classify(event)?;
-    let answer = match view {
-        AskView::RequiredChoice { choices } => required_choice_default(choices).to_string(),
-        AskView::Questions(questions) => questions
-            .iter()
-            .map(|question| format!("{}: {}", question.tab_label(), UNANSWERED_PLACEHOLDER))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        AskView::Unclassified => ASK_CANCEL_CONTENT.to_string(),
-    };
+    let (tool_call_id, questions) = classify(event)?;
+    if questions.is_empty() {
+        return Some(AskOutcome::answer(unanswerable_answer(tool_call_id)));
+    }
+    let answer = questions
+        .iter()
+        .map(|question| format!("{}: {}", question.tab_label(), UNANSWERED_PLACEHOLDER))
+        .collect::<Vec<_>>()
+        .join("\n");
     Some(AskOutcome::answer(answer))
 }
 
 // ============================================================
-// ① required 形态（Bash 危险命令确认 / 未来别的必选询问）→ permission
-// ============================================================
-
-/// `choices` 是否恰好是 Bash 的三个 token（顺序无关）。
-fn is_dangerous_choices(choices: &[String]) -> bool {
-    choices.len() == DANGEROUS_CHOICES.len()
-        && DANGEROUS_CHOICES
-            .iter()
-            .all(|token| choices.iter().any(|choice| choice == token))
-}
-
-/// required 形态：`session/request_permission`。
-///
-/// - 已知 Bash 三 token：三选项的 `optionId` 就是回写 token（友好名字 + 对应 kind）；
-/// - 其它 `required+choices`（当前无生产者，防御性泛化）：每个 label 一条 `allow_once`，
-///   回选中的 label（与 TUI 的 `RequiredChoice` 同口径：回裸 label）。
-///   这里 `kind` 一律标成 `Execute`——`ask` 事件只带 `tool_call_id`（没有工具名），真要
-///   按工具归类得回查会话卡片记忆；等第二个生产者出现时再做。
-async fn required_choice(
-    interaction: &impl AskInteraction,
-    session_id: &SessionId,
-    tool_call_id: &str,
-    choices: &[String],
-) -> String {
-    let request = RequestPermissionRequest::new(
-        session_id.clone(),
-        ToolCallUpdate::new(
-            // 卡片已由 `tool_call` 事件建立（title = 命令首行、rawInput = 参数）：
-            // 这里只补 kind（客户端的字段合并语义，不会覆盖标题；凭空造 title 反而会把
-            // 命令行换成警告文案）。
-            ToolCallId::new(tool_call_id.to_string()),
-            ToolCallUpdateFields::new().kind(ToolKind::Execute),
-        ),
-        required_choice_options(choices),
-    );
-    match interaction.permission(request).await {
-        Ok(response) => required_choice_answer(choices, &response.outcome),
-        Err(err) => {
-            tracing::warn!(
-                tool_call_id,
-                error = %err,
-                "acp: required-choice permission request failed; answering with the default"
-            );
-            required_choice_default(choices).to_string()
-        }
-    }
-}
-
-/// 请求失败 / 事件流已死时的默认答案：已知 Bash 形态 = 拒绝（`n`）；泛化形态 = 取消哨兵
-/// （不伪造某个 label，见 [`required_choice_answer`]）。
-fn required_choice_default(choices: &[String]) -> &'static str {
-    if is_dangerous_choices(choices) {
-        BASH_TOKEN_N
-    } else {
-        ASK_CANCEL_CONTENT
-    }
-}
-
-/// 选项集合：已知 Bash 形态用友好三选项（token 即 `optionId`）；
-/// 泛化形态每个 label 一条 `allow_once`（`optionId` = label，客户端原样回传）。
-fn required_choice_options(choices: &[String]) -> Vec<PermissionOption> {
-    if is_dangerous_choices(choices) {
-        return bash_options();
-    }
-    choices
-        .iter()
-        .map(|label| {
-            PermissionOption::new(
-                label.clone(),
-                label.clone(),
-                PermissionOptionKind::AllowOnce,
-            )
-        })
-        .collect()
-}
-
-/// 三个友好选项（`optionId` 即回写 token，客户端原样回传，映射恒等）。
-fn bash_options() -> Vec<PermissionOption> {
-    vec![
-        PermissionOption::new(BASH_TOKEN_Y, "Yes, run it", PermissionOptionKind::AllowOnce),
-        PermissionOption::new(
-            BASH_TOKEN_YOLO,
-            "Yes, and don't ask again",
-            PermissionOptionKind::AllowAlways,
-        ),
-        PermissionOption::new(BASH_TOKEN_N, "No", PermissionOptionKind::RejectOnce),
-    ]
-}
-
-/// permission 结果 → 回写内容。
-///
-/// - 已知 Bash 形态：只认 `y`/`yolo`/`n`；`cancelled` outcome、未知 `optionId`、请求出错
-///   一律回 `n`（拒绝）——后端只认这三个 token，**绝不能**用取消哨兵
-///   （`_parse_feedback` 会判无效并重新追问）。
-/// - 泛化形态：回选中的 label（与 TUI `RequiredChoice` 同口径）；`cancelled` / 未知 id →
-///   取消哨兵——这类形态的语义未知，伪造一个 label 比明确说「取消了」更危险。
-fn required_choice_answer(choices: &[String], outcome: &RequestPermissionOutcome) -> String {
-    let RequestPermissionOutcome::Selected(selected) = outcome else {
-        return required_choice_default(choices).to_string();
-    };
-    let option_id = selected.option_id.0.as_ref();
-    if !is_dangerous_choices(choices) {
-        if choices.iter().any(|label| label == option_id) {
-            return option_id.to_string();
-        }
-        tracing::warn!(
-            option_id,
-            "acp: unknown option for a required-choice ask; answering as cancelled"
-        );
-        return ASK_CANCEL_CONTENT.to_string();
-    }
-    match option_id {
-        BASH_TOKEN_Y => BASH_TOKEN_Y.to_string(),
-        BASH_TOKEN_YOLO => BASH_TOKEN_YOLO.to_string(),
-        BASH_TOKEN_N => BASH_TOKEN_N.to_string(),
-        option_id => {
-            tracing::debug!(
-                option_id,
-                "acp: unexpected permission option for a bash confirmation; rejecting"
-            );
-            BASH_TOKEN_N.to_string()
-        }
-    }
-}
-
-// ============================================================
-// ② AskUserQuestion → elicitation
+// ① 表单：AskUserQuestion → elicitation
 // ============================================================
 
 /// `questions` 形态：有 elicitation 能力走表单，否则/失败走回退。
@@ -532,23 +359,13 @@ fn question_title(question: &AskQuestion) -> String {
     }
 }
 
-/// 题目选项的归一化视图（`options` 为主；只有旧记录才填纯字符串 `choices`，
-/// 与 TUI `AskPanel` 的 `normalize_question` 同口径）。
+/// 题目选项的归一化视图（label + 可选 description）。
 fn enum_options(question: &AskQuestion) -> Vec<EnumOption> {
-    let normalized: Vec<(&str, &str)> = if question.options.is_empty() {
-        question
-            .choices
-            .iter()
-            .map(|label| (label.as_str(), ""))
-            .collect()
-    } else {
-        question
-            .options
-            .iter()
-            .map(|option| (option.label.as_str(), option.description.as_str()))
-            .collect()
-    };
-    normalized
+    question
+        .options
+        .iter()
+        .map(|option| (option.label.as_str(), option.description.as_str()))
+        .collect::<Vec<_>>()
         .into_iter()
         .map(|(label, description)| {
             let option = EnumOption::new(label, label);
@@ -619,7 +436,7 @@ fn answer_text(value: Option<&ElicitationContentValue>) -> String {
 }
 
 // ============================================================
-// ③ 回退：逐题串行 permission
+// ② 回退：逐题串行 permission
 // ============================================================
 
 /// 回退路径：逐题串行 `session/request_permission`，返回逐题 `header: answer` 行。
@@ -716,6 +533,12 @@ fn option_id_for(question_index: usize, option_index: usize) -> String {
 ///   顺带让选项数 ≥2 且含 `reject_*`，这类客户端会直接渲染选项卡而不是二态卡。
 fn fallback_options(question: &AskQuestion, question_index: usize) -> Vec<PermissionOption> {
     let options = enum_options(question);
+    // 题目选项一律 `AllowOnce`：`kind` 是给客户端的渲染提示（allow / reject 两族），而
+    // 通用 ask 的选项是「浅色 / 深色 / 名字」这类取值，没有批准语义——wire 上也不区分
+    // 「批准 vs 提问」（bash 危险命令确认同样是单问题的普通 ask），所以这里不猜。
+    // 「拒绝」的落点是下面那条 `Skip`（`RejectOnce`）；回退路径上取消卡片 / 选 Skip
+    // 都回写「未答」占位，后端把未答按拒绝收场（见 `bash.py::_is_unanswered`），
+    // 不会再重问同一张卡。
     let mut fallback: Vec<PermissionOption> = options
         .iter()
         .enumerate()
@@ -802,20 +625,6 @@ mod tests {
         let rendered = value.clone();
         serde_json::from_value(value)
             .unwrap_or_else(|err| panic!("fixture must decode: {err}\n{rendered}"))
-    }
-
-    /// Bash 危险命令确认（bash.py 的真实形状：`required` + `y/n/yolo`，无 questions）。
-    fn bash_ask() -> WingEvent {
-        event(json!({
-            "type": "ask",
-            "tool_call_id": "tc_bash",
-            "question": "⚠️ Dangerous command detected:\n```bash\nrm -rf x\n```\nProceed?",
-            "choices": ["y", "n", "yolo"],
-            "required": true,
-            "created_at": "c",
-            "session_id": "s1",
-            "request_id": "r",
-        }))
     }
 
     /// AskUserQuestion：单选带选项 / 多选带选项 / 自由文本（三种题型一次覆盖）。
@@ -1021,33 +830,16 @@ mod tests {
     // ---- 分类 ----
 
     #[test]
-    fn classify_covers_both_shapes_and_defensive_defaults() {
-        let bash = bash_ask();
-        let (id, view) = classify(&bash).expect("bash ask classifies");
-        assert_eq!(id, "tc_bash");
-        assert!(matches!(
-            view,
-            AskView::RequiredChoice { choices } if choices == ["y", "n", "yolo"]
-        ));
-
+    fn classify_reads_the_questions_shape_and_rejects_what_it_cannot_route() {
         let questions = questions_ask();
-        let (id, view) = classify(&questions).expect("questions ask classifies");
+        let (id, questions) = classify(&questions).expect("questions ask classifies");
         assert_eq!(id, "tc_ask");
-        assert!(matches!(view, AskView::Questions(q) if q.len() == 3));
-
-        // 未分类形态（questions 空、非 required+choices）——当前后端不可达的防御分支。
-        let unclassified = event(json!({
-            "type": "ask", "tool_call_id": "tc_x", "question": "?",
-            "created_at": "c", "session_id": "s1", "request_id": "r",
-        }));
-        assert_eq!(
-            classify(&unclassified).map(|(_, view)| view),
-            Some(AskView::Unclassified)
-        );
+        assert_eq!(questions.len(), 3);
 
         // 空 tool_call_id：回不了 waiter，跳过。
         let empty_id = event(json!({
-            "type": "ask", "tool_call_id": "", "required": true, "choices": ["y", "n", "yolo"],
+            "type": "ask", "tool_call_id": "",
+            "questions": [{"id": "q", "question": "?"}],
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
         assert!(classify(&empty_id).is_none());
@@ -1059,203 +851,28 @@ mod tests {
         assert!(classify(&text).is_none());
     }
 
-    #[tokio::test]
-    async fn unclassified_ask_cancels_without_any_request() {
-        let mock = ScriptedAsk::new();
-        let outcome = resolve_with(&mock, true, &session(), "tc_x", AskView::Unclassified).await;
-        assert_eq!(outcome.answer, ASK_CANCEL_CONTENT);
-        assert!(!outcome.elicitation_unsupported);
-        assert!(mock.permission_log().is_empty(), "不得发起任何请求");
-        assert!(mock.elicitation_log().is_empty(), "不得发起任何请求");
-    }
-
     /// N-1：事件流已死时的默认答案（并发问都不发，纯函数）。
     #[test]
-    fn default_answer_covers_every_shape() {
-        assert_eq!(
-            default_answer(&bash_ask()).map(|outcome| outcome.answer),
-            Some("n".to_string()),
-            "Bash 形态：拒绝（后端只认 y/n/yolo）"
-        );
+    fn default_answer_is_the_per_question_placeholder() {
         assert_eq!(
             default_answer(&questions_ask()).map(|outcome| outcome.answer),
             Some(
                 "配色: (user did not answer)\nfeatures: (user did not answer)\n名字: (user did not answer)"
                     .to_string()
-            ),
-            "questions 形态：逐题未答占位"
-        );
-        let unclassified = event(json!({
-            "type": "ask", "tool_call_id": "tc_x", "question": "?",
-            "created_at": "c", "session_id": "s1", "request_id": "r",
-        }));
-        assert_eq!(
-            default_answer(&unclassified).map(|outcome| outcome.answer),
-            Some(ASK_CANCEL_CONTENT.to_string())
+            )
         );
 
-        // 不可应答的事件 → None；泛化 required 形态 → 取消哨兵。
+        // 不可应答的事件 → None。
         assert!(default_answer(&text_event()).is_none());
         let empty_id = event(json!({
-            "type": "ask", "tool_call_id": "", "required": true, "choices": ["y", "n", "yolo"],
+            "type": "ask", "tool_call_id": "",
+            "questions": [{"id": "q", "question": "?"}],
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
         assert!(default_answer(&empty_id).is_none());
-        let generic = event(json!({
-            "type": "ask", "tool_call_id": "tc_g", "required": true, "choices": ["yes", "no"],
-            "created_at": "c", "session_id": "s1", "request_id": "r",
-        }));
-        assert_eq!(
-            default_answer(&generic).map(|outcome| outcome.answer),
-            Some(ASK_CANCEL_CONTENT.to_string())
-        );
     }
 
-    // ---- ① required 形态（Bash 三 token + 泛化 choices） ----
-
-    /// Bash 危险命令确认的 `choices`（`bash.py::_DANGEROUS_CHOICES`）。
-    fn dangerous_choices() -> Vec<String> {
-        ["y", "n", "yolo"].iter().map(|t| t.to_string()).collect()
-    }
-
-    #[tokio::test]
-    async fn bash_confirmation_maps_three_tokens() {
-        let choices = dangerous_choices();
-        for (reply, expected) in [
-            (selected("y"), "y"),
-            (selected("yolo"), "yolo"),
-            (selected("n"), "n"),
-            (selected("surprise"), "n"),
-            (permission_cancelled(), "n"),
-        ] {
-            let mock = ScriptedAsk::ready_permissions([Ok(reply)]);
-            let outcome = resolve_with(
-                &mock,
-                true,
-                &session(),
-                "tc_bash",
-                AskView::RequiredChoice { choices: &choices },
-            )
-            .await;
-            assert_eq!(outcome.answer, expected);
-            assert!(!outcome.elicitation_unsupported);
-        }
-    }
-
-    #[tokio::test]
-    async fn bash_confirmation_request_shape() {
-        let choices = dangerous_choices();
-        let mock = ScriptedAsk::ready_permissions([Ok(selected("y"))]);
-        resolve_with(
-            &mock,
-            true,
-            &session(),
-            "tc_bash",
-            AskView::RequiredChoice { choices: &choices },
-        )
-        .await;
-
-        let requests = mock.seen_permissions();
-        assert_eq!(requests.len(), 1, "只发一条 permission");
-        let request = &requests[0];
-        assert_eq!(request.session_id.to_string(), "s1");
-        assert_eq!(request.tool_call.tool_call_id.to_string(), "tc_bash");
-        assert_eq!(request.tool_call.fields.kind, Some(ToolKind::Execute));
-        assert!(
-            request.tool_call.fields.title.is_none(),
-            "卡片已存在，不覆盖标题（Zed 的字段合并语义）"
-        );
-        let options: Vec<(String, String, PermissionOptionKind)> = request
-            .options
-            .iter()
-            .map(|option| {
-                (
-                    option.option_id.to_string(),
-                    option.name.clone(),
-                    option.kind,
-                )
-            })
-            .collect();
-        assert_eq!(
-            options,
-            vec![
-                (
-                    "y".into(),
-                    "Yes, run it".into(),
-                    PermissionOptionKind::AllowOnce
-                ),
-                (
-                    "yolo".into(),
-                    "Yes, and don't ask again".into(),
-                    PermissionOptionKind::AllowAlways
-                ),
-                ("n".into(), "No".into(), PermissionOptionKind::RejectOnce),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn bash_confirmation_failure_rejects() {
-        let choices = dangerous_choices();
-        let mock = ScriptedAsk::ready_permissions([Err(Error::internal_error().data("boom"))]);
-        let outcome = resolve_with(
-            &mock,
-            true,
-            &session(),
-            "tc_bash",
-            AskView::RequiredChoice { choices: &choices },
-        )
-        .await;
-        assert_eq!(outcome.answer, "n");
-        assert!(!outcome.elicitation_unsupported);
-    }
-
-    /// N-2：`choices` 不是 Bash 三 token 时按 label 生成选项、回选中的 label（TUI 同口径）。
-    #[tokio::test]
-    async fn generic_required_choices_echo_the_selected_label() {
-        let choices: Vec<String> = ["yes", "no"].iter().map(|t| t.to_string()).collect();
-        let view = || AskView::RequiredChoice { choices: &choices };
-
-        // 选项 = 每条 label 一条 allow_once（optionId = label）。
-        let mock = ScriptedAsk::ready_permissions([Ok(selected("no"))]);
-        let outcome = resolve_with(&mock, true, &session(), "tc_gen", view()).await;
-        assert_eq!(outcome.answer, "no", "回选中的 label，不伪造 y/n/yolo");
-        assert_eq!(
-            mock.seen_permissions()[0]
-                .options
-                .iter()
-                .map(|option| (option.option_id.to_string(), option.kind))
-                .collect::<Vec<_>>(),
-            vec![
-                ("yes".to_string(), PermissionOptionKind::AllowOnce),
-                ("no".to_string(), PermissionOptionKind::AllowOnce),
-            ]
-        );
-        assert_eq!(
-            mock.seen_permissions()[0].tool_call.fields.kind,
-            Some(ToolKind::Execute)
-        );
-
-        // 取消 / 未知 id / 出错 → 取消哨兵（不拿某个 label 冒名顶替）。
-        for reply in [permission_cancelled(), selected("y"), selected("yolo")] {
-            let mock = ScriptedAsk::ready_permissions([Ok(reply)]);
-            let outcome = resolve_with(&mock, true, &session(), "tc_gen", view()).await;
-            assert_eq!(outcome.answer, ASK_CANCEL_CONTENT);
-        }
-        let mock = ScriptedAsk::ready_permissions([Err(Error::internal_error().data("boom"))]);
-        let outcome = resolve_with(&mock, true, &session(), "tc_gen", view()).await;
-        assert_eq!(outcome.answer, ASK_CANCEL_CONTENT);
-
-        // 顺序无关的已知集合判定：打乱顺序仍是 Bash 形态。
-        let shuffled: Vec<String> = ["n", "yolo", "y"].iter().map(|t| t.to_string()).collect();
-        assert!(is_dangerous_choices(&shuffled));
-        assert!(!is_dangerous_choices(&choices));
-        assert!(!is_dangerous_choices(
-            &["y", "n"].iter().map(|t| t.to_string()).collect::<Vec<_>>()
-        ));
-    }
-
-    // ---- ② 表单 ----
+    // ---- ① 表单 ----
 
     #[test]
     fn elicitation_schema_covers_the_three_question_shapes() {
@@ -1323,23 +940,23 @@ mod tests {
         assert_eq!(elicitation_message(questions_of(&many)), "3 questions");
     }
 
-    #[test]
-    fn legacy_choices_become_options() {
+    /// 没有题目的 ask：回取消哨兵，一张卡片都不发（空答复会被后端判无效并重问）。
+    #[tokio::test]
+    async fn an_ask_without_questions_cancels_without_any_request() {
         let event = event(json!({
-            "type": "ask", "tool_call_id": "tc", "questions": [
-                {"id": "q", "header": "h", "question": "?", "choices": ["a", "b"]}
-            ],
+            "type": "ask", "tool_call_id": "tc_empty", "questions": [],
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
-        let schema = elicitation_schema(questions_of(&event));
-        match &schema.properties["q"] {
-            ElicitationPropertySchema::String(string) => {
-                let one_of = string.one_of.as_ref().expect("choices 折算成 oneOf");
-                assert_eq!(one_of.len(), 2);
-                assert_eq!(one_of[0].value, "a");
-            }
-            other => panic!("expected a string property, got {other:?}"),
-        }
+        let mock = ScriptedAsk::new();
+        let (tool_call_id, questions) = classify(&event).expect("classifies");
+        let outcome = resolve_with(&mock, true, &session(), tool_call_id, questions).await;
+        assert_eq!(outcome.answer, ASK_CANCEL_CONTENT);
+        assert!(mock.permission_log().is_empty(), "不得发起任何请求");
+        assert!(mock.elicitation_log().is_empty(), "不得发起任何请求");
+        assert_eq!(
+            default_answer(&event).map(|outcome| outcome.answer),
+            Some(ASK_CANCEL_CONTENT.to_string())
+        );
     }
 
     #[tokio::test]
@@ -1353,14 +970,7 @@ mod tests {
             ("name", json!("wing")),
         ])));
 
-        let outcome = resolve_with(
-            &mock,
-            true,
-            &session(),
-            "tc_ask",
-            AskView::Questions(questions),
-        )
-        .await;
+        let outcome = resolve_with(&mock, true, &session(), "tc_ask", questions).await;
         assert_eq!(
             outcome.answer,
             "配色: 深色\nfeatures: 多选, 预览\n名字: wing"
@@ -1441,7 +1051,7 @@ mod tests {
         assert!(lines.contains("features: 多选"), "{lines}");
     }
 
-    // ---- ③ 回退 ----
+    // ---- ② 回退 ----
 
     /// 最小复现形状：自由文本题在前、有选项的题在后。
     fn free_text_first_ask() -> WingEvent {
@@ -1484,14 +1094,7 @@ mod tests {
             Ok(selected(CONTINUE_OPTION_ID)),
         ]);
 
-        let outcome = resolve_with(
-            &mock,
-            false,
-            &session(),
-            "tc_ask",
-            AskView::Questions(questions),
-        )
-        .await;
+        let outcome = resolve_with(&mock, false, &session(), "tc_ask", questions).await;
         assert_eq!(
             outcome.answer,
             "配色: 浅色\nfeatures: (user did not answer)\n名字: (user did not answer)"
@@ -1592,14 +1195,7 @@ mod tests {
                 Ok(selected(positive)),
                 Ok(selected(&option_id_for(1, 1))),
             ]);
-            let outcome = resolve_with(
-                &mock,
-                false,
-                &session(),
-                "tc_ff",
-                AskView::Questions(questions),
-            )
-            .await;
+            let outcome = resolve_with(&mock, false, &session(), "tc_ff", questions).await;
             assert_eq!(
                 outcome.answer, "名字: (user did not answer)\n配色: 深色",
                 "自由文本题之后的题目必须照常询问（{positive}）"
@@ -1613,14 +1209,7 @@ mod tests {
 
         // 对照：只有真正的 `cancelled` outcome（轮次取消）才停。
         let mock = ScriptedAsk::ready_permissions([Ok(permission_cancelled())]);
-        let outcome = resolve_with(
-            &mock,
-            false,
-            &session(),
-            "tc_ff",
-            AskView::Questions(questions),
-        )
-        .await;
+        let outcome = resolve_with(&mock, false, &session(), "tc_ff", questions).await;
         assert_eq!(
             outcome.answer,
             "名字: (user did not answer)\n配色: (user did not answer)"
@@ -1647,7 +1236,7 @@ mod tests {
                 false,
                 &session(),
                 "tc_ask",
-                AskView::Questions(questions_of(&event)),
+                questions_of(&event),
             )
             .await
         });
@@ -1702,14 +1291,7 @@ mod tests {
             Ok(selected(&option_id_for(1, 1))),
             Ok(selected("从未提供过的选项")),
         ]);
-        let outcome = resolve_with(
-            &mock,
-            false,
-            &session(),
-            "tc_ask",
-            AskView::Questions(questions),
-        )
-        .await;
+        let outcome = resolve_with(&mock, false, &session(), "tc_ask", questions).await;
         assert_eq!(
             outcome.answer,
             "配色: (user did not answer)\nfeatures: 预览\n名字: (user did not answer)",
@@ -1724,14 +1306,7 @@ mod tests {
         let event = questions_ask();
         let questions = questions_of(&event);
         let mock = ScriptedAsk::ready_permissions([Ok(permission_cancelled())]);
-        let outcome = resolve_with(
-            &mock,
-            false,
-            &session(),
-            "tc_ask",
-            AskView::Questions(questions),
-        )
-        .await;
+        let outcome = resolve_with(&mock, false, &session(), "tc_ask", questions).await;
         assert_eq!(
             outcome.answer,
             "配色: (user did not answer)\nfeatures: (user did not answer)\n名字: (user did not answer)"
@@ -1757,14 +1332,7 @@ mod tests {
             Ok(selected(SKIP_OPTION_ID)),
         ]);
 
-        let outcome = resolve_with(
-            &mock,
-            true,
-            &session(),
-            "tc_ask",
-            AskView::Questions(questions),
-        )
-        .await;
+        let outcome = resolve_with(&mock, true, &session(), "tc_ask", questions).await;
         assert!(
             outcome.elicitation_unsupported,
             "`-32601` 必须把降级意图交回调用方（粘性）"
@@ -1789,14 +1357,7 @@ mod tests {
             Ok(selected(SKIP_OPTION_ID)),
         ]);
 
-        let outcome = resolve_with(
-            &mock,
-            true,
-            &session(),
-            "tc_ask",
-            AskView::Questions(questions),
-        )
-        .await;
+        let outcome = resolve_with(&mock, true, &session(), "tc_ask", questions).await;
         assert!(
             !outcome.elicitation_unsupported,
             "瞬时错误不降级：下次仍可试表单"

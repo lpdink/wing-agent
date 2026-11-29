@@ -50,8 +50,7 @@ class SessionUsage(BaseModel):
       可直接断言的下界，账本不另存派生值（命中率 =
       ``cached_tokens / prompt_tokens`` 同理）。
 
-    全字段非负整数、缺省 0：旧会话（引入前落盘、字段缺失）读出的就是零，
-    不回填、不发明数字。
+    全字段非负整数、缺省 0：字段缺失读出的就是零，不回填、不发明数字。
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -74,9 +73,9 @@ class SessionMetadata(BaseModel):
     （∈ 配置声明的 id 空间），resume 以它为唯一入口——命中即用当前映射（name / provider 跟随配置演
     化），未命中才回落到快照；``model_name`` / ``provider_name`` 是写入时刻的**运行期事实快照**
     （发给上游的调用名 + 承载它的 provider），id 被删 / 改时的兜底恢复线索；三者由
-    ``Session._persist_model`` 一次写全（整个 metadata 幂等落盘）。``model_id`` 缺失但快照齐全 = 旧记
-    录：恢复时经 ``Config.identify`` 反查补 id，内存态与记录不一致才落盘对齐（一次性迁移，不产生写
-    噪声）。
+    ``Session._persist_model`` 一次写全（整个 metadata 幂等落盘）。``model_id`` 解析不出（配置里删掉 /
+    改名了该 id）但快照齐全时，恢复经 ``Config.identify`` 反查补 id，内存态与记录不一致才落盘对齐
+    （不产生写噪声）。
 
     写入时机是**显式模型动作**——模型切换、模板切换、创建 override、fork 快照；resume 时记录优先于
     模板默认模型，是模型选择跨进程重启的唯一恢复来源。model_name 与 AgentInfo.model_name 同义（当前
@@ -105,7 +104,8 @@ class SessionMetadata(BaseModel):
       护：tag 被添加时记录一次加入时间，移除时删除记录。值是对象（当前只有 ``added_at``），**面向增
       量**：后续要加审计字段（来源 / actor / 变更历史）时往 ``TagMeta`` 里加即可。空字典与 None 等价。
     - usage：会话用量 / 运行时长的累计账本（计数 + token + 时长），由 ``session.usage.UsageTracker``
-      在回合收尾、会话释放与进程退出前落盘；旧会话没有这个记录，读出即零。语义见 ``SessionUsage``。
+      在回合收尾、会话释放与进程退出前落盘；还没有产生过用量的会话没有这个记录，读出即零。语义见
+      ``SessionUsage``。
     - parent_session_id：创建者会话 id（血缘——谁创建了我，产品语义见 docs/dev/session-lineage.md）。
       **弱引用**：创建时只做格式卫生（同 session id 规则），不校验父是否存在；创建时刻写进内存
       metadata、随**物化**（第一条用户消息）落盘，此后没有修改路径（树是创建时刻的事实）。与 ``forked_from``（内容血统：fork 的源会话）正交——它记录的是
@@ -115,7 +115,7 @@ class SessionMetadata(BaseModel):
       ``error_during_execution`` / ``error_max_turns``，逐字透传不收敛）。写点搭回合收口的 usage
       flush 便车（每轮零新增写盘，见 ``Session._on_usage_event``）；下一次收口覆盖，两轮之间反映
       上一轮。**中断不写**（中断沿 CancelledError 路径收场、不发 ``turn_result``——用户主动停止
-      不是交付），因此字段只在真的收口过时才有值，旧会话读出 None。跨进程事实：落盘于
+      不是交付），因此字段只在真的收口过时才有值；从未收口读出 None。跨进程事实：落盘于
       ``metadata.json``，未加载 / 已逐出的会话读列表同样可得。
     """
 

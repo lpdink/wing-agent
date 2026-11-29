@@ -52,7 +52,12 @@ def _config(*names: str) -> Config:
     """每个 provider 声明一个模型 id（配置契约：目录来自声明且 id 全局唯一）。"""
     return Config(
         providers=[
-            ProviderConfig(name=n, base_url="http://x", api_key="k", models=[f"{n}-m"])
+            ProviderConfig(
+                name=n,
+                base_url="http://x",
+                api_key="k",
+                models=[{"name": f"{n}-m"}],
+            )
             for n in names
         ],
         agents=[AgentConfig(name="default", model=f"{names[0]}-m")],

@@ -1,7 +1,7 @@
 """列表编辑的整机效果：新增 provider 立刻能驱动会话；删空列表报精确问题。
 
 ``providers`` / ``agents`` 是**全结构编辑**的对象列表。保存事务是
-「全文档替换」，列表的增删在下标层面会连带改很多路径（D4 的口径），本场景不看
+「全文档替换」，列表的增删在下标层面会连带改很多路径，本场景不看
 ``changed`` 的细节，只看两个结局：
 
 1. 新增一个 provider（含新 model id）→ ``GET /api/models`` **立刻**出现它，
@@ -32,7 +32,7 @@ def _provider_block(probe: Probe) -> dict:
         "protocol": "openai",
         "base_url": probe.env.provider.base_url,
         "api_key": "probe-key",
-        "models": [ADDED_MODEL],
+        "models": [{"name": ADDED_MODEL}],
     }
 
 
@@ -55,9 +55,10 @@ async def test_added_provider_serves_a_session(probe: Probe) -> None:
     )
     assert receipt["ok"] is True, receipt
     assert receipt["restart_required"] == [], receipt
-    assert {"providers[1].name", "providers[1].models[0]"} <= set(receipt["changed"]), (
-        receipt["changed"]
-    )
+    assert {
+        "providers[1].name",
+        "providers[1].models[0].name",
+    } <= set(receipt["changed"]), receipt["changed"]
 
     # 目录是声明的静态投影：两个 provider 两级都在（顺序 = 声明序）。
     catalog = await http.get_models()

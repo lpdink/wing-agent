@@ -3,8 +3,7 @@
 //! Mirrors `wing/session/session.py::serialize_message`: the per-message dict the
 //! backend sends as `SyncSessionEvent.messages` / `SyncSessionEvent.uncommitted`
 //! and as `GET /api/session/get` → `messages`. Fact-event nodes are not
-//! records — they decode through [`crate::protocol::WingEvent`]
-//! ([`WingEvent::from_history_value`]).
+//! records — they decode through [`crate::protocol::WingEvent`].
 //!
 //! Decoding rules are deliberately the same as the decoders this module
 //! replaced (in-place shadow structs / raw `Value` sniffing): missing optional
@@ -58,10 +57,8 @@ where
 /// there is no `Serialize` mirror.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct SessionMessage {
-    /// `user` | `assistant` | `tool` | `system`; empty when the key is absent.
-    #[serde(default)]
+    /// `user` | `assistant` | `tool` | `system`.
     pub role: String,
-    #[serde(default)]
     pub content: String,
     #[serde(default)]
     pub uuid: Option<String>,
@@ -103,8 +100,8 @@ impl SessionMessage {
 
     /// Whether the message carries at least one tool call.
     ///
-    /// Absent, `null` and empty list all count as none — mirrors the old
-    /// sniffing rule (`tool_calls` must be a non-empty array).
+    /// Absent, `null` and empty list all count as none. `tool_calls` must be a
+    /// non-empty array to count.
     pub fn has_tool_calls(&self) -> bool {
         !self.tool_calls().is_empty()
     }
@@ -144,7 +141,7 @@ mod tests {
     fn missing_fields_default() {
         // The projection omits reasoning_content / tool_calls / tool_call_id
         // when falsy — every one of them must default rather than fail.
-        let msg = SessionMessage::from_json(&json!({"role": "assistant"})).unwrap();
+        let msg = SessionMessage::from_json(&json!({"role": "assistant", "content": ""})).unwrap();
         assert_eq!(msg.role, "assistant");
         assert_eq!(msg.content, "");
         assert!(msg.uuid.is_none());
@@ -155,26 +152,19 @@ mod tests {
     }
 
     #[test]
-    fn absent_role_defaults_to_empty() {
-        // Legacy behavior: a payload without `role` renders as `[unknown]`
-        // (CLI) / is skipped (replay) — it must decode, not fail.
-        let msg = SessionMessage::from_json(&json!({"content": "hi"})).unwrap();
-        assert_eq!(msg.role, "");
-        assert_eq!(msg.content, "hi");
-    }
-
-    #[test]
-    fn empty_object_decodes_with_defaults() {
-        let msg = SessionMessage::from_json(&json!({})).unwrap();
-        assert_eq!(msg.role, "");
-        assert_eq!(msg.content, "");
-        assert!(!msg.has_tool_calls());
+    fn role_and_content_are_required() {
+        // Latest serialize_message always emits both; a record without them is
+        // not a Message projection.
+        assert!(SessionMessage::from_json(&json!({"content": "hi"})).is_err());
+        assert!(SessionMessage::from_json(&json!({"role": "assistant"})).is_err());
+        assert!(SessionMessage::from_json(&json!({})).is_err());
     }
 
     #[test]
     fn null_optionals_count_as_absent() {
         let msg = SessionMessage::from_json(&json!({
             "role": "assistant",
+            "content": "",
             "uuid": null,
             "reasoning_content": null,
             "tool_calls": null,
@@ -198,10 +188,12 @@ mod tests {
 
     #[test]
     fn empty_tool_calls_is_no_tool_call() {
-        // Old sniffing required a *non-empty* array — an empty one is not a
-        // tool call.
-        let msg =
-            SessionMessage::from_json(&json!({"role": "assistant", "tool_calls": []})).unwrap();
+        // A tool call requires a *non-empty* array; an empty one is not a tool
+        // call.
+        let msg = SessionMessage::from_json(
+            &json!({"role": "assistant", "content": "", "tool_calls": []}),
+        )
+        .unwrap();
         assert!(msg.tool_calls.is_some());
         assert_eq!(msg.tool_calls(), &[] as &[SessionToolCall]);
         assert!(!msg.has_tool_calls());
@@ -212,6 +204,7 @@ mod tests {
         // Replay renders both as null; `wing tail` prints `()` vs `(null)`.
         let absent = SessionMessage::from_json(&json!({
             "role": "assistant",
+            "content": "",
             "tool_calls": [{"id": "a", "name": "Bash"}]
         }))
         .unwrap();
@@ -219,6 +212,7 @@ mod tests {
 
         let null = SessionMessage::from_json(&json!({
             "role": "assistant",
+            "content": "",
             "tool_calls": [{"id": "a", "name": "Bash", "arguments": null}]
         }))
         .unwrap();

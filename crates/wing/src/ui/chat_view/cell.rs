@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn plain_chat_cells_preserve_styled_lines_without_side_channels() {
-        use crate::shared::panels::ask::{AskPanel, AskPayload};
+        use crate::shared::panels::ask::AskPanel;
         use crate::ui::cells::todo_msg::TodoItem;
 
         let (palette, layout) = test_ctx();
@@ -369,13 +369,19 @@ mod tests {
             status: "in_progress".into(),
             active_form: Some("Checking output".into()),
         }]);
-        let ask = AskMessage::new(AskPanel::from_ask(AskPayload {
-            tool_call_id: "ask-1",
-            questions: &[],
-            question: "Review the [notes](notes.md) before continuing?",
-            choices: &["Continue".into()],
-            required: false,
-        }));
+        let ask = AskMessage::new(AskPanel::new(
+            "ask-1".into(),
+            vec![crate::protocol::AskQuestion {
+                id: "notes".into(),
+                header: String::new(),
+                question: "Review the [notes](notes.md) before continuing?".into(),
+                multi_select: false,
+                options: vec![crate::protocol::AskOption {
+                    label: "Continue".into(),
+                    description: String::new(),
+                }],
+            }],
+        ));
         let cases = [
             (
                 "warning",

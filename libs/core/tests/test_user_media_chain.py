@@ -1,6 +1,6 @@
 """用户消息携带媒体（贴图）链路的单测。
 
-覆盖 step 02 message_chain 的服务端语义：
+覆盖 message_chain 的服务端语义：
 
 - 上行链路透传：`runtime.post → SM._post → Session.post → Agent.post → Inbox.post`
   把 `media` 带进 `Message`；
@@ -396,7 +396,7 @@ class TestProtocolMediaField:
 
 
 class TestFirstMessageTitle:
-    """首条纯图消息不写入空标题（D8）。"""
+    """首条纯图消息不写入空标题。"""
 
     @pytest.mark.asyncio
     async def test_pure_image_first_message_leaves_title_unset(self, runtime: Any):

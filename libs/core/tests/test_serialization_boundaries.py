@@ -1,4 +1,4 @@
-"""序列化边界测试：persist ClassVar、落盘规范形、wire 帧剥离、存量孪生容忍。
+"""序列化边界测试：persist ClassVar、落盘规范形、wire 帧剥离。
 
 三个序列化边界，三套剥离规则（不可用一个 model_dump(exclude_none) 打通——
 Message._serialize_flat 是 wrap 序列化器，content/reasoning_content/tool_calls
@@ -9,8 +9,8 @@ Message._serialize_flat 是 wrap 序列化器，content/reasoning_content/tool_c
   WS 直播帧  wire_dump                剥 null + 剥 parent_uuid/unzip_last_uuid/role/target，保留 uuid
   SyncSession wire_dump               同一出口（events 组装直用，无独立序列化器）
 
-磁盘侧的两条规则都**只影响新写入**：读取路径对"键缺失"与"值为 null"一视同仁，
-且 assistant 记录 blocks 优先（存量扁平格式照旧加载，不需要迁移）。
+磁盘侧的两条规则只描述**唯一的记录形态**：assistant 记录带 `content_blocks`，
+扁平字段永远不落盘；读取路径对"键缺失"与"值为 null"一视同仁。
 """
 
 from __future__ import annotations
@@ -23,9 +23,7 @@ from wing.context import ContextManager
 from wing.event import (
     FACT_EVENTS,
     DiffContentEvent,
-    LLMCallMetricsEvent,
     TextEvent,
-    ToolCallResultEvent,
     wire_dump,
 )
 from wing.schema import (
@@ -76,7 +74,13 @@ class TestPersistClassVar:
         与"从序列化中排除"的意图完全相反。ClassVar 不是 pydantic 字段，无此陷阱。
         """
         text = TextEvent(content="x")  # 重声明 persist=False
-        diff = DiffContentEvent(path="f", new_text="y")  # 未重声明，继承 True
+        diff = DiffContentEvent(  # 未重声明，继承 True
+            path="f",
+            new_text="y",
+            old_start_line=1,
+            new_start_line=1,
+            tool_call_id="tc",
+        )
 
         # 属性读取仍分别为 False / True
         assert text.persist is False
@@ -91,7 +95,15 @@ class TestPersistClassVar:
     def test_persist_absent_from_disk_record(self, tmp_path):
         """落盘记录不含 persist 键（ClassVar 非字段）。"""
         tl: TrackedList[ChainNode] = TrackedList(FileMessageLog(tmp_path))
-        tl.append(DiffContentEvent(path="f", new_text="y"))
+        tl.append(
+            DiffContentEvent(
+                path="f",
+                new_text="y",
+                old_start_line=1,
+                new_start_line=1,
+                tool_call_id="tc",
+            )
+        )
         (record,) = _read_history(tmp_path)
         assert "persist" not in record
         assert record["type"] == "diff_content"
@@ -154,29 +166,22 @@ class TestRecordCanonicalShape:
         assert user["content"] == "hello"
         assert tool["content"] == ""
 
-    def test_legacy_assistant_record_without_blocks_keeps_flat(self, tmp_path):
-        """无 content_blocks 的记录里扁平字段是唯一存储——任何路径都不得剥。"""
-        legacy = {
+    def test_flat_only_assistant_record_is_not_loaded(self, tmp_path):
+        """只有扁平字段的 assistant 记录不是本版本的记录形态——加载时跳过。"""
+        flat_only = {
             "role": "assistant",
             "content": "hi",
             "reasoning_content": "hmm",
-            "tool_calls": [
-                {"id": "c1", "name": "Bash", "arguments": {"command": "ls"}}
-            ],
             "uuid": "u1",
         }
         log = FileMessageLog(tmp_path)
-        log.append([legacy])
+        log.append([flat_only])
 
-        (record,) = _read_history(tmp_path)
+        (record,) = _read_history(tmp_path)  # 落盘侧原样（写入方已绕过模型）
         assert record["content"] == "hi"
-        assert record["reasoning_content"] == "hmm"
-        assert record["tool_calls"] == legacy["tool_calls"]
 
-        restored = TrackedList.load(FileMessageLog(tmp_path), Message).active_chain[0]
-        assert isinstance(restored, Message)
-        assert restored.content == "hi"
-        assert restored.reasoning_content == "hmm"
+        loaded = TrackedList.load(FileMessageLog(tmp_path), Message)
+        assert loaded.active_chain == []
 
     def test_nested_nulls_not_written(self, tmp_path):
         """嵌套的 null（exclude_none 覆盖的 model 字段）不落盘，往返语义不变。"""
@@ -233,7 +238,16 @@ class TestRecordCanonicalShape:
     def test_diff_old_text_none_new_file_semantics_preserved(self, tmp_path):
         """DiffContentEvent.old_text=None（新建文件）剥除后往返语义不变。"""
         tl: TrackedList[ChainNode] = TrackedList(FileMessageLog(tmp_path))
-        tl.append(DiffContentEvent(path="f", old_text=None, new_text="x"))
+        tl.append(
+            DiffContentEvent(
+                path="f",
+                old_text=None,
+                new_text="x",
+                old_start_line=1,
+                new_start_line=1,
+                tool_call_id="tc",
+            )
+        )
 
         (record,) = _read_history(tmp_path)
         assert "old_text" not in record  # null 剥除
@@ -272,7 +286,15 @@ class TestWireFrame:
     def test_sync_session_payload_follows_wire_rule(self):
         """SyncSession 载荷（runtime 直用 wire_dump）剥 null + 剥存储专用字段。"""
         # uuid 由链拓扑在入链时落定——重放素材必带，此处显式模拟。
-        ev = DiffContentEvent(path="f", old_text=None, new_text="x", uuid="u1")
+        ev = DiffContentEvent(
+            path="f",
+            old_text=None,
+            new_text="x",
+            old_start_line=1,
+            new_start_line=1,
+            tool_call_id="tc",
+            uuid="u1",
+        )
         payload = wire_dump(ev)
         # 事实字段保留（diff 载荷本身极小：窗口而非整份文件）
         assert payload["type"] == "diff_content"
@@ -296,78 +318,11 @@ class TestWireFrame:
 
 
 # ============================================================
-# 6.8 存量孪生记录：加载进链但不下发
+# 6.8 事实事件集合（下发过滤的单点策略）
 # ============================================================
 
 
-class TestLegacyTwinTolerance:
-    def _write_legacy_log(self, path: Path) -> None:
-        """写一份本变更之前的 history.jsonl（含孪生事件记录）。"""
-        path.mkdir(parents=True, exist_ok=True)
-        records = [
-            {"role": "user", "content": "hi", "uuid": "u1"},
-            {
-                "role": "assistant",
-                "content_blocks": [{"type": "text", "text": "hello"}],
-                "uuid": "a1",
-                "parent_uuid": "u1",
-            },
-            {
-                "role": "event",
-                "type": "tool_call_result",
-                "tool_name": "Bash",
-                "tool_args": {},
-                "tool_call_id": "tc1",
-                "tool_result": "ok",
-                "tool_success": True,
-                "uuid": "e1",
-                "parent_uuid": "a1",
-            },
-            {
-                "role": "event",
-                "type": "llm_call_metrics",
-                "prompt_tokens": 10,
-                "completion_tokens": 5,
-                "cached_tokens": 0,
-                "first_chunk_rt_ms": 1.0,
-                "tokens_per_sec": 1.0,
-                "uuid": "e2",
-                "parent_uuid": "e1",
-            },
-            {
-                "role": "event",
-                "type": "diff_content",
-                "path": "f",
-                "new_text": "x",
-                "tool_call_id": "tc1",
-                "uuid": "e3",
-                "parent_uuid": "e2",
-            },
-        ]
-        (path / "history.jsonl").write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
-            encoding="utf-8",
-        )
-
-    def test_legacy_twins_load_into_chain_but_not_dispatched(self, tmp_path):
-        """存量孪生记录正常加载进链（前向容忍），但 get_active_events 不下发它们。"""
-        self._write_legacy_log(tmp_path)
-        loaded = TrackedList.load(FileMessageLog(tmp_path), Message)
-
-        # 加载进链：孪生事件被 EVENT_TYPES 认得，正常还原（零迁移）
-        kinds = {type(x).__name__ for x in loaded.active_chain}
-        assert "ToolCallResultEvent" in kinds
-        assert "LLMCallMetricsEvent" in kinds
-        assert "DiffContentEvent" in kinds
-
-        # 不下发：get_active_events 按 FACT_EVENTS 过滤，孪生不在集合中
-        cm = _make_cm(loaded)
-        dispatched = cm.get_active_events()
-        dispatched_types = {e.type for e in dispatched}
-        assert dispatched_types == {"diff_content"}
-        assert not any(isinstance(e, ToolCallResultEvent) for e in dispatched)
-        assert not any(isinstance(e, LLMCallMetricsEvent) for e in dispatched)
-
+class TestFactEvents:
     def test_fact_events_excludes_twins(self):
         """孪生类型不在 FACT_EVENTS（下发过滤的单点策略）。"""
         assert "tool_call_result" not in FACT_EVENTS

@@ -4,7 +4,7 @@
 真的重建 provider / 重挂日志 handler」，mock 掉 runtime 就只剩 route 的胶水。
 WING_HOME 指到 tmp（config.yaml 写在那里），sessions 走 conftest 的临时目录。
 
-覆盖任务书点名的三条硬验证（另在最终消息里给了真机 curl 输出）：
+覆盖三条硬验证：
 密文不回显 / 409 指纹 / 全有或全无。
 """
 
@@ -113,12 +113,12 @@ providers:
     protocol: openai
     base_url: https://p1.example.com
     api_key: KEY-P1-AAAA
-    models: [m1]
+    models: [{name: m1}]
   - name: p2
     protocol: openai
     base_url: https://p2.example.com
     api_key: KEY-P2-BBBBBBBB
-    models: [m2]
+    models: [{name: m2}]
 agents:
   - name: default
     model: m2
@@ -193,14 +193,14 @@ class TestSettingsSchema:
         assert protocol["kind"] == "enum"
         assert [c["value"] for c in protocol["choices"]] == ["openai", "anthropic"]
 
-    def test_models_node_has_variants_not_element(self, gateway):
+    def test_models_node_has_one_object_element(self, gateway):
         client, _, _ = gateway
         root = client.get("/api/settings/schema").json()["root"]
         provider_template = _node(root, "providers")["element"]
         models_node = _child(provider_template, "models")
         assert models_node["kind"] == "list"
-        assert models_node["element"] is None
-        assert [v["kind"] for v in models_node["variants"]] == ["str", "object"]
+        assert models_node["element"]["key"] == "[]"
+        assert models_node.get("variants") is None
 
     def test_apply_scope_and_array_fields_are_lists(self, gateway):
         client, _, _ = gateway
@@ -395,16 +395,16 @@ class TestSettingsSet:
         }
         assert _sha256(config_path) == before
 
-    def test_set_rehome_bare_model_name_problem(self, gateway):
-        """P9 走完整链路：`models: [""]` 定位到列表级（不猜下标）。"""
+    def test_set_empty_model_name_points_at_name(self, gateway):
+        """P9 走完整链路：`models: [{name: ""}]` 定位到 `.name`。"""
         client, _, _ = gateway
         values, fingerprint = _get_doc(client)
-        values["providers"][0]["models"] = [""]
+        values["providers"][0]["models"] = [{"name": ""}]
         body = client.post(
             "/api/settings/set", json={"base": fingerprint, "document": values}
         ).json()
         assert body["ok"] is False
-        assert [p["path"] for p in body["problems"]] == ["providers[0].models"]
+        assert [p["path"] for p in body["problems"]] == ["providers[0].models[0].name"]
         assert body["problems"][0]["message"] == "model name must be non-empty"
 
     def test_set_conflict_leaves_file_untouched(self, gateway):
@@ -475,7 +475,7 @@ class TestSettingsSet:
         assert config.providers[0].extra_body == {"top_p": 0.9}
 
     def test_set_keeps_unknown_keys(self, gateway):
-        """未知键由服务端回填（D17：新版本写的键，旧版本编辑时不能吃掉）。"""
+        """未知键由服务端回填（写它的版本之外也要保住，编辑时不能吃掉）。"""
         client, config_path, _ = gateway
         config_path.write_text(
             VALID_YAML + "\nfuture_section:\n  future_key: keep-me\n", encoding="utf-8"
@@ -570,7 +570,7 @@ class TestSettingsSecretPairing:
                 "protocol": "openai",
                 "base_url": "https://p3.example.com",
                 "api_key": None,
-                "models": ["m3"],
+                "models": [{"name": "m3"}],
             }
         )
         body = client.post(
@@ -591,7 +591,7 @@ class TestSettingsSecretPairing:
         """整表替换（长度相等）：consumed 守卫关不掉，回执必须**出声**。
 
         两条警告各点名一个路径，并把两种读法（重命名 / 替换成新的）都写出来——
-        这既是 N1 残余的处置，也是「保留 (b) 而不是撤掉它」的代价说明。
+        这也是「保留 (b) 而不是撤掉它」的代价说明。
         """
         client, config_path, _ = two_provider_gateway
         values, fingerprint = _get_doc(client)

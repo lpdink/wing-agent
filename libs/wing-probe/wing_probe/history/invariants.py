@@ -517,7 +517,7 @@ def assert_no_transient_records(
 
 
 #: assistant 记录的派生扁平字段：``content_blocks`` 的派生物，落盘恒不写
-#: （``store/records.py`` 的 ``canonical_record``；读取侧 blocks 优先，存量旧形态照旧加载）。
+#: （``store/records.py`` 的 ``canonical_record``；块数组是唯一存储）。
 DERIVED_FLAT_FIELDS: frozenset[str] = frozenset(
     {"content", "reasoning_content", "tool_calls"}
 )
@@ -529,9 +529,9 @@ def assert_record_shape(view: HistoryView) -> None:
     检查**全量原始记录**（``view.records``，不经派生补齐）：
 
     - 顶层不得有值为 null 的键（"缺席即默认"）；
-    - ``role="assistant"`` 且带 ``content_blocks`` 的记录不得携带
-      ``content`` / ``reasoning_content`` / ``tool_calls``——它们由块数组
-      派生，落盘只留 blocks（fork 的复制前缀也走同一规范形）；
+    - ``role="assistant"`` 的记录不得携带 ``content`` / ``reasoning_content`` /
+      ``tool_calls``——它们由块数组派生，落盘只留 blocks（fork 的复制前缀也走
+      同一规范形）；
     - 非 assistant 的 ``content`` 是存储值，保留（不做要求，只禁止多存）。
 
     不检查嵌套 null：``exclude_none`` 覆盖的 model 字段之外，**自由载荷**
@@ -551,7 +551,7 @@ def assert_record_shape(view: HistoryView) -> None:
                 f"line {line}: null-valued key(s) {nulls} ({ref}) —— "
                 "缺席即默认，null 不入 history.jsonl"
             )
-        if record.get("role") != "assistant" or "content_blocks" not in record:
+        if record.get("role") != "assistant":
             continue
         extra = sorted(DERIVED_FLAT_FIELDS & set(record))
         if extra:

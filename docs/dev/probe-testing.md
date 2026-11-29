@@ -143,7 +143,7 @@ async def test_bash_write_then_history(probe: Probe) -> None:
 1. 用 `probe.register(model, Turn...)` 按顺序注册剧本。`Turn.of(...)` 支持 `text`、`thinking`、`tool_calls`、`usage`、`chunk`、`delay` 和 `first_delay`，也可用 `Script(...)` 编排多轮。`chunk` 控制正文和推理分片，`ToolCall(..., cut=...)` 控制参数切断，`delay` 控制逐帧节奏，`first_delay` 单独控制前导帧后的第一次等待。观察首个正文帧前的状态时，在发请求前进入 `with probe.provider.hold_first_content(model) as reached`。同模型只允许一个待领取的闸门，下一条带正文的流式请求领取它。空正文、纯工具流和非流式请求照常完成。收到 `reached.wait()` 后观察 HTTP 状态或 WS 快照。退出 `with` 时放行，观察截止应早于 Provider 30 秒兜底。兜底会记录模型和请求号并截断流。
 2. 剧本**按序消费**，请求次数超出即返回 5xx（`ScriptExhaustedError` 附可读报告）——"不该发生的额外调用"会立刻变红，这是特性不是噪音；
 3. 失败报告与场景断言并列：teardown 的内置不变量对**场景创建／挂载的全部会话**（含 fork 出来的子会话）自动运行，失败抛 `ProbeInvariantError`，报告标注 `built-in invariants` + session id + 不变量名；
-4. `record_shape` 检查的是**实现写出的记录**（原始形态：null 不写、assistant 不存 `content_blocks` 的派生物）。场景**故意注入**存量旧形态记录时（兼容性场景），断言完成后要把注入行还原成规范形——否则夹具会把测试注入误报成产品缺陷；这也是它与 `assert_chain_invariants` 的唯一使用差别。
+4. `record_shape` 检查的是**实现写出的记录**（原始形态：null 不写、assistant 不存 `content_blocks` 的派生物）。它读的是全量原始记录，不只活跃链——这是它与 `assert_chain_invariants` 的使用差别。
 
 模型名建议加注释锚定用途；`session.watch` 的游标随 `chat()` 推进会消耗已消费事件——需要回看整轮顺序时用 `since=0` 或 `since=<进入本轮前的 cursor>`。
 
@@ -207,7 +207,7 @@ FAST_EVICTION = {"eviction": {"idle_ttl_seconds": 1.0, "sweep_interval_seconds":
 确定性来自配置而不是等待运气：把阈值压到秒级、断言仍走"轮询到状态翻转（带超时）"。
 
 **跨重启**：`probe.restart_gateway()` 在**同一套隔离目录**上重启网关子进程（换端口；
-假 Provider 不重启——剧本与请求留档跨重启连续）。旧会话句柄不再收事件，用
+假 Provider 不重启——剧本与请求留档跨重启连续）。旧句柄不再收事件，用
 `probe.resume(session_id)` 在新进程里重新挂载（与真实重启的用户路径一致）。模板见
 `scenarios/test_auto_compact.py::test_pending_compact_survives_process_restart`（aux 上的
 待生效状态跨重启）与 `scenarios/test_memory_backend_eviction.py`（memory / file 后端
@@ -325,11 +325,11 @@ FAST_EVICTION = {"eviction": {"idle_ttl_seconds": 1.0, "sweep_interval_seconds":
 - `test_system_reload.py` 的 `EXPECTED_ITEMS`：`reload_system` 追加第六项 `log level`（列表末尾），严格相等的整表断言必然要跟着从五项改成六项（既有五项逐字保留）；
 - `test_model_id_cross_provider.py`：`..._fails_config_load` 断言"重复 model id ⇒ 网关**拒绝启动**"，与 setup mode（配置非法也要活着）正面互斥 → 改写为"降级启动 + `/api/settings/status` 精确报出问题"（场景名 / docstring 一并改），并**持有 env 以便 teardown**（原先 `ProbeEnv.start` 抛异常路径会漏网关子进程；`ProbeEnv` 也补了 start 中途失败的兜底 terminate + 基础设施自测）。
 
-经明确授权，可等价迁移断言并保留原有故障信号。`test_model_id_legacy_record.py` 在一条旅程中检查旧记录的冷列表四字段和原始 metadata 字节，显式恢复后检查回写、WS 快照和上游请求名。`test_react_basics.py` 和 `test_record_shape.py` 的同会话终态红线由 fixture teardown 检查，场景内继续验证事件顺序、导出内容和阶段性红线。`test_session_list_filters.py` 和 `test_midjoin_sync.py` 用首正文闸门建立工作相位，仍以真实 HTTP 状态和第二订阅者的 WS 快照为证据。
+经明确授权，可等价迁移断言并保留原有故障信号。`test_model_id_record_evolution.py` 在一条旅程中检查配置改名后的冷列表四字段与原始 metadata 字节，显式恢复后检查回写、WS 快照和上游请求名。`test_react_basics.py` 和 `test_record_shape.py` 的同会话终态红线由 fixture teardown 检查，场景内继续验证事件顺序、导出内容和阶段性红线。`test_session_list_filters.py` 和 `test_midjoin_sync.py` 用首正文闸门建立工作相位，仍以真实 HTTP 状态和第二订阅者的 WS 快照为证据。
 
 **红线过渡断言**（场景里显式调用）：`assert_compact_transition`（手动/后台压缩的链形状）、`assert_rewind_transition`（复制行 / 事件节点跳过 / 回退到根）、`assert_fork_of`（子记录 = 源**记录前缀**（append 顺序）+ uuid 全量重映射 + 引用全部落在子记录集内部 + 活跃链 = 记录 tip 回溯（reload 口径自洽；内存态 vs 文件由场景的 `/api/session/get` 与请求体断言承担）+ metadata 快照；被压缩区间随行但不入链）。会话逐出（`scenarios/test_session_eviction.py`）不需要专用 helper——它断言的是"什么都不该变"（逐出/水合前后记录集指纹一致），红线直接由场景内的指纹对比 + 内置不变量承担。
 
-**token 口径红线**（issue #247；`scenarios/test_auto_compact.py::test_applied_compact_does_not_trust_pre_compact_tokens` / `..._survives_restart` + `scenarios/test_fork.py::test_fork_inside_retained_tail_keeps_token_baseline` + `scenarios/test_rewind.py::test_rewind_keeps_token_baseline_recoverable` 里的链/口径断言）：链上的 `usage_boundary_uuid` 是"此后 usage 度量在当前窗口上"的边界（自动压缩换入 / 手动压缩 / rewind 回退行各写一处）。`GET /api/session/info` 的 `context_stats.total_tokens` 必须取自**压缩后**的窗口——取所有可解析边界里最靠后的那个起点，只采信它之后的服务端 `prompt_tokens`；链上没有边界（存量记录）→ 全链可采信（历史口径）；最后一条边界悬空 → 一条都不采信、退回估算。不得回落到压缩前的值（那会让压缩阈值对着一份不存在的窗口再压一次、把整条链换成摘要）。同一口径在**网关重启 + resume**、**fork 出的子会话**、**rewind 之后**都成立（边界是链上事实，不在内存里）；内建不变量 `chain_topology` 额外要求**活跃链上最后一条边界可解析**（复制路径漏重映射即报错）。
+**token 口径红线**（issue #247；`scenarios/test_auto_compact.py::test_applied_compact_does_not_trust_pre_compact_tokens` / `..._survives_restart` + `scenarios/test_fork.py::test_fork_inside_retained_tail_keeps_token_baseline` + `scenarios/test_rewind.py::test_rewind_keeps_token_baseline_recoverable` 里的链/口径断言）：链上的 `usage_boundary_uuid` 是"此后 usage 度量在当前窗口上"的边界（自动压缩换入 / 手动压缩 / rewind 回退行各写一处）。`GET /api/session/info` 的 `context_stats.total_tokens` 必须取自**压缩后**的窗口——取所有可解析边界里最靠后的那个起点，只采信它之后的服务端 `prompt_tokens`；链上没有边界（从未压缩 / rewind 的会话）→ 全链可采信；最后一条边界悬空 → 一条都不采信、退回估算。不得回落到压缩前的值（那会让压缩阈值对着一份不存在的窗口再压一次、把整条链换成摘要）。同一口径在**网关重启 + resume**、**fork 出的子会话**、**rewind 之后**都成立（边界是链上事实，不在内存里）；内建不变量 `chain_topology` 额外要求**活跃链上最后一条边界可解析**（复制路径漏重映射即报错）。
 
 **前缀身份红线**（KV cache 语义；`scenarios/test_session_persistence.py` + `scenarios/test_fork.py::test_fork_after_compact_keeps_region_out_of_context`）：一次请求的"前缀" = `system` 段（含 `append_system_prompt`）+ `tools` 声明 + 处理开关（`enable_thinking` / `preserve_thinking` / `reasoning_effort`）+ 消息。会话重建后这些必须逐字节复现——**适用面是同一个 session id 的重建**（逐出后水合 resume、网关重启后 restore）；fork 是新会话（session id 变化 → `prompt_cache_key` 变化，且 `before_session_start` 会在子会话上重新注入），只对账消息层前缀与 tools / 开关。场景直接对账**假 Provider 留档的原始请求体**（`probe.request(...).body`），而不是只看链形状：fork 后的 live 上下文与文件视图可能不一致，只有请求体能抓住"已摘要历史被复活""hook 注入丢失"这类回归。消息比较走 `ContextView` 的 role + 归一化 content（各自请求的最后一条会被 `cache_control` 标记序列化成块数组——那是标记位置差异，不是 token 差异）。
 

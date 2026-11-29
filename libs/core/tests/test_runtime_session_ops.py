@@ -123,7 +123,7 @@ class TestRuntimeUpdateSessionEvents:
     async def test_update_without_declared_display_name_sends_none(
         self, runtime, mock_session, collect_event_bus
     ):
-        """模型无展示名声明（字符串形态 / 未声明）时下发 None，前端回落调用名。"""
+        """模型无展示名声明（未声明）时下发 None，前端回落调用名。"""
         runtime.sm._sessions["test-session"] = mock_session
         mock_session.agent.model = "plain-model"
         mock_session.model_id = "plain-model"

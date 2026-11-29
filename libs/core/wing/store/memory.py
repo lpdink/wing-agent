@@ -58,9 +58,8 @@ class MemorySessionStore(SessionStore):
         self._media: dict[str, dict[str, bytes]] = {}
         """媒体对象：per-session 键空间（``dict[session_id][media_id]``）。
 
-        与 file 后端同语义——媒体是**会话私有**资产，两个会话互不可见（自包含）；
-        没有老池兼容面（内存后端从未有过跨会话的持久池）。durable=False 决定它
-        不跨进程。"""
+        与 file 后端同语义——媒体是**会话私有**资产，两个会话互不可见（自包含）。
+        durable=False 决定它不跨进程。"""
         self._files: dict[str, dict[str, bytes]] = {}
         """用户文件：per-session 键空间（``dict[session_id][落盘名]``），语义同媒体
         （含同名异字节的 ``-N`` 后缀），只是没有本地路径（``FileRef.path`` 恒 None）。"""
@@ -129,10 +128,6 @@ class MemorySessionStore(SessionStore):
         validate_media_id(media_id)
         self._media_bucket(session_id)
         return None
-
-    def materialize(self, session_id: str, media_id: str) -> bool:
-        """内存后端没有老池可物化：真值即"该会话桶里已有此对象"。"""
-        return self.media_exists(session_id, media_id)
 
     # ── 用户文件（按名寻址，session 私有）─────────
 

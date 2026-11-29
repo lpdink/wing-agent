@@ -29,6 +29,8 @@ use agent_client_protocol::schema::v1::ContentBlock;
 use agent_client_protocol::schema::v1::ContentChunk;
 use agent_client_protocol::schema::v1::SessionUpdate;
 
+use serde::Deserialize as _;
+
 use crate::protocol::SessionMessage;
 use crate::protocol::WingEvent;
 
@@ -134,7 +136,7 @@ fn tool_updates(cards: &mut ToolCards, message: &SessionMessage) -> Vec<SessionU
 /// text / reasoning / tool_call / tool_call_result 都已经由 `messages` 组覆盖，
 /// 重复投递只会制造重复卡片；diff 是 Message 投影覆盖不到的 UI 事实，必须补。
 fn fact_event_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<SessionUpdate> {
-    match WingEvent::from_history_value(value) {
+    match WingEvent::deserialize(value) {
         Ok(event @ WingEvent::DiffContent { .. }) => cards.apply(&event),
         Ok(event) => {
             tracing::debug!(
@@ -166,6 +168,7 @@ mod tests {
             "session_id": "s1",
             "status": "idle",
             "messages": messages,
+            "pending_user_messages": [],
             "events": events,
             "created_at": "2026-01-01T00:00:00+00:00",
             "request_id": "req-sync",
@@ -498,7 +501,7 @@ mod tests {
                     {"type": "text", "content": "重复的文本", "created_at": "c", "request_id": "r"},
                     {"type": "context_stats", "message_count": 2, "total_tokens": 10,
                      "context_window_tokens": 100, "created_at": "c", "request_id": "r"},
-                    {"type": "diff_content", "path": "a.rs", "old_text": "old", "new_text": "new",
+                    {"type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "a.rs", "old_text": "old", "new_text": "new",
                      "tool_call_id": "tc1", "created_at": "c", "request_id": "r"},
                     {"type": "from_the_future", "created_at": "c", "request_id": "r"},
                 ]),
@@ -531,9 +534,9 @@ mod tests {
             &sync_event(
                 json!([]),
                 json!([
-                    {"type": "diff_content", "path": "a.rs", "new_text": "new",
+                    {"type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "a.rs", "new_text": "new",
                      "tool_call_id": "ghost", "created_at": "c", "request_id": "r"},
-                    {"type": "diff_content", "path": "a.rs", "new_text": "new",
+                    {"type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "a.rs", "new_text": "new",
                      "tool_call_id": "", "created_at": "c", "request_id": "r"},
                 ]),
             ),
@@ -554,7 +557,7 @@ mod tests {
                     "tool_calls": [{"id": "tc1", "name": "Write", "arguments": {"path": "new.rs"}}],
                 }]),
                 json!([
-                    {"type": "diff_content", "path": "new.rs", "old_text": null, "new_text": "内容",
+                    {"type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "new.rs", "old_text": null, "new_text": "内容",
                      "tool_call_id": "tc1", "created_at": "c", "request_id": "r"},
                 ]),
             ),
@@ -580,6 +583,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "uncommitted": {"role": "assistant", "content": "半截"},
             "uncommitted_tools": [{"tool_call_id": "tc9", "tool_name": "Bash", "args_fragment": "{\"comm"}],
+            "pending_user_messages": [],
             "events": [],
             "created_at": "c",
             "request_id": "r",
@@ -640,7 +644,7 @@ mod tests {
 
         // 实时 diff 仍能锚定到回放创建的卡片。
         let diff: WingEvent = serde_json::from_value(json!({
-            "type": "diff_content",
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
             "path": "a.rs",
             "new_text": "again",
             "tool_call_id": "tc1",

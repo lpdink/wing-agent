@@ -39,7 +39,7 @@ providers:
   - name: p
     base_url: http://127.0.0.1:1/v1
     api_key: k
-    models: [m]
+    models: [{name: m}]
 agents:
   - name: default
     model: m

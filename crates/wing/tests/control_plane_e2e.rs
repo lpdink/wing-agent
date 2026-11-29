@@ -830,6 +830,7 @@ fn session_snapshot(state: &StubState) -> String {
         "created_at": "2026-10-10T12:00:00",
         "request_id": "req-stub",
         "messages": [],
+        "pending_user_messages": [],
         "uncommitted": null,
         "uncommitted_tools": [],
         "events": events,

@@ -989,15 +989,6 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert!(render(&selected, filter("all")).contains("[rewind_to_root]"));
 
-        // A role-less (but decodable) payload is the same case: no element
-        // owns its text either.
-        let anonymous = decoded(json!({"content": "role-less"}));
-        assert!(
-            message_body_lines(&anonymous, filter("all"))
-                .join("\n")
-                .contains("role-less")
-        );
-
         // Element filters never select such a row — it carries no element, so
         // none of them renders its text (which is why the fallback cannot
         // widen a filtered view). The row reaches the renderer only through
@@ -1324,10 +1315,12 @@ mod tests {
         // explicit null prints `(null)`.
         let absent = decoded(json!({
             "role": "assistant",
+            "content": "",
             "tool_calls": [{"id": "a", "name": "Bash"}]
         }));
         let null = decoded(json!({
             "role": "assistant",
+            "content": "",
             "tool_calls": [{"id": "a", "name": "Bash", "arguments": null}]
         }));
         let lines = |msg: &SessionMessage| message_body_lines(msg, filter("tool_call")).join("\n");
@@ -1353,10 +1346,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_default() {
-        // Only a role: no content / reasoning / tool_calls — decodes cleanly,
+    fn optional_fields_default() {
+        // role + content only: no reasoning / tool_calls — decodes cleanly,
         // renders no body.
-        let msg = decoded(json!({"role": "assistant"}));
+        let msg = decoded(json!({"role": "assistant", "content": ""}));
         assert_eq!(msg.content, "");
         assert!(!msg.has_tool_calls());
         assert!(message_body_lines(&msg, filter("all")).is_empty());
@@ -1432,6 +1425,7 @@ mod tests {
         // style; other element fields appear only when carried.
         let only_calls = decoded(json!({
             "role": "assistant",
+            "content": "",
             "uuid": "u4",
             "tool_calls": [{"id": "t", "name": "Bash"}]
         }));

@@ -369,7 +369,7 @@ Ghostty stable / iTerm2 / Terminal.app / VS Code 这些探针阴性的终端（�
 | pending 入队时的内容定格 | `ChatView::push_pending`（`ui/chat_view/model.rs`） |
 | 提交时把本机字节喂给图片 lane（pending 立刻有图） | `App::submit_message`（`app/commands.rs`） |
 
-**消息提交与编号**。本地提交立即出现在待处理区，其他端的输入随 `user_message_queued` 到达。网关合并同一批的正文和媒体后，`user_message_committed` 按请求 ID 移除对应待处理项，并用最终消息 UUID 和媒体列表创建一个历史气泡。待处理气泡各自从 `#1` 编号，提交气泡与历史重放统一按批次合并后的媒体顺序编号。连接旧网关时，本地气泡由 `user_message_accepted` 逐条提升，旧版直播的编号按原提交保留。
+**消息提交与编号**。本地提交立即出现在待处理区，其他端的输入随 `user_message_queued` 到达。网关合并同一批的正文和媒体后，`user_message_committed` 按请求 ID 移除对应待处理项，并用最终消息 UUID 和媒体列表创建一个历史气泡。待处理气泡各自从 `#1` 编号，提交气泡与历史重放统一按批次合并后的媒体顺序编号。订阅快照的 `pending_user_messages` 是队列的唯一事实：本地气泡由它重建，`user_message_accepted` 只结算本地发送账本、不动 transcript。
 
 本地与远端输入、提交与重放都用 `UserMessageBody` 和 `render_body`。
 无 media 的消息**恒等**（渲染结果就是正文），这是「与从前逐字节一致」的落点；坏掉的媒体条目只花掉一行
@@ -426,7 +426,7 @@ struck-through 的 cell，因为那内容没有回到草稿）。空草稿走 `s
 6. 失败面：把终端读打断（如传输中途拔 SSH / 超时）→ 占位符原地变 `[Image #1 ✗]` + warning toast；
    这张 ✗ 不拦 `Enter`。
 
-**B. 发送与模型读图（06 + 07）**
+**B. 发送与模型读图**
 
 4. 草稿里打几个字（或纯图）→ `Enter`：pending 气泡显示正文 + `[Image #1 …]` 标签行（dim）；
    模型收到图（让它描述图片内容 / 读图上的文字）。

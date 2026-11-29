@@ -10,7 +10,6 @@ use crate::protocol::SessionSnapshot;
 use crate::protocol::SessionStatus;
 use crate::protocol::WingEvent;
 use crate::shared::panels::ask::AskPanel;
-use crate::shared::panels::ask::AskPayload;
 use crate::shared::panels::picker::ModelPanel;
 use crate::ui::chat_view::ChatCell;
 
@@ -60,7 +59,7 @@ pub(super) fn sync_event_with_status(
     WingEvent::SyncSession(SessionSnapshot {
         session_id: "test-session".into(),
         messages,
-        pending_user_messages: None,
+        pending_user_messages: Vec::new(),
         tool_execution_timings: Default::default(),
         uncommitted,
         uncommitted_tools,
@@ -146,18 +145,26 @@ pub(super) fn picker_cell(app: &App) -> Option<&ModelPanel> {
     })
 }
 
-/// A normalized required-choice ask panel — the shape the retired Bash
-/// confirmation normalizes into. Built through the same entry the app uses, so
+/// A one-question, single-select ask panel — the shape a dangerous-command
+/// confirmation takes on the wire. Built through the same entry the app uses, so
 /// the tests exercise the real model.
-pub(super) fn required_choice_panel(tool_call_id: &str, choices: &[&str]) -> AskPanel {
-    let choices: Vec<String> = choices.iter().map(|c| (*c).to_string()).collect();
-    AskPanel::from_ask(AskPayload {
-        tool_call_id,
-        questions: &[],
-        question: "Proceed?",
-        choices: &choices,
-        required: true,
-    })
+pub(super) fn single_choice_panel(tool_call_id: &str, options: &[&str]) -> AskPanel {
+    AskPanel::new(
+        tool_call_id.to_string(),
+        vec![crate::protocol::AskQuestion {
+            id: "choice".into(),
+            header: String::new(),
+            question: "Proceed?".into(),
+            multi_select: false,
+            options: options
+                .iter()
+                .map(|label| crate::protocol::AskOption {
+                    label: (*label).to_string(),
+                    description: String::new(),
+                })
+                .collect(),
+        }],
+    )
 }
 
 /// The Bash dangerous-command confirmation's option set.

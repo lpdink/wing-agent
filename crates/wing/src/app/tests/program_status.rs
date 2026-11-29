@@ -74,22 +74,30 @@ fn ask_question_event() -> WingEvent {
             question: "proceed?".into(),
             multi_select: false,
             options: Vec::new(),
-            choices: vec!["y".into(), "n".into()],
         }],
-        question: String::new(),
-        choices: Vec::new(),
-        required: false,
         meta: meta(),
     }
 }
 
-fn ask_required_choice_event() -> WingEvent {
+fn ask_single_choice_event() -> WingEvent {
     WingEvent::Ask {
         tool_call_id: "ask-bash".into(),
-        questions: Vec::new(),
-        question: "dangerous command, proceed?".into(),
-        choices: vec!["y".into(), "n".into(), "yolo".into()],
-        required: true,
+        questions: vec![AskQuestion {
+            id: "confirm".into(),
+            header: "Dangerous command".into(),
+            question: "dangerous command, proceed?".into(),
+            multi_select: false,
+            options: vec![
+                crate::protocol::AskOption {
+                    label: "y".into(),
+                    description: String::new(),
+                },
+                crate::protocol::AskOption {
+                    label: "n".into(),
+                    description: String::new(),
+                },
+            ],
+        }],
         meta: meta(),
     }
 }
@@ -189,7 +197,7 @@ fn interrupted_reports_idle() {
     app.handle_event(turn_started());
     let _ = reports(&mut app);
     app.handle_event(WingEvent::Interrupted {
-        dropped_request_ids: None,
+        dropped_request_ids: Vec::new(),
         meta: meta(),
     });
     assert_eq!(reports(&mut app), vec![format(State::Idle, None)]);
@@ -213,47 +221,12 @@ fn question_ask_reports_blocked_question() {
 }
 
 #[test]
-fn required_choice_ask_reports_blocked_permission() {
-    let mut app = report_app();
-    app.handle_event(turn_started());
-    let _ = reports(&mut app);
-    // The retired Bash confirmation is an approval gate, not a question.
-    app.handle_event(ask_required_choice_event());
-    assert_eq!(
-        reports(&mut app),
-        vec![format(
-            State::Blocked(BlockKind::Permission),
-            Some("dangerous command, proceed?")
-        )]
-    );
-}
-
-#[test]
-fn display_only_ask_reports_nothing() {
-    let mut app = report_app();
-    app.handle_event(turn_started());
-    let _ = reports(&mut app);
-    app.handle_event(WingEvent::Ask {
-        tool_call_id: "ask-notice".into(),
-        questions: Vec::new(),
-        question: "heads up".into(),
-        choices: vec!["a".into()],
-        required: false,
-        meta: meta(),
-    });
-    assert!(
-        reports(&mut app).is_empty(),
-        "a notice blocks nothing — it must not claim `blocked`"
-    );
-}
-
-#[test]
 fn answering_the_ask_reports_working_again() {
     let mut app = report_app();
     app.handle_event(turn_started());
-    app.handle_event(ask_required_choice_event());
+    app.handle_event(ask_single_choice_event());
     let _ = reports(&mut app);
-    app.finish_ask_panel("y".into());
+    app.finish_ask_panel("confirm: y".into());
     assert_eq!(
         reports(&mut app),
         vec![format(State::Working, None)],
@@ -269,20 +242,20 @@ fn a_queued_ask_keeps_blocking_after_the_answer() {
     let mut app = report_app();
     app.handle_event(turn_started());
     app.handle_event(ask_question_event());
-    app.handle_event(ask_required_choice_event());
+    app.handle_event(ask_single_choice_event());
     let _ = reports(&mut app);
 
     app.finish_ask_panel("q1: y".into());
     assert_eq!(
         reports(&mut app),
         vec![format(
-            State::Blocked(BlockKind::Permission),
+            State::Blocked(BlockKind::Question),
             Some("dangerous command, proceed?")
         )],
         "the second panel becomes the front and the record follows it"
     );
 
-    app.finish_ask_panel("y".into());
+    app.finish_ask_panel("confirm: y".into());
     assert_eq!(reports(&mut app), vec![format(State::Working, None)]);
 }
 
@@ -314,8 +287,10 @@ fn snapshot_with_a_pending_ask_reports_blocked() {
     let mut app = report_app();
     let events = vec![serde_json::json!({
         "type": "ask",
+        "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-1",
-        "questions": [{"id": "q1", "question": "proceed?", "choices": ["y", "n"]}],
+        "questions": [{"id": "q1", "question": "proceed?",
+                       "options": [{"label": "y"}, {"label": "n"}]}],
     })];
     app.handle_event(sync_event(vec![], None, vec![], events, None));
     assert_eq!(
@@ -335,15 +310,18 @@ fn all_whitespace_ask_text_is_dropped_from_the_message() {
     let mut app = report_app();
     app.handle_event(WingEvent::Ask {
         tool_call_id: "ask-multi".into(),
-        questions: Vec::new(),
-        question: "\n\n  ".into(),
-        choices: vec!["y".into()],
-        required: true,
+        questions: vec![AskQuestion {
+            id: "q1".into(),
+            header: String::new(),
+            question: "\n\n  ".into(),
+            multi_select: false,
+            options: Vec::new(),
+        }],
         meta: meta(),
     });
     assert_eq!(
         reports(&mut app),
-        vec![format(State::Blocked(BlockKind::Permission), None)],
+        vec![format(State::Blocked(BlockKind::Question), None)],
         "an all-whitespace message is dropped, the state still reported"
     );
 }

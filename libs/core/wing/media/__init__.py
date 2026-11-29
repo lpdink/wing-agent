@@ -7,15 +7,10 @@
 - 不依赖 config、不依赖 provider、不读存储（投影只需 MediaRef 元数据），
   因此工具层（ReadImage）、provider 序列化层与单测都直接消费本包。
 
-公共 API 通过此 __init__ re-export（消费方 import 路径不变）：
+公共 API = 本包的 ``facts`` / ``policy`` 符号：
 
     from wing.media import plan_request_media, MediaPolicy, media_id, ...
-
-（MediaRef / Message 的本体在 wing.schema；本包为兼容旧 `wing/media.py` 的命名空间
-一并 re-export——新代码应继续从 wing.schema 导入。）
 """
-
-from wing.schema import MediaRef, Message
 
 from .facts import (
     SUPPORTED_IMAGE_FORMATS,
@@ -56,8 +51,6 @@ __all__ = [
     "MediaAccess",
     "MediaPlan",
     "MediaPolicy",
-    "MediaRef",
-    "Message",
     "NO_VISION_PLACEHOLDER",
     "NO_VISION_USER_PLACEHOLDER",
     "NO_VISION_USER_PLACEHOLDER_NO_PATH",

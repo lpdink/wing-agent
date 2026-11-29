@@ -9,7 +9,7 @@
 - ``test_bash_tool_roundtrip_and_pairing``：Bash 工具往返——``tool_call`` /
   ``tool_call_result`` 事件与真实输出、workspace 文件效果、**下一轮请求**里
   assistant(tool_calls) ↔ tool 结果配对与回灌、``turn_result`` 到达；
-- ``test_ask_roundtrip_and_raw_answer_feedback``：ask 往返——``ask`` 事件字段
+- ``test_ask_roundtrip_and_header_prefixed_answer_feedback``：ask 往返——``ask`` 事件字段
   （questions / tool_call_id）、经 WS 定向答复（携带 ``tool_call_id``）、裸答复
   回灌进下一轮请求、对话继续至 ``turn_result``、全程无 ``error``。
 """
@@ -152,8 +152,8 @@ async def test_bash_tool_roundtrip_and_pairing(probe: Probe) -> None:
 @pytest.mark.probe_env(models=[ASK_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_ask_roundtrip_and_raw_answer_feedback(probe: Probe) -> None:
-    """ask 往返与裸答复回灌（spec: ask 往返与裸答复回灌）。
+async def test_ask_roundtrip_and_header_prefixed_answer_feedback(probe: Probe) -> None:
+    """ask 往返与 header 前缀答复回灌（spec: ask 往返与答复回灌）。
 
     WHEN 剧本调用 AskUserQuestion，场景经 WS 答复（携带 ``tool_call_id``）
     THEN 断言通过：``ask`` 事件字段（questions / tool_call_id）正确；答复后工具结果

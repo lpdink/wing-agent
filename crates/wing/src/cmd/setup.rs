@@ -103,12 +103,13 @@ const BACKPLATE_MIN_WIDTH: u16 = 40;
 
 /// 预检结论（[`classify_preflight`] 的产物）。
 pub(crate) enum Preflight {
-    /// 配置可用：照常启动（含"网关早于 Setting API"的 404 兼容路径）。
+    /// 配置可用：照常启动。
     Ready,
     /// 网关降级（`valid=false`，或 503 `setup_mode`）：TUI 开 setup 循环、
     /// stdio / ACP 报 problems + `EX_CONFIG`。
     Unusable { problems: Vec<SettingProblem> },
-    /// 预检请求本身失败（网络 / 401 / 403 / 5xx）：网关有毛病，不是配置有毛病。
+    /// 预检请求本身失败（网络 / 401 / 403 / 5xx / 端点不存在 / 200 但解不出 status）：
+    /// 网关有毛病，不是配置有毛病。
     Failed(ApiClientError),
 }
 
@@ -117,30 +118,20 @@ pub(crate) async fn preflight_config(http: &GatewayApiClient) -> Preflight {
     classify_preflight(http.settings_status().await)
 }
 
-/// 三种情况的分派（纯函数：单测直接喂六种输入）。
+/// 三种情况的分派（纯函数：单测直接喂各种输入）。
 fn classify_preflight(result: Result<SettingsStatusResponse, ApiClientError>) -> Preflight {
     match result {
         Ok(status) if status.valid => Preflight::Ready,
         Ok(status) => Preflight::Unusable {
             problems: status.problems,
         },
-        // 预检是**增量能力**：拿不准"对面是不是带 Setting API 的网关"时，退化为今天的
-        // 启动链（WS connect 的既有错误面会给出它自己的诊断）——绝不让预检把一个
-        // 本来能用的网关挡在门外。
-        //
-        // 404 = 端点不存在：网关早于 Setting API。老网关在配置非法时**根本不会起进程**，
-        // 所以"它活着"⇒ 配置可用（升级 CLI 后网关还没重启的窗口）。
-        Err(e) if e.is_not_found() => Preflight::Ready,
-        // 200 但 body 不是 status 的形状（代理 / 测试假网关 / 别的实现）：同上。
-        // `reqwest` 把响应体解码失败包成 Transport（`is_decode()`），与"真的不可达"
-        // 分得开；`Deserialize` 是同一件事在别处的形态。
-        Err(ApiClientError::Transport(e)) if e.is_decode() => Preflight::Ready,
-        Err(ApiClientError::Deserialize(_)) => Preflight::Ready,
         // 503 + error=setup_mode：网关确实在降级（status 在守门白名单里，正常不会走到这里，
         // 但万一路径被拦，进修复流程比报错对）。
         Err(e) if e.is_setup_mode() => Preflight::Unusable {
             problems: Vec::new(),
         },
+        // 其它一切（含 404 / 200-但解不出 status / 不可达）：预检本身失败。网关恒提供
+        // Setting API，端点缺失或形状不对就是错误，不是"配置可用"。
         Err(e) => Preflight::Failed(e),
     }
 }
@@ -161,7 +152,7 @@ pub(crate) fn preflight_failure_message(http_base: &str, error: &ApiClientError)
 
 /// stdio / ACP 的降级：配置不可用 → problems 到 **stderr** + `EX_CONFIG`。
 ///
-/// `None` = 配置可用（或老网关兼容路径），调用方照常启动。
+/// `None` = 配置可用，调用方照常启动。
 pub(crate) async fn preflight_or_report(
     http: &GatewayApiClient,
     http_base: &str,
@@ -1750,14 +1741,14 @@ mod tests {
             _ => panic!("valid=false 必须进修复流程"),
         }
 
-        // 404 = 网关早于 Setting API（老网关配置非法时根本不会起进程）。
+        // 404 = 端点在跑的这个网关上不存在：预检失败（不是"配置可用"）。
         assert!(matches!(
             classify_preflight(Err(ApiClientError::Api {
                 status: 404,
                 detail: "Not Found".into(),
                 body: None,
             })),
-            Preflight::Ready
+            Preflight::Failed(_)
         ));
 
         // 503 + error=setup_mode：网关确实在降级。
@@ -1775,12 +1766,12 @@ mod tests {
             Preflight::Unusable { .. }
         ));
 
-        // 200 但 body 不是 status 的形状（假网关 / 代理）⇒ 退回今天的启动链。
+        // 200 但 body 不是 status 的形状（假网关 / 代理）⇒ 同样是预检失败。
         assert!(matches!(
             classify_preflight(Err(ApiClientError::Deserialize(
                 serde_json::from_str::<serde_json::Value>("not json").unwrap_err()
             ))),
-            Preflight::Ready
+            Preflight::Failed(_)
         ));
 
         // 网关不可达。

@@ -1278,39 +1278,6 @@ class TestSessionUpdate:
         )
         assert resp.status_code == 400
 
-    def test_update_legacy_fields_silently_ignored(
-        self, client: TestClient, mock_runtime
-    ):
-        """旧字段 {model, provider} 被静默忽略：其它字段照常生效，不报错、不引导。"""
-        mock_runtime.update_session = AsyncMock()
-        resp = client.post(
-            "/api/session/update",
-            json={
-                "session_id": "test-id",
-                "model": "gpt-4o",
-                "provider": "default",
-                "title": "renamed",
-            },
-        )
-        assert resp.status_code == 200
-        kwargs = mock_runtime.update_session.call_args.kwargs
-        assert kwargs["model_id"] is None
-        assert kwargs["title"] == "renamed"
-        assert "model" not in kwargs and "provider" not in kwargs
-
-    def test_update_legacy_only_is_no_update_field(
-        self, client: TestClient, mock_runtime
-    ):
-        """纯旧字段请求体 = 没有任何更新字段 → 400（与全 None 同一规则）。"""
-        mock_runtime.update_session = AsyncMock()
-        resp = client.post(
-            "/api/session/update",
-            json={"session_id": "test-id", "model": "gpt-4o", "provider": "default"},
-        )
-        assert resp.status_code == 400
-        assert "at least one update field" in resp.json()["detail"]
-        mock_runtime.update_session.assert_not_awaited()
-
     def test_update_unknown_model_id_is_400(self, client: TestClient, mock_runtime):
         """未知 model_id：ValueError（C7 文案）→ 400，错误信息自解释。"""
         mock_runtime.update_session = AsyncMock(
@@ -1601,7 +1568,7 @@ class TestModelsCatalogFromConfig:
                     base_url="http://localhost:1/v1",
                     api_key="k",
                     models=[
-                        "dfmodel",
+                        ModelSpec(name="dfmodel"),
                         ModelSpec(
                             name="dfmodel-2026",
                             display_name="DeepSeek-Flash",
@@ -2915,7 +2882,7 @@ class TestRealRuntimeGates:
                     name="p",
                     base_url="http://x",
                     api_key="k",
-                    models=["a-name"],
+                    models=[{"name": "a-name"}],
                 )
             ],
             agents=[

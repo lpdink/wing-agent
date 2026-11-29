@@ -20,8 +20,7 @@ class AgentOverride(BaseModel):
 
     ``model_id`` 是唯一的模型覆盖入口（引用 providers[].models 的 id）：命中即
     切到该 id 的调用名与 provider，未命中 raise（错误信息含 available ids）。
-    provider 不再是覆盖字段（运行期事实，随映射而来）；旧字段 ``model`` /
-    ``provider`` 由 pydantic ``extra="ignore"`` 静默忽略。
+    provider 不是覆盖字段（运行期事实，随映射而来）。
     """
 
     model_id: str | None = Field(

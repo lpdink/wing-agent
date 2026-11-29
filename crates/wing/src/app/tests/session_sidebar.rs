@@ -293,7 +293,7 @@ fn the_current_row_shows_the_list_status_and_live_asks() {
     );
 
     app.handle_event(sync_event(vec![], None, vec![], vec![], None));
-    app.register_ask_panel(required_choice_panel("ask", &["yes", "no"]));
+    app.register_ask_panel(single_choice_panel("ask", &["yes", "no"]));
     draw(&mut app, &mut terminal);
     let (x, y) = visible_hit(&app, "test-session", RowAction::Open).unwrap();
     assert_eq!(terminal.backend().buffer()[(x + 3, y)].symbol(), "?");

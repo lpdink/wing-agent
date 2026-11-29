@@ -72,17 +72,11 @@ impl ColorPreset {
     }
 
     /// Case-insensitive parse; `None` for an unknown spelling.
-    ///
-    /// Legacy spellings keep loading: `wing` was the old name of `dark` (taken
-    /// silently — same palette), `terminal` was a removed preset (its nearest
-    /// successor is `auto`, which also follows the terminal; the caller can
-    /// only see the resulting value, so the migration is documented here).
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
-            "dark" | "wing" => Some(Self::Dark),
+            "dark" => Some(Self::Dark),
             "light" => Some(Self::Light),
-            "terminal" => Some(Self::Auto),
             _ => None,
         }
     }
@@ -125,7 +119,7 @@ pub enum SyntaxTheme {
 impl ColorPreset {
     /// Every slot's base value, before per-slot overrides.
     ///
-    /// `Wing` assumes a dark terminal background — a cool neutral ramp
+    /// `Dark` assumes a dark terminal background — a cool neutral ramp
     /// (text → thinking → tool_result → dim) around a cyan accent, with the
     /// status colours pulled toward the brand's navy/amber family. `Light` is
     /// the same hue families re-solved against a white background (body text
@@ -564,7 +558,7 @@ impl Default for ThemePalette {
 impl ThemePalette {
     /// Build palette from config: the preset's base, with per-slot overrides.
     ///
-    /// `Auto` resolves against "no detection result" (→ `Wing`); callers that
+    /// `Auto` resolves against "no detection result" (→ `Dark`); callers that
     /// have probed the terminal use [`Self::from_config_with_appearance`].
     ///
     /// An invalid colour string warns and falls back to the preset value for
@@ -628,10 +622,10 @@ impl ThemePalette {
 
 impl ColorsConfig {
     /// The concrete preset the palette is built from: `Auto` folds the probe
-    /// result into `Wing`/`Light`, everything else passes through.
+    /// result into `Dark`/`Light`, everything else passes through.
     ///
     /// `None` (no answer: tmux, screen, some SSH paths, a probe that never
-    /// ran) keeps the status quo — `Wing`. Never guess a light background.
+    /// ran) keeps the status quo — `Dark`. Never guess a light background.
     pub fn resolved_preset(&self, detected: Option<Appearance>) -> ColorPreset {
         match self.preset {
             ColorPreset::Auto => match detected {
@@ -698,7 +692,7 @@ mod tests {
     }
 
     /// The default preset is `Auto`; with no probe result it resolves to
-    /// `Wing`, whose neutral ramp is strictly ordered — text > thinking >
+    /// `Dark`, whose neutral ramp is strictly ordered — text > thinking >
     /// tool_result > dim, with `dim` and `tool_result` distinct values (the
     /// pre-preset default had one gray doing both jobs).
     #[test]
@@ -816,7 +810,7 @@ mod tests {
     }
 
     /// `Auto` folds the probe result into a concrete preset: light → `Light`,
-    /// dark/unknown → `Wing` (never a guess).
+    /// dark/unknown → `Dark` (never a guess).
     #[test]
     fn test_auto_preset_resolves_from_the_probe() {
         let cfg = ColorsConfig::default();
@@ -912,11 +906,11 @@ mod tests {
         assert_eq!(dumped.matches("math_mode").count(), 0);
     }
 
-    /// A pre-redesign config (flat slot values under `colors:`, no `preset`,
-    /// no diff tints) still loads: the values become overrides, missing keys
-    /// follow the preset, and nothing fails the parse.
+    /// A config without `preset` / diff tints still loads: the slot values
+    /// become overrides, missing keys follow the preset, and nothing fails the
+    /// parse (absent = default).
     #[test]
-    fn test_legacy_config_without_preset_or_diff_tints() {
+    fn test_config_without_preset_or_diff_tints() {
         let yaml = "colors:\n  accent: cyan\n  danger: red\n";
         let cfg: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(cfg.colors.preset, ColorPreset::Auto);

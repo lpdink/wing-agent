@@ -126,8 +126,12 @@ async fn handle_conn(mut stream: TcpStream, script: Script) {
             "/api/session/create" => format!(
                 r#"{{"session_id":"{SESSION_ID}","template_name":"default","workspace":null,"backend":"memory"}}"#
             ),
-            // `send` / `subscribe` / `settings/status` 等一律回通用 ok
-            // （预检把解不出的 body 当「网关早于 Setting API」→ Ready）。
+            // 预检读的配置状态（最新网关恒提供它）。
+            "/api/settings/status" => {
+                r#"{"valid":true,"setup_mode":false,"problems":[],"fingerprint":"fp-1"}"#
+                    .to_string()
+            }
+            // `send` / `subscribe` 等一律回通用 ok。
             _ => r#"{"ok":true,"request_id":"fake-req"}"#.to_string(),
         };
         if send_json(&mut stream, &payload).await.is_err() {

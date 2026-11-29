@@ -87,9 +87,9 @@ class ModelRefView(NamedTuple):
 def model_name_message(name: Any) -> str | None:
     """调用名守门（非空 / 无首尾空白）的文案；合法或无法判定时返回 ``None``。
 
-    这是该规则的**唯一实现**：``ModelSpec._name_valid``（字段校验器，加载期由
-    ``model_names()`` 对裸字符串形态触发）与跨字段检查共用——抄两份就是第二份
-    真相。合法性的语义：``name.strip()`` 非空，且 ``name == name.strip()``。
+    这是该规则的**唯一实现**：``ModelSpec._name_valid``（字段校验器）与跨字段
+    检查共用——抄两份就是第二份真相。合法性的语义：``name.strip()`` 非空，且
+    ``name == name.strip()``。
     """
     if not isinstance(name, str):
         return None
@@ -156,16 +156,12 @@ def _items(value: Any) -> list[Any]:
 
 
 def _spec_view(spec: Any, provider_name: str) -> ModelRefView | None:
-    """一条模型声明（裸字符串 / dict / ``ModelSpec``）→ 引用词视图；无法判定时 ``None``。
+    """一条模型声明 → 引用词视图；无法判定时 ``None``。
 
     调用名非法的声明（空 / 首尾空白）**不算目录的一部分**：非法形态由 ``ModelSpec``
-    的字段校验器负责报（加载期经 ``model_names()`` 触发），这里跳过它，免得
-    「未命中」文案里出现一个读不通的 available ids 列表。
+    的字段校验器负责报，这里跳过它，免得「未命中」文案里出现一个读不通的
+    available ids 列表。
     """
-    if isinstance(spec, str):
-        if model_name_message(spec) is not None:
-            return None
-        return ModelRefView(id=spec, name=spec, provider_name=provider_name)
     name = _field(spec, "name")
     if not isinstance(name, str) or model_name_message(name) is not None:
         return None
@@ -199,8 +195,8 @@ def iter_model_refs(providers: Any) -> Iterator[ModelRefView]:
 
 
 def _model_path(prefix: str, index: int, spec: Any) -> str:
-    """模型声明项的规范路径：对象形态指到 ``.name``，裸字符串形态就是条目本身。"""
-    return f"{prefix}models[{index}]" + ("" if isinstance(spec, str) else ".name")
+    """模型声明项的规范路径：指到 ``.name``。"""
+    return f"{prefix}models[{index}].name"
 
 
 def _as_int(value: Any) -> int | None:
@@ -224,8 +220,8 @@ def _model_window_problems(provider: Any, path_prefix: str) -> list[ConfigProble
 
     problems: list[ConfigProblem] = []
     for index, (spec, view) in enumerate(_specs(provider)):
-        if view is None or isinstance(spec, str):
-            continue  # 裸字符串形态没有窗口键；声明形态不可判定时跳过
+        if view is None:
+            continue  # 声明形态不可判定时跳过
         window = _as_int(_field(spec, "context_window_tokens"))
         keep = _as_int(_field(spec, "keep_recent_tokens"))
         window = DEFAULT_CONTEXT_WINDOW_TOKENS if window is None else window
@@ -385,7 +381,7 @@ def cross_field_problems(config: Config) -> list[ConfigProblem]:
                             "providers[].models must declare at least one model "
                             "(the model catalog comes from configuration only)"
                         ),
-                        hint="给该 provider 至少声明一个模型（裸字符串或对象形态）",
+                        hint="给该 provider 至少声明一个模型",
                     )
                 )
             continue
@@ -411,9 +407,7 @@ def cross_field_problems(config: Config) -> list[ConfigProblem]:
                     f"'{owner_name}' and provider '{provider_name}'."
                 )
             explicit_id = _field(spec, "id")
-            suffix = (
-                "" if isinstance(spec, str) else (".id" if explicit_id else ".name")
-            )
+            suffix = ".id" if explicit_id else ".name"
             problems.append(
                 ConfigProblem(
                     path=f"providers[{index}].models[{spec_index}]{suffix}",

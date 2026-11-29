@@ -148,7 +148,7 @@ class SettingsSchemaResponse(BaseModel):
     config_path: str = Field(description="config.yaml 的绝对路径（面板标题栏展示）")
     groups: list[SettingGroupProto] = Field(
         default_factory=list,
-        description="业务分组（顺序即界面顺序）；老网关不发该键 → 前端回落到 section 推导",
+        description="业务分组（顺序即界面顺序）；前端按这份声明渲染，不再从 section 推导",
     )
 
 
@@ -274,8 +274,7 @@ class SettingsSetResponse(BaseModel):
         default_factory=list,
         description="非致命告知：如「原配置文件无法解析，其中的密钥无法保留，请重新填写」，"
         "或「密钥已被丢弃 / 按位置保留」。"
-        "与 problems 的区别：problems 让保存失败，warnings 只是提醒；"
-        "旧前端忽略该字段即可",
+        "与 problems 的区别：problems 让保存失败，warnings 只是提醒。",
     )
 
 

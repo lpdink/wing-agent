@@ -9,8 +9,8 @@
 覆盖：
 
 - active / inactive 两种形态都携带四件套；
-- 记录命中当前映射（name / provider 跟随配置演化）、旧记录（无 id）经反查补 id、
-  id 与调用名都不在声明里时只降级 id 位（调用名照旧是恢复线索）；
+- 记录命中当前映射（name / provider 跟随配置演化）、id 被删后快照兜底并经
+  ``identify`` 反查补 id、id 与调用名都不在声明里时只降级 id 位（调用名照旧是恢复线索）；
 - 无记录 / 记录不完整 / 快照 provider 不可用 / 模板名已不存在 → 模板默认
   （metadata 是模板的唯一来源）；
 - 展示名未声明 / 空串 = None（网关不发空串，展示层回落调用名）；
@@ -43,7 +43,7 @@ def _sid(label: str) -> str:
 def _use_config(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    models: list[str | ModelSpec],
+    models: list[ModelSpec],
     agents: list[tuple[str, str]],
     provider_name: str = "p",
 ) -> Config:
@@ -182,7 +182,7 @@ class TestRecordProjection:
             monkeypatch,
             models=[
                 ModelSpec(id="ds-flash", name="renamed-upstream"),
-                "template-model",
+                ModelSpec(name="template-model"),
             ],
             agents=[("default", "template-model")],
         )
@@ -203,30 +203,6 @@ class TestRecordProjection:
             archived.provider_name,
             archived.model_display_name,
         ) == _model_quartet(entry)
-
-    def test_legacy_record_backfills_the_id_from_the_snapshot(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """旧记录（无 ``model_id``）：快照兜底 + ``identify`` 反查补 id。"""
-        _use_config(monkeypatch, models=[FLASH], agents=[("default", "ds-flash")])
-        root = tmp_path / "sessions"
-        sid = _sid("legacy")
-        _write_session(
-            root,
-            sid,
-            model_id=None,
-            model_name="deepseek-flash-2026",
-            provider_name="p",
-        )
-
-        entry = _entry(SessionManager({"file": FileSessionStore(root)}), sid)
-
-        assert _model_quartet(entry) == (
-            "ds-flash",
-            "deepseek-flash-2026",
-            "p",
-            "DeepSeek Flash",
-        )
 
     def test_undeclared_name_degrades_the_id_slot_only(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -482,7 +458,7 @@ class TestListMatchesResume:
             ),
             pytest.param(
                 {"model_name": "deepseek-flash-2026", "provider_name": "p"},
-                id="legacy-snapshot",
+                id="snapshot-only",
             ),
             pytest.param(
                 {"model_id": "deleted-id", "model_name": "ghost", "provider_name": "p"},

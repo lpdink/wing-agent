@@ -7,41 +7,19 @@ and wait for their answers.
 import asyncio
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
-
 from wing.agent import ToolContext
-from wing.event import AskEvent
+from wing.event import AskEvent, AskOption, AskQuestion
 from wing.schema import ToolError, ToolParam
 from wing.tool_registry import tool_registry
+from wing.event import ASK_CANCEL_TOKEN
 from wing.tools.internal.feedback import FEEDBACK_TIMEOUT
 
-# 用户在确认页选择 Cancel 时，前端发送的哨兵内容。工具把它翻译成明确的
-# 取消说明（正常 tool result）——哨兵原文不会透传给模型。
-ASK_CANCEL_TOKEN = "__wing_ask_cancelled__"
+#: 用户取消提问时返回给模型的说明（哨兵原文不会透传给模型）。
 CANCEL_RESULT = "User cancelled the questions. Proceed with your best judgment."
 
 MAX_QUESTIONS = 4
 MAX_OPTIONS = 4
 HEADER_MAX_CHARS = 12
-
-
-class AskOption(BaseModel):
-    """A selectable option: a label plus an optional longer description."""
-
-    label: str
-    description: str = ""
-
-
-class AskQuestion(BaseModel):
-    """A single question in a multi-question ask."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    id: str
-    header: str = ""
-    question: str
-    multi_select: bool = Field(default=False, alias="multiSelect")
-    options: list[AskOption] = Field(default_factory=list)
 
 
 _OPTIONS_ITEM = {
@@ -125,11 +103,7 @@ def _normalize_question(raw: Any, index: int) -> AskQuestion:
         raise ToolError(f"Question '{qid}' has empty question text.")
     header = str(raw.get("header") or "").strip() or qid
 
-    options_raw = raw.get("options")
-    if not options_raw:
-        # 兼容旧调用：choices 是纯字符串列表，等价于无描述的选项。
-        options_raw = [{"label": c} for c in (raw.get("choices") or [])]
-    options = [_normalize_option(opt, qid) for opt in options_raw]
+    options = [_normalize_option(opt, qid) for opt in (raw.get("options") or [])]
     if len(options) > MAX_OPTIONS:
         raise ToolError(
             f"Question '{qid}' has {len(options)} options; at most "
@@ -143,7 +117,7 @@ def _normalize_question(raw: Any, index: int) -> AskQuestion:
         id=qid,
         header=header,
         question=question_text,
-        multiSelect=bool(raw.get("multiSelect") or raw.get("multi_select") or False),
+        multi_select=bool(raw.get("multiSelect") or raw.get("multi_select") or False),
         options=options,
     )
 
@@ -168,18 +142,18 @@ async def ask_user(
     "Cancel" — the UI always offers a free-form row and a final
     submit/cancel step by itself.
 
-    The user's answers come back as text lines of the form `header: answer`,
-    one line per question (multi-select answers list the chosen labels
-    separated by commas). Questions the user left unanswered come back as
-    `header: (user did not answer)`. If the user cancels, the result is
-    "User cancelled the questions. Proceed with your best judgment."
+    The user's answers come back as text, one line per question in the order
+    asked; the panel's `header: ` prefix is stripped. Multi-select answers
+    list the chosen labels separated by commas. Questions the user left
+    unanswered come back as `(user did not answer)`. If the user cancels, the
+    result is "User cancelled the questions. Proceed with your best judgment."
 
     Args:
         questions: 1-4 questions. Each has an id, a short header, the question
             text, optional 2-4 options, and an optional multiSelect flag.
 
     Returns:
-        The user's answers as `header: answer` text lines.
+        The user's answers, one line per question in the order asked.
     """
     if not questions:
         raise ToolError("At least one question is required.")
@@ -220,4 +194,21 @@ async def ask_user(
 
     if (feedback or "").strip() == ASK_CANCEL_TOKEN:
         return CANCEL_RESULT
-    return feedback or "(user gave no answer)"
+    return _answer_text(feedback or "", normalized)
+
+
+def _answer_text(feedback: str, questions: list[AskQuestion]) -> str:
+    """把面板的逐行 `header: answer` 回写还原成答案正文。
+
+    最新协议每问一行、以该问的 tab label（header，缺省 id）为前缀；答案本身可能
+    含冒号，因此只剥已知前缀。没有前缀的输入按原文返回（例如调用方直接给出答案）。
+    """
+    lines = feedback.strip().splitlines()
+    if not lines:
+        return "(user gave no answer)"
+    answers: list[str] = []
+    for index, line in enumerate(lines):
+        question = questions[min(index, len(questions) - 1)]
+        prefix = f"{question.header or question.id}: "
+        answers.append(line[len(prefix) :] if line.startswith(prefix) else line)
+    return "\n".join(answers).strip() or "(user gave no answer)"

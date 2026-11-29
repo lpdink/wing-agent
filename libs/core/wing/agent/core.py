@@ -595,8 +595,8 @@ class WingAgent:
 
         Returns:
             被放弃的准备批次及打断入口处积压输入的 `request_id`。Runtime 将它们带入
-            `InterruptedEvent`。准备批次另发 `user_messages_dropped`，旧客户端可通过
-            `InterruptedEvent` 一次清理。
+            `InterruptedEvent`。准备批次另发 `user_messages_dropped`，其中的 ID 也出现在
+            `InterruptedEvent.dropped_request_ids` 里（一次性清理）。
 
         正常返回（含阶梯耗尽的**降级**路径——那时 `worker_stopped=False`、前面另有 ERROR + notice）
         必有且**仅**一条 INFO（`Agent interrupt complete: …`，与 `shutdown()` 的

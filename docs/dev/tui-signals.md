@@ -19,8 +19,7 @@ OSC 7501 = [Program Status Protocol](https://www.superlogical.com/rex/docs/build
 |------|------|
 | 启动 | `idle` |
 | `TurnStarted` | `working` |
-| 交互式 Ask 面板（`AskUserQuestion`） | `blocked:kind=question:msg=<问题文本>` |
-| 交互式 Ask 面板（`RequiredChoice`，即旧 bash 危险命令确认） | `blocked:kind=permission:msg=<问题文本>` |
+| 交互式 Ask 面板（`questions[]`，含 bash 危险命令确认的 `y/n/yolo` 单问题） | `blocked:kind=question:msg=<问题文本>` |
 | 面板被回答且队列空 | `working`（回合继续；队列非空则仍 `blocked` 在下一个） |
 | `TurnResult`（成功/失败） | `done` / `error`，`msg` = OSC 9 的同一条摘要 |
 | `WingEvent::Error` | `error`，`msg` = 错误文本（比 TurnResult 更具体） |
@@ -86,6 +85,7 @@ writer，字节级断言）：段边界（一帧一写）由 `a_repaint_reaches_
 ## 已知边界
 
 - **只有 TUI 形态接入**。stdio（`wing -p`）的 stdout 是 NDJSON 协议流，不能写转义；ACP 无终端。要覆盖 stdio 需走 stderr/TTY 判断，未做。
+- **`kind=permission` 已停发**：latest-only 之后所有 ask 都是 `questions[]` 形态，wire 上不再有「批准 vs 提问」的区分（bash 危险命令确认也是单问题的普通 ask），因此 `Blocked` 一律报 `kind=question`。`BlockKind::Permission` 仅为 spec 词汇表保留，当前没有生产者；消费方不应再等这个 kind。
 - **终端侧今天只有 Rex 显示**（macOS beta）；libghostty 已解析（[ghostty#14560](https://github.com/ghostty-org/ghostty/pull/14560)），Ghostty app 暂不消费。这层信号是"为消费方就绪"的前置投入。
 - **压缩（`/compact`）期间不报 `working`**：失败路径没有干净的回位钩子（失败只落一条通用 toast），宁可不报也不留悬挂的 working。
 - **`SyncSession` 重写记录**：重连/切会话时 `done` 会被快照的真实状态（多为 `idle`）覆盖——"未读结果"的存续让位于"当前事实"。

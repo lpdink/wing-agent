@@ -6,10 +6,9 @@ from typing import Any
 
 import pytest
 
-from wing.event import AskEvent
+from wing.event import ASK_CANCEL_TOKEN, AskEvent
 from wing.schema import ToolError
 from wing.tools.builtin.ask_user import (
-    ASK_CANCEL_TOKEN,
     CANCEL_RESULT,
     ask_user,
 )
@@ -50,7 +49,7 @@ async def test_new_schema_normalized_into_event():
         ],
         ctx,
     )
-    assert result == "配色方案: 深色主题"
+    assert result == "深色主题"
     assert ctx.event is not None
     assert ctx.timeout == 6000
     (q,) = ctx.event.questions
@@ -83,25 +82,16 @@ async def test_multi_select_flag_serialized_camel_case():
 
 
 @pytest.mark.asyncio
-async def test_legacy_choices_coerced_to_options():
-    ctx = FakeCtx()
-    await ask_user(
+async def test_multi_question_answers_keep_the_line_order():
+    ctx = FakeCtx(feedback="配色: 深色\n尺寸: 大")
+    result = await ask_user(
         [
-            {
-                "id": "q1",
-                "question": "continue?",
-                "choices": ["y", "n"],
-            }
+            {"id": "color", "header": "配色", "question": "哪种配色？"},
+            {"id": "size", "header": "尺寸", "question": "多大？"},
         ],
         ctx,
     )
-    assert ctx.event is not None
-    (q,) = ctx.event.questions
-    assert q["header"] == "q1"  # missing header falls back to id
-    assert q["options"] == [
-        {"label": "y", "description": ""},
-        {"label": "n", "description": ""},
-    ]
+    assert result == "深色\n大"
 
 
 @pytest.mark.asyncio

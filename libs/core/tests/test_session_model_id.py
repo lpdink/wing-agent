@@ -7,11 +7,11 @@
 - **未知 model_id** → ValueError（C7 文案：available ids + 调用名提示），状态零变化；
 - **恢复链三级**：① id 命中 → 用当前映射（跟随配置演化）② id 未命中 → 用快照 +
   `identify` 反查补 id + warning ③ 快照 provider 不可解析 → 回落模板默认（记录保留）；
-- **旧记录**（无 model_id）→ 快照 + 反查补 id + 落盘对齐；**空转 resume 零写入**
-  （一次性迁移，不是写噪声）；
+- **对齐只在必要时落盘**：恢复后的三元组与记录一致 → **空转 resume 零写入**
+  （不产生写噪声）；
 - **模板**：switch_template 的 id（显式优先 / identify 补全）；fork 快照带 id；
 - **reload_templates**：reload 后新会话与 resume 用同一新映射（不分叉）；
-- **AgentOverride** 用 model_id；legacy 字段（model/provider）静默忽略。
+- **AgentOverride** 用 model_id。
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from wing.store import FileSessionStore, SessionMetadata
 
 
 def _config(
-    models: list[str | ModelSpec],
+    models: list[ModelSpec],
     *,
     agent_model: str,
     provider_name: str = "p",
@@ -98,7 +98,7 @@ class TestIdentityTriple:
             monkeypatch,
             _config(
                 [
-                    "gpt-4",
+                    ModelSpec(name="gpt-4"),
                     ModelSpec(
                         id="ds-flash", name="deepseek-flash", display_name="DS Flash"
                     ),
@@ -321,39 +321,6 @@ class TestRestoreChain:
         )
 
     @pytest.mark.asyncio
-    async def test_legacy_record_backfills_id_and_aligns(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """④ 旧记录（无 model_id）：快照 + identify 反查补 id + 落盘对齐。"""
-        root = tmp_path / "sessions"
-        _use_config(
-            monkeypatch,
-            _config([ModelSpec(id="the-id", name="m")], agent_model="the-id"),
-        )
-        sm = SessionManager({"file": FileSessionStore(root)})
-        session = materialize(sm.create_session())
-        sid = session.session_id
-        # 模拟 id 字段引入前写下的记录
-        session.store.save_metadata(
-            sid, SessionMetadata(model_name="m", provider_name="p")
-        )
-
-        store = _RecordingStore(root)
-        restored = SessionManager({"file": store}).resume_session(sid)
-
-        assert restored.agent.model == "m"
-        assert restored.model_id == "the-id"
-        meta = store.load_metadata(sid)
-        assert meta is not None
-        assert meta.model_id == "the-id"
-        assert store.saves == [sid]  # 一次性迁移：写了一次
-
-        # 第二次启动（已对齐）：零写入
-        store2 = _RecordingStore(root)
-        SessionManager({"file": store2}).resume_session(sid)
-        assert store2.saves == []
-
-    @pytest.mark.asyncio
     async def test_untouched_resume_writes_nothing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
@@ -387,7 +354,10 @@ class TestTemplateModelId:
         _use_config(
             monkeypatch,
             _config(
-                [ModelSpec(id="tpl-id", name="tpl-name"), "gpt-4"],
+                [
+                    ModelSpec(id="tpl-id", name="tpl-name"),
+                    ModelSpec(name="gpt-4"),
+                ],
                 agent_model="gpt-4",
             ),
         )
@@ -457,7 +427,10 @@ class TestForkSnapshot:
         _use_config(
             monkeypatch,
             _config(
-                [ModelSpec(id="src-id", name="src-name"), "gpt-4"],
+                [
+                    ModelSpec(id="src-id", name="src-name"),
+                    ModelSpec(name="gpt-4"),
+                ],
                 agent_model="src-id",
             ),
         )
@@ -530,7 +503,7 @@ class TestReloadTemplates:
 
 
 class TestOverrideModelId:
-    """AgentOverride 的模型字段 = model_id（legacy 字段静默忽略）。"""
+    """AgentOverride 的模型字段只有一个：``model_id``。"""
 
     @pytest.mark.asyncio
     async def test_create_override_uses_model_id(
@@ -539,7 +512,10 @@ class TestOverrideModelId:
         _use_config(
             monkeypatch,
             _config(
-                [ModelSpec(id="ds-flash", name="deepseek-flash"), "gpt-4"],
+                [
+                    ModelSpec(id="ds-flash", name="deepseek-flash"),
+                    ModelSpec(name="gpt-4"),
+                ],
                 agent_model="gpt-4",
             ),
         )
@@ -562,7 +538,10 @@ class TestOverrideModelId:
         _use_config(
             monkeypatch,
             _config(
-                [ModelSpec(id="ds-flash", name="deepseek-flash"), "gpt-4"],
+                [
+                    ModelSpec(id="ds-flash", name="deepseek-flash"),
+                    ModelSpec(name="gpt-4"),
+                ],
                 agent_model="gpt-4",
             ),
         )
@@ -576,27 +555,6 @@ class TestOverrideModelId:
         assert resumed is session
         assert resumed.model_id == "ds-flash"
         assert resumed.agent.model == "deepseek-flash"
-
-    @pytest.mark.asyncio
-    async def test_legacy_override_fields_are_ignored(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        _use_config(
-            monkeypatch,
-            _config(
-                [ModelSpec(id="ds-flash", name="deepseek-flash")],
-                agent_model="ds-flash",
-            ),
-        )
-        sm = SessionManager({"file": FileSessionStore(tmp_path / "sessions")})
-
-        override = AgentOverride.model_validate(
-            {"model": "deepseek-flash", "provider": "p"}
-        )
-        assert override.model_id is None
-
-        session = materialize(sm.create_session(agent_override=override))
-        assert session.model_id == "ds-flash"  # 模板默认，未被旧字段影响
 
 
 class TestNoPartialApplication:
@@ -714,7 +672,7 @@ class TestModelWindowFollowsModel:
                         context_window_tokens=64_000,
                         keep_recent_tokens=8_000,
                     ),
-                    "m-default",
+                    ModelSpec(name="m-default"),
                 ],
                 agent_model="small",
             ),

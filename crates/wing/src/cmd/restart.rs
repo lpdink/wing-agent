@@ -97,7 +97,7 @@ fn report_unreplaced(host: String, port: u16, json: bool) -> ExitCode {
         );
     }
     eprintln!(
-        "wing restart error: the old gateway at ws://{}:{}/ws was still reachable \
+        "wing restart error: the previous gateway process at ws://{}:{}/ws was still reachable \
          after the stop window and no new gateway was started; check `wing status` \
          and retry once it is gone",
         output.host, output.port

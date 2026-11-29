@@ -1146,8 +1146,8 @@ class Session:
     def _persist_model(self) -> None:
         """把模型身份三元组 (model_id, provider_name, model_name) 记入 metadata 并落盘。
 
-        三元组一次写全（不落半写记录：读取侧把 id 缺失但有快照的记录视为旧记录，
-        恢复时经 `Config.identify` 反查补 id）。model_id 是引用词，provider_name /
+        三元组一次写全（不落半写记录：读取侧对 id 解析不出的记录按快照恢复，并经
+        `Config.identify` 反查能补到的 id）。model_id 是引用词，provider_name /
         model_name 是此刻的运行期事实快照。保存的是整个 metadata，因此调用方
         （如 switch_template）设置的其他字段（template_name 等）随同一次写入落盘。
 
@@ -1257,7 +1257,7 @@ class Session:
     def _restore_persisted_model(self) -> None:
         """应用记录模型，仅在解析到 id 且绑定有变化时对齐 metadata。
 
-        解析不到 id 时保留原记录，旧 id 和快照可供配置修复后恢复。
+        解析不到 id 时保留原记录：记录里的 id 与快照可供配置修复后再恢复。
         """
         m = self._metadata
         recorded = resolve_recorded_model(m, get_config())

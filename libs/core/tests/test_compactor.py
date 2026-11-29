@@ -9,7 +9,14 @@ import pytest
 
 from _support import default_compactor, make_cm
 from wing.context import Compactor, select_cut
-from wing.schema import LLMResponse, LLMUsage, Message, ToolCall
+from wing.schema import (
+    LLMResponse,
+    LLMUsage,
+    Message,
+    TextBlock,
+    ToolCall,
+    ToolUseBlock,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -179,7 +186,9 @@ class TestCalcCutIdx:
         c = Compactor(context_window_tokens=100_000, keep_recent_tokens=80_000)
         msgs = [
             Message(role="user", content="short"),
-            Message(role="assistant", content="x" * 80_000),  # ~20K tokens
+            Message(
+                role="assistant", content_blocks=[TextBlock(text="x" * 80_000)]
+            ),  # ~20K tokens
             Message(role="user", content="tail"),
         ]
         idx = c._calc_cut_idx(msgs)
@@ -197,8 +206,7 @@ class TestCalcCutIdx:
             Message(role="user", content="x" * 100),
             Message(
                 role="assistant",
-                content="",
-                tool_calls=[ToolCall(id="tc1", name="Bash", arguments={"x": "y"})],
+                content_blocks=[ToolUseBlock(id="tc1", name="Bash", input={"x": "y"})],
             ),
             Message(role="tool", content="result", tool_call_id="tc1"),
             Message(role="user", content="tail"),
@@ -212,8 +220,7 @@ class TestCalcCutIdx:
             Message(role="user", content="short"),
             Message(
                 role="assistant",
-                content="",
-                tool_calls=[ToolCall(id="tc1", name="Bash", arguments={"x": "y"})],
+                content_blocks=[ToolUseBlock(id="tc1", name="Bash", input={"x": "y"})],
             ),
             Message(role="tool", content="result", tool_call_id="tc1"),
             Message(role="user", content="tail"),
@@ -323,7 +330,7 @@ class TestDoCompact:
         full = [
             Message(role="system", content="You are helpful."),
             Message(role="user", content="hello"),
-            Message(role="assistant", content="hi"),
+            Message(role="assistant", content_blocks=[TextBlock(text="hi")]),
         ]
         prov, state = _capturing_provider()
         resp = await h.do_compact(full, DEFAULT_MODEL, prov)
@@ -422,7 +429,7 @@ class TestGetMessagesForLlm:
     async def test_no_compact_path(self, tmp_dir):
         cm = make_cm(tmp_dir, compactor=default_compactor())
         cm.add_message(Message(role="user", content="hello"))
-        cm.add_message(Message(role="assistant", content="hi"))
+        cm.add_message(Message(role="assistant", content_blocks=[TextBlock(text="hi")]))
         llm_msgs = (
             await cm.get_messages_for_llm(
                 model=DEFAULT_MODEL,
@@ -440,7 +447,9 @@ class TestGetMessagesForLlm:
         low_threshold = Compactor(context_window_tokens=50, keep_recent_tokens=10)
         cm = make_cm(tmp_dir, compactor=low_threshold)
         cm.add_message(Message(role="user", content="x" * 200))
-        cm.add_message(Message(role="assistant", content="y" * 200))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="y" * 200)])
+        )
         cm.add_message(Message(role="user", content="z" * 50))
         prov, state = _capturing_provider()
         await cm.get_messages_for_llm(
@@ -458,7 +467,7 @@ class TestGetMessagesForLlm:
         cm.add_messages(
             [
                 Message(role="user", content="x" * 500),
-                Message(role="assistant", content="y" * 500),
+                Message(role="assistant", content_blocks=[TextBlock(text="y" * 500)]),
                 Message(role="user", content="z" * 500),
             ]
         )
@@ -483,7 +492,10 @@ class TestCompactIntegration:
         cm.add_messages(
             [
                 Message(role="user", content="old1"),
-                Message(role="assistant", content="old2 is a long message " * 8),
+                Message(
+                    role="assistant",
+                    content_blocks=[TextBlock(text="old2 is a long message " * 8)],
+                ),
                 Message(role="user", content="old3"),
             ]
         )
@@ -510,7 +522,9 @@ class TestCompactIntegration:
         if cm._pending_compact_task:
             await cm._pending_compact_task
 
-        cm.add_message(Message(role="assistant", content="resp " * 20))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="resp " * 20)])
+        )
         cm.add_message(Message(role="user", content="more " * 20))
 
         llm_msgs = (
@@ -543,7 +557,9 @@ class TestCompactIntegration:
 
 def _reply(text: str, prompt_tokens: int) -> Message:
     return Message(
-        role="assistant", content=text, usage=LLMUsage(prompt_tokens=prompt_tokens)
+        role="assistant",
+        content_blocks=[TextBlock(text=text)],
+        usage=LLMUsage(prompt_tokens=prompt_tokens),
     )
 
 
@@ -599,7 +615,7 @@ class TestSelectCut:
     def test_trailing_question_is_a_cut_point(self):
         """末尾还没被回答的 user 消息：压缩它之前的一切，把问题留给本轮。"""
         msgs = [
-            Message(role="assistant", content="[Compact] s"),
+            Message(role="assistant", content_blocks=[TextBlock(text="[Compact] s")]),
             _user("next question"),
         ]
         assert (
@@ -632,8 +648,7 @@ class TestSelectCut:
             _user("u1"),
             Message(
                 role="assistant",
-                content="",
-                tool_calls=[ToolCall(id="tc1", name="Bash", arguments={})],
+                content_blocks=[ToolUseBlock(id="tc1", name="Bash", input={})],
             ),
             Message(role="tool", content="out", tool_call_id="tc1"),
             _reply("a2", 90_000),

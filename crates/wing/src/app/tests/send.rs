@@ -465,7 +465,7 @@ async fn images_are_uploaded_in_order_and_ride_the_ws_frame() {
 
 /// 纯文本路径的兼容红线：帧与引入图片之前**逐字节相同**（没有 `media` 键），也不产生上传。
 #[tokio::test]
-async fn a_text_only_message_is_the_old_frame_without_an_upload() {
+async fn a_text_only_message_carries_no_media_key() {
     let gateway = FakeGateway::start().await;
     let transport = connect(&gateway).await;
     let mut app = test_app();
@@ -476,7 +476,7 @@ async fn a_text_only_message_is_the_old_frame_without_an_upload() {
     assert_eq!(frames.len(), 1);
     assert_eq!(
         frames[0], r#"{"request_id":"req-1","session_id":"test-session","content":"hello"}"#,
-        "无 media 时不产生新键（旧网关逐字节兼容）"
+        "无 media 时不产生新键（空媒体不上线）"
     );
     assert!(gateway.uploads().is_empty(), "纯文本不上传");
     assert_eq!(app.chat.pending.len(), 1, "成功发送不丢 pending 条目");
@@ -560,7 +560,7 @@ fn switch_snapshot(target: &str) -> crate::protocol::WingEvent {
     }) = &mut event
     {
         *session_id = target.into();
-        *pending_user_messages = Some(vec![]);
+        pending_user_messages.clear();
     }
     event
 }
@@ -741,7 +741,7 @@ async fn replacement_recovery_waits_for_the_new_session_snapshot() {
                 "/api/session/create",
                 (
                     200,
-                    r#"{"session_id":"replacement","template_name":"default"}"#,
+                    r#"{"session_id":"replacement","template_name":"default","backend":"file"}"#,
                 ),
             ),
             ("/api/session/subscribe", (200, "{}")),

@@ -42,7 +42,6 @@ from .problems import (
     ConfigProblem,
     ProblemKind,
     cross_field_problems,
-    model_name_message,
 )
 from .spec import ApplyScope
 
@@ -716,9 +715,17 @@ def _translate_errors(
             else ProblemKind.INVALID_VALUE
         )
         info = _loc_info(loc)
-        path = _rehome_bare_model_name(loc, message, raw) or info.path
+        path = info.path
         translated.append(
-            (info, ConfigProblem(path=path or None, kind=kind, message=message))
+            (
+                info,
+                ConfigProblem(
+                    path=path or None,
+                    kind=kind,
+                    message=message,
+                    hint=_hint_for(err, info),
+                ),
+            )
         )
 
     # union 分支试错（loc 末段是成员标签）只在**该分支没有更精确的错误**时才保留：
@@ -735,6 +742,26 @@ def _translate_errors(
         for info, problem in translated
         if not (info.is_branch and info.group in precise_groups)
     ]
+
+
+def _hint_for(err: Mapping[str, Any], info: _LocInfo) -> str | None:
+    """形态错误的可操作建议（只进面板 footer / CLI 提示，不进加载期文案）。
+
+    今天只覆盖一条：``providers[].models[]`` 里的字符串项——这是 latest-only 之后
+    唯一「写法变了」的高频错误，pydantic 原文只说了「应该是对象」，没说该写什么。
+    """
+    if err.get("type") != "model_type" or not isinstance(err.get("input"), str):
+        return None
+    if info.group is not None:
+        return None
+    parts = info.path.split(".")
+    if (
+        len(parts) == 2
+        and parts[0].startswith("providers[")
+        and parts[1].startswith("models[")
+    ):
+        return "模型声明只接受对象形态：把 `- dfmodel` 写成 `- name: dfmodel`（id 缺省 = 调用名）"
+    return None
 
 
 def _clean_message(err: Mapping[str, Any]) -> str:
@@ -759,7 +786,7 @@ def _loc_info(loc: tuple[Any, ...]) -> _LocInfo:
 
     union 成员标签的识别**不硬编码类型名**：从 ``Config.model_fields`` 出发维护
     「当前位置的候选模型集合」——是候选模型的字段就追加并下钻，否则按类名过滤候选集合
-    后跳过（pydantic 对 ``list[str | ModelSpec]`` 的每个成员各报一条错误，
+    后跳过（pydantic 对 union 列表的每个成员各报一条错误，
     标签是成员不是字段）。实测标签形如 ``('providers', 0, 'models', 0, 'str')`` /
     ``(..., 'ModelSpec', 'name')``。
     """
@@ -803,42 +830,6 @@ def _collect_models(annotation: Any, out: list[type[BaseModel]]) -> None:
         return
     for arg in get_args(annotation):
         _collect_models(arg, out)
-
-
-def _rehome_bare_model_name(
-    loc: tuple[Any, ...], message: str, raw: dict[str, Any]
-) -> str | None:
-    """裸字符串形态的调用名非法时，pydantic 把 ``loc`` 记成 ``providers[i].name``。
-
-    归到 **``providers[i].models``（列表级）**——pydantic 没给出下标，猜下标会指错行。
-    用文案精确区分「provider 名非法」与「模型名非法」：两者共享同一个 loc，
-    但只有后者的文案等于 ``model_name_message(裸字符串)``。
-    """
-    if (
-        len(loc) < 3
-        or loc[-1] != "name"
-        or not isinstance(loc[-2], int)
-        or loc[-3] != "providers"
-    ):
-        return None
-    index = loc[-2]
-    providers = raw.get("providers")
-    if not isinstance(providers, list) or index >= len(providers):
-        return None
-    provider = providers[index]
-    models = provider.get("models") if isinstance(provider, dict) else None
-    if not isinstance(models, list):
-        return None
-    if not any(
-        isinstance(item, str) and model_name_message(item) == message for item in models
-    ):
-        return None
-    return f"providers[{index}].models"
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 差异（保存回执的 changed / restart_required）
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 def changed_paths(

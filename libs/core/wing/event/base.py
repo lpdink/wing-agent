@@ -87,8 +87,8 @@ class SessionInfo(BaseModel):
     last_turn_end / last_turn_subtype：最近一次收口轮次的结束时刻（本地 naive
     ISO）与该轮 subtype（``success`` / ``error_during_execution`` /
     ``error_max_turns``）。来自 ``metadata``（**冷读磁盘**）——未加载 / 已逐出的
-    会话同样有值，这是「已完成」收件箱跨设备、跨重启的事实源。旧会话 / 还没有
-    收口过的会话为 None（永不伪装成已完成）；中断不写字段（见
+    会话同样有值，这是「已完成」收件箱跨设备、跨重启的事实源。还没有收口过的
+    会话为 None（永不伪装成已完成）；中断不写字段（见
     ``SessionMetadata.last_turn_end``）。
     """
 
@@ -118,8 +118,8 @@ class AgentInfo(BaseModel):
     配置 pattern 等细节经 /skills 按需拉取（SessionInfo.skills_info）。
 
     model_id 是模型的**引用词**（∈ 配置声明的 id 空间）——一切请求 / 协议 /
-    metadata 引用它；未命中时任何修改动作都必须报错而非回落。陈旧数据 / 降级
-    路径下可为 None（旧会话记录了已删除的 id 且调用名也不在声明中）。
+    metadata 引用它；未命中时任何修改动作都必须报错而非回落。降级路径下可为
+    None（记录里的 id 已从配置删除，且调用名也不在声明中）。
 
     model_name / provider_name 是**运行期事实**（同源同刻）：model_name 是发给
     上游的调用名（也是前端展示的回落素材），provider_name 是承载它的 provider

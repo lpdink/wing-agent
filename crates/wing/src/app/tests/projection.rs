@@ -12,7 +12,6 @@ use crate::protocol::SessionStatus;
 use crate::protocol::ToolExecutionTiming;
 use crate::protocol::WingEvent;
 use crate::shared::panels::ask::AskPanel;
-use crate::shared::panels::ask::PanelMode;
 use crate::ui::chat_view::ChatCell;
 use crate::ui::input_area::SubmitPayload;
 use crate::ui::welcome::SessionFacts;
@@ -312,6 +311,8 @@ fn bash_timing_event(kind: &str, call_id: &str, fields: serde_json::Value) -> Wi
         "type": kind, "session_id": "test-session", "request_id": "r",
         "created_at": "2100-01-01T00:00:00Z", "tool_name": "Bash", "tool_call_id": call_id,
         "tool_args": {"command": "sleep 100", "timeout": 300},
+        // Required on every tool_call_result frame — empty = no media.
+        "tool_media": [],
     });
     event
         .as_object_mut()
@@ -410,7 +411,7 @@ fn test_turn_end_drops_bash_timer_without_result() {
     let mut app = test_app();
     bash_call(&mut app);
     app.handle_event(WingEvent::Interrupted {
-        dropped_request_ids: None,
+        dropped_request_ids: Vec::new(),
         meta: event_meta(),
     });
     assert_dropped(&app, "Interrupted");
@@ -669,7 +670,7 @@ fn test_sync_feeds_the_nameplate_instead_of_pushing_a_banner_cell() {
 
 #[test]
 fn test_sync_without_agent_clears_the_facts() {
-    // agent: None (e.g. older gateway) → no facts line in the nameplate.
+    // agent: None (no snapshot yet) → no facts line in the nameplate.
     let mut app = test_app();
     app.session_facts = Some(SessionFacts {
         skills: 2,
@@ -737,7 +738,7 @@ fn test_session_state_changed_prefers_display_name_and_tolerates_absent() {
     });
     assert_eq!(app.status.model_label(), "DeepSeek-Flash");
 
-    // Old gateway / undeclared model: model changes, label resets to the call
+    // Undeclared model: model changes, label resets to the call
     // name (a stale label must not describe the new model).
     app.handle_event(WingEvent::SessionStateChanged {
         model: Some("plain-model".into()),
@@ -775,11 +776,11 @@ fn test_session_state_changed_prefers_display_name_and_tolerates_absent() {
 
 #[test]
 fn test_session_state_changed_falls_back_to_the_local_label_when_omitted() {
-    // Old gateway: `/api/models` already ships the declared label, but
-    // `session_state_changed` predates the field. The label the user has
-    // already seen (optimistic toast / status) must not be dropped to the raw
-    // call name just because the event cannot carry it — and no label may be
-    // invented for models the snapshot does not know.
+    // `/api/models` already ships the declared label, but an event may arrive
+    // without it. The label the user has already seen (optimistic toast /
+    // status) must not be dropped to the raw call name just because this frame
+    // cannot carry it — and no label may be invented for models the snapshot
+    // does not know.
     let mut app = test_app();
     app.status.provider = Some("qoder".into());
     app.model_sources = vec![model_group_with_labels(
@@ -865,15 +866,16 @@ fn test_sync_clears_stale_ask_panels_before_replay() {
             header: String::new(),
             multi_select: false,
             options: vec![],
-            choices: vec![],
         }],
     ));
     // Re-sync: the still-pending ask is replayed (backend filter keeps
     // it) and re-registered.
     let events = vec![serde_json::json!({
         "type": "ask",
+        "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-live",
-        "questions": [{"id": "q1", "question": "proceed?", "choices": []}],
+        "questions": [{"id": "q1", "question": "proceed?",
+                       "options": [{"label": "y"}, {"label": "n"}]}],
     })];
     app.handle_event(sync_event(vec![], None, vec![], events, None));
     assert_eq!(
@@ -899,7 +901,8 @@ fn test_sync_diff_anchors_to_uncommitted_tool_call() {
         "tool_calls": [{"id": "tc-edit", "name": "Edit", "arguments": {"path": "main.rs"}}],
     });
     let events = vec![serde_json::json!({
-        "type": "diff_content",
+        "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+        "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "path": "main.rs",
         "old_text": null,
         "new_text": "fn main() {}",
@@ -1018,11 +1021,13 @@ fn test_sync_three_segment_mixed_order() {
     // events in chain order: diff for the committed tc-a AND the in-progress tc-b
     let events = vec![
         serde_json::json!({
-            "type": "diff_content", "path": "b", "old_text": null,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "b", "old_text": null,
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "new_text": "B", "tool_call_id": "tc-b",
         }),
         serde_json::json!({
-            "type": "diff_content", "path": "a", "old_text": null,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "a", "old_text": null,
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "new_text": "A", "tool_call_id": "tc-a",
         }),
     ];
@@ -1188,7 +1193,8 @@ fn test_replay_matches_live_cell_sequence_after_an_anchored_diff() {
         None,
         vec![],
         vec![serde_json::json!({
-            "type": "diff_content", "path": "a.rs", "old_text": "old",
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "a.rs", "old_text": "old",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "new_text": "new", "tool_call_id": "tc-edit",
         })],
         None,
@@ -1210,21 +1216,21 @@ fn test_sync_replays_pending_ask_answerable() {
     let mut app = test_app();
     let events = vec![serde_json::json!({
         "type": "ask",
+        "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-1",
-        "questions": [{"id": "q1", "question": "proceed?", "choices": ["y", "n"]}],
+        "questions": [{"id": "q1", "question": "proceed?", "options": [{"label": "y"}, {"label": "n"}]}],
     })];
     app.handle_event(sync_event(vec![], None, vec![], events, None));
 
     assert_eq!(cell_kinds(&app), ["ask"]);
-    // Answerable: the panel is registered with the right id, and the
-    // legacy choices were normalized into options.
+    // Answerable: the panel is registered with the right id, its options read
+    // from the wire.
     assert_eq!(app.ask_panels.len(), 1);
     let panel = &app.ask_panels[0];
     assert_eq!(panel.tool_call_id, "ask-1");
     assert_eq!(panel.questions.len(), 1);
     assert_eq!(panel.questions[0].question, "proceed?");
     assert_eq!(panel.questions[0].options.len(), 2);
-    assert_eq!(panel.mode, PanelMode::Question);
     // The placeholder says the app is waiting for an answer above.
     assert_eq!(app.input.placeholder, "Answering above · Esc to interrupt");
 
@@ -1246,9 +1252,9 @@ fn test_sync_replays_pending_ask_answerable() {
 }
 
 #[test]
-fn test_live_ask_event_renders_and_registers_a_question_panel() {
-    // The live `WingEvent::Ask` branch normalizes through the same entry as
-    // replay: the AskUserQuestion shape → a registered `Question` panel.
+fn test_live_ask_event_renders_and_registers_a_panel() {
+    // The live `WingEvent::Ask` branch builds the panel through the same entry
+    // as replay: the questions shape → a registered, answerable panel.
     let mut app = test_app();
     app.handle_event(WingEvent::Ask {
         tool_call_id: "ask-live".into(),
@@ -1257,108 +1263,90 @@ fn test_live_ask_event_renders_and_registers_a_question_panel() {
             header: "H".into(),
             question: "proceed?".into(),
             multi_select: false,
-            options: Vec::new(),
-            choices: vec!["y".into(), "n".into()],
+            options: vec![
+                crate::protocol::AskOption {
+                    label: "y".into(),
+                    description: String::new(),
+                },
+                crate::protocol::AskOption {
+                    label: "n".into(),
+                    description: String::new(),
+                },
+            ],
         }],
-        question: String::new(),
-        choices: Vec::new(),
-        required: false,
         meta: event_meta(),
     });
 
     assert!(cell_kinds(&app).contains(&"ask"), "ask cell rendered");
     assert_eq!(app.ask_panels.len(), 1);
-    assert_eq!(app.ask_panels[0].mode, PanelMode::Question);
     assert_eq!(app.ask_panels[0].tool_call_id, "ask-live");
+    assert_eq!(app.ask_panels[0].questions[0].options.len(), 2);
+}
+
+#[test]
+fn an_ask_without_questions_is_answered_cancelled() {
+    // Nothing to answer: an empty form would take the keyboard and reply with an
+    // empty string (invalid option → the backend re-asks). Answering cancelled
+    // resolves the waiter, so the turn cannot hang until the feedback timeout.
+    use crate::shared::panels::ask::ASK_CANCEL_CONTENT;
+
+    let mut app = test_app();
+    app.handle_event(WingEvent::Ask {
+        tool_call_id: "ask-empty".into(),
+        questions: Vec::new(),
+        meta: event_meta(),
+    });
+    assert!(app.ask_panels.is_empty(), "no panel, no keyboard takeover");
+    assert_eq!(app.modal_owner(), None);
+    assert!(!cell_kinds(&app).contains(&"ask"), "nothing rendered");
+    assert!(
+        matches!(
+            app.chat.cells.last().map(|c| c.cell()),
+            Some(ChatCell::WarningMessage(text)) if text.contains("without questions")
+        ),
+        "the user is told why the ask was not shown"
+    );
+    let sent = app
+        .drain_intents()
+        .into_iter()
+        .find_map(|intent| match intent {
+            AppIntent::SendMessage {
+                content,
+                tool_call_id,
+                ..
+            } => Some((content, tool_call_id)),
+            _ => None,
+        });
     assert_eq!(
-        app.ask_panels[0].questions[0].options.len(),
-        2,
-        "legacy choices are normalized into options"
+        sent,
+        Some((ASK_CANCEL_CONTENT.to_string(), Some("ask-empty".into()))),
+        "the waiter is resolved with the cancel sentinel"
     );
 }
 
 #[test]
-fn test_live_legacy_required_ask_becomes_a_required_choice_panel() {
-    // The retired Bash confirmation shape (still what the backend sends) is
-    // normalized into a required-choice panel — the same model and reply
-    // channel as every other ask.
-    let mut app = test_app();
-    app.handle_event(WingEvent::Ask {
-        tool_call_id: "ask-bash".into(),
-        questions: Vec::new(),
-        question: "⚠️ Dangerous command detected:\n```bash\nrm -rf /\n```\nProceed?".into(),
-        choices: vec!["y".into(), "n".into(), "yolo".into()],
-        required: true,
-        meta: event_meta(),
-    });
-
-    assert!(cell_kinds(&app).contains(&"ask"), "ask cell rendered");
-    assert_eq!(app.ask_panels.len(), 1, "registered for answering");
-    assert_eq!(app.ask_panels[0].mode, PanelMode::RequiredChoice);
-    assert_eq!(app.ask_panels[0].tool_call_id, "ask-bash");
-    assert_eq!(app.ask_panels[0].questions[0].options.len(), 3);
-}
-
-#[test]
-fn test_live_legacy_non_required_ask_stays_a_static_notice() {
-    // A retired ask that is not required is not something the user can answer:
-    // it renders, but must never take the keyboard or reply.
-    let mut app = test_app();
-    app.handle_event(WingEvent::Ask {
-        tool_call_id: "ask-notice".into(),
-        questions: Vec::new(),
-        question: "heads up".into(),
-        choices: vec!["a".into()],
-        required: false,
-        meta: event_meta(),
-    });
-
-    assert!(cell_kinds(&app).contains(&"ask"), "ask cell rendered");
-    assert!(app.ask_panels.is_empty(), "not registered for answering");
-    assert_eq!(app.modal_owner(), None, "no modal took the keyboard");
-}
-
-#[test]
-fn test_sync_replays_legacy_required_ask_as_a_required_choice_panel() {
-    // A pending retired ask arrives again on resume; replay normalizes it
-    // through the same entry, so the card is answerable — with the bare
-    // option label the backend expects.
+fn test_sync_replays_a_pending_ask_as_an_answerable_panel() {
+    // A pending ask arrives again on resume; replay builds the same panel the
+    // live path does, so the card is answerable through the same channel.
     let mut app = test_app();
     let events = vec![serde_json::json!({
         "type": "ask",
+        "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-2",
-        "question": "dangerous, proceed?",
-        "choices": ["yes", "no"],
-        "required": true,
+        "questions": [{
+            "id": "q1",
+            "question": "dangerous, proceed?",
+            "options": [{"label": "yes"}, {"label": "no"}],
+        }],
     })];
     app.handle_event(sync_event(vec![], None, vec![], events, None));
     assert!(matches!(app.chat.cells[0].cell(), ChatCell::Ask(_)));
     assert_eq!(app.ask_panels.len(), 1);
     let panel = &app.ask_panels[0];
     assert_eq!(panel.tool_call_id, "ask-2");
-    assert_eq!(panel.mode, PanelMode::RequiredChoice);
-    assert!(panel.is_interactive());
     assert_eq!(panel.questions.len(), 1);
     assert_eq!(panel.questions[0].question, "dangerous, proceed?");
     assert_eq!(panel.questions[0].options[0].label, "yes");
-}
-
-#[test]
-fn test_sync_replays_legacy_non_required_ask_without_registering_it() {
-    let mut app = test_app();
-    let events = vec![serde_json::json!({
-        "type": "ask",
-        "tool_call_id": "ask-3",
-        "question": "heads up",
-        "choices": ["a", "b"],
-    })];
-    app.handle_event(sync_event(vec![], None, vec![], events, None));
-    let ChatCell::Ask(msg) = app.chat.cells[0].cell() else {
-        panic!("expected a static Ask cell");
-    };
-    assert_eq!(msg.panel.mode, PanelMode::Notice);
-    assert!(!msg.panel.is_interactive());
-    assert!(app.ask_panels.is_empty(), "never answerable");
 }
 
 fn event_meta() -> crate::protocol::EventMeta {
@@ -1378,7 +1366,10 @@ fn accepted_event(origin_request_id: &str) -> WingEvent {
 }
 
 #[test]
-fn test_accepted_event_promotes_pending() {
+fn test_accepted_event_settles_the_local_send_without_touching_the_transcript() {
+    // Acceptance is transport bookkeeping. The bubble moves on
+    // `user_message_queued` / `user_message_committed` — an accepted event
+    // alone never turns a local echo into history.
     let mut app = test_app();
     assert!(app.submit_message(SubmitPayload::text("hello")));
     let pending_id = app.chat.pending[0].request_id.clone();
@@ -1386,13 +1377,8 @@ fn test_accepted_event_promotes_pending() {
 
     app.handle_event(accepted_event(&pending_id));
 
-    assert!(app.chat.pending.is_empty());
-    assert!(
-        app.chat
-            .cells
-            .iter()
-            .any(|c| matches!(c.cell(), ChatCell::UserMessage(s) if s.text == "hello"))
-    );
+    assert_eq!(app.chat.pending.len(), 1, "the echo stays queued");
+    assert!(app.chat.cells.is_empty(), "nothing was committed");
 }
 
 #[test]
@@ -1409,20 +1395,18 @@ fn test_accepted_event_unknown_id_ignored() {
 }
 
 #[test]
-fn test_done_flushes_remaining_pending() {
+fn test_done_leaves_the_pending_queue_alone() {
+    // The queue is settled by its own events (`queued` / `committed` /
+    // `dropped` / `interrupted`): a turn ending says nothing about whether an
+    // input reached the model, so `done` must not promote anything.
     let mut app = test_app();
     assert!(app.submit_message(SubmitPayload::text("hello")));
     app.drain_intents();
 
     app.handle_event(WingEvent::Done { meta: event_meta() });
 
-    assert!(app.chat.pending.is_empty());
-    assert!(
-        app.chat
-            .cells
-            .iter()
-            .any(|c| matches!(c.cell(), ChatCell::UserMessage(s) if s.text == "hello"))
-    );
+    assert_eq!(app.chat.pending.len(), 1, "still queued");
+    assert!(app.chat.cells.is_empty(), "nothing entered history");
 }
 
 /// 服务端拒绝：`error` 帧带回**客户端的 `request_id`** 时，命中的
@@ -1511,24 +1495,25 @@ fn test_uncorrelated_error_leaves_the_pending_alone() {
 }
 
 #[test]
-fn test_interrupted_discards_pending() {
+fn test_interrupted_with_an_empty_drop_list_keeps_the_queue() {
+    // The drop list is the whole truth: nothing listed = nothing was discarded
+    // (the input arrived while the interrupt was in flight and stays pending).
     let mut app = test_app();
     assert!(app.submit_message(SubmitPayload::text("hello")));
     app.drain_intents();
 
-    // 旧网关：不带丢弃清单 → 回落到"全部丢弃"的兼容形态。
     app.handle_event(WingEvent::Interrupted {
-        dropped_request_ids: None,
+        dropped_request_ids: Vec::new(),
         meta: event_meta(),
     });
 
-    assert!(app.chat.pending.is_empty());
+    assert_eq!(app.chat.pending.len(), 1, "still queued");
     assert!(
-        app.chat
+        !app.chat
             .cells
             .iter()
-            .any(|c| matches!(c.cell(), ChatCell::DiscardedUserMessage(s) if s.text == "hello")),
-        "interrupted pending message must be committed as discarded, not lost"
+            .any(|c| matches!(c.cell(), ChatCell::DiscardedUserMessage(_))),
+        "nothing was reported as dropped"
     );
 }
 
@@ -1543,9 +1528,9 @@ fn test_interrupted_discards_only_reported_requests() {
     let survives_id = app.chat.pending[1].request_id.clone();
 
     // 后端明确报出被放弃的 request_id：只有它标为 discarded；打断在途期间
-    // 新发的消息仍在 pending（随后被 user_message_accepted 提升）。
+    // 新发的消息仍在 pending（随后被 user_message_committed 落进历史）。
     app.handle_event(WingEvent::Interrupted {
-        dropped_request_ids: Some(vec![dropped_id]),
+        dropped_request_ids: vec![dropped_id],
         meta: event_meta(),
     });
 
@@ -1564,7 +1549,7 @@ fn test_interrupted_discards_only_reported_requests() {
             .any(|c| matches!(c.cell(), ChatCell::DiscardedUserMessage(s) if s.text == "survives"))
     );
 
-    app.handle_event(accepted_event(&survives_id));
+    app.handle_event(committed_event(&survives_id, "survives"));
     assert!(app.chat.pending.is_empty());
     assert!(
         app.chat
@@ -1572,6 +1557,16 @@ fn test_interrupted_discards_only_reported_requests() {
             .iter()
             .any(|c| matches!(c.cell(), ChatCell::UserMessage(s) if s.text == "survives"))
     );
+}
+
+fn committed_event(origin_request_id: &str, content: &str) -> WingEvent {
+    WingEvent::UserMessageCommitted {
+        message_uuid: format!("uuid-{origin_request_id}"),
+        origin_request_ids: vec![origin_request_id.into()],
+        content: content.into(),
+        media: Vec::new(),
+        meta: event_meta(),
+    }
 }
 
 // ── In-app text selection ────────────────────────────────
@@ -1648,7 +1643,7 @@ fn test_reasoning_freezes_on_turn_end_and_interrupt() {
         meta: event_meta(),
     });
     app.handle_event(WingEvent::Interrupted {
-        dropped_request_ids: None,
+        dropped_request_ids: Vec::new(),
         meta: event_meta(),
     });
     assert_eq!(thinking_active(&app), Some(false), "打断定格");
@@ -1885,7 +1880,7 @@ fn specific_drops_leave_inputs_for_the_next_turn_and_switch_resets_sync() {
     ));
     assert!(app.turn.working);
     app.handle_event(WingEvent::Interrupted {
-        dropped_request_ids: Some(vec!["dropped-queue".into()]),
+        dropped_request_ids: vec!["dropped-queue".into()],
         meta: event_meta(),
     });
     app.handle_event(WingEvent::Done { meta: event_meta() });
@@ -1909,7 +1904,7 @@ fn specific_drops_leave_inputs_for_the_next_turn_and_switch_resets_sync() {
     app.await_session_snapshot("old-session".into());
     app.handle_event(user_input_event(
         "sync_session",
-        json!({"session_id": "old-session", "status": "idle"}),
+        json!({"session_id": "old-session", "status": "idle", "pending_user_messages": []}),
     ));
     app.handle_event(user_input_event(
         "user_message_queued",
@@ -1919,14 +1914,14 @@ fn specific_drops_leave_inputs_for_the_next_turn_and_switch_resets_sync() {
     ));
     assert_eq!(app.chat.pending_len(), 0);
     assert!(app.chat.cells.is_empty());
-    assert!(app.submit_message(SubmitPayload::text("legacy fallback")));
+    // A turn ending on the adopted session says nothing about a fresh local
+    // echo: it stays queued until its own commit event arrives.
+    assert!(app.submit_message(SubmitPayload::text("still queued")));
     let mut meta = event_meta();
     meta.session_id = Some("old-session".into());
     app.handle_event(WingEvent::Done { meta });
-    assert_eq!(app.chat.pending_len(), 0);
-    assert!(
-        matches!(app.chat.cells[0].cell(), ChatCell::UserMessage(body) if body.text == "legacy fallback")
-    );
+    assert_eq!(app.chat.pending_len(), 1, "done promotes nothing");
+    assert!(app.chat.cells.is_empty());
 }
 
 #[test]
@@ -1996,7 +1991,12 @@ fn a_remote_tool_result_releases_its_ask_while_other_asks_remain() {
         app.handle_event(user_input_event(
             "ask",
             json!({
-                "tool_call_id": id, "question": "Allow?", "required": true, "choices": ["y", "n"]
+                "tool_call_id": id,
+                "questions": [{
+                    "id": "q1",
+                    "question": "Allow?",
+                    "options": [{"label": "y"}, {"label": "n"}],
+                }],
             }),
         ));
     }
@@ -2014,13 +2014,14 @@ fn a_remote_tool_result_releases_its_ask_while_other_asks_remain() {
         "tool_call_result",
         json!({
             "tool_call_id": "answered-elsewhere", "tool_name": "Bash", "tool_args": {},
-            "tool_result": "approved and finished", "tool_success": true
+            "tool_result": "approved and finished", "tool_success": true, "tool_media": []
         }),
     ));
     assert!(app.turn.working);
     assert_eq!(app.ask_panels.len(), 1);
     assert_eq!(app.ask_panels[0].tool_call_id, "still-open");
-    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Enter)); // commit the highlighted option
+    app.handle_key(key(KeyCode::Enter)); // Submit
     assert!(app.drain_intents().iter().any(|intent| matches!(intent, AppIntent::SendMessage { tool_call_id: Some(id), .. } if id == "still-open")));
 }
 

@@ -167,7 +167,7 @@ ACP 在日志记录会话及答复请求 ID，`session/prompt` 继续等待当�
   - `wing branches <sid>` / `wing fork <sid> --at <uuid>` / `wing rewind <sid> --to <uuid>`：消息节点导航——`branches` 给出可回退 / 分叉的 uuid（表格 + `--json`，uuid 不截断），`fork` 产出新会话 id + draft、`rewind` 把当前会话截回目标之前，两者都把目标消息文本作为 **draft** 回吐（目标不在新 / 截断后的链里，供调用方重发）；`current` 是哨兵（fork = 全链拷贝，rewind = 文档化 no-op）；
   - `wing interrupt <sid>`（可见别名 `int`）/ `wing compact <sid> [instruction]`：中断在飞 turn / 手动压缩（`instruction` 为可选侧重指令，无它时压缩 prompt 不变）；
   - `wing reload`：系统热重载；逐项结果**按网关自己的名字序**如实打印（名字序是对外契约），任一失败即非零退出；
-  - **Ask 定向回答**：`wing asks <sid> [--wait N]` 给出在挂 ask 的 `tool_call_id`（Ask 的 tool call 属于**未提交** assistant 消息，`wing tail` 看不到——只有订阅时的会话快照/实时事件携带它；`--wait` 等 ask 出现，超时非零），`wing run -r <sid> -p <answer> --tool-call-id <id>`（stdio 模式同名顶层旗标）把消息路由到该 ask 的 feedback waiter；ask 落链后 `wing tail <sid> -t tool_call` 同样可见 call id；
+  - **Ask 定向回答**：`wing asks <sid> [--wait N]` 给出在挂 ask 的 `tool_call_id`（Ask 的 tool call 属于**未提交** assistant 消息，`wing tail` 看不到——只有订阅时的会话快照/实时事件携带它；`--wait` 等 ask 出现，超时非零），`wing run -r <sid> -p "<header>: <answer>" --tool-call-id <id>`（stdio 模式同名顶层旗标）把消息路由到该 ask 的 feedback waiter；ask 落链后 `wing tail <sid> -t tool_call` 同样可见 call id；
   - 会话级命令沿用 `wing tail` / `info` 的 **404 → resume → 重试一次** 惯例（`branches` / `fork` / `rewind` / `compact` / `update` 命中"已逐出"时先水合）；`interrupt` **刻意不水合**——没有在跑的东西可中断，报错说明并指向 `wing ps --all`；
 - `wing models|tools|agents`：系统查询；`wing start|stop|restart|status`：网关守护进程生命周期（`restart` = stop + start 语法糖，默认的 TUI / stdio 启动路径会自动拉起网关）。
 - `-w/--watch`（每 2 秒重绘）只声明在 `wing ps` / `wing usage` 上（全局旗标只有 `--json`）：**旗标必须写在子命令之后**（`wing -w ps` 不再解析），写在别的子命令上是 clap 的用法错误（退出码 2），不会静默 no-op 成「以为自己在看实时流」。
@@ -249,14 +249,14 @@ ACP 在日志记录会话及答复请求 ID，`session/prompt` 继续等待当�
 
 ### 会话归档（archive）
 
-**归档区是冷存储**：`<sessions root>/.archive/`（点前缀 = 存储保留命名空间，与 `.media` 同类，不可寻址成会话）。归档 = 目录 **rename**（字节零变化）；恢复 = rename 回来 + 刷新 `last_interaction`（显式兴趣信号：否则下一轮 sweep 按旧年龄立刻收回去）。归档后的会话从 `/api/session/list` 消失（= ps 性能的解法：根目录只留活跃批），且**冻结**——对它的任何按 id 解析（resume / send / tag / create-or-adopt）都以 `SessionArchivedError` 结束，映射 404 + `error="session_archived"`（可行动提示；刻意不是 `LookupError` 的子类，路由的 `except LookupError` 不会把它吞成普通 404）。
+**归档区是冷存储**：`<sessions root>/.archive/`（点前缀 = 存储保留命名空间，不可寻址成会话）。归档 = 目录 **rename**（字节零变化）；恢复 = rename 回来 + 刷新 `last_interaction`（显式兴趣信号：否则下一轮 sweep 按旧年龄立刻收回去）。归档后的会话从 `/api/session/list` 消失（= ps 性能的解法：根目录只留活跃批），且**冻结**——对它的任何按 id 解析（resume / send / tag / create-or-adopt）都以 `SessionArchivedError` 结束，映射 404 + `error="session_archived"`（可行动提示；刻意不是 `LookupError` 的子类，路由的 `except LookupError` 不会把它吞成普通 404）。
 
 | 维度 | 口径 |
 |------|------|
 | 判定 | 年龄 = `metadata.last_interaction` → 回退 session id 前缀；**都取不到则跳过**（不发明时间）。阈值 `sessions.archive.idle_days`（默认 90；`<= 0` = 关闭） |
 | 豁免 | 带 `pin` 标签的会话不自动归档（`session.tags.PIN_TAG`——后端感知的唯一保留标签；显式归档不受限） |
 | 触发 | `BackgroundScheduler` 的 `session-archive` job：启动延迟 `startup_delay_seconds` 先扫一轮，此后每 `sweep_interval_seconds`（默认一天）；阈值每轮现读（热重载生效） |
-| 两阶段 | ① 线程内枚举候选（读 metadata 判年龄，不阻塞事件循环）；② 事件循环上终检（重读磁盘事实——期间被交互 / 被 pin / 已消失的当场失效）并复用显式归档路径。**在内存里的一律不动**：sweep 只管不在工作集里的会话（内存 tier 的回收是逐出 job 的职责；用户刚 resume 打开的旧会话不能被后台从脚下收走——resume 刻意不写 metadata，年龄刷新这条路走不通）。**候选之间 `await asyncio.sleep(0)`**：老用户升级后的首轮可能上千条，整批不许是一个同步长块（单条候选内部仍是一个轮次） |
+| 两阶段 | ① 线程内枚举候选（读 metadata 判年龄，不阻塞事件循环）；② 事件循环上终检（重读磁盘事实——期间被交互 / 被 pin / 已消失的当场失效）并复用显式归档路径。**在内存里的一律不动**：sweep 只管不在工作集里的会话（内存 tier 的回收是逐出 job 的职责；用户刚 resume 打开的会话不能被后台从脚下收走——resume 刻意不写 metadata，年龄刷新这条路走不通）。**候选之间 `await asyncio.sleep(0)`**：老用户升级后的首轮可能上千条，整批不许是一个同步长块（单条候选内部仍是一个轮次） |
 | 顺序 | 先逐出（同步 flush → **封盘 `Session.detach`** → pop）再 rename（同一事件循环轮次内，无 await 插入）——**绝不容许活 Session 把目录写回 live 区**（两个 `history.jsonl` = 数据分裂）。封盘堵的是「迟到的落盘」：`usage.flush` 失败会保留脏标记等下一个落盘点（teardown 的 `aclose` / 节流重试），那个落盘点落在 rename 之后就会把 `<root>/<sid>/` 连父目录写回来 |
 | 索引 | 归档时登记 `.archive/index.json`（条目 = 归档时刻事实快照 + `archived_at`）；列表 = 读索引 + 与目录**双向对账**（目录才是事实源）：目录消失的条目剔除、未登记的目录（手工拷入 / rename 后索引没写上）当场收编、索引缺失或损坏则整体重建（`archived_at` 留空）。批量 sweep 走 `index_batch`：块内攒、块尾一次落盘（否则 n 条候选 = n 次整份读改写 = O(n²) + n 次 fsync） |
 | 冲突 | live 与归档区**双存在**（手工拷贝等异常态）→ 两个方向都 `RuntimeError`（409），不猜谁对 |
@@ -330,7 +330,7 @@ provider 实例是**无状态**的（配置 + 连接池），生命周期归 `wi
 
 **error 与 notice 的语义边界**：`error` = 真错误（前端终结 turn、渲染错误单元、未聚焦时 OSC 9 通知）；`notice` = 提醒（`level` + `message`，不终结 turn、不发通知、不落盘）。重试通知走 `notice`——重试中的 turn 并没有结束，而 `error` 在前端是「这一轮结束了」的**终结信号**（曾把「会自愈的失败」误报成真错误：spinner 停、耗时停、状态错位）。
 
-**三个序列化边界**分别处理磁盘记录、事件字典和快照内的消息投影。`Message.dump_for_history()` 供 typed Message 落盘使用。assistant 已有 `content_blocks` 时，直接省去派生的 `content`、`reasoning_content` 和 `tool_calls`。无块时沿用扁平字段的兼容序列化，非 assistant 保留自身扁平字段。`TrackedList._to_record` 汇合 typed Message 与事件的磁盘投影，剥除 `target` 和 `disk_exclude` 字段，经 `canonical_record` 确保规范形，再追加 `ts`。raw fork 也用 `canonical_record`，保留存量无块记录的扁平字段。`event/__init__.py::wire_dump` 处理 WS 直播事件、SyncSession 外层和 `events` 中的每条事实事件，剥除各事件字典顶层的 null、`parent_uuid`、`unzip_last_uuid`、`role`、`target`，保留非空的 `uuid`。快照内的 `messages` 和 `uncommitted` 由 `serialize_message` 投影，保留 `role` 和兼容用的扁平字段，也可包含 `uuid: null`、媒体名或工具参数中的 null。
+**三个序列化边界**分别处理磁盘记录、事件字典和快照内的消息投影。`Message.dump_for_history()` 供 typed Message 落盘使用：assistant 的 `content_blocks` 是唯一存储，派生的 `content`、`reasoning_content`、`tool_calls` 一律不写；非 assistant 的扁平字段是存储值，照常保留。`TrackedList._to_record` 汇合 typed Message 与事件的磁盘投影，剥除 `target` 和 `disk_exclude` 字段，经 `canonical_record` 确保规范形，再追加 `ts`。raw fork 也走同一规范形。`event/__init__.py::wire_dump` 处理 WS 直播事件、SyncSession 外层和 `events` 中的每条事实事件，剥除各事件字典顶层的 null、`parent_uuid`、`unzip_last_uuid`、`role`、`target`，保留非空的 `uuid`。快照内的 `messages` 和 `uncommitted` 由 `serialize_message` 投影：assistant 的扁平字段由块数组**实时派生**后投影（wire 投影不是第二份存储），也可包含 `uuid: null`、媒体名或工具参数中的 null。
 
 **rewind/fork/compact 凭链序免费工作**：事件是链节点——set_tip 后边界外事件移出活跃链；fork 拷贝混合链前缀（事件随行）；compact 后被压缩区间的事件与消息一并离开活跃链（被压缩的 diff 自然不再重放，无孤儿处理）。
 
@@ -342,11 +342,11 @@ provider 实例是**无状态**的（配置 + 连接池），生命周期归 `wi
 
 **客户端以 `status` 为准**。该字段必填且取值严格，缺失或未知即协议错误。公开的 `turn_started_at` 供客户端恢复当前 turn 的已耗时，空闲快照省略该字段。
 
-**pending ask 重放**：`AskEvent` 落盘。后端用 `Inbox._feedback_waiters` 的键集合（`pending_ask_ids()`）作权威待答集合，`get_active_events()` 据此只下发仍挂起的 ask。前端用 `AskPanel::from_ask` 渲染 Ask cell 并注册可答状态，定向答复交给对应的活跃 waiter。答复到达时 waiter 若已失效，网关返回 HTTP 400 或带 `feedback_waiter_inactive` 的 WS `error` 帧。
+**pending ask 重放**：`AskEvent` 落盘。后端用 `Inbox._feedback_waiters` 的键集合（`pending_ask_ids()`）作权威待答集合，`get_active_events()` 据此只下发仍挂起的 ask。前端用 `AskPanel::new` 渲染 Ask cell 并注册可答状态，定向答复交给对应的活跃 waiter。答复到达时 waiter 若已失效，网关返回 HTTP 400 或带 `feedback_waiter_inactive` 的 WS `error` 帧。
 
 **前端重放**：`replay.rs` 两段式——先 replay_messages（建 ToolCall/thinking/text cell），再 replay_events（**能力分发**：diff 按 tool_call_id 锚定插入对应 ToolCall cell 后、ask 渲染为可答卡片，无渲染器的类型跳过以保持前向容忍；未知锚点 fallback append，与直播路径同款兜底）。前端**不再编码"孪生事件不得渲染"这类策略**——过滤已在后端 `FACT_EVENTS` 完成，前端只做能力分发。
 
-**diff 载荷是窗口，不是文件**（`diff-payload-window`）：`DiffContentEvent.old_text/new_text` 只携带**变更区域 ± 3 行**（`tools/internal/diff_window.py` 的 `DIFF_CONTEXT_LINES`），外加窗口首行在各自修订版中的 1 起绝对行号 `old_start_line` / `new_start_line`（缺失按 1——旧载荷与旧网关照此渲染）。Write / 新建文件仍发全量（`old_text=None` 即"全是新增"）；`replace_all` 每个匹配位置一条事件（同一 `tool_call_id`、按位置升序），前端按既有锚点顺序逐个插入 diff cell。前端**不折叠**：`DiffView` 逐行渲染后端给的窗口，gutter 行号与 `@@` 头由 `*_start_line` 推算（`LayoutConfig.diff_context` 已删除，前端不再有"上下文行数"这个策略旋钮）。窗口化把 diff 载荷从"随文件大小"降到"随变更区域大小"（实测 67 条事件 10.1 MB → 0.21 MB、渲染行 121k → 2.0k）；历史会话里已落盘的全量事件不迁移，在前端就是"一个覆盖整文件的窗口"。
+**diff 载荷是窗口，不是文件**（`diff-payload-window`）：`DiffContentEvent.old_text/new_text` 只携带**变更区域 ± 3 行**（`tools/internal/diff_window.py` 的 `DIFF_CONTEXT_LINES`），外加窗口首行在各自修订版中的 1 起绝对行号 `old_start_line` / `new_start_line`（必填，网关恒发窗口）。Write / 新建文件仍发全量（`old_text=None` 即"全是新增"）；`replace_all` 每个匹配位置一条事件（同一 `tool_call_id`、按位置升序），前端按既有锚点顺序逐个插入 diff cell。前端**不折叠**：`DiffView` 逐行渲染后端给的窗口，gutter 行号与 `@@` 头由 `*_start_line` 推算（`LayoutConfig.diff_context` 已删除，前端不再有"上下文行数"这个策略旋钮）。窗口化把 diff 载荷从"随文件大小"降到"随变更区域大小"（实测 67 条事件 10.1 MB → 0.21 MB、渲染行 121k → 2.0k）。
 
 **newest.json 已移除**：快照的消费者（重放）由混合日志承担；存在性判据与标题回退收敛为 history.jsonl。磁盘遗留的 newest.json 不读不写不删。
 
@@ -370,9 +370,9 @@ MessageLog  = 追加式混合记录 + aux kv（pending compaction 存于此）�
               目标即停，MiB 级日志的装载 / 分叉峰值因此显著下降）
 ```
 
-接口与存储无关：`SessionStore` 13 方法（含会话私有内容寻址媒体的 `write_media` / `read_media` / `media_exists` / `media_path` / `materialize`，以及用户文件的 `write_file`）+ `MessageLog` 5 方法，全是 kv / append-only / listing 语义，不泄漏路径 / fsync / glob。一个 PG 后端就是几张表（sessions / messages / aux / 媒体字节 / 文件字节）。
+接口与存储无关：`SessionStore` 14 方法（含会话私有内容寻址媒体的 `write_media` / `read_media` / `media_exists` / `media_path`，以及用户文件的 `write_file`）+ `MessageLog` 5 方法，全是 kv / append-only / listing 语义，不泄漏路径 / fsync / glob。一个 PG 后端就是几张表（sessions / messages / aux / 媒体字节 / 文件字节）。
 
-**存量 session 零迁移**：老日志无事件记录 → `TrackedList.load` 按 role 分发（事件走 `EVENT_TYPES` 注册表，未知 type 跳过——前向容忍），事件重放为空即回退纯消息重放。不承诺老版本代码读新格式日志（新 session 由新代码产生，该场景不存在）。
+**混合日志按记录级 role 分发**：`TrackedList.load` 走 `EVENT_TYPES` 注册表还原事件节点（未知 type 跳过——前向容忍），没有事件记录的日志就是纯消息重放。读不回来的记录跳过并留一行可 grep 的 WARN（`history record skipped (unreadable)`）——它会让其上游的链前缀断开，不能无声；Rust 重放侧（`app/replay.rs`）对同一批记录打同族 WARN（带 `event_type` / `uuid`）。
 
 **历史记录的规范形**（`store/records.py` 的 `canonical_record`，落盘前必过；`_to_record` 与 fork 的复制前缀共用）：
 
@@ -381,20 +381,19 @@ MessageLog  = 追加式混合记录 + aux kv（pending compaction 存于此）�
   在内层 handler 之后注入的顶层键由字典过滤兜住。`0` / `False` / `""` 照常写（显式建模）；
   **自由载荷**（工具参数 `input` / `arguments`、`questions`）里的 null 是数据，不动。
 - **派生字段不写**——assistant 的 `content` / `reasoning_content` / `tool_calls` 是
-  `content_blocks` 的派生物（`Message` 的访问器实时计算）。只在该记录**带 blocks** 时剥：
-  develop 基线的扁平格式里扁平字段是唯一存储，原样保留。存量实测：派生物占
+  `content_blocks` 的派生物（`Message` 的访问器实时计算），无条件剥。实测：派生物占
   `history.jsonl` 体积的 ~31%（reasoning 20% + tool_calls 10% + content 0.7%）。
 
-**Message 加载路径**不需要改：`Message._route_flat` 是"blocks 在则扁平忽略、blocks 缺
-则由扁平重建"——因此**存量文件零迁移**；对"能读新记录"的版本范围不做承诺（同上文
-的日志格式政策），但就本轮改动而言它不引入任何读取门槛：blocks 优先是既有行为。
-**直接读 raw record 的路径**必须按 blocks 派生（或用 `Message` 访问器），否则会读到
-一个已经不存在的键——目前四处：`first_user_title`（只读 user 记录，天然安全）、fork 的
-draft（`_record_draft`）、`render_probe --jsonl`（调试工具）、probe 的事实视图
-（`derive_flat_fields`）。
+**Message 加载路径只认块数组**：`Message._route_flat` 对 assistant 收到扁平内容即
+报错（构造与加载同一判据），带扁平字段的历史记录由 `TrackedList.load` 的逐条容错跳过
+——旧形态不支持、不迁移（被跳过的 assistant 记录会切断它之前的链前缀，可能留下
+孤儿 tool 记录：这类会话需要重新开始，属"旧数据不支持"的既定后果）。**直接读 raw record 的路径**必须按 blocks 派生（或用 `Message`
+访问器），否则会读到一个不存在的键——目前四处：`first_user_title`（只读 user 记录，
+天然安全）、fork 的 draft（`_record_draft`）、`render_probe --jsonl`（调试工具）、
+probe 的事实视图（`derive_flat_fields`）。
 
-规则只作用于**新写入**：已经落盘的存量冗余不回收（不重写 append-only 日志、不提供迁移
-脚本），随后续轮次自然增长的部分按新口径累积。
+规则只作用于**新写入**：已经落盘的历史冗余不回收（不重写 append-only 日志、不提供迁移
+脚本、也不再解释它）。
 
 ### 文件日志回截与升级
 
@@ -419,7 +418,7 @@ draft（`_record_draft`）、`render_probe --jsonl`（调试工具）、probe �
 ### 会话用量账本（`metadata.json.usage`）
 
 会话的累计用量与运行时长（计数 / token / 时长，见 `SessionUsage`）持久在
-`metadata.json.usage`，跨 release（逐出水合）与网关重启延续；旧会话没有这个
+`metadata.json.usage`，跨 release（逐出水合）与网关重启延续；无记录会话没有这个
 记录，读出即零、不回填。它与 audit（`wing.db` 的 `audit_*` 追加行）链路**无关**：审计是进程级旁路遥测，
 本账本是会话自身的持久状态，两者不共享读写。
 
@@ -470,7 +469,7 @@ draft（`_record_draft`）、`render_probe --jsonl`（调试工具）、probe �
   没有链遍历（`walk_full_chain` / `trace_chain` 都退出 fork 路径）：活跃链是加载语义的**结果**，不是拷贝时要算的东西。
 - **压缩节点的 `unzip_last_uuid` 是压缩区间的唯一编码**：任何复制 / 重链路径都必须把它带上——丢了，被压缩区间（乃至整段历史）就从 `/rewind`、`/fork` 候选里消失。已覆盖的两条路径：fork（记录前缀拷贝 + 全量重映射，见上）与 rewind（回退行复制 parent 时带上，回退到"压缩后第一条消息"不再塌候选）。
 - 压缩双阈值（`context_window_tokens` 触发应用、`keep_recent_tokens` 是保留区）是**模型级声明**（`providers[].models[]`，唯一配置来源）：会话构造与换模型时解析进 `Compactor`——生效窗口跟随当前模型，`/api/session/info` 的 `context_window_tokens` 即此刻的生效值；压缩由 `context/compaction.py` 的 LLM 摘要策略完成。换模型只改后续判定：已生成的 pending compact 是链快照的预计算（切点算好、uuid 自校验），换窗口不重算它，apply 只看新窗口。**切点锚在服务端 usage 上**（`select_cut`：候选只能是 `user` / `assistant` 消息，取最早一个「之后那段 ≤ keep_recent」的位置），本地估算只在整条信任区间都没有可信 usage 时兜底；**手动压缩**是全量压缩 + 会话级独占操作（非 idle 409、压缩期间 inbox 不交付输入、可被 interrupt 取消）。完整判据与准入矩阵见 [compaction.md](compaction.md)。
-- **token 口径锚在链上的 `usage_boundary_uuid` 边界上**（`ContextManager._usage_trust_start`）：压缩换入会把「压缩前窗口」的 `prompt_tokens` 留在链上（保留区整条复制、`usage` 随行），而保留区虽在链序上位于压缩节点之后，它的 usage 同样产生于换入之前（prompt 里含已被摘要掉的区段）。边界记的是**信任从这里恢复的那个节点**：自动压缩写「换入时刻的链尖」（保留区末条，没有保留区时是压缩节点自己）、手动压缩写自己、rewind 回退行写自己（压缩换入重链接保留区时，保留区里的边界随 relink 重映射）。读取侧取**所有可解析边界里最靠后的那个起点**，只采信它之后的服务端 usage；链上没有边界（引入该字段之前的存量记录）→ 全链可采信（历史口径，下一次压缩或 rewind 即带边界）；最后一条边界不可解析（被 rewind 剪断 / 日志损坏）→ 一条都不采信、退回估算。这份 `usage` 本身是**审计事实**（那一轮服务端回了什么），照旧留在记录里，只是不再当作"当前 context 大小"。
+- **token 口径锚在链上的 `usage_boundary_uuid` 边界上**（`ContextManager._usage_trust_start`）：压缩换入会把「压缩前窗口」的 `prompt_tokens` 留在链上（保留区整条复制、`usage` 随行），而保留区虽在链序上位于压缩节点之后，它的 usage 同样产生于换入之前（prompt 里含已被摘要掉的区段）。边界记的是**信任从这里恢复的那个节点**：自动压缩写「换入时刻的链尖」（保留区末条，没有保留区时是压缩节点自己）、手动压缩写自己、rewind 回退行写自己（压缩换入重链接保留区时，保留区里的边界随 relink 重映射）。读取侧取**所有可解析边界里最靠后的那个起点**，只采信它之后的服务端 usage；链上没有边界（从未压缩 / rewind 的会话）→ 全链可采信（下一次压缩或 rewind 即带边界）；最后一条边界不可解析（被 rewind 剪断 / 日志损坏）→ 一条都不采信、退回估算。这份 `usage` 本身是**审计事实**（那一轮服务端回了什么），照旧留在记录里，只是不再当作"当前 context 大小"。
 
 **KV cache 的已知边界（有意不处理）**：
 
@@ -496,7 +495,7 @@ libs/core/hatch_build.py（hatchling custom build hook，构建/安装时执行�
 - 生成文件缺失时 `wing/build_info.py` 返回 None，health 回落到发行包元数据。
 - commit 反映**上次安装/构建时**的 HEAD：改完代码要做集成测试前，重新安装并重启 gateway，`wing status` 才不会显示旧 commit。
   - `pip install libs/core`（in-tree 构建）会重跑钩子；uv workspace 里必须用 **`uv sync --reinstall-package wing-gateway`**——普通 `uv sync` 只看 `libs/core/pyproject.toml` 的 mtime 决定是否复用 editable 构建缓存，源码改了、提交了都不重跑钩子，生成文件停在上一次构建的 commit（实测）。
-- **两侧错配会被指出来**：`wing status` 在两侧都报出哈希且不相等时于 **stderr** 打一行 `Warning: CLI build … differs from gateway build …`（stdout 保持纯状态报告）。任一侧拿不到哈希——旧网关不返回 `commit`、构建输入全断——不构成错配，保持沉默。
+- **两侧错配会被指出来**：`wing status` 在两侧都报出哈希且不相等时于 **stderr** 打一行 `Warning: CLI build … differs from gateway build …`（stdout 保持纯状态报告）。任一侧拿不到哈希——dev 构建不注入 `commit`、构建输入全断——不构成错配，保持沉默。
   - 比对口径是**构建注入的 commit**：同一 commit 上带未提交改动构建的两侧会被判为一致（构建不记录工作区状态）——这种情况 `wing status` 看不出来，得靠重装/重建的纪律。
 
 ### CLI 侧：`crates/wing/build_meta.rs`（`build.rs` 与 lib 单测共用一份源码）

@@ -80,19 +80,6 @@ class TestApplyAgentOverride:
         assert session.agent.model == before_model
 
     @pytest.mark.asyncio
-    async def test_legacy_model_provider_fields_are_ignored(self, runtime: Any):
-        """旧字段 model / provider 被静默忽略（不报错、不生效、不 warning）。"""
-        session = runtime.create_session()
-        before_model = session.agent.model
-
-        override = AgentOverride.model_validate(
-            {"model": "qwen3-max", "provider": "alt"}
-        )
-        assert override.model_id is None
-        session.apply_agent_override(override)
-
-        assert session.agent.model == before_model
-
     @pytest.mark.asyncio
     async def test_override_system_prompt_replace(self, runtime: Any):
         """system_prompt 替换 setin_system_prompt。"""
@@ -362,7 +349,7 @@ class TestMaxTurnsConfig:
                     name="default",
                     base_url="http://x",
                     api_key="k",
-                    models=["gpt-4"],
+                    models=[{"name": "gpt-4"}],
                 )
             ],
             agents=[
@@ -383,7 +370,7 @@ class TestMaxTurnsConfig:
                     name="default",
                     base_url="http://x",
                     api_key="k",
-                    models=["gpt-4"],
+                    models=[{"name": "gpt-4"}],
                 )
             ],
             agents=[AgentConfig(name="test", model="gpt-4")],
@@ -393,7 +380,7 @@ class TestMaxTurnsConfig:
 
 
 class TestUtf8GateFieldDerivation:
-    """可编码闸门的字段清单按模型定义**派生**（终轮复审 N2）。
+    """可编码闸门的字段清单按模型定义**派生**。
 
     手写清单会被静默漏过：`AgentOverride` 将来加一个字符串字段（如新的
     `xxx_prompt`），若忘了同步清单，非法 UTF-8 又能一路走到落盘处炸 500。

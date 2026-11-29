@@ -327,7 +327,7 @@ class TestArchiveSweep:
         """内存中的过期会话不动（sweep 只管不在工作集里的会话）。
 
         这是 S-2 的解法：resume 刻意不写 metadata（"空转 resume 零写盘"是既有
-        不变量），所以"用户刚打开的旧会话"不能靠年龄刷新保护——靠"在内存"这条
+        不变量），所以"用户刚打开的会话"不能靠年龄刷新保护——靠"在内存"这条
         规则：前端持有 / 刚被打开的会话不为后台所动；逐出后重新是磁盘会话。
         """
         _seed_old(file_store, "old", days_ago=90)
@@ -459,7 +459,7 @@ class TestEvictedSessionWriteSeal:
 
 
 class TestResumedSessionIsProtectedWhileResident:
-    """resume 打开的旧会话不被后台收走——保护来自「sweep 只看磁盘会话」，
+    """resume 打开的会话不被后台收走——保护来自「sweep 只看磁盘会话」，
     而不是年龄刷新（resume 刻意不写 metadata：空转 resume 零写盘是既有不变量）。"""
 
     async def test_resumed_old_session_survives_the_next_sweep(

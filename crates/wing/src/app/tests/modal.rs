@@ -17,7 +17,6 @@ use crate::shared::panels::ask::ASK_CANCEL_CONTENT;
 use crate::shared::panels::ask::AskPanel;
 use crate::shared::panels::ask::PanelFinish;
 use crate::shared::session_list::SessionCandidate;
-use crate::ui::cells::ask_msg::AskMessage;
 use crate::ui::chat_view::ChatCell;
 
 #[test]
@@ -34,6 +33,7 @@ fn test_ask_panel_key_flow_submits_header_answer() {
         vec![],
         vec![serde_json::json!({
             "type": "ask",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-9",
             "questions": [{
                 "id": "theme",
@@ -85,7 +85,7 @@ fn test_concurrent_asks_keep_second_panel_after_first_answer_is_rejected() {
     };
     app.handle_event(WingEvent::TurnStarted { meta: meta.clone() });
     app.register_ask_panel(AskPanel::new("ask-1".into(), vec![test_question()]));
-    app.register_ask_panel(required_choice_panel("ask-2", &yes_no_yolo()));
+    app.register_ask_panel(single_choice_panel("ask-2", &yes_no_yolo()));
     assert_eq!(app.ask_panels.len(), 2);
     assert_eq!(
         app.ask_panels[0].tool_call_id, "ask-1",
@@ -131,8 +131,10 @@ fn test_concurrent_asks_keep_second_panel_after_first_answer_is_rejected() {
     assert_eq!(app.ask_panels[0].states[0].cursor, 0);
     assert_eq!(app.ask_panels[0].answer_value(0), None);
 
-    // Its own answer is addressed to it (same channel, its own id).
-    app.handle_key(key(KeyCode::Enter));
+    // Its own answer is addressed to it (same channel, its own id): commit the
+    // highlighted option, then submit from the confirm page.
+    app.handle_key(key(KeyCode::Enter)); // commit the highlighted option → confirm page
+    app.handle_key(key(KeyCode::Enter)); // Submit
     let sent = app.drain_intents().into_iter().find_map(|i| match i {
         AppIntent::SendMessage {
             content,
@@ -141,62 +143,18 @@ fn test_concurrent_asks_keep_second_panel_after_first_answer_is_rejected() {
         } => Some((content, tool_call_id)),
         _ => None,
     });
-    assert_eq!(sent, Some(("y".to_string(), Some("ask-2".into()))));
+    assert_eq!(sent, Some(("choice: y".to_string(), Some("ask-2".into()))));
     assert!(app.ask_panels.is_empty(), "both panels answered");
 }
 
 #[test]
-fn test_required_choice_panel_answers_with_the_bare_label() {
-    // The retired Bash dangerous-command confirmation, normalized into a
-    // required-choice panel: every option answers with its **bare** label —
-    // exactly what the backend's `_parse_feedback` accepts (`y` / `n` /
-    // `yolo`). A `header: answer` line would be rejected and re-asked forever.
+fn test_single_choice_panel_keeps_the_app_reserved_keys() {
+    // A pending ask does not swallow every key (Esc and the page keys
+    // included): Esc reaches the interrupt ladder and the page keys keep
+    // scrolling the chat.
     use crossterm::event::KeyCode;
 
-    for (index, label) in yes_no_yolo().iter().enumerate() {
-        let mut app = test_app();
-        let panel = required_choice_panel("ask-req", &yes_no_yolo());
-        app.chat.push(ChatCell::Ask(AskMessage::new(panel.clone())));
-        app.register_ask_panel(panel);
-
-        for _ in 0..index {
-            app.handle_key(key(KeyCode::Down));
-        }
-        app.handle_key(key(KeyCode::Enter));
-
-        let sent = app.drain_intents().into_iter().find_map(|i| match i {
-            AppIntent::SendMessage {
-                content,
-                tool_call_id,
-                ..
-            } => Some((content, tool_call_id)),
-            _ => None,
-        });
-        assert_eq!(
-            sent,
-            Some((label.to_string(), Some("ask-req".into()))),
-            "option {index} answers with its bare label"
-        );
-        assert!(app.ask_panels.is_empty(), "panel popped after answering");
-        // The card keeps the answered summary, still without a header prefix.
-        let summary = app.chat.cells.iter().find_map(|c| match c.cell() {
-            ChatCell::Ask(msg) if msg.panel.finished == Some(PanelFinish::Submitted) => {
-                Some(msg.panel.build_response())
-            }
-            _ => None,
-        });
-        assert_eq!(summary.as_deref(), Some(*label));
-    }
-}
-
-#[test]
-fn test_required_choice_panel_keeps_the_app_reserved_keys() {
-    // The retired menu swallowed every key (Esc and the page keys included);
-    // the normalized panel follows the modal lane's rule instead: Esc reaches
-    // the interrupt ladder and the page keys keep scrolling the chat.
-    use crossterm::event::KeyCode;
-
-    let mut app = app_with_required_choice();
+    let mut app = app_with_single_choice_ask();
     set_chat_height(&mut app, 20);
     app.chat.last_total = 100;
     app.chat.scroll_offset = 80;
@@ -217,11 +175,12 @@ fn test_required_choice_panel_keeps_the_app_reserved_keys() {
 }
 
 #[test]
-fn test_required_choice_panel_consumes_typing() {
-    // No free-form row: typing must not reach the composer nor the panel.
+fn test_typing_outside_the_free_form_row_answers_nothing() {
+    // The cursor sits on an option row: typing reaches neither the composer nor
+    // the answer (only the free-form row starts the editor).
     use crossterm::event::KeyCode;
 
-    let mut app = app_with_required_choice();
+    let mut app = app_with_single_choice_ask();
     app.handle_key(key(KeyCode::Char('x')));
     assert!(app.input.text().is_empty(), "the composer stays empty");
     assert_eq!(app.ask_panels.len(), 1);
@@ -244,6 +203,7 @@ fn test_ask_panel_escape_interrupts_and_cancel_sends_sentinel() {
         vec![],
         vec![serde_json::json!({
             "type": "ask",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-10",
             "questions": [{"id": "q1", "header": "H", "question": "go?", "options": [{"label": "y"}]}],
         })],
@@ -502,15 +462,14 @@ fn test_composer_pointer_is_ignored_while_a_modal_owns_the_keyboard() {
                         question: "which?".into(),
                         multi_select: false,
                         options: vec![],
-                        choices: vec![],
                     }],
                 ));
             }),
         ),
         (
-            "required-choice ask panel",
+            "single-choice ask panel",
             Box::new(|app: &mut App| {
-                app.register_ask_panel(required_choice_panel("ask-req", &yes_no_yolo()));
+                app.register_ask_panel(single_choice_panel("ask-req", &yes_no_yolo()));
             }),
         ),
         (
@@ -662,7 +621,6 @@ fn test_question() -> AskQuestion {
         header: String::new(),
         multi_select: false,
         options: Vec::new(),
-        choices: Vec::new(),
     }
 }
 
@@ -744,10 +702,10 @@ fn app_with_ask_panel() -> App {
     app
 }
 
-/// An app with a required-choice panel queued (the retired Bash shape).
-fn app_with_required_choice() -> App {
+/// An app with a single-select ask panel queued (the dangerous-command shape).
+fn app_with_single_choice_ask() -> App {
     let mut app = test_app();
-    app.register_ask_panel(required_choice_panel("ask-2", &yes_no_yolo()));
+    app.register_ask_panel(single_choice_panel("ask-2", &yes_no_yolo()));
     assert_eq!(app.ask_panels.len(), 1);
     app
 }
@@ -778,9 +736,9 @@ fn test_modal_priority_is_declared_in_one_place() {
     // Two modals up at once: the guard stays consistent with the owner.
     assert!(app.composer_pointer_blocked());
 
-    // Every ask is a panel — the required-choice shape (the retired Bash
-    // confirmation) takes the same top rung, it has no lane of its own.
-    app.register_ask_panel(required_choice_panel("ask-2", &["y"]));
+    // Every ask is a panel — a second one queues behind the first on the same
+    // rung, it has no lane of its own.
+    app.register_ask_panel(single_choice_panel("ask-2", &["y"]));
     assert_eq!(app.modal_owner(), Some(ModalOwner::AskPanel));
     assert!(app.composer_pointer_blocked());
 }
@@ -1219,9 +1177,9 @@ fn test_key_routing_reserves_esc_and_page_keys_for_the_app() {
         KeyRoute::ChatScroll(ChatScrollAction::PageUp)
     );
 
-    // The required-choice panel (the retired Bash confirmation) is a panel
-    // like any other: same rung, same reserved keys.
-    let app = app_with_required_choice();
+    // A single-select ask panel is a panel like any other: same rung, same
+    // reserved keys.
+    let app = app_with_single_choice_ask();
     assert_eq!(app.route_key(&key(KeyCode::Char('x'))), KeyRoute::AskPanel);
     assert_eq!(app.route_key(&key(KeyCode::Esc)), KeyRoute::EscLadder);
     assert_eq!(
@@ -1246,7 +1204,7 @@ fn test_pointer_guard_is_derived_from_modal_ownership() {
     // Every other modal blocks, visible or not.
     assert!(app_with_ask_panel().composer_pointer_blocked());
     assert!(app_with_model_panel().composer_pointer_blocked());
-    assert!(app_with_required_choice().composer_pointer_blocked());
+    assert!(app_with_single_choice_ask().composer_pointer_blocked());
 }
 
 // ── Popup rungs: the chat keeps its scroll keys ─────────────────────────

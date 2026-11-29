@@ -7,7 +7,7 @@
     因此绝不落进开发者真实目录；
   - 自动 mock config，避免加载真实 config.yaml（可能使用旧格式）
   - 显式安装内置工具注册与审计订阅（`_install_wing`，见下）——
-    顶层 `wing/__init__` 已无 import 副作用（06 步骤）。
+    顶层 `wing/__init__` 已无 import 副作用。
 """
 
 import logging
@@ -64,7 +64,7 @@ os.environ["WING_SESSIONS_PATH"] = _TEST_SESSIONS_DIR
 def _install_wing() -> None:
     """显式安装内置能力——测试侧的组合根等价物。
 
-    顶层 `wing/__init__` 不做 import 副作用（06 步骤）；测试大量直接构造
+    顶层 `wing/__init__` 不做 import 副作用；测试大量直接构造
     SessionManager / AgentTemplate（不经 WingRuntime），必须在此完成与
     `WingRuntime.__init__` 相同的两件事：
       - `import wing.tools`：装饰器注册内置工具；
@@ -151,13 +151,17 @@ def _isolate_config():
                 name="default",
                 base_url="https://api.example.com",
                 api_key="test",
-                models=["gpt-4"],
+                models=[{"name": "gpt-4"}],
             ),
             ProviderConfig(
                 name="alt",
                 base_url="https://api.alt.com",
                 api_key="test-alt",
-                models=["qwen3-max", "gpt-4o-mini", "claude-x"],
+                models=[
+                    {"name": "qwen3-max"},
+                    {"name": "gpt-4o-mini"},
+                    {"name": "claude-x"},
+                ],
             ),
         ],
         agents=[

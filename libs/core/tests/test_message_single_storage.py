@@ -1,8 +1,8 @@
 """Message 单一存储测试——assistant 消息只存 content_blocks，扁平字段实时派生。
 
-锁定核心决策：消灭双存储与手动同步
-（sync_flat_from_blocks），content / reasoning_content / tool_calls 为
-实时派生访问器；存量旧格式 JSONL 干净加载；序列化导出向后兼容。
+锁定核心决策：消灭双存储与手动同步（sync_flat_from_blocks），content /
+reasoning_content / tool_calls 为实时派生访问器；块数组之外没有第二种存储
+（扁平入参被拒绝、记录里不出现派生扁平字段）。
 """
 
 import pytest
@@ -88,72 +88,62 @@ class TestNonAssistantStorage:
 
 
 class TestAssistantConstruction:
-    def test_flat_args_mapped_to_blocks(self):
-        """assistant 以扁平入参构造（无 blocks）→ 映射为块存储。"""
-        m = Message(
-            role="assistant",
-            content="hi",
-            reasoning_content="hmm",
-            tool_calls=[ToolCall(id="x", name="n", arguments={"a": 1})],
-        )
-        assert m.content_blocks is not None and len(m.content_blocks) == 3
-        assert isinstance(m.content_blocks[0], ThinkingBlock)
-        assert m.content_blocks[0].signature is None
-        assert isinstance(m.content_blocks[1], TextBlock)
-        assert isinstance(m.content_blocks[2], ToolUseBlock)
-        # 派生值与入参一致
-        assert m.content == "hi"
-        assert m.reasoning_content == "hmm"
-        assert m.tool_calls is not None and m.tool_calls[0].name == "n"
+    def test_flat_args_rejected(self):
+        """扁平内容入参一律拒绝：块数组是唯一存储（不猜、不重建）。"""
+        with pytest.raises(ValueError, match="content_blocks only"):
+            Message(role="assistant", content="hi")
+        with pytest.raises(ValueError, match="content_blocks only"):
+            Message(role="assistant", reasoning_content="hmm")
+        with pytest.raises(ValueError, match="content_blocks only"):
+            Message(
+                role="assistant",
+                tool_calls=[ToolCall(id="x", name="n", arguments={"a": 1})],
+            )
 
-    def test_blocks_win_over_flat_args(self):
-        """同时给 blocks 与扁平入参 → 扁平忽略（派生自 blocks）。"""
-        m = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="real")],
-            content="ignored",
-        )
-        assert m.content == "real"
+    def test_flat_args_rejected_even_with_blocks(self):
+        with pytest.raises(ValueError, match="content_blocks only"):
+            Message(
+                role="assistant",
+                content_blocks=[TextBlock(text="real")],
+                content="ignored",
+            )
+
+    def test_empty_flat_values_are_rejected_too(self):
+        """空串 / 空列表同样是"给了扁平入参"——不能被静默吞掉。"""
+        with pytest.raises(ValueError, match="content_blocks only"):
+            Message(role="assistant", content="")
+        with pytest.raises(ValueError, match="content_blocks only"):
+            Message(role="assistant", tool_calls=[])
 
 
-class TestLegacyCompat:
-    def test_legacy_jsonl_loads_clean(self):
-        """develop 基线 JSONL（仅扁平字段）干净加载为块存储。"""
-        record = {
-            "role": "assistant",
-            "content": "hi",
-            "reasoning_content": "hmm",
-            "tool_calls": [{"id": "x", "name": "n", "arguments": {"a": 1}}],
-            "uuid": "u1",
-            "parent_uuid": None,
-        }
-        m = Message.model_validate(record)
-        assert m.content_blocks is not None and len(m.content_blocks) == 3
-        assert m.content == "hi"
-        assert m.reasoning_content == "hmm"
-        assert m.tool_calls is not None and m.tool_calls[0].arguments == {"a": 1}
-
-    def test_export_backward_compatible(self):
-        """导出含派生扁平字段——旧格式读者可正常消费。"""
-        m = _assistant_msg()
-        d = m.model_dump()
-        assert d["content"] == "hello world"
-        assert d["reasoning_content"] == "let me think"
-        assert d["tool_calls"][0]["name"] == "bash"
+class TestAssistantRecordShape:
+    def test_record_carries_blocks_only(self):
+        """assistant 记录只带 content_blocks——派生扁平字段是第二份存储。"""
+        d = _assistant_msg().model_dump()
         assert d["content_blocks"] is not None
+        assert "content" not in d
+        assert "reasoning_content" not in d
+        assert "tool_calls" not in d
 
     def test_dump_validate_round_trip_stable(self):
-        record = {
-            "role": "assistant",
-            "content": "hi",
-            "reasoning_content": "hmm",
-            "tool_calls": [{"id": "x", "name": "n", "arguments": {}}],
-        }
-        d1 = Message.model_validate(record).model_dump()
-        d2 = Message.model_validate(d1).model_dump()
-        assert d1 == d2
+        record = _assistant_msg().model_dump()
+        again = Message.model_validate(record).model_dump()
+        assert again == record
 
-    def test_legacy_user_message_round_trip(self):
+    def test_flat_record_is_rejected(self):
+        """只有扁平字段的记录（无块数组）不是本版本的记录形态。"""
+        with pytest.raises(ValueError, match="content_blocks only"):
+            Message.model_validate(
+                {
+                    "role": "assistant",
+                    "content": "hi",
+                    "reasoning_content": "hmm",
+                    "tool_calls": [{"id": "x", "name": "n", "arguments": {"a": 1}}],
+                    "uuid": "u1",
+                }
+            )
+
+    def test_user_message_round_trip(self):
         record = {"role": "user", "content": "hello", "uuid": "u2"}
         m = Message.model_validate(record)
         assert m.content == "hello"

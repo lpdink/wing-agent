@@ -818,8 +818,8 @@ async fn run_turn(
             );
         };
 
-        // Ask 事件：按形态分流到 permission / elicitation / 回退三径（见 `ask` 模块），
-        // 答案经 WS `ClientRequest{content, tool_call_id}` 定向 resolve feedback waiter。
+        // Ask 事件：elicitation 表单，或回退成逐题 permission（见 `ask` 模块）；答案经
+        // WS `ClientRequest{content, tool_call_id}` 定向 resolve feedback waiter。
         //
         // 就地 await（见 `ask` 模块）：同一会话至多一个在途 agent→client
         // 请求，后续 ask 留在会话事件缓冲里排队（与 TUI 的 ask 面板 FIFO 同语义）。

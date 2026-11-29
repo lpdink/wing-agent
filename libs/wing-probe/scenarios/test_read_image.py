@@ -1,7 +1,7 @@
-"""read-image 链路 probe 场景（step 06 / 07 / 03-media-cap）。
+"""read-image 链路 probe 场景。
 
-覆盖 15 条：正向读图（默认 followup）/ inline 形态 / 能力门禁 / 换模型降级（红线）/
-高水位量子驱逐（红线）/ 压缩剥离（红线）/ fork 后媒体可用 / 存量回放兼容 /
+覆盖 14 条：正向读图（默认 followup）/ inline 形态 / 能力门禁 / 换模型降级（红线）/
+高水位量子驱逐（红线）/ 压缩剥离（红线）/ fork 后媒体可用 /
 provider `image_max_bytes` 请求期降级 / `images.max_bytes` 读时拒绝（注入覆盖）/
 字节缺失降级（UNAVAILABLE 占位）/ 默认上限读时拒绝（不注入覆盖）/
 计数驱逐默认关闭（红线，不注入覆盖）/ `max_images=0` 同为关闭（红线）/
@@ -655,88 +655,12 @@ async def test_fork_keeps_media_usable(probe: Probe) -> None:
     assert not any(placeholder_texts(m) for m in messages_of(context.body))
 
     # 存储：fork 把被引用的对象**复制**进子会话目录（自包含——子目录拷走即可用），
-    # 源会话目录保持原样；老共享池（<root>/.media）不参与（新写入不落那里）。
+    # 源会话目录保持原样；root 下没有跨会话的媒体池。
     source_object = media_object_path(probe, session.session_id, ref_id)
     child_object = media_object_path(probe, child.session_id, ref_id)
     assert source_object.read_bytes() == data, source_object
     assert child_object.read_bytes() == data, child_object
     assert not (probe.env.sessions_path / ".media").exists()
-
-
-# ── 场景 8：存量回放兼容（history.jsonl 无 media 键） ────────────────
-
-
-@pytest.mark.probe_env(models=[VISION_SPEC], sessions=FAST_EVICTION)
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_legacy_history_without_media_resumes(probe: Probe) -> None:
-    """存量回放兼容：旧记录（无 media 键）逐出后 resume + 续跑正常。"""
-    data = png(2, 2, tint=0x88)
-    write_image(probe, "old.png", data)
-
-    probe.register(
-        VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "old.png"})]),
-        Turn.of(text="seen"),
-        Turn.of(text="legacy reply"),
-    )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
-    await session.chat("look")
-
-    before = probe.history(session)
-    assert [message["role"] for message in before.messages()] == [
-        "user",
-        "assistant",
-        "tool",
-        "assistant",
-    ], before.describe()
-    assert before.messages()[2]["media"], before.describe()
-
-    # 逐出：退订 → 状态转 inactive（磁盘成为唯一事实来源）。
-    driver = probe.driver_required
-    await driver.http.unsubscribe(session.session_id, driver.client_id)
-    await _wait_status(probe, session.session_id, "inactive")
-
-    # 模拟引入 media 之前的旧记录：裁掉 media 键，其余行逐字节保留。
-    history_path = session.session_dir / "history.jsonl"
-    stripped = 0
-    rewritten: list[str] = []
-    for line in history_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        record = json.loads(line)
-        if "media" in record:
-            del record["media"]
-            stripped += 1
-            rewritten.append(json.dumps(record, ensure_ascii=False))
-        else:
-            rewritten.append(line)
-    assert stripped == 1, stripped
-    history_path.write_text(
-        "".join(f"{line}\n" for line in rewritten), encoding="utf-8"
-    )
-
-    # resume（重新水合）+ 显式重新订阅（resume 端点不代订阅；驱动句柄已在驱动
-    # 注册表中，attach 复用句柄不会重复订阅——这是既有场景的成熟写法）。
-    resumed = await probe.resume(session.session_id)
-    await driver.http.subscribe(session.session_id, driver.client_id)
-    view = probe.history(resumed)
-    assert [message["role"] for message in view.messages()] == [
-        "user",
-        "assistant",
-        "tool",
-        "assistant",
-    ], view.describe()
-    assert all("media" not in message for message in view.messages()), view.describe()
-
-    result = await resumed.chat("continue")
-    assert result.data["subtype"] == "success", result.data
-
-    context = probe.last_request(VISION_MODEL).context()
-    assert not bearer_messages(context.body), context.describe()
-    assert not any(placeholder_texts(m) for m in messages_of(context.body))
-    view.assert_chain_invariants()
-    view.assert_tool_pairing()
 
 
 # ── 场景 9：provider image_max_bytes（请求期兜底降级） ──────────────

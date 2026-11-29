@@ -798,8 +798,8 @@ class TestFileSystemErrors:
             )
 
     @pytest.mark.asyncio
-    async def test_vision_sibling_skips_plain_string_models(self, _isolate_config):
-        """provider 声明的 model 可以是裸字符串（无能力声明）——跳过后仍能找到兄弟模型。"""
+    async def test_vision_sibling_skips_text_only_models(self, _isolate_config):
+        """无能力声明的兄弟模型被跳过，仍能找到有视觉能力的兄弟模型。"""
         from wing.config import ProviderConfig
         from wing.tools.builtin.read_image import _vision_sibling
 
@@ -808,7 +808,7 @@ class TestFileSystemErrors:
             base_url="http://127.0.0.1:1/v1",
             api_key="k",
             models=[
-                "plain-model",
+                ModelSpec(name="plain-model"),
                 ModelSpec(name="text-model", capabilities=ModelCapabilities()),
                 ModelSpec(name="seer", capabilities=ModelCapabilities(vision=True)),
             ],

@@ -20,7 +20,7 @@ from pydantic.errors import PydanticUserError
 from wing.chain import TrackedList
 from wing.event import DiffContentEvent
 from wing.store.file import FileMessageLog
-from wing.schema import ChainNode, Message
+from wing.schema import ChainNode, Message, TextBlock
 
 
 class Item(ChainNode):
@@ -77,7 +77,7 @@ class TestAppendExtend:
     def test_append_chain_parent(self, tmp_dir):
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         msg1 = Message(role="user", content="hello")
-        msg2 = Message(role="assistant", content="hi")
+        msg2 = Message(role="assistant", content_blocks=[TextBlock(text="hi")])
         tl.append(msg1)
         tl.append(msg2)
 
@@ -92,7 +92,7 @@ class TestAppendExtend:
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         msgs = [
             Message(role="user", content="hello"),
-            Message(role="assistant", content="hi"),
+            Message(role="assistant", content_blocks=[TextBlock(text="hi")]),
             Message(role="user", content="bye"),
         ]
         tl.extend(msgs)
@@ -117,7 +117,7 @@ class TestAppendExtend:
         """快照已废弃：append 不产生 newest.json。"""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         tl.append(Message(role="user", content="hello"))
-        tl.append(Message(role="assistant", content="hi"))
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="hi")]))
 
         assert _read_newest(tmp_dir) == []
         assert not (tmp_dir / "newest.json").exists()
@@ -126,7 +126,7 @@ class TestAppendExtend:
         """Verify that append does NOT write snapshot lines."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         tl.append(Message(role="user", content="hello"))
-        tl.append(Message(role="assistant", content="hi"))
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="hi")]))
 
         entries = _read_history(tmp_dir)
         for entry in entries:
@@ -136,7 +136,7 @@ class TestAppendExtend:
         """active_chain property returns current _data."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         tl.append(Message(role="user", content="hello"))
-        tl.append(Message(role="assistant", content="hi"))
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="hi")]))
 
         chain = tl.active_chain
         assert len(chain) == 2
@@ -147,7 +147,7 @@ class TestAppendExtend:
         """last_uuid returns the uuid of the last message."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         msg1 = Message(role="user", content="hello")
-        msg2 = Message(role="assistant", content="hi")
+        msg2 = Message(role="assistant", content_blocks=[TextBlock(text="hi")])
         tl.append(msg1)
         tl.append(msg2)
 
@@ -204,7 +204,12 @@ class TestAppendDetached:
         """Multiple append_detached calls build a chain."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="a", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         m3 = Message(role="user", content="c", uuid="u3", parent_uuid="u2")
         tl.append_detached(m1)
         tl.append_detached(m2)
@@ -223,7 +228,12 @@ class TestSetTip:
         """set_tip rebuilds active chain from the specified tip."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="a", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         m3 = Message(role="user", content="c", uuid="u3", parent_uuid="u2")
         tl.append_detached(m1)
         tl.append_detached(m2)
@@ -239,7 +249,12 @@ class TestSetTip:
         """set_tip to root gives chain of length 1."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="a", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         tl.append_detached(m1)
         tl.append_detached(m2)
 
@@ -252,7 +267,12 @@ class TestSetTip:
         """set_tip 不产生快照文件（重放职责由 history.jsonl 混合日志承担）。"""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="a", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         tl.append_detached(m1)
         tl.append_detached(m2)
 
@@ -275,7 +295,12 @@ class TestTraceChain:
         """trace_chain from leaf traverses to root (倒序遍历)."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="a", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         m3 = Message(role="user", content="c", uuid="u3", parent_uuid="u2")
         tl.append_detached(m1)
         tl.append_detached(m2)
@@ -289,7 +314,12 @@ class TestTraceChain:
         """trace_chain from specific uuid."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="a", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         m3 = Message(role="user", content="c", uuid="u3", parent_uuid="u2")
         tl.append_detached(m1)
         tl.append_detached(m2)
@@ -336,14 +366,24 @@ class TestTraceChain:
         """trace_chain only follows the specified branch (倒序遍历)."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="a", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         m3 = Message(role="user", content="c", uuid="u3", parent_uuid="u2")
         tl.append_detached(m1)
         tl.append_detached(m2)
         tl.append_detached(m3)
 
         # Branch: u1 -> u4 (rewind scenario)
-        m4 = Message(role="assistant", content="b2", uuid="u4", parent_uuid="u1")
+        m4 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b2")],
+            uuid="u4",
+            parent_uuid="u1",
+        )
         tl.append_detached(m4)
 
         # trace_chain from leaf picks the last leaf (u4, the branch)
@@ -396,14 +436,19 @@ class TestTraceChain:
         """trace_chain stops at compact node (parent_uuid=None)."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="old1", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="old2", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="old2")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         tl.append_detached(m1)
         tl.append_detached(m2)
 
         # Compact node: parent_uuid=None, unzip_last_uuid=u2
         compact = Message(
             role="assistant",
-            content="[Compact]",
+            content_blocks=[TextBlock(text="[Compact]")],
             uuid="cu",
             parent_uuid=None,
             unzip_last_uuid="u2",
@@ -426,7 +471,12 @@ class TestWalkFullChain:
         """walk_full_chain 包含压缩节点。"""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="old1", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="old2", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="old2")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         m3 = Message(role="user", content="tail1", uuid="u3", parent_uuid="u2")
         tl.append_detached(m1)
         tl.append_detached(m2)
@@ -434,7 +484,7 @@ class TestWalkFullChain:
 
         compact = Message(
             role="assistant",
-            content="[Compact] summary",
+            content_blocks=[TextBlock(text="[Compact] summary")],
             uuid="cu",
             parent_uuid=None,
             unzip_last_uuid="u2",
@@ -461,7 +511,12 @@ class TestWalkFullChain:
         """walk_full_chain 从指定 uuid 开始回溯。"""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="a", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         m3 = Message(role="user", content="c", uuid="u3", parent_uuid="u2")
         tl.append_detached(m1)
         tl.append_detached(m2)
@@ -484,7 +539,12 @@ class TestFind:
         """find returns typed Message by uuid."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         m1 = Message(role="user", content="a", uuid="u1", parent_uuid=None)
-        m2 = Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+        m2 = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="b")],
+            uuid="u2",
+            parent_uuid="u1",
+        )
         tl.append_detached(m1)
         tl.append_detached(m2)
 
@@ -523,7 +583,7 @@ class TestLoad:
         """Load from newest.json when it exists and is valid."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         tl.append(Message(role="user", content="hello"))
-        tl.append(Message(role="assistant", content="hi"))
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="hi")]))
 
         tl2 = TrackedList.load(FileMessageLog(tmp_dir), Message)
         assert len(tl2) == 2
@@ -535,7 +595,7 @@ class TestLoad:
         """老 session（快照废弃前的日志）load 回归：仅凭 history.jsonl 恢复。"""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         tl.append(Message(role="user", content="hello"))
-        tl.append(Message(role="assistant", content="hi"))
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="hi")]))
 
         tl2 = TrackedList.load(FileMessageLog(tmp_dir), Message)
         assert len(tl2) == 2
@@ -557,7 +617,7 @@ class TestLoad:
         """_last_uuid is restored from the loaded chain."""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         msg1 = Message(role="user", content="hello")
-        msg2 = Message(role="assistant", content="hi")
+        msg2 = Message(role="assistant", content_blocks=[TextBlock(text="hi")])
         tl.append(msg1)
         tl.append(msg2)
 
@@ -596,7 +656,7 @@ class TestInMemoryCache:
         """load 后 trace_chain 从内存重建（不读外存）。"""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         tl.append(Message(role="user", content="a"))
-        tl.append(Message(role="assistant", content="b"))
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="b")]))
 
         tl2 = TrackedList.load(FileMessageLog(tmp_dir), Message)
         chain = tl2.trace_chain()
@@ -611,10 +671,20 @@ class TestInMemoryCache:
             Message(role="user", content="a", uuid="u1", parent_uuid=None)
         )
         tl.append_detached(
-            Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+            Message(
+                role="assistant",
+                content_blocks=[TextBlock(text="b")],
+                uuid="u2",
+                parent_uuid="u1",
+            )
         )
         tl.append_detached(
-            Message(role="assistant", content="b2", uuid="u3", parent_uuid="u1")
+            Message(
+                role="assistant",
+                content_blocks=[TextBlock(text="b2")],
+                uuid="u3",
+                parent_uuid="u1",
+            )
         )
 
         # 活跃链是 u1 -> u3（最后叶节点），但 u2 在内存中
@@ -643,7 +713,7 @@ class TestInMemoryCache:
         """append 后 trace_chain 从内存读取。"""
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         tl.append(Message(role="user", content="a"))
-        tl.append(Message(role="assistant", content="b"))
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="b")]))
 
         (tmp_dir / "history.jsonl").unlink()
 
@@ -657,7 +727,7 @@ class TestInMemoryCache:
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         msgs = [
             Message(role="user", content="a"),
-            Message(role="assistant", content="b"),
+            Message(role="assistant", content_blocks=[TextBlock(text="b")]),
         ]
         tl.extend(msgs)
 
@@ -689,7 +759,12 @@ class TestInMemoryCache:
             Message(role="user", content="a", uuid="u1", parent_uuid=None)
         )
         tl.append_detached(
-            Message(role="assistant", content="b", uuid="u2", parent_uuid="u1")
+            Message(
+                role="assistant",
+                content_blocks=[TextBlock(text="b")],
+                uuid="u2",
+                parent_uuid="u1",
+            )
         )
         tl.append_detached(
             Message(role="user", content="c", uuid="u3", parent_uuid="u2")
@@ -725,7 +800,7 @@ class TestPureMemoryMode:
     def test_full_chain_ops_no_files(self, tmp_dir):
         tl: TrackedList[Message] = TrackedList()
         tl.append(Message(role="user", content="a"))
-        tl.append(Message(role="assistant", content="b"))
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="b")]))
         tl.extend([Message(role="user", content="c")])
 
         assert len(tl) == 3
@@ -772,9 +847,15 @@ class TestMixedChain:
         tl: TrackedList[ChainNode] = TrackedList(FileMessageLog(tmp_dir))
         u = Message(role="user", content="hi")
         tl.append(u)
-        d = DiffContentEvent(path="a.txt", new_text="hello")
+        d = DiffContentEvent(
+            old_start_line=1,
+            new_start_line=1,
+            tool_call_id="tc",
+            path="a.txt",
+            new_text="hello",
+        )
         tl.append(d)
-        a = Message(role="assistant", content="ok")
+        a = Message(role="assistant", content_blocks=[TextBlock(text="ok")])
         tl.append(a)
         t = Message(role="tool", tool_call_id="c1", content="res")
         tl.append(t)
@@ -801,16 +882,57 @@ class TestMixedChain:
         # 事件字段还原
         assert chain[1].path == "a.txt"
 
+    def test_unreadable_record_is_reported_not_silent(self, tmp_dir, wing_warnings):
+        """读不回来的记录：跳过 + 一行可 grep 的 WARN（它切断了链前缀，不能无声）。"""
+        log = FileMessageLog(tmp_dir)
+        log.append(
+            [
+                {
+                    "role": "assistant",
+                    "uuid": "u1",
+                    "content": "扁平旧形态：无块数组",
+                },
+                {"role": "user", "content": "hi", "uuid": "u2"},
+            ]
+        )
+
+        loaded = TrackedList.load(log, Message)
+
+        # 旧形态那条不进链，其余照常加载
+        assert [m.content for m in loaded.active_chain] == ["hi"]
+        assert any(
+            "history record skipped (unreadable)" in line
+            and "'assistant'" in line
+            and "u1" in line
+            for line in wing_warnings
+        ), wing_warnings
+
     def test_rewind_excludes_events_after_tip(self, tmp_dir):
         """rewind（set_tip）后，目标点之后的事件节点随链切换移出活跃链。"""
         tl: TrackedList[ChainNode] = TrackedList(FileMessageLog(tmp_dir))
         u1 = Message(role="user", content="q1")
         tl.append(u1)
-        tl.append(DiffContentEvent(path="f1", new_text="x"))
-        tl.append(Message(role="assistant", content="a1"))
+        tl.append(
+            DiffContentEvent(
+                old_start_line=1,
+                new_start_line=1,
+                tool_call_id="tc",
+                path="f1",
+                new_text="x",
+            )
+        )
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="a1")]))
         u2 = Message(role="user", content="q2")
         tl.append(u2)
-        tl.append(DiffContentEvent(path="f2", new_text="y"))
+        tl.append(
+            DiffContentEvent(
+                old_start_line=1,
+                new_start_line=1,
+                tool_call_id="tc",
+                path="f2",
+                new_text="y",
+            )
+        )
 
         assert u2.uuid is not None
         tl.set_tip(u2.uuid)
@@ -827,8 +949,16 @@ class TestMixedChain:
         """fork（记录前缀拷贝 + 重映射 + 加载）事件随行、拓扑重映射后保持连续。"""
         tl: TrackedList[ChainNode] = TrackedList(FileMessageLog(tmp_dir))
         tl.append(Message(role="user", content="q1"))
-        tl.append(DiffContentEvent(path="f1", new_text="x"))
-        tl.append(Message(role="assistant", content="a1"))
+        tl.append(
+            DiffContentEvent(
+                old_start_line=1,
+                new_start_line=1,
+                tool_call_id="tc",
+                path="f1",
+                new_text="x",
+            )
+        )
+        tl.append(Message(role="assistant", content_blocks=[TextBlock(text="a1")]))
 
         # fork：记录前缀（含事件）uuid 重映射后写进子日志，再用加载路径构造
         from wing.session.manager import _remap_record_uuids

@@ -51,7 +51,7 @@ use super::wake;
 struct RunOutput {
     session_id: String,
     /// The **recorded** creator of this session (read back; `null` for a root
-    /// or when the gateway predates session lineage).
+    /// — a requested parent the gateway dropped is logged, never fatal).
     parent_session_id: Option<String>,
     template_name: String,
     /// 当前模型的调用名（发给上游的值）。
@@ -207,10 +207,10 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
             };
 
             let resp = http.create_session(&create_req).await?;
-            // 创建即带标；读回校验——旧网关（早于 tags 端点）会在这里响亮失败，
-            // 而不是静默丢标后继续把 prompt 发出去。
+            // 创建即带标；读回校验——丢标在这里响亮失败，而不是静默继续把
+            // prompt 发出去。
             common::ensure_tags_applied(&http, &resp.session_id, &args.tag).await?;
-            // 血缘是软机制：请求了但网关没带（旧网关）只记日志，不吵。
+            // 血缘是软机制：请求了但读回没带只记日志，不吵。
             common::warn_if_parent_dropped(
                 requested_parent.as_deref(),
                 resp.parent_session_id.as_deref(),

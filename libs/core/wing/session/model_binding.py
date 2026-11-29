@@ -8,8 +8,9 @@
 
 1. ``model_id`` 命中 id 空间 → **当前映射**（``name`` / ``provider`` 跟随配置
    演化，id 不变而调用名改了是配置作者的正常操作）；
-2. 未命中（id 被删 / 旧记录无 id）→ 记录里的快照 ``(provider_name, model_name)``
-   （provider 仍可解析时；id 经 ``Config.identify`` 反查补全，可能仍为 None）；
+2. 未命中（id 已从配置里删掉 / 改名）→ 记录里的快照
+   ``(provider_name, model_name)``（provider 仍可解析时；id 经 ``Config.identify``
+   反查补全，可能仍为 None）；
 3. 其余（无记录 / 记录不完整 / 快照 provider 不可用）→ **模板默认**。
 """
 

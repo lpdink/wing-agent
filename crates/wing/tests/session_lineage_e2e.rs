@@ -243,7 +243,7 @@ async fn wing_ps_filters_by_parent() {
     let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
     assert_eq!(ids, ["kid"], "只列直接子（inactive 也要在）：{rows:?}");
 
-    // client 参数本身：假网关不看它（旧网关形态），但请求必须带上。
+    // client 参数本身：假网关不看它，但请求必须带上。
     let list = gateway
         .wait_request("session/list", |request| {
             request.path == "/api/session/list"

@@ -10,7 +10,7 @@
 //! 广告出去的值 id **就是 model_id**（全局唯一引用词，`providers[].models` 的 `id`）——不用
 //! provider 前缀消歧：同名模型跨 provider 各自有独立 id，值原样回送即命中。label = 声明的
 //! `display_name`（缺省回落调用名），group = provider（展示分组）。
-//! `currentValue`（[`SessionModel::current_value_id`]）= 会话当前的 model_id；为空（旧会话 metadata
+//! `currentValue`（[`SessionModel::current_value_id`]）= 会话当前的 model_id；为空（metadata 无 id
 //! 无 id 且反查不中）时回落调用名，**不编任何前缀**。
 //!
 //! 未命中 id 的校验在**网关**（400，错误文案含 available ids 与 name 提示）——前端只做「非空值」
@@ -79,7 +79,7 @@ pub struct SessionModel {
 impl SessionModel {
     /// `currentValue`：model_id 非空 → 它本身；否则回落调用名（trim 后）。
     ///
-    /// 空 id（旧会话 / 反查不中）不编前缀：客户端拿到的值必须能原样回到同一个 id。
+    /// 空 id（id 缺失 / 反查不中）不编前缀：客户端拿到的值必须能原样回到同一个 id。
     pub fn current_value_id(&self) -> String {
         non_blank(self.model_id.as_deref())
             .map(str::to_string)
@@ -185,7 +185,7 @@ fn append_current(
 
 /// 事件是否是「模型变更」（中继判据）：`session_state_changed{model_id|model: 非空}`。
 ///
-/// id 是首选判据；旧会话（id 反查不中 → 事件不带 model_id）的变更仍要播报——中继会重取
+/// id 是首选判据；id 缺失（反查不中 → 事件不带 model_id）的变更仍要播报——中继会重取
 /// 权威状态，`currentValue` 那时回落调用名。其它字段（title / thinking / yolo / …）不在
 /// 本步映射范围。
 pub fn is_model_change(event: &WingEvent) -> bool {
@@ -508,7 +508,7 @@ mod tests {
         let value = current(Some("ds-flash"), "dfmodel-2026", Some("DeepSeek-Flash"));
         assert_eq!(value.current_value_id(), "ds-flash");
 
-        // id 缺席（旧会话 / 反查不中）：回落调用名，不编任何前缀。
+        // id 缺席（id 缺失 / 反查不中）：回落调用名，不编任何前缀。
         let anonymous = SessionModel {
             model_id: None,
             model: "dfmodel-2026".into(),
@@ -651,18 +651,18 @@ mod tests {
 
     #[test]
     fn build_options_appends_the_current_value_when_it_is_only_a_call_name() {
-        // id 缺席（旧会话）：currentValue = 调用名；provider 已知 → 补进它的组。
+        // id 缺席（id 缺失）：currentValue = 调用名；provider 已知 → 补进它的组。
         let anonymous = SessionModel {
             model_id: None,
-            model: "legacy-model".into(),
-            display_name: Some("Legacy".into()),
+            model: "named-model".into(),
+            display_name: Some("Named Label".into()),
             provider: Some("openai".into()),
         };
         let options = build_options(&catalog(), &anonymous);
-        assert_eq!(select_of(&options).current_value.0.as_ref(), "legacy-model");
+        assert_eq!(select_of(&options).current_value.0.as_ref(), "named-model");
         let groups = groups_of(&options);
-        assert_eq!(values(&groups[1]), ["gpt-5", "legacy-model"]);
-        assert_eq!(groups[1].options[1].name, "Legacy");
+        assert_eq!(values(&groups[1]), ["gpt-5", "named-model"]);
+        assert_eq!(groups[1].options[1].name, "Named Label");
     }
 
     #[test]
@@ -722,7 +722,7 @@ mod tests {
     // ---- 中继映射 ----
 
     #[test]
-    fn is_model_change_fires_for_an_id_or_a_legacy_name() {
+    fn is_model_change_fires_for_an_id_or_a_bare_call_name() {
         assert!(is_model_change(&event(json!({
             "type": "session_state_changed",
             "model": "dfmodel-2026",
@@ -732,10 +732,10 @@ mod tests {
             "session_id": "s1",
             "request_id": "req-1",
         }))));
-        // id 缺席（旧会话）但调用名变了：中继同样要播报（currentValue 回落调用名）。
+        // id 缺席（id 缺失）但调用名变了：中继同样要播报（currentValue 回落调用名）。
         assert!(is_model_change(&event(json!({
             "type": "session_state_changed",
-            "model": "legacy-model",
+            "model": "named-model",
             "created_at": "2026-01-01T00:00:00+00:00",
             "session_id": "s1",
             "request_id": "req-1",

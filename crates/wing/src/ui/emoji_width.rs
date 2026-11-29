@@ -77,7 +77,7 @@ pub fn pin(buf: &mut Buffer) -> usize {
 /// terminal renders (the OSC8 injection, the kitty placeholders), and
 /// `AlwaysUpdate` has to stay unconditional — pinning it would silently turn it
 /// into an emit-only-on-change cell, trading one wrong behaviour for another.
-#[allow(deprecated)] // `Cell::skip` is legacy, but it is part of the diff's rule
+#[allow(deprecated)] // `Cell::skip` is deprecated, but it is part of the diff's rule
 fn pin_cell(cell: &mut Cell) -> bool {
     if !matches!(cell.diff_option, CellDiffOption::None) || cell.skip {
         return false;

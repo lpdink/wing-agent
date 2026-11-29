@@ -1,10 +1,10 @@
-"""模型声明协议测试——``models: str | ModelSpec`` 与能力 / 展示名解析。
+"""模型声明协议测试——``models: list[ModelSpec]`` 与能力 / 展示名解析。
 
 锁定行为：
 
-- 存量字符串形态零修改可用；对象形态携带 display_name / description / capabilities；
+- 每项是对象：`name` 必填，`id` 缺省 = `name`，可携带 display_name / description / capabilities；
 - 未声明能力 = 全 false（安全默认，不做名字启发式）；
-- 同一 provider 内实际调用名不得重复（对象/字符串混排也查）；
+- 同一 provider 内实际调用名不得重复；
 - ``image_max_bytes`` 与 ``images.*`` 非法值在解析期报错（``max_images`` 例外：
   ``<= 0`` = 关闭计数驱逐，是合法配置）。
 
@@ -44,10 +44,10 @@ def _config(provider: ProviderConfig) -> Config:
 
 
 class TestProviderModelDeclarations:
-    """``ProviderConfig.models`` 两种形态的解析与访问口。"""
+    """``ProviderConfig.models`` 的解析与访问口。"""
 
-    def test_legacy_string_models_unchanged(self):
-        cfg = _provider(models=["a", "b"])
+    def test_models_preserve_declaration_order(self):
+        cfg = _provider(models=[{"name": "a"}, {"name": "b"}])
         assert cfg.model_names() == ["a", "b"]
         assert cfg.find_model("a") == ModelSpec(name="a")
 
@@ -82,7 +82,12 @@ class TestProviderModelDeclarations:
 
     def test_context_window_fields_default_and_override(self):
         """上下文窗口 / 保留区是模型级字段：缺省 = 声明层默认，显式声明覆盖。"""
-        cfg = _provider(models=["a", {"name": "b", "context_window_tokens": 8_000}])
+        cfg = _provider(
+            models=[
+                {"name": "a"},
+                {"name": "b", "context_window_tokens": 8_000},
+            ]
+        )
         a = cfg.find_model("a")
         b = cfg.find_model("b")
         assert a is not None and b is not None
@@ -113,22 +118,16 @@ class TestProviderModelDeclarations:
         assert not hasattr(agent, "context_window_tokens")
         assert not hasattr(agent, "keep_recent_tokens")
 
-    def test_mixed_forms_preserve_declaration_order(self):
-        cfg = _provider(models=["legacy", {"name": "new", "display_name": "New"}])
-        assert cfg.model_names() == ["legacy", "new"]
-
     def test_find_model_unknown_returns_none(self):
-        cfg = _provider(models=["a"])
+        cfg = _provider(models=[{"name": "a"}])
         assert cfg.find_model("b") is None
         assert _provider().find_model("a") is None
 
     @pytest.mark.parametrize(
         "models",
         [
-            ["a", "a"],
             [{"name": "a"}, {"name": "a"}],
-            ["a", {"name": "a"}],
-            [{"name": "a"}, "a"],
+            [{"name": "a"}, {"id": "a", "name": "a"}],
         ],
     )
     def test_duplicate_model_names_rejected(self, models):
@@ -173,9 +172,9 @@ class TestResolveModelCapabilities:
         assert resolve_model_capabilities(cfg, "t").vision is False
 
     def test_undeclared_model_is_text_only(self):
-        """不在列表内 / 字符串形态 / 空列表——一律全 false（安全默认）。"""
-        cfg = _provider(models=["legacy"])
-        assert resolve_model_capabilities(cfg, "legacy").vision is False
+        """不在列表内 / 空列表——一律全 false（安全默认）。"""
+        cfg = _provider(models=[{"name": "plain"}])
+        assert resolve_model_capabilities(cfg, "plain").vision is False
         assert resolve_model_capabilities(cfg, "other").vision is False
         assert resolve_model_capabilities(_provider(), "any").vision is False
 
@@ -192,9 +191,9 @@ class TestResolveModelDisplayName:
         cfg = _provider(models=[{"name": "dfmodel", "display_name": "DeepSeek-Flash"}])
         assert resolve_model_display_name(cfg, "dfmodel") == "DeepSeek-Flash"
 
-    def test_string_form_has_no_display_name(self):
-        cfg = _provider(models=["legacy"])
-        assert resolve_model_display_name(cfg, "legacy") is None
+    def test_bare_object_has_no_display_name(self):
+        cfg = _provider(models=[{"name": "plain"}])
+        assert resolve_model_display_name(cfg, "plain") is None
 
     def test_undeclared_or_missing_display_name_falls_back_to_none(self):
         cfg = _provider(
@@ -219,7 +218,7 @@ class TestImagesConfig:
     """``Config.images`` 缺省值与校验。"""
 
     def test_defaults(self):
-        provider = _provider(models=["m"])
+        provider = _provider(models=[{"name": "m"}])
         assert _config(provider).images == ImagesConfig(
             max_bytes=4_718_592,
             max_images=-1,
@@ -235,7 +234,7 @@ class TestImagesConfig:
         此处用显式对象（ty 门禁不接受裸 dict 传给 pydantic 字段）。
         """
         config = Config(
-            providers=[_provider(models=["m"])],
+            providers=[_provider(models=[{"name": "m"}])],
             agents=[AgentConfig(name="default", model="m")],
             images=ImagesConfig(max_bytes=1024, max_images=2),
         )

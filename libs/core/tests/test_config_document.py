@@ -4,7 +4,7 @@
 
 - **密文三态**：`null` = 保留现值 / 字符串 = 设置 / 缺席 = 不覆盖；
   hint 只给末 4 位且长度 ≥ 8 才给。
-- **P9**（协议增补）：裸字符串形态的调用名非法时，pydantic 的 loc 记成
+- **P9**（协议增补）：模型调用名非法时，pydantic 的 loc 记成
   ``providers[i].name``——``locate_problems`` 必须归到 ``providers[i].models``（列表级，
   **不许猜具体下标**），且不能把「provider 名非法」误归到 models。
 """
@@ -121,7 +121,7 @@ class TestReadDocument:
             "  - name: local\n"
             "    base_url: https://x\n"
             "    api_key: k\n"
-            "    models: [m]\n"
+            "    models: [{name: m}]\n"
             "    future_provider_key: [1, 2]\n"
             "agents: [{name: a, model: m}]\n",
             encoding="utf-8",
@@ -145,7 +145,7 @@ class TestReadDocument:
             "  - name: local\n"
             "    base_url: https://x\n"
             "    api_key: k\n"
-            "    models: [m]\n"
+            "    models: [{name: m}]\n"
             "    extra_body:\n"
             "      thinking: {type: enabled}\n"
             "agents: [{name: a, model: m}]\n",
@@ -224,13 +224,24 @@ class TestMergeWithDefaults:
 
     def test_list_items_get_object_defaults(self):
         merged = merge_with_defaults(
-            _doc(data={"providers": [{"name": "p", "models": ["m"]}]}), _catalog()
+            _doc(data={"providers": [{"name": "p", "models": [{"name": "m"}]}]}),
+            _catalog(),
         )
         provider = merged["providers"][0]
         assert provider["protocol"] == "openai"
         assert provider["timeout_first_chunk"] == 300.0
         assert "api_key" not in provider  # 必填缺席照旧缺席
-        assert provider["models"] == ["m"]  # 裸字符串形态原样保留
+        assert provider["models"] == [
+            {
+                "name": "m",
+                "id": None,
+                "display_name": None,
+                "description": None,
+                "context_window_tokens": 256000,
+                "keep_recent_tokens": 50000,
+                "capabilities": {"vision": False},
+            }
+        ]
 
 
 # ============================================================
@@ -352,14 +363,14 @@ def _two_providers() -> SparseDocument:
                     "protocol": "openai",
                     "base_url": "http://a",
                     "api_key": P1_KEY,
-                    "models": ["m1"],
+                    "models": [{"name": "m1"}],
                 },
                 {
                     "name": "p2",
                     "protocol": "openai",
                     "base_url": "http://b",
                     "api_key": P2_KEY,
-                    "models": ["m2"],
+                    "models": [{"name": "m2"}],
                 },
             ],
             "agents": [{"name": "default", "model": "m2"}],
@@ -870,7 +881,7 @@ def _provider(**kwargs) -> dict:
         "name": "p",
         "base_url": "https://x",
         "api_key": "k",
-        "models": ["m"],
+        "models": [{"name": "m"}],
     }
     fields.update(kwargs)
     return fields
@@ -889,17 +900,19 @@ class TestLocateProblems:
     def test_valid_document_has_no_problems(self):
         assert locate_problems(_raw()) == []
 
-    def test_bare_empty_model_name_rehomed_to_list_level(self):
-        """P9：``models: [""]`` 的 loc 是 (providers, 0, name) → 归到 models（列表级）。"""
-        problems = locate_problems(_raw(providers=[_provider(models=[""])]))
+    def test_empty_model_name_points_at_name(self):
+        """``models: [{name: ""}]`` 定位到 ``.name``。"""
+        problems = locate_problems(_raw(providers=[_provider(models=[{"name": ""}])]))
         assert len(problems) == 1
-        assert problems[0].path == "providers[0].models"
+        assert problems[0].path == "providers[0].models[0].name"
         assert problems[0].kind is ProblemKind.INVALID_VALUE
         assert problems[0].message == "model name must be non-empty"
 
-    def test_bare_blank_model_name_rehomed_to_list_level(self):
-        problems = locate_problems(_raw(providers=[_provider(models=[" m "])]))
-        assert [p.path for p in problems] == ["providers[0].models"]
+    def test_blank_model_name_points_at_name(self):
+        problems = locate_problems(
+            _raw(providers=[_provider(models=[{"name": " m "}])])
+        )
+        assert [p.path for p in problems] == ["providers[0].models[0].name"]
         assert "leading/trailing whitespace" in problems[0].message
 
     def test_invalid_provider_name_keeps_its_own_path(self):
@@ -911,17 +924,17 @@ class TestLocateProblems:
     def test_both_bad_still_points_at_provider_name(self):
         """两者同时非法：pydantic 只报 provider 名那条（loc 相同）——路径必须指向它。"""
         problems = locate_problems(
-            _raw(providers=[_provider(name="bad name!", models=[""])])
+            _raw(providers=[_provider(name="bad name!", models=[{"name": ""}])])
         )
-        assert [p.path for p in problems] == ["providers[0].name"]
+        assert [p.path for p in problems] == [
+            "providers[0].name",
+            "providers[0].models[0].name",
+        ]
         assert "provider name must match" in problems[0].message
 
-    def test_union_member_tag_is_not_a_path_segment(self):
+    def test_wrong_model_item_type_points_at_item(self):
         problems = locate_problems(_raw(providers=[_provider(models=[123])]))
-        assert [p.path for p in problems] == [
-            "providers[0].models[0]",
-            "providers[0].models[0]",
-        ]
+        assert [p.path for p in problems] == ["providers[0].models[0]"]
         assert all("valid" in p.message for p in problems)
 
     def test_nested_object_field_path(self):
@@ -1006,10 +1019,12 @@ class TestNodeAtPath:
         assert node_at_path(catalog, "") is None
         assert node_at_path(catalog, "gateway..port") is None
 
-    def test_variants_index_is_not_addressable(self):
-        """``providers[].models`` 的元素是 union：没有文档值就选不出形态（Rust 同口径）。"""
+    def test_model_index_resolves_to_the_only_element_shape(self):
+        """``providers[].models`` 的元素只有一种形态：下标直接落到模板节点。"""
         catalog = _catalog()
-        assert node_at_path(catalog, "providers[0].models[0]") is None
+        node = node_at_path(catalog, "providers[0].models[0]")
+        assert node is not None
+        assert node.path == "providers[].models[]"
 
 
 class TestRestartRequiredPaths:

@@ -443,7 +443,7 @@ class GatewayWS:
         """发一个 ``ClientRequest`` 帧（返回 request_id）。
 
         ``media`` 是消息携带的媒体引用（``MediaRef`` 形状的 dict 列表；省略 = 不
-        带该字段，与旧客户端逐字节一致）。
+        带该字段）。
         """
         if self.closed:
             raise WsError(

@@ -19,33 +19,30 @@ pub struct SessionInfo {
     pub workspace: Option<String>,
     /// 创建该会话的父会话 id（血缘：谁创建了我，见 docs/dev/session-lineage.md）；
     /// 根会话（用户直接创建）为 None。**弱引用**：不保证父会话当前可解析。
-    /// 旧网关 / 老数据缺省。
+    /// 缺省 = 根会话（没有父）。
     #[serde(default)]
     pub parent_session_id: Option<String>,
     pub last_interaction: Option<String>,
-    /// 运行时状态: inactive|idle|working|waiting（旧网关缺省时为空串，前端降级为 inactive）。
+    /// 运行时状态: inactive|idle|working|waiting（缺省为空串时，前端降级为 inactive）。
     #[serde(default)]
     pub status: String,
-    /// 会话级标签（插入序；无标签为空数组。旧网关缺省为空）。
+    /// 会话级标签（插入序；无标签为空数组）。
     #[serde(default)]
     pub tags: Vec<String>,
-    /// 每个标签的记录（键集 ⊆ tags）；当前含 `added_at` 打标时间。
-    /// 旧网关 / 老数据缺省为空。
+    /// 每个标签的记录（键集 ⊆ tags）；当前含 `added_at` 打标时间。缺省为空表。
     #[serde(default)]
     pub tag_meta: HashMap<String, TagMeta>,
     /// 会话生效模型的**引用词**（∈ 配置声明的 id 空间）；身份字段。
-    /// 未加载的会话按 resume 链解析盘上记录，解析不出的降级路径为 None
-    /// （旧网关缺省）。
+    /// 未加载的会话按 resume 链解析盘上记录，解析不出的降级路径为 None。
     #[serde(default)]
     pub model_id: Option<String>,
-    /// 生效模型的调用名（发给上游的值；展示回落素材）。旧网关 / 未解析时为
-    /// None。
+    /// 生效模型的调用名（发给上游的值；展示回落素材）。未解析时为 None。
     #[serde(default)]
     pub model_name: Option<String>,
-    /// 承载该模型的 provider 名（运行期事实）；旧网关 / 未解析时为 None。
+    /// 承载该模型的 provider 名（运行期事实）；未解析时为 None。
     #[serde(default)]
     pub provider_name: Option<String>,
-    /// `model_name` 的展示名（网关配置声明）；旧网关 / 未声明时为 None。
+    /// `model_name` 的展示名（网关配置声明）；未声明时为 None。
     /// 展示层专用——身份是 `model_id`（与 `AgentInfo` / `/api/session/info`
     /// 同一口径）。
     #[serde(default)]
@@ -69,7 +66,7 @@ pub struct TagMeta {
 pub struct AgentInfo {
     pub model_name: String,
     /// 模型的**引用词**（∈ 配置声明的 id 空间）——前端的选择态 / 匹配以它为准。
-    /// 陈旧数据 / 降级路径（旧会话的 id 已被删除且反查不中）为 None，
+    /// 降级路径（记录的 id 已从配置删除且反查不中）为 None，
     /// 前端容忍：展示回落 `model_display_name`‖`model_name`，picker 无标记。
     #[serde(default)]
     pub model_id: Option<String>,
@@ -81,10 +78,10 @@ pub struct AgentInfo {
     #[serde(default)]
     pub rules: Vec<String>,
     pub workspace: Option<String>,
-    /// 当前活跃 provider 的名称（运行期事实）；旧网关/降级路径缺失时为 None。
+    /// 当前活跃 provider 的名称（运行期事实）；降级路径缺失时为 None。
     #[serde(default)]
     pub provider_name: Option<String>,
-    /// `model_name` 的展示名（网关配置声明）；旧网关 / 未声明时为 None。
+    /// `model_name` 的展示名（网关配置声明）；未声明时为 None。
     /// 展示层专用——身份是 `model_id`。
     #[serde(default)]
     pub model_display_name: Option<String>,
@@ -317,15 +314,14 @@ pub struct CreateSessionResponse {
     pub session_id: String,
     pub template_name: String,
     pub workspace: Option<String>,
-    /// Storage backend ("file" | "memory"). Optional for backward
-    /// compatibility with gateways predating backend selection.
-    #[serde(default)]
-    pub backend: Option<String>,
+    /// Storage backend ("file" | "memory"). Required: the create response
+    /// always states where the session lives.
+    pub backend: String,
     /// The **resulting** parent session id (read back, not echoed — mirrors
-    /// the `tags` read-back convention): `None` when the session has no parent
-    /// or the gateway predates the field, so a caller that sent one can tell
-    /// whether it was recorded. On the adopt path the request's parent is
-    /// ignored (resume semantics) and this reflects the existing record.
+    /// the `tags` read-back convention): `None` when the session has no parent,
+    /// so a caller that sent one can tell whether it was recorded. On the adopt
+    /// path the request's parent is ignored (resume semantics) and this
+    /// reflects the existing record.
     #[serde(default)]
     pub parent_session_id: Option<String>,
 }
@@ -413,7 +409,7 @@ pub struct HealthResponse {
     pub service: String,
     pub status: String,
     pub version: String,
-    /// 构建时注入的 commit hash（短）；旧网关不返回该字段时为 None。
+    /// 构建时注入的 commit hash（短）；dev 构建等没有注入时为 None。
     #[serde(default)]
     pub commit: Option<String>,
     pub uptime: i64,
@@ -433,7 +429,7 @@ pub struct ContextStatsInfo {
 /// 会话用量与运行时长累计（`/api/session/info.usage`；镜像 Python
 /// `wing.store.SessionUsage`，同一线格式也走 `sync_session.usage`）。
 ///
-/// 全零 = 还没有可用量记录（旧会话 / 引入前落盘的数据）——读取方不需要
+/// 全零 = 还没有可用量记录——读取方不需要
 /// Optional 分支。命中率 = `cached_tokens / prompt_tokens`、工作时长 =
 /// `llm_time_ms + tool_time_ms` 由消费方推导（线格式不含派生值，客户端不会
 /// 与服务端各自算一份）。
@@ -474,14 +470,14 @@ pub struct SessionUsage {
 pub struct SessionInfoResponse {
     /// 当前模型的调用名（发给上游的值；展示回落素材）。
     pub model: String,
-    /// 当前模型的**引用词**（∈ 配置声明的 id 空间）；不可用时 None（旧会话 / 反查不中）。
+    /// 当前模型的**引用词**（∈ 配置声明的 id 空间）；不可用时 None（id 已删除 / 反查不中）。
     /// 前端的选择态 / 匹配以它为准。
     #[serde(default)]
     pub model_id: Option<String>,
     /// 当前模型的 provider 名（运行期事实；未取到时 None）。
     #[serde(default)]
     pub provider_name: Option<String>,
-    /// 当前模型的展示名（未声明 / 旧网关为 None，前端回落 `model`）。
+    /// 当前模型的展示名（未声明为 None，前端回落 `model`）。
     #[serde(default)]
     pub model_display_name: Option<String>,
     pub api_url: String,
@@ -494,7 +490,7 @@ pub struct SessionInfoResponse {
     pub session_name: Option<String>,
     #[serde(default)]
     pub workdir: Option<String>,
-    /// 创建该会话的父会话 id（血缘）；根会话 / 旧网关为 None。
+    /// 创建该会话的父会话 id（血缘）；根会话为 None。
     #[serde(default)]
     pub parent_session_id: Option<String>,
     #[serde(default)]
@@ -504,14 +500,14 @@ pub struct SessionInfoResponse {
     pub skills_info: String,
     #[serde(default)]
     pub system_prompt: String,
-    /// 会话标签（插入序；无标签为空数组。旧网关缺省为空）。
+    /// 会话标签（插入序；无标签为空数组）。
     #[serde(default)]
     pub tags: Vec<String>,
     /// 每个标签的记录（键集 ⊆ tags）；当前含 `added_at` 打标时间。
     #[serde(default)]
     pub tag_meta: HashMap<String, TagMeta>,
-    /// 会话用量与运行时长累计；旧网关不带这个字段 → None（读取方按零处理，
-    /// 与「旧会话没有用量」同一语义）。
+    /// 会话用量与运行时长累计；不带 → None（读取方按零处理，与「没有用量」
+    /// 同一语义）。
     #[serde(default)]
     pub usage: Option<SessionUsage>,
 }
@@ -713,7 +709,7 @@ pub struct UsageRange {
     pub until: String,
     /// 审计流水（`audit_*` 三张表）最早的一天；没有任何审计行 → `None`。
     ///
-    /// `None` 与「键缺席」同义：老网关不返回这个字段。早于它的日子没有读数，
+    /// `None` 与「键缺席」同义：没有任何审计行。早于它的日子没有读数，
     /// 正是「token / 调用 / 消息统计从这里起」那句提示的依据。
     #[serde(default)]
     pub data_since: Option<String>,
@@ -921,7 +917,7 @@ pub struct CommandsResponse {
 
 /// 模型的声明能力（镜像 Python `ModelCapabilities`）。
 ///
-/// 旧网关没有该字段；缺省即 text-only（安全默认——后端同样按"未声明 = 无视觉"处理）。
+/// 缺省即 text-only（安全默认——后端同样按"未声明 = 无视觉"处理）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCapabilities {
     #[serde(default)]
@@ -948,7 +944,7 @@ pub struct ModelDetail {
     #[serde(default)]
     pub description: Option<String>,
     /// 生效的上下文窗口 / 压缩保留区（token）——模型声明是唯一配置来源。
-    /// 旧网关不发这两个字段 → `None`（客户端不替网关猜默认值）。
+    /// 未声明 → `None`（客户端不替网关猜默认值）。
     #[serde(default)]
     pub context_window_tokens: Option<u64>,
     #[serde(default)]
@@ -1274,7 +1270,7 @@ wire_enum! {
 }
 
 impl Default for ApplyScope {
-    /// 镜像 §9 的 `apply: ApplyScope = ApplyScope.HOT`（旧网关不发该键时的默认）。
+    /// 镜像 §9 的 `apply: ApplyScope = ApplyScope.HOT`（缺键时的默认）。
     fn default() -> Self {
         Self::Hot
     }
@@ -1396,7 +1392,7 @@ pub struct SettingNode {
     /// 元素模板（`kind == list` 且元素是**单一**类型）。
     #[serde(default)]
     pub element: Option<Box<SettingNode>>,
-    /// 元素形态（`kind == list` 且元素是 **union**，如 `models: list[str | ModelSpec]`）：
+    /// 元素形态（`kind == list` 且元素是 **union**，如 `list[A | B]`）：
     /// 面板的"新增一项"据此给用户两个选择。与 `element` 互斥。
     #[serde(default)]
     pub variants: Option<Vec<SettingNode>>,
@@ -1472,8 +1468,8 @@ impl SettingNode {
     /// `variants`（union 元素）列表按**文档实际值**选形态：取声明序里第一个 JSON 形状与
     /// `kind` 相符的 variant。
     ///
-    /// `models: list[str | ModelSpec]` 因此既能渲染裸字符串、也能渲染对象。非 variants 列表 /
-    /// 没有形状相符的 variant（含未知 kind）→ `None`。
+    /// union 元素列表按文档实际值选形态。非 variants 列表 / 没有形状相符的
+    /// variant（含未知 kind）→ `None`。
     pub fn select_variant<'a>(&'a self, value: &serde_json::Value) -> Option<&'a SettingNode> {
         self.variants
             .as_deref()?
@@ -1633,10 +1629,7 @@ pub struct SettingsSchemaResponse {
     pub config_path: String,
     /// 业务分组（顺序即界面顺序；TUI 设置面板左栏锚点的唯一来源）。
     ///
-    /// `#[serde(default)]`：老网关不发这个键 ⇒ 空表。空表**怎么兜底**是前端的策略，
-    /// 不是 wire 的一部分（住在 `crates/wing` 的 `shared::panels::settings::groups`）——
-    /// 这一层只镜像后端发的东西。
-    #[serde(default)]
+    /// 必填：后端恒声明（空表表示「没有分组」）。缺键是协议错误，不当作「没有分组」。
     pub groups: Vec<SettingGroup>,
 }
 
@@ -1739,9 +1732,8 @@ pub struct SettingsSetResponse {
     #[serde(default)]
     pub backup_path: Option<String>,
     /// 保存过程中**必须告知用户**的非致命说明（当前文件无法解析时，
-    /// 密文无从回填 —— 回执里要说明"旧密钥没有保留，请重新填写"）。
-    /// 老网关不带这个字段，所以默认空。
-    #[serde(default)]
+    /// 密文无从回填 —— 回执里要说明"旧密钥没有保留，请重新填写"）。必填：空表 =
+    /// 没有说明（一切正常）。
     pub warnings: Vec<String>,
 }
 
@@ -1805,7 +1797,7 @@ pub struct WakeCreateResponse {
     pub wake: WakeInfo,
     /// `true` = 本次新建了一行；`false` = 命中同源 active 订阅，本次只是刷新。
     ///
-    /// 缺省 `true`（老网关只会插新行）：补偿取消只允许撤掉 `created=true` 的那条，
+    /// 缺省 `true`（插入即新建行）：补偿取消只允许撤掉 `created=true` 的那条，
     /// 撤一条刷新过的订阅会销毁用户显式建立的状态。
     #[serde(default = "default_true")]
     pub created: bool,
@@ -1861,10 +1853,22 @@ mod tests {
         assert_eq!(json["instruction"], "keep architecture decisions");
     }
 
+    /// `backend` 是必填：创建响应恒说明会话落在哪（`file` / `memory`）。
+    #[test]
+    fn create_session_response_requires_backend() {
+        let frame = r#"{"session_id":"s1","template_name":"default","workspace":null,
+                       "backend":"file"}"#;
+        let resp: CreateSessionResponse = serde_json::from_str(frame).unwrap();
+        assert_eq!(resp.backend, "file");
+
+        let missing = r#"{"session_id":"s1","template_name":"default"}"#;
+        assert!(serde_json::from_str::<CreateSessionResponse>(missing).is_err());
+    }
+
     #[test]
     fn agent_info_model_id_optional() {
-        // Legacy response without model_id / provider_name / model_display_name → None.
-        let legacy = r#"{
+        // A response without model_id / provider_name / model_display_name → None.
+        let minimal = r#"{
             "model_name": "gpt-4",
             "system_prompt": null,
             "tools": [],
@@ -1872,7 +1876,7 @@ mod tests {
             "rules": [],
             "workspace": null
         }"#;
-        let info: AgentInfo = serde_json::from_str(legacy).unwrap();
+        let info: AgentInfo = serde_json::from_str(minimal).unwrap();
         assert_eq!(info.model_id, None);
         assert_eq!(info.provider_name, None);
         assert_eq!(info.model_display_name, None);
@@ -1931,8 +1935,8 @@ mod tests {
         assert_eq!(usage.llm_time_ms, 940);
         assert_eq!(usage.tool_time_ms, 82);
 
-        // 旧网关（没有这个字段）→ None，不报错；缺字段的账本按零补齐。
-        let legacy = r#"{
+        // 没有这个字段 → None，不报错；缺字段的账本按零补齐。
+        let minimal = r#"{
             "model": "gpt-4o",
             "api_url": "http://x",
             "tools": [],
@@ -1942,7 +1946,7 @@ mod tests {
             "yolo": false,
             "context_stats": {"message_count": 0, "total_tokens": 0}
         }"#;
-        let info: SessionInfoResponse = serde_json::from_str(legacy).unwrap();
+        let info: SessionInfoResponse = serde_json::from_str(minimal).unwrap();
         assert!(info.usage.is_none());
 
         let partial: SessionUsage = serde_json::from_str(r#"{"prompt_tokens": 7}"#).unwrap();
@@ -1972,8 +1976,8 @@ mod tests {
         assert_eq!(info.provider_name.as_deref(), Some("qoder"));
         assert_eq!(info.model_display_name.as_deref(), Some("DeepSeek-Flash"));
 
-        // Old gateway (no new fields) → None, no error.
-        let legacy = r#"{
+        // Optional model fields absent → None, no error.
+        let minimal = r#"{
             "model": "gpt-4o",
             "api_url": "http://x",
             "tools": [],
@@ -1983,7 +1987,7 @@ mod tests {
             "yolo": false,
             "context_stats": {"message_count": 0, "total_tokens": 0}
         }"#;
-        let info: SessionInfoResponse = serde_json::from_str(legacy).unwrap();
+        let info: SessionInfoResponse = serde_json::from_str(minimal).unwrap();
         assert_eq!(info.model_id, None);
         assert_eq!(info.provider_name, None);
         assert_eq!(info.model_display_name, None);
@@ -2010,15 +2014,15 @@ mod tests {
         assert_eq!(entry.provider_name.as_deref(), Some("qoder"));
         assert_eq!(entry.model_display_name.as_deref(), Some("DeepSeek-Flash"));
 
-        // Old gateway (before the model fields existed) → None, no error.
-        let legacy = r#"{
+        // Optional model fields absent → None, no error.
+        let minimal = r#"{
             "id": "20260101-000000-abcdef01",
-            "name": "legacy-gateway",
+            "name": "minimal-gateway",
             "status": "working",
             "tags": ["pin"],
             "tag_meta": {}
         }"#;
-        let entry: SessionInfo = serde_json::from_str(legacy).unwrap();
+        let entry: SessionInfo = serde_json::from_str(minimal).unwrap();
         assert_eq!(entry.model_id, None);
         assert_eq!(entry.model_name, None);
         assert_eq!(entry.provider_name, None);
@@ -2037,14 +2041,14 @@ mod tests {
 
     #[test]
     fn health_commit_optional() {
-        // Legacy gateway (before commit injection) returns no commit field → None.
-        let legacy = r#"{
+        // Dev builds inject no commit hash, so the field is absent → None.
+        let minimal = r#"{
             "service": "wing-gateway",
             "status": "ok",
             "version": "dev",
             "uptime": 42
         }"#;
-        let health: HealthResponse = serde_json::from_str(legacy).unwrap();
+        let health: HealthResponse = serde_json::from_str(minimal).unwrap();
         assert_eq!(health.commit, None);
 
         // Current gateway reports the build commit.
@@ -2059,7 +2063,7 @@ mod tests {
         assert_eq!(health.commit.as_deref(), Some("3e6e472"));
     }
 
-    /// 请求体只发 `model_id`：`model` / `provider` 必须不存在（legacy 字段已删）。
+    /// 请求体只发 `model_id`：`model` / `provider` 必须不存在（两者已删）。
     #[test]
     fn update_and_override_requests_carry_only_model_id() {
         let update = UpdateSessionRequest {
@@ -2127,7 +2131,7 @@ mod tests {
         let group = &resp.providers[0];
         assert_eq!(group.models.len(), 3);
 
-        // null display_name / capabilities → 回落调用名 / vision=false；旧网关不发窗口 → None。
+        // null display_name / capabilities → 回落调用名 / vision=false；窗口未声明 → None。
         let first = &group.models[0];
         assert_eq!(first.id, "dfmodel");
         assert_eq!(first.name, "dfmodel");
@@ -2242,7 +2246,7 @@ mod settings_tests {
         "value_hint": "color"
     }"#;
 
-    /// 完整目录树样本：递归（providers → models → variants → capabilities）、三种列表
+    /// 完整目录树样本：递归（providers → models → capabilities）、三种列表
     /// （标量列表 / 对象列表 / union 列表）、四个生效域、密文、map、分组、readonly。
     const SCHEMA_FIXTURE: &str = r#"{
         "version": "0.4.1",
@@ -2291,30 +2295,27 @@ mod settings_tests {
                                 "key": "models", "path": "providers[].models", "title": "模型声明",
                                 "doc": "模型声明（目录的唯一来源）。", "kind": "list",
                                 "min_items": 1, "order": 5,
-                                "variants": [
-                                    {"key": "[]", "path": "providers[].models[]",
-                                     "title": "模型 id", "doc": "简单形态：裸字符串。", "kind": "str"},
-                                    {"key": "[]", "path": "providers[].models[]",
-                                     "title": "模型声明", "doc": "完整形态：对象。", "kind": "object",
-                                     "children": [
-                                         {"key": "id", "path": "providers[].models[].id",
-                                          "title": "引用词", "doc": "全局唯一引用词。",
-                                          "kind": "str", "required": true},
-                                         {"key": "display_name",
-                                          "path": "providers[].models[].display_name",
-                                          "title": "展示名", "doc": "人类可读展示名。",
-                                          "kind": "str", "nullable": true},
-                                         {"key": "capabilities",
-                                          "path": "providers[].models[].capabilities",
-                                          "title": "能力", "doc": "声明能力。", "kind": "object",
-                                          "children": [
-                                              {"key": "vision",
-                                               "path": "providers[].models[].capabilities.vision",
-                                               "title": "视觉", "doc": "是否支持图片输入。",
-                                               "kind": "bool", "has_default": true,
-                                               "default": false}]}
-                                     ]}
-                                ]
+                                "element": {
+                                    "key": "[]", "path": "providers[].models[]",
+                                    "title": "模型声明", "doc": "模型声明对象。", "kind": "object",
+                                    "children": [
+                                        {"key": "id", "path": "providers[].models[].id",
+                                         "title": "引用词", "doc": "全局唯一引用词。",
+                                         "kind": "str", "required": true},
+                                        {"key": "display_name",
+                                         "path": "providers[].models[].display_name",
+                                         "title": "展示名", "doc": "人类可读展示名。",
+                                         "kind": "str", "nullable": true},
+                                        {"key": "capabilities",
+                                         "path": "providers[].models[].capabilities",
+                                         "title": "能力", "doc": "声明能力。", "kind": "object",
+                                         "children": [
+                                             {"key": "vision",
+                                              "path": "providers[].models[].capabilities.vision",
+                                              "title": "视觉", "doc": "是否支持图片输入。",
+                                              "kind": "bool", "has_default": true,
+                                              "default": false}]}
+                                    ]}
                             }
                         ]
                     }
@@ -2438,7 +2439,7 @@ mod settings_tests {
 
     #[test]
     fn absent_optional_keys_fall_back_to_the_declared_defaults() {
-        // 只有必填键（key / path / title / doc / kind）——旧网关或最小实现的形状。
+        // 只有必填键（key / path / title / doc / kind）——最小实现的形状。
         let json = r#"{"key": "yolo", "path": "yolo", "title": "Yolo",
                        "doc": "免确认执行。", "kind": "bool"}"#;
         let node: SettingNode = serde_json::from_str(json).unwrap();
@@ -2501,16 +2502,12 @@ mod settings_tests {
         // 深层标量：path 里 [] 与 [i] 混用；kind / 默认值 / 约束如实解码
         let models = root.node_at("providers[0].models").unwrap();
         assert_eq!(models.path, "providers[].models");
-        assert!(models.element.is_none(), "union 元素的列表走 variants");
-        let variants = models.variants.as_deref().unwrap();
-        assert_eq!(variants.len(), 2);
-        assert_eq!(variants[0].kind, SettingKind::Str);
-        assert_eq!(variants[1].kind, SettingKind::Object);
-        assert_eq!(variants[0].path, "providers[].models[]");
-        assert_eq!(variants[1].path, "providers[].models[]");
+        let model_element = models.element.as_deref().unwrap();
+        assert_eq!(model_element.kind, SettingKind::Object);
+        assert_eq!(model_element.path, "providers[].models[]");
+        assert!(models.variants.is_none());
 
-        let object_variant = models.select_variant(&json!({"id": "ds-flash"})).unwrap();
-        let vision = object_variant.node_at("capabilities.vision").unwrap();
+        let vision = model_element.node_at("capabilities.vision").unwrap();
         assert_eq!(vision.path, "providers[].models[].capabilities.vision");
         assert_eq!(vision.kind, SettingKind::Bool);
         assert_eq!(vision.default, Some(json!(false)));
@@ -2558,16 +2555,24 @@ mod settings_tests {
     }
 
     #[test]
-    fn a_schema_without_groups_decodes_to_an_empty_table() {
-        // 老网关不发 groups[]：`#[serde(default)]` 让它成为空表（面板据此走 section 推导）。
+    fn a_schema_without_groups_fails_to_decode() {
+        // `groups` 是必填：后端恒声明，缺键就是协议错误。
         let json = r#"{
             "version": "0.4.0",
             "config_path": "/home/u/.wing/core/config.yaml",
             "root": {"key": "config", "path": "config", "title": "配置", "doc": "",
                      "kind": "object"}
         }"#;
-        let resp: SettingsSchemaResponse = serde_json::from_str(json).unwrap();
-        assert!(resp.groups.is_empty());
+        assert!(serde_json::from_str::<SettingsSchemaResponse>(json).is_err());
+
+        // 显式空表是合法的：没有分组（面板只画兜底锚点）。
+        let empty = json.replace(r#""config_path""#, r#""groups": [], "config_path""#);
+        assert!(
+            serde_json::from_str::<SettingsSchemaResponse>(&empty)
+                .expect("explicit empty table decodes")
+                .groups
+                .is_empty()
+        );
     }
 
     // ── 前向兼容 ──────────────────────────────────────────────
@@ -2633,7 +2638,7 @@ mod settings_tests {
 
     #[test]
     fn responses_tolerate_extra_fields_and_unknown_problem_kinds() {
-        // 新网关在响应里加了字段 / 新问题种类：旧面板必须照常读到已知字段。
+        // 响应里出现了这个构建不认识的字段 / 问题种类：已知字段照常读到。
         let resp: SettingsGetResponse = serde_json::from_str(
             r#"{
                 "values": {"gateway": {"port": 1}},
@@ -2658,9 +2663,10 @@ mod settings_tests {
         assert!(status.valid);
         assert_eq!(status.fingerprint.as_deref(), Some("sha256:1"));
 
-        let set: SettingsSetResponse =
-            serde_json::from_str(r#"{"ok": true, "fingerprint": "sha256:2", "future": "ok"}"#)
-                .unwrap();
+        let set: SettingsSetResponse = serde_json::from_str(
+            r#"{"ok": true, "fingerprint": "sha256:2", "warnings": [], "future": "ok"}"#,
+        )
+        .unwrap();
         assert!(set.ok);
         assert_eq!(set.fingerprint, "sha256:2");
     }
@@ -2748,35 +2754,24 @@ mod settings_tests {
         assert!(root.node_at("gateway[0]").is_none());
         assert!(root.node_at("providers[0].nope").is_none());
 
-        // variants 列表的元素形态无法由 catalog 单独判定 → None（用 select_variant）
-        assert!(root.node_at("providers[0].models[0]").is_none());
-        assert!(root.node_at("providers[0].models[0].id").is_none());
-        assert!(root.node_at("providers[].models[]").is_none());
+        // 单一元素形态的列表：下标直接落到元素模板
+        assert_eq!(
+            root.node_at("providers[0].models[0]").unwrap().path,
+            "providers[].models[]"
+        );
+        assert_eq!(
+            root.node_at("providers[0].models[0].id").unwrap().path,
+            "providers[].models[].id"
+        );
+        assert_eq!(
+            root.node_at("providers[].models[]").unwrap().path,
+            "providers[].models[]"
+        );
 
         // 下标不查界：catalog 是模板，不知道文档有多长
         assert_eq!(
             root.node_at("providers[9].api_key").unwrap().path,
             "providers[].api_key"
-        );
-    }
-
-    #[test]
-    fn select_variant_picks_the_shape_in_declaration_order() {
-        let root = schema().root;
-        let models = root.node_at("providers[0].models").unwrap();
-
-        let bare = models.select_variant(&json!("ds-flash")).unwrap();
-        assert_eq!(bare.kind, SettingKind::Str);
-        let object = models.select_variant(&json!({"id": "ds-flash"})).unwrap();
-        assert_eq!(object.kind, SettingKind::Object);
-        // 两种形态都不像的值 / 单一元素形态的列表 → 选不出来
-        assert!(models.select_variant(&json!([1, 2])).is_none());
-        assert!(
-            root.node_at("gateway.auth.keys")
-                .unwrap()
-                .select_variant(&json!({}))
-                .is_none(),
-            "element 列表没有 variants"
         );
     }
 
@@ -2848,17 +2843,16 @@ mod settings_tests {
         assert_eq!(node.leaves().count(), 6);
 
         // 目录 fixture 的叶子数：providers 下的标量（name/protocol/api_key/
-        // timeout_first_chunk/extra_body）+ models 两个 variant 的叶子 + gateway 下的
-        // （host/port/enabled/keys 两项）+ log 下的两项。
-        assert_eq!(schema().root.leaves().count(), 16);
+        // timeout_first_chunk/extra_body）+ models 对象的叶子（id/display_name/
+        // capabilities.vision）+ gateway 下的（host/port/enabled/keys 两项）+ log 下的两项。
+        assert_eq!(schema().root.leaves().count(), 15);
     }
 
     // ── 响应 / 请求形状 ───────────────────────────────────────
 
-    /// `warnings` 是**后加字段**，两种响应都要能解码 —— 带它的（新网关
-    /// 修好了坏文件）与不带它的（老网关 / 一切正常）在 Rust 侧都是合法形状。
+    /// `warnings` 是必填：空表 = 没有说明（一切正常），有值 = 这次保存的坏文件说明。
     #[test]
-    fn settings_set_response_decodes_with_and_without_warnings() {
+    fn settings_set_response_requires_warnings() {
         let with_warnings = r#"{
             "ok": true,
             "fingerprint": "sha256:new",
@@ -2880,17 +2874,22 @@ mod settings_tests {
             "坏文件照常备份"
         );
 
-        let without = r#"{
+        let none = r#"{
             "ok": false,
             "fingerprint": "sha256:cur",
+            "warnings": [],
             "problems": [{"path": "gateway.port", "kind": "invalid_value",
                           "message": "端口被占用", "hint": null}]
         }"#;
-        let resp: SettingsSetResponse = serde_json::from_str(without).unwrap();
+        let resp: SettingsSetResponse = serde_json::from_str(none).unwrap();
         assert!(!resp.ok);
-        assert!(resp.warnings.is_empty(), "缺字段 = 没有 warning");
+        assert!(resp.warnings.is_empty(), "空表 = 没有说明");
         assert!(resp.changed.is_empty());
         assert!(resp.reload.is_none());
+
+        // 缺键是协议错误：它不等于「没有说明」，空表才是。
+        let missing = none.replace(r#""warnings": [],"#, "");
+        assert!(serde_json::from_str::<SettingsSetResponse>(&missing).is_err());
     }
 
     #[test]
@@ -2961,6 +2960,7 @@ mod settings_tests {
             r#"{
                 "ok": false,
                 "fingerprint": "sha256:2222",
+                "warnings": [],
                 "problems": [{"path": null, "kind": "parse_error", "message": "YAML 语法错"}]
             }"#,
         )
@@ -2976,6 +2976,7 @@ mod settings_tests {
             r#"{
                 "ok": true,
                 "fingerprint": "sha256:3333",
+                "warnings": [],
                 "changed": ["gateway.port", "providers[0].api_key"],
                 "restart_required": ["gateway.port"],
                 "reload": {"ok": true, "results": [
@@ -3054,7 +3055,7 @@ mod settings_tests {
         assert_eq!(serde_json::to_value(&row).unwrap(), wire, "扁平来、扁平去");
     }
 
-    /// 缺席的度量键 = 0（老网关 / 部分维度）；`data_since` 缺席 = None。
+    /// 缺席的度量键 = 0（部分维度）；`data_since` 缺席 = None。
     #[test]
     fn usage_measures_default_to_zero_and_data_since_is_optional() {
         let resp: UsageResponse =

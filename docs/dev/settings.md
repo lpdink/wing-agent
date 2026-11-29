@@ -96,9 +96,9 @@ API 保存与生效，配置不可用时网关怎么活着（setup mode），以
 
 **两侧对"漏了怎么办"是刻意的两种口径**：后端**硬失败**（未分组的顶层键 → `build_catalog()` 抛 →
 `GET /api/settings/schema` 500，因为那是开发者写错了声明，CI 必须挡住）；前端**软兜底**
-（没被任何组认领的键进一个 `{root}:ungrouped` 锚点，因为前端要面对的是"任意版本的网关"——
-老网关、半升级的网关、被 hack 过的网关都不能让设置面板打不开）。硬失败管住自己的仓库，
-软兜底管住别人的进程，两者不矛盾。
+（catalog 里没被任何组认领的顶层键进一个 `{root}:ungrouped` 锚点，保证后端 / Interface 声明漏项时
+设置项不会在界面里消失；正常门禁路径下不可达）。手写文档里后端未声明的键不在这里出现——它们是
+`unknown_key` 问题，进问题清单。硬失败管住自己的仓库，软兜底只兜声明层漏项。
 
 ## 2. 门禁：不是纪律，是机制
 
@@ -301,7 +301,7 @@ git-tracked 的 `config.yaml` + `.bak`。
 
 | 路径 | apply | 依据（读取点） |
 |---|---|---|
-| `providers[].name` | `next_session` | 池按 name 懒建实例；改名 = 旧 name 从配置消失、新 name 出现。retire 语义保留已移除 name 的旧实例（钉在它上面的会话不被拆解），旧会话可用到重启，新会话用新 name |
+| `providers[].name` | `next_session` | 池按 name 懒建实例；改名 = 旧 name 从配置消失、新 name 出现。retire 语义保留已移除 name 的旧实例（钉在它上面的会话不被拆解），已加载会话可用到重启，新会话用新 name |
 | `providers[].protocol` / `base_url` / `api_key` / `timeout_first_chunk` / `timeout_total` / `max_connections` / `max_retries` / `max_retry_delay` / `explicit_cache_mode` / `reasoning_effort` / `max_tokens` / `extra_body` / `anthropic_version` / `models[]`（窗口字段除外，见下一行）/ `image_delivery` / `image_max_bytes` | `hot` | 热重载第 4 项 `reset_providers()` 重建共享池（先建后换，旧实例在途计数归零后退场） |
 | `providers[].models[].context_window_tokens` / `keep_recent_tokens` | `next_session` | 模型级是压缩双阈值的唯一来源：会话 / 模板构造时读（`AgentTemplate.from_config` → `Compactor`），换模型时按目标模型重绑定（`WingAgent.set_model`）。已在内存的会话在换模型 / 换模板前保持自己的阈值快照——不做运行期热改窗口 |
 | `agents[].*`（`name` / `model` / `default` / `system_prompt` / `tools` / `skills` / `rules` / `max_turns` / `yolo`） | `next_session` | `SessionManager.reload_templates()` 重建模板；已在内存的会话保持自己的 agent。`skills` / `rules` 另外在 `ContextManager` 构造时快照 patterns，热重载时按**会话自己的** patterns 重新 glob |
@@ -426,8 +426,8 @@ v2 把"全屏"改成"浮层"：四周露出聊天背景，用户始终知道自�
 从两份声明拼出（后端 `schema.groups[]` + Rust 侧 `config/catalog.rs::interface_groups()`），
 **前端零硬编码**：组名 / 顺序 / 成员全在声明层（§1.1），加组并组改名不用碰 Rust。
 Interface 是**最后一个锚点**（不再有 v1 的"切根"概念，两个根只是锚点表里的两段）；
-老网关不发 `groups[]` 时按 root 子节点的 `section` 推导兜底（`SettingGroup::derive_from_sections`），
-没被任何组认领的顶层键进一个兜底锚点——**任何情况下都不会有设置项在界面里消失**。
+catalog 里没被任何组认领的顶层键进一个兜底锚点（`{root}:ungrouped`）——后端 / Interface
+声明漏项时设置项不会在界面里消失（正常门禁路径下不可达）。
 
 进入一个分组会展开它的顶层成员（右栏一进来就有内容），换组时右栏光标回到首行；
 `providers[0]` 这类列表层级只出现在右栏。左栏的锚点带三种徽标：脏（`●`）/ 问题数 / 搜索命中数。
@@ -451,7 +451,7 @@ Interface 的 `next_tui_start` 生效域标记下次启动 TUI 才读取的设�
 | `→` | 进右栏 | 展开；enum 行循环切值（往后） | 右移字符 | 跳到该行（左栏焦点时 = 进那一组的树） | — |
 | `Enter` | 进右栏 | 按行类型分派（展开 / 切换 / 选择项 / 编辑 / 新增 / 选中 / 只读） | 提交（**不改 = 无操作**） | 跳到该行 | 选中并折叠 |
 | `Space` | — | bool 切换 | 插入空格 | — | 选中 |
-| `a` | — | 给最近的列表祖先新增一项（union 列表先选形态） | 输入字符 | — | — |
+| `a` | — | 给最近的列表祖先新增一项（`variants` 是预留能力；当前配置没有 union 列表） | 输入字符 | — | — |
 | `d` | — | 列表项删除 / 标量字段清空（二次确认） | — | — | — |
 | `J` `K` | — | 列表项下移 / 上移（顺序有意义：模型目录 / glob 序） | — | — | — |
 | `r` | — | 叶子复位（从稀疏文档移除 = 跟随默认）；列表项 / 结构行无操作 | — | — | — |
@@ -507,9 +507,9 @@ Interface 的 `next_tui_start` 生效域标记下次启动 TUI 才读取的设�
 
 | 预检结论 | 行为 |
 |---|---|
-| `Ready`（`valid=true`，或 404 / 200 但 body 不是 status 形状的老网关兼容路径） | 走今天的启动链，一行不改 |
+| `Ready`（`valid=true`） | 走今天的启动链，一行不改 |
 | `Unusable`（`valid=false`，或 503 `setup_mode`） | 进**无 session 的 setup 循环** |
-| `Failed`（网络 / 401 / 403 / 5xx） | 报可操作错误（"Make sure the gateway is running: wing start" / 后端 detail 原文） |
+| `Failed`（网络 / 401 / 403 / 5xx / 端点不存在 / 200 但 body 不是 status 形状） | 报可操作错误（"Make sure the gateway is running: wing start" / 后端 detail 原文） |
 
 setup 循环（`crates/wing/src/cmd/setup.rs`）的定位：**不是把 `App` 改成可无 session，而是在 `App` 之前
 放一个更小的东西**——没有 session、没有 WS、没有意图队列、没有重连、没有图片 / 选区 / 滚动条；
@@ -538,13 +538,13 @@ gateway 不可达时**不自动拉起网关**（它常常正是在网关起不�
 | `get <path> [--json]` | 单项：值 + 默认 + doc + 生效域 + 约束（`node` 递归原样复用协议类型） |
 | `set <path> <value> [--json-value <raw>] [--force]` | 按 catalog `kind` 强制转换；`--force` = 跳过指纹检查 |
 | `unset <path> [--force]` | 回到默认（从稀疏文档移除；本就不在 → 无操作短路，不发请求） |
-| `add <path> [<value>] [--variant simple\|object] [--force]` | 列表追加（打印新增项路径） |
+| `add <path> [<value>] [--variant <shape>] [--force]` | 列表追加（打印新增项路径；`--variant` 只服务预留的 union 列表，当前没有字段使用） |
 | `remove <path> [--force]` | 按下标删除列表项 |
 | `move <path> <delta> [--force]` | 列表项移动（越界钳制；没动 → 无操作短路） |
 | `path` | 打印 `config.yaml` 绝对路径（**唯一不联网**的子命令） |
 
 退出码：**0** 成功（含无操作短路）· **1** 有问题 / 一般失败（`doctor` 的 problems；写命令 `ok=false`，
-未写盘；5xx / 404 旧网关）· **2** 网关不可达 · **3** 乐观并发冲突（409，重跑即可）·
+未写盘；5xx / 404 端点不存在）· **2** 网关不可达 · **3** 乐观并发冲突（409，重跑即可）·
 **4** 用法错误（路径文法 / 目录寻址 / 值转换 / 参数互斥）。clap 自身的解析错误沿用 2（发生在
 dispatch 之前）。传输 / 协议级错误一律 stderr，`--json` 只影响"命令拿到了结构化结果"的输出路径。
 
@@ -580,7 +580,7 @@ dispatch 之前）。传输 / 协议级错误一律 stderr，`--json` 只影响"
 | TUI 的 `api_key` 在文件里是 `# api_key: null` | 它可空但没有默认值：写一行裸注释保住可发现性（取消注释 = 显式 null = 与缺席等价）。给它编一个 `""` 默认值会把面板的「未设置」变成「空 + default」，得不偿失——默认值归声明，展示形态归 emitter |
 | 两个 `config.yaml` 的注释语言 | 文件里只剩分隔行与注释掉的默认值（无散文）；字段文案只活在两个 catalog 的 `doc` / `notes` 里（Gateway 侧全中文，TUI 侧字段 `doc` 沿用既有的英文） |
 | `--dump-config` **默认掩码**，掩码后的输出不是 round-trip artifact | `wing tui --dump-config` 打印的是**当前文件**的规范形（本 PR 之前它打印的是默认模板，从不带用户密钥），因此密文叶子默认写成 `api_key: null` + 一行指向真值的注释；round-trip 要显式 `--show-secrets`。**掩码输出重定向回文件会让密钥变成"缺席"**，这是默认掩码的必然代价。保存路径用的是 `DumpMode::Raw`（写真值），**别把两者"顺手统一"** |
-| 颜色槽"注释掉的默认值"是 `preset: wing` 下的值 | 改 `preset` 后它们仅供参考（不随预设重算） |
+| 颜色槽"注释掉的默认值"是 `preset: dark` 下的值 | 改 `preset` 后它们仅供参考（不随预设重算） |
 | setup mode 下非 loopback 无法修复 | 刻意的安全姿态（§8）：免 key 还要求**网关自身绑定 loopback**，所以把网关绑到 `0.0.0.0` 时连本机来源也不放行（防本机转发洗白）。修法：把 `gateway.host` 改回 `127.0.0.1` 重启，或手工编辑 `config.yaml` |
 | 重命名列表项时密钥靠「长度相等的下标回落」保留 | 身份（`name`）变了但列表长度没变、且该下标**没被身份配对认领** ⇒ 按位置配对（§6 第 2 条）+ **回执有一条「按位置保留」的说明**。长度变了 / 槽位已被认领则宁可丢弃 + 警告重填。删除 / 前插 / 互换都按身份精确配对，不受影响 |
 | 密钥跟**名字**而非**行**（身份 = 名字的固有语义） | ① 删 p2 再把 p1 改名成 p2 ⇒ 改名后的项配到 `p2`、拿到**已删项 p2 的**密钥（`changed` 会报 api_key 值翻转，不静默，但用户下次调用可能 401）；② 整表替换（全删全加、长度相等）⇒ 新项按位置继承旧项密钥——**现在都会出声**（按位置保留的警告，§6 第 2 条） |

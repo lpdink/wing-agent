@@ -56,12 +56,7 @@ from wing.store import (
     validate_file_name,
 )
 
-from .fork import (
-    _copy_session_media,
-    _fork_slice,
-    _materialize_loaded_media,
-    _remap_record_uuids,
-)
+from .fork import _copy_session_media, _fork_slice, _remap_record_uuids
 from .model_binding import resolve_model_binding
 from .override import AgentOverride, validate_override_utf8
 from .session import Session, tool_refs, validate_media_refs, validate_tool_refs
@@ -585,9 +580,6 @@ class SessionManager:
         messages: TrackedList[ChainNode] = TrackedList.load(
             store.open_log(resolved), Message
         )
-        # 会话自包含：把活跃链引用的媒体对象幂等物化进会话目录（老池兼容面；
-        # 见 _materialize_loaded_media）。失败 WARN 不阻断加载。
-        _materialize_loaded_media(store, resolved, messages)
         # workspace 从 metadata 恢复，使 CM 构造时即以正确工作目录加载相对路径的
         # rules/skills。漏传会让 CM 以 workspace=None 构建、patterns 退化到进程
         # cwd 展开，把错误文件加载进系统提示词（Session.__init__ 的事后回填救不
@@ -810,7 +802,7 @@ class SessionManager:
         标签是**持久 metadata**（不是运行时状态），因此有两条互斥路径：已在内存 → 经
         ``Session.apply_tag_ops`` 改内存元数据（内存对象是磁盘事实的同一来源，绕开它会被后续
         save 回写覆盖；**草稿见下方"例外"**）；未加载 / 已逐出 → 直接 store 读改写，**不水合**
-        ——给旧会话打 favorite 不会把它"弄醒"变成 idle（会话保持 inactive，内存零代价）。
+        ——给 inactive 会话打 favorite 不会把它"弄醒"变成 idle（会话保持 inactive，内存零代价）。
 
         **例外（草稿）**：第一条消息之前的会话还没物化，打标只改内存、随首条消息落盘；
         若该会话始终没有消息，标签随草稿丢弃（它没有可观察的落点）——响应里的 tags 是
@@ -879,7 +871,7 @@ class SessionManager:
 
         与 ``upload_media`` 同款解析：被逐出的会话不该因一次读图被换入内存。字节
         缺失（合法 id 但对象不在）返回 None——两个 404（会话 / 对象）由路由分开报。
-        老池回退与物化是 ``store.read_media`` 的既有语义，原样透传。
+        字节只来自该会话的媒体目录（``store.read_media`` 的唯一来源）。
 
         Raises:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
@@ -1366,7 +1358,7 @@ class SessionManager:
 
         **在内存里的一律不动**：sweep 只管"不在工作集里"的会话（内存 tier 的
         回收是逐出 job 的职责）。这条规则的两面都必要：用户刚 resume 打开的
-        旧会话不能被后台从脚下收走（resume 刻意不写 metadata——"空转 resume
+        会话不能被后台从脚下收走（resume 刻意不写 metadata——"空转 resume
         零写盘"是既有不变量——所以不能靠刷新年龄保护它）；而还在被前端订阅 /
         正忙的会话本来也不该被动。会话被逐出后重新成为磁盘会话，下一轮 sweep
         按它的磁盘年龄照常处理。
@@ -1413,7 +1405,7 @@ class SessionManager:
         解析盘上记录（`resolve_model_binding`）。两条路都不发网络请求、不建会话。
 
         `last_turn_end` / `last_turn_subtype` 取自 `summary.metadata`（冷读磁盘，与是否存在内存无关）
-        ——「已完成」收件箱要的就是「未加载 / 已被逐出的会话也带着最近一次收口事实」；旧会话 /
+        ——「已完成」收件箱要的就是「未加载 / 已被逐出的会话也带着最近一次收口事实」；未加载 /
         没收口过的会话为 None。
 
         ``statuses`` / ``tags`` / ``parent`` 是**子集过滤**（缺省不过滤，同时给出即 AND）：

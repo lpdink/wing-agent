@@ -5,8 +5,9 @@
 //!   (default `~/.wing/tui/logs/`), opened in append mode so TUI restarts
 //!   never truncate or fork the log. `tracing-appender`'s built-in daily
 //!   rotation is UTC-based, hence this hand-rolled local-date writer.
-//! - Files older than [`RETENTION_DAYS`] are pruned at startup, including
-//!   legacy `wing.log.YYYY-MM-DD` names.
+//! - Files older than [`RETENTION_DAYS`] are pruned at startup. Only files
+//!   this policy itself writes are recognised (and therefore pruned); anything
+//!   else in the directory is left untouched.
 //! - Console output is intentionally disabled — the TUI owns the terminal.
 
 use std::fs::{File, OpenOptions};
@@ -97,24 +98,13 @@ fn log_file_name(day: NaiveDate) -> String {
     )
 }
 
-/// Parse the local date out of a log file name.
+/// Parse the local date out of a log file name: `wing_YYYY-MM-DD.log`.
 ///
-/// Accepts the current `wing_YYYY-MM-DD.log` naming, the legacy
-/// `wing.log.YYYY-MM-DD` naming, and the backend's legacy per-process
-/// `wing_YYYY-MM-DD-HH-MM-SS.log` naming. Unparseable names yield `None`
-/// and are left untouched by pruning.
+/// Any other name (a foreign file, a hand-placed one) yields `None` and is left
+/// untouched by pruning — this build only recognises the shape it writes.
 fn parse_log_date(name: &str) -> Option<NaiveDate> {
-    if let Some(rest) = name
-        .strip_prefix("wing_")
-        .and_then(|r| r.strip_suffix(".log"))
-        && let Some(date_part) = rest.get(0..10)
-    {
-        return NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok();
-    }
-    if let Some(rest) = name.strip_prefix("wing.log.") {
-        return NaiveDate::parse_from_str(rest, "%Y-%m-%d").ok();
-    }
-    None
+    let rest = name.strip_prefix("wing_")?.strip_suffix(".log")?;
+    NaiveDate::parse_from_str(rest, "%Y-%m-%d").ok()
 }
 
 /// Delete log files whose embedded date is older than the retention window.
@@ -206,21 +196,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_dates_for_all_naming_schemes() {
+    fn parses_only_the_naming_this_writer_produces() {
         assert_eq!(
             parse_log_date("wing_2026-09-08.log"),
             NaiveDate::from_ymd_opt(2026, 9, 8)
         );
-        // Legacy tracing-appender naming.
-        assert_eq!(
-            parse_log_date("wing.log.2026-09-07"),
-            NaiveDate::from_ymd_opt(2026, 9, 7)
-        );
-        // Legacy backend per-process naming.
-        assert_eq!(
-            parse_log_date("wing_2026-09-07-23-23-26.log"),
-            NaiveDate::from_ymd_opt(2026, 9, 7)
-        );
+        // Anything else is foreign: not recognised, never pruned.
+        assert_eq!(parse_log_date("wing.log.2026-09-07"), None);
+        assert_eq!(parse_log_date("wing_2026-09-07-23-23-26.log"), None);
         assert_eq!(parse_log_date("new.log"), None);
         assert_eq!(parse_log_date("gateway.log"), None);
         assert_eq!(parse_log_date("wing_not-a-date.log"), None);
@@ -232,16 +215,17 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 9, 8).unwrap();
 
         let expired = [
-            "wing_2026-08-30.log",          // current naming, too old
-            "wing.log.2026-08-20",          // legacy naming, too old
-            "wing_2026-08-31-01-02-03.log", // legacy backend naming, too old
+            "wing_2026-08-30.log", /* this writer's naming, too old */
         ];
-        let kept = [
-            "wing_2026-09-02.log",
-            "wing.log.2026-09-07",
-            "wing_2026-09-08.log",
+        let kept = ["wing_2026-09-02.log", "wing_2026-09-08.log"];
+        // Foreign names are never pruned, whatever date they spell.
+        let unrelated = [
+            "gateway.log",
+            "wing.log.2026-08-20",
+            "wing_2026-08-31-01-02-03.log",
+            "wing_not-a-date.log",
+            "new.log",
         ];
-        let unrelated = ["gateway.log", "wing_not-a-date.log", "new.log"];
 
         for name in expired.iter().chain(kept.iter()).chain(unrelated.iter()) {
             std::fs::write(dir.join(name), b"").unwrap();

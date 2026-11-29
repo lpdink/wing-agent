@@ -12,8 +12,8 @@ kind / apply / choices / min_items / variants 就全错位——而单测只覆�
   （回执的 ``restart_required`` 判定就靠它）；
 - **不得为空**：``providers`` / ``agents`` / ``providers[].models`` 的 ``min_items == 1``
   （与跨字段检查同一条事实的机器可读镜像）；
-- **union**：``providers[].models`` 的 ``variants`` 是两个形态（裸字符串 / ModelSpec 对象），
-  且对象形态可达 ``id`` / ``capabilities.vision``；
+- **单一元素形态**：``providers[].models`` 走 ``element``，对象可 Reach ``id`` / ``capabilities.vision``；
+  ``variants`` 是预留的 union 能力，当前配置没有字段使用它；
 - **P1 修正**：``summary_fields`` 是**数组不是 null**（Rust 侧是 ``Vec<String>``，
   发 null 会让反序列化失败）；``value_hint`` 后端恒发 null（只有 Rust 侧 Interface 根发 "color"）；
 - 顶层 ``version`` 非空、``config_path`` 是绝对路径（面板标题栏与 `wing config` 展示）。
@@ -177,12 +177,12 @@ async def test_schema_pins_the_key_paths(probe: Probe) -> None:
                 actual = [choice["value"] for choice in actual]
             assert actual == want, (path, field, actual, want)
 
-    # ── union：providers[].models 的两个候选形态（裸字符串 / ModelSpec 对象） ──
+    # ── providers[].models 的元素只有 ModelSpec 对象一种形态 ──
     models = _only(index, "providers[].models")
-    variants = models["variants"]
-    assert [variant["kind"] for variant in variants] == ["str", "object"], variants
-    object_variant = variants[1]
-    child_paths = {child["path"] for child in object_variant["children"]}
+    element = models["element"]
+    assert element["kind"] == "object", element
+    assert models["variants"] is None, models
+    child_paths = {child["path"] for child in element["children"]}
     assert "providers[].models[].id" in child_paths, child_paths
     assert "providers[].models[].capabilities" in child_paths, child_paths
     assert models["summary_fields"] == ["id", "name", "display_name"], models

@@ -30,7 +30,7 @@
 //! | `→` | 结构行：展开。enum 行：循环切值（往后） |
 //! | `Enter` | 按 [`RowAction`] 分派（展开 / 切换 / 展开选择项 / 编辑 / 新增 / 选中 / 只读） |
 //! | `Space` | bool 切换；选择项行 = 选中 |
-//! | `a` | 给**最近的列表祖先**新增一项（标量项追加后立即开编辑器；对象项插 stub；union 列表先选形态） |
+//! | `a` | 给**最近的列表祖先**新增一项（标量项追加后立即开编辑器；对象项插 stub；`variants` 是预留能力） |
 //! | `d` | 列表项 = 删除（二次确认）；标量字段 = 清空（移除键，二次确认） |
 //! | `J` `K` | 列表项下移 / 上移（顺序有意义：模型目录 / glob 序） |
 //! | `r` | 叶子字段复位 = 从稀疏文档移除（跟随默认）；列表项与结构行无操作 |
@@ -184,7 +184,7 @@ pub enum View {
 ///
 /// 三者都来自 09/10（`config/catalog.rs` 的 `interface_catalog()` / `interface_groups()`
 /// 与 `config/store.rs` 的 `read_interface_doc()`）。`groups` 是这个根在左栏的锚点
-/// （声明在 Rust 侧——TUI 自己的配置后端不知道）；空表 = 按 catalog 的 `section` 推导。
+/// （声明在 Rust 侧——TUI 自己的配置后端不知道）；空表 = 只有兜底锚点。
 #[derive(Debug, Clone)]
 pub struct InterfaceSource {
     pub catalog: SettingNode,
@@ -291,7 +291,7 @@ enum DiscardIntent {
 pub struct SettingsPanel {
     gateway_catalog: SettingNode,
     interface_catalog: Option<SettingNode>,
-    /// 后端 schema 的分组声明（Gateway 根的锚点来源；老网关 = 空表 → 按 section 推导）。
+    /// 后端 schema 的分组声明（Gateway 根的锚点来源；空表 = 只有兜底锚点）。
     gateway_groups: Vec<SettingGroup>,
     /// Interface 根的分组声明（`InterfaceSource.groups`；没注入 Interface 根时为空）。
     interface_groups: Vec<SettingGroup>,
@@ -400,7 +400,7 @@ impl SettingsPanel {
 
     // ── 左栏：业务分组 ───────────────────────────────────────
 
-    /// 当前选中的分组（没有锚点时 `None`：空目录 / 老网关的空 schema）。
+    /// 当前选中的分组（没有锚点时 `None`：空目录 / 空 schema）。
     pub fn group(&self) -> Option<&GroupAnchor> {
         self.anchors.get(self.group_cursor)
     }

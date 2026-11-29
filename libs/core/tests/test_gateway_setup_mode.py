@@ -37,7 +37,7 @@ providers:
   - name: local
     base_url: http://127.0.0.1:1/v1
     api_key: k
-    models: [m]
+    models: [{name: m}]
 agents:
   - name: default
     model: m
@@ -54,7 +54,7 @@ providers:
   - name: ok
     base_url: http://127.0.0.1:1/v1
     api_key: k
-    models: [m]
+    models: [{name: m}]
 agents:
   - name: default
     model: nope
@@ -74,7 +74,7 @@ GOOD_DOCUMENT = {
             "name": "p",
             "base_url": "http://127.0.0.1:1/v1",
             "api_key": "k",
-            "models": ["m"],
+            "models": [{"name": "m"}],
         }
     ],
     "agents": [{"name": "default", "model": "m"}],
@@ -331,8 +331,8 @@ class TestSetupGuard:
     ):
         """替身只放行保存事务：**任何**别的入口（含继承来的方法）都是 SetupModeError。
 
-        N1 的加固点：``list_models`` 是 ``WingRuntime`` 上的真实方法，不碰替身缺失的
-        状态——``__getattr__`` 式的守卫会放过它（05 的 M3 变异实验实测成了 500）。
+        加固点：``list_models`` 是 ``WingRuntime`` 上的真实方法，不碰替身缺失的
+        状态——``__getattr__`` 式的守卫会放过它（把该守卫改成 ``__getattr__`` 实测成了 500）。
         这里逐个点名。
         """
         server = _server(INVALID_YAML, tmp_path, monkeypatch)
@@ -708,7 +708,7 @@ class TestUnparseableFileRepair:
                     "name": "p",
                     "base_url": "http://127.0.0.1:1/v1",
                     "api_key": None,  # 面板在「保留」语义下发的就是 null
-                    "models": ["m"],
+                    "models": [{"name": "m"}],
                 }
             ],
             "agents": [{"name": "default", "model": "m"}],
@@ -729,7 +729,7 @@ class TestUnparseableFileRepair:
     ):
         """修好之后 problems 清空；修好之前 status 给的是带行号的 parse 问题（不伪装成字段错误）。
 
-        文案来自 ``ConfigDocumentError.as_problem``（03 的实现，逐字未改）：PyYAML 自己的
+        文案来自 ``ConfigDocumentError.as_problem``（逐字未改）：PyYAML 自己的
         多行文本，其中 ``line 3, column 4`` 就是用户定位坏行所需的行号（boot 侧另有一条
         中文的「第 N 行，第 M 列」形态，两者指向同一行）。
         """

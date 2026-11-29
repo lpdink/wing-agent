@@ -220,17 +220,15 @@ fn status_of(error: &ApiClientError) -> Option<u16> {
 
 /// 端点错误 → 人类的一句话（`session` 是**已判定成立**的作用域，判定见 [`diagnose`]）。
 ///
-/// 带作用域的 404 = 「这个会话不存在」；不带作用域的 404/405 = 「网关太旧」——
-/// 与 `wing cache` 的既有文案同一句。
+/// 带作用域的 404 = 「这个会话不存在」；不带作用域的 404/405 = 「网关不提供这个路由」。
 fn classify(error: ApiClientError, session: Option<&str>) -> anyhow::Error {
     match session {
         Some(session_id) if error.is_not_found() => {
             anyhow::anyhow!("session not found: {session_id}")
         }
-        None if is_missing_route(&error) => anyhow::anyhow!(
-            "{error} — the running gateway does not serve /api/usage \
-             (restart it: wing stop && wing start)"
-        ),
+        None if is_missing_route(&error) => {
+            anyhow::anyhow!("{error} — the gateway does not serve /api/usage")
+        }
         _ => anyhow::anyhow!("{error}"),
     }
 }
@@ -1553,7 +1551,7 @@ mod tests {
             ),
             "{text}"
         );
-        // 老网关不给 data_since → 不打印这一行。
+        // 没有 data_since（审计起点未知）→ 不打印这一行。
         day.range.data_since = None;
         let text = format_dashboard(
             &day,
@@ -1980,9 +1978,11 @@ mod tests {
             classify(not_found(), Some("ghost")).to_string(),
             "session not found: ghost"
         );
-        let stale = classify(not_found(), None).to_string();
-        assert!(stale.contains("does not serve /api/usage"), "{stale}");
-        assert!(stale.contains("wing stop && wing start"), "{stale}");
+        let missing_route = classify(not_found(), None).to_string();
+        assert!(
+            missing_route.contains("does not serve /api/usage"),
+            "{missing_route}"
+        );
         let method = classify(
             ApiClientError::Api {
                 status: 405,

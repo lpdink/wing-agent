@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from wing.schema import LLMUsage, Message
+from wing.schema import LLMUsage, Message, TextBlock
 from wing.session import SessionManager
 from wing.store import FileSessionStore
 
@@ -53,13 +53,15 @@ def _seed_compact(session) -> dict[str, str]:
 
     cm: ContextManager = session.context_manager
     old1 = Message(role="user", content="old1")
-    old2 = Message(role="assistant", content="old2")
+    old2 = Message(role="assistant", content_blocks=[TextBlock(text="old2")])
     cm.add_message(old1)
     cm.add_message(old2)
 
     # append_detached 不填充 uuid/parent（调用方负责拓扑）——显式给定，便于断言
     compact_node = Message(
-        role="assistant", content="[Compact] summary", parent_uuid=None
+        role="assistant",
+        content_blocks=[TextBlock(text="[Compact] summary")],
+        parent_uuid=None,
     )
     compact_node.uuid = "cu"
     compact_node.unzip_last_uuid = old2.uuid
@@ -134,7 +136,7 @@ class TestForkRecordPrefix:
     async def test_fork_at_message_copies_preceding_records(self, sm, root):
         session = sm.create_session()
         a = Message(role="user", content="alpha")
-        b = Message(role="assistant", content="reply")
+        b = Message(role="assistant", content_blocks=[TextBlock(text="reply")])
         c = Message(role="user", content="beta")
         session.context_manager.add_messages([a, b, c])
 
@@ -160,7 +162,7 @@ class TestForkRecordPrefix:
         session.context_manager.add_messages(
             [
                 Message(role="user", content="alpha"),
-                Message(role="assistant", content="reply"),
+                Message(role="assistant", content_blocks=[TextBlock(text="reply")]),
             ]
         )
         source_records = _records(root, session.session_id)
@@ -393,19 +395,21 @@ class TestForkUsageBoundary:
         """
         cm = session.context_manager
         old1 = Message(role="user", content="old1")
-        old2 = Message(role="assistant", content="old2")
+        old2 = Message(role="assistant", content_blocks=[TextBlock(text="old2")])
         cm.add_message(old1)
         cm.add_message(old2)
 
         compact = Message(
-            role="assistant", content="[Compact] summary", parent_uuid=None
+            role="assistant",
+            content_blocks=[TextBlock(text="[Compact] summary")],
+            parent_uuid=None,
         )
         compact.uuid = "cu"
         compact.unzip_last_uuid = old2.uuid
         compact.usage_boundary_uuid = "t2"  # 换入时刻的链尖 = tail2
         tail1 = Message(
             role="assistant",
-            content="tail1",
+            content_blocks=[TextBlock(text="tail1")],
             parent_uuid="cu",
             usage=LLMUsage(prompt_tokens=PRE_COMPACT_TOKENS, completion_tokens=1),
         )
@@ -448,7 +452,7 @@ class TestForkUsageBoundary:
         child.context_manager.add_message(
             Message(
                 role="assistant",
-                content="post fork",
+                content_blocks=[TextBlock(text="post fork")],
                 usage=LLMUsage(prompt_tokens=42, completion_tokens=1),
             )
         )
@@ -461,42 +465,70 @@ class TestForkUsageBoundary:
 
 
 class TestForkCopiesCanonicalShape:
-    def test_legacy_source_records_are_canonicalised_on_copy(self):
-        """源记录是旧形态（扁平字段 + null）时，复制出的子记录走规范形。
+    def test_source_records_are_canonicalised_on_copy(self):
+        """复制出的子记录走规范形（顶层 null 不搬进子会话）。
 
         fork 直接复用源记录的原始 dict（不经 ``_to_record``）——不过规范形这
-        一道，存量冗余会被逐字节搬进子会话，越 fork 越多。
+        一道，冗余字段会被逐字节搬进子会话，越 fork 越多。
         """
         from wing.session.manager import _remap_record_uuids
 
-        legacy = [
+        source = [
             {
                 "role": "assistant",
-                "content": "hi",
-                "reasoning_content": "hmm",
-                "tool_calls": [{"id": "c1", "name": "Bash", "arguments": {}}],
                 "content_blocks": [{"type": "text", "text": "hi"}],
                 "parent_uuid": None,
                 "uuid": "u1",
                 "ts": "2026-01-01T00:00:00",
             },
             {
-                "role": "assistant",
-                "content": "flat-only",
+                "role": "user",
+                "content": "hello",
                 "uuid": "u2",
                 "ts": "2026-01-01T00:00:00",
             },
         ]
-        first, flat_only = _remap_record_uuids(legacy)
+        first, second = _remap_record_uuids(source)
 
-        for key in ("content", "reasoning_content", "tool_calls"):
-            assert key not in first, key
         assert "parent_uuid" not in first  # null 不写
         assert first["ts"] == "2026-01-01T00:00:00"  # 其余字段原样
-        # 无 content_blocks 的记录里扁平字段是唯一存储——不剥
-        assert flat_only["content"] == "flat-only"
+        # 只有 assistant 剥派生字段：user 的 content 是存储值，原样带走
+        assert second["content"] == "hello"
         # 源 dict 未被就地改写（记录对读取方只读）
-        assert legacy[0]["content"] == "hi"
+        assert source[0]["content_blocks"] == [{"type": "text", "text": "hi"}]
+
+    def test_unreadable_flat_assistant_is_dropped_with_its_tool(self, caplog):
+        """旧扁平 assistant 记录不复制成空壳；配对的 tool 记录一起丢掉。"""
+        from wing.session.manager import _remap_record_uuids
+
+        source = [
+            {
+                "role": "assistant",
+                "content": "old flat answer",
+                "tool_calls": [{"id": "call-1", "name": "Bash", "arguments": {}}],
+                "uuid": "u1",
+                "ts": "2026-01-01T00:00:00",
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call-1",
+                "content": "result",
+                "uuid": "u2",
+                "ts": "2026-01-01T00:00:01",
+            },
+            {
+                "role": "user",
+                "content": "keep me",
+                "uuid": "u3",
+                "ts": "2026-01-01T00:00:02",
+            },
+        ]
+        clones = _remap_record_uuids(source)
+        assert [clone["role"] for clone in clones] == ["user"]
+        assert clones[0]["content"] == "keep me"
+        assert any(
+            "history record skipped during fork" in r.message for r in caplog.records
+        )
 
 
 class TestForkDraftFromDerivedContent:
@@ -598,7 +630,7 @@ class TestRemapOutOfPrefixReferences:
         records = [
             {
                 "role": "assistant",
-                "content": "[Compact] summary",
+                "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
                 "uuid": "c1",
                 "unzip_last_uuid": "m1",
                 "usage_boundary_uuid": "outside-prefix",
@@ -620,7 +652,7 @@ class TestRemapOutOfPrefixReferences:
         records = [
             {
                 "role": "assistant",
-                "content": "[Compact] summary",
+                "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
                 "uuid": "c1",
                 "unzip_last_uuid": "m1",
                 "usage_boundary_uuid": "outside-prefix",
@@ -638,7 +670,7 @@ class TestRemapOutOfPrefixReferences:
         records = [
             {
                 "role": "assistant",
-                "content": "[Compact] summary",
+                "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
                 "uuid": "c1",
                 "unzip_last_uuid": "m1",
                 "usage_boundary_uuid": "m2",
@@ -647,7 +679,7 @@ class TestRemapOutOfPrefixReferences:
             {
                 "role": "assistant",
                 "uuid": "m2",
-                "content": "beta reply",
+                "content_blocks": [{"type": "text", "text": "beta reply"}],
                 "parent_uuid": "m1",
             },
         ]

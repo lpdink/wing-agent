@@ -245,15 +245,13 @@ fn parent_session_id(raw: Option<String>) -> Option<String> {
 }
 
 /// Log-only reconciliation for the create read-back: the caller requested a
-/// parent (the env had one) but the gateway did not record it — an older
-/// gateway silently ignores the field. Soft mechanism: the session was still
-/// created, so this is a warning, never an error.
+/// parent (the env had one) but the gateway did not record it. Soft mechanism:
+/// the session was still created, so this is a warning, never an error.
 pub fn warn_if_parent_dropped(requested: Option<&str>, read_back: Option<&str>) {
     if requested.is_some() && read_back.is_none() {
         tracing::warn!(
             parent = ?requested,
-            "gateway did not record the session's parent (does the running gateway predate \
-             session lineage? restart it: wing stop && wing start)"
+            "gateway did not record the session's parent"
         );
     }
 }
@@ -273,12 +271,9 @@ pub(crate) async fn add_resume_tags(
 
 /// Verify the requested tags actually landed on `session_id`.
 ///
-/// Guards against a gateway that predates session tags: the create endpoint
-/// there silently ignores the `tags` field (pydantic `extra="ignore"`), which
-/// would recreate the "dispatched but untagged" window this feature exists to
-/// close. The read (no ops) doubles as the compatibility probe — an older
-/// gateway has no `/api/session/tag` route at all and fails loudly here,
-/// before the prompt is sent.
+/// A create whose tags were dropped would reopen the "dispatched but untagged"
+/// window this feature exists to close, so the CLI reads the tags back (no ops —
+/// a read, not a write) and fails loudly here, before the prompt is sent.
 ///
 /// Returns the session's **resulting** tags (existing + newly added), which
 /// callers report as the outcome.
@@ -293,24 +288,10 @@ pub async fn ensure_tags_applied(
     let resp = http
         .tag_session(session_id, None, None)
         .await
-        .map_err(|e| {
-            // 404/405 = 运行中的网关早于 tags 能力（重启即可）；其余保持
-            // 传输错误的原文——不要把网络抖动归因成"旧网关"。
-            if e.is_not_found() {
-                anyhow::anyhow!(
-                    "failed to verify --tag on session {session_id}: {e} \
-                     (does the running gateway predate session tags? restart it: wing stop && wing start)"
-                )
-            } else {
-                anyhow::anyhow!("failed to verify --tag on session {session_id}: {e}")
-            }
-        })?;
+        .map_err(|e| anyhow::anyhow!("failed to verify --tag on session {session_id}: {e}"))?;
     let missing = missing_tags(tags, &resp.tags);
     if !missing.is_empty() {
-        anyhow::bail!(
-            "gateway did not apply tags {missing:?} to session {session_id} \
-             (older gateways ignore the create `tags` field; restart it: wing stop && wing start)"
-        );
+        anyhow::bail!("gateway did not apply tags {missing:?} to session {session_id}");
     }
     Ok(resp.tags)
 }

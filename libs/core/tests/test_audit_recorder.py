@@ -70,6 +70,7 @@ def _tool_event(**overrides: Any) -> ToolCallResultEvent:
         "tool_call_id": "tc1",
         "tool_result": "hi",
         "tool_success": True,
+        "tool_media": [],
         "model": "glm-5",
         "duration_ms": 37,
     }

@@ -59,7 +59,7 @@ class _SessionSnapshot(WingEvent):
     uncommitted: dict[str, Any] | None = None
     uncommitted_tools: list[dict[str, Any]] = Field(default_factory=list)
     events: list[dict[str, Any]] = Field(default_factory=list)
-    pending_user_messages: list[PendingUserMessage] = Field(default_factory=list)
+    pending_user_messages: list[PendingUserMessage]
     status: SessionStatus
     turn_started_at: str | None = None
     tool_execution_timings: dict[str, ToolExecutionTiming] = Field(default_factory=dict)
@@ -73,7 +73,7 @@ class _SessionSnapshot(WingEvent):
     送达，快照之后的 live 事件恰是快照未包含的增量——「基线 = 快照值，
     增量 = 其后事件之和」因此精确成立（HTTP `/api/session/info` 的快照
     与 WS 帧无跨通道定序，不能拿来做基线，否则会把在途事件重复计入）。
-    旧网关不带这个字段（None）——前端按零基线显示。"""
+    尚未产生任何用量（新会话）时为 None——前端按零基线显示。"""
 
 
 class SyncSessionEvent(_SessionSnapshot):
@@ -106,14 +106,13 @@ class SessionStateChangedEvent(WingEvent):
 
 class InterruptedEvent(WingEvent):
     type: Literal["interrupted"] = "interrupted"
-    dropped_request_ids: list[str] = Field(default_factory=list)
+    dropped_request_ids: list[str]
     """打断丢弃的请求 ID，包含准备批次和打断入口处的积压输入。
 
-    准备批次另有 `user_messages_dropped`，这里重复其 ID 供旧端清理。
+    准备批次另有 `user_messages_dropped`，这里重复其 ID 供一次性清理。
 
     前端据此只把**这些** pending 消息标为 discarded；锁等待期间新投递的
-    消息（客户端 POST 已应答）不在其中，留给重建后的消费者。旧网关不含
-    此字段——前端按缺失（而非空列表）回落"全部丢弃"的兼容形态。"""
+    消息（客户端 POST 已应答）不在其中，留给重建后的消费者。"""
 
 
 class CompactDoneEvent(WingEvent):
@@ -143,7 +142,7 @@ class SettingsChangedEvent(WingEvent):
     自己的保存会更新本地指纹，指纹相同即忽略。
 
     - ``changed`` / ``restart_required``：规范路径列表（不含值——值一律不进事件）。
-    - ``setup_mode_exited``：这次保存是否让网关从 setup mode 转入正常模式（04 才可能为真）。
+    - ``setup_mode_exited``：这次保存是否让网关从 setup mode 转入正常模式。
     - ``fingerprint``：落盘后的新指纹（乐观并发的比较基准）。
     """
 

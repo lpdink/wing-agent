@@ -15,8 +15,8 @@ IMAGE_ONLY_TITLE = "[image message]"
 """会话标题回退：链上只有纯图 user 消息（content 为空、内容全在 media）时的占位名。
 
 没有它，这类会话的标题回退为空 → 上层（``SessionManager.list_sessions``）把
-"无名且无标"的会话隐藏，用户刚建的贴图会话在列表里凭空消失（02 之前不可达：
-纯图消息会被 ``run_turn`` 丢弃；之后是正常可达状态）。
+"无名且无标"的会话隐藏，用户刚建的贴图会话在列表里凭空消失（纯图消息是正常可达
+状态，不是边角）。
 """
 
 
@@ -54,21 +54,17 @@ def canonical_record(record: dict[str, Any]) -> dict[str, Any]:
       服务 fork 的原始 dict 复制**（`session.fork._remap_record_uuids`，不经
       pydantic），顺带兜住任何要落盘的 dict。
     - **assistant 的派生字段不写**：``content`` / ``reasoning_content`` /
-      ``tool_calls`` 由 ``content_blocks`` 派生。**只在该记录带 content_blocks
-      时剥**——没有 blocks 的存量记录（develop 基线格式）里扁平字段是唯一
-      存储，必须原样保留。
+      ``tool_calls`` 由 ``content_blocks`` 派生，块数组是唯一存储。
 
     自由载荷（工具参数 ``input`` / ``arguments``、``questions`` 等）里的 null
     是**数据**不是缺席，一律不动——它们不在 pydantic 模型字段上，天然不受
     ``exclude_none`` 影响；本函数只做顶层过滤，不下钻。
 
-    读取侧的 ``Message`` 加载路径对两种形态都接受（``Message._route_flat``：
-    blocks 在则扁平字段忽略，blocks 缺则由扁平值重建），因此**不需要迁移存量
-    文件**。但**直接读 raw record 的辅助路径**（标题回退、fork 的 draft）要
-    自己按 blocks 派生——它们看到的是记录，不是消息。
+    **直接读 raw record 的辅助路径**（标题回退、fork 的 draft）看到的是记录，
+    不是消息——assistant 的派生值要自己按 blocks 现算。
     """
     canonical = {key: value for key, value in record.items() if value is not None}
-    if canonical.get("role") == "assistant" and "content_blocks" in canonical:
+    if canonical.get("role") == "assistant":
         for key in _DERIVED_FLAT_FIELDS:
             canonical.pop(key, None)
     return canonical

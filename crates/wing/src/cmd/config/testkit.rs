@@ -86,6 +86,8 @@ pub(super) fn catalog() -> SettingNode {
     let model_id = node("id", "providers[].models[].id", SettingKind::Str);
     let mut model_spec = node("[]", "providers[].models[]", SettingKind::Object);
     model_spec.children = vec![model_id];
+    // Protocol-capability fixture: `models` is no longer a union in the real
+    // catalog, but `variants` rendering remains part of the settings protocol.
     let model_str = node("[]", "providers[].models[]", SettingKind::Str);
     let mut models = node("models", "providers[].models", SettingKind::List);
     models.variants = Some(vec![model_str, model_spec]);

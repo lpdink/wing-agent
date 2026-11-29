@@ -433,14 +433,11 @@ def test_nested_list_path_from_real_catalog() -> None:
     assert vision.kind is SettingKind.BOOL
     assert vision.default is False
     models = _by_path(catalog, "providers[].models")
-    assert models.element is None
-    assert models.variants is not None
-    assert [variant.kind for variant in models.variants] == [
-        SettingKind.STR,
-        SettingKind.OBJECT,
-    ]
-    # 对象变体自带子树（路径 = 元素模板路径 + 子字段名）
-    assert [child.path for child in models.variants[1].children] == [
+    assert models.element is not None
+    assert models.element.kind is SettingKind.OBJECT
+    assert models.variants is None
+    # 元素模板自带子树（路径 = 元素模板路径 + 子字段名）
+    assert [child.path for child in models.element.children] == [
         "providers[].models[].id",
         "providers[].models[].name",
         "providers[].models[].display_name",

@@ -17,7 +17,7 @@ from wing.session import SessionManager
 from wing.store import FileSessionStore, SessionMetadata
 
 
-def _config(models: list[str | ModelSpec], *, agent_model: str) -> Config:
+def _config(models: list[ModelSpec], *, agent_model: str) -> Config:
     return Config(
         providers=[
             ProviderConfig(name="p", base_url="http://x", api_key="k", models=models)
