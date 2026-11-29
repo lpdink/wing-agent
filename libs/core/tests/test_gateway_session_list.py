@@ -38,41 +38,61 @@ def test_session_list_http_contract(
             hello = ws.receive_json()
             headers = {"X-Client-Id": hello["client_id"]}
             assert hello["session_list_watch"] == 1
+            token = hello["session_list_token"]
+            with client.websocket_connect("/ws", headers=admin) as second:
+                wrong = second.receive_json()["session_list_token"]
+                rejected = client.post(
+                    f"{BASE}/unsubscribe",
+                    json={"generation": 2**53 - 1, "token": wrong},
+                    headers=headers,
+                )
+                assert rejected.status_code == 403
             result = client.post(
-                f"{BASE}/subscribe", json={"generation": 1}, headers=headers
+                f"{BASE}/subscribe",
+                json={"generation": 1, "token": token},
+                headers=headers,
             )
             assert result.json() == {"generation": 1, "seq": 0, "sessions": []}
             assert (
                 client.post(
-                    f"{BASE}/subscribe", json={"generation": 1}, headers=headers
+                    f"{BASE}/subscribe",
+                    json={"generation": 1, "token": token},
+                    headers=headers,
                 ).status_code
                 == 409
             )
             assert (
                 client.post(
-                    f"{BASE}/unsubscribe", json={"generation": 2}, headers=headers
+                    f"{BASE}/unsubscribe",
+                    json={"generation": 2, "token": token},
+                    headers=headers,
                 ).status_code
                 == 200
             )
             assert (
                 client.post(
-                    f"{BASE}/subscribe", json={"generation": 2}, headers=headers
+                    f"{BASE}/subscribe",
+                    json={"generation": 2, "token": token},
+                    headers=headers,
                 ).status_code
                 == 409
             )
         assert (
             client.post(
-                f"{BASE}/subscribe", json={"generation": 3}, headers=headers
+                f"{BASE}/subscribe",
+                json={"generation": 3, "token": token},
+                headers=headers,
             ).status_code
             == 400
         )
         with client.websocket_connect("/ws?client_id=tools", headers=tool) as ws:
             hello = ws.receive_json()
             assert "session_list_watch" not in hello
+            assert "session_list_token" not in hello
             assert (
                 client.post(
                     f"{BASE}/subscribe",
-                    json={"generation": 1},
+                    json={"generation": 1, "token": token},
                     headers={"X-Client-Id": "tools"},
                 ).status_code
                 == 400
@@ -80,7 +100,7 @@ def test_session_list_http_contract(
             assert (
                 client.post(
                     f"{BASE}/subscribe",
-                    json={"generation": 1},
+                    json={"generation": 1, "token": token},
                     headers={**tool, "X-Client-Id": "tools"},
                 ).status_code
                 == 403
@@ -97,7 +117,10 @@ async def test_session_list_projects_dirty_ids_once_per_batch(
     read = Mock(side_effect=[row, peer, None, OSError("failed read")])
     sent: asyncio.Queue = asyncio.Queue()
     watch = session_list.SessionListWatch(
-        read, lambda ws, kind, payload: sent.put_nowait((ws, kind, json.loads(payload)))
+        read,
+        lambda ws, kind, payload: (
+            sent.put_nowait((ws, kind, json.loads(payload))) or True
+        ),
     )
     a, b = Mock(spec=WebSocket), Mock(spec=WebSocket)
     watch.attach(a)
@@ -144,7 +167,7 @@ async def test_session_list_splits_large_batches_and_resets_for_an_oversized_row
     )
     sent: asyncio.Queue = asyncio.Queue()
     watch = session_list.SessionListWatch(
-        read, lambda _ws, _kind, payload: sent.put_nowait(json.loads(payload))
+        read, lambda _ws, _kind, payload: sent.put_nowait(json.loads(payload)) or True
     )
     ws = Mock(spec=WebSocket)
     watch.attach(ws)
@@ -209,3 +232,32 @@ async def test_runtime_projects_live_and_cold_rows_and_defers_archive_notificati
     observer.reset.assert_called_once()
     await runtime.sm.wait_teardowns()
     assert resumed.materialized
+
+
+@pytest.mark.asyncio
+async def test_list_snapshot_and_delta_choose_the_same_store_for_duplicate_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wing.runtime import WingRuntime
+    from wing.store import SessionMetadata
+
+    monkeypatch.setenv("WING_SESSIONS_PATH", str(tmp_path / "sessions"))
+    runtime = WingRuntime()
+    file_store = runtime.sm._stores["file"]
+    memory_store = runtime.sm._stores["memory"]
+    live = runtime.create_session(backend="memory", session_id="present", tags=["live"])
+    live.set_title("live memory")
+    live.materialize()
+    file_store.save_metadata(
+        "present", SessionMetadata(session_name="duplicate file", tags=["file"])
+    )
+    file_store.save_metadata(
+        "cold", SessionMetadata(session_name="cold file", tags=["file"])
+    )
+    memory_store.save_metadata(
+        "cold", SessionMetadata(session_name="duplicate memory", tags=["memory"])
+    )
+    rows = runtime.list_sessions()
+    assert [row.name for row in rows] == ["live memory", "cold file"]
+    assert all(runtime.read_list_session(row.id) == row for row in rows)
+    await live.aclose()

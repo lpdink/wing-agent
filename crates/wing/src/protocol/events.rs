@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde::Serialize;
 
-use wing_api_client::models::MediaRef;
 use wing_api_client::models::SessionUsage;
+use wing_api_client::models::{MediaRef, SessionListDelta};
 
 // HTTP and WS share these nested payloads.
 pub use wing_api_client::models::{AgentInfo, BranchTargetInfo, CommandInfo};
@@ -238,7 +238,7 @@ pub struct SessionSnapshot {
 // WingEvent — the main event enum
 // ============================================================
 
-/// All events from wing Gateway, discriminated by the `type` field.
+/// Gateway event frames, including connection-scoped list updates without event metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WingEvent {
@@ -288,10 +288,13 @@ pub enum WingEvent {
     },
 
     #[serde(rename = "session_list_changed")]
-    SessionListChanged(wing_api_client::models::SessionListDelta),
+    SessionListChanged(SessionListDelta),
 
     #[serde(rename = "session_list_reset")]
-    SessionListReset { generation: Option<u64> },
+    SessionListReset {
+        /// Missing if an invalid list frame could not be associated with a generation.
+        generation: Option<u64>,
+    },
 
     // ---- react ----
     /// Assistant text output (streaming chunks).
@@ -698,6 +701,15 @@ fn default_notice_level() -> String {
 }
 
 impl WingEvent {
+    pub(crate) fn list_reset_on_parse_failure(value: &serde_json::Value) -> Option<Self> {
+        match value.get("type")?.as_str()? {
+            "session_list_changed" | "session_list_reset" => Some(Self::SessionListReset {
+                generation: value.get("generation").and_then(serde_json::Value::as_u64),
+            }),
+            _ => None,
+        }
+    }
+
     /// Decode one session-history event payload (a chain event record).
     ///
     /// Gateway history includes metadata from `wire_dump`. Replay accepts

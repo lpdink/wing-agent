@@ -136,6 +136,8 @@ def session_sort_time(row: SessionInfo) -> float:
 
 
 class SessionListObserver(Protocol):
+    """会话层同步报告已生效的变化，观察者按 ID 重读列表事实。"""
+
     def changed(self, session_id: str) -> None: ...
     def archive_changed(self) -> None: ...
     def reset(self) -> None: ...
@@ -1085,6 +1087,7 @@ class SessionManager:
 
     @contextmanager
     def _batch_archive_notifications(self) -> Generator[None]:
+        # sweep 让出事件循环期间，其他请求的归档通知也等索引批量写入完成。
         self._archive_notification_batches += 1
         try:
             yield
@@ -1434,8 +1437,15 @@ class SessionManager:
         """
         config = get_config()
         result = []
+        seen = set()
         for store in self._stores.values():
             for summary in store.list_summaries():
+                loaded = self._sessions.get(summary.id)
+                if summary.id in seen or (
+                    loaded is not None and loaded.store is not store
+                ):
+                    continue
+                seen.add(summary.id)
                 row = self._list_row(summary, config)
                 if row is not None:
                     result.append(row)
@@ -1459,7 +1469,7 @@ class SessionManager:
         return result
 
     def read_list_session(self, session_id: str) -> SessionInfo | None:
-        """Project a changed session by canonical ID without hydration."""
+        """按规范 ID 投影单行，读取目标会话的存储摘要与现有运行态。"""
         loaded = self._sessions.get(session_id)
         stores = (loaded.store,) if loaded is not None else self._stores.values()
         for store in stores:

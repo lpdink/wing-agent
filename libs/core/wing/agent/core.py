@@ -123,6 +123,7 @@ class WingAgent:
         self._reasoning_effort: str | None = None
 
         # ── 内部部件组装 ──
+        # 运行状态从轮次与 waiter 推导。两处变更完成后同步通知 Session。
         self.on_status_change: Callable[[], None] | None = None
         self._inbox = Inbox(input_request_ids)
         self._sink = AgentEventSink(

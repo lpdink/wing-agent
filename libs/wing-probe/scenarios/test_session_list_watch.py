@@ -32,6 +32,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.probe_env(models=[MODEL])]
 class ListWatch:
     def __init__(self, ws: ClientConnection, http: DriverHttp, hello: dict) -> None:
         assert hello["session_list_watch"] == 1
+        self.token = hello["session_list_token"]
         self.ws = ws
         self.http = http
         self.headers = {"X-Client-Id": hello["client_id"]}
@@ -44,7 +45,7 @@ class ListWatch:
             "POST",
             f"{BASE}/{action}",
             headers=self.headers,
-            body={"generation": generation},
+            body={"generation": generation, "token": self.token},
         )
 
     async def subscribe(self, generation: int) -> None:
@@ -67,12 +68,12 @@ class ListWatch:
         return frame
 
     async def expect_status(self, sid: str, status: str) -> dict:
-        while True:
-            frame = await self.next()
-            for row in frame.get("upsert", []):
-                if row["id"] == sid:
-                    assert row["status"] == status, row
-                    return row
+        async with asyncio.timeout(8):
+            while True:
+                frame = await self.next()
+                for row in frame.get("upsert", []):
+                    if row["id"] == sid and row["status"] == status:
+                        return row
 
     async def assert_snapshot_parity(self) -> None:
         response = await self.http.request("GET", BASE)
@@ -159,7 +160,6 @@ async def test_list_stream_observes_turns_and_store_changes(
         await watch.subscribe(4)
         await watch.post("unsubscribe", 2)
         await http.request("POST", "/api/system/reload", body={})
-        # The gateway also emits other global events on regular connections.
         reset = await watch.next()
         assert reset["type"] == "session_list_reset"
         await watch.subscribe(5)

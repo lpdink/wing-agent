@@ -148,7 +148,7 @@ class SessionStore(ABC):
 
     @abstractmethod
     def read_summary(self, session_id: str) -> SessionSummary | None:
-        """Read one list candidate by its canonical store ID."""
+        """按规范 ID 读取摘要，结果与 list_summaries 中的对应条目一致。"""
 
     @abstractmethod
     def exists(self, session_id: str) -> bool:

@@ -345,12 +345,13 @@ impl GatewayClient {
         &self,
         client_id: &str,
         generation: u64,
+        token: &str,
     ) -> Result<SessionListSnapshot, ApiClientError> {
         let req = self
             .http
             .post(format!("{}/api/session/list/subscribe", self.base_url))
             .header("X-Client-Id", client_id)
-            .json(&serde_json::json!({ "generation": generation }));
+            .json(&serde_json::json!({ "generation": generation, "token": token }));
         Self::send_json(req).await
     }
 
@@ -358,12 +359,13 @@ impl GatewayClient {
         &self,
         client_id: &str,
         generation: u64,
+        token: &str,
     ) -> Result<OkResponse, ApiClientError> {
         let req = self
             .http
             .post(format!("{}/api/session/list/unsubscribe", self.base_url))
             .header("X-Client-Id", client_id)
-            .json(&serde_json::json!({ "generation": generation }));
+            .json(&serde_json::json!({ "generation": generation, "token": token }));
         Self::send_json(req).await
     }
 

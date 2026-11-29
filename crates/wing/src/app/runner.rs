@@ -357,13 +357,15 @@ pub async fn execute_intent(
                 dispatch_session_list(app, transport.as_ref().map(|t| &t.http), fetch_tx, true);
             }
         }
-        AppIntent::RefreshSessionSidebar => match transport.as_ref() {
-            Some(t) if t.ws.supports_session_list_watch() => {
-                dispatch_session_list_watch(app, &t.http, &t.client_id, fetch_tx)
+        AppIntent::RefreshSessionSidebar => {
+            if let Some(t) = transport.as_ref() {
+                if let Some(token) = t.ws.session_list_token() {
+                    dispatch_session_list_watch(app, &t.http, &t.client_id, token, fetch_tx);
+                } else {
+                    dispatch_session_list(app, Some(&t.http), fetch_tx, false);
+                }
             }
-            Some(t) => dispatch_session_list(app, Some(&t.http), fetch_tx, false),
-            None => {}
-        },
+        }
         AppIntent::SaveSidebarWidth { width } => {
             app.finish_sidebar_width_save(save_sidebar_width(width));
         }
@@ -704,6 +706,7 @@ fn dispatch_session_list_watch(
     app: &mut App,
     http: &wing_api_client::GatewayClient,
     client_id: &str,
+    token: &str,
     fetch_tx: &mpsc::Sender<FetchResult>,
 ) {
     use super::session_sidebar::WatchAction;
@@ -711,11 +714,15 @@ fn dispatch_session_list_watch(
     match app.session_sidebar.watch_action(app.connected) {
         Some(WatchAction::Subscribe(generation)) => {
             let client_id = client_id.to_owned();
+            let token = token.to_owned();
             spawn_fetch_result(
                 http.clone(),
                 app.session_id.clone(),
                 fetch_tx,
-                move |http| async move { http.subscribe_session_list(&client_id, generation).await },
+                move |http| async move {
+                    http.subscribe_session_list(&client_id, generation, &token)
+                        .await
+                },
                 move |result| {
                     Some(FetchPayload::SessionListWatch {
                         generation,
@@ -727,8 +734,12 @@ fn dispatch_session_list_watch(
         Some(WatchAction::Unsubscribe(generation)) => {
             let http = http.clone();
             let client_id = client_id.to_owned();
+            let token = token.to_owned();
             tokio::spawn(async move {
-                if let Err(error) = http.unsubscribe_session_list(&client_id, generation).await {
+                if let Err(error) = http
+                    .unsubscribe_session_list(&client_id, generation, &token)
+                    .await
+                {
                     tracing::debug!(%error, "session list unsubscribe failed");
                 }
             });
@@ -1261,14 +1272,17 @@ mod tests {
                 assert!(matched_client);
                 let mut request = vec![0; length];
                 read.read_exact(&mut request).await.unwrap();
-                assert_eq!(request, br#"{"generation":1}"#);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&request).unwrap(),
+                    serde_json::json!({"generation": 1, "token": "fixture-token"})
+                );
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
         });
         let (tx, mut rx) = mpsc::channel(1);
         let mut app = App::new("test-session".into(), AppConfig::default(), None);
         app.session_sidebar.frame.area = Rect::new(0, 0, 24, 10);
-        dispatch_session_list_watch(&mut app, &http, "test-client", &tx);
+        dispatch_session_list_watch(&mut app, &http, "test-client", "fixture-token", &tx);
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
             .await
             .unwrap()
@@ -1283,7 +1297,7 @@ mod tests {
         app.handle_fetch_result(result);
         assert!(app.apply_watched_session_picker());
         app.session_sidebar.frame.area = Rect::default();
-        dispatch_session_list_watch(&mut app, &http, "test-client", &tx);
+        dispatch_session_list_watch(&mut app, &http, "test-client", "fixture-token", &tx);
         tokio::time::timeout(std::time::Duration::from_secs(3), server)
             .await
             .unwrap()

@@ -216,7 +216,7 @@ impl Reassembler {
                     && let Some(t) = val.get("type").and_then(|v| v.as_str())
                 {
                     tracing::warn!("unparseable event type: {t}");
-                    if let Some(reset) = list_reset_on_parse_failure(&val) {
+                    if let Some(reset) = WingEvent::list_reset_on_parse_failure(&val) {
                         return Outcome::Deliver(vec![reset]);
                     }
                 }
@@ -341,7 +341,7 @@ impl Reassembler {
                         truncate(&text)
                     );
                     if let Ok(value) = serde_json::from_str(&text)
-                        && let Some(reset) = list_reset_on_parse_failure(&value)
+                        && let Some(reset) = WingEvent::list_reset_on_parse_failure(&value)
                     {
                         events.push(reset);
                     }
@@ -349,15 +349,6 @@ impl Reassembler {
             }
         }
         events
-    }
-}
-
-fn list_reset_on_parse_failure(value: &serde_json::Value) -> Option<WingEvent> {
-    match value.get("type")?.as_str()? {
-        "session_list_changed" | "session_list_reset" => Some(WingEvent::SessionListReset {
-            generation: value.get("generation").and_then(serde_json::Value::as_u64),
-        }),
-        _ => None,
     }
 }
 

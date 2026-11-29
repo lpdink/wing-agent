@@ -167,6 +167,7 @@ def _mark_active(sm, session_id: str, status: str = "idle") -> None:
 
     live = MagicMock()
     live.status = status
+    live.store = sm._stores["file"]
     live.model_binding.return_value = ModelBinding(
         model_id=None,
         model_name="stub-model",

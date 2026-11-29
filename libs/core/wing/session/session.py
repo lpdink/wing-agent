@@ -282,6 +282,7 @@ class Session:
         # 构造时已在盘上，直接放行；新建会话在第一条用户消息到来前零落盘。
         self._materialized = store.exists(session_id)
         self._on_materialize = on_materialize
+        # 列表从存储重读元数据，写入成功后才通知。运行状态变更同步通知。
         self.on_list_change: Callable[[str], None] | None = None
         self._template_name: str | None = None
         # 模型身份三元组的引用词（内存态）：id 是唯一引用词，provider/name 是

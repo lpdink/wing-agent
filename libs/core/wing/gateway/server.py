@@ -540,31 +540,32 @@ class GatewayServer:
                 if ws is not None and self._receives_events(cid):
                     self._schedule_send(ws, frames, event.type)
 
-    def _send_session_list_frame(self, ws: WebSocket, kind: str, payload: str) -> None:
-        self._schedule_send(ws, build_frames(payload, kind), kind)
+    def _send_session_list_frame(self, ws: WebSocket, kind: str, payload: str) -> bool:
+        return self._schedule_send(ws, build_frames(payload, kind), kind)
 
-    def _schedule_send(self, ws: WebSocket, frames: list[Frame], of_type: str) -> None:
+    def _schedule_send(self, ws: WebSocket, frames: list[Frame], of_type: str) -> bool:
         """调度一个事件的投递（每事件一次 task，同一事件的帧在该 task 内按序发出）。"""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return
+            return False
         if ws not in self._ws_to_client:
-            return
+            return False
         sender = self._event_senders.get(ws)
         if sender is None:
             sender = self._event_senders[ws] = _EventSender()
         if sender.recycling:
-            return
+            return False
         size = sum(frame.size for frame in frames)
         if sender.pending_bytes + size > MAX_PENDING_EVENT_BYTES:
             sender.recycling = True
             loop.create_task(
                 self._recycle_client(ws, "event backlog exceeds byte limit")
             )
-            return
+            return False
         sender.pending_bytes += size
         loop.create_task(self._send_event(ws, sender, frames, of_type, size))
+        return True
 
     async def _send_event(
         self,

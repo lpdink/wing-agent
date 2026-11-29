@@ -1436,7 +1436,7 @@ pub async fn run_app(
         let snapshot_deadline = app.snapshot_deadline();
         let sidebar_deadline = if transport
             .as_ref()
-            .is_some_and(|t| t.ws.supports_session_list_watch())
+            .is_some_and(|t| t.ws.session_list_token().is_some())
         {
             app.session_sidebar.watch_deadline(app.connected)
         } else {

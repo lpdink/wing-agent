@@ -575,6 +575,7 @@ fn sidebar_watch_commits_early_deltas_and_shares_its_rows_with_picker() {
         seq: 1,
         upsert: vec![watched_row("waiting", "waiting", 2.0)],
         remove: vec!["archived".into()],
+        archive_changed: true,
     };
     app.handle_event(WingEvent::SessionListChanged(delta.clone()));
     assert!(!app.apply_watched_session_picker());
@@ -692,6 +693,7 @@ fn sidebar_watch_discards_invalid_baselines_and_frames_and_fences_disconnect() {
                     seq,
                     upsert: Vec::new(),
                     remove: Vec::new(),
+                    archive_changed: false,
                 }));
             }
         }

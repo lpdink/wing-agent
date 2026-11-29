@@ -368,6 +368,7 @@ pub struct SessionListResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+/// 会话摘要及网关基准排序使用的 epoch 秒数。
 pub struct SessionListRow {
     #[serde(flatten)]
     pub info: SessionInfo,
@@ -376,7 +377,9 @@ pub struct SessionListRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionListSnapshot {
+    /// 当前连接内递增的订阅代号。
     pub generation: u64,
+    /// 初始快照的序号为 0。
     pub seq: u64,
     pub sessions: Vec<SessionListRow>,
 }
@@ -384,9 +387,13 @@ pub struct SessionListSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionListDelta {
     pub generation: u64,
+    /// 同一订阅内连续递增。
     pub seq: u64,
     pub upsert: Vec<SessionListRow>,
     pub remove: Vec<String>,
+    /// 归档列表已变更，可以重新读取归档条目。
+    #[serde(default)]
+    pub archive_changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

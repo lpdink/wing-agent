@@ -1,12 +1,11 @@
-"""Connection-scoped subscriptions to the session list."""
+"""管理 WS 列表订阅，在事件循环上合并变更并读取受影响的会话摘要。"""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
-import json
-from typing import Any
+from secrets import compare_digest, token_hex
 
 from starlette.websockets import WebSocket
 
@@ -15,7 +14,12 @@ from wing.event import SessionInfo
 from wing.session.manager import session_sort_time
 
 from .frames import SOFT_LIMIT_BYTES
-from .protocol import SessionListRow, SessionListSnapshot
+from .protocol import (
+    SessionListChanged,
+    SessionListReset,
+    SessionListRow,
+    SessionListSnapshot,
+)
 
 _COALESCE_SECONDS = 0.025
 _ROWS_PER_BATCH = 128
@@ -27,6 +31,7 @@ def _list_row(row: SessionInfo) -> SessionListRow:
 
 @dataclass
 class _Subscription:
+    token: str
     generation: int = 0
     seq: int | None = None
     visible: set[str] = field(default_factory=set)
@@ -36,7 +41,7 @@ class SessionListWatch:
     def __init__(
         self,
         read_row: Callable[[str], SessionInfo | None],
-        send: Callable[[WebSocket, str, str], None],
+        send: Callable[[WebSocket, str, str], bool],
     ) -> None:
         self._read_row = read_row
         self._send = send
@@ -46,8 +51,17 @@ class SessionListWatch:
         self._archive_dirty = False
         self._flush_handle: asyncio.TimerHandle | None = None
 
-    def attach(self, ws: WebSocket) -> None:
-        self._connections[ws] = _Subscription()
+    def attach(self, ws: WebSocket) -> str:
+        token = token_hex(16)
+        self._connections[ws] = _Subscription(token)
+        return token
+
+    def authorize(self, ws: WebSocket, token: str) -> None:
+        sub = self._connections.get(ws)
+        if sub is None:
+            raise LookupError("client is not connected for session list events")
+        if not compare_digest(token, sub.token):
+            raise PermissionError("invalid session list subscription token")
 
     def detach(self, ws: WebSocket) -> None:
         self._connections.pop(ws, None)
@@ -66,7 +80,7 @@ class SessionListWatch:
             raise LookupError("client is not connected for session list events")
         if generation <= sub.generation:
             raise ValueError("session list generation is obsolete")
-        # No yield between capture and registration. Pending IDs are projected at flush time.
+        # 读取与登记之间不让出，待发 ID 在发送前才投影。
         rows = [_list_row(row) for row in read_all()]
         sub.generation = generation
         sub.seq = 0
@@ -130,7 +144,7 @@ class SessionListWatch:
                 if row is None:
                     remove.append(session_id)
                 else:
-                    upsert.append(_list_row(row).model_dump(mode="json"))
+                    upsert.append(_list_row(row))
             for ws in tuple(self._active):
                 sub = self._connections[ws]
                 removed = [
@@ -139,7 +153,7 @@ class SessionListWatch:
                 if upsert or removed or archive_dirty:
                     if self._send_changes(ws, upsert, removed, archive_dirty):
                         sub.visible.difference_update(removed)
-                        sub.visible.update(row["id"] for row in upsert)
+                        sub.visible.update(row.id for row in upsert)
                     else:
                         self._reset_subscription(ws)
         except Exception:
@@ -151,23 +165,20 @@ class SessionListWatch:
     def _send_changes(
         self,
         ws: WebSocket,
-        upsert: list[dict[str, Any]],
+        upsert: list[SessionListRow],
         remove: list[str],
         archive_dirty: bool,
     ) -> bool:
         sub = self._connections[ws]
         assert sub.seq is not None
-        kind = "session_list_changed"
-        payload = {
-            "type": kind,
-            "generation": sub.generation,
-            "seq": sub.seq + 1,
-            "upsert": upsert,
-            "remove": remove,
-        }
-        if archive_dirty:
-            payload["archive_changed"] = True
-        encoded = json.dumps(payload)
+        frame = SessionListChanged(
+            generation=sub.generation,
+            seq=sub.seq + 1,
+            upsert=upsert,
+            remove=remove,
+            archive_changed=True if archive_dirty else None,
+        )
+        encoded = frame.model_dump_json(ensure_ascii=True)
         if len(encoded) > SOFT_LIMIT_BYTES:
             if len(upsert) < 2:
                 return False
@@ -175,23 +186,14 @@ class SessionListWatch:
             return self._send_changes(
                 ws, upsert[:middle], [], False
             ) and self._send_changes(ws, upsert[middle:], remove, archive_dirty)
-        self._send(ws, kind, encoded)
+        if not self._send(ws, frame.type, encoded):
+            return False
         sub.seq += 1
         return True
 
     def _reset_subscription(self, ws: WebSocket) -> None:
         sub = self._connections[ws]
         assert sub.seq is not None
-        kind = "session_list_reset"
-        self._send(
-            ws,
-            kind,
-            json.dumps(
-                {
-                    "type": kind,
-                    "generation": sub.generation,
-                    "seq": sub.seq + 1,
-                }
-            ),
-        )
+        frame = SessionListReset(generation=sub.generation, seq=sub.seq + 1)
+        self._send(ws, frame.type, frame.model_dump_json())
         self.unsubscribe(ws, sub.generation)
