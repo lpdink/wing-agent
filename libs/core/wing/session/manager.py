@@ -1460,6 +1460,18 @@ class SessionManager:
 
         return result
 
+    def read_session_workspace(self, session_id: str) -> str | None:
+        """Read workspace metadata without loading the session or its history."""
+        resolved = self._resolve_with_store(session_id)
+        if resolved is None:
+            return None
+        canonical, store = resolved
+        loaded = self.get_session(canonical)
+        if loaded is not None:
+            return loaded.session_workspace
+        metadata = store.load_metadata(canonical)
+        return metadata.workspace if metadata is not None else None
+
     def read_list_session(self, session_id: str) -> SessionInfo | None:
         """按规范 ID 投影单行，读取目标会话的存储摘要与现有运行态。"""
         loaded = self._sessions.get(session_id)
