@@ -17,7 +17,7 @@
 
 1. `colors.preset: auto | dark | light`，**默认 `auto`**。`auto` = 启动时探测终端背景，亮→`light`、暗→`dark`、探测失败→`dark`（现状，不猜）。
 2. **运行时跟随（DECSET 2031）二期做**。一期只解决「启动时正确」，不碰 `stdin_proxy` 的拆接驳时序。
-3. 只有三个值、每个值都直接解释自己：`auto` = 跟随终端、`dark` = 设计暗色、`light` = 设计浅色（旧名 `wing` 仍可读，等价 `dark`；已移除的 `terminal` 回落到 `auto`）。
+3. 只有三个值、每个值都直接解释自己：`auto` = 跟随终端、`dark` = 设计暗色、`light` = 设计浅色。别的拼写一律不认，回落到 `auto` 并记一条 warn。
 4. 品牌图形（海鸥 / WING 字标）按 appearance 出两套，同一份像素网格。
 
 ## 3. 接口
@@ -148,7 +148,7 @@ pub(crate) fn parse_osc11(bytes: &[u8]) -> Option<Appearance>;   // 纯解析，
 - 非 tty、`--json`、`--plain`：不探测，不影响输出。
 - 逐槽覆盖跨 preset 生效：用户显式值优先，文档写明。
 - 探测会吞掉启动窗口（≤150 ms）内的按键（**包括 Ctrl+C**：TUI 路径的 `enable_raw_mode` 走 `cfmakeraw`，ISIG 已关），与现有图像能力探测（≤500 ms）同款取舍；打字机场景下这仍是唯一可行的时点。
-- 旧配置里的 `preset: wing` 读作 `dark`；已移除的 `preset: terminal` 读作 `auto`（最近的后继语义），不报错。
+- `preset` 只认 `auto` / `dark` / `light`（大小写不敏感）；不认识的拼写回落到 `auto` 并记一条 warn，不失败整份配置解析。
 
 ## 7. 测试判据
 

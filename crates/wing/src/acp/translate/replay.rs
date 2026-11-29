@@ -29,6 +29,8 @@ use agent_client_protocol::schema::v1::ContentBlock;
 use agent_client_protocol::schema::v1::ContentChunk;
 use agent_client_protocol::schema::v1::SessionUpdate;
 
+use serde::Deserialize as _;
+
 use crate::protocol::SessionMessage;
 use crate::protocol::WingEvent;
 
@@ -134,7 +136,7 @@ fn tool_updates(cards: &mut ToolCards, message: &SessionMessage) -> Vec<SessionU
 /// text / reasoning / tool_call / tool_call_result 都已经由 `messages` 组覆盖，
 /// 重复投递只会制造重复卡片；diff 是 Message 投影覆盖不到的 UI 事实，必须补。
 fn fact_event_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<SessionUpdate> {
-    match WingEvent::from_history_value(value) {
+    match WingEvent::deserialize(value) {
         Ok(event @ WingEvent::DiffContent { .. }) => cards.apply(&event),
         Ok(event) => {
             tracing::debug!(
@@ -642,7 +644,7 @@ mod tests {
 
         // 实时 diff 仍能锚定到回放创建的卡片。
         let diff: WingEvent = serde_json::from_value(json!({
-            "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
             "path": "a.rs",
             "new_text": "again",
             "tool_call_id": "tc1",

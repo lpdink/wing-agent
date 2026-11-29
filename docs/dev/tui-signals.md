@@ -19,8 +19,7 @@ OSC 7501 = [Program Status Protocol](https://www.superlogical.com/rex/docs/build
 |------|------|
 | 启动 | `idle` |
 | `TurnStarted` | `working` |
-| 交互式 Ask 面板（`AskUserQuestion`） | `blocked:kind=question:msg=<问题文本>` |
-| 交互式 Ask 面板（`RequiredChoice`，即旧 bash 危险命令确认） | `blocked:kind=permission:msg=<问题文本>` |
+| 交互式 Ask 面板（`questions[]`，含危险命令确认的单题单选） | `blocked:kind=question:msg=<问题文本>` |
 | 面板被回答且队列空 | `working`（回合继续；队列非空则仍 `blocked` 在下一个） |
 | `TurnResult`（成功/失败） | `done` / `error`，`msg` = OSC 9 的同一条摘要 |
 | `WingEvent::Error` | `error`，`msg` = 错误文本（比 TurnResult 更具体） |

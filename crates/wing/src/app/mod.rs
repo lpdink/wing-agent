@@ -188,9 +188,8 @@ pub struct App {
     /// `/compact`。后端另有权威判据（非 idle 一律 409）——这里只管"用户看得见、
     /// 不会白等"的交互面。
     compacting: bool,
-    /// Queued ask panels (every ask — the retired Bash confirmation included;
-    /// see `AskPanel::from_ask`). Concurrent asks queue up; the front entry is
-    /// the active one.
+    /// Queued ask panels (one per pending ask, built by `AskPanel::new`).
+    /// Concurrent asks queue up; the front entry is the active one.
     ask_panels: std::collections::VecDeque<crate::shared::panels::ask::AskPanel>,
     /// `/model` selection panel (None = closed). Modal while open.
     model_panel: Option<crate::shared::panels::picker::ModelPanel>,

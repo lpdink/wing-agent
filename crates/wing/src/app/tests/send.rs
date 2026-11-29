@@ -465,7 +465,7 @@ async fn images_are_uploaded_in_order_and_ride_the_ws_frame() {
 
 /// 纯文本路径的兼容红线：帧与引入图片之前**逐字节相同**（没有 `media` 键），也不产生上传。
 #[tokio::test]
-async fn a_text_only_message_is_the_old_frame_without_an_upload() {
+async fn a_text_only_message_carries_no_media_key() {
     let gateway = FakeGateway::start().await;
     let transport = connect(&gateway).await;
     let mut app = test_app();
@@ -741,7 +741,7 @@ async fn replacement_recovery_waits_for_the_new_session_snapshot() {
                 "/api/session/create",
                 (
                     200,
-                    r#"{"session_id":"replacement","template_name":"default"}"#,
+                    r#"{"session_id":"replacement","template_name":"default","backend":"file"}"#,
                 ),
             ),
             ("/api/session/subscribe", (200, "{}")),

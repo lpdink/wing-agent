@@ -707,7 +707,7 @@ mod tests {
 
     fn tool_call_result(id: &str, name: &str, result: &str, success: bool) -> WingEvent {
         event(json!({
-            "type": "tool_call_result","tool_media": [],
+            "type": "tool_call_result", "tool_media": [],
             "tool_name": name,
             "tool_args": {},
             "tool_call_id": id,
@@ -721,7 +721,7 @@ mod tests {
 
     fn diff_event(id: &str, path: &str, old: Option<&str>, new: &str) -> WingEvent {
         event(json!({
-            "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
             "path": path,
             "old_text": old,
             "new_text": new,

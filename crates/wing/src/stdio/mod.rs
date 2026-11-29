@@ -725,9 +725,8 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         // 创建即带标；读回校验——丢标在这里响亮失败，而不是静默继续把
         // prompt 发出去。
         crate::cmd::common::ensure_tags_applied(&http, &resp.session_id, &args.tag).await?;
-        // 指定 id 时必须精确一致：网关若悄悄换一个 id（旧版本忽略该字段），
-        // 编排方的续链认知会立刻错位；别名（大小写 / 归一化不敏感 FS）同理——
-        // 在发请求之前就响亮失败。
+        // 指定 id 时必须精确一致：网关若没按请求的 id 建会话，编排方的续链认知
+        // 会立刻错位；别名（大小写 / 归一化不敏感 FS）同理——在发请求之前就响亮失败。
         if let Some(requested) = args.session_id.as_deref() {
             anyhow::ensure!(
                 resp.session_id == requested,

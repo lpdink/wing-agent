@@ -383,9 +383,14 @@ pub enum WingEvent {
     Ask {
         /// Correlation id — echo back via send_message to resolve this ask's
         /// feedback waiter (distinguishes replies under concurrent asks).
-        #[serde(default)]
+        /// Required on the wire (the backend always injects one); an empty value
+        /// cannot be routed to a waiter, so every frontend treats it as
+        /// unanswerable.
         tool_call_id: String,
-        #[serde(default)]
+        /// Required: the ask always states its questions. An empty list is a
+        /// producer bug — the frontends answer it cancelled rather than sending
+        /// an empty reply (an invalid option) or leaving the turn to the
+        /// feedback timeout.
         questions: Vec<AskQuestion>,
         #[serde(flatten)]
         meta: EventMeta,
@@ -677,29 +682,6 @@ impl WingEvent {
             }),
             _ => None,
         }
-    }
-
-    /// Decode one session-history event payload (a chain event record).
-    ///
-    /// Replay never reads the event metadata, so a payload-only record (a
-    /// hand-written fixture) decodes with empty `created_at` / `request_id`
-    /// backfilled — the `<option>` shape of those fields is not the caller's
-    /// concern. Unknown types decode to `Unknown`; replay callers skip known
-    /// types whose payloads fail to decode.
-    pub fn from_history_value(value: &serde_json::Value) -> Result<Self, serde_json::Error> {
-        const META: [&str; 2] = ["created_at", "request_id"];
-        let Some(obj) = value.as_object() else {
-            return Self::deserialize(value);
-        };
-        let missing = |key| obj.get(key).is_none_or(serde_json::Value::is_null);
-        if !META.into_iter().any(missing) {
-            return Self::deserialize(value);
-        }
-        let mut normalized = value.clone();
-        for key in META.into_iter().filter(|&key| missing(key)) {
-            normalized[key] = serde_json::Value::String(String::new());
-        }
-        Self::deserialize(&normalized)
     }
 
     /// Returns the `type` discriminator string for this event.
@@ -1186,6 +1168,56 @@ mod tests {
                 assert_eq!(tool_call_id, "call_edit_1");
             }
             _ => panic!("expected DiffContent"),
+        }
+    }
+
+    /// `tool_media` is required: the gateway always states it (`[]` = no media),
+    /// so an absent key or an explicit null is a protocol error rather than
+    /// "assume empty".
+    #[test]
+    fn tool_call_result_requires_tool_media() {
+        let frame = |media: Option<&str>| {
+            let mut payload = serde_json::json!({
+                "type": "tool_call_result",
+                "tool_name": "Bash",
+                "tool_args": {},
+                "tool_call_id": "tc-1",
+                "tool_result": "ok",
+                "tool_success": true,
+                "created_at": "2025-01-01T00:00:00",
+                "session_id": "abc",
+                "request_id": "req20",
+            });
+            match media {
+                Some(raw) => payload["tool_media"] = serde_json::from_str(raw).unwrap(),
+                None => {
+                    payload.as_object_mut().unwrap().remove("tool_media");
+                }
+            }
+            serde_json::from_value::<WingEvent>(payload)
+        };
+        assert!(frame(None).is_err(), "an absent key must fail to decode");
+        assert!(frame(Some("null")).is_err(), "an explicit null must fail");
+
+        // Nested nulls stay legal in the latest shape: `wire_dump` strips only
+        // top-level nulls, so a reference's `name` arrives as `null` or absent.
+        match frame(Some(
+            r#"[{"id":"aa","mime":"image/png","bytes":7,"width":1,"height":2,"name":null}]"#,
+        )) {
+            Ok(WingEvent::ToolCallResult { tool_media, .. }) => {
+                assert_eq!(tool_media.len(), 1);
+                assert_eq!(tool_media[0].name, None, "explicit null degrades to None");
+            }
+            other => panic!("expected ToolCallResult, got {other:?}"),
+        }
+        match frame(Some(
+            r#"[{"id":"bb","mime":"image/webp","bytes":8,"width":3,"height":4}]"#,
+        )) {
+            Ok(WingEvent::ToolCallResult { tool_media, .. }) => {
+                assert_eq!(tool_media[0].name, None, "absent key degrades to None");
+                assert_eq!(tool_media[0].mime, "image/webp");
+            }
+            other => panic!("expected ToolCallResult, got {other:?}"),
         }
     }
 
@@ -1702,6 +1734,38 @@ mod tests {
         }
     }
 
+    /// The ask's `questions` list is required: the producers always state it, so
+    /// an absent key is a protocol error rather than "no questions".
+    #[test]
+    fn ask_requires_its_questions() {
+        let json = r#"{
+            "type": "ask",
+            "tool_call_id": "tc-ask",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "request_id": "req-ask"
+        }"#;
+        assert!(serde_json::from_str::<WingEvent>(json).is_err());
+
+        // `tool_call_id` is required too: an ask without it cannot be routed.
+        let no_id = r#"{
+            "type": "ask",
+            "questions": [{"id": "q1", "question": "proceed?"}],
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "request_id": "req-ask"
+        }"#;
+        assert!(serde_json::from_str::<WingEvent>(no_id).is_err());
+
+        // An explicit empty list decodes; the frontends answer it cancelled.
+        let empty = json.replace(
+            r#""tool_call_id": "tc-ask","#,
+            r#""tool_call_id": "tc-ask", "questions": [],"#,
+        );
+        match serde_json::from_str::<WingEvent>(&empty) {
+            Ok(WingEvent::Ask { questions, .. }) => assert!(questions.is_empty()),
+            other => panic!("expected Ask, got {other:?}"),
+        }
+    }
+
     #[test]
     fn deserialize_ask_event_with_panel_questions() {
         // Wire contract with the Python AskUserQuestion tool
@@ -1740,101 +1804,6 @@ mod tests {
             }
             _ => panic!("expected Ask"),
         }
-    }
-
-    // ── from_history_value: chain-record decode (replay) ─────────────
-
-    #[test]
-    fn history_value_decodes_payload_without_meta() {
-        // Chain records from `wire_dump` always carry meta, but replay never
-        // reads it — payload-only records (hand-written fixtures) must decode.
-        let value = serde_json::json!({
-            "type": "diff_content",
-            "path": "main.rs",
-            "old_text": null,
-            "new_text": "fn main() {}",
-            "old_start_line": 1,
-            "new_start_line": 1,
-            "tool_call_id": "tc-1",
-        });
-        match WingEvent::from_history_value(&value).unwrap() {
-            WingEvent::DiffContent { path, new_text, .. } => {
-                assert_eq!(path, "main.rs");
-                assert_eq!(new_text, "fn main() {}");
-            }
-            other => panic!("expected DiffContent, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn history_value_backfills_null_meta() {
-        // Explicit null meta degrades the same way as a missing key.
-        let value = serde_json::json!({
-            "type": "ask",
-            "tool_call_id": "ask-1",
-            "created_at": null,
-            "request_id": null,
-        });
-        let event = WingEvent::from_history_value(&value).unwrap();
-        assert_eq!(event.event_type(), "ask");
-        assert_eq!(event.request_id(), Some(""));
-    }
-
-    #[test]
-    fn history_facts_with_wire_metadata_decode_without_tool_call_id() {
-        for mut payload in [
-            serde_json::json!({"type": "interrupted", "dropped_request_ids": ["queued"]}),
-            serde_json::json!({
-                "type": "error", "message": "busy", "status_code": 409,
-                "error_code": "turn_busy", "detail": "try again"
-            }),
-            serde_json::json!({
-                "type": "compact_done", "original_tokens": 180,
-                "compressed_tokens": 42, "model": "model-a"
-            }),
-        ] {
-            payload["created_at"] = "2026-01-01T00:00:00Z".into();
-            payload["request_id"] = "request-1".into();
-            payload["session_id"] = "session-1".into();
-            let event = WingEvent::from_history_value(&payload).unwrap();
-            assert_eq!(event.event_type(), payload["type"].as_str().unwrap());
-            assert_eq!(serde_json::to_value(event).unwrap(), payload);
-        }
-    }
-
-    #[test]
-    fn history_value_unknown_type_is_unknown() {
-        let value = serde_json::json!({"type": "from_the_future", "anything": true});
-        assert!(matches!(
-            WingEvent::from_history_value(&value).unwrap(),
-            WingEvent::Unknown
-        ));
-    }
-
-    #[test]
-    fn history_value_malformed_payloads_fail() {
-        // Known type missing a required payload field → error (caller skips).
-        assert!(
-            WingEvent::from_history_value(&serde_json::json!({
-                "type": "diff_content",
-                "path": "f",
-            }))
-            .is_err()
-        );
-        let malformed_fact = serde_json::json!({
-            "type": "compact_done", "original_tokens": 180,
-            "created_at": "2026-01-01T00:00:00Z",
-            "request_id": "request-1", "session_id": "session-1",
-        });
-        assert_eq!(
-            WingEvent::from_history_value(&malformed_fact)
-                .unwrap_err()
-                .to_string(),
-            "missing field `compressed_tokens`"
-        );
-        // No discriminator at all.
-        assert!(WingEvent::from_history_value(&serde_json::json!({})).is_err());
-        assert!(WingEvent::from_history_value(&serde_json::json!({"type": 5})).is_err());
     }
 
     /// `settings_changed`：全字段解码，且**缺字段也能解码**

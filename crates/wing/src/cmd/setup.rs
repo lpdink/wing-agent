@@ -108,7 +108,8 @@ pub(crate) enum Preflight {
     /// 网关降级（`valid=false`，或 503 `setup_mode`）：TUI 开 setup 循环、
     /// stdio / ACP 报 problems + `EX_CONFIG`。
     Unusable { problems: Vec<SettingProblem> },
-    /// 预检请求本身失败（网络 / 401 / 403 / 5xx）：网关有毛病，不是配置有毛病。
+    /// 预检请求本身失败（网络 / 401 / 403 / 5xx / 端点不存在 / 200 但解不出 status）：
+    /// 网关有毛病，不是配置有毛病。
     Failed(ApiClientError),
 }
 
@@ -117,7 +118,7 @@ pub(crate) async fn preflight_config(http: &GatewayApiClient) -> Preflight {
     classify_preflight(http.settings_status().await)
 }
 
-/// 三种情况的分派（纯函数：单测直接喂六种输入）。
+/// 三种情况的分派（纯函数：单测直接喂各种输入）。
 fn classify_preflight(result: Result<SettingsStatusResponse, ApiClientError>) -> Preflight {
     match result {
         Ok(status) if status.valid => Preflight::Ready,

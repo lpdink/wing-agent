@@ -196,7 +196,7 @@ fn model_text(entry: &ArchivedSession) -> String {
 /// 带出（时间未知的重建条目为 None → `-`）。
 ///
 /// 按**字符**截断（不是字节切片）：`archived_at` 是索引文件里的任意字符串
-/// （手改 / 旧版本写坏），按字节切会在多字节字符中间 panic。
+/// （手改 / 写坏），按字节切会在多字节字符中间 panic。
 fn format_archived_at(value: Option<&str>) -> String {
     let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return "-".to_string();

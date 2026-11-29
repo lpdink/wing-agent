@@ -73,7 +73,7 @@ mod tests {
     ///
     /// 整串比较（不是 `contains`）：字段顺序、缺键、值形状都被钉住；空媒体不上线。
     #[test]
-    fn a_text_only_request_is_byte_for_byte_the_old_frame() {
+    fn a_text_only_request_is_byte_for_byte_three_keys() {
         let req = ClientRequest {
             request_id: "req-1".into(),
             session_id: "sid".into(),

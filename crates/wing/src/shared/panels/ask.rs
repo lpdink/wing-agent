@@ -113,7 +113,6 @@ impl AskPanel {
     /// The **single construction entry**: live projection and replay both build
     /// a panel from the wire's `questions[]` here.
     pub fn new(tool_call_id: String, questions: Vec<AskQuestion>) -> Self {
-        let questions: Vec<AskQuestion> = questions.into_iter().map(normalize_question).collect();
         let states = questions
             .iter()
             .map(|q| QuestionState {
@@ -503,12 +502,6 @@ impl SelectionPanel for AskPanel {
         let current = self.current_page();
         self.set_current_page(wrap_index(current, delta, count));
     }
-}
-
-/// A question as the panel stores it (currently a copy — kept as the one place
-/// a wire question becomes panel state, so cursor/toggle bounds stay consistent).
-fn normalize_question(q: AskQuestion) -> AskQuestion {
-    q
 }
 
 #[cfg(test)]

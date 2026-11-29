@@ -225,7 +225,7 @@ crates/wing/src/
 │   └── media.rs                     媒体 id 形态（64-hex 闸门）与上传前的预测引用（id = sha256）
 ├── shared/                          中立层：App 与 UI 共享的状态机与词汇（不依赖 app / ui）
 │   ├── panels/mod.rs                选择面板内核（翻页 / 光标 / 窗口 / commit；存储归 adapter）
-│   ├── panels/ask.rs                ask 模型与归一化入口（AskUserQuestion 面板 / Bash 确认的必选形态 / 只读提示）
+│   ├── panels/ask.rs                ask 模型（单形态 questions[]：题型 tab / 多选题 / 自由输入行 / 确认页）
 │   ├── panels/picker.rs             /model 适配器（provider tab × model 行，Enter 即应用）
 │   ├── panels/settings/             设置面板状态机（左栏分组锚点 · 右栏树扁平化 · 双栏焦点 · 内联编辑器 · 列表增删移 · 搜索 · 问题清单 · 键位与 Esc 阶梯）
 │   ├── pinning.rs                   会话置顶（pin）约定：`pin` 标签 + 「置顶在前、后 pin 更靠前」的唯一排序实现 + 星标字形词表（后端仅在自动归档豁免处感知 `pin`）

@@ -200,7 +200,7 @@ async fn fetch_usage_block(http: &GatewayApiClient, session_id: &str) -> Option<
 /// `auto` means "ask the terminal"; that question reads stdin and writes stdout,
 /// so it is asked **only** when the answer can change what reaches the screen —
 /// i.e. when the human table carries colour at all. `--json`, a pipe, `NO_COLOR`
-/// or a `dumb` terminal print no ANSI inks, so `auto` resolves to `Wing` unprobed.
+/// or a `dumb` terminal print no ANSI inks, so `auto` resolves to `Dark` unprobed.
 fn terminal_palette(out: &TableOutput, json: bool) -> ThemePalette {
     let colors = AppConfig::load().colors;
     let detected = if out.color && !json && colors.preset == ColorPreset::Auto {
@@ -457,9 +457,9 @@ fn passes_flag_filters(session: &SessionInfo, parent: Option<&str>, tags: &[Stri
 ///   are often archived), so the inactive-drop does not apply.
 /// - With `parent` given: keep the parent's **direct children**, inactive
 ///   included (same rationale as `tags` — lineage is a long-term fact). The
-///   gateway already applied `?parent=`; the re-check covers a gateway that
-///   predates the parameter and answered with the full list (a documented
-///   superset), so `--parent` means the same thing everywhere.
+///   gateway already applied `?parent=`; the re-check also covers a response
+///   that still contains the full list (a documented superset), so `--parent`
+///   means the same thing everywhere.
 /// - Without either: `all=true` keeps everything; otherwise drop `inactive`
 ///   — except **pinned** sessions, which the flat / tree / `--json` row sets
 ///   keep on purpose (pin means "keep this one in sight", and what you pin is

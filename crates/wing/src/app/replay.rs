@@ -8,6 +8,8 @@
 //! - fact-event nodes (`events`) → [`WingEvent`], the same typed decoder as
 //!   the live stream (unknown types fall back to `Unknown`).
 
+use serde::Deserialize as _;
+
 use crate::protocol::SessionMessage;
 use crate::protocol::WingEvent;
 use crate::shared::constants::TOOL_TODO;
@@ -48,7 +50,7 @@ pub fn replay_events(chat: &mut ChatView, events: &[serde_json::Value]) -> Vec<A
     for ev_val in events {
         // Decoded through the shared WingEvent mirror — the event types the
         // frontend does not know fall back to `Unknown` via `#[serde(other)]`.
-        let ev = match WingEvent::from_history_value(ev_val) {
+        let ev = match WingEvent::deserialize(ev_val) {
             Ok(e) => e,
             Err(e) => {
                 tracing::warn!("Failed to decode replay event: {e}");
@@ -77,6 +79,16 @@ pub fn replay_events(chat: &mut ChatView, events: &[serde_json::Value]) -> Vec<A
                 questions,
                 ..
             } => {
+                if questions.is_empty() {
+                    // Nothing to render and nothing to answer: the live path
+                    // answers such a payload cancelled, so a replay only notes
+                    // that this ask was not answerable.
+                    tracing::warn!(
+                        tool_call_id = %tool_call_id,
+                        "replayed ask carries no questions; skipped"
+                    );
+                    continue;
+                }
                 // Same construction entry as the live path, so the cell
                 // rendering and the registered reply state cannot disagree.
                 let panel = AskPanel::new(tool_call_id, questions);
@@ -692,7 +704,8 @@ mod tests {
         })];
         let events = vec![json!({
             "role": "event",
-            "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "path": "main.rs",
             "old_text": "fn main() {}",
             "new_text": "fn main() { println!(\"hi\"); }",
@@ -730,7 +743,8 @@ mod tests {
         })];
         // Events list in chain order (diff first) — anchor still resolves.
         let events = vec![json!({
-            "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "path": "new.txt",
             "old_text": null,
             "new_text": "hello",
@@ -750,7 +764,8 @@ mod tests {
         let mut chat = ChatView::new();
         let messages = vec![json!({"role": "user", "content": "hi"})];
         let events = vec![json!({
-            "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "path": "gone.rs",
             "old_text": null,
             "new_text": "content",
@@ -773,7 +788,8 @@ mod tests {
         let messages = vec![json!({"role": "user", "content": "hi"})];
         let events = vec![
             json!({
-                "type": "tool_call_result","tool_media": [],
+                "type": "tool_call_result", "tool_media": [],
+                "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
                 "tool_call_id": "tc-1",
                 "tool_result": "ok"
             }),
@@ -796,10 +812,13 @@ mod tests {
             "tool_calls": [{"id": "tc-edit", "name": "Edit", "arguments": {"path": "main.rs"}}]
         })];
         let events = vec![
-            json!({"type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "main.rs"}),
+            json!({"type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+                   "path": "main.rs", "created_at": "2026-01-01T00:00:00",
+                   "request_id": "req-fixture"}),
             json!({}),
             json!({
-                "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+                "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+                "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
                 "path": "main.rs",
                 "old_text": null,
                 "new_text": "fn main() {}",
@@ -819,6 +838,7 @@ mod tests {
         let mut chat = ChatView::new();
         let events = vec![json!({
             "type": "ask",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-meta",
             "questions": [{
                 "id": "q1",
@@ -845,10 +865,12 @@ mod tests {
         let events = vec![
             json!({
                 "type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "f", "old_text": null,
+                "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
                 "new_text": "x", "tool_call_id": "tc-e",
             }),
             json!({
                 "type": "ask", "tool_call_id": "ask-1",
+                "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
                 "questions": [{"id": "q1", "question": "continue?"}],
             }),
         ];
@@ -874,12 +896,14 @@ mod tests {
         })];
         let events = vec![
             json!({
-                "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+                "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+                "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
                 "path": "b", "old_text": null, "new_text": "B",
                 "tool_call_id": "tc-b"
             }),
             json!({
-                "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+                "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+                "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
                 "path": "a", "old_text": null, "new_text": "A",
                 "tool_call_id": "tc-a"
             }),
@@ -921,7 +945,8 @@ mod tests {
             "tool_calls": [{"id": "tc-edit", "name": "Edit", "arguments": {"path": "main.rs"}}]
         })];
         let events = vec![json!({
-            "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "path": "main.rs",
             "old_text": "line 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13",
             "new_text": "line 7\nline 8\nline 9\nLINE TEN\nline 11\nline 12\nline 13",
@@ -960,7 +985,8 @@ mod tests {
             "tool_calls": [{"id": "tc-edit", "name": "Edit", "arguments": {"path": "main.rs"}}]
         })];
         let events = vec![json!({
-            "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "path": "main.rs",
             "old_text": "fn old() {}",
             "new_text": "fn new() {}",
@@ -997,7 +1023,8 @@ mod tests {
         let events: Vec<serde_json::Value> = (0..3)
             .map(|i| {
                 json!({
-                    "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+                    "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+                    "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
                     "path": "f.txt",
                     "old_text": format!("old {i}"),
                     "new_text": format!("NEW {i}"),

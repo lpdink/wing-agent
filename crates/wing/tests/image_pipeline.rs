@@ -211,7 +211,7 @@ fn poll_until(store: &mut ImageStore, what: &str, mut done: impl FnMut(&mut Imag
 }
 
 #[test]
-fn a_disabled_terminal_keeps_the_legacy_rendering_bit_for_bit() {
+fn a_disabled_terminal_keeps_the_plain_rendering_bit_for_bit() {
     let dir = TempDir::new("disabled");
     let path = dir.file("plot.png");
     write_png(&path, 300, 100);
@@ -221,14 +221,14 @@ fn a_disabled_terminal_keeps_the_legacy_rendering_bit_for_bit() {
     let mut buf = Buffer::empty(area);
     // Whatever the markdown renderer draws for `![plot](plot.png)` today.
     buf.set_string(0, 0, "![plot](plot.png)", Style::default());
-    let legacy = buf.clone();
+    let plain = buf.clone();
 
     // This is the *exact* branch step 06 writes around the image pipeline.
     if let ImageState::Ready(image) = store.request(&path, Size::new(20, 4)) {
         paint(&image, area, (0, 0), &mut buf);
     }
 
-    assert_eq!(buf, legacy, "a disabled terminal must not touch the buffer");
+    assert_eq!(buf, plain, "a disabled terminal must not touch the buffer");
     assert!(!store.poll());
     let stats = store.stats();
     assert_eq!(stats.cached, 0);

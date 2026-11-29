@@ -178,7 +178,7 @@ impl AskOutcome {
     }
 }
 
-/// 处理一条 `ask` 事件：分类 → 三径分流 → 返回要回写的答案。
+/// 处理一条 `ask` 事件：分类 → 表单 / 回退 → 返回要回写的答案。
 ///
 /// `None` = 该事件不可应答（非 `ask` / 空 `tool_call_id`，已记 warn）。
 pub async fn resolve(
@@ -201,7 +201,7 @@ pub async fn resolve(
     )
 }
 
-/// [`resolve`] 的内层：与 hub / 真实连接无关的分流流程（单测直接驱动这一层）。
+/// [`resolve`] 的内层：与 hub / 真实连接无关的应答流程（单测直接驱动这一层）。
 async fn resolve_with(
     interaction: &impl AskInteraction,
     elicitation_ok: bool,
@@ -209,6 +209,9 @@ async fn resolve_with(
     tool_call_id: &str,
     questions: &[AskQuestion],
 ) -> AskOutcome {
+    if questions.is_empty() {
+        return AskOutcome::answer(unanswerable_answer(tool_call_id));
+    }
     questions_answer(
         interaction,
         elicitation_ok,
@@ -219,6 +222,18 @@ async fn resolve_with(
     .await
 }
 
+/// 一条没有题目的 `ask` 的答案：取消哨兵。
+///
+/// 空表不是「问过了但用户没答」，而是生产者的形状错误——空答复会被后端判成无效选项并
+/// 重新追问，而完全不答会把轮次挂到 feedback 超时。取消是唯一既不悬挂也不伪造答案的收口。
+fn unanswerable_answer(tool_call_id: &str) -> String {
+    tracing::warn!(
+        tool_call_id,
+        "acp: ask carries no questions; answering as cancelled"
+    );
+    ASK_CANCEL_CONTENT.to_string()
+}
+
 /// 事件流已死（`hub` 已进入收尾）而询问还没答完时的**默认答案**：逐题未答占位。
 ///
 /// 轮次随后会走到既有的「gateway event stream ended」错误分支，答案本身多半已递不出去
@@ -226,7 +241,10 @@ async fn resolve_with(
 ///
 /// `None` = 这条事件本来就不该应答（非 `ask` / 空 `tool_call_id`）。
 pub fn default_answer(event: &WingEvent) -> Option<AskOutcome> {
-    let (_, questions) = classify(event)?;
+    let (tool_call_id, questions) = classify(event)?;
+    if questions.is_empty() {
+        return Some(AskOutcome::answer(unanswerable_answer(tool_call_id)));
+    }
     let answer = questions
         .iter()
         .map(|question| format!("{}: {}", question.tab_label(), UNANSWERED_PLACEHOLDER))
@@ -914,6 +932,25 @@ mod tests {
 
         let many = questions_ask();
         assert_eq!(elicitation_message(questions_of(&many)), "3 questions");
+    }
+
+    /// 没有题目的 ask：回取消哨兵，一张卡片都不发（空答复会被后端判无效并重问）。
+    #[tokio::test]
+    async fn an_ask_without_questions_cancels_without_any_request() {
+        let event = event(json!({
+            "type": "ask", "tool_call_id": "tc_empty", "questions": [],
+            "created_at": "c", "session_id": "s1", "request_id": "r",
+        }));
+        let mock = ScriptedAsk::new();
+        let (tool_call_id, questions) = classify(&event).expect("classifies");
+        let outcome = resolve_with(&mock, true, &session(), tool_call_id, questions).await;
+        assert_eq!(outcome.answer, ASK_CANCEL_CONTENT);
+        assert!(mock.permission_log().is_empty(), "不得发起任何请求");
+        assert!(mock.elicitation_log().is_empty(), "不得发起任何请求");
+        assert_eq!(
+            default_answer(&event).map(|outcome| outcome.answer),
+            Some(ASK_CANCEL_CONTENT.to_string())
+        );
     }
 
     #[tokio::test]

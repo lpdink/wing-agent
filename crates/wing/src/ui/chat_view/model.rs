@@ -1346,8 +1346,8 @@ mod tests {
             "画不了图时的文本形态（消息内编号）"
         );
 
-        // The committed message hands the same body on to history — the
-        // pictures survive the move (`discard_pending` / commit both reuse it).
+        // The settled body is handed on as-is — the pictures survive the move
+        // (both the commit and the discard paths reuse it).
         view.discard_pending(&["req-1".to_string()]);
         assert!(matches!(
             view.cells[0].cell(),

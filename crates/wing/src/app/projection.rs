@@ -452,6 +452,25 @@ impl App {
                 questions,
                 ..
             } => {
+                if questions.is_empty() {
+                    // Nothing to ask: an empty form would take the keyboard and
+                    // answer with an empty string (an invalid option that makes
+                    // the backend re-ask). Answer cancelled instead, which is
+                    // what ACP does for the same payload — the waiter is
+                    // resolved either way, so the turn never hangs.
+                    tracing::warn!(
+                        tool_call_id = %tool_call_id,
+                        "ask event carries no questions; answering as cancelled"
+                    );
+                    self.chat.push(ChatCell::WarningMessage(
+                        "The agent sent an ask without questions; answered as cancelled".into(),
+                    ));
+                    self.reply_to_ask(
+                        crate::shared::panels::ask::ASK_CANCEL_CONTENT.to_string(),
+                        tool_call_id,
+                    );
+                    return None;
+                }
                 // Build the panel once through the same entry as replay, so the
                 // cell rendering and the answerable state cannot disagree.
                 let panel = AskPanel::new(tool_call_id, questions);
@@ -704,9 +723,9 @@ impl App {
         self.history_incomplete = false;
 
         // The snapshot states the queue: settle the optimistic sends it covers
-        // and rebuild the view from it in one step. A disconnect already removed
-        // echoes whose acknowledgements could be lost, so local echoes the
-        // snapshot does not know about are dropped here (`preserve_local`).
+        // and rebuild the view from it in one step. `preserve_local` keeps the
+        // local echoes the snapshot does not know about when the session did not
+        // change (a send still in flight); a switch drops them.
         let session_id = self.session_id.clone();
         self.settle_local_sends(
             &session_id,
@@ -859,7 +878,7 @@ impl App {
         }
         // 4. Durable fact events (diff anchored onto cells above; ask
         //    rendered as an answerable card). replay_events builds the ask
-        //    cells from the same normalization entry as the live path;
+        //    cells through the same constructor as the live path;
         //    registering them makes a resumed pending ask answerable
         //    through the same channel.
         for panel in replay::replay_events(&mut self.chat, &events) {

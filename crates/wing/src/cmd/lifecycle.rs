@@ -65,9 +65,8 @@ struct NewOutput {
     parent_session_id: Option<String>,
     template_name: String,
     workspace: Option<String>,
-    /// Storage backend ("file" = durable, "memory" = ephemeral); `null` on
-    /// gateways predating backend selection.
-    backend: Option<String>,
+    /// Storage backend ("file" = durable, "memory" = ephemeral).
+    backend: String,
     /// The session's resulting tags (read back, not echoed).
     tags: Vec<String>,
 }
@@ -140,9 +139,7 @@ fn print_new(output: &NewOutput) {
         println!("parent:      {parent}");
     }
     println!("template:    {}", output.template_name);
-    if let Some(backend) = &output.backend {
-        println!("backend:     {backend}");
-    }
+    println!("backend:     {}", output.backend);
     if !output.tags.is_empty() {
         println!("tags:        {}", output.tags.join(", "));
     }

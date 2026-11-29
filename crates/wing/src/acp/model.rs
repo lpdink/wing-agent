@@ -654,15 +654,15 @@ mod tests {
         // id 缺席（旧会话）：currentValue = 调用名；provider 已知 → 补进它的组。
         let anonymous = SessionModel {
             model_id: None,
-            model: "legacy-model".into(),
-            display_name: Some("Legacy".into()),
+            model: "named-model".into(),
+            display_name: Some("Named Label".into()),
             provider: Some("openai".into()),
         };
         let options = build_options(&catalog(), &anonymous);
-        assert_eq!(select_of(&options).current_value.0.as_ref(), "legacy-model");
+        assert_eq!(select_of(&options).current_value.0.as_ref(), "named-model");
         let groups = groups_of(&options);
-        assert_eq!(values(&groups[1]), ["gpt-5", "legacy-model"]);
-        assert_eq!(groups[1].options[1].name, "Legacy");
+        assert_eq!(values(&groups[1]), ["gpt-5", "named-model"]);
+        assert_eq!(groups[1].options[1].name, "Named Label");
     }
 
     #[test]
@@ -722,7 +722,7 @@ mod tests {
     // ---- 中继映射 ----
 
     #[test]
-    fn is_model_change_fires_for_an_id_or_a_legacy_name() {
+    fn is_model_change_fires_for_an_id_or_a_bare_call_name() {
         assert!(is_model_change(&event(json!({
             "type": "session_state_changed",
             "model": "dfmodel-2026",
@@ -735,7 +735,7 @@ mod tests {
         // id 缺席（旧会话）但调用名变了：中继同样要播报（currentValue 回落调用名）。
         assert!(is_model_change(&event(json!({
             "type": "session_state_changed",
-            "model": "legacy-model",
+            "model": "named-model",
             "created_at": "2026-01-01T00:00:00+00:00",
             "session_id": "s1",
             "request_id": "req-1",

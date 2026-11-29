@@ -982,12 +982,12 @@ impl App {
         self.sync_program_status();
     }
 
-    /// Answer a pending ask — the single reply path (every ask is a panel).
+    /// Answer a pending ask — the single reply path (a panel's `header: answer`
+    /// lines, or the cancel sentinel for an ask that carries no questions).
     ///
     /// The answer is a normal message carrying the ask's `tool_call_id` so the
-    /// backend resolves its waiter. The content is whatever the panel built:
-    /// `header: answer` lines.
-    fn reply_to_ask(&mut self, content: String, tool_call_id: String) {
+    /// backend resolves its waiter.
+    pub(super) fn reply_to_ask(&mut self, content: String, tool_call_id: String) {
         self.push_intent(AppIntent::SendMessage {
             content,
             tool_call_id: Some(tool_call_id),

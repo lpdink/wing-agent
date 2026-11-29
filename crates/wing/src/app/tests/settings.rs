@@ -426,6 +426,7 @@ fn an_ask_panel_keeps_its_reserved_key_contract() {
         vec![],
         vec![json!({
             "type": "ask",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-1",
             "questions": [{"id": "q", "header": "h", "question": "q?", "options": [{"label": "a"}]}],
         })],
@@ -472,6 +473,7 @@ fn paste_is_dropped_before_it_can_reach_a_queued_ask() {
         vec![],
         vec![json!({
             "type": "ask",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-paste",
             "questions": [{
                 "id": "q1",
@@ -521,6 +523,7 @@ fn an_ask_arriving_while_the_panel_is_open_waits_in_the_queue() {
         vec![],
         vec![json!({
             "type": "ask",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-9",
             "questions": [{
                 "id": "q1",

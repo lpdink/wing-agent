@@ -166,8 +166,6 @@ Question:
 Answer: wing run -r <sid> --tool-call-id <id> -p "<answer>"
 ```
 
-legacy 单问题 ask（Bash 危险命令确认）没有 header，那一行退化成 `- <question>  (y / n / yolo)`。
-
 ```
 [wing] scheduled wake (<spec>, #<n>)
 
@@ -223,7 +221,7 @@ wing run -p "..." [--no-notify] [--notify-to <SID>] [--notify-on done,ask] [--no
   `wing run` 的隐式默认两者皆无 → **静默关闭**，文本输出 `notify: off (no parent session)`。
 - `wing run` 的 notify 注册在 **发 prompt 之前**（子会话极快收口也漏不了），send 失败时
   best-effort 取消**本次新建**的触发器（响应 `created=false` = 只刷新了既有订阅，那一条不撤：
-  它是用户显式建立的，撤掉会连同配额与正文一起销毁）；注册失败（旧网关 / 网络 / `--notify-to` 指向子会话本身
+  它是用户显式建立的，撤掉会连同配额与正文一起销毁）；注册失败（网络 / `--notify-to` 指向子会话本身
   被 400 拦下）只 warn，`run` 不失败（与血缘的软机制同款）。
 - 改时间 / 改 prompt = 取消旧的再建一条（没有「编辑」语义）。
 - **stdio 参数过滤器**（`stdio::filter_unknown_args`）：`main.rs` 在 clap 之前按原始 argv

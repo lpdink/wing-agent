@@ -184,7 +184,7 @@ pub fn tool_call(tool_call_id: &str, tool_name: &str, args: Value) -> Value {
 
 pub fn tool_call_result(tool_call_id: &str, tool_name: &str, result: &str, success: bool) -> Value {
     json!({
-        "type": "tool_call_result","tool_media": [],
+        "type": "tool_call_result", "tool_media": [],
         "tool_call_id": tool_call_id,
         "tool_name": tool_name,
         "tool_args": {},
@@ -200,7 +200,7 @@ pub fn diff_content(
     new_text: &str,
 ) -> Value {
     json!({
-        "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+        "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
         "tool_call_id": tool_call_id,
         "path": path,
         "old_text": old_text,

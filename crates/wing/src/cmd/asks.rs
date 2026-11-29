@@ -267,6 +267,9 @@ fn format_asks(output: &AsksOutput) -> String {
     text.push_str(&format!("status:       {}\n", output.status));
     for ask in &output.asks {
         text.push_str(&format!("tool_call_id: {}\n", ask.tool_call_id));
+        if ask.questions.is_empty() {
+            text.push_str("  (no questions in this payload)\n");
+        }
         for question in &ask.questions {
             text.push_str(&format!(
                 "  [{}] {}\n",

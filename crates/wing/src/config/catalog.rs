@@ -509,7 +509,7 @@ fn preset_node() -> SettingNode {
 fn preset_doc(preset: ColorPreset) -> &'static str {
     match preset {
         ColorPreset::Auto => {
-            "跟随终端：启动时探测背景明暗，亮底用 light、暗底用 wing，探测不到用 wing（默认）"
+            "跟随终端：启动时探测背景明暗，亮底用 light、暗底用 dark，探测不到用 dark（默认）"
         }
         ColorPreset::Dark => "为暗底终端设计的 hex 灰阶 + cyan accent",
         ColorPreset::Light => "为亮底终端设计的同一套色相（白底校准）",
@@ -1848,7 +1848,7 @@ mod tests {
             ColorPreset::Dark
         );
         assert_eq!(
-            parse("colors:\n  preset: wing\n").colors.preset,
+            parse("colors:\n  preset: neon\n").colors.preset,
             ColorPreset::Auto,
             "不认识的拼写回落到 auto"
         );

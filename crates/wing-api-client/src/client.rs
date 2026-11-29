@@ -327,8 +327,8 @@ impl GatewayClient {
     /// （后端 `?parent=` 子集过滤，与 `?status=` / `?tag=` 同款语义——结果是
     /// 全量列表的子序列）。
     ///
-    /// 旧网关不识别该参数，会静默返回全量（仍是正确的超集：调用方按
-    /// `parent_session_id` 复核即可，`wing ps --parent` 就是这么做的）。
+    /// 响应仍可能是全量（正确的超集：调用方按 `parent_session_id` 复核即可，
+    /// `wing ps --parent` 就是这么做的）。
     pub async fn list_sessions_with_parent(
         &self,
         parent: Option<&str>,
@@ -1040,6 +1040,7 @@ mod tests {
     }
 
     const SCHEMA_BODY: &str = r#"{"version":"0.4.1","config_path":"/tmp/config.yaml",
+        "groups":[],
         "root":{"key":"config","path":"config","title":"Wing","doc":"d","kind":"object"}}"#;
     const GET_BODY: &str = r#"{"values":{"gateway":{"port":32523}},"secrets":{},
         "fingerprint":"sha256:abc","problems":[],"setup_mode":false,
@@ -1049,9 +1050,10 @@ mod tests {
         "fingerprint":null}"#;
     const SET_REFUSED_BODY: &str = r#"{"ok":false,"fingerprint":"sha256:abc",
         "problems":[{"path":"providers[0].api_key","kind":"missing_required",
-        "message":"必填","hint":"在面板里填一个密钥"}],"changed":[],"restart_required":[]}"#;
+        "message":"必填","hint":"在面板里填一个密钥"}],"changed":[],"restart_required":[],
+        "warnings":[]}"#;
     const SET_OK_BODY: &str = r#"{"ok":true,"fingerprint":"sha256:fff",
-        "setup_mode_exited":true,"backup_path":"/tmp/config.yaml.bak"}"#;
+        "setup_mode_exited":true,"backup_path":"/tmp/config.yaml.bak","warnings":[]}"#;
 
     #[tokio::test]
     async fn settings_endpoints_hit_the_frozen_paths_and_bodies() {
@@ -1377,7 +1379,7 @@ mod tests {
             resp.sessions[0].model_display_name.as_deref(),
             Some("DeepSeek Flash")
         );
-        // 缺省字段不炸（旧网关 / 重建条目缺 archived_at）。
+        // 缺省字段不炸（重建条目可能缺 archived_at）。
         assert_eq!(resp.sessions[1].archived_at, None);
 
         let recorded = server.recorded();
@@ -1589,7 +1591,7 @@ mod tests {
         );
     }
 
-    /// 老网关的形状（`range` 只有两个键、`rows` 空）也必须解析得动：`data_since` 缺席 = None。
+    /// 最小形状（`range` 只有两个键、`rows` 空）也必须解析得动：`data_since` 缺席 = None。
     #[tokio::test]
     async fn get_usage_tolerates_a_response_without_data_since() {
         const BARE: &str = r#"{"range":{"since":"2026-08-03","until":"2026-10-23"},

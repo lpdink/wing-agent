@@ -47,7 +47,8 @@ pub enum State {
 /// [`State::Blocked`] — the spec ignores it on other states).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
-    /// Approval to do something (e.g. a dangerous Bash command).
+    /// Approval to do something. Part of the spec's vocabulary; wing asks are
+    /// all typed answers today, so nothing reports this kind yet.
     Permission,
     /// The user must type an answer.
     Question,

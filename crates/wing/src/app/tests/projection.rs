@@ -776,11 +776,11 @@ fn test_session_state_changed_prefers_display_name_and_tolerates_absent() {
 
 #[test]
 fn test_session_state_changed_falls_back_to_the_local_label_when_omitted() {
-    // Old gateway: `/api/models` already ships the declared label, but
-    // `session_state_changed` predates the field. The label the user has
-    // already seen (optimistic toast / status) must not be dropped to the raw
-    // call name just because the event cannot carry it — and no label may be
-    // invented for models the snapshot does not know.
+    // `/api/models` already ships the declared label, but an event may arrive
+    // without it. The label the user has already seen (optimistic toast /
+    // status) must not be dropped to the raw call name just because this frame
+    // cannot carry it — and no label may be invented for models the snapshot
+    // does not know.
     let mut app = test_app();
     app.status.provider = Some("qoder".into());
     app.model_sources = vec![model_group_with_labels(
@@ -872,8 +872,10 @@ fn test_sync_clears_stale_ask_panels_before_replay() {
     // it) and re-registered.
     let events = vec![serde_json::json!({
         "type": "ask",
+        "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-live",
-        "questions": [{"id": "q1", "question": "proceed?", "choices": []}],
+        "questions": [{"id": "q1", "question": "proceed?",
+                       "options": [{"label": "y"}, {"label": "n"}]}],
     })];
     app.handle_event(sync_event(vec![], None, vec![], events, None));
     assert_eq!(
@@ -899,7 +901,8 @@ fn test_sync_diff_anchors_to_uncommitted_tool_call() {
         "tool_calls": [{"id": "tc-edit", "name": "Edit", "arguments": {"path": "main.rs"}}],
     });
     let events = vec![serde_json::json!({
-        "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+        "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+        "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "path": "main.rs",
         "old_text": null,
         "new_text": "fn main() {}",
@@ -1019,10 +1022,12 @@ fn test_sync_three_segment_mixed_order() {
     let events = vec![
         serde_json::json!({
             "type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "b", "old_text": null,
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "new_text": "B", "tool_call_id": "tc-b",
         }),
         serde_json::json!({
             "type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "a", "old_text": null,
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "new_text": "A", "tool_call_id": "tc-a",
         }),
     ];
@@ -1189,6 +1194,7 @@ fn test_replay_matches_live_cell_sequence_after_an_anchored_diff() {
         vec![],
         vec![serde_json::json!({
             "type": "diff_content", "old_start_line": 1, "new_start_line": 1, "path": "a.rs", "old_text": "old",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "new_text": "new", "tool_call_id": "tc-edit",
         })],
         None,
@@ -1210,6 +1216,7 @@ fn test_sync_replays_pending_ask_answerable() {
     let mut app = test_app();
     let events = vec![serde_json::json!({
         "type": "ask",
+        "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-1",
         "questions": [{"id": "q1", "question": "proceed?", "options": [{"label": "y"}, {"label": "n"}]}],
     })];
@@ -1277,12 +1284,54 @@ fn test_live_ask_event_renders_and_registers_a_panel() {
 }
 
 #[test]
+fn an_ask_without_questions_is_answered_cancelled() {
+    // Nothing to answer: an empty form would take the keyboard and reply with an
+    // empty string (invalid option → the backend re-asks). Answering cancelled
+    // resolves the waiter, so the turn cannot hang until the feedback timeout.
+    use crate::shared::panels::ask::ASK_CANCEL_CONTENT;
+
+    let mut app = test_app();
+    app.handle_event(WingEvent::Ask {
+        tool_call_id: "ask-empty".into(),
+        questions: Vec::new(),
+        meta: event_meta(),
+    });
+    assert!(app.ask_panels.is_empty(), "no panel, no keyboard takeover");
+    assert_eq!(app.modal_owner(), None);
+    assert!(!cell_kinds(&app).contains(&"ask"), "nothing rendered");
+    assert!(
+        matches!(
+            app.chat.cells.last().map(|c| c.cell()),
+            Some(ChatCell::WarningMessage(text)) if text.contains("without questions")
+        ),
+        "the user is told why the ask was not shown"
+    );
+    let sent = app
+        .drain_intents()
+        .into_iter()
+        .find_map(|intent| match intent {
+            AppIntent::SendMessage {
+                content,
+                tool_call_id,
+                ..
+            } => Some((content, tool_call_id)),
+            _ => None,
+        });
+    assert_eq!(
+        sent,
+        Some((ASK_CANCEL_CONTENT.to_string(), Some("ask-empty".into()))),
+        "the waiter is resolved with the cancel sentinel"
+    );
+}
+
+#[test]
 fn test_sync_replays_a_pending_ask_as_an_answerable_panel() {
     // A pending ask arrives again on resume; replay builds the same panel the
     // live path does, so the card is answerable through the same channel.
     let mut app = test_app();
     let events = vec![serde_json::json!({
         "type": "ask",
+        "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-2",
         "questions": [{
             "id": "q1",
@@ -1942,7 +1991,12 @@ fn a_remote_tool_result_releases_its_ask_while_other_asks_remain() {
         app.handle_event(user_input_event(
             "ask",
             json!({
-                "tool_call_id": id, "question": "Allow?", "required": true, "choices": ["y", "n"]
+                "tool_call_id": id,
+                "questions": [{
+                    "id": "q1",
+                    "question": "Allow?",
+                    "options": [{"label": "y"}, {"label": "n"}],
+                }],
             }),
         ));
     }
@@ -1966,7 +2020,8 @@ fn a_remote_tool_result_releases_its_ask_while_other_asks_remain() {
     assert!(app.turn.working);
     assert_eq!(app.ask_panels.len(), 1);
     assert_eq!(app.ask_panels[0].tool_call_id, "still-open");
-    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Enter)); // commit the highlighted option
+    app.handle_key(key(KeyCode::Enter)); // Submit
     assert!(app.drain_intents().iter().any(|intent| matches!(intent, AppIntent::SendMessage { tool_call_id: Some(id), .. } if id == "still-open")));
 }
 

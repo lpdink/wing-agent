@@ -23,7 +23,7 @@ use super::doc::Root;
 pub struct GroupAnchor {
     /// 这一组属于哪个根（决定右栏读哪份文档 / 哪棵目录）。
     pub root: Root,
-    /// 稳定标识（后端 `groups[].id`；兜底推导时是合成 id）。
+    /// 稳定标识（后端 `groups[].id`；孤儿兜底锚点是合成 id）。
     pub id: String,
     /// 显示名。
     pub title: String,

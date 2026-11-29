@@ -159,8 +159,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
                 gateway.notify(HttpEvent::Interrupt);
                 r#"{"ok":true}"#.to_string()
             }
-            // subscribe / unsubscribe 等：无需特判，回通用 ok。
-            // 预检读的配置状态（最新网关恒提供它）。
+            // 预检读的配置状态（网关恒提供它）。
             "/api/settings/status" => {
                 r#"{"valid":true,"setup_mode":false,"problems":[],"fingerprint":"fp-1"}"#
                     .to_string()

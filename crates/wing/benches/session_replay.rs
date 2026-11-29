@@ -413,7 +413,7 @@ fn diff_event(rng: &mut Rng, tool_call_id: &str, path: &str) -> Value {
         }
     }
     json!({
-        "type": "diff_content","old_start_line": 1, "new_start_line": 1,
+        "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
         "path": path,
         "old_text": old_text,
         "new_text": new_text,
@@ -559,7 +559,6 @@ fn payload(n: usize) -> Payload {
             "header": "跑测试",
             "options": [{"label": "只跑这一档"}, {"label": "全部"}],
         }],
-        "required": true,
         "created_at": "2026-01-01T00:00:00+00:00",
         "session_id": "bench-session",
         "request_id": "req-0002",

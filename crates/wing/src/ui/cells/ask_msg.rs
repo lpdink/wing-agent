@@ -155,8 +155,7 @@ fn ask_tab_bar(panel: &AskPanel, palette: &ThemePalette) -> Line<'static> {
 // ── Option rows ──────────────────────────────────────────────────
 
 /// Option rows of the current question, windowed (the cursor row stays
-/// centered while scrolling). In `RequiredChoice` mode there is no free-form
-/// row — the rows are only the options.
+/// centered while scrolling), plus the free-form row that always closes them.
 fn option_rows(
     panel: &AskPanel,
     palette: &ThemePalette,
