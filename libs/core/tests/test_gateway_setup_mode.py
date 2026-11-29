@@ -37,7 +37,7 @@ providers:
   - name: local
     base_url: http://127.0.0.1:1/v1
     api_key: k
-    models: [m]
+    models: [{name: m}]
 agents:
   - name: default
     model: m
@@ -54,7 +54,7 @@ providers:
   - name: ok
     base_url: http://127.0.0.1:1/v1
     api_key: k
-    models: [m]
+    models: [{name: m}]
 agents:
   - name: default
     model: nope
@@ -74,7 +74,7 @@ GOOD_DOCUMENT = {
             "name": "p",
             "base_url": "http://127.0.0.1:1/v1",
             "api_key": "k",
-            "models": ["m"],
+            "models": [{"name": "m"}],
         }
     ],
     "agents": [{"name": "default", "model": "m"}],
@@ -708,7 +708,7 @@ class TestUnparseableFileRepair:
                     "name": "p",
                     "base_url": "http://127.0.0.1:1/v1",
                     "api_key": None,  # 面板在「保留」语义下发的就是 null
-                    "models": ["m"],
+                    "models": [{"name": "m"}],
                 }
             ],
             "agents": [{"name": "default", "model": "m"}],

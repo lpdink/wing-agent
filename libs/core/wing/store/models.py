@@ -50,8 +50,7 @@ class SessionUsage(BaseModel):
       可直接断言的下界，账本不另存派生值（命中率 =
       ``cached_tokens / prompt_tokens`` 同理）。
 
-    全字段非负整数、缺省 0：旧会话（引入前落盘、字段缺失）读出的就是零，
-    不回填、不发明数字。
+    全字段非负整数、缺省 0：字段缺失读出的就是零，不回填、不发明数字。
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -116,7 +115,7 @@ class SessionMetadata(BaseModel):
       ``error_during_execution`` / ``error_max_turns``，逐字透传不收敛）。写点搭回合收口的 usage
       flush 便车（每轮零新增写盘，见 ``Session._on_usage_event``）；下一次收口覆盖，两轮之间反映
       上一轮。**中断不写**（中断沿 CancelledError 路径收场、不发 ``turn_result``——用户主动停止
-      不是交付），因此字段只在真的收口过时才有值，旧会话读出 None。跨进程事实：落盘于
+      不是交付），因此字段只在真的收口过时才有值；从未收口读出 None。跨进程事实：落盘于
       ``metadata.json``，未加载 / 已逐出的会话读列表同样可得。
     """
 

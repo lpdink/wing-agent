@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn test_rich_row_without_a_workspace_says_so() {
-        // 老会话 / 无 workspace：显式占位，而不是一段空白（那看起来像渲染失败）。
+        // 无 workspace：显式占位，而不是一段空白（那看起来像渲染失败）。
         let row = session_row_at(SessionStatus::Idle, "07-22 21:41", "t", "", false);
         let (line1, _) = rich_lines(&row, "", 40);
         assert_eq!(line1, " ● (no workspace) [07-22 21:41]");

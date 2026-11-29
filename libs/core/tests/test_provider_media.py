@@ -81,7 +81,7 @@ def openai_cfg(**overrides: Any) -> ProviderConfig:
         "explicit_cache_mode": False,
         "models": [
             ModelSpec(name=VISION_MODEL, capabilities=ModelCapabilities(vision=True)),
-            TEXT_MODEL,
+            ModelSpec(name=TEXT_MODEL),
         ],
     }
     base.update(overrides)
@@ -97,7 +97,7 @@ def anthropic_cfg(**overrides: Any) -> ProviderConfig:
         "explicit_cache_mode": False,
         "models": [
             ModelSpec(name=VISION_MODEL, capabilities=ModelCapabilities(vision=True)),
-            TEXT_MODEL,
+            ModelSpec(name=TEXT_MODEL),
         ],
     }
     base.update(overrides)

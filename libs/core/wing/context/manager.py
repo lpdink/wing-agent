@@ -914,7 +914,7 @@ class ContextManager:
         过滤策略归属后端单点（前端只做能力分发，不编码"某类不得渲染"）：
         - 仅事实类事件（`FACT_EVENTS`，与 persist 标记同处一文件）下发；
           存量日志里已写入的孪生记录（tool_call_result / llm_call_metrics）
-          能加载进链但不在集合中，自然不下发（零迁移，前向容忍）；
+          能加载进链但不在集合中，自然不下发；
         - `AskEvent` 额外按 `pending_ask_ids` 过滤——只下发**仍挂起**的提问
           （已答/已失效的 ask 重放会渲染出活的 Ask 卡，用户回答进虚空）。
           pending_ask_ids 为 None 时不下发任何 ask（调用方未提供待答集合）。

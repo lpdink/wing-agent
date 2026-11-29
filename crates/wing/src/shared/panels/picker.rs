@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn missing_or_blank_id_falls_back_to_the_first_page() {
-        // 旧会话（metadata 无 id）：没有可匹配的引用词 → 无标记（不发明 id）。
+        // id 缺失（metadata 无 id）：没有可匹配的引用词 → 无标记（不发明 id）。
         let panel = ModelPanel::new(same_name_sources(), None);
         assert_eq!(panel.current_page(), 0);
         assert_eq!(panel.cursor(), 0);

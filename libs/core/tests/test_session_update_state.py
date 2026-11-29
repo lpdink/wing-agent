@@ -132,7 +132,7 @@ class TestModelDisplayName:
                     api_key="k",
                     models=[
                         ModelSpec(name="fancy", display_name="Fancy Flash"),
-                        "plain",
+                        ModelSpec(name="plain"),
                     ],
                 )
             ],

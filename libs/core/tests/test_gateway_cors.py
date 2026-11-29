@@ -26,7 +26,7 @@ providers:
   - name: local
     base_url: https://api.example.com
     api_key: sk-test
-    models: [m1]
+    models: [{name: m1}]
 agents:
   - name: default
     model: m1
@@ -210,7 +210,7 @@ providers:
   - name: local
     base_url: https://api.example.com
     api_key: sk-test
-    models: [m1]
+    models: [{name: m1}]
 agents:
   - name: default
     model: m1

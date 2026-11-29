@@ -1568,7 +1568,7 @@ class TestModelsCatalogFromConfig:
                     base_url="http://localhost:1/v1",
                     api_key="k",
                     models=[
-                        "dfmodel",
+                        ModelSpec(name="dfmodel"),
                         ModelSpec(
                             name="dfmodel-2026",
                             display_name="DeepSeek-Flash",
@@ -2882,7 +2882,7 @@ class TestRealRuntimeGates:
                     name="p",
                     base_url="http://x",
                     api_key="k",
-                    models=["a-name"],
+                    models=[{"name": "a-name"}],
                 )
             ],
             agents=[

@@ -42,7 +42,6 @@ from .problems import (
     ConfigProblem,
     ProblemKind,
     cross_field_problems,
-    model_name_message,
 )
 from .spec import ApplyScope
 
@@ -716,7 +715,7 @@ def _translate_errors(
             else ProblemKind.INVALID_VALUE
         )
         info = _loc_info(loc)
-        path = _rehome_bare_model_name(loc, message, raw) or info.path
+        path = info.path
         translated.append(
             (info, ConfigProblem(path=path or None, kind=kind, message=message))
         )
@@ -759,7 +758,7 @@ def _loc_info(loc: tuple[Any, ...]) -> _LocInfo:
 
     union 成员标签的识别**不硬编码类型名**：从 ``Config.model_fields`` 出发维护
     「当前位置的候选模型集合」——是候选模型的字段就追加并下钻，否则按类名过滤候选集合
-    后跳过（pydantic 对 ``list[str | ModelSpec]`` 的每个成员各报一条错误，
+    后跳过（pydantic 对 union 列表的每个成员各报一条错误，
     标签是成员不是字段）。实测标签形如 ``('providers', 0, 'models', 0, 'str')`` /
     ``(..., 'ModelSpec', 'name')``。
     """
@@ -803,42 +802,6 @@ def _collect_models(annotation: Any, out: list[type[BaseModel]]) -> None:
         return
     for arg in get_args(annotation):
         _collect_models(arg, out)
-
-
-def _rehome_bare_model_name(
-    loc: tuple[Any, ...], message: str, raw: dict[str, Any]
-) -> str | None:
-    """裸字符串形态的调用名非法时，pydantic 把 ``loc`` 记成 ``providers[i].name``。
-
-    归到 **``providers[i].models``（列表级）**——pydantic 没给出下标，猜下标会指错行。
-    用文案精确区分「provider 名非法」与「模型名非法」：两者共享同一个 loc，
-    但只有后者的文案等于 ``model_name_message(裸字符串)``。
-    """
-    if (
-        len(loc) < 3
-        or loc[-1] != "name"
-        or not isinstance(loc[-2], int)
-        or loc[-3] != "providers"
-    ):
-        return None
-    index = loc[-2]
-    providers = raw.get("providers")
-    if not isinstance(providers, list) or index >= len(providers):
-        return None
-    provider = providers[index]
-    models = provider.get("models") if isinstance(provider, dict) else None
-    if not isinstance(models, list):
-        return None
-    if not any(
-        isinstance(item, str) and model_name_message(item) == message for item in models
-    ):
-        return None
-    return f"providers[{index}].models"
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 差异（保存回执的 changed / restart_required）
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 def changed_paths(

@@ -56,7 +56,7 @@ providers:
     protocol: grpc
     base_url: http://127.0.0.1:1/v1
     api_key: probe-key
-    models: [{SETUP_MODEL}]
+    models: [{{name: {SETUP_MODEL}}}]
 agents:
   - name: default
     model: nope
@@ -247,7 +247,7 @@ providers:
   - name: probe
     base_url: http://127.0.0.1:1/v1
     api_key: probe-key
-    models: [{SETUP_MODEL}]
+    models: [{{name: {SETUP_MODEL}}}]
 agents:
   - name: default
     model: {SETUP_MODEL}

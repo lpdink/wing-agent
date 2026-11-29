@@ -26,10 +26,10 @@ from wing_probe import Probe, Turn
 LABELED_MODEL = "probe/display-labeled"
 PLAIN_MODEL = "probe/display-plain"
 
-#: provider 静态声明：一个带展示名，一个只有调用名（字符串形态）。
+#: provider 静态声明：一个带展示名，一个只有调用名。
 PROBE_PROVIDER = "probe"
 LABELED_SPEC = {"name": LABELED_MODEL, "display_name": "Labeled Flash"}
-PLAIN_SPEC = PLAIN_MODEL
+PLAIN_SPEC = {"name": PLAIN_MODEL}
 
 DISPLAY_NAME = "Labeled Flash"
 

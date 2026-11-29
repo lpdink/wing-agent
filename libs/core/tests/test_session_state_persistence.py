@@ -223,7 +223,7 @@ class TestProviderResetKeepsSessionSwitches:
                     base_url="https://a.example.com",
                     api_key="k",
                     max_retries=3,
-                    models=["gpt-4"],
+                    models=[{"name": "gpt-4"}],
                 )
             ],
             agents=[AgentConfig(name="default", model="gpt-4")],

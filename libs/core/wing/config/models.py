@@ -71,11 +71,7 @@ class ModelCapabilities(BaseModel):
 
 
 class ModelSpec(BaseModel):
-    """models 列表项的对象形态（新声明协议）。
-
-    字符串形态（存量）等价于只有 name 的 ModelSpec——两种形态经
-    ProviderConfig.model_specs() / model_names() 统一出口消费。
-    """
+    """models 列表项的唯一声明形态：`name` 必填，`id` 缺省时等于 `name`。"""
 
     model_config = ConfigDict(extra="ignore")
     """extra="ignore"：未来新增字段由新版本消费，旧版本忽略未知键。"""
@@ -139,7 +135,7 @@ class ModelSpec(BaseModel):
         ``find_model()`` 按 trim 后的键查表——name 若带空白，id 空间就会出现
         「查不到自己声明」的破洞（加载说合法、解析说未知），或把请求静默落到
         另一个模型上。文案的唯一实现在 ``problems.model_name_message``
-        （跨字段检查与裸字符串形态共用它，不许抄两份）。
+        （跨字段检查共用它，不许抄两份）。
         """
         message = model_name_message(v)
         if message is not None:
@@ -308,11 +304,11 @@ class ProviderConfig(BaseModel):
         apply=ApplyScope.HOT,
         default="2023-06-01",
     )
-    models: list[str | ModelSpec] = S(
+    models: list[ModelSpec] = S(
         doc="模型声明（目录的唯一来源）",
         notes=(
-            "三种形态：裸字符串（id=name）/ 对象（id=name）/ 对象带显式 id。\n"
-            "对象形态可声明展示名 / 描述 / 能力 / 上下文窗口（context_window_tokens、"
+            "每项是对象：`name` 必填，`id` 缺省时等于 `name`。\n"
+            "可声明展示名 / 描述 / 能力 / 上下文窗口（context_window_tokens、"
             "keep_recent_tokens——压缩阈值的唯一来源）。\n"
             "没有远端 /models 发现；至少声明一个。"
         ),
@@ -366,15 +362,11 @@ class ProviderConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_model_declarations(self) -> "ProviderConfig":
-        """同一 provider 内实际调用名不得重复（对象/字符串混排也查）。
+        """同一 provider 内实际调用名不得重复。
 
         重复声明在运行期表现为「同一模型两套能力/展示」，属配置错误，必须在
         解析期报错。dup 检查体在 ``problems.provider_model_problems``（同一份实现，
         Config 级检查共用），这里只 raise 第一个 problem 的文案。
-
-        ``model_names()`` 那一行是**裸字符串形态**的调用名守门（非空 / 无首尾空白）：
-        对象形态由 ``ModelSpec`` 的字段校验器负责，字符串形态今天经「包装成
-        ``ModelSpec``」触发同一校验器——保留原路径，错误文案与 loc 因此逐字不变。
         """
         self.model_names()
         problems = provider_model_problems(self)
@@ -383,14 +375,12 @@ class ProviderConfig(BaseModel):
         return self
 
     def model_specs(self) -> list[ModelSpec]:
-        """按声明序返回声明项（字符串形态包装为等价 ModelSpec）。"""
-        return [
-            m if isinstance(m, ModelSpec) else ModelSpec(name=m) for m in self.models
-        ]
+        """按声明序返回声明项。"""
+        return list(self.models)
 
     def model_names(self) -> list[str]:
-        """按声明序返回实际调用名（字符串与对象两种形态的统一出口）。"""
-        return [spec.name for spec in self.model_specs()]
+        """按声明序返回实际调用名。"""
+        return [spec.name for spec in self.models]
 
     def find_model(self, name: str) -> ModelSpec | None:
         """按**调用名**查声明（运行期口径：agent 持有的是调用名）；未声明返回 None。
@@ -418,7 +408,7 @@ def resolve_model_capabilities(
 ) -> ModelCapabilities:
     """解析模型的能力声明（读图门禁与请求期投影的唯一入口）。
 
-    未声明（含字符串形态 / 不在列表内）= 全 false 的安全默认；不做名字启发式。
+    未声明（不在列表内）= 全 false 的安全默认；不做名字启发式。
     """
     spec = provider_cfg.find_model(model)
     return spec.capabilities if spec is not None else ModelCapabilities()
@@ -429,7 +419,7 @@ def resolve_model_display_name(
 ) -> str | None:
     """解析模型的展示名（对前端下发 ``model_display_name`` 的唯一出口）。
 
-    未声明（含字符串形态 / 不在列表内）/ 声明为空串或纯空白 = 无展示名
+    未声明（不在列表内）/ 声明为空串或纯空白 = 无展示名
     （None），前端回落实际调用名。不做名字启发式。
 
     ``provider_cfg`` 为 None（provider 名不可解析）= 无展示名。
@@ -894,8 +884,8 @@ class Config(BaseModel):
         notes=(
             "至少一个；providers[].models 声明的 id 是全局唯一的模型引用词。\n"
             "每个 provider 声明协议（openai / anthropic）、端点与凭据；models 至少一个\n"
-            "（没有远端 /models 发现），三条声明形态：\n"
-            "  - dfmodel                        # 裸字符串：id = 调用名\n"
+            "（没有远端 /models 发现），每项是对象：\n"
+            "  - name: dfmodel                    # id 缺省 = 调用名\n"
             "  - name: dfmodel-2026             # 对象：id = name\n"
             "    display_name: DeepSeek-Flash\n"
             "  - id: ds-flash                   # 显式 id（全局唯一引用词）\n"
@@ -911,7 +901,8 @@ class Config(BaseModel):
             "    api_key: sk-ant-xxx\n"
             '    anthropic_version: "2023-06-01"\n'
             "    max_tokens: 8192\n"
-            "    models: [claude-sonnet-4-20250514]\n"
+            "    models:  # 每项是对象\n"
+            "      - name: claude-sonnet-4-20250514\n"
             "    extra_body: {thinking: {type: enabled, budget_tokens: 4096}}"
         ),
         apply=ApplyScope.NEXT_SESSION,

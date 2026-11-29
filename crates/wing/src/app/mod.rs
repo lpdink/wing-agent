@@ -1620,7 +1620,7 @@ pub async fn run_app(
                         Ok(recovery) => {
                             recovery_pending = false;
                             app.clear_toast();
-                            // 归档会话：新会话可用，但老会话要用户自己恢复——
+                            // 归档会话：新会话可用，但归档会话要用户自己恢复——
                             // 提示由 `Recovery::notice` 给出（带可复制的命令）。
                             app.show_toast(recovery.notice(&lost_session).unwrap_or_else(|| {
                                 Toast::info("Reconnected!", std::time::Duration::from_secs(2))

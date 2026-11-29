@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory(prefix="wing-runtime-probe-") as tmp:
         "  - name: probe\\n"
         "    base_url: http://127.0.0.1:1/v1\\n"
         "    api_key: probe-key\\n"
-        "    models: [probe-model]\\n"
+        "    models: [{name: probe-model}]\\n"
         "agents:\\n"
         "  - name: default\\n"
         "    model: probe-model\\n"

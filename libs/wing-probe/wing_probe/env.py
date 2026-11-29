@@ -284,30 +284,35 @@ def model_declaration_name(entry: str | Mapping[str, Any]) -> str:
     return entry if isinstance(entry, str) else str(entry.get("name") or "")
 
 
+def _model_declaration(entry: str | Mapping[str, Any]) -> dict[str, Any]:
+    """场景声明 → 对象形态（字符串是 probe 的场景简写，不是配置格式）。"""
+    return {"name": entry} if isinstance(entry, str) else dict(entry)
+
+
 def resolve_model_declarations(
     *,
     model: str,
     models: Sequence[str | Mapping[str, Any]] | None,
-) -> list[str | Mapping[str, Any]]:
+) -> list[dict[str, Any]]:
     """``providers[0].models`` 的最终声明（模板 model 一定落在 id 空间里）。
 
     组合规则（新世界：``agents[].model`` 必须 ∈ id 空间，否则网关启动即失败）：
 
     1. ``models is None`` → ``[model]``：模板 model 自己就是唯一声明（缺省 id = name）；
-    2. 显式声明 → 原样保留；模板 ``model`` 既不在声明的 effective id 集合、也不在
-       调用名集合里时，末尾**追加**字符串形态的 ``model``（id = name = model）。
+    2. 显式声明 → 转成对象形态保留；模板 ``model`` 既不在声明的 effective id 集合、
+       也不在调用名集合里时，末尾**追加** ``{"name": model}``（id = name = model）。
 
     第 2 条的「也不在调用名集合」是一个边界：场景若已声明了同名调用名但给了别的 id，
     追加会撞 ``duplicate model name``（后端拒绝，报错比真实问题更误导），此时不追加
     ——网关会以 ``unknown model id '<model>'`` 明说模板 model 不落在 id 空间。
     """
     if models is None:
-        return [model]
-    declared: list[str | Mapping[str, Any]] = list(models)
+        return [{"name": model}]
+    declared = [_model_declaration(entry) for entry in models]
     ids = {model_declaration_id(entry) for entry in declared}
     names = {model_declaration_name(entry) for entry in declared}
     if model not in ids and model not in names:
-        declared.append(model)
+        declared.append({"name": model})
     return declared
 
 
@@ -331,7 +336,7 @@ def bind_model_windows(
     *,
     context_window_tokens: int,
     keep_recent_tokens: int,
-) -> list[str | Mapping[str, Any]]:
+) -> list[dict[str, Any]]:
     """把上下文窗口旋钮写进模型声明（对象形态）。
 
     模型级是窗口 / 保留区的唯一配置来源（agent 段不再有它们）：旋钮偏离产品默认值
@@ -342,23 +347,14 @@ def bind_model_windows(
     旋钮对的合法性由 :func:`check_window_knobs` 先拦（单侧偏离的坏配置不会产出）。
     """
     check_window_knobs(context_window_tokens, keep_recent_tokens)
+    normalized = [_model_declaration(entry) for entry in declarations]
     if (
         context_window_tokens == DEFAULT_CONTEXT_WINDOW_TOKENS
         and keep_recent_tokens == DEFAULT_KEEP_RECENT_TOKENS
     ):
-        return list(declarations)
-    bound: list[str | Mapping[str, Any]] = []
-    for entry in declarations:
-        if isinstance(entry, str):
-            bound.append(
-                {
-                    "name": entry,
-                    "context_window_tokens": context_window_tokens,
-                    "keep_recent_tokens": keep_recent_tokens,
-                }
-            )
-            continue
-        merged = dict(entry)
+        return normalized
+    bound: list[dict[str, Any]] = []
+    for merged in normalized:
         merged.setdefault("context_window_tokens", context_window_tokens)
         merged.setdefault("keep_recent_tokens", keep_recent_tokens)
         window = merged["context_window_tokens"]

@@ -279,7 +279,7 @@ async def test_sweep_archives_expired_sessions_with_pin_exemption(probe: Probe) 
     """自动 sweep：过期的磁盘会话归档、pin 豁免、**内存中的会话不动**。
 
     内存豁免是「sweep 只管不在工作集里的会话」的口径：用户刚 resume 打开的
-    旧会话不能被后台从脚下收走（resume 刻意不写 metadata——"空转 resume 零
+    已打开的会话不能被后台从脚下收走（resume 刻意不写 metadata——"空转 resume 零
     写盘"是既有不变量——所以年龄刷新这条路走不通，靠"在内存"这条规则保护）。
     逐出（release）之后它重新是磁盘会话，下一轮 sweep 按磁盘年龄照常收走。
     """

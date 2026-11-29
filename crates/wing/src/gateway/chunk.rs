@@ -204,7 +204,7 @@ impl Reassembler {
 
         match serde_json::from_str::<WingEvent>(text) {
             // 未知类型是分片的入口信号（`WingEvent` 有 `#[serde(other)]` 兜底，
-            // 未知 type 不会解析失败）；不是信封就按老行为放行。
+            // 未知 type 不会解析失败）；不是信封就按既有行为放行。
             Ok(WingEvent::Unknown) => match ChunkEnvelope::parse(text) {
                 Some(env) => self.start(env),
                 None => Outcome::Deliver(vec![WingEvent::Unknown]),
@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn unknown_event_still_passes_through() {
-        // 未知类型不是分片信封 → 必须按老行为放行（未来事件类型不能被吞掉）。
+        // 未知类型不是分片信封 → 必须按既有行为放行（未来事件类型不能被吞掉）。
         let mut r = Reassembler::default();
         let raw =
             json!({"type": "future_event", "x": 1, "created_at": META.0, "request_id": META.1})

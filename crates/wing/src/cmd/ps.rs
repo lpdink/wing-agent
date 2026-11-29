@@ -759,12 +759,12 @@ fn print_session_info(info: &SessionInfoResponse, usage: Option<&InfoUsage>) {
 
 /// `usage:` 块（与 `wing usage --session <sid>` 同源：都是同一个端点的同一份度量）。
 ///
-/// 流水全 0 的会话（老会话 / 审计上线前）**不写一排 0**：改写一行 `—` 并回落到会话
+/// 流水全 0 的会话（无审计流水）**不写一排 0**：改写一行 `—` 并回落到会话
 /// 账本（`SessionInfoResponse.usage`），否则「没有读数」会被读成「一次都没用过」。
 fn format_usage_block(block: &InfoUsage, ledger: Option<&SessionUsage>) -> String {
     let own = &block.own;
     if !own.has_flow() {
-        // 自身没有流水（老会话 / 审计上线前建的）：写一排 0 会被读成「一次都没用过」。
+        // 自身没有流水（无审计流水）：写一排 0 会被读成「一次都没用过」。
         let note = ledger
             .filter(|ledger| ledger.turns > 0 || ledger.llm_calls > 0 || ledger.tool_calls > 0)
             .map(|ledger| {
@@ -820,7 +820,7 @@ fn format_usage_block(block: &InfoUsage, ledger: Option<&SessionUsage>) -> Strin
 /// `messages:` 行：**会话账本优先**，流水回退，两者都没有写 `—`。
 ///
 /// 审计的 `audit_user_message` 是后加的表：存量会话的流水是 0，而账本
-/// （`metadata.usage.user_messages`）从第一天就在记。只读流水会让老会话显示成
+/// （`metadata.usage.user_messages`）从第一天就在记。只读流水会让无审计流水的会话显示成
 /// 「一条消息都没说过」。反过来账本也可能缺（memory 后端 / 建账前的历史），
 /// 所以两者都没有时才写 `—`（不写 0）。
 fn messages_text(own: &UsageMeasures, ledger: Option<&SessionUsage>) -> String {

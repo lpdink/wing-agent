@@ -1007,7 +1007,7 @@ async fn session_list_maps_filters_and_paginates() {
     gateway.set_sessions(vec![
         session_row(
             "s-old",
-            Some("旧会话"),
+            Some("既有会话"),
             Some(&workspace),
             Some("2026-01-02T03:04:05.123456"),
         ),
@@ -1038,7 +1038,7 @@ async fn session_list_maps_filters_and_paginates() {
             let entry = &all.sessions[0];
             assert_eq!(entry.session_id.to_string(), "s-old");
             assert_eq!(entry.cwd.to_string_lossy(), ws);
-            assert_eq!(entry.title.as_deref(), Some("旧会话"));
+            assert_eq!(entry.title.as_deref(), Some("既有会话"));
             let updated_at = entry.updated_at.as_deref().expect("updatedAt 已转换");
             let parsed = chrono::DateTime::parse_from_rfc3339(updated_at)
                 .unwrap_or_else(|err| panic!("updatedAt 必须是 RFC3339: {updated_at} ({err})"));
@@ -1112,7 +1112,7 @@ async fn session_load_replays_before_the_response_and_resume_skips_it() {
     gateway.set_commands(commands_catalog(&[("model", "Switch the model", "")]));
     gateway.add_resumable("s-old", Some(&workspace));
     gateway.set_session_state("s-old", Some("echo-1"), "fake", "echo-1", Some("Echo One"));
-    gateway.set_session_info("s-old", Some("旧会话"), 321, 262_144);
+    gateway.set_session_info("s-old", Some("既有会话"), 321, 262_144);
 
     let a_path = format!("{workspace}/src/a.rs");
     let b_path = format!("{workspace}/src/b.rs");
@@ -1225,7 +1225,7 @@ async fn session_load_replays_before_the_response_and_resume_skips_it() {
                 }
                 other => panic!("期望 Diff 内容，得到 {other:?}"),
             }
-            assert_eq!(replayed[7]["title"], "旧会话");
+            assert_eq!(replayed[7]["title"], "既有会话");
             assert_eq!(replayed[8]["used"], 321);
             assert_eq!(replayed[8]["size"], 262_144);
 
@@ -1780,7 +1780,7 @@ async fn frame_order_is_pinned_on_the_wire() {
     gateway.set_commands(commands_catalog(&[("model", "Switch the model", "")]));
     gateway.add_resumable("s-old", Some(&workspace));
     gateway.set_session_state("s-old", Some("echo-1"), "fake", "echo-1", Some("Echo One"));
-    gateway.set_session_info("s-old", Some("旧会话"), 321, 262_144);
+    gateway.set_session_info("s-old", Some("既有会话"), 321, 262_144);
     let messages = json!([
         {"role": "user", "content": "看一下这个 bug"},
         {

@@ -106,7 +106,7 @@ use crate::util::format;
 /// 中间态。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelUpdate {
-    /// 引用词（∈ 配置声明的 id 空间）；不可用时 None（旧会话 / 反查不中）。
+    /// 引用词（∈ 配置声明的 id 空间）；不可用时 None（id 缺失 / 反查不中）。
     /// 前端的选择态 / 匹配以它为准——但绝不发明它。
     pub id: Option<String>,
     /// 实际调用名（发给上游的值；展示回落素材）。

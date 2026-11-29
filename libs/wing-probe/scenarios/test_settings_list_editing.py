@@ -32,7 +32,7 @@ def _provider_block(probe: Probe) -> dict:
         "protocol": "openai",
         "base_url": probe.env.provider.base_url,
         "api_key": "probe-key",
-        "models": [ADDED_MODEL],
+        "models": [{"name": ADDED_MODEL}],
     }
 
 
@@ -55,9 +55,10 @@ async def test_added_provider_serves_a_session(probe: Probe) -> None:
     )
     assert receipt["ok"] is True, receipt
     assert receipt["restart_required"] == [], receipt
-    assert {"providers[1].name", "providers[1].models[0]"} <= set(receipt["changed"]), (
-        receipt["changed"]
-    )
+    assert {
+        "providers[1].name",
+        "providers[1].models[0].name",
+    } <= set(receipt["changed"]), receipt["changed"]
 
     # 目录是声明的静态投影：两个 provider 两级都在（顺序 = 声明序）。
     catalog = await http.get_models()

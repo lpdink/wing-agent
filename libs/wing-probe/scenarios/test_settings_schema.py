@@ -177,12 +177,12 @@ async def test_schema_pins_the_key_paths(probe: Probe) -> None:
                 actual = [choice["value"] for choice in actual]
             assert actual == want, (path, field, actual, want)
 
-    # ── union：providers[].models 的两个候选形态（裸字符串 / ModelSpec 对象） ──
+    # ── providers[].models 的元素只有 ModelSpec 对象一种形态 ──
     models = _only(index, "providers[].models")
-    variants = models["variants"]
-    assert [variant["kind"] for variant in variants] == ["str", "object"], variants
-    object_variant = variants[1]
-    child_paths = {child["path"] for child in object_variant["children"]}
+    element = models["element"]
+    assert element["kind"] == "object", element
+    assert models["variants"] is None, models
+    child_paths = {child["path"] for child in element["children"]}
     assert "providers[].models[].id" in child_paths, child_paths
     assert "providers[].models[].capabilities" in child_paths, child_paths
     assert models["summary_fields"] == ["id", "name", "display_name"], models

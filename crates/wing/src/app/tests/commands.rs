@@ -641,7 +641,7 @@ fn test_info_display_name_prefers_the_gateway_and_falls_back_locally() {
         &[("dfmodel", "DeepSeek-Flash")],
     )];
 
-    // Old gateway (no label field): the local snapshot keeps the label on
+    // No label field: the local snapshot keeps the label on
     // reconnect — resolved by the reference word when one is present.
     feed_info_full(&mut app, "dfmodel", Some("dfmodel"), None, None, vec![]);
     assert_eq!(
@@ -1988,7 +1988,7 @@ fn test_a_compaction_receipt_from_another_session_still_clears_the_block() {
             compressed: 1,
         },
     });
-    assert!(!app.compacting, "旧会话的回执也要解除拦截");
+    assert!(!app.compacting, "切换前会话的回执也要解除拦截");
     assert!(app.toast.is_none(), "但不要在别的会话里 toast 它的结果");
 }
 

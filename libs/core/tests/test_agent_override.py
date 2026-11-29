@@ -349,7 +349,7 @@ class TestMaxTurnsConfig:
                     name="default",
                     base_url="http://x",
                     api_key="k",
-                    models=["gpt-4"],
+                    models=[{"name": "gpt-4"}],
                 )
             ],
             agents=[
@@ -370,7 +370,7 @@ class TestMaxTurnsConfig:
                     name="default",
                     base_url="http://x",
                     api_key="k",
-                    models=["gpt-4"],
+                    models=[{"name": "gpt-4"}],
                 )
             ],
             agents=[AgentConfig(name="test", model="gpt-4")],

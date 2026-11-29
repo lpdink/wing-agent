@@ -151,13 +151,17 @@ def _isolate_config():
                 name="default",
                 base_url="https://api.example.com",
                 api_key="test",
-                models=["gpt-4"],
+                models=[{"name": "gpt-4"}],
             ),
             ProviderConfig(
                 name="alt",
                 base_url="https://api.alt.com",
                 api_key="test-alt",
-                models=["qwen3-max", "gpt-4o-mini", "claude-x"],
+                models=[
+                    {"name": "qwen3-max"},
+                    {"name": "gpt-4o-mini"},
+                    {"name": "claude-x"},
+                ],
             ),
         ],
         agents=[

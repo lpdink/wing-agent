@@ -28,7 +28,7 @@ from wing.store import FileSessionStore, SessionMetadata
 
 
 def _config(
-    models: list[str | ModelSpec],
+    models: list[ModelSpec],
     *,
     agent_model: str,
     provider_name: str = "p",
@@ -98,7 +98,7 @@ class TestIdentityTriple:
             monkeypatch,
             _config(
                 [
-                    "gpt-4",
+                    ModelSpec(name="gpt-4"),
                     ModelSpec(
                         id="ds-flash", name="deepseek-flash", display_name="DS Flash"
                     ),
@@ -354,7 +354,10 @@ class TestTemplateModelId:
         _use_config(
             monkeypatch,
             _config(
-                [ModelSpec(id="tpl-id", name="tpl-name"), "gpt-4"],
+                [
+                    ModelSpec(id="tpl-id", name="tpl-name"),
+                    ModelSpec(name="gpt-4"),
+                ],
                 agent_model="gpt-4",
             ),
         )
@@ -424,7 +427,10 @@ class TestForkSnapshot:
         _use_config(
             monkeypatch,
             _config(
-                [ModelSpec(id="src-id", name="src-name"), "gpt-4"],
+                [
+                    ModelSpec(id="src-id", name="src-name"),
+                    ModelSpec(name="gpt-4"),
+                ],
                 agent_model="src-id",
             ),
         )
@@ -506,7 +512,10 @@ class TestOverrideModelId:
         _use_config(
             monkeypatch,
             _config(
-                [ModelSpec(id="ds-flash", name="deepseek-flash"), "gpt-4"],
+                [
+                    ModelSpec(id="ds-flash", name="deepseek-flash"),
+                    ModelSpec(name="gpt-4"),
+                ],
                 agent_model="gpt-4",
             ),
         )
@@ -529,7 +538,10 @@ class TestOverrideModelId:
         _use_config(
             monkeypatch,
             _config(
-                [ModelSpec(id="ds-flash", name="deepseek-flash"), "gpt-4"],
+                [
+                    ModelSpec(id="ds-flash", name="deepseek-flash"),
+                    ModelSpec(name="gpt-4"),
+                ],
                 agent_model="gpt-4",
             ),
         )
@@ -660,7 +672,7 @@ class TestModelWindowFollowsModel:
                         context_window_tokens=64_000,
                         keep_recent_tokens=8_000,
                     ),
-                    "m-default",
+                    ModelSpec(name="m-default"),
                 ],
                 agent_model="small",
             ),

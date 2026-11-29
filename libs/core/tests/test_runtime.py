@@ -339,7 +339,7 @@ class TestSessionSerialization:
         assert info.model_id == session.model_id == "gpt-4"
 
     def test_agent_info_provider_name_defaults_to_none(self):
-        """provider_name / model_id 可选：缺省为 None，序列化/反序列化不报错（旧数据兼容）。"""
+        """provider_name / model_id 可选：缺省为 None，序列化/反序列化不报错。"""
         from wing.event import AgentInfo
 
         info = AgentInfo(model_name="gpt-4")

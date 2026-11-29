@@ -119,7 +119,7 @@ def _cfg():
                     name="default",
                     base_url="https://api.example.com",
                     api_key="test",
-                    models=["gpt-4"],
+                    models=[{"name": "gpt-4"}],
                 )
             ],
             agents=[AgentConfig(name="default", model="gpt-4")],

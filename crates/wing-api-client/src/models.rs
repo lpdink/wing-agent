@@ -66,7 +66,7 @@ pub struct TagMeta {
 pub struct AgentInfo {
     pub model_name: String,
     /// 模型的**引用词**（∈ 配置声明的 id 空间）——前端的选择态 / 匹配以它为准。
-    /// 陈旧数据 / 降级路径（旧会话的 id 已被删除且反查不中）为 None，
+    /// 降级路径（记录的 id 已从配置删除且反查不中）为 None，
     /// 前端容忍：展示回落 `model_display_name`‖`model_name`，picker 无标记。
     #[serde(default)]
     pub model_id: Option<String>,
@@ -429,7 +429,7 @@ pub struct ContextStatsInfo {
 /// 会话用量与运行时长累计（`/api/session/info.usage`；镜像 Python
 /// `wing.store.SessionUsage`，同一线格式也走 `sync_session.usage`）。
 ///
-/// 全零 = 还没有可用量记录（旧会话 / 引入前落盘的数据）——读取方不需要
+/// 全零 = 还没有可用量记录——读取方不需要
 /// Optional 分支。命中率 = `cached_tokens / prompt_tokens`、工作时长 =
 /// `llm_time_ms + tool_time_ms` 由消费方推导（线格式不含派生值，客户端不会
 /// 与服务端各自算一份）。
@@ -470,7 +470,7 @@ pub struct SessionUsage {
 pub struct SessionInfoResponse {
     /// 当前模型的调用名（发给上游的值；展示回落素材）。
     pub model: String,
-    /// 当前模型的**引用词**（∈ 配置声明的 id 空间）；不可用时 None（旧会话 / 反查不中）。
+    /// 当前模型的**引用词**（∈ 配置声明的 id 空间）；不可用时 None（id 已删除 / 反查不中）。
     /// 前端的选择态 / 匹配以它为准。
     #[serde(default)]
     pub model_id: Option<String>,
@@ -1392,7 +1392,7 @@ pub struct SettingNode {
     /// 元素模板（`kind == list` 且元素是**单一**类型）。
     #[serde(default)]
     pub element: Option<Box<SettingNode>>,
-    /// 元素形态（`kind == list` 且元素是 **union**，如 `models: list[str | ModelSpec]`）：
+    /// 元素形态（`kind == list` 且元素是 **union**，如 `list[A | B]`）：
     /// 面板的"新增一项"据此给用户两个选择。与 `element` 互斥。
     #[serde(default)]
     pub variants: Option<Vec<SettingNode>>,
@@ -1468,8 +1468,8 @@ impl SettingNode {
     /// `variants`（union 元素）列表按**文档实际值**选形态：取声明序里第一个 JSON 形状与
     /// `kind` 相符的 variant。
     ///
-    /// `models: list[str | ModelSpec]` 因此既能渲染裸字符串、也能渲染对象。非 variants 列表 /
-    /// 没有形状相符的 variant（含未知 kind）→ `None`。
+    /// union 元素列表按文档实际值选形态。非 variants 列表 / 没有形状相符的
+    /// variant（含未知 kind）→ `None`。
     pub fn select_variant<'a>(&'a self, value: &serde_json::Value) -> Option<&'a SettingNode> {
         self.variants
             .as_deref()?
@@ -1976,7 +1976,7 @@ mod tests {
         assert_eq!(info.provider_name.as_deref(), Some("qoder"));
         assert_eq!(info.model_display_name.as_deref(), Some("DeepSeek-Flash"));
 
-        // Old gateway (no new fields) → None, no error.
+        // Optional model fields absent → None, no error.
         let minimal = r#"{
             "model": "gpt-4o",
             "api_url": "http://x",
@@ -2014,7 +2014,7 @@ mod tests {
         assert_eq!(entry.provider_name.as_deref(), Some("qoder"));
         assert_eq!(entry.model_display_name.as_deref(), Some("DeepSeek-Flash"));
 
-        // Old gateway (before the model fields existed) → None, no error.
+        // Optional model fields absent → None, no error.
         let minimal = r#"{
             "id": "20260101-000000-abcdef01",
             "name": "minimal-gateway",
@@ -2246,7 +2246,7 @@ mod settings_tests {
         "value_hint": "color"
     }"#;
 
-    /// 完整目录树样本：递归（providers → models → variants → capabilities）、三种列表
+    /// 完整目录树样本：递归（providers → models → capabilities）、三种列表
     /// （标量列表 / 对象列表 / union 列表）、四个生效域、密文、map、分组、readonly。
     const SCHEMA_FIXTURE: &str = r#"{
         "version": "0.4.1",
@@ -2295,30 +2295,27 @@ mod settings_tests {
                                 "key": "models", "path": "providers[].models", "title": "模型声明",
                                 "doc": "模型声明（目录的唯一来源）。", "kind": "list",
                                 "min_items": 1, "order": 5,
-                                "variants": [
-                                    {"key": "[]", "path": "providers[].models[]",
-                                     "title": "模型 id", "doc": "简单形态：裸字符串。", "kind": "str"},
-                                    {"key": "[]", "path": "providers[].models[]",
-                                     "title": "模型声明", "doc": "完整形态：对象。", "kind": "object",
-                                     "children": [
-                                         {"key": "id", "path": "providers[].models[].id",
-                                          "title": "引用词", "doc": "全局唯一引用词。",
-                                          "kind": "str", "required": true},
-                                         {"key": "display_name",
-                                          "path": "providers[].models[].display_name",
-                                          "title": "展示名", "doc": "人类可读展示名。",
-                                          "kind": "str", "nullable": true},
-                                         {"key": "capabilities",
-                                          "path": "providers[].models[].capabilities",
-                                          "title": "能力", "doc": "声明能力。", "kind": "object",
-                                          "children": [
-                                              {"key": "vision",
-                                               "path": "providers[].models[].capabilities.vision",
-                                               "title": "视觉", "doc": "是否支持图片输入。",
-                                               "kind": "bool", "has_default": true,
-                                               "default": false}]}
-                                     ]}
-                                ]
+                                "element": {
+                                    "key": "[]", "path": "providers[].models[]",
+                                    "title": "模型声明", "doc": "模型声明对象。", "kind": "object",
+                                    "children": [
+                                        {"key": "id", "path": "providers[].models[].id",
+                                         "title": "引用词", "doc": "全局唯一引用词。",
+                                         "kind": "str", "required": true},
+                                        {"key": "display_name",
+                                         "path": "providers[].models[].display_name",
+                                         "title": "展示名", "doc": "人类可读展示名。",
+                                         "kind": "str", "nullable": true},
+                                        {"key": "capabilities",
+                                         "path": "providers[].models[].capabilities",
+                                         "title": "能力", "doc": "声明能力。", "kind": "object",
+                                         "children": [
+                                             {"key": "vision",
+                                              "path": "providers[].models[].capabilities.vision",
+                                              "title": "视觉", "doc": "是否支持图片输入。",
+                                              "kind": "bool", "has_default": true,
+                                              "default": false}]}
+                                    ]}
                             }
                         ]
                     }
@@ -2505,16 +2502,12 @@ mod settings_tests {
         // 深层标量：path 里 [] 与 [i] 混用；kind / 默认值 / 约束如实解码
         let models = root.node_at("providers[0].models").unwrap();
         assert_eq!(models.path, "providers[].models");
-        assert!(models.element.is_none(), "union 元素的列表走 variants");
-        let variants = models.variants.as_deref().unwrap();
-        assert_eq!(variants.len(), 2);
-        assert_eq!(variants[0].kind, SettingKind::Str);
-        assert_eq!(variants[1].kind, SettingKind::Object);
-        assert_eq!(variants[0].path, "providers[].models[]");
-        assert_eq!(variants[1].path, "providers[].models[]");
+        let model_element = models.element.as_deref().unwrap();
+        assert_eq!(model_element.kind, SettingKind::Object);
+        assert_eq!(model_element.path, "providers[].models[]");
+        assert!(models.variants.is_none());
 
-        let object_variant = models.select_variant(&json!({"id": "ds-flash"})).unwrap();
-        let vision = object_variant.node_at("capabilities.vision").unwrap();
+        let vision = model_element.node_at("capabilities.vision").unwrap();
         assert_eq!(vision.path, "providers[].models[].capabilities.vision");
         assert_eq!(vision.kind, SettingKind::Bool);
         assert_eq!(vision.default, Some(json!(false)));
@@ -2761,35 +2754,24 @@ mod settings_tests {
         assert!(root.node_at("gateway[0]").is_none());
         assert!(root.node_at("providers[0].nope").is_none());
 
-        // variants 列表的元素形态无法由 catalog 单独判定 → None（用 select_variant）
-        assert!(root.node_at("providers[0].models[0]").is_none());
-        assert!(root.node_at("providers[0].models[0].id").is_none());
-        assert!(root.node_at("providers[].models[]").is_none());
+        // 单一元素形态的列表：下标直接落到元素模板
+        assert_eq!(
+            root.node_at("providers[0].models[0]").unwrap().path,
+            "providers[].models[]"
+        );
+        assert_eq!(
+            root.node_at("providers[0].models[0].id").unwrap().path,
+            "providers[].models[].id"
+        );
+        assert_eq!(
+            root.node_at("providers[].models[]").unwrap().path,
+            "providers[].models[]"
+        );
 
         // 下标不查界：catalog 是模板，不知道文档有多长
         assert_eq!(
             root.node_at("providers[9].api_key").unwrap().path,
             "providers[].api_key"
-        );
-    }
-
-    #[test]
-    fn select_variant_picks_the_shape_in_declaration_order() {
-        let root = schema().root;
-        let models = root.node_at("providers[0].models").unwrap();
-
-        let bare = models.select_variant(&json!("ds-flash")).unwrap();
-        assert_eq!(bare.kind, SettingKind::Str);
-        let object = models.select_variant(&json!({"id": "ds-flash"})).unwrap();
-        assert_eq!(object.kind, SettingKind::Object);
-        // 两种形态都不像的值 / 单一元素形态的列表 → 选不出来
-        assert!(models.select_variant(&json!([1, 2])).is_none());
-        assert!(
-            root.node_at("gateway.auth.keys")
-                .unwrap()
-                .select_variant(&json!({}))
-                .is_none(),
-            "element 列表没有 variants"
         );
     }
 
@@ -2861,9 +2843,9 @@ mod settings_tests {
         assert_eq!(node.leaves().count(), 6);
 
         // 目录 fixture 的叶子数：providers 下的标量（name/protocol/api_key/
-        // timeout_first_chunk/extra_body）+ models 两个 variant 的叶子 + gateway 下的
-        // （host/port/enabled/keys 两项）+ log 下的两项。
-        assert_eq!(schema().root.leaves().count(), 16);
+        // timeout_first_chunk/extra_body）+ models 对象的叶子（id/display_name/
+        // capabilities.vision）+ gateway 下的（host/port/enabled/keys 两项）+ log 下的两项。
+        assert_eq!(schema().root.leaves().count(), 15);
     }
 
     // ── 响应 / 请求形状 ───────────────────────────────────────

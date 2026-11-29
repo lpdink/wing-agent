@@ -8,7 +8,7 @@
   context_window_tokens, keep_recent_tokens, capabilities}``——不再是
   ``list[str]``，也没有 ``model_details`` 平行数组（"两数组逐项对齐"的脆弱契约
   被消灭）；
-- ``id`` 缺省 = ``name``（存量字符串形态零改动）；显式 ``id:`` 时两者**分列**
+- ``id`` 缺省 = ``name``；显式 ``id:`` 时两者**分列**
   （``id`` 是引用词，``name`` 是发给上游的调用名）；
 - ``display_name`` / ``description`` / ``capabilities`` 原样投影：未声明 = null /
   全 false（不做名字启发式）；``context_window_tokens`` / ``keep_recent_tokens``

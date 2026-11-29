@@ -189,7 +189,7 @@ app/images/media.rs：屏幕上有、本机没有、也没在飞 → AppIntent::
 - **布局是内容的纯函数**：形状来自引用，字节到没到只决定「图上不上」（画不出来时 caption 留着）。
   滚动不会因为某张图加载完成而跳动，这是刻意的取舍——代价是幽灵引用（对象被手工删掉）会在气泡里
   留下一个空盒子（caption 可见），不会退回标签行。
-- **只抓屏幕上的**：打开一个 50 张图的老会话不会立刻发 50 个 GET，滚到哪抓到哪（内容寻址 ⇒ 抓到的
+- **只抓屏幕上的**：打开一个 50 张图的会话不会立刻发 50 个 GET，滚到哪抓到哪（内容寻址 ⇒ 抓到的
   永远同一份字节，丢掉再抓与一直留着等价）。
 - **提交路径不抓网**：本机的压缩产物在上传之前就能算出它将要得到的 `id`（`id = sha256(bytes)`，
   见 `protocol/media.rs::predicted_ref`），所以 pending 气泡立刻有图、提交之后命中同一份编码缓存。
@@ -203,13 +203,13 @@ app/images/media.rs：屏幕上有、本机没有、也没在飞 → AppIntent::
 
 ## 模型能力声明
 
-`providers[].models` 的元素支持字符串（存量）或对象：
+`providers[].models` 的元素是对象：
 
 ```yaml
 providers:
   - name: my-provider
     models:
-      - plain-model                        # 纯字符串 = id 与调用名同为 plain-model，无能力声明
+      - name: plain-model                  # id 缺省 = name，无能力声明
       - id: ds-flash                       # 显式 id = 全局唯一引用词（缺省 = name）
         name: dfmodel-2026                 # name = 实际调用名（发给 provider API 的值）
         display_name: DeepSeek-Flash       # 展示名（缺省前端回落 name）
@@ -234,8 +234,7 @@ providers:
   `session_state_changed` 与 `GET /api/session/info` 携带 `model`（调用名）+ `model_id`（引用词）
   + `provider_name` + `model_display_name`（未声明 / 空串 = 缺失或 null）——前端渲染展示名、
   缺省回落调用名，不必拿调用名去 `/api/models` 里自查；**身份是 `model_id`**，展示名不参与匹配。
-- 存量兼容：旧 config（字符串形态）零修改可用（id = 调用名）；读图门禁的 `resolve_model_capabilities`
-  口径不变（字符串形态 = 未声明能力）。
+- 读图门禁的 `resolve_model_capabilities` 按调用名查声明项；未声明 `capabilities` = text-only。
 
 ## 请求期图片投影（核心）
 

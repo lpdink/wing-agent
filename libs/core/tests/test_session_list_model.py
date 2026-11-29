@@ -43,7 +43,7 @@ def _sid(label: str) -> str:
 def _use_config(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    models: list[str | ModelSpec],
+    models: list[ModelSpec],
     agents: list[tuple[str, str]],
     provider_name: str = "p",
 ) -> Config:
@@ -182,7 +182,7 @@ class TestRecordProjection:
             monkeypatch,
             models=[
                 ModelSpec(id="ds-flash", name="renamed-upstream"),
-                "template-model",
+                ModelSpec(name="template-model"),
             ],
             agents=[("default", "template-model")],
         )

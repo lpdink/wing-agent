@@ -59,7 +59,12 @@ def provider_text(catalog: SettingNode) -> str:
     return emit_config_yaml(
         {
             "providers": [
-                {"name": "p", "base_url": "b", "api_key": "k", "models": ["m"]}
+                {
+                    "name": "p",
+                    "base_url": "b",
+                    "api_key": "k",
+                    "models": [{"name": "m"}],
+                }
             ],
             "agents": [{"name": "a", "model": "m"}],
         },
@@ -68,7 +73,7 @@ def provider_text(catalog: SettingNode) -> str:
 
 
 def _minimal_document() -> dict:
-    """一份「合法配置」的稀疏文档（含字符串 / 对象 / 变体列表三种形态）。"""
+    """一份「合法配置」的稀疏文档。"""
     return {
         "providers": [
             {
@@ -77,7 +82,7 @@ def _minimal_document() -> dict:
                 "base_url": "https://api.anthropic.com",
                 "api_key": "sk-ant-xxx",
                 "models": [
-                    "claude-sonnet-4-20250514",
+                    {"name": "claude-sonnet-4-20250514"},
                     {
                         "id": "sonnet",
                         "name": "claude-sonnet-4-20250514",
@@ -146,7 +151,9 @@ def test_round_trip_covers_hard_scalar_shapes(catalog: SettingNode) -> None:
 
 def test_round_trip_covers_empty_and_null(catalog: SettingNode) -> None:
     doc = {
-        "providers": [{"name": "p", "base_url": "b", "api_key": "k", "models": ["m"]}],
+        "providers": [
+            {"name": "p", "base_url": "b", "api_key": "k", "models": [{"name": "m"}]}
+        ],
         "agents": [{"name": "a", "model": "m"}],
         "gateway": {"auth": {"keys": []}},
         "hooks": [],
@@ -323,7 +330,9 @@ def test_absent_required_is_written_as_an_empty_value(catalog: SettingNode) -> N
 
 def test_present_object_keeps_commented_defaults_inside(catalog: SettingNode) -> None:
     doc = {
-        "providers": [{"name": "p", "base_url": "b", "api_key": "k", "models": ["m"]}],
+        "providers": [
+            {"name": "p", "base_url": "b", "api_key": "k", "models": [{"name": "m"}]}
+        ],
         "agents": [{"name": "a", "model": "m"}],
         "gateway": {"port": 39999},
     }
@@ -338,7 +347,7 @@ def test_empty_object_item_is_written_explicitly(catalog: SettingNode) -> None:
     doc = {
         "providers": [
             {},
-            {"name": "p", "base_url": "b", "api_key": "k", "models": ["m"]},
+            {"name": "p", "base_url": "b", "api_key": "k", "models": [{"name": "m"}]},
         ],
         "agents": [{"name": "a", "model": "m"}],
     }
@@ -360,7 +369,7 @@ def test_list_items_expand_defaults_only_for_the_first_item(
         "name": "p",
         "base_url": "b",
         "api_key": "k",
-        "models": ["m"],
+        "models": [{"name": "m"}],
     }
     doc = {
         "providers": [dict(provider, name="p1"), dict(provider, name="p2")],
@@ -384,7 +393,7 @@ def test_nested_first_item_expansion_follows_the_outer_list(
     """``allow_defaults`` 沿首项链条传下去：第 2 个 provider 的第 1 个 model 也不展开。"""
     doc = {
         "providers": [
-            {"name": "p1", "base_url": "b", "api_key": "k", "models": ["m"]},
+            {"name": "p1", "base_url": "b", "api_key": "k", "models": [{"name": "m"}]},
             {"name": "p2", "base_url": "b", "api_key": "k", "models": [{"name": "m2"}]},
         ],
         "agents": [{"name": "a", "model": "m"}],
@@ -434,7 +443,9 @@ def test_unknown_key_under_an_explicitly_empty_parent_stays_in_place(
     那个 `{}` 会吞掉位置信息，`weird` 就变成顶层键了。
     """
     doc = {
-        "providers": [{"name": "p", "base_url": "b", "api_key": "k", "models": ["m"]}],
+        "providers": [
+            {"name": "p", "base_url": "b", "api_key": "k", "models": [{"name": "m"}]}
+        ],
         "agents": [{"name": "a", "model": "m"}],
         "gateway": {},
     }
@@ -491,7 +502,7 @@ def test_single_key_map_payload_is_emitted_as_a_block(catalog: SettingNode) -> N
                 "name": "p",
                 "base_url": "http://x",
                 "api_key": "k",
-                "models": ["m"],
+                "models": [{"name": "m"}],
                 "extra_body": {"top_p": 0.9},
             }
         ],
@@ -621,7 +632,12 @@ _BOUNDARY_UNKNOWN_KEYS = [
 
 _VALID_BODY: dict[str, Any] = {
     "providers": [
-        {"name": "p", "base_url": "https://x", "api_key": "k", "models": ["m"]}
+        {
+            "name": "p",
+            "base_url": "https://x",
+            "api_key": "k",
+            "models": [{"name": "m"}],
+        }
     ],
     "agents": [{"name": "default", "model": "m"}],
 }
@@ -687,7 +703,7 @@ def test_dotted_unknown_key_stays_under_its_parent(config_path: Any) -> None:
         "  - name: p\n"
         "    base_url: https://x\n"
         "    api_key: k\n"
-        "    models: [m]\n"
+        "    models: [{name: m}]\n"
         "    a.b: dotkey\n"
         "agents: [{name: default, model: m}]\n",
         encoding="utf-8",

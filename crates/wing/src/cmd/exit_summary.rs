@@ -187,7 +187,7 @@ pub fn render_exit_summary(
         crate::cmd::common::single_line(&exit.model)
     ));
     rendered.push_str(&render_table(&table, palette, out));
-    // 两种时间轴同框：墙钟是本次运行，其余行是会话累计——resume 一个老会话
+    // 两种时间轴同框：墙钟是本次运行，其余行是会话累计——resume 一个既有会话
     // 只跑 10 秒就退出时，不解释会看着像矛盾。
     rendered.push_str("wall clock covers this run; the other rows are session totals\n");
     if let Some(note) = note {

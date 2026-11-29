@@ -738,7 +738,7 @@ fn test_session_state_changed_prefers_display_name_and_tolerates_absent() {
     });
     assert_eq!(app.status.model_label(), "DeepSeek-Flash");
 
-    // Old gateway / undeclared model: model changes, label resets to the call
+    // Undeclared model: model changes, label resets to the call
     // name (a stale label must not describe the new model).
     app.handle_event(WingEvent::SessionStateChanged {
         model: Some("plain-model".into()),

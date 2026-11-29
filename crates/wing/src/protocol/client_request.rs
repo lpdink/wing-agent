@@ -86,7 +86,7 @@ mod tests {
             r#"{"request_id":"req-1","session_id":"sid","content":"hello"}"#
         );
 
-        // 老帧（无 media 键）照样能解码——双向兼容。
+        // 纯文本帧没有 `media` 键；解码后按无媒体处理。
         let decoded: ClientRequest =
             serde_json::from_str(r#"{"request_id":"req-1","session_id":"sid","content":"hello"}"#)
                 .unwrap();

@@ -113,12 +113,12 @@ providers:
     protocol: openai
     base_url: https://p1.example.com
     api_key: KEY-P1-AAAA
-    models: [m1]
+    models: [{name: m1}]
   - name: p2
     protocol: openai
     base_url: https://p2.example.com
     api_key: KEY-P2-BBBBBBBB
-    models: [m2]
+    models: [{name: m2}]
 agents:
   - name: default
     model: m2
@@ -193,14 +193,14 @@ class TestSettingsSchema:
         assert protocol["kind"] == "enum"
         assert [c["value"] for c in protocol["choices"]] == ["openai", "anthropic"]
 
-    def test_models_node_has_variants_not_element(self, gateway):
+    def test_models_node_has_one_object_element(self, gateway):
         client, _, _ = gateway
         root = client.get("/api/settings/schema").json()["root"]
         provider_template = _node(root, "providers")["element"]
         models_node = _child(provider_template, "models")
         assert models_node["kind"] == "list"
-        assert models_node["element"] is None
-        assert [v["kind"] for v in models_node["variants"]] == ["str", "object"]
+        assert models_node["element"]["key"] == "[]"
+        assert models_node.get("variants") is None
 
     def test_apply_scope_and_array_fields_are_lists(self, gateway):
         client, _, _ = gateway
@@ -395,16 +395,16 @@ class TestSettingsSet:
         }
         assert _sha256(config_path) == before
 
-    def test_set_rehome_bare_model_name_problem(self, gateway):
-        """P9 走完整链路：`models: [""]` 定位到列表级（不猜下标）。"""
+    def test_set_empty_model_name_points_at_name(self, gateway):
+        """P9 走完整链路：`models: [{name: ""}]` 定位到 `.name`。"""
         client, _, _ = gateway
         values, fingerprint = _get_doc(client)
-        values["providers"][0]["models"] = [""]
+        values["providers"][0]["models"] = [{"name": ""}]
         body = client.post(
             "/api/settings/set", json={"base": fingerprint, "document": values}
         ).json()
         assert body["ok"] is False
-        assert [p["path"] for p in body["problems"]] == ["providers[0].models"]
+        assert [p["path"] for p in body["problems"]] == ["providers[0].models[0].name"]
         assert body["problems"][0]["message"] == "model name must be non-empty"
 
     def test_set_conflict_leaves_file_untouched(self, gateway):
@@ -570,7 +570,7 @@ class TestSettingsSecretPairing:
                 "protocol": "openai",
                 "base_url": "https://p3.example.com",
                 "api_key": None,
-                "models": ["m3"],
+                "models": [{"name": "m3"}],
             }
         )
         body = client.post(

@@ -207,7 +207,7 @@ FAST_EVICTION = {"eviction": {"idle_ttl_seconds": 1.0, "sweep_interval_seconds":
 确定性来自配置而不是等待运气：把阈值压到秒级、断言仍走"轮询到状态翻转（带超时）"。
 
 **跨重启**：`probe.restart_gateway()` 在**同一套隔离目录**上重启网关子进程（换端口；
-假 Provider 不重启——剧本与请求留档跨重启连续）。旧会话句柄不再收事件，用
+假 Provider 不重启——剧本与请求留档跨重启连续）。旧句柄不再收事件，用
 `probe.resume(session_id)` 在新进程里重新挂载（与真实重启的用户路径一致）。模板见
 `scenarios/test_auto_compact.py::test_pending_compact_survives_process_restart`（aux 上的
 待生效状态跨重启）与 `scenarios/test_memory_backend_eviction.py`（memory / file 后端

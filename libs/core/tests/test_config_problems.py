@@ -45,7 +45,7 @@ def _provider(**kwargs: Any) -> dict[str, Any]:
         "name": "p",
         "base_url": "http://x",
         "api_key": "k",
-        "models": ["m"],
+        "models": [{"name": "m"}],
     }
     fields.update(kwargs)
     return fields
@@ -92,7 +92,7 @@ def test_valid_config_has_no_problems() -> None:
                 name="p",
                 base_url="http://x",
                 api_key="k",
-                models=["m", ModelSpec(id="ds", name="dfmodel")],
+                models=[ModelSpec(name="m"), ModelSpec(id="ds", name="dfmodel")],
             )
         ],
         agents=[AgentConfig(name="a", model="m"), AgentConfig(name="b", model="ds")],
@@ -104,7 +104,11 @@ def test_valid_config_has_no_problems() -> None:
 def test_valid_typed_view_has_no_problems() -> None:
     """已构造对象走属性读取（不是 dict 键）——显式再钉一次。"""
     config = _typed(
-        [ProviderConfig(name="p", base_url="http://x", api_key="k", models=["m"])],
+        [
+            ProviderConfig(
+                name="p", base_url="http://x", api_key="k", models=[{"name": "m"}]
+            )
+        ],
         [AgentConfig(name="a", model="m")],
     )
     assert cross_field_problems(config) == []
@@ -168,9 +172,9 @@ def test_duplicate_provider_name_points_at_second_occurrence() -> None:
     problems = _problems(
         _raw(
             [
-                _provider(name="x", models=["m1"]),
-                _provider(name="y", models=["m2"]),
-                _provider(name="x", models=["m3"]),
+                _provider(name="x", models=[{"name": "m1"}]),
+                _provider(name="y", models=[{"name": "m2"}]),
+                _provider(name="x", models=[{"name": "m3"}]),
             ],
             [{"name": "a", "model": "m1"}],
         )
@@ -189,10 +193,10 @@ def test_duplicate_provider_name_each_name_once() -> None:
     problems = _problems(
         _raw(
             [
-                _provider(name="x", models=["m1"]),
-                _provider(name="y", models=["m2"]),
-                _provider(name="x", models=["m3"]),
-                _provider(name="y", models=["m4"]),
+                _provider(name="x", models=[{"name": "m1"}]),
+                _provider(name="y", models=[{"name": "m2"}]),
+                _provider(name="x", models=[{"name": "m3"}]),
+                _provider(name="y", models=[{"name": "m4"}]),
             ],
             [{"name": "a", "model": "m1"}],
         )
@@ -233,7 +237,7 @@ def test_provider_declares_no_models() -> None:
                 "provider 'p' declares no models: providers[].models must declare "
                 "at least one model (the model catalog comes from configuration only)"
             ),
-            hint="给该 provider 至少声明一个模型（裸字符串或对象形态）",
+            hint="给该 provider 至少声明一个模型",
         )
     ]
 
@@ -241,7 +245,10 @@ def test_provider_declares_no_models() -> None:
 def test_no_models_of_second_provider_is_reported_with_its_index() -> None:
     problems = _problems(
         _raw(
-            [_provider(name="a", models=["m"]), _provider(name="b", models=[])],
+            [
+                _provider(name="a", models=[{"name": "m"}]),
+                _provider(name="b", models=[]),
+            ],
             [{"name": "ag", "model": "m"}],
         )
     )
@@ -252,10 +259,8 @@ def test_no_models_of_second_provider_is_reported_with_its_index() -> None:
 @pytest.mark.parametrize(
     "models,expected_path",
     [
-        (["a", "a"], "providers[0].models[1]"),
         ([{"name": "a"}, {"name": "a"}], "providers[0].models[1].name"),
-        (["a", {"name": "a"}], "providers[0].models[1].name"),
-        ([{"name": "a"}, "a"], "providers[0].models[1]"),
+        ([{"name": "a"}, {"id": "a", "name": "a"}], "providers[0].models[1].name"),
     ],
 )
 def test_duplicate_model_name_reported_once_at_repeat(
@@ -289,23 +294,31 @@ def test_duplicate_model_name_object_form_path() -> None:
 def test_provider_model_problems_without_prefix() -> None:
     """独立构造的 ProviderConfig 没有文档路径：路径相对该 provider。"""
     provider = ProviderConfig.model_construct(
-        name="p", base_url="http://x", api_key="k", models=["a", "a"]
+        name="p",
+        base_url="http://x",
+        api_key="k",
+        models=[{"name": "a"}, {"name": "a"}],
     )
     problems = provider_model_problems(provider)
-    assert [p.path for p in problems] == ["models[1]"]
+    assert [p.path for p in problems] == ["models[1].name"]
     assert problems[0].message == "duplicate model name: 'a'"
 
 
 def test_duplicate_model_id_same_provider() -> None:
     problems = _problems(
         _raw(
-            [_provider(name="a", models=[{"id": "shared", "name": "one"}, "shared"])],
+            [
+                _provider(
+                    name="a",
+                    models=[{"id": "shared", "name": "one"}, {"name": "shared"}],
+                )
+            ],
             [{"name": "ag", "model": "shared"}],
         )
     )
     assert problems == [
         ConfigProblem(
-            path="providers[0].models[1]",
+            path="providers[0].models[1].name",
             kind=ProblemKind.DUPLICATE,
             message=(
                 "duplicate model id 'shared' declared twice by provider 'a'.\n"
@@ -323,12 +336,12 @@ def test_duplicate_model_id_cross_provider() -> None:
         _raw(
             [
                 _provider(name="a", models=[{"id": "gpt-4o", "name": "x"}]),
-                _provider(name="b", models=["gpt-4o"]),
+                _provider(name="b", models=[{"name": "gpt-4o"}]),
             ],
             [{"name": "ag", "model": "gpt-4o"}],
         )
     )
-    assert problems[0].path == "providers[1].models[0]"
+    assert problems[0].path == "providers[1].models[0].name"
     assert problems[0].message == (
         "duplicate model id 'gpt-4o': declared by provider 'a' and provider 'b'.\n"
         "Give one an explicit id, e.g.:\n"
@@ -341,7 +354,7 @@ def test_duplicate_model_id_explicit_id_path() -> None:
     problems = _problems(
         _raw(
             [
-                _provider(name="a", models=["same"]),
+                _provider(name="a", models=[{"name": "same"}]),
                 _provider(name="b", models=[{"id": "same", "name": "other"}]),
             ],
             [{"name": "ag", "model": "same"}],
@@ -409,13 +422,15 @@ def test_window_pair_valid_and_defaulted_sides() -> None:
 
 
 def test_window_pair_reported_for_every_model_declaration() -> None:
-    """逐声明报出：裸字符串（没有窗口键）跳过，坏的那条按各自下标定位。"""
+    """逐声明报出：坏的那条按各自下标定位。"""
     problems = _problems(
         _raw(
             [
                 _provider(
                     models=[
-                        "bare",
+                        {
+                            "name": "bare",
+                        },
                         {
                             "name": "good",
                             "context_window_tokens": 8_000,
@@ -468,7 +483,7 @@ def test_window_pair_load_path_message_equals_first_problem() -> None:
 
 def test_unknown_agent_model() -> None:
     problems = _problems(
-        _raw([_provider(models=["m"])], [{"name": "a", "model": "nope"}])
+        _raw([_provider(models=[{"name": "m"}])], [{"name": "a", "model": "nope"}])
     )
     assert problems == [
         ConfigProblem(
@@ -513,7 +528,8 @@ def test_unknown_agent_model_multi_call_name_hint() -> None:
 
 def test_unknown_agent_model_truncates_available_ids() -> None:
     providers = [
-        _provider(name=f"p{i:02d}", models=[f"model-{i:02d}"]) for i in range(12)
+        _provider(name=f"p{i:02d}", models=[{"name": f"model-{i:02d}"}])
+        for i in range(12)
     ]
     problems = _problems(_raw(providers, [{"name": "a", "model": "ghost"}]))
     shown = ", ".join(f"model-{i:02d}" for i in range(UNKNOWN_ID_LIST_LIMIT))
@@ -523,18 +539,20 @@ def test_unknown_agent_model_truncates_available_ids() -> None:
 def test_unknown_agent_model_is_trimmed() -> None:
     """查找与 ``find_model()`` 同一 trim 语义；请求值原样进文案。"""
     assert (
-        _problems(_raw([_provider(models=["m"])], [{"name": "a", "model": " m "}]))
+        _problems(
+            _raw([_provider(models=[{"name": "m"}])], [{"name": "a", "model": " m "}])
+        )
         == []
     )
     problems = _problems(
-        _raw([_provider(models=["m"])], [{"name": "a", "model": " ghost "}])
+        _raw([_provider(models=[{"name": "m"}])], [{"name": "a", "model": " ghost "}])
     )
     assert problems[0].message == "unknown model id ' ghost '; available ids: m"
 
 
 def test_invalid_call_name_declaration_is_not_part_of_catalog() -> None:
     """调用名非法的声明不算目录的一部分（不污染 available ids），由字段校验报。"""
-    raw = _raw([_provider(models=[" m "])], [{"name": "a", "model": " m "}])
+    raw = _raw([_provider(models=[{"name": " m "}])], [{"name": "a", "model": " m "}])
     assert _problems(raw) == []
     # 加载路径报的是调用名守门（经 model_names()），不是「未命中」
     assert (
@@ -546,7 +564,7 @@ def test_invalid_call_name_declaration_is_not_part_of_catalog() -> None:
 def test_each_unknown_agent_reported() -> None:
     problems = _problems(
         _raw(
-            [_provider(models=["m"])],
+            [_provider(models=[{"name": "m"}])],
             [
                 {"name": "a", "model": "nope"},
                 {"name": "b", "model": "m"},
@@ -564,7 +582,7 @@ def test_each_unknown_agent_reported() -> None:
 
 def test_duplicate_model_name_preempts_agents_empty() -> None:
     """嵌套模型校验先于 Config 级检查（pydantic 路径的顺序，必须一致）。"""
-    raw = _raw([_provider(models=["a", "a"])], [])
+    raw = _raw([_provider(models=[{"name": "a"}, {"name": "a"}])], [])
     assert _problems(raw)[0].message == "duplicate model name: 'a'"
     assert _raised(raw) == "duplicate model name: 'a'"
 
@@ -573,15 +591,15 @@ def test_provider_order_preempts_later_provider_checked_first() -> None:
     """provider[0] 的 id 冲突先于 provider[1] 的「无模型」（照抄今天的循环结构）。"""
     raw = _raw(
         [
-            _provider(name="a", models=["x"]),
-            _provider(name="b", models=["x"]),
+            _provider(name="a", models=[{"name": "x"}]),
+            _provider(name="b", models=[{"name": "x"}]),
             _provider(name="c", models=[]),
         ],
         [{"name": "ag", "model": "x"}],
     )
-    assert _problems(raw)[0].path == "providers[1].models[0]"
+    assert _problems(raw)[0].path == "providers[1].models[0].name"
     raw2 = _raw(
-        [_provider(name="a", models=["x"]), _provider(name="b", models=[])],
+        [_provider(name="a", models=[{"name": "x"}]), _provider(name="b", models=[])],
         [{"name": "ag", "model": "x"}],
     )
     assert _problems(raw2)[0].path == "providers[1].models"
@@ -598,7 +616,10 @@ _RED_LINE_CASES: list[tuple[str, dict[str, Any]]] = [
     (
         "dup_provider_name",
         _raw(
-            [_provider(name="x", models=["m1"]), _provider(name="x", models=["m2"])],
+            [
+                _provider(name="x", models=[{"name": "m1"}]),
+                _provider(name="x", models=[{"name": "m2"}]),
+            ],
             [{"name": "a", "model": "m1"}],
         ),
     ),
@@ -610,7 +631,12 @@ _RED_LINE_CASES: list[tuple[str, dict[str, Any]]] = [
     (
         "dup_model_id_same_provider",
         _raw(
-            [_provider(name="a", models=[{"id": "shared", "name": "one"}, "shared"])],
+            [
+                _provider(
+                    name="a",
+                    models=[{"id": "shared", "name": "one"}, {"name": "shared"}],
+                )
+            ],
             [{"name": "ag", "model": "shared"}],
         ),
     ),
@@ -619,18 +645,21 @@ _RED_LINE_CASES: list[tuple[str, dict[str, Any]]] = [
         _raw(
             [
                 _provider(name="a", models=[{"id": "gpt-4o", "name": "x"}]),
-                _provider(name="b", models=["gpt-4o"]),
+                _provider(name="b", models=[{"name": "gpt-4o"}]),
             ],
             [{"name": "ag", "model": "gpt-4o"}],
         ),
     ),
     (
         "dup_model_name",
-        _raw([_provider(models=["a", "a"])], [{"name": "ag", "model": "a"}]),
+        _raw(
+            [_provider(models=[{"name": "a"}, {"name": "a"}])],
+            [{"name": "ag", "model": "a"}],
+        ),
     ),
     (
         "unknown_agent_model",
-        _raw([_provider(models=["m"])], [{"name": "a", "model": "nope"}]),
+        _raw([_provider(models=[{"name": "m"}])], [{"name": "a", "model": "nope"}]),
     ),
     (
         "unknown_agent_model_call_name",
@@ -664,7 +693,7 @@ def test_load_path_message_equals_first_problem(raw: dict[str, Any]) -> None:
         {"providers": None, "agents": None},
         {"providers": [None, 1, "x"], "agents": [None]},
         {"providers": [{"models": "m"}], "agents": [{"model": 7}]},
-        {"providers": [{"name": 1, "models": ["m"]}], "agents": []},
+        {"providers": [{"name": 1, "models": [{"name": "m"}]}], "agents": []},
         {
             "providers": [{"name": "p", "models": [None, 3]}],
             "agents": [{"name": "a", "model": "m"}],
@@ -682,13 +711,18 @@ def test_lenient_view_matches_typed_view() -> None:
     """同一份数据：宽容视图与「已构造对象」产出同一批问题。"""
     from_view = _problems(
         _raw(
-            [_provider(name="a", models=["x"]), _provider(name="b", models=[])],
+            [
+                _provider(name="a", models=[{"name": "x"}]),
+                _provider(name="b", models=[]),
+            ],
             [{"name": "ag", "model": "nope"}],
         )
     )
     typed = _typed(
         [
-            ProviderConfig(name="a", base_url="http://x", api_key="k", models=["x"]),
+            ProviderConfig(
+                name="a", base_url="http://x", api_key="k", models=[{"name": "x"}]
+            ),
             ProviderConfig(name="b", base_url="http://x", api_key="k", models=[]),
         ],
         [AgentConfig(name="ag", model="nope")],
@@ -703,7 +737,6 @@ def test_iter_model_refs_skips_unknown_shapes() -> None:
     ]
     refs = list(iter_model_refs(providers))
     assert [(ref.id, ref.name, ref.provider_name) for ref in refs] == [
-        ("a", "a", "p"),
         ("b", "b", "p"),
     ]
 

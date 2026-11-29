@@ -4,7 +4,7 @@
   - 显式动作落盘：模型切换 / 创建 override / 模板切换 / fork 快照
   - 跨进程重启（同一存储根目录新建 SessionManager）后的 resume 还原
   - 降级容错：provider 不可解析、半写记录
-  - 旧数据兼容与「未显式动作不写记录」
+  - 降级容错与「未显式动作不写记录」
   - 恢复后同步/初始化事件携带还原后的模型
 """
 
@@ -115,7 +115,10 @@ class TestExplicitSwitchPersists:
         sid = session.session_id
         provider_name = session.agent.model_provider.name
 
-        _isolate_config.providers[0].models = ["gpt-4", "gpt-4.1"]
+        _isolate_config.providers[0].models = [
+            ModelSpec(name="gpt-4"),
+            ModelSpec(name="gpt-4.1"),
+        ]
         await session.update_state(model_id="gpt-4.1")
 
         meta = _metadata(root, sid)
@@ -253,7 +256,10 @@ class TestDegradation:
     ):
         """provider 在、快照调用名不在其声明内：仍然还原（反查补不到 id），只打 warning。"""
         # 目录声明必须仍然覆盖模板引用的 model id（否则模板解析就该失败）
-        _isolate_config.providers[0].models = ["gpt-4", "only-this-model"]
+        _isolate_config.providers[0].models = [
+            ModelSpec(name="gpt-4"),
+            ModelSpec(name="only-this-model"),
+        ]
 
         session = materialize(sm.create_session())
         sid = session.session_id

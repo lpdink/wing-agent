@@ -132,7 +132,7 @@ def test_non_positive_limit_is_rejected_at_parse_time(bad: int) -> None:
             name="bad",
             base_url="https://x",
             api_key="k",
-            models=["m"],
+            models=[{"name": "m"}],
             max_connections=bad,
         )
 
@@ -148,7 +148,7 @@ def test_non_positive_limit_keeps_its_path(bad: int) -> None:
                 "name": "p",
                 "base_url": "https://x",
                 "api_key": "k",
-                "models": ["m"],
+                "models": [{"name": "m"}],
                 "max_connections": bad,
             }
         ],

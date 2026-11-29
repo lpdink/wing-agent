@@ -70,7 +70,7 @@ pub(crate) fn list(key: &str, element: SettingNode) -> SettingNode {
     n
 }
 
-/// union 元素列表（`models: list[str | ModelSpec]`）。
+/// union 元素列表（`list[A | B]`）。
 pub(crate) fn list_of(key: &str, variants: Vec<SettingNode>) -> SettingNode {
     let mut n = node(key, SettingKind::List);
     n.variants = Some(variants);

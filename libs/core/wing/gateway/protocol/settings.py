@@ -148,7 +148,7 @@ class SettingsSchemaResponse(BaseModel):
     config_path: str = Field(description="config.yaml 的绝对路径（面板标题栏展示）")
     groups: list[SettingGroupProto] = Field(
         default_factory=list,
-        description="业务分组（顺序即界面顺序）；老网关不发该键 → 前端回落到 section 推导",
+        description="业务分组（顺序即界面顺序）；前端按这份声明渲染，不再从 section 推导",
     )
 
 

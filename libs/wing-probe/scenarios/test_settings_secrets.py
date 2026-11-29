@@ -213,7 +213,9 @@ def _wire_credential_for(probe: Probe, model: str, index: int) -> str | None:
 
 @pytest.mark.probe_env(
     model=SECRETS_MODEL,
-    extra_providers=[{"name": P2_NAME, "models": [P2_MODEL], "api_key": P2_KEY}],
+    extra_providers=[
+        {"name": P2_NAME, "models": [{"name": P2_MODEL}], "api_key": P2_KEY}
+    ],
 )
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
@@ -283,7 +285,9 @@ P3_MODEL = "probe3/appended"
 
 @pytest.mark.probe_env(
     model=SECRETS_MODEL,
-    extra_providers=[{"name": P2_NAME, "models": [P2_MODEL], "api_key": P2_KEY}],
+    extra_providers=[
+        {"name": P2_NAME, "models": [{"name": P2_MODEL}], "api_key": P2_KEY}
+    ],
 )
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
@@ -314,7 +318,7 @@ async def test_appending_a_null_item_is_refused_not_hijacked(probe: Probe) -> No
             "protocol": "openai",
             "base_url": document["providers"][0]["base_url"],  # 复用 p2 的端点
             "api_key": None,  # 新项的密钥是 null 哨兵——触发形态
-            "models": [P3_MODEL],
+            "models": [{"name": P3_MODEL}],
         }
     )
 

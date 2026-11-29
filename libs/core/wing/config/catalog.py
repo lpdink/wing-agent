@@ -65,7 +65,7 @@ class SettingNode(BaseModel):
     - **声明节点**：每个配置字段一个，元信息全部来自 ``SettingMeta``；
     - **合成节点**：``root``（key/path = ``config``）、列表元素（``key = "[]"``）与 union 变体
       （key 同为 ``"[]"``，path 同元素模板）——没有字段声明，``title = key``、``doc = ""``；
-    - 列表元素是 union（``list[str | ModelSpec]``）时：``element`` 为 ``None``、``variants`` 非空。
+    - 列表元素是 union（``list[A | B]``）时：``element`` 为 ``None``、``variants`` 非空。
     """
 
     # ── 身份 ──
@@ -435,7 +435,7 @@ def _list_shape(
 ) -> tuple[SettingNode | None, list[SettingNode] | None]:
     """``list[X]`` → ``(element, None)``；``list[A | B]`` → ``(None, [variants])``。
 
-    ``list[str | ModelSpec]`` 的 ``get_args`` 只给一个元素（那个 union 本身），所以单元素
+    ``list[A | B]`` 的 ``get_args`` 只给一个元素（那个 union 本身），所以单元素
     分支要再剥一层 union——union 的每个成员是一个候选形态（``variants``）。
     """
     args = get_args(annotation)

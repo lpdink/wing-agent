@@ -51,7 +51,7 @@ def test_render_config_points_provider_at_fake() -> None:
     assert provider["max_retries"] == 2
     assert provider["max_retry_delay"] == 1.0
     # models 是目录的唯一来源（远端发现退役）：缺省只声明模板 model 自己。
-    assert provider["models"] == [DEFAULT_PROBE_MODEL]
+    assert provider["models"] == [{"name": DEFAULT_PROBE_MODEL}]
 
     agent = config["agents"][0]
     assert agent["name"] == "default"
@@ -358,16 +358,16 @@ async def test_wait_for_health_reports_unreachable_url(tmp_path: Path) -> None:
 
 
 def test_render_config_defaults_models_to_template_model() -> None:
-    """缺省写 ``[model]``（模板 model 必须落在 id 空间）；images 仍不写。"""
+    """缺省写 ``[{name: model}]``（模板 model 必须落在 id 空间）；images 仍不写。"""
     config = yaml.safe_load(
         render_config_yaml(provider_base_url="http://127.0.0.1:1/v1", gateway_port=2)
     )
-    assert config["providers"][0]["models"] == [DEFAULT_PROBE_MODEL]
+    assert config["providers"][0]["models"] == [{"name": DEFAULT_PROBE_MODEL}]
     assert "images" not in config
 
 
 def test_render_config_model_declarations() -> None:
-    """models 原样写进 providers[0].models（元素 str 或 dict）+ 追加模板 model。"""
+    """models 转成对象形态写进 providers[0].models + 追加模板 model。"""
     declarations: list[Any] = [
         "plain-model",
         {
@@ -385,14 +385,18 @@ def test_render_config_model_declarations() -> None:
         )
     )
     # 模板 model（probe/default）不在声明里 → 追加，否则 agents[].model 解析不了。
-    assert config["providers"][0]["models"] == [*declarations, DEFAULT_PROBE_MODEL]
+    assert config["providers"][0]["models"] == [
+        {"name": "plain-model"},
+        declarations[1],
+        {"name": DEFAULT_PROBE_MODEL},
+    ]
 
 
 def test_resolve_model_declarations_rules() -> None:
     """组合规则：None = [model]；已在 id 空间不追加；撞调用名时不追加（不制造重名）。"""
     # None → 只声明模板 model（id = name）。
     assert resolve_model_declarations(model="probe/default", models=None) == [
-        "probe/default"
+        {"name": "probe/default"}
     ]
     # 已在 effective id 集合里（显式 id 形态）→ 原样，不追加。
     declared: list[Any] = [{"id": "probe/default", "name": "upstream-default"}]
@@ -406,8 +410,8 @@ def test_resolve_model_declarations_rules() -> None:
     # 都不在 → 追加。
     others: list[Any] = ["probe/one"]
     assert resolve_model_declarations(model="probe/default", models=others) == [
-        "probe/one",
-        "probe/default",
+        {"name": "probe/one"},
+        {"name": "probe/default"},
     ]
 
 
@@ -428,7 +432,7 @@ def test_render_config_extra_providers() -> None:
         render_config_yaml(
             provider_base_url="http://127.0.0.1:1/v1",
             gateway_port=2,
-            models=["probe/one"],
+            models=[{"name": "probe/one"}],
             extra_providers=[
                 {
                     "name": "probe2",
@@ -446,7 +450,10 @@ def test_render_config_extra_providers() -> None:
     for key in ("protocol", "api_key", "max_retries", "max_retry_delay"):
         assert extra[key] == primary[key]
     # 模板 model 只追加到主 provider。
-    assert primary["models"] == ["probe/one", DEFAULT_PROBE_MODEL]
+    assert primary["models"] == [
+        {"name": "probe/one"},
+        {"name": DEFAULT_PROBE_MODEL},
+    ]
 
     with pytest.raises(ProbeEnvError, match="declares no models"):
         render_config_yaml(
@@ -458,7 +465,7 @@ def test_render_config_extra_providers() -> None:
         render_config_yaml(
             provider_base_url="http://127.0.0.1:1/v1",
             gateway_port=2,
-            extra_providers=[{"models": ["probe/one"]}],
+            extra_providers=[{"models": [{"name": "probe/one"}]}],
         )
 
 
@@ -497,15 +504,18 @@ def test_env_render_config_passes_models_and_images(tmp_path: Path) -> None:
     """ProbeEnv 的 models / images 参数进入生成的配置文本（probe_env 标记透传的落点）。"""
     env = ProbeEnv(
         tmp_path,
-        models=["plain", {"name": "probe/vision", "capabilities": {"vision": True}}],
+        models=[
+            {"name": "plain"},
+            {"name": "probe/vision", "capabilities": {"vision": True}},
+        ],
         images={"max_images": 4},
     )
     config = yaml.safe_load(env._render_config(45124))
     assert config["gateway"]["port"] == 45124
     assert config["providers"][0]["models"] == [
-        "plain",
+        {"name": "plain"},
         {"name": "probe/vision", "capabilities": {"vision": True}},
-        DEFAULT_PROBE_MODEL,  # 模板 model 不在声明里 → 追加（否则网关起不来）
+        {"name": DEFAULT_PROBE_MODEL},  # 模板 model 不在声明里 → 追加（否则网关起不来）
     ]
     assert config["images"] == {"max_images": 4}
 
@@ -514,15 +524,15 @@ def test_env_extra_providers_point_at_fake_provider_prefix(tmp_path: Path) -> No
     """ProbeEnv 的附加 provider 指到假 Provider 的第二条路径前缀（跨 provider 场景）。"""
     env = ProbeEnv(
         tmp_path,
-        models=["probe/one"],
-        extra_providers=[{"name": "probe2", "models": ["probe/two"]}],
+        models=[{"name": "probe/one"}],
+        extra_providers=[{"name": "probe2", "models": [{"name": "probe/two"}]}],
     )
     assert env._extra_provider_names() == ("probe2",)
     assert env.extra_provider_specs() == [
         {
             "name": "probe2",
             "base_url": f"{env.provider.url}/probe2/v1",
-            "models": ["probe/two"],
+            "models": [{"name": "probe/two"}],
         }
     ]
     config = yaml.safe_load(env._render_config(45124))
@@ -530,7 +540,7 @@ def test_env_extra_providers_point_at_fake_provider_prefix(tmp_path: Path) -> No
     assert config["providers"][1]["base_url"] == f"{env.provider.url}/probe2/v1"
 
     with pytest.raises(ProbeEnvError, match="needs a name"):
-        ProbeEnv(tmp_path, extra_providers=[{"models": ["probe/two"]}])
+        ProbeEnv(tmp_path, extra_providers=[{"models": [{"name": "probe/two"}]}])
     with pytest.raises(ProbeEnvError, match="declares no models"):
         env = ProbeEnv(tmp_path, extra_providers=[{"name": "probe2"}])
         env.extra_provider_specs()
@@ -545,8 +555,8 @@ def test_env_extra_provider_specs_pass_through_api_key(tmp_path: Path) -> None:
     env = ProbeEnv(
         tmp_path,
         extra_providers=[
-            {"name": "probe2", "models": ["probe/two"], "api_key": "p2-key"},
-            {"name": "probe3", "models": ["probe/three"]},
+            {"name": "probe2", "models": [{"name": "probe/two"}], "api_key": "p2-key"},
+            {"name": "probe3", "models": [{"name": "probe/three"}]},
         ],
     )
     assert env.extra_provider_specs()[0]["api_key"] == "p2-key"
@@ -759,7 +769,7 @@ def test_env_render_config_passes_context_window_knobs(tmp_path: Path) -> None:
     ``compact_window = window - keep_recent`` 才是场景能算出来的数。
     """
     default = yaml.safe_load(ProbeEnv(tmp_path)._render_config(45124))
-    assert default["providers"][0]["models"] == [DEFAULT_PROBE_MODEL]
+    assert default["providers"][0]["models"] == [{"name": DEFAULT_PROBE_MODEL}]
     assert "context_window_tokens" not in default["agents"][0]
 
     env = ProbeEnv(tmp_path, context_window_tokens=1000, keep_recent_tokens=400)
@@ -810,7 +820,7 @@ def test_bind_model_windows_respects_explicit_declarations() -> None:
         ["probe/bare"],
         context_window_tokens=DEFAULT_CONTEXT_WINDOW_TOKENS,
         keep_recent_tokens=DEFAULT_KEEP_RECENT_TOKENS,
-    ) == ["probe/bare"]
+    ) == [{"name": "probe/bare"}]
 
 
 def test_window_knobs_must_form_a_valid_pair() -> None:
@@ -895,7 +905,7 @@ def test_config_text_rejects_generation_knobs(tmp_path: Path) -> None:
         ProbeEnv(
             tmp_path,
             config_text="providers: []\n",
-            models=["probe/x"],
+            models=[{"name": "probe/x"}],
             auth={"enabled": True},
         )
     message = str(failure.value)

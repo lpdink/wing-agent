@@ -143,7 +143,7 @@
   守卫之前分派**（与 composer 的其它在飞回执同款）：守卫一旦丢掉它，本地"压缩在飞"就再也
   没人清、发送被永久拦在草稿里；
 - 会话身份变化（新建 / 恢复 / fork / 重连换成新会话 / sync 的 `switched` 分支）一律走
-  `App::finish_compaction()`：在飞的是旧会话，回执已认不到，标记视为过期；
+  `App::finish_compaction()`：在飞的是切换前的会话，回执已认不到，标记视为过期；
 - 没有连接时 `/compact` 不静默丢 intent——直接投一条失败回执（否则同样会卡住）。
 
 `POST /api/session/compact` 的客户端超时必须单独放宽（`wing-api-client` 里 1300s）：client
@@ -162,4 +162,4 @@
   取消压缩**、**压缩期间 rewind 被拒**）、`test_fork.py` / `test_rewind.py`（在保留区 /
   回退点上的口径）。
 - TUI：`crates/wing/src/app/tests/commands.rs`（忙碌拒绝 / 重复压缩拒绝 / 压缩中发送回填 /
-  回执解除拦截 / 旧会话回执照样解除）与 `runner.rs` 的 `compact_failure_message`（409 → 人话）。
+  回执解除拦截 / 切换前会话的回执照样解除）与 `runner.rs` 的 `compact_failure_message`（409 → 人话）。

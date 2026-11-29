@@ -77,7 +77,7 @@ def _make_anthropic(extra_body: dict | None = None) -> AnthropicProvider:
     return AnthropicProvider(cfg)
 
 
-# ─── 数据模型 / 存量兼容 ─────────────────────────────────────────
+# ─── 数据模型 ─────────────────────────────────────────────────
 
 
 class TestContentBlockModel:
@@ -740,13 +740,13 @@ class TestProviderLifecycle:
                     name="default",
                     base_url="https://a.example.com",
                     api_key=api_key,
-                    models=["gpt-4"],
+                    models=[{"name": "gpt-4"}],
                 ),
                 ProviderConfig(
                     name="p2",
                     base_url="https://b.example.com",
                     api_key="k",
-                    models=["model-2", "model-3"],
+                    models=[{"name": "model-2"}, {"name": "model-3"}],
                 ),
             ],
             agents=[AgentConfig(name="default", model="gpt-4")],
@@ -847,7 +847,7 @@ class TestProviderLifecycle:
                     name="default",
                     base_url="https://a.example.com",
                     api_key="k",
-                    models=["gpt-4"],
+                    models=[{"name": "gpt-4"}],
                 ),
             ],
             agents=[AgentConfig(name="default", model="gpt-4")],
