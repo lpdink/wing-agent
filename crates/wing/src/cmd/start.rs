@@ -125,8 +125,8 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         tokio::time::sleep(poll_interval).await;
     }
 
+    // The caller’s PTY may hang up while restart polls health.
     if ready {
-        // Restart can reach this receipt after the caller’s PTY hangs up.
         let _ = writeln!(
             io::stderr(),
             "Gateway started (PID {pid}, ws://{host}:{port}/ws)"
@@ -143,58 +143,57 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Spawn `cmd` as a session leader with no controlling terminal — a daemon.
-///
-/// The dispositions of `SIGHUP`/`SIGTERM` are reset to default here because
-/// `Ignore` is inherited across `exec`: `wing restart` ignores both while it
-/// watches its own gateway die, and the replacement must not inherit that.
+/// Spawn the gateway in its own session, without a controlling terminal.
 #[cfg(unix)]
-fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
-    // SAFETY: the closure runs in the forked child before `exec` and only calls
-    // async-signal-safe functions (`setsid`, `signal`).
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::signal(libc::SIGHUP, libc::SIG_DFL);
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            Ok(())
-        });
-    }
+    // SAFETY: the child setup only calls async-signal-safe functions.
+    unsafe { cmd.pre_exec(detach_from_terminal) };
     cmd.spawn()
+}
+
+#[cfg(unix)]
+fn detach_from_terminal() -> io::Result<()> {
+    // SAFETY: setsid and signal take scalar arguments and do not dereference pointers.
+    unsafe {
+        if libc::setsid() == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SIG_IGN crosses exec, so undo the restart command's dispositions.
+        libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::time::{Duration, Instant};
-
     #[test]
-    fn detached_child_leads_its_own_session() {
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.args(["-c", "exec sleep 5"]);
-        let mut child = super::spawn_detached(&mut cmd).expect("spawn");
-
-        let ours = unsafe { libc::getsid(0) };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut theirs = 0;
-        while Instant::now() < deadline {
-            theirs = unsafe { libc::getsid(child.id() as libc::pid_t) };
-            if theirs != 0 && theirs != ours {
-                break;
+    fn detached_child_leads_its_own_session_and_restores_signals() {
+        const CHILD: &str = "WING_TEST_DETACH_FROM_TERMINAL";
+        if std::env::var_os(CHILD).is_some() {
+            crate::cmd::common::ignore_terminal_hangup();
+            super::detach_from_terminal().unwrap();
+            unsafe {
+                assert_eq!(libc::getsid(0), libc::getpid());
+                for signal in [libc::SIGHUP, libc::SIGTERM] {
+                    assert_eq!(libc::signal(signal, libc::SIG_DFL), libc::SIG_DFL);
+                }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            assert_eq!(
+                super::detach_from_terminal().unwrap_err().raw_os_error(),
+                Some(libc::EPERM),
+            );
+            return;
         }
-
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(ours > 0, "getsid(0) failed");
-        assert_eq!(
-            theirs,
-            child.id() as libc::pid_t,
-            "child must be its own session leader (ours={ours}, child={})",
-            child.id()
-        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cmd::start::tests::detached_child_leads_its_own_session_and_restores_signals",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated process setup failed: {status}");
     }
 }

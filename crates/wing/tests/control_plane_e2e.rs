@@ -1663,8 +1663,8 @@ mod gateway_lifecycle {
     }
 
     impl DaemonFixture {
-        fn new() -> Self {
-            let home = scratch_home("wing-control-plane", "daemon-lifecycle");
+        fn new(tag: &str) -> Self {
+            let home = scratch_home("wing-control-plane", tag);
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port().to_string();
             std::fs::write(
@@ -1738,10 +1738,13 @@ mod gateway_lifecycle {
             return;
         };
         let pid_file = PathBuf::from(std::env::var_os("WING_HOME").unwrap()).join("gateway.pid");
+        std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
+        if Path::new(&pid_file).with_file_name("delay-health").exists() {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
         let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
             .await
             .unwrap();
-        std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let Some((head, _)) = read_request(&mut stream, &mut Vec::new()).await else {
@@ -1764,7 +1767,7 @@ mod gateway_lifecycle {
 
     #[tokio::test]
     async fn start_survives_pty_hangup_and_restart_preserves_exit_status() {
-        let daemon = DaemonFixture::new();
+        let daemon = DaemonFixture::new("daemon-lifecycle");
         let (master, slave) = openpty_pair();
         // The shell must not inherit the master it is about to hang up on.
         let master = unsafe { OwnedFd::from_raw_fd(master) };
@@ -1805,6 +1808,10 @@ mod gateway_lifecycle {
             .unwrap()
             .unwrap();
         assert!(daemon.healthy().await);
+        let reply = daemon.invoke(&["start"], false).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("Gateway already running"));
+        assert_eq!(daemon.pid(), first_pid);
 
         let reply = daemon.invoke(&["restart", "--json"], false).await;
         assert!(reply.status.success(), "{reply:?}");
@@ -1840,6 +1847,23 @@ mod gateway_lifecycle {
         let reply = daemon.invoke(&["stop"], false).await;
         assert!(reply.status.success(), "{reply:?}");
         assert_eq!(reply.stdout, b"Gateway stopped\n");
+    }
+
+    #[tokio::test]
+    async fn start_reports_a_daemon_that_outlives_its_health_wait() {
+        let daemon = DaemonFixture::new("daemon-delayed-health");
+        std::fs::write(daemon.home.join("delay-health"), []).unwrap();
+        let reply = daemon.invoke(&["start"], false).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("not yet reachable after 5s"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !daemon.healthy().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(daemon.invoke(&["stop"], false).await.status.success());
     }
 
     #[tokio::test]
