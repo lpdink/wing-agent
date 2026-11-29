@@ -28,6 +28,7 @@ from wing.gateway.setup_guard import (
     SetupModeError,
     render_setup_detail,
 )
+from wing.gateway.terminal.service import TerminalService
 from wing.session import SessionArchivedError
 
 if TYPE_CHECKING:
@@ -89,6 +90,8 @@ def create_app(server: GatewayServer) -> FastAPI:
         配置好的 FastAPI app
     """
 
+    terminals = TerminalService()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         """进程生命周期钩子：启停后台周期任务（uvicorn 自动调用）。
@@ -101,6 +104,7 @@ def create_app(server: GatewayServer) -> FastAPI:
         try:
             yield
         finally:
+            await terminals.shutdown()
             # 在场会话的用量账本先落盘（回合收尾之外的兜底：回合进行中进程
             # 退出也不丢最后一次累计）；setup mode 下没有会话（runtime 是替身）。
             if not server.in_setup_mode:
@@ -127,6 +131,7 @@ def create_app(server: GatewayServer) -> FastAPI:
     )
 
     app.state.server = server
+    app.state.terminals = terminals
     # 中间件顺序（Starlette：``add_middleware`` 是 ``user_middleware.insert(0, …)``，
     # 即**后 add 的在外层**）。AuthMiddleware 必须在最外层（只有 CORS 比它更外）：
     # 修复模式的 loopback 判定要**先**发生——setup mode 下非 loopback 的任何路径都先

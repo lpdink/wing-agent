@@ -1646,6 +1646,247 @@ async fn restart_acts_on_the_endpoint_it_was_given() {
     let _ = std::fs::remove_dir_all(&target_stub.home);
 }
 
+#[cfg(unix)]
+mod gateway_lifecycle {
+    use super::*;
+    use common::e2e::{RUN_TIMEOUT, closed_stdout, scratch_home, send_json, wing_command};
+    use common::pty::{openpty_pair, read_written};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Output, Stdio};
+
+    const FIXTURE_PORT: &str = "WING_TEST_GATEWAY_FIXTURE_PORT";
+
+    struct DaemonFixture {
+        home: PathBuf,
+        port: String,
+    }
+
+    impl DaemonFixture {
+        fn new(tag: &str) -> Self {
+            let home = scratch_home("wing-control-plane", tag);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port().to_string();
+            std::fs::write(
+                home.join("core/config.yaml"),
+                format!("gateway:\n  host: 127.0.0.1\n  port: {port}\n"),
+            )
+            .unwrap();
+            let launcher = home.join("gateway-fixture");
+            std::fs::write(
+                &launcher,
+                "#!/bin/sh\nexec \"$WING_TEST_GATEWAY_FIXTURE_BIN\" --exact gateway_lifecycle::serve_daemon_fixture\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self { home, port }
+        }
+
+        fn configure(&self, command: &mut tokio::process::Command) {
+            command
+                .env("WING_HOME", &self.home)
+                .env("WING_GATEWAY_CMD", self.home.join("gateway-fixture"))
+                .env(
+                    "WING_TEST_GATEWAY_FIXTURE_BIN",
+                    std::env::current_exe().unwrap(),
+                )
+                .env(FIXTURE_PORT, &self.port);
+        }
+
+        fn pid(&self) -> libc::pid_t {
+            std::fs::read_to_string(self.home.join("gateway.pid"))
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+
+        async fn invoke(&self, args: &[&str], abandon_stdout: bool) -> Output {
+            let mut command = wing_command(args, &self.home);
+            self.configure(&mut command);
+            if abandon_stdout {
+                command.stdout(closed_stdout());
+            }
+            tokio::time::timeout(RUN_TIMEOUT, command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn healthy(&self) -> bool {
+            wing_api_client::GatewayClient::new(format!("http://127.0.0.1:{}", self.port), None)
+                .unwrap()
+                .health()
+                .await
+                .is_ok_and(|health| health.service == "wing-gateway")
+        }
+    }
+
+    impl Drop for DaemonFixture {
+        fn drop(&mut self) {
+            if let Ok(raw) = std::fs::read_to_string(self.home.join("gateway.pid"))
+                && let Ok(pid) = raw.parse::<libc::pid_t>()
+            {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_daemon_fixture() {
+        let Ok(port) = std::env::var(FIXTURE_PORT) else {
+            return;
+        };
+        let pid_file = PathBuf::from(std::env::var_os("WING_HOME").unwrap()).join("gateway.pid");
+        std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
+        if pid_file.with_file_name("delay-health").exists() {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
+        let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let Some((head, _)) = read_request(&mut stream, &mut Vec::new()).await else {
+                continue;
+            };
+            if head.starts_with("POST /api/shutdown ") {
+                send_json(&mut stream, r#"{"ok":true}"#).await.unwrap();
+                std::fs::remove_file(&pid_file).unwrap();
+                return;
+            }
+            assert!(head.starts_with("GET /api/health "), "{head}");
+            send_json(
+                &mut stream,
+                r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn start_survives_pty_hangup_and_restart_preserves_exit_status() {
+        let daemon = DaemonFixture::new("daemon-lifecycle");
+        let (master, slave) = openpty_pair();
+        // The shell must not inherit the master it is about to hang up on.
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        assert_eq!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+        let mut shell = tokio::process::Command::new("/bin/sh");
+        daemon.configure(&mut shell);
+        shell
+            .args([
+                "-c",
+                "\"$WING_TEST_CLI\" start && printf 'start-ready\\n' && read -r hold",
+            ])
+            .env("WING_TEST_CLI", env!("CARGO_BIN_EXE_wing"))
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .kill_on_drop(true);
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut shell = shell.spawn().unwrap();
+        let ready = |bytes: &[u8]| bytes.windows(11).any(|part| part == b"start-ready");
+        let output = read_written(master.as_raw_fd(), RUN_TIMEOUT, ready);
+        assert!(ready(&output), "{}", String::from_utf8_lossy(&output));
+        let first_pid = daemon.pid();
+        assert_eq!(unsafe { libc::getsid(first_pid) }, first_pid);
+        drop(master);
+        tokio::time::timeout(RUN_TIMEOUT, shell.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(daemon.healthy().await);
+        let reply = daemon.invoke(&["start"], false).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("Gateway already running"));
+        assert_eq!(daemon.pid(), first_pid);
+
+        let reply = daemon.invoke(&["restart", "--json"], false).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert_eq!(
+            json_of(&String::from_utf8(reply.stdout).unwrap()),
+            json!({"ok": true, "host": "127.0.0.1", "port": daemon.port.parse::<u16>().unwrap(), "stop": "stopped"}),
+        );
+        assert_ne!(daemon.pid(), first_pid);
+
+        for args in [&["restart"][..], &["restart", "--json"][..]] {
+            let old_pid = daemon.pid();
+            let reply = daemon.invoke(args, true).await;
+            assert!(reply.status.success(), "{reply:?}");
+            assert_ne!(daemon.pid(), old_pid);
+            assert!(daemon.healthy().await);
+        }
+
+        let replacement = daemon.pid();
+        assert_eq!(unsafe { libc::kill(replacement, libc::SIGTERM) }, 0);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while daemon.healthy().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("replacement inherited restart's SIGTERM disposition");
+        std::fs::remove_file(daemon.home.join("gateway.pid")).unwrap();
+        let reply = daemon.invoke(&["stop"], false).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert_eq!(reply.stdout, b"Gateway is not running\n");
+
+        assert!(daemon.invoke(&["start"], false).await.status.success());
+        let reply = daemon.invoke(&["stop"], false).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert_eq!(reply.stdout, b"Gateway stopped\n");
+    }
+
+    #[tokio::test]
+    async fn start_reports_a_daemon_that_outlives_its_health_wait() {
+        let daemon = DaemonFixture::new("daemon-delayed-health");
+        std::fs::write(daemon.home.join("delay-health"), []).unwrap();
+        let reply = daemon.invoke(&["start"], false).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("not yet reachable after 5s"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !daemon.healthy().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(daemon.invoke(&["stop"], false).await.status.success());
+    }
+
+    #[tokio::test]
+    async fn unreplaced_gateway_reports_failure_even_without_stdout() {
+        let stub = Stub::start("restart-abandoned").await;
+        let mut json = wing_command(&["restart", "--json"], &stub.home);
+        json.stdout(closed_stdout());
+        let (json, (text_code, text, _), (stop_code, stop, _)) = tokio::join!(
+            tokio::time::timeout(RUN_TIMEOUT, json.output()),
+            run_wing(&["restart"], &stub.home),
+            run_wing(&["stop"], &stub.home),
+        );
+        let json = json.unwrap().unwrap();
+        assert_eq!(json.status.code(), Some(1), "{json:?}");
+        assert_eq!(text_code, 1);
+        assert!(text.contains("no new gateway was started"), "{text}");
+        assert_eq!(stop_code, 0);
+        assert!(stop.contains("still reachable after 5s"), "{stop}");
+        assert_eq!(stub.path_hits("/api/shutdown").len(), 3);
+        std::fs::remove_dir_all(&stub.home).unwrap();
+    }
+}
+
 /// A GET endpoint with an unknown session 404s like the POST ones (the stub
 /// reads `session_id` from the query, which is where GET puts it).
 #[tokio::test]

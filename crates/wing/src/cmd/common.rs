@@ -157,6 +157,25 @@ pub fn create_api_client(host: &str, port: u16) -> Result<GatewayApiClient> {
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))
 }
 
+/// Keep `stop` and `restart` alive through their gateway's terminal hangup.
+/// SIGINT stays available for Ctrl-C while the terminal is open. SIGPIPE
+/// suppression lets an abandoned receipt keep the command's exit status.
+pub fn ignore_terminal_hangup() {
+    crate::util::sigpipe::ignore();
+    #[cfg(unix)]
+    // SAFETY: `signal(2)` only installs a disposition; nothing is dereferenced.
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    }
+}
+
+/// Write a receipt when stdout is still available.
+pub fn println_or_ignore(line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
 /// Print a value as JSON to stdout.
 pub fn print_json<T: serde::Serialize>(value: &T) {
     match serde_json::to_string_pretty(value) {
@@ -357,7 +376,8 @@ pub async fn connect() -> Result<GatewayApiClient> {
 /// `cmd` 是用户敲的那个名字（`ps` / `info` / `interrupt` / `compact` …）——与
 /// clap 的子命令名一致，`wing <cmd> error:` 是各命令既有的文案形状。
 pub fn fail(cmd: &str, error: impl std::fmt::Display) -> ExitCode {
-    eprintln!("wing {cmd} error: {error}");
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "wing {cmd} error: {error}");
     ExitCode::FAILURE
 }
 

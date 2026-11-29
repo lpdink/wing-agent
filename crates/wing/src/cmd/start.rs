@@ -1,6 +1,7 @@
 //! `wing start` — spawn gateway daemon.
 
 use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -21,7 +22,8 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
     {
         // 走 stderr：headless 前端（`wing acp` / `wing -p`）的 stdout 只承载协议帧
         // （ACP 的 JSON-RPC / NDJSON），拉起过程的消息插进去就是首行 parse error。
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "Gateway already running (ws://{host}:{port}/ws, v{}, commit {})",
             health.version,
             health.commit.as_deref().unwrap_or("unknown"),
@@ -63,23 +65,20 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         .open(&log_path)?;
     let log_err = log_out.try_clone()?;
 
-    // Spawn gateway process in a new session so it survives parent exit
-    // and doesn't receive SIGHUP when the terminal closes.
     #[cfg(unix)]
     let mut child = {
-        use std::os::unix::process::CommandExt;
-        std::process::Command::new(&gateway_bin)
-            .args(["-H", host, "-p", &port.to_string()])
+        let mut cmd = std::process::Command::new(&gateway_bin);
+        cmd.args(["-H", host, "-p", &port.to_string()])
+            .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err))
-            .process_group(0) // setsid equivalent: new process group
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))?
+            .stderr(Stdio::from(log_err));
+        spawn_detached(&mut cmd).map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))?
     };
 
     #[cfg(not(unix))]
     let mut child = std::process::Command::new(&gateway_bin)
         .args(["-H", host, "-p", &port.to_string()])
+        .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err))
         .spawn()
@@ -126,16 +125,75 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         tokio::time::sleep(poll_interval).await;
     }
 
+    // The caller’s PTY may hang up while restart polls health.
     if ready {
-        // 同「already running」：消息保留，但走 stderr（见上）。
-        eprintln!("Gateway started (PID {pid}, ws://{host}:{port}/ws)");
+        let _ = writeln!(
+            io::stderr(),
+            "Gateway started (PID {pid}, ws://{host}:{port}/ws)"
+        );
     } else {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "⚠ Gateway process spawned (PID {pid}) but not yet reachable after 5s. \
              Check logs: {}",
             log_path.display()
         );
     }
-    eprintln!("Log: {}", log_path.display());
+    let _ = writeln!(io::stderr(), "Log: {}", log_path.display());
     Ok(())
+}
+
+/// Spawn the gateway in its own session, without a controlling terminal.
+#[cfg(unix)]
+fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the child setup only calls async-signal-safe functions.
+    unsafe { cmd.pre_exec(detach_from_terminal) };
+    cmd.spawn()
+}
+
+#[cfg(unix)]
+fn detach_from_terminal() -> io::Result<()> {
+    // SAFETY: setsid and signal take scalar arguments and do not dereference pointers.
+    unsafe {
+        if libc::setsid() == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SIG_IGN crosses exec, so undo the restart command's dispositions.
+        libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn detached_child_leads_its_own_session_and_restores_signals() {
+        const CHILD: &str = "WING_TEST_DETACH_FROM_TERMINAL";
+        if std::env::var_os(CHILD).is_some() {
+            crate::cmd::common::ignore_terminal_hangup();
+            super::detach_from_terminal().unwrap();
+            unsafe {
+                assert_eq!(libc::getsid(0), libc::getpid());
+                for signal in [libc::SIGHUP, libc::SIGTERM] {
+                    assert_eq!(libc::signal(signal, libc::SIG_DFL), libc::SIG_DFL);
+                }
+            }
+            assert_eq!(
+                super::detach_from_terminal().unwrap_err().raw_os_error(),
+                Some(libc::EPERM),
+            );
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cmd::start::tests::detached_child_leads_its_own_session_and_restores_signals",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated process setup failed: {status}");
+    }
 }

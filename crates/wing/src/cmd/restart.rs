@@ -18,8 +18,7 @@
 //! `--json` reports the endpoint and the stop outcome; the spawn messages
 //! from `wing start` go to stderr, so stdout stays machine-readable.
 
-#![allow(clippy::print_stdout, clippy::print_stderr)]
-
+use std::io::Write;
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -42,8 +41,17 @@ struct RestartOutput {
     stop: &'static str,
 }
 
+impl RestartOutput {
+    fn print_json(&self) {
+        let json = serde_json::to_string(self).expect("restart receipt has only scalar fields");
+        common::println_or_ignore(format_args!("{json}"));
+    }
+}
+
 /// Entry point for `wing restart`.
 pub async fn run(host: Option<String>, port: Option<u16>, json: bool) -> ExitCode {
+    common::ignore_terminal_hangup();
+
     let gw = read_backend_gateway_config();
     let host = host.unwrap_or(gw.host);
     let port = port.unwrap_or(gw.port);
@@ -69,12 +77,12 @@ pub async fn run(host: Option<String>, port: Option<u16>, json: bool) -> ExitCod
         stop: stop_label,
     };
     if json {
-        super::common::print_json_compact(&output);
+        output.print_json();
     } else {
-        println!(
+        common::println_or_ignore(format_args!(
             "restart: gateway ready at ws://{}:{}/ws (stop: {})",
             output.host, output.port, output.stop
-        );
+        ));
     }
     ExitCode::SUCCESS
 }
@@ -88,19 +96,21 @@ fn report_unreplaced(host: String, port: u16, json: bool) -> ExitCode {
         stop: "shutdown_initiated",
     };
     if json {
-        super::common::print_json_compact(&output);
+        output.print_json();
     } else {
-        println!(
+        common::println_or_ignore(format_args!(
             "restart: FAILED — the gateway at ws://{}:{}/ws did not exit; \
              no new gateway was started",
             output.host, output.port
-        );
+        ));
     }
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "wing restart error: the previous gateway process at ws://{}:{}/ws was still reachable \
          after the stop window and no new gateway was started; check `wing status` \
          and retry once it is gone",
-        output.host, output.port
+        output.host,
+        output.port
     );
     ExitCode::FAILURE
 }
