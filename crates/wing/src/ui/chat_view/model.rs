@@ -163,38 +163,6 @@ impl ChatView {
             .retain(|p| !request_ids.contains(&p.request_id));
     }
 
-    /// Legacy acceptance moves a matching local echo into history.
-    ///
-    /// Returns `false` when nothing matches (the message originated from
-    /// another client — not tracked here).
-    pub fn promote_pending(&mut self, request_id: &str) -> bool {
-        let Some(pos) = self.pending.iter().position(|p| p.request_id == request_id) else {
-            return false;
-        };
-        let msg = self.pending.remove(pos);
-        let ChatCell::PendingUserMessage(body) = msg.cell.into_inner() else {
-            return false;
-        };
-        self.push(ChatCell::UserMessage(body));
-        true
-    }
-
-    /// Promote all pending messages into history (turn-end safety net —
-    /// e.g. accepted events lost across a disconnect/reconnect).
-    pub fn promote_all_pending(&mut self) {
-        let bodies: Vec<media::UserMessageBody> = self
-            .pending
-            .drain(..)
-            .filter_map(|msg| match msg.cell.into_inner() {
-                ChatCell::PendingUserMessage(body) => Some(body),
-                _ => None,
-            })
-            .collect();
-        for body in bodies {
-            self.push(ChatCell::UserMessage(body));
-        }
-    }
-
     /// Interrupted: the backend discarded the listed pending requests from
     /// its inbox (they never reached the model) — commit exactly those as
     /// discarded (dim + struck through) instead of silently vanishing.
@@ -214,23 +182,6 @@ impl ChatView {
         }
         self.pending = kept;
         for body in discarded {
-            self.push(ChatCell::DiscardedUserMessage(body));
-        }
-    }
-
-    /// Interrupted without a drop list (legacy gateway): assume every
-    /// pending message was dropped and commit them as discarded (dim +
-    /// struck through).
-    pub fn discard_all_pending(&mut self) {
-        let bodies: Vec<media::UserMessageBody> = self
-            .pending
-            .drain(..)
-            .filter_map(|msg| match msg.cell.into_inner() {
-                ChatCell::PendingUserMessage(body) => Some(body),
-                _ => None,
-            })
-            .collect();
-        for body in bodies {
             self.push(ChatCell::DiscardedUserMessage(body));
         }
     }
@@ -256,7 +207,7 @@ impl ChatView {
     /// group), the new cell is inserted after them so multiple emissions from one tool call keep
     /// their original order.
     ///
-    /// When no ToolCall cell matches (unknown id, older gateway, lost event), the cell is handed back
+    /// When no ToolCall cell matches (unknown id, lost event), the cell is handed back
     /// via `Err` (boxed to keep the `Result` small) so the caller can fall back to `push` without a
     /// pre-check or clone. `cell_heights` needs no maintenance — it is resized/recomputed lazily in
     /// `update_heights` on every draw (same as `remove_ask`).
@@ -788,7 +739,6 @@ mod tests {
                 question: text.into(),
                 multi_select: false,
                 options: vec![],
-                choices: vec![],
             }],
         )
     }
@@ -1358,21 +1308,6 @@ mod tests {
         assert!(view.is_at_bottom());
     }
 
-    #[test]
-    fn test_promote_pending_moves_message_into_history() {
-        let mut view = ChatView::new();
-        view.push(ChatCell::AssistantMessage("answer".into()));
-        view.push_pending("req-1".into(), Submission::text("follow-up"));
-
-        assert!(view.promote_pending("req-1"));
-        assert!(view.pending.is_empty());
-        assert_eq!(view.cells.len(), 2);
-        assert!(matches!(
-            view.cells[1].cell(),
-            ChatCell::UserMessage(text) if text.text == "follow-up"
-        ));
-    }
-
     /// 一张 `W×H`、字节数为 `bytes` 的压缩产物（内容不读，只看长度）。
     fn picture(
         width: u32,
@@ -1411,11 +1346,12 @@ mod tests {
             "画不了图时的文本形态（消息内编号）"
         );
 
-        // Promote hands the same body on to history — the pictures survive the move.
-        assert!(view.promote_pending("req-1"));
+        // The committed message hands the same body on to history — the
+        // pictures survive the move (`discard_pending` / commit both reuse it).
+        view.discard_pending(&["req-1".to_string()]);
         assert!(matches!(
             view.cells[0].cell(),
-            ChatCell::UserMessage(body) if body.media.len() == 2
+            ChatCell::DiscardedUserMessage(body) if body.media.len() == 2
         ));
     }
 
@@ -1467,7 +1403,7 @@ mod tests {
             Submission::new("打断", vec![picture(8, 8, 7)]),
         );
 
-        view.discard_all_pending();
+        view.discard_pending(&["req-1".to_string()]);
 
         let ChatCell::DiscardedUserMessage(body) = view.cells[0].cell() else {
             panic!("expected a discarded user message");
@@ -1475,51 +1411,6 @@ mod tests {
         assert_eq!(body.text, "打断");
         assert_eq!(body.media.len(), 1, "墓碑仍记得它带了一张图");
         assert_eq!(body.label_text(), "打断\n[Image #1 8×8 7B]");
-    }
-
-    #[test]
-    fn test_promote_pending_unknown_id_returns_false() {
-        let mut view = ChatView::new();
-        view.push_pending("req-1".into(), Submission::text("queued"));
-
-        assert!(!view.promote_pending("req-other"));
-        assert_eq!(view.pending.len(), 1);
-        assert!(view.cells.is_empty());
-    }
-
-    #[test]
-    fn test_promote_all_pending_preserves_send_order() {
-        let mut view = ChatView::new();
-        view.push_pending("req-1".into(), Submission::text("first"));
-        view.push_pending("req-2".into(), Submission::text("second"));
-
-        view.promote_all_pending();
-
-        assert!(view.pending.is_empty());
-        let texts: Vec<&str> = view
-            .cells
-            .iter()
-            .filter_map(|c| match c.cell() {
-                ChatCell::UserMessage(t) => Some(t.text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(texts, vec!["first", "second"]);
-    }
-
-    #[test]
-    fn test_discard_all_pending_marks_messages_unsent() {
-        let mut view = ChatView::new();
-        view.push_pending("req-1".into(), Submission::text("lost"));
-
-        view.discard_all_pending();
-
-        assert!(view.pending.is_empty());
-        assert_eq!(view.cells.len(), 1);
-        assert!(matches!(
-            view.cells[0].cell(),
-            ChatCell::DiscardedUserMessage(text) if text.text == "lost"
-        ));
     }
 
     #[test]

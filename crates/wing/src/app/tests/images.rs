@@ -733,7 +733,7 @@ fn a_box_that_does_not_start_on_its_caption_is_not_painted() {
 // ── 2. the degradation ladder ───────────────────────────────────
 
 /// The two-tier rule, mechanically: every "cannot draw" state renders the
-/// legacy link path, **cell for cell**.
+/// plain link path, **cell for cell**.
 #[test]
 fn a_lane_that_cannot_draw_is_cell_for_cell_the_today_rendering() {
     let dir = TempDir::new("degrade");

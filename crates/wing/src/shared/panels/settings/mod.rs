@@ -184,7 +184,7 @@ pub enum View {
 ///
 /// 三者都来自 09/10（`config/catalog.rs` 的 `interface_catalog()` / `interface_groups()`
 /// 与 `config/store.rs` 的 `read_interface_doc()`）。`groups` 是这个根在左栏的锚点
-/// （声明在 Rust 侧——TUI 自己的配置后端不知道）；空表 = 按 catalog 的 `section` 推导。
+/// （声明在 Rust 侧——TUI 自己的配置后端不知道）；空表 = 只有兜底锚点。
 #[derive(Debug, Clone)]
 pub struct InterfaceSource {
     pub catalog: SettingNode,
@@ -291,7 +291,7 @@ enum DiscardIntent {
 pub struct SettingsPanel {
     gateway_catalog: SettingNode,
     interface_catalog: Option<SettingNode>,
-    /// 后端 schema 的分组声明（Gateway 根的锚点来源；老网关 = 空表 → 按 section 推导）。
+    /// 后端 schema 的分组声明（Gateway 根的锚点来源；空表 = 只有兜底锚点）。
     gateway_groups: Vec<SettingGroup>,
     /// Interface 根的分组声明（`InterfaceSource.groups`；没注入 Interface 根时为空）。
     interface_groups: Vec<SettingGroup>,
@@ -400,7 +400,7 @@ impl SettingsPanel {
 
     // ── 左栏：业务分组 ───────────────────────────────────────
 
-    /// 当前选中的分组（没有锚点时 `None`：空目录 / 老网关的空 schema）。
+    /// 当前选中的分组（没有锚点时 `None`：空目录 / 空 schema）。
     pub fn group(&self) -> Option<&GroupAnchor> {
         self.anchors.get(self.group_cursor)
     }

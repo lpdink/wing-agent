@@ -1553,7 +1553,7 @@ mod tests {
             ),
             "{text}"
         );
-        // 老网关不给 data_since → 不打印这一行。
+        // 没有 data_since（审计起点未知）→ 不打印这一行。
         day.range.data_since = None;
         let text = format_dashboard(
             &day,

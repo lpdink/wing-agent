@@ -462,7 +462,7 @@ impl GatewayClient {
     /// `delivered` / `user_message_accepted` events for this message.
     ///
     /// `media` — 图片引用（先经 HTTP 上传端点拿到）；`None` = 纯文本，
-    /// 帧里不出现 `media` 键（旧网关逐字节兼容）。
+    /// 帧里不出现 `media` 键（空媒体不上线）。
     pub async fn send_message(
         &self,
         session_id: &str,

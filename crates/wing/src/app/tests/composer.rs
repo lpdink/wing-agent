@@ -275,7 +275,7 @@ fn test_the_edge_follows_the_draft_and_the_held_keyboard() {
 
     // An ask panel holds the keys: the card ghosts as a whole, boundary included.
     app.ask_panels
-        .push_back(required_choice_panel("call-1", &["y", "n"]));
+        .push_back(single_choice_panel("call-1", &["y", "n"]));
     let (buf, composer) = draw_frame(&mut app, 40, 10);
     assert!(app.composer_typing_blocked(), "the panel takes the keys");
     for ink in edges(&buf, composer) {
@@ -460,7 +460,7 @@ fn test_a_held_keyboard_ghosts_the_draft() {
     // An ask panel owns the keyboard: every key would go to it, so the card
     // must stop looking ready for one.
     app.ask_panels
-        .push_back(required_choice_panel("call-1", &["y", "n"]));
+        .push_back(single_choice_panel("call-1", &["y", "n"]));
     let (buf, _) = draw_frame(&mut app, 40, 10);
     let palette = crate::config::ThemePalette::default();
     let (text_x, text_y, _) = composer_text(&app);

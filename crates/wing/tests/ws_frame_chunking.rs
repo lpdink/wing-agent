@@ -33,6 +33,7 @@ fn sync_payload(content_bytes: usize) -> String {
         "session_id": "s1",
         "status": "idle",
         "messages": [{"role": "assistant", "content": content}],
+        "pending_user_messages": [],
         "uncommitted": null,
         "uncommitted_tools": [],
         "events": [],

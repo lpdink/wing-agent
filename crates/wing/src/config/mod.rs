@@ -72,17 +72,11 @@ impl ColorPreset {
     }
 
     /// Case-insensitive parse; `None` for an unknown spelling.
-    ///
-    /// Legacy spellings keep loading: `wing` was the old name of `dark` (taken
-    /// silently — same palette), `terminal` was a removed preset (its nearest
-    /// successor is `auto`, which also follows the terminal; the caller can
-    /// only see the resulting value, so the migration is documented here).
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
-            "dark" | "wing" => Some(Self::Dark),
+            "dark" => Some(Self::Dark),
             "light" => Some(Self::Light),
-            "terminal" => Some(Self::Auto),
             _ => None,
         }
     }
@@ -912,11 +906,11 @@ mod tests {
         assert_eq!(dumped.matches("math_mode").count(), 0);
     }
 
-    /// A pre-redesign config (flat slot values under `colors:`, no `preset`,
-    /// no diff tints) still loads: the values become overrides, missing keys
-    /// follow the preset, and nothing fails the parse.
+    /// A config without `preset` / diff tints still loads: the slot values
+    /// become overrides, missing keys follow the preset, and nothing fails the
+    /// parse (absent = default).
     #[test]
-    fn test_legacy_config_without_preset_or_diff_tints() {
+    fn test_config_without_preset_or_diff_tints() {
         let yaml = "colors:\n  accent: cyan\n  danger: red\n";
         let cfg: AppConfig = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(cfg.colors.preset, ColorPreset::Auto);

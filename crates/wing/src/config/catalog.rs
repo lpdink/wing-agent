@@ -1840,8 +1840,8 @@ mod tests {
         );
 
         // `Serialize` 的变体名（`Dark` / `Hidden` / `Off` / `Auto`）也读得回来——这是既有行为，
-        // 也正是"文件里已经写下的值原样输出"能 round-trip 的原因。旧名 `wing` / `terminal`
-        // 仍然可读（分别落到 `dark` / `auto`）。
+        // 也正是"文件里已经写下的值原样输出"能 round-trip 的原因；不认识的拼写回落到默认值
+        // （`Auto`）并记一条 warn。
         let parse = |yaml: &str| -> AppConfig { serde_yaml_ng::from_str(yaml).expect("yaml") };
         assert_eq!(
             parse("colors:\n  preset: Dark\n").colors.preset,
@@ -1849,13 +1849,8 @@ mod tests {
         );
         assert_eq!(
             parse("colors:\n  preset: wing\n").colors.preset,
-            ColorPreset::Dark,
-            "旧名 wing = dark"
-        );
-        assert_eq!(
-            parse("colors:\n  preset: terminal\n").colors.preset,
             ColorPreset::Auto,
-            "已移除的 terminal 回落到 auto"
+            "不认识的拼写回落到 auto"
         );
         assert_eq!(
             parse("rendering:\n  thinking: Visible\n")

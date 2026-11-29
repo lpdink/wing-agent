@@ -749,8 +749,8 @@ mod tests {
         ThemePalette::default()
     }
 
-    /// A view whose window starts at line 1 on both sides (the Write / legacy
-    /// payload shape).
+    /// A view whose window starts at line 1 on both sides (the Write payload
+    /// shape: the whole file, both revisions from the top).
     fn view(old: Option<&str>, new: &str) -> DiffView {
         DiffView::new("main.rs".into(), old.map(str::to_string), new.into(), 1, 1)
     }
@@ -866,10 +866,10 @@ mod tests {
         );
     }
 
-    /// A legacy full-file payload (no windowing, no start lines) still renders
-    /// the whole payload — nothing is hidden, nothing is lost.
+    /// A full-file payload (a Write: no windowing) renders the whole payload —
+    /// nothing is hidden, nothing is lost.
     #[test]
-    fn legacy_full_file_payload_renders_whole_file() {
+    fn full_file_payload_renders_whole_file() {
         let old = numbered(50);
         let new = old.replacen("line 25", "CHANGED", 1);
         let diff = view(Some(&old), &new);

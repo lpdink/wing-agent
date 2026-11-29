@@ -485,7 +485,6 @@ fn sample_panel() -> AskPanel {
                     description: "先保持纯黄，之后再定".into(),
                 },
             ],
-            choices: vec![],
         }],
     )
 }

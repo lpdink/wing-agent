@@ -238,17 +238,17 @@ fn partial_messages_without_stream_json_output(args: &StdioArgs) -> bool {
 
 /// `--session-id` 未被网关兑现时的错误文案（纯函数，便于单测）。
 ///
-/// 两种成因都要说清，否则调用方会把"id 别名"误判成"网关太旧"：
-/// 1. 运行中的网关早于 create-or-adopt（重启即可）；
+/// 两种成因都要说清，否则调用方会把"id 别名"误判成别的故障：
+/// 1. 网关没有按请求的 id 建会话（实现与约定不一致）；
 /// 2. 大小写 / Unicode 归一化不敏感的文件系统上，请求的 id 解析到**已存在**的
 ///    那个会话（``team-a`` 与 ``Team-A`` 是同一份日志）——网关按磁盘真名回应，
 ///    前端拒绝在别的 id 名下继续。
 pub fn session_id_mismatch_error(requested: &str, returned: &str) -> String {
     format!(
         "gateway did not honour --session-id: asked for {requested}, got {returned} — \
-         either the running gateway predates create-or-adopt (restart it: wing stop && \
-         wing start), or {requested} resolves to the existing session {returned} on a \
-         case / Unicode-normalization-insensitive filesystem (use the exact id)"
+         either the gateway did not adopt the requested id, or {requested} resolves to \
+         the existing session {returned} on a case / Unicode-normalization-insensitive \
+         filesystem (use the exact id)"
     )
 }
 
@@ -722,8 +722,8 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
             .create_session(&create_req)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to create session: {e}"))?;
-        // 创建即带标；读回校验——旧网关（早于 tags 端点）在这里响亮失败，
-        // 而不是静默丢标后继续把 prompt 发出去。
+        // 创建即带标；读回校验——丢标在这里响亮失败，而不是静默继续把
+        // prompt 发出去。
         crate::cmd::common::ensure_tags_applied(&http, &resp.session_id, &args.tag).await?;
         // 指定 id 时必须精确一致：网关若悄悄换一个 id（旧版本忽略该字段），
         // 编排方的续链认知会立刻错位；别名（大小写 / 归一化不敏感 FS）同理——
@@ -1411,14 +1411,14 @@ mod tests {
         assert!(!partial_messages_without_stream_json_output(&a));
     }
 
-    // ---- session id 兑现闸门（防御旧网关 / 别名） ----
+    // ---- session id 兑现闸门（未兑现 / 别名） ----
 
     #[test]
     fn session_id_mismatch_error_names_both_causes() {
         let message = session_id_mismatch_error("team-a", "Team-A");
         assert!(message.contains("asked for team-a"), "{message}");
         assert!(message.contains("got Team-A"), "{message}");
-        assert!(message.contains("predates create-or-adopt"), "{message}");
+        assert!(message.contains("did not adopt"), "{message}");
         assert!(message.contains("filesystem"), "{message}");
         assert!(message.contains("use the exact id"), "{message}");
     }

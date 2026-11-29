@@ -132,9 +132,9 @@ async fn run_ps_watch(
 /// Entry point for `wing info`.
 ///
 /// The human view appends a `usage:` block read from the audit flow (one
-/// `/api/usage` request). It is **optional by design**: an old gateway, a failed
-/// request or a session that predates the flow never break the main output —
-/// the block is omitted (or degrades to the ledger line), never a row of zeros.
+/// `/api/usage` request). It is **optional by design**: a failed request or a
+/// session without readings never breaks the main output — the block is omitted
+/// (or degrades to the ledger line), never a row of zeros.
 pub async fn run_info(session_id: &str, json: bool) -> ExitCode {
     let http = match common::connect().await {
         Ok(client) => client,
@@ -644,7 +644,7 @@ fn last_text(row: &SessionRow<'_>, now: NaiveDateTime) -> String {
 }
 
 /// The model cell: display name first, then the call name, then the id
-/// (`-` when the gateway sent none of them — an old gateway omits all four).
+/// (`-` when the gateway sent none of them).
 ///
 /// Blank values are treated as absent (a gateway that sends `""` does not
 /// mean "the model is called nothing"), and the winner is flattened to one
@@ -995,7 +995,7 @@ mod tests {
     /// 模型列的回落链：展示名 → 调用名 → 引用词 → `-`。
     ///
     /// 展示名是展示素材（未声明时网关发 null），调用名是"实际跑的是什么"，
-    /// 引用词是身份——三者都没有（旧网关）才回落到 `-`。
+    /// 引用词是身份——三者都没有才回落到 `-`。
     #[test]
     fn model_text_falls_back_display_name_then_name_then_id() {
         let full = with_model(
@@ -1021,7 +1021,7 @@ mod tests {
         let id_only = with_model(full.clone(), Some("ds-flash"), None, None, None);
         assert_eq!(model_text(&id_only), "ds-flash");
 
-        // 旧网关 / 全缺 → `-`。
+        // 全缺 → `-`。
         assert_eq!(model_text(&session("b", "inactive", &[])), "-");
 
         // 空串 / 纯空白不算"有值"（网关发的空展示名不能吃掉调用名）。
@@ -1091,7 +1091,7 @@ mod tests {
         assert!(widths[0] <= 100, "{widths:?}");
     }
 
-    /// 没有模型素材的会话（旧网关 / 未解析）在模型列显示 `-`，而不是空单元格。
+    /// 没有模型素材的会话（未解析）在模型列显示 `-`，而不是空单元格。
     #[test]
     fn sessions_table_shows_a_dash_without_model_material() {
         let sessions = vec![session("20261009-210702-217d85f2", "idle", &[])];

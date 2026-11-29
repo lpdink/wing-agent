@@ -1,16 +1,8 @@
 //! AskMessage — renders agent questions to the user.
 //!
-//! One model ([`AskPanel`]), one renderer ([`AskMessage::to_lines`]),
-//! dispatching by [`PanelMode`]:
-//!
-//! - `Question` — the AskUserQuestion panel (tab bar + confirm page, one
-//!   question at a time, single/multi-select, a free-form row with an inline
-//!   editor, and a footer with the key hints).
-//! - `RequiredChoice` — the retired Bash confirmation, normalized: question
-//!   markdown + selectable option rows (no free-form row, no confirm page, no
-//!   tab bar) + footer. `Enter` on an option answers right away.
-//! - `Notice` — a retired non-required ask: static display with the legacy
-//!   `? ` marker + dim bullets. Not interactive.
+//! One model ([`AskPanel`]), one renderer ([`AskMessage::to_lines`]): the ask
+//! panel (tab bar + confirm page, one question at a time, single/multi-select,
+//! a free-form row with an inline editor, and a footer with the key hints).
 //!
 //! No synthetic identifiers are ever added to options: labels render verbatim
 //! and a chosen option is sent back verbatim.
@@ -20,7 +12,6 @@ use crate::render::markdown::render_markdown_with_width;
 use crate::shared::panels::PANEL_WINDOW;
 use crate::shared::panels::ask::AskPanel;
 use crate::shared::panels::ask::PanelFinish;
-use crate::shared::panels::ask::PanelMode;
 use crate::shared::panels::ask::QuestionState;
 use crate::shared::panels::ask::UNANSWERED_PLACEHOLDER;
 use crate::shared::panels::window_range;
@@ -61,26 +52,20 @@ impl AskMessage {
 
     /// Render to lines.
     pub fn to_lines(&self, palette: &ThemePalette, width: u16) -> Vec<Line<'static>> {
-        match self.panel.mode {
-            PanelMode::Notice => notice_lines(&self.panel, palette, width),
-            _ => panel_lines(&self.panel, palette, width),
-        }
+        panel_lines(&self.panel, palette, width)
     }
 }
 
-// ── Panel rendering (Question + RequiredChoice) ──────────────────
+// ── Panel rendering ─────────────────────────────────────────────
 
-/// Render an interactive panel: tab bar (`Question` only), current page,
-/// or finished summary + footer. See [`PanelMode`] for mode-specific chrome.
+/// Render the panel: tab bar, current page, or finished summary + footer.
 fn panel_lines(panel: &AskPanel, palette: &ThemePalette, width: u16) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    // Tab bar: visible only for the multi-question form (it has navigation
-    // targets). A required choice has one question and no confirm page.
-    if panel.mode == PanelMode::Question {
-        lines.push(ask_tab_bar(panel, palette));
-        lines.push(Line::from(""));
-    }
+    // Tab bar: the questions (plus the confirm page) are the navigation
+    // targets.
+    lines.push(ask_tab_bar(panel, palette));
+    lines.push(Line::from(""));
 
     match panel.finished {
         Some(PanelFinish::Submitted) => {
@@ -100,7 +85,6 @@ fn panel_lines(panel: &AskPanel, palette: &ThemePalette, width: u16) -> Vec<Line
         }
         None => {
             if panel.on_confirm_page() {
-                // Confirm page: only on Question mode (required choice skips it).
                 lines.push(Line::from(Span::styled(
                     "Submit your answers?",
                     Style::default()
@@ -129,48 +113,6 @@ fn panel_lines(panel: &AskPanel, palette: &ThemePalette, width: u16) -> Vec<Line
     }
     lines.push(Line::from(""));
     lines
-}
-
-// ── Notice (static, non-interactive) rendering ───────────────────
-
-/// Retired non-interactive ask: kept as-is — question markdown with the
-/// legacy `? ` marker and dim `• choice` bullets. No cursor, no footer.
-fn notice_lines(panel: &AskPanel, palette: &ThemePalette, width: u16) -> Vec<Line<'static>> {
-    let accent_style = Style::default()
-        .fg(palette.accent)
-        .add_modifier(Modifier::BOLD);
-
-    // A notice always carries exactly one question (the normalization entry
-    // synthesizes it); an empty panel renders nothing rather than panicking, so
-    // no externally-built state can take the chat view down.
-    let Some(question) = panel.questions.first() else {
-        return Vec::new();
-    };
-
-    // Render question body as markdown with a `? ` marker on the first line.
-    let md_width = Some(width.saturating_sub(2));
-    let mut md_lines = render_markdown_with_width(&question.question, md_width, palette);
-    if let Some(first) = md_lines.first_mut() {
-        let marker = Span::styled("?", accent_style);
-        let mut spans = vec![marker, Span::raw(" ")];
-        spans.append(&mut first.spans);
-        *first = Line::from(spans);
-    } else {
-        md_lines.push(Line::from(vec![Span::styled("?", accent_style)]));
-    }
-
-    // Choices: plain dim suggestions. Deliberately NO synthetic A/B/C
-    // letters — the payload never carried them and they must not appear.
-    let dim_style = Style::default().fg(palette.dim);
-    for option in &question.options {
-        md_lines.push(Line::from(vec![
-            Span::styled("  • ", dim_style),
-            Span::styled(option.label.clone(), dim_style),
-        ]));
-    }
-
-    md_lines.push(Line::from(""));
-    md_lines
 }
 
 // ── Tab bar ──────────────────────────────────────────────────────
@@ -224,11 +166,8 @@ fn option_rows(
     let qi = panel.current;
     let q = &panel.questions[qi];
     let st = &panel.states[qi];
-    let rows = if panel.has_free_form() {
-        q.options.len() + 1
-    } else {
-        q.options.len()
-    };
+    // Options + the free-form row (always the last cursor row).
+    let rows = q.options.len() + 1;
     let range = window_range(st.cursor, rows, PANEL_WINDOW);
 
     for i in range {
@@ -464,25 +403,19 @@ fn edit_spans(
     spans
 }
 
-/// Footer key hints — variant per mode and interaction state.
+/// Footer key hints — variant per interaction state.
 fn footer_hint(panel: &AskPanel) -> &'static str {
-    match panel.mode {
-        PanelMode::RequiredChoice => "↑↓ select · Enter confirm · Esc interrupt",
-        PanelMode::Notice => "",
-        PanelMode::Question => {
-            if panel.on_confirm_page() {
-                "↑↓ select · Enter confirm · ←→ switch · Esc interrupt"
-            } else if panel.editing() {
-                "type · Enter confirm · ←→ move cursor · ↑↓ back to list · Esc interrupt"
-            } else if panel.questions[panel.current].multi_select {
-                // 措辞分工：↑↓ 只移动光标，选中由 Space/Tab 完成——曾用
-                // `↑↓ select` 与 `Space/Tab toggle` 并列，用户误以为光标
-                // 移过去即选中，Enter 推进后零作答提交（#112）。
-                "↑↓ move · Space/Tab select · Enter next · ←→ switch · Esc interrupt"
-            } else {
-                "↑↓ move · Enter next · ←→ switch · Esc interrupt"
-            }
-        }
+    if panel.on_confirm_page() {
+        "↑↓ select · Enter confirm · ←→ switch · Esc interrupt"
+    } else if panel.editing() {
+        "type · Enter confirm · ←→ move cursor · ↑↓ back to list · Esc interrupt"
+    } else if panel.questions[panel.current].multi_select {
+        // 措辞分工：↑↓ 只移动光标，选中由 Space/Tab 完成——曾用
+        // `↑↓ select` 与 `Space/Tab toggle` 并列，用户误以为光标
+        // 移过去即选中，Enter 推进后零作答提交（#112）。
+        "↑↓ move · Space/Tab select · Enter next · ←→ switch · Esc interrupt"
+    } else {
+        "↑↓ move · Enter next · ←→ switch · Esc interrupt"
     }
 }
 
@@ -536,7 +469,6 @@ fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::protocol::{AskOption, AskQuestion};
-    use crate::shared::panels::ask::PanelMode;
 
     fn p() -> ThemePalette {
         ThemePalette::default()
@@ -555,7 +487,6 @@ mod tests {
                     description: String::new(),
                 })
                 .collect(),
-            choices: vec![],
         }
     }
 
@@ -697,97 +628,6 @@ mod tests {
         let msg = AskMessage::new(panel);
         let out = text(&msg.to_lines(&p(), 80));
         assert!(out.contains("Cancelled"), "{out}");
-    }
-
-    // ── Notice mode rendering (retired non-interactive) ────────────
-
-    fn notice_panel() -> AskPanel {
-        use crate::shared::panels::ask::AskPayload;
-        AskPanel::from_ask(AskPayload {
-            tool_call_id: "n-1",
-            questions: &[],
-            question: "Just so you know",
-            choices: &["yes".into(), "no".into()],
-            required: false,
-        })
-    }
-
-    #[test]
-    fn notice_renders_static_bullets_and_no_cursor() {
-        let msg = AskMessage::new(notice_panel());
-        let out = text(&msg.to_lines(&p(), 80));
-        assert!(out.contains("? Just so you know"), "{out}");
-        assert!(out.contains("• yes"), "{out}");
-        assert!(out.contains("• no"), "{out}");
-        assert!(!out.contains("❯"), "no cursor: {out}");
-        assert!(!out.contains("Enter confirm"), "no footer: {out}");
-        assert!(!out.contains("A."), "no synthetic letters: {out}");
-        assert!(!out.contains("B."), "no synthetic letters: {out}");
-    }
-
-    #[test]
-    fn notice_without_questions_renders_nothing() {
-        // Defensive: the normalization entry always synthesizes exactly one
-        // question, but a hand-built panel must not take the chat view down
-        // (it used to index `questions[0]`).
-        let mut panel = notice_panel();
-        panel.questions.clear();
-        let msg = AskMessage::new(panel);
-        assert!(msg.to_lines(&p(), 80).is_empty());
-    }
-
-    // ── RequiredChoice mode rendering ─────────────────────────────
-
-    fn required_panel() -> AskPanel {
-        use crate::shared::panels::ask::AskPayload;
-        AskPanel::from_ask(AskPayload {
-            tool_call_id: "rc-1",
-            questions: &[],
-            question: "Proceed?",
-            choices: &["y".into(), "n".into(), "yolo".into()],
-            required: true,
-        })
-    }
-
-    #[test]
-    fn required_choice_renders_options_and_no_tab_bar() {
-        let msg = AskMessage::new(required_panel());
-        let out = text(&msg.to_lines(&p(), 80));
-        // No tab bar.
-        assert!(!out.contains("> Submit"), "no tab bar: {out}");
-        assert!(!out.contains("> choice"), "no tab bar: {out}");
-        // Question body rendered.
-        assert!(out.contains("Proceed?"), "{out}");
-        // Options with cursor + radio.
-        assert!(out.contains("❯ 1. ( ) y"), "{out}");
-        assert!(out.contains("2. ( ) n"), "{out}");
-        assert!(out.contains("3. ( ) yolo"), "{out}");
-        // No free-form row.
-        assert!(!out.contains("Type Something"), "no free-form row: {out}");
-        // Footer.
-        assert!(out.contains("Enter confirm"), "footer: {out}");
-        assert!(out.contains("Esc interrupt"), "footer: {out}");
-    }
-
-    #[test]
-    fn required_choice_finished_renders_bare_label() {
-        let mut panel = required_panel();
-        panel.states[0].selected = Some(2); // "yolo"
-        panel.finished = Some(PanelFinish::Submitted);
-        let msg = AskMessage::new(panel);
-        let out = text(&msg.to_lines(&p(), 80));
-        assert!(out.contains("✓ yolo"), "{out}");
-        assert!(!out.contains("choice:"), "no header prefix: {out}");
-    }
-
-    #[test]
-    fn required_choice_no_tab_bar_no_confirm_page() {
-        let panel = required_panel();
-        assert_eq!(panel.mode, PanelMode::RequiredChoice);
-        let msg = AskMessage::new(panel);
-        let out = text(&msg.to_lines(&p(), 80));
-        assert!(!out.contains("Submit"), "no confirm page: {out}");
-        assert!(!out.contains("回答"), "no Chinese Submit: {out}");
     }
 
     // ── Shared helpers ────────────────────────────────────────────

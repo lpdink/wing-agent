@@ -175,7 +175,7 @@ fn print_results(results: &[ArchiveResult], restore: bool) {
 }
 
 /// The model cell: display name → call name → id (`-` when none — the entry
-/// predates the model record or the gateway resolved nothing).
+/// has no model record or the gateway resolved nothing).
 fn model_text(entry: &ArchivedSession) -> String {
     match [
         entry.model_display_name.as_deref(),

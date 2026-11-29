@@ -1633,9 +1633,9 @@ pub struct SettingsSchemaResponse {
     pub config_path: String,
     /// 业务分组（顺序即界面顺序；TUI 设置面板左栏锚点的唯一来源）。
     ///
-    /// `#[serde(default)]`：老网关不发这个键 ⇒ 空表。空表**怎么兜底**是前端的策略，
-    /// 不是 wire 的一部分（住在 `crates/wing` 的 `shared::panels::settings::groups`）——
-    /// 这一层只镜像后端发的东西。
+    /// `#[serde(default)]`：缺键 ⇒ 空表。空表**怎么兜底**是前端的策略，不是 wire
+    /// 的一部分（住在 `crates/wing` 的 `shared::panels::settings::groups`）——这一层
+    /// 只镜像后端发的东西。
     #[serde(default)]
     pub groups: Vec<SettingGroup>,
 }
@@ -1740,7 +1740,7 @@ pub struct SettingsSetResponse {
     pub backup_path: Option<String>,
     /// 保存过程中**必须告知用户**的非致命说明（当前文件无法解析时，
     /// 密文无从回填 —— 回执里要说明"旧密钥没有保留，请重新填写"）。
-    /// 老网关不带这个字段，所以默认空。
+    /// 缺键 ⇒ 空表（没有说明＝一切正常）。
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -2559,7 +2559,7 @@ mod settings_tests {
 
     #[test]
     fn a_schema_without_groups_decodes_to_an_empty_table() {
-        // 老网关不发 groups[]：`#[serde(default)]` 让它成为空表（面板据此走 section 推导）。
+        // 缺键 ⇒ 空表（面板据此只画兜底锚点，不猜分组）。
         let json = r#"{
             "version": "0.4.0",
             "config_path": "/home/u/.wing/core/config.yaml",

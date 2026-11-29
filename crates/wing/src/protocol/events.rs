@@ -44,13 +44,6 @@ pub struct EventMeta {
     pub request_id: String,
 }
 
-/// `#[serde(default = …)]` for the diff window's absolute start lines: an
-/// absent field means "starts at line 1" — which is exactly what the
-/// pre-windowing payloads (whole file, both sides from line 1) carried.
-pub(crate) fn first_line() -> usize {
-    1
-}
-
 /// Session runtime status — mirror of `wing/event/base.py::SessionStatus`.
 ///
 /// The *authoritative* answer to "is a turn in flight" — carried by the
@@ -132,10 +125,6 @@ pub struct AskQuestion {
     /// Selectable options; empty = free-form only.
     #[serde(default)]
     pub options: Vec<AskOption>,
-    /// Legacy plain-string choices (old gateway records) — normalized into
-    /// `options` by `AskPanel::new`, kept for replay compatibility.
-    #[serde(default)]
-    pub choices: Vec<String>,
 }
 
 impl AskQuestion {
@@ -147,17 +136,6 @@ impl AskQuestion {
             &self.header
         }
     }
-}
-
-/// `tool_media` 走共享的宽容解码（见 [`super::media::tolerant_media_array`]）。
-///
-/// 旧网关只发缺键、中间代理可能发 `null`：两种都与空表同价，一个真·非数组值静默忽略
-/// （坏条目只丢该条，`tool_call_result` 整帧必须活下来——否则卡片永远停在 Pending）。
-fn deserialize_tool_media<'de, D>(deserializer: D) -> Result<Vec<MediaRef>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    super::media::tolerant_media_array(deserializer, "tool_media", false)
 }
 
 /// A user input queued in the inbox, as broadcast and projected by snapshots.
@@ -179,10 +157,11 @@ pub struct SessionSnapshot {
     /// Committed Message projections (active chain).
     #[serde(default)]
     pub messages: Vec<serde_json::Value>,
-    /// Ordered, uncommitted user inputs. Presence (even `[]`) signals
-    /// support for the queue and commit event protocol.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_user_messages: Option<Vec<QueuedUserMessage>>,
+    /// Ordered, uncommitted user inputs (empty = nothing queued).
+    ///
+    /// Required: the latest gateway always states the queue, so a frontend
+    /// settles its local echoes from this list and never from a presence flag.
+    pub pending_user_messages: Vec<QueuedUserMessage>,
     /// Single uncommitted assistant Message projection (finalized blocks of
     /// the in-progress turn) — rendered via the same `replay_messages` path
     /// as `messages`. Null when no turn is in progress.
@@ -227,7 +206,7 @@ pub struct SessionSnapshot {
     pub draft: Option<String>,
     /// 快照时刻的会话用量账本——前端累计的**基线**（快照之后的 live
     /// 增量恰好是它未包含的部分；HTTP `/api/session/info` 的快照与 WS 帧
-    /// 无跨通道定序，不能拿来做基线）。旧网关不带 → None（按零基线）。
+    /// 无跨通道定序，不能拿来做基线）。缺省 → None（按零基线）。
     #[serde(default)]
     pub usage: Option<SessionUsage>,
     #[serde(flatten)]
@@ -361,9 +340,8 @@ pub enum WingEvent {
         tool_success: bool,
         #[serde(default)]
         model: String,
-        /// 工具产生的媒体引用（如 ReadImage 的图片）——追加属性。
-        /// 旧网关不返回该键；null / 单条畸形都容忍（见 `deserialize_tool_media`）。
-        #[serde(default, deserialize_with = "deserialize_tool_media")]
+        /// 工具产生的媒体引用（如 ReadImage 的图片）。必填：网关恒发该键
+        /// （空表 = 没有媒体），解码因此不猜形状。
         tool_media: Vec<MediaRef>,
         #[serde(flatten)]
         meta: EventMeta,
@@ -382,7 +360,7 @@ pub enum WingEvent {
         /// Termination cause (end_turn / max_tokens / tool_use / stop / length).
         #[serde(default)]
         stop_reason: Option<String>,
-        /// 理论可命中 token（缓存账本探针；旧网关 / 无参照 → None）。
+        /// 理论可命中 token（缓存账本探针；无参照 → None）。
         #[serde(default)]
         cache_expected_tokens: Option<i64>,
         /// 归因判定（`hit` / `prefix_broken` / …；空串 = 未计算）。
@@ -396,23 +374,19 @@ pub enum WingEvent {
     },
 
     /// Agent asks the user a question.
+    ///
+    /// One shape only: `questions[]` (the `AskUserQuestion` wire shape). The
+    /// retired single-question `question`/`choices`/`required` form is gone —
+    /// a Bash dangerous-command confirmation arrives as one single-select
+    /// question like every other ask.
     #[serde(rename = "ask")]
     Ask {
         /// Correlation id — echo back via send_message to resolve this ask's
         /// feedback waiter (distinguishes replies under concurrent asks).
         #[serde(default)]
         tool_call_id: String,
-        /// Multi-question format (AskUserQuestion tool).
         #[serde(default)]
         questions: Vec<AskQuestion>,
-        /// Legacy single-question (Bash dangerous command confirmation).
-        #[serde(default)]
-        question: String,
-        #[serde(default)]
-        choices: Vec<String>,
-        /// When true, the user must pick from choices (selection menu).
-        #[serde(default)]
-        required: bool,
         #[serde(flatten)]
         meta: EventMeta,
     },
@@ -433,7 +407,8 @@ pub enum WingEvent {
         meta: EventMeta,
     },
 
-    /// Per-request acceptance for legacy clients and usage accounting.
+    /// Per-request acceptance: settles the client's local echo and feeds usage
+    /// accounting.
     #[serde(rename = "user_message_accepted")]
     UserMessageAccepted {
         content: String,
@@ -476,25 +451,22 @@ pub enum WingEvent {
     /// `tool_call_id` correlates the diff with the tool call that produced
     /// it (Write/Edit) so the TUI can anchor the Diff cell
     /// directly after its ToolCall cell under concurrent (out-of-order)
-    /// execution. Empty for older gateways — falls back to append.
+    /// execution. An id no cell carries (a lost ToolCall event) falls back to
+    /// append.
     ///
     /// The payload is a **window**: `old_text` / `new_text` carry the changed
     /// region ± context lines (Edit), or the full content (Write /
     /// new files). `old_start_line` / `new_start_line` are the 1-based
     /// absolute line numbers of the window's first line in the old / new
     /// revision — the TUI renders the given rows verbatim and uses these for
-    /// the gutter and the `@@` header. Absent (old gateway, old session) →
-    /// line 1, which is correct for the pre-windowing full-file payloads.
+    /// the gutter and the `@@` header. Required: the gateway always windows.
     #[serde(rename = "diff_content")]
     DiffContent {
         path: String,
         old_text: Option<String>,
         new_text: String,
-        #[serde(default = "first_line")]
         old_start_line: usize,
-        #[serde(default = "first_line")]
         new_start_line: usize,
-        #[serde(default)]
         tool_call_id: String,
         #[serde(flatten)]
         meta: EventMeta,
@@ -539,7 +511,7 @@ pub enum WingEvent {
     /// 的保存。面板据此做指纹比对（相同 = 自己刚保存的那一次，不警告；不同 = 别人改了，
     /// 顶部横幅「按 R 重新载入」），不做"是不是我触发的"的猜测。
     ///
-    /// 旧网关不发这个事件 → `#[serde(default)]` 让每个字段都可缺席（本变体只在
+    /// 字段一律 `#[serde(default)]`：每一段都有「这次保存没碰它」的含义（本变体只在
     /// 事件真的到达时才被构造）。
     #[serde(rename = "settings_changed")]
     SettingsChanged {
@@ -563,13 +535,10 @@ pub enum WingEvent {
     #[serde(rename = "interrupted")]
     Interrupted {
         /// Pending client requests the interrupt discarded from the agent
-        /// inbox (queue order). `None` = legacy gateway that predates the
-        /// field — frontends then fall back to discarding every pending
-        /// message (the historical behavior); `Some` lists exactly what was
-        /// dropped, so messages that arrived while the interrupt was in
-        /// flight are kept pending.
-        #[serde(default)]
-        dropped_request_ids: Option<Vec<String>>,
+        /// inbox (queue order). Exactly those are settled as discarded, so
+        /// messages that arrived while the interrupt was in flight stay
+        /// pending.
+        dropped_request_ids: Vec<String>,
         #[serde(flatten)]
         meta: EventMeta,
     },
@@ -712,37 +681,22 @@ impl WingEvent {
 
     /// Decode one session-history event payload (a chain event record).
     ///
-    /// Gateway history includes metadata from `wire_dump`. Replay accepts
-    /// absent or null metadata and tool call IDs as empty strings in old records.
-    /// Unknown types decode to `Unknown`. Replay callers skip known types
-    /// whose payloads fail to decode.
+    /// Replay never reads the event metadata, so a payload-only record (a
+    /// hand-written fixture) decodes with empty `created_at` / `request_id`
+    /// backfilled — the `<option>` shape of those fields is not the caller's
+    /// concern. Unknown types decode to `Unknown`; replay callers skip known
+    /// types whose payloads fail to decode.
     pub fn from_history_value(value: &serde_json::Value) -> Result<Self, serde_json::Error> {
         const META: [&str; 2] = ["created_at", "request_id"];
-        const TOOL_CALL_ID: &str = "tool_call_id";
         let Some(obj) = value.as_object() else {
             return Self::deserialize(value);
         };
         let missing = |key| obj.get(key).is_none_or(serde_json::Value::is_null);
-        let kind = obj.get("type").and_then(serde_json::Value::as_str);
-        // These fact events either ignore the ID or default it when absent.
-        // Select the path before decoding: media deserializers can log warnings.
-        let needs_tool_id = match kind {
-            Some("interrupted" | "error" | "compact_done") => false,
-            Some("ask" | "diff_content") => obj
-                .get(TOOL_CALL_ID)
-                .is_some_and(serde_json::Value::is_null),
-            _ => missing(TOOL_CALL_ID),
-        };
-        if !needs_tool_id && !META.into_iter().any(missing) {
+        if !META.into_iter().any(missing) {
             return Self::deserialize(value);
         }
-
         let mut normalized = value.clone();
-        for key in META
-            .into_iter()
-            .chain([TOOL_CALL_ID])
-            .filter(|&key| missing(key))
-        {
+        for key in META.into_iter().filter(|&key| missing(key)) {
             normalized[key] = serde_json::Value::String(String::new());
         }
         Self::deserialize(&normalized)
@@ -880,23 +834,8 @@ mod tests {
 
     #[test]
     fn deserialize_interrupted_event() {
-        // 旧网关：不带 dropped_request_ids → None（前端回落"全部丢弃"）。
-        let json = r#"{
-            "type": "interrupted",
-            "created_at": "2025-01-01T00:00:00",
-            "session_id": "abc123",
-            "request_id": "req5"
-        }"#;
-        let event: WingEvent = serde_json::from_str(json).unwrap();
-        match event {
-            WingEvent::Interrupted {
-                dropped_request_ids,
-                ..
-            } => assert_eq!(dropped_request_ids, None),
-            _ => panic!("expected Interrupted"),
-        }
-
-        // 新网关：显式列出被放弃的 request_id。
+        // The drop list is required: exactly the listed request ids were
+        // discarded from the agent inbox.
         let json = r#"{
             "type": "interrupted",
             "dropped_request_ids": ["req-a", "req-b"],
@@ -909,12 +848,18 @@ mod tests {
             WingEvent::Interrupted {
                 dropped_request_ids,
                 ..
-            } => assert_eq!(
-                dropped_request_ids,
-                Some(vec!["req-a".to_string(), "req-b".to_string()])
-            ),
+            } => assert_eq!(dropped_request_ids, vec!["req-a", "req-b"]),
             _ => panic!("expected Interrupted"),
         }
+
+        // A frame without the field is a protocol error, not "drop everything".
+        let missing = r#"{
+            "type": "interrupted",
+            "created_at": "2025-01-01T00:00:00",
+            "session_id": "abc123",
+            "request_id": "req5"
+        }"#;
+        assert!(serde_json::from_str::<WingEvent>(missing).is_err());
     }
 
     #[test]
@@ -943,12 +888,12 @@ mod tests {
                 assert_eq!(model, Some("gpt-4o".to_string()));
                 assert_eq!(
                     model_id, None,
-                    "old gateway payload (no field) must deserialize to None"
+                    "an absent optional field must deserialize to None"
                 );
                 assert_eq!(provider_name, None);
                 assert_eq!(
                     model_display_name, None,
-                    "old gateway payload (no field) must deserialize to None"
+                    "an absent optional field must deserialize to None"
                 );
                 assert_eq!(thinking, Some(true));
                 assert_eq!(yolo, None);
@@ -1093,11 +1038,12 @@ mod tests {
     #[test]
     fn sync_session_agent_provider_name_tolerated_and_roundtripped() {
         // An agent payload without provider_name / model_display_name → None, no error.
-        let legacy = r#"{
+        let absent = r#"{
             "type": "sync_session",
             "session_id": "s1",
             "status": "idle",
             "messages": [],
+            "pending_user_messages": [],
             "uncommitted": null,
             "uncommitted_tools": [],
             "events": [],
@@ -1112,7 +1058,7 @@ mod tests {
             "created_at": "2026-01-01T00:00:00+00:00",
             "request_id": "req-agent-1"
         }"#;
-        let event: WingEvent = serde_json::from_str(legacy).unwrap();
+        let event: WingEvent = serde_json::from_str(absent).unwrap();
         match event {
             WingEvent::SyncSession(SessionSnapshot { agent, .. }) => {
                 let agent = agent.expect("agent snapshot");
@@ -1182,6 +1128,31 @@ mod tests {
         }
     }
 
+    /// The window's fields are required: a payload without them is a protocol
+    /// error (the gateway always windows), not "starts at line 1".
+    #[test]
+    fn diff_content_requires_its_window_and_correlation_fields() {
+        for missing in ["old_start_line", "new_start_line", "tool_call_id"] {
+            let mut payload = serde_json::json!({
+                "type": "diff_content",
+                "path": "src/main.rs",
+                "old_text": "fn old() {}",
+                "new_text": "fn new() {}",
+                "old_start_line": 1,
+                "new_start_line": 1,
+                "tool_call_id": "tc-1",
+                "created_at": "2025-01-01T00:00:00",
+                "session_id": "abc",
+                "request_id": "req8",
+            });
+            payload.as_object_mut().unwrap().remove(missing);
+            assert!(
+                serde_json::from_value::<WingEvent>(payload).is_err(),
+                "missing {missing} must fail to decode"
+            );
+        }
+    }
+
     #[test]
     fn deserialize_diff_content_event() {
         let json = r#"{
@@ -1213,54 +1184,6 @@ mod tests {
                 assert_eq!(old_start_line, 42);
                 assert_eq!(new_start_line, 43);
                 assert_eq!(tool_call_id, "call_edit_1");
-            }
-            _ => panic!("expected DiffContent"),
-        }
-    }
-
-    #[test]
-    fn deserialize_diff_content_window_lines_default_to_one() {
-        // Pre-windowing payloads (and old gateways) omit the start lines —
-        // the whole file started at line 1, so 1 is the correct default.
-        let json = r#"{
-            "type": "diff_content",
-            "path": "src/main.rs",
-            "old_text": "fn old() {}",
-            "new_text": "fn new() {}",
-            "created_at": "2025-01-01T00:00:00",
-            "session_id": "abc",
-            "request_id": "req8"
-        }"#;
-        let event: WingEvent = serde_json::from_str(json).unwrap();
-        match event {
-            WingEvent::DiffContent {
-                old_start_line,
-                new_start_line,
-                ..
-            } => {
-                assert_eq!(old_start_line, 1);
-                assert_eq!(new_start_line, 1);
-            }
-            _ => panic!("expected DiffContent"),
-        }
-    }
-
-    #[test]
-    fn deserialize_diff_content_event_tool_call_id_defaults_empty() {
-        // Older gateways omit tool_call_id — must default to "" (append fallback).
-        let json = r#"{
-            "type": "diff_content",
-            "path": "src/main.rs",
-            "old_text": null,
-            "new_text": "fn new() {}",
-            "created_at": "2025-01-01T00:00:00",
-            "session_id": "abc",
-            "request_id": "req8"
-        }"#;
-        let event: WingEvent = serde_json::from_str(json).unwrap();
-        match event {
-            WingEvent::DiffContent { tool_call_id, .. } => {
-                assert_eq!(tool_call_id, "");
             }
             _ => panic!("expected DiffContent"),
         }
@@ -1326,8 +1249,8 @@ mod tests {
             _ => panic!("expected LlmCallMetrics"),
         }
 
-        // 旧网关：三个键都不发 → 理论水位未知（None）、判定为空串，其余字段照旧可用。
-        let legacy = r#"{
+        // 三个键都不发 → 理论水位未知（None）、判定为空串，其余字段照旧可用。
+        let absent = r#"{
             "type": "llm_call_metrics",
             "prompt_tokens": 900,
             "completion_tokens": 12,
@@ -1338,7 +1261,7 @@ mod tests {
             "session_id": "abc123",
             "request_id": "req-metrics"
         }"#;
-        let event: WingEvent = serde_json::from_str(legacy).unwrap();
+        let event: WingEvent = serde_json::from_str(absent).unwrap();
         match &event {
             WingEvent::LlmCallMetrics {
                 cache_expected_tokens,
@@ -1357,7 +1280,7 @@ mod tests {
         assert_eq!(event.event_type(), "llm_call_metrics");
 
         // 显式 null（中间代理改写）与缺席同义。
-        let nulled = legacy.replace(
+        let nulled = absent.replace(
             r#""tokens_per_sec": 2.0,"#,
             r#""tokens_per_sec": 2.0, "cache_expected_tokens": null,"#,
         );
@@ -1492,131 +1415,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deserialize_tool_call_result_tolerates_missing_or_null_media_fields() {
-        // 旧网关：整个 tool_media 键缺席 → 空表，其余字段照旧可用。
-        let legacy = r#"{
-            "type": "tool_call_result",
-            "tool_name": "Bash",
-            "tool_args": {},
-            "tool_call_id": "tc_old",
-            "tool_result": "ok",
-            "tool_success": true,
-            "created_at": "2025-01-01T00:00:00",
-            "session_id": "abc",
-            "request_id": "req21"
-        }"#;
-        match serde_json::from_str::<WingEvent>(legacy).unwrap() {
-            WingEvent::ToolCallResult {
-                tool_result,
-                tool_media,
-                ..
-            } => {
-                assert_eq!(tool_result, "ok");
-                assert!(tool_media.is_empty(), "missing key decodes to no media");
-            }
-            other => panic!("expected ToolCallResult, got {other:?}"),
-        }
-
-        // 新网关：name 为 null / 缺席都要容忍（wire 只剥离顶层 null，嵌套 null 原样在线）。
-        let null_name = r#"{
-            "type": "tool_call_result",
-            "tool_name": "ReadImage",
-            "tool_args": {},
-            "tool_call_id": "tc_img_2",
-            "tool_result": "…",
-            "tool_success": true,
-            "tool_media": [
-                {"id": "aa", "mime": "image/gif", "bytes": 7,
-                 "width": 1, "height": 2, "name": null},
-                {"id": "bb", "mime": "image/webp", "bytes": 8,
-                 "width": 3, "height": 4}
-            ],
-            "created_at": "2025-01-01T00:00:00",
-            "session_id": "abc",
-            "request_id": "req22"
-        }"#;
-        match serde_json::from_str::<WingEvent>(null_name).unwrap() {
-            WingEvent::ToolCallResult { tool_media, .. } => {
-                assert_eq!(tool_media.len(), 2);
-                assert_eq!(tool_media[0].name, None, "explicit null degrades to None");
-                assert_eq!(tool_media[1].name, None, "absent key degrades to None");
-                assert_eq!(tool_media[1].mime, "image/webp");
-            }
-            other => panic!("expected ToolCallResult, got {other:?}"),
-        }
-    }
-
-    /// `tool_media: null` / 非数组形状 → 空表；整帧照常解析。
-    #[test]
-    fn deserialize_tool_media_null_and_non_array_decode_as_empty() {
-        for media in ["null", "42", "{}", r#""nope""#] {
-            let json = format!(
-                r#"{{
-                    "type": "tool_call_result",
-                    "tool_name": "ReadImage",
-                    "tool_args": {{}},
-                    "tool_call_id": "tc_img_3",
-                    "tool_result": "…",
-                    "tool_success": true,
-                    "tool_media": {media},
-                    "created_at": "2025-01-01T00:00:00",
-                    "session_id": "abc",
-                    "request_id": "req23"
-                }}"#
-            );
-            match serde_json::from_str::<WingEvent>(&json).unwrap() {
-                WingEvent::ToolCallResult { tool_media, .. } => {
-                    assert!(tool_media.is_empty(), "tool_media={media}");
-                }
-                other => panic!("expected ToolCallResult, got {other:?}"),
-            }
-        }
-    }
-
-    /// 单条畸形只跳过该条：合法条目与整帧都必须保留。
-    #[test]
-    fn deserialize_tool_media_skips_only_malformed_entries() {
-        let json = r#"{
-            "type": "tool_call_result",
-            "tool_name": "ReadImage",
-            "tool_args": {},
-            "tool_call_id": "tc_img_4",
-            "tool_result": "[image: ok]",
-            "tool_success": true,
-            "tool_media": [
-                {"id": "good", "mime": "image/png", "bytes": 10,
-                 "width": 20, "height": 30, "name": "ok.png"},
-                {"id": "no-width", "mime": "image/png", "bytes": 1, "height": 3},
-                {"id": "bytes-str", "mime": "image/png", "bytes": "1",
-                 "width": 2, "height": 3},
-                {"id": "width-overflow", "mime": "image/png", "bytes": 1,
-                 "width": 4294967296, "height": 3},
-                7,
-                {"id": "last", "mime": "image/gif", "bytes": 5,
-                 "width": 6, "height": 7, "name": null}
-            ],
-            "created_at": "2025-01-01T00:00:00",
-            "session_id": "abc",
-            "request_id": "req24"
-        }"#;
-        match serde_json::from_str::<WingEvent>(json).unwrap() {
-            WingEvent::ToolCallResult {
-                tool_result,
-                tool_media,
-                ..
-            } => {
-                assert_eq!(tool_result, "[image: ok]", "结果行不能被吞掉");
-                assert_eq!(tool_media.len(), 2, "只保留两条合法条目");
-                assert_eq!(tool_media[0].id, "good");
-                assert_eq!(tool_media[0].name.as_deref(), Some("ok.png"));
-                assert_eq!(tool_media[1].id, "last");
-                assert_eq!(tool_media[1].name, None);
-            }
-            other => panic!("expected ToolCallResult, got {other:?}"),
-        }
-    }
-
     // ── Wire frames after null/storage-field stripping (lean-event-log) ──
     //
     // The backend `wire_dump` strips storage-only fields (role / parent_uuid /
@@ -1650,6 +1448,9 @@ mod tests {
             "type": "diff_content",
             "path": "new.txt",
             "new_text": "content",
+            "old_start_line": 1,
+            "new_start_line": 1,
+            "tool_call_id": "tc-new",
             "created_at": "2025-01-01T00:00:00",
             "session_id": "s1",
             "request_id": "req2"
@@ -1666,7 +1467,7 @@ mod tests {
                 assert_eq!(path, "new.txt");
                 assert!(old_text.is_none(), "absent old_text → None (new file)");
                 assert_eq!(new_text, "content");
-                assert_eq!(tool_call_id, "", "absent tool_call_id → default empty");
+                assert_eq!(tool_call_id, "tc-new");
             }
             _ => panic!("expected DiffContent"),
         }
@@ -1700,16 +1501,17 @@ mod tests {
 
     #[test]
     fn deserialize_sync_session_with_all_replay_materials_defaulted() {
-        // The replay materials are all optional within one version: a frame
+        // The replay materials are optional within one version: a frame
         // carrying only committed messages (nothing in flight, nothing
-        // anchored) parses and degrades to "replay committed only". `status` is
-        // not part of that tolerance — it is required (see
-        // `sync_session_status_is_required_and_strict`).
+        // anchored) parses and degrades to "replay committed only". `status`
+        // and `pending_user_messages` are not part of that tolerance — both are
+        // required (see `sync_session_status_is_required_and_strict`).
         let json = r#"{
             "type": "sync_session",
             "session_id": "s1",
             "status": "idle",
             "messages": [{"role": "user", "content": "hi"}],
+            "pending_user_messages": [],
             "created_at": "2025-01-01T00:00:00",
             "request_id": "req4"
         }"#;
@@ -1747,6 +1549,7 @@ mod tests {
             "type": "sync_session",
             "session_id": "s1",
             "status": "idle",
+            "pending_user_messages": [],
             "created_at": "2025-01-01T00:00:00",
             "request_id": "req4"
         }"#;
@@ -1757,6 +1560,7 @@ mod tests {
         let bare = r#"{
             "type": "sync_session",
             "status": "idle",
+            "pending_user_messages": [],
             "created_at": "2025-01-01T00:00:00",
             "request_id": "req4"
         }"#;
@@ -1789,6 +1593,7 @@ mod tests {
         ] {
             let json = format!(
                 r#"{{"type": "sync_session", "session_id": "s1", "status": "{raw}",
+                     "pending_user_messages": [],
                      "created_at": "2026-01-01T00:00:00", "request_id": "req"}}"#
             );
             let event: WingEvent = serde_json::from_str(&json).unwrap();
@@ -1820,12 +1625,28 @@ mod tests {
             "type": "sync_session",
             "session_id": "s1",
             "messages": [],
+            "pending_user_messages": [],
             "created_at": "2026-01-01T00:00:00",
             "request_id": "req"
         }"#;
         assert!(
             serde_json::from_str::<WingEvent>(missing).is_err(),
             "a sync_session without status must fail to decode"
+        );
+
+        // The queue is required too: "absent" is not "nothing queued" (that is
+        // what the empty list says), so a frame without it is a protocol error.
+        let no_queue = r#"{
+            "type": "sync_session",
+            "session_id": "s1",
+            "status": "idle",
+            "messages": [],
+            "created_at": "2026-01-01T00:00:00",
+            "request_id": "req"
+        }"#;
+        assert!(
+            serde_json::from_str::<WingEvent>(no_queue).is_err(),
+            "a sync_session without pending_user_messages must fail to decode"
         );
 
         let unknown = missing.replace(
@@ -1844,6 +1665,7 @@ mod tests {
             "type": "sync_session",
             "session_id": "s1",
             "messages": [],
+            "pending_user_messages": [],
             "uncommitted": {"role": "assistant", "content": "partial", "tool_calls": [
                 {"id": "tc2", "name": "Bash", "arguments": {"command": "ls"}}
             ]},
@@ -1920,30 +1742,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deserialize_legacy_ask_question_falls_back_to_choices() {
-        // Old gateway records carry plain-string choices and no header —
-        // serde defaults must keep them parseable; AskPanel normalizes them.
-        let json = r#"{
-            "type": "ask",
-            "tool_call_id": "tc_old",
-            "questions": [{"id": "q1", "question": "proceed?", "choices": ["y", "n"]}],
-            "created_at": "2026-01-01T00:00:00+00:00",
-            "request_id": "req7"
-        }"#;
-        let event: WingEvent = serde_json::from_str(json).unwrap();
-        match event {
-            WingEvent::Ask { questions, .. } => {
-                let q = &questions[0];
-                assert!(!q.multi_select);
-                assert!(q.options.is_empty());
-                assert_eq!(q.choices, vec!["y".to_string(), "n".to_string()]);
-                assert_eq!(q.tab_label(), "q1", "missing header falls back to id");
-            }
-            _ => panic!("expected Ask"),
-        }
-    }
-
     // ── from_history_value: chain-record decode (replay) ─────────────
 
     #[test]
@@ -1955,6 +1753,8 @@ mod tests {
             "path": "main.rs",
             "old_text": null,
             "new_text": "fn main() {}",
+            "old_start_line": 1,
+            "new_start_line": 1,
             "tool_call_id": "tc-1",
         });
         match WingEvent::from_history_value(&value).unwrap() {
@@ -2003,50 +1803,6 @@ mod tests {
     }
 
     #[test]
-    fn history_value_null_tool_call_id_reads_as_absent() {
-        // The renderers treat null `tool_call_id` exactly like an absent one
-        // (the replaced decoders declared it `Option<String>`): both decode to
-        // "" — diff renders with the append fallback, ask keeps an empty id.
-        for event_type in ["diff_content", "ask"] {
-            let mut payload = serde_json::json!({
-                "type": event_type,
-                "tool_call_id": null,
-                "created_at": "2026-01-01T00:00:00Z",
-                "request_id": "request-1",
-                "session_id": "session-1",
-            });
-            if event_type == "diff_content" {
-                payload["path"] = "f".into();
-                payload["new_text"] = "n".into();
-            }
-            assert!(WingEvent::deserialize(&payload).is_err(), "{event_type}");
-            let from_null = WingEvent::from_history_value(&payload).unwrap();
-            payload.as_object_mut().unwrap().remove("tool_call_id");
-            let live = WingEvent::deserialize(&payload).unwrap();
-            let from_absent = WingEvent::from_history_value(&payload).unwrap();
-            let expected = serde_json::to_value(live).unwrap();
-            for event in [&from_absent, &from_null] {
-                assert_eq!(
-                    serde_json::to_value(event).unwrap(),
-                    expected,
-                    "{event_type}"
-                );
-                assert_eq!(event.request_id(), Some("request-1"));
-                assert_eq!(event.session_id(), Some("session-1"));
-            }
-
-            let id = |ev: &WingEvent| match ev {
-                WingEvent::DiffContent { tool_call_id, .. }
-                | WingEvent::Ask { tool_call_id, .. } => tool_call_id.clone(),
-                other => panic!("expected diff/ask, got {other:?}"),
-            };
-            assert_eq!(id(&from_null), "");
-            assert_eq!(id(&from_absent), "");
-            assert_eq!(id(&from_null), id(&from_absent), "{event_type}");
-        }
-    }
-
-    #[test]
     fn history_value_unknown_type_is_unknown() {
         let value = serde_json::json!({"type": "from_the_future", "anything": true});
         assert!(matches!(
@@ -2082,7 +1838,7 @@ mod tests {
     }
 
     /// `settings_changed`：全字段解码，且**缺字段也能解码**
-    /// （旧网关 / 全局事件不带 session_id）——面板只按指纹比对。
+    /// （全局事件不带 session_id）——面板只按指纹比对。
     #[test]
     fn deserialize_settings_changed_event() {
         let json = r#"{

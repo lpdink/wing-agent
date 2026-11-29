@@ -127,9 +127,9 @@ pub struct StatusData {
     /// consumers ignore it; the picker shows no mark without it.
     pub model_id: Option<String>,
     /// Display label declared for `model` by the gateway config; `None` when
-    /// undeclared / on old gateways. Display-only — identity is `model_id`.
+    /// undeclared. Display-only — identity is `model_id`.
     pub model_display_name: Option<String>,
-    /// Active model provider name (None until known / on old gateways).
+    /// Active model provider name (None until known).
     pub provider: Option<String>,
     pub total_tokens: i64,
     pub context_window_tokens: i64,
@@ -206,7 +206,7 @@ impl StatusData {
     /// describe the same instant of the same model, so a `None` model means
     /// "the model is unchanged" while a present one replaces all four (a stale
     /// label must never describe the new model). A model without an id keeps
-    /// `model_id = None` (old gateway / identify miss) — the frontend tolerates
+    /// `model_id = None` (identify miss) — the frontend tolerates
     /// it but never invents one.
     ///
     /// Parameter order mirrors the remaining session-state fields of
@@ -594,7 +594,7 @@ pub struct TurnUsage {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub cached_tokens: i64,
-    /// 理论可命中 token（缓存账本探针）；`0` = 未知（旧网关 / 无参照 / 未计算）。
+    /// 理论可命中 token（缓存账本探针）；`0` = 未知（无参照 / 未计算）。
     pub cache_expected_tokens: i64,
     pub tokens_per_sec: f64,
     pub ttft_ms: f64,
@@ -736,7 +736,7 @@ mod tests {
         assert_eq!(items, vec!["900 in", "12 out"]);
     }
 
-    /// 理论水位未知（`cache_expected_tokens == 0`：旧网关 / 无参照）时，命中率那一格
+    /// 理论水位未知（`cache_expected_tokens == 0`：无参照）时，命中率那一格
     /// 只有一个数字（两位小数，与审计面同一精度）。
     #[test]
     fn test_turn_usage_cache_cell_is_a_single_number_without_a_theory() {

@@ -413,7 +413,7 @@ fn diff_event(rng: &mut Rng, tool_call_id: &str, path: &str) -> Value {
         }
     }
     json!({
-        "type": "diff_content",
+        "type": "diff_content","old_start_line": 1, "new_start_line": 1,
         "path": path,
         "old_text": old_text,
         "new_text": new_text,

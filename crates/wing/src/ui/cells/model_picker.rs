@@ -1190,8 +1190,8 @@ mod tests {
         assert!(out.contains("❯ plain"), "{out}");
     }
 
-    /// A session without a resolved model id (legacy metadata / identify
-    /// miss): no title status, no badge — the card never invents a model.
+    /// A session without a resolved model id (identify miss): no title
+    /// status, no badge — the card never invents a model.
     #[test]
     fn unmarked_catalog_has_no_status_and_no_badge() {
         let panel = ModelPanel::new(hero_sources(), None);

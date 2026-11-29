@@ -507,7 +507,7 @@ pub fn display_value(doc: &SettingsDoc, root: Root, node: &SettingNode, path: &s
                 wing_api_client::models::SecretPresence::Empty => ValueText::Text("(empty)".into()),
                 _ => ValueText::Text("(not set)".into()),
             },
-            // 没有密文表（老网关 / Interface 本地文档）→ 原样保留。
+            // 没有密文表（Interface 根是本地文档，网关不报密文状态）→ 原样保留。
             None => ValueText::Inherited,
         },
         Some(Value::Null) if node.nullable => ValueText::Text("(unset)".into()),

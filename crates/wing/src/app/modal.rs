@@ -935,21 +935,15 @@ impl App {
         }
     }
 
-    /// Register a normalized ask panel — the single registration entry, shared
-    /// by the live projection and by resume replay.
-    ///
-    /// Interactive modes queue up (the front is the keyboard owner; answering
-    /// routes to `post(tool_call_id)` and resolves the backend waiter). A
-    /// [`PanelMode::Notice`](crate::shared::panels::ask::PanelMode::Notice) is
-    /// display-only: it was rendered as a chat cell and must never take keys or
-    /// answer, so it is not registered at all.
+    /// Register an ask panel — the single registration entry, shared by the
+    /// live projection and by resume replay. The front of the queue is the
+    /// keyboard owner; answering routes to `post(tool_call_id)` and resolves
+    /// the backend waiter.
     ///
     /// The cell is the caller's business: the live path pushes it (and mirrors
     /// this very panel), replay has already pushed it in chain order.
     pub(super) fn register_ask_panel(&mut self, panel: AskPanel) {
-        if panel.is_interactive() {
-            self.ask_panels.push_back(panel);
-        }
+        self.ask_panels.push_back(panel);
         self.refresh_ask_placeholder();
     }
 
@@ -992,8 +986,7 @@ impl App {
     ///
     /// The answer is a normal message carrying the ask's `tool_call_id` so the
     /// backend resolves its waiter. The content is whatever the panel built:
-    /// `header: answer` lines for `Question` mode, the bare option label
-    /// (`y` / `n` / `yolo`) for `RequiredChoice`.
+    /// `header: answer` lines.
     fn reply_to_ask(&mut self, content: String, tool_call_id: String) {
         self.push_intent(AppIntent::SendMessage {
             content,
@@ -1101,8 +1094,8 @@ impl App {
     }
 
     /// Declared display label for a **call name** — the id-less fallback
-    /// (legacy sessions / `identify` misses). Ambiguous across providers by
-    /// nature: the first group carrying the call name wins. Display only.
+    /// (`identify` misses). Ambiguous across providers by nature: the first
+    /// group carrying the call name wins. Display only.
     pub(super) fn model_display_label_by_name(&self, model: &str) -> Option<String> {
         let detail = self
             .model_sources

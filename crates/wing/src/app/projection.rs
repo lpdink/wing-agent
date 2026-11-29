@@ -22,7 +22,6 @@ use crate::protocol::SessionSnapshot;
 use crate::protocol::WingEvent;
 use crate::shared::constants::TOOL_TODO;
 use crate::shared::panels::ask::AskPanel;
-use crate::shared::panels::ask::AskPayload;
 use crate::ui::cells::ask_msg::AskMessage;
 use crate::ui::cells::diff_view::DiffView;
 use crate::ui::cells::todo_msg::TodoMessage;
@@ -60,7 +59,7 @@ impl App {
                     origin_request_ids, ..
                 }
                 | WingEvent::Interrupted {
-                    dropped_request_ids: Some(origin_request_ids),
+                    dropped_request_ids: origin_request_ids,
                     ..
                 } => {
                     self.settle_local_sends(
@@ -152,15 +151,10 @@ impl App {
                 // actually blocked on.
                 self.sync_program_status();
             }
-            WingEvent::UserMessageAccepted {
-                origin_request_id, ..
-            } => {
-                if !self.user_input_sync {
-                    self.chat.promote_pending(&origin_request_id);
-                }
-            }
+            // Acceptance is transport bookkeeping (the local echo is settled
+            // above); the transcript moves on `queued` / `committed`.
+            WingEvent::UserMessageAccepted { .. } => {}
             WingEvent::UserMessageQueued { message, .. } => {
-                self.user_input_sync = true;
                 self.chat.queue_user_message(
                     message.origin_request_id,
                     UserMessageBody::new(message.content, message.media),
@@ -173,7 +167,6 @@ impl App {
                 media,
                 ..
             } => {
-                self.user_input_sync = true;
                 self.chat.remove_pending(&origin_request_ids);
                 self.chat.push_committed_user_message(
                     Some(message_uuid),
@@ -186,9 +179,6 @@ impl App {
                 self.chat.discard_pending(&origin_request_ids);
             }
             WingEvent::Done { .. } => {
-                if !self.user_input_sync && !self.history_incomplete {
-                    self.chat.promote_all_pending();
-                }
                 self.finish_turn();
                 self.clear_ask_state();
                 // Restore idle title — but if the user is not focused and a
@@ -213,13 +203,10 @@ impl App {
                 dropped_request_ids,
                 ..
             } => {
-                match dropped_request_ids {
-                    Some(ids) => self.chat.discard_pending(&ids),
-                    None if !self.user_input_sync && !self.history_incomplete => {
-                        self.chat.discard_all_pending()
-                    }
-                    None => {}
-                }
+                // Only the requests the backend reports as dropped are settled;
+                // inputs that arrived while the interrupt was in flight stay
+                // queued for the rebuilt consumer.
+                self.chat.discard_pending(&dropped_request_ids);
                 self.finish_turn();
                 self.clear_ask_state();
                 self.show_toast(Toast::info(
@@ -277,7 +264,7 @@ impl App {
                         .filter(|sent| sent.epoch == self.draft_recovery_epoch)
                         .map(|sent| std::sync::Arc::unwrap_or_clone(sent.submission))
                 });
-                if rejected.is_none() || !self.user_input_sync {
+                if rejected.is_none() {
                     self.finish_turn();
                     self.clear_ask_state();
                     self.set_program_status(State::Error, Some(&message));
@@ -392,9 +379,7 @@ impl App {
                 tool_success,
                 ..
             } => {
-                if self.user_input_sync {
-                    self.dismiss_resolved_ask(&tool_call_id);
-                }
+                self.dismiss_resolved_ask(&tool_call_id);
                 self.handle_tool_result(
                     tool_name,
                     tool_args,
@@ -418,7 +403,7 @@ impl App {
                 // Anchor the diff directly after the ToolCall cell that
                 // produced it — concurrent edits complete out of order, so
                 // appending would interleave diffs arbitrarily. Unknown id
-                // (older gateway / lost ToolCall event) falls back to append.
+                // (lost ToolCall event) falls back to append.
                 if let Err(cell) = self
                     .chat
                     .insert_after_tool_call(&tool_call_id, ChatCell::Diff(diff))
@@ -447,7 +432,7 @@ impl App {
                     cached_tokens,
                     tokens_per_sec,
                     ttft_ms: first_chunk_rt_ms,
-                    // `None`（旧网关 / 无参照）与 0 同义：理论水位未知。
+                    // `None`（无参照）与 0 同义：理论水位未知。
                     cache_expected_tokens: cache_expected_tokens.unwrap_or(0).max(0),
                 };
 
@@ -465,31 +450,17 @@ impl App {
             WingEvent::Ask {
                 tool_call_id,
                 questions,
-                question,
-                choices,
-                required,
                 ..
             } => {
-                // Normalize once (the retired Bash confirmation folds into a
-                // required-choice panel here) and register through the single
-                // entry — replay does exactly the same, so both paths agree.
-                let panel = AskPanel::from_ask(AskPayload {
-                    tool_call_id: &tool_call_id,
-                    questions: &questions,
-                    question: &question,
-                    choices: &choices,
-                    required,
-                });
-                let interactive = panel.is_interactive();
+                // Build the panel once through the same entry as replay, so the
+                // cell rendering and the answerable state cannot disagree.
+                let panel = AskPanel::new(tool_call_id, questions);
                 let notify_text = panel.notify_text();
                 self.chat
                     .push(ChatCell::Ask(AskMessage::new(panel.clone())));
                 self.register_ask_panel(panel);
-                // Only an interactive ask blocks the agent (a Notice is
-                // display-only); what it waits for is the front panel.
-                if interactive {
-                    self.sync_program_status();
-                }
+                // A pending ask is what the agent is blocked on.
+                self.sync_program_status();
                 self.notify_unfocused(notify_text, AttentionKind::Ask);
                 // Bring the ask into view so the user sees it immediately and
                 // understands why Up/Down now navigate the panel.
@@ -686,7 +657,6 @@ impl App {
                 ..Default::default()
             };
             self.session_facts = None;
-            self.user_input_sync = false;
             self.turn.reset_usage();
         }
         self.history_incomplete = true;
@@ -733,29 +703,26 @@ impl App {
         let switched = self.adopt_session_identity(session_id);
         self.history_incomplete = false;
 
-        // Optimistic sends on this connection may follow the snapshot. A
-        // disconnect already removed echoes whose acknowledgements could be lost.
-        self.user_input_sync = pending_user_messages.is_some();
-        if let Some(messages) = pending_user_messages {
-            let session_id = self.session_id.clone();
-            self.settle_local_sends(
-                &session_id,
-                messages
-                    .iter()
-                    .map(|message| message.origin_request_id.as_str()),
-            );
-            self.chat.rebuild_with_pending_queue(
-                messages.into_iter().map(|message| {
-                    (
-                        message.origin_request_id,
-                        UserMessageBody::new(message.content, message.media),
-                    )
-                }),
-                !switched,
-            );
-        } else {
-            self.chat.clear();
-        }
+        // The snapshot states the queue: settle the optimistic sends it covers
+        // and rebuild the view from it in one step. A disconnect already removed
+        // echoes whose acknowledgements could be lost, so local echoes the
+        // snapshot does not know about are dropped here (`preserve_local`).
+        let session_id = self.session_id.clone();
+        self.settle_local_sends(
+            &session_id,
+            pending_user_messages
+                .iter()
+                .map(|message| message.origin_request_id.as_str()),
+        );
+        self.chat.rebuild_with_pending_queue(
+            pending_user_messages.into_iter().map(|message| {
+                (
+                    message.origin_request_id,
+                    UserMessageBody::new(message.content, message.media),
+                )
+            }),
+            !switched,
+        );
         self.ctx.reset();
 
         // Session facts (skills / rules counts) ride the snapshot straight into
@@ -788,8 +755,8 @@ impl App {
 
         // 用量基线：快照与快照之后的 live 增量同一条有序 WS 通道——这里的
         // 三个累计器**赋值**（不是累加），此后每个 `llm_call_metrics` 加增量。
-        // 这正是「resume 后不再从 0 累起」的落点：快照带什么就是什么（旧网关
-        // 不带 → 零基线，与旧会话没有用量同义）。绝不用 HTTP `/api/session/info`
+        // 这正是「resume 后不再从 0 累起」的落点：快照带什么就是什么（不带 →
+        // 零基线，与没有用量同义）。绝不用 HTTP `/api/session/info`
         // 做基线：两个通道无定序，在途事件会被重复计入。
         let usage = usage.unwrap_or_default();
         self.status.session_prompt_tokens = usage.prompt_tokens;

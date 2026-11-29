@@ -389,7 +389,7 @@ mod tests {
     }
 
     /// 一条带图的用户消息把标签行画在正文之后（frame 断言）：历史行与 pending 行
-    /// 用的是同一段文本（promote 不重拼），形状 = composer chip 的记法。
+    /// 用的是同一段文本（提交不重拼），形状 = composer chip 的记法。
     #[test]
     fn picture_labels_reach_the_frame_for_pending_and_history() {
         let picture = crate::util::image_compress::CompressedImage {
@@ -398,11 +398,10 @@ mod tests {
             height: 768,
         };
         let mut view = ChatView::new();
-        view.push_pending(
-            "req-1".into(),
-            Submission::new("看这张", vec![picture.clone()]),
+        view.push_committed_user_message(
+            None,
+            Submission::new("看这张", vec![picture.clone()]).body(),
         );
-        view.promote_pending("req-1");
         view.push_pending("req-2".into(), Submission::new("排队中", vec![picture]));
 
         let text = buffer_text(&render_view(&mut view, 40, 12));
