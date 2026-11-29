@@ -318,26 +318,31 @@ impl Welcome {
         rebuild
     }
 
-    /// 下一次可见状态变化的绝对截止时刻，滚出视口时返回 `None`。
-    pub fn next_frame(&self, now: Instant, working: bool, visible: bool) -> Option<Instant> {
+    /// 下一次可见状态变化的绝对截止时刻。`earliest_draw` 是帧间隔下限。
+    /// 已到期的变化保留原截止时刻，避免连续输入把重绘往后推。
+    pub(crate) fn next_frame(
+        &self,
+        now: Instant,
+        earliest_draw: Instant,
+        working: bool,
+        visible: bool,
+    ) -> Option<Instant> {
         if !visible {
             return None;
         }
         let ms = self.ms(now);
         let mut due = self.motion.next_due(working);
-        if let Some(frame) = self
-            .built_view
-            .and_then(|view| Self::wordmark_frame(view, ms))
-        {
-            // Draw can finish just before a transition that has already passed by the next select.
-            if self.built_wordmark != Some(frame) {
-                return Some(self.epoch + Duration::from_millis(wordmark::Frame::last_change(ms)));
-            } else if let Some(change) = wordmark::Frame::next_change(ms) {
+        if let Some(built) = self.built_wordmark {
+            let change = if built == wordmark::Frame::at(ms) {
+                wordmark::Frame::next_change(ms)
+            } else {
+                Some(wordmark::Frame::last_change(ms))
+            };
+            if let Some(change) = change {
                 due = due.min(change);
             }
         }
-        // 至少往前 1ms：deadline 落在过去会让 select 臂空转。
-        Some(self.epoch + Duration::from_millis(due.max(ms.saturating_add(1))))
+        Some((self.epoch + Duration::from_millis(due)).max(earliest_draw))
     }
 
     /// 构建 header 行。调用方负责把它交给 chat view（见 `App::sync_welcome`）。
@@ -1165,13 +1170,16 @@ mod tests {
         w.build(&palette(), view, now, false, true, None);
         while let Some(ms) = wordmark::Frame::next_change(w.ms(now)) {
             let due = start + Duration::from_millis(ms);
-            assert_eq!(w.next_frame(now, false, true), Some(due));
+            assert_eq!(w.next_frame(now, start, false, true), Some(due));
             assert!(!w.needs_rebuild(view, due - Duration::from_millis(1), false, true, None));
             assert!(w.needs_rebuild(view, due, false, true, None));
             w.build(&palette(), view, due, false, true, None);
             now = due;
         }
-        assert!(w.next_frame(now, false, true).is_some_and(|due| due > now));
+        assert!(
+            w.next_frame(now, start, false, true)
+                .is_some_and(|due| due > now)
+        );
     }
 
     #[test]
@@ -1182,7 +1190,7 @@ mod tests {
         let lines = w.build(&palette(), view, start, false, true, None);
         assert!(text_of(&lines).contains("wing"));
         assert!(
-            w.next_frame(start, false, true)
+            w.next_frame(start, start, false, true)
                 .is_some_and(|due| w.ms(due) > wordmark::INTRO_MS)
         );
     }
@@ -1850,10 +1858,16 @@ mod tests {
             true,
             None,
         );
+        let earliest_draw = end + Duration::from_millis(15);
         for delay in [0, 1, 12, 60] {
             assert_eq!(
-                w.next_frame(end + Duration::from_millis(delay), false, true),
-                Some(end)
+                w.next_frame(
+                    end + Duration::from_millis(delay),
+                    earliest_draw,
+                    false,
+                    true
+                ),
+                Some(earliest_draw)
             );
         }
         assert!(w.needs_rebuild(view, end, false, true, None));
@@ -1878,7 +1892,7 @@ mod tests {
             "滚出视口就不重建"
         );
         assert!(
-            w.next_frame(now, false, false).is_none(),
+            w.next_frame(now, now, false, false).is_none(),
             "滚出视口就不走时钟"
         );
     }

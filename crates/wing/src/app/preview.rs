@@ -55,9 +55,6 @@ const SESSION_ID: &str = "20261005-213012-ab12cd34";
 /// 名牌 tip 的抽签种子：固定值（`tips::seed_now()` 会让两次运行不同）。
 const TIP_SEED: u64 = 7;
 
-// 字标刚定格、海鸥仍站定的时刻。
-const SETTLED_AGE_MS: u64 = INTRO_MS;
-
 /// 状态栏的模型段与输入卡 meta rail 的样例（与 `theme_preview` 同一份会话）。
 const MODEL_NAME: &str = "deepseek-v4-flash-0731";
 const MODEL_ID: &str = "deepseek-flash";
@@ -270,6 +267,14 @@ impl Frame {
     }
 }
 
+/// 开场相位与毫秒同时指定时取较晚时刻。默认从字标刚定格的一帧取样。
+pub fn sample_ms(phase: Option<f32>, ms: Option<u64>) -> u64 {
+    match phase {
+        Some(p) => ((p.clamp(0.0, 1.0) * INTRO_MS as f32) as u64).max(ms.unwrap_or(0)),
+        None => ms.unwrap_or(INTRO_MS),
+    }
+}
+
 /// 取样一帧：调色板读真实配置（用户覆盖的颜色跟真机走，与 `theme_preview` 一致）。
 pub fn sample(spec: &Spec) -> Frame {
     sample_with(AppConfig::load(), spec)
@@ -285,10 +290,7 @@ pub fn sample_with(mut config: AppConfig, spec: &Spec) -> Frame {
     let mut app = App::new(SESSION_ID.to_string(), config, None);
     // 欢迎屏：固定 tip 种子 + 字标时钟拨到指定相位。`App::new` 只给「此刻」，
     // 相位没有事件入口（也不该有）：取样器直接换掉那个 `Welcome`。
-    let age = match spec.phase {
-        Some(phase) => Duration::from_millis((phase.clamp(0.0, 1.0) * INTRO_MS as f32) as u64),
-        None => Duration::from_millis(SETTLED_AGE_MS),
-    };
+    let age = Duration::from_millis(sample_ms(spec.phase, None));
     let now = Instant::now();
     let epoch = now.checked_sub(age).unwrap_or(now);
     app.welcome = Some(Welcome::new(TIP_SEED, epoch));
@@ -671,6 +673,14 @@ mod tests {
 
     fn render(spec: &Spec) -> Frame {
         sample_with(AppConfig::default(), spec)
+    }
+
+    #[test]
+    fn phase_and_ms_sample_the_later_time() {
+        assert_eq!(sample_ms(None, None), INTRO_MS);
+        assert_eq!(sample_ms(None, Some(250)), 250);
+        assert_eq!(sample_ms(Some(0.5), Some(250)), INTRO_MS / 2);
+        assert_eq!(sample_ms(Some(0.5), Some(5_000)), 5_000);
     }
 
     #[test]

@@ -126,7 +126,7 @@ struct LocalSend {
 /// Application state.
 pub struct App {
     pub status: StatusData,
-    /// 欢迎屏状态（tip 抽签 / 扫光时钟 / 上次构建宽度）。`None` = 已关掉
+    /// 欢迎屏状态（tip 抽签 / 字标时钟 / 上次构建宽度）。`None` = 已关掉
     /// （测试要一块干净的顶部，见 [`App::clear_welcome`]）。
     welcome: Option<Welcome>,
     pub chat: ChatView,
@@ -268,10 +268,8 @@ pub struct App {
     welcome_theme_dirty: bool,
     /// 开屏判定要用的牌子高度，按**内容宽**缓存（`(width, rows)`）。
     ///
-    /// 判定必须先量牌子（按开屏宽度建一次 header），而矮终端上开屏装不下时每帧
-    /// 都会退回会话版式 —— 不缓存的话每次 sync 都会把 header 重建两遍（扫光期
-    /// ~25fps、每次击键各两遍）。牌子高度只由宽度决定（行数恒定），所以宽度是
-    /// 完整的键。
+    /// 矮终端可能用开屏宽度量完牌子后退回会话版式。缓存高度可省掉后续帧的重复构建。
+    /// 牌子行数只由宽度决定。
     splash_probe: Option<(u16, u16)>,
 }
 
@@ -859,7 +857,7 @@ impl App {
             chat_height = bands.band.height;
             self.geometry.record_chat_band(bands.band);
 
-            // 欢迎屏 header：版面（宽度档 / 视口高 / 空会话）、姿态、扫光变了就
+            // 欢迎屏 header：版面（宽度档 / 视口高 / 空会话）、姿态、字标变了就
             // 重建一次 —— 在 chat widget 之前完成，这一帧画的就是新行。宽度按
             // **内容宽**算：header 与消息渲染在同一个（减掉滚动条 gutter 的）
             // 矩形里，按终端整宽构建会让最右一列连同省略号被裁掉。
@@ -1687,11 +1685,10 @@ pub async fn run_app(
             _ = welcome_tick(app.welcome.as_ref().and_then(|w| {
                 w.next_frame(
                     std::time::Instant::now(),
+                    app.last_draw + MIN_FRAME_INTERVAL,
                     app.turn.working,
                     app.chat.header_in_view(),
                 )
-                // A missed transition stays due, but wakes at most once per drawable frame.
-                .map(|due| due.max(app.last_draw + MIN_FRAME_INTERVAL))
             })) => {
                 app.chat_dirty = true;
             }

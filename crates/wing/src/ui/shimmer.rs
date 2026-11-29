@@ -1,4 +1,4 @@
-//! 扫光与混色原语。思考行用逐列强度曲线混出移动的高光。
+//! 思考行的扫光，以及键帽、输入卡等组件共用的 RGB 混色。
 
 use ratatui::style::Color;
 
@@ -10,14 +10,6 @@ pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let t = t.clamp(0.0, 1.0);
     let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     (lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2))
-}
-
-/// 相对亮度（0..1 近似）—— 粗粒度比明暗（渐变方向、亮暗断言）。
-///
-/// **不是**可读性判据：要对比度比值请按 WCAG 的 sRGB 线性化算（`ui::chip` 的闸门
-/// 就是这么做的）。
-pub fn luminance(rgb: Rgb) -> f32 {
-    (0.2126 * rgb.0 as f32 + 0.7152 * rgb.1 as f32 + 0.0722 * rgb.2 as f32) / 255.0
 }
 
 /// 扫光在 `col` 列的高光强度（0 = 不在光带里，1 = 正中）。

@@ -295,8 +295,7 @@ fn a_long_draft_never_squeezes_the_nameplate() {
 /// 回归：**一帧最多建一次 header**。
 ///
 /// 开屏判定要先按开屏宽度量一次牌子；矮终端上装不下、每帧都退回会话版式 ——
-/// 结论不缓存的话，每帧都会"先按开屏建一遍、再按会话重建一遍"（扫光期 ~25fps、
-/// 每次击键各两遍）。缓存之后稳态一帧零重建（版式没变，`built_view` 命中）。
+/// 结论不缓存的话，每帧都会"先按开屏建一遍、再按会话重建一遍"（字标变化或每次击键各两遍）。缓存之后稳态一帧零重建（版式没变，`built_view` 命中）。
 #[test]
 fn a_settled_frame_builds_the_header_at_most_once() {
     // 矮终端：开屏装不下，退回会话版式（这条路径过去每帧建两遍）。
@@ -304,7 +303,6 @@ fn a_settled_frame_builds_the_header_at_most_once() {
     let mut terminal = test_terminal(60, 12);
     draw(&mut app, &mut terminal);
 
-    // 扫光期本来就每帧重建一次；这里钉的是"**一次**，不是两次"。
     for frame in 0..3 {
         let mut next = test_terminal(60, 12);
         let before = app.welcome_builds();
@@ -532,7 +530,7 @@ fn scrolling_the_welcome_out_of_view_parks_the_clock() {
         app.welcome
             .as_ref()
             .expect("welcome 在手")
-            .next_frame(settled, false, true)
+            .next_frame(settled, settled, false, true)
             .is_some(),
         "可见时 idle 循环有下一个 deadline"
     );
@@ -544,7 +542,7 @@ fn scrolling_the_welcome_out_of_view_parks_the_clock() {
         app.welcome
             .as_ref()
             .expect("welcome 在手")
-            .next_frame(settled, false, false)
+            .next_frame(settled, settled, false, false)
             .is_none(),
         "滚出视口后不该再有 tick"
     );

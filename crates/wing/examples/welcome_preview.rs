@@ -35,6 +35,7 @@ use std::io::Write as _;
 use std::time::Duration;
 use std::time::Instant;
 
+use wing::app::preview::sample_ms;
 use wing::config::ThemePalette;
 use wing::ui::welcome::SessionFacts;
 use wing::ui::welcome::Viewport;
@@ -46,13 +47,6 @@ use wing::ui::welcome::wordmark::INTRO_MS;
 mod preview_lines;
 
 use preview_lines::{Preview, render_line};
-
-fn sample_ms(phase: Option<f32>, ms: Option<u64>) -> u64 {
-    match phase {
-        Some(p) => ((p.clamp(0.0, 1.0) * INTRO_MS as f32) as u64).max(ms.unwrap_or(0)),
-        None => ms.unwrap_or(INTRO_MS),
-    }
-}
 
 /// 画一块：宽度 `width`，字标开场进度 `phase`（`None` = 已定格）。
 ///
@@ -197,13 +191,4 @@ fn main() {
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(out.as_bytes());
     let _ = stdout.flush();
-}
-
-#[cfg(test)]
-#[test]
-fn phase_and_ms_sample_the_later_time() {
-    assert_eq!(sample_ms(None, None), INTRO_MS);
-    assert_eq!(sample_ms(None, Some(250)), 250);
-    assert_eq!(sample_ms(Some(0.5), Some(250)), INTRO_MS / 2);
-    assert_eq!(sample_ms(Some(0.5), Some(5_000)), 5_000);
 }
