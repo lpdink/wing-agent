@@ -121,9 +121,9 @@ cargo run -p wing --example render_probe -- --chunk 1 --check /tmp/reasoning.md
   先看渲染管线的入口，再一步步拆折叠行的状态机。
 ```
 
-* **刷光**：与开屏 wordmark 同一份数学（`ui/shimmer.rs` 的 `sweep_intensity` + `mix`）；**基色是 `thinking_label` 槽**（默认琥珀 `#c99a5e`，秒数与提示同色、不参与刷光），高光朝白。跨度 = 措辞宽 + 8 列余量（扫出去停一拍再回来），周期 1.6s，帧间隔 40ms（≈25fps）。亮底主题方向翻转（朝深压），否则白光看不见 —— 判据同 wordmark（`is_light_theme`）；
+* **刷光**：用 `ui/shimmer.rs` 的 `sweep_intensity` 与 `mix` 计算逐列高光。**基色是 `thinking_label` 槽**（默认琥珀 `#c99a5e`，秒数与提示同色、不参与刷光），高光朝白。跨度 = 措辞宽 + 8 列余量（扫出去停一拍再回来），周期 1.6s，帧间隔 40ms（≈25fps）。亮底主题按 `ThemePalette::appearance` 把高光往深色混合；
 * **Ctrl+O 提示**：只出现在**进行中**的行上、且这次会话**还没按过** `Ctrl+O`（`CellContext::thinking_expanded` 仍是 `None`）—— 按过一次即退场（模式已全局翻转、切换效果自证），冻结的历史行保持安静。文案指向**按下去会发生什么**：展开中 `· Ctrl+O 折叠`、折叠中 `· Ctrl+O 展开`。静态、`thinking_label` 色、不进刷光跨度（动效只留给「进行中」这一个信号）；让位序排在**最前**：装不下就整个不显示，措辞 / 秒数不为它让位（见 `ThinkingBlock::label_line`）；
-* **帧驱动**：绝对截止时刻（网格锚在块的起点上，`ThinkingBlock::next_frame`），滚动 / 流式事件不会把它推后；没有活跃块、或块**不在视口**时定时臂 park（看不见的动画不花钱）——与欢迎屏扫光的契约相同（[welcome-mascot.md](welcome-mascot.md) 的「重绘成本契约」）；
+* **帧驱动**：绝对截止时刻（网格锚在块的起点上，`ThinkingBlock::next_frame`），滚动 / 流式事件不会把它推后；没有活跃块、或块**不在视口**时定时臂 park（看不见的动画不花钱）——与欢迎屏动画的契约相同（[welcome-mascot.md](welcome-mascot.md) 的「重绘成本契约」）；
 * **计时口径**：块内首个 reasoning 事件 → 该块被冻结（下一条正文 / 工具调用事件，或回合结束）。中断（Esc）、错误同样就地冻结。中途重连（sync 重放半截 reasoning）会少算一点；
 * **标题行在流式路径里的位置**：展开的思考块，标题由 `StreamingRender` 当作行集的第 0 行（`set_header`）——正文因此拿两列续行缩进，链接 / 图片锚点的「行号 == 索引」不变（插 / 摘标题行时锚点的**绝对行号**随之 ±1 平移，见 `images.rs` 的 `shift_anchors_after_insert/remove`；漏平移会让绘制侧按错行找 caption、拒绘，图片静默消失）。后设的标题会**接管**正文首行的 `⦁ `（原件暂存，收起时原样归还）。`sync_stream_header` 对**每个**思考块都设标题：折叠时也设，只是整条流不参与渲染（展开 / 折叠切换的那一帧行集已经就位）；
 * **切换的落点**：覆盖是 `ChatView` 的一个会话级字段、渲染期经 `CellContext` 下发（`ThinkingMode::expanded` 一个纯函数解析），不落在块上 —— 新起的块天然跟随当前模式，`clear()` 也不重置它。块自己冻在 `深度思考 12s`，不再是旧的「新一轮把旧计数清零」。

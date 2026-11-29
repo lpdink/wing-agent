@@ -9,11 +9,11 @@
 //!
 //! 产出三份（README 页头用前两份，`<picture>` 按 GitHub 主题切换）：
 //!
-//! * `banner-dark.svg` / `banner-light.svg` —— 飞行海鸥 + `WING` 大字横版 lockup；
+//! * `banner-dark.svg` / `banner-light.svg` —— 飞行海鸥 + `❯ wing_` 字标；
 //! * `gull.svg` —— 站姿 mascot 单只（docs / favicon 底稿）。
 //!
 //! **同一份数据源**：读的就是 [`wing::ui::welcome::art`]（引擎渲染终端的那几个
-//! 网格）与 [`wing::ui::welcome::wordmark::column_color`]（终端里那套渐变）。
+//! 网格）与 [`wing::ui::welcome::wordmark::Size::settled_pixels`]（定格字标）。
 //! 改画之后重跑本 example，资产自动跟上 —— 不存在"README 和真机漂移"。
 //!
 //! 社交预览图（`assets/social-preview.png`，1280×640）需要浏览器渲染，不在本
@@ -32,14 +32,11 @@ use wing::ui::welcome::wordmark;
 /// 品牌点缀色 —— 与终端默认主题的 accent 一致（cyan）。
 const ACCENT: Rgb = (34, 211, 238);
 
-/// 大字按几倍像素画：2 倍是"笔画不散架"的极限，3 倍起 1px 笔画会被拉开成虚线。
-const WORDMARK_PIX: usize = 2;
-
 /// 一只海鸥与 wordmark 之间的间隔像素。
 const GAP: usize = 5;
 /// lockup 四周留白。
 const PAD: usize = 4;
-/// SVG 的显示倍率（viewBox 里 1 单位 = 1 个精灵像素）。
+/// 每个海鸥像素的显示尺寸。
 const SCALE: usize = 6;
 
 /// 一条矩形：`(x, y, w, h, color)`。
@@ -82,30 +79,8 @@ fn sprite_rects(
     out
 }
 
-/// 像素大字 → rect（每格 `WORDMARK_PIX` 见方；横向渐变与终端同源）。
-fn wordmark_rects(light: bool, x0: usize, y0: usize) -> (Vec<Rect>, usize, usize) {
-    let mut out = Vec::new();
-    let cols = art::WORDMARK_COLS;
-    for (y, row) in art::WORDMARK.iter().enumerate() {
-        for (x, ch) in row.chars().enumerate() {
-            if ch != '#' {
-                continue;
-            }
-            let rgb = wordmark::column_color(x, ACCENT, light);
-            out.push((
-                x0 + x * WORDMARK_PIX,
-                y0 + y * WORDMARK_PIX,
-                WORDMARK_PIX,
-                WORDMARK_PIX,
-                hex(rgb),
-            ));
-        }
-    }
-    (out, cols * WORDMARK_PIX, art::WORDMARK.len() * WORDMARK_PIX)
-}
-
 /// rect 集合 → SVG 文本（按颜色分组，省得每个 rect 带一次 fill）。
-fn svg(rects: &[Rect], width: usize, height: usize, title: &str) -> String {
+fn svg(rects: &[Rect], width: usize, height: usize, scale: usize, title: &str) -> String {
     let mut colors: Vec<(String, Vec<&Rect>)> = Vec::new();
     for r in rects {
         match colors.iter_mut().find(|(c, _)| *c == r.4) {
@@ -119,8 +94,8 @@ fn svg(rects: &[Rect], width: usize, height: usize, title: &str) -> String {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {width} {height}\" \
          width=\"{}\" height=\"{}\" shape-rendering=\"crispEdges\" role=\"img\" \
          aria-label=\"{title}\">",
-        width * SCALE,
-        height * SCALE
+        width * scale,
+        height * scale
     );
     let _ = writeln!(out, "<title>{title}</title>");
     for (color, list) in colors {
@@ -137,35 +112,43 @@ fn svg(rects: &[Rect], width: usize, height: usize, title: &str) -> String {
     out
 }
 
-/// 横版 lockup：飞行海鸥 + `WING` 大字，两者竖直居中。
-fn banner(light: bool) -> (String, usize, usize) {
+/// 飞行海鸥与定格字标垂直居中。viewBox 的单位是半个海鸥像素。
+fn banner(appearance: wing::config::Appearance) -> String {
     let gull = art::FLY_3;
-    let gull_w = gull.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+    let gull_w = art::FLY_3_COLS;
     let gull_h = gull.len();
-    let (wm, wm_w, wm_h) = wordmark_rects(light, 0, 0);
-    let height = gull_h.max(wm_h) + PAD * 2;
-    let appearance = if light {
-        wing::config::Appearance::Light
-    } else {
-        wing::config::Appearance::Dark
-    };
+    let wordmark = wordmark::Size::Wide;
+    let wordmark_h = wordmark.rows() * 2;
+    let height = gull_h.max(wordmark_h) + PAD * 2;
     let mut rects = sprite_rects(gull, PAD, (height - gull_h) / 2, appearance);
-    let wm_x = PAD + gull_w + GAP;
-    let wm_y = (height - wm_h) / 2;
-    rects.extend(
-        wm.into_iter()
-            .map(|(x, y, w, h, c)| (x + wm_x, y + wm_y, w, h, c)),
-    );
-    let width = wm_x + wm_w + PAD;
-    (
-        svg(
-            &rects,
-            width,
-            height,
-            "wing — Towards general agent runtime",
-        ),
-        width,
-        height,
+    for (x, y, w, h, _) in &mut rects {
+        (*x, *y, *w, *h) = (*x * 2, *y * 2, *w * 2, *h * 2);
+    }
+
+    let wordmark_x = PAD + gull_w + GAP;
+    let wordmark_y = height - wordmark_h;
+    let mut wordmark_rects: Vec<Rect> = Vec::new();
+    for (x, y, rgb) in wordmark.settled_pixels(appearance) {
+        let (x, y) = (wordmark_x * 2 + x, wordmark_y + y * 2);
+        let color = hex(rgb);
+        if let Some((left, top, width, _, fill)) = wordmark_rects.last_mut()
+            && *left + *width == x
+            && *top == y
+            && *fill == color
+        {
+            *width += 1;
+        } else {
+            wordmark_rects.push((x, y, 1, 2, color));
+        }
+    }
+    rects.extend(wordmark_rects);
+    let width = wordmark_x + wordmark.columns() + PAD;
+    svg(
+        &rects,
+        width * 2,
+        height * 2,
+        SCALE / 2,
+        "wing — Towards general agent runtime",
     )
 }
 
@@ -186,10 +169,8 @@ fn main() {
         }
     };
 
-    let (dark, _, _) = banner(false);
-    write("banner-dark.svg", dark);
-    let (light, _, _) = banner(true);
-    write("banner-light.svg", light);
+    write("banner-dark.svg", banner(wing::config::Appearance::Dark));
+    write("banner-light.svg", banner(wing::config::Appearance::Light));
 
     let perched = art::PERCHED_IDLE;
     let w = perched.iter().map(|r| r.chars().count()).max().unwrap_or(0);
@@ -199,6 +180,7 @@ fn main() {
             &sprite_rects(perched, 0, 0, wing::config::Appearance::Dark),
             w,
             perched.len(),
+            SCALE,
             "wing mascot",
         ),
     );

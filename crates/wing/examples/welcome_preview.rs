@@ -1,12 +1,12 @@
-//! `welcome_preview` — 把欢迎屏按指定宽度 / 扫光进度打印出来。
+//! `welcome_preview` — 把欢迎屏按指定宽度 / 字标开场进度打印出来。
 //!
-//! 调字形、排版、渐变时用它，不用起网关、不用开 TUI：
+//! 调字形、排版、开场动效时用它，不用起网关、不用开 TUI：
 //!
 //! ```text
-//! # 默认画廊：几档宽度 × 几个扫光时刻
+//! # 默认画廊：几档宽度 × 几个开场时刻
 //! cargo run -p wing --example welcome_preview
 //!
-//! # 单张：120 列、扫光走到 40%
+//! # 单张：120 列、动画走到 40%
 //! cargo run -p wing --example welcome_preview -- --width 120 --phase 0.4
 //!
 //! # 看窄屏降级：40 / 20 列
@@ -36,18 +36,18 @@ use std::time::Duration;
 use std::time::Instant;
 
 use wing::config::ThemePalette;
-use wing::ui::welcome::SWEEP_MS;
 use wing::ui::welcome::SessionFacts;
 use wing::ui::welcome::Viewport;
 use wing::ui::welcome::Welcome;
 use wing::ui::welcome::splash_pad;
+use wing::ui::welcome::wordmark::INTRO_MS;
 
 #[path = "support/preview_lines.rs"]
 mod preview_lines;
 
 use preview_lines::{Preview, render_line};
 
-/// 画一块：宽度 `width`，扫光进度 `phase`（`None` = 已定格）。
+/// 画一块：宽度 `width`，字标开场进度 `phase`（`None` = 已定格）。
 ///
 /// `working` = agent 在干活（海鸥切飞行扇翅）；`ms` = 开屏后多久（落在哪个
 /// 动作帧上，方便把眨眼 / 抖翅 / 跳单独打出来看）；`facts` = 名牌右列会话事实
@@ -59,7 +59,7 @@ fn draw(
     empty: bool,
     phase: Option<f32>,
     working: bool,
-    ms: u64,
+    ms: Option<u64>,
     plain: bool,
     facts: Option<SessionFacts>,
     out: &mut String,
@@ -67,19 +67,17 @@ fn draw(
     let palette = ThemePalette::default();
     let started = Instant::now();
     let mut welcome = Welcome::new(2, started);
-    // 不给 `--phase` 就是"已定格"：此刻直接按 `--ms` 取帧（早先这里固定钳到
-    // SWEEP_MS + 1，于是 2400ms 之前的帧根本打不出来，标签还显示原值）。
     let at = match phase {
-        Some(p) => ((p * SWEEP_MS as f32) as u64).max(ms),
-        None => ms,
+        Some(p) => (p.clamp(0.0, 1.0) * INTRO_MS as f32) as u64,
+        None => ms.unwrap_or(INTRO_MS),
     };
     let now = started + Duration::from_millis(at);
     let view = Viewport { width, empty };
     let lines = welcome.build(&palette, view, now, working, true, facts);
 
     let label = match phase {
-        Some(p) => format!("width={width} sweep={:.0}%", p * 100.0),
-        None => format!("width={width} settled @{ms}ms"),
+        Some(p) => format!("width={width} intro={:.0}%", p.clamp(0.0, 1.0) * 100.0),
+        None => format!("width={width} @{at}ms"),
     };
     let label = if working {
         format!("{label} working")
@@ -149,9 +147,7 @@ fn main() {
     // 没给 --height 就是"只画块"：不居中，等同于已经有消息的会话。
     let empty = height > 0 && !std::env::args().any(|a| a == "--filled");
     let phase = argument("--phase").and_then(|v| v.parse::<f32>().ok());
-    let ms = argument("--ms")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+    let ms = argument("--ms").and_then(|v| v.parse::<u64>().ok());
     let facts = facts_argument();
 
     let mut out = String::new();
@@ -161,7 +157,9 @@ fn main() {
         ),
         None => {
             for width in [120u16, 96, 80, 70, 60, 40, 24] {
-                draw(width, height, empty, None, false, 0, plain, facts, &mut out);
+                draw(
+                    width, height, empty, None, false, None, plain, facts, &mut out,
+                );
             }
             for phase in [0.0f32, 0.25, 0.5, 0.75] {
                 draw(
@@ -170,21 +168,21 @@ fn main() {
                     empty,
                     Some(phase),
                     false,
-                    0,
+                    None,
                     plain,
                     facts,
                     &mut out,
                 );
             }
             // 两个姿态各来一张：待机标准姿势 / 干活飞行。
-            draw(96, height, empty, None, false, 0, plain, facts, &mut out);
-            draw(96, height, empty, None, true, 0, plain, facts, &mut out);
+            draw(96, height, empty, None, false, None, plain, facts, &mut out);
+            draw(96, height, empty, None, true, None, plain, facts, &mut out);
             // 会话事实缺席的样子（0/0 或无快照）。
-            draw(96, height, empty, None, false, 0, plain, None, &mut out);
+            draw(96, height, empty, None, false, None, plain, None, &mut out);
             // 开屏版面：同一块，空会话（居中）vs 有消息（顶对齐）。
             if height == 0 {
-                draw(100, 32, true, None, false, 0, plain, facts, &mut out);
-                draw(100, 32, false, None, false, 0, plain, facts, &mut out);
+                draw(100, 32, true, None, false, None, plain, facts, &mut out);
+                draw(100, 32, false, None, false, None, plain, facts, &mut out);
             }
         }
     }

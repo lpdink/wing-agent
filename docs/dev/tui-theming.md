@@ -155,7 +155,7 @@ pub(crate) fn parse_osc11(bytes: &[u8]) -> Option<Appearance>;   // 纯解析，
 - **对比度单测**：light preset 每个前景槽在 `#ffffff` **与 `#f7f7f7`** 上 ≥ 约定阈值（正文/信息 4.5、装饰 3.0）；`text` 在 `surface` 与四个 diff tint 上 ≥ 4.5，`dim` 在 `surface` / `diff_add_bg` / `diff_del_bg` 上 ≥ 4.5。toast 的正文在其浅色底上 ≥ 4.5。
 - **appearance 单测**：`Dark → Dark`、`Light → Light`；`Auto` 解析在注入探测结果下的分支（亮/暗/None/超时）。
 - **语法主题单测**：`palette.syntax` 切换后关键字/字符串色值随之变化。
-- **渲染回归**：已落地——wordmark 亮底扫光使整行**变暗**（暗底反之）；popup 选中行在 `dark` / `light` 两套调色板下逐 span 校验前景（accent 不被 `Style::patch` 抹平）与选中带；toast 亮底正文对比度。**未落地（留二期）**：settings 全面板与欢迎屏整帧的白底快照。
+- **渲染回归**：wordmark 在深浅两套主题下有独立的字色，并通过对应底色的对比度断言。popup 选中行在 `dark` / `light` 两套调色板下逐 span 校验前景（accent 不被 `Style::patch` 抹平）与选中带；toast 亮底正文对比度。**未落地（留二期）**：settings 全面板与欢迎屏整帧的白底快照。
 - **检测**（`tui/appearance.rs` 单测，不碰真终端）：BEL / ST 两种终止符、1/2/4 位 hex、中灰落暗侧、通道加权（纯绿亮 / 纯红暗）、杂字节包围、畸形应答（缺 / 多通道、非 hex、非 `rgb:`）、应答跨 read 分片、终止前不解析、噪声按 128 字节封顶、答案只问一次。
 - **检测的端到端证据**（`tests/appearance_probe_pty.rs`，pty 级）：白底应答 → `Light`；不答 → `None` 且耗时不越过预算。
 - 更新受影响的既有测试（A 报告 §6 的 12 组：亮度序、`to_rgb → 白`、toast RGB、popup `bg == dim`、海鸥羽白、settings 预览等）。

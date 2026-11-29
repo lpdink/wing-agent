@@ -83,7 +83,7 @@ impl ColorPreset {
 }
 
 /// The palette's own light/dark property — **explicit**, never inferred from
-/// a slot. Shimmer sweep direction, the wordmark gradient, and the derived
+/// a slot. Shimmer sweep direction, the wordmark palette, and the derived
 /// heading rung all read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appearance {

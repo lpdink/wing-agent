@@ -1,9 +1,9 @@
 //! Welcome block lane tests — the header the app builds, keeps in sync and
 //! takes down for tests.
 //!
-//! The block's own rendering (art, gradient, ladder, elision) is pinned in
+//! The block's own rendering (art, typing, ladder, elision) is pinned in
 //! `ui::welcome`; what is asserted here is the wiring: the app owns a welcome,
-//! rebuilds the header while the sweep runs, and stops once it settles.
+//! rebuilds the header as the wordmark changes, and stops once it settles.
 
 use crate::protocol::SessionSnapshot;
 use std::time::Duration;
@@ -28,9 +28,7 @@ fn compact(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// The header lines serialized **including styles** — the sweep moves colors,
-/// not text, so a content-only fingerprint would miss the rebuild it is here
-/// to prove.
+/// A fingerprint of the header’s text and styles.
 fn header_text(app: &App) -> String {
     app.chat
         .header_lines()
@@ -336,12 +334,11 @@ fn a_short_terminal_falls_back_to_the_conversation_layout() {
 #[test]
 fn narrow_terminal_drops_the_art_before_the_text() {
     let mut app = test_app();
-    // 60 列：内容宽 60 - gutter 2 = 58 -> Compact 档（撤海鸥、留文字列）。
-    // 40 列会掉到 Minimal（只剩一行 wordmark），那是另一档，下面单独测。
+    // 60 列的开屏保留文字列，海鸥让位。
     let body = frame_body(&mut app, 60, 30);
     let compacted = compact(&body);
     assert!(
-        compacted.contains("wing") && compacted.contains("dev·"),
+        compacted.contains("wing·dev·"),
         "窄屏也要有 wordmark + 版本：\n{body}"
     );
     // 海鸥撤了：它的琥珀喙 / 脚是只有海鸥才用的颜色，拿它当海鸥的指纹。
@@ -353,13 +350,13 @@ fn narrow_terminal_drops_the_art_before_the_text() {
     });
     assert!(!gull_present, "窄屏先撤海鸥：\n{body}");
 
-    // 最窄档：连文字列也放不下，只剩一行 `wing` + 版本。开屏的 band 是终端整宽
+    // 最窄档：连文字列也放不下，只剩一行 `❯ wing_` + 版本。开屏的 band 是终端整宽
     // （没有滚动条 gutter —— 空会话没有可滚的内容），所以这一档从 38 列起。
     let mut app = test_app();
     let body = frame_body(&mut app, 38, 30);
     let compacted = compact(&body);
     assert!(
-        compacted.contains("wing") && compacted.contains("dev·"),
+        compacted.contains("❯wing_") && compacted.contains("dev·"),
         "最窄档也要有 brand + 版本：\n{body}"
     );
     assert!(
@@ -405,7 +402,7 @@ fn welcome_header_fits_the_chat_band() {
 }
 
 #[test]
-fn header_rebuilds_on_the_sweep_then_only_at_planner_cadence() {
+fn header_rebuilds_on_wordmark_changes_then_only_at_mascot_deadlines() {
     let mut app = test_app();
     let palette = app.palette();
     let now = std::time::Instant::now();
@@ -417,9 +414,9 @@ fn header_rebuilds_on_the_sweep_then_only_at_planner_cadence() {
         crate::ui::welcome::Viewport::width_only(100),
         now + Duration::from_millis(400),
     );
-    assert_ne!(first, header_text(&app), "扫光期间 header 要跟着进度重建");
+    assert_ne!(first, header_text(&app), "字标逐字出现时重建 header");
 
-    let settled = now + Duration::from_millis(crate::ui::welcome::SWEEP_MS + 1);
+    let settled = now + Duration::from_millis(crate::ui::welcome::wordmark::INTRO_MS + 1);
     app.sync_welcome(
         &palette,
         crate::ui::welcome::Viewport::width_only(100),
@@ -427,7 +424,7 @@ fn header_rebuilds_on_the_sweep_then_only_at_planner_cadence() {
     );
     let frozen = header_text(&app);
 
-    // 扫光定格后：同一时刻再 sync 不重建。
+    // 字标定格后：同一时刻再 sync 不重建。
     app.sync_welcome(
         &palette,
         crate::ui::welcome::Viewport::width_only(100),
@@ -521,8 +518,8 @@ fn scrolling_the_welcome_out_of_view_parks_the_clock() {
     let mut app = test_app();
     let palette = app.palette();
     let now = std::time::Instant::now();
-    // 先跨过扫光，让 block 进入"定格 + idle 循环"状态。
-    let settled = now + Duration::from_millis(crate::ui::welcome::SWEEP_MS + 1);
+    // 先等字标动画结束，让 block 进入"定格 + idle 循环"状态。
+    let settled = now + Duration::from_millis(crate::ui::welcome::wordmark::INTRO_MS + 1);
     app.sync_welcome(
         &palette,
         crate::ui::welcome::Viewport::width_only(100),
@@ -551,13 +548,13 @@ fn scrolling_the_welcome_out_of_view_parks_the_clock() {
             .is_none(),
         "滚出视口后不该再有 tick"
     );
-    let hidden = header_text(&app);
+    let builds = app.welcome.as_ref().unwrap().builds();
     app.sync_welcome(
         &palette,
         crate::ui::welcome::Viewport::width_only(100),
         settled + Duration::from_secs(5),
     );
-    assert_eq!(hidden, header_text(&app), "滚出视口后不该重建");
+    assert_eq!(app.welcome.as_ref().unwrap().builds(), builds);
 
     // 滚回顶部：立刻恢复（可见性翻转强制重建一次）。
     app.chat.scroll_offset = 0;
@@ -567,7 +564,7 @@ fn scrolling_the_welcome_out_of_view_parks_the_clock() {
         crate::ui::welcome::Viewport::width_only(100),
         settled + Duration::from_secs(5),
     );
-    assert_ne!(hidden, header_text(&app), "回到视口要立刻重绘");
+    assert_eq!(app.welcome.as_ref().unwrap().builds(), builds + 1);
 }
 
 /// 开屏 = 名牌 + 输入卡：会话事实（skills / rules）挂在名牌右列，

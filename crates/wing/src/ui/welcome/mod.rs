@@ -4,8 +4,8 @@
 //!
 //! * **海鸥**（[`art`] 的字母网格 + [`sprite`] 的半格渲染）：待机是站姿 chibi，
 //!   agent 干活时切成飞行扇翅 —— "它在飞" = "它在干活"；
-//! * **wordmark**（[`wordmark`]）：手绘 5 行像素大字 `WING`，开屏一道扫光扫过；
-//!   按信息列宽度 1x / 2x 两档（半格像素只能整数倍放大，见 [`wordmark::Scale`]）；
+//! * **wordmark**（[`wordmark`]）：命令行字标 `❯ wing_`，逐字出现后光标闪两次。
+//!   大字按信息列宽度使用紧凑或宽版字形；
 //! * **名牌右列**：身份（版本 + commit + 会话事实，一行）/ **一条分节线** / 键位 /
 //!   轮换 tip / 入口 —— 词标下与分节线上各留一格空气，线下面紧贴键位（表头）。
 //!   没有框 —— 这是信笺（logo 下面是文字），不是一张表：框把两簇内容圈成了
@@ -70,16 +70,6 @@ use motion::Motion;
 use motion::PerchedFrame;
 use motion::Pose;
 
-/// 开屏扫光时长：扫完永久定格（之后不再为它重建 / 重绘）。
-pub const SWEEP_MS: u64 = 2_400;
-
-/// 扫光帧间隔（≈25fps）。
-///
-/// 扫光期必须**逐帧**排 tick：空闲会话没有别的重绘驱动（100ms 的系统 tick 只在
-/// 干活时才画），而待机的动作 deadline 下界是 `BLINK_GAP_MS = 2600 > SWEEP_MS`
-/// —— 只按动作 deadline 排的话，2.4s 窗口里一次都不会醒，光带从头到尾不出现。
-const FRAME_MS: u64 = 40;
-
 /// 海鸥在 header 里占的终端行数（两个姿态对齐到同一高度，切换不跳版）。
 ///
 /// `pub(crate)`：首次运行向导的背板（`cmd::setup`）按同一份几何排版。
@@ -111,6 +101,9 @@ const TEXT_MIN: usize = 34;
 
 /// 文字列布局需要的最小列数（再窄就只剩一行 wordmark）。
 const COMPACT_MIN: u16 = 40;
+
+/// 宽版字标与键帽共用的信息列宽度。
+const WIDE_TEXT_COLS: usize = 46;
 
 /// 空会话时整块停在视口高度的这个百分比处 —— **光学中心**略高于几何中心：
 /// 一屏里重的东西（图标、标题）稍稍上移比正中摆着更稳（老印刷排版的老规矩）。
@@ -243,8 +236,8 @@ pub struct Welcome {
     built_working: bool,
     /// 上次构建画的姿态（`None` = 还没构建过）。
     built_pose: Option<Pose>,
-    /// 上次构建的是不是"定格版"（开屏扫光已结束）。
-    settled_built: bool,
+    /// 上次绘制的字标帧。最窄档只有静态的一行文字。
+    built_wordmark: Option<wordmark::Frame>,
     /// 上次构建用到的会话事实（`None` = 无 / 还没同步到）。
     built_facts: Option<SessionFacts>,
     /// 上次构建出来的牌子宽度（不含居中位移）。
@@ -265,7 +258,7 @@ impl Welcome {
             built_visible: false,
             built_working: false,
             built_pose: None,
-            settled_built: false,
+            built_wordmark: None,
             built_facts: None,
             block_width: 0,
             #[cfg(test)]
@@ -283,9 +276,8 @@ impl Welcome {
         now.duration_since(self.epoch).as_millis() as u64
     }
 
-    /// 开屏扫光是否还在跑。
-    fn sweeping(&self, now: Instant) -> bool {
-        self.ms(now) < SWEEP_MS
+    fn wordmark_frame(view: Viewport, ms: u64) -> Option<wordmark::Frame> {
+        (view.width >= COMPACT_MIN).then(|| wordmark::Frame::at(ms))
     }
 
     /// 需要重建 header 吗。
@@ -316,34 +308,33 @@ impl Welcome {
         // 看到旧姿态 -> 不重建 -> 不 advance 的死锁（真 TUI 里动画会定格）。
         self.motion.advance(ms, working);
         let pose = self.motion.pose(ms, working);
-        // 扫光期逐帧重建；**扫光结束那一刻也要重建一次** —— 否则最后一帧的
-        // 高光会留在屏上，直到下一个动作 deadline（可达 ~2.6s）。
-        let sweeping = self.sweeping(now);
         let rebuild = self.built_view != Some(view)
             || !self.built_visible
             || self.built_working != working
             || self.built_pose != Some(pose)
             || self.built_facts != facts
-            || (!self.settled_built && sweeping)
-            || self.settled_built == sweeping;
+            || self.built_wordmark != Self::wordmark_frame(view, ms);
         self.built_visible = true;
         rebuild
     }
 
-    /// 下一帧的**绝对**截止时刻（`None` = 不需要 tick：定格且不在视口外无事可做）。
-    ///
-    /// 绝对时刻而不是"睡 40ms"：事件循环里任何事件都会重建这个 future，相对
-    /// sleep 会被输入 / 流式事件无限推后，动画就卡死在原地。
+    /// 下一次可见状态变化的绝对截止时刻，滚出视口时返回 `None`。
     pub fn next_frame(&self, now: Instant, working: bool, visible: bool) -> Option<Instant> {
         if !visible {
             return None;
         }
         let ms = self.ms(now);
         let mut due = self.motion.next_due(working);
-        if self.sweeping(now) {
-            // 扫光按帧节奏走，并且不越过扫光结束点。
-            let frame = (ms / FRAME_MS + 1) * FRAME_MS;
-            due = due.min(frame.min(SWEEP_MS));
+        if let Some(frame) = self
+            .built_view
+            .and_then(|view| Self::wordmark_frame(view, ms))
+        {
+            // Draw can finish just before a transition that has already passed by the next select.
+            if self.built_wordmark != Some(frame) {
+                due = due.min(ms);
+            } else if let Some(change) = wordmark::Frame::next_change(ms) {
+                due = due.min(change);
+            }
         }
         // 至少往前 1ms：deadline 落在过去会让 select 臂空转。
         Some(self.epoch + Duration::from_millis(due.max(ms.saturating_add(1))))
@@ -362,7 +353,7 @@ impl Welcome {
         let ms = self.ms(now);
         self.motion.advance(ms, working);
         let pose = self.motion.pose(ms, working);
-        let sweep = self.sweeping(now).then(|| ms as f32 / SWEEP_MS as f32);
+        let wordmark = wordmark::Frame::at(ms);
 
         #[cfg(test)]
         {
@@ -372,11 +363,10 @@ impl Welcome {
         self.built_visible = visible;
         self.built_working = working;
         self.built_pose = Some(pose);
-        self.settled_built = sweep.is_none();
+        self.built_wordmark = (view.width >= COMPACT_MIN).then_some(wordmark);
         self.built_facts = facts;
 
         let accent = to_rgb(palette.accent);
-        let light = palette.appearance == crate::config::Appearance::Light;
         let width = view.width;
 
         // 每一档都产出（行, 块宽）：块宽决定水平居中的位移，行自己只管左对齐。
@@ -386,9 +376,7 @@ impl Welcome {
                 let (column, column_width) = text_column(
                     palette,
                     width.saturating_sub(left as u16) as usize,
-                    sweep,
-                    accent,
-                    light,
+                    wordmark,
                     self.tip.text,
                     facts,
                 );
@@ -416,9 +404,7 @@ impl Welcome {
                 let (column, column_width) = text_column(
                     palette,
                     width.saturating_sub(1) as usize,
-                    sweep,
-                    accent,
-                    light,
+                    wordmark,
                     self.tip.text,
                     facts,
                 );
@@ -524,10 +510,10 @@ fn gull_lines(
     }
 }
 
-/// 右侧文字列：wordmark（1x 3 行 / 2x 5 行）+ 名牌（身份 / 分节线 / 键位 / tip /
+/// 右侧文字列：wordmark（紧凑 3 行 / 宽版 5 行）+ 名牌（身份 / 分节线 / 键位 / tip /
 /// 入口）。
 ///
-/// 返回（行, 块宽）：块宽 = `max(大字宽, 操作簇里最宽的一行)`，不超过可用列数。
+/// 宽版信息列占 `WIDE_TEXT_COLS` 列。紧凑版按字标与操作簇的最大宽度裁进可用列数。
 /// 分节线按块宽画满 —— 它就是这块文字右缘的定义，没有框之后，线是唯一的收边。
 ///
 /// 块宽**不含身份行**：合并后的身份行（40 列）比键位行（38 列）宽，若准它参与，
@@ -536,23 +522,21 @@ fn gull_lines(
 fn text_column(
     palette: &ThemePalette,
     width: usize,
-    sweep: Option<f32>,
-    accent: sprite::Rgb,
-    light: bool,
+    frame: wordmark::Frame,
     tip: &str,
     facts: Option<SessionFacts>,
 ) -> (Vec<Line<'static>>, usize) {
-    let scale = wordmark::scale_for(width);
-    let mut out = wordmark::lines(scale, sweep, accent, light);
-
-    // 色块的**行预算**只属于 2x 档：那一档的块宽被大字钉死在 46，行宽长了也不动几何。
-    // 1x 档（信息列 34–45）的块宽由内容决定，加宽的键位行（40 列）在那里比 80 列
-    // 终端的信息列（38）还宽 —— 那一档继续用纯文本（见 `docs/dev/welcome-mascot.md`）。
-    let two_x = scale == wordmark::Scale::X2;
-    let chip_room = two_x.then(|| scale.columns());
+    let wide = width >= WIDE_TEXT_COLS;
+    let size = if wide {
+        wordmark::Size::Wide
+    } else {
+        wordmark::Size::Compact
+    };
+    let mut out = size.lines(frame, palette.appearance);
+    let chip_room = wide.then_some(WIDE_TEXT_COLS);
     let actions = action_rows(palette, tip, chip_room);
     let widest = actions.iter().map(width_of).max().unwrap_or(0);
-    let block = widest.max(scale.columns()).min(width);
+    let block = widest.max(chip_room.unwrap_or(size.columns())).min(width);
 
     let dim = Style::default().fg(palette.dim);
     let identity = identity_cluster(palette, facts, block);
@@ -593,7 +577,7 @@ fn identity_cluster(
 /// 是最宽的一行），所以它们的行预算就是可用列数。
 ///
 /// `chip_room` 是键帽 / `Tip` 的**行预算**（`None` = 这一档不画色块）：它只会是
-/// `Scale::X2.columns()`（2x 档的块宽 = 46），带色块的行在预算内先宽后窄地降级；
+/// `WIDE_TEXT_COLS`，带色块的行在预算内先宽后窄地降级；
 /// 一档都放不下就退回纯文本 —— 那是**样子**的退路，宽度再超就交给 `fit_line`。
 fn action_rows(palette: &ThemePalette, tip: &str, chip_room: Option<usize>) -> [Line<'static>; 3] {
     [
@@ -773,16 +757,18 @@ fn with_commands(text: &str, base: Style, cmds: Style) -> Vec<Span<'static>> {
     out
 }
 
-/// 最窄档：一行 `wing` + 版本。
+/// 最窄档：静态的 `❯ wing_` + 版本，空间不足时缩成品牌名。
 fn wordmark_line(palette: &ThemePalette, width: usize) -> Line<'static> {
-    let brand = elide("wing", width);
-    let used = brand.width();
-    let mut spans = vec![Span::styled(
-        brand,
-        Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut line = wordmark::plain_line(palette.appearance);
+    if line.width() > width {
+        line = Line::from(Span::styled(
+            elide("wing", width),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let used = line.width();
     let version = version_label();
     if used + 2 <= width {
         let tail = if used + 2 + version.width() <= width {
@@ -790,9 +776,10 @@ fn wordmark_line(palette: &ThemePalette, width: usize) -> Line<'static> {
         } else {
             format!("  {}", elide(&version, width - used - 2))
         };
-        spans.push(Span::styled(tail, Style::default().fg(palette.dim)));
+        line.spans
+            .push(Span::styled(tail, Style::default().fg(palette.dim)));
     }
-    Line::from(spans)
+    line
 }
 
 /// 一行的显示宽度（CJK 记 2 列）。
@@ -1035,9 +1022,7 @@ mod tests {
             let (rows, got) = text_column(
                 &palette,
                 column,
-                None,
-                (34, 211, 238),
-                false,
+                wordmark::Frame::SETTLED,
                 "tip",
                 facts(2, 1),
             );
@@ -1066,15 +1051,7 @@ mod tests {
         // 「整段丢、不切词」已经由循环里的两条断言钉住。
         // 宽到装得下就整句都在 —— 丢尾巴不是默认行为（品牌段的宽度跟版本号走，
         // 所以判据用整句自己的宽度，不写死品牌宽度）。
-        let (rows, block) = text_column(
-            &palette,
-            78,
-            None,
-            (34, 211, 238),
-            false,
-            "tip",
-            facts(2, 1),
-        );
+        let (rows, block) = text_column(&palette, 78, wordmark::Frame::SETTLED, "tip", facts(2, 1));
         if full.width() <= block {
             assert_eq!(identity_text(&rows), full, "放得下就得整句");
         }
@@ -1120,7 +1097,7 @@ mod tests {
     #[test]
     fn facts_change_rebuilds_the_header() {
         let mut w = welcome();
-        let settled = Instant::now() + Duration::from_millis(SWEEP_MS + 500);
+        let settled = Instant::now() + Duration::from_millis(wordmark::INTRO_MS + 500);
         w.build(
             &palette(),
             Viewport::width_only(120),
@@ -1180,36 +1157,33 @@ mod tests {
     }
 
     #[test]
-    fn sweep_ticks_on_the_frame_cadence() {
-        // 回归点：只按动作 deadline 排 tick 的话，扫光窗口里几乎不醒（待机
-        // deadline 下界 2600ms > SWEEP_MS），光带根本不会出现。
+    fn wordmark_ticks_at_each_visible_change() {
         let mut w = welcome();
         let start = w.epoch;
+        let view = Viewport::width_only(100);
         let mut now = start;
-        let mut ticks = 0;
-        let mut worst_gap = 0u128;
-        while let Some(due) = w.next_frame(now, false, true) {
-            if due >= start + Duration::from_millis(SWEEP_MS) {
-                break;
-            }
-            assert!(due > now, "deadline 必须严格递增：now={now:?} due={due:?}");
-            worst_gap = worst_gap.max((due - now).as_millis());
-            ticks += 1;
+        w.build(&palette(), view, now, false, true, None);
+        while let Some(ms) = wordmark::Frame::next_change(w.ms(now)) {
+            let due = start + Duration::from_millis(ms);
+            assert_eq!(w.next_frame(now, false, true), Some(due));
+            assert!(!w.needs_rebuild(view, due - Duration::from_millis(1), false, true, None));
+            assert!(w.needs_rebuild(view, due, false, true, None));
+            w.build(&palette(), view, due, false, true, None);
             now = due;
-            // 生产口径：每次 tick 都会走一遍 draw -> sync_welcome ->
-            // needs_rebuild（那里推进规划器）。不推进的话 `next_due` 冻结在
-            // 过去的时刻，`max(ms+1)` 会以 1ms 步进"救火"凑出 tick 数 ——
-            // 那样测的就不是帧节奏了。
-            w.needs_rebuild(Viewport::width_only(100), now, false, true, None);
         }
-        // 2400/40 = 60 帧，外加动作 deadline 恰好插进帧网格的那一两次。
+        assert!(w.next_frame(now, false, true).is_some_and(|due| due > now));
+    }
+
+    #[test]
+    fn the_single_line_wordmark_has_no_intro_deadline() {
+        let mut w = welcome();
+        let start = w.epoch;
+        let view = Viewport::width_only(39);
+        let lines = w.build(&palette(), view, start, false, true, None);
+        assert!(text_of(&lines).contains("❯ wing_"));
         assert!(
-            (58..=62).contains(&ticks),
-            "2.4s 扫光应当是 ~60 帧（每帧一 tick），实际 {ticks}"
-        );
-        assert!(
-            worst_gap <= FRAME_MS as u128,
-            "扫光的相邻 tick 间隔最长 {worst_gap}ms > 一帧 {FRAME_MS}ms"
+            w.next_frame(start, false, true)
+                .is_some_and(|due| w.ms(due) > wordmark::INTRO_MS)
         );
     }
 
@@ -1256,8 +1230,7 @@ mod tests {
         // 名牌加行、大字加档都会撞到它，所以钉在每一个宽度上。
         let palette = palette();
         for width in 0..200usize {
-            let (column, _) =
-                text_column(&palette, width, None, (34, 211, 238), false, "tip", None);
+            let (column, _) = text_column(&palette, width, wordmark::Frame::SETTLED, "tip", None);
             assert!(
                 column.len() <= ART_TERM_ROWS,
                 "信息列 {width} 列时高 {} 行 > 盒子的 {ART_TERM_ROWS} 行",
@@ -1299,12 +1272,12 @@ mod tests {
     }
 
     #[test]
-    fn the_two_x_nameplate_needs_no_elision() {
-        // 2x 档反过来：块宽被大字钉死在 `Scale::X2.columns()`（46），键帽行（40 列）与
+    fn the_wide_nameplate_needs_no_elision() {
+        // 宽版块宽固定为 `WIDE_TEXT_COLS`（46），键帽行（40 列）与
         // 最宽的 tip（`Tip` 色块 5 + 气口 1 + 池子上限 36 = 42）整行放得下 —— 操作簇
         // 那几条不会省略。身份行是另一回事：它由**品牌段 + 整段事实**拼出来，品牌段的
         // 宽度跟着版本号走（`dev` 20 列 / 发版更长），所以「整句都在」只在放得下时成立。
-        let block = wordmark::Scale::X2.columns();
+        let block = WIDE_TEXT_COLS;
         let facts = Some(SessionFacts {
             skills: 999,
             rules: 999,
@@ -1345,8 +1318,7 @@ mod tests {
             .unwrap_or("")
     }
 
-    /// 信息列里的 wordmark 宽度：前 `rows` 行是字形（行尾透明格已裁，取最宽的
-    /// 一行 = 档位宽度）。
+    /// 信息列前 `rows` 行中字形的最右边缘。
     fn wordmark_width(column: &[Line<'static>], rows: usize) -> usize {
         column.iter().take(rows).map(width_of).max().unwrap_or(0)
     }
@@ -1427,10 +1399,7 @@ mod tests {
         let palette = palette();
         for (chip_room, keys) in [
             (None, ["Esc", "Ctrl+J", "Ctrl+C×2"]),
-            (
-                Some(wordmark::Scale::X2.columns()),
-                [" Esc ", " Ctrl+J ", " Ctrl+C×2 "],
-            ),
+            (Some(WIDE_TEXT_COLS), [" Esc ", " Ctrl+J ", " Ctrl+C×2 "]),
         ] {
             let line = keys_line(&palette, chip_room);
             let found: Vec<&str> = line
@@ -1461,7 +1430,7 @@ mod tests {
         // 宽度的状态栏。纯文本比"收掉内边距"还宽，所以第三档是**样子**的退路
         // （回到今天的排版），宽度兜底交给 `fit_line`。
         let palette = palette();
-        let roomy = keys_line(&palette, Some(wordmark::Scale::X2.columns()));
+        let roomy = keys_line(&palette, Some(WIDE_TEXT_COLS));
         assert!(
             roomy
                 .spans
@@ -1489,13 +1458,12 @@ mod tests {
     }
 
     #[test]
-    fn keycaps_only_exist_in_the_two_x_tier() {
+    fn keycaps_only_exist_in_the_wide_tier() {
         // 两档哲学：1x 档（80 列终端的信息列 38）保持纯文本，2x 档（46 列）才有
         // 带底色的键帽。判据是字号档，不是"还塞得下就塞"。
         let palette = palette();
         let row = |column: usize, needle: &str| -> Line<'static> {
-            let (lines, _) =
-                text_column(&palette, column, None, (34, 211, 238), false, "tip", None);
+            let (lines, _) = text_column(&palette, column, wordmark::Frame::SETTLED, "tip", None);
             lines
                 .into_iter()
                 .find(|line| line.to_string().contains(needle))
@@ -1511,7 +1479,7 @@ mod tests {
         // 正好用满 80 列终端的信息列 —— 加宽后的 40 列在那里放不下，这是两档的分界）。
         assert_eq!(width_of(&plain_keys), 38, "纯文本档的键位行宽度不变");
 
-        let two_x = wordmark::Scale::X2.columns();
+        let two_x = WIDE_TEXT_COLS;
         let capped = row(two_x, "Ctrl+J");
         assert_eq!(
             capped
@@ -1570,13 +1538,11 @@ mod tests {
             let (lines, _) = text_column(
                 &palette,
                 column,
-                None,
-                (34, 211, 238),
-                false,
+                wordmark::Frame::SETTLED,
                 "输入 /skills 看已装技能",
                 facts(2, 1),
             );
-            let glyphs = wordmark::scale_for(column).rows();
+            let glyphs = if column >= WIDE_TEXT_COLS { 5 } else { 3 };
             let nameplate: Vec<&Line<'static>> = lines[glyphs.min(lines.len())..].iter().collect();
             assert!(!nameplate.is_empty(), "信息列 {column}：名牌得有行");
             for line in &nameplate {
@@ -1603,26 +1569,24 @@ mod tests {
         // 名牌的纵向节奏：词标下面一格空把身份从大字上脱开，身份下面一格空把分节线
         // 从字里救出来，线下面紧贴键位。块高不变 —— 空气来自合并的身份行，不来自屏幕。
         let palette = palette();
-        for (column, scale, height) in [
-            (60usize, wordmark::Scale::X2, 12usize),
-            (38, wordmark::Scale::X1, 10),
+        for (column, size, height) in [
+            (60usize, wordmark::Size::Wide, 12usize),
+            (38, wordmark::Size::Compact, 10),
         ] {
             let (lines, _) = text_column(
                 &palette,
                 column,
-                None,
-                (34, 211, 238),
-                false,
+                wordmark::Frame::SETTLED,
                 "tip",
                 facts(2, 1),
             );
             assert_eq!(lines.len(), height, "信息列 {column}：名牌的行数");
             assert_eq!(
-                wordmark_width(&lines, scale.rows()),
-                scale.columns(),
+                wordmark_width(&lines, size.rows()),
+                size.columns(),
                 "信息列 {column}：大字档"
             );
-            let glyphs = scale.rows();
+            let glyphs = size.rows();
             assert_eq!(width_of(&lines[glyphs]), 0, "词标下面那一格是空的");
             assert!(
                 lines[glyphs + 1].to_string().contains("wing · "),
@@ -1742,7 +1706,7 @@ mod tests {
         // 版面的两件都进 `needs_rebuild` 的键：宽度（档位）与"空会话没有"（居中
         // vs 左对齐）。只记宽度的话，第一条消息落地时 header 不会重排。
         let mut w = welcome();
-        let settled = Instant::now() + Duration::from_millis(SWEEP_MS + 500);
+        let settled = Instant::now() + Duration::from_millis(wordmark::INTRO_MS + 500);
         let view = Viewport {
             width: 120,
             empty: true,
@@ -1783,9 +1747,7 @@ mod tests {
             text_column(
                 &palette,
                 column_of(content),
-                None,
-                (34, 211, 238),
-                false,
+                wordmark::Frame::SETTLED,
                 "tip",
                 None,
             )
@@ -1794,9 +1756,9 @@ mod tests {
         let shape = |content: u16| -> (bool, bool) {
             let (lines, _) = column(content);
             let width = column_of(content);
-            let rows = wordmark::scale_for(width).rows();
+            let wide = wordmark::Size::Wide;
             (
-                wordmark_width(&lines, rows) == 46,
+                width > 0 && wordmark_width(&lines, wide.rows()) == wide.columns(),
                 lines.iter().any(|l| l.to_string().contains(RULE)),
             )
         };
@@ -1858,35 +1820,26 @@ mod tests {
     }
 
     #[test]
-    fn sweep_end_forces_one_last_rebuild() {
-        // 扫光结束不是姿态变化，很容易漏掉：没有这一下，最后一帧的高光会留在
-        // 屏上，直到下一个动作 deadline（可达 ~2.6s）。
+    fn missed_final_blink_is_scheduled_for_the_next_frame() {
         let mut w = welcome();
         let start = w.epoch;
-        let mid = start + Duration::from_millis(SWEEP_MS - 300);
+        let view = Viewport::width_only(100);
+        let end = start + Duration::from_millis(wordmark::INTRO_MS);
         w.build(
             &palette(),
-            Viewport::width_only(100),
-            mid,
+            view,
+            end - Duration::from_millis(1),
             false,
             true,
             None,
         );
-        let just_after = start + Duration::from_millis(SWEEP_MS + 1);
-        assert!(
-            w.needs_rebuild(Viewport::width_only(100), just_after, false, true, None),
-            "扫光结束那一刻必须重建一次"
+        assert_eq!(
+            w.next_frame(end, false, true),
+            Some(end + Duration::from_millis(1))
         );
-        // 重建之后（已定格）就不该再因为扫光反复重建。
-        w.build(
-            &palette(),
-            Viewport::width_only(100),
-            just_after,
-            false,
-            true,
-            None,
-        );
-        assert!(!w.needs_rebuild(Viewport::width_only(100), just_after, false, true, None));
+        assert!(w.needs_rebuild(view, end, false, true, None));
+        w.build(&palette(), view, end, false, true, None);
+        assert!(!w.needs_rebuild(view, end, false, true, None));
     }
 
     #[test]
@@ -1933,7 +1886,7 @@ mod tests {
     fn settled_welcome_stops_rebuilding() {
         let mut w = welcome();
         let start = Instant::now();
-        let settled = start + Duration::from_millis(SWEEP_MS + 500);
+        let settled = start + Duration::from_millis(wordmark::INTRO_MS + 500);
         w.build(
             &palette(),
             Viewport::width_only(120),
