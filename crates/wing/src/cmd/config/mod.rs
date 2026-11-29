@@ -456,12 +456,12 @@ mod tests {
         assert!(stderr.contains("网关不可达"), "{stderr}");
         assert!(stderr.contains("wing start"), "{stderr}");
 
-        // 旧网关（404）→ 1 + "早于 Setting API" 提示。
+        // 404 → 1 + "网关不提供该配置端点"（不猜版本）。
         let mut old = FakeBackend::healthy(catalog(), document());
         old.status = Err(FakeError::NotFound);
         let (code, _, stderr) = run_cmd(&old, ConfigCommand::Doctor, false).await;
         assert_eq!(code, 1);
-        assert!(stderr.contains("早于 Setting API"), "{stderr}");
+        assert!(stderr.contains("不提供该配置端点"), "{stderr}");
     }
 
     /// 503 + `error=="setup_mode"` 必须给出修复模式提示，而不是裸 503 文本。

@@ -333,7 +333,7 @@ fn sync_event(spec: &Spec) -> WingEvent {
     WingEvent::SyncSession(SessionSnapshot {
         session_id: SESSION_ID.into(),
         messages: Vec::new(),
-        pending_user_messages: None,
+        pending_user_messages: Vec::new(),
         tool_execution_timings: Default::default(),
         uncommitted: None,
         uncommitted_tools: Vec::new(),

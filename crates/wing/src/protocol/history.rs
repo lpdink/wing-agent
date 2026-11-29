@@ -3,8 +3,7 @@
 //! Mirrors `wing/session/session.py::serialize_message`: the per-message dict the
 //! backend sends as `SyncSessionEvent.messages` / `SyncSessionEvent.uncommitted`
 //! and as `GET /api/session/get` → `messages`. Fact-event nodes are not
-//! records — they decode through [`crate::protocol::WingEvent`]
-//! ([`WingEvent::from_history_value`]).
+//! records — they decode through [`crate::protocol::WingEvent`].
 //!
 //! Decoding rules are deliberately the same as the decoders this module
 //! replaced (in-place shadow structs / raw `Value` sniffing): missing optional

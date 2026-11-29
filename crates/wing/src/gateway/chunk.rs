@@ -391,6 +391,7 @@ mod tests {
             "session_id": "s1",
             "status": "idle",
             "messages": [{"role": "assistant", "content": "x".repeat(pad)}],
+            "pending_user_messages": [],
             "created_at": META.0,
             "request_id": META.1,
         })

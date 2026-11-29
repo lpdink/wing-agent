@@ -10,7 +10,7 @@
 //! 时点；事件源一旦起读，再读 stdin 就是抢键盘。
 //!
 //! **失败面**：非 tty、终端不答（多数复用器 / 部分 SSH）、应答不是 OSC 11、超时，一律
-//! `None` —— 调用方回退 `Wing`（现状），不猜。
+//! `None` —— 调用方回退 `Dark`（现状），不猜。
 
 use std::io::IsTerminal;
 use std::io::Write;
@@ -34,7 +34,7 @@ const REPLY_HEAD: &[u8] = b"\x1b]11;";
 const REPLY_CAP: usize = 128;
 
 /// 进程内唯一答案。`None`（探过但没有答案）与「还没探过」在读取侧不作区分：两者都
-/// 意味着「回退 `Wing`」。
+/// 意味着「回退 `Dark`」。
 static DETECTED: OnceLock<Option<Appearance>> = OnceLock::new();
 
 /// 问一次终端：背景是亮还是暗。

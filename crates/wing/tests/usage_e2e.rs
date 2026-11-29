@@ -44,7 +44,7 @@ struct Recorded {
 #[derive(Default)]
 struct StubState {
     requests: Vec<Recorded>,
-    /// `/api/usage` 回 404「未知路由」——一个**还不服务这个端点**的老网关。
+    /// `/api/usage` 回 404「未知路由」——这个假网关不提供该端点。
     usage_missing: bool,
 }
 
@@ -464,9 +464,9 @@ async fn a_bad_tree_without_a_session_is_gated_too() {
 }
 
 /// 同一个 404 在两种上下文里是两句不同的话：带 `--session` 是「会话不存在」，
-/// 不带它只能说明网关没有这个路由；两者都 404 时仍以「网关太旧」为准（那是根因）。
+/// 不带它只能说明网关没有这个路由（两者都 404 时根因仍是路由不存在）。
 #[tokio::test]
-async fn a_gateway_without_the_endpoint_is_named_as_stale() {
+async fn a_gateway_without_the_endpoint_is_named_as_missing() {
     let stub = Stub::start("stale").await;
     stub.state.lock().unwrap().usage_missing = true;
 
@@ -482,9 +482,8 @@ async fn a_gateway_without_the_endpoint_is_named_as_stale() {
     assert_eq!(code, 1);
     assert!(
         stderr.contains("does not serve /api/usage"),
-        "老网关文案：{stderr}"
+        "路由不存在：{stderr}"
     );
-    assert!(stderr.contains("wing stop && wing start"), "{stderr}");
     // 仪表盘三次并发查询都会撞上这个 404（第一条错误就是结论）。
     assert!(
         stub.requests().iter().all(|request| request.status == 404),

@@ -139,7 +139,7 @@ async fn a_matching_gateway_is_silent() {
     );
 }
 
-/// A gateway that predates commit injection reports nothing to compare with —
+/// A gateway that reports no commit gives nothing to compare with —
 /// "unknown vs hash" is not a mismatch.
 #[tokio::test]
 async fn a_gateway_without_a_commit_is_silent() {

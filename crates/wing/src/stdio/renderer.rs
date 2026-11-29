@@ -1545,7 +1545,7 @@ mod tests {
 
     /// 无增量的消息：不伪造流式帧，快照帧保持既有 id（`msg_{uuid}`）。
     #[test]
-    fn a_message_without_deltas_keeps_the_legacy_message_id() {
+    fn a_message_without_deltas_keeps_the_snapshot_message_id() {
         let (mut renderer, buf) = setup_streaming();
 
         let snapshot = decode(json!({

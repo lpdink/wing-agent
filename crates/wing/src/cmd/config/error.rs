@@ -36,9 +36,7 @@ pub(super) fn api_failure(error: &ApiClientError, http_base: &str, what: &str) -
     if let ApiClientError::Api { status: 404, .. } = error {
         return (
             1,
-            format!(
-                "wing config error: {what}：{error}\n  （该网关可能早于 Setting API；重启网关：wing stop && wing start）"
-            ),
+            format!("wing config error: {what}：{error}\n  （网关不提供该配置端点）"),
         );
     }
     (1, format!("wing config error: {what}：{error}"))

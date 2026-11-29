@@ -61,13 +61,12 @@ pub struct NewArgs {
 struct NewOutput {
     session_id: String,
     /// The **recorded** creator of this session (read back; `null` for a root
-    /// or when the gateway predates session lineage).
+    /// — a requested parent the gateway dropped is logged, never fatal).
     parent_session_id: Option<String>,
     template_name: String,
     workspace: Option<String>,
-    /// Storage backend ("file" = durable, "memory" = ephemeral); `null` on
-    /// gateways predating backend selection.
-    backend: Option<String>,
+    /// Storage backend ("file" = durable, "memory" = ephemeral).
+    backend: String,
     /// The session's resulting tags (read back, not echoed).
     tags: Vec<String>,
 }
@@ -115,10 +114,10 @@ async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
         .create_session(&request)
         .await
         .map_err(|e| anyhow::anyhow!("failed to create session: {e}"))?;
-    // 创建即带标；读回校验——旧网关（早于 tags 端点）在这里响亮失败，
-    // 而不是静默丢标后让调用方以为会话已按标签登记。
+    // 创建即带标；读回校验——丢标在这里响亮失败，而不是静默让调用方以为
+    // 会话已按标签登记。
     let tags = common::ensure_tags_applied(&http, &resp.session_id, &args.tag).await?;
-    // 血缘是软机制：请求了但网关没带（旧网关）只记日志，不吵。
+    // 血缘是软机制：请求了但读回没带只记日志，不吵。
     common::warn_if_parent_dropped(
         requested_parent.as_deref(),
         resp.parent_session_id.as_deref(),
@@ -140,9 +139,7 @@ fn print_new(output: &NewOutput) {
         println!("parent:      {parent}");
     }
     println!("template:    {}", output.template_name);
-    if let Some(backend) = &output.backend {
-        println!("backend:     {backend}");
-    }
+    println!("backend:     {}", output.backend);
     if !output.tags.is_empty() {
         println!("tags:        {}", output.tags.join(", "));
     }
@@ -194,8 +191,8 @@ async fn resume_inner(session_id: &str) -> Result<ResumeOutput> {
         .await
         .map_err(|e| common::session_error(session_id, &e))?;
 
-    // 状态摘要是尽力而为的附加值：水合已经成功，info 读失败（如旧网关）不该
-    // 把整条命令判失败——照常打印可确认的部分。
+    // 状态摘要是尽力而为的附加值：水合已经成功，info 读失败不该把整条命令
+    // 判失败——照常打印可确认的部分。
     let (status, model, model_id, message_count, total_tokens) =
         match http.get_session_info(session_id).await {
             Ok(info) => (

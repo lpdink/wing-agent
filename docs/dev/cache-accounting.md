@@ -202,7 +202,7 @@ provider_debt_rate = Σ max(0, expected - cached)
 
 | 情形 | 表现 | 消费方该怎么做 |
 |---|---|---|
-| 未计算 | `cache_verdict` 为空串（探针关闭 / 本次无参照） | 退回今天的单一命中率（TUI 显示 `67% cache`，而不是 `67% / 理论 88%`） |
+| 未计算 | `cache_expected_tokens` 为 null 且 `cache_verdict` 为空串（探针关闭 / 本次无参照） | 退回今天的单一命中率（TUI 显示 `67% cache`，而不是 `67% / 理论 88%`） |
 | 无理论水位 | `cache_expected_tokens` 为 `null` 时**整个键不下发**（wire 出口剥 null） | 读到缺省即「无参照」，不显示理论值（不要当 0%） |
 | 会话还没调用过 / 库里没有行 / 会话不存在 / 会话已归档 | 端点 200 + 空 `forks` / `calls` + `summary` 计数 0、三 rate `null` | 显示「还没数据」（`—`），**不要**显示 0%，也不要当错误处理 |
 | 库打不开 / 降级（`ready=False`） | 查询返回空列表 → 端点 200 + 空账本；日志里是打开失败那一条 ERROR（`grep 'wing.db' <wing_*.log>`） | 不用管；库恢复后下一次调用会重建 |

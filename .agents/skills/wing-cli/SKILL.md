@@ -214,9 +214,12 @@ wing wait "$SID" --timeout 3600 --json \
 ```sh
 wing asks "$SID" --wait 600 --json        # 等到一个在挂的 Ask（窗口内没有 → 非零退出）
 # → {"session_id":"…","status":"waiting",
-#    "asks":[{"tool_call_id":"call_abc","question":"Run rm -rf build?","choices":["y","n"],"required":true}]}
+#    "asks":[{"tool_call_id":"call_abc","questions":[
+#       {"id":"dangerous_command","header":"Dangerous command","question":"…Proceed?","multiSelect":false,
+#        "options":[{"label":"y","description":""},{"label":"n","description":""}]}]}]}
 
-wing run -r "$SID" --tool-call-id call_abc -p "y"
+# 答复 = 每题一行 `<header>: <答案>`（多选以 ", " 连接 label 原文；header 见上面 questions[])
+wing run -r "$SID" --tool-call-id call_abc -p "Dangerous command: y"
 ```
 
 回答这一步**不会**再登记 notify（输出 `off (answering an ask: …)`）：派发时那条订阅还在，够了。

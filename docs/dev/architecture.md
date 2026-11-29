@@ -342,11 +342,11 @@ provider 实例是**无状态**的（配置 + 连接池），生命周期归 `wi
 
 **客户端以 `status` 为准**。该字段必填且取值严格，缺失或未知即协议错误。公开的 `turn_started_at` 供客户端恢复当前 turn 的已耗时，空闲快照省略该字段。
 
-**pending ask 重放**：`AskEvent` 落盘。后端用 `Inbox._feedback_waiters` 的键集合（`pending_ask_ids()`）作权威待答集合，`get_active_events()` 据此只下发仍挂起的 ask。前端用 `AskPanel::from_ask` 渲染 Ask cell 并注册可答状态，定向答复交给对应的活跃 waiter。答复到达时 waiter 若已失效，网关返回 HTTP 400 或带 `feedback_waiter_inactive` 的 WS `error` 帧。
+**pending ask 重放**：`AskEvent` 落盘。后端用 `Inbox._feedback_waiters` 的键集合（`pending_ask_ids()`）作权威待答集合，`get_active_events()` 据此只下发仍挂起的 ask。前端用 `AskPanel::new` 渲染 Ask cell 并注册可答状态，定向答复交给对应的活跃 waiter。答复到达时 waiter 若已失效，网关返回 HTTP 400 或带 `feedback_waiter_inactive` 的 WS `error` 帧。
 
 **前端重放**：`replay.rs` 两段式——先 replay_messages（建 ToolCall/thinking/text cell），再 replay_events（**能力分发**：diff 按 tool_call_id 锚定插入对应 ToolCall cell 后、ask 渲染为可答卡片，无渲染器的类型跳过以保持前向容忍；未知锚点 fallback append，与直播路径同款兜底）。前端**不再编码"孪生事件不得渲染"这类策略**——过滤已在后端 `FACT_EVENTS` 完成，前端只做能力分发。
 
-**diff 载荷是窗口，不是文件**（`diff-payload-window`）：`DiffContentEvent.old_text/new_text` 只携带**变更区域 ± 3 行**（`tools/internal/diff_window.py` 的 `DIFF_CONTEXT_LINES`），外加窗口首行在各自修订版中的 1 起绝对行号 `old_start_line` / `new_start_line`（必填）。Write / 新建文件仍发全量（`old_text=None` 即"全是新增"）；`replace_all` 每个匹配位置一条事件（同一 `tool_call_id`、按位置升序），前端按既有锚点顺序逐个插入 diff cell。前端**不折叠**：`DiffView` 逐行渲染后端给的窗口，gutter 行号与 `@@` 头由 `*_start_line` 推算（`LayoutConfig.diff_context` 已删除，前端不再有"上下文行数"这个策略旋钮）。窗口化把 diff 载荷从"随文件大小"降到"随变更区域大小"（实测 67 条事件 10.1 MB → 0.21 MB、渲染行 121k → 2.0k）；历史会话里已落盘的全量事件不迁移，在前端就是"一个覆盖整文件的窗口"。
+**diff 载荷是窗口，不是文件**（`diff-payload-window`）：`DiffContentEvent.old_text/new_text` 只携带**变更区域 ± 3 行**（`tools/internal/diff_window.py` 的 `DIFF_CONTEXT_LINES`），外加窗口首行在各自修订版中的 1 起绝对行号 `old_start_line` / `new_start_line`（必填，网关恒发窗口）。Write / 新建文件仍发全量（`old_text=None` 即"全是新增"）；`replace_all` 每个匹配位置一条事件（同一 `tool_call_id`、按位置升序），前端按既有锚点顺序逐个插入 diff cell。前端**不折叠**：`DiffView` 逐行渲染后端给的窗口，gutter 行号与 `@@` 头由 `*_start_line` 推算（`LayoutConfig.diff_context` 已删除，前端不再有"上下文行数"这个策略旋钮）。窗口化把 diff 载荷从"随文件大小"降到"随变更区域大小"（实测 67 条事件 10.1 MB → 0.21 MB、渲染行 121k → 2.0k）。
 
 **newest.json 已移除**：快照的消费者（重放）由混合日志承担；存在性判据与标题回退收敛为 history.jsonl。磁盘遗留的 newest.json 不读不写不删。
 
@@ -495,7 +495,7 @@ libs/core/hatch_build.py（hatchling custom build hook，构建/安装时执行�
 - 生成文件缺失时 `wing/build_info.py` 返回 None，health 回落到发行包元数据。
 - commit 反映**上次安装/构建时**的 HEAD：改完代码要做集成测试前，重新安装并重启 gateway，`wing status` 才不会显示旧 commit。
   - `pip install libs/core`（in-tree 构建）会重跑钩子；uv workspace 里必须用 **`uv sync --reinstall-package wing-gateway`**——普通 `uv sync` 只看 `libs/core/pyproject.toml` 的 mtime 决定是否复用 editable 构建缓存，源码改了、提交了都不重跑钩子，生成文件停在上一次构建的 commit（实测）。
-- **两侧错配会被指出来**：`wing status` 在两侧都报出哈希且不相等时于 **stderr** 打一行 `Warning: CLI build … differs from gateway build …`（stdout 保持纯状态报告）。任一侧拿不到哈希（构建输入全断）不构成错配，保持沉默。
+- **两侧错配会被指出来**：`wing status` 在两侧都报出哈希且不相等时于 **stderr** 打一行 `Warning: CLI build … differs from gateway build …`（stdout 保持纯状态报告）。任一侧拿不到哈希——dev 构建不注入 `commit`、构建输入全断——不构成错配，保持沉默。
   - 比对口径是**构建注入的 commit**：同一 commit 上带未提交改动构建的两侧会被判为一致（构建不记录工作区状态）——这种情况 `wing status` 看不出来，得靠重装/重建的纪律。
 
 ### CLI 侧：`crates/wing/build_meta.rs`（`build.rs` 与 lib 单测共用一份源码）

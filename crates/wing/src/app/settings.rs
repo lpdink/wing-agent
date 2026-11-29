@@ -788,8 +788,8 @@ pub(super) async fn restart_gateway(
 ///
 /// **为什么要看端口**：`start_gateway` 起手会做一次裸 TCP 占用检查，
 /// 而 uvicorn 优雅关闭的窗口里可能"health 已经不响应、listen socket 还没释放" ——
-/// 只看 health 就可能在那个窗口里往下走，于是 `Ctrl+R` 报"端口被占用"（其实旧网关
-/// 正在死，再按一次就成功）。这里用与 `start_gateway` **同一条判据**（连接成功 =
+/// 只看 health 就可能在那个窗口里往下走，于是 `Ctrl+R` 报"端口被占用"（其实上一个
+/// 进程正在死，再按一次就成功）。这里用与 `start_gateway` **同一条判据**（连接成功 =
 /// 占用；拒绝 / 超时 = 空闲），把窗口等过去；等不到就还是走"取消重启"的老路。
 async fn wait_until_unreachable(endpoint: &GatewayEndpoint, timeout: Duration) -> bool {
     let Ok(probe) =

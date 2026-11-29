@@ -111,7 +111,7 @@ mod tests {
         );
     }
 
-    /// A gateway that predates commit injection reports nothing to compare —
+    /// A gateway that reports no build info gives nothing to compare —
     /// "unknown vs hash" is not a mismatch.
     #[test]
     fn a_gateway_without_a_hash_is_silent() {

@@ -22,8 +22,8 @@ pub struct ClientRequest {
     pub tool_call_id: Option<String>,
     /// 消息携带的图片引用（由 `POST /api/session/media` 上传得到，按提交顺序）。
     ///
-    /// `None` = 无媒体：序列化**不产生 `media` 键**——旧网关（不认识这个字段）
-    /// 收到的帧与引入该字段之前逐字节相同。`Some(vec![])` 与 `None` 等价，前端不发空表。
+    /// `None` = 无媒体：序列化**不产生 `media` 键**（空媒体不上线）。
+    /// `Some(vec![])` 与 `None` 等价，前端不发空表。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<MediaRef>>,
 }
@@ -69,11 +69,11 @@ mod tests {
         assert!(json.contains("\"tool_call_id\":\"tc_1\""));
     }
 
-    /// 兼容红线：无媒体的文本请求序列化结果与引入 `media` 之前**逐字节相同**。
+    /// 帧形状红线：纯文本请求**逐字节**就是这三个键。
     ///
-    /// 整串比较（不是 `contains`）：字段顺序、缺键、值形状都被钉住；旧网关不会收到新键。
+    /// 整串比较（不是 `contains`）：字段顺序、缺键、值形状都被钉住；空媒体不上线。
     #[test]
-    fn a_text_only_request_is_byte_for_byte_the_old_frame() {
+    fn a_text_only_request_is_byte_for_byte_three_keys() {
         let req = ClientRequest {
             request_id: "req-1".into(),
             session_id: "sid".into(),

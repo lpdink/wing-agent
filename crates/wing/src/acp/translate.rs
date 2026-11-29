@@ -273,7 +273,7 @@ impl ToolCards {
 
     /// `diff_content`：把文件改动追加到已存在的卡片上（content 重新整表发送）。
     ///
-    /// 锚定规则：`tool_call_id` 为空（旧网关）或从未见过该卡片 → 丢弃 + debug 日志。
+    /// 锚定规则：`tool_call_id` 为空或从未见过该卡片 → 丢弃 + debug 日志。
     /// 客户端对未知 id 的 update 会补一张 “Tool call not found” 假卡片——宁可丢一次
     /// diff，也不要污染 UI。
     fn apply_diff(
@@ -707,7 +707,7 @@ mod tests {
 
     fn tool_call_result(id: &str, name: &str, result: &str, success: bool) -> WingEvent {
         event(json!({
-            "type": "tool_call_result",
+            "type": "tool_call_result", "tool_media": [],
             "tool_name": name,
             "tool_args": {},
             "tool_call_id": id,
@@ -721,7 +721,7 @@ mod tests {
 
     fn diff_event(id: &str, path: &str, old: Option<&str>, new: &str) -> WingEvent {
         event(json!({
-            "type": "diff_content",
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
             "path": path,
             "old_text": old,
             "new_text": new,
@@ -1062,7 +1062,7 @@ mod tests {
     #[test]
     fn diff_without_anchor_is_dropped() {
         let mut cards = ToolCards::default();
-        // 空 tool_call_id（旧网关）。
+        // 空 tool_call_id（异常来源：回不了任何卡片）。
         assert!(cards.apply(&diff_event("", "a.rs", None, "new")).is_empty());
         // 未知 tool_call_id（卡片从未创建过）——宁可丢 diff 也不制造假卡片。
         assert!(
@@ -1203,6 +1203,7 @@ mod tests {
 
         let interrupted = event(json!({
             "type": "interrupted",
+            "dropped_request_ids": [],
             "created_at": "2026-01-01T00:00:00+00:00",
             "session_id": "s1",
             "request_id": "req-14",
@@ -1241,7 +1242,7 @@ mod tests {
                    "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "session_init", "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "sync_session", "session_id": "s1", "status": "idle", "messages": [],
-                   "created_at": "c", "request_id": "r"}),
+                   "pending_user_messages": [], "created_at": "c", "request_id": "r"}),
             json!({"type": "compact_done", "original_tokens": 100, "compressed_tokens": 10,
                    "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "branch_targets", "targets": [], "created_at": "c",
@@ -1251,7 +1252,8 @@ mod tests {
             json!({"type": "tool_result_turn", "tool_use_id": "t1", "tool_name": "Bash",
                    "content": "x", "created_at": "c", "session_id": "s1", "request_id": "r"}),
             // ask 本身不产帧：分流与应答在 `ask` 模块（permission / elicitation / 回退）。
-            json!({"type": "ask", "tool_call_id": "tc_ask", "question": "?", "required": true,
+            json!({"type": "ask", "tool_call_id": "tc_ask",
+                   "questions": [{"id": "q", "question": "?"}],
                    "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "from_the_future", "created_at": "c", "session_id": "s1",
                    "request_id": "r"}),

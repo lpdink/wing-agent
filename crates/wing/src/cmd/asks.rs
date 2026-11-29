@@ -51,16 +51,9 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct PendingAsk {
     /// Echo back via `wing run --tool-call-id` to answer this ask.
     pub tool_call_id: String,
-    /// Multi-question format (`AskUserQuestion`): one entry per question.
+    /// The ask's questions (one entry each; `AskUserQuestion` shape).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<AskQuestion>,
-    /// Legacy single-question format (dangerous-command confirmation).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub question: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub choices: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub required: bool,
 }
 
 /// Output of `wing asks`.
@@ -250,16 +243,10 @@ fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
         WingEvent::Ask {
             tool_call_id,
             questions,
-            question,
-            choices,
-            required,
             ..
         } => Some(PendingAsk {
             tool_call_id: tool_call_id.clone(),
             questions: questions.clone(),
-            question: question.clone(),
-            choices: choices.clone(),
-            required: *required,
         }),
         _ => None,
     }
@@ -280,6 +267,9 @@ fn format_asks(output: &AsksOutput) -> String {
     text.push_str(&format!("status:       {}\n", output.status));
     for ask in &output.asks {
         text.push_str(&format!("tool_call_id: {}\n", ask.tool_call_id));
+        if ask.questions.is_empty() {
+            text.push_str("  (no questions in this payload)\n");
+        }
         for question in &ask.questions {
             text.push_str(&format!(
                 "  [{}] {}\n",
@@ -297,16 +287,6 @@ fn format_asks(output: &AsksOutput) -> String {
                     ));
                 }
             }
-        }
-        // Legacy single-question format.
-        if !ask.question.is_empty() {
-            text.push_str(&format!("  {}\n", common::single_line(&ask.question)));
-        }
-        for choice in &ask.choices {
-            text.push_str(&format!("    {choice}\n"));
-        }
-        if ask.required {
-            text.push_str("    (required — pick one of the choices)\n");
         }
     }
     text
@@ -364,26 +344,6 @@ mod tests {
         assert!(!asks[0].questions[0].multi_select);
     }
 
-    #[test]
-    fn collect_asks_reads_the_legacy_single_question_shape() {
-        let events = vec![json!({
-            "type": "ask",
-            "session_id": "s1",
-            "created_at": "2026-10-10T22:06:26.935654",
-            "request_id": "req-1",
-            "tool_call_id": "call-bash",
-            "question": "Run `rm -rf /`?",
-            "choices": ["yes", "no"],
-            "required": true,
-        })];
-        let asks = collect_asks(events).expect("decodes");
-        assert_eq!(asks.len(), 1);
-        assert_eq!(asks[0].question, "Run `rm -rf /`?");
-        assert_eq!(asks[0].choices, ["yes", "no"]);
-        assert!(asks[0].required);
-        assert!(asks[0].questions.is_empty());
-    }
-
     /// 已知类型但字段漂移 ⇒ 响亮失败，绝不静默跳过：跳过一个有 ask 的条目
     /// 就是对在挂的 ask 报「没有」并且 exit 0（应答闭环会因此空转）。
     #[test]
@@ -414,9 +374,6 @@ mod tests {
             asks: vec![PendingAsk {
                 tool_call_id: "c1".into(),
                 questions: Vec::new(),
-                question: String::new(),
-                choices: Vec::new(),
-                required: false,
             }],
         };
         assert_eq!(
@@ -427,28 +384,6 @@ mod tests {
                 "asks": [{"tool_call_id": "c1"}],
             })
         );
-    }
-
-    #[test]
-    fn format_asks_marks_the_legacy_required_form() {
-        let asks = collect_asks(vec![json!({
-            "type": "ask",
-            "session_id": "s1",
-            "created_at": "2026-10-10T22:06:26.935654",
-            "request_id": "req-1",
-            "tool_call_id": "call-bash",
-            "question": "Run it?",
-            "choices": ["yes", "no"],
-            "required": true,
-        })])
-        .expect("decodes");
-        let text = format_asks(&AsksOutput {
-            session_id: "s1".into(),
-            status: "waiting".into(),
-            asks,
-        });
-        assert!(text.contains("Run it?"), "{text}");
-        assert!(text.contains("required"), "{text}");
     }
 
     #[test]

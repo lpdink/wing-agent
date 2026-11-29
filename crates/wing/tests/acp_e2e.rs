@@ -27,7 +27,6 @@ use acp_harness::PermissionScript;
 use acp_harness::Record;
 use acp_harness::Recorder;
 use acp_harness::TempHome;
-use acp_harness::bash_ask;
 use acp_harness::commands_catalog;
 use acp_harness::context_stats;
 use acp_harness::describe_kinds;
@@ -42,6 +41,7 @@ use acp_harness::session_row;
 use acp_harness::session_state_model;
 use acp_harness::session_title;
 use acp_harness::settle;
+use acp_harness::single_choice_ask;
 use acp_harness::spawn_prompt;
 use acp_harness::sync_session;
 use acp_harness::text;
@@ -438,11 +438,16 @@ async fn cancel_interrupts_the_gateway_and_reports_cancelled() {
 }
 
 // ============================================================
-// B4 Bash 确认 → permission
+// B4 单选题 ask（危险命令确认）→ 回退路径的 permission
 // ============================================================
 
+/// 客户端没有 elicitation 能力：单选题 ask 走回退的逐题 permission 卡
+/// （`optionId` = 保留前缀 + 题号/选项号，另加一条 `Skip` 逃生项），
+/// 回写内容是 `header: answer` 行。
+///
+/// 三轮：选第一个选项 / 选第二个选项 / `cancelled` outcome（→ 未答占位）。
 #[tokio::test(flavor = "multi_thread")]
-async fn bash_confirmation_maps_to_permission_and_writes_the_token_back() {
+async fn single_choice_ask_maps_to_a_permission_card_and_writes_the_answer_back() {
     let harness = Harness::start().await;
     let gateway = Arc::clone(&harness.gateway);
     let workspace = harness.workspace();
@@ -458,9 +463,8 @@ async fn bash_confirmation_maps_to_permission_and_writes_the_token_back() {
     let gw = Arc::clone(&gateway);
     let ws = workspace.clone();
 
-    // 三轮：y（allow_once）/ yolo（allow_always）/ cancelled outcome（→ 拒绝 token "n"）。
-    permissions.push(PermissionReply::Select("y".to_string()));
-    permissions.push(PermissionReply::Select("yolo".to_string()));
+    permissions.push(PermissionReply::Select("__wing_opt_0_0".to_string()));
+    permissions.push(PermissionReply::Select("__wing_opt_0_1".to_string()));
     permissions.push(PermissionReply::Cancel);
 
     run_client(
@@ -477,9 +481,14 @@ async fn bash_confirmation_maps_to_permission_and_writes_the_token_back() {
             let sid = new.session_id.to_string();
 
             for (turn, command, tool_call_id, expected) in [
-                (1, "rm -rf /tmp/wing-e2e-scratch", "tc-bash-1", "y"),
-                (2, "git push --force", "tc-bash-2", "yolo"),
-                (3, "mkfs.ext4 /dev/disk9", "tc-bash-3", "n"),
+                (1, "rm -rf /tmp/wing-e2e-scratch", "tc-bash-1", "Bash: y"),
+                (2, "git push --force", "tc-bash-2", "Bash: yolo"),
+                (
+                    3,
+                    "mkfs.ext4 /dev/disk9",
+                    "tc-bash-3",
+                    "Bash: (user did not answer)",
+                ),
             ] {
                 let prompt = spawn_prompt(&connection, new.session_id.clone(), command)?;
                 gw.wait_ws_inbound("prompt 上行帧", |frame| {
@@ -494,43 +503,57 @@ async fn bash_confirmation_maps_to_permission_and_writes_the_token_back() {
                 ));
                 gw.push(wing_event(
                     &sid,
-                    bash_ask(tool_call_id, &format!("Allow running: {command}?")),
+                    single_choice_ask(
+                        tool_call_id,
+                        "Bash",
+                        &format!("Allow running: {command}?"),
+                        &["y", "yolo", "n"],
+                    ),
                 ));
 
-                // 权限卡片：optionId 即回写 token，kind 与语义对齐。
+                // 权限卡片：逐题 id + 保留 optionId（label 原样展示）+ Skip。
                 let request = rec.wait_permission("permission 请求", turn).await;
                 assert_eq!(request["sessionId"], sid.as_str());
-                assert_eq!(request["toolCall"]["toolCallId"], tool_call_id);
+                assert_eq!(
+                    request["toolCall"]["toolCallId"],
+                    format!("{tool_call_id}:confirm"),
+                    "逐题合成的卡片 id"
+                );
                 assert_eq!(
                     request["options"],
                     json!([
-                        {"optionId": "y", "name": "Yes, run it", "kind": "allow_once"},
-                        {"optionId": "yolo", "name": "Yes, and don't ask again", "kind": "allow_always"},
-                        {"optionId": "n", "name": "No", "kind": "reject_once"},
+                        {"optionId": "__wing_opt_0_0", "name": "y", "kind": "allow_once"},
+                        {"optionId": "__wing_opt_0_1", "name": "yolo", "kind": "allow_once"},
+                        {"optionId": "__wing_opt_0_2", "name": "n", "kind": "allow_once"},
+                        {"optionId": "__wing_skip__", "name": "Skip", "kind": "reject_once"},
                     ]),
-                    "Bash 三 token 的 optionId / kind 映射"
+                    "逐题 permission 的 optionId / kind 映射"
                 );
 
                 // 回写：WS ClientRequest{content, tool_call_id}（定向 resolve feedback waiter）。
                 let answer = gw
-                    .wait_ws_inbound("ask 回写", |frame| {
-                        frame["tool_call_id"] == tool_call_id
-                    })
+                    .wait_ws_inbound("ask 回写", |frame| frame["tool_call_id"] == tool_call_id)
                     .await;
-                assert_eq!(answer["content"], expected, "第 {turn} 轮的回写 token");
+                assert_eq!(answer["content"], expected, "第 {turn} 轮的回写内容");
                 assert_eq!(answer["session_id"], sid.as_str());
 
                 if turn == 1 {
-                    let mut rejection = wing_event(&sid, json!({
-                        "type": "error",
-                        "status_code": 400,
-                        "error_code": "feedback_waiter_inactive",
-                        "message": "no active feedback waiter for this tool_call_id",
-                    }));
+                    let mut rejection = wing_event(
+                        &sid,
+                        json!({
+                            "type": "error",
+                            "status_code": 400,
+                            "error_code": "feedback_waiter_inactive",
+                            "message": "no active feedback waiter for this tool_call_id",
+                        }),
+                    );
                     rejection["request_id"] = answer["request_id"].clone();
                     gw.push(rejection);
                 }
-                gw.push(wing_event(&sid, tool_call_result(tool_call_id, "Bash", "ok", true)));
+                gw.push(wing_event(
+                    &sid,
+                    tool_call_result(tool_call_id, "Bash", "ok", true),
+                ));
                 gw.push(wing_event(&sid, turn_result()));
                 gw.push(wing_event(&sid, done()));
                 let response = prompt.await.expect("prompt 任务被取消")?;
@@ -554,7 +577,7 @@ async fn bash_confirmation_maps_to_permission_and_writes_the_token_back() {
         },
     )
     .await
-    .expect("Bash 确认场景");
+    .expect("单选题 ask 场景");
 }
 
 // ============================================================
@@ -1109,7 +1132,7 @@ async fn session_load_replays_before_the_response_and_resume_skips_it() {
     ]);
     let events = json!([
         {
-            "type": "diff_content", "tool_call_id": "tc-b", "path": b_path,
+            "type": "diff_content", "old_start_line": 1, "new_start_line": 1, "tool_call_id": "tc-b", "path": b_path,
             "old_text": null, "new_text": "new file\n",
             "created_at": "2026-01-01T00:00:00+00:00", "session_id": "s-old", "request_id": "req-1",
         },
@@ -1559,7 +1582,7 @@ async fn cancel_during_an_ask_discards_the_late_answer() {
 
     // 权限卡 1.5s 后才被「点掉」：取消必须先收口，应答是迟到者。
     permissions.push(PermissionReply::SelectAfter {
-        option_id: "y".to_string(),
+        option_id: "__wing_opt_0_0".to_string(),
         delay: Duration::from_millis(1500),
     });
 
@@ -1583,17 +1606,22 @@ async fn cancel_during_an_ask_discards_the_late_answer() {
             })
             .await;
 
-            // 工具卡片 + Bash 确认形态的 ask（客户端会收到权限卡，但先不点）。
+            // 工具卡片 + 单选题 ask（客户端会收到权限卡，但先不点）。
             gw.push(wing_event(
                 &sid,
                 tool_call("tc-cancel-ask", "Bash", json!({"command": command})),
             ));
             gw.push(wing_event(
                 &sid,
-                bash_ask("tc-cancel-ask", &format!("Allow running: {command}?")),
+                single_choice_ask(
+                    "tc-cancel-ask",
+                    "Bash",
+                    &format!("Allow running: {command}?"),
+                    &["y", "n", "yolo"],
+                ),
             ));
             let request = rec.wait_permission("permission 请求", 1).await;
-            assert_eq!(request["toolCall"]["toolCallId"], "tc-cancel-ask");
+            assert_eq!(request["toolCall"]["toolCallId"], "tc-cancel-ask:confirm");
 
             // 取消在途轮次：interrupt →（测试推）interrupted。
             connection.send_notification(CancelNotification::new(new.session_id.clone()))?;

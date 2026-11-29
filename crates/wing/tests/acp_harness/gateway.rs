@@ -480,6 +480,17 @@ fn route(
                 "uptime": 1,
             }),
         ),
+        // The latest gateway always serves the Setting API: the agent's config
+        // preflight reads it before starting a session.
+        ("GET", "/api/settings/status") => (
+            200,
+            json!({
+                "valid": true,
+                "setup_mode": false,
+                "problems": [],
+                "config_path": "/tmp/wing-e2e/config.yaml",
+            }),
+        ),
         ("GET", "/api/models") => (200, state.models.lock().expect("gateway state").clone()),
         ("GET", "/api/commands") => (200, state.commands.lock().expect("gateway state").clone()),
         ("GET", "/api/session/list") => (

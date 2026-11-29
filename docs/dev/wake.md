@@ -169,6 +169,7 @@ Answer: wing run -r <sid> --tool-call-id <id> -p "<answer>"
 每题一行；Bash 危险命令确认也是单问题的同一形态（header 固定为 `Dangerous command`，
 选项 `y` / `n` / `yolo`）。
 
+
 ```
 [wing] scheduled wake (<spec>, #<n>)
 

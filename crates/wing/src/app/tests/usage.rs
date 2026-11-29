@@ -25,7 +25,7 @@ fn sync_with(session_id: &str, usage: Option<SessionUsage>) -> WingEvent {
     WingEvent::SyncSession(SessionSnapshot {
         session_id: session_id.into(),
         messages: vec![],
-        pending_user_messages: None,
+        pending_user_messages: Vec::new(),
         tool_execution_timings: Default::default(),
         uncommitted: None,
         uncommitted_tools: vec![],
@@ -128,7 +128,7 @@ fn a_fresh_snapshot_replaces_the_baseline_instead_of_adding_to_it() {
     assert_eq!(counters(&app), (150, 30, 60), "快照是权威值，不是增量");
 }
 
-/// 旧网关 / 无记录：快照不带 usage → 零基线，不是上一个会话的残留值。
+/// 无记录：快照不带 usage → 零基线，不是上一个会话的残留值。
 #[test]
 fn a_switch_without_usage_zeroes_the_counters() {
     let mut app = test_app();
@@ -142,7 +142,7 @@ fn a_switch_without_usage_zeroes_the_counters() {
 }
 
 /// 缓存账本探针的理论水位：事件带 `cache_expected_tokens` 时进 `TurnUsage`，
-/// 不带（旧网关 / 无参照）时是 0——状态栏据此退回今天那一个数字。
+/// 不带（无参照）时是 0——状态栏据此退回今天那一个数字。
 #[test]
 fn the_metrics_event_carries_the_theory_into_the_turn_usage() {
     let mut app = test_app();

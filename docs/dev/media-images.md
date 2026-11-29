@@ -192,12 +192,12 @@ app/images/media.rs：屏幕上有、本机没有、也没在飞 → AppIntent::
 - **只抓屏幕上的**：打开一个 50 张图的老会话不会立刻发 50 个 GET，滚到哪抓到哪（内容寻址 ⇒ 抓到的
   永远同一份字节，丢掉再抓与一直留着等价）。
 - **提交路径不抓网**：本机的压缩产物在上传之前就能算出它将要得到的 `id`（`id = sha256(bytes)`，
-  见 `protocol/media.rs::predicted_ref`），所以 pending 气泡立刻有图、promote 之后命中同一份编码缓存。
+  见 `protocol/media.rs::predicted_ref`），所以 pending 气泡立刻有图、提交之后命中同一份编码缓存。
 
 ## 事件与序列化面
 
 - `ToolCallResultEvent.tool_media: list[dict]`（`MediaRef.model_dump()` 列表）——只服务
-  直播 / 前端渲染 / probe 断言；字节永不进事件。
+  直播 / 前端渲染 / probe 断言；字节永不进事件。该键必填（空表 = 没有媒体）。
 - `serialize_message(msg)["media"]`：`SyncSessionEvent`（重放）与直播共用同一投影——
   **重放 == 直播**。`history.jsonl` 里 tool 记录的 `media` 数组就是同一份引用。
 

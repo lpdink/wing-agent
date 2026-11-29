@@ -184,7 +184,7 @@ pub fn tool_call(tool_call_id: &str, tool_name: &str, args: Value) -> Value {
 
 pub fn tool_call_result(tool_call_id: &str, tool_name: &str, result: &str, success: bool) -> Value {
     json!({
-        "type": "tool_call_result",
+        "type": "tool_call_result", "tool_media": [],
         "tool_call_id": tool_call_id,
         "tool_name": tool_name,
         "tool_args": {},
@@ -200,7 +200,7 @@ pub fn diff_content(
     new_text: &str,
 ) -> Value {
     json!({
-        "type": "diff_content",
+        "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
         "tool_call_id": tool_call_id,
         "path": path,
         "old_text": old_text,
@@ -236,28 +236,38 @@ pub fn done() -> Value {
 }
 
 pub fn interrupted() -> Value {
-    json!({"type": "interrupted"})
+    json!({"type": "interrupted", "dropped_request_ids": []})
 }
 
-/// Bash 危险命令确认形态的 `ask`（`choices` = y/n/yolo，`required`）。
-pub fn bash_ask(tool_call_id: &str, question: &str) -> Value {
+/// 单选题形态的 `ask`（危险命令确认在 latest 线上的形状：单题 + 单选选项）。
+pub fn single_choice_ask(
+    tool_call_id: &str,
+    header: &str,
+    question: &str,
+    options: &[&str],
+) -> Value {
     json!({
         "type": "ask",
         "tool_call_id": tool_call_id,
-        "question": question,
-        "choices": ["y", "n", "yolo"],
-        "required": true,
+        "questions": [{
+            "id": "confirm",
+            "header": header,
+            "question": question,
+            "multiSelect": false,
+            "options": options
+                .iter()
+                .map(|label| json!({"label": label, "description": ""}))
+                .collect::<Vec<_>>(),
+        }],
     })
 }
 
-/// AskUserQuestion 形态的 `ask`（`questions` 非空即走问答路径）。
+/// AskUserQuestion 形态的 `ask`。
 pub fn questions_ask(tool_call_id: &str, questions: Value) -> Value {
     json!({
         "type": "ask",
         "tool_call_id": tool_call_id,
         "questions": questions,
-        "choices": [],
-        "required": false,
     })
 }
 
@@ -342,6 +352,7 @@ pub fn sync_session(session_id: &str, messages: Value, events: Value) -> Value {
             "session_id": session_id,
             "status": "idle",
             "messages": messages,
+            "pending_user_messages": [],
             "events": events,
         }),
     )

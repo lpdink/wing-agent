@@ -179,7 +179,7 @@ fn main() {
             // 两个姿态各来一张：待机标准姿势 / 干活飞行。
             draw(96, height, empty, None, false, 0, plain, facts, &mut out);
             draw(96, height, empty, None, true, 0, plain, facts, &mut out);
-            // 会话事实缺席的样子（0/0 或老网关）。
+            // 会话事实缺席的样子（0/0 或无快照）。
             draw(96, height, empty, None, false, 0, plain, None, &mut out);
             // 开屏版面：同一块，空会话（居中）vs 有消息（顶对齐）。
             if height == 0 {

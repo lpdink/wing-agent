@@ -1,14 +1,12 @@
 //! 左列锚点：业务分组（[`SettingGroup`]）→ 面板的导航单元。
 //!
 //! 分组的**声明**在后端（`config/groups.py` → `GET /api/settings/schema` 的 `groups[]`）
-//! 与 Rust 侧的 Interface 根（`config/catalog.rs::interface_groups()`）；本模块只做三件
+//! 与 Rust 侧的 Interface 根（`config/catalog.rs::interface_groups()`）；本模块只做两件
 //! 纯函数的事：
 //!
 //! 1. 把两份声明拼成一张**有序**锚点表（Gateway 的组在前、Interface 的组在后）；
 //! 2. 把成员收敛成 catalog 里真实存在的 root 子节点（按声明序，幻影成员丢掉）；
-//! 3. 老网关兜底：没有 `groups[]` 时按 root 子节点的 `section` 推导（[`derive_groups`]）。
-//!    这条**策略**住在这里而不是协议镜像层（`wing-api-client`）：那一层只镜像后端发的东西，
-//!    "后端没发时前端怎么办"是面板自己的事。
+//!    没被任何组认领的顶层键收进一个兜底锚点（手写的未分组键不能在界面里消失）。
 //!
 //! 前端**不许**硬编码组名 / 顺序 / 成员：这张表就是左列的全部事实。
 
@@ -25,7 +23,7 @@ use super::doc::Root;
 pub struct GroupAnchor {
     /// 这一组属于哪个根（决定右栏读哪份文档 / 哪棵目录）。
     pub root: Root,
-    /// 稳定标识（后端 `groups[].id`；兜底推导时是合成 id）。
+    /// 稳定标识（后端 `groups[].id`；孤儿兜底锚点是合成 id）。
     pub id: String,
     /// 显示名。
     pub title: String,
@@ -77,20 +75,9 @@ pub(crate) fn build_anchors(
 
 /// 一个根的分组 → 锚点（成员收敛到真实存在的 root 子节点，顺序 = 声明序）。
 fn anchors_of(root: Root, catalog: &SettingNode, groups: &[SettingGroup]) -> Vec<GroupAnchor> {
-    let declared = if groups.is_empty() {
-        // 老网关不发 groups[]：按 section 推导（连续的同一 section 合成一组）。
-        let prefix = match root {
-            Root::Gateway => "gateway:",
-            Root::Interface => "interface:",
-        };
-        derive_groups(catalog, prefix)
-    } else {
-        groups.to_vec()
-    };
-
     let mut anchors: Vec<GroupAnchor> = Vec::new();
     let mut covered: Vec<String> = Vec::new();
-    for group in &declared {
+    for group in groups {
         let members: Vec<String> = catalog
             .children
             .iter()
@@ -127,33 +114,6 @@ fn anchors_of(root: Root, catalog: &SettingNode, groups: &[SettingGroup]) -> Vec
         });
     }
     anchors
-}
-
-/// 老网关兼容：没有 `groups[]` 时，从 root 直接子节点的 `section` 推导分组。
-///
-/// 连续的同一 `section` 合成一组（顺序 = 声明序）；没有 `section` 的节点各自成组
-/// （标题回落键名）。它只是"别把界面画塌"的兜底，语义权威始终是后端那张表。
-///
-/// `id_prefix` 用来隔开两个根的 id 命名空间（`gateway:` / `interface:`）——id 只在
-/// 锚点表内部用于"重算后回到同一组"，撞上会锚到错的栏。
-pub(crate) fn derive_groups(root: &SettingNode, id_prefix: &str) -> Vec<SettingGroup> {
-    let mut groups: Vec<SettingGroup> = Vec::new();
-    for child in &root.children {
-        let title = child.section.clone().unwrap_or_else(|| child.key.clone());
-        if let Some(last) = groups.last_mut()
-            && last.title == title
-        {
-            last.members.push(child.key.clone());
-            continue;
-        }
-        groups.push(SettingGroup {
-            id: format!("{id_prefix}{}", groups.len()),
-            title,
-            doc: child.section_doc.clone().unwrap_or_default(),
-            members: vec![child.key.clone()],
-        });
-    }
-    groups
 }
 
 /// 这一组的成员节点（右栏要渲染的子树；按声明序，取不到的成员跳过）。
@@ -228,21 +188,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_groups_fall_back_to_sections() {
-        let mut catalog = fx::sample_catalog();
-        catalog.children[0].section = Some("Providers".into());
-        catalog.children[1].section = Some("Net".into());
-        catalog.children[2].section = Some("Net".into());
-        let anchors = anchors_of(Root::Gateway, &catalog, &[]);
-        assert_eq!(
-            anchors.iter().map(|a| a.title.clone()).collect::<Vec<_>>(),
-            ["Providers", "Net", "extra_body"],
-            "连续的同一 section 合成一组；没有 section 的各自成组"
-        );
-        assert_eq!(anchors[1].members, ["gateway", "tools"]);
-    }
-
-    #[test]
     fn interface_anchors_are_appended_after_the_gateway_ones() {
         let gateway = fx::sample_catalog();
         let interface = fx::interface_catalog();
@@ -282,44 +227,23 @@ mod tests {
     }
 
     #[test]
-    fn sections_are_derived_into_groups_for_an_old_gateway() {
-        let mut catalog = fx::sample_catalog();
-        catalog.children[0].section = Some("Providers".into());
-        catalog.children[0].section_doc = Some("至少一个".into());
-        catalog.children[1].section = Some("Net".into());
-        catalog.children[2].section = Some("Net".into());
-        let derived = derive_groups(&catalog, "gateway:");
-        assert_eq!(
-            derived
-                .iter()
-                .map(|group| (group.id.clone(), group.title.clone(), group.members.clone()))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    "gateway:0".into(),
-                    "Providers".into(),
-                    vec!["providers".to_string()]
-                ),
-                (
-                    "gateway:1".into(),
-                    "Net".into(),
-                    vec!["gateway".to_string(), "tools".to_string()]
-                ),
-                (
-                    "gateway:2".into(),
-                    "extra_body".into(),
-                    vec!["extra_body".to_string()]
-                ),
-            ],
-            "连续的同一 section 合成一组；没有 section 的用键名当标题"
-        );
-        assert_eq!(derived[0].doc, "至少一个", "doc 回落 section_doc");
-    }
-
-    #[test]
     fn an_empty_catalog_yields_no_anchor() {
         let catalog = fx::root(vec![]);
         assert!(anchors_of(Root::Gateway, &catalog, &fx::sample_groups()).is_empty());
-        assert!(anchors_of(Root::Gateway, &catalog, &[]).is_empty());
+    }
+
+    /// 没有声明分组时只剩兜底锚点：未分组键一个都不许消失，但也不按 `section` 猜分组。
+    #[test]
+    fn undeclared_groups_yield_only_the_fallback_anchor() {
+        let mut catalog = fx::sample_catalog();
+        catalog.children[0].section = Some("Providers".into());
+        let anchors = anchors_of(Root::Gateway, &catalog, &[]);
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].title, "Gateway", "兜底锚点用根名");
+        assert_eq!(
+            anchors[0].members,
+            ["providers", "gateway", "tools", "extra_body"],
+            "顶层键按声明序收进同一个兜底锚点"
+        );
     }
 }

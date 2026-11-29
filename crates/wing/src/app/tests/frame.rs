@@ -418,7 +418,7 @@ fn test_the_composer_claim_reads_the_modal_lane_guard() {
     assert_eq!(app.pointer_owner(at.0, at.1), Some(PointerOwner::Composer));
 
     // A keyboard-owning modal: the same position drops out of the chain …
-    app.register_ask_panel(required_choice_panel("ask-req", &["one", "two"]));
+    app.register_ask_panel(single_choice_panel("ask-req", &["one", "two"]));
     draw(&mut app, &mut terminal);
     assert!(
         app.composer_pointer_blocked(),

@@ -11,7 +11,7 @@
 //! markdown image keeps its existing link rendering, cell for cell. Nothing is queued and no file
 //! is read. There is no third tier.
 //!
-//! **Degradation ladder** (everything but the last row is the legacy link path): off / no
+//! **Degradation ladder** (everything but the last row renders the plain link path): off / no
 //! protocol / probe failed → metadata unknown (probe in flight) → metadata unavailable (missing,
 //! corrupt, oversized, worker died) → metadata known but encode pending / failed, which shows the
 //! anchor box with its caption, never a blank hole → ready, the picture over the box.

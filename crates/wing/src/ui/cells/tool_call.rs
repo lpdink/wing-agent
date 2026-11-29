@@ -1266,7 +1266,8 @@ mod tests {
     fn test_ask_user_no_args_in_header() {
         let block = ToolCallBlock::new(
             "AskUserQuestion".into(),
-            json!({"question": "Which?", "choices": ["A", "B"]}),
+            json!({"questions": [{"id": "q1", "question": "Which?",
+                                  "options": [{"label": "A"}, {"label": "B"}]}]}),
             "tc7".into(),
         );
         let text = lines_text(&block.to_lines(&p(), 10));

@@ -167,7 +167,7 @@ pub fn splash_pad(screen_h: u16, block_h: u16, reserved: u16) -> u16 {
 /// 开屏时紧贴在像素名牌下面 —— 那里没有它的位置。
 ///
 /// 现在它是**身份行的一段**（[`identity_line`]）：它和版本 / commit 同为「这个会话
-/// 是什么」，所以同在一行。什么都没加载（0/0、老网关）时它整段消失，身份行退成
+/// 是什么」，所以同在一行。什么都没加载（0/0、无快照）时它整段消失，身份行退成
 /// `wing · dev · <commit>` —— 行数不变，名牌高度因此仍不随 sync 变化。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionFacts {
@@ -992,7 +992,7 @@ mod tests {
         // 只有一类加载物时另一类不出现。
         assert_eq!(parts(facts(0, 3)), ["3 rules"]);
         assert_eq!(parts(facts(3, 1)), ["3 skills", "1 rule"]);
-        assert!(parts(None).is_empty(), "老网关：没有段");
+        assert!(parts(None).is_empty(), "无快照：没有段");
         assert!(parts(facts(0, 0)).is_empty(), "0/0：没有段");
     }
 
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[test]
     fn nothing_loaded_keeps_the_header_height() {
-        // 事实缺席（0/0 / 老网关）时身份行退成 `wing · dev · <commit>`：**行数不变**，
+        // 事实缺席（0/0 / 无快照）时身份行退成 `wing · dev · <commit>`：**行数不变**，
         // header 的高度因此在任何宽度档里都不随 sync 变化（Full 档由海鸥的画盒定，
         // Compact 档由文字列定），sync 到达时下方内容不会跳一行。
         let mut w = welcome();
@@ -1138,7 +1138,7 @@ mod tests {
         );
         assert!(
             w.needs_rebuild(Viewport::width_only(120), settled, false, true, None),
-            "老网关 / 清空事实也要重建"
+            "无快照 / 清空事实也要重建"
         );
     }
 

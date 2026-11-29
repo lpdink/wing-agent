@@ -224,8 +224,8 @@ impl ModelPanel {
 
     /// The session's active model as the card's title bar wants it:
     /// `(display label, provider)` of the marked row. `None` when no row is
-    /// marked (legacy session / identify miss) — the card then shows a plain
-    /// border rather than inventing a model.
+    /// marked (identify miss) — the card then shows a plain border rather than
+    /// inventing a model.
     pub fn current_mark(&self) -> Option<(&str, &str)> {
         self.sources.iter().enumerate().find_map(|(page, group)| {
             let detail = group.models.get(self.committed_at(page)?)?;
@@ -491,7 +491,7 @@ mod tests {
     }
 
     /// The card's title status: the marked row's display label and its
-    /// provider — `None` when nothing is marked (legacy session / id miss).
+    /// provider — `None` when nothing is marked (id miss).
     #[test]
     fn current_mark_is_the_committed_row_and_its_provider() {
         let panel = ModelPanel::new(same_name_sources(), Some("only-b"));

@@ -103,7 +103,7 @@ pin 与注意力**刻意不对称**：pin 只在兄弟组内说话（见下）�
 保证「用户自己开的会话永远在根层」，逐出与否是后端的记账，不是导航要看的东西）。
 
 **存活闭包**（只服务 `wing ps` 的默认口径）：`kept(r) = live(r) ∨ pinned(r) ∨ ∃ 子 c:
-kept(c)`，其中 `live = status != inactive`、状态未知（用量报告等降级来源）按存活处理。
+kept(c)`，其中 `live = status != inactive`、状态未知（用量报告未带）按存活处理。
 闭包在那里是必要的：否则一个已逐出的父任务凭空消失，「层 = 任务」退化成「一堆散点 crew
 升格成根」。`Forest::level_live(scope)` = `level(scope)` ∩ 保留集（`wing ps --all` 用
 `level(scope)`）。

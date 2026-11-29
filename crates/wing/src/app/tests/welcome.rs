@@ -578,7 +578,7 @@ fn the_start_screen_shows_session_facts_in_the_nameplate() {
     app.handle_event(crate::protocol::WingEvent::SyncSession(SessionSnapshot {
         session_id: "test-session".into(),
         messages: vec![],
-        pending_user_messages: None,
+        pending_user_messages: Vec::new(),
         tool_execution_timings: Default::default(),
         uncommitted: None,
         uncommitted_tools: vec![],
@@ -626,7 +626,7 @@ fn the_start_screen_shows_session_facts_in_the_nameplate() {
     assert!(app.chat.cells.is_empty(), "transcript 里不该有任何 cell");
     let height = app.chat.header_lines().len();
 
-    // 老网关（没有 agent 快照）：身份行退成品牌 + 版本，名牌高度不变。
+    // 没有 agent 快照：身份行退成品牌 + 版本，名牌高度不变。
     let mut app = test_app();
     app.handle_event(sync_event(vec![], None, vec![], vec![], None));
     let body = frame_body(&mut app, 100, 30);

@@ -426,6 +426,7 @@ fn an_ask_panel_keeps_its_reserved_key_contract() {
         vec![],
         vec![json!({
             "type": "ask",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-1",
             "questions": [{"id": "q", "header": "h", "question": "q?", "options": [{"label": "a"}]}],
         })],
@@ -472,6 +473,7 @@ fn paste_is_dropped_before_it_can_reach_a_queued_ask() {
         vec![],
         vec![json!({
             "type": "ask",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-paste",
             "questions": [{
                 "id": "q1",
@@ -521,9 +523,13 @@ fn an_ask_arriving_while_the_panel_is_open_waits_in_the_queue() {
         vec![],
         vec![json!({
             "type": "ask",
+            "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-9",
-            "choices": ["y", "n"],
-            "required": true,
+            "questions": [{
+                "id": "q1",
+                "question": "proceed?",
+                "options": [{"label": "y"}, {"label": "n"}],
+            }],
         })],
         None,
     ));
@@ -544,9 +550,11 @@ fn an_ask_arriving_while_the_panel_is_open_waits_in_the_queue() {
         .count();
     assert_eq!(sent, 0, "面板开着时不该答 ask");
 
-    // 关面板 → 队列前端接管（照旧的行为）。
+    // 关面板 → 队列前端接管（照旧的行为）。Enter 提交选中的选项并进确认页，
+    // 第二个 Enter 才是 Submit。
     app.close_settings_panel(false);
     assert_eq!(app.modal_owner(), Some(ModalOwner::AskPanel));
+    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Enter);
     let sent = app
         .drain_intents()
@@ -559,7 +567,7 @@ fn an_ask_arriving_while_the_panel_is_open_waits_in_the_queue() {
             } => Some((content, tool_call_id)),
             _ => None,
         });
-    assert_eq!(sent, Some(("y".to_string(), Some("ask-9".into()))));
+    assert_eq!(sent, Some(("q1: y".to_string(), Some("ask-9".into()))));
 }
 
 // ── 3. overlay 的绘制落点 + 三者处置 ────────────────────
@@ -1113,7 +1121,7 @@ fn a_save_that_lost_secrets_reports_the_backend_warnings() {
         "回执压在面板下面：toast 要指出还有说明可看"
     );
 
-    // 没有 warnings 的响应不产生这一行（老网关 / 一切正常）。
+    // 没有 warnings 的响应不产生这一行（一切正常）。
     let mut app = app_with_settings_panel();
     app.settle_gateway_save(GatewaySaveReport::Saved(settings_response(
         true,

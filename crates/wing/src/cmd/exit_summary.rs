@@ -33,8 +33,8 @@ const LEDGER_TIMEOUT: Duration = Duration::from_secs(2);
 /// 退出时向网关要一次用量账本的结果。
 ///
 /// 三态分开：`Reported` 才是完整摘要；`Unreported`（网关可达但没有这个
-/// 字段——旧网关）与 `Unreachable`（请求失败 / 超时 / 会话已不在）都降级，
-/// 但注记不同——把三种成因写成同一句「网关不可达」是误导。
+/// 字段）与 `Unreachable`（请求失败 / 超时 / 会话已不在）都降级，但注记不同
+/// ——把三种成因写成同一句「网关不可达」是误导。
 pub enum Ledger {
     Reported(SessionUsage),
     Unreported,
@@ -421,7 +421,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_ledger_names_the_reason_it_cannot_report() {
-        // 旧网关：接口 200 但没有 usage 字段。
+        // 接口 200 但没有 usage 字段（无账本可报）。
         let base = spawn_stub(
             r#"{"model":"m","api_url":"http://x","tools":[],"total_tokens":0,
                 "context_window_tokens":0,"thinking":false,"yolo":false,

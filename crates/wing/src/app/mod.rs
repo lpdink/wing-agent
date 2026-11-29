@@ -90,7 +90,6 @@ use self::turn_state::TurnState;
 
 use crate::config::AppConfig;
 use crate::config::ThemePalette;
-use crate::shared::panels::ask::PanelMode;
 
 /// Threshold for wide-mode status bar (shows cumulative usage details).
 const WIDE_THRESHOLD: u16 = 100;
@@ -134,7 +133,6 @@ pub struct App {
     pub input: InputArea,
     pub session_id: String,
     session_sidebar: session_sidebar::SessionSidebar,
-    user_input_sync: bool,
     /// The subscribed session whose view has yet to be applied.
     pending_session_snapshot: Option<PendingSessionSnapshot>,
     history_incomplete: bool,
@@ -190,9 +188,8 @@ pub struct App {
     /// `/compact`。后端另有权威判据（非 idle 一律 409）——这里只管"用户看得见、
     /// 不会白等"的交互面。
     compacting: bool,
-    /// Queued ask panels (every ask — the retired Bash confirmation included;
-    /// see `AskPanel::from_ask`). Concurrent asks queue up; the front entry is
-    /// the active one.
+    /// Queued ask panels (one per pending ask, built by `AskPanel::new`).
+    /// Concurrent asks queue up; the front entry is the active one.
     ask_panels: std::collections::VecDeque<crate::shared::panels::ask::AskPanel>,
     /// `/model` selection panel (None = closed). Modal while open.
     model_panel: Option<crate::shared::panels::picker::ModelPanel>,
@@ -227,7 +224,7 @@ pub struct App {
     images: Images,
     /// 这个会话加载的 skills / rules 数量 —— 名牌右列身份行的一段。
     ///
-    /// 由 SyncSession 的 agent 快照写入（`None` = 老网关 / 还没同步到），
+    /// 由 SyncSession 的 agent 快照写入（`None` = 还没同步到），
     /// 读它的只有 [`App::sync_welcome`]：它曾是 transcript 顶部一条 system
     /// 消息，现在归名牌（见 [`crate::ui::welcome::SessionFacts`]）。
     session_facts: Option<SessionFacts>,
@@ -323,7 +320,6 @@ impl App {
             session_sidebar: session_sidebar::SessionSidebar::new(
                 config.layout.session_sidebar.default_open,
             ),
-            user_input_sync: false,
             pending_session_snapshot: None,
             history_incomplete: false,
             recover_live_only: false,
@@ -637,15 +633,10 @@ impl App {
     fn sync_program_status(&mut self) {
         match self.ask_panels.front() {
             Some(panel) => {
-                // The retired Bash confirmation is an approval gate; every
-                // other interactive ask is a question. (`Notice` never enters
-                // the queue — it is not interactive.)
-                let kind = match panel.mode {
-                    PanelMode::RequiredChoice => BlockKind::Permission,
-                    PanelMode::Question | PanelMode::Notice => BlockKind::Question,
-                };
+                // Every ask blocks on a typed answer; the wire carries no
+                // approval/question distinction.
                 let msg = panel.notify_text();
-                self.set_program_status(State::Blocked(kind), Some(&msg));
+                self.set_program_status(State::Blocked(BlockKind::Question), Some(&msg));
             }
             None => {
                 let state = if self.turn.working {

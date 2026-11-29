@@ -27,8 +27,6 @@ enum Mode {
     Unusable,
     /// 正常：`valid=true`。
     Usable,
-    /// 设置状态响应缺少 `valid` 等字段。
-    Legacy,
     /// 健康端点声明了另一个服务。
     OtherService,
 }
@@ -78,7 +76,6 @@ async fn handle_conn(mut stream: TcpStream, (mode, requests): (Mode, Requests)) 
                     r#"{"valid":true,"setup_mode":false,"fingerprint":"fp-1","problems":[]}"#
                         .to_string()
                 }
-                Mode::Legacy => "{}".to_string(),
             },
             "/api/settings/get" => r#"{"values":{},"secrets":{},"fingerprint":"fp-1",
                  "problems":[],"setup_mode":true,"config_path":"/tmp/wing-e2e/core/config.yaml"}"#
@@ -199,23 +196,6 @@ async fn invalid_api_key_stops_both_frontends_after_health() {
         );
         stub.assert_requests(&["/api/health", "/api/health"][..=index]);
     }
-}
-
-#[tokio::test]
-async fn acp_attempts_websocket_after_a_legacy_status_response() {
-    let stub = Stub::start(Mode::Legacy, "acp-legacy-status").await;
-    let (code, stdout, stderr) = run_wing(&["acp"], &stub.home).await;
-
-    assert_eq!(code, 1, "{stderr}");
-    assert!(stdout.is_empty(), "{stdout:?}");
-    let ws_url = format!("ws://127.0.0.1:{}/ws", stub.port);
-    assert!(
-        stderr.starts_with(&format!(
-            "wing error: failed to connect to gateway at {ws_url}:"
-        )),
-        "{stderr}"
-    );
-    stub.assert_requests(&["/api/health", "/api/settings/status", "/ws"]);
 }
 
 #[tokio::test]

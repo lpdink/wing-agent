@@ -132,9 +132,9 @@ async fn run_ps_watch(
 /// Entry point for `wing info`.
 ///
 /// The human view appends a `usage:` block read from the audit flow (one
-/// `/api/usage` request). It is **optional by design**: an old gateway, a failed
-/// request or a session that predates the flow never break the main output —
-/// the block is omitted (or degrades to the ledger line), never a row of zeros.
+/// `/api/usage` request). It is **optional by design**: a failed request or a
+/// session without readings never breaks the main output — the block is omitted
+/// (or degrades to the ledger line), never a row of zeros.
 pub async fn run_info(session_id: &str, json: bool) -> ExitCode {
     let http = match common::connect().await {
         Ok(client) => client,
@@ -200,7 +200,7 @@ async fn fetch_usage_block(http: &GatewayApiClient, session_id: &str) -> Option<
 /// `auto` means "ask the terminal"; that question reads stdin and writes stdout,
 /// so it is asked **only** when the answer can change what reaches the screen —
 /// i.e. when the human table carries colour at all. `--json`, a pipe, `NO_COLOR`
-/// or a `dumb` terminal print no ANSI inks, so `auto` resolves to `Wing` unprobed.
+/// or a `dumb` terminal print no ANSI inks, so `auto` resolves to `Dark` unprobed.
 fn terminal_palette(out: &TableOutput, json: bool) -> ThemePalette {
     let colors = AppConfig::load().colors;
     let detected = if out.color && !json && colors.preset == ColorPreset::Auto {
@@ -457,9 +457,9 @@ fn passes_flag_filters(session: &SessionInfo, parent: Option<&str>, tags: &[Stri
 ///   are often archived), so the inactive-drop does not apply.
 /// - With `parent` given: keep the parent's **direct children**, inactive
 ///   included (same rationale as `tags` — lineage is a long-term fact). The
-///   gateway already applied `?parent=`; the re-check covers a gateway that
-///   predates the parameter and answered with the full list (a documented
-///   superset), so `--parent` means the same thing everywhere.
+///   gateway already applied `?parent=`; the re-check also covers a response
+///   that still contains the full list (a documented superset), so `--parent`
+///   means the same thing everywhere.
 /// - Without either: `all=true` keeps everything; otherwise drop `inactive`
 ///   — except **pinned** sessions, which the flat / tree / `--json` row sets
 ///   keep on purpose (pin means "keep this one in sight", and what you pin is
@@ -644,7 +644,7 @@ fn last_text(row: &SessionRow<'_>, now: NaiveDateTime) -> String {
 }
 
 /// The model cell: display name first, then the call name, then the id
-/// (`-` when the gateway sent none of them — an old gateway omits all four).
+/// (`-` when the gateway sent none of them).
 ///
 /// Blank values are treated as absent (a gateway that sends `""` does not
 /// mean "the model is called nothing"), and the winner is flattened to one
@@ -995,7 +995,7 @@ mod tests {
     /// 模型列的回落链：展示名 → 调用名 → 引用词 → `-`。
     ///
     /// 展示名是展示素材（未声明时网关发 null），调用名是"实际跑的是什么"，
-    /// 引用词是身份——三者都没有（旧网关）才回落到 `-`。
+    /// 引用词是身份——三者都没有才回落到 `-`。
     #[test]
     fn model_text_falls_back_display_name_then_name_then_id() {
         let full = with_model(
@@ -1021,7 +1021,7 @@ mod tests {
         let id_only = with_model(full.clone(), Some("ds-flash"), None, None, None);
         assert_eq!(model_text(&id_only), "ds-flash");
 
-        // 旧网关 / 全缺 → `-`。
+        // 全缺 → `-`。
         assert_eq!(model_text(&session("b", "inactive", &[])), "-");
 
         // 空串 / 纯空白不算"有值"（网关发的空展示名不能吃掉调用名）。
@@ -1091,7 +1091,7 @@ mod tests {
         assert!(widths[0] <= 100, "{widths:?}");
     }
 
-    /// 没有模型素材的会话（旧网关 / 未解析）在模型列显示 `-`，而不是空单元格。
+    /// 没有模型素材的会话（未解析）在模型列显示 `-`，而不是空单元格。
     #[test]
     fn sessions_table_shows_a_dash_without_model_material() {
         let sessions = vec![session("20261009-210702-217d85f2", "idle", &[])];
