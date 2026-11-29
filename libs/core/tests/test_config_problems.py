@@ -33,6 +33,7 @@ from wing.config.problems import (
     provider_model_problems,
     unknown_model_message,
 )
+from wing.config.document import locate_problems
 from wing.config.spec import WING_META_KEY, setting_meta
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -83,6 +84,21 @@ def _typed(providers: list[ProviderConfig], agents: list[AgentConfig]) -> Config
 # ─────────────────────────────────────────────────────────────────────────────
 # 合法配置：没有问题（attribute 路径 + dict 路径）
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_string_model_declaration_hint_points_at_the_object_form() -> None:
+    """`models: ["dfmodel"]` 的报错：文案照搬 pydantic，hint 给出改法。
+
+    latest-only 之后字符串形态不再是合法声明——这是破坏性变更，用户看到的不能只是
+    「Input should be a valid dictionary」。
+    """
+    problems = locate_problems(_raw([_provider(models=["dfmodel"])], []))
+
+    assert problems, "字符串形态的模型声明必须产出一条问题"
+    problem = problems[0]
+    assert problem.path == "providers[0].models[0]"
+    assert "ModelSpec" in problem.message  # 加载期文案 = pydantic 原文，逐字不改
+    assert problem.hint is not None and "name: dfmodel" in problem.hint
 
 
 def test_valid_config_has_no_problems() -> None:

@@ -717,7 +717,15 @@ def _translate_errors(
         info = _loc_info(loc)
         path = info.path
         translated.append(
-            (info, ConfigProblem(path=path or None, kind=kind, message=message))
+            (
+                info,
+                ConfigProblem(
+                    path=path or None,
+                    kind=kind,
+                    message=message,
+                    hint=_hint_for(err, info),
+                ),
+            )
         )
 
     # union 分支试错（loc 末段是成员标签）只在**该分支没有更精确的错误**时才保留：
@@ -734,6 +742,26 @@ def _translate_errors(
         for info, problem in translated
         if not (info.is_branch and info.group in precise_groups)
     ]
+
+
+def _hint_for(err: Mapping[str, Any], info: _LocInfo) -> str | None:
+    """形态错误的可操作建议（只进面板 footer / CLI 提示，不进加载期文案）。
+
+    今天只覆盖一条：``providers[].models[]`` 里的字符串项——这是 latest-only 之后
+    唯一「写法变了」的高频错误，pydantic 原文只说了「应该是对象」，没说该写什么。
+    """
+    if err.get("type") != "model_type" or not isinstance(err.get("input"), str):
+        return None
+    if info.group is not None:
+        return None
+    parts = info.path.split(".")
+    if (
+        len(parts) == 2
+        and parts[0].startswith("providers[")
+        and parts[1].startswith("models[")
+    ):
+        return "模型声明只接受对象形态：把 `- dfmodel` 写成 `- name: dfmodel`（id 缺省 = 调用名）"
+    return None
 
 
 def _clean_message(err: Mapping[str, Any]) -> str:
