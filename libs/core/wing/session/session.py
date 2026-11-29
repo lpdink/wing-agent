@@ -1167,6 +1167,7 @@ class Session:
                 f"Session {self._session_id}: model record not persisted ({e}); "
                 "switch stays in effect for this process"
             )
+            # 已加载会话按 agent 的生效模型投影。
             self._list_changed()
 
     # ── 持久状态还原（构造时统一应用）─────────────

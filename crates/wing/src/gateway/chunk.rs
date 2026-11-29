@@ -489,8 +489,7 @@ mod tests {
 
     #[test]
     fn malformed_list_delta_requests_resync_and_preserves_wire_order() {
-        let changed =
-            r#"{"type":"session_list_changed","generation":7,"seq":1,"upsert":[],"remove":[]}"#;
+        let changed = r#"{"type":"session_list_changed","generation":7,"seq":1,"upsert":[],"remove":[],"archive_changed":null}"#;
         let malformed =
             r#"{"type":"session_list_changed","generation":7,"seq":2,"upsert":null,"remove":[]}"#;
         let mut r = Reassembler::default();

@@ -3,9 +3,8 @@
 """
 Gateway 服务器——生命周期管理器 + EventBus 事件路由。
 
-Gateway 不感知 session_id，只感知 client_id：维护 {client_id: ws} 与
-{ws: client_id} 两张表，subscribe EventBus 后按 EventTarget 转发到对应 ws，
-断连时清理 Gateway 与 EventBus 的路由表。
+聊天事件由 EventBus 按 client_id 路由，网关维护连接映射并在断连时清理路由。
+列表订阅通过 runtime 按会话 ID 读取摘要。
 
 FastAPI app 创建和路由注册在 app.py 中完成（App Factory 模式）。
 """

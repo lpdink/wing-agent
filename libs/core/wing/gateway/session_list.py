@@ -22,7 +22,7 @@ from .protocol import (
 )
 
 _COALESCE_SECONDS = 0.025
-_ROWS_PER_BATCH = 128
+_ROWS_PER_BATCH = 8
 
 
 def _list_row(row: SessionInfo) -> SessionListRow:
@@ -178,7 +178,9 @@ class SessionListWatch:
             remove=remove,
             archive_changed=True if archive_dirty else None,
         )
-        encoded = frame.model_dump_json(ensure_ascii=True)
+        encoded = frame.model_dump_json(
+            ensure_ascii=True, exclude=None if archive_dirty else {"archive_changed"}
+        )
         if len(encoded) > SOFT_LIMIT_BYTES:
             if len(upsert) < 2:
                 return False
@@ -193,7 +195,8 @@ class SessionListWatch:
 
     def _reset_subscription(self, ws: WebSocket) -> None:
         sub = self._connections[ws]
-        assert sub.seq is not None
+        if sub.seq is None:
+            return
         frame = SessionListReset(generation=sub.generation, seq=sub.seq + 1)
         self._send(ws, frame.type, frame.model_dump_json())
         self.unsubscribe(ws, sub.generation)

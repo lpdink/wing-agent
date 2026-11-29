@@ -125,9 +125,7 @@ const MAX_WATCH_DELTAS: usize = 128;
 const MAX_WATCH_BYTES: usize = 16 * 1024 * 1024;
 
 fn valid_list_row(row: &SessionListRow) -> bool {
-    !row.info.id.is_empty()
-        && row.sort_time.is_finite()
-        && SessionStatus::parse(&row.info.status).is_some()
+    !row.info.id.is_empty() && row.sort_time.is_finite()
 }
 
 fn merge_watch_delta(
@@ -176,6 +174,7 @@ pub(super) struct SessionSidebar {
     last_fetch: Option<Instant>,
     active_sessions: bool,
     fetch: Option<ListRequest>,
+    // Explicit invalidation feeds the legacy HTTP polling path.
     refresh_requested: bool,
     consecutive_failures: u32,
     watch_generation: u64,

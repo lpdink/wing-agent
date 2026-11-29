@@ -351,7 +351,6 @@ class SessionListChanged(SessionListGeneration):
     remove: list[str]
     archive_changed: Literal[True] | None = Field(
         default=None,
-        exclude_if=lambda value: value is None,
         description="归档列表发生变化",
     )
 

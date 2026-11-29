@@ -393,7 +393,7 @@ pub struct SessionListDelta {
     pub remove: Vec<String>,
     /// 归档列表已变更，可以重新读取归档条目。
     #[serde(default)]
-    pub archive_changed: bool,
+    pub archive_changed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

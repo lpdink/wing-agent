@@ -261,3 +261,56 @@ async def test_list_snapshot_and_delta_choose_the_same_store_for_duplicate_ids(
     assert [row.name for row in rows] == ["live memory", "cold file"]
     assert all(runtime.read_list_session(row.id) == row for row in rows)
     await live.aclose()
+
+
+@pytest.mark.asyncio
+async def test_list_watch_continues_in_order_after_a_projection_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_list, "_COALESCE_SECONDS", 0)
+    sent: asyncio.Queue = asyncio.Queue()
+    watch = session_list.SessionListWatch(
+        lambda sid: SessionInfo(id=sid),
+        lambda _ws, _kind, payload: sent.put_nowait(json.loads(payload)) or True,
+    )
+    ws = Mock(spec=WebSocket)
+    watch.attach(ws)
+    watch.subscribe(ws, 1, list)
+    ids = [f"session-{i}" for i in range(session_list._ROWS_PER_BATCH + 1)]
+    for sid in ids:
+        watch.changed(sid)
+    first = await asyncio.wait_for(sent.get(), 1)
+    second = await asyncio.wait_for(sent.get(), 1)
+    assert (first["seq"], second["seq"]) == (1, 2)
+    assert [row["id"] for row in first["upsert"] + second["upsert"]] == ids
+    assert len(second["upsert"]) == 1
+    assert "archive_changed" not in first and "archive_changed" not in second
+
+
+@pytest.mark.asyncio
+async def test_list_watch_cancels_queued_changes_and_resets_after_rejected_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_list, "_COALESCE_SECONDS", 0)
+    sent: asyncio.Queue = asyncio.Queue()
+    read = Mock(side_effect=lambda sid: SessionInfo(id=sid))
+
+    def send(_ws: WebSocket, kind: str, payload: str) -> bool:
+        sent.put_nowait(json.loads(payload))
+        return kind == "session_list_reset"
+
+    watch = session_list.SessionListWatch(read, send)
+    ws = Mock(spec=WebSocket)
+    watch.attach(ws)
+    watch.subscribe(ws, 1, list)
+    watch.changed("old")
+    watch.archive_changed()
+    watch.unsubscribe(ws, 1)
+    watch.subscribe(ws, 2, list)
+    watch.changed("new")
+    failed = await asyncio.wait_for(sent.get(), 1)
+    reset = await asyncio.wait_for(sent.get(), 1)
+    read.assert_called_once_with("new")
+    assert "archive_changed" not in failed
+    assert (failed["generation"], failed["seq"]) == (2, 1)
+    assert reset == {"type": "session_list_reset", "generation": 2, "seq": 1}

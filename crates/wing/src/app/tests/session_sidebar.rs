@@ -575,7 +575,7 @@ fn sidebar_watch_commits_early_deltas_and_shares_its_rows_with_picker() {
         seq: 1,
         upsert: vec![watched_row("waiting", "waiting", 2.0)],
         remove: vec!["archived".into()],
-        archive_changed: true,
+        archive_changed: Some(true),
     };
     app.handle_event(WingEvent::SessionListChanged(delta.clone()));
     assert!(!app.apply_watched_session_picker());
@@ -632,7 +632,21 @@ fn sidebar_watch_commits_early_deltas_and_shares_its_rows_with_picker() {
         .unwrap();
     assert_eq!(waiting.status, "inactive");
     app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
-        seq: 4,
+        seq: 3,
+        upsert: vec![watched_row("future", "compacting", 5.0)],
+        remove: Vec::new(),
+        ..delta.clone()
+    }));
+    assert!(app.apply_watched_session_picker());
+    assert!(
+        app.popup
+            .cache
+            .sessions
+            .iter()
+            .any(|row| row.id == "future" && row.parsed_status().is_none())
+    );
+    app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+        seq: 5,
         ..delta
     }));
     assert!(app.session_sidebar.watch_deadline(true).unwrap() > Instant::now());
@@ -671,7 +685,7 @@ fn sidebar_watch_discards_invalid_baselines_and_frames_and_fences_disconnect() {
         Ok(SessionListSnapshot {
             generation: 2,
             seq: 0,
-            sessions: vec![watched_row("bad", "unknown", 3.0)],
+            sessions: vec![watched_row("", "idle", 3.0)],
         }),
         Ok(SessionListSnapshot {
             generation: 3,
@@ -693,7 +707,7 @@ fn sidebar_watch_discards_invalid_baselines_and_frames_and_fences_disconnect() {
                     seq,
                     upsert: Vec::new(),
                     remove: Vec::new(),
-                    archive_changed: false,
+                    archive_changed: None,
                 }));
             }
         }
