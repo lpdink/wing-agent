@@ -1,7 +1,7 @@
 //! 媒体对象的本地规则：id 形态，以及「上传回执」的预测。
 //!
-//! [`MediaRef`] 本身是线格式（本体在 `wing_api_client::models`）；这里只有三条纯函数，
-//! 都是网关契约在客户端的镜像：
+//! [`MediaRef`] 本身是线格式（本体在 `wing_api_client::models`）；这里的纯函数都是网关契约在
+//! 客户端的镜像：
 //!
 //! * [`is_media_id`] —— id 的合法形态（64 位小写 hex）。与网关
 //!   `wing.store.names.validate_media_id` 同一口径，是「这条引用能不能去取字节」的第一道闸门。
@@ -9,6 +9,7 @@
 //!   `id = sha256(bytes)` 落盘（内容寻址），所以本机算出的 id 与响应里的 id **逐字节相同**：
 //!   pending 气泡因此能在上传往返之前就画出图（字节就在手里，见 `ui/chat_view/media.rs`）。
 //! * [`user_media_refs`] —— 历史记录里用户消息媒体的宽容解码（见该函数的 doc）。
+//! * [`tool_media_refs`] —— `tool_call_result.tool_media` 的键必填 / 条目宽容解码。
 
 use std::fmt::Write as _;
 

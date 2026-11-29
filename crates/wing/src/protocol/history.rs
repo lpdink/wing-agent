@@ -100,7 +100,7 @@ impl SessionMessage {
 
     /// Whether the message carries at least one tool call.
     ///
-    /// Absent, `null` and empty list all count as none.`tool_calls` must be a
+    /// Absent, `null` and empty list all count as none. `tool_calls` must be a
     /// non-empty array to count.
     pub fn has_tool_calls(&self) -> bool {
         !self.tool_calls().is_empty()

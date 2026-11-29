@@ -585,7 +585,7 @@ git push -u origin <task>/integration
 | 看待唤醒 / 取消 | `wing watch --list [--all]` / `wing watch --cancel <id>` | 列出 / 取消**全部**触发器（`KIND` 列区分 session / timer；`wing wake --list/--cancel` 完全等价） |
 | 定时自唤醒（心跳） | `wing wake --in 30m -p "..."` / `--every 30m` / `--daily 07:00 --times 7` | 改时间/改 prompt = 取消旧的再建一条 |
 | 克隆自己（继承上下文） | `wing fork $WING_SESSION_ID --at current --json` → `wing run -r <克隆 sid> -p "..."` | `wing branches <sid>` 挑节点；克隆是独立会话、更贵 |
-| 回答在挂的 Ask | `wing asks <sid> --wait 600 --json` → `wing run -r <sid> --tool-call-id <id> -p "<answer>"` | 在挂 Ask 的 tool_call 不在链上，`tail` 看不到 |
+| 回答在挂的 Ask | `wing asks <sid> --wait 600 --json` → `wing run -r <sid> --tool-call-id <id> -p "<header>: <answer>"` | 在挂 Ask 的 tool_call 不在链上，`tail` 看不到 |
 | 会话列表 | `wing ps --json` | 默认过滤 `inactive`（被 pin 的除外）；`--tree` 看血缘树 |
 | 打标 / 读标 / 清标 | `wing tag <sid> scheduler task=<task>` / `wing tag <sid> --remove <tag>` / `wing tag <sid>` | 幂等；不唤醒逐出会话；`--json` 可解析 |
 | 标签清点 | `wing tag --list` | 全局标签 + 计数（含 inactive） |

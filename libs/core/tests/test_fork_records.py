@@ -466,7 +466,7 @@ class TestForkUsageBoundary:
 
 class TestForkCopiesCanonicalShape:
     def test_source_records_are_canonicalised_on_copy(self):
-        """复制出的子记录走规范形（派生扁平字段与顶层 null 都不搬进子会话）。
+        """复制出的子记录走规范形（顶层 null 不搬进子会话）。
 
         fork 直接复用源记录的原始 dict（不经 ``_to_record``）——不过规范形这
         一道，冗余字段会被逐字节搬进子会话，越 fork 越多。
@@ -476,9 +476,6 @@ class TestForkCopiesCanonicalShape:
         source = [
             {
                 "role": "assistant",
-                "content": "hi",
-                "reasoning_content": "hmm",
-                "tool_calls": [{"id": "c1", "name": "Bash", "arguments": {}}],
                 "content_blocks": [{"type": "text", "text": "hi"}],
                 "parent_uuid": None,
                 "uuid": "u1",
@@ -493,14 +490,45 @@ class TestForkCopiesCanonicalShape:
         ]
         first, second = _remap_record_uuids(source)
 
-        for key in ("content", "reasoning_content", "tool_calls"):
-            assert key not in first, key
         assert "parent_uuid" not in first  # null 不写
         assert first["ts"] == "2026-01-01T00:00:00"  # 其余字段原样
         # 只有 assistant 剥派生字段：user 的 content 是存储值，原样带走
         assert second["content"] == "hello"
         # 源 dict 未被就地改写（记录对读取方只读）
-        assert source[0]["content"] == "hi"
+        assert source[0]["content_blocks"] == [{"type": "text", "text": "hi"}]
+
+    def test_unreadable_flat_assistant_is_dropped_with_its_tool(self, caplog):
+        """旧扁平 assistant 记录不复制成空壳；配对的 tool 记录一起丢掉。"""
+        from wing.session.manager import _remap_record_uuids
+
+        source = [
+            {
+                "role": "assistant",
+                "content": "old flat answer",
+                "tool_calls": [{"id": "call-1", "name": "Bash", "arguments": {}}],
+                "uuid": "u1",
+                "ts": "2026-01-01T00:00:00",
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call-1",
+                "content": "result",
+                "uuid": "u2",
+                "ts": "2026-01-01T00:00:01",
+            },
+            {
+                "role": "user",
+                "content": "keep me",
+                "uuid": "u3",
+                "ts": "2026-01-01T00:00:02",
+            },
+        ]
+        clones = _remap_record_uuids(source)
+        assert [clone["role"] for clone in clones] == ["user"]
+        assert clones[0]["content"] == "keep me"
+        assert any(
+            "history record skipped during fork" in r.message for r in caplog.records
+        )
 
 
 class TestForkDraftFromDerivedContent:
@@ -602,7 +630,7 @@ class TestRemapOutOfPrefixReferences:
         records = [
             {
                 "role": "assistant",
-                "content": "[Compact] summary",
+                "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
                 "uuid": "c1",
                 "unzip_last_uuid": "m1",
                 "usage_boundary_uuid": "outside-prefix",
@@ -624,7 +652,7 @@ class TestRemapOutOfPrefixReferences:
         records = [
             {
                 "role": "assistant",
-                "content": "[Compact] summary",
+                "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
                 "uuid": "c1",
                 "unzip_last_uuid": "m1",
                 "usage_boundary_uuid": "outside-prefix",
@@ -642,7 +670,7 @@ class TestRemapOutOfPrefixReferences:
         records = [
             {
                 "role": "assistant",
-                "content": "[Compact] summary",
+                "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
                 "uuid": "c1",
                 "unzip_last_uuid": "m1",
                 "usage_boundary_uuid": "m2",
@@ -651,7 +679,7 @@ class TestRemapOutOfPrefixReferences:
             {
                 "role": "assistant",
                 "uuid": "m2",
-                "content": "beta reply",
+                "content_blocks": [{"type": "text", "text": "beta reply"}],
                 "parent_uuid": "m1",
             },
         ]

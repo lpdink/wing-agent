@@ -82,6 +82,19 @@ async def test_multi_select_flag_serialized_camel_case():
 
 
 @pytest.mark.asyncio
+async def test_multi_question_answers_keep_the_line_order():
+    ctx = FakeCtx(feedback="配色: 深色\n尺寸: 大")
+    result = await ask_user(
+        [
+            {"id": "color", "header": "配色", "question": "哪种配色？"},
+            {"id": "size", "header": "尺寸", "question": "多大？"},
+        ],
+        ctx,
+    )
+    assert result == "深色\n大"
+
+
+@pytest.mark.asyncio
 async def test_cancel_sentinel_translated():
     ctx = FakeCtx(feedback=ASK_CANCEL_TOKEN)
     result = await ask_user(

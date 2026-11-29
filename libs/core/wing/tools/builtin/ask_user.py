@@ -142,18 +142,18 @@ async def ask_user(
     "Cancel" — the UI always offers a free-form row and a final
     submit/cancel step by itself.
 
-    The user's answers come back as text lines of the form `header: answer`,
-    one line per question (multi-select answers list the chosen labels
-    separated by commas). Questions the user left unanswered come back as
-    `header: (user did not answer)`. If the user cancels, the result is
-    "User cancelled the questions. Proceed with your best judgment."
+    The user's answers come back as text, one line per question in the order
+    asked; the panel's `header: ` prefix is stripped. Multi-select answers
+    list the chosen labels separated by commas. Questions the user left
+    unanswered come back as `(user did not answer)`. If the user cancels, the
+    result is "User cancelled the questions. Proceed with your best judgment."
 
     Args:
         questions: 1-4 questions. Each has an id, a short header, the question
             text, optional 2-4 options, and an optional multiSelect flag.
 
     Returns:
-        The user's answers as `header: answer` text lines.
+        The user's answers, one line per question in the order asked.
     """
     if not questions:
         raise ToolError("At least one question is required.")

@@ -191,7 +191,7 @@ class TestResolveModelDisplayName:
         cfg = _provider(models=[{"name": "dfmodel", "display_name": "DeepSeek-Flash"}])
         assert resolve_model_display_name(cfg, "dfmodel") == "DeepSeek-Flash"
 
-    def test_string_form_has_no_display_name(self):
+    def test_bare_object_has_no_display_name(self):
         cfg = _provider(models=[{"name": "plain"}])
         assert resolve_model_display_name(cfg, "plain") is None
 

@@ -120,7 +120,7 @@ class TestAskEnvelope:
             "- [Color] Which color?  (red / blue)\n"
             "- [Size] Which size?  (S / L)\n"
             "\n"
-            'Answer: wing run -r s1 --tool-call-id tc-9 -p "<answer>"'
+            'Answer: wing run -r s1 --tool-call-id tc-9 -p "<header>: <answer>  # 每题一行"'
         )
 
     def test_question_without_options_or_header(self) -> None:
@@ -147,6 +147,10 @@ class TestAskEnvelope:
             ],
         )
         assert "Question:\n- [Dangerous command] Proceed?  (y / n / yolo)\n" in text
+        assert '-p "Dangerous command: <answer>"' in text
+        from wing.tools.builtin.bash import _parse_feedback
+
+        assert _parse_feedback("Dangerous command: y") == "y"
 
     def test_empty_payload_still_renders(self) -> None:
         text = ask_envelope(session_id="s1", tool_call_id="tc-3", questions=[])

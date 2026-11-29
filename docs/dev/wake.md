@@ -163,11 +163,12 @@ Continue:  wing run -r <sid> -p "..."
 Question:
 - [<header>] <question>  (<option1> / <option2> ...)
 
-Answer: wing run -r <sid> --tool-call-id <id> -p "<answer>"
+Answer: wing run -r <sid> --tool-call-id <id> -p "<header>: <answer>"
 ```
 
-每题一行；Bash 危险命令确认也是单问题的同一形态（header 固定为 `Dangerous command`，
-选项 `y` / `n` / `yolo`）。
+每题一行；多问时 `-p` 也按 `<header>: <answer>` 逐行。Bash 危险命令确认也是单问题的
+同一形态（header 固定为 `Dangerous command`，选项 `y` / `n` / `yolo`，答复形如
+`Dangerous command: y`）。
 
 
 ```

@@ -17,7 +17,7 @@
 //! wing asks "$SID"                 # the snapshot: pending asks, or none
 //! wing asks "$SID" --wait 60       # block until an ask appears (or fail)
 //! ASK=$(wing asks "$SID" --json | jq -r '.asks[0].tool_call_id')
-//! wing run -r "$SID" -p "yes" --tool-call-id "$ASK"
+//! wing run -r "$SID" -p "Dangerous command: y" --tool-call-id "$ASK"
 //! ```
 //!
 //! Exit codes: 0 = the report was produced (with or without pending asks, mirroring `wing ps`); with

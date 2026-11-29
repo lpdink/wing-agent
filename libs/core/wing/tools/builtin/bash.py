@@ -101,7 +101,7 @@ def _parse_feedback(feedback: str) -> str | None:
     """答复 → ``y`` / ``n`` / ``yolo``；认不出的答复返回 None。
 
     唯一回写契约是 `header: answer` 逐行（单问题也一行），与 Rust 面板 / ACP /
-    ``wing run -r <sid> --tool-call-id <id> -p "<answer>"`` 的示例一致；裸 token
+    ``wing run -r <sid> --tool-call-id <id> -p "Dangerous command: y"`` 的示例一致；裸 token
     不是最新协议，直接判无效（调用方重问）。
     """
     lines = [line for line in feedback.strip().splitlines() if line.strip()]

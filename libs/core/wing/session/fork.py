@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from uuid import uuid4
 
 from wing.common.logger import log
+from wing.event import EVENT_TYPES
 from wing.schema import Message
 from wing.store import SessionStore, canonical_record
 
@@ -76,6 +77,43 @@ def _record_draft(record: dict) -> str:
     return draft if isinstance(draft, str) else ""
 
 
+def _readable_records(records: list[dict]) -> list[dict]:
+    """与 ``TrackedList.load`` 同判据：读不回来的记录不复制，并丢掉配对 tool。
+
+    旧扁平 assistant 记录（没有 ``content_blocks``）在加载路径会被拒绝；fork 若直接
+    ``canonical_record`` 会把它们压成「合法但内容全空」的记录写进子会话。这里先按
+    同一模型校验，失败就 WARN + 跳过；assistant 的 ``tool_calls`` 同时记下来，配对
+    的 tool 记录一起跳过，避免子会话出现孤儿 tool 结果。
+    """
+    kept: list[dict] = []
+    dropped_tool_ids: set[str] = set()
+    for record in records:
+        role = record.get("role")
+        if role == "tool" and record.get("tool_call_id") in dropped_tool_ids:
+            continue
+        try:
+            if role == "event":
+                event_cls = EVENT_TYPES.get(record.get("type", ""))
+                if event_cls is None:
+                    continue
+                event_cls.model_validate(record)
+            else:
+                Message.model_validate(record)
+        except Exception as e:
+            if role == "assistant":
+                for call in record.get("tool_calls") or []:
+                    if isinstance(call, dict) and isinstance(call.get("id"), str):
+                        dropped_tool_ids.add(call["id"])
+            log.warning(
+                f"history record skipped during fork (unreadable):"
+                f" role={role!r} uuid={record.get('uuid')!r}:"
+                f" {str(e).splitlines()[0]}"
+            )
+            continue
+        kept.append(record)
+    return kept
+
+
 def _remap_record_uuids(records: list[dict]) -> list[dict]:
     """复制记录（顺带规范化）并把链拓扑 uuid 全量重映射到子会话的 uuid 空间。
 
@@ -102,7 +140,7 @@ def _remap_record_uuids(records: list[dict]) -> list[dict]:
     后端直接交出内部结构，两边都没有就地改写记录的路径），深拷贝没有额外
     保护面。
     """
-    clones = [canonical_record(record) for record in records]
+    clones = [canonical_record(record) for record in _readable_records(records)]
     uuid_map: dict[str, str] = {}
     for clone in clones:
         uuid = clone.get("uuid")

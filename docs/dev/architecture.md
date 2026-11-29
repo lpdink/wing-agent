@@ -167,7 +167,7 @@ ACP 在日志记录会话及答复请求 ID，`session/prompt` 继续等待当�
   - `wing branches <sid>` / `wing fork <sid> --at <uuid>` / `wing rewind <sid> --to <uuid>`：消息节点导航——`branches` 给出可回退 / 分叉的 uuid（表格 + `--json`，uuid 不截断），`fork` 产出新会话 id + draft、`rewind` 把当前会话截回目标之前，两者都把目标消息文本作为 **draft** 回吐（目标不在新 / 截断后的链里，供调用方重发）；`current` 是哨兵（fork = 全链拷贝，rewind = 文档化 no-op）；
   - `wing interrupt <sid>`（可见别名 `int`）/ `wing compact <sid> [instruction]`：中断在飞 turn / 手动压缩（`instruction` 为可选侧重指令，无它时压缩 prompt 不变）；
   - `wing reload`：系统热重载；逐项结果**按网关自己的名字序**如实打印（名字序是对外契约），任一失败即非零退出；
-  - **Ask 定向回答**：`wing asks <sid> [--wait N]` 给出在挂 ask 的 `tool_call_id`（Ask 的 tool call 属于**未提交** assistant 消息，`wing tail` 看不到——只有订阅时的会话快照/实时事件携带它；`--wait` 等 ask 出现，超时非零），`wing run -r <sid> -p <answer> --tool-call-id <id>`（stdio 模式同名顶层旗标）把消息路由到该 ask 的 feedback waiter；ask 落链后 `wing tail <sid> -t tool_call` 同样可见 call id；
+  - **Ask 定向回答**：`wing asks <sid> [--wait N]` 给出在挂 ask 的 `tool_call_id`（Ask 的 tool call 属于**未提交** assistant 消息，`wing tail` 看不到——只有订阅时的会话快照/实时事件携带它；`--wait` 等 ask 出现，超时非零），`wing run -r <sid> -p "<header>: <answer>" --tool-call-id <id>`（stdio 模式同名顶层旗标）把消息路由到该 ask 的 feedback waiter；ask 落链后 `wing tail <sid> -t tool_call` 同样可见 call id；
   - 会话级命令沿用 `wing tail` / `info` 的 **404 → resume → 重试一次** 惯例（`branches` / `fork` / `rewind` / `compact` / `update` 命中"已逐出"时先水合）；`interrupt` **刻意不水合**——没有在跑的东西可中断，报错说明并指向 `wing ps --all`；
 - `wing models|tools|agents`：系统查询；`wing start|stop|restart|status`：网关守护进程生命周期（`restart` = stop + start 语法糖，默认的 TUI / stdio 启动路径会自动拉起网关）。
 - `-w/--watch`（每 2 秒重绘）只声明在 `wing ps` / `wing usage` 上（全局旗标只有 `--json`）：**旗标必须写在子命令之后**（`wing -w ps` 不再解析），写在别的子命令上是 clap 的用法错误（退出码 2），不会静默 no-op 成「以为自己在看实时流」。
@@ -372,7 +372,7 @@ MessageLog  = 追加式混合记录 + aux kv（pending compaction 存于此）�
 
 接口与存储无关：`SessionStore` 14 方法（含会话私有内容寻址媒体的 `write_media` / `read_media` / `media_exists` / `media_path`，以及用户文件的 `write_file`）+ `MessageLog` 5 方法，全是 kv / append-only / listing 语义，不泄漏路径 / fsync / glob。一个 PG 后端就是几张表（sessions / messages / aux / 媒体字节 / 文件字节）。
 
-**混合日志按记录级 role 分发**：`TrackedList.load` 走 `EVENT_TYPES` 注册表还原事件节点（未知 type 跳过——前向容忍），没有事件记录的日志就是纯消息重放。读不回来的记录跳过并留一行可 grep 的 WARN（`history record skipped (unreadable)`）——它会让其上游的链前缀断开，不能无声。
+**混合日志按记录级 role 分发**：`TrackedList.load` 走 `EVENT_TYPES` 注册表还原事件节点（未知 type 跳过——前向容忍），没有事件记录的日志就是纯消息重放。读不回来的记录跳过并留一行可 grep 的 WARN（`history record skipped (unreadable)`）——它会让其上游的链前缀断开，不能无声；Rust 重放侧（`app/replay.rs`）对同一批记录打同族 WARN（带 `event_type` / `uuid`）。
 
 **历史记录的规范形**（`store/records.py` 的 `canonical_record`，落盘前必过；`_to_record` 与 fork 的复制前缀共用）：
 

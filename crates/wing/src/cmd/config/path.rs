@@ -91,7 +91,7 @@ pub(super) fn require_node<'a>(
 /// 新值看起来像 JSON 对象（`{` 开头 / `--json-value` 解析出对象）= 完整形态，其余 = 简单形态。
 ///
 /// 理由：整项替换的"目标形态"只能由新值表达——当前文档里的旧值是什么形态，与新值无关。
-/// `models: ["ds-flash"] → set providers[0].models[0] '{"id":"x"}'` 因此能就地变成对象形态。
+/// `list[A|B]` 的元素因此能就地换成另一种形态。
 /// 非 union 路径返回 `None`（调用方走常规寻址）。
 pub(super) fn union_replacement_target<'a>(
     root: &'a SettingNode,

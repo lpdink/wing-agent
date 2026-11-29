@@ -78,8 +78,18 @@ def ask_envelope(
     if not lines:
         lines.append(f"- {_EMPTY_TEXT}")
 
+    headers = [
+        str(item.get("header") or item.get("id") or "").strip()
+        for item in questions
+        if item.get("question")
+    ]
+    headers = [header for header in headers if header]
+    if len(headers) == 1:
+        example = f"{headers[0]}: <answer>"
+    else:
+        example = "<header>: <answer>  # 每题一行"
     answer_hint = (
-        f'Answer: wing run -r {session_id} --tool-call-id {tool_call_id} -p "<answer>"'
+        f'Answer: wing run -r {session_id} --tool-call-id {tool_call_id} -p "{example}"'
     )
     return (
         f"[wing] session {session_id} is waiting for your answer "
