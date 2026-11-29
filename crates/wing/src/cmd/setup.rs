@@ -18,7 +18,7 @@
 //! ```
 //!
 //! 背板复用 [`crate::ui::welcome`] 的**帧数据与绘制原语**（`art` 的字母网格、`sprite` 的半格渲染、
-//! `wordmark` 的渐变大字），**不复用** `Welcome` 结构体——它绑定 chat header 的宽度阶梯与可见性门控。
+//! `wordmark` 的紧凑字形），**不复用** `Welcome` 结构体——它绑定 chat header 的宽度阶梯与可见性门控。
 //! 前景就是同一个 [`SettingsPanel`] + [`SettingsOverlay`]，首屏 = 问题清单。
 //!
 //! 三个前端共用这里的预检（[`preflight_config`] / [`preflight_or_report`]）。**stdout 一个字节都不
@@ -698,8 +698,8 @@ fn draw_note(frame: &mut Frame, area: Rect, palette: &ThemePalette, note: &Note)
 fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
     frame.render_widget(Clear, area);
     let accent = to_rgb(palette.accent);
-    let light = palette.appearance == crate::config::Appearance::Light;
-    let art_width = art::PERCHED_IDLE_COLS + ART_GAP + art::WORDMARK_COLS;
+    let wordmark_cols = wordmark::Size::Compact.columns();
+    let art_width = art::PERCHED_IDLE_COLS + ART_GAP + wordmark_cols;
 
     if area.width as usize >= art_width {
         let x = area.x + (area.width - art_width as u16) / 2;
@@ -718,12 +718,11 @@ fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
             frame,
             x + (art::PERCHED_IDLE_COLS + ART_GAP) as u16,
             area.y,
-            accent,
-            light,
+            palette.appearance,
         );
-    } else if area.width as usize >= art::WORDMARK_COLS {
-        let x = area.x + (area.width - art::WORDMARK_COLS as u16) / 2;
-        draw_wordmark(frame, x, area.y, accent, light);
+    } else if area.width as usize >= wordmark_cols {
+        let x = area.x + (area.width - wordmark_cols as u16) / 2;
+        draw_wordmark(frame, x, area.y, palette.appearance);
     }
 }
 
@@ -740,18 +739,14 @@ fn draw_gull(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// wordmark（像素大字 `WING`，无扫光）：在背板里竖直居中。
-///
-/// 固定 1x 档：背板是"海鸥 + 大字"并排居中的窄 lockup —— 居中宽度与这里 rect
-/// 的列数都按 23 列写死（`draw_backplate` 的 `art::WORDMARK_COLS`），2x 要跟着
-/// 把两处都改成 46 + 5 行。欢迎屏那边按信息列宽度自动升档
-/// （`wordmark::scale_for`），这里刻意不跟。
-fn draw_wordmark(frame: &mut Frame, x: u16, top: u16, accent: sprite::Rgb, light: bool) {
-    let lines = wordmark::lines(wordmark::Scale::X1, None, accent, light);
-    let y = top + (ART_TERM_ROWS as u16).saturating_sub(lines.len() as u16) / 2;
+/// 向导背板使用定格的紧凑字标。
+fn draw_wordmark(frame: &mut Frame, x: u16, top: u16, appearance: crate::config::Appearance) {
+    let size = wordmark::Size::Compact;
+    let rows = size.rows() as u16;
+    let y = top + (ART_TERM_ROWS as u16).saturating_sub(rows) / 2;
     frame.render_widget(
-        Paragraph::new(lines),
-        Rect::new(x, y, art::WORDMARK_COLS as u16, 3),
+        Paragraph::new(size.settled_lines(appearance)),
+        Rect::new(x, y, size.columns() as u16, rows),
     );
 }
 
@@ -1385,6 +1380,30 @@ mod tests {
                 .any(|cell| cell.fg == Color::Rgb(247, 249, 252)),
             "背板上没有海鸥的羽白像素"
         );
+    }
+
+    #[test]
+    fn backplate_centres_the_wordmark_and_adds_the_gull_at_sixty_three_columns() {
+        let palette = ThemePalette::default();
+        for (width, cursor_x, gull) in [(62, 43, false), (63, 60, true)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, BACKPLATE_ROWS)).unwrap();
+            terminal
+                .draw(|frame| draw_backplate(frame, frame.area(), &palette))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(
+                buffer
+                    .content
+                    .iter()
+                    .any(|cell| cell.fg == Color::Rgb(247, 249, 252)),
+                gull
+            );
+            for x in cursor_x..cursor_x + 3 {
+                let cell = &buffer[(x, 7)];
+                assert_eq!(cell.symbol(), "▀");
+                assert_eq!(cell.fg, Color::Rgb(199, 255, 174));
+            }
+        }
     }
 
     // ── ③ 保存后 valid → Ready ─────────────────────────────────

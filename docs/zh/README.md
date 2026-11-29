@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="../../assets/banner-light.svg">
-    <img src="../../assets/banner-dark.svg" alt="wing —— 像素海鸥与 WING 字标" width="620">
+    <img src="../../assets/banner-dark.svg" alt="wing —— 像素海鸥与命令行字标" width="620">
   </picture>
 </p>
 

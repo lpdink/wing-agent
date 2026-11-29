@@ -304,16 +304,27 @@ pub const FLY_5: &[&str] = &[
 pub const FLY_5_COLS: usize = 37;
 /// [`FLY_5`] 的像素行数。
 pub const FLY_5_ROWS: usize = 16;
-/// wordmark 像素字 `WING`：5 像素行 × 23 列（`#` = 墨迹）。
-pub const WORDMARK: &[&str] = &[
-    "#.....#.###.#...#..###.",
-    "#.....#..#..##..#.#....",
-    "#..#..#..#..#.#.#.#.##.",
-    "#.#.#.#..#..#..##.#...#",
-    ".#...#..###.#...#..###.",
+// 字标每个字符占半列、半行。P 是提示符，w/i/n/g 标记各字母的显现顺序。
+pub(super) const WORDMARK_WIDE: [&str; 10] = [
+    "..................................................................",
+    "..................................iii.............................",
+    "PPPPPP............................................................",
+    "..PPPPPP........ww........www..iiiiii.......nnnnnnnn.....ggggg.ggg",
+    "....PPPPPP......www.......ww......iii......nnnnn.nnnn...gggg..gggg",
+    "......PPPP.......ww..www.www......iii......nnnn...nnn...ggg....ggg",
+    "....PPPPPP.......wwwww.wwwww......iii......nnnn...nnn...ggg...gggg",
+    "..PPPPPP..........www..wwww...iiiiiiiiiii..nnnn...nnn....ggggggggg",
+    "PPPPPP.........................................................ggg",
+    ".........................................................gggggggg.",
 ];
-/// [`WORDMARK`] 的列数。
-pub const WORDMARK_COLS: usize = 23;
+pub(super) const WORDMARK_COMPACT: [&str; 6] = [
+    "PPPP......................ii.......................",
+    "..PPPP......ww......ww..........nnn.nnnn...gggggggg",
+    "....PPPP.....ww.ww.ww...iiii....nnnn...nn.gg.....gg",
+    "..PPPP.......wwwwwwww.....ii....nnn....nn..gggggggg",
+    "PPPP.........www..www...iiiiii..nnn....nn........gg",
+    "...........................................ggggggg.",
+];
 
 #[cfg(test)]
 mod tests {
@@ -323,7 +334,7 @@ mod tests {
     /// 也不会红 —— 这条测试就是那把锁。
     #[test]
     fn frames_match_their_declared_size() {
-        let frames: [(&[&str], usize, usize, &str); 11] = [
+        let frames: [(&[&str], usize, usize, &str); 10] = [
             (
                 PERCHED_IDLE,
                 PERCHED_IDLE_COLS,
@@ -354,8 +365,6 @@ mod tests {
             (FLY_3, FLY_3_COLS, FLY_3_ROWS, "FLY_3"),
             (FLY_4, FLY_4_COLS, FLY_4_ROWS, "FLY_4"),
             (FLY_5, FLY_5_COLS, FLY_5_ROWS, "FLY_5"),
-            // 名牌没有行常量：行数在这里用字面量钉住（像素大字的版面契约）。
-            (WORDMARK, WORDMARK_COLS, 5, "WORDMARK"),
         ];
         for (frame, cols, rows, name) in frames {
             assert_eq!(frame.len(), rows, "{name}: 像素行数");
@@ -364,6 +373,23 @@ mod tests {
                     row.chars().count(),
                     cols,
                     "{name} 第 {index} 行的列数：{row:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wordmark_grids_match_their_pixel_dimensions_and_alphabet() {
+        let sizes: [(&[&str], usize, &str); 2] = [
+            (&WORDMARK_WIDE, 66, "wide"),
+            (&WORDMARK_COMPACT, 51, "compact"),
+        ];
+        for (grid, cols, size) in sizes {
+            for (row, pixels) in grid.iter().enumerate() {
+                assert_eq!(pixels.len(), cols, "{size} wordmark row {row}");
+                assert!(
+                    pixels.bytes().all(|byte| b".Pwing".contains(&byte)),
+                    "{size} wordmark row {row}: {pixels}"
                 );
             }
         }

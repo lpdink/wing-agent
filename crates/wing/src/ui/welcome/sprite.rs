@@ -6,9 +6,7 @@
 //! **只设前景** —— 给 `▄` 配背景会把本该透明的上半整格填成对面那半的颜色。
 //!
 //! 调色板是**固定品牌色**（白羽 / 石板灰 / 深藏青描边 / 琥珀喙），不跟主题走 ——
-//! 海鸥之所以是海鸥，靠的就是这身颜色；唯一跟主题呼吸的是 `A`（accent 点缀）、
-//! 明暗两套羽色（白底上羽白等于透明，换一档浅蓝灰立剪影），以及 wordmark 的
-//! 渐变（见 [`super::wordmark`]）。
+//! 海鸥之所以是海鸥，靠的就是这身颜色；`A` 随主题 accent，羽色按明暗档选择。
 
 use ratatui::style::Color;
 use ratatui::style::Style;
@@ -136,11 +134,6 @@ fn color(letter: char, accent: Rgb, appearance: Appearance) -> Color {
         None => Color::Reset,
     }
 }
-
-// 混色 / 亮度这些颜色数学收在 `crate::ui::shimmer`（wordmark 的渐变与聊天里的
-// 思考行共用同一份）；这里原样再导出，历史调用点（wordmark / welcome）不迁移。
-pub use crate::ui::shimmer::luminance;
-pub use crate::ui::shimmer::mix;
 
 #[cfg(test)]
 mod tests {

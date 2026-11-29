@@ -11,7 +11,7 @@
 //! `App::draw` 画进 `TestBackend` → 读回那块 `Buffer`。预览里每个格子都是 TUI 会
 //! 画出的格子，「预览好看、真机不一样」因此不可能发生。
 //!
-//! 时间只在一处被拨动：欢迎屏的时钟（扫光相位 / 动作帧）。tip 用固定种子 ——
+//! 时间只在一处被拨动：欢迎屏的时钟（字标开场进度 / 动作帧）。tip 用固定种子 ——
 //! 同一份代码两次运行逐字节相同，视觉改动才 diff 得出来。唯一的例外是 `working`
 //! 帧里活动栏的秒数（它读墙钟，跨整数秒边界会变一位）。
 //!
@@ -44,9 +44,9 @@ use crate::protocol::EventMeta;
 use crate::protocol::SessionStatus;
 use crate::protocol::WingEvent;
 use crate::ui::html;
-use crate::ui::welcome::SWEEP_MS;
 use crate::ui::welcome::SessionFacts;
 use crate::ui::welcome::Welcome;
+use crate::ui::welcome::wordmark::INTRO_MS;
 
 /// 取样用的会话 id（与 `ui::status_bar` / app 测试同一份样例 id：24 字符，
 /// 宽终端画全、窄终端退化尾 8 位 —— 两种形态都能在预览里看到）。
@@ -54,13 +54,6 @@ const SESSION_ID: &str = "20261005-213012-ab12cd34";
 
 /// 名牌 tip 的抽签种子：固定值（`tips::seed_now()` 会让两次运行不同）。
 const TIP_SEED: u64 = 7;
-
-/// 定格帧的取样时刻：扫光刚结束 1ms。
-///
-/// 不能用「扫光 + 1s」这类更省的数：动作规划器的第一次眨眼在
-/// `BLINK_GAP_MS = 2600`，落在那一帧上会画出闭眼的海鸥 —— 稳态的默认帧应当是
-/// 站定的那一帧（扫光已过，动作还没到点）。
-const SETTLED_AGE_MS: u64 = SWEEP_MS + 1;
 
 /// 状态栏的模型段与输入卡 meta rail 的样例（与 `theme_preview` 同一份会话）。
 const MODEL_NAME: &str = "deepseek-v4-flash-0731";
@@ -90,7 +83,7 @@ pub struct Spec {
     /// 名牌右列的会话事实（skills / rules 计数）；`0,0` = 什么都没加载，身份行只剩
     /// 品牌 + 版本（行数不变 —— 名牌高度因此不随它变）。
     pub facts: SessionFacts,
-    /// 扫光相位 `0.0..=1.0`；`None` = 已定格（默认，稳态那一帧）。
+    /// 字标开场进度 `0.0..=1.0`；`None` = 已定格（默认，稳态那一帧）。
     pub phase: Option<f32>,
 }
 
@@ -274,6 +267,14 @@ impl Frame {
     }
 }
 
+/// 开场相位与毫秒同时指定时取较晚时刻。默认从字标刚定格的一帧取样。
+pub fn sample_ms(phase: Option<f32>, ms: Option<u64>) -> u64 {
+    match phase {
+        Some(p) => ((p.clamp(0.0, 1.0) * INTRO_MS as f32) as u64).max(ms.unwrap_or(0)),
+        None => ms.unwrap_or(INTRO_MS),
+    }
+}
+
 /// 取样一帧：调色板读真实配置（用户覆盖的颜色跟真机走，与 `theme_preview` 一致）。
 pub fn sample(spec: &Spec) -> Frame {
     sample_with(AppConfig::load(), spec)
@@ -287,13 +288,11 @@ pub fn sample_with(mut config: AppConfig, spec: &Spec) -> Frame {
     config.resolve();
 
     let mut app = App::new(SESSION_ID.to_string(), config, None);
-    // 欢迎屏：固定 tip 种子 + 扫光时钟拨到指定相位。`App::new` 只给「此刻」，
+    // 欢迎屏：固定 tip 种子 + 字标时钟拨到指定相位。`App::new` 只给「此刻」，
     // 相位没有事件入口（也不该有）：取样器直接换掉那个 `Welcome`。
-    let age = match spec.phase {
-        Some(phase) => Duration::from_millis((phase.clamp(0.0, 1.0) * SWEEP_MS as f32) as u64),
-        None => Duration::from_millis(SETTLED_AGE_MS),
-    };
-    let epoch = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    let age = Duration::from_millis(sample_ms(spec.phase, None));
+    let now = Instant::now();
+    let epoch = now.checked_sub(age).unwrap_or(now);
     app.welcome = Some(Welcome::new(TIP_SEED, epoch));
 
     // 状态走真事件投影（见模块文档）：快照给出会话 / 模型 / 事实 / 草稿 / turn 在飞，
@@ -312,7 +311,7 @@ pub fn sample_with(mut config: AppConfig, spec: &Spec) -> Frame {
 
     let mut terminal = Terminal::new(TestBackend::new(spec.width.max(1), spec.height.max(1)))
         .expect("test terminal");
-    app.draw(&mut terminal).expect("frame");
+    app.draw_at(&mut terminal, now).expect("frame");
     Frame {
         buffer: terminal.backend().buffer().clone(),
         palette: app.palette,
@@ -457,7 +456,7 @@ OPTIONS:
     --working           agent 在干活：活动栏 + 飞行姿态 + 这一轮的用量
     --pinned            这个会话被置顶：状态栏 pin 那一块画成已置顶（✦ + warning）
     --facts <S,R>       名牌右列的会话事实（默认 2,1；0,0 = 身份行只剩品牌 + 版本；上限 999）
-    --phase <0..1>      开屏扫光的相位（默认已定格；1 = 已扫完，同定格）
+    --phase <0..1>      字标开场进度（默认已定格；1 = 已扫完，同定格）
     --plain             无颜色输出（半格像素还原成实心块）
     --html <PATH>       写出 HTML（浏览器里对照 / 截图），与 --plain 互斥
     --bg <#RRGGBB>      HTML 页面底色（默认按明暗档）
@@ -604,9 +603,9 @@ impl Options {
         let mut parts = vec![
             format!("{}×{}", self.spec.width, self.spec.height),
             appearance.to_string(),
-            // `phase = 1` 与定格是同一帧（扫光窗口已经走完），说明行不该说"100%"。
+            // `phase = 1` 与定格是同一帧（字标动画窗口已经走完），说明行不该说"100%"。
             match self.spec.phase {
-                Some(phase) if phase < 1.0 => format!("sweep {:.0}%", phase * 100.0),
+                Some(phase) if phase < 1.0 => format!("intro {:.0}%", phase * 100.0),
                 _ => "settled".to_string(),
             },
             format!("facts {},{}", self.spec.facts.skills, self.spec.facts.rules),
@@ -677,6 +676,14 @@ mod tests {
     }
 
     #[test]
+    fn phase_and_ms_sample_the_later_time() {
+        assert_eq!(sample_ms(None, None), INTRO_MS);
+        assert_eq!(sample_ms(None, Some(250)), 250);
+        assert_eq!(sample_ms(Some(0.5), Some(250)), INTRO_MS / 2);
+        assert_eq!(sample_ms(Some(0.5), Some(5_000)), 5_000);
+    }
+
+    #[test]
     fn any_size_renders_a_frame_of_that_size() {
         // 极小的尺寸也得活着（工具会被随手试到 1×1 / 20×3）；整屏的"不溢出"
         // 由 `app::tests::splash_frame` 钉在拼装后的帧上。
@@ -698,14 +705,27 @@ mod tests {
     }
 
     #[test]
-    fn the_sweep_phase_moves_the_highlight_not_the_text() {
-        let settled = render(&spec());
-        let sweeping = render(&Spec {
-            phase: Some(0.4),
-            ..spec()
-        });
-        assert_eq!(settled.rows(), sweeping.rows(), "扫光只动颜色，不动字形");
-        assert_ne!(settled.colors(), sweeping.colors(), "扫光得真的出现在帧里");
+    fn intro_moves_only_the_wordmark_inside_the_splash_block() {
+        for (width, height, wordmark_rows, identity_row) in
+            [(94, 24, 5, 10), (80, 24, 3, 9), (40, 20, 3, 6)]
+        {
+            let spec = Spec {
+                width,
+                height,
+                ..spec()
+            };
+            let settled = render(&spec).rows();
+            let intro = render(&Spec {
+                phase: Some(0.0),
+                ..spec
+            })
+            .rows();
+            let end = identity_row - 1;
+            let start = end - wordmark_rows;
+            assert_eq!(intro[..start], settled[..start]);
+            assert_ne!(intro[start..end], settled[start..end]);
+            assert_eq!(intro[end..], settled[end..]);
+        }
     }
 
     #[test]
@@ -1022,10 +1042,10 @@ mod tests {
         let frame = render(&options.spec);
         assert_eq!(
             options.caption(&frame),
-            "100×30 · light · sweep 40% · facts 0,0 · draft · working"
+            "100×30 · light · intro 40% · facts 0,0 · draft · working"
         );
 
-        // `phase = 1` 已经扫完，与定格同一帧 —— 说明行不能说 "sweep 100%"。
+        // `phase = 1` 已经扫完，与定格同一帧 —— 说明行不能说 "intro 100%"。
         let options = Options::parse(&["--phase=1".to_string()]).expect("valid");
         let frame = render(&options.spec);
         assert!(

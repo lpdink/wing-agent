@@ -126,7 +126,7 @@ struct LocalSend {
 /// Application state.
 pub struct App {
     pub status: StatusData,
-    /// 欢迎屏状态（tip 抽签 / 扫光时钟 / 上次构建宽度）。`None` = 已关掉
+    /// 欢迎屏状态（tip 抽签 / 字标时钟 / 上次构建宽度）。`None` = 已关掉
     /// （测试要一块干净的顶部，见 [`App::clear_welcome`]）。
     welcome: Option<Welcome>,
     pub chat: ChatView,
@@ -268,10 +268,8 @@ pub struct App {
     welcome_theme_dirty: bool,
     /// 开屏判定要用的牌子高度，按**内容宽**缓存（`(width, rows)`）。
     ///
-    /// 判定必须先量牌子（按开屏宽度建一次 header），而矮终端上开屏装不下时每帧
-    /// 都会退回会话版式 —— 不缓存的话每次 sync 都会把 header 重建两遍（扫光期
-    /// ~25fps、每次击键各两遍）。牌子高度只由宽度决定（行数恒定），所以宽度是
-    /// 完整的键。
+    /// 矮终端可能用开屏宽度量完牌子后退回会话版式。缓存高度可省掉后续帧的重复构建。
+    /// 牌子行数只由宽度决定。
     splash_probe: Option<(u16, u16)>,
 }
 
@@ -297,9 +295,7 @@ impl App {
             crate::tui::detected_appearance(),
         );
         let max_input_lines = config.layout.max_input_lines;
-        // 欢迎屏：tip 抽签 + 扫光时钟。这里先按"还没有帧"的宽度建一次，只是
-        // 为了让 draw 之前 header 不为空 —— 第一次 draw 一定按真实的内容宽重建
-        //（扫光未定格时 `needs_rebuild` 恒真）。
+        // 欢迎屏先按初始宽度建一次。首帧按终端宽度与视口重排。
         let now = std::time::Instant::now();
         let mut welcome = Welcome::new(crate::shared::tips::seed_now(), now);
         let mut chat = ChatView::new();
@@ -374,7 +370,7 @@ impl App {
 
     /// 按当前版面 / 时刻决定要不要重建欢迎屏 header，要就重建。
     ///
-    /// 每帧调用：海鸥动作 / 开屏扫光期间逐帧重建，定格且姿态没到点就一次不建 —— 动画
+    /// 每帧调用：海鸥动作或字标状态变化时重建 —— 动画
     /// header 不该每帧重新分配。三个门控信号：**版面**（`Frame`：内容宽 + 视口高 +
     /// transcript 空不空 —— 空会话时整块停在视口光学中心）、**干活**（`turn.working`，
     /// 站姿还是飞行）与**在视口里**（`ChatView::header_in_view`）。欢迎屏被滚出去之后
@@ -751,6 +747,18 @@ impl App {
         B: ratatui::backend::Backend,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
+        self.draw_at(terminal, std::time::Instant::now())
+    }
+
+    fn draw_at<B>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+        now: std::time::Instant,
+    ) -> Result<()>
+    where
+        B: ratatui::backend::Backend,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
         // Out-of-band terminal disturbance (focus regain / resize) — see
         // `needs_full_redraw`. Reset the back buffer so this draw repaints
         // the whole screen and resyncs with the terminal.
@@ -806,7 +814,6 @@ impl App {
             // get — the request and the wrapping it produces have to describe the same frame.
             // 空会话 = 开屏：牌子先建一次（宽度 = 终端整宽，开屏没有滚动条），
             // 排版才知道它多高 —— 整块与输入卡要一起算光学中心。
-            let now = std::time::Instant::now();
             let full_card_w = crate::ui::input_area::chrome::card_area(main).width;
             let mut composer_rows = VisualRows::default();
             let splash_plan =
@@ -850,7 +857,7 @@ impl App {
             chat_height = bands.band.height;
             self.geometry.record_chat_band(bands.band);
 
-            // 欢迎屏 header：版面（宽度档 / 视口高 / 空会话）、姿态、扫光变了就
+            // 欢迎屏 header：版面（宽度档 / 视口高 / 空会话）、姿态、字标变了就
             // 重建一次 —— 在 chat widget 之前完成，这一帧画的就是新行。宽度按
             // **内容宽**算：header 与消息渲染在同一个（减掉滚动条 gutter 的）
             // 矩形里，按终端整宽构建会让最右一列连同省略号被裁掉。
@@ -1113,14 +1120,9 @@ impl App {
 /// Minimum spacing between chat-dirty draws (≈60fps frame budget).
 const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
-/// Timer arm of the run loop's `select!` for the welcome block's opening sweep.
-///
-/// Same absolute-deadline contract as the selection lane's
-/// [`selection_autoscroll_tick`]: `select!` rebuilds the future on every loop
-/// iteration, so a relative sleep would be pushed back by every key / stream
-/// event and the sweep would freeze mid-flight. `None` (swept and settled)
-/// parks in `pending()` — a settled welcome costs the loop nothing.
-async fn welcome_sweep_tick(deadline: Option<std::time::Instant>) {
+/// Wait for an absolute deadline so key and stream events cannot delay the animation.
+/// The timer parks when the welcome block leaves the viewport.
+async fn welcome_tick(deadline: Option<std::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
         None => std::future::pending::<()>().await,
@@ -1129,7 +1131,7 @@ async fn welcome_sweep_tick(deadline: Option<std::time::Instant>) {
 
 /// Timer arm of the run loop's `select!` for the thinking label's shimmer.
 ///
-/// 与欢迎屏扫光同一条契约：**绝对**截止时刻（网格锚在块的起点上，见
+/// 与欢迎屏动画同一条契约：**绝对**截止时刻（网格锚在块的起点上，见
 /// `ThinkingBlock::next_frame`），否则流式事件会把"睡 40ms"无限推后、光带卡死；
 /// `None`（没有活跃块 / 块不在视口）park —— 看不见的动画不花钱。
 async fn thinking_sweep_tick(deadline: Option<std::time::Instant>) {
@@ -1678,18 +1680,12 @@ pub async fn run_app(
                     app.input_dirty = true;
                 }
             }
-            // Welcome: repaint the header at the animation's own cadence (the
-            // 100 ms system tick is too coarse). While the block is in view the
-            // arm keeps waking — the opening sweep ticks per frame (~25 fps),
-            // then the idle loop wakes on each action deadline (measured
-            // ~2.4/s, and ~99% of those change the pose, i.e. cost one repaint
-            // of the ~15 header lines). It parks only when the header scrolls
-            // out of view (next_frame returns None). chat_dirty (not
-            // input_dirty): the frame gate may coalesce it, and no key is
-            // waiting on this frame.
-            _ = welcome_sweep_tick(app.welcome.as_ref().and_then(|w| {
+            // Welcome: repaint when the wordmark or mascot changes. The timer
+            // parks while the header is outside the viewport.
+            _ = welcome_tick(app.welcome.as_ref().and_then(|w| {
                 w.next_frame(
                     std::time::Instant::now(),
+                    app.last_draw + MIN_FRAME_INTERVAL,
                     app.turn.working,
                     app.chat.header_in_view(),
                 )
