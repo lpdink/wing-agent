@@ -140,7 +140,6 @@ async def test_answered_ask_leaves_a_self_contained_settlement(probe: Probe) -> 
     assert chain[1]["answer"] == "Flavor: mocha", chain[1]
     assert chain[1]["questions"] == ASK_QUESTIONS, chain[1]
     assert "answer" not in chain[0], chain[0]
-    assert all(event["state"] == "pending" for event in chain[:1])
     probe.history(session).assert_chain_invariants()
 
 

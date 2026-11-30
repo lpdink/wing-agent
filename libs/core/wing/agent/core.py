@@ -255,10 +255,23 @@ class WingAgent:
         except asyncio.TimeoutError:
             settlement = ("expired", None)
             raise
-        except BaseException:
+        except BaseException as error:
             # 中断（CancelledError）与任何其它异常都是同一件事：这次 ask 没有答复就
-            # 结束了。发射在下面的 finally 里——它没有 await 点，取消不会在发射中途
-            # 重投递，teardown 期间链仍可写。
+            # 结束了（结算态词表里没有"内部错误"，也不该有）。发射在下面的 finally
+            # 里——它没有 await 点，取消不会在发射中途重投递，teardown 期间链仍可写。
+            if isinstance(error, asyncio.CancelledError):
+                log.info(
+                    f"ask_feedback: ask interrupted before an answer "
+                    f"(session={self.session_id} tool_call_id={tool_call_id})"
+                )
+            else:
+                # 不是取消却也不是超时：内部 bug / 意外异常。结算按 interrupted 记账，
+                # 但必须把原始异常与栈留在这里——ask 这一层吞掉它就彻底隐身了。
+                log.error(
+                    f"ask_feedback: ask ended by an unexpected {type(error).__name__} "
+                    f"(session={self.session_id} tool_call_id={tool_call_id}): {error}",
+                    exc_info=True,
+                )
             settlement = ("interrupted", None)
             raise
         else:

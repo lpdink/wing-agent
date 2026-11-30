@@ -12,9 +12,11 @@ questions，带权威 answer）。结算的唯一发射点是 ``WingAgent.ask_fe
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
+from _support import sessions_root
 
 from wing.agent import WingAgent
 from wing.agent.tool_executor import _current_tool_call_id
@@ -26,6 +28,7 @@ from wing.event import (
     wire_dump,
 )
 from wing.runtime import WingRuntime
+from wing.schema import Message, TextBlock, ToolUseBlock
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
@@ -93,7 +96,7 @@ class TestSettlementPaths:
         await agent.post("Proceed: y", tool_call_id="tc-1")
         assert await asyncio.wait_for(task, timeout=2.0) == "Proceed: y"
 
-        ((settled,),) = [_settled(agent)]
+        (settled,) = _settled(agent)
         assert settled.state == "answered"
         assert settled.answer == "Proceed: y"
         assert settled.tool_call_id == "tc-1"
@@ -114,7 +117,7 @@ class TestSettlementPaths:
         await agent.post(ASK_CANCEL_TOKEN, tool_call_id="tc-cancel")
         assert await asyncio.wait_for(task, timeout=2.0) == ASK_CANCEL_TOKEN
 
-        ((settled,),) = [_settled(agent)]
+        (settled,) = _settled(agent)
         assert settled.state == "cancelled"
         assert settled.answer is None, "取消哨兵不外泄进链"
         assert settled.questions == _QUESTIONS
@@ -128,7 +131,7 @@ class TestSettlementPaths:
         with pytest.raises(asyncio.TimeoutError):
             await _ask(agent, "tc-expired", timeout=0.01)
 
-        ((settled,),) = [_settled(agent)]
+        (settled,) = _settled(agent)
         assert settled.state == "expired"
         assert settled.answer is None
         assert settled.tool_call_id == "tc-expired"
@@ -147,7 +150,7 @@ class TestSettlementPaths:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=2.0)
 
-        ((settled,),) = [_settled(agent)]
+        (settled,) = _settled(agent)
         assert settled.state == "interrupted"
         assert settled.answer is None
         assert settled.tool_call_id == "tc-int"
@@ -165,8 +168,55 @@ class TestSettlementPaths:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=2.0)
 
-        ((settled,),) = [_settled(agent)]
+        (settled,) = _settled(agent)
         assert settled.state == "interrupted"
+
+        await agent.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_unexpected_exception_settles_as_interrupted_and_is_logged(
+        self, runtime, wing_warnings: list[str]
+    ):
+        """非取消、非超时的异常：结算按 interrupted 记账，但原始异常必须留痕。
+
+        ask 这一层是四条退出路径的唯一收口——一个内部 bug 若在这里静默变成
+        "interrupted"，就彻底隐身了（栈在这里还完整）。
+        """
+        _, agent = _session(runtime)
+
+        task = asyncio.create_task(_ask(agent, "tc-boom"))
+        await asyncio.sleep(0.01)
+        agent._inbox.require_feedback_waiter("tc-boom").set_exception(
+            RuntimeError("tool blew up")
+        )
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+        (settled,) = _settled(agent)
+        assert settled.state == "interrupted"
+        assert settled.answer is None
+        assert any(
+            "unexpected RuntimeError" in message and "tc-boom" in message
+            for message in wing_warnings
+        ), wing_warnings
+
+        await agent.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_interrupt_is_not_logged_as_an_error(
+        self, runtime, wing_warnings: list[str]
+    ):
+        """取消是正常收场：只留一条 INFO，不往 WARNING/ERROR 上报警。"""
+        _, agent = _session(runtime)
+
+        task = asyncio.create_task(_ask(agent, "tc-quiet"))
+        await asyncio.sleep(0.01)
+        agent._inbox.cancel_all_waiters()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+        assert [_settled(agent)[0].state] == ["interrupted"]
+        assert not [m for m in wing_warnings if "ask_feedback" in m], wing_warnings
 
         await agent.shutdown()
 
@@ -294,6 +344,89 @@ class TestReplayRule:
         await agent.shutdown()
 
 
+class TestRecordsWrittenBeforeStateExisted:
+    """改动前写下的 ask 记录（没有 ``state`` 键）必须仍然读得回来。
+
+    ``state`` 在**落盘模型**上带缺省值 ``"pending"``，这不是给线上帧留的兼容口
+    （线上帧由 Rust 侧严格执行「必填」）。原因在加载路径：链载入逐条容错，校验失败
+    的记录被**跳过**，而它后面的记录 ``parent_uuid`` 仍指向它 —— ``trace_chain``
+    在那里断掉，整段前缀（含更早的用户 / assistant 消息）从活跃链上消失，后续的
+    工具消息则成了没有调用的孤儿。所以「让 state 必填」不是"拒绝不支持的版本"，
+    而是静默毁掉旧会话。
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_record_without_state_loads_and_keeps_the_chain_intact(
+        self, tmp_path
+    ):
+        runtime = WingRuntime()
+        session = runtime.create_session()
+        sid = session.session_id
+        agent = session.agent
+        agent._worker.cancel()
+        cm = agent.context_manager
+        cm.add_message(Message(role="user", content="hi"))
+        cm.add_message(
+            Message(
+                role="assistant",
+                content_blocks=[
+                    ToolUseBlock(id="call_ask", name="AskUserQuestion", input={})
+                ],
+            )
+        )
+        agent.emit(AskEvent(tool_call_id="call_ask", questions=_QUESTIONS))
+        agent.emit(
+            AskEvent(
+                tool_call_id="call_ask",
+                questions=_QUESTIONS,
+                state="answered",
+                answer="Proceed: y",
+            )
+        )
+        cm.add_message(Message(role="tool", tool_call_id="call_ask", content="y"))
+        cm.add_message(
+            Message(role="assistant", content_blocks=[TextBlock(text="done")])
+        )
+        await agent.shutdown()
+
+        # 改写成"改动前"的形态：ask 记录没有 state / answer 键。
+        history = sessions_root() / sid / "history.jsonl"
+        records = [
+            json.loads(line)
+            for line in history.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        asks = 0
+        for record in records:
+            if record.get("type") == "ask":
+                asks += 1
+                record.pop("state", None)
+                record.pop("answer", None)
+        assert asks == 2, records
+        history.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+            encoding="utf-8",
+        )
+
+        # 重新加载：链必须连通，前缀一条都不许丢。
+        reloaded = WingRuntime()
+        loaded = reloaded.resume_session(sid)
+        loaded_cm = loaded.agent.context_manager
+        assert [m.role for m in loaded_cm.get_context_window()] == [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+        ], [(m.role, m.content) for m in loaded_cm.get_context_window()]
+        assert [m.content for m in loaded_cm.get_context_window()][0] == "hi"
+        # 那条 ask 记录读回来仍是 pending（缺键 = 缺省），且因为按 waiter 过滤、
+        # 现在没有 waiter，它不进重放视图。
+        loaded_asks = [e for e in loaded_cm._messages if isinstance(e, AskEvent)]
+        assert [e.state for e in loaded_asks] == ["pending", "pending"]
+        assert loaded_cm.get_active_events(pending_ask_ids=set()) == []
+        await loaded.agent.shutdown()
+
+
 class TestEventShape:
     """新字段的缺省值与 wire 形态。"""
 
@@ -301,17 +434,6 @@ class TestEventShape:
         event = AskEvent(questions=_QUESTIONS)
         assert event.state == "pending"
         assert event.answer is None
-        # 存量日志（没有这两个键）读回即 pending。
-        legacy = AskEvent.model_validate(
-            {
-                "type": "ask",
-                "tool_call_id": "tc-old",
-                "questions": _QUESTIONS,
-                "request_id": "req-old",
-            }
-        )
-        assert legacy.state == "pending"
-        assert legacy.answer is None
 
     @pytest.mark.parametrize(
         "state", ["pending", "answered", "cancelled", "expired", "interrupted"]

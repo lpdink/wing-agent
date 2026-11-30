@@ -174,11 +174,14 @@ fn settled_lines(
 /// Per-question answer lines, in question order (`None` = nothing to show).
 ///
 /// Two sources, one shape: the settling event's `answer`, paired with the
-/// questions **exactly as the backend's `ask_user._answer_text` pairs them**
-/// (line *i* ↔ question *i*, the tab label prefix stripped, empty lines kept —
-/// they are answers too), or, while no record has landed, the panel's own
-/// answers. Multi-select answers are `", "`-joined on the way out, so they split
-/// back into one line per chosen label.
+/// questions **exactly as the backend's `ask_user._answer_text` pairs them** —
+/// the whole reply is trimmed first, then line *i* ↔ question *i*, tab-label
+/// prefix stripped, interior empty lines kept (they hold an index). An `answered`
+/// record whose text is empty (or all whitespace) is "answered nothing": every
+/// question renders the unanswered placeholder, exactly as the tool reported to
+/// the model. While no record has landed, the panel's own answers are used.
+/// Multi-select answers are `", "`-joined on the way out, so they split back into
+/// one line per chosen label.
 fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
     let multi_select = |qi: usize| panel.questions[qi].multi_select;
     if panel.is_settled() {
@@ -186,9 +189,7 @@ fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
             // Cancelled / expired / interrupted: the questions stay, no answers.
             return vec![None; panel.questions.len()];
         };
-        if answer.lines().next().is_none() {
-            return vec![None; panel.questions.len()];
-        }
+        let answer = answer.trim();
         return (0..panel.questions.len())
             .map(|qi| {
                 let parts = match answer.lines().nth(qi) {
@@ -196,7 +197,8 @@ fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
                         strip_answer_prefix(line, &panel.questions[qi]),
                         multi_select(qi),
                     ),
-                    // Fewer answer lines than questions: the rest went unanswered.
+                    // Fewer answer lines than questions (an empty reply included):
+                    // the rest went unanswered.
                     None => vec![UNANSWERED_PLACEHOLDER.to_string()],
                 };
                 Some(parts)
@@ -283,7 +285,15 @@ fn ask_tab_bar(panel: &AskPanel, palette: &ThemePalette) -> Line<'static> {
             },
         });
     }
-    tab_bar("? ", &tabs, panel.current, palette)
+    // The window follows the active tab; a settled panel's `current` may still be
+    // the confirm page, which no longer exists as a tab here — clamp instead of
+    // scrolling the whole bar off to a position that renders nothing.
+    let active = if panel.finished.is_some() {
+        panel.current.min(panel.questions.len().saturating_sub(1))
+    } else {
+        panel.current
+    };
+    tab_bar("? ", &tabs, active, palette)
 }
 
 // ── Option rows ──────────────────────────────────────────────────
@@ -832,6 +842,37 @@ mod tests {
             "the third answer must not slide onto the second question: {out}"
         );
         assert!(out.contains("  → wing"), "{out}");
+    }
+
+    /// The reply is trimmed before it is split (the backend's `_answer_text`
+    /// starts with `strip()`), so a reply that begins with a blank line pairs the
+    /// same way it did for the tool: the leading newline is not a question slot.
+    #[test]
+    fn a_leading_blank_line_does_not_shift_the_answers() {
+        let mut panel = multi_panel();
+        panel.settle(AskState::Answered, Some("\n配色方案: 深色主题".into()));
+        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+        assert!(out.contains("theme?\n  → 深色主题"), "{out}");
+        assert!(
+            !out.contains("theme?\n  → (user did not answer)"),
+            "the blank line must not become question 0's answer: {out}"
+        );
+    }
+
+    /// `answered` with nothing in it is "answered nothing" — the tool reported the
+    /// placeholder for every question, so the record shows the same.
+    #[test]
+    fn an_empty_answered_reply_shows_the_placeholder_for_every_question() {
+        for answer in ["", "   ", "\n"] {
+            let mut panel = multi_panel();
+            panel.settle(AskState::Answered, Some(answer.into()));
+            let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+            assert_eq!(
+                out.matches("  → (user did not answer)").count(),
+                2,
+                "answer {answer:?}: {out}"
+            );
+        }
     }
 
     /// Answer text that carries no known prefix arrives verbatim (a client that

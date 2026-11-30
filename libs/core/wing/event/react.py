@@ -228,8 +228,11 @@ class AskEvent(WingEvent):
     # 对应的 feedback waiter（并发 ask 场景下区分回复归属）。
     tool_call_id: str = ""
     questions: list[dict]
-    # 缺省 pending：存量日志 / 旧帧里没有该键，读回来仍是"还挂着"，与既有重放过滤
-    # （只下发 pending_ask_ids 里的）完全兼容。
+    # 必填语义：**每个产出方都写它**，线上一律带这个键（Rust 侧无缺省值，缺键 =
+    # 版本错配）。落盘模型上留缺省值 `pending` 是为了**加载路径**：链载入逐条容错，
+    # 读不回来的记录会被跳过，而后续记录的 parent_uuid 仍指向它 —— trace_chain 就
+    # 在那里断掉（前缀整段丢失 + 后续工具消息成孤儿）。改动前写下的记录没有这个键，
+    # 让字段必填会把它们从活跃链上抹掉，而不是"拒绝一个不支持的版本"。
     state: AskState = "pending"
     # 用户答复原文（仅 answered 时非 None；逐字，可能含 `header: ` 前缀）。
     # cancelled 的哨兵不外泄，expired / interrupted 没有答复。
