@@ -553,13 +553,14 @@ class TestDoCompactSlots:
 
     @pytest.mark.asyncio
     async def test_huge_last_user_is_inherited_without_bound(self, tmp_dir):
-        """已知边界：last-user 没有长度上界——原话够大时压缩不再释放空间。
+        """已知边界：last-user 没有长度上界——节点不会小于它保留的那份原话。
 
-        节点正文（含那份原话）自己就跨过 early 阈值，于是两种形态都压不出空间：
-        **窗口里只剩节点**时两条切点路径都返回 0（`select_cut` 不把下标 0 当候选；估算兜底
-        还会剔掉末尾那条未答复的 user 消息），这一轮压掉 0 条消息；**节点之后又来了消息**
-        时切点落在节点边界上（`pick_cut == 1`），压掉的是节点自己——新节点继承同一份原话，
-        大小不变。这是"不限制槽位长度"的代价，不是崩溃；边界登记在 docs/dev/compaction.md。
+        节点正文（含那份原话）自己就跨过 early 阈值。区间里没有**更新的**原话可替换时，
+        压缩释放不出空间：**窗口里只剩节点**时两条切点路径都返回 0（`select_cut` 不把下标 0
+        当候选；估算兜底还会剔掉末尾那条未答复的 user 消息），连压缩都不发生；**后面跟着的
+        只有 assistant / tool 消息**时切点落在节点边界上，压掉的是节点自己——新节点继承同一份
+        原话、大小不变。（后面又聊了几轮、区间里有更新的原话时，槽位被替换，节点随之缩小。）
+        这是"不限制槽位长度"的代价，不是崩溃；边界登记在 docs/dev/compaction.md。
         """
         huge = "x" * 40_000
         cm = make_cm(
@@ -580,9 +581,16 @@ class TestDoCompactSlots:
         # 只剩节点：两条切点路径都压不掉任何东西（0 = 本轮无进展）。
         assert compactor.pick_cut(window, trust_start=0, server_tokens=40_000) == 0
         assert compactor.pick_cut(window, trust_start=0, server_tokens=None) == 0
-        # 节点之后又有消息：切点落在节点边界上，压掉的是节点自己（新节点同大）。
-        with_input = [*window, _user("next")]
-        assert compactor.pick_cut(with_input, trust_start=0, server_tokens=40_000) == 1
+        # 后面跟着的只有 assistant 消息（没有更新的原话可替换）：切点落在节点边界上，
+        # 压掉的是节点自己——要么不压，要么压成同样大。
+        continuation = [*window, _reply("still working")]
+        assert (
+            compactor.pick_cut(continuation, trust_start=0, server_tokens=40_000) == 1
+        )
+        rewritten = await compactor.do_compact(
+            [cm.system_prompt, *continuation], "m", _provider("summary")[0]
+        )
+        assert parse_last_user_slot(rewritten.content or "") == huge
 
     @pytest.mark.asyncio
     async def test_file_slots_from_this_round_only(self, tmp_dir):
