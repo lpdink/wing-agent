@@ -115,6 +115,13 @@ class Message(ChainNode):
     当前两条链路使用：**user**（用户贴图，WS/HTTP 消息的 media 列表）与
     **tool**（ReadImage 读图结果）；assistant / system 不携带。None = 无媒体——
     落盘时 None 被自然剥除，无媒体消息的 history 记录与引入 media 之前完全一致。"""
+    origin_session_id: str | None = None
+    """发送方会话 id（谁发的：跨会话投递时由调用方声明，仅 user 消息携带）。
+
+    这是**事实**不是正文：它随消息落盘、随投影出网，正文一个字节都不改。表征只有
+    一处——模型请求序列化时前置一行 ``[wing] comes from wing session: <sid>``
+    （见 :mod:`wing.attribution`）。None = 来源未知（用户自己的 shell、旧记录、或
+    多条不同来源的输入被合并成一条）。"""
     tool_call_id: str | None = None
     usage: "LLMUsage | None" = (
         None  # assistant 消息的 token 审计信息，持久化后重放可恢复
@@ -173,6 +180,7 @@ class Message(ChainNode):
         reasoning_content: str | None = None,
         content_blocks: list[ContentBlock] | None = None,
         media: list[MediaRef] | None = None,
+        origin_session_id: str | None = None,
         tool_calls: list[ToolCall] | None = None,
         tool_call_id: str | None = None,
         usage: LLMUsage | None = None,
@@ -198,6 +206,7 @@ class Message(ChainNode):
                 ("reasoning_content", reasoning_content),
                 ("content_blocks", content_blocks),
                 ("media", media),
+                ("origin_session_id", origin_session_id),
                 ("tool_calls", tool_calls),
                 ("tool_call_id", tool_call_id),
                 ("usage", usage),

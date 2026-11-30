@@ -233,6 +233,12 @@ class PendingUserMessage(BaseModel):
     origin_request_id: str
     content: str
     media: list[MediaRef]
+    origin_session_id: str | None = None
+    """发送方会话 id（谁发的；None = 本会话自己 / 未知）。只作展示标注，正文没动过。
+
+    嵌套在 `sync_session` 的列表里，`wire_dump` 的**顶层** null 剥除够不到它，所以快照里
+    可能是显式 `null`（与 `ToolExecutionTiming` 同口径）；读侧一律按缺席处理。
+    """
 
 
 class UserMessageQueuedEvent(WingEvent, PendingUserMessage):
@@ -248,6 +254,8 @@ class UserMessageCommittedEvent(WingEvent):
     origin_request_ids: list[str]
     content: str
     media: list[MediaRef]
+    origin_session_id: str | None = None
+    """发送方会话 id（合并批次里来源不一致时为 None，见 ``_commit_user_batch``）。"""
 
 
 class UserMessagesDroppedEvent(WingEvent):
@@ -262,6 +270,8 @@ class UserMessageAcceptedEvent(WingEvent):
     type: Literal["user_message_accepted"] = "user_message_accepted"
     content: str
     origin_request_id: str = ""
+    origin_session_id: str | None = None
+    """发送方会话 id（谁发的；None = 本会话自己 / 未知）。审计流水据此统计跨会话流量。"""
 
 
 class DiffContentEvent(WingEvent):

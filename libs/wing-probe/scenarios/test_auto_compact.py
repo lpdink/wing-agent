@@ -306,7 +306,12 @@ async def hold_delta(content):
 
         refresh = await old_view.watch.expect("session_history_refreshed")
         assert refresh.data["pending_user_messages"] == [
-            {"origin_request_id": queued_id, "content": "still queued", "media": []}
+            {
+                "origin_request_id": queued_id,
+                "content": "still queued",
+                "media": [],
+                "origin_session_id": None,
+            }
         ]
         assert [m["content"] for m in refresh.data["messages"]][-1] == "delta"
         await old_view.watch.expect(

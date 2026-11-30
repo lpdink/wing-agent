@@ -240,11 +240,15 @@ pub fn parent_session_id_from_env() -> Option<String> {
 /// [`parent_session_id_from_env`]'s pure core (the env is process-global and
 /// therefore untestable): `None` = variable absent, `Some` = its value.
 ///
+/// 归一化在这里做一次（首尾空白 trim）：三个消费者（血缘 / 唤醒目标 / 发送方声明）
+/// 拿到的是同一个规范形——同一个 env 读值不会在三处给出三种答案。trim 之后才判空，
+/// 所以纯空白等同于没设。
+///
 /// Hygiene rules (same gate as the backend): non-empty, ≤ 128 **bytes**,
 /// no leading `.`, no path separators or `..`, no ASCII control characters.
 /// (`String` is UTF-8 by construction, so the encodability rule coincides.)
 fn parent_session_id(raw: Option<String>) -> Option<String> {
-    let value = raw?;
+    let value = raw?.trim().to_string();
     if !value.is_empty()
         && value.len() <= SESSION_ID_MAX_BYTES
         && !value.starts_with('.')
@@ -451,6 +455,23 @@ mod tests {
             );
         }
         assert_eq!(parent_session_id(None), None, "absent is silent");
+    }
+
+    /// 归一化只在这里做一次：三个消费者（血缘 / 唤醒目标 / 发送方声明）拿到同一个值。
+    /// 纯空白 trim 成空 → 等同于没设（不是「来自一个空会话」）。
+    #[test]
+    fn the_gate_normalises_surrounding_whitespace_once() {
+        assert_eq!(
+            parent_session_id(Some("  sched  ".to_string())),
+            Some("sched".to_string())
+        );
+        // 首尾任何空白（含 tab / 换行）都 trim 掉；**内部**控制字符照旧被拒。
+        assert_eq!(
+            parent_session_id(Some("\t sched\n".to_string())),
+            Some("sched".to_string())
+        );
+        assert_eq!(parent_session_id(Some("sch\ted".to_string())), None);
+        assert_eq!(parent_session_id(Some("   ".to_string())), None);
     }
 
     #[test]

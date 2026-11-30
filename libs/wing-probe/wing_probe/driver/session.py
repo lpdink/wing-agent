@@ -148,6 +148,7 @@ class Session:
         *,
         tool_call_id: str | None = None,
         media: Sequence[Mapping[str, Any]] | None = None,
+        origin_session_id: str | None = None,
     ) -> str:
         """经 WS 发一条用户消息（返回 ``request_id``——可对上 ``delivered`` 等事件）。
 
@@ -157,7 +158,11 @@ class Session:
         """
         ws = self.driver.websocket
         return await ws.send_request(
-            self.session_id, content, tool_call_id=tool_call_id, media=media
+            self.session_id,
+            content,
+            tool_call_id=tool_call_id,
+            media=media,
+            origin_session_id=origin_session_id,
         )
 
     async def chat(self, text: str, *, within: float = DEFAULT_TURN_WITHIN) -> Event:

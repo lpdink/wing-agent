@@ -189,6 +189,7 @@ class AgentEventSink:
                 origin_request_id=pending.origin_request_id,
                 content=pending.content,
                 media=pending.media,
+                origin_session_id=pending.origin_session_id,
             )
         )
 
@@ -203,6 +204,7 @@ class AgentEventSink:
                 origin_request_ids=origin_request_ids,
                 content=message.content or "",
                 media=message.media or [],
+                origin_session_id=message.origin_session_id,
             )
         )
 
@@ -211,12 +213,16 @@ class AgentEventSink:
             self.emit(UserMessagesDroppedEvent(origin_request_ids=origin_request_ids))
 
     def user_message_accepted(
-        self, content: str, origin_request_id: str | None
+        self,
+        content: str,
+        origin_request_id: str | None,
+        origin_session_id: str | None = None,
     ) -> None:
         self.emit(
             UserMessageAcceptedEvent(
                 content=content,
                 origin_request_id=origin_request_id or "",
+                origin_session_id=origin_session_id,
             )
         )
 

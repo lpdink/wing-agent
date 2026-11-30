@@ -35,6 +35,22 @@
 不读血缘树——两张图通常重合，但语义上各管各的：血缘是分类与呈现的事实，唤醒是"会发生
 什么"的事实。
 
+### 1.2 发送方归属（同一份 env 的第三个消费者）
+
+同一份环境变量还有**第三个消费者**：`wing run` 把发送方作为 `origin_session_id` 报给网关
+（**只报事实**——正文一个字节都不改）。后端把它当消息属性落盘（`Message.origin_session_id`，
+`history.jsonl` 记录里可见，审计流水也留一列），表征只有一处：**模型请求序列化**时给该 user
+消息前缀一行 `[wing] comes from wing session: <sid>`（`libs/core/wing/attribution.py`）。
+所以收件方「转录干净、模型知情」：`wing tail` / TUI 正文里没有这行，TUI 另在消息内容的第一行画一条
+dim `↳ from <sid>`（live 与 resume 两条路径都带该字段）。定向回答 ask（`--tool-call-id`）不报。
+
+**提示，不是凭据**：字段由调用方自述，任何客户端都能填任意合法形态的 session id（格式卫生照
+session id 的规则，且不许折行——Unicode 行 / 段分隔符与格式字符同样拒，因为它会进模型请求正文）。
+据此路由前应自行核对血缘
+（`wing ps --parent <sid>` / `wing info <sid>`）——与血缘、唤醒同为软机制。
+三个消费者共用一道卫生闸门（`cmd/common.rs` 的 `parent_session_id_from_env`，含首尾 trim），
+拿到的是同一个规范形。命令面见 `.agents/skills/wing-cli/SKILL.md` §3.2。
+
 ## 2. 数据模型与协议
 
 - **持久**：`SessionMetadata.parent_session_id: str | None`（metadata.json）。创建时

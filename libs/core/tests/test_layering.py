@@ -78,6 +78,7 @@ FAMILIES: dict[str, Family] = {
     "schema": Family("schema", L1),
     "media": Family("media", L1),
     "chain": Family("chain", L1),
+    "attribution": Family("attribution", L1),
     "store": Family("store", L2),
     "event": Family("event", L2),
     "hooks": Family("hooks", L2),
@@ -106,6 +107,7 @@ FAMILIES: dict[str, Family] = {
 # 迁移完成后同一张表自动生效。新增包必须在此登记（未登记 = 测试失败）。
 FAMILY_RULES: tuple[tuple[str, str], ...] = (
     ("wing.chain", "chain"),
+    ("wing.attribution", "attribution"),
     ("wing.common", "common"),
     ("wing.schema", "schema"),
     ("wing.media", "media"),

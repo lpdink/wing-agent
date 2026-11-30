@@ -84,6 +84,7 @@ def _for_summary(message: Message) -> Message:
         role=message.role,
         content=COMPACT_IMAGE_MARKER,
         tool_call_id=message.tool_call_id,
+        origin_session_id=message.origin_session_id,
     )
 
 

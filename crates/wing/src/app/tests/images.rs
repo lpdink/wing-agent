@@ -2152,6 +2152,7 @@ fn a_submitted_picture_draws_before_the_upload_lands() {
             origin_request_id: request_id.clone(),
             content: "看这张".into(),
             media: vec![media.clone()],
+            origin_session_id: None,
         },
         meta: meta.clone(),
     });
@@ -2166,6 +2167,7 @@ fn a_submitted_picture_draws_before_the_upload_lands() {
         origin_request_ids: vec![request_id],
         content: "看这张".into(),
         media: vec![media],
+        origin_session_id: None,
         meta,
     });
     assert!(has_placeholder(&frame(&mut app, &mut term)));

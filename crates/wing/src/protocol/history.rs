@@ -76,6 +76,13 @@ pub struct SessionMessage {
     /// pictures", never to a dropped record).
     #[serde(default, deserialize_with = "super::media::user_media_refs")]
     pub media: Vec<MediaRef>,
+    /// Who sent this user message (`wing run` reports the caller session).
+    ///
+    /// Absent = unknown (the user's own shell, an old record, a merged batch of
+    /// mixed senders). The transcript shows it as a label above the bubble; the
+    /// body itself is never modified.
+    #[serde(default)]
+    pub origin_session_id: Option<String>,
 }
 
 impl SessionMessage {
@@ -149,6 +156,31 @@ mod tests {
         assert!(msg.tool_calls.is_none());
         assert!(msg.tool_call_id.is_none());
         assert!(!msg.has_tool_calls());
+    }
+
+    /// 发送方事实：带 origin 的记录解出 `Some`；旧记录（缺键 / null）解出 `None`
+    /// ——两者语义都是"来源未知"，不是兼容分支。
+    #[test]
+    fn origin_session_id_decodes_and_defaults_to_none() {
+        let declared = SessionMessage::from_json(&json!({
+            "role": "user",
+            "content": "fix the widget",
+            "origin_session_id": "20261015-211837-sched"
+        }))
+        .unwrap();
+        assert_eq!(
+            declared.origin_session_id.as_deref(),
+            Some("20261015-211837-sched")
+        );
+        assert_eq!(declared.content, "fix the widget", "正文原样");
+
+        for payload in [
+            json!({"role": "user", "content": "old record"}),
+            json!({"role": "user", "content": "old record", "origin_session_id": null}),
+        ] {
+            let msg = SessionMessage::from_json(&payload).unwrap();
+            assert!(msg.origin_session_id.is_none(), "{payload}");
+        }
     }
 
     #[test]

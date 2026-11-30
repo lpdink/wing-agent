@@ -169,27 +169,52 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
             await session.watch.expect(
                 "user_message_queued", where={"origin_request_id": mixed_id}
             )
+            # 快照里的待处理输入：`origin_session_id` 显式 null（嵌套列表不在
+            # `wire_dump` 的顶层 null 剥除范围内），这些输入都没有发送方声明。
             pending = [
-                {"origin_request_id": text_id, "content": "same", "media": []},
-                {"origin_request_id": http_id, "content": "", "media": [media]},
+                {
+                    "origin_request_id": text_id,
+                    "content": "same",
+                    "media": [],
+                    "origin_session_id": None,
+                },
+                {
+                    "origin_request_id": http_id,
+                    "content": "",
+                    "media": [media],
+                    "origin_session_id": None,
+                },
                 {
                     "origin_request_id": mixed_id,
                     "content": "same",
                     "media": [second_media],
+                    "origin_session_id": None,
                 },
             ]
             assert len(probe.requests_for(MODEL)) == 1
             assert not observer.watch.events("tool_call_result")
             for subscriber in (session, observer):
+                # 直播帧的顶层 null 被 `wire_dump` 剥掉 → 缺席读作 None（与快照的
+                # 显式 null 同义：这两条链上"不知道谁发的"只有一种含义）。
                 observed = [
                     {
-                        key: event.data[key]
-                        for key in ("origin_request_id", "content", "media")
+                        key: event.data.get(key)
+                        for key in (
+                            "origin_request_id",
+                            "content",
+                            "media",
+                            "origin_session_id",
+                        )
                     }
                     for event in subscriber.watch.events("user_message_queued")
                 ]
                 assert observed == [
-                    {"origin_request_id": start_id, "content": "begin", "media": []},
+                    {
+                        "origin_request_id": start_id,
+                        "content": "begin",
+                        "media": [],
+                        "origin_session_id": None,
+                    },
                     *pending,
                 ]
 
@@ -460,8 +485,14 @@ async def test_cancel_confirms_preparing_and_queued_input(
                 "origin_request_id": preparing_id,
                 "content": preparing_content,
                 "media": [],
+                "origin_session_id": None,
             },
-            {"origin_request_id": queued_id, "content": "later", "media": []},
+            {
+                "origin_request_id": queued_id,
+                "content": "later",
+                "media": [],
+                "origin_session_id": None,
+            },
         ]
         if replace_agent:
             http = session.driver.http

@@ -95,6 +95,9 @@ def serialize_message(msg: Message) -> dict:
     if msg.media:
         # 引用式媒体（MediaRef 元数据），绝无 base64——字节在 SessionStore。
         d["media"] = [ref.model_dump() for ref in msg.media]
+    if msg.origin_session_id is not None:
+        # 发送方事实（resume 路径）：前端据此在气泡上方标注谁发的。
+        d["origin_session_id"] = msg.origin_session_id
     return d
 
 
@@ -1341,13 +1344,15 @@ class Session:
         request_id: str | None = None,
         tool_call_id: str | None = None,
         media: list[MediaRef] | None = None,
+        origin_session_id: str | None = None,
     ) -> None:
         """投递用户消息。
 
         先写入第一条消息 metadata（标题）与最后互动时间，再转发给 agent。
         tool_call_id 非 None 时表示这是对某个 Ask 事件的定向回复。
         media 非空时消息携带媒体引用（字节在会话媒体目录；引用已由
-        ``SessionManager._post`` 闸门校验可兑现）。
+        ``SessionManager._post`` 闸门校验可兑现）。``origin_session_id`` 是发送方
+        自述（已过格式闸门），只当事实带进消息——正文不改。
 
         第一条消息是会话的**出生**时刻（见 :meth:`materialize`）：草稿里的全部
         状态随它一次落盘。已经在盘上的会话（fork 子会话 / resume）没有「草稿期」，
@@ -1380,4 +1385,5 @@ class Session:
             request_id=request_id,
             tool_call_id=tool_call_id,
             media=media,
+            origin_session_id=origin_session_id,
         )
