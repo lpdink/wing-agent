@@ -184,8 +184,9 @@ class Inbox:
         """仍然挂起的 ask 的 tool_call_id 集合（权威待答集合）。
 
         `_feedback_waiters` 的键集合即"仍在等待回答"的 ask——resume 重放
-        据此过滤链上的 AskEvent，只下发仍挂起的提问。已答（unregister_waiter）
-        或已失效（cancel_all_waiters）的 ask 自然不在集合中。
+        据此过滤链上的 `AskEvent`，只下发仍挂起的提问。已答（unregister_waiter）
+        或已失效（cancel_all_waiters）的 ask 自然不在集合中；结算走**另一支事件
+        类型**（`AskSettledEvent`），不经过这道过滤，一律下发。
         """
         return set(self._feedback_waiters.keys())
 

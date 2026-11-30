@@ -322,6 +322,11 @@ impl App {
                 self.ctx.current_thinking = None;
                 self.ctx.current_assistant = None;
 
+                if !super::draws_tool_card(&tool_name) {
+                    // 没有工具卡的工具（AskUserQuestion）：思考收尾在上面已经做完。
+                    return None;
+                }
+
                 if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
                     // Update existing streaming cell — O(1) append; the
                     // parse waits for the frame boundary. `is_final` forces
@@ -353,6 +358,11 @@ impl App {
                 self.ctx.current_thinking = None;
                 self.ctx.current_assistant = None;
 
+                if !super::draws_tool_card(&tool_name) {
+                    // 同上：没有工具卡。
+                    return None;
+                }
+
                 if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
                     self.chat.update_tool_args_by_index(idx, tool_args);
                     self.chat.set_tool_status_by_index(idx, ToolStatus::Pending);
@@ -381,7 +391,12 @@ impl App {
                 tool_success,
                 ..
             } => {
-                self.dismiss_resolved_ask(&tool_call_id);
+                // AskUserQuestion 的卡由 ask 事件负责（结算记录已经收口）：结果既不是
+                // 卡，也不该走"拿到结果就移除 ask 卡"——那会把刚渲染好的问答记录删掉。
+                // Bash 危险命令确认保持既有行为（它的确认卡是工具卡之外的临时卡）。
+                if super::draws_tool_card(&tool_name) {
+                    self.dismiss_resolved_ask(&tool_call_id);
+                }
                 self.handle_tool_result(
                     tool_name,
                     tool_args,
@@ -465,7 +480,7 @@ impl App {
                         "ask event carries no questions; answering as cancelled"
                     );
                     self.chat.push(ChatCell::WarningMessage(
-                        "The agent sent an ask without questions; answered as cancelled".into(),
+                        super::ASK_WITHOUT_QUESTIONS_WARNING.into(),
                     ));
                     self.reply_to_ask(
                         crate::shared::panels::ask::ASK_CANCEL_CONTENT.to_string(),
@@ -486,6 +501,19 @@ impl App {
                 // Bring the ask into view so the user sees it immediately and
                 // understands why Up/Down now navigate the panel.
                 self.chat.jump_bottom();
+            }
+            // ---- Ask settled (the round is over) ----
+            //
+            // 只渲染：不注册交互面板、不抢键盘、不通知。live 与 replay 走同一个
+            // 入口（`ChatView::settle_ask`），所以已结算卡两条路径逐字节一致。
+            WingEvent::AskSettled {
+                tool_call_id,
+                questions,
+                state,
+                answer,
+                ..
+            } => {
+                self.settle_ask_card(&tool_call_id, &questions, state, answer.as_deref());
             }
             other => return Some(other),
         }
@@ -832,13 +860,21 @@ impl App {
         // built as a ToolCall cell by step 1/2 before step 4 applies
         // the diff — the anchor always exists first.
         //
+        // Ask cards land where the `AskUserQuestion` call sat, not at the tail:
+        // the message pass records those positions, the event pass consumes them
+        // (see `replay::AskAnchors`).
+        let mut ask_anchors = replay::AskAnchors::default();
         // 1. Committed Message projections (text/thinking/ToolCall cells).
-        replay::replay_messages(&mut self.chat, &messages);
+        replay::replay_messages(&mut self.chat, &messages, &mut ask_anchors);
         // 2. Uncommitted assistant Message projection — SAME replay path
         //    (a single Message payload, not a list). Never fed to
         //    handle_event as a pseudo-event.
         if let Some(uncommitted_msg) = &uncommitted {
-            replay::replay_messages(&mut self.chat, std::slice::from_ref(uncommitted_msg));
+            replay::replay_messages(
+                &mut self.chat,
+                std::slice::from_ref(uncommitted_msg),
+                &mut ask_anchors,
+            );
         }
         if status.turn_in_flight() {
             for (call_id, timing) in tool_execution_timings {
@@ -884,7 +920,7 @@ impl App {
         //    cells through the same constructor as the live path;
         //    registering them makes a resumed pending ask answerable
         //    through the same channel.
-        for panel in replay::replay_events(&mut self.chat, &events) {
+        for panel in replay::replay_events(&mut self.chat, &events, &mut ask_anchors) {
             self.register_ask_panel(panel);
         }
 
@@ -920,6 +956,30 @@ impl App {
         self.offer_uncertain_recovery();
     }
 
+    /// Render a **settled** ask record (live lane) and retire its queued panel.
+    ///
+    /// The rendering goes through [`crate::ui::chat_view::ChatView::settle_ask`]
+    /// — the same entry the resume replay calls — so live and resume cannot
+    /// disagree about what a finished ask looks like. What is left here is app
+    /// state: a panel still queued for this id (the user never answered: it
+    /// expired, or the turn was interrupted) must stop owning the keyboard and
+    /// stop claiming the agent is blocked on it.
+    fn settle_ask_card(
+        &mut self,
+        tool_call_id: &str,
+        questions: &[crate::protocol::AskQuestion],
+        state: crate::protocol::AskEndState,
+        answer: Option<&str>,
+    ) {
+        // `None` = the tail: a live ask is happening now, so its card belongs
+        // at the end of the transcript (the replay passes a chain position).
+        self.chat
+            .settle_ask(tool_call_id, questions, state, answer, None);
+        if self.retire_ask_panel(tool_call_id) {
+            self.sync_program_status();
+        }
+    }
+
     /// Handle tool call results with tool-specific routing.
     ///
     /// Rendering decisions (hidden, full, truncated) are delegated to
@@ -932,6 +992,13 @@ impl App {
         tool_result: String,
         tool_success: bool,
     ) {
+        // `AskUserQuestion` has no tool card (its card is the ask event's), so
+        // its result must not resurrect one: the unified path below would
+        // append an orphan cell. The ask event already settled the card.
+        if !super::draws_tool_card(&tool_name) {
+            return;
+        }
+
         // Special handling for TodoWrite — render as TodoMessage cell
         // anchored directly after its ToolCall cell. Concurrent tool
         // execution makes results arrive out of order, so appending would

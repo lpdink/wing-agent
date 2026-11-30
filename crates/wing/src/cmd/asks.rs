@@ -238,6 +238,11 @@ fn collect_asks(events: Vec<serde_json::Value>) -> Result<Vec<PendingAsk>> {
     Ok(asks)
 }
 
+/// The answerable asks of an event: `ask` and nothing else.
+///
+/// An `ask_settled` record (answered / cancelled / expired / interrupted) is the
+/// **history** of an ask round — reporting it here would hand out a
+/// `tool_call_id` that resolves no waiter.
 fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
     match event {
         WingEvent::Ask {
@@ -319,6 +324,41 @@ mod tests {
                 }
             ]
         })
+    }
+
+    /// 结算记录不是待答：它们是另一支事件类型（`ask_settled`），`wing asks` 只认
+    /// `ask`——结算记录的 `tool_call_id` 已经解析不到任何 waiter。
+    #[test]
+    fn collect_asks_skips_settled_records() {
+        let settled = |state: &str| {
+            json!({
+                "type": "ask_settled",
+                "tool_call_id": "call_settled",
+                "questions": [{
+                    "id": "q1",
+                    "header": "verify",
+                    "question": "Proceed with the manual verification?",
+                    "multiSelect": false,
+                    "options": [{"label": "yes"}, {"label": "no"}]
+                }],
+                "state": state,
+                "answer": if state == "answered" { json!("verify: yes") } else { serde_json::Value::Null },
+                "created_at": "2026-10-10T12:00:00",
+                "request_id": "req-asks",
+            })
+        };
+
+        let asks = collect_asks(vec![
+            settled("answered"),
+            settled("cancelled"),
+            ask_event_value(), // 仍挂着的那条
+        ])
+        .expect("known types must decode");
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(asks[0].tool_call_id, "call_fake_ask_1");
+
+        // 只有结算记录时报告「没有待答」。
+        assert!(collect_asks(vec![settled("expired")]).unwrap().is_empty());
     }
 
     #[test]

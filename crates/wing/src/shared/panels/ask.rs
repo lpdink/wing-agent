@@ -37,6 +37,7 @@ use crossterm::event::KeyModifiers;
 use super::PageKind;
 use super::SelectionPanel;
 use super::wrap_index;
+use crate::protocol::AskEndState;
 use crate::protocol::AskQuestion;
 use crate::shared::text_edit;
 use crate::shared::text_edit::EditOp;
@@ -105,8 +106,21 @@ pub struct AskPanel {
     pub current: usize,
     /// Cursor on the confirm page (0 = Submit, 1 = Cancel).
     pub confirm_cursor: usize,
-    /// Set once the panel has been answered/submitted/cancelled (terminal state).
+    /// Terminal switch: set once the panel can no longer take keys (answered /
+    /// submitted / cancelled). It says *that* the panel is over, not *how* — read
+    /// [`Self::settled`] for the authoritative settlement (three of the four
+    /// settlements map onto `Cancelled` here).
     pub finished: Option<PanelFinish>,
+    /// Authoritative settlement, once its `ask_settled` record has landed
+    /// (`None` = still live, or finished locally with the record in flight).
+    ///
+    /// This — not [`Self::finished`] — is what pairs a settlement with the
+    /// **oldest unsettled card** of a `tool_call_id`: a Bash confirmation
+    /// re-asks under the same id, and a locally submitted card is already
+    /// `finished` while it still awaits the backend's record.
+    pub settled: Option<AskEndState>,
+    /// The user's reply, verbatim (only for [`AskEndState::Answered`]).
+    pub answer: Option<String>,
 }
 
 impl AskPanel {
@@ -127,7 +141,34 @@ impl AskPanel {
             current: 0,
             confirm_cursor: 0,
             finished: None,
+            settled: None,
+            answer: None,
         }
+    }
+
+    /// Record the authoritative settlement carried by an `ask_settled` event.
+    ///
+    /// `finished` follows the state so every existing "terminal ⇒ ignore keys"
+    /// path keeps working; `settled` / `answer` are what the renderer reads (a
+    /// locally submitted panel renders the same record shape, from its own
+    /// answers, until this lands).
+    pub fn settle(&mut self, state: AskEndState, answer: Option<String>) {
+        self.finished = Some(match state {
+            AskEndState::Answered => PanelFinish::Submitted,
+            _ => PanelFinish::Cancelled,
+        });
+        self.settled = Some(state);
+        self.answer = answer;
+        // The confirm page no longer exists as a tab on a settled card: park the
+        // cursor on the first question so a claimed (live) card and a drawn
+        // (resume) card render the same tab window.
+        self.current = 0;
+        self.confirm_cursor = 0;
+    }
+
+    /// Whether a settlement record has claimed this panel yet.
+    pub fn is_settled(&self) -> bool {
+        self.settled.is_some()
     }
 
     /// The text to surface in a desktop notification, if any.

@@ -32,6 +32,9 @@ ASK_ANCHOR = "Dangerous command detected"
 REJECT_ANCHOR = "Command rejected by user."
 CHOICES = ["y", "n", "yolo"]
 
+# 一次 ask 轮次落两条**不同类型**的记录（`ask` + `ask_settled`）：`expect("ask")`
+# 只取可答的那条，结算由另一支类型送（type 匹配是精确的）。
+
 
 def _question(ask: Event) -> dict:
     """Ask 事件的单问题载荷（只有 questions 一种形状）。"""
@@ -105,19 +108,35 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
     probe.files.assert_content(APPROVED_FILE, equals="approved")
 
     # ── 归属与落盘：两条 ask 各归各的调用，链上配对完整 ──
-    asks = session.watch.events(type="ask")
-    assert [event.data["tool_call_id"] for event in asks] == [
+    # 每条 ask 轮次落**两条不同类型**的记录：`ask`（提问）+ `ask_settled`
+    # （answered，带答复原文）。结算复用同一个 tool_call_id（Bash 确认的重问也是），
+    # 所以这里按链序成对核对。
+    live_asks = session.watch.events(type="ask")
+    assert [event.data["tool_call_id"] for event in live_asks] == [
         first_call_id,
         second_ask.data["tool_call_id"],
-    ], [event.data for event in asks]
+    ], [event.data for event in live_asks]
+    live_settled = session.watch.events(type="ask_settled")
+    assert [
+        (event.data["tool_call_id"], event.data["state"]) for event in live_settled
+    ] == [
+        (first_call_id, "answered"),
+        (second_ask.data["tool_call_id"], "answered"),
+    ], [event.data for event in live_settled]
+    answered = [event.data["answer"] for event in live_settled]
+    assert answered == ["Dangerous command: n", "Dangerous command: y"], answered
     view = probe.history(session)
     view.assert_tool_pairing()
     view.assert_chain_invariants()
     assert [
-        event["tool_call_id"] for event in view.events() if event["type"] == "ask"
+        (event["type"], event["tool_call_id"])
+        for event in view.events()
+        if event["type"] in ("ask", "ask_settled")
     ] == [
-        first_call_id,
-        second_ask.data["tool_call_id"],
+        ("ask", first_call_id),
+        ("ask_settled", first_call_id),
+        ("ask", second_ask.data["tool_call_id"]),
+        ("ask_settled", second_ask.data["tool_call_id"]),
     ], view.describe()
     assert [message["role"] for message in view.messages()] == [
         "user",

@@ -828,6 +828,8 @@ async fn run_turn(
         // 等客户端作答时**同时等事件流终止**：WS 一断就用默认答案收口，
         // 让轮次走到下面 `next_event() == None` 的「gateway event stream ended」错误分支——
         // 否则 `session/prompt` 会一直卡在这条客户端请求上，只以连接消失告终（无可诊断错误）。
+        // 只有 `ask` 是可应答的交互请求：`ask_settled` 是历史，ACP 侧没有
+        // "历史卡片"，它落到别的分支被忽略。
         if let WingEvent::Ask { tool_call_id, .. } = &event {
             // 三路收口：客户端作答 / 事件流已死（默认答案）/ **本会话已请求取消**。
             //

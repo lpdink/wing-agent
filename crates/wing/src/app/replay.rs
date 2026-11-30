@@ -8,19 +8,65 @@
 //! - fact-event nodes (`events`) → [`WingEvent`], the same typed decoder as
 //!   the live stream (unknown types fall back to `Unknown`).
 
+use std::collections::HashSet;
+
 use serde::Deserialize as _;
 
 use crate::protocol::SessionMessage;
 use crate::protocol::WingEvent;
 use crate::shared::constants::TOOL_TODO;
 use crate::shared::panels::ask::AskPanel;
-use crate::ui::cells::ask_msg::AskMessage;
 use crate::ui::cells::diff_view::DiffView;
 use crate::ui::cells::thinking::ThinkingBlock;
 use crate::ui::cells::todo_msg::TodoMessage;
 use crate::ui::cells::tool_call::ToolCallBlock;
 use crate::ui::chat_view::media;
 use crate::ui::chat_view::{ChatCell, ChatView};
+
+/// Where the ask cards of a replayed transcript belong.
+///
+/// **Invariant**: every insertion made during the event pass must report its
+/// index back here (`shift`). Two fallbacks deliberately do not: the unknown-diff
+/// and `uncommitted_tools` paths both `push` (append), which can only put a cell
+/// at or after every live anchor — an anchor recorded earlier in the same pass
+/// keeps pointing at the cell it meant.
+///
+/// Live pushes an ask card the moment its event arrives, i.e. **mid-transcript**
+/// (right after the cells of the message that issued the `AskUserQuestion`
+/// call). The replay gets `messages` and `events` as two lists, so it must be
+/// told that position: the message pass records it while it walks the
+/// projections, the event pass consumes it. Without this an answered ask — whose
+/// `pending` record is filtered out of the snapshot by the waiter rule — would
+/// append its card after the whole transcript, and a resume would read
+/// differently from the live view it is supposed to reproduce.
+#[derive(Debug, Default)]
+pub struct AskAnchors(Vec<(String, usize)>);
+
+impl AskAnchors {
+    /// Record the chain position of an `AskUserQuestion` call (`chat.len()` at
+    /// the point the card belongs, i.e. after the issuing message's cells).
+    fn record(&mut self, tool_call_id: &str, at: usize) {
+        self.0.push((tool_call_id.to_string(), at));
+    }
+
+    /// A cell was inserted at `at`: every recorded position at or after it moved
+    /// one to the right (so a second record with the same id lands just after the
+    /// first one's card).
+    fn shift(&mut self, at: usize) {
+        for (_, position) in &mut self.0 {
+            if *position >= at {
+                *position += 1;
+            }
+        }
+    }
+
+    fn position(&self, tool_call_id: &str) -> Option<usize> {
+        self.0
+            .iter()
+            .find(|(id, _)| id == tool_call_id)
+            .map(|(_, at)| *at)
+    }
+}
 
 /// Replay durable fact-event nodes onto the message-rendered chat view.
 ///
@@ -45,7 +91,11 @@ use crate::ui::chat_view::{ChatCell, ChatView};
 /// made stale ([`ChatView::drop_stale_separators`]): the events pass anchors
 /// derived cells (diffs) *behind* the separator the message pass inserted, a
 /// position live can never produce.
-pub fn replay_events(chat: &mut ChatView, events: &[serde_json::Value]) -> Vec<AskPanel> {
+pub fn replay_events(
+    chat: &mut ChatView,
+    events: &[serde_json::Value],
+    anchors: &mut AskAnchors,
+) -> Vec<AskPanel> {
     let mut asks: Vec<AskPanel> = Vec::new();
     for ev_val in events {
         // Decoded through the shared WingEvent mirror — the event types the
@@ -74,10 +124,10 @@ pub fn replay_events(chat: &mut ChatView, events: &[serde_json::Value]) -> Vec<A
                 ..
             } => {
                 let diff = DiffView::new(path, old_text, new_text, old_start_line, new_start_line);
-                if let Err(cell) = chat.insert_after_tool_call(&tool_call_id, ChatCell::Diff(diff))
-                {
+                match chat.insert_after_tool_call(&tool_call_id, ChatCell::Diff(diff)) {
                     // Unknown anchor — same fallback as the live DiffContent handler.
-                    chat.push(*cell);
+                    Err(cell) => chat.push(*cell),
+                    Ok(at) => anchors.shift(at),
                 }
             }
             WingEvent::Ask {
@@ -98,8 +148,37 @@ pub fn replay_events(chat: &mut ChatView, events: &[serde_json::Value]) -> Vec<A
                 // Same construction entry as the live path, so the cell
                 // rendering and the registered reply state cannot disagree.
                 let panel = AskPanel::new(tool_call_id, questions);
-                chat.push(ChatCell::Ask(AskMessage::new(panel.clone())));
+                let at = anchors.position(&panel.tool_call_id);
+                let index = chat.place_ask(panel.clone(), at);
+                anchors.shift(index);
                 asks.push(panel);
+            }
+            WingEvent::AskSettled {
+                tool_call_id,
+                questions,
+                state,
+                answer,
+                ..
+            } => {
+                // The finished half of an ask round: rendered as a read-only card
+                // through the very entry the live lane uses, so live and resume
+                // cannot disagree. It was never an answerable flow, so nothing is
+                // registered; the anchor keeps the card where live drew it.
+                if questions.is_empty() {
+                    // Live answered this one cancelled on the spot and left this
+                    // line; the record must leave the same one (nothing else can
+                    // render it — an empty card has no questions to draw).
+                    chat.push(ChatCell::WarningMessage(
+                        super::ASK_WITHOUT_QUESTIONS_WARNING.into(),
+                    ));
+                    continue;
+                }
+                let at = anchors.position(&tool_call_id);
+                if let Some(index) =
+                    chat.settle_ask(&tool_call_id, &questions, state, answer.as_deref(), at)
+                {
+                    anchors.shift(index);
+                }
             }
             // No renderer for this type → skip (forward tolerant).
             other => {
@@ -120,7 +199,15 @@ pub fn replay_events(chat: &mut ChatView, events: &[serde_json::Value]) -> Vec<A
 ///
 /// Line counts are computed at render time by `Paragraph::line_count(width)`,
 /// so no batch optimization is needed here.
-pub fn replay_messages(chat: &mut ChatView, messages: &[serde_json::Value]) {
+pub fn replay_messages(
+    chat: &mut ChatView,
+    messages: &[serde_json::Value],
+    anchors: &mut AskAnchors,
+) {
+    // `tool_call_id`s of AskUserQuestion calls: they get no tool card (the ask
+    // event owns the card), so their results must not fall through to the
+    // orphan branch below — same rule as the live `handle_tool_result`.
+    let mut ask_calls: HashSet<String> = HashSet::new();
     for msg_val in messages {
         // Decoded through the shared SessionMessage mirror: missing optional
         // fields default, null optional fields count as absent, and a payload
@@ -183,13 +270,31 @@ pub fn replay_messages(chat: &mut ChatView, messages: &[serde_json::Value]) {
                 }
 
                 // Tool calls.
+                let mut call_ids: Vec<String> = Vec::new();
                 for tc in tool_calls.unwrap_or_default() {
+                    if !super::draws_tool_card(&tc.name) {
+                        // 一张 ask 只留一张卡：AskUserQuestion 的工具卡在两条路径
+                        // 都不出现（它的卡来自 ask 事件）。
+                        ask_calls.insert(tc.id.clone());
+                        call_ids.push(tc.id);
+                        continue;
+                    }
                     let block = ToolCallBlock::new(
                         tc.name,
                         tc.arguments.unwrap_or(serde_json::Value::Null),
-                        tc.id,
+                        tc.id.clone(),
                     );
+                    call_ids.push(tc.id);
                     chat.push(ChatCell::ToolCall(block));
+                }
+                // Where this message's cells end — the ask cards of **any** of its
+                // calls belong there: live pushes a card when the ask event
+                // arrives, i.e. once every call of the message has been drawn.
+                // Any tool can ask (`ctx.ask_feedback` is part of the tool context),
+                // so this is recorded per call rather than only for the one tool
+                // that asks by name; an anchor nothing claims is inert.
+                for tool_call_id in call_ids {
+                    anchors.record(&tool_call_id, chat.len());
                 }
             }
             "tool" => {
@@ -199,6 +304,10 @@ pub fn replay_messages(chat: &mut ChatView, messages: &[serde_json::Value]) {
                 let Some(tool_call_id) = tool_call_id else {
                     continue;
                 };
+                if ask_calls.contains(&tool_call_id) {
+                    // 它的调用没有卡（见上），结果也没有地方落——不是孤儿。
+                    continue;
+                }
                 let Some(idx) = chat.tool_call_index(&tool_call_id) else {
                     // Orphan tool result — render as system message.
                     chat.push(ChatCell::SystemMessage(format!(
@@ -229,7 +338,9 @@ pub fn replay_messages(chat: &mut ChatView, messages: &[serde_json::Value]) {
 
                 if let Some(cell) = todo_cell {
                     // Cannot fail — the ToolCall cell was located above.
-                    let _ = chat.insert_after_tool_call(&tool_call_id, cell);
+                    if let Ok(at) = chat.insert_after_tool_call(&tool_call_id, cell) {
+                        anchors.shift(at);
+                    }
                 }
             }
             _ => {
@@ -248,7 +359,7 @@ mod tests {
     fn test_replay_user_message() {
         let mut chat = ChatView::new();
         let messages = vec![json!({"role": "user", "content": "hello"})];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
         // 无 media 的红线：cell 的文本**就是**正文（快路径恒等，逐字节不变）。
         assert!(matches!(
@@ -270,7 +381,7 @@ mod tests {
             }),
             json!({"role": "user", "content": "typed by me"}),
         ];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
 
         let ChatCell::UserMessage(theirs) = chat.cells[0].cell() else {
             panic!("expected a user message");
@@ -304,7 +415,7 @@ mod tests {
                  "width": 8, "height": 8, "name": null}
             ]
         })];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
         assert!(
             matches!(
@@ -327,7 +438,7 @@ mod tests {
             "media": [{"id": "a".repeat(64), "mime": "image/jpeg", "bytes": 7,
                        "width": 8, "height": 8, "name": null}]
         })];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
         let ChatCell::UserMessage(body) = chat.cells[0].cell() else {
             panic!("expected a user message");
@@ -346,7 +457,7 @@ mod tests {
             "content": "hello",
             "media": ["not a ref"]
         })];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
         assert!(matches!(
             chat.cells[0].cell(),
@@ -362,7 +473,7 @@ mod tests {
             "reasoning_content": "Let me think...",
             "content": "Here is my answer."
         })];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 2);
         assert!(matches!(chat.cells[0].cell(), ChatCell::Thinking(_)));
         assert!(matches!(
@@ -402,7 +513,7 @@ mod tests {
                 "arguments": {"path": "main.rs"}
             }]
         })];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
 
         assert_eq!(
             cell_kinds(&chat),
@@ -439,7 +550,7 @@ mod tests {
                 "tool_calls": [{"id": "tc2", "name": "Read", "arguments": {"path": "a.txt"}}]
             }),
         ];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
 
         assert_eq!(
             cell_kinds(&chat),
@@ -474,7 +585,7 @@ mod tests {
                 "content": "fn main() {}"
             }),
         ];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
         if let ChatCell::ToolCall(block) = chat.cells[0].cell() {
             assert_eq!(block.tool_name, "Read");
@@ -499,7 +610,7 @@ mod tests {
             "tool_call_id": "nonexistent",
             "content": "orphan result"
         })];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
         assert!(matches!(chat.cells[0].cell(), ChatCell::SystemMessage(_)));
     }
@@ -511,7 +622,7 @@ mod tests {
             json!({"role": "user", "content": ""}),
             json!({"role": "assistant", "content": ""}),
         ];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0); // Empty messages should be skipped
     }
 
@@ -519,7 +630,7 @@ mod tests {
     fn test_replay_invalid_message() {
         let mut chat = ChatView::new();
         let messages = vec![json!({"invalid": "message"})];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0); // Should skip invalid messages
     }
 
@@ -531,7 +642,7 @@ mod tests {
         // (empty content produces no cell).
         let mut chat = ChatView::new();
         let messages = vec![json!({"role": "user"}), json!({"role": "assistant"})];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0);
     }
 
@@ -547,7 +658,7 @@ mod tests {
             "tool_calls": null,
             "tool_call_id": null
         })];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
         assert!(matches!(
             chat.cells[0].cell(),
@@ -559,7 +670,7 @@ mod tests {
     fn test_replay_empty_tool_calls_array_renders_no_tool_call() {
         let mut chat = ChatView::new();
         let messages = vec![json!({"role": "assistant", "content": "x", "tool_calls": []})];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
         assert!(matches!(
             chat.cells[0].cell(),
@@ -573,7 +684,7 @@ mod tests {
         // failed the whole decode here; the visible result is the same).
         let mut chat = ChatView::new();
         let messages = vec![json!({"content": "no role here"})];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0);
     }
 
@@ -581,7 +692,7 @@ mod tests {
     fn test_replay_unknown_role_is_skipped() {
         let mut chat = ChatView::new();
         let messages = vec![json!({"role": "system", "content": "skipped"})];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0);
     }
 
@@ -589,8 +700,8 @@ mod tests {
     fn test_replay_empty_payloads_are_noop() {
         let mut chat = ChatView::new();
         let empty: Vec<serde_json::Value> = Vec::new();
-        replay_messages(&mut chat, &empty);
-        let asks = replay_events(&mut chat, &empty);
+        replay_messages(&mut chat, &empty, &mut AskAnchors::default());
+        let asks = replay_events(&mut chat, &empty, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0);
         assert!(asks.is_empty());
     }
@@ -619,7 +730,7 @@ mod tests {
                 "content": "Todo updated."
             }),
         ];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 2);
         // First: ToolCallBlock (shows tool name + status).
         assert!(
@@ -670,7 +781,7 @@ mod tests {
                 "content": "Todo updated."
             }),
         ];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         assert_eq!(chat.len(), 3);
         // Order: ToolCall(TodoWrite), Todo, ToolCall(Bash).
         match chat.cells[0].cell() {
@@ -710,7 +821,7 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "tc_bash", "content": "ok"}),
             json!({"role": "tool", "tool_call_id": "tc_todo1", "content": "ok"}),
         ];
-        replay_messages(&mut chat, &messages);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
 
         // Order: TC(todo1), Todo1, TC(bash), TC(todo2), Todo2.
         assert_eq!(chat.len(), 5);
@@ -754,8 +865,8 @@ mod tests {
             "new_text": "fn main() { println!(\"hi\"); }",
             "tool_call_id": "tc-edit"
         })];
-        replay_messages(&mut chat, &messages);
-        replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        replay_events(&mut chat, &events, &mut AskAnchors::default());
 
         assert_eq!(chat.len(), 2);
         assert!(
@@ -793,8 +904,8 @@ mod tests {
             "new_text": "hello",
             "tool_call_id": "tc-write"
         })];
-        replay_messages(&mut chat, &messages);
-        replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 2);
         assert!(matches!(chat.cells[1].cell(), ChatCell::Diff(_)));
     }
@@ -814,8 +925,8 @@ mod tests {
             "new_text": "content",
             "tool_call_id": "tc-unknown"
         })];
-        replay_messages(&mut chat, &messages);
-        replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 2);
         assert!(matches!(chat.cells[1].cell(), ChatCell::Diff(_)));
     }
@@ -838,8 +949,8 @@ mod tests {
             }),
             json!({"type": "from_the_future", "anything": true}),
         ];
-        replay_messages(&mut chat, &messages);
-        let asks = replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1, "types without a renderer are skipped");
         assert!(asks.is_empty());
     }
@@ -868,8 +979,8 @@ mod tests {
                 "tool_call_id": "tc-edit"
             }),
         ];
-        replay_messages(&mut chat, &messages);
-        replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 2);
         assert!(matches!(chat.cells[1].cell(), ChatCell::Diff(_)));
     }
@@ -889,7 +1000,7 @@ mod tests {
                 "options": [{"label": "y"}, {"label": "n"}],
             }],
         })];
-        let asks = replay_events(&mut chat, &events);
+        let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
         assert_eq!(asks.len(), 1);
         assert_eq!(asks[0].tool_call_id, "ask-meta");
@@ -897,7 +1008,7 @@ mod tests {
 
         events[0].as_object_mut().unwrap().remove("request_id");
         let mut chat = ChatView::new();
-        let asks = replay_events(&mut chat, &events);
+        let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0, "payload-only records no longer decode");
         assert_eq!(asks.len(), 0);
     }
@@ -923,8 +1034,8 @@ mod tests {
                 "questions": [{"id": "q1", "question": "continue?"}],
             }),
         ];
-        replay_messages(&mut chat, &messages);
-        let asks = replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         // Order: ToolCall, Diff (anchored), Ask.
         assert!(matches!(chat.cells[0].cell(), ChatCell::ToolCall(_)));
         assert!(matches!(chat.cells[1].cell(), ChatCell::Diff(_)));
@@ -957,8 +1068,8 @@ mod tests {
                 "tool_call_id": "tc-a"
             }),
         ];
-        replay_messages(&mut chat, &messages);
-        replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        replay_events(&mut chat, &events, &mut AskAnchors::default());
 
         // Order: TC(a), Diff(a), TC(b), Diff(b) — each diff under its own
         // ToolCall regardless of event arrival order.
@@ -1003,8 +1114,8 @@ mod tests {
             "new_start_line": 7,
             "tool_call_id": "tc-edit"
         })];
-        replay_messages(&mut chat, &messages);
-        replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        replay_events(&mut chat, &events, &mut AskAnchors::default());
 
         let ChatCell::Diff(diff) = chat.cells[1].cell() else {
             panic!("expected a Diff cell, got {:?}", chat.cells[1].cell());
@@ -1041,8 +1152,8 @@ mod tests {
             "new_text": "fn new() {}",
             "tool_call_id": "tc-edit"
         })];
-        replay_messages(&mut chat, &messages);
-        replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        replay_events(&mut chat, &events, &mut AskAnchors::default());
 
         let ChatCell::Diff(diff) = chat.cells[1].cell() else {
             panic!("expected a Diff cell");
@@ -1083,8 +1194,8 @@ mod tests {
                 })
             })
             .collect();
-        replay_messages(&mut chat, &messages);
-        replay_events(&mut chat, &events);
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+        replay_events(&mut chat, &events, &mut AskAnchors::default());
 
         // TC, then the three windows in emission order.
         assert_eq!(chat.len(), 4);

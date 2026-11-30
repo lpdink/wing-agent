@@ -90,11 +90,15 @@ const FREE_FORM_HINT: &str = "Type your answer";
 
 /// 识别一条 `ask` 事件：返回 `(tool_call_id, questions)`。
 ///
-/// `None` = 不可应答（非 `ask` 事件 / 空 `tool_call_id`），已记日志。
-/// 空 id 的判据：后端 `ToolContext::ask_feedback` 恒注入非空 id
-/// （`_current_tool_call_id.get() or uuid.uuid4().hex`，`agent/core.py`），
-/// 空 id 只可能来自异常来源——回不了 waiter，跳过而不是瞎答。
+/// `None` = 不可应答，两个判据：
+///
+/// - `ask_settled`（answered / cancelled / expired / interrupted）：结算记录是
+///   历史，不是交互请求——ACP 没有"历史卡片"的概念，它在客户端侧只是噪声；
+/// - 空 `tool_call_id`：后端 `ToolContext::ask_feedback` 恒注入非空 id
+///   （`_current_tool_call_id.get() or uuid.uuid4().hex`，`agent/core.py`），
+///   空 id 只可能来自异常来源——回不了 waiter，跳过而不是瞎答（已记日志）。
 pub fn classify(event: &WingEvent) -> Option<(&str, &[AskQuestion])> {
+    // `ask_settled` 是另一支变体，不落 这里；它是历史记录，不是交互请求。
     let WingEvent::Ask {
         tool_call_id,
         questions,
@@ -849,6 +853,28 @@ mod tests {
             "type": "text", "content": "hi", "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
         assert!(classify(&text).is_none());
+    }
+
+    /// 结算记录（answered / cancelled / expired / interrupted）不是交互请求：
+    /// 它们是另一支事件类型（`ask_settled`），ACP 没有"历史卡片"的概念，
+    /// 所以 `classify` 一律拒绝。
+    #[test]
+    fn classify_rejects_settled_records() {
+        for state in ["answered", "cancelled", "expired", "interrupted"] {
+            let settled = event(json!({
+                "type": "ask_settled", "tool_call_id": "tc_ask",
+                "questions": [{"id": "q", "question": "?"}],
+                "state": state,
+                "answer": if state == "answered" { json!("q: yes") } else { serde_json::Value::Null },
+                "created_at": "c", "session_id": "s1", "request_id": "r",
+            }));
+            assert!(
+                classify(&settled).is_none(),
+                "state {state} must be ignored"
+            );
+            // 默认答案同样不产（它是同一分类的下游）。
+            assert!(default_answer(&settled).is_none(), "state {state}");
+        }
     }
 
     /// N-1：事件流已死时的默认答案（并发问都不发，纯函数）。

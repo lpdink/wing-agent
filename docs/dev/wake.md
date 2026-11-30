@@ -22,7 +22,7 @@
 |---|---|
 | source 收口（`TurnResultEvent`，任意 subtype） | 唤醒 target；done 配额 −1；信封带 subtype / 轮数 / 耗时 / 最后回复 |
 | source 收口，但**这一层还会自己再动**（§1.2） | **押住**：不投递、不扣配额、保持武装；它下一次收口时重新判 |
-| source 提问（`AskEvent`） | 唤醒 target；**不消耗** done 配额；信封带 `tool_call_id` + 问题与选项 |
+| source 提问（`AskEvent`） | 唤醒 target；**不消耗** done 配额；信封带 `tool_call_id` + 问题与选项。结算走另一支事件类型（`AskSettledEvent`，见 [ask.md](ask.md)），它不是一次新的提问，天然不触发 |
 | source 被 interrupt | **不触发**（中断不发射 `turn_result`，既有口径） |
 | done 信封送达且配额归零 | 整条触发器立刻终结（`state=done`），不再留 ask 空转 |
 | target 忙碌（working / waiting） | 消息进 inbox（drain-and-merge），不打断、不丢 |

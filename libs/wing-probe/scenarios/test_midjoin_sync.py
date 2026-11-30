@@ -35,6 +35,9 @@ import pytest
 from wing_probe import Driver, Probe, ToolCall, Turn
 from wing_probe.watch import Event
 
+# 一次 ask 轮次落两条**不同类型**的记录（`ask` + `ask_settled`）：`expect("ask")`
+# 只取可答的那条，结算由另一支类型送（type 匹配是精确的）。
+
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 FIRST_CHUNK_MODEL = "probe/midjoin-first-chunk"
 TOOL_MODEL = "probe/midjoin-tool"
@@ -166,10 +169,14 @@ async def test_midjoin_pending_ask_reports_waiting(probe: Probe) -> None:
         assert sync.data["status"] == "waiting", sync.data
         started_at = sync.data["turn_started_at"]
         assert datetime.fromisoformat(started_at).utcoffset() == timedelta(0)
-        replayed = [e for e in sync.data["events"] if e.get("type") == "ask"]
+        replayed = [
+            e for e in sync.data["events"] if e.get("type") in ("ask", "ask_settled")
+        ]
         assert replayed and replayed[0]["tool_call_id"] == ask.data["tool_call_id"], (
             sync.data["events"]
         )
+        assert replayed[0]["type"] == "ask", "在挂的提问以 ask 记录下发"
+        assert "state" not in replayed[0], replayed[0]
 
     await session.answer(ask, "flavor: vanilla")
     next_ask = await session.watch.expect("ask", within=15)
@@ -177,6 +184,15 @@ async def test_midjoin_pending_ask_reports_waiting(probe: Probe) -> None:
     async with midjoin(probe, session.session_id) as sync:
         assert sync.data["status"] == "waiting", sync.data
         assert sync.data["turn_started_at"] == started_at, sync.data
+        # 重放规则：`ask_settled` 一律下发（同 id 的 `ask` 记录被 waiter 过滤掉），
+        # 仍在挂的那条下发 `ask`——中途订阅者看到的是"一问已答 + 一问等答"。
+        replayed = [
+            e for e in sync.data["events"] if e.get("type") in ("ask", "ask_settled")
+        ]
+        assert [(e["type"], e["tool_call_id"], e.get("answer")) for e in replayed] == [
+            ("ask_settled", ask.data["tool_call_id"], "flavor: vanilla"),
+            ("ask", next_ask.data["tool_call_id"], None),
+        ], sync.data["events"]
 
     await session.answer(next_ask, "flavor: mocha")
     result = await session.watch.expect("turn_result", within=15.0)

@@ -26,7 +26,10 @@ from wing.config import (
     resolve_model_display_name,
 )
 from wing.event import (
+    ASK_CANCEL_TOKEN,
+    AskEndState,
     AskEvent,
+    AskSettledEvent,
     InterruptedEvent,
     NoticeEvent,
     ToolExecutionTiming,
@@ -229,7 +232,15 @@ class WingAgent:
         self._cwd = path
 
     async def ask_feedback(self, event: AskEvent, timeout: float) -> str:
-        """Emit Ask 事件并等待用户按 tool_call_id 定向回复。"""
+        """Emit Ask 事件并等待用户按 tool_call_id 定向回复。
+
+        所有 ask（AskUserQuestion 与 Bash 危险命令确认）的唯一漏斗，因此也是**结算
+        记录的唯一发射点**：每条退出路径（正常答复 / 取消 / 超时 / 打断）恰好落下一条
+        同 id 的 :class:`AskSettledEvent`（见 :meth:`_settle_ask`）。
+
+        结算在注销 waiter **之后**发：先注销，``pending_ask_ids`` 才不再包含该 id
+        ——否则重放会同时下发 pending 与结算两条，前端多画一张活卡。
+        """
         tool_call_id = _current_tool_call_id.get() or uuid.uuid4().hex
         event.tool_call_id = tool_call_id
         if event.session_id is None:
@@ -239,12 +250,67 @@ class WingAgent:
         previous = self.status
         future = self._inbox.register_waiter(tool_call_id)
         self._notify_status(previous)
+        settlement: tuple[AskEndState, str | None] | None = None
         try:
-            return await asyncio.wait_for(future, timeout=timeout)
+            answer: str = await asyncio.wait_for(future, timeout=timeout)
+        except asyncio.TimeoutError:
+            settlement = ("expired", None)
+            raise
+        except BaseException as error:
+            # 中断（CancelledError）与任何其它异常都是同一件事：这次 ask 没有答复就
+            # 结束了（结算态词表里没有"内部错误"，也不该有）。发射在下面的 finally
+            # 里——它没有 await 点，取消不会在发射中途重投递，teardown 期间链仍可写。
+            if isinstance(error, asyncio.CancelledError):
+                log.info(
+                    f"ask_feedback: ask interrupted before an answer "
+                    f"(session={self.session_id} tool_call_id={tool_call_id})"
+                )
+            else:
+                # 不是取消却也不是超时：内部 bug / 意外异常。结算按 interrupted 记账，
+                # 但必须把原始异常与栈留在这里——ask 这一层吞掉它就彻底隐身了。
+                log.error(
+                    f"ask_feedback: ask ended by an unexpected {type(error).__name__} "
+                    f"(session={self.session_id} tool_call_id={tool_call_id}): {error}",
+                    exc_info=True,
+                )
+            settlement = ("interrupted", None)
+            raise
+        else:
+            if answer.strip() == ASK_CANCEL_TOKEN:
+                settlement = ("cancelled", None)
+            else:
+                settlement = ("answered", answer)
+            return answer
         finally:
             previous = self.status
             self._inbox.unregister_waiter(tool_call_id)
+            if settlement is not None:
+                self._settle_ask(event, *settlement)
             self._notify_status(previous)
+
+    def _settle_ask(
+        self, event: AskEvent, state: AskEndState, answer: str | None = None
+    ) -> None:
+        """为一次 ask 轮次落下结算记录（与它的 ``ask`` 记录成对）。
+
+        结算记录自包含：同 `tool_call_id`、同 `questions`（pydantic 校验会重建这份
+        列表），外加权威 `state` / `answer`——前端只凭这一条就能渲染问题与答案。
+        ``ask`` 记录不被改写（append-only：它是"当时确实提问了"的事实）。
+
+        走 sink 的降级窗口：结算是"这次 ask 怎么收场"的**报告**，而它报告的结果
+        （返回给工具的答复 / 重新抛出的原始异常）才是事实——落盘失败绝不能改写
+        后者（`answered` 时把答复变成工具错误，`interrupted` 时把原始异常换成
+        落盘错误）。代价与其它上报路径相同：磁盘上没有这条记录，日志里有一条 ERROR。
+        """
+        settled = AskSettledEvent(
+            session_id=event.session_id,
+            tool_call_id=event.tool_call_id,
+            questions=event.questions,
+            state=state,
+            answer=answer,
+        )
+        with self._sink.best_effort():
+            self.emit(settled)
 
     def emit(self, event: WingEvent) -> None:
         """通过 EventBus 广播事件（工具侧 emit 入口）。
@@ -346,8 +412,9 @@ class WingAgent:
     def pending_ask_ids(self) -> set[str]:
         """仍然挂起的 ask 的 tool_call_id 集合（源自 inbox feedback waiters）。
 
-        resume 重放据此过滤链上的 AskEvent——只下发仍挂起的提问（已答/已
-        失效的 ask 重放会渲染出活的 Ask 卡，用户回答进虚空）。
+        resume 重放据此过滤链上的**pending** AskEvent——只下发仍挂起的提问（回
+        一个已失效的 pending 记录会渲染出活的 Ask 卡，用户回答进虚空）。结算记录
+        （answered / cancelled / expired / interrupted）不在此列：它们一律下发。
         """
         return self._inbox.pending_ask_ids()
 

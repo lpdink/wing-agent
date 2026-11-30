@@ -15,11 +15,14 @@ use std::sync::Arc;
 
 use ratatui::text::Line;
 
+use crate::protocol::AskEndState;
+use crate::protocol::AskQuestion;
 use crate::protocol::ToolExecutionTiming;
 use crate::shared::constants::TOOL_BASH;
 use crate::shared::panels::ask::AskPanel;
 use crate::shared::panels::picker::ModelPanel;
 use crate::ui::cached_cell::CachedCell;
+use crate::ui::cells::ask_msg::AskMessage;
 use crate::ui::cells::thinking::ThinkingBlock;
 use crate::ui::cells::tool_call::ToolStatus;
 
@@ -211,11 +214,14 @@ impl ChatView {
     /// via `Err` (boxed to keep the `Result` small) so the caller can fall back to `push` without a
     /// pre-check or clone. `cell_heights` needs no maintenance — it is resized/recomputed lazily in
     /// `update_heights` on every draw (same as `remove_ask`).
+    ///
+    /// `Ok(index)` is where the cell landed — the replay needs it to keep its ask
+    /// anchors (positions recorded earlier in the assembly) in step.
     pub fn insert_after_tool_call(
         &mut self,
         tool_call_id: &str,
         cell: ChatCell,
-    ) -> Result<(), Box<ChatCell>> {
+    ) -> Result<usize, Box<ChatCell>> {
         let Some(mut at) = self.tool_call_index(tool_call_id) else {
             return Err(Box::new(cell));
         };
@@ -231,7 +237,7 @@ impl ChatView {
             at += 1;
         }
         self.cells.insert(at + 1, CachedCell::new(cell));
-        Ok(())
+        Ok(at + 1)
     }
 
     /// Remove the Ask cell with the given tool_call_id from the chat view.
@@ -269,6 +275,81 @@ impl ChatView {
                 return;
             }
         }
+    }
+
+    /// Settle the **oldest unsettled** Ask cell with this id, or draw a settled
+    /// card from the `ask_settled` event's own questions.
+    ///
+    /// The single settle entry: the live projection and the resume replay both
+    /// call it, so "a settled ask looks the same however it arrived" is
+    /// structural rather than two implementations that must agree.
+    ///
+    /// Pairing walks the cells **head-first**: a Bash confirmation re-asks under
+    /// the same `tool_call_id`, so the chain can hold `pending → settled →
+    /// pending → settled` for one id — each settlement claims the oldest card
+    /// its predecessor left unclaimed (`AskPanel::state` tracks that, not
+    /// `finished`: a locally submitted card is `finished` before its record
+    /// lands).
+    ///
+    /// `questions` is the settlement record's own copy, used only when no card
+    /// is waiting to be settled (resume: the pending record of an answered ask
+    /// is filtered out of the replay, so the settlement must render on its own).
+    /// `at` is where that new card belongs: the replay passes the chain position
+    /// recorded while the messages were replayed, the live lane passes `None`
+    /// (the ask is happening now, so the tail *is* its position).
+    ///
+    /// Returns where a **new** card was inserted (`None` = an existing card was
+    /// settled in place, or nothing was drawn because the record carries no
+    /// questions). The replay needs the index to keep its anchors in step.
+    pub fn settle_ask(
+        &mut self,
+        tool_call_id: &str,
+        questions: &[AskQuestion],
+        state: AskEndState,
+        answer: Option<&str>,
+        at: Option<usize>,
+    ) -> Option<usize> {
+        let answer = answer.map(str::to_string);
+        for cell in self.cells.iter_mut() {
+            if let ChatCell::Ask(msg) = cell.cell()
+                && msg.panel.tool_call_id == tool_call_id
+                && !msg.panel.is_settled()
+            {
+                let answer = answer.clone();
+                cell.mutate(|c| {
+                    if let ChatCell::Ask(msg) = c {
+                        msg.panel.settle(state, answer);
+                    }
+                });
+                return None;
+            }
+        }
+        if questions.is_empty() {
+            // Nothing to draw: a settled record without its questions is a
+            // producer bug (the settlement repeats them on purpose).
+            tracing::warn!(
+                tool_call_id,
+                state = ?state,
+                "settled ask carries no questions; nothing to render"
+            );
+            return None;
+        }
+        let mut panel = AskPanel::new(tool_call_id.to_string(), questions.to_vec());
+        panel.settle(state, answer);
+        Some(self.place_ask(panel, at))
+    }
+
+    /// Insert an ask card at `at` (a chain position) or append it at the tail.
+    ///
+    /// Returns where the card landed. A card is not a ReAct turn boundary, so
+    /// this deliberately bypasses [`Self::push`]'s separator insertion.
+    pub fn place_ask(&mut self, panel: AskPanel, at: Option<usize>) -> usize {
+        let index = at.unwrap_or(self.cells.len()).min(self.cells.len());
+        self.cells.insert(
+            index,
+            CachedCell::new(ChatCell::Ask(AskMessage::new(panel))),
+        );
+        index
     }
 
     /// Show the `/model` picker at the tail of the transcript (replacing any
