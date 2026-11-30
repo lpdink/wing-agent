@@ -68,15 +68,18 @@
 的违约形状。链拓扑编码不变：根节点 `parent_uuid=None`、区间末消息记在 `unzip_last_uuid`、
 窗口边界记在 `usage_boundary_uuid`。
 
-这个形状有三处**按 role 取数**的消费面跟着变（它们目前都没有"跳过压缩节点"的判据）：
+这个形状有三处**按 role 挑选文本**的消费面跟着变（它们目前都没有"跳过压缩节点"的判据；
+前端渲染另说——TUI / ACP 的历史回放会把它画成 user 气泡）：
 
 - `wing tail` / `wing head` 的 `--filter` / `-t` 元素按 role 选行：压缩节点算一条
   **user 文本**（`-t user` 会输出整段摘要；`-t assistant` 不再包含它）；
 - `wing wait` 的 `last_text` 取最后一条**非空 assistant 正文**：压缩节点不再命中（摘要不再
-  冒充助手回复；压缩之后还没有回复时 `last_text` 为空）；
+  冒充助手回复；自动压缩把保留区整条复制进新链，所以那里的 assistant 正文照旧算数——只有
+  链上一条 assistant 正文都没有时才为空）；
 - 会话列表的标题回退（`first_user_title`，仅当 `metadata.session_name` 为空）取**文件里
   第一条非空文本 user 记录**：压缩节点排在原首条用户消息之后，正常会话的标题不受影响；
-  只有"窗口里没有任何用户消息就被压缩"的会话会把摘要当标题（此前它无名、会被列表隐藏）。
+  只有"窗口里没有任何文本用户消息就被压缩"的会话会把摘要当标题（此前它无名、会被列表隐藏，
+  纯图会话则是 `[image message]` → 摘要）。
 
 旧记录的展示形态不迁移：历史记录里的压缩节点是 `assistant` + `content_blocks`，读侧照旧
 可用（`get_branch_targets` 用 `unzip_last_uuid` 那一支列出它），下一次压缩产出新形态。

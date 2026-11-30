@@ -334,7 +334,7 @@ ls "$STEP"/review_r*.md "$STEP"/review_arch_r*.md   # 必须存在：执行者�
 ### 7.4 巡检与逃生舱
 
 - 全局巡检：`wing ps --json | jq '.[] | {id, status, last_interaction}'`（默认已过滤 `inactive`，**被 pin 的会话除外**；状态取值：`working` / `idle` / `waiting` / `inactive`）；本任务范围用 `wing ps --tag task=<task_name>`（§1.1）；
-- 看某人正在干什么：`wing tail <sid> -n 10 -t tool_call`（工具调用一览）、`-t content`（助手正文）、`-t reasoning`（思路）、`-t user`（你派发时给的 prompt；**注意**：会话被压缩过时 `-t user` 的第一行是链根的 `[Compact] …` 摘要，原始 prompt 已不在活跃链上——要回看它走 `wing branches`）；
+- 看某人正在干什么：`wing tail <sid> -n 10 -t tool_call`（工具调用一览）、`-t content`（助手正文）、`-t reasoning`（思路）、`-t user`（你派发时给的 prompt；**注意**：压缩过的会话里 `-t user` 会带上链根的 `[Compact] …` 摘要行，而被压进区间的原始 prompt 已不在活跃链上——要定位它走 `wing branches`）；
 - **识别"假忙"**：`wing tail <sid> -n 10 -t tool_call` 看最近工具调用是否在原地打转（同一条命令 / 同一个文件反复出现、报错反复重试）→ 别干等：interrupt，然后 `-r` 直接点破（「你已经连续 3 次因为 X 失败，换成 Y 试试」）；
 - **卡死逃生舱**（长时间 `working` 却无新增消息，或状态是 `waiting`）：
 
@@ -594,7 +594,7 @@ git push -u origin <task>/integration
 | 自己的 session id | `echo $WING_SESSION_ID` | Bash 工具注入的环境变量 = 当前会话 id |
 | 单会话状态 | `wing info <sid> --json` | status / workdir / tools / tokens |
 | 看消息 | `wing tail <sid> -n 20 -t <type>` | type: all / user / assistant / tool_call / tool_result / reasoning / content |
-| 看开头 | `wing head <sid> -n 5 -t user` | 复核你派发时给的 prompt（被压缩过则含 `[Compact]` 摘要行；原始 prompt 见 `wing branches`） |
+| 看开头 | `wing head <sid> -n 5 -t user` | 复核你派发时给的 prompt（压缩过的会话会混入 `[Compact]` 摘要行；被压进区间的原始 prompt 用 `wing branches` 定位） |
 | 中断卡死会话 | `wing interrupt <sid>`（别名 `wing int`） | 会话回 idle；半成品保留在上下文里 |
 | 缓存账本（查为什么没命中） | `wing cache <sid>` | 分叉归因 / 可避免性 |
 | 回收内存 / 归档 | `wing release <sid...>` / `wing archive <sid...>` | 忙碌会话 409；归档是纯移动 |
