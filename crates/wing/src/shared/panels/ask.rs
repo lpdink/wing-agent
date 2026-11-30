@@ -38,6 +38,7 @@ use super::PageKind;
 use super::SelectionPanel;
 use super::wrap_index;
 use crate::protocol::AskQuestion;
+use crate::protocol::AskState;
 use crate::shared::text_edit;
 use crate::shared::text_edit::EditOp;
 
@@ -107,6 +108,16 @@ pub struct AskPanel {
     pub confirm_cursor: usize,
     /// Set once the panel has been answered/submitted/cancelled (terminal state).
     pub finished: Option<PanelFinish>,
+    /// Authoritative settlement carried by the settling event (`Pending` = still
+    /// live, or finished locally and its record has not landed yet).
+    ///
+    /// This — not [`Self::finished`] — is what pairs a settlement with the
+    /// **oldest unsettled card** of a `tool_call_id`: a Bash confirmation
+    /// re-asks under the same id, and a locally submitted card is already
+    /// `finished` while it still awaits the backend's record.
+    pub state: AskState,
+    /// The user's reply, verbatim (only for [`AskState::Answered`]).
+    pub answer: Option<String>,
 }
 
 impl AskPanel {
@@ -127,7 +138,35 @@ impl AskPanel {
             current: 0,
             confirm_cursor: 0,
             finished: None,
+            state: AskState::Pending,
+            answer: None,
         }
+    }
+
+    /// Record the authoritative settlement carried by an `ask` event.
+    ///
+    /// `finished` follows the state so every existing "terminal ⇒ ignore keys"
+    /// path keeps working; `state` / `answer` are what the renderer reads (a
+    /// locally submitted panel renders the same record shape, from its own
+    /// answers, until this lands).
+    pub fn settle(&mut self, state: AskState, answer: Option<String>) {
+        if state.is_pending() {
+            // A pending record never settles anything — the caller only routes
+            // settlements here (see `ChatView::settle_ask`).
+            debug_assert!(false, "settle() with a pending ask state");
+            return;
+        }
+        self.finished = Some(match state {
+            AskState::Answered => PanelFinish::Submitted,
+            _ => PanelFinish::Cancelled,
+        });
+        self.state = state;
+        self.answer = answer;
+    }
+
+    /// Whether a settlement event has claimed this panel yet.
+    pub fn is_settled(&self) -> bool {
+        !self.state.is_pending()
     }
 
     /// The text to surface in a desktop notification, if any.

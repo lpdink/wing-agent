@@ -8,10 +8,13 @@
 //! - fact-event nodes (`events`) → [`WingEvent`], the same typed decoder as
 //!   the live stream (unknown types fall back to `Unknown`).
 
+use std::collections::HashSet;
+
 use serde::Deserialize as _;
 
 use crate::protocol::SessionMessage;
 use crate::protocol::WingEvent;
+use crate::shared::constants::TOOL_ASK;
 use crate::shared::constants::TOOL_TODO;
 use crate::shared::panels::ask::AskPanel;
 use crate::ui::cells::ask_msg::AskMessage;
@@ -83,8 +86,17 @@ pub fn replay_events(chat: &mut ChatView, events: &[serde_json::Value]) -> Vec<A
             WingEvent::Ask {
                 tool_call_id,
                 questions,
+                state,
+                answer,
                 ..
             } => {
+                if !state.is_pending() {
+                    // A settled record renders as a finished card — through the
+                    // very entry the live lane uses. It was never an answerable
+                    // flow, so nothing is registered.
+                    chat.settle_ask(&tool_call_id, &questions, state, answer.as_deref());
+                    continue;
+                }
                 if questions.is_empty() {
                     // Nothing to render and nothing to answer: the live path
                     // answers such a payload cancelled, so a replay only notes
@@ -121,6 +133,10 @@ pub fn replay_events(chat: &mut ChatView, events: &[serde_json::Value]) -> Vec<A
 /// Line counts are computed at render time by `Paragraph::line_count(width)`,
 /// so no batch optimization is needed here.
 pub fn replay_messages(chat: &mut ChatView, messages: &[serde_json::Value]) {
+    // `tool_call_id`s of AskUserQuestion calls: they get no tool card (the ask
+    // event owns the card), so their results must not fall through to the
+    // orphan branch below — same rule as the live `handle_tool_result`.
+    let mut ask_calls: HashSet<String> = HashSet::new();
     for msg_val in messages {
         // Decoded through the shared SessionMessage mirror: missing optional
         // fields default, null optional fields count as absent, and a payload
@@ -181,6 +197,12 @@ pub fn replay_messages(chat: &mut ChatView, messages: &[serde_json::Value]) {
 
                 // Tool calls.
                 for tc in tool_calls.unwrap_or_default() {
+                    if tc.name == TOOL_ASK {
+                        // 一张 ask 只留一张卡：AskUserQuestion 的工具卡在两条路径
+                        // 都不出现（它的卡来自 ask 事件）。
+                        ask_calls.insert(tc.id.clone());
+                        continue;
+                    }
                     let block = ToolCallBlock::new(
                         tc.name,
                         tc.arguments.unwrap_or(serde_json::Value::Null),
@@ -196,6 +218,10 @@ pub fn replay_messages(chat: &mut ChatView, messages: &[serde_json::Value]) {
                 let Some(tool_call_id) = tool_call_id else {
                     continue;
                 };
+                if ask_calls.contains(&tool_call_id) {
+                    // 它的调用没有卡（见上），结果也没有地方落——不是孤儿。
+                    continue;
+                }
                 let Some(idx) = chat.tool_call_index(&tool_call_id) else {
                     // Orphan tool result — render as system message.
                     chat.push(ChatCell::SystemMessage(format!(

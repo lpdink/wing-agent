@@ -957,16 +957,29 @@ impl App {
     }
 
     pub(super) fn dismiss_resolved_ask(&mut self, tool_call_id: &str) {
-        if let Some(index) = self
+        if self.retire_ask_panel(tool_call_id) {
+            self.chat.remove_ask(tool_call_id);
+            self.sync_program_status();
+        }
+    }
+
+    /// Drop the queued (still interactive) panel for this id, leaving its chat
+    /// cell alone — the cell now renders the settled record.
+    ///
+    /// Returns whether a panel was retired. The panel queue is what owns the
+    /// keyboard and what `sync_program_status` reads as "the agent is blocked
+    /// on an answer", so a settled ask must leave it even though its card stays.
+    pub(super) fn retire_ask_panel(&mut self, tool_call_id: &str) -> bool {
+        let Some(index) = self
             .ask_panels
             .iter()
             .position(|panel| panel.tool_call_id == tool_call_id)
-        {
-            self.ask_panels.remove(index);
-            self.chat.remove_ask(tool_call_id);
-            self.refresh_ask_placeholder();
-            self.sync_program_status();
-        }
+        else {
+            return false;
+        };
+        self.ask_panels.remove(index);
+        self.refresh_ask_placeholder();
+        true
     }
 
     /// Send the front panel's final reply and pop it from the queue.

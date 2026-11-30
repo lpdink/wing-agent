@@ -139,6 +139,42 @@ impl AskQuestion {
     }
 }
 
+/// How an ask round ended — mirror of `wing/event/react.py::AskState`.
+///
+/// `Pending` is the only state with a live waiter (the ask is still answerable);
+/// the other four are **settlements**: the backend writes one settled record per
+/// ask round, next to the pending record it settles (same `tool_call_id`, same
+/// `questions`, plus the authoritative `answer`). Frontends render the settled
+/// card from that record alone — they never correlate a tool call / tool result
+/// to reconstruct what was asked.
+///
+/// Strict on purpose (same discipline as [`SessionStatus`]): CLI and gateway
+/// ship as one version, so an unknown state is a version mismatch and fails the
+/// decode instead of guessing what the card means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskState {
+    /// A waiter is registered: the ask is answerable right now.
+    #[default]
+    Pending,
+    /// The user answered (for a Bash confirmation: answered with something we
+    /// could not parse — the round is over either way).
+    Answered,
+    /// The user cancelled (the backend's `ASK_CANCEL_TOKEN` sentinel).
+    Cancelled,
+    /// The wait hit `FEEDBACK_TIMEOUT`.
+    Expired,
+    /// The turn was interrupted / the waiter was dropped.
+    Interrupted,
+}
+
+impl AskState {
+    /// Whether this record is answerable (`pending` and nothing else).
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+}
+
 /// A user input queued in the inbox, as broadcast and projected by snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedUserMessage {
@@ -381,6 +417,13 @@ pub enum WingEvent {
     /// retired single-question `question`/`choices`/`required` form is gone —
     /// a Bash dangerous-command confirmation arrives as one single-select
     /// question like every other ask.
+    ///
+    /// **One ask round is two records**: the `pending` one (the question was
+    /// asked) and — when the round ends — a **settled** one carrying `state` +
+    /// `answer`. Both share `tool_call_id` and repeat `questions`, so the
+    /// settled record is self-contained: a frontend renders the finished card
+    /// from it alone. `state` defaults to `pending`, which is what a record
+    /// written before this field existed reads back as.
     #[serde(rename = "ask")]
     Ask {
         /// Correlation id — echo back via send_message to resolve this ask's
@@ -394,6 +437,14 @@ pub enum WingEvent {
         /// an empty reply (an invalid option) or leaving the turn to the
         /// feedback timeout.
         questions: Vec<AskQuestion>,
+        /// `pending` = still answerable; anything else is a settlement.
+        #[serde(default)]
+        state: AskState,
+        /// The user's reply, verbatim (possibly still carrying the panel's
+        /// `header: ` prefix). Only `answered` carries one: the cancel sentinel
+        /// is internal and never leaks here.
+        #[serde(default)]
+        answer: Option<String>,
         #[serde(flatten)]
         meta: EventMeta,
     },
@@ -1817,6 +1868,74 @@ mod tests {
             }
             _ => panic!("expected Ask"),
         }
+    }
+
+    /// An ask round's settlement contract: `state` / `answer` are optional on
+    /// the wire (a record written before they existed reads back as `pending`),
+    /// every documented state round-trips, and an unknown one fails loudly.
+    #[test]
+    fn ask_settlement_fields_default_to_pending() {
+        // No `state` / `answer` keys at all — the legacy shape.
+        let json = r#"{
+            "type": "ask",
+            "tool_call_id": "tc-ask",
+            "questions": [{"id": "q1", "question": "proceed?"}],
+            "created_at": "2026-01-01T00:00:00",
+            "request_id": "req-ask"
+        }"#;
+        match serde_json::from_str::<WingEvent>(json).unwrap() {
+            WingEvent::Ask { state, answer, .. } => {
+                assert_eq!(state, AskState::Pending, "absent state ⇒ pending");
+                assert!(state.is_pending());
+                assert_eq!(answer, None, "absent answer ⇒ None");
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+
+        // Every documented state decodes (explicit null answer = absent).
+        for (raw, expected) in [
+            ("pending", AskState::Pending),
+            ("answered", AskState::Answered),
+            ("cancelled", AskState::Cancelled),
+            ("expired", AskState::Expired),
+            ("interrupted", AskState::Interrupted),
+        ] {
+            let json = format!(
+                r#"{{"type": "ask", "tool_call_id": "tc", "questions": [],
+                     "state": "{raw}", "answer": null,
+                     "created_at": "2026-01-01T00:00:00", "request_id": "req"}}"#
+            );
+            match serde_json::from_str::<WingEvent>(&json).unwrap() {
+                WingEvent::Ask { state, answer, .. } => {
+                    assert_eq!(state, expected, "raw {raw:?}");
+                    assert_eq!(answer, None);
+                    assert_eq!(state.is_pending(), expected == AskState::Pending);
+                }
+                other => panic!("expected Ask, got {other:?}"),
+            }
+        }
+
+        // A settled record carries the verbatim answer.
+        let settled = r#"{
+            "type": "ask",
+            "tool_call_id": "tc-ask",
+            "questions": [{"id": "q1", "question": "proceed?"}],
+            "state": "answered",
+            "answer": "Proceed: y",
+            "created_at": "2026-01-01T00:00:00",
+            "request_id": "req-ask"
+        }"#;
+        match serde_json::from_str::<WingEvent>(settled).unwrap() {
+            WingEvent::Ask { state, answer, .. } => {
+                assert_eq!(state, AskState::Answered);
+                assert_eq!(answer.as_deref(), Some("Proceed: y"));
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+
+        // Unknown state = version mismatch, not "guess what the card means".
+        let future = settled.replace("\"answered\"", "\"abandoned\"");
+        assert!(serde_json::from_str::<WingEvent>(&future).is_err());
     }
 
     /// `settings_changed`：全字段解码，且**缺字段也能解码**

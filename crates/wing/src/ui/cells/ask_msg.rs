@@ -8,6 +8,8 @@
 //! and a chosen option is sent back verbatim.
 
 use crate::config::ThemePalette;
+use crate::protocol::AskQuestion;
+use crate::protocol::AskState;
 use crate::render::markdown::render_markdown_with_width;
 use crate::shared::panels::PANEL_WINDOW;
 use crate::shared::panels::ask::AskPanel;
@@ -58,61 +60,190 @@ impl AskMessage {
 
 // ── Panel rendering ─────────────────────────────────────────────
 
-/// Render the panel: tab bar, current page, or finished summary + footer.
+/// Render the panel: tab bar, current page (live) or the Q&A record (settled).
 fn panel_lines(panel: &AskPanel, palette: &ThemePalette, width: u16) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     // Tab bar: the questions (plus the confirm page) are the navigation
-    // targets.
+    // targets. A settled panel has nothing to submit — no Submit tab.
     lines.push(ask_tab_bar(panel, palette));
     lines.push(Line::from(""));
 
-    match panel.finished {
-        Some(PanelFinish::Submitted) => {
-            let success = Style::default().fg(palette.success);
-            for line in panel.build_response().lines() {
+    if panel.finished.is_some() {
+        settled_lines(panel, palette, width, &mut lines);
+        lines.push(Line::from(""));
+        return lines;
+    }
+
+    if panel.on_confirm_page() {
+        lines.push(Line::from(Span::styled(
+            "Submit your answers?",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        confirm_rows(panel, palette, width, &mut lines);
+    } else {
+        let qi = panel.current;
+        let q = &panel.questions[qi];
+        let md_width = Some(width.saturating_sub(2));
+        lines.extend(render_markdown_with_width(&q.question, md_width, palette));
+        if q.multi_select {
+            lines.push(Line::from(Span::styled(
+                "(Select all that apply)",
+                Style::default().fg(palette.dim),
+            )));
+        }
+        lines.push(Line::from(""));
+        option_rows(panel, palette, width, &mut lines);
+    }
+    lines.push(Line::from(""));
+    lines.push(footer(footer_hint(panel), palette));
+    lines.push(Line::from(""));
+    lines
+}
+
+// ── Settled record ───────────────────────────────────────────────
+
+/// The Q&A record of a finished ask: one block per question (header, question
+/// text, the chosen answer), then a one-line verdict for the non-answered ends.
+///
+/// This is the **only** rendering of a settled ask: the answers come either from
+/// the settling event (authoritative, verbatim) or — for the instant between a
+/// local submit and that event — from the panel's own answers, so the card does
+/// not change shape when the record lands.
+fn settled_lines(
+    panel: &AskPanel,
+    palette: &ThemePalette,
+    width: u16,
+    lines: &mut Vec<Line<'static>>,
+) {
+    let answers = settled_answers(panel);
+    let md_width = Some(width.saturating_sub(2));
+    for (qi, question) in panel.questions.iter().enumerate() {
+        lines.push(Line::from(Span::styled(
+            question.tab_label().to_string(),
+            Style::default()
+                .fg(palette.dim)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.extend(render_markdown_with_width(
+            &question.question,
+            md_width,
+            palette,
+        ));
+        if let Some(Some(parts)) = answers.get(qi) {
+            for answer in parts {
+                let style = if answer == UNANSWERED_PLACEHOLDER {
+                    Style::default().fg(palette.dim)
+                } else {
+                    Style::default()
+                };
                 lines.push(Line::from(vec![
-                    Span::styled("✓ ", success),
-                    Span::styled(line.to_string(), Style::default().fg(palette.dim)),
+                    Span::styled("  → ", Style::default().fg(palette.dim)),
+                    Span::styled(answer.clone(), style),
                 ]));
             }
         }
-        Some(PanelFinish::Cancelled) => {
-            lines.push(Line::from(Span::styled(
+        lines.push(Line::from(""));
+    }
+
+    let verdict = match panel.state {
+        AskState::Answered => None,
+        AskState::Cancelled => Some((
+            "✗ Cancelled — the agent was told you cancelled.",
+            palette.danger,
+        )),
+        AskState::Expired => Some(("⏱ No answer — the ask timed out.", palette.dim)),
+        AskState::Interrupted => Some(("✗ Interrupted before an answer.", palette.danger)),
+        // Finished locally, its record has not landed yet: render the local end.
+        AskState::Pending => match panel.finished {
+            Some(PanelFinish::Cancelled) => Some((
                 "✗ Cancelled — the agent was told you cancelled.",
-                Style::default().fg(palette.danger),
-            )));
+                palette.danger,
+            )),
+            _ => None,
+        },
+    };
+    if let Some((text, color)) = verdict {
+        lines.push(Line::from(Span::styled(text, Style::default().fg(color))));
+    }
+}
+
+/// Per-question answer lines, in question order (`None` = nothing to show).
+///
+/// Two sources, one shape: the settling event's `answer` (split into lines, the
+/// `header: ` / `id: ` prefix stripped — the same rule the backend's
+/// `_answer_text` applies) or, while no record has landed, the panel's own
+/// answers. Multi-select answers are joined with `", "` on the way out, so they
+/// split back into one line per chosen label.
+fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
+    let multi_select = |qi: usize| panel.questions[qi].multi_select;
+    if panel.is_settled() {
+        let Some(answer) = panel.answer.as_deref() else {
+            // Cancelled / expired / interrupted: the questions stay, no answers.
+            return vec![None; panel.questions.len()];
+        };
+        let lines: Vec<&str> = answer
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            return vec![None; panel.questions.len()];
         }
-        None => {
-            if panel.on_confirm_page() {
-                lines.push(Line::from(Span::styled(
-                    "Submit your answers?",
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                lines.push(Line::from(""));
-                confirm_rows(panel, palette, width, &mut lines);
-            } else {
-                let qi = panel.current;
-                let q = &panel.questions[qi];
-                let md_width = Some(width.saturating_sub(2));
-                lines.extend(render_markdown_with_width(&q.question, md_width, palette));
-                if q.multi_select {
-                    lines.push(Line::from(Span::styled(
-                        "(Select all that apply)",
-                        Style::default().fg(palette.dim),
-                    )));
-                }
-                lines.push(Line::from(""));
-                option_rows(panel, palette, width, &mut lines);
+        return (0..panel.questions.len())
+            .map(|qi| {
+                let parts = match lines.get(qi) {
+                    Some(line) => split_answer(
+                        strip_answer_prefix(line, &panel.questions[qi]),
+                        multi_select(qi),
+                    ),
+                    // Fewer answer lines than questions: the rest went unanswered.
+                    None => vec![UNANSWERED_PLACEHOLDER.to_string()],
+                };
+                Some(parts)
+            })
+            .collect();
+    }
+    // Locally finished, record not yet in: the panel's own answers (same shape,
+    // same placeholder for the gaps).
+    let cancelled = panel.finished == Some(PanelFinish::Cancelled);
+    (0..panel.questions.len())
+        .map(|qi| {
+            if cancelled {
+                return None;
             }
-            lines.push(Line::from(""));
-            lines.push(footer(footer_hint(panel), palette));
+            Some(match panel.answer_value(qi) {
+                Some(answer) => split_answer(&answer, multi_select(qi)),
+                None => vec![UNANSWERED_PLACEHOLDER.to_string()],
+            })
+        })
+        .collect()
+}
+
+/// Strip the panel's `header: ` / `id: ` prefix from one answer line.
+fn strip_answer_prefix<'a>(line: &'a str, question: &AskQuestion) -> &'a str {
+    for prefix in [question.tab_label(), question.id.as_str()] {
+        let prefixed = format!("{prefix}: ");
+        if let Some(rest) = line.strip_prefix(&prefixed) {
+            return rest;
         }
     }
-    lines.push(Line::from(""));
-    lines
+    line
+}
+
+/// One `→` line per chosen label (multi-select answers are `", "`-joined;
+/// single answers stay verbatim, commas and all).
+fn split_answer(answer: &str, multi_select: bool) -> Vec<String> {
+    if !multi_select {
+        return vec![answer.to_string()];
+    }
+    answer
+        .split(", ")
+        .map(str::to_string)
+        .filter(|part| !part.trim().is_empty())
+        .collect()
 }
 
 // ── Tab bar ──────────────────────────────────────────────────────
@@ -137,18 +268,19 @@ fn ask_tab_bar(panel: &AskPanel, palette: &ThemePalette) -> Line<'static> {
             },
         })
         .collect();
-    tabs.push(Tab {
-        label: "Submit",
-        state: if panel.finished.is_some() {
-            TabState::Normal
-        } else if panel.on_confirm_page() {
-            TabState::Active
-        } else if panel.all_answered() {
-            TabState::Marked
-        } else {
-            TabState::Normal
-        },
-    });
+    if panel.finished.is_none() {
+        // A finished ask has nothing to submit — the record shows the answers.
+        tabs.push(Tab {
+            label: "Submit",
+            state: if panel.on_confirm_page() {
+                TabState::Active
+            } else if panel.all_answered() {
+                TabState::Marked
+            } else {
+                TabState::Normal
+            },
+        });
+    }
     tab_bar("? ", &tabs, panel.current, palette)
 }
 
@@ -608,16 +740,135 @@ mod tests {
         assert!(!out.contains("Unanswered"), "{out}");
     }
 
+    /// A settled ask renders as a Q&A record: tab bar (no Submit), one block per
+    /// question (header, question text, the chosen answers), no footer hints.
     #[test]
-    fn finished_panel_renders_summary() {
+    fn settled_panel_renders_the_qa_record() {
         let mut panel = multi_panel();
-        panel.states[0].selected = Some(0);
-        panel.states[1].toggles[0] = true;
-        panel.finished = Some(PanelFinish::Submitted);
+        // The backend's settled record: `header: answer` lines, one per question,
+        // multi-select labels comma-joined (exactly what the panel wrote).
+        panel.settle(
+            AskState::Answered,
+            Some("配色方案: 深色主题\n测试项: 多选交互, 代码预览".into()),
+        );
+        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+
+        // Tab bar stays, all Normal, and the Submit tab is gone.
+        assert!(out.starts_with("? 配色方案 > 测试项"), "{out}");
+        assert!(
+            !out.contains("Submit"),
+            "a settled ask has nothing to submit: {out}"
+        );
+        // No footer key hints.
+        assert!(!out.contains("↑↓"), "no key hints on a settled card: {out}");
+        assert!(!out.contains("Enter next"), "{out}");
+        assert!(!out.contains("Space/Tab"), "{out}");
+        // One block per question: header, question text, then the answers.
+        assert!(out.contains("\n配色方案\ntheme?"), "{out}");
+        assert!(out.contains("  → 深色主题"), "{out}");
+        assert!(out.contains("\n测试项\nfeatures?"), "{out}");
+        // Multi-select answers are one line per chosen label.
+        assert!(out.contains("  → 多选交互\n  → 代码预览"), "{out}");
+        assert!(!out.contains("(user did not answer)"), "{out}");
+    }
+
+    /// Answers pair with questions **by index** and lose the panel's
+    /// `header: ` / `id: ` prefix (the backend's `_answer_text` rule). Questions
+    /// past the end of the answer are unanswered; the placeholder is dim.
+    #[test]
+    fn settled_answers_pair_by_index_and_strip_prefixes() {
+        let mut panel = AskPanel::new(
+            "tc".into(),
+            vec![
+                question("theme", "配色方案", false, &["浅色", "深色"]),
+                // header empty → the tab label (and the reply prefix) is the id.
+                question("features", "", true, &["多选", "预览"]),
+                question("name", "名字", false, &[]),
+            ],
+        );
+        panel.settle(
+            AskState::Answered,
+            Some("配色方案: 深色\nfeatures: 多选, 预览".into()),
+        );
         let msg = AskMessage::new(panel);
         let out = text(&msg.to_lines(&p(), 80));
-        assert!(out.contains("✓ 配色方案: 浅色主题"), "{out}");
-        assert!(out.contains("✓ 测试项: 多选交互"), "{out}");
+
+        assert!(out.contains("  → 深色"), "{out}");
+        assert!(out.contains("  → 多选\n  → 预览"), "{out}");
+        assert!(
+            out.contains("  → (user did not answer)"),
+            "a question without an answer line shows the placeholder: {out}"
+        );
+        assert!(
+            !out.contains("配色方案: "),
+            "the reply prefix is stripped: {out}"
+        );
+        assert!(!out.contains("features: "), "{out}");
+    }
+
+    /// Answer text that carries no known prefix arrives verbatim (a client that
+    /// sends a bare answer still renders it).
+    #[test]
+    fn a_prefix_less_answer_renders_verbatim() {
+        let mut panel = multi_panel();
+        panel.settle(AskState::Answered, Some("浅色主题".into()));
+        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+        assert!(out.contains("  → 浅色主题"), "{out}");
+        assert!(out.contains("  → (user did not answer)"), "{out}");
+    }
+
+    #[test]
+    fn cancelled_settlement_keeps_the_questions_and_explains() {
+        let mut panel = multi_panel();
+        panel.settle(AskState::Cancelled, None);
+        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+        assert!(out.contains("theme?"), "questions stay: {out}");
+        assert!(out.contains("features?"), "{out}");
+        assert!(
+            out.contains("✗ Cancelled — the agent was told you cancelled."),
+            "{out}"
+        );
+        assert!(
+            !out.contains("(user did not answer)"),
+            "no answer placeholders for a cancelled ask: {out}"
+        );
+        assert!(!out.contains("Submit"), "{out}");
+    }
+
+    #[test]
+    fn expired_settlement_reports_the_timeout() {
+        let mut panel = multi_panel();
+        panel.settle(AskState::Expired, None);
+        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+        assert!(out.contains("theme?"), "{out}");
+        assert!(out.contains("⏱ No answer — the ask timed out."), "{out}");
+        assert!(!out.contains("Cancelled"), "{out}");
+    }
+
+    #[test]
+    fn interrupted_settlement_reports_the_interrupt() {
+        let mut panel = multi_panel();
+        panel.settle(AskState::Interrupted, None);
+        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+        assert!(out.contains("features?"), "{out}");
+        assert!(out.contains("✗ Interrupted before an answer."), "{out}");
+    }
+
+    /// The instant between a local submit and the record landing: the card
+    /// already renders the record shape, from its own answers — so it does not
+    /// change shape when the settlement arrives.
+    #[test]
+    fn locally_finished_panel_already_renders_the_record_shape() {
+        let mut panel = multi_panel();
+        panel.states[0].selected = Some(1);
+        panel.states[1].toggles[0] = true;
+        panel.finished = Some(PanelFinish::Submitted);
+        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+        assert!(out.starts_with("? 配色方案 > 测试项"), "{out}");
+        assert!(out.contains("  → 深色主题"), "{out}");
+        assert!(out.contains("  → 多选交互"), "{out}");
+        assert!(!out.contains("Submit"), "{out}");
+        assert!(!out.contains("✓"), "no duplicated summary line: {out}");
     }
 
     #[test]

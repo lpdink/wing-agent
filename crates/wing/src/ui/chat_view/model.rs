@@ -15,11 +15,14 @@ use std::sync::Arc;
 
 use ratatui::text::Line;
 
+use crate::protocol::AskQuestion;
+use crate::protocol::AskState;
 use crate::protocol::ToolExecutionTiming;
 use crate::shared::constants::TOOL_BASH;
 use crate::shared::panels::ask::AskPanel;
 use crate::shared::panels::picker::ModelPanel;
 use crate::ui::cached_cell::CachedCell;
+use crate::ui::cells::ask_msg::AskMessage;
 use crate::ui::cells::thinking::ThinkingBlock;
 use crate::ui::cells::tool_call::ToolStatus;
 
@@ -269,6 +272,69 @@ impl ChatView {
                 return;
             }
         }
+    }
+
+    /// Settle the **oldest unsettled** Ask cell with this id, or append a
+    /// settled card built from the event's own questions.
+    ///
+    /// The single settle entry: the live projection and the resume replay both
+    /// call it, so "a settled ask looks the same however it arrived" is
+    /// structural rather than two implementations that must agree.
+    ///
+    /// Pairing walks the cells **head-first**: a Bash confirmation re-asks under
+    /// the same `tool_call_id`, so the chain can hold `pending → settled →
+    /// pending → settled` for one id — each settlement claims the oldest card
+    /// its predecessor left unclaimed (`AskPanel::state` tracks that, not
+    /// `finished`: a locally submitted card is `finished` before its record
+    /// lands).
+    ///
+    /// `questions` is the settlement record's own copy, used only when no card
+    /// is waiting to be settled (resume: the pending record of an answered ask
+    /// is filtered out of the replay, so the settlement must render on its own).
+    ///
+    /// Returns false when the event carried no questions to render.
+    pub fn settle_ask(
+        &mut self,
+        tool_call_id: &str,
+        questions: &[AskQuestion],
+        state: AskState,
+        answer: Option<&str>,
+    ) -> bool {
+        if state.is_pending() {
+            // Routing a pending record here would re-open a live card from a
+            // settled one — the caller owns the pending branch.
+            tracing::debug!(tool_call_id, "pending ask record ignored by settle_ask");
+            return false;
+        }
+        let answer = answer.map(str::to_string);
+        for cell in self.cells.iter_mut() {
+            if let ChatCell::Ask(msg) = cell.cell()
+                && msg.panel.tool_call_id == tool_call_id
+                && !msg.panel.is_settled()
+            {
+                let answer = answer.clone();
+                cell.mutate(|c| {
+                    if let ChatCell::Ask(msg) = c {
+                        msg.panel.settle(state, answer);
+                    }
+                });
+                return true;
+            }
+        }
+        if questions.is_empty() {
+            // Nothing to draw: a settled record without its questions is a
+            // producer bug (the settlement repeats them on purpose).
+            tracing::warn!(
+                tool_call_id,
+                state = ?state,
+                "settled ask carries no questions; nothing to render"
+            );
+            return false;
+        }
+        let mut panel = AskPanel::new(tool_call_id.to_string(), questions.to_vec());
+        panel.settle(state, answer);
+        self.push(ChatCell::Ask(AskMessage::new(panel)));
+        true
     }
 
     /// Show the `/model` picker at the tail of the transcript (replacing any

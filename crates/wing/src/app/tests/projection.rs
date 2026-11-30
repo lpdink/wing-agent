@@ -6,6 +6,7 @@
 use super::support::*;
 use crate::app::*;
 use crate::protocol::AskQuestion;
+use crate::protocol::AskState;
 use crate::protocol::EventMeta;
 use crate::protocol::SessionSnapshot;
 use crate::protocol::SessionStatus;
@@ -1274,6 +1275,8 @@ fn test_live_ask_event_renders_and_registers_a_panel() {
                 },
             ],
         }],
+        state: AskState::Pending,
+        answer: None,
         meta: event_meta(),
     });
 
@@ -1294,6 +1297,8 @@ fn an_ask_without_questions_is_answered_cancelled() {
     app.handle_event(WingEvent::Ask {
         tool_call_id: "ask-empty".into(),
         questions: Vec::new(),
+        state: AskState::Pending,
+        answer: None,
         meta: event_meta(),
     });
     assert!(app.ask_panels.is_empty(), "no panel, no keyboard takeover");
@@ -2175,4 +2180,359 @@ fn only_exact_pending_snapshot_ids_settle_uncertain_originals() {
     ));
     assert!(app.local_sends.is_empty());
     assert!(app.input.is_empty());
+}
+
+// ── ask settlement（事件对：pending → settled）─────────────────────
+//
+// A settled ask renders **only** from the event (never from a tool call / tool
+// result correlation): the live lane and the resume replay feed the same entry
+// (`ChatView::settle_ask`), which is what makes "the record looks the same
+// however it arrived" structural rather than two agreeing implementations.
+
+/// The whole transcript as plain text lines — the byte-for-byte comparison
+/// surface for live-vs-replay parity.
+fn transcript_lines(app: &mut App) -> Vec<String> {
+    use crate::config::rendering::ThinkingMode;
+    use crate::config::{LayoutConfig, ThemePalette};
+    use crate::render::markdown::ImageOpts;
+    use crate::render::renderable::CellContext;
+
+    let palette = ThemePalette::default();
+    let layout = LayoutConfig::default();
+    let ctx = CellContext {
+        palette: &palette,
+        thinking_mode: ThinkingMode::Visible,
+        thinking_expanded: None,
+        layout: &layout,
+        images: ImageOpts::off(),
+    };
+    app.chat
+        .cells
+        .iter()
+        .flat_map(|cell| cell.cell().to_lines(80, &ctx))
+        .map(|line| line.to_string())
+        .collect()
+}
+
+fn ask_questions_json() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "id": "flavor",
+            "header": "Flavor",
+            "question": "Which flavor?",
+            "multiSelect": false,
+            "options": [{"label": "vanilla"}, {"label": "mocha"}],
+        }
+    ])
+}
+
+fn ask_event(state: AskState, answer: Option<&str>) -> WingEvent {
+    WingEvent::Ask {
+        tool_call_id: "call_ask".into(),
+        questions: serde_json::from_value(ask_questions_json()).unwrap(),
+        state,
+        answer: answer.map(str::to_string),
+        meta: event_meta(),
+    }
+}
+
+#[test]
+fn a_settled_ask_renders_identically_live_and_from_replay() {
+    // Live lane: the tool-call events, the pending ask, then the settlement and
+    // the tool result — exactly the frames a running turn emits.
+    let mut live = test_app();
+    live.handle_event(WingEvent::ToolCallStream {
+        tool_call_id: "call_ask".into(),
+        tool_name: "AskUserQuestion".into(),
+        args_fragment: "{\"questions\":[]}".into(),
+        is_final: true,
+        meta: event_meta(),
+    });
+    live.handle_event(WingEvent::ToolCall {
+        tool_name: "AskUserQuestion".into(),
+        tool_args: serde_json::json!({"questions": ask_questions_json()}),
+        tool_call_id: "call_ask".into(),
+        meta: event_meta(),
+    });
+    live.handle_event(ask_event(AskState::Pending, None));
+    live.handle_event(ask_event(AskState::Answered, Some("Flavor: mocha")));
+    live.handle_event(WingEvent::ToolCallResult {
+        tool_name: "AskUserQuestion".into(),
+        tool_args: serde_json::json!({"questions": ask_questions_json()}),
+        tool_call_id: "call_ask".into(),
+        tool_result: "mocha".into(),
+        tool_success: true,
+        model: String::new(),
+        tool_media: Vec::new(),
+        meta: event_meta(),
+    });
+
+    // Resume lane: the same turn, replayed from its projections. The backend
+    // hands over the answered **settlement** only (the pending record of a
+    // settled ask is filtered out by the waiter rule).
+    let mut replayed = test_app();
+    let settled = serde_json::json!({
+        "type": "ask",
+        "tool_call_id": "call_ask",
+        "questions": ask_questions_json(),
+        "state": "answered",
+        "answer": "Flavor: mocha",
+        "created_at": "2026-01-01T00:00:00",
+        "request_id": "req-fixture",
+    });
+    replayed.handle_event(sync_event(
+        vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_ask",
+                    "name": "AskUserQuestion",
+                    "arguments": {"questions": ask_questions_json()},
+                }],
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_ask",
+                "content": "mocha",
+            }),
+        ],
+        None,
+        Vec::new(),
+        vec![settled],
+        None,
+    ));
+
+    let live_lines = transcript_lines(&mut live);
+    assert_eq!(
+        live_lines,
+        transcript_lines(&mut replayed),
+        "live != resume"
+    );
+    let text = live_lines.join("\n");
+    assert!(text.contains("? Flavor"), "{text}");
+    assert!(text.contains("  → mocha"), "{text}");
+    assert!(!text.contains("AskUserQuestion"), "no tool card: {text}");
+}
+
+#[test]
+fn askuserquestion_tool_card_never_appears_in_either_lane() {
+    // Live: streaming args, the authoritative tool call, and the result.
+    let mut live = test_app();
+    live.handle_event(WingEvent::ToolCallStream {
+        tool_call_id: "call_ask".into(),
+        tool_name: "AskUserQuestion".into(),
+        args_fragment: "{}".into(),
+        is_final: true,
+        meta: event_meta(),
+    });
+    live.handle_event(WingEvent::ToolCall {
+        tool_name: "AskUserQuestion".into(),
+        tool_args: serde_json::json!({}),
+        tool_call_id: "call_ask".into(),
+        meta: event_meta(),
+    });
+    live.handle_event(WingEvent::ToolCallResult {
+        tool_name: "AskUserQuestion".into(),
+        tool_args: serde_json::json!({}),
+        tool_call_id: "call_ask".into(),
+        tool_result: "mocha".into(),
+        tool_success: true,
+        model: String::new(),
+        tool_media: Vec::new(),
+        meta: event_meta(),
+    });
+    assert_eq!(cell_kinds(&live), Vec::<&str>::new(), "nothing to draw");
+
+    // Replay: the assistant's tool_calls and the matching tool message.
+    let mut replayed = test_app();
+    replayed.handle_event(sync_event(
+        vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_ask",
+                    "name": "AskUserQuestion",
+                    "arguments": {"questions": ask_questions_json()},
+                }],
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_ask",
+                "content": "mocha",
+            }),
+        ],
+        None,
+        Vec::new(),
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(
+        cell_kinds(&replayed),
+        Vec::<&str>::new(),
+        "the ask event owns the card; the tool call and its result draw nothing"
+    );
+}
+
+#[test]
+fn a_bash_confirmation_keeps_its_tool_card() {
+    // The suppression is about AskUserQuestion only: a dangerous-command
+    // confirmation still shows the Bash card (its ask card is a second cell).
+    let mut app = test_app();
+    app.handle_event(WingEvent::ToolCall {
+        tool_name: "Bash".into(),
+        tool_args: serde_json::json!({"command": "rm -rf /tmp/x"}),
+        tool_call_id: "call_bash".into(),
+        meta: event_meta(),
+    });
+    app.handle_event(WingEvent::Ask {
+        tool_call_id: "call_bash".into(),
+        questions: serde_json::from_value(serde_json::json!([
+            {
+                "id": "dangerous_command",
+                "header": "Dangerous command",
+                "question": "Proceed?",
+                "multiSelect": false,
+                "options": [{"label": "y"}, {"label": "n"}],
+            }
+        ]))
+        .unwrap(),
+        state: AskState::Pending,
+        answer: None,
+        meta: event_meta(),
+    });
+    app.handle_event(WingEvent::Ask {
+        tool_call_id: "call_bash".into(),
+        questions: serde_json::from_value(serde_json::json!([
+            {
+                "id": "dangerous_command",
+                "header": "Dangerous command",
+                "question": "Proceed?",
+                "multiSelect": false,
+                "options": [{"label": "y"}, {"label": "n"}],
+            }
+        ]))
+        .unwrap(),
+        state: AskState::Answered,
+        answer: Some("Dangerous command: y".to_string()),
+        meta: event_meta(),
+    });
+    app.handle_event(WingEvent::ToolCallResult {
+        tool_name: "Bash".into(),
+        tool_args: serde_json::json!({"command": "rm -rf /tmp/x"}),
+        tool_call_id: "call_bash".into(),
+        tool_result: "done".into(),
+        tool_success: true,
+        model: String::new(),
+        tool_media: Vec::new(),
+        meta: event_meta(),
+    });
+
+    assert_eq!(
+        cell_kinds(&app),
+        vec!["tool_call", "ask"],
+        "Bash card stays"
+    );
+    let lines = transcript_lines(&mut app);
+    let text = lines.join("\n");
+    assert!(
+        text.contains("Bash"),
+        "the Bash tool card is unchanged: {text}"
+    );
+    assert!(
+        text.contains("  → y"),
+        "the confirmation is a settled record: {text}"
+    );
+}
+
+#[test]
+fn a_settled_record_retires_a_panel_the_user_never_answered() {
+    // Expiry: the panel was registered (keyboard owner, `blocked` status) and
+    // the settle event retires it while keeping the card.
+    let mut app = test_app();
+    app.handle_event(ask_event(AskState::Pending, None));
+    assert_eq!(app.ask_panels.len(), 1);
+    assert_eq!(
+        app.modal_owner(),
+        Some(crate::app::modal::ModalOwner::AskPanel)
+    );
+
+    app.handle_event(ask_event(AskState::Expired, None));
+    assert!(app.ask_panels.is_empty(), "no longer answerable");
+    assert_ne!(
+        app.modal_owner(),
+        Some(crate::app::modal::ModalOwner::AskPanel)
+    );
+    let text = transcript_lines(&mut app).join("\n");
+    assert!(text.contains("⏱ No answer — the ask timed out."), "{text}");
+    assert!(text.contains("Which flavor?"), "the question stays: {text}");
+}
+
+#[test]
+fn bash_reask_settles_the_oldest_unsettled_card() {
+    // The Bash confirmation re-asks under the same tool_call_id: the chain is
+    // `pending → answered → pending → answered`, so each settlement claims the
+    // oldest card its predecessor left unclaimed (not "the newest with this id").
+    let mut app = test_app();
+    for _ in 0..2 {
+        app.handle_event(ask_event(AskState::Pending, None));
+    }
+    app.handle_event(ask_event(AskState::Answered, Some("Dangerous command: ?")));
+    app.handle_event(ask_event(AskState::Answered, Some("Dangerous command: y")));
+
+    assert_eq!(cell_kinds(&app), vec!["ask", "ask"]);
+    let rendered: Vec<String> = app
+        .chat
+        .cells
+        .iter()
+        .map(|cell| match cell.cell() {
+            ChatCell::Ask(msg) => format!(
+                "{:?} {:?}",
+                msg.panel.state,
+                msg.panel.answer.clone().unwrap_or_default()
+            ),
+            other => panic!("expected an ask cell, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        rendered,
+        vec![
+            "Answered \"Dangerous command: ?\"".to_string(),
+            "Answered \"Dangerous command: y\"".to_string()
+        ]
+    );
+    // Neither is answerable, and no third card appeared from the settle records.
+    assert!(app.ask_panels.is_empty());
+}
+
+#[test]
+fn a_settled_record_without_a_live_card_draws_its_own_card() {
+    // Resume of a session whose pending record is gone (compacted away, or
+    // filtered by the waiter rule): the settlement is self-contained, so the
+    // card is built from the event's own questions.
+    let mut app = test_app();
+    app.handle_event(ask_event(AskState::Answered, Some("Flavor: vanilla")));
+    assert_eq!(cell_kinds(&app), vec!["ask"]);
+    let text = transcript_lines(&mut app).join("\n");
+    assert!(text.contains("Which flavor?"), "{text}");
+    assert!(text.contains("  → vanilla"), "{text}");
+    assert!(
+        app.ask_panels.is_empty(),
+        "a settled record is never answerable"
+    );
+}
+
+#[test]
+fn a_settled_record_without_questions_renders_nothing() {
+    let mut app = test_app();
+    app.handle_event(WingEvent::Ask {
+        tool_call_id: "call_ask".into(),
+        questions: Vec::new(),
+        state: AskState::Answered,
+        answer: Some("Flavor: vanilla".into()),
+        meta: event_meta(),
+    });
+    assert_eq!(cell_kinds(&app), Vec::<&str>::new());
+    assert!(app.ask_panels.is_empty());
 }

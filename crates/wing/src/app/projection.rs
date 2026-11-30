@@ -20,6 +20,7 @@ use crate::protocol::EventMeta;
 use crate::protocol::FEEDBACK_WAITER_INACTIVE;
 use crate::protocol::SessionSnapshot;
 use crate::protocol::WingEvent;
+use crate::shared::constants::TOOL_ASK;
 use crate::shared::constants::TOOL_TODO;
 use crate::shared::panels::ask::AskPanel;
 use crate::ui::cells::ask_msg::AskMessage;
@@ -320,6 +321,13 @@ impl App {
                 self.ctx.current_thinking = None;
                 self.ctx.current_assistant = None;
 
+                if tool_name == TOOL_ASK {
+                    // 一张 ask 只留一张卡（ask 事件自己的那张）：AskUserQuestion
+                    // 的工具卡在 live 与 replay 两条路径都不出现。思考收尾等副作用
+                    // 保留在上面（文本/思考确实已被工具调用打断）。
+                    return None;
+                }
+
                 if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
                     // Update existing streaming cell — O(1) append; the
                     // parse waits for the frame boundary. `is_final` forces
@@ -351,6 +359,11 @@ impl App {
                 self.ctx.current_thinking = None;
                 self.ctx.current_assistant = None;
 
+                if tool_name == TOOL_ASK {
+                    // 同上：AskUserQuestion 没有工具卡（它的卡是 ask 事件）。
+                    return None;
+                }
+
                 if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
                     self.chat.update_tool_args_by_index(idx, tool_args);
                     self.chat.set_tool_status_by_index(idx, ToolStatus::Pending);
@@ -379,7 +392,12 @@ impl App {
                 tool_success,
                 ..
             } => {
-                self.dismiss_resolved_ask(&tool_call_id);
+                // AskUserQuestion 的卡由 ask 事件负责（结算记录已经收口）：结果既不是
+                // 卡，也不该走"拿到结果就移除 ask 卡"——那会把刚渲染好的问答记录删掉。
+                // Bash 危险命令确认保持既有行为（它的确认卡是工具卡之外的临时卡）。
+                if tool_name != TOOL_ASK {
+                    self.dismiss_resolved_ask(&tool_call_id);
+                }
                 self.handle_tool_result(
                     tool_name,
                     tool_args,
@@ -450,8 +468,16 @@ impl App {
             WingEvent::Ask {
                 tool_call_id,
                 questions,
+                state,
+                answer,
                 ..
             } => {
+                if !state.is_pending() {
+                    // 结算记录：只渲染，不注册交互面板、不抢键盘、不通知。live 与
+                    // replay 走同一个入口（`ChatView::settle_ask`）。
+                    self.settle_ask_card(&tool_call_id, &questions, state, answer.as_deref());
+                    return None;
+                }
                 if questions.is_empty() {
                     // Nothing to ask: an empty form would take the keyboard and
                     // answer with an empty string (an invalid option that makes
@@ -917,6 +943,27 @@ impl App {
         self.offer_uncertain_recovery();
     }
 
+    /// Render a **settled** ask record (live lane) and retire its queued panel.
+    ///
+    /// The rendering goes through [`crate::ui::chat_view::ChatView::settle_ask`]
+    /// — the same entry the resume replay calls — so live and resume cannot
+    /// disagree about what a finished ask looks like. What is left here is app
+    /// state: a panel still queued for this id (the user never answered: it
+    /// expired, or the turn was interrupted) must stop owning the keyboard and
+    /// stop claiming the agent is blocked on it.
+    fn settle_ask_card(
+        &mut self,
+        tool_call_id: &str,
+        questions: &[crate::protocol::AskQuestion],
+        state: crate::protocol::AskState,
+        answer: Option<&str>,
+    ) {
+        self.chat.settle_ask(tool_call_id, questions, state, answer);
+        if self.retire_ask_panel(tool_call_id) {
+            self.sync_program_status();
+        }
+    }
+
     /// Handle tool call results with tool-specific routing.
     ///
     /// Rendering decisions (hidden, full, truncated) are delegated to
@@ -929,6 +976,13 @@ impl App {
         tool_result: String,
         tool_success: bool,
     ) {
+        // `AskUserQuestion` has no tool card (its card is the ask event's), so
+        // its result must not resurrect one: the unified path below would
+        // append an orphan cell. The ask event already settled the card.
+        if tool_name == TOOL_ASK {
+            return;
+        }
+
         // Special handling for TodoWrite — render as TodoMessage cell
         // anchored directly after its ToolCall cell. Concurrent tool
         // execution makes results arrive out of order, so appending would

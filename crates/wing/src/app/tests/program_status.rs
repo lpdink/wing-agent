@@ -75,6 +75,8 @@ fn ask_question_event() -> WingEvent {
             multi_select: false,
             options: Vec::new(),
         }],
+        state: crate::protocol::AskState::Pending,
+        answer: None,
         meta: meta(),
     }
 }
@@ -98,6 +100,8 @@ fn ask_single_choice_event() -> WingEvent {
                 },
             ],
         }],
+        state: crate::protocol::AskState::Pending,
+        answer: None,
         meta: meta(),
     }
 }
@@ -317,6 +321,8 @@ fn all_whitespace_ask_text_is_dropped_from_the_message() {
             multi_select: false,
             options: Vec::new(),
         }],
+        state: crate::protocol::AskState::Pending,
+        answer: None,
         meta: meta(),
     });
     assert_eq!(

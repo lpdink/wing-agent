@@ -77,6 +77,7 @@ use super::session::SNAPSHOT_TIMEOUT;
 use super::session::SessionHub;
 use super::session::Turn;
 use super::translate;
+use crate::protocol::AskState;
 use crate::protocol::WingEvent;
 
 /// 本步实现的 ACP 服务端（跑在 stdio 上，直到客户端关闭连接）。
@@ -828,7 +829,14 @@ async fn run_turn(
         // 等客户端作答时**同时等事件流终止**：WS 一断就用默认答案收口，
         // 让轮次走到下面 `next_event() == None` 的「gateway event stream ended」错误分支——
         // 否则 `session/prompt` 会一直卡在这条客户端请求上，只以连接消失告终（无可诊断错误）。
-        if let WingEvent::Ask { tool_call_id, .. } = &event {
+        // 只有 pending 的 ask 是可应答的交互请求：结算记录（answered / cancelled /
+        // expired / interrupted）是历史，ACP 侧没有"历史卡片"，直接跳过。
+        if let WingEvent::Ask {
+            tool_call_id,
+            state: AskState::Pending,
+            ..
+        } = &event
+        {
             // 三路收口：客户端作答 / 事件流已死（默认答案）/ **本会话已请求取消**。
             //
             // 取消请求让事件循环立即恢复消费 `interrupted`，即使客户端仍打开权限卡
