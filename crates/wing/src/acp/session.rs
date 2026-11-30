@@ -1621,6 +1621,7 @@ mod tests {
                     origin_request_id: "request".into(),
                     content: "text".into(),
                     media: vec![],
+                    origin_session_id: None,
                 },
                 meta: meta.clone(),
             },
@@ -1629,6 +1630,7 @@ mod tests {
                 origin_request_ids: vec!["request".into()],
                 content: "text".into(),
                 media: vec![],
+                origin_session_id: None,
                 meta: meta.clone(),
             },
             WingEvent::UserMessagesDropped {

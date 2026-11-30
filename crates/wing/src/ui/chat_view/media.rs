@@ -41,6 +41,9 @@ pub(crate) const LEFT_INSET: u16 = 2;
 /// 气泡文本区比 cell 窄掉的列数：左内缩 + 右侧留白 1 列。
 pub(crate) const TEXT_WIDTH_SUB: u16 = LEFT_INSET + 1;
 
+/// 发送方标注行的箭头（`↳ from <sid>`）——一行 dim 小字，压在气泡上方。
+pub(crate) const SENDER_ARROW: &str = "↳";
+
 /// 一条 user 消息的内容：正文 + 它携带的图片引用。
 ///
 /// `media` 与线格式同序同形（`Message.content` / `Message.media` 是两个字段，不承诺交错
@@ -52,6 +55,11 @@ pub struct UserMessageBody {
     pub text: String,
     /// 消息携带的图片引用，按消息内顺序。
     pub media: Vec<MediaRef>,
+    /// 谁发的（`wing run` 声明的发送方会话 id）；`None` = 本会话自己的用户 / 未知。
+    ///
+    /// 只影响**标注**：气泡上方一行 dim `↳ from <sid>`，正文一个字节都不改
+    /// （后端把提示行写在模型请求里，不写进消息）。
+    pub origin_session_id: Option<String>,
 }
 
 impl UserMessageBody {
@@ -60,12 +68,26 @@ impl UserMessageBody {
         Self {
             text: text.into(),
             media,
+            origin_session_id: None,
         }
+    }
+
+    /// 同一份正文，但声明了发送方（气泡上方多一行 `↳ from <sid>`）。
+    pub fn from_sender(mut self, origin: Option<String>) -> Self {
+        self.origin_session_id = origin;
+        self
     }
 
     /// 正文与图片都为空（这样的消息不该进视图）。
     pub fn is_empty(&self) -> bool {
         self.text.is_empty() && self.media.is_empty()
+    }
+
+    /// 发送方标注行（`None` = 不标注）。
+    pub fn origin_label(&self) -> Option<String> {
+        self.origin_session_id
+            .as_ref()
+            .map(|origin| format!("{SENDER_ARROW} from {origin}"))
     }
 
     /// 显示文本：正文 + 每张图一行标签。
@@ -82,6 +104,7 @@ impl From<&str> for UserMessageBody {
         Self {
             text: text.to_string(),
             media: Vec::new(),
+            origin_session_id: None,
         }
     }
 }
@@ -91,6 +114,7 @@ impl From<String> for UserMessageBody {
         Self {
             text,
             media: Vec::new(),
+            origin_session_id: None,
         }
     }
 }
@@ -146,17 +170,27 @@ pub fn labels_of_media(media: &[MediaRef]) -> Vec<String> {
 pub(super) fn render_body(
     body: &UserMessageBody,
     style: Style,
+    label_style: Style,
     width: u16,
     images: &ImageOpts,
     anchors: bool,
 ) -> ComposedLines {
     if !anchors || !images.is_enabled() {
-        return ComposedLines::plain(plain_lines(&body.label_text(), style));
+        let mut lines = plain_lines(&body.label_text(), style);
+        // 发送方标注（`↳ from <sid>`）：一行 dim 小字压在气泡内容之上。
+        if let Some(label) = body.origin_label() {
+            lines.insert(0, Line::from(Span::styled(label, label_style)));
+        }
+        return ComposedLines::plain(lines);
     }
     let text_width = width.saturating_sub(TEXT_WIDTH_SUB);
     let cell = images.cell_pixels();
 
     let mut lines = plain_lines(&body.text, style);
+    if let Some(label) = body.origin_label() {
+        // 先插标注再算图片锚点：`ImageSpan.line` 是数组下标，插在后面就全错位。
+        lines.insert(0, Line::from(Span::styled(label, label_style)));
+    }
     let mut spans: Vec<Vec<ImageSpan>> = vec![Vec::new(); lines.len()];
     for (index, media) in body.media.iter().enumerate() {
         let number = index + 1;
@@ -248,7 +282,8 @@ mod tests {
         let body = UserMessageBody::from("hello\nworld");
         assert_eq!(body.label_text(), "hello\nworld");
         for images in [ImageOpts::off().clone(), anchors()] {
-            let composed = render_body(&body, Style::default(), 40, &images, true);
+            let composed =
+                render_body(&body, Style::default(), Style::default(), 40, &images, true);
             let text: Vec<String> = composed.lines().iter().map(|l| l.to_string()).collect();
             assert_eq!(text, ["hello", "world"]);
             assert!(!composed.has_images());
@@ -280,7 +315,14 @@ mod tests {
     #[test]
     fn the_label_form_is_what_an_incapable_terminal_draws() {
         let body = UserMessageBody::new("看这张", vec![media(1024, 768, 393_216)]);
-        let composed = render_body(&body, Style::default(), 80, ImageOpts::off(), true);
+        let composed = render_body(
+            &body,
+            Style::default(),
+            Style::default(),
+            80,
+            ImageOpts::off(),
+            true,
+        );
         let text: Vec<String> = composed.lines().iter().map(|l| l.to_string()).collect();
         assert_eq!(text, ["看这张", "[Image #1 1024×768 384KB]"]);
         assert!(!composed.has_images(), "画不了就没有锚点");
@@ -290,7 +332,14 @@ mod tests {
     fn the_discarded_form_never_anchors() {
         // 墓碑态只留标签：图块的像素不受 cell 样式影响，画不出「划掉」。
         let body = UserMessageBody::new("打断", vec![media(1024, 768, 393_216)]);
-        let composed = render_body(&body, Style::default(), 80, &anchors(), false);
+        let composed = render_body(
+            &body,
+            Style::default(),
+            Style::default(),
+            80,
+            &anchors(),
+            false,
+        );
         assert!(!composed.has_images());
         assert_eq!(composed.lines()[1].to_string(), "[Image #1 1024×768 384KB]");
     }
@@ -298,7 +347,14 @@ mod tests {
     #[test]
     fn a_drawable_picture_becomes_a_caption_plus_its_own_rows() {
         let body = UserMessageBody::new("看这张", vec![media(1024, 768, 393_216)]);
-        let composed = render_body(&body, Style::default(), 80, &anchors(), true);
+        let composed = render_body(
+            &body,
+            Style::default(),
+            Style::default(),
+            80,
+            &anchors(),
+            true,
+        );
 
         let text_width = 80 - TEXT_WIDTH_SUB;
         let rows = anchor_rows(
@@ -336,7 +392,14 @@ mod tests {
     #[test]
     fn a_picture_only_message_starts_at_its_caption() {
         let body = UserMessageBody::new("", vec![media(512, 512, 1024)]);
-        let composed = render_body(&body, Style::default(), 40, &anchors(), true);
+        let composed = render_body(
+            &body,
+            Style::default(),
+            Style::default(),
+            40,
+            &anchors(),
+            true,
+        );
         assert!(
             composed.lines()[0].to_string().starts_with('▢'),
             "纯图消息不先空一行：{:?}",
@@ -350,7 +413,14 @@ mod tests {
             "三张",
             vec![media(100, 100, 1), media(200, 100, 2), media(100, 200, 3)],
         );
-        let composed = render_body(&body, Style::default(), 40, &anchors(), true);
+        let composed = render_body(
+            &body,
+            Style::default(),
+            Style::default(),
+            40,
+            &anchors(),
+            true,
+        );
         let captions: Vec<String> = composed
             .lines()
             .iter()
@@ -386,7 +456,14 @@ mod tests {
         let mut bad = media(100, 100, 7);
         bad.id = "not-an-id".into();
         let body = UserMessageBody::new("看", vec![bad, media(100, 100, 8)]);
-        let composed = render_body(&body, Style::default(), 40, &anchors(), true);
+        let composed = render_body(
+            &body,
+            Style::default(),
+            Style::default(),
+            40,
+            &anchors(),
+            true,
+        );
         let text: Vec<String> = composed.lines().iter().map(|l| l.to_string()).collect();
         assert_eq!(text[0], "看");
         assert_eq!(text[1], "[Image #1 100×100 7B]", "坏引用只花一行标签");
@@ -402,7 +479,14 @@ mod tests {
     #[test]
     fn a_degenerate_shape_is_not_anchored() {
         let body = UserMessageBody::new("看", vec![media(0, 0, 7)]);
-        let composed = render_body(&body, Style::default(), 40, &anchors(), true);
+        let composed = render_body(
+            &body,
+            Style::default(),
+            Style::default(),
+            40,
+            &anchors(),
+            true,
+        );
         assert!(!composed.has_images(), "0×0 的引用没有可算的行数");
         assert_eq!(composed.lines()[1].to_string(), "[Image #1 0×0 7B]");
     }
@@ -410,7 +494,14 @@ mod tests {
     #[test]
     fn the_block_is_capped_by_the_shared_anchor_rule() {
         let body = UserMessageBody::new("", vec![media(100, 100_000, 7)]);
-        let composed = render_body(&body, Style::default(), 40, &anchors(), true);
+        let composed = render_body(
+            &body,
+            Style::default(),
+            Style::default(),
+            40,
+            &anchors(),
+            true,
+        );
         assert_eq!(
             composed.lines().len(),
             usize::from(MAX_ANCHOR_ROWS),
@@ -423,7 +514,14 @@ mod tests {
         // `ImageOpts::anchor` 对退化 cell 回答 `off`：没有行数可算，就不出锚点。
         let degenerate = ImageOpts::anchor(None, Vec::new(), CellPixels::new(0, 0));
         let body = UserMessageBody::new("看", vec![media(100, 100, 7)]);
-        let composed = render_body(&body, Style::default(), 40, &degenerate, true);
+        let composed = render_body(
+            &body,
+            Style::default(),
+            Style::default(),
+            40,
+            &degenerate,
+            true,
+        );
         assert!(!composed.has_images());
     }
 

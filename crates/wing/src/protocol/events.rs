@@ -146,6 +146,9 @@ pub struct QueuedUserMessage {
     pub content: String,
     #[serde(default, deserialize_with = "super::media::user_media_refs")]
     pub media: Vec<MediaRef>,
+    /// Who sent this input (`None` = this session's own user / unknown).
+    #[serde(default)]
+    pub origin_session_id: Option<String>,
 }
 
 /// Replay material shared by subscription snapshots and live history refreshes.
@@ -441,6 +444,9 @@ pub enum WingEvent {
         content: String,
         #[serde(default, deserialize_with = "super::media::user_media_refs")]
         media: Vec<MediaRef>,
+        /// Who sent the committed message (`None` = own user / mixed batch).
+        #[serde(default)]
+        origin_session_id: Option<String>,
         #[serde(flatten)]
         meta: EventMeta,
     },
