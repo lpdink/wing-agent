@@ -257,7 +257,7 @@ mod tests {
         ));
     }
 
-    /// resume 路径的发送方标注：字段随 history 投影过来，画在气泡上方一行；
+    /// resume 路径的发送方标注：字段随 history 投影过来，画在气泡内容的第一行；
     /// 正文（以及没有该字段的旧记录）一个字节都不变。
     #[test]
     fn test_replay_user_message_from_another_session_is_labelled() {

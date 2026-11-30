@@ -997,7 +997,9 @@ class ContextManager:
             # 历史）从 /rewind、/fork 候选里消失（回退到压缩后第一条消息即触发）。
             #
             # 字段清单是**刻意的**（不是压缩 relink 那种"整条复制"）：回退行是
-            # 上下文事实行——provider 审计字段（usage / stop_reason）不复制，
+            # 上下文事实行——provider 审计字段（usage / stop_reason / ts）不复制，
+            # **其余消息属性一并照抄**（如 media / tool_call_id / origin_session_id：
+            # 丢了 last one，模型请求里的发送方归属与前端标注都会静默消失），
             # 与 `HistoryView.message_semantics` 的比较口径同源（红线场景
             # `scenarios/test_rewind.py` 逐键钉住）。
             # assistant 的三份扁平字段是 content_blocks 的派生物（不是存储值
@@ -1013,6 +1015,7 @@ class ContextManager:
                 tool_calls=parent_msg.tool_calls if stored_flat else None,
                 tool_call_id=parent_msg.tool_call_id,
                 media=parent_msg.media,
+                origin_session_id=parent_msg.origin_session_id,
                 parent_uuid=parent_msg.parent_uuid,
                 unzip_last_uuid=parent_msg.unzip_last_uuid,
             )

@@ -2180,9 +2180,40 @@ fn only_exact_pending_snapshot_ids_settle_uncertain_originals() {
 
 // ── 发送方归属（origin）：live 路径的标注 ──────────────────────
 
+/// 跨会话消息在收件方 mid-turn 时排队：**快照重建**的排队气泡同样带标注
+/// （否则重连 / 切会话后 `↳ from` 会消失，提交后又出现）。
+#[test]
+fn a_snapshot_pending_message_keeps_its_sender_label() {
+    use serde_json::json;
+
+    let mut app = test_app();
+    app.clear_welcome();
+    let pending = json!([
+        {
+            "origin_request_id": "queued-from-child",
+            "content": "done: all green",
+            "media": [],
+            "origin_session_id": "20261015-211837-child",
+        }
+    ]);
+    app.handle_event(user_input_snapshot(json!([]), pending));
+
+    let body = match app.chat.pending[0].cell.cell() {
+        ChatCell::PendingUserMessage(body) => body.clone(),
+        other => panic!("expected a pending user message, got {other:?}"),
+    };
+    assert_eq!(
+        body.origin_session_id.as_deref(),
+        Some("20261015-211837-child")
+    );
+
+    let drawn = drawn_frame(&mut app);
+    assert!(drawn.contains("↳ from 20261015-211837-child"), "{drawn}");
+}
+
 /// `wing run` 投递的消息在**收到的会话**里也要标出谁发的（live 路径）。
 ///
-/// 字段走 `user_message_committed`（正文从没被改过），TUI 在气泡上方画一行
+/// 字段走 `user_message_committed`（正文从没被改过），TUI 在气泡内容的第一行画一条
 /// `↳ from <sid>`；没有来源的消息（人自己打字）不画。
 #[test]
 fn a_committed_message_from_another_session_is_labelled() {
@@ -2237,7 +2268,7 @@ fn a_plain_user_message_carries_no_label() {
     assert!(!drawn.contains("↳ from"), "{drawn}");
 }
 
-/// 真正上屏的一帧（文本形态）：标注行画在气泡上方，所以断言必须读像素化之后的帧。
+/// 真正上屏的一帧（文本形态）：标注行是气泡内容的第一行，所以断言必须读像素化之后的帧。
 fn drawn_frame(app: &mut App) -> String {
     let mut term = test_terminal(60, 20);
     draw(app, &mut term);

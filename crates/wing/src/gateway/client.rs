@@ -463,6 +463,9 @@ impl GatewayClient {
     ///
     /// `media` — 图片引用（先经 HTTP 上传端点拿到）；`None` = 纯文本，
     /// 帧里不出现 `media` 键（空媒体不上线）。
+    ///
+    /// `origin_session_id` — 谁发的（**事实**，不拼进正文）。TUI 是人在打字，
+    /// 传 `None`；能报事实的前端（`wing run` 走 HTTP）自己填。
     pub async fn send_message(
         &self,
         session_id: &str,
@@ -470,9 +473,17 @@ impl GatewayClient {
         tool_call_id: Option<String>,
         request_id: String,
         media: Option<Vec<MediaRef>>,
+        origin_session_id: Option<String>,
     ) -> Result<()> {
         self.request_sender()
-            .send_message(session_id, content, tool_call_id, request_id, media)
+            .send_message(
+                session_id,
+                content,
+                tool_call_id,
+                request_id,
+                media,
+                origin_session_id,
+            )
             .await
     }
 
@@ -514,6 +525,7 @@ impl RequestSender {
         tool_call_id: Option<String>,
         request_id: String,
         media: Option<Vec<MediaRef>>,
+        origin_session_id: Option<String>,
     ) -> Result<()> {
         let request = ClientRequest {
             request_id,
@@ -521,8 +533,7 @@ impl RequestSender {
             content: content.to_string(),
             tool_call_id,
             media,
-            // TUI 是人在打字：它不声明来源（字段留给能报事实的前端，如 `wing run`）。
-            origin_session_id: None,
+            origin_session_id,
         };
         self.tx
             .send(OutboundRequest {

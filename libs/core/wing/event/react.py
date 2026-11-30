@@ -7,10 +7,9 @@ Agent react loop 期间产生的事件：文本、推理、工具调用、指标
 from __future__ import annotations
 
 import uuid as _uuid
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field
 
 from wing.schema import MediaRef, usage_wire
 
@@ -235,13 +234,11 @@ class PendingUserMessage(BaseModel):
     content: str
     media: list[MediaRef]
     origin_session_id: str | None = None
-    """发送方会话 id（谁发的；None = 本会话自己 / 未知）。只作展示标注，正文没动过。"""
+    """发送方会话 id（谁发的；None = 本会话自己 / 未知）。只作展示标注，正文没动过。
 
-    @model_serializer(mode="wrap")
-    def _drop_absent(self, handler: Callable[[Any], dict]) -> dict:
-        """缺席即不写：这条投影嵌在快照的列表里，`wire_dump` 的顶层 null 剥除够不到它
-        ——`null` 与缺席在这条链上语义相同（都是"不知道谁发的"），统一取缺席。"""
-        return {key: value for key, value in handler(self).items() if value is not None}
+    嵌套在 `sync_session` 的列表里，`wire_dump` 的**顶层** null 剥除够不到它，所以快照里
+    可能是显式 `null`（与 `ToolExecutionTiming` 同口径）；读侧一律按缺席处理。
+    """
 
 
 class UserMessageQueuedEvent(WingEvent, PendingUserMessage):

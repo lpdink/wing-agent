@@ -41,7 +41,7 @@ pub(crate) const LEFT_INSET: u16 = 2;
 /// 气泡文本区比 cell 窄掉的列数：左内缩 + 右侧留白 1 列。
 pub(crate) const TEXT_WIDTH_SUB: u16 = LEFT_INSET + 1;
 
-/// 发送方标注行的箭头（`↳ from <sid>`）——一行 dim 小字，压在气泡上方。
+/// 发送方标注行的箭头（`↳ from <sid>`）——一行 dim 小字，压在气泡内容之上。
 pub(crate) const SENDER_ARROW: &str = "↳";
 
 /// 一条 user 消息的内容：正文 + 它携带的图片引用。
@@ -57,8 +57,8 @@ pub struct UserMessageBody {
     pub media: Vec<MediaRef>,
     /// 谁发的（`wing run` 声明的发送方会话 id）；`None` = 本会话自己的用户 / 未知。
     ///
-    /// 只影响**标注**：气泡上方一行 dim `↳ from <sid>`，正文一个字节都不改
-    /// （后端把提示行写在模型请求里，不写进消息）。
+    /// 只影响**标注**：渲染时在气泡内容的**第一行**（正文之上）加一行 dim
+    /// `↳ from <sid>`；正文一个字节都不改——后端把提示行写在模型请求里，不写进消息。
     pub origin_session_id: Option<String>,
 }
 
@@ -72,7 +72,7 @@ impl UserMessageBody {
         }
     }
 
-    /// 同一份正文，但声明了发送方（气泡上方多一行 `↳ from <sid>`）。
+    /// 同一份正文，但声明了发送方（渲染时气泡内容的第一行多一条 `↳ from <sid>`）。
     pub fn from_sender(mut self, origin: Option<String>) -> Self {
         self.origin_session_id = origin;
         self
@@ -90,7 +90,8 @@ impl UserMessageBody {
             .map(|origin| format!("{SENDER_ARROW} from {origin}"))
     }
 
-    /// 显示文本：正文 + 每张图一行标签。
+    /// 显示文本：正文 + 每张图一行标签（**不含**发送方标注——那行由渲染层单独加，
+    /// 见 [`render_body`]）。
     ///
     /// 这是**画不了图**时的形态（`images.off` / 无图形协议 / 丢弃态），也是测试与基线比较
     /// 用的文本形态。无 media 时**恒等**返回正文。
@@ -326,6 +327,64 @@ mod tests {
         let text: Vec<String> = composed.lines().iter().map(|l| l.to_string()).collect();
         assert_eq!(text, ["看这张", "[Image #1 1024×768 384KB]"]);
         assert!(!composed.has_images(), "画不了就没有锚点");
+    }
+
+    /// 发送方标注插在**正文之前**：图片锚点记的是"第几行"，插入后必须整体下移一行，
+    /// 否则图块会盖到标注或错位一行（这条正是实现里那句注释的风险面）。
+    #[test]
+    fn a_labelled_message_shifts_its_picture_rows_by_one() {
+        let plain = UserMessageBody::new("看这张", vec![media(1024, 768, 393_216)]);
+        let labelled = plain
+            .clone()
+            .from_sender(Some("20261015-211837-child".into()));
+
+        let plain_rows = render_body(
+            &plain,
+            Style::default(),
+            Style::default(),
+            80,
+            &anchors(),
+            true,
+        );
+        let labelled_rows = render_body(
+            &labelled,
+            Style::default(),
+            Style::default(),
+            80,
+            &anchors(),
+            true,
+        );
+
+        let anchor_rows = |composed: &ComposedLines| -> Vec<usize> {
+            composed
+                .images()
+                .iter()
+                .enumerate()
+                .filter(|(_, spans)| !spans.is_empty())
+                .map(|(line, _)| line)
+                .collect()
+        };
+        let plain_anchors = anchor_rows(&plain_rows);
+        let labelled_anchors = anchor_rows(&labelled_rows);
+        assert_eq!(plain_anchors.len(), 1);
+        assert_eq!(labelled_anchors.len(), 1);
+        assert_eq!(
+            labelled_anchors[0],
+            plain_anchors[0] + 1,
+            "标注占走第一行，锚点跟着下移"
+        );
+
+        let lines: Vec<String> = labelled_rows
+            .lines()
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(lines[0], "↳ from 20261015-211837-child");
+        assert_eq!(lines[1], "看这张");
+        assert!(
+            lines[2].contains("Image #1"),
+            "标注与正文之后才是图块的说明行：{lines:?}"
+        );
     }
 
     #[test]

@@ -1397,7 +1397,14 @@ async fn writer_failure_reports_uncertain_for_inflight_input_and_unsent_for_queu
     assert!(futures_util::poll!(&mut queued).is_pending());
     transport
         .ws
-        .send_message("test-session", "untracked", None, "untracked".into(), None)
+        .send_message(
+            "test-session",
+            "untracked",
+            None,
+            "untracked".into(),
+            None,
+            None,
+        )
         .await
         .unwrap();
 

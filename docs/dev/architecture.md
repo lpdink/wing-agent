@@ -156,7 +156,7 @@ ACP 在日志记录会话及答复请求 ID，`session/prompt` 继续等待当�
 
 面向脚本与外部编排器的非交互子命令，全部走 HTTP；`--json` 输出可直接被 agent 消费：
 
-- `wing run [--agent <name>] "<prompt>"`：建会话（`--agent` 选模板，缺省 = 网关默认模板）+ 发送 prompt 后**立即返回 session id**（非阻塞）；在 agent 的 shell 里（`WING_SESSION_ID` 有值）发送请求带 `origin_session_id`（**只报事实**：正文原样，网关在模型请求序列化时前缀一行 `[wing] comes from wing session: <sid>`；回答 ask 的 `--tool-call-id` 不报——[session-lineage.md](session-lineage.md) §1.1）；`wing wait <sid>…` 阻塞至会话进入 idle/inactive（HTTP 轮询 + WS `TurnResult` 双通道，`--timeout` 兜底）。事件流终止（帧超限 / Close 帧 / 读错误）时**立即报错退出**（stderr 含关闭原因与未完成 session，非零退出码）——不空转、不静默降级为纯 HTTP 轮询；细节见 `gateway/client.rs` 的 `CloseReason`；
+- `wing run [--agent <name>] "<prompt>"`：建会话（`--agent` 选模板，缺省 = 网关默认模板）+ 发送 prompt 后**立即返回 session id**（非阻塞）；在 agent 的 shell 里（`WING_SESSION_ID` 有值）发送请求带 `origin_session_id`（**只报事实**：正文原样，网关在模型请求序列化时前缀一行 `[wing] comes from wing session: <sid>`；回答 ask 的 `--tool-call-id` 不报——[session-lineage.md](session-lineage.md) §1.2）；`wing wait <sid>…` 阻塞至会话进入 idle/inactive（HTTP 轮询 + WS `TurnResult` 双通道，`--timeout` 兜底）。事件流终止（帧超限 / Close 帧 / 读错误）时**立即报错退出**（stderr 含关闭原因与未完成 session，非零退出码）——不空转、不静默降级为纯 HTTP 轮询；细节见 `gateway/client.rs` 的 `CloseReason`；
 - `wing ps [--all] [--tag T] [--parent SID] [--flat] [--tree] [--watch] [--json]` / `wing info <sid>`：
   会话列表 / 单会话运行时信息（model、tools、tokens、status、parent）。人类输出默认是
   **一层一个任务 + `CREW` 列**（`--parent` 只列该会话的直接子、`--tree` 血缘树、`--flat`

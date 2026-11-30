@@ -483,6 +483,18 @@ async def test_origin_is_a_fact_and_reaches_only_the_model_request(
         ], f"{kind}: {[frame.data for frame in frames]}"
         assert frames[-1].data["content"] == "fix the widget"
 
+    # 另一条入站（WS `ClientRequest`）同样把事实送到落盘：TUI / 外部前端走这条。
+    await session.send("ws report", origin_session_id=parent_id)
+    result = await session.watch.expect(["turn_result", "error"], within=60)
+    assert result.type == "turn_result", result.data
+    ws_users = [
+        message
+        for message in HistoryView(probe.env.session_dir(child_id)).messages()
+        if message["role"] == "user"
+    ]
+    assert ws_users[-1]["content"] == "ws report", ws_users[-1]
+    assert ws_users[-1]["origin_session_id"] == parent_id, ws_users[-1]
+
     # 表征：模型请求里才有一行归属（顶在该 user 消息的正文之前）——
     # 所以「模型看得见谁发的」，而落盘 / 转录 / `wing tail` 看到的仍是干净正文。
     wire_users = [
@@ -490,6 +502,7 @@ async def test_origin_is_a_fact_and_reaches_only_the_model_request(
         for message in probe.last_request(LINEAGE_MODEL).context().messages
         if message.role == "user"
     ]
-    assert wire_users[-1] == f"{ATTRIBUTION_PREFIX}{parent_id}\n\nfix the widget", (
+    assert f"{ATTRIBUTION_PREFIX}{parent_id}\n\nfix the widget" in wire_users, (
         wire_users
     )
+    assert f"{ATTRIBUTION_PREFIX}{parent_id}\n\nws report" in wire_users, wire_users

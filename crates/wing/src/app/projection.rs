@@ -739,7 +739,8 @@ impl App {
             pending_user_messages.into_iter().map(|message| {
                 (
                     message.origin_request_id,
-                    UserMessageBody::new(message.content, message.media),
+                    UserMessageBody::new(message.content, message.media)
+                        .from_sender(message.origin_session_id),
                 )
             }),
             !switched,

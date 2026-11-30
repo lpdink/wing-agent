@@ -26,9 +26,8 @@ import uuid
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from wing.agent import InactiveFeedbackWaiterError
 from wing.common.logger import log
-from wing.common.utils import validate_request_id
+from wing.common.utils import InvalidInputError, validate_request_id
 from wing.event import ErrorEvent, wire_dump
 from wing.request_context import (
     get_request_context,
@@ -170,13 +169,15 @@ async def handle_ws(ws: WebSocket) -> None:
                 # 以及非法 request_id 都不绑上下文 → 两字段为 None / 新 uuid，剥除 null 后
                 # 与历史形状一致。
                 ctx = get_request_context()
-                rejected_feedback = isinstance(e, InactiveFeedbackWaiterError)
+                # 「请求输入非法」是客户端的问题，不是服务端炸了：与 HTTP 的
+                # 400 同口径（WS 没有状态码，状态码放在错误帧里供脚本分流）。
+                rejected = isinstance(e, InvalidInputError)
                 error = ErrorEvent(
                     message=str(e),
                     session_id=ctx.session_id,
                     request_id=ctx.request_id or uuid.uuid4().hex,
-                    status_code=400 if rejected_feedback else 500,
-                    error_code=e.code if rejected_feedback else None,
+                    status_code=400 if rejected else 500,
+                    error_code=getattr(e, "code", None) if rejected else None,
                 )
                 for frame in build_frames(json.dumps(wire_dump(error)), error.type):
                     await ws.send_text(frame.text)

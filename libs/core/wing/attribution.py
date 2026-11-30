@@ -9,7 +9,7 @@
   投影 user 消息时前置一行 ``[wing] comes from wing session: <sid>`` + 空行。落盘的正文
   因此永远是干净的（标题推导 / prompt 命令展开 / ``wing tail`` 都不需要认出它）；
 - 收件方前端经 ``serialize_message``（resume）与 ``user_message_*`` 事件（live）看到同一个
-  字段，自己决定怎么画（TUI：气泡上方一行 dim 标签）。
+  字段，自己决定怎么画（TUI：user 气泡里的第一行 dim 标注）。
 
 **提示，不是凭据**：字段由调用方自述，任何客户端都能填任意**合法形态**的 session id。据此
 路由前应自行核对血缘（``wing ps --parent <sid>`` / ``wing info <sid>``）。与
@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+import unicodedata
+
 from wing.common.utils import (
     SESSION_ID_MAX_BYTES,
     InvalidInputError,
@@ -27,6 +29,15 @@ from wing.common.utils import (
 
 ATTRIBUTION_PREFIX = "[wing] comes from wing session: "
 """模型请求里的归属行首（CLI 侧不再拼这个字面量，它只报告 origin）。"""
+
+_LINE_BREAKING_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+"""会把归属行**折成第二行**的 Unicode 类别：`Cc`（ASCII 控制字符与 C1）、`Cf`（格式字符，
+含双向覆盖）、`Zl` / `Zp`（U+2028 行分隔、U+2029 段分隔）。
+
+``is_valid_session_id`` 只拦 ASCII 控制字符——那时归它管的只有路径与日志；归属行是
+"一行提示"，前提就是不折行，所以这里单独收严，不动那道闸门（session id 由编排方自带，
+收紧会碰到既有消费方）。
+"""
 
 
 def attribution_prefix(session_id: str) -> str:
@@ -41,10 +52,10 @@ def attribution_prefix(session_id: str) -> str:
 def validate_origin_session_id(value: str | None) -> str | None:
     """校验调用方自述的来源会话 id，原样返回；不合规 raise ``InvalidInputError``。
 
-    判据与 ``session_id`` 同一个闸门（:func:`wing.common.utils.is_valid_session_id`）。
-    必须在这里拦下：这个值会拼进**模型请求的正文**，放行控制字符（尤其换行）等于允许
-    调用方往请求体里塞任意提示词。异常类型用 ``InvalidInputError``——它是"请求输入
-    问题"，send 路由据此回 400 而不是 500。
+    判据 = session id 的卫生闸门（:func:`wing.common.utils.is_valid_session_id`）**加上**
+    「不折行」（见 :data:`_LINE_BREAKING_CATEGORIES`）。必须在这里拦下：这个值会拼进
+    **模型请求的正文**，能折行就能造出第二行伪造内容。异常类型用 ``InvalidInputError``
+    ——它是"请求输入问题"：HTTP 回 400，WS 错误帧同样带 400。
     """
     if value is None:
         return None
@@ -53,5 +64,10 @@ def validate_origin_session_id(value: str | None) -> str | None:
             f"invalid origin session id: {value!r} (expect non-empty UTF-8 encodable id, "
             f"≤ {SESSION_ID_MAX_BYTES} bytes, no path separator / '..' / control char / "
             "leading '.')"
+        )
+    if any(unicodedata.category(ch) in _LINE_BREAKING_CATEGORIES for ch in value):
+        raise InvalidInputError(
+            f"invalid origin session id: {value!r} (must stay on one line: "
+            "no Unicode line/paragraph separator or format character)"
         )
     return value

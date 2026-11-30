@@ -105,7 +105,7 @@ tags: [cli, orchestration, reference, wake, headless]
 在 agent 的 shell 里（`WING_SESSION_ID` 有值）发出的 `wing run`，发送请求会带上
 `origin_session_id`——**它只报告事实（谁发的），正文一个字都不改**。怎么表征归后端：网关把这条
 消息的模型请求前缀一行 `[wing] comes from wing session: <sid>`（落盘正文、`wing tail`、TUI 转录里
-都没有这一行；收件方的 TUI 在气泡上方另画一行 dim 标签）。
+都没有这一行；收件方的 TUI 在消息内容的第一行另画一条 dim 标注）。
 
 **回答 ask（`--tool-call-id`）时不报**：答复正文会被原样交给工具（`ask_user` 按 `header: answer`
 逐行还原，Bash 确认的答案可能就是一个 `y`）。回执里「到底声明了没有」可以直接断言：`--json` 的

@@ -190,8 +190,8 @@ class _SerializeMixin:
                     blocks.append(
                         {"type": "text", "text": prefix + (msg.content or "")}
                     )
-                # user 贴图的媒体位（无"轮"可挂靠，就地发射）——纯图消息
-                # （content 为空）只发射 image block。
+                # user 贴图的媒体位（无"轮"可挂靠，就地发射）——无归属的纯图消息
+                # （content 为空）只发射 image block；带归属时前面多一个 text block。
                 for slot in slots:
                     if slot.b64 is None:
                         blocks.append({"type": "text", "text": slot.placeholder})

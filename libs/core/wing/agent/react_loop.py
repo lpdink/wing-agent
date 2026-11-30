@@ -192,8 +192,6 @@ class ReActLoop:
         users = [item.message for item in batch if item.message.role == "user"]
         content = "\n".join(msg.content for msg in users if msg.content)
         media = [ref for msg in users for ref in (msg.media or [])]
-        # 合并后的正文是拼起来的：只有**所有**输入同源时才声称那个来源（唯一的
-        # 来源可断言）；来源不一致（steer 与本会话自己的输入混批）→ 未知。
         origin = merged_origin(users)
         if not content and not media:
             self._inbox.input_request_ids.release(batch)

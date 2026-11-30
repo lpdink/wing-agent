@@ -35,7 +35,7 @@
 | 层 | 包（路径） | 允许依赖 | 备注 |
 |---|---|---|---|
 | L0 基础 | `wing.common.*`、`wing.build_info` | 标准库 / L0 | 通用无领域依赖 |
-| L1 领域模型 | `wing.schema.*`、`wing.media.*`、`wing.chain`、`wing.attribution` | L0–L1 | 叶子组，另有 R5 约束（`chain` / `attribution` 不在叶子组里） |
+| L1 领域模型 | `wing.schema.*`、`wing.media.*`、`wing.chain`、`wing.attribution` | L0–L1 | `schema` / `media` 是 R5 叶子组；`chain` / `attribution` 属 L1 但不受 R5 叶子约束 |
 | L2 领域设施 | `wing.store.*`、`wing.event*`、`wing.event_bus`、`wing.hooks`、`wing.request_context`、`wing.tool_registry` | L0–L2 | 可被任意上层复用 |
 | L3 核心域 | `wing.config.*`、`wing.context.*`、`wing.session.*`、`wing.agent.*`、`wing.tools.*`、`wing.provider.*`、`wing.db.*`、`wing.audit.*`、`wing.wake.*`、`wing.metrics.*`、`wing.commands` | L0–L3 | `tools` / `provider` 另有更严规则（R2/R3）；`db` 不 import `store` / `session` / `audit`（下向依赖，评审口径） |
 | L4 编排与传输 | `wing.runtime`、`wing.system`、`wing.background`、`wing.gateway.*` | L0–L4 | 唯一允许依赖 gateway 的位置（R1 豁免 `runtime` / `background`） |
