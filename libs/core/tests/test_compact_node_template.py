@@ -555,10 +555,11 @@ class TestDoCompactSlots:
     async def test_huge_last_user_is_inherited_without_bound(self, tmp_dir):
         """已知边界：last-user 没有长度上界——原话够大时压缩不再释放空间。
 
-        节点正文（含那份原话）自己就跨过 early 阈值；但切点只能落在**非首条**的
-        user / assistant 上（`select_cut` 不把下标 0 当候选），所以只剩节点一条消息时
-        `pick_cut` 返回 0——这一轮压缩掉 0 条消息，节点长度只增不减。这是"不限制槽位
-        长度"的代价，不是崩溃；边界登记在 docs/dev/compaction.md。
+        节点正文（含那份原话）自己就跨过 early 阈值，于是两种形态都压不出空间：
+        **窗口里只剩节点**时两条切点路径都返回 0（`select_cut` 不把下标 0 当候选；估算兜底
+        还会剔掉末尾那条未答复的 user 消息），这一轮压掉 0 条消息；**节点之后又来了消息**
+        时切点落在节点边界上（`pick_cut == 1`），压掉的是节点自己——新节点继承同一份原话，
+        大小不变。这是"不限制槽位长度"的代价，不是崩溃；边界登记在 docs/dev/compaction.md。
         """
         huge = "x" * 40_000
         cm = make_cm(
@@ -576,11 +577,12 @@ class TestDoCompactSlots:
         window = cm.get_context_window()
         assert len(window) == 1
         assert resolve_context_tokens(window) >= compactor.compact_window_tokens
-        # 两条切点路径都压不掉任何东西（0 = 本轮无进展）：
-        # - 有服务端 usage：`select_cut` 从不把下标 0 当候选（切点必须落在非首条）；
-        # - 估算兜底：节点本身是一条 user 消息，被"末尾那条还没被回答的提问"剔掉后为空。
+        # 只剩节点：两条切点路径都压不掉任何东西（0 = 本轮无进展）。
         assert compactor.pick_cut(window, trust_start=0, server_tokens=40_000) == 0
         assert compactor.pick_cut(window, trust_start=0, server_tokens=None) == 0
+        # 节点之后又有消息：切点落在节点边界上，压掉的是节点自己（新节点同大）。
+        with_input = [*window, _user("next")]
+        assert compactor.pick_cut(with_input, trust_start=0, server_tokens=40_000) == 1
 
     @pytest.mark.asyncio
     async def test_file_slots_from_this_round_only(self, tmp_dir):
@@ -626,8 +628,9 @@ class TestDoCompactSlots:
     async def test_request_is_the_interval_plus_prompt(self, tmp_dir):
         """压缩请求 = ``[system] + 区间`` **原对象** + 末尾一条 prompt（缓存红线）。
 
-        纯文本区间上 ``_for_summary`` 原样返回同一个对象，因此断言同一性而不只是相等：
-        "前缀被重建但内容相同"这种改法对 `==` 免疫，却会在协议层丢掉缓存亲和的前提。
+        除了值相等，还断言区间里的消息是链上那**同一批对象**：请求路径只读、不重建前缀。
+        值相等的断言对"重建出一份内容相同的副本"免疫（线上字节也一样），这里钉的是意图
+        ——槽位推导与请求构造共享同一批消息，而不是各自持有副本。
         """
         cm = _make_cm(tmp_dir)
         interval = [_user("alpha"), _reply("reply one"), _user("beta")]

@@ -295,14 +295,16 @@ async def test_file_list_and_last_user_slots(probe: Probe) -> None:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_last_user_replaced_inherited_and_bounded(probe: Probe) -> None:
-    """连续四次压缩：替换 → 替换 → 不增长 → 继承。
+    """连续六次压缩：替换 → 替换 → 不增长 → 继承 → 逐字写入 → 逐字继承。
 
     WHEN 手动压缩（区间含用户原话 "alpha"）→ 一轮新对话（"beta"）后压缩 → 再一轮
-    同样的 "beta" 后压缩 → 不再对话直接压缩
+    同样的 "beta" 后压缩 → 不再对话直接压缩 → 带缩进与首尾空白的一条原话后压缩 →
+    再压一次
     THEN 节点正文依次是：last-user=alpha；last-user=beta（**替换**，不是累积）；
     与上一次**逐字节相同**（同一份摘要、同一个原话、同样的文件清单 → 长度不随
-    压缩次数增长）；最后一次没有新的真实 user 消息 → 沿用 "beta"（**继承**），
-    且文件块因本轮区间没有工具调用而整块消失。
+    压缩次数增长）；没有新的真实 user 消息时沿用 "beta"（**继承**），且文件块因本轮
+    区间没有工具调用而整块消失；带缩进 / 首尾空白的原话写入与继承两轮都**逐字节**
+    等于原文（不重新排版）。
     """
     summary = "Task: keep going. Next: same file."
     read_call = Turn.of(tool_calls=[ToolCall("Read", {"path": NOTES_FILE})])
@@ -316,6 +318,10 @@ async def test_last_user_replaced_inherited_and_bounded(probe: Probe) -> None:
         Turn.of(text=f"<summary>{summary}</summary>"),
         read_call,
         Turn.of(text="reply three"),
+        Turn.of(text=f"<summary>{summary}</summary>"),
+        Turn.of(text=f"<summary>{summary}</summary>"),
+        read_call,
+        Turn.of(text="reply four"),
         Turn.of(text=f"<summary>{summary}</summary>"),
         Turn.of(text=f"<summary>{summary}</summary>"),
     )
@@ -365,6 +371,24 @@ async def test_last_user_replaced_inherited_and_bounded(probe: Probe) -> None:
     assert fourth == compact_node_text(summary, last_user="beta"), fourth
     assert fourth.count(f"<{COMPACT_LAST_USER_TAG}>") == 1, fourth
     assert len(fourth) < len(third), (fourth, third)
+
+    # 缩进 / 首尾空白都是原话的一部分：整条链路（入站消息 → 落链 → 节点 → 下一轮继承）
+    # 逐字节保留，不"重新排版"。
+    indented = "\n\n   indented block\n  trailing  \n\n"
+    await session.chat(indented)
+    await session.compact()
+    await session.watch.expect("compact_done", within=15)
+    fifth = node_content()
+    block = f"<{COMPACT_LAST_USER_TAG}>\n{indented}\n</{COMPACT_LAST_USER_TAG}>"
+    assert block in fifth, repr(fifth)
+    assert fifth == compact_node_text(summary, last_user=indented, read=(NOTES_FILE,))
+
+    # 再压一次（本轮没有新原话 → 走继承）：块内字节与写进去的那次完全相同。
+    await session.compact()
+    await session.watch.expect("compact_done", within=15)
+    sixth = node_content()
+    assert block in sixth, repr(sixth)
+    assert sixth == compact_node_text(summary, last_user=indented)
 
 
 # ══════════════════════════════════════════════════════════════
