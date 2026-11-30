@@ -420,7 +420,7 @@ class WakeService:
         if isinstance(event, TurnResultEvent):
             kind = EVENT_DONE
         elif isinstance(event, AskEvent):
-            # 结算走独立的 `AskSettledEvent`：它天然落不到这一支，不必再判状态。
+            # 结算是另一支类型（`AskSettledEvent`），不落到这里。
             kind = EVENT_ASK
         else:
             return

@@ -1810,7 +1810,6 @@ mod tests {
     fn ask_requires_its_questions() {
         let json = r#"{
             "type": "ask",
-            "state": "pending",
             "tool_call_id": "tc-ask",
             "created_at": "2026-01-01T00:00:00+00:00",
             "request_id": "req-ask"
@@ -1820,7 +1819,6 @@ mod tests {
         // `tool_call_id` is required too: an ask without it cannot be routed.
         let no_id = r#"{
             "type": "ask",
-            "state": "pending",
             "questions": [{"id": "q1", "question": "proceed?"}],
             "created_at": "2026-01-01T00:00:00+00:00",
             "request_id": "req-ask"
@@ -1845,7 +1843,6 @@ mod tests {
         // options[{label, description}].
         let json = r#"{
             "type": "ask",
-            "state": "pending",
             "tool_call_id": "tc_ask",
             "questions": [
                 {

@@ -35,9 +35,8 @@ import pytest
 from wing_probe import Driver, Probe, ToolCall, Turn
 from wing_probe.watch import Event
 
-#: 「这是一条等作答的提问」——一次 ask 轮次落两条**不同类型**的记录（`ask` +
-#: `ask_settled`），只有 `ask` 那条可答。
-PENDING: dict = {}
+# 一次 ask 轮次落两条**不同类型**的记录（`ask` + `ask_settled`）：`expect("ask")`
+# 只取可答的那条，结算由另一支类型送（type 匹配是精确的）。
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 FIRST_CHUNK_MODEL = "probe/midjoin-first-chunk"
@@ -164,7 +163,7 @@ async def test_midjoin_pending_ask_reports_waiting(probe: Probe) -> None:
     session = await probe.session(model=ASK_MODEL)
 
     await session.send("pick something")
-    ask = await session.watch.expect("ask", where=PENDING, within=15)
+    ask = await session.watch.expect("ask", within=15)
 
     async with midjoin(probe, session.session_id) as sync:
         assert sync.data["status"] == "waiting", sync.data
@@ -180,7 +179,7 @@ async def test_midjoin_pending_ask_reports_waiting(probe: Probe) -> None:
         assert "state" not in replayed[0], replayed[0]
 
     await session.answer(ask, "flavor: vanilla")
-    next_ask = await session.watch.expect("ask", where=PENDING, within=15)
+    next_ask = await session.watch.expect("ask", within=15)
     assert next_ask.data["tool_call_id"] != ask.data["tool_call_id"]
     async with midjoin(probe, session.session_id) as sync:
         assert sync.data["status"] == "waiting", sync.data

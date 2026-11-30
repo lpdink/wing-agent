@@ -98,7 +98,7 @@ const FREE_FORM_HINT: &str = "Type your answer";
 ///   （`_current_tool_call_id.get() or uuid.uuid4().hex`，`agent/core.py`），
 ///   空 id 只可能来自异常来源——回不了 waiter，跳过而不是瞎答（已记日志）。
 pub fn classify(event: &WingEvent) -> Option<(&str, &[AskQuestion])> {
-    // `ask_settled` 是另一支变体，天然落不到这里：结算是历史记录，不是交互请求。
+    // `ask_settled` 是另一支变体，不落 这里；它是历史记录，不是交互请求。
     let WingEvent::Ask {
         tool_call_id,
         questions,

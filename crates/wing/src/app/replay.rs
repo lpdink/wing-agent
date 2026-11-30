@@ -14,18 +14,22 @@ use serde::Deserialize as _;
 
 use crate::protocol::SessionMessage;
 use crate::protocol::WingEvent;
-use crate::shared::constants::TOOL_ASK;
 use crate::shared::constants::TOOL_TODO;
 use crate::shared::panels::ask::AskPanel;
 use crate::ui::cells::diff_view::DiffView;
 use crate::ui::cells::thinking::ThinkingBlock;
 use crate::ui::cells::todo_msg::TodoMessage;
 use crate::ui::cells::tool_call::ToolCallBlock;
-use crate::ui::chat_view::AskSettlement;
 use crate::ui::chat_view::media;
 use crate::ui::chat_view::{ChatCell, ChatView};
 
 /// Where the ask cards of a replayed transcript belong.
+///
+/// **Invariant**: every insertion made during the event pass must report its
+/// index back here (`shift`). Two fallbacks deliberately do not: the unknown-diff
+/// and `uncommitted_tools` paths both `push` (append), which can only put a cell
+/// at or after every live anchor — an anchor recorded earlier in the same pass
+/// keeps pointing at the cell it meant.
 ///
 /// Live pushes an ask card the moment its event arrives, i.e. **mid-transcript**
 /// (right after the cells of the message that issued the `AskUserQuestion`
@@ -160,8 +164,17 @@ pub fn replay_events(
                 // through the very entry the live lane uses, so live and resume
                 // cannot disagree. It was never an answerable flow, so nothing is
                 // registered; the anchor keeps the card where live drew it.
+                if questions.is_empty() {
+                    // Live answered this one cancelled on the spot and left this
+                    // line; the record must leave the same one (nothing else can
+                    // render it — an empty card has no questions to draw).
+                    chat.push(ChatCell::WarningMessage(
+                        super::ASK_WITHOUT_QUESTIONS_WARNING.into(),
+                    ));
+                    continue;
+                }
                 let at = anchors.position(&tool_call_id);
-                if let AskSettlement::Drawn(index) =
+                if let Some(index) =
                     chat.settle_ask(&tool_call_id, &questions, state, answer.as_deref(), at)
                 {
                     anchors.shift(index);
@@ -256,7 +269,7 @@ pub fn replay_messages(
                 // Tool calls.
                 let mut call_ids: Vec<String> = Vec::new();
                 for tc in tool_calls.unwrap_or_default() {
-                    if tc.name == TOOL_ASK {
+                    if !super::draws_tool_card(&tc.name) {
                         // 一张 ask 只留一张卡：AskUserQuestion 的工具卡在两条路径
                         // 都不出现（它的卡来自 ask 事件）。
                         ask_calls.insert(tc.id.clone());

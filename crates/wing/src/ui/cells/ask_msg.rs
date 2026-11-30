@@ -151,23 +151,35 @@ fn settled_lines(
 
     let verdict = match panel.settled {
         Some(AskEndState::Answered) => None,
-        Some(AskEndState::Cancelled) => Some((
-            "✗ Cancelled — the agent was told you cancelled.",
-            palette.danger,
-        )),
-        Some(AskEndState::Expired) => Some(("⏱ No answer — the ask timed out.", palette.dim)),
-        Some(AskEndState::Interrupted) => Some(("✗ Interrupted before an answer.", palette.danger)),
+        Some(state) => Some((verdict_text(state), verdict_color(state, palette))),
         // Finished locally, its record has not landed yet: render the local end.
         None => match panel.finished {
             Some(PanelFinish::Cancelled) => Some((
-                "✗ Cancelled — the agent was told you cancelled.",
-                palette.danger,
+                verdict_text(AskEndState::Cancelled),
+                verdict_color(AskEndState::Cancelled, palette),
             )),
             _ => None,
         },
     };
     if let Some((text, color)) = verdict {
         lines.push(Line::from(Span::styled(text, Style::default().fg(color))));
+    }
+}
+
+/// The one-line verdict under a settled card (`answered` has none).
+fn verdict_text(state: AskEndState) -> &'static str {
+    match state {
+        AskEndState::Answered => "",
+        AskEndState::Cancelled => "✗ Cancelled — the agent was told you cancelled.",
+        AskEndState::Expired => "⏱ No answer — the ask timed out.",
+        AskEndState::Interrupted => "✗ Interrupted before an answer.",
+    }
+}
+
+fn verdict_color(state: AskEndState, palette: &ThemePalette) -> ratatui::style::Color {
+    match state {
+        AskEndState::Answered | AskEndState::Expired => palette.dim,
+        AskEndState::Cancelled | AskEndState::Interrupted => palette.danger,
     }
 }
 
@@ -184,31 +196,55 @@ fn settled_lines(
 /// one line per chosen label.
 fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
     let multi_select = |qi: usize| panel.questions[qi].multi_select;
-    if let Some(state) = panel.settled {
-        if state != AskEndState::Answered {
-            // Cancelled / expired / interrupted: the questions stay, no answers.
-            return vec![None; panel.questions.len()];
+    match panel.settled {
+        Some(AskEndState::Answered) => {
+            // `answered` always carries a reply; a null/empty one is "answered
+            // nothing" and falls through to the placeholder for every question.
+            let answer = panel.answer.as_deref().unwrap_or("").trim();
+            let lines = python_splitlines(answer);
+            let last = panel.questions.len().saturating_sub(1);
+            (0..panel.questions.len())
+                .map(|qi| {
+                    // Line *i* belongs to question `min(i, n-1)` — the backend's
+                    // `_answer_text` clamps the overflow into the **last** question
+                    // instead of dropping it, so a multi-line reply the model saw
+                    // in full must not lose its tail here.
+                    let own: &[&str] = if qi == last {
+                        lines.get(qi..).unwrap_or_default()
+                    } else {
+                        lines.get(qi..qi + 1).unwrap_or_default()
+                    };
+                    if own.is_empty() {
+                        // Fewer answer lines than questions (an empty reply
+                        // included): the rest went unanswered.
+                        return Some(vec![UNANSWERED_PLACEHOLDER.to_string()]);
+                    }
+                    Some(
+                        own.iter()
+                            .flat_map(|line| {
+                                split_answer(
+                                    strip_answer_prefix(line, &panel.questions[qi]),
+                                    multi_select(qi),
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .collect()
         }
-        // `answered` always carries a reply; a null/empty one is "answered
-        // nothing" and falls through to the placeholder for every question.
-        let answer = panel.answer.as_deref().unwrap_or("").trim();
-        return (0..panel.questions.len())
-            .map(|qi| {
-                let parts = match answer.lines().nth(qi) {
-                    Some(line) => split_answer(
-                        strip_answer_prefix(line, &panel.questions[qi]),
-                        multi_select(qi),
-                    ),
-                    // Fewer answer lines than questions (an empty reply included):
-                    // the rest went unanswered.
-                    None => vec![UNANSWERED_PLACEHOLDER.to_string()],
-                };
-                Some(parts)
-            })
-            .collect();
+        Some(AskEndState::Cancelled | AskEndState::Expired | AskEndState::Interrupted) => {
+            // The questions stay, the verdict line says how it ended.
+            vec![None; panel.questions.len()]
+        }
+        None => settled_answers_from_panel(panel),
     }
-    // Locally finished, record not yet in: the panel's own answers (same shape,
-    // same placeholder for the gaps).
+}
+
+/// The answers of a panel that finished locally (Submit / Cancel) and whose
+/// `ask_settled` record has not landed yet — same shape as the record's, so the
+/// card does not jump when the record arrives.
+fn settled_answers_from_panel(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
+    let multi_select = |qi: usize| panel.questions[qi].multi_select;
     let cancelled = panel.finished == Some(PanelFinish::Cancelled);
     (0..panel.questions.len())
         .map(|qi| {
@@ -221,6 +257,48 @@ fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
             })
         })
         .collect()
+}
+
+/// Split a reply exactly where Python's `str.splitlines()` does.
+///
+/// The backend pairs the reply with `feedback.strip().splitlines()`, whose break
+/// set is wider than Rust's `lines()` (`\r`, `\x0b`, `\x0c`, `\x1c`–`\x1e`,
+/// `\u{85}`, `\u{2028}`, `\u{2029}`; `\r\n` counts once). Implementing the same
+/// set keeps "line *i* ↔ question *i*" true for replies another client produced.
+fn python_splitlines(text: &str) -> Vec<&str> {
+    fn is_break(c: char) -> bool {
+        matches!(
+            c,
+            '\n' | '\r'
+                | '\u{0b}'
+                | '\u{0c}'
+                | '\u{1c}'
+                | '\u{1d}'
+                | '\u{1e}'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        if !is_break(c) {
+            continue;
+        }
+        out.push(&text[start..index]);
+        start = index + c.len_utf8();
+        if c == '\r' && matches!(chars.peek(), Some((_, '\n'))) {
+            let (index, c) = chars.next().expect("peeked");
+            start = index + c.len_utf8();
+        }
+    }
+    // Python emits no trailing element for a reply that ends on a break.
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
 }
 
 /// Strip one question's reply prefix (`<tab label>: `) from its answer line.
@@ -859,6 +937,60 @@ mod tests {
             !out.contains("theme?\n  → (user did not answer)"),
             "the blank line must not become question 0's answer: {out}"
         );
+    }
+
+    /// A reply with more lines than questions clamps into the **last** question
+    /// (the backend's `_answer_text`: line *i* → `questions[min(i, n-1)]`), so the
+    /// card renders every line the model actually saw — as multiple `→` lines.
+    #[test]
+    fn overflow_lines_join_the_last_question() {
+        // One question, two lines: `_answer_text` yields "line1\nline2".
+        let mut single = AskPanel::new(
+            "tc".into(),
+            vec![question("flavor", "Flavor", false, &["vanilla"])],
+        );
+        single.settle(AskEndState::Answered, Some("Flavor: line1\nline2".into()));
+        let out = text(&AskMessage::new(single).to_lines(&p(), 80));
+        assert!(out.contains("  → line1"), "{out}");
+        assert!(
+            out.contains("  → line2"),
+            "the tail must not be dropped: {out}"
+        );
+
+        // Two questions, three lines: the third belongs to question 2 as well —
+        // and it is prefix-stripped with **that** question's label, like the
+        // backend does.
+        let mut pair = AskPanel::new(
+            "tc".into(),
+            vec![
+                question("flavor", "Flavor", false, &["vanilla"]),
+                question("size", "Size", false, &["S"]),
+            ],
+        );
+        pair.settle(
+            AskEndState::Answered,
+            Some("Flavor: line1\nSize: line2\nSize: XL".into()),
+        );
+        let out = text(&AskMessage::new(pair).to_lines(&p(), 80));
+        assert_eq!(out.matches("  → line1").count(), 1, "{out}");
+        assert!(out.contains("  → line2"), "{out}");
+        assert!(out.contains("  → XL"), "extra line must survive: {out}");
+        assert!(!out.contains("→ Size:"), "prefix stripped per line: {out}");
+    }
+
+    /// The reply is split where Python's `splitlines()` splits, so a reply with
+    /// `\r` / `\u{2028}` breaks pairs the same on both sides.
+    #[test]
+    fn python_line_breaks_pair_like_the_backend() {
+        let mut panel = multi_panel();
+        panel.settle(
+            AskEndState::Answered,
+            Some("配色方案: 深色\r测试项: 多选, 预览".into()),
+        );
+        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+        assert!(out.contains("  → 深色"), "{out}");
+        assert!(out.contains("  → 多选"), "{out}");
+        assert!(out.contains("  → 预览"), "{out}");
     }
 
     /// `answered` with nothing in it is "answered nothing" — the tool reported the

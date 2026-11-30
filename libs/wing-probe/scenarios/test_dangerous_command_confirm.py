@@ -32,9 +32,8 @@ ASK_ANCHOR = "Dangerous command detected"
 REJECT_ANCHOR = "Command rejected by user."
 CHOICES = ["y", "n", "yolo"]
 
-#: 「这是一条等作答的提问」——一次 ask 轮次落两条**不同类型**的记录（`ask` +
-#: `ask_settled`），只有 `ask` 那条能被回答。
-PENDING: dict = {}
+# 一次 ask 轮次落两条**不同类型**的记录（`ask` + `ask_settled`）：`expect("ask")`
+# 只取可答的那条，结算由另一支类型送（type 匹配是精确的）。
 
 
 def _question(ask: Event) -> dict:
@@ -69,7 +68,7 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
 
     # ── 第一次：答 n ──
     await session.send("run the first dangerous command")
-    first_ask = await session.watch.expect("ask", where=PENDING, within=15)
+    first_ask = await session.watch.expect("ask", within=15)
     first_question = _question(first_ask)
     assert ASK_ANCHOR in first_question["question"], first_ask.data
     assert f"printf denied > {REJECTED_FILE}" in first_question["question"], (
@@ -91,7 +90,7 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
 
     # ── 第二次：答 y（同一会话，回答必须回到**这一次**的调用上） ──
     await session.send("run the second dangerous command")
-    second_ask = await session.watch.expect("ask", where=PENDING, within=15)
+    second_ask = await session.watch.expect("ask", within=15)
     second_question = _question(second_ask)
     assert [o["label"] for o in second_question["options"]] == CHOICES, second_ask.data
     assert second_ask.data["tool_call_id"] not in ("", first_call_id), second_ask.data

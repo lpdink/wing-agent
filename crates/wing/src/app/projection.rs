@@ -20,7 +20,6 @@ use crate::protocol::EventMeta;
 use crate::protocol::FEEDBACK_WAITER_INACTIVE;
 use crate::protocol::SessionSnapshot;
 use crate::protocol::WingEvent;
-use crate::shared::constants::TOOL_ASK;
 use crate::shared::constants::TOOL_TODO;
 use crate::shared::panels::ask::AskPanel;
 use crate::ui::cells::ask_msg::AskMessage;
@@ -321,10 +320,8 @@ impl App {
                 self.ctx.current_thinking = None;
                 self.ctx.current_assistant = None;
 
-                if tool_name == TOOL_ASK {
-                    // 一张 ask 只留一张卡（ask 事件自己的那张）：AskUserQuestion
-                    // 的工具卡在 live 与 replay 两条路径都不出现。思考收尾等副作用
-                    // 保留在上面（文本/思考确实已被工具调用打断）。
+                if !super::draws_tool_card(&tool_name) {
+                    // 没有工具卡的工具（AskUserQuestion）：思考收尾在上面已经做完。
                     return None;
                 }
 
@@ -359,8 +356,8 @@ impl App {
                 self.ctx.current_thinking = None;
                 self.ctx.current_assistant = None;
 
-                if tool_name == TOOL_ASK {
-                    // 同上：AskUserQuestion 没有工具卡（它的卡是 ask 事件）。
+                if !super::draws_tool_card(&tool_name) {
+                    // 同上：没有工具卡。
                     return None;
                 }
 
@@ -395,7 +392,7 @@ impl App {
                 // AskUserQuestion 的卡由 ask 事件负责（结算记录已经收口）：结果既不是
                 // 卡，也不该走"拿到结果就移除 ask 卡"——那会把刚渲染好的问答记录删掉。
                 // Bash 危险命令确认保持既有行为（它的确认卡是工具卡之外的临时卡）。
-                if tool_name != TOOL_ASK {
+                if super::draws_tool_card(&tool_name) {
                     self.dismiss_resolved_ask(&tool_call_id);
                 }
                 self.handle_tool_result(
@@ -481,7 +478,7 @@ impl App {
                         "ask event carries no questions; answering as cancelled"
                     );
                     self.chat.push(ChatCell::WarningMessage(
-                        "The agent sent an ask without questions; answered as cancelled".into(),
+                        super::ASK_WITHOUT_QUESTIONS_WARNING.into(),
                     ));
                     self.reply_to_ask(
                         crate::shared::panels::ask::ASK_CANCEL_CONTENT.to_string(),
@@ -995,7 +992,7 @@ impl App {
         // `AskUserQuestion` has no tool card (its card is the ask event's), so
         // its result must not resurrect one: the unified path below would
         // append an orphan cell. The ask event already settled the card.
-        if tool_name == TOOL_ASK {
+        if !super::draws_tool_card(&tool_name) {
             return;
         }
 

@@ -32,17 +32,6 @@ use super::PendingMessage;
 use super::Submission;
 use super::media;
 
-/// What [`ChatView::settle_ask`] did with a settlement record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AskSettlement {
-    /// An existing (still unsettled) card was settled in place.
-    Claimed,
-    /// The record drew its own card at this cell index.
-    Drawn(usize),
-    /// Nothing was rendered (the record carries no questions).
-    Skipped,
-}
-
 impl ChatView {
     /// The header lines as last set (tests read them back).
     #[cfg(test)]
@@ -308,6 +297,10 @@ impl ChatView {
     /// `at` is where that new card belongs: the replay passes the chain position
     /// recorded while the messages were replayed, the live lane passes `None`
     /// (the ask is happening now, so the tail *is* its position).
+    ///
+    /// Returns where a **new** card was inserted (`None` = an existing card was
+    /// settled in place, or nothing was drawn because the record carries no
+    /// questions). The replay needs the index to keep its anchors in step.
     pub fn settle_ask(
         &mut self,
         tool_call_id: &str,
@@ -315,7 +308,7 @@ impl ChatView {
         state: AskEndState,
         answer: Option<&str>,
         at: Option<usize>,
-    ) -> AskSettlement {
+    ) -> Option<usize> {
         let answer = answer.map(str::to_string);
         for cell in self.cells.iter_mut() {
             if let ChatCell::Ask(msg) = cell.cell()
@@ -328,7 +321,7 @@ impl ChatView {
                         msg.panel.settle(state, answer);
                     }
                 });
-                return AskSettlement::Claimed;
+                return None;
             }
         }
         if questions.is_empty() {
@@ -339,11 +332,11 @@ impl ChatView {
                 state = ?state,
                 "settled ask carries no questions; nothing to render"
             );
-            return AskSettlement::Skipped;
+            return None;
         }
         let mut panel = AskPanel::new(tool_call_id.to_string(), questions.to_vec());
         panel.settle(state, answer);
-        AskSettlement::Drawn(self.place_ask(panel, at))
+        Some(self.place_ask(panel, at))
     }
 
     /// Insert an ask card at `at` (a chain position) or append it at the tail.

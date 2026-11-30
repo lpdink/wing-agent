@@ -163,6 +163,7 @@ fn cell_kinds(app: &App) -> Vec<&'static str> {
             ChatCell::Ask(_) => "ask",
             ChatCell::Todo(_) => "todo",
             ChatCell::Separator => "separator",
+            ChatCell::WarningMessage(_) => "warning",
             _ => "other",
         })
         .collect()
@@ -2743,6 +2744,53 @@ fn a_settled_record_without_a_live_card_draws_its_own_card() {
         app.ask_panels.is_empty(),
         "a settled record is never answerable"
     );
+}
+
+#[test]
+fn an_ask_without_questions_reads_the_same_live_and_from_replay() {
+    // An empty `ask` is not answerable: live answers it cancelled on the spot and
+    // leaves one warning line. The record that follows carries no questions
+    // either, so a resume must leave that same line — otherwise the same session
+    // reads differently depending on how you got there.
+    let mut live = test_app();
+    live.handle_event(WingEvent::Ask {
+        tool_call_id: "call_ask".into(),
+        questions: Vec::new(),
+        meta: event_meta(),
+    });
+    live.handle_event(WingEvent::AskSettled {
+        tool_call_id: "call_ask".into(),
+        questions: Vec::new(),
+        state: AskEndState::Cancelled,
+        answer: None,
+        meta: event_meta(),
+    });
+
+    let settled = serde_json::json!({
+        "type": "ask_settled",
+        "state": "cancelled",
+        "tool_call_id": "call_ask",
+        "questions": [],
+        "created_at": "2026-01-01T00:00:00",
+        "request_id": "req-fixture",
+    });
+    let mut replayed = test_app();
+    replayed.handle_event(sync_event(
+        Vec::new(),
+        None,
+        Vec::new(),
+        vec![settled],
+        None,
+    ));
+
+    assert_eq!(cell_kinds(&live), vec!["warning"]);
+    assert_eq!(cell_kinds(&replayed), cell_kinds(&live));
+    assert_eq!(
+        transcript_lines(&mut replayed),
+        transcript_lines(&mut live),
+        "the empty-ask line is the same in both lanes"
+    );
+    assert!(replayed.ask_panels.is_empty());
 }
 
 #[test]

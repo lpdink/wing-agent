@@ -159,6 +159,11 @@ impl AskPanel {
         });
         self.settled = Some(state);
         self.answer = answer;
+        // The confirm page no longer exists as a tab on a settled card: park the
+        // cursor on the first question so a claimed (live) card and a drawn
+        // (resume) card render the same tab window.
+        self.current = 0;
+        self.confirm_cursor = 0;
     }
 
     /// Whether a settlement record has claimed this panel yet.

@@ -46,6 +46,25 @@ use ratatui::layout::Layout;
 use ratatui::layout::Rect;
 use ratatui::widgets::Widget as _;
 
+/// Whether a tool call of this name draws a tool card of its own.
+///
+/// `AskUserQuestion` does not: its card **is** the ask event's (`ask` for the
+/// live one, `ask_settled` for the record). The suppression has six sites — the
+/// live stream / call / result paths, `handle_tool_result`, and the replay's
+/// call loop + result lookup — so the rule lives here once: a seventh site that
+/// forgets it would be invisible (this path already lost a site to exactly that).
+pub(crate) fn draws_tool_card(tool_name: &str) -> bool {
+    tool_name != crate::shared::constants::TOOL_ASK
+}
+
+/// The transcript line an ask without questions leaves behind.
+///
+/// Both lanes render it: live when the empty `ask` arrives (it answers cancelled
+/// on the spot), and the replay when the empty `ask_settled` record is drawn —
+/// otherwise the same session would read differently live and after a resume.
+pub(crate) const ASK_WITHOUT_QUESTIONS_WARNING: &str =
+    "The agent sent an ask without questions; answered as cancelled";
+
 use self::images::Images;
 use self::transport::GatewayEndpoint;
 use self::transport::Transport;

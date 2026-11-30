@@ -5,7 +5,8 @@
 过滤、前端怎么渲染。**前端只从事件渲染，不得拿 ask 去关联 tool_calls / 工具结果**：那是
 跨源耦合，且 Bash 确认 / cancel / 超时这三种收场反推不出来。
 
-本文是给所有前端（TUI / web（wing-app）/ ACP / 编排脚本）照抄的契约，可独立阅读。
+本文是**有转录面的前端**（TUI / web（wing-app））照抄的契约，可独立阅读；ACP 与编排
+脚本只需 §1–§4.4 里「只有 `ask` 可答」这一条。
 
 ## 1. 事件形状（唯一权威）
 
@@ -100,23 +101,36 @@ class AskSettledEvent(WingEvent):       # 结算：这一轮怎么收场的
 连"agent 曾在这里问过一个问题"的痕迹都没有（改动前至少还剩一张 `⦁ AskUserQuestion`
 卡片）。同一条不可见同样出现在结算落盘降级时（磁盘故障 → 链上只有 `ask`）。
 
+**升级说明**：改动前写下的历史里的 `ask` 记录与"崩溃残留"形状完全相同（有 `ask`、无
+结算记录、不在 waiter 集合里），所以升级后那些会话原有的 ask 卡**也不再显示**。这是本
+设计的代价，不是 bug（0.x 不提供兼容）；按项目版本原则三端同步升级即可。
+
 ## 4. 前端渲染契约
 
 ### 4.1 一张 ask 只留一张卡
 
-`AskUserQuestion` 的**工具卡不渲染**，它的卡就是 ask 事件的那张。抑制面覆盖五个落点：
+`AskUserQuestion` 的**工具卡不渲染**，它的卡就是 ask 事件的那张。抑制面覆盖六个落点：
 live 的 `tool_call_stream` / `tool_call` / `tool_call_result`（结果不得凭空补一张孤儿卡 /
-不得触发"拿到结果就移除 ask 卡"），resume 的 `replay_messages` 的 `tool_calls` 循环与
-它对应的工具结果。Bash 危险命令确认仍保留 Bash 工具卡（确认卡是它之外的临时卡）。
+不得触发"拿到结果就移除 ask 卡"）+ `handle_tool_result` 早退，resume 的
+`replay_messages` 的 `tool_calls` 循环与它对应的工具结果；六处共用**同一个判据**
+（`app::draws_tool_card`），漏一个落点不会被编译器发现，所以规则只有一处。Bash 危险
+命令确认仍保留 Bash 工具卡（确认卡是它之外的临时卡）。
 
 按这张卡的 `tool_call_index` 寻址的一切（工具耗时、diff 锚定、工具结果回填）必须对
 「卡不存在」安全（no-op），**不得凭空补一张**。
 
 ### 4.2 `ask`：可交互卡
 
-建 `AskPanel`（tab 栏 + 当前页 + footer 键位提示），注册进待答队列（抢占键盘 / 状态为
-`blocked` / 未聚焦时桌面通知 / 滚到底）。答复经 `POST /api/session/send` + `tool_call_id`
-定向解析 waiter。
+建 `AskPanel`（tab 栏 + 当前页 + footer 键位提示），注册进待答队列。**注意力是强制的**
+（TUI 的取值：抢占键盘 / 状态为 `blocked` / 未聚焦时桌面通知 / 滚到底；其它前端给等价物）。
+
+答复经 `POST /api/session/send` + `tool_call_id` 定向解析 waiter。
+
+**`questions` 为空的 `ask` 必须立刻回 cancelled**（`ASK_CANCEL_CONTENT`），并留一行提示，
+**不要**渲染空表单：空表单会抢键盘、回一个空串（非法选项，后端会重问），而什么都不做会让
+这一轮一直挂到 `FEEDBACK_TIMEOUT`（6000 秒）。生产者目前不会发空 ask（`AskUserQuestion`
+校验 ≥1 问、Bash 恒 1 问），但 `ctx.ask_feedback` 是工具上下文的一部分——远程工具能发。
+同一个输入在 live 与 resume 两边留下**同一行**提示（重放时由那条 `ask_settled` 负责）。
 
 ### 4.3 `ask_settled`：只读的问答记录
 
@@ -125,9 +139,11 @@ live 的 `tool_call_stream` / `tool_call` / `tool_call_result`（结果不得凭
 
 1. 按**链序**找到**最老的一张未结算**同 id 的卡，把它改成结算态（不注册进待答队列、
    不抢键盘、不通知）；
-2. 找不到未结算卡时，用该事件自带的 `questions` **补一张已结算卡**，放在**这条 ask 在
-   链上的位置**（`AskUserQuestion` 那次工具调用的位置，也就是 live 里卡片出现的地方），
-   **不是**追加到转录末尾——否则 resume 的会话读起来会把问答记录排到回答它的那段文字之后。
+2. 找不到未结算卡时，用该事件自带的 `questions` **补一张已结算卡**，放在**这条 ask 所在
+   那次工具调用的位置**——即 `tool_call_id` 指向的那次调用（`AskUserQuestion`，或 Bash
+   危险命令确认的那次 **Bash** 调用）所在消息的全部 cell 之后，也就是 live 里卡片出现的
+   地方；**不是**追加到转录末尾，否则 resume 的会话读起来会把问答记录排到回答它的那段
+   文字之后。
 
 **结算记录到达时必须收回已经打开的可交互面**：如果这条 ask 的面板还在待答队列里（用户
 没答就超时 / 被打断，或用另一个客户端答完了），必须同时把它摘出队列、关闭模态、复位
@@ -138,7 +154,7 @@ live 的 `tool_call_stream` / `tool_call` / `tool_call_result`（结果不得凭
 的瞬间面板就变终态了，但它的 `ask_settled` 随后才到，此时它仍必须能被认领。
 
 **Bash 重问的成对序列**：Bash 危险命令确认的重问复用同一个 `tool_call_id`，链上是
-`pending → answered → pending → answered`。所以必须按下标/链序配对（结算最老的一张未
+`ask → ask_settled → ask → ask_settled`。所以必须按下标/链序配对（结算最老的一张未
 结算卡），不能按「最新同名」。
 
 **已结算卡的布局**（用户拍板）：
@@ -155,7 +171,7 @@ live 的 `tool_call_stream` / `tool_call` / `tool_call_result`（结果不得凭
 多选交互要不要？
   → (user did not answer)               ← 占位（dim）
                                         
-✓ / ✗ / ⏱ 状态行（仅非 answered 时）      ← 见下
+✗ / ⏱ 状态行（仅非 answered 时；answered 没有这一行）  ← 见下
 ```
 
 - 答案配对（**权威实现在后端 `ask_user._answer_text`，前端必须逐字对齐**）：先把整段
@@ -172,6 +188,14 @@ live 的 `tool_call_stream` / `tool_call` / `tool_call_result`（结果不得凭
 | `\n配色方案: 深色` | 前导空行被 trim 掉：问0=`深色` |
 | `""` / `"   "` | 每题都是 `(user did not answer)` |
 | `裸答案` | 问0=`裸答案`（无前缀，原样）；其余未答 |
+| `配色方案: 深色\nline2`（1 问） | 问0 两行：`深色` / `line2` |
+| `配色方案: 深色\nline2\nline3`（2 问） | 问0=`深色`；问1 两行：`line2` / `line3` |
+
+**行数多于问题数**时，多余的行**夹逼进最后一问**（后端 `_answer_text` 用
+`questions[min(i, n-1)]` 取前缀，逐行输出；前端把它渲染成该问的多行 `→`）——不是丢弃。
+行边界与 Python 的 `str.splitlines()` 一致（`\r` / `\x0b` / `\x0c` / `\x1c`–`\x1e` /
+`\u0085` / `\u2028` / `\u2029` 都算换行，`\r\n` 只算一次）——外部客户端（ACP 自由文本、
+`wing run -p "多行答复"`）能送来这种形状。
 
 - 结算记录的 `state` 决定结尾一行：`answered` → 没有；`cancelled` →
   `✗ Cancelled — the agent was told you cancelled.`；`expired` →
