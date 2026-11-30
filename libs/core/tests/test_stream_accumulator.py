@@ -757,6 +757,8 @@ class TestInterruptCommitEndToEnd:
             assert assistant.tool_calls[0].arguments == {"cmd": "ls"}
             assert chain[2].tool_call_id == "t1"
             assert chain[2].content == INTERRUPTED_RESULT
+            # 合成结果 = 未执行：成功位落链为 False（不是 None）——审计可区分
+            assert chain[2].tool_success is False
 
             # ── 事件：合成的关卡片事件（前端冻结流式工具卡）──
             result_events = [e for e in events if isinstance(e, ToolCallResultEvent)]
@@ -839,6 +841,7 @@ class TestInterruptCommitEndToEnd:
             assert [tc.id for tc in assistant.tool_calls or []] == ["c1"]
             assert chain[2].tool_call_id == "c1"
             assert chain[2].content == INTERRUPTED_RESULT
+            assert chain[2].tool_success is False
 
             await agent.post("continue")
             await wait_until_async(lambda: len(client.bodies) >= 2)

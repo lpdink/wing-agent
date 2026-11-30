@@ -123,6 +123,13 @@ class Message(ChainNode):
     （见 :mod:`wing.attribution`）。None = 来源未知（用户自己的 shell、旧记录、或
     多条不同来源的输入被合并成一条）。"""
     tool_call_id: str | None = None
+    tool_success: bool | None = None
+    """tool 消息的成功位：``True`` 正常返回；``False`` 失败或未执行（工具抛错 /
+    参数非法 / 未知工具 / 中断合成结果，以及执行器把结果落盘之前发生的任何故障）；
+    ``None`` 未知（该键缺席的旧记录）。
+
+    审计元数据——不进入 LLM 请求体（to_openai 不导出，两条协议的序列化逐字段
+    读取）。落盘时不写 null：旧记录因此自然读回 ``None``，不做迁移。"""
     usage: "LLMUsage | None" = (
         None  # assistant 消息的 token 审计信息，持久化后重放可恢复
     )
@@ -183,6 +190,7 @@ class Message(ChainNode):
         origin_session_id: str | None = None,
         tool_calls: list[ToolCall] | None = None,
         tool_call_id: str | None = None,
+        tool_success: bool | None = None,
         usage: LLMUsage | None = None,
         stop_reason: str | None = None,
         uuid: str | None = None,
@@ -209,6 +217,7 @@ class Message(ChainNode):
                 ("origin_session_id", origin_session_id),
                 ("tool_calls", tool_calls),
                 ("tool_call_id", tool_call_id),
+                ("tool_success", tool_success),
                 ("usage", usage),
                 ("stop_reason", stop_reason),
                 ("uuid", uuid),
