@@ -1048,12 +1048,16 @@ class ContextManager:
         return draft
 
     def get_branch_targets(self) -> list[dict]:
-        """返回完整链上的 user 消息 + 压缩节点标记 + (current)。
+        """返回完整链上的 user 消息 + 旧形态压缩节点标记 + (current)。
 
         遍历完整链（walk_full_chain，包含压缩节点与事件节点——事件节点
-        无 user role、无 unzip 标记，天然被过滤），取出 user 消息和压缩
-        节点（unzip_last_uuid 不为空）。末尾追加 (current) 选项，代表当前
-        最新状态。每项格式：{"uuid": str, "content": str}
+        无 user role、无 unzip 标记，天然被过滤），取出：
+
+        - user 消息（压缩节点本身也是 user 消息，走这一支，正文即摘要）；
+        - 非 user 节点上的 ``unzip_last_uuid``（旧记录里的压缩节点及其回退行
+          —— 记录不迁移，展示为 ``[Compact] <正文>``）。
+
+        末尾追加 (current) 选项，代表当前最新状态。每项格式：{"uuid": str, "content": str}
         """
         result = []
         for node in self._messages.walk_full_chain():

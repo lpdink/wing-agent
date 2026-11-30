@@ -68,6 +68,17 @@
 的违约形状。链拓扑编码不变：根节点 `parent_uuid=None`、区间末消息记在 `unzip_last_uuid`、
 窗口边界记在 `usage_boundary_uuid`。
 
+这个形状有两个**按 role 取数**的消费面跟着变（两者目前都没有"跳过压缩节点"的判据）：
+
+- `wing tail` / `wing head` 的 `--filter` / `-t` 元素按 role 选行：压缩节点算一条
+  **user 文本**（`-t user` 会输出整段摘要；`-t assistant` 不再包含它）；
+- 会话列表的标题回退（`first_user_title`，仅当 `metadata.session_name` 为空）取**文件里
+  第一条非空文本 user 记录**：压缩节点排在原首条用户消息之后，正常会话的标题不受影响；
+  只有"窗口里没有任何用户消息就被压缩"的会话会把摘要当标题（此前它无名、会被列表隐藏）。
+
+旧记录的展示形态不迁移：历史记录里的压缩节点是 `assistant` + `content_blocks`，读侧照旧
+可用（`get_branch_targets` 用 `unzip_last_uuid` 那一支列出它），下一次压缩产出新形态。
+
 **换入**（`_apply_pending_compact`）：摘要节点取代 `msgs[:end_idx+1]`，`unzip_last_uuid`
 编码被压缩区间；保留区（tail）**整条复制**、只换链坐标（`uuid` / `parent_uuid`）——上下文
 事实与 provider 审计字段（`usage` / `stop_reason`）、媒体引用都随行。摘要和保留区由

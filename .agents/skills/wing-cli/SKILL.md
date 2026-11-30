@@ -163,7 +163,7 @@ crew 被折起时行尾会多一行 `N tasks · M crew folded`（M 同样含不�
 | `wing tail <sid> [-n N] [-t FILTER] [--json]` | 最后 N 条消息（默认 10） |
 | `wing head <sid> [-n N] [-t FILTER] [--json]` | 最前 N 条消息 |
 
-`-t/--filter` 取值：`all`（默认）/ `user` / `assistant` / `tool_call` / `tool_result` / `reasoning` / `content`，可重复 / 逗号分隔（并集）。
+`-t/--filter` 取值：`all`（默认）/ `user` / `assistant` / `tool_call` / `tool_result` / `reasoning` / `content`，可重复 / 逗号分隔（并集）。注意 `-t user` 会带上**压缩节点**（链根那条 `[Compact] …` 摘要，它本身就是一条 user 消息）——压缩过的会话先用 `-t content` 或先看 `wing ps` 更稳。
 
 ### 3.5 会话控制
 

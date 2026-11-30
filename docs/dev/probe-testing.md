@@ -318,7 +318,7 @@ FAST_EVICTION = {"eviction": {"idle_ttl_seconds": 1.0, "sweep_interval_seconds":
 1. `chain_topology`（`assert_chain_invariants`）：链拓扑自洽——uuid 存在且唯一、记录种类可识别（Message 或 `role="event"` + 非空 `type`）、每条 `parent_uuid` 都在记录集中、活跃链自 tip 回溯可达根且逐节点衔接（无环）、活跃链末端 == tip == 末条记录；
 2. `tool_pairing`（`assert_tool_pairing`）：每个带 `tool_calls` 的 assistant 消息，其每个 `call_id` 都有配对 tool 消息（未终结的半截参数块一律剔除）；
 3. `no_transient_records`（`assert_no_transient_records`）：流式 delta / 瞬态事件不得出现在 `history.jsonl`；
-4. `record_shape`（`assert_record_shape`）：assistant 记录只存 `content_blocks` 和链上事实，禁止派生扁平字段及顶层 null。
+4. `record_shape`（`assert_record_shape`）：assistant 记录只存 `content_blocks` 和链上事实，禁止派生扁平字段及顶层 null；非 assistant 记录则禁止携带 `content_blocks`（正文是扁平 `content`）。
 
 既有场景的断言守护产品契约。变更期望值须先获明确授权，并只覆盖产品行为中刻意变更的部分。以下场景曾随产品契约更新：
 

@@ -31,9 +31,9 @@ def _fork_slice(
     - 其他 → 目标记录**之前**的全部记录（目标自身不进拷贝：它由响应里的
       draft 重新发送），draft = 目标记录的 content。
 
-    draft 走 ``Message`` 的访问器（assistant 的 content 由 ``content_blocks``
-    派生——记录里**不存**副本），因此与"用户看到的那条消息"同源：目标可以是
-    压缩节点（``[Compact] …``）或任何带文本的 assistant 记录。
+    draft 走 ``Message`` 的访问器，因此与"用户看到的那条消息"同源：目标可以是
+    任何带文本的记录——assistant 的 ``content`` 由 ``content_blocks`` 派生（记录里
+    **不存**副本），压缩节点是 user 记录、正文就是落盘的 ``content``。
 
     用记录口径（而不是链遍历）是刻意的：被压缩区间的记录原样保留在子会话里
     （用户仍可回退 / 分叉到压缩前的 User Message），而"活跃链从哪里开始"由
