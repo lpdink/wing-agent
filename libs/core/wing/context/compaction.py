@@ -145,17 +145,20 @@ def is_compact_node(message: Message) -> bool:
 def parse_last_user_slot(content: str) -> str | None:
     """解析压缩节点正文的 ``<last-user-message>`` 块（继承的唯一来源）。
 
+    定界符包含模板自己补的那对换行（见 `_compact_block`），块内字节**原样**返回——首尾空白
+    与缩进都是原话的一部分，跨轮继承因此与首次写入逐字节一致。
+
     其余块一律不解析：文件清单随本轮区间替换、不继承（见 docs/dev/compaction.md）。
     块缺失 / 内容为空 → ``None``（老节点因此自然退化）。
     """
     match = re.search(
-        rf"<{_COMPACT_LAST_USER_TAG}>(.*?)</{_COMPACT_LAST_USER_TAG}>",
+        rf"<{_COMPACT_LAST_USER_TAG}>\n(.*?)\n</{_COMPACT_LAST_USER_TAG}>",
         content,
         re.DOTALL,
     )
     if match is None:
         return None
-    return match.group(1).strip() or None
+    return match.group(1) or None
 
 
 def strip_compact_tags(text: str) -> str:

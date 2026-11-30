@@ -16,8 +16,14 @@ from typing import Any, AsyncIterator
 import pytest
 
 from _support import default_compactor, make_cm
-from wing.context import Compactor, ContextManager, PendingCompact
+from wing.context import (
+    Compactor,
+    ContextManager,
+    PendingCompact,
+    resolve_context_tokens,
+)
 from wing.context.compaction import (
+    COMPACT_IMAGE_MARKER,
     build_compact_node,
     FileOps,
     collect_file_ops,
@@ -29,6 +35,7 @@ from wing.context.compaction import (
 from wing.schema import (
     LLMResponse,
     LLMUsage,
+    MediaRef,
     Message,
     TextBlock,
     ToolUseBlock,
@@ -91,6 +98,12 @@ def _result(call_id: str, success: bool | None = True) -> Message:
     return Message(
         role="tool", content="ok", tool_call_id=call_id, tool_success=success
     )
+
+
+def _last_user_block(content: str) -> str:
+    """节点正文里 last-user 块的**原字节**（独立提取：取最后一处闭合标签）。"""
+    start = content.index("<last-user-message>\n") + len("<last-user-message>\n")
+    return content[start : content.rindex("\n</last-user-message>")]
 
 
 def _make_cm(tmp_dir: Path) -> ContextManager:
@@ -237,6 +250,19 @@ class TestParseLastUserSlot:
     def test_legacy_content(self):
         """老节点正文（单段摘要）解析不出槽位。"""
         assert parse_last_user_slot("[Compact] old summary text") is None
+
+    def test_leading_and_trailing_whitespace_is_kept(self):
+        """剥掉的只能是模板补的那对换行：原话的首尾空白逐字节保留。"""
+        text = "\n\n   indented block\n  trailing  \n\n"
+        rendered = render_compact_node("s", text, FileOps())
+        assert parse_last_user_slot(rendered) == text
+
+    def test_round_trip_is_stable_across_renders(self):
+        """渲染 → 解析 → 再渲染：块内字节一轮之后仍然完全相同（不再丢空白）。"""
+        text = "\n\n   indented block\n  trailing  \n\n"
+        first = render_compact_node("s", text, FileOps())
+        second = render_compact_node("s2", parse_last_user_slot(first), FileOps())
+        assert _last_user_block(second) == _last_user_block(first) == text
 
 
 # ══════════════════════════════════════════════════════════════
@@ -482,6 +508,81 @@ class TestDoCompactSlots:
         assert parse_last_user_slot(third) == "the original ask"
 
     @pytest.mark.asyncio
+    async def test_node_growth_tracks_only_the_summary(self, tmp_dir):
+        """**变长**摘要：节点长度的增量只等于摘要的增量（槽位零累积）。
+
+        定长摘要的用例只能证明"同摘要不改形状"；这里让摘要每轮变长，节点多出来的字节
+        必须恰好是摘要多出来的那些——last-user / 文件槽一个字节都没攒。
+        """
+        cm = _make_cm(tmp_dir)
+        cm.add_message(_user("the same ask"))
+        cm.add_message(_reply("first reply"))
+
+        summaries = ["a" * 10, "b" * 60, "c" * 140]
+        nodes: list[str] = []
+        for summary in summaries:
+            nodes.append(await _compact(cm, summary))
+            cm.add_message(_reply("more work"))
+
+        assert [len(node) for node in nodes] == [
+            len(nodes[0]) + len(summary) - len(summaries[0]) for summary in summaries
+        ]
+        # 槽位部分是同一个字节串（不随摘要增长）。
+        assert [_last_user_block(node) for node in nodes] == ["the same ask"] * 3
+        assert [
+            node.startswith(f"[Compact] {summary}")
+            for node, summary in zip(nodes, summaries)
+        ] == [True] * 3
+
+    @pytest.mark.asyncio
+    async def test_indented_multiline_last_user_survives_two_compactions(self, tmp_dir):
+        """原话的首尾空白与缩进跨两轮压缩逐字节不变（继承不是重新排版）。"""
+        text = "\n\n   indented block\n  trailing  \n\n"
+        cm = _make_cm(tmp_dir)
+        cm.add_message(_user(text))
+        cm.add_message(_reply("first reply"))
+
+        first = await _compact(cm, "summary")
+        assert _last_user_block(first) == text
+
+        cm.add_message(_reply("more work"))
+        second = await _compact(cm, "second summary")
+        assert _last_user_block(second) == _last_user_block(first) == text
+        assert parse_last_user_slot(second) == text
+        assert "indented block" in second and "trailing  " in second
+
+    @pytest.mark.asyncio
+    async def test_huge_last_user_is_inherited_without_bound(self, tmp_dir):
+        """已知边界：last-user 没有长度上界——原话够大时压缩不再释放空间。
+
+        节点正文（含那份原话）自己就跨过 early 阈值；但切点只能落在**非首条**的
+        user / assistant 上（`select_cut` 不把下标 0 当候选），所以只剩节点一条消息时
+        `pick_cut` 返回 0——这一轮压缩掉 0 条消息，节点长度只增不减。这是"不限制槽位
+        长度"的代价，不是崩溃；边界登记在 docs/dev/compaction.md。
+        """
+        huge = "x" * 40_000
+        cm = make_cm(
+            tmp_dir,
+            session_id=SESSION_ID,
+            compactor=Compactor(context_window_tokens=1000, keep_recent_tokens=400),
+        )
+        cm.add_message(_user(huge))
+        cm.add_message(_reply("ok"))
+
+        content = await _compact(cm, "summary")
+        assert parse_last_user_slot(content) == huge
+
+        compactor: Compactor = cm.compactor
+        window = cm.get_context_window()
+        assert len(window) == 1
+        assert resolve_context_tokens(window) >= compactor.compact_window_tokens
+        # 两条切点路径都压不掉任何东西（0 = 本轮无进展）：
+        # - 有服务端 usage：`select_cut` 从不把下标 0 当候选（切点必须落在非首条）；
+        # - 估算兜底：节点本身是一条 user 消息，被"末尾那条还没被回答的提问"剔掉后为空。
+        assert compactor.pick_cut(window, trust_start=0, server_tokens=40_000) == 0
+        assert compactor.pick_cut(window, trust_start=0, server_tokens=None) == 0
+
+    @pytest.mark.asyncio
     async def test_file_slots_from_this_round_only(self, tmp_dir):
         """文件清单只取本轮区间（不继承上一节点的清单）。"""
         cm = _make_cm(tmp_dir)
@@ -523,7 +624,11 @@ class TestDoCompactSlots:
 
     @pytest.mark.asyncio
     async def test_request_is_the_interval_plus_prompt(self, tmp_dir):
-        """压缩请求 = ``[system] + 区间`` 逐字节原样 + 末尾一条 prompt（缓存红线）。"""
+        """压缩请求 = ``[system] + 区间`` **原对象** + 末尾一条 prompt（缓存红线）。
+
+        纯文本区间上 ``_for_summary`` 原样返回同一个对象，因此断言同一性而不只是相等：
+        "前缀被重建但内容相同"这种改法对 `==` 免疫，却会在协议层丢掉缓存亲和的前提。
+        """
         cm = _make_cm(tmp_dir)
         interval = [_user("alpha"), _reply("reply one"), _user("beta")]
         cm.add_messages(interval)
@@ -533,8 +638,40 @@ class TestDoCompactSlots:
 
         request = captured[0]
         assert request[:-1] == [cm.system_prompt, *interval]
+        # 区间里的消息是**同一批对象**（不是重建的副本）；system 每次请求现构，只比内容。
+        assert all(sent is original for sent, original in zip(request[1:-1], interval))
+        assert request[0].content == cm.system_prompt.content
         assert request[-1].role == "user"
         assert "Write a continuation summary" in (request[-1].content or "")
+
+    @pytest.mark.asyncio
+    async def test_media_in_the_interval_breaks_the_byte_identical_prefix(
+        self, tmp_dir
+    ):
+        """已知边界：区间里带媒体时，压缩请求不再逐字节等于 ``[system] + 区间``。
+
+        ``_for_summary`` 剥掉媒体引用（摘要目标是文本），纯图消息换成短标记——协议层
+        因此与主请求不同。原链消息零改动；这是**既有**行为，红线只对纯文本区间成立
+        （见 docs/dev/compaction.md 的已知边界）。这条用例钉住现状，防止它被顺手改成
+        另一副样子而无人察觉。
+        """
+        media = MediaRef(id="a" * 64, mime="image/png", bytes=3, width=1, height=1)
+        text_with_image = Message(role="user", content="look", media=[media])
+        image_only = Message(role="user", content="", media=[media])
+        cm = _make_cm(tmp_dir)
+        cm.add_messages([text_with_image, image_only])
+        provider, captured = _provider()
+
+        await _run_compact(cm, provider)
+
+        request = captured[0]
+        assert request[:-1] != [cm.system_prompt, text_with_image, image_only]
+        assert [message.media for message in request[:-1]] == [None, None, None]
+        assert request[2].content == COMPACT_IMAGE_MARKER
+        # 投影只发生在请求副本上：原链消息（含媒体引用）零改动。
+        assert text_with_image.media == [media]
+        assert image_only.media == [media]
+        assert image_only.content == ""
 
     @pytest.mark.asyncio
     async def test_prompt_puts_the_tool_ban_first(self, tmp_dir):

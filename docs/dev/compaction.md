@@ -96,7 +96,8 @@
   `[System Reminder]`（工具热切换注入的工具 schema）。正文无文本（纯图 / 纯空白）的也跳过。
   区间里没有原话（典型的单轮长任务第二次压缩）→ 沿用上一节点解析出来的同名块
   （`parse_last_user_slot` 只解析这一个块：文件清单不继承）；上一节点也没有 → 整块消失。
-  继承来的值会剥掉首尾空白。
+  继承与原样写入**逐字节一致**：定界符包含模板自己补的那对换行，块内内容一个字都不动
+  （缩进、首尾空白都保留），所以第二轮起节点不会"重新排版"原话。
 - **文件清单**：只认区间内 `role="tool"` 且 `tool_success is True` 的消息，按 `tool_call_id`
   回查 assistant 的 `tool_calls` 取工具名与 `arguments["path"]`。只收 `Read` / `Write` /
   `Edit`（`ReadImage` / `Glob` / `Grep` / `Bash` 不算——它们不表示"动过这个文件"）。
@@ -115,6 +116,21 @@
   区间不含 system）。
 - **两个保留字**：正文以 `[Compact]` / `[System Reminder]` 开头的 user 消息不会进 last-user 槽；
   用户原话里出现 `</last-user-message>` 时，下一轮的继承在那一处截断（原话逐字嵌入，不转义）。
+
+**已知边界**（都不改行为，但排错时要能对上号）：
+
+- **带媒体的区间不满足缓存前缀红线**：压缩请求为摘要而生，`_for_summary` 会剥掉媒体引用、
+  把纯图消息换成 `[image message]` 短标记（空 content 会被部分兼容网关直接 400）。因此
+  **只要压缩区间里有一条带媒体的消息**，压缩请求的消息序列就不再逐字节等于
+  `[system] + msgs[:cut]`：从第一条带媒体消息起与主请求不同，带图会话的压缩请求可能整条不
+  命中缓存（纯文本区间满足红线）。这是与模板无关的既有行为——图片字节对摘要无用、不剥只会
+  让请求体更大——保留现状，由 `test_compact_node_template.py` 的媒体用例钉住。
+- **`last-user` 没有长度上界**：原话是逐字保留的，所以它有多大，节点正文就有多大。极端情况下
+  最后一条原话本身 ≥ `context_window_tokens − keep_recent_tokens`：压缩产出的节点自己就跨过
+  early 阈值，而切点只能落在**非首条**消息上（`select_cut` 不把下标 0 当候选、估算兜底还会
+  剔掉末尾那条未答复的 user 消息），`pick_cut` 于是返回 0 —— 这一轮压掉 0 条消息，**压缩不再
+  释放空间**。这是"不限制槽位长度"的代价（`test_huge_last_user_is_inherited_without_bound`
+  钉住 `pick_cut == 0` 这个事实），不是崩溃；真遇到时只能手工 `rewind` / 开新会话。
 
 这个形状有三处**按 role 挑选文本**的消费面跟着变（它们目前都没有"跳过压缩节点"的判据；
 前端渲染另说——TUI / ACP 的历史回放会把它画成 user 气泡）：
@@ -235,8 +251,9 @@
   请求首条对话消息是 user；块数组守卫与它在加载侧的后果在 `test_message_single_storage.py` /
   `test_tracked_list.py`）、
   `test_compact_node_template.py`（模板 / 槽位：渲染与解析、节点判据、文件清单口径、
-  `last-user` 三态与继承、连续压缩不增长、摘要标签剥离、手动与自动换入同形状、压缩请求仍是
-  `[system] + 区间` + prompt）、`test_gateway_http.py`（409 的路由映射）。
+  `last-user` 三态与继承（含首尾空白跨轮逐字节）、变长摘要下节点只按摘要增量增长、摘要标签
+  剥离、手动与自动换入同形状、压缩请求仍是 `[system] + 区间` + prompt（同一批对象）与带媒体
+  区间的既有例外、超大原话下 `pick_cut == 0`）、`test_gateway_http.py`（409 的路由映射）。
 - probe（整机红线，`libs/wing-probe/scenarios/`）：`test_auto_compact.py`（early → pending →
   apply、跨进程重启、口径不回落）、`test_compact.py`（手动压缩的链形状、指令渲染、失败零
   变更、**忙碌 409**、**手动丢弃 pending**、**压缩期间投递的消息排在压缩之后**、**interrupt
