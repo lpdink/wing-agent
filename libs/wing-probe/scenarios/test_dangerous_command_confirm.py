@@ -32,9 +32,9 @@ ASK_ANCHOR = "Dangerous command detected"
 REJECT_ANCHOR = "Command rejected by user."
 CHOICES = ["y", "n", "yolo"]
 
-#: 「这是一条等作答的提问」——ask 事件现在是**成对**的（pending + 结算），只有
-#: `state == "pending"` 的那条能被回答。
-PENDING = {"state": "pending"}
+#: 「这是一条等作答的提问」——一次 ask 轮次落两条**不同类型**的记录（`ask` +
+#: `ask_settled`），只有 `ask` 那条能被回答。
+PENDING: dict = {}
 
 
 def _question(ask: Event) -> dict:
@@ -109,31 +109,35 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
     probe.files.assert_content(APPROVED_FILE, equals="approved")
 
     # ── 归属与落盘：两条 ask 各归各的调用，链上配对完整 ──
-    # 每条 ask 轮次落**两条**记录：pending（提问）+ 结算（answered，带答复原文）。
-    # 结算复用同一个 tool_call_id（Bash 确认的重问也是），所以这里按链序成对核对。
-    asks = session.watch.events(type="ask")
-    assert [(event.data["tool_call_id"], event.data["state"]) for event in asks] == [
-        (first_call_id, "pending"),
+    # 每条 ask 轮次落**两条不同类型**的记录：`ask`（提问）+ `ask_settled`
+    # （answered，带答复原文）。结算复用同一个 tool_call_id（Bash 确认的重问也是），
+    # 所以这里按链序成对核对。
+    live_asks = session.watch.events(type="ask")
+    assert [event.data["tool_call_id"] for event in live_asks] == [
+        first_call_id,
+        second_ask.data["tool_call_id"],
+    ], [event.data for event in live_asks]
+    live_settled = session.watch.events(type="ask_settled")
+    assert [
+        (event.data["tool_call_id"], event.data["state"]) for event in live_settled
+    ] == [
         (first_call_id, "answered"),
-        (second_ask.data["tool_call_id"], "pending"),
         (second_ask.data["tool_call_id"], "answered"),
-    ], [event.data for event in asks]
-    answered = [
-        event.data["answer"] for event in asks if event.data["state"] == "answered"
-    ]
+    ], [event.data for event in live_settled]
+    answered = [event.data["answer"] for event in live_settled]
     assert answered == ["Dangerous command: n", "Dangerous command: y"], answered
     view = probe.history(session)
     view.assert_tool_pairing()
     view.assert_chain_invariants()
     assert [
-        (event["tool_call_id"], event["state"])
+        (event["type"], event["tool_call_id"])
         for event in view.events()
-        if event["type"] == "ask"
+        if event["type"] in ("ask", "ask_settled")
     ] == [
-        (first_call_id, "pending"),
-        (first_call_id, "answered"),
-        (second_ask.data["tool_call_id"], "pending"),
-        (second_ask.data["tool_call_id"], "answered"),
+        ("ask", first_call_id),
+        ("ask_settled", first_call_id),
+        ("ask", second_ask.data["tool_call_id"]),
+        ("ask_settled", second_ask.data["tool_call_id"]),
     ], view.describe()
     assert [message["role"] for message in view.messages()] == [
         "user",

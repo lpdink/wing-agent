@@ -5,8 +5,8 @@
 
 use super::support::*;
 use crate::app::*;
+use crate::protocol::AskEndState;
 use crate::protocol::AskQuestion;
-use crate::protocol::AskState;
 use crate::protocol::EventMeta;
 use crate::protocol::SessionSnapshot;
 use crate::protocol::SessionStatus;
@@ -873,7 +873,6 @@ fn test_sync_clears_stale_ask_panels_before_replay() {
     // it) and re-registered.
     let events = vec![serde_json::json!({
         "type": "ask",
-        "state": "pending",
         "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-live",
         "questions": [{"id": "q1", "question": "proceed?",
@@ -1218,7 +1217,6 @@ fn test_sync_replays_pending_ask_answerable() {
     let mut app = test_app();
     let events = vec![serde_json::json!({
         "type": "ask",
-        "state": "pending",
         "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-1",
         "questions": [{"id": "q1", "question": "proceed?", "options": [{"label": "y"}, {"label": "n"}]}],
@@ -1277,8 +1275,6 @@ fn test_live_ask_event_renders_and_registers_a_panel() {
                 },
             ],
         }],
-        state: AskState::Pending,
-        answer: None,
         meta: event_meta(),
     });
 
@@ -1299,8 +1295,6 @@ fn an_ask_without_questions_is_answered_cancelled() {
     app.handle_event(WingEvent::Ask {
         tool_call_id: "ask-empty".into(),
         questions: Vec::new(),
-        state: AskState::Pending,
-        answer: None,
         meta: event_meta(),
     });
     assert!(app.ask_panels.is_empty(), "no panel, no keyboard takeover");
@@ -1338,7 +1332,6 @@ fn test_sync_replays_a_pending_ask_as_an_answerable_panel() {
     let mut app = test_app();
     let events = vec![serde_json::json!({
         "type": "ask",
-        "state": "pending",
         "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-2",
         "questions": [{
@@ -1999,7 +1992,6 @@ fn a_remote_tool_result_releases_its_ask_while_other_asks_remain() {
         app.handle_event(user_input_event(
             "ask",
             json!({
-                "state": "pending",
                 "tool_call_id": id,
                 "questions": [{
                     "id": "q1",
@@ -2230,8 +2222,16 @@ fn ask_questions_json() -> serde_json::Value {
     ])
 }
 
-fn ask_event(state: AskState, answer: Option<&str>) -> WingEvent {
+fn ask_event() -> WingEvent {
     WingEvent::Ask {
+        tool_call_id: "call_ask".into(),
+        questions: serde_json::from_value(ask_questions_json()).unwrap(),
+        meta: event_meta(),
+    }
+}
+
+fn settled_ask_event(state: AskEndState, answer: Option<&str>) -> WingEvent {
+    WingEvent::AskSettled {
         tool_call_id: "call_ask".into(),
         questions: serde_json::from_value(ask_questions_json()).unwrap(),
         state,
@@ -2264,8 +2264,11 @@ fn a_settled_ask_renders_identically_live_and_from_replay() {
         tool_call_id: "call_ask".into(),
         meta: event_meta(),
     });
-    live.handle_event(ask_event(AskState::Pending, None));
-    live.handle_event(ask_event(AskState::Answered, Some("Flavor: mocha")));
+    live.handle_event(ask_event());
+    live.handle_event(settled_ask_event(
+        AskEndState::Answered,
+        Some("Flavor: mocha"),
+    ));
     live.handle_event(WingEvent::ToolCallResult {
         tool_name: "AskUserQuestion".into(),
         tool_args: serde_json::json!({"questions": ask_questions_json()}),
@@ -2286,7 +2289,7 @@ fn a_settled_ask_renders_identically_live_and_from_replay() {
     // settled ask is filtered out by the waiter rule).
     let mut replayed = test_app();
     let settled = serde_json::json!({
-        "type": "ask",
+        "type": "ask_settled",
         "tool_call_id": "call_ask",
         "questions": ask_questions_json(),
         "state": "answered",
@@ -2369,14 +2372,12 @@ fn a_bash_confirmation_card_lands_where_live_drew_it() {
     live.handle_event(WingEvent::Ask {
         tool_call_id: "call_bash".into(),
         questions: bash_questions(),
-        state: AskState::Pending,
-        answer: None,
         meta: event_meta(),
     });
-    live.handle_event(WingEvent::Ask {
+    live.handle_event(WingEvent::AskSettled {
         tool_call_id: "call_bash".into(),
         questions: bash_questions(),
-        state: AskState::Answered,
+        state: AskEndState::Answered,
         answer: Some("Dangerous command: y".into()),
         meta: event_meta(),
     });
@@ -2396,7 +2397,7 @@ fn a_bash_confirmation_card_lands_where_live_drew_it() {
     });
 
     let settled = serde_json::json!({
-        "type": "ask",
+        "type": "ask_settled",
         "state": "answered",
         "tool_call_id": "call_bash",
         "questions": serde_json::to_value(bash_questions()).unwrap(),
@@ -2472,7 +2473,7 @@ fn a_reask_resume_registers_only_the_round_that_is_still_pending() {
         .expect("questions serialize")
     };
     let settled = serde_json::json!({
-        "type": "ask",
+        "type": "ask_settled",
         "tool_call_id": "call_bash",
         "questions": questions("Proceed?"),
         "state": "answered",
@@ -2485,7 +2486,6 @@ fn a_reask_resume_registers_only_the_round_that_is_still_pending() {
         "type": "ask",
         "tool_call_id": "call_bash",
         "questions": questions(reasked),
-        "state": "pending",
         "created_at": "2026-01-01T00:00:01",
         "request_id": "req-fixture",
     });
@@ -2514,18 +2514,18 @@ fn a_reask_resume_registers_only_the_round_that_is_still_pending() {
         "the keyboard belongs to the round that is actually waiting"
     );
     // Both rounds leave a card, in chain order.
-    let states: Vec<AskState> = app
+    let states: Vec<Option<AskEndState>> = app
         .chat
         .cells
         .iter()
         .filter_map(|cell| match cell.cell() {
-            ChatCell::Ask(msg) => Some(msg.panel.state),
+            ChatCell::Ask(msg) => Some(msg.panel.settled),
             _ => None,
         })
         .collect();
     assert_eq!(
         states,
-        vec![AskState::Answered, AskState::Pending],
+        vec![Some(AskEndState::Answered), None],
         "round 1 renders as a settled record, round 2 as the live card"
     );
 }
@@ -2613,11 +2613,9 @@ fn a_bash_confirmation_keeps_its_tool_card() {
             }
         ]))
         .unwrap(),
-        state: AskState::Pending,
-        answer: None,
         meta: event_meta(),
     });
-    app.handle_event(WingEvent::Ask {
+    app.handle_event(WingEvent::AskSettled {
         tool_call_id: "call_bash".into(),
         questions: serde_json::from_value(serde_json::json!([
             {
@@ -2629,7 +2627,7 @@ fn a_bash_confirmation_keeps_its_tool_card() {
             }
         ]))
         .unwrap(),
-        state: AskState::Answered,
+        state: AskEndState::Answered,
         answer: Some("Dangerous command: y".to_string()),
         meta: event_meta(),
     });
@@ -2666,14 +2664,14 @@ fn a_settled_record_retires_a_panel_the_user_never_answered() {
     // Expiry: the panel was registered (keyboard owner, `blocked` status) and
     // the settle event retires it while keeping the card.
     let mut app = test_app();
-    app.handle_event(ask_event(AskState::Pending, None));
+    app.handle_event(ask_event());
     assert_eq!(app.ask_panels.len(), 1);
     assert_eq!(
         app.modal_owner(),
         Some(crate::app::modal::ModalOwner::AskPanel)
     );
 
-    app.handle_event(ask_event(AskState::Expired, None));
+    app.handle_event(settled_ask_event(AskEndState::Expired, None));
     assert!(app.ask_panels.is_empty(), "no longer answerable");
     assert_ne!(
         app.modal_owner(),
@@ -2691,10 +2689,16 @@ fn bash_reask_settles_the_oldest_unsettled_card() {
     // oldest card its predecessor left unclaimed (not "the newest with this id").
     let mut app = test_app();
     for _ in 0..2 {
-        app.handle_event(ask_event(AskState::Pending, None));
+        app.handle_event(ask_event());
     }
-    app.handle_event(ask_event(AskState::Answered, Some("Dangerous command: ?")));
-    app.handle_event(ask_event(AskState::Answered, Some("Dangerous command: y")));
+    app.handle_event(settled_ask_event(
+        AskEndState::Answered,
+        Some("Dangerous command: ?"),
+    ));
+    app.handle_event(settled_ask_event(
+        AskEndState::Answered,
+        Some("Dangerous command: y"),
+    ));
 
     assert_eq!(cell_kinds(&app), vec!["ask", "ask"]);
     let rendered: Vec<String> = app
@@ -2704,7 +2708,7 @@ fn bash_reask_settles_the_oldest_unsettled_card() {
         .map(|cell| match cell.cell() {
             ChatCell::Ask(msg) => format!(
                 "{:?} {:?}",
-                msg.panel.state,
+                msg.panel.settled,
                 msg.panel.answer.clone().unwrap_or_default()
             ),
             other => panic!("expected an ask cell, got {other:?}"),
@@ -2713,8 +2717,8 @@ fn bash_reask_settles_the_oldest_unsettled_card() {
     assert_eq!(
         rendered,
         vec![
-            "Answered \"Dangerous command: ?\"".to_string(),
-            "Answered \"Dangerous command: y\"".to_string()
+            "Some(Answered) \"Dangerous command: ?\"".to_string(),
+            "Some(Answered) \"Dangerous command: y\"".to_string()
         ]
     );
     // Neither is answerable, and no third card appeared from the settle records.
@@ -2727,7 +2731,10 @@ fn a_settled_record_without_a_live_card_draws_its_own_card() {
     // filtered by the waiter rule): the settlement is self-contained, so the
     // card is built from the event's own questions.
     let mut app = test_app();
-    app.handle_event(ask_event(AskState::Answered, Some("Flavor: vanilla")));
+    app.handle_event(settled_ask_event(
+        AskEndState::Answered,
+        Some("Flavor: vanilla"),
+    ));
     assert_eq!(cell_kinds(&app), vec!["ask"]);
     let text = transcript_lines(&mut app).join("\n");
     assert!(text.contains("Which flavor?"), "{text}");
@@ -2741,10 +2748,10 @@ fn a_settled_record_without_a_live_card_draws_its_own_card() {
 #[test]
 fn a_settled_record_without_questions_renders_nothing() {
     let mut app = test_app();
-    app.handle_event(WingEvent::Ask {
+    app.handle_event(WingEvent::AskSettled {
         tool_call_id: "call_ask".into(),
         questions: Vec::new(),
-        state: AskState::Answered,
+        state: AskEndState::Answered,
         answer: Some("Flavor: vanilla".into()),
         meta: event_meta(),
     });

@@ -30,8 +30,9 @@ from .react import (
     UNANSWERED_ANSWER,
     AskEvent,
     AskOption,
+    AskEndState,
     AskQuestion,
-    AskState,
+    AskSettledEvent,
     AssistantTurnEvent,
     DiffContentEvent,
     DoneEvent,
@@ -94,12 +95,15 @@ EVENT_TYPES: dict[str, type[WingEvent]] = _derived_event_types()
 
 # 事实事件集合：persist=true 且无 Message 孪生的"事实类"事件——resume 时
 # 下发给前端重放（ContextManager.get_active_events 据此过滤）。与 persist
-# 标记同处一文件，过滤策略单点。存量日志里已写入的孪生记录
+# 标记同处一文件，过滤策略单点。`ask`（提问）与 `ask_settled`（一次 ask 的收场）
+# 是同一轮次的两条记录，都在这张表里：前者按 waiter 过滤，后者一律下发。
+# 存量日志里已写入的孪生记录
 # （tool_call_result / llm_call_metrics）不在此集合：加载进链但不下发。
 FACT_EVENTS: frozenset[str] = frozenset(
     {
         "diff_content",
         "ask",
+        "ask_settled",
         "interrupted",
         "error",
         "compact_done",
@@ -155,9 +159,10 @@ __all__ = [
     "ASK_CANCEL_TOKEN",
     "UNANSWERED_ANSWER",
     "AskEvent",
+    "AskEndState",
     "AskOption",
     "AskQuestion",
-    "AskState",
+    "AskSettledEvent",
     "DoneEvent",
     "TurnStartedEvent",
     "PendingUserMessage",

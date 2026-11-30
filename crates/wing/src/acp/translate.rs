@@ -1252,7 +1252,7 @@ mod tests {
             json!({"type": "tool_result_turn", "tool_use_id": "t1", "tool_name": "Bash",
                    "content": "x", "created_at": "c", "session_id": "s1", "request_id": "r"}),
             // ask 本身不产帧：分流与应答在 `ask` 模块（permission / elicitation / 回退）。
-            json!({"type": "ask", "state": "pending", "tool_call_id": "tc_ask",
+            json!({"type": "ask", "tool_call_id": "tc_ask",
                    "questions": [{"id": "q", "question": "?"}],
                    "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "from_the_future", "created_at": "c", "session_id": "s1",

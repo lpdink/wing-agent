@@ -229,17 +229,21 @@ async def test_ask_roundtrip_and_header_prefixed_answer_feedback(probe: Probe) -
     ]
     view.assert_tool_pairing()
     # ask 是事实事件（persist=True），随链落盘——rewind 场景据此构造"事件祖先"。
-    # 一条 ask 轮次落**两条**记录：pending（提问）+ 结算（answered，带答复原文）。
+    # 一条 ask 轮次落**两条不同类型**的记录：ask（提问）+ ask_settled（结算）。
     assert [event["type"] for event in view.events()] == [
         "user_message_accepted",
         "turn_started",
         "ask",
-        "ask",
+        "ask_settled",
         "turn_result",
         "done",
     ], [(event["type"], event["uuid"]) for event in view.events()]
-    assert [
-        (event["state"], event.get("answer"))
-        for event in view.events()
-        if event["type"] == "ask"
-    ] == [("pending", None), ("answered", "Flavor: mocha")], view.describe()
+    ask_record, settled_record = [
+        event for event in view.events() if event["type"] in ("ask", "ask_settled")
+    ]
+    assert "state" not in ask_record and "answer" not in ask_record, ask_record
+    assert (settled_record["state"], settled_record["answer"]) == (
+        "answered",
+        "Flavor: mocha",
+    ), settled_record
+    assert settled_record["questions"] == ask_record["questions"], settled_record

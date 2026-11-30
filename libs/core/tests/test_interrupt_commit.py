@@ -32,6 +32,7 @@ from wing.agent.inbox import Inbound
 from wing.agent.tool_executor import INTERRUPTED_RESULT as _INTERRUPTED_RESULT
 from wing.event import (
     AskEvent,
+    AskSettledEvent,
     AskOption,
     AskQuestion,
     DoneEvent,
@@ -232,7 +233,7 @@ class TestInterruptDuringToolExec:
         settled = [
             e
             for e in agent.context_manager.get_active_events(pending_ask_ids=None)
-            if isinstance(e, AskEvent)
+            if isinstance(e, AskSettledEvent)
         ]
         assert [e.state for e in settled] == ["interrupted"]
         assert settled[0].tool_call_id == "call-ask"

@@ -420,10 +420,7 @@ class WakeService:
         if isinstance(event, TurnResultEvent):
             kind = EVENT_DONE
         elif isinstance(event, AskEvent):
-            # 只有 pending 的 ask 是「在等你回答」——结算是同一条 ask 的历史记录
-            # （answered / cancelled / expired / interrupted），它不构成新的提问。
-            if event.state != "pending":
-                return
+            # 结算走独立的 `AskSettledEvent`：它天然落不到这一支，不必再判状态。
             kind = EVENT_ASK
         else:
             return

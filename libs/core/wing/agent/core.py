@@ -27,8 +27,9 @@ from wing.config import (
 )
 from wing.event import (
     ASK_CANCEL_TOKEN,
+    AskEndState,
     AskEvent,
-    AskState,
+    AskSettledEvent,
     InterruptedEvent,
     NoticeEvent,
     ToolExecutionTiming,
@@ -235,7 +236,7 @@ class WingAgent:
 
         所有 ask（AskUserQuestion 与 Bash 危险命令确认）的唯一漏斗，因此也是**结算
         记录的唯一发射点**：每条退出路径（正常答复 / 取消 / 超时 / 打断）恰好落下一条
-        ``state != "pending"`` 的同 id 记录（见 :meth:`_settle_ask`）。
+        同 id 的 :class:`AskSettledEvent`（见 :meth:`_settle_ask`）。
 
         结算在注销 waiter **之后**发：先注销，``pending_ask_ids`` 才不再包含该 id
         ——否则重放会同时下发 pending 与结算两条，前端多画一张活卡。
@@ -249,7 +250,7 @@ class WingAgent:
         previous = self.status
         future = self._inbox.register_waiter(tool_call_id)
         self._notify_status(previous)
-        settlement: tuple[AskState, str | None] | None = None
+        settlement: tuple[AskEndState, str | None] | None = None
         try:
             answer: str = await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError:
@@ -288,24 +289,20 @@ class WingAgent:
             self._notify_status(previous)
 
     def _settle_ask(
-        self, event: AskEvent, state: AskState, answer: str | None = None
+        self, event: AskEvent, state: AskEndState, answer: str | None = None
     ) -> None:
-        """为一次 ask 轮次落下结算记录（与它的 pending 记录成对）。
+        """为一次 ask 轮次落下结算记录（与它的 ``ask`` 记录成对）。
 
         结算记录自包含：同 `tool_call_id`、同 `questions`（pydantic 校验会重建这份
         列表），外加权威 `state` / `answer`——前端只凭这一条就能渲染问题与答案。
-        pending 记录不被改写（append-only：它是"当时确实提问了"的事实）。
-
-        **逐字段构造**而不是 `model_copy`：链拓扑（`uuid` / `parent_uuid`）与
-        `created_at` 是**新记录**的身份与时刻，`model_copy` 会把 pending 记录的那份
-        一起抄过来（同一 uuid 进链两次 = 拓扑坏掉）。
+        ``ask`` 记录不被改写（append-only：它是"当时确实提问了"的事实）。
 
         走 sink 的降级窗口：结算是"这次 ask 怎么收场"的**报告**，而它报告的结果
         （返回给工具的答复 / 重新抛出的原始异常）才是事实——落盘失败绝不能改写
         后者（`answered` 时把答复变成工具错误，`interrupted` 时把原始异常换成
         落盘错误）。代价与其它上报路径相同：磁盘上没有这条记录，日志里有一条 ERROR。
         """
-        settled = AskEvent(
+        settled = AskSettledEvent(
             session_id=event.session_id,
             tool_call_id=event.tool_call_id,
             questions=event.questions,

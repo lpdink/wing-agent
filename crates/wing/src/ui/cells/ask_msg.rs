@@ -8,8 +8,8 @@
 //! and a chosen option is sent back verbatim.
 
 use crate::config::ThemePalette;
+use crate::protocol::AskEndState;
 use crate::protocol::AskQuestion;
-use crate::protocol::AskState;
 use crate::render::markdown::render_markdown_with_width;
 use crate::shared::panels::PANEL_WINDOW;
 use crate::shared::panels::ask::AskPanel;
@@ -149,16 +149,16 @@ fn settled_lines(
         lines.push(Line::from(""));
     }
 
-    let verdict = match panel.state {
-        AskState::Answered => None,
-        AskState::Cancelled => Some((
+    let verdict = match panel.settled {
+        Some(AskEndState::Answered) => None,
+        Some(AskEndState::Cancelled) => Some((
             "✗ Cancelled — the agent was told you cancelled.",
             palette.danger,
         )),
-        AskState::Expired => Some(("⏱ No answer — the ask timed out.", palette.dim)),
-        AskState::Interrupted => Some(("✗ Interrupted before an answer.", palette.danger)),
+        Some(AskEndState::Expired) => Some(("⏱ No answer — the ask timed out.", palette.dim)),
+        Some(AskEndState::Interrupted) => Some(("✗ Interrupted before an answer.", palette.danger)),
         // Finished locally, its record has not landed yet: render the local end.
-        AskState::Pending => match panel.finished {
+        None => match panel.finished {
             Some(PanelFinish::Cancelled) => Some((
                 "✗ Cancelled — the agent was told you cancelled.",
                 palette.danger,
@@ -184,12 +184,14 @@ fn settled_lines(
 /// one line per chosen label.
 fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
     let multi_select = |qi: usize| panel.questions[qi].multi_select;
-    if panel.is_settled() {
-        let Some(answer) = panel.answer.as_deref() else {
+    if let Some(state) = panel.settled {
+        if state != AskEndState::Answered {
             // Cancelled / expired / interrupted: the questions stay, no answers.
             return vec![None; panel.questions.len()];
-        };
-        let answer = answer.trim();
+        }
+        // `answered` always carries a reply; a null/empty one is "answered
+        // nothing" and falls through to the placeholder for every question.
+        let answer = panel.answer.as_deref().unwrap_or("").trim();
         return (0..panel.questions.len())
             .map(|qi| {
                 let parts = match answer.lines().nth(qi) {
@@ -760,7 +762,7 @@ mod tests {
         // The backend's settled record: `header: answer` lines, one per question,
         // multi-select labels comma-joined (exactly what the panel wrote).
         panel.settle(
-            AskState::Answered,
+            AskEndState::Answered,
             Some("配色方案: 深色主题\n测试项: 多选交互, 代码预览".into()),
         );
         let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
@@ -799,7 +801,7 @@ mod tests {
             ],
         );
         panel.settle(
-            AskState::Answered,
+            AskEndState::Answered,
             Some("配色方案: 深色\nfeatures: 多选, 预览".into()),
         );
         let msg = AskMessage::new(panel);
@@ -832,7 +834,7 @@ mod tests {
             ],
         );
         panel.settle(
-            AskState::Answered,
+            AskEndState::Answered,
             Some("配色方案: 深色\n\n名字: wing".into()),
         );
         let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
@@ -850,7 +852,7 @@ mod tests {
     #[test]
     fn a_leading_blank_line_does_not_shift_the_answers() {
         let mut panel = multi_panel();
-        panel.settle(AskState::Answered, Some("\n配色方案: 深色主题".into()));
+        panel.settle(AskEndState::Answered, Some("\n配色方案: 深色主题".into()));
         let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
         assert!(out.contains("theme?\n  → 深色主题"), "{out}");
         assert!(
@@ -865,7 +867,7 @@ mod tests {
     fn an_empty_answered_reply_shows_the_placeholder_for_every_question() {
         for answer in ["", "   ", "\n"] {
             let mut panel = multi_panel();
-            panel.settle(AskState::Answered, Some(answer.into()));
+            panel.settle(AskEndState::Answered, Some(answer.into()));
             let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
             assert_eq!(
                 out.matches("  → (user did not answer)").count(),
@@ -880,7 +882,7 @@ mod tests {
     #[test]
     fn a_prefix_less_answer_renders_verbatim() {
         let mut panel = multi_panel();
-        panel.settle(AskState::Answered, Some("浅色主题".into()));
+        panel.settle(AskEndState::Answered, Some("浅色主题".into()));
         let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
         assert!(out.contains("  → 浅色主题"), "{out}");
         assert!(out.contains("  → (user did not answer)"), "{out}");
@@ -889,7 +891,7 @@ mod tests {
     #[test]
     fn cancelled_settlement_keeps_the_questions_and_explains() {
         let mut panel = multi_panel();
-        panel.settle(AskState::Cancelled, None);
+        panel.settle(AskEndState::Cancelled, None);
         let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
         assert!(out.contains("theme?"), "questions stay: {out}");
         assert!(out.contains("features?"), "{out}");
@@ -907,7 +909,7 @@ mod tests {
     #[test]
     fn expired_settlement_reports_the_timeout() {
         let mut panel = multi_panel();
-        panel.settle(AskState::Expired, None);
+        panel.settle(AskEndState::Expired, None);
         let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
         assert!(out.contains("theme?"), "{out}");
         assert!(out.contains("⏱ No answer — the ask timed out."), "{out}");
@@ -917,7 +919,7 @@ mod tests {
     #[test]
     fn interrupted_settlement_reports_the_interrupt() {
         let mut panel = multi_panel();
-        panel.settle(AskState::Interrupted, None);
+        panel.settle(AskEndState::Interrupted, None);
         let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
         assert!(out.contains("features?"), "{out}");
         assert!(out.contains("✗ Interrupted before an answer."), "{out}");

@@ -1,12 +1,12 @@
-"""Ask 事件的权威结算态（pending → settled 成对记录）。
+"""Ask 的结算记录（``ask`` → ``ask_settled`` 成对）。
 
-每条 ask 轮次在链上留**两条**记录：``state="pending"``（提问的事实）与一条结算记录
-（``answered`` / ``cancelled`` / ``expired`` / ``interrupted``，同 tool_call_id、同
-questions，带权威 answer）。结算的唯一发射点是 ``WingAgent.ask_feedback``——所有 ask
-的唯一漏斗，所以四条退出路径各恰好一条结算记录。
+每条 ask 轮次在链上留**两条不同类型的记录**：``ask``（提问的事实，waiter 挂着）与
+``ask_settled``（``answered`` / ``cancelled`` / ``expired`` / ``interrupted``，同
+tool_call_id、同 questions，带权威 answer）。结算的唯一发射点是
+``WingAgent.ask_feedback``——所有 ask 的唯一漏斗，所以四条退出路径各恰好一条结算。
 
-重放规则：结算态一律下发（它是事实）；``pending`` 仍按 ``pending_ask_ids`` 过滤
-（只下发仍挂着的提问，`None` = 一条 pending 都不下发）。
+重放规则：``ask_settled`` 一律下发（它是事实）；``ask`` 仍按 ``pending_ask_ids``
+过滤（只下发仍挂着的提问，`None` = 一条都不下发）。
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from wing.event import (
     AskEvent,
     AskOption,
     AskQuestion,
+    AskSettledEvent,
     wire_dump,
 )
 from wing.runtime import WingRuntime
@@ -64,27 +65,34 @@ async def _ask(agent: WingAgent, tc_id: str, timeout: float = 5.0) -> str:
         _current_tool_call_id.reset(token)
 
 
-def _chain_asks(agent: WingAgent) -> list[AskEvent]:
-    """链上的全部 ask 记录（**重放过滤之前**的事实视图）。"""
-    return [e for e in agent.context_manager._messages if isinstance(e, AskEvent)]
+def _chain_records(agent: WingAgent) -> tuple[list[AskEvent], list[AskSettledEvent]]:
+    """链上的两类记录（**重放过滤之前**的事实视图），各按链序。"""
+    asks: list[AskEvent] = []
+    settled: list[AskSettledEvent] = []
+    for node in agent.context_manager._messages:
+        if isinstance(node, AskEvent):
+            asks.append(node)
+        elif isinstance(node, AskSettledEvent):
+            settled.append(node)
+    return asks, settled
 
 
-def _settled(agent: WingAgent) -> list[AskEvent]:
-    """重放视图里的结算记录（``pending_ask_ids=None`` ⇒ 一条 pending 都不下发）。"""
+def _settled(agent: WingAgent) -> list[AskSettledEvent]:
+    """重放视图里的结算记录（``pending_ask_ids=None`` ⇒ 一条 ask 都不下发）。"""
     return [
         e
         for e in agent.context_manager.get_active_events(pending_ask_ids=None)
-        if isinstance(e, AskEvent)
+        if isinstance(e, AskSettledEvent)
     ]
 
 
 def _pending(agent: WingAgent) -> list[AskEvent]:
-    """链上的 pending 记录（append-only 的"当时提问了"事实）。"""
-    return [e for e in _chain_asks(agent) if e.state == "pending"]
+    """链上的 ``ask`` 记录（append-only 的"当时提问了"事实）。"""
+    return _chain_records(agent)[0]
 
 
 class TestSettlementPaths:
-    """四条退出路径各产出一条结算记录（且 questions 与 pending 记录一致）。"""
+    """四条退出路径各产出一条结算记录（且 questions 与 ask 记录一致）。"""
 
     @pytest.mark.asyncio
     async def test_answered_settles_with_the_verbatim_answer(self, runtime):
@@ -101,7 +109,7 @@ class TestSettlementPaths:
         assert settled.answer == "Proceed: y"
         assert settled.tool_call_id == "tc-1"
         assert settled.questions == _QUESTIONS
-        # 配对：pending 记录还在（append-only，不被改写成结算记录）。
+        # 配对：ask 记录还在（append-only，不被改写成结算记录）。
         assert len(_pending(agent)) == 1
         assert agent.pending_ask_ids() == set()
 
@@ -234,13 +242,20 @@ class TestSettlementPaths:
         settled = _settled(agent)
         assert [e.state for e in settled] == ["answered", "answered"]
         assert [e.answer for e in settled] == ["Proceed: ?", "Proceed: y"]
-        assert len(_pending(agent)) == 2, "每轮各一条 pending"
+        asks, _ = _chain_records(agent)
+        assert len(asks) == 2, "每轮各一条 ask 记录"
+        # 链序：ask → ask_settled → ask → ask_settled
+        assert [
+            type(node).__name__
+            for node in agent.context_manager._messages
+            if isinstance(node, (AskEvent, AskSettledEvent))
+        ] == ["AskEvent", "AskSettledEvent", "AskEvent", "AskSettledEvent"]
 
         await agent.shutdown()
 
 
 class TestReplayRule:
-    """重放规则：settled 一律下发；pending 按 waiter；None = 不下发 pending。"""
+    """重放规则：结算一律下发；``ask`` 按 waiter 且只认该 id 的最后一笔。"""
 
     @pytest.mark.asyncio
     async def test_settled_dispatched_pending_filtered(self, runtime):
@@ -249,7 +264,7 @@ class TestReplayRule:
 
         agent.emit(AskEvent(tool_call_id="ask-old", questions=_QUESTIONS))
         agent.emit(
-            AskEvent(
+            AskSettledEvent(
                 tool_call_id="ask-old",
                 questions=_QUESTIONS,
                 state="answered",
@@ -260,45 +275,40 @@ class TestReplayRule:
         agent.emit(AskEvent(tool_call_id="ask-live", questions=_QUESTIONS))
         agent._inbox.register_waiter("ask-live")
 
-        ids = [
-            e.tool_call_id for e in cm.get_active_events(pending_ask_ids={"ask-live"})
-        ]
-        assert ids == ["ask-old", "ask-live"]
-        assert [
-            e.state for e in cm.get_active_events(pending_ask_ids={"ask-live"})
-        ] == ["answered", "pending"], (
-            "已结算 ask 的 pending 记录仍被 waiter 过滤掉（只留结算记录），"
-            "仍在挂的 ask 下发 pending"
-        )
+        dispatched = cm.get_active_events(pending_ask_ids={"ask-live"})
+        assert [(type(e).__name__, e.tool_call_id) for e in dispatched] == [
+            ("AskSettledEvent", "ask-old"),
+            ("AskEvent", "ask-live"),
+        ], "已结算那轮的 ask 记录仍被 waiter 过滤掉，只留结算记录"
 
-        # None（调用方没给待答集合）：settled 仍下发，pending 一条都不发。
+        # None（调用方没给待答集合）：结算仍下发，ask 一条都不发。
         only_settled = cm.get_active_events(pending_ask_ids=None)
-        assert [e.state for e in only_settled if isinstance(e, AskEvent)] == [
-            "answered"
+        assert [(type(e).__name__, e.tool_call_id) for e in only_settled] == [
+            ("AskSettledEvent", "ask-old")
         ]
 
         # 空集合 = 没有在挂的 ask：同样只剩结算记录。
-        assert [e.state for e in cm.get_active_events(pending_ask_ids=set())] == [
-            "answered"
-        ]
+        assert [
+            type(e).__name__ for e in cm.get_active_events(pending_ask_ids=set())
+        ] == ["AskSettledEvent"]
 
         await agent.shutdown()
         del session
 
     @pytest.mark.asyncio
-    async def test_reask_only_the_latest_pending_record_is_dispatched(self, runtime):
-        """Bash 重问复用同一个 tool_call_id：只有最后一笔 pending 下发。
+    async def test_reask_only_the_latest_ask_record_is_dispatched(self, runtime):
+        """Bash 重问复用同一个 tool_call_id：只有最后一笔 ``ask`` 下发。
 
-        waiter 集合只有键（不看轮次），链上却是 `pending → answered → pending`。不
-        做这一层归并，前端会把上一轮那条**已被结算取代**的 pending 当成还在挂的
-        提问，注册出一个答完的幽灵面板（键盘归旧轮，答复发给下一轮）。
+        waiter 集合只有键（不看轮次），链上却是 `ask → ask_settled → ask`。不做这一
+        层归并，前端会把上一轮那条**已被结算取代**的提问当成还在挂的，注册出一个答完
+        的幽灵面板（键盘归旧轮，答复发给下一轮）。
         """
         _, agent = _session(runtime)
         cm = agent.context_manager
 
         agent.emit(AskEvent(tool_call_id="ask-reask", questions=_QUESTIONS))
         agent.emit(
-            AskEvent(
+            AskSettledEvent(
                 tool_call_id="ask-reask",
                 questions=_QUESTIONS,
                 state="answered",
@@ -308,32 +318,30 @@ class TestReplayRule:
         agent.emit(AskEvent(tool_call_id="ask-reask", questions=_QUESTIONS))
         agent._inbox.register_waiter("ask-reask")
 
-        dispatched = cm.get_active_events(pending_ask_ids={"ask-reask"})
-        assert [(e.tool_call_id, e.state) for e in dispatched] == [
-            ("ask-reask", "answered"),
-            ("ask-reask", "pending"),
-        ], "上一轮的 pending 已被同 id 的后续记录取代"
+        assert [
+            type(e).__name__
+            for e in cm.get_active_events(pending_ask_ids={"ask-reask"})
+        ] == ["AskSettledEvent", "AskEvent"], "上一轮的 ask 已被同 id 的后续记录取代"
 
-        # 最后一轮的 pending 结算之后，一条 pending 都不剩。
+        # 最后一轮也结算之后，一条 ask 都不剩。
         agent._inbox.unregister_waiter("ask-reask")
         agent.emit(
-            AskEvent(
+            AskSettledEvent(
                 tool_call_id="ask-reask",
                 questions=_QUESTIONS,
                 state="answered",
                 answer="Proceed: y",
             )
         )
-        assert [e.state for e in cm.get_active_events(pending_ask_ids=set())] == [
-            "answered",
-            "answered",
-        ]
+        assert [
+            type(e).__name__ for e in cm.get_active_events(pending_ask_ids=set())
+        ] == ["AskSettledEvent", "AskSettledEvent"]
 
         await agent.shutdown()
 
     @pytest.mark.asyncio
     async def test_crash_residue_pending_is_invisible(self, runtime):
-        """只有 pending 记录、没有结算（进程被杀）：不下发（已知边界）。"""
+        """只有 ``ask``、没有结算（进程被杀）：不下发（已知边界）。"""
         _, agent = _session(runtime)
 
         agent.emit(AskEvent(tool_call_id="ask-crashed", questions=_QUESTIONS))
@@ -344,22 +352,19 @@ class TestReplayRule:
         await agent.shutdown()
 
 
-class TestRecordsWrittenBeforeStateExisted:
-    """改动前写下的 ask 记录（没有 ``state`` 键）必须仍然读得回来。
+class TestHistoryWrittenBeforeThisFeature:
+    """改动前写下的历史（只有 ``ask``、没有 ``ask_settled``）照常加载。
 
-    ``state`` 在**落盘模型**上带缺省值 ``"pending"``，这不是给线上帧留的兼容口
-    （线上帧由 Rust 侧严格执行「必填」）。原因在加载路径：链载入逐条容错，校验失败
-    的记录被**跳过**，而它后面的记录 ``parent_uuid`` 仍指向它 —— ``trace_chain``
-    在那里断掉，整段前缀（含更早的用户 / assistant 消息）从活跃链上消失，后续的
-    工具消息则成了没有调用的孤儿。所以「让 state 必填」不是"拒绝不支持的版本"，
-    而是静默毁掉旧会话。
+    这是本次"结算用独立类型"的直接理由：``ask`` 的形状一个字节都没变，所以旧
+    ``history.jsonl`` 不需要任何读侧分支——链完整、消息一条不少。
     """
 
     @pytest.mark.asyncio
-    async def test_a_record_without_state_loads_and_keeps_the_chain_intact(
-        self, tmp_path
+    async def test_an_old_history_file_loads_with_the_chain_intact(
+        self, isolated_runtime: WingRuntime
     ):
-        runtime = WingRuntime()
+        # 独立 sessions 根（每测试一枚）：这里要直接改写 history.jsonl。
+        runtime = isolated_runtime
         session = runtime.create_session()
         sid = session.session_id
         agent = session.agent
@@ -374,94 +379,96 @@ class TestRecordsWrittenBeforeStateExisted:
                 ],
             )
         )
+        # 只落 ask、不落结算：这就是改动前的历史形状（那时还没有第二条记录）。
         agent.emit(AskEvent(tool_call_id="call_ask", questions=_QUESTIONS))
-        agent.emit(
-            AskEvent(
-                tool_call_id="call_ask",
-                questions=_QUESTIONS,
-                state="answered",
-                answer="Proceed: y",
-            )
-        )
         cm.add_message(Message(role="tool", tool_call_id="call_ask", content="y"))
         cm.add_message(
             Message(role="assistant", content_blocks=[TextBlock(text="done")])
         )
         await agent.shutdown()
 
-        # 改写成"改动前"的形态：ask 记录没有 state / answer 键。
         history = sessions_root() / sid / "history.jsonl"
         records = [
             json.loads(line)
             for line in history.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        asks = 0
-        for record in records:
-            if record.get("type") == "ask":
-                asks += 1
-                record.pop("state", None)
-                record.pop("answer", None)
-        assert asks == 2, records
-        history.write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
-            encoding="utf-8",
-        )
+        assert not [r for r in records if r.get("type") == "ask_settled"], records
+        assert [record for record in records if record.get("type") == "ask"], records
 
-        # 重新加载：链必须连通，前缀一条都不许丢。
+        # 重新加载：链连通，前缀一条都不丢。
         reloaded = WingRuntime()
         loaded = reloaded.resume_session(sid)
         loaded_cm = loaded.agent.context_manager
-        assert [m.role for m in loaded_cm.get_context_window()] == [
-            "user",
-            "assistant",
-            "tool",
-            "assistant",
-        ], [(m.role, m.content) for m in loaded_cm.get_context_window()]
-        assert [m.content for m in loaded_cm.get_context_window()][0] == "hi"
-        # 那条 ask 记录读回来仍是 pending（缺键 = 缺省），且因为按 waiter 过滤、
-        # 现在没有 waiter，它不进重放视图。
-        loaded_asks = [e for e in loaded_cm._messages if isinstance(e, AskEvent)]
-        assert [e.state for e in loaded_asks] == ["pending", "pending"]
-        assert loaded_cm.get_active_events(pending_ask_ids=set()) == []
+        window = loaded_cm.get_context_window()
+        assert [m.role for m in window] == ["user", "assistant", "tool", "assistant"]
+        assert window[0].content == "hi"
+        asks, settled = _chain_records(loaded.agent)
+        assert len(asks) == 1 and settled == []
         await loaded.agent.shutdown()
 
 
 class TestEventShape:
-    """新字段的缺省值与 wire 形态。"""
+    """两个类型的形状与 wire 形态。"""
 
-    def test_defaults_are_pending_without_an_answer(self):
-        event = AskEvent(questions=_QUESTIONS)
-        assert event.state == "pending"
-        assert event.answer is None
+    def test_ask_event_has_no_settlement_fields(self):
+        """提问记录只有地址 + 问题：结算字段长在另一个类型上。"""
+        event = AskEvent(tool_call_id="tc-1", questions=_QUESTIONS)
+        dumped = wire_dump(event)
+        assert set(dumped) == {
+            "type",
+            "tool_call_id",
+            "questions",
+            "created_at",
+            "request_id",
+        }
+        assert dumped["type"] == "ask"
+        # 类型上根本不存在这两个字段（不是"值为 None"）。
+        assert "state" not in AskEvent.model_fields
+        assert "answer" not in AskEvent.model_fields
 
     @pytest.mark.parametrize(
-        "state", ["pending", "answered", "cancelled", "expired", "interrupted"]
+        "state", ["answered", "cancelled", "expired", "interrupted"]
     )
-    def test_state_roundtrips_through_the_wire(self, state):
-        event = AskEvent(
+    def test_settlement_roundtrips_through_the_wire(self, state):
+        event = AskSettledEvent(
             tool_call_id="tc-1",
             questions=_QUESTIONS,
             state=state,  # type: ignore[arg-type]
             answer="Proceed: y" if state == "answered" else None,
         )
         dumped = wire_dump(event)
+        assert dumped["type"] == "ask_settled"
         assert dumped["state"] == state, "state 永不被 null 剥离"
         if state == "answered":
             assert dumped["answer"] == "Proceed: y"
         else:
             assert "answer" not in dumped, "answer=None 与其它 null 字段同样被剥掉"
-        back = AskEvent.model_validate(dumped)
+        back = AskSettledEvent.model_validate(dumped)
         assert back.state == state
         assert back.answer == event.answer
 
+    def test_state_is_required_and_pending_is_not_a_settlement(self):
+        """`state` 必填，且 `pending` 不在词表里（没收场就是 AskEvent 本身）。"""
+        with pytest.raises(ValueError):
+            AskSettledEvent.model_validate(
+                {"type": "ask_settled", "tool_call_id": "tc", "questions": _QUESTIONS}
+            )
+        with pytest.raises(ValueError):
+            AskSettledEvent.model_validate(
+                {
+                    "type": "ask_settled",
+                    "tool_call_id": "tc",
+                    "questions": _QUESTIONS,
+                    "state": "pending",
+                }
+            )
+
     @pytest.mark.asyncio
-    async def test_settlement_is_a_new_record_with_the_pending_payload(self, runtime):
+    async def test_settlement_carries_the_payload_of_its_ask_record(self, runtime):
         """结算记录自带 questions，且是**新记录**（自己的 uuid / 时刻）。
 
-        「两条记录除 state/answer 外一模一样」是这份设计的中枢：前端只凭结算那条
-        就能渲染。用逐字段构造而不是 `model_copy`，正是为了让链拓扑与 `created_at`
-        属于新记录——同一 uuid 进链两次会把拓扑弄坏。
+        「结算自包含」是这份设计的中枢：前端只凭它就能渲染问题与答案。
         """
         _, agent = _session(runtime)
         task = asyncio.create_task(_ask(agent, "tc-pair"))
@@ -469,14 +476,14 @@ class TestEventShape:
         await agent.post("Proceed: y", tool_call_id="tc-pair")
         await asyncio.wait_for(task, timeout=2.0)
 
-        pending, settled = _chain_asks(agent)
-        assert (pending.state, settled.state) == ("pending", "answered")
+        asks, settled = _chain_records(agent)
+        ask, pair = asks[0], settled[0]
         # 载荷一致（自包含的素材）。
-        assert settled.questions == pending.questions
-        assert settled.tool_call_id == pending.tool_call_id == "tc-pair"
+        assert pair.questions == ask.questions
+        assert pair.tool_call_id == ask.tool_call_id == "tc-pair"
         # 身份与时刻是各自的（不是同一条记录被改写）。
-        assert settled.uuid and pending.uuid and settled.uuid != pending.uuid
-        assert settled.created_at >= pending.created_at
-        assert settled.answer == "Proceed: y"
+        assert pair.uuid and ask.uuid and pair.uuid != ask.uuid
+        assert pair.created_at >= ask.created_at
+        assert pair.answer == "Proceed: y"
 
         await agent.shutdown()

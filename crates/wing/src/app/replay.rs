@@ -129,23 +129,8 @@ pub fn replay_events(
             WingEvent::Ask {
                 tool_call_id,
                 questions,
-                state,
-                answer,
                 ..
             } => {
-                if !state.is_pending() {
-                    // A settled record renders as a finished card — through the
-                    // very entry the live lane uses. It was never an answerable
-                    // flow, so nothing is registered. The anchor keeps the card
-                    // where live would have drawn it.
-                    let at = anchors.position(&tool_call_id);
-                    if let AskSettlement::Drawn(index) =
-                        chat.settle_ask(&tool_call_id, &questions, state, answer.as_deref(), at)
-                    {
-                        anchors.shift(index);
-                    }
-                    continue;
-                }
                 if questions.is_empty() {
                     // Nothing to render and nothing to answer: the live path
                     // answers such a payload cancelled, so a replay only notes
@@ -163,6 +148,24 @@ pub fn replay_events(
                 let index = chat.place_ask(panel.clone(), at);
                 anchors.shift(index);
                 asks.push(panel);
+            }
+            WingEvent::AskSettled {
+                tool_call_id,
+                questions,
+                state,
+                answer,
+                ..
+            } => {
+                // The finished half of an ask round: rendered as a read-only card
+                // through the very entry the live lane uses, so live and resume
+                // cannot disagree. It was never an answerable flow, so nothing is
+                // registered; the anchor keeps the card where live drew it.
+                let at = anchors.position(&tool_call_id);
+                if let AskSettlement::Drawn(index) =
+                    chat.settle_ask(&tool_call_id, &questions, state, answer.as_deref(), at)
+                {
+                    anchors.shift(index);
+                }
             }
             // No renderer for this type → skip (forward tolerant).
             other => {
@@ -939,7 +942,6 @@ mod tests {
         let mut chat = ChatView::new();
         let mut events = vec![json!({
             "type": "ask",
-            "state": "pending",
             "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-meta",
             "questions": [{
@@ -977,7 +979,7 @@ mod tests {
                 "new_text": "x", "tool_call_id": "tc-e",
             }),
             json!({
-                "type": "ask", "state": "pending", "tool_call_id": "ask-1",
+                "type": "ask", "tool_call_id": "ask-1",
                 "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
                 "questions": [{"id": "q1", "question": "continue?"}],
             }),

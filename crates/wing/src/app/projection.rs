@@ -468,16 +468,8 @@ impl App {
             WingEvent::Ask {
                 tool_call_id,
                 questions,
-                state,
-                answer,
                 ..
             } => {
-                if !state.is_pending() {
-                    // 结算记录：只渲染，不注册交互面板、不抢键盘、不通知。live 与
-                    // replay 走同一个入口（`ChatView::settle_ask`）。
-                    self.settle_ask_card(&tool_call_id, &questions, state, answer.as_deref());
-                    return None;
-                }
                 if questions.is_empty() {
                     // Nothing to ask: an empty form would take the keyboard and
                     // answer with an empty string (an invalid option that makes
@@ -510,6 +502,19 @@ impl App {
                 // Bring the ask into view so the user sees it immediately and
                 // understands why Up/Down now navigate the panel.
                 self.chat.jump_bottom();
+            }
+            // ---- Ask settled (the round is over) ----
+            //
+            // 只渲染：不注册交互面板、不抢键盘、不通知。live 与 replay 走同一个
+            // 入口（`ChatView::settle_ask`），所以已结算卡两条路径逐字节一致。
+            WingEvent::AskSettled {
+                tool_call_id,
+                questions,
+                state,
+                answer,
+                ..
+            } => {
+                self.settle_ask_card(&tool_call_id, &questions, state, answer.as_deref());
             }
             other => return Some(other),
         }
@@ -963,7 +968,7 @@ impl App {
         &mut self,
         tool_call_id: &str,
         questions: &[crate::protocol::AskQuestion],
-        state: crate::protocol::AskState,
+        state: crate::protocol::AskEndState,
         answer: Option<&str>,
     ) {
         // `None` = the tail: a live ask is happening now, so its card belongs

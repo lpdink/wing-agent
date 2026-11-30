@@ -1,15 +1,15 @@
-"""Ask 的权威结算态（事件对：pending → settled）。
+"""Ask 的结算记录（事件对：`ask` → `ask_settled`，两种类型）。
 
 被守的语义（`agent/core.py::ask_feedback` + `context/manager.py::get_active_events`）：
 
-- 每条 ask 轮次落**两条**记录：`state="pending"`（提问的事实）+ 一条结算记录
-  （`answered` / `cancelled` / `expired` / `interrupted`），同 `tool_call_id`、
-  同 `questions`，结算记录带权威 `answer`——它**自包含**，前端只凭这一条就能
-  渲染问题与答案。
-- 重放规则：结算态**一律下发**；`pending` 只下发"仍挂着"的（`pending_ask_ids`）。
-  于是答复之后的中途订阅者看到的是「已答的结算记录」，不是一条活的 pending。
+- 每条 ask 轮次落**两条不同类型的记录**：`ask`（提问的事实，waiter 挂着）+ 一条
+  `ask_settled`（`answered` / `cancelled` / `expired` / `interrupted`），同
+  `tool_call_id`、同 `questions`，结算记录带权威 `answer`——它**自包含**，前端只凭
+  这一条就能渲染问题与答案。`ask` 没有 state 字段（旧形状不变）。
+- 重放规则：`ask_settled` **一律下发**；`ask` 只下发"仍挂着"的（`pending_ask_ids`）。
+  于是答复之后的中途订阅者看到的是「结算记录」，不是一条活的 `ask`。
 
-断言面：live 事件对（顺序 / 状态 / 答案原文）、`sync_session` 的重放投影、
+断言面：live 事件对（顺序 / 类型 / 状态 / 答案原文）、`sync_session` 的重放投影、
 落盘链（成对记录、结算记录的 `questions` 副本）、工具结果不被扰动。
 """
 
@@ -74,12 +74,19 @@ async def _snapshot(probe: Probe, session_id: str) -> dict:
 
 
 def _ask_events(snapshot: dict) -> list[dict]:
-    return [event for event in snapshot["events"] if event.get("type") == "ask"]
+    """投影里的 ask 事件对（两类都算），按链序。"""
+    return [
+        event
+        for event in snapshot["events"]
+        if event.get("type") in ("ask", "ask_settled")
+    ]
 
 
 def _chain_asks(probe: Probe, session: Session) -> list[dict]:
     return [
-        event for event in probe.history(session).events() if event["type"] == "ask"
+        event
+        for event in probe.history(session).events()
+        if event["type"] in ("ask", "ask_settled")
     ]
 
 
@@ -100,20 +107,29 @@ async def test_answered_ask_leaves_a_self_contained_settlement(probe: Probe) -> 
     session = await probe.session(model=ASK_MODEL)
 
     await session.send("pick something")
-    ask = await session.watch.expect("ask", where={"state": "pending"}, within=15)
+    ask = await session.watch.expect("ask", within=15)
+    assert ask.data["type"] == "ask"
     assert ask.data["tool_call_id"] == "call_ask"
     assert ask.data["questions"] == ASK_QUESTIONS
-    assert "answer" not in ask.data, "pending 记录没有答案"
+    assert set(ask.data) == {
+        "type",
+        "tool_call_id",
+        "questions",
+        "created_at",
+        "request_id",
+        "session_id",
+        "uuid",
+    }, "提问记录只有地址 + 问题（结算长在另一个类型上）"
 
-    # 挂起态：中途订阅者看到一条 pending（可答的活卡）。
+    # 挂起态：中途订阅者看到那一条 ask（可答的活卡）。
     waiting = await _snapshot(probe, session.session_id)
     assert waiting["status"] == "waiting", waiting
-    assert [(e["tool_call_id"], e["state"]) for e in _ask_events(waiting)] == [
-        ("call_ask", "pending")
+    assert [(e["type"], e["tool_call_id"]) for e in _ask_events(waiting)] == [
+        ("ask", "call_ask")
     ], waiting["events"]
 
     await session.answer(ask, "Flavor: mocha")
-    settled: Event = await session.watch.expect("ask", where={"state": "answered"})
+    settled: Event = await session.watch.expect("ask_settled", within=15)
     assert settled.data["tool_call_id"] == "call_ask"
     assert settled.data["answer"] == "Flavor: mocha", settled.data
     assert settled.data["questions"] == ASK_QUESTIONS, "结算记录自包含"
@@ -124,22 +140,24 @@ async def test_answered_ask_leaves_a_self_contained_settlement(probe: Probe) -> 
         "result"
     ] == "thanks for answering"
 
-    # 答复之后：只有结算记录，没有活的 pending。
+    # 答复之后：只有结算记录，没有活的 ask。
     idle = await _snapshot(probe, session.session_id)
     assert idle["status"] == "idle", idle
     assert [
-        (e["tool_call_id"], e["state"], e["answer"]) for e in _ask_events(idle)
-    ] == [("call_ask", "answered", "Flavor: mocha")], idle["events"]
+        (e["type"], e["tool_call_id"], e["state"], e["answer"])
+        for e in _ask_events(idle)
+    ] == [("ask_settled", "call_ask", "answered", "Flavor: mocha")], idle["events"]
 
-    # 落盘：pending + answered 成对，都不含 null 键。
+    # 落盘：ask + ask_settled 成对，都不含 null 键。
     chain = _chain_asks(probe, session)
-    assert [(e["tool_call_id"], e["state"]) for e in chain] == [
-        ("call_ask", "pending"),
-        ("call_ask", "answered"),
+    assert [(e["type"], e["tool_call_id"]) for e in chain] == [
+        ("ask", "call_ask"),
+        ("ask_settled", "call_ask"),
     ], chain
+    assert chain[1]["state"] == "answered", chain[1]
     assert chain[1]["answer"] == "Flavor: mocha", chain[1]
     assert chain[1]["questions"] == ASK_QUESTIONS, chain[1]
-    assert "answer" not in chain[0], chain[0]
+    assert "state" not in chain[0] and "answer" not in chain[0], chain[0]
     probe.history(session).assert_chain_invariants()
 
 
@@ -159,12 +177,13 @@ async def test_cancelled_ask_settles_without_the_sentinel(probe: Probe) -> None:
     session = await probe.session(model=CANCEL_MODEL)
 
     await session.send("pick something")
-    ask = await session.watch.expect("ask", where={"state": "pending"}, within=15)
+    ask = await session.watch.expect("ask", within=15)
     # 取消是**裸哨兵**（与 TUI 确认页 / ACP 的 decline 同一条回写）：不带
     # `header: ` 前缀——后端据此判「用户取消」而不是「答了某个选项」。
     await session.answer(ask.data["tool_call_id"], CANCEL_TOKEN)
 
-    settled = await session.watch.expect("ask", where={"state": "cancelled"})
+    settled = await session.watch.expect("ask_settled", within=15)
+    assert settled.data["state"] == "cancelled"
     assert settled.data["tool_call_id"] == "call_ask"
     assert "answer" not in settled.data, "取消哨兵不外泄"
     assert settled.data["questions"] == ASK_QUESTIONS
@@ -177,14 +196,14 @@ async def test_cancelled_ask_settles_without_the_sentinel(probe: Probe) -> None:
     ] == "proceeding"
 
     idle = await _snapshot(probe, session.session_id)
-    assert [(e["tool_call_id"], e["state"]) for e in _ask_events(idle)] == [
-        ("call_ask", "cancelled")
+    assert [(e["type"], e["state"]) for e in _ask_events(idle)] == [
+        ("ask_settled", "cancelled")
     ], idle["events"]
 
     chain = _chain_asks(probe, session)
-    assert [(e["state"], "answer" in e) for e in chain] == [
-        ("pending", False),
-        ("cancelled", False),
+    assert [(e["type"], e.get("state"), "answer" in e) for e in chain] == [
+        ("ask", None, False),
+        ("ask_settled", "cancelled", False),
     ], chain
     probe.history(session).assert_chain_invariants()
 
@@ -205,14 +224,13 @@ async def test_interrupted_ask_settles_as_interrupted(probe: Probe) -> None:
     session = await probe.session(model=INTERRUPT_MODEL)
 
     await session.send("pick something")
-    ask = await session.watch.expect("ask", where={"state": "pending"}, within=15)
+    ask = await session.watch.expect("ask", within=15)
     assert (await session.interrupt())["ok"] is True
 
     # 结算先于 `interrupted` 事件到达（ask 的收口在工具收尸里完成，打断事件由
     # runtime 在收口之后发）。
-    settled = await session.watch.expect(
-        "ask", where={"state": "interrupted"}, within=15
-    )
+    settled = await session.watch.expect("ask_settled", within=15)
+    assert settled.data["state"] == "interrupted"
     assert settled.data["tool_call_id"] == ask.data["tool_call_id"]
     assert settled.data["questions"] == ASK_QUESTIONS
     assert "answer" not in settled.data
@@ -220,13 +238,13 @@ async def test_interrupted_ask_settles_as_interrupted(probe: Probe) -> None:
 
     idle = await _snapshot(probe, session.session_id)
     assert idle["status"] == "idle", idle
-    assert [(e["tool_call_id"], e["state"]) for e in _ask_events(idle)] == [
-        ("call_ask", "interrupted")
+    assert [(e["type"], e["state"]) for e in _ask_events(idle)] == [
+        ("ask_settled", "interrupted")
     ], idle["events"]
 
     chain = _chain_asks(probe, session)
-    assert [(e["tool_call_id"], e["state"]) for e in chain] == [
-        ("call_ask", "pending"),
-        ("call_ask", "interrupted"),
+    assert [(e["type"], e["tool_call_id"]) for e in chain] == [
+        ("ask", "call_ask"),
+        ("ask_settled", "call_ask"),
     ], chain
     probe.history(session).assert_chain_invariants()

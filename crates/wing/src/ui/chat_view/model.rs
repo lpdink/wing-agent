@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use ratatui::text::Line;
 
+use crate::protocol::AskEndState;
 use crate::protocol::AskQuestion;
-use crate::protocol::AskState;
 use crate::protocol::ToolExecutionTiming;
 use crate::shared::constants::TOOL_BASH;
 use crate::shared::panels::ask::AskPanel;
@@ -289,7 +289,7 @@ impl ChatView {
     }
 
     /// Settle the **oldest unsettled** Ask cell with this id, or draw a settled
-    /// card from the event's own questions.
+    /// card from the `ask_settled` event's own questions.
     ///
     /// The single settle entry: the live projection and the resume replay both
     /// call it, so "a settled ask looks the same however it arrived" is
@@ -312,16 +312,10 @@ impl ChatView {
         &mut self,
         tool_call_id: &str,
         questions: &[AskQuestion],
-        state: AskState,
+        state: AskEndState,
         answer: Option<&str>,
         at: Option<usize>,
     ) -> AskSettlement {
-        if state.is_pending() {
-            // Routing a pending record here would re-open a live card from a
-            // settled one — the caller owns the pending branch.
-            tracing::debug!(tool_call_id, "pending ask record ignored by settle_ask");
-            return AskSettlement::Skipped;
-        }
         let answer = answer.map(str::to_string);
         for cell in self.cells.iter_mut() {
             if let ChatCell::Ask(msg) = cell.cell()

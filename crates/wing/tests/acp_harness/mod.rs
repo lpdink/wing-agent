@@ -248,7 +248,6 @@ pub fn single_choice_ask(
 ) -> Value {
     json!({
         "type": "ask",
-        "state": "pending",
         "tool_call_id": tool_call_id,
         "questions": [{
             "id": "confirm",
@@ -267,7 +266,6 @@ pub fn single_choice_ask(
 pub fn questions_ask(tool_call_id: &str, questions: Value) -> Value {
     json!({
         "type": "ask",
-        "state": "pending",
         "tool_call_id": tool_call_id,
         "questions": questions,
     })

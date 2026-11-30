@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from wing.db.database import Database
-from wing.event import AskEvent, DoneEvent, TurnResultEvent
+from wing.event import AskEvent, AskSettledEvent, DoneEvent, TurnResultEvent
 from wing.event_bus import event_bus
 from wing.wake import WakeService, WakeUnavailableError
 from wing.wake.model import (
@@ -531,14 +531,29 @@ class TestEventDispatch:
     async def test_settled_ask_does_not_wake(
         self, service: WakeService, ports: FakePorts
     ) -> None:
-        """ask 的**结算记录**不是一次新的提问——只认 state == "pending"。
+        """一次 ask 的**结算记录**不是一次新的提问。
 
-        一条 ask 轮次落两条记录（pending + 结算）；把结算也当唤醒信号，父会话会为
-        同一次提问收到第二条"在等你回答"的信封。
+        一条 ask 轮次落两条不同类型的记录（`ask` + `ask_settled`）；结算是"这次提问
+        怎么收场了"的历史，把它也当唤醒信号，父会话会为同一次提问收到第二条"在等你
+        回答"的信封。
         """
         _session_trigger(service, on_events="ask")
         for state in ("answered", "cancelled", "expired", "interrupted"):
-            service._on_event(_ask(state=state, answer="Color: red"))
+            service._on_event(
+                AskSettledEvent(
+                    session_id=CHILD,
+                    tool_call_id="tc-1",
+                    questions=[
+                        {
+                            "header": "Color",
+                            "question": "Which?",
+                            "options": [{"label": "red"}, {"label": "blue"}],
+                        }
+                    ],
+                    state=state,  # type: ignore[arg-type]
+                    answer="Color: red" if state == "answered" else None,
+                )
+            )
             await _drain()
         assert ports.delivered == []
         assert service.list_triggers(include_finished=True)[0].fire_count == 0

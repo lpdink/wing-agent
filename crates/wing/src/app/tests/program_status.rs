@@ -75,8 +75,6 @@ fn ask_question_event() -> WingEvent {
             multi_select: false,
             options: Vec::new(),
         }],
-        state: crate::protocol::AskState::Pending,
-        answer: None,
         meta: meta(),
     }
 }
@@ -100,8 +98,6 @@ fn ask_single_choice_event() -> WingEvent {
                 },
             ],
         }],
-        state: crate::protocol::AskState::Pending,
-        answer: None,
         meta: meta(),
     }
 }
@@ -291,7 +287,6 @@ fn snapshot_with_a_pending_ask_reports_blocked() {
     let mut app = report_app();
     let events = vec![serde_json::json!({
         "type": "ask",
-        "state": "pending",
         "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-1",
         "questions": [{"id": "q1", "question": "proceed?",
@@ -322,8 +317,6 @@ fn all_whitespace_ask_text_is_dropped_from_the_message() {
             multi_select: false,
             options: Vec::new(),
         }],
-        state: crate::protocol::AskState::Pending,
-        answer: None,
         meta: meta(),
     });
     assert_eq!(

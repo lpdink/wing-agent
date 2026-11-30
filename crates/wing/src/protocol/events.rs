@@ -139,24 +139,21 @@ impl AskQuestion {
     }
 }
 
-/// How an ask round ended — mirror of `wing/event/react.py::AskState`.
+/// How an ask round ended — mirror of `wing/event/react.py::AskEndState`.
 ///
-/// `Pending` is the only state with a live waiter (the ask is still answerable);
-/// the other four are **settlements**: the backend writes one settled record per
-/// ask round, next to the pending record it settles (same `tool_call_id`, same
-/// `questions`, plus the authoritative `answer`). Frontends render the settled
-/// card from that record alone — they never correlate a tool call / tool result
-/// to reconstruct what was asked.
+/// There is no `pending` value: **`pending` is the `ask` event itself**
+/// ([`WingEvent::Ask`]), so "an open round" and "a settled round" are two types
+/// rather than one type with a flag. A settlement is written once per ask round,
+/// next to the `ask` it settles (same `tool_call_id`, same `questions`, plus the
+/// authoritative `answer`); frontends render the finished card from it alone and
+/// never correlate a tool call / tool result to reconstruct what was asked.
 ///
 /// Strict on purpose (same discipline as [`SessionStatus`]): CLI and gateway
 /// ship as one version, so an unknown state is a version mismatch and fails the
 /// decode instead of guessing what the card means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AskState {
-    /// A waiter is registered: the ask is answerable right now.
-    #[default]
-    Pending,
+pub enum AskEndState {
     /// The user answered (for a Bash confirmation: answered with something we
     /// could not parse — the round is over either way).
     Answered,
@@ -166,13 +163,6 @@ pub enum AskState {
     Expired,
     /// The turn was interrupted / the waiter was dropped.
     Interrupted,
-}
-
-impl AskState {
-    /// Whether this record is answerable (`pending` and nothing else).
-    pub fn is_pending(self) -> bool {
-        matches!(self, Self::Pending)
-    }
 }
 
 /// A user input queued in the inbox, as broadcast and projected by snapshots.
@@ -411,19 +401,19 @@ pub enum WingEvent {
         meta: EventMeta,
     },
 
-    /// Agent asks the user a question.
+    /// Agent asks the user a question — the **open** half of an ask round.
     ///
     /// One shape only: `questions[]` (the `AskUserQuestion` wire shape). The
     /// retired single-question `question`/`choices`/`required` form is gone —
     /// a Bash dangerous-command confirmation arrives as one single-select
     /// question like every other ask.
     ///
-    /// **One ask round is two records**: the `pending` one (the question was
-    /// asked) and — when the round ends — a **settled** one carrying `state` +
-    /// `answer`. Both share `tool_call_id` and repeat `questions`, so the
-    /// settled record is self-contained: a frontend renders the finished card
-    /// from it alone. `state` defaults to `pending`, which is what a record
-    /// written before this field existed reads back as.
+    /// **One ask round is two records of two types**: this one (the question was
+    /// asked, the waiter is open) and, when the round ends, [`WingEvent::AskSettled`].
+    /// Both share `tool_call_id`; the settlement repeats `questions` so it is
+    /// self-contained. The settlement is a separate type on purpose: `ask` keeps
+    /// the shape it has always had, and "open" vs "settled" is not a field any
+    /// producer can get wrong.
     #[serde(rename = "ask")]
     Ask {
         /// Correlation id — echo back via send_message to resolve this ask's
@@ -437,14 +427,27 @@ pub enum WingEvent {
         /// an empty reply (an invalid option) or leaving the turn to the
         /// feedback timeout.
         questions: Vec<AskQuestion>,
-        /// `pending` = still answerable; anything else is a settlement.
-        /// Required: every producer states it (`wire_dump` never strips a string),
-        /// so an absent key is a version mismatch, not "assume pending".
-        state: AskState,
+        #[serde(flatten)]
+        meta: EventMeta,
+    },
+
+    /// How an ask round ended — the **settled** half of the pair.
+    ///
+    /// Self-contained: repeats the questions, so a frontend renders the finished
+    /// record from this event alone (`state` + `answer` + `questions`).
+    #[serde(rename = "ask_settled")]
+    AskSettled {
+        /// The id of the `ask` this settles (one settlement per round; a Bash
+        /// confirmation that re-asks reuses the id, so pairing walks the chain).
+        tool_call_id: String,
+        /// The questions this round asked (the record renders on its own).
+        questions: Vec<AskQuestion>,
+        /// How it ended. Required and strict: there is no `pending` value —
+        /// `pending` *is* the `ask` event.
+        state: AskEndState,
         /// The user's reply, verbatim (possibly still carrying the panel's
         /// `header: ` prefix). Only `answered` carries one: the cancel sentinel
-        /// is internal and never leaks here. Absent (or null) = no reply — which
-        /// is also what a settled record written before this field reads back as.
+        /// is internal and never leaks here, so absent = no reply.
         answer: Option<String>,
         #[serde(flatten)]
         meta: EventMeta,
@@ -752,6 +755,7 @@ impl WingEvent {
             Self::ToolCallResult { .. } => "tool_call_result",
             Self::LlmCallMetrics { .. } => "llm_call_metrics",
             Self::Ask { .. } => "ask",
+            Self::AskSettled { .. } => "ask_settled",
             Self::Done { .. } => "done",
             Self::TurnStarted { .. } => "turn_started",
             Self::UserMessageAccepted { .. } => "user_message_accepted",
@@ -791,6 +795,7 @@ impl WingEvent {
             | Self::ToolCallResult { meta, .. }
             | Self::LlmCallMetrics { meta, .. }
             | Self::Ask { meta, .. }
+            | Self::AskSettled { meta, .. }
             | Self::Done { meta, .. }
             | Self::TurnStarted { meta, .. }
             | Self::UserMessageAccepted { meta, .. }
@@ -1874,36 +1879,57 @@ mod tests {
         }
     }
 
-    /// An ask round's settlement contract: `state` is required and its vocabulary
-    /// is strict; `answer` is optional (only `answered` carries one).
+    /// An ask round is two event types: `ask` (open) and `ask_settled` (how it
+    /// ended, with the verbatim answer). `ask` carries no settlement fields, and
+    /// the settlement's `state` is required with a strict four-value vocabulary —
+    /// there is no `pending`, because open *is* `ask`.
     #[test]
-    fn ask_settlement_shape_is_required_and_strict() {
-        // Every documented state decodes (explicit null answer = absent).
+    fn ask_and_ask_settled_are_two_shapes() {
+        // The open half: no `state`, no `answer` — and a stray one is not silently
+        // swallowed into a settlement.
+        let open = r#"{
+            "type": "ask",
+            "tool_call_id": "tc-ask",
+            "questions": [{"id": "q1", "question": "proceed?"}],
+            "created_at": "2026-01-01T00:00:00",
+            "request_id": "req-ask"
+        }"#;
+        match serde_json::from_str::<WingEvent>(open).unwrap() {
+            WingEvent::Ask {
+                tool_call_id,
+                questions,
+                ..
+            } => {
+                assert_eq!(tool_call_id, "tc-ask");
+                assert_eq!(questions.len(), 1);
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+
+        // Every documented settlement state decodes (explicit null answer = absent).
         for (raw, expected) in [
-            ("pending", AskState::Pending),
-            ("answered", AskState::Answered),
-            ("cancelled", AskState::Cancelled),
-            ("expired", AskState::Expired),
-            ("interrupted", AskState::Interrupted),
+            ("answered", AskEndState::Answered),
+            ("cancelled", AskEndState::Cancelled),
+            ("expired", AskEndState::Expired),
+            ("interrupted", AskEndState::Interrupted),
         ] {
             let json = format!(
-                r#"{{"type": "ask", "tool_call_id": "tc", "questions": [],
+                r#"{{"type": "ask_settled", "tool_call_id": "tc", "questions": [],
                      "state": "{raw}", "answer": null,
                      "created_at": "2026-01-01T00:00:00", "request_id": "req"}}"#
             );
             match serde_json::from_str::<WingEvent>(&json).unwrap() {
-                WingEvent::Ask { state, answer, .. } => {
+                WingEvent::AskSettled { state, answer, .. } => {
                     assert_eq!(state, expected, "raw {raw:?}");
                     assert_eq!(answer, None);
-                    assert_eq!(state.is_pending(), expected == AskState::Pending);
                 }
-                other => panic!("expected Ask, got {other:?}"),
+                other => panic!("expected AskSettled, got {other:?}"),
             }
         }
 
-        // A settled record carries the verbatim answer.
+        // A settlement carries the verbatim answer and repeats the questions.
         let settled = r#"{
-            "type": "ask",
+            "type": "ask_settled",
             "tool_call_id": "tc-ask",
             "questions": [{"id": "q1", "question": "proceed?"}],
             "state": "answered",
@@ -1912,24 +1938,33 @@ mod tests {
             "request_id": "req-ask"
         }"#;
         match serde_json::from_str::<WingEvent>(settled).unwrap() {
-            WingEvent::Ask { state, answer, .. } => {
-                assert_eq!(state, AskState::Answered);
+            WingEvent::AskSettled {
+                state,
+                answer,
+                questions,
+                ..
+            } => {
+                assert_eq!(state, AskEndState::Answered);
                 assert_eq!(answer.as_deref(), Some("Proceed: y"));
+                assert_eq!(questions.len(), 1);
             }
-            other => panic!("expected Ask, got {other:?}"),
+            other => panic!("expected AskSettled, got {other:?}"),
         }
 
         // Unknown state = version mismatch, not "guess what the card means".
         let future = settled.replace("\"answered\"", "\"abandoned\"");
         assert!(serde_json::from_str::<WingEvent>(&future).is_err());
 
-        // So is a frame without `state`: every producer states it, so an absent
-        // key means the two sides disagree about the type.
+        // `pending` is not a settlement (it is the `ask` event itself).
+        let pending = settled.replace("\"answered\"", "\"pending\"");
+        assert!(serde_json::from_str::<WingEvent>(&pending).is_err());
+
+        // Nor is a settlement without `state`: every producer states it.
         let mut bare: serde_json::Value = serde_json::from_str(settled).unwrap();
         bare.as_object_mut().unwrap().remove("state");
         assert!(
             serde_json::from_value::<WingEvent>(bare).is_err(),
-            "an ask frame without `state` must fail to decode"
+            "an ask_settled frame without `state` must fail to decode"
         );
     }
 

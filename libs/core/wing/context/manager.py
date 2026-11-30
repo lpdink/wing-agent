@@ -915,15 +915,15 @@ class ContextManager:
         - 仅事实类事件（`FACT_EVENTS`，与 persist 标记同处一文件）下发；
           存量日志里已写入的孪生记录（tool_call_result / llm_call_metrics）
           能加载进链但不在集合中，自然不下发；
-        - `AskEvent` 分两种：**结算态（state != pending）一律下发**——它是"这条 ask
-          怎么收场的"的权威事实，前端据它渲染已结算卡（问答记录 / 取消 / 超时）；
-          `pending` 仍按 `pending_ask_ids` 过滤（只下发仍挂起的提问，回它一个活卡是
-          对的；`None` = 调用方没给待答集合，一条 pending 都不下发）。
+        - `ask`（提问）与 `ask_settled`（一次 ask 的收场）是**两种事件类型**：
+          结算记录一律下发——它是"这条 ask 怎么收场的"的权威事实，前端据它渲染已
+          结算卡（问答记录 / 取消 / 超时）；`ask` 按 `pending_ask_ids` 过滤（只下发仍
+          挂起的提问，回它一个活卡是对的；`None` = 调用方没给待答集合，一条都不下发）。
 
-        **pending 只下发该 `tool_call_id` 的最后一笔记录**：Bash 危险命令确认的重问
-        复用同一个 id，链上是 `pending → answered → pending → answered`，waiter 集合
-        只有键（不看轮次）——不做这一层，前端会把上一轮那条已被结算取代的 pending
-        当成还在挂的提问，注册出一个答完的幽灵面板。
+        **`ask` 只下发该 `tool_call_id` 的最后一笔记录**：Bash 危险命令确认的重问
+        复用同一个 id，链上是 `ask → ask_settled → ask → ask_settled`，waiter 集合
+        只有键（不看轮次）——不做这一层，前端会把上一轮那条已被结算取代的提问
+        当成还在挂的，注册出一个答完的幽灵面板。
 
         已知边界：崩溃残留的 pending ask（进程被杀，pending 记录后面没有结算记录）
         不可见——链上那条 pending 不在 waiter 集合里。读路径不写盘（不补写结算）。
@@ -945,7 +945,7 @@ class ContextManager:
                 continue
             if e.type not in FACT_EVENTS:
                 continue
-            if isinstance(e, AskEvent) and e.state == "pending":
+            if isinstance(e, AskEvent):
                 if pending_ask_ids is None or e.tool_call_id not in pending_ask_ids:
                     continue
                 if last_ask[e.tool_call_id] != index:

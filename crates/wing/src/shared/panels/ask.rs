@@ -37,8 +37,8 @@ use crossterm::event::KeyModifiers;
 use super::PageKind;
 use super::SelectionPanel;
 use super::wrap_index;
+use crate::protocol::AskEndState;
 use crate::protocol::AskQuestion;
-use crate::protocol::AskState;
 use crate::shared::text_edit;
 use crate::shared::text_edit::EditOp;
 
@@ -108,18 +108,18 @@ pub struct AskPanel {
     pub confirm_cursor: usize,
     /// Terminal switch: set once the panel can no longer take keys (answered /
     /// submitted / cancelled). It says *that* the panel is over, not *how* — read
-    /// [`Self::state`] for the authoritative settlement (three of the four
+    /// [`Self::settled`] for the authoritative settlement (three of the four
     /// settlements map onto `Cancelled` here).
     pub finished: Option<PanelFinish>,
-    /// Authoritative settlement carried by the settling event (`Pending` = still
-    /// live, or finished locally and its record has not landed yet).
+    /// Authoritative settlement, once its `ask_settled` record has landed
+    /// (`None` = still live, or finished locally with the record in flight).
     ///
     /// This — not [`Self::finished`] — is what pairs a settlement with the
     /// **oldest unsettled card** of a `tool_call_id`: a Bash confirmation
     /// re-asks under the same id, and a locally submitted card is already
     /// `finished` while it still awaits the backend's record.
-    pub state: AskState,
-    /// The user's reply, verbatim (only for [`AskState::Answered`]).
+    pub settled: Option<AskEndState>,
+    /// The user's reply, verbatim (only for [`AskEndState::Answered`]).
     pub answer: Option<String>,
 }
 
@@ -141,34 +141,29 @@ impl AskPanel {
             current: 0,
             confirm_cursor: 0,
             finished: None,
-            state: AskState::Pending,
+            settled: None,
             answer: None,
         }
     }
 
-    /// Record the authoritative settlement carried by an `ask` event.
+    /// Record the authoritative settlement carried by an `ask_settled` event.
     ///
     /// `finished` follows the state so every existing "terminal ⇒ ignore keys"
-    /// path keeps working; `state` / `answer` are what the renderer reads (a
+    /// path keeps working; `settled` / `answer` are what the renderer reads (a
     /// locally submitted panel renders the same record shape, from its own
     /// answers, until this lands).
-    pub fn settle(&mut self, state: AskState, answer: Option<String>) {
-        if state.is_pending() {
-            // A pending record never settles anything; `ChatView::settle_ask`
-            // already rejects it, this keeps the method total.
-            return;
-        }
+    pub fn settle(&mut self, state: AskEndState, answer: Option<String>) {
         self.finished = Some(match state {
-            AskState::Answered => PanelFinish::Submitted,
+            AskEndState::Answered => PanelFinish::Submitted,
             _ => PanelFinish::Cancelled,
         });
-        self.state = state;
+        self.settled = Some(state);
         self.answer = answer;
     }
 
-    /// Whether a settlement event has claimed this panel yet.
+    /// Whether a settlement record has claimed this panel yet.
     pub fn is_settled(&self) -> bool {
-        !self.state.is_pending()
+        self.settled.is_some()
     }
 
     /// The text to surface in a desktop notification, if any.

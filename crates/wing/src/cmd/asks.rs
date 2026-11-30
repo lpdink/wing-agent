@@ -238,9 +238,9 @@ fn collect_asks(events: Vec<serde_json::Value>) -> Result<Vec<PendingAsk>> {
     Ok(asks)
 }
 
-/// The answerable asks of an event: `state == pending` and nothing else.
+/// The answerable asks of an event: `ask` and nothing else.
 ///
-/// A settled record (answered / cancelled / expired / interrupted) is the
+/// An `ask_settled` record (answered / cancelled / expired / interrupted) is the
 /// **history** of an ask round — reporting it here would hand out a
 /// `tool_call_id` that resolves no waiter.
 fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
@@ -248,9 +248,8 @@ fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
         WingEvent::Ask {
             tool_call_id,
             questions,
-            state,
             ..
-        } if state.is_pending() => Some(PendingAsk {
+        } => Some(PendingAsk {
             tool_call_id: tool_call_id.clone(),
             questions: questions.clone(),
         }),
@@ -308,7 +307,6 @@ mod tests {
     fn ask_event_value() -> serde_json::Value {
         json!({
             "type": "ask",
-            "state": "pending",
             "session_id": "s1",
             "created_at": "2026-10-10T22:06:26.935654",
             "request_id": "req-1",
@@ -328,30 +326,39 @@ mod tests {
         })
     }
 
-    /// 结算记录不是待答：`wing asks` 只认 `state == pending`（其余状态是这条 ask
-    /// 的历史，它们的 `tool_call_id` 已经解析不到任何 waiter）。
+    /// 结算记录不是待答：它们是另一支事件类型（`ask_settled`），`wing asks` 只认
+    /// `ask`——结算记录的 `tool_call_id` 已经解析不到任何 waiter。
     #[test]
     fn collect_asks_skips_settled_records() {
-        let mut settled = ask_event_value();
-        settled["state"] = json!("answered");
-        settled["answer"] = json!("verify: yes");
-        let mut cancelled = ask_event_value();
-        cancelled["tool_call_id"] = json!("call_cancelled");
-        cancelled["state"] = json!("cancelled");
+        let settled = |state: &str| {
+            json!({
+                "type": "ask_settled",
+                "tool_call_id": "call_settled",
+                "questions": [{
+                    "id": "q1",
+                    "header": "verify",
+                    "question": "Proceed with the manual verification?",
+                    "multiSelect": false,
+                    "options": [{"label": "yes"}, {"label": "no"}]
+                }],
+                "state": state,
+                "answer": if state == "answered" { json!("verify: yes") } else { serde_json::Value::Null },
+                "created_at": "2026-10-10T12:00:00",
+                "request_id": "req-asks",
+            })
+        };
 
         let asks = collect_asks(vec![
-            settled,
-            cancelled,
-            ask_event_value(), // 仍挂着的那条（没有 state 键 ⇒ pending）
+            settled("answered"),
+            settled("cancelled"),
+            ask_event_value(), // 仍挂着的那条
         ])
         .expect("known types must decode");
         assert_eq!(asks.len(), 1, "{asks:?}");
         assert_eq!(asks[0].tool_call_id, "call_fake_ask_1");
 
         // 只有结算记录时报告「没有待答」。
-        let mut only_settled = ask_event_value();
-        only_settled["state"] = json!("expired");
-        assert!(collect_asks(vec![only_settled]).unwrap().is_empty());
+        assert!(collect_asks(vec![settled("expired")]).unwrap().is_empty());
     }
 
     #[test]
@@ -384,7 +391,6 @@ mod tests {
         // ask 缺 tool_call_id（必填字段漂移）。
         let drifted_ask = json!({
             "type": "ask",
-            "state": "pending",
             "session_id": "s1",
             "created_at": "2026-10-10T22:06:26.935654",
             "request_id": "req-1",

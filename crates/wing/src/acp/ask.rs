@@ -92,30 +92,21 @@ const FREE_FORM_HINT: &str = "Type your answer";
 ///
 /// `None` = 不可应答，两个判据：
 ///
-/// - **非 pending**（`answered` / `cancelled` / `expired` / `interrupted`）：
-///   结算是历史记录，不是交互请求——ACP 没有"历史卡片"的概念，一条结算记录
-///   在客户端侧只是噪声；
+/// - `ask_settled`（answered / cancelled / expired / interrupted）：结算记录是
+///   历史，不是交互请求——ACP 没有"历史卡片"的概念，它在客户端侧只是噪声；
 /// - 空 `tool_call_id`：后端 `ToolContext::ask_feedback` 恒注入非空 id
 ///   （`_current_tool_call_id.get() or uuid.uuid4().hex`，`agent/core.py`），
 ///   空 id 只可能来自异常来源——回不了 waiter，跳过而不是瞎答（已记日志）。
 pub fn classify(event: &WingEvent) -> Option<(&str, &[AskQuestion])> {
+    // `ask_settled` 是另一支变体，天然落不到这里：结算是历史记录，不是交互请求。
     let WingEvent::Ask {
         tool_call_id,
         questions,
-        state,
         ..
     } = event
     else {
         return None;
     };
-    if !state.is_pending() {
-        tracing::debug!(
-            tool_call_id,
-            state = ?state,
-            "acp: settled ask record ignored (not an interaction)"
-        );
-        return None;
-    }
     if tool_call_id.is_empty() {
         tracing::warn!("acp: ask event without a tool_call_id; dropped (cannot route an answer)");
         return None;
@@ -644,7 +635,6 @@ mod tests {
     fn questions_ask() -> WingEvent {
         event(json!({
             "type": "ask",
-            "state": "pending",
             "tool_call_id": "tc_ask",
             "questions": [
                 {"id": "theme", "header": "配色", "question": "选一个配色",
@@ -852,7 +842,7 @@ mod tests {
 
         // 空 tool_call_id：回不了 waiter，跳过。
         let empty_id = event(json!({
-            "type": "ask", "state": "pending", "tool_call_id": "",
+            "type": "ask", "tool_call_id": "",
             "questions": [{"id": "q", "question": "?"}],
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
@@ -866,14 +856,16 @@ mod tests {
     }
 
     /// 结算记录（answered / cancelled / expired / interrupted）不是交互请求：
-    /// ACP 没有"历史卡片"的概念，它们只是噪声——`classify` 一律拒绝。
+    /// 它们是另一支事件类型（`ask_settled`），ACP 没有"历史卡片"的概念，
+    /// 所以 `classify` 一律拒绝。
     #[test]
     fn classify_rejects_settled_records() {
         for state in ["answered", "cancelled", "expired", "interrupted"] {
             let settled = event(json!({
-                "type": "ask", "state": "pending", "tool_call_id": "tc_ask",
+                "type": "ask_settled", "tool_call_id": "tc_ask",
                 "questions": [{"id": "q", "question": "?"}],
-                "state": state, "answer": if state == "answered" { json!("q: yes") } else { serde_json::Value::Null },
+                "state": state,
+                "answer": if state == "answered" { json!("q: yes") } else { serde_json::Value::Null },
                 "created_at": "c", "session_id": "s1", "request_id": "r",
             }));
             assert!(
@@ -899,7 +891,7 @@ mod tests {
         // 不可应答的事件 → None。
         assert!(default_answer(&text_event()).is_none());
         let empty_id = event(json!({
-            "type": "ask", "state": "pending", "tool_call_id": "",
+            "type": "ask", "tool_call_id": "",
             "questions": [{"id": "q", "question": "?"}],
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
@@ -963,7 +955,7 @@ mod tests {
     #[test]
     fn elicitation_message_is_the_question_or_a_count() {
         let single = event(json!({
-            "type": "ask", "state": "pending", "tool_call_id": "tc", "questions": [
+            "type": "ask", "tool_call_id": "tc", "questions": [
                 {"id": "q", "header": "", "question": "只问一句"}
             ],
             "created_at": "c", "session_id": "s1", "request_id": "r",
@@ -978,7 +970,7 @@ mod tests {
     #[tokio::test]
     async fn an_ask_without_questions_cancels_without_any_request() {
         let event = event(json!({
-            "type": "ask", "state": "pending", "tool_call_id": "tc_empty", "questions": [],
+            "type": "ask", "tool_call_id": "tc_empty", "questions": [],
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
         let mock = ScriptedAsk::new();
@@ -1091,7 +1083,6 @@ mod tests {
     fn free_text_first_ask() -> WingEvent {
         event(json!({
             "type": "ask",
-            "state": "pending",
             "tool_call_id": "tc_ff",
             "questions": [
                 {"id": "name", "header": "名字", "question": "叫什么名字"},

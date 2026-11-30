@@ -197,17 +197,6 @@ class AskQuestion(BaseModel):
     options: list[AskOption] = Field(default_factory=list)
 
 
-#: 一次 ask 轮次的权威状态。`pending` 是唯一"还等着人"的形态；其余四个都是结算态
-#: ——它们与 pending 记录成对落盘（同 tool_call_id、同 questions），让"这条 ask 怎么
-#: 收场的"成为链上的事实，而不是前端从 tool_calls / 工具结果反推的猜测。
-#:
-#: - answered    用户答了（含 Bash 确认答了但选项不认识——那是「这轮 ask 结束了」）
-#: - cancelled   用户点了取消（``ASK_CANCEL_TOKEN`` 哨兵，原文不外泄）
-#: - expired     等到 ``FEEDBACK_TIMEOUT`` 超时
-#: - interrupted 轮次被打断 / waiter 被丢弃
-AskState = Literal["pending", "answered", "cancelled", "expired", "interrupted"]
-
-
 class AskEvent(WingEvent):
     """一次提问（Bash 危险命令确认与 AskUserQuestion 工具共用同一形状）。
 
@@ -216,11 +205,10 @@ class AskEvent(WingEvent):
     面板，回复文本为 `header: answer` 逐行（多选 = 逗号连接的选项 label 原文；
     确认页 Cancel 发 ``ASK_CANCEL_TOKEN`` 哨兵）。
 
-    **一次 ask 轮次落两条记录**：``state="pending"``（提问的事实，即时落盘）+
-    一条结算记录（``state`` 为四个结算态之一，由 ``WingAgent.ask_feedback`` 的退出
-    路径发，每条轮次恰好一条）。结算记录刻意再带一份 ``questions``：它必须**自包含**
-    ——前端只凭一条记录就能画出问题与答案，不必回头找 pending 记录配对（那等于把
-    耦合换个地方）。pending 记录不被改写（append-only：它是"当时确实提问了"的事实）。
+    **一次 ask 轮次落两条记录**：本类（"当时确实提问了"，waiter 挂着）+
+    :class:`AskSettledEvent`（"这次 ask 怎么收场的"，带权威答案）。两者同
+    ``tool_call_id``；结算不再往本类上加字段——新字段只出现在新类型上，旧记录
+    的形状与含义因此保持不变。
     """
 
     type: Literal["ask"] = "ask"
@@ -228,12 +216,31 @@ class AskEvent(WingEvent):
     # 对应的 feedback waiter（并发 ask 场景下区分回复归属）。
     tool_call_id: str = ""
     questions: list[dict]
-    # 必填语义：**每个产出方都写它**，线上一律带这个键（Rust 侧无缺省值，缺键 =
-    # 版本错配）。落盘模型上留缺省值 `pending` 是为了**加载路径**：链载入逐条容错，
-    # 读不回来的记录会被跳过，而后续记录的 parent_uuid 仍指向它 —— trace_chain 就
-    # 在那里断掉（前缀整段丢失 + 后续工具消息成孤儿）。改动前写下的记录没有这个键，
-    # 让字段必填会把它们从活跃链上抹掉，而不是"拒绝一个不支持的版本"。
-    state: AskState = "pending"
+
+
+#: 一次 ask 轮次的**收场方式**（结算态）。刻意不含 `pending`：还没收场的那条就是
+#: :class:`AskEvent` 本身——非法状态在类型上不可表示。
+#:
+#: - answered    用户答了（含 Bash 确认答了但选项不认识——那是「这轮 ask 结束了」）
+#: - cancelled   用户点了取消（``ASK_CANCEL_TOKEN`` 哨兵，原文不外泄）
+#: - expired     等到 ``FEEDBACK_TIMEOUT`` 超时
+#: - interrupted 轮次被打断 / waiter 被丢弃
+AskEndState = Literal["answered", "cancelled", "expired", "interrupted"]
+
+
+class AskSettledEvent(WingEvent):
+    """一次 ask 轮次的结算记录（与 :class:`AskEvent` 成对）。
+
+    刻意再带一份 ``questions``：结算记录必须**自包含**——前端只凭这一条就能渲染
+    出问题与答案，不必回头找 ``ask`` 记录配对（那等于把耦合换个地方）。
+    ``ask`` 记录不被改写（append-only：它是"当时确实提问了"的事实）。
+    """
+
+    type: Literal["ask_settled"] = "ask_settled"
+    tool_call_id: str = ""
+    questions: list[dict]
+    # 收场方式（必填；没有 pending，pending 就是 AskEvent）。
+    state: AskEndState
     # 用户答复原文（仅 answered 时非 None；逐字，可能含 `header: ` 前缀）。
     # cancelled 的哨兵不外泄，expired / interrupted 没有答复。
     answer: str | None = None
