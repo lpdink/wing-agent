@@ -251,26 +251,30 @@ pub fn replay_messages(
                 }
 
                 // Tool calls.
-                let mut ask_calls_here: Vec<String> = Vec::new();
+                let mut call_ids: Vec<String> = Vec::new();
                 for tc in tool_calls.unwrap_or_default() {
                     if tc.name == TOOL_ASK {
                         // 一张 ask 只留一张卡：AskUserQuestion 的工具卡在两条路径
                         // 都不出现（它的卡来自 ask 事件）。
                         ask_calls.insert(tc.id.clone());
-                        ask_calls_here.push(tc.id);
+                        call_ids.push(tc.id);
                         continue;
                     }
                     let block = ToolCallBlock::new(
                         tc.name,
                         tc.arguments.unwrap_or(serde_json::Value::Null),
-                        tc.id,
+                        tc.id.clone(),
                     );
+                    call_ids.push(tc.id);
                     chat.push(ChatCell::ToolCall(block));
                 }
-                // The ask cards of this message belong right after **all** of its
-                // tool cells: live pushes them when the ask events arrive, which
-                // is once every call of the message has been drawn.
-                for tool_call_id in ask_calls_here {
+                // Where this message's cells end — the ask cards of **any** of its
+                // calls belong there: live pushes a card when the ask event
+                // arrives, i.e. once every call of the message has been drawn.
+                // Any tool can ask (`ctx.ask_feedback` is part of the tool context),
+                // so this is recorded per call rather than only for the one tool
+                // that asks by name; an anchor nothing claims is inert.
+                for tool_call_id in call_ids {
                     anchors.record(&tool_call_id, chat.len());
                 }
             }
@@ -935,6 +939,7 @@ mod tests {
         let mut chat = ChatView::new();
         let mut events = vec![json!({
             "type": "ask",
+            "state": "pending",
             "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-meta",
             "questions": [{
@@ -972,7 +977,7 @@ mod tests {
                 "new_text": "x", "tool_call_id": "tc-e",
             }),
             json!({
-                "type": "ask", "tool_call_id": "ask-1",
+                "type": "ask", "state": "pending", "tool_call_id": "ask-1",
                 "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
                 "questions": [{"id": "q1", "question": "continue?"}],
             }),

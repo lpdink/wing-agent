@@ -873,6 +873,7 @@ fn test_sync_clears_stale_ask_panels_before_replay() {
     // it) and re-registered.
     let events = vec![serde_json::json!({
         "type": "ask",
+        "state": "pending",
         "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-live",
         "questions": [{"id": "q1", "question": "proceed?",
@@ -1217,6 +1218,7 @@ fn test_sync_replays_pending_ask_answerable() {
     let mut app = test_app();
     let events = vec![serde_json::json!({
         "type": "ask",
+        "state": "pending",
         "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-1",
         "questions": [{"id": "q1", "question": "proceed?", "options": [{"label": "y"}, {"label": "n"}]}],
@@ -1336,6 +1338,7 @@ fn test_sync_replays_a_pending_ask_as_an_answerable_panel() {
     let mut app = test_app();
     let events = vec![serde_json::json!({
         "type": "ask",
+        "state": "pending",
         "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
         "tool_call_id": "ask-2",
         "questions": [{
@@ -1996,6 +1999,7 @@ fn a_remote_tool_result_releases_its_ask_while_other_asks_remain() {
         app.handle_event(user_input_event(
             "ask",
             json!({
+                "state": "pending",
                 "tool_call_id": id,
                 "questions": [{
                     "id": "q1",
@@ -2334,6 +2338,116 @@ fn a_settled_ask_renders_identically_live_and_from_replay() {
             && text.find("? Flavor") < text.find("Here you go."),
         "the record stays where it was asked: {text}"
     );
+}
+
+#[test]
+fn a_bash_confirmation_card_lands_where_live_drew_it() {
+    // A dangerous-command confirmation is an ask on the **Bash** call's id, so its
+    // card has to find that call's chain position too — otherwise the resumed
+    // transcript puts the confirmation after everything that followed it.
+    let bash_questions = || {
+        serde_json::from_value::<Vec<AskQuestion>>(serde_json::json!([{
+            "id": "dangerous_command",
+            "header": "Dangerous command",
+            "question": "Proceed?",
+            "multiSelect": false,
+            "options": [{"label": "y"}, {"label": "n"}],
+        }]))
+        .expect("question fixture")
+    };
+    let mut live = test_app();
+    live.handle_event(WingEvent::Text {
+        content: "Checking the command.".into(),
+        meta: event_meta(),
+    });
+    live.handle_event(WingEvent::ToolCall {
+        tool_name: "Bash".into(),
+        tool_args: serde_json::json!({"command": "rm -rf /tmp/x"}),
+        tool_call_id: "call_bash".into(),
+        meta: event_meta(),
+    });
+    live.handle_event(WingEvent::Ask {
+        tool_call_id: "call_bash".into(),
+        questions: bash_questions(),
+        state: AskState::Pending,
+        answer: None,
+        meta: event_meta(),
+    });
+    live.handle_event(WingEvent::Ask {
+        tool_call_id: "call_bash".into(),
+        questions: bash_questions(),
+        state: AskState::Answered,
+        answer: Some("Dangerous command: y".into()),
+        meta: event_meta(),
+    });
+    live.handle_event(WingEvent::ToolCallResult {
+        tool_name: "Bash".into(),
+        tool_args: serde_json::json!({"command": "rm -rf /tmp/x"}),
+        tool_call_id: "call_bash".into(),
+        tool_result: "done".into(),
+        tool_success: true,
+        model: String::new(),
+        tool_media: Vec::new(),
+        meta: event_meta(),
+    });
+    live.handle_event(WingEvent::Text {
+        content: "Removed.".into(),
+        meta: event_meta(),
+    });
+
+    let settled = serde_json::json!({
+        "type": "ask",
+        "state": "answered",
+        "tool_call_id": "call_bash",
+        "questions": serde_json::to_value(bash_questions()).unwrap(),
+        "answer": "Dangerous command: y",
+        "created_at": "2026-01-01T00:00:00",
+        "request_id": "req-fixture",
+    });
+    let mut replayed = test_app();
+    replayed.handle_event(sync_event(
+        vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": "Checking the command.",
+                "tool_calls": [{
+                    "id": "call_bash",
+                    "name": "Bash",
+                    "arguments": {"command": "rm -rf /tmp/x"},
+                }],
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_bash",
+                "content": "done",
+            }),
+            serde_json::json!({"role": "assistant", "content": "Removed."}),
+        ],
+        None,
+        Vec::new(),
+        vec![settled],
+        None,
+    ));
+
+    // Both lanes: text, Bash card, confirmation record, follow-up text.
+    assert_eq!(
+        cell_kinds(&live),
+        vec!["assistant", "tool_call", "ask", "assistant"]
+    );
+    assert_eq!(cell_kinds(&replayed), cell_kinds(&live));
+    assert_eq!(
+        transcript_lines(&mut replayed),
+        transcript_lines(&mut live),
+        "the confirmation record sits in the same place in both lanes"
+    );
+    assert!(
+        app_has_no_panels(&replayed),
+        "a settled ask is not answerable"
+    );
+}
+
+fn app_has_no_panels(app: &App) -> bool {
+    app.ask_panels.is_empty()
 }
 
 #[test]
