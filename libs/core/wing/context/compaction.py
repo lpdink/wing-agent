@@ -224,7 +224,7 @@ def _compact_block(tag: str, body: str) -> str:
     return f"<{tag}>\n{body}\n</{tag}>"
 
 
-def _last_user_text(window: list[Message]) -> str | None:
+def _last_user_text(interval: list[Message]) -> str | None:
     """区间内最后一条**用户原话**（机器生成的 user 消息不算）。
 
     两类 user 消息跳过：压缩节点（单轮长任务再压一次时区间首条就是上一轮节点，把它当
@@ -232,7 +232,7 @@ def _last_user_text(window: list[Message]) -> str | None:
     schema 清单）。判据按**正文前缀**：它不依赖链根位置，节点哪天不在链根也不会漏。
     正文无文本（纯图 / 纯空白）的同样跳过——没有原话可留。
     """
-    for message in reversed(window):
+    for message in reversed(interval):
         if message.role != "user":
             continue
         content = message.content or ""
@@ -243,20 +243,21 @@ def _last_user_text(window: list[Message]) -> str | None:
     return None
 
 
-def build_compact_node(window: list[Message], summary: str) -> str:
+def build_compact_node(interval: list[Message], summary: str) -> str:
     """压缩节点的完整正文（压缩区间 + 本轮摘要）。
 
-    last-user 槽的继承只可能来自窗口**第一条**：压缩节点恒为链根，换入 / 手动压缩 /
-    fork / 冷加载都让它成为根。区间里有真实原话时替换、没有时沿用上一节点的同名块。
+    ``interval`` 是压缩区间**不含 system** 的消息序列（`do_compact` 负责过滤）：槽位只看
+    区间里发生过什么。last-user 槽的继承只可能来自区间**第一条**——压缩节点恒为链根，
+    换入 / 手动压缩 / fork / 冷加载都让它成为根。区间里有原话时替换、没有时沿用同名块。
     """
-    previous = window[0] if window and is_compact_node(window[0]) else None
+    previous = interval[0] if interval and is_compact_node(interval[0]) else None
     inherited = (
         parse_last_user_slot(previous.content or "") if previous is not None else None
     )
     return render_compact_node(
         summary,
-        _last_user_text(window) or inherited,
-        collect_file_ops(window),
+        _last_user_text(interval) or inherited,
+        collect_file_ops(interval),
     )
 
 
@@ -432,7 +433,8 @@ class Compactor:
     # ── 压缩执行 ────────────────────────────────
 
     def _extract_compact_result(self, text: str) -> str:
-        if match := re.search(r"<summary>(.*?)</summary>", text, re.DOTALL):
+        pattern = rf"<{_COMPACT_SUMMARY_TAG}>(.*?)</{_COMPACT_SUMMARY_TAG}>"
+        if match := re.search(pattern, text, re.DOTALL):
             return match.group(1).strip()
         raise RuntimeError("can't extract summary")
 
@@ -520,10 +522,10 @@ class Compactor:
         prompt（BAN + BODY [+ 指令块] + FORMAT）被追加为最后一条 user message。
         工具调用在响应中被静默忽略。
 
-        返回值的 content 是**完整的节点正文**（模板渲染，见 `render_compact_node`）：
+        返回值的 content 是**完整的节点正文**（模板渲染，见 `build_compact_node`）：
         自动压缩与手动压缩都用它，节点形状因此天然一致。槽位全部从 full_messages
-        现场推导——last-user 取区间内最后一条真实 user 消息（跳过压缩节点自身），
-        没有则沿用上一节点的同名块；文件清单只取本轮窗口。
+        现场推导——last-user 取区间内最后一条用户原话（跳过压缩节点与 System Reminder），
+        没有则沿用上一节点的同名块；文件清单只取本区间。
 
         options 是调用方注入的会话级参数（session id 保持与主调用同一
         prompt cache key；thinking / effort 开关与主调用同口径）——provider

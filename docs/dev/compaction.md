@@ -96,7 +96,7 @@
   `[System Reminder]`（工具热切换注入的工具 schema）。正文无文本（纯图 / 纯空白）的也跳过。
   区间里没有原话（典型的单轮长任务第二次压缩）→ 沿用上一节点解析出来的同名块
   （`parse_last_user_slot` 只解析这一个块：文件清单不继承）；上一节点也没有 → 整块消失。
-  继承来的值会剥掉首尾空白（第一代保留原样）。
+  继承来的值会剥掉首尾空白。
 - **文件清单**：只认区间内 `role="tool"` 且 `tool_success is True` 的消息，按 `tool_call_id`
   回查 assistant 的 `tool_calls` 取工具名与 `arguments["path"]`。只收 `Read` / `Write` /
   `Edit`（`ReadImage` / `Glob` / `Grep` / `Bash` 不算——它们不表示"动过这个文件"）。
@@ -109,7 +109,10 @@
 - **节点判据** `is_compact_node`（`role="user"` + `[Compact]` 前缀 + `parent_uuid is None`）
   是**内容**判据的全仓单点定义（链拓扑上另有一套 `unzip_last_uuid` 编码，服务 fork / rewind
   候选，不是同一件事）；只解析 `<last-user-message>`，解析失败 / 不存在即视为空（旧节点自然
-  退化，不做兼容分支）。正文的唯一组装点是 `build_compact_node`：区间 + 摘要进，节点正文出。
+  退化，不做兼容分支）。正文的唯一组装点是 `build_compact_node`（区间 + 摘要进，节点正文出；
+  区间不含 system）。
+- **两个保留字**：正文以 `[Compact]` / `[System Reminder]` 开头的 user 消息不会进 last-user 槽；
+  用户原话里出现 `</last-user-message>` 时，下一轮的继承在那一处截断（原话逐字嵌入，不转义）。
 
 这个形状有三处**按 role 挑选文本**的消费面跟着变（它们目前都没有"跳过压缩节点"的判据；
 前端渲染另说——TUI / ACP 的历史回放会把它画成 user 气泡）：
@@ -139,9 +142,11 @@
 
 预期行为：**全量**。取操作前的整个窗口（`get_context_window()`）走一次 LLM 摘要，结果成为
 新链的根（`unzip_last_uuid` = 操作前链末消息，`usage_boundary_uuid` = 自己），保留区为空
-——节点形状与自动压缩换入的同一条（user 消息 + 扁平 `content`）。侧重指令走
-`do_compact(instruction=…)`：条件渲染在摘要主体与格式约束（`<summary>` 标签 + CRITICAL
-"禁调工具"）之间；没有指令时 prompt 与默认策略逐字节一致。
+——节点形状与自动压缩换入的同一条（user 消息 + 扁平 `content` + 同一份模板渲染）。侧重指令走
+`do_compact(instruction=…)`：条件渲染在摘要主体与 `<summary>` 格式约束之间；没有指令时 prompt
+与默认策略逐字节一致。prompt 的三段顺序是 **no-tools 禁令（`## CRITICAL`）→ 摘要主体
+[+ 侧重指令] → `<summary>` 格式约束**：禁令在前，格式约束保持末位 recency
+（`_extract_compact_result` 强提取标签，格式失守即整次压缩报废）。tools 声明与模型一律不动。
 
 ### 准入（`WingAgent.compact`）
 

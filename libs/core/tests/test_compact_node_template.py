@@ -376,6 +376,20 @@ class TestBuildCompactNode:
         window = [_user("[System Reminder] Your available tools have changed.")]
         assert build_compact_node(window, "s") == "[Compact] s"
 
+    def test_textless_user_messages_are_skipped(self):
+        """纯图（content 空）与纯空白的 user 消息没有原话可留，继续往前找。"""
+        window = [
+            _user("the real ask"),
+            _reply("ok"),
+            Message(role="user", content=""),
+            Message(role="user", content="   \n"),
+        ]
+        assert parse_last_user_slot(build_compact_node(window, "s")) == "the real ask"
+
+    def test_textless_only_leaves_no_slot(self):
+        window = [Message(role="user", content="")]
+        assert build_compact_node(window, "s") == "[Compact] s"
+
     def test_compact_looking_user_text_at_head_is_not_quoted(self):
         """正文以 [Compact] 开头的**用户**消息不进槽位（前缀是保留字）。"""
         window = [_user("[Compact] not really a node")]
