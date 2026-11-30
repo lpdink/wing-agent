@@ -145,7 +145,7 @@ def is_compact_node(message: Message) -> bool:
 def parse_last_user_slot(content: str) -> str | None:
     """解析压缩节点正文的 ``<last-user-message>`` 块（继承的唯一来源）。
 
-    其余块一律不解析：文件清单随本轮窗口替换、不继承（见 docs/dev/compaction.md）。
+    其余块一律不解析：文件清单随本轮区间替换、不继承（见 docs/dev/compaction.md）。
     块缺失 / 内容为空 → ``None``（老节点因此自然退化）。
     """
     match = re.search(
@@ -575,10 +575,10 @@ class Compactor:
         summary = strip_compact_tags(
             self._extract_compact_result(response.content or "")
         ).strip()
-        window = [m for m in full_messages if m.role != "system"]
+        interval = [m for m in full_messages if m.role != "system"]
 
         return LLMResponse(
-            content=build_compact_node(window, summary),
+            content=build_compact_node(interval, summary),
             usage=response.usage,
             reasoning_content=response.reasoning_content,
         )

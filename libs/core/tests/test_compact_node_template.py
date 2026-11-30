@@ -189,7 +189,7 @@ class TestIsCompactNode:
         assert is_compact_node(node)
 
     def test_legacy_assistant_node_is_not(self):
-        """02 之前的记录（assistant + 块数组）不是压缩节点：自然退化，不特判。"""
+        """旧记录（assistant + 块数组）不是压缩节点：自然退化，不特判。"""
         node = Message(
             role="assistant",
             content_blocks=[TextBlock(text="[Compact] x")],
@@ -347,9 +347,9 @@ class TestCollectFileOps:
 
 
 class TestBuildCompactNode:
-    def test_inherits_from_the_window_head(self):
-        window = [_node("old summary", "original ask"), _reply("still working")]
-        assert build_compact_node(window, "new summary") == (
+    def test_inherits_from_the_interval_head(self):
+        interval = [_node("old summary", "original ask"), _reply("still working")]
+        assert build_compact_node(interval, "new summary") == (
             "[Compact] new summary\n"
             "\n"
             "<last-user-message>\n"
@@ -358,42 +358,42 @@ class TestBuildCompactNode:
         )
 
     def test_a_real_user_message_wins_over_inheritance(self):
-        window = [_node("old summary", "original ask"), _user("later ask")]
-        assert parse_last_user_slot(build_compact_node(window, "s")) == "later ask"
+        interval = [_node("old summary", "original ask"), _user("later ask")]
+        assert parse_last_user_slot(build_compact_node(interval, "s")) == "later ask"
 
     def test_system_reminder_is_not_a_user_words_slot(self):
         """工具热切换注入的 System Reminder 是机器文本，不进 last-user 槽。"""
-        window = [
+        interval = [
             _user("please fix the parser"),
             _reply("ok"),
             _user("[System Reminder] Your available tools have changed.\n\n<tools>…"),
         ]
-        assert parse_last_user_slot(build_compact_node(window, "s")) == (
+        assert parse_last_user_slot(build_compact_node(interval, "s")) == (
             "please fix the parser"
         )
 
     def test_system_reminder_alone_leaves_no_slot(self):
-        window = [_user("[System Reminder] Your available tools have changed.")]
-        assert build_compact_node(window, "s") == "[Compact] s"
+        interval = [_user("[System Reminder] Your available tools have changed.")]
+        assert build_compact_node(interval, "s") == "[Compact] s"
 
     def test_textless_user_messages_are_skipped(self):
         """纯图（content 空）与纯空白的 user 消息没有原话可留，继续往前找。"""
-        window = [
+        interval = [
             _user("the real ask"),
             _reply("ok"),
             Message(role="user", content=""),
             Message(role="user", content="   \n"),
         ]
-        assert parse_last_user_slot(build_compact_node(window, "s")) == "the real ask"
+        assert parse_last_user_slot(build_compact_node(interval, "s")) == "the real ask"
 
     def test_textless_only_leaves_no_slot(self):
-        window = [Message(role="user", content="")]
-        assert build_compact_node(window, "s") == "[Compact] s"
+        interval = [Message(role="user", content="")]
+        assert build_compact_node(interval, "s") == "[Compact] s"
 
     def test_compact_looking_user_text_at_head_is_not_quoted(self):
         """正文以 [Compact] 开头的**用户**消息不进槽位（前缀是保留字）。"""
-        window = [_user("[Compact] not really a node")]
-        assert build_compact_node(window, "s") == "[Compact] s"
+        interval = [_user("[Compact] not really a node")]
+        assert build_compact_node(interval, "s") == "[Compact] s"
 
 
 # ══════════════════════════════════════════════════════════════
@@ -557,14 +557,14 @@ class TestDoCompactSlots:
 
 
 # ══════════════════════════════════════════════════════════════
-# 6. 自动压缩与手动压缩：同一条实现、同一个形状
+# 7. 自动压缩与手动压缩：同一条实现、同一个形状
 # ══════════════════════════════════════════════════════════════
 
 
 @pytest.mark.asyncio
 async def test_manual_and_auto_apply_share_one_node_shape(tmp_dir):
     """手动压缩的节点与自动换入的节点正文逐字节相同（同一 `do_compact` 产物）。"""
-    window = [
+    interval = [
         _user("alpha"),
         _reply("reply one"),
         _call("c1", "Read", path="a.py"),
@@ -572,12 +572,12 @@ async def test_manual_and_auto_apply_share_one_node_shape(tmp_dir):
     ]
 
     manual = _make_cm(tmp_dir)
-    manual.add_messages(window)
+    manual.add_messages(interval)
     manual_content = await _compact(manual, "shared summary")
     manual_node = manual.get_context_window()[0]
 
     auto = _make_cm(tmp_dir)
-    auto.add_messages(window)
+    auto.add_messages(interval)
     auto_compactor: Compactor = auto.compactor
     provider, _ = _provider("shared summary")
     produced = await auto_compactor.do_compact(

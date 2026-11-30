@@ -100,6 +100,8 @@
 - **文件清单**：只认区间内 `role="tool"` 且 `tool_success is True` 的消息，按 `tool_call_id`
   回查 assistant 的 `tool_calls` 取工具名与 `arguments["path"]`。只收 `Read` / `Write` /
   `Edit`（`ReadImage` / `Glob` / `Grep` / `Bash` 不算——它们不表示"动过这个文件"）。
+  这三个是 LLM 可见的工具名（同 Rust 侧 `shared/constants.rs`），改名会让清单静默变空
+  （单测与 probe 兜底）。
   `Write` / `Edit` → modified；`Read` 且不在 modified → read（读改互斥，改过的不降级）。
   两个列表各自去重，都按**最后一次触碰**倒序（最近在前）。`path` **原样**（不绝对化、不
   归一、不 resolve）——它是模型写下的事实，换 workspace 后仍可读。`tool_success is None`
@@ -118,7 +120,8 @@
 前端渲染另说——TUI / ACP 的历史回放会把它画成 user 气泡）：
 
 - `wing tail` / `wing head` 的 `--filter` / `-t` 元素按 role 选行：压缩节点算一条
-  **user 文本**（`-t user` 会输出整段摘要；`-t assistant` 不再包含它）；
+  **user 文本**（`-t user` 会输出整段节点正文——含 last-user 与文件块；`-t assistant`
+  不再包含它）；
 - `wing wait` 的 `last_text` 取最后一条**非空 assistant 正文**：压缩节点不再命中（摘要不再
   冒充助手回复；自动压缩把保留区整条复制进新链，所以那里的 assistant 正文照旧算数——只有
   链上一条 assistant 正文都没有时才为空）；

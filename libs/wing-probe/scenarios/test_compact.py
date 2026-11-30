@@ -7,9 +7,9 @@
   允许其后跟 ``compact_done`` 事件、旧节点全在、链拓扑不变量通过；
 - ``test_request_after_compact``：压缩后下轮请求构成——``system + 摘要``（被压缩
   区间不出现）、KV cache 前缀语义（前缀 = system + 摘要）；
-- ``test_compact_instruction_rendering``：压缩指令条件渲染——带指令时指令文本位于
-  摘要主体之后、格式约束（CRITICAL 段）之前；不带指令时 prompt 与默认策略形态一致
-  （结构化对账，不逐字节复刻文案）；
+- ``test_compact_instruction_rendering``：压缩指令条件渲染——三段顺序固定为
+  no-tools 禁令 → 摘要主体 [+ 指令] → ``<summary>`` 格式约束；不带指令时 prompt 与
+  默认策略形态一致（结构化对账，不逐字节复刻文案）；
 - ``test_compact_failure_leaves_no_trace``：压缩失败不半提交（红线）——操作失败
   （错误可观测）且活跃链与记录集零变更。
 
@@ -207,7 +207,6 @@ async def test_request_after_compact(probe: Probe) -> None:
     for compressed in ("reply one", "reply two"):
         assert compressed not in body, (compressed, context.describe())
     assert "alpha" not in body, context.describe()
-    assert compact_node["content"] == compact_node_text(SUMMARY_TEXT, last_user="beta")
 
 
 @pytest.mark.probe_env(models=[INSTRUCTION_MODEL, PLAIN_MODEL])
@@ -217,9 +216,9 @@ async def test_compact_instruction_rendering(probe: Probe) -> None:
     """压缩指令的条件渲染（spec: 压缩指令的条件渲染）。
 
     WHEN 分别以带 instruction 与不带 instruction 执行 compact
-    THEN 断言通过：带指令时压缩请求中出现指令文本且位于摘要主体之后、格式约束
-    （CRITICAL 段）之前；不带指令时压缩请求与默认策略形态一致（结构化断言，
-    不逐字节复刻文案）。
+    THEN 断言通过：两份 prompt 都以 no-tools 禁令开头、都以 ``<summary>`` 格式约束结尾，
+    且带指令时指令文本插在摘要主体与格式约束之间（禁令不重复出现）；不带指令时压缩请求
+    与默认策略形态一致（结构化断言，不逐字节复刻文案）。
     """
     instruction = "keep the architecture decisions and open questions"
     probe.register(

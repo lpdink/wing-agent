@@ -271,10 +271,9 @@ async def test_file_list_and_last_user_slots(probe: Probe) -> None:
     main_messages = main_body["messages"]
     compact_messages = compact_body["messages"]
     prefix = len(main_messages)
-    # 前缀逐字节相同——唯一例外是**请求期**的缓存断点：每个请求各自把 cache_control
-    # 打在末条消息上（并因此把该条 content 变成数组形态），与本步无关。所以先按原样
-    # 比掉断点之前的全部消息，再用语义签名（role / 正文 / tool_call_id / call_id）
-    # 连末条一起比。实测差异仅此一处。
+    # 断点之前的消息逐字节相同；末条消息两边各自带**请求期**的缓存断点（cache_control
+    # 打在各自的最后一条上，并因此把该条 content 变成数组形态），所以末条按语义签名
+    # （role / 正文 / tool_call_id / call_id 序列）比。
     assert compact_messages[: prefix - 1] == main_messages[: prefix - 1]
     main_signature = _message_signature(main_calls[-1].context())
     compact_signature = _message_signature(compact_call.context())

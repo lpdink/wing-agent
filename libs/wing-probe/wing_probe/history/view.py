@@ -41,7 +41,7 @@ MESSAGE_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"
 #: 事件记录的 role 判别值。
 EVENT_ROLE = "event"
 
-#: 压缩节点内容的语义前缀（``Compactor.do_compact`` 产出 ``"[Compact] <summary>"``）。
+#: 压缩节点内容的语义前缀（``Compactor.do_compact`` 产出的正文以它开头）。
 COMPACT_PREFIX = "[Compact]"
 
 #: 回退到根时实现写入的哨兵节点（``ContextManager.rewind`` 的 root 分支）。
