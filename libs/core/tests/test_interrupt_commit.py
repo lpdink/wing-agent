@@ -227,6 +227,18 @@ class TestInterruptDuringToolExec:
         _assert_well_formed(chain)
         assert not agent._inbox._feedback_waiters
 
+        # ask 的结算记录：打断也是"这次 ask 结束了"——链上留一条 interrupted，
+        # 与它的 pending 记录成对（前端据它渲染"被打断前没答"的卡）。
+        settled = [
+            e
+            for e in agent.context_manager.get_active_events(pending_ask_ids=None)
+            if isinstance(e, AskEvent)
+        ]
+        assert [e.state for e in settled] == ["interrupted"]
+        assert settled[0].tool_call_id == "call-ask"
+        assert settled[0].answer is None
+        assert settled[0].questions[0]["id"] == "q1"
+
         await agent.shutdown()
 
 

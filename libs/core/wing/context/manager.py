@@ -915,9 +915,13 @@ class ContextManager:
         - 仅事实类事件（`FACT_EVENTS`，与 persist 标记同处一文件）下发；
           存量日志里已写入的孪生记录（tool_call_result / llm_call_metrics）
           能加载进链但不在集合中，自然不下发；
-        - `AskEvent` 额外按 `pending_ask_ids` 过滤——只下发**仍挂起**的提问
-          （已答/已失效的 ask 重放会渲染出活的 Ask 卡，用户回答进虚空）。
-          pending_ask_ids 为 None 时不下发任何 ask（调用方未提供待答集合）。
+        - `AskEvent` 分两种：**结算态（state != pending）一律下发**——它是"这条 ask
+          怎么收场的"的权威事实，前端据它渲染已结算卡（问答记录 / 取消 / 超时）；
+          `pending` 仍按 `pending_ask_ids` 过滤（只下发仍挂起的提问，回它一个活卡是
+          对的；`None` = 调用方没给待答集合，一条 pending 都不下发）。
+
+        已知边界：崩溃残留的 pending ask（进程被杀，pending 记录后面没有结算记录）
+        不可见——链上那条 pending 不在 waiter 集合里。读路径不写盘（不补写结算）。
 
         被压缩/回退区间的事件不在活跃链上，自然不发射（无需孤儿处理）。
         """
@@ -929,7 +933,7 @@ class ContextManager:
                 continue
             if e.type not in FACT_EVENTS:
                 continue
-            if isinstance(e, AskEvent):
+            if isinstance(e, AskEvent) and e.state == "pending":
                 if pending_ask_ids is None or e.tool_call_id not in pending_ask_ids:
                     continue
             result.append(e)

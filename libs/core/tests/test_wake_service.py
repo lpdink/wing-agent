@@ -528,6 +528,27 @@ class TestEventDispatch:
         assert trigger.fire_count == 1
 
     @pytest.mark.asyncio
+    async def test_settled_ask_does_not_wake(
+        self, service: WakeService, ports: FakePorts
+    ) -> None:
+        """ask 的**结算记录**不是一次新的提问——只认 state == "pending"。
+
+        一条 ask 轮次落两条记录（pending + 结算）；把结算也当唤醒信号，父会话会为
+        同一次提问收到第二条"在等你回答"的信封。
+        """
+        _session_trigger(service, on_events="ask")
+        for state in ("answered", "cancelled", "expired", "interrupted"):
+            service._on_event(_ask(state=state, answer="Color: red"))
+            await _drain()
+        assert ports.delivered == []
+        assert service.list_triggers(include_finished=True)[0].fire_count == 0
+
+        # 仍在挂的那条照常唤醒。
+        service._on_event(_ask())
+        await _drain()
+        assert len(ports.delivered) == 1
+
+    @pytest.mark.asyncio
     async def test_on_events_filters(
         self, service: WakeService, ports: FakePorts
     ) -> None:

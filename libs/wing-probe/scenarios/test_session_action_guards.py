@@ -119,7 +119,7 @@ async def test_directed_answers_never_become_user_input(
     assert (await session.info())["status"] == "idle"
 
     await session.send("ask before interrupt")
-    expired = await session.watch.expect("ask")
+    expired = await session.watch.expect("ask", where={"state": "pending"})
     expired_id = expired.data["tool_call_id"]
     assert expired_id != call_id
     await session.interrupt()

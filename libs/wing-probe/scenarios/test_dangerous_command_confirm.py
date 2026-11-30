@@ -32,6 +32,10 @@ ASK_ANCHOR = "Dangerous command detected"
 REJECT_ANCHOR = "Command rejected by user."
 CHOICES = ["y", "n", "yolo"]
 
+#: 「这是一条等作答的提问」——ask 事件现在是**成对**的（pending + 结算），只有
+#: `state == "pending"` 的那条能被回答。
+PENDING = {"state": "pending"}
+
 
 def _question(ask: Event) -> dict:
     """Ask 事件的单问题载荷（只有 questions 一种形状）。"""
@@ -65,7 +69,7 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
 
     # ── 第一次：答 n ──
     await session.send("run the first dangerous command")
-    first_ask = await session.watch.expect("ask", within=15)
+    first_ask = await session.watch.expect("ask", where=PENDING, within=15)
     first_question = _question(first_ask)
     assert ASK_ANCHOR in first_question["question"], first_ask.data
     assert f"printf denied > {REJECTED_FILE}" in first_question["question"], (
@@ -87,7 +91,7 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
 
     # ── 第二次：答 y（同一会话，回答必须回到**这一次**的调用上） ──
     await session.send("run the second dangerous command")
-    second_ask = await session.watch.expect("ask", within=15)
+    second_ask = await session.watch.expect("ask", where=PENDING, within=15)
     second_question = _question(second_ask)
     assert [o["label"] for o in second_question["options"]] == CHOICES, second_ask.data
     assert second_ask.data["tool_call_id"] not in ("", first_call_id), second_ask.data
@@ -105,19 +109,31 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
     probe.files.assert_content(APPROVED_FILE, equals="approved")
 
     # ── 归属与落盘：两条 ask 各归各的调用，链上配对完整 ──
+    # 每条 ask 轮次落**两条**记录：pending（提问）+ 结算（answered，带答复原文）。
+    # 结算复用同一个 tool_call_id（Bash 确认的重问也是），所以这里按链序成对核对。
     asks = session.watch.events(type="ask")
-    assert [event.data["tool_call_id"] for event in asks] == [
-        first_call_id,
-        second_ask.data["tool_call_id"],
+    assert [(event.data["tool_call_id"], event.data["state"]) for event in asks] == [
+        (first_call_id, "pending"),
+        (first_call_id, "answered"),
+        (second_ask.data["tool_call_id"], "pending"),
+        (second_ask.data["tool_call_id"], "answered"),
     ], [event.data for event in asks]
+    answered = [
+        event.data["answer"] for event in asks if event.data["state"] == "answered"
+    ]
+    assert answered == ["Dangerous command: n", "Dangerous command: y"], answered
     view = probe.history(session)
     view.assert_tool_pairing()
     view.assert_chain_invariants()
     assert [
-        event["tool_call_id"] for event in view.events() if event["type"] == "ask"
+        (event["tool_call_id"], event["state"])
+        for event in view.events()
+        if event["type"] == "ask"
     ] == [
-        first_call_id,
-        second_ask.data["tool_call_id"],
+        (first_call_id, "pending"),
+        (first_call_id, "answered"),
+        (second_ask.data["tool_call_id"], "pending"),
+        (second_ask.data["tool_call_id"], "answered"),
     ], view.describe()
     assert [message["role"] for message in view.messages()] == [
         "user",
