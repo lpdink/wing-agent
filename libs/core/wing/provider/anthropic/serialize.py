@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, TYPE_CHECKING
 
+from wing.attribution import attribution_prefix
 from wing.provider.base import mark_last_cache_control
 from wing.provider.media import (
     FOLLOWUP_GUIDE_TEXT,
@@ -178,10 +179,19 @@ class _SerializeMixin:
 
             elif msg.role == "user":
                 blocks: list[dict] = []
-                if msg.content:
-                    blocks.append({"type": "text", "text": msg.content})
-                # user 贴图的媒体位（无"轮"可挂靠，就地发射）——纯图消息
-                # （content 为空）只发射 image block。
+                # 归属（谁发的）拼进**文本** block 的头部：落盘正文干净，只有请求体
+                # 带这一行；纯媒体消息因此多出一个前导 text block（文本在前）。
+                prefix = (
+                    attribution_prefix(msg.origin_session_id)
+                    if msg.origin_session_id is not None
+                    else ""
+                )
+                if prefix or msg.content:
+                    blocks.append(
+                        {"type": "text", "text": prefix + (msg.content or "")}
+                    )
+                # user 贴图的媒体位（无"轮"可挂靠，就地发射）——无归属的纯图消息
+                # （content 为空）只发射 image block；带归属时前面多一个 text block。
                 for slot in slots:
                     if slot.b64 is None:
                         blocks.append({"type": "text", "text": slot.placeholder})

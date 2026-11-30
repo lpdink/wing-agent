@@ -1391,12 +1391,20 @@ async fn writer_failure_reports_uncertain_for_inflight_input_and_unsent_for_queu
         content: "queued".into(),
         tool_call_id: None,
         media: None,
+        origin_session_id: None,
     });
     let mut queued = std::pin::pin!(queued);
     assert!(futures_util::poll!(&mut queued).is_pending());
     transport
         .ws
-        .send_message("test-session", "untracked", None, "untracked".into(), None)
+        .send_message(
+            "test-session",
+            "untracked",
+            None,
+            "untracked".into(),
+            None,
+            None,
+        )
         .await
         .unwrap();
 

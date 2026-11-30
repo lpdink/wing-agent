@@ -26,6 +26,12 @@ pub struct ClientRequest {
     /// `Some(vec![])` 与 `None` 等价，前端不发空表。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<MediaRef>>,
+    /// 谁发的（事实，不是正文）：`wing run` 在 agent 的 shell 里报
+    /// `WING_SESSION_ID`。TUI / ACP 是人在打字，传 `None`（帧里不出现该键）；
+    /// 能报事实的外部前端经 [`crate::gateway::client::RequestSender::send_message`]
+    /// 的最后一个参数填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -51,6 +57,7 @@ mod tests {
             content: "hello".into(),
             tool_call_id: None,
             media: None,
+            origin_session_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("\"silent\""));
@@ -64,6 +71,7 @@ mod tests {
             content: "hi".into(),
             tool_call_id: Some("tc_1".into()),
             media: None,
+            origin_session_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"tool_call_id\":\"tc_1\""));
@@ -80,6 +88,7 @@ mod tests {
             content: "hello".into(),
             tool_call_id: None,
             media: None,
+            origin_session_id: None,
         };
         assert_eq!(
             serde_json::to_string(&req).unwrap(),
@@ -93,6 +102,33 @@ mod tests {
         assert!(decoded.media.is_none());
     }
 
+    /// 发送方事实：`Some` 才上帧，`None` 整键缺席（与 HTTP 的 `SendMessageRequest` 同口径）。
+    #[test]
+    fn a_request_declares_the_sender_only_when_it_has_one() {
+        let mut req = ClientRequest {
+            request_id: "req-3".into(),
+            session_id: "sid".into(),
+            content: "done".into(),
+            tool_call_id: None,
+            media: None,
+            origin_session_id: None,
+        };
+        assert!(
+            !serde_json::to_string(&req)
+                .unwrap()
+                .contains("origin_session_id")
+        );
+
+        req.origin_session_id = Some("20261015-211837-child".into());
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(
+            json.contains("\"origin_session_id\":\"20261015-211837-child\""),
+            "{json}"
+        );
+        let decoded: ClientRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.origin_session_id, req.origin_session_id);
+    }
+
     /// 有媒体时的形状 == Python `MediaRef.model_dump()`：`id/mime/bytes/width/height/name`，
     /// `name` 缺席时显式 `null`（wire 不剥嵌套 null，pydantic 的 `model_dump()` 同形）。
     #[test]
@@ -103,6 +139,7 @@ mod tests {
             content: "看这张图".into(),
             tool_call_id: None,
             media: Some(vec![media_ref()]),
+            origin_session_id: None,
         };
         assert_eq!(
             serde_json::to_string(&req).unwrap(),

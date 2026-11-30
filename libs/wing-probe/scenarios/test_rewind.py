@@ -33,6 +33,10 @@ MIDDLE_MODEL = "probe/rewind-middle"
 CONTINUE_MODEL = "probe/rewind-continue"
 EVENT_PARENT_MODEL = "probe/rewind-event-parent"
 ROOT_MODEL = "probe/rewind-root"
+ORIGIN_MODEL = "probe/rewind-origin"
+
+#: 模型请求里的归属行首（`wing/attribution.py` 的同一份字面量）。
+ATTRIBUTION_PREFIX = "[wing] comes from wing session: "
 
 
 async def _three_turns(probe: Probe, model: str) -> Session:
@@ -118,9 +122,17 @@ async def test_middle_rewind_chain_shape_and_draft(probe: Probe) -> None:
     # 唯一允许复制行新增的键是 usage 边界（链拓扑，不是上下文事实）——
     # 回退行是新链的 tip，必须边界"此后 usage 度量在当前窗口上"（issue #247）。
     assert copy.get("usage_boundary_uuid") == copy["uuid"], copy
-    assert set(copy) <= set(source) - {"usage", "stop_reason"} | {
-        "usage_boundary_uuid"
-    }, sorted(copy)
+    # 两个方向都钉住：复制行不许凭空多键，源行**也不许有键被漏抄**——
+    # 只允许"不复制"provider 审计字段与时间戳（回退行是此刻新写的行）。
+    # 单向子集曾是盲区：给 Message 加字段却忘了这里的清单，断言照样通过。
+    assert set(copy) - {"usage_boundary_uuid"} <= set(source), sorted(
+        set(copy) - set(source)
+    )
+    assert set(source) - set(copy) <= {
+        "usage",
+        "stop_reason",
+        "ts",
+    }, sorted(set(source) - set(copy))
 
     # 目标及其后续被移出活跃链（但仍留在记录集里）。
     after_chain_uuids = [record["uuid"] for record in chain]
@@ -479,3 +491,60 @@ async def test_rewind_keeps_token_baseline_recoverable(probe: Probe) -> None:
     assert info["context_stats"]["total_tokens"] == POST_REWIND_TOKENS, info[
         "context_stats"
     ]
+
+
+@pytest.mark.probe_env(models=[ORIGIN_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_rewind_copy_keeps_the_sender_fact(probe: Probe) -> None:
+    """回退行照抄**消息属性**：发送方（origin）跟着走，模型请求仍有归属行。
+
+    WHEN 一条带 `origin_session_id` 的 user 消息之后收到回复，再回退到那条回复
+    THEN 复制行（= 那条 user 消息）带同一个 origin；回退后的模型请求里该 user
+         文本仍以归属行开头——「事实随消息走」在 /rewind 之后依然成立。
+    """
+    probe.register(ORIGIN_MODEL, *[Turn.of(text=f"ack {index}") for index in range(3)])
+    session = await probe.session(model=ORIGIN_MODEL)
+    caller = "20261015-211837-caller"
+    await probe.driver_required.http.request(
+        "POST",
+        "/api/session/send",
+        body={
+            "session_id": session.session_id,
+            "content": "report back",
+            "origin_session_id": caller,
+        },
+    )
+    result = await session.watch.expect(["turn_result", "error"], within=60)
+    assert result.type == "turn_result", result.data
+    await session.chat("keep going")
+
+    before = probe.history(session)
+    origin_row = before.messages()[0]
+    assert origin_row["origin_session_id"] == caller, origin_row
+    reply = before.messages()[1]
+
+    await session.rewind(reply["uuid"])
+
+    copy = probe.history(session).active_chain()[-1]
+    assert copy["role"] == "user", copy
+    assert copy["content"] == "report back", copy
+    assert copy["origin_session_id"] == caller, copy
+    # 与 `test_middle_rewind_chain_shape_and_draft` 同一判据（两个方向都钉）。
+    assert set(copy) - {"usage_boundary_uuid"} <= set(origin_row), sorted(
+        set(copy) - set(origin_row)
+    )
+    assert set(origin_row) - set(copy) <= {"usage", "stop_reason", "ts"}, sorted(
+        set(origin_row) - set(copy)
+    )
+
+    # 模型侧：回退之后的请求里，那条 user 文本仍以归属行开头。
+    await session.chat("after rewind")
+    wire_users = [
+        message.content
+        for message in probe.last_request(ORIGIN_MODEL).context().messages
+        if message.role == "user"
+    ]
+    assert any(
+        user.startswith(f"{ATTRIBUTION_PREFIX}{caller}\n\n") for user in wire_users
+    ), wire_users

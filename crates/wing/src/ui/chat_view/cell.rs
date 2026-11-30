@@ -105,19 +105,22 @@ impl ChatCell {
         match self {
             Self::UserMessage(body) => {
                 let style = Style::default().bg(palette.surface).fg(palette.text);
-                media::render_body(body, style, width, ctx.images, true)
+                let label = Style::default().fg(palette.dim);
+                media::render_body(body, style, label, width, ctx.images, true)
             }
             Self::PendingUserMessage(body) => {
                 let style = Style::default().bg(palette.surface).fg(palette.dim);
-                media::render_body(body, style, width, ctx.images, true)
+                let label = Style::default().fg(palette.dim);
+                media::render_body(body, style, label, width, ctx.images, true)
             }
             Self::DiscardedUserMessage(body) => {
                 let style = Style::default()
                     .bg(palette.surface)
                     .fg(palette.dim)
                     .add_modifier(Modifier::CROSSED_OUT);
+                let label = Style::default().fg(palette.dim);
                 // Image pixels cannot show the strikethrough of a discarded attachment.
-                media::render_body(body, style, width, ctx.images, false)
+                media::render_body(body, style, label, width, ctx.images, false)
             }
             Self::AssistantMessage(text) => {
                 assistant_message_lines(text, width, palette, ctx.images)

@@ -439,11 +439,12 @@ class GatewayWS:
         tool_call_id: str | None = None,
         request_id: str | None = None,
         media: Sequence[Mapping[str, Any]] | None = None,
+        origin_session_id: str | None = None,
     ) -> str:
         """发一个 ``ClientRequest`` 帧（返回 request_id）。
 
         ``media`` 是消息携带的媒体引用（``MediaRef`` 形状的 dict 列表；省略 = 不
-        带该字段）。
+        带该字段）。``origin_session_id`` 是发送方事实（省略 = 不声明来源）。
         """
         if self.closed:
             raise WsError(
@@ -458,6 +459,8 @@ class GatewayWS:
             frame["tool_call_id"] = tool_call_id
         if media is not None:
             frame["media"] = [dict(ref) for ref in media]
+        if origin_session_id is not None:
+            frame["origin_session_id"] = origin_session_id
         await self._ws.send(json.dumps(frame, ensure_ascii=False))
         self.sent_requests.append(frame)
         return str(frame["request_id"])

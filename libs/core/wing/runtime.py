@@ -312,6 +312,7 @@ class WingRuntime:
         client_id: str | None = None,
         tool_call_id: str | None = None,
         media: list[MediaRef] | None = None,
+        origin_session_id: str | None = None,
     ) -> None:
         """唯一入站入口。设置 RequestContext，try/finally 确保恢复。"""
         if request_id is not None:
@@ -328,6 +329,7 @@ class WingRuntime:
                 session_id=session_id,
                 tool_call_id=tool_call_id,
                 media=media,
+                origin_session_id=origin_session_id,
             )
         finally:
             reset_request_context(token)

@@ -637,7 +637,8 @@ async fn run_resident_loop(
                 }
                 Some(text) => {
                     // 转发：网关 inbox 决定 steer（轮到当前）还是排队（成新轮）。
-                    http.send_message(session_id, &text, None)
+                    // 没有 tool_call_id（这是普通输入），也不声明发送方（stdio 不承载归属）。
+                    http.send_message(session_id, &text, None, None)
                         .await
                         .map_err(|e| anyhow::anyhow!("Failed to send message: {e}"))?;
                     policy.on_message();
@@ -802,8 +803,9 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         tracing::warn!("empty prompt in resident mode: skipping the initial send");
         false
     } else {
+        // 没有声明发送方：归属只由 `wing run` 报告（stdio 不承载，见 docs/dev/session-lineage.md）。
         if let Err(e) = http
-            .send_message(&session_id, &prompt, args.tool_call_id.clone())
+            .send_message(&session_id, &prompt, args.tool_call_id.clone(), None)
             .await
         {
             // 收尾纪律：还没进事件循环就退出——先把 pump 收干净，别把半收尾的

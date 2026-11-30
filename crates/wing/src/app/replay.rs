@@ -230,12 +230,15 @@ pub fn replay_messages(
             reasoning_content,
             tool_calls,
             tool_call_id,
+            origin_session_id,
             ..
         } = msg;
 
         match role.as_str() {
             "user" => {
-                chat.push_committed_user_message(uuid, media::UserMessageBody::new(content, media));
+                let body =
+                    media::UserMessageBody::new(content, media).from_sender(origin_session_id);
+                chat.push_committed_user_message(uuid, body);
             }
             "assistant" => {
                 // Cell order mirrors the live stream (reasoning → text → tool
@@ -363,6 +366,40 @@ mod tests {
             chat.cells[0].cell(),
             ChatCell::UserMessage(text) if text.text == "hello"
         ));
+    }
+
+    /// resume 路径的发送方标注：字段随 history 投影过来，画在气泡内容的第一行；
+    /// 正文（以及没有该字段的旧记录）一个字节都不变。
+    #[test]
+    fn test_replay_user_message_from_another_session_is_labelled() {
+        let mut chat = ChatView::new();
+        let messages = vec![
+            json!({
+                "role": "user",
+                "content": "done: all green",
+                "origin_session_id": "20261015-211837-child"
+            }),
+            json!({"role": "user", "content": "typed by me"}),
+        ];
+        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
+
+        let ChatCell::UserMessage(theirs) = chat.cells[0].cell() else {
+            panic!("expected a user message");
+        };
+        assert_eq!(theirs.text, "done: all green", "正文原样");
+        assert_eq!(
+            theirs.origin_session_id.as_deref(),
+            Some("20261015-211837-child")
+        );
+        assert_eq!(
+            theirs.origin_label().as_deref(),
+            Some("↳ from 20261015-211837-child")
+        );
+
+        let ChatCell::UserMessage(mine) = chat.cells[1].cell() else {
+            panic!("expected a user message");
+        };
+        assert!(mine.origin_label().is_none(), "人自己的消息不标注");
     }
 
     #[test]

@@ -165,6 +165,18 @@ class TestRows:
         # 时间戳口径同另外三张表：事件的创建时刻（本地 naive ISO + epoch 毫秒）
         assert rows[0]["ts"] == event.created_at.isoformat()
         assert rows[0]["ts_ms"] == int(event.created_at.timestamp() * 1000)
+        # 人工消息：来源未知（该列可空，将来的「Agent 与 Agent 之间」统计靠它）
+        assert rows[0]["origin_session_id"] is None
+        db.close()
+
+    def test_user_message_row_records_the_declared_origin(self, tmp_path: Path) -> None:
+        """`wing run` 投递的消息：审计行带上发送方（跨会话流量的原始素材）。"""
+        recorder, db = _recorder(tmp_path)
+
+        recorder.on_event(_user_message_event(origin_session_id="sched"))
+
+        rows = db.query("SELECT * FROM audit_user_message")
+        assert [row["origin_session_id"] for row in rows] == ["sched"]
         db.close()
 
     def test_compaction_row_fields(self, tmp_path: Path) -> None:

@@ -25,6 +25,26 @@
 //! absent and no `--notify-to`) it is silently off — a root shell has nobody to
 //! notify.
 //!
+//! # Sender attribution (inside an agent's shell)
+//!
+//! A `wing run` issued from a session reports **who is sending** on the wire
+//! (`origin_session_id`), and nothing else: the body goes out verbatim, so the
+//! receiving side stores a clean message. How that fact is shown is the
+//! gateway's business — today it prepends one line to the *model request*
+//! (`[wing] comes from wing session: <sid>`), which is why `wing tail` and the
+//! TUI transcript stay untouched (see `libs/core/wing/attribution.py`).
+//!
+//! It is deliberately **absent** when `--tool-call-id` answers a pending ask:
+//! that body goes to the tool verbatim (`ask_user` reads it line by line, a Bash
+//! confirmation may be just `y`). The receipt says whether it happened
+//! (`attribution` in `--json`, an `attributed:` line in text) and always reports
+//! the **requested** prompt.
+//!
+//! It is a **hint, not a credential**: any client can declare any well-formed
+//! session id, so a receiver should check lineage (`wing ps --parent`,
+//! `wing info`) before routing on it — same soft-mechanism posture as
+//! `parent_session_id` and the wake-ups.
+//!
 //! # Example (agent orchestrator pattern)
 //!
 //! ```sh
@@ -68,6 +88,12 @@ struct RunOutput {
     tags: Vec<String>,
     workspace: Option<String>,
     prompt: String,
+    /// 本次声明的发送方会话 id（`origin_session_id`）；没声明时整键缺席。
+    ///
+    /// `prompt` 恒为**调用者给的原文**——回执说的是「我请求了什么」，声明了谁发的
+    /// 由本字段单独表达（正文一个字节都没改）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attribution: Option<String>,
     started_at: String,
     /// 唤醒登记（成功时）；`None` = 没登记（见 `notify_off`）。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,6 +151,22 @@ fn plan_notify(
         Some(target) => NotifyPlan::Register(target.to_string()),
         None => NotifyPlan::Off("off (no parent session)".to_string()),
     }
+}
+
+/// 发送方声明的决策（纯逻辑，单测覆盖）：`Some(sid)` = 这次把 `origin_session_id`
+/// 报给后端。
+///
+/// `caller` 是 `WING_SESSION_ID` 的**读回值**（注入以便单测）——只有调用者本身也是
+/// wing 会话时才有这个事实可报。
+///
+/// `answering`（带着 `--tool-call-id` 回答 ask）时不报：那条正文会被原样交给工具
+/// （`ask_user` 按 `header: answer` 逐行还原，Bash 确认的答案可能就是一个 `y`），
+/// 与 [`plan_notify`] 里 `answering` 关闭 notify 是同一条理由。
+fn plan_attribution(caller: Option<&str>, answering: bool) -> Option<String> {
+    if answering {
+        return None;
+    }
+    caller.map(str::to_string)
 }
 
 /// Entry point for `wing run`.
@@ -255,8 +297,17 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //    resume: `wing run -r <sid> -p "next task"` resumes + sends.
     //    `--tool-call-id` routes the prompt to a pending Ask's feedback
     //    waiter instead of the session inbox (answering an ask).
+    //
+    //    Inside an agent's shell the request also reports who is sending
+    //    (`origin_session_id`); the prompt itself is sent as given.
+    let attribution = plan_attribution(parent.as_deref(), answering);
     if let Err(e) = http
-        .send_message(&session_id, &args.prompt, args.tool_call_id.clone())
+        .send_message(
+            &session_id,
+            &args.prompt,
+            args.tool_call_id.clone(),
+            attribution.clone(),
+        )
         .await
     {
         // The prompt never went out: drop the registration instead of leaving a
@@ -325,6 +376,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         tags,
         workspace: resolved_workspace,
         prompt: args.prompt,
+        attribution,
         started_at,
         notify,
         notify_off,
@@ -394,6 +446,10 @@ fn print_text(output: &RunOutput) {
     }
     // Truncate prompt for display if too long.
     let prompt_display = common::truncate_chars(&output.prompt, 80);
+    // 「到底声明了没有」可被脚本断言：只在真的声明时出现，且贴在 `prompt:` 之上。
+    if let Some(ref from) = output.attribution {
+        println!("attributed:  from {from}");
+    }
     println!("prompt:      {prompt_display}");
     // 每一行都在说"登记了没有、为什么"：`notify` 与 `notify_off` 恒有一侧在场
     // （`plan_notify` 只有这两种结局），所以不需要第三臂。
@@ -466,6 +522,63 @@ mod tests {
             plan_notify(false, true, Some("other"), Some("parent-1")),
             NotifyPlan::Off(_)
         ));
+    }
+
+    #[test]
+    fn a_caller_session_reports_itself_as_the_origin() {
+        // 在 agent 的 shell 里（新建 / `-r` / 带 `--notify-*` / `--json` 都一样）。
+        assert_eq!(
+            plan_attribution(Some("20261015-211837-sched"), false),
+            Some("20261015-211837-sched".into())
+        );
+    }
+
+    #[test]
+    fn answering_an_ask_reports_no_origin() {
+        // 答复正文原样交给工具（`ask_user` 逐行还原，Bash 确认可能就是一个 `y`）。
+        assert_eq!(plan_attribution(Some("parent-1"), true), None);
+    }
+
+    #[test]
+    fn a_root_shell_reports_no_origin() {
+        assert_eq!(plan_attribution(None, false), None);
+    }
+
+    /// 回执的两个字段各说各的事：`prompt` 是**请求的原文**，声明了谁发的由
+    /// `attribution` 单独表达；没声明时整键缺席（`notify_off` 同款）。
+    #[test]
+    fn the_receipt_reports_the_request_and_the_sender_separately() {
+        let declared = serde_json::to_value(receipt("task", Some("sched"))).expect("serialize");
+        assert_eq!(declared["prompt"], "task");
+        assert_eq!(declared["attribution"], "sched");
+
+        let plain = serde_json::to_value(receipt("task", None)).expect("serialize");
+        assert_eq!(plain["prompt"], "task");
+        assert!(
+            plain.get("attribution").is_none(),
+            "没声明就没有这个键：{plain}"
+        );
+    }
+
+    /// 一份最小回执（只有 `prompt` / `attribution` 与断言相关）。
+    fn receipt(prompt: &str, attribution: Option<&str>) -> RunOutput {
+        RunOutput {
+            session_id: "sess-1".into(),
+            parent_session_id: None,
+            template_name: "default".into(),
+            model: "call-name".into(),
+            model_id: None,
+            provider: None,
+            model_display_name: None,
+            tools: Vec::new(),
+            tags: Vec::new(),
+            workspace: None,
+            prompt: prompt.into(),
+            attribution: attribution.map(str::to_string),
+            started_at: "2026-01-01 00:00:00".into(),
+            notify: None,
+            notify_off: None,
+        }
     }
 
     #[test]

@@ -191,6 +191,15 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         CREATE INDEX idx_session_catalog_created ON session_catalog(created_at_ms);
         """,
     ),
+    (
+        5,
+        """
+        -- 用户消息流水带上发送方（谁发的）：`wing run` 在 agent 的 shell 里声明
+        -- origin_session_id，人工消息 / 存量行为 NULL。只为将来的「Agent 与 Agent
+        -- 之间」流量统计留列，现有聚合一个都不读它。
+        ALTER TABLE audit_user_message ADD COLUMN origin_session_id TEXT;
+        """,
+    ),
 )
 
 #: 代码认识的最高 schema 版本（= 最后一个迁移的目标版本）。

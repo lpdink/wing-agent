@@ -653,6 +653,8 @@ async fn deliver_user_message(
         tool_call_id: message.tool_call_id.take(),
         request_id: message.request_id.clone(),
         media,
+        // 人在 TUI 里打字：不声明来源（见 `protocol::client_request` 的字段文档）。
+        origin_session_id: None,
     })
     .await
     .map_err(|error| match error {

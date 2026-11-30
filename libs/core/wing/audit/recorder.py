@@ -47,7 +47,8 @@ INSERT INTO audit_compaction (
 """
 
 _INSERT_USER_MESSAGE = """
-INSERT INTO audit_user_message (ts_ms, ts, session_id) VALUES (?, ?, ?)
+INSERT INTO audit_user_message (ts_ms, ts, session_id, origin_session_id)
+VALUES (?, ?, ?, ?)
 """
 
 
@@ -143,7 +144,10 @@ class AuditRecorder:
         if not event.session_id:
             return
         ts_ms, ts = _stamp(event)
-        self._db().execute(_INSERT_USER_MESSAGE, (ts_ms, ts, event.session_id))
+        self._db().execute(
+            _INSERT_USER_MESSAGE,
+            (ts_ms, ts, event.session_id, event.origin_session_id),
+        )
 
     # ── 内部 ─────────────────────────────────────
 

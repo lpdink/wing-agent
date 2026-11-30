@@ -82,11 +82,16 @@ where
 ///
 /// [`run_wing`] 是它的「跑到结束、收三元组」版本；需要自己拿 stdout（读一帧就走、
 /// 关掉读端看写失败）或自己判退出状态的用例从这里起步，**不要再抄一遍环境设置**。
+///
+/// `WING_SESSION_ID` 一律摘掉：这些用例要的是「用户自己的 shell」（root 会话）。不摘
+/// 就会从 `cargo test` 的父环境漏进来——开发者 / CI 在一台被 agent 拉起的 shell 里跑测试
+/// 是常态，那样被测的父会话缺省（血缘、通知目标、消息归属）会凭空出现。
 pub fn wing_command(args: &[&str], home: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_wing"));
     command
         .args(args)
         .env("WING_HOME", home)
+        .env_remove("WING_SESSION_ID")
         .env_remove("RUST_LOG")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -97,7 +102,21 @@ pub fn wing_command(args: &[&str], home: &Path) -> tokio::process::Command {
 
 /// 跑一次真二进制，回收 `(退出码, stdout, stderr)`。超时 / 挂死算失败。
 pub async fn run_wing(args: &[&str], home: &Path) -> (i32, String, String) {
-    let child = wing_command(args, home).spawn().unwrap();
+    run_wing_with_env(args, home, &[]).await
+}
+
+/// [`run_wing`] 加一层环境变量（在共享测试环境之上叠加，比如给被测命令一个
+/// `WING_SESSION_ID`）。
+pub async fn run_wing_with_env(
+    args: &[&str],
+    home: &Path,
+    env: &[(&str, &str)],
+) -> (i32, String, String) {
+    let mut command = wing_command(args, home);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let child = command.spawn().unwrap();
     let output = match tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output()).await {
         Ok(result) => result.unwrap(),
         Err(_) => panic!("`wing {args:?}` did not exit in {}s", RUN_TIMEOUT.as_secs()),
