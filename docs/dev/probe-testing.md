@@ -143,7 +143,7 @@ async def test_bash_write_then_history(probe: Probe) -> None:
 1. 用 `probe.register(model, Turn...)` 按顺序注册剧本。`Turn.of(...)` 支持 `text`、`thinking`、`tool_calls`、`usage`、`chunk`、`delay` 和 `first_delay`，也可用 `Script(...)` 编排多轮。`chunk` 控制正文和推理分片，`ToolCall(..., cut=...)` 控制参数切断，`delay` 控制逐帧节奏，`first_delay` 单独控制前导帧后的第一次等待。观察首个正文帧前的状态时，在发请求前进入 `with probe.provider.hold_first_content(model) as reached`。同模型只允许一个待领取的闸门，下一条带正文的流式请求领取它。空正文、纯工具流和非流式请求照常完成。收到 `reached.wait()` 后观察 HTTP 状态或 WS 快照。退出 `with` 时放行，观察截止应早于 Provider 30 秒兜底。兜底会记录模型和请求号并截断流。
 2. 剧本**按序消费**，请求次数超出即返回 5xx（`ScriptExhaustedError` 附可读报告）——"不该发生的额外调用"会立刻变红，这是特性不是噪音；
 3. 失败报告与场景断言并列：teardown 的内置不变量对**场景创建／挂载的全部会话**（含 fork 出来的子会话）自动运行，失败抛 `ProbeInvariantError`，报告标注 `built-in invariants` + session id + 不变量名；
-4. `record_shape` 检查的是**实现写出的记录**（原始形态：null 不写、assistant 不存 `content_blocks` 的派生物）。它读的是全量原始记录，不只活跃链——这是它与 `assert_chain_invariants` 的使用差别。
+4. `record_shape` 检查的是**实现写出的记录**（原始形态：null 不写、assistant 不存 `content_blocks` 的派生物、非 assistant 不存块数组）。它读的是全量原始记录，不只活跃链——这是它与 `assert_chain_invariants` 的使用差别。
 
 模型名建议加注释锚定用途；`session.watch` 的游标随 `chat()` 推进会消耗已消费事件——需要回看整轮顺序时用 `since=0` 或 `since=<进入本轮前的 cursor>`。
 

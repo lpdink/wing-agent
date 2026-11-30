@@ -389,8 +389,9 @@ MessageLog  = 追加式混合记录 + aux kv（pending compaction 存于此）�
 ——旧形态不支持、不迁移（被跳过的 assistant 记录会切断它之前的链前缀，可能留下
 孤儿 tool 记录：这类会话需要重新开始，属"旧数据不支持"的既定后果）。**反方向是对称的**：
 非 assistant（user / tool / system）收到**块数组**同样报错——它们只存扁平 `content`，
-块进字段就等于正文在请求里凭空消失。显式 `null` 与键缺席同义（同 `exclude_none` /
-`canonical_record` 的口径），不触发这两道闸门。这类记录同样被 `TrackedList.load` 跳过
+块进字段就等于正文在请求里凭空消失。两侧的 null 口径**不对称**：非 assistant 侧判「值非
+`null`」（显式 `null` 等同缺席，同 `exclude_none` / `canonical_record` 的口径）；assistant
+侧判「键是否出现」，记录里显式写 `null` 同样算携带。这条记录同样被 `TrackedList.load` 跳过
 （同样切断链前缀）。**直接读 raw record 的路径**必须按 blocks 派生（或用 `Message`
 访问器），否则会读到一个不存在的键——目前四处：`first_user_title`（只读 user 记录，
 天然安全）、fork 的 draft（`_record_draft`）、`render_probe --jsonl`（调试工具）、

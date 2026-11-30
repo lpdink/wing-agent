@@ -68,10 +68,12 @@
 的违约形状。链拓扑编码不变：根节点 `parent_uuid=None`、区间末消息记在 `unzip_last_uuid`、
 窗口边界记在 `usage_boundary_uuid`。
 
-这个形状有两个**按 role 取数**的消费面跟着变（两者目前都没有"跳过压缩节点"的判据）：
+这个形状有三处**按 role 取数**的消费面跟着变（它们目前都没有"跳过压缩节点"的判据）：
 
 - `wing tail` / `wing head` 的 `--filter` / `-t` 元素按 role 选行：压缩节点算一条
   **user 文本**（`-t user` 会输出整段摘要；`-t assistant` 不再包含它）；
+- `wing wait` 的 `last_text` 取最后一条**非空 assistant 正文**：压缩节点不再命中（摘要不再
+  冒充助手回复；压缩之后还没有回复时 `last_text` 为空）；
 - 会话列表的标题回退（`first_user_title`，仅当 `metadata.session_name` 为空）取**文件里
   第一条非空文本 user 记录**：压缩节点排在原首条用户消息之后，正常会话的标题不受影响；
   只有"窗口里没有任何用户消息就被压缩"的会话会把摘要当标题（此前它无名、会被列表隐藏）。
@@ -174,9 +176,9 @@
   末尾提问 / 工具配对的构造性闭合 / 非单调 usage / 无 usage 兜底）、`test_agent_compaction.py`
   （inbox 闸门阻塞 / 保序 / 取消不丢输入 + agent 的准入与取消）、
   `test_compact_token_baseline.py`（口径边界）、`test_manual_compact.py`（链形状 / pending
-  丢弃 / 失败不半提交）、`test_compact_node_role.py`（节点是 user 消息 + 扁平 content、
-  非 assistant 携带块数组被拒、压缩后请求首条对话消息是 user）、`test_gateway_http.py`
-  （409 的路由映射）。
+  丢弃 / 失败不半提交）、`test_compact_node_role.py`（节点是 user 消息 + 扁平 content、压缩后
+  请求首条对话消息是 user；块数组守卫与它在加载侧的后果在 `test_message_single_storage.py` /
+  `test_tracked_list.py`）、`test_gateway_http.py`（409 的路由映射）。
 - probe（整机红线，`libs/wing-probe/scenarios/`）：`test_auto_compact.py`（early → pending →
   apply、跨进程重启、口径不回落）、`test_compact.py`（手动压缩的链形状、指令渲染、失败零
   变更、**忙碌 409**、**手动丢弃 pending**、**压缩期间投递的消息排在压缩之后**、**interrupt
