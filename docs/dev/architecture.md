@@ -342,7 +342,7 @@ provider 实例是**无状态**的（配置 + 连接池），生命周期归 `wi
 
 **客户端以 `status` 为准**。该字段必填且取值严格，缺失或未知即协议错误。公开的 `turn_started_at` 供客户端恢复当前 turn 的已耗时，空闲快照省略该字段。
 
-**ask 是一对事件：pending → settled**：每条 ask 轮次落两条 `AskEvent`——`state="pending"`（提问的事实）+ 一条结算记录（`answered` / `cancelled` / `expired` / `interrupted`，同 `tool_call_id`、同 `questions`、带权威 `answer`）。结算的唯一发射点是 `WingAgent.ask_feedback` 的四条退出路径（正常答复 / 取消 / 超时 / 打断），所以一条轮次恰好一条结算。`get_active_events()` 的重放规则：**结算态一律下发**（它是事实）；`pending` 仍按 `Inbox._feedback_waiters` 的键集合（`pending_ask_ids()`）过滤——只下发仍挂起的提问，`None` = 一条 pending 都不下发。前端只从事件渲染已结算卡（`ChatView::settle_ask` 是 live 与 replay 的**同一个**入口），**永不**拿 ask 去关联 tool_calls / 工具结果；AskUserQuestion 的工具卡因此不出现（它的卡就是 ask 事件的那张），Bash 危险命令确认仍保留 Bash 工具卡。定向答复交给对应的活跃 waiter；答复到达时 waiter 若已失效，网关返回 HTTP 400 或带 `feedback_waiter_inactive` 的 WS `error` 帧。完整契约见 [ask.md](ask.md)。
+**ask 是一对事件：pending → settled**：每条 ask 轮次落两条 `AskEvent`（`pending` + 一条结算记录），结算的唯一发射点是 `WingAgent.ask_feedback` 的四条退出路径。`get_active_events()` 的重放规则是「结算态一律下发；`pending` 按 waiter 且只认该 id 的最后一笔」。前端只从事件渲染（`ChatView::settle_ask` 是 live 与 replay 的同一个入口），**永不**拿 ask 去关联 tool_calls / 工具结果——**完整契约（事件形状 / 四态 / 重放 / 渲染 / 已知边界）见 [ask.md](ask.md)**；定向答复交给对应的活跃 waiter，waiter 失效时网关回 HTTP 400 或带 `feedback_waiter_inactive` 的 WS `error`。
 
 **前端重放**：`replay.rs` 两段式——先 replay_messages（建 ToolCall/thinking/text cell，`AskUserQuestion` 的 tool_call 与其结果不建卡），再 replay_events（**能力分发**：diff 按 tool_call_id 锚定插入对应 ToolCall cell 后；ask 的 pending 记录渲染为可答卡片、结算记录走 `ChatView::settle_ask`（与 live 同一入口）渲染为已结算卡；无渲染器的类型跳过以保持前向容忍；未知锚点 fallback append，与直播路径同款兜底）。前端**不再编码"孪生事件不得渲染"这类策略**——过滤已在后端 `FACT_EVENTS` 完成，前端只做能力分发。
 
