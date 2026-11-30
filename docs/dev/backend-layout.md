@@ -25,7 +25,7 @@
 │ L2 领域设施     store/* · event/* · event_bus · hooks/*                  │
 │                 request_context · tool_registry                          │
 ├──────────────────────────────────────────────────────────────────────────┤
-│ L1 领域模型     schema · media · chain                                   │
+│ L1 领域模型     schema · media · chain · attribution                     │
 ├──────────────────────────────────────────────────────────────────────────┤
 │ L0 基础         common/*（logger / fs / process / with_retry /           │
 │                 token_counter / utils）· build_info                      │
@@ -35,7 +35,7 @@
 | 层 | 包（路径） | 允许依赖 | 备注 |
 |---|---|---|---|
 | L0 基础 | `wing.common.*`、`wing.build_info` | 标准库 / L0 | 通用无领域依赖 |
-| L1 领域模型 | `wing.schema.*`、`wing.media.*`、`wing.chain` | L0–L1 | 叶子组，另有 R5 约束 |
+| L1 领域模型 | `wing.schema.*`、`wing.media.*`、`wing.chain`、`wing.attribution` | L0–L1 | 叶子组，另有 R5 约束（`chain` / `attribution` 不在叶子组里） |
 | L2 领域设施 | `wing.store.*`、`wing.event*`、`wing.event_bus`、`wing.hooks`、`wing.request_context`、`wing.tool_registry` | L0–L2 | 可被任意上层复用 |
 | L3 核心域 | `wing.config.*`、`wing.context.*`、`wing.session.*`、`wing.agent.*`、`wing.tools.*`、`wing.provider.*`、`wing.db.*`、`wing.audit.*`、`wing.wake.*`、`wing.metrics.*`、`wing.commands` | L0–L3 | `tools` / `provider` 另有更严规则（R2/R3）；`db` 不 import `store` / `session` / `audit`（下向依赖，评审口径） |
 | L4 编排与传输 | `wing.runtime`、`wing.system`、`wing.background`、`wing.gateway.*` | L0–L4 | 唯一允许依赖 gateway 的位置（R1 豁免 `runtime` / `background`） |
@@ -67,6 +67,7 @@
 | `schema/` | L1 | 领域模型：Message / Tool / ToolParam / ToolError / MediaRef 等公共类型与校验 |
 | `media/` | L1 | 媒体纯函数层（图片为主）：id / 格式 / 尺寸 / 信封 / 上传闸门与拒绝文案（图片与文件两条通道）/ 请求期投影 |
 | `chain.py` | L1 | 链拓扑引擎 TrackedList：uuid/parentUuid 链模型，I/O 全部委托 MessageLog |
+| `attribution.py` | L1 | 发送方归属（谁发的）：模型请求里的归属行字面量 + 格式卫生闸门——事实随消息落盘，表征只在 provider 序列化时发生（纯函数） |
 | `store/` | L2 | 会话持久状态唯一所有者：SessionStore / MessageLog / SessionMetadata（file / memory 后端） |
 | `event/`、`event_bus.py` | L2 | 事件类型 + 注册表 + 序列化边界（WingEvent / EVENT_TYPES / wire_dump）与全局 EventBus 路由 |
 | `hooks/`（registry / loader） | L2 | Hook 扩展点注册表 + 配置文件加载（`hook_registry.py` 与 `config.load_hooks` 于 11 归位一处） |

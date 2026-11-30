@@ -33,6 +33,10 @@
 用户消息为什么要单独一张表：`audit_*` 只有模型与工具调用，用户消息只有一个 lifetime 计数器
 （`metadata.usage.user_messages`），没有时间维度——热力图缺「人说话」这个语义轴。
 
+每一行还带 `origin_session_id`（迁移 v5，可空）：`wing run` 在 agent 的 shell 里声明的发送方，
+人工消息 / 存量行为 `NULL`。现有聚合与 `GET /api/usage` 的输出**一个都不读它**——这一列是给将来
+按来源（人类 / Agent）切分流量留的原始素材，先落着，将来不必再迁移补历史。
+
 ## 2. 端点
 
 ```

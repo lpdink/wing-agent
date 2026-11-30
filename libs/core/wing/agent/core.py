@@ -474,12 +474,21 @@ class WingAgent:
         role: str = "user",
         tool_call_id: str | None = None,
         media: list[MediaRef] | None = None,
+        origin_session_id: str | None = None,
     ) -> None:
-        """接收用户消息或 feedback。media 非空时消息携带媒体引用（字节在存储）。"""
+        """接收用户消息或 feedback。media 非空时消息携带媒体引用（字节在存储）。
+
+        ``origin_session_id`` 是发送方自述（谁发的），只带进消息当事实——正文不动。
+        """
         if self._closing:
             raise SessionBusyError("session is replacing or shutting down its agent")
         item = await self._inbox.post(
-            content, request_id, role, tool_call_id, media=media
+            content,
+            request_id,
+            role,
+            tool_call_id,
+            media=media,
+            origin_session_id=origin_session_id,
         )
         pending = item.pending_user_message() if item is not None else None
         if pending is not None:

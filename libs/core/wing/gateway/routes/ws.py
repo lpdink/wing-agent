@@ -159,6 +159,7 @@ async def handle_ws(ws: WebSocket) -> None:
                         client_id=client_id,
                         tool_call_id=req.tool_call_id,
                         media=req.media,
+                        origin_session_id=req.origin_session_id,
                     )
             except Exception as e:
                 log.error(f"Failed to handle request: {e}")

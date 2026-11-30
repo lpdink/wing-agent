@@ -135,6 +135,14 @@ class SendMessageRequest(BaseModel):
         default=None,
         description="回复某个 Ask 事件时携带其 tool_call_id，定向 resolve feedback waiter",
     )
+    origin_session_id: str | None = Field(
+        default=None,
+        description=(
+            "发送方会话 id（谁发的：`wing run` 在 agent 的 shell 里填 `WING_SESSION_ID`）。"
+            "只是**事实**：正文一个字都不改，后端在模型请求序列化时前置一行 "
+            "`[wing] comes from wing session: <sid>`。格式卫生同 session id（非法值 400）"
+        ),
+    )
 
 
 class CompactRequest(BaseModel):

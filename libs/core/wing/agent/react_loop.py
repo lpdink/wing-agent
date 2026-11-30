@@ -83,6 +83,17 @@ class _TurnAccumulator:
         return usage_wire(self.usage)
 
 
+def merged_origin(users: list[Message]) -> str | None:
+    """合并批次的来源（谁发的）：只有**所有**输入同源时才是那个来源。
+
+    drain-and-merge 把同一轮到达的多条输入拼成一条 user 消息（内容
+    ``"\n".join``）；来源不一致（steer 与自己的输入混批）时声称单一来源就是撒谎
+    ——回 ``None``（来源未知）。
+    """
+    origins = {msg.origin_session_id for msg in users}
+    return origins.pop() if len(origins) == 1 else None
+
+
 class ReActLoop:
     """ReAct 主循环编排器。
 
@@ -181,6 +192,9 @@ class ReActLoop:
         users = [item.message for item in batch if item.message.role == "user"]
         content = "\n".join(msg.content for msg in users if msg.content)
         media = [ref for msg in users for ref in (msg.media or [])]
+        # 合并后的正文是拼起来的：只有**所有**输入同源时才声称那个来源（唯一的
+        # 来源可断言）；来源不一致（steer 与本会话自己的输入混批）→ 未知。
+        origin = merged_origin(users)
         if not content and not media:
             self._inbox.input_request_ids.release(batch)
             return None
@@ -199,7 +213,12 @@ class ReActLoop:
             if modified is not None:
                 content = modified
             require_utf8(content, field="message content")
-            message = Message(role="user", content=content, media=media or None)
+            message = Message(
+                role="user",
+                content=content,
+                media=media or None,
+                origin_session_id=origin,
+            )
             can_call = self._can_call_llm(next_turn_index)
             if steer and not can_call:
                 self._inbox.prepend(batch)
@@ -241,7 +260,9 @@ class ReActLoop:
         self._sink.user_message_committed(message, origin_ids)
         with self._sink.best_effort():
             for item in pending:
-                self._sink.user_message_accepted(item.content, item.origin_request_id)
+                self._sink.user_message_accepted(
+                    item.content, item.origin_request_id, item.origin_session_id
+                )
         if ctx.compaction_applied:
             self._cm.publish_history_refresh()
         return message

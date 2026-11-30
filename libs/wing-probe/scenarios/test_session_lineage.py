@@ -33,7 +33,7 @@ from collections.abc import Mapping
 
 import pytest
 
-from wing_probe import Probe, Turn, read_metadata
+from wing_probe import HistoryView, Probe, Turn, read_metadata
 from wing_probe.driver import DriverHttpError
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
@@ -423,3 +423,73 @@ async def test_adopt_ignores_parent_and_never_rewrites(probe: Probe) -> None:
         encoding="utf-8"
     )
     assert "ignores parent session id" in log, log[-2000:]
+
+
+#: 模型请求里的归属行首（`wing/attribution.py` 的同一份字面量；本场景钉的是 wire 形状）。
+ATTRIBUTION_PREFIX = "[wing] comes from wing session: "
+
+
+@pytest.mark.probe_env(models=[LINEAGE_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_origin_is_a_fact_and_reaches_only_the_model_request(
+    probe: Probe,
+) -> None:
+    """`origin_session_id` 落盘是事实，正文干净；那行提示只出现在模型请求里。
+
+    WHEN 以子会话身份投递一条带 `origin_session_id` 的消息
+    THEN ``history.jsonl`` 的 user 记录带该字段、``content`` 一个前缀都没有；
+         假 Provider 收到的请求里 user 文本**以归属行开头**（模型看得见，
+         收件方的转录与 `wing tail` 看不见——想看得靠字段，不是靠正文）。
+    """
+    probe.register(LINEAGE_MODEL, *[Turn.of(text="ack") for _ in range(2)])
+    parent = await _create(
+        probe, session_id="origin-parent", model_id=LINEAGE_MODEL, tags=[VISIBLE_TAG]
+    )
+    parent_id = parent["session_id"]
+    child = await _create(
+        probe,
+        session_id="origin-child",
+        parent=parent_id,
+        model_id=LINEAGE_MODEL,
+        tags=[VISIBLE_TAG],
+    )
+    child_id = child["session_id"]
+
+    session = await probe.driver_required.attach(child_id, workspace=probe.workspace)
+    await probe.driver_required.http.request(
+        "POST",
+        "/api/session/send",
+        body={
+            "session_id": child_id,
+            "content": "fix the widget",
+            "origin_session_id": parent_id,
+        },
+    )
+    event = await session.watch.expect(["turn_result", "error"], within=60)
+    assert event.type == "turn_result", event.data
+
+    # 事实：字段落在消息记录上，正文原样。
+    history = HistoryView(probe.env.session_dir(child_id))
+    users = [m for m in history.messages() if m["role"] == "user"]
+    assert [m["content"] for m in users] == ["fix the widget"], users
+    assert users[0]["origin_session_id"] == parent_id, users[0]
+
+    # live 路径：收件方订阅到的两条用户消息事件都带着发送方（TUI 据此画标签）。
+    for kind in ("user_message_queued", "user_message_committed"):
+        frames = session.watch.events(kind)
+        assert [frame.data.get("origin_session_id") for frame in frames] == [
+            parent_id
+        ], f"{kind}: {[frame.data for frame in frames]}"
+        assert frames[-1].data["content"] == "fix the widget"
+
+    # 表征：模型请求里才有一行归属（顶在该 user 消息的正文之前）——
+    # 所以「模型看得见谁发的」，而落盘 / 转录 / `wing tail` 看到的仍是干净正文。
+    wire_users = [
+        message.content
+        for message in probe.last_request(LINEAGE_MODEL).context().messages
+        if message.role == "user"
+    ]
+    assert wire_users[-1] == f"{ATTRIBUTION_PREFIX}{parent_id}\n\nfix the widget", (
+        wire_users
+    )

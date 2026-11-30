@@ -59,6 +59,7 @@ libs/core/wing/
 │   ├── tags.py                      会话标签（会话元数据里的 opaque 字符串 + `pin` 标签约定）
 │   └── override.py                  AgentOverride — 创建期参数覆盖（领域类型，住领域层非网关）
 ├── chain.py                         TrackedList — 链拓扑引擎（I/O 委托 MessageLog）
+├── attribution.py                   发送方归属：模型请求里的归属行 + 格式闸门（事实随消息走，表征在序列化）
 ├── context/                         上下文域包：窗口投影 / 声明集 / 压缩 / 资源加载 / 缓存账本
 │   ├── manager.py                   ContextManager — 窗口投影 / 声明集 / rewind / pending compact 编排 / 缓存分段
 │   ├── compaction.py                Compactor — 压缩策略（LLM 摘要）+ 切点判据 select_cut + PendingCompact / LLMMessagesResult

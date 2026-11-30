@@ -243,6 +243,7 @@ async def send_message(
             session_id=body.session_id,
             tool_call_id=body.tool_call_id,
             media=body.media,
+            origin_session_id=body.origin_session_id,
         )
     except SessionBusyError as e:
         raise HTTPException(status_code=409, detail=str(e))

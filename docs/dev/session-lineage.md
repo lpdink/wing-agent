@@ -29,6 +29,19 @@
 唤醒记「什么事实叫醒谁」），唯一的交点是这个环境变量——两者都不校验对方的存在性，都是软机制。
 详见 [wake.md](wake.md)。
 
+同一份环境变量还有**第三个消费者**：`wing run` 把发送方作为 `origin_session_id` 报给网关
+（**只报事实**——正文一个字节都不改）。后端把它当消息属性落盘（`Message.origin_session_id`，
+`history.jsonl` 记录里可见，审计流水也留一列），表征只有一处：**模型请求序列化**时给该 user
+消息前缀一行 `[wing] comes from wing session: <sid>`（`libs/core/wing/attribution.py`）。
+所以收件方「转录干净、模型知情」：`wing tail` / TUI 正文里没有这行，TUI 另在气泡上方画一行
+dim `↳ from <sid>`（live 与 resume 两条路径都带该字段）。定向回答 ask（`--tool-call-id`）不报。
+
+**提示，不是凭据**：字段由调用方自述，任何客户端都能填任意合法形态的 session id（格式卫生照
+session id 的规则，因为它会进模型请求正文）。据此路由前应自行核对血缘
+（`wing ps --parent <sid>` / `wing info <sid>`）——与血缘、唤醒同为软机制。
+三个消费者共用一道卫生闸门（`cmd/common.rs` 的 `parent_session_id_from_env`，含首尾 trim），
+拿到的是同一个规范形。命令面见 `.agents/skills/wing-cli/SKILL.md` §3.2。
+
 `done` 的判据也不是「这一轮说完了」而是「这一层不会再自己动了」：多级体系里中间层派完活
 结束本轮，只要它自己或子树里还有会话会动（在跑 / 已排上下一轮 / 还被别人欠着一次叫醒），
 这次收口就押住不投递（wake.md §1.2）。判据沿**唤醒图**（亲子派发时登记的那些订阅）走，

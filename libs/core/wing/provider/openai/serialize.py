@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, TYPE_CHECKING
 
+from wing.attribution import attribution_prefix
 from wing.provider.base import mark_last_cache_control
 from wing.provider.media import (
     FOLLOWUP_GUIDE_TEXT,
@@ -71,7 +72,7 @@ class _SerializeMixin:
         if not any(m.media for m in messages):
             serialized: list[dict] = []
             for message in messages:
-                wire = message.to_openai()
+                wire = _with_attribution(message, message.to_openai())
                 if parts is not None and message.role != "system":
                     part = self.probe_part(
                         history_label(message.uuid, message.role), wire
@@ -116,7 +117,7 @@ class _SerializeMixin:
             slots = message_slots(
                 plans.get(i, []), media=media, cache=cache, role=msg.role
             )
-            base = msg.to_openai()
+            base = _with_attribution(msg, msg.to_openai())
             move_kept = delivery == "followup" and msg.role == "tool"
             extra: list[dict] = []
             for slot in slots:
@@ -175,3 +176,16 @@ class _SerializeMixin:
             ]
             return
         mark_last_cache_control(openai_messages, image_types=_IMAGE_PART_TYPES)
+
+
+def _with_attribution(message: Message, wire: dict) -> dict:
+    """把发送方归属拼进 user 消息的**文本**（正文本身在落盘时是干净的）。
+
+    前缀落在 content 字符串里，因此后续的 content 数组化（media part 追加）自然把它
+    作为第一个 text part；纯媒体消息（content 为空）因此变成一个前导 text part——
+    文本在前、图片在后的顺序与有正文时一致。只在有 origin 的 user 消息上动手。
+    """
+    if message.role != "user" or message.origin_session_id is None:
+        return wire
+    wire["content"] = attribution_prefix(message.origin_session_id) + wire["content"]
+    return wire
