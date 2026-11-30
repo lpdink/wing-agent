@@ -308,6 +308,7 @@ mod tests {
     fn ask_event_value() -> serde_json::Value {
         json!({
             "type": "ask",
+            "state": "pending",
             "session_id": "s1",
             "created_at": "2026-10-10T22:06:26.935654",
             "request_id": "req-1",
@@ -383,6 +384,7 @@ mod tests {
         // ask 缺 tool_call_id（必填字段漂移）。
         let drifted_ask = json!({
             "type": "ask",
+            "state": "pending",
             "session_id": "s1",
             "created_at": "2026-10-10T22:06:26.935654",
             "request_id": "req-1",

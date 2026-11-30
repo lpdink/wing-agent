@@ -352,6 +352,7 @@ fn test_scrollbar_works_while_a_panel_is_open() {
         vec![],
         vec![serde_json::json!({
             "type": "ask",
+            "state": "pending",
             "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-scrollbar",
             "questions": [{
@@ -747,6 +748,7 @@ fn test_wheel_scrolls_chat_while_ask_panel_is_open() {
         vec![],
         vec![serde_json::json!({
             "type": "ask",
+            "state": "pending",
             "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-wheel",
             "questions": [{

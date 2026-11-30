@@ -33,6 +33,7 @@ fn test_ask_panel_key_flow_submits_header_answer() {
         vec![],
         vec![serde_json::json!({
             "type": "ask",
+            "state": "pending",
             "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-9",
             "questions": [{
@@ -203,6 +204,7 @@ fn test_ask_panel_escape_interrupts_and_cancel_sends_sentinel() {
         vec![],
         vec![serde_json::json!({
             "type": "ask",
+            "state": "pending",
             "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "tool_call_id": "ask-10",
             "questions": [{"id": "q1", "header": "H", "question": "go?", "options": [{"label": "y"}]}],

@@ -438,7 +438,8 @@ pub enum WingEvent {
         /// feedback timeout.
         questions: Vec<AskQuestion>,
         /// `pending` = still answerable; anything else is a settlement.
-        #[serde(default)]
+        /// Required: every producer states it (`wire_dump` never strips a string),
+        /// so an absent key is a version mismatch, not "assume pending".
         state: AskState,
         /// The user's reply, verbatim (possibly still carrying the panel's
         /// `header: ` prefix). Only `answered` carries one: the cancel sentinel
@@ -1804,6 +1805,7 @@ mod tests {
     fn ask_requires_its_questions() {
         let json = r#"{
             "type": "ask",
+            "state": "pending",
             "tool_call_id": "tc-ask",
             "created_at": "2026-01-01T00:00:00+00:00",
             "request_id": "req-ask"
@@ -1813,6 +1815,7 @@ mod tests {
         // `tool_call_id` is required too: an ask without it cannot be routed.
         let no_id = r#"{
             "type": "ask",
+            "state": "pending",
             "questions": [{"id": "q1", "question": "proceed?"}],
             "created_at": "2026-01-01T00:00:00+00:00",
             "request_id": "req-ask"
@@ -1837,6 +1840,7 @@ mod tests {
         // options[{label, description}].
         let json = r#"{
             "type": "ask",
+            "state": "pending",
             "tool_call_id": "tc_ask",
             "questions": [
                 {
@@ -1870,28 +1874,10 @@ mod tests {
         }
     }
 
-    /// An ask round's settlement contract: `state` / `answer` are optional on
-    /// the wire (a record written before they existed reads back as `pending`),
-    /// every documented state round-trips, and an unknown one fails loudly.
+    /// An ask round's settlement contract: `state` is required and its vocabulary
+    /// is strict; `answer` is optional (only `answered` carries one).
     #[test]
-    fn ask_settlement_fields_default_to_pending() {
-        // No `state` / `answer` keys at all — the legacy shape.
-        let json = r#"{
-            "type": "ask",
-            "tool_call_id": "tc-ask",
-            "questions": [{"id": "q1", "question": "proceed?"}],
-            "created_at": "2026-01-01T00:00:00",
-            "request_id": "req-ask"
-        }"#;
-        match serde_json::from_str::<WingEvent>(json).unwrap() {
-            WingEvent::Ask { state, answer, .. } => {
-                assert_eq!(state, AskState::Pending, "absent state ⇒ pending");
-                assert!(state.is_pending());
-                assert_eq!(answer, None, "absent answer ⇒ None");
-            }
-            other => panic!("expected Ask, got {other:?}"),
-        }
-
+    fn ask_settlement_shape_is_required_and_strict() {
         // Every documented state decodes (explicit null answer = absent).
         for (raw, expected) in [
             ("pending", AskState::Pending),
@@ -1936,6 +1922,15 @@ mod tests {
         // Unknown state = version mismatch, not "guess what the card means".
         let future = settled.replace("\"answered\"", "\"abandoned\"");
         assert!(serde_json::from_str::<WingEvent>(&future).is_err());
+
+        // So is a frame without `state`: every producer states it, so an absent
+        // key means the two sides disagree about the type.
+        let mut bare: serde_json::Value = serde_json::from_str(settled).unwrap();
+        bare.as_object_mut().unwrap().remove("state");
+        assert!(
+            serde_json::from_value::<WingEvent>(bare).is_err(),
+            "an ask frame without `state` must fail to decode"
+        );
     }
 
     /// `settings_changed`：全字段解码，且**缺字段也能解码**

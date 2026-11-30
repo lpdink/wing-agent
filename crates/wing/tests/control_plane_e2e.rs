@@ -803,6 +803,7 @@ fn archived_404() -> (u16, String) {
 fn ask_event() -> Value {
     json!({
         "type": "ask",
+        "state": "pending",
         "session_id": SESSION_ID,
         "created_at": "2026-10-10T12:00:00",
         "request_id": "req-stub",

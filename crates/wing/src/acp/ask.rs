@@ -644,6 +644,7 @@ mod tests {
     fn questions_ask() -> WingEvent {
         event(json!({
             "type": "ask",
+            "state": "pending",
             "tool_call_id": "tc_ask",
             "questions": [
                 {"id": "theme", "header": "配色", "question": "选一个配色",
@@ -851,7 +852,7 @@ mod tests {
 
         // 空 tool_call_id：回不了 waiter，跳过。
         let empty_id = event(json!({
-            "type": "ask", "tool_call_id": "",
+            "type": "ask", "state": "pending", "tool_call_id": "",
             "questions": [{"id": "q", "question": "?"}],
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
@@ -870,7 +871,7 @@ mod tests {
     fn classify_rejects_settled_records() {
         for state in ["answered", "cancelled", "expired", "interrupted"] {
             let settled = event(json!({
-                "type": "ask", "tool_call_id": "tc_ask",
+                "type": "ask", "state": "pending", "tool_call_id": "tc_ask",
                 "questions": [{"id": "q", "question": "?"}],
                 "state": state, "answer": if state == "answered" { json!("q: yes") } else { serde_json::Value::Null },
                 "created_at": "c", "session_id": "s1", "request_id": "r",
@@ -898,7 +899,7 @@ mod tests {
         // 不可应答的事件 → None。
         assert!(default_answer(&text_event()).is_none());
         let empty_id = event(json!({
-            "type": "ask", "tool_call_id": "",
+            "type": "ask", "state": "pending", "tool_call_id": "",
             "questions": [{"id": "q", "question": "?"}],
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
@@ -962,7 +963,7 @@ mod tests {
     #[test]
     fn elicitation_message_is_the_question_or_a_count() {
         let single = event(json!({
-            "type": "ask", "tool_call_id": "tc", "questions": [
+            "type": "ask", "state": "pending", "tool_call_id": "tc", "questions": [
                 {"id": "q", "header": "", "question": "只问一句"}
             ],
             "created_at": "c", "session_id": "s1", "request_id": "r",
@@ -977,7 +978,7 @@ mod tests {
     #[tokio::test]
     async fn an_ask_without_questions_cancels_without_any_request() {
         let event = event(json!({
-            "type": "ask", "tool_call_id": "tc_empty", "questions": [],
+            "type": "ask", "state": "pending", "tool_call_id": "tc_empty", "questions": [],
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
         let mock = ScriptedAsk::new();
@@ -1090,6 +1091,7 @@ mod tests {
     fn free_text_first_ask() -> WingEvent {
         event(json!({
             "type": "ask",
+            "state": "pending",
             "tool_call_id": "tc_ff",
             "questions": [
                 {"id": "name", "header": "名字", "question": "叫什么名字"},

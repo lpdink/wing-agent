@@ -18,19 +18,26 @@ class AskEvent(WingEvent):
     type: Literal["ask"] = "ask"
     tool_call_id: str = ""
     questions: list[dict]          # AskQuestion.model_dump(by_alias=True) 列表
-    state: AskState = "pending"    # 新增；缺省 pending
-    answer: str | None = None      # 新增；answered 时为答复原文，其余为 null（不上线）
+    state: AskState                # 必填：pending / answered / cancelled / expired / interrupted
+    answer: str | None = None      # answered 时为答复原文（逐字），其余为 None（不上线）
 ```
 
 - `questions` 的元素形状是 `AskQuestion`（`id` / `header` / `question` /
   `multiSelect` / `options[{label, description}]`）——`AskUserQuestion` 与 Bash 危险命令
   确认**共用**这一种形状（一次确认 = 一条单选题）。
-- `state` 永远是字符串（不会被 null 剥离）；`answer` 为 None 时线格式上**没有该键**
-  （与 `wire_dump` 的既有 null 剥离一致）。所以判据是 `state` 的**值**，不是键的存在。
-- 缺 `state` 的旧记录 / 旧帧读回即 `pending`（向前兼容：旧日志读得回来）。
-- **`state` 的取值是严格词表**：认不出的值等于版本错配，整条 ask 事件解码失败
-  （不是"降级成某张已结算卡"）。所以**新增一个 state 值 = 破坏性协议变更**，必须三端
-  同版本一起发；不要把它当兼容性 bug 修。
+- `state` 是**字符串**（不会被 null 剥离），且**必填**：每个产出方都写它，线上一律带
+  这个键——客户端侧（Rust）没有缺省值，缺键即版本错配，整条 ask 事件解码失败。
+  `answer` 为 None 时线格式上**没有该键**（与 `wire_dump` 的既有 null 剥离一致），
+  所以 `answer` 的判据是键的存在。
+- **`state` 是严格词表**：认不出的值同样是版本错配（整条事件解码失败），而不是"降级成
+  某张已结算卡"。所以**新增一个 state 值 = 破坏性协议变更**，必须三端同版本一起发；
+  不要把它当兼容性 bug 修。
+- 落地细节（服务端内部，客户端不必关心）：**落盘模型**上 `state` 带缺省值 `pending`。
+  这不是给线上帧留的兼容口，而是加载路径的要求——链载入逐条容错，读不回来的记录会被
+  跳过，而后续记录的 `parent_uuid` 仍指向它，`trace_chain` 就在那里断掉（前缀整段丢失、
+  后续工具消息成孤儿）。所以「把字段改成必填」会静默毁掉改动前写下的会话，而不是
+  "拒绝一个不支持的版本"；这条约束由 `test_ask_settlement.py` 里那个真正加载
+  `history.jsonl` 的用例钉住。
 
 ### 一次 ask 轮次 = 两条记录
 
@@ -146,16 +153,19 @@ live 的 `tool_call_stream` / `tool_call` / `tool_call_result`（结果不得凭
 ✓ / ✗ / ⏱ 状态行（仅非 answered 时）      ← 见下
 ```
 
-- 答案配对（**权威实现在后端 `ask_user._answer_text`，前端必须逐字对齐**）：`answer`
-  按行切分，第 *i* 行 ↔ 第 *i* 问；只剥**该问的 tab label 前缀**（`header`，缺省 `id`，
-  即 `<label>: `），没有该前缀的行原样使用；**空行保留**（它也占一个下标，不能因为过滤
-  空行让后面的答案整体前移）。行数少于问题数时其余按未答显示（`(user did not answer)`，
-  dim）。三个判例：
+- 答案配对（**权威实现在后端 `ask_user._answer_text`，前端必须逐字对齐**）：先把整段
+  `answer` **trim**，再按行切分；第 *i* 行 ↔ 第 *i* 问；只剥**该问的 tab label 前缀**
+  （`header`，缺省 `id`，即 `<label>: `），没有该前缀的行原样使用；**中间的空行保留**
+  （它也占一个下标，不能因为过滤空行让后面的答案整体前移）。行数少于问题数时其余按未答
+  显示（`(user did not answer)`，dim）；`answered` 但答复为空（或只有空白）等于「什么都没
+  答」，每题都显示占位。判例：
 
 | `answer` | 配对结果 |
 |---|---|
 | `配色方案: 深色\n测试项: 多选, 预览` | 问0=`深色`；问1=两行（多选按 `", "` 拆） |
 | `配色方案: 深色\n\n名字: wing` | 问0=`深色`；问1=空（渲染为空）；问2=`wing` |
+| `\n配色方案: 深色` | 前导空行被 trim 掉：问0=`深色` |
+| `""` / `"   "` | 每题都是 `(user did not answer)` |
 | `裸答案` | 问0=`裸答案`（无前缀，原样）；其余未答 |
 
 - `state` 决定结尾一行：`answered` → 没有；`cancelled` →
