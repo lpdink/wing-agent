@@ -24,7 +24,6 @@
 //! `working` to `idle`, `update` fields mirror back through `info`).
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,7 +39,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 
 mod common;
 
-use common::e2e::{read_request, run_wing, start_fake_gateway};
+use common::e2e::{read_request, run_wing, run_wing_with_env, start_fake_gateway};
 
 const SESSION_ID: &str = "20261010-120000-abcdef01";
 /// The one session on disk; every other id is a 404.
@@ -872,35 +871,6 @@ fn status_text(status: u16) -> &'static str {
 // ============================================================
 // Harness
 // ============================================================
-/// Same as [`run_wing`], with extra environment variables (and the inherited
-/// `WING_SESSION_ID` removed first: the parent-session default would otherwise
-/// leak in from whatever started `cargo test`).
-async fn run_wing_env(args: &[&str], home: &Path, env: &[(&str, &str)]) -> (i32, String, String) {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_wing"));
-    command
-        .args(args)
-        .env("WING_HOME", home)
-        .env_remove("WING_SESSION_ID")
-        .env_remove("RUST_LOG")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let child = command.spawn().unwrap();
-    let output = match tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await
-    {
-        Ok(result) => result.unwrap(),
-        Err(_) => panic!("`wing {args:?}` did not exit in 30s"),
-    };
-    (
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).to_string(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
-    )
-}
 
 fn json_of(stdout: &str) -> Value {
     serde_json::from_str(stdout.trim())
@@ -2099,7 +2069,7 @@ async fn archived_session_gets_the_restore_hint_not_a_plain_404() {
 async fn watch_registers_a_session_subscription() {
     let stub = Stub::start("watch-create").await;
 
-    let (code, stdout, stderr) = run_wing_env(
+    let (code, stdout, stderr) = run_wing_with_env(
         &[
             "watch", SESSION_ID, "--to", "parent-1", "--on", "ask,done", "--times", "2",
         ],
@@ -2134,7 +2104,7 @@ async fn watch_registers_a_session_subscription() {
     );
 
     // `--json` 给出同一份事实（脚本消费面）。
-    let (code, stdout, stderr) = run_wing_env(
+    let (code, stdout, stderr) = run_wing_with_env(
         &["watch", SESSION_ID, "--to", "parent-1", "--json"],
         &stub.home,
         &[],
@@ -2149,7 +2119,7 @@ async fn watch_registers_a_session_subscription() {
     assert_eq!(payload["wake"]["source_session_id"], SESSION_ID);
 
     // 目标缺省取 WING_SESSION_ID（agent 的 shell 里就有）。
-    let (code, stdout, stderr) = run_wing_env(
+    let (code, stdout, stderr) = run_wing_with_env(
         &["watch", SESSION_ID],
         &stub.home,
         &[("WING_SESSION_ID", "env-parent")],
@@ -2390,7 +2360,7 @@ async fn wake_without_a_target_says_what_to_do() {
     let stub = Stub::start("wake-no-target").await;
 
     let (code, stdout, stderr) =
-        run_wing_env(&["wake", "--in", "30m", "-p", "x"], &stub.home, &[]).await;
+        run_wing_with_env(&["wake", "--in", "30m", "-p", "x"], &stub.home, &[]).await;
     assert_ne!(code, 0, "{stdout}{stderr}");
     assert!(
         stderr.contains("no target session: set WING_SESSION_ID or pass --to <sid>"),
@@ -2403,7 +2373,7 @@ async fn wake_without_a_target_says_what_to_do() {
     );
 
     // 同一条规则对 `watch` 成立（目标缺省来自 env）。
-    let (code, stdout, stderr) = run_wing_env(&["watch", SESSION_ID], &stub.home, &[]).await;
+    let (code, stdout, stderr) = run_wing_with_env(&["watch", SESSION_ID], &stub.home, &[]).await;
     assert_ne!(code, 0, "{stdout}{stderr}");
     assert!(stderr.contains("no target session"), "{stderr}");
     assert!(stub.trace().is_empty(), "{:?}", stub.trace());
@@ -2450,7 +2420,7 @@ async fn resumed_prompts_tag_the_resolved_id_before_sending() {
                 state.requests.clear();
                 state.tag_status = status;
             });
-            let (code, stdout, stderr) = run_wing_env(args, &stub.home, &[]).await;
+            let (code, stdout, stderr) = run_wing_with_env(args, &stub.home, &[]).await;
             let requests = stub.requests();
             let from_resume = requests
                 .iter()
@@ -2498,7 +2468,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     let stub = Stub::start("run-notify").await;
 
     // 1) 登记（显式目标 + 事件 + 自定义正文）
-    let (code, stdout, stderr) = run_wing_env(
+    let (code, stdout, stderr) = run_wing_with_env(
         &[
             "run",
             "-p",
@@ -2561,7 +2531,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
 
     // 2) `--no-notify`：一个字节也不发
     let before = stub.path_hits("/api/wake/create").len();
-    let (code, stdout, stderr) = run_wing_env(
+    let (code, stdout, stderr) = run_wing_with_env(
         &["run", "-p", "x", "--no-notify", "--notify-to", "parent-1"],
         &stub.home,
         &[],
@@ -2575,7 +2545,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     assert_eq!(stub.path_hits("/api/wake/create").len(), before);
 
     // 3) 回答 ask（`--tool-call-id`）：派发时那条订阅还在武装，别再登记
-    let (code, stdout, stderr) = run_wing_env(
+    let (code, stdout, stderr) = run_wing_with_env(
         &[
             "run",
             "-p",
@@ -2603,7 +2573,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     );
 
     // 4) 没有父会话也没有 `--to`：静默关闭（不是错误）
-    let (code, stdout, stderr) = run_wing_env(&["run", "-p", "x"], &stub.home, &[]).await;
+    let (code, stdout, stderr) = run_wing_with_env(&["run", "-p", "x"], &stub.home, &[]).await;
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
         stdout.contains("notify:      off (no parent session)"),
@@ -2613,7 +2583,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
 
     // 5) prompt 没发出去：撤回刚登记的触发器（不留一条会叫醒无关会话的订阅）
     stub.with(|state| state.send_status = 500);
-    let (code, stdout, stderr) = run_wing_env(
+    let (code, stdout, stderr) = run_wing_with_env(
         &["run", "-p", "x", "--notify-to", "parent-1"],
         &stub.home,
         &[],
@@ -2634,7 +2604,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     // 设的配额与正文，子会话收口时再也无人被叫醒。
     let cancels_before = stub.path_hits("/api/wake/cancel").len();
     stub.with(|state| state.wake_create_is_refresh = true);
-    let (code, stdout, stderr) = run_wing_env(
+    let (code, stdout, stderr) = run_wing_with_env(
         &["run", "-p", "x", "--notify-to", "parent-1"],
         &stub.home,
         &[],
@@ -2653,7 +2623,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     // 连撤回都失败：仍然是"prompt 没发出去"这个错误（不是注册错误），
     // 但告警行必须留下"触发器没撤掉"的痕迹。
     stub.with(|state| state.wake_cancel_status = 500);
-    let (code, stdout, stderr) = run_wing_env(
+    let (code, stdout, stderr) = run_wing_with_env(
         &["run", "-p", "x", "--notify-to", "parent-1"],
         &stub.home,
         &[],

@@ -637,7 +637,7 @@ async fn run_resident_loop(
                 }
                 Some(text) => {
                     // 转发：网关 inbox 决定 steer（轮到当前）还是排队（成新轮）。
-                    http.send_message(session_id, &text, None)
+                    http.send_message(session_id, &text, None, None)
                         .await
                         .map_err(|e| anyhow::anyhow!("Failed to send message: {e}"))?;
                     policy.on_message();
@@ -803,7 +803,7 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         false
     } else {
         if let Err(e) = http
-            .send_message(&session_id, &prompt, args.tool_call_id.clone())
+            .send_message(&session_id, &prompt, args.tool_call_id.clone(), None)
             .await
         {
             // 收尾纪律：还没进事件循环就退出——先把 pump 收干净，别把半收尾的

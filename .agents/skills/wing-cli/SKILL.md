@@ -98,9 +98,22 @@ tags: [cli, orchestration, reference, wake, headless]
 | `--agent <NAME>` / `-m/--model <ID>` / `--effort <low\|medium\|high\|xhigh\|max>` | 覆盖模板 / 模型 / 推理强度（创建期） |
 | `--system-prompt` / `--append-system-prompt` / `--max-turns` | 提示词与轮数上限（创建期） |
 | `--tag <TAG>`（可重复 / 逗号分隔） | 创建即打标；`-r` 时为追加 |
-| `--tool-call-id <ID>` | 定向回答一个在挂的 Ask（见 §4.3）；**这种调用不登记 notify** |
+| `--tool-call-id <ID>` | 定向回答一个在挂的 Ask（见 §4.3）；**这种调用不登记 notify、也不报告发送方** |
 | `--no-notify` / `--notify-to <SID>` / `--notify-on done,ask` / `--notify-prompt <TEXT>` | 唤醒登记：默认**开**，目标 = `WING_SESSION_ID` |
-| `--json` | 输出 `{session_id, parent_session_id, workspace, tags, notify…}` |
+| `--json` | 输出 `{session_id, parent_session_id, workspace, tags, attribution, notify…}` |
+
+在 agent 的 shell 里（`WING_SESSION_ID` 有值）发出的 `wing run`，发送请求会带上
+`origin_session_id`——**它只报告事实（谁发的），正文一个字都不改**。怎么表征归后端：网关把这条
+消息的模型请求前缀一行 `[wing] comes from wing session: <sid>`（落盘正文、`wing tail`、TUI 转录里
+都没有这一行；收件方的 TUI 在气泡上方另画一行 dim 标签）。
+
+**回答 ask（`--tool-call-id`）时不报**：答复正文会被原样交给工具（`ask_user` 按 `header: answer`
+逐行还原，Bash 确认的答案可能就是一个 `y`）。回执里「到底声明了没有」可以直接断言：`--json` 的
+`attribution` 字段（值 = 那个 sid，没声明时整键缺席），文本输出是 `prompt:` 之上的一行
+`attributed:  from <sid>`。`prompt` 字段恒为你给的**原文**。
+
+**这是提示，不是凭据**：任何客户端都能填任意合法形态的 session id，所以据它路由之前自己核对血缘
+（`wing ps --parent <sid>` / `wing info <sid>`）。与 `parent_session_id`、唤醒一样是软机制。
 
 唤醒登记是**软机制**，三种「没登记」的输出各自说明原因：
 
@@ -223,6 +236,7 @@ wing run -r "$SID" --tool-call-id call_abc -p "Dangerous command: y"
 ```
 
 回答这一步**不会**再登记 notify（输出 `off (answering an ask: …)`）：派发时那条订阅还在，够了。
+它同样不报告发送方——答复正文要逐字节干净地交给工具（见 §3.2）。
 
 ### 4.4 定时自唤醒（心跳）
 

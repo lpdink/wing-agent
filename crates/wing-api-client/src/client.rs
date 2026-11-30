@@ -226,16 +226,21 @@ impl GatewayClient {
     ///
     /// `tool_call_id` — 回复 Ask 事件时传入其 tool_call_id，
     /// 定向 resolve 对应的 feedback waiter。
+    ///
+    /// `origin_session_id` — 谁发的（agent 的 shell 里就是 `WING_SESSION_ID`）。
+    /// 只是**事实**：正文原样发送，后端把它落在消息上并在模型请求里表征。
     pub async fn send_message(
         &self,
         session_id: &str,
         content: &str,
         tool_call_id: Option<String>,
+        origin_session_id: Option<String>,
     ) -> Result<SendMessageResponse, ApiClientError> {
         let body = SendMessageRequest {
             session_id: session_id.to_owned(),
             content: content.to_owned(),
             tool_call_id,
+            origin_session_id,
         };
         self.post_json("/api/session/send", &body).await
     }

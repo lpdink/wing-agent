@@ -5,9 +5,12 @@
 //! - `wing -p`（stdio，编排器主力路径，即 agent 的 Bash 里跑的那条）遇到 `WING_SESSION_ID`
 //!   时，创建请求带上它；
 //! - `wing new` / `wing run` 请求带上它，且 `--json` 输出 = **读回**的 parent；
-//! - 环境里没有它（用户自己的 shell）= 根会话（请求不带字段、输出 null）。
+//! - 环境里没有它（用户自己的 shell）= 根会话（请求不带字段、输出 null）；
+//! - 同一个 env 还让 `wing run` 在发送请求里**报告发送方**（`origin_session_id`，
+//!   回答 ask 除外）：正文一个字节都不改，回执里 `prompt` 与 `attribution` 分开说。
 //!
-//! 假网关复用 [`acp_harness::gateway`]（自包含），这里只补它依赖的两个最小 fixture。
+//! 假网关复用 [`acp_harness::gateway`]（自包含），这里只补它依赖的两个最小 fixture；
+//! 子进程的环境设置走共享底座 [`e2e::wing_command`]（root shell 是缺省，要父会话就显式叠加）。
 
 mod acp_harness {
     use std::time::Duration;
@@ -47,9 +50,14 @@ mod acp_harness {
 
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+
+// 共享 CLI 底座（子进程环境设置的唯一一份）；本文件不 `mod common`（那会把渲染基线
+// harness 一起编进来），按路径单独 include。
+#[allow(dead_code)]
+#[path = "common/e2e.rs"]
+mod e2e;
 
 use acp_harness::gateway::FakeGateway;
 use acp_harness::gateway::RecordedRequest;
@@ -86,22 +94,23 @@ impl Drop for TempHome {
     }
 }
 
-/// 起一个 `wing`（真二进制），env 里只给测试要的东西。
+/// 起一个 `wing`（真二进制）并保持子进程活着（stdio 用例要随后 kill 它）。
 fn spawn_wing(home: &Path, args: &[&str], parent_env: Option<&str>) -> tokio::process::Child {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_wing"));
-    command
-        .args(args)
-        .env("WING_HOME", home)
-        .env_remove("WING_SESSION_ID")
-        .env_remove("RUST_LOG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    let mut command = e2e::wing_command(args, home);
     if let Some(parent) = parent_env {
         command.env("WING_SESSION_ID", parent);
     }
     command.spawn().expect("spawn wing")
+}
+
+/// 等一条 `/api/session/send` 并取出请求体（发送方归属断言看的就是它）。
+async fn wait_send(gateway: &FakeGateway) -> serde_json::Value {
+    let send: RecordedRequest = gateway
+        .wait_request("session/send", |request| {
+            request.path == "/api/session/send"
+        })
+        .await;
+    send.body.expect("send 请求体")
 }
 
 /// 等一条创建请求并取出请求体。
@@ -187,6 +196,202 @@ async fn wing_run_reports_the_recorded_parent() {
     let printed: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("wing run --json prints JSON");
     assert_eq!(printed["parent_session_id"], "sched");
+}
+
+/// `wing run` 报告发送方（事实）：`/api/session/send` 带 `origin_session_id`，
+/// **正文一个字节都不改**；回执把「请求了什么」与「声明了谁发的」分开说。
+#[tokio::test(flavor = "multi_thread")]
+async fn wing_run_reports_the_origin_without_touching_the_body() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+
+    let (code, stdout, stderr) = e2e::run_wing_with_env(
+        &["run", "-p", "task for the crew", "--json"],
+        home.path(),
+        &[("WING_SESSION_ID", "sched")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let sent = wait_send(&gateway).await;
+    assert_eq!(sent["content"], "task for the crew", "正文原样，不加前缀");
+    assert_eq!(sent["origin_session_id"], "sched");
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+    assert_eq!(printed["prompt"], "task for the crew");
+    assert_eq!(printed["attribution"], "sched");
+}
+
+/// `-r` 续跑（回报上级）同样报告：归属在「新建 / 恢复」的分支之后算。
+#[tokio::test(flavor = "multi_thread")]
+async fn wing_run_resuming_a_session_reports_the_origin() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+
+    let (code, stdout, stderr) = e2e::run_wing_with_env(
+        &["run", "-p", "dispatch", "--json"],
+        home.path(),
+        &[("WING_SESSION_ID", "child")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let created: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+    let parent = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let (code, stdout, stderr) = e2e::run_wing_with_env(
+        &[
+            "run",
+            "-r",
+            parent.as_str(),
+            "-p",
+            "done: all green",
+            "--json",
+        ],
+        home.path(),
+        &[("WING_SESSION_ID", "child")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let sent = gateway
+        .wait_request("report back to the parent", |request| {
+            request.path == "/api/session/send"
+                && request.body.as_ref().is_some_and(|body| {
+                    body["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("done: all green"))
+                })
+        })
+        .await;
+    let body = sent.body.expect("send 请求体");
+    assert_eq!(body["session_id"], parent.as_str());
+    assert_eq!(body["content"], "done: all green");
+    assert_eq!(body["origin_session_id"], "child");
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+    assert_eq!(printed["attribution"], "child");
+}
+
+/// 回答 ask（`--tool-call-id`）不声明来源：答复正文原样交给工具，回执也没有该字段。
+#[tokio::test(flavor = "multi_thread")]
+async fn wing_run_answering_an_ask_declares_no_origin() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    gateway.add_resumable("asking", None);
+
+    let (code, stdout, stderr) = e2e::run_wing_with_env(
+        &[
+            "run",
+            "-r",
+            "asking",
+            "--tool-call-id",
+            "call_abc",
+            "-p",
+            "y",
+            "--json",
+        ],
+        home.path(),
+        &[("WING_SESSION_ID", "sched")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let sent = wait_send(&gateway).await;
+    assert_eq!(sent["session_id"], "asking");
+    assert_eq!(sent["content"], "y", "答复正文一个字节都不动");
+    assert_eq!(sent["tool_call_id"], "call_abc");
+    assert!(
+        sent.get("origin_session_id").is_none(),
+        "键必须缺席：{sent}"
+    );
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+    assert!(printed.get("attribution").is_none(), "{printed}");
+}
+
+/// 用户自己的 shell（没有 `WING_SESSION_ID`）→ 什么都不声明；文本输出也没有归属行。
+#[tokio::test(flavor = "multi_thread")]
+async fn wing_run_outside_an_agent_shell_declares_no_origin() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+
+    let (code, stdout, stderr) =
+        e2e::run_wing_with_env(&["run", "-p", "task", "--json"], home.path(), &[]).await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let sent = wait_send(&gateway).await;
+    assert_eq!(sent["content"], "task");
+    assert!(sent.get("origin_session_id").is_none(), "{sent}");
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+    assert!(printed.get("attribution").is_none(), "{printed}");
+
+    let (code, stdout, stderr) =
+        e2e::run_wing_with_env(&["run", "-p", "task"], home.path(), &[]).await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(!stdout.contains("attributed:"), "{stdout}");
+}
+
+/// 非法的 `WING_SESSION_ID` 被卫生闸门丢弃 → 按根 shell 处理：不声明来源。
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_caller_env_declares_no_origin() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+
+    for bad in [
+        "a/b".to_string(),         // 路径分隔符
+        "line\nbreak".to_string(), // 控制字符
+        ".hidden".to_string(),     // 点开头（存储的点命名空间）
+        "   ".to_string(),         // 纯空白（trim 后为空）
+        "x".repeat(129),           // 超过 128 字节
+    ] {
+        let (code, stdout, stderr) = e2e::run_wing_with_env(
+            &["run", "-p", "task", "--json"],
+            home.path(),
+            &[("WING_SESSION_ID", bad.as_str())],
+        )
+        .await;
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let printed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+        assert!(
+            printed.get("attribution").is_none(),
+            "{bad:?} 必须被丢弃：{printed}"
+        );
+    }
+    for request in gateway.requests() {
+        if request.path == "/api/session/send" {
+            let body = request.body.expect("send 请求体");
+            assert_eq!(body["content"], "task", "{body}");
+            assert!(body.get("origin_session_id").is_none(), "{body}");
+        }
+    }
+}
+
+/// 文本输出：`attributed:  from <sid>` 紧贴在 `prompt:` 之上。
+#[tokio::test(flavor = "multi_thread")]
+async fn wing_run_text_receipt_prints_the_attribution_line() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+
+    let (code, stdout, stderr) = e2e::run_wing_with_env(
+        &["run", "-p", "task"],
+        home.path(),
+        &[("WING_SESSION_ID", "sched")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let attributed = stdout
+        .lines()
+        .position(|line| line == "attributed:  from sched")
+        .unwrap_or_else(|| panic!("缺归属行：{stdout}"));
+    let prompt = stdout
+        .lines()
+        .position(|line| line.starts_with("prompt:"))
+        .unwrap_or_else(|| panic!("缺 prompt 行：{stdout}"));
+    assert_eq!(
+        attributed + 1,
+        prompt,
+        "归属行要紧贴在 prompt 之上：{stdout}"
+    );
 }
 
 /// `wing info`：有父显示 `parent:` 行；根会话不显示。

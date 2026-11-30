@@ -26,6 +26,11 @@ pub struct ClientRequest {
     /// `Some(vec![])` 与 `None` 等价，前端不发空表。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<MediaRef>>,
+    /// 谁发的（事实，不是正文）：`wing run` 在 agent 的 shell 里报
+    /// `WING_SESSION_ID`。TUI 是人在打字，不填——字段在这里只为让两条传输
+    /// （HTTP / WS）形状对称、其它前端也能报。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -51,6 +56,7 @@ mod tests {
             content: "hello".into(),
             tool_call_id: None,
             media: None,
+            origin_session_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("\"silent\""));
@@ -64,6 +70,7 @@ mod tests {
             content: "hi".into(),
             tool_call_id: Some("tc_1".into()),
             media: None,
+            origin_session_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"tool_call_id\":\"tc_1\""));
@@ -80,6 +87,7 @@ mod tests {
             content: "hello".into(),
             tool_call_id: None,
             media: None,
+            origin_session_id: None,
         };
         assert_eq!(
             serde_json::to_string(&req).unwrap(),
@@ -103,6 +111,7 @@ mod tests {
             content: "看这张图".into(),
             tool_call_id: None,
             media: Some(vec![media_ref()]),
+            origin_session_id: None,
         };
         assert_eq!(
             serde_json::to_string(&req).unwrap(),

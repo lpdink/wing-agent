@@ -521,6 +521,8 @@ impl RequestSender {
             content: content.to_string(),
             tool_call_id,
             media,
+            // TUI 是人在打字：它不声明来源（字段留给能报事实的前端，如 `wing run`）。
+            origin_session_id: None,
         };
         self.tx
             .send(OutboundRequest {
