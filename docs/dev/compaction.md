@@ -61,6 +61,13 @@
 `MessageLog` 的 aux 通道以 `pending_compact` 为键保存，文件后端写入会话目录下的
 `pending_compact.json`。换入时按 uuid 在当前链上自校验，找不到就丢弃（例如 rewind 或手动压缩改过链）。
 
+**压缩节点的形状**：一条普通的 **user 消息**——`role="user"` + 扁平 `content`（正文以
+`[Compact] ` 开头），**不带** `content_blocks`（块数组是 assistant 的唯一存储，非 assistant
+携带它会被 `Message` 的存储路由直接拒绝）。它取代整段历史，对模型来说是"一段被压缩的历史
+陈述"，而不是 agent 自己以前的发言；Anthropic 协议也因此不会出现"首条消息是 assistant"
+的违约形状。链拓扑编码不变：根节点 `parent_uuid=None`、区间末消息记在 `unzip_last_uuid`、
+窗口边界记在 `usage_boundary_uuid`。
+
 **换入**（`_apply_pending_compact`）：摘要节点取代 `msgs[:end_idx+1]`，`unzip_last_uuid`
 编码被压缩区间；保留区（tail）**整条复制**、只换链坐标（`uuid` / `parent_uuid`）——上下文
 事实与 provider 审计字段（`usage` / `stop_reason`）、媒体引用都随行。摘要和保留区由
@@ -71,7 +78,8 @@
 ## 3. 手动压缩
 
 预期行为：**全量**。取操作前的整个窗口（`get_context_window()`）走一次 LLM 摘要，结果成为
-新链的根（`unzip_last_uuid` = 操作前链末消息），保留区为空。侧重指令走
+新链的根（`unzip_last_uuid` = 操作前链末消息，`usage_boundary_uuid` = 自己），保留区为空
+——节点形状与自动压缩换入的同一条（user 消息 + 扁平 `content`）。侧重指令走
 `do_compact(instruction=…)`：条件渲染在摘要主体与格式约束（`<summary>` 标签 + CRITICAL
 "禁调工具"）之间；没有指令时 prompt 与默认策略逐字节一致。
 
@@ -155,7 +163,9 @@
   末尾提问 / 工具配对的构造性闭合 / 非单调 usage / 无 usage 兜底）、`test_agent_compaction.py`
   （inbox 闸门阻塞 / 保序 / 取消不丢输入 + agent 的准入与取消）、
   `test_compact_token_baseline.py`（口径边界）、`test_manual_compact.py`（链形状 / pending
-  丢弃 / 失败不半提交）、`test_gateway_http.py`（409 的路由映射）。
+  丢弃 / 失败不半提交）、`test_compact_node_role.py`（节点是 user 消息 + 扁平 content、
+  非 assistant 携带块数组被拒、压缩后请求首条对话消息是 user）、`test_gateway_http.py`
+  （409 的路由映射）。
 - probe（整机红线，`libs/wing-probe/scenarios/`）：`test_auto_compact.py`（early → pending →
   apply、跨进程重启、口径不回落）、`test_compact.py`（手动压缩的链形状、指令渲染、失败零
   变更、**忙碌 409**、**手动丢弃 pending**、**压缩期间投递的消息排在压缩之后**、**interrupt

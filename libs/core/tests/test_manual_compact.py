@@ -182,7 +182,7 @@ class TestManualCompact:
         assert cm._pending_compact_task is None
         assert cm._pending_compact_result is None
 
-    async def test_history_records_summary_as_assistant_message(self, tmp_dir):
+    async def test_history_records_summary_as_user_message(self, tmp_dir):
         cm = _make_cm(tmp_dir)
         _seed(cm)
         provider, _ = _mock_provider()
@@ -200,7 +200,10 @@ class TestManualCompact:
         ]
         summaries = [r for r in lines if _SUMMARY in str(r)]
         assert len(summaries) == 1
-        assert summaries[0]["role"] == "assistant"
+        # 压缩节点是一条普通的 user 消息：扁平 content 是唯一存储
+        assert summaries[0]["role"] == "user"
+        assert summaries[0]["content"] == _SUMMARY
+        assert "content_blocks" not in summaries[0]
 
 
 # ── pending compact 状态机 ────────────────────────────────────

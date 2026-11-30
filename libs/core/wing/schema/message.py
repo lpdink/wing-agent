@@ -240,7 +240,9 @@ class Message(ChainNode):
         - assistant：块数组是唯一存储，携带扁平内容即 raise（构造传 ``None``
           等于没传，记录里**显式出现**该键——含 ``null``——都算携带；records
           读回时由 ``TrackedList.load`` 的逐条容错跳过）。
-        - 非 assistant：写入私有存储，property 直通。
+        - 非 assistant：块数组不是存储形态，携带（非 null）即 raise——否则块进
+          字段、``content`` 仍为空，正文在请求里凭空消失。写入私有存储，
+          property 直通。
 
         构造（__init__）与加载（model_validate）共用此路径，业务代码无
         「哪种格式」特判。
@@ -255,7 +257,8 @@ class Message(ChainNode):
         data.pop("reasoning_content", None)
         tool_calls = data.pop("tool_calls", None)
 
-        if data.get("role") == "assistant":
+        role = data.get("role")
+        if role == "assistant":
             # 判据是「有没有给」（不是真值）：`content=""` / `tool_calls=[]`
             # 同样是旧形态的入参，不能被静默吞掉。
             if flat_given:
@@ -264,6 +267,13 @@ class Message(ChainNode):
                     "content / reasoning_content / tool_calls are derived from it"
                 )
             return handler(data)
+
+        if data.get("content_blocks") is not None:
+            raise ValueError(
+                f"only assistant messages store content_blocks; role={role!r} "
+                "stores flat content instead — put the text in content, not in a "
+                "block array (blocks would be dropped)"
+            )
 
         msg = handler(data)
         msg._content = content

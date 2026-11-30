@@ -447,8 +447,8 @@ class TestTraceChain:
 
         # Compact node: parent_uuid=None, unzip_last_uuid=u2
         compact = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact]")],
+            role="user",
+            content="[Compact]",
             uuid="cu",
             parent_uuid=None,
             unzip_last_uuid="u2",
@@ -483,8 +483,8 @@ class TestWalkFullChain:
         tl.append_detached(m3)
 
         compact = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary")],
+            role="user",
+            content="[Compact] summary",
             uuid="cu",
             parent_uuid=None,
             unzip_last_uuid="u2",

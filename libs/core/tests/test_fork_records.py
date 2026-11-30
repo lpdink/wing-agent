@@ -59,8 +59,8 @@ def _seed_compact(session) -> dict[str, str]:
 
     # append_detached 不填充 uuid/parent（调用方负责拓扑）——显式给定，便于断言
     compact_node = Message(
-        role="assistant",
-        content_blocks=[TextBlock(text="[Compact] summary")],
+        role="user",
+        content="[Compact] summary",
         parent_uuid=None,
     )
     compact_node.uuid = "cu"
@@ -290,8 +290,8 @@ class TestForkAfterCompact:
 
         # 回得去：fork 候选与源会话一致（含压缩前的 User Message 与 [Compact] 标记）
         targets = [t["content"] for t in child.context_manager.get_branch_targets()]
-        # 压缩节点在候选列表里带 [Compact] 前缀（get_branch_targets 的展示格式）
-        assert targets == ["old1", "[Compact] [Compact] summary", "tail1", "(current)"]
+        # 压缩节点是一条 user 消息：候选里就是它自己的正文（[Compact] 前缀在正文里）
+        assert targets == ["old1", "[Compact] summary", "tail1", "(current)"]
 
     @pytest.mark.asyncio
     async def test_fork_at_pre_compact_message_drops_the_compaction(self, sm, root):
@@ -325,7 +325,7 @@ class TestForkAfterCompact:
             "[Compact] summary"
         ]
         targets = [t["content"] for t in child.context_manager.get_branch_targets()]
-        assert targets == ["old1", "[Compact] [Compact] summary", "(current)"]
+        assert targets == ["old1", "[Compact] summary", "(current)"]
 
 
 # ============================================================
@@ -400,8 +400,8 @@ class TestForkUsageBoundary:
         cm.add_message(old2)
 
         compact = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary")],
+            role="user",
+            content="[Compact] summary",
             parent_uuid=None,
         )
         compact.uuid = "cu"
@@ -536,7 +536,7 @@ class TestForkDraftFromDerivedContent:
 
     @pytest.mark.asyncio
     async def test_fork_at_compact_node_returns_its_text(self, sm, root):
-        """目标 = 压缩节点（assistant + content_blocks）→ draft 是摘要文本。"""
+        """目标 = 压缩节点（user + 扁平 content）→ draft 是摘要文本。"""
         session = sm.create_session()
         _seed_compact(session)
 
@@ -629,8 +629,8 @@ class TestRemapOutOfPrefixReferences:
 
         records = [
             {
-                "role": "assistant",
-                "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
+                "role": "user",
+                "content": "[Compact] summary",
                 "uuid": "c1",
                 "unzip_last_uuid": "m1",
                 "usage_boundary_uuid": "outside-prefix",
@@ -651,8 +651,8 @@ class TestRemapOutOfPrefixReferences:
 
         records = [
             {
-                "role": "assistant",
-                "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
+                "role": "user",
+                "content": "[Compact] summary",
                 "uuid": "c1",
                 "unzip_last_uuid": "m1",
                 "usage_boundary_uuid": "outside-prefix",
@@ -669,8 +669,8 @@ class TestRemapOutOfPrefixReferences:
 
         records = [
             {
-                "role": "assistant",
-                "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
+                "role": "user",
+                "content": "[Compact] summary",
                 "uuid": "c1",
                 "unzip_last_uuid": "m1",
                 "usage_boundary_uuid": "m2",

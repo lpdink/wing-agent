@@ -20,7 +20,6 @@ from wing.schema import (
     ChainNode,
     LLMUsage,
     Message,
-    TextBlock,
     Tool,
 )
 from wing.schema.cache import (
@@ -621,8 +620,8 @@ class ContextManager:
             raise RuntimeError("apply called without pending compact result")
 
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text=pc.compact_content)],
+            role="user",
+            content=pc.compact_content,
             parent_uuid=None,
             unzip_last_uuid=pc.end_uuid,
         )
@@ -738,8 +737,8 @@ class ContextManager:
 
         last_compressed_uuid = msgs[-1].uuid if msgs else None
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text=compacted.content or "")],
+            role="user",
+            content=compacted.content or "",
             parent_uuid=None,
             unzip_last_uuid=last_compressed_uuid,
         )

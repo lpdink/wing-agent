@@ -615,7 +615,7 @@ class TestSelectCut:
     def test_trailing_question_is_a_cut_point(self):
         """末尾还没被回答的 user 消息：压缩它之前的一切，把问题留给本轮。"""
         msgs = [
-            Message(role="assistant", content_blocks=[TextBlock(text="[Compact] s")]),
+            Message(role="user", content="[Compact] s"),
             _user("next question"),
         ]
         assert (

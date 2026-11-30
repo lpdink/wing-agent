@@ -321,11 +321,14 @@ async def test_fork_after_compact_keeps_region_out_of_context(probe: Probe) -> N
     source = probe.history(session)
     compact_node = source.messages()[0]
     assert compact_node["content"].startswith("[Compact]"), compact_node
+    assert compact_node["role"] == "user", compact_node
 
     source_branches = [
         target["content"] for target in (await session.branches())["targets"]
     ]
     assert "alpha" in source_branches and "beta" in source_branches, source_branches
+    # 压缩节点本身也是候选（它现在是 user 消息，正文带 [Compact] 前缀）
+    assert compact_node["content"] in source_branches, source_branches
 
     child = await session.fork("current")
     assert_fork_of(source, probe.history(child), "current")
@@ -437,12 +440,12 @@ async def test_fork_at_pre_compact_message_ignores_the_compaction(probe: Probe) 
 @pytest.mark.probe_env(models=[COMPACT_FORK_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_fork_at_compact_node_derives_draft_from_blocks(probe: Probe) -> None:
-    """fork 目标是 assistant（压缩节点）时，draft 由 content_blocks 派生到 HTTP 面。
+async def test_fork_at_compact_node_carries_the_summary_as_draft(probe: Probe) -> None:
+    """fork 目标是压缩节点时，draft 把摘要正文原样交给 HTTP 面。
 
-    assistant 记录只存 ``content_blocks``（``content`` 是派生物、不落盘），而
-    ``draft`` 走 ``Message`` 访问器——record → draft → ``ForkSessionResponse``
-    这条链路必须把摘要文本原样交给客户端（CLI / SDK 用它重发被 fork 的那条）。
+    压缩节点是一条 user 消息（扁平 ``content`` 是唯一存储），而 ``draft`` 走
+    ``Message`` 访问器——record → draft → ``ForkSessionResponse`` 这条链路必须
+    把摘要文本原样交给客户端（CLI / SDK 用它重发被 fork 的那条）。
     """
     probe.register(
         COMPACT_FORK_MODEL,
@@ -457,9 +460,11 @@ async def test_fork_at_compact_node_derives_draft_from_blocks(probe: Probe) -> N
     source = probe.history(session)
     compact_node = source.messages()[0]
     assert compact_node["content"].startswith("[Compact]"), compact_node
-    # 原始记录里没有内容副本（find() 是事实视图，形状断言看 records）
+    assert compact_node["role"] == "user", compact_node
+    # 落盘记录就是那条 user 消息：扁平 content，没有 content_blocks
     raw = next(r for r in source.records if r.get("uuid") == compact_node["uuid"])
-    assert "content" not in raw, raw
+    assert raw["content"] == compact_node["content"], raw
+    assert "content_blocks" not in raw, raw
 
     child = await session.fork(compact_node["uuid"])
     assert child.response["draft"] == compact_node["content"], child.response

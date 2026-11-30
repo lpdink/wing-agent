@@ -149,8 +149,8 @@ class TestCompact:
         # 手动触发 compact
         cut_idx = 2
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary of old1 and old2")],
+            role="user",
+            content="[Compact] summary of old1 and old2",
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -195,8 +195,8 @@ class TestCompact:
         cm.add_messages(msgs)
 
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary")],
+            role="user",
+            content="[Compact] summary",
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -263,8 +263,8 @@ class TestRewind:
         cm.add_messages(msgs)
 
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary")],
+            role="user",
+            content="[Compact] summary",
             parent_uuid=None,
         )
         compact_node.uuid = "cu"
@@ -277,7 +277,7 @@ class TestRewind:
         cm._messages.set_tip("u2")
         assert [target["content"] for target in cm.get_branch_targets()] == [
             "old1",
-            "[Compact] [Compact] summary",
+            "[Compact] summary",
             "first post compact",
             "(current)",
         ]
@@ -302,7 +302,7 @@ class TestRewind:
         assert cm._last_prompt_tokens() == 42
         assert [target["content"] for target in cm.get_branch_targets()] == [
             "old1",
-            "[Compact] [Compact] summary",
+            "[Compact] summary",
             "(current)",
         ]
 
@@ -381,8 +381,8 @@ class TestRewind:
 
         # 模拟 compact
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact]")],
+            role="user",
+            content="[Compact]",
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -457,8 +457,8 @@ class TestGetBranchTargets:
 
         # 模拟 compact
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact]")],
+            role="user",
+            content="[Compact]",
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -481,6 +481,42 @@ class TestGetBranchTargets:
         assert targets[2]["content"] == "tail1"
         # 最后是 (current)
         assert targets[3]["uuid"] == "current"
+
+    def test_branch_targets_include_legacy_compact_node(self, tmp_dir):
+        """历史记录里的压缩节点（assistant + content_blocks）照样进候选列表。
+
+        记录是历史事实、不迁移形态：候选靠 ``[Compact]`` 标记与 ``unzip_last_uuid``
+        识别，与 role 无关（回退 / 分叉到压缩节点本身因此对老会话仍然可用）。
+        """
+        cm = _make_cm(tmp_dir)
+        msgs = [
+            Message(role="user", content="old1"),
+            Message(role="assistant", content_blocks=[TextBlock(text="old2")]),
+            Message(role="user", content="tail1"),
+        ]
+        cm.add_messages(msgs)
+
+        compact_node = Message(
+            role="assistant",
+            content_blocks=[TextBlock(text="[Compact] summary")],
+            parent_uuid=None,
+            unzip_last_uuid=msgs[1].uuid,
+        )
+        compact_node.uuid = "cu"
+        relinked = Message(role="user", content="tail1", parent_uuid="cu")
+        relinked.uuid = "rt"
+        cm._messages.append_detached(compact_node)
+        cm._messages.append_detached(relinked)
+        cm._messages.set_tip("rt")
+
+        targets = cm.get_branch_targets()
+        assert [target["uuid"] for target in targets] == [
+            msgs[0].uuid,
+            "cu",
+            "rt",
+            "current",
+        ]
+        assert "summary" in targets[1]["content"]
 
     def test_branch_targets_includes_current(self, tmp_dir):
         """get_branch_targets 末尾包含 (current) 选项。"""
