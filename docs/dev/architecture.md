@@ -342,9 +342,9 @@ provider 实例是**无状态**的（配置 + 连接池），生命周期归 `wi
 
 **客户端以 `status` 为准**。该字段必填且取值严格，缺失或未知即协议错误。公开的 `turn_started_at` 供客户端恢复当前 turn 的已耗时，空闲快照省略该字段。
 
-**pending ask 重放**：`AskEvent` 落盘。后端用 `Inbox._feedback_waiters` 的键集合（`pending_ask_ids()`）作权威待答集合，`get_active_events()` 据此只下发仍挂起的 ask。前端用 `AskPanel::new` 渲染 Ask cell 并注册可答状态，定向答复交给对应的活跃 waiter。答复到达时 waiter 若已失效，网关返回 HTTP 400 或带 `feedback_waiter_inactive` 的 WS `error` 帧。
+**ask 是一对事件：pending → settled**：每条 ask 轮次落两条 `AskEvent`——`state="pending"`（提问的事实）+ 一条结算记录（`answered` / `cancelled` / `expired` / `interrupted`，同 `tool_call_id`、同 `questions`、带权威 `answer`）。结算的唯一发射点是 `WingAgent.ask_feedback` 的四条退出路径（正常答复 / 取消 / 超时 / 打断），所以一条轮次恰好一条结算。`get_active_events()` 的重放规则：**结算态一律下发**（它是事实）；`pending` 仍按 `Inbox._feedback_waiters` 的键集合（`pending_ask_ids()`）过滤——只下发仍挂起的提问，`None` = 一条 pending 都不下发。前端只从事件渲染已结算卡（`ChatView::settle_ask` 是 live 与 replay 的**同一个**入口），**永不**拿 ask 去关联 tool_calls / 工具结果；AskUserQuestion 的工具卡因此不出现（它的卡就是 ask 事件的那张），Bash 危险命令确认仍保留 Bash 工具卡。定向答复交给对应的活跃 waiter；答复到达时 waiter 若已失效，网关返回 HTTP 400 或带 `feedback_waiter_inactive` 的 WS `error` 帧。完整契约见 [ask.md](ask.md)。
 
-**前端重放**：`replay.rs` 两段式——先 replay_messages（建 ToolCall/thinking/text cell），再 replay_events（**能力分发**：diff 按 tool_call_id 锚定插入对应 ToolCall cell 后、ask 渲染为可答卡片，无渲染器的类型跳过以保持前向容忍；未知锚点 fallback append，与直播路径同款兜底）。前端**不再编码"孪生事件不得渲染"这类策略**——过滤已在后端 `FACT_EVENTS` 完成，前端只做能力分发。
+**前端重放**：`replay.rs` 两段式——先 replay_messages（建 ToolCall/thinking/text cell，`AskUserQuestion` 的 tool_call 与其结果不建卡），再 replay_events（**能力分发**：diff 按 tool_call_id 锚定插入对应 ToolCall cell 后；ask 的 pending 记录渲染为可答卡片、结算记录走 `ChatView::settle_ask`（与 live 同一入口）渲染为已结算卡；无渲染器的类型跳过以保持前向容忍；未知锚点 fallback append，与直播路径同款兜底）。前端**不再编码"孪生事件不得渲染"这类策略**——过滤已在后端 `FACT_EVENTS` 完成，前端只做能力分发。
 
 **diff 载荷是窗口，不是文件**（`diff-payload-window`）：`DiffContentEvent.old_text/new_text` 只携带**变更区域 ± 3 行**（`tools/internal/diff_window.py` 的 `DIFF_CONTEXT_LINES`），外加窗口首行在各自修订版中的 1 起绝对行号 `old_start_line` / `new_start_line`（必填，网关恒发窗口）。Write / 新建文件仍发全量（`old_text=None` 即"全是新增"）；`replace_all` 每个匹配位置一条事件（同一 `tool_call_id`、按位置升序），前端按既有锚点顺序逐个插入 diff cell。前端**不折叠**：`DiffView` 逐行渲染后端给的窗口，gutter 行号与 `@@` 头由 `*_start_line` 推算（`LayoutConfig.diff_context` 已删除，前端不再有"上下文行数"这个策略旋钮）。窗口化把 diff 载荷从"随文件大小"降到"随变更区域大小"（实测 67 条事件 10.1 MB → 0.21 MB、渲染行 121k → 2.0k）。
 

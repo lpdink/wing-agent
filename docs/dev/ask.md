@@ -1,0 +1,166 @@
+# Ask：提问与结算（事件对契约）
+
+一次「agent 问用户问题」在链上是**一对事件**：`pending`（提问发生）+ **结算**（这次提问
+怎么收场的）。本文是这条链路的完整契约——后端怎么产出、重放怎么过滤、前端怎么渲染。
+**前端只从事件渲染，不得拿 ask 去关联 tool_calls / 工具结果**：那是跨源耦合，且
+Bash 确认 / cancel / 超时这三种收场反推不出来。
+
+本文是给所有前端（TUI / web（wing-app）/ ACP / 编排脚本）照抄的契约，可独立阅读。
+
+## 1. 事件形状（唯一权威）
+
+`libs/core/wing/event/react.py::AskEvent`：
+
+```python
+AskState = Literal["pending", "answered", "cancelled", "expired", "interrupted"]
+
+class AskEvent(WingEvent):
+    type: Literal["ask"] = "ask"
+    tool_call_id: str = ""
+    questions: list[dict]          # AskQuestion.model_dump(by_alias=True) 列表
+    state: AskState = "pending"    # 新增；缺省 pending
+    answer: str | None = None      # 新增；answered 时为答复原文，其余为 null（不上线）
+```
+
+- `questions` 的元素形状是 `AskQuestion`（`id` / `header` / `question` /
+  `multiSelect` / `options[{label, description}]`）——`AskUserQuestion` 与 Bash 危险命令
+  确认**共用**这一种形状（一次确认 = 一条单选题）。
+- `state` 永远是字符串（不会被 null 剥离）；`answer` 为 None 时线格式上**没有该键**
+  （与 `wire_dump` 的既有 null 剥离一致）。所以判据是 `state` 的**值**，不是键的存在。
+- 缺 `state` 的旧记录 / 旧帧读回即 `pending`（前向兼容形态）。
+
+### 一次 ask 轮次 = 两条记录
+
+| 记录 | 何时发 | 字段 |
+|---|---|---|
+| `pending` | 工具调 `ctx.ask_feedback()` 时（waiter 注册前后） | `state="pending"`、无 `answer` |
+| 结算 | 这次 ask 结束时（**恰好一条**） | `state ∈ answered/cancelled/expired/interrupted`，answered 带 `answer` |
+
+两条记录**共用** `tool_call_id`，结算记录**再带一份 `questions`**：结算记录必须
+**自包含**——只凭这一条就能渲染出问题与答案，不必回头找 `pending` 记录配对（那等于把
+耦合换个地方）。`pending` 记录不被改写（append-only：它是「当时确实提问了」的事实）。
+
+## 2. 四个结算态
+
+| state | 含义 | `answer` |
+|---|---|---|
+| `pending` | 有 waiter 在等，**可答** | 无 |
+| `answered` | 用户答了（含 Bash 确认答了但选项不认识——那是「这轮 ask 结束了」，工具可以再问一轮） | 答复原文，逐字 |
+| `cancelled` | 用户点了取消（前端回写 `__wing_ask_cancelled__` 哨兵） | 无（哨兵**不外泄**） |
+| `expired` | 等到 `FEEDBACK_TIMEOUT` 超时 | 无 |
+| `interrupted` | 轮次被打断 / waiter 被丢弃 | 无 |
+
+发射点唯一：`WingAgent.ask_feedback`（所有 ask 的唯一漏斗）的退出路径
+（`agent/core.py::_settle_ask`）。`expired` / `interrupted` 两条错误路径的发射走
+sink 的降级窗口（落盘失败降级为日志，绝不把原始异常换成落盘错误）。
+
+### 答复原文的形状
+
+`answer` 是用户答复的**原文**，逐行 `header: answer`（面板的 tab label 作前缀；多选 =
+选项 label 以 `", "` 连接；未答 = `(user did not answer)`）。剥前缀的规则与后端
+`ask_user._answer_text` 相同：第 i 行对应第 i 问，剥掉 `header: ` 或 `id: ` 前缀；没有
+前缀的行原样使用。
+
+## 3. 重放规则（`ContextManager.get_active_events`）
+
+- **结算态一律下发**：它是链上的事实，前端据它渲染已结算卡。
+- `pending` 仍按 `pending_ask_ids`（= `Inbox._feedback_waiters` 的键集合）过滤：只下发
+  **仍挂着**的提问（回一条失效的 pending 记录会渲染出活卡，用户回答进虚空）。
+  调用方没给待答集合（`None`）= 一条 `pending` 都不下发。
+
+因此：一条已答的 ask 在一次快照里只出现**一条**记录（结算那条）；一条仍在等的 ask 出现
+`pending` 那条。并发多条 ask 时各自独立（同一客户端可能同时收到「一问已答 + 一问等答」）。
+
+**已知边界**：崩溃残留的 `pending` ask（进程被杀，`pending` 记录后面没有结算记录）
+**不可见**——链上那条 pending 不在 waiter 集合里。读路径不写盘（不引入「加载期补写
+结算」这种写路径）。这是刻意的保守行为，不是 bug。
+
+## 4. 前端渲染契约
+
+### 4.1 一张 ask 只留一张卡
+
+`AskUserQuestion` 的**工具卡不渲染**（live 的 `tool_call_stream` / `tool_call` 与 resume
+的 `replay_messages` 三处都跳过），它的卡就是 ask 事件的那张。Bash 危险命令确认仍保留
+Bash 工具卡（确认卡是它之外的临时卡）。
+
+按这张卡的 `tool_call_index` 寻址的一切（工具耗时、diff 锚定、工具结果回填）必须对
+「卡不存在」安全（no-op），**不得凭空补一张**。
+
+### 4.2 `pending`：可交互卡
+
+建 `AskPanel`（tab 栏 + 当前页 + footer 键位提示），注册进待答队列（抢占键盘 / 状态为
+`blocked` / 未聚焦时桌面通知 / 滚到底）。答复经 `POST /api/session/send` + `tool_call_id`
+定向解析 waiter。
+
+### 4.3 结算态：只读的问答记录
+
+**同一入口**：live 事件与 resume 重放都调用 `ChatView::settle_ask`（TUI）；其他前端照此
+实现。它做两件事：
+
+1. 按**链序**找到**最老的一张未结算**同 id 的卡，把它改成结算态（不注册进待答队列、
+   不抢键盘、不通知）；
+2. 找不到未结算卡时，用该事件自带的 `questions` **补一张已结算卡**。
+
+「未结算」的判据是**这笔记录没被结算事件认领过**，不是「本地是否已答」：用户点 Submit
+的瞬间面板就变终态了，但它的结算事件随后才到，此时它仍必须能被认领。
+
+**Bash 重问的成对序列**：Bash 危险命令确认的重问复用同一个 `tool_call_id`，链上是
+`pending → answered → pending → answered`。所以必须按下标/链序配对（结算最老的一张未
+结算卡），不能按「最新同名」。
+
+**已结算卡的布局**（用户拍板）：
+
+```
+? 配色方案 > 测试项                     ← tab 栏保留（header 序列，无 Submit tab）
+                                        
+配色方案                                ← 每题一段：题头（header，dim/bold）
+这周的额度往哪烧？可以多选…              ← 问题原文（markdown，按宽度换行）
+  → 清小 bug 包（#262/…）                ← 答案（与问题按序配对；多选一选项一行）
+  → crash-safety 红线（#103+#149 合流）
+                                        
+测试项
+多选交互要不要？
+  → (user did not answer)               ← 占位（dim）
+                                        
+✓ / ✗ / ⏱ 状态行（仅非 answered 时）      ← 见下
+```
+
+- 答案配对：`answer` 原文按行切分、剥已知前缀、按**下标**对应问题；行数少于问题数时其余
+  按未答显示（`(user did not answer)`，dim）。
+- `state` 决定结尾一行：`answered` → 没有；`cancelled` →
+  `✗ Cancelled — the agent was told you cancelled.`；`expired` →
+  `⏱ No answer — the ask timed out.`；`interrupted` → `✗ Interrupted before an answer.`
+  （三种都仍显示问题原文，且**不**给未答问题补占位）。
+- 未选中的选项**不**列出（只显示选中答案），不伪造标记；不显示 footer 键位提示。
+
+### 4.4 只有 `pending` 是「待答」
+
+`wing asks`（含 `--wait`）、ACP 的 `classify` / `default_answer`、任何「等下一个 ask」
+的轮询都只把 `state == "pending"` 当待答。结算记录是历史：它的 `tool_call_id` 解析不到
+任何 waiter。ACP 侧尤其如此——ACP 没有「历史卡片」的概念，结算记录只是噪声。
+
+## 5. 代码坐标
+
+| 关注点 | 位置 |
+|---|---|
+| 事件形状 / `AskState` | `libs/core/wing/event/react.py` |
+| 结算发射点（唯一漏斗） | `libs/core/wing/agent/core.py::ask_feedback` → `_settle_ask` |
+| 重放规则 | `libs/core/wing/context/manager.py::get_active_events` |
+| 两个产出方 | `libs/core/wing/tools/builtin/ask_user.py` · `builtin/bash.py::_handle_dangerous_command` |
+| 面板模型 / 结算态 | `crates/wing/src/shared/panels/ask.rs`（`AskPanel::settle`） |
+| 结算卡渲染 | `crates/wing/src/ui/cells/ask_msg.rs`（`settled_lines`） |
+| live 与 replay 的同一入口 | `crates/wing/src/ui/chat_view/model.rs::settle_ask` |
+| live 投影 / 重放 | `crates/wing/src/app/projection.rs` · `app/replay.rs` |
+| 待答查询 | `crates/wing/src/cmd/asks.rs` · `crates/wing/src/acp/ask.rs` |
+
+## 6. 测试面
+
+- pytest：`libs/core/tests/test_ask_settlement.py`（四条退出路径各恰好一条结算记录 /
+  重放规则 / 事件形状）、`test_interrupt_commit.py`（真 interrupt 路径落盘）。
+- probe：`libs/wing-probe/scenarios/test_ask_settlement.py`（真网关 + 假 Provider：
+  answered / cancelled / interrupted 三条收场 + 快照投影）、
+  `test_dangerous_command_confirm.py`（Bash 重问的成对序列）、
+  `test_midjoin_sync.py`（中途订阅只看到结算记录）。
+- Rust：`crates/wing/src/app/tests/projection.rs`（live == resume 逐字节相等、工具卡两条
+  路径都不出现、Bash 卡照旧、重问配对）、`ui/cells/ask_msg.rs`（四态渲染）、
+  `protocol/events.rs`（缺字段解码 / 五值往返）、`cmd/asks.rs`、`acp/ask.rs`。

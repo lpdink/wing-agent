@@ -321,6 +321,7 @@ AGENTS.md 保持高信息密度总览；机制级细节去 `docs/dev/`（中文�
 | 文档 | 内容 |
 |------|------|
 | [`docs/dev/architecture.md`](docs/dev/architecture.md) | 三层架构与数据流、TUI / stdio / ACP / 编排 CLI 四种前端形态、远程工具、会话生命周期与中断提交语义、事件系统与统一日志、持久化与压缩 |
+| [`docs/dev/ask.md`](docs/dev/ask.md) | Ask 的完整生命周期（事件对 pending → settled、四个结算态、重放规则、只从事件渲染的契约、Bash 重问的成对序列、崩溃残留不可见）——**前端（含 web 端）照抄这一页** |
 | [`docs/dev/backend-layout.md`](docs/dev/backend-layout.md) | 后端分层规范（`libs/core/wing/**`）：分层图与依赖方向、每包职责一句话、迁移映射（历史记录）、分层守门测试（`test_layering.py`） |
 | [`docs/dev/cache-accounting.md`](docs/dev/cache-accounting.md) | 缓存账本（KV 前缀缓存）：分段表（谁产 label）、账本位置与上界、理论命中率定义、verdict / blame / avoidable 全表（每条结论落到「我能避免 / 该报 bug / 什么都不用做」）、降级与排错手册、回滚 |
 | [`docs/dev/compaction.md`](docs/dev/compaction.md) | 上下文压缩：自动（early）压缩的双阈值与 **usage 锚定的切点**（候选位置 / `p(c)` / 兜底口径）、pending 状态机与换入语义、手动压缩（全量 + 侧重指令）的**准入矩阵**、与 turn 的互斥（inbox 取出口闸门）、可中断、TUI 交互守卫与测试面 |
