@@ -272,7 +272,7 @@ class Message(ChainNode):
             raise ValueError(
                 f"only assistant messages store content_blocks; role={role!r} "
                 "stores flat content instead — put the text in content, not in a "
-                "block array (blocks would be dropped)"
+                "block array (it would not reach the model)"
             )
 
         msg = handler(data)

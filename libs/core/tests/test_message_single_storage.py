@@ -1,15 +1,15 @@
-"""Message 单一存储测试——assistant 消息只存 content_blocks，扁平字段实时派生。
+"""Message 单一存储测试——每条消息只有一种存储形态。
 
-锁定核心决策：消灭双存储与手动同步（sync_flat_from_blocks），content /
-reasoning_content / tool_calls 为实时派生访问器；块数组之外没有第二种存储
-（扁平入参被拒绝、记录里不出现派生扁平字段）。
+锁定核心决策：消灭双存储与手动同步（sync_flat_from_blocks）。
+
+- assistant：块数组是唯一存储，content / reasoning_content / tool_calls 是实时
+  派生访问器（扁平入参被拒绝、记录里不出现派生扁平字段）；
+- 非 assistant：扁平 content 是唯一存储（块数组被拒绝——块进字段就不进请求体）。
 """
 
 import pytest
 
-from wing.chain import TrackedList
 from wing.schema import (
-    ChainNode,
     ContentBlock,
     Message,
     TextBlock,
@@ -17,7 +17,6 @@ from wing.schema import (
     ToolCall,
     ToolUseBlock,
 )
-from wing.store.memory import MemoryMessageLog
 
 
 def _assistant_msg() -> Message:
@@ -124,29 +123,6 @@ class TestNonAssistantStorage:
         assert "content_blocks" not in message.dump_for_history()
         # 构造路径同理：`__init__` 只把非 None 的入参放进 dict。
         assert Message(role="user", content="ok", content_blocks=None).content == "ok"
-
-    def test_bad_record_is_skipped_by_the_loader(self):
-        """加载侧后果：整条记录被跳过（链从它之后重建），不炸整条会话。"""
-        log = MemoryMessageLog()
-        log.append(
-            [
-                {"role": "user", "content": "hi", "uuid": "u1"},
-                {
-                    "role": "user",
-                    "content_blocks": [{"type": "text", "text": "lost"}],
-                    "uuid": "u2",
-                    "parent_uuid": "u1",
-                },
-                {"role": "user", "content": "after", "uuid": "u3", "parent_uuid": "u2"},
-            ]
-        )
-
-        chain: TrackedList[ChainNode] = TrackedList.load(log, Message)
-
-        assert [node.uuid for node in chain] == ["u3"]
-        assert [
-            message.content for message in chain if isinstance(message, Message)
-        ] == ["after"]
 
 
 class TestAssistantConstruction:

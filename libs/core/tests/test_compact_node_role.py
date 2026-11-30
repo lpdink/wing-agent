@@ -9,7 +9,7 @@
    Anthropic 要求 ``messages[0]`` 是 user）。
 
 链拓扑编码（``parent_uuid=None`` / ``unzip_last_uuid`` / ``usage_boundary_uuid``）
-与角色无关，这里顺带钉住"换角色不改链编码"。
+由换入 / 压缩逻辑写入，不随节点角色变化。
 """
 
 from __future__ import annotations

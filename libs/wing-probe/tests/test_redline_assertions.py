@@ -389,6 +389,32 @@ def test_compact_transition_rejects_missing_prefix(tmp_path: Path) -> None:
     assert "content must start with '[Compact]'" in str(excinfo.value)
 
 
+def test_compact_transition_rejects_assistant_node(tmp_path: Path) -> None:
+    """压缩节点必须是一条 user 消息，且只存扁平 content。"""
+    before_records = compact_before()
+    write_session(tmp_path, "s1", before_records)
+    before = view_of(tmp_path, "s1")
+    write_session(
+        tmp_path,
+        "s1",
+        [
+            *before_records,
+            {
+                "role": "assistant",
+                "uuid": "c1",
+                "content_blocks": [{"type": "text", "text": "[Compact] 摘要"}],
+                "unzip_last_uuid": "a3",
+            },
+        ],
+    )
+    after = view_of(tmp_path, "s1")
+    with pytest.raises(HistoryAssertionError) as excinfo:
+        assert_compact_transition(before, after)
+    text = str(excinfo.value)
+    assert "compact node role must be 'user'" in text
+    assert "must store flat content" in text
+
+
 def test_compact_transition_rejects_deleted_before_node(tmp_path: Path) -> None:
     """compact 是 append-only：旧节点必须仍在 records 里。"""
     before_records = compact_before()

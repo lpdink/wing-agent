@@ -327,8 +327,8 @@ async def test_fork_after_compact_keeps_region_out_of_context(probe: Probe) -> N
         target["content"] for target in (await session.branches())["targets"]
     ]
     assert "alpha" in source_branches and "beta" in source_branches, source_branches
-    # 压缩节点本身也是候选（它现在是 user 消息，正文带 [Compact] 前缀）
-    assert compact_node["content"] in source_branches, source_branches
+    # 压缩节点本身也是候选（user 消息，正文带 [Compact] 前缀；候选正文按 [:100] 截断）
+    assert compact_node["content"][:100] in source_branches, source_branches
 
     child = await session.fork("current")
     assert_fork_of(source, probe.history(child), "current")
