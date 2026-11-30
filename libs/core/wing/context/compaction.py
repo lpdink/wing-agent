@@ -1,7 +1,8 @@
 # wing/context/compaction.py
 """Compactor — 上下文压缩引擎。
 
-负责判断压缩阈值、计算切割点、执行 LLM 压缩调用。
+负责判断压缩阈值、计算切割点、执行 LLM 压缩调用，以及压缩节点的正文——由槽位模板
+渲染而来（摘要 / 最后一条用户原话 / 读过与改过的文件）。
 不管理消息链状态——那是 ContextManager 的职责。
 """
 
@@ -91,6 +92,12 @@ def _for_summary(message: Message) -> Message:
 COMPACT_PREFIX = "[Compact]"
 """压缩节点正文的固定前缀——fork / rewind / 宿主前端与人工识别都依赖它。"""
 
+SYSTEM_REMINDER_PREFIX = "[System Reminder]"
+"""运行期注入的 user 消息前缀（工具热切换，见 `ContextManager.on_tools_changed`）。
+
+它 `role="user"` 地进链，但正文是工具 schema 一类的机器文本，不是用户原话。
+"""
+
 _COMPACT_SUMMARY_TAG = "summary"
 _COMPACT_LAST_USER_TAG = "last-user-message"
 _COMPACT_READ_FILES_TAG = "read-files"
@@ -120,10 +127,13 @@ class FileOps:
 
 
 def is_compact_node(message: Message) -> bool:
-    """压缩节点判据（全仓单点定义）：链根上的 ``[Compact] …`` user 消息。
+    """压缩节点的**内容**判据（全仓单点定义）：user + ``[Compact]`` 前缀 + 链根。
 
-    ``parent_uuid is None`` 是必要的：普通 user 消息正文里也可能以 ``[Compact]`` 开头
-    （用户自己打的字），只有链根那条是压缩产物。
+    链拓扑上还有一套 ``unzip_last_uuid`` 编码（它同时编码被压缩区间的末端），服务的是
+    fork / rewind 候选，不是"这段正文是不是压缩节点"。
+
+    代价：会话**第一条** user 消息同样没有 parent——用户自己以 ``[Compact]`` 开头打字时
+    会被当成节点（不进 last-user 槽）。前缀是保留字，这个误判可以接受。
     """
     return (
         message.role == "user"
@@ -132,7 +142,7 @@ def is_compact_node(message: Message) -> bool:
     )
 
 
-def parse_compact_slots(content: str) -> str | None:
+def parse_last_user_slot(content: str) -> str | None:
     """解析压缩节点正文的 ``<last-user-message>`` 块（继承的唯一来源）。
 
     其余块一律不解析：文件清单随本轮窗口替换、不继承（见 docs/dev/compaction.md）。
@@ -172,8 +182,8 @@ def collect_file_ops(messages: list[Message]) -> FileOps:
             for call in message.tool_calls or ():
                 calls[call.id] = call
 
+    # path → "read" / "modified"，插入序即"最后触碰序"（重新触碰时先 pop 再插）。
     kinds: dict[str, str] = {}
-    touched: list[str] = []
     for message in messages:
         if message.role != "tool" or message.tool_success is not True:
             continue
@@ -181,17 +191,12 @@ def collect_file_ops(messages: list[Message]) -> FileOps:
         if call is None or call.name not in _FILE_OP_TOOLS:
             continue
         path = call.arguments.get("path")
-        if not isinstance(path, str) or not path:
+        if not isinstance(path, str) or not path.strip():
             continue
-        if call.name in _MODIFYING_TOOLS:
-            kinds[path] = "modified"
-        else:
-            kinds.setdefault(path, "read")
-        if path in touched:
-            touched.remove(path)
-        touched.append(path)
+        previous = kinds.pop(path, "read")
+        kinds[path] = "modified" if call.name in _MODIFYING_TOOLS else previous
 
-    recent = tuple(reversed(touched))
+    recent = tuple(reversed(kinds))
     return FileOps(
         read=tuple(path for path in recent if kinds[path] == "read"),
         modified=tuple(path for path in recent if kinds[path] == "modified"),
@@ -220,19 +225,39 @@ def _compact_block(tag: str, body: str) -> str:
 
 
 def _last_user_text(window: list[Message]) -> str | None:
-    """区间内最后一条**真实** user 消息的原文（压缩节点自己不算）。
+    """区间内最后一条**用户原话**（机器生成的 user 消息不算）。
 
-    跳过压缩节点是硬要求：单轮长任务再压一次时，区间首条就是上一轮节点，把它当
-    last-user 会把整份摘要抄进 last-user 块（越压越长）。正文无文本（纯图 / 纯空白）
-    的 user 消息同样跳过——没有原话可留。
+    两类 user 消息跳过：压缩节点（单轮长任务再压一次时区间首条就是上一轮节点，把它当
+    last-user 会把整份摘要抄进槽位、越压越长）与 System Reminder（工具热切换注入的
+    schema 清单）。判据按**正文前缀**：它不依赖链根位置，节点哪天不在链根也不会漏。
+    正文无文本（纯图 / 纯空白）的同样跳过——没有原话可留。
     """
     for message in reversed(window):
-        if message.role != "user" or is_compact_node(message):
+        if message.role != "user":
             continue
         content = message.content or ""
+        if content.startswith((COMPACT_PREFIX, SYSTEM_REMINDER_PREFIX)):
+            continue
         if content.strip():
             return content
     return None
+
+
+def build_compact_node(window: list[Message], summary: str) -> str:
+    """压缩节点的完整正文（压缩区间 + 本轮摘要）。
+
+    last-user 槽的继承只可能来自窗口**第一条**：压缩节点恒为链根，换入 / 手动压缩 /
+    fork / 冷加载都让它成为根。区间里有真实原话时替换、没有时沿用上一节点的同名块。
+    """
+    previous = window[0] if window and is_compact_node(window[0]) else None
+    inherited = (
+        parse_last_user_slot(previous.content or "") if previous is not None else None
+    )
+    return render_compact_node(
+        summary,
+        _last_user_text(window) or inherited,
+        collect_file_ops(window),
+    )
 
 
 def resolve_context_tokens(
@@ -342,8 +367,8 @@ class Compactor:
 
     Be concise but complete - err on the side of including information that would prevent duplicate work or repeated mistakes. Write in a way that enables immediate resumption of the task."""
 
-    # 工具禁令前置（长上下文的开头是 recency 之外的第二个强位置）；侧重指令居中，
-    # <summary> 格式约束保持末位——提取是硬契约，格式失守即整次压缩报废。
+    # 禁令在前，侧重指令居中，<summary> 格式约束保持末位——提取是硬契约，格式失守
+    # 即整次压缩报废。
     _COMPACT_PROMPT_TOOL_BAN = """## CRITICAL: DO NOT call any tools or functions.
     ## DO NOT execute any tool calls.
     ## Any tool calls in your response will be SILENTLY IGNORED.
@@ -549,19 +574,9 @@ class Compactor:
             self._extract_compact_result(response.content or "")
         ).strip()
         window = [m for m in full_messages if m.role != "system"]
-        previous = window[0] if window and is_compact_node(window[0]) else None
-        inherited = (
-            parse_compact_slots(previous.content or "")
-            if previous is not None
-            else None
-        )
 
         return LLMResponse(
-            content=render_compact_node(
-                summary,
-                _last_user_text(window) or inherited,
-                collect_file_ops(window),
-            ),
+            content=build_compact_node(window, summary),
             usage=response.usage,
             reasoning_content=response.reasoning_content,
         )

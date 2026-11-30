@@ -32,6 +32,7 @@ from wing.schema.cache import (
 
 from .cache_ledger import CacheLedger
 from .compaction import (
+    SYSTEM_REMINDER_PREFIX,
     CompactionAborted,
     Compactor,
     LLMMessagesResult,
@@ -247,7 +248,7 @@ class ContextManager:
     ) -> None:
         """向 context chain 追加 System Reminder，告知模型工具变更。"""
         lines: list[str] = [
-            "[System Reminder] Your available tools have changed.",
+            f"{SYSTEM_REMINDER_PREFIX} Your available tools have changed.",
             "",
         ]
 

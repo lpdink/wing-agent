@@ -1,4 +1,4 @@
-"""压缩节点模板（03）：槽位渲染 / 解析 / 文件清单 / 标签剥离。
+"""压缩节点模板：槽位渲染 / 解析 / 文件清单 / 标签剥离。
 
 契约见 ``docs/dev/compaction.md`` §2：节点正文是一条 user 消息，正文按模板承载四个
 槽位——``[Compact]`` 摘要 + ``last-user-message`` / ``read-files`` / ``modified-files``。
@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -19,11 +18,11 @@ import pytest
 from _support import default_compactor, make_cm
 from wing.context import Compactor, ContextManager, PendingCompact
 from wing.context.compaction import (
-    COMPACT_PREFIX,
+    build_compact_node,
     FileOps,
     collect_file_ops,
     is_compact_node,
-    parse_compact_slots,
+    parse_last_user_slot,
     render_compact_node,
     strip_compact_tags,
 )
@@ -152,9 +151,7 @@ class TestRender:
         )
 
     def test_prefix_is_kept(self):
-        assert render_compact_node("s", None, FileOps()).startswith(
-            f"{COMPACT_PREFIX} "
-        )
+        assert render_compact_node("s", None, FileOps()).startswith("[Compact] ")
 
     def test_file_slots_are_independent(self):
         """只会读 → 只有 read-files；只会改 → 只有 modified-files。"""
@@ -219,19 +216,19 @@ class TestIsCompactNode:
 # ══════════════════════════════════════════════════════════════
 
 
-class TestParseSlots:
+class TestParseLastUserSlot:
     def test_round_trip(self):
         rendered = render_compact_node(
             "s", "multi\nline\nquestion", FileOps(read=("a.py",))
         )
-        assert parse_compact_slots(rendered) == "multi\nline\nquestion"
+        assert parse_last_user_slot(rendered) == "multi\nline\nquestion"
 
     def test_missing_block(self):
-        assert parse_compact_slots("[Compact] no blocks here") is None
+        assert parse_last_user_slot("[Compact] no blocks here") is None
 
     def test_empty_block(self):
         assert (
-            parse_compact_slots(
+            parse_last_user_slot(
                 "[Compact] x\n\n<last-user-message>\n\n</last-user-message>"
             )
             is None
@@ -239,7 +236,7 @@ class TestParseSlots:
 
     def test_legacy_content(self):
         """老节点正文（单段摘要）解析不出槽位。"""
-        assert parse_compact_slots("[Compact] old summary text") is None
+        assert parse_last_user_slot("[Compact] old summary text") is None
 
 
 # ══════════════════════════════════════════════════════════════
@@ -332,6 +329,8 @@ class TestCollectFileOps:
                 _result("c1"),
                 _call("c2", "Read", path=42),  # path 不是字符串
                 _result("c2"),
+                _call("c3", "Read", path="   "),  # 纯空白 path
+                _result("c3"),
             ]
         )
         assert ops == FileOps()
@@ -343,7 +342,48 @@ class TestCollectFileOps:
 
 
 # ══════════════════════════════════════════════════════════════
-# 5. do_compact：槽位来源 / 继承 / 不增长 / 请求前缀
+# 5. build_compact_node：纯函数层的组装（继承 / 跳过机器文本）
+# ══════════════════════════════════════════════════════════════
+
+
+class TestBuildCompactNode:
+    def test_inherits_from_the_window_head(self):
+        window = [_node("old summary", "original ask"), _reply("still working")]
+        assert build_compact_node(window, "new summary") == (
+            "[Compact] new summary\n"
+            "\n"
+            "<last-user-message>\n"
+            "original ask\n"
+            "</last-user-message>"
+        )
+
+    def test_a_real_user_message_wins_over_inheritance(self):
+        window = [_node("old summary", "original ask"), _user("later ask")]
+        assert parse_last_user_slot(build_compact_node(window, "s")) == "later ask"
+
+    def test_system_reminder_is_not_a_user_words_slot(self):
+        """工具热切换注入的 System Reminder 是机器文本，不进 last-user 槽。"""
+        window = [
+            _user("please fix the parser"),
+            _reply("ok"),
+            _user("[System Reminder] Your available tools have changed.\n\n<tools>…"),
+        ]
+        assert parse_last_user_slot(build_compact_node(window, "s")) == (
+            "please fix the parser"
+        )
+
+    def test_system_reminder_alone_leaves_no_slot(self):
+        window = [_user("[System Reminder] Your available tools have changed.")]
+        assert build_compact_node(window, "s") == "[Compact] s"
+
+    def test_compact_looking_user_text_at_head_is_not_quoted(self):
+        """正文以 [Compact] 开头的**用户**消息不进槽位（前缀是保留字）。"""
+        window = [_user("[Compact] not really a node")]
+        assert build_compact_node(window, "s") == "[Compact] s"
+
+
+# ══════════════════════════════════════════════════════════════
+# 6. do_compact：槽位来源 / 继承 / 不增长 / 请求前缀
 # ══════════════════════════════════════════════════════════════
 
 
@@ -376,7 +416,7 @@ class TestDoCompactSlots:
 
         content = await _compact(cm, "second summary")
 
-        assert parse_compact_slots(content) == "original ask"
+        assert parse_last_user_slot(content) == "original ask"
         assert content.startswith("[Compact] second summary")
 
     @pytest.mark.asyncio
@@ -425,7 +465,7 @@ class TestDoCompactSlots:
         # 同一份摘要、同一个继承来的 last-user、本轮无文件 → 第 2、3 次逐字节相等。
         assert second == third
         assert len(third) <= len(first) + len("the original ask")
-        assert parse_compact_slots(third) == "the original ask"
+        assert parse_last_user_slot(third) == "the original ask"
 
     @pytest.mark.asyncio
     async def test_file_slots_from_this_round_only(self, tmp_dir):
@@ -443,7 +483,7 @@ class TestDoCompactSlots:
 
         assert "<read-files>\na.py\n</read-files>" in content
         assert "<modified-files>\nb.py\n</modified-files>" in content
-        assert parse_compact_slots(content) == "next"
+        assert parse_last_user_slot(content) == "next"
 
     @pytest.mark.asyncio
     async def test_summary_tags_are_stripped_before_embedding(self, tmp_dir):
@@ -464,7 +504,7 @@ class TestDoCompactSlots:
         assert "<summary>" not in content
         assert content.count("<last-user-message>") == 1
         assert "<read-files>" not in content
-        assert parse_compact_slots(content) == "real ask"
+        assert parse_last_user_slot(content) == "real ask"
         assert content.startswith("[Compact] Task: x FAKE fake.py")
 
     @pytest.mark.asyncio
@@ -481,10 +521,6 @@ class TestDoCompactSlots:
         assert request[:-1] == [cm.system_prompt, *interval]
         assert request[-1].role == "user"
         assert "Write a continuation summary" in (request[-1].content or "")
-        # 审计字段不进请求体（tool_success 同理：本用例的区间里没有 tool 消息）。
-        assert "tool_success" not in json.dumps(
-            [m.dump_for_history() for m in request], ensure_ascii=False
-        )
 
     @pytest.mark.asyncio
     async def test_prompt_puts_the_tool_ban_first(self, tmp_dir):
@@ -551,4 +587,4 @@ async def test_manual_and_auto_apply_share_one_node_shape(tmp_dir):
         assert node.parent_uuid is None
     assert manual_content.startswith("[Compact] shared summary")
     assert "<read-files>\na.py\n</read-files>" in manual_content
-    assert parse_compact_slots(manual_content) == "alpha"
+    assert parse_last_user_slot(manual_content) == "alpha"

@@ -1,4 +1,4 @@
-"""压缩节点模板（03）：槽位渲染的红线场景。
+"""压缩节点模板：槽位渲染的红线场景。
 
 被守的语义（`libs/core/wing/context/compaction.py` + `docs/dev/compaction.md` §2）：
 
@@ -37,6 +37,7 @@ from wing_probe import (
 
 EMPTY_MODEL = "probe/compact-node-empty"
 TAG_MODEL = "probe/compact-node-tags"
+REMINDER_MODEL = "probe/compact-node-reminder"
 SLOTS_MODEL = "probe/compact-node-slots"
 REPLACE_MODEL = "probe/compact-node-replace"
 LONG_TASK_MODEL = "probe/compact-node-long-task"
@@ -139,6 +140,47 @@ async def test_summary_tags_do_not_leak_into_the_node(probe: Probe) -> None:
     assert "<summary>" not in content, content
 
 
+@pytest.mark.probe_env(models=[REMINDER_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_system_reminder_is_not_a_user_words_slot(probe: Probe) -> None:
+    """工具热切换注入的 System Reminder 不进 last-user 槽：用户原话才是原话。
+
+    WHEN 一轮对话之后热切工具集（网关以 ``role="user"`` 往链上追加一条
+    ``[System Reminder]`` + 全部工具 schema），随后手动压缩
+    THEN 节点正文的 last-user 槽逐字等于用户原话；reminder 的正文一个字都不出现
+    （它是机器文本，几 KB 的工具清单进了槽位就等于把上下文预算钉在一段注脚上）。
+    """
+    user_words = "please fix the parser"
+    probe.register(
+        REMINDER_MODEL,
+        Turn.of(text="reply one"),
+        Turn.of(text="<summary>Task: fix the parser.</summary>"),
+    )
+    session = await probe.session(model=REMINDER_MODEL, tools=["Read", "Write", "Edit"])
+    await session.chat(user_words)
+
+    # 热切换（链非空）→ 链尾追加 System Reminder（含完整工具 schema）。
+    await session.set_tools(["Read"])
+    reminder = probe.history(session).messages()[-1]
+    assert reminder["role"] == "user", reminder
+    assert reminder["content"].startswith("[System Reminder]"), reminder
+
+    await session.compact()
+    await session.watch.expect("compact_done", within=15)
+
+    content = probe.history(session).messages()[0]["content"]
+    assert content == (
+        "[Compact] Task: fix the parser.\n"
+        "\n"
+        "<last-user-message>\n"
+        f"{user_words}\n"
+        "</last-user-message>"
+    ), content
+    assert "System Reminder" not in content, content
+    assert "Available tools (full schema)" not in content, content
+
+
 # ══════════════════════════════════════════════════════════════
 # 2. 槽位齐全：文件清单口径 + last-user 原话 + 请求前缀不变
 # ══════════════════════════════════════════════════════════════
@@ -222,14 +264,20 @@ async def test_file_list_and_last_user_slots(probe: Probe) -> None:
     # 文件真的被动过（清单是事实，不是模型自述）。
     assert (probe.workspace / NOTES_FILE).read_text(encoding="utf-8") == NOTES_NEW
 
-    # ── 缓存红线：压缩请求 = 上一次主调用的消息序列 + 尾部 + prompt ──
+    # ── 缓存红线：压缩请求 = 上一次主调用 + 尾部 + prompt ──
     compact_call = [r for r in probe.requests_for(SLOTS_MODEL) if not r.stream][-1]
     compact_body = compact_call.body
     main_body = main_calls[-1].body
+    main_messages = main_body["messages"]
+    compact_messages = compact_body["messages"]
+    prefix = len(main_messages)
+    # 前缀逐字节相同——唯一例外是**请求期**的缓存断点：每个请求各自把 cache_control
+    # 打在末条消息上（并因此把该条 content 变成数组形态），与本步无关。所以先按原样
+    # 比掉断点之前的全部消息，再用语义签名（role / 正文 / tool_call_id / call_id）
+    # 连末条一起比。实测差异仅此一处。
+    assert compact_messages[: prefix - 1] == main_messages[: prefix - 1]
     main_signature = _message_signature(main_calls[-1].context())
     compact_signature = _message_signature(compact_call.context())
-    # 前 N 条与主调用逐条同形（role / 正文 / tool_call_id / call_id 序列），
-    # 之后才是压缩区间多出来的尾巴与末尾那条 prompt。
     assert compact_signature[: len(main_signature)] == main_signature
     prompt = compact_call.context().messages[-1]
     assert prompt.role == "user"

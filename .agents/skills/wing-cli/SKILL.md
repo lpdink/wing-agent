@@ -163,7 +163,7 @@ crew 被折起时行尾会多一行 `N tasks · M crew folded`（M 同样含不�
 | `wing tail <sid> [-n N] [-t FILTER] [--json]` | 最后 N 条消息（默认 10） |
 | `wing head <sid> [-n N] [-t FILTER] [--json]` | 最前 N 条消息 |
 
-`-t/--filter` 取值：`all`（默认）/ `user` / `assistant` / `tool_call` / `tool_result` / `reasoning` / `content`，可重复 / 逗号分隔（并集）。注意 `-t user` 会带上**压缩节点**（链根那条 `[Compact] …` 摘要，它本身就是一条 user 消息；`-n` 是先过滤再切片，所以它可能被切掉）。被压进区间的原始 prompt 已不在活跃链上：要定位它走 `wing branches`（完整链上的候选节点，uuid + 100 字预览；全文只在会话目录的 `history.jsonl` 里）。
+`-t/--filter` 取值：`all`（默认）/ `user` / `assistant` / `tool_call` / `tool_result` / `reasoning` / `content`，可重复 / 逗号分隔（并集）。注意 `-t user` 会带上**压缩节点**（链根那条 `[Compact] …` 摘要，它本身就是一条 user 消息；`-n` 是先过滤再切片，所以它可能被切掉）。被压进区间的其它 prompt 已不在活跃链上：要定位它们走 `wing branches`（完整链上的候选节点，uuid + 100 字预览；全文只在会话目录的 `history.jsonl` 里）。节点正文里的 `<last-user-message>` 块留着被压缩区间**最后一条**用户原话，所以 `-t user` 恰好能看到它。
 
 ### 3.5 会话控制
 

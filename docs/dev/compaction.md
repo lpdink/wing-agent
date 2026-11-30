@@ -8,7 +8,7 @@
   ——把操作前的整个上下文窗口换成一条摘要，可带一段"保留什么"的侧重指令。
   它是**会话级独占操作**：与 turn 互斥、期间不处理任何输入、可被 interrupt 取消。
 
-代码：`libs/core/wing/context/compaction.py`（阈值 / 切点 / 摘要 prompt）·
+代码：`libs/core/wing/context/compaction.py`（阈值 / 切点 / 摘要 prompt / 节点正文的槽位模板）·
 `context/manager.py`（pending 状态机 / 换入 / 链改写）· `agent/core.py`（手动路径的准入与
 互斥）· `agent/inbox.py`（取出口闸门）。
 
@@ -89,14 +89,14 @@
 四个槽位：`summary`（本轮 LLM 输出）· `last-user-message` · `read-files` · `modified-files`。
 规则是**有则替换、无则继承（仅 last-user）、空则整块省略**——不是渲染成空标签，而是标签连
 内容一起消失；块顺序固定、块间一个空行。`[Compact]` 前缀保留（fork / rewind / `wing tail`
-/ 人工识别都依赖它）。因为槽位只替换不累积，节点大小不随压缩次数增长（`docs` 里没有"节点
-长度上限"，也不需要）。
+/ 人工识别都依赖它）。因为槽位只替换不累积，节点大小不随压缩次数增长。
 
-- **last-user**：压缩区间里**最后一条真实 user 消息**的原文（`_last_user_text` 倒序扫描；
-  压缩节点自己不算——否则单轮长任务会把上一轮的整份摘要抄进这个槽）。区间里没有（典型的
-  单轮长任务第二次压缩）→ 沿用上一节点解析出来的同名块（`parse_compact_slots` 只解析这一个
-  块：文件清单不继承）；上一节点也没有 → 整块消失。正文无文本（纯图 / 纯空白）的 user 消息
-  跳过。
+- **last-user**：压缩区间里**最后一条用户原话**的原文（`_last_user_text` 倒序扫描）。机器
+  生成的 user 消息跳过：压缩节点（否则单轮长任务会把上一轮的整份摘要抄进这个槽）与
+  `[System Reminder]`（工具热切换注入的工具 schema）。正文无文本（纯图 / 纯空白）的也跳过。
+  区间里没有原话（典型的单轮长任务第二次压缩）→ 沿用上一节点解析出来的同名块
+  （`parse_last_user_slot` 只解析这一个块：文件清单不继承）；上一节点也没有 → 整块消失。
+  继承来的值会剥掉首尾空白（第一代保留原样）。
 - **文件清单**：只认区间内 `role="tool"` 且 `tool_success is True` 的消息，按 `tool_call_id`
   回查 assistant 的 `tool_calls` 取工具名与 `arguments["path"]`。只收 `Read` / `Write` /
   `Edit`（`ReadImage` / `Glob` / `Grep` / `Bash` 不算——它们不表示"动过这个文件"）。
@@ -107,8 +107,9 @@
 - **摘要**：嵌入前过 `strip_compact_tags`，剥掉 `<summary>`（输出契约）与本模板三个块的标签
   ——模型复述标签会污染下一轮的解析与前端渲染。
 - **节点判据** `is_compact_node`（`role="user"` + `[Compact]` 前缀 + `parent_uuid is None`）
-  是全仓单点定义；只解析 `<last-user-message>`，解析失败 / 不存在即视为空（旧节点自然退化，
-  不做兼容分支）。
+  是**内容**判据的全仓单点定义（链拓扑上另有一套 `unzip_last_uuid` 编码，服务 fork / rewind
+  候选，不是同一件事）；只解析 `<last-user-message>`，解析失败 / 不存在即视为空（旧节点自然
+  退化，不做兼容分支）。正文的唯一组装点是 `build_compact_node`：区间 + 摘要进，节点正文出。
 
 这个形状有三处**按 role 挑选文本**的消费面跟着变（它们目前都没有"跳过压缩节点"的判据；
 前端渲染另说——TUI / ACP 的历史回放会把它画成 user 气泡）：

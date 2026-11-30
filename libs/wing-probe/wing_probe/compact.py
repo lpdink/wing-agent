@@ -47,22 +47,16 @@ def compact_node_text(
     """
     blocks = [f"{COMPACT_PREFIX} {summary}"]
     if last_user:
-        blocks.append(
-            f"<{COMPACT_LAST_USER_TAG}>\n{last_user}\n</{COMPACT_LAST_USER_TAG}>"
-        )
+        blocks.append(_block(COMPACT_LAST_USER_TAG, last_user))
     if read:
-        blocks.append(
-            f"<{COMPACT_READ_FILES_TAG}>\n"
-            + "\n".join(read)
-            + f"\n</{COMPACT_READ_FILES_TAG}>"
-        )
+        blocks.append(_block(COMPACT_READ_FILES_TAG, "\n".join(read)))
     if modified:
-        blocks.append(
-            f"<{COMPACT_MODIFIED_FILES_TAG}>\n"
-            + "\n".join(modified)
-            + f"\n</{COMPACT_MODIFIED_FILES_TAG}>"
-        )
+        blocks.append(_block(COMPACT_MODIFIED_FILES_TAG, "\n".join(modified)))
     return "\n\n".join(blocks)
+
+
+def _block(tag: str, body: str) -> str:
+    return f"<{tag}>\n{body}\n</{tag}>"
 
 
 #: 轮询预算：后台压缩是本地一次 HTTP 往返，给足余量即失败可读。

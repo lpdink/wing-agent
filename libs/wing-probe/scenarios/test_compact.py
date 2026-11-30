@@ -60,7 +60,7 @@ FAILURE_MODEL = "probe/compact-failure"
 
 #: 结构锚点：格式约束段的起点（``<summary>`` 标签契约，格式约束段也依赖它）。
 FORMAT_ANCHOR = "Wrap your summary in <summary></summary> tags."
-#: 结构锚点：格式约束的末位 recency 段。
+#: 结构锚点：no-tools 禁令段（prompt 的**第一**段）。
 CRITICAL_ANCHOR = "## CRITICAL"
 
 
@@ -252,19 +252,23 @@ async def test_compact_instruction_rendering(probe: Probe) -> None:
     body_prefix = plain_prompt[: plain_prompt.index(FORMAT_ANCHOR)]
     format_suffix = plain_prompt[plain_prompt.index(FORMAT_ANCHOR) :]
     assert FORMAT_ANCHOR in plain_prompt and CRITICAL_ANCHOR in plain_prompt
+    # 三段顺序：禁令 → 摘要主体 [+ 指令] → <summary> 格式约束（末位 recency）。
+    assert plain_prompt.startswith(CRITICAL_ANCHOR), plain_prompt[:200]
+    assert instructed_prompt.startswith(CRITICAL_ANCHOR), instructed_prompt[:200]
 
     # 不带指令：与默认策略形态一致——没有指令块，格式约束段直接跟在主体之后。
     assert "Additional instruction" not in plain_prompt, plain_prompt
     assert instructed_prompt.startswith(body_prefix), instructed_prompt[:400]
     assert instructed_prompt.endswith(format_suffix), instructed_prompt[-400:]
 
-    # 带指令：指令块插在主体与格式约束之间（摘要主体之后、CRITICAL 段之前）。
+    # 带指令：指令块插在摘要主体与格式约束之间（禁令在它之前，不重复出现）。
     inserted = instructed_prompt[
         len(body_prefix) : len(instructed_prompt) - len(format_suffix)
     ]
     assert instruction in inserted, inserted
     assert "Additional instruction" in inserted, inserted
     assert CRITICAL_ANCHOR not in inserted, inserted
+    assert plain_prompt.count(CRITICAL_ANCHOR) == 1, plain_prompt
     assert plain_prompt != instructed_prompt, "指令必须真的改变 prompt"
 
 
