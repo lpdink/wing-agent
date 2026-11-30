@@ -106,7 +106,10 @@ pub struct AskPanel {
     pub current: usize,
     /// Cursor on the confirm page (0 = Submit, 1 = Cancel).
     pub confirm_cursor: usize,
-    /// Set once the panel has been answered/submitted/cancelled (terminal state).
+    /// Terminal switch: set once the panel can no longer take keys (answered /
+    /// submitted / cancelled). It says *that* the panel is over, not *how* — read
+    /// [`Self::state`] for the authoritative settlement (three of the four
+    /// settlements map onto `Cancelled` here).
     pub finished: Option<PanelFinish>,
     /// Authoritative settlement carried by the settling event (`Pending` = still
     /// live, or finished locally and its record has not landed yet).
@@ -151,9 +154,8 @@ impl AskPanel {
     /// answers, until this lands).
     pub fn settle(&mut self, state: AskState, answer: Option<String>) {
         if state.is_pending() {
-            // A pending record never settles anything — the caller only routes
-            // settlements here (see `ChatView::settle_ask`).
-            debug_assert!(false, "settle() with a pending ask state");
+            // A pending record never settles anything; `ChatView::settle_ask`
+            // already rejects it, this keeps the method total.
             return;
         }
         self.finished = Some(match state {

@@ -217,10 +217,10 @@ class AskEvent(WingEvent):
     确认页 Cancel 发 ``ASK_CANCEL_TOKEN`` 哨兵）。
 
     **一次 ask 轮次落两条记录**：``state="pending"``（提问的事实，即时落盘）+
-    一条结算记录（``state`` 四态之一，由 ``WingAgent.ask_feedback`` 的退出路径发）。
-    结算记录刻意再带一份 ``questions``：它必须**自包含**——前端只凭一条记录就能画出
-    问题与答案，不必回头找 pending 记录配对（那等于把耦合换个地方）。pending 记录
-    从改写成结算记录（append-only：它是"当时确实提问了"的事实）。
+    一条结算记录（``state`` 为四个结算态之一，由 ``WingAgent.ask_feedback`` 的退出
+    路径发，每条轮次恰好一条）。结算记录刻意再带一份 ``questions``：它必须**自包含**
+    ——前端只凭一条记录就能画出问题与答案，不必回头找 pending 记录配对（那等于把
+    耦合换个地方）。pending 记录不被改写（append-only：它是"当时确实提问了"的事实）。
     """
 
     type: Literal["ask"] = "ask"

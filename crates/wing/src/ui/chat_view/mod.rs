@@ -46,6 +46,7 @@ pub use cell::Submission;
 pub use image::FrameImage;
 pub use link::FrameLink;
 pub use media::UserMessageBody;
+pub use model::AskSettlement;
 pub use viewport::ChatGeometry;
 pub use viewport::ChatViewWidget;
 

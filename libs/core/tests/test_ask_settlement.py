@@ -61,8 +61,13 @@ async def _ask(agent: WingAgent, tc_id: str, timeout: float = 5.0) -> str:
         _current_tool_call_id.reset(token)
 
 
+def _chain_asks(agent: WingAgent) -> list[AskEvent]:
+    """链上的全部 ask 记录（**重放过滤之前**的事实视图）。"""
+    return [e for e in agent.context_manager._messages if isinstance(e, AskEvent)]
+
+
 def _settled(agent: WingAgent) -> list[AskEvent]:
-    """链上的结算记录（``pending_ask_ids=None`` ⇒ 一条 pending 都不下发）。"""
+    """重放视图里的结算记录（``pending_ask_ids=None`` ⇒ 一条 pending 都不下发）。"""
     return [
         e
         for e in agent.context_manager.get_active_events(pending_ask_ids=None)
@@ -70,13 +75,9 @@ def _settled(agent: WingAgent) -> list[AskEvent]:
     ]
 
 
-def _pending(agent: WingAgent, tc_id: str) -> list[AskEvent]:
-    """链上的 pending 记录（把该 id 当"仍挂着"下发）。"""
-    return [
-        e
-        for e in agent.context_manager.get_active_events(pending_ask_ids={tc_id})
-        if isinstance(e, AskEvent) and e.state == "pending"
-    ]
+def _pending(agent: WingAgent) -> list[AskEvent]:
+    """链上的 pending 记录（append-only 的"当时提问了"事实）。"""
+    return [e for e in _chain_asks(agent) if e.state == "pending"]
 
 
 class TestSettlementPaths:
@@ -98,7 +99,7 @@ class TestSettlementPaths:
         assert settled.tool_call_id == "tc-1"
         assert settled.questions == _QUESTIONS
         # 配对：pending 记录还在（append-only，不被改写成结算记录）。
-        assert len(_pending(agent, "tc-1")) == 1
+        assert len(_pending(agent)) == 1
         assert agent.pending_ask_ids() == set()
 
         await agent.shutdown()
@@ -131,7 +132,7 @@ class TestSettlementPaths:
         assert settled.state == "expired"
         assert settled.answer is None
         assert settled.tool_call_id == "tc-expired"
-        assert len(_pending(agent, "tc-expired")) == 1
+        assert len(_pending(agent)) == 1
 
         await agent.shutdown()
 
@@ -183,7 +184,7 @@ class TestSettlementPaths:
         settled = _settled(agent)
         assert [e.state for e in settled] == ["answered", "answered"]
         assert [e.answer for e in settled] == ["Proceed: ?", "Proceed: y"]
-        assert len(_pending(agent, "tc-reask")) == 2, "每轮各一条 pending"
+        assert len(_pending(agent)) == 2, "每轮各一条 pending"
 
         await agent.shutdown()
 
@@ -233,6 +234,52 @@ class TestReplayRule:
 
         await agent.shutdown()
         del session
+
+    @pytest.mark.asyncio
+    async def test_reask_only_the_latest_pending_record_is_dispatched(self, runtime):
+        """Bash 重问复用同一个 tool_call_id：只有最后一笔 pending 下发。
+
+        waiter 集合只有键（不看轮次），链上却是 `pending → answered → pending`。不
+        做这一层归并，前端会把上一轮那条**已被结算取代**的 pending 当成还在挂的
+        提问，注册出一个答完的幽灵面板（键盘归旧轮，答复发给下一轮）。
+        """
+        _, agent = _session(runtime)
+        cm = agent.context_manager
+
+        agent.emit(AskEvent(tool_call_id="ask-reask", questions=_QUESTIONS))
+        agent.emit(
+            AskEvent(
+                tool_call_id="ask-reask",
+                questions=_QUESTIONS,
+                state="answered",
+                answer="Proceed: ?",
+            )
+        )
+        agent.emit(AskEvent(tool_call_id="ask-reask", questions=_QUESTIONS))
+        agent._inbox.register_waiter("ask-reask")
+
+        dispatched = cm.get_active_events(pending_ask_ids={"ask-reask"})
+        assert [(e.tool_call_id, e.state) for e in dispatched] == [
+            ("ask-reask", "answered"),
+            ("ask-reask", "pending"),
+        ], "上一轮的 pending 已被同 id 的后续记录取代"
+
+        # 最后一轮的 pending 结算之后，一条 pending 都不剩。
+        agent._inbox.unregister_waiter("ask-reask")
+        agent.emit(
+            AskEvent(
+                tool_call_id="ask-reask",
+                questions=_QUESTIONS,
+                state="answered",
+                answer="Proceed: y",
+            )
+        )
+        assert [e.state for e in cm.get_active_events(pending_ask_ids=set())] == [
+            "answered",
+            "answered",
+        ]
+
+        await agent.shutdown()
 
     @pytest.mark.asyncio
     async def test_crash_residue_pending_is_invisible(self, runtime):
@@ -286,14 +333,28 @@ class TestEventShape:
         assert back.state == state
         assert back.answer == event.answer
 
-    def test_settlement_is_self_contained(self):
-        """结算记录自带 questions：只凭它一条就能渲染问题与答案。"""
-        original = AskEvent(tool_call_id="tc-1", questions=_QUESTIONS)
-        settled = AskEvent(
-            tool_call_id=original.tool_call_id,
-            questions=[dict(q) for q in original.questions],
-            state="answered",
-            answer="Proceed: y",
-        )
-        assert settled.questions == original.questions
-        assert settled.questions is not original.questions
+    @pytest.mark.asyncio
+    async def test_settlement_is_a_new_record_with_the_pending_payload(self, runtime):
+        """结算记录自带 questions，且是**新记录**（自己的 uuid / 时刻）。
+
+        「两条记录除 state/answer 外一模一样」是这份设计的中枢：前端只凭结算那条
+        就能渲染。用逐字段构造而不是 `model_copy`，正是为了让链拓扑与 `created_at`
+        属于新记录——同一 uuid 进链两次会把拓扑弄坏。
+        """
+        _, agent = _session(runtime)
+        task = asyncio.create_task(_ask(agent, "tc-pair"))
+        await asyncio.sleep(0.01)
+        await agent.post("Proceed: y", tool_call_id="tc-pair")
+        await asyncio.wait_for(task, timeout=2.0)
+
+        pending, settled = _chain_asks(agent)
+        assert (pending.state, settled.state) == ("pending", "answered")
+        # 载荷一致（自包含的素材）。
+        assert settled.questions == pending.questions
+        assert settled.tool_call_id == pending.tool_call_id == "tc-pair"
+        # 身份与时刻是各自的（不是同一条记录被改写）。
+        assert settled.uuid and pending.uuid and settled.uuid != pending.uuid
+        assert settled.created_at >= pending.created_at
+        assert settled.answer == "Proceed: y"
+
+        await agent.shutdown()

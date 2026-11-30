@@ -855,13 +855,21 @@ impl App {
         // built as a ToolCall cell by step 1/2 before step 4 applies
         // the diff — the anchor always exists first.
         //
+        // Ask cards land where the `AskUserQuestion` call sat, not at the tail:
+        // the message pass records those positions, the event pass consumes them
+        // (see `replay::AskAnchors`).
+        let mut ask_anchors = replay::AskAnchors::default();
         // 1. Committed Message projections (text/thinking/ToolCall cells).
-        replay::replay_messages(&mut self.chat, &messages);
+        replay::replay_messages(&mut self.chat, &messages, &mut ask_anchors);
         // 2. Uncommitted assistant Message projection — SAME replay path
         //    (a single Message payload, not a list). Never fed to
         //    handle_event as a pseudo-event.
         if let Some(uncommitted_msg) = &uncommitted {
-            replay::replay_messages(&mut self.chat, std::slice::from_ref(uncommitted_msg));
+            replay::replay_messages(
+                &mut self.chat,
+                std::slice::from_ref(uncommitted_msg),
+                &mut ask_anchors,
+            );
         }
         if status.turn_in_flight() {
             for (call_id, timing) in tool_execution_timings {
@@ -907,7 +915,7 @@ impl App {
         //    cells through the same constructor as the live path;
         //    registering them makes a resumed pending ask answerable
         //    through the same channel.
-        for panel in replay::replay_events(&mut self.chat, &events) {
+        for panel in replay::replay_events(&mut self.chat, &events, &mut ask_anchors) {
             self.register_ask_panel(panel);
         }
 
@@ -958,7 +966,10 @@ impl App {
         state: crate::protocol::AskState,
         answer: Option<&str>,
     ) {
-        self.chat.settle_ask(tool_call_id, questions, state, answer);
+        // `None` = the tail: a live ask is happening now, so its card belongs
+        // at the end of the transcript (the replay passes a chain position).
+        self.chat
+            .settle_ask(tool_call_id, questions, state, answer, None);
         if self.retire_ask_panel(tool_call_id) {
             self.sync_program_status();
         }

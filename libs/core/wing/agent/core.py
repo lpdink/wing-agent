@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import functools
 import inspect
 import time
@@ -280,26 +279,28 @@ class WingAgent:
     ) -> None:
         """为一次 ask 轮次落下结算记录（与它的 pending 记录成对）。
 
-        结算记录自包含（同 tool_call_id、同 questions + 权威 state / answer），
-        questions 的副本是刻意的：前端只凭这一条就能渲染问题与答案。pending 记录
-        不被改写（append-only：它是"当时确实提问了"的事实）。
+        结算记录自包含：同 `tool_call_id`、同 `questions`（pydantic 校验会重建这份
+        列表），外加权威 `state` / `answer`——前端只凭这一条就能渲染问题与答案。
+        pending 记录不被改写（append-only：它是"当时确实提问了"的事实）。
 
-        `expired` / `interrupted` 走 sink 的降级窗口：这两条是**错误路径的收尾**，
-        而落盘可能正是它正在报告的故障——严格发射会把原始异常换成落盘错误，同层
-        接不住（与 `turn_result` / `error` 的收尾同一条契约）。
+        **逐字段构造**而不是 `model_copy`：链拓扑（`uuid` / `parent_uuid`）与
+        `created_at` 是**新记录**的身份与时刻，`model_copy` 会把 pending 记录的那份
+        一起抄过来（同一 uuid 进链两次 = 拓扑坏掉）。
+
+        走 sink 的降级窗口：结算是"这次 ask 怎么收场"的**报告**，而它报告的结果
+        （返回给工具的答复 / 重新抛出的原始异常）才是事实——落盘失败绝不能改写
+        后者（`answered` 时把答复变成工具错误，`interrupted` 时把原始异常换成
+        落盘错误）。代价与其它上报路径相同：磁盘上没有这条记录，日志里有一条 ERROR。
         """
         settled = AskEvent(
             session_id=event.session_id,
             tool_call_id=event.tool_call_id,
-            questions=copy.deepcopy(event.questions),
+            questions=event.questions,
             state=state,
             answer=answer,
         )
-        if state in ("expired", "interrupted"):
-            with self._sink.best_effort():
-                self.emit(settled)
-            return
-        self.emit(settled)
+        with self._sink.best_effort():
+            self.emit(settled)
 
     def emit(self, event: WingEvent) -> None:
         """通过 EventBus 广播事件（工具侧 emit 入口）。

@@ -173,11 +173,12 @@ fn settled_lines(
 
 /// Per-question answer lines, in question order (`None` = nothing to show).
 ///
-/// Two sources, one shape: the settling event's `answer` (split into lines, the
-/// `header: ` / `id: ` prefix stripped — the same rule the backend's
-/// `_answer_text` applies) or, while no record has landed, the panel's own
-/// answers. Multi-select answers are joined with `", "` on the way out, so they
-/// split back into one line per chosen label.
+/// Two sources, one shape: the settling event's `answer`, paired with the
+/// questions **exactly as the backend's `ask_user._answer_text` pairs them**
+/// (line *i* ↔ question *i*, the tab label prefix stripped, empty lines kept —
+/// they are answers too), or, while no record has landed, the panel's own
+/// answers. Multi-select answers are `", "`-joined on the way out, so they split
+/// back into one line per chosen label.
 fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
     let multi_select = |qi: usize| panel.questions[qi].multi_select;
     if panel.is_settled() {
@@ -185,16 +186,12 @@ fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
             // Cancelled / expired / interrupted: the questions stay, no answers.
             return vec![None; panel.questions.len()];
         };
-        let lines: Vec<&str> = answer
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        if lines.is_empty() {
+        if answer.lines().next().is_none() {
             return vec![None; panel.questions.len()];
         }
         return (0..panel.questions.len())
             .map(|qi| {
-                let parts = match lines.get(qi) {
+                let parts = match answer.lines().nth(qi) {
                     Some(line) => split_answer(
                         strip_answer_prefix(line, &panel.questions[qi]),
                         multi_select(qi),
@@ -222,22 +219,27 @@ fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
         .collect()
 }
 
-/// Strip the panel's `header: ` / `id: ` prefix from one answer line.
+/// Strip one question's reply prefix (`<tab label>: `) from its answer line.
+///
+/// The tab label is `header`, falling back to `id` — the same string the backend
+/// prefixes with (`ask_user._answer_text`: `f"{question.header or question.id}: "`),
+/// so a reply pairs the same way on both sides. A line without the prefix is the
+/// answer as sent (not every client writes one).
 fn strip_answer_prefix<'a>(line: &'a str, question: &AskQuestion) -> &'a str {
-    for prefix in [question.tab_label(), question.id.as_str()] {
-        let prefixed = format!("{prefix}: ");
-        if let Some(rest) = line.strip_prefix(&prefixed) {
-            return rest;
-        }
-    }
-    line
+    let prefix = format!("{}: ", question.tab_label());
+    line.strip_prefix(&prefix).unwrap_or(line)
 }
 
-/// One `→` line per chosen label (multi-select answers are `", "`-joined;
-/// single answers stay verbatim, commas and all).
+/// One `→` line per chosen label (multi-select answers are `", "`-joined by the
+/// panel; single answers stay verbatim, commas and all). An empty answer renders
+/// nothing rather than an arrow with no text after it.
 fn split_answer(answer: &str, multi_select: bool) -> Vec<String> {
     if !multi_select {
-        return vec![answer.to_string()];
+        return if answer.is_empty() {
+            Vec::new()
+        } else {
+            vec![answer.to_string()]
+        };
     }
     answer
         .split(", ")
@@ -804,6 +806,32 @@ mod tests {
             "the reply prefix is stripped: {out}"
         );
         assert!(!out.contains("features: "), "{out}");
+    }
+
+    /// Empty answer lines keep their index (the backend's `_answer_text` pairing:
+    /// line *i* ↔ question *i*, nothing filtered), so a gap in the middle cannot
+    /// shift the answers of the questions after it.
+    #[test]
+    fn empty_answer_lines_keep_their_index() {
+        let mut panel = AskPanel::new(
+            "tc".into(),
+            vec![
+                question("theme", "配色方案", false, &["浅色", "深色"]),
+                question("features", "测试项", true, &["多选"]),
+                question("name", "名字", false, &[]),
+            ],
+        );
+        panel.settle(
+            AskState::Answered,
+            Some("配色方案: 深色\n\n名字: wing".into()),
+        );
+        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+        assert!(out.contains("  → 深色"), "{out}");
+        assert!(
+            !out.contains("  → wing\n\n测试项"),
+            "the third answer must not slide onto the second question: {out}"
+        );
+        assert!(out.contains("  → wing"), "{out}");
     }
 
     /// Answer text that carries no known prefix arrives verbatim (a client that

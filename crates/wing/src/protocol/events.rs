@@ -442,8 +442,8 @@ pub enum WingEvent {
         state: AskState,
         /// The user's reply, verbatim (possibly still carrying the panel's
         /// `header: ` prefix). Only `answered` carries one: the cancel sentinel
-        /// is internal and never leaks here.
-        #[serde(default)]
+        /// is internal and never leaks here. Absent (or null) = no reply — which
+        /// is also what a settled record written before this field reads back as.
         answer: Option<String>,
         #[serde(flatten)]
         meta: EventMeta,

@@ -8,13 +8,15 @@
 //!   ⦁ Read(wing/src/main.rs)
 //!   ⦁ ReadImage(shot.png)   — basename only
 //!   ⦁ Glob(src/**/*.ts, **/*.py)
-//!   ⦁ AskUserQuestion
 //!
 //! Result strategies:
 //!   Hidden    — success result suppressed (Read, Write, Edit, Glob, Grep)
-//!   Full      — result shown in full (AskUserQuestion)
 //!   Truncated — head/tail with ellipsis (Bash, ReadImage, fallback)
 //!   Failed    — always truncated to 50 chars
+//!
+//! `AskUserQuestion` has no renderer here on purpose: an ask is drawn by its own
+//! event pair (see `docs/dev/ask.md`), and no cell of this kind is ever built for
+//! it (the projection and the replay both skip it).
 
 use std::time::{Duration, Instant};
 
@@ -235,7 +237,6 @@ enum ToolRenderer {
     Edit,
     Glob,
     Grep,
-    AskUser,
     /// Mostly unreachable in `result_strategy` — TodoWrite results are
     /// intercepted by `App::handle_tool_result` and rendered as `TodoMessage`
     /// cells. Only the pending state briefly uses this variant.
@@ -253,7 +254,6 @@ impl ToolRenderer {
             constants::TOOL_EDIT => Self::Edit,
             constants::TOOL_GLOB => Self::Glob,
             constants::TOOL_GREP => Self::Grep,
-            constants::TOOL_ASK => Self::AskUser,
             constants::TOOL_TODO => Self::TodoWrite,
             _ => Self::Fallback,
         }
@@ -318,7 +318,6 @@ impl ToolRenderer {
                     (false, false) => format!("({path}, {pattern})"),
                 }
             }
-            Self::AskUser => String::new(),
             Self::TodoWrite => {
                 let Some(todos) = args.get("todos").and_then(|v| v.as_array()) else {
                     return String::new();
@@ -343,7 +342,6 @@ impl ToolRenderer {
             Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep | Self::TodoWrite => {
                 ResultStrategy::Hidden
             }
-            Self::AskUser => ResultStrategy::Full,
             // ReadImage: the envelope is a single text line the user should
             // see (mime / dimensions / size / id). Truncated keeps it visible
             // whole for short results and still folds head/tail if a future
@@ -1262,37 +1260,20 @@ mod tests {
         assert!(text.contains("..."), "should be truncated: {text}");
     }
 
+    /// `AskUserQuestion` deliberately has no renderer of its own: should an ask
+    /// tool block ever be built (it cannot be — the projection and the replay
+    /// both skip it), it degrades to the generic card instead of a tailored one.
     #[test]
-    fn test_ask_user_no_args_in_header() {
+    fn ask_user_question_falls_back_to_the_generic_renderer() {
         let block = ToolCallBlock::new(
             "AskUserQuestion".into(),
-            json!({"questions": [{"id": "q1", "question": "Which?",
-                                  "options": [{"label": "A"}, {"label": "B"}]}]}),
+            json!({"questions": [{"id": "q1", "question": "Which?"}]}),
             "tc7".into(),
         );
         let text = lines_text(&block.to_lines(&p(), 10));
         assert!(
             text.contains("AskUserQuestion"),
             "missing tool name: {text}"
-        );
-        assert!(
-            !text.contains("Which?"),
-            "should not show question in header: {text}"
-        );
-    }
-
-    #[test]
-    fn test_ask_user_result_full() {
-        let mut block = ToolCallBlock::new(
-            "AskUserQuestion".into(),
-            json!({"question": "Which?"}),
-            "tc8".into(),
-        );
-        block.set_result("I prefer option B because it's simpler".into(), true);
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(
-            text.contains("I prefer option B"),
-            "should show full user feedback: {text}"
         );
     }
 

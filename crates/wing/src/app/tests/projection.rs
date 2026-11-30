@@ -2239,8 +2239,14 @@ fn ask_event(state: AskState, answer: Option<&str>) -> WingEvent {
 #[test]
 fn a_settled_ask_renders_identically_live_and_from_replay() {
     // Live lane: the tool-call events, the pending ask, then the settlement and
-    // the tool result — exactly the frames a running turn emits.
+    // the tool result — exactly the frames a running turn emits. The transcript
+    // continues afterwards, which is what makes the card's *position* observable:
+    // an ask appended at the tail would sort after the follow-up text.
     let mut live = test_app();
+    live.handle_event(WingEvent::Text {
+        content: "One moment.".into(),
+        meta: event_meta(),
+    });
     live.handle_event(WingEvent::ToolCallStream {
         tool_call_id: "call_ask".into(),
         tool_name: "AskUserQuestion".into(),
@@ -2266,6 +2272,10 @@ fn a_settled_ask_renders_identically_live_and_from_replay() {
         tool_media: Vec::new(),
         meta: event_meta(),
     });
+    live.handle_event(WingEvent::Text {
+        content: "Here you go.".into(),
+        meta: event_meta(),
+    });
 
     // Resume lane: the same turn, replayed from its projections. The backend
     // hands over the answered **settlement** only (the pending record of a
@@ -2284,7 +2294,7 @@ fn a_settled_ask_renders_identically_live_and_from_replay() {
         vec![
             serde_json::json!({
                 "role": "assistant",
-                "content": "",
+                "content": "One moment.",
                 "tool_calls": [{
                     "id": "call_ask",
                     "name": "AskUserQuestion",
@@ -2296,12 +2306,18 @@ fn a_settled_ask_renders_identically_live_and_from_replay() {
                 "tool_call_id": "call_ask",
                 "content": "mocha",
             }),
+            serde_json::json!({"role": "assistant", "content": "Here you go."}),
         ],
         None,
         Vec::new(),
         vec![settled],
         None,
     ));
+
+    // The card sits between the two assistant texts in both lanes — that is what
+    // makes this a position assertion and not just a content one.
+    assert_eq!(cell_kinds(&live), vec!["assistant", "ask", "assistant"]);
+    assert_eq!(cell_kinds(&replayed), cell_kinds(&live));
 
     let live_lines = transcript_lines(&mut live);
     assert_eq!(
@@ -2313,6 +2329,91 @@ fn a_settled_ask_renders_identically_live_and_from_replay() {
     assert!(text.contains("? Flavor"), "{text}");
     assert!(text.contains("  → mocha"), "{text}");
     assert!(!text.contains("AskUserQuestion"), "no tool card: {text}");
+    assert!(
+        text.find("One moment.") < text.find("? Flavor")
+            && text.find("? Flavor") < text.find("Here you go."),
+        "the record stays where it was asked: {text}"
+    );
+}
+
+#[test]
+fn a_reask_resume_registers_only_the_round_that_is_still_pending() {
+    // What the backend dispatches for a Bash confirmation that was answered with
+    // something unparseable and then asked again under the same tool_call_id:
+    // round 1's settlement, then round 2's pending record (round 1's pending
+    // record is superseded and never dispatched). The interactive panel must be
+    // the second card only — registering the settled round would hand the
+    // keyboard to a card nobody can answer any more.
+    let questions = |text: &str| {
+        serde_json::to_value(
+            serde_json::from_value::<Vec<AskQuestion>>(serde_json::json!([{
+                "id": "dangerous_command",
+                "header": "Dangerous command",
+                "question": text,
+                "multiSelect": false,
+                "options": [{"label": "y"}, {"label": "n"}],
+            }]))
+            .expect("question fixture"),
+        )
+        .expect("questions serialize")
+    };
+    let settled = serde_json::json!({
+        "type": "ask",
+        "tool_call_id": "call_bash",
+        "questions": questions("Proceed?"),
+        "state": "answered",
+        "answer": "Dangerous command: ?",
+        "created_at": "2026-01-01T00:00:00",
+        "request_id": "req-fixture",
+    });
+    let reasked = "⚠️ Please choose one of the options.";
+    let pending = serde_json::json!({
+        "type": "ask",
+        "tool_call_id": "call_bash",
+        "questions": questions(reasked),
+        "state": "pending",
+        "created_at": "2026-01-01T00:00:01",
+        "request_id": "req-fixture",
+    });
+
+    let mut app = test_app();
+    app.handle_event(sync_event(
+        vec![serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_bash",
+                "name": "Bash",
+                "arguments": {"command": "rm -rf /tmp/x"},
+            }],
+        })],
+        None,
+        Vec::new(),
+        vec![settled, pending],
+        None,
+    ));
+
+    assert_eq!(app.ask_panels.len(), 1, "only the pending round answers");
+    assert_eq!(app.ask_panels[0].tool_call_id, "call_bash");
+    assert_eq!(
+        app.ask_panels[0].questions[0].question, reasked,
+        "the keyboard belongs to the round that is actually waiting"
+    );
+    // Both rounds leave a card, in chain order.
+    let states: Vec<AskState> = app
+        .chat
+        .cells
+        .iter()
+        .filter_map(|cell| match cell.cell() {
+            ChatCell::Ask(msg) => Some(msg.panel.state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![AskState::Answered, AskState::Pending],
+        "round 1 renders as a settled record, round 2 as the live card"
+    );
 }
 
 #[test]

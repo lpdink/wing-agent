@@ -611,14 +611,21 @@ fn replay(chat: &mut ChatView, payload: &Payload) -> Phases {
     // 1. Full state replacement: drop cells + height caches (`model.rs:343`).
     chat.clear();
 
+    // The ask-card anchors the production assembly threads through steps 2-5.
+    let mut ask_anchors = wing::app::replay::AskAnchors::default();
+
     // 2. Committed messages.
     let t = Instant::now();
-    replay_messages(chat, &payload.messages);
+    replay_messages(chat, &payload.messages, &mut ask_anchors);
     let messages = t.elapsed();
 
     // 3. The uncommitted assistant projection — the same replay path.
     let t = Instant::now();
-    replay_messages(chat, std::slice::from_ref(&payload.uncommitted));
+    replay_messages(
+        chat,
+        std::slice::from_ref(&payload.uncommitted),
+        &mut ask_anchors,
+    );
     let uncommitted = t.elapsed();
 
     // 4. Unfinished tool calls, through what the live `ToolCallStream` branch
@@ -645,7 +652,7 @@ fn replay(chat: &mut ChatView, payload: &Payload) -> Phases {
     //    rendered as a card). The returned panels are the App's ask-flow
     //    bookkeeping — not a render cost, so they are dropped.
     let t = Instant::now();
-    let _ = replay_events(chat, &payload.events);
+    let _ = replay_events(chat, &payload.events, &mut ask_anchors);
     let events = t.elapsed();
 
     // 6. The copy-candidate refresh that closes the production replay
