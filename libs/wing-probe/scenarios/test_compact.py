@@ -114,11 +114,9 @@ async def test_manual_compact_chain_shape(probe: Probe) -> None:
     assert len(messages) == 1, after.describe()
     compact_node = messages[0]
     assert compact_node["uuid"] == material["compact_uuid"]
-    # 压缩节点是一条普通的 user 消息：扁平 content 是唯一存储
     assert compact_node["role"] == "user", compact_node
     assert compact_node["content"] == COMPACT_CONTENT, compact_node
     assert compact_node["content"].startswith("[Compact]"), compact_node
-    assert "content_blocks" not in compact_node, compact_node
     assert "parent_uuid" not in compact_node or not compact_node["parent_uuid"]
     assert material["trailing_uuids"] == [after.active_chain()[-1]["uuid"]], material
     assert [event["type"] for event in after.events()] == ["compact_done"], (

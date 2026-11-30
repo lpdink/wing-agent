@@ -7,7 +7,9 @@ reasoning_content / tool_calls 为实时派生访问器；块数组之外没有�
 
 import pytest
 
+from wing.chain import TrackedList
 from wing.schema import (
+    ChainNode,
     ContentBlock,
     Message,
     TextBlock,
@@ -15,6 +17,7 @@ from wing.schema import (
     ToolCall,
     ToolUseBlock,
 )
+from wing.store.memory import MemoryMessageLog
 
 
 def _assistant_msg() -> Message:
@@ -85,6 +88,65 @@ class TestNonAssistantStorage:
         m = Message(role="tool", tool_call_id="t1", content="result")
         m.content = "result2"
         assert Message.model_validate(m.model_dump()).content == "result2"
+
+    def test_content_blocks_rejected(self):
+        """非 assistant 携带块数组 → raise（块进不了请求体，正文会凭空消失）。"""
+        with pytest.raises(ValueError, match="flat content"):
+            Message(role="user", content_blocks=[TextBlock(text="lost")])
+        with pytest.raises(ValueError, match="flat content"):
+            Message(
+                role="tool", tool_call_id="c1", content_blocks=[TextBlock(text="x")]
+            )
+        with pytest.raises(ValueError, match="flat content"):
+            Message(role="system", content_blocks=[TextBlock(text="x")])
+        # 空数组同样是"携带"：它会把 content_blocks 键写进记录。
+        with pytest.raises(ValueError, match="flat content"):
+            Message(role="user", content_blocks=[])
+
+    def test_content_blocks_record_is_rejected(self):
+        """加载路径共用同一守卫：坏记录不静默通过。"""
+        with pytest.raises(ValueError, match="content_blocks"):
+            Message.model_validate(
+                {
+                    "role": "user",
+                    "uuid": "u1",
+                    "content_blocks": [{"type": "text", "text": "lost"}],
+                }
+            )
+
+    def test_explicit_null_content_blocks_equals_absent(self):
+        """显式 null 等同缺席（与 `exclude_none` / `canonical_record` 同一语义）。"""
+        message = Message.model_validate(
+            {"role": "user", "content": "ok", "content_blocks": None}
+        )
+        assert message.content == "ok"
+        assert message.content_blocks is None
+        assert "content_blocks" not in message.dump_for_history()
+        # 构造路径同理：`__init__` 只把非 None 的入参放进 dict。
+        assert Message(role="user", content="ok", content_blocks=None).content == "ok"
+
+    def test_bad_record_is_skipped_by_the_loader(self):
+        """加载侧后果：整条记录被跳过（链从它之后重建），不炸整条会话。"""
+        log = MemoryMessageLog()
+        log.append(
+            [
+                {"role": "user", "content": "hi", "uuid": "u1"},
+                {
+                    "role": "user",
+                    "content_blocks": [{"type": "text", "text": "lost"}],
+                    "uuid": "u2",
+                    "parent_uuid": "u1",
+                },
+                {"role": "user", "content": "after", "uuid": "u3", "parent_uuid": "u2"},
+            ]
+        )
+
+        chain: TrackedList[ChainNode] = TrackedList.load(log, Message)
+
+        assert [node.uuid for node in chain] == ["u3"]
+        assert [
+            message.content for message in chain if isinstance(message, Message)
+        ] == ["after"]
 
 
 class TestAssistantConstruction:

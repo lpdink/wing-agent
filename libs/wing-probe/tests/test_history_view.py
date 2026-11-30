@@ -663,6 +663,23 @@ def test_record_shape_flags_flat_fields_on_assistant_records(tmp_path: Path) -> 
         view.assert_record_shape()
 
 
+def test_record_shape_flags_blocks_on_non_assistant_records(tmp_path: Path) -> None:
+    """非 assistant 记录带块数组即违规（正文是扁平 content）。"""
+    records = [
+        {
+            "role": "user",
+            "uuid": "u1",
+            "content_blocks": [{"type": "text", "text": "hi"}],
+        },
+    ]
+    view = view_of(tmp_path, records)
+    with pytest.raises(HistoryAssertionError) as excinfo:
+        view.assert_record_shape()
+    text = str(excinfo.value)
+    assert "non-assistant record stores content_blocks" in text
+    assert "line 1" in text
+
+
 # ── aux kv 通道 ─────────────────────────────────────────────────
 
 

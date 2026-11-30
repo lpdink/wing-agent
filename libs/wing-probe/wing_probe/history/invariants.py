@@ -524,7 +524,7 @@ DERIVED_FLAT_FIELDS: frozenset[str] = frozenset(
 
 
 def assert_record_shape(view: HistoryView) -> None:
-    """落盘规范形：null 不写；assistant 记录不存 content_blocks 的副本。
+    """落盘规范形：null 不写；assistant 不存派生扁平字段，其余角色不存块数组。
 
     检查**全量原始记录**（``view.records``，不经派生补齐）：
 
@@ -532,7 +532,9 @@ def assert_record_shape(view: HistoryView) -> None:
     - ``role="assistant"`` 的记录不得携带 ``content`` / ``reasoning_content`` /
       ``tool_calls``——它们由块数组派生，落盘只留 blocks（fork 的复制前缀也走
       同一规范形）；
-    - 非 assistant 的 ``content`` 是存储值，保留（不做要求，只禁止多存）。
+    - 非 assistant 的 ``content`` 是存储值（保留，不做要求），但**不得**携带
+      ``content_blocks``：块数组是 assistant 的唯一存储，写错角色会让正文在请求里
+      凭空消失（``Message`` 的存储路由对此直接报错）。
 
     不检查嵌套 null：``exclude_none`` 覆盖的 model 字段之外，**自由载荷**
     （工具参数 / 问答选项）里的 null 是数据，必须原样保留——从记录形状上
@@ -552,6 +554,11 @@ def assert_record_shape(view: HistoryView) -> None:
                 "缺席即默认，null 不入 history.jsonl"
             )
         if record.get("role") != "assistant":
+            if record.get("content_blocks") is not None:
+                problems.append(
+                    f"line {line}: non-assistant record stores content_blocks ({ref}) "
+                    "—— 块数组是 assistant 的唯一存储，其余角色的正文是扁平 content"
+                )
             continue
         extra = sorted(DERIVED_FLAT_FIELDS & set(record))
         if extra:

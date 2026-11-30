@@ -466,7 +466,6 @@ class TestRelinkPreservesTailFacts:
             "[Compact] summary",
             "tail reply",
         ]
-        # 压缩节点是一条普通的 user 消息（扁平 content 是唯一存储）
         assert active[0].role == "user"
         assert active[0].content_blocks is None
         copy = active[-1]

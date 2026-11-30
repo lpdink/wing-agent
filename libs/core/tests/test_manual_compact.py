@@ -200,7 +200,7 @@ class TestManualCompact:
         ]
         summaries = [r for r in lines if _SUMMARY in str(r)]
         assert len(summaries) == 1
-        # 压缩节点是一条普通的 user 消息：扁平 content 是唯一存储
+        # 压缩节点是普通的 user 消息：扁平 content 是唯一存储
         assert summaries[0]["role"] == "user"
         assert summaries[0]["content"] == _SUMMARY
         assert "content_blocks" not in summaries[0]

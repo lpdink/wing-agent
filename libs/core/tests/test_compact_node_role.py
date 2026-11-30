@@ -1,17 +1,15 @@
-"""压缩节点是**一条普通的 user 消息**（role + 存储形态 + 守卫 + 请求体首条角色）。
+"""压缩节点（链根那条 ``[Compact] …``）的契约：一条普通的 user 消息。
 
-压缩节点（链根那条 ``[Compact] …``）以前是 ``role="assistant"`` + ``content_blocks``：
-模型把它当成"自己以前说过的一句怪话"，Anthropic 协议下还会出现"首条消息是
-assistant"的违约形状。本文件钉四件事：
+钉三件事：
 
-1. 自动换入（``_apply_pending_compact``）落链的是 user 消息 + 扁平 ``content``；
+1. 自动换入（``_apply_pending_compact``）落链的是 user 消息 + 扁平 ``content``，
+   记录里没有 ``content_blocks`` 键；
 2. 手动压缩（``do_manual_compact``）同上——两条路径产出同一个形状；
-3. ``Message`` 的单一存储路由拒绝"非 assistant 携带 content_blocks"（否则块进字段、
-   ``content`` 仍为空，摘要在请求里凭空消失）；
-4. 压缩后的模型请求首条对话消息是 user（OpenAI 兼容 + Anthropic 两条序列化路径）。
+3. 压缩后的模型请求首条对话消息是 user（OpenAI 兼容 + Anthropic 两条序列化路径；
+   Anthropic 要求 ``messages[0]`` 是 user）。
 
-链拓扑字段（``parent_uuid=None`` / ``unzip_last_uuid`` / ``usage_boundary_uuid``）
-的写法是红线，不在本步骤改动范围——这里顺带钉住，防止"换角色顺手改了链编码"。
+链拓扑编码（``parent_uuid=None`` / ``unzip_last_uuid`` / ``usage_boundary_uuid``）
+与角色无关，这里顺带钉住"换角色不改链编码"。
 """
 
 from __future__ import annotations
@@ -143,55 +141,7 @@ async def test_manual_compact_writes_a_user_node(tmp_dir):
     assert record["usage_boundary_uuid"] == node.uuid
 
 
-# ── 3. 单一存储路由的守卫 ────────────────────────────────────
-
-
-def test_constructor_rejects_content_blocks_on_non_assistant():
-    """非 assistant 携带块数组 → raise（否则块被静默丢弃，正文不进请求体）。"""
-    with pytest.raises(ValueError, match="flat content"):
-        Message(role="user", content_blocks=[TextBlock(text="lost")])
-    with pytest.raises(ValueError, match="flat content"):
-        Message(role="tool", tool_call_id="c1", content_blocks=[TextBlock(text="x")])
-    with pytest.raises(ValueError, match="flat content"):
-        Message(role="system", content_blocks=[TextBlock(text="x")])
-    # 空数组同样是"携带"：它会把 content_blocks 键写进链上记录。
-    with pytest.raises(ValueError, match="flat content"):
-        Message(role="user", content_blocks=[])
-
-
-def test_model_validate_rejects_content_blocks_on_non_assistant():
-    """加载路径共用同一守卫：坏记录不静默通过。"""
-    with pytest.raises(ValueError, match="content_blocks"):
-        Message.model_validate(
-            {
-                "role": "user",
-                "uuid": "u1",
-                "content_blocks": [{"type": "text", "text": "lost"}],
-            }
-        )
-
-
-def test_explicit_null_content_blocks_equals_absent():
-    """显式 ``null`` 等同缺席（``exclude_none`` 的同一套语义），不触发守卫。"""
-    message = Message.model_validate(
-        {"role": "user", "content": "ok", "content_blocks": None}
-    )
-    assert message.content == "ok"
-    assert message.content_blocks is None
-    # 构造路径同理：None 不入 dict（`__init__` 只收有值的键）。
-    assert Message(role="user", content="ok", content_blocks=None).content == "ok"
-
-
-def test_assistant_still_owns_the_block_array():
-    """守卫不改变 assistant 的存储契约（块数组是唯一存储）。"""
-    message = Message(role="assistant", content_blocks=[TextBlock(text="hi")])
-    assert message.content == "hi"
-    assert [block.type for block in message.content_blocks or []] == ["text"]
-    with pytest.raises(ValueError, match="assistant messages store content_blocks"):
-        Message(role="assistant", content="flat")
-
-
-# ── 4. 压缩后的模型请求：首条对话消息是 user ──────────────────
+# ── 3. 压缩后的模型请求：首条对话消息是 user ──────────────────
 
 
 async def _compacted_messages(tmp_dir: Path) -> list[Message]:

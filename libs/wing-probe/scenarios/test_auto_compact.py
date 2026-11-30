@@ -149,9 +149,7 @@ def _assert_applied(
     assert context.all_messages[0].role == "system", context.describe()
     assert context.system == probe.env.system_prompt, context.describe()
     assert context.messages[0].content == COMPACT_CONTENT, context.describe()
-    # 压缩节点是一条 user 消息（扁平 content 是唯一存储）
     assert context.messages[0].role == "user", context.describe()
-    assert "content_blocks" not in compact_node, compact_node
     body = json.dumps(context.body, ensure_ascii=False)
     for compressed in ("alpha", "reply one"):
         assert compressed not in body, (compressed, context.describe())

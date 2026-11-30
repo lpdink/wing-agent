@@ -485,8 +485,8 @@ class TestGetBranchTargets:
     def test_branch_targets_include_legacy_compact_node(self, tmp_dir):
         """历史记录里的压缩节点（assistant + content_blocks）照样进候选列表。
 
-        记录是历史事实、不迁移形态：候选靠 ``[Compact]`` 标记与 ``unzip_last_uuid``
-        识别，与 role 无关（回退 / 分叉到压缩节点本身因此对老会话仍然可用）。
+        记录是历史事实、不迁移形态：这类节点不进 user 分支，由 ``unzip_last_uuid``
+        那一支列出（与它的回退行同一条路径），回退 / 分叉到它因此对老会话仍然可用。
         """
         cm = _make_cm(tmp_dir)
         msgs = [

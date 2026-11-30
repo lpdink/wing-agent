@@ -461,10 +461,9 @@ async def test_fork_at_compact_node_carries_the_summary_as_draft(probe: Probe) -
     compact_node = source.messages()[0]
     assert compact_node["content"].startswith("[Compact]"), compact_node
     assert compact_node["role"] == "user", compact_node
-    # 落盘记录就是那条 user 消息：扁平 content，没有 content_blocks
+    # 落盘记录就是那条 user 消息：正文即摘要（不是 assistant 的块数组派生物）
     raw = next(r for r in source.records if r.get("uuid") == compact_node["uuid"])
     assert raw["content"] == compact_node["content"], raw
-    assert "content_blocks" not in raw, raw
 
     child = await session.fork(compact_node["uuid"])
     assert child.response["draft"] == compact_node["content"], child.response
