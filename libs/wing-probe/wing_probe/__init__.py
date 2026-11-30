@@ -69,9 +69,13 @@ from wing_probe.env import (
     write_config,
 )
 from wing_probe.compact import (
+    COMPACT_LAST_USER_TAG,
+    COMPACT_MODIFIED_FILES_TAG,
+    COMPACT_READ_FILES_TAG,
     PENDING_DEADLINE,
     PENDING_KEY,
     POLL_INTERVAL,
+    compact_node_text,
     wait_pending,
 )
 from wing_probe.sqlite import read_only_connect
@@ -181,7 +185,10 @@ from wing_probe.watch import (
 __all__ = [
     "ANY",
     "CHUNK_TYPE",
+    "COMPACT_LAST_USER_TAG",
+    "COMPACT_MODIFIED_FILES_TAG",
     "COMPACT_PREFIX",
+    "COMPACT_READ_FILES_TAG",
     "CURRENT_SENTINEL",
     "DEFAULT_AGENT_TOOLS",
     "DEFAULT_MAX_SIZE",
@@ -279,6 +286,7 @@ __all__ = [
     "is_forbidden",
     "iter_python_files",
     "log_section",
+    "compact_node_text",
     "match_message",
     "merge_no_proxy",
     "message_semantics",

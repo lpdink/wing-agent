@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from wing_probe.history.view import HistoryView
+from wing_probe.history.view import COMPACT_PREFIX, HistoryView
 
 if TYPE_CHECKING:  # 只服务类型标注：运行时避免 env / driver 的循环导入
     from wing_probe.driver import Session
@@ -23,6 +24,46 @@ if TYPE_CHECKING:  # 只服务类型标注：运行时避免 env / driver 的循
 
 #: pending compact 的 aux key（`ContextManager._PENDING_COMPACT_AUX_KEY`）。
 PENDING_KEY = "pending_compact"
+
+#: 压缩节点模板的块标签（契约见 `docs/dev/compaction.md` §2）。
+COMPACT_LAST_USER_TAG = "last-user-message"
+COMPACT_READ_FILES_TAG = "read-files"
+COMPACT_MODIFIED_FILES_TAG = "modified-files"
+
+
+def compact_node_text(
+    summary: str,
+    *,
+    last_user: str | None = None,
+    read: Sequence[str] = (),
+    modified: Sequence[str] = (),
+) -> str:
+    """压缩节点正文的期望值（模板镜像）。
+
+    场景用它做**整节点**等值断言：空槽整块消失、块间一个空行、顺序固定为
+    last-user → read-files → modified-files。模板本身的字节契约由
+    `scenarios/test_compact_node_template.py` 用字面量独立钉住——这里只是让既有场景
+    不必逐条抄模板。
+    """
+    blocks = [f"{COMPACT_PREFIX} {summary}"]
+    if last_user:
+        blocks.append(
+            f"<{COMPACT_LAST_USER_TAG}>\n{last_user}\n</{COMPACT_LAST_USER_TAG}>"
+        )
+    if read:
+        blocks.append(
+            f"<{COMPACT_READ_FILES_TAG}>\n"
+            + "\n".join(read)
+            + f"\n</{COMPACT_READ_FILES_TAG}>"
+        )
+    if modified:
+        blocks.append(
+            f"<{COMPACT_MODIFIED_FILES_TAG}>\n"
+            + "\n".join(modified)
+            + f"\n</{COMPACT_MODIFIED_FILES_TAG}>"
+        )
+    return "\n\n".join(blocks)
+
 
 #: 轮询预算：后台压缩是本地一次 HTTP 往返，给足余量即失败可读。
 PENDING_DEADLINE = 20.0

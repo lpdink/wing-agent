@@ -68,6 +68,48 @@
 的违约形状。链拓扑编码不变：根节点 `parent_uuid=None`、区间末消息记在 `unzip_last_uuid`、
 窗口边界记在 `usage_boundary_uuid`。
 
+**正文是模板**（`render_compact_node`，自动与手动共用 `Compactor.do_compact` 这一条实现）：
+
+```
+[Compact] {summary}
+
+<last-user-message>
+{最后一条用户原话，逐字}
+</last-user-message>
+
+<read-files>
+{path}
+</read-files>
+
+<modified-files>
+{path}
+</modified-files>
+```
+
+四个槽位：`summary`（本轮 LLM 输出）· `last-user-message` · `read-files` · `modified-files`。
+规则是**有则替换、无则继承（仅 last-user）、空则整块省略**——不是渲染成空标签，而是标签连
+内容一起消失；块顺序固定、块间一个空行。`[Compact]` 前缀保留（fork / rewind / `wing tail`
+/ 人工识别都依赖它）。因为槽位只替换不累积，节点大小不随压缩次数增长（`docs` 里没有"节点
+长度上限"，也不需要）。
+
+- **last-user**：压缩区间里**最后一条真实 user 消息**的原文（`_last_user_text` 倒序扫描；
+  压缩节点自己不算——否则单轮长任务会把上一轮的整份摘要抄进这个槽）。区间里没有（典型的
+  单轮长任务第二次压缩）→ 沿用上一节点解析出来的同名块（`parse_compact_slots` 只解析这一个
+  块：文件清单不继承）；上一节点也没有 → 整块消失。正文无文本（纯图 / 纯空白）的 user 消息
+  跳过。
+- **文件清单**：只认区间内 `role="tool"` 且 `tool_success is True` 的消息，按 `tool_call_id`
+  回查 assistant 的 `tool_calls` 取工具名与 `arguments["path"]`。只收 `Read` / `Write` /
+  `Edit`（`ReadImage` / `Glob` / `Grep` / `Bash` 不算——它们不表示"动过这个文件"）。
+  `Write` / `Edit` → modified；`Read` 且不在 modified → read（读改互斥，改过的不降级）。
+  两个列表各自去重，都按**最后一次触碰**倒序（最近在前）。`path` **原样**（不绝对化、不
+  归一、不 resolve）——它是模型写下的事实，换 workspace 后仍可读。`tool_success is None`
+  （旧记录 / 未执行）不纳入。
+- **摘要**：嵌入前过 `strip_compact_tags`，剥掉 `<summary>`（输出契约）与本模板三个块的标签
+  ——模型复述标签会污染下一轮的解析与前端渲染。
+- **节点判据** `is_compact_node`（`role="user"` + `[Compact]` 前缀 + `parent_uuid is None`）
+  是全仓单点定义；只解析 `<last-user-message>`，解析失败 / 不存在即视为空（旧节点自然退化，
+  不做兼容分支）。
+
 这个形状有三处**按 role 挑选文本**的消费面跟着变（它们目前都没有"跳过压缩节点"的判据；
 前端渲染另说——TUI / ACP 的历史回放会把它画成 user 气泡）：
 
@@ -182,11 +224,16 @@
   `test_compact_token_baseline.py`（口径边界）、`test_manual_compact.py`（链形状 / pending
   丢弃 / 失败不半提交）、`test_compact_node_role.py`（节点是 user 消息 + 扁平 content、压缩后
   请求首条对话消息是 user；块数组守卫与它在加载侧的后果在 `test_message_single_storage.py` /
-  `test_tracked_list.py`）、`test_gateway_http.py`（409 的路由映射）。
+  `test_tracked_list.py`）、
+  `test_compact_node_template.py`（模板 / 槽位：渲染与解析、节点判据、文件清单口径、
+  `last-user` 三态与继承、连续压缩不增长、摘要标签剥离、手动与自动换入同形状、压缩请求仍是
+  `[system] + 区间` + prompt）、`test_gateway_http.py`（409 的路由映射）。
 - probe（整机红线，`libs/wing-probe/scenarios/`）：`test_auto_compact.py`（early → pending →
   apply、跨进程重启、口径不回落）、`test_compact.py`（手动压缩的链形状、指令渲染、失败零
   变更、**忙碌 409**、**手动丢弃 pending**、**压缩期间投递的消息排在压缩之后**、**interrupt
-  取消压缩**、**压缩期间 rewind 被拒**）、`test_fork.py` / `test_rewind.py`（在保留区 /
-  回退点上的口径）。
+  取消压缩**、**压缩期间 rewind 被拒**）、`test_compact_node_template.py`（空槽不渲染标签、
+  `last-user` 替换 / 继承 / 消失、连续三次压缩节点逐字节不增长、单轮长任务不得把摘要当
+  原话、文件清单口径、压缩请求与主调用请求的消息序列逐条同形）、`test_fork.py` /
+  `test_rewind.py`（在保留区 / 回退点上的口径）。
 - TUI：`crates/wing/src/app/tests/commands.rs`（忙碌拒绝 / 重复压缩拒绝 / 压缩中发送回填 /
   回执解除拦截 / 切换前会话的回执照样解除）与 `runner.rs` 的 `compact_failure_message`（409 → 人话）。

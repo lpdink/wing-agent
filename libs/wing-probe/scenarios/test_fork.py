@@ -30,6 +30,7 @@ from wing_probe import (
     Turn,
     Usage,
     assert_fork_of,
+    compact_node_text,
     fork_metadata,
     node_semantics,
     wait_pending,
@@ -379,8 +380,21 @@ async def test_fork_after_compact_keeps_region_out_of_context(probe: Probe) -> N
         child_ctx.describe(),
     )
     child_body = json.dumps(child_ctx.body, ensure_ascii=False)
-    for compressed in ("alpha", "beta", "reply one", "reply two"):
+    for compressed in ("alpha", "reply one", "reply two"):
         assert compressed not in child_body, (compressed, child_ctx.describe())
+    # 压缩前的最后一条用户原话以 last-user 槽留在节点正文里（模板要保住的事实），
+    # 被摘掉的是它作为**消息**的存在。
+    assert compact_node["content"] == compact_node_text(
+        COMPACT_FORK_SUMMARY, last_user="beta"
+    ), compact_node
+    assert child_ctx.messages[0].content == compact_node["content"], (
+        child_ctx.describe()
+    )
+    assert [message.content for message in child_ctx.messages[1:]] == [
+        "gamma",
+        "post compact reply",
+        "child-next",
+    ], child_ctx.describe()
     assert "gamma" in child_body and "child-next" in child_body, child_ctx.describe()
 
 
@@ -535,7 +549,7 @@ async def test_fork_inside_retained_tail_keeps_token_baseline(probe: Probe) -> N
     await session.chat("delta")
     source = probe.history(session)
     assert [message["content"] for message in source.messages()] == [
-        f"[Compact] {COMPACT_TAIL_FORK_SUMMARY}",
+        compact_node_text(COMPACT_TAIL_FORK_SUMMARY, last_user="alpha"),
         "beta",
         "reply two",
         "gamma",
@@ -554,7 +568,7 @@ async def test_fork_inside_retained_tail_keeps_token_baseline(probe: Probe) -> N
 
     child_view = probe.history(child)
     assert [message["content"] for message in child_view.messages()] == [
-        f"[Compact] {COMPACT_TAIL_FORK_SUMMARY}",
+        compact_node_text(COMPACT_TAIL_FORK_SUMMARY, last_user="alpha"),
         "beta",
         "reply two",
     ], child_view.describe()

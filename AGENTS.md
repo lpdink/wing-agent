@@ -62,7 +62,7 @@ libs/core/wing/
 ├── attribution.py                   发送方归属：模型请求里的归属行 + 格式闸门（事实随消息走，表征在序列化）
 ├── context/                         上下文域包：窗口投影 / 声明集 / 压缩 / 资源加载 / 缓存账本
 │   ├── manager.py                   ContextManager — 窗口投影 / 声明集 / rewind / pending compact 编排 / 缓存分段
-│   ├── compaction.py                Compactor — 压缩策略（LLM 摘要）+ 切点判据 select_cut + PendingCompact / LLMMessagesResult
+│   ├── compaction.py                Compactor — 压缩策略（LLM 摘要）+ 切点判据 select_cut + 节点模板（槽位渲染/解析/文件清单）+ PendingCompact / LLMMessagesResult
 │   ├── resources.py                 skills/rules 文件加载（glob + frontmatter，与消息链无关；加载期采 src 事实）
 │   ├── cache_ledger.py              缓存账本 — 分段指纹 / 理论命中率 / 分叉归因 / 端点投影（best-effort 记账）
 │   └── cache_store.py               账本的唯一 SQL 处：cache_call / cache_segment（进程级 wing.db）

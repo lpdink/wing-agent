@@ -42,13 +42,15 @@ from wing_probe import (
     Turn,
     Usage,
     assert_compact_transition,
+    compact_node_text,
     wait_pending,
 )
 from wing_probe.driver import DriverHttpError
 
 #: 摘要产物（假 Provider 的压缩调用返回带 ``<summary>`` 的文本）。
 SUMMARY_TEXT = "Task: answer the user. State: two turns done. Next: continue."
-COMPACT_CONTENT = f"[Compact] {SUMMARY_TEXT}"
+COMPACT_CONTENT = compact_node_text(SUMMARY_TEXT, last_user="beta")
+"""两轮对话（alpha / beta）后整窗压缩的节点正文：last-user 槽 = 最后一条原话。"""
 
 SHAPE_MODEL = "probe/compact-shape"
 REQUEST_MODEL = "probe/compact-request"
@@ -199,10 +201,13 @@ async def test_request_after_compact(probe: Probe) -> None:
     assert context.role_sequence() == ["user", "user"], context.role_sequence()
     assert len(context.all_messages) == 3, context.describe()
 
-    # 被压缩区间（旧消息 + 旧回复）在其后的请求里彻底不出现。
+    # 被压缩区间的**消息**在其后的请求里彻底不出现；最后一条用户原话是唯一例外
+    # ——它以 last-user 槽的形式留在节点正文里（这正是模板要保住的事实）。
     body = json.dumps(context.body, ensure_ascii=False)
-    for compressed in ("alpha", "beta", "reply one", "reply two"):
+    for compressed in ("reply one", "reply two"):
         assert compressed not in body, (compressed, context.describe())
+    assert "alpha" not in body, context.describe()
+    assert compact_node["content"] == compact_node_text(SUMMARY_TEXT, last_user="beta")
 
 
 @pytest.mark.probe_env(models=[INSTRUCTION_MODEL, PLAIN_MODEL])
@@ -339,6 +344,9 @@ CANCELLED_MODEL = "probe/compact-cancelled"
 AUTO_SUMMARY = "Task: answer the user. State: two turns done. Next: continue."
 AUTO_SUMMARY_LOOKING = f"<summary>{AUTO_SUMMARY}</summary>"
 MANUAL_SUMMARY = "manual summary body"
+#: 整窗手动压缩后的节点正文（last-user 槽 = 该会话最后一条用户原话）。
+NODE_AFTER_ALPHA = compact_node_text(MANUAL_SUMMARY, last_user="alpha")
+NODE_AFTER_GAMMA = compact_node_text(MANUAL_SUMMARY, last_user="gamma")
 
 
 async def _poll(condition: Callable[[], bool], *, within: float = 10.0) -> None:
@@ -396,9 +404,7 @@ async def test_manual_compact_refused_while_working(probe: Probe) -> None:
     # 空闲之后同一个会话照常可以手动压缩。
     await session.compact()
     await session.watch.expect("compact_done", within=15)
-    assert probe.history(session).messages()[0]["content"] == (
-        f"[Compact] {MANUAL_SUMMARY}"
-    )
+    assert probe.history(session).messages()[0]["content"] == NODE_AFTER_ALPHA
 
 
 @pytest.mark.probe_env(
@@ -438,9 +444,9 @@ async def test_manual_compact_discards_pending_auto_compact(probe: Probe) -> Non
 
     after = probe.history(session)
     assert after.aux(PENDING_KEY) is None, after.describe()
-    assert [message["content"] for message in after.messages()] == [
-        f"[Compact] {MANUAL_SUMMARY}"
-    ], after.describe()
+    assert [message["content"] for message in after.messages()] == [NODE_AFTER_GAMMA], (
+        after.describe()
+    )
 
     # 下一轮：请求前缀 = system + 手动摘要；自动压缩的摘要文本一处都看不到。
     result = await session.chat("delta")
@@ -482,9 +488,7 @@ async def test_message_during_manual_compact_waits(probe: Probe) -> None:
     session.watch.assert_ordered(["compact_done", "turn_started"], since=cursor)
 
     context = probe.context(QUEUES_INPUT_MODEL, 2)
-    assert context.messages[0].content == f"[Compact] {MANUAL_SUMMARY}", (
-        context.describe()
-    )
+    assert context.messages[0].content == NODE_AFTER_ALPHA, context.describe()
     assert context.messages[-1].content == "queued during compaction", (
         context.describe()
     )
@@ -520,14 +524,14 @@ async def test_rewind_refused_during_manual_compact(probe: Probe) -> None:
     await compacting
     await session.watch.expect("compact_done", within=15)
     after = probe.history(session)
-    assert [message["content"] for message in after.messages()] == [
-        f"[Compact] {MANUAL_SUMMARY}"
-    ], after.describe()
+    assert [message["content"] for message in after.messages()] == [NODE_AFTER_ALPHA], (
+        after.describe()
+    )
 
     # 压缩收口之后 rewind 照常可用（闸门只覆盖它真正在飞的那段时间）。
     compact_node_uuid = after.messages()[0]["uuid"]
     draft = await session.rewind(compact_node_uuid)
-    assert draft == {"ok": True, "draft": f"[Compact] {MANUAL_SUMMARY}"}, draft
+    assert draft == {"ok": True, "draft": NODE_AFTER_ALPHA}, draft
 
 
 @pytest.mark.probe_env(models=[CANCELLED_MODEL])

@@ -256,11 +256,13 @@ class TestDoCompact:
         assert len(msgs) == len(full) + 1
         assert msgs[-1].role == "user"
         assert "Write a continuation summary" in (msgs[-1].content or "")
-        assert resp.content == "[Compact] ok"
+        assert resp.content == (
+            "[Compact] ok\n\n<last-user-message>\nhello\n</last-user-message>"
+        )
 
     @pytest.mark.asyncio
     async def test_instruction_inserted_between_body_and_format(self):
-        """用户指令条件插入 BODY 与 FORMAT 之间：CRITICAL 保持末位 recency。"""
+        """用户指令条件插入 BODY 与 FORMAT 之间；工具禁令在前、格式约束末位。"""
         c = Compactor(context_window_tokens=100_000, keep_recent_tokens=20_000)
         full = [Message(role="system", content="sys")]
         prov, state = _capturing_provider()
@@ -271,12 +273,12 @@ class TestDoCompact:
         content = state["messages"][-1].content or ""
         assert "Additional instruction from the user" in content
         assert "保留架构决策与未完成的 TODO" in content
-        # 顺序：主体末段 → 用户指令 → <summary> 标签约束 → CRITICAL
+        # 顺序：CRITICAL 禁令 → 主体末段 → 用户指令 → <summary> 标签约束
         body_end = content.index("immediate resumption of the task.")
         ins = content.index("保留架构决策与未完成的 TODO")
         wrap = content.index("Wrap your summary in <summary></summary> tags.")
         critical = content.index("## CRITICAL")
-        assert body_end < ins < wrap < critical
+        assert critical < body_end < ins < wrap
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -291,9 +293,9 @@ class TestDoCompact:
 
         content = state["messages"][-1].content
         assert content is not None
-        # 原始压缩提示词 UTF-8 字节的摘要，独立于实现中的两个片段。
+        # 原始压缩提示词 UTF-8 字节的摘要，独立于实现中的三个片段。
         assert sha256(content.encode("utf-8")).hexdigest() == (
-            "d1cafca72799971c37fe4b9cd5e48bd5b6ac8f847023afb8b93e3c1e39e548b9"
+            "719fb59644f0874ca9ffead21af3ac3467debc3e188738a71add346f914cc24c"
         )
 
     @pytest.mark.asyncio
@@ -339,7 +341,9 @@ class TestDoCompact:
         assert msgs[-1].role == "user"
         assert "Write a continuation summary" in (msgs[-1].content or "")
         assert "DO NOT call any tools" in (msgs[-1].content or "")
-        assert resp.content == "[Compact] ok"
+        assert resp.content == (
+            "[Compact] ok\n\n<last-user-message>\nhello\n</last-user-message>"
+        )
         assert msgs[0].content == "You are helpful."
         assert msgs[1].content == "hello"
         assert msgs[2].content == "hi"

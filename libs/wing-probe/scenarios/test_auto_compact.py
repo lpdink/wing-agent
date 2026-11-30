@@ -35,6 +35,7 @@ import pytest
 
 from wing_probe import (
     PENDING_KEY,
+    compact_node_text,
     Driver,
     LoggedRequest,
     Probe,
@@ -46,7 +47,7 @@ from wing_probe import (
     message_semantics,
     wait_pending,
 )
-from wing_probe.history.view import COMPACT_PREFIX, HistoryView
+from wing_probe.history.view import HistoryView
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 EARLY_MODEL = "probe/auto-compact-early"
@@ -67,7 +68,8 @@ SERVER_TOKENS = (300, 900, 1200, 1500)
 
 #: 压缩产物（假 Provider 的压缩调用返回带 ``<summary>`` 的文本）。
 SUMMARY_TEXT = "Task: answer the user. State: two turns done. Next: continue."
-COMPACT_CONTENT = f"{COMPACT_PREFIX} {SUMMARY_TEXT}"
+COMPACT_CONTENT = compact_node_text(SUMMARY_TEXT, last_user="alpha")
+"""换入后的节点正文（区间 = 首轮问答 → last-user 槽是那条用户原话）。"""
 
 #: 主调用与后台压缩**共用**的回复文本：压缩请求与主调用是并发发出的两条
 #: 请求（谁先到假 Provider 由事件循环调度决定），两轮的剧本因此写成同文本，
@@ -151,8 +153,11 @@ def _assert_applied(
     assert context.messages[0].content == COMPACT_CONTENT, context.describe()
     assert context.messages[0].role == "user", context.describe()
     body = json.dumps(context.body, ensure_ascii=False)
-    for compressed in ("alpha", "reply one"):
-        assert compressed not in body, (compressed, context.describe())
+    assert "reply one" not in body, context.describe()
+    # 首轮那条用户原话以 last-user 槽留在节点正文里（模板要保住的事实），但它作为
+    # **独立消息**已经不在了：请求的第一条对话消息就是压缩节点。
+    assert "alpha" in context.messages[0].content, context.describe()
+    assert [message.role for message in context.messages[:2]] == ["user", "user"]
 
     # 待生效状态已消费：aux 清空（下一轮不会再 apply 一次）。
     assert probe.history(session).aux(PENDING_KEY) is None
