@@ -1,4 +1,4 @@
-.PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-rust test-rust-cov test-rust-html test-probe fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
+.PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
 
 # ── README 演示素材 ───────────────────────────────────────────
 
@@ -100,8 +100,25 @@ test-python-html:
 PROBE_WORKERS ?= $(shell if [ -n "$(WING_TEST_SERIAL)" ] && [ "$(WING_TEST_SERIAL)" != "0" ]; then echo 1; else n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); w=$$((n + n / 2)); [ "$$w" -gt 32 ] && w=32; echo $$w; fi)
 PROBE_WORKER_ARGS = $(if $(filter 1,$(PROBE_WORKERS)),,--dist loadfile -n $(PROBE_WORKERS))
 
+# probe 的 pytest 命令行：`test-probe` 与 `test-probe-cov` **共用这一份**——采集链路
+# 必须跑与门禁完全相同的场景集与并行度，否则两份读数没有可比性。
+PROBE_PYTEST_ARGS = libs/wing-probe/ --timeout=120 $(PROBE_WORKER_ARGS)
+
 test-probe:
-	uv run pytest libs/wing-probe/ --timeout=120 $(PROBE_WORKER_ARGS)
+	uv run pytest $(PROBE_PYTEST_ARGS)
+
+# 集成覆盖率：被测的是**网关子进程**的执行面（probe 每个场景起一个真网关），
+# 与单测覆盖率（同进程导入图）是两套完全不同的运行面。采集链路见
+# scripts/ci/probe_coverage.py：引导脚本 + 刷盘信号 + combine → coverage-probe.json。
+# 场景红的 run 也照样导出（覆盖率最需要看的正是"红在哪"）。
+test-probe-cov:
+	uv run python scripts/ci/probe_coverage.py --out-json coverage-probe.json \
+		$(PROBE_PYTEST_ARGS)
+
+# 同上的 HTML 报告（本地排查用：哪个网关路径没被场景碰到）→ target/coverage-probe/
+test-probe-cov-html:
+	uv run python scripts/ci/probe_coverage.py --out-json coverage-probe.json \
+		--html target/coverage-probe $(PROBE_PYTEST_ARGS)
 
 check-python:
 	@RUFF_FAILED=0; RUFF_FMT_FAILED=0; TY_FAILED=0; VULTURE_FAILED=0; SELFTEST_FAILED=0; \

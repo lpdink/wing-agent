@@ -50,6 +50,15 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_HEALTH_TIMEOUT = 30.0
 DEFAULT_GATEWAY_ATTEMPTS = 3
 DEFAULT_SHUTDOWN_WAIT = 5.0
+
+#: 覆盖率采集（``scripts/ci/probe_coverage.py`` 设置）：coverage 只在进程退出时落盘，
+#: 而 probe 的收尾是 SIGKILL —— 不先刷盘的话每个网关收集到的数据整份丢掉。
+#: 刷盘信号只发给 leader：网关的 Bash 工具子进程没有 bootstrap，默认处置（终止）
+#: 恰好等于普通 kill，不会挂住收尾；bootstrap 缺席时同理退化成一次 kill。
+COVERAGE_ENV = "WING_PROBE_COVERAGE"
+COVERAGE_FLUSH_SIGNAL = signal.SIGUSR1
+#: 等刷盘退出的上限（秒）：超时照旧 SIGKILL，收尾不为覆盖率延期。
+COVERAGE_FLUSH_WAIT = 5.0
 #: 健康检查的轮询间隔（秒）——纯延迟，不是节流。网关从 spawn 到监听通常
 #: 200~250ms（解释器 + 导入占大头），50ms 的步长平均白等 25ms/例；10ms 只让每次
 #: 启动多几次 ``connect()``（微秒级）。
@@ -105,6 +114,17 @@ DEFAULT_KEEP_RECENT_TOKENS = 50_000
 def orphan_scan_enabled() -> bool:
     """``WING_PROBE_ORPHAN_SCAN=1``：收尾前扫进程表，把会活下来的后代记进日志。"""
     value = os.environ.get("WING_PROBE_ORPHAN_SCAN", "").strip().lower()
+    return value not in ("", "0", "false", "no")
+
+
+def coverage_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """``WING_PROBE_COVERAGE=1``：收尾走「先刷盘再杀」（见 :meth:`ProbeEnv._flush_coverage`）。
+
+    与网关进程里的 coverage bootstrap 共用这个名字：采集器按它注册刷盘信号的处理
+    函数，本模块按它决定收尾序。只由 ``scripts/ci/probe_coverage.py`` 设置。
+    """
+    source = os.environ if environ is None else environ
+    value = source.get(COVERAGE_ENV, "").strip().lower()
     return value not in ("", "0", "false", "no")
 
 
@@ -1272,6 +1292,10 @@ class ProbeEnv:
         进程组），组杀能带走任何没有自己 setsid 的后代。``wing/common/process.py`` 的
         killpg 是同一套语义。
 
+        **覆盖率采集时多一步**：先发 :data:`COVERAGE_FLUSH_SIGNAL` 让网关把 coverage
+        数据刷盘（bootstrap 存完即自杀），再按原样组杀兜底。刷盘不改变被测语义——
+        ``os._exit`` / 自杀都不跑 lifespan，与纯 SIGKILL 的观测面相同。
+
         **边界**：Bash 工具的子进程为了能 killpg 自己也 ``start_new_session=True``，
         所以它们不在网关的会话里——快停机收不到正在跑的工具子进程。场景因此不该在
         回合在飞的时候结束（优雅路径会等回合收尾，快路径不会）。这条边界默认不可见，
@@ -1282,11 +1306,23 @@ class ProbeEnv:
         if process is not None and process.poll() is None:
             if orphan_scan_enabled():
                 self._log_marker(f"--- probe: survivors {self._orphan_report()} ---")
-            self._log_marker("--- probe: kill -9 gateway (process group) ---")
+            # 机制无关的标记：快停机的语义是「不跑 lifespan」，怎么死的（外部 SIGKILL /
+            # 采集时自己刷盘后自杀）是实现细节，场景不该钉前者。
+            self._log_marker("--- probe: fast stop (no lifespan) ---")
+            # 组号先取下来：刷盘可能让 leader 自己先死，那时 os.getpgid 就取不到了，
+            # 而「组杀带走未 setsid 的后代」这条保证不该因此变成条件式。
             try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):  # pragma: no cover - 竞态
-                process.kill()
+                pgid: int | None = os.getpgid(process.pid)
+            except ProcessLookupError:  # pragma: no cover - 竞态
+                pgid = None
+            if coverage_enabled():
+                await self._flush_coverage(process)
+            if pgid is not None:
+                self._log_marker("--- probe: kill -9 gateway (process group) ---")
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):  # pragma: no cover - 竞态
+                    process.kill()
             try:
                 await asyncio.to_thread(process.wait, timeout=DEFAULT_SHUTDOWN_WAIT)
             except subprocess.TimeoutExpired:  # pragma: no cover - 不可杀进程
@@ -1300,6 +1336,22 @@ class ProbeEnv:
                 f"--- probe: gateway exited (code={process.returncode}) ---"
             )
         self._process = None
+
+    async def _flush_coverage(self, process: subprocess.Popen[bytes]) -> None:
+        """让网关把 coverage 数据刷盘再死（超时则不阻塞收尾，交给组杀）。
+
+        只发给 leader，不经进程组——见 :data:`COVERAGE_FLUSH_SIGNAL`。进程已退出时
+        ``send_signal`` 抛 ``ProcessLookupError``：那是正常竞态，静默继续。
+        """
+        self._log_marker("--- probe: coverage flush ---")
+        try:
+            process.send_signal(COVERAGE_FLUSH_SIGNAL)
+        except ProcessLookupError:  # pragma: no cover - 竞态
+            return
+        try:
+            await asyncio.to_thread(process.wait, timeout=COVERAGE_FLUSH_WAIT)
+        except subprocess.TimeoutExpired:  # pragma: no cover - 处理函数缺失 / 卡住
+            self._log_marker("--- probe: coverage flush timed out ---")
 
     async def _graceful_stop_process(self) -> None:
         """请网关自己退（``/api/shutdown``）再兜底 terminate/kill；env 继续可用。
