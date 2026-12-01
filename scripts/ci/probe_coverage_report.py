@@ -73,6 +73,63 @@ def _fmt_lines(lines: list[int]) -> str:
     return ", ".join(spans)
 
 
+def _patch_section(patch: Any) -> list[str]:
+    """增量（改动行）**集成**口径 —— 与单测增量门禁同一份实现，只换成集成产物。
+
+    这里**不判定**（`--min 0`）：集成面的总量只有 ~78%，同一把 90% 的尺子会整片假红。
+    先把「本 PR 的改动行在集成面跑到多少」与**未覆盖的改动行清单**贴出来，攒分布。
+    """
+    out = ["", "### 增量（集成 · 改动行，参考 · 不门禁）", ""]
+    if not isinstance(patch, dict):
+        out.append("—（本轮没有算出增量集成覆盖率）")
+        return out
+    if patch.get("skipped"):
+        out.append(f"—（未判定：`{patch['skipped']}`）")
+        return out
+    percent = patch.get("percent")
+    if percent is None:
+        out.append("改动里没有可执行行（纯文档 / 配置 / 测试改动），无需判定。")
+    else:
+        out += [
+            "| 改动行覆盖 | 覆盖 / 可执行 |",
+            "| --- | --- |",
+            f"| {float(percent):.1f}% | {patch.get('covered')} / {patch.get('total')} |",
+        ]
+        out.append("")
+        out.append(
+            "口径：`git diff --unified=0 -M <merge-base> HEAD` 的新增行 ∩ 集成覆盖率"
+            "（只算网关子进程跑到的行，不与单测并集）。"
+        )
+    files = patch.get("files") or []
+    missing_total = sum(len(entry.get("missing") or []) for entry in files)
+    if missing_total:
+        out += [
+            "",
+            "<details>",
+            f"<summary><b>未覆盖的改动行</b>：{missing_total} 行 / {len(files)} 个文件"
+            "（补场景直接照这张表来）</summary>",
+            "",
+            "| 文件 | 未覆盖行 |",
+            "| --- | --- |",
+        ]
+        for entry in files[:MAX_FILES_PER_BUCKET]:
+            out.append(
+                f"| `{entry.get('path')}` | {_fmt_lines(entry.get('missing') or [])} |"
+            )
+        if len(files) > MAX_FILES_PER_BUCKET:
+            out.append(f"| … | 其余 {len(files) - MAX_FILES_PER_BUCKET} 个文件省略 |")
+        out += ["", "</details>"]
+    unmeasured = patch.get("unmeasured") or []
+    if unmeasured:
+        shown = "、".join(f"`{f['path']}`（{f['lines']} 行）" for f in unmeasured[:6])
+        more = f"，另 {len(unmeasured) - 6} 个" if len(unmeasured) > 6 else ""
+        out += [
+            "",
+            f"改动的 {len(unmeasured)} 个文件不在覆盖率统计面内（不判定）：{shown}{more}。",
+        ]
+    return out
+
+
 def _short(sha: str | None) -> str:
     return (sha or "?")[:8]
 
@@ -144,6 +201,8 @@ def render(payload: dict[str, Any], run_url: str | None) -> str:
         out += ["", "文件面变化：" + "；".join(parts) + "。"]
 
     if base is None:
+        # 增量（改动行）只需要 merge-base 与 head 侧产物，与「基线侧能不能测」无关。
+        out += _patch_section(payload.get("patch"))
         notes = list(payload.get("notes") or [])
         if notes:
             out += ["", "---", "", "### ⚠️ 注意", ""]
@@ -153,6 +212,8 @@ def render(payload: dict[str, Any], run_url: str | None) -> str:
             footer = f"[run 日志]({run_url}) · {footer}"
         out += ["", f"<sub>{footer}</sub>", ""]
         return "\n".join(out)
+
+    out += _patch_section(payload.get("patch"))
 
     changed = changes.get("changed") or []
     if changed:

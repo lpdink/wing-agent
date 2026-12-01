@@ -40,6 +40,10 @@ REPO_ROOT = HERE.parents[1]
 
 #: 两侧产物文件名（``make test-probe-cov`` 的 ``--out-json``）。
 ARTIFACT = "coverage-probe.json"
+#: 增量（改动行）判定：**复用单测增量门禁的同一份实现**，只是数据源换成集成覆盖率。
+#: 与门禁的区别只有一个：这里 ``--min 0``（不判定，只算数字）。
+PATCH_GATE = HERE / "patch_coverage.py"
+PATCH_ARTIFACT = "probe-patch.json"
 #: 基线侧 worktree 的落点（复用：同一 workdir 下重复跑只换 sha）。
 #: 必须与 `probe_coverage.py --data-dir`（单侧采集的临时目录，每轮整个 rmtree）**分开**：
 #: 两者撞在一起时，head 侧开跑前的清理会把 base worktree 连 .venv 一起删掉。
@@ -304,12 +308,43 @@ def main(argv: list[str] | None = None) -> int:
     base = measure(base_dir, base_dir / ARTIFACT)
     print("[probe-ab] measuring head side …", flush=True)
     head = measure(head_dir, head_dir / ARTIFACT)
+    patch: dict[str, Any] | None = None
 
     if not head["available"]:
         raise SystemExit(
             f"head side produced no {ARTIFACT} ({head['reason']}) — "
             "the probe coverage lane itself is broken"
         )
+    # 增量（改动行 ∩ 集成覆盖率）：head 侧的产物 + merge-base 的 diff。口径与单测
+    # 增量门禁**完全一致**（复用 patch_coverage.py），差别只在数据源，以及本轮
+    # `--min 0`（只算数字、不判定）。
+    status = _run(
+        [
+            sys.executable,
+            str(head_dir / "scripts" / "ci" / "patch_coverage.py"),
+            "--lang",
+            "python",
+            "--coverage",
+            str(head_dir / ARTIFACT),
+            "--base",
+            base_sha,
+            "--min",
+            "0",
+            "--out-json",
+            str(workdir / PATCH_ARTIFACT),
+        ],
+        head_dir,
+        "incremental probe coverage",
+    )
+    patch_path = workdir / PATCH_ARTIFACT
+    if status == 0 and patch_path.is_file():
+        patch = json.loads(patch_path.read_text(encoding="utf-8"))
+    else:
+        notes.append(
+            "增量（集成）覆盖率没有算出来（`patch_coverage.py` 退出码 "
+            f"{status}）—— 未覆盖的改动行清单缺失"
+        )
+
     if not base["available"]:
         notes.append(
             f"基线侧不可测（`{_short(base_sha)}` 上还没有采集链路：{base['reason']}）"
@@ -343,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
         "base": base_payload,
         "head": {"sha": head_sha, "ref": args.head_ref, **head["normalized"]},
         "changes": changes,
+        "patch": patch,
         "notes": notes,
     }
     Path(args.out_json).write_text(
