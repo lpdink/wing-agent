@@ -1309,22 +1309,28 @@ class ProbeEnv:
             # 机制无关的标记：快停机的语义是「不跑 lifespan」，怎么死的（外部 SIGKILL /
             # 采集时自己刷盘后自杀）是实现细节，场景不该钉前者。
             self._log_marker("--- probe: fast stop (no lifespan) ---")
+            # 组号先取下来：刷盘可能让 leader 自己先死，那时 os.getpgid 就取不到了，
+            # 而「组杀带走未 setsid 的后代」这条保证不该因此变成条件式。
+            try:
+                pgid: int | None = os.getpgid(process.pid)
+            except ProcessLookupError:  # pragma: no cover - 竞态
+                pgid = None
             if coverage_enabled():
                 await self._flush_coverage(process)
-            if process.poll() is None:
+            if pgid is not None:
                 self._log_marker("--- probe: kill -9 gateway (process group) ---")
                 try:
-                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                    os.killpg(pgid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):  # pragma: no cover - 竞态
                     process.kill()
-                try:
-                    await asyncio.to_thread(process.wait, timeout=DEFAULT_SHUTDOWN_WAIT)
-                except subprocess.TimeoutExpired:  # pragma: no cover - 不可杀进程
-                    # 单向闸门已经落下了（`stop()` 进来就置位），没有第二次机会：这里只
-                    # 保留引用并留下 ERROR，别把"还能重试"写进注释——那是不存在的路径。
-                    self._log_marker("--- probe: gateway survived SIGKILL ---")
-                    _log.error("gateway process survived SIGKILL (pid=%s)", process.pid)
-                    return
+            try:
+                await asyncio.to_thread(process.wait, timeout=DEFAULT_SHUTDOWN_WAIT)
+            except subprocess.TimeoutExpired:  # pragma: no cover - 不可杀进程
+                # 单向闸门已经落下了（`stop()` 进来就置位），没有第二次机会：这里只
+                # 保留引用并留下 ERROR，别把"还能重试"写进注释——那是不存在的路径。
+                self._log_marker("--- probe: gateway survived SIGKILL ---")
+                _log.error("gateway process survived SIGKILL (pid=%s)", process.pid)
+                return
         if process is not None:
             self._log_marker(
                 f"--- probe: gateway exited (code={process.returncode}) ---"

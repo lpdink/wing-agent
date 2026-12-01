@@ -27,10 +27,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
@@ -39,7 +41,9 @@ REPO_ROOT = HERE.parents[1]
 #: 两侧产物文件名（``make test-probe-cov`` 的 ``--out-json``）。
 ARTIFACT = "coverage-probe.json"
 #: 基线侧 worktree 的落点（复用：同一 workdir 下重复跑只换 sha）。
-DEFAULT_WORKDIR = "target/probe-coverage"
+#: 必须与 `probe_coverage.py --data-dir`（单侧采集的临时目录，每轮整个 rmtree）**分开**：
+#: 两者撞在一起时，head 侧开跑前的清理会把 base worktree 连 .venv 一起删掉。
+DEFAULT_WORKDIR = "target/probe-coverage-ab"
 #: 两侧都要的 uv 安装命令（``wing-cli`` 是 maturin 编译，probe 不需要它）。
 UV_SYNC = ("uv", "sync", "--frozen", "--no-install-package", "wing-cli")
 
@@ -63,8 +67,18 @@ def relpath(path: str) -> str:
     ``.../<tree>/libs/core/wing/x.py`` → ``core/wing/x.py``。面外路径原样返回
     （统计面由 pyproject 的 ``source`` 决定，这里不做过滤）。
     """
+    if path.startswith("libs/"):
+        return path[len("libs/") :]
     marker = "/libs/"
     return path.split(marker, 1)[1] if marker in path else path
+
+
+def source_lines(tree: Path, rel: str) -> list[str] | None:
+    """一侧某文件的源码行（读不到返回 None：文件不在这一侧）。"""
+    try:
+        return (tree / "libs" / rel).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
 
 
 def normalize(data: dict[str, Any]) -> dict[str, Any]:
@@ -77,9 +91,12 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
     for path, entry in (data.get("files") or {}).items():
         if not isinstance(entry, dict):
             continue
+        executed = sorted(int(line) for line in entry.get("executed_lines", []))
+        missing = sorted(int(line) for line in entry.get("missing_lines", []))
         files[relpath(path)] = {
-            "executed": sorted(int(line) for line in entry.get("executed_lines", [])),
-            "missing": sorted(int(line) for line in entry.get("missing_lines", [])),
+            "executed": executed,
+            "missing": missing,
+            "statements": len(executed) + len(missing),
         }
     totals = data.get("totals") or {}
     return {
@@ -103,22 +120,35 @@ def _sets(entry: dict[str, Any] | None) -> tuple[set[int], set[int]]:
     return set(entry.get("executed", [])), set(entry.get("missing", []))
 
 
-def diff(base: dict[str, Any], head: dict[str, Any]) -> dict[str, Any]:
+def diff(
+    base: dict[str, Any],
+    head: dict[str, Any],
+    *,
+    same_text: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
     """逐文件逐行求差 → 三个桶 + 只在单侧存在的文件。
 
     - ``new_uncovered``：**head 才有的语句**且没被执行——"该补场景"的清单；
     - ``regressed``：两侧都有、base 执行过、head 没执行——回归信号；
     - ``gained``：base 没执行、head 执行了（含新语句被覆盖）——PR 打通的路径；
+    - ``changed``：**源码两侧不同**的文件，只给计数口径（语句 / 覆盖 / 未覆盖）。
+      行号只在「两侧源码逐字相同」的文件上可比：插一行就能让整份文件的行号错位，
+      按行号求差会把稳定的覆盖读成"掉了 + 新增"两堆假信号。``same_text`` 是判定口
+      （默认全按不可比处理，自检里显式给）。
     - ``added_files`` / ``removed_files``：只在一侧存在的文件。
+
+    文件在面内而某一侧读不到源码（产物陈旧 / 树不完整）时按不可比处理。
     """
     base_files, head_files = base["files"], head["files"]
     buckets: dict[str, list[dict[str, Any]]] = {
         "new_uncovered": [],
         "regressed": [],
         "gained": [],
+        "changed": [],
         "added_files": [],
         "removed_files": [],
     }
+    comparable = same_text or (lambda _path: False)
     for path in sorted(set(base_files) | set(head_files)):
         b_exec, b_miss = _sets(base_files.get(path))
         h_exec, h_miss = _sets(head_files.get(path))
@@ -126,6 +156,14 @@ def diff(base: dict[str, Any], head: dict[str, Any]) -> dict[str, Any]:
             buckets["added_files"].append({"path": path})
         if path not in head_files:
             buckets["removed_files"].append({"path": path})
+        if path not in base_files or path not in head_files:
+            continue
+        if not comparable(path):
+            before = _counts(base_files[path])
+            after = _counts(head_files[path])
+            if before != after:
+                buckets["changed"].append({"path": path, "base": before, "head": after})
+            continue
         b_stmts, h_stmts = b_exec | b_miss, h_exec | h_miss
         new_uncovered = (h_stmts - b_stmts) & h_miss
         regressed = (b_stmts & h_stmts) & b_exec & h_miss
@@ -144,9 +182,26 @@ def diff(base: dict[str, Any], head: dict[str, Any]) -> dict[str, Any]:
     return buckets
 
 
-def _run(command: list[str], cwd: Path, label: str) -> int:
+def _counts(entry: dict[str, Any]) -> dict[str, int]:
+    """一个文件的计数口径（行号不可比时的替代读法）。"""
+    executed, missing = _sets(entry)
+    return {
+        "statements": len(executed) + len(missing),
+        "covered": len(executed),
+        "missing": len(missing),
+    }
+
+
+#: 跑一侧所需的子进程环境：`uv run` 默认会重新同步、把显式跳过的 wing-cli
+#: （maturin / Rust 编译）装回来 —— `UV_NO_SYNC=1` 是本仓库明文约定（ci.yml / perf.yml）。
+NO_SYNC_ENV = {"UV_NO_SYNC": "1"}
+
+
+def _run(
+    command: list[str], cwd: Path, label: str, env: dict[str, str] | None = None
+) -> int:
     print(f"[probe-ab] {label}: {' '.join(command)} (cwd={cwd})", flush=True)
-    return subprocess.call(command, cwd=str(cwd))
+    return subprocess.call(command, cwd=str(cwd), env=dict(os.environ, **(env or {})))
 
 
 def measure(side_dir: Path, artifact: Path) -> dict[str, Any]:
@@ -159,7 +214,10 @@ def measure(side_dir: Path, artifact: Path) -> dict[str, Any]:
     """
     if _run(list(UV_SYNC), side_dir, "uv sync") != 0:
         return {"available": False, "run_status": None, "reason": "uv sync failed"}
-    status = _run(["make", "test-probe-cov"], side_dir, "probe coverage")
+    artifact.unlink(missing_ok=True)  # 残留的旧产物会让失败的一侧看起来"有数据"
+    status = _run(
+        ["make", "test-probe-cov"], side_dir, "probe coverage", env=NO_SYNC_ENV
+    )
     if not artifact.is_file():
         return {
             "available": False,
@@ -263,7 +321,14 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     if base["available"]:
-        changes = diff(base["normalized"], head["normalized"])
+
+        def same_text(rel: str) -> bool:
+            """行号可比 = 两侧同一文件的源码逐字相同。"""
+            before = source_lines(base_dir, rel)
+            after = source_lines(head_dir, rel)
+            return before is not None and before == after
+
+        changes = diff(base["normalized"], head["normalized"], same_text=same_text)
         base_payload: dict[str, Any] | None = {
             "sha": base_sha,
             "ref": args.base_ref,
@@ -307,6 +372,10 @@ def _run_selftest() -> int:
         "relpath keeps out-of-face paths",
         relpath("/w/tree-a/scripts/x.py") == "/w/tree-a/scripts/x.py",
     )
+    check(
+        "relpath passes through json-relative keys",
+        relpath("libs/core/wing/x.py") == "core/wing/x.py",
+    )
 
     def side(executed: dict[str, list[int]], missing: dict[str, list[int]]) -> dict:
         paths = set(executed) | set(missing)
@@ -325,7 +394,7 @@ def _run_selftest() -> int:
         {"a.py": [1], "b.py": [10], "c.py": [20]},
         {"a.py": [2, 3], "c.py": [21]},
     )
-    buckets = diff(base, head)
+    buckets = diff(base, head, same_text=lambda _path: True)
     check(
         "regressed line (covered in base, missing in head)",
         buckets["regressed"] == [{"path": "a.py", "lines": [2]}],
@@ -349,7 +418,29 @@ def _run_selftest() -> int:
     )
     check("no removed files", buckets["removed_files"] == [])
 
-    removed = diff(side({"d.py": [1]}, {}), side({}, {}))
+    counts = diff(
+        side({"a.py": [1, 2, 3]}, {}),
+        side({"a.py": [1]}, {"a.py": [2, 3]}),
+        same_text=lambda _path: False,
+    )
+    check(
+        "changed file falls back to counts",
+        counts["changed"]
+        == [
+            {
+                "path": "a.py",
+                "base": {"statements": 3, "covered": 3, "missing": 0},
+                "head": {"statements": 3, "covered": 1, "missing": 2},
+            }
+        ],
+        str(counts["changed"]),
+    )
+    check("changed file produces no line buckets", counts["regressed"] == [])
+
+    class _Sides(dict):
+        """假的 base/head 源码（只实现 diff 需要的接口）。"""
+
+    removed = diff(side({"d.py": [1]}, {}), side({}, {}), same_text=lambda _p: True)
     check(
         "removed file recorded",
         removed["removed_files"] == [{"path": "d.py"}],

@@ -28,8 +28,10 @@ MARKER = "<!-- wing-probe-coverage -->"
 #: 总量变化在 ±该值（百分点）以内视为持平。
 FLAT_PT = 0.2
 #: 同 rev 校准下来的**行级抖动**（两侧跑同一份代码时三个桶的大小）：时序相关场景
-#: 会让一两次运行covered 不同的分支。阈值内的行差异不作结论（与 FLAT_PT 同一纪律）。
-NOISE_LINES = 3
+#: （唤醒 / 逐出 / 中断 / 帧扇出）会让一两次运行覆盖到不同的分支。两次校准实测
+#: 0~15 行，取上界。阈值内的行差异不作结论（与 FLAT_PT 同一纪律）——这也是它现在
+#: 还不能当门禁的原因：先看量级。
+NOISE_LINES = 15
 #: 每个桶最多列出的文件数（超出只计数）与每文件最多列出的行段数。
 MAX_FILES_PER_BUCKET = 15
 MAX_LINE_ENTRIES = 12
@@ -152,11 +154,43 @@ def render(payload: dict[str, Any], run_url: str | None) -> str:
         out += ["", f"<sub>{footer}</sub>", ""]
         return "\n".join(out)
 
+    changed = changes.get("changed") or []
+    if changed:
+        out += [
+            "",
+            "<details>",
+            f"<summary><b>改动过的文件</b>：{len(changed)} 个"
+            "（源码两侧不同，行号不可跨版本对齐——只给计数口径）</summary>",
+            "",
+            "| 文件 | 语句 | 覆盖行 | 未覆盖行 |",
+            "| --- | --- | --- | --- |",
+        ]
+        for entry in changed[:MAX_FILES_PER_BUCKET]:
+            before, after = entry.get("base") or {}, entry.get("head") or {}
+            out.append(
+                f"| `{entry.get('path')}` "
+                f"| {before.get('statements')} → {after.get('statements')} "
+                f"| {before.get('covered')} → {after.get('covered')} "
+                f"| {before.get('missing')} → {after.get('missing')} |"
+            )
+        if len(changed) > MAX_FILES_PER_BUCKET:
+            out.append(
+                f"| … | 其余 {len(changed) - MAX_FILES_PER_BUCKET} 个文件省略 | — | — |"
+            )
+        out += ["", "</details>"]
+
     for key, title, hint in BUCKETS:
         entries = changes.get(key) or []
         total_lines = sum(len(entry.get("lines") or []) for entry in entries)
         if not entries:
             out += ["", f"**{title}**：无（{hint}）"]
+            continue
+        if total_lines <= NOISE_LINES:
+            out += [
+                "",
+                f"**{title}**：{total_lines} 行 / {len(entries)} 个文件"
+                f"（在抖动内，不作结论；{hint}）",
+            ]
             continue
         out += [
             "",

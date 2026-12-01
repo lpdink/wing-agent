@@ -21,7 +21,8 @@ import pytest
 
 import wing_probe.env as env_module
 
-#: 仓库根（安装到 site-packages 时不存在：只跑采集侧的常量断言）。
+#: 仓库根。两个采集侧脚本住在仓库的 ``scripts/ci/``：安装到 site-packages 后它们不在，
+#: 依赖它们的用例会以 ``missing ...`` 明确失败（而不是静默跳过）。
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BOOT_SCRIPT = REPO_ROOT / "scripts" / "ci" / "probe_coverage_boot.py"
 RUNNER_SCRIPT = REPO_ROOT / "scripts" / "ci" / "probe_coverage.py"

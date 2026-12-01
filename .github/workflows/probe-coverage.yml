@@ -103,6 +103,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     needs: resolve
+    env:
+      # `uv run` 默认会重新同步、把显式跳过的 wing-cli（maturin/Rust）装回来；
+      # 与 ci.yml / perf.yml 同一约定。ab.py 自己会给两侧各做一次 --frozen 的 sync。
+      UV_NO_SYNC: "1"
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - name: Checkout PR head
@@ -126,6 +130,9 @@ jobs:
           set -euo pipefail
           python3 scripts/ci/probe_coverage.py --selftest
           python3 scripts/ci/probe_coverage_ab.py --selftest
+
+      - name: Install dependencies
+        run: uv sync --frozen --no-install-package wing-cli
 
       - name: Measure both sides
         env:
