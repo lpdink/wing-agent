@@ -17,7 +17,7 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
@@ -54,6 +54,22 @@ class _ToolExecutionClock:
             running=duration is None,
             timeout_secs=self.timeout_secs,
         )
+
+
+@dataclass(frozen=True)
+class _ToolCallOutcome:
+    """一次工具调用的判定结果：正文 + 成功位 + 媒体引用。
+
+    与 :class:`~wing.schema.ToolOutput` 的分工：那是工具**返回**什么（给工具写
+    成功位等于让它自报成功），本类型是执行器**判定**的终态。``_execute_one`` 的
+    五个 ``finish()`` 终态里，事件与落盘位由同一个值产出；``_exec_one`` 的外壳
+    兜底（第六个终态）不经 ``finish()``：截断炸在终态事件之后时，事件停在成功与
+    未截断正文，落盘改写成失败。
+    """
+
+    content: str
+    success: bool
+    media: list[MediaRef] | None = None
 
 
 # 被打断的未完成工具调用写入的统一结果内容。
@@ -153,19 +169,15 @@ class ToolExecutor:
             log.info(f"exec_tool_calls: executing tool '{tc.name}' with id={call_id}")
             token = _current_tool_call_id.set(call_id)
             try:
-                result = await self._execute_one(tc, model, clocks)
-                if isinstance(result, ToolOutput):
-                    # 截断只作用文本信封——media 是引用元数据（字节在存储层），
-                    # 截断它没有任何意义。
-                    content = _maybe_truncate(result.content)
-                    media = result.media
-                else:
-                    content = _maybe_truncate(result)
-                    media = []
+                outcome = await self._execute_one(tc, model, clocks)
+                # 截断只作用文本信封——media 是引用元数据（字节在存储层），
+                # 截断它没有任何意义。
+                outcome = replace(outcome, content=_maybe_truncate(outcome.content))
             except Exception as e:
                 log.error(f"exec_tool_calls: unexpected error in tool '{tc.name}': {e}")
-                content = f"Error executing tool '{tc.name}': {e}"
-                media = []
+                outcome = _ToolCallOutcome(
+                    content=f"Error executing tool '{tc.name}': {e}", success=False
+                )
             finally:
                 clocks.pop(call_id, None)
                 _current_tool_call_id.reset(token)
@@ -173,8 +185,9 @@ class ToolExecutor:
             return Message(
                 role="tool",
                 tool_call_id=tc.id,
-                content=content,
-                media=media or None,
+                content=outcome.content,
+                media=outcome.media or None,
+                tool_success=outcome.success,
             )
 
         tasks = [asyncio.create_task(_exec_one(tc)) for tc in pending_tool_calls]
@@ -211,7 +224,12 @@ class ToolExecutor:
                     results.append(item)
                     continue
                 results.append(
-                    Message(role="tool", tool_call_id=tc.id, content=INTERRUPTED_RESULT)
+                    Message(
+                        role="tool",
+                        tool_call_id=tc.id,
+                        content=INTERRUPTED_RESULT,
+                        tool_success=False,
+                    )
                 )
                 self._sink.tool_finished(
                     tc, INTERRUPTED_RESULT, success=False, model=model
@@ -227,12 +245,12 @@ class ToolExecutor:
 
     async def _execute_one(
         self, tc: ToolCall, model: str, clocks: dict[str, _ToolExecutionClock]
-    ) -> str | ToolOutput:
+    ) -> _ToolCallOutcome:
         """执行单个工具调用：非法参数短路 → hook → 参数过滤 → 调用。
 
         工具可返回 ``str``（存量，零改动）或 ``ToolOutput``（文本 + 媒体
         引用）。``after_tool_call`` hook 只接收/改写文本，media 原样透传。
-        返回约定：带 media 时返回 ``ToolOutput``，否则返回 ``str``。
+        返回的 ``_ToolCallOutcome`` 是这次调用的判定结果（正文截断由调用方施加）。
 
         每个终态都把实测时长（毫秒）交给 tool_finished——会话用量账本据此
         累计工具总时长；**没有真正执行**的两条短路（参数非法 / 未知工具）
@@ -249,7 +267,8 @@ class ToolExecutor:
             success: bool,
             media: list[MediaRef] | None = None,
             executed: bool = True,
-        ) -> None:
+        ) -> _ToolCallOutcome:
+            """发射工具终态事件，并把同一判定打包给调用方（落盘用）。"""
             self._sink.tool_finished(
                 tc,
                 content,
@@ -260,6 +279,7 @@ class ToolExecutor:
                     int((time.monotonic() - started) * 1000) if executed else None
                 ),
             )
+            return _ToolCallOutcome(content=content, success=success, media=media)
 
         # 参数 JSON 解析失败（provider 已容错并置 arguments_error）：不执行
         # 工具，把错误现场作为结果回灌给模型自纠——与 unknown-tool 同级的
@@ -271,8 +291,7 @@ class ToolExecutor:
                 f"you generated are invalid.\n{tc.arguments_error}\n"
                 f"Please re-issue the tool call with corrected arguments."
             )
-            finish(result, success=False, executed=False)
-            return result
+            return finish(result, success=False, executed=False)
 
         tool = self._tools.get(tc.name)
         if not tool:
@@ -280,8 +299,7 @@ class ToolExecutor:
                 f"Error: unknown tool: {tc.name}, "
                 f"or you don't have permission to use it."
             )
-            finish(result, success=False, executed=False)
-            return result
+            return finish(result, success=False, executed=False)
 
         try:
             modified_tc = await hooks.invoke_async("before_tool_call", tc)
@@ -330,16 +348,11 @@ class ToolExecutor:
             if modified_result is not None:
                 content = modified_result
 
-            finish(content, success=True, media=media)
-            return ToolOutput(content=content, media=media) if media else content
+            return finish(content, success=True, media=media)
         except ToolError as e:
-            result = str(e)
-            finish(result, success=False)
-            return result
+            return finish(str(e), success=False)
         except Exception as e:
-            result = f"Error executing tool '{tc.name}': {e}"
-            finish(result, success=False)
-            return result
+            return finish(f"Error executing tool '{tc.name}': {e}", success=False)
 
 
 def _maybe_truncate(result: str) -> str:

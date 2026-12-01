@@ -1017,10 +1017,9 @@ class ContextManager:
             #
             # 字段清单是**刻意的**（不是压缩 relink 那种"整条复制"）：回退行是
             # 上下文事实行——provider 审计字段（usage / stop_reason / ts）不复制，
-            # **其余消息属性一并照抄**（如 media / tool_call_id / origin_session_id：
-            # 丢了 last one，模型请求里的发送方归属与前端标注都会静默消失），
-            # 与 `HistoryView.message_semantics` 的比较口径同源（红线场景
-            # `scenarios/test_rewind.py` 逐键钉住）。
+            # **其余消息属性一并照抄**（如 media / tool_call_id / tool_success /
+            # origin_session_id：丢了 last one，模型请求里的发送方归属与前端标注
+            # 都会静默消失）。红线场景 `scenarios/test_rewind.py` 逐键钉住这份清单。
             # assistant 的三份扁平字段是 content_blocks 的派生物（不是存储值
             # ——照抄会给它喂重复入参，schema 直接拒绝）。
             stored_flat = parent_msg.role != "assistant"
@@ -1033,6 +1032,7 @@ class ContextManager:
                 content_blocks=parent_msg.content_blocks,
                 tool_calls=parent_msg.tool_calls if stored_flat else None,
                 tool_call_id=parent_msg.tool_call_id,
+                tool_success=parent_msg.tool_success,
                 media=parent_msg.media,
                 origin_session_id=parent_msg.origin_session_id,
                 parent_uuid=parent_msg.parent_uuid,

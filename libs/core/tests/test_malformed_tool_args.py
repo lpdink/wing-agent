@@ -80,6 +80,8 @@ class TestExecutorShortCircuit:
         assert msg.content is not None
         assert "NOT executed" in msg.content
         assert '{"input": "hello",}' in msg.content
+        # 落盘的成功位与事件同源：未执行 = 失败
+        assert msg.tool_success is False
         # 结果事件 success=False（metrics 计为失败工具调用）
         result_events = [e for e in events if isinstance(e, ToolCallResultEvent)]
         assert len(result_events) == 1

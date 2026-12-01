@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from _support import RecordingSink
 from wing.agent.tool_executor import (
     INTERRUPTED_RESULT,
     InterruptedToolResults,
@@ -21,23 +22,6 @@ from wing.agent.tool_executor import (
 from wing.schema import Tool, ToolCall
 
 pytestmark = pytest.mark.asyncio
-
-
-class _Sink:
-    """最小 AgentEventSink 替身：只记录工具起止。"""
-
-    def __init__(self) -> None:
-        self.finished: list[dict] = []
-
-    def tool_started(self, tc: ToolCall) -> None:
-        pass
-
-    def tool_finished(
-        self, tc, result, *, success, model, media=None, duration_ms=None
-    ) -> None:
-        self.finished.append(
-            {"name": tc.name, "result": result, "success": success, "media": media}
-        )
 
 
 def _tool(fn: Any, name: str = "T") -> Tool:
@@ -53,7 +37,7 @@ def _call(name: str = "T", **arguments: Any) -> ToolCall:
 
 async def test_unexpected_error_becomes_result_not_exception(monkeypatch):
     """工具执行链上任何未预期异常都折成工具结果——整轮不能因它失败。"""
-    executor = ToolExecutor(_Sink())  # ty: ignore[invalid-argument-type]
+    executor = ToolExecutor(RecordingSink())  # ty: ignore[invalid-argument-type]
 
     async def tool() -> str:
         return "never runs"
@@ -69,11 +53,13 @@ async def test_unexpected_error_becomes_result_not_exception(monkeypatch):
 
     assert results[0].role == "tool"
     assert results[0].content == "Error executing tool 'T': truncation exploded"
+    # 外壳兜底的成功位：失败（截断炸在工具成功之后，落盘只能记失败）
+    assert results[0].tool_success is False
 
 
 async def test_var_keyword_tool_receives_arguments_verbatim():
     """远程工具（**kwargs）不做参数裁剪：schema 在宿主侧，核心不知道参数名。"""
-    executor = ToolExecutor(_Sink())  # ty: ignore[invalid-argument-type]
+    executor = ToolExecutor(RecordingSink())  # ty: ignore[invalid-argument-type]
     seen: list[dict] = []
 
     async def remote(**kwargs: Any) -> str:
@@ -88,7 +74,7 @@ async def test_var_keyword_tool_receives_arguments_verbatim():
 
 
 async def test_unknown_arguments_are_filtered_for_normal_tools():
-    executor = ToolExecutor(_Sink())  # ty: ignore[invalid-argument-type]
+    executor = ToolExecutor(RecordingSink())  # ty: ignore[invalid-argument-type]
     seen: list[dict] = []
 
     async def tool(cmd: str) -> str:
@@ -164,7 +150,7 @@ async def test_interrupt_gather_timeout_forces_synthesis(monkeypatch):
     import wing.agent.tool_executor as executor_mod
 
     monkeypatch.setattr(executor_mod, "_INTERRUPT_GATHER_TIMEOUT", 0.05)
-    executor = ToolExecutor(_Sink())  # ty: ignore[invalid-argument-type]
+    executor = ToolExecutor(RecordingSink())  # ty: ignore[invalid-argument-type]
     started = asyncio.Event()
     real_gather = asyncio.gather
     calls = {"n": 0}
@@ -198,7 +184,7 @@ async def test_interrupt_gather_timeout_forces_synthesis(monkeypatch):
 async def test_interrupt_keeps_real_result_when_tool_finished(monkeypatch):
     """收尸窗口内正常完成的工具保留真实结果，不合成。"""
     monkeypatch.setattr("wing.agent.tool_executor._INTERRUPT_GATHER_TIMEOUT", 5.0)
-    executor = ToolExecutor(_Sink())  # ty: ignore[invalid-argument-type]
+    executor = ToolExecutor(RecordingSink())  # ty: ignore[invalid-argument-type]
     started = asyncio.Event()
 
     async def quick_child() -> str:
@@ -223,7 +209,7 @@ async def test_interrupt_keeps_real_result_when_tool_finished(monkeypatch):
 
 async def test_interrupted_results_keep_argument_error_precheck():
     """打断与本轮无关节点的组合：参数非法仍走短路，不执行工具。"""
-    executor = ToolExecutor(_Sink())  # ty: ignore[invalid-argument-type]
+    executor = ToolExecutor(RecordingSink())  # ty: ignore[invalid-argument-type]
     called = False
 
     async def tool(**kwargs: Any) -> str:
@@ -244,7 +230,7 @@ async def test_media_refs_pass_through_message(tmp_path: Path):
     """工具返回 media → 消息携带引用、内容截断只作用于文本。"""
     from wing.schema import MediaRef, ToolOutput
 
-    executor = ToolExecutor(_Sink())  # ty: ignore[invalid-argument-type]
+    executor = ToolExecutor(RecordingSink())  # ty: ignore[invalid-argument-type]
     ref = MediaRef(id="a" * 64, mime="image/png", bytes=1, width=1, height=1)
 
     async def image_tool() -> ToolOutput:

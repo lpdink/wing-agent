@@ -33,9 +33,11 @@ from wing.schema import (
     ChainNode,
     LLMResponse,
     LLMUsage,
+    MediaRef,
     Message,
     TextBlock,
     Tool,
+    ToolCall,
     ToolParam,
 )
 from wing.store.file import FileMessageLog
@@ -198,6 +200,33 @@ def wait_until_sync(pred: Callable[[], bool], timeout: float = 3.0) -> bool:
             return True
         time.sleep(0.01)
     return pred()
+
+
+# ── 事件 sink 替身 ────────────────────────────────────────────
+
+
+class RecordingSink:
+    """最小 AgentEventSink 替身：只记工具起止，供执行器单测注入。"""
+
+    def __init__(self) -> None:
+        self.finished: list[dict[str, Any]] = []
+
+    def tool_started(self, tc: ToolCall) -> None:
+        pass
+
+    def tool_finished(
+        self,
+        tc: ToolCall,
+        result: str,
+        *,
+        success: bool,
+        model: str,
+        media: list[MediaRef] | None = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        self.finished.append(
+            {"name": tc.name, "result": result, "success": success, "media": media}
+        )
 
 
 # ── 媒体 ──────────────────────────────────────────────────────

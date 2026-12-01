@@ -622,6 +622,7 @@ class ReActLoop:
                         role="tool",
                         tool_call_id=tc.id,
                         content=INTERRUPTED_RESULT,
+                        tool_success=False,
                     )
                     for tc in interrupted_calls
                 ]

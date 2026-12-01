@@ -18,9 +18,10 @@
 取一个新视图（不修改自身）。
 
 比较口径（见 :func:`message_semantics`）：``role`` / ``content`` /
-``reasoning_content`` / ``tool_calls`` / ``tool_call_id`` / ``content_blocks``。
-**不含** ``usage`` / ``stop_reason``——实现上 rewind 复制行与 compact 重链接行
-不复制这两个 provider 响应审计字段，它们也不进入 LLM 请求体。
+``reasoning_content`` / ``tool_calls`` / ``tool_call_id`` / ``media`` /
+``content_blocks``。**不含** provider 响应审计字段（``usage`` / ``stop_reason``）
+与工具执行审计字段（``tool_success``）：它们不进入 LLM 请求体，也就不属于上下文
+事实。
 """
 
 from __future__ import annotations
@@ -303,10 +304,12 @@ def message_semantics(record: Mapping[str, Any]) -> dict[str, Any]:
 
     不参与比较：``uuid`` / ``parent_uuid`` / ``unzip_last_uuid`` /
     ``usage_boundary_uuid`` / ``ts``（链拓扑与写入噪声）、``usage`` /
-    ``stop_reason``（provider 响应审计，不属于上下文事实，且实现的 rewind
-    复制行不复制它们）。``usage_boundary_uuid`` 是 token 口径的锚点而不是
-    上下文事实，它由 ``scenarios/test_auto_compact.py`` 与
-    ``scenarios/test_rewind.py`` 直接对**原始记录**断言。
+    ``stop_reason``（provider 响应审计，不属于上下文事实）、``tool_success``
+    （工具执行审计，不进 LLM 请求体；rewind 复制行照抄它）。``origin_session_id``
+    是发送方归属事实——它经 ``attribution`` 进入请求正文，但不在本比较口径内。
+    ``usage_boundary_uuid`` 是 token 口径的锚点而不是上下文事实，它由
+    ``scenarios/test_auto_compact.py`` 与 ``scenarios/test_rewind.py`` 直接对
+    **原始记录**断言。
 
     assistant 的派生扁平字段先按 ``content_blocks`` 补齐（见
     :func:`derive_flat_fields`）：记录与实现因此呈现同一份事实。
