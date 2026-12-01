@@ -14,10 +14,11 @@
 |------|--------|
 | `make test-probe` | 全部：基础设施自测 + 场景（= `uv run pytest libs/wing-probe/ --timeout=120 --dist loadfile -n 1.5×核数`） |
 | `make test-probe PROBE_WORKERS=1` | 串行跑（与 `-n 1` 不同：不经过 xdist，输出与失败语义都是原样的） |
+| `make test-probe-cov` | 同一套场景 + **集成覆盖率采集**（网关子进程的执行面，≈2× 墙钟）→ `coverage-probe.json`。与基线做 A/B 的对比链路见 `docs/dev/coverage.md` |
 | `uv run pytest libs/wing-probe/tests/` | 只跑基础设施自测（绝大多数不起网关，秒级；就绪握手的反例要真网关，见 `test_env_readiness.py`） |
 | `uv run pytest libs/wing-probe/scenarios/test_rewind.py::test_rewind_skips_event_ancestors -v --timeout=120` | 单个场景 |
 | `make test` | 三组（python / probe / rust）**并行**跑完，末尾统一给结论（失败详情在结论之前）——见 `scripts/collect_output.sh` |
-| CI | `probe-check` job（与 `python-check` / `rust-check` 并列） |
+| CI | `probe-check` job（与 `python-check` / `rust-check` 并列）跑 `make test-probe`；集成覆盖率的 A/B 报告在独立的 `probe-coverage` workflow（不改门禁） |
 
 前提：仓库根跑过 `uv sync`（产出 `.venv/bin/wing-gateway`）；全程离线、无外部 API key、不读写 `~/.wing`。
 
@@ -367,6 +368,12 @@ docstring：`/api/shutdown` 自己的延迟 + uvicorn 收尾里的两次固定 `
 killpg 也 `start_new_session=True`（自成会话），所以**不在**那个组里。场景因此不该在回合
 还在飞的时候结束——优雅路径会等回合收尾，快路径不会，正在跑的工具子进程会被留成孤儿
 （`pgrep` 也扫不回来）。
+
+采集集成覆盖率时（`WING_PROBE_COVERAGE=1`，见 `docs/dev/coverage.md`）快路径多一步：先发
+`SIGUSR1` 让网关把 coverage 数据刷盘（引导脚本存完即以 SIGKILL 自杀），再按原样组杀兜底。
+退出码仍是 `-9`、lifespan 仍一行不跑——机制变了，观测面没变；日志里多一行
+`--- probe: coverage flush ---`，快停机的语义标记仍是 `--- probe: fast stop (no lifespan) ---`
+（机制无关，场景只钉这个）。
 
 这条边界默认不可见，但可以查：`WING_PROBE_ORPHAN_SCAN=1` 会在每次收尾前扫一遍进程表，
 把"会活下来的后代"（不同进程组的）连同命令行记进网关日志的

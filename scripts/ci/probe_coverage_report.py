@@ -27,6 +27,9 @@ MARKER = "<!-- wing-probe-coverage -->"
 
 #: 总量变化在 ±该值（百分点）以内视为持平。
 FLAT_PT = 0.2
+#: 同 rev 校准下来的**行级抖动**（两侧跑同一份代码时三个桶的大小）：时序相关场景
+#: 会让一两次运行covered 不同的分支。阈值内的行差异不作结论（与 FLAT_PT 同一纪律）。
+NOISE_LINES = 3
 #: 每个桶最多列出的文件数（超出只计数）与每文件最多列出的行段数。
 MAX_FILES_PER_BUCKET = 15
 MAX_LINE_ENTRIES = 12
@@ -118,7 +121,8 @@ def render(payload: dict[str, Any], run_url: str | None) -> str:
             "",
             f"统计面：{len(head.get('files') or {})} 个文件 / {statements} 条语句 / "
             f"{head_totals.get('num_branches') or 0} 个分支。"
-            f"`持平` = 变化在 ±{FLAT_PT:.1f}pt 以内（时序相关场景的抖动）。",
+            f"`持平` = 变化在 ±{FLAT_PT:.1f}pt 以内；行级同理——同 rev 校准的抖动是 "
+            f"{NOISE_LINES} 行以内（时序相关场景），量级之下的差异不作结论。",
         ]
 
     added = changes.get("added_files") or []

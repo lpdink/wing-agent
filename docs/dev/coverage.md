@@ -1,8 +1,12 @@
-# 覆盖率：增量门禁 + PR 评论
+# 覆盖率：增量门禁 + PR 评论 + 集成覆盖率 A/B
 
 PR 的门禁是**增量（patch）覆盖率**：这个 PR 的改动行必须有测试覆盖。每个非 fork
 PR 的 CI 把「增量覆盖率（门禁）」与「总量覆盖率（参考）」贴成一条 sticky comment
 （marker `<!-- wing-coverage -->`）。
+
+另有一条**独立**的集成覆盖率报告（marker `<!-- wing-probe-coverage -->`）：probe 场景
+驱动的网关子进程执行面，与 merge-base 做 A/B 对比。它与上面那条评论的口径、节奏与
+将来的门禁语义都不同，所以**不合并**——见文末「集成（probe）覆盖率」。
 
 ## 口径与阈值
 
@@ -12,7 +16,7 @@ PR 的 CI 把「增量覆盖率（门禁）」与「总量覆盖率（参考）�
 | 增量 · Rust | 改动行 ∩ DA 行（**行级**） | `cargo llvm-cov report --lcov` | 同上 |
 | 总量 · Python | 语句 + 分支（coverage.py） | `coverage json` | —（参考，不门禁） |
 | 总量 · Rust | 行 + 区域（cargo-llvm-cov） | `cargo llvm-cov report --json` | —（参考，不门禁） |
-| 集成（probe） | 语句 + 分支，**只计网关子进程** | `make test-probe-cov` → `coverage-probe.json` | —（单独计项，与基线对比，暂不门禁 —— 见下节） |
+| 集成（probe） | 语句 + 分支，**只计网关子进程** | `make test-probe-cov` → `coverage-probe.json` | —（单独计项，与 merge-base A/B，暂不门禁 —— 见文末） |
 
 - diff 基线 = `git merge-base $PATCH_BASE HEAD`；CI 传 `PATCH_BASE=origin/<目标分支>`，
   本地默认 `origin/develop`。只看**已提交**的改动（工作区不参与）。
@@ -100,4 +104,77 @@ python3 scripts/ci/coverage_report.py --python-json coverage-python.json \
     --patch-rust patch-rust.json --out-md /tmp/comment.md
 python3 scripts/ci/sticky_comment.py --repo lpdink/wing-agent --pr 1 \
     --marker '<!-- wing-coverage -->' --body-file /tmp/comment.md --dry-run
+```
+
+## 集成（probe）覆盖率
+
+**为什么单独计项**：probe 每个场景起一个**真网关子进程**（`wing-gateway -p <port>`），
+被测的运行时几乎全在那个进程里；单测覆盖率跑的是同一个解释器里的导入图。两者是
+两套运行面，**不做并集**——并起来会让"集成面根本没跑到"这件事消失在一个好看的数字里。
+统计面与单测**相同**（pyproject 的 `[tool.coverage.run] source`：`wing` + `wing_sdk`），
+所以两份读数可以直接对照，但它们回答的是不同问题。
+
+**形状：A/B，不是与写死的基线比。** `.github/workflows/probe-coverage.yml` 在同一个
+runner 镜像里跑两侧——merge-base（基线）与 PR head——各跑一遍各自那一版场景集，再由
+`scripts/ci/probe_coverage_ab.py` 逐文件逐行求差。理由：写进仓库的基线数字会随场景集
+/ 平台分支 / Python 版本漂移，很快就没人说得清它代表什么；同一次 run 的两侧只剩
+"这个 PR 改了什么"。与 perf 的区别：覆盖率对「同一份代码 + 同一套场景」近确定性
+（±0.1pt、行级 ≤3 行），所以**不做交错多轮**，一轮即可。
+
+**报告主体是三个桶**，总量只用来判断"整体没塌"（`±0.2pt` 内标「持平」）：
+
+| 桶 | 定义 | 该拿它做什么 |
+|----|------|--------------|
+| 新增未覆盖行 | head 才有的语句、且没有场景跑到 | **该补场景的清单**（将来门禁要盯的就是它） |
+| 掉了的覆盖 | 两侧都有、base 跑到、head 不跑了 | 回归信号：改坏了某条链路/场景失效 |
+| 新增覆盖 | base 没跑到、head 跑到了 | PR 打通的路径（正向） |
+
+量级之下的差异不作结论：同 rev 校准（`--base-ref HEAD`）实测总量 0.0pt、行级 0/1/3 行
+——那是时序相关场景（唤醒、逐出、中断）的抖动。
+
+**采集链路**（`make test-probe-cov` → `scripts/ci/probe_coverage.py`）有三件事，缺一件
+就"跑过了没数据"：
+
+1. **子进程自动测量**：coverage ≥ 7.7 自带 `a1_coverage.pth`，只要
+   `COVERAGE_PROCESS_START` 在环境里，任何 Python 进程（含网关）在 `site` 阶段就被
+   追踪——产品代码零改动，也不需要 `coverage run` 包一层；
+2. **`parallel = true`**：每个网关各写一份 `<data_file>.<host>.<pid>.<rand>`；否则后起的
+   场景覆盖前一个的数据；
+3. **刷盘信号**：coverage 只在进程退出时落盘，而 probe 的快收尾是 **SIGKILL**。
+   `WING_PROBE_COVERAGE=1` 时引导脚本（`probe_coverage_boot.py` → `sitecustomize.py`）
+   注册 `SIGUSR1`：`save()` 后自杀。probe 收尾先发它、再按原样组杀兜底。退出码仍是
+   `-9`、仍不跑 lifespan ——**被测语义不变**；这条链路由
+   `libs/wing-probe/tests/test_env_coverage.py` 钉在外部可观察量上（日志标记 / 退出码 /
+   数据里真的有 `wing` 的行），并挡住三个模块间常量（环境变量名 / 信号）的漂移。
+
+**成本**：整套 probe（12 核 / 678 用例）22s → 46s（≈2×，插桩跑的是网关启动那一整张
+导入图）；两侧各一遍 ≈2.5min（含基线侧 `uv sync` + worktree 物化）。数据文件合计约
+150MB，合并后 ~0.9MB，只有 JSON 进 artifact。
+
+**只在会被测面可能变化的 PR 上跑**（workflow 的 `paths` 过滤）：probe 只经 HTTP/WS 驱动
+网关，`crates/**` 的改动不改变这份数字。纯前端 / 文档 PR 不跑、也不更新评论。
+
+**已知边界**
+
+- 场景里显式 `kill_gateway()` 的那几次（唤醒错过补发等）不给刷盘机会——那正是它的
+  语义，这部分执行不计入；
+- 基线侧可能**不可测**：采集链路本身是被引入的代码，第一次落地时 merge-base 上还没有
+  `test-probe-cov`。此时报告退化成"只有本 PR 读数"并注明，不当基础设施故障；
+- 平台分支（`sys.platform` 上的实现选择）在 CI（ubuntu）与本地（macOS）之间会有差异；
+  A/B 同 runner 已经消掉了这条，本地对 CI 的绝对值不要直接比；
+- `libs/wing_hooks` 不在统计面内（与单测口径一致）。
+
+**下一步（未实施）**：把它做成门禁。可用的判据已经在载荷里（三个桶是行级的），需要的
+是两个决策：盯"新增未覆盖行"还是总量下限，以及删除场景/删除代码的归因。
+
+**本地复现**
+
+```bash
+uv run python scripts/ci/probe_coverage.py --selftest      # 链路自检（不跑场景）
+uv run python scripts/ci/probe_coverage_ab.py --selftest   # 对比逻辑自检
+# origin/develop 的 merge-base vs 当前工作区（约 2.5 min）
+uv run python scripts/ci/probe_coverage_ab.py --out-json probe-coverage-ab.json
+python3 scripts/ci/probe_coverage_report.py --json probe-coverage-ab.json --out-md /tmp/c.md
+# 单侧采集（看绝对数字 / HTML）
+make test-probe-cov && make test-probe-cov-html   # 后者：HTML → target/coverage-probe/
 ```

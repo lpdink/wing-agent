@@ -1,4 +1,4 @@
-.PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-rust test-rust-cov test-rust-html test-probe fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
+.PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
 
 # ── README 演示素材 ───────────────────────────────────────────
 
@@ -114,6 +114,11 @@ test-probe:
 test-probe-cov:
 	uv run python scripts/ci/probe_coverage.py --out-json coverage-probe.json \
 		$(PROBE_PYTEST_ARGS)
+
+# 同上的 HTML 报告（本地排查用：哪个网关路径没被场景碰到）→ target/coverage-probe/
+test-probe-cov-html:
+	uv run python scripts/ci/probe_coverage.py --out-json coverage-probe.json \
+		--html target/coverage-probe $(PROBE_PYTEST_ARGS)
 
 check-python:
 	@RUFF_FAILED=0; RUFF_FMT_FAILED=0; TY_FAILED=0; VULTURE_FAILED=0; SELFTEST_FAILED=0; \

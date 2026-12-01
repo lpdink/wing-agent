@@ -342,8 +342,8 @@ AGENTS.md 保持高信息密度总览；机制级细节去 `docs/dev/`（中文�
 | [`docs/dev/tui-input.md`](docs/dev/tui-input.md) | TUI 输入通道：鼠标上报的 DECSET 配对与生命周期对称、滚轮 / 键盘 / 选择的路由（新增鼠标能力前先读） |
 | [`docs/dev/tui-session-sidebar.md`](docs/dev/tui-session-sidebar.md) | 会话侧栏交互、配置、实时状态与帧坐标 |
 | [`docs/dev/tui-signals.md`](docs/dev/tui-signals.md) | TUI 终端状态信号：OSC 0（标题）/ OSC 9（桌面通知）/ OSC 7501（程序状态）的读者与语义、光标转义的变化语义 |
-| [`docs/dev/coverage.md`](docs/dev/coverage.md) | 覆盖率门禁：增量（patch）覆盖率作为 PR 门禁、sticky 评论形状、不判定区与本地跑法 |
-| [`docs/dev/probe-testing.md`](docs/dev/probe-testing.md) | 确定性集成测试（wing-probe）：跑法 / 新增断言场景（写代码、不写配置）/ 观测与断言原语速查 / 上下文红线清单与 persist 口径 / 逃生舱约定 / 停机两路径（快 `stop()` vs 优雅 `shutdown()`） |
+| [`docs/dev/coverage.md`](docs/dev/coverage.md) | 覆盖率门禁：增量（patch）覆盖率作为 PR 门禁、sticky 评论形状、不判定区与本地跑法；集成（probe）覆盖率的 A/B 报告（独立评论、暂不门禁） |
+| [`docs/dev/probe-testing.md`](docs/dev/probe-testing.md) | 确定性集成测试（wing-probe）：跑法 / 新增断言场景（写代码、不写配置）/ 观测与断言原语速查 / 上下文红线清单与 persist 口径 / 逃生舱约定 / 停机两路径（快 `stop()` vs 优雅 `shutdown()`）/ 集成覆盖率采集（`make test-probe-cov`） |
 | [`docs/dev/perf-testing.md`](docs/dev/perf-testing.md) | PR 级性能回归测量（perf-ci）：方法论（merge-base 交错 A/B / 三层测量）、四个套件与指标表、本地跑法与产物、加套件/指标/bench 的约定、阈值与校准口径（初始值与依据）、CI 行为与局限、排查手册 |
 | [`docs/dev/capacity.md`](docs/dev/capacity.md) | 容量与并发上限：口径（事件/唤醒/轮次三种成本）、三道结构墙（连接池 100 / fd / 单核）、速度轴阶梯与 1000 会话的可持续包络、内存与轮次两轴、过载崩塌的机制、复现命令与已知缺口 |
 | [`docs/dev/test-speed.md`](docs/dev/test-speed.md) | 测试回环的成本结构：三组的并行度旋钮（独占 / 共享档）、各组时间花在哪（probe 的网关启动、python 的真实等待、rust 的份额分线程）、改测试时的判据、`scripts/bench_tests.py` 的交错 A/B 与负载门禁 |
