@@ -81,8 +81,9 @@
   只有"窗口里没有任何文本用户消息就被压缩"的会话会把摘要当标题（此前它无名、会被列表隐藏，
   纯图会话则是 `[image message]` → 摘要）。
 
-旧记录的展示形态不迁移：历史记录里的压缩节点是 `assistant` + `content_blocks`，读侧照旧
-可用（`get_branch_targets` 用 `unzip_last_uuid` 那一支列出它），下一次压缩产出新形态。
+旧记录（`assistant` + `content_blocks` 的压缩节点）读侧照旧可加载（`Message` 的 assistant
+分支），但**没有单独的展示分支**：`get_branch_targets` 只列 user 消息，这类节点因此不再
+出现在 /branches 候选里；下一次压缩产出新形态。
 
 **换入**（`_apply_pending_compact`）：摘要节点取代 `msgs[:end_idx+1]`，`unzip_last_uuid`
 编码被压缩区间；保留区（tail）**整条复制**、只换链坐标（`uuid` / `parent_uuid`）——上下文

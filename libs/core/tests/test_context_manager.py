@@ -482,42 +482,6 @@ class TestGetBranchTargets:
         # 最后是 (current)
         assert targets[3]["uuid"] == "current"
 
-    def test_branch_targets_include_legacy_compact_node(self, tmp_dir):
-        """历史记录里的压缩节点（assistant + content_blocks）照样进候选列表。
-
-        记录是历史事实、不迁移形态：这类节点不进 user 分支，由 ``unzip_last_uuid``
-        那一支列出（与它的回退行同一条路径），回退 / 分叉到它因此对老会话仍然可用。
-        """
-        cm = _make_cm(tmp_dir)
-        msgs = [
-            Message(role="user", content="old1"),
-            Message(role="assistant", content_blocks=[TextBlock(text="old2")]),
-            Message(role="user", content="tail1"),
-        ]
-        cm.add_messages(msgs)
-
-        compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary")],
-            parent_uuid=None,
-            unzip_last_uuid=msgs[1].uuid,
-        )
-        compact_node.uuid = "cu"
-        relinked = Message(role="user", content="tail1", parent_uuid="cu")
-        relinked.uuid = "rt"
-        cm._messages.append_detached(compact_node)
-        cm._messages.append_detached(relinked)
-        cm._messages.set_tip("rt")
-
-        targets = cm.get_branch_targets()
-        assert [target["uuid"] for target in targets] == [
-            msgs[0].uuid,
-            "cu",
-            "rt",
-            "current",
-        ]
-        assert "summary" in targets[1]["content"]
-
     def test_branch_targets_includes_current(self, tmp_dir):
         """get_branch_targets 末尾包含 (current) 选项。"""
         cm = _make_cm(tmp_dir)
