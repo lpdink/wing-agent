@@ -150,9 +150,12 @@ def parse_last_user_slot(content: str) -> str | None:
 
     其余块一律不解析：文件清单随本轮区间替换、不继承（见 docs/dev/compaction.md）。
     块缺失 / 内容为空 → ``None``（老节点因此自然退化）。
+
+    止于**最后一个**闭合标签（贪婪）：原话里行首出现 ``</last-user-message>`` 时，
+    非贪婪首次匹配会在那里截断，而截断值会被后续每一轮继续继承（永久扩散）。
     """
     match = re.search(
-        rf"<{_COMPACT_LAST_USER_TAG}>\n(.*?)\n</{_COMPACT_LAST_USER_TAG}>",
+        rf"<{_COMPACT_LAST_USER_TAG}>\n(.*)\n</{_COMPACT_LAST_USER_TAG}>",
         content,
         re.DOTALL,
     )

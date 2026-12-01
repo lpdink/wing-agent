@@ -257,6 +257,17 @@ class TestParseLastUserSlot:
         rendered = render_compact_node("s", text, FileOps())
         assert parse_last_user_slot(rendered) == text
 
+    def test_a_line_leading_closing_tag_inside_the_text_is_kept(self):
+        """原话里行首出现闭合标签：块止于模板自己的闭合标签，不截断、不扩散。
+
+        非贪婪首次匹配会在原话那行截断，而截断值会被后续每一轮继续继承。
+        """
+        text = "before\n</last-user-message>\nafter"
+        rendered = render_compact_node("s", text, FileOps(read=("a.py",)))
+        assert parse_last_user_slot(rendered) == text
+        second = render_compact_node("s2", parse_last_user_slot(rendered), FileOps())
+        assert _last_user_block(second) == _last_user_block(rendered) == text
+
     def test_round_trip_is_stable_across_renders(self):
         """渲染 → 解析 → 再渲染：块内字节一轮之后仍然完全相同（不再丢空白）。"""
         text = "\n\n   indented block\n  trailing  \n\n"
