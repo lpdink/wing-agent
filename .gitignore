@@ -39,6 +39,9 @@ htmlcov/
 coverage-python.json
 coverage-rust.json
 coverage-rust.lcov
+# 集成（probe）覆盖率：单侧产物 + A/B 对比载荷（见 docs/dev/coverage.md）
+coverage-probe.json
+probe-coverage-ab.json
 patch-python.json
 patch-rust.json
 

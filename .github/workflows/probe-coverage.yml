@@ -1,0 +1,241 @@
+name: Probe Coverage
+
+# 集成（probe）覆盖率的 A/B 报告（纯报告，不做门禁）。
+#
+# 口径：只计**网关子进程**的执行面（probe 每个场景起一个真网关），与单测覆盖率
+# （同进程导入图）是两套运行面 —— 分开计项、不并集。基线 = 与 PR 目标分支的
+# merge-base，两侧在同一个 job / 同一个 runner 镜像里各跑一遍场景集（覆盖率对
+# 「同一份代码 + 同一套场景」近确定性，不需要 perf 那套交错多轮）。
+#
+# 形状：独立 sticky comment（marker `<!-- wing-probe-coverage -->`），不与主覆盖率
+# 评论（`<!-- wing-coverage -->`）合并 —— 两者的口径与将来的门禁语义都不同。
+# 报告主体是三个桶（新增未覆盖 / 掉了的覆盖 / 新增覆盖），总量只用来判断"整体没塌"。
+#
+# 只在会被测面可能变化的 PR 上跑：probe 只经 HTTP/WS 驱动网关，`crates/**` 的改动
+# 不改变这份数字 —— 纯前端 PR 一次都不跑（也就不会有评论更新）。
+#
+# 权限与 fork：与 perf.yml 同一约定（workflow 级 contents: read，仅 report job 加
+# pull-requests: write；fork PR 的 token 只读 → 评论跳过，正文留在 artifact）。
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "libs/core/**"
+      - "libs/wing-probe/**"
+      - "libs/wing-sdk/**"
+      - "scripts/ci/probe_coverage*"
+      - "Makefile"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/probe-coverage.yml"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'PR number to measure (required)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-coverage-${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  # ── 解析 PR 上下文：pr_number / head sha / base 分支 / 是否 fork ──────
+  resolve:
+    name: Resolve PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    permissions:
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      base_ref: ${{ steps.pr.outputs.base_ref }}
+      is_fork: ${{ steps.pr.outputs.is_fork }}
+    steps:
+      - name: Resolve pr_number, head sha and base branch
+        id: pr
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
+            const fromPullRequest = context.eventName === 'pull_request';
+
+            let prNumber;
+            if (fromPullRequest) {
+              prNumber = context.payload.pull_request.number;
+            } else {
+              const raw = context.payload.inputs?.pr_number;
+              prNumber = Number(raw);
+              if (!Number.isInteger(prNumber) || prNumber <= 0) {
+                core.setFailed(`workflow_dispatch input pr_number is not a positive integer: ${JSON.stringify(raw)}`);
+                return;
+              }
+            }
+
+            let pr = context.payload.pull_request;
+            if (!fromPullRequest) {
+              const response = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: prNumber,
+              });
+              pr = response.data;
+              if (pr.state !== 'open') {
+                core.setFailed(`PR #${prNumber} is ${pr.state}; only open PRs can be measured.`);
+                return;
+              }
+            }
+
+            core.setOutput('pr_number', String(prNumber));
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('base_ref', pr.base.ref);
+            core.setOutput('is_fork', String(pr.head.repo?.full_name !== repoFullName));
+
+  # ── 两侧测量：merge-base worktree 与 PR head 各跑一遍 ────────────────
+  measure:
+    name: Probe Coverage A/B
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: resolve
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      # 采集链路与两个比对脚本的自检（纯 stdlib，不跑场景）：链路坏了要在这里红，
+      # 而不是产出一份"跑了但没数据"的评论。
+      - name: Selftests (coverage plumbing)
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/probe_coverage.py --selftest
+          python3 scripts/ci/probe_coverage_ab.py --selftest
+
+      - name: Measure both sides
+        env:
+          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          # fetch-depth: 0 已带上所有分支；这里只在 origin/<base> 缺席时补拉（幂等）。
+          if ! git rev-parse --verify --quiet "origin/$BASE_REF" >/dev/null; then
+            git fetch --no-tags origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          fi
+          # ab.py 自己算 merge-base、物化 base worktree、两侧各跑一次 `make test-probe-cov`。
+          uv run python scripts/ci/probe_coverage_ab.py \
+            --base-ref "origin/$BASE_REF" \
+            --head-worktree "$GITHUB_WORKSPACE" \
+            --workdir "$RUNNER_TEMP/probe-coverage" \
+            --out-json probe-coverage-ab.json
+
+      - name: Upload comparison payload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-coverage-ab
+          path: probe-coverage-ab.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ── 渲染：独立 sticky comment（与主覆盖率评论互不影响）────────────────
+  report:
+    name: Probe Coverage Report
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [resolve, measure]
+    # always()：测量失败也要如实说明；!cancelled()：被并发取消的 run 不发评论。
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout PR head (scripts only)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+
+      - name: Download comparison payload
+        uses: actions/download-artifact@v4
+        with:
+          name: probe-coverage-ab
+          path: artifacts
+          if-no-files-found: warn
+
+      - name: Compose the comment body
+        id: compose
+        env:
+          MEASURE_RESULT: ${{ needs.measure.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -f artifacts/probe-coverage-ab.json ]; then
+            python3 scripts/ci/probe_coverage_report.py \
+              --json artifacts/probe-coverage-ab.json \
+              --out-md comment.md \
+              --run-url "$RUN_URL"
+          fi
+          if [ ! -s comment.md ]; then
+            {
+              printf '%s\n' '<!-- wing-probe-coverage -->' '' \
+                '### ❌ 集成覆盖率没有产出对比数据' \
+                '' \
+                "测量 job 结果：\`${MEASURE_RESULT}\` —— 两侧没有跑出可比的产物（基础设施故障）。" \
+                '' \
+                "[run 日志]($RUN_URL)"
+            } > comment.md
+            echo "measure_failed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upsert sticky PR comment
+        if: needs.resolve.outputs.pr_number != '' && needs.resolve.outputs.is_fork != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/sticky_comment.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "${{ needs.resolve.outputs.pr_number }}" \
+            --marker '<!-- wing-probe-coverage -->' \
+            --body-file comment.md
+
+      - name: Upload the comment body
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-coverage-comment
+          path: comment.md
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Step summary
+        if: always()
+        run: |
+          if [ -f comment.md ]; then
+            cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no comment body produced" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Fail if the comparison could not be produced
+        if: steps.compose.outputs.measure_failed == 'true'
+        run: |
+          echo "::error::probe coverage A/B produced no comparison payload."
+          exit 1

@@ -12,6 +12,7 @@ PR 的 CI 把「增量覆盖率（门禁）」与「总量覆盖率（参考）�
 | 增量 · Rust | 改动行 ∩ DA 行（**行级**） | `cargo llvm-cov report --lcov` | 同上 |
 | 总量 · Python | 语句 + 分支（coverage.py） | `coverage json` | —（参考，不门禁） |
 | 总量 · Rust | 行 + 区域（cargo-llvm-cov） | `cargo llvm-cov report --json` | —（参考，不门禁） |
+| 集成（probe） | 语句 + 分支，**只计网关子进程** | `make test-probe-cov` → `coverage-probe.json` | —（单独计项，与基线对比，暂不门禁 —— 见下节） |
 
 - diff 基线 = `git merge-base $PATCH_BASE HEAD`；CI 传 `PATCH_BASE=origin/<目标分支>`，
   本地默认 `origin/develop`。只看**已提交**的改动（工作区不参与）。
