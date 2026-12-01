@@ -447,8 +447,8 @@ class TestTraceChain:
 
         # Compact node: parent_uuid=None, unzip_last_uuid=u2
         compact = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact]")],
+            role="user",
+            content="[Compact]",
             uuid="cu",
             parent_uuid=None,
             unzip_last_uuid="u2",
@@ -483,8 +483,8 @@ class TestWalkFullChain:
         tl.append_detached(m3)
 
         compact = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary")],
+            role="user",
+            content="[Compact] summary",
             uuid="cu",
             parent_uuid=None,
             unzip_last_uuid="u2",
@@ -904,6 +904,36 @@ class TestMixedChain:
             "history record skipped (unreadable)" in line
             and "'assistant'" in line
             and "u1" in line
+            for line in wing_warnings
+        ), wing_warnings
+
+    def test_non_assistant_blocks_record_is_skipped(self, tmp_dir, wing_warnings):
+        """非 assistant 携带块数组的记录读不回来：跳过 + 同一行 WARN。
+
+        守卫在 ``Message`` 的存储路由里拒绝它（正文只存扁平 ``content``）；加载侧
+        因此把整条记录当不可读跳过，链从它之后重建——与其它不可读记录同口径。
+        """
+        log = FileMessageLog(tmp_dir)
+        log.append(
+            [
+                {"role": "user", "content": "hi", "uuid": "u1"},
+                {
+                    "role": "user",
+                    "uuid": "u2",
+                    "content_blocks": [{"type": "text", "text": "lost"}],
+                    "parent_uuid": "u1",
+                },
+                {"role": "user", "content": "after", "uuid": "u3", "parent_uuid": "u2"},
+            ]
+        )
+
+        loaded = TrackedList.load(log, Message)
+
+        assert [m.uuid for m in loaded.active_chain] == ["u3"]
+        assert any(
+            "history record skipped (unreadable)" in line
+            and "'user'" in line
+            and "u2" in line
             for line in wing_warnings
         ), wing_warnings
 

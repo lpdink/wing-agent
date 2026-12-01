@@ -149,7 +149,7 @@ def _assert_applied(
     assert context.all_messages[0].role == "system", context.describe()
     assert context.system == probe.env.system_prompt, context.describe()
     assert context.messages[0].content == COMPACT_CONTENT, context.describe()
-    assert context.messages[0].role == "assistant", context.describe()
+    assert context.messages[0].role == "user", context.describe()
     body = json.dumps(context.body, ensure_ascii=False)
     for compressed in ("alpha", "reply one"):
         assert compressed not in body, (compressed, context.describe())

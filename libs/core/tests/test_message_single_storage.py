@@ -1,8 +1,10 @@
-"""Message 单一存储测试——assistant 消息只存 content_blocks，扁平字段实时派生。
+"""Message 单一存储测试——每条消息只有一种存储形态。
 
-锁定核心决策：消灭双存储与手动同步（sync_flat_from_blocks），content /
-reasoning_content / tool_calls 为实时派生访问器；块数组之外没有第二种存储
-（扁平入参被拒绝、记录里不出现派生扁平字段）。
+锁定核心决策：消灭双存储与手动同步（sync_flat_from_blocks）。
+
+- assistant：块数组是唯一存储，content / reasoning_content / tool_calls 是实时
+  派生访问器（扁平入参被拒绝、记录里不出现派生扁平字段）；
+- 非 assistant：扁平 content 是唯一存储（块数组被拒绝——块进字段就不进请求体）。
 """
 
 import pytest
@@ -85,6 +87,42 @@ class TestNonAssistantStorage:
         m = Message(role="tool", tool_call_id="t1", content="result")
         m.content = "result2"
         assert Message.model_validate(m.model_dump()).content == "result2"
+
+    def test_content_blocks_rejected(self):
+        """非 assistant 携带块数组 → raise（块进不了请求体，正文会凭空消失）。"""
+        with pytest.raises(ValueError, match="flat content"):
+            Message(role="user", content_blocks=[TextBlock(text="lost")])
+        with pytest.raises(ValueError, match="flat content"):
+            Message(
+                role="tool", tool_call_id="c1", content_blocks=[TextBlock(text="x")]
+            )
+        with pytest.raises(ValueError, match="flat content"):
+            Message(role="system", content_blocks=[TextBlock(text="x")])
+        # 空数组同样是"携带"：它会把 content_blocks 键写进记录。
+        with pytest.raises(ValueError, match="flat content"):
+            Message(role="user", content_blocks=[])
+
+    def test_content_blocks_record_is_rejected(self):
+        """加载路径共用同一守卫：坏记录不静默通过。"""
+        with pytest.raises(ValueError, match="content_blocks"):
+            Message.model_validate(
+                {
+                    "role": "user",
+                    "uuid": "u1",
+                    "content_blocks": [{"type": "text", "text": "lost"}],
+                }
+            )
+
+    def test_explicit_null_content_blocks_equals_absent(self):
+        """显式 null 等同缺席（与 `exclude_none` / `canonical_record` 同一语义）。"""
+        message = Message.model_validate(
+            {"role": "user", "content": "ok", "content_blocks": None}
+        )
+        assert message.content == "ok"
+        assert message.content_blocks is None
+        assert "content_blocks" not in message.dump_for_history()
+        # 构造路径同理：`__init__` 只把非 None 的入参放进 dict。
+        assert Message(role="user", content="ok", content_blocks=None).content == "ok"
 
 
 class TestAssistantConstruction:

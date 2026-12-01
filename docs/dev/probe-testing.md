@@ -143,7 +143,7 @@ async def test_bash_write_then_history(probe: Probe) -> None:
 1. 用 `probe.register(model, Turn...)` 按顺序注册剧本。`Turn.of(...)` 支持 `text`、`thinking`、`tool_calls`、`usage`、`chunk`、`delay` 和 `first_delay`，也可用 `Script(...)` 编排多轮。`chunk` 控制正文和推理分片，`ToolCall(..., cut=...)` 控制参数切断，`delay` 控制逐帧节奏，`first_delay` 单独控制前导帧后的第一次等待。观察首个正文帧前的状态时，在发请求前进入 `with probe.provider.hold_first_content(model) as reached`。同模型只允许一个待领取的闸门，下一条带正文的流式请求领取它。空正文、纯工具流和非流式请求照常完成。收到 `reached.wait()` 后观察 HTTP 状态或 WS 快照。退出 `with` 时放行，观察截止应早于 Provider 30 秒兜底。兜底会记录模型和请求号并截断流。
 2. 剧本**按序消费**，请求次数超出即返回 5xx（`ScriptExhaustedError` 附可读报告）——"不该发生的额外调用"会立刻变红，这是特性不是噪音；
 3. 失败报告与场景断言并列：teardown 的内置不变量对**场景创建／挂载的全部会话**（含 fork 出来的子会话）自动运行，失败抛 `ProbeInvariantError`，报告标注 `built-in invariants` + session id + 不变量名；
-4. `record_shape` 检查的是**实现写出的记录**（原始形态：null 不写、assistant 不存 `content_blocks` 的派生物）。它读的是全量原始记录，不只活跃链——这是它与 `assert_chain_invariants` 的使用差别。
+4. `record_shape` 检查的是**实现写出的记录**（原始形态：null 不写、assistant 不存 `content_blocks` 的派生物、非 assistant 不存块数组）。它读的是全量原始记录，不只活跃链——这是它与 `assert_chain_invariants` 的使用差别。
 
 模型名建议加注释锚定用途；`session.watch` 的游标随 `chat()` 推进会消耗已消费事件——需要回看整轮顺序时用 `since=0` 或 `since=<进入本轮前的 cursor>`。
 
@@ -318,7 +318,7 @@ FAST_EVICTION = {"eviction": {"idle_ttl_seconds": 1.0, "sweep_interval_seconds":
 1. `chain_topology`（`assert_chain_invariants`）：链拓扑自洽——uuid 存在且唯一、记录种类可识别（Message 或 `role="event"` + 非空 `type`）、每条 `parent_uuid` 都在记录集中、活跃链自 tip 回溯可达根且逐节点衔接（无环）、活跃链末端 == tip == 末条记录；
 2. `tool_pairing`（`assert_tool_pairing`）：每个带 `tool_calls` 的 assistant 消息，其每个 `call_id` 都有配对 tool 消息（未终结的半截参数块一律剔除）；
 3. `no_transient_records`（`assert_no_transient_records`）：流式 delta / 瞬态事件不得出现在 `history.jsonl`；
-4. `record_shape`（`assert_record_shape`）：assistant 记录只存 `content_blocks` 和链上事实，禁止派生扁平字段及顶层 null。
+4. `record_shape`（`assert_record_shape`）：assistant 记录只存 `content_blocks` 和链上事实，禁止派生扁平字段及顶层 null；非 assistant 记录则禁止携带 `content_blocks`（正文是扁平 `content`）。
 
 既有场景的断言守护产品契约。变更期望值须先获明确授权，并只覆盖产品行为中刻意变更的部分。以下场景曾随产品契约更新：
 

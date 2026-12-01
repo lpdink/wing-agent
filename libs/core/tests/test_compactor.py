@@ -615,7 +615,7 @@ class TestSelectCut:
     def test_trailing_question_is_a_cut_point(self):
         """末尾还没被回答的 user 消息：压缩它之前的一切，把问题留给本轮。"""
         msgs = [
-            Message(role="assistant", content_blocks=[TextBlock(text="[Compact] s")]),
+            Message(role="user", content="[Compact] s"),
             _user("next question"),
         ]
         assert (
@@ -628,7 +628,7 @@ class TestSelectCut:
     def test_trust_start_bounds_the_cut(self):
         """信任边界之前不切（那里的 usage 度量的是已经不存在的窗口）。"""
         msgs = [
-            _reply("[Compact] s", 0),
+            _reply("head answer", 0),  # 压缩前窗口的回复：usage 为 0 = 不可采信
             _user("u1"),
             _reply("a1", 1_100),  # 压缩前窗口的 usage（不可信）
             _user("u2"),

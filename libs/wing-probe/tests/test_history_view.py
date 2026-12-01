@@ -222,7 +222,7 @@ def test_full_chain_follows_compact_boundary(tmp_path: Path) -> None:
     records = [
         message("user", uuid="u1", content="one"),
         message("assistant", uuid="a1", parent="u1", content="two"),
-        message("assistant", uuid="c1", content="[Compact] 摘要", unzip="a1"),
+        message("user", uuid="c1", content="[Compact] 摘要", unzip="a1"),
         message("user", uuid="u2", parent="c1", content="three"),
     ]
     view = view_of(tmp_path, records)
@@ -286,7 +286,7 @@ def test_chain_invariants_detect_dangling_usage_boundary(tmp_path: Path) -> None
     records = [
         message("user", uuid="u1", content="hi"),
         message(
-            "assistant",
+            "user",
             uuid="c1",
             content="[Compact] summary",
             unzip="u1",
@@ -304,7 +304,7 @@ def test_chain_invariants_accept_resolvable_usage_boundary(tmp_path: Path) -> No
     records = [
         message("user", uuid="u1", content="hi"),
         message(
-            "assistant",
+            "user",
             uuid="c1",
             content="[Compact] summary",
             unzip="u1",
@@ -661,6 +661,23 @@ def test_record_shape_flags_flat_fields_on_assistant_records(tmp_path: Path) -> 
     view = view_of(tmp_path, records)
     with pytest.raises(HistoryAssertionError, match="derived field"):
         view.assert_record_shape()
+
+
+def test_record_shape_flags_blocks_on_non_assistant_records(tmp_path: Path) -> None:
+    """非 assistant 记录带块数组即违规（正文是扁平 content）。"""
+    records = [
+        {
+            "role": "user",
+            "uuid": "u1",
+            "content_blocks": [{"type": "text", "text": "hi"}],
+        },
+    ]
+    view = view_of(tmp_path, records)
+    with pytest.raises(HistoryAssertionError) as excinfo:
+        view.assert_record_shape()
+    text = str(excinfo.value)
+    assert "non-assistant record stores content_blocks" in text
+    assert "line 1" in text
 
 
 # ── aux kv 通道 ─────────────────────────────────────────────────

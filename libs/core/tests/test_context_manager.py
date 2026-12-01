@@ -149,8 +149,8 @@ class TestCompact:
         # 手动触发 compact
         cut_idx = 2
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary of old1 and old2")],
+            role="user",
+            content="[Compact] summary of old1 and old2",
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -195,8 +195,8 @@ class TestCompact:
         cm.add_messages(msgs)
 
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary")],
+            role="user",
+            content="[Compact] summary",
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -263,8 +263,8 @@ class TestRewind:
         cm.add_messages(msgs)
 
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact] summary")],
+            role="user",
+            content="[Compact] summary",
             parent_uuid=None,
         )
         compact_node.uuid = "cu"
@@ -277,7 +277,7 @@ class TestRewind:
         cm._messages.set_tip("u2")
         assert [target["content"] for target in cm.get_branch_targets()] == [
             "old1",
-            "[Compact] [Compact] summary",
+            "[Compact] summary",
             "first post compact",
             "(current)",
         ]
@@ -302,7 +302,7 @@ class TestRewind:
         assert cm._last_prompt_tokens() == 42
         assert [target["content"] for target in cm.get_branch_targets()] == [
             "old1",
-            "[Compact] [Compact] summary",
+            "[Compact] summary",
             "(current)",
         ]
 
@@ -381,8 +381,8 @@ class TestRewind:
 
         # 模拟 compact
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact]")],
+            role="user",
+            content="[Compact]",
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )
@@ -457,8 +457,8 @@ class TestGetBranchTargets:
 
         # 模拟 compact
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text="[Compact]")],
+            role="user",
+            content="[Compact]",
             parent_uuid=None,
             unzip_last_uuid=msgs[1].uuid,
         )

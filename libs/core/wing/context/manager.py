@@ -20,7 +20,6 @@ from wing.schema import (
     ChainNode,
     LLMUsage,
     Message,
-    TextBlock,
     Tool,
 )
 from wing.schema.cache import (
@@ -621,8 +620,8 @@ class ContextManager:
             raise RuntimeError("apply called without pending compact result")
 
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text=pc.compact_content)],
+            role="user",
+            content=pc.compact_content,
             parent_uuid=None,
             unzip_last_uuid=pc.end_uuid,
         )
@@ -738,8 +737,8 @@ class ContextManager:
 
         last_compressed_uuid = msgs[-1].uuid if msgs else None
         compact_node = Message(
-            role="assistant",
-            content_blocks=[TextBlock(text=compacted.content or "")],
+            role="user",
+            content=compacted.content or "",
             parent_uuid=None,
             unzip_last_uuid=last_compressed_uuid,
         )
@@ -1049,12 +1048,12 @@ class ContextManager:
         return draft
 
     def get_branch_targets(self) -> list[dict]:
-        """返回完整链上的 user 消息 + 压缩节点标记 + (current)。
+        """返回完整链上的 user 消息 + (current)。
 
         遍历完整链（walk_full_chain，包含压缩节点与事件节点——事件节点
-        无 user role、无 unzip 标记，天然被过滤），取出 user 消息和压缩
-        节点（unzip_last_uuid 不为空）。末尾追加 (current) 选项，代表当前
-        最新状态。每项格式：{"uuid": str, "content": str}
+        无 user role，天然被过滤）：压缩节点本身是 user 消息，正文即摘要。
+
+        末尾追加 (current) 选项，代表当前最新状态。每项格式：{"uuid": str, "content": str}
         """
         result = []
         for node in self._messages.walk_full_chain():
@@ -1065,13 +1064,6 @@ class ContextManager:
                     {
                         "uuid": node.uuid,
                         "content": (node.content or "")[:100],
-                    }
-                )
-            elif node.unzip_last_uuid is not None:
-                result.append(
-                    {
-                        "uuid": node.uuid,
-                        "content": f"[Compact] {(node.content or '')[:80]}",
                     }
                 )
         result.append({"uuid": "current", "content": "(current)"})

@@ -114,7 +114,7 @@ async def test_manual_compact_chain_shape(probe: Probe) -> None:
     assert len(messages) == 1, after.describe()
     compact_node = messages[0]
     assert compact_node["uuid"] == material["compact_uuid"]
-    assert compact_node["role"] == "assistant", compact_node
+    assert compact_node["role"] == "user", compact_node
     assert compact_node["content"] == COMPACT_CONTENT, compact_node
     assert compact_node["content"].startswith("[Compact]"), compact_node
     assert "parent_uuid" not in compact_node or not compact_node["parent_uuid"]
@@ -188,14 +188,15 @@ async def test_request_after_compact(probe: Probe) -> None:
     assert context.all_messages[0].role == "system", context.describe()
     assert context.system == probe.env.system_prompt, context.describe()
     assert context.messages[0].content == compact_node["content"] == COMPACT_CONTENT
-    assert context.messages[0].role == "assistant", context.describe()
+    # 压缩节点是 user 消息：请求的前两条都是 user（两条协议都合法，Anthropic 侧合并）
+    assert context.messages[0].role == "user", context.describe()
     context.assert_prefix_like(
         [
-            {"role": "assistant", "content": COMPACT_CONTENT},
+            {"role": "user", "content": COMPACT_CONTENT},
             "user: gamma",
         ]
     )
-    assert context.role_sequence() == ["assistant", "user"], context.role_sequence()
+    assert context.role_sequence() == ["user", "user"], context.role_sequence()
     assert len(context.all_messages) == 3, context.describe()
 
     # 被压缩区间（旧消息 + 旧回复）在其后的请求里彻底不出现。

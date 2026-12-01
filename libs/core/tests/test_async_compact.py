@@ -466,6 +466,8 @@ class TestRelinkPreservesTailFacts:
             "[Compact] summary",
             "tail reply",
         ]
+        assert active[0].role == "user"
+        assert active[0].content_blocks is None
         copy = active[-1]
         assert copy.uuid != tail_reply.uuid
         assert copy.role == "assistant"

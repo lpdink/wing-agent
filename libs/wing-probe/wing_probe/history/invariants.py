@@ -15,8 +15,8 @@
 
 比较口径的**事实依据**（读产品源码确认，不在本包 import）：
 
-- compact（手动 ``do_manual_compact``）：新链 = 压缩节点（``role="assistant"``、
-  ``content`` 以 ``[Compact] `` 开头、``parent_uuid=None``、
+- compact（手动 ``do_manual_compact``）：新链 = 压缩节点（``role="user"`` + 扁平
+  ``content``、``content`` 以 ``[Compact] `` 开头、``parent_uuid=None``、
   ``unzip_last_uuid`` == 被压缩区末端 Message 的 uuid）；压缩区之后没有保留区
   （整窗压缩）。runtime 随后落一条 ``compact_done`` 事实事件（``persist=True``）
   在压缩节点之后——因此本模块允许压缩节点之后出现**事件节点**，但**不接受**
@@ -524,7 +524,7 @@ DERIVED_FLAT_FIELDS: frozenset[str] = frozenset(
 
 
 def assert_record_shape(view: HistoryView) -> None:
-    """落盘规范形：null 不写；assistant 记录不存 content_blocks 的副本。
+    """落盘规范形：null 不写；assistant 不存派生扁平字段，其余角色不存块数组。
 
     检查**全量原始记录**（``view.records``，不经派生补齐）：
 
@@ -532,7 +532,9 @@ def assert_record_shape(view: HistoryView) -> None:
     - ``role="assistant"`` 的记录不得携带 ``content`` / ``reasoning_content`` /
       ``tool_calls``——它们由块数组派生，落盘只留 blocks（fork 的复制前缀也走
       同一规范形）；
-    - 非 assistant 的 ``content`` 是存储值，保留（不做要求，只禁止多存）。
+    - 非 assistant 的 ``content`` 是存储值（保留，不做要求），但**不得**携带
+      ``content_blocks``：块数组是 assistant 的唯一存储，写错角色会让正文在请求里
+      凭空消失（``Message`` 的存储路由对此直接报错）。
 
     不检查嵌套 null：``exclude_none`` 覆盖的 model 字段之外，**自由载荷**
     （工具参数 / 问答选项）里的 null 是数据，必须原样保留——从记录形状上
@@ -552,6 +554,11 @@ def assert_record_shape(view: HistoryView) -> None:
                 "缺席即默认，null 不入 history.jsonl"
             )
         if record.get("role") != "assistant":
+            if record.get("content_blocks") is not None:
+                problems.append(
+                    f"line {line}: non-assistant record stores content_blocks ({ref}) "
+                    "—— 块数组是 assistant 的唯一存储，其余角色的正文是扁平 content"
+                )
             continue
         extra = sorted(DERIVED_FLAT_FIELDS & set(record))
         if extra:
@@ -692,9 +699,10 @@ def assert_compact_transition(
 
     断言（``after`` 须是 compact 完成后、后续演进前的快照）：
 
-    - 压缩节点：``after`` 活跃链根节点（``parent_uuid`` 为空）、``role="assistant"``、
-      ``content`` 以 ``[Compact] `` 开头、``unzip_last_uuid`` == ``before`` 活跃链
-      中被压缩区末端的 Message uuid（该 uuid 必须在 ``before`` 记录集里）；
+    - 压缩节点：``after`` 活跃链根节点（``parent_uuid`` 为空）、``role="user"``
+      且只存扁平 ``content``（无 ``content_blocks``）、``content`` 以 ``[Compact] ``
+      开头、``unzip_last_uuid`` == ``before`` 活跃链中被压缩区末端的 Message uuid
+      （该 uuid 必须在 ``before`` 记录集里）；
     - 保留区：``before`` 中被压缩区之后的 Message 在 ``after`` 里逐条语义等价
       （role / content / reasoning / tool_calls / tool_call_id / content_blocks），
       且 uuid 全新（不得复用 ``before`` 的任何 uuid），parent 依次重接；
@@ -803,10 +811,15 @@ def assert_compact_transition(
             f"{compact_node.get('parent_uuid')!r} "
             f"({describe_record(compact_node, position=compact_position)})"
         )
-    if compact_node.get("role") != "assistant":
+    if compact_node.get("role") != "user":
         problems.append(
-            f"compact node role must be 'assistant', got "
-            f"{compact_node.get('role')!r} "
+            f"compact node role must be 'user' (a plain user message carrying the "
+            f"flat summary text), got {compact_node.get('role')!r} "
+            f"({describe_record(compact_node, position=compact_position)})"
+        )
+    if compact_node.get("content_blocks") is not None:
+        problems.append(
+            f"compact node must store flat content, not content_blocks "
             f"({describe_record(compact_node, position=compact_position)})"
         )
     compact_content = compact_node.get("content")

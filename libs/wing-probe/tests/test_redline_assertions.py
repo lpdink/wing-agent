@@ -202,7 +202,7 @@ def manual_compact_after(before: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     """手动 compact：整窗压成一条压缩节点 + runtime 的 compact_done 事件。"""
     return [
         *[dict(record) for record in before],
-        message("assistant", uuid="c1", content="[Compact] 摘要：进行中", unzip="a3"),
+        message("user", uuid="c1", content="[Compact] 摘要：进行中", unzip="a3"),
         event("cd1", parent="c1", type_="compact_done", original_tokens=100),
     ]
 
@@ -213,7 +213,7 @@ def background_compact_after(
     """后台 apply：压缩 [u1..u2]，保留区 [a2, t1, a3] 换新 uuid 重链接。"""
     return [
         *[dict(record) for record in before],
-        message("assistant", uuid="c1", content="[Compact] 摘要：进行中", unzip="u2"),
+        message("user", uuid="c1", content="[Compact] 摘要：进行中", unzip="u2"),
         *relink(relinked_tail(), parent="c1"),
     ]
 
@@ -296,7 +296,7 @@ def test_compact_transition_rejects_lost_tail_message(tmp_path: Path) -> None:
         "s1",
         [
             *before_records,
-            message("assistant", uuid="c1", content="[Compact] 摘要", unzip="u2"),
+            message("user", uuid="c1", content="[Compact] 摘要", unzip="u2"),
             *relink(relinked_tail()[:-1], parent="c1"),  # 丢掉 "完成"
         ],
     )
@@ -318,7 +318,7 @@ def test_compact_transition_rejects_content_drift_in_tail(tmp_path: Path) -> Non
         "s1",
         [
             *before_records,
-            message("assistant", uuid="c1", content="[Compact] 摘要", unzip="u2"),
+            message("user", uuid="c1", content="[Compact] 摘要", unzip="u2"),
             *relink(relinked_tail(last_content="完成（改写）"), parent="c1"),
         ],
     )
@@ -341,7 +341,7 @@ def test_compact_transition_rejects_uuid_reuse(tmp_path: Path) -> None:
         "s1",
         [
             *before_records,
-            message("assistant", uuid="c1", content="[Compact] 摘要", unzip="u2"),
+            message("user", uuid="c1", content="[Compact] 摘要", unzip="u2"),
             *relink(tail, parent="c1"),
         ],
     )
@@ -360,7 +360,7 @@ def test_compact_transition_rejects_unknown_unzip(tmp_path: Path) -> None:
         "s1",
         [
             *before_records,
-            message("assistant", uuid="c1", content="[Compact] 摘要", unzip="ghost"),
+            message("user", uuid="c1", content="[Compact] 摘要", unzip="ghost"),
         ],
     )
     after = view_of(tmp_path, "s1")
@@ -389,6 +389,32 @@ def test_compact_transition_rejects_missing_prefix(tmp_path: Path) -> None:
     assert "content must start with '[Compact]'" in str(excinfo.value)
 
 
+def test_compact_transition_rejects_assistant_node(tmp_path: Path) -> None:
+    """压缩节点必须是一条 user 消息，且只存扁平 content。"""
+    before_records = compact_before()
+    write_session(tmp_path, "s1", before_records)
+    before = view_of(tmp_path, "s1")
+    write_session(
+        tmp_path,
+        "s1",
+        [
+            *before_records,
+            {
+                "role": "assistant",
+                "uuid": "c1",
+                "content_blocks": [{"type": "text", "text": "[Compact] 摘要"}],
+                "unzip_last_uuid": "a3",
+            },
+        ],
+    )
+    after = view_of(tmp_path, "s1")
+    with pytest.raises(HistoryAssertionError) as excinfo:
+        assert_compact_transition(before, after)
+    text = str(excinfo.value)
+    assert "compact node role must be 'user'" in text
+    assert "must store flat content" in text
+
+
 def test_compact_transition_rejects_deleted_before_node(tmp_path: Path) -> None:
     """compact 是 append-only：旧节点必须仍在 records 里。"""
     before_records = compact_before()
@@ -400,7 +426,7 @@ def test_compact_transition_rejects_deleted_before_node(tmp_path: Path) -> None:
         "s1",
         [
             *kept,
-            message("assistant", uuid="c1", content="[Compact] 摘要", unzip="a3"),
+            message("user", uuid="c1", content="[Compact] 摘要", unzip="a3"),
         ],
     )
     after = view_of(tmp_path, "s1")
@@ -420,7 +446,7 @@ def test_compact_transition_rejects_parented_compact_node(tmp_path: Path) -> Non
         [
             *before_records,
             message(
-                "assistant",
+                "user",
                 uuid="c1",
                 parent="a3",
                 content="[Compact] 摘要",
@@ -1068,7 +1094,7 @@ def test_fork_pins_out_of_prefix_boundary_to_the_prefix_tip(tmp_path: Path) -> N
         message("user", uuid="u1", content="alpha"),
         message("assistant", uuid="a1", parent="u1", content="reply one"),
         message(
-            "assistant",
+            "user",
             uuid="c1",
             content="[Compact] summary",
             unzip="a1",

@@ -193,8 +193,8 @@ def _compact_node(
 ) -> Message:
     """造一个压缩节点（`parent_uuid=None` + `unzip_last_uuid`，活跃链的根）。"""
     node = Message(
-        role="assistant",
-        content_blocks=[TextBlock(text=content)],
+        role="user",
+        content=content,
         parent_uuid=None,
         unzip_last_uuid=unzip_uuid,
         usage_boundary_uuid=boundary,

@@ -61,6 +61,30 @@
 `MessageLog` 的 aux 通道以 `pending_compact` 为键保存，文件后端写入会话目录下的
 `pending_compact.json`。换入时按 uuid 在当前链上自校验，找不到就丢弃（例如 rewind 或手动压缩改过链）。
 
+**压缩节点的形状**：一条普通的 **user 消息**——`role="user"` + 扁平 `content`（正文以
+`[Compact] ` 开头），**不带** `content_blocks`（块数组是 assistant 的唯一存储，非 assistant
+携带它会被 `Message` 的存储路由直接拒绝）。它取代整段历史，对模型来说是"一段被压缩的历史
+陈述"，而不是 agent 自己以前的发言；Anthropic 协议也因此不会出现"首条消息是 assistant"
+的违约形状。链拓扑编码不变：根节点 `parent_uuid=None`、区间末消息记在 `unzip_last_uuid`、
+窗口边界记在 `usage_boundary_uuid`。
+
+这个形状有三处**按 role 挑选文本**的消费面跟着变（它们目前都没有"跳过压缩节点"的判据；
+前端渲染另说——TUI / ACP 的历史回放会把它画成 user 气泡）：
+
+- `wing tail` / `wing head` 的 `--filter` / `-t` 元素按 role 选行：压缩节点算一条
+  **user 文本**（`-t user` 会输出整段摘要；`-t assistant` 不再包含它）；
+- `wing wait` 的 `last_text` 取最后一条**非空 assistant 正文**：压缩节点不再命中（摘要不再
+  冒充助手回复；自动压缩把保留区整条复制进新链，所以那里的 assistant 正文照旧算数——只有
+  链上一条 assistant 正文都没有时才为空）；
+- 会话列表的标题回退（`first_user_title`，仅当 `metadata.session_name` 为空）取**文件里
+  第一条非空文本 user 记录**：压缩节点排在原首条用户消息之后，正常会话的标题不受影响；
+  只有"窗口里没有任何文本用户消息就被压缩"的会话会把摘要当标题（此前它无名、会被列表隐藏，
+  纯图会话则是 `[image message]` → 摘要）。
+
+旧记录（`assistant` + `content_blocks` 的压缩节点）读侧照旧可加载（`Message` 的 assistant
+分支），但**没有单独的展示分支**：`get_branch_targets` 只列 user 消息，这类节点因此不再
+出现在 /branches 候选里；下一次压缩产出新形态。
+
 **换入**（`_apply_pending_compact`）：摘要节点取代 `msgs[:end_idx+1]`，`unzip_last_uuid`
 编码被压缩区间；保留区（tail）**整条复制**、只换链坐标（`uuid` / `parent_uuid`）——上下文
 事实与 provider 审计字段（`usage` / `stop_reason`）、媒体引用都随行。摘要和保留区由
@@ -71,7 +95,8 @@
 ## 3. 手动压缩
 
 预期行为：**全量**。取操作前的整个窗口（`get_context_window()`）走一次 LLM 摘要，结果成为
-新链的根（`unzip_last_uuid` = 操作前链末消息），保留区为空。侧重指令走
+新链的根（`unzip_last_uuid` = 操作前链末消息，`usage_boundary_uuid` = 自己），保留区为空
+——节点形状与自动压缩换入的同一条（user 消息 + 扁平 `content`）。侧重指令走
 `do_compact(instruction=…)`：条件渲染在摘要主体与格式约束（`<summary>` 标签 + CRITICAL
 "禁调工具"）之间；没有指令时 prompt 与默认策略逐字节一致。
 
@@ -155,7 +180,9 @@
   末尾提问 / 工具配对的构造性闭合 / 非单调 usage / 无 usage 兜底）、`test_agent_compaction.py`
   （inbox 闸门阻塞 / 保序 / 取消不丢输入 + agent 的准入与取消）、
   `test_compact_token_baseline.py`（口径边界）、`test_manual_compact.py`（链形状 / pending
-  丢弃 / 失败不半提交）、`test_gateway_http.py`（409 的路由映射）。
+  丢弃 / 失败不半提交）、`test_compact_node_role.py`（节点是 user 消息 + 扁平 content、压缩后
+  请求首条对话消息是 user；块数组守卫与它在加载侧的后果在 `test_message_single_storage.py` /
+  `test_tracked_list.py`）、`test_gateway_http.py`（409 的路由映射）。
 - probe（整机红线，`libs/wing-probe/scenarios/`）：`test_auto_compact.py`（early → pending →
   apply、跨进程重启、口径不回落）、`test_compact.py`（手动压缩的链形状、指令渲染、失败零
   变更、**忙碌 409**、**手动丢弃 pending**、**压缩期间投递的消息排在压缩之后**、**interrupt
