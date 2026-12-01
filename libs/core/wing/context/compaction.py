@@ -1,7 +1,8 @@
 # wing/context/compaction.py
 """Compactor — 上下文压缩引擎。
 
-负责判断压缩阈值、计算切割点、执行 LLM 压缩调用。
+负责判断压缩阈值、计算切割点、执行 LLM 压缩调用，以及压缩节点的正文——由槽位模板
+渲染而来（摘要 / 最后一条用户原话 / 读过与改过的文件）。
 不管理消息链状态——那是 ContextManager 的职责。
 """
 
@@ -11,7 +12,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from wing.provider.base import ModelProvider
-from wing.schema import LLMResponse, LLMUsage, Message, Tool
+from wing.schema import LLMResponse, LLMUsage, Message, Tool, ToolCall
 
 if TYPE_CHECKING:
     from wing.provider.base import RequestOptions
@@ -85,6 +86,184 @@ def _for_summary(message: Message) -> Message:
         content=COMPACT_IMAGE_MARKER,
         tool_call_id=message.tool_call_id,
         origin_session_id=message.origin_session_id,
+    )
+
+
+COMPACT_PREFIX = "[Compact]"
+"""压缩节点正文的固定前缀——fork / rewind / 宿主前端与人工识别都依赖它。"""
+
+SYSTEM_REMINDER_PREFIX = "[System Reminder]"
+"""运行期注入的 user 消息前缀（工具热切换，见 `ContextManager.on_tools_changed`）。
+
+它 `role="user"` 地进链，但正文是工具 schema 一类的机器文本，不是用户原话。
+"""
+
+_COMPACT_SUMMARY_TAG = "summary"
+_COMPACT_LAST_USER_TAG = "last-user-message"
+_COMPACT_READ_FILES_TAG = "read-files"
+_COMPACT_MODIFIED_FILES_TAG = "modified-files"
+
+_COMPACT_TAGS = (
+    _COMPACT_SUMMARY_TAG,
+    _COMPACT_LAST_USER_TAG,
+    _COMPACT_READ_FILES_TAG,
+    _COMPACT_MODIFIED_FILES_TAG,
+)
+"""摘要嵌入前剥掉的标签：`<summary>`（输出契约）与本模板的三个块。"""
+
+_FILE_OP_TOOLS = frozenset({"Read", "Write", "Edit"})
+"""计入文件清单的工具。ReadImage / Glob / Grep / Bash 不算——它们不表示"动过这个文件"。"""
+
+_MODIFYING_TOOLS = frozenset({"Write", "Edit"})
+"""改动文件的工具（其余都是只读）——读改互斥里 modified 优先的依据。"""
+
+
+@dataclass(frozen=True)
+class FileOps:
+    """压缩区间内的文件事实（模板的两个文件槽位，按"最近触碰在前"排好）。"""
+
+    read: tuple[str, ...] = ()
+    modified: tuple[str, ...] = ()
+
+
+def is_compact_node(message: Message) -> bool:
+    """压缩节点的**内容**判据（全仓单点定义）：user + ``[Compact]`` 前缀 + 链根。
+
+    链拓扑上还有一套 ``unzip_last_uuid`` 编码（它同时编码被压缩区间的末端），服务的是
+    fork / rewind 候选，不是"这段正文是不是压缩节点"。
+
+    代价：会话**第一条** user 消息同样没有 parent——用户自己以 ``[Compact]`` 开头打字时
+    会被当成节点（不进 last-user 槽）。前缀是保留字，这个误判可以接受。
+    """
+    return (
+        message.role == "user"
+        and message.parent_uuid is None
+        and (message.content or "").startswith(COMPACT_PREFIX)
+    )
+
+
+def parse_last_user_slot(content: str) -> str | None:
+    """解析压缩节点正文的 ``<last-user-message>`` 块（继承的唯一来源）。
+
+    定界符包含模板自己补的那对换行（见 `_compact_block`），块内字节**原样**返回——首尾空白
+    与缩进都是原话的一部分，跨轮继承因此与首次写入逐字节一致。
+
+    其余块一律不解析：文件清单随本轮区间替换、不继承（见 docs/dev/compaction.md）。
+    块缺失 / 内容为空 → ``None``（老节点因此自然退化）。
+
+    止于**最后一个**闭合标签（贪婪）：原话里行首出现 ``</last-user-message>`` 时，
+    非贪婪首次匹配会在那里截断，而截断值会被后续每一轮继续继承（永久扩散）。
+    """
+    match = re.search(
+        rf"<{_COMPACT_LAST_USER_TAG}>\n(.*)\n</{_COMPACT_LAST_USER_TAG}>",
+        content,
+        re.DOTALL,
+    )
+    if match is None:
+        return None
+    return match.group(1) or None
+
+
+def strip_compact_tags(text: str) -> str:
+    """剥掉标签（摘要先过这里再嵌入：模型复述标签会污染下一轮的解析与前端渲染）。"""
+    for tag in _COMPACT_TAGS:
+        text = text.replace(f"<{tag}>", "").replace(f"</{tag}>", "")
+    return text
+
+
+def collect_file_ops(messages: list[Message]) -> FileOps:
+    """从压缩区间里抽"读过 / 改过哪些文件"。
+
+    来源只有 ``tool_success is True`` 的 tool 消息（失败与未执行的调用不算：它们没有
+    让那个文件发生任何事）；工具名与 ``path`` 按 ``tool_call_id`` 回查 assistant 的
+    ``tool_calls``。``path`` 原样保留（不绝对化、不归一）——它是模型写下的事实，
+    换 workspace 之后仍然可读。
+
+    读改互斥：同一路径被 ``Write`` / ``Edit`` 过就只进 modified（之后的 ``Read``
+    不降级）。两个列表各自去重，都按**最后一次触碰**倒序（最近在前）。
+    """
+    calls: dict[str, ToolCall] = {}
+    for message in messages:
+        if message.role == "assistant":
+            for call in message.tool_calls or ():
+                calls[call.id] = call
+
+    # path → "read" / "modified"，插入序即"最后触碰序"（重新触碰时先 pop 再插）。
+    kinds: dict[str, str] = {}
+    for message in messages:
+        if message.role != "tool" or message.tool_success is not True:
+            continue
+        call = calls.get(message.tool_call_id or "")
+        if call is None or call.name not in _FILE_OP_TOOLS:
+            continue
+        path = call.arguments.get("path")
+        if not isinstance(path, str) or not path.strip():
+            continue
+        previous = kinds.pop(path, "read")
+        kinds[path] = "modified" if call.name in _MODIFYING_TOOLS else previous
+
+    recent = tuple(reversed(kinds))
+    return FileOps(
+        read=tuple(path for path in recent if kinds[path] == "read"),
+        modified=tuple(path for path in recent if kinds[path] == "modified"),
+    )
+
+
+def render_compact_node(summary: str, last_user: str | None, files: FileOps) -> str:
+    """模板渲染：``[Compact]`` 摘要 + 三个可选块（**空槽整块省略**，不是空标签）。
+
+    块顺序固定：last-user → read-files → modified-files，块之间一个空行。
+    """
+    blocks = [f"{COMPACT_PREFIX} {summary}"]
+    if last_user:
+        blocks.append(_compact_block(_COMPACT_LAST_USER_TAG, last_user))
+    if files.read:
+        blocks.append(_compact_block(_COMPACT_READ_FILES_TAG, "\n".join(files.read)))
+    if files.modified:
+        blocks.append(
+            _compact_block(_COMPACT_MODIFIED_FILES_TAG, "\n".join(files.modified))
+        )
+    return "\n\n".join(blocks)
+
+
+def _compact_block(tag: str, body: str) -> str:
+    return f"<{tag}>\n{body}\n</{tag}>"
+
+
+def _last_user_text(interval: list[Message]) -> str | None:
+    """区间内最后一条**用户原话**（机器生成的 user 消息不算）。
+
+    两类 user 消息跳过：压缩节点（单轮长任务再压一次时区间首条就是上一轮节点，把它当
+    last-user 会把整份摘要抄进槽位、越压越长）与 System Reminder（工具热切换注入的
+    schema 清单）。判据按**正文前缀**：它不依赖链根位置，节点哪天不在链根也不会漏。
+    正文无文本（纯图 / 纯空白）的同样跳过——没有原话可留。
+    """
+    for message in reversed(interval):
+        if message.role != "user":
+            continue
+        content = message.content or ""
+        if content.startswith((COMPACT_PREFIX, SYSTEM_REMINDER_PREFIX)):
+            continue
+        if content.strip():
+            return content
+    return None
+
+
+def build_compact_node(interval: list[Message], summary: str) -> str:
+    """压缩节点的完整正文（压缩区间 + 本轮摘要）。
+
+    ``interval`` 是压缩区间**不含 system** 的消息序列（`do_compact` 负责过滤）：槽位只看
+    区间里发生过什么。last-user 槽的继承只可能来自区间**第一条**——压缩节点恒为链根，
+    换入 / 手动压缩 / fork / 冷加载都让它成为根。区间里有原话时替换、没有时沿用同名块。
+    """
+    previous = interval[0] if interval and is_compact_node(interval[0]) else None
+    inherited = (
+        parse_last_user_slot(previous.content or "") if previous is not None else None
+    )
+    return render_compact_node(
+        summary,
+        _last_user_text(interval) or inherited,
+        collect_file_ops(interval),
     )
 
 
@@ -195,15 +374,19 @@ class Compactor:
 
     Be concise but complete - err on the side of including information that would prevent duplicate work or repeated mistakes. Write in a way that enables immediate resumption of the task."""
 
-    # 侧重指令夹在主体与格式约束之间，工具禁令保持末位。
+    # 禁令在前，侧重指令居中，<summary> 格式约束保持末位——提取是硬契约，格式失守
+    # 即整次压缩报废。
+    _COMPACT_PROMPT_TOOL_BAN = """## CRITICAL: DO NOT call any tools or functions.
+    ## DO NOT execute any tool calls.
+    ## Any tool calls in your response will be SILENTLY IGNORED.
+
+    """
+
     _COMPACT_PROMPT_FORMAT = """
 
     Wrap your summary in <summary></summary> tags.
 
-    ## CRITICAL: DO NOT call any tools or functions.
-    ## DO NOT execute any tool calls.
-    ## Your entire response must be ONLY the summary wrapped in <summary> tags.
-    ## Any tool calls in your response will be SILENTLY IGNORED."""
+    ## Your entire response must be ONLY the summary wrapped in <summary> tags."""
 
     def __init__(
         self,
@@ -256,7 +439,8 @@ class Compactor:
     # ── 压缩执行 ────────────────────────────────
 
     def _extract_compact_result(self, text: str) -> str:
-        if match := re.search(r"<summary>(.*?)</summary>", text, re.DOTALL):
+        pattern = rf"<{_COMPACT_SUMMARY_TAG}>(.*?)</{_COMPACT_SUMMARY_TAG}>"
+        if match := re.search(pattern, text, re.DOTALL):
             return match.group(1).strip()
         raise RuntimeError("can't extract summary")
 
@@ -338,11 +522,16 @@ class Compactor:
     ) -> LLMResponse:
         """执行压缩。
 
-        full_messages 是完整上下文（system + head），
+        full_messages 是完整上下文（system + 压缩区间），
         与主 agent 调用 LLM 的前缀完全一致（含 tools），从而最大化缓存命中率。
 
-        prompt（BODY [+ 指令块] + FORMAT）被追加为最后一条 user message。
+        prompt（BAN + BODY [+ 指令块] + FORMAT）被追加为最后一条 user message。
         工具调用在响应中被静默忽略。
+
+        返回值的 content 是**完整的节点正文**（模板渲染，见 `build_compact_node`）：
+        自动压缩与手动压缩都用它，节点形状因此天然一致。槽位全部从 full_messages
+        现场推导——last-user 取区间内最后一条用户原话（跳过压缩节点与 System Reminder），
+        没有则沿用上一节点的同名块；文件清单只取本区间。
 
         options 是调用方注入的会话级参数（session id 保持与主调用同一
         prompt cache key；thinking / effort 开关与主调用同口径）——provider
@@ -352,7 +541,7 @@ class Compactor:
         instruction 是用户通过 /compact <侧重> 下发的压缩侧重指令
         （仅手动压缩传入；后台自动压缩不带）。条件渲染：存在则插入
         BODY 与 FORMAT 之间——指令只声明 summary content 范围内的
-        优先级，<summary> 标签 + CRITICAL 格式约束保持末位 recency
+        优先级，<summary> 标签与格式约束保持末位 recency
         （_extract_compact_result 强提取标签，格式失守即整次压缩报废）。
         缺省或纯空白指令省略整个侧重块。
         """
@@ -364,7 +553,10 @@ class Compactor:
                 f"{instruction.strip()}"
             )
         prompt = (
-            self._COMPACT_PROMPT_BODY + instruction_block + self._COMPACT_PROMPT_FORMAT
+            self._COMPACT_PROMPT_TOOL_BAN
+            + self._COMPACT_PROMPT_BODY
+            + instruction_block
+            + self._COMPACT_PROMPT_FORMAT
         )
         # 压缩请求纯文本：剥离消息里的媒体引用（浅拷贝，原链消息零改动——
         # model_copy 不写 uuid/parent_uuid，也不携带 media 字节）。摘要目标是
@@ -386,10 +578,13 @@ class Compactor:
         if response is None:
             response = LLMResponse(content="")
 
-        summary = self._extract_compact_result(response.content or "")
+        summary = strip_compact_tags(
+            self._extract_compact_result(response.content or "")
+        ).strip()
+        interval = [m for m in full_messages if m.role != "system"]
 
         return LLMResponse(
-            content=f"[Compact] {summary}",
+            content=build_compact_node(interval, summary),
             usage=response.usage,
             reasoning_content=response.reasoning_content,
         )

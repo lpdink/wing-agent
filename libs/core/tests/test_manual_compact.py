@@ -22,7 +22,10 @@ from wing.store.file import FileMessageLog
 
 pytestmark = pytest.mark.asyncio
 
-_SUMMARY = "[Compact] compressed"
+#: 压缩产出的节点正文（摘要 + 本轮的 last-user 槽：`_seed` 的那条用户原话）。
+_SUMMARY = (
+    "[Compact] compressed\n\n<last-user-message>\nfirst question\n</last-user-message>"
+)
 _DEFAULT_COMPACTOR = object()
 
 
@@ -198,7 +201,9 @@ class TestManualCompact:
             .splitlines()
             if line.strip()
         ]
-        summaries = [r for r in lines if _SUMMARY in str(r)]
+        summaries = [
+            r for r in lines if (r.get("content") or "").startswith("[Compact]")
+        ]
         assert len(summaries) == 1
         # 压缩节点是普通的 user 消息：扁平 content 是唯一存储
         assert summaries[0]["role"] == "user"

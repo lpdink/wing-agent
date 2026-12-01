@@ -37,8 +37,11 @@ COMPACT_WINDOW = CONTEXT_WINDOW - KEEP_RECENT
 #: 压缩前窗口的服务端口径（跨过两个阈值）。
 PRE_COMPACT_TOKENS = 1100
 
-#: 压缩产物（`do_compact` 产出的内容形状：`[Compact] <summary>`）。
+#: 压缩产物（`do_compact` 产出的内容形状：`[Compact] <summary>` + 槽位）。
 COMPACT_SUMMARY = "[Compact] head summary"
+
+#: 第一轮自动压缩换入后的节点正文（区间里唯一的 user 原话是 "alpha"）。
+APPLIED_NODE = f"{COMPACT_SUMMARY}\n\n<last-user-message>\nalpha\n</last-user-message>"
 
 SESSION_ID = "test-compact-tokens"
 
@@ -129,7 +132,7 @@ async def _drive_to_applied(cm: ContextManager) -> None:
 
     window = await _assemble(cm)  # 3 → 换入摘要
     contents = [m.content for m in window]
-    assert contents[1] == COMPACT_SUMMARY, contents
+    assert contents[1] == APPLIED_NODE, contents
     # 保留区 = 切点之后的尾部：第一次压缩的切点落在 "alpha" 之后（"reply one" 是
     # 窗口里唯一可锚的位置——把问题压进摘要、把答案留在链上）。
     assert contents[2:] == ["reply one", "beta", "beta reply"], contents
@@ -251,7 +254,7 @@ async def test_manual_compact_sets_its_own_boundary(tmp_dir):
     await cm.do_manual_compact("m", _provider(), current_tools=lambda: [])
 
     window = cm.get_context_window()
-    assert [m.content for m in window] == [COMPACT_SUMMARY]
+    assert [m.content for m in window] == [APPLIED_NODE]
     compact_node = window[0]
     assert compact_node.usage_boundary_uuid == compact_node.uuid
     assert cm._last_prompt_tokens() is None
@@ -279,8 +282,9 @@ async def test_second_compaction_rebases_boundary(tmp_dir):
     contents = [m.content for m in await _assemble(cm)]
     # 第二次的切点落在上次换入的边界处（信任起点）：上一次的摘要 + 保留区被重新
     # 摘要，边界之后新落的 turn 留在链上。
+    # 第二次的区间里仍有真实 user 原话（"beta" 在保留区之外）→ 槽位被替换。
     assert contents[1:] == [
-        COMPACT_SUMMARY,
+        f"{COMPACT_SUMMARY}\n\n<last-user-message>\nbeta\n</last-user-message>",
         "gamma",
         "gamma reply",
         "epsilon",

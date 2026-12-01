@@ -26,6 +26,11 @@ from wing.schema import LLMResponse, LLMUsage, Message, TextBlock
 
 SESSION_ID = "compact-node-role"
 
+#: 手动压缩产出的节点正文：摘要 + last-user 槽（窗口里唯一的 user 原话）。
+COMPACT_CONTENT = (
+    "[Compact] compressed\n\n<last-user-message>\nalpha\n</last-user-message>"
+)
+
 
 def _mock_provider(summary: str = "<summary>compressed</summary>"):
     async def _gen(
@@ -127,7 +132,7 @@ async def test_manual_compact_writes_a_user_node(tmp_dir):
     node = window[0]
     assert isinstance(node, Message)
     assert node.role == "user"
-    assert node.content == "[Compact] compressed"
+    assert node.content == COMPACT_CONTENT
     assert node.content_blocks is None
     assert node.parent_uuid is None
     assert node.unzip_last_uuid == before[-1].uuid
@@ -135,7 +140,7 @@ async def test_manual_compact_writes_a_user_node(tmp_dir):
 
     record = _record_of(_history_records(tmp_dir), node.uuid)
     assert record["role"] == "user"
-    assert record["content"] == "[Compact] compressed"
+    assert record["content"] == COMPACT_CONTENT
     assert "content_blocks" not in record
     assert record["unzip_last_uuid"] == before[-1].uuid
     assert record["usage_boundary_uuid"] == node.uuid
@@ -172,7 +177,7 @@ async def test_request_starts_with_the_compact_user_node_openai(
 
     assert body[0]["role"] == "system"
     assert body[1]["role"] == "user"
-    assert body[1]["content"] == "[Compact] compressed"
+    assert body[1]["content"] == COMPACT_CONTENT
     assert body[2]["role"] == "user"
     assert body[2]["content"] == "next question"
     # 链拓扑字段不上线（只落盘）
@@ -191,7 +196,7 @@ async def test_request_starts_with_the_compact_user_node_anthropic(
     assert body[0]["role"] == "user"
     # 压缩节点与下一条 user 消息合并成一条（协议要求 user/assistant 严格交替）
     assert body[0]["content"] == [
-        {"type": "text", "text": "[Compact] compressed"},
+        {"type": "text", "text": COMPACT_CONTENT},
         {"type": "text", "text": "next question"},
     ]
     assert [message["role"] for message in body] == ["user"]

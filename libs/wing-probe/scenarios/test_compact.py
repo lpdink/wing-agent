@@ -7,9 +7,9 @@
   允许其后跟 ``compact_done`` 事件、旧节点全在、链拓扑不变量通过；
 - ``test_request_after_compact``：压缩后下轮请求构成——``system + 摘要``（被压缩
   区间不出现）、KV cache 前缀语义（前缀 = system + 摘要）；
-- ``test_compact_instruction_rendering``：压缩指令条件渲染——带指令时指令文本位于
-  摘要主体之后、格式约束（CRITICAL 段）之前；不带指令时 prompt 与默认策略形态一致
-  （结构化对账，不逐字节复刻文案）；
+- ``test_compact_instruction_rendering``：压缩指令条件渲染——三段顺序固定为
+  no-tools 禁令 → 摘要主体 [+ 指令] → ``<summary>`` 格式约束；不带指令时 prompt 与
+  默认策略形态一致（结构化对账，不逐字节复刻文案）；
 - ``test_compact_failure_leaves_no_trace``：压缩失败不半提交（红线）——操作失败
   （错误可观测）且活跃链与记录集零变更。
 
@@ -42,13 +42,15 @@ from wing_probe import (
     Turn,
     Usage,
     assert_compact_transition,
+    compact_node_text,
     wait_pending,
 )
 from wing_probe.driver import DriverHttpError
 
 #: 摘要产物（假 Provider 的压缩调用返回带 ``<summary>`` 的文本）。
 SUMMARY_TEXT = "Task: answer the user. State: two turns done. Next: continue."
-COMPACT_CONTENT = f"[Compact] {SUMMARY_TEXT}"
+COMPACT_CONTENT = compact_node_text(SUMMARY_TEXT, last_user="beta")
+"""两轮对话（alpha / beta）后整窗压缩的节点正文：last-user 槽 = 最后一条原话。"""
 
 SHAPE_MODEL = "probe/compact-shape"
 REQUEST_MODEL = "probe/compact-request"
@@ -58,7 +60,7 @@ FAILURE_MODEL = "probe/compact-failure"
 
 #: 结构锚点：格式约束段的起点（``<summary>`` 标签契约，格式约束段也依赖它）。
 FORMAT_ANCHOR = "Wrap your summary in <summary></summary> tags."
-#: 结构锚点：格式约束的末位 recency 段。
+#: 结构锚点：no-tools 禁令段（prompt 的**第一**段）。
 CRITICAL_ANCHOR = "## CRITICAL"
 
 
@@ -199,10 +201,12 @@ async def test_request_after_compact(probe: Probe) -> None:
     assert context.role_sequence() == ["user", "user"], context.role_sequence()
     assert len(context.all_messages) == 3, context.describe()
 
-    # 被压缩区间（旧消息 + 旧回复）在其后的请求里彻底不出现。
+    # 被压缩区间的**消息**在其后的请求里彻底不出现；最后一条用户原话是唯一例外
+    # ——它以 last-user 槽的形式留在节点正文里（这正是模板要保住的事实）。
     body = json.dumps(context.body, ensure_ascii=False)
-    for compressed in ("alpha", "beta", "reply one", "reply two"):
+    for compressed in ("reply one", "reply two"):
         assert compressed not in body, (compressed, context.describe())
+    assert "alpha" not in body, context.describe()
 
 
 @pytest.mark.probe_env(models=[INSTRUCTION_MODEL, PLAIN_MODEL])
@@ -212,9 +216,9 @@ async def test_compact_instruction_rendering(probe: Probe) -> None:
     """压缩指令的条件渲染（spec: 压缩指令的条件渲染）。
 
     WHEN 分别以带 instruction 与不带 instruction 执行 compact
-    THEN 断言通过：带指令时压缩请求中出现指令文本且位于摘要主体之后、格式约束
-    （CRITICAL 段）之前；不带指令时压缩请求与默认策略形态一致（结构化断言，
-    不逐字节复刻文案）。
+    THEN 断言通过：两份 prompt 都以 no-tools 禁令开头、都以 ``<summary>`` 格式约束结尾，
+    且带指令时指令文本插在摘要主体与格式约束之间（禁令不重复出现）；不带指令时压缩请求
+    与默认策略形态一致（结构化断言，不逐字节复刻文案）。
     """
     instruction = "keep the architecture decisions and open questions"
     probe.register(
@@ -247,19 +251,23 @@ async def test_compact_instruction_rendering(probe: Probe) -> None:
     body_prefix = plain_prompt[: plain_prompt.index(FORMAT_ANCHOR)]
     format_suffix = plain_prompt[plain_prompt.index(FORMAT_ANCHOR) :]
     assert FORMAT_ANCHOR in plain_prompt and CRITICAL_ANCHOR in plain_prompt
+    # 三段顺序：禁令 → 摘要主体 [+ 指令] → <summary> 格式约束（末位 recency）。
+    assert plain_prompt.startswith(CRITICAL_ANCHOR), plain_prompt[:200]
+    assert instructed_prompt.startswith(CRITICAL_ANCHOR), instructed_prompt[:200]
 
     # 不带指令：与默认策略形态一致——没有指令块，格式约束段直接跟在主体之后。
     assert "Additional instruction" not in plain_prompt, plain_prompt
     assert instructed_prompt.startswith(body_prefix), instructed_prompt[:400]
     assert instructed_prompt.endswith(format_suffix), instructed_prompt[-400:]
 
-    # 带指令：指令块插在主体与格式约束之间（摘要主体之后、CRITICAL 段之前）。
+    # 带指令：指令块插在摘要主体与格式约束之间（禁令在它之前，不重复出现）。
     inserted = instructed_prompt[
         len(body_prefix) : len(instructed_prompt) - len(format_suffix)
     ]
     assert instruction in inserted, inserted
     assert "Additional instruction" in inserted, inserted
     assert CRITICAL_ANCHOR not in inserted, inserted
+    assert plain_prompt.count(CRITICAL_ANCHOR) == 1, plain_prompt
     assert plain_prompt != instructed_prompt, "指令必须真的改变 prompt"
 
 
@@ -339,6 +347,9 @@ CANCELLED_MODEL = "probe/compact-cancelled"
 AUTO_SUMMARY = "Task: answer the user. State: two turns done. Next: continue."
 AUTO_SUMMARY_LOOKING = f"<summary>{AUTO_SUMMARY}</summary>"
 MANUAL_SUMMARY = "manual summary body"
+#: 整窗手动压缩后的节点正文（last-user 槽 = 该会话最后一条用户原话）。
+NODE_AFTER_ALPHA = compact_node_text(MANUAL_SUMMARY, last_user="alpha")
+NODE_AFTER_GAMMA = compact_node_text(MANUAL_SUMMARY, last_user="gamma")
 
 
 async def _poll(condition: Callable[[], bool], *, within: float = 10.0) -> None:
@@ -396,9 +407,7 @@ async def test_manual_compact_refused_while_working(probe: Probe) -> None:
     # 空闲之后同一个会话照常可以手动压缩。
     await session.compact()
     await session.watch.expect("compact_done", within=15)
-    assert probe.history(session).messages()[0]["content"] == (
-        f"[Compact] {MANUAL_SUMMARY}"
-    )
+    assert probe.history(session).messages()[0]["content"] == NODE_AFTER_ALPHA
 
 
 @pytest.mark.probe_env(
@@ -438,9 +447,9 @@ async def test_manual_compact_discards_pending_auto_compact(probe: Probe) -> Non
 
     after = probe.history(session)
     assert after.aux(PENDING_KEY) is None, after.describe()
-    assert [message["content"] for message in after.messages()] == [
-        f"[Compact] {MANUAL_SUMMARY}"
-    ], after.describe()
+    assert [message["content"] for message in after.messages()] == [NODE_AFTER_GAMMA], (
+        after.describe()
+    )
 
     # 下一轮：请求前缀 = system + 手动摘要；自动压缩的摘要文本一处都看不到。
     result = await session.chat("delta")
@@ -482,9 +491,7 @@ async def test_message_during_manual_compact_waits(probe: Probe) -> None:
     session.watch.assert_ordered(["compact_done", "turn_started"], since=cursor)
 
     context = probe.context(QUEUES_INPUT_MODEL, 2)
-    assert context.messages[0].content == f"[Compact] {MANUAL_SUMMARY}", (
-        context.describe()
-    )
+    assert context.messages[0].content == NODE_AFTER_ALPHA, context.describe()
     assert context.messages[-1].content == "queued during compaction", (
         context.describe()
     )
@@ -520,14 +527,14 @@ async def test_rewind_refused_during_manual_compact(probe: Probe) -> None:
     await compacting
     await session.watch.expect("compact_done", within=15)
     after = probe.history(session)
-    assert [message["content"] for message in after.messages()] == [
-        f"[Compact] {MANUAL_SUMMARY}"
-    ], after.describe()
+    assert [message["content"] for message in after.messages()] == [NODE_AFTER_ALPHA], (
+        after.describe()
+    )
 
     # 压缩收口之后 rewind 照常可用（闸门只覆盖它真正在飞的那段时间）。
     compact_node_uuid = after.messages()[0]["uuid"]
     draft = await session.rewind(compact_node_uuid)
-    assert draft == {"ok": True, "draft": f"[Compact] {MANUAL_SUMMARY}"}, draft
+    assert draft == {"ok": True, "draft": NODE_AFTER_ALPHA}, draft
 
 
 @pytest.mark.probe_env(models=[CANCELLED_MODEL])

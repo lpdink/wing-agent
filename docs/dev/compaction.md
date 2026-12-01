@@ -8,7 +8,7 @@
   ——把操作前的整个上下文窗口换成一条摘要，可带一段"保留什么"的侧重指令。
   它是**会话级独占操作**：与 turn 互斥、期间不处理任何输入、可被 interrupt 取消。
 
-代码：`libs/core/wing/context/compaction.py`（阈值 / 切点 / 摘要 prompt）·
+代码：`libs/core/wing/context/compaction.py`（阈值 / 切点 / 摘要 prompt / 节点正文的槽位模板）·
 `context/manager.py`（pending 状态机 / 换入 / 链改写）· `agent/core.py`（手动路径的准入与
 互斥）· `agent/inbox.py`（取出口闸门）。
 
@@ -68,11 +68,63 @@
 的违约形状。链拓扑编码不变：根节点 `parent_uuid=None`、区间末消息记在 `unzip_last_uuid`、
 窗口边界记在 `usage_boundary_uuid`。
 
+**正文是模板**（`render_compact_node`，自动与手动共用 `Compactor.do_compact` 这一条实现）：
+
+```
+[Compact] {summary}
+
+<last-user-message>
+{最后一条用户原话，逐字}
+</last-user-message>
+
+<read-files>
+{path}
+</read-files>
+
+<modified-files>
+{path}
+</modified-files>
+```
+
+四个槽位：`summary`（本轮 LLM 输出）· `last-user-message` · `read-files` · `modified-files`。
+规则是**有则替换、无则继承（仅 last-user）、空则整块省略**——不是渲染成空标签，而是标签连
+内容一起消失；块顺序固定、块间一个空行。`[Compact]` 前缀保留（fork / rewind / `wing tail`
+/ 人工识别都依赖它）。因为槽位只替换不累积，节点大小不随压缩次数增长。
+
+- **last-user**：压缩区间里**最后一条用户原话**的原文（`_last_user_text` 倒序扫描）。机器
+  生成的 user 消息跳过：压缩节点（否则单轮长任务会把上一轮的整份摘要抄进这个槽）与
+  `[System Reminder]`（工具热切换注入的工具 schema）。正文无文本（纯图 / 纯空白）的也跳过。
+  区间里没有原话（典型的单轮长任务第二次压缩）→ 沿用上一节点解析出来的同名块
+  （`parse_last_user_slot` 只解析这一个块：文件清单不继承）；上一节点也没有 → 整块消失。
+  继承与原样写入**逐字节一致**：定界符包含模板自己补的那对换行，块内内容一个字都不动
+  （缩进、首尾空白都保留），所以第二轮起节点不会"重新排版"原话。
+- **文件清单**：只认区间内 `role="tool"` 且 `tool_success is True` 的消息，按 `tool_call_id`
+  回查 assistant 的 `tool_calls` 取工具名与 `arguments["path"]`。只收 `Read` / `Write` /
+  `Edit`（`ReadImage` / `Glob` / `Grep` / `Bash` 不算——它们不表示"动过这个文件"）。
+  这三个是 LLM 可见的工具名（同 Rust 侧 `shared/constants.rs`），改名会让清单静默变空
+  （单测与 probe 兜底）。
+  `Write` / `Edit` → modified；`Read` 且不在 modified → read（读改互斥，改过的不降级）。
+  两个列表各自去重，都按**最后一次触碰**倒序（最近在前）。`path` **原样**（不绝对化、不
+  归一、不 resolve）——它是模型写下的事实，换 workspace 后仍可读。`tool_success is None`
+  （旧记录 / 未执行）不纳入。
+- **摘要**：嵌入前过 `strip_compact_tags`，剥掉 `<summary>`（输出契约）与本模板三个块的标签
+  ——模型复述标签会污染下一轮的解析与前端渲染。
+- **节点判据** `is_compact_node`（`role="user"` + `[Compact]` 前缀 + `parent_uuid is None`）
+  是**内容**判据的全仓单点定义（链拓扑上另有一套 `unzip_last_uuid` 编码，服务 fork / rewind
+  候选，不是同一件事）；只解析 `<last-user-message>`，解析失败 / 不存在即视为空（旧节点自然
+  退化，不做兼容分支）。正文的唯一组装点是 `build_compact_node`（区间 + 摘要进，节点正文出；
+  区间不含 system）。
+- **两个保留字**：正文以 `[Compact]` / `[System Reminder]` 开头的 user 消息不会进 last-user 槽；
+  用户原话里**行首**出现 `</last-user-message>` 时，下一轮的继承在那一处截断——原话逐字嵌入、
+  不转义，定界符因此要求闭合标签前有一个换行。行内出现的同名标签不触发；槽位正文**第一行**
+  开头的也不触发（它前面那个换行属于定界符）。
+
 这个形状有三处**按 role 挑选文本**的消费面跟着变（它们目前都没有"跳过压缩节点"的判据；
 前端渲染另说——TUI / ACP 的历史回放会把它画成 user 气泡）：
 
 - `wing tail` / `wing head` 的 `--filter` / `-t` 元素按 role 选行：压缩节点算一条
-  **user 文本**（`-t user` 会输出整段摘要；`-t assistant` 不再包含它）；
+  **user 文本**（`-t user` 会输出整段节点正文——含 last-user 与文件块；`-t assistant`
+  不再包含它）；
 - `wing wait` 的 `last_text` 取最后一条**非空 assistant 正文**：压缩节点不再命中（摘要不再
   冒充助手回复；自动压缩把保留区整条复制进新链，所以那里的 assistant 正文照旧算数——只有
   链上一条 assistant 正文都没有时才为空）；
@@ -85,9 +137,29 @@
 分支），但**没有单独的展示分支**：`get_branch_targets` 只列 user 消息，这类节点因此不再
 出现在 /branches 候选里；下一次压缩产出新形态。
 
+**已知边界**（都不改行为，但排错时要能对上号）：
+
+- **带媒体的区间不满足缓存前缀红线**：压缩请求为摘要而生，`_for_summary` 会剥掉媒体引用、
+  把纯图消息换成 `[image message]` 短标记（空 content 会被部分兼容网关直接 400）。因此
+  **只要压缩区间里有一条带媒体的消息**，压缩请求的消息序列就不再逐字节等于
+  `[system] + msgs[:cut]`：从第一条带媒体消息起与主请求不同，带图会话的压缩请求可能整条不
+  命中缓存（纯文本区间满足红线）。这是与模板无关的既有行为——图片字节对摘要无用、不剥只会
+  让请求体更大——保留现状，由 `test_compact_node_template.py` 的媒体用例钉住。
+- **文件清单同样无长度上界**：`path` 原样嵌入，含换行会把一行拆成两行（模型写下的路径
+  通常不含换行，这里只登记边界、不做转义）。
+- **`last-user` 没有长度上界**：原话逐字保留，所以节点正文**至少**有那么大。极端情况下最后一条
+  原话本身 ≥ `context_window_tokens − keep_recent_tokens` 时，节点自己就跨过 early 阈值——之后
+  能不能释放空间全看**切点落在哪**：切点靠后、区间里带上了**更新的原话**（正常的多轮对话就是这样
+  ——usage 随轮次涨，最早那些候选的 `p(c)` 装不下保留区）→ 槽位被替换、节点随之缩小；切点贴着
+  节点、区间里没有更新的原话 → 压掉的是节点自己，新节点继承同一份原话、大小不变，压缩反复触发
+  也释放不出空间（单轮长任务继续时就停在这个形态）；窗口里只剩节点时 `pick_cut` 直接返回 0
+  （`select_cut` 不把下标 0 当候选，估算兜底还会剔掉末尾那条未答复的 user 消息），连压缩都不
+  发生。这是"不限制槽位长度"的代价（`test_huge_last_user_is_inherited_without_bound` 钉住后两种
+  切点形态），不是崩溃；真遇到时只能手工 `rewind` / 开新会话。
+
 **换入**（`_apply_pending_compact`）：摘要节点取代 `msgs[:end_idx+1]`，`unzip_last_uuid`
 编码被压缩区间；保留区（tail）**整条复制**、只换链坐标（`uuid` / `parent_uuid`）——上下文
-事实与 provider 审计字段（`usage` / `stop_reason`）、媒体引用都随行。摘要和保留区由
+事实与审计字段（provider 的 `usage` / `stop_reason`、工具执行的 `tool_success`）、媒体引用都随行。摘要和保留区由
 `extend_detached` 批量追加，成功后 `set_tip` 指向批末。文件后端遇到写入错误时尝试回截，
 回截失败时当前 store 的读端只暴露已确认前缀，续写前重试回截。上界只保留在进程内，
 崩溃重启后的文件可能含完整的批次前缀或截断行。
@@ -96,9 +168,11 @@
 
 预期行为：**全量**。取操作前的整个窗口（`get_context_window()`）走一次 LLM 摘要，结果成为
 新链的根（`unzip_last_uuid` = 操作前链末消息，`usage_boundary_uuid` = 自己），保留区为空
-——节点形状与自动压缩换入的同一条（user 消息 + 扁平 `content`）。侧重指令走
-`do_compact(instruction=…)`：条件渲染在摘要主体与格式约束（`<summary>` 标签 + CRITICAL
-"禁调工具"）之间；没有指令时 prompt 与默认策略逐字节一致。
+——节点形状与自动压缩换入的同一条（user 消息 + 扁平 `content` + 同一份模板渲染）。侧重指令走
+`do_compact(instruction=…)`：条件渲染在摘要主体与 `<summary>` 格式约束之间；没有指令时 prompt
+与默认策略逐字节一致。prompt 的三段顺序是 **no-tools 禁令（`## CRITICAL`）→ 摘要主体
+[+ 侧重指令] → `<summary>` 格式约束**：禁令在前，格式约束保持末位 recency
+（`_extract_compact_result` 强提取标签，格式失守即整次压缩报废）。tools 声明与模型一律不动。
 
 ### 准入（`WingAgent.compact`）
 
@@ -182,11 +256,18 @@
   `test_compact_token_baseline.py`（口径边界）、`test_manual_compact.py`（链形状 / pending
   丢弃 / 失败不半提交）、`test_compact_node_role.py`（节点是 user 消息 + 扁平 content、压缩后
   请求首条对话消息是 user；块数组守卫与它在加载侧的后果在 `test_message_single_storage.py` /
-  `test_tracked_list.py`）、`test_gateway_http.py`（409 的路由映射）。
+  `test_tracked_list.py`）、
+  `test_compact_node_template.py`（模板 / 槽位：渲染与解析、节点判据、文件清单口径、
+  `last-user` 三态与继承（含首尾空白跨轮逐字节）、变长摘要下节点只按摘要增量增长、摘要标签
+  剥离、手动与自动换入同形状、压缩请求仍是 `[system] + 区间` + prompt（同一批对象）与带媒体
+  区间的既有例外、超大原话下的切点形态（`pick_cut` 为 0 / 1））、`test_gateway_http.py`
+  （409 的路由映射）。
 - probe（整机红线，`libs/wing-probe/scenarios/`）：`test_auto_compact.py`（early → pending →
   apply、跨进程重启、口径不回落）、`test_compact.py`（手动压缩的链形状、指令渲染、失败零
   变更、**忙碌 409**、**手动丢弃 pending**、**压缩期间投递的消息排在压缩之后**、**interrupt
-  取消压缩**、**压缩期间 rewind 被拒**）、`test_fork.py` / `test_rewind.py`（在保留区 /
-  回退点上的口径）。
+  取消压缩**、**压缩期间 rewind 被拒**）、`test_compact_node_template.py`（空槽不渲染标签、
+  `last-user` 替换 / 继承 / 消失、连续三次压缩节点逐字节不增长、单轮长任务不得把摘要当
+  原话、文件清单口径、压缩请求与主调用请求的消息序列逐条同形）、`test_fork.py` /
+  `test_rewind.py`（在保留区 / 回退点上的口径）。
 - TUI：`crates/wing/src/app/tests/commands.rs`（忙碌拒绝 / 重复压缩拒绝 / 压缩中发送回填 /
   回执解除拦截 / 切换前会话的回执照样解除）与 `runner.rs` 的 `compact_failure_message`（409 → 人话）。

@@ -19,8 +19,13 @@ import time
 
 import pytest
 
-from wing_probe import Probe, Turn, Usage, assert_compact_transition
-from wing_probe.history.view import COMPACT_PREFIX
+from wing_probe import (
+    Probe,
+    Turn,
+    Usage,
+    assert_compact_transition,
+    compact_node_text,
+)
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 SMALL_ID = "probe/window-small"
@@ -53,7 +58,8 @@ LARGE_SPEC = {
 SERVER_TOKENS = 1100
 
 SUMMARY_TEXT = "window switch summary"
-COMPACT_CONTENT = f"{COMPACT_PREFIX} {SUMMARY_TEXT}"
+#: 换入后的节点正文（区间 = 首轮问答 → last-user 槽是那条用户原话）。
+COMPACT_CONTENT = compact_node_text(SUMMARY_TEXT, last_user="alpha")
 SUMMARY_LOOKING_TEXT = f"<summary>{SUMMARY_TEXT}</summary>"
 
 PENDING_KEY = "pending_compact"
