@@ -152,13 +152,15 @@ def diff(
     for path in sorted(set(base_files) | set(head_files)):
         b_exec, b_miss = _sets(base_files.get(path))
         h_exec, h_miss = _sets(head_files.get(path))
-        if path not in base_files:
-            buckets["added_files"].append({"path": path})
         if path not in head_files:
             buckets["removed_files"].append({"path": path})
-        if path not in base_files or path not in head_files:
             continue
-        if not comparable(path):
+        added = path not in base_files
+        if added:
+            buckets["added_files"].append({"path": path})
+        # 新增文件没有"跨版本对齐"问题（base 侧为空，全部语句都算新增）；只有
+        # 两侧都存在的文件才需要源码判等。
+        if not added and not comparable(path):
             before = _counts(base_files[path])
             after = _counts(head_files[path])
             if before != after:
