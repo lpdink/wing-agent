@@ -114,7 +114,7 @@ class TestSlowConsumerRecycle:
         _register(server, ws, "slow-client")
         event_bus.route_attach("slow-client", SESSION)
 
-        await server._send_text(ws, "{}")
+        await server._send_text(ws, "{}", size=2)
 
         assert "slow-client" not in server.clients
         assert ws not in server.ws_to_clients
@@ -129,7 +129,7 @@ class TestSlowConsumerRecycle:
         _register(server, ws, "dead-client")
         event_bus.route_attach("dead-client", SESSION)
 
-        await server._send_text(ws, "{}")
+        await server._send_text(ws, "{}", size=2)
 
         assert "dead-client" not in server.clients
         assert ws not in server.ws_to_clients
@@ -182,7 +182,7 @@ class TestSlowConsumerRecycle:
         ws = _as_ws(_StubbornWs())
         _register(server, ws, "stubborn")
         with patch.object(server_module, "CLOSE_TIMEOUT_SECONDS", 0.05):
-            await server._send_text(ws, "{}")
+            await server._send_text(ws, "{}", size=2)
 
         assert "stubborn" not in server.clients
 
@@ -204,7 +204,7 @@ class TestSlowConsumerRecycle:
             await asyncio.sleep(0)
         assert spy.await_count == 1, "回收前的对照必须真的投递"
 
-        await server._send_text(ws, "{}")  # 触发回收
+        await server._send_text(ws, "{}", size=2)  # 触发回收
 
         with patch.object(server, "_send_text", new_callable=AsyncMock) as spy:
             server._on_event(event)
@@ -226,7 +226,7 @@ class TestSlowConsumerRecycle:
         server = _make_server()
         ws = _as_ws(_RecordingWs())
         _register(server, ws, "ok-client")
-        await server._send_text(ws, '{"a":1}')
+        await server._send_text(ws, '{"a":1}', size=7)
         assert sent == ['{"a":1}']
 
     def test_write_timeout_is_a_constant(self):

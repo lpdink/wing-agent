@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from wing.common.logger import log
 from wing.provider.base import ModelProvider
 from wing.schema import LLMResponse, LLMUsage, Message, Tool, ToolCall
 
@@ -483,7 +484,10 @@ class Compactor:
         if response is None:
             response = LLMResponse(content="")
         elif on_usage is not None:
-            on_usage(response.usage)
+            try:
+                on_usage(response.usage)
+            except Exception:
+                log.exception("Compaction usage callback failed")
 
         summary = strip_compact_tags(
             self._extract_compact_result(response.content or "")

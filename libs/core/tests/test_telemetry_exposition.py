@@ -1,8 +1,5 @@
 from collections.abc import Iterator
 from math import inf, nan
-from typing import cast
-
-import pytest
 
 from wing.telemetry import Registry, render
 from wing.telemetry.registry import Collect
@@ -81,14 +78,17 @@ def test_failure_during_callback_or_iteration_preserves_other_samples():
 
     def partly_broken() -> Iterator[tuple[tuple[str, ...], float]]:
         yield ("good",), 1
-        yield ("good",), 2
-        yield ("bad", "extra"), 3
-        yield ("later",), 4
         raise RuntimeError("iteration failed")
 
     reg.gauge("read_failed", "Read failed", read=broken)
     reg.gauge("collect_failed", "Collect failed", ("key",), collect=broken)
     reg.gauge("partial", "Partial collector", ("key",), collect=partly_broken)
+    reg.gauge(
+        "wrong_arity",
+        "Incorrect label count",
+        ("key",),
+        collect=lambda: [(("good",), 1), (("bad", "extra"), 2)],
+    )
     reg.gauge("other", "Other", read=lambda: 2)
 
     text = reg.render()
@@ -96,10 +96,10 @@ def test_failure_during_callback_or_iteration_preserves_other_samples():
     assert "\ncollect_failed{" not in text
     assert 'wing_metrics_collector_errors_total{collector="read_failed"} 1\n' in text
     assert 'wing_metrics_collector_errors_total{collector="collect_failed"} 1\n' in text
-    assert 'wing_metrics_collector_errors_total{collector="partial"} 3\n' in text
-    assert text.count("\npartial{") == 2
-    assert 'partial{key="good"} 1\n' in text
-    assert 'partial{key="later"} 4\n' in text
+    assert 'wing_metrics_collector_errors_total{collector="partial"} 1\n' in text
+    assert "\npartial{" not in text
+    assert 'wing_metrics_collector_errors_total{collector="wrong_arity"} 1\n' in text
+    assert "\nwrong_arity{" not in text
     assert "\nother 2\n" in text
 
 
@@ -132,29 +132,6 @@ def test_special_values_use_prometheus_spelling():
     )
 
 
-@pytest.mark.parametrize("exponent", [309, 4300])
-def test_unrepresentable_collector_numbers_are_isolated(exponent):
-    oversized = 10**exponent
-    reg = Registry()
-    reg.gauge("bad_read", "Bad read", read=lambda: oversized)
-    reg.gauge(
-        "rows",
-        "Rows",
-        ("key",),
-        collect=lambda: [(("first",), 1), (("oversized",), oversized), (("last",), 3)],
-    )
-    reg.gauge("healthy", "Healthy", read=lambda: 2)
-
-    text = reg.render()
-    assert "\nbad_read " not in text
-    assert 'rows{key="first"} 1\n' in text
-    assert 'rows{key="oversized"}' not in text
-    assert 'rows{key="last"} 3\n' in text
-    assert "\nhealthy 2\n" in text
-    assert 'wing_metrics_collector_errors_total{collector="bad_read"} 1\n' in text
-    assert 'wing_metrics_collector_errors_total{collector="rows"} 1\n' in text
-
-
 def test_configured_and_collected_labels_cannot_break_response_encoding():
     from starlette.responses import Response
     from yaml import safe_load
@@ -175,7 +152,7 @@ def test_configured_and_collected_labels_cannot_break_response_encoding():
     histogram = reg.histogram("duration_seconds", "Duration", ("model",))
     histogram.observe(1, model=config.models[0].name)
     reg.gauge(
-        "rows", "Rows", ("key",), collect=lambda: [(("bad\ud800",), 1), (("good",), 2)]
+        "rows", "Rows", ("key",), collect=lambda: [(("good",), 2), (("bad\ud800",), 1)]
     )
 
     response = Response(reg.render(), media_type="text/plain; version=0.0.4")
@@ -183,71 +160,8 @@ def test_configured_and_collected_labels_cannot_break_response_encoding():
     assert 'requests_total{model="健康"} 1\n' in text
     assert "configured" not in text
     assert "\nduration_seconds_bucket{" not in text
-    assert 'rows{key="good"} 2\n' in text
+    assert "\nrows{" not in text
     assert 'wing_metrics_collector_errors_total{collector="rows"} 1\n' in text
-
-
-class _TextWithOverrides(str):
-    def replace(self, old, new, count=-1):
-        return "\ud800"
-
-    def __str__(self):
-        return "\ud800"
-
-    def __hash__(self):
-        raise RuntimeError("text not normalized before hashing")
-
-
-def test_text_subclasses_are_normalized_before_storage_and_rendering():
-    reg = Registry()
-    name = _TextWithOverrides("requests_total")
-    doc = _TextWithOverrides("Requests")
-    key = _TextWithOverrides("key")
-    label = _TextWithOverrides("健康")
-    counter = reg.counter(name, doc, (key,))
-    counter.inc(key="健康")
-    counter.inc(key=label)
-    reg.gauge("rows", doc, (key,), collect=lambda: [((label,), 3)])
-
-    text = reg.render().encode("utf-8").decode("utf-8")
-    assert "# HELP requests_total Requests\n" in text
-    assert 'requests_total{key="健康"} 2\n' in text
-    assert 'rows{key="健康"} 3\n' in text
-    assert "\nwing_metrics_collector_errors_total{" not in text
-
-
-def test_collector_row_protocol_failures_leave_following_rows_intact():
-    class WrongArity(tuple):
-        def __iter__(self):
-            return iter(("unexpected", "extra"))
-
-    class BadNumber(float):
-        def __float__(self):
-            raise RuntimeError("cannot convert")
-
-    class BadRow:
-        def __iter__(self):
-            raise RuntimeError("cannot unpack")
-
-    rows = [
-        (("first",), 1),
-        (WrongArity(("bad",)), 2),
-        (("bad_number",), BadNumber(3)),
-        BadRow(),
-        (("last",), 4),
-    ]
-    reg = Registry()
-    reg.gauge(
-        "rows",
-        "Rows",
-        ("key",),
-        collect=lambda: cast(list[tuple[tuple[str, ...], float]], rows),
-    )
-    text = reg.render()
-    assert text.count("\nrows{") == 2
-    assert 'rows{key="first"} 1\n' in text
-    assert 'rows{key="last"} 4\n' in text
-    assert 'wing_metrics_collector_errors_total{collector="rows"} 3\n' in text
 
 
 def test_counter_read_rejects_negative_and_nan_values():

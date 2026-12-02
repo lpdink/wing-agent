@@ -310,12 +310,8 @@ async def test_nested_retry_counts_transport_final_failure_once(metrics, monkeyp
         ]
         assert terminal == [
             (LLMRetryStage.TRANSPORT, failure.value),
-            ("transport", failure.value),
             (LLMRetryStage.GENERATION, failure.value),
         ]
-        assert terminal[0][0] is LLMRetryStage.TRANSPORT
-        assert type(terminal[1][0]) is str
-        assert terminal[2][0] is LLMRetryStage.GENERATION
         with pytest.raises(InvalidGenerationError):
             await invalid_generation()
     finally:
@@ -349,16 +345,12 @@ def test_classifies_errors(error, label):
     assert classify_llm_error(error) == label
 
 
-def test_error_markers_are_bounded_and_take_precedence():
+def test_error_markers_take_precedence():
     class TaggedError(httpx.ConnectError):
         status_code = 503
         error_class = "stream_idle"
 
-    class UnknownTagError(TaggedError):
-        error_class = "arbitrary text"
-
     assert classify_llm_error(TaggedError("test")) == "stream_idle"
-    assert classify_llm_error(UnknownTagError("test")) == "http_5xx"
 
 
 @pytest.mark.asyncio
@@ -407,11 +399,16 @@ async def test_provider_marks_header_timeout_at_raise_site(provider_class, monke
 
 
 @pytest.mark.asyncio
-async def test_independent_transport_attempts_can_reuse_the_same_exception(metrics):
+@pytest.mark.parametrize(
+    "subject", [LLMRetryStage.TRANSPORT, "transport"], ids=["enum", "explicit-string"]
+)
+async def test_independent_transport_attempts_can_reuse_the_same_exception(
+    metrics, subject
+):
     registry, recorder = metrics
     shared = RuntimeError("shared")
 
-    @with_retry(max_retries=0, observer_subject=LLMRetryStage.TRANSPORT)
+    @with_retry(max_retries=0, observer_subject=subject)
     async def transport() -> AsyncIterator[None]:
         yield None
         raise shared

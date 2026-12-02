@@ -13,6 +13,7 @@ from typing import ClassVar
 
 Reader = Callable[[], float | int | None]
 _ScalarSample = tuple[tuple[str, ...], float]
+# Collector rows use unique tuples of label values in declaration order.
 _CollectedRows = Iterable[_ScalarSample]
 Collect = Callable[[], _CollectedRows]
 # A runtime collector may also report that its data source is absent.
@@ -39,12 +40,6 @@ _METRIC_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 _LABEL_NAME = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 
 
-def _plain_text(value: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError("Metric text must be a string")
-    return str.__str__(value)
-
-
 class _Family[T]:
     _kind: ClassVar[str]
 
@@ -55,9 +50,6 @@ class _Family[T]:
         labels: tuple[str, ...],
         reserved_labels: tuple[str, ...],
     ) -> None:
-        name = _plain_text(name)
-        doc = _plain_text(doc)
-        labels = tuple(_plain_text(label) for label in labels)
         if not _METRIC_NAME.fullmatch(name):
             raise ValueError(f"Invalid metric name: {name!r}")
         if len(set(labels)) != len(labels) or any(
@@ -67,7 +59,6 @@ class _Family[T]:
             for label in labels
         ):
             raise ValueError(f"Invalid label names for {name}: {labels!r}")
-        doc.encode("utf-8")
         self._name = name
         self._doc = doc
         self._labels = labels
@@ -98,9 +89,8 @@ class _Family[T]:
         if len(labels) == len(names):
             try:
                 if len(names) == 1:
-                    value = labels[names[0]]
-                    return (value if type(value) is str else _plain_text(value),)
-                return tuple(_plain_text(labels[name]) for name in names)
+                    return (labels[names[0]],)
+                return tuple(labels[name] for name in names)
             except KeyError:
                 pass
         raise ValueError(f"{self.name} expects labels {names!r}")
@@ -192,7 +182,7 @@ class _Scalar(_Family[float]):
             try:
                 value = self._read()
                 if value is not None:
-                    value = _collector_number(value)
+                    value = float(value)
                     if self._kind == "counter" and not value >= 0:
                         raise ValueError("Counter readings must be nonnegative")
                     return (((), value),)
@@ -204,40 +194,25 @@ class _Scalar(_Family[float]):
 
     def _collect_snapshot(self, collector_errors: Counter) -> Iterable[_ScalarSample]:
         assert self._collect is not None
-        seen: set[tuple[str, ...]] = set()
+        samples: list[_ScalarSample] = []
         try:
             rows = self._collect()
             if rows is None:
-                return
-            for row in rows:
-                try:
-                    raw_key, value = row
-                    if not isinstance(raw_key, tuple):
-                        raise ValueError("Collector labels must be a tuple")
-                    key = tuple(_plain_text(label) for label in raw_key)
-                    if len(key) != len(self._labels) or not self._label_values_are_utf8(
-                        key
-                    ):
-                        raise ValueError("Collector labels must match the declaration")
-                    if key in seen:
-                        raise ValueError("Collector labels must be unique")
-                    value = _collector_number(value)
-                except Exception:
-                    collector_errors.inc(collector=self.name)
-                    continue
-                if len(seen) >= MAX_SERIES_PER_FAMILY:
+                return ()
+            for key, value in rows:
+                if len(key) != len(self._labels) or not self._label_values_are_utf8(
+                    key
+                ):
+                    raise ValueError("Collector labels must match the declaration")
+                value = float(value)
+                if len(samples) >= MAX_SERIES_PER_FAMILY:
                     self._report_dropped()
                     continue
-                seen.add(key)
-                yield key, value
+                samples.append((key, value))
         except Exception:
             collector_errors.inc(collector=self.name)
-
-
-def _collector_number(value: float) -> float:
-    if not isinstance(value, (int, float)):
-        raise ValueError("Collector value must be numeric")
-    return float(value)
+            return ()
+        return samples
 
 
 class Counter(_Scalar):
@@ -251,7 +226,7 @@ class Counter(_Scalar):
         *,
         read: Reader | None = None,
     ) -> None:
-        if not str.endswith(name, "_total"):
+        if not name.endswith("_total"):
             raise ValueError(f"Counter name must end with _total: {name!r}")
         super().__init__(name, doc, labels, ("self", "amount"), read)
 
@@ -298,10 +273,7 @@ class Histogram(_Family[_HistogramSeries]):
         buckets: tuple[float, ...] = DEFAULT_BUCKETS,
     ) -> None:
         super().__init__(name, doc, labels, ("self", "value", "le"))
-        try:
-            bounds = tuple(float(bound) for bound in buckets)
-        except OverflowError as exc:
-            raise ValueError("Histogram buckets must fit in a float") from exc
+        bounds = tuple(float(bound) for bound in buckets)
         if (
             not bounds
             or not all(isfinite(bound) for bound in bounds)
