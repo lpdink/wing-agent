@@ -164,7 +164,10 @@ class LLMCallMetricsEvent(WingEvent):
 
 
 class LLMCallFinishedEvent(WingEvent):
-    """The authoritative stop reason after the model stream has ended."""
+    """Stop reason from a completed attempt that reported usage.
+
+    Empty client routing keeps this fact on the process EventBus.
+    """
 
     type: Literal["llm_call_finished"] = "llm_call_finished"
     persist: ClassVar[bool] = False
@@ -257,6 +260,9 @@ class AskSettledEvent(WingEvent):
 
 class DoneEvent(WingEvent):
     type: Literal["done"] = "done"
+    turn_subtype: str | None = Field(default=None, exclude=True)
+    turn_rounds: int = Field(default=0, exclude=True)
+    turn_input_committed_at: float | None = Field(default=None, exclude=True)
 
 
 class TurnStartedEvent(WingEvent):
@@ -485,7 +491,5 @@ class TurnResultEvent(WingEvent):
     result: str | None = None
     num_turns: int = 0
     duration_ms: int = 0
-    post_commit_duration_seconds: float | None = Field(default=None, exclude=True)
-    """Live duration measured after the first input commit, for process metrics."""
     usage: dict | None = None
     errors: list[str] = Field(default_factory=list)

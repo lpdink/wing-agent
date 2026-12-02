@@ -5,13 +5,14 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from _support import openai_sse, wait_until_async
+from _support import anthropic_sse, openai_sse, wait_until_async
 from wing.agent.react_loop import InvalidGenerationError
 from wing.common.with_retry import set_retry_observer, with_retry
 from wing.config import ProviderConfig
 from wing.event import (
     AskSettledEvent,
     CompactDoneEvent,
+    DoneEvent,
     InterruptedEvent,
     LLMCallFinishedEvent,
     LLMCallMetricsEvent,
@@ -48,12 +49,14 @@ def metrics() -> tuple[Registry, MetricsRecorder]:
     return registry, MetricsRecorder(registry=registry)
 
 
-def test_turn_input_interrupt_and_ask_metrics(metrics):
+def test_turn_input_interrupt_and_ask_metrics(metrics, monkeypatch):
     registry, recorder = metrics
+    monkeypatch.setattr(events, "monotonic", lambda: 100.0)
+    recorder.on_event(DoneEvent())
     for subtype in ("success", "error_during_execution", "error_max_turns"):
         recorder.on_event(
-            TurnResultEvent(
-                subtype=subtype, post_commit_duration_seconds=1.25, num_turns=2
+            DoneEvent(
+                turn_subtype=subtype, turn_input_committed_at=98.75, turn_rounds=2
             )
         )
     recorder.on_event(UserMessageAcceptedEvent(content="first", session_id="session-1"))
@@ -214,7 +217,7 @@ async def test_install_and_uninstall_are_idempotent(metrics, monkeypatch):
         raise InvalidGenerationError("no answer")
 
     async def emit_and_fail():
-        bus.emit(TurnResultEvent())
+        bus.emit(DoneEvent(turn_subtype="success"))
         with pytest.raises(InvalidGenerationError):
             await fail()
 
@@ -473,10 +476,8 @@ async def test_closed_provider_reports_to_direct_and_nested_callers_once_each(me
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("cleanup_event_bus")
-@pytest.mark.parametrize("commit_fails", [False, True])
-async def test_turn_duration_starts_after_input_commit(
-    metrics, monkeypatch, commit_fails
-):
+@pytest.mark.parametrize("scenario", ["completed", "commit_fails", "first_done_fails"])
+async def test_turn_duration_and_outcome_at_final_done(metrics, monkeypatch, scenario):
     registry, recorder = metrics
     agent = WingRuntime().create_session(backend="memory").agent
     now = 100.0
@@ -484,6 +485,7 @@ async def test_turn_duration_starts_after_input_commit(
         "wing.agent.react_loop.time",
         SimpleNamespace(time=time.time, monotonic=lambda: now),
     )
+    monkeypatch.setattr(events, "monotonic", lambda: now)
 
     async def before_user_message(value):
         nonlocal now
@@ -495,36 +497,69 @@ async def test_turn_duration_starts_after_input_commit(
         now += 1
         yield LLMResponse(content_blocks=[TextBlock(text="answer")])
 
-    if commit_fails:
+    original_add = agent.context_manager.add_message
+    original_append = agent.context_manager.append_event
+    failed_done = False
 
-        def fail_append(message):
+    def add_message(message):
+        nonlocal now
+        if scenario == "commit_fails":
             raise OSError("failed to commit input")
+        now += 2
+        original_add(message)
 
-        monkeypatch.setattr(agent.context_manager, "add_message", fail_append)
+    def append_event(event):
+        nonlocal now, failed_done
+        if isinstance(event, TurnResultEvent):
+            now += 5
+        if isinstance(event, DoneEvent):
+            if scenario == "first_done_fails" and not failed_done:
+                failed_done = True
+                raise OSError("failed to persist first done")
+            now += 2
+        original_append(event)
+
+    monkeypatch.setattr(agent.context_manager, "add_message", add_message)
+    monkeypatch.setattr(agent.sink, "_append_event", append_event)
     monkeypatch.setattr(agent.model_provider, "generate", generate)
 
-    events_seen: list[TurnResultEvent] = []
+    results: list[TurnResultEvent] = []
+    done: list[DoneEvent] = []
 
     def collect(event):
-        if isinstance(event, TurnResultEvent):
-            events_seen.append(event)
         recorder.on_event(event)
+        if isinstance(event, TurnResultEvent):
+            results.append(event)
+        if isinstance(event, DoneEvent):
+            done.append(event)
 
     hooks.on("before_user_message")(before_user_message)
     event_bus.subscribe(collect)
     try:
         await agent.post("question", request_id="turn-duration")
-        await wait_until_async(lambda: bool(events_seen))
-        (result,) = events_seen
-        assert "post_commit_duration_seconds" not in result.model_dump()
-        assert "post_commit_duration_seconds" not in wire_dump(result)
+        await wait_until_async(lambda: bool(done))
+        (final,) = done
+        excluded = {"turn_subtype", "turn_rounds", "turn_input_committed_at"}
+        assert excluded.isdisjoint(final.model_dump())
+        assert excluded.isdisjoint(wire_dump(final))
+        assert "duration_ms" in wire_dump(results[-1])
         text = registry.render()
-        if commit_fails:
-            assert result.subtype == "error_during_execution"
-            assert "wing_turn_duration_seconds_count" not in text
+        assert "wing_llm_rounds_per_turn_count 1\n" in text
+        if scenario == "completed":
+            assert 'wing_turns_total{subtype="success"} 1\n' in text
+            assert "wing_turn_duration_seconds_sum 8\n" in text
         else:
-            assert result.subtype == "success"
-            assert "wing_turn_duration_seconds_sum 1\n" in text
+            assert 'wing_turns_total{subtype="success"}' not in text
+            assert 'wing_turns_total{subtype="error_during_execution"} 1\n' in text
+            if scenario == "commit_fails":
+                assert "wing_turn_duration_seconds_count" not in text
+            else:
+                assert [result.subtype for result in results] == [
+                    "success",
+                    "error_during_execution",
+                ]
+                assert "wing_turn_duration_seconds_sum 13\n" in text
+                assert "wing_turn_duration_seconds_count 1\n" in text
     finally:
         event_bus.unsubscribe(collect)
         hooks.off("before_user_message", before_user_message)
@@ -580,3 +615,103 @@ async def test_stop_reason_uses_final_openai_frame_without_changing_usage_event(
         event_bus.unsubscribe(collect)
         await agent.shutdown()
         await close_providers()
+
+
+class _BrokenStream(httpx.AsyncByteStream):
+    def __init__(self, lines: list[str]) -> None:
+        self._data = ("\n".join(lines) + "\n").encode()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._data
+        raise httpx.ReadError("connection failed after usage")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_event_bus")
+@pytest.mark.parametrize(
+    "case", ["openai_no_usage", "openai_with_usage", "anthropic_no_stop"]
+)
+async def test_stop_reason_requires_usage_and_final_frame_in_same_attempt(
+    metrics, monkeypatch, case
+):
+    registry, recorder = metrics
+    agent = WingRuntime().create_session(backend="memory").agent
+    config = ProviderConfig(
+        name="retry-test",
+        base_url="https://example.test",
+        api_key="test",
+        max_retries=1,
+        max_retry_delay=0,
+    )
+    if case.startswith("openai"):
+        provider = OpenAICompatProvider(config)
+        text_frame = {"choices": [{"delta": {"content": "answer"}}]}
+        usage = {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+        first_lines = openai_sse(
+            [
+                text_frame,
+                {"choices": [{"delta": {}, "finish_reason": "length"}]},
+                usage,
+            ],
+            done=False,
+        )
+        final_frames = [
+            text_frame,
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ]
+        if case == "openai_with_usage":
+            final_frames.append(usage)
+        final_lines = openai_sse(final_frames)
+    else:
+        provider = AnthropicProvider(config)
+        text_frame = {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": "answer"},
+        }
+        delta = {
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens"},
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        }
+        first_lines = anthropic_sse([text_frame, delta, {"type": "message_stop"}])
+        final_lines = anthropic_sse([text_frame, delta])
+
+    attempts = 0
+
+    async def send(request, *, stream):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(
+                200, stream=_BrokenStream(first_lines), request=request
+            )
+        return httpx.Response(200, text="\n".join(final_lines), request=request)
+
+    monkeypatch.setattr(provider._client, "send", send)
+    event_bus.subscribe(recorder.on_event)
+    try:
+        await agent._loop._call_llm(provider, [], "test-model", None)
+        assert attempts == 2
+        text = registry.render()
+        expected_calls = 2 if case == "openai_with_usage" else 1
+        assert (
+            f'wing_llm_calls_total{{provider="retry-test",model="test-model"}} {expected_calls}\n'
+            in text
+        )
+        samples = [
+            line
+            for line in text.splitlines()
+            if line.startswith("wing_llm_stop_reasons_total{")
+        ]
+        expected = (
+            ['wing_llm_stop_reasons_total{reason="stop"} 1']
+            if expected_calls == 2
+            else []
+        )
+        assert samples == expected
+    finally:
+        event_bus.unsubscribe(recorder.on_event)
+        await agent.shutdown()
+        await close_providers()
+        await provider.aclose()

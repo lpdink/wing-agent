@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from time import monotonic
+
 import httpx
 
 from wing.common.with_retry import set_retry_observer
 from wing.event import (
     AskSettledEvent,
+    DoneEvent,
     InterruptedEvent,
     LLMCallFinishedEvent,
     LLMCallMetricsEvent,
     ToolCallResultEvent,
-    TurnResultEvent,
     UserMessageAcceptedEvent,
     WingEvent,
 )
@@ -30,11 +32,11 @@ from .registry import Registry, registry
 _EVENT_TYPES = frozenset(
     {
         "ask_settled",
+        "done",
         "interrupted",
         "llm_call_finished",
         "llm_call_metrics",
         "tool_call_result",
-        "turn_result",
         "user_message_accepted",
     }
 )
@@ -189,12 +191,14 @@ class MetricsRecorder:
     def on_event(self, event: WingEvent) -> None:
         if event.type not in _EVENT_TYPES:
             return
-        if isinstance(event, TurnResultEvent):
-            if event.subtype in _TURN_SUBTYPES:
-                self._turns.inc(subtype=event.subtype)
-            if event.post_commit_duration_seconds is not None:
-                self._turn_duration.observe(event.post_commit_duration_seconds)
-            self._llm_rounds.observe(event.num_turns)
+        if isinstance(event, DoneEvent):
+            if event.turn_subtype in _TURN_SUBTYPES:
+                self._turns.inc(subtype=event.turn_subtype)
+                if event.turn_input_committed_at is not None:
+                    self._turn_duration.observe(
+                        monotonic() - event.turn_input_committed_at
+                    )
+                self._llm_rounds.observe(event.turn_rounds)
         elif isinstance(event, LLMCallMetricsEvent):
             self._record_llm_call(event)
         elif isinstance(event, LLMCallFinishedEvent):
@@ -242,8 +246,8 @@ class MetricsRecorder:
         self._tool_duration.observe(event.duration_ms / 1000, tool=tool)
 
     def on_retry(self, subject: str, exc: Exception, exhausted: bool) -> None:
-        stage = "generation" if subject == "模型生成" else "transport"
         if not exhausted:
+            stage = "generation" if subject == "模型生成" else "transport"
             self._llm_retries.inc(stage=stage)
             return
         self._llm_errors.inc(**{"class": classify_llm_error(exc)})

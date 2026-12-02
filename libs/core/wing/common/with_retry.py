@@ -28,6 +28,7 @@ def set_retry_observer(observer: Callable[[str, Exception, bool], None] | None) 
 class _RetryObservation:
     # Tasks spawned from a retry attempt inherit its context but own their failures.
     task_id: int
+    parent: "_RetryObservation | None"
     nested_failures: list[Exception] = field(default_factory=list)
 
 
@@ -47,11 +48,11 @@ def _notify_retry_observer(
         if observation is not None and observation.task_id == id(
             asyncio.current_task()
         ):
-            if outer:
-                if any(exc is nested for nested in observation.nested_failures):
-                    return
-            else:
-                observation.nested_failures.append(exc)
+            parent = observation.parent if outer else observation
+            if parent is not None and parent.task_id == observation.task_id:
+                parent.nested_failures.append(exc)
+            if outer and any(exc is nested for nested in observation.nested_failures):
+                return
         observer(subject, exc, exhausted)
     except Exception:
         pass
@@ -183,7 +184,9 @@ def with_retry(
                 last_exc: Exception | None = None
                 for attempt in range(resolved_retries + 1):
                     observation = (
-                        _RetryObservation(id(asyncio.current_task()))
+                        _RetryObservation(
+                            id(asyncio.current_task()), _retry_observation.get()
+                        )
                         if coalesce_nested_failures and _retry_observer is not None
                         else None
                     )
@@ -227,6 +230,7 @@ def with_retry(
             resolved_retries, resolved_max_delay = _resolve_retry_params(
                 args[0] if args else None, max_retries, max_delay
             )
+            last_exc: Exception | None = None
             for attempt in range(resolved_retries + 1):
                 try:
                     async for item in func(*args, **kwargs):
@@ -236,9 +240,10 @@ def with_retry(
                     if not _should_retry(e, retry_on):
                         _notify_retry_observer(subject, e, exhausted=True)
                         raise
+                    last_exc = e
                     if attempt == resolved_retries:
                         _notify_retry_observer(subject, e, exhausted=True)
-                        raise e
+                        raise last_exc
                     await _await_backoff(
                         attempt,
                         max_retries=resolved_retries,

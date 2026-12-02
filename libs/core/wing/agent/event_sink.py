@@ -234,7 +234,6 @@ class AgentEventSink:
         result: str | None = None,
         num_turns: int = 0,
         duration_ms: int = 0,
-        post_commit_duration_seconds: float | None = None,
         usage: dict | None = None,
         errors: list[str] | None = None,
         is_error: bool = False,
@@ -247,14 +246,26 @@ class AgentEventSink:
                 result=result,
                 num_turns=num_turns,
                 duration_ms=duration_ms,
-                post_commit_duration_seconds=post_commit_duration_seconds,
                 usage=usage,
                 errors=errors or [],
             )
         )
 
-    def done(self) -> None:
-        self.emit(DoneEvent(session_id=self._session_id))
+    def done(
+        self,
+        *,
+        turn_subtype: str | None = None,
+        turn_rounds: int = 0,
+        turn_input_committed_at: float | None = None,
+    ) -> None:
+        self.emit(
+            DoneEvent(
+                session_id=self._session_id,
+                turn_subtype=turn_subtype,
+                turn_rounds=turn_rounds,
+                turn_input_committed_at=turn_input_committed_at,
+            )
+        )
 
     def error(self, message: str) -> None:
         self.emit(ErrorEvent(session_id=self._session_id, message=message))

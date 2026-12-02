@@ -519,7 +519,7 @@ class GatewayServer:
         的时序（事件对象广播后不再被改写）。每个事件只序列化一次。
         """
         target = event.target
-        if target is None:
+        if target is None or (target.scope == "client" and not target.client_ids):
             return
 
         payload = json.dumps(wire_dump(event))

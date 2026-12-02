@@ -10,6 +10,7 @@ from __future__ import annotations
 import socket
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -204,6 +205,31 @@ class TestOnEventRouting:
         server._on_event(TextEvent(content="no target"))
 
         assert sent == []
+
+    async def test_process_event_skips_frame_construction(self, tmp_path, monkeypatch):
+        from wing.event import LLMCallFinishedEvent
+        from wing.event_bus import EventBus
+
+        server = _server(tmp_path, monkeypatch, MINIMAL_YAML)
+        dump = Mock()
+        frames = Mock()
+        send = Mock()
+        monkeypatch.setattr("wing.gateway.server.wire_dump", dump)
+        monkeypatch.setattr("wing.gateway.server.build_frames", frames)
+        monkeypatch.setattr(server, "_schedule_send", send)
+        bus = EventBus()
+        bus.route_attach("frontend", "session")
+        bus.subscribe(server._on_event)
+        received = []
+        bus.subscribe(received.append)
+
+        event = LLMCallFinishedEvent(session_id="session", stop_reason="length")
+        bus.emit(event)
+
+        assert received == [event]
+        dump.assert_not_called()
+        frames.assert_not_called()
+        send.assert_not_called()
 
     async def test_global_event_skips_clients_without_subscription(
         self, tmp_path, monkeypatch

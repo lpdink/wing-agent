@@ -115,6 +115,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         accumulator: StreamAccumulator | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncIterator[LLMResponse]:
+        if accumulator is not None:
+            accumulator.attempt += 1
         options = options or RequestOptions()
         log.info(
             f"[BEGIN] openai_compat call {model} with {len(messages)} stream:{stream}"

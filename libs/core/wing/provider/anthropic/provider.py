@@ -111,6 +111,8 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         accumulator: StreamAccumulator | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncIterator[LLMResponse]:
+        if accumulator is not None:
+            accumulator.attempt += 1
         options = options or RequestOptions()
         log.info(f"[BEGIN] anthropic call {model} with {len(messages)} stream:{stream}")
         body = self._build_body(messages, model, tools, stream, options)

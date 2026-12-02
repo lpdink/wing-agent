@@ -173,13 +173,15 @@ class StreamAccumulator:
     provider.generate(..., accumulator=...) 在每次尝试开始时把内部流
     状态装入 holder.state（重试重置——累积只反映当前尝试，与消费者看到
     的重传内容一致）。caller 不解读 state，只原样传回
-    provider.snapshot_blocks(accumulator)。
+    provider.snapshot_blocks(accumulator)。`attempt` 按传输尝试递增，让调用方
+    能关联 usage 帧和该次传输终帧。
     """
 
-    __slots__ = ("state",)
+    __slots__ = ("attempt", "state")
 
     def __init__(self) -> None:
         self.state: object | None = None
+        self.attempt = 0
 
 
 class ModelProvider(ABC):
