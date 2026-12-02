@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +14,7 @@ from wing.db import close_database, database_path, database_ready
 from wing.gateway import metrics as gateway_metrics
 from wing.gateway.routes import metrics as metrics_route
 from wing.gateway.server import GatewayServer
-from wing.telemetry.registry import registry
+from wing.telemetry.registry import Registry, registry
 
 LOOPBACK = ("127.0.0.1", 41000)
 
@@ -25,10 +24,6 @@ def _sample(body: str, selector: str) -> float:
         if line.startswith(selector + " "):
             return float(line.split(" ", 1)[1])
     return 0.0
-
-
-def _counter(selector: str) -> float:
-    return _sample(registry.render(), selector)
 
 
 @pytest.fixture
@@ -88,7 +83,8 @@ def test_scrape_follows_auth_and_does_not_allow_query_keys(server, _isolate_conf
         'wing_auth_rejections_total{reason="invalid_key"}': 1,
         'wing_auth_rejections_total{reason="role_forbidden"}': 1,
     }
-    before = {selector: _counter(selector) for selector in reasons}
+    initial = client.get("/metrics", headers={"Authorization": "Bearer admin"})
+    assert initial.status_code == 200
     assert client.get("/metrics").status_code == 401
     assert client.get("/metrics?api_key=admin").status_code == 401
     assert (
@@ -102,11 +98,28 @@ def test_scrape_follows_auth_and_does_not_allow_query_keys(server, _isolate_conf
     valid = client.get("/metrics", headers={"Authorization": "Bearer admin"})
     assert valid.status_code == 200
     for selector, delta in reasons.items():
-        assert _sample(valid.text, selector) == before[selector] + delta
+        assert _sample(valid.text, selector) == _sample(initial.text, selector) + delta
 
 
 def test_setup_scrape_never_touches_runtime_config_or_sqlite(monkeypatch):
     server = _setup_server()
+    client = TestClient(server._app, client=LOOPBACK)
+    initial = client.get("/metrics")
+    assert initial.status_code == 200
+    assert "\nwing_gateway_setup_mode 1\n" in initial.text
+    assert "\nwing_db_ready 0\n" in initial.text
+
+    config_path = get_config_path()
+    config_path.write_text(
+        "providers: [{name: local, base_url: 'http://127.0.0.1:1/v1', "
+        "api_key: test, models: [{name: m}]}]\n"
+        "agents: [{name: default, model: m}]\n",
+        encoding="utf-8",
+    )
+    other = GatewayServer()
+    assert not other.in_setup_mode
+    assert other._app.state.loop_lag_sampler is not server._app.state.loop_lag_sampler
+    other._app.state.terminals.terminals["another"] = object()
     touched = []
 
     def forbidden():
@@ -116,10 +129,13 @@ def test_setup_scrape_never_touches_runtime_config_or_sqlite(monkeypatch):
     monkeypatch.setattr(GatewayServer, "runtime", property(lambda _: forbidden()))
     monkeypatch.setattr(metrics_route, "get_config", forbidden)
     monkeypatch.setattr("wing.db.get_database", forbidden)
-    response = TestClient(server._app, client=LOOPBACK).get("/metrics")
+    response = client.get("/metrics")
     assert response.status_code == 200
     assert "\nwing_gateway_setup_mode 1\n" in response.text
-    assert "\nwing_db_ready 0\n" in response.text
+    assert (
+        "\nwing_db_ready 1\n" in response.text
+    )  # The operational app opened the process DB.
+    assert "\nwing_terminals 0\n" in response.text
     assert "\nwing_sessions_live{" not in response.text
     assert "\nwing_asks_open " not in response.text
     assert not touched
@@ -136,25 +152,84 @@ def test_setup_scrape_is_loopback_only(host, client_host, reason):
     server = _setup_server(host)
     client = TestClient(server._app, client=(client_host, 41000))
     selector = f'wing_auth_rejections_total{{reason="{reason}"}}'
-    before = _counter(selector)
+    before = _sample(registry.render(), selector)
     assert client.get("/metrics").status_code == 403
-    assert _counter(selector) == before + 1
+    assert _sample(registry.render(), selector) == before + 1
 
 
 def test_collector_failure_keeps_scrape_available(server, monkeypatch):
     def fail():
         raise RuntimeError("collector failed")
 
-    selector = (
-        'wing_metrics_collector_errors_total{collector="wing_host_memory_total_bytes"}'
-    )
-    before = _counter(selector)
-    monkeypatch.setattr(gateway_metrics.process, "host_memory", fail)
+    isolated = Registry()
+    isolated.gauge("wing_test_failed", "Failing readout", read=fail)
+    isolated.gauge("wing_test_healthy", "Healthy readout", read=lambda: 42)
+    monkeypatch.setattr(gateway_metrics, "registry", isolated)
     response = TestClient(server._app).get("/metrics")
     assert response.status_code == 200
-    assert "\nwing_host_memory_total_bytes " not in response.text
-    assert "\nwing_process_open_fds " in response.text
-    assert _sample(response.text, selector) == before + 1
+    assert "\nwing_test_failed " not in response.text
+    assert "\nwing_test_healthy 42\n" in response.text
+    assert (
+        '\nwing_metrics_collector_errors_total{collector="wing_test_failed"} 1\n'
+        in response.text
+    )
+    assert response.text.count("\nwing_metrics_collector_errors_total{") == 1
+
+
+def test_os_resource_read_failure_counts_and_omits_samples(server, monkeypatch):
+    process = gateway_metrics.process
+    monkeypatch.setattr(process, "sys", SimpleNamespace(platform="darwin"))
+    calls = []
+
+    def fail_sysctl(name, *_args):
+        calls.append(name)
+        return -1
+
+    client = TestClient(server._app)
+    initial = client.get("/metrics")
+    assert initial.status_code == 200
+    monkeypatch.setattr(process, "_sysctlbyname", lambda: fail_sysctl)
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert "\nwing_process_threads " in response.text
+    deltas = {
+        "wing_host_memory_total_bytes": 1,
+        "wing_host_memory_available_bytes": 0,
+        "wing_host_swap_total_bytes": 1,
+        "wing_host_swap_used_bytes": 0,
+    }
+    for metric, delta in deltas.items():
+        selector = f'wing_metrics_collector_errors_total{{collector="{metric}"}}'
+        assert f"\n{metric} " not in response.text
+        assert (
+            _sample(response.text, selector) == _sample(initial.text, selector) + delta
+        )
+    assert calls == [b"hw.memsize", b"vm.swapusage"]
+
+
+def test_resource_gauges_use_one_fresh_snapshot_per_scrape(server, monkeypatch):
+    readings = [
+        ("host_swap", iter([{"total": 100, "used": 90}, {"total": 200, "used": 150}])),
+        ("host_memory", iter([{"total": 100}, {"total": 200, "available": 180}])),
+        ("disk_usage", iter([(100, 90), (200, 150)])),
+    ]
+    with monkeypatch.context() as patches:
+        for name, values in readings:
+            patches.setattr(
+                gateway_metrics.process, name, lambda *_, values=values: next(values)
+            )
+        client = TestClient(server._app)
+        first = client.get("/metrics")
+        second = client.get("/metrics")
+    for response, total, used in ((first, 100, 90), (second, 200, 150)):
+        assert response.status_code == 200
+        assert f"\nwing_host_swap_total_bytes {total}\n" in response.text
+        assert f"\nwing_host_swap_used_bytes {used}\n" in response.text
+        assert f"\nwing_home_disk_total_bytes {total}\n" in response.text
+        assert f"\nwing_home_disk_free_bytes {used}\n" in response.text
+        assert f"\nwing_host_memory_total_bytes {total}\n" in response.text
+    assert "\nwing_host_memory_available_bytes " not in first.text
+    assert "\nwing_host_memory_available_bytes 180\n" in second.text
 
 
 def test_scrape_reads_live_session_backlog_and_database_state(server, monkeypatch):
@@ -180,7 +255,7 @@ def test_scrape_reads_live_session_backlog_and_database_state(server, monkeypatc
     db_path = database_path()
     assert db_path == get_config_path().with_name("wing.db")
     db_path.write_bytes(b"db")
-    Path(str(db_path) + "-wal").write_bytes(b"wal")
+    db_path.with_name(db_path.name + "-wal").write_bytes(b"wal")
 
     response = client.get("/metrics")
     assert response.status_code == 200
@@ -224,34 +299,54 @@ def test_http_middleware_labels_templates_and_excludes_scrape_and_health(server)
     template_count = (
         'wing_http_request_duration_seconds_count{route="/metrics-test/{item}"}'
     )
-    before = {
-        selector: _counter(selector)
-        for selector in (
-            get_template,
-            unknown_method,
-            get_unmatched,
-            get_failure,
-            get_health,
-            get_scrape,
-            template_count,
-        )
-    }
+    initial = client.get("/metrics")
+    assert initial.status_code == 200
 
     assert client.get("/metrics-test/caller-value").status_code == 200
     assert client.request("CUSTOM", "/missing-custom").status_code == 404
     assert client.get("/missing-get").status_code == 404
     assert client.get("/metrics-test-failure").status_code == 500
     assert client.get("/api/health").status_code == 200
-    scraped = client.get("/metrics")
+    mounted = TestClient(server._app, root_path="/wing")
+    assert mounted.get("/wing/api/health").status_code == 200
+    scraped = mounted.get("/wing/metrics")
     assert scraped.status_code == 200
     body = client.get("/metrics").text
-    for selector, value in before.items():
-        assert _sample(body, selector) == value + (0 if selector == get_scrape else 1)
+    deltas = {
+        get_template: 1,
+        unknown_method: 1,
+        get_unmatched: 1,
+        get_failure: 1,
+        get_health: 2,
+        get_scrape: 0,
+        template_count: 1,
+    }
+    for selector, delta in deltas.items():
+        assert _sample(body, selector) == _sample(initial.text, selector) + delta
     assert 'wing_http_request_duration_seconds_count{route="/api/health"}' not in body
     assert 'wing_http_request_duration_seconds_count{route="/metrics"}' not in body
     assert all(
         path not in body for path in ("caller-value", "missing-custom", "missing-get")
     )
+
+
+def test_lifespan_sampler_is_read_and_stopped_by_its_app(server, monkeypatch):
+    async def run(sampler):
+        sampler.last = sampler._max = 0.25
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(gateway_metrics.LoopLagSampler, "_run", run)
+    sampler = server._app.state.loop_lag_sampler
+    with TestClient(server._app) as client:
+        task = sampler._task
+        assert task is not None and not task.done()
+        first = client.get("/metrics")
+        second = client.get("/metrics")
+        assert "\nwing_event_loop_lag_seconds 0.25\n" in first.text
+        assert "\nwing_event_loop_lag_max_seconds 0.25\n" in first.text
+        assert "\nwing_event_loop_lag_seconds 0.25\n" in second.text
+        assert "\nwing_event_loop_lag_max_seconds 0\n" in second.text
+    assert task.cancelled() and sampler._task is None
 
 
 @pytest.mark.asyncio

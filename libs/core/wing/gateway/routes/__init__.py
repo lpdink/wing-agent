@@ -8,7 +8,6 @@ from fastapi import FastAPI
 
 
 def register_routes(app: FastAPI) -> None:
-    """注册所有网关路由。"""
     from ..terminal import terminal_router
     from ..workspace import workspace_router
 

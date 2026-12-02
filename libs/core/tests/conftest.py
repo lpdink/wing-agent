@@ -6,8 +6,7 @@
   - WING_HOME 每个测试一个临时目录（见 `_isolate_wing_home`），审计行（wing.db）
     因此绝不落进开发者真实目录；
   - 自动 mock config，避免加载真实 config.yaml（可能使用旧格式）
-  - 显式安装内置工具注册与审计订阅（`_install_wing`，见下）——
-    顶层 `wing/__init__` 已无 import 副作用。
+  - 显式装配内置工具、审计和遥测（`_install_wing`）。
 """
 
 import logging

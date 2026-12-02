@@ -21,7 +21,6 @@ from wing.common.logger import install_loop_exception_logger
 from wing.gateway import metrics as gateway_metrics
 from wing.gateway.auth import AuthMiddleware, LOOPBACK_HOSTS
 from wing.gateway.cors import install_cors
-from wing.gateway.metrics import HttpMetricsMiddleware
 from wing.gateway.openapi import OPENAPI_METADATA
 from wing.gateway.protocol import error_response
 from wing.gateway.routes import register_routes
@@ -93,6 +92,7 @@ def create_app(server: GatewayServer) -> FastAPI:
     """
 
     terminals = TerminalService()
+    loop_lag_sampler = gateway_metrics.LoopLagSampler()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
@@ -103,11 +103,11 @@ def create_app(server: GatewayServer) -> FastAPI:
         """
         install_loop_exception_logger()
         server.start_background()
-        gateway_metrics.loop_lag_sampler.start()
+        loop_lag_sampler.start()
         try:
             yield
         finally:
-            await gateway_metrics.loop_lag_sampler.stop()
+            await loop_lag_sampler.stop()
             await terminals.shutdown()
             # 在场会话的用量账本先落盘（回合收尾之外的兜底：回合进行中进程
             # 退出也不丢最后一次累计）；setup mode 下没有会话（runtime 是替身）。
@@ -136,13 +136,14 @@ def create_app(server: GatewayServer) -> FastAPI:
 
     app.state.server = server
     app.state.terminals = terminals
+    app.state.loop_lag_sampler = loop_lag_sampler
     gateway_metrics.install(server, terminals)
     # Starlette 后 add 的在外层。计量覆盖 CORS 预检和鉴权拒绝；CORS 在鉴权前
     # 应答无凭据预检；鉴权在 setup 守门前检查 loopback 来源与绑定地址。
     app.add_middleware(SetupGuardMiddleware)
     app.add_middleware(AuthMiddleware)
     install_cors(app, server.cors_origins, bound_loopback=server.host in LOOPBACK_HOSTS)
-    app.add_middleware(HttpMetricsMiddleware)
+    app.add_middleware(gateway_metrics.HttpMetricsMiddleware)
     _register_error_handlers(app)
     register_routes(app)
 

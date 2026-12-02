@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from math import floor
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -104,9 +106,18 @@ class LoopLagSampler:
             deadline += floor(self.last) + 1.0
 
 
-loop_lag_sampler = LoopLagSampler()
+@dataclass
+class _Scrape:
+    server: GatewayServer
+    terminals: TerminalService
+    sampler: LoopLagSampler
+    reads: dict[Callable[[], object], object] = field(default_factory=dict)
+
+
+# Direct registry reads use the installed source. HTTP scrapes use the serving app.
 _server: GatewayServer | None = None
 _terminals: TerminalService | None = None
+_scrape: ContextVar[_Scrape | None] = ContextVar("metrics_scrape", default=None)
 
 
 def install(server: GatewayServer, terminals: TerminalService) -> None:
@@ -115,11 +126,56 @@ def install(server: GatewayServer, terminals: TerminalService) -> None:
     _build_info.set(1, version=get_version() or "dev", commit=get_commit() or "unknown")
 
 
+def render(
+    server: GatewayServer, terminals: TerminalService, sampler: LoopLagSampler
+) -> str:
+    started = monotonic()
+    token = _scrape.set(_Scrape(server, terminals, sampler))
+    try:
+        body = registry.render()
+    finally:
+        _scrape.reset(token)
+    _scrape_duration.set(monotonic() - started)
+    return body
+
+
+def _active_server() -> GatewayServer | None:
+    scrape = _scrape.get()
+    return _server if scrape is None else scrape.server
+
+
+def _terminal_count() -> int | None:
+    scrape = _scrape.get()
+    terminals = _terminals if scrape is None else scrape.terminals
+    return None if terminals is None else len(terminals.terminals)
+
+
+def _read_once[T](reader: Callable[[], T]) -> T:
+    scrape = _scrape.get()
+    if scrape is None:
+        return reader()
+    if reader not in scrape.reads:
+        try:
+            scrape.reads[reader] = reader()
+        except Exception as exc:
+            scrape.reads[reader] = exc
+    value = scrape.reads[reader]
+    if isinstance(value, Exception):
+        raise value
+    return cast(T, value)
+
+
+def _backlog_stats() -> tuple[int, int] | None:
+    server = _active_server()
+    return None if server is None else server.backlog_stats()
+
+
 def _sessions_live() -> Iterable[tuple[tuple[str, ...], int]] | None:
-    if _server is None or _server.in_setup_mode:
+    server = _active_server()
+    if server is None or server.in_setup_mode:
         return None
     counts = {"idle": 0, "working": 0, "waiting": 0}
-    for session in _server.runtime.sm.iter_sessions():
+    for session in server.runtime.sm.iter_sessions():
         status = session.status
         if status in counts:
             counts[status] += 1
@@ -127,11 +183,12 @@ def _sessions_live() -> Iterable[tuple[tuple[str, ...], int]] | None:
 
 
 def _asks_open() -> int | None:
-    if _server is None or _server.in_setup_mode:
+    server = _active_server()
+    if server is None or server.in_setup_mode:
         return None
     return sum(
         len(session.agent.pending_ask_ids())
-        for session in _server.runtime.sm.iter_sessions()
+        for session in server.runtime.sm.iter_sessions()
     )
 
 
@@ -158,8 +215,22 @@ def _host_loadavg() -> Iterable[tuple[tuple[str, ...], float]] | None:
     return (((period,), value) for period, value in zip(("1m", "5m", "15m"), values))
 
 
-def _disk_bytes(index: int) -> int | None:
-    values = process.disk_usage(get_wing_home())
+def _host_bytes(reader: Callable[[], dict[str, int] | None], key: str) -> int | None:
+    values = _read_once(reader)
+    if values is None:
+        # Attribute a failed source read to its total gauge only.
+        if key == "total":
+            raise OSError("Host resource reading unavailable")
+        return None
+    return values.get(key)
+
+
+def _home_disk_usage() -> tuple[int, int] | None:
+    return process.disk_usage(get_wing_home())
+
+
+def _pair_value(reader: Callable[[], tuple[int, int] | None], index: int) -> int | None:
+    values = _read_once(reader)
     return None if values is None else values[index]
 
 
@@ -169,37 +240,43 @@ _build_info = registry.gauge(
 registry.gauge(
     "wing_gateway_uptime_seconds",
     "Gateway uptime in seconds",
-    read=lambda: None if _server is None else _server.uptime,
+    read=lambda: None if (server := _active_server()) is None else server.uptime,
 )
 registry.gauge(
     "wing_gateway_setup_mode",
     "Whether the gateway is in setup mode",
-    read=lambda: None if _server is None else int(_server.in_setup_mode),
+    read=lambda: (
+        None if (server := _active_server()) is None else int(server.in_setup_mode)
+    ),
 )
 registry.gauge(
     "wing_gateway_ws_clients",
     "Connected event WebSocket clients",
-    read=lambda: None if _server is None else len(_server.ws_to_clients),
+    read=lambda: (
+        None if (server := _active_server()) is None else len(server.ws_to_clients)
+    ),
 )
 registry.gauge(
     "wing_ws_send_backlog_bytes",
     "Total bytes pending on event WebSockets",
-    read=lambda: None if _server is None else _server.backlog_stats()[0],
+    read=lambda: _pair_value(_backlog_stats, 0),
 )
 registry.gauge(
     "wing_ws_send_backlog_max_bytes",
     "Largest per-client event WebSocket backlog in bytes",
-    read=lambda: None if _server is None else _server.backlog_stats()[1],
+    read=lambda: _pair_value(_backlog_stats, 1),
 )
 registry.gauge(
     "wing_remote_tool_hosts",
     "Connected remote tool hosts",
-    read=lambda: None if _server is None else _server.remote_tools.host_count,
+    read=lambda: (
+        None if (server := _active_server()) is None else server.remote_tools.host_count
+    ),
 )
 registry.gauge(
     "wing_terminals",
     "Registered terminals",
-    read=lambda: None if _terminals is None else len(_terminals.terminals),
+    read=_terminal_count,
 )
 registry.gauge(
     "wing_db_ready", "Whether the process database is ready", read=database_ready
@@ -223,7 +300,9 @@ registry.gauge(
 registry.gauge(
     "wing_process_start_time_seconds",
     "Gateway start time in Unix seconds",
-    read=lambda: None if _server is None else _server.started_at.timestamp(),
+    read=lambda: (
+        None if (server := _active_server()) is None else server.started_at.timestamp()
+    ),
 )
 registry.counter(
     "wing_process_cpu_seconds_total",
@@ -248,44 +327,46 @@ registry.gauge(
 registry.gauge(
     "wing_host_memory_total_bytes",
     "Total host memory in bytes",
-    read=lambda: (process.host_memory() or {}).get("total"),
+    read=lambda: _host_bytes(process.host_memory, "total"),
 )
 registry.gauge(
     "wing_host_memory_available_bytes",
     "Available host memory in bytes",
-    read=lambda: (process.host_memory() or {}).get("available"),
+    read=lambda: _host_bytes(process.host_memory, "available"),
 )
 registry.gauge(
     "wing_host_swap_total_bytes",
     "Total host swap in bytes",
-    read=lambda: (process.host_swap() or {}).get("total"),
+    read=lambda: _host_bytes(process.host_swap, "total"),
 )
 registry.gauge(
     "wing_host_swap_used_bytes",
     "Used host swap in bytes",
-    read=lambda: (process.host_swap() or {}).get("used"),
+    read=lambda: _host_bytes(process.host_swap, "used"),
 )
 registry.gauge(
     "wing_home_disk_total_bytes",
     "Total capacity of the Wing home filesystem in bytes",
-    read=lambda: _disk_bytes(0),
+    read=lambda: _pair_value(_home_disk_usage, 0),
 )
 registry.gauge(
     "wing_home_disk_free_bytes",
     "Bytes available to Wing on its home filesystem",
-    read=lambda: _disk_bytes(1),
+    read=lambda: _pair_value(_home_disk_usage, 1),
 )
 registry.gauge(
     "wing_event_loop_lag_seconds",
     "Latest event loop heartbeat delay in seconds",
-    read=lambda: loop_lag_sampler.last,
+    read=lambda: None if (scrape := _scrape.get()) is None else scrape.sampler.last,
 )
 registry.gauge(
     "wing_event_loop_lag_max_seconds",
     "Maximum event loop heartbeat delay since the last scrape",
-    read=loop_lag_sampler.take_max,
+    read=lambda: (
+        None if (scrape := _scrape.get()) is None else scrape.sampler.take_max()
+    ),
 )
-scrape_duration = registry.gauge(
+_scrape_duration = registry.gauge(
     "wing_metrics_scrape_duration_seconds",
     "Time to render the previous scrape in seconds",
 )
