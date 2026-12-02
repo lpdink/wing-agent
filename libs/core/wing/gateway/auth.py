@@ -33,6 +33,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from wing.gateway.protocol import error_response
+from wing.telemetry.registry import registry
+
+_auth_rejections = registry.counter(
+    "wing_auth_rejections_total", "HTTP requests rejected by gateway auth", ("reason",)
+)
 
 # 免鉴权路径——无论 auth.enabled 如何，这些路径始终开放。
 EXEMPT_PATHS: set[str] = {"/api/health"}
@@ -166,6 +171,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if server.in_setup_mode:
             client_host = request.client.host if request.client else ""
             if client_host not in LOOPBACK_HOSTS:
+                _auth_rejections.inc(reason="setup_non_loopback")
                 return error_response(
                     403,
                     "gateway is in setup mode: only loopback clients may read or "
@@ -176,6 +182,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 # 这里**不是**「要求一把 key」：setup mode 下 auth 配置不可信
                 # （``server.auth_config`` 恒为安全默认、没有可核验的 keys），
                 # 放行一把无法核验的 key 会把写面重新打开——直接拒绝才是安全分支。
+                _auth_rejections.inc(reason="setup_non_loopback_bind")
                 return error_response(
                     403,
                     "gateway is in setup mode: it is bound to a non-loopback "
@@ -195,10 +202,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         key = extract_key_from_request(request)
         if key is None:
+            _auth_rejections.inc(reason="missing_key")
             return _unauthorized()
 
         role = auth_config.verify(key)
         if role is None:
+            _auth_rejections.inc(reason="invalid_key")
             return _unauthorized()
 
         # RBAC：tool_runtime 仅允许访问 allowlist 路径，其余 403。
@@ -207,6 +216,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             role == ROLE_TOOL_RUNTIME
             and request.url.path not in TOOL_RUNTIME_ALLOWED_PATHS
         ):
+            _auth_rejections.inc(reason="role_forbidden")
             return _forbidden()
 
         return await call_next(request)

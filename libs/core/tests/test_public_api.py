@@ -103,10 +103,10 @@ with tempfile.TemporaryDirectory(prefix="wing-runtime-probe-") as tmp:
 
     runtime = WingRuntime()
 
-    # 构造之后：工具已注册（模板工具 9/9 解析）、审计与唤醒各订阅一次
+    # 构造之后：模板工具 9/9 解析，审计、遥测与唤醒各订阅一次。
     tools = runtime.template_manager.default.resolved_tools
     assert len(tools) == 9, sorted(t.name for t in tools)
-    assert event_bus.subscriber_count == 2, event_bus.subscriber_count
+    assert event_bus.subscriber_count == 3, event_bus.subscriber_count
 
 print("ok")
 """
@@ -123,8 +123,8 @@ def test_top_level_import_is_side_effect_free_and_install_is_explicit():
     assert proc.stdout.strip() == "ok"
 
 
-def test_runtime_construction_installs_builtin_tools_and_audit():
-    """组合根 `WingRuntime()` 会真安装（工具注册 + 审计订阅各就各位）。
+def test_runtime_construction_installs_builtin_tools_and_subscribers():
+    """组合根 `WingRuntime()` 注册工具并安装进程订阅。
 
     同进程内 conftest 已全局安装，无法区分「runtime 装了」与「conftest
     装了」——因此用子进程走真实入口链（含临时 WING_HOME 与默认模板）。

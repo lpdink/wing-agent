@@ -415,6 +415,19 @@ class GatewayServer:
         )
 
     @property
+    def started_at(self) -> datetime:
+        return self._started_at
+
+    def backlog_stats(self) -> tuple[int, int]:
+        """Return total and largest per-client pending event bytes."""
+        total = largest = 0
+        for sender in self._event_senders.values():
+            pending = sender.pending_bytes
+            total += pending
+            largest = max(largest, pending)
+        return total, largest
+
+    @property
     def uptime(self) -> int:
         """Gateway 运行时长（秒）。"""
         return int((datetime.now(timezone.utc) - self._started_at).total_seconds())
