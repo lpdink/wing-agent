@@ -83,6 +83,12 @@ def test_failure_during_callback_or_iteration_preserves_other_samples():
     reg.gauge("read_failed", "Read failed", read=broken)
     reg.gauge("collect_failed", "Collect failed", ("key",), collect=broken)
     reg.gauge("partial", "Partial collector", ("key",), collect=partly_broken)
+    reg.gauge(
+        "wrong_arity",
+        "Incorrect label count",
+        ("key",),
+        collect=lambda: [(("good",), 1), (("bad", "extra"), 2)],
+    )
     reg.gauge("other", "Other", read=lambda: 2)
 
     text = reg.render()
@@ -92,6 +98,8 @@ def test_failure_during_callback_or_iteration_preserves_other_samples():
     assert 'wing_metrics_collector_errors_total{collector="collect_failed"} 1\n' in text
     assert 'wing_metrics_collector_errors_total{collector="partial"} 1\n' in text
     assert "\npartial{" not in text
+    assert 'wing_metrics_collector_errors_total{collector="wrong_arity"} 1\n' in text
+    assert "\nwrong_arity{" not in text
     assert "\nother 2\n" in text
 
 

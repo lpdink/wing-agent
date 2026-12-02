@@ -398,11 +398,16 @@ async def test_provider_marks_header_timeout_at_raise_site(provider_class, monke
 
 
 @pytest.mark.asyncio
-async def test_independent_transport_attempts_can_reuse_the_same_exception(metrics):
+@pytest.mark.parametrize(
+    "subject", [LLMRetryStage.TRANSPORT, "transport"], ids=["enum", "explicit-string"]
+)
+async def test_independent_transport_attempts_can_reuse_the_same_exception(
+    metrics, subject
+):
     registry, recorder = metrics
     shared = RuntimeError("shared")
 
-    @with_retry(max_retries=0, observer_subject=LLMRetryStage.TRANSPORT)
+    @with_retry(max_retries=0, observer_subject=subject)
     async def transport() -> AsyncIterator[None]:
         yield None
         raise shared

@@ -11,10 +11,18 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from _support import gateway_server, make_cm, materialize, png_bytes, wait_until_async
+from _support import (
+    gateway_server,
+    make_cm,
+    materialize,
+    openai_provider,
+    png_bytes,
+    wait_until_async,
+)
 from wing.background import BackgroundScheduler
 from wing.context import CompactionAborted, Compactor
 from wing.db import Database
@@ -196,6 +204,41 @@ async def test_manual_compaction_records_usage_and_application(
     assert (
         _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="completion"}')
         == 4
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt_tokens", "counted_prompt"),
+    [(2**31, 2**31), (10**309, 0)],
+    ids=["above-former-limit", "float-overflow"],
+)
+async def test_compaction_records_provider_token_kinds_independently(
+    tmp_path: Path, prompt_tokens: int, counted_prompt: int
+):
+    cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    cm.add_message(Message(role="user", content="hello"))
+    provider = openai_provider("compaction")
+    await provider._client.aclose()
+    payload = {
+        "choices": [{"message": {"content": "<summary>compressed</summary>"}}],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 7},
+    }
+    async with httpx.AsyncClient(
+        base_url="https://api.example.com",
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)),
+    ) as client:
+        provider._client = client
+        before = _samples()
+        assert await cm.do_manual_compact("m", provider, list) == (prompt_tokens, 7)
+    assert "compressed" in (cm.get_context_window()[0].content or "")
+    assert (
+        _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="prompt"}')
+        == counted_prompt
+    )
+    assert (
+        _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="completion"}')
+        == 7
     )
 
 

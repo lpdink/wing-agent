@@ -80,7 +80,10 @@ def _record_compaction_tokens(mode: str, usage: LLMUsage) -> None:
         ("completion", usage.completion_tokens),
     ):
         if tokens > 0:
-            _compaction_tokens.inc(tokens, mode=mode, kind=kind)
+            try:
+                _compaction_tokens.inc(tokens, mode=mode, kind=kind)
+            except OverflowError:
+                log.warning("Compaction %s token count exceeds float range", kind)
 
 
 class ContextManager:
