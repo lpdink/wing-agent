@@ -19,13 +19,39 @@ wing/event_bus.py — 全局事件总线
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from time import perf_counter
 
 from wing.common.logger import log
+from wing.event import EVENT_TYPES, EventTarget, WingEvent
 from wing.request_context import get_request_context
+from wing.telemetry.registry import registry
 
-if TYPE_CHECKING:
-    from wing.event import WingEvent
+_event_bus_events = registry.counter(
+    "wing_event_bus_events_total", "Events emitted through the event bus", ("type",)
+)
+_event_bus_fanout = registry.histogram(
+    "wing_event_bus_fanout_seconds",
+    "Time spent invoking event bus subscribers for one event",
+    buckets=(
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+    ),
+)
+_event_bus_subscriber_errors = registry.counter(
+    "wing_event_bus_subscriber_errors_total",
+    "Exceptions raised by event bus subscribers",
+)
 
 
 Subscriber = Callable[["WingEvent"], None]
@@ -59,7 +85,8 @@ class EventBus:
 
         Gateway 只看到 "global" 或 "client" + client_ids，不感知 session_id。
         """
-        from wing.event import EventTarget
+        event_type = event.type
+        _event_bus_events.inc(type=event_type if event_type in EVENT_TYPES else "other")
 
         # 从 RequestContext 注入 request_id / session_id
         ctx = get_request_context()
@@ -89,11 +116,14 @@ class EventBus:
         elif scope == "client":
             pass
 
+        started = perf_counter()
         for callback in self._subscribers:
             try:
                 callback(event)
             except Exception as e:
+                _event_bus_subscriber_errors.inc()
                 log.error(f"EventBus subscriber error: {e}")
+        _event_bus_fanout.observe(perf_counter() - started)
 
     def subscribe(self, callback: Subscriber) -> None:
         self._subscribers.append(callback)
@@ -138,3 +168,8 @@ class EventBus:
 
 
 event_bus = EventBus()
+registry.gauge(
+    "wing_event_bus_subscribers",
+    "Current subscribers of the process event bus",
+    read=lambda: event_bus.subscriber_count,
+)

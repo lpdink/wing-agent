@@ -17,7 +17,8 @@ import socket
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from time import perf_counter
+from typing import Any, Literal
 
 from fastapi import WebSocket
 import uvicorn
@@ -40,6 +41,8 @@ from wing.event_bus import event_bus
 from wing.request_context import get_request_context
 from wing.runtime import WingRuntime, WriteEffectResult
 from wing.system import ReloadResult, ReloadResultItem, record_step
+from wing.telemetry.errors import record_error
+from wing.telemetry.registry import registry
 
 from .app import create_app
 from .frames import HARD_LIMIT_BYTES, Frame, build_frames
@@ -63,6 +66,25 @@ CLOSE_TIMEOUT_SECONDS = 5.0
 
 # Account for escaping in chunk envelopes in addition to the 64 MiB reassembled payload.
 MAX_PENDING_EVENT_BYTES = 128 * 1024 * 1024
+
+
+_RecycleReason = Literal["backlog_exceeded", "write_timeout", "send_failed"]
+_ws_clients_recycled = registry.counter(
+    "wing_ws_clients_recycled_total", "Event WS connections recycled", ("reason",)
+)
+_ws_outbound_bytes = registry.counter(
+    "wing_ws_outbound_bytes_total", "UTF-8 bytes sent by the event WS sender"
+)
+_ws_outbound_frames = registry.counter(
+    "wing_ws_outbound_frames_total", "Frames sent by the event WS sender"
+)
+_ws_events_chunked = registry.counter(
+    "wing_ws_events_chunked_total", "Event WS payloads split into multiple frames"
+)
+_ws_delivery = registry.histogram(
+    "wing_ws_delivery_seconds",
+    "Time from scheduling an event to sending all its frames",
+)
 
 
 @dataclass
@@ -524,8 +546,10 @@ class GatewayServer:
 
         payload = json.dumps(wire_dump(event))
         # 切分也在 eager 阶段完成（与序列化同理）：帧内容定型后再交给 task，
-        # 不依赖任何延迟序列化的时序。小载荷原样单帧，零额外开销。
+        # 不依赖任何延迟序列化的时序。小载荷原样单帧。
         frames = build_frames(payload, event.type)
+        if len(frames) > 1:
+            _ws_events_chunked.inc()
 
         if target.scope == "global":
             for cid, ws in list(self._client_to_ws.items()):
@@ -540,7 +564,10 @@ class GatewayServer:
                     self._schedule_send(ws, frames, event.type)
 
     def _send_session_list_frame(self, ws: WebSocket, kind: str, payload: str) -> bool:
-        return self._schedule_send(ws, build_frames(payload, kind), kind)
+        frames = build_frames(payload, kind)
+        if len(frames) > 1:
+            _ws_events_chunked.inc()
+        return self._schedule_send(ws, frames, kind)
 
     def _schedule_send(self, ws: WebSocket, frames: list[Frame], of_type: str) -> bool:
         """调度一个事件的投递（每事件一次 task，同一事件的帧在该 task 内按序发出）。"""
@@ -559,11 +586,16 @@ class GatewayServer:
         if sender.pending_bytes + size > MAX_PENDING_EVENT_BYTES:
             sender.recycling = True
             loop.create_task(
-                self._recycle_client(ws, "event backlog exceeds byte limit")
+                self._recycle_client(
+                    ws, "backlog_exceeded", detail="event backlog exceeds byte limit"
+                )
             )
             return False
         sender.pending_bytes += size
-        loop.create_task(self._send_event(ws, sender, frames, of_type, size))
+        scheduled_at = perf_counter()
+        loop.create_task(
+            self._send_event(ws, sender, frames, of_type, size, scheduled_at)
+        )
         return True
 
     async def _send_event(
@@ -573,12 +605,14 @@ class GatewayServer:
         frames: list[Frame],
         of_type: str,
         size: int,
+        scheduled_at: float,
     ) -> None:
         # Keep all fragments adjacent for clients reassembling one event at a time.
         try:
             async with sender.lock:
                 if not sender.recycling and ws in self._ws_to_client:
-                    await self._send_frames(ws, frames, of_type)
+                    if await self._send_frames(ws, frames, of_type):
+                        _ws_delivery.observe(perf_counter() - scheduled_at)
         finally:
             sender.pending_bytes -= size
 
@@ -618,11 +652,16 @@ class GatewayServer:
         log.info(f"Client disconnected: {client_id} ({reason})")
         return client_id
 
-    async def _recycle_client(self, ws: WebSocket, reason: str) -> None:
+    async def _recycle_client(
+        self, ws: WebSocket, reason: _RecycleReason, *, detail: str | None = None
+    ) -> None:
         """回收慢/死消费者：先注销（投递立即停止），再尽力关闭连接。"""
-        client_id = await self.drop_client(ws, reason=reason)
+        client_id = await self.drop_client(
+            ws, reason=detail if detail is not None else reason
+        )
         if client_id is None:
             return
+        _ws_clients_recycled.inc(reason=reason)
         try:
             await asyncio.wait_for(
                 ws.close(code=1013, reason="slow consumer"),
@@ -635,28 +674,33 @@ class GatewayServer:
 
     async def _send_frames(
         self, ws: WebSocket, frames: list[Frame], of_type: str
-    ) -> None:
-        """一个事件的投递单元：同一事件的帧在**同一个 task 内**按序发出。
+    ) -> bool:
+        """同一个 task 按序发送事件的全部帧，返回是否完整写出。
 
-        硬上限（16 MiB，= 客户端单帧上限）是最终契约：任何仍超限的帧在这里
-        被拦截丢弃 + 一行 WARN（应用层照常 emit，丢的只是这一帧；不新增计数
-        指标）。切分正常时每帧 ≤ 软上限，本分支是安全网而非控制流。
+        硬上限（16 MiB，= 客户端单帧上限）是最终契约：异常超限帧在这里丢弃，
+        同一事件的剩余帧照常发送。切分正常时每帧 ≤ 软上限。
 
         客户端被回收后（写超时 / 写失败）立即停止剩余帧——不产生二次回收、
         不产生重复失败日志。
         """
         client_id = self._ws_to_client.get(ws, "unknown")
+        complete = True
         for frame in frames:
             if frame.size > HARD_LIMIT_BYTES:
+                complete = False
+                record_error("ws", "frame_oversized")
                 log.warning(
                     f"Dropping oversized frame for client {client_id}: "
                     f"type={of_type} size={frame.size} > {HARD_LIMIT_BYTES}"
                 )
                 continue
-            if not await self._send_text(ws, frame.text):
-                return
+            if not await self._send_text(ws, frame.text, size=frame.size):
+                return False
+        return complete
 
-    async def _send_text(self, ws: WebSocket, data: str) -> bool:
+    async def _send_text(
+        self, ws: WebSocket, data: str, *, size: int | None = None
+    ) -> bool:
         """异步发送文本到 ws——有界等待，超时/失败即回收该客户端。
 
         投递模型未变（每事件一次 create_task，帧逐次发送）。这里的上界是
@@ -673,16 +717,20 @@ class GatewayServer:
         """
         try:
             await asyncio.wait_for(ws.send_text(data), timeout=WRITE_TIMEOUT_SECONDS)
-            return True
         except TimeoutError:
             log.error(
                 f"Dropping slow client: send blocked for >{WRITE_TIMEOUT_SECONDS:.0f}s"
             )
             await self._recycle_client(
-                ws, f"write timeout after {WRITE_TIMEOUT_SECONDS:.0f}s"
+                ws,
+                "write_timeout",
+                detail=f"write timeout after {WRITE_TIMEOUT_SECONDS:.0f}s",
             )
             return False
         except Exception as e:
             log.error(f"Failed to send to client: {e}")
-            await self._recycle_client(ws, f"send failed: {e}")
+            await self._recycle_client(ws, "send_failed", detail=f"send failed: {e}")
             return False
+        _ws_outbound_bytes.inc(len(data.encode("utf-8")) if size is None else size)
+        _ws_outbound_frames.inc()
+        return True

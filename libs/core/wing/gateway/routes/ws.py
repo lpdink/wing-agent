@@ -25,6 +25,7 @@ import json
 import uuid
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
 
 from wing.common.logger import log
 from wing.common.utils import InvalidInputError, validate_request_id
@@ -38,6 +39,7 @@ from wing.request_context import (
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
 from wing.gateway.frames import build_frames
 from wing.gateway.protocol import ClientRequest, ConnectResponse, ToolCallResult
+from wing.telemetry.errors import record_error
 from wing.tool_registry import DEFAULT_NAMESPACE
 
 router = APIRouter()
@@ -118,6 +120,7 @@ async def handle_ws(ws: WebSocket) -> None:
             try:
                 payload = json.loads(data)
             except json.JSONDecodeError as e:
+                record_error("ws", "invalid_frame")
                 log.error(f"Invalid JSON frame from {client_id}: {e}")
                 continue
 
@@ -161,6 +164,11 @@ async def handle_ws(ws: WebSocket) -> None:
                         origin_session_id=req.origin_session_id,
                     )
             except Exception as e:
+                if token is None and (
+                    not isinstance(payload, dict)
+                    or isinstance(e, (ValidationError, InvalidInputError))
+                ):
+                    record_error("ws", "invalid_frame")
                 log.error(f"Failed to handle request: {e}")
                 # 错误帧携带**帧层关联上下文**：ClientRequest 帧在上面的
                 # set_request_context 里设过 session / request 归属，这里原样带上

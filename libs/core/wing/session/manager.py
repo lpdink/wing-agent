@@ -56,6 +56,7 @@ from wing.store import (
     SessionSummary,
     validate_file_name,
 )
+from wing.telemetry.registry import registry
 
 from .fork import _copy_session_media, _fork_slice, _remap_record_uuids
 from .model_binding import resolve_model_binding
@@ -63,6 +64,20 @@ from .override import AgentOverride, validate_override_utf8
 from .session import Session, tool_refs, validate_media_refs, validate_tool_refs
 from .tags import PIN_TAG, TagMutation, apply_tag_ops, sanitize_tag_meta, sanitize_tags
 from .template import AgentTemplate, AgentTemplateManager
+
+
+_sessions_evicted = registry.counter(
+    "wing_sessions_evicted_total", "Sessions evicted from memory", ("reason",)
+)
+_sessions_archived = registry.counter(
+    "wing_sessions_archived_total", "Sessions moved into the archive", ("trigger",)
+)
+_session_hydrations = registry.counter(
+    "wing_session_hydrations_total", "Sessions loaded into memory by resume"
+)
+_session_hydration = registry.histogram(
+    "wing_session_hydration_seconds", "Time to load and register a resumed session"
+)
 
 
 class SessionArchivedError(Exception):
@@ -571,6 +586,7 @@ class SessionManager:
                 existing.apply_resume_override(agent_override)
             return existing
 
+        started = time.perf_counter()
         metadata = store.load_metadata(resolved)
 
         # metadata 是模板的唯一来源：template_name > 默认
@@ -595,6 +611,8 @@ class SessionManager:
         if agent_override is not None:
             session.apply_resume_override(agent_override)
         self._register(session)
+        _session_hydration.observe(time.perf_counter() - started)
+        _session_hydrations.inc()
         log.info(f"Session resumed: {resolved}")
         return session
 
@@ -965,6 +983,13 @@ class SessionManager:
         session.detach()
         self._sessions.pop(session_id, None)
         self._last_active.pop(session_id, None)
+        if reason.startswith("idle ") or reason == "idle":
+            eviction_reason = "idle"
+        elif reason in ("released", "archived"):
+            eviction_reason = reason
+        else:
+            eviction_reason = "other"
+        _sessions_evicted.inc(reason=eviction_reason)
         self._teardowns.add(task)
         task.add_done_callback(self._teardowns.discard)
         if session.materialized:
@@ -1089,7 +1114,9 @@ class SessionManager:
             if self._archive_notification_pending:
                 self._archive_changed()
 
-    def archive_session(self, session_id: str) -> tuple[bool, str]:
+    def archive_session(
+        self, session_id: str, *, automatic: bool = False
+    ) -> tuple[bool, str]:
         """把会话移入归档区（幂等；用户显式动作 / sweep 共用本入口）。
 
         归档区是**冷存储**：归档后的会话从列表消失、不可解析（resume / send /
@@ -1162,6 +1189,7 @@ class SessionManager:
         self._list_changed(resolved_id)
         self._archive_changed()
         CacheStore(resolved_id).clear()
+        _sessions_archived.inc(trigger="auto" if automatic else "manual")
         log.info(f"Session archived: {resolved_id}")
         return True, "archived"
 
@@ -1300,7 +1328,7 @@ class SessionManager:
                 try:
                     if not self._still_stale(store, session_id, idle_days):
                         continue  # 期间被交互 / 被打了 pin / 已消失 / 已归档
-                    changed, _ = self.archive_session(session_id)
+                    changed, _ = self.archive_session(session_id, automatic=True)
                     if changed:
                         archived.append(session_id)
                 except (LookupError, RuntimeError) as e:
