@@ -71,6 +71,22 @@ def test_counter_rejects_decreasing_or_nan_updates():
     assert "\nrequests_total 5\n" in reg.render()
 
 
+def test_integer_updates_keep_precision_between_snapshots():
+    reg = Registry()
+    counter = reg.counter("requests_total", "Requests")
+    gauge = reg.gauge("resources", "Resources")
+    counter.inc(2**53)
+    gauge.set(2**53)
+
+    for offset in range(1, 5):
+        counter.inc()
+        gauge.add(1)
+        projected = int(float(2**53 + offset))
+        text = reg.render()
+        assert f"\nrequests_total {projected}\n" in text
+        assert f"\nresources {projected}\n" in text
+
+
 @pytest.mark.parametrize(
     "bounds", [(), (1, 1), (2, 1), (1, float("inf")), (float("nan"),)]
 )

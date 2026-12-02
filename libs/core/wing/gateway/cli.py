@@ -12,7 +12,7 @@ Gateway CLI——启动 WebSocket 服务器。
 （TLS 交给反向代理）；本入口只做 host / port 覆盖与进程内启动。
 
 **降级启动**：配置缺失 / 非法不再让进程退出——`boot_config()` 永不抛，
-配置不可用时打印修复横幅并让网关以 **setup mode** 起来（只服务设置端点，其余 503），
+配置不可用时打印修复横幅，网关以 **setup mode** 启动并按 `setup_guard.py` 的白名单放行请求。
 保存出合法配置后由 `GatewayServer` 就地转入正常模式（不重启进程）。
 """
 

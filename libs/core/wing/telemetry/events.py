@@ -269,7 +269,11 @@ _installed = False
 
 
 def install(*, identity: ModelIdentity) -> None:
-    """Subscribe once per process at the composition root, across gateway shutdowns."""
+    """Bind the identity projection on the first process-wide install.
+
+    Gateway shutdown keeps the subscription. Reattaching after uninstall reuses
+    the original recorder and its identity projection.
+    """
     global _recorder, _installed
     if _installed:
         return

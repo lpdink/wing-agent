@@ -161,6 +161,26 @@ def test_provider_token_deltas_keep_valid_kinds_after_outliers(metrics, wing_war
     )
 
 
+def test_llm_tokens_accumulate_small_counts_after_float64_integer_boundary(metrics):
+    registry, recorder = metrics
+    event = LLMCallMetricsEvent(
+        provider="primary",
+        model="test-model",
+        prompt_tokens=2**53,
+        completion_tokens=7,
+        cached_tokens=0,
+        first_chunk_rt_ms=20,
+        tokens_per_sec=0,
+    )
+    recorder.on_event(event)
+    for _ in range(4):
+        recorder.on_event(event.model_copy(update={"prompt_tokens": 1}))
+    text = registry.render()
+    labels = 'provider="primary",model="test-model"'
+    assert f'wing_llm_tokens_total{{{labels},kind="prompt"}} {2**53 + 4}\n' in text
+    assert f'wing_llm_tokens_total{{{labels},kind="completion"}} 35\n' in text
+
+
 def test_streaming_deltas_and_compaction_leave_metrics_unchanged(metrics):
     registry, recorder = metrics
     before = registry.render()

@@ -129,7 +129,7 @@ class _Family[T]:
             self._warned_invalid_labels = False
 
 
-class _Scalar(_Family[float]):
+class _Scalar(_Family[int | float]):
     def __init__(
         self,
         name: str,
@@ -150,12 +150,10 @@ class _Scalar(_Family[float]):
         self._collect = collect
         self._has_callback = read is not None or collect is not None
 
-    def _update(self, value: float, labels: dict[str, str], *, add: bool) -> None:
+    def _update(self, value: int | float, labels: dict[str, str], *, add: bool) -> None:
         key = self._key(labels) if labels or self._labels else ()
         if self._has_callback:
             raise ValueError(f"{self.name} is supplied by a scrape callback")
-        if type(value) is not float:
-            value = float(value)
         if self._kind == "counter" and not value >= 0:
             raise ValueError("Counter increments must be nonnegative")
         with self._lock:
@@ -187,7 +185,8 @@ class _Scalar(_Family[float]):
                 collector_errors.inc(collector=self.name)
             return ()
         with self._lock:
-            return tuple(self._series.items())
+            rows = tuple(self._series.items())
+        return ((key, float(value)) for key, value in rows)
 
     def _collect_snapshot(self, collector_errors: Counter) -> Iterable[_ScalarSample]:
         assert self._collect is not None
@@ -227,7 +226,7 @@ class Counter(_Scalar):
             raise ValueError(f"Counter name must end with _total: {name!r}")
         super().__init__(name, doc, labels, ("self", "amount"), read)
 
-    def inc(self, amount: float = 1.0, **labels: str) -> None:
+    def inc(self, amount: int | float = 1, **labels: str) -> None:
         self._update(amount, labels, add=True)
 
 
@@ -248,7 +247,7 @@ class Gauge(_Scalar):
     def set(self, value: float | int, **labels: str) -> None:
         self._update(value, labels, add=False)
 
-    def add(self, delta: float, **labels: str) -> None:
+    def add(self, delta: int | float, **labels: str) -> None:
         self._update(delta, labels, add=True)
 
 

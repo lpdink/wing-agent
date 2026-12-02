@@ -35,7 +35,7 @@ from wing.request_context import session_context
 from wing.schema import LLMResponse, LLMUsage, Message, TextBlock, ToolError
 from wing.session import SessionManager
 from wing.store import FileSessionStore, HistoryWriteUncertain, SessionMetadata
-from wing.telemetry.registry import registry
+from wing.telemetry.registry import Registry, registry
 from wing.wake import WakeService
 from wing.wake.ports import WakePorts
 from wing.wake.scheduler import TriggerSource, WakeScheduler
@@ -209,36 +209,52 @@ async def test_manual_compaction_records_usage_and_application(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("prompt_tokens", "counted_prompt"),
-    [(2**31, 2**31), (10**309, 0)],
-    ids=["above-former-limit", "float-overflow"],
+    ("prompt_counts", "counted_prompt"),
+    [
+        ((2**31,), 2**31),
+        ((10**309,), 0),
+        ((2**53, 1, 1, 1, 1), 2**53 + 4),
+    ],
+    ids=["above-former-limit", "float-overflow", "exact-integer-accumulation"],
 )
 async def test_compaction_records_provider_token_kinds_independently(
-    tmp_path: Path, prompt_tokens: int, counted_prompt: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_counts: tuple[int, ...],
+    counted_prompt: int,
 ):
+    isolated = Registry()
+    family = "wing_compaction_tokens_total"
+    monkeypatch.setattr(
+        "wing.context.manager._compaction_tokens",
+        isolated.counter(family, "Tokens used by compaction calls", ("mode", "kind")),
+    )
     cm = make_cm(tmp_path, compactor=Compactor(200, 50))
     cm.add_message(Message(role="user", content="hello"))
     provider = openai_provider("compaction")
     await provider._client.aclose()
     payload = {
         "choices": [{"message": {"content": "<summary>compressed</summary>"}}],
-        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 7},
+        "usage": {"prompt_tokens": 0, "completion_tokens": 7},
     }
     async with httpx.AsyncClient(
         base_url="https://api.example.com",
         transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)),
     ) as client:
         provider._client = client
-        before = _samples()
-        assert await cm.do_manual_compact("m", provider, list) == (prompt_tokens, 7)
+        for prompt_tokens in prompt_counts:
+            payload["usage"] = {"prompt_tokens": prompt_tokens, "completion_tokens": 7}
+            assert await cm.do_manual_compact("m", provider, list) == (prompt_tokens, 7)
     assert "compressed" in (cm.get_context_window()[0].content or "")
+    text = isolated.render()
+    prompt_sample = f'{family}{{mode="manual",kind="prompt"}}'
+    if counted_prompt:
+        assert f"\n{prompt_sample} {counted_prompt}\n" in text
+    else:
+        assert f"\n{prompt_sample} " not in text
     assert (
-        _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="prompt"}')
-        == counted_prompt
-    )
-    assert (
-        _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="completion"}')
-        == 7
+        f'\n{family}{{mode="manual",kind="completion"}} {7 * len(prompt_counts)}\n'
+        in text
     )
 
 

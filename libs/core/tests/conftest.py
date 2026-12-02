@@ -67,7 +67,7 @@ def _install_wing() -> None:
     SessionManager / AgentTemplate（不经 WingRuntime），必须在此完成与
     `WingRuntime.__init__` 相同的装配。
       - `import wing.tools` 注册内置工具。
-      - `wing.audit.install()` 和 `wing.telemetry.events.install()` 订阅 EventBus。
+      - `wing.audit.install()` 和 `wing.telemetry.events.install(identity=...)` 订阅 EventBus。
     """
     import wing.tools  # noqa: F401 — 导入触发装饰器注册
     from wing.audit import install as install_audit

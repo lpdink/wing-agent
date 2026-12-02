@@ -115,11 +115,12 @@ telemetry）报告「退避前失败」与「最终失败」，由 `telemetry/ev
 
 带 `provider,model` 的四个 LLM 指标族共用一套身份投影。provider 取当前配置已声明的名称，
 model 取该 provider 已声明的 id 或调用名。未声明的维度归入 `other`。
+判定在记录事件时读取当前声明。已累计序列及其占用的配额跨热重载保留到进程结束。
 
 成功轮次中，每次调用正常完成且只报告一帧有效 usage 时，`TurnResultEvent.usage` 与
-`wing_llm_tokens_total` 的同轮用量增量守恒。
-如果某次尝试在 usage 帧之后传输失败，`wing_llm_tokens_total` 仍计入该帧的用量，
-`TurnResultEvent.usage` 只累计返回给回合的用量。这是既有的失败尝试记账边界。
+`wing_llm_tokens_total` 在进程内累计相同的用量，前提是指标序列有配额。抓取差值的精度受 float64 投影约束。
+如果某次尝试在 usage 帧之后传输失败，`wing_llm_tokens_total` 仍接收该帧的有效增量，
+`TurnResultEvent.usage` 只累计返回给回合的用量。
 
 ### 上下文压缩
 
@@ -129,8 +130,10 @@ model 取该 provider 已声明的 id 或调用名。未声明的维度归入 `o
 | `wing_compaction_duration_seconds` | histogram `mode` | 压缩调用耗时，包括异常和取消路径 |
 | `wing_compaction_tokens_total` | counter `mode,kind`(prompt/completion) | 压缩调用自身报告的 token 成本。手动 `compact_done` 事件的 `original_tokens` / `compressed_tokens` 同样取调用的 prompt / completion 用量 |
 
-`wing_llm_tokens_total` 和 `wing_compaction_tokens_total` 只累计 `(0, 2**53]` 内的整数增量，
-这是 float64 能连续精确表示整数的范围。零用量跳过，超出值域的非零用量跳过并记 WARN。
+`wing_llm_tokens_total` 和 `wing_compaction_tokens_total` 的单帧增量限于 `(0, 2**53]` 内的整数，
+这是 float64 能连续精确表示正整数的范围。零用量跳过，超出值域的非零用量跳过并记 WARN。
+两个指标在进程内以整数精确累加。抓取时将累计值投影为 float64，无法精确表示的样本按线格式
+精度舍入，内部累计保留精确值。
 
 ### LLM 失败面（抛出点标记 + with_retry observer）
 
