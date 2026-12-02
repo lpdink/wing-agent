@@ -741,9 +741,7 @@ async def test_compact_token_baseline_survives_restart(probe: Probe) -> None:
     assert (await resumed.info())["context_stats"]["total_tokens"] == (RECOVERED_TOKENS)
 
 
-# ══════════════════════════════════════════════════════════════
-# 切点 = 触发时刻的整窗（600k / 100k 的设计本体）
-# ══════════════════════════════════════════════════════════════
+# ── 切点 = 触发时刻的整窗（600k / 100k 的设计本体） ──────────────
 
 #: 切点场景的私有 model 名。
 CUT_WINDOW_MODEL = "probe/auto-compact-cut-window"
@@ -775,7 +773,11 @@ def _cut_window_script() -> tuple[Turn, ...]:
 
 
 def _trigger_window_contents() -> list[str]:
-    """触发时刻的窗口（第 7 轮组装时）：turn 1 → reply 6 + 本轮输入 turn 7。"""
+    """触发时刻的窗口（第 7 轮组装时）：turn 1 → reply 6 + 本轮输入 turn 7。
+
+    独立写一份期望（不拿剧本自己算）——这是断言的输入，改 `_cut_window_script` 时必须
+    同步改这里。
+    """
     window: list[str] = []
     for index in range(1, CUT_TRIGGER_TURN):
         window.extend([f"turn {index}", f"reply {index}"])
@@ -800,8 +802,8 @@ async def test_cut_is_the_whole_trigger_window(probe: Probe) -> None:
          「摘要节点 + 触发之后新增的那段」——触发时窗口里被摘要的 12 条一条都不在。
          保留区按服务端口径 = 1000 − 600 = 400 = `keep_recent`，不是它的两倍。
 
-    反向的实现（切点按 `total - keep_recent` 往回退，即"压缩时保留一段不摘要"）会在
-    这里失败：压缩请求只剩前 2 条，保留区多出 10 条、翻倍到 800。
+    失败时的两类签名：压缩请求里缺了触发时刻的消息（摘要没覆盖全窗），或换入后的链上
+    还留着触发时窗口里的消息（保留区比 `keep_recent` 大）。
     """
     probe.register(CUT_WINDOW_MODEL, *_cut_window_script())
     session = await probe.session(model=CUT_WINDOW_MODEL)

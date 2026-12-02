@@ -493,8 +493,8 @@ TAIL_CONTEXT_WINDOW = 1000
 TAIL_KEEP_RECENT = 400
 TAIL_COMPACT_WINDOW = TAIL_CONTEXT_WINDOW - TAIL_KEEP_RECENT
 
-#: 各轮服务端回报的 prompt_tokens（**必须增长**：切点锚在相邻两次 usage 之差上，
-#: 恒定值会让所有候选等价、切点退化到窗口头部；见 ``scenarios/test_auto_compact.py``）。
+#: 各轮服务端回报的 prompt_tokens（**必须增长**：两个阈值与换入都锚在它上面；恒定值
+#: 会让 early / apply 同时成立，压缩节奏失真——见 ``scenarios/test_auto_compact.py``）。
 REPLY_ONE_TOKENS = 300
 REPLY_TWO_TOKENS = 900
 PRE_COMPACT_TOKENS = 1200

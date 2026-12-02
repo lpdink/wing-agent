@@ -8,10 +8,9 @@ from typing import AsyncIterator
 import pytest
 
 from _support import default_compactor, make_cm
-from wing.context import Compactor
+from wing.context import Compactor, pick_cut
 from wing.schema import (
     LLMResponse,
-    LLMUsage,
     Message,
     TextBlock,
     ToolCall,
@@ -179,19 +178,10 @@ class TestThresholdMethods:
 # ===================================================================
 # 3. pick_cut —— 触发时刻的整个窗口
 # ===================================================================
-#
-# 换入只能替换被摘要过的区间，所以切点必须是触发时刻窗口的末端：两个阈值之间那
-# keep_recent 是留给异步摘要的余量，换入时"触发之后新增的那段"正好成为保留区。
-# 切点在这里**不按 keep_recent 往回退**——那样保留区会在换入后翻倍、摘要丢掉最新
-# 的一段（判据全文见 docs/dev/compaction.md §2）。
 
 
-def _reply(text: str, prompt_tokens: int) -> Message:
-    return Message(
-        role="assistant",
-        content_blocks=[TextBlock(text=text)],
-        usage=LLMUsage(prompt_tokens=prompt_tokens),
-    )
+def _reply(text: str) -> Message:
+    return Message(role="assistant", content_blocks=[TextBlock(text=text)])
 
 
 def _user(text: str) -> Message:
@@ -200,46 +190,20 @@ def _user(text: str) -> Message:
 
 class TestPickCut:
     def test_summarizes_the_whole_window(self):
-        """600k/100k：触发时把整窗都交给摘要，不留下任何"不摘要"的尾巴。"""
+        """触发时把整窗都交给摘要，不留下任何"不摘要"的尾巴。"""
         messages = [
             _user("u1"),
-            _reply("a1", 100_000),
+            _reply("a1"),
             _user("u2"),
-            _reply("a2", 200_000),
+            _reply("a2"),
             _user("u3"),
-            _reply("a3", 300_000),
-            _user("u4"),
-            _reply("a4", 500_000),
+            _reply("a3"),
         ]
-        assert Compactor(
-            context_window_tokens=600_000, keep_recent_tokens=100_000
-        ).pick_cut(messages) == len(messages)
+        assert pick_cut(messages) == len(messages)
 
-    def test_keep_recent_does_not_move_the_cut(self):
-        """切点与 keep_recent 无关：它只改两个阈值，不改"摘要多少"。"""
-        messages = [_user("u1"), _reply("a1", 1_000), _user("u2"), _reply("a2", 9_000)]
-        cuts = {
-            Compactor(
-                context_window_tokens=10_000, keep_recent_tokens=keep_recent
-            ).pick_cut(messages)
-            for keep_recent in (1_000, 4_000, 8_000)
-        }
-        assert cuts == {len(messages)}
-
-    def test_trailing_unanswered_user_stays_out(self):
-        """末尾那条还没被回答的 user 消息是本轮输入：原话留在链上，不进摘要。"""
-        messages = [
-            _user("u1"),
-            _reply("a1", 1_000),
-            _reply("a2", 9_000),
-            _user("current ask"),
-        ]
-        assert (
-            Compactor(context_window_tokens=10_000, keep_recent_tokens=2_000).pick_cut(
-                messages
-            )
-            == 3
-        )
+    def test_trailing_user_stays_out(self):
+        """末尾那条 user 消息是本轮输入：原话留在链上，不进摘要。"""
+        assert pick_cut([_user("u1"), _reply("a1"), _user("current ask")]) == 2
 
     def test_tool_result_tip_is_summarized(self):
         """轮中触发（末尾是 tool 结果）：整个工具调用对都在区间里，配对构造性闭合。"""
@@ -251,18 +215,12 @@ class TestPickCut:
             ),
             Message(role="tool", content="out", tool_call_id="tc1"),
         ]
-        assert (
-            Compactor(context_window_tokens=10_000, keep_recent_tokens=2_000).pick_cut(
-                messages
-            )
-            == 3
-        )
+        assert pick_cut(messages) == 3
 
     def test_nothing_to_compress(self):
         """窗口只有一条（末尾的）user 消息 / 空窗口：切点 0，本轮零进展。"""
-        c = Compactor(context_window_tokens=10_000, keep_recent_tokens=2_000)
-        assert c.pick_cut([]) == 0
-        assert c.pick_cut([_user("u1")]) == 0
+        assert pick_cut([]) == 0
+        assert pick_cut([_user("u1")]) == 0
 
 
 # ===================================================================

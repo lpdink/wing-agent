@@ -6,8 +6,8 @@ assistant 携带的是**压缩前**窗口的 `prompt_tokens`——那个窗口�
 head。`_last_prompt_tokens` 是 `resolve_context_tokens` 的唯一来源（压缩双阈值 +
 `context_stats` 同源），读到它就等于把压缩前的 window 当成当前 context 大小：
 
-- `need_early_trigger` 假阳性 → 起一次多余的后台压缩，链已被压小、切点落在链尾 →
-  产出「整条链的摘要」；
+- `need_early_trigger` 假阳性 → 起一次多余的后台压缩，链其实已被压小、整窗再被压成
+  一条摘要；
 - 那个值同时 ≥ `context_window_tokens` → `need_apply_compact` 也假阳性 → 下一个请求
   把当时的整条链换成一个摘要节点（用户可感知为「对话被吞掉」）。
 

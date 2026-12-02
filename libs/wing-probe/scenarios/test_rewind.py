@@ -20,6 +20,7 @@ import json
 import pytest
 
 from wing_probe import (
+    PENDING_KEY,
     Probe,
     Session,
     Turn,
@@ -491,6 +492,78 @@ async def test_rewind_keeps_token_baseline_recoverable(probe: Probe) -> None:
     assert info["context_stats"]["total_tokens"] == POST_REWIND_TOKENS, info[
         "context_stats"
     ]
+
+
+#: pending 期间 rewind 场景的私有 model 名。
+PENDING_REWIND_MODEL = "probe/rewind-discards-pending"
+PENDING_REWIND_SUMMARY = "Task: answer the user. State: two turns done."
+
+
+def _summary_looking() -> str:
+    """压缩调用与主调用**共用**的一段文本（两者并发，谁先到假 Provider 不确定）。"""
+    return f"<summary>{PENDING_REWIND_SUMMARY}</summary>"
+
+
+@pytest.mark.probe_env(
+    models=[PENDING_REWIND_MODEL],
+    context_window_tokens=TOKENS_CONTEXT_WINDOW,
+    keep_recent_tokens=TOKENS_KEEP_RECENT,
+)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_rewind_discards_the_pending_compaction(probe: Probe) -> None:
+    """待生效的摘要被 rewind 剪断 → 下一次组装就作废，不让 early 压缩停摆（红线）。
+
+    pending 覆盖触发时刻的整窗，所以任何回退都会把它的区间剪断（`rewind` 用父节点的
+    副本替换父节点，被摘要的末端随之离链）。它永远不会再生效，但换入判定要等窗口涨到
+    `context_window`——在那之前"有 pending 就提前返回"的组装路径会一直挡着新的 early
+    压缩，于是回退之后这一轮压缩彻底停摆，直到上下文已经顶满窗口。
+
+    WHEN 后台压缩待生效时 rewind，随后两轮重新把口径顶过 early 阈值
+    THEN 第一次组装就丢掉悬空的 pending（aux 清空）；第二次组装按新窗口重新触发压缩
+         （第二次非流式调用），而不是一路空等到 apply 阈值。
+    """
+    script = (
+        Turn.of(text="reply one", usage=Usage(prompt_tokens=300)),
+        Turn.of(text="reply two", usage=Usage(prompt_tokens=900)),
+        Turn.of(text=_summary_looking(), usage=Usage(prompt_tokens=1200)),
+        Turn.of(text=_summary_looking(), usage=Usage(prompt_tokens=1200)),
+        Turn.of(text="reply delta", usage=Usage(prompt_tokens=700)),
+        Turn.of(text=_summary_looking(), usage=Usage(prompt_tokens=800)),
+        Turn.of(text=_summary_looking(), usage=Usage(prompt_tokens=800)),
+    )
+    probe.register(PENDING_REWIND_MODEL, *script)
+    session = await probe.session(model=PENDING_REWIND_MODEL)
+    await session.chat("alpha")
+    await session.chat("beta")
+    await session.chat("gamma")
+    await wait_pending(probe, session)
+
+    # 回退到 "gamma"：回退行是 "reply two" 的副本 —— 被摘要区间的末端（原 "reply two"）
+    # 因此离链，pending 再也不可能换入。
+    gamma = next(
+        target
+        for target in (await session.branches())["targets"]
+        if target["content"] == "gamma"
+    )
+    await session.rewind(gamma["uuid"])
+
+    def compact_calls() -> list:
+        return [
+            request
+            for request in probe.requests_for(PENDING_REWIND_MODEL)
+            if not request.stream
+        ]
+
+    # 回退重置了口径（边界在回退行上），这一轮还没有可采信的 usage → 只丢 pending。
+    await session.chat("delta")
+    assert probe.history(session).aux(PENDING_KEY) is None
+    assert len(compact_calls()) == 1, probe.requests.summary()
+
+    # 这一轮口径 700 跨过 early（600）→ 重新触发压缩（而不是被悬空的 pending 挡住）。
+    await session.chat("epsilon")
+    await wait_pending(probe, session)
+    assert len(compact_calls()) == 2, probe.requests.summary()
 
 
 @pytest.mark.probe_env(models=[ORIGIN_MODEL])

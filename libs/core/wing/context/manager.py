@@ -37,6 +37,7 @@ from .compaction import (
     Compactor,
     LLMMessagesResult,
     PendingCompact,
+    pick_cut,
     resolve_context_tokens,
 )
 from .resources import (
@@ -503,16 +504,19 @@ class ContextManager:
         *,
         next_message: Message | None = None,
     ) -> bool:
+        # 先判区间还在不在，再判阈值：区间被 rewind 剪断之后它永远不会再生效，而
+        # "有 pending 就提前返回"的组装路径会一直挡着新的 early 压缩，直到窗口涨到
+        # apply 阈值才丢弃它——那已经是"在越界上下文上才想起压缩"。
+        end_idx = self._verify_snapshot_valid(messages)
+        if end_idx is None:
+            self._discard_pending_compact()
+            return False
         prospective = (
             [*messages, next_message] if next_message is not None else messages
         )
         if self.compactor is None or not self.compactor.need_apply_compact(
             prospective, server_tokens
         ):
-            return False
-        end_idx = self._verify_snapshot_valid(messages)
-        if end_idx is None:
-            self._discard_pending_compact()
             return False
         tools = current_tools()
         self._apply_pending_compact(messages, end_idx, next_message=next_message)
@@ -532,8 +536,8 @@ class ContextManager:
         model_provider: ModelProvider,
         options: "RequestOptions | None",
     ) -> None:
-        """启动后台异步 compact task（切点判据见 `Compactor.pick_cut`）。"""
-        cut_idx = self.compactor.pick_cut(msgs)
+        """启动后台异步 compact task（切点判据见 `compaction.pick_cut`）。"""
+        cut_idx = pick_cut(msgs)
         if cut_idx == 0:
             return
 

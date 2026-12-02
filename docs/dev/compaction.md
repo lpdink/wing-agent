@@ -18,8 +18,8 @@
 
 `resolve_context_tokens(messages, server_tokens)` 是**唯一**口径：一次请求组装时，最后一条
 可信 assistant 的 `usage.prompt_tokens` 就是"上下文有多大"（服务端说了算），没有才退回
-`TokenCounter`（CJK 0.7 / 非 CJK 0.3 的本地估算）。阈值判定、`/api/session/info` 的
-`context_stats`、自动压缩的两个阈值（触发 / 换入）全部走它——否则会出现"面板显示没超、
+`TokenCounter`（CJK 0.7 / 非 CJK 0.3 的本地估算）。`/api/session/info` 的
+`context_stats` 与自动压缩的两个阈值（触发 / 换入）全部走它——否则会出现"面板显示没超、
 却触发了压缩"。
 
 **可信**的范围由链上的 `usage_boundary_uuid` 界定（`ContextManager._usage_trust_start`）：
@@ -36,9 +36,9 @@
 
 ## 2. 自动压缩的切点：触发时刻的整窗
 
-`Compactor.pick_cut(messages)` 返回保留区起点 = **触发时刻整个窗口的长度**（唯一的例外：
-末尾那条还没被回答的 `user` 消息留在链上，见下）。切点不做任何 token 运算，`keep_recent`
-不参与——它只决定两个阈值。
+`compaction.pick_cut(messages)` 返回保留区起点 = **触发时刻整个窗口的长度**（唯一的例外：
+末尾那条 `user` 消息留在链上，见下）。切点不做任何 token 运算，`keep_recent` 不参与
+——它只决定两个阈值。
 
 为什么必须是整窗：**换入只能替换被摘要过的区间**。摘要在 `window - keep_recent` 触发、
 在 `window` 换入，两者之间新增的那段（按服务端口径正好 `keep_recent`）此刻还不存在、
@@ -47,7 +47,8 @@
 
 ```
 window=600k, keep_recent=100k
-500k  触发：压缩请求 = system + 这 500k 全量          → pending 覆盖 [链首 … 触发时刻链尖]
+500k  触发：压缩请求 = system + 这 500k 全量 + 压缩 prompt
+            → pending 覆盖 [链首 … 触发时刻链尖]（末尾那条用户消息除外，见下）
 600k  换入：摘要节点取代那 500k，保留区 = 后 100k
       → 窗口 ≈ 提示词(SKILL/rules) + 摘要节点 + 100k
 ```
@@ -56,11 +57,13 @@ window=600k, keep_recent=100k
 触发时刻留下的那 `keep_recent` 加上随后新增的 `keep_recent`，窗口稳定在 2×`keep_recent`，
 同时摘要丢掉的是最新（信息量最大）的那一段。红线场景
 `scenarios/test_auto_compact.py::test_cut_is_the_whole_trigger_window` 用 11 轮微缩剧本
-（1000/400）把两个后果都钉死：压缩请求覆盖全窗、换入后触发时窗口里的消息一条不剩。
+（1000/400）把两个后果都钉死：压缩请求覆盖全窗、换入后触发时**被摘要的**消息一条不剩。
 
-- **末尾未回答的 user 消息不进摘要**：它是本轮正在处理的输入，原话留在链上（节点正文的
-  `last-user` 槽另有一份）。除此之外一律进摘要——轮中触发（末尾是 tool 结果）时整个工具
-  调用对都在区间里，配对因此**构造性闭合**，不需要"先切再向后扩展补闭合"的修补。
+- **末尾的 user 消息不进摘要**：正常的请求组装总以它结尾（本轮输入；也可能是工具热切换
+  注入的 System Reminder），原话留在链上。节点正文的 `last-user` 槽取的是**区间内**最后
+  一条用户原话——它不在区间里，所以不在槽里，别把它当副本。除此之外一律进摘要：轮中触发
+  （末尾是 tool 结果）时整个工具调用对都在区间里，配对因此**构造性闭合**，不需要"先切再
+  向后扩展补闭合"的修补。
 - **不需要 usage 锚定的切点运算**：整窗切点与"触发是否用服务端数字"无关，因此不存在
   "按服务端触发、按估算切"的混单位问题（本地估算只在阈值判定上兜底）。已知偏差只是
   **阈值**的偏差：换模型后历史 usage 是旧 tokenizer 的口径（`set_model` 只换阈值、不重置
@@ -69,6 +72,11 @@ window=600k, keep_recent=100k
   的增量超过 `keep_recent`（某一轮突发大量 token），保留区会大于目标值（下一次压缩会把它
   收回去，链始终自洽）；反之若某一轮把窗口一口气顶过 `window`（极端长单轮），压缩请求本身
   可能超出模型窗口——这与"切点"无关，是单轮激增的固有风险。
+- **这份余量同时要装压缩 prompt 与摘要 completion**：压缩请求 ≈ `触发时的口径 + prompt`
+  （≈500 token）。上一条主请求能被上游接受，说明"口径 + 该模型的 max_tokens"还在窗口内，
+  所以常规配置下不会溢出；但 `keep_recent` 配得比 `prompt + max_tokens` 还小的组合（小窗口
+  模型）会让后台压缩每次都被上游拒绝——配置层只校验 `keep_recent < context_window_tokens`
+  （见 `config/problems.py`）。
 
 切点算好之后就固化成 `PendingCompact`（`start_uuid` / `end_uuid` + 摘要正文），由
 `MessageLog` 的 aux 通道以 `pending_compact` 为键保存，文件后端写入会话目录下的

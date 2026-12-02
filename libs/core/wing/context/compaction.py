@@ -267,6 +267,22 @@ def build_compact_node(interval: list[Message], summary: str) -> str:
     )
 
 
+def pick_cut(messages: list[Message]) -> int:
+    """自动压缩的切点：**触发时刻的整个窗口**（返回保留区起点下标；0 = 无可压）。
+
+    换入只能替换**被摘要过的区间**，所以摘要必须覆盖触发时刻的全量窗口。两个阈值
+    （`window - keep_recent` 触发、`window` 换入）之间那段是留给异步摘要的余量，换入时
+    "触发之后新增的那段"正好成为保留区。切点因此不做任何 token 运算，也不看
+    `keep_recent`——判据全文见 `docs/dev/compaction.md` §2。
+
+    末尾那条 user 消息例外：它是本轮正在处理的输入（正常的请求组装总以它结尾），原话
+    留在链上、不进摘要——节点正文的 last-user 槽取的是**区间内**最后一条用户原话，
+    不覆盖它。
+    """
+    head = messages[:-1] if messages and messages[-1].role == "user" else messages
+    return len(head)
+
+
 def resolve_context_tokens(
     messages: list[Message], server_tokens: int | None = None
 ) -> int:
@@ -288,9 +304,8 @@ class Compactor:
       - Early trigger: tokens >= compact_window_tokens → 后台异步压缩
       - Apply:         tokens >= context_window_tokens → 换入预计算结果
 
-    换入只能替换**被摘要过的区间**，所以切点就是触发时刻的整个窗口（见 `pick_cut`）
-    ——两个阈值之间的那 `keep_recent_tokens` 是留给异步摘要的余量，换入时它正好成为
-    保留区。
+    换入只能替换被摘要过的区间：切点由模块级 `pick_cut` 给出（触发时刻的整个窗口），
+    换入时保留区 = 两个阈值之间新增的那段。
     """
 
     # 本 PROMPT 取自 https://github.com/browser-use/agent-sdk（五段式续作摘要模板）。
@@ -392,21 +407,6 @@ class Compactor:
         if match := re.search(pattern, text, re.DOTALL):
             return match.group(1).strip()
         raise RuntimeError("can't extract summary")
-
-    def pick_cut(self, messages: list[Message]) -> int:
-        """自动压缩的切点：**触发时刻的整个窗口**（0 = 本轮压不掉任何东西）。
-
-        换入只能替换被摘要过的区间，所以摘要必须覆盖触发时刻的全量窗口：两个阈值之间
-        的那 `keep_recent_tokens` 是留给异步摘要的余量（触发在 `window - keep_recent`、
-        换入在 `window`），换入时"触发之后新增的那段"正好成为保留区 ≈ `keep_recent`。
-        压缩时按 `total - keep_recent` 留一段不摘要，那段会连同新增内容一起留到换入之后
-        ——保留区翻倍、摘要丢掉最新的一段。
-
-        唯一的例外是末尾那条**还没被回答**的 user 消息：它是本轮正在处理的输入，原话
-        留在链上（节点正文的 last-user 槽另有一份），不随摘要消失。
-        """
-        head = messages[:-1] if messages and messages[-1].role == "user" else messages
-        return len(head)
 
     async def do_compact(
         self,
