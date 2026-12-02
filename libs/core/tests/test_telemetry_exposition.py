@@ -248,3 +248,29 @@ def test_collector_row_protocol_failures_leave_following_rows_intact():
     assert 'rows{key="first"} 1\n' in text
     assert 'rows{key="last"} 4\n' in text
     assert 'wing_metrics_collector_errors_total{collector="rows"} 3\n' in text
+
+
+def test_counter_read_rejects_negative_and_nan_values():
+    reg = Registry()
+    values = iter((-1, nan, 0, 1))
+    reg.counter("cpu_seconds_total", "CPU time", read=lambda: next(values))
+    reg.gauge("temperature", "Temperature", read=lambda: -1)
+
+    first, second, third, fourth = (reg.render() for _ in range(4))
+    for failed_scrape in (first, second):
+        assert "\ncpu_seconds_total " not in failed_scrape
+        assert "\ntemperature -1\n" in failed_scrape
+    assert (
+        'wing_metrics_collector_errors_total{collector="cpu_seconds_total"} 1\n'
+        in first
+    )
+    assert (
+        'wing_metrics_collector_errors_total{collector="cpu_seconds_total"} 2\n'
+        in second
+    )
+    assert "\ncpu_seconds_total 0\n" in third
+    assert "\ncpu_seconds_total 1\n" in fourth
+    assert (
+        'wing_metrics_collector_errors_total{collector="cpu_seconds_total"} 2\n'
+        in fourth
+    )

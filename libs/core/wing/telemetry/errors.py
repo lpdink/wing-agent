@@ -3,7 +3,7 @@
 import logging
 from threading import Lock
 
-from .registry import registry
+from .registry import _plain_text, registry
 
 _KINDS = {
     "tool": frozenset(
@@ -32,6 +32,8 @@ _warned = False
 
 
 def record_error(component: str, kind: str) -> None:
+    component = _plain_text(component)
+    kind = _plain_text(kind)
     kinds = _KINDS.get(component)
     if kinds is not None and kind in kinds:
         _errors.inc(component=component, kind=kind)

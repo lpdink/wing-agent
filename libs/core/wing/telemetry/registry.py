@@ -153,11 +153,11 @@ class _Scalar(_Family[float]):
         collect: _OptionalCollect | None = None,
     ) -> None:
         super().__init__(name, doc, labels, reserved_labels)
-        if read is not None and (labels or collect is not None):
+        if read is not None and (self._labels or collect is not None):
             raise ValueError(
                 "read requires an unlabeled metric and no collect callback"
             )
-        if collect is not None and not labels:
+        if collect is not None and not self._labels:
             raise ValueError("collect requires declared labels")
         self._read = read
         self._collect = collect
@@ -167,8 +167,6 @@ class _Scalar(_Family[float]):
         key = self._key(labels) if labels or self._labels else ()
         if self._has_callback:
             raise ValueError(f"{self.name} is supplied by a scrape callback")
-        if type(value) is not float:
-            value = float(value)
         with self._lock:
             current = self._series.get(key)
             if current is not None:
@@ -190,7 +188,10 @@ class _Scalar(_Family[float]):
             try:
                 value = self._read()
                 if value is not None:
-                    return (((), _collector_number(value)),)
+                    value = _collector_number(value)
+                    if self._kind == "counter" and not value >= 0:
+                        raise ValueError("Counter readings must be nonnegative")
+                    return (((), value),)
             except Exception:
                 collector_errors.inc(collector=self.name)
             return ()
@@ -251,6 +252,8 @@ class Counter(_Scalar):
         super().__init__(name, doc, labels, ("self", "amount"), read)
 
     def inc(self, amount: float = 1.0, **labels: str) -> None:
+        if type(amount) is not float:
+            amount = float(amount)
         if not amount >= 0:
             raise ValueError("Counter increments must be nonnegative")
         self._update(amount, labels, add=True)
@@ -271,10 +274,10 @@ class Gauge(_Scalar):
         super().__init__(name, doc, labels, ("self", "value", "delta"), read, collect)
 
     def set(self, value: float | int, **labels: str) -> None:
-        self._update(value, labels, add=False)
+        self._update(float(value), labels, add=False)
 
     def add(self, delta: float, **labels: str) -> None:
-        self._update(delta, labels, add=True)
+        self._update(float(delta), labels, add=True)
 
 
 @dataclass

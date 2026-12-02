@@ -62,10 +62,17 @@ def test_updates_require_exact_declared_label_keys():
 
 
 def test_counter_rejects_decreasing_or_nan_updates():
-    counter = Counter("requests_total", "Requests")
-    for amount in (-1, float("nan")):
+    class NegativeOnConversion(float):
+        def __float__(self):
+            return -2.0
+
+    reg = Registry()
+    counter = reg.counter("requests_total", "Requests")
+    counter.inc(5)
+    for amount in (-1, float("nan"), NegativeOnConversion(1)):
         with pytest.raises(ValueError, match="nonnegative"):
             counter.inc(amount)
+    assert "\nrequests_total 5\n" in reg.render()
 
 
 @pytest.mark.parametrize(
@@ -246,3 +253,16 @@ def test_bad_utf8_is_rejected_before_quota_accounting(kind, caplog):
         f"Metric {name} rejected a label that is not valid UTF-8",
         f"Metric {name} reached its 512 series limit",
     ]
+
+
+def test_callback_mode_uses_the_normalized_label_declaration():
+    class Labels(tuple):
+        def __iter__(self):
+            return iter(("scope",))
+
+    reg = Registry()
+    labels = Labels()
+    with pytest.raises(ValueError, match="read requires an unlabeled metric"):
+        reg.gauge("ready", "Ready", labels, read=lambda: 1)
+    reg.gauge("ready", "Ready", labels, collect=lambda: [(("local",), 1)])
+    assert 'ready{scope="local"} 1\n' in reg.render()

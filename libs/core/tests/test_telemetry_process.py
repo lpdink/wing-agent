@@ -141,3 +141,29 @@ def test_error_vocabulary_filters_unknown_pairs(monkeypatch, caplog):
     assert caplog.messages == [
         "Ignoring an unregistered telemetry error component or kind"
     ]
+
+
+def test_error_vocabulary_checks_the_normalized_text(monkeypatch, caplog):
+    from wing.telemetry import Registry, errors
+
+    class CaseInsensitiveText(str):
+        def __hash__(self):
+            return hash(self.casefold())
+
+        def __eq__(self, other):
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+    reg = Registry()
+    counter = reg.counter("wing_errors_total", "Errors", ("component", "kind"))
+    monkeypatch.setattr(errors, "_errors", counter)
+    monkeypatch.setattr(errors, "_warned", False)
+    errors.record_error(CaseInsensitiveText("TOOL"), "exception")
+    errors.record_error("tool", CaseInsensitiveText("EXCEPTION"))
+    errors.record_error(CaseInsensitiveText("tool"), CaseInsensitiveText("exception"))
+
+    text = reg.render()
+    assert text.count("\nwing_errors_total{") == 1
+    assert 'wing_errors_total{component="tool",kind="exception"} 1\n' in text
+    assert caplog.messages == [
+        "Ignoring an unregistered telemetry error component or kind"
+    ]
