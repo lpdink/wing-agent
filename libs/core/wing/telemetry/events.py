@@ -93,7 +93,7 @@ _MARKED_LLM_ERRORS = frozenset(
 
 def classify_llm_error(exc: Exception) -> str:
     error_class = getattr(exc, "error_class", None)
-    if isinstance(error_class, str) and error_class in _MARKED_LLM_ERRORS:
+    if error_class in _MARKED_LLM_ERRORS:
         return error_class
 
     status = getattr(exc, "status_code", None)
@@ -244,14 +244,14 @@ class MetricsRecorder:
         self._tool_duration.observe(event.duration_ms / 1000, tool=tool)
 
     def on_retry(self, subject: str, exc: Exception, exhausted: bool) -> None:
-        if not isinstance(subject, LLMRetryStage):
+        if subject not in LLMRetryStage:
             return
         if not exhausted:
-            self._llm_retries.inc(stage=subject.value)
+            self._llm_retries.inc(stage=subject)
             return
         error_class = classify_llm_error(exc)
         # Generation owns response validation. Provider retries own request failures.
-        if subject is LLMRetryStage.TRANSPORT or error_class == "invalid_generation":
+        if subject == LLMRetryStage.TRANSPORT or error_class == "invalid_generation":
             self._llm_errors.inc(**{"class": error_class})
 
 

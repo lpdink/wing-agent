@@ -983,7 +983,7 @@ class SessionManager:
         session.detach()
         self._sessions.pop(session_id, None)
         self._last_active.pop(session_id, None)
-        if reason.startswith("idle ") or reason == "idle":
+        if reason.startswith("idle "):
             eviction_reason = "idle"
         elif reason in ("released", "archived"):
             eviction_reason = reason

@@ -160,7 +160,7 @@ async def test_auto_compaction_reports_result_and_usage(
 
 @pytest.mark.parametrize(
     ("prompt_tokens", "valid_summary", "counted_prompt"),
-    [(23, True, 23), (10**309, True, 0), (-1, True, 0), (23, False, 23)],
+    [(23, True, 23), (-1, True, 0), (23, False, 23)],
 )
 @pytest.mark.asyncio
 async def test_manual_compaction_records_usage_and_application(
@@ -200,34 +200,27 @@ async def test_manual_compaction_records_usage_and_application(
 
 
 @pytest.mark.asyncio
-async def test_extreme_compaction_usage_keeps_counter_usable(tmp_path: Path):
+async def test_compaction_survives_usage_callback_failure(tmp_path: Path, monkeypatch):
     cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    cm.add_message(Message(role="user", content="hello"))
     provider = MagicMock(spec=ModelProvider)
-    inputs = (10**308, 10**308, 45)
-    usage_values = iter(inputs)
+    usage = LLMUsage(prompt_tokens=45, completion_tokens=7)
+    record_usage = MagicMock(side_effect=RuntimeError("observer failed"))
+    monkeypatch.setattr("wing.context.manager._record_compaction_tokens", record_usage)
 
     async def generate(*args: Any, **kwargs: Any):
         yield LLMResponse(
             content="<summary>compressed</summary>",
-            usage=LLMUsage(prompt_tokens=next(usage_values), completion_tokens=7),
+            usage=usage,
         )
 
     provider.generate = generate
     before = _samples()
-    for tokens in inputs:
-        cm.add_message(Message(role="user", content="hello"))
-        assert await cm.do_manual_compact("m", provider, list) == (tokens, 7)
-        assert "compressed" in (cm.get_context_window()[0].content or "")
+    assert await cm.do_manual_compact("m", provider, list) == (45, 7)
+    assert "compressed" in (cm.get_context_window()[0].content or "")
+    record_usage.assert_called_once_with("manual", usage)
     assert (
-        _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="prompt"}')
-        == 45
-    )
-    assert (
-        _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="completion"}')
-        == 21
-    )
-    assert (
-        _delta(before, 'wing_compactions_total{mode="manual",outcome="applied"}') == 3
+        _delta(before, 'wing_compactions_total{mode="manual",outcome="applied"}') == 1
     )
 
 
@@ -421,7 +414,7 @@ async def test_background_job_latest_duration_and_success(monkeypatch):
             raise RuntimeError("failed")
 
     scheduler = BackgroundScheduler(clock=lambda: clock)
-    scheduler.add_job("session-catalog", 10, callback, initial_delay_seconds=0)
+    scheduler.add_job("test-periodic-job", 10, callback, initial_delay_seconds=0)
     monkeypatch.setattr(
         "wing.background.time",
         MagicMock(
@@ -431,9 +424,9 @@ async def test_background_job_latest_duration_and_success(monkeypatch):
     before = _samples()
     await scheduler._run_due_jobs()
     success = (
-        'wing_background_job_last_success_timestamp_seconds{job="session-catalog"}'
+        'wing_background_job_last_success_timestamp_seconds{job="test-periodic-job"}'
     )
-    duration = 'wing_background_job_duration_seconds{job="session-catalog"}'
+    duration = 'wing_background_job_duration_seconds{job="test-periodic-job"}'
     assert _samples()[success] == 1700000000
     assert _samples()[duration] == 1
     succeeded = False
@@ -442,20 +435,9 @@ async def test_background_job_latest_duration_and_success(monkeypatch):
     assert _samples()[success] == 1700000000
     assert _samples()[duration] == 2
     assert (
-        _delta(before, 'wing_background_job_failures_total{job="session-catalog"}') == 1
+        _delta(before, 'wing_background_job_failures_total{job="test-periodic-job"}')
+        == 1
     )
-
-
-@pytest.mark.asyncio
-async def test_background_job_custom_name_stays_out_of_metrics():
-    ran = []
-    scheduler = BackgroundScheduler(clock=lambda: 0)
-    scheduler.add_job(
-        "custom/user job", 10, lambda: ran.append(True), initial_delay_seconds=0
-    )
-    await scheduler._run_due_jobs()
-    assert ran == [True]
-    assert not any('job="custom/user job"' in sample for sample in _samples())
 
 
 def test_event_bus_metrics_preserve_routing_and_subscriber_isolation():
@@ -518,7 +500,7 @@ async def test_ws_recycling_counts_once_with_bounded_reason(
                 if reason == "write_timeout"
                 else RuntimeError("private error text")
             )
-            assert not await server._send_text(ws, "a")
+            assert not await server._send_text(ws, "a", size=1)
         with pytest.raises(ToolError) as error:
             await asyncio.wait_for(in_flight, timeout=3)
         assert str(error.value) == f"remote tool call aborted: {detail}"

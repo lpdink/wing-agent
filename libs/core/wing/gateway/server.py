@@ -698,9 +698,7 @@ class GatewayServer:
                 return False
         return complete
 
-    async def _send_text(
-        self, ws: WebSocket, data: str, *, size: int | None = None
-    ) -> bool:
+    async def _send_text(self, ws: WebSocket, data: str, *, size: int) -> bool:
         """异步发送文本到 ws——有界等待，超时/失败即回收该客户端。
 
         投递模型未变（每事件一次 create_task，帧逐次发送）。这里的上界是
@@ -731,6 +729,6 @@ class GatewayServer:
             log.error(f"Failed to send to client: {e}")
             await self._recycle_client(ws, "send_failed", detail=f"send failed: {e}")
             return False
-        _ws_outbound_bytes.inc(len(data.encode("utf-8")) if size is None else size)
+        _ws_outbound_bytes.inc(size)
         _ws_outbound_frames.inc()
         return True

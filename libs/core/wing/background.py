@@ -27,7 +27,6 @@ from typing import Any
 from wing.common.logger import log
 from wing.telemetry.registry import registry
 
-_METRIC_JOBS = frozenset({"session-eviction", "session-archive", "session-catalog"})
 _job_failures = registry.counter(
     "wing_background_job_failures_total",
     "Background job executions that failed",
@@ -54,8 +53,6 @@ class _Job:
     interval: float
     callback: JobCallback
     next_run: float
-    last_duration: float | None = None
-    last_success: float | None = None
 
 
 class BackgroundScheduler:
@@ -191,7 +188,6 @@ class BackgroundScheduler:
                 continue
             # 先排下一次（即使本次失败也不进入忙循环）
             job.next_run = now + job.interval
-            export_metrics = job.name in _METRIC_JOBS
             started = time.perf_counter()
             try:
                 result = job.callback()
@@ -199,14 +195,9 @@ class BackgroundScheduler:
                     await result
             except Exception:
                 duration = time.perf_counter() - started
-                if export_metrics:
-                    _job_failures.inc(job=job.name)
+                _job_failures.inc(job=job.name)
                 log.exception(f"Background job '{job.name}' failed")
             else:
                 duration = time.perf_counter() - started
-                job.last_success = time.time()
-                if export_metrics:
-                    _job_last_success.set(job.last_success, job=job.name)
-            job.last_duration = duration
-            if export_metrics:
-                _job_duration.set(job.last_duration, job=job.name)
+                _job_last_success.set(time.time(), job=job.name)
+            _job_duration.set(duration, job=job.name)

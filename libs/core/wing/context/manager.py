@@ -68,8 +68,6 @@ _compaction_duration = registry.histogram(
 _compaction_tokens = registry.counter(
     "wing_compaction_tokens_total", "Tokens used by compaction calls", ("mode", "kind")
 )
-# Keep individual provider samples well below the float counter's 2**53 precision limit.
-_MAX_COMPACTION_TOKENS_PER_CALL = 2**31 - 1
 
 
 def record_manual_compaction_failure() -> None:
@@ -81,7 +79,7 @@ def _record_compaction_tokens(mode: str, usage: LLMUsage) -> None:
         ("prompt", usage.prompt_tokens),
         ("completion", usage.completion_tokens),
     ):
-        if 0 <= tokens <= _MAX_COMPACTION_TOKENS_PER_CALL:
+        if tokens > 0:
             _compaction_tokens.inc(tokens, mode=mode, kind=kind)
 
 
