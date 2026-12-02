@@ -522,8 +522,8 @@ async def test_fork_inside_retained_tail_keeps_token_baseline(probe: Probe) -> N
     换入时刻的链尖（边界）落在 fork 点之后 → 指向前缀之外 → 钉到前缀末条记录
     （= 子会话活跃链尖）→ 一条都不采信。
     """
-    # 口径：300 → 900 跨过 early（600），1200 跨过 apply（1000）；切点是触发时刻的
-    # 整窗（"alpha" 到 "reply two"），保留区 = 触发之后新增的 turn。
+    # 口径：300 → 900 跨过 early（600），1200 跨过 apply（1000）；切点停在触发那次
+    # 测量的末端（"beta"），"reply two" 的正文与之后的 turn 都留在链上。
     script = (
         Turn.of(text="reply one", usage=Usage(prompt_tokens=REPLY_ONE_TOKENS)),
         Turn.of(text="reply two", usage=Usage(prompt_tokens=REPLY_TWO_TOKENS)),
@@ -550,6 +550,7 @@ async def test_fork_inside_retained_tail_keeps_token_baseline(probe: Probe) -> N
     source = probe.history(session)
     assert [message["content"] for message in source.messages()] == [
         compact_node_text(COMPACT_TAIL_FORK_SUMMARY, last_user="beta"),
+        "reply two",
         "gamma",
         f"<summary>{COMPACT_TAIL_FORK_SUMMARY}</summary>",
         "delta",
@@ -567,6 +568,7 @@ async def test_fork_inside_retained_tail_keeps_token_baseline(probe: Probe) -> N
     child_view = probe.history(child)
     assert [message["content"] for message in child_view.messages()] == [
         compact_node_text(COMPACT_TAIL_FORK_SUMMARY, last_user="beta"),
+        "reply two",
         "gamma",
         f"<summary>{COMPACT_TAIL_FORK_SUMMARY}</summary>",
     ], child_view.describe()

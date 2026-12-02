@@ -514,7 +514,7 @@ def _summary_looking() -> str:
 async def test_rewind_discards_the_pending_compaction(probe: Probe) -> None:
     """待生效的摘要被 rewind 剪断 → 下一次组装就作废，不让 early 压缩停摆（红线）。
 
-    pending 覆盖触发时刻的整窗，回退到触发时刻已存在的消息会让它的区间末端离链
+    pending 的区间是"触发那次测量覆盖的前缀"，回退到区间里的一条会让它的末端离链
     （`rewind` 用父节点的副本替换父节点）。这个 pending 再也不可能换入，但换入判定要等
     窗口涨到 `context_window`——在那之前"有 pending 就提前返回"的组装路径会一直挡着新的
     early 压缩，于是回退之后这一轮压缩停摆，直到上下文已经顶满窗口。
@@ -539,14 +539,14 @@ async def test_rewind_discards_the_pending_compaction(probe: Probe) -> None:
     await session.chat("gamma")
     await wait_pending(probe, session)
 
-    # 回退到 "gamma"：回退行是 "reply two" 的副本 —— 被摘要区间的末端（原 "reply two"）
-    # 因此离链，pending 再也不可能换入。
-    gamma = next(
+    # 回退到 "beta"（区间里的一条）：回退行是 "reply one" 的副本 —— 被摘要区间的末端
+    # （"beta"）因此离链，pending 再也不可能换入。
+    beta = next(
         target
         for target in (await session.branches())["targets"]
-        if target["content"] == "gamma"
+        if target["content"] == "beta"
     )
-    await session.rewind(gamma["uuid"])
+    await session.rewind(beta["uuid"])
 
     def compact_calls() -> list:
         return [

@@ -267,18 +267,21 @@ def build_compact_node(interval: list[Message], summary: str) -> str:
     )
 
 
-def pick_cut(messages: list[Message]) -> int:
-    """自动压缩的切点：**触发时刻的整个窗口**（返回保留区起点下标；0 = 无可压）。
+def pick_cut(messages: list[Message], *, measured_end: int | None) -> int:
+    """自动压缩的切点（保留区起点下标；0 = 无可压）。
 
-    换入只能替换**被摘要过的区间**，所以摘要必须覆盖触发时刻的全量窗口。两个阈值
-    （`window - keep_recent` 触发、`window` 换入）之间那段是留给异步摘要的余量，换入时
-    "触发之后新增的那段"正好成为保留区。切点因此不做任何 token 运算，也不看
-    `keep_recent`——判据全文见 `docs/dev/compaction.md` §2。
+    ``measured_end`` 是触发所用的服务端口径覆盖到的消息条数——也就是携带那条
+    ``prompt_tokens`` 的 assistant 的窗口下标。它的度量只覆盖**它之前**的窗口：不含它
+    自己的 reasoning / content / tool_calls，也不含其后的工具结果与本轮输入。压缩区间
+    严格取它之前，多压一条就超出了这次测量的边界——压缩请求会比"被上游接受过的那份
+    前缀"更大，换入后的保留区也随之被那段吃掉。判据全文见 `docs/dev/compaction.md` §2。
 
-    末尾那条 user 消息例外：它是本轮正在处理的输入（正常的请求组装总以它结尾），原话
-    留在链上、不进摘要——节点正文的 last-user 槽取的是**区间内**最后一条用户原话，
-    不覆盖它。
+    ``measured_end is None``：一条可信 usage 都没有（阈值按本地估算）——估算覆盖整个
+    窗口，切点取整窗末端；末尾那条 user 消息除外（本轮输入，原话留在链上，节点正文的
+    last-user 槽取的是区间内最后一条原话，不覆盖它）。
     """
+    if measured_end is not None:
+        return measured_end
     head = messages[:-1] if messages and messages[-1].role == "user" else messages
     return len(head)
 
@@ -304,8 +307,8 @@ class Compactor:
       - Early trigger: tokens >= compact_window_tokens → 后台异步压缩
       - Apply:         tokens >= context_window_tokens → 换入预计算结果
 
-    换入只能替换被摘要过的区间：切点由模块级 `pick_cut` 给出（触发时刻的整个窗口），
-    换入时保留区 = 两个阈值之间新增的那段。
+    换入只能替换被摘要过的区间：切点由模块级 `pick_cut` 给出（触发那次测量覆盖的前缀），
+    换入时保留区 = 触发之后新增的那段。
     """
 
     # 本 PROMPT 取自 https://github.com/browser-use/agent-sdk（五段式续作摘要模板）。

@@ -591,11 +591,11 @@ class TestDoCompactSlots:
         assert len(window) == 1
         assert resolve_context_tokens(window) >= compactor.compact_window_tokens
         # 只剩节点（一条 user 消息）：压不掉任何东西（0 = 本轮无进展）。
-        assert pick_cut(window) == 0
-        # 后面跟着的只有 assistant 消息（没有更新的原话可替换）：整窗都进摘要，
+        assert pick_cut(window, measured_end=None) == 0
+        # 后面跟着的只有 assistant / tool 消息（没有更新的原话可替换）：整窗都进摘要，
         # 压掉的是节点自己——要么不压，要么压成同样大。
         continuation = [*window, _reply("still working")]
-        assert pick_cut(continuation) == 2
+        assert pick_cut(continuation, measured_end=None) == 2
         rewritten = await compactor.do_compact(
             [cm.system_prompt, *continuation], "m", _provider("summary")[0]
         )

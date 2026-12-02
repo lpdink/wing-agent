@@ -14,7 +14,6 @@ from wing.schema import (
     Message,
     TextBlock,
     ToolCall,
-    ToolUseBlock,
 )
 
 
@@ -176,7 +175,7 @@ class TestThresholdMethods:
 
 
 # ===================================================================
-# 3. pick_cut —— 触发时刻的整个窗口
+# 3. pick_cut —— 触发那次测量覆盖的前缀
 # ===================================================================
 
 
@@ -189,38 +188,26 @@ def _user(text: str) -> Message:
 
 
 class TestPickCut:
-    def test_summarizes_the_whole_window(self):
-        """触发时把整窗都交给摘要，不留下任何"不摘要"的尾巴。"""
-        messages = [
-            _user("u1"),
-            _reply("a1"),
-            _user("u2"),
-            _reply("a2"),
-            _user("u3"),
-            _reply("a3"),
-        ]
-        assert pick_cut(messages) == len(messages)
+    def test_cut_is_where_the_measurement_stops(self):
+        """有服务端口径：切点 = 携带那条 usage 的 assistant 的下标（区间严格取它之前）。"""
+        messages = [_user("u1"), _reply("a1"), _user("u2"), _reply("a2"), _user("u3")]
+        assert pick_cut(messages, measured_end=3) == 3
 
-    def test_trailing_user_stays_out(self):
-        """末尾那条 user 消息是本轮输入：原话留在链上，不进摘要。"""
-        assert pick_cut([_user("u1"), _reply("a1"), _user("current ask")]) == 2
+    def test_no_measurement_falls_back_to_the_whole_window(self):
+        """没有可信 usage（阈值按本地估算）：估算覆盖整窗，切点取整窗末端。"""
+        messages = [_user("u1"), _reply("a1"), _user("u2"), _reply("a2")]
+        assert pick_cut(messages, measured_end=None) == 4
 
-    def test_tool_result_tip_is_summarized(self):
-        """轮中触发（末尾是 tool 结果）：整个工具调用对都在区间里，配对构造性闭合。"""
-        messages = [
-            _user("u1"),
-            Message(
-                role="assistant",
-                content_blocks=[ToolUseBlock(id="tc1", name="Bash", input={})],
-            ),
-            Message(role="tool", content="out", tool_call_id="tc1"),
-        ]
-        assert pick_cut(messages) == 3
+    def test_trailing_user_stays_out_of_the_estimate_path(self):
+        """估算路径上末尾那条 user 消息是本轮输入：原话留在链上，不进摘要。"""
+        assert pick_cut([_user("u1"), _reply("a1")], measured_end=None) == 2
+        assert pick_cut([_user("u1"), _user("current ask")], measured_end=None) == 1
 
     def test_nothing_to_compress(self):
-        """窗口只有一条（末尾的）user 消息 / 空窗口：切点 0，本轮零进展。"""
-        assert pick_cut([]) == 0
-        assert pick_cut([_user("u1")]) == 0
+        """切点 0（窗口头就是测量末端 / 只有一条 user 消息）：本轮零进展。"""
+        assert pick_cut([_user("u1"), _reply("a1")], measured_end=0) == 0
+        assert pick_cut([], measured_end=None) == 0
+        assert pick_cut([_user("u1")], measured_end=None) == 0
 
 
 # ===================================================================

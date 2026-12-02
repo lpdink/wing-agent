@@ -9,10 +9,10 @@
 - **early compact 是后台 task**：结果先落 **aux kv 通道**
   （`<session_dir>/pending_compact.json`，key = `pending_compact`），**下一轮请求**
   才换入消息链——"已生成未生效"的状态只在盘上，不在链上；
-- **压缩区 = 触发时刻的整个窗口**：切点不按 `keep_recent` 往回退，`start_uuid` /
-  `end_uuid` 是整窗两端（末尾那条还没被回答的 user 消息除外）；换入时保留区就是
-  "触发之后新增的那段"（≈ `keep_recent`）。apply 时按 uuid 在当前链上自校验
-  （找不到就丢弃）；
+- **压缩区 = 触发那次测量覆盖的前缀**：切点停在携带那条 `prompt_tokens` 的 assistant
+  之前（它的度量不含自己的产出、其后的工具结果与本轮输入），`start_uuid` / `end_uuid`
+  是这段区间的两端；换入时保留区就是"测量之后新增的那段"（≈ `keep_recent`）。apply 时
+  按 uuid 在当前链上自校验（找不到就丢弃）；
 - **跨进程重启恢复**：pending 在盘上（aux），新进程重建 CM 时读回（进程重启时
   内存里的 task / result 全没了）——下一轮请求照样 apply。
 - **relink 只换链坐标**：apply 重链接保留区（tail）时整条复制消息——上下文事实
@@ -70,8 +70,9 @@ SERVER_TOKENS = (300, 900, 1200, 1500)
 #: 压缩产物（假 Provider 的压缩调用返回带 ``<summary>`` 的文本）。
 SUMMARY_TEXT = "Task: answer the user. State: two turns done. Next: continue."
 COMPACT_CONTENT = compact_node_text(SUMMARY_TEXT, last_user="beta")
-"""换入后的节点正文：区间 = 触发时刻的整窗（"alpha" 到 "reply two"），last-user 槽
-取区间里最后一条用户原话（"beta"）——"gamma" 是本轮输入，留在链上不随摘要走。"""
+"""换入后的节点正文：区间 = 触发那次测量覆盖的前缀（"alpha" → "beta"），last-user 槽
+取区间里最后一条用户原话（"beta"）。"reply two" 的 prompt_tokens 是触发用的那个数，
+它的正文因此原样留在链上；"gamma" 是本轮输入，同样留下。"""
 
 #: 主调用与后台压缩**共用**的回复文本：压缩请求与主调用是并发发出的两条
 #: 请求（谁先到假 Provider 由事件循环调度决定），两轮的剧本因此写成同文本，
@@ -146,7 +147,7 @@ def _assert_applied(
     compact_node = after.by_uuid[material["compact_uuid"]]
     assert compact_node["content"] == COMPACT_CONTENT, compact_node
     assert compact_node["unzip_last_uuid"] == material["unzip_last_uuid"]
-    assert material["compressed_messages"] == 4, material
+    assert material["compressed_messages"] == 3, material
 
     # 下一轮请求：前缀 = system + 压缩节点，被压缩区间逐字消失。
     context = _streamed(probe, model)[-1].context()
@@ -156,6 +157,9 @@ def _assert_applied(
     assert context.messages[0].role == "user", context.describe()
     body = json.dumps(context.body, ensure_ascii=False)
     assert "reply one" not in body, context.describe()
+    # 触发那次测量停在 "beta"（"reply two" 的 prompt_tokens 只度量它之前）：它的正文
+    # 原样留在链上，不进摘要。
+    assert "reply two" in body, context.describe()
     # 区间里最后一条用户原话以 last-user 槽留在节点正文里（模板要保住的事实），但它
     # 作为**独立消息**已经不在了：请求的第一条对话消息就是压缩节点。触发之后的消息
     # （"gamma" / "delta"）是保留区，一个字都不进摘要节点。
@@ -163,7 +167,8 @@ def _assert_applied(
         "<last-user-message>\nbeta\n</last-user-message>" in context.messages[0].content
     ), context.describe()
     assert "gamma" not in context.messages[0].content, context.describe()
-    assert [message.role for message in context.messages[:2]] == ["user", "user"]
+    # 保留区从那条 assistant 开始（触发用的就是它的 prompt_tokens）。
+    assert [message.role for message in context.messages[:2]] == ["user", "assistant"]
 
     # 待生效状态已消费：aux 清空（下一轮不会再 apply 一次）。
     assert probe.history(session).aux(PENDING_KEY) is None
@@ -208,13 +213,15 @@ async def test_early_compact_persists_then_applies(probe: Probe) -> None:
     # 第三轮：口径 900 跨过 early 阈值 → 后台压缩（主调用照常跑完）。
     await session.chat("gamma")
     pending = await wait_pending(probe, session)
-    reply_two_uuid = probe.history(session).messages()[3]["uuid"]
+    beta_uuid, reply_two_uuid = [
+        message["uuid"] for message in probe.history(session).messages()[2:4]
+    ]
     _assert_early_compact_shape(probe, EARLY_MODEL, pending)
 
-    # pending 的区间 = 触发时刻的整窗：从链首到 "reply two"（"gamma" 是本轮输入，
-    # 不进摘要）——尚未生效。
+    # pending 的区间 = 触发那次测量覆盖的前缀：从链首到 "beta"（"reply two" 的
+    # prompt_tokens 只度量它之前；"gamma" 是本轮输入）——尚未生效。
     assert pending["start_uuid"] == alpha_uuid, pending
-    assert pending["end_uuid"] == reply_two_uuid, pending
+    assert pending["end_uuid"] == beta_uuid, pending
     unapplied = probe.history(session)
     assert [message["content"] for message in unapplied.messages()] == [
         "alpha",
@@ -239,6 +246,7 @@ async def test_early_compact_persists_then_applies(probe: Probe) -> None:
     assert final.by_uuid[reply_two_uuid]["content"] == "reply two", final.describe()
     assert [message["content"] for message in final.messages()] == [
         COMPACT_CONTENT,
+        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -476,6 +484,7 @@ async def test_pending_compact_survives_process_restart(probe: Probe) -> None:
     final = probe.history(resumed)
     assert [message["content"] for message in final.messages()] == [
         COMPACT_CONTENT,
+        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -653,6 +662,7 @@ async def test_applied_compact_does_not_trust_pre_compact_tokens(probe: Probe) -
     settled = probe.history(session)
     assert [message["content"] for message in settled.messages()] == [
         COMPACT_CONTENT,
+        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -718,6 +728,7 @@ async def test_compact_token_baseline_survives_restart(probe: Probe) -> None:
     request = probe.last_request(BASELINE_RESTART_MODEL).context()
     assert [message.content for message in request.messages] == [
         COMPACT_CONTENT,
+        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -731,6 +742,7 @@ async def test_compact_token_baseline_survives_restart(probe: Probe) -> None:
     assert settled.aux(PENDING_KEY) is None
     assert [message["content"] for message in settled.messages()] == [
         COMPACT_CONTENT,
+        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -741,7 +753,7 @@ async def test_compact_token_baseline_survives_restart(probe: Probe) -> None:
     assert (await resumed.info())["context_stats"]["total_tokens"] == (RECOVERED_TOKENS)
 
 
-# ── 切点 = 触发时刻的整窗（600k / 100k 的设计本体） ──────────────
+# ── 切点 = 触发那次测量覆盖的前缀（600k / 100k 的设计本体） ──────────
 
 #: 切点场景的私有 model 名。
 CUT_WINDOW_MODEL = "probe/auto-compact-cut-window"
@@ -772,17 +784,29 @@ def _cut_window_script() -> tuple[Turn, ...]:
     return tuple(turns)
 
 
-def _trigger_window_contents() -> list[str]:
-    """触发时刻的窗口（第 7 轮组装时）：turn 1 → reply 6 + 本轮输入 turn 7。
+def _measured_prefix_contents() -> list[str]:
+    """ "turn 1" → "turn 6"：触发用的 600 度量覆盖的全部内容（11 条）。
 
-    独立写一份期望（不拿剧本自己算）——这是断言的输入，改 `_cut_window_script` 时必须
+    `"reply 6"` 的 `prompt_tokens` 是触发用的那个数，它只度量**自己之前**的窗口——
+    正文不在区间里。独立写一份期望（不拿剧本自己算），改 `_cut_window_script` 时必须
     同步改这里。
     """
-    window: list[str] = []
-    for index in range(1, CUT_TRIGGER_TURN):
-        window.extend([f"turn {index}", f"reply {index}"])
-    window.append(f"turn {CUT_TRIGGER_TURN}")
-    return window
+    contents: list[str] = []
+    for index in range(1, CUT_TRIGGER_TURN - 1):
+        contents.extend([f"turn {index}", f"reply {index}"])
+    # 区间以最后一次输入的 user 消息收尾：它的回复（"reply 6"）正是触发用的那条
+    # usage，正文不在区间里。
+    contents.append(f"turn {CUT_TRIGGER_TURN - 1}")
+    return contents
+
+
+def _trigger_window_contents() -> list[str]:
+    """触发时刻的窗口（第 7 轮组装时）：测量前缀 + "reply 6" + 本轮输入 "turn 7"。"""
+    return [
+        *_measured_prefix_contents(),
+        f"reply {CUT_TRIGGER_TURN - 1}",
+        f"turn {CUT_TRIGGER_TURN}",
+    ]
 
 
 @pytest.mark.probe_env(
@@ -792,18 +816,20 @@ def _trigger_window_contents() -> list[str]:
 )
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_cut_is_the_whole_trigger_window(probe: Probe) -> None:
-    """切点 = 触发时刻的**整窗**，换入后只留下"触发之后新增的那段"（红线）。
+async def test_cut_stops_where_the_trigger_measurement_stops(probe: Probe) -> None:
+    """切点停在触发那次测量的末端，换入后只留下"测量之后新增的那段"（红线）。
 
     这是双阈值设计的本体（600k / 100k 缩小到千级）：
 
-    WHEN 上下文在 600 触发异步压缩、在 1000 换入
-    THEN 压缩请求覆盖触发时刻的全窗（turn 1 → reply 6，一条不少）；换入后链上只剩
-         「摘要节点 + 触发之后新增的那段」——触发时窗口里被摘要的 12 条一条都不在。
-         保留区按服务端口径 = 1000 − 600 = 400 = `keep_recent`，不是它的两倍。
+    WHEN 上下文在 600 触发异步压缩（这个 600 是 "reply 6" 的 prompt_tokens，
+         它只度量 "turn 1" → "turn 6"），在 1000 换入
+    THEN 压缩请求恰好覆盖那 11 条——`"reply 6"` 自己（reasoning / content /
+         tool_calls）与它之后的工具结果、本轮输入都不进摘要；换入后链上只剩
+         「摘要节点 + 测量之后新增的那段」，保留区按服务端口径 = 1000 − 600 = 400
+         = `keep_recent`，而不是被多压的那段吃掉一截。
 
-    失败时的两类签名：压缩请求里缺了触发时刻的消息（摘要没覆盖全窗），或换入后的链上
-    还留着触发时窗口里的消息（保留区比 `keep_recent` 大）。
+    失败时的两类签名：压缩请求越过了测量末端（多压了"reply 6"，保留区随之小于
+    keep_recent），或压缩请求没到测量末端（摘要少了已被度量的内容）。
     """
     probe.register(CUT_WINDOW_MODEL, *_cut_window_script())
     session = await probe.session(model=CUT_WINDOW_MODEL)
@@ -824,7 +850,7 @@ async def test_cut_is_the_whole_trigger_window(probe: Probe) -> None:
     await session.chat(f"turn {CUT_TRIGGER_TURN}")
     pending = await wait_pending(probe, session)
 
-    # 触发时刻的窗口：turn 1 → reply 6 + 本轮输入（本轮回复在此之后才落链，
+    # 触发时刻的窗口：测量前缀 + "reply 6" + 本轮输入（本轮回复在此之后才落链，
     # 末条因此是它）。
     landed = probe.history(session).messages()
     assert [message["content"] for message in landed] == [
@@ -832,15 +858,14 @@ async def test_cut_is_the_whole_trigger_window(probe: Probe) -> None:
         SUMMARY_LOOKING_TEXT,
     ], probe.history(session).describe()
     trigger_window = landed[:-1]
-    # 区间 = 整窗，末端是本轮输入之前那条（本轮输入留在链上，不进摘要）。
+    # 区间末端 = 测量到的最后一条（"turn 6"）——"reply 6" 的产出不随摘要走。
     assert pending["start_uuid"] == trigger_window[0]["uuid"], pending
-    assert pending["end_uuid"] == trigger_window[-2]["uuid"], pending
+    assert pending["end_uuid"] == trigger_window[-3]["uuid"], pending
 
-    # 压缩请求 = 触发时刻的整窗：turn 1 → reply 6（[:-1] 去掉本轮输入），末尾一条是
-    # 压缩 prompt。
+    # 压缩请求 = 测量覆盖的那 11 条（`[:-1]` 去掉末尾的压缩 prompt）。
     compact = _compact_calls(probe, CUT_WINDOW_MODEL)[0].context()
     assert [message.content for message in compact.messages[:-1]] == (
-        _trigger_window_contents()[:-1]
+        _measured_prefix_contents()
     ), compact.describe()
 
     # 走到第 11 轮：组装时口径 1000 跨过 apply → 换入。
@@ -849,10 +874,14 @@ async def test_cut_is_the_whole_trigger_window(probe: Probe) -> None:
     result = await session.chat(f"turn {CUT_LAST_TURN}")
     assert result.data["result"] == f"reply {CUT_LAST_TURN}", result.data
 
-    # 换入后的链 = 摘要节点 + 触发之后新增的那段：换入发生在第 11 轮的组装里，
-    # 那一刻的保留区是 turn 7 起的 9 条（本轮输入 + 第 7–10 轮的问答），最后一轮的
-    # 回复在此之后落链。
-    retained = [f"turn {CUT_TRIGGER_TURN}", SUMMARY_LOOKING_TEXT]
+    # 换入后的链 = 摘要节点 + 测量之后新增的那段：换入发生在第 11 轮的组装里，那一刻
+    # 的保留区从 "reply 6" 起（本轮输入 + 第 7–10 轮的问答），最后一轮的回复在此之后
+    # 落链。
+    retained = [
+        f"reply {CUT_TRIGGER_TURN - 1}",
+        f"turn {CUT_TRIGGER_TURN}",
+        SUMMARY_LOOKING_TEXT,
+    ]
     for index in range(CUT_TRIGGER_TURN + 1, CUT_LAST_TURN + 1):
         retained.extend([f"turn {index}", f"reply {index}"])
     final = probe.history(session)

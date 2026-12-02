@@ -133,9 +133,9 @@ async def _drive_to_applied(cm: ContextManager) -> None:
     window = await _assemble(cm)  # 3 → 换入摘要
     contents = [m.content for m in window]
     assert contents[1] == APPLIED_NODE, contents
-    # 保留区 = 触发之后新增的那段：第一次压缩的切点是触发时刻的整窗
-    # （"alpha" + "reply one"），换入时被整体换成摘要节点。
-    assert contents[2:] == ["beta", "beta reply"], contents
+    # 保留区 = 触发之后新增的那段：第一次压缩的切点停在测量末端（"reply one" 的
+    # prompt_tokens 只覆盖 "alpha"），换入时被摘要的是 "alpha"，"reply one" 留下。
+    assert contents[2:] == ["reply one", "beta", "beta reply"], contents
     assert cm._pending_compact_result is None
 
 
@@ -280,11 +280,12 @@ async def test_second_compaction_rebases_boundary(tmp_dir):
     cm.add_message(Message(role="user", content="epsilon"))
     cm.add_message(_turn_reply("epsilon reply"))
     contents = [m.content for m in await _assemble(cm)]
-    # 第二次的切点同样是触发时刻的整窗：上一次的摘要节点 + 保留区 + 新的 turn 一起
-    # 被重新摘要（区间里有更新的 user 原话 "gamma" → 槽位被替换），换入时只留下
-    # 触发之后新增的 turn。
+    # 第二次的切点同样停在测量末端（"gamma reply" 的 usage）：上一次的摘要节点 +
+    # 保留区 + 新输入的 turn 一起被重新摘要（区间里有更新的 user 原话 "gamma" → 槽位
+    # 被替换），"gamma reply" 本身原样留下。
     assert contents[1:] == [
         f"{COMPACT_SUMMARY}\n\n<last-user-message>\ngamma\n</last-user-message>",
+        "gamma reply",
         "epsilon",
         "epsilon reply",
     ], contents
@@ -382,14 +383,15 @@ async def test_relinked_declaration_is_remapped(tmp_dir):
     照抄旧 uuid 就指向离链的节点 → 读侧一条都不采信 → 换入之后落链的真实 usage 全部
     失效（与"换入后失效一次"的预期完全不同），重新加载也一样。
 
-    回退行落进保留区的唯一路径是"pending 算好之后链又被 rewind 改过"：切点是触发
-    时刻的整窗，正常路径上保留区只装触发之后新增的消息。
+    回退行落进保留区的唯一路径是"pending 算好之后链又被 rewind 改过"：切点停在触发
+    那次测量的末端，正常路径上保留区只装测量之后新增的消息。
     """
     cm = _make_cm(tmp_dir)
     cm.add_message(Message(role="user", content="alpha"))
     cm.add_message(_turn_reply("reply one"))  # usage 1100 → 可信
 
-    # 触发 early compact：切点 = 整窗 [alpha, reply one]，pending 覆盖到 "reply one"。
+    # 触发 early compact：切点停在测量末端（"reply one" 的 usage 只覆盖 "alpha"），
+    # pending 的区间 = [alpha]。
     await _assemble(cm)
     assert cm._pending_compact_task is not None, [
         m.content for m in cm.get_context_window()
@@ -414,7 +416,9 @@ async def test_relinked_declaration_is_remapped(tmp_dir):
 
     # 保留区被重链接：回退行还在里面，它的边界指向**新的**自己（可解析）。
     chain = cm.get_context_window()
-    assert [m.content for m in chain[1:]] == ["gamma", "fresh reply"], chain
+    assert [m.content for m in chain[1:]] == ["reply one", "gamma", "fresh reply"], (
+        chain
+    )
     relinked_rows = [m for m in chain[1:] if m.usage_boundary_uuid is not None]
     assert len(relinked_rows) == 1, [m.content for m in chain]
     assert relinked_rows[0].content == "gamma", relinked_rows[0]
@@ -520,16 +524,18 @@ async def test_pending_cut_off_the_chain_is_dropped_before_the_apply_threshold(t
     """
     cm = _make_cm(tmp_dir)
     cm.add_message(Message(role="user", content="alpha"))
-    cm.add_message(_turn_reply("reply one"))
-    await _assemble(cm)  # 触发：整窗 = [alpha, reply one]
+    cm.add_message(_turn_reply("reply one", prompt_tokens=300))
+    cm.add_message(Message(role="user", content="beta"))
+    cm.add_message(_turn_reply("reply two"))  # usage 1100 → 可信
+    await _assemble(cm)  # 触发：区间 = [alpha, reply one, beta]（测量停在 "reply two"）
     assert cm._pending_compact_task is not None
     await cm._pending_compact_task
     assert cm._pending_compact_result is not None
 
-    # 回退到 "gamma"：回退行是 "reply one" 的副本 —— 区间末端（原 "reply one"）离链。
-    gamma = Message(role="user", content="gamma")
-    cm.add_message(gamma)
-    cm.rewind(gamma.uuid)  # ty: ignore[invalid-argument-type]
+    # 回退到 "beta"（区间里的一条）：回退行是 "reply one" 的副本 —— 区间末端（beta）
+    # 随之离链。
+    beta = next(m for m in cm.get_context_window() if m.content == "beta")
+    cm.rewind(beta.uuid)  # ty: ignore[invalid-argument-type]
     assert cm.get_context_window()[-1].content == "reply one"
 
     # 这一轮的可采信 usage 是 None（回退行重置了边界、副本不带 usage）→ 阈值不成立，
@@ -558,6 +564,7 @@ async def test_append_with_pending_compact_only_writes_when_threshold_is_met(tmp
     assert cm.append_with_pending_compact(incoming, lambda: []) is True
     assert [m.content for m in cm.get_context_window()] == [
         APPLIED_NODE,
+        "reply one",
         "beta",
     ], cm.get_context_window()
     assert cm._pending_compact_result is None

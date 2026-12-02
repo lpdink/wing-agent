@@ -4,7 +4,6 @@ import json
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
-from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -461,7 +460,8 @@ class ContextManager:
             return result(self.get_context_window())
 
         msgs = self.get_context_window()
-        server_tokens = self._last_prompt_tokens()
+        anchor = self._usage_anchor()
+        server_tokens = None if anchor is None else anchor[1]
 
         # ── Step 1: 有预计算结果？尝试 apply ──
         if self._pending_compact_result is not None:
@@ -480,7 +480,13 @@ class ContextManager:
 
         # ── Step 3: 该触发 early compact 了？ ──
         if self.compactor.need_early_trigger(msgs, server_tokens):
-            self._start_background_compact(msgs, model, model_provider, options)
+            self._start_background_compact(
+                msgs,
+                model,
+                model_provider,
+                options,
+                measured_end=None if anchor is None else anchor[0],
+            )
 
         return result(msgs)
 
@@ -534,9 +540,11 @@ class ContextManager:
         model: str,
         model_provider: ModelProvider,
         options: "RequestOptions | None",
+        *,
+        measured_end: int | None,
     ) -> None:
         """启动后台异步 compact task（切点判据见 `compaction.pick_cut`）。"""
-        cut_idx = pick_cut(msgs)
+        cut_idx = pick_cut(msgs, measured_end=measured_end)
         if cut_idx == 0:
             return
 
@@ -820,23 +828,39 @@ class ContextManager:
     def _last_prompt_tokens(self) -> int | None:
         """服务端回传的真实 context 大小（信任区间里最后一条 assistant 的 usage）。
 
+        这是压缩两个阈值的唯一数字（`need_early_trigger` / `need_apply_compact`），与
+        `context_stats` 同一口径；没有可信 usage 时返回 None（调用方退回本地估算）。
+        """
+        anchor = self._usage_anchor()
+        return None if anchor is None else anchor[1]
+
+    def _usage_anchor(self) -> tuple[int, int] | None:
+        """信任区间里最后一条可信 usage：``(窗口下标, prompt_tokens)``。
+
         事件节点不计；只采信**能证明度量在当前窗口上**的 usage（见 `_usage_trust_start`）。
-        没有可信 usage 时返回 None（调用方退回本地估算）。这是压缩两个阈值的唯一数字
-        （`need_early_trigger` / `need_apply_compact`），与 `context_stats` 同一口径。
+
+        下标是那条 assistant 消息自己：它的 `prompt_tokens` 度量的是**它之前**的窗口，
+        不含它自己的 reasoning / content / tool_calls，也不含其后的工具结果。压缩切点
+        因此取这个下标（`pick_cut` 的 `measured_end`）——阈值与切点必须是同一次测量。
         """
         chain = self._messages
         start = self._usage_trust_start(chain)
         if start is None:
             return None
-        for node in islice(reversed(chain), len(chain) - start):
+        anchor: tuple[int, int] | None = None
+        window_index = 0
+        for position, node in enumerate(chain):
+            if not isinstance(node, Message):
+                continue
             if (
-                isinstance(node, Message)
+                position >= start
                 and node.role == "assistant"
                 and node.usage is not None
                 and node.usage.prompt_tokens > 0
             ):
-                return node.usage.prompt_tokens
-        return None
+                anchor = (window_index, node.usage.prompt_tokens)
+            window_index += 1
+        return anchor
 
     def _usage_trust_start(self, chain: TrackedList[ChainNode]) -> int | None:
         """活跃链上「服务端 usage 可采信」的起点下标（None = 一条都不采信）。
