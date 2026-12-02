@@ -147,13 +147,13 @@ RPC 风格（不是 RESTful）：目录 / 取值 / 状态 / 保存各一个端�
 #### 配置不可用时的降级面（setup mode）
 
 配置缺失 / 非法时网关**不再崩溃退出**：`boot_config()` 永不抛，网关以 **setup mode** 降级启动——
-只服务设置端点，其余一律 **503**，`error == "setup_mode"`（`detail` = 前 10 条 problem + 修复指引）。
+只开放下列端点，其余一律 **503**，`error == "setup_mode"`（`detail` = 前 10 条 problem + 修复指引）。
 经 API 保存出一份合法配置后**就地转入正常模式**（不重启进程，`setup_mode_exited: true`）。
 
-**可用路径 = 九条 allowlist**（`gateway/setup_guard.py::SETUP_ALLOWED_PATHS`）：
+**可用路径 = 十条 allowlist**（`gateway/setup_guard.py::SETUP_ALLOWED_PATHS`）：
 
 ```
-/api/health · /api/settings/{schema,get,status,set} · /api/shutdown · /openapi.json · /docs · /redoc
+/api/health · /metrics · /api/settings/{schema,get,status,set} · /api/shutdown · /openapi.json · /docs · /redoc
 ```
 
 - 其余一切（session / models / agents / commands / tools / system reload …）一律 503。
@@ -161,10 +161,8 @@ RPC 风格（不是 RESTful）：目录 / 取值 / 状态 / 保存各一个端�
   `error="setup_mode"`（客户端结构化判定的唯一依据，不要嗅探 `detail` 文案）。
 - `/ws` 在 **accept 之前**以 1013 关闭（客户端看到握手失败，而不是"连上就断"）。
 - **修复模式鉴权 = loopback-only 免 key**：配置坏掉 ⇒ auth 配置本身不可信，所以只接受
-  `127.0.0.1` / `::1` / `localhost` 来源且**不要求 key**；非 loopback 一律 **403**。
-  **这是收紧不是放松**（正常模式 `auth.enabled=false` 时任何人都能访问）——把网关暴露到 `0.0.0.0`
-  且配置坏掉的部署**无法远程修复**，是刻意的安全姿态。中间件顺序（`app.py`）：
-  `AuthMiddleware` 在外层，非 loopback 在 setup mode 下任何路径都先吃 403（而不是 503）。
+  `127.0.0.1` / `::1` / `localhost` 来源，且网关自身也必须绑定 loopback。两项都满足时免 key，
+  任一不满足时由 `AuthMiddleware` 在 setup 守门前返回 **403**。
 
 ### Wake（`routes/wake.py`，3 个）
 
@@ -200,6 +198,33 @@ failed`，后三个都是终态（不再武装、不再重试，且 `next_fire_a
 | GET | `/api/health` | 健康检查，返回 `service: "wing-gateway"`（身份标识）+ `version` + `commit`（构建时注入的短 hash）+ `uptime`。**鉴权豁免**，供 `wing status` 探活。 |
 
 > `wing start/stop/status` 完全基于 HTTP：`stop` → `POST /api/shutdown` 后轮询 health 直至不可达；`start` → 探活 health，无响应则拉起再轮询；`status` → 读 health 的 version + commit + uptime。已无 PID / state.json（PR #10）。
+
+### Metrics
+
+`GET /metrics` 成功时返回 `200` 和本进程指标，响应 `Content-Type` 为
+`text/plain; version=0.0.4; charset=utf-8`。此端点从 OpenAPI schema 隐藏。
+指标清单与采集口径见 [observability.md](observability.md)。
+
+- 正常模式默认开放。`gateway.metrics.enabled` 每请求读取，设为 `false` 后返回
+  `404`（`error="not_found"`），鉴权中间件先于端点处理请求。开关仅控制暴露，采集照常。
+- 正常模式沿用 `gateway.auth`。启用鉴权时，scraper 使用 admin key，可经
+  `Authorization: Bearer <key>` 或 `X-API-Key` 发送。缺失或无效的 key 返回 `401`，
+  `tool_runtime` key 返回 `403`。查询参数 `api_key` 不参与鉴权。
+- setup mode 按[降级面规则](#配置不可用时的降级面setup-mode)允许本机抓取。成功响应为
+  `200`，包含 `wing_gateway_setup_mode 1`。降级期间跳过 `gateway.metrics.enabled` 检查。
+
+启用网关鉴权时的 Prometheus 配置示例（同机部署，凭据文件内放 admin key）：
+
+```yaml
+scrape_configs:
+  - job_name: wing-gateway
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:32523"]
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/wing-admin.key
+```
 
 ### Tools（`routes/tools.py`，1 个）
 
@@ -414,7 +439,7 @@ gateway:
   无头场景），避免把 key 留在 URL 里（浏览器历史 / 中间层日志）。新增字节直出端点时在白名单
   登记。WS 侧不受此表约束（`/ws` 是长连接，既有行为）。
 - `/api/health` 始终豁免。
-- **修复模式（setup mode）另有一条前置分支**：配置不可用时只接受 loopback 来源且**不要求 key**（非 loopback 一律 403）——见上面「配置不可用时的降级面」。
+- setup mode 的访问规则见[配置不可用时的降级面](#配置不可用时的降级面setup-mode)。
 - key 用 `hmac.compare_digest` 常量时间比较；须为 ASCII 可打印字符（配置解析时校验）。
 - `auth_config` 每次请求读取最新配置单例，`/api/system/reload` 可即时生效。
 - **加密（TLS）由外部反向代理（nginx 等）负责**，应用层只做身份验证。

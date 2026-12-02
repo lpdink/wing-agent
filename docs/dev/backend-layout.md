@@ -73,7 +73,7 @@
 | `hooks/`（registry / loader） | L2 | Hook 扩展点注册表 + 配置文件加载（`hook_registry.py` 与 `config.load_hooks` 于 11 归位一处） |
 | `request_context.py` | L2 | 每请求上下文（request_id / session_id / client_id，单 ContextVar） |
 | `tool_registry.py` | L2 | 工具注册表：命名空间感知注册 + ToolRef 解析 |
-| `telemetry/` | L2 | 进程内指标注册、Prometheus 文本渲染、进程和主机读数及封闭错误词表，见 [observability.md](observability.md) |
+| `telemetry/` | L2 | 进程内指标注册、Prometheus 文本渲染、终结事件与重试记录、进程和主机读数及封闭错误词表，见 [observability.md](observability.md) |
 | `config/`（spec / models / problems / catalog / groups / emit / document / boot / loader / user_agent） | L3 | 声明层（`S(...)` / `SettingMeta` / `ApplyScope`：字段元信息唯一来源）+ 设置目录树（catalog）+ 业务分组表（groups：界面分类的唯一声明处）+ 规范形 YAML emitter（模板与保存共用）+ 稀疏文档 / 启动读取（`boot_config()` 永不抛）+ WING_HOME 解析与配置单例 |
 | `context/`（manager / compaction / resources / cache_ledger / cache_store） | L3 | 上下文窗口跟踪 + 压缩（LLM 摘要）+ rewind + skills/rules 文件加载 + 缓存账本（口径在 `cache_ledger`，SQL 在 `cache_store`；数据住 `wing.db`） |
 | `session/`（session / manager / reaper / template / model_binding / override） | L3 | 会话生命周期：Session 状态、多会话与 fork/resume、空闲逐出、agent 模板、生效模型绑定（resume 链的只读投影）、创建期参数覆盖 |
@@ -252,7 +252,7 @@
 4. **新包** → 在 `test_layering.py` 的 `FAMILY_RULES` 登记包族，并到本页补一行职责——
    未登记会让守门测试直接失败（这是刻意的）。
 5. **新指标** → 事件派生指标进 `telemetry` 的事件记录器，状态读数和罕见路径指标在所属包声明。
-   接入细节见 [observability.md §4](observability.md#4-三种接入方式加指标--声明--一行不改中心文件)。
+   接入细节见 [observability.md §4](observability.md#4-指标接入方式)。
 
 ## 8. 与 architecture.md 的分工
 
