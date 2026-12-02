@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 import pytest
+import yaml
 
 from wing_probe import DriverHttp, DriverHttpError, Probe, ToolCall, Turn, Usage
 from wing_probe.metrics_text import MetricsText, parse
@@ -25,7 +26,10 @@ async def _scrape(
     assert call.response_headers.get("content-type") == CONTENT_TYPE, (
         call.response_headers
     )
-    return parse(body.decode("utf-8"))
+    try:
+        return parse(body.decode("utf-8"))
+    except ValueError as exc:
+        raise AssertionError(f"{call.render()}\n{exc}") from exc
 
 
 def _counters(scrape: MetricsText) -> dict[str, float]:
@@ -101,6 +105,20 @@ async def test_metrics_requires_an_admin_key(probe: Probe) -> None:
         await http.close()
 
 
+def _config_document(base_url: str) -> dict:
+    return {
+        "providers": [
+            {
+                "name": "probe",
+                "base_url": base_url,
+                "api_key": "probe-key",
+                "models": [{"name": MODEL}],
+            }
+        ],
+        "agents": [{"name": "default", "model": MODEL}],
+    }
+
+
 @pytest.mark.probe_env(connect=False, config_text="providers: [\n")
 async def test_metrics_remains_available_during_setup(probe: Probe) -> None:
     http = DriverHttp(probe.env.gateway_url, started_at=probe.env.started_at)
@@ -109,19 +127,10 @@ async def test_metrics_remains_available_during_setup(probe: Probe) -> None:
         assert before.value("wing_gateway_setup_mode") == 1
         assert all(name != "wing_sessions_live" for name, _ in before.samples)
 
-        document = {
-            "providers": [
-                {
-                    "name": "probe",
-                    "base_url": probe.env.provider.base_url,
-                    "api_key": "probe-key",
-                    "models": [{"name": MODEL}],
-                }
-            ],
-            "agents": [{"name": "default", "model": MODEL}],
-        }
         receipt = await http.request(
-            "POST", "/api/settings/set", body={"document": document}
+            "POST",
+            "/api/settings/set",
+            body={"document": _config_document(probe.env.provider.base_url)},
         )
         assert receipt["ok"] is True, receipt
         assert receipt["setup_mode_exited"] is True, receipt
@@ -133,20 +142,12 @@ async def test_metrics_remains_available_during_setup(probe: Probe) -> None:
 
 
 @pytest.mark.probe_env(
-    config_text=f"""\
-providers:
-  - name: probe
-    base_url: http://127.0.0.1:1/v1
-    api_key: probe-key
-    models:
-      - name: {MODEL}
-agents:
-  - name: default
-    model: {MODEL}
-gateway:
-  metrics:
-    enabled: false
-"""
+    config_text=yaml.safe_dump(
+        {
+            **_config_document("http://127.0.0.1:1/v1"),
+            "gateway": {"metrics": {"enabled": False}},
+        }
+    )
 )
 async def test_disabled_metrics_returns_not_found(probe: Probe) -> None:
     with pytest.raises(DriverHttpError) as missing:

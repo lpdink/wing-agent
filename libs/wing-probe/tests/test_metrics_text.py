@@ -50,6 +50,25 @@ def test_golden_text_decodes_to_samples_and_families() -> None:
         scrape.value("latency_seconds_bucket", le="+Inf")
 
 
+def test_closed_label_set_marks_value_boundary() -> None:
+    scrape = parse('tagged{name="one",self="two"}1\nempty{}-2\nplain 3\n')
+
+    assert scrape.value("tagged", name="one", self="two") == 1
+    assert scrape.value("empty") == -2
+    assert scrape.value("plain") == 3
+
+
+def test_companion_name_can_have_its_own_type() -> None:
+    scrape = parse(
+        "# TYPE latency_count gauge\nlatency_count 1\n"
+        '# TYPE latency histogram\nlatency_bucket{le="+Inf"} 2\n'
+    )
+
+    assert scrape.families()["latency_count"].kind == "gauge"
+    assert scrape.value("latency_count") == 1
+    assert scrape.value("latency_bucket", le="+Inf") == 2
+
+
 def test_special_values_and_text_whitespace() -> None:
     scrape = parse(
         "\t # comment\n\t\n\tnegative\t-Inf\t -9223372036854775808\t\n"
@@ -66,6 +85,7 @@ def test_special_values_and_text_whitespace() -> None:
     ("text", "error"),
     [
         ("metric 1", "must end with a newline"),
+        ("metric1\n", "invalid sample syntax"),
         ('metric{tag="one",tag="two"} 1\n', "duplicate label"),
         ('metric{a="1",b="2"} 1\nmetric{b="2",a="1"} 2\n', "line 2: duplicate sample"),
         ('metric{tag="one" other="two"} 1\n', "expected a comma"),
@@ -85,3 +105,21 @@ def test_special_values_and_text_whitespace() -> None:
 def test_rejects_malformed_text(text: str, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         parse(text)
+
+
+@pytest.mark.parametrize(
+    ("sample", "kind"),
+    [
+        ("measurement 1", "counter"),
+        ('measurement_bucket{le="+Inf"} 1', "histogram"),
+        ("measurement_sum 1", "histogram"),
+        ("measurement_count 1", "histogram"),
+        ('measurement{quantile="0.5"} 1', "summary"),
+        ("measurement_count 1", "summary"),
+    ],
+)
+def test_type_must_precede_its_first_sample(sample: str, kind: str) -> None:
+    with pytest.raises(
+        ValueError, match=r"line 2: TYPE .* follows sample .* on line 1"
+    ):
+        parse(f"{sample}\n# TYPE measurement {kind}\n")
