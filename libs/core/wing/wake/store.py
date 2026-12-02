@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from wing.db import Database, get_database
+from wing.telemetry.errors import record_error
 from wing.wake.model import (
     KIND_SESSION,
     KIND_TIMER,
@@ -259,6 +260,7 @@ class WakeStore:
         ):
             # **写丢失 ≠ 早就终结**：两者都让"取消没发生"，但原因不同，调用方
             # 要能对用户说出是哪一种（`False` 会被读成"它本来就完了"）。
+            record_error("wake", "write_lost")
             raise WakeWriteLost(f"cancel of wake #{trigger_id}")
         return True
 

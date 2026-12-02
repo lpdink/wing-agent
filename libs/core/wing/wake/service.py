@@ -29,6 +29,8 @@ from wing.common.logger import log
 from wing.db import Database
 from wing.event import AskEvent, TurnResultEvent, WingEvent
 from wing.event_bus import event_bus
+from wing.telemetry.errors import record_error
+from wing.telemetry.registry import registry
 from wing.wake import envelope
 from wing.wake.model import (
     DEFAULT_ON_EVENTS,
@@ -54,6 +56,14 @@ from wing.wake.store import WakeStore, WakeWriteLost
 
 #: 失败文案的落库上限（``last_error``）：异常可能带很长的栈描述，库列只留结论。
 ERROR_LIMIT = 500
+
+
+_wake_deliveries = registry.counter(
+    "wing_wake_deliveries_total", "Wake message delivery attempts", ("kind", "outcome")
+)
+_wake_held = registry.counter(
+    "wing_wake_held_total", "Done events held by the quiescence check", ("kind",)
+)
 
 
 class WakeUnavailableError(RuntimeError):
@@ -445,6 +455,7 @@ class WakeService:
                 if kind in trigger.events and trigger.id not in self._stalled
             ]
         except Exception:
+            record_error("wake", "dispatch_failed")
             log.exception(f"wake: failed to load triggers for {session_id}")
             return
         if not triggers:
@@ -457,6 +468,7 @@ class WakeService:
             try:
                 await self._dispatch_one(trigger, kind, event)
             except Exception:
+                record_error("wake", "dispatch_failed")
                 log.exception(f"wake: dispatch for #{trigger.id} failed")
 
     async def _dispatch_one(
@@ -506,11 +518,13 @@ class WakeService:
             if not self._source_will_move_again(session_id):
                 return False
         except Exception:
+            record_error("wake", "dispatch_failed")
             log.exception("wake: failed to judge quiescence; delivering anyway")
             return False
         # 这一层还会自己再动：done 不成立。**不投递、不扣配额、保持武装**——它下一次收口会
         # 重新判（子会话的收口沿唤醒图把它叫醒），终态因此自底向上收敛，一次静息都不需要
         # 额外定时器（见 ``wing/wake/quiescence.py``）。
+        _wake_held.inc(kind=KIND_SESSION)
         log.info(
             f"wake: held done for {session_id} (it is still moving); "
             f"the next settle fires {trigger_count} trigger(s)"
@@ -545,6 +559,8 @@ class WakeService:
                 request_id=uuid.uuid4().hex,
             )
         except Exception as exc:
+            if trigger.kind in KINDS:
+                _wake_deliveries.inc(kind=trigger.kind, outcome="failed")
             reason = self._describe_failure(trigger.target_session_id, exc)
             log.warning(
                 f"wake: deliver #{trigger.id} → {trigger.target_session_id} failed: {reason}"
@@ -557,6 +573,8 @@ class WakeService:
                 ),
             )
             return False
+        if trigger.kind in KINDS:
+            _wake_deliveries.inc(kind=trigger.kind, outcome="delivered")
         return True
 
     def _write(self, trigger_id: int, what: str, write: Callable[[], bool]) -> None:

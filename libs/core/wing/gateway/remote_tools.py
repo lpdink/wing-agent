@@ -24,6 +24,7 @@ from typing import Any
 from wing.common.logger import log
 from wing.config import get_config
 from wing.schema import Tool, ToolError
+from wing.telemetry.errors import record_error
 from wing.tool_registry import tool_registry
 
 from .protocol import RemoteToolSpec, ToolCallRequest
@@ -72,6 +73,10 @@ class RemoteToolManager:
             f"RemoteToolManager: attached tool host '{client_id}' "
             f"(receives_events={receives_events})"
         )
+
+    @property
+    def host_count(self) -> int:
+        return len(self._clients)
 
     def is_attached(self, client_id: str) -> bool:
         return client_id in self._clients
@@ -140,6 +145,7 @@ class RemoteToolManager:
     async def _dispatch(self, client_id: str, tool_name: str, arguments: dict) -> str:
         ws = self._clients.get(client_id)
         if ws is None:
+            record_error("tool", "remote_unavailable")
             raise ToolError(
                 f"remote tool '{tool_name}' unavailable: client '{client_id}' "
                 f"is not connected"
@@ -163,6 +169,7 @@ class RemoteToolManager:
                 await ws.send_text(request.model_dump_json())
         except Exception as e:
             self._discard_call(client_id, call_id)
+            record_error("tool", "remote_send_failed")
             raise ToolError(
                 f"remote tool '{tool_name}' failed to dispatch: connection error: {e}"
             ) from e
@@ -170,6 +177,7 @@ class RemoteToolManager:
         try:
             return await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError:
+            record_error("tool", "remote_timeout")
             raise ToolError(
                 f"remote tool '{tool_name}' timed out after {timeout:.0f}s"
             ) from None

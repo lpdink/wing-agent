@@ -39,6 +39,7 @@ from typing import Any
 
 from wing.common.logger import log
 from wing.db.migrations import MIGRATIONS, SCHEMA_VERSION
+from wing.telemetry.errors import record_error
 
 #: 打开重试的退避（基数 / 上限）与整个打开的总时限。只在**锁类**错误上重试，
 #: 预算按时间算——到点即降级（它跑在事件循环线程上）。
@@ -225,6 +226,7 @@ class Database:
     def _degrade(self, exc: BaseException) -> None:
         """关掉连接并留一行 ERROR；之后不再有任何日志。"""
         self._release_connection()
+        record_error("db", "degraded")
         log.error(f"wing.db disabled at {self._path}: {exc!r}")
 
     def _release_connection(self) -> None:
@@ -424,6 +426,7 @@ class Database:
         """一条语句失败：标记事务不可提交 + 首次留一条 WARNING。"""
         if self._txn is not None:
             self._txn_failed = True
+        record_error("db", "busy" if _is_lock_error(exc) else "write_failed")
         self._warn_error(exc)
 
     def _narrow_busy_timeout(

@@ -5,6 +5,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 from wing.chain import TrackedList
@@ -28,6 +29,7 @@ from wing.schema.cache import (
     rules_label,
     skills_label,
 )
+from wing.telemetry.registry import registry
 
 from .cache_ledger import CacheLedger
 from .compaction import (
@@ -53,6 +55,28 @@ from .resources import (
 if TYPE_CHECKING:
     from wing.event import WingEvent
     from wing.provider.base import RequestOptions
+
+
+_compactions = registry.counter(
+    "wing_compactions_total", "Compaction outcomes", ("mode", "outcome")
+)
+_compaction_duration = registry.histogram(
+    "wing_compaction_duration_seconds", "Time spent in compaction calls", ("mode",)
+)
+_compaction_tokens = registry.counter(
+    "wing_compaction_tokens_total", "Tokens used by compaction calls", ("mode", "kind")
+)
+
+
+def record_manual_compaction_failure() -> None:
+    _compactions.inc(mode="manual", outcome="failed")
+
+
+def _record_compaction_tokens(mode: str, usage: LLMUsage) -> None:
+    _compaction_tokens.inc(max(0, usage.prompt_tokens), mode=mode, kind="prompt")
+    _compaction_tokens.inc(
+        max(0, usage.completion_tokens), mode=mode, kind="completion"
+    )
 
 
 class ContextManager:
@@ -557,13 +581,18 @@ class ContextManager:
         async def _run() -> None:
             try:
                 compact_options = self.compact_options(options)
-                response = await self.compactor.do_compact(
-                    full_context,
-                    model,
-                    model_provider,
-                    tools=compact_tools,
-                    options=compact_options,
-                )
+                started = perf_counter()
+                try:
+                    response = await self.compactor.do_compact(
+                        full_context,
+                        model,
+                        model_provider,
+                        tools=compact_tools,
+                        options=compact_options,
+                    )
+                finally:
+                    _compaction_duration.observe(perf_counter() - started, mode="auto")
+                _record_compaction_tokens("auto", response.usage)
                 await self._record_compact_call(
                     compact_options,
                     response.usage,
@@ -580,6 +609,7 @@ class ContextManager:
                 self._persist_pending_compact(result)
                 log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
             except Exception as e:
+                _compactions.inc(mode="auto", outcome="failed")
                 log.warning(f"Background compact failed: {e}")
 
         self._pending_compact_task = asyncio.create_task(_run())
@@ -674,6 +704,7 @@ class ContextManager:
 
         self._messages.extend_detached([compact_node, *relink_tail])
         self._messages.set_tip(prev_uuid)
+        _compactions.inc(mode="auto", outcome="applied")
 
         self._pending_compact_task = None
         self._pending_compact_result = None
@@ -684,6 +715,8 @@ class ContextManager:
         if self._pending_compact_task and not self._pending_compact_task.done():
             self._pending_compact_task.cancel()
         self._pending_compact_task = None
+        if self._pending_compact_result is not None:
+            _compactions.inc(mode="auto", outcome="discarded")
         self._pending_compact_result = None
         self._delete_pending_compact()
 
@@ -721,14 +754,20 @@ class ContextManager:
         full_context = [self.system_prompt] + msgs
 
         compact_options = self.compact_options(options)
-        compacted = await self.compactor.do_compact(
-            full_context,
-            model,
-            model_provider,
-            tools=list(self._declared_tools),
-            instruction=instruction,
-            options=compact_options,
-        )
+        compact_tools = list(self._declared_tools)
+        started = perf_counter()
+        try:
+            compacted = await self.compactor.do_compact(
+                full_context,
+                model,
+                model_provider,
+                tools=compact_tools,
+                instruction=instruction,
+                options=compact_options,
+            )
+        finally:
+            _compaction_duration.observe(perf_counter() - started, mode="manual")
+        _record_compaction_tokens("manual", compacted.usage)
         await self._record_compact_call(
             compact_options,
             compacted.usage,
@@ -759,6 +798,7 @@ class ContextManager:
         # Compact 打破 prefix cache——同步声明集（await 后求值）
         self._sync_declared_tools(current_tools())
 
+        _compactions.inc(mode="manual", outcome="applied")
         return compacted.usage.prompt_tokens, compacted.usage.completion_tokens
 
     # ── Pending compact 持久化 ────────────────────

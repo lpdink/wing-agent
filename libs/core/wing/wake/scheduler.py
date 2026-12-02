@@ -20,6 +20,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Protocol
 
 from wing.common.logger import log
+from wing.telemetry.errors import record_error
 
 if TYPE_CHECKING:
     from wing.wake.model import WakeTrigger
@@ -111,6 +112,7 @@ class WakeScheduler:
             try:
                 await self._source.fire_timer(trigger, self._clock())
             except Exception:
+                record_error("wake", "dispatch_failed")
                 log.exception(f"wake: trigger {trigger.id} failed")
         return len(triggers)
 
@@ -120,6 +122,7 @@ class WakeScheduler:
         try:
             await self._source.recover_missed()
         except Exception:
+            record_error("wake", "dispatch_failed")
             log.exception("wake: startup recovery failed")
         while not self._stopping:
             self._wake.clear()
