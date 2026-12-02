@@ -509,3 +509,55 @@ async def test_empty_chain_manual_compact_declares_resumption(tmp_dir):
     # 之后落链的 usage 是当前窗口的事实（整条链就是这一条消息）。
     cm.add_message(_turn_reply("first reply", prompt_tokens=42))
     assert cm._last_prompt_tokens() == 42
+
+
+@pytest.mark.asyncio
+async def test_pending_cut_off_the_chain_is_dropped_before_the_apply_threshold(tmp_dir):
+    """rewind 剪断 pending 的区间 → 下一次组装就丢弃（阈值没到也一样）。
+
+    丢弃若只在 apply 阈值成立时才发生，"有 pending 就提前返回"的组装路径会一直挡着
+    新的 early 压缩，直到上下文顶满窗口才想起压它——回退之后这一轮压缩等于停摆。
+    """
+    cm = _make_cm(tmp_dir)
+    cm.add_message(Message(role="user", content="alpha"))
+    cm.add_message(_turn_reply("reply one"))
+    await _assemble(cm)  # 触发：整窗 = [alpha, reply one]
+    assert cm._pending_compact_task is not None
+    await cm._pending_compact_task
+    assert cm._pending_compact_result is not None
+
+    # 回退到 "gamma"：回退行是 "reply one" 的副本 —— 区间末端（原 "reply one"）离链。
+    gamma = Message(role="user", content="gamma")
+    cm.add_message(gamma)
+    cm.rewind(gamma.uuid)  # ty: ignore[invalid-argument-type]
+    assert cm.get_context_window()[-1].content == "reply one"
+
+    # 这一轮的可采信 usage 是 None（回退行重置了边界、副本不带 usage）→ 阈值不成立，
+    # pending 仍然必须当场作废。
+    await _assemble(cm)
+    assert cm._pending_compact_result is None
+    assert cm._messages.read_aux(cm._PENDING_COMPACT_AUX_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_append_with_pending_compact_only_writes_when_threshold_is_met(tmp_dir):
+    """输入与换入同时发生：够 apply 阈值才由这一次调用写链，否则原样返回 False。"""
+    cm = _make_cm(tmp_dir)
+    cm.add_message(Message(role="user", content="alpha"))
+    cm.add_message(_turn_reply("reply one"))
+
+    incoming = Message(role="user", content="beta")
+    assert cm.append_with_pending_compact(incoming, lambda: []) is False
+    assert cm.get_context_window()[-1].content == "reply one"
+
+    await _assemble(cm)  # 触发后台压缩（整窗 = [alpha, reply one]）
+    assert cm._pending_compact_task is not None
+    await cm._pending_compact_task
+
+    # 口径 1100 ≥ apply（1000）：这次调用自己把输入写进新链（不交给调用方的 append）。
+    assert cm.append_with_pending_compact(incoming, lambda: []) is True
+    assert [m.content for m in cm.get_context_window()] == [
+        APPLIED_NODE,
+        "beta",
+    ], cm.get_context_window()
+    assert cm._pending_compact_result is None
