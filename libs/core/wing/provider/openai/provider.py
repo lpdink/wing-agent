@@ -351,10 +351,12 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 f"LLM response header timeout after {self.timeout_first_chunk}s "
                 f"(no response to the streaming request)"
             )
-            raise TimeoutError(
+            error = TimeoutError(
                 f"LLM response header timeout after {self.timeout_first_chunk}s "
                 f"(no response to the streaming request)"
             )
+            error.__dict__["error_class"] = "header_timeout"
+            raise error
 
         request_id = resp.headers.get("x-request-id", "")
         # 响应头到达时刻（首包 RT）——只是首 token RT 的兜底：本地/自建服务端

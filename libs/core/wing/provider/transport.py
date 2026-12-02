@@ -157,9 +157,11 @@ async def lines_with_idle_timeout(
                 f"{context}: no data for {timeout:.0f}s after response header — "
                 f"treating the stream as stalled"
             )
-            raise TimeoutError(
+            error = TimeoutError(
                 f"{context} stalled: no data for {timeout:.0f}s after response header"
-            ) from None
+            )
+            error.__dict__["error_class"] = "stream_idle"
+            raise error from None
         yield line
 
 
@@ -194,6 +196,8 @@ class ProviderStreamError(Exception):
     绝不作为成功 turn 提交。
     """
 
+    error_class = "stream_error"
+
     def __init__(self, data: dict) -> None:
         self.data = data
         err = data.get("error") or {}
@@ -217,5 +221,7 @@ async def await_post(
         await raise_with_body(response)
     except TimeoutError:
         log.error(f"LLM request timeout after {timeout}s")
-        raise TimeoutError(f"LLM request timeout after {timeout}s")
+        error = TimeoutError(f"LLM request timeout after {timeout}s")
+        error.__dict__["error_class"] = "total_timeout"
+        raise error
     return response

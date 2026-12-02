@@ -431,10 +431,12 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 f"LLM response header timeout after {self.timeout_first_chunk}s "
                 f"(no response to the streaming request)"
             )
-            raise TimeoutError(
+            error = TimeoutError(
                 f"LLM response header timeout after {self.timeout_first_chunk}s "
                 f"(no response to the streaming request)"
             )
+            error.__dict__["error_class"] = "header_timeout"
+            raise error
 
         # 累积状态装入 caller 持有的容器（每次尝试重置——重试重传时
         # 快照只反映当前尝试，与消费者看到的内容一致）

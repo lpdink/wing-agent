@@ -55,6 +55,8 @@ class InvalidGenerationError(RuntimeError):
     重试耗尽沿 run_turn 错误路径上报——无效轮次绝不作为成功 turn 提交。
     """
 
+    error_class = "invalid_generation"
+
 
 @dataclass
 class _TurnAccumulator:

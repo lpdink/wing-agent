@@ -13,6 +13,24 @@ DEFAULT_MAX_RETRIES = 10
 DEFAULT_MAX_DELAY = 180.0
 
 
+_retry_observer: Callable[[str, Exception, bool], None] | None = None
+
+
+def set_retry_observer(observer: Callable[[str, Exception, bool], None] | None) -> None:
+    """Observe failed attempts just before backoff or final propagation."""
+    global _retry_observer
+    _retry_observer = observer
+
+
+def _notify_retry_observer(subject: str, exc: Exception, *, exhausted: bool) -> None:
+    observer = _retry_observer
+    if observer is not None:
+        try:
+            observer(subject, exc, exhausted)
+        except Exception:
+            pass
+
+
 def _emit_retry_event(
     attempt: int, max_retries: int, subject: str, exc: Exception, delay: float
 ) -> None:
@@ -89,6 +107,7 @@ async def _await_backoff(
     )
     delay = min(base_delay * (2**attempt), max_delay)
     _emit_retry_event(attempt, max_retries, subject, exc, delay)
+    _notify_retry_observer(subject, exc, exhausted=False)
     await asyncio.sleep(delay)
 
 
@@ -132,9 +151,11 @@ def with_retry(
                         return await func(*args, **kwargs)
                     except Exception as e:
                         if not _should_retry(e, retry_on):
+                            _notify_retry_observer(subject, e, exhausted=True)
                             raise
                         last_exc = e
                         if attempt == resolved_retries:
+                            _notify_retry_observer(subject, e, exhausted=True)
                             raise last_exc
                         await _await_backoff(
                             attempt,
@@ -156,18 +177,15 @@ def with_retry(
             resolved_retries, resolved_max_delay = _resolve_retry_params(
                 args[0] if args else None, max_retries, max_delay
             )
-            last_exc: Exception | None = None
             for attempt in range(resolved_retries + 1):
                 try:
                     async for item in func(*args, **kwargs):
                         yield item
                     return
                 except Exception as e:
-                    if not _should_retry(e, retry_on):
+                    if not _should_retry(e, retry_on) or attempt == resolved_retries:
+                        _notify_retry_observer(subject, e, exhausted=True)
                         raise
-                    last_exc = e
-                    if attempt == resolved_retries:
-                        raise last_exc
                     await _await_backoff(
                         attempt,
                         max_retries=resolved_retries,

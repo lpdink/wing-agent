@@ -27,6 +27,7 @@ from wing.config import get_config, get_wing_home
 from wing.event import ToolExecutionTiming
 from wing.hooks import hooks
 from wing.schema import MediaRef, Message, Tool, ToolCall, ToolError, ToolOutput
+from wing.telemetry.errors import record_error
 
 from .event_sink import AgentEventSink
 from .tool_context import _tool_execution_measurement
@@ -291,6 +292,7 @@ class ToolExecutor:
                 f"you generated are invalid.\n{tc.arguments_error}\n"
                 f"Please re-issue the tool call with corrected arguments."
             )
+            record_error("tool", "invalid_args")
             return finish(result, success=False, executed=False)
 
         tool = self._tools.get(tc.name)
@@ -299,6 +301,7 @@ class ToolExecutor:
                 f"Error: unknown tool: {tc.name}, "
                 f"or you don't have permission to use it."
             )
+            record_error("tool", "unknown_tool")
             return finish(result, success=False, executed=False)
 
         try:
@@ -350,8 +353,10 @@ class ToolExecutor:
 
             return finish(content, success=True, media=media)
         except ToolError as e:
+            record_error("tool", "error")
             return finish(str(e), success=False)
         except Exception as e:
+            record_error("tool", "exception")
             return finish(f"Error executing tool '{tc.name}': {e}", success=False)
 
 

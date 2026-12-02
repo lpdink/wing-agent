@@ -70,6 +70,8 @@ class ProviderClosedError(RuntimeError):
     立刻失败而不是进重试栈空转——对已关闭的 client 重试永远不可能成功。
     """
 
+    error_class = "closed"
+
 
 @dataclass(frozen=True)
 class PendingToolView:
@@ -202,6 +204,11 @@ class ModelProvider(ABC):
     def protocol(self) -> str:
         """协议类型（来自 config，如 "openai" / "anthropic"）。"""
         return self._config.protocol
+
+    @property
+    def inflight(self) -> int:
+        """Calls currently holding this instance, including retry backoff."""
+        return self._inflight
 
     @property
     def config(self) -> "ProviderConfig":
