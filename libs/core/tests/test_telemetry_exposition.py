@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from math import inf, nan
+from typing import cast
 
 import pytest
 
@@ -184,3 +185,66 @@ def test_configured_and_collected_labels_cannot_break_response_encoding():
     assert "\nduration_seconds_bucket{" not in text
     assert 'rows{key="good"} 2\n' in text
     assert 'wing_metrics_collector_errors_total{collector="rows"} 1\n' in text
+
+
+class _TextWithOverrides(str):
+    def replace(self, old, new, count=-1):
+        return "\ud800"
+
+    def __str__(self):
+        return "\ud800"
+
+    def __hash__(self):
+        raise RuntimeError("text not normalized before hashing")
+
+
+def test_text_subclasses_are_normalized_before_storage_and_rendering():
+    reg = Registry()
+    name = _TextWithOverrides("requests_total")
+    doc = _TextWithOverrides("Requests")
+    key = _TextWithOverrides("key")
+    label = _TextWithOverrides("健康")
+    counter = reg.counter(name, doc, (key,))
+    counter.inc(key="健康")
+    counter.inc(key=label)
+    reg.gauge("rows", doc, (key,), collect=lambda: [((label,), 3)])
+
+    text = reg.render().encode("utf-8").decode("utf-8")
+    assert "# HELP requests_total Requests\n" in text
+    assert 'requests_total{key="健康"} 2\n' in text
+    assert 'rows{key="健康"} 3\n' in text
+    assert "\nwing_metrics_collector_errors_total{" not in text
+
+
+def test_collector_row_protocol_failures_leave_following_rows_intact():
+    class WrongArity(tuple):
+        def __iter__(self):
+            return iter(("unexpected", "extra"))
+
+    class BadNumber(float):
+        def __float__(self):
+            raise RuntimeError("cannot convert")
+
+    class BadRow:
+        def __iter__(self):
+            raise RuntimeError("cannot unpack")
+
+    rows = [
+        (("first",), 1),
+        (WrongArity(("bad",)), 2),
+        (("bad_number",), BadNumber(3)),
+        BadRow(),
+        (("last",), 4),
+    ]
+    reg = Registry()
+    reg.gauge(
+        "rows",
+        "Rows",
+        ("key",),
+        collect=lambda: cast(list[tuple[tuple[str, ...], float]], rows),
+    )
+    text = reg.render()
+    assert text.count("\nrows{") == 2
+    assert 'rows{key="first"} 1\n' in text
+    assert 'rows{key="last"} 4\n' in text
+    assert 'wing_metrics_collector_errors_total{collector="rows"} 3\n' in text

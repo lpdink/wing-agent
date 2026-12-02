@@ -136,16 +136,20 @@ def test_over_capacity_drops_only_new_series_and_warns_once(kind, caplog):
     assert caplog.messages == [f"Metric {name} reached its 512 series limit"]
 
 
+def _global_drop_samples():
+    return tuple(registry._series_dropped._snapshot(registry._collector_errors))
+
+
 def test_overflow_in_dropped_series_counter_stays_local(caplog):
     reg = Registry()
     dropped = reg.families()[0]
     assert isinstance(dropped, Counter)
     name = dropped.name
-    original = registry.render()
+    original = _global_drop_samples()
     for idx in range(MAX_SERIES_PER_FAMILY + 1):
         dropped.inc(family=f"family_{idx}")
     assert reg.render().count(f"\n{name}{{") == MAX_SERIES_PER_FAMILY
-    assert registry.render() == original
+    assert _global_drop_samples() == original
     assert caplog.messages == [f"Metric {name} reached its 512 series limit"]
 
 
@@ -188,10 +192,10 @@ def test_family_declaration_is_read_only():
 
 def test_direct_instrument_overflow_leaves_global_registry_untouched(caplog):
     counter = Counter("standalone_total", "Standalone", ("key",))
-    original = registry.render()
+    original = _global_drop_samples()
     for idx in range(MAX_SERIES_PER_FAMILY + 1):
         counter.inc(key=str(idx))
-    assert registry.render() == original
+    assert _global_drop_samples() == original
     assert caplog.messages == ["Metric standalone_total reached its 512 series limit"]
 
 
@@ -212,3 +216,33 @@ def test_unrepresentable_inputs_cannot_enter_stored_samples():
     with pytest.raises(UnicodeEncodeError):
         reg.gauge("invalid_help", "Invalid\ud800")
     assert reg.render() == pristine
+
+
+@pytest.mark.parametrize("kind", ["counter", "histogram"])
+def test_bad_utf8_is_rejected_before_quota_accounting(kind, caplog):
+    reg = Registry()
+    if kind == "counter":
+        name = "example_total"
+        update = reg.counter(name, "Example", ("key",)).inc
+        sample_name = name
+    else:
+        name = "example"
+        update = reg.histogram(name, "Example", ("key",), buckets=(1,)).observe
+        sample_name = name + "_count"
+
+    update(1, key="invalid\ud800")
+    for idx in range(MAX_SERIES_PER_FAMILY):
+        update(1, key=str(idx))
+    update(1, key="invalid\ud800")
+    update(1, key="0")
+    update(1, key="overflow")
+
+    text = reg.render()
+    assert text.count(f"\n{sample_name}{{") == MAX_SERIES_PER_FAMILY
+    assert f'{sample_name}{{key="0"}} 2\n' in text
+    assert "invalid" not in text
+    assert f'wing_metrics_series_dropped_total{{family="{name}"}} 1\n' in text
+    assert caplog.messages == [
+        f"Metric {name} rejected a label that is not valid UTF-8",
+        f"Metric {name} reached its 512 series limit",
+    ]

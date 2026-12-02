@@ -39,6 +39,12 @@ _METRIC_NAME = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 _LABEL_NAME = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 
 
+def _plain_text(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Metric text must be a string")
+    return str.__str__(value)
+
+
 class _Family[T]:
     _kind: ClassVar[str]
 
@@ -49,6 +55,9 @@ class _Family[T]:
         labels: tuple[str, ...],
         reserved_labels: tuple[str, ...],
     ) -> None:
+        name = _plain_text(name)
+        doc = _plain_text(doc)
+        labels = tuple(_plain_text(label) for label in labels)
         if not _METRIC_NAME.fullmatch(name):
             raise ValueError(f"Invalid metric name: {name!r}")
         if len(set(labels)) != len(labels) or any(
@@ -61,11 +70,12 @@ class _Family[T]:
         doc.encode("utf-8")
         self._name = name
         self._doc = doc
-        self._labels = tuple(labels)
+        self._labels = labels
         self._series: dict[tuple[str, ...], T] = {}
         self._lock = Lock()
         self._drop_counter: Counter | None = None
         self._warned_dropped = False
+        self._warned_invalid_labels = False
 
     @property
     def name(self) -> str:
@@ -88,21 +98,27 @@ class _Family[T]:
         if len(labels) == len(names):
             try:
                 if len(names) == 1:
-                    return (labels[names[0]],)
-                return tuple(map(labels.__getitem__, names))
+                    value = labels[names[0]]
+                    return (value if type(value) is str else _plain_text(value),)
+                return tuple(_plain_text(labels[name]) for name in names)
             except KeyError:
                 pass
         raise ValueError(f"{self.name} expects labels {names!r}")
 
     def _label_values_are_utf8(self, key: tuple[str, ...]) -> bool:
-        for value in key:
-            if not isinstance(value, str):
-                raise ValueError(f"{self.name} requires string label values")
-            try:
-                str.encode(value, "utf-8")
-            except UnicodeEncodeError:
-                return False
+        try:
+            for value in key:
+                value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
         return True
+
+    def _report_invalid_labels(self) -> None:
+        with self._lock:
+            if self._warned_invalid_labels:
+                return
+            self._warned_invalid_labels = True
+        _log.warning("Metric %s rejected a label that is not valid UTF-8", self.name)
 
     def _report_dropped(self) -> None:
         counter = self._drop_counter
@@ -123,6 +139,7 @@ class _Family[T]:
         with self._lock:
             self._series.clear()
             self._warned_dropped = False
+            self._warned_invalid_labels = False
 
 
 class _Scalar(_Family[float]):
@@ -157,11 +174,14 @@ class _Scalar(_Family[float]):
             if current is not None:
                 self._series[key] = current + value if add else value
                 return
-            if len(self._series) < MAX_SERIES_PER_FAMILY:
-                if self._label_values_are_utf8(key):
-                    self._series[key] = value
+            valid_labels = self._label_values_are_utf8(key)
+            if valid_labels and len(self._series) < MAX_SERIES_PER_FAMILY:
+                self._series[key] = value
                 return
-        self._report_dropped()
+        if valid_labels:
+            self._report_dropped()
+        else:
+            self._report_invalid_labels()
 
     def _snapshot(self, collector_errors: Counter) -> Iterable[_ScalarSample]:
         if self._collect is not None:
@@ -186,13 +206,18 @@ class _Scalar(_Family[float]):
                 return
             for row in rows:
                 try:
-                    key, value = row
-                    if not isinstance(key, tuple) or len(key) != len(self.labels):
+                    raw_key, value = row
+                    if not isinstance(raw_key, tuple):
+                        raise ValueError("Collector labels must be a tuple")
+                    key = tuple(_plain_text(label) for label in raw_key)
+                    if len(key) != len(self._labels) or not self._label_values_are_utf8(
+                        key
+                    ):
                         raise ValueError("Collector labels must match the declaration")
-                    if not self._label_values_are_utf8(key) or key in seen:
-                        raise ValueError("Collector labels must be valid and unique")
+                    if key in seen:
+                        raise ValueError("Collector labels must be unique")
                     value = _collector_number(value)
-                except (TypeError, ValueError, OverflowError):
+                except Exception:
                     collector_errors.inc(collector=self.name)
                     continue
                 if len(seen) >= MAX_SERIES_PER_FAMILY:
@@ -221,7 +246,7 @@ class Counter(_Scalar):
         *,
         read: Reader | None = None,
     ) -> None:
-        if not name.endswith("_total"):
+        if not str.endswith(name, "_total"):
             raise ValueError(f"Counter name must end with _total: {name!r}")
         super().__init__(name, doc, labels, ("self", "amount"), read)
 
@@ -255,7 +280,7 @@ class Gauge(_Scalar):
 @dataclass
 class _HistogramSeries:
     counts: list[int]
-    total: float = 0
+    total: float = 0.0
 
 
 class Histogram(_Family[_HistogramSeries]):
@@ -296,17 +321,20 @@ class Histogram(_Family[_HistogramSeries]):
         bucket = bisect_left(self._buckets, value)
         with self._lock:
             series = self._series.get(key)
-            if series is None and len(self._series) < MAX_SERIES_PER_FAMILY:
-                if not self._label_values_are_utf8(key):
-                    return
-                series = self._series[key] = _HistogramSeries(
-                    [0] * (len(self._buckets) + 1)
-                )
+            if series is None:
+                valid_labels = self._label_values_are_utf8(key)
+                if valid_labels and len(self._series) < MAX_SERIES_PER_FAMILY:
+                    series = self._series[key] = _HistogramSeries(
+                        [0] * (len(self._buckets) + 1)
+                    )
             if series is not None:
                 series.counts[bucket] += 1
                 series.total += value
                 return
-        self._report_dropped()
+        if valid_labels:
+            self._report_dropped()
+        else:
+            self._report_invalid_labels()
 
     def _snapshot(self) -> tuple[tuple[tuple[str, ...], tuple[int, ...], float], ...]:
         with self._lock:

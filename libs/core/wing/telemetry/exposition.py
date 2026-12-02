@@ -23,7 +23,7 @@ def _labels(names: tuple[str, ...], values: tuple[str, ...]) -> str:
 
 
 def _number(value: float) -> str:
-    if isinstance(value, int) or value.is_integer():
+    if value.is_integer():
         return str(int(value))
     if isnan(value):
         return "NaN"
