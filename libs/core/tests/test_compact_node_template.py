@@ -20,6 +20,7 @@ from wing.context import (
     Compactor,
     ContextManager,
     PendingCompact,
+    pick_cut,
     resolve_context_tokens,
 )
 from wing.context.compaction import (
@@ -567,11 +568,10 @@ class TestDoCompactSlots:
         """已知边界：last-user 没有长度上界——节点不会小于它保留的那份原话。
 
         节点正文（含那份原话）自己就跨过 early 阈值。区间里没有**更新的**原话可替换时，
-        压缩释放不出空间：**窗口里只剩节点**时两条切点路径都返回 0（`select_cut` 不把下标 0
-        当候选；估算兜底还会剔掉末尾那条未答复的 user 消息），连压缩都不发生；**后面跟着的
-        只有 assistant / tool 消息**时切点落在节点边界上，压掉的是节点自己——新节点继承同一份
-        原话、大小不变。（切点靠后、区间里带上更新的原话时槽位被替换、节点随之缩小，那是正常
-        多轮对话的形态，不属于这条边界。）
+        压缩释放不出空间：**窗口里只剩节点**时 `pick_cut` 返回 0（末尾那条未答复的 user
+        消息不进摘要），连压缩都不发生；**后面跟着的只有 assistant / tool 消息**时切点
+        落在整窗末端，压掉的是节点自己——新节点继承同一份原话、大小不变。（区间里带上
+        更新的原话时槽位被替换、节点随之缩小，那是正常多轮对话的形态，不属于这条边界。）
         这是"不限制槽位长度"的代价，不是崩溃；边界登记在 docs/dev/compaction.md。
         """
         huge = "x" * 40_000
@@ -590,15 +590,12 @@ class TestDoCompactSlots:
         window = cm.get_context_window()
         assert len(window) == 1
         assert resolve_context_tokens(window) >= compactor.compact_window_tokens
-        # 只剩节点：两条切点路径都压不掉任何东西（0 = 本轮无进展）。
-        assert compactor.pick_cut(window, trust_start=0, server_tokens=40_000) == 0
-        assert compactor.pick_cut(window, trust_start=0, server_tokens=None) == 0
-        # 后面跟着的只有 assistant 消息（没有更新的原话可替换）：切点落在节点边界上，
+        # 只剩节点（一条 user 消息）：压不掉任何东西（0 = 本轮无进展）。
+        assert pick_cut(window, measured_end=None) == 0
+        # 后面跟着的只有 assistant / tool 消息（没有更新的原话可替换）：整窗都进摘要，
         # 压掉的是节点自己——要么不压，要么压成同样大。
         continuation = [*window, _reply("still working")]
-        assert (
-            compactor.pick_cut(continuation, trust_start=0, server_tokens=40_000) == 1
-        )
+        assert pick_cut(continuation, measured_end=None) == 2
         rewritten = await compactor.do_compact(
             [cm.system_prompt, *continuation], "m", _provider("summary")[0]
         )

@@ -399,7 +399,7 @@ async def test_last_user_replaced_inherited_and_bounded(probe: Probe) -> None:
 CONTEXT_WINDOW = 1000
 KEEP_RECENT = 400
 
-#: 每一轮服务端 usage 恒定：切点因此固定落在最早的合法候选上（见场景内注释）。
+#: 每一轮服务端 usage 恒定：两个阈值每轮都成立，压缩按固定节奏触发（与切点怎么选无关）。
 FLAT_TOKENS = 1200
 
 BIG_TASK = "Refactor the whole module and keep going until it is done."
@@ -415,8 +415,8 @@ BIG_TASK = "Refactor the whole module and keep going until it is done."
 async def test_single_turn_long_task_never_quotes_the_summary(probe: Probe) -> None:
     """单轮长任务里自动压缩两轮：last-user 只会是原话，绝不是上一轮的摘要。
 
-    WHEN 一整轮里模型连续调用工具（每次请求的服务端 usage 相同 → 切点固定落在
-    最早的合格候选上），后台压缩换入后链路变成「压缩节点 + assistant/tool」，
+    WHEN 一整轮里模型连续调用工具（每次请求的服务端 usage 相同 → 两个阈值每轮都
+    成立、压缩按固定节奏触发），后台压缩换入后链路变成「压缩节点 + assistant/tool」，
     下一次压缩的区间里**没有任何真实 user 消息**
     THEN 换入之后链根的 last-user 槽仍逐字节等于本轮唯一那条用户原话；摘要文本
     一次都不出现在该槽里（否则节点会随压缩次数线性膨胀）。

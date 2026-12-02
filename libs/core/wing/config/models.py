@@ -114,8 +114,12 @@ class ModelSpec(BaseModel):
         gt=0,
     )
     keep_recent_tokens: int = S(
-        doc="压缩后保留的近期 token 数",
-        notes="必须小于 context_window_tokens。",
+        doc="压缩后的保留区目标（触发点 = 窗口 − 它）",
+        notes=(
+            "触发点（窗口 − 保留区）启动后台压缩，窗口处换入：换入后留下来的就是这两点"
+            "之间新增的那段（≈ 它）。这份余量同时要装压缩 prompt 与摘要 completion。\n"
+            "必须小于 context_window_tokens。"
+        ),
         apply=ApplyScope.NEXT_SESSION,
         default=DEFAULT_KEEP_RECENT_TOKENS,
         ge=0,

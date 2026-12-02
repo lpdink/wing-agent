@@ -951,8 +951,8 @@ pub struct ModelDetail {
     pub display_name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    /// 生效的上下文窗口 / 压缩保留区（token）——模型声明是唯一配置来源。
-    /// 未声明 → `None`（客户端不替网关猜默认值）。
+    /// 生效的上下文窗口 / 压缩后的保留区目标（token；触发点 = 窗口 − 它）——
+    /// 模型声明是唯一配置来源。未声明 → `None`（客户端不替网关猜默认值）。
     #[serde(default)]
     pub context_window_tokens: Option<u64>,
     #[serde(default)]

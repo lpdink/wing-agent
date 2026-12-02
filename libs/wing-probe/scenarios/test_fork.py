@@ -493,8 +493,8 @@ TAIL_CONTEXT_WINDOW = 1000
 TAIL_KEEP_RECENT = 400
 TAIL_COMPACT_WINDOW = TAIL_CONTEXT_WINDOW - TAIL_KEEP_RECENT
 
-#: 各轮服务端回报的 prompt_tokens（**必须增长**：切点锚在相邻两次 usage 之差上，
-#: 恒定值会让所有候选等价、切点退化到窗口头部；见 ``scenarios/test_auto_compact.py``）。
+#: 各轮服务端回报的 prompt_tokens（**必须增长**：两个阈值与换入都锚在它上面；恒定值
+#: 会让 early / apply 同时成立，压缩节奏失真——见 ``scenarios/test_auto_compact.py``）。
 REPLY_ONE_TOKENS = 300
 REPLY_TWO_TOKENS = 900
 PRE_COMPACT_TOKENS = 1200
@@ -522,8 +522,8 @@ async def test_fork_inside_retained_tail_keeps_token_baseline(probe: Probe) -> N
     换入时刻的链尖（边界）落在 fork 点之后 → 指向前缀之外 → 钉到前缀末条记录
     （= 子会话活跃链尖）→ 一条都不采信。
     """
-    # 口径：300 → 900 跨过 early（600），1200 跨过 apply（1000）；切点落在第一轮
-    # 问答之后（p("beta") 与 p("reply two") 之间的差 300 ≤ keep_recent）。
+    # 口径：300 → 900 跨过 early（600），1200 跨过 apply（1000）；切点停在触发那次
+    # 测量的末端（"beta"），"reply two" 的正文与之后的 turn 都留在链上。
     script = (
         Turn.of(text="reply one", usage=Usage(prompt_tokens=REPLY_ONE_TOKENS)),
         Turn.of(text="reply two", usage=Usage(prompt_tokens=REPLY_TWO_TOKENS)),
@@ -549,8 +549,7 @@ async def test_fork_inside_retained_tail_keeps_token_baseline(probe: Probe) -> N
     await session.chat("delta")
     source = probe.history(session)
     assert [message["content"] for message in source.messages()] == [
-        compact_node_text(COMPACT_TAIL_FORK_SUMMARY, last_user="alpha"),
-        "beta",
+        compact_node_text(COMPACT_TAIL_FORK_SUMMARY, last_user="beta"),
         "reply two",
         "gamma",
         f"<summary>{COMPACT_TAIL_FORK_SUMMARY}</summary>",
@@ -559,24 +558,25 @@ async def test_fork_inside_retained_tail_keeps_token_baseline(probe: Probe) -> N
     ], source.describe()
 
     # fork 点 = 保留区里的 user 消息（活跃链上的那条，uuid 已重链接）。
-    gamma = next(
+    delta = next(
         target
         for target in (await session.branches())["targets"]
-        if target["content"] == "gamma"
+        if target["content"] == "delta"
     )
-    child = await session.fork(gamma["uuid"])
+    child = await session.fork(delta["uuid"])
 
     child_view = probe.history(child)
     assert [message["content"] for message in child_view.messages()] == [
-        compact_node_text(COMPACT_TAIL_FORK_SUMMARY, last_user="alpha"),
-        "beta",
+        compact_node_text(COMPACT_TAIL_FORK_SUMMARY, last_user="beta"),
         "reply two",
+        "gamma",
+        f"<summary>{COMPACT_TAIL_FORK_SUMMARY}</summary>",
     ], child_view.describe()
     chain = child_view.active_chain()
     # 边界钉在子会话的链尖上（指向前缀之外时不得删键——删键会退回"信任保留区"）。
     assert chain[0]["usage_boundary_uuid"] == chain[-1]["uuid"], child_view.describe()
     # 保留区里那条 assistant 的压缩前 usage 照旧随行（审计事实，不是口径）。
-    assert chain[-1]["usage"]["prompt_tokens"] == REPLY_TWO_TOKENS, (
+    assert chain[-1]["usage"]["prompt_tokens"] == PRE_COMPACT_TOKENS, (
         child_view.describe()
     )
 

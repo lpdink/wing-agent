@@ -97,7 +97,9 @@ class ModelDetail(BaseModel):
     context_window_tokens: int = Field(
         description="上下文窗口 token 上限（达到后触发压缩）"
     )
-    keep_recent_tokens: int = Field(description="压缩后保留的近期 token 数")
+    keep_recent_tokens: int = Field(
+        description="压缩后的保留区目标（触发点 = 窗口 − 它）"
+    )
     capabilities: ModelCapabilities = Field(
         default_factory=ModelCapabilities, description="能力声明"
     )

@@ -6,8 +6,8 @@ assistant 携带的是**压缩前**窗口的 `prompt_tokens`——那个窗口�
 head。`_last_prompt_tokens` 是 `resolve_context_tokens` 的唯一来源（压缩双阈值 +
 `context_stats` 同源），读到它就等于把压缩前的 window 当成当前 context 大小：
 
-- `need_early_trigger` 假阳性 → 起一次多余的后台压缩，链已被压小、切点落在链尾 →
-  产出「整条链的摘要」；
+- `need_early_trigger` 假阳性 → 起一次多余的后台压缩，链其实已被压小、整窗再被压成
+  一条摘要；
 - 那个值同时 ≥ `context_window_tokens` → `need_apply_compact` 也假阳性 → 下一个请求
   把当时的整条链换成一个摘要节点（用户可感知为「对话被吞掉」）。
 
@@ -133,8 +133,8 @@ async def _drive_to_applied(cm: ContextManager) -> None:
     window = await _assemble(cm)  # 3 → 换入摘要
     contents = [m.content for m in window]
     assert contents[1] == APPLIED_NODE, contents
-    # 保留区 = 切点之后的尾部：第一次压缩的切点落在 "alpha" 之后（"reply one" 是
-    # 窗口里唯一可锚的位置——把问题压进摘要、把答案留在链上）。
+    # 保留区 = 触发之后新增的那段：第一次压缩的切点停在测量末端（"reply one" 的
+    # prompt_tokens 只覆盖 "alpha"），换入时被摘要的是 "alpha"，"reply one" 留下。
     assert contents[2:] == ["reply one", "beta", "beta reply"], contents
     assert cm._pending_compact_result is None
 
@@ -280,12 +280,11 @@ async def test_second_compaction_rebases_boundary(tmp_dir):
     cm.add_message(Message(role="user", content="epsilon"))
     cm.add_message(_turn_reply("epsilon reply"))
     contents = [m.content for m in await _assemble(cm)]
-    # 第二次的切点落在上次换入的边界处（信任起点）：上一次的摘要 + 保留区被重新
-    # 摘要，边界之后新落的 turn 留在链上。
-    # 第二次的区间里仍有真实 user 原话（"beta" 在保留区之外）→ 槽位被替换。
+    # 第二次的切点同样停在测量末端（"gamma reply" 的 usage）：上一次的摘要节点 +
+    # 保留区 + 新输入的 turn 一起被重新摘要（区间里有更新的 user 原话 "gamma" → 槽位
+    # 被替换），"gamma reply" 本身原样留下。
     assert contents[1:] == [
-        f"{COMPACT_SUMMARY}\n\n<last-user-message>\nbeta\n</last-user-message>",
-        "gamma",
+        f"{COMPACT_SUMMARY}\n\n<last-user-message>\ngamma\n</last-user-message>",
         "gamma reply",
         "epsilon",
         "epsilon reply",
@@ -323,7 +322,8 @@ async def test_compact_node_without_boundary_trusts_whole_chain(tmp_dir):
     assert cm._last_prompt_tokens() is None
 
 
-def test_usage_boundary_resolves_last_duplicate_event_in_message_coordinates(tmp_dir):
+def test_usage_boundary_resolves_against_the_message_not_the_event(tmp_dir):
+    """同 uuid 的事件节点不参与边界解析：边界是 Message 的链坐标。"""
     cm = _make_cm(tmp_dir)
     marker = Message(role="user", uuid="same", content="first")
     boundary = Message(role="user", content="boundary", usage_boundary_uuid="same")
@@ -342,9 +342,9 @@ def test_usage_boundary_resolves_last_duplicate_event_in_message_coordinates(tmp
         )
     )
 
-    assert cm._usage_window() == (3, None)
+    assert cm._last_prompt_tokens() is None
     cm.add_messages([fresh, zero])
-    assert cm._usage_window() == (3, 42)
+    assert cm._last_prompt_tokens() == 42
     assert cm.get_context_window() == [marker, boundary, stale, fresh, zero]
     assert cm.get_context_stats() == (5, 42)
 
@@ -383,44 +383,47 @@ async def test_relinked_declaration_is_remapped(tmp_dir):
     照抄旧 uuid 就指向离链的节点 → 读侧一条都不采信 → 换入之后落链的真实 usage 全部
     失效（与"换入后失效一次"的预期完全不同），重新加载也一样。
 
-    走的是**没有可用服务端 usage** 的兜底切点：usage 锚定的切点从不切在信任边界
-    之前，保留区里因此不会出现边界行；能让边界行落进保留区的只有两条路——估算兜底
-    （本用例），以及"pending 算好之后链又被 rewind 改过"（`_verify_snapshot_valid`
-    之外的时间窗）。
+    回退行落进保留区的唯一路径是"pending 算好之后链又被 rewind 改过"：切点停在触发
+    那次测量的末端，正常路径上保留区只装测量之后新增的消息。
     """
     cm = _make_cm(tmp_dir)
     cm.add_message(Message(role="user", content="alpha"))
-    # 早期消息够长：这一轮压缩的切点（估算 ≥ compact_window）落在它之后。
-    cm.add_message(
-        Message(role="assistant", content_blocks=[TextBlock(text="x" * 4000)])
-    )
-    cm.add_message(Message(role="user", content="beta"))
-    cm.add_message(_turn_reply("beta reply", prompt_tokens=0))
+    cm.add_message(_turn_reply("reply one"))  # usage 1100 → 可信
 
-    # 保留区里来一次回退：回退行（"beta reply" 的副本）边界信任从自己之后恢复。
-    gamma = Message(role="user", content="gamma")
-    cm.add_message(gamma)
-    cm.rewind(gamma.uuid)  # ty: ignore[invalid-argument-type]
-    rewind_row = cm.get_context_window()[-1]
-    assert rewind_row.usage_boundary_uuid == rewind_row.uuid, rewind_row
-
-    # 回退之后没有真实 usage（上游不回带）→ 触发压缩走估算兜底并换入。
-    cm.add_message(_turn_reply("fresh reply", prompt_tokens=0))
-    cm.add_message(Message(role="user", content="delta"))
+    # 触发 early compact：切点停在测量末端（"reply one" 的 usage 只覆盖 "alpha"），
+    # pending 的区间 = [alpha]。
     await _assemble(cm)
     assert cm._pending_compact_task is not None, [
         m.content for m in cm.get_context_window()
     ]
     await cm._pending_compact_task
+    assert cm._pending_compact_result is not None
+
+    # pending 算好之后链被改动：回退行（"gamma" 的副本）落在触发点之后，因此会成为
+    # 保留区的一员；它自带窗口边界（"信任从我之后恢复"）。
+    cm.add_message(Message(role="user", content="gamma"))
+    delta = Message(role="user", content="delta")
+    cm.add_message(delta)
+    cm.rewind(delta.uuid)  # ty: ignore[invalid-argument-type]
+    rewind_row = cm.get_context_window()[-1]
+    assert rewind_row.usage_boundary_uuid == rewind_row.uuid, rewind_row
+    assert len(cm.get_context_window()) == 3, cm.get_context_window()
+
+    # 回退之后落的真实 usage 让换入条件重新成立 → 换入。
+    cm.add_message(_turn_reply("fresh reply"))
     await _assemble(cm)
     assert cm._pending_compact_result is None
 
     # 保留区被重链接：回退行还在里面，它的边界指向**新的**自己（可解析）。
     chain = cm.get_context_window()
+    assert [m.content for m in chain[1:]] == ["reply one", "gamma", "fresh reply"], (
+        chain
+    )
     relinked_rows = [m for m in chain[1:] if m.usage_boundary_uuid is not None]
     assert len(relinked_rows) == 1, [m.content for m in chain]
-    assert relinked_rows[0].content == "beta reply", relinked_rows[0]
+    assert relinked_rows[0].content == "gamma", relinked_rows[0]
     assert relinked_rows[0].usage_boundary_uuid == relinked_rows[0].uuid
+    assert relinked_rows[0].uuid != rewind_row.uuid
 
     # 换入之后落链的真实 usage 立刻生效（不是永久估算）——reload 后同样成立。
     cm.add_message(_turn_reply("post compact reply", prompt_tokens=300))
@@ -510,3 +513,58 @@ async def test_empty_chain_manual_compact_declares_resumption(tmp_dir):
     # 之后落链的 usage 是当前窗口的事实（整条链就是这一条消息）。
     cm.add_message(_turn_reply("first reply", prompt_tokens=42))
     assert cm._last_prompt_tokens() == 42
+
+
+@pytest.mark.asyncio
+async def test_pending_cut_off_the_chain_is_dropped_before_the_apply_threshold(tmp_dir):
+    """rewind 剪断 pending 的区间 → 下一次组装就丢弃（阈值没到也一样）。
+
+    丢弃若只在 apply 阈值成立时才发生，"有 pending 就提前返回"的组装路径会一直挡着
+    新的 early 压缩，直到上下文顶满窗口才想起压它——回退之后这一轮压缩等于停摆。
+    """
+    cm = _make_cm(tmp_dir)
+    cm.add_message(Message(role="user", content="alpha"))
+    cm.add_message(_turn_reply("reply one", prompt_tokens=300))
+    cm.add_message(Message(role="user", content="beta"))
+    cm.add_message(_turn_reply("reply two"))  # usage 1100 → 可信
+    await _assemble(cm)  # 触发：区间 = [alpha, reply one, beta]（测量停在 "reply two"）
+    assert cm._pending_compact_task is not None
+    await cm._pending_compact_task
+    assert cm._pending_compact_result is not None
+
+    # 回退到 "beta"（区间里的一条）：回退行是 "reply one" 的副本 —— 区间末端（beta）
+    # 随之离链。
+    beta = next(m for m in cm.get_context_window() if m.content == "beta")
+    cm.rewind(beta.uuid)  # ty: ignore[invalid-argument-type]
+    assert cm.get_context_window()[-1].content == "reply one"
+
+    # 这一轮的可采信 usage 是 None（回退行重置了边界、副本不带 usage）→ 阈值不成立，
+    # pending 仍然必须当场作废。
+    await _assemble(cm)
+    assert cm._pending_compact_result is None
+    assert cm._messages.read_aux(cm._PENDING_COMPACT_AUX_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_append_with_pending_compact_only_writes_when_threshold_is_met(tmp_dir):
+    """输入与换入同时发生：够 apply 阈值才由这一次调用写链，否则原样返回 False。"""
+    cm = _make_cm(tmp_dir)
+    cm.add_message(Message(role="user", content="alpha"))
+    cm.add_message(_turn_reply("reply one"))
+
+    incoming = Message(role="user", content="beta")
+    assert cm.append_with_pending_compact(incoming, lambda: []) is False
+    assert cm.get_context_window()[-1].content == "reply one"
+
+    await _assemble(cm)  # 触发后台压缩（整窗 = [alpha, reply one]）
+    assert cm._pending_compact_task is not None
+    await cm._pending_compact_task
+
+    # 口径 1100 ≥ apply（1000）：这次调用自己把输入写进新链（不交给调用方的 append）。
+    assert cm.append_with_pending_compact(incoming, lambda: []) is True
+    assert [m.content for m in cm.get_context_window()] == [
+        APPLIED_NODE,
+        "reply one",
+        "beta",
+    ], cm.get_context_window()
+    assert cm._pending_compact_result is None
