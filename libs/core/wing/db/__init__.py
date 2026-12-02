@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 from wing.config import get_wing_home
 from wing.db.database import DIAGNOSTIC_BUSY_TIMEOUT_MS, Database
@@ -18,6 +19,8 @@ __all__ = [
     "DIAGNOSTIC_BUSY_TIMEOUT_MS",
     "Database",
     "close_database",
+    "database_path",
+    "database_ready",
     "get_database",
     "reset_database",
 ]
@@ -33,12 +36,22 @@ _database: Database | None = None
 _lifecycle_lock = threading.Lock()
 
 
+def database_path() -> Path:
+    return get_wing_home() / DB_FILENAME
+
+
+def database_ready() -> bool:
+    """Read readiness without opening SQLite or taking the lifecycle lock."""
+    database = _database
+    return database is not None and database.ready
+
+
 def get_database() -> Database:
     """进程单例（首次调用时打开；打开失败也返回同一个降级对象）。"""
     global _database
     with _lifecycle_lock:
         if _database is None:
-            _database = Database(get_wing_home() / DB_FILENAME)
+            _database = Database(database_path())
         return _database
 
 

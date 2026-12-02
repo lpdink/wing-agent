@@ -8,11 +8,11 @@ from fastapi import FastAPI
 
 
 def register_routes(app: FastAPI) -> None:
-    """注册所有路由（session、system、settings、health、tools、wake、usage、workspace、ws）。"""
     from ..terminal import terminal_router
     from ..workspace import workspace_router
 
     from .health import router as health_router
+    from .metrics import router as metrics_router
     from .session import router as session_router
     from .settings import router as settings_router
     from .system import router as system_router
@@ -22,6 +22,7 @@ def register_routes(app: FastAPI) -> None:
     from .ws import router as ws_router
 
     app.include_router(health_router)
+    app.include_router(metrics_router)
     app.include_router(session_router)
     app.include_router(system_router)
     app.include_router(settings_router)

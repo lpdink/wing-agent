@@ -209,6 +209,7 @@ async def test_install_and_uninstall_are_idempotent(metrics, monkeypatch):
     bus = EventBus()
     monkeypatch.setattr(events, "event_bus", bus)
     monkeypatch.setattr(events, "_recorder", recorder)
+    monkeypatch.setattr(events, "_installed", False)
     monkeypatch.setattr("wing.common.with_retry._retry_observer", None)
 
     @with_retry(
