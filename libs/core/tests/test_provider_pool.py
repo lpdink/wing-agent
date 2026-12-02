@@ -19,7 +19,7 @@ import pytest
 
 from wing.config import AgentConfig, Config, ProviderConfig
 from wing.provider.base import ModelProvider, ProviderClosedError
-from wing.provider.pool import ProviderPool
+from wing.provider.pool import ProviderPool, inflight
 from wing.schema import LLMResponse, Message
 
 
@@ -73,7 +73,7 @@ def _install(pool: ProviderPool, *providers: ModelProvider) -> None:
 async def _wait_inflight(provider: ModelProvider, expected: int = 1) -> None:
     """等到在途计数到达期望值（在途请求已真正挂起）。"""
     for _ in range(200):
-        if provider._inflight == expected:
+        if provider.inflight == expected:
             return
         await asyncio.sleep(0)
     raise AssertionError(f"inflight never reached {expected}")
@@ -162,19 +162,62 @@ class TestPoolReset:
         pool = ProviderPool()
         provider = _ControlledProvider("default")
         _install(pool, provider)
+        monkeypatch.setattr("wing.provider.pool._pool", pool)
+        assert inflight() == {"default": 0}
 
         chunks: list[LLMResponse] = []
         task = asyncio.create_task(_collect(provider, chunks))
         await _wait_inflight(provider)
+        assert pool.inflight() == {"default": 1}
 
         await pool.reset()
         assert pool.get("default") is not provider  # 池已换新
+        assert pool.inflight() == {"default": 1}
 
         assert provider._closed is False  # 在途在身：不关闭
         provider.release.set()
         await asyncio.wait_for(task, timeout=1.0)
         assert chunks[-1].content == "done"
         assert provider._closed is True
+        assert inflight() == {"default": 0}
+
+    @pytest.mark.asyncio
+    async def test_reset_counts_calls_starting_on_old_instance_during_swap(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr("wing.config.loader._config", _config("first", "second"))
+        pool = ProviderPool()
+        first = _ControlledProvider("first")
+        second = _ControlledProvider("second")
+        _install(pool, first, second)
+        closing = asyncio.Event()
+        allow_close = asyncio.Event()
+
+        async def close_first():
+            closing.set()
+            await allow_close.wait()
+
+        monkeypatch.setattr(first, "_close_transport", close_first)
+        reset = asyncio.create_task(pool.reset())
+        collect = None
+        try:
+            await asyncio.wait_for(closing.wait(), timeout=1)
+            collect = asyncio.create_task(_collect(second, []))
+            await _wait_inflight(second)
+            assert pool.inflight() == {"first": 0, "second": 1}
+            allow_close.set()
+            await asyncio.wait_for(reset, timeout=1)
+            assert pool.inflight() == {"first": 0, "second": 1}
+            second.release.set()
+            await asyncio.wait_for(collect, timeout=1)
+            assert pool.inflight() == {"first": 0, "second": 0}
+        finally:
+            allow_close.set()
+            second.release.set()
+            await asyncio.gather(reset, return_exceptions=True)
+            if collect is not None:
+                await asyncio.gather(collect, return_exceptions=True)
+            await pool.close()
 
     @pytest.mark.asyncio
     async def test_reset_failure_keeps_pool_intact(self, monkeypatch):

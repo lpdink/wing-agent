@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncIterator, Sequence, cast
 
 from wing.common.logger import log
+from wing.common.with_retry import notify_retry_failure
 from wing.schema import (
     CachePart,
     CacheProbe,
@@ -244,9 +245,11 @@ class ModelProvider(ABC):
         self._inflight += 1
         try:
             if self._closed:
-                raise ProviderClosedError(
+                error = ProviderClosedError(
                     f"provider '{self._config.name}' client has been closed"
                 )
+                notify_retry_failure("generate", error)
+                raise error
             async for item in self._generate(
                 messages, model, tools, stream, accumulator, call
             ):

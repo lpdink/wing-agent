@@ -213,6 +213,26 @@ async def raise_with_body(resp: httpx.Response) -> None:
     raise ProviderHTTPError(resp.status_code, str(resp.url), resp.text)
 
 
+async def open_stream(
+    client: httpx.AsyncClient, request: httpx.Request, timeout: float
+) -> httpx.Response:
+    try:
+        response = await asyncio.wait_for(
+            client.send(request, stream=True), timeout=timeout
+        )
+    except TimeoutError:
+        message = (
+            f"LLM response header timeout after {timeout}s "
+            f"(no response to the streaming request)"
+        )
+        log.error(message)
+        error = TimeoutError(message)
+        error.__dict__["error_class"] = "header_timeout"
+        raise error
+    await raise_with_body(response)
+    return response
+
+
 async def await_post(
     post: Callable[[], Awaitable[httpx.Response]], timeout: float
 ) -> httpx.Response:

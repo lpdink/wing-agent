@@ -54,7 +54,9 @@ class ProviderPool:
         """Snapshot calls on current instances and instances draining after reload."""
         counts = {name: provider.inflight for name, provider in self._providers.items()}
         for provider in self._draining:
-            counts[provider.name] += provider.inflight
+            active = provider.inflight
+            if active:
+                counts[provider.name] += active
         return counts
 
     # ── 解析 ──────────────────────────────────────
@@ -96,9 +98,11 @@ class ProviderPool:
             provider for name, provider in self._providers.items() if name in fresh
         ]
         self._providers.update(fresh)
-        self._draining.update(provider for provider in displaced if provider.inflight)
+        self._draining.update(displaced)
         for provider in displaced:
             await provider.retire()
+            if not provider.inflight:
+                self._draining.discard(provider)
         log.info(
             f"provider pool reset: rebuilt {len(fresh)} provider(s), "
             f"retired {len(displaced)} old instance(s)"

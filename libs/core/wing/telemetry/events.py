@@ -8,6 +8,7 @@ from wing.common.with_retry import set_retry_observer
 from wing.event import (
     AskSettledEvent,
     InterruptedEvent,
+    LLMCallFinishedEvent,
     LLMCallMetricsEvent,
     ToolCallResultEvent,
     TurnResultEvent,
@@ -30,6 +31,7 @@ _EVENT_TYPES = frozenset(
     {
         "ask_settled",
         "interrupted",
+        "llm_call_finished",
         "llm_call_metrics",
         "tool_call_result",
         "turn_result",
@@ -153,7 +155,7 @@ class MetricsRecorder:
         )
         self._llm_stop_reasons = registry.counter(
             "wing_llm_stop_reasons_total",
-            "LLM stop reasons reported with usage",
+            "Final stop reasons of completed LLM calls reporting usage",
             ("reason",),
         )
         self._cache_verdicts = registry.counter(
@@ -190,10 +192,16 @@ class MetricsRecorder:
         if isinstance(event, TurnResultEvent):
             if event.subtype in _TURN_SUBTYPES:
                 self._turns.inc(subtype=event.subtype)
-            self._turn_duration.observe(event.duration_ms / 1000)
+            if event.post_commit_duration_seconds is not None:
+                self._turn_duration.observe(event.post_commit_duration_seconds)
             self._llm_rounds.observe(event.num_turns)
         elif isinstance(event, LLMCallMetricsEvent):
             self._record_llm_call(event)
+        elif isinstance(event, LLMCallFinishedEvent):
+            reason = (
+                event.stop_reason if event.stop_reason in _STOP_REASONS else "other"
+            )
+            self._llm_stop_reasons.inc(reason=reason)
         elif isinstance(event, ToolCallResultEvent):
             self._record_tool_call(event)
         elif isinstance(event, AskSettledEvent):
@@ -220,8 +228,6 @@ class MetricsRecorder:
         self._llm_first_chunk.observe(
             event.first_chunk_rt_ms / 1000, provider=provider, model=model
         )
-        reason = event.stop_reason if event.stop_reason in _STOP_REASONS else "other"
-        self._llm_stop_reasons.inc(reason=reason)
         if event.cache_verdict in _CACHE_VERDICTS:
             self._cache_verdicts.inc(verdict=event.cache_verdict)
         if event.cache_expected_tokens is not None:
@@ -240,14 +246,7 @@ class MetricsRecorder:
         if not exhausted:
             self._llm_retries.inc(stage=stage)
             return
-        # The outer generation wrapper also observes exhausted transport failures.
-        if stage == "generation" and exc.__dict__.pop(
-            "_wing_transport_error_recorded", False
-        ):
-            return
         self._llm_errors.inc(**{"class": classify_llm_error(exc)})
-        if stage == "transport":
-            exc.__dict__["_wing_transport_error_recorded"] = True
 
 
 _recorder: MetricsRecorder | None = None

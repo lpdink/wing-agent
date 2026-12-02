@@ -1,9 +1,11 @@
-import asyncio
+import time
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from _support import openai_sse, wait_until_async
 from wing.agent.react_loop import InvalidGenerationError
 from wing.common.with_retry import set_retry_observer, with_retry
 from wing.config import ProviderConfig
@@ -11,6 +13,7 @@ from wing.event import (
     AskSettledEvent,
     CompactDoneEvent,
     InterruptedEvent,
+    LLMCallFinishedEvent,
     LLMCallMetricsEvent,
     ReasoningEvent,
     TextEvent,
@@ -18,19 +21,22 @@ from wing.event import (
     ToolCallStreamEvent,
     TurnResultEvent,
     UserMessageAcceptedEvent,
+    wire_dump,
 )
-from wing.event_bus import EventBus
+from wing.event_bus import EventBus, event_bus
+from wing.hooks import hooks
 from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.base import ProviderClosedError
 from wing.provider.openai.provider import OpenAICompatProvider
-from wing.provider.pool import close_providers, get_provider, inflight, reset_providers
+from wing.provider.pool import close_providers
 from wing.provider.transport import (
     ProviderHTTPError,
     ProviderStreamError,
     await_post,
     lines_with_idle_timeout,
 )
-from wing.schema import ToolCall
+from wing.runtime import WingRuntime
+from wing.schema import LLMResponse, TextBlock, ToolCall
 from wing.telemetry import Registry
 from wing.telemetry import events
 from wing.telemetry.events import MetricsRecorder, classify_llm_error
@@ -46,7 +52,9 @@ def test_turn_input_interrupt_and_ask_metrics(metrics):
     registry, recorder = metrics
     for subtype in ("success", "error_during_execution", "error_max_turns"):
         recorder.on_event(
-            TurnResultEvent(subtype=subtype, duration_ms=1250, num_turns=2)
+            TurnResultEvent(
+                subtype=subtype, post_commit_duration_seconds=1.25, num_turns=2
+            )
         )
     recorder.on_event(UserMessageAcceptedEvent(content="first", session_id="session-1"))
     recorder.on_event(
@@ -129,6 +137,9 @@ def test_llm_metrics_use_call_identity_and_skip_missing_values(metrics):
             cache_verdict="unrecognized cache verdict",
         )
     )
+
+    for reason in ("length", "unrecognized vendor text", None):
+        recorder.on_event(LLMCallFinishedEvent(stop_reason=reason))
 
     text = registry.render()
     primary = 'provider="primary",model="test-model"'
@@ -293,6 +304,7 @@ async def test_nested_retry_counts_transport_final_failure_once(metrics):
         base_delay=0,
         label="模型生成",
         retry_on=(InvalidGenerationError,),
+        coalesce_nested_failures=True,
     )
     async def generation():
         async for _ in transport():
@@ -401,37 +413,170 @@ async def test_provider_marks_header_timeout_at_raise_site(provider_class, monke
 
 
 @pytest.mark.asyncio
-async def test_provider_inflight_includes_calls_draining_after_reload(monkeypatch):
-    assert inflight() == {}
-    old = get_provider("default")
-    assert isinstance(old, OpenAICompatProvider)
-    assert old.inflight == 0
-    ready = asyncio.Event()
-    release = asyncio.Event()
+async def test_retry_dedup_does_not_mutate_reused_exceptions(metrics):
+    registry, recorder = metrics
+    shared = RuntimeError("shared")
 
-    async def post(*args, **kwargs):
-        ready.set()
-        await release.wait()
-        return httpx.Response(200, json={"choices": [{"message": {"content": "done"}}]})
+    @with_retry(max_retries=0)
+    async def transport() -> AsyncIterator[None]:
+        yield None
+        raise shared
 
     async def collect():
-        return [chunk async for chunk in old.generate([], "gpt-4")]
+        async for _ in transport():
+            pass
 
-    monkeypatch.setattr(old._client, "post", post)
-    task = asyncio.create_task(collect())
+    @with_retry(max_retries=0, label="模型生成", coalesce_nested_failures=True)
+    async def generation():
+        raise shared
+
     try:
-        await asyncio.wait_for(ready.wait(), timeout=2)
-        assert old.inflight == 1
-        assert inflight() == {"default": 1}
-        await reset_providers()
-        assert old is not get_provider("default")
-        assert inflight() == {"default": 1, "alt": 0}
-        release.set()
-        await asyncio.wait_for(task, timeout=2)
-        assert old.inflight == 0
-        assert inflight() == {"default": 0, "alt": 0}
+        set_retry_observer(recorder.on_retry)
+        for call in (collect, generation):
+            with pytest.raises(RuntimeError) as caught:
+                await call()
+            assert caught.value is shared
+            assert vars(shared) == {}
     finally:
-        release.set()
-        await asyncio.gather(task, return_exceptions=True)
+        set_retry_observer(None)
+    assert 'wing_llm_errors_total{class="other"} 2\n' in registry.render()
+
+
+@pytest.mark.asyncio
+async def test_closed_provider_reports_to_direct_and_nested_callers_once_each(metrics):
+    registry, recorder = metrics
+    provider = OpenAICompatProvider(
+        ProviderConfig(name="test", base_url="https://example.test", api_key="test")
+    )
+    await provider.aclose()
+
+    async def direct():
+        async for _ in provider.generate([], "test-model"):
+            pass
+
+    @with_retry(max_retries=0, label="模型生成", coalesce_nested_failures=True)
+    async def nested():
+        await direct()
+
+    try:
+        set_retry_observer(recorder.on_retry)
+        for count, call in enumerate((direct, nested), 1):
+            with pytest.raises(ProviderClosedError):
+                await call()
+            assert (
+                f'wing_llm_errors_total{{class="closed"}} {count}\n'
+                in registry.render()
+            )
+    finally:
+        set_retry_observer(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_event_bus")
+@pytest.mark.parametrize("commit_fails", [False, True])
+async def test_turn_duration_starts_after_input_commit(
+    metrics, monkeypatch, commit_fails
+):
+    registry, recorder = metrics
+    agent = WingRuntime().create_session(backend="memory").agent
+    now = 100.0
+    monkeypatch.setattr(
+        "wing.agent.react_loop.time",
+        SimpleNamespace(time=time.time, monotonic=lambda: now),
+    )
+
+    async def before_user_message(value):
+        nonlocal now
+        now += 7
+        return value
+
+    async def generate(*args, **kwargs):
+        nonlocal now
+        now += 1
+        yield LLMResponse(content_blocks=[TextBlock(text="answer")])
+
+    if commit_fails:
+
+        def fail_append(message):
+            raise OSError("failed to commit input")
+
+        monkeypatch.setattr(agent.context_manager, "add_message", fail_append)
+    monkeypatch.setattr(agent.model_provider, "generate", generate)
+
+    events_seen: list[TurnResultEvent] = []
+
+    def collect(event):
+        if isinstance(event, TurnResultEvent):
+            events_seen.append(event)
+        recorder.on_event(event)
+
+    hooks.on("before_user_message")(before_user_message)
+    event_bus.subscribe(collect)
+    try:
+        await agent.post("question", request_id="turn-duration")
+        await wait_until_async(lambda: bool(events_seen))
+        (result,) = events_seen
+        assert "post_commit_duration_seconds" not in result.model_dump()
+        assert "post_commit_duration_seconds" not in wire_dump(result)
+        text = registry.render()
+        if commit_fails:
+            assert result.subtype == "error_during_execution"
+            assert "wing_turn_duration_seconds_count" not in text
+        else:
+            assert result.subtype == "success"
+            assert "wing_turn_duration_seconds_sum 1\n" in text
+    finally:
+        event_bus.unsubscribe(collect)
+        hooks.off("before_user_message", before_user_message)
+        await agent.shutdown()
         await close_providers()
-    assert inflight() == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_event_bus")
+@pytest.mark.parametrize("usage_first", [False, True])
+async def test_stop_reason_uses_final_openai_frame_without_changing_usage_event(
+    metrics, monkeypatch, usage_first
+):
+    registry, recorder = metrics
+    agent = WingRuntime().create_session(backend="memory").agent
+    provider = agent.model_provider
+    assert isinstance(provider, OpenAICompatProvider)
+    finish = {"choices": [{"delta": {}, "finish_reason": "length"}]}
+    usage = {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+    first = {"choices": [{"delta": {"content": "cut o"}}]}
+    tail = [usage, finish] if usage_first else [finish, usage]
+    response = "\n".join(openai_sse([first, *tail]))
+
+    async def send(request, *, stream):
+        return httpx.Response(200, text=response, request=request)
+
+    monkeypatch.setattr(provider._client, "send", send)
+    seen: list[LLMCallMetricsEvent | LLMCallFinishedEvent] = []
+
+    def collect(event):
+        if isinstance(event, (LLMCallMetricsEvent, LLMCallFinishedEvent)):
+            seen.append(event)
+        recorder.on_event(event)
+
+    event_bus.route_attach("frontend", agent.session_id)
+    event_bus.subscribe(collect)
+    try:
+        message = await agent._loop._call_llm(provider, [], "gpt-4", None)
+        assert message.stop_reason == "length"
+        live, finished = seen
+        assert isinstance(live, LLMCallMetricsEvent)
+        assert live.prompt_tokens == 10
+        assert live.stop_reason == (None if usage_first else "length")
+        assert live.target is not None and live.target.client_ids == ["frontend"]
+        assert isinstance(finished, LLMCallFinishedEvent)
+        assert not finished.persist
+        assert finished.target is not None and finished.target.client_ids == []
+        text = registry.render()
+        assert 'wing_llm_stop_reasons_total{reason="length"} 1\n' in text
+        assert 'wing_llm_stop_reasons_total{reason="other"}' not in text
+    finally:
+        event_bus.route_detach("frontend", agent.session_id)
+        event_bus.unsubscribe(collect)
+        await agent.shutdown()
+        await close_providers()

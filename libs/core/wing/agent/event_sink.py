@@ -36,6 +36,7 @@ from wing.event import (
     DoneEvent,
     ErrorEvent,
     EventTarget,
+    LLMCallFinishedEvent,
     LLMCallMetricsEvent,
     ReasoningEvent,
     TextEvent,
@@ -233,6 +234,7 @@ class AgentEventSink:
         result: str | None = None,
         num_turns: int = 0,
         duration_ms: int = 0,
+        post_commit_duration_seconds: float | None = None,
         usage: dict | None = None,
         errors: list[str] | None = None,
         is_error: bool = False,
@@ -245,6 +247,7 @@ class AgentEventSink:
                 result=result,
                 num_turns=num_turns,
                 duration_ms=duration_ms,
+                post_commit_duration_seconds=post_commit_duration_seconds,
                 usage=usage,
                 errors=errors or [],
             )
@@ -373,3 +376,6 @@ class AgentEventSink:
                 cache_diverged=cache_diverged,
             )
         )
+
+    def llm_call_finished(self, stop_reason: str | None) -> None:
+        self.emit(LLMCallFinishedEvent(stop_reason=stop_reason))

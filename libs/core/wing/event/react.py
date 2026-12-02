@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from wing.schema import MediaRef, usage_wire
 
-from .base import WingEvent
+from .base import EventTarget, WingEvent
 
 if TYPE_CHECKING:
     from wing.schema import Message, ToolCall
@@ -161,6 +161,15 @@ class LLMCallMetricsEvent(WingEvent):
     prefix_broken / cold / cold_expired）。空串 = 未计算（降级路径 / 探针关闭）。"""
     cache_diverged: str = ""
     """分叉处的段 label（如 `skills:pdf-tools`）。空串 = 本次没有分叉。"""
+
+
+class LLMCallFinishedEvent(WingEvent):
+    """The authoritative stop reason after the model stream has ended."""
+
+    type: Literal["llm_call_finished"] = "llm_call_finished"
+    persist: ClassVar[bool] = False
+    target: EventTarget = Field(default_factory=lambda: EventTarget(scope="client"))
+    stop_reason: str | None = None
 
 
 #: 用户在提问面板选 Cancel 时前端回写的哨兵内容（提问协议的一部分，不是展示文案）。
@@ -476,5 +485,7 @@ class TurnResultEvent(WingEvent):
     result: str | None = None
     num_turns: int = 0
     duration_ms: int = 0
+    post_commit_duration_seconds: float | None = Field(default=None, exclude=True)
+    """Live duration measured after the first input commit, for process metrics."""
     usage: dict | None = None
     errors: list[str] = Field(default_factory=list)

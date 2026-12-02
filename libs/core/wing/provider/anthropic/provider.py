@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import copy
 
-import asyncio
 import time
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
@@ -43,9 +42,9 @@ from wing.provider.transport import (
     lines_with_idle_timeout,
     make_http_limits,
     make_http_timeout,
+    open_stream,
     parse_json_event,
     parse_sse_stream,
-    raise_with_body,
 )
 from wing.schema import (
     CachePart,
@@ -412,31 +411,10 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         options: RequestOptions | None = None,
     ) -> AsyncIterator[LLMResponse]:
         t0 = time.monotonic()
-        try:
-            req = self._client.build_request(
-                "POST",
-                "/v1/messages",
-                json=body,
-                headers=self._request_headers(options),
-            )
-            resp = await asyncio.wait_for(
-                self._client.send(req, stream=True),
-                timeout=self.timeout_first_chunk,
-            )
-            await raise_with_body(resp)
-        except asyncio.TimeoutError:
-            # 只包住 send(stream=True)：等价于"响应头超时"，不是首 token 超时
-            # ——响应体自身的停滞由 lines_with_idle_timeout 判定。
-            log.error(
-                f"LLM response header timeout after {self.timeout_first_chunk}s "
-                f"(no response to the streaming request)"
-            )
-            error = TimeoutError(
-                f"LLM response header timeout after {self.timeout_first_chunk}s "
-                f"(no response to the streaming request)"
-            )
-            error.__dict__["error_class"] = "header_timeout"
-            raise error
+        req = self._client.build_request(
+            "POST", "/v1/messages", json=body, headers=self._request_headers(options)
+        )
+        resp = await open_stream(self._client, req, self.timeout_first_chunk)
 
         # 累积状态装入 caller 持有的容器（每次尝试重置——重试重传时
         # 快照只反映当前尝试，与消费者看到的内容一致）

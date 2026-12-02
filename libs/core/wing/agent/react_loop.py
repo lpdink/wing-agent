@@ -67,6 +67,7 @@ class _TurnAccumulator:
     last_text: str = ""
     usage: LLMUsage = field(default_factory=LLMUsage)
     start_time: float = field(default_factory=time.time)
+    input_committed_at: float | None = None
 
     def record_usage(self, usage: LLMUsage | None) -> None:
         if usage:
@@ -80,6 +81,11 @@ class _TurnAccumulator:
 
     def elapsed_ms(self) -> int:
         return int((time.time() - self.start_time) * 1000)
+
+    def post_commit_duration(self) -> float | None:
+        if self.input_committed_at is None:
+            return None
+        return time.monotonic() - self.input_committed_at
 
     def usage_dict(self) -> dict[str, int]:
         return usage_wire(self.usage)
@@ -247,6 +253,8 @@ class ReActLoop:
             suppress_drop = True
             raise
         else:
+            if not steer:
+                ctx.input_committed_at = time.monotonic()
             self._inbox.input_request_ids.remember_committed(origin_ids)
             suppress_drop = True
         finally:
@@ -295,6 +303,7 @@ class ReActLoop:
                         is_error=True,
                         num_turns=ctx.num_turns,
                         duration_ms=ctx.elapsed_ms(),
+                        post_commit_duration_seconds=ctx.post_commit_duration(),
                         usage=ctx.usage_dict(),
                         errors=[f"Reached max turns limit: {self.max_turns}"],
                     )
@@ -312,6 +321,7 @@ class ReActLoop:
                 result=ctx.last_text,
                 num_turns=ctx.num_turns,
                 duration_ms=ctx.elapsed_ms(),
+                post_commit_duration_seconds=ctx.post_commit_duration(),
                 usage=ctx.usage_dict(),
             )
             self._sink.done()
@@ -330,6 +340,7 @@ class ReActLoop:
                     is_error=True,
                     num_turns=ctx.num_turns,
                     duration_ms=ctx.elapsed_ms(),
+                    post_commit_duration_seconds=ctx.post_commit_duration(),
                     usage=ctx.usage_dict(),
                     errors=[error_detail],
                 )
@@ -398,7 +409,11 @@ class ReActLoop:
 
     # ── 生成有效性（无效轮次重试）─────────────────
 
-    @with_retry(label="模型生成", retry_on=(InvalidGenerationError,))
+    @with_retry(
+        label="模型生成",
+        retry_on=(InvalidGenerationError,),
+        coalesce_nested_failures=True,
+    )
     async def _call_llm_validated(self, ctx: "_TurnAccumulator", model: str) -> Message:
         """一次 LLM 生成 + 轮有效性校验；无效则抛错交给装饰器有界重试。
 
@@ -524,6 +539,7 @@ class ReActLoop:
         content_blocks: list[ContentBlock] | None = None
         last_usage: LLMUsage | None = None
         stop_reason: str | None = None
+        final_stop_reason: str | None = None
         # 缓存账本本次调用只记一次账（上游多帧报 usage 时按第一帧）。
         observed = False
         # 本次调用从发起到 usage 帧的时长（会话用量账本的 llm_time_ms 来源）。
@@ -551,6 +567,7 @@ class ReActLoop:
                 if chunk.content_blocks is not None:
                     # provider 产出的权威块数组（最终 chunk 携带）
                     content_blocks = chunk.content_blocks
+                    final_stop_reason = chunk.usage.stop_reason
 
                 if chunk.tool_call_deltas:
                     for delta in chunk.tool_call_deltas:
@@ -645,6 +662,8 @@ class ReActLoop:
                 "provider did not emit authoritative content_blocks "
                 "(stream ended without a complete block array)"
             )
+        if last_usage is not None:
+            self._sink.llm_call_finished(final_stop_reason)
         return Message(
             role="assistant",
             content_blocks=content_blocks,
