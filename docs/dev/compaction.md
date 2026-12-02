@@ -80,7 +80,12 @@ window=600k, keep_recent=100k
 
 切点算好之后就固化成 `PendingCompact`（`start_uuid` / `end_uuid` + 摘要正文），由
 `MessageLog` 的 aux 通道以 `pending_compact` 为键保存，文件后端写入会话目录下的
-`pending_compact.json`。换入时按 uuid 在当前链上自校验，找不到就丢弃（例如 rewind 或手动压缩改过链）。
+`pending_compact.json`。
+
+**自校验先在，阈值在后**：每次请求组装都先按 uuid 检查区间是否还完整地留在活跃链上，
+找不到就**当场丢弃**（rewind 改过链 / 手动压缩换过链），不看 apply 阈值。这个顺序是契约的
+一部分：等到窗口涨到 `context_window` 才丢弃，等于让一个永远不会生效的 pending 挡住整段
+early 压缩（红线：`scenarios/test_rewind.py::test_rewind_discards_the_pending_compaction`）。
 
 **压缩节点的形状**：一条普通的 **user 消息**——`role="user"` + 扁平 `content`（正文以
 `[Compact] ` 开头），**不带** `content_blocks`（块数组是 assistant 的唯一存储，非 assistant

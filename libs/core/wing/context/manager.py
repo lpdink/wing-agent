@@ -504,9 +504,8 @@ class ContextManager:
         *,
         next_message: Message | None = None,
     ) -> bool:
-        # 先判区间还在不在，再判阈值：区间被 rewind 剪断之后它永远不会再生效，而
-        # "有 pending 就提前返回"的组装路径会一直挡着新的 early 压缩，直到窗口涨到
-        # apply 阈值才丢弃它——那已经是"在越界上下文上才想起压缩"。
+        # 先验快照、再判阈值：区间已不在活跃链上（rewind 改过链）就当场丢弃——它永远
+        # 不会再换入，而"有 pending 就提前返回"的组装路径会挡住后续的 early 压缩。
         end_idx = self._verify_snapshot_valid(messages)
         if end_idx is None:
             self._discard_pending_compact()

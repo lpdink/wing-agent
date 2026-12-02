@@ -514,10 +514,10 @@ def _summary_looking() -> str:
 async def test_rewind_discards_the_pending_compaction(probe: Probe) -> None:
     """待生效的摘要被 rewind 剪断 → 下一次组装就作废，不让 early 压缩停摆（红线）。
 
-    pending 覆盖触发时刻的整窗，所以任何回退都会把它的区间剪断（`rewind` 用父节点的
-    副本替换父节点，被摘要的末端随之离链）。它永远不会再生效，但换入判定要等窗口涨到
-    `context_window`——在那之前"有 pending 就提前返回"的组装路径会一直挡着新的 early
-    压缩，于是回退之后这一轮压缩彻底停摆，直到上下文已经顶满窗口。
+    pending 覆盖触发时刻的整窗，回退到触发时刻已存在的消息会让它的区间末端离链
+    （`rewind` 用父节点的副本替换父节点）。这个 pending 再也不可能换入，但换入判定要等
+    窗口涨到 `context_window`——在那之前"有 pending 就提前返回"的组装路径会一直挡着新的
+    early 压缩，于是回退之后这一轮压缩停摆，直到上下文已经顶满窗口。
 
     WHEN 后台压缩待生效时 rewind，随后两轮重新把口径顶过 early 阈值
     THEN 第一次组装就丢掉悬空的 pending（aux 清空）；第二次组装按新窗口重新触发压缩
