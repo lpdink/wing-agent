@@ -72,6 +72,10 @@ wing/gateway/routes/metrics.py   GET /metrics
 `MetricsRecorder(identity=..., registry=...)` 注入。`Registry.reset()` 原位清空已存样本，保留指标声明与回调。
 共享单例的测试用差量断言。模块级指标持有已注册的对象引用，故共享实例须保持稳定。
 
+推送型标量（Counter / Gauge）的整数更新在进程内精确累加；累计超出 float64
+转换范围时，抓取按符号投影为 `+Inf` / `-Inf`（内部累计保留精确值，后续更新
+仍基于它），整页抓取不受影响。
+
 ### 错误分类（`wing_errors_total`）
 
 封闭词表在 `telemetry/errors.py`（component × kind，全部代码字面量）；

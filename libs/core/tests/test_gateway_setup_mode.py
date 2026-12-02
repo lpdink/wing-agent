@@ -1,4 +1,4 @@
-"""Setup mode 端到端（04）：降级启动 · 守门 · 修复模式鉴权 · 就地转入正常模式。
+"""Setup mode 端到端：降级启动 · 守门 · 修复模式鉴权 · 就地转入正常模式。
 
 使用真实 ``GatewayServer`` 与启用 lifespan 的 TestClient。验证配置损坏后进程继续运行，
 按 ``SETUP_ALLOWED_PATHS`` 放行请求，修复配置后就地转入正常模式。
