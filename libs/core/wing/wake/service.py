@@ -518,7 +518,6 @@ class WakeService:
             if not self._source_will_move_again(session_id):
                 return False
         except Exception:
-            record_error("wake", "dispatch_failed")
             log.exception("wake: failed to judge quiescence; delivering anyway")
             return False
         # 这一层还会自己再动：done 不成立。**不投递、不扣配额、保持武装**——它下一次收口会

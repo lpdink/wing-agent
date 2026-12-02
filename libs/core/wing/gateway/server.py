@@ -546,7 +546,7 @@ class GatewayServer:
 
         payload = json.dumps(wire_dump(event))
         # 切分也在 eager 阶段完成（与序列化同理）：帧内容定型后再交给 task，
-        # 不依赖任何延迟序列化的时序。小载荷原样单帧，零额外开销。
+        # 不依赖任何延迟序列化的时序。小载荷原样单帧。
         frames = build_frames(payload, event.type)
         if len(frames) > 1:
             _ws_events_chunked.inc()
@@ -585,7 +585,11 @@ class GatewayServer:
         size = sum(frame.size for frame in frames)
         if sender.pending_bytes + size > MAX_PENDING_EVENT_BYTES:
             sender.recycling = True
-            loop.create_task(self._recycle_client(ws, "backlog_exceeded"))
+            loop.create_task(
+                self._recycle_client(
+                    ws, "backlog_exceeded", detail="event backlog exceeds byte limit"
+                )
+            )
             return False
         sender.pending_bytes += size
         scheduled_at = perf_counter()
@@ -648,9 +652,13 @@ class GatewayServer:
         log.info(f"Client disconnected: {client_id} ({reason})")
         return client_id
 
-    async def _recycle_client(self, ws: WebSocket, reason: _RecycleReason) -> None:
+    async def _recycle_client(
+        self, ws: WebSocket, reason: _RecycleReason, *, detail: str | None = None
+    ) -> None:
         """回收慢/死消费者：先注销（投递立即停止），再尽力关闭连接。"""
-        client_id = await self.drop_client(ws, reason=reason)
+        client_id = await self.drop_client(
+            ws, reason=detail if detail is not None else reason
+        )
         if client_id is None:
             return
         _ws_clients_recycled.inc(reason=reason)
@@ -713,11 +721,15 @@ class GatewayServer:
             log.error(
                 f"Dropping slow client: send blocked for >{WRITE_TIMEOUT_SECONDS:.0f}s"
             )
-            await self._recycle_client(ws, "write_timeout")
+            await self._recycle_client(
+                ws,
+                "write_timeout",
+                detail=f"write timeout after {WRITE_TIMEOUT_SECONDS:.0f}s",
+            )
             return False
         except Exception as e:
             log.error(f"Failed to send to client: {e}")
-            await self._recycle_client(ws, "send_failed")
+            await self._recycle_client(ws, "send_failed", detail=f"send failed: {e}")
             return False
         _ws_outbound_bytes.inc(len(data.encode("utf-8")) if size is None else size)
         _ws_outbound_frames.inc()

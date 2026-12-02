@@ -7,6 +7,7 @@
 """
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -419,6 +420,8 @@ class Compactor:
         tools: list | None = None,
         instruction: str | None = None,
         options: "RequestOptions | None" = None,
+        *,
+        on_usage: Callable[[LLMUsage], None] | None = None,
     ) -> LLMResponse:
         """执行压缩。
 
@@ -477,6 +480,9 @@ class Compactor:
 
         if response is None:
             response = LLMResponse(content="")
+        elif on_usage is not None:
+            # A rejected summary can still carry billable usage.
+            on_usage(response.usage)
 
         summary = strip_compact_tags(
             self._extract_compact_result(response.content or "")

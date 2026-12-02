@@ -105,7 +105,7 @@ class WakeScheduler:
     async def fire_due(self) -> int:
         """触发所有已到期的 timer（按排期顺序），返回实际处理的条数。
 
-        单条失败只记日志，不影响其它条（与 ``BackgroundScheduler`` 的 job 异常隔离同款）。
+        单条失败与其它触发器隔离。
         """
         triggers = self._source.due_timers(self._clock())
         for trigger in triggers:

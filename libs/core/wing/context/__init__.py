@@ -24,7 +24,7 @@ from .compaction import (
     pick_cut,
     resolve_context_tokens,
 )
-from .manager import ContextManager
+from .manager import ContextManager, record_manual_compaction_failure
 
 __all__ = [
     "CacheLedger",
@@ -36,5 +36,6 @@ __all__ = [
     "build_report",
     "pick_cut",
     "resolve_context_tokens",
+    "record_manual_compaction_failure",
     "empty_report",
 ]

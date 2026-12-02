@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from _support import gateway_server, make_cm, materialize, png_bytes, wait_until_async
 from wing.background import BackgroundScheduler
-from wing.context import Compactor
+from wing.context import CompactionAborted, Compactor
 from wing.db import Database
 from wing.event import EventTarget, NoticeEvent, TurnResultEvent, WingEvent
 from wing.event_bus import event_bus
@@ -28,6 +30,7 @@ from wing.store import FileSessionStore, HistoryWriteUncertain, SessionMetadata
 from wing.telemetry.registry import registry
 from wing.wake import WakeService
 from wing.wake.ports import WakePorts
+from wing.wake.scheduler import TriggerSource, WakeScheduler
 from wing.wake.store import WakeWriteLost
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
@@ -100,9 +103,19 @@ async def test_session_metrics_count_only_completed_lifecycle_changes(tmp_path: 
         await manager.wait_teardowns()
 
 
-@pytest.mark.parametrize("outcome", ["applied", "discarded", "failed"])
+@pytest.mark.parametrize(
+    ("outcome", "summary"),
+    [
+        ("applied", "<summary>compressed</summary>"),
+        ("discarded", "<summary>compressed</summary>"),
+        ("failed", "missing summary tags"),
+        ("failed", None),
+    ],
+)
 @pytest.mark.asyncio
-async def test_auto_compaction_reports_result_and_usage(tmp_path: Path, outcome: str):
+async def test_auto_compaction_reports_result_and_usage(
+    tmp_path: Path, outcome: str, summary: str | None
+):
     cm = make_cm(tmp_path, compactor=Compactor(200, 50))
     cm.add_message(Message(role="user", content="x" * 800))
     cm.add_message(
@@ -112,10 +125,10 @@ async def test_auto_compaction_reports_result_and_usage(tmp_path: Path, outcome:
     provider = MagicMock(spec=ModelProvider)
 
     async def generate(*args: Any, **kwargs: Any):
-        if outcome == "failed":
+        if summary is None:
             raise RuntimeError("fake provider failure")
         yield LLMResponse(
-            content="<summary>compressed</summary>",
+            content=summary,
             usage=LLMUsage(prompt_tokens=45, completion_tokens=7),
         )
 
@@ -139,34 +152,46 @@ async def test_auto_compaction_reports_result_and_usage(tmp_path: Path, outcome:
     assert _delta(before, 'wing_compaction_duration_seconds_count{mode="auto"}') == 1
     assert _delta(
         before, 'wing_compaction_tokens_total{mode="auto",kind="prompt"}'
-    ) == (0 if outcome == "failed" else 45)
+    ) == (0 if summary is None else 45)
     assert _delta(
         before, 'wing_compaction_tokens_total{mode="auto",kind="completion"}'
-    ) == (0 if outcome == "failed" else 7)
+    ) == (0 if summary is None else 7)
 
 
+@pytest.mark.parametrize(
+    ("prompt_tokens", "valid_summary", "counted_prompt"),
+    [(23, True, 23), (10**309, True, 0), (-1, True, 0), (23, False, 23)],
+)
 @pytest.mark.asyncio
-async def test_manual_compaction_records_usage_and_application(tmp_path: Path):
+async def test_manual_compaction_records_usage_and_application(
+    tmp_path: Path, prompt_tokens: int, valid_summary: bool, counted_prompt: int
+):
     cm = make_cm(tmp_path, compactor=Compactor(200, 50))
     cm.add_message(Message(role="user", content="hello"))
     provider = MagicMock(spec=ModelProvider)
 
     async def generate(*args: Any, **kwargs: Any):
         yield LLMResponse(
-            content="<summary>compressed</summary>",
-            usage=LLMUsage(prompt_tokens=23, completion_tokens=4),
+            content="<summary>compressed</summary>" if valid_summary else "bad summary",
+            usage=LLMUsage(prompt_tokens=prompt_tokens, completion_tokens=4),
         )
 
     provider.generate = generate
     before = _samples()
-    assert await cm.do_manual_compact("m", provider, list) == (23, 4)
-    assert (
-        _delta(before, 'wing_compactions_total{mode="manual",outcome="applied"}') == 1
-    )
+    if valid_summary:
+        assert await cm.do_manual_compact("m", provider, list) == (prompt_tokens, 4)
+        assert "compressed" in (cm.get_context_window()[0].content or "")
+    else:
+        with pytest.raises(RuntimeError, match="can't extract summary"):
+            await cm.do_manual_compact("m", provider, list)
+        assert cm.get_context_window()[0].content == "hello"
+    assert _delta(
+        before, 'wing_compactions_total{mode="manual",outcome="applied"}'
+    ) == int(valid_summary)
     assert _delta(before, 'wing_compaction_duration_seconds_count{mode="manual"}') == 1
     assert (
         _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="prompt"}')
-        == 23
+        == counted_prompt
     )
     assert (
         _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="completion"}')
@@ -176,7 +201,13 @@ async def test_manual_compaction_records_usage_and_application(tmp_path: Path):
 
 @pytest.mark.parametrize(
     ("error", "status", "failures"),
-    [(TimeoutError(), 504, 1), (Exception("failed"), 500, 1), (LookupError(), 404, 0)],
+    [
+        (TimeoutError(), 504, 1),
+        (Exception("failed"), 500, 1),
+        (LookupError(), 404, 0),
+        (RuntimeError("can't extract summary"), 400, 0),
+        (CompactionAborted("chain changed"), 409, 0),
+    ],
 )
 def test_manual_compaction_http_failure_mapping(
     tmp_path: Path, monkeypatch, error, status, failures
@@ -228,7 +259,9 @@ async def test_wake_metrics_count_held_events_and_delivery_attempts(tmp_path: Pa
             == 0
         )
 
-        ports.session_will_run_again.return_value = False
+        ports.session_will_run_again.side_effect = RuntimeError(
+            "cannot judge quiescence"
+        )
         await wake._dispatch("done", "child", event)
         assert ports.deliver.await_count == 2
         assert (
@@ -236,6 +269,10 @@ async def test_wake_metrics_count_held_events_and_delivery_attempts(tmp_path: Pa
                 before, 'wing_wake_deliveries_total{kind="session",outcome="delivered"}'
             )
             == 2
+        )
+        assert (
+            _delta(before, 'wing_errors_total{component="wake",kind="dispatch_failed"}')
+            == 0
         )
         ports.deliver.side_effect = RuntimeError("delivery failed")
         await wake.fire_timer(timer, 2000)
@@ -245,6 +282,22 @@ async def test_wake_metrics_count_held_events_and_delivery_attempts(tmp_path: Pa
         )
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_wake_scheduler_counts_failed_dispatch_and_continues():
+    source = MagicMock(spec=TriggerSource)
+    triggers = [MagicMock(id=1), MagicMock(id=2)]
+    source.due_timers.return_value = triggers
+    source.fire_timer.side_effect = [RuntimeError("failed timer"), None]
+    scheduler = WakeScheduler(source, clock=lambda: 1000)
+    before = _samples()
+    assert await scheduler.fire_due() == 2
+    assert source.fire_timer.await_count == 2
+    assert (
+        _delta(before, 'wing_errors_total{component="wake",kind="dispatch_failed"}')
+        == 1
+    )
 
 
 def test_store_metrics_use_committed_utf8_bytes(tmp_path: Path, monkeypatch):
@@ -289,11 +342,26 @@ def test_db_failures_and_wake_write_loss(tmp_path: Path, monkeypatch):
     try:
         assert db.ready
         assert not db.execute("invalid SQL")
-        db._fail(sqlite3.OperationalError("database is locked"))
-        assert (
-            _delta(before, 'wing_errors_total{component="db",kind="write_failed"}') == 1
-        )
+        with closing(sqlite3.connect(db.path)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            with db.transaction(busy_timeout_ms=1) as handle:
+                assert not handle.live
+            assert not handle.committed
         assert _delta(before, 'wing_errors_total{component="db",kind="busy"}') == 1
+
+        assert db.execute("PRAGMA foreign_keys = ON")
+        assert db.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        assert db.execute(
+            "CREATE TABLE child (pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)"
+        )
+        with db.transaction() as handle:
+            assert handle.live
+            assert db.execute("INSERT INTO child VALUES (1)")
+        assert not handle.committed
+        assert not db.query("SELECT * FROM child")
+        assert (
+            _delta(before, 'wing_errors_total{component="db",kind="write_failed"}') == 2
+        )
 
         wake = WakeService(MagicMock(spec=WakePorts), database=db)
         trigger = wake.create(
@@ -346,6 +414,18 @@ async def test_background_job_latest_duration_and_success(monkeypatch):
     )
 
 
+@pytest.mark.asyncio
+async def test_background_job_custom_name_stays_out_of_metrics():
+    ran = []
+    scheduler = BackgroundScheduler(clock=lambda: 0)
+    scheduler.add_job(
+        "custom/user job", 10, lambda: ran.append(True), initial_delay_seconds=0
+    )
+    await scheduler._run_due_jobs()
+    assert ran == [True]
+    assert not any('job="custom/user job"' in sample for sample in _samples())
+
+
 def test_event_bus_metrics_preserve_routing_and_subscriber_isolation():
     before = _samples()
     received = []
@@ -375,14 +455,26 @@ def test_event_bus_metrics_preserve_routing_and_subscriber_isolation():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["backlog_exceeded", "send_failed", "write_timeout"])
+@pytest.mark.parametrize(
+    ("reason", "detail"),
+    [
+        ("backlog_exceeded", "event backlog exceeds byte limit"),
+        ("send_failed", "send failed: private error text"),
+        ("write_timeout", "write timeout after 60s"),
+    ],
+)
 async def test_ws_recycling_counts_once_with_bounded_reason(
-    tmp_path: Path, monkeypatch, reason
+    tmp_path: Path, monkeypatch, reason, detail
 ):
     with gateway_server(tmp_path, monkeypatch) as server:
         ws = MagicMock(send_text=AsyncMock(), close=AsyncMock())
         server.clients["slow"] = ws
         server.ws_to_clients[ws] = "slow"
+        server.remote_tools.attach("slow", ws)
+        in_flight = asyncio.create_task(
+            server.remote_tools._dispatch("slow", "tool", {})
+        )
+        await wait_until_async(lambda: ws.send_text.await_count == 1)
         before = _samples()
         if reason == "backlog_exceeded":
             monkeypatch.setattr("wing.gateway.server.MAX_PENDING_EVENT_BYTES", 0)
@@ -395,6 +487,9 @@ async def test_ws_recycling_counts_once_with_bounded_reason(
                 else RuntimeError("private error text")
             )
             assert not await server._send_text(ws, "a")
+        with pytest.raises(ToolError) as error:
+            await asyncio.wait_for(in_flight, timeout=3)
+        assert str(error.value) == f"remote tool call aborted: {detail}"
         await server._recycle_client(ws, reason=reason)
         assert (
             _delta(before, f'wing_ws_clients_recycled_total{{reason="{reason}"}}') == 1
@@ -436,6 +531,31 @@ async def test_ws_chunked_delivery_counts_encoded_wire_bytes(
             _delta(before, 'wing_errors_total{component="ws",kind="frame_oversized"}')
             == 1
         )
+
+
+@pytest.mark.asyncio
+async def test_ws_broadcast_counts_one_chunked_event_for_two_subscribers(
+    tmp_path: Path, monkeypatch
+):
+    with gateway_server(tmp_path, monkeypatch) as server:
+        sockets = [MagicMock(send_text=AsyncMock()) for _ in range(2)]
+        for i, ws in enumerate(sockets):
+            client_id = f"client-{i}"
+            server.clients[client_id] = ws
+            server.ws_to_clients[ws] = client_id
+        monkeypatch.setattr("wing.gateway.frames.SOFT_LIMIT_BYTES", 150)
+        before = _samples()
+        server._on_event(
+            NoticeEvent(message="a" * 800, target=EventTarget(scope="global"))
+        )
+        await wait_until_async(
+            lambda: all(server._event_senders[ws].pending_bytes == 0 for ws in sockets)
+        )
+        first, second = (ws.send_text.await_args_list for ws in sockets)
+        assert first == second and len(first) > 1
+        assert _delta(before, "wing_ws_events_chunked_total") == 1
+        assert _delta(before, "wing_ws_outbound_frames_total") == 2 * len(first)
+        assert _delta(before, "wing_ws_delivery_seconds_count") == 2
 
 
 def test_ws_invalid_frames_and_media_uploads(tmp_path: Path, monkeypatch):

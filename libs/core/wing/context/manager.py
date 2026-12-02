@@ -4,9 +4,11 @@ import json
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
+from math import isfinite
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from wing.chain import TrackedList
 from wing.common.logger import log
@@ -18,6 +20,7 @@ from wing.schema import (
     CacheProbe,
     CacheSource,
     ChainNode,
+    LLMResponse,
     LLMUsage,
     Message,
     Tool,
@@ -73,10 +76,16 @@ def record_manual_compaction_failure() -> None:
 
 
 def _record_compaction_tokens(mode: str, usage: LLMUsage) -> None:
-    _compaction_tokens.inc(max(0, usage.prompt_tokens), mode=mode, kind="prompt")
-    _compaction_tokens.inc(
-        max(0, usage.completion_tokens), mode=mode, kind="completion"
-    )
+    for kind, tokens in (
+        ("prompt", usage.prompt_tokens),
+        ("completion", usage.completion_tokens),
+    ):
+        try:
+            amount = float(tokens)
+        except OverflowError:
+            continue
+        if amount >= 0 and isfinite(amount):
+            _compaction_tokens.inc(amount, mode=mode, kind=kind)
 
 
 class ContextManager:
@@ -558,6 +567,34 @@ class ContextManager:
 
     # ── 异步 compact 内部方法 ─────────────────────
 
+    async def _run_compaction(
+        self,
+        mode: Literal["auto", "manual"],
+        full_context: list[Message],
+        model: str,
+        model_provider: ModelProvider,
+        tools: list[Tool],
+        options: "RequestOptions | None",
+        *,
+        instruction: str | None = None,
+    ) -> LLMResponse:
+        compactor = self.compactor
+        if compactor is None:
+            raise RuntimeError("compactor not configured")
+        started = perf_counter()
+        try:
+            return await compactor.do_compact(
+                full_context,
+                model,
+                model_provider,
+                tools=tools,
+                instruction=instruction,
+                options=options,
+                on_usage=partial(_record_compaction_tokens, mode),
+            )
+        finally:
+            _compaction_duration.observe(perf_counter() - started, mode=mode)
+
     def _start_background_compact(
         self,
         msgs: list[Message],
@@ -581,18 +618,14 @@ class ContextManager:
         async def _run() -> None:
             try:
                 compact_options = self.compact_options(options)
-                started = perf_counter()
-                try:
-                    response = await self.compactor.do_compact(
-                        full_context,
-                        model,
-                        model_provider,
-                        tools=compact_tools,
-                        options=compact_options,
-                    )
-                finally:
-                    _compaction_duration.observe(perf_counter() - started, mode="auto")
-                _record_compaction_tokens("auto", response.usage)
+                response = await self._run_compaction(
+                    "auto",
+                    full_context,
+                    model,
+                    model_provider,
+                    compact_tools,
+                    compact_options,
+                )
                 await self._record_compact_call(
                     compact_options,
                     response.usage,
@@ -711,7 +744,7 @@ class ContextManager:
         self._delete_pending_compact()
 
     def _discard_pending_compact(self) -> None:
-        """丢弃 pending compact 状态（UUID 校验失败时调用）。"""
+        """丢弃过期的 pending 状态，或为手动压缩清理旧的预计算。"""
         if self._pending_compact_task and not self._pending_compact_task.done():
             self._pending_compact_task.cancel()
         self._pending_compact_task = None
@@ -754,20 +787,15 @@ class ContextManager:
         full_context = [self.system_prompt] + msgs
 
         compact_options = self.compact_options(options)
-        compact_tools = list(self._declared_tools)
-        started = perf_counter()
-        try:
-            compacted = await self.compactor.do_compact(
-                full_context,
-                model,
-                model_provider,
-                tools=compact_tools,
-                instruction=instruction,
-                options=compact_options,
-            )
-        finally:
-            _compaction_duration.observe(perf_counter() - started, mode="manual")
-        _record_compaction_tokens("manual", compacted.usage)
+        compacted = await self._run_compaction(
+            "manual",
+            full_context,
+            model,
+            model_provider,
+            list(self._declared_tools),
+            compact_options,
+            instruction=instruction,
+        )
         await self._record_compact_call(
             compact_options,
             compacted.usage,

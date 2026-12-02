@@ -332,7 +332,7 @@ class Database:
             try:
                 narrowed = self._narrow_busy_timeout(conn, busy_timeout_ms)
             except Exception as exc:
-                self._warn_error(exc)
+                self._report_failure(exc)
                 return []
             try:
                 return conn.execute(sql, params).fetchall()
@@ -379,13 +379,13 @@ class Database:
             try:
                 narrowed = self._narrow_busy_timeout(conn, busy_timeout_ms)
             except Exception as exc:
-                self._warn_error(exc)
+                self._report_failure(exc)
                 yield Transaction(live=False)
                 return
             try:
                 conn.execute("BEGIN IMMEDIATE")
             except Exception as exc:
-                self._warn_error(exc)
+                self._report_failure(exc)
                 self._restore_busy_timeout(conn, narrowed)
                 yield Transaction(live=False)
                 return
@@ -409,7 +409,7 @@ class Database:
                     conn.execute("COMMIT")
                 except Exception as exc:
                     self._rollback()
-                    self._warn_error(exc)
+                    self._report_failure(exc)
                     self._restore_busy_timeout(conn, busy_timeout_ms)
                     return
                 self._restore_busy_timeout(conn, busy_timeout_ms)
@@ -426,8 +426,7 @@ class Database:
         """一条语句失败：标记事务不可提交 + 首次留一条 WARNING。"""
         if self._txn is not None:
             self._txn_failed = True
-        record_error("db", "busy" if _is_lock_error(exc) else "write_failed")
-        self._warn_error(exc)
+        self._report_failure(exc)
 
     def _narrow_busy_timeout(
         self, conn: sqlite3.Connection, busy_timeout_ms: int | None
@@ -465,8 +464,9 @@ class Database:
         except Exception:
             pass
 
-    def _warn_error(self, exc: BaseException) -> None:
-        """首次操作失败留一条 WARNING（数据在丢），此后闭嘴——旁路数据是 best-effort。"""
+    def _report_failure(self, exc: BaseException) -> None:
+        """逐次记录操作失败，日志只告警一次。"""
+        record_error("db", "busy" if _is_lock_error(exc) else "write_failed")
         if self._warned_write_error:
             return
         self._warned_write_error = True

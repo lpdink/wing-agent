@@ -65,8 +65,7 @@ from wing.gateway.routes._common import (
 from wing.common.utils import InvalidInputError, validate_session_id
 from wing.common.logger import log
 from wing.config import get_config
-from wing.context import CompactionAborted
-from wing.context.manager import record_manual_compaction_failure
+from wing.context import CompactionAborted, record_manual_compaction_failure
 from wing.event import SessionStatus
 from wing.media import file_too_large_message, sniff_image_mime, too_large_message
 from wing.agent import SessionBusyError
