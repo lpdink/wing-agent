@@ -16,6 +16,7 @@ from wing.event import (
     WingEvent,
 )
 from wing.event_bus import event_bus
+from wing.schema import LLMRetryStage
 from wing.schema.cache import (
     VERDICT_BLOCK_GRANULARITY,
     VERDICT_COLD,
@@ -243,13 +244,14 @@ class MetricsRecorder:
         self._tool_duration.observe(event.duration_ms / 1000, tool=tool)
 
     def on_retry(self, subject: str, exc: Exception, exhausted: bool) -> None:
-        stage = "generation" if subject == "模型生成" else "transport"
+        if not isinstance(subject, LLMRetryStage):
+            return
         if not exhausted:
-            self._llm_retries.inc(stage=stage)
+            self._llm_retries.inc(stage=subject.value)
             return
         error_class = classify_llm_error(exc)
         # Generation owns response validation. Provider retries own request failures.
-        if stage == "transport" or error_class == "invalid_generation":
+        if subject is LLMRetryStage.TRANSPORT or error_class == "invalid_generation":
             self._llm_errors.inc(**{"class": error_class})
 
 

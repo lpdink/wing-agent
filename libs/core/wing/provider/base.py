@@ -26,6 +26,7 @@ from wing.schema import (
     CachePart,
     CacheProbe,
     LLMResponse,
+    LLMRetryStage,
     Message,
     PendingCall,
     Tool,
@@ -196,7 +197,7 @@ class ModelProvider(ABC):
 
     def __init__(self) -> None:
         # ── 生命周期（池所有权的支撑状态；与「会话状态」无关）──
-        # 在途计数：generate 全程（含协议实现内部的重试）持有，retire 只在
+        # 在途计数：generate 全程（含共享重试入口的退避）持有，retire 只在
         # 归零时真正关闭 client——退场绝不打断已发出的请求。
         self._inflight: int = 0
         self._retired: bool = False
@@ -254,7 +255,7 @@ class ModelProvider(ABC):
                 error = ProviderClosedError(
                     f"provider '{self._config.name}' client has been closed"
                 )
-                notify_retry_failure("generate", error)
+                notify_retry_failure(LLMRetryStage.TRANSPORT, error)
                 raise error
             async for item in self._generate_with_retry(
                 messages, model, tools, stream, accumulator, call
@@ -265,7 +266,7 @@ class ModelProvider(ABC):
             if self._retired and self._inflight == 0:
                 await self.aclose()
 
-    @with_retry(label="_generate")
+    @with_retry(label="_generate", observer_subject=LLMRetryStage.TRANSPORT)
     def _generate_with_retry(
         self,
         messages: list[Message],

@@ -39,7 +39,7 @@ from wing.provider.transport import (
     lines_with_idle_timeout,
 )
 from wing.runtime import WingRuntime
-from wing.schema import LLMResponse, TextBlock, ToolCall
+from wing.schema import LLMResponse, LLMRetryStage, TextBlock, ToolCall
 from wing.telemetry import Registry
 from wing.telemetry import events
 from wing.telemetry.events import MetricsRecorder, classify_llm_error
@@ -211,7 +211,9 @@ async def test_install_and_uninstall_are_idempotent(metrics, monkeypatch):
     monkeypatch.setattr(events, "_recorder", recorder)
     monkeypatch.setattr("wing.common.with_retry._retry_observer", None)
 
-    @with_retry(max_retries=0, label="模型生成")
+    @with_retry(
+        max_retries=0, label="模型生成", observer_subject=LLMRetryStage.GENERATION
+    )
     async def fail():
         raise InvalidGenerationError("no answer")
 
@@ -246,44 +248,78 @@ async def test_install_and_uninstall_are_idempotent(metrics, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_nested_retry_counts_transport_final_failure_once(metrics):
+async def test_nested_retry_counts_transport_final_failure_once(metrics, monkeypatch):
     registry, recorder = metrics
-    transport_error = ProviderHTTPError(
-        429, "https://example.test/private", "private body"
+    provider = OpenAICompatProvider(
+        ProviderConfig(
+            name="test",
+            base_url="https://example.test/private",
+            api_key="test",
+            max_retries=1,
+            max_retry_delay=0,
+        )
     )
+    requests = 0
+    notifications: list[tuple[str, Exception, bool]] = []
 
-    @with_retry(max_retries=1, base_delay=0)
-    async def transport() -> AsyncIterator[str]:
-        yield "first chunk"
-        raise transport_error
+    async def send(request, *, stream):
+        nonlocal requests
+        requests += 1
+        return httpx.Response(429, text="private body", request=request)
+
+    def observe(subject: str, error: Exception, exhausted: bool) -> None:
+        notifications.append((subject, error, exhausted))
+        recorder.on_retry(subject, error, exhausted)
+
+    monkeypatch.setattr(provider._client, "send", send)
+
+    @with_retry(max_retries=0, label="transport")
+    async def wrapper() -> AsyncIterator[LLMResponse]:
+        async for chunk in provider.generate([], "test-model", stream=True):
+            yield chunk
 
     @with_retry(
         max_retries=1,
         base_delay=0,
-        label="模型生成",
+        label="生成模型响应",
         retry_on=(InvalidGenerationError,),
+        observer_subject=LLMRetryStage.GENERATION,
     )
     async def generation():
-        async for _ in transport():
+        async for _ in wrapper():
             pass
 
     @with_retry(
         max_retries=1,
         base_delay=0,
-        label="模型生成",
+        label="生成模型响应",
         retry_on=(InvalidGenerationError,),
+        observer_subject=LLMRetryStage.GENERATION,
     )
     async def invalid_generation():
         raise InvalidGenerationError("empty response")
 
     try:
-        set_retry_observer(recorder.on_retry)
-        with pytest.raises(ProviderHTTPError):
+        set_retry_observer(observe)
+        with pytest.raises(ProviderHTTPError) as failure:
             await generation()
+        assert requests == 2
+        terminal = [
+            (subject, error) for subject, error, exhausted in notifications if exhausted
+        ]
+        assert terminal == [
+            (LLMRetryStage.TRANSPORT, failure.value),
+            ("transport", failure.value),
+            (LLMRetryStage.GENERATION, failure.value),
+        ]
+        assert terminal[0][0] is LLMRetryStage.TRANSPORT
+        assert type(terminal[1][0]) is str
+        assert terminal[2][0] is LLMRetryStage.GENERATION
         with pytest.raises(InvalidGenerationError):
             await invalid_generation()
     finally:
         set_retry_observer(None)
+        await provider.aclose()
 
     text = registry.render()
     assert 'wing_llm_retries_total{stage="transport"} 1\n' in text
@@ -374,7 +410,7 @@ async def test_independent_transport_attempts_can_reuse_the_same_exception(metri
     registry, recorder = metrics
     shared = RuntimeError("shared")
 
-    @with_retry(max_retries=0)
+    @with_retry(max_retries=0, observer_subject=LLMRetryStage.TRANSPORT)
     async def transport() -> AsyncIterator[None]:
         yield None
         raise shared
@@ -383,7 +419,9 @@ async def test_independent_transport_attempts_can_reuse_the_same_exception(metri
         async for _ in transport():
             pass
 
-    @with_retry(max_retries=0, label="模型生成")
+    @with_retry(
+        max_retries=0, label="模型生成", observer_subject=LLMRetryStage.GENERATION
+    )
     async def generation():
         await collect()
 
@@ -411,7 +449,9 @@ async def test_closed_provider_reports_to_direct_and_nested_callers_once_each(me
         async for _ in provider.generate([], "test-model"):
             pass
 
-    @with_retry(max_retries=0, label="模型生成")
+    @with_retry(
+        max_retries=0, label="模型生成", observer_subject=LLMRetryStage.GENERATION
+    )
     async def nested():
         await direct()
 
@@ -482,18 +522,20 @@ async def test_turn_duration_and_outcome_at_final_done(metrics, monkeypatch, sce
 
     def collect(event):
         recorder.on_event(event)
-        if isinstance(event, TurnResultEvent):
-            results.append(event)
         if isinstance(event, DoneEvent):
             done.append(event)
 
-    def slow_subscriber(event):
+    def earlier_subscriber(event):
         nonlocal now
+        if isinstance(event, TurnResultEvent):
+            results.append(event.model_copy())
+            event.subtype = "error_max_turns"
+            event.num_turns = 99
         if isinstance(event, DoneEvent):
             now += 11
 
     hooks.on("before_user_message")(before_user_message)
-    event_bus.subscribe(slow_subscriber)
+    event_bus.subscribe(earlier_subscriber)
     event_bus.subscribe(collect)
     try:
         await agent.post("question", request_id="turn-duration")
@@ -505,6 +547,13 @@ async def test_turn_duration_and_outcome_at_final_done(metrics, monkeypatch, sce
         assert "duration_ms" in wire_dump(results[-1])
         text = registry.render()
         assert "wing_llm_rounds_per_turn_count 1\n" in text
+        assert (
+            "wing_llm_rounds_per_turn_sum "
+            + ("0" if scenario == "commit_fails" else "1")
+            + "\n"
+            in text
+        )
+        assert 'wing_turns_total{subtype="error_max_turns"}' not in text
         if scenario == "completed":
             assert 'wing_turns_total{subtype="success"} 1\n' in text
             assert "wing_turn_duration_seconds_sum 8\n" in text
@@ -522,7 +571,7 @@ async def test_turn_duration_and_outcome_at_final_done(metrics, monkeypatch, sce
                 assert "wing_turn_duration_seconds_count 1\n" in text
     finally:
         event_bus.unsubscribe(collect)
-        event_bus.unsubscribe(slow_subscriber)
+        event_bus.unsubscribe(earlier_subscriber)
         hooks.off("before_user_message", before_user_message)
         await agent.shutdown()
         await close_providers()
@@ -680,7 +729,7 @@ async def test_stop_reason_requires_usage_and_final_frame_in_same_attempt(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("cleanup_event_bus")
-@pytest.mark.parametrize("failure", ["store", "http_429", "invalid_generation"])
+@pytest.mark.parametrize("failure", ["store", "hook", "http_429", "invalid_generation"])
 async def test_llm_errors_follow_failure_ownership(metrics, monkeypatch, failure):
     registry, recorder = metrics
     agent = WingRuntime().create_session(backend="memory").agent
@@ -689,10 +738,20 @@ async def test_llm_errors_follow_failure_ownership(metrics, monkeypatch, failure
     monkeypatch.setattr(provider.config, "max_retries", 1)
     monkeypatch.setattr(provider.config, "max_retry_delay", 0)
     requests = 0
+    hook_attempts = 0
+
+    @with_retry(max_retries=1, base_delay=0, label="transport")
+    async def fail_hook(_content):
+        nonlocal hook_attempts
+        hook_attempts += 1
+        raise OSError(errno.ENOSPC, "disk full")
 
     async def send(request, *, stream):
         nonlocal requests
         requests += 1
+        if failure == "hook":
+            lines = openai_sse([{"choices": [{"delta": {"content": "answer"}}]}])
+            return httpx.Response(200, text="\n".join(lines), request=request)
         if failure == "http_429":
             return httpx.Response(429, text="rate limited", request=request)
         return httpx.Response(200, text="data: [DONE]\n\n", request=request)
@@ -703,15 +762,15 @@ async def test_llm_errors_follow_failure_ownership(metrics, monkeypatch, failure
     monkeypatch.setattr(provider._client, "send", send)
     if failure == "store":
         monkeypatch.setattr(agent.context_manager, "get_messages_for_llm", fail_context)
+    if failure == "hook":
+        hooks.on("before_user_message")(fail_hook)
     event_bus.subscribe(recorder.on_event)
     try:
         set_retry_observer(recorder.on_retry)
         await agent.post("question", request_id="llm-error-ownership")
+        subtype = "success" if failure == "hook" else "error_during_execution"
         await wait_until_async(
-            lambda: (
-                'wing_turns_total{subtype="error_during_execution"} 1\n'
-                in registry.render()
-            )
+            lambda: f'wing_turns_total{{subtype="{subtype}"}} 1\n' in registry.render()
         )
         text = registry.render()
         failures = [
@@ -724,8 +783,10 @@ async def test_llm_errors_follow_failure_ownership(metrics, monkeypatch, failure
             for line in text.splitlines()
             if line.startswith("wing_llm_retries_total{")
         ]
-        if failure == "store":
-            assert requests == 0
+        if failure in ("store", "hook"):
+            assert (requests, hook_attempts) == (
+                (1, 2) if failure == "hook" else (0, 0)
+            )
             assert failures == []
             assert retries == []
         else:
@@ -735,6 +796,8 @@ async def test_llm_errors_follow_failure_ownership(metrics, monkeypatch, failure
             assert retries == [f'wing_llm_retries_total{{stage="{stage}"}} 1']
     finally:
         set_retry_observer(None)
+        if failure == "hook":
+            hooks.off("before_user_message", fail_hook)
         event_bus.unsubscribe(recorder.on_event)
         await agent.shutdown()
         await close_providers()

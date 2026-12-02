@@ -25,7 +25,7 @@ from wing.common.with_retry import with_retry
 from wing.config import get_config
 from wing.hooks import hooks
 from wing.request_context import reset_request_context, set_request_context
-from wing.schema import ContentBlock, LLMUsage, Message, usage_wire
+from wing.schema import ContentBlock, LLMRetryStage, LLMUsage, Message, usage_wire
 from wing.schema.cache import PURPOSE_MAIN
 from wing.store import HistoryWriteUncertain
 
@@ -293,15 +293,16 @@ class ReActLoop:
 
             while True:
                 if not self._can_call_llm(ctx.num_turns):
-                    result = self._sink.turn_result(
+                    turn = self._sink.turn_result(
                         subtype="error_max_turns",
                         is_error=True,
                         num_turns=ctx.num_turns,
                         duration_ms=ctx.elapsed_ms(),
+                        input_committed_at=ctx.input_committed_at,
                         usage=ctx.usage_dict(),
                         errors=[f"Reached max turns limit: {self.max_turns}"],
                     )
-                    self._sink.done(result, input_committed_at=ctx.input_committed_at)
+                    self._sink.done(turn)
                     return
 
                 log.info("run with %s, turn %s", utf8_safe(str(message)), ctx.num_turns)
@@ -310,14 +311,15 @@ class ReActLoop:
                     break
                 ctx.num_turns += 1
 
-            result = self._sink.turn_result(
+            turn = self._sink.turn_result(
                 subtype="success",
                 result=ctx.last_text,
                 num_turns=ctx.num_turns,
                 duration_ms=ctx.elapsed_ms(),
+                input_committed_at=ctx.input_committed_at,
                 usage=ctx.usage_dict(),
             )
-            self._sink.done(result, input_committed_at=ctx.input_committed_at)
+            self._sink.done(turn)
         except Exception as e:
             from wing.common.utils import format_exception_chain
 
@@ -328,16 +330,17 @@ class ReActLoop:
             # 严格发射会在本 except 块里再抛一次，同层接不住，异常逃出
             # run_turn（worker 随之死亡）。窗口内降级为日志，绝不抛出。
             with self._sink.best_effort():
-                result = self._sink.turn_result(
+                turn = self._sink.turn_result(
                     subtype="error_during_execution",
                     is_error=True,
                     num_turns=ctx.num_turns,
                     duration_ms=ctx.elapsed_ms(),
+                    input_committed_at=ctx.input_committed_at,
                     usage=ctx.usage_dict(),
                     errors=[error_detail],
                 )
                 self._sink.error(f"处理消息失败：异常：{error_detail}")
-                self._sink.done(result, input_committed_at=ctx.input_committed_at)
+                self._sink.done(turn)
         finally:
             # 兜底置空当前 accumulator（错误/取消路径轮边界未触达时；
             # 正常路径轮边界已置空，此处幂等）。未提交投影随之失效——
@@ -401,7 +404,11 @@ class ReActLoop:
 
     # ── 生成有效性（无效轮次重试）─────────────────
 
-    @with_retry(label="模型生成", retry_on=(InvalidGenerationError,))
+    @with_retry(
+        label="模型生成",
+        retry_on=(InvalidGenerationError,),
+        observer_subject=LLMRetryStage.GENERATION,
+    )
     async def _call_llm_validated(self, ctx: "_TurnAccumulator", model: str) -> Message:
         """一次 LLM 生成 + 轮有效性校验；无效则抛错交给装饰器有界重试。
 

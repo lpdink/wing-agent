@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Generator
+from dataclasses import replace
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -67,7 +68,7 @@ def _stamp_turn_duration(event: WingEvent) -> None:
     if isinstance(event, DoneEvent) and event.turn is not None:
         start = event.turn.input_committed_at
         if start is not None:
-            event.turn.duration_seconds = monotonic() - start
+            event.turn = replace(event.turn, duration_seconds=monotonic() - start)
 
 
 def emit_best_effort(
@@ -249,7 +250,8 @@ class AgentEventSink:
         usage: dict | None = None,
         errors: list[str] | None = None,
         is_error: bool = False,
-    ) -> TurnResultEvent:
+        input_committed_at: float | None = None,
+    ) -> TurnCompletion:
         event = TurnResultEvent(
             session_id=self._session_id,
             subtype=subtype,
@@ -260,20 +262,11 @@ class AgentEventSink:
             usage=usage,
             errors=errors or [],
         )
+        turn = TurnCompletion(event.subtype, event.num_turns, input_committed_at)
         self.emit(event)
-        return event
+        return turn
 
-    def done(
-        self,
-        result: TurnResultEvent | None = None,
-        *,
-        input_committed_at: float | None = None,
-    ) -> None:
-        turn = (
-            TurnCompletion(result.subtype, result.num_turns, input_committed_at)
-            if result is not None
-            else None
-        )
+    def done(self, turn: TurnCompletion | None = None) -> None:
         self.emit(DoneEvent(session_id=self._session_id, turn=turn))
 
     def error(self, message: str) -> None:

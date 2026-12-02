@@ -101,6 +101,7 @@ async def _await_backoff(
     *,
     max_retries: int,
     subject: str,
+    observer_subject: str,
     exc: Exception,
     base_delay: float,
     max_delay: float,
@@ -112,7 +113,7 @@ async def _await_backoff(
     )
     delay = min(base_delay * (2**attempt), max_delay)
     _emit_retry_event(attempt, max_retries, subject, exc, delay)
-    _notify_retry_observer(subject, exc, exhausted=False)
+    _notify_retry_observer(observer_subject, exc, exhausted=False)
     await asyncio.sleep(delay)
 
 
@@ -122,8 +123,10 @@ def with_retry(
     max_delay: float | None = None,
     retry_on: tuple[type[Exception], ...] | None = None,
     label: str | None = None,
+    *,
+    observer_subject: str | None = None,
 ) -> Callable:
-    """指数退避重试装饰器 - 支持普通 async 函数和 async generators。
+    """指数退避重试。支持协程、异步生成器和返回异步迭代器的同步工厂。
 
     max_retries: 最大重试次数。为 None 时从被装饰实例的 config 读取
         (``self._config.max_retries``)，默认 10。
@@ -136,11 +139,13 @@ def with_retry(
         ``Exception``。用于只应重试特定语义错误的调用方——避免与外层
         （如 provider 的传输重试）叠加放大重试次数。
     label: 通知 / 日志里的可读主体名（如「模型生成」）；None 时用函数名。
+    observer_subject: observer 专用主体，缺省时沿用通知 / 日志主体。
     """
 
     def decorator(func: Callable) -> Callable:
         fn_name = getattr(func, "__name__", repr(func))
         subject = label or fn_name
+        observed_subject = subject if observer_subject is None else observer_subject
         # 装饰器拿到的是裸 `Callable`，两个 wrapper 的签名在这里没有可保留的
         # 精度：模块级 ParamSpec 只会让 ty 报 out-of-scope（见 #307 的依赖升级）。
         if inspect.iscoroutinefunction(func):
@@ -156,16 +161,17 @@ def with_retry(
                         return await func(*args, **kwargs)
                     except Exception as e:
                         if not _should_retry(e, retry_on):
-                            _notify_retry_observer(subject, e, exhausted=True)
+                            _notify_retry_observer(observed_subject, e, exhausted=True)
                             raise
                         last_exc = e
                         if attempt == resolved_retries:
-                            _notify_retry_observer(subject, e, exhausted=True)
+                            _notify_retry_observer(observed_subject, e, exhausted=True)
                             raise last_exc
                         await _await_backoff(
                             attempt,
                             max_retries=resolved_retries,
                             subject=subject,
+                            observer_subject=observed_subject,
                             exc=e,
                             base_delay=base_delay,
                             max_delay=resolved_max_delay,
@@ -190,16 +196,17 @@ def with_retry(
                     return
                 except Exception as e:
                     if not _should_retry(e, retry_on):
-                        _notify_retry_observer(subject, e, exhausted=True)
+                        _notify_retry_observer(observed_subject, e, exhausted=True)
                         raise
                     last_exc = e
                     if attempt == resolved_retries:
-                        _notify_retry_observer(subject, e, exhausted=True)
+                        _notify_retry_observer(observed_subject, e, exhausted=True)
                         raise last_exc
                     await _await_backoff(
                         attempt,
                         max_retries=resolved_retries,
                         subject=subject,
+                        observer_subject=observed_subject,
                         exc=e,
                         base_delay=base_delay,
                         max_delay=resolved_max_delay,

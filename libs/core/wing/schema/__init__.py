@@ -28,6 +28,7 @@ from .cache import (
 )
 from .llm import (
     LLMResponse,
+    LLMRetryStage,
     LLMUsage,
     PendingCall,
     ToolCall,
@@ -57,6 +58,7 @@ __all__ = [
     "ChainNode",
     "ContentBlock",
     "LLMResponse",
+    "LLMRetryStage",
     "LLMUsage",
     "MEDIA_NAME_MAX_LENGTH",
     "MediaRef",

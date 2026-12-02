@@ -259,7 +259,7 @@ class AskSettledEvent(WingEvent):
     answer: str | None = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class TurnCompletion:
     subtype: str
     rounds: int

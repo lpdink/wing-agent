@@ -275,7 +275,7 @@ async def _collect(provider: ModelProvider, sink: list[LLMResponse]) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 async def test_shared_provider_retry_assigns_attempt_before_protocol_call(stream):
-    attempts: list[int | None] = []
+    attempts: list[tuple[bool, int | None]] = []
 
     class RetryOnceProvider(_ControlledProvider):
         async def _generate(
@@ -288,7 +288,7 @@ async def test_shared_provider_retry_assigns_attempt_before_protocol_call(stream
             options=None,
         ):
             assert accumulator is not None
-            attempts.append(accumulator.attempt)
+            attempts.append((stream, accumulator.attempt))
             if len(attempts) == 1:
                 raise RuntimeError("failed attempt")
             yield LLMResponse(content="done")
@@ -299,11 +299,14 @@ async def test_shared_provider_retry_assigns_attempt_before_protocol_call(stream
     accumulator = StreamAccumulator()
     assert accumulator.attempt is None
     try:
-        async for result in provider.generate(
-            [], "m", stream=stream, accumulator=accumulator
-        ):
-            assert result.content == "done"
-        assert attempts == [1, 2]
+        results = [
+            result.content
+            async for result in provider.generate(
+                [], "m", stream=stream, accumulator=accumulator
+            )
+        ]
+        assert results == ["done"]
+        assert attempts == [(stream, 1), (stream, 2)]
         assert accumulator.attempt == 2
     finally:
         await provider.aclose()
