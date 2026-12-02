@@ -168,3 +168,47 @@ def test_reset_clears_stored_values_and_preserves_declarations():
     assert "\nready 1\n" in text
     counter.inc()
     assert "\nrequests_total 1\n" in reg.render()
+
+
+def test_family_declaration_is_read_only():
+    reg = Registry()
+    histogram = reg.histogram("duration_seconds", "Duration", ("scope",), buckets=(1,))
+    for attribute, value in (
+        ("name", "new"),
+        ("doc", "New doc"),
+        ("labels", ("other",)),
+        ("buckets", (2, 3)),
+        ("kind", "gauge"),
+    ):
+        with pytest.raises(AttributeError):
+            setattr(histogram, attribute, value)
+    histogram.observe(0.5, scope="local")
+    assert 'duration_seconds_bucket{scope="local",le="1"} 1\n' in reg.render()
+
+
+def test_direct_instrument_overflow_leaves_global_registry_untouched(caplog):
+    counter = Counter("standalone_total", "Standalone", ("key",))
+    original = registry.render()
+    for idx in range(MAX_SERIES_PER_FAMILY + 1):
+        counter.inc(key=str(idx))
+    assert registry.render() == original
+    assert caplog.messages == ["Metric standalone_total reached its 512 series limit"]
+
+
+def test_unrepresentable_inputs_cannot_enter_stored_samples():
+    reg = Registry()
+    oversized = 10**309
+    updates = (
+        reg.counter("requests_total", "Requests").inc,
+        reg.gauge("load", "Load").set,
+        reg.histogram("latency_seconds", "Latency").observe,
+    )
+    pristine = reg.render()
+    for update in updates:
+        with pytest.raises(OverflowError):
+            update(oversized)
+    with pytest.raises(ValueError, match="must fit in a float"):
+        reg.histogram("out_of_range", "Out of range", buckets=(oversized,))
+    with pytest.raises(UnicodeEncodeError):
+        reg.gauge("invalid_help", "Invalid\ud800")
+    assert reg.render() == pristine

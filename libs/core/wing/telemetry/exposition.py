@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from itertools import accumulate
 from math import inf, isnan
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from .registry import Counter, Gauge, Histogram, Registry
+from .registry import Registry, _HistogramSnapshot, _ScalarSnapshot
 
 
 def _escape_text(text: str) -> str:
@@ -36,11 +34,12 @@ def _number(value: float) -> str:
     return repr(value)
 
 
-def _histogram_samples(family: Histogram) -> list[str]:
+def _histogram_samples(snapshot: _HistogramSnapshot) -> list[str]:
+    family = snapshot.family
     bucket_labels = family.labels + ("le",)
     bounds = tuple(_number(bound) for bound in family.buckets) + ("+Inf",)
     lines: list[str] = []
-    for key, counts, total in family._snapshot():
+    for key, counts, total in snapshot.samples:
         count = 0
         for bound, count in zip(bounds, accumulate(counts), strict=True):
             labels = _labels(bucket_labels, (*key, bound))
@@ -51,30 +50,21 @@ def _histogram_samples(family: Histogram) -> list[str]:
     return lines
 
 
-def _render_family(reg: Registry, family: Counter | Gauge | Histogram) -> str:
+def _render_family(snapshot: _ScalarSnapshot | _HistogramSnapshot) -> str:
+    family = snapshot.family
     lines = [
         f"# HELP {family.name} {_escape_text(family.doc)}",
         f"# TYPE {family.name} {family.kind}",
     ]
-    if family.kind == "histogram":
-        lines.extend(_histogram_samples(family))
+    if isinstance(snapshot, _HistogramSnapshot):
+        lines.extend(_histogram_samples(snapshot))
     else:
         lines.extend(
             f"{family.name}{_labels(family.labels, key)} {_number(value)}"
-            for key, value in family._snapshot(reg._collector_errors)
+            for key, value in snapshot.samples
         )
     return "\n".join(lines) + "\n"
 
 
 def render(reg: Registry) -> str:
-    families = reg.families()
-    # Collect first so self-metrics report this scrape's failures in declaration order.
-    internal = (reg._series_dropped, reg._collector_errors)
-    blocks = {
-        family.name: _render_family(reg, family)
-        for family in families
-        if family not in internal
-    }
-    return "".join(
-        blocks.get(family.name) or _render_family(reg, family) for family in families
-    )
+    return "".join(_render_family(snapshot) for snapshot in reg._snapshots())

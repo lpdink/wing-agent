@@ -9,14 +9,14 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from math import isfinite, isnan
 from threading import Lock
-from typing import Literal
-
-from .exposition import render
+from typing import ClassVar
 
 Reader = Callable[[], float | int | None]
 _ScalarSample = tuple[tuple[str, ...], float]
-Collect = Callable[[], Iterable[_ScalarSample]]
-_OptionalCollect = Callable[[], Iterable[_ScalarSample] | None]
+_CollectedRows = Iterable[_ScalarSample]
+Collect = Callable[[], _CollectedRows]
+# A runtime collector may also report that its data source is absent.
+_OptionalCollect = Callable[[], _CollectedRows | None]
 DEFAULT_BUCKETS: tuple[float, ...] = (
     0.005,
     0.01,
@@ -40,6 +40,8 @@ _LABEL_NAME = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 
 
 class _Family[T]:
+    _kind: ClassVar[str]
+
     def __init__(
         self,
         name: str,
@@ -56,31 +58,56 @@ class _Family[T]:
             for label in labels
         ):
             raise ValueError(f"Invalid label names for {name}: {labels!r}")
-        self.name = name
-        self.doc = doc
-        self.labels = labels
+        doc.encode("utf-8")
+        self._name = name
+        self._doc = doc
+        self._labels = tuple(labels)
         self._series: dict[tuple[str, ...], T] = {}
         self._lock = Lock()
         self._drop_counter: Counter | None = None
         self._warned_dropped = False
 
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def doc(self) -> str:
+        return self._doc
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        return self._labels
+
+    @property
+    def kind(self) -> str:
+        return self._kind
+
     def _key(self, labels: dict[str, str]) -> tuple[str, ...]:
-        if not self.labels and not labels:
-            return ()
-        if len(labels) == len(self.labels):
+        names = self._labels
+        if len(labels) == len(names):
             try:
-                return tuple(labels[name] for name in self.labels)
+                if len(names) == 1:
+                    return (labels[names[0]],)
+                return tuple(map(labels.__getitem__, names))
             except KeyError:
                 pass
-        raise ValueError(f"{self.name} expects labels {self.labels!r}")
+        raise ValueError(f"{self.name} expects labels {names!r}")
 
-    def _validate_label_values(self, key: tuple[str, ...]) -> None:
-        if any(not isinstance(value, str) for value in key):
-            raise ValueError(f"{self.name} requires string label values")
+    def _label_values_are_utf8(self, key: tuple[str, ...]) -> bool:
+        for value in key:
+            if not isinstance(value, str):
+                raise ValueError(f"{self.name} requires string label values")
+            try:
+                str.encode(value, "utf-8")
+            except UnicodeEncodeError:
+                return False
+        return True
 
     def _report_dropped(self) -> None:
-        counter = self._drop_counter or registry._series_dropped
-        if self is not counter:
+        counter = self._drop_counter
+        # The drop counter itself falls back to its warning when it reaches capacity.
+        if counter is not None and self is not counter:
             counter.inc(family=self.name)
         with self._lock:
             warn = not self._warned_dropped
@@ -117,19 +144,22 @@ class _Scalar(_Family[float]):
             raise ValueError("collect requires declared labels")
         self._read = read
         self._collect = collect
+        self._has_callback = read is not None or collect is not None
 
     def _update(self, value: float, labels: dict[str, str], *, add: bool) -> None:
-        key = self._key(labels)
-        if self._read is not None or self._collect is not None:
+        key = self._key(labels) if labels or self._labels else ()
+        if self._has_callback:
             raise ValueError(f"{self.name} is supplied by a scrape callback")
+        if type(value) is not float:
+            value = float(value)
         with self._lock:
             current = self._series.get(key)
             if current is not None:
                 self._series[key] = current + value if add else value
                 return
             if len(self._series) < MAX_SERIES_PER_FAMILY:
-                self._validate_label_values(key)
-                self._series[key] = value
+                if self._label_values_are_utf8(key):
+                    self._series[key] = value
                 return
         self._report_dropped()
 
@@ -140,9 +170,7 @@ class _Scalar(_Family[float]):
             try:
                 value = self._read()
                 if value is not None:
-                    if not isinstance(value, (int, float)):
-                        raise ValueError("Collector value must be numeric")
-                    return (((), value),)
+                    return (((), _collector_number(value)),)
             except Exception:
                 collector_errors.inc(collector=self.name)
             return ()
@@ -161,10 +189,10 @@ class _Scalar(_Family[float]):
                     key, value = row
                     if not isinstance(key, tuple) or len(key) != len(self.labels):
                         raise ValueError("Collector labels must match the declaration")
-                    self._validate_label_values(key)
-                    if key in seen or not isinstance(value, (int, float)):
-                        raise ValueError("Collector series must be unique and numeric")
-                except (TypeError, ValueError):
+                    if not self._label_values_are_utf8(key) or key in seen:
+                        raise ValueError("Collector labels must be valid and unique")
+                    value = _collector_number(value)
+                except (TypeError, ValueError, OverflowError):
                     collector_errors.inc(collector=self.name)
                     continue
                 if len(seen) >= MAX_SERIES_PER_FAMILY:
@@ -176,8 +204,14 @@ class _Scalar(_Family[float]):
             collector_errors.inc(collector=self.name)
 
 
+def _collector_number(value: float) -> float:
+    if not isinstance(value, (int, float)):
+        raise ValueError("Collector value must be numeric")
+    return float(value)
+
+
 class Counter(_Scalar):
-    kind: Literal["counter"] = "counter"
+    _kind = "counter"
 
     def __init__(
         self,
@@ -198,7 +232,7 @@ class Counter(_Scalar):
 
 
 class Gauge(_Scalar):
-    kind: Literal["gauge"] = "gauge"
+    _kind = "gauge"
 
     def __init__(
         self,
@@ -225,7 +259,7 @@ class _HistogramSeries:
 
 
 class Histogram(_Family[_HistogramSeries]):
-    kind: Literal["histogram"] = "histogram"
+    _kind = "histogram"
 
     def __init__(
         self,
@@ -236,26 +270,37 @@ class Histogram(_Family[_HistogramSeries]):
         buckets: tuple[float, ...] = DEFAULT_BUCKETS,
     ) -> None:
         super().__init__(name, doc, labels, ("self", "value", "le"))
+        try:
+            bounds = tuple(float(bound) for bound in buckets)
+        except OverflowError as exc:
+            raise ValueError("Histogram buckets must fit in a float") from exc
         if (
-            not buckets
-            or not all(isfinite(bound) for bound in buckets)
-            or any(left >= right for left, right in zip(buckets, buckets[1:]))
+            not bounds
+            or not all(isfinite(bound) for bound in bounds)
+            or any(left >= right for left, right in zip(bounds, bounds[1:]))
         ):
             raise ValueError("Histogram buckets must be finite and strictly increasing")
-        self.buckets = buckets
+        self._buckets = bounds
+
+    @property
+    def buckets(self) -> tuple[float, ...]:
+        return self._buckets
 
     def observe(self, value: float, **labels: str) -> None:
-        key = self._key(labels)
+        key = self._key(labels) if labels or self._labels else ()
+        if type(value) is not float:
+            value = float(value)
         if isnan(value):
             raise ValueError("Histogram observations cannot be NaN")
         # The last slot is the implicit +Inf bucket, including all overflow.
-        bucket = bisect_left(self.buckets, value)
+        bucket = bisect_left(self._buckets, value)
         with self._lock:
             series = self._series.get(key)
             if series is None and len(self._series) < MAX_SERIES_PER_FAMILY:
-                self._validate_label_values(key)
+                if not self._label_values_are_utf8(key):
+                    return
                 series = self._series[key] = _HistogramSeries(
-                    [0] * (len(self.buckets) + 1)
+                    [0] * (len(self._buckets) + 1)
                 )
             if series is not None:
                 series.counts[bucket] += 1
@@ -269,6 +314,18 @@ class Histogram(_Family[_HistogramSeries]):
                 (key, tuple(series.counts), series.total)
                 for key, series in self._series.items()
             )
+
+
+@dataclass(frozen=True)
+class _ScalarSnapshot:
+    family: Counter | Gauge
+    samples: tuple[_ScalarSample, ...]
+
+
+@dataclass(frozen=True)
+class _HistogramSnapshot:
+    family: Histogram
+    samples: tuple[tuple[tuple[str, ...], tuple[int, ...], float], ...]
 
 
 class Registry:
@@ -338,7 +395,29 @@ class Registry:
         with self._lock:
             return tuple(self._families.values())
 
+    def _snapshots(self) -> tuple[_ScalarSnapshot | _HistogramSnapshot, ...]:
+        families = self.families()
+        internal = (self._series_dropped, self._collector_errors)
+        snapshots: dict[
+            Counter | Gauge | Histogram, _ScalarSnapshot | _HistogramSnapshot
+        ] = {}
+        for family in families:
+            if isinstance(family, Histogram):
+                snapshots[family] = _HistogramSnapshot(family, family._snapshot())
+            elif family not in internal:
+                snapshots[family] = _ScalarSnapshot(
+                    family, tuple(family._snapshot(self._collector_errors))
+                )
+        # Include failures from this scrape while keeping the declaration order.
+        for counter in internal:
+            snapshots[counter] = _ScalarSnapshot(
+                counter, tuple(counter._snapshot(self._collector_errors))
+            )
+        return tuple(snapshots[family] for family in families)
+
     def render(self) -> str:
+        from .exposition import render
+
         return render(self)
 
     def reset(self) -> None:

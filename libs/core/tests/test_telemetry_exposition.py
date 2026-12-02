@@ -1,6 +1,8 @@
 from collections.abc import Iterator
 from math import inf, nan
 
+import pytest
+
 from wing.telemetry import Registry, render
 from wing.telemetry.registry import Collect
 
@@ -49,9 +51,12 @@ def test_callbacks_read_current_values_and_none_is_absent():
     values = iter([None, 0, 1.25])
     reg.counter("cpu_seconds_total", "CPU time", read=lambda: next(values))
     reg.gauge("optional", "Optional", read=lambda: None)
-    reg.gauge(
-        "in_setup", "Setup suppresses live data", ("status",), collect=lambda: None
-    )
+    setup = iter((True, False, True))
+
+    def collect_live() -> list[tuple[tuple[str, ...], float]] | None:
+        return None if next(setup) else [(("idle",), 1)]
+
+    reg.gauge("sessions_live", "Live sessions", ("status",), collect=collect_live)
     loadavg: Collect = lambda: [(("1m",), 1.5), (("5m",), 2)]
     reg.gauge("loadavg", "Load average", ("period",), collect=loadavg)
 
@@ -60,7 +65,9 @@ def test_callbacks_read_current_values_and_none_is_absent():
     assert "\ncpu_seconds_total 0\n" in second
     assert "\ncpu_seconds_total 1.25\n" in third
     assert "\noptional " not in third
-    assert "\nin_setup{" not in third
+    assert "\nsessions_live{" not in first
+    assert 'sessions_live{status="idle"} 1\n' in second
+    assert "\nsessions_live{" not in third
     assert 'loadavg{period="1m"} 1.5\nloadavg{period="5m"} 2\n' in third
     assert "\nwing_metrics_collector_errors_total{" not in third
 
@@ -122,3 +129,58 @@ def test_special_values_use_prometheus_spelling():
         'numbers{kind="negative"} -Inf\n'
         'numbers{kind="nan"} NaN\n'
     )
+
+
+@pytest.mark.parametrize("exponent", [309, 4300])
+def test_unrepresentable_collector_numbers_are_isolated(exponent):
+    oversized = 10**exponent
+    reg = Registry()
+    reg.gauge("bad_read", "Bad read", read=lambda: oversized)
+    reg.gauge(
+        "rows",
+        "Rows",
+        ("key",),
+        collect=lambda: [(("first",), 1), (("oversized",), oversized), (("last",), 3)],
+    )
+    reg.gauge("healthy", "Healthy", read=lambda: 2)
+
+    text = reg.render()
+    assert "\nbad_read " not in text
+    assert 'rows{key="first"} 1\n' in text
+    assert 'rows{key="oversized"}' not in text
+    assert 'rows{key="last"} 3\n' in text
+    assert "\nhealthy 2\n" in text
+    assert 'wing_metrics_collector_errors_total{collector="bad_read"} 1\n' in text
+    assert 'wing_metrics_collector_errors_total{collector="rows"} 1\n' in text
+
+
+def test_configured_and_collected_labels_cannot_break_response_encoding():
+    from starlette.responses import Response
+    from yaml import safe_load
+
+    from wing.config import ProviderConfig
+
+    model = safe_load(r'model: "configured\uD800"')["model"]
+    config = ProviderConfig(
+        name="example",
+        base_url="http://localhost",
+        api_key="sample",
+        models=[{"name": model}],
+    )
+    reg = Registry()
+    counter = reg.counter("requests_total", "Requests", ("model",))
+    counter.inc(model=config.models[0].name)
+    counter.inc(model="健康")
+    histogram = reg.histogram("duration_seconds", "Duration", ("model",))
+    histogram.observe(1, model=config.models[0].name)
+    reg.gauge(
+        "rows", "Rows", ("key",), collect=lambda: [(("bad\ud800",), 1), (("good",), 2)]
+    )
+
+    response = Response(reg.render(), media_type="text/plain; version=0.0.4")
+    text = bytes(response.body).decode("utf-8")
+    assert 'requests_total{model="健康"} 1\n' in text
+    assert "configured" not in text
+    assert "\nduration_seconds_bucket{" not in text
+    assert 'rows{key="good"} 2\n' in text
+    assert 'wing_metrics_collector_errors_total{collector="rows"} 1\n' in text

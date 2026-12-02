@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from wing.telemetry import Registry, errors, process
+from wing.telemetry import process
 
 
 def test_process_readings_are_reasonable(tmp_path):
@@ -101,6 +101,8 @@ def test_platform_resource_failures_are_absent(monkeypatch):
 
 
 def test_error_vocabulary_filters_unknown_pairs(monkeypatch, caplog):
+    from wing.telemetry import Registry, errors
+
     reg = Registry()
     counter = reg.counter("wing_errors_total", "Errors", ("component", "kind"))
     monkeypatch.setattr(errors, "_errors", counter)

@@ -251,9 +251,8 @@
    `session/override.py`）。
 4. **新包** → 在 `test_layering.py` 的 `FAMILY_RULES` 登记包族，并到本页补一行职责——
    未登记会让守门测试直接失败（这是刻意的）。
-5. **新指标** → 事件派生指标由 `telemetry` 的事件记录器订阅。状态读数和罕见路径指标在所属包声明，
-   通过 `registry.gauge(..., read=...)` 或 `inc()` 等接口接入。标签值来自代码字面量、协议枚举或配置声明。
-   采集回调须同步执行，且不得查询 SQLite 或遍历持久化目录。接入细节见 [observability.md §4](observability.md#4-三种接入方式加指标--声明--一行不改中心文件)。
+5. **新指标** → 事件派生指标进 `telemetry` 的事件记录器，状态读数和罕见路径指标在所属包声明。
+   接入细节见 [observability.md §4](observability.md#4-三种接入方式加指标--声明--一行不改中心文件)。
 
 ## 8. 与 architecture.md 的分工
 
