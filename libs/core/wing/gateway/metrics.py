@@ -160,6 +160,7 @@ def _read_once[T](scrape: _Scrape, reader: Callable[[], T]) -> T:
             scrape.reads[reader] = exc
     value = scrape.reads[reader]
     if isinstance(value, Exception):
+        # Each family using this shared read reports its own collector failure.
         raise value
     return cast(T, value)
 
@@ -222,12 +223,7 @@ def _host_bytes(reader: Callable[[], dict[str, int] | None], key: str) -> int | 
     if scrape is None:
         return None
     values = _read_once(scrape, reader)
-    if values is None:
-        # Attribute a failed source read to its total gauge only.
-        if key == "total":
-            raise OSError("Host resource reading unavailable")
-        return None
-    return values.get(key)
+    return None if values is None else values.get(key)
 
 
 def _home_disk_usage() -> tuple[int, int] | None:

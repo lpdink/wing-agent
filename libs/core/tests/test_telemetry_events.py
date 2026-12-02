@@ -435,7 +435,9 @@ async def test_nested_retry_counts_transport_final_failure_once(metrics, monkeyp
         (ProviderStreamError({"error": {"message": "stream failed"}}), "stream_error"),
         (ProviderClosedError("closed"), "closed"),
         (InvalidGenerationError("empty response"), "invalid_generation"),
-        (httpx.ReadTimeout("timed out"), "connect"),
+        (httpx.PoolTimeout("pool exhausted"), "timeout"),
+        (httpx.ReadTimeout("timed out"), "timeout"),
+        (httpx.ConnectError("connection failed"), "connect"),
         (TimeoutError("unmarked timeout"), "timeout"),
         (RuntimeError("arbitrary text"), "other"),
     ],
@@ -445,10 +447,13 @@ def test_classifies_errors(error, label):
 
 
 def test_error_markers_take_precedence():
-    class TaggedError(httpx.ConnectError):
+    class StatusTimeout(httpx.ReadTimeout):
         status_code = 503
+
+    class TaggedError(StatusTimeout):
         error_class = "stream_idle"
 
+    assert classify_llm_error(StatusTimeout("test")) == "http_5xx"
     assert classify_llm_error(TaggedError("test")) == "stream_idle"
 
 

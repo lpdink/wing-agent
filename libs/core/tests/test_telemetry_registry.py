@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from math import inf
 from threading import Barrier
 
 import pytest
@@ -85,6 +86,21 @@ def test_integer_updates_keep_precision_between_snapshots():
         text = reg.render()
         assert f"\nrequests_total {projected}\n" in text
         assert f"\nresources {projected}\n" in text
+
+
+def test_scalar_snapshot_projects_integer_overflow_without_losing_totals():
+    reg = Registry()
+    counter = reg.counter("requests_total", "Requests")
+    gauge = reg.gauge("resources", "Resources")
+    magnitude = 2**1023
+    for _ in range(2):
+        counter.inc(magnitude)
+        gauge.add(-magnitude)
+
+    assert tuple(counter._snapshot(reg._collector_errors)) == (((), inf),)
+    assert tuple(gauge._snapshot(reg._collector_errors)) == (((), -inf),)
+    assert counter._series[()] == 2 * magnitude
+    assert gauge._series[()] == -2 * magnitude
 
 
 @pytest.mark.parametrize(

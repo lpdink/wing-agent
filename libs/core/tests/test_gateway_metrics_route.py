@@ -241,7 +241,9 @@ def test_scalar_overflow_keeps_scrape_available(server, monkeypatch):
     assert "\nwing_test_healthy 7\n" in recovered.text
 
 
-def test_os_resource_read_failure_counts_and_omits_samples(server, monkeypatch):
+def test_unavailable_host_readings_omit_samples_without_collector_errors(
+    server, monkeypatch
+):
     process = gateway_metrics.process
     monkeypatch.setattr(process, "sys", SimpleNamespace(platform="darwin"))
     calls = []
@@ -257,19 +259,39 @@ def test_os_resource_read_failure_counts_and_omits_samples(server, monkeypatch):
     response = client.get("/metrics")
     assert response.status_code == 200
     assert "\nwing_process_threads " in response.text
-    deltas = {
-        "wing_host_memory_total_bytes": 1,
-        "wing_host_memory_available_bytes": 0,
-        "wing_host_swap_total_bytes": 1,
-        "wing_host_swap_used_bytes": 0,
-    }
-    for metric, delta in deltas.items():
+    for metric in (
+        "wing_host_memory_total_bytes",
+        "wing_host_memory_available_bytes",
+        "wing_host_swap_total_bytes",
+        "wing_host_swap_used_bytes",
+    ):
         selector = f'wing_metrics_collector_errors_total{{collector="{metric}"}}'
         assert f"\n{metric} " not in response.text
-        assert (
-            _sample(response.text, selector) == _sample(initial.text, selector) + delta
-        )
+        assert _sample(response.text, selector) == _sample(initial.text, selector)
     assert calls == [b"hw.memsize", b"vm.swapusage"]
+
+
+def test_shared_reader_exception_counts_for_each_family(server, monkeypatch):
+    calls = 0
+
+    def fail():
+        nonlocal calls
+        calls += 1
+        raise OSError("host memory read failed")
+
+    client = TestClient(server._app)
+    initial = client.get("/metrics")
+    assert initial.status_code == 200
+
+    monkeypatch.setattr(gateway_metrics.process, "host_memory", fail)
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert "\nwing_process_threads " in response.text
+    for metric in ("wing_host_memory_total_bytes", "wing_host_memory_available_bytes"):
+        selector = f'wing_metrics_collector_errors_total{{collector="{metric}"}}'
+        assert f"\n{metric} " not in response.text
+        assert _sample(response.text, selector) == _sample(initial.text, selector) + 1
+    assert calls == 1
 
 
 def test_resource_gauges_use_one_fresh_snapshot_per_scrape(server, monkeypatch):

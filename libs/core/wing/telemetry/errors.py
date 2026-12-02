@@ -42,4 +42,4 @@ def record_error(component: str, kind: str) -> None:
         if _warned:
             return
         _warned = True
-    _log.warning("Ignoring an unregistered telemetry error component or kind")
+    _log.warning("Ignoring unregistered telemetry error %s/%s", component, kind)

@@ -109,10 +109,10 @@ def classify_llm_error(exc: Exception) -> str:
             return "http_5xx"
         if 400 <= status < 500:
             return "http_4xx"
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return "timeout"
     if isinstance(exc, httpx.TransportError):
         return "connect"
-    if isinstance(exc, TimeoutError):
-        return "timeout"
     return "other"
 
 

@@ -62,7 +62,7 @@ _wake_deliveries = registry.counter(
     "wing_wake_deliveries_total", "Wake message delivery attempts", ("kind", "outcome")
 )
 _wake_held = registry.counter(
-    "wing_wake_held_total", "Done events held by the quiescence check", ("kind",)
+    "wing_wake_held_total", "Done events held by the quiescence check"
 )
 
 
@@ -523,7 +523,7 @@ class WakeService:
         # 这一层还会自己再动：done 不成立。**不投递、不扣配额、保持武装**——它下一次收口会
         # 重新判（子会话的收口沿唤醒图把它叫醒），终态因此自底向上收敛，一次静息都不需要
         # 额外定时器（见 ``wing/wake/quiescence.py``）。
-        _wake_held.inc(kind=KIND_SESSION)
+        _wake_held.inc()
         log.info(
             f"wake: held done for {session_id} (it is still moving); "
             f"the next settle fires {trigger_count} trigger(s)"

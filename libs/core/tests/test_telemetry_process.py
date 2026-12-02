@@ -138,6 +138,4 @@ def test_error_vocabulary_filters_unknown_pairs(monkeypatch, caplog):
                 f'wing_errors_total{{component="{component}",kind="{kind}"}} 1\n'
                 in text
             )
-    assert caplog.messages == [
-        "Ignoring an unregistered telemetry error component or kind"
-    ]
+    assert caplog.messages == ["Ignoring unregistered telemetry error tool/died"]

@@ -334,7 +334,7 @@ async def test_wake_metrics_count_held_events_and_delivery_attempts(tmp_path: Pa
         before = _samples()
         await wake._dispatch("done", "child", event)
         ports.deliver.assert_not_awaited()
-        assert _delta(before, 'wing_wake_held_total{kind="session"}') == 1
+        assert _delta(before, "wing_wake_held_total") == 1
         assert (
             _delta(
                 before, 'wing_wake_deliveries_total{kind="session",outcome="delivered"}'

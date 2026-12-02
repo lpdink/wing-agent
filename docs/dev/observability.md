@@ -28,8 +28,10 @@
 - **scrape 路径三禁**：不读 SQLite（`get_database()` 会懒打开，最坏在事件循环
   线程冻 2 s+）、不扫盘（`list_summaries` / `du` 随历史线性恶化）、不 await。
   历史用量走 `GET /api/usage`（audit 账本），这里只有**进程内、自本次启动**的计数。
+  `stat` 和 `statvfs` 在事件循环上同步执行，在本地文件系统上通常为微秒级。与 store 的同步 I/O
+  假设一致，部署时应将 `WING_HOME` 放在本地盘。挂死的网络挂载会阻塞抓取。
 - **降级可见**：setup mode 下的抓取入口和采集回调均不得访问 `server.runtime`。
-  依赖 runtime 的回调先查 `in_setup_mode`，此时直接返回 `None`，对应样本缺席。
+  依赖 runtime 的回调先查 `in_setup_mode`。回调返回 `None` 时，对应样本缺席，错误计数保持原值。
   采集回调调用、迭代或样本校验失败时，该回调本次全部序列缺席。
   `wing_metrics_collector_errors_total{collector}` 在同一次抓取计一次，其他家族继续输出。
 
@@ -146,6 +148,7 @@ model 取该 provider 已声明的 id 或调用名。未声明的维度归入 `o
 | `wing_llm_errors_total` | counter `class`(12) | 重试耗尽 / 不可重试的最终失败；class ∈ http_429/http_5xx/http_4xx/header_timeout/total_timeout/stream_idle/stream_error/connect/invalid_generation/closed/timeout/other |
 | `wing_llm_retries_total` | counter `stage`(transport/generation) | 每次触发退避的失败，含后续自愈的调用 |
 
+`timeout` 覆盖未标记的 `TimeoutError` 与 httpx 层超时，包括连接池耗尽时等待连接的超时。
 `stream_error` 记录 Anthropic 显式的 SSE 错误。OpenAI 兼容路径忽略流内 `error` 帧，
 继续按已累计内容做生成校验。生成校验最终失败时计 `invalid_generation`。
 
@@ -186,7 +189,7 @@ model 取该 provider 已声明的 id 或调用名。未声明的维度归入 `o
 | `wing_sessions_archived_total` | counter `trigger`(manual/auto) | 成功移入归档的会话数，按手动与自动触发区分 |
 | `wing_session_hydrations_total` / `wing_session_hydration_seconds` | counter / histogram | resume 真实水合（早退不算）；时长从加载 metadata 到会话注册，含 history 加载与 ContextManager 构造。WS 快照传输走独立投递指标 |
 | `wing_wake_deliveries_total` | counter `kind`(session/timer),`outcome`(delivered/failed) | 唤醒投递 |
-| `wing_wake_held_total` | counter `kind`(session) | 一次 `done` 被静息判据押住时计一次 |
+| `wing_wake_held_total` | counter | 一次 `done` 被静息判据押住时计一次 |
 
 ### 错误与降级状态位
 
@@ -235,9 +238,9 @@ db（degraded/busy/write_failed）、wake（write_lost/dispatch_failed）、ws�
 | `wing_host_swap_total_bytes` / `wing_host_swap_used_bytes` | gauge | Linux 用 `/proc/meminfo` 的 SwapTotal / SwapFree 换算。macOS 用 `sysctlbyname("vm.swapusage")`（`xsw_usage`） |
 | `wing_home_disk_total_bytes` / `wing_home_disk_free_bytes` | gauge | `os.statvfs(WING_HOME)` 的 `f_frsize × f_blocks` / `f_frsize × f_bavail`，用于观察网关所在文件系统的剩余空间 |
 
-macOS 的 `sysctlbyname` 经 ctypes 调用，无子进程。内存或 swap 的整组读数不可用时，
-该组样本缺席，collector 错误归到对应的 `total` 家族。文件系统余量由 `statvfs` 提供，
-数据库文件增长看 `wing_db_size_bytes`。
+macOS 的 `sysctlbyname` 经 ctypes 调用，无子进程。内存或 swap reader 返回 `None` 时，
+整组样本缺席。reader 抛出异常时，共享本次读结果的每个指标家族各记一次 collector 错误。
+文件系统余量由 `statvfs` 提供，数据库文件增长看 `wing_db_size_bytes`。
 
 ### 持久化与媒体（文件后端写路径埋点）
 
