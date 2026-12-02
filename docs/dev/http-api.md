@@ -362,7 +362,7 @@ scrape_configs:
 | 常量 | 值 | 含义 |
 |------|-----|------|
 | `SOFT_LIMIT_BYTES` | 8 MiB | 序列化载荷超过它即切分；每帧（含信封与 JSON 转义开销）≤ 它 |
-| `HARD_LIMIT_BYTES` | 16 MiB | 任何出网帧的上界，= 客户端默认 `max_frame_size`；仍超限的帧被拦截丢弃 + 一行 WARN（含 client / 类型 / 字节数 / 阈值），应用层照常 emit，不新增计数指标 |
+| `HARD_LIMIT_BYTES` | 16 MiB | 任何出网帧的上界，= 客户端默认 `max_frame_size`；仍超限的帧被拦截丢弃 + 一行 WARN（含 client / 类型 / 字节数 / 阈值），应用层照常 emit，每个超限帧计入 [`wing_errors_total{component="ws",kind="frame_oversized"}`](observability.md#错误与降级状态位) |
 
 切分按 **UTF-8 字符边界**，每帧尽量撞软上限（帧数最小化）；同一连接按事件顺序发送，每个事件的分片连续按 `index` 升序发出。每帧仍是一次 `send_text`，逐帧受 60s 写超时约束。载荷小于软上限时原样单帧，零额外开销。
 
@@ -446,7 +446,7 @@ gateway:
 
 ## CORS（跨源访问）
 
-装配在 `gateway/cors.py`（中间件最外层——**预检不带凭据，必须就地应答**，不能先被鉴权拦下）。
+HTTP 计量中间件在最外层。`gateway/cors.py` 将 CORS 装在鉴权外侧，直接应答无凭据的预检。
 
 **部署口径：推荐同源部署**——前端静态文件与 API 走**同一个反向代理**（同源），该形态下
 CORS 完全不被用到、网关零配置（也是唯一的推荐形态；跨源只服务本机开发与边缘场景）。

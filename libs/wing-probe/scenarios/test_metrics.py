@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 
 import pytest
 import yaml
+from _session_helpers import evict_and_wait_inactive
 
-from wing_probe import DriverHttp, DriverHttpError, Probe, ToolCall, Turn, Usage
+from wing_probe import (
+    DriverHttp,
+    DriverHttpError,
+    Probe,
+    ToolCall,
+    Turn,
+    Usage,
+    assert_compact_transition,
+)
 from wing_probe.metrics_text import MetricsText, parse
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(120)]
@@ -58,6 +68,16 @@ async def test_completed_turns_increment_scraped_metrics(probe: Probe) -> None:
     assert result.data["subtype"] == "success", result.data
     first = await _scrape(http)
     before = _counters(first)
+    labels = {"provider": "probe", "model": MODEL}
+    for kind, field, expected in (
+        ("prompt", "input_tokens", 225),
+        ("completion", "output_tokens", 14),
+    ):
+        assert (
+            first.value("wing_llm_tokens_total", **labels, kind=kind)
+            == result.data["usage"][field]
+            == expected
+        )
     assert first.families()["wing_llm_calls_total"].kind == "counter"
     assert before["llm"] >= 1, before
     assert before["tool"] == 1, before
@@ -105,18 +125,130 @@ async def test_metrics_requires_an_admin_key(probe: Probe) -> None:
         await http.close()
 
 
-def _config_document(base_url: str) -> dict:
+def _config_document(base_url: str, model: str = MODEL) -> dict:
     return {
         "providers": [
             {
                 "name": "probe",
                 "base_url": base_url,
                 "api_key": "probe-key",
-                "models": [{"name": MODEL}],
+                "models": [{"name": model}],
             }
         ],
-        "agents": [{"name": "default", "model": MODEL}],
+        "agents": [{"name": "default", "model": model}],
     }
+
+
+@pytest.mark.probe_env(models=[MODEL])
+@pytest.mark.parametrize(
+    "snapshot_model", [MODEL, "/temporary/fixture-path-from-metadata"]
+)
+async def test_cold_resume_bounds_model_labels_without_changing_requests(
+    probe: Probe, snapshot_model: str
+) -> None:
+    reply = Turn.of(
+        text="reply",
+        first_delay=0.02,
+        usage=Usage(prompt_tokens=23, completion_tokens=7),
+    )
+    probe.register(MODEL, reply, reply)
+    if snapshot_model != MODEL:
+        probe.register(snapshot_model, reply)
+    session = await probe.session(model=MODEL)
+    assert (await session.chat("before reload")).data["subtype"] == "success"
+    http = probe.driver_required.http
+    before = await _scrape(http)
+
+    current = "probe/current"
+    receipt = await http.request(
+        "POST",
+        "/api/settings/set",
+        body={"document": _config_document(probe.env.provider.base_url, current)},
+    )
+    assert receipt["ok"] is True, receipt
+    catalog = await http.get_models()
+    assert [
+        entry["name"] for group in catalog["providers"] for entry in group["models"]
+    ] == [current]
+    await evict_and_wait_inactive(probe, session.session_id)
+    if snapshot_model != MODEL:
+        history = probe.history(session)
+        metadata = history.metadata()
+        assert metadata is not None
+        metadata.update(model_id="retired-id", model_name=snapshot_model)
+        history.metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    resumed = await probe.resume(session.session_id)
+    await http.subscribe(resumed.session_id, probe.driver_required.client_id)
+    result = await resumed.chat("after cold resume")
+    assert result.data["subtype"] == "success", result.data
+    assert probe.requests.count(snapshot_model) == (2 if snapshot_model == MODEL else 1)
+    usage = resumed.watch.events("llm_call_metrics")[-1].data
+    assert (usage["provider"], usage["model"]) == ("probe", snapshot_model)
+
+    after = await _scrape(http)
+    for name, extra, expected in (
+        ("wing_llm_calls_total", {}, 1),
+        ("wing_llm_tokens_total", {"kind": "prompt"}, 23),
+        ("wing_llm_tokens_total", {"kind": "completion"}, 7),
+        ("wing_llm_duration_seconds_count", {}, 1),
+        ("wing_llm_first_chunk_seconds_count", {}, 1),
+    ):
+        assert after.value(name, provider="probe", model="other", **extra) == expected
+        assert after.value(
+            name, provider="probe", model=MODEL, **extra
+        ) == before.value(name, provider="probe", model=MODEL, **extra)
+    if snapshot_model != MODEL:
+        assert all(
+            ("model", snapshot_model) not in labels for _, labels in after.samples
+        )
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_manual_compaction_token_counts_recover_after_outliers(
+    probe: Probe,
+) -> None:
+    prompt_tokens = (45, 10**308, 10**308, 45, 10**309)
+    probe.register(
+        MODEL,
+        Turn.of(text="reply"),
+        *(
+            Turn.of(text=f"<summary>summary {index}</summary>", usage=Usage(tokens, 7))
+            for index, tokens in enumerate(prompt_tokens, 1)
+        ),
+    )
+    session = await probe.session(model=MODEL)
+    assert (await session.chat("prepare for compaction")).data["subtype"] == "success"
+    http = probe.driver_required.http
+    for index, (tokens, expected_prompt) in enumerate(
+        zip(prompt_tokens, (45, 45, 45, 90, 90), strict=True), 1
+    ):
+        before = probe.history(session)
+        receipt = await session.compact()
+        await session.watch.expect("compact_done")
+        assert receipt == {
+            "ok": True,
+            "original_tokens": tokens,
+            "compressed_tokens": 7,
+        }
+        after = probe.history(session)
+        transition = assert_compact_transition(before, after)
+        assert transition["unzip_last_uuid"] == before.messages()[-1]["uuid"]
+        assert f"summary {index}" in after.messages()[0]["content"]
+        scrape = await _scrape(http)
+        family = "wing_compaction_tokens_total"
+        assert scrape.value(family, mode="manual", kind="prompt") == expected_prompt
+        assert scrape.value(family, mode="manual", kind="completion") == 7 * index
+
+
+@pytest.mark.probe_env(pre_start_dirs=["core/wing.db"])
+async def test_database_path_occupied_by_directory_has_no_size_sample(
+    probe: Probe,
+) -> None:
+    assert (probe.env.wing_home / "core" / "wing.db").is_dir()
+    scrape = await _scrape(probe.driver_required.http)
+    assert scrape.value("wing_db_ready") == 0
+    assert ("wing_db_size_bytes", ()) not in scrape.samples
 
 
 @pytest.mark.probe_env(connect=False, config_text="providers: [\n")

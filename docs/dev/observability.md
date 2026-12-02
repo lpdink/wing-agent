@@ -30,8 +30,8 @@
   历史用量走 `GET /api/usage`（audit 账本），这里只有**进程内、自本次启动**的计数。
 - **降级可见**：setup mode 下的抓取入口和采集回调均不得访问 `server.runtime`。
   依赖 runtime 的回调先查 `in_setup_mode`，此时直接返回 `None`，对应样本缺席。
-  collector 的异常由 registry 隔离并累加 `wing_metrics_collector_errors_total{collector}`，
-  其余家族继续渲染。
+  采集回调调用、迭代或样本校验失败时，该回调本次全部序列缺席。
+  `wing_metrics_collector_errors_total{collector}` 在同一次抓取计一次，其他家族继续输出。
 
 ## 2. 端点行为
 
@@ -45,9 +45,10 @@ wing/telemetry/            L2 · registry/exposition/process/errors 只依赖标
 ├── exposition.py          render(registry) -> str（text 0.0.4 的唯一实现）
 ├── events.py              MetricsRecorder（EventBus 单订阅者）+ install/uninstall
 ├── errors.py              wing_errors_total{component,kind} 的封闭词表 + record_error()
+├── usage.py               Provider token 增量值域校验
 └── process.py             进程与主机读取器（CPU / 峰值 RSS / fd / 线程 /
                            loadavg / 内存 / swap / 磁盘；平台差异收敛于此）
-wing/gateway/metrics.py    L4 · 网关/进程 gauge 声明 + install(server, terminals) 绑定
+wing/gateway/metrics.py    L4 · 网关/进程 gauge 声明 + 抓取请求绑定状态源
                            + 纯 ASGI HTTP 计时中间件 + event loop lag 采样器
 wing/gateway/routes/metrics.py   GET /metrics
 ```
@@ -68,7 +69,7 @@ wing/gateway/routes/metrics.py   GET /metrics
 | C · 低频路径埋点 | 在所属包声明指标，在实际发生处调用 `inc()` / `observe()` / `record_error()` | 只在对应路径执行 | 逐出 / 降级 / 回收 / 压缩 |
 
 指标在模块级或构造期声明即注册。绝对值断言用独立的 `Registry()`，可经
-`MetricsRecorder(registry=...)` 注入。`Registry.reset()` 原位清空已存样本，保留指标声明与回调。
+`MetricsRecorder(identity=..., registry=...)` 注入。`Registry.reset()` 原位清空已存样本，保留指标声明与回调。
 共享单例的测试用差量断言。模块级指标持有已注册的对象引用，故共享实例须保持稳定。
 
 ### 错误分类（`wing_errors_total`）
@@ -112,6 +113,14 @@ telemetry）报告「退避前失败」与「最终失败」，由 `telemetry/ev
 | `wing_asks_settled_total` | counter `state`(4) | `expired` = 无人值守信号（feedback 超时 6000 s） |
 | `wing_asks_open` | gauge | 在挂 ask 总数（内存遍历） |
 
+带 `provider,model` 的四个 LLM 指标族共用一套身份投影。provider 取当前配置已声明的名称，
+model 取该 provider 已声明的 id 或调用名。未声明的维度归入 `other`。
+
+成功轮次中，每次调用正常完成且只报告一帧有效 usage 时，`TurnResultEvent.usage` 与
+`wing_llm_tokens_total` 的同轮用量增量守恒。
+如果某次尝试在 usage 帧之后传输失败，`wing_llm_tokens_total` 仍计入该帧的用量，
+`TurnResultEvent.usage` 只累计返回给回合的用量。这是既有的失败尝试记账边界。
+
 ### 上下文压缩
 
 | 指标 | 类型 / labels | 口径 |
@@ -119,6 +128,9 @@ telemetry）报告「退避前失败」与「最终失败」，由 `telemetry/ev
 | `wing_compactions_total` | counter `mode`(auto/manual),`outcome`(applied/failed/discarded) | `applied` 是压缩结果已换入。自动任务异常、手动端点超时或未处理异常记 `failed`。自动压缩已生成的 pending 结果被清除时记 `discarded` |
 | `wing_compaction_duration_seconds` | histogram `mode` | 压缩调用耗时，包括异常和取消路径 |
 | `wing_compaction_tokens_total` | counter `mode,kind`(prompt/completion) | 压缩调用自身报告的 token 成本。手动 `compact_done` 事件的 `original_tokens` / `compressed_tokens` 同样取调用的 prompt / completion 用量 |
+
+`wing_llm_tokens_total` 和 `wing_compaction_tokens_total` 只累计 `(0, 2**53]` 内的整数增量，
+这是 float64 能连续精确表示整数的范围。零用量跳过，超出值域的非零用量跳过并记 WARN。
 
 ### LLM 失败面（抛出点标记 + with_retry observer）
 
@@ -199,11 +211,11 @@ db（degraded/busy/write_failed）、wake（write_lost/dispatch_failed）、ws�
 | `wing_background_job_failures_total` | counter `job` | 周期任务回调异常次数 |
 | `wing_background_job_duration_seconds` | gauge `job` | 最近一次运行耗时，涵盖成功和失败 |
 | `wing_background_job_last_success_timestamp_seconds` | gauge `job` | 最近一次成功的 Unix 时间。首次成功前无样本 |
-| `wing_db_size_bytes` | gauge | `wing.db` 与 WAL 的字节数（`stat`），主文件缺席时省略样本 |
+| `wing_db_size_bytes` | gauge | `wing.db` 与 WAL 中普通文件的字节数（`stat`）。主文件缺席时省略样本 |
 | `wing_terminals` | gauge | 在册终端数（含已退出但尚未关闭的终端，上限 8） |
 | `wing_metrics_scrape_duration_seconds` | gauge | 上一次抓取的渲染耗时，首次抓取时无样本 |
 | `wing_metrics_series_dropped_total` | counter `family` | 指标家族达到序列上限后的丢弃次数 |
-| `wing_metrics_collector_errors_total` | counter `collector` | 读取回调抛错或产生无效样本的次数 |
+| `wing_metrics_collector_errors_total` | counter `collector` | 采集回调失败次数。每次失败计一次，该回调本次全部序列缺席 |
 
 周期任务的 `job` 取 `session-eviction` / `session-archive` / `session-catalog`。
 

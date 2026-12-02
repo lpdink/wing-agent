@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from math import floor
+from stat import S_ISREG
 from time import monotonic
 from typing import TYPE_CHECKING, cast
 
@@ -114,15 +115,10 @@ class _Scrape:
     reads: dict[Callable[[], object], object] = field(default_factory=dict)
 
 
-# Direct registry reads use the installed source. HTTP scrapes use the serving app.
-_server: GatewayServer | None = None
-_terminals: TerminalService | None = None
 _scrape: ContextVar[_Scrape | None] = ContextVar("metrics_scrape", default=None)
 
 
-def install(server: GatewayServer, terminals: TerminalService) -> None:
-    global _server, _terminals
-    _server, _terminals = server, terminals
+def install() -> None:
     _build_info.set(1, version=get_version() or "dev", commit=get_commit() or "unknown")
 
 
@@ -141,19 +137,22 @@ def render(
 
 def _active_server() -> GatewayServer | None:
     scrape = _scrape.get()
-    return _server if scrape is None else scrape.server
+    return None if scrape is None else scrape.server
 
 
 def _terminal_count() -> int | None:
     scrape = _scrape.get()
-    terminals = _terminals if scrape is None else scrape.terminals
-    return None if terminals is None else len(terminals.terminals)
+    return None if scrape is None else len(scrape.terminals.terminals)
 
 
-def _read_once[T](reader: Callable[[], T]) -> T:
-    scrape = _scrape.get()
-    if scrape is None:
-        return reader()
+def _scrape_only[T](reader: Callable[[], T]) -> Callable[[], T | None]:
+    def read() -> T | None:
+        return None if _scrape.get() is None else reader()
+
+    return read
+
+
+def _read_once[T](scrape: _Scrape, reader: Callable[[], T]) -> T:
     if reader not in scrape.reads:
         try:
             scrape.reads[reader] = reader()
@@ -195,13 +194,16 @@ def _asks_open() -> int | None:
 def _db_size() -> int | None:
     path = database_path()
     try:
-        size = path.stat().st_size
+        main = path.stat()
     except FileNotFoundError:
         return None
+    if not S_ISREG(main.st_mode):
+        return None
     try:
-        return size + path.with_name(path.name + "-wal").stat().st_size
+        wal = path.with_name(path.name + "-wal").stat()
     except FileNotFoundError:
-        return size
+        return main.st_size
+    return main.st_size + (wal.st_size if S_ISREG(wal.st_mode) else 0)
 
 
 def _provider_inflight() -> Iterable[tuple[tuple[str, ...], int]]:
@@ -216,7 +218,10 @@ def _host_loadavg() -> Iterable[tuple[tuple[str, ...], float]] | None:
 
 
 def _host_bytes(reader: Callable[[], dict[str, int] | None], key: str) -> int | None:
-    values = _read_once(reader)
+    scrape = _scrape.get()
+    if scrape is None:
+        return None
+    values = _read_once(scrape, reader)
     if values is None:
         # Attribute a failed source read to its total gauge only.
         if key == "total":
@@ -230,7 +235,10 @@ def _home_disk_usage() -> tuple[int, int] | None:
 
 
 def _pair_value(reader: Callable[[], tuple[int, int] | None], index: int) -> int | None:
-    values = _read_once(reader)
+    scrape = _scrape.get()
+    if scrape is None:
+        return None
+    values = _read_once(scrape, reader)
     return None if values is None else values[index]
 
 
@@ -279,10 +287,14 @@ registry.gauge(
     read=_terminal_count,
 )
 registry.gauge(
-    "wing_db_ready", "Whether the process database is ready", read=database_ready
+    "wing_db_ready",
+    "Whether the process database is ready",
+    read=_scrape_only(database_ready),
 )
 registry.gauge(
-    "wing_db_size_bytes", "Database file and WAL size in bytes", read=_db_size
+    "wing_db_size_bytes",
+    "Database file and WAL size in bytes",
+    read=_scrape_only(_db_size),
 )
 registry.gauge(
     "wing_sessions_live",
@@ -295,7 +307,7 @@ registry.gauge(
     "wing_provider_inflight",
     "In-flight LLM calls including retries",
     ("provider",),
-    collect=_provider_inflight,
+    collect=_scrape_only(_provider_inflight),
 )
 registry.gauge(
     "wing_process_start_time_seconds",
@@ -307,22 +319,31 @@ registry.gauge(
 registry.counter(
     "wing_process_cpu_seconds_total",
     "Process CPU time in seconds",
-    read=process.cpu_seconds,
+    read=_scrape_only(process.cpu_seconds),
 )
 registry.gauge(
     "wing_process_resident_memory_peak_bytes",
     "Peak process resident memory in bytes",
-    read=process.peak_rss_bytes,
+    read=_scrape_only(process.peak_rss_bytes),
 )
 registry.gauge(
-    "wing_process_open_fds", "Open process file descriptors", read=process.open_fds
+    "wing_process_open_fds",
+    "Open process file descriptors",
+    read=_scrape_only(process.open_fds),
 )
 registry.gauge(
-    "wing_process_max_fds", "Process file descriptor soft limit", read=process.max_fds
+    "wing_process_max_fds",
+    "Process file descriptor soft limit",
+    read=_scrape_only(process.max_fds),
 )
-registry.gauge("wing_process_threads", "Active Python threads", read=process.threads)
 registry.gauge(
-    "wing_host_loadavg", "Host load average", ("period",), collect=_host_loadavg
+    "wing_process_threads", "Active Python threads", read=_scrape_only(process.threads)
+)
+registry.gauge(
+    "wing_host_loadavg",
+    "Host load average",
+    ("period",),
+    collect=_scrape_only(_host_loadavg),
 )
 registry.gauge(
     "wing_host_memory_total_bytes",

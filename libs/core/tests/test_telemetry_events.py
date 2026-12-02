@@ -2,6 +2,7 @@ import errno
 import time
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -38,7 +39,7 @@ from wing.provider.transport import (
     await_post,
     lines_with_idle_timeout,
 )
-from wing.runtime import WingRuntime
+from wing.runtime import WingRuntime, _metrics_identity
 from wing.schema import LLMResponse, LLMRetryStage, TextBlock, ToolCall
 from wing.telemetry import Registry
 from wing.telemetry import events
@@ -48,7 +49,9 @@ from wing.telemetry.events import MetricsRecorder, classify_llm_error
 @pytest.fixture
 def metrics() -> tuple[Registry, MetricsRecorder]:
     registry = Registry()
-    return registry, MetricsRecorder(registry=registry)
+    return registry, MetricsRecorder(
+        identity=lambda provider, model: (provider, model), registry=registry
+    )
 
 
 def test_turn_input_interrupt_and_ask_metrics(metrics):
@@ -80,6 +83,82 @@ def test_turn_input_interrupt_and_ask_metrics(metrics):
     for state in ("answered", "cancelled", "expired", "interrupted"):
         assert f'wing_asks_settled_total{{state="{state}"}} 1\n' in text
     assert all(value not in text for value in ("session-1", "session-2", "request-1"))
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "projected"),
+    [
+        ("alt", "qwen3-max", ("alt", "qwen3-max")),
+        ("alt", "qwen-alias", ("alt", "qwen-alias")),
+        ("alt", "gpt-4", ("alt", "other")),
+        ("alt", "/tmp/model-snapshot", ("alt", "other")),
+        ("unknown-provider", "qwen3-max", ("other", "other")),
+    ],
+)
+def test_llm_families_share_projected_identity(
+    _isolate_config, provider, model, projected
+):
+    spec = _isolate_config.get_provider("alt").models[0]
+    spec.id = "qwen-alias"
+    registry = Registry()
+    identity = Mock(wraps=_metrics_identity)
+    recorder = MetricsRecorder(identity=identity, registry=registry)
+    event = LLMCallMetricsEvent(
+        provider=provider,
+        model=model,
+        prompt_tokens=23,
+        completion_tokens=7,
+        cached_tokens=0,
+        first_chunk_rt_ms=20,
+        duration_ms=50,
+        tokens_per_sec=0,
+    )
+
+    recorder.on_event(event)
+
+    identity.assert_called_once_with(provider, model)
+    assert (event.provider, event.model) == (provider, model)
+    text = registry.render()
+    labels = f'provider="{projected[0]}",model="{projected[1]}"'
+    assert f"wing_llm_calls_total{{{labels}}} 1\n" in text
+    assert f'wing_llm_tokens_total{{{labels},kind="prompt"}} 23\n' in text
+    assert f"wing_llm_duration_seconds_count{{{labels}}} 1\n" in text
+    assert f"wing_llm_first_chunk_seconds_count{{{labels}}} 1\n" in text
+    if model != projected[1]:
+        assert f'model="{model}"' not in text
+    if provider != projected[0]:
+        assert f'provider="{provider}"' not in text
+
+
+def test_provider_token_deltas_keep_valid_kinds_after_outliers(metrics, wing_warnings):
+    registry, recorder = metrics
+    for index, prompt in enumerate((45, 2**53 + 1, 10**309, -1, 45)):
+        recorder.on_event(
+            LLMCallMetricsEvent(
+                provider="primary",
+                model="test-model",
+                prompt_tokens=prompt,
+                completion_tokens=7,
+                cached_tokens=2**53 if index == 0 else 0,
+                first_chunk_rt_ms=20,
+                tokens_per_sec=0,
+            )
+        )
+        text = registry.render()
+        labels = 'provider="primary",model="test-model"'
+        expected_prompt = 90 if index == 4 else 45
+        assert (
+            f'wing_llm_tokens_total{{{labels},kind="prompt"}} {expected_prompt}\n'
+            in text
+        )
+        assert (
+            f'wing_llm_tokens_total{{{labels},kind="completion"}} {7 * (index + 1)}\n'
+            in text
+        )
+        assert f'wing_llm_tokens_total{{{labels},kind="cached"}} {2**53}\n' in text
+    assert (
+        wing_warnings == ["Ignoring provider prompt token count outside (0, 2**53]"] * 3
+    )
 
 
 def test_streaming_deltas_and_compaction_leave_metrics_unchanged(metrics):
@@ -224,8 +303,8 @@ async def test_install_and_uninstall_are_idempotent(metrics, monkeypatch):
             await fail()
 
     try:
-        events.install()
-        events.install()
+        events.install(identity=recorder._identity)
+        events.install(identity=recorder._identity)
         assert bus.subscriber_count == 1
         await emit_and_fail()
         recorded = registry.render()
@@ -238,7 +317,7 @@ async def test_install_and_uninstall_are_idempotent(metrics, monkeypatch):
         await emit_and_fail()
         assert registry.render() == recorded
 
-        events.install()
+        events.install(identity=recorder._identity)
         await emit_and_fail()
         assert 'wing_turns_total{subtype="success"} 2\n' in registry.render()
         assert (
@@ -632,6 +711,64 @@ class _BrokenStream(httpx.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         yield self._data
         raise httpx.ReadError("connection failed after usage")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cleanup_event_bus")
+async def test_transport_failure_after_usage_keeps_attempt_tokens_outside_turn(
+    metrics, monkeypatch
+):
+    registry, recorder = metrics
+    agent = WingRuntime().create_session(backend="memory").agent
+    provider = agent.model_provider
+    assert isinstance(provider, OpenAICompatProvider)
+    monkeypatch.setattr(provider.config, "max_retries", 0)
+    monkeypatch.setattr("wing.common.with_retry._retry_observer", recorder.on_retry)
+    lines = openai_sse(
+        [
+            {"choices": [{"delta": {"content": "partial"}}]},
+            {"choices": [{"delta": {}, "finish_reason": "length"}]},
+            {"choices": [], "usage": {"prompt_tokens": 23, "completion_tokens": 7}},
+        ],
+        done=False,
+    )
+    requests = []
+    received = []
+
+    async def send(request, *, stream):
+        requests.append(request)
+        return httpx.Response(200, stream=_BrokenStream(lines), request=request)
+
+    monkeypatch.setattr(provider._client, "send", send)
+    event_bus.subscribe(recorder.on_event)
+    event_bus.subscribe(received.append)
+    try:
+        await agent.post("question", request_id="usage-then-disconnect")
+        await wait_until_async(
+            lambda: any(isinstance(event, DoneEvent) for event in received)
+        )
+    finally:
+        event_bus.unsubscribe(received.append)
+        event_bus.unsubscribe(recorder.on_event)
+        await agent.shutdown()
+        await close_providers()
+
+    assert len(requests) == 1
+    (turn,) = (
+        wire_dump(event) for event in received if isinstance(event, TurnResultEvent)
+    )
+    assert turn["subtype"] == "error_during_execution"
+    assert turn["usage"]["input_tokens"] == turn["usage"]["output_tokens"] == 0
+    (usage,) = (event for event in received if isinstance(event, LLMCallMetricsEvent))
+    assert (usage.prompt_tokens, usage.completion_tokens) == (23, 7)
+    labels = f'provider="{usage.provider}",model="{usage.model}"'
+    text = registry.render()
+    assert f"wing_llm_calls_total{{{labels}}} 1\n" in text
+    assert f'wing_llm_tokens_total{{{labels},kind="prompt"}} 23\n' in text
+    assert f'wing_llm_tokens_total{{{labels},kind="completion"}} 7\n' in text
+    assert 'wing_llm_errors_total{class="connect"} 1\n' in text
+    assert "wing_llm_retries_total{" not in text
+    assert "wing_llm_stop_reasons_total{" not in text
 
 
 @pytest.mark.asyncio

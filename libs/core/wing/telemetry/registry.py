@@ -13,11 +13,8 @@ from typing import ClassVar
 
 Reader = Callable[[], float | int | None]
 _ScalarSample = tuple[tuple[str, ...], float]
-# Collector rows use unique tuples of label values in declaration order.
-_CollectedRows = Iterable[_ScalarSample]
-Collect = Callable[[], _CollectedRows]
-# A runtime collector may also report that its data source is absent.
-_OptionalCollect = Callable[[], _CollectedRows | None]
+# Collector rows use unique tuples of label values in declaration order. None denotes an absent source.
+Collect = Callable[[], Iterable[_ScalarSample] | None]
 DEFAULT_BUCKETS: tuple[float, ...] = (
     0.005,
     0.01,
@@ -140,7 +137,7 @@ class _Scalar(_Family[float]):
         labels: tuple[str, ...],
         reserved_labels: tuple[str, ...],
         read: Reader | None,
-        collect: _OptionalCollect | None = None,
+        collect: Collect | None = None,
     ) -> None:
         super().__init__(name, doc, labels, reserved_labels)
         if read is not None and (self._labels or collect is not None):
@@ -244,7 +241,7 @@ class Gauge(_Scalar):
         labels: tuple[str, ...] = (),
         *,
         read: Reader | None = None,
-        collect: _OptionalCollect | None = None,
+        collect: Collect | None = None,
     ) -> None:
         super().__init__(name, doc, labels, ("self", "value", "delta"), read, collect)
 
@@ -380,7 +377,7 @@ class Registry:
         labels: tuple[str, ...] = (),
         *,
         read: Reader | None = None,
-        collect: _OptionalCollect | None = None,
+        collect: Collect | None = None,
     ) -> Gauge:
         return self._register(Gauge(name, doc, labels, read=read, collect=collect))
 

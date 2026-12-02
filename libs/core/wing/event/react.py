@@ -165,10 +165,7 @@ class LLMCallMetricsEvent(WingEvent):
 
 
 class LLMCallFinishedEvent(WingEvent):
-    """Stop reason from a completed attempt that reported usage.
-
-    Empty client routing keeps this fact on the process EventBus.
-    """
+    """Process-local stop reason from a completed attempt that reported usage."""
 
     type: Literal["llm_call_finished"] = "llm_call_finished"
     persist: ClassVar[bool] = False

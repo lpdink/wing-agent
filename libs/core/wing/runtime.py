@@ -258,6 +258,15 @@ class _RuntimeWakePorts:
 # ============================================================
 
 
+def _metrics_identity(provider: str, model: str) -> tuple[str, str]:
+    for declared in get_config().providers:
+        if declared.name == provider:
+            if any(model in (spec.name, spec.effective_id) for spec in declared.models):
+                return provider, model
+            return provider, "other"
+    return "other", "other"
+
+
 class WingRuntime:
     """核心 service 层——协调者。
 
@@ -275,7 +284,7 @@ class WingRuntime:
         from wing.telemetry.events import install as install_metrics
 
         install_audit()
-        install_metrics()
+        install_metrics(identity=_metrics_identity)
 
         load_hooks(get_config().hooks)
         # TODO(future): config 驱动的 backend 选择（sessions.backend / dsn）——

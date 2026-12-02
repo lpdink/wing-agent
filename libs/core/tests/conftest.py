@@ -71,10 +71,11 @@ def _install_wing() -> None:
     """
     import wing.tools  # noqa: F401 — 导入触发装饰器注册
     from wing.audit import install as install_audit
+    from wing.runtime import _metrics_identity
     from wing.telemetry.events import install as install_metrics
 
     install_audit()
-    install_metrics()
+    install_metrics(identity=_metrics_identity)
 
 
 @pytest.fixture(autouse=True)

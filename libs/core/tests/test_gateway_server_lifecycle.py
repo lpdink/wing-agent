@@ -207,7 +207,7 @@ class TestOnEventRouting:
         assert sent == []
 
     async def test_process_event_skips_frame_construction(self, tmp_path, monkeypatch):
-        from wing.event import LLMCallFinishedEvent
+        from wing.event import EventTarget, LLMCallFinishedEvent
         from wing.event_bus import EventBus
 
         server = _server(tmp_path, monkeypatch, MINIMAL_YAML)
@@ -218,12 +218,16 @@ class TestOnEventRouting:
         monkeypatch.setattr("wing.gateway.server.build_frames", frames)
         monkeypatch.setattr(server, "_schedule_send", send)
         bus = EventBus()
-        bus.route_attach("frontend", "session")
+        server.clients["frontend"] = object()
         bus.subscribe(server._on_event)
         received = []
         bus.subscribe(received.append)
 
-        event = LLMCallFinishedEvent(session_id="session", stop_reason="length")
+        event = LLMCallFinishedEvent(
+            session_id="session",
+            stop_reason="length",
+            target=EventTarget(scope="global"),
+        )
         bus.emit(event)
 
         assert received == [event]
@@ -262,6 +266,6 @@ class TestRecycleEdges:
     async def test_recycle_unknown_ws_is_noop(self, tmp_path, monkeypatch):
         server = _server(tmp_path, monkeypatch, MINIMAL_YAML)
 
-        await server._recycle_client(object(), reason="not tracked")
+        await server._recycle_client(object(), "send_failed", detail="not tracked")
 
         assert server.clients == {}

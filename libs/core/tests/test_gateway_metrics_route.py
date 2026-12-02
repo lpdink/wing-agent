@@ -152,9 +152,41 @@ def test_setup_scrape_is_loopback_only(host, client_host, reason):
     server = _setup_server(host)
     client = TestClient(server._app, client=(client_host, 41000))
     selector = f'wing_auth_rejections_total{{reason="{reason}"}}'
-    before = _sample(registry.render(), selector)
+    scrape = TestClient(_setup_server()._app, client=LOOPBACK)
+    before = scrape.get("/metrics")
+    assert before.status_code == 200
     assert client.get("/metrics").status_code == 403
-    assert _sample(registry.render(), selector) == before + 1
+    after = scrape.get("/metrics")
+    assert after.status_code == 200
+    assert _sample(after.text, selector) == _sample(before.text, selector) + 1
+
+
+def test_unbound_registry_render_skips_gateway_readouts(server, monkeypatch):
+    touched = []
+
+    def forbidden(*_args):
+        touched.append(True)
+        raise AssertionError("gateway readouts require a bound scrape")
+
+    monkeypatch.setattr(server, "backlog_stats", forbidden)
+    monkeypatch.setattr(server.runtime.sm, "iter_sessions", forbidden)
+    monkeypatch.setattr(gateway_metrics, "database_path", forbidden)
+    monkeypatch.setattr(gateway_metrics.pool, "inflight", forbidden)
+    monkeypatch.setattr(gateway_metrics.process, "host_memory", forbidden)
+    monkeypatch.setattr(gateway_metrics.process, "disk_usage", forbidden)
+
+    text = registry.render()
+    assert "\nwing_build_info{" in text
+    for sample in (
+        "wing_gateway_setup_mode ",
+        "wing_terminals ",
+        "wing_sessions_live{",
+        "wing_process_open_fds ",
+        "wing_db_size_bytes ",
+        "wing_provider_inflight{",
+    ):
+        assert f"\n{sample}" not in text
+    assert not touched
 
 
 def test_collector_failure_keeps_scrape_available(server, monkeypatch):
@@ -255,7 +287,8 @@ def test_scrape_reads_live_session_backlog_and_database_state(server, monkeypatc
     db_path = database_path()
     assert db_path == get_config_path().with_name("wing.db")
     db_path.write_bytes(b"db")
-    db_path.with_name(db_path.name + "-wal").write_bytes(b"wal")
+    wal_path = db_path.with_name(db_path.name + "-wal")
+    wal_path.write_bytes(b"wal")
 
     response = client.get("/metrics")
     assert response.status_code == 200
@@ -272,6 +305,12 @@ def test_scrape_reads_live_session_backlog_and_database_state(server, monkeypatc
         == server.started_at.timestamp()
     )
     assert not database_ready()
+
+    wal_path.unlink()
+    wal_path.mkdir()
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert "wing_db_size_bytes 2\n" in response.text
 
 
 def test_http_middleware_labels_templates_and_excludes_scrape_and_health(server):

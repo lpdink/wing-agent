@@ -32,6 +32,7 @@ from wing.schema.cache import (
     skills_label,
 )
 from wing.telemetry.registry import registry
+from wing.telemetry.usage import record_provider_tokens
 
 from .cache_ledger import CacheLedger
 from .compaction import (
@@ -79,11 +80,7 @@ def _record_compaction_tokens(mode: str, usage: LLMUsage) -> None:
         ("prompt", usage.prompt_tokens),
         ("completion", usage.completion_tokens),
     ):
-        if tokens > 0:
-            try:
-                _compaction_tokens.inc(tokens, mode=mode, kind=kind)
-            except OverflowError:
-                log.warning("Compaction %s token count exceeds float range", kind)
+        record_provider_tokens(_compaction_tokens, tokens, mode=mode, kind=kind)
 
 
 class ContextManager:

@@ -19,7 +19,6 @@ import pytest
 from wing.common.with_retry import (
     DEFAULT_MAX_DELAY,
     DEFAULT_MAX_RETRIES,
-    set_retry_observer,
     with_retry,
 )
 
@@ -395,9 +394,9 @@ class TestConfigFields:
 async def test_observer_reports_opted_in_retry_boundaries(child_task, monkeypatch):
     shared = RuntimeError("shared failure")
     observed = []
-    monkeypatch.setattr("wing.common.with_retry._retry_observer", None)
-    set_retry_observer(
-        lambda subject, exc, exhausted: observed.append((subject, exc, exhausted))
+    monkeypatch.setattr(
+        "wing.common.with_retry._retry_observer",
+        lambda subject, exc, exhausted: observed.append((subject, exc, exhausted)),
     )
 
     @with_retry(max_retries=0, observer_subject="inner")
@@ -427,7 +426,7 @@ async def test_observer_reports_opted_in_retry_boundaries(child_task, monkeypatc
 @pytest.mark.parametrize("generator", [False, True])
 @pytest.mark.parametrize("retryable", [False, True])
 async def test_observer_receives_failures_and_cannot_replace_exception(
-    generator, retryable
+    generator, retryable, monkeypatch
 ):
     error = ValueError("original failure")
     received = []
@@ -453,16 +452,13 @@ async def test_observer_receives_failures_and_cannot_replace_exception(
         yield "first chunk"
         raise error
 
-    try:
-        set_retry_observer(observer)
-        with pytest.raises(ValueError) as caught:
-            if generator:
-                async for _ in stream():
-                    pass
-            else:
-                await coroutine()
-        assert caught.value is error
-        states = [False, True] if retryable else [True]
-        assert received == [("test", error, state) for state in states]
-    finally:
-        set_retry_observer(None)
+    monkeypatch.setattr("wing.common.with_retry._retry_observer", observer)
+    with pytest.raises(ValueError) as caught:
+        if generator:
+            async for _ in stream():
+                pass
+        else:
+            await coroutine()
+    assert caught.value is error
+    states = [False, True] if retryable else [True]
+    assert received == [("test", error, state) for state in states]

@@ -79,8 +79,8 @@ async def test_session_metrics_count_only_completed_lifecycle_changes(tmp_path: 
         assert _delta(before, "wing_session_hydration_seconds_count") == 1
         assert _delta(before, 'wing_sessions_evicted_total{reason="released"}') == 1
 
-        assert manager.evict(sid, reason="idle 123s")
-        assert not manager.evict(sid, reason="idle 124s")
+        assert manager.evict_idle_sessions(ttl_seconds=0) == [sid]
+        assert manager.evict_idle_sessions(ttl_seconds=0) == []
         await manager.wait_teardowns()
         manager.resume_session(sid)
         assert manager.archive_session(sid)[0]
@@ -90,10 +90,10 @@ async def test_session_metrics_count_only_completed_lifecycle_changes(tmp_path: 
         assert _delta(before, 'wing_sessions_archived_total{trigger="manual"}') == 1
 
         manager.create_session(session_id="extra")
-        assert manager.evict("extra", reason="user-generated reason")
+        assert manager.evict("extra", reason="idle user-generated reason")
         assert _delta(before, 'wing_sessions_evicted_total{reason="other"}') == 1
         assert (
-            'wing_sessions_evicted_total{reason="user-generated reason"}'
+            'wing_sessions_evicted_total{reason="idle user-generated reason"}'
             not in _samples()
         )
 
@@ -543,11 +543,11 @@ async def test_ws_recycling_counts_once_with_bounded_reason(
                 if reason == "write_timeout"
                 else RuntimeError("private error text")
             )
-            assert not await server._send_text(ws, "a", size=1)
+            assert not await server._send_text(ws, Frame("a", 1))
         with pytest.raises(ToolError) as error:
             await asyncio.wait_for(in_flight, timeout=3)
         assert str(error.value) == f"remote tool call aborted: {detail}"
-        await server._recycle_client(ws, reason=reason)
+        await server._recycle_client(ws, reason=reason, detail=detail)
         assert (
             _delta(before, f'wing_ws_clients_recycled_total{{reason="{reason}"}}') == 1
         )

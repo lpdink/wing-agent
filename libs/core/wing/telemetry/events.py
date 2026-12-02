@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import httpx
 
 from wing.common.with_retry import set_retry_observer
@@ -27,6 +29,9 @@ from wing.schema.cache import (
 )
 
 from .registry import Registry, registry
+from .usage import record_provider_tokens
+
+ModelIdentity = Callable[[str, str], tuple[str, str]]
 
 _EVENT_TYPES = frozenset(
     {
@@ -112,7 +117,10 @@ def classify_llm_error(exc: Exception) -> str:
 
 
 class MetricsRecorder:
-    def __init__(self, registry: Registry = registry) -> None:
+    def __init__(
+        self, *, identity: ModelIdentity, registry: Registry = registry
+    ) -> None:
+        self._identity = identity
         self._turns = registry.counter(
             "wing_turns_total", "Completed turns by result", ("subtype",)
         )
@@ -214,15 +222,16 @@ class MetricsRecorder:
             self._user_messages.inc()
 
     def _record_llm_call(self, event: LLMCallMetricsEvent) -> None:
-        provider, model = event.provider, event.model
+        provider, model = self._identity(event.provider, event.model)
         self._llm_calls.inc(provider=provider, model=model)
         for kind, amount in (
             ("prompt", event.prompt_tokens),
             ("completion", event.completion_tokens),
             ("cached", event.cached_tokens),
         ):
-            if amount > 0:
-                self._llm_tokens.inc(amount, provider=provider, model=model, kind=kind)
+            record_provider_tokens(
+                self._llm_tokens, amount, provider=provider, model=model, kind=kind
+            )
         if event.duration_ms > 0:
             self._llm_duration.observe(
                 event.duration_ms / 1000, provider=provider, model=model
@@ -259,13 +268,13 @@ _recorder: MetricsRecorder | None = None
 _installed = False
 
 
-def install() -> None:
-    """Install the process recorder once per gateway lifecycle."""
+def install(*, identity: ModelIdentity) -> None:
+    """Subscribe once per process at the composition root, across gateway shutdowns."""
     global _recorder, _installed
     if _installed:
         return
     if _recorder is None:
-        _recorder = MetricsRecorder()
+        _recorder = MetricsRecorder(identity=identity)
     event_bus.subscribe(_recorder.on_event)
     set_retry_observer(_recorder.on_retry)
     _installed = True

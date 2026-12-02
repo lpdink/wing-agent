@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager
 import time
 from collections.abc import Collection, Generator, Iterable, Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 from wing.attribution import validate_origin_session_id
 from wing.chain import TrackedList
@@ -959,7 +959,13 @@ class SessionManager:
             return session
         return self.resume_session(session_id)
 
-    def evict(self, session_id: str, reason: str) -> bool:
+    def evict(
+        self,
+        session_id: str,
+        reason: str,
+        *,
+        category: Literal["idle", "released", "archived", "other"] = "other",
+    ) -> bool:
         """摘除会话并异步拆解（幂等；未加载返回 False）。
 
         摘除（pop）是同步的、且发生在拆解协程真正运行之前——单线程事件
@@ -983,13 +989,7 @@ class SessionManager:
         session.detach()
         self._sessions.pop(session_id, None)
         self._last_active.pop(session_id, None)
-        if reason.startswith("idle "):
-            eviction_reason = "idle"
-        elif reason in ("released", "archived"):
-            eviction_reason = reason
-        else:
-            eviction_reason = "other"
-        _sessions_evicted.inc(reason=eviction_reason)
+        _sessions_evicted.inc(reason=category)
         self._teardowns.add(task)
         task.add_done_callback(self._teardowns.discard)
         if session.materialized:
@@ -1025,7 +1025,7 @@ class SessionManager:
             idle = current - last_active
             if idle < ttl_seconds:
                 continue
-            if self.evict(session_id, reason=f"idle {int(idle)}s"):
+            if self.evict(session_id, reason=f"idle {int(idle)}s", category="idle"):
                 evicted.append(session_id)
         return evicted
 
@@ -1048,7 +1048,7 @@ class SessionManager:
         blocker = self._blocked_reason(session)
         if blocker is not None:
             raise RuntimeError(f"session cannot be released: {blocker}")
-        self.evict(session_id, reason="released")
+        self.evict(session_id, reason="released", category="released")
         return True, "released"
 
     async def wait_teardowns(self) -> None:
@@ -1173,7 +1173,7 @@ class SessionManager:
             blocker = self._blocked_reason(session)
             if blocker is not None:
                 raise RuntimeError(f"session cannot be archived: {blocker}")
-            self.evict(resolved_id, reason="archived")
+            self.evict(resolved_id, reason="archived", category="archived")
         try:
             store.archive(resolved_id)
         except OSError as e:

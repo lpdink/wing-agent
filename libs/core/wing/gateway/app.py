@@ -137,9 +137,9 @@ def create_app(server: GatewayServer) -> FastAPI:
     app.state.server = server
     app.state.terminals = terminals
     app.state.loop_lag_sampler = loop_lag_sampler
-    gateway_metrics.install(server, terminals)
-    # Starlette 后 add 的在外层。计量覆盖 CORS 预检和鉴权拒绝；CORS 在鉴权前
-    # 应答无凭据预检；鉴权在 setup 守门前检查 loopback 来源与绑定地址。
+    gateway_metrics.install()
+    # Starlette 后 add 的在外层。HTTP 计量在最外层，覆盖预检和鉴权拒绝。
+    # CORS 在鉴权外侧应答无凭据预检。鉴权先于 setup 守门检查 loopback。
     app.add_middleware(SetupGuardMiddleware)
     app.add_middleware(AuthMiddleware)
     install_cors(app, server.cors_origins, bound_loopback=server.host in LOOPBACK_HOSTS)

@@ -36,7 +36,7 @@ from wing.config import (
     load_config,
 )
 from wing.config.boot import BootFailure, BootResult, boot_config
-from wing.event import WingEvent, wire_dump
+from wing.event import LLMCallFinishedEvent, WingEvent, wire_dump
 from wing.event_bus import event_bus
 from wing.request_context import get_request_context
 from wing.runtime import WingRuntime, WriteEffectResult
@@ -169,7 +169,8 @@ class GatewayServer:
     负责 start/stop 和 EventBus 事件路由。
 
     **setup mode**：配置不可用时降级启动——``runtime`` 是只服务保存事务的替身，
-    守门中间件（``setup_guard.py``）只放行设置端点，其余一律 503 ``setup_mode``；
+    守门中间件（``setup_guard.py``）只放行白名单（含设置端点与 ``/metrics``），
+    其余 HTTP 请求返回 503 ``setup_mode``；
     保存出合法配置后由 ``_enter_operational()`` **就地**转入正常模式（不重启进程）。
     """
 
@@ -241,7 +242,7 @@ class GatewayServer:
 
     @property
     def in_setup_mode(self) -> bool:
-        """是否处于 setup mode：只服务设置端点，其余一律 503。"""
+        """是否处于 setup mode：HTTP 仅放行 ``setup_guard.py`` 的白名单（含 ``/metrics``）。"""
         return self._in_setup_mode
 
     @property
@@ -553,6 +554,8 @@ class GatewayServer:
         `wire_dump`）：保证送达顺序等于发射顺序，且不依赖任何延迟序列化
         的时序（事件对象广播后不再被改写）。每个事件只序列化一次。
         """
+        if isinstance(event, LLMCallFinishedEvent):
+            return
         target = event.target
         if target is None or (target.scope == "client" and not target.client_ids):
             return
@@ -666,12 +669,10 @@ class GatewayServer:
         return client_id
 
     async def _recycle_client(
-        self, ws: WebSocket, reason: _RecycleReason, *, detail: str | None = None
+        self, ws: WebSocket, reason: _RecycleReason, *, detail: str
     ) -> None:
         """回收慢/死消费者：先注销（投递立即停止），再尽力关闭连接。"""
-        client_id = await self.drop_client(
-            ws, reason=detail if detail is not None else reason
-        )
+        client_id = await self.drop_client(ws, reason=detail)
         if client_id is None:
             return
         _ws_clients_recycled.inc(reason=reason)
@@ -691,6 +692,7 @@ class GatewayServer:
         """同一个 task 按序发送事件的全部帧，返回是否完整写出。
 
         硬上限（16 MiB，= 客户端单帧上限）是最终契约：异常超限帧在这里丢弃，
+        每帧计一次 ``wing_errors_total{component="ws",kind="frame_oversized"}``。
         同一事件的剩余帧照常发送。切分正常时每帧 ≤ 软上限。
 
         客户端被回收后（写超时 / 写失败）立即停止剩余帧——不产生二次回收、
@@ -707,11 +709,11 @@ class GatewayServer:
                     f"type={of_type} size={frame.size} > {HARD_LIMIT_BYTES}"
                 )
                 continue
-            if not await self._send_text(ws, frame.text, size=frame.size):
+            if not await self._send_text(ws, frame):
                 return False
         return complete
 
-    async def _send_text(self, ws: WebSocket, data: str, *, size: int) -> bool:
+    async def _send_text(self, ws: WebSocket, frame: Frame) -> bool:
         """异步发送文本到 ws——有界等待，超时/失败即回收该客户端。
 
         投递模型未变（每事件一次 create_task，帧逐次发送）。这里的上界是
@@ -727,7 +729,9 @@ class GatewayServer:
         ASGI 已关闭）。两条分支走同一条回收路径，行为一致。
         """
         try:
-            await asyncio.wait_for(ws.send_text(data), timeout=WRITE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(
+                ws.send_text(frame.text), timeout=WRITE_TIMEOUT_SECONDS
+            )
         except TimeoutError:
             log.error(
                 f"Dropping slow client: send blocked for >{WRITE_TIMEOUT_SECONDS:.0f}s"
@@ -742,6 +746,6 @@ class GatewayServer:
             log.error(f"Failed to send to client: {e}")
             await self._recycle_client(ws, "send_failed", detail=f"send failed: {e}")
             return False
-        _ws_outbound_bytes.inc(size)
+        _ws_outbound_bytes.inc(frame.size)
         _ws_outbound_frames.inc()
         return True
