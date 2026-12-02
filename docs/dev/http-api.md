@@ -23,7 +23,7 @@ Gateway 是一个 FastAPI 服务。HTTP 负责生命周期、查询和状态变�
 
 ## HTTP 端点
 
-### Session（`routes/session.py`，24 个）
+### Session（`routes/session.py`，22 个）
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
@@ -199,9 +199,9 @@ failed`，后三个都是终态（不再武装、不再重试，且 `next_fire_a
 
 > `wing start/stop/status` 完全基于 HTTP：`stop` → `POST /api/shutdown` 后轮询 health 直至不可达；`start` → 探活 health，无响应则拉起再轮询；`status` → 读 health 的 version + commit + uptime。已无 PID / state.json（PR #10）。
 
-### Metrics（`routes/metrics.py`，1 个）
+### Metrics
 
-`GET /metrics` 返回本进程指标，响应 `Content-Type` 为
+`GET /metrics` 成功时返回 `200` 和本进程指标，响应 `Content-Type` 为
 `text/plain; version=0.0.4; charset=utf-8`。此端点从 OpenAPI schema 隐藏。
 指标清单与采集口径见 [observability.md](observability.md)。
 
@@ -210,9 +210,8 @@ failed`，后三个都是终态（不再武装、不再重试，且 `next_fire_a
 - 正常模式沿用 `gateway.auth`。启用鉴权时，scraper 使用 admin key，可经
   `Authorization: Bearer <key>` 或 `X-API-Key` 发送。缺失或无效的 key 返回 `401`，
   `tool_runtime` key 返回 `403`。查询参数 `api_key` 不参与鉴权。
-- setup mode 下，请求来源和网关绑定地址均为 loopback 时可免 key 抓取，响应含
-  `wing_gateway_setup_mode 1`，依赖 runtime 的样本缺席。setup mode 抓取不读取
-  `gateway.metrics.enabled`。
+- setup mode 按[降级面规则](#配置不可用时的降级面setup-mode)允许本机抓取。成功响应为
+  `200`，包含 `wing_gateway_setup_mode 1`。降级期间跳过 `gateway.metrics.enabled` 检查。
 
 启用网关鉴权时的 Prometheus 配置示例（同机部署，凭据文件内放 admin key）：
 
@@ -440,7 +439,7 @@ gateway:
   无头场景），避免把 key 留在 URL 里（浏览器历史 / 中间层日志）。新增字节直出端点时在白名单
   登记。WS 侧不受此表约束（`/ws` 是长连接，既有行为）。
 - `/api/health` 始终豁免。
-- **修复模式（setup mode）另有一条前置分支**：配置不可用时，请求来源与网关绑定均为 loopback 才可免 key 访问（任一非 loopback 即 403）——见上面「配置不可用时的降级面」。
+- setup mode 的访问规则见[配置不可用时的降级面](#配置不可用时的降级面setup-mode)。
 - key 用 `hmac.compare_digest` 常量时间比较；须为 ASCII 可打印字符（配置解析时校验）。
 - `auth_config` 每次请求读取最新配置单例，`/api/system/reload` 可即时生效。
 - **加密（TLS）由外部反向代理（nginx 等）负责**，应用层只做身份验证。

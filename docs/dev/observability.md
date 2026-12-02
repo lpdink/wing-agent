@@ -14,7 +14,7 @@
 
 - **采集成本**：计数挂在事实或终结事件、已有错误分支及低频生命周期路径上。
   状态读数在 scrape 时获取。已有序列的微基准中，持锁字典自增约 67 ns，公开单标签
-  自增约 193 ns。两处已批准的热路径采集使用下列原语组合：
+  自增约 193 ns。热路径采集例外限于下列两处：
   ① `EventBus.emit` 的带标签计数 + 扇出计时约 372 ns/事件，20k 事件/s 约占单核 0.74%。
   ② WS 出网的帧/字节计数 + 投递计时约 424 ns/帧·客户端，40k 帧·客户端/s 约占单核 1.7%。
   微基准使用 macOS arm64 / CPython 3.12，预建序列，每项 40 万次 × 7 取中位数，
@@ -28,24 +28,14 @@
 - **scrape 路径三禁**：不读 SQLite（`get_database()` 会懒打开，最坏在事件循环
   线程冻 2 s+）、不扫盘（`list_summaries` / `du` 随历史线性恶化）、不 await。
   历史用量走 `GET /api/usage`（audit 账本），这里只有**进程内、自本次启动**的计数。
-- **降级可见**：setup mode 下允许本机抓取，返回 `wing_gateway_setup_mode 1`。
+- **降级可见**：setup mode 下的抓取入口和采集回调均不得访问 `server.runtime`。
   依赖 runtime 的回调先查 `in_setup_mode`，此时直接返回 `None`，对应样本缺席。
   collector 的异常由 registry 隔离并累加 `wing_metrics_collector_errors_total{collector}`，
   其余家族继续渲染。
 
 ## 2. 端点行为
 
-| 条件 | 状态码 | 说明 |
-|---|---|---|
-| 正常 | 200 | `content-type: text/plain; version=0.0.4; charset=utf-8` |
-| 正常模式，鉴权通过且 `gateway.metrics.enabled=false` | 404 | 与未知路由同形（`error="not_found"`）。开关只控制暴露，采集照常 |
-| 正常模式，auth 开启、无效或缺失 key | 401 | 接受 `Authorization: Bearer` 或 `X-API-Key`。查询参数 `api_key` 只用于白名单上的字节直出端点 |
-| 正常模式，auth 开启、`tool_runtime` key | 403 | 抓取需要 admin key |
-| setup mode，请求来源与网关绑定均为 loopback | 200 | 免 key。见 §1 降级可见 |
-| setup mode，请求来源或网关绑定为非 loopback | 403 | 由 auth 中间件拒绝 |
-
-`enabled` 默认 `true`，正常模式每请求现读 `get_config()`，`apply=hot`。setup mode 不读此配置。
-端点从 OpenAPI schema 隐藏。抓取配置见 [HTTP API](http-api.md)。
+响应格式、暴露开关、鉴权与抓取配置见 [HTTP API 的 Metrics 端点](http-api.md#metrics)。
 
 ## 3. 包结构与分层
 
@@ -69,18 +59,17 @@ wing/gateway/routes/metrics.py   GET /metrics
   `registry / exposition / process / errors` 的依赖限于标准库与包内模块。
 - `telemetry/__init__.py` 保持轻量。`WingRuntime` 显式装配事件记录器和重试观测。
 
-## 4. 三种接入方式（加指标 = 声明 + 一行，不改中心文件）
+## 4. 指标接入方式
 
 | 方式 | 形态 | 成本 | 例 |
 |---|---|---|---|
-| A · 事件订阅 | `telemetry/events.py` 的 `MetricsRecorder` 按事件白名单分派 | 白名单外早退，命中后执行对应记录逻辑 | turns / llm / tool / ask |
-| B · 状态读取 | `registry.gauge(..., read=回调)`，带标签的多行读数用 `collect=` | 每 scrape 求值，采集侧零开销 | 会话数 / WS 连接 / fd / uptime |
+| A · 事件订阅 | 在 `telemetry/events.py` 的 `MetricsRecorder` 登记事件白名单与分派 | 白名单外早退，命中后执行对应记录逻辑 | turns / llm / tool / ask |
+| B · 状态读取 | `registry.gauge(..., read=回调)` 或 `registry.counter(..., read=回调)`。带标签的多行 gauge 用 `collect=` | 每 scrape 求值，采集侧零开销 | 会话数 / WS 连接 / fd / uptime |
 | C · 低频路径埋点 | 在所属包声明指标，在实际发生处调用 `inc()` / `observe()` / `record_error()` | 只在对应路径执行 | 逐出 / 降级 / 回收 / 压缩 |
 
-声明即注册（模块级或构造期），**没有中心指标表**。`MetricsRecorder(registry=...)`
-可注入独立 registry（单测用）；进程单例 `registry` 不提供全局 reset——模块级
-instrument 持有引用，换掉单例会让旧引用写进黑洞。单测断言绝对值用注入的
-`Registry()`，断言共享单例用差量。
+指标在模块级或构造期声明即注册。绝对值断言用独立的 `Registry()`，可经
+`MetricsRecorder(registry=...)` 注入。`Registry.reset()` 原位清空已存样本，保留指标声明与回调。
+共享单例的测试用差量断言。模块级指标持有已注册的对象引用，故共享实例须保持稳定。
 
 ### 错误分类（`wing_errors_total`）
 
@@ -114,7 +103,7 @@ telemetry）报告「退避前失败」与「最终失败」，由 `telemetry/ev
 | `wing_llm_calls_total` | counter `provider,model` | ReAct 的非零 usage 帧数（prompt 或 completion 非零）。上游重复报告或传输重试重放时可多计。压缩另行统计 |
 | `wing_llm_tokens_total` | counter `provider,model,kind`(prompt/completion/cached) | prompt 是每次调用重发的整窗；cached ⊂ prompt，**跨 kind 求和无意义** |
 | `wing_llm_duration_seconds` | histogram `provider,model` | 从该次 ReAct LLM 调用开始到发出 usage 事件，包含此前的传输重试与退避，时长为正才采样 |
-| `wing_llm_first_chunk_seconds` | histogram `provider,model` | 取自 usage 事件。流式使用首个正文、思考或工具增量的时延，无增量时使用响应头时延。非流式取请求耗时 |
+| `wing_llm_first_chunk_seconds` | histogram `provider,model` | 取非零 usage 帧所带时延。流式取截至该帧识别到的首个生成内容（含 OpenAI 首个工具片段、Anthropic 工具或 redacted thinking 块起点），当时尚未识别到生成内容则取响应头时延。非流式取请求耗时 |
 | `wing_llm_stop_reasons_total` | counter `reason`(白名单+other) | 取已完成且报告非零 usage 的最终传输尝试的终止原因。`length` / `max_tokens` 的占比反映截断 |
 | `wing_cache_verdicts_total` | counter `verdict`(6+空串跳过) | 与缓存账本同源同刻（`llm_call_metrics` 直播字段），不查 SQL |
 | `wing_llm_cache_expected_tokens_total` | counter | 累加事件中的理论可命中 token 数（`cache_expected_tokens`，缺席时跳过，无 provider/model 维度）。分叉归因见 `wing_cache_verdicts_total`，命中率与分叉明细见缓存账本 |
@@ -138,8 +127,8 @@ telemetry）报告「退避前失败」与「最终失败」，由 `telemetry/ev
 | `wing_llm_errors_total` | counter `class`(12) | 重试耗尽 / 不可重试的最终失败；class ∈ http_429/http_5xx/http_4xx/header_timeout/total_timeout/stream_idle/stream_error/connect/invalid_generation/closed/timeout/other |
 | `wing_llm_retries_total` | counter `stage`(transport/generation) | 每次触发退避的失败，含后续自愈的调用 |
 
-`stream_error` 只覆盖 Anthropic（OpenAI 兼容路径的流内错误表现为空响应 →
-`invalid_generation`）。
+`stream_error` 记录 Anthropic 显式的 SSE 错误。OpenAI 兼容路径忽略流内 `error` 帧，
+继续按已累计内容做生成校验。生成校验最终失败时计 `invalid_generation`。
 
 ### 网关与网络
 
@@ -148,10 +137,10 @@ telemetry）报告「退避前失败」与「最终失败」，由 `telemetry/ev
 | `wing_http_requests_total` | counter `method,route,status` | 纯 ASGI 中间件。`method` 取标准方法或 `other`，`route` 取路由模板，未解析时为 `unmatched`（含路由前的短路响应）。未捕获异常计 500，跳过 `/metrics` 请求 |
 | `wing_http_request_duration_seconds` | histogram `route` | `/api/health` 不进直方图（CLI 轮询噪声） |
 | `wing_auth_rejections_total` | counter `reason`(5) | missing_key/invalid_key/role_forbidden/setup_non_loopback/setup_non_loopback_bind |
-| `wing_gateway_ws_clients` | gauge | 事件 WS 连接数 |
+| `wing_gateway_ws_clients` | gauge | 已登记的 `/ws` 连接数，含只执行工具的 `tool_runtime` 连接 |
 | `wing_ws_send_backlog_bytes` / `wing_ws_send_backlog_max_bytes` | gauge | 慢客户端积压总量 / 单连接最大（128 MiB 回收阈值的先行信号）。**per-client 不出 label**（client_id 客户端自选、基数红线）——sum + max 两条就是「有没有慢客户端 / 有多慢」的答案 |
 | `wing_ws_clients_recycled_total` | counter `reason`(3) | **统一归因**：backlog_exceeded（积压到顶）/ write_timeout（send 超时）/ send_failed（send 异常）；枚举在调用点钉死，异常原文不进 label |
-| `wing_ws_outbound_bytes_total` / `wing_ws_outbound_frames_total` | counter | 出网吞吐（`_send_text` 成功路径，每帧每客户端一次累加）；`rate()` = 字节/帧每秒 |
+| `wing_ws_outbound_bytes_total` / `wing_ws_outbound_frames_total` | counter | 经 `_send_text` 成功写出的事件和会话列表推送帧与 UTF-8 字节数，按客户端累加。直发握手、错误、远程工具请求和 `/ws/term` 流量均在此口径之外 |
 | `wing_ws_events_chunked_total` | counter | 超 8 MiB 软上限被 `_chunk` 切分的大事件数（`build_frames` 产出 >1 帧的两处调用点）；与 `frame_oversized`（16 MiB 硬上限丢弃，切分 bug 的安全网）是两件事 |
 | `wing_ws_delivery_seconds` | histogram | 每事件、每客户端的成功投递时延，从 `_schedule_send` 调度到 `_send_event` 写完全部帧，包含排队、sender 锁等待与写入 |
 | `wing_remote_tool_hosts` | gauge | 在线远程工具宿主数 |
@@ -165,9 +154,9 @@ telemetry）报告「退避前失败」与「最终失败」，由 `telemetry/ev
 | `wing_event_bus_events_total` | counter `type`（`EVENT_TYPES` 成员及 `other`） | `rate()` = 每秒事件数（capacity 的核心读数）；在 `EventBus.emit` 入口计，**含流式 delta**——这是 choke point 计数，不是订阅分派 |
 | `wing_event_bus_fanout_seconds` | histogram | emit 内订阅者循环的总耗时（含网关 `wire_dump` + `json.dumps` 序列化）；桶 0.1ms~1s；「扇出变慢」= 某订阅者或序列化变贵 |
 | `wing_event_bus_subscribers` | gauge | 全局 EventBus 的订阅回调数 |
-| `wing_event_bus_subscriber_errors_total` | counter | 订阅回调抛异常被吞的次数（今天只有一行 log.error）；非零 = 有投影在静默丢事实 |
+| `wing_event_bus_subscriber_errors_total` | counter | 订阅回调抛出且由 EventBus 捕获的异常次数 |
 
-指标归 `event_bus.py` 声明，读数覆盖事件率、订阅扇出耗时和回调健康。采集开销见 §1。
+指标归 `event_bus.py` 声明。采集开销见 §1。
 
 ### 会话生命周期（罕见路径埋点 + 内存读）
 
@@ -243,9 +232,10 @@ macOS 的 `sysctlbyname` 经 ctypes 调用，无子进程。内存或 swap 的�
 
 `/metrics` 是**进程账**（重启归零，配 `wing_process_start_time_seconds` 识别重置）；
 `/api/usage` 是**全库持久账**（audit 表，跨进程、按本地日历日）。两者天然不等：
-进程重启会重置计数，DB 降级会影响审计写入。`/api/usage` 的模型 token 来自
-`audit_llm_call`，压缩用量单独统计。手动压缩的完成事件也写 `audit_compaction`。
-工具短路与中断合成计入 Prometheus 的 `not_executed`，审计只记录有执行时长的工具结果。
+进程重启会重置计数，DB 降级会影响审计写入。`/api/usage` 的模型 token 排除自动和手动压缩，
+详见[用量度量](usage.md#3-10-个度量与可归因性)。`wing_compaction_tokens_total` 记录两种压缩的进程内调用成本，
+有会话归属的手动压缩完成事件另写 `audit_compaction`。工具短路与中断合成计入 Prometheus 的
+`not_executed`，审计只记录有执行时长的工具结果。
 
 ## 7. 测试面
 

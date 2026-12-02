@@ -357,9 +357,8 @@ config.yaml → hooks → prompt commands → provider → skills & rules → lo
 
 降级后网关进入 **setup mode**：
 
-- **对外只有一个面**：`SETUP_ALLOWED_PATHS` 十条 —— `/api/health` · `/metrics` · `/api/settings/schema` ·
-  `/api/settings/get` · `/api/settings/status` · `/api/settings/set` · `/api/shutdown` ·
-  `/openapi.json` · `/docs` · `/redoc`（修复期也要能查协议）。其余一切 **503**，
+- **对外端点有限**。`SETUP_ALLOWED_PATHS` 涵盖设置、探活、指标等端点，完整清单见
+  [HTTP 降级面](http-api.md#配置不可用时的降级面setup-mode)。其余端点返回 **503**，
   `error == "setup_mode"`（`detail` 是前 10 条 problem + 修复指引）。
   注意 `HTTP_ERROR_TYPES[503]` 是通用的 `service_unavailable`——setup 语义是守门**显式覆盖**的，
   Rust 侧 `is_setup_mode()` 的判据就是「503 且结构化 body 的 `error == "setup_mode"`」。

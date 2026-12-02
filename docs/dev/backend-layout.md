@@ -252,7 +252,7 @@
 4. **新包** → 在 `test_layering.py` 的 `FAMILY_RULES` 登记包族，并到本页补一行职责——
    未登记会让守门测试直接失败（这是刻意的）。
 5. **新指标** → 事件派生指标进 `telemetry` 的事件记录器，状态读数和罕见路径指标在所属包声明。
-   接入细节见 [observability.md §4](observability.md#4-三种接入方式加指标--声明--一行不改中心文件)。
+   接入细节见 [observability.md §4](observability.md#4-指标接入方式)。
 
 ## 8. 与 architecture.md 的分工
 
