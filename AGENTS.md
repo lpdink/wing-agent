@@ -62,7 +62,7 @@ libs/core/wing/
 ├── attribution.py                   发送方归属：模型请求里的归属行 + 格式闸门（事实随消息走，表征在序列化）
 ├── context/                         上下文域包：窗口投影 / 声明集 / 压缩 / 资源加载 / 缓存账本
 │   ├── manager.py                   ContextManager — 窗口投影 / 声明集 / rewind / pending compact 编排 / 缓存分段
-│   ├── compaction.py                Compactor — 压缩策略（LLM 摘要）+ 切点判据 select_cut + 节点模板（槽位渲染/解析/文件清单）+ PendingCompact / LLMMessagesResult
+│   ├── compaction.py                Compactor — 压缩策略（LLM 摘要）+ 切点判据 pick_cut（触发时刻的整窗）+ 节点模板（槽位渲染/解析/文件清单）+ PendingCompact / LLMMessagesResult
 │   ├── resources.py                 skills/rules 文件加载（glob + frontmatter，与消息链无关；加载期采 src 事实）
 │   ├── cache_ledger.py              缓存账本 — 分段指纹 / 理论命中率 / 分叉归因 / 端点投影（best-effort 记账）
 │   └── cache_store.py               账本的唯一 SQL 处：cache_call / cache_segment（进程级 wing.db）
@@ -325,7 +325,7 @@ AGENTS.md 保持高信息密度总览；机制级细节去 `docs/dev/`（中文�
 | [`docs/dev/ask.md`](docs/dev/ask.md) | Ask 的完整生命周期（事件对 pending → settled、四个结算态、重放规则、只从事件渲染的契约、Bash 重问的成对序列、崩溃残留不可见）——**前端（含 web 端）照抄这一页** |
 | [`docs/dev/backend-layout.md`](docs/dev/backend-layout.md) | 后端分层规范（`libs/core/wing/**`）：分层图与依赖方向、每包职责一句话、迁移映射（历史记录）、分层守门测试（`test_layering.py`） |
 | [`docs/dev/cache-accounting.md`](docs/dev/cache-accounting.md) | 缓存账本（KV 前缀缓存）：分段表（谁产 label）、账本位置与上界、理论命中率定义、verdict / blame / avoidable 全表（每条结论落到「我能避免 / 该报 bug / 什么都不用做」）、降级与排错手册、回滚 |
-| [`docs/dev/compaction.md`](docs/dev/compaction.md) | 上下文压缩：自动（early）压缩的双阈值与 **usage 锚定的切点**（候选位置 / `p(c)` / 兜底口径）、pending 状态机与换入语义、手动压缩（全量 + 侧重指令）的**准入矩阵**、与 turn 的互斥（inbox 取出口闸门）、可中断、TUI 交互守卫与测试面 |
+| [`docs/dev/compaction.md`](docs/dev/compaction.md) | 上下文压缩：自动（early）压缩的双阈值与 **切点 = 触发时刻的整窗**（换入只能替换被摘要过的区间）、pending 状态机与换入语义、手动压缩（全量 + 侧重指令）的**准入矩阵**、与 turn 的互斥（inbox 取出口闸门）、可中断、TUI 交互守卫与测试面 |
 | [`docs/dev/usage.md`](docs/dev/usage.md) | 用量统计：数据来源（`audit_*` + `session_catalog`）、`GET /api/usage` 契约与各维度、10 个度量的口径与可归因性、一天与时区、根/子会话软机制、`wing usage` 命令面（热力图分档 / 7 个 `--by` / 仪表盘五段）与 `wing info` 的用量块、与 `wing cache` / 会话账本的口径差异、回填与历史起点、增长与保留、已知缺口、排错 |
 | [`docs/dev/http-api.md`](docs/dev/http-api.md) | 完整 HTTP 端点表 + WebSocket 协议 + 鉴权 |
 | [`docs/dev/terminal.md`](docs/dev/terminal.md) | Web 终端的 HTTP / WS、PTY 生命周期、输入背压、回放、Origin 与部署边界 |

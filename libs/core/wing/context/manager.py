@@ -460,7 +460,7 @@ class ContextManager:
             return result(self.get_context_window())
 
         msgs = self.get_context_window()
-        trust_start, server_tokens = self._usage_window()
+        server_tokens = self._last_prompt_tokens()
 
         # ── Step 1: 有预计算结果？尝试 apply ──
         if self._pending_compact_result is not None:
@@ -479,9 +479,7 @@ class ContextManager:
 
         # ── Step 3: 该触发 early compact 了？ ──
         if self.compactor.need_early_trigger(msgs, server_tokens):
-            self._start_background_compact(
-                msgs, model, model_provider, options, trust_start, server_tokens
-            )
+            self._start_background_compact(msgs, model, model_provider, options)
 
         return result(msgs)
 
@@ -492,7 +490,7 @@ class ContextManager:
         if self._pending_compact_result is None:
             return False
         messages = self.get_context_window()
-        _, server_tokens = self._usage_window()
+        server_tokens = self._last_prompt_tokens()
         return self._try_apply_pending_compact(
             messages, server_tokens, current_tools, next_message=message
         )
@@ -533,13 +531,9 @@ class ContextManager:
         model: str,
         model_provider: ModelProvider,
         options: "RequestOptions | None",
-        trust_start: int,
-        server_tokens: int | None,
     ) -> None:
         """启动后台异步 compact task（切点判据见 `Compactor.pick_cut`）。"""
-        cut_idx = self.compactor.pick_cut(
-            msgs, trust_start=trust_start, server_tokens=server_tokens
-        )
+        cut_idx = self.compactor.pick_cut(msgs)
         if cut_idx == 0:
             return
 
@@ -824,25 +818,13 @@ class ContextManager:
         """服务端回传的真实 context 大小（信任区间里最后一条 assistant 的 usage）。
 
         事件节点不计；只采信**能证明度量在当前窗口上**的 usage（见 `_usage_trust_start`）。
-        没有可信 usage 时返回 None（调用方退回本地估算）。
-        """
-        return self._usage_window()[1]
-
-    def _usage_window(self) -> tuple[int, int | None]:
-        """信任区间在**窗口坐标**里的起点 + 该区间最后一条可信 usage。
-
-        返回 ``(window_start, total)``：``window_start`` 是 `get_context_window()`
-        的下标（窗口是活跃链的 Message 投影，事件节点不占位），``total`` 为 None
-        表示一条可信 usage 都没有。压缩切点（`select_cut`）与阈值判定共用本方法
-        ——两者必须同一个数字，否则会出现"按服务端触发、按估算切"的混口径。
+        没有可信 usage 时返回 None（调用方退回本地估算）。这是压缩两个阈值的唯一数字
+        （`need_early_trigger` / `need_apply_compact`），与 `context_stats` 同一口径。
         """
         chain = self._messages
         start = self._usage_trust_start(chain)
         if start is None:
-            return 0, None
-        window_start = sum(
-            1 for node in islice(chain, start) if isinstance(node, Message)
-        )
+            return None
         for node in islice(reversed(chain), len(chain) - start):
             if (
                 isinstance(node, Message)
@@ -850,8 +832,8 @@ class ContextManager:
                 and node.usage is not None
                 and node.usage.prompt_tokens > 0
             ):
-                return window_start, node.usage.prompt_tokens
-        return window_start, None
+                return node.usage.prompt_tokens
+        return None
 
     def _usage_trust_start(self, chain: TrackedList[ChainNode]) -> int | None:
         """活跃链上「服务端 usage 可采信」的起点下标（None = 一条都不采信）。

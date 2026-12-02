@@ -280,58 +280,6 @@ def resolve_context_tokens(
     return sum(m.estimate_tokens() for m in messages)
 
 
-def select_cut(
-    messages: list[Message],
-    *,
-    trust_start: int,
-    total_tokens: int,
-    keep_recent_tokens: int,
-) -> int:
-    """按**服务端 usage** 选压缩切点：返回保留区起点下标（0 = 无可压）。
-
-    不变量：切点只落在 ``user`` / ``assistant`` 上（上下文大小已知、工具调用对构造性
-    闭合）；候选 ``p(c)`` = c 及之后第一条有 usage 的 assistant 的 ``prompt_tokens``
-    （c 在最后一条 assistant 之后时是 ``total``）；取最左的 ``p(c) >= total -
-    keep_recent`` 者，即"保留区尽可能大、逼近 keep_recent"。判据全文与已知边界
-    （软上界 / 换模型的 tokenizer 漂移）见 ``docs/dev/compaction.md`` §2。
-
-    Args:
-        messages: 上下文窗口（``ContextManager.get_context_window()``）。
-        trust_start: 窗口里服务端 usage 可信的起点（``ContextManager`` 的信任边界；
-            压缩换入 / rewind 之前的 usage 度量的是已经不存在的窗口）。
-        total_tokens: 当前上下文大小（信任区间里最后一条 usage）。
-        keep_recent_tokens: 目标保留区大小（模型声明）。
-    """
-    if not messages or total_tokens <= 0:
-        return 0
-    target = total_tokens - keep_recent_tokens
-    # 从右向左扫（保留区起点向左 = 保留区变大），记下最左的合格候选。cursor 恒为
-    # "c 处上下文有多大"：c 及之后第一条有 usage 的 assistant 的 prompt_tokens；c 在
-    # 最后一条 assistant 之后时就是 total 本身。**不因 cursor 越过 target 而提前退出**
-    # ——那要求 usage 沿链单调，而换模型 / 上游截断都会打破它；整窗只有几十条消息，
-    # 扫完的代价可以忽略。
-    cursor = total_tokens
-    choice = 0
-    for idx in range(len(messages) - 1, -1, -1):
-        if idx < trust_start:
-            break
-        msg = messages[idx]
-        if (
-            msg.role == "assistant"
-            and msg.usage is not None
-            and msg.usage.prompt_tokens > 0
-        ):
-            cursor = msg.usage.prompt_tokens
-        # 候选只能落在 user / assistant 上：两者都是"上下文大小已知、且不破坏配对"
-        # 的位置（保留区以 assistant 开头合法、由序列化层合并相邻同角色；以 tool
-        # 开头会让 tool_result 变成孤儿）。
-        if idx == 0 or msg.role not in ("user", "assistant"):
-            continue
-        if cursor >= target:
-            choice = idx
-    return choice
-
-
 class Compactor:
     """上下文压缩引擎。
 
@@ -340,8 +288,9 @@ class Compactor:
       - Early trigger: tokens >= compact_window_tokens → 后台异步压缩
       - Apply:         tokens >= context_window_tokens → 换入预计算结果
 
-    切点见模块级 `select_cut`（服务端 usage 锚定）与 `_calc_cut_idx`（无服务端
-    数字时的估算兜底）。
+    换入只能替换**被摘要过的区间**，所以切点就是触发时刻的整个窗口（见 `pick_cut`）
+    ——两个阈值之间的那 `keep_recent_tokens` 是留给异步摘要的余量，换入时它正好成为
+    保留区。
     """
 
     # 本 PROMPT 取自 https://github.com/browser-use/agent-sdk（五段式续作摘要模板）。
@@ -444,72 +393,20 @@ class Compactor:
             return match.group(1).strip()
         raise RuntimeError("can't extract summary")
 
-    def pick_cut(
-        self,
-        messages: list[Message],
-        *,
-        trust_start: int,
-        server_tokens: int | None,
-    ) -> int:
-        """自动压缩的切点（保留区起点下标；0 = 本轮压不掉任何东西）。
+    def pick_cut(self, messages: list[Message]) -> int:
+        """自动压缩的切点：**触发时刻的整个窗口**（0 = 本轮压不掉任何东西）。
 
-        服务端 usage 可用时走 `select_cut`（与触发同源）；整条信任区间都没有可信
-        usage 时退回本地估算——"末尾那条还没被回答的 user 消息不得进摘要"只在估算
-        路径上需要显式剔除，服务端路径的候选位置本就要求"该处上下文大小已知"。
+        换入只能替换被摘要过的区间，所以摘要必须覆盖触发时刻的全量窗口：两个阈值之间
+        的那 `keep_recent_tokens` 是留给异步摘要的余量（触发在 `window - keep_recent`、
+        换入在 `window`），换入时"触发之后新增的那段"正好成为保留区 ≈ `keep_recent`。
+        压缩时按 `total - keep_recent` 留一段不摘要，那段会连同新增内容一起留到换入之后
+        ——保留区翻倍、摘要丢掉最新的一段。
+
+        唯一的例外是末尾那条**还没被回答**的 user 消息：它是本轮正在处理的输入，原话
+        留在链上（节点正文的 last-user 槽另有一份），不随摘要消失。
         """
-        if server_tokens is not None:
-            return select_cut(
-                messages,
-                trust_start=trust_start,
-                total_tokens=server_tokens,
-                keep_recent_tokens=self.keep_recent_tokens,
-            )
         head = messages[:-1] if messages and messages[-1].role == "user" else messages
-        return self._calc_cut_idx(head)
-
-    def _calc_cut_idx(self, messages: list[Message]) -> int:
-        """**兜底**切点：没有任何可信的服务端 usage 时才走这里。
-
-        从头部开始累积本地估算的 token，超过 compact_window_tokens 时停止，然后通过
-        `_find_safe_cut_idx` 补齐工具调用对。口径与 `need_early_trigger` 的估算兜底
-        一致（两边都拿不到服务端数字时才同时生效），因此不会出现"触发用服务端、
-        切点用估算"的混单位。已知偏差：message 估算不含 system + tools 声明
-        （窗口阈值含），切点会偏深——这正是主路径改用 `select_cut` 的原因。
-        """
-        if not messages:
-            return 0
-
-        cut_idx = 0
-        tokens = 0
-        for i, msg in enumerate(messages):
-            cut_idx = i + 1
-            tokens += msg.estimate_tokens()
-            if tokens >= self.compact_window_tokens:
-                break
-
-        return self._find_safe_cut_idx(messages, cut_idx)
-
-    def _find_safe_cut_idx(self, messages: list[Message], cut_idx: int) -> int:
-        """确保工具调用对完整：向后扩展直到所有 pending tool calls 闭合。"""
-        # Phase 1: 扫描窗口内，收集未闭合的 tool calls
-        pending = set()
-        for msg in messages[:cut_idx]:
-            if msg.role == "assistant" and msg.tool_calls:
-                pending.update(tc.id for tc in msg.tool_calls)
-            elif msg.role == "tool" and msg.tool_call_id in pending:
-                pending.discard(msg.tool_call_id)
-
-        if not pending:
-            return cut_idx
-
-        # Phase 2: 向后扩展，直到闭合所有 pending
-        for i, msg in enumerate(messages[cut_idx:], start=cut_idx):
-            if msg.role == "tool" and msg.tool_call_id in pending:
-                pending.discard(msg.tool_call_id)
-                if not pending:
-                    return i + 1
-
-        return len(messages)
+        return len(head)
 
     async def do_compact(
         self,

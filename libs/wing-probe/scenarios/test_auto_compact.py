@@ -9,9 +9,10 @@
 - **early compact 是后台 task**：结果先落 **aux kv 通道**
   （`<session_dir>/pending_compact.json`，key = `pending_compact`），**下一轮请求**
   才换入消息链——"已生成未生效"的状态只在盘上，不在链上；
-- **压缩区尾部保留**：后台压缩把"最后一条 user 消息之前的 head"按 token 切割成
-  压缩区，`start_uuid` / `end_uuid` 是被压缩区两端——apply 时按 uuid 在当前链上
-  自校验（找不到就丢弃）；
+- **压缩区 = 触发时刻的整个窗口**：切点不按 `keep_recent` 往回退，`start_uuid` /
+  `end_uuid` 是整窗两端（末尾那条还没被回答的 user 消息除外）；换入时保留区就是
+  "触发之后新增的那段"（≈ `keep_recent`）。apply 时按 uuid 在当前链上自校验
+  （找不到就丢弃）；
 - **跨进程重启恢复**：pending 在盘上（aux），新进程重建 CM 时读回（进程重启时
   内存里的 task / result 全没了）——下一轮请求照样 apply。
 - **relink 只换链坐标**：apply 重链接保留区（tail）时整条复制消息——上下文事实
@@ -60,16 +61,17 @@ CONTEXT_WINDOW = 1000
 KEEP_RECENT = 400
 COMPACT_WINDOW = CONTEXT_WINDOW - KEEP_RECENT
 
-#: 每一轮服务端回报的 prompt_tokens（**必须增长**）：切点锚在相邻两次 usage 之差
-#: 上（"c 之后那段上下文有多大"），恒定值会让所有候选等价、切点退化到窗口头部。
-#: 300 → 900 → 1200 → 1500：第 3 轮组装时 total=900 跨过 early（600），第 4 轮
-#: 组装时 total=1200 跨过 apply（1000）。
+#: 每一轮服务端回报的 prompt_tokens（**必须增长**）：压缩的两个阈值与 apply 都锚在
+#: 它上面（本地估算只在没有任何可信 usage 时兜底）。300 → 900 → 1200 → 1500：
+#: 第 3 轮组装时 total=900 跨过 early（600），第 4 轮组装时 total=1200 跨过
+#: apply（1000）。
 SERVER_TOKENS = (300, 900, 1200, 1500)
 
 #: 压缩产物（假 Provider 的压缩调用返回带 ``<summary>`` 的文本）。
 SUMMARY_TEXT = "Task: answer the user. State: two turns done. Next: continue."
-COMPACT_CONTENT = compact_node_text(SUMMARY_TEXT, last_user="alpha")
-"""换入后的节点正文（区间 = 首轮问答 → last-user 槽是那条用户原话）。"""
+COMPACT_CONTENT = compact_node_text(SUMMARY_TEXT, last_user="beta")
+"""换入后的节点正文：区间 = 触发时刻的整窗（"alpha" 到 "reply two"），last-user 槽
+取区间里最后一条用户原话（"beta"）——"gamma" 是本轮输入，留在链上不随摘要走。"""
 
 #: 主调用与后台压缩**共用**的回复文本：压缩请求与主调用是并发发出的两条
 #: 请求（谁先到假 Provider 由事件循环调度决定），两轮的剧本因此写成同文本，
@@ -144,7 +146,7 @@ def _assert_applied(
     compact_node = after.by_uuid[material["compact_uuid"]]
     assert compact_node["content"] == COMPACT_CONTENT, compact_node
     assert compact_node["unzip_last_uuid"] == material["unzip_last_uuid"]
-    assert material["compressed_messages"] == 2, material
+    assert material["compressed_messages"] == 4, material
 
     # 下一轮请求：前缀 = system + 压缩节点，被压缩区间逐字消失。
     context = _streamed(probe, model)[-1].context()
@@ -154,9 +156,13 @@ def _assert_applied(
     assert context.messages[0].role == "user", context.describe()
     body = json.dumps(context.body, ensure_ascii=False)
     assert "reply one" not in body, context.describe()
-    # 首轮那条用户原话以 last-user 槽留在节点正文里（模板要保住的事实），但它作为
-    # **独立消息**已经不在了：请求的第一条对话消息就是压缩节点。
-    assert "alpha" in context.messages[0].content, context.describe()
+    # 区间里最后一条用户原话以 last-user 槽留在节点正文里（模板要保住的事实），但它
+    # 作为**独立消息**已经不在了：请求的第一条对话消息就是压缩节点。触发之后的消息
+    # （"gamma" / "delta"）是保留区，一个字都不进摘要节点。
+    assert (
+        "<last-user-message>\nbeta\n</last-user-message>" in context.messages[0].content
+    ), context.describe()
+    assert "gamma" not in context.messages[0].content, context.describe()
     assert [message.role for message in context.messages[:2]] == ["user", "user"]
 
     # 待生效状态已消费：aux 清空（下一轮不会再 apply 一次）。
@@ -202,12 +208,13 @@ async def test_early_compact_persists_then_applies(probe: Probe) -> None:
     # 第三轮：口径 900 跨过 early 阈值 → 后台压缩（主调用照常跑完）。
     await session.chat("gamma")
     pending = await wait_pending(probe, session)
+    reply_two_uuid = probe.history(session).messages()[3]["uuid"]
     _assert_early_compact_shape(probe, EARLY_MODEL, pending)
 
-    # pending 的内容 = 被压缩区间两端（切点落在第一轮的问答上：p("beta") 与
-    # p("reply two") 之间的差 300 ≤ keep_recent，再往左就装不下保留区了）——尚未生效。
+    # pending 的区间 = 触发时刻的整窗：从链首到 "reply two"（"gamma" 是本轮输入，
+    # 不进摘要）——尚未生效。
     assert pending["start_uuid"] == alpha_uuid, pending
-    assert pending["end_uuid"] == reply_one_uuid, pending
+    assert pending["end_uuid"] == reply_two_uuid, pending
     unapplied = probe.history(session)
     assert [message["content"] for message in unapplied.messages()] == [
         "alpha",
@@ -229,10 +236,9 @@ async def test_early_compact_persists_then_applies(probe: Probe) -> None:
     # 压缩区末端（被压缩区）仍在记录里（compact 是 append-only），只是不在链上。
     final = probe.history(session)
     assert final.by_uuid[reply_one_uuid]["content"] == "reply one", final.describe()
+    assert final.by_uuid[reply_two_uuid]["content"] == "reply two", final.describe()
     assert [message["content"] for message in final.messages()] == [
         COMPACT_CONTENT,
-        "beta",
-        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -470,8 +476,6 @@ async def test_pending_compact_survives_process_restart(probe: Probe) -> None:
     final = probe.history(resumed)
     assert [message["content"] for message in final.messages()] == [
         COMPACT_CONTENT,
-        "beta",
-        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -649,8 +653,6 @@ async def test_applied_compact_does_not_trust_pre_compact_tokens(probe: Probe) -
     settled = probe.history(session)
     assert [message["content"] for message in settled.messages()] == [
         COMPACT_CONTENT,
-        "beta",
-        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -716,8 +718,6 @@ async def test_compact_token_baseline_survives_restart(probe: Probe) -> None:
     request = probe.last_request(BASELINE_RESTART_MODEL).context()
     assert [message.content for message in request.messages] == [
         COMPACT_CONTENT,
-        "beta",
-        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -731,8 +731,6 @@ async def test_compact_token_baseline_survives_restart(probe: Probe) -> None:
     assert settled.aux(PENDING_KEY) is None
     assert [message["content"] for message in settled.messages()] == [
         COMPACT_CONTENT,
-        "beta",
-        "reply two",
         "gamma",
         SUMMARY_LOOKING_TEXT,
         "delta",
@@ -741,3 +739,124 @@ async def test_compact_token_baseline_survives_restart(probe: Probe) -> None:
         "delta reply",
     ], settled.describe()
     assert (await resumed.info())["context_stats"]["total_tokens"] == (RECOVERED_TOKENS)
+
+
+# ══════════════════════════════════════════════════════════════
+# 切点 = 触发时刻的整窗（600k / 100k 的设计本体）
+# ══════════════════════════════════════════════════════════════
+
+#: 切点场景的私有 model 名。
+CUT_WINDOW_MODEL = "probe/auto-compact-cut-window"
+
+#: 每轮（真实）请求的服务端口径增量：微缩版 600k / 100k 的一个刻度。
+CUT_TURN_TOKENS = 100
+
+#: 触发轮 / 换入轮：第 7 轮组装时口径 600 跨过 early，第 11 轮组装时口径 1000
+#: 跨过 apply（两个阈值见 `CONTEXT_WINDOW` / `KEEP_RECENT`）。
+CUT_TRIGGER_TURN = 7
+CUT_LAST_TURN = 11
+
+
+def _cut_window_script() -> tuple[Turn, ...]:
+    """11 轮真实对话（usage 每轮 +100），第 7 轮带一份并发的压缩 Turn。
+
+    第 7 轮组装时后台压缩启动，压缩请求与这一轮的主调用并发：谁先到假 Provider 由
+    事件循环调度决定。两份 Turn 因此同文本同 usage（压缩要 ``<summary>``，主调用也
+    就回这段文本）——这不是"断言宽松"，是消除一个与红线无关的竞态。
+    """
+    turns: list[Turn] = []
+    for index in range(1, CUT_LAST_TURN + 1):
+        usage = Usage(prompt_tokens=index * CUT_TURN_TOKENS)
+        text = SUMMARY_LOOKING_TEXT if index == CUT_TRIGGER_TURN else f"reply {index}"
+        turns.append(Turn.of(text=text, usage=usage))
+        if index == CUT_TRIGGER_TURN:
+            turns.append(Turn.of(text=text, usage=usage))
+    return tuple(turns)
+
+
+def _trigger_window_contents() -> list[str]:
+    """触发时刻的窗口（第 7 轮组装时）：turn 1 → reply 6 + 本轮输入 turn 7。"""
+    window: list[str] = []
+    for index in range(1, CUT_TRIGGER_TURN):
+        window.extend([f"turn {index}", f"reply {index}"])
+    window.append(f"turn {CUT_TRIGGER_TURN}")
+    return window
+
+
+@pytest.mark.probe_env(
+    models=[CUT_WINDOW_MODEL],
+    context_window_tokens=CONTEXT_WINDOW,
+    keep_recent_tokens=KEEP_RECENT,
+)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_cut_is_the_whole_trigger_window(probe: Probe) -> None:
+    """切点 = 触发时刻的**整窗**，换入后只留下"触发之后新增的那段"（红线）。
+
+    这是双阈值设计的本体（600k / 100k 缩小到千级）：
+
+    WHEN 上下文在 600 触发异步压缩、在 1000 换入
+    THEN 压缩请求覆盖触发时刻的全窗（turn 1 → reply 6，一条不少）；换入后链上只剩
+         「摘要节点 + 触发之后新增的那段」——触发时窗口里被摘要的 12 条一条都不在。
+         保留区按服务端口径 = 1000 − 600 = 400 = `keep_recent`，不是它的两倍。
+
+    反向的实现（切点按 `total - keep_recent` 往回退，即"压缩时保留一段不摘要"）会在
+    这里失败：压缩请求只剩前 2 条，保留区多出 10 条、翻倍到 800。
+    """
+    probe.register(CUT_WINDOW_MODEL, *_cut_window_script())
+    session = await probe.session(model=CUT_WINDOW_MODEL)
+
+    # 设计算术（场景自己的前提）：触发 = early 阈值，换入 = apply 阈值，两者之差
+    # 就是换入后保留区的大小。
+    trigger_total = (CUT_TRIGGER_TURN - 1) * CUT_TURN_TOKENS
+    apply_total = (CUT_LAST_TURN - 1) * CUT_TURN_TOKENS
+    assert trigger_total == COMPACT_WINDOW, trigger_total
+    assert apply_total == CONTEXT_WINDOW, apply_total
+    assert apply_total - trigger_total == KEEP_RECENT
+
+    for index in range(1, CUT_TRIGGER_TURN):
+        await session.chat(f"turn {index}")
+    # 六轮之后口径 600 = early 阈值：触发发生在**下一轮**的请求组装里。
+    assert probe.history(session).aux(PENDING_KEY) is None
+
+    await session.chat(f"turn {CUT_TRIGGER_TURN}")
+    pending = await wait_pending(probe, session)
+
+    # 触发时刻的窗口：turn 1 → reply 6 + 本轮输入（本轮回复在此之后才落链，
+    # 末条因此是它）。
+    landed = probe.history(session).messages()
+    assert [message["content"] for message in landed] == [
+        *_trigger_window_contents(),
+        SUMMARY_LOOKING_TEXT,
+    ], probe.history(session).describe()
+    trigger_window = landed[:-1]
+    # 区间 = 整窗，末端是本轮输入之前那条（本轮输入留在链上，不进摘要）。
+    assert pending["start_uuid"] == trigger_window[0]["uuid"], pending
+    assert pending["end_uuid"] == trigger_window[-2]["uuid"], pending
+
+    # 压缩请求 = 触发时刻的整窗：turn 1 → reply 6（[:-1] 去掉本轮输入），末尾一条是
+    # 压缩 prompt。
+    compact = _compact_calls(probe, CUT_WINDOW_MODEL)[0].context()
+    assert [message.content for message in compact.messages[:-1]] == (
+        _trigger_window_contents()[:-1]
+    ), compact.describe()
+
+    # 走到第 11 轮：组装时口径 1000 跨过 apply → 换入。
+    for index in range(CUT_TRIGGER_TURN + 1, CUT_LAST_TURN):
+        await session.chat(f"turn {index}")
+    result = await session.chat(f"turn {CUT_LAST_TURN}")
+    assert result.data["result"] == f"reply {CUT_LAST_TURN}", result.data
+
+    # 换入后的链 = 摘要节点 + 触发之后新增的那段：换入发生在第 11 轮的组装里，
+    # 那一刻的保留区是 turn 7 起的 9 条（本轮输入 + 第 7–10 轮的问答），最后一轮的
+    # 回复在此之后落链。
+    retained = [f"turn {CUT_TRIGGER_TURN}", SUMMARY_LOOKING_TEXT]
+    for index in range(CUT_TRIGGER_TURN + 1, CUT_LAST_TURN + 1):
+        retained.extend([f"turn {index}", f"reply {index}"])
+    final = probe.history(session)
+    assert [message["content"] for message in final.messages()] == [
+        compact_node_text(SUMMARY_TEXT, last_user=f"turn {CUT_TRIGGER_TURN - 1}"),
+        *retained,
+    ], final.describe()
+    final.assert_chain_invariants()
+    final.assert_tool_pairing()
