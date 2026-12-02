@@ -9,14 +9,12 @@ from __future__ import annotations
 
 import copy
 
-import asyncio
 import time
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import httpx
 
 from wing.common.logger import log
-from wing.common.with_retry import with_retry
 from wing.config import get_headers
 from wing.provider.base import (
     ModelProvider,
@@ -34,9 +32,9 @@ from wing.provider.transport import (
     lines_with_idle_timeout,
     make_http_limits,
     make_http_timeout,
+    open_stream,
     parse_json_event,
     parse_sse_stream,
-    raise_with_body,
 )
 from wing.schema import (
     CachePart,
@@ -106,7 +104,6 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
 
     # ─── Public API ───────────────────────────────────────────────
 
-    @with_retry()
     async def _generate(
         self,
         messages: list[Message],
@@ -337,24 +334,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         self, body: dict, model: str, accumulator: StreamAccumulator | None = None
     ) -> AsyncIterator[LLMResponse]:
         t0 = time.monotonic()
-        try:
-            req = self._client.build_request("POST", "/chat/completions", json=body)
-            resp = await asyncio.wait_for(
-                self._client.send(req, stream=True),
-                timeout=self.timeout_first_chunk,
-            )
-            await raise_with_body(resp)
-        except asyncio.TimeoutError:
-            # 只包住 send(stream=True)：等价于"响应头超时"，不是首 token 超时
-            # ——响应体自身的停滞由 lines_with_idle_timeout 判定。
-            log.error(
-                f"LLM response header timeout after {self.timeout_first_chunk}s "
-                f"(no response to the streaming request)"
-            )
-            raise TimeoutError(
-                f"LLM response header timeout after {self.timeout_first_chunk}s "
-                f"(no response to the streaming request)"
-            )
+        req = self._client.build_request("POST", "/chat/completions", json=body)
+        resp = await open_stream(self._client, req, self.timeout_first_chunk)
 
         request_id = resp.headers.get("x-request-id", "")
         # 响应头到达时刻（首包 RT）——只是首 token RT 的兜底：本地/自建服务端

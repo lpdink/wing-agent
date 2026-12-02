@@ -25,7 +25,7 @@ from wing.common.with_retry import with_retry
 from wing.config import get_config
 from wing.hooks import hooks
 from wing.request_context import reset_request_context, set_request_context
-from wing.schema import ContentBlock, LLMUsage, Message, usage_wire
+from wing.schema import ContentBlock, LLMRetryStage, LLMUsage, Message, usage_wire
 from wing.schema.cache import PURPOSE_MAIN
 from wing.store import HistoryWriteUncertain
 
@@ -55,6 +55,8 @@ class InvalidGenerationError(RuntimeError):
     重试耗尽沿 run_turn 错误路径上报——无效轮次绝不作为成功 turn 提交。
     """
 
+    error_class = "invalid_generation"
+
 
 @dataclass
 class _TurnAccumulator:
@@ -65,6 +67,7 @@ class _TurnAccumulator:
     last_text: str = ""
     usage: LLMUsage = field(default_factory=LLMUsage)
     start_time: float = field(default_factory=time.time)
+    input_committed_at: float | None = None
 
     def record_usage(self, usage: LLMUsage | None) -> None:
         if usage:
@@ -245,6 +248,8 @@ class ReActLoop:
             suppress_drop = True
             raise
         else:
+            if not steer:
+                ctx.input_committed_at = time.monotonic()
             self._inbox.input_request_ids.remember_committed(origin_ids)
             suppress_drop = True
         finally:
@@ -288,15 +293,16 @@ class ReActLoop:
 
             while True:
                 if not self._can_call_llm(ctx.num_turns):
-                    self._sink.turn_result(
+                    turn = self._sink.turn_result(
                         subtype="error_max_turns",
                         is_error=True,
                         num_turns=ctx.num_turns,
                         duration_ms=ctx.elapsed_ms(),
+                        input_committed_at=ctx.input_committed_at,
                         usage=ctx.usage_dict(),
                         errors=[f"Reached max turns limit: {self.max_turns}"],
                     )
-                    self._sink.done()
+                    self._sink.done(turn)
                     return
 
                 log.info("run with %s, turn %s", utf8_safe(str(message)), ctx.num_turns)
@@ -305,14 +311,15 @@ class ReActLoop:
                     break
                 ctx.num_turns += 1
 
-            self._sink.turn_result(
+            turn = self._sink.turn_result(
                 subtype="success",
                 result=ctx.last_text,
                 num_turns=ctx.num_turns,
                 duration_ms=ctx.elapsed_ms(),
+                input_committed_at=ctx.input_committed_at,
                 usage=ctx.usage_dict(),
             )
-            self._sink.done()
+            self._sink.done(turn)
         except Exception as e:
             from wing.common.utils import format_exception_chain
 
@@ -323,16 +330,17 @@ class ReActLoop:
             # 严格发射会在本 except 块里再抛一次，同层接不住，异常逃出
             # run_turn（worker 随之死亡）。窗口内降级为日志，绝不抛出。
             with self._sink.best_effort():
-                self._sink.turn_result(
+                turn = self._sink.turn_result(
                     subtype="error_during_execution",
                     is_error=True,
                     num_turns=ctx.num_turns,
                     duration_ms=ctx.elapsed_ms(),
+                    input_committed_at=ctx.input_committed_at,
                     usage=ctx.usage_dict(),
                     errors=[error_detail],
                 )
                 self._sink.error(f"处理消息失败：异常：{error_detail}")
-                self._sink.done()
+                self._sink.done(turn)
         finally:
             # 兜底置空当前 accumulator（错误/取消路径轮边界未触达时；
             # 正常路径轮边界已置空，此处幂等）。未提交投影随之失效——
@@ -396,7 +404,11 @@ class ReActLoop:
 
     # ── 生成有效性（无效轮次重试）─────────────────
 
-    @with_retry(label="模型生成", retry_on=(InvalidGenerationError,))
+    @with_retry(
+        label="模型生成",
+        retry_on=(InvalidGenerationError,),
+        observer_subject=LLMRetryStage.GENERATION,
+    )
     async def _call_llm_validated(self, ctx: "_TurnAccumulator", model: str) -> Message:
         """一次 LLM 生成 + 轮有效性校验；无效则抛错交给装饰器有界重试。
 
@@ -522,6 +534,9 @@ class ReActLoop:
         content_blocks: list[ContentBlock] | None = None
         last_usage: LLMUsage | None = None
         stop_reason: str | None = None
+        final_stop_reason: str | None = None
+        final_attempt: int | None = None
+        usage_attempt: int | None = None
         # 缓存账本本次调用只记一次账（上游多帧报 usage 时按第一帧）。
         observed = False
         # 本次调用从发起到 usage 帧的时长（会话用量账本的 llm_time_ms 来源）。
@@ -549,6 +564,10 @@ class ReActLoop:
                 if chunk.content_blocks is not None:
                     # provider 产出的权威块数组（最终 chunk 携带）
                     content_blocks = chunk.content_blocks
+                    final_stop_reason = chunk.usage.stop_reason
+                    final_attempt = (
+                        accumulator.attempt if accumulator is not None else None
+                    )
 
                 if chunk.tool_call_deltas:
                     for delta in chunk.tool_call_deltas:
@@ -570,6 +589,9 @@ class ReActLoop:
 
                 if chunk.usage.completion_tokens or chunk.usage.prompt_tokens:
                     last_usage = chunk.usage
+                    usage_attempt = (
+                        accumulator.attempt if accumulator is not None else None
+                    )
                     # 缓存账本：第一个非零 usage 帧记账一次（标准协议一次调用只
                     # 有一条），归因直接进本次 metrics 的三个直播字段——账本与
                     # 直播因此同源同刻。
@@ -643,6 +665,12 @@ class ReActLoop:
                 "provider did not emit authoritative content_blocks "
                 "(stream ended without a complete block array)"
             )
+        current_attempt = accumulator.attempt if accumulator is not None else None
+        if (
+            current_attempt is not None
+            and final_attempt == usage_attempt == current_attempt
+        ):
+            self._sink.llm_call_finished(final_stop_reason)
         return Message(
             role="assistant",
             content_blocks=content_blocks,

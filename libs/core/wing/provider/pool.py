@@ -28,6 +28,8 @@
 
 from __future__ import annotations
 
+from weakref import WeakSet
+
 from wing.common.logger import log
 from wing.provider.base import ModelProvider
 from wing.provider.factory import create_provider
@@ -36,6 +38,7 @@ __all__ = [
     "ProviderPool",
     "close_providers",
     "get_provider",
+    "inflight",
     "reset_providers",
 ]
 
@@ -45,6 +48,16 @@ class ProviderPool:
 
     def __init__(self) -> None:
         self._providers: dict[str, ModelProvider] = {}
+        self._draining: WeakSet[ModelProvider] = WeakSet()
+
+    def inflight(self) -> dict[str, int]:
+        """Snapshot calls on current instances and instances draining after reload."""
+        counts = {name: provider.inflight for name, provider in self._providers.items()}
+        for provider in self._draining:
+            active = provider.inflight
+            if active:
+                counts[provider.name] += active
+        return counts
 
     # ── 解析 ──────────────────────────────────────
 
@@ -85,8 +98,11 @@ class ProviderPool:
             provider for name, provider in self._providers.items() if name in fresh
         ]
         self._providers.update(fresh)
+        self._draining.update(displaced)
         for provider in displaced:
             await provider.retire()
+            if not provider.inflight:
+                self._draining.discard(provider)
         log.info(
             f"provider pool reset: rebuilt {len(fresh)} provider(s), "
             f"retired {len(displaced)} old instance(s)"
@@ -97,6 +113,7 @@ class ProviderPool:
         """关闭并清空池（进程终结 / 测试；在途请求随之终止）。"""
         providers = list(self._providers.values())
         self._providers.clear()
+        self._draining.clear()
         for provider in providers:
             await provider.aclose()
 
@@ -107,6 +124,11 @@ _pool = ProviderPool()
 def get_provider(name: str) -> ModelProvider:
     """按 name 取共享 provider 实例（懒创建；见 `ProviderPool.get`）。"""
     return _pool.get(name)
+
+
+def inflight() -> dict[str, int]:
+    """Snapshot in-flight calls by name without creating providers."""
+    return _pool.inflight()
 
 
 async def reset_providers() -> int:

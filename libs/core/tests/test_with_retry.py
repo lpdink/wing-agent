@@ -11,6 +11,7 @@ except Exception 天然不捕获——本文件钉死该契约，防止未来重
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from unittest import mock
 
 import pytest
@@ -18,6 +19,7 @@ import pytest
 from wing.common.with_retry import (
     DEFAULT_MAX_DELAY,
     DEFAULT_MAX_RETRIES,
+    set_retry_observer,
     with_retry,
 )
 
@@ -386,3 +388,80 @@ class TestConfigFields:
         )
         assert cfg.max_retries == 5
         assert cfg.max_retry_delay == 60.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child_task", [False, True])
+async def test_observer_reports_each_retry_boundary(child_task, monkeypatch):
+    shared = RuntimeError("shared failure")
+    observed = []
+    monkeypatch.setattr("wing.common.with_retry._retry_observer", None)
+    set_retry_observer(
+        lambda subject, exc, exhausted: observed.append((subject, exc, exhausted))
+    )
+
+    @with_retry(max_retries=0)
+    async def inner():
+        raise shared
+
+    @with_retry(max_retries=0)
+    async def middle():
+        if child_task:
+            with pytest.raises(RuntimeError):
+                await asyncio.create_task(inner())
+            raise shared
+        await inner()
+
+    @with_retry(max_retries=0)
+    async def outer():
+        await middle()
+
+    with pytest.raises(RuntimeError) as caught:
+        await outer()
+    assert caught.value is shared
+    subjects = ["inner", "middle", "outer"]
+    assert observed == [(subject, shared, True) for subject in subjects]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generator", [False, True])
+@pytest.mark.parametrize("retryable", [False, True])
+async def test_observer_receives_failures_and_cannot_replace_exception(
+    generator, retryable
+):
+    error = ValueError("original failure")
+    received = []
+
+    def observer(subject: str, exc: Exception, exhausted: bool) -> None:
+        received.append((subject, exc, exhausted))
+        raise RuntimeError("observer failure")
+
+    retry = with_retry(
+        max_retries=1,
+        base_delay=0,
+        retry_on=(ValueError if retryable else TypeError,),
+        label="test",
+    )
+
+    @retry
+    async def coroutine():
+        raise error
+
+    @retry
+    async def stream() -> AsyncIterator[str]:
+        yield "first chunk"
+        raise error
+
+    try:
+        set_retry_observer(observer)
+        with pytest.raises(ValueError) as caught:
+            if generator:
+                async for _ in stream():
+                    pass
+            else:
+                await coroutine()
+        assert caught.value is error
+        states = [False, True] if retryable else [True]
+        assert received == [("test", error, state) for state in states]
+    finally:
+        set_retry_observer(None)

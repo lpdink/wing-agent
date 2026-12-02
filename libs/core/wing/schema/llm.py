@@ -2,9 +2,17 @@
 from __future__ import annotations
 
 import json
+from enum import StrEnum
 from typing import overload
 
 from pydantic import BaseModel
+
+
+class LLMRetryStage(StrEnum):
+    """Model call boundaries that own retry observations."""
+
+    TRANSPORT = "transport"
+    GENERATION = "generation"
 
 
 class ToolCall(BaseModel):

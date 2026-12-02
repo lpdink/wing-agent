@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -19,7 +20,7 @@ from wing.agent.tool_executor import (
     InterruptedToolResults,
     ToolExecutor,
 )
-from wing.schema import Tool, ToolCall
+from wing.schema import Tool, ToolCall, ToolError
 
 pytestmark = pytest.mark.asyncio
 
@@ -55,6 +56,30 @@ async def test_unexpected_error_becomes_result_not_exception(monkeypatch):
     assert results[0].content == "Error executing tool 'T': truncation exploded"
     # 外壳兜底的成功位：失败（截断炸在工具成功之后，落盘只能记失败）
     assert results[0].tool_success is False
+
+
+@pytest.mark.parametrize("kind", ["invalid_args", "unknown_tool", "error", "exception"])
+async def test_failed_execution_reports_error_kind(kind):
+    executor = ToolExecutor(RecordingSink())  # ty: ignore[invalid-argument-type]
+
+    async def run():
+        if kind == "error":
+            raise ToolError("tool failed")
+        if kind == "exception":
+            raise RuntimeError("execution failed")
+        raise AssertionError("short-circuited tools must not run")
+
+    executor.set_tools({"T": _tool(run)})
+    call = ToolCall(
+        id="c",
+        name="missing" if kind == "unknown_tool" else "T",
+        arguments={},
+        arguments_error="invalid JSON" if kind == "invalid_args" else None,
+    )
+    with patch("wing.agent.tool_executor.record_error") as record:
+        (result,) = await executor.execute([call], "m")
+    assert result.tool_success is False
+    record.assert_called_once_with("tool", kind)
 
 
 async def test_var_keyword_tool_receives_arguments_verbatim():

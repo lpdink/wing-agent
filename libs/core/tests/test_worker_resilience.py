@@ -390,7 +390,9 @@ class TestReportPathIsUnfailable:
         events: list[Any] = []
         event_bus.subscribe(events.append)
 
-        await asyncio.wait_for(agent.interrupt(), timeout=5.0)
+        with patch("wing.agent.core.record_error") as record:
+            await asyncio.wait_for(agent.interrupt(), timeout=5.0)
+        record.assert_called_once_with("worker", "undead")
 
         notices = [e for e in events if e.type == "notice"]
         assert notices and notices[-1].level == "error", _types(events)
@@ -416,10 +418,14 @@ class TestWorkerRenewal:
         agent = session.agent
         dead = agent._worker
 
-        with patch.object(agent.model_provider, "generate", _boom_generate):
+        with (
+            patch.object(agent.model_provider, "generate", _boom_generate),
+            patch("wing.agent.core.record_error") as record,
+        ):
             await agent.post("trigger", request_id="req-renew-1")
             await wait_until_async(dead.done)
             await wait_until_async(lambda: agent._worker is not dead)
+        record.assert_called_once_with("worker", "died")
 
         assert not agent._worker.done()
         assert any("重建消费者" in m for m in wing_warnings), wing_warnings
@@ -433,6 +439,26 @@ class TestWorkerRenewal:
         results = _turn_results(events)
         assert results and results[-1].subtype == "success", _types(events)
         await agent.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_worker_reports_single_turn_crash(self, runtime, monkeypatch):
+        resumed = asyncio.Event()
+
+        async def run_turn(_loop):
+            if not resumed.is_set():
+                resumed.set()
+                raise RuntimeError("uncaught turn failure")
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(ReActLoop, "run_turn", run_turn)
+        with patch("wing.agent.core.record_error") as record:
+            agent = runtime.create_session().agent
+            try:
+                await asyncio.wait_for(resumed.wait(), timeout=2)
+                record.assert_called_once_with("worker", "turn_crash")
+                assert not agent._worker.done()
+            finally:
+                await agent.shutdown()
 
     @pytest.mark.asyncio
     async def test_cancelled_worker_is_not_renewed(self, runtime: Any) -> None:
