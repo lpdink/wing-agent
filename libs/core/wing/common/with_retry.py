@@ -1,8 +1,6 @@
 import asyncio
 import inspect
 from collections.abc import AsyncIterator, Callable
-from contextvars import ContextVar
-from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any
 
@@ -24,38 +22,13 @@ def set_retry_observer(observer: Callable[[str, Exception, bool], None] | None) 
     _retry_observer = observer
 
 
-@dataclass
-class _RetryObservation:
-    # Tasks spawned from a retry attempt inherit its context but own their failures.
-    task_id: int
-    parent: "_RetryObservation | None"
-    nested_failures: list[Exception] = field(default_factory=list)
-
-
-_retry_observation: ContextVar[_RetryObservation | None] = ContextVar(
-    "retry_observation", default=None
-)
-
-
-def _notify_retry_observer(
-    subject: str, exc: Exception, *, exhausted: bool, outer: bool = False
-) -> None:
+def _notify_retry_observer(subject: str, exc: Exception, *, exhausted: bool) -> None:
     observer = _retry_observer
-    if observer is None:
-        return
-    try:
-        observation = _retry_observation.get() if exhausted else None
-        if observation is not None and observation.task_id == id(
-            asyncio.current_task()
-        ):
-            parent = observation.parent if outer else observation
-            if parent is not None and parent.task_id == observation.task_id:
-                parent.nested_failures.append(exc)
-            if outer and any(exc is nested for nested in observation.nested_failures):
-                return
-        observer(subject, exc, exhausted)
-    except Exception:
-        pass
+    if observer is not None:
+        try:
+            observer(subject, exc, exhausted)
+        except Exception:
+            pass
 
 
 def notify_retry_failure(subject: str, exc: Exception) -> None:
@@ -149,8 +122,6 @@ def with_retry(
     max_delay: float | None = None,
     retry_on: tuple[type[Exception], ...] | None = None,
     label: str | None = None,
-    *,
-    coalesce_nested_failures: bool = False,
 ) -> Callable:
     """指数退避重试装饰器 - 支持普通 async 函数和 async generators。
 
@@ -165,8 +136,6 @@ def with_retry(
         ``Exception``。用于只应重试特定语义错误的调用方——避免与外层
         （如 provider 的传输重试）叠加放大重试次数。
     label: 通知 / 日志里的可读主体名（如「模型生成」）；None 时用函数名。
-    coalesce_nested_failures: 协程的单次尝试中，内层已报告的同一终态异常不重复
-        通知；独立任务和后续尝试各自报告。
     """
 
     def decorator(func: Callable) -> Callable:
@@ -183,41 +152,24 @@ def with_retry(
                 )
                 last_exc: Exception | None = None
                 for attempt in range(resolved_retries + 1):
-                    observation = (
-                        _RetryObservation(
-                            id(asyncio.current_task()), _retry_observation.get()
-                        )
-                        if coalesce_nested_failures and _retry_observer is not None
-                        else None
-                    )
-                    token = _retry_observation.set(observation) if observation else None
                     try:
                         return await func(*args, **kwargs)
                     except Exception as e:
-                        if (
-                            not _should_retry(e, retry_on)
-                            or attempt == resolved_retries
-                        ):
-                            _notify_retry_observer(
-                                subject,
-                                e,
-                                exhausted=True,
-                                outer=observation is not None,
-                            )
+                        if not _should_retry(e, retry_on):
+                            _notify_retry_observer(subject, e, exhausted=True)
                             raise
                         last_exc = e
-                    finally:
-                        if observation is not None and token is not None:
-                            observation.nested_failures.clear()
-                            _retry_observation.reset(token)
-                    await _await_backoff(
-                        attempt,
-                        max_retries=resolved_retries,
-                        subject=subject,
-                        exc=last_exc,
-                        base_delay=base_delay,
-                        max_delay=resolved_max_delay,
-                    )
+                        if attempt == resolved_retries:
+                            _notify_retry_observer(subject, e, exhausted=True)
+                            raise last_exc
+                        await _await_backoff(
+                            attempt,
+                            max_retries=resolved_retries,
+                            subject=subject,
+                            exc=e,
+                            base_delay=base_delay,
+                            max_delay=resolved_max_delay,
+                        )
                 raise last_exc  # ty: ignore # unreachable
 
             return wrapper

@@ -7,6 +7,7 @@ Agent react loop 期间产生的事件：文本、推理、工具调用、指标
 from __future__ import annotations
 
 import uuid as _uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -258,11 +259,20 @@ class AskSettledEvent(WingEvent):
     answer: str | None = None
 
 
+@dataclass
+class TurnCompletion:
+    subtype: str
+    rounds: int
+    input_committed_at: float | None = (
+        None  # Monotonic clock after the first input commits.
+    )
+    duration_seconds: float | None = None
+
+
 class DoneEvent(WingEvent):
     type: Literal["done"] = "done"
-    turn_subtype: str | None = Field(default=None, exclude=True)
-    turn_rounds: int = Field(default=0, exclude=True)
-    turn_input_committed_at: float | None = Field(default=None, exclude=True)
+    turn: TurnCompletion | None = Field(default=None, exclude=True)
+    """In-process outcome. Worker recovery can emit done without a completed turn."""
 
 
 class TurnStartedEvent(WingEvent):

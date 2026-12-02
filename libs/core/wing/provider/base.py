@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncIterator, Sequence, cast
 
 from wing.common.logger import log
-from wing.common.with_retry import notify_retry_failure
+from wing.common.with_retry import notify_retry_failure, with_retry
 from wing.schema import (
     CachePart,
     CacheProbe,
@@ -177,11 +177,15 @@ class StreamAccumulator:
     能关联 usage 帧和该次传输终帧。
     """
 
-    __slots__ = ("attempt", "state")
+    __slots__ = ("_attempt", "state")
 
     def __init__(self) -> None:
         self.state: object | None = None
-        self.attempt = 0
+        self._attempt = 0
+
+    @property
+    def attempt(self) -> int | None:
+        return self._attempt or None
 
 
 class ModelProvider(ABC):
@@ -252,7 +256,7 @@ class ModelProvider(ABC):
                 )
                 notify_retry_failure("generate", error)
                 raise error
-            async for item in self._generate(
+            async for item in self._generate_with_retry(
                 messages, model, tools, stream, accumulator, call
             ):
                 yield item
@@ -260,6 +264,20 @@ class ModelProvider(ABC):
             self._inflight -= 1
             if self._retired and self._inflight == 0:
                 await self.aclose()
+
+    @with_retry(label="_generate")
+    def _generate_with_retry(
+        self,
+        messages: list[Message],
+        model: str,
+        tools: list[Tool] | None,
+        stream: bool,
+        accumulator: StreamAccumulator | None,
+        options: RequestOptions,
+    ) -> AsyncIterator[LLMResponse]:
+        if accumulator is not None:
+            accumulator._attempt += 1
+        return self._generate(messages, model, tools, stream, accumulator, options)
 
     @abstractmethod
     def _generate(
@@ -271,7 +289,7 @@ class ModelProvider(ABC):
         accumulator: "StreamAccumulator | None" = None,
         options: "RequestOptions | None" = None,
     ) -> AsyncIterator[LLMResponse]:
-        """协议实现：单次 generate 的全部尝试（含 `@with_retry` 重试）。
+        """协议实现：一次请求尝试。共享入口负责整次请求的重试。
 
         声明为非 async def（返回类型即 async generator）——与运行时调用形态
         （async for 消费）一致，也让类型检查器看到正确的可迭代面。

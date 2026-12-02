@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 import httpx
 
 from wing.common.logger import log
-from wing.common.with_retry import with_retry
 from wing.config import get_headers
 from wing.provider.base import (
     ModelProvider,
@@ -105,7 +104,6 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
 
     # ─── Public API ───────────────────────────────────────────────
 
-    @with_retry()
     async def _generate(
         self,
         messages: list[Message],
@@ -115,8 +113,6 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         accumulator: StreamAccumulator | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncIterator[LLMResponse]:
-        if accumulator is not None:
-            accumulator.attempt += 1
         options = options or RequestOptions()
         log.info(
             f"[BEGIN] openai_compat call {model} with {len(messages)} stream:{stream}"

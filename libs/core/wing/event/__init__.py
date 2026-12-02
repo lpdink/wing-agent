@@ -47,6 +47,7 @@ from .react import (
     ToolExecutionTiming,
     ToolExecutionTimingEvent,
     ToolResultTurnEvent,
+    TurnCompletion,
     TurnResultEvent,
     TurnStartedEvent,
     UserMessageAcceptedEvent,
@@ -175,6 +176,7 @@ __all__ = [
     "DiffContentEvent",
     "AssistantTurnEvent",
     "ToolResultTurnEvent",
+    "TurnCompletion",
     "TurnResultEvent",
     # state_change
     "SyncSessionEvent",

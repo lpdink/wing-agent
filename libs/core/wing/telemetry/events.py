@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from time import monotonic
-
 import httpx
 
 from wing.common.with_retry import set_retry_observer
@@ -192,13 +190,12 @@ class MetricsRecorder:
         if event.type not in _EVENT_TYPES:
             return
         if isinstance(event, DoneEvent):
-            if event.turn_subtype in _TURN_SUBTYPES:
-                self._turns.inc(subtype=event.turn_subtype)
-                if event.turn_input_committed_at is not None:
-                    self._turn_duration.observe(
-                        monotonic() - event.turn_input_committed_at
-                    )
-                self._llm_rounds.observe(event.turn_rounds)
+            turn = event.turn
+            if turn is not None and turn.subtype in _TURN_SUBTYPES:
+                self._turns.inc(subtype=turn.subtype)
+                if turn.duration_seconds is not None:
+                    self._turn_duration.observe(turn.duration_seconds)
+                self._llm_rounds.observe(turn.rounds)
         elif isinstance(event, LLMCallMetricsEvent):
             self._record_llm_call(event)
         elif isinstance(event, LLMCallFinishedEvent):
@@ -246,11 +243,14 @@ class MetricsRecorder:
         self._tool_duration.observe(event.duration_ms / 1000, tool=tool)
 
     def on_retry(self, subject: str, exc: Exception, exhausted: bool) -> None:
+        stage = "generation" if subject == "模型生成" else "transport"
         if not exhausted:
-            stage = "generation" if subject == "模型生成" else "transport"
             self._llm_retries.inc(stage=stage)
             return
-        self._llm_errors.inc(**{"class": classify_llm_error(exc)})
+        error_class = classify_llm_error(exc)
+        # Generation owns response validation. Provider retries own request failures.
+        if stage == "transport" or error_class == "invalid_generation":
+            self._llm_errors.inc(**{"class": error_class})
 
 
 _recorder: MetricsRecorder | None = None

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Generator
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from wing.common.logger import log
@@ -46,6 +47,7 @@ from wing.event import (
     ToolExecutionTiming,
     ToolExecutionTimingEvent,
     ToolResultTurnEvent,
+    TurnCompletion,
     TurnResultEvent,
     TurnStartedEvent,
     UserMessageAcceptedEvent,
@@ -59,6 +61,13 @@ from wing.request_context import get_request_context
 if TYPE_CHECKING:
     from wing.event import PendingUserMessage, WingEvent
     from wing.schema import LLMUsage, MediaRef, Message, ToolCall
+
+
+def _stamp_turn_duration(event: WingEvent) -> None:
+    if isinstance(event, DoneEvent) and event.turn is not None:
+        start = event.turn.input_committed_at
+        if start is not None:
+            event.turn.duration_seconds = monotonic() - start
 
 
 def emit_best_effort(
@@ -88,6 +97,7 @@ def emit_best_effort(
                 f"type={type(event).__name__}"
             )
     try:
+        _stamp_turn_duration(event)
         event_bus.emit(event)
     except Exception:
         log.exception(f"事件上报广播失败（已降级）：type={type(event).__name__}")
@@ -148,8 +158,10 @@ class AgentEventSink:
 
     def _emit_strict(self, event: WingEvent) -> None:
         self._prepare(event)
-        if event.persist and self._append_event is not None:
-            self._append_event(event)
+        if event.persist:
+            if self._append_event is not None:
+                self._append_event(event)
+            _stamp_turn_duration(event)
         event_bus.emit(event)
 
     def _emit_degraded(self, event: WingEvent) -> None:
@@ -237,35 +249,32 @@ class AgentEventSink:
         usage: dict | None = None,
         errors: list[str] | None = None,
         is_error: bool = False,
-    ) -> None:
-        self.emit(
-            TurnResultEvent(
-                session_id=self._session_id,
-                subtype=subtype,
-                is_error=is_error,
-                result=result,
-                num_turns=num_turns,
-                duration_ms=duration_ms,
-                usage=usage,
-                errors=errors or [],
-            )
+    ) -> TurnResultEvent:
+        event = TurnResultEvent(
+            session_id=self._session_id,
+            subtype=subtype,
+            is_error=is_error,
+            result=result,
+            num_turns=num_turns,
+            duration_ms=duration_ms,
+            usage=usage,
+            errors=errors or [],
         )
+        self.emit(event)
+        return event
 
     def done(
         self,
+        result: TurnResultEvent | None = None,
         *,
-        turn_subtype: str | None = None,
-        turn_rounds: int = 0,
-        turn_input_committed_at: float | None = None,
+        input_committed_at: float | None = None,
     ) -> None:
-        self.emit(
-            DoneEvent(
-                session_id=self._session_id,
-                turn_subtype=turn_subtype,
-                turn_rounds=turn_rounds,
-                turn_input_committed_at=turn_input_committed_at,
-            )
+        turn = (
+            TurnCompletion(result.subtype, result.num_turns, input_committed_at)
+            if result is not None
+            else None
         )
+        self.emit(DoneEvent(session_id=self._session_id, turn=turn))
 
     def error(self, message: str) -> None:
         self.emit(ErrorEvent(session_id=self._session_id, message=message))

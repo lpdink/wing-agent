@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 import httpx
 
 from wing.common.logger import log
-from wing.common.with_retry import with_retry
 from wing.provider.anthropic.serialize import _SerializeMixin
 from wing.provider.anthropic.stream import (
     _StreamMixin,
@@ -101,7 +100,6 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
 
     # ─── Public API ───────────────────────────────────────────────
 
-    @with_retry()
     async def _generate(
         self,
         messages: list[Message],
@@ -111,8 +109,6 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         accumulator: StreamAccumulator | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncIterator[LLMResponse]:
-        if accumulator is not None:
-            accumulator.attempt += 1
         options = options or RequestOptions()
         log.info(f"[BEGIN] anthropic call {model} with {len(messages)} stream:{stream}")
         body = self._build_body(messages, model, tools, stream, options)

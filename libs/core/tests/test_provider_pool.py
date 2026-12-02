@@ -18,7 +18,7 @@ import asyncio
 import pytest
 
 from wing.config import AgentConfig, Config, ProviderConfig
-from wing.provider.base import ModelProvider, ProviderClosedError
+from wing.provider.base import ModelProvider, ProviderClosedError, StreamAccumulator
 from wing.provider.pool import ProviderPool, inflight
 from wing.schema import LLMResponse, Message
 
@@ -270,3 +270,40 @@ class TestPoolClose:
 async def _collect(provider: ModelProvider, sink: list[LLMResponse]) -> None:
     async for chunk in provider.generate([Message(role="user", content="q")], "m"):
         sink.append(chunk)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_shared_provider_retry_assigns_attempt_before_protocol_call(stream):
+    attempts: list[int | None] = []
+
+    class RetryOnceProvider(_ControlledProvider):
+        async def _generate(
+            self,
+            messages,
+            model,
+            tools=None,
+            stream=False,
+            accumulator=None,
+            options=None,
+        ):
+            assert accumulator is not None
+            attempts.append(accumulator.attempt)
+            if len(attempts) == 1:
+                raise RuntimeError("failed attempt")
+            yield LLMResponse(content="done")
+
+    provider = RetryOnceProvider("test")
+    provider.config.max_retries = 1
+    provider.config.max_retry_delay = 0
+    accumulator = StreamAccumulator()
+    assert accumulator.attempt is None
+    try:
+        async for result in provider.generate(
+            [], "m", stream=stream, accumulator=accumulator
+        ):
+            assert result.content == "done"
+        assert attempts == [1, 2]
+        assert accumulator.attempt == 2
+    finally:
+        await provider.aclose()
