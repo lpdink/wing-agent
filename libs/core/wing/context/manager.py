@@ -5,7 +5,6 @@ import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
-from math import isfinite
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
@@ -69,6 +68,8 @@ _compaction_duration = registry.histogram(
 _compaction_tokens = registry.counter(
     "wing_compaction_tokens_total", "Tokens used by compaction calls", ("mode", "kind")
 )
+# Keep individual provider samples well below the float counter's 2**53 precision limit.
+_MAX_COMPACTION_TOKENS_PER_CALL = 2**31 - 1
 
 
 def record_manual_compaction_failure() -> None:
@@ -80,12 +81,8 @@ def _record_compaction_tokens(mode: str, usage: LLMUsage) -> None:
         ("prompt", usage.prompt_tokens),
         ("completion", usage.completion_tokens),
     ):
-        try:
-            amount = float(tokens)
-        except OverflowError:
-            continue
-        if amount >= 0 and isfinite(amount):
-            _compaction_tokens.inc(amount, mode=mode, kind=kind)
+        if 0 <= tokens <= _MAX_COMPACTION_TOKENS_PER_CALL:
+            _compaction_tokens.inc(tokens, mode=mode, kind=kind)
 
 
 class ContextManager:

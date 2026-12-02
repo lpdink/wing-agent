@@ -199,6 +199,38 @@ async def test_manual_compaction_records_usage_and_application(
     )
 
 
+@pytest.mark.asyncio
+async def test_extreme_compaction_usage_keeps_counter_usable(tmp_path: Path):
+    cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    provider = MagicMock(spec=ModelProvider)
+    inputs = (10**308, 10**308, 45)
+    usage_values = iter(inputs)
+
+    async def generate(*args: Any, **kwargs: Any):
+        yield LLMResponse(
+            content="<summary>compressed</summary>",
+            usage=LLMUsage(prompt_tokens=next(usage_values), completion_tokens=7),
+        )
+
+    provider.generate = generate
+    before = _samples()
+    for tokens in inputs:
+        cm.add_message(Message(role="user", content="hello"))
+        assert await cm.do_manual_compact("m", provider, list) == (tokens, 7)
+        assert "compressed" in (cm.get_context_window()[0].content or "")
+    assert (
+        _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="prompt"}')
+        == 45
+    )
+    assert (
+        _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="completion"}')
+        == 21
+    )
+    assert (
+        _delta(before, 'wing_compactions_total{mode="manual",outcome="applied"}') == 3
+    )
+
+
 @pytest.mark.parametrize(
     ("error", "status", "failures"),
     [

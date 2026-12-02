@@ -441,6 +441,8 @@ class Compactor:
         无状态化后不再有「实例自带会话状态」可言，compact 请求的缓存亲和
         与开关一致性全靠它。
 
+        ``on_usage`` 在取得最终响应后、校验摘要前同步调用一次。没有响应时不调用。
+
         instruction 是用户通过 /compact <侧重> 下发的压缩侧重指令
         （仅手动压缩传入；后台自动压缩不带）。条件渲染：存在则插入
         BODY 与 FORMAT 之间——指令只声明 summary content 范围内的
@@ -481,7 +483,6 @@ class Compactor:
         if response is None:
             response = LLMResponse(content="")
         elif on_usage is not None:
-            # A rejected summary can still carry billable usage.
             on_usage(response.usage)
 
         summary = strip_compact_tags(
