@@ -167,6 +167,10 @@ class _Scalar(_Family[float]):
         key = self._key(labels) if labels or self._labels else ()
         if self._has_callback:
             raise ValueError(f"{self.name} is supplied by a scrape callback")
+        if type(value) is not float:
+            value = float(value)
+        if self._kind == "counter" and not value >= 0:
+            raise ValueError("Counter increments must be nonnegative")
         with self._lock:
             current = self._series.get(key)
             if current is not None:
@@ -252,10 +256,6 @@ class Counter(_Scalar):
         super().__init__(name, doc, labels, ("self", "amount"), read)
 
     def inc(self, amount: float = 1.0, **labels: str) -> None:
-        if type(amount) is not float:
-            amount = float(amount)
-        if not amount >= 0:
-            raise ValueError("Counter increments must be nonnegative")
         self._update(amount, labels, add=True)
 
 
@@ -274,10 +274,10 @@ class Gauge(_Scalar):
         super().__init__(name, doc, labels, ("self", "value", "delta"), read, collect)
 
     def set(self, value: float | int, **labels: str) -> None:
-        self._update(float(value), labels, add=False)
+        self._update(value, labels, add=False)
 
     def add(self, delta: float, **labels: str) -> None:
-        self._update(float(delta), labels, add=True)
+        self._update(delta, labels, add=True)
 
 
 @dataclass

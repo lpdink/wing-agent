@@ -61,6 +61,37 @@ def test_updates_require_exact_declared_label_keys():
         reg.counter("unlabeled_total", "Unlabeled").inc(unexpected="extra")
 
 
+def test_scalar_checks_labels_and_write_mode_before_number_conversion():
+    reg = Registry()
+    counter = reg.counter("requests_total", "Requests", ("scope",))
+    gauge = reg.gauge("load", "Load", ("scope",))
+    read_counter = reg.counter("cpu_seconds_total", "CPU", read=lambda: 1)
+    read_gauge = reg.gauge("ready", "Ready", read=lambda: 1)
+    collect_gauge = reg.gauge("states", "States", ("scope",), collect=lambda: ())
+    oversized = 10**309
+
+    for update in (counter.inc, gauge.set, gauge.add):
+        with pytest.raises(ValueError, match="expects labels"):
+            update(oversized)
+        with pytest.raises(ValueError, match="expects labels"):
+            update(oversized, scope="local", extra="unexpected")
+        with pytest.raises(OverflowError):
+            update(oversized, scope="local")
+
+    with pytest.raises(ValueError, match="scrape callback"):
+        read_counter.inc(oversized)
+    with pytest.raises(ValueError, match="scrape callback"):
+        read_gauge.set(oversized)
+    with pytest.raises(ValueError, match="scrape callback"):
+        collect_gauge.add(oversized, scope="local")
+
+    counter.inc(scope="local")
+    gauge.add(2, scope="local")
+    text = reg.render()
+    assert 'requests_total{scope="local"} 1\n' in text
+    assert 'load{scope="local"} 2\n' in text
+
+
 def test_counter_rejects_decreasing_or_nan_updates():
     class NegativeOnConversion(float):
         def __float__(self):
