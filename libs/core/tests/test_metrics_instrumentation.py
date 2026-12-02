@@ -44,10 +44,10 @@ from wing.wake.store import WakeWriteLost
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
 
-def _samples() -> dict[str, float]:
+def _samples(source: Registry = registry) -> dict[str, float]:
     return {
         key: float(value)
-        for line in registry.render().splitlines()
+        for line in source.render().splitlines()
         if not line.startswith("#")
         for key, value in (line.rsplit(" ", 1),)
     }
@@ -246,15 +246,14 @@ async def test_compaction_records_provider_token_kinds_independently(
             payload["usage"] = {"prompt_tokens": prompt_tokens, "completion_tokens": 7}
             assert await cm.do_manual_compact("m", provider, list) == (prompt_tokens, 7)
     assert "compressed" in (cm.get_context_window()[0].content or "")
-    text = isolated.render()
+    samples = _samples(isolated)
     prompt_sample = f'{family}{{mode="manual",kind="prompt"}}'
     if counted_prompt:
-        assert f"\n{prompt_sample} {counted_prompt}\n" in text
+        assert samples[prompt_sample] == counted_prompt
     else:
-        assert f"\n{prompt_sample} " not in text
-    assert (
-        f'\n{family}{{mode="manual",kind="completion"}} {7 * len(prompt_counts)}\n'
-        in text
+        assert prompt_sample not in samples
+    assert samples[f'{family}{{mode="manual",kind="completion"}}'] == 7 * len(
+        prompt_counts
     )
 
 

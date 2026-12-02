@@ -249,7 +249,7 @@ async def test_llm_token_counts_accumulate_past_float64_integer_boundary(
         assert scrape.value(family, **labels, kind="completion") == 7 * index
 
 
-@pytest.mark.probe_env(models=[MODEL], context_window_tokens=2**54)
+@pytest.mark.probe_env(models=[MODEL])
 @pytest.mark.parametrize(
     ("prompt_counts", "expected_totals"),
     [

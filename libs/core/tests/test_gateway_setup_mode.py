@@ -1,9 +1,8 @@
 """Setup mode 端到端（04）：降级启动 · 守门 · 修复模式鉴权 · 就地转入正常模式。
 
-用**真** ``GatewayServer`` + TestClient（lifespan 真跑）：本文件要证明的正是
-「配置坏掉时网关不再崩，而是活着、只服务设置端点、修好就地转正常模式」这条整机行为，
-mock 掉服务器就只剩胶水。``WING_HOME`` 指到 tmp（config.yaml 写在那里），
-sessions 走 tmp —— 不碰用户真实的 ``~/.wing``。
+使用真实 ``GatewayServer`` 与启用 lifespan 的 TestClient。验证配置损坏后进程继续运行，
+按 ``SETUP_ALLOWED_PATHS`` 放行请求，修复配置后就地转入正常模式。
+``WING_HOME`` 和会话目录均指向临时目录。
 """
 
 from __future__ import annotations

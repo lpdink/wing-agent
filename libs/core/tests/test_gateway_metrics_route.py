@@ -208,6 +208,39 @@ def test_collector_failure_keeps_scrape_available(server, monkeypatch):
     assert response.text.count("\nwing_metrics_collector_errors_total{") == 1
 
 
+def test_scalar_overflow_keeps_scrape_available(server, monkeypatch):
+    isolated = Registry()
+    counter = isolated.counter("wing_test_positive_total", "Positive accumulation")
+    gauge = isolated.gauge("wing_test_negative", "Negative accumulation")
+    isolated.gauge("wing_test_healthy", "Healthy readout").set(7)
+    monkeypatch.setattr(gateway_metrics, "registry", isolated)
+    client = TestClient(server._app, raise_server_exceptions=False)
+    magnitude = 2**1023
+
+    counter.inc(magnitude)
+    gauge.add(-magnitude)
+    finite = client.get("/metrics")
+    assert finite.status_code == 200
+    assert _sample(finite.text, "wing_test_positive_total") == magnitude
+    assert _sample(finite.text, "wing_test_negative") == -magnitude
+
+    counter.inc(magnitude)
+    gauge.add(-magnitude)
+    for _ in range(2):
+        response = client.get("/metrics")
+        assert response.status_code == 200
+        assert "\nwing_test_positive_total +Inf\n" in response.text
+        assert "\nwing_test_negative -Inf\n" in response.text
+        assert "\nwing_test_healthy 7\n" in response.text
+
+    gauge.add(magnitude)
+    recovered = client.get("/metrics")
+    assert recovered.status_code == 200
+    assert _sample(recovered.text, "wing_test_negative") == -magnitude
+    assert "\nwing_test_positive_total +Inf\n" in recovered.text
+    assert "\nwing_test_healthy 7\n" in recovered.text
+
+
 def test_os_resource_read_failure_counts_and_omits_samples(server, monkeypatch):
     process = gateway_metrics.process
     monkeypatch.setattr(process, "sys", SimpleNamespace(platform="darwin"))

@@ -7,7 +7,7 @@ import re
 from bisect import bisect_left
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from math import isfinite, isnan
+from math import inf, isfinite, isnan
 from threading import Lock
 from typing import ClassVar
 
@@ -186,7 +186,14 @@ class _Scalar(_Family[int | float]):
             return ()
         with self._lock:
             rows = tuple(self._series.items())
-        return ((key, float(value)) for key, value in rows)
+        samples: list[_ScalarSample] = []
+        for key, value in rows:
+            try:
+                projected = float(value)
+            except OverflowError:
+                projected = inf if value > 0 else -inf
+            samples.append((key, projected))
+        return samples
 
     def _collect_snapshot(self, collector_errors: Counter) -> Iterable[_ScalarSample]:
         assert self._collect is not None

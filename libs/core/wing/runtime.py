@@ -278,7 +278,6 @@ class WingRuntime:
         # 显式安装内置能力（顶层 wing/__init__ 不再有 import 副作用）：
         #   - import wing.tools：装饰器注册内置工具（第一次 tool_registry.resolve
         #     之前必须完成，否则 AgentTemplate.from_config 解析不到任何工具）
-        #   - audit.install() / telemetry.events.install()：订阅 EventBus（幂等）
         import wing.tools  # noqa: F401
         from wing.audit import install as install_audit
         from wing.telemetry.events import install as install_metrics
