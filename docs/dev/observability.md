@@ -290,7 +290,7 @@ macOS 的 `sysctlbyname` 经 ctypes 调用，无子进程。内存或 swap reade
 Process · Host、Persistence · Media、Self-monitoring 九个展开的 `row` 分区组织。
 Wing App 的 `observe.html` 使用同一个仪表盘的仓内副本，副本说明记录主仓路径与提交。
 
-1. 在 Prometheus 中配置网关 `/metrics` 抓取。建议间隔 15 秒，以便短窗口的 `rate()` 有多个样本。
+1. 在 Prometheus 中配置网关 `/metrics` 抓取。建议间隔 15 秒，以便短窗口的 `rate()` 有多个样本。保留 `honor_labels: false`（Prometheus 默认值），后台任务自己的 `job` 在查询中对应 `exported_job`。
 2. 在 Grafana 的 **Connections → Data sources** 配置该 Prometheus，并设为默认数据源。
 3. 打开 **Dashboards → New → Import**，上传 JSON 并确认导入。默认范围为最近 15 分钟。
 
@@ -302,7 +302,9 @@ Wing App 的 `observe.html` 使用同一个仪表盘的仓内副本，副本说�
 计数器用 `rate(…[$__rate_interval])`，可按标签聚合，或用固定字面量选择标签。
 直方图从 `_bucket` 经 `histogram_quantile(0.95, …)` 求 p95。Gauge 可直读或用 `sum`、`sum by`
 聚合，后台任务用 `time() - gauge` 显示距上次成功的时间。比率只在分母大于零时显示，
-并在分子缺席时用零补齐。Grafana 按数据源抓取间隔展开 `$__rate_interval`，Wing App 按
+并在分子缺席时用零补齐。`rate()` 分别外推分子和分母，新序列出现时估算值可能短暂超过 100%。
+会话逐出任务的默认间隔为 300 秒，面板以此为参考线。归档和目录任务的默认周期是一天。
+Grafana 按数据源抓取间隔展开 `$__rate_interval`，Wing App 按
 `max(4 × 查询步长, 60 秒)` 展开。
 
 Wing App 页头使用 `wing_build_info`、`wing_gateway_uptime_seconds` 和

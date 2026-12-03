@@ -465,7 +465,7 @@
       "id": 7,
       "type": "timeseries",
       "title": "LLM output truncated",
-      "description": "Share of recorded stop reasons that indicate truncation. Idle intervals have no ratio.",
+      "description": "Estimated share of recorded stop reasons that indicate truncation. Idle intervals have no ratio. Independently extrapolated counter rates can briefly exceed 100% when a series first appears.",
       "gridPos": {
         "x": 12,
         "y": 25,
@@ -710,7 +710,7 @@
       "id": 29,
       "type": "timeseries",
       "title": "Actual and theoretical cache hit rates",
-      "description": "Reported cached tokens and theoretical cacheable tokens each divided by all prompt tokens. Missing numerators appear as zero while prompt traffic exists.",
+      "description": "Estimated share of all prompt tokens reported cached or theoretically cacheable. Missing numerators contribute zero to this aggregate. Independent rate extrapolation can briefly exceed 100% when a series first appears.",
       "gridPos": {
         "x": 0,
         "y": 49,
@@ -3267,8 +3267,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (job) (rate(wing_background_job_failures_total[$__rate_interval]))",
-          "legendFormat": "{{job}}",
+          "expr": "sum by (exported_job) (rate(wing_background_job_failures_total[$__rate_interval]))",
+          "legendFormat": "{{exported_job}}",
           "instant": false,
           "range": true
         }
@@ -3317,7 +3317,7 @@
         {
           "refId": "A",
           "expr": "wing_background_job_duration_seconds",
-          "legendFormat": "{{job}}",
+          "legendFormat": "{{exported_job}}",
           "instant": false,
           "range": true
         }
@@ -3327,9 +3327,58 @@
       "id": 63,
       "type": "timeseries",
       "title": "Background job time since success",
-      "description": "Elapsed time since the latest success, blank until first success. The dashboard threshold is 300 seconds.",
+      "description": "Elapsed time since each job last succeeded, blank before first success. Session catalog runs daily. Session archive defaults to daily.",
       "gridPos": {
         "x": 0,
+        "y": 264,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never"
+          }
+        }
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "time() - wing_background_job_last_success_timestamp_seconds",
+          "legendFormat": "{{exported_job}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 65,
+      "type": "timeseries",
+      "title": "Session eviction time since success",
+      "description": "Elapsed time since the latest successful eviction pass. The 300-second line marks the default eviction interval. Allow for configured intervals and execution time.",
+      "gridPos": {
+        "x": 12,
         "y": 264,
         "w": 12,
         "h": 8
@@ -3381,8 +3430,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "time() - wing_background_job_last_success_timestamp_seconds",
-          "legendFormat": "{{job}}",
+          "expr": "time() - wing_background_job_last_success_timestamp_seconds{exported_job=\"session-eviction\"}",
+          "legendFormat": "{{exported_job}}",
           "instant": false,
           "range": true
         }
@@ -3394,9 +3443,9 @@
       "title": "Metrics series drops and collector errors",
       "description": "Series rejected by the family cap and failed collector calls per second.",
       "gridPos": {
-        "x": 12,
-        "y": 264,
-        "w": 12,
+        "x": 0,
+        "y": 272,
+        "w": 24,
         "h": 8
       },
       "fieldConfig": {
