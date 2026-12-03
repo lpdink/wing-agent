@@ -14,6 +14,7 @@
 - 无记录 / 记录不完整 / 快照 provider 不可用 / 模板名已不存在 → 模板默认
   （metadata 是模板的唯一来源）；
 - 展示名未声明 / 空串 = None（网关不发空串，展示层回落调用名）；
+- provider 实例无法构造或声明已移除时，列表仍可投影；
 - 列表顺序不因新增字段而变（status / 时间 / id 定序的口径不动）。
 """
 
@@ -23,6 +24,7 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -387,16 +389,39 @@ class TestActiveProjection:
 
 
 class TestListSurvivesBrokenConfig:
-    """列表是跨会话视图：单个会话的配置问题不许拖垮整个端点。
-
-    历史上列表对 live 会话只读 `status`，不碰 agent 的模型解析；现在它要读模型
-    四件套——展示名经 provider 解析，而 provider 可能已从配置里删掉（池里恰好也
-    没有旧实例）。那一路必须降级（四件套里只有展示名变 None），而不是抛错。
-    """
+    """展示名按当前声明投影。provider 构造失败或声明缺失时，列表仍可用。"""
 
     @pytest.mark.asyncio
-    async def test_provider_removed_from_config_degrades_the_display_name(
+    async def test_projection_does_not_construct_a_provider(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """构造失败只出现在需要实例的状态读取中。"""
+        _use_config(monkeypatch, models=[FLASH], agents=[("default", "ds-flash")])
+        factory = Mock(side_effect=ImportError("provider factory unavailable"))
+        monkeypatch.setattr("wing.provider.pool.create_provider", factory)
+        sm = SessionManager({"file": FileSessionStore(tmp_path / "sessions")})
+        session = materialize(sm.create_session())
+        session.context_manager.add_message(Message(role="user", content="hello"))
+
+        entry = _entry(sm, session.session_id)
+        assert entry.status == "idle"
+        assert _model_quartet(entry) == (
+            "ds-flash",
+            "deepseek-flash-2026",
+            "p",
+            "DeepSeek Flash",
+        )
+        assert session.to_agent_info().model_display_name == "DeepSeek Flash"
+        factory.assert_not_called()
+
+        with pytest.raises(ImportError, match="provider factory unavailable"):
+            session.agent.get_status()
+        factory.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider_loaded", [False, True])
+    async def test_provider_removed_from_config_degrades_the_display_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider_loaded: bool
     ):
         # 只有一个 provider 的配置：下一步它会整个从配置里消失。
         _use_config(
@@ -410,7 +435,10 @@ class TestListSurvivesBrokenConfig:
         session = materialize(sm.create_session())
         session.context_manager.add_message(Message(role="user", content="hello"))
 
-        # 换配置：provider 没了，且共享池里也没有它的实例（会话从未发过请求）。
+        provider = session.agent.model_provider if provider_loaded else None
+        assert session.agent.model_display_name == "DeepSeek Flash"
+
+        # 热重载移除声明后，已建实例仍可用于请求。
         _use_config(
             monkeypatch,
             models=[FLASH],
@@ -420,7 +448,11 @@ class TestListSurvivesBrokenConfig:
 
         entry = _entry(sm, session.session_id)
 
-        # 身份与运行期事实照旧（它们不依赖 provider 解析），只有展示名降级。
+        if provider is not None:
+            assert session.agent.model_provider is provider
+            await provider.aclose()
+
+        # 展示名随声明移除，身份与运行期绑定仍来自会话状态。
         assert entry.model_id == "ds-flash"
         assert entry.model_name == "deepseek-flash-2026"
         assert entry.provider_name == "vanishing-provider"

@@ -8,7 +8,7 @@
 - id 校验：首尾空白 / 控制字符 / 空串 / 超长拒绝，``:`` ``/`` ``@`` 放行；
 - 解析 = **单键查表**：``find_model`` 命中 / 未命中二值（无候选集合、无优先级、无回落）；
 - ``identify`` 是反查（补 id 用），未命中 None；
-- ``get_provider`` 必填 name（「默认 provider」概念已消灭）；
+- ``find_provider`` 未命中返回 None，``get_provider`` 必填 name 且未命中时报错；
 - 远端 ``/models`` 发现零残留（ABC / 池都没有对应能力）。
 """
 
@@ -266,7 +266,7 @@ class TestCatalogValidation:
 
 
 # ============================================================
-# 解析入口：find_model / identify / model_groups / get_provider
+# 解析入口：find_model / identify / model_groups / find_provider / get_provider
 # ============================================================
 
 
@@ -367,6 +367,11 @@ class TestResolveEntryPoints:
         assert [ref.id for ref in groups[0].models] == ["dfmodel", "ds-flash"]
         assert [ref.name for ref in groups[0].models] == ["dfmodel", "sonnet"]
         assert groups[1].models[0].id == "gpt-4o"
+
+    def test_find_provider_hits_and_misses(self, catalog):
+        assert catalog.find_provider("remote") is catalog.providers[1]
+        assert catalog.find_provider("ghost") is None
+        assert catalog.find_provider("") is None
 
     def test_get_provider_requires_name(self, catalog):
         """``get_provider`` 必填 name：None / 空串 / 未知都不回落第一个 provider。"""

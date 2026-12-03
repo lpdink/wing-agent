@@ -100,3 +100,23 @@ async def test_display_name_travels_with_session_state(probe: Probe) -> None:
     assert changed.data["model"] == LABELED_MODEL, changed.data
     assert changed.data["model_id"] == LABELED_MODEL, changed.data
     assert changed.data["model_display_name"] == DISPLAY_NAME, changed.data
+
+
+@pytest.mark.probe_env(
+    models=[LABELED_SPEC],
+    provider_extra={"base_url": "http://127.0.0.1:invalid-port/v1"},
+)
+@pytest.mark.asyncio
+async def test_display_name_survives_provider_construction_failure(
+    probe: Probe,
+) -> None:
+    """会话详情与重放从声明读取展示名，provider 的 base_url 无法用于构造 client。"""
+    session = await probe.session(model=LABELED_MODEL)
+    sync = await session.watch.expect("sync_session")
+    detail = await session.driver.http.get_session(session.session_id)
+
+    for agent in (sync.data["agent"], detail["agent"]):
+        assert agent["model_id"] == LABELED_MODEL
+        assert agent["model_name"] == LABELED_MODEL
+        assert agent["provider_name"] == PROBE_PROVIDER
+        assert agent["model_display_name"] == DISPLAY_NAME

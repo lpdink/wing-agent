@@ -686,9 +686,7 @@ class Session:
         投影是 :func:`wing.session.model_binding.resolve_model_binding`（列表里的
         未加载会话用那条路）——两处的答案必须是同一个模型。
 
-        不抛：agent 侧的三项都是状态读取（展示名在 provider 不可解析时降级为
-        None，见 ``WingAgent.model_display_name``）——列表是跨会话视图，不能被
-        单个会话的配置问题拖垮。
+        展示名取当前配置声明，缺省为 None。投影可在 provider 实例构造失败时使用。
         """
         return ModelBinding(
             model_id=self._model_id,

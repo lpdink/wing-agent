@@ -263,11 +263,7 @@ def _display_name(config: Config, provider: str, model: str) -> str | None:
     provider 内的调用名查声明——与「展示名解析的唯一出口」
     （``resolve_model_display_name``）同一份规则，不另做名字启发式。
     """
-    try:
-        provider_cfg = config.get_provider(provider)
-    except ValueError:
-        return None
-    return resolve_model_display_name(provider_cfg, model)
+    return resolve_model_display_name(config.find_provider(provider), model)
 
 
 # ── 排序与截断 ───────────────────────────────────

@@ -100,10 +100,7 @@ def resolve_model_binding(
         )
         provider = None
     if provider is None:
-        try:
-            provider = config.get_provider(provider_name)
-        except ValueError:
-            pass
+        provider = config.find_provider(provider_name)
     return ModelBinding(
         model_id=model_id,
         model_name=model,
