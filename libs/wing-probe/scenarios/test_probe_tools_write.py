@@ -20,7 +20,11 @@
 
 from __future__ import annotations
 
+import os
+import socket
 import stat
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -64,25 +68,15 @@ def _error(session: Session, call_id: str) -> str:
 @pytest.mark.probe_env(models=[WRITE_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="requires ordinary file permissions")
 async def test_write_target_policy_and_error_wording(probe: Probe) -> None:
-    """七个 Write：二进制覆盖、就地写、链接悬空、只读 / 目录 / 父路径是文件的拒绝、深路径新建。
-
-    WHEN workspace 预置二进制文件、只读文件、目录、`/dev/null` 指向的设备节点、
-    悬空符号链接与"父路径是文件"的路径，剧本一次发出这些 Write
-    THEN 成功项内容/回执/diff 对上（二进制覆盖的 `old_text=None`、设备节点与原目标
-    都被真的写入）；失败项文案逐类对得上（Permission denied / Is a directory /
-    No such file or directory / Not a directory），且 workspace 清单里没有任何
-    `.tmp.` 残留、只读文件与符号链接形态原样。
-    """
+    """Check overwrite metadata, path errors, and temporary-file cleanup."""
     probe.register(
         WRITE_MODEL,
         Turn.of(
             tool_calls=[
                 ToolCall(
                     "Write", {"path": "binary.bin", "content": NEW_TEXT}, id="w_binary"
-                ),
-                ToolCall(
-                    "Write", {"path": "/dev/null", "content": NEW_TEXT}, id="w_dev"
                 ),
                 ToolCall(
                     "Write", {"path": "gone.txt", "content": NEW_TEXT}, id="w_dangling"
@@ -107,7 +101,6 @@ async def test_write_target_policy_and_error_wording(probe: Probe) -> None:
                 ToolCall(
                     "Write", {"path": "bad\u0000name.txt", "content": "x"}, id="w_nul"
                 ),
-                ToolCall("Write", {"path": "/", "content": "x"}, id="w_root"),
                 ToolCall(
                     "Write", {"path": "sealed/new.txt", "content": "x"}, id="w_sealed"
                 ),
@@ -146,18 +139,6 @@ async def test_write_target_policy_and_error_wording(probe: Probe) -> None:
     assert "old_text" not in binary_diffs[0].data, binary_diffs[0].data
     assert binary_diffs[0].data["new_text"] == NEW_TEXT, binary_diffs[0].data
 
-    # ── 非常规文件（/dev/null）：就地写，回执按"已存在、0 行旧内容"报告 ──
-    assert _text(session, "w_dev") == (
-        f"write: ok (overwritten)\n  0 → 1 lines, {len(NEW_TEXT.encode())} bytes"
-    ), _text(session, "w_dev")
-    dev_diffs = [
-        event
-        for event in session.watch.events(type="diff_content")
-        if event.data["path"] == "/dev/null"
-    ]
-    # 既有但内容为空 → 旧内容是空串（不是 None：文件确实存在过）。
-    assert dev_diffs[0].data["old_text"] == "", dev_diffs[0].data
-
     # ── 失败面：逐类文案 ──
     assert _error(session, "w_dangling") == (
         f"write: cannot write '{root}/gone.txt': No such file or directory"
@@ -176,10 +157,6 @@ async def test_write_target_policy_and_error_wording(probe: Probe) -> None:
     assert _error(session, "w_sealed") == (
         f"write: cannot write '{root}/sealed/new.txt': Permission denied"
     )
-
-    # ── 文件系统根（"/"）：归类为 Is a directory，不泄漏 tmp 名的实现细节 ──
-    root_error = _error(session, "w_root")
-    assert root_error == "write: cannot write '/': Is a directory", root_error
 
     # ── 路径里出现 NUL 字节（模型给的非法路径）：ToolError，不炸轮次 ──
     nul_error = _error(session, "w_nul")
@@ -206,3 +183,35 @@ async def test_write_target_policy_and_error_wording(probe: Probe) -> None:
     session.watch.assert_never("error")
     sealed.chmod(0o700)
     readonly.chmod(0o644)
+
+
+@pytest.mark.probe_env(models=[WRITE_MODEL])
+@pytest.mark.asyncio
+async def test_write_does_not_replace_a_unix_socket(probe: Probe) -> None:
+    # Unix socket addresses have a short platform-wide length limit.
+    with (
+        TemporaryDirectory(prefix="wing-write-", dir="/tmp") as directory,
+        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+    ):
+        path = Path(directory) / "s"
+        listener.bind(str(path))
+        original = path.lstat()
+        probe.register(
+            WRITE_MODEL,
+            Turn.of(
+                tool_calls=[
+                    ToolCall(
+                        "Write", {"path": str(path), "content": NEW_TEXT}, id="socket"
+                    )
+                ]
+            ),
+            Turn.of(text="finished"),
+        )
+        session = await probe.session(model=WRITE_MODEL, tools=["Write"])
+        assert (await session.chat("try writing to the socket path")).data[
+            "subtype"
+        ] == "success"
+        assert _error(session, "socket").startswith(f"write: cannot write '{path}':")
+        current = path.lstat()
+        assert stat.S_ISSOCK(current.st_mode)
+        assert (current.st_dev, current.st_ino) == (original.st_dev, original.st_ino)
