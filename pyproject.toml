@@ -60,7 +60,8 @@ wing-probe = { workspace = true }
 
 # uv sync 的 editable 构建默认走 release profile，会在 target/release 冷启动全量重编
 # Rust 依赖。钉成 dev 让产物落 target/debug、与 cargo build 共享依赖缓存。
-# 分发不经此路径：publish 走 maturin --release，uv build 仍产 release wheel。
+# 分发不经此路径：publish 走 maturin --release。
+# MATURIN_PEP517_ARGS 由本段独占：覆盖 shell 里的同名变量。
 [tool.uv.extra-build-variables]
 wing-cli = { MATURIN_PEP517_ARGS = "--profile dev" }
 
