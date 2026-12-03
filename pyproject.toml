@@ -58,6 +58,12 @@ wing-gateway = { workspace = true }
 wing-sdk = { workspace = true }
 wing-probe = { workspace = true }
 
+# maturin 的 editable 构建默认走 release profile：uv sync 会在 target/release 冷启动
+# 全量重编 Rust 依赖（worktree 克隆的是 target/debug，救不到它）。钉成 dev 让 editable
+# 与 cargo build 共享同一套 debug 产物。分发构建不经 uv（publish 走 maturin --release）。
+[tool.uv.extra-build-variables]
+wing-cli = { MATURIN_PEP517_ARGS = "--profile dev" }
+
 [dependency-groups]
 dev = [
     "ruff>=0.15.7",

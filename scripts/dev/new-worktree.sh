@@ -5,9 +5,10 @@
 # 首次构建会凭空造出整套 target/；而在支持写时复制的文件系统（APFS / btrfs / XFS）上，
 # 克隆近乎免费，随后只需重编工作区自己的 crate（外部依赖的产物可直接复用）。
 #
-# 只搬 target/debug：那是构建缓存所在（deps / .fingerprint / build / incremental）。
-# release、llvm-cov-target（本地不跑插桩覆盖率）与 perf（其下是嵌套 git worktree）
-# 与日常构建无关，不搬。
+# 只搬 target/debug：那是构建缓存所在（deps / .fingerprint / build / incremental），
+# cargo build 与 uv sync 的 editable 构建（wing-cli 钉了 dev profile，见根 pyproject）
+# 都落在这里。release、llvm-cov-target（本地不跑插桩覆盖率）与 perf（其下是嵌套
+# git worktree）与日常构建无关，不搬。
 #
 # 不克隆 .venv：venv 里的脚本写死了绝对路径，搬过去不可用。Python 环境照常 uv sync。
 #
