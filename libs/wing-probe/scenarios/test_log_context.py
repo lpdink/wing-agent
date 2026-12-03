@@ -170,6 +170,7 @@ async def schedule_detached_callback(value, **context):
         encoding="utf-8",
     )
 
+    restart_day = date.today()
     await probe.restart_gateway()
     assert not stale.exists()
     for path in (malformed, retained):
@@ -177,7 +178,9 @@ async def schedule_detached_callback(value, **context):
     current_log = _daily_log(probe)
     assert current_log.is_symlink()
     assert current_log.resolve().parent == logs.resolve()
-    assert current_log.resolve().name == f"wing_{date.today()}.log"
+    assert current_log.resolve().name in {
+        f"wing_{day}.log" for day in (restart_day, date.today())
+    }
 
     probe.register(LOG_MODEL, Turn.of(text="hook did not stop the turn"))
     session = await probe.session(model=LOG_MODEL)

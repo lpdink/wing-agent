@@ -203,17 +203,6 @@ async def test_terminal_replays_to_replacement_viewer_and_reports_exit(
 ) -> None:
     session = await probe.session()
     http = probe.driver_required.http
-    terminal = (
-        await http.request(
-            "POST",
-            "/api/terminal/create",
-            body={"session_id": session.session_id, "cols": 80, "rows": 24},
-        )
-    )["terminal"]
-    terminal_id = terminal["id"]
-    assert Path(terminal["cwd"]).samefile(probe.workspace)
-    assert terminal["shell"] == "/bin/sh"
-    assert (terminal["alive"], terminal["exit"]) == (True, None)
     (probe.workspace / "emit.sh").write_text(
         "printf 'old-history\\n'\n"
         "i=0\n"
@@ -224,7 +213,18 @@ async def test_terminal_replays_to_replacement_viewer_and_reports_exit(
         "printf 'session=%s\\n' \"$WING_SESSION_ID\"\n",
         encoding="utf-8",
     )
+    terminal = (
+        await http.request(
+            "POST",
+            "/api/terminal/create",
+            body={"session_id": session.session_id, "cols": 80, "rows": 24},
+        )
+    )["terminal"]
+    terminal_id = terminal["id"]
     try:
+        assert Path(terminal["cwd"]).samefile(probe.workspace)
+        assert terminal["shell"] == "/bin/sh"
+        assert (terminal["alive"], terminal["exit"]) == (True, None)
         first_url = _terminal_url(probe, terminal_id, cols=80, rows=24)
         async with connect(first_url, proxy=None) as first, asyncio.timeout(15):
             assert json.loads(await first.recv())["replayed"] is False
@@ -270,8 +270,8 @@ async def test_terminal_replays_to_replacement_viewer_and_reports_exit(
                         break
                 else:
                     pytest.fail("terminal disconnected without reporting its exit")
-    finally:
         listed = await http.request("GET", "/api/terminal/list")
+    finally:
         result = await http.request(
             "POST", "/api/terminal/close", body={"id": terminal_id}
         )
@@ -298,7 +298,7 @@ async def test_terminal_rejects_invalid_lifecycle_requests(probe: Probe) -> None
         (
             {**valid, "shell": str(probe.workspace / "missing-shell")},
             400,
-            "No such file or directory",
+            "[Errno 2]",
         ),
     ):
         with pytest.raises(DriverHttpError) as failure:
