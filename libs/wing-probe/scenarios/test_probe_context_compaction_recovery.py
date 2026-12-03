@@ -34,8 +34,8 @@ from wing_probe import (
     assert_compact_transition,
     wait_pending,
 )
-from wing_probe.history.view import COMPACT_PREFIX
-from wing_probe.metrics_text import MetricsText
+from wing_probe import COMPACT_PREFIX
+from wing_probe.metrics_text import MetricsText, parse
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 FAILURE_MODEL = "probe/context-compact-failure"
@@ -53,6 +53,7 @@ SUMMARY_TEXT = "Task: keep going. State: two turns done."
 
 #: 合法压缩响应（主调用共用同一段文本也无害：`<summary>` 标签对非压缩请求只是正文）。
 SUMMARY_TURN_TEXT = f"<summary>{SUMMARY_TEXT}</summary>"
+BROKEN_SUMMARY_TEXT = "This summary is missing its protocol tag."
 
 #: 不合法压缩响应：没有 ``<summary>`` 标签 → 提取失败 → 后台压缩记 failed。
 
@@ -114,7 +115,7 @@ async def _metric(
             if time.monotonic() >= expires:
                 raise AssertionError(
                     f"metric {name}{labels} never appeared; families: "
-                    f"{sorted(_known_families(text))}"
+                    f"{sorted(text.families())}"
                 )
             await asyncio.sleep(0.05)
 
@@ -123,31 +124,19 @@ async def _scrape(probe: Probe) -> MetricsText:
     """`GET /metrics` 的独立解析结果（Prometheus text 0.0.4）。"""
     call, body = await probe.driver_required.http.request_raw("GET", "/metrics")
     assert call.status == 200, call.render()
-    from wing_probe.metrics_text import parse
-
     return parse(body.decode("utf-8"))
 
 
-def _known_families(text: MetricsText) -> list[str]:
-    return sorted(text.families())
+async def _metric_or_zero(probe: Probe, name: str, **labels: str) -> float:
+    """单次读计数；序列还没出现在暴露面上（KeyError）按 0 算。
 
-
-async def _metric_settled(
-    probe: Probe, name: str, *, settle: float = 1.5, **labels: str
-) -> float:
-    """等一段时间再读计数（用于断言"某条路径**没有**发生"）。
-
-    计数为 0 的序列可能还没出现在暴露面上（KeyError）——那也算 0。返回最后读到的值。
+    只服务「某个计数**不该**出现」的断言：调用点在收口之后，那之后没有新的写入路径，
+    因此不需要观察窗（`docs/dev/test-speed.md` §3 原则 1：不带被测语义的固定延迟一律砍掉）。
     """
-    expires = time.monotonic() + settle
-    value = 0.0
-    while time.monotonic() < expires:
-        try:
-            value = (await _scrape(probe)).value(name, **labels)
-        except KeyError:
-            value = 0.0
-        await asyncio.sleep(0.1)
-    return value
+    try:
+        return (await _scrape(probe)).value(name, **labels)
+    except KeyError:
+        return 0.0
 
 
 def _chain_uuid_sequence(probe: Probe, session: Session) -> list[str]:
@@ -176,15 +165,20 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
     剧本的第 3、4 轮都写成"无标签正文"、第 5、6 轮都带标签：主调用与压缩请求并发
     到达，谁先消费哪一轮由事件循环决定，结论因此与到达顺序无关（这是既有自动压缩
     场景的同一条纪律）。
+
+    剧本长度必须覆盖后台压缩的**每一次**调用：它的失败被 `_run` 的 `except` 吞成一条
+    WARNING（只有计数留痕），少写一轮不会立刻撞红，只会在网关日志里留一条
+    `LLM API error 500`——probe 的「多一次调用就 5xx」纪律在后台路径上失效，只能靠
+    剧本长度自己兜住。
     """
     probe.register(
         FAILURE_MODEL,
         # ① 两轮真实对话：第 3 轮组装时 last usage 900 ≥ early(600) → 触发后台压缩。
         Turn.of(text="reply one", usage=_usage(300)),
         Turn.of(text="reply two", usage=_usage(900)),
-        # ② 主调用 / 失败压缩共用：两者都不带 <summary> 标签。
-        Turn.of(text="reply three", usage=_usage(1200)),
-        Turn.of(text="reply four", usage=_usage(1500)),
+        # ② 主调用 / 失败压缩共用：两者都不带 <summary> 标签（压缩那一侧因此提取失败）。
+        Turn.of(text=BROKEN_SUMMARY_TEXT, usage=_usage(1200)),
+        Turn.of(text=BROKEN_SUMMARY_TEXT, usage=_usage(1500)),
         # ③ 主调用 / 重试压缩共用：两者都带标签，重试成功。
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1800)),
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1800)),
@@ -295,15 +289,19 @@ async def test_manual_compact_discards_a_running_background_compact(
     assert receipt["original_tokens"] > 0, receipt
     assert receipt["compressed_tokens"] > 0, receipt
 
-    # ① 手动压缩记 applied；后台压缩那一轮**从未** applied（它被取消了）。
+    # ① 手动压缩记 applied；后台那一轮不该留下任何压缩计数（它被取消了）。被取消的
+    #    task 收口后不会再补记，所以单次读即可——这里不需要观察窗。
     manual_applied = await _metric(
         probe, "wing_compactions_total", mode="manual", outcome="applied"
     )
     assert manual_applied == 1, manual_applied
-    auto_applied = await _metric_settled(
-        probe, "wing_compactions_total", mode="auto", outcome="applied"
-    )
-    assert auto_applied == 0, auto_applied
+    for outcome in ("applied", "discarded", "failed"):
+        assert (
+            await _metric_or_zero(
+                probe, "wing_compactions_total", mode="auto", outcome=outcome
+            )
+            == 0
+        ), f"取消一条在飞 task 不该产生 auto/{outcome} 计数"
 
     after_manual = probe.history(session)
     material = assert_compact_transition(before_manual, after_manual)
@@ -326,9 +324,6 @@ async def test_manual_compact_discards_a_running_background_compact(
     session.watch.assert_never("error")
 
     # 压缩调用恰好两次：被取消的那一次 + 手动那一次（取消不重发、手动不重试）。
-    await _metric_settled(
-        probe, "wing_compactions_total", mode="manual", outcome="applied"
-    )
     assert len(_compact_requests(probe, PREEMPT_MODEL)) == 2, probe.requests.summary()
 
 
@@ -358,6 +353,9 @@ async def test_tool_switch_during_manual_compact_aborts_the_compaction(
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1200), first_delay=1.0),
         # 压缩被放弃之后的一轮（声明集已同步为缩减后的工具集）。
         Turn.of(text="reply after abort", usage=_usage(1500)),
+        # 这一轮的组装会再触发一次后台压缩（usage 900 ≥ early 600）——剧本要备着，
+        # 否则它撞 `script_exhausted`，而那次 500 只会留在网关日志里。
+        Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1500)),
     )
     session = await probe.session(model=ABORT_MODEL)
     first = await session.chat("alpha")
@@ -441,8 +439,9 @@ async def test_corrupt_pending_compact_is_dropped_on_resume(probe: Probe) -> Non
 
     WHEN 后台压缩成功、pending 已落盘，随后网关重启且 aux 载荷被写成缺字段的 JSON
     THEN `resume` 时的加载把它当损坏数据丢弃（删掉 aux、返回无 pending），会话照常
-    跑下一轮：请求前缀里没有压缩节点、链上也没有 `[Compacted]` 记录——坏状态不会
-    以"换个进程继续用"的形式复活。
+    跑下一轮：恢复后那一轮的请求前缀里没有压缩节点——坏载荷不会以"换个进程继续用"
+    的形式复活。恢复后那一轮还会**再触发**一次后台压缩，所以剧本必须多备一轮：
+    否则那次压缩撞 `script_exhausted`，下面的断言就只是因为"压缩失败"才成立。
     """
     fresh_summary = "Summary generated after resuming the session."
     fresh_reply = Turn.of(

@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from wing_probe import Probe, Turn, Usage
+from wing_probe import COMPACT_PREFIX, Probe, Turn, Usage
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 SKILL_MODEL = "probe/cache-forks-skill"
@@ -59,7 +59,7 @@ async def _cache(probe: Probe, session_id: str, *, limit: int = FULL_LIMIT) -> d
 
 async def _reload(http: Any) -> dict:
     """`POST /api/system/reload`：skills & rules 热重载（文件变化才生效）。"""
-    receipt = await http.request("POST", "/api/system/reload", body={})
+    receipt = await http.reload()
     item = {entry["name"]: entry for entry in receipt["results"]}["skills & rules"]
     assert item["ok"] is True, receipt
     return receipt
@@ -122,13 +122,13 @@ async def test_added_and_removed_skill_forks_are_external(probe: Probe) -> None:
         Turn.of(text="reply three", usage=_usage(1400)),
         Turn.of(text="reply four", usage=_usage(1600)),
     )
-    session = await probe.session(model=SKILL_MODEL)
     http = probe.driver_required.http
     alpha_dir = _write_skill(
         probe.workspace, "alpha", name="alpha", description="first"
     )
+    assert alpha_dir.endswith("/skills/alpha"), alpha_dir
+    # pattern 是 NEXT_SESSION 域：会话必须在保存之后才建，否则拿不到它。
     await _set_agent_lists(http, skills=[SKILLS_PATTERN])
-    # pattern 是 NEXT_SESSION 域：真正加载它的是下面这个新会话。
     session = await probe.session(model=SKILL_MODEL)
 
     first = await session.chat("alpha")
@@ -156,7 +156,6 @@ async def test_added_and_removed_skill_forks_are_external(probe: Probe) -> None:
         f"新段插入时没有可用的参照前缀（ref 为空）→ tokens_lost 必须是 null: {inserted}"
     )
     assert inserted["segments_affected"] >= 1, inserted
-    assert alpha_dir != beta_dir
 
     # ② 删掉它：该段消失 → remove，label 仍点名被删的那个段。
     (probe.workspace / "skills" / "beta" / "SKILL.md").unlink()
@@ -234,7 +233,7 @@ async def test_rewind_after_compaction_blames_the_compaction(probe: Probe) -> No
     after_rewind = probe.history(session)
     after_rewind.assert_chain_invariants()
     assert all(
-        not (record.get("content") or "").startswith("[Compact]")
+        not (record.get("content") or "").startswith(COMPACT_PREFIX)
         for record in after_rewind.active_chain()
     ), after_rewind.describe()
 
@@ -313,9 +312,7 @@ async def test_template_switch_forks_the_system_composition(probe: Probe) -> Non
 
 async def _set_template(http: Any, session_id: str, agent: str) -> dict:
     """`POST /api/session/update` 的 `agent` 字段（模板切换的唯一入口）。"""
-    payload = await http.request(
-        "POST", "/api/session/update", body={"session_id": session_id, "agent": agent}
-    )
+    payload = await http.update_session(session_id, agent=agent)
     assert payload == {"ok": True}, payload
     return payload
 

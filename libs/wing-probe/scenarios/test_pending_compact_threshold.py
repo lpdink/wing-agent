@@ -39,8 +39,7 @@ async def test_pending_compact_waits_for_the_apply_threshold(probe: Probe) -> No
     WHEN 第二轮组装跨过 early 阈值（700 ≥ 600）但离 apply（1000）还远，后台压缩
     因此产出 pending；此后两轮的服务端 usage 分别只有 700 / 800
     THEN 这两轮的请求仍是**被摘要前的完整窗口**（链上零变更、aux 里 pending 原样
-    留着、前缀仍是首条原话）；直到某轮组装时上一条测量跨过 apply（1200 ≥ 1000）
-    才换入——"待生效"与"已生效"之间隔着一次**新的**测量，而不是触发那一次。
+    留着、前缀仍是首条原话）；直到组装时最近的 usage 跨过 apply（1200 ≥ 1000）才换入。
     """
     probe.register(
         PENDING_MODEL,

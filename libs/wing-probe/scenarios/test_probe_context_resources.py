@@ -8,9 +8,10 @@
   这段字节的唯一外部证据；
 - **`GET /api/session/info`**：`system_prompt` 是同一份拼装结果的投影（跨面一致性），
   `skills_info` 是 `/skills` 的展示面（pattern 清单 + 已加载清单 + 规则文件清单）；
-- **`POST /api/settings/set`**：`agents[].skills` / `agents[].rules` 的生效路径
-  （NEXT_SESSION apply 域，但保存事务里的 `skills & rules` 热重载会把新 pattern
-  重算给**已存在**的会话）。
+- **`POST /api/settings/set`**：`agents[].skills` / `agents[].rules` 的生效路径。
+  它们是 NEXT_SESSION 域（pattern 在 `ContextManager` 构造时固化），保存事务里的
+  `skills & rules` 热重载只按**已固化的** pattern 重读文件——所以新 pattern 只对新
+  会话生效，旧会话连"重读"都还是老 pattern（这正是下面第二条用例钉住的边界）。
 
 覆盖的资源加载分支：
 
@@ -58,6 +59,11 @@ def _write(path: Path, text: str) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return str(path)
+
+
+def is_root() -> bool:
+    """是否以 root 运行（chmod 挡不住 root，权限类断言要跳过）。"""
+    return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 def _skill_md(name: str, description: str) -> str:
@@ -124,12 +130,14 @@ def _plant_material(workspace: Path) -> dict[str, str]:
         "---\nname: [unclosed\n---\nbody\n",
     )
 
-    # ③ rules 的读取失败面：目录伪装成 *.md、文件无读权限。
+    # ③ rules 的读取失败面：目录伪装成 *.md（与权限无关），以及一份无读权限的文件
+    #    （root 下 chmod 不生效，见调用点的跳过条件）。
     (workspace / "rules" / "directory.md").mkdir(parents=True, exist_ok=True)
     paths["unreadable_rule"] = _write(
         workspace / "rules" / "locked.md", "secret rules nobody can read"
     )
-    os.chmod(paths["unreadable_rule"], 0o000)
+    if not is_root():
+        os.chmod(paths["unreadable_rule"], 0o000)
 
     return paths
 
@@ -166,16 +174,19 @@ def _assert_reload_ok(receipt: dict, *, changed: set[str]) -> None:
     assert items["skills & rules"]["ok"] is True, receipt["reload"]["results"]
 
 
-def _assert_system_prompt_matches_info(
+async def _assert_system_prompt_matches_info(
     probe: Probe, session: Session, *, index: int
-) -> str:
-    """请求体的 system 段 == `GET /api/session/info.system_prompt`（同一份拼装）。
+) -> tuple[str, dict]:
+    """对账「请求体的 system 段」与「`GET /api/session/info.system_prompt`」。
 
-    返回该段正文，供调用方继续做顺序 / 内容断言。
+    两处是同一份拼装的两个投影：请求体是模型真正看到的字节，info 是展示 / 命令面的
+    读口。返回 `(system 正文, info 响应)`，供调用方继续做顺序 / 内容断言。
     """
     view = probe.context(RESOURCES_MODEL, index=index)
     assert view.system is not None, view.describe()
-    return view.system
+    info = await session.info()
+    assert info["system_prompt"] == view.system, (info["system_prompt"], view.system)
+    return view.system, info
 
 
 @pytest.mark.probe_env(models=[RESOURCES_MODEL])
@@ -187,7 +198,8 @@ async def test_patterns_load_rules_and_skills_into_the_system_prompt(
     """改 pattern → 热重载 → 系统提示里有 rules 段与 skills 段（顺序固定）。
 
     WHEN `agents[0].skills = ["skills/**/SKILL.md", "skills/*"]`、
-    `agents[0].rules = ["rules/*.md", "<abs>/*.md", "~/probe-no-such-dir/*.md"]` 保存
+    `agents[0].rules = ["rules/*.md", "<abs>/*.md", "~/.wing-probe-nonexistent/rules/*.md"]`
+    保存
     THEN 回执的 `skills & rules` 项 ok；**已存在**的会话下一轮请求的 system 段
     按 `system_prompt → rules → skills` 排列；`GET /api/session/info` 的
     `system_prompt` 与之逐字相同，`skills_info` 列出 pattern 清单、已加载 skill
@@ -209,7 +221,11 @@ async def test_patterns_load_rules_and_skills_into_the_system_prompt(
     receipt = await _set_agent_config(
         http,
         skills=["skills/**/SKILL.md", "skills/*"],
-        rules=["rules/*.md", str(absolute_dir / "*.md"), "~/probe-no-such-dir/*.md"],
+        rules=[
+            "rules/*.md",
+            str(absolute_dir / "*.md"),
+            "~/.wing-probe-nonexistent/rules/*.md",
+        ],
     )
     _assert_reload_ok(
         receipt,
@@ -230,9 +246,7 @@ async def test_patterns_load_rules_and_skills_into_the_system_prompt(
     session.watch.assert_never("error")
 
     # ① 请求体：rules 段在前、skills 段在后，base system 在最前。
-    system = _assert_system_prompt_matches_info(probe, session, index=0)
-    info = await session.info()
-    assert info["system_prompt"] == system, info["system_prompt"]
+    system, info = await _assert_system_prompt_matches_info(probe, session, index=0)
     assert system.startswith(probe.env.system_prompt), system
 
     rules_text = _rules_prompt(
@@ -264,8 +278,12 @@ async def test_patterns_load_rules_and_skills_into_the_system_prompt(
     assert system.index(rules_text) < system.index(SKILLS_INSTRUCTION_PREFIX), system
 
     # 坏素材的内容一个字都不进提示词。
-    for path in ("no_frontmatter", "bad_yaml", "unreadable_rule"):
+    for path in ("no_frontmatter", "bad_yaml"):
         assert paths[path] not in system, (path, system)
+    # 无读权限那份只在 chmod 真的挡得住时才算素材（root 下它会被正常读进来）。
+    if not is_root():
+        assert paths["unreadable_rule"] not in system, system
+        assert "secret rules nobody can read" not in system, system
     assert "loaded from dup-b" not in system, system
 
     # ② 展示面：pattern 清单 + 已加载清单 + 规则文件清单（`render_skills_info`）。
@@ -339,9 +357,9 @@ async def test_pattern_switch_to_broken_targets_drops_every_resource(
     stripped_session = await probe.session(model=RESOURCES_MODEL)
     second = await stripped_session.chat("without resources")
     assert second.data["subtype"] == "success", second.data
-    stripped = _assert_system_prompt_matches_info(probe, stripped_session, index=1)
-    info = await stripped_session.info()
-    assert info["system_prompt"] == stripped, info["system_prompt"]
+    stripped, info = await _assert_system_prompt_matches_info(
+        probe, stripped_session, index=1
+    )
     assert stripped == probe.env.system_prompt, stripped
 
     skills_info = info["skills_info"]
@@ -363,12 +381,12 @@ async def test_pattern_switch_to_broken_targets_drops_every_resource(
 async def test_new_session_resolves_the_same_patterns_independently(
     probe: Probe,
 ) -> None:
-    """第二个会话按同一份 pattern 独立加载（快照不属于进程级共享状态）。
+    """`skills & rules` 热重载让**已存在**的会话看见新文件（pattern 不变）。
 
-    WHEN 两个会话在同一次 pattern 配置下启动，其间新增一个 skill 目录、随后
-    `POST /api/system/reload` 热重载
-    THEN 第一个会话（重载前创建）的 skills_info 在重载后**看得见**新 skill，
-    且两轮的请求体 system 段逐字相同（资源快照按会话落、内容由文件决定）。
+    WHEN 会话按 `skills/**/SKILL.md` 跑过一轮后，新增一个 skill 目录并
+    `POST /api/system/reload`
+    THEN 该会话的 `skills_info` 与下一轮请求的 system 段里都有新 skill；同 pattern 下
+    新建的第二个会话拿到逐字相同的 system 段（内容由文件决定，不是进程级缓存）。
     """
     probe.register(
         RESOURCES_MODEL,

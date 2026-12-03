@@ -16,13 +16,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import shutil
+import time
+from pathlib import Path
 from typing import Any
 
 import pytest
+from _metrics_helpers import scrape_metrics
 
 from wing_probe import (
+    COMPACT_PREFIX,
     DriverHttpError,
     Probe,
     Session,
@@ -82,13 +88,23 @@ def _tool_texts(session: Session) -> list[str]:
     ]
 
 
-async def _export_long_output() -> str:
-    """把 `LONG_OUTPUT` 写进 workspace 的一个文件，Bash 用 `cat` 吐出来。
+async def _wait_compact_requests(
+    probe: Probe, model: str, *, count: int = 1, deadline: float = 20.0
+) -> None:
+    """等到假 Provider 收到第 ``count`` 条**非流式**（= 压缩）请求。
 
-    走文件而不是内联 `printf`：命令本身不含 400 个字符，断言"内容是长输出"时
-    不必再去剥命令回显。
+    等待点选在"请求已到达"：压缩在飞的窗口由剧本的延迟决定，抢占类断言要的正是
+    那个窗口，而不是"结果已落盘"。
     """
-    return LONG_OUTPUT
+    expires = time.monotonic() + deadline
+    while True:
+        observed = [
+            request for request in probe.requests_for(model) if not request.stream
+        ]
+        if len(observed) >= count:
+            return
+        assert time.monotonic() < expires, probe.requests.summary()
+        await asyncio.sleep(0.02)
 
 
 # ── 守卫：工具集变更 ──────────────────────────────────────────────
@@ -173,8 +189,6 @@ async def test_second_compact_is_refused_while_one_is_running(probe: Probe) -> N
         assert result.data["subtype"] == "success", result.data
 
     before = probe.history(session)
-    import asyncio
-
     running = asyncio.create_task(
         http.request(
             "POST", "/api/session/compact", body={"session_id": session.session_id}
@@ -182,12 +196,7 @@ async def test_second_compact_is_refused_while_one_is_running(probe: Probe) -> N
     )
     try:
         # 等到压缩请求真的到了 Provider（首帧延迟的窗口内），再打第二次。
-        deadline = 20.0
-        waited = 0.0
-        while not [r for r in probe.requests_for(COMPACT_MODEL) if not r.stream]:
-            assert waited < deadline, probe.requests.summary()
-            await asyncio.sleep(0.02)
-            waited += 0.02
+        await _wait_compact_requests(probe, COMPACT_MODEL)
         with pytest.raises(DriverHttpError) as busy:
             await http.request(
                 "POST", "/api/session/compact", body={"session_id": session.session_id}
@@ -210,7 +219,7 @@ async def test_second_compact_is_refused_while_one_is_running(probe: Probe) -> N
     compact_nodes = [
         record
         for record in after.active_chain()
-        if (record.get("content") or "").startswith("[Compact]")
+        if (record.get("content") or "").startswith(COMPACT_PREFIX)
     ]
     assert len(compact_nodes) == 1, after.describe()
     after.assert_chain_invariants()
@@ -264,7 +273,7 @@ async def test_compaction_failing_at_the_provider_is_counted_and_keeps_the_chain
     after = probe.history(session)
     assert [record["uuid"] for record in after.active_chain()] == before_uuids
     assert all(
-        not (record.get("content") or "").startswith("[Compact]")
+        not (record.get("content") or "").startswith(COMPACT_PREFIX)
         for record in after.active_chain()
     ), after.describe()
     after.assert_chain_invariants()
@@ -275,11 +284,7 @@ async def test_compaction_failing_at_the_provider_is_counted_and_keeps_the_chain
         Turn.of(text=SUMMARY_TURN, usage=_usage(1400)),
         Turn.of(text="reply two", usage=_usage(1600)),
     )
-    await http.request(
-        "POST",
-        "/api/session/update",
-        body={"session_id": session.session_id, "model_id": RECOVER_MODEL},
-    )
+    await http.update_session(session.session_id, model_id=RECOVER_MODEL)
     receipt = await session.compact()
     assert receipt["ok"] is True, receipt
     applied = await _metric(
@@ -290,7 +295,7 @@ async def test_compaction_failing_at_the_provider_is_counted_and_keeps_the_chain
     follow_up = await session.chat("beta")
     assert follow_up.data["subtype"] == "success", follow_up.data
     context = _last_main_context(probe, RECOVER_MODEL)
-    assert context.messages[0].content.startswith("[Compact]"), context.describe()
+    assert context.messages[0].content.startswith(COMPACT_PREFIX), context.describe()
     session.watch.assert_never("error")
 
 
@@ -298,20 +303,13 @@ async def _metric(
     probe: Probe, name: str, *, deadline: float = 20.0, **labels: str
 ) -> float:
     """等一个计数指标出现（值为 0 的序列可能还没出现在暴露面上）。"""
-    import asyncio
-    import time
-
-    from wing_probe.metrics_text import parse
-
     expires = time.monotonic() + deadline
     while True:
-        call, body = await probe.driver_required.http.request_raw("GET", "/metrics")
-        assert call.status == 200, call.render()
+        text = await scrape_metrics(probe.driver_required.http)
         try:
-            return parse(body.decode("utf-8")).value(name, **labels)
+            return text.value(name, **labels)
         except KeyError:
-            if time.monotonic() >= expires:
-                raise AssertionError(f"metric {name}{labels} never appeared")
+            assert time.monotonic() < expires, f"metric {name}{labels} never appeared"
             await asyncio.sleep(0.05)
 
 
@@ -388,14 +386,9 @@ async def test_unsubscribing_an_unknown_route_is_idempotent(probe: Probe) -> Non
     other = await probe.driver_required.session(model=ROUTE_MODEL, subscribe=False)
     http = probe.driver_required.http
 
-    headers = {"X-Client-Id": probe.driver_required.client_id}
+    client_id = probe.driver_required.client_id
     for _ in range(2):
-        payload = await http.request(
-            "POST",
-            "/api/session/unsubscribe",
-            body={"session_id": other.session_id},
-            headers=headers,
-        )
+        payload = await http.unsubscribe(other.session_id, client_id)
         assert payload == {"ok": True}, payload
 
     # 本连接仍在 session 的订阅表里：一轮对话的事件照常到达。
@@ -437,13 +430,13 @@ async def test_tool_result_truncation_policy_switches_at_runtime(probe: Probe) -
     """截断阈值三个档位：关闭 → 超限 → 落盘失败，各有可观察的产物。
 
     WHEN ①`max_length: null`（关闭）→ ②`max_length=120 / keep_chars=20`（一次长输出
-    必超限）→ ③保持超限但 `<WING_HOME>/tmp` 被一个文件占住（落盘失败）
+    必超限）→ ③保持超限但 `$WING_HOME/core/tmp` 被一个文件占住（落盘失败）
     THEN ① tool 消息里是完整输出、没有标记；② tool 消息是「头 + 标记 + 尾」，标记里的
     原长可解析、落盘文件里是**同一次调用的完整结果**（输出逐字一致）；③ 标记仍在但
     提示改成「could not be saved to disk」，且没有新文件落盘（`$WING_HOME/core/tmp`
     被一个普通文件占住）。
     """
-    long_output = await _export_long_output()
+    long_output = LONG_OUTPUT
     long_path = probe.workspace / "long.txt"
     long_path.write_text(long_output, encoding="utf-8")
 
@@ -483,7 +476,7 @@ async def test_tool_result_truncation_policy_switches_at_runtime(probe: Probe) -
     assert saved is not None, truncated
     full_path = saved.group("path")
     assert str(tmp_dir) in full_path, full_path
-    stored = open(full_path, encoding="utf-8").read()
+    stored = Path(full_path).read_text(encoding="utf-8")
     assert int(match.group("length")) == len(stored), (match.group("length"), stored)
     assert stored.endswith(LONG_TAIL), stored
     assert long_output in stored, stored
@@ -502,8 +495,6 @@ async def test_tool_result_truncation_policy_switches_at_runtime(probe: Probe) -
 
     # ③ 落盘目录被一个文件占住：提示降级、结果仍然截断、没有新文件。
     if tmp_dir.exists():
-        import shutil
-
         shutil.rmtree(tmp_dir)
     tmp_dir.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir.write_text("not a directory", encoding="utf-8")
