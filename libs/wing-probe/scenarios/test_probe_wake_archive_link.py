@@ -1,6 +1,6 @@
-"""唤醒场景：归档 = 冻结（唤醒联动的唯一 L4 入口）与后台扫描的两条守卫。
+"""唤醒场景：归档 = 冻结（唤醒联动的唯一 L4 入口）。
 
-被守的语义：
+被守的语义（`runtime.archive_session` / `archive_stale_sessions` + `WakeService.cancel_for_session`）：
 
 - **归档联动**：会话一旦进归档区就不可 resume / send，再唤醒它只会落到 `failed`。
   所以归档时把 source **或** target 命中该会话的 active 触发器全部取消（显式归档与
@@ -8,11 +8,14 @@
   之后 source 再收口也不会投递；
 - **自动归档的联动**：`sessions.archive.idle_days` 到点的磁盘会话被后台扫描收走时，
   挂在它身上的触发器同样被取消（不是"归档了但触发器还在武装"）；
-- **逐出总开关**：`sessions.eviction.enabled=false` 时 reaper 不扫描——空闲超过 TTL
-  的会话仍在内存里（`/api/session/list` 的 status 仍是 `idle`，不是 `inactive`）。
+- **一轮扫描的隔离**：一个候选归档不了（live 区与归档区同时存在的手工拷贝异常态）
+  不该中断整轮——排在它后面的候选照常被收走。
 
-三个用例都用真网关（sweep 由 `BackgroundScheduler` 驱动，秒级间隔），素材是"纯磁盘
-会话"（与 `test_session_archive.py` 同一手法：直接写一份很久以前的 metadata）。
+素材是"纯磁盘会话"（与 `test_session_archive.py` 同一手法：直接写一份很久以前的
+metadata），阈值与扫描间隔取该文件验证过的一对值（0.002 天 ≈ 2.9 分钟 + 0.5s 周期）：
+种子在 2020 年，远在阈值之外；场景里现建的会话远在阈值之内，断言因此有区分度。
+
+逐出（reaper）的判定不在这里，见 `test_probe_wake_reaper.py`。
 """
 
 from __future__ import annotations
@@ -29,25 +32,15 @@ from wing_probe import Probe, Turn
 
 ARCHIVE_MODEL = "probe/wake-archive-link"
 SWEEP_MODEL = "probe/wake-archive-sweep"
-EVICT_MODEL = "probe/wake-archive-evict"
 
 ACK = "ack"
 
-#: 自动归档：0.00002 天 ≈ 1.7s（阈值够小才在场景寿命内到点，又远大于一次 HTTP 往返）。
+#: 自动归档：秒级扫描 + 分钟级阈值（与 test_session_archive.py 同一个取舍）。
 FAST_SWEEP: dict = {
     "archive": {
-        "idle_days": 0.00002,
+        "idle_days": 0.002,
         "sweep_interval_seconds": 0.5,
         "startup_delay_seconds": 0,
-    }
-}
-
-#: 逐出：TTL 与扫描都压到亚秒，但总开关关掉。
-EVICTION_OFF: dict = {
-    "eviction": {
-        "enabled": False,
-        "idle_ttl_seconds": 0.3,
-        "sweep_interval_seconds": 0.3,
     }
 }
 
@@ -104,20 +97,29 @@ async def _wait_archived(probe: Probe, session_id: str) -> None:
     )
 
 
+async def _wait_log_line(probe: Probe, needle: str, *, within: float = 20.0) -> str:
+    """等到后端日志里出现 ``needle``（日志按行缓冲，投递与写入之间没有顺序保证）。"""
+    deadline = time.monotonic() + within
+    text = ""
+    while time.monotonic() < deadline:
+        logs = sorted((probe.env.wing_home / "core" / "logs").glob("wing_*.log"))
+        text = "\n".join(
+            path.read_text(encoding="utf-8", errors="replace") for path in logs
+        )
+        if needle in text:
+            return text
+        await asyncio.sleep(POLL_INTERVAL)
+    raise AssertionError(
+        f"{needle!r} never appeared in the gateway log:\n{text[-2000:]}"
+    )
+
+
 async def _wake_row(probe: Probe, wake_id: int) -> dict[str, Any]:
     payload = await probe.driver_required.http.list_wakes(all=True)
     for wake in payload["wakes"]:
         if wake["id"] == wake_id:
             return wake
     raise AssertionError(f"wake #{wake_id} disappeared: {payload['wakes']}")
-
-
-async def _status(probe: Probe, session_id: str) -> str | None:
-    payload = await probe.driver_required.http.request("GET", "/api/session/list")
-    for entry in payload.get("sessions", []):
-        if entry.get("id") == session_id:
-            return entry.get("status")
-    return None
 
 
 @pytest.mark.probe_env(models=[ARCHIVE_MODEL])
@@ -205,89 +207,15 @@ async def test_auto_sweep_archives_stale_session_and_cancels_its_triggers(
     assert not probe.env.session_dir(stale).exists(), "被归档会话的 live 目录复活了"
 
 
-@pytest.mark.probe_env(models=[EVICT_MODEL], sessions=EVICTION_OFF)
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_eviction_disabled_keeps_idle_sessions_in_memory(probe: Probe) -> None:
-    """`sessions.eviction.enabled=false`：reaper 不扫描，空闲会话不被逐出。"""
-    probe.register(EVICT_MODEL, Turn.of(text=ACK), Turn.of(text=ACK))
-    session = await probe.session(model=EVICT_MODEL)
-    await session.chat("stay loaded")
-    driver = probe.driver_required
-    await driver.http.unsubscribe(session.session_id, driver.client_id)
-
-    # TTL 0.3s、扫描 0.3s：开关打开的话这段时间早就逐出了（逐出后 status 是 inactive）
-    await asyncio.sleep(1.5)
-    assert await _status(probe, session.session_id) == "idle"
-    # 仍在内存：重新订阅后照常跑下一轮（被逐出的会话要重新水合，事件流是新的）
-    await driver.http.subscribe(session.session_id, driver.client_id)
-    await session.chat("still here")
-    assert len(probe.history(session).messages()) >= 4
-
-
-#: 逐出：TTL 与扫描压到亚秒并**打开**开关——用来断言"逐出只收可收回的"。
-EVICTION_ON: dict = {
-    "eviction": {
-        "enabled": True,
-        "idle_ttl_seconds": 0.3,
-        "sweep_interval_seconds": 0.3,
-    }
-}
-
-
-@pytest.mark.probe_env(models=[EVICT_MODEL], sessions=EVICTION_ON)
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_eviction_sweep_skips_busy_and_non_durable_sessions(probe: Probe) -> None:
-    """扫描只收可收回的会话：在跑的轮次与非持久后端都不动（拆解 = 打断 / 毁数据）。"""
-    probe.register(
-        EVICT_MODEL,
-        # ≈1.8s 的长回合：跨越数个扫描周期（interval 0.3s）
-        Turn.of(text="slow reply " * 8, chunk=8, delay=0.15),
-        Turn.of(text=ACK),
-        Turn.of(text=ACK),
-        Turn.of(text=ACK),
-    )
-    busy = await probe.session(model=EVICT_MODEL)
-    running = asyncio.create_task(busy.chat("long turn please"))
-    http = probe.driver_required.http
-    driver = probe.driver_required
-
-    # 非持久后端（memory）的空闲会话：逐出即数据销毁，扫描必须跳过它
-    created = await http.request(
-        "POST",
-        "/api/session/create",
-        body={"backend": "memory", "agent": {"model_id": EVICT_MODEL}},
-    )
-    memory_id = created["session_id"]
-    memory = await driver.attach(memory_id)
-    await memory.chat("memory session")
-    await driver.http.unsubscribe(memory_id, driver.client_id)
-
-    await asyncio.sleep(0.8)  # 数个扫描周期：busy 的回合还在跑
-    assert await _status(probe, busy.session_id) == "working"
-    assert await _status(probe, memory_id) == "idle"  # 空闲但不可逐出（非持久）
-
-    await running  # busy 的回合跑完；它仍被订阅（工作集），扫描也不收
-    await asyncio.sleep(1.0)
-    assert await _status(probe, busy.session_id) == "idle"
-    assert await _status(probe, memory_id) == "idle"
-    # 被钉住的记忆会话一直在：重新订阅后照常跑下一轮（没有被逐出 = 数据还在）
-    await driver.http.subscribe(memory_id, driver.client_id)
-    still = await memory.chat("still mine")
-    assert still.data["subtype"] == "success", still.data
-    assert still.data["result"] == ACK, still.data
-
-
 @pytest.mark.probe_env(models=[SWEEP_MODEL], sessions=FAST_SWEEP)
 @pytest.mark.timeout(180)
 @pytest.mark.asyncio
 async def test_auto_sweep_isolates_a_broken_candidate(probe: Probe) -> None:
-    """一个候选归档不了（live + 归档区双存在的异常态）不该中断整轮扫描。"""
-    healthy = "20200101-000000-ddddddd1"
+    """一个候选归档不了（live + 归档区双存在）不该中断整轮扫描。"""
     broken = "20200101-000000-ddddddd2"
-    _seed_stale_session(probe, healthy)
+    survivor = "20200101-000000-ddddddd3"  # id 更大 = 同一轮里排在坏候选之后
     broken_dir = _seed_stale_session(probe, broken)
+    _seed_stale_session(probe, survivor)
     # 手工拷贝留下的异常态：同一个 id 同时存在于 live 区与归档区
     archived_copy = probe.env.sessions_path / ".archive" / broken
     archived_copy.mkdir(parents=True, exist_ok=True)
@@ -295,15 +223,11 @@ async def test_auto_sweep_isolates_a_broken_candidate(probe: Probe) -> None:
         (broken_dir / "metadata.json").read_text(encoding="utf-8"), encoding="utf-8"
     )
 
-    await _wait_archived(probe, healthy)
-    # 坏候选被跳过：两个区都还在，且没有进归档索引
+    # 排在其后的候选照常收走 ⇒ 坏候选抛出的 RuntimeError 被逐条隔离（不是整轮中止）
+    await _wait_archived(probe, survivor)
+    # 坏候选被跳过：live 与归档区原样保留（预检先于任何副作用）
     assert broken_dir.exists(), "坏候选的 live 目录被动了"
-    assert broken not in await _archived_ids(probe)
+    assert (archived_copy / "metadata.json").exists(), "坏候选的归档副本被动了"
 
     # 后端如实留一行"跳过"（不是静默）
-    logs = sorted((probe.env.wing_home / "core" / "logs").glob("wing_*.log"))
-    assert logs, "后端日志文件缺失"
-    text = "\n".join(
-        path.read_text(encoding="utf-8", errors="replace") for path in logs
-    )
-    assert "Archive sweep: skipping" in text, text[-2000:]
+    await _wait_log_line(probe, "Archive sweep: skipping")

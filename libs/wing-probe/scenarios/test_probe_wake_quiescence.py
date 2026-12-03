@@ -30,10 +30,12 @@ MUTUAL_B_MODEL = "probe/wake-quiescence-mutual-b"
 
 ACK = "ack"
 
-#: 第一轮的长正文：20 字符 / 每片 2 字符 × 60ms ≈ 0.6s（排队输入的窗口）。
+#: 第一轮的长正文：36 字符 / 每片 2 字符 × 120ms ≈ 2.2s。
+#: 窗口要宽：排队输入若落在这一轮的 drain 之前就会并进同一轮，断言随之失去区分度。
 SLOW_TEXT = "slow turn streaming its way through"
 SLOW_CHUNK = 2
-SLOW_DELAY = 0.06
+SLOW_DELAY = 0.12
+QUEUE_AFTER_SECONDS = 0.5
 
 SECOND_RESULT = "second result"
 
@@ -53,6 +55,22 @@ async def _wake_row(probe: Probe, wake_id: int) -> dict[str, Any]:
         if wake["id"] == wake_id:
             return wake
     raise AssertionError(f"wake #{wake_id} disappeared: {payload['wakes']}")
+
+
+async def _wait_envelopes(
+    probe: Probe, session_id: str, *, expected: int, within: float = 20.0
+) -> list[str]:
+    """等到落盘链里有 ``expected`` 条唤醒信封（投递消息的提交晚于账本行）。"""
+    deadline = time.monotonic() + within
+    seen: list[str] = []
+    while time.monotonic() < deadline:
+        seen = _envelopes(probe, session_id)
+        if len(seen) >= expected:
+            return seen
+        await asyncio.sleep(0.05)
+    raise AssertionError(
+        f"delivered {len(seen)} envelope(s), expected {expected}: {seen}"
+    )
 
 
 async def _wait_state(
@@ -94,17 +112,16 @@ async def test_done_is_held_while_the_session_still_has_queued_input(
 
     # 第一轮还在跑的时候排上第二条输入：收口那一刻 inbox 非空（"还会再跑一轮"）
     first = asyncio.create_task(child.chat("slow one"))
-    await asyncio.sleep(0.2)
+    await asyncio.sleep(QUEUE_AFTER_SECONDS)
     await child.send("queued one")
     await first
-    first_turn = SECOND_RESULT  # 第一轮的正文是长文本，最终送达的必须是第二轮的结果
 
+    # 先等落盘的投递，再读账本行：投递消息的提交晚于账本行，只读一次会抢跑
+    envelopes = await _wait_envelopes(probe, parent.session_id, expected=1)
     finished = await _wait_state(probe, wake["id"], "done")
     assert finished["fire_count"] == 1, finished
-
-    envelopes = _envelopes(probe, parent.session_id)
     assert len(envelopes) == 1, envelopes  # 押住的那次没有投递，最终只有一条
-    assert f"Last message:\n{first_turn}" in envelopes[0], envelopes[0]
+    assert f"Last message:\n{SECOND_RESULT}" in envelopes[0], envelopes[0]
     assert SLOW_TEXT not in envelopes[0], (
         f"投递的是第一轮（应当被押住）而不是最后一轮：{envelopes[0]}"
     )

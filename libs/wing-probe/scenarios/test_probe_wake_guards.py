@@ -212,6 +212,7 @@ async def test_create_guards_reject_bad_combinations(probe: Probe) -> None:
 @pytest.mark.asyncio
 async def test_unresolvable_and_archived_sessions_are_404(probe: Probe) -> None:
     """不存在 → 404 not found；归档区 → 404 且文案指向「恢复它」。"""
+    probe.register(GUARD_MODEL, Turn.of(text=ACK), Turn.of(text=ACK))
     target = await probe.session(model=GUARD_MODEL)
     http = probe.driver_required.http
     dst = target.session_id
@@ -244,7 +245,8 @@ async def test_unresolvable_and_archived_sessions_are_404(probe: Probe) -> None:
 
     # 归档区：同一侧的 404，但结论是「已归档」（可行动）而不是「不存在」
     archived = await probe.session(model=GUARD_MODEL)
-    await archived.chat("i will be archived")
+    turn = await archived.chat("i will be archived")
+    assert turn.data["subtype"] == "success", turn.data
     archived_id = archived.session_id
     driver = probe.driver_required
     await driver.http.unsubscribe(archived_id, driver.client_id)
@@ -300,27 +302,29 @@ async def test_reregister_refreshes_quota_and_prompt_intent(probe: Probe) -> Non
     parent = await probe.session(model=PARENT_MODEL)
     http = probe.driver_required.http
 
-    created = (
-        await http.create_wake(
-            kind="session",
-            target_session_id=parent.session_id,
-            source_session_id=child.session_id,
-            on_events="ask,done",
-            prompt=HANDOFF,
-            times=2,
-        )
-    )["wake"]
+    first_call = await http.create_wake(
+        kind="session",
+        target_session_id=parent.session_id,
+        source_session_id=child.session_id,
+        on_events="ask,done",
+        prompt=HANDOFF,
+        times=2,
+    )
+    assert first_call["created"] is True, first_call
+    created = first_call["wake"]
     assert created["on_events"] == "done,ask", created  # 规范顺序，不跟输入走
     assert created["prompt"] == HANDOFF, created
 
-    # 隐式登记（缺省 on_events / 无 prompt / 无 times）→ 命中同一行，只刷新
-    again = (
-        await http.create_wake(
-            kind="session",
-            target_session_id=parent.session_id,
-            source_session_id=child.session_id,
-        )
-    )["wake"]
+    # 隐式登记（缺省 on_events / 无 prompt / 无 times）→ 命中同一行，只刷新。
+    # `created=false` 是调用契约的一部分：调用方**不得**把它当成自己的东西去撤销
+    # （`wing run -r` 的补偿取消只允许撤掉本次新建的那一行）。
+    second_call = await http.create_wake(
+        kind="session",
+        target_session_id=parent.session_id,
+        source_session_id=child.session_id,
+    )
+    assert second_call["created"] is False, second_call
+    again = second_call["wake"]
     assert again["id"] == created["id"], (again, created)
     assert again["prompt"] == HANDOFF, again  # 正文没被刷新清回内置信封
     active = (await http.list_wakes())["wakes"]

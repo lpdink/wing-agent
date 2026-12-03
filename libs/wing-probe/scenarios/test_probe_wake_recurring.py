@@ -43,6 +43,22 @@ async def _wake_row(probe: Probe, wake_id: int) -> dict[str, Any]:
     raise AssertionError(f"wake #{wake_id} disappeared: {payload['wakes']}")
 
 
+async def _wait_envelopes(
+    probe: Probe, session_id: str, expected: list[str], *, within: float = 20.0
+) -> list[str]:
+    """等到落盘链里出现 ``expected`` 条投递（投递消息的提交晚于账本行）。"""
+    deadline = time.monotonic() + within
+    seen: list[str] = []
+    while time.monotonic() < deadline:
+        seen = _envelopes(probe, session_id)
+        if len(seen) >= len(expected):
+            return seen
+        await asyncio.sleep(0.05)
+    raise AssertionError(
+        f"delivered {len(seen)} envelope(s), expected {len(expected)}: {seen}"
+    )
+
+
 async def _wait_done(
     probe: Probe, wake_id: int, *, within: float = 25.0
 ) -> dict[str, Any]:
@@ -81,11 +97,14 @@ async def test_recurring_timer_stops_after_its_quota(probe: Probe) -> None:
     assert finished["fire_count"] == 2, finished
     assert finished["next_fire_at"] is None, finished  # 终结后没有"下一次"
 
-    # 序号逐次递增，正文是 prompt 原文
-    assert _envelopes(probe, parent.session_id) == [
+    # 序号逐次递增，正文是 prompt 原文。
+    # 先等落盘的投递（账本行写在前、user 消息的提交在后：只读一次会抢跑）。
+    expected = [
         f"[wing] scheduled wake ({TICK_SPEC}, #1)\n\n{TICK_PROMPT}",
         f"[wing] scheduled wake ({TICK_SPEC}, #2)\n\n{TICK_PROMPT}",
-    ], _envelopes(probe, parent.session_id)
+    ]
+    await _wait_envelopes(probe, parent.session_id, expected)
+    assert _envelopes(probe, parent.session_id) == expected
 
     # 终局：再等两个间隔也不会冒出第三次
     await asyncio.sleep(2.5)

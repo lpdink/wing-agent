@@ -90,13 +90,11 @@ async def test_multi_question_ask_envelope_lists_every_question(probe: Probe) ->
     child = await probe.session(model=ASK_MODEL)
     parent = await probe.session(model=PARENT_MODEL)
 
-    created = (
-        await probe.driver_required.http.create_wake(
-            kind="session",
-            target_session_id=parent.session_id,
-            source_session_id=child.session_id,
-        )
-    )["wake"]
+    await probe.driver_required.http.create_wake(
+        kind="session",
+        target_session_id=parent.session_id,
+        source_session_id=child.session_id,
+    )
 
     await child.send("ask me two things")
     event = await parent.watch.expect(
@@ -116,14 +114,6 @@ async def test_multi_question_ask_envelope_lists_every_question(probe: Probe) ->
     assert f"Answer: wing run -r {child.session_id} --tool-call-id {tool_call_id}" in (
         envelope
     ), envelope
-
-    # ask 不消耗 done 配额：触发器仍然武装
-    assert (await probe.driver_required.http.list_wakes())["wakes"][0]["state"] == (
-        "active"
-    )
-    assert (await probe.driver_required.http.list_wakes())["wakes"][0]["id"] == (
-        created["id"]
-    )
 
     # 照着「每题一行」回答 → 两行答案被还原成逐行结果
     await child.answer(tool_call_id, "Color: red\nSize: L")

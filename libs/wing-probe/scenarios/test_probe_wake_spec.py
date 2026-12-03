@@ -9,9 +9,9 @@
   正确解释，也是最容易写错一天的地方；
 - 非法 spec 一律 400 且**什么都不落库**（校验在物化之前）。
 
-断言的锚：HTTP 响应体的 `spec` / `next_fire_at`（网关宿主的本地 naive ISO）与
-`/api/wake/list` 的回显一致性。时间断言用「候选集」而不是等值比较：期望值由
-测试进程按同一套本地时区规则算出，容忍网关时钟比测试时钟晚几毫秒跨过分界点。
+断言的锚：HTTP 响应体的 `spec` / `created_at` / `next_fire_at`（网关宿主的本地 naive ISO）
+与 `/api/wake/list` 的回显一致性。排期一律**相对 `created_at`** 断言，不读测试进程的
+墙钟：同一份回执里的两个时刻才算得出「跨分界点」这类结论，断言因此可重复。
 """
 
 from __future__ import annotations
@@ -47,19 +47,28 @@ def _next_daily(hour: int, minute: int, *, now: datetime) -> datetime:
     return target
 
 
-def _daily_candidates(hour: int, minute: int) -> set[str]:
-    """期望的 ``next_fire_at``：now 与 now+2s 各算一次（容忍跨分界）。"""
-    now = datetime.now()
+def _daily_candidates(hour: int, minute: int, wake: WakeRow) -> set[str]:
+    """期望的 ``next_fire_at``：以回执自己的 ``created_at`` 为基准算下一次本地时刻。
+
+    两个候选只差 1 秒：`create` 里首轮排期与 `created_at` 是两次时钟读取，
+    若恰好跨过 ``hh:mm:00`` 这条分界，两者分别落在今天 / 明天——不再是墙钟依赖。
+    """
+    created = _parse(wake["created_at"])
     return {
-        _local_iso(_next_daily(hour, minute, now=now)),
-        _local_iso(_next_daily(hour, minute, now=now + timedelta(seconds=2))),
+        _local_iso(_next_daily(hour, minute, now=created)),
+        _local_iso(_next_daily(hour, minute, now=created - timedelta(seconds=1))),
     }
 
 
-def _minutes_from_now(wake: WakeRow) -> float:
-    """``next_fire_at`` 与现在的距离（分钟）——排期是「从现在起算」的直接证据。"""
-    delta = _parse(wake["next_fire_at"]) - datetime.now()
-    return delta.total_seconds() / 60
+def _since_created(wake: WakeRow) -> timedelta:
+    """``next_fire_at`` 相对 ``created_at`` 的距离（两次时钟读取，差在毫秒级）。"""
+    return _parse(wake["next_fire_at"]) - _parse(wake["created_at"])
+
+
+def _assert_since_created(wake: WakeRow, *, seconds: float) -> None:
+    """排期相对创建时刻必须是 ``seconds``（wire 上是毫秒精度，容差取 10ms）。"""
+    observed = _since_created(wake).total_seconds()
+    assert abs(observed - seconds) <= 0.01, (observed, seconds, wake)
 
 
 @pytest.mark.probe_env(models=[SPEC_MODEL])
@@ -71,14 +80,14 @@ async def test_spec_text_is_normalized_and_scheduled_per_kind(probe: Probe) -> N
     http = probe.driver_required.http
     target = session.session_id
 
-    # ── in / every：时长被规范化成唯一写法，排期 = now + 时长 ──
+    # ── in / every：时长被规范化成唯一写法，排期 = 创建时刻 + 时长 ──
     in_wake = (
         await http.create_wake(
             kind="timer", target_session_id=target, spec="in:90m", prompt="once"
         )
     )["wake"]
     assert in_wake["spec"] == "in:1h30m", in_wake
-    assert 89 <= _minutes_from_now(in_wake) <= 91, in_wake
+    _assert_since_created(in_wake, seconds=90 * 60)
 
     every_wake = (
         await http.create_wake(
@@ -90,20 +99,19 @@ async def test_spec_text_is_normalized_and_scheduled_per_kind(probe: Probe) -> N
         )
     )["wake"]
     assert every_wake["spec"] == "every:1h30m", every_wake
-    assert 89 <= _minutes_from_now(every_wake) <= 91, every_wake
+    _assert_since_created(every_wake, seconds=90 * 60)
 
-    # ── at：回显成该时刻的本地 ISO，排期就是它自己 ──
-    moment = (datetime.now() + timedelta(hours=2)).replace(microsecond=0)
+    # ── at：非规范 ISO（空格分隔、无秒）回显成规范形态，排期就是那个时刻 ──
     at_wake = (
         await http.create_wake(
             kind="timer",
             target_session_id=target,
-            spec=f"at:{moment.isoformat()}",
+            spec="at:2027-03-01 09:00",
             prompt="at once",
         )
     )["wake"]
-    assert at_wake["spec"] == f"at:{_local_iso(moment)}", at_wake
-    assert at_wake["next_fire_at"] == _local_iso(moment), at_wake
+    assert at_wake["spec"] == "at:2027-03-01T09:00:00", at_wake
+    assert at_wake["next_fire_at"] == "2027-03-01T09:00:00", at_wake
 
     # ── daily：当天还没到 → 今天；已经过了 → 明天 ──
     ahead = (datetime.now() + timedelta(minutes=10)).replace(second=0, microsecond=0)
@@ -118,9 +126,9 @@ async def test_spec_text_is_normalized_and_scheduled_per_kind(probe: Probe) -> N
     assert ahead_wake["spec"] == f"daily:{ahead.hour:02d}:{ahead.minute:02d}", (
         ahead_wake
     )
-    assert ahead_wake["next_fire_at"] in _daily_candidates(ahead.hour, ahead.minute), (
-        ahead_wake
-    )
+    assert ahead_wake["next_fire_at"] in _daily_candidates(
+        ahead.hour, ahead.minute, ahead_wake
+    ), ahead_wake
 
     past = (datetime.now() - timedelta(minutes=10)).replace(second=0, microsecond=0)
     past_wake = (
@@ -133,11 +141,10 @@ async def test_spec_text_is_normalized_and_scheduled_per_kind(probe: Probe) -> N
     )["wake"]
     # 已经过去的时刻 = 明天这个点（回显补零成两位小时）
     assert past_wake["spec"] == f"daily:{past.hour:02d}:{past.minute:02d}", past_wake
-    assert past_wake["next_fire_at"] in _daily_candidates(past.hour, past.minute), (
-        past_wake
-    )
-    still_ahead = _parse(past_wake["next_fire_at"]) - datetime.now()
-    assert still_ahead > timedelta(hours=23), (
+    assert past_wake["next_fire_at"] in _daily_candidates(
+        past.hour, past.minute, past_wake
+    ), past_wake
+    assert _since_created(past_wake) > timedelta(hours=23), (
         f"daily 时刻已过却没有顺延到明天：{past_wake}"
     )
 
