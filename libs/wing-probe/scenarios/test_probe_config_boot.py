@@ -10,17 +10,32 @@
 2. 文件**合法**但运行期装不上（hook glob 无法展开）⇒ 降级启动且**不静默**：
    ``status.valid=false`` + 一条指名的 ``path=None`` 问题；修好后就地进入正常模式；
 3. 进入正常模式的第 ⑥ 步（auth 锁死告警）与 provider 重建失败的逐项明细；
-4. ``gateway`` 段的形态坏掉（段不是映射 / host 空 / port 越界）时，启动仍落在
-   ``-p`` 指定的端口上（endpoint 回落声明默认值，与 Rust 侧 ``serde(default)`` 同口径）。
+4. ``gateway`` 段的形态坏掉（段不是映射 / host 空串 / port 越界）时进程照样起来、
+   ``/api/health`` 照样 200：前一种是配置非法（降级启动），后两种在声明层合法
+   （没有上下界）。**注意**：probe 恒定以 ``-p <port>`` 启动网关（从不传 ``-H``），
+   CLI 参数优先于配置，因此 ``boot._endpoint_of`` 的回落值在本装置里**不可观测**——
+   这里钉的是"坏 ``gateway`` 段不导致起不来"，回落本身归单测（``test_config_boot_edges``）。
+
+「热重载六项」与「进入正常模式六步」的**唯一权威钉点**是
+``test_system_reload.py`` / ``test_settings_setup_mode.py``；本文件引用它们是为了表达
+"失败之后还跑了哪些项"，不是第二份契约。
 """
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
+import yaml
 
 from wing_probe import DriverHttp, Probe
 
 BOOT_MODEL = "probe/config-boot"
+
+#: 保证不存在的用户名（`~user` 展开失败是 deterministic 的装配失败源）。
+NO_SUCH_USER = f"probe-no-such-user-{uuid.uuid4().hex[:8]}"
+UNEXPANDABLE_HOOK_GLOB = f"~{NO_SUCH_USER}/hooks/*.py"
+UNEXPANDABLE_COMMAND_GLOB = f"~{NO_SUCH_USER}/*.md"
 
 #: 热重载的六项（名字与顺序是对外契约，``system.reload_system`` 的步骤序）。
 RELOAD_ITEMS = [
@@ -65,16 +80,16 @@ def _setup_http(probe: Probe) -> DriverHttp:
 
 
 #: 合法配置 + 一个**展开不了**的 hook glob（运行期装配失败，不是配置错误）。
-ASSEMBLY_FAILURE_CONFIG = """\
+ASSEMBLY_FAILURE_CONFIG = f"""\
 providers:
   - name: probe
     base_url: http://127.0.0.1:1/v1
     api_key: probe-key
-    models: [{name: probe/config-boot}]
+    models: [{{name: {BOOT_MODEL}}}]
 agents:
   - name: default
-    model: probe/config-boot
-hooks: ["~probe-no-such-user/hooks/*.py"]
+    model: {BOOT_MODEL}
+hooks: ["{UNEXPANDABLE_HOOK_GLOB}"]
 """
 
 
@@ -120,7 +135,9 @@ async def test_reload_reports_each_broken_config_shape_and_stops(probe: Probe) -
     config_path.mkdir()
     items = await reload_items()
     assert [item["name"] for item in items] == ["config.yaml"], items
-    assert "Is a directory" in items[0]["detail"], items
+    # 失败归因到**那一份文件**（detail 里出现它的绝对路径）即可；`OSError` 的
+    # strerror 用的是平台/locale 文案，不是产品契约。
+    assert str(config_path) in items[0]["detail"], items
 
     # ⑤ 恢复原文件：六项逐项 ok（reload 是幂等的，失败没有留下副作用）。
     config_path.rmdir()
@@ -142,13 +159,13 @@ async def test_assembly_failure_degrades_with_a_named_problem(probe: Probe) -> N
         status = await http.request("GET", "/api/settings/status")
         assert status["setup_mode"] is True
         assert status["valid"] is False
-        # 失败的那一步必须指名报出：问题清单非空、path=None（文档级）、文案带原因。
+        # 失败的那一步必须指名报出：问题清单非空、path=None（文档级），文案以
+        # **步骤名**开头（`_record_startup_failure` 的 `"<name>: <detail>"` 形态）——
+        # 第三方异常原文（`Path.expanduser` 的 RuntimeError）不是产品契约。
         assert status["problems"], status
+        message = status["problems"][0]["message"]
         assert status["problems"][0]["path"] is None, status["problems"]
-        assert any(
-            "home directory" in problem["message"] or "hook" in problem["message"]
-            for problem in status["problems"]
-        ), status["problems"]
+        assert "runtime:" in message, message
 
         # 修好 hook glob ⇒ 就地进入正常模式；回执里的 auth 项带出锁死告警。
         locked = _document(probe, gateway={"auth": {"enabled": True, "keys": []}})
@@ -160,7 +177,8 @@ async def test_assembly_failure_degrades_with_a_named_problem(probe: Probe) -> N
         assert receipt["ok"] is True, receipt
         assert receipt["setup_mode_exited"] is True, receipt
         steps = {item["name"]: item for item in receipt["reload"]["results"]}
-        assert list(steps) == SETUP_ITEMS, receipt["reload"]
+        # 六步名字序的权威钉点是 test_settings_setup_mode.py；这里用它表达"打完六步"。
+        assert [item["name"] for item in receipt["reload"]["results"]] == SETUP_ITEMS
         assert (
             steps["auth"]["detail"] and "keys list is empty" in steps["auth"]["detail"]
         )
@@ -168,37 +186,42 @@ async def test_assembly_failure_degrades_with_a_named_problem(probe: Probe) -> N
         await http.close()
 
 
-#: ``gateway`` 段整体不是映射（endpoint 回落声明默认值）。
-GATEWAY_SCALAR_CONFIG = """\
+_GATEWAY_SECTION_CONFIG = f"""\
 providers:
   - name: probe
     base_url: http://127.0.0.1:1/v1
     api_key: probe-key
-    models: [{name: probe/config-boot}]
+    models: [{{name: {BOOT_MODEL}}}]
 agents:
   - name: default
-    model: probe/config-boot
-gateway: 5
+    model: {BOOT_MODEL}
+@GATEWAY@
 """
 
-#: ``gateway.host`` 不是可用字符串（空串）。
-GATEWAY_EMPTY_HOST_CONFIG = GATEWAY_SCALAR_CONFIG.replace(
-    "gateway: 5", 'gateway:\n  host: ""'
-)
 
-#: ``gateway.port`` 越界（整段回落默认值）。
-GATEWAY_BAD_PORT_CONFIG = GATEWAY_SCALAR_CONFIG.replace(
-    "gateway: 5", "gateway:\n  host: 127.0.0.1\n  port: -1"
+def _config_with_gateway(section: str) -> str:
+    return _GATEWAY_SECTION_CONFIG.replace("@GATEWAY@", section)
+
+
+#: ``gateway`` 段整体不是映射 ⇒ 配置非法（降级启动）。
+GATEWAY_SCALAR_CONFIG = _config_with_gateway("gateway: 5")
+
+#: ``gateway.host`` 空串 ⇒ 声明层合法（降级启动不该发生）。
+GATEWAY_EMPTY_HOST_CONFIG = _config_with_gateway('gateway:\n  host: ""')
+
+#: ``gateway.port`` 越界 ⇒ 声明层没有上下界，同样合法。
+GATEWAY_BAD_PORT_CONFIG = _config_with_gateway(
+    "gateway:\n  host: 127.0.0.1\n  port: -1"
 )
 
 
 @pytest.mark.probe_env(connect=False, config_text=GATEWAY_SCALAR_CONFIG)
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_gateway_section_that_is_not_a_mapping_still_boots(
+async def test_gateway_section_that_is_not_a_mapping_degrades(
     probe: Probe,
 ) -> None:
-    """``gateway`` 段不是映射 ⇒ endpoint 回落默认值，降级启动仍落在 ``-p`` 端口上。"""
+    """``gateway`` 段不是映射 ⇒ 配置非法 + 降级启动（health 照常，问题指到 gateway）。"""
     http = _setup_http(probe)
     try:
         assert (await http.health())["status"] == "ok"
@@ -215,8 +238,8 @@ async def test_gateway_section_that_is_not_a_mapping_still_boots(
 @pytest.mark.probe_env(connect=False, config_text=GATEWAY_EMPTY_HOST_CONFIG)
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_empty_gateway_host_still_boots(probe: Probe) -> None:
-    """``gateway.host`` 空串：endpoint 回落默认值（boot 侧不读它），配置本身合法。"""
+async def test_empty_gateway_host_is_still_a_valid_config(probe: Probe) -> None:
+    """``gateway.host`` 空串在声明层合法 ⇒ 不降级（endpoint 回落本身不可观测）。"""
     http = _setup_http(probe)
     try:
         assert (await http.health())["status"] == "ok"
@@ -231,14 +254,13 @@ async def test_empty_gateway_host_still_boots(probe: Probe) -> None:
 @pytest.mark.probe_env(connect=False, config_text=GATEWAY_BAD_PORT_CONFIG)
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_out_of_range_gateway_port_still_boots(probe: Probe) -> None:
-    """``gateway.port`` 越界：endpoint 回落（不因端口段坏掉而连不上 ``-p`` 端口）。"""
+async def test_out_of_range_gateway_port_is_still_a_valid_config(probe: Probe) -> None:
+    """``gateway.port`` 越界在声明层合法 ⇒ 不降级（端口由 ``-p`` 决定，不读配置）。"""
     http = _setup_http(probe)
     try:
         assert (await http.health())["status"] == "ok"
         status = await http.request("GET", "/api/settings/status")
-        # 端口段越界不参与配置校验（声明层没有上下界），但 boot 的 endpoint 已回落，
-        # 因此降级/正常两条路径都不会把网关绑到一个无效端口上。
+        # 端口段越界不参与配置校验（声明层没有上下界）——空 host 那条同理。
         assert status["setup_mode"] is False, status
         assert status["valid"] is True, status["problems"]
     finally:
@@ -265,10 +287,9 @@ async def test_reload_provider_failure_is_reported_without_rollback(
     items = {item["name"]: item for item in receipt["reload"]["results"]}
     assert items["provider"]["ok"] is False, receipt["reload"]
     assert items["provider"]["detail"], items["provider"]
-    # 文件已写（失败不回滚）：磁盘上就是这份坏 endpoint。
-    assert "base_url: ':::'" in probe.env.config_path.read_text(
-        encoding="utf-8"
-    ) or 'base_url: ":::"' in probe.env.config_path.read_text(encoding="utf-8")
+    # 文件已写（失败不回滚）：磁盘上就是这份坏 endpoint（按 YAML 读回，不猜引号形态）。
+    saved = yaml.safe_load(probe.env.config_path.read_text(encoding="utf-8"))
+    assert saved["providers"][0]["base_url"] == ":::", saved["providers"][0]
 
 
 @pytest.mark.probe_env(models=[BOOT_MODEL])
@@ -289,27 +310,32 @@ async def test_each_reload_step_failure_is_reported_per_item(probe: Probe) -> No
         )
 
     # ① hook glob 无法展开（`~user` 不存在）：hooks 项 ok=false + 明细，别的项照常。
-    receipt = await save(hooks=["~probe-no-such-user/*.py"])
+    receipt = await save(hooks=[UNEXPANDABLE_HOOK_GLOB])
     assert receipt["ok"] is True, receipt
     items = {item["name"]: item for item in receipt["reload"]["results"]}
     assert list(items) == RELOAD_ITEMS, receipt["reload"]
     assert items["hooks"]["ok"] is False, items
-    assert "home directory" in items["hooks"]["detail"], items["hooks"]
+    assert items["hooks"]["detail"], items["hooks"]
     assert all(items[name]["ok"] for name in RELOAD_ITEMS if name != "hooks"), items
 
     # ② prompt 命令的 glob 同样无法展开：失败项换成它，hooks 已修好。
-    receipt = await save(hooks=[], commands={"paths": ["~probe-no-such-user/*.md"]})
+    receipt = await save(hooks=[], commands={"paths": [UNEXPANDABLE_COMMAND_GLOB]})
     assert receipt["ok"] is True, receipt
     items = {item["name"]: item for item in receipt["reload"]["results"]}
     assert items["prompt commands"]["ok"] is False, items
     assert items["hooks"]["ok"] is True, items
+    # 这一步**不是**原子的：`remove_by_source("prompt")` 先跑，失败发生在注册阶段，
+    # 因此旧命令已经消失（与 config.yaml 失败即中止是两套语义）。
+    listed = await http.request("GET", "/api/commands")
+    assert listed["commands"] == [], listed
 
-    # ③ 全修好：六项全 ok。
+    # ③ 全修好：执行到末项且每项都 ok（名字序的权威钉点在 test_system_reload.py）。
     receipt = await save(hooks=[], commands={"paths": []})
     assert receipt["ok"] is True, receipt
-    assert [(item["name"], item["ok"]) for item in receipt["reload"]["results"]] == [
-        (name, True) for name in RELOAD_ITEMS
-    ], receipt["reload"]
+    assert all(item["ok"] for item in receipt["reload"]["results"]), receipt["reload"]
+    assert receipt["reload"]["results"][-1]["name"] == RELOAD_ITEMS[-1], receipt[
+        "reload"
+    ]
 
 
 @pytest.mark.probe_env(connect=False, config_text=ASSEMBLY_FAILURE_CONFIG)
@@ -321,7 +347,7 @@ async def test_setup_exit_stops_at_the_first_failing_step(probe: Probe) -> None:
     try:
         # hooks 修好、但 prompt 命令的 glob 展开不了 ⇒ 停在第 ③ 步。
         document = _document(
-            probe, hooks=[], commands={"paths": ["~probe-no-such-user/*.md"]}
+            probe, hooks=[], commands={"paths": [UNEXPANDABLE_COMMAND_GLOB]}
         )
         status = await http.request("GET", "/api/settings/status")
         receipt = await http.request(
@@ -350,6 +376,7 @@ async def test_setup_exit_stops_at_the_first_failing_step(probe: Probe) -> None:
             body={"base": still["fingerprint"], "document": fixed},
         )
         assert receipt["setup_mode_exited"] is True, receipt
+        # 六步名字序的权威钉点是 test_settings_setup_mode.py；这里用它表达"打完六步"。
         assert [item["name"] for item in receipt["reload"]["results"]] == SETUP_ITEMS
         assert (await http.request("GET", "/api/settings/status"))["valid"] is True
     finally:

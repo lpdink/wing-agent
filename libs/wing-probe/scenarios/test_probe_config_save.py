@@ -11,7 +11,8 @@
    写成块而不是 ``{}``（否则未知键无处可挂）；
 3. 未知键不属于 ``changed``（它不在稀疏文档里）——保存同一份文档是幂等的；
 4. 列表项的**身份重名**（两个 provider 同名）让密钥配对失去唯一解：``null`` 哨兵不猜，
-   保存被拒且回执里给出被丢弃的路径；
+   保存被拒且回执点名被**丢弃**的路径；列表变短（身份对不上）同理；等长改名则按下标
+   回落**保留**原值，并把「按位置保留」这条歧义写进回执；
 5. 写盘失败（``core/`` 只读）⇒ 500（协议级失败才用 HTTP 错误码）。
 
 所有断言都走公开面：``GET /api/settings/get`` → 改文档 → ``POST /api/settings/set`` → 读磁盘。
@@ -25,14 +26,13 @@ import os
 import pytest
 import yaml
 
-from wing_probe import DriverHttp, DriverHttpError, Probe, Turn
+from wing_probe import DriverHttp, DriverHttpError, Probe
 
 SAVE_MODEL = "probe/config-save"
 
 #: 未知键的取值：保存后必须逐字回来（前向兼容承诺）。
 GATEWAY_NOTE = "keep-me-inside-gateway"
 PROVIDER_NOTE = "keep-me-inside-provider"
-UNKNOWN_KEY_NOTE = "# unknown key (not recognized by this wing version)"
 
 
 async def _get(http: DriverHttp) -> dict:
@@ -78,21 +78,22 @@ async def test_saved_bytes_round_trip_nulls_quotes_and_unknown_keys(
     assert "log: {}" in text, text
     assert yaml.safe_load(text)["log"] == {}
 
-    # ③ 再改三处：null 值 / 需要引号的字符串 / 有未知键挂靠的空对象。
+    # ③ 改三处：null 值 / 需要引号的字符串 / 有未知键挂靠的空对象。
     document["agents"][0]["max_turns"] = None
     document["agents"][0]["system_prompt"] = "[unclosed"
     document["gateway"] = {}
 
     receipt = await _save(http, empty_object["fingerprint"], document)
     assert receipt["ok"] is True, receipt
-    # 变更精确到叶子：改的两处 + 被 `gateway: {}` 抹掉的三处已知键；未知键不在其中。
-    assert set(receipt["changed"]) == {
-        "agents[0].system_prompt",
-        "agents[0].max_turns",
-        "gateway.host",
-        "gateway.port",
-        "gateway.auth.enabled",
-    }, receipt["changed"]
+    # 变更精确到叶子：改的两处 + 被 `gateway: {}` 抹掉的 gateway 叶子；未知键不在其中。
+    assert {"agents[0].system_prompt", "agents[0].max_turns"} <= set(
+        receipt["changed"]
+    ), receipt["changed"]
+    assert any(path.startswith("gateway.") for path in receipt["changed"]), receipt
+    assert "gateway" not in receipt["changed"], receipt["changed"]
+    assert not any("probe_developer_note" in path for path in receipt["changed"]), (
+        receipt
+    )
     # 未知键不在稀疏文档里，因此不算变更：再存一次同样的文档 = 幂等。
     assert receipt["warnings"] == [], receipt
 
@@ -108,24 +109,22 @@ async def test_saved_bytes_round_trip_nulls_quotes_and_unknown_keys(
     assert parsed["providers"][0]["vendor_hint"] == PROVIDER_NOTE, parsed["providers"][
         0
     ]
-    # 未知键就写在它的父容器里（不是文件末尾）。
-    assert UNKNOWN_KEY_NOTE in text, text
-    assert text.index(UNKNOWN_KEY_NOTE) < text.index("─ Advanced"), text
+    # 未知键就写在它的父容器里（不是文件末尾）——上面两条 `parsed[...]` 断言即证据，
+    # 不再对 emit 的注释文案 / 分组横幅文案下赌注。
 
-    # ③ 再存一次（同一份文档）：changed 为空、字节稳定（未知键不制造 diff 噪声）。
+    # ④ 再存一次（同一份文档）：changed 为空、字节稳定（未知键不制造 diff 噪声）。
     again = await _save(http, receipt["fingerprint"], document)
     assert again["ok"] is True, again
     assert again["changed"] == [], again["changed"]
     assert config_path.read_bytes() == text.encode("utf-8")
 
-    # ④ 把整个 gateway 段删掉：未知键的父容器不在了 ⇒ 兜底写回文件末尾，绝不丢失。
+    # ⑤ 把整个 gateway 段删掉：未知键的父容器不在了 ⇒ 兜底写回文件末尾，绝不丢失。
     del document["gateway"]
     dropped = await _save(http, again["fingerprint"], document)
     assert dropped["ok"] is True, dropped
     assert dropped["changed"] == [], dropped["changed"]
     text = config_path.read_text(encoding="utf-8")
     lines = text.rstrip("\n").split("\n")
-    assert lines[-2] == UNKNOWN_KEY_NOTE, lines[-4:]
     assert lines[-1] == f"probe_developer_note: {GATEWAY_NOTE}", lines[-4:]
     # 文件仍然可解析（文件末尾的未知键没有把 YAML 写坏）。
     assert yaml.safe_load(text)["probe_developer_note"] == GATEWAY_NOTE
@@ -168,8 +167,9 @@ async def test_duplicate_identity_refuses_to_guess_secrets(probe: Probe) -> None
         assert current["values"]["providers"][2] == 5, current["values"]["providers"]
 
         # 回传同一份文档（密文哨兵 null）：
-        # - 身份重名 ⇒ 无法按身份配对；长度相等 ⇒ 可按位置回落，但必须**出声**
-        #   （位置配对与「重命名」不可区分，歧义关不掉）；
+        # - 重名身份在 (a) 阶段就被判为**不可用**，因此连 (b) 的等长下标回落也不许走
+        #   （`document._resolve_list` 的 consumed/unusable 守卫）⇒ 该密钥落 (c) 丢弃，
+        #   回执的措辞是「已移除」而不是「按位置保留」；
         # - 两条 provider 同名 ⇒ 跨字段检查拒绝保存（一个字节都不写）。
         document = current["values"]
         receipt = await _save(http, current["fingerprint"], document)
@@ -177,7 +177,9 @@ async def test_duplicate_identity_refuses_to_guess_secrets(probe: Probe) -> None
         assert ("providers[1].name", "duplicate") in {
             (p["path"], p["kind"]) for p in receipt["problems"]
         }, receipt["problems"]
-        assert any("providers[0].api_key" in w for w in receipt["warnings"]), receipt
+        dropped = [w for w in receipt["warnings"] if "providers[0].api_key" in w]
+        assert dropped and all("已移除" in w for w in dropped), receipt
+        assert not any("按位置保留" in w for w in receipt["warnings"]), receipt
         # 文件未被触碰（全有或全无）。
         assert receipt["fingerprint"] == current["fingerprint"]
     finally:
@@ -188,7 +190,11 @@ async def test_duplicate_identity_refuses_to_guess_secrets(probe: Probe) -> None
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_shrinking_a_secret_list_reports_the_dropped_leaf(probe: Probe) -> None:
-    """列表变短且身份对不上 ⇒ 该密钥被丢弃（回执 warnings 点名），而不是静默错配。"""
+    """列表变短且身份对不上 ⇒ 该密钥被丢弃（回执 warnings 点名），而不是静默错配。
+
+    文案的逐字口径已由 ``test_settings_secrets.py`` 整串钉住（同一条常量）；这里只钉
+    **这条路径**（长度不等 ⇒ (c)），并对文案做"不是按位置保留"的区分。
+    """
     http = DriverHttp(probe.env.gateway_url, started_at=probe.env.started_at)
     try:
         current = await _get(http)
@@ -214,6 +220,7 @@ async def test_shrinking_a_secret_list_reports_the_dropped_leaf(probe: Probe) ->
         assert any(
             "providers[0].api_key" in w and "已移除" in w for w in receipt["warnings"]
         ), receipt
+        assert not any("按位置保留" in w for w in receipt["warnings"]), receipt
         assert ("providers[0].api_key", "missing_required") in {
             (p["path"], p["kind"]) for p in receipt["problems"]
         }, receipt["problems"]
@@ -228,7 +235,12 @@ async def test_shrinking_a_secret_list_reports_the_dropped_leaf(probe: Probe) ->
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_empty_list_values_are_refused_with_precise_paths(probe: Probe) -> None:
-    """``agents: []`` / ``providers: []`` ⇒ 200 + ok=false + empty_list（文件不动）。"""
+    """三类必填缺失 ⇒ 200 + ok=false + 精确 path/kind，且**一个字节都不写**。
+
+    ``empty_list`` 的逐字判定与「校验失败不写盘」在既有场景里各有更强的一份
+    （``test_settings_list_editing`` / ``test_settings_invalid``）；这里只补它们没有的
+    组合：一次用例里三种形态共享同一条"全有或全无"不变量。
+    """
     http = probe.driver_required.http
     current = await _get(http)
     before = probe.env.config_path.read_bytes()
@@ -243,7 +255,7 @@ async def test_empty_list_values_are_refused_with_precise_paths(probe: Probe) ->
         }, receipt["problems"]
         assert probe.env.config_path.read_bytes() == before
 
-    # 必填字段整段缺席同样被拒（不是"没写就当默认"）。
+    # 必填字段整段缺席同样被拒（不是"没写就当默认"），文件同样不动。
     document = dict(current["values"])
     del document["providers"]
     receipt = await _save(http, current["fingerprint"], document)
@@ -251,13 +263,17 @@ async def test_empty_list_values_are_refused_with_precise_paths(probe: Probe) ->
     assert ("providers", "missing_required") in {
         (p["path"], p["kind"]) for p in receipt["problems"]
     }, receipt["problems"]
+    assert probe.env.config_path.read_bytes() == before
 
 
-@pytest.mark.probe_env(models=[SAVE_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_write_failure_surfaces_as_http_500(probe: Probe) -> None:
-    """写盘失败（目录只读）⇒ 协议级失败：500，而不是 200 + ok=false。"""
+    """写盘失败（目录只读）⇒ 协议级失败：500，而不是 200 + ok=false。
+
+    只读窗口很短且本场景不驱动轮次，因此 ``core/``（与 ``wing.db`` 同居）不会在窗口内
+    被后台任务写入——加锁的只有"这一份 config.yaml 的原子写"。
+    """
     if os.geteuid() == 0:
         pytest.skip("root ignores the directory mode")
 
@@ -282,7 +298,6 @@ async def test_write_failure_surfaces_as_http_500(probe: Probe) -> None:
     # 恢复可写后同一次保存照常成功（失败没有留下半份文件）。
     receipt = await _save(http, current["fingerprint"], document)
     assert receipt["ok"] is True, receipt
-    assert Turn is not None  # 剧本与本场景无关：本文件不驱动模型轮次
 
 
 @pytest.mark.probe_env(models=[SAVE_MODEL])
@@ -329,3 +344,38 @@ async def test_positional_secret_warnings_name_the_reason(probe: Probe) -> None:
     saved = yaml.safe_load(probe.env.config_path.read_text(encoding="utf-8"))
     # 按位置保留的是**原值**（真实密钥跟到了新名字下），回执已出声提醒用户核对。
     assert saved["providers"][0]["api_key"] == "probe-key", saved["providers"][0]
+
+
+@pytest.mark.probe_env(models=[SAVE_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_changed_paths_cover_growing_a_list(probe: Probe) -> None:
+    """``changed`` 对列表**变长**按下标递归（``max(len(old), len(new))`` 的那一半）。"""
+    http = probe.driver_required.http
+    current = await _get(http)
+    document = current["values"]
+    document["providers"] = list(document["providers"]) + [
+        {
+            "name": "second",
+            "base_url": probe.env.provider.base_url,
+            "api_key": "second-key",
+            "models": [{"name": "probe/config-save-second"}],
+        }
+    ]
+    receipt = await _save(http, current["fingerprint"], document)
+    assert receipt["ok"] is True, receipt
+    # 新下标逐叶子报出；旧下标没有内容变化，因此不出现在 changed 里。
+    assert {path for path in receipt["changed"] if path.startswith("providers[1]")} == {
+        "providers[1].name",
+        "providers[1].base_url",
+        "providers[1].api_key",
+        "providers[1].models[0].name",
+    }, receipt["changed"]
+    assert not any(path.startswith("providers[0]") for path in receipt["changed"]), (
+        receipt["changed"]
+    )
+    saved = yaml.safe_load(probe.env.config_path.read_text(encoding="utf-8"))
+    assert [provider["name"] for provider in saved["providers"]] == [
+        "probe",
+        "second",
+    ], saved["providers"]

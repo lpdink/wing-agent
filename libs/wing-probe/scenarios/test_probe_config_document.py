@@ -6,8 +6,8 @@ settings 的既有场景钉的是「保存事务」、「密文只写不回显�
 与磁盘字节上：
 
 1. 文件**缺席**不是错误：指纹是 ``absent``、文档是空；随后 ``set``（base=absent）
-   把文件建出来（无 ``.bak``——没有旧文件可备份），首次保存的 ``changed`` 报容器路径
-   （旧侧不是容器）；
+   把文件建出来（无 ``.bak``——没有旧文件可备份），``changed`` 精确到**叶子**
+   （产品口径：缺席与空容器等价，``_diff`` 因此递归下钻）；
 2. ``null`` 文档（空的 YAML 文档）⇒ 空映射 ⇒ 降级启动 + 两条 ``empty_list`` 问题；
 3. 顶层不是映射 ⇒ ``ConfigDocumentError`` ⇒ ``get`` 返回 ``values={}`` + 一条
    ``path=None`` 的文档级问题（不是 500）；
@@ -77,8 +77,6 @@ async def test_missing_config_file_reads_as_absent_then_a_save_adopts_it(
     http = probe.driver_required.http
     config_path = probe.env.config_path
 
-    present = await _get(http)
-    assert present["fingerprint"] != "absent"
     document = _minimal_document(probe)
 
     # ① 文件缺席：不是错误，是「空文档 + absent 指纹」。
@@ -100,6 +98,7 @@ async def test_missing_config_file_reads_as_absent_then_a_save_adopts_it(
     assert receipt["ok"] is True, receipt
     assert receipt["problems"] == [], receipt
     assert receipt["backup_path"] is None, receipt
+    assert not config_path.with_name("config.yaml.bak").exists()
     # 旧侧缺席与空容器等价 ⇒ 变更精确到叶子（不是容器路径）。
     assert "providers[0].name" in receipt["changed"], receipt["changed"]
     assert "agents[0].model" in receipt["changed"], receipt["changed"]
@@ -190,7 +189,7 @@ async def test_non_mapping_document_is_a_problem_not_a_500(probe: Probe) -> None
 
 
 SECRET_STATES_CONFIG = """\
-provider_with_empty_and_set_keys:
+vendor_extension:
 providers:
   - name: p-empty
     base_url: http://127.0.0.1:1/v1
@@ -216,7 +215,7 @@ async def test_secret_states_distinguish_empty_from_set(probe: Probe) -> None:
         document = await _get(http)
         # 未知顶层键不算问题（前向兼容原样保留在 extra，不进 values）。
         assert document["problems"] == [], document["problems"]
-        assert "provider_with_empty_and_set_keys" not in document["values"]
+        assert "vendor_extension" not in document["values"]
 
         assert document["values"]["providers"][0]["api_key"] is None
         assert document["values"]["providers"][1]["api_key"] is None
@@ -390,9 +389,10 @@ async def test_problem_list_covers_field_level_and_cross_field_checks(
             p for p in document["problems"] if p["path"] == "providers[2].models[0]"
         ]
         assert len(bare) == 1, bare
-        assert bare[0]["hint"] == (
-            "模型声明只接受对象形态：把 `- dfmodel` 写成 `- name: dfmodel`（id 缺省 = 调用名）"
-        ), bare[0]
+        # hint 是面板 footer 文案（不在「加载期 raise 逐字红线」那一类里）：
+        # 只钉"它给出了对象形态的改写建议"，不冻结整句与其中的示例值。
+        assert "对象形态" in bare[0]["hint"], bare[0]
+        assert "name:" in bare[0]["hint"], bare[0]
 
         # ③ 跨字段：provider 内重复调用名、重复 provider/agent 名、压缩双阈值、未命中。
         assert ("providers[0].models[6].name", "duplicate") in found, sorted(found)
@@ -421,8 +421,9 @@ async def test_problem_list_covers_field_level_and_cross_field_checks(
             "hint": None,
         }, document["secrets"]
 
-        # ⑥ 手写坏文件经面板修好：旧侧是标量、新侧是容器（或缺席）的键记**该节点**
-        #    路径后停（不猜子路径），修好之后网关就地转入正常模式。
+        # ⑥ 手写坏文件经面板修好：旧侧是标量、新侧是容器（或缺席 ⇒ 与空容器等价，
+        #    下行递归）的键在「标量 vs 容器」那一侧记**该节点**路径后停（不猜子路径），
+        #    修好之后网关就地转入正常模式。
         receipt = await _save(http, document["fingerprint"], _minimal_document(probe))
         assert receipt["ok"] is True, receipt
         assert receipt["setup_mode_exited"] is True, receipt
