@@ -282,3 +282,30 @@ macOS 的 `sysctlbyname` 经 ctypes 调用，无子进程。内存或 swap reade
 - 不做：OpenMetrics 协商、gzip、`_created` 序列、per-session / per-client 维度、
   WING_HOME 目录字节规模（扫盘贵；盘满由 statvfs 回答）、磁盘会话总数 gauge
   （将来可加后台 job 刷新，不进 scrape）。
+
+## 9. Grafana 仪表盘
+
+[`observability-dashboard.json`](observability-dashboard.json) 是 Grafana Classic JSON。
+单页按 Overview、LLM、Turns · Tools · Ask、Gateway · WebSocket、EventBus、Sessions、
+Process · Host、Persistence · Media、Self-monitoring 九个展开的 `row` 分区组织。
+Wing App 的 `observe.html` 使用同一个仪表盘的仓内副本，副本说明记录主仓路径与提交。
+
+1. 在 Prometheus 中配置网关 `/metrics` 抓取。建议间隔 15 秒，以便短窗口的 `rate()` 有多个样本。
+2. 在 Grafana 的 **Connections → Data sources** 配置该 Prometheus，并设为默认数据源。
+3. 打开 **Dashboards → New → Import**，上传 JSON 并确认导入。默认范围为最近 15 分钟。
+
+共用子集使用 schemaVersion 41、浏览器时区、共享十字线和 24 列布局。`row` 在顶层展开，
+`stat` 用 instant，`timeseries` 用 range，图例表显示 Last 与 Max。图例模板仅插值 `{{label}}`。
+使用绝对阈值，可为时序配置虚线与区域。数据源由 Grafana 的默认配置或 Wing App 页内连接栏指定。
+子集省略变量、transformations、overrides 和 links。
+
+计数器用 `rate(…[$__rate_interval])`，可按标签聚合，或用固定字面量选择标签。
+直方图从 `_bucket` 经 `histogram_quantile(0.95, …)` 求 p95。Gauge 可直读或用 `sum`、`sum by`
+聚合，后台任务用 `time() - gauge` 显示距上次成功的时间。比率只在分母大于零时显示，
+并在分子缺席时用零补齐。Grafana 按数据源抓取间隔展开 `$__rate_interval`，Wing App 按
+`max(4 × 查询步长, 60 秒)` 展开。
+
+Wing App 页头使用 `wing_build_info`、`wing_gateway_uptime_seconds` 和
+`wing_process_start_time_seconds` 显示版本、提交、运行时长和启动时间。
+其余指标均出现在面板中，网关运行时长同时保留时序图。macOS 不暴露主机可用内存样本，
+其他按事件写入的指标在没有观测到对应事件时也可能显示空白。
