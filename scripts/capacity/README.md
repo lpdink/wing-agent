@@ -8,7 +8,7 @@
 网关侧 CPU / RSS / fd、投递延迟、轮次耗时与错误数，产出机器可读的 `run.json` +
 人读 `report.md` + 每档原始样本。
 
-这是**手工测量工具**：读数是机器相关的，因此不进 `make test`、不做 CI 门禁。
+`run.py` 的阶梯扫描供手工测量。CI 的 EventBus 规模门禁使用 `microbench.py` 和同进程内的耗时比值。见 [容量与并发上限](../../docs/dev/capacity.md#65-6-的数字怎么复现)。
 
 ## 常用命令
 

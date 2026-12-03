@@ -18,6 +18,8 @@ from typing import Any
 
 import pytest
 
+from _support import reset_event_bus
+
 from wing.db.database import Database
 from wing.event import AskEvent, AskSettledEvent, DoneEvent, TurnResultEvent
 from wing.event_bus import event_bus
@@ -85,11 +87,9 @@ class FakePorts:
 @pytest.fixture(autouse=True)
 def clean_event_bus():
     """EventBus 是全局单例：每个测试前后清空订阅与路由。"""
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
     yield
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
 
 
 @pytest.fixture
@@ -472,6 +472,26 @@ class TestCancelAndList:
 
 
 class TestEventDispatch:
+    @pytest.mark.asyncio
+    async def test_uninstall_detaches_and_allows_reinstall(
+        self, service: WakeService, ports: FakePorts
+    ) -> None:
+        _session_trigger(service)
+        assert event_bus.subscriber_count == 1
+        service.uninstall()
+        service.uninstall()
+        assert event_bus.subscriber_count == 0
+        event_bus.emit(_done())
+        await _drain()
+        assert ports.delivered == []
+
+        service.install()
+        service.install()
+        assert event_bus.subscriber_count == 1
+        event_bus.emit(_done())
+        await _drain()
+        assert len(ports.delivered) == 1
+
     @pytest.mark.asyncio
     async def test_done_wakes_and_consumes_the_quota(
         self, service: WakeService, ports: FakePorts

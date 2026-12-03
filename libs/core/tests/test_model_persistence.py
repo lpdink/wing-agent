@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from _support import materialize, seed_messages
+from _support import materialize, seed_messages, reset_event_bus
 from wing.config import ModelCapabilities, ModelSpec
 from wing.event import SessionInitEvent, SessionStateChangedEvent, SyncSessionEvent
 from wing.event_bus import event_bus
@@ -39,11 +39,9 @@ def sm(root: Path) -> SessionManager:
 @pytest.fixture(autouse=True)
 def _clean_event_bus():
     """隔离 EventBus（全局单例），避免订阅跨测试串味。"""
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
     yield
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
 
 
 @pytest.fixture

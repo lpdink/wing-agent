@@ -11,12 +11,17 @@ from __future__ import annotations
 
 import pytest
 
-from wing.event import LLMCallMetricsEvent, ToolCallResultEvent
+from wing.event import (
+    LLMCallMetricsEvent,
+    ToolCallResultEvent,
+    UserMessageAcceptedEvent,
+)
 from wing.event_bus import event_bus
 from wing.gateway.projection import build_session_info
 from wing.schema import LLMUsage, ToolCall
+from wing.session.manager import SessionManager
 from wing.session.usage import UsageTracker
-from wing.store import SessionStore, SessionUsage
+from wing.store import FileSessionStore, SessionStore, SessionUsage
 from _support import materialize
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
@@ -248,17 +253,17 @@ async def test_events_of_other_sessions_are_ignored(runtime):
     first = materialize(runtime.create_session())
     second = materialize(runtime.create_session())
 
-    event_bus.emit(
-        LLMCallMetricsEvent(
-            session_id=first.session_id,
-            prompt_tokens=9,
-            completion_tokens=1,
-            cached_tokens=0,
-            first_chunk_rt_ms=1.0,
-            tokens_per_sec=1.0,
-            duration_ms=10,
-        )
+    event = LLMCallMetricsEvent(
+        session_id=first.session_id,
+        prompt_tokens=9,
+        completion_tokens=1,
+        cached_tokens=0,
+        first_chunk_rt_ms=1.0,
+        tokens_per_sec=1.0,
+        duration_ms=10,
     )
+    second.on_live_event(event)
+    event_bus.emit(event)
     assert first.usage.prompt_tokens == 9
     assert second.usage == SessionUsage()
 
@@ -310,25 +315,51 @@ async def test_persist_failure_keeps_the_live_ledger(
 
 
 @pytest.mark.asyncio
-async def test_failed_resume_leaves_no_subscription_and_no_accounting(runtime):
-    """覆盖校验失败的 resume 必须零残留：不注册、不订阅、不记账。
-
-    构造期订阅（而不是注册时激活）会把这条 400 路径变成资源泄漏——被放弃
-    的 Session 持有整份消息历史，却永远等不到 aclose 的退订。
-    """
+async def test_failed_resume_stays_out_of_the_working_set(runtime):
     session = materialize(runtime.create_session())
     sid = session.session_id
-    session.set_title("usage-test")  # 落一份 metadata：逐出后仍在磁盘上可见
+    session.set_title("usage-test")
     assert runtime.sm.evict(sid, reason="test")
     await runtime.sm.wait_teardowns()
-    before = event_bus.subscriber_count
 
     with pytest.raises(ValueError):
         runtime.sm.resume_session(sid, agent_override=_override(model_id="typo-model"))
 
-    assert event_bus.subscriber_count == before
-    # 被放弃的构造没有污染盘上记录：元数据原样（无 usage 记录）。
+    assert runtime.sm.get_session(sid) is None
+    event_bus.emit(UserMessageAcceptedEvent(session_id=sid, content="late"))
+    runtime.sm.flush_usage()
     assert _usage_of(session.store, sid) is None
+
+
+@pytest.mark.asyncio
+async def test_evicted_session_ignores_events_during_teardown(runtime):
+    session = materialize(runtime.create_session())
+    sid = session.session_id
+    assert runtime.sm.evict(sid, reason="test")
+    try:
+        event_bus.emit(UserMessageAcceptedEvent(session_id=sid, content="late"))
+        assert session.usage == SessionUsage()
+    finally:
+        await runtime.sm.wait_teardowns()
+
+
+@pytest.mark.asyncio
+async def test_retained_resumed_session_keeps_accounting(runtime, tmp_path):
+    original = materialize(runtime.create_session())
+    original.set_title("standalone resume")
+    sid = original.session_id
+    assert runtime.sm.evict(sid, reason="test")
+    await runtime.sm.wait_teardowns()
+    other_manager = SessionManager({"file": FileSessionStore(tmp_path / "other")})
+    other = other_manager.create_session()
+    resumed = SessionManager({"file": original.store}).resume_session(sid)
+    try:
+        event_bus.emit(UserMessageAcceptedEvent(session_id=sid, content="after resume"))
+        assert resumed.usage.user_messages == 1
+        assert other.usage == SessionUsage()
+    finally:
+        await resumed.aclose()
+        await other.aclose()
 
 
 @pytest.mark.asyncio
@@ -354,7 +385,7 @@ async def test_unexecuted_tool_calls_are_not_counted(runtime):
 
 @pytest.mark.asyncio
 async def test_closed_session_ignores_late_events(runtime):
-    """aclose 后事件不再记账（退订）——逐出后的残留事件不复活会话。"""
+    """直接关闭的会话即使还在工作集里，也忽略迟到的记账事件。"""
     session = materialize(runtime.create_session())
     await session.aclose()
 

@@ -2,9 +2,8 @@
 """
 wing/event_bus.py — 全局事件总线
 
-单例 EventBus，所有事件统一投递。
-维护路由表 (client_id → set of session_ids)，emit 时根据事件 session_id
-查路由表计算 EventTarget，注入到事件中供 Gateway 转发。
+单例 EventBus，所有事件统一投递。按 session_id 查找收件人，
+注入 EventTarget 供 Gateway 转发。
 
 设计约束：
   - 单例：全局唯一，被所有模块引用
@@ -18,8 +17,11 @@ wing/event_bus.py — 全局事件总线
 
 from __future__ import annotations
 
+from bisect import insort
 from collections.abc import Callable
+from itertools import count
 from time import perf_counter
+from weakref import ReferenceType, ref
 
 from wing.common.logger import log
 from wing.event import EVENT_TYPES, EventTarget, WingEvent
@@ -58,29 +60,24 @@ Subscriber = Callable[["WingEvent"], None]
 
 
 class EventBus:
-    """全局事件总线——单例。
+    """同步向订阅者投递事件，回调收到已定型的 event.target。
 
-    维护路由表 {client_id: set[session_id]}。
-    emit 时根据 event.scope + event.session_id 查路由表计算 EventTarget，
-    注入到 event.target 中供 subscriber（Gateway）转发。
-
-    route_attach / route_detach 是路由表的维护操作，不是事件。
-
-    subscriber callback 签名：Callable[WingEvent]
-    event.target 已被注入，callback 从 event.target 读取路由信息。
+    route_attach / route_detach 只维护路由。
     """
 
     def __init__(self) -> None:
         self._subscribers: list[Subscriber] = []
-        self._routing: dict[str, set[str]] = {}  # client_id → set of session_ids
+        self._sessions_by_client: dict[str, tuple[int, set[str]]] = {}
+        self._clients_by_session: dict[str, list[str]] = {}
+        self._client_order = count()
 
     def emit(self, event: "WingEvent") -> None:
         """投递事件：根据 scope 查路由表，计算 EventTarget，注入到 event.target。
 
         scope 由投递者指定：
-          - "session"：从 RequestContext 取 session_id，查路由表得到 client_ids，
+          - "session"：按 session_id（缺省取 RequestContext）查路由表，
             构造 EventTarget(scope="client", client_ids=[...])
-          - "global"：构造 EventTarget(scope="global)
+          - "global"：使用 EventTarget(scope="global")
           - "client"：投递者直接指定 client_ids
 
         Gateway 只看到 "global" 或 "client" + client_ids，不感知 session_id。
@@ -95,26 +92,14 @@ class EventBus:
         if ctx.session_id is not None and event.session_id is None:
             event.session_id = ctx.session_id
 
-        if event.target is None:
+        target = event.target
+        if target is None:
             event.target = EventTarget(scope="global", client_ids=[])
-            scope = "global"
-        else:
-            scope = event.target.scope
-
-        if scope == "session":
+        elif target.scope == "session":
             sid = event.session_id
-            client_ids: list[str] = []
-            if sid is not None:
-                for cid, sids in self._routing.items():
-                    if sid in sids:
-                        client_ids.append(cid)
-            event.target = EventTarget(scope="client", client_ids=client_ids)
-
-        elif scope == "global":
-            pass
-
-        elif scope == "client":
-            pass
+            clients = self._clients_by_session.get(sid) if sid is not None else None
+            # Pydantic 校验 client_ids 时复制列表，保持收件人快照与索引独立。
+            event.target = EventTarget(scope="client", client_ids=clients or [])
 
         started = perf_counter()
         for callback in self._subscribers:
@@ -128,6 +113,26 @@ class EventBus:
     def subscribe(self, callback: Subscriber) -> None:
         self._subscribers.append(callback)
 
+    def subscribe_weak[T](
+        self, owner: T, callback: Callable[[T, WingEvent], None]
+    ) -> None:
+        """owner 回收时自动退订，callback 以未绑定方法传入。"""
+        if getattr(callback, "__self__", None) is not None:
+            raise TypeError("subscribe_weak requires an unbound callback")
+
+        def dispatch(event: WingEvent) -> None:
+            if (current := owner_ref()) is not None:
+                callback(current, event)
+
+        def remove(_: ReferenceType[T]) -> None:
+            # GC 可能发生在 emit 回调内。替换列表让本轮迭代继续走完。
+            self._subscribers = [
+                sub for sub in self._subscribers if sub is not dispatch
+            ]
+
+        owner_ref = ref(owner, remove)
+        self.subscribe(dispatch)
+
     def unsubscribe(self, callback: Subscriber) -> None:
         try:
             self._subscribers.remove(callback)
@@ -135,32 +140,53 @@ class EventBus:
             log.warning(f"Attempted to unsubscribe unknown callback: {callback}")
 
     def route_attach(self, client_id: str, session_id: str) -> None:
-        self._routing.setdefault(client_id, set()).add(session_id)
+        route = self._sessions_by_client.get(client_id)
+        if route is None:
+            route = (next(self._client_order), set())
+            self._sessions_by_client[client_id] = route
+        _, sessions = route
+        if session_id in sessions:
+            return
+        sessions.add(session_id)
+        # EventTarget 的收件人顺序取决于各客户端首次入表的时刻。
+        insort(
+            self._clients_by_session.setdefault(session_id, []),
+            client_id,
+            key=lambda cid: self._sessions_by_client[cid][0],
+        )
 
     def route_detach(self, client_id: str, session_id: str) -> None:
-        if client_id in self._routing:
-            self._routing[client_id].discard(session_id)
-            if not self._routing[client_id]:
-                del self._routing[client_id]
+        route = self._sessions_by_client.get(client_id)
+        if route is None or session_id not in route[1]:
+            return
+        _, sessions = route
+        sessions.remove(session_id)
+        if not sessions:
+            del self._sessions_by_client[client_id]
+        self._detach_from_session(client_id, session_id)
 
     def route_detach_client(self, client_id: str) -> None:
-        self._routing.pop(client_id, None)
+        route = self._sessions_by_client.pop(client_id, None)
+        if route is not None:
+            for session_id in route[1]:
+                self._detach_from_session(client_id, session_id)
+
+    def _detach_from_session(self, client_id: str, session_id: str) -> None:
+        clients = self._clients_by_session[session_id]
+        clients.remove(client_id)
+        if not clients:
+            del self._clients_by_session[session_id]
 
     def subscribers_of(self, session_id: str) -> set[str]:
-        """订阅了指定 session 的 client_id 集合（逐出钉住判据）。
-
-        路由表里的 client 都是活跃连接（WS 断连时 `route_detach_client`
-        清理），因此"有人订阅"即"有人正在看"。
-        """
-        return {
-            client_id
-            for client_id, sessions in self._routing.items()
-            if session_id in sessions
-        }
+        """订阅了指定 session 的 client_id 集合（逐出钉住判据）。"""
+        return set(self._clients_by_session.get(session_id, ()))
 
     @property
     def routing_table(self) -> dict[str, set[str]]:
-        return dict(self._routing)
+        return {
+            client_id: sessions.copy()
+            for client_id, (_, sessions) in self._sessions_by_client.items()
+        }
 
     @property
     def subscriber_count(self) -> int:

@@ -1,4 +1,4 @@
-.PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
+.PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-eventbus-scale test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
 
 # ── README 演示素材 ───────────────────────────────────────────
 
@@ -9,7 +9,7 @@
 demo:
 	uv run python scripts/demo/record.py --release
 
-# ── 容量测量（手工、单机串行；不进 make test / CI 门禁）─────────
+# ── 容量阶梯扫描（手工、单机串行）───────────────────────────
 # 阶梯扫描 N 个并发活跃会话，采网关侧 CPU / RSS / fd / 投递延迟。读数是机器相关的，
 # 因此只做手工测量；口径、产物与已知边界见 scripts/capacity/README.md。
 # fd 软限先抬（每个会话约 4 个 fd）：抬不动时 run.py 会带可行动的错误退出，
@@ -24,6 +24,11 @@ capacity:
 
 capacity-selftest:
 	uv run python scripts/capacity/run.py --selftest
+
+# 独立 CI 规模门禁检查每事件成本的相对增长与总线订阅者基数。
+test-eventbus-scale:
+	uv run python scripts/capacity/microbench.py --selftest
+	uv run python scripts/capacity/microbench.py --case eventbus --check
 
 run:
 	cargo run

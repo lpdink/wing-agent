@@ -19,8 +19,9 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from _support import reset_event_bus
+
 from wing.db.database import Database
-from wing.event_bus import event_bus
 from wing.gateway.app import create_app
 from wing.wake import WakeService
 
@@ -73,11 +74,9 @@ def _client(wake: WakeService) -> httpx.AsyncClient:
 @pytest.fixture(autouse=True)
 def clean_event_bus():
     """EventBus 是全局单例：每个测试前后清空订阅（``install()`` 会往上挂 handler）。"""
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
     yield
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
 
 
 @pytest.fixture

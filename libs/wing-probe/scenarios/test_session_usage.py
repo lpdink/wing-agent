@@ -4,7 +4,7 @@
 turns）+ token（prompt / completion / cached）+ 时长（llm_time_ms /
 tool_time_ms）。本场景锚定四个面：
 
-- 数值正确：假 Provider 剧本给定 usage，API 与盘上逐字段相等；
+- 数值正确：假 Provider 给定 usage，WS 基线加增量与 API 和盘上逐字段相等；
 - 落盘：``metadata.json.usage`` 与 API 同值（回合收尾即落）；
 - release + resume：``/api/session/release`` 逐出后水合，累计从盘上延续；
 - 网关重启：``restart_gateway`` 后同一 session id 继续累计（跨进程延续）。
@@ -18,9 +18,7 @@ from __future__ import annotations
 
 import pytest
 
-from wing_probe import Probe, ToolCall, Turn
-from wing_probe.driver.session import Driver
-from wing_probe.provider.script import Usage
+from wing_probe import Driver, Probe, ToolCall, Turn, Usage
 
 MODEL = "probe/session-usage"
 
@@ -136,11 +134,34 @@ async def test_usage_accumulates_persists_and_survives_release_and_restart(
     assert released.get("released") is True, released
 
     await _driver(probe).http.subscribe(session.session_id, _driver(probe).client_id)
+    baseline = await session.watch.expect("sync_session")
+    assert baseline.data["usage"] == first
     assert await _usage(probe, session.session_id) == first
     result = await session.chat("second round")
     assert result.data["subtype"] == "success", result.data
 
     second = await _usage(probe, session.session_id)
+    since = baseline.index + 1
+    llm = [
+        event.data for event in session.timeline.events("llm_call_metrics", since=since)
+    ]
+    tools = [
+        event.data for event in session.timeline.events("tool_call_result", since=since)
+    ]
+    expected = dict(baseline.data["usage"])
+    expected["user_messages"] += len(
+        session.timeline.events("user_message_accepted", since=since)
+    )
+    expected["turns"] += len(session.timeline.events("turn_result", since=since))
+    expected["llm_calls"] += len(llm)
+    expected["tool_calls"] += sum("duration_ms" in event for event in tools)
+    expected["tool_time_ms"] += sum(event.get("duration_ms", 0) for event in tools)
+    expected["llm_time_ms"] += sum(event["duration_ms"] for event in llm)
+    for field in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+        expected[field] += sum(event[field] for event in llm)
+    assert second == expected
+    recorded = probe.history(session).metadata()
+    assert recorded is not None and recorded["usage"] == expected
     _assert_usage(
         second, messages=2, llm_calls=4, tool_calls=2, turns=2, tokens=_tokens(2)
     )

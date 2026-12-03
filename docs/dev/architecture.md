@@ -432,12 +432,13 @@ probe 的事实视图（`derive_flat_fields`）。
 记录，读出即零、不回填。它与 audit（`wing.db` 的 `audit_*` 追加行）链路**无关**：审计是进程级旁路遥测，
 本账本是会话自身的持久状态，两者不共享读写。
 
-- **记账来源 = 直播事件**：`Session` 订阅 EventBus，只认自己 session id 的
-  `user_message_accepted` / `llm_call_metrics` / `tool_call_result` /
-  `turn_result`。LLM 调用时长在 ReAct 层测量、工具执行时长在 `tool_executor`
-  测量，两者随既有事件携带（`duration_ms`；工具侧 `None` = 中断合成的结果，
-  不算一次执行）。账本因此与前端可见的增量严格同源——它就是「基线 +
-  可见事件之和」在服务端的同一份数。
+- **记账来源 = 直播事件**。`SessionManager` 订阅一次 EventBus，按 `session_id`
+  从工作集找到对应 `Session`，交给它处理 `user_message_accepted` / `llm_call_metrics` /
+  `tool_call_result` / `turn_result`。`user_message_committed` 走同一入口刷新会话列表。
+  LLM 调用时长在 ReAct 层测量、工具执行时长在 `tool_executor` 测量，两者随既有事件携带
+  （`duration_ms`；工具侧 `None` = 中断合成的结果，不算一次执行）。账本全量等于前端基线加直播增量。
+- **记账生命周期**。EventBus 弱引用 `SessionManager`。已注册的 `Session` 通过 `on_list_change`
+  绑定方法强引用管理器，因此调用方只保留会话句柄时也能继续记账。`detach()` 解除该绑定。
 - **落盘时机**：回合收尾（`turn_result`）、会话释放（`Session.aclose`）与网关
   退出（`lifespan` finally 的 `SessionManager.flush_usage`）是显式落盘点；
   回合中途另有 10s 节流的兜底，进程被硬杀时丢失窗口有界。写的是全量覆盖

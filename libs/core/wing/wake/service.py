@@ -127,6 +127,13 @@ class WakeService:
         self._installed = True
         log.info("wake service installed")
 
+    def uninstall(self) -> None:
+        """撤销 EventBus 事件订阅（幂等）。调度循环由 ``stop`` 停止。"""
+        if not self._installed:
+            return
+        event_bus.unsubscribe(self._on_event)
+        self._installed = False
+
     def start(self) -> None:
         """启动调度循环（幂等；需在运行中的事件循环内调用）。
 

@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 from wing.chain import TrackedList
 from wing.common.utils import InvalidInputError, require_utf8
@@ -63,7 +63,7 @@ from .usage import UsageTracker
 if TYPE_CHECKING:
     from wing.agent import WingAgent
     from wing.agent.inbox import InputRequestIds
-    from wing.event.base import AgentInfo, SessionStatus, WingEvent
+    from wing.event.base import AgentInfo, SessionStatus
 
     from .override import AgentOverride
     from .template import AgentTemplate
@@ -257,6 +257,15 @@ def validate_media_refs(
             )
 
 
+SessionLiveEvent = (
+    LLMCallMetricsEvent
+    | ToolCallResultEvent
+    | UserMessageCommittedEvent
+    | UserMessageAcceptedEvent
+    | TurnResultEvent
+)
+
+
 class Session:
     """有行为的 Session 对象。
 
@@ -285,7 +294,8 @@ class Session:
         # 构造时已在盘上，直接放行；新建会话在第一条用户消息到来前零落盘。
         self._materialized = store.exists(session_id)
         self._on_materialize = on_materialize
-        # 列表从存储重读元数据，写入成功后才通知。运行状态变更同步通知。
+        # 元数据写入成功或运行状态变更后通知列表。在场会话通过这个绑定方法
+        # 有意强引用 SessionManager，维持记账分派，直到 detach 解绑。
         self.on_list_change: Callable[[str], None] | None = None
         self._template_name: str | None = None
         # 模型身份三元组的引用词（内存态）：id 是唯一引用词，provider/name 是
@@ -324,14 +334,8 @@ class Session:
                 self._agent.provider_name, self._agent.model
             )
 
-        # 用量账本：以盘上记录为基线（resume 延续累计），由事件流增量记账
-        # （`_on_usage_event`）。**构造期不订阅**——订阅（`activate_usage`）跟随
-        # 「被 manager 接纳进工作集」这一步：构造与注册之间可能因覆盖校验失败
-        # 而中止，构造期订阅会把被放弃的会话永久钉在全局总线上（它持有整份
-        # 消息历史）。事件是账本与前端直播的唯一同源素材。
         self._usage = UsageTracker(self._metadata.usage, persist=self._persist_usage)
-        self._usage_subscription: Callable[[WingEvent], None] = self._on_usage_event
-        self._usage_attached = False
+        self._closed = False
 
         log.info(f"Session initialized: {session_id}")
 
@@ -442,16 +446,11 @@ class Session:
         只关闭本会话的 worker；provider 实例归共享池（其他会话共用、逐出
         不拆池）——agent 只持有 name，没有任何 client 所有权要终结。
 
-        内存态回收之外只做一件事：退订用量事件并做一次防御性的账本落盘——
-        正常路径此时已被封盘（`SessionManager.evict` 在摘除前同步落盘并
-        `detach`），这一次是 no-op；留着它只为兜住"未来有别的调用方不经
-        evict 直接收尾"的形状。消息日志已 append+fsync 落盘，元数据在该落
-        的时候已落——session 仍可经 resume 完整水合回来。
+        关闭后停止记账并做一次防御性的账本落盘，供直接调用 aclose 的路径使用。
+        `SessionManager.evict` 已在摘除前同步落盘并封盘。
         """
         await self._agent.shutdown()
-        if self._usage_attached:
-            self._usage_attached = False
-            event_bus.unsubscribe(self._usage_subscription)
+        self._closed = True
         self.flush_usage()
 
     def apply_agent_override(self, override: AgentOverride) -> None:
@@ -830,8 +829,8 @@ class Session:
 
         封的口径 = 三类写口：用量账本（``UsageTracker.seal``）、metadata
         （``_save_metadata``）、消息日志（``TrackedList.seal`` → 后端实例），外加
-        **物化回调**（置空 ``_on_materialize``：迟到的 ``post`` 不再写
-        ``session_catalog``，已摘除的 Session 也不再反向持有 SessionManager）。
+        **物化回调**（置空 ``_on_materialize``，封住迟到 ``post`` 的 ``session_catalog`` 写入）。
+        物化回调与列表通知（``on_list_change``）解绑后，Session 释放对 SessionManager 的引用。
         三者之外没有第四条落盘路径（``SessionStore`` 是全部持久状态的唯一所有者）。
         """
         self._detached = True
@@ -841,28 +840,9 @@ class Session:
         self._usage.seal()
         self._messages.seal()
 
-    def activate_usage(self) -> None:
-        """把用量账本挂上事件流（会话被接纳进工作集时由 SessionManager 调用）。
-
-        订阅跟随**在场**生命周期：注册（本方法，`SessionManager._register`）
-        → 逐出（`aclose` 退订）。幂等——重复激活只会退化成 no-op，不会让同
-        一批事件计两次。
-        """
-        if self._usage_attached:
-            return
-        self._usage_attached = True
-        event_bus.subscribe(self._usage_subscription)
-
-    def _on_usage_event(self, event: "WingEvent") -> None:
-        """用量账本的事件入口（EventBus 订阅；只记本会话的事件）。
-
-        记录口径与直播事件严格同源——账本全量 == 前端基线 + 可见增量之和，
-        `/api/session/info` 与 TUI 状态栏因此不会各自漂移。事件从 agent 的
-        sink 同步发出（同一事件循环），无并发窗口。
-
-        回合收尾（turn_result）是落盘点：这一轮的累计此刻完整，不等节流。
-        """
-        if event.session_id != self._session_id:
+    def on_live_event(self, event: SessionLiveEvent) -> None:
+        """经 SessionManager 按会话投递的直播事件，用于记账和刷新列表。"""
+        if self._closed or event.session_id != self._session_id:
             return
         if isinstance(event, LLMCallMetricsEvent):
             self._usage.record_llm_call(
@@ -885,6 +865,8 @@ class Session:
             self._metadata.last_turn_subtype = event.subtype
             self._usage.record_turn()
             self._usage.flush()
+        else:
+            assert_never(event)
 
     def _persist_usage(self, usage: SessionUsage) -> None:
         """把用量账本全量写回 metadata.usage 并落盘（best-effort）。

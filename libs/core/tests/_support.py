@@ -26,6 +26,7 @@ from wing.event import (
     ToolCallResultEvent,
     UserMessageAcceptedEvent,
 )
+from wing.event_bus import event_bus
 from wing.provider.anthropic import AnthropicProvider
 from wing.provider.openai import OpenAICompatProvider
 from wing.runtime import WingRuntime
@@ -41,6 +42,14 @@ from wing.schema import (
     ToolParam,
 )
 from wing.store.file import FileMessageLog
+
+
+def reset_event_bus() -> None:
+    """清空总线及会话管理器的订阅，仅用于不跨重置复用管理器的测试。"""
+    event_bus._subscribers.clear()
+    for client_id in event_bus.routing_table:
+        event_bus.route_detach_client(client_id)
+
 
 # ── 会话 / 上下文 ─────────────────────────────────────────────
 

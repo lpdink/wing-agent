@@ -2,7 +2,7 @@
 
 锚点：
 
-- 写点搭 ``_on_usage_event`` 的 ``TurnResultEvent`` 分支既有 flush 便车：回合收口
+- 写点搭 ``on_live_event`` 的 ``TurnResultEvent`` 分支既有 flush 便车：回合收口
   即落盘，每轮零新增写盘；
 - **顺序红线**：字段先于 ``record_turn()`` 写入——节流窗口到期时 ``_touch`` 会
   立刻落盘（随后的显式 ``flush()`` 因脏标记已清而是 no-op），字段晚写就只留在

@@ -38,6 +38,7 @@ class EventTarget(BaseModel):
 
     投递者设置 scope="session" + event.session_id → EventBus 查路由表 →
     计算出 client_ids → 输出 scope="client" + client_ids 供 Gateway 转发。
+    收件人按客户端进入路由表的次序排列。退订最后一个会话时移出表，下次订阅时重新入表。
 
     Gateway 只看到 "global" 或 "client" + client_ids，不感知 session_id。
     """
