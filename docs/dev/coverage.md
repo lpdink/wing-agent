@@ -131,7 +131,7 @@ runner 镜像里跑两侧——merge-base（基线）与 PR head——各跑一�
 0/1/3 行与 0/3/15 行——那是时序相关场景（唤醒、逐出、中断、帧扇出）的抖动，所以
 「不作结论」的门槛取 15 行。**这也正是它还不能当门禁的原因**：先把量级看清楚。
 
-**采集链路**（`make test-probe-cov` → `scripts/ci/probe_coverage.py`）有三件事，缺一件
+**采集链路**（`make test-probe-cov` → `scripts/ci/probe_coverage.py`）有四件事，缺一件
 就"跑过了没数据"：
 
 1. **子进程自动测量**：coverage ≥ 7.7 自带 `a1_coverage.pth`，只要
@@ -145,6 +145,8 @@ runner 镜像里跑两侧——merge-base（基线）与 PR head——各跑一�
    `-9`、仍不跑 lifespan ——**被测语义不变**；这条链路由
    `libs/wing-probe/tests/test_env_coverage.py` 钉在外部可观察量上（日志标记 / 退出码 /
    数据里真的有 `wing` 的行），并挡住三个模块间常量（环境变量名 / 信号）的漂移。
+4. **pytest worker 刷盘**：`pytest_sessionfinish` 在 xdist worker 发回完成消息前保存当前采集数据，
+   让合并阶段能读到 SDK 的执行记录。
 
 **成本**：整套 probe（12 核 / 678 用例）22s → 46s（≈2×，插桩跑的是网关启动那一整张
 导入图）；两侧各一遍 ≈2.5min（含基线侧 `uv sync` + worktree 物化）。数据文件合计约

@@ -14,6 +14,9 @@
 from __future__ import annotations
 
 import ast
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -146,3 +149,46 @@ async def test_stop_flushes_coverage_before_killing(
     assert any(name.endswith("/wing/gateway/server.py") for name in measured), (
         "the gateway's own modules are missing from the collected data"
     )
+
+
+def test_worker_flushes_coverage_before_reporting_completion(tmp_path: Path) -> None:
+    coverage = pytest.importorskip("coverage")
+    source = tmp_path / "observed.py"
+    source.write_text("observed = 42\n", encoding="utf-8")
+    directory = tmp_path / "raw"
+    directory.mkdir()
+    data_file = directory / ".coverage"
+    config = tmp_path / "coveragerc"
+    config.write_text(
+        f"[run]\ndata_file = {data_file}\nbranch = true\nparallel = true\nsource = {tmp_path}\n",
+        encoding="utf-8",
+    )
+    script = """\
+import os
+import runpy
+import sys
+from types import SimpleNamespace
+
+runpy.run_path(sys.argv[1])
+worker = SimpleNamespace(config=SimpleNamespace(workeroutput={}))
+runpy.run_path(sys.argv[2])["pytest_sessionfinish"](worker)
+os._exit(0)
+"""
+    env = dict(os.environ)
+    env.pop("COVERAGE_FILE", None)
+    env.update(COVERAGE_PROCESS_START=str(config), WING_PROBE_COVERAGE="1")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(source),
+            str(Path(__file__).parents[1] / "conftest.py"),
+        ],
+        env=env,
+        timeout=15,
+        check=True,
+    )
+    measured = coverage.Coverage(config_file=str(config))
+    measured.combine(strict=True)
+    assert measured.get_data().lines(str(source)) == [1]
