@@ -37,22 +37,34 @@ FRAME_KINDS = frozenset({"content", "thinking", "tool_call", "meta"})
 
 @dataclass(frozen=True)
 class SSEFrame:
-    """一个 SSE 帧：``data: {json}`` 或终止帧 ``data: [DONE]``。"""
+    """一个 SSE 帧：``data: {json}``、终止帧 ``data: [DONE]``，或原样文本 ``raw``。
+
+    ``raw`` 是剧本噪声（``Turn.noise``）的载体：一段原样写出的字节（注释行 /
+    非 JSON 载荷 / 无冒号行 / 未知事件类型 / 流中 error 事件）。它**不是**
+    ``data:`` 载荷帧，因此不进发射时刻账本（账本只数载荷帧，见
+    :class:`wing_probe.provider.server.FrameEmit`）。
+    """
 
     data: dict[str, Any] | None
     delay: float = 0.0
     kind: str = "meta"
     """通道标记（:data:`FRAME_KINDS` 之一）。"""
     event: str | None = None
+    raw: str | None = None
+    """原样文本（非 ``data:`` 载荷帧时使用；与 ``data`` 互斥）。"""
 
     def __post_init__(self) -> None:
         if self.kind not in FRAME_KINDS:
             raise ValueError(
                 f"unknown frame kind {self.kind!r}; expected one of {sorted(FRAME_KINDS)}"
             )
+        if self.raw is not None and self.data is not None:
+            raise ValueError("SSEFrame.raw cannot carry a data payload")
 
     @property
     def text(self) -> str:
+        if self.raw is not None:
+            return self.raw
         if self.data is None:
             return DONE_TEXT
         prefix = f"event: {self.event}\n" if self.event else ""
@@ -65,6 +77,11 @@ class SSEFrame:
 def done_frame() -> SSEFrame:
     """``data: [DONE]`` 终止帧。"""
     return SSEFrame(data=None)
+
+
+def noise_frames(turn: Turn) -> list[SSEFrame]:
+    """剧本噪声块 → 原样帧（``Turn.noise``；空 = 无帧，既有剧本逐字节不变）。"""
+    return [SSEFrame(data=None, kind="meta", raw=block) for block in turn.noise]
 
 
 def chunk_payload(
@@ -214,6 +231,9 @@ def stream_frames(
         SSEFrame(data=payload, delay=frame_delay(turn, index), kind=kind)
         for index, (kind, payload) in enumerate(payloads)
     ]
+    # 噪声块插在首帧（role 空帧）之后：此时响应头与流都已开始，最接近真实上游
+    # 在流中途吐出的杂音。既有剧本 noise 为空 ⇒ 帧序逐字节不变。
+    frames[1:1] = noise_frames(turn)
     frames.append(SSEFrame(data=None, delay=turn.delay))
     return frames
 
@@ -254,7 +274,14 @@ def tool_calls_wire(turn: Turn, *, turn_index: int) -> list[dict[str, Any]]:
 def anthropic_stream_frames(
     turn: Turn, *, turn_index: int, model: str, message_id: str
 ) -> list[SSEFrame]:
-    """Encode scripted text and tool calls for the Anthropic Messages stream."""
+    """Encode scripted thinking / text / tool calls for the Anthropic Messages stream.
+
+    块序与官方一致：``message_start``（带 usage）→ 可选的 ``redacted_thinking``
+    块（只有块起点/终点，无 delta）→ ``thinking`` 块（可带 ``signature_delta``）
+    → ``text`` 块 → 每工具一 ``tool_use`` 块（``input_json_delta`` 分片）
+    → ``message_delta``（usage 与 ``stop_reason``）→ ``message_stop``。
+    剧本噪声块（``Turn.noise``）插在 ``message_start`` 之后。
+    """
     usage = turn.resolved_usage
     events: list[tuple[str, dict[str, Any]]] = []
 
@@ -269,10 +296,19 @@ def anthropic_stream_frames(
             "role": "assistant",
             "model": model,
             "content": [],
-            "usage": {"input_tokens": usage.prompt_tokens, "output_tokens": 0},
+            "usage": {**usage.to_anthropic_wire(), "output_tokens": 0},
         },
     )
     index = 0
+    if turn.redacted_thinking is not None:
+        # 加密推理块：不透明黑盒（无 delta，payload 在块起点给出）。
+        add(
+            "content_block_start",
+            index=index,
+            content_block={"type": "redacted_thinking", "data": turn.redacted_thinking},
+        )
+        add("content_block_stop", index=index)
+        index += 1
     for block_type, chunks in (
         ("thinking", turn.reasoning_chunks()),
         ("text", turn.content_chunks()),
@@ -289,6 +325,15 @@ def anthropic_stream_frames(
                     kind="content" if block_type == "text" else "thinking",
                     index=index,
                     delta={"type": f"{block_type}_delta", block_type: chunk},
+                )
+            if block_type == "thinking" and turn.thinking_signature is not None:
+                add(
+                    "content_block_delta",
+                    index=index,
+                    delta={
+                        "type": "signature_delta",
+                        "signature": turn.thinking_signature,
+                    },
                 )
             add("content_block_stop", index=index)
             index += 1
@@ -320,18 +365,25 @@ def anthropic_stream_frames(
             "stop": "end_turn",
             "length": "max_tokens",
         }.get(turn.finish_reason, turn.finish_reason)
+        delta_usage: dict[str, Any] = {"output_tokens": usage.completion_tokens}
+        if turn.usage_in_delta:
+            # 代理风格：input 与缓存两项也随 message_delta 下发（官方版本只给
+            # output_tokens，完整 usage 在 message_start）。
+            delta_usage = {**usage.to_anthropic_wire()}
         add(
             "message_delta",
             delta={"stop_reason": stop_reason},
-            usage={"output_tokens": usage.completion_tokens},
+            usage=delta_usage,
         )
         add("message_stop")
-    return [
+    frames = [
         SSEFrame(
             data=data, delay=frame_delay(turn, index), kind=kind, event=data["type"]
         )
         for index, (kind, data) in enumerate(events)
     ]
+    frames[1:1] = noise_frames(turn)
+    return frames
 
 
 def completion_response(
@@ -364,11 +416,68 @@ def completion_response(
     }
 
 
+def anthropic_message_response(
+    turn: Turn, *, turn_index: int, model: str, message_id: str
+) -> dict[str, Any]:
+    """非流式 ``message`` 响应（Anthropic Messages API；压缩调用走这条路）。
+
+    块数组与流式路径同形（thinking / redacted_thinking / text / tool_use），
+    ``stop_reason`` 按协议词表映射，usage 用 Anthropic 口径（``input_tokens``
+    只是非缓存部分）。
+    """
+    usage = turn.resolved_usage
+    content: list[dict[str, Any]] = []
+    if turn.redacted_thinking is not None:
+        content.append({"type": "redacted_thinking", "data": turn.redacted_thinking})
+    if turn.thinking is not None:
+        content.append(
+            {
+                "type": "thinking",
+                "thinking": turn.thinking,
+                "signature": turn.thinking_signature or "",
+            }
+        )
+    if turn.text:
+        content.append({"type": "text", "text": turn.text})
+    for call_index, call in enumerate(turn.tool_calls):
+        try:
+            parsed = json.loads(call.argument_text)
+        except ValueError:
+            parsed = {}
+        content.append(
+            {
+                "type": "tool_use",
+                "id": resolve_call_id(
+                    call, turn_index=turn_index, call_index=call_index
+                ),
+                "name": call.name,
+                "input": parsed if isinstance(parsed, dict) else {},
+            }
+        )
+    stop_reason = {
+        "tool_calls": "tool_use",
+        "stop": "end_turn",
+        "length": "max_tokens",
+    }.get(turn.finish_reason, turn.finish_reason)
+    return {
+        "id": message_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": usage.to_anthropic_wire(),
+    }
+
+
 __all__ = [
     "DONE_TEXT",
     "FRAME_KINDS",
     "SSE_CONTENT_TYPE",
     "SSEFrame",
+    "anthropic_message_response",
+    "anthropic_stream_frames",
     "chunk_payload",
     "completion_response",
     "done_frame",

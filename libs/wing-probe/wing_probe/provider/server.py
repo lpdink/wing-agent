@@ -4,7 +4,8 @@
 
 - ``POST /v1/chat/completions``：``stream=true`` 走 SSE（见 ``sse.py``），
   ``stream=false`` 返回完整 message JSON（**压缩调用走非流式**，必须支持）；
-- ``POST /v1/messages``：Anthropic 流式文本与工具调用。
+- ``POST /v1/messages``：Anthropic 流式文本与工具调用；``stream=false`` 返回
+  Anthropic 非流式 ``message``（压缩调用在 Anthropic 协议下同样走非流式）。
 - ``POST /<prefix>/v1/chat/completions``（``path_prefixes`` 给定的每个前缀）：
   同一条处理链的第二入口——**附加 provider**（跨 provider 场景）的 base_url 指
   到这里，「这次调用打到哪个 provider」由请求留档的 ``path`` 判定。
@@ -43,6 +44,7 @@ from wing_probe.provider.script import (
 from wing_probe.provider.sse import (
     SSE_CONTENT_TYPE,
     SSEFrame,
+    anthropic_message_response,
     anthropic_stream_frames,
     completion_response,
     stream_frames,
@@ -279,11 +281,6 @@ class FakeProvider:
             self._emits_generation = self.requests.generation
         headers = {"x-request-id": f"probe-{logged.index}"}
 
-        if request.path.endswith(MESSAGES_PATH) and not logged.stream:
-            return _error_response(
-                501, "Anthropic probe requires streaming", code="unsupported"
-            )
-
         try:
             turn, turn_index = self.scripts.consume(model)
         except ScriptError as exc:
@@ -307,18 +304,27 @@ class FakeProvider:
         # 非流式也撑得住"响应未到"的窗口：压缩这类非流式调用没有分片可断，只靠
         # 首帧前的那一段等待（``first_delay`` 优先，其次 ``delay``）表达慢调用。
         delay = turn.first_delay if turn.first_delay is not None else turn.delay
+        delay = max(delay, turn.header_delay)
         if delay:
             await asyncio.sleep(delay)
-        return web.json_response(
-            completion_response(
+        anthropic = request.path.endswith(MESSAGES_PATH)
+        payload = (
+            anthropic_message_response(
+                turn,
+                turn_index=turn_index,
+                model=model,
+                message_id=f"msg-probe-{logged.index}",
+            )
+            if anthropic
+            else completion_response(
                 turn,
                 turn_index=turn_index,
                 model=model,
                 completion_id=completion_id,
                 created=created,
-            ),
-            headers=headers,
+            )
         )
+        return web.json_response(payload, headers=headers)
 
     async def _stream_turn(
         self,
@@ -344,7 +350,15 @@ class FakeProvider:
                 **headers,
             },
         )
-        await response.prepare(request)
+        if turn.header_delay:
+            # 响应头之前就等：客户端的首块超时（timeout_first_chunk）包住整个
+            # "请求到响应头"的窗口，因此这个相位才能触发它。等过了头也没人收
+            # （客户端已按超时断开）是常态，不是错误。
+            await asyncio.sleep(turn.header_delay)
+        try:
+            await response.prepare(request)
+        except ConnectionResetError:
+            return response
         if request.path.endswith(MESSAGES_PATH):
             frames = anthropic_stream_frames(
                 turn,
