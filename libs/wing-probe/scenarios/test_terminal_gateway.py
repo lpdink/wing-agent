@@ -22,7 +22,10 @@ from wing_probe import DriverHttpError, Probe
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_terminal_websocket_and_gateway_restart(probe: Probe) -> None:
+@pytest.mark.parametrize("action", ["restart", "close"])
+async def test_terminal_cleanup_of_background_job_groups(
+    probe: Probe, action: str
+) -> None:
     http = probe.driver_required.http
     terminal = (
         await http.request(
@@ -75,17 +78,20 @@ async def test_terminal_websocket_and_gateway_restart(probe: Probe) -> None:
                     await asyncio.sleep(0.05)
                 background = int(pid_file.read_text())
                 assert os.getpgid(background) != terminal["pid"]
-            await probe.restart_gateway()
-        ps = await asyncio.create_subprocess_exec(
-            "/bin/ps",
-            "-p",
-            str(background),
-            "-o",
-            "stat=",
-            stdout=asyncio.subprocess.PIPE,
-        )
-        status, _ = await ps.communicate()
-        assert status.strip() and not status.strip().startswith(b"Z")
+            if action == "restart":
+                await probe.restart_gateway()
+            else:
+                assert await http.request(
+                    "POST", "/api/terminal/close", body={"id": terminal["id"]}
+                ) == {"ok": True, "closed": True}
+                await ws.wait_closed()
+                assert (ws.close_code, ws.close_reason) == (1000, "terminal closed")
+        if action == "restart":
+            assert await _process_is_live(background)
+        else:
+            async with asyncio.timeout(5):
+                while await _process_is_live(background):
+                    await asyncio.sleep(0.05)
         with pytest.raises(ProcessLookupError):
             os.killpg(terminal["pid"], signal.SIGCONT)
         assert await probe.driver_required.http.request(
@@ -94,10 +100,19 @@ async def test_terminal_websocket_and_gateway_restart(probe: Probe) -> None:
     finally:
         if background is not None:
             with suppress(ProcessLookupError):
-                os.kill(background, signal.SIGTERM)
+                if os.getsid(background) == terminal["pid"]:
+                    os.kill(background, signal.SIGKILL)
         await probe.driver_required.http.request(
             "POST", "/api/terminal/close", body={"id": terminal["id"]}
         )
+
+
+async def _process_is_live(pid: int) -> bool:
+    ps = await asyncio.create_subprocess_exec(
+        "/bin/ps", "-p", str(pid), "-o", "stat=", stdout=asyncio.subprocess.PIPE
+    )
+    status, _ = await ps.communicate()
+    return bool(status.strip()) and not status.strip().startswith(b"Z")
 
 
 @pytest.mark.asyncio
