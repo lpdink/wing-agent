@@ -39,6 +39,7 @@ from wing.provider import RequestOptions
 from wing.provider.base import ModelProvider
 from wing.provider.pool import get_provider
 from wing.schema import CacheProbe, MediaRef, Message, Tool
+from wing.telemetry.errors import record_error
 
 from .diagnostics import _worker_frames
 from .event_sink import AgentEventSink
@@ -845,6 +846,7 @@ class WingAgent:
                 exc_info=exc,
             )
             return
+        record_error("worker", "died")
         log.error(
             f"worker 意外终止，重建消费者: session={self.session_id} "
             f"exception={type(exc).__name__ if exc is not None else '-'}",
@@ -876,6 +878,7 @@ class WingAgent:
 
     def _report_undead_worker(self, worker: asyncio.Task, *, notify: bool) -> None:
         """阶梯耗尽：worker 不响应取消——保留它（不重建），ERROR + notice。"""
+        record_error("worker", "undead")
         fut_waiter = getattr(worker, "_fut_waiter", None)
         log.error(
             f"interrupt: worker 在 {_INTERRUPT_MAX_CANCELS} 次取消后仍未终止；"
@@ -958,6 +961,7 @@ class WingAgent:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                record_error("worker", "turn_crash")
                 log.error(f"处理消息失败: {e}")
                 with self._sink.best_effort():
                     self._sink.error(f"处理消息失败：异常：{e}")

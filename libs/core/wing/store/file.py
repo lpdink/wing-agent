@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from contextlib import contextmanager
 from collections.abc import Collection
+from time import perf_counter
 from typing import Any, BinaryIO, Generator, Iterator
 
 from wing.common.fs import atomic_write_bytes, atomic_write_json
@@ -46,6 +47,15 @@ from wing.store.names import (
     validate_media_id,
 )
 from wing.store.records import first_user_title
+from wing.telemetry.errors import record_error
+from wing.telemetry.registry import registry
+
+_store_append = registry.histogram(
+    "wing_store_append_seconds", "Time to serialize and write a history append batch"
+)
+_store_written_bytes = registry.counter(
+    "wing_store_written_bytes_total", "UTF-8 bytes committed to history logs"
+)
 
 
 def _is_same_entry(candidate: Path, target: Path) -> bool:
@@ -113,6 +123,7 @@ class FileMessageLog(MessageLog):
                 f = open(hist, "rb")
             except FileNotFoundError as exc:
                 if offset is not None:
+                    record_error("store", "write_uncertain")
                     raise HistoryWriteUncertain(
                         "history is missing during recovery"
                     ) from exc
@@ -120,6 +131,7 @@ class FileMessageLog(MessageLog):
             size = os.fstat(f.fileno()).st_size
         with f:
             if offset is not None and size < offset:
+                record_error("store", "write_uncertain")
                 raise HistoryWriteUncertain("history ends before its recovery offset")
             remaining = size if offset is None else offset
             # Freeze the readable prefix before iterating without holding the writer lock.
@@ -153,10 +165,12 @@ class FileMessageLog(MessageLog):
           会把同一份数据再复制一遍。进程崩溃可能留下完整的批次前缀或截断行。
         """
         if self._sealed:
+            record_error("store", "sealed_drop")
             log.warning(f"Message log sealed ('{self._path.name}'), dropping append")
             return
         if not records:
             return
+        started = perf_counter()
         blobs = [json.dumps(r, ensure_ascii=False).encode("utf-8") for r in records]
         self._path.mkdir(parents=True, exist_ok=True)
         with open(self._path / self._HISTORY, "ab") as f:
@@ -168,6 +182,7 @@ class FileMessageLog(MessageLog):
                 try:
                     self._restore_tail(f, previous)
                 except OSError as exc:
+                    record_error("store", "write_uncertain")
                     raise HistoryWriteUncertain(
                         "history requires tail recovery"
                     ) from exc
@@ -181,6 +196,7 @@ class FileMessageLog(MessageLog):
                 try:
                     self._restore_tail(f, start)
                 except OSError as rollback_error:
+                    record_error("store", "write_uncertain")
                     raise HistoryWriteUncertain(
                         f"history append could not be rolled back at offset {start} "
                         "(write outcome unknown)"
@@ -190,6 +206,8 @@ class FileMessageLog(MessageLog):
                 raise
             with self._tails.lock:
                 self._tails.offsets.pop(self._path)
+        _store_append.observe(perf_counter() - started)
+        _store_written_bytes.inc(sum(len(blob) + 1 for blob in blobs))
 
     def requires_recovery(self) -> bool:
         """Return whether this store currently holds an in-process tail boundary."""
@@ -214,12 +232,14 @@ class FileMessageLog(MessageLog):
             return json.loads(path.read_text(encoding="utf-8"))
         except Exception as e:
             # 损坏的 aux 数据丢弃（删除后按"无值"处理）
+            record_error("store", "aux_corrupt")
             log.warning(f"Corrupted aux '{key}' at {path}, deleting: {e}")
             self.delete_aux(key)
             return None
 
     def write_aux(self, key: str, data: dict[str, Any]) -> None:
         if self._sealed:
+            record_error("store", "sealed_drop")
             log.warning(f"Message log sealed ('{self._path.name}'), dropping write_aux")
             return
         atomic_write_json(self._aux_path(key), data)
@@ -666,6 +686,7 @@ class FileSessionStore(SessionStore):
         safe_id = validate_session_id(session_id)
         live = self._root / safe_id
         if self.open_log(safe_id).requires_recovery():
+            record_error("store", "write_uncertain")
             raise HistoryWriteUncertain("history requires tail recovery before archive")
         if not live.is_dir():
             raise FileNotFoundError(f"session dir not found: {live}")

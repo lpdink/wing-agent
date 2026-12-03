@@ -65,7 +65,7 @@ from wing.gateway.routes._common import (
 from wing.common.utils import InvalidInputError, validate_session_id
 from wing.common.logger import log
 from wing.config import get_config
-from wing.context import CompactionAborted
+from wing.context import CompactionAborted, record_manual_compaction_failure
 from wing.event import SessionStatus
 from wing.media import file_too_large_message, sniff_image_mime, too_large_message
 from wing.agent import SessionBusyError
@@ -73,11 +73,18 @@ from wing.store import HistoryWriteUncertain
 from wing.request_context import session_context
 from wing.session.tags import validate_tag
 from wing.store.names import validate_file_name
+from wing.telemetry.registry import registry
 
 if TYPE_CHECKING:
     from wing.gateway.server import GatewayServer
 
 router = APIRouter(tags=["session"])
+_media_uploads = registry.counter(
+    "wing_media_uploads_total", "Successful media uploads"
+)
+_media_upload_bytes = registry.counter(
+    "wing_media_upload_bytes_total", "Bytes accepted in successful media uploads"
+)
 
 
 # ============================================================
@@ -313,6 +320,8 @@ async def upload_session_media(
         # 字节不合规（空 / 超限 / 非支持格式 / 尺寸不可解析）——输入问题 → 400。
         # 与 send 同一条窄捕获：写失败（OSError 等）是服务端故障，不在此拦。
         raise HTTPException(status_code=400, detail=str(e))
+    _media_uploads.inc()
+    _media_upload_bytes.inc(len(data))
     return MediaUploadResponse(ok=True, media=media)
 
 
@@ -796,6 +805,7 @@ async def compact_session(
                 timeout=1200.0,
             )
         except asyncio.TimeoutError:
+            record_manual_compaction_failure()
             raise HTTPException(status_code=504, detail="compact timed out (1200s)")
         except LookupError:
             raise HTTPException(status_code=404, detail="session not found")
@@ -806,6 +816,7 @@ async def compact_session(
         except RuntimeError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
+            record_manual_compaction_failure()
             log.error(f"compact failed: {e}")
             raise HTTPException(status_code=500, detail=f"compact failed: {e}")
 

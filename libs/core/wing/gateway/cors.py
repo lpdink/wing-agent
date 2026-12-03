@@ -46,7 +46,7 @@ CORS_EXPOSE_HEADERS = [
 
 
 def install_cors(app: FastAPI, origins: list[str], *, bound_loopback: bool) -> None:
-    """装配 CORS 中间件（**必须最外层**：预检不带凭据，不能先被鉴权拦下）。
+    """装配位于鉴权外侧的 CORS 中间件，直接应答无凭据的预检。
 
     ``origins`` 来自 ``gateway.cors.origins``——app 装配时读一次，属 **restart 域**
     （改完要重启网关；见 ``docs/dev/http-api.md``）。

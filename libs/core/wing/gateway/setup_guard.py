@@ -1,6 +1,6 @@
 # wing/gateway/setup_guard.py — setup mode 守门（配置不可用时的降级面）
 
-"""setup mode（配置不可用）下 HTTP 面的守门：只放行设置端点，其余一律 503。
+"""setup mode 下按白名单放行 HTTP 请求，其余一律 503。
 
 为什么需要它：网关降级启动后 ``server.runtime`` 只是一具「只服务保存事务」的替身
 （见 ``server.py`` 的 ``_SetupRuntime``），任何依赖真 runtime 的端点都无法工作。
@@ -10,7 +10,7 @@
 否则所有 503 都会被看成 setup mode），并给出人类可读的修复指引。
 
 **不是**鉴权层：修复模式的 loopback-only 判定住 ``auth.py``（``AuthMiddleware``
-在中间件栈的最外层，先于本中间件——非 loopback 在 setup mode 下任何路径都先吃 403）。
+先于本中间件——非 loopback 在 setup mode 下任何路径都先吃 403）。
 本中间件只做「放行 or 503」。
 """
 
@@ -26,10 +26,11 @@ from wing.config import ConfigProblem
 
 from .protocol import error_response
 
-#: setup mode 下**可用**的路径：修复配置所需要的最小集合。
+#: setup mode 下可用的修复与诊断路径。
 #: 其余一切（session / models / agents / commands / tools / system reload …）一律 503。
 SETUP_ALLOWED_PATHS: set[str] = {
     "/api/health",
+    "/metrics",
     "/api/settings/schema",
     "/api/settings/get",
     "/api/settings/status",

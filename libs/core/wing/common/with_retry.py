@@ -13,6 +13,31 @@ DEFAULT_MAX_RETRIES = 10
 DEFAULT_MAX_DELAY = 180.0
 
 
+_retry_observer: Callable[[str, Exception, bool], None] | None = None
+
+
+def set_retry_observer(observer: Callable[[str, Exception, bool], None] | None) -> None:
+    """Observe failed attempts just before backoff or final propagation."""
+    global _retry_observer
+    _retry_observer = observer
+
+
+def _notify_retry_observer(
+    subject: str | None, exc: Exception, *, exhausted: bool
+) -> None:
+    observer = _retry_observer
+    if observer is not None and subject is not None:
+        try:
+            observer(subject, exc, exhausted)
+        except Exception:
+            log.exception("Retry observer failed")
+
+
+def notify_retry_failure(subject: str, exc: Exception) -> None:
+    """Report an immediate final failure at an entry point that bypasses the retry loop."""
+    _notify_retry_observer(subject, exc, exhausted=True)
+
+
 def _emit_retry_event(
     attempt: int, max_retries: int, subject: str, exc: Exception, delay: float
 ) -> None:
@@ -78,6 +103,7 @@ async def _await_backoff(
     *,
     max_retries: int,
     subject: str,
+    observer_subject: str | None,
     exc: Exception,
     base_delay: float,
     max_delay: float,
@@ -89,6 +115,7 @@ async def _await_backoff(
     )
     delay = min(base_delay * (2**attempt), max_delay)
     _emit_retry_event(attempt, max_retries, subject, exc, delay)
+    _notify_retry_observer(observer_subject, exc, exhausted=False)
     await asyncio.sleep(delay)
 
 
@@ -98,8 +125,10 @@ def with_retry(
     max_delay: float | None = None,
     retry_on: tuple[type[Exception], ...] | None = None,
     label: str | None = None,
+    *,
+    observer_subject: str | None = None,
 ) -> Callable:
-    """指数退避重试装饰器 - 支持普通 async 函数和 async generators。
+    """指数退避重试。支持协程、异步生成器和返回异步迭代器的同步工厂。
 
     max_retries: 最大重试次数。为 None 时从被装饰实例的 config 读取
         (``self._config.max_retries``)，默认 10。
@@ -112,6 +141,7 @@ def with_retry(
         ``Exception``。用于只应重试特定语义错误的调用方——避免与外层
         （如 provider 的传输重试）叠加放大重试次数。
     label: 通知 / 日志里的可读主体名（如「模型生成」）；None 时用函数名。
+    observer_subject: observer 专用主体，仅显式指定时通知 observer。
     """
 
     def decorator(func: Callable) -> Callable:
@@ -132,14 +162,17 @@ def with_retry(
                         return await func(*args, **kwargs)
                     except Exception as e:
                         if not _should_retry(e, retry_on):
+                            _notify_retry_observer(observer_subject, e, exhausted=True)
                             raise
                         last_exc = e
                         if attempt == resolved_retries:
+                            _notify_retry_observer(observer_subject, e, exhausted=True)
                             raise last_exc
                         await _await_backoff(
                             attempt,
                             max_retries=resolved_retries,
                             subject=subject,
+                            observer_subject=observer_subject,
                             exc=e,
                             base_delay=base_delay,
                             max_delay=resolved_max_delay,
@@ -164,14 +197,17 @@ def with_retry(
                     return
                 except Exception as e:
                     if not _should_retry(e, retry_on):
+                        _notify_retry_observer(observer_subject, e, exhausted=True)
                         raise
                     last_exc = e
                     if attempt == resolved_retries:
+                        _notify_retry_observer(observer_subject, e, exhausted=True)
                         raise last_exc
                     await _await_backoff(
                         attempt,
                         max_retries=resolved_retries,
                         subject=subject,
+                        observer_subject=observer_subject,
                         exc=e,
                         base_delay=base_delay,
                         max_delay=resolved_max_delay,

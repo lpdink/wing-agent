@@ -1,6 +1,6 @@
 # wing/metrics — 用量统计：审计流水 + 会话目录的只读聚合
 """``GET /api/usage`` 的领域层：把 ``audit_*`` 流水与 ``session_catalog`` 目录投影成
-「同一组度量 × 一个维度」。
+「同一组度量 × 一个维度」。Prometheus 指标暴露面（``GET /metrics``）见 :mod:`wing.telemetry`。
 
 分工：
 

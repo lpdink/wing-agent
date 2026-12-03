@@ -24,9 +24,9 @@ GatewayClient(WS) + ApiClient    · auth（opt-in）            ├─ ContextMa
 `boot.ok` 为真 ⇒ 正常模式（建 `WingRuntime`、注册逐出 / 归档 job、加载 hooks / prompt commands）；否则
 **降级启动 = setup mode**。
 
-- **setup mode 只服务修复所需的最小面**：`/api/health` 与四个设置端点（+ `/api/shutdown` /
-  `/openapi.json` / `/docs` / `/redoc`），其余一律 **503 `error="setup_mode"`**；`/ws` 在 accept 之前
-  以 1013 关闭；鉴权收紧为 **loopback-only 免 key**（非 loopback 403）。
+- **setup mode** 仅放行[HTTP API 中列出的路径](http-api.md#配置不可用时的降级面setup-mode)，
+  其余 HTTP 请求返回 **503 `error="setup_mode"`**。`/ws` 在 accept 之前以 1013 关闭。
+  鉴权收紧为 **loopback-only 免 key**（非 loopback 403）。
 - **`server.runtime` 恒非 Optional**：setup mode 下是只服务保存事务的替身（其余访问 →
   `SetupModeError` → 503 安全网），所以路由层没有一处 Optional 分支。
 - **就地转入正常模式**：`POST /api/settings/set` 写出一份合法配置后调

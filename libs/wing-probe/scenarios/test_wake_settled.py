@@ -25,6 +25,7 @@ import pytest
 
 from wing_probe import Probe, ToolCall, Turn
 from wing_probe.driver.session import Session
+from wing_probe.metrics_text import parse
 
 MANAGER_MODEL = "probe/wake-settled-manager"
 SCHEDULER_MODEL = "probe/wake-settled-scheduler"
@@ -166,6 +167,9 @@ async def test_a_middle_layer_with_live_work_does_not_wake_its_parent(
 
     held = await _wake_row(probe, to_manager["id"])
     assert (held["state"], held["fire_count"]) == ("active", 0), held
+    scrape, body = await probe.driver_required.http.request_raw("GET", "/metrics")
+    assert scrape.status == 200, scrape.render()
+    assert parse(body.decode("utf-8")).value("wing_wake_held_total") == 1
     # 观察窗口内前提始终成立（不是"executor 恰好已经跑完了"）
     assert await _status(probe, executor.session_id) == "working"
 

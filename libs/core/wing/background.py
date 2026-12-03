@@ -25,6 +25,23 @@ from dataclasses import dataclass
 from typing import Any
 
 from wing.common.logger import log
+from wing.telemetry.registry import registry
+
+_job_failures = registry.counter(
+    "wing_background_job_failures_total",
+    "Background job executions that failed",
+    ("job",),
+)
+_job_duration = registry.gauge(
+    "wing_background_job_duration_seconds",
+    "Duration of the latest job execution",
+    ("job",),
+)
+_job_last_success = registry.gauge(
+    "wing_background_job_last_success_timestamp_seconds",
+    "Unix timestamp of the latest successful job execution",
+    ("job",),
+)
 
 JobCallback = Callable[[], Awaitable[Any] | None]
 """周期 job 的形态：同步函数或协程函数（返回值忽略）。"""
@@ -171,9 +188,16 @@ class BackgroundScheduler:
                 continue
             # 先排下一次（即使本次失败也不进入忙循环）
             job.next_run = now + job.interval
+            started = time.perf_counter()
             try:
                 result = job.callback()
                 if inspect.isawaitable(result):
                     await result
             except Exception:
+                duration = time.perf_counter() - started
+                _job_failures.inc(job=job.name)
                 log.exception(f"Background job '{job.name}' failed")
+            else:
+                duration = time.perf_counter() - started
+                _job_last_success.set(time.time(), job=job.name)
+            _job_duration.set(duration, job=job.name)

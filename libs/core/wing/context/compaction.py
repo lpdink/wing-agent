@@ -7,10 +7,12 @@
 """
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from wing.common.logger import log
 from wing.provider.base import ModelProvider
 from wing.schema import LLMResponse, LLMUsage, Message, Tool, ToolCall
 
@@ -419,6 +421,8 @@ class Compactor:
         tools: list | None = None,
         instruction: str | None = None,
         options: "RequestOptions | None" = None,
+        *,
+        on_usage: Callable[[LLMUsage], None] | None = None,
     ) -> LLMResponse:
         """执行压缩。
 
@@ -437,6 +441,8 @@ class Compactor:
         prompt cache key；thinking / effort 开关与主调用同口径）——provider
         无状态化后不再有「实例自带会话状态」可言，compact 请求的缓存亲和
         与开关一致性全靠它。
+
+        ``on_usage`` 在取得最终响应后、校验摘要前同步调用一次。没有响应时不调用。
 
         instruction 是用户通过 /compact <侧重> 下发的压缩侧重指令
         （仅手动压缩传入；后台自动压缩不带）。条件渲染：存在则插入
@@ -477,6 +483,11 @@ class Compactor:
 
         if response is None:
             response = LLMResponse(content="")
+        elif on_usage is not None:
+            try:
+                on_usage(response.usage)
+            except Exception:
+                log.exception("Compaction usage callback failed")
 
         summary = strip_compact_tags(
             self._extract_compact_result(response.content or "")

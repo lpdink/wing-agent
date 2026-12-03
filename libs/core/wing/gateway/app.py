@@ -18,6 +18,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
 
 from wing.common.logger import install_loop_exception_logger
+from wing.gateway import metrics as gateway_metrics
 from wing.gateway.auth import AuthMiddleware, LOOPBACK_HOSTS
 from wing.gateway.cors import install_cors
 from wing.gateway.openapi import OPENAPI_METADATA
@@ -91,6 +92,7 @@ def create_app(server: GatewayServer) -> FastAPI:
     """
 
     terminals = TerminalService()
+    loop_lag_sampler = gateway_metrics.LoopLagSampler()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
@@ -101,9 +103,11 @@ def create_app(server: GatewayServer) -> FastAPI:
         """
         install_loop_exception_logger()
         server.start_background()
+        loop_lag_sampler.start()
         try:
             yield
         finally:
+            await loop_lag_sampler.stop()
             await terminals.shutdown()
             # 在场会话的用量账本先落盘（回合收尾之外的兜底：回合进行中进程
             # 退出也不丢最后一次累计）；setup mode 下没有会话（runtime 是替身）。
@@ -132,15 +136,14 @@ def create_app(server: GatewayServer) -> FastAPI:
 
     app.state.server = server
     app.state.terminals = terminals
-    # 中间件顺序（Starlette：``add_middleware`` 是 ``user_middleware.insert(0, …)``，
-    # 即**后 add 的在外层**）。AuthMiddleware 必须在最外层（只有 CORS 比它更外）：
-    # 修复模式的 loopback 判定要**先**发生——setup mode 下非 loopback 的任何路径都先
-    # 吃 403，loopback 才轮到守门中间件决定「放行 or 503」。
-    # CORS 最外一层：预检请求不带凭据，必须就地应答（不能被鉴权拦下）；loopback
-    # 来源只在网关自身绑 loopback 时默认放通（远端可达的部署要显式写 origins）。
+    app.state.loop_lag_sampler = loop_lag_sampler
+    gateway_metrics.install()
+    # Starlette 后 add 的在外层。HTTP 计量在最外层，覆盖预检和鉴权拒绝。
+    # CORS 在鉴权外侧应答无凭据预检。鉴权先于 setup 守门检查 loopback。
     app.add_middleware(SetupGuardMiddleware)
     app.add_middleware(AuthMiddleware)
     install_cors(app, server.cors_origins, bound_loopback=server.host in LOOPBACK_HOSTS)
+    app.add_middleware(gateway_metrics.HttpMetricsMiddleware)
     _register_error_handlers(app)
     register_routes(app)
 

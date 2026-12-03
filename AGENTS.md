@@ -22,7 +22,7 @@ Monorepo：Python agent runtime（`libs/core/wing/`，pip 包 `wing-gateway`）+
 ```
 
 - **四种前端形态，同一个二进制**：TUI（默认，human-in-the-loop）；stdio（`wing -p`，headless，Claude Code 兼容 NDJSON——把 `wing` alias 为 `claude` 即可接入外部编排器）；ACP（`wing acp`，stdio 上的 Agent Client Protocol v1 agent 服务端，桥接本机网关供 Zed / omnigent 等驱动）；编排 CLI（`wing run/wait/ps/info/usage/tail/head/release` 后台任务，`wing watch/wake` 会话唤醒，`wing start/stop/status` 网关生命周期）。
-- **协议**：HTTP 承载生命周期 / 查询 / 变更（47 个 RPC 端点）；WebSocket（`/ws`）承载实时 ReAct 事件流、会话列表推送与客户端上行帧（message / Ask 回答 / tool_call_result）。会话创建与 WS 握手解耦：先 HTTP 建会话，再订阅事件。`/ws/term` 单独承载 PTY 字节与终端控制帧。API key 鉴权在网关 opt-in（HTTP header/query · WS header/query），TLS 交给反向代理。CORS 默认放通 loopback 来源（外部来源走 `gateway.cors.origins`；推荐同源部署）。
+- **协议**：HTTP 承载生命周期 / 查询 / 变更（48 个端点，含 `GET /metrics`）；WebSocket（`/ws`）承载实时 ReAct 事件流、会话列表推送与客户端上行帧（message / Ask 回答 / tool_call_result）。会话创建与 WS 握手解耦：先 HTTP 建会话，再订阅事件。`/ws/term` 单独承载 PTY 字节与终端控制帧。API key 鉴权在网关 opt-in（HTTP header/query · WS header/query），TLS 交给反向代理。CORS 默认放通 loopback 来源（外部来源走 `gateway.cors.origins`；推荐同源部署）。
 - **持久化**：`SessionStore` 是会话全部持久状态（metadata、混合 message/event 日志、aux）的唯一所有者；后端 `file`（默认，`~/.wing/core/sessions/`）与 `memory`（进程内）。`TrackedList` 是纯内存链拓扑引擎（uuid/parentUuid），I/O 全部委托 `MessageLog`；SQL 后端是增量实现，非架构改动。
 - **模型调用**：`provider/` 隔离协议差异（OpenAI 兼容 / Anthropic），ReAct 循环对协议无感知；provider 实例无状态、归全进程共享池（`provider/pool.py`），会话级参数（session id 缓存亲和 / media / thinking）经 `RequestOptions` 每次调用注入。
 
@@ -71,6 +71,13 @@ libs/core/wing/
 │   ├── measures.py                  度量词表（10 个整数）+ 行 / 窗口值类型（纯函数）
 │   ├── report.py                    查询编排：窗口 → 各维度的行 → wire 投影
 │   └── catalog.py                   session_catalog 的写入与启动回填（派生投影）
+├── telemetry/                       进程内 Prometheus 指标（L2）
+│   ├── registry.py                  指标类型、进程注册表与基数护栏
+│   ├── exposition.py                Prometheus text 0.0.4 渲染
+│   ├── events.py                    终结事件与 LLM 重试结果的指标记录器
+│   ├── errors.py                    错误词表与计数入口
+│   ├── usage.py                     Provider token 指标增量值域
+│   └── process.py                   macOS / Linux 进程、主机与磁盘读数
 ├── background.py                    BackgroundScheduler — 周期任务宿主（逐出 / 自动归档 / 会话目录回填）
 ├── config/                          配置包：Config 模型 + WING_HOME 解析（公共 API 经 __init__ re-export）
 │   ├── models.py                    配置模型 + resolve_model_capabilities / resolve_model_display_name
@@ -162,10 +169,11 @@ libs/core/wing/
     ├── projection.py                领域 → 协议响应投影（session info / branches）
     ├── session_list.py              WS 会话列表订阅、变更合并与连接代号
     ├── protocol/                    协议模型包（消费方从包根 import）：ws · session · system · settings · wake · usage · errors
+    ├── metrics.py                   网关指标装配、HTTP 计时与 event loop lag 采样
     ├── openapi.py                   OpenAPI 元数据
     ├── workspace/                   只读工作区文件浏览（自含子包，拆 Gateway 可带走）：service · protocol · routes（4 个端点）
     ├── terminal/                    Web 终端：pty（I/O 与收尾）· history（有界回放）· service（注册表与 viewer）· routes（3 个 HTTP + `/ws/term`）
-    └── routes/                      session(24) · system(6) · settings(4) · wake(3) · usage(1) · tools(1) · health(1) · ws（事件传输 + 上行帧）· _common（取 server / 客户端 id / 会话存在性 / 上传预检的机械样板）
+    └── routes/                      session(24) · system(6) · settings(4) · wake(3) · usage(1) · tools(1) · health(1) · metrics(1) · ws（事件传输 + 上行帧）· _common（取 server / 客户端 id / 会话存在性 / 上传预检的机械样板）
 ```
 
 ### 前端：`crates/wing/src/`（Rust，TUI + stdio + ACP + 编排 CLI）
@@ -305,7 +313,7 @@ crates/wing/src/
 - `crates/wing-math/` — LaTeX 数学子集 → 终端字符网格（借鉴内联 `term-maths` + `rust-latex-parser`，附出处/许可）：窄接口 `render_inline` / `render_display` / `render_block`，`None` = 「不该由引擎渲染，请显示源码」。接线（事件、定界符归一化、降级）在 `crates/wing/src/render/markdown/math.rs` → [docs/dev/tui-rendering.md](docs/dev/tui-rendering.md) 第二节·五。
 - `libs/wing-sdk/wing_sdk/` — Python 远程工具宿主 SDK：`host.py`（装饰器注册 + WS 循环）、`http_client.py`、`schema.py`、`tools/`（Bash/Read/Write/Edit/Glob/Grep，workspace-bound）。
 - `assets/` — 品牌与演示素材（README 页头 banner 明暗两版、站姿 mascot SVG、社交预览 PNG、README 的 demo/速度 GIF）：SVG 由 `examples/export_logo.rs` 从欢迎屏的同一份像素网格导出，README 的 GIF 由 `scripts/demo/`（假 Provider 喂真 TUI，`make demo`）录制后挂在 `readme-assets` rolling release 上（不进 git），性能数字由 `scripts/demo/latency.py` 现量 —— 不会漂移 → [scripts/demo/README.md](scripts/demo/README.md)。
-- `libs/wing-probe/` — 确定性集成测试基础设施（假 Provider + driver + observer 断言库）：`wing_probe/`（env / provider / driver / watch / history / files / toolhost）、`scenarios/`（整机断言场景）、`tests/`（基础设施自测）。**禁止 import `wing`**（AST 门禁强制；允许 `wing_sdk`），一切经公开 HTTP / WS 协议 → [docs/dev/probe-testing.md](docs/dev/probe-testing.md)。
+- `libs/wing-probe/` — 确定性集成测试基础设施（假 Provider + driver + observer 断言库）：`wing_probe/`（env / provider / driver / watch / history / files / toolhost / metrics_text）、`scenarios/`（整机断言场景）、`tests/`（基础设施自测）。**禁止 import `wing`**（AST 门禁强制；允许 `wing_sdk`），一切经公开 HTTP / WS 协议 → [docs/dev/probe-testing.md](docs/dev/probe-testing.md)。
 - `scripts/perf/` — PR 级性能回归测量（merge-base 交错 A/B：criterion 子集 / TUI 显示延迟 / gateway socket 套件 → sticky comment；`.github/workflows/perf.yml` 在 PR 上跑并评论，纯报告不做门禁）→ [docs/dev/perf-testing.md](docs/dev/perf-testing.md)。
 - `scripts/capacity/` — 容量测量（手工、不进 CI）：N 个并发会话的阶梯扫描 + 网关侧 CPU / RSS / fd / 投递延迟采样，产出 `run.json` + `report.md`；五种负载形态（纯流式 / 工具循环 / 空转 / 水合 / 混合）与四态判据在工具内 → [docs/dev/capacity.md](docs/dev/capacity.md)。
 - 测试目录：`libs/core/tests/`（后端 pytest，130+ 个测试文件 + `conftest.py`（fixture）+ `_support.py`（跨文件 helper））、`libs/wing-sdk/tests/`。
@@ -327,6 +335,7 @@ AGENTS.md 保持高信息密度总览；机制级细节去 `docs/dev/`（中文�
 | [`docs/dev/cache-accounting.md`](docs/dev/cache-accounting.md) | 缓存账本（KV 前缀缓存）：分段表（谁产 label）、账本位置与上界、理论命中率定义、verdict / blame / avoidable 全表（每条结论落到「我能避免 / 该报 bug / 什么都不用做」）、降级与排错手册、回滚 |
 | [`docs/dev/compaction.md`](docs/dev/compaction.md) | 上下文压缩：自动（early）压缩的双阈值与 **切点 = 触发那次测量覆盖的前缀**（换入只能替换被摘要过的区间）、pending 状态机与换入语义、手动压缩（全量 + 侧重指令）的**准入矩阵**、与 turn 的互斥（inbox 取出口闸门）、可中断、TUI 交互守卫与测试面 |
 | [`docs/dev/usage.md`](docs/dev/usage.md) | 用量统计：数据来源（`audit_*` + `session_catalog`）、`GET /api/usage` 契约与各维度、10 个度量的口径与可归因性、一天与时区、根/子会话软机制、`wing usage` 命令面（热力图分档 / 7 个 `--by` / 仪表盘五段）与 `wing info` 的用量块、与 `wing cache` / 会话账本的口径差异、回填与历史起点、增长与保留、已知缺口、排错 |
+| [`docs/dev/observability.md`](docs/dev/observability.md) | Prometheus 暴露端点、指标口径与采集边界 |
 | [`docs/dev/http-api.md`](docs/dev/http-api.md) | 完整 HTTP 端点表 + WebSocket 协议 + 鉴权 |
 | [`docs/dev/terminal.md`](docs/dev/terminal.md) | Web 终端的 HTTP / WS、PTY 生命周期、输入背压、回放、Origin 与部署边界 |
 | [`docs/dev/glossary.md`](docs/dev/glossary.md) | 核心概念速查：SessionStore / MessageLog / TrackedList、工具命名空间、prompt 命令、压缩等 |

@@ -10,8 +10,8 @@
 - ``base: str | None = None``：显式 ``null`` 与缺键都表示「跳过指纹检查」（CLI ``--force``）。
 - ``SettingProblem.kind`` 是**字符串**：``ProblemKind`` 序列化为它的 value；未知种类
   前端必须容忍（它只用于展示与排序），所以这里不做枚举。
-- ``setup_mode`` 是**真值**：网关是否正以降级态运行（配置不可用时也活着，只服务设置端点）。
-  因此 ``valid`` 的口径是 ``valid == (not setup_mode and 无 problem)``——降级态恒 false。
+- ``setup_mode`` 表示网关处于降级态，请求按 ``setup_guard.py`` 的白名单放行。
+  ``valid`` 的口径是 ``valid == (not setup_mode and 无 problem)``，降级态恒 false。
 """
 
 from __future__ import annotations

@@ -7,13 +7,14 @@ Agent react loop 期间产生的事件：文本、推理、工具调用、指标
 from __future__ import annotations
 
 import uuid as _uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from wing.schema import MediaRef, usage_wire
 
-from .base import WingEvent
+from .base import EventTarget, WingEvent
 
 if TYPE_CHECKING:
     from wing.schema import Message, ToolCall
@@ -163,6 +164,15 @@ class LLMCallMetricsEvent(WingEvent):
     """分叉处的段 label（如 `skills:pdf-tools`）。空串 = 本次没有分叉。"""
 
 
+class LLMCallFinishedEvent(WingEvent):
+    """Process-local stop reason from a completed attempt that reported usage."""
+
+    type: Literal["llm_call_finished"] = "llm_call_finished"
+    persist: ClassVar[bool] = False
+    target: EventTarget = Field(default_factory=lambda: EventTarget(scope="client"))
+    stop_reason: str | None = None
+
+
 #: 用户在提问面板选 Cancel 时前端回写的哨兵内容（提问协议的一部分，不是展示文案）。
 #: 各工具自己决定归宿：AskUserQuestion 翻译成取消说明，Bash 确认按「拒绝执行」收场。
 #: 哨兵原文不会透传给模型。
@@ -246,8 +256,20 @@ class AskSettledEvent(WingEvent):
     answer: str | None = None
 
 
+@dataclass(frozen=True)
+class TurnCompletion:
+    subtype: str
+    rounds: int
+    input_committed_at: float | None = (
+        None  # Monotonic clock after the first input commits.
+    )
+    duration_seconds: float | None = None
+
+
 class DoneEvent(WingEvent):
     type: Literal["done"] = "done"
+    turn: TurnCompletion | None = Field(default=None, exclude=True)
+    """In-process outcome. Worker recovery can emit done without a completed turn."""
 
 
 class TurnStartedEvent(WingEvent):

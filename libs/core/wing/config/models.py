@@ -835,6 +835,18 @@ class CorsConfig(BaseModel):
     )
 
 
+class MetricsConfig(BaseModel):
+    enabled: bool = S(
+        doc="是否开放 Prometheus 指标端点",
+        notes=(
+            "仅控制指标暴露，采集始终开启。设为 false 时 /metrics 返回 404。"
+            "鉴权跟随 gateway.auth；setup mode 下仍可通过本机访问。"
+        ),
+        apply=ApplyScope.HOT,
+        default=True,
+    )
+
+
 class GatewayConfig(BaseModel):
     host: str = S(
         doc="监听地址",
@@ -855,6 +867,11 @@ class GatewayConfig(BaseModel):
         doc="跨源访问（异机 Web 前端）",
         apply=ApplyScope.RESTART,
         default_factory=CorsConfig,
+    )
+    metrics: MetricsConfig = S(
+        doc="Prometheus 指标暴露配置",
+        apply=ApplyScope.HOT,
+        default_factory=MetricsConfig,
     )
     remote_tool_timeout: float = S(
         doc="远程工具调用总超时（秒）",

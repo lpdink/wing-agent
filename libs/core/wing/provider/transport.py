@@ -157,9 +157,11 @@ async def lines_with_idle_timeout(
                 f"{context}: no data for {timeout:.0f}s after response header — "
                 f"treating the stream as stalled"
             )
-            raise TimeoutError(
+            error = TimeoutError(
                 f"{context} stalled: no data for {timeout:.0f}s after response header"
-            ) from None
+            )
+            error.__dict__["error_class"] = "stream_idle"
+            raise error from None
         yield line
 
 
@@ -194,6 +196,8 @@ class ProviderStreamError(Exception):
     绝不作为成功 turn 提交。
     """
 
+    error_class = "stream_error"
+
     def __init__(self, data: dict) -> None:
         self.data = data
         err = data.get("error") or {}
@@ -209,6 +213,26 @@ async def raise_with_body(resp: httpx.Response) -> None:
     raise ProviderHTTPError(resp.status_code, str(resp.url), resp.text)
 
 
+async def open_stream(
+    client: httpx.AsyncClient, request: httpx.Request, timeout: float
+) -> httpx.Response:
+    try:
+        response = await asyncio.wait_for(
+            client.send(request, stream=True), timeout=timeout
+        )
+    except TimeoutError:
+        message = (
+            f"LLM response header timeout after {timeout}s "
+            f"(no response to the streaming request)"
+        )
+        log.error(message)
+        error = TimeoutError(message)
+        error.__dict__["error_class"] = "header_timeout"
+        raise error
+    await raise_with_body(response)
+    return response
+
+
 async def await_post(
     post: Callable[[], Awaitable[httpx.Response]], timeout: float
 ) -> httpx.Response:
@@ -217,5 +241,7 @@ async def await_post(
         await raise_with_body(response)
     except TimeoutError:
         log.error(f"LLM request timeout after {timeout}s")
-        raise TimeoutError(f"LLM request timeout after {timeout}s")
+        error = TimeoutError(f"LLM request timeout after {timeout}s")
+        error.__dict__["error_class"] = "total_timeout"
+        raise error
     return response

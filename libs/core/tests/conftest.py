@@ -6,8 +6,7 @@
   - WING_HOME 每个测试一个临时目录（见 `_isolate_wing_home`），审计行（wing.db）
     因此绝不落进开发者真实目录；
   - 自动 mock config，避免加载真实 config.yaml（可能使用旧格式）
-  - 显式安装内置工具注册与审计订阅（`_install_wing`，见下）——
-    顶层 `wing/__init__` 已无 import 副作用。
+  - 显式装配内置工具、审计和遥测（`_install_wing`）。
 """
 
 import logging
@@ -66,14 +65,17 @@ def _install_wing() -> None:
 
     顶层 `wing/__init__` 不做 import 副作用；测试大量直接构造
     SessionManager / AgentTemplate（不经 WingRuntime），必须在此完成与
-    `WingRuntime.__init__` 相同的两件事：
-      - `import wing.tools`：装饰器注册内置工具；
-      - `wing.audit.install()`：订阅 EventBus（审计行写 wing.db）。
+    `WingRuntime.__init__` 相同的装配。
+      - `import wing.tools` 注册内置工具。
+      - `wing.audit.install()` 和 `wing.telemetry.events.install(identity=...)` 订阅 EventBus。
     """
     import wing.tools  # noqa: F401 — 导入触发装饰器注册
     from wing.audit import install as install_audit
+    from wing.runtime import _metrics_identity
+    from wing.telemetry.events import install as install_metrics
 
     install_audit()
+    install_metrics(identity=_metrics_identity)
 
 
 @pytest.fixture(autouse=True)

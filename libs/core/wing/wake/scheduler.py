@@ -20,6 +20,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Protocol
 
 from wing.common.logger import log
+from wing.telemetry.errors import record_error
 
 if TYPE_CHECKING:
     from wing.wake.model import WakeTrigger
@@ -104,13 +105,14 @@ class WakeScheduler:
     async def fire_due(self) -> int:
         """触发所有已到期的 timer（按排期顺序），返回实际处理的条数。
 
-        单条失败只记日志，不影响其它条（与 ``BackgroundScheduler`` 的 job 异常隔离同款）。
+        单条失败与其它触发器隔离。
         """
         triggers = self._source.due_timers(self._clock())
         for trigger in triggers:
             try:
                 await self._source.fire_timer(trigger, self._clock())
             except Exception:
+                record_error("wake", "dispatch_failed")
                 log.exception(f"wake: trigger {trigger.id} failed")
         return len(triggers)
 
@@ -120,6 +122,7 @@ class WakeScheduler:
         try:
             await self._source.recover_missed()
         except Exception:
+            record_error("wake", "dispatch_failed")
             log.exception("wake: startup recovery failed")
         while not self._stopping:
             self._wake.clear()

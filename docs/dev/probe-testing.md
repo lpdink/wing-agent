@@ -68,6 +68,7 @@ libs/wing-probe/
 │   ├── watch/             # timeline（事件缓存 + 游标）· expect（五原语）· report（失败报告）
 │   ├── history/           # view（history.jsonl 解析 + 事实视图）· invariants（四条不变量 + 红线过渡断言）
 │   ├── toolhost.py        # 最小 tool host（远程工具探针侧实现；只走公开 HTTP / WS 协议）
+│   ├── metrics_text.py    # Prometheus text 0.0.4 独立解析器（反验网关渲染器；自测在 tests/test_metrics_text.py）
 │   ├── files.py           # workspace 文件断言
 │   └── guard.py           # import 门禁（AST）
 ├── conftest.py            # 唯一的公共 fixture 定义处（在 args 那一层，不是 scenarios/ 里）

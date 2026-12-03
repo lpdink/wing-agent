@@ -4,8 +4,10 @@ import json
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from time import perf_counter
+from typing import TYPE_CHECKING, Literal
 
 from wing.chain import TrackedList
 from wing.common.logger import log
@@ -17,6 +19,7 @@ from wing.schema import (
     CacheProbe,
     CacheSource,
     ChainNode,
+    LLMResponse,
     LLMUsage,
     Message,
     Tool,
@@ -28,6 +31,8 @@ from wing.schema.cache import (
     rules_label,
     skills_label,
 )
+from wing.telemetry.registry import registry
+from wing.telemetry.usage import record_provider_tokens
 
 from .cache_ledger import CacheLedger
 from .compaction import (
@@ -53,6 +58,29 @@ from .resources import (
 if TYPE_CHECKING:
     from wing.event import WingEvent
     from wing.provider.base import RequestOptions
+
+
+_compactions = registry.counter(
+    "wing_compactions_total", "Compaction outcomes", ("mode", "outcome")
+)
+_compaction_duration = registry.histogram(
+    "wing_compaction_duration_seconds", "Time spent in compaction calls", ("mode",)
+)
+_compaction_tokens = registry.counter(
+    "wing_compaction_tokens_total", "Tokens used by compaction calls", ("mode", "kind")
+)
+
+
+def record_manual_compaction_failure() -> None:
+    _compactions.inc(mode="manual", outcome="failed")
+
+
+def _record_compaction_tokens(mode: str, usage: LLMUsage) -> None:
+    for kind, tokens in (
+        ("prompt", usage.prompt_tokens),
+        ("completion", usage.completion_tokens),
+    ):
+        record_provider_tokens(_compaction_tokens, tokens, mode=mode, kind=kind)
 
 
 class ContextManager:
@@ -534,6 +562,34 @@ class ContextManager:
 
     # ── 异步 compact 内部方法 ─────────────────────
 
+    async def _run_compaction(
+        self,
+        mode: Literal["auto", "manual"],
+        full_context: list[Message],
+        model: str,
+        model_provider: ModelProvider,
+        tools: list[Tool],
+        options: "RequestOptions | None",
+        *,
+        instruction: str | None = None,
+    ) -> LLMResponse:
+        compactor = self.compactor
+        if compactor is None:
+            raise RuntimeError("compactor not configured")
+        started = perf_counter()
+        try:
+            return await compactor.do_compact(
+                full_context,
+                model,
+                model_provider,
+                tools=tools,
+                instruction=instruction,
+                options=options,
+                on_usage=partial(_record_compaction_tokens, mode),
+            )
+        finally:
+            _compaction_duration.observe(perf_counter() - started, mode=mode)
+
     def _start_background_compact(
         self,
         msgs: list[Message],
@@ -557,12 +613,13 @@ class ContextManager:
         async def _run() -> None:
             try:
                 compact_options = self.compact_options(options)
-                response = await self.compactor.do_compact(
+                response = await self._run_compaction(
+                    "auto",
                     full_context,
                     model,
                     model_provider,
-                    tools=compact_tools,
-                    options=compact_options,
+                    compact_tools,
+                    compact_options,
                 )
                 await self._record_compact_call(
                     compact_options,
@@ -580,6 +637,7 @@ class ContextManager:
                 self._persist_pending_compact(result)
                 log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
             except Exception as e:
+                _compactions.inc(mode="auto", outcome="failed")
                 log.warning(f"Background compact failed: {e}")
 
         self._pending_compact_task = asyncio.create_task(_run())
@@ -674,16 +732,19 @@ class ContextManager:
 
         self._messages.extend_detached([compact_node, *relink_tail])
         self._messages.set_tip(prev_uuid)
+        _compactions.inc(mode="auto", outcome="applied")
 
         self._pending_compact_task = None
         self._pending_compact_result = None
         self._delete_pending_compact()
 
     def _discard_pending_compact(self) -> None:
-        """丢弃 pending compact 状态（UUID 校验失败时调用）。"""
+        """丢弃过期的 pending 状态，或为手动压缩清理旧的预计算。"""
         if self._pending_compact_task and not self._pending_compact_task.done():
             self._pending_compact_task.cancel()
         self._pending_compact_task = None
+        if self._pending_compact_result is not None:
+            _compactions.inc(mode="auto", outcome="discarded")
         self._pending_compact_result = None
         self._delete_pending_compact()
 
@@ -721,13 +782,14 @@ class ContextManager:
         full_context = [self.system_prompt] + msgs
 
         compact_options = self.compact_options(options)
-        compacted = await self.compactor.do_compact(
+        compacted = await self._run_compaction(
+            "manual",
             full_context,
             model,
             model_provider,
-            tools=list(self._declared_tools),
+            list(self._declared_tools),
+            compact_options,
             instruction=instruction,
-            options=compact_options,
         )
         await self._record_compact_call(
             compact_options,
@@ -759,6 +821,7 @@ class ContextManager:
         # Compact 打破 prefix cache——同步声明集（await 后求值）
         self._sync_declared_tools(current_tools())
 
+        _compactions.inc(mode="manual", outcome="applied")
         return compacted.usage.prompt_tokens, compacted.usage.completion_tokens
 
     # ── Pending compact 持久化 ────────────────────
