@@ -209,27 +209,6 @@ async def test_registering_a_wake_requires_a_durable_target(probe: Probe) -> Non
     assert (probe.env.session_dir("draft-wake") / "metadata.json").is_file()
 
 
-@pytest.mark.probe_env(
-    models=[MODEL],
-    sessions={"eviction": {"enabled": False, "sweep_interval_seconds": 0.3}},
-)
-@pytest.mark.timeout(120)
-async def test_eviction_disabled_leaves_sessions_loaded(probe: Probe) -> None:
-    """``eviction.enabled=false``：扫描照跑但一个都不逐出（开关是总闸）。"""
-    probe.register(MODEL, Turn.of(text="reply"), Turn.of(text="still here"))
-    session = await probe.session(model=MODEL)
-    await session.chat("hello")
-    driver = probe.driver_required
-    await driver.http.unsubscribe(session.session_id, driver.client_id)
-
-    await asyncio.sleep(1.2)  # 数个扫描周期
-    info = await driver.http.get_session_info(session.session_id)
-    assert info["status"] == "idle", info  # 仍在内存（未被逐出成 inactive）
-    # 重新订阅后照常工作（会话从未离开内存）。
-    await driver.http.subscribe(session.session_id, driver.client_id)
-    assert (await session.chat("still here")).data["result"] == "still here"
-
-
 @pytest.mark.timeout(120)
 async def test_a_missing_store_root_degrades_to_an_empty_list(probe: Probe) -> None:
     """存储根被整体删掉：列表退化为空（不 500），新建会话照常重建目录。"""

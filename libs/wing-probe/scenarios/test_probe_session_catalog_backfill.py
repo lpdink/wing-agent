@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from pathlib import Path
-import sqlite3
 
 import pytest
+from _metrics_helpers import scrape_metrics
 
 from wing_probe import Probe, Turn
 from wing_probe.sqlite import read_only_connect
@@ -183,10 +184,23 @@ async def test_startup_backfill_completes_the_session_catalog(probe: Probe) -> N
         rows[ARCHIVED_ENTRY_ONLY]
     )
 
-    # 幂等：再重启一次不改变任何已有行的分档（差集语义，不覆盖事实）。
+    http = probe.driver_required.http
+    archived = await http.request(
+        "GET", "/api/usage", params={"group_by": "session", "session_id": ARCHIVED_META}
+    )
+    assert archived["totals"]["sessions"] == 0
+    assert [row["key"] for row in archived["rows"]] == [ARCHIVED_META]
+
     await probe.restart_gateway()
-    await asyncio.sleep(1.0)
+    http = probe.driver_required.http
+    completion = (
+        "wing_background_job_last_success_timestamp_seconds",
+        (("job", "session-catalog"),),
+    )
+    async with asyncio.timeout(10):
+        while completion not in (await scrape_metrics(http)).samples:
+            await asyncio.sleep(0.05)
     again = _catalog_rows(db_path)
-    for session_id in expected:
-        assert again[session_id]["created_source"] == rows[session_id]["created_source"]
-    assert NO_TIME not in again
+    assert {key: dict(row) for key, row in again.items()} == {
+        key: dict(row) for key, row in rows.items()
+    }

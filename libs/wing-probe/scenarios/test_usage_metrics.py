@@ -18,9 +18,6 @@ sqlite3 连接交叉对账。
 
 from __future__ import annotations
 
-import asyncio
-import json
-from contextlib import closing
 from datetime import date, timedelta
 
 import pytest
@@ -382,60 +379,3 @@ async def test_usage_date_bounds_and_invalid_queries(probe: Probe) -> None:
             await _usage(probe, **params)
         assert rejected.value.status == 400
         assert detail in rejected.value.call.response["detail"]
-
-
-@pytest.mark.probe_env(sessions={"archive": {"idle_days": 0}})
-@pytest.mark.asyncio
-async def test_startup_backfills_usage_catalog_from_live_and_archived_sessions(
-    probe: Probe,
-) -> None:
-    await probe.env.kill_gateway()
-    session_root = probe.env.sessions_path
-    moment_from_log = "2024-05-01T00:58:00+00:00"
-    moment_from_meta = "2024-05-02T12:30:00+00:00"
-    name_from_id = "20240503-093040-abcdef01"
-    for name, directory, timestamp, log in (
-        ("imported-log", session_root, moment_from_meta, moment_from_log),
-        ("imported-meta", session_root, moment_from_meta, "bad timestamp"),
-        ("imported-undated", session_root, None, None),
-        (name_from_id, session_root, moment_from_meta, moment_from_log),
-        ("imported-archive", session_root / ".archive", moment_from_meta, None),
-    ):
-        session = directory / name
-        session.mkdir(parents=True)
-        (session / "metadata.json").write_text(
-            json.dumps(
-                {"workspace": str(probe.workspace), "last_interaction": timestamp}
-            ),
-            encoding="utf-8",
-        )
-        (session / "history.jsonl").write_text(
-            json.dumps({"uuid": name, "role": "user", "content": "imported", "ts": log})
-            + "\n",
-            encoding="utf-8",
-        )
-
-    await probe.restart_gateway()
-    path = probe.env.wing_home / "core" / "wing.db"
-    async with asyncio.timeout(10):
-        while True:
-            with closing(read_only_connect(path)) as db:
-                rows = db.execute(
-                    "SELECT session_id, created_ts, created_source FROM session_catalog"
-                ).fetchall()
-            if len(rows) >= 4:
-                break
-            await asyncio.sleep(0.05)
-    sources = {row["session_id"]: row["created_source"] for row in rows}
-    assert sources == {
-        "imported-log": "log",
-        "imported-meta": "meta",
-        name_from_id: "id",
-        "imported-archive": "meta",
-    }
-    timestamps = {row["session_id"]: row["created_ts"] for row in rows}
-    assert timestamps["imported-log"] == moment_from_log
-    assert timestamps["imported-archive"] == moment_from_meta
-    archive = await _usage(probe, group_by="session", session_id="imported-archive")
-    assert archive["totals"]["sessions"] == 0
-    assert [row["key"] for row in archive["rows"]] == ["imported-archive"]

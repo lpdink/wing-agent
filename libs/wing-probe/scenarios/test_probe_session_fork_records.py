@@ -1,8 +1,8 @@
-"""fork 的读路径：不可读的旧记录不搬进子会话，坏目标点明确失败。
+"""fork 的读路径：不可读的记录不搬进子会话，坏目标点明确失败。
 
 被守的语义（session/fork.py + session/manager.py::fork_session）：
 
-- 复制是**记录前缀**的 uuid 全量重映射副本，但**先过一遍可读性**：旧扁平
+- 复制是**记录前缀**的 uuid 全量重映射副本，但**先过一遍可读性**：缺内容块的
   assistant 记录（没有 ``content_blocks``）、未知事件类型一律跳过——否则子会话
   会带着「合法但内容全空」的记录，甚至一个孤儿 tool 结果；
 - 被跳过的 assistant 的 ``tool_calls`` 配对 tool 记录**一并跳过**（不留孤儿）；
@@ -20,8 +20,8 @@ import pytest
 
 from wing_probe import DriverHttpError, Probe, Turn
 
-MODEL = "probe/fork-legacy"
-SOURCE_ID = "seeded-legacy-source"
+MODEL = "probe/fork-malformed"
+SOURCE_ID = "seeded-malformed-source"
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.probe_env(models=[MODEL])]
 
@@ -38,12 +38,12 @@ def _line(record: dict) -> str:
     return json.dumps(record) + "\n"
 
 
-def _seed_legacy_session(probe: Probe, *, extra_media: bool = False) -> list[dict]:
-    """落一个带「旧形态 / 未知类型 / 媒体引用」的会话目录，返回磁盘记录。"""
+def _seed_malformed_session(probe: Probe, *, extra_media: bool = False) -> list[dict]:
+    """落一个带「坏记录 / 未知类型 / 媒体引用」的会话目录，返回磁盘记录。"""
     directory = probe.env.session_dir(SOURCE_ID)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "metadata.json").write_text(
-        json.dumps({"session_name": "legacy source", "tags": ["seeded"]}),
+        json.dumps({"session_name": "malformed source", "tags": ["seeded"]}),
         encoding="utf-8",
     )
     media = (
@@ -76,11 +76,11 @@ def _seed_legacy_session(probe: Probe, *, extra_media: bool = False) -> list[dic
             "original_tokens": 10,
             "compressed_tokens": 4,
         },
-        # 旧扁平 assistant 记录（没有 content_blocks）→ 加载路径拒绝 → fork 跳过。
+        # 缺内容块的 assistant 记录（没有 content_blocks）→ 加载路径拒绝 → fork 跳过。
         {
             "role": "assistant",
-            "content": "legacy reply",
-            "uuid": "legacy-a2",
+            "content": "malformed reply",
+            "uuid": "malformed-a2",
             "parent_uuid": "e-compact",
             "tool_calls": [{"id": "call-1", "name": "Bash", "arguments": "{}"}],
         },
@@ -89,15 +89,15 @@ def _seed_legacy_session(probe: Probe, *, extra_media: bool = False) -> list[dic
             "role": "tool",
             "tool_call_id": "call-1",
             "content": "orphan tool output",
-            "uuid": "legacy-t1",
-            "parent_uuid": "legacy-a2",
+            "uuid": "malformed-t1",
+            "parent_uuid": "malformed-a2",
         },
         # 未知事件类型：读不回来（EVENT_TYPES 里没有），跳过时留一行 WARN。
         {
             "role": "event",
             "type": "no_such_event_type",
             "uuid": "e-unknown",
-            "parent_uuid": "legacy-t1",
+            "parent_uuid": "malformed-t1",
         },
         {
             "role": "user",
@@ -125,12 +125,12 @@ async def _fork(probe: Probe, source_id: str, target_uuid: str) -> str:
 
 @pytest.mark.timeout(120)
 async def test_fork_drops_unreadable_and_orphaned_records(probe: Probe) -> None:
-    """旧扁平记录 / 未知事件类型 / 孤儿 tool 结果都不进子会话；链自洽。"""
-    _seed_legacy_session(probe)
+    """缺内容块的记录 / 未知事件类型 / 孤儿 tool 结果都不进子会话；链自洽。"""
+    _seed_malformed_session(probe)
     http = probe.driver_required.http
     # 源会话必须先在内存（fork 不做隐式水合）；直接经 HTTP 水合，不经 driver 挂载
     # ——本场景断言的是 fork 的读路径，不把源会话拉进 teardown 的链不变量（它的
-    # 盘上记录**故意**含旧形态，那是被守的输入）。
+    # 盘上记录**故意**含坏记录，那是被守的输入）。
     await http.request("POST", "/api/session/resume", body={"session_id": SOURCE_ID})
 
     child_id = await _fork(probe, SOURCE_ID, "u2")
@@ -144,14 +144,14 @@ async def test_fork_drops_unreadable_and_orphaned_records(probe: Probe) -> None:
     raw = (probe.env.session_dir(child_id) / "history.jsonl").read_text(
         encoding="utf-8"
     )
-    for needle in ("legacy reply", "orphan tool output", "no_such_event_type"):
+    for needle in ("malformed reply", "orphan tool output", "no_such_event_type"):
         assert needle not in raw, needle
     kept_uuids = {record.get("uuid") for record in child.records}
-    assert not kept_uuids & {"legacy-a2", "legacy-t1", "e-unknown"}
+    assert not kept_uuids & {"malformed-a2", "malformed-t1", "e-unknown"}
     # 已知类型的事件随行走（fork 到 u2 之前都在前缀里），并重映射到子会话空间。
     assert [event["type"] for event in child.events()] == ["compact_done"]
     assert child.tip_uuid in kept_uuids
-    probe.check_invariants([child])
+    child.assert_chain_invariants()
 
 
 @pytest.mark.timeout(120)
@@ -200,7 +200,7 @@ async def test_fork_target_pointing_at_unreadable_or_missing_nodes(
 @pytest.mark.timeout(120)
 async def test_fork_with_a_missing_media_object_still_succeeds(probe: Probe) -> None:
     """记录引用的媒体对象不在源目录：子会话不带它，fork 照常成功（降级为占位）。"""
-    _seed_legacy_session(probe, extra_media=True)
+    _seed_malformed_session(probe, extra_media=True)
     http = probe.driver_required.http
     await http.request("POST", "/api/session/resume", body={"session_id": SOURCE_ID})
 
@@ -223,7 +223,7 @@ async def test_fork_with_a_missing_media_object_still_succeeds(probe: Probe) -> 
 @pytest.mark.timeout(120)
 async def test_fork_edge_targets(probe: Probe) -> None:
     """fork 在边角目标上：首条记录（空前缀）/ 不可读记录（draft 降级）/ 前缀外父引用。"""
-    _seed_legacy_session(probe)
+    _seed_malformed_session(probe)
     http = probe.driver_required.http
     await http.request("POST", "/api/session/resume", body={"session_id": SOURCE_ID})
 
@@ -233,8 +233,8 @@ async def test_fork_edge_targets(probe: Probe) -> None:
     assert empty_view.records == [], empty_view.describe()
     assert not (probe.env.session_dir(empty_child) / "history.jsonl").exists()
 
-    # ② 目标是**不可读**的旧扁平记录：draft 降级为空串，前缀照常复制。
-    dirty_child = await _fork(probe, SOURCE_ID, "legacy-a2")
+    # ② 目标是**不可读**的缺内容块的记录：draft 降级为空串，前缀照常复制。
+    dirty_child = await _fork(probe, SOURCE_ID, "malformed-a2")
     dirty_view = probe.history(dirty_child)
     assert [message["role"] for message in dirty_view.messages()] == [
         "user",
