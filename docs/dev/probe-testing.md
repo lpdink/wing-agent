@@ -154,7 +154,7 @@ async def test_bash_write_then_history(probe: Probe) -> None:
 
 四条要点：
 
-1. 用 `probe.register(model, Turn...)` 按顺序注册剧本。`Turn.of(...)` 支持 `text`、`thinking`、`tool_calls`、`usage`、`chunk`、`delay` 和 `first_delay`，也可用 `Script(...)` 编排多轮。`chunk` 控制正文和推理分片，`ToolCall(..., cut=...)` 控制参数切断，`delay` 控制逐帧节奏，`first_delay` 单独控制前导帧后的第一次等待。观察首个正文帧前的状态时，在发请求前进入 `with probe.provider.hold_first_content(model) as reached`。同模型只允许一个待领取的闸门，下一条带正文的流式请求领取它。空正文、纯工具流和非流式请求照常完成。收到 `reached.wait()` 后观察 HTTP 状态或 WS 快照。退出 `with` 时放行，观察截止应早于 Provider 30 秒兜底。兜底会记录模型和请求号并截断流。
+1. 用 `probe.register(model, Turn...)` 按顺序注册剧本。`Turn.of(...)` 支持 `text`、`thinking`、`tool_calls`、`usage`、`finish`、`chunk`、`delay`、`first_delay`、`truncated`，以及 Anthropic 协议侧的 `thinking_signature` / `redacted_thinking` / `usage_in_delta`，还有两个相位/噪声旋钮：`header_delay`（**响应头之前**的等待，唯一能触发 `timeout_first_chunk` 的相位）与 `noise` + `noise_after`（原样 SSE 噪声块，插在首帧或首个内容帧之后）。也可用 `Script(...)` 编排多轮。`chunk` 控制正文和推理分片，`ToolCall(..., cut=...)` 控制参数切断，`delay` 控制逐帧节奏，`first_delay` 单独控制前导帧后的第一次等待。等待类旋钮在客户端断开后立刻返回，不会把 teardown 拖到睡满。观察首个正文帧前的状态时，在发请求前进入 `with probe.provider.hold_first_content(model) as reached`。同模型只允许一个待领取的闸门，下一条带正文的流式请求领取它。空正文、纯工具流和非流式请求照常完成。收到 `reached.wait()` 后观察 HTTP 状态或 WS 快照。退出 `with` 时放行，观察截止应早于 Provider 30 秒兜底。兜底会记录模型和请求号并截断流。
 2. 剧本**按序消费**，请求次数超出即返回 5xx（`ScriptExhaustedError` 附可读报告）——"不该发生的额外调用"会立刻变红，这是特性不是噪音；
 3. 失败报告与场景断言并列：teardown 的内置不变量对**场景创建／挂载的全部会话**（含 fork 出来的子会话）自动运行，失败抛 `ProbeInvariantError`，报告标注 `built-in invariants` + session id + 不变量名；
 4. `record_shape` 检查的是**实现写出的记录**（原始形态：null 不写、assistant 不存 `content_blocks` 的派生物、非 assistant 不存块数组）。它读的是全量原始记录，不只活跃链——这是它与 `assert_chain_invariants` 的使用差别。
@@ -274,8 +274,11 @@ FAST_EVICTION = {"eviction": {"idle_ttl_seconds": 1.0, "sweep_interval_seconds":
 | `frame_emits: tuple[FrameEmit, ...]` | 只读快照，**访问时**按 `request_index` 再 `frame_index` 拍平（`FrameEmit` = `(request_index, frame_index, at, kind)`）；每次访问 O(总帧数)，只服务测试与交叉核对 |
 | `emits_for(request_index)` | 该请求的逐帧时刻（按 `frame_index` 升序，返回副本）；**列表位置即 `frame_index`**。`request_index` 是 `probe.request(...)` 留档的全局 `.index`（不是 `model_index`，也不是 `requests.get(model, index=…)` 的参数），从未留档的下标抛 `IndexError`（打错下标不该得到一张空延迟表） |
 
-口径：`frame_index` 从 0 起只数 `data: {json}` 载荷帧（`SSEFrame` 只有载荷帧与 `data: [DONE]`
-两种形态，后者不计），因此与客户端 SSE 解析器读到的事件序一一对应（0 是 role 空帧）。
+口径：`frame_index` 从 0 起只数 `data: {json}` **对象载荷帧**（`SSEFrame` 有三种形态：载荷帧、
+`data: [DONE]` 终止帧、以及 `Turn.noise` 的原样噪声帧——后两者都不计），因此与客户端 SSE
+解析器读到的事件序一一对应（0 是 role 空帧）。**噪声剧本是唯一例外**：噪声块自带 `data:` 行时
+客户端会照常解析成事件、而账本不记，逐位配对因此只对无噪声剧本成立（`tests/test_frame_emits.py`
+把这条口径差异钉住）。
 
 没有帧的请求——非流式压缩调用，或在产出任何帧之前就失败（剧本耗尽 5xx）——返回空列表；写失败
 （客户端断开）的那帧不进账，所以账本是「传输层接受了的帧」的**上限**（突发写会把内核缓冲填满，

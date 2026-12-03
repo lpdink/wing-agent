@@ -135,8 +135,12 @@ def test_message_start_and_delta_frame_shape() -> None:
     assert delta["usage"] == {"output_tokens": 3}
 
 
-def test_usage_in_delta_puts_input_and_cache_on_message_delta() -> None:
-    """代理风格：input / 缓存两项也随 message_delta 下发（其余字段不变）。"""
+def test_usage_in_delta_moves_the_whole_usage_to_message_delta() -> None:
+    """代理风格：完整 usage 只在 ``message_delta``，头帧只留最小字段。
+
+    这条与 ``test_message_start_and_delta_frame_shape`` 互补——两种下发位置各断言
+    一次，产品任一条读取分支被删掉都会在对应那一支变红。
+    """
     _, events = encode(
         Turn.of(
             text="hi",
@@ -149,6 +153,7 @@ def test_usage_in_delta_puts_input_and_cache_on_message_delta() -> None:
             usage_in_delta=True,
         )
     )
+    assert events[0][1]["message"]["usage"] == {"output_tokens": 0}
     delta = events[-2][1]
     assert delta["usage"] == {
         "input_tokens": 55,
@@ -231,6 +236,26 @@ def test_truncated_turn_omits_message_stop() -> None:
     assert [name for name, _ in events][-1] == "content_block_stop"
 
 
+def test_noise_after_first_content_lands_behind_the_first_delta() -> None:
+    """``noise_after="first_content"``：噪声落在首个内容帧之后（半截内容形态）。"""
+    payload, events = encode(
+        Turn.of(text="abc", chunk=1, noise=(": late\n\n",), noise_after="first_content")
+    )
+    text = payload.decode("utf-8")
+    events_names = [name for name, _ in events]
+    assert ": late" in text
+    assert text.index('"text_delta"') < text.index(": late"), text
+    assert text.index(": late") < text.index("content_block_stop"), text
+    assert events_names[0] == "message_start"
+
+
+def test_noise_block_must_be_a_complete_sse_block() -> None:
+    with pytest.raises(ValueError, match="complete SSE block"):
+        Turn.of(text="x", noise=(": no trailing blank line",))
+    with pytest.raises(ValueError, match="noise_after"):
+        Turn.of(text="x", noise=(), noise_after="middle")
+
+
 def test_noise_blocks_are_written_verbatim_after_the_first_frame() -> None:
     noise = (
         ": keep-alive\n\n",
@@ -250,9 +275,15 @@ def test_noise_blocks_are_written_verbatim_after_the_first_frame() -> None:
 
 
 def test_noise_is_empty_by_default() -> None:
-    payload, _ = encode(Turn.of(text="ok"))
-    assert b"[DONE]" not in payload
-    assert "event: message_start" in payload.decode("utf-8")
+    """未声明噪声时帧序与「本来就没有噪声这回事」逐帧相同。"""
+    with_noise = anthropic_stream_frames(
+        Turn.of(text="ok"), turn_index=0, model=MODEL, message_id=MESSAGE_ID
+    )
+    plain = anthropic_stream_frames(
+        Turn.of(text="ok", noise=()), turn_index=0, model=MODEL, message_id=MESSAGE_ID
+    )
+    assert [frame.text for frame in with_noise] == [frame.text for frame in plain]
+    assert not any(frame.raw is not None for frame in with_noise)
 
 
 def test_raw_frame_cannot_carry_a_payload() -> None:

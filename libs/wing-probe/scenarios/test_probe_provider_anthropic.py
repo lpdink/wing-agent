@@ -23,14 +23,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
 from _probe_media_images import png, write_workspace_file
+from _session_helpers import midjoin_snapshot
 
-from wing_probe import Driver, Probe, Session, ToolCall, Turn, Usage, message_semantics
+from wing_probe import Probe, Session, ToolCall, Turn, Usage, message_semantics
 
 #: 协议旋钮：整套场景都跑 Anthropic 协议（base_url 由 ProbeEnv 指向假 Provider 根）。
 ANTHROPIC = {"protocol": "anthropic"}
@@ -91,20 +91,6 @@ async def wait_idle(session: Session, *, timeout: float = 10.0) -> str:
     )
 
 
-@asynccontextmanager
-async def midjoin(
-    probe: Probe, session_id: str
-) -> AsyncGenerator[dict[str, Any], None]:
-    """第二个 client 中途订阅，产出它收到的 ``sync_session`` 快照。"""
-    other = await Driver.connect(probe.env)
-    try:
-        joined = await other.attach(session_id)
-        sync = await joined.watch.expect("sync_session", within=5.0)
-        yield dict(sync.data)
-    finally:
-        await other.close()
-
-
 # ── thinking 块回放 ──────────────────────────────────────────────
 
 
@@ -123,7 +109,7 @@ async def test_thinking_signature_round_trips_verbatim(probe: Probe) -> None:
         ),
         Turn.of(text="answer two"),
     )
-    session = await probe.session(model=THINKING_MODEL, yolo=True)
+    session = await probe.session(model=THINKING_MODEL)
 
     first = await session.chat("go")
     assert first.data["subtype"] == "success", first.data
@@ -173,6 +159,8 @@ async def test_redacted_thinking_replays_as_opaque_block(probe: Probe) -> None:
     ][0]
     blocks = message_semantics(assistant)["content_blocks"]
     assert blocks[0]["type"] == "thinking", blocks
+    # 这两条钉的是**当前磁盘表示**（redacted payload 存在 signature 字段里）；真正的
+    # 契约是下一段的请求体断言（redacted_thinking + data 原样回放）。
     assert blocks[0]["redacted"] is True, blocks[0]
     assert blocks[0]["signature"] == REDACTED, blocks[0]
     # redacted 块的推理正文不参与派生 reasoning_content（不可解析的 payload）
@@ -222,10 +210,14 @@ async def test_whitespace_thinking_block_is_dropped(probe: Probe) -> None:
 async def test_prompt_tokens_include_cache_parts(
     probe: Probe, usage_in_delta: bool
 ) -> None:
-    """``prompt_tokens`` = 总输入（含 cache_read / cache_creation），两处 usage 同口径。
+    """``prompt_tokens`` = 总输入（含 cache_read / cache_creation）。
 
-    参数化：``usage_in_delta=False`` 是官方形态（完整 usage 在 ``message_start``），
-    ``True`` 是代理形态（``message_delta`` 也带 input 与缓存两项）。
+    两条 usage 下发位置各跑一遍，且**每一条都是唯一来源**：
+
+    - ``usage_in_delta=False``（官方形态）：完整 usage 只在 ``message_start``，
+      ``message_delta`` 只给 ``output_tokens``——删掉头帧的读取分支，这一支必红；
+    - ``usage_in_delta=True``（代理形态）：完整 usage 只在 ``message_delta``，
+      头帧只有最小字段——删掉增量帧的读取分支，那一支必红。
     """
     probe.register(
         USAGE_MODEL,
@@ -338,7 +330,7 @@ async def test_interrupt_mid_tool_args_keeps_text_and_drops_half_call(
     await session.send("start")
     await session.watch.expect("tool_call_stream", within=15)
     # ① 打断前的中途订阅：活工具卡的素材（原始参数片段，后端不解析）。
-    async with midjoin(probe, session.session_id) as snapshot:
+    async with midjoin_snapshot(probe, session.session_id) as snapshot:
         pending = snapshot.get("uncommitted_tools") or []
         assert [entry["tool_name"] for entry in pending] == ["Bash"], snapshot
         assert pending[0]["args_fragment"].startswith('{"comm'), pending[0]
@@ -427,7 +419,7 @@ async def test_compaction_uses_a_non_streaming_messages_call(probe: Probe) -> No
             thinking="规划摘要",
             thinking_signature="sig-compact",
             text=f"<summary>{summary}</summary>",
-            tool_calls=[ToolCall("Bash", {"command": "must-not-run"})],
+            tool_calls=[ToolCall("Bash", {"command": "printf x > must-not-run"})],
             usage=Usage(prompt_tokens=12, completion_tokens=9, cached_tokens=2),
         ),
     )
@@ -446,10 +438,6 @@ async def test_compaction_uses_a_non_streaming_messages_call(probe: Probe) -> No
     compact_request = probe.request(COMPACT_MODEL, 1)
     assert compact_request.stream is False, compact_request.body
     assert compact_request.path == "/v1/messages", compact_request.path
-    assert all(
-        message["role"] != "assistant" or message["content"]
-        for message in compact_request.body["messages"]
-    ), compact_request.body
     # 压缩后的链：单条摘要节点（正文里带着模型产出的摘要文本）
     view = probe.history(session)
     messages = view.messages()

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Any
 
-from wing_probe import Probe
+from wing_probe import Driver, Probe
 
 
 def require_session_row(listing: dict, session_id: str) -> dict:
@@ -41,3 +44,21 @@ async def evict_and_wait_inactive(probe: Probe, session_id: str) -> None:
             return
         await asyncio.sleep(0.2)
     raise AssertionError(f"session {session_id} stayed in status {observed!r}")
+
+
+@asynccontextmanager
+async def midjoin_snapshot(
+    probe: Probe, session_id: str
+) -> AsyncGenerator[dict[str, Any], None]:
+    """第二个 client 中途订阅，产出它收到的 ``sync_session`` 快照（dict 形态）。
+
+    独立于场景 driver 的新连接（新 ``client_id``）——这才是"中途加入"的形态：
+    subscribe 把快照推给新 client，而它错过了此前的全部 live 事件。
+    """
+    other = await Driver.connect(probe.env)
+    try:
+        joined = await other.attach(session_id)
+        sync = await joined.watch.expect("sync_session", within=5.0)
+        yield dict(sync.data)
+    finally:
+        await other.close()

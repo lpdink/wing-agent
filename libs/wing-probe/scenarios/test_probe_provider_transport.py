@@ -11,20 +11,19 @@
 - **流中 error 事件**（Anthropic）：抛错触发重试，截断轮次绝不作为成功轮提交；
 - **非流式总超时**：``timeout_total`` 到点即失败，压缩不半提交（链零变更）；
 - **无效轮次的重试预算**：持续空响应最终上报错误，不是无限重试；
-- **重试开关与连接池**：``max_retries: 0`` 单次尝试即上报，``max_connections: null``
-  沿用 httpx 默认池（不写死 connections/keepalive 口径）。
+- **重试开关与连接池配置**：``max_retries: 0`` 单次尝试即上报，``max_connections:
+  null`` 是合法配置（池形态在 HTTP 面不可观测，只钉接受面）。
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
+from _session_helpers import midjoin_snapshot
 
-from wing_probe import Driver, Probe, Turn
+from wing_probe import Probe, Turn
 from wing_probe.driver import DriverHttpError
 
 OPENAI_MODEL = "probe/transport-openai"
@@ -50,21 +49,7 @@ ERROR_EVENT = (
 
 def protocol_env(**extra: Any) -> dict[str, Any]:
     """``provider_extra``：把协议与旋钮拼成一份 provider 条目覆盖。"""
-    return {"protocol": extra.pop("protocol", "openai"), **extra}
-
-
-@asynccontextmanager
-async def midjoin(
-    probe: Probe, session_id: str
-) -> AsyncGenerator[dict[str, Any], None]:
-    """第二个 client 中途订阅，产出它收到的 ``sync_session`` 快照。"""
-    other = await Driver.connect(probe.env)
-    try:
-        joined = await other.attach(session_id)
-        sync = await joined.watch.expect("sync_session", within=5.0)
-        yield dict(sync.data)
-    finally:
-        await other.close()
+    return {"protocol": extra.get("protocol", "openai"), **extra}
 
 
 # ── SSE 噪声 ────────────────────────────────────────────────────
@@ -199,7 +184,7 @@ async def test_header_timeout_retries_then_reports_the_failure(
     await session.send("go")
     await session.watch.expect("turn_started", within=10)
     await session.watch.expect("notice", where={"attempt": 1}, within=10)
-    async with midjoin(probe, session.session_id) as snapshot:
+    async with midjoin_snapshot(probe, session.session_id) as snapshot:
         assert snapshot["status"] == "working", snapshot
         # 空投影：没有已生成内容、没有未终结调用（wire 省略空值）
         assert snapshot.get("uncommitted") is None, snapshot
@@ -239,7 +224,8 @@ async def test_non_streaming_call_times_out_and_leaves_the_chain_untouched(
         TOTAL_TIMEOUT_MODEL,
         Turn.of(text="reply one"),
         # 压缩调用（非流式）：上游 2s 后才应答，超过 timeout_total=1s。
-        Turn.of(text="<summary>never used</summary>", first_delay=2.0),
+        # 非流式没有分片可断，"慢"只能由响应头之前的等待表达（header_delay）。
+        Turn.of(text="<summary>never used</summary>", header_delay=2.0),
     )
     session = await probe.session(model=TOTAL_TIMEOUT_MODEL)
     await session.chat("alpha")
@@ -269,8 +255,10 @@ async def test_invalid_generation_exhausts_the_generation_retry_budget(
 ) -> None:
     """持续空响应：重试预算（max_retries=2）用尽后整轮上报错误，不无限重试。
 
-    Anthropic 协议的"空响应"是没有 ``message_stop`` 的空流：首 token 从未出现，
-    一个轮次里连 usage 的时间口径都只能用响应头时刻兜底。
+    压的是「有 ``message_stop``、但权威块数组为空 ⇒ 判无效轮次」这条路径（空轮仍
+    走完 ``message_start → message_delta → message_stop``）；「流里根本没有
+    ``message_stop``」由 ``test_truncated_tool_stream_retries_and_runs_the_call``
+    承担。空轮里首 token 从未出现，usage 的首 token 口径只能用响应头时刻兜底。
     """
     probe.register(EXHAUST_MODEL, *(Turn.of() for _ in range(3)))
     session = await probe.session(model=EXHAUST_MODEL)
@@ -302,8 +290,15 @@ async def test_invalid_generation_exhausts_the_generation_retry_budget(
 )
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_single_attempt_and_default_pool_still_run_a_turn(probe: Probe) -> None:
-    """``max_retries: 0`` 只尝试一次就上报；``max_connections: null`` 走默认池。"""
+async def test_retry_disabled_and_unlimited_pool_are_accepted_configs(
+    probe: Probe,
+) -> None:
+    """``max_retries: 0`` 与 ``max_connections: null`` 都是合法配置，轮次照常跑通。
+
+    口径声明：连接池的**形态**（是否真的不传 ``limits=``、keepalive 取多少）在
+    HTTP 面不可观测，这里只钉"配置被接受、链路不炸"；池的并发语义由
+    ``test_provider_pool_limits.py`` 承担，"只尝试一次"由下一个用例承担。
+    """
     probe.register(SINGLE_ATTEMPT_MODEL, Turn.of(text="one shot"))
     session = await probe.session(model=SINGLE_ATTEMPT_MODEL)
 

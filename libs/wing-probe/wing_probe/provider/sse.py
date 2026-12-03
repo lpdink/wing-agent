@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,9 +41,10 @@ class SSEFrame:
     """一个 SSE 帧：``data: {json}``、终止帧 ``data: [DONE]``，或原样文本 ``raw``。
 
     ``raw`` 是剧本噪声（``Turn.noise``）的载体：一段原样写出的字节（注释行 /
-    非 JSON 载荷 / 无冒号行 / 未知事件类型 / 流中 error 事件）。它**不是**
-    ``data:`` 载荷帧，因此不进发射时刻账本（账本只数载荷帧，见
-    :class:`wing_probe.provider.server.FrameEmit`）。
+    非 JSON 载荷 / 无冒号行 / 未知事件类型 / 流中 error 事件）。字节里**可以**
+    含 ``data:`` 行（那是最常见的噪声形态），但本帧**不携带解析后的载荷**
+    （``data`` 为 None），因此不进发射时刻账本——账本只数 ``data:`` 对象帧
+    （见 :class:`wing_probe.provider.server.FrameEmit`）。
     """
 
     data: dict[str, Any] | None
@@ -79,9 +81,35 @@ def done_frame() -> SSEFrame:
     return SSEFrame(data=None)
 
 
-def noise_frames(turn: Turn) -> list[SSEFrame]:
-    """剧本噪声块 → 原样帧（``Turn.noise``；空 = 无帧，既有剧本逐字节不变）。"""
-    return [SSEFrame(data=None, kind="meta", raw=block) for block in turn.noise]
+def noise_frames(blocks: Sequence[str]) -> list[SSEFrame]:
+    """噪声块 → 原样帧（``Turn.noise``；空 = 无帧，既有剧本逐字节不变）。"""
+    return [SSEFrame(data=None, kind="meta", raw=block) for block in blocks]
+
+
+def with_noise(frames: list[SSEFrame], turn: Turn) -> list[SSEFrame]:
+    """把剧本噪声插进帧序（``Turn.noise_after`` 决定哨所）。
+
+    ``first_frame``（默认）落在首帧之后：响应头与流都已开始；``first_content``
+    落在首个内容帧之后——「已经吐了一部分再出错/再插入杂音」的形态，否则
+    「半截内容不得提交」这类断言没有素材。既有剧本 noise 为空 ⇒ 帧序逐字节不变。
+    """
+    if not turn.noise:
+        return frames
+    noise = noise_frames(turn.noise)
+    if turn.noise_after == "first_content":
+        index = next(
+            (
+                i
+                for i, frame in enumerate(frames)
+                if frame.kind in ("content", "thinking", "tool_call")
+            ),
+            None,
+        )
+        if index is not None:
+            frames[index + 1 : index + 1] = noise
+            return frames
+    frames[1:1] = noise
+    return frames
 
 
 def chunk_payload(
@@ -231,9 +259,7 @@ def stream_frames(
         SSEFrame(data=payload, delay=frame_delay(turn, index), kind=kind)
         for index, (kind, payload) in enumerate(payloads)
     ]
-    # 噪声块插在首帧（role 空帧）之后：此时响应头与流都已开始，最接近真实上游
-    # 在流中途吐出的杂音。既有剧本 noise 为空 ⇒ 帧序逐字节不变。
-    frames[1:1] = noise_frames(turn)
+    frames = with_noise(frames, turn)
     frames.append(SSEFrame(data=None, delay=turn.delay))
     return frames
 
@@ -296,7 +322,14 @@ def anthropic_stream_frames(
             "role": "assistant",
             "model": model,
             "content": [],
-            "usage": {**usage.to_anthropic_wire(), "output_tokens": 0},
+            # ``usage_in_delta`` = 代理形态：完整 usage **只**随 message_delta 下发，
+            # 头帧只留最小字段（官方形态反之）。两种形态都能得到同一份总账，因此
+            # 场景必须分别断言——否则删掉一条读取分支不会有任何测试变红。
+            "usage": (
+                {"output_tokens": 0}
+                if turn.usage_in_delta
+                else {**usage.to_anthropic_wire(), "output_tokens": 0}
+            ),
         },
     )
     index = 0
@@ -382,8 +415,7 @@ def anthropic_stream_frames(
         )
         for index, (kind, data) in enumerate(events)
     ]
-    frames[1:1] = noise_frames(turn)
-    return frames
+    return with_noise(frames, turn)
 
 
 def completion_response(

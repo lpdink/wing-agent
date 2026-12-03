@@ -169,8 +169,9 @@ class Turn:
       时逐字出现在下一条 assistant 消息的 ``thinking`` 块里）；
     - ``redacted_thinking``：加密推理块的 payload——一个无 delta 的
       ``redacted_thinking`` 块（块起点即产出）；
-    - ``usage_in_delta``：Anthropic 代理风格的 usage 位置——``message_delta`` 里
-      也带 ``input_tokens`` 与缓存两项（缺省只在 ``message_start`` 里给）。
+    - ``usage_in_delta``：Anthropic 代理风格的 usage 位置——完整 usage **只**随
+      ``message_delta`` 下发（缺省形态把它全部放在 ``message_start``）。两种形态
+      都必须各自断言：产品两条读取分支谁被删掉，只有对应的那一支会变红。
 
     ``noise``：原样写出的 SSE 文本块（插在首帧之后），用于造传输层噪声——注释行
     （``: keep-alive``）、非 JSON 载荷、无冒号行、未知事件类型、流中 error 事件。
@@ -197,12 +198,23 @@ class Turn:
     redacted_thinking: str | None = None
     usage_in_delta: bool = False
     noise: tuple[str, ...] = ()
+    noise_after: str = "first_frame"
 
     def __post_init__(self) -> None:
         self.tool_calls = list(self.tool_calls)
         self.noise = tuple(self.noise)
         if any(not isinstance(block, str) for block in self.noise):
             raise ValueError(f"Turn.noise must be raw SSE text blocks: {self.noise!r}")
+        if any(not block.endswith("\n\n") for block in self.noise):
+            raise ValueError(
+                "each Turn.noise block must be a complete SSE block ending with a "
+                f"blank line: {self.noise!r}"
+            )
+        if self.noise_after not in ("first_frame", "first_content"):
+            raise ValueError(
+                f"Turn.noise_after must be 'first_frame' or 'first_content', "
+                f"got {self.noise_after!r}"
+            )
         if self.thinking_signature is not None and self.thinking is None:
             raise ValueError(
                 "Turn.thinking_signature needs Turn.thinking "
@@ -242,6 +254,7 @@ class Turn:
         redacted_thinking: str | None = None,
         usage_in_delta: bool = False,
         noise: Sequence[str] = (),
+        noise_after: str = "first_frame",
     ) -> Turn:
         """关键字形式构造（可读性优先，与 design 示例一致）。"""
         return cls(
@@ -259,6 +272,7 @@ class Turn:
             redacted_thinking=redacted_thinking,
             usage_in_delta=usage_in_delta,
             noise=tuple(noise),
+            noise_after=noise_after,
         )
 
     @property
@@ -312,6 +326,8 @@ class Turn:
             parts.append("usage_in_delta")
         if self.noise:
             parts.append(f"noise={list(self.noise)!r}")
+            if self.noise_after != "first_frame":
+                parts.append(f"noise_after={self.noise_after}")
         return f"Turn({', '.join(parts)})"
 
 
