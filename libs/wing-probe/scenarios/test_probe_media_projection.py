@@ -33,7 +33,7 @@ from _probe_media_images import (
     sha256,
     write_workspace_file,
 )
-from wing_probe import Probe, ToolCall, Turn
+from wing_probe import Probe, Session, ToolCall, Turn
 
 # ── 模型与配置 ────────────────────────────────────────────────────
 
@@ -372,6 +372,13 @@ async def test_cache_control_never_lands_on_an_image_part(probe: Probe) -> None:
     assert not any("cache_control" in block for block in last_blocks), last_blocks
 
 
+def _assert_tool_image_reference(probe: Probe, session: Session, data: bytes) -> None:
+    history = probe.history(session)
+    [result] = [record for record in history.messages() if record["role"] == "tool"]
+    assert [media["id"] for media in result["media"]] == [sha256(data)]
+    assert base64.b64encode(data) not in history.path.read_bytes()
+
+
 ########## 场景 5：Anthropic 缺省 inline（图在 tool_result 内）
 
 
@@ -414,6 +421,7 @@ async def test_anthropic_inline_keeps_the_image_inside_the_tool_result(
     assert (mime, payload) == ("image/png", data), inner[1]
     # inline 形态没有段后引导消息。
     assert FOLLOWUP_GUIDE not in json.dumps(body), body
+    _assert_tool_image_reference(probe, session, data)
 
 
 ########## 场景 6：Anthropic followup（图搬到段后 user 消息）
@@ -467,6 +475,7 @@ async def test_anthropic_followup_moves_images_after_the_tool_segment(
     assert blocks[1]["text"] == FOLLOWUP_GUIDE, blocks
     mime, payload = decode_anthropic_image(blocks[2])
     assert (mime, payload) == ("image/png", data), blocks[2]
+    _assert_tool_image_reference(probe, session, data)
 
 
 ########## 场景 7：Anthropic 两种角色的占位文案

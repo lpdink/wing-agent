@@ -21,18 +21,14 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import json
-import struct
 import time
-import zlib
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 import pytest
+from _probe_media_images import png, write_workspace_file
 
 from wing_probe import Driver, Probe, Session, ToolCall, Turn, Usage, message_semantics
 
@@ -55,7 +51,6 @@ MEDIA_MODEL: dict[str, Any] = {
 
 SIGNATURE = "sig-probe-1"
 REDACTED = "ENCRYPTED-PAYLOAD-probe"
-FOLLOWUP_GUIDE = "Images read by the preceding tool results are attached below."
 
 #: 配置基线的 thinking：enabled + 用户预算（会话级覆盖不得写穿它）。
 THINKING_EXTRA = {"thinking": {"type": "enabled", "budget_tokens": 2048}}
@@ -63,32 +58,6 @@ BETA_HEADER = "interleaved-thinking-2025-05-14"
 
 
 # ── 助手（本文件自足） ────────────────────────────────────────────
-
-
-def png(width: int = 2, height: int = 2, *, tint: int = 0xE0) -> bytes:
-    """合法的最小 PNG（8-bit RGB、真 IDAT/IEND 与 CRC）。"""
-
-    def chunk(tag: bytes, payload: bytes) -> bytes:
-        body = tag + payload
-        return (
-            struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body))
-        )
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    pixels = bytes((tint, 0x40, 0x80))
-    raw = b"".join(b"\x00" + pixels * width for _ in range(height))
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(raw, 1))
-        + chunk(b"IEND", b"")
-    )
-
-
-def write_image(probe: Probe, name: str, data: bytes) -> Path:
-    path = probe.workspace / name
-    path.write_bytes(data)
-    return path
 
 
 def message_content(message: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -106,18 +75,6 @@ def assistant_wire(probe: Probe, model: str, index: int) -> list[dict[str, Any]]
     assistant = [message for message in messages if message["role"] == "assistant"]
     assert assistant, body
     return message_content(assistant[-1])
-
-
-def image_source(payload: bytes) -> dict[str, Any]:
-    return {
-        "type": "base64",
-        "media_type": "image/png",
-        "data": base64.b64encode(payload).decode("ascii"),
-    }
-
-
-def media_id(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
 
 
 async def wait_idle(session: Session, *, timeout: float = 10.0) -> str:
@@ -507,82 +464,6 @@ async def test_compaction_uses_a_non_streaming_messages_call(probe: Probe) -> No
     probe.files.assert_missing("must-not-run")
 
 
-# ── 图片投递形态（inline / followup） ────────────────────────────
-
-
-@pytest.mark.parametrize(
-    "delivery",
-    [
-        pytest.param(
-            "inline",
-            marks=pytest.mark.probe_env(
-                models=[MEDIA_MODEL],
-                provider_extra=ANTHROPIC | {"image_delivery": "inline"},
-            ),
-        ),
-        pytest.param(
-            "followup",
-            marks=pytest.mark.probe_env(
-                models=[MEDIA_MODEL],
-                provider_extra=ANTHROPIC | {"image_delivery": "followup"},
-            ),
-        ),
-    ],
-)
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_tool_result_image_delivery_shapes(probe: Probe, delivery: str) -> None:
-    """tool_result 里的图片：inline 就地内嵌，followup 挂到连续 tool 段之后的 user 消息。"""
-    data = png(3, 2, tint=0x33)
-    write_image(probe, "pic.png", data)
-
-    probe.register(
-        MEDIA_NAME,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "pic.png"})]),
-        Turn.of(text="seen"),
-    )
-    session = await probe.session(model=MEDIA_NAME, tools=["ReadImage"])
-    result = await session.chat("look at pic.png")
-    assert result.data["subtype"] == "success", result.data
-
-    body = probe.request(MEDIA_NAME, 1).body
-    messages = body["messages"]
-    # 三段：user 提问 → assistant tool_use → user（tool_result 所在）
-    assert [message["role"] for message in messages] == ["user", "assistant", "user"]
-    wire = message_content(messages[-1])
-    tool_result = wire[0]
-    assert tool_result["type"] == "tool_result", wire
-    assert tool_result["tool_use_id"] == "call_0_0", tool_result
-    envelope = tool_result["content"]
-
-    if delivery == "inline":
-        # 图片就地内嵌在 tool_result 的 content 数组里（文本块一字节未改）。
-        assert isinstance(envelope, list), tool_result
-        assert [part["type"] for part in envelope] == ["text", "image"], envelope
-        assert isinstance(envelope[0]["text"], str) and envelope[0]["text"], envelope
-        assert envelope[1]["source"] == image_source(data), envelope[1]
-        assert len(wire) == 1, wire
-        assert FOLLOWUP_GUIDE not in json.dumps(body, ensure_ascii=False)
-    else:
-        # tool_result 只留文本；引导文案 + 图片追加在**连续 tool 段之后**
-        # （与 tool_result 同属一条 user 消息——两条相邻 user 被合并）。
-        assert isinstance(envelope, str), tool_result
-        assert [part["type"] for part in wire] == ["tool_result", "text", "image"], wire
-        assert wire[1]["text"] == FOLLOWUP_GUIDE, wire[1]
-        assert wire[2]["source"] == image_source(data), wire[2]
-
-    # 两种形态下历史都只存引用（不落 base64），且引用 id 是内容寻址的 sha256。
-    history = probe.history(session)
-    tool_records = [
-        message for message in history.messages() if message["role"] == "tool"
-    ]
-    assert len(tool_records) == 1, history.describe()
-    assert [ref["id"] for ref in tool_records[0]["media"]] == [media_id(data)]
-    assert base64.b64encode(data).decode() not in history.path.read_text(
-        encoding="utf-8"
-    )
-
-
 # ── system 段的 wire 形态（显式缓存开关） ────────────────────────
 
 
@@ -707,7 +588,7 @@ async def test_tool_call_with_empty_arguments_is_tolerated(probe: Probe) -> None
 async def test_missing_image_bytes_degrade_to_a_placeholder_block(probe: Probe) -> None:
     """媒体对象被删掉后重放：tool_result 文本块之后追加占位文本块（不发空图）。"""
     data = png(2, 2, tint=0x44)
-    write_image(probe, "gone.png", data)
+    write_workspace_file(probe, "gone.png", data)
     probe.register(
         MEDIA_NAME,
         Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "gone.png"})]),
