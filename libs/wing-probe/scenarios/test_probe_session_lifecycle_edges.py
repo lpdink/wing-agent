@@ -22,18 +22,14 @@ from collections.abc import Callable
 
 import pytest
 
+from _session_helpers import evict
+
 from wing_probe import DriverHttpError, Probe, Turn
 
 MODEL = "probe/lifecycle-edges"
 COMPACT_MODEL = "probe/lifecycle-compact"
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.probe_env(models=[MODEL, COMPACT_MODEL])]
-
-PNG_BYTES = bytes.fromhex(
-    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
-    "89000000090a49444154789c6360000002000154a24f5f0000000049454e44ae"
-    "426082"
-)
 
 
 def _seed(
@@ -95,8 +91,7 @@ async def test_terminal_resolves_a_cold_session_workspace(probe: Probe) -> None:
     await http.request(
         "POST", "/api/terminal/close", body={"id": live_terminal["terminal"]["id"]}
     )
-    await http.unsubscribe(session.session_id, probe.driver_required.client_id)
-    assert (await http.release_session(session.session_id))["released"] is True
+    await evict(probe, session.session_id)
 
     created = await http.request(
         "POST",
@@ -176,9 +171,7 @@ async def test_release_is_refused_while_a_manual_compact_is_in_flight(
     await compacting
     await session.watch.expect("compact_done", within=20)
     # 压缩收口后逐出恢复正常（闸门只覆盖压缩在飞的那段时间）。
-    driver = probe.driver_required
-    await driver.http.unsubscribe(session.session_id, driver.client_id)
-    assert (await driver.http.release_session(session.session_id))["released"] is True
+    await evict(probe, session.session_id)
 
 
 @pytest.mark.timeout(120)

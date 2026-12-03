@@ -9,7 +9,8 @@
   （配置修好后还能恢复）；冷列表（未加载）走同一条判定链给出同样的答案；
 - **追加系统提示词是会话级内容**：切换模板（重建 agent）之后仍在请求前缀里；
 - resume 的覆盖只应用 ``model_id`` / ``effort`` / ``tools`` 子集：创建期字段
-  （system_prompt / yolo / max_turns）被忽略（请求前缀不变、开关不变）。
+  （system_prompt / append_system_prompt / yolo / max_turns）被忽略——可观测的两面是
+  **请求前缀不变**与**开关不变**（``max_turns`` 不在任何响应面上，只能由忽略日志侧证）。
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import json
 
 import pytest
 import yaml
+
+from _session_helpers import evict
 
 from wing_probe import Driver, Probe, Turn
 
@@ -149,15 +152,14 @@ async def test_append_system_prompt_survives_a_template_switch(probe: Probe) -> 
 
 
 @pytest.mark.timeout(120)
-async def test_resume_override_ignores_create_time_fields(probe: Probe) -> None:
-    """resume 的覆盖只应用 model_id / effort / tools：创建期字段被忽略。"""
+async def test_evicted_resume_override_ignores_create_time_fields(probe: Probe) -> None:
+    """**逐出后**的 resume 同样只应用 model_id / effort / tools：前缀与开关都不变。"""
     probe.register(MODEL, Turn.of(text="first"), Turn.of(text="second"))
     session = await probe.session(model=MODEL)
     await session.chat("first")
     original_system = probe.request(MODEL, index=0).context().system
     driver = probe.driver_required
-    await driver.http.unsubscribe(session.session_id, driver.client_id)
-    assert (await driver.http.release_session(session.session_id))["released"] is True
+    await evict(probe, session.session_id)
 
     resumed = await driver.http.request(
         "POST",

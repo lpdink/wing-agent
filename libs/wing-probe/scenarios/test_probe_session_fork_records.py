@@ -112,7 +112,8 @@ def _seed_malformed_session(probe: Probe, *, extra_media: bool = False) -> list[
     return records
 
 
-async def _fork(probe: Probe, source_id: str, target_uuid: str) -> str:
+async def _fork(probe: Probe, source_id: str, target_uuid: str) -> dict:
+    """``POST /api/session/fork``（返回整个回执：``session_id`` 与 ``draft`` 都是契约）。"""
     payload = await probe.driver_required.http.request(
         "POST",
         "/api/session/fork",
@@ -120,7 +121,7 @@ async def _fork(probe: Probe, source_id: str, target_uuid: str) -> str:
     )
     session_id = payload["session_id"]
     assert isinstance(session_id, str) and session_id, payload
-    return session_id
+    return payload
 
 
 @pytest.mark.timeout(120)
@@ -133,7 +134,9 @@ async def test_fork_drops_unreadable_and_orphaned_records(probe: Probe) -> None:
     # 盘上记录**故意**含坏记录，那是被守的输入）。
     await http.request("POST", "/api/session/resume", body={"session_id": SOURCE_ID})
 
-    child_id = await _fork(probe, SOURCE_ID, "u2")
+    forked = await _fork(probe, SOURCE_ID, "u2")
+    child_id = forked["session_id"]
+    assert forked["draft"] == "fork here", forked
     child = probe.history(child_id)
     messages = child.messages()
     assert [message["role"] for message in messages] == ["user", "assistant"], messages
@@ -150,7 +153,7 @@ async def test_fork_drops_unreadable_and_orphaned_records(probe: Probe) -> None:
     assert not kept_uuids & {"malformed-a2", "malformed-t1", "e-unknown"}
     # 已知类型的事件随行走（fork 到 u2 之前都在前缀里），并重映射到子会话空间。
     assert [event["type"] for event in child.events()] == ["compact_done"]
-    assert child.tip_uuid in kept_uuids
+    assert child.tip_uuid == child.records[-1]["uuid"], child.describe()
     child.assert_chain_invariants()
 
 
@@ -204,7 +207,9 @@ async def test_fork_with_a_missing_media_object_still_succeeds(probe: Probe) -> 
     http = probe.driver_required.http
     await http.request("POST", "/api/session/resume", body={"session_id": SOURCE_ID})
 
-    child_id = await _fork(probe, SOURCE_ID, "u2")
+    forked = await _fork(probe, SOURCE_ID, "u2")
+    child_id = forked["session_id"]
+    assert forked["draft"] == "fork here", forked
     child = probe.history(child_id)
     # 引用随行（记录不变），字节没有：子会话不因此失败，也不凭空造对象。
     assert child.messages()[0]["media"][0]["id"] == PNG_ID
@@ -214,7 +219,7 @@ async def test_fork_with_a_missing_media_object_still_succeeds(probe: Probe) -> 
     # 对照面：对象在源会话里时会被复制进子目录（fork 自包含）。
     (probe.env.session_dir(SOURCE_ID) / "media").mkdir(exist_ok=True)
     (probe.env.session_dir(SOURCE_ID) / "media" / PNG_ID).write_bytes(PNG_BYTES)
-    second_child = await _fork(probe, SOURCE_ID, "u2")
+    second_child = (await _fork(probe, SOURCE_ID, "u2"))["session_id"]
     assert (
         probe.env.session_dir(second_child) / "media" / PNG_ID
     ).read_bytes() == PNG_BYTES
@@ -228,18 +233,23 @@ async def test_fork_edge_targets(probe: Probe) -> None:
     await http.request("POST", "/api/session/resume", body={"session_id": SOURCE_ID})
 
     # ① 第一条记录就是 fork 点：前缀为空 → 子会话没有任何记录（不写空日志文件）。
-    empty_child = await _fork(probe, SOURCE_ID, "u1")
-    empty_view = probe.history(empty_child)
+    empty_fork = await _fork(probe, SOURCE_ID, "u1")
+    assert empty_fork["draft"] == "hello", empty_fork
+    empty_view = probe.history(empty_fork["session_id"])
     assert empty_view.records == [], empty_view.describe()
-    assert not (probe.env.session_dir(empty_child) / "history.jsonl").exists()
+    assert not (
+        probe.env.session_dir(empty_fork["session_id"]) / "history.jsonl"
+    ).exists()
 
-    # ② 目标是**不可读**的缺内容块的记录：draft 降级为空串，前缀照常复制。
-    dirty_child = await _fork(probe, SOURCE_ID, "malformed-a2")
-    dirty_view = probe.history(dirty_child)
+    # ② 目标是**不可读**的缺少内容块的记录：draft 降级为空串（不当成可发送文本），前缀照常复制。
+    dirty_fork = await _fork(probe, SOURCE_ID, "malformed-a2")
+    assert dirty_fork["draft"] == "", dirty_fork
+    dirty_view = probe.history(dirty_fork["session_id"])
     assert [message["role"] for message in dirty_view.messages()] == [
         "user",
         "assistant",
     ], dirty_view.describe()
+    dirty_view.assert_chain_invariants()
 
 
 @pytest.mark.timeout(120)
@@ -269,8 +279,9 @@ async def test_fork_drops_a_parent_reference_outside_the_prefix(probe: Probe) ->
     await http.request(
         "POST", "/api/session/resume", body={"session_id": "seeded-out-of-prefix"}
     )
-    child_id = await _fork(probe, "seeded-out-of-prefix", "u2")
-    child = probe.history(child_id)
+    child = probe.history(
+        (await _fork(probe, "seeded-out-of-prefix", "u2"))["session_id"]
+    )
     first = child.messages()[0]
     assert first["content"] == "orphan root", first
     assert "parent_uuid" not in first, first
@@ -279,3 +290,4 @@ async def test_fork_drops_a_parent_reference_outside_the_prefix(probe: Probe) ->
     for record in child.records:
         parent = record.get("parent_uuid")
         assert parent is None or parent in known, record
+    probe.check_invariants([child])

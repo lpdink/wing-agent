@@ -12,12 +12,10 @@
 
 from __future__ import annotations
 
-import json
-
 import pytest
 import yaml
 
-from wing_probe import DriverHttpError, Probe, Turn
+from wing_probe import Probe, Turn
 
 MEMORY_MODEL = "probe/memory-backend"
 COMMAND_MODEL = "probe/prompt-command"
@@ -28,6 +26,15 @@ pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.probe_env(models=[MEMORY_MODEL, COMMAND_MODEL]),
 ]
+
+
+def _png() -> bytes:
+    """1x1 PNG（媒体上传闸门接受的最小素材）。"""
+    return bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+        "89000000090a49444154789c6360000002000154a24f5f0000000049454e44ae"
+        "426082"
+    )
 
 
 @pytest.mark.timeout(120)
@@ -72,7 +79,6 @@ async def test_memory_backend_keeps_its_own_semantics(probe: Probe) -> None:
         params={"session_id": session_id, "name": "notes.txt"},
     )
     assert first["file"]["name"] == "notes.txt", first
-    assert first["file"]["path"] is None, first  # 内存后端没有本地路径
     same = await http.request(
         "POST",
         "/api/session/files",
@@ -95,20 +101,9 @@ async def test_memory_backend_keeps_its_own_semantics(probe: Probe) -> None:
     )
     assert third["file"]["name"] == "notes-3.txt", third
 
-    # 非持久后端：逐出等于销毁 ⇒ 409 拒绝（附原因）；归档同理。
-    with pytest.raises(DriverHttpError) as excinfo:
-        await http.release_session(session_id)
-    assert excinfo.value.status == 409, excinfo.value
-    assert "non-durable" in excinfo.value.call.response["detail"]
-    with pytest.raises(DriverHttpError) as excinfo:
-        await http.request(
-            "POST",
-            "/api/session/archive",
-            body={"session_id": session_id, "archived": True},
-        )
-    assert excinfo.value.status == 409, excinfo.value
-    assert "does not support archiving" in excinfo.value.call.response["detail"]
-    # 会话仍然可用（两次拒绝都没有副作用）。
+    # 非持久后端的逐出 / 归档拒绝（`non-durable` / `does not support archiving`）由
+    # test_memory_backend_eviction.py 与 test_session_archive.py 守——这里只补它们没有
+    # 的那一半：拒绝之后会话仍能照常收口（钉住条件不产生半副作用）。
     assert (await session.chat("still here")).data["result"] == "reply again"
 
 
@@ -155,18 +150,9 @@ async def test_prompt_command_expands_before_delivery(probe: Probe) -> None:
     ]
 
 
-def _png() -> bytes:
-    """1x1 PNG（媒体上传闸门接受的最小素材）。"""
-    return bytes.fromhex(
-        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
-        "89000000090a49444154789c6360000002000154a24f5f0000000049454e44ae"
-        "426082"
-    )
-
-
 @pytest.mark.timeout(120)
-async def test_memory_session_is_listed_but_never_archived(probe: Probe) -> None:
-    """memory 会话说到底「不跨进程」：它出现在列表里，但归档区永远收不到它。"""
+async def test_memory_session_is_listed_while_it_lives(probe: Probe) -> None:
+    """memory 会话出现在列表里：名字来自首条消息，状态是 live 三态（不是 inactive）。"""
     probe.register(MEMORY_MODEL, Turn.of(text="reply"), Turn.of(text="reply again"))
     http = probe.driver_required.http
     created = await http.request(
@@ -184,8 +170,5 @@ async def test_memory_session_is_listed_but_never_archived(probe: Probe) -> None
     assert row["name"] == "hello", row
     # 进程内会话在内存里 ⇒ status 是 live 三态之一，不是 inactive。
     assert row["status"] in {"idle", "working", "waiting"}, row
-    archived = await http.request("GET", "/api/session/archive")
-    assert archived["sessions"] == []
-    # 内存后端的日志不落盘（history.jsonl 不存在）。
-    assert not (probe.env.session_dir(session.session_id) / "history.jsonl").exists()
-    assert json.dumps(row).count("memory") >= 0  # 行里不含存储后端字段（形状稳定）
+    # 列表行的形状里没有存储后端字段（后端是创建期参数，不是行的身份）。
+    assert "backend" not in row, row

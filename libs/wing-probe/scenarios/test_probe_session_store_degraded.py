@@ -111,11 +111,6 @@ async def test_unreadable_history_still_lists_the_session(probe: Probe) -> None:
     assert row["name"] is None, row
     assert row["tags"] == ["seeded"], row
 
-    # 存储根里的杂物文件同样不成会话。
-    (probe.env.sessions_path / "notes.txt").write_text("stray", encoding="utf-8")
-    listing = await probe.driver_required.http.list_sessions()
-    assert "notes.txt" not in {row["id"] for row in listing["sessions"]}
-
 
 @pytest.mark.timeout(120)
 async def test_corrupt_pending_compact_is_dropped_on_reload(probe: Probe) -> None:
@@ -356,5 +351,9 @@ async def test_create_over_a_path_occupied_by_a_file(probe: Probe) -> None:
         "POST", "/api/session/create", body={"session_id": occupied}
     )
     assert again["session_id"] == occupied, again
+    # 存储根里的杂物文件同样不成会话（同名 id 除外，那是上一段的占用场景）。
+    (probe.env.sessions_path / "notes.txt").write_text("stray", encoding="utf-8")
+    listing = await probe.driver_required.http.list_sessions()
+    assert "notes.txt" not in {row["id"] for row in listing["sessions"]}
     assert blocker.read_text(encoding="utf-8") == "not a session dir"
     assert not blocker.is_dir()

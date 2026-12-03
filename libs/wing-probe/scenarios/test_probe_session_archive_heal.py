@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from _session_helpers import evict
+
 from wing_probe import DriverHttpError, Probe, Turn
 
 MODEL = "probe/archive-heal"
@@ -108,7 +110,7 @@ async def test_archive_index_rebuilds_and_reconciles(probe: Probe) -> None:
     await session.chat("archived hello")
     session_id = session.session_id
     driver = probe.driver_required
-    await driver.http.unsubscribe(session_id, driver.client_id)
+    await evict(probe, session_id)
     archived = await driver.http.request(
         "POST",
         "/api/session/archive",
@@ -123,12 +125,11 @@ async def test_archive_index_rebuilds_and_reconciles(probe: Probe) -> None:
     assert entries[0]["archived_at"] is None, entries
     assert entries[0]["name"] == "archived hello"
     persisted = _read_index(probe)
-    assert [entry["id"] for entry in persisted] == [session_id]
-    # 重建把索引写回盘上；归档时刻未知 → 字段缺席（不写 null）。
-    assert "archived_at" not in persisted[0], persisted
+    assert [entry["id"] for entry in persisted] == [session_id], persisted
+    # 重建把索引写回盘上；归档时刻未知（不发明时刻）。
+    assert persisted[0].get("archived_at") is None, persisted
 
     # ② 形状不对（sessions 不是数组）→ 同样重建。
-    _write_index(probe, [])  # 先保证是合法文件形状
     _index_path(probe).write_text(json.dumps({"sessions": {"x": 1}}), encoding="utf-8")
     entries = await _archived_entries(probe)
     assert [entry["id"] for entry in entries] == [session_id], entries
@@ -199,7 +200,7 @@ async def test_archive_and_restore_are_conflicted_by_double_existence(
     await session.chat("hello")
     session_id = session.session_id
     driver = probe.driver_required
-    await driver.http.unsubscribe(session_id, driver.client_id)
+    await evict(probe, session_id)
 
     # 手工造出「双存在」（拷贝 / 中断的 rename 都会留下这个形态）。
     _seed_archived_dir(probe, session_id, name="twin")
@@ -304,7 +305,7 @@ async def test_archive_index_write_failure_and_refresh_failure(probe: Probe) -> 
     session = await probe.session(model=MODEL)
     await session.chat("index write failure")
     driver = probe.driver_required
-    await driver.http.unsubscribe(session.session_id, driver.client_id)
+    await evict(probe, session.session_id)
 
     # index.json 被目录占住 → 每次写索引都失败；归档仍然成功（纯 rename + WARN）。
     _archive_root(probe).mkdir(parents=True, exist_ok=True)

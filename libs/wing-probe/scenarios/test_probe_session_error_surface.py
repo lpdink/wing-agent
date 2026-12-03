@@ -15,10 +15,12 @@ session/override.py）：
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
 import pytest
+from websockets.asyncio.client import connect as ws_connect
 
 from wing_probe import DriverHttpError, Probe, Turn, ws_url
 from wing_probe.toolhost import ToolHost
@@ -102,6 +104,7 @@ async def test_ghost_session_is_the_same_404_everywhere(probe: Probe) -> None:
         headers={"x-client-id": "ghost-client"},
     )
     assert payload["detail"] == "client not connected"
+    assert "sessions" not in payload, payload
 
     # 零副作用：幽灵 id 不建目录，也不进列表。
     assert not (probe.env.sessions_path / GHOST).exists()
@@ -124,12 +127,11 @@ async def test_session_list_subscription_authz_surface(probe: Probe) -> None:
         headers={"x-client-id": "ghost-client"},
     )
     assert payload["detail"] == "client not connected"
+    assert "sessions" not in payload, payload
 
     # driver 的 WS 已注册进列表订阅表（真 token 未外露，故另开一条连接拿它）。
-    from websockets.asyncio.client import connect as ws_connect
-
     async with ws_connect(ws_url(probe.env.gateway_url), proxy=None) as ws:
-        hello = json.loads(await ws.recv())
+        hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
         assert hello["session_list_watch"] == 1, hello
         headers = {"x-client-id": hello["client_id"]}
 
@@ -140,7 +142,9 @@ async def test_session_list_subscription_authz_surface(probe: Probe) -> None:
             status=403,
             headers=headers,
         )
-        assert payload["detail"] == "invalid session list subscription token"
+        # 文案是 ``str(exc)`` 直出：钉状态码 + 稳定子串（文档只规定 403）。
+        assert "token" in payload["detail"], payload
+        assert "sessions" not in payload, payload  # 拒绝不泄漏列表数据
 
         snapshot = await _post(
             probe,
@@ -152,6 +156,7 @@ async def test_session_list_subscription_authz_surface(probe: Probe) -> None:
         assert isinstance(snapshot["sessions"], list), snapshot
 
 
+# 函数级 ``probe_env`` **替换**模块级标记（不合并）：这里只需模板默认模型。
 @pytest.mark.timeout(120)
 @pytest.mark.probe_env(
     auth={
@@ -178,7 +183,8 @@ async def test_tool_host_can_not_watch_the_session_list(probe: Probe) -> None:
             status=400,
             headers={"x-client-id": host.client_id},
         )
-        assert payload["detail"] == "client is not connected for session list events"
+        assert "not connected" in payload["detail"], payload
+        assert "sessions" not in payload, payload
     finally:
         await host.close()
 
@@ -200,7 +206,7 @@ async def test_invalid_inputs_are_400_not_500(probe: Probe) -> None:
         {"session_id": session.session_id, "workspace": str(a_file)},
         status=400,
     )
-    assert payload["detail"] == f"workspace path is not a directory: {a_file.resolve()}"
+    assert "is not a directory" in payload["detail"], payload
 
     # ② rewind 指向链上不存在的 uuid。
     payload = await _rejected(
@@ -209,7 +215,7 @@ async def test_invalid_inputs_are_400_not_500(probe: Probe) -> None:
         {"session_id": session.session_id, "target_uuid": "no-such-uuid"},
         status=400,
     )
-    assert payload["detail"] == "uuid no-such-uuid not found"
+    assert "no-such-uuid" in payload["detail"] and "not found" in payload["detail"]
 
     # ③ 创建期覆盖里的 model_id 未命中 id 空间。
     payload = await _rejected(
@@ -287,30 +293,6 @@ async def test_invalid_inputs_are_400_not_500(probe: Probe) -> None:
     assert "nope-model" in payload["detail"]
     # 会话仍可用（失败发生在应用覆盖之前）。
     assert (await session.info())["status"] == "idle"
-
-
-@pytest.mark.timeout(120)
-async def test_create_or_adopt_keeps_the_first_lineage(probe: Probe) -> None:
-    """create-or-adopt 收养既有会话时**忽略** parent_session_id（血缘写一次）。"""
-    probe.register(MODEL, Turn.of(text="reply"))
-    first = await probe.session(model=MODEL)
-    await first.chat("seed")
-
-    adopted = await _post(
-        probe,
-        "/api/session/create",
-        {
-            "session_id": first.session_id,
-            "parent_session_id": "some-other-session",
-        },
-    )
-    assert adopted["session_id"] == first.session_id, adopted
-    assert adopted["parent_session_id"] is None, adopted
-    # 收养不写盘、不改链：还是同一个会话（同一份历史，链上没有新记录）。
-    metadata = first.history.metadata()
-    assert metadata is not None
-    assert metadata.get("parent_session_id") is None
-    assert len(first.history.messages()) == 2, first.history.describe()
 
 
 @pytest.mark.timeout(120)

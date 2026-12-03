@@ -22,7 +22,6 @@ import time
 from pathlib import Path
 
 import pytest
-from _metrics_helpers import scrape_metrics
 
 from wing_probe import Probe, Turn
 from wing_probe.sqlite import read_only_connect
@@ -40,6 +39,8 @@ LOG_SOURCE = "seeded-log-source"
 META_SOURCE = "seeded-meta-source"
 #: 三档都拿不到 → 跳过。
 NO_TIME = "seeded-no-time-source"
+#: 第二次重启前才落盘的候选（幂等断言的正信号）。
+SECOND_ROUND = "seeded-second-round"
 #: 归档区：不可解析 id（live=False 不回读日志）→ ``meta`` 档。
 ARCHIVED_META = "seeded-archived-meta"
 #: 归档区：没有 metadata.json → 用索引条目自身的快照。
@@ -74,8 +75,17 @@ def _seed_archived(probe: Probe, session_id: str, *, with_metadata: bool) -> Non
             json.dumps({"tags": ["seeded"], "last_interaction": OLD_TIMESTAMP}),
             encoding="utf-8",
         )
+    # 首条记录带一个**更晚**的 ts：归档候选（live=False）若回读日志，分档会变成 log。
     (directory / "history.jsonl").write_text(
-        json.dumps({"role": "user", "uuid": "u1", "content": "archived"}) + "\n",
+        json.dumps(
+            {
+                "role": "user",
+                "uuid": "u1",
+                "content": "archived",
+                "ts": "2022-12-31T23:59:58",
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -118,11 +128,18 @@ async def test_startup_backfill_completes_the_session_catalog(probe: Probe) -> N
     # 建会话时（物化）就已经登记过一行——创建路径与回填共用同一张表。
     assert created_id in _catalog_rows(db_path)
 
-    _seed_live(probe, ID_SOURCE, first_record={"ts": "2019-05-06T07:08:09"})
+    # 每一档都同时带着"更低档位"的时间事实：优先级被调换时断言才会红。
+    _seed_live(
+        probe,
+        ID_SOURCE,
+        first_record={"ts": "2019-05-06T07:08:09"},
+        last_interaction="2018-01-02T03:04:05",
+    )
     _seed_live(
         probe,
         LOG_SOURCE,
         first_record={"ts": "2021-02-03T04:05:06"},
+        last_interaction=OLD_TIMESTAMP,
     )
     _seed_live(
         probe,
@@ -191,16 +208,11 @@ async def test_startup_backfill_completes_the_session_catalog(probe: Probe) -> N
     assert archived["totals"]["sessions"] == 0
     assert [row["key"] for row in archived["rows"]] == [ARCHIVED_META]
 
+    _seed_live(probe, SECOND_ROUND, first_record={"ts": "2023-04-05T06:07:08"})
     await probe.restart_gateway()
-    http = probe.driver_required.http
-    completion = (
-        "wing_background_job_last_success_timestamp_seconds",
-        (("job", "session-catalog"),),
-    )
-    async with asyncio.timeout(10):
-        while completion not in (await scrape_metrics(http)).samples:
-            await asyncio.sleep(0.05)
-    again = _catalog_rows(db_path)
+    again = await _wait_for_rows(db_path, expected | {SECOND_ROUND})
+    second = again.pop(SECOND_ROUND)
+    assert second["created_source"] == "log", dict(second)
     assert {key: dict(row) for key, row in again.items()} == {
         key: dict(row) for key, row in rows.items()
     }
