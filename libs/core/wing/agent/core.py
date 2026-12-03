@@ -198,24 +198,11 @@ class WingAgent:
 
     @property
     def model_display_name(self) -> str | None:
-        """当前模型的展示名（配置声明的投影；未声明 = None）。
+        """按当前配置投影展示名，未声明时返回 None。
 
-        与 capabilities 同款实时解析：展示名不是身份，任何匹配 / 变更仍以
-        model + provider 为准；前端只在展示层消费（缺省回落 self.model）。
-
-        provider 不可解析（配置里已删、池里也没有旧实例）不是本属性的失败面：
-        展示名是**可选素材**，缺它只意味着"没有展示名"（回落调用名）。因此依赖
-        它的**投影**在本场景下仍然可用——会话列表的四件套、`to_agent_info`
-        （`session/get` 与 sync 重放的 agent 快照）。
-
-        注意保护范围仅限这些投影：`get_status`（`/api/session/info` 的素材）还要
-        读 thinking / reasoning_effort / api_url，它们同为 provider 派生且进请求
-        体，见该方法的说明。
+        与冷会话列表共用声明侧解析，provider 实例的构建和退场不影响展示名。
         """
-        try:
-            provider_cfg = self.model_provider.config
-        except ValueError:
-            return None
+        provider_cfg = get_config().find_provider(self._provider_name)
         return resolve_model_display_name(provider_cfg, self.model)
 
     @property

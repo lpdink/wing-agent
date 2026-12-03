@@ -303,6 +303,7 @@ ACP 在日志记录会话及答复请求 ID，`session/prompt` 继续等待当�
 provider 实例是**无状态**的（配置 + 连接池），生命周期归 `wing.provider.pool` 的**全进程共享池**——每 provider name 一个实例（懒建），全部会话共用（模型目录 = 配置静态投影，**不经池**，见上）。旧版「每 agent 一份 client 表」会按 会话数 × provider 数 放大 socket 占用（httpx keepalive 连接只在下次使用连接池时才被过期检查，会一直挂着），reload 的逐会话重建还会把在途请求的 client 关死（#172：重试栈绑死在已关闭实例上，永不成功）。
 
 - agent 只持有 **provider name** 与调用名（`WingAgent.provider_name` / `model`，同源同刻——切换模型时由 model_id 单键查表一次性写入），实例经 `get_provider(name)` 实时解析；切模型 = 换 name，无需创建/关闭任何 client。
+- 会话列表（含订阅）、会话详情与同步重放从当前配置查展示名。已加载会话提供内存中的绑定，冷会话按恢复规则解析记录。provider 名或模型声明缺失时，展示名回落为 `None`。
 - 一切**会话级参数**经 `RequestOptions` 在每次调用时注入（`WingAgent.request_options()` → `generate(..., options=)`）：
 
 | 参数 | 用途 | 缺省 |

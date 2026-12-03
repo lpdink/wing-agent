@@ -1091,6 +1091,14 @@ class Config(BaseModel):
             for provider in self.providers
         ]
 
+    def find_provider(self, name: str) -> ProviderConfig | None:
+        """按名称查 provider 声明，缺少名称或未命中时返回 None。"""
+        if not name:
+            return None
+        return next(
+            (provider for provider in self.providers if provider.name == name), None
+        )
+
     def get_provider(self, name: str) -> ProviderConfig:
         """按 name 取 provider 配置（name 必填——不存在「默认 provider」概念）。
 
@@ -1099,7 +1107,7 @@ class Config(BaseModel):
         """
         if not name:
             raise ValueError("provider name is required")
-        for p in self.providers:
-            if p.name == name:
-                return p
-        raise ValueError(f"provider '{name}' not found")
+        provider = self.find_provider(name)
+        if provider is None:
+            raise ValueError(f"provider '{name}' not found")
+        return provider

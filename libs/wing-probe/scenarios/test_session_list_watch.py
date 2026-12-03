@@ -164,3 +164,52 @@ async def test_list_stream_observes_turns_and_store_changes(
         assert reset["type"] == "session_list_reset"
         await watch.subscribe(5)
         await watch.assert_snapshot_parity()
+
+
+@pytest.mark.probe_env(
+    models=[{"name": MODEL, "display_name": "Broken Provider Model"}],
+    provider_extra={"base_url": "http://127.0.0.1:invalid-port/v1"},
+)
+async def test_list_stream_survives_provider_construction_failure(probe: Probe) -> None:
+    driver = probe.driver_required
+    http = driver.http
+    session = await probe.session(model=MODEL, subscribe=False)
+    sid = session.session_id
+    await http.request(
+        "POST",
+        "/api/session/subscribe",
+        headers={"X-Client-Id": driver.client_id},
+        body={"session_id": sid, "replay": False},
+    )
+    await session.send("materialize the session")
+    turn = await session.watch.expect("turn_result")
+    assert turn.data["subtype"] == "error_during_execution", turn.data
+    assert any("InvalidURL: Invalid port" in err for err in turn.data["errors"])
+
+    url = probe.env.gateway_url.replace("http:", "ws:") + "/ws"
+    async with connect(url, proxy=None) as ws:
+        watch = ListWatch(ws, http, json.loads(await ws.recv()))
+        listing = await http.list_sessions()
+        row = next(row for row in listing["sessions"] if row["id"] == sid)
+        assert row["status"] == "idle"
+        assert row["model_id"] == MODEL
+        assert row["model_name"] == MODEL
+        assert row["provider_name"] == "probe"
+        assert row["model_display_name"] == "Broken Provider Model"
+
+        await watch.subscribe(1)
+        await watch.assert_snapshot_parity()
+        await http.request(
+            "POST", "/api/session/update", body={"session_id": sid, "title": "renamed"}
+        )
+        updated = await watch.expect_status(sid, "idle")
+        assert updated["name"] == "renamed"
+        assert updated["model_display_name"] == row["model_display_name"]
+        await watch.assert_snapshot_parity()
+
+    await http.subscribe(sid, driver.client_id)
+    sync = await session.watch.expect("sync_session")
+    detail = await http.get_session(sid)
+    for agent in (sync.data["agent"], detail["agent"]):
+        for key in ("model_id", "model_name", "provider_name", "model_display_name"):
+            assert agent[key] == row[key]

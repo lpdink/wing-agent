@@ -23,6 +23,7 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -393,6 +394,32 @@ class TestListSurvivesBrokenConfig:
     四件套——展示名经 provider 解析，而 provider 可能已从配置里删掉（池里恰好也
     没有旧实例）。那一路必须降级（四件套里只有展示名变 None），而不是抛错。
     """
+
+    @pytest.mark.asyncio
+    async def test_projection_does_not_construct_a_provider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        _use_config(monkeypatch, models=[FLASH], agents=[("default", "ds-flash")])
+        factory = Mock(side_effect=ImportError("SOCKS support unavailable"))
+        monkeypatch.setattr("wing.provider.pool.create_provider", factory)
+        sm = SessionManager({"file": FileSessionStore(tmp_path / "sessions")})
+        session = materialize(sm.create_session())
+        session.context_manager.add_message(Message(role="user", content="hello"))
+
+        entry = _entry(sm, session.session_id)
+        assert entry.status == "idle"
+        assert _model_quartet(entry) == (
+            "ds-flash",
+            "deepseek-flash-2026",
+            "p",
+            "DeepSeek Flash",
+        )
+        assert session.to_agent_info().model_display_name == "DeepSeek Flash"
+        factory.assert_not_called()
+
+        with pytest.raises(ImportError, match="SOCKS support unavailable"):
+            session.agent.get_status()
+        factory.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_provider_removed_from_config_degrades_the_display_name(
