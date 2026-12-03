@@ -435,8 +435,8 @@ probe 的事实视图（`derive_flat_fields`）。
 - **记账来源 = 直播事件**。`SessionManager` 订阅一次 EventBus，按 `session_id`
   从工作集找到对应 `Session`，交给它处理 `user_message_accepted` / `llm_call_metrics` /
   `tool_call_result` / `turn_result`。`user_message_committed` 走同一入口刷新会话列表。
-  LLM 调用时长在 ReAct 层测量、工具执行时长在 `tool_executor` 测量，两者随事件携带
-  （`duration_ms`；工具侧 `None` 表示未实际执行）。账本全量等于前端基线加直播增量。
+  LLM 调用时长在 ReAct 层测量、工具执行时长在 `tool_executor` 测量，两者随既有事件携带
+  （`duration_ms`；工具侧 `None` = 中断合成的结果，不算一次执行）。账本全量等于前端基线加直播增量。
 - **落盘时机**：回合收尾（`turn_result`）、会话释放（`Session.aclose`）与网关
   退出（`lifespan` finally 的 `SessionManager.flush_usage`）是显式落盘点；
   回合中途另有 10s 节流的兜底，进程被硬杀时丢失窗口有界。写的是全量覆盖

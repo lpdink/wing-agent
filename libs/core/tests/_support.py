@@ -45,6 +45,7 @@ from wing.store.file import FileMessageLog
 
 
 def reset_event_bus() -> None:
+    """清空总线及会话管理器的订阅，仅用于不跨重置复用管理器的测试。"""
     event_bus._subscribers.clear()
     for client_id in event_bus.routing_table:
         event_bus.route_detach_client(client_id)

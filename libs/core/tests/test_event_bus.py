@@ -312,15 +312,30 @@ def test_owner_expiry_during_emit_keeps_later_subscribers(bus: EventBus):
             received.append(event)
 
     owners = [Owner()]
-    bus.subscribe(lambda _event: owners.clear())
     bus.subscribe_weak(owners[0], Owner.on_event)
+    bus.subscribe(lambda _event: owners.clear())
     bus.subscribe(received.append)
     assert bus.subscriber_count == 3
 
     event = DeliveredEvent()
     bus.emit(event)
-    assert received == [event]
+    assert received == [event, event]
     assert bus.subscriber_count == 2
+
+    later = DeliveredEvent()
+    bus.emit(later)
+    assert received == [event, event, later]
+
+
+def test_weak_subscription_rejects_a_bound_callback(bus: EventBus):
+    class Owner:
+        def on_event(self, event):
+            pass
+
+    owner = Owner()
+    with pytest.raises(TypeError, match="requires an unbound callback"):
+        bus.subscribe_weak(owner, owner.on_event)  # ty: ignore[invalid-argument-type]
+    assert bus.subscriber_count == 0
 
 
 class TestSessionScopeWithRoutingChanges:

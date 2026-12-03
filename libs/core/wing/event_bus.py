@@ -60,7 +60,10 @@ Subscriber = Callable[["WingEvent"], None]
 
 
 class EventBus:
-    """同步向订阅者投递事件，先为 Gateway 定型 event.target。"""
+    """同步向订阅者投递事件，回调收到已定型的 event.target。
+
+    route_attach / route_detach 只维护路由。
+    """
 
     def __init__(self) -> None:
         self._subscribers: list[Subscriber] = []
@@ -72,9 +75,9 @@ class EventBus:
         """投递事件：根据 scope 查路由表，计算 EventTarget，注入到 event.target。
 
         scope 由投递者指定：
-          - "session"：从 RequestContext 取 session_id，查路由表得到 client_ids，
+          - "session"：按 session_id（缺省取 RequestContext）查路由表，
             构造 EventTarget(scope="client", client_ids=[...])
-          - "global"：构造 EventTarget(scope="global)
+          - "global"：使用 EventTarget(scope="global")
           - "client"：投递者直接指定 client_ids
 
         Gateway 只看到 "global" 或 "client" + client_ids，不感知 session_id。
@@ -91,7 +94,7 @@ class EventBus:
 
         target = event.target
         if target is None:
-            event.target = EventTarget(scope="global")
+            event.target = EventTarget(scope="global", client_ids=[])
         elif target.scope == "session":
             sid = event.session_id
             clients = self._clients_by_session.get(sid) if sid is not None else None
@@ -112,7 +115,9 @@ class EventBus:
     def subscribe_weak[T](
         self, owner: T, callback: Callable[[T, WingEvent], None]
     ) -> None:
-        """订阅随 owner 的生命周期，callback 必须是未绑定方法。"""
+        """owner 回收时自动退订，callback 以未绑定方法传入。"""
+        if getattr(callback, "__self__", None) is not None:
+            raise TypeError("subscribe_weak requires an unbound callback")
 
         def dispatch(event: WingEvent) -> None:
             if (current := owner_ref()) is not None:

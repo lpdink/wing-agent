@@ -29,13 +29,14 @@ case：
 - 所以「每事件成本随速率下降」的成因是**进程热起来后每次唤醒的固定开销被摊薄**，
   不是批量解析本身。`read` case 会同时打印 `reads/event`，让这一点自证。
 
-退出码：0 = 通过；1 = EventBus 规模门禁失败；2 = 环境不满足（fd 上限不足 / 上游没起来）。
+退出码：0 = 跑完（门禁通过）；1 = EventBus 规模门禁失败；2 = 环境不满足（fd 上限不足 / 上游没起来）。
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import json
 import os
 import platform
@@ -46,7 +47,9 @@ import sys
 import tempfile
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
+from io import StringIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -79,9 +82,9 @@ PAYLOAD_HINT_BYTES = 162
 SSE_FRAME = b'data: {"choices":[{"delta":{"content":"hello world"}}]}\n\n'
 
 
-def cores(us_per_event: float) -> float:
+def cores(us_per_event: float, events_per_s: int = TARGET_EVENTS_PER_S) -> float:
     """每事件成本（µs）→ 目标档折合核数。"""
-    return us_per_event * TARGET_EVENTS_PER_S / 1e6
+    return us_per_event * events_per_s / 1e6
 
 
 def _median(samples: Sequence[float]) -> float:
@@ -480,10 +483,14 @@ async def _read_scale(
 
 EVENTBUS_SCALE = 10_000
 EVENTBUS_MAX_GROWTH = 2.0
+EVENTBUS_EVENT_TYPES = ("text", "tool_call_result")
 
 
 def _emit_samples(event: WingEvent, iterations: int) -> list[float]:
     scope = EventTarget(scope="session")
+    for _ in range(min(1000, iterations)):
+        event.target = scope
+        event_bus.emit(event)
     samples: list[float] = []
     for _ in range(3):
         started = time.process_time()
@@ -539,10 +546,12 @@ async def _measure_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult
             runtime.sm.evict(session.session_id, reason="event bus benchmark")
         await runtime.sm.wait_teardowns()
         runtime.reaper.detach()
+        if runtime.wake._installed:
+            event_bus.unsubscribe(runtime.wake._on_event)
     return result
 
 
-def _case_eventbus(conns: int, iterations: int) -> CaseResult:
+def _case_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult:
     from wing.config import Config
     from wing.db import close_database
 
@@ -565,10 +574,75 @@ def _case_eventbus(conns: int, iterations: int) -> CaseResult:
         patch("wing.config.loader._config", config),
     ):
         try:
-            sizes = sorted({1, conns, EVENTBUS_SCALE})
             return run_sync(_measure_eventbus(sizes, iterations))
         finally:
             close_database()
+            # 回收这次测量的 runtime 引用环及其弱订阅。
+            gc.collect()
+
+
+def _eventbus_scale_errors(result: CaseResult, sizes: Sequence[int]) -> list[str]:
+    expected = {f"{kind}:{size}" for kind in EVENTBUS_EVENT_TYPES for size in sizes}
+    missing = expected - {reading.key for reading in result.readings}
+    if missing:
+        return [f"Missing EventBus measurements: {', '.join(sorted(missing))}"]
+
+    errors: list[str] = []
+    for event_type in EVENTBUS_EVENT_TYPES:
+        baseline = result.by_key(f"{event_type}:1")
+        for size in sizes:
+            reading = result.by_key(f"{event_type}:{size}")
+            growth = reading.us_per_event / baseline.us_per_event
+            reading.extra["growth"] = growth
+            if growth > EVENTBUS_MAX_GROWTH:
+                errors.append(
+                    f"{reading.label}: {growth:.2f}x the 1-session cost "
+                    f"(limit {EVENTBUS_MAX_GROWTH:g}x)"
+                )
+    initial_subscribers = result.by_key("text:1").extra["subscribers"]
+    for size in sizes:
+        subscribers = result.by_key(f"text:{size}").extra["subscribers"]
+        if subscribers != initial_subscribers:
+            errors.append(
+                f"{size} sessions: {subscribers:g} bus subscribers "
+                f"(expected {initial_subscribers:g})"
+            )
+    return errors
+
+
+def _selftest_eventbus_check() -> None:
+    sizes = (1, TARGET_CONNS, EVENTBUS_SCALE)
+    args = ("--case", "eventbus", "--json", "--check")
+    for cost, subscribers, expected_status in ((2.0, 5, 0), (2.5, 5, 1), (1.0, 6, 1)):
+        result = CaseResult(
+            "eventbus",
+            [
+                Reading(
+                    key=f"{event_type}:{size}",
+                    label=f"{event_type} @ {size}",
+                    us_per_event=cost if size == EVENTBUS_SCALE else 1.0,
+                    samples=[cost if size == EVENTBUS_SCALE else 1.0],
+                    extra={"subscribers": subscribers if size == EVENTBUS_SCALE else 5},
+                )
+                for size in sizes
+                for event_type in EVENTBUS_EVENT_TYPES
+            ],
+        )
+        with (
+            patch(f"{__name__}._case_eventbus", return_value=result),
+            redirect_stdout(StringIO()),
+            redirect_stderr(StringIO()),
+        ):
+            status = main(args)
+        assert status == expected_status, (cost, subscribers, status, expected_status)
+    result.readings.pop()
+    with (
+        patch(f"{__name__}._case_eventbus", return_value=result),
+        redirect_stdout(StringIO()),
+        redirect_stderr(StringIO()) as errors,
+    ):
+        assert main(args) == 1
+    assert "Missing EventBus measurements" in errors.getvalue()
 
 
 # ── emit：每个事件的对象与序列化 ────────────────────────────────
@@ -832,26 +906,30 @@ def _budget(cases: dict[str, CaseResult], conns: int) -> dict[str, Any]:
     egress = cases["egress"].by_key("coalesce:1")
     components = [
         ("读 + SSE 解析", read.us_per_event),
-        ("EventBus 扇出（路由 + 订阅者）", eventbus.us_per_event),
+        ("EventBus 分派（1 个收件人）", eventbus.us_per_event),
         ("事件对象 + 序列化", emit.us_per_event),
         ("WS 出网", egress.us_per_event),
     ]
     total = sum(value for _, value in components)
+    events_per_s = conns * TARGET_FPS
     return {
         "target": {
             "conns": conns,
             "fps": TARGET_FPS,
-            "events_per_s": conns * TARGET_FPS,
+            "events_per_s": events_per_s,
         },
         "components": [
             {
                 "name": name,
                 "us_per_event": round(value, 2),
-                "cores": round(cores(value), 3),
+                "cores": round(cores(value, events_per_s), 3),
             }
             for name, value in components
         ],
-        "total": {"us_per_event": round(total, 2), "cores": round(cores(total), 3)},
+        "total": {
+            "us_per_event": round(total, 2),
+            "cores": round(cores(total, events_per_s), 3),
+        },
         "reads_per_event": round(read.extra.get("reads_per_event", 0.0), 4),
     }
 
@@ -953,7 +1031,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--check", action="store_true", help="检查 eventbus 档位的每事件成本增幅"
     )
+    parser.add_argument("--selftest", action="store_true", help="验证规模门禁的退出码")
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.selftest:
+        _selftest_eventbus_check()
+        print("EventBus scale check selftest passed")
+        return 0
     if args.check and args.case != "eventbus":
         parser.error("--check requires --case eventbus")
     if args.conns is not None and args.conns < 1:
@@ -1019,20 +1102,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     status = 0
     if "eventbus" in wanted:
-        eventbus = _case_eventbus(conns, 8000 if not full else 20000)
+        sizes = {1, conns}
+        if full or args.case == "eventbus":
+            sizes.add(EVENTBUS_SCALE)
+        levels = sorted(sizes)
+        eventbus = _case_eventbus(levels, 8000 if not full else 20000)
         cases["eventbus"] = eventbus
-        for reading in eventbus.readings:
-            event_type, _ = reading.key.split(":")
-            baseline = eventbus.by_key(f"{event_type}:1").us_per_event
-            growth = reading.us_per_event / baseline
-            reading.extra["growth"] = growth
-            if args.check and growth > EVENTBUS_MAX_GROWTH:
-                print(
-                    f"{reading.label}: {growth:.2f}x the 1-session cost "
-                    f"(limit {EVENTBUS_MAX_GROWTH:g}x)",
-                    file=sys.stderr,
-                )
-                status = 1
+        errors = _eventbus_scale_errors(eventbus, levels)
+        if args.check and errors:
+            for error in errors:
+                print(error, file=sys.stderr)
+            status = 1
 
     if "emit" in wanted:
         cases["emit"] = _case_emit(50000 if not full else 200000)

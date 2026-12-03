@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
 
 import pytest
 import yaml
+from _metrics_helpers import scrape_metrics as _scrape
 from _session_helpers import evict_and_wait_inactive
 
 from wing_probe import (
@@ -18,29 +18,14 @@ from wing_probe import (
     Usage,
     assert_compact_transition,
 )
-from wing_probe.metrics_text import MetricsText, parse
+from wing_probe.metrics_text import MetricsText
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(120)]
 
 MODEL = "probe/prom-metrics"
 BOUNDARY_PROMPT_COUNTS = (2**53, 1, 1, 1, 1)
-CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 ADMIN_KEY = "metrics-probe-admin"
 TOOL_KEY = "metrics-probe-tool"
-
-
-async def _scrape(
-    http: DriverHttp, *, headers: Mapping[str, str] | None = None
-) -> MetricsText:
-    call, body = await http.request_raw("GET", "/metrics", headers=headers)
-    assert call.status == 200, call.render()
-    assert call.response_headers.get("content-type") == CONTENT_TYPE, (
-        call.response_headers
-    )
-    try:
-        return parse(body.decode("utf-8"))
-    except ValueError as exc:
-        raise AssertionError(f"{call.render()}\n{exc}") from exc
 
 
 def _counters(scrape: MetricsText) -> dict[str, float]:

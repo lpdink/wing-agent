@@ -13,7 +13,7 @@
 | **AgentTemplate** | agent 模板：model（引用 id）/ tools / system_prompt / skills / rules，来自配置 `agents:`；`model` 是 id，经 `Config.find_model()` 查表得到调用名与 provider（`session/template.py`，无「默认第一个 provider」）。 |
 | **WingAgent** | ReAct agent，`wing/agent/` 包（core / react_loop / tool_executor / event_sink / inbox / tool_context）；公开导入路径经 re-export 保持不变（PR #53）。 |
 | **ToolContext** | 工具侧窄接口 Protocol（session_id / yolo / cwd / ask_feedback / emit / interrupt hooks）；工具收 `ctx` 而非整个 agent，取代旧的 `AgentStateBag` 字符串耦合（PR #53）。 |
-| **EventBus** | 全局单例事件路由，Runtime 发事件、Gateway 订阅转发（`event_bus.py`）。 |
+| **EventBus** | 全局单例事件路由（`event_bus.py`）。会话事件按 `session_id` 查收件人，Gateway 订阅转发，SessionManager 订阅并分派记账。 |
 
 ## 模型（三名词）
 

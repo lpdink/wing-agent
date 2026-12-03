@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 from wing.chain import TrackedList
 from wing.common.utils import InvalidInputError, require_utf8
@@ -63,7 +63,7 @@ from .usage import UsageTracker
 if TYPE_CHECKING:
     from wing.agent import WingAgent
     from wing.agent.inbox import InputRequestIds
-    from wing.event.base import AgentInfo, SessionStatus, WingEvent
+    from wing.event.base import AgentInfo, SessionStatus
 
     from .override import AgentOverride
     from .template import AgentTemplate
@@ -257,12 +257,12 @@ def validate_media_refs(
             )
 
 
-OBSERVED_SESSION_EVENTS = (
-    LLMCallMetricsEvent,
-    ToolCallResultEvent,
-    UserMessageCommittedEvent,
-    UserMessageAcceptedEvent,
-    TurnResultEvent,
+SessionLiveEvent = (
+    LLMCallMetricsEvent
+    | ToolCallResultEvent
+    | UserMessageCommittedEvent
+    | UserMessageAcceptedEvent
+    | TurnResultEvent
 )
 
 
@@ -839,9 +839,9 @@ class Session:
         self._usage.seal()
         self._messages.seal()
 
-    def on_live_event(self, event: "WingEvent") -> None:
+    def on_live_event(self, event: SessionLiveEvent) -> None:
         """经 SessionManager 按会话投递的直播事件，用于记账和刷新列表。"""
-        if self._closed:
+        if self._closed or event.session_id != self._session_id:
             return
         if isinstance(event, LLMCallMetricsEvent):
             self._usage.record_llm_call(
@@ -864,6 +864,8 @@ class Session:
             self._metadata.last_turn_subtype = event.subtype
             self._usage.record_turn()
             self._usage.flush()
+        else:
+            assert_never(event)
 
     def _persist_usage(self, usage: SessionUsage) -> None:
         """把用量账本全量写回 metadata.usage 并落盘（best-effort）。

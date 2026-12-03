@@ -7,9 +7,8 @@
 会话释放（``Session.aclose``）与进程退出各有显式落盘点，节流只兜住「一回合
 还没结束进程就没了」的损失窗口。
 
-记录口由 ``Session`` 从事件流驱动（``on_live_event``）——与直播给前端的
-是同一批事件、同一批数字，因此「持久账本 == 基线 + 前端可见增量之和」，
-两端不会各自漂移。
+``SessionManager`` 按 session_id 把直播事件分派给 ``Session.on_live_event``。
+持久账本等于前端基线与可见增量之和。
 """
 
 from __future__ import annotations

@@ -62,8 +62,8 @@ from .fork import _copy_session_media, _fork_slice, _remap_record_uuids
 from .model_binding import resolve_model_binding
 from .override import AgentOverride, validate_override_utf8
 from .session import (
-    OBSERVED_SESSION_EVENTS,
     Session,
+    SessionLiveEvent,
     tool_refs,
     validate_media_refs,
     validate_tool_refs,
@@ -215,7 +215,7 @@ class SessionManager:
 
     def _on_session_event(self, event: WingEvent) -> None:
         if (
-            isinstance(event, OBSERVED_SESSION_EVENTS)
+            isinstance(event, SessionLiveEvent)
             and (sid := event.session_id) is not None
         ):
             if (session := self._sessions.get(sid)) is not None:
@@ -448,10 +448,10 @@ class SessionManager:
         """把会话接入工作集，直播事件依此索引投递给在场会话。"""
         session_id = session.session_id
         self._sessions[session_id] = session
-        if self._list_observer is not None:
-            session.on_list_change = self._list_changed
-            if session.materialized:
-                self._list_changed(session_id)
+        # 活会话句柄通过列表通知维持其工作集的生命周期，detach 时解绑。
+        session.on_list_change = self._list_changed
+        if session.materialized:
+            self._list_changed(session_id)
         self.touch(session_id)
 
     def _record_session_catalog(

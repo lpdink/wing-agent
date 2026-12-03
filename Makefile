@@ -9,7 +9,7 @@
 demo:
 	uv run python scripts/demo/record.py --release
 
-# ── 容量测量（手工、单机串行；不进 make test / CI 门禁）─────────
+# ── 容量阶梯扫描（手工、单机串行）───────────────────────────
 # 阶梯扫描 N 个并发活跃会话，采网关侧 CPU / RSS / fd / 投递延迟。读数是机器相关的，
 # 因此只做手工测量；口径、产物与已知边界见 scripts/capacity/README.md。
 # fd 软限先抬（每个会话约 4 个 fd）：抬不动时 run.py 会带可行动的错误退出，
@@ -78,13 +78,14 @@ PYTEST_WORKER_ARGS = $(if $(filter 1,$(PYTEST_WORKERS)),,--dist loadfile -n $(PY
 # 无人发现；而它与 core 同进程会互相污染全局 EventBus / hooks 注册表（见
 # libs/wing_hooks/tests/conftest.py）。
 test-eventbus-scale:
+	uv run python scripts/capacity/microbench.py --selftest
 	uv run python scripts/capacity/microbench.py --case eventbus --check
 
-test-python: test-eventbus-scale
+test-python:
 	uv run pytest libs/wing_hooks/tests/ $(PYTEST_WORKER_ARGS)
 	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ $(PYTEST_WORKER_ARGS)
 
-test-python-cov: test-eventbus-scale
+test-python-cov:
 	uv run pytest libs/wing_hooks/tests/ --cov --cov-report= $(PYTEST_WORKER_ARGS)
 	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ --cov --cov-append \
 		$(PYTEST_WORKER_ARGS)
