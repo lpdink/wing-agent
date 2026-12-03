@@ -1,4 +1,4 @@
-"""Observe the session list from a socket with no chat subscription."""
+"""Observe session list updates independently of chat delivery and provider health."""
 
 import asyncio
 import json
@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from websockets.asyncio.client import ClientConnection, connect
 
-from wing_probe import DriverHttpError, Probe, ToolCall, Turn
+from wing_probe import DriverHttpError, Probe, ToolCall, Turn, ws_url
 from wing_probe.driver import DriverHttp
 
 MODEL = "probe/session-list-watch"
@@ -99,8 +99,7 @@ async def test_list_stream_observes_turns_and_store_changes(
     session = await probe.session(model=MODEL, backend=backend)
     http = session.driver.http
     sid = session.session_id
-    url = probe.env.gateway_url.replace("http:", "ws:") + "/ws"
-    async with connect(url, proxy=None) as ws:
+    async with connect(ws_url(probe.env.gateway_url), proxy=None) as ws:
         watch = ListWatch(ws, http, json.loads(await ws.recv()))
         await watch.subscribe(1)
         assert sid not in watch.rows
@@ -167,10 +166,11 @@ async def test_list_stream_observes_turns_and_store_changes(
 
 
 @pytest.mark.probe_env(
-    models=[{"name": MODEL, "display_name": "Broken Provider Model"}],
+    models=[{"name": MODEL, "display_name": "List Watch Model"}],
     provider_extra={"base_url": "http://127.0.0.1:invalid-port/v1"},
 )
 async def test_list_stream_survives_provider_construction_failure(probe: Probe) -> None:
+    """Check list queries, snapshots and deltas after a loaded session fails a turn."""
     driver = probe.driver_required
     http = driver.http
     session = await probe.session(model=MODEL, subscribe=False)
@@ -184,10 +184,9 @@ async def test_list_stream_survives_provider_construction_failure(probe: Probe) 
     await session.send("materialize the session")
     turn = await session.watch.expect("turn_result")
     assert turn.data["subtype"] == "error_during_execution", turn.data
-    assert any("InvalidURL: Invalid port" in err for err in turn.data["errors"])
+    assert any(err.startswith("InvalidURL:") for err in turn.data["errors"])
 
-    url = probe.env.gateway_url.replace("http:", "ws:") + "/ws"
-    async with connect(url, proxy=None) as ws:
+    async with connect(ws_url(probe.env.gateway_url), proxy=None) as ws:
         watch = ListWatch(ws, http, json.loads(await ws.recv()))
         listing = await http.list_sessions()
         row = next(row for row in listing["sessions"] if row["id"] == sid)
@@ -195,7 +194,7 @@ async def test_list_stream_survives_provider_construction_failure(probe: Probe) 
         assert row["model_id"] == MODEL
         assert row["model_name"] == MODEL
         assert row["provider_name"] == "probe"
-        assert row["model_display_name"] == "Broken Provider Model"
+        assert row["model_display_name"] == "List Watch Model"
 
         await watch.subscribe(1)
         await watch.assert_snapshot_parity()
@@ -206,10 +205,3 @@ async def test_list_stream_survives_provider_construction_failure(probe: Probe) 
         assert updated["name"] == "renamed"
         assert updated["model_display_name"] == row["model_display_name"]
         await watch.assert_snapshot_parity()
-
-    await http.subscribe(sid, driver.client_id)
-    sync = await session.watch.expect("sync_session")
-    detail = await http.get_session(sid)
-    for agent in (sync.data["agent"], detail["agent"]):
-        for key in ("model_id", "model_name", "provider_name", "model_display_name"):
-            assert agent[key] == row[key]

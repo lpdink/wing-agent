@@ -83,11 +83,8 @@ def _find_model_spec(provider_name: str, model: str) -> ModelSpec | None:
     目录数据一律从 ``get_config()`` 读（模型级窗口 / 能力的唯一来源；provider
     池按设计不持有第二份目录快照）——切换目标不可查时不拦切换、也不改阈值。
     """
-    try:
-        provider_cfg = get_config().get_provider(provider_name)
-    except ValueError:
-        return None
-    return provider_cfg.find_model(model)
+    provider_cfg = get_config().find_provider(provider_name)
+    return provider_cfg.find_model(model) if provider_cfg is not None else None
 
 
 class WingAgent:

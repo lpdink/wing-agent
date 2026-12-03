@@ -1092,12 +1092,11 @@ class Config(BaseModel):
         ]
 
     def find_provider(self, name: str) -> ProviderConfig | None:
-        """按名称查 provider 声明，缺少名称或未命中时返回 None。"""
-        if not name:
-            return None
-        return next(
-            (provider for provider in self.providers if provider.name == name), None
-        )
+        """按名称查 provider 声明，未命中时返回 None。"""
+        for provider in self.providers:
+            if provider.name == name:
+                return provider
+        return None
 
     def get_provider(self, name: str) -> ProviderConfig:
         """按 name 取 provider 配置（name 必填——不存在「默认 provider」概念）。

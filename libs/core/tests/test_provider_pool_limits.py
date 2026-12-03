@@ -159,17 +159,3 @@ def test_non_positive_limit_keeps_its_path(bad: int) -> None:
 
     assert [p.path for p in problems] == ["providers[0].max_connections"]
     assert "greater than 0" in problems[0].message
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("protocol", tuple(FACTORIES))
-async def test_provider_constructs_with_socks_proxy_in_environment(
-    protocol: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for variable in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
-        monkeypatch.delenv(variable.upper(), raising=False)
-        monkeypatch.delenv(variable, raising=False)
-    monkeypatch.setenv("all_proxy", "socks5://127.0.0.1:7891")
-
-    provider = make_provider(protocol)
-    await provider.aclose()

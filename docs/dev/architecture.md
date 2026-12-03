@@ -300,10 +300,14 @@ ACP 在日志记录会话及答复请求 ID，`session/prompt` 继续等待当�
 前者是发给上游的值，后者是渲染素材。**模型目录 = 配置静态声明的同步投影**：远端 `GET /models`
 发现机制已退役，`/api/models` 不再有任何网络依赖（目录的每个 id 全局唯一，是对外可依赖的合同）。
 
+会话列表（含订阅）、`/api/session/get` 和同步重放从当前配置解析展示名。配置移除 provider 后，
+旧实例仍可供已绑定会话发请求，此时展示名回落为 `None`。`/api/session/info` 同时读取请求使用的
+运行期状态，provider 无法构造时该端点会报错。
+
 provider 实例是**无状态**的（配置 + 连接池），生命周期归 `wing.provider.pool` 的**全进程共享池**——每 provider name 一个实例（懒建），全部会话共用（模型目录 = 配置静态投影，**不经池**，见上）。旧版「每 agent 一份 client 表」会按 会话数 × provider 数 放大 socket 占用（httpx keepalive 连接只在下次使用连接池时才被过期检查，会一直挂着），reload 的逐会话重建还会把在途请求的 client 关死（#172：重试栈绑死在已关闭实例上，永不成功）。
 
 - agent 只持有 **provider name** 与调用名（`WingAgent.provider_name` / `model`，同源同刻——切换模型时由 model_id 单键查表一次性写入），实例经 `get_provider(name)` 实时解析；切模型 = 换 name，无需创建/关闭任何 client。
-- 会话列表（含订阅）、会话详情与同步重放从当前配置查展示名。已加载会话提供内存中的绑定，冷会话按恢复规则解析记录。provider 名或模型声明缺失时，展示名回落为 `None`。
+- provider 的 HTTPX 客户端遵循进程环境的代理设置（包括 SOCKS 和 `NO_PROXY`）。
 - 一切**会话级参数**经 `RequestOptions` 在每次调用时注入（`WingAgent.request_options()` → `generate(..., options=)`）：
 
 | 参数 | 用途 | 缺省 |
