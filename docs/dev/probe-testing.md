@@ -20,7 +20,7 @@
 | `make test` | 三组（python / probe / rust）**并行**跑完，末尾统一给结论（失败详情在结论之前）——见 `scripts/collect_output.sh` |
 | CI | `probe-check` job（与 `python-check` / `rust-check` 并列）跑 `make test-probe`；集成覆盖率的 A/B 报告在独立的 `probe-coverage` workflow（不改门禁） |
 
-前提：仓库根跑过 `uv sync`（产出 `.venv/bin/wing-gateway`）；全程离线、无外部 API key、不读写 `~/.wing`。
+前提：仓库根跑过 `uv sync`（产出 `.venv/bin/wing-gateway`），并安装 `ripgrep` 供 Grep 和 Glob 场景使用。全程离线、无外部 API key、不读写 `~/.wing`。
 
 环境变量：
 
@@ -75,6 +75,18 @@ libs/wing-probe/
 ├── tests/                 # 基础设施自测（不起网关；含 conftest 位置门禁；跨文件辅助在 _fake_provider.py）
 └── scenarios/             # 整机场景（可用 wing_probe 和 wing_sdk，禁止 import wing）
 ```
+
+### 主要集成场景
+
+| 测试文件 | 观测面 |
+|---|---|
+| `test_probe_tools_*.py`、`test_sdk_*.py` | 工具执行、宿主注册与连接生命周期、请求参数、回执和工作区副作用 |
+| `test_probe_provider_*.py`、`test_probe_media_*.py` | Anthropic / OpenAI 请求与响应、流中失败与重试、媒体预处理和投影 |
+| `test_probe_config_*.py` | 设置文档的读写、校验与热重载，以及命令和 hook 的实际生效 |
+| `test_probe_session_*.py`、`test_session_eviction.py` | 会话水合、归档、逐出和异常存储状态 |
+| `test_probe_context_*.py`、`test_pending_compact_threshold.py` | 技能与规则、压缩与缓存归因、会话链不变量 |
+| `test_probe_wake_*.py`、`test_wake_restart.py` | 触发器排期、重启补偿、取消和失败投递 |
+| `test_terminal_gateway.py`、`test_workspace_files.py`、`test_usage_metrics.py` | 终端接管、文件浏览和计量的 HTTP / WebSocket 契约 |
 
 ### 设置面场景（`scenarios/test_settings_*.py`，10 个文件 / 17 个用例）
 
@@ -401,10 +413,10 @@ killpg 也 `start_new_session=True`（自成会话），所以**不在**那个�
 
 `probe.allow_arguments_error(reason="...")` 是同一纪律的**窄口径**逃生舱：tool 配对不变量不再把 `arguments_error` 视为违规（用于有意构造"模型吐出坏参数"的场景，见 `scenarios/test_malformed_tool_args.py`；链拓扑与"瞬态记录不落盘"继续强制）。单次断言也可以自行放开：`view.assert_tool_pairing(allow_arguments_error=True)`。
 
-## 已知取舍（与二批范围）
+## 已知取舍
 
 - **env 是 function 级**：每个场景一个新 tmp + 新网关进程 + 新假 Provider，正确性优先；实测每场景的自举 + 收尾约 0.24s（`start` 0.22s + `Driver.connect` 0.013s + `stop` 0.003s——teardown 走快停机，见上一节；`start` 里 200ms 上下是一个新解释器把网关的导入图跑一遍，其中 `fastapi` 一项占一半上下），**这部分开销靠并行摊掉，不靠共享环境**（并行不改变隔离语义，共享会）。场景数量再多一个量级、或并行度吃满之后，下一条路径仍是 spec 记的 session 级共享网关 + 按 model 名分域的剧本，`Probe` 与 `ProbeEnv` 分离就是为了那时只改 fixture 作用域；
-- **二批**（已收窄）：Anthropic 协议路径、性能/时延断言、全事件类型 × `persist` 矩阵。已补齐：工具执行期中断（`scenarios/test_interrupt_tool_phase.py`）、后台自动压缩 / pending 跨进程重启（`scenarios/test_auto_compact.py`）、远程工具宿主（`scenarios/test_remote_tools.py` + `wing_probe/toolhost.py`）、帧切分与重组（`scenarios/test_frame_chunking.py`）；
+- 墙钟成本由网关启动、定时场景和最慢的单个测试文件共同决定。`test_worker_interrupt_recovery.py` 真正等待取消阶梯走完（约 18 秒），再断言迟到收口后的恢复。并行调度用 `--dist loadfile`。
 - 兜底：`make test-probe` 传 `--timeout=120`（另有场景级 `@pytest.mark.timeout(120)`），网关进程在 teardown 被 SIGKILL（快停机，见「停机：快路径与优雅路径」）；`shutdown()` 那条路径另有 wait → `terminate` → `kill` 的阶梯；
 - 网关重试在探测配置里显式打开（`max_retries=2` / `max_retry_delay=1s`，`wing_probe/env.py`）——语义重试场景需要它（`scenarios/test_react_invalid_generation.py`）。计数口径：**一次逻辑调用的剧本消费上界 = 1 + max_retries**，超出即 5xx，仍然可数。
 

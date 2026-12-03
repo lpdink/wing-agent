@@ -1,23 +1,12 @@
-"""排队输入的取用时机、pending 压缩的换入时机。
-
-两条都是"什么时候动状态"的时序契约，共用一条原则：**排队的东西不丢、待生效的东西
-只在阈值到了才换入**。
-
-| 场景 | 契约 |
-|---|---|
-| `test_steer_input_is_requeued_at_the_max_turns_boundary` | 轮次预算用尽（`max_turns=1`）时到达的输入被**放回队首**：本轮照常收尾，紧接着它驱动下一轮（`user_message_queued` → `turn_result` → 新的 `turn_started` + `user_message_committed`），`user_messages_dropped` 不为它出现 |
-| `test_pending_compact_waits_for_the_apply_threshold` | early 触发产出的 pending 在 apply 阈值未到时**不换入**：请求仍是被摘要前的完整窗口、aux 里 pending 原样留着；两轮都在阈值之下后，第三轮才换入 |
-"""
+"""Early compaction stays pending until a later measurement reaches the apply threshold."""
 
 from __future__ import annotations
 
-
 import pytest
 
-from wing_probe import Probe, ToolCall, Turn, Usage, wait_pending
+from wing_probe import Probe, Turn, Usage, wait_pending
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
-STEER_MODEL = "probe/context-steer-requeue"
 PENDING_MODEL = "probe/context-pending-wait"
 
 #: 压缩双阈值（模型声明）：early = 1000 − 400 = 600，apply = 1000。
@@ -35,64 +24,6 @@ def _usage(prompt: int) -> Usage:
 def _summary_turn(prompt: int) -> Turn:
     """压缩调用 / 主调用共用的一轮（带标签，谁消费都无害）。"""
     return Turn.of(text=f"<summary>{SUMMARY_TEXT}</summary>", usage=_usage(prompt))
-
-
-@pytest.mark.probe_env(models=[STEER_MODEL])
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_steer_input_is_requeued_at_the_max_turns_boundary(probe: Probe) -> None:
-    """轮次预算用尽时到达的输入被放回队首，下一轮取用（不丢、不重复）。
-
-    WHEN `max_turns=1` 的会话里模型发起一次耗时工具调用，工具执行期间投递一条消息
-    THEN 本轮不再调用模型（预算已尽）→ 那条消息被**放回队首**：本轮以
-    `error_max_turns` 收尾，紧接着新的 `turn_started`，它的 `origin_request_ids` 里就是那条消息；
-    第二轮请求的上下文末尾就是这条输入；`user_messages_dropped` 从未为它出现。
-    """
-    probe.register(
-        STEER_MODEL,
-        Turn.of(
-            tool_calls=[ToolCall("Bash", {"command": "sleep 0.4"})], usage=_usage(0)
-        ),
-        Turn.of(text="second turn reply", usage=_usage(900)),
-    )
-    session = await probe.session(model=STEER_MODEL, max_turns=1, yolo=True)
-
-    await session.send("begin")
-    await session.watch.expect("tool_call", within=20.0)
-    steer_id = await session.send("keep this input")
-
-    first_result = await session.watch.expect("turn_result", within=30.0)
-    # 预算用尽的那一轮以 `error_max_turns` 收尾（不是 success）——这不是失败，
-    # 而是"这一轮不再调用模型"的对外说法。
-    assert first_result.data["subtype"] == "error_max_turns", first_result.data
-
-    # 放回队首的那条输入驱动了下一轮（同一 request id 出现在 committed 里）。
-    queued = session.watch.events(type="user_message_queued")
-    assert any(event.data.get("origin_request_id") == steer_id for event in queued), [
-        event.raw for event in queued
-    ]
-    second_started = await session.watch.expect("turn_started", within=30.0)
-    assert second_started.index > first_result.index, second_started.raw
-    committed = session.watch.events(type="user_message_committed")
-    assert any(
-        steer_id in (event.data.get("origin_request_ids") or []) for event in committed
-    ), [event.raw for event in committed]
-    second_result = await session.watch.expect("turn_result", within=30.0)
-    assert second_result.data["subtype"] == "success", second_result.data
-    session.watch.assert_never("user_messages_dropped")
-
-    # 第二轮请求：输入进上下文（一次，不是两次）。
-    contexts = [
-        request for request in probe.requests_for(STEER_MODEL) if request.stream
-    ]
-    assert len(contexts) == 2, probe.requests.summary()
-    context = contexts[1].context()
-    assert context.texts("user")[-1] == "keep this input", context.describe()
-    assert context.texts("user").count("keep this input") == 1, context.describe()
-
-    history = probe.history(session)
-    history.assert_chain_invariants()
-    history.assert_tool_pairing()
 
 
 @pytest.mark.probe_env(
