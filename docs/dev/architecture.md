@@ -437,6 +437,8 @@ probe 的事实视图（`derive_flat_fields`）。
   `tool_call_result` / `turn_result`。`user_message_committed` 走同一入口刷新会话列表。
   LLM 调用时长在 ReAct 层测量、工具执行时长在 `tool_executor` 测量，两者随既有事件携带
   （`duration_ms`；工具侧 `None` = 中断合成的结果，不算一次执行）。账本全量等于前端基线加直播增量。
+- **记账生命周期**。EventBus 弱引用 `SessionManager`。已注册的 `Session` 通过 `on_list_change`
+  绑定方法强引用管理器，因此调用方只保留会话句柄时也能继续记账。`detach()` 解除该绑定。
 - **落盘时机**：回合收尾（`turn_result`）、会话释放（`Session.aclose`）与网关
   退出（`lifespan` finally 的 `SessionManager.flush_usage`）是显式落盘点；
   回合中途另有 10s 节流的兜底，进程被硬杀时丢失窗口有界。写的是全量覆盖

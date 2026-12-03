@@ -98,6 +98,7 @@ class EventBus:
         elif target.scope == "session":
             sid = event.session_id
             clients = self._clients_by_session.get(sid) if sid is not None else None
+            # Pydantic 校验 client_ids 时复制列表，保持收件人快照与索引独立。
             event.target = EventTarget(scope="client", client_ids=clients or [])
 
         started = perf_counter()

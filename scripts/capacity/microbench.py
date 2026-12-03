@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """capacity 的入口微基准：把「一帧事件在网关里要花多少 CPU」拆成可复现的 case。
 
-`docs/dev/capacity.md` §6 的成本归因引用了这些读数，本文件是它们的复现路径。
+`docs/dev/capacity.md` §6.5 用本脚本测量现行事件通路。
 它**只**测事件通路（上游 SSE 帧 → 解析 → 事件对象 → 广播 → WS 出网）的每事件 CPU；
 每轮固定成本（上下文装配 / 落盘 fsync / 审计 INSERT / 整段序列化）不在本文件里，
 那是另一条测量轴，随**轮次频率**变化。
@@ -19,8 +19,8 @@ case：
 
 - 一律 `time.process_time()`（进程 CPU，不含阻塞等待）。上游（假 Provider）与出口的接收端
   都跑在**子进程**里，它们的 CPU 不进读数——与真实部署里「模型服务在另一个进程/另一台机器」同形。
-- 折算：`核 = µs/事件 × 事件率 / 1e6`；目标档事件率 = 1000 连接 × 50 帧/s = 50 000 事件/s。
-  这是「满占空比」的定义（每条连接每秒 50 帧），不代表真实模型的 token 速率。
+- 全部核数按 `µs/事件 × 目标档事件率 / 1e6` 折算，事件率取目标连接数 × 50 帧/s。
+  默认 1000 条目标连接对应 50 000 事件/s，`--conns` 可覆盖连接数。
 - **两类读数不可外推**（§6 的结论正建立在这两条上）：
   (a) 单连接、低速率的读数是「空闲进程被唤醒一次」的价格（缓存冷）。同一份代码在 1000 连接时
       每事件只要 1/10；把 N=1 的读数乘上 50k 事件/s 会高估一个数量级。
@@ -69,8 +69,6 @@ from wing.provider.transport import (
 #: 目标档：1000 条连接，每条每秒 50 帧（= 每个上游 delta 一帧）。
 TARGET_CONNS = 1000
 TARGET_FPS = 50
-#: 目标档事件率。预算表里所有的「核」都按它折算。
-TARGET_EVENTS_PER_S = TARGET_CONNS * TARGET_FPS
 #: 单连接节奏：20 ms/帧 = 50 帧/s，与目标档的每连接帧率一致。
 PACE_S = 0.02
 #: 抬到多高（默认软限 256 开不下 1000 条连接）。
@@ -82,9 +80,9 @@ PAYLOAD_HINT_BYTES = 162
 SSE_FRAME = b'data: {"choices":[{"delta":{"content":"hello world"}}]}\n\n'
 
 
-def cores(us_per_event: float, events_per_s: int = TARGET_EVENTS_PER_S) -> float:
+def cores(us_per_event: float, conns: int) -> float:
     """每事件成本（µs）→ 目标档折合核数。"""
-    return us_per_event * events_per_s / 1e6
+    return us_per_event * (conns * TARGET_FPS) / 1e6
 
 
 def _median(samples: Sequence[float]) -> float:
@@ -115,12 +113,12 @@ class Reading:
     #: 取值口径：含 I/O 的读数取 ``min``（干扰只会抬高读数），纯 CPU 的取 ``median``。
     stat: str = "median"
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self, conns: int) -> dict[str, Any]:
         return {
             "key": self.key,
             "label": self.label,
             "us_per_event": round(self.us_per_event, 3),
-            "cores_at_target": round(cores(self.us_per_event), 3),
+            "cores_at_target": round(cores(self.us_per_event, conns), 3),
             "stat": self.stat,
             "samples": [round(s, 2) for s in self.samples],
             "spread": round(_spread(self.samples), 4),
@@ -546,8 +544,7 @@ async def _measure_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult
             runtime.sm.evict(session.session_id, reason="event bus benchmark")
         await runtime.sm.wait_teardowns()
         runtime.reaper.detach()
-        if runtime.wake._installed:
-            event_bus.unsubscribe(runtime.wake._on_event)
+        runtime.wake.uninstall()
     return result
 
 
@@ -611,8 +608,9 @@ def _eventbus_scale_errors(result: CaseResult, sizes: Sequence[int]) -> list[str
 
 
 def _selftest_eventbus_check() -> None:
-    sizes = (1, TARGET_CONNS, EVENTBUS_SCALE)
-    args = ("--case", "eventbus", "--json", "--check")
+    conns = 100
+    sizes = (1, conns, EVENTBUS_SCALE)
+    args = ("--case", "eventbus", "--json", "--check", "--conns", str(conns))
     for cost, subscribers, expected_status in ((2.0, 5, 0), (2.5, 5, 1), (1.0, 6, 1)):
         result = CaseResult(
             "eventbus",
@@ -630,11 +628,13 @@ def _selftest_eventbus_check() -> None:
         )
         with (
             patch(f"{__name__}._case_eventbus", return_value=result),
-            redirect_stdout(StringIO()),
+            redirect_stdout(StringIO()) as stdout,
             redirect_stderr(StringIO()),
         ):
             status = main(args)
         assert status == expected_status, (cost, subscribers, status, expected_status)
+        readings = json.loads(stdout.getvalue())["cases"]["eventbus"]["readings"]
+        assert readings[0]["cores_at_target"] == 0.005
     result.readings.pop()
     with (
         patch(f"{__name__}._case_eventbus", return_value=result),
@@ -922,13 +922,13 @@ def _budget(cases: dict[str, CaseResult], conns: int) -> dict[str, Any]:
             {
                 "name": name,
                 "us_per_event": round(value, 2),
-                "cores": round(cores(value, events_per_s), 3),
+                "cores": round(cores(value, conns), 3),
             }
             for name, value in components
         ],
         "total": {
             "us_per_event": round(total, 2),
-            "cores": round(cores(total, events_per_s), 3),
+            "cores": round(cores(total, conns), 3),
         },
         "reads_per_event": round(read.extra.get("reads_per_event", 0.0), 4),
     }
@@ -967,13 +967,13 @@ def limit_fds() -> int:
     return int(soft)
 
 
-def _print_case(result: CaseResult) -> None:
+def _print_case(result: CaseResult, conns: int) -> None:
     print(f"\n■ {result.name}")
     for reading in result.readings:
         extras = "  ".join(f"{k}={v:g}" for k, v in reading.extra.items())
         print(
             f"  {reading.label}：{reading.us_per_event:.2f} µs/事件"
-            f" → {cores(reading.us_per_event):.2f} 核"
+            f" → {cores(reading.us_per_event, conns):.2f} 核"
             f"（{'最小' if reading.stat == 'min' else '中位'}"
             f" 样本 {[round(s, 2) for s in reading.samples]}"
             f" 极差 {_spread(reading.samples):.0%}）"
@@ -1137,7 +1137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     },
                     "cases": {
                         name: {
-                            "readings": [r.as_dict() for r in res.readings],
+                            "readings": [r.as_dict(conns) for r in res.readings],
                             "notes": res.notes,
                         }
                         for name, res in cases.items()
@@ -1151,7 +1151,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return status
 
     for result in cases.values():
-        _print_case(result)
+        _print_case(result, conns)
     if budget is not None:
         _print_budget(budget)
     print(f"\n总耗时 {time.monotonic() - started:.1f} s")

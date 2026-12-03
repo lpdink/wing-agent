@@ -294,7 +294,8 @@ class Session:
         # 构造时已在盘上，直接放行；新建会话在第一条用户消息到来前零落盘。
         self._materialized = store.exists(session_id)
         self._on_materialize = on_materialize
-        # 列表从存储重读元数据，写入成功后才通知。运行状态变更同步通知。
+        # 元数据写入成功或运行状态变更后通知列表。在场会话通过这个绑定方法
+        # 有意强引用 SessionManager，维持记账分派，直到 detach 解绑。
         self.on_list_change: Callable[[str], None] | None = None
         self._template_name: str | None = None
         # 模型身份三元组的引用词（内存态）：id 是唯一引用词，provider/name 是
@@ -828,8 +829,8 @@ class Session:
 
         封的口径 = 三类写口：用量账本（``UsageTracker.seal``）、metadata
         （``_save_metadata``）、消息日志（``TrackedList.seal`` → 后端实例），外加
-        **物化回调**（置空 ``_on_materialize``：迟到的 ``post`` 不再写
-        ``session_catalog``，已摘除的 Session 也不再反向持有 SessionManager）。
+        **物化回调**（置空 ``_on_materialize``，封住迟到 ``post`` 的 ``session_catalog`` 写入）。
+        物化回调与列表通知（``on_list_change``）解绑后，Session 释放对 SessionManager 的引用。
         三者之外没有第四条落盘路径（``SessionStore`` 是全部持久状态的唯一所有者）。
         """
         self._detached = True

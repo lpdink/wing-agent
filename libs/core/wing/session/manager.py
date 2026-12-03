@@ -448,7 +448,8 @@ class SessionManager:
         """把会话接入工作集，直播事件依此索引投递给在场会话。"""
         session_id = session.session_id
         self._sessions[session_id] = session
-        # 活会话句柄通过列表通知维持其工作集的生命周期，detach 时解绑。
+        # 总线弱引用 manager，因此无列表观察者时也有意绑定此方法。
+        # 移除强引用会让单独保留的会话句柄在 manager 回收后静默停记账。
         session.on_list_change = self._list_changed
         if session.materialized:
             self._list_changed(session_id)

@@ -473,6 +473,26 @@ class TestCancelAndList:
 
 class TestEventDispatch:
     @pytest.mark.asyncio
+    async def test_uninstall_detaches_and_allows_reinstall(
+        self, service: WakeService, ports: FakePorts
+    ) -> None:
+        _session_trigger(service)
+        assert event_bus.subscriber_count == 1
+        service.uninstall()
+        service.uninstall()
+        assert event_bus.subscriber_count == 0
+        event_bus.emit(_done())
+        await _drain()
+        assert ports.delivered == []
+
+        service.install()
+        service.install()
+        assert event_bus.subscriber_count == 1
+        event_bus.emit(_done())
+        await _drain()
+        assert len(ports.delivered) == 1
+
+    @pytest.mark.asyncio
     async def test_done_wakes_and_consumes_the_quota(
         self, service: WakeService, ports: FakePorts
     ) -> None:
