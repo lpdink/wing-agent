@@ -65,8 +65,7 @@ async def test_adopting_a_draft_keeps_the_first_lineage(probe: Probe) -> None:
     )
     assert created["parent_session_id"] == "creator-a", created
 
-    # 草稿还没物化（目录存在但没有 metadata / history）——收养走"认领后内存键已存在"
-    # 那条分支，血缘只写在首次创建时。
+    # 再次 create 会收养内存里的草稿，保留首次创建的血缘。
     adopted = await http.request(
         "POST",
         "/api/session/create",

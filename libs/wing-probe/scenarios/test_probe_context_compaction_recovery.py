@@ -6,7 +6,7 @@
 | 场景 | 契约 |
 |---|---|
 | `test_failed_background_compact_leaves_no_pending_and_retries` | 后台压缩失败 → aux 无 pending、活跃链零变更、`wing_compactions_total{mode="auto",outcome="failed"}` 计数；**下一轮组装重新触发**并成功，随后换入（红线过渡照旧成立） |
-| `test_manual_compact_discards_a_running_background_compact` | 手动压缩抢占在飞的后台压缩：后台 task 被取消（`outcome="discarded"`）、它的结果永不换入；手动压缩自己的链形状成立 |
+| `test_manual_compact_discards_a_running_background_compact` | 手动压缩抢占在飞的后台压缩：后台任务被取消且其结果不会换入；手动压缩自己的链形状成立 |
 | `test_tool_switch_during_manual_compact_aborts_the_compaction` | 压缩期间改链（工具集热切换注入 System Reminder）→ 409「session chain changed during compaction; retry」，链上零压缩痕迹、提醒消息保留 |
 | `test_corrupt_pending_compact_is_dropped_on_resume` | aux 里的 pending 载荷坏掉 → 加载期丢弃（删 aux）且会话照常可用，坏载荷绝不换入 |
 | `test_thresholds_fall_back_to_local_estimate_without_usage` | 一条服务端 usage 都没有 → 阈值与切点共用**本地估算**：切点 = 整窗末端（本轮输入除外） |
@@ -258,7 +258,7 @@ async def test_manual_compact_discards_a_running_background_compact(
     """手动压缩抢占在飞的后台压缩：后台 task 被取消、结果永不换入。
 
     WHEN 第 3 轮触发的后台压缩还挂在 Provider 上（首帧延迟 1s）时下发手动压缩
-    THEN ① 后台 task 被取消（`outcome="discarded"` 计数 1）；② 手动压缩自己成功
+    THEN ① 尚未产出摘要的后台任务被取消；② 手动压缩自己成功
     （`mode="manual", outcome="applied"`），链上出现它写入的压缩节点；③ 之后再跑
     一轮：后台压缩的摘要**没有**换入（aux 始终为空），请求前缀就是手动压缩的节点。
     """
@@ -353,7 +353,7 @@ async def test_tool_switch_during_manual_compact_aborts_the_compaction(
     probe.register(
         ABORT_MODEL,
         Turn.of(text="reply one", usage=_usage(300)),
-        Turn.of(text="reply two", usage=_usage(900)),
+        Turn.of(text="reply two", usage=_usage(500)),
         # 手动压缩的慢响应。
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1200), first_delay=1.0),
         # 压缩被放弃之后的一轮（声明集已同步为缩减后的工具集）。
@@ -444,13 +444,19 @@ async def test_corrupt_pending_compact_is_dropped_on_resume(probe: Probe) -> Non
     跑下一轮：请求前缀里没有压缩节点、链上也没有 `[Compacted]` 记录——坏状态不会
     以"换个进程继续用"的形式复活。
     """
+    fresh_summary = "Summary generated after resuming the session."
+    fresh_reply = Turn.of(
+        text=f"<summary>{fresh_summary}</summary>", usage=_usage(1500)
+    )
     probe.register(
         CORRUPT_MODEL,
         Turn.of(text="reply one", usage=_usage(300)),
         Turn.of(text="reply two", usage=_usage(900)),
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1200)),
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1200)),
-        Turn.of(text="reply after resume", usage=_usage(1500)),
+        # The chat and fresh background compact can reach the provider in either order.
+        fresh_reply,
+        fresh_reply,
     )
     session = await probe.session(model=CORRUPT_MODEL)
     first = await session.chat("alpha")
@@ -485,7 +491,9 @@ async def test_corrupt_pending_compact_is_dropped_on_resume(probe: Probe) -> Non
         (message.content or "").startswith(COMPACT_PREFIX)
         for message in context.messages
     ), context.describe()
-    assert probe.history(resumed).aux("pending_compact") is None
+    fresh = await wait_pending(probe, resumed)
+    assert fresh_summary in fresh["compact_content"]
+    assert probe.requests.count(CORRUPT_MODEL) == 6
     probe.history(resumed).assert_chain_invariants()
     resumed.watch.assert_never("error")
 
