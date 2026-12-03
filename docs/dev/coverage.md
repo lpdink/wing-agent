@@ -4,9 +4,8 @@ PR 的门禁是**增量（patch）覆盖率**：这个 PR 的改动行必须有�
 PR 的 CI 把「增量覆盖率（门禁）」与「总量覆盖率（参考）」贴成一条 sticky comment
 （marker `<!-- wing-coverage -->`）。
 
-另有一条**独立**的集成覆盖率报告（marker `<!-- wing-probe-coverage -->`）：probe 场景
-驱动的网关子进程执行面，与 merge-base 做 A/B 对比。它与上面那条评论的口径、节奏与
-将来的门禁语义都不同，所以**不合并**——见文末「集成（probe）覆盖率」。
+集成覆盖率报告（marker `<!-- wing-probe-coverage -->`）比较 merge-base 与 PR head 的
+probe 执行结果。详见文末「集成（probe）覆盖率」。
 
 ## 口径与阈值
 
@@ -16,7 +15,7 @@ PR 的 CI 把「增量覆盖率（门禁）」与「总量覆盖率（参考）�
 | 增量 · Rust | 改动行 ∩ DA 行（**行级**） | `cargo llvm-cov report --lcov` | 同上 |
 | 总量 · Python | 语句 + 分支（coverage.py） | `coverage json` | —（参考，不门禁） |
 | 总量 · Rust | 行 + 区域（cargo-llvm-cov） | `cargo llvm-cov report --json` | —（参考，不门禁） |
-| 集成（probe） | 语句 + 分支，**只计网关子进程** | `make test-probe-cov` → `coverage-probe.json` | —（单独计项，与 merge-base A/B，暂不门禁 —— 见文末） |
+| 集成（probe） | 语句 + 分支，统计 `wing` 和 `wing_sdk` | `make test-probe-cov` → `coverage-probe.json` | —（单独计项，与 merge-base A/B，暂不门禁 —— 见文末） |
 
 - diff 基线 = `git merge-base $PATCH_BASE HEAD`；CI 传 `PATCH_BASE=origin/<目标分支>`，
   本地默认 `origin/develop`。只看**已提交**的改动（工作区不参与）。
@@ -108,11 +107,10 @@ python3 scripts/ci/sticky_comment.py --repo lpdink/wing-agent --pr 1 \
 
 ## 集成（probe）覆盖率
 
-**为什么单独计项**：probe 每个场景起一个**真网关子进程**（`wing-gateway -p <port>`），
-被测的运行时几乎全在那个进程里；单测覆盖率跑的是同一个解释器里的导入图。两者是
-两套运行面，**不做并集**——并起来会让"集成面根本没跑到"这件事消失在一个好看的数字里。
-统计面与单测**相同**（pyproject 的 `[tool.coverage.run] source`：`wing` + `wing_sdk`），
-所以两份读数可以直接对照，但它们回答的是不同问题。
+Probe 在单独的网关进程里运行 `wing`，并通过 `wing_sdk` 的 HTTP 客户端和远程工具宿主与
+网关交互。采集器跟踪运行 probe 的 Python 进程及其子进程，再按 `pyproject.toml` 的
+`[tool.coverage.run].source` 汇总 `wing` 和 `wing_sdk`。两类测试使用同一统计范围，
+各自产出报告。
 
 **形状：A/B，不是与写死的基线比。** `.github/workflows/probe-coverage.yml` 在同一个
 runner 镜像里跑两侧——merge-base（基线）与 PR head——各跑一遍各自那一版场景集，再由

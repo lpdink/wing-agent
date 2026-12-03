@@ -14,7 +14,7 @@
 |------|--------|
 | `make test-probe` | 全部：基础设施自测 + 场景（= `uv run pytest libs/wing-probe/ --timeout=120 --dist loadfile -n 1.5×核数`） |
 | `make test-probe PROBE_WORKERS=1` | 串行跑（与 `-n 1` 不同：不经过 xdist，输出与失败语义都是原样的） |
-| `make test-probe-cov` | 同一套场景 + **集成覆盖率采集**（网关子进程的执行面，≈2× 墙钟）→ `coverage-probe.json`。与基线做 A/B 的对比链路见 `docs/dev/coverage.md` |
+| `make test-probe-cov` | 同一套场景 + **集成覆盖率采集**（`wing` 网关与 `wing_sdk` 客户端和工具宿主）→ `coverage-probe.json`。与基线做 A/B 的对比链路见 `docs/dev/coverage.md` |
 | `uv run pytest libs/wing-probe/tests/` | 只跑基础设施自测（绝大多数不起网关，秒级；就绪握手的反例要真网关，见 `test_env_readiness.py`） |
 | `uv run pytest libs/wing-probe/scenarios/test_rewind.py::test_rewind_skips_event_ancestors -v --timeout=120` | 单个场景 |
 | `make test` | 三组（python / probe / rust）**并行**跑完，末尾统一给结论（失败详情在结论之前）——见 `scripts/collect_output.sh` |
@@ -73,7 +73,7 @@ libs/wing-probe/
 │   └── guard.py           # import 门禁（AST）
 ├── conftest.py            # 唯一的公共 fixture 定义处（在 args 那一层，不是 scenarios/ 里）
 ├── tests/                 # 基础设施自测（不起网关；含 conftest 位置门禁；跨文件辅助在 _fake_provider.py）
-└── scenarios/             # 整机场景（只 import wing_probe 与 pytest）
+└── scenarios/             # 整机场景（可用 wing_probe 和 wing_sdk，禁止 import wing）
 ```
 
 ### 设置面场景（`scenarios/test_settings_*.py`，10 个文件 / 17 个用例）

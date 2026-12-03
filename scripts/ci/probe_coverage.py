@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""probe 集成测试的覆盖率采集：网关**子进程**的 ``wing`` / ``wing_sdk`` 执行面。
+"""采集 probe 对 ``wing`` 网关及 ``wing_sdk`` 客户端和工具宿主的集成覆盖率。
 
-为什么需要单独一条链路：probe 每个场景都起一个真网关（``wing-gateway -p <port>``），
-被测代码几乎全在那个子进程里，而单测覆盖率（``make test-python-cov``）跑的是同一个
-解释器里的导入图——两者的交集只有"被 import 到的模块"，运行面完全不同。采集做法：
+跟踪 pytest 及其子进程。网关在独立进程运行，SDK 可以由场景在 pytest 进程内驱动。
+采集做法：
 
 1. 生成一份 coverage 配置（从仓库 ``pyproject.toml`` 的 ``[tool.coverage.*]`` 派生，
    强制 ``parallel = true`` / ``sigterm = true``）；
@@ -11,7 +10,7 @@
    放到 ``PYTHONPATH`` 最前面——网关子进程启动即被追踪，产品代码零改动；
 3. 跑 probe 场景（``WING_PROBE_COVERAGE=1`` 让 probe 在 SIGKILL 前先让网关刷盘，
    否则 coverage 的数据会随 SIGKILL 整份丢掉——coverage 只在进程退出时落盘）；
-4. ``coverage combine`` 合并所有子进程的 parallel 数据文件 → ``coverage json``。
+4. ``coverage combine`` 合并各 Python 进程的 parallel 数据文件 → ``coverage json``。
 
 测试失败也照样导出（``always`` 语义）：覆盖率最需要看的正是"红在哪"。
 
@@ -180,7 +179,7 @@ def report(rcfile: Path, out_json: Path, html_dir: Path | None) -> int:
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="probe 集成测试覆盖率（网关子进程的 wing / wing_sdk 执行面）",
+        description="probe 集成测试覆盖率（wing 网关和 wing_sdk）",
         epilog=(
             "examples:\n"
             "  probe_coverage.py --out-json coverage-probe.json libs/wing-probe/ "
