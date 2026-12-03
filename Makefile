@@ -28,9 +28,11 @@ capacity-selftest:
 run:
 	cargo run
 
+# 装进用户当下在用的环境：PATH 上的 pip + cargo install（~/.cargo/bin）。
+# 不假设 uv / venv / maturin——开发回环的 venv 走 uv sync，与这个入口无关。
 install:
-	cd crates/wing && maturin develop --release
-	uv sync
+	pip install libs/core
+	cargo install --path crates/wing --locked
 
 # ── 统一入口（Python + Rust）─────────────────────────────────
 
