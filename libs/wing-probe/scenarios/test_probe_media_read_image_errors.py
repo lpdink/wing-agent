@@ -64,7 +64,7 @@ UNKNOWN_PROVIDER = "<your-provider>"
 ########## 取证助手
 
 
-def read_image_results(session: Any, probe: Probe) -> dict[str, Any]:
+def read_image_results(session: Any) -> dict[str, Any]:
     """一次 turn 里每个 ReadImage 调用的结果，按工具入参 ``path`` 索引。"""
     events = session.watch.events("tool_call_result", where={"tool_name": "ReadImage"})
     calls = session.watch.events("tool_call", where={"tool_name": "ReadImage"})
@@ -121,7 +121,7 @@ async def test_missing_directory_and_empty_targets_are_reported(probe: Probe) ->
     result = await session.chat("try three bad targets")
     assert result.data["subtype"] == "success", result.data
 
-    results = read_image_results(session, probe)
+    results = read_image_results(session)
     assert len(results) == len(cases), results
     for name, reason in cases:
         event = results[name]
@@ -156,7 +156,7 @@ async def test_unreadable_file_reports_permission_denied(probe: Probe) -> None:
     try:
         result = await session.chat("read the locked file")
         assert result.data["subtype"] == "success", result.data
-        message = failure_message(read_image_results(session, probe)["locked.png"])
+        message = failure_message(read_image_results(session)["locked.png"])
         assert message == (
             f"ReadImage: {expected_path(probe, 'locked.png')}: Permission denied"
         ), message
@@ -174,8 +174,8 @@ async def test_unreadable_file_reports_permission_denied(probe: Probe) -> None:
 async def test_content_failures_are_attributed_separately(probe: Probe) -> None:
     """非图片 / 头部截断 / CgBI 变体：三句文案互不相同，各自指向正确的下一步。
 
-    覆盖点：``sniff_image_mime`` 返回 None 的分支（"不是受支持的图片"）、
-    ``image_dimensions`` 返回 None 之后的**两条分流**（CgBI 与非 CgBI）——
+    覆盖点：格式判定失败（"不是受支持的图片"）与尺寸判定失败之后的**两条分流**
+    （CgBI 变体 vs 头部损坏）——
     CgBI 是合法可显示的 Apple 变体，报"损坏"会误导模型去换文件。
     """
     write_workspace_file(probe, "notes.png", b"just some text, not an image")
@@ -196,7 +196,7 @@ async def test_content_failures_are_attributed_separately(probe: Probe) -> None:
     result = await session.chat("read three broken images")
     assert result.data["subtype"] == "success", result.data
 
-    results = read_image_results(session, probe)
+    results = read_image_results(session)
     unsupported = failure_message(results["notes.png"])
     assert "not a supported image (gif/jpeg/png/webp expected; detected from file " in (
         unsupported
@@ -261,7 +261,7 @@ async def test_persist_failure_fails_the_tool_and_recovers(probe: Probe) -> None
     media.write_bytes(b"not a directory")
     try:
         await session.chat("read the second image")
-        message = failure_message(read_image_results(session, probe)["second.png"])
+        message = failure_message(read_image_results(session)["second.png"])
         assert "failed to persist image bytes" in message, message
         assert "Not a directory" in message, message
     finally:
@@ -293,8 +293,9 @@ async def test_no_vision_message_suggests_a_sibling_vision_model(
 ) -> None:
     """单 provider 内有 vision 兄弟模型：文案点名它，且 provider 名是真的。
 
-    覆盖点：``_vision_sibling`` 的遍历（跳过字符串形态的声明项 + 命中第一个
-    vision 兄弟）与建议行本身。
+    覆盖点：门禁文案在"归属明确（恰好一个 provider 声明了该模型）且同 provider
+    有 vision 兄弟"时的建议行——它必须点名兄弟模型与真实 provider 名，而不是
+    中性占位。
     """
     write_workspace_file(probe, "pic.png", png(2, 2, tint=0x71))
     probe.register(
@@ -306,7 +307,7 @@ async def test_no_vision_message_suggests_a_sibling_vision_model(
     result = await session.chat("look at pic.png")
     assert result.data["subtype"] == "success", result.data
 
-    message = failure_message(read_image_results(session, probe)["pic.png"])
+    message = failure_message(read_image_results(session)["pic.png"])
     assert f"model '{TEXT_MODEL}' does not declare vision capability" in message
     assert "No file was read." in message, message
     assert "capabilities: {vision: true}" in message, message
@@ -329,8 +330,8 @@ async def test_no_vision_message_suggests_a_sibling_vision_model(
 async def test_no_vision_message_refuses_to_guess_a_provider(probe: Probe) -> None:
     """同名调用名被两个 provider 声明：不指认归属，用中性占位 + Note 说明。
 
-    覆盖点：``_matching_providers`` 的"多个 provider 声明了该模型"分支——点名
-    一个错的配置位置会把模型引向无效操作，所以宁可不给位置。
+    覆盖点：同名调用名被多个 provider 声明时的文案——点名一个错的配置位置会把
+    模型引向无效操作，所以宁可用中性占位 + Note 说明"归属不确定"。
     """
     write_workspace_file(probe, "pic.png", png(2, 2, tint=0x72))
     probe.register(
@@ -342,7 +343,7 @@ async def test_no_vision_message_refuses_to_guess_a_provider(probe: Probe) -> No
     result = await session.chat("look at pic.png")
     assert result.data["subtype"] == "success", result.data
 
-    message = failure_message(read_image_results(session, probe)["pic.png"])
+    message = failure_message(read_image_results(session)["pic.png"])
     assert f"    - name: {UNKNOWN_PROVIDER}" in message, message
     assert (
         f"Note: '{TEXT_MODEL}' is declared by several providers — "
@@ -361,8 +362,8 @@ async def test_no_vision_message_without_a_sibling_only_shows_the_config_edit(
 ) -> None:
     """provider 内没有 vision 兄弟模型：只给开启方法，不编造"换哪个模型"。
 
-    覆盖点：``_vision_sibling`` 找不到候选时的分支（建议行整条不发射）——同
-    provider 的另一条声明也不带 vision 时，"换模型"是个空建议。
+    覆盖点：归属明确但同 provider 内没有 vision 兄弟时的文案——"换模型"是个空
+    建议，整条不发射。
     """
     write_workspace_file(probe, "pic.png", png(2, 2, tint=0x73))
     probe.register(
@@ -374,7 +375,7 @@ async def test_no_vision_message_without_a_sibling_only_shows_the_config_edit(
     result = await session.chat("look at pic.png")
     assert result.data["subtype"] == "success", result.data
 
-    message = failure_message(read_image_results(session, probe)["pic.png"])
+    message = failure_message(read_image_results(session)["pic.png"])
     assert f"model '{TEXT_MODEL}' does not declare vision capability" in message
     assert "capabilities: {vision: true}" in message, message
     assert "Alternatively, switch to a model that declares vision" not in message, (

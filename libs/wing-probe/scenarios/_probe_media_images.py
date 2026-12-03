@@ -13,7 +13,6 @@ import hashlib
 import struct
 import zlib
 from pathlib import Path
-from typing import Any
 
 from wing_probe import Probe
 
@@ -133,7 +132,11 @@ def jpeg_standalone_marker() -> bytes:
 
 
 def jpeg_soi_without_marker() -> bytes:
-    """SOI 之后的字节不是 0xFF（`data[i] != 0xFF` 分支）。"""
+    """SOI 之后不是第三个 0xFF：**连格式都认不出**（magic bytes 只到 ``FF D8``）。
+
+    段扫描里的 `data[i] != 0xFF` 只能在段后命中（见
+    :func:`jpeg_after_segment_not_marker`）——这里停在"不是支持的图片"这一档。
+    """
     return b"\xff\xd8" + b"\x00\x00"
 
 
@@ -292,12 +295,3 @@ def write_workspace_file(probe: Probe, name: str, data: bytes) -> Path:
     path = probe.workspace / name
     path.write_bytes(data)
     return path
-
-
-def content_parts(message: Any) -> list[dict[str, Any]]:
-    """消息 content → part 列表（str 视为单个 text part；空串 → 空表）。"""
-    content = message.get("content") if isinstance(message, dict) else None
-    if isinstance(content, str):
-        return [{"type": "text", "text": content}] if content else []
-    parts = content if isinstance(content, list) else []
-    return [part for part in parts if isinstance(part, dict)]

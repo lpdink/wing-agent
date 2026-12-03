@@ -177,12 +177,13 @@ async def test_upload_reports_true_facts_for_every_supported_format(
 async def test_malformed_headers_are_rejected_as_unparsable_dimensions(
     probe: Probe,
 ) -> None:
-    """15 份"mime 认得出、尺寸认不出"的字节：400 + 按格式点名的文案 + 零副作用。
+    """21 份"mime 认得出、尺寸认不出"的字节：400 + 按格式点名的文案 + 零副作用。
 
-    覆盖点：四个解析器里**每一条失败返回**——PNG 短头 / 非 IHDR / 零宽，
-    GIF 短头 / 零高，JPEG 段扫描的七条（非标记字节 / SOS 先到 / 长度字段截断 /
-    长度 < 2 / 段越界 / SOF 段过短 / 零高 / 只有 APP0 就走完），WebP 的五条
-    （VP8X 过短 / VP8L 签名错 / VP8L 过短 / VP8 起始码错 / VP8 过短 / 未知 chunk）。
+    覆盖点：四个解析器里**每一条失败返回**——PNG 3 条（短头 / 非 IHDR / 零宽），
+    GIF 2 条（短头 / 零高），JPEG 8 条（非标记字节 / SOS 先到 / 长度字段截断 /
+    段长 < 2 / 段越界 / SOF 段过短 / 零高 / 只有 APP0 就走完），WebP 6 条
+    （未知 chunk / VP8X 过短 / VP8L 过短 / VP8L 签名错 / VP8 过短 / VP8 起始码错 /
+    零宽——其中 8 条各占一条分支）。
     """
     session = await probe.session(model=VISION_MODEL)
     for label, data in (
@@ -228,8 +229,9 @@ async def test_malformed_headers_are_rejected_as_unparsable_dimensions(
 async def test_unrecognized_bytes_are_rejected_as_unsupported(probe: Probe) -> None:
     """四种魔数之外（含 11 字节的伪 RIFF）：400 + "not a supported image"。
 
-    覆盖点：`sniff_image_mime` 的 `len(data) >= 12` 与 `data[8:12] == b"WEBP"`
-    两个短路臂——RIFF 头对、长度不足时不能误判成 webp。
+    覆盖点：`sniff_image_mime` 的 WebP 判定在 RIFF 前缀之后**必须两个条件都成立**
+    ——11 字节的伪 RIFF（长度够不上 ``data[8:12]``）与 RIFF-but-WAVE 都走到否定臂：
+    头对了也不能误判成 webp。
     """
     session = await probe.session(model=VISION_MODEL)
     for data in (
@@ -336,7 +338,7 @@ async def test_uploaded_formats_keep_their_mime_in_the_model_request(
     parts = [part for message in user_messages(body) for part in image_parts(message)]
     assert len(parts) == 3, body
     for part, ref in zip(parts, uploads, strict=True):
-        mime, payload = data_url(part)
+        mime, _payload = data_url(part)
         assert mime == ref["mime"], (mime, ref)
 
     # 逐字节：data URL 解码 == 会话目录里的对象（内容寻址 ⇒ id 即 sha256）。

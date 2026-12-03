@@ -11,7 +11,9 @@ agent），本文在「用户贴图」末尾与配置 / 整机证据处给出交
 `libs/core/wing/gateway/routes/session.py`（上传 / 读取 / 文件端点）、`libs/core/wing/tools/builtin/read_image.py`；
 整机证据 `libs/wing-probe/scenarios/`：`test_read_image.py`（15 条）/ `test_media_layout.py`（3 条存储布局）
 / `test_user_media.py`（8 条用户贴图链路）/ `test_session_media_upload.py`（9 条上传端点）/
-`test_session_media_read.py`（7 条读取端点）/ `test_session_files_upload.py`（9 条文件上传），本文末列。
+`test_session_media_read.py`（7 条读取端点）/ `test_session_files_upload.py`（9 条文件上传），
+外加 `test_probe_media_*.py` 五个文件（31 条：格式矩阵 / 尺寸与元数据边界 / 投影与两协议线格式 /
+ReadImage 失败面 / 跨通道契约边界），本文末列。
 本页只讲 *why* 与不变量，逐行契约以代码为准。
 
 ## 链路总览
@@ -489,6 +491,17 @@ providers:
 | `test_budget_eviction_includes_user_images`（红线） | `images={"max_images":0,"request_budget_bytes":200,"evict_quantum_bytes":64}`：user 图（最旧）+ tool 图合计超限 → 丢 user 图（user 变体占位"仍在会话中"）、tool 图仍为 image part；链上引用与对象不动 |
 | `test_ghost_media_reference_is_rejected` | 不存在的 ref → HTTP 400（detail 含 id 前缀）；非法 id 格式 → 400；WS 路径收 `error` 帧；history 无该消息、无 `delivered`、无 `user_message_accepted` |
 
+格式 / 尺寸 / 投影 / 失败面 / 跨通道边界（`libs/wing-probe/scenarios/test_probe_media_*.py`，
+5 个文件 / 31 条；断言锚定 HTTP 响应、假 Provider 请求体、`history.jsonl` 与会话媒体目录）：
+
+| 文件 | 钉住什么 |
+|------|----------|
+| `test_probe_media_formats.py` | 四个格式的 magic-byte 判定与头部尺寸（PNG IHDR / GIF 逻辑屏 / JPEG SOFn 段扫描 / WebP VP8X·VP8L·VP8）：上传端点逐字段事实、21 份畸形头各自命中一条失败返回、mime 认不出与尺寸认不出的**归因分开**、JPEG 段间 fill bytes / standalone marker 不打断扫描、CgBI 变体报"变体"而不是"损坏"、`ReadImage` 按内容判格式（扩展名不参与）、上传的 jpeg/gif/webp 在请求体里带对应 `data:<mime>;base64` |
+| `test_probe_media_upload_limits.py` | `format_size` 的 KiB 形态与 1024.0-KB→MB 进位（工具信封与拒绝文案同一份口径）；**没有 `Content-Length`**（chunked）时按真实字节兜底 400；`name` 上限按**字符**计（255 通过 / 256 拒 / 200 个 CJK 字符合法） |
+| `test_probe_media_projection.py` | 投影边界：user 贴图超 `provider.image_max_bytes` → user 版 `too_large` 占位（原文不动、只追加）；计数规则启用但未超出 → 一张不丢；字节规则的释放量够不着 → **全部**驱逐（user 文案"仍在会话中"）；同一张图引用两次 → 两个逐字节相同的 image part；`cache_control` 永不落在图片上（纯图消息整条不标记）；Anthropic 缺省 `inline`（`tool_result.content` 数组）、`followup`（引导文案 + 图片合并进段后 user 消息）、丢弃位在两种角色上都是 text block |
+| `test_probe_media_read_image_errors.py` | ReadImage 失败面（文案逐字）：不存在 / 是目录 / 空文件 / 权限不足 / 非支持格式 / 头部截断 / CgBI / 入库失败（ENOTDIR，恢复后同一图照常入库）；无 vision 门禁文案的三种形态（有兄弟模型 → 建议换模型；无兄弟 → 只给开启方法；同名模型跨 provider → 中性占位 + Note，不指认归属） |
+| `test_probe_media_contract_edges.py` | `Read` 撞上图片 → 指向 `ReadImage`（内容命中与扩展名命中两个来源，内容臂由 `photo.bin` 单独钉住）；媒体对象读不出来 → UNAVAILABLE 占位且轮次不失败、对象不删；读端点对嗅不出格式的字节回落 `application/octet-stream`；`providers[].image_max_bytes` 的 0 被保存事务拒绝、改成 100 后**下一次请求**立刻降级（热更旋钮）；memory 后端上传 / 读回 / 引用全程不落盘 |
+
 跑法：
 
 ```bash
@@ -497,9 +510,17 @@ uv run --no-sync pytest libs/wing-probe/scenarios/test_read_image.py \
     libs/wing-probe/scenarios/test_user_media.py \
     libs/wing-probe/scenarios/test_session_media_upload.py \
     libs/wing-probe/scenarios/test_session_media_read.py \
-    libs/wing-probe/scenarios/test_session_files_upload.py -q --timeout=120
+    libs/wing-probe/scenarios/test_session_files_upload.py \
+    libs/wing-probe/scenarios/test_probe_media_formats.py \
+    libs/wing-probe/scenarios/test_probe_media_upload_limits.py \
+    libs/wing-probe/scenarios/test_probe_media_projection.py \
+    libs/wing-probe/scenarios/test_probe_media_read_image_errors.py \
+    libs/wing-probe/scenarios/test_probe_media_contract_edges.py -q --timeout=120
 make test-probe        # 全量（含基础设施自测）
 ```
+
+> `test_probe_media_*` 的命名是并行开发期的**lane 命名空间**（一个主题分给多条独立分支写，
+> 文件级唯一前缀避免同主题文件互相覆盖）；合并后可归并进上面的 `test_<主题>.py` 家族。
 
 > probe 侧只连 loopback：环境 / 系统 HTTP 代理豁免（`LOOPBACK_HOSTS`、子进程 `NO_PROXY`、
 > 客户端 `trust_env=False`）见 `libs/wing-probe/wing_probe/env.py` 的模块注释；断言原语见

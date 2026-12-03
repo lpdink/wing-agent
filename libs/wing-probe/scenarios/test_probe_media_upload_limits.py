@@ -182,8 +182,8 @@ async def test_oversize_body_without_content_length_is_caught_by_real_bytes(
 ) -> None:
     """chunked 收包（无声明值）+ 超限字节 → 400「image too large」+ 零副作用。
 
-    覆盖点：``preflight_body_size`` 的"没有 Content-Length"分支与字节闸门的
-    ``len(data) > max_bytes`` 分支（此前只有**声明值**超限的路径被覆盖）。
+    覆盖点：预检的"没有 Content-Length"分支与按**真实字节**判定的字节闸门
+    （此前只有*声明值*超限的路径被覆盖）。
     """
     session = await probe.session(model=VISION_MODEL)
     too_big = png_padded(2500, tint=0x84)

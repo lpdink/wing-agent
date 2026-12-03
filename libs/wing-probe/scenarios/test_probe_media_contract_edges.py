@@ -101,38 +101,38 @@ def openai_texts(body: Mapping[str, Any]) -> list[str]:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_read_tool_points_the_model_at_read_image(probe: Probe) -> None:
-    """三份二进制：真图片（内容判定）与伪图片（扩展名判定）都带指引，其它不带。
+    """四份二进制：内容命中 / 扩展名命中都带指引，两者都不命中的不带。
 
-    覆盖点：``Read`` 的二进制分支——``mimetypes`` 猜测、内容 magic bytes 判定、
-    指引文案的两个来源（内容命中 **或** 扩展名命中支持集合）。
+    覆盖点：``Read`` 的二进制分支与指引的两个来源——内容 magic bytes **或** 扩展名
+    落在支持集合里。``photo.bin``（真 PNG、扩展名不参与）是**内容臂的唯一观测点**：
+    去掉内容判定它就没有指引了，另两份 ``.png`` 仍会靠扩展名拿到指引、不会变红。
     """
     write_workspace_file(probe, "real.png", png(2, 2, tint=0x11))
+    write_workspace_file(probe, "photo.bin", png(2, 2, tint=0x12))
     # 含 NUL 字节（走二进制分支）但 magic bytes 不是任何受支持格式 → 只能靠扩展名。
     write_workspace_file(probe, "mystery.png", b"\x00\x01\x02not really an image")
     write_workspace_file(probe, "blob.bin", b"\x00\x01\x02not really an image")
 
+    names = ("real.png", "photo.bin", "mystery.png", "blob.bin")
     probe.register(
         VISION_MODEL,
-        Turn.of(
-            tool_calls=[
-                ToolCall("Read", {"path": name})
-                for name in ("real.png", "mystery.png", "blob.bin")
-            ]
-        ),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": name}) for name in names]),
         Turn.of(text="all binary"),
     )
     session = await probe.session(model=VISION_MODEL, tools=["Read"])
-    result = await session.chat("try reading three binaries")
+    result = await session.chat("try reading four binaries")
     assert result.data["subtype"] == "success", result.data
 
     results = tool_results(session, "Read")
-    assert len(results) == 3, results
-    for name in ("real.png", "mystery.png"):
+    assert len(results) == len(names), results
+    for name in ("real.png", "photo.bin", "mystery.png"):
         message = results[name]
         assert "Binary file (" in message, message
         assert message.endswith(READ_IMAGE_HINT), message
-    assert "Binary file (" in results["real.png"], results["real.png"]
+    # 文案里的 mime 仍是**扩展名**猜的那个（`.png` → image/png，`.bin` → 非图片）；
+    # 指引则来自内容嗅探——两者在同一条消息里各自成立，正是这条分支的形状。
     assert "image/png" in results["real.png"], results["real.png"]
+    assert "image/png" not in results["photo.bin"], results["photo.bin"]
 
     plain = results["blob.bin"]
     assert "Binary file (" in plain, plain
@@ -195,13 +195,12 @@ async def test_read_endpoint_falls_back_to_octet_stream_for_unknown_bytes(
 ) -> None:
     """盘上是嗅不出格式的字节：读端点回落 ``application/octet-stream``。
 
-    覆盖点：读路由的 ``sniff_image_mime(data) or "application/octet-stream"``
-    ——mime 只能由字节现得（不水合会话就拿不到 MediaRef），嗅不出就是"未知"，
-    强缓存头与 nosniff 仍然要给。
+    覆盖点：读端点的 mime 回落——mime 只能由字节现得（不水合会话就拿不到
+    MediaRef 的 mime），嗅不出就是"未知"，强缓存头与 nosniff 仍然要给。
+    对象由场景直接摆进会话目录（内容寻址的读路径只认字节）。
     """
-    probe.register(VISION_MODEL, Turn.of(text="seed"))
+    probe.register(VISION_MODEL, Turn.of(text="octet stream served"))
     session = await probe.session(model=VISION_MODEL)
-    await session.chat("seed the session")
     payload = b"\x00\x01\x02opaque object, not an image"
     media_id = hashlib.sha256(payload).hexdigest()
     directory = media_dir(probe, session.session_id)
@@ -297,10 +296,12 @@ async def test_image_max_bytes_zero_is_rejected_and_a_smaller_value_applies(
 async def test_memory_backend_media_roundtrip_leaves_no_local_files(
     probe: Probe,
 ) -> None:
-    """``backend: memory`` 的会话：上传 → 读回 → 引用，全在进程内桶里。
+    """``backend: memory`` 的会话：上传 → 读回 → 引用，全程不落盘。
 
-    覆盖点：内存后端 ``write_media`` 的"已存在即跳过"（内容寻址幂等）与"media_path
-    恒 None"的降级面——同一份字节第二次上传不该重写桶，也不该在盘上出现任何目录。
+    覆盖点：内存后端的媒体通道——内容寻址（同字节二次上传返回同一 id）、读端点
+    从进程内桶回字节、引用可兑现；会话目录里**不会**出现 ``media/``（这条后端没有
+    本地文件，``path`` 查询恒 None）。写侧"已存在即跳过"是幂等实现细节，外部观测
+    与重写等价，这里不声称。
     """
     probe.register(VISION_MODEL, Turn.of(text="seen from memory"))
     session = await probe.session(model=VISION_MODEL, backend="memory")

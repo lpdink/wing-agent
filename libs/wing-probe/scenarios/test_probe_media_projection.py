@@ -202,7 +202,7 @@ async def test_user_image_over_provider_cap_becomes_too_large_placeholder(
 async def test_count_rule_without_excess_keeps_every_image(probe: Probe) -> None:
     """``max_images=4`` 且恰好 4 张：一张都不丢（超出才算驱逐）。
 
-    覆盖点：``_count_rule_drops`` 的"未超出"分支——阈值开启不等于"总是丢到阈值以下"。
+    覆盖点：计数规则的"未超出"分支——阈值开启不等于"总是丢到阈值以下"。
     """
     probe.register(VISION_MODEL, Turn.of(text="all four"))
     session = await probe.session(model=VISION_MODEL)
@@ -251,8 +251,8 @@ async def test_byte_rule_drops_every_image_when_the_target_is_unreachable(
 ) -> None:
     """预算 250 B + 巨大量子：目标释放量够不着 → 全部丢弃（用户文案"仍在会话中"）。
 
-    覆盖点：``_byte_rule_drops`` 的"释放量覆盖不了目标"分支（循环走到 eligible 末尾）
-    与 user 侧 budget 占位文案——被驱逐的贴图仍可在会话里找到。
+    覆盖点：字节规则的"释放量覆盖不了目标"分支（走完全部候选仍不够释放量）与
+    user 侧 budget 占位文案——被驱逐的贴图仍可在会话里找到。
     """
     probe.register(VISION_MODEL, Turn.of(text="none attached"))
     session = await probe.session(model=VISION_MODEL)
@@ -291,11 +291,13 @@ async def test_byte_rule_drops_every_image_when_the_target_is_unreachable(
 @pytest.mark.probe_env(models=[VISION_SPEC])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_repeated_reference_is_encoded_once_and_sent_twice(probe: Probe) -> None:
-    """同一条消息引用同一张图两次：两个 image part **逐字节相同**。
+async def test_repeated_reference_is_sent_twice_with_identical_bytes(
+    probe: Probe,
+) -> None:
+    """同一条消息引用同一张图两次：两个 image part **逐字节相同**、都在。
 
-    覆盖点：每请求一份的编码缓存命中——缓存命中意味着"只读一次盘"，但发射次数
-    必须仍是两次（少发一张就是另一张图消失了）。
+    引用重复不是去重理由（少发一张就是另一张图消失了）；两次发射的字节必须由
+    同一份媒体对象解码而来，而不是某一次取到空。
     """
     probe.register(VISION_MODEL, Turn.of(text="twice"))
     session = await probe.session(model=VISION_MODEL)
@@ -320,6 +322,54 @@ async def test_repeated_reference_is_encoded_once_and_sent_twice(probe: Probe) -
     assert len(parts) == 2, body
     payloads = [decode_openai_image(part) for part in parts]
     assert payloads[0] == payloads[1] == ("image/png", data), payloads
+
+
+########## 场景 4b：cache_control 的落点（永不落在图片 part 上）
+
+
+@pytest.mark.probe_env(models=[VISION_SPEC])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_cache_control_never_lands_on_an_image_part(probe: Probe) -> None:
+    """末位是图片时标记回退到前面最后一个非图片 part；纯图消息一个标记都不打。
+
+    视觉 token 内联在序列里，``cache_control`` 落在图片上会让缓存前缀变短；纯图
+    消息没有任何非图片 part，于是本次不标记（而不是造一个空 text part 出来）。
+    """
+    probe.register(VISION_MODEL, Turn.of(text="with text"), Turn.of(text="only image"))
+    session = await probe.session(model=VISION_MODEL)
+    http = probe.driver_required.http
+    with_text = png(2, 2, tint=0xF1)
+    ref = (await http.upload_media(session.session_id, with_text))["media"]
+    only_image = png(2, 2, tint=0xF2)
+    second = (await http.upload_media(session.session_id, only_image))["media"]
+
+    await session.send("text first", media=[ref])
+    first = await session.watch.expect(["turn_result", "error"], within=30)
+    assert first.type == "turn_result" and first.data["subtype"] == "success", (
+        first.data
+    )
+
+    await session.send("", media=[second])
+    second_turn = await session.watch.expect(["turn_result", "error"], within=30)
+    assert (
+        second_turn.type == "turn_result" and second_turn.data["subtype"] == "success"
+    ), second_turn.data
+
+    marked = [
+        block
+        for message in messages_of(probe.context(VISION_MODEL, 0).body)
+        for block in blocks_of(message)
+        if "cache_control" in block
+    ]
+    assert [block["type"] for block in marked] == ["text"], marked
+    assert marked[0]["text"] == "text first", marked
+
+    # 纯图消息（最后一个请求的末条消息）没有非图片 part → 本次不标记。
+    last_messages = messages_of(probe.context(VISION_MODEL, 1).body)
+    last_blocks = blocks_of(last_messages[-1])
+    assert [block["type"] for block in last_blocks] == ["image_url"], last_blocks
+    assert not any("cache_control" in block for block in last_blocks), last_blocks
 
 
 ########## 场景 5：Anthropic 缺省 inline（图在 tool_result 内）
