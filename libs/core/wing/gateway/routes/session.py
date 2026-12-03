@@ -677,7 +677,7 @@ async def session_cache(
     "还没数据"）。鉴权与其他 session 端点一致（由 app 级中间件统一处理）。
     """
     server = get_server(request)
-    # 读 + 投影（最多几百行调用 + 若干个段落点查）留在循环线程上会让所有会话的流式帧
+    # 读 + 投影（最多 200 行调用）留在循环线程上会让所有会话的流式帧
     # 排队——与写路径（`observe_cache_call`）同理，整笔工作进线程池。
     return await asyncio.to_thread(
         _cache_report_response, server, session_id, limit=limit

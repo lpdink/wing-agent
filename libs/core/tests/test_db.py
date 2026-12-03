@@ -61,7 +61,9 @@ class TestMigrations:
             "audit_compaction",
             "wake_trigger",
             "cache_call",
-            "cache_segment",
+            "cache_head",
+            "cache_call_v3",
+            "cache_segment_v3",
             "audit_user_message",
             "session_catalog",
         }
@@ -71,7 +73,7 @@ class TestMigrations:
             "idx_audit_tool_call_ts",
             "idx_audit_tool_call_session",
             "idx_audit_compaction_session",
-            "idx_cache_call_session",
+            "idx_cache_call_recent",
             "idx_audit_user_message_ts",
             "idx_audit_user_message_session",
             "idx_session_catalog_parent",
@@ -142,17 +144,76 @@ class TestMigrations:
         )
         assert len(upgraded.query("SELECT * FROM wake_trigger")) == 1
         assert "cache_call" in _tables(upgraded)
-        assert "cache_segment" in _tables(upgraded)
+        assert "cache_head" in _tables(upgraded)
         assert upgraded.execute(
             "INSERT INTO cache_call (session_id, ts, fp, purpose, model, provider,"
             " prompt, cached, verdict, segment_count)"
             " VALUES ('s', 't', 'fp', 'main', 'm', 'p', 1, 0, 'cold', 1)"
         )
         assert upgraded.execute(
-            "INSERT INTO cache_segment (session_id, fp, idx, label, sha, chars)"
-            " VALUES ('s', 'fp', 0, 'system:base', '0123456789abcdef', 5)"
+            "INSERT INTO cache_head (session_id, fp, segments) VALUES ('s', 'fp', X'00')"
         )
         assert len(upgraded.query("SELECT * FROM cache_call")) == 1
+        upgraded.close()
+
+    def test_v6_seals_the_previous_cache_ledger_in_place(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import wing.db.database as db_mod
+        from wing.context.cache_ledger import CacheLedger
+        from wing.schema import CachePart
+
+        path = tmp_path / "wing.db"
+        legacy_migrations = tuple(m for m in MIGRATIONS if m[0] <= 5)
+        with monkeypatch.context() as old_schema:
+            old_schema.setattr(db_mod, "MIGRATIONS", legacy_migrations)
+            old_schema.setattr(db_mod, "SCHEMA_VERSION", 5)
+            old = Database(path)
+            assert old.ready
+            assert old.execute(
+                "INSERT INTO cache_call (session_id, ts, fp, purpose, model, provider,"
+                " prompt, cached, verdict, segment_count)"
+                " VALUES ('s', 't', 'fp', 'main', 'm', 'p', 7, 0, 'cold', 1)"
+            )
+            assert old.execute(
+                "INSERT INTO cache_segment (session_id, fp, idx, label, sha, chars)"
+                " VALUES ('s', 'fp', 0, 'system:base', '0123456789abcdef', 5)"
+            )
+            assert CacheLedger("s", old).report()["calls"] == []
+            assert (
+                CacheLedger("s", old).record(
+                    [CachePart.text("system:base", "text")],
+                    purpose="main",
+                    model="m",
+                    provider="p",
+                    prompt=8,
+                    cached=0,
+                )
+                is None
+            )
+            old.close()
+
+        upgraded = Database(path)
+        assert upgraded.ready
+        assert upgraded.query("PRAGMA user_version")[0][0] == SCHEMA_VERSION
+        ledger = CacheLedger("s", upgraded)
+        assert ledger.report()["calls"] == []
+        observation = ledger.record(
+            [CachePart.text("system:base", "text")],
+            purpose="main",
+            model="m",
+            provider="p",
+            prompt=9,
+            cached=0,
+        )
+        assert observation is not None and observation.verdict == "cold"
+        assert [row["prompt"] for row in ledger.report()["calls"]] == [9]
+        assert [
+            row[0] for row in upgraded.query("SELECT prompt FROM cache_call_v3")
+        ] == [7]
+        assert [
+            row[0] for row in upgraded.query("SELECT sha FROM cache_segment_v3")
+        ] == ["0123456789abcdef"]
         upgraded.close()
 
     def test_migration_list_is_appendable_shape(self) -> None:
@@ -612,20 +673,18 @@ class TestCacheSchema:
         )
         db.close()
 
-    def test_session_scoped_segments_allow_the_same_fp_per_session(
+    def test_session_scoped_heads_allow_the_same_fp_per_session(
         self, tmp_path: Path
     ) -> None:
-        """段落表按 (session_id, fp, idx) 聚簇：同一份段列表在两个会话里各存一份，互不覆盖。"""
         db = Database(tmp_path / "wing.db")
         for session in ("a", "b"):
             assert db.execute(
-                "INSERT INTO cache_segment (session_id, fp, idx, label, sha, chars) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (session, "fp1", 0, "system:base", "0123456789abcdef", 5),
+                "INSERT INTO cache_head (session_id, fp, segments) VALUES (?, 'fp1', X'00')",
+                (session,),
             )
         assert [
             row["session_id"]
-            for row in db.query("SELECT session_id FROM cache_segment ORDER BY 1")
+            for row in db.query("SELECT session_id FROM cache_head ORDER BY 1")
         ] == ["a", "b"]
         db.close()
 

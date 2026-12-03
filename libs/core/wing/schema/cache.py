@@ -82,8 +82,7 @@ def _sha_of(canonical: str) -> str:
 def fingerprint(segments: Sequence["CachePart"]) -> str:
     """指纹（契约 §2）：`sha256("|".join(f"{label}:{sha}"))[:16]`。
 
-    段列表相同 ⇒ 指纹相同。用途只有两处：段落表按它去重，以及「这条历史调用的段列表
-    是不是本次的前缀」的判定（它的指纹 == 本次前 n 段的指纹）。不参与任何算术。
+    段列表相同 ⇒ 指纹相同。用它识别前缀与定位账本的参照调用。不参与任何算术。
     """
     return _sha_of("|".join(f"{segment.label}:{segment.sha}" for segment in segments))
 
@@ -155,6 +154,10 @@ class CacheFork:
     label: str
     segments_affected: int
     tokens_lost: int | None = None
+    sha_before: str | None = None
+    sha_after: str | None = None
+    ref_ts: str | None = None
+    src: CacheSource | None = None
 
 
 @dataclass(frozen=True)
