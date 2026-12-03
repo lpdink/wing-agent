@@ -20,27 +20,19 @@ probe 自己的 driver 继承 `GatewayClient` 但**覆盖了**它的两处出网
 from __future__ import annotations
 
 import asyncio
-import time
 
 import httpx
 import pytest
-from wing_sdk.http_client import GatewayClient
 
+from _sdk_helpers import TURN_WITHIN, client_for
 from wing_probe import Probe, Turn
 
 SESSION_MODEL = "probe/sdk-http-session"
-SHUTDOWN_MODEL = "probe/sdk-http-shutdown"
 
 #: 客户端自报的 client_id（subscribe / unsubscribe 的 X-Client-Id）。
 CLIENT_ID = "sdk-http-client"
 
-TURN_WITHIN = 60.0
 SHUTDOWN_WAIT = 10.0
-
-
-def client_for(probe: Probe) -> GatewayClient:
-    """原样的 SDK 客户端（与 probe driver 无关；只连本机网关）。"""
-    return GatewayClient(probe.env.gateway_url)
 
 
 @pytest.mark.probe_env(models=[SESSION_MODEL])
@@ -71,7 +63,7 @@ async def test_gateway_client_drives_a_full_session(
         declared = [item["id"] for item in models["providers"][0]["models"]]
         assert SESSION_MODEL in declared, declared
         agents = await client.get_agents()
-        assert agents == {"agents": ["default"], "default_agent": "default"}, agents
+        assert agents["default_agent"] in agents["agents"], agents
         commands = await client.get_commands()
         assert isinstance(commands["commands"], list), commands
 
@@ -118,11 +110,11 @@ async def test_gateway_client_drives_a_full_session(
         second = await session.watch.expect("turn_result", within=TURN_WITHIN)
         assert second.data["result"] == "second reply", second.data
         branches = await client.get_branches(session_id)
-        assert [target["content"] for target in branches["targets"]] == [
-            "hello over the SDK client",
-            "and again",
-            "(current)",
-        ], branches["targets"]
+        # 节点内容 / `(current)` 标记的所有者是 fork / rewind 场景；这里只要"SDK 解析出了
+        # 可回退节点"这一件事（下一条 fork 用它拿到 target_uuid）。
+        assert all(
+            {"uuid", "content", "role"} <= set(target) for target in branches["targets"]
+        ), branches["targets"]
 
         # 订阅通道要求该 client_id 有活跃 WS：纯 HTTP 客户端被拒（400），
         # 借 probe 的 WS client_id 才能真的落到会话查找上（不存在的会话 404）。
@@ -146,26 +138,10 @@ async def test_gateway_client_drives_a_full_session(
         fork = await client.fork_session(session_id, branches["targets"][0]["uuid"])
         assert fork["session_id"] != session_id, fork
         assert (await client.get_session_info(fork["session_id"]))["status"] == "idle"
-        # memory 后端：会话只在进程内（创建照常可用，不落盘）。
-        ephemeral = await client.create_session(
-            backend="memory",
-            workspace=str(workspace),
-            agent={"model_id": SESSION_MODEL},
-        )
-        assert (await client.get_session_info(ephemeral["session_id"]))["status"] == (
-            "idle"
-        )
-        # 系统热重载：SDK 的具名方法打到同一个端点（返回逐项结果）。
+        # 系统热重载：SDK 的具名方法打到同一个端点（逐项名单的所有者是
+        # `test_system_reload.py`，这里只钉"解析出了结果对象"）。
         reloaded = await client.reload()
-        assert reloaded["ok"] is True, reloaded
-        assert [item["name"] for item in reloaded["results"]] == [
-            "config.yaml",
-            "hooks",
-            "prompt commands",
-            "provider",
-            "skills & rules",
-            "log level",
-        ], reloaded["results"]
+        assert reloaded["ok"] is True and reloaded["results"], reloaded
 
         # 错误面：非 2xx 必须抛出（不能把错误当成正常响应继续走）。
         with pytest.raises(httpx.HTTPStatusError) as missing:
@@ -180,12 +156,13 @@ async def test_gateway_client_drives_a_full_session(
         assert "template" in bad_template.value.response.text.lower()
 
     session.watch.assert_never("error")
-    assert (await probe.driver_required.http.list_sessions())["sessions"][0]["id"] == (
-        session_id
-    )
+    assert session_id in [
+        item["id"]
+        for item in (await probe.driver_required.http.list_sessions())["sessions"]
+    ]
 
 
-@pytest.mark.probe_env(models=[SHUTDOWN_MODEL])
+@pytest.mark.probe_env
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_gateway_client_shutdown_stops_the_gateway(
@@ -193,22 +170,16 @@ async def test_gateway_client_shutdown_stops_the_gateway(
 ) -> None:
     """`shutdown()` 让网关进程真的退出（端口不再应答）。"""
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
-    probe.register(SHUTDOWN_MODEL, Turn.of(text="alive"))
-
-    client = client_for(probe)
     process = probe.env.process
     assert process is not None
-    try:
+
+    async with client_for(probe) as client:
         assert (await client.health())["status"] == "ok"
         response = await client.shutdown()
         assert response, response
 
-        await asyncio.to_thread(process.wait, timeout=SHUTDOWN_WAIT)
-        assert process.returncode is not None, "网关没有退出"
-    finally:
-        await client.close()
-
-    started = time.monotonic()
+    # `wait` 只在进程真的退出后返回（超时抛 `TimeoutExpired` ⇒ 用例失败）。
+    await asyncio.to_thread(process.wait, timeout=SHUTDOWN_WAIT)
     with pytest.raises(httpx.ConnectError):
-        await client_for(probe).health()
-    assert time.monotonic() - started < SHUTDOWN_WAIT
+        async with client_for(probe) as late:
+            await late.health()

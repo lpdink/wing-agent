@@ -33,6 +33,13 @@ from wing_sdk import ToolHost
 from wing_sdk.host import ConnectionClosed
 from wing_sdk.schema import RemoteToolSpec, ToolParam
 
+from _sdk_helpers import (
+    REGISTRATION_TIMEOUT,
+    TURN_WITHIN,
+    host_running,
+    remote_refs,
+    schema_by_name,
+)
 from wing_probe import Probe, ToolCall, Turn
 
 SCHEMA_MODEL = "probe/sdk-schema"
@@ -41,10 +48,6 @@ RESTART_MODEL = "probe/sdk-restart"
 
 #: 注册用的 client_id（= 工具命名空间；`default` 是保留字）。
 CLIENT_ID = "sdkinfer"
-
-#: 注册完成 / WS 收尾的预算（本地，实测亚秒级；放宽只为 CI 抖动）。
-REGISTRATION_TIMEOUT = 30.0
-TURN_WITHIN = 60.0
 
 
 class _Opaque:
@@ -163,33 +166,6 @@ EXPLICIT_SPEC = RemoteToolSpec(
 )
 
 
-async def _start(host: ToolHost) -> asyncio.Task[None]:
-    """把 `run()` 起成任务并等到注册完成（`ready` 是 SDK 自己的就绪信号）。"""
-    task = asyncio.create_task(host.run())
-    await asyncio.wait_for(host.ready.wait(), REGISTRATION_TIMEOUT)
-    return task
-
-
-async def _stop(task: asyncio.Task[None]) -> None:
-    """取消服务循环（`run()` 从不正常返回）。"""
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
-
-
-def _schema_by_name(probe: Probe, model: str, index: int = 0) -> dict[str, dict]:
-    """请求体里的工具声明，按 LLM 可见名索引。"""
-    tools = probe.request(model, index).body["tools"]
-    return {tool["function"]["name"]: tool["function"] for tool in tools}
-
-
-async def _remote_refs(probe: Probe, namespace: str) -> list[str]:
-    """全局注册表里某个 namespace（= tool host 的 client_id）的工具引用。"""
-    listed = await probe.driver_required.http.list_tools()
-    return sorted(
-        tool["ref"] for tool in listed["tools"] if tool["namespace"] == namespace
-    )
-
-
 @pytest.mark.probe_env(models=[SCHEMA_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
@@ -210,21 +186,20 @@ async def test_decorator_schema_inference_reaches_the_model(probe: Probe) -> Non
     # 最小规格：description / llm_name / params 全缺省（wire 上就只剩一个名字）。
     host.register_spec(RemoteToolSpec(name="bare"), _bare)
 
-    task = await _start(host)
-    try:
-        assert host.ready.is_set()
-        assert [(spec.name, spec.llm_name) for spec in host.specs] == [
-            ("typed", None),
-            ("collections", None),
-            ("optional", None),
-            ("custom", None),
-            ("unresolvable", None),
-            ("greet", None),
-            ("explicit", "ExplicitLlmName"),
-            ("bare", None),
-        ], host.specs
+    async with host_running(host):
+        # `specs` 是 SDK 对外暴露的注册视图：名字 → LLM 可见名（顺序不是契约）。
+        assert {spec.name: spec.llm_name for spec in host.specs} == {
+            "typed": None,
+            "collections": None,
+            "optional": None,
+            "custom": None,
+            "unresolvable": None,
+            "greet": None,
+            "explicit": "ExplicitLlmName",
+            "bare": None,
+        }, host.specs
 
-        registered = await _remote_refs(probe, CLIENT_ID)
+        registered = await remote_refs(probe, CLIENT_ID)
         assert registered == sorted(f"{CLIENT_ID}.{name}" for name in SCHEMA_TOOLS), (
             registered
         )
@@ -239,7 +214,7 @@ async def test_decorator_schema_inference_reaches_the_model(probe: Probe) -> Non
         )
         await session.chat("hello", within=TURN_WITHIN)
 
-        schemas = _schema_by_name(probe, SCHEMA_MODEL)
+        schemas = schema_by_name(probe, SCHEMA_MODEL)
         assert schemas == {
             "greet": {
                 "name": "greet",
@@ -359,8 +334,6 @@ async def test_decorator_schema_inference_reaches_the_model(probe: Probe) -> Non
                 "parameters": {"type": "object", "properties": {}, "required": []},
             },
         }, sorted(schemas)
-    finally:
-        await _stop(task)
 
 
 @pytest.mark.probe_env(models=[ROUNDTRIP_MODEL])
@@ -390,8 +363,7 @@ async def test_results_errors_and_concurrency_round_trip(probe: Probe) -> None:
     for name, fn in (("echo", _echo), ("boom", _boom), ("twice", _twice)):
         host.tool(name=name)(fn)
 
-    task = await _start(host)
-    try:
+    async with host_running(host):
         probe.register(
             ROUNDTRIP_MODEL,
             Turn.of(
@@ -467,8 +439,6 @@ async def test_results_errors_and_concurrency_round_trip(probe: Probe) -> None:
         follow_up = probe.context(ROUNDTRIP_MODEL, index=1)
         assert [message.role for message in follow_up.messages[-4:]] == ["tool"] * 4
         follow_up.assert_tool_pairing()
-    finally:
-        await _stop(task)
 
 
 @pytest.mark.probe_env(models=[SCHEMA_MODEL])
@@ -502,8 +472,8 @@ async def test_registration_rejections_surface_as_connection_closed(
     assert handshake.value.response.status_code == 403, handshake.value.response
 
     # 注册表里没有半份残留（两次失败都没提交注册）。
-    assert await _remote_refs(probe, "sdkinvalid") == []
-    assert "default.Echo" not in await _remote_refs(probe, "default")
+    assert await remote_refs(probe, "sdkinvalid") == []
+    assert "default.Echo" not in await remote_refs(probe, "default")
 
 
 @pytest.mark.probe_env(models=[RESTART_MODEL])
@@ -523,8 +493,7 @@ async def test_gateway_death_ends_the_host_loop_and_forces_reregistration(
         return host
 
     host = make("sdkrestart")
-    task = await _start(host)
-    try:
+    async with host_running(host) as task:
         probe.register(
             RESTART_MODEL,
             Turn.of(tool_calls=[ToolCall("Echo", {"text": "before"})]),
@@ -547,26 +516,32 @@ async def test_gateway_death_ends_the_host_loop_and_forces_reregistration(
         with pytest.raises(ConnectionClosed) as failure:
             await asyncio.wait_for(task, REGISTRATION_TIMEOUT)
         assert "closed" in str(failure.value).lower(), str(failure.value)
-    finally:
-        await _stop(task)
 
     # 新进程：注册表是内存态，宿主工具必须重新注册（旧宿主不自动重连）。
+    # 日志是 append 模式（`ProbeEnv._spawn`），只看重启之后新增的那一段。
+    log_offset = probe.env.log_path.stat().st_size
     await probe.restart_gateway()
-    assert await _remote_refs(probe, "sdkrestart") == []
-    log_text = probe.env.log_path.read_text(encoding="utf-8", errors="replace")
-    assert "attached tool host 'sdkrestart'" in log_text, log_text[-2000:]
+    assert await remote_refs(probe, "sdkrestart") == []
+    # 截断点之前的 attach 行属于被杀的旧进程——它不能充当"重启后仍挂着"的证据。
+    assert (
+        "attached tool host 'sdkrestart'"
+        not in probe.env.log_path.read_text(encoding="utf-8", errors="replace")[
+            log_offset:
+        ]
+    )
 
     # 重新注册必须用**同一个 client_id**：会话绑定的是 `sdkrestart.Echo` 这个引用，
     # 换一个命名空间注册的宿主服务不了它。
     reborn = make("sdkrestart")
-    reborn_task = await _start(reborn)
-    try:
-        assert await _remote_refs(probe, "sdkrestart") == ["sdkrestart.Echo"]
+    async with host_running(reborn):
+        assert await remote_refs(probe, "sdkrestart") == ["sdkrestart.Echo"]
+        new_log = probe.env.log_path.read_text(encoding="utf-8", errors="replace")[
+            log_offset:
+        ]
+        assert "attached tool host 'sdkrestart'" in new_log, new_log[-2000:]
 
         resumed = await probe.resume(session.session_id)
         await resumed.chat("after the restart", within=TURN_WITHIN)
         resumed.watch.assert_ordered(["tool_call", "tool_call_result"], since=0)
         result_event = resumed.watch.events(type="tool_call_result")[0]
         assert result_event.data["tool_result"] == "echo:after the restart"
-    finally:
-        await _stop(reborn_task)

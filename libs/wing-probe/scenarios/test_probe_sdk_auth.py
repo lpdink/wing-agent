@@ -1,34 +1,31 @@
-"""鉴权（opt-in API key）与远程工具注册面：经 **SDK 客户端** 走的整机证据。
+"""鉴权（opt-in API key）与远程工具注册面：**SDK 客户端**与网关两条边界的整机证据。
 
-`docs/dev/http-api.md` 的鉴权面 + `gateway/auth.py` 的 key 提取路径，之前只有
-`scenarios/test_gateway_auth.py` 用裸 WS / 裸 HTTP 覆盖了一半；本文件补的是
-**SDK 消费者视角**（`wing_sdk.ToolHost` 与 `wing_sdk.GatewayClient` 真的带 key /
-被告知 403）以及三条 key 提取支路（`X-API-Key`、空 Bearer 回落、URL `?api_key=`
-的 allowlist）。远程工具注册的三条拒绝路径（无活跃 WS / 请求内重名 / 同命名空间
-重注册）也在这里钉——它们都是"注册要么全成、要么全不成"的对外承诺。
+`scenarios/test_gateway_auth.py` 已经拥有"裸 HTTP / WS + 401 / 403 / 免鉴权"的主证据；
+本文件补的是它没覆盖的三块，全部落在 probe lane 的 remote_tools / auth 范围里：
 
-三个用例：
+1. **SDK 消费者真的能用/被拒**：`wing_sdk.ToolHost` 带 `tool_runtime` key 时不仅能注册，
+   还能**服务调用**（`test_gateway_auth.py` 只到注册为止）；`wing_sdk.GatewayClient` 带同一把
+   key 在 allowlist 外的端点上得到 403，坏 key / 无 key 得到 401（SDK 的
+   `raise_for_status` 是这两条路径的唯一出口）。
+2. **key 提取的支路**：`X-API-Key`、非 Bearer 的 `Authorization` 不遮蔽它、Bearer 值前导
+   空白被 strip、`?api_key=` **只在字节直出端点上**生效（`/api/workspace/read` 200 /
+   `/api/session/list` 401）、WS 无请求头时按 query 取 key。
+3. **远程工具注册的四条拒绝路径**（缺 `X-Client-Id` / 该 client 无活跃 WS / 请求内重名 /
+   同命名空间重注册）：都是"注册要么全成、要么全不成"的对外承诺，失败后注册表不变。
 
-- ``test_tool_runtime_host_serves_calls_and_is_scoped``：`tool_runtime` 角色的 SDK
-  宿主能注册**并服务**调用（不只是注册成功）；同一把 key 的 SDK HTTP 客户端在
-  allowlist 外的端点上得到 403（`error=forbidden`），坏 key / 无 key 得到 401
-  （`error=unauthorized`），`/api/health` 免鉴权；`/metrics` 里三条拒绝计数各自 ≥1。
-- ``test_key_extraction_paths``：`X-API-Key` 与 `Authorization: Bearer`（含前后空白）
-  都能过；URL `?api_key=` **只在字节直出端点上**生效（`/api/workspace/read` 200、
-  `/api/session/list` 401）；WS 也接受 `?api_key=`（无请求头时）。
-- ``test_tool_registration_rejections``：缺 `X-Client-Id` / 该 client 无活跃 WS /
-  请求内重名 / 同命名空间重注册各自 400 且文案可辨；失败后注册表内容不变。
+响应体文案（401 的 `unauthorized` 形状、403 的 `forbidden`）归 `test_gateway_auth.py`
+所有，这里只在它没钉的地方补（403 的精确 detail）。三个用例的调度都经真网关。
 """
 
 from __future__ import annotations
-
-import asyncio
 
 import httpx
 import pytest
 from wing_sdk import ToolHost
 from wing_sdk.http_client import GatewayClient
 
+from _metrics_helpers import scrape_metrics
+from _sdk_helpers import TURN_WITHIN, host_running
 from wing_probe import (
     DriverHttp,
     DriverHttpError,
@@ -38,11 +35,9 @@ from wing_probe import (
     Turn,
     ws_url,
 )
-from _metrics_helpers import scrape_metrics
 from wing_probe.metrics_text import MetricsText
 
 AUTH_MODEL = "probe/sdk-auth"
-REGISTER_MODEL = "probe/sdk-register"
 
 ADMIN_KEY = "sdk-admin-key"
 TOOL_RUNTIME_KEY = "sdk-tool-key"
@@ -59,23 +54,9 @@ TOOL_HOST_ID = "probeauth"
 #: 拒绝计数器的名字（`gateway/auth.py`）。
 REJECTION_METRIC = "wing_auth_rejections_total"
 
-REGISTRATION_TIMEOUT = 30.0
-TURN_WITHIN = 60.0
-
 
 def auth_env() -> dict:
     return {"enabled": True, "keys": AUTH_KEYS}
-
-
-async def start_host(host: ToolHost) -> asyncio.Task[None]:
-    task = asyncio.create_task(host.run())
-    await asyncio.wait_for(host.ready.wait(), REGISTRATION_TIMEOUT)
-    return task
-
-
-async def stop_host(task: asyncio.Task[None]) -> None:
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
 
 
 def rejection_count(metrics: MetricsText, reason: str) -> float:
@@ -98,8 +79,7 @@ async def test_tool_runtime_host_serves_calls_and_is_scoped(
 
     host = ToolHost(TOOL_HOST_ID, probe.env.gateway_url, api_key=TOOL_RUNTIME_KEY)
     host.tool(name="Echo")(_echo)
-    task = await start_host(host)
-    try:
+    async with host_running(host):
         probe.register(
             AUTH_MODEL,
             Turn.of(tool_calls=[ToolCall("Echo", {"text": "authed"})]),
@@ -130,7 +110,8 @@ async def test_tool_runtime_host_serves_calls_and_is_scoped(
         finally:
             await tool_client.close()
 
-        # 坏 key / 无 key：401（`unauthorized`），文案不泄露"key 存在但错"。
+        # 坏 key / 无 key：401（响应体形状由 `test_gateway_auth.py` 逐字拥有，
+        # 这里只钉 SDK 侧的出口——`raise_for_status` 把 401 变成异常）。
         for api_key in (WRONG_KEY, None):
             client = GatewayClient(probe.env.gateway_url, api_key=api_key)
             try:
@@ -139,10 +120,6 @@ async def test_tool_runtime_host_serves_calls_and_is_scoped(
                 assert rejected.value.response.status_code == 401, (
                     rejected.value.response.text
                 )
-                assert rejected.value.response.json() == {
-                    "error": "unauthorized",
-                    "detail": "Invalid or missing API key",
-                }, rejected.value.response.json()
             finally:
                 await client.close()
 
@@ -153,8 +130,6 @@ async def test_tool_runtime_host_serves_calls_and_is_scoped(
                 reason,
                 sorted(metrics.families()),
             )
-    finally:
-        await stop_host(task)
 
 
 @pytest.mark.probe_env(models=[AUTH_MODEL], auth=auth_env(), api_key=ADMIN_KEY)
@@ -162,26 +137,26 @@ async def test_tool_runtime_host_serves_calls_and_is_scoped(
 @pytest.mark.asyncio
 async def test_key_extraction_paths(probe: Probe) -> None:
     """`X-API-Key` / 空 Bearer 回落 / `?api_key=` 的 allowlist 与 WS 变体。"""
-    http = probe.driver_required.http
-
-    # 只有 X-API-Key：与 Bearer 同等有效。
-    listed = await http.request(
-        "GET", "/api/session/list", headers={"X-API-Key": ADMIN_KEY}
-    )
-    assert listed == {"sessions": []}, listed
-
-    # 非 Bearer 的 Authorization 不得遮蔽 X-API-Key；Bearer 值前导空白被 strip 掉。
-    for headers in (
-        {"Authorization": "Basic abc", "X-API-Key": ADMIN_KEY},
-        {"Authorization": f"Bearer    {ADMIN_KEY}"},
-    ):
-        assert await http.request("GET", "/api/session/list", headers=headers) == {
-            "sessions": []
-        }, headers
-
-    # 无任何请求头的客户端：`?api_key=` 在字节直出端点上真的放行。
+    # 每个用例都必须用**无 Authorization 的**客户端：driver 的 client 自带
+    # `Authorization: Bearer <admin>`，httpx 会把请求级 headers 合并进去，Bearer 优先命中
+    # → X-API-Key 分支根本走不到（那条断言会变成空断言）。
     keyless = DriverHttp(probe.env.gateway_url, started_at=probe.env.started_at)
     try:
+        # 只有 X-API-Key：与 Bearer 同等有效。
+        assert await keyless.request(
+            "GET", "/api/session/list", headers={"X-API-Key": ADMIN_KEY}
+        ) == {"sessions": []}
+
+        # 非 Bearer 的 Authorization 不得遮蔽 X-API-Key；Bearer 值前导空白被 strip 掉。
+        for headers in (
+            {"Authorization": "Basic abc", "X-API-Key": ADMIN_KEY},
+            {"Authorization": f"Bearer    {ADMIN_KEY}"},
+        ):
+            assert await keyless.request(
+                "GET", "/api/session/list", headers=headers
+            ) == {"sessions": []}, headers
+
+        # 无任何请求头的客户端：`?api_key=` 在字节直出端点上真的放行。
         target = probe.workspace / "query-key.txt"
         target.write_text("served without headers", encoding="utf-8")
         call, body = await keyless.request_raw(
@@ -209,7 +184,7 @@ async def test_key_extraction_paths(probe: Probe) -> None:
         await ws.close()
 
 
-@pytest.mark.probe_env(models=[REGISTER_MODEL])
+@pytest.mark.probe_env
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_tool_registration_rejections(probe: Probe) -> None:
@@ -241,8 +216,7 @@ async def test_tool_registration_rejections(probe: Probe) -> None:
 
     host = ToolHost(TOOL_HOST_ID, probe.env.gateway_url)
     host.tool(name="Echo")(_echo)
-    task = await start_host(host)
-    try:
+    async with host_running(host):
         # ③ 同一命名空间重注册同名工具。
         with pytest.raises(DriverHttpError) as taken:
             await http.request(
@@ -275,5 +249,3 @@ async def test_tool_registration_rejections(probe: Probe) -> None:
         )
         assert refs == [f"{TOOL_HOST_ID}.Echo"], refs
         assert "Dup" not in [tool["name"] for tool in listed["tools"]]
-    finally:
-        await stop_host(task)
