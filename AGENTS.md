@@ -315,7 +315,7 @@ crates/wing/src/
 - `assets/` — 品牌与演示素材（README 页头 banner 明暗两版、站姿 mascot SVG、社交预览 PNG、README 的 demo/速度 GIF）：SVG 由 `examples/export_logo.rs` 从欢迎屏的同一份像素网格导出，README 的 GIF 由 `scripts/demo/`（假 Provider 喂真 TUI，`make demo`）录制后挂在 `readme-assets` rolling release 上（不进 git），性能数字由 `scripts/demo/latency.py` 现量 —— 不会漂移 → [scripts/demo/README.md](scripts/demo/README.md)。
 - `libs/wing-probe/` — 确定性集成测试基础设施（假 Provider + driver + observer 断言库）：`wing_probe/`（env / provider / driver / watch / history / files / toolhost / metrics_text）、`scenarios/`（整机断言场景）、`tests/`（基础设施自测）。**禁止 import `wing`**（AST 门禁强制；允许 `wing_sdk`），一切经公开 HTTP / WS 协议 → [docs/dev/probe-testing.md](docs/dev/probe-testing.md)。
 - `scripts/perf/` — PR 级性能回归测量（merge-base 交错 A/B：criterion 子集 / TUI 显示延迟 / gateway socket 套件 → sticky comment；`.github/workflows/perf.yml` 在 PR 上跑并评论，纯报告不做门禁）→ [docs/dev/perf-testing.md](docs/dev/perf-testing.md)。
-- `scripts/capacity/` — 容量测量（手工、不进 CI）：N 个并发会话的阶梯扫描 + 网关侧 CPU / RSS / fd / 投递延迟采样，产出 `run.json` + `report.md`；五种负载形态（纯流式 / 工具循环 / 空转 / 水合 / 混合）与四态判据在工具内 → [docs/dev/capacity.md](docs/dev/capacity.md)。
+- `scripts/capacity/` — 容量测量：`run.py` 阶梯扫描手工、不进 CI（N 个并发会话 + 网关侧 CPU / RSS / fd / 投递延迟采样，产出 `run.json` + `report.md`；五种负载形态与四态判据在工具内）；`microbench.py` 的 EventBus 规模门禁进 CI（相对增长 + 订阅者基数，独立步骤）→ [docs/dev/capacity.md](docs/dev/capacity.md)。
 - 测试目录：`libs/core/tests/`（后端 pytest，130+ 个测试文件 + `conftest.py`（fixture）+ `_support.py`（跨文件 helper））、`libs/wing-sdk/tests/`。
 - 顶层 `docs/dev/` 为开发者深度文档（中文），`scripts/sync_version.py` 同步版本号。
 
