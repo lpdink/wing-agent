@@ -12,7 +12,7 @@
 是它的内容判据、``build_compact_node`` 是正文的唯一组装点）·
 ``resources``（skills/rules 文件加载，与消息链无关）·
 ``cache_ledger``（缓存账本 —— 分段指纹 / 命中归因 / 端点投影）·
-``cache_store``（账本的唯一 SQL 处：`cache_call` / `cache_segment` 读写）。
+``cache_store``（账本的唯一 SQL 处：`cache_call` / `cache_head` 读写）。
 """
 
 from .cache_ledger import CacheLedger, build_report, empty_report

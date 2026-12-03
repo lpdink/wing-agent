@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from collections.abc import Iterable
 from typing import Any, Sequence
 
 # ── 段 label（契约 §1 的唯一声明处）────────────────────────────────────────
@@ -79,13 +80,17 @@ def _sha_of(canonical: str) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-def fingerprint(segments: Sequence["CachePart"]) -> str:
-    """指纹（契约 §2）：`sha256("|".join(f"{label}:{sha}"))[:16]`。
+SegmentKey = tuple[str, str]
+"""前缀比较使用的 (label, sha)。"""
 
-    段列表相同 ⇒ 指纹相同。用途只有两处：段落表按它去重，以及「这条历史调用的段列表
-    是不是本次的前缀」的判定（它的指纹 == 本次前 n 段的指纹）。不参与任何算术。
-    """
-    return _sha_of("|".join(f"{segment.label}:{segment.sha}" for segment in segments))
+
+def fingerprint_keys(keys: Iterable[SegmentKey]) -> str:
+    return _sha_of("|".join(f"{label}:{sha}" for label, sha in keys))
+
+
+def fingerprint(segments: Sequence["CachePart"]) -> str:
+    """指纹（契约 §2）：`sha256("|".join(f"{label}:{sha}"))[:16]`。"""
+    return fingerprint_keys(segment.key for segment in segments)
 
 
 # ── 段落 ──────────────────────────────────────────────────────────────────
@@ -103,9 +108,6 @@ class CacheSource:
     mtime: str | None = None
     size: int | None = None
 
-    def to_wire(self) -> dict[str, Any]:
-        return {"path": self.path, "mtime": self.mtime, "size": self.size}
-
 
 @dataclass(frozen=True)
 class CachePart:
@@ -119,15 +121,9 @@ class CachePart:
     chars: int
     src: CacheSource | None = None
 
-    def to_wire(self) -> dict[str, Any]:
-        wire: dict[str, Any] = {
-            "label": self.label,
-            "sha": self.sha,
-            "chars": self.chars,
-        }
-        if self.src is not None:
-            wire["src"] = self.src.to_wire()
-        return wire
+    @property
+    def key(self) -> SegmentKey:
+        return self.label, self.sha
 
     @classmethod
     def text(cls, label: str, text: str, src: CacheSource | None = None) -> "CachePart":
@@ -148,13 +144,20 @@ class CachePart:
 
 @dataclass(frozen=True)
 class CacheFork:
-    """前缀分叉事实；`tokens_lost` 是**估算值**。"""
+    """前缀分叉事实与代价估算。
+
+    两侧 SHA、对照调用的时刻和来源文件随分叉行保存，裁剪对照调用后仍可投影。
+    """
 
     kind: str
     index: int
     label: str
     segments_affected: int
     tokens_lost: int | None = None
+    sha_before: str | None = None
+    sha_after: str | None = None
+    ref_ts: str | None = None
+    src: CacheSource | None = None
 
 
 @dataclass(frozen=True)

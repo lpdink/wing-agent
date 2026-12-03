@@ -5,7 +5,7 @@
 采集（热路径不扫目录）。口径唯一来源是代码与 `docs/dev/cache-accounting.md`——
 任何断言都不该比它更宽。
 
-账本落在进程级 `wing.db`（`cache_call` / `cache_segment`）：断言尽量走
+账本落在进程级 `wing.db`（`cache_call` / `cache_head`）：断言尽量走
 `CacheLedger.report()`（对外口径），只有「存储真的这样落」的那几条才直接读库。
 """
 
@@ -15,6 +15,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal, cast
@@ -35,6 +36,7 @@ from wing.context.cache_ledger import (
     build_report,
     empty_report,
 )
+from wing.context.cache_store import CacheStore
 from wing.db import get_database
 from wing.event import LLMCallMetricsEvent
 from wing.event_bus import event_bus
@@ -42,7 +44,6 @@ from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.base import ModelProvider, RequestOptions
 from wing.provider.openai.provider import OpenAICompatProvider
 from wing.schema import (
-    CacheCall,
     CachePart,
     CacheProbe,
     CacheSource,
@@ -407,9 +408,13 @@ class TestAttribution:
         assert observation.verdict == "hit"
         assert observation.expected == 1000
         assert observation.diverged == ""
-        # 段落行按指纹各存一份：第一份 2 段、第二份 3 段（去重由
-        # `test_shared_segment_lists_are_stored_once` 单独钉住）
-        assert db_rows("SELECT COUNT(*) AS n FROM cache_segment", ())[0]["n"] == 5
+        latest, older = recorded_calls("s2")
+        assert _segments_of("s2", latest["fp"]) == [
+            "system:base",
+            "tools:Bash",
+            "history:u1:user",
+        ]
+        assert _segments_of("s2", older["fp"]) == []
         report = ledger.report()
         assert report["summary"]["calls"] == 2
         assert report["summary"]["expected_tokens"] == 1000
@@ -655,16 +660,20 @@ class TestAttribution:
         assert observation.verdict == "cold_expired"
         assert observation.expected is None
 
-    def test_compact_attribution_for_history_forks(self):
+    def test_compact_attribution_for_history_forks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """history 分叉 + 参照与本次之间存在 compact 调用 → blame=compact（不可避免）。
 
         构造：c1 是本次的严格前缀（参照），c2 是夹在中间的压缩调用（最近一条，
         因此分叉点按 c2 算），c3 回落到 c1 分支继续跑 —— 这正是"压缩后换分支"的
         形状：参照存在、但上一次调用的前缀没能延续。
         """
+        monkeypatch.setattr("wing.context.cache_ledger.MAX_CALLS", 3)
         ledger = CacheLedger("s10")
+        ref_parts = parts("system:base", "system:wire", "history:u1:user")
         ledger.record(
-            parts("system:base", "system:wire", "history:u1:user"),
+            ref_parts,
             purpose="main",
             model="m",
             provider="p",
@@ -679,14 +688,9 @@ class TestAttribution:
             prompt=8500,
             cached=1000,
         )
+        main_parts = ref_parts + parts("history:a1:assistant", "history:u2:user")
         observation = ledger.record(
-            parts(
-                "system:base",
-                "system:wire",
-                "history:u1:user",
-                "history:a1:assistant",
-                "history:u2:user",
-            ),
+            main_parts,
             purpose="main",
             model="m",
             provider="p",
@@ -701,8 +705,22 @@ class TestAttribution:
         assert fork["kind"] == "insert"
         assert fork["blame"] == "compact"
         assert fork["avoidable"] is False
-        assert fork["tokens_lost"] is not None  # 有参照 → 估算可得
+        before = sum(part.chars for part in ref_parts[:2])
+        total = sum(part.chars for part in ref_parts)
+        assert fork["tokens_lost"] == round(8000 * (1 - before / total))
         assert fork["detail"]["ref_ts"] is not None
+
+        ledger.record(
+            main_parts,
+            purpose="main",
+            model="m",
+            provider="p",
+            prompt=3000,
+            cached=3000,
+        )
+        report = ledger.report()
+        assert fingerprint(ref_parts) not in {call["fp"] for call in report["calls"]}
+        assert report["forks"][0] == dict(fork, blame="composition")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -778,107 +796,67 @@ class TestForkDetailSides:
         assert fork["detail"]["ref_ts"] == calls[1]["ts"]
         assert calls[1]["ts"] != calls[2]["ts"]
 
-    def test_reference_left_the_ledger_but_the_compared_call_is_still_named(self):
-        """参照已滚出账本、对照侧（邻座）还在 → 时刻跟着对照侧，不指向无关的调用。"""
-        base = CachePart.text("system:base", "base")
-        old_rule = CachePart.text("rules:/r.md", "old")
-        new_rule = CachePart.text("rules:/r.md", "new")
-        calls = [
-            _call_row(ts="2026-10-18T10:00:00.000", fp="old", verdict="cold"),
-            _call_row(
-                ts="2026-10-18T10:05:00.000",
-                fp="new",
-                verdict="prefix_broken",
-                ref_fp="gone",
-                fork=_fork_row(index=1),
-            ),
-        ]
-        segment_lists = {"new": [base, new_rule], "old": [base, old_rule]}
-        fork = build_report(
-            "gone",
-            list(reversed(calls)),
-            limit=20,
-            segment_at=lambda fp, index: _segment_of(segment_lists, fp, index),
-        )["forks"][0]
-        assert fork["detail"]["sha_before"] == old_rule.sha
-        assert fork["detail"]["sha_before"] != fork["detail"]["sha_after"]
-        # 对照侧是邻座那条（sha 与 ts 同源），而不是记在案却已不可定位的参照
-        assert fork["detail"]["ref_ts"] == "2026-10-18T10:00:00.000"
-
-    def test_comparison_side_gone_leaves_both_the_sha_and_the_ts_empty(self):
-        """对照侧整个滚出账本（分叉行成了最旧一条）→ `sha_before` 与 `ref_ts` 一起缺省。
-
-        `--why` 因此整行不显示 `ref`：不拿「紧邻的后来者」的 ts 冒充那个已经不可见的时刻。
-        """
-        new_rule = CachePart.text("rules:/r.md", "new")
-        segments = [CachePart.text("system:base", "base"), new_rule]
-        calls = [
-            _call_row(
-                ts="2026-10-18T10:05:00.000",
-                fp="new",
-                verdict="prefix_broken",
-                ref_fp="gone",
-                fork=_fork_row(index=1),
+    @pytest.mark.parametrize("replaces_rule", [False, True])
+    def test_fork_source_matches_its_label_after_an_identical_retry(
+        self, replaces_rule: bool
+    ):
+        ledger = CacheLedger("s-touch")
+        base = parts("system:base")
+        for minute in (1, 2):
+            source = CacheSource("/r.md", mtime=f"2026-10-18T09:0{minute}:00", size=4)
+            rule = CachePart.text("rules:/r.md", "rule", source)
+            assert (
+                ledger.record(
+                    [*base, rule],
+                    purpose="main",
+                    model="m",
+                    provider="p",
+                    prompt=1000,
+                    cached=0,
+                    now=datetime(2026, 10, 18, 10, minute),
+                )
+                is not None
             )
-        ]
-        fork = build_report(
-            "gone",
-            calls,
-            limit=20,
-            segment_at=lambda fp, index: _segment_of({"new": segments}, fp, index),
-        )["forks"][0]
-        assert fork["detail"]["sha_before"] is None
-        assert fork["detail"]["ref_ts"] is None
-        assert fork["detail"]["sha_after"] == new_rule.sha
+        replacement = parts("history:replacement:user") if replaces_rule else []
+        assert (
+            ledger.record(
+                [*base, *replacement],
+                purpose="main",
+                model="m",
+                provider="p",
+                prompt=1000,
+                cached=0,
+                now=datetime(2026, 10, 18, 10, 3),
+            )
+            is not None
+        )
+        fork = ledger.report()["forks"][0]
+        if replaces_rule:
+            assert fork["kind"] == "insert"
+            assert fork["label"] == replacement[0].label
+            assert fork["detail"]["path"] is None
+            assert fork["detail"]["mtime"] is None
+            assert fork["detail"]["size"] is None
+            return
 
-
-def _call_row(
-    *,
-    ts: str,
-    fp: str,
-    verdict: str,
-    ref_fp: str | None = None,
-    fork: Any = None,
-    purpose: str = "main",
-    prompt: int = 1000,
-    cached: int = 0,
-    expected: int | None = None,
-) -> CacheCall:
-    return CacheCall(
-        ts=ts,
-        fp=fp,
-        purpose=purpose,
-        model="m",
-        provider="p",
-        prompt=prompt,
-        cached=cached,
-        verdict=verdict,
-        ref_fp=ref_fp,
-        expected=expected,
-        fork=fork,
-    )
-
-
-def _fork_row(index: int) -> Any:
-    from wing.schema import CacheFork
-
-    return CacheFork(
-        kind="modify", index=index, label="rules:/r.md", segments_affected=1
-    )
-
-
-def _segment_of(lists: dict[str, list[CachePart]], fp: str | None, index: int):
-    segments = lists.get(fp or "", [])
-    return segments[index] if index < len(segments) else None
+        assert fork["kind"] == "remove"
+        assert fork["detail"] == {
+            "path": "/r.md",
+            "mtime": "2026-10-18T09:02:00",
+            "size": 4,
+            "sha_before": rule.sha,
+            "sha_after": None,
+            "ref_ts": "2026-10-18T10:02:00.000",
+        }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 9. 环形上界 + 段落行回收
+# 9. 环形上界 + 最新分段快照
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 class TestRingBound:
-    def test_calls_are_capped_and_orphan_segments_are_garbage_collected(self):
+    def test_calls_are_capped_and_only_the_latest_snapshot_survives(self):
         ledger = CacheLedger("ring")
         base = CachePart.text("system:base", "S")
         for index in range(250):
@@ -895,15 +873,16 @@ class TestRingBound:
         # 保留的是最近 200 条（最旧的 50 条被挤出）
         assert stored[-1]["prompt"] == 100 + 50
         assert stored[0]["prompt"] == 100 + 249
-        # 无孤儿段落行：段落表里的指纹都被存活的调用引用
-        alive = {row["fp"] for row in stored}
-        orphans = db_rows(
-            "SELECT DISTINCT fp FROM cache_segment WHERE session_id = ?", ("ring",)
-        )
-        assert {row["fp"] for row in orphans} == alive
+        heads = db_rows("SELECT fp FROM cache_head WHERE session_id = ?", ("ring",))
+        assert [row["fp"] for row in heads] == [stored[0]["fp"]]
+        assert _segments_of("ring", stored[0]["fp"]) == [
+            "system:base",
+            "history:249:user",
+        ]
+        assert _segments_of("ring", stored[1]["fp"]) == []
 
     def test_ring_is_per_session(self):
-        """裁剪只动本会话的行：另一个会话的调用与段落行一条都不许少。"""
+        """裁剪仅作用于本会话的调用与快照。"""
         keep = CacheLedger("keep")
         owner = CacheLedger("owner")
         keep.record(
@@ -925,24 +904,24 @@ class TestRingBound:
             )
         assert len(recorded_calls("owner")) == MAX_CALLS
         assert [row["prompt"] for row in recorded_calls("keep")] == [42]
-        kept = db_rows(
-            "SELECT COUNT(*) AS n FROM cache_segment WHERE session_id = ?", ("keep",)
-        )
-        assert kept[0]["n"] == 1
+        assert _segments_of("keep", recorded_calls("keep")[0]["fp"]) == ["system:base"]
 
-    def test_shared_segment_lists_are_stored_once(self):
-        """同一份段列表被多条调用引用 → 段落行只存一份（内容寻址去重）。"""
+    def test_identical_calls_reuse_the_snapshot(self):
         ledger = CacheLedger("dedup")
         base = parts("system:base", "tools:Bash")
-        for _ in range(5):
-            ledger.record(
-                base, purpose="main", model="m", provider="p", prompt=100, cached=0
+        for writes in (2, 1):
+            before = db_rows("SELECT total_changes()")[0][0]
+            assert (
+                ledger.record(
+                    base, purpose="main", model="m", provider="p", prompt=100, cached=0
+                )
+                is not None
             )
-        assert len(recorded_calls("dedup")) == 5
-        rows = db_rows(
-            "SELECT COUNT(*) AS n FROM cache_segment WHERE session_id = ?", ("dedup",)
-        )
-        assert rows[0]["n"] == len(base)
+            assert db_rows("SELECT total_changes()")[0][0] - before == writes
+        assert len(recorded_calls("dedup")) == 2
+        heads = db_rows("SELECT fp FROM cache_head WHERE session_id = ?", ("dedup",))
+        assert [row["fp"] for row in heads] == [fingerprint(base)]
+        assert _segments_of("dedup", fingerprint(base)) == [part.label for part in base]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -978,7 +957,7 @@ class _ExplodingDatabase:
 
 
 class _FailingDelete:
-    """`DELETE FROM cache_segment` 抛 IO 错的连接代理（模拟磁盘满）。"""
+    """`DELETE FROM cache_call` 抛 IO 错的连接代理（模拟磁盘满）。"""
 
     def __init__(self, conn: Any) -> None:
         self._conn = conn
@@ -987,12 +966,83 @@ class _FailingDelete:
         return getattr(self._conn, name)
 
     def execute(self, sql: str, *args: Any) -> Any:
-        if sql.lstrip().startswith("DELETE FROM cache_segment"):
+        if sql.lstrip().startswith("DELETE FROM cache_call"):
             raise sqlite3.OperationalError("disk I/O error")
         return self._conn.execute(sql, *args)
 
 
 class TestBestEffort:
+    @pytest.mark.parametrize(
+        "blob",
+        [
+            None,
+            b"\x01bad-zlib",
+            b"\x02" + zlib.compress(b"[]"),
+            b"\x01" + zlib.compress(b"[[[1,2]],{}]"),
+            b"\x01"
+            + zlib.compress(
+                json.dumps(
+                    [
+                        [part.key for part in parts("system:base", "history:new:user")],
+                        {},
+                    ]
+                ).encode()
+            ),
+        ],
+        ids=["missing", "corrupt", "unknown-version", "bad-shape", "wrong-fingerprint"],
+    )
+    def test_unreadable_snapshot_recovers_without_claiming_a_hit(
+        self, blob, wing_warnings
+    ):
+        session_id = "recover-head"
+        ledger = CacheLedger(session_id)
+        database = get_database()
+        base = parts("system:base")
+        old = base + parts("history:old:user")
+        new = base + parts("history:new:user")
+        for segments in (base, old):
+            assert (
+                ledger.record(
+                    segments,
+                    purpose="main",
+                    model="m",
+                    provider="p",
+                    prompt=100,
+                    cached=100,
+                )
+                is not None
+            )
+        if blob is None:
+            assert database.execute(
+                "DELETE FROM cache_head WHERE session_id = ?", (session_id,)
+            )
+        else:
+            assert database.execute(
+                "UPDATE cache_head SET segments = ? WHERE session_id = ?",
+                (blob, session_id),
+            )
+        before = db_rows("SELECT total_changes()")[0][0]
+        observation = ledger.record(
+            new, purpose="main", model="m", provider="p", prompt=150, cached=100
+        )
+        assert observation is not None
+        assert observation.verdict == "prefix_broken"
+        assert observation.expected is None and observation.diverged == ""
+        assert len(recorded_calls(session_id)) == 3
+        assert ledger.report()["forks"] == []
+        assert _segments_of(session_id, fingerprint(new)) == [
+            part.label for part in new
+        ]
+        assert db_rows("SELECT total_changes()")[0][0] - before == (
+            2 if blob is None else 3
+        )
+        warnings = [
+            message for message in wing_warnings if "cache ledger snapshot" in message
+        ]
+        assert warnings == [
+            f"cache ledger snapshot unavailable (session={session_id}, fp={fingerprint(old)})"
+        ]
+
     def test_write_failure_returns_none_and_warns(self):
         ledger = CacheLedger("boom", database=_ExplodingDatabase())  # ty: ignore[invalid-argument-type]
         assert (
@@ -1032,12 +1082,7 @@ class TestBestEffort:
     def test_a_rolled_back_record_never_returns_an_observation(
         self, wing_warnings: list[str]
     ):
-        """语句都返回了、事务最后回滚 → 不得回一个「账本里有」的归因。
-
-        构造的是「环形裁剪的孤儿回收失败」：它在一次记录的最后一笔写，插入与段落表
-        都已经成功——只看那两条的返回值会以为记上了。归因若照旧返回，直播字段就会
-        展示一条库里根本不存在的记录（账本与直播同源）。
-        """
+        """裁剪失败时，已插入的调用和已更新的分段快照都必须回滚。"""
         database = get_database()
         ledger = CacheLedger("rolled-back")
         for index in range(MAX_CALLS):
@@ -1052,7 +1097,7 @@ class TestBestEffort:
                 )
                 is not None
             )
-        # 第 201 条触发环形裁剪：让孤儿段落的 DELETE 抛 IO 错（磁盘满的样子）
+        # 第 201 条调用已写入快照，随后裁剪失败。
         conn = database._conn
         assert conn is not None
         database._conn = _FailingDelete(conn)  # ty: ignore[invalid-assignment]
@@ -1073,6 +1118,10 @@ class TestBestEffort:
         stored = recorded_calls("rolled-back")
         assert len(stored) == MAX_CALLS
         assert stored[0]["prompt"] == 100 + MAX_CALLS - 1
+        assert _segments_of("rolled-back", stored[0]["fp"]) == [
+            "system:base",
+            f"history:{MAX_CALLS - 1}:user",
+        ]
 
     @pytest.mark.asyncio
     async def test_llm_call_survives_ledger_failure(self, tmp_path: Path):
@@ -1246,8 +1295,7 @@ class TestStorageIsDecoupledFromTheSessionLog:
 
     def test_a_ledger_handle_keeps_its_connection(self):
         """一条账本操作只认一条连接：单例被换掉（测试隔离 / 收尾）也不换连接。"""
-        from wing.context.cache_store import CacheStore
-        from wing.db import get_database, reset_database
+        from wing.db import reset_database
 
         store = CacheStore("pinned")
         database = store.database()
@@ -1590,7 +1638,7 @@ class TestCacheEndpoint:
         )
         assert recorded_calls(session_id) == []
         assert (
-            db_rows("SELECT 1 FROM cache_segment WHERE session_id = ?", (session_id,))
+            db_rows("SELECT 1 FROM cache_head WHERE session_id = ?", (session_id,))
             == []
         )
 
@@ -1678,14 +1726,8 @@ def _loop_for(cm: ContextManager) -> ReActLoop:
 
 
 def _segments_of(session_id: str, fp: str) -> list[str]:
-    return [
-        row["label"]
-        for row in db_rows(
-            "SELECT label FROM cache_segment WHERE session_id = ? AND fp = ? "
-            "ORDER BY idx",
-            (session_id, fp),
-        )
-    ]
+    snapshot = CacheStore(session_id).latest_segments(fp)
+    return [] if snapshot is None else [label for label, _sha in snapshot[0]]
 
 
 class TestLiveMetricsAndCompact:
@@ -1956,7 +1998,7 @@ class TestFingerprintPrimitives:
         int(one.sha, 16)
 
     def test_build_report_on_empty_ledger(self):
-        report = build_report("s", [], limit=20, segment_at=lambda _fp, _index: None)
+        report = build_report("s", [], limit=20)
         assert report["summary"]["calls"] == 0
         assert report["summary"]["theory_rate"] is None
         assert report["forks"] == []

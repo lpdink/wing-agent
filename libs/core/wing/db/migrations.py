@@ -200,6 +200,28 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         ALTER TABLE audit_user_message ADD COLUMN origin_session_id TEXT;
         """,
     ),
+    (
+        6,
+        """
+        ALTER TABLE cache_call ADD COLUMN fork_sha_before TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_sha_after TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_ref_ts TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_src_path TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_src_mtime TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_src_size INTEGER;
+
+        -- 账本是可重建的旁路数据。
+        DELETE FROM cache_call;
+        DROP TABLE cache_segment;
+
+        -- 与同会话最新一条调用在同一事务中替换。
+        CREATE TABLE cache_head (
+            session_id TEXT PRIMARY KEY,
+            fp TEXT NOT NULL,
+            segments BLOB NOT NULL
+        ) WITHOUT ROWID;
+        """,
+    ),
 )
 
 #: 代码认识的最高 schema 版本（= 最后一个迁移的目标版本）。

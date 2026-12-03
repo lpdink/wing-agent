@@ -421,8 +421,7 @@ fn format_why(report: &CacheReportResponse, raw: &str) -> Result<String> {
         ),
         ("when", when_text(&fork.ts)),
     ];
-    // 对照侧的调用已经滚出账本（后端给 null）时整行不显示：写成 `—` 会被读成
-    // 「sha 就是这一刻变的」，而那正是后端拒绝猜的那件事。
+    // 分叉恒有对照时刻。防御性省略缺值的行。
     if let Some(ref_ts) = detail.ref_ts.as_deref() {
         fields.push(("ref", when_text(ref_ts)));
     }
@@ -822,9 +821,9 @@ mod tests {
         assert!(text.contains("\n  ref      "), "{text}");
     }
 
-    /// 对照侧已滚出账本（后端给 `ref_ts: null`）→ **整行不显示**（不拿 `—` 冒充）。
+    /// 分叉恒有对照时刻，渲染器也防御性处理缺失的 `ref_ts`。
     #[test]
-    fn why_hides_the_reference_row_when_the_comparison_side_is_gone() {
+    fn why_omits_the_reference_row_for_missing_ref_ts() {
         let mut report = report();
         report.forks[0].detail.ref_ts = None;
         let text = format_why(&report, "1").unwrap();

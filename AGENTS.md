@@ -65,7 +65,7 @@ libs/core/wing/
 │   ├── compaction.py                Compactor — 压缩策略（LLM 摘要）+ 切点判据 pick_cut（触发那次测量覆盖的前缀）+ 节点模板（槽位渲染/解析/文件清单）+ PendingCompact / LLMMessagesResult
 │   ├── resources.py                 skills/rules 文件加载（glob + frontmatter，与消息链无关；加载期采 src 事实）
 │   ├── cache_ledger.py              缓存账本 — 分段指纹 / 理论命中率 / 分叉归因 / 端点投影（best-effort 记账）
-│   └── cache_store.py               账本的唯一 SQL 处：cache_call / cache_segment（进程级 wing.db）
+│   └── cache_store.py               账本的唯一 SQL 处：cache_call / cache_head（进程级 wing.db）
 ├── metrics/                         用量统计包（L3）：审计流水 + 会话目录的聚合（`store` 读、`catalog` 写）
 │   ├── store.py                     唯一 SQL 处：audit_* / session_catalog 的聚合（窗口 + 各维度）
 │   ├── measures.py                  度量词表（10 个整数）+ 行 / 窗口值类型（纯函数）
@@ -138,7 +138,7 @@ libs/core/wing/
 ├── commands.py                      prompt 命令：元数据注册表 + $ARGUMENTS 展开（无分发）
 ├── db/                              进程级 SQLite 门面（$WING_HOME/core/wing.db：迁移 + 降级 + 跨线程事务；与 store/ 的会话持久化正交）
 │   ├── database.py                  Database（WAL / user_version 迁移 / 跨线程单连接 + 事务 / 打开失败即降级）
-│   └── migrations.py                MIGRATIONS 可追加 tuple（v1 = 审计三张表，v2 = wake_trigger，v3 = 缓存账本，v4 = audit_user_message + session_catalog）+ SCHEMA_VERSION
+│   └── migrations.py                MIGRATIONS 可追加 tuple + SCHEMA_VERSION（v1 审计流水 / v2 wake_trigger / v3 缓存账本 / v4 audit_user_message + session_catalog / v5 用户消息发送方 / v6 缓存账本最新快照与分叉证据）
 ├── audit/                           审计：事件 → wing.db 的 audit_* 追加行（LLM 调用 / 工具调用 / 压缩 / 用户消息；EventBus 订阅，install() 由组合根显式调用）
 │   └── recorder.py                  AuditRecorder — LLM 调用 / 工具调用 / 压缩 / 用户消息各一条 INSERT
 ├── wake/                            会话唤醒（wake_trigger 表 + 事件/时间驱动 + 内置信封；投递经注入的 WakePorts）

@@ -9,11 +9,11 @@ provider 满兑现能做到的水位）+ **分叉归因**（第几段、哪个�
 
 事实来源：机制 `libs/core/wing/schema/cache.py`（段 label / hash / `CacheCall` 的唯一声明处）+
 `libs/core/wing/context/cache_ledger.py`（账本与归因）+ `libs/core/wing/context/cache_store.py`
-（账本的唯一 SQL 处：`cache_call` / `cache_segment`）+ `libs/core/wing/db/migrations.py`（v3 建表）
+（账本的唯一 SQL 处：`cache_call` / `cache_head`）+ `libs/core/wing/db/migrations.py`（v6）
 + `libs/core/wing/context/manager.py`（system 侧分段）+ `libs/core/wing/provider/`（wire 侧分段）；
 端口径 `libs/core/wing/gateway/routes/session.py`（`GET /api/session/cache`）；人类视图
 `crates/wing/src/cmd/cache.rs`；整机证据 `libs/wing-probe/scenarios/test_cache_ledger.py`
-（A–H 八条红线）与 `libs/core/tests/test_cache_ledger.py`（单元口径）。
+（A–I 九条红线）与 `libs/core/tests/test_cache_ledger.py`（单元口径）。
 本文只讲 *why* 与判据，逐字段契约以代码与 `libs/core/tests/test_cache_ledger.py` 的断言为准。
 
 ## 1. 口径
@@ -61,53 +61,41 @@ provider 满兑现能做到的水位）+ **分叉归因**（第几段、哪个�
 - **探针不可关**：`WingAgent.request_options()` 无条件挂一个 `CacheProbe()`。传 `None` 的
   调用点（不观察的路径）让 provider 一个段都不算——请求体因此逐字节不变。
 
-指纹 `fp = sha256("|".join(f"{label}:{sha}"))[:16]`：段列表相同 ⇒ 指纹相同。两处用途——
-段落表按它去重（同一份段列表在一个会话里只存一遍），以及找参照调用时判「这条历史调用的
-段列表是不是本次的前缀」（它的指纹等于本次前 n 段的指纹；64-bit 截断，几条到几百条候选
-之间碰撞的概率可忽略）。它不参与 verdict 的任何算术。
+指纹 `fp = sha256("|".join(f"{label}:{sha}"))[:16]`。参照调用的指纹等于本次前 n 段的
+指纹，就视为本次的前缀。它也是端点返回的请求标识（64-bit 截断，几百条候选之间碰撞的概率可忽略）。
 
 ### 账本
 
-进程级 `wing.db`（`$WING_HOME/core/wing.db`）的两张表：`cache_call`（一次调用一行 +
-它的分叉事实）与 `cache_segment`（该调用前缀被切成的有序段）。建表见
-`libs/core/wing/db/migrations.py` 的 v3；读写全在 `context/cache_store.py`。
+进程级 `wing.db`（`$WING_HOME/core/wing.db`）中的活跃账本由两张表组成，SQL 归
+`context/cache_store.py`。
 
-为什么从「会话目录里的 `cache_ledger.json` 边车」搬进来：审计行（`audit_*`）与唤醒触发器
-（`wake_trigger`）已经住在这个库里，账本没有理由继续做一份「整份读 → 改 → 整份写」的
-JSON 文件——一次记录要为几十 KB 的段落表付全量序列化 + 全量回写的代价，查询还要解析
-整份文件才能回答「最近 20 条」。现在是按索引取几行、按会话键聚合，写只追加自己那一行。
+- `cache_call` 每个会话保留最近 **200** 条调用（`MAX_CALLS`）。每行有指纹、段数、实际用量、
+  参照指纹和 verdict。分叉行另存位点、估算代价和 `--why` 的两侧 sha、对照时刻、来源文件事实。
+  端点只读这个窗口，summary 和依赖窗口的 compact 归因仍实时派生。
+- `cache_head` 每个会话只保存最近一次调用的快照。按会话键覆盖写入，指纹用于核对快照与调用的对应关系。
+  快照以一个版本字节开头，当前为 `0x01`，后接 zlib 打包的 JSON `[段键列表, 来源映射]`。
+  段键为有序 `(label, sha)`，`src` 以段序为键。只有需要逐段比较时才解码，并重新计算指纹核对段键。
+  参照已通过指纹验证为本次调用的前缀，估算 `tokens_lost` 时直接使用本次分段里对应前缀的 `chars`。
+- 一次记账在 `BEGIN IMMEDIATE` 内选参照、计算分叉、追加调用行、更新快照并裁剪调用窗口。
+  任一语句失败则整体回滚。编码后的快照字节完全相同时跳过覆盖。记账和端点读账本都在线程池里执行，
+  记账等写锁的预算为 250 ms。库打不开或无法升级时沿用 `Database` 的降级语义。
+- v6 在同一迁移事务中清空 `cache_call` 窗口、删除 `cache_segment` 并创建 `cache_head`。
+  缓存账本是旁路数据，下一次模型调用会开始重建账本。释放的页进入 SQLite freelist，可供后续写入复用。
+  库文件尺寸不会立即缩小，如需归还磁盘空间可自行执行 `VACUUM`。
 
-- **两张表的分工**：`cache_call` 是事实行（谁、何时、多少 token、判定、分叉点），
-  `cache_segment` 是那一次调用前缀的分段表。段落表按指纹 `fp` 内容寻址——同一份段列表
-  在一个会话里只存一遍（多条调用共享它，比如重试）。主键是
-  `(session_id, fp, idx)`：**会话维度归属**让裁剪、孤儿回收、会话隔离都缩成「一条带
-  session_id 的 DELETE / SELECT」，不需要跨会话引用计数。
-- **有界**：只剩一条——每个会话留最近 **200** 条调用（`MAX_CALLS`），更旧的调用连同
-  失去引用的段落行一起回收（同一条 DELETE + `NOT EXISTS` 探针）。原先的 512 KiB 落盘
-  字节预算**取消**：它存在的原因是整份文件读写（越界的代价在「读整份 + 写整份」），
-  而按行存取没有这个代价；留下的上界是「200 条 × 该会话的段数」，与旁边只追加、
-  永不裁的审计表同量级。量级参考（实测，含 SQLite 页开销）：40 轮会话（2040 段行）
-  ≈285 KB，200 轮极端形态（42200 段行）≈3.5 MB。
-- **一次记录是一笔事务**：`BEGIN IMMEDIATE` 里做「读最近几条 → 判参照 / 分叉 → 插一行
-  → 存段落表（首次见到该指纹才写）→ 环形裁剪」，三笔写一起提交或一起回滚。进程内的
-  那把记录锁因此去掉了——SQLite 的写锁连跨进程也管（旧实现只有进程内互斥）。
-- **永不抛**：读、算、写全在 try/except 内，失败只 WARNING——记账坏了绝不影响 LLM 调用。
-  库打不开 / 降级时记账静默 no-op，本轮 `llm_call_metrics` 的 `cache_*` 字段随之为空。
-- **前向容忍**：没有行就是空账本（会话从没调用过模型 / 库被换掉 / 会话不存在）；
-  形状层面的坏数据进不来（`NOT NULL`、分叉四列的 all-or-nothing `CHECK`），而**语义**
-  上不认识的 `verdict` / 缺失 `ts_ms` 照旧容忍：未知 verdict 不进 provider 欠账，
-  没有时间戳就不判过期（端点因此不会 500）。
-- **不碰 `history.jsonl`**：`Message` / `usage` 一个字段都不加；账本是旁路数据。
-- **读路径也只取要用的行**：端点投影（`build_report`）用一条 `WHERE session_id=? ORDER BY
-  id DESC LIMIT ?` 取本会话的调用行（上界 `MAX_CALLS`），分叉证据只按
-  `(session_id, fp, fork.index)` 点查**那一段**，不读整份段落表。
-- 记账跑在线程池里（`asyncio.to_thread`）：`BEGIN IMMEDIATE` 可能要等写锁（`busy_timeout`
-  是秒级），那点等待不该挂在事件循环上——同一条流上还有别的会话的帧要发。
-- 端点的**读**路径同样跑在线程池里：一次查询最坏也要读几百行调用 + 若干段落点查，
-  留在循环上会让所有会话的流式帧一起排队。
-- 每次记录都现读库、不缓存内存态：`switch_template` 会重建 CM，内存态会留两个残影。
-- **库是进程级单例、跨线程共享**（`check_same_thread=False` + 一把可重入锁）：审计行在
-  事件循环线程上写，账本在工作线程里读写，首次打开也可能发生在任一工作线程。
+**容量**
+
+活跃分段存储随最近一次调用的段数线性增长。历史分叉的证据每行只占一对 sha、一个时间戳和
+可选的来源事实。旧结构每次上下文增长都得到新指纹，要重复写入整个前缀。旧结构的分段存储在 200 条
+窗口填满前可达到 `O(轮数²)`，填满后仍有最多 200 份历史段列表。
+
+每次 `record` 都对整份段键和来源做一次 JSON + zlib 编码。以下合成场景的预填记账中位数约为
+0.35–0.4 ms/次，包含编码和写入，相对一次 LLM 调用耗时很小。容量以连接关闭后的 `wing.db` 主文件字节数为准。
+跨版本比较时使用相同脚本、参数和尺寸口径，也可在同一版本上逐步增加 `--calls`。
+
+```bash
+uv run python scripts/dev/bench_cache_ledger.py --calls 200 --per-round 2
+```
 
 ### 三档 rate（`GET /api/session/cache` 的 `summary`）
 
@@ -132,7 +120,7 @@ provider_debt_rate = Σ max(0, expected - cached)
 倒序扫描本会话的调用行（新→旧），取最近一条满足「段列表是本次的**严格前缀**、且
 `prompt > 0`」的调用；段列表与本次完全相同（重试 / 重放）也认作参照。判「是不是前缀」用
 指纹：候选的段数 `n` 记在 `cache_call.segment_count` 上，`fp == 本次前 n 段的指纹` 即命中
-——不读任何段落表，段数比本次长的候选连指纹都不算。找不到 → 无参照（`cold` /
+——只读调用行，段数比本次长的候选连指纹都不算。找不到 → 无参照（`cold` /
 `prefix_broken`）。参照与本调用时间差 > 72 小时（`CACHE_TTL_HOURS`，模块常量）→
 `cold_expired`。
 
@@ -146,11 +134,11 @@ provider_debt_rate = Σ max(0, expected - cached)
 | `hit` | 参照存在且 `cached >= ref.prompt` | 什么都不用做 |
 | `block_granularity` | 参照存在且 `0 < ref.prompt - cached <= tol` | 什么都不用做（缓存按块兑现，见下） |
 | `provider_underdelivered` | 参照存在且 `cached < ref.prompt - tol` | **报 bug**：前缀没变而 provider 没兑现，本地无所作为 |
-| `prefix_broken` | 前缀没能延续（存在 fork）——优先级高于其余 | 看 `forks` 那行的 `blame` / `avoidable` |
+| `prefix_broken` | 前缀未延续，或慢路径缺少可比较的快照 | 有分叉证据时查看 `forks` 的 `blame` / `avoidable` |
 | `cold_expired` | 参照调用超过 72 小时 | 什么都不用做（常量，不可调） |
 
 `tol = max(256, ceil(0.02 × ref.prompt))`。优先级：`cold_expired` > `prefix_broken` > 其余；
-有 fork 一律 `prefix_broken` 且 `expected = null`。
+有 fork 时 `expected = null`。
 
 块粒度为什么不算 provider 的错：缓存按块兑现，差一个块的 token 数和块大小有关，provider
 无权「部分兑现」。连续多轮都贴 `tol` 上限说明块很大——想知道确切块大小只能去 provider 侧核对。
@@ -167,7 +155,7 @@ provider_debt_rate = Σ max(0, expected - cached)
 | verdict `provider_underdelivered` | `provider` | `null` | 报 bug（当前口径下不可达，见下注） |
 | verdict `cold` / `cold_expired` | `cold` | `null` | 什么都不用做（当前口径下不可达，见下注） |
 
-`blame` 是读取侧现算的派生值（不落盘），唯一依据是 `fork.label` 与 `verdict`。
+`blame` 是读取侧现算的派生值，取决于 `fork.label`、`verdict` 以及参照和本调用之间仍在窗口里的压缩调用。
 
 > **后两行为什么不可达**：`forks` 只收 `fork != null` 的调用，而 `fork` 只在「前缀没能
 > 延续」时产生、`prefix_broken` / `cold_expired` 又优先于其余 verdict——所以
@@ -188,15 +176,13 @@ provider_debt_rate = Σ max(0, expected - cached)
   （`len(C) - k`，「碎了多少段」；不是参照侧的）。
 - `tokens_lost = round(ref.prompt × (1 - chars_before / ref_total_chars))`，**估算值**，
   展示必须带 `≈`；无参照时 `null`。
-- `detail`（`forks[].detail`）：
-  - `path` / `mtime` / `size`：`src`，能点名到文件（优先取**新侧**——被改的那个文件的当下事实）。
-  - `sha_before` / `sha_after`：**对照侧** → 本次。对照侧 = 记录时分叉真正相对的那条调用
-    （`recent[position+1]`）；参照（前缀延续点）在自身长度范围内与本次逐段同值，因此它
-    解释不了「这里变了」——「改了又改回」时正是它会把 `sha_before` 抄成 `sha_after`。参照只在
-    邻座已经滚出账本、或邻座在该位点没有段时兜底。
-  - `ref_ts`：**与 `sha_before` 同源**——对照侧是邻座就是邻座的时刻，是参照就是参照的时刻。
-    两者都定位不到（对照侧已经滚出环形账本）→ `null`，`--why` 那一行整行不显示：不拿邻居的
-    ts 冒充一个已经不可见的时刻。
+- `detail`（`forks[].detail`）随分叉行保存。
+  - `path` / `mtime` / `size` 只取与分叉 `label` 相同的段。新侧优先，同名修改时可回落到旧侧。
+    删除时可用被删段的来源，新插入的段仅用自身来源。来源事实跟随具体调用。
+  - `sha_before` / `sha_after` 是记录时对照调用和本次调用在分叉位点的 sha。
+    某侧到达段列表末尾时，该侧的 sha 为 `null`。参照是本次的前缀，在同一位点无法提供不同的 sha。
+  - `ref_ts` 是记录时对照调用的时刻，对照调用滚出窗口后仍可显示。`null` 仅为防御性回退。
+    跨窗口的 `compact` 归因仍可退化为 `composition`。
 
 ## 3. 降级
 
@@ -207,6 +193,7 @@ provider_debt_rate = Σ max(0, expected - cached)
 | 会话还没调用过 / 库里没有行 / 会话不存在 / 会话已归档 | 端点 200 + 空 `forks` / `calls` + `summary` 计数 0、三 rate `null` | 显示「还没数据」（`—`），**不要**显示 0%，也不要当错误处理 |
 | 库打不开 / 降级（`ready=False`） | 查询返回空列表 → 端点 200 + 空账本；日志里是打开失败那一条 ERROR（`grep 'wing.db' <wing_*.log>`） | 不用管；库恢复后下一次调用会重建 |
 | 记账没落库（写失败 / 库降级） | 只 WARNING，本轮 LLM 调用照常返回（无 `cache_*` 字段） | 不用管；磁盘 / 权限 / 库文件问题在日志里 |
+| 快照缺失或损坏，且指纹快路径无法确认前缀延续 | 记为 `prefix_broken`、`expected=null`，该次调用没有分叉行。日志记录会话和对照指纹。坏快照会被删除，成功记账后生成新快照 | 指纹能确认前缀延续的调用仍按正常规则判定 |
 | 旧版本写下的 `<session-dir>/cache_ledger.json` | 不再读、也不删（文件留在原地，内容停在升级那一刻） | 想清掉就自己删；它已经与当前账本无关 |
 | `memory` 后端（建会话时 `backend: memory`，不是配置字段） | 账本行仍写进程级 `wing.db`（与审计行同口径），只是会话本身不落盘；**端点**仍要能解析到会话才读得到（进程重启后 memory 会话不在内存里 → 空报告），直接查库能看到行 | 想跨重启读就用 `sqlite3` 查库，别指望端点 |
 | 端点 404 | 运行中的网关**没有这个路由**（旧二进制 / 另一个 gateway 可执行文件） | 换当前 checkout 的网关；`wing cache` 的 404 只有这一个含义 |
@@ -216,16 +203,16 @@ provider_debt_rate = Σ max(0, expected - cached)
 | 症状 | 先看哪里 |
 |---|---|
 | 命中率突然掉 0%，`forks` 有一行 `rules:<path>` | 该文件是否刚被改 / 被别的工具重写：`wing cache <sid> --why <ts>` 看 `mtime` / `size` / `sha_before → sha_after`。`avoidable=YES` → 我能避免（改内容前先想清楚会碎前缀） |
-| 0% 但 `forks` 为空 | 看 `calls` 末尾的 `verdict`：`provider_underdelivered` → 报 bug；`block_granularity` → 只是块粒度，什么都不用做；`cold` → 首调用 |
+| 0% 但 `forks` 为空 | 看 `calls` 末尾的 `verdict`：`provider_underdelivered` → 报 bug；`block_granularity` → 只是块粒度，什么都不用做；`cold` → 首调用。`prefix_broken` 但无分叉行时，检查上一份快照是否缺失或损坏 |
 | 每轮都出现 `tools:…` 分叉 | 有东西在改工具集（编排器调 `/api/session/update`、hook、前端面板）。每次热切换都会冻结声明集 + 注入 reminder，前缀必然碎 |
 | `history:…` 分叉后跟 `compact` 归因 | 压缩的必然代价，不用追 |
 | `history:…` 分叉但没压缩 | 链拓扑变了（rewind / fork / steer）——回看那一轮的会话操作 |
 | 理论值远高于实际，且 `provider_debt_rate` 大 | 报 bug：provider 没兑现我们这侧完整的前缀。附 `--json` 原始响应 |
 | 端点 200 但 `calls` 空 | 会话真的没跑过模型调用；或 `WING_SESSIONS_PATH` 指到了别的目录（读的是另一个会话树） |
-| 账本里只剩最近 200 条调用，更早的不见了 | 环形上界（`MAX_CALLS`）按「最旧先淘汰」裁过——不是丢数据；被裁掉的旧行会失去 `ref_ts`，跨裁剪的 `compact` 归因也会退化成 `composition`，最新一行不受影响 |
+| 账本里只剩最近 200 条调用，更早的不见了 | 环形窗口按最旧先淘汰。仍在窗口内的分叉行保留 `--why` 证据，参照滚出窗口后，跨裁剪的 `compact` 归因可退化成 `composition` |
 | 库里查不到某个会话的行，但调用在跑 | 记账 WARNING（`grep 'cache ledger'`）；或 `WING_HOME` 指到了别的目录（读的是另一个 `wing.db`） |
 | 前端数字与 `wing cache` 不一致 | 两边都可能只取了部分行：`summary` 覆盖整本账本，`calls` 默认 20 条——端点 `limit=200` / `wing cache --limit 200` 取全量再对账 |
-| 想知道某条结论怎么复现 | `make test-probe` 的 `scenarios/test_cache_ledger.py`（A–H 八条红线，假 Provider 剧本驱动） |
+| 想知道某条结论怎么复现 | `make test-probe` 的 `scenarios/test_cache_ledger.py`（A–I 九条红线，假 Provider 剧本驱动） |
 
 常用命令：
 
@@ -246,12 +233,16 @@ sqlite3 ~/.wing/core/wing.db "SELECT id, ts, prompt, cached, expected, verdict F
 sqlite3 ~/.wing/core/wing.db "SELECT ts, fork_kind, fork_index, fork_label, fork_segments_affected,
                                       fork_tokens_lost FROM cache_call
                                WHERE session_id='<sid>' AND fork_kind IS NOT NULL ORDER BY id DESC"
-# 某次调用的段列表（fp 从上一句取）
-sqlite3 ~/.wing/core/wing.db "SELECT idx, label, chars, src_path FROM cache_segment
-                               WHERE session_id='<sid>' AND fp='<fp>' ORDER BY idx"
-# 会话占用（行数 / 段落行数）
-sqlite3 ~/.wing/core/wing.db "SELECT (SELECT COUNT(*) FROM cache_call WHERE session_id='<sid>') AS calls,
-                                      (SELECT COUNT(*) FROM cache_segment WHERE session_id='<sid>') AS segments"
+# 最新分段快照的编码字节数
+sqlite3 ~/.wing/core/wing.db "SELECT fp, length(segments) AS snapshot_bytes FROM cache_head
+                               WHERE session_id='<sid>'"
+```
+
+查看最新分段时，用 `hex(segments)` 导出版本字节和 zlib 内容，再解码为 JSON。
+
+```bash
+sqlite3 -readonly "${WING_HOME:-$HOME/.wing}/core/wing.db" "SELECT hex(segments) FROM cache_head WHERE session_id='<sid>'" |
+  python3 -c 'import json, sys, zlib; blob = bytes.fromhex(sys.stdin.read()); assert blob[:1] == b"\x01", "missing or unknown cache snapshot"; print(json.dumps(json.loads(zlib.decompress(blob[1:])), ensure_ascii=False, indent=2))'
 ```
 
 ## 5. 已知边界
@@ -263,11 +254,6 @@ sqlite3 ~/.wing/core/wing.db "SELECT (SELECT COUNT(*) FROM cache_call WHERE sess
 - **估算值**：`tokens_lost` 按字符比例估算（展示带 `≈`）；`chars` 是字符数不是 token 数。
 - **常量而非配置**：环形上界 200（`MAX_CALLS`）、`cache_ttl_hours=72`、`tol` 的 256 / 2%
   都是 `context/cache_ledger.py` 的模块常量。本功能只观察，不新增配置面。
-- **落盘量**：账本行与会话目录里的文件**一起**算，只是搬了位置。上界是「每会话 200 条
-  调用 × 该会话的段数」：40 轮会话约 285 KB（2040 段行，旧边车是 179 KB），200 轮极端
-  形态约 3.5 MB（42200 段行，旧实现只保留 16 条调用 / 510 KB）。旧的字节预算（512 KiB）
-  已经取消——它防的是「整份文件读写」，而按行存取没有那个代价；代价变成**字节多一点、
-  历史长得多**。
 - **行随会话生灭**：归档会清掉该会话的账本行（归档即冻结——端点读不到归档会话，留着
   只是让库随"曾经存在过"的会话线性长大）；建会话时也会清一次（同一个 id 的旧化身）。
   **手工删掉会话目录**不在任何钩子上，那些行会留在库里直到你手动 `DELETE`。
@@ -286,14 +272,14 @@ sqlite3 ~/.wing/core/wing.db "SELECT (SELECT COUNT(*) FROM cache_call WHERE sess
 
 ## 6. 回滚
 
-整笔改动只观察、不改写请求：回滚 = revert 相关提交。旧的边车文件由旧版本代码读写，
-新版本既不读也不删它（`cache_ledger.json` 与当前账本无关，留着删掉都行）；`history.jsonl`
-一个字节都没动。库里的 `cache_call` / `cache_segment` 两张表不回填旧账本。
+旧网关只认识 v5 或更早的 schema。用旧网关打开 v6 库会触发 `SchemaVersionTooNew`，
+审计、唤醒和账本都会随整库降级。
 
-**回退二进制前要处理库文件**：迁移 v3 把 `user_version` 推到 3，而只认识 v2 的旧代码
-遇到「版本比我知道的新」会**整库降级**（`SchemaVersionTooNew` → `ready=False`）——不只是
-缓存账本，审计行与唤醒触发器也会一起变成静默 no-op。所以回退二进制的做法是二选一：
+保留新网关即可继续使用现有数据库。若要回退并让旧网关新建空库，先停止网关，再将主库和现有的旁文件一起移走。
+移走的库仍包含原有审计、唤醒和账本数据，继续用 v6 网关时可恢复整组文件。
 
-- 先移走 / 删掉 `$WING_HOME/core/wing.db*`（代价：审计与唤醒数据一起丢，两者都是可以
-  重建的旁路事实）；
-- 或者保留新二进制（账本之外的三个功能都不受这次改动影响，没有非回退不可的理由）。
+```bash
+db="${WING_HOME:-$HOME/.wing}/core/wing.db"
+archive_dir=$(mktemp -d "$HOME/wing-db-v6.XXXXXX")
+mv "$db"* "$archive_dir/"
+```

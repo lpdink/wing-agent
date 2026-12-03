@@ -1,38 +1,33 @@
 # wing/context/cache_ledger.py
 """会话级 KV 缓存账本：每次 LLM 调用的分段指纹 + provider 报的实际命中 + 归因。
 
-落点 `wing.db` 的两张表（`cache_call` / `cache_segment`，见 `cache_store.py`）：一次调用
-一行、它的前缀分段按指纹存一份。旧版本的边车文件 `<session-dir>/cache_ledger.json`
-**不再读也不再写**——它留在原地（不删任何文件），新账本从一个空窗口开始。
-
-三条不变量：
-
-- **永不抛**：读、算、写全在 try/except 内，失败只 `log.warning`——记账坏了绝不影响
-  LLM 调用；
-- **有界**：只留本会话最近 `MAX_CALLS` 条调用，段落行随失去引用的指纹回收
-  ；
-- **前向容忍**：读不到 / 版本不认识 / 单条记录坏掉一律当空账本（缓存账本口径 末条）——
-  库里没有行就是空账本，形状错的行在 SQL 层已被列约束挡住。
-
-归因口径的唯一来源是 缓存账本口径；本模块是它的可执行表达（`record`）与投影
-（`build_report`），SQL 全在 `context/cache_store.py`。
+调用窗口保留最近 `MAX_CALLS` 条调用及其分叉证据。只有最新一条调用的分段快照需要
+留给下一次比较。读写失败按 best-effort 降级，SQL 归 `context/cache_store.py`。
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
 from wing.common.logger import log
 from wing.db import Database
-from wing.schema import CacheCall, CacheFork, CacheObservation, CachePart, fingerprint
+from wing.schema import (
+    CacheCall,
+    CacheFork,
+    CacheObservation,
+    CachePart,
+    CacheSource,
+    fingerprint,
+)
 from wing.schema.cache import (
     HISTORY_PREFIX,
     PURPOSE_COMPACT,
     RULES_PREFIX,
+    SegmentKey,
     SKILLS_PREFIX,
     SYSTEM_APPEND,
     SYSTEM_BASE,
@@ -63,9 +58,6 @@ CACHE_TTL_HOURS = 72
 MIN_TOL_TOKENS = 256
 TOL_RATIO = 0.02
 """块粒度容差 `tol = max(256, ceil(0.02 * ref.prompt))`。"""
-
-SegmentLookup = Callable[[str | None, int], CachePart | None]
-"""按（指纹, 段序）取一段事实的口径——端点投影只要分叉位点那一段。"""
 
 
 class _PrefixFingerprints:
@@ -98,24 +90,6 @@ class _PrefixFingerprints:
         return cached
 
 
-# ── 段落工具 ──────────────────────────────────────────────────────────────
-
-
-def _pairs(segments: Sequence[CachePart]) -> list[tuple[str, str]]:
-    """段落列表的 `(label, sha)` 投影——前缀比较的唯一口径。"""
-    return [(segment.label, segment.sha) for segment in segments]
-
-
-def _common_prefix(left: Sequence[CachePart], right: Sequence[CachePart]) -> int:
-    """两个段落列表的最长公共前缀长度。"""
-    left_pairs, right_pairs = _pairs(left), _pairs(right)
-    limit = min(len(left_pairs), len(right_pairs))
-    index = 0
-    while index < limit and left_pairs[index] == right_pairs[index]:
-        index += 1
-    return index
-
-
 # ── 参照 / 分叉 / 判定──────────────────────────────────────
 
 
@@ -141,55 +115,64 @@ def _find_ref(
     return None
 
 
+def _common_prefix(latest: Sequence[SegmentKey], segments: Sequence[CachePart]) -> int:
+    index = 0
+    for prior, current in zip(latest, segments):
+        if prior != current.key:
+            break
+        index += 1
+    return index
+
+
 def _compute_fork(
-    latest: Sequence[CachePart],
+    latest: Sequence[SegmentKey],
+    sources: dict[int, CacheSource],
     segments: Sequence[CachePart],
     ref_length: int | None,
+    latest_ts: str,
 ) -> CacheFork | None:
-    """与「最近一条调用」的分叉事实（`fork`）。
-
-    `index` = 最近一条调用与本次的最长公共前缀长度；仅当 `index < 参照段列表长度`
-    （`ref_length`，无参照时取最近一条自身的长度）时才产生分叉——首调用没有历史，
-    直接返回 None。`tokens_lost` 由 caller 用参照的字符量补上（要一次聚合查询）。
-    """
-    if not latest:
-        return None
-    limit = ref_length if ref_length is not None else len(latest)
+    """证据以最近一次调用为对照。公共前缀短于参照时才记分叉，无参照时以对照长度为准。"""
     index = _common_prefix(latest, segments)
+    limit = ref_length if ref_length is not None else len(latest)
     if index >= limit:
         return None
 
-    new_label = segments[index].label if index < len(segments) else None
-    old_label = latest[index].label if index < len(latest) else None
+    new = segments[index] if index < len(segments) else None
+    old_label, old_sha = latest[index] if index < len(latest) else (None, None)
     new_labels = {segment.label for segment in segments[index:]}
-    old_labels = {segment.label for segment in latest[index:]}
+    old_labels = {label for label, _ in latest[index:]}
 
-    if new_label is None:
-        # 本次到尽头（回退 / 压缩后的短链）：参照侧尾部被移除
+    if new is None:
         kind, label = "remove", old_label
-    elif old_label is None:
-        kind, label = "insert", new_label
-    elif new_label not in old_labels:
-        kind, label = "insert", new_label
+    elif old_label is None or new.label not in old_labels:
+        kind, label = "insert", new.label
     elif old_label not in new_labels:
         kind, label = "remove", old_label
     else:
-        kind, label = "modify", new_label
+        kind, label = "modify", new.label
 
+    source = new.src if new is not None and new.label == label else None
+    if source is None and old_label == label:
+        source = sources.get(index)
     return CacheFork(
         kind=kind,
         index=index,
         label=label or "",
         segments_affected=len(latest) - index,
-        tokens_lost=None,
+        sha_before=old_sha,
+        sha_after=new.sha if new is not None else None,
+        ref_ts=latest_ts,
+        src=source,
     )
 
 
-def _tokens_lost(prompt: int, total_chars: int, before_chars: int) -> int:
-    """`round(prompt * (1 - chars_before / total_chars))`（估算，展示带 `≈`）。"""
-    if total_chars <= 0:
+def _tokens_lost(ref: CacheCall, segments: Sequence[CachePart], index: int) -> int:
+    """参照已验证为本次前缀，可直接用这部分的字符量估算。"""
+    before = sum(part.chars for part in segments[:index])
+    total = before + sum(part.chars for part in segments[index : ref.segment_count])
+    if total <= 0:
         return 0
-    return round(prompt * (1 - before_chars / total_chars))
+    return round(ref.prompt * (1 - before / total))
 
 
 def _age_hours(ts_ms: int | None, now: datetime) -> float | None:
@@ -236,7 +219,7 @@ def _decide(
 
 def empty_report(session_id: str) -> dict[str, Any]:
     """空账本的投影（无数据 / 会话不存在）：计数 0 + 三档 rate 全 null。"""
-    return build_report(session_id, [], limit=0, segment_at=lambda _fp, _i: None)
+    return build_report(session_id, [], limit=0)
 
 
 def build_report(
@@ -244,12 +227,11 @@ def build_report(
     calls: Sequence[CacheCall],
     *,
     limit: int,
-    segment_at: SegmentLookup,
 ) -> dict[str, Any]:
     """账本 → `GET /api/session/cache` 的响应体。
 
     `calls` 是**整本账本**（新→旧，调用方保证已按 id 倒序），只有前 `limit` 条进响应体；
-    汇总覆盖整本账本，分叉归因还要看窗口外的邻座与参照，因此不接受「只给前 limit 条」。
+    汇总与压缩归因使用整个调用窗口。
     """
     calls_out = [
         {
@@ -272,22 +254,7 @@ def build_report(
         fork = call.fork
         if fork is None:
             continue
-        new_segment = segment_at(call.fp, fork.index)
-        sha_after = new_segment.sha if new_segment is not None else None
-        # 分叉的「另一侧」= 「改前」那一版：记录时分叉相对的那条调用（见 `_baseline`）。
-        baseline, ref_ts = _baseline(
-            calls,
-            position,
-            call,
-            index=fork.index,
-            sha_after=sha_after,
-            segment_at=segment_at,
-        )
-        source = (
-            new_segment.src
-            if new_segment is not None and new_segment.src is not None
-            else (baseline.src if baseline is not None else None)
-        )
+        source = fork.src
         blame, avoidable = _blame(call, fork, calls, position)
         forks_out.append(
             {
@@ -304,9 +271,9 @@ def build_report(
                     "path": source.path if source is not None else None,
                     "mtime": source.mtime if source is not None else None,
                     "size": source.size if source is not None else None,
-                    "ref_ts": ref_ts,
-                    "sha_before": baseline.sha if baseline is not None else None,
-                    "sha_after": sha_after,
+                    "ref_ts": fork.ref_ts,
+                    "sha_before": fork.sha_before,
+                    "sha_after": fork.sha_after,
                 },
             }
         )
@@ -317,55 +284,6 @@ def build_report(
         "forks": forks_out,
         "calls": calls_out,
     }
-
-
-def _baseline(
-    calls: Sequence[CacheCall],
-    position: int,
-    call: CacheCall,
-    *,
-    index: int,
-    sha_after: str | None,
-    segment_at: SegmentLookup,
-) -> tuple[CachePart | None, str | None]:
-    """分叉的对照侧（该位点的那一段 + 它的时刻）——「改前」那一版是谁、什么时候。
-
-    参照调用接受的是本次段列表的**前缀**（或完全相同），因此它在自身长度范围内与本次
-    逐段同值：`index < len(ref)` 时它的 sha 恒等于 `sha_after`（拿它当 `sha_before` 只会
-    重复 `sha_after`，解释不了「这里变了」），`index >= len(ref)` 时它在该位点上没有段。
-    能解释这一行的是记录时分叉真正相对的那条调用（`calls[position + 1]`）；参照只在邻座
-    已经滚出账本、或邻座在该位点没有段时兜底。
-
-    时刻与被选中的**那一侧**同源：`sha_before` 与 `ref_ts` 永远指向同一条调用，否则
-    `--why` 的 sha 行与 ref 行会各说各话。两侧都定位不到（对照侧已经滚出环形账本）时给
-    `(None, None)`——不拿邻居的 ts 冒充。
-    """
-    neighbour = calls[position + 1] if position + 1 < len(calls) else None
-    latest = segment_at(neighbour.fp, index) if neighbour is not None else None
-    latest_ts = neighbour.ts if neighbour is not None else None
-    reference = segment_at(call.ref_fp, index)
-
-    def reference_ts() -> str | None:
-        """参照自己的时刻；`ref_fp` 那条调用已经滚出账本 → `None`。"""
-        if not call.ref_fp:
-            return None
-        for older in calls[position + 1 :]:
-            if older.fp == call.ref_fp:
-                return older.ts
-        return None
-
-    if _explains(latest, sha_after):
-        return latest, latest_ts
-    if _explains(reference, sha_after):
-        return reference, reference_ts()
-    if neighbour is not None:
-        return latest, latest_ts
-    return reference, reference_ts()
-
-
-def _explains(segment: CachePart | None, sha_after: str | None) -> bool:
-    """这一侧在该位点上有段、且与本次不同（能当「改前」的证据）。"""
-    return segment is not None and segment.sha != sha_after
 
 
 def _blame(
@@ -513,17 +431,12 @@ class CacheLedger:
         self, limit: int = 20, *, session_id: str | None = None
     ) -> dict[str, Any]:
         """端点投影（永不抛）。`session_id` 只用于回显调用方请求的 id。"""
+        report_id = session_id or self._session_id
         try:
-            calls = self._store.recent(MAX_CALLS)
+            return build_report(report_id, self._store.recent(MAX_CALLS), limit=limit)
         except Exception as e:
             log.warning(f"cache ledger unreadable (session={self._session_id}): {e}")
-            calls = []
-        return build_report(
-            session_id or self._session_id,
-            calls,
-            limit=limit,
-            segment_at=self._store.segment_at,
-        )
+            return empty_report(report_id)
 
     # ── 一次记录的全过程（已在事务里）───────────────
 
@@ -546,13 +459,12 @@ class CacheLedger:
         calls = self._store.recent(MAX_CALLS)
         latest = calls[0] if calls else None
         ref = _find_ref(calls, prefixes)
-        fork = self._fork(wire, prefixes, ref, latest)
+        fork, ref = self._fork(wire, prefixes, ref, latest)
         verdict, expected = _decide(
             ref, fork, cached=cached, has_history=latest is not None, now=stamp
         )
         if fork is not None and ref is not None:
-            total, before = self._store.char_sums(ref.fp, fork.index)
-            fork = replace(fork, tokens_lost=_tokens_lost(ref.prompt, total, before))
+            fork = replace(fork, tokens_lost=_tokens_lost(ref, wire, fork.index))
 
         # 三笔写要么一起落库、要么一起回滚（同一个事务）：没落库就别回一个「账本里
         # 有」的归因——直播字段与账本必须同源。
@@ -574,7 +486,7 @@ class CacheLedger:
                     fork=fork,
                 )
             )
-            and self._store.save_segments(fp, wire)
+            and self._store.save_head(fp, wire)
             and self._store.trim(MAX_CALLS)
         )
         if not landed:
@@ -594,19 +506,28 @@ class CacheLedger:
         prefixes: _PrefixFingerprints,
         ref: CacheCall | None,
         latest: CacheCall | None,
-    ) -> CacheFork | None:
-        """与最近一条调用的分叉事实（前缀延续时一次段列表都不读）。
+    ) -> tuple[CacheFork | None, CacheCall | None]:
+        """返回分叉与可用于判定的参照，前缀延续时只看指纹。
 
         「最新一条调用的段列表就是本次的前缀」⟺ 它的指纹等于本次前 n 段的指纹
         （n = 它的段数）——一次哈希（惰性、多数情况早已算过）就能定案，不必把它的
-        段落表读出来逐段比对。前缀破碎才是慢路径（读那一份段列表）。
+        分段快照读出来逐段比对。
         """
         if latest is None:
-            return None
+            return None, ref
         ref_length = ref.segment_count if ref is not None else None
-        if latest.fp == prefixes.at(latest.segment_count) and (
-            ref_length is None or latest.segment_count >= ref_length
+        if (
+            latest.segment_count <= prefixes.size
+            and latest.fp == prefixes.at(latest.segment_count)
+            and (ref_length is None or latest.segment_count >= ref_length)
         ):
             # 前缀延续（或是同一条请求的重放）：没有分叉
-            return None
-        return _compute_fork(self._store.segments(latest.fp), segments, ref_length)
+            return None, ref
+        snapshot = self._store.latest_segments(latest.fp)
+        if snapshot is None:
+            log.warning(
+                f"cache ledger snapshot unavailable (session={self._session_id}, fp={latest.fp})"
+            )
+            return None, None
+        keys, sources = snapshot
+        return _compute_fork(keys, sources, segments, ref_length, latest.ts), ref

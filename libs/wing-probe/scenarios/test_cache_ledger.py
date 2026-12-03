@@ -3,7 +3,7 @@
 账本是「这次请求的前缀指纹」与「provider 报的实际命中」同放一张表：`GET
 /api/session/cache` 给出 `summary`（三档命中率）、`calls`（每次调用一行）与 `forks`
 （每次前缀破碎一行）。它只有观察面，没有护栏——所以口径一旦漂了，用户会看到一堆
-似是而非的数字而无法行动。本文件把八条性质钉死（A–H，括号里是失败时被破坏的性质）：
+似是而非的数字而无法行动。本文件覆盖 A–H 的归因契约和 I 的存储上界：
 
 - **A｜首调用 `cold`**：没有参照 → `expected` 为 null、`forks` 为空；`theory_rate`
   是 `0.0` 而不是 null（分母 Σprompt 非 0，null 只属于空账本，见 F）。
@@ -22,7 +22,9 @@
 - **G｜会话隔离**：账本住进程级 `wing.db`，两个会话各自只看得到自己的调用与
   汇总（隔离性不再由会话目录免费提供，每个查询都必须按会话键收口）。
 - **H｜重启后仍在**：网关重启后账本逐字段不变，且新进程能拿旧行当参照继续判
-  `hit`（行 / 段落表 / 指纹三样都还在库里的最强判据）。
+  `hit`。
+- **I｜分段线性增长**：调用数与上下文段数同时增长时，每个会话只保留最新分段快照，
+  分叉行在对照调用被裁剪后仍保有完整证据。
 
 数值纪律：usage 由剧本给定（假 Provider 是唯一数值来源），断言只写**相对关系**
 （`expected == 参照调用的 prompt`、`theory_rate == Σexpected / Σprompt` …），不硬编码
@@ -31,12 +33,14 @@ token 数；`limit=200` 取全量 `calls`，以便与覆盖整本账本的 `summ
 
 from __future__ import annotations
 
+import json
+import zlib
 from typing import Any
 
 import pytest
 import yaml
 
-from wing_probe import DriverHttpError, Probe, Session, Turn, Usage
+from wing_probe import DriverHttpError, Probe, Session, Turn, Usage, read_only_connect
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 MODEL = "probe/cache-ledger"
@@ -657,8 +661,8 @@ async def test_ledger_survives_a_gateway_restart(probe: Probe) -> None:
 
     WHY：搬家前账本是会话目录里的文件，进程重启天然无损；搬进 `wing.db` 之后
     「读得到」变成了一条要钉的性质——库路径算错（相对 cwd）、打开失败被降级、
-    写入没进事务，都会让重启后的账本变成空表。最有力的判据不是"还能读出旧行"，
-    而是"新进程按旧行继续判 hit"：那要求行、段落表、指纹三样都在。
+    写入没进事务，都会让重启后的账本变成空表。重启后继续判 hit，验证下一轮还能用已落库的
+    段数和指纹选出参照。
     """
     probe.register(
         MODEL,
@@ -695,3 +699,80 @@ async def test_ledger_survives_a_gateway_restart(probe: Probe) -> None:
         f"理论水位 = 上一轮（重启前那一轮）的 prompt: {latest}"
     )
     _assert_rates_are_consistent(continued, context="H 重启后")
+
+
+# ── I｜存储上界与裁剪后的分叉证据 ────────────────────────────────────────
+
+
+@pytest.mark.probe_env(models=[MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_long_ledger_keeps_one_linear_snapshot_and_fork_evidence(
+    probe: Probe,
+) -> None:
+    _write_rule(probe, "first version")
+    _enable_rules(probe)
+    await _reload(probe, context="I 注入 rules")
+    probe.register(
+        MODEL,
+        *(
+            _turn(f"reply {index}", 1000, cached=1000)
+            for index in range(FULL_LIMIT + 1)
+        ),
+    )
+    session = await probe.session(model=MODEL)
+    await session.chat("question 1")
+    first = (await _cache_report(probe, session.session_id))["calls"][0]
+
+    await probe.restart_gateway()
+    changed_rule = "second version"
+    rule_path = _write_rule(probe, changed_rule)
+    _enable_rules(probe)
+    await _reload(probe, context="I 重启后改写 rules")
+    session = await probe.resume(session.session_id)
+    await session.chat("question 2")
+    fork = (await _cache_report(probe, session.session_id))["forks"][0]
+    detail = fork["detail"]
+    assert fork["kind"] == "modify"
+    assert fork["blame"] == "external" and fork["avoidable"] is True
+    assert detail["sha_before"] and detail["sha_after"]
+    assert detail["sha_before"] != detail["sha_after"]
+    assert detail["ref_ts"] == first["ts"]
+    assert detail["path"] == rule_path and detail["mtime"]
+    assert detail["size"] == len(changed_rule.encode("utf-8"))
+
+    samples: list[tuple[int, int]] = []
+    for turn in range(3, FULL_LIMIT + 2):
+        await session.chat(f"question {turn}")
+        if turn in (50, 100, FULL_LIMIT + 1):
+            conn = read_only_connect(probe.env.wing_home / "core" / "wing.db")
+            try:
+                heads = conn.execute(
+                    "SELECT fp, segments FROM cache_head WHERE session_id = ?",
+                    (session.session_id,),
+                ).fetchall()
+                latest = conn.execute(
+                    "SELECT fp, segment_count FROM cache_call WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                    (session.session_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+            assert len(heads) == 1 and heads[0]["fp"] == latest["fp"]
+            blob = heads[0]["segments"]
+            assert blob[:1] == b"\x01"
+            keys, _sources = json.loads(zlib.decompress(blob[1:]))
+            assert len(keys) == latest["segment_count"]
+            samples.append((len(keys), len(blob)))
+
+    (segments, size), (more_segments, larger_size), (most_segments, largest_size) = (
+        samples
+    )
+    assert more_segments - segments == 100 and most_segments - more_segments == 202
+    assert size < larger_size < largest_size, samples
+
+    report = await _cache_report(probe, session.session_id)
+    assert report["summary"]["calls"] == FULL_LIMIT
+    assert first["fp"] not in {call["fp"] for call in report["calls"]}
+    assert report["calls"][-1]["ts"] == fork["ts"]
+    assert all(call["verdict"] == "hit" for call in report["calls"][:-1])
+    assert report["forks"] == [fork]

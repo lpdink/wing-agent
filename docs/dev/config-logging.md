@@ -21,7 +21,7 @@
 │   │                   └── .archive/      归档区（index.json 索引 + 被归档会话目录；纯 rename，字节不变）
 │   ├── wing.db         进程级 SQLite（WAL）：审计行 audit_llm_call / audit_tool_call /
 │   │                   audit_compaction / audit_user_message + 会话目录 session_catalog
-│   │                   + 唤醒触发器 wake_trigger + 缓存账本 cache_call / cache_segment
+│   │                   + 唤醒触发器 wake_trigger + 缓存账本 cache_call / cache_head
 │   │                   （+ wing.db-wal / -shm 运行时旁文件；表结构与降级语义见下）
 │   └── metrics.json    **【废止】**（历史文件不再读也不再写，留在原地）
 └── tui/
