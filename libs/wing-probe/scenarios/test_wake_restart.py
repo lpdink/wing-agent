@@ -2,21 +2,23 @@
 
 被守的语义（`WakeService.recover_missed`，只靠 `wing.db` 的排期恢复，进程内状态全丢）：
 
-- **一次性**（`in:1s`）：停机窗口里错过的排期 → 新进程启动时**补发一次**，然后 `done`；
+- **一次性**（`in:1h`）：停机窗口里错过的排期 → 新进程启动时**补发一次**，然后 `done`；
 - **周期型**（`every:5s`）：错过的排期**不补发**，从启动时刻重新对齐下一次（错过的 tick 一律
   不追），之后照常触发一次（`#1`）；
 - 一条边都不漏、也不追债式连发（周期型的 `fire_count` 在重启后必须是 0，直到重新对齐的
   那一次真的到点）。
 
-停机用 `kill -9`（`probe.env.kill_gateway()`）：优雅停机的话进程会在收尾前把到期的触发
-发掉，"错过"这个现场就造不出来。重启后旧句柄不再收事件——断言锚在 `/api/wake/list` 与
-落盘的 `history.jsonl` 上（与真实重启的用户路径一致）。
+硬停后将测试数据库内的排期拨到过去，确保两条触发都在网关下线期间到期。
+重启后的断言经 `/api/wake/list` 与落盘的 `history.jsonl` 观测。
 """
 
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import time
+from contextlib import closing
+from datetime import datetime, timedelta
 from collections.abc import Callable
 from typing import Any
 
@@ -30,8 +32,7 @@ PARENT_ACK = "ack"
 ONCE_PROMPT = "compensate me"
 TICK_PROMPT = "tick"
 
-#: 停机时长：必须 > 一次性 trigger 的 1s 排期（否则它还没到期，谈不上"错过"）。
-DOWN_SECONDS = 2.5
+ONCE_SPEC = "in:1h"
 
 #: 周期型间隔：要足够长，让「重启后立刻查一次」与「重新对齐后真的触发」两件事不重叠。
 TICK_SPEC = "every:5s"
@@ -87,13 +88,16 @@ async def test_restart_compensates_once_and_realigns_recurring(probe: Probe) -> 
     """一次性补发一次；周期型只重新对齐、不补发，之后照常触发。"""
     probe.register(PARENT_MODEL, *[Turn.of(text=PARENT_ACK) for _ in range(12)])
     parent = await probe.session(model=PARENT_MODEL)
+    assert (await parent.chat("materialize the timer target")).data[
+        "subtype"
+    ] == "success"
     http = probe.driver_required.http  # 重启会换 driver：之后一律重新取
 
     once = (
         await http.create_wake(
             kind="timer",
             target_session_id=parent.session_id,
-            spec="in:1s",
+            spec=ONCE_SPEC,
             prompt=ONCE_PROMPT,
         )
     )["wake"]
@@ -107,23 +111,31 @@ async def test_restart_compensates_once_and_realigns_recurring(probe: Probe) -> 
         )
     )["wake"]
 
-    # 硬杀：两条都还没到期（1s / 5s），收尾一行都没跑
     await probe.env.kill_gateway()
-    await asyncio.sleep(DOWN_SECONDS)
+    database = probe.env.wing_home / "core" / "wing.db"
+    overdue = int(time.time() * 1000) - 60_000
+    with closing(sqlite3.connect(database)) as db, db:
+        changed = db.execute(
+            "UPDATE wake_trigger SET next_fire_at_ms = ? "
+            "WHERE id IN (?, ?) AND state = 'active' AND fire_count = 0",
+            (overdue, once["id"], tick["id"]),
+        )
+        assert changed.rowcount == 2
+    restart_started = datetime.now()
     await probe.restart_gateway()
 
     # ── 周期型：启动时只重新对齐，不补发（fire_count 必须还是 0）──
     row = await _wake_row(probe, tick["id"])
     assert row["state"] == "active", row
     assert row["fire_count"] == 0, row
-    assert row["next_fire_at"] > row["created_at"], row
+    assert datetime.fromisoformat(row["next_fire_at"]) > restart_started, row
 
     # ── 一次性：补发一次并终结 ──
     comp = await _until(probe, once["id"], check=lambda r: r["state"] == "done")
     assert comp["fire_count"] == 1, comp
 
     message = await _wait_history(
-        probe, parent.session_id, "[wing] scheduled wake (in:1s, #1)"
+        probe, parent.session_id, f"[wing] scheduled wake ({ONCE_SPEC}, #1)"
     )
     assert ONCE_PROMPT in _envelope_text(message), message
 
@@ -142,3 +154,29 @@ async def test_restart_compensates_once_and_realigns_recurring(probe: Probe) -> 
     assert stopped["state"] == "canceled", stopped
     await asyncio.sleep(1.0)
     assert (await _wake_row(probe, tick["id"]))["fire_count"] == stopped["fire_count"]
+
+
+@pytest.mark.probe_env(models=[PARENT_MODEL])
+@pytest.mark.asyncio
+async def test_past_absolute_timer_fires_once(probe: Probe) -> None:
+    probe.register(PARENT_MODEL, Turn.of(text=PARENT_ACK))
+    target = await probe.session(model=PARENT_MODEL)
+    http = probe.driver_required.http
+    past = (datetime.now() - timedelta(hours=1)).replace(microsecond=0)
+    spec = f"at:{past.isoformat()}"
+    wake = (
+        await http.create_wake(
+            kind="timer",
+            target_session_id=target.session_id,
+            spec=spec,
+            prompt=ONCE_PROMPT,
+        )
+    )["wake"]
+    assert wake["spec"] == spec
+    finished = await _until(probe, wake["id"], check=lambda row: row["state"] == "done")
+    assert finished["fire_count"] == 1
+    assert finished["next_fire_at"] is None
+    message = await _wait_history(
+        probe, target.session_id, f"[wing] scheduled wake ({spec}, #1)"
+    )
+    assert ONCE_PROMPT in _envelope_text(message)
