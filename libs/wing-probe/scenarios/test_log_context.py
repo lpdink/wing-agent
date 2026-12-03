@@ -146,8 +146,8 @@ async def test_gateway_prunes_old_logs_and_records_unhandled_hook_callback(
     logs = _daily_log(probe).parent
     stale = logs / "wing_2000-01-01.log"
     malformed = logs / "wing_2000-02-30.log"
-    yesterday = date.today() - timedelta(days=1)
-    retained = logs / f"wing_{yesterday}.log"
+    retained_day = date.today() - timedelta(days=2)
+    retained = logs / f"wing_{retained_day}.log"
     for path in (stale, malformed, retained):
         path.write_text("existing log\n", encoding="utf-8")
 

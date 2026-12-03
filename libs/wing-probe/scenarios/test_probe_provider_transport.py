@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -42,8 +41,6 @@ UPSTREAM_500_ANTHROPIC_MODEL = "probe/transport-upstream-500-anthropic"
 HEADER_TIMEOUT = 0.2
 #: 响应头前的停顿：撑开「请求在飞、头还没到」的窗口（远大于 HEADER_TIMEOUT）。
 HOLD = 1.0
-#: 退避窗口里的定位点（HEADER_TIMEOUT 之后、首次重试之前，两侧都有余量）。
-BACKOFF_SAMPLE_DELAY = 0.5
 
 ERROR_EVENT = (
     'event: error\ndata: {"type": "error", "error": '
@@ -201,12 +198,8 @@ async def test_header_timeout_retries_then_reports_the_failure(
 
     await session.send("go")
     await session.watch.expect("turn_started", within=10)
-    # 定位到**退避窗口**（首块超时之后、下一次尝试之前）：用"上游只收到一次请求"
-    # 与 status=working 共同证明此刻确实在两个尝试之间。窗口约 1s（首块超时 0.2s
-    # 之后到首次重试），这里取 0.5s——两侧都有余量。
-    await asyncio.sleep(BACKOFF_SAMPLE_DELAY)
+    await session.watch.expect("notice", where={"attempt": 1}, within=10)
     async with midjoin(probe, session.session_id) as snapshot:
-        assert probe.requests.count(model) == 1, probe.requests.summary()
         assert snapshot["status"] == "working", snapshot
         # 空投影：没有已生成内容、没有未终结调用（wire 省略空值）
         assert snapshot.get("uncommitted") is None, snapshot

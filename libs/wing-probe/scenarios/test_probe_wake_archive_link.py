@@ -15,7 +15,7 @@
 metadata），阈值与扫描间隔取该文件验证过的一对值（0.002 天 ≈ 2.9 分钟 + 0.5s 周期）：
 种子在 2020 年，远在阈值之外；场景里现建的会话远在阈值之内，断言因此有区分度。
 
-逐出（reaper）的判定不在这里，见 `test_probe_wake_reaper.py`。
+逐出（reaper）的判定不在这里，见 `test_session_eviction.py`。
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -50,13 +51,13 @@ POLL_DEADLINE = 30.0
 POLL_INTERVAL = 0.1
 
 
-def _seed_stale_session(probe: Probe, session_id: str) -> Path:
-    """直接落盘一份"很久以前"的会话（不经网关）——自动 sweep 的输入素材。"""
+def _seed_archive_candidate(probe: Probe, session_id: str) -> Path:
+    """Write a recent session so the sweep can run while the fixture is assembled."""
     session_dir = probe.env.session_dir(session_id)
     session_dir.mkdir(parents=True, exist_ok=True)
     metadata = {
         "session_name": f"old-{session_id}",
-        "last_interaction": OLD_TIMESTAMP,
+        "last_interaction": datetime.now().isoformat(),
     }
     (session_dir / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
     (session_dir / "history.jsonl").write_text(
@@ -65,6 +66,15 @@ def _seed_stale_session(probe: Probe, session_id: str) -> Path:
         encoding="utf-8",
     )
     return session_dir
+
+
+def _age_for_archive(session_dir: Path) -> None:
+    path = session_dir / "metadata.json"
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    metadata["last_interaction"] = OLD_TIMESTAMP
+    replacement = path.with_suffix(".staged")
+    replacement.write_text(json.dumps(metadata), encoding="utf-8")
+    replacement.replace(path)
 
 
 async def _archive(probe: Probe, session_id: str) -> dict[str, Any]:
@@ -186,7 +196,7 @@ async def test_auto_sweep_archives_stale_session_and_cancels_its_triggers(
 ) -> None:
     """后台扫描收走过期会话时，同一轮把挂在它身上的触发器取消。"""
     stale = "20200101-000000-ccccccc1"
-    _seed_stale_session(probe, stale)
+    stale_dir = _seed_archive_candidate(probe, stale)
     http = probe.driver_required.http
 
     timer = (
@@ -199,6 +209,7 @@ async def test_auto_sweep_archives_stale_session_and_cancels_its_triggers(
     )["wake"]
     assert timer["state"] == "active", timer
 
+    _age_for_archive(stale_dir)
     await _wait_archived(probe, stale)
     row = await _wake_row(probe, timer["id"])
     assert row["state"] == "canceled", row
@@ -214,14 +225,17 @@ async def test_auto_sweep_isolates_a_broken_candidate(probe: Probe) -> None:
     """一个候选归档不了（live + 归档区双存在）不该中断整轮扫描。"""
     broken = "20200101-000000-ddddddd2"
     survivor = "20200101-000000-ddddddd3"  # id 更大 = 同一轮里排在坏候选之后
-    broken_dir = _seed_stale_session(probe, broken)
-    _seed_stale_session(probe, survivor)
+    broken_dir = _seed_archive_candidate(probe, broken)
+    survivor_dir = _seed_archive_candidate(probe, survivor)
     # 手工拷贝留下的异常态：同一个 id 同时存在于 live 区与归档区
     archived_copy = probe.env.sessions_path / ".archive" / broken
     archived_copy.mkdir(parents=True, exist_ok=True)
     (archived_copy / "metadata.json").write_text(
         (broken_dir / "metadata.json").read_text(encoding="utf-8"), encoding="utf-8"
     )
+
+    _age_for_archive(broken_dir)
+    _age_for_archive(survivor_dir)
 
     # 排在其后的候选照常收走 ⇒ 坏候选抛出的 RuntimeError 被逐条隔离（不是整轮中止）
     await _wait_archived(probe, survivor)

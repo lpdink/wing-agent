@@ -123,6 +123,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --no-install-package wing-cli
 
+      - name: Ensure ripgrep is installed
+        run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+
       - name: Probe scenarios
         run: make test-probe
 
