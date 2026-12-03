@@ -161,34 +161,36 @@ async def test_newer_database_schema_stays_intact_in_degraded_mode(
 @pytest.mark.asyncio
 async def test_cache_write_error_rolls_back_without_losing_audit(probe: Probe) -> None:
     path = probe.env.wing_home / "core" / "wing.db"
-    with closing(sqlite3.connect(path)) as db, db:
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
         db.execute(
             "CREATE TRIGGER reject_cache_head BEFORE INSERT ON cache_head "
             "BEGIN SELECT RAISE(ABORT, 'cache snapshot rejected'); END"
         )
 
-    probe.register(
-        AUDIT_MODEL,
-        Turn.of(text="first reply", usage=Usage(prompt_tokens=21)),
-        Turn.of(text="second reply", usage=Usage(prompt_tokens=42)),
-    )
-    session = await probe.session(model=AUDIT_MODEL)
-    assert (await session.chat("while cache storage fails")).data[
-        "subtype"
-    ] == "success"
-    session.watch.assert_never("error")
+    try:
+        probe.register(
+            AUDIT_MODEL,
+            Turn.of(text="first reply", usage=Usage(prompt_tokens=21)),
+            Turn.of(text="second reply", usage=Usage(prompt_tokens=42)),
+        )
+        session = await probe.session(model=AUDIT_MODEL)
+        assert (await session.chat("while cache storage fails")).data[
+            "subtype"
+        ] == "success"
+        session.watch.assert_never("error")
 
-    http = probe.driver_required.http
-    scope = {"session_id": session.session_id}
-    report = await http.request("GET", "/api/session/cache", params=scope)
-    assert report["calls"] == []
-    with closing(sqlite3.connect(path)) as db, db:
-        assert db.execute("SELECT COUNT(*) FROM cache_call").fetchone()[0] == 0
-        assert db.execute("SELECT COUNT(*) FROM cache_head").fetchone()[0] == 0
-        assert db.execute("SELECT prompt_tokens FROM audit_llm_call").fetchall() == [
-            (21,)
-        ]
-        db.execute("DROP TRIGGER reject_cache_head")
+        http = probe.driver_required.http
+        scope = {"session_id": session.session_id}
+        report = await http.request("GET", "/api/session/cache", params=scope)
+        assert report["calls"] == []
+        with closing(read_only_connect(path)) as db:
+            assert db.execute("SELECT COUNT(*) FROM cache_call").fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) FROM cache_head").fetchone()[0] == 0
+            recorded = db.execute("SELECT prompt_tokens FROM audit_llm_call")
+            assert [row["prompt_tokens"] for row in recorded] == [21]
+    finally:
+        with closing(sqlite3.connect(path, timeout=15)) as db, db:
+            db.execute("DROP TRIGGER reject_cache_head")
 
     assert (await session.chat("after removing the fault")).data["subtype"] == "success"
     report = await http.request("GET", "/api/session/cache", params=scope)

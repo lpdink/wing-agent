@@ -35,6 +35,8 @@ from pathlib import Path
 from collections.abc import Callable
 from typing import Any
 
+from coverage_report import python_packages
+
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 
@@ -115,6 +117,7 @@ def normalize(data: dict[str, Any]) -> dict[str, Any]:
             )
         },
         "files": files,
+        "packages": {name: percent for name, percent, _, _ in python_packages(data)},
     }
 
 
@@ -490,14 +493,27 @@ def _run_selftest() -> int:
         {
             "totals": {"percent_covered": 50.0, "num_statements": 2},
             "files": {
-                "/w/libs/core/wing/x.py": {"executed_lines": [3], "missing_lines": [4]}
+                "/w/libs/core/wing/x.py": {
+                    "executed_lines": [3],
+                    "missing_lines": [4],
+                    "summary": {"covered_lines": 1, "num_statements": 2},
+                },
+                "libs/wing-sdk/wing_sdk/x.py": {
+                    "summary": {
+                        "covered_lines": 2,
+                        "num_statements": 2,
+                        "covered_branches": 1,
+                        "num_branches": 2,
+                    },
+                },
             },
         }
     )
     check(
         "normalize keeps line sets and totals",
         normalized["files"]["core/wing/x.py"]["missing"] == [4]
-        and normalized["totals"]["percent_covered"] == 50.0,
+        and normalized["totals"]["percent_covered"] == 50.0
+        and normalized["packages"] == {"wing": 50.0, "wing_sdk": 75.0},
         str(normalized),
     )
 

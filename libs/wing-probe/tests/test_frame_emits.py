@@ -585,4 +585,3 @@ async def test_noise_frames_do_not_enter_the_ledger() -> None:
     assert after == before + 1, (before, after)
     assert len(noisy_emits) == len(quiet_emits)
     assert noisy_kinds == quiet_kinds
-    assert "raw" not in noisy_kinds

@@ -519,9 +519,6 @@ uv run --no-sync pytest libs/wing-probe/scenarios/test_read_image.py \
 make test-probe        # 全量（含基础设施自测）
 ```
 
-> `test_probe_media_*` 的命名是并行开发期的**lane 命名空间**（一个主题分给多条独立分支写，
-> 文件级唯一前缀避免同主题文件互相覆盖）；合并后可归并进上面的 `test_<主题>.py` 家族。
-
 > probe 侧只连 loopback：环境 / 系统 HTTP 代理豁免（`LOOPBACK_HOSTS`、子进程 `NO_PROXY`、
 > 客户端 `trust_env=False`）见 `libs/wing-probe/wing_probe/env.py` 的模块注释；断言原语见
 > `probe-testing.md`。这些场景不访问外网。

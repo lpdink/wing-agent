@@ -57,6 +57,10 @@ class Usage:
     cached_tokens: int = 0
     cache_creation_tokens: int = 0
 
+    def __post_init__(self) -> None:
+        if self.cached_tokens + self.cache_creation_tokens > self.prompt_tokens:
+            raise ValueError("cached and cache creation tokens exceed prompt tokens")
+
     def to_wire(self) -> dict[str, Any]:
         """OpenAI 兼容 usage 载荷（含 cached_tokens 明细）。"""
         return {
@@ -69,9 +73,7 @@ class Usage:
     @property
     def anthropic_input_tokens(self) -> int:
         """Anthropic 的 ``input_tokens``：总输入去掉缓存命中与缓存写入的部分。"""
-        return max(
-            self.prompt_tokens - self.cached_tokens - self.cache_creation_tokens, 0
-        )
+        return self.prompt_tokens - self.cached_tokens - self.cache_creation_tokens
 
     def to_anthropic_wire(self) -> dict[str, Any]:
         """Anthropic usage 载荷（缓存两项只在非零时出现——与官方出现条件同形）。"""

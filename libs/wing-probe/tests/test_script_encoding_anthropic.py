@@ -105,6 +105,11 @@ def test_usage_reports_non_cached_input_in_anthropic_terms() -> None:
     assert usage.to_wire()["prompt_tokens_details"] == {"cached_tokens": 60}
 
 
+def test_usage_rejects_more_cached_tokens_than_input() -> None:
+    with pytest.raises(ValueError, match="exceed prompt tokens"):
+        Usage(prompt_tokens=3, cached_tokens=2, cache_creation_tokens=2)
+
+
 def test_usage_without_cache_omits_cache_fields() -> None:
     assert Usage(prompt_tokens=5, completion_tokens=2).to_anthropic_wire() == {
         "input_tokens": 5,
@@ -247,6 +252,12 @@ def test_noise_after_first_content_lands_behind_the_first_delta() -> None:
     assert text.index('"text_delta"') < text.index(": late"), text
     assert text.index(": late") < text.index("content_block_stop"), text
     assert events_names[0] == "message_start"
+
+
+def test_noise_after_first_content_requires_a_content_frame() -> None:
+    turn = Turn.of(noise=(": late\n\n",), noise_after="first_content")
+    with pytest.raises(ValueError, match="requires a content frame"):
+        encode(turn)
 
 
 def test_noise_block_must_be_a_complete_sse_block() -> None:

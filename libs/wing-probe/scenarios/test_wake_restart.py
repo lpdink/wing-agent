@@ -19,6 +19,7 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime, timedelta
+from pathlib import Path
 from collections.abc import Callable
 from typing import Any
 
@@ -81,6 +82,32 @@ async def _wait_history(
     raise AssertionError(f"{needle!r} never landed in {session_id}: {messages}")
 
 
+def _expire_stopped_gateway_timers(
+    database: Path, once_id: int, recurring_id: int
+) -> None:
+    """Prepare missed deadlines while the gateway and its scheduler are offline."""
+    overdue = int(time.time() * 1000) - 60_000
+    ids = (once_id, recurring_id)
+    with closing(sqlite3.connect(database)) as db, db:
+        columns = {
+            column[1] for column in db.execute("PRAGMA table_info(wake_trigger)")
+        }
+        required = {"id", "state", "fire_count", "next_fire_at_ms"}
+        assert required <= columns, (
+            f"wake fixture schema is missing {required - columns}"
+        )
+        rows = db.execute(
+            "SELECT id, state, fire_count FROM wake_trigger WHERE id IN (?, ?)", ids
+        ).fetchall()
+        assert set(rows) == {(wake_id, "active", 0) for wake_id in ids}, (
+            f"wake fixture requires two active timers that have never fired: {rows}"
+        )
+        db.execute(
+            "UPDATE wake_trigger SET next_fire_at_ms = ? WHERE id IN (?, ?)",
+            (overdue, *ids),
+        )
+
+
 @pytest.mark.probe_env(models=[PARENT_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
@@ -112,15 +139,9 @@ async def test_restart_compensates_once_and_realigns_recurring(probe: Probe) -> 
     )["wake"]
 
     await probe.env.kill_gateway()
-    database = probe.env.wing_home / "core" / "wing.db"
-    overdue = int(time.time() * 1000) - 60_000
-    with closing(sqlite3.connect(database)) as db, db:
-        changed = db.execute(
-            "UPDATE wake_trigger SET next_fire_at_ms = ? "
-            "WHERE id IN (?, ?) AND state = 'active' AND fire_count = 0",
-            (overdue, once["id"], tick["id"]),
-        )
-        assert changed.rowcount == 2
+    _expire_stopped_gateway_timers(
+        probe.env.wing_home / "core" / "wing.db", once["id"], tick["id"]
+    )
     restart_started = datetime.now()
     await probe.restart_gateway()
 

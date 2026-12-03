@@ -136,7 +136,7 @@ async def test_sizes_that_round_to_1024_kb_are_reported_in_megabytes(
 
 
 async def raw_chunked_upload(
-    probe: Probe, session_id: str, data: bytes, *, name: str | None = None
+    probe: Probe, session_id: str, data: bytes
 ) -> tuple[int, str]:
     """裸 socket 发一个 **chunked** 上传（不带 ``Content-Length``，body 只能边收边判）。
 
@@ -147,7 +147,7 @@ async def raw_chunked_upload(
     endpoint = urlsplit(probe.env.gateway_url)
     host = endpoint.hostname or "127.0.0.1"
     port = endpoint.port or probe.env.port
-    query = f"session_id={session_id}" + (f"&name={name}" if name else "")
+    query = f"session_id={session_id}"
     reader, writer = await asyncio.open_connection(host, port)
     try:
         writer.write(

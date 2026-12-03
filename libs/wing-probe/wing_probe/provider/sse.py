@@ -105,9 +105,10 @@ def with_noise(frames: list[SSEFrame], turn: Turn) -> list[SSEFrame]:
             ),
             None,
         )
-        if index is not None:
-            frames[index + 1 : index + 1] = noise
-            return frames
+        if index is None:
+            raise ValueError("Turn.noise_after=first_content requires a content frame")
+        frames[index + 1 : index + 1] = noise
+        return frames
     frames[1:1] = noise
     return frames
 
