@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager
 import time
 from collections.abc import Collection, Generator, Iterable, Sequence
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Literal, Protocol, TYPE_CHECKING
 
 from wing.attribution import validate_origin_session_id
 from wing.chain import TrackedList
@@ -61,9 +61,18 @@ from wing.telemetry.registry import registry
 from .fork import _copy_session_media, _fork_slice, _remap_record_uuids
 from .model_binding import resolve_model_binding
 from .override import AgentOverride, validate_override_utf8
-from .session import Session, tool_refs, validate_media_refs, validate_tool_refs
+from .session import (
+    OBSERVED_SESSION_EVENTS,
+    Session,
+    tool_refs,
+    validate_media_refs,
+    validate_tool_refs,
+)
 from .tags import PIN_TAG, TagMutation, apply_tag_ops, sanitize_tag_meta, sanitize_tags
 from .template import AgentTemplate, AgentTemplateManager
+
+if TYPE_CHECKING:
+    from wing.event import WingEvent
 
 
 _sessions_evicted = registry.counter(
@@ -202,6 +211,15 @@ class SessionManager:
 
         config = get_config()
         self._template_manager = AgentTemplateManager(config.agents, config)
+        event_bus.subscribe_weak(self, SessionManager._on_session_event)
+
+    def _on_session_event(self, event: WingEvent) -> None:
+        if (
+            isinstance(event, OBSERVED_SESSION_EVENTS)
+            and (sid := event.session_id) is not None
+        ):
+            if (session := self._sessions.get(sid)) is not None:
+                session.on_live_event(event)
 
     @property
     def template_manager(self) -> AgentTemplateManager:
@@ -427,16 +445,9 @@ class SessionManager:
         return session
 
     def _register(self, session: Session) -> None:
-        """把会话放进工作集并激活用量账本（**唯一注册入口**）。
-
-        注册即激活（`Session.activate_usage`）：账本的事件订阅跟随在场生命
-        周期（注册 → 逐出退订），构造期不订阅——构造与注册之间可能因覆盖 /
-        标签校验失败而中止，那类被放弃的会话必须能被 GC（构造期订阅会把它
-        永久钉在全局总线上，而它持有整份消息历史）。
-        """
+        """把会话接入工作集，直播事件依此索引投递给在场会话。"""
         session_id = session.session_id
         self._sessions[session_id] = session
-        session.activate_usage()
         if self._list_observer is not None:
             session.on_list_change = self._list_changed
             if session.materialized:

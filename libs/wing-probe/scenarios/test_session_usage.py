@@ -18,9 +18,8 @@ from __future__ import annotations
 
 import pytest
 
-from wing_probe import Probe, ToolCall, Turn
-from wing_probe.driver.session import Driver
-from wing_probe.provider.script import Usage
+from wing_probe import Driver, DriverHttpError, Probe, ToolCall, Turn, Usage
+from wing_probe.metrics_text import parse
 
 MODEL = "probe/session-usage"
 
@@ -158,6 +157,96 @@ async def test_usage_accumulates_persists_and_survives_release_and_restart(
     )
     recorded = probe.history(session).metadata()
     assert recorded is not None and recorded.get("usage") == third
+
+
+async def _bus_and_idle_counts(probe: Probe) -> tuple[float, float]:
+    call, body = await _driver(probe).http.request_raw("GET", "/metrics")
+    assert call.status == 200, call.render()
+    metrics = parse(body.decode())
+    return (
+        metrics.value("wing_event_bus_subscribers"),
+        metrics.value("wing_sessions_live", status="idle"),
+    )
+
+
+@pytest.mark.probe_env(models=[MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_session_fanout_and_usage_with_a_larger_working_set(probe: Probe) -> None:
+    tool = Turn.of(
+        tool_calls=[ToolCall("Bash", {"command": "printf routed"})], usage=TOOL_TURN
+    )
+    final = Turn.of(text="done", usage=FINAL_TURN)
+    probe.register(MODEL, tool, final, tool, final)
+    subscribers, idle_before = await _bus_and_idle_counts(probe)
+    assert subscribers > 0
+    session = await probe.session(model=MODEL, yolo=True)
+    await session.watch.expect("sync_session")
+    idle_sessions = [await probe.session(subscribe=False) for _ in range(16)]
+    scaled_subscribers, idle_after = await _bus_and_idle_counts(probe)
+    assert idle_after == idle_before + 17
+
+    other = await Driver.connect(probe.env)
+    try:
+        joined = await other.attach(session.session_id, subscribe=False)
+        unrelated = await other.attach(idle_sessions[0].session_id)
+        await unrelated.watch.expect("sync_session")
+
+        assert (await session.chat("first round")).data["subtype"] == "success"
+        first = await _usage(probe, session.session_id)
+        _assert_usage(
+            first, messages=1, llm_calls=2, tool_calls=1, turns=1, tokens=_tokens(1)
+        )
+        # 通过同一连接的定向快照越过第一轮的所有帧后再检查是否串流。
+        await other.http.subscribe(unrelated.session_id, other.client_id)
+        await unrelated.watch.expect("sync_session")
+        assert joined.watch.events() == []
+
+        await other.http.subscribe(session.session_id, other.client_id)
+        baseline = await joined.watch.expect("sync_session")
+        assert baseline.data["usage"] == first
+        result = await session.chat("second round")
+        assert (await joined.watch.expect("turn_result")).data == result.data
+        assert len(session.watch.events("sync_session")) == 1
+        assert [event.data["content"] for event in joined.watch.events("text")] == [
+            "done"
+        ]
+
+        llm = [event.data for event in joined.watch.events("llm_call_metrics")]
+        tools = [event.data for event in joined.watch.events("tool_call_result")]
+        expected = dict(first)
+        expected["user_messages"] += len(joined.watch.events("user_message_accepted"))
+        expected["turns"] += len(joined.watch.events("turn_result"))
+        expected["llm_calls"] += len(llm)
+        expected["tool_calls"] += sum("duration_ms" in event for event in tools)
+        expected["tool_time_ms"] += sum(event.get("duration_ms", 0) for event in tools)
+        expected["llm_time_ms"] += sum(event["duration_ms"] for event in llm)
+        for field in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+            expected[field] += sum(event[field] for event in llm)
+
+        second = await _usage(probe, session.session_id)
+        assert second == expected
+        _assert_usage(
+            second, messages=2, llm_calls=4, tool_calls=2, turns=2, tokens=_tokens(2)
+        )
+        recorded = probe.history(session).metadata()
+        assert recorded is not None and recorded["usage"] == expected
+
+        sid = session.session_id
+        driver = _driver(probe)
+        await driver.http.unsubscribe(sid, driver.client_id)
+        with pytest.raises(DriverHttpError) as pinned:
+            await driver.http.release_session(sid)
+        assert (
+            pinned.value.status == 409
+            and "subscribed" in pinned.value.call.response["detail"]
+        )
+        await other.http.unsubscribe(sid, other.client_id)
+        assert (await driver.http.release_session(sid))["released"] is True
+    finally:
+        await other.close()
+
+    assert scaled_subscribers == subscribers
 
 
 #: 非法参数（尾逗号）：工具执行器短路回灌，不执行、不计一次调用。

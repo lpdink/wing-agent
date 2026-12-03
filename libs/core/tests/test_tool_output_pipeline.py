@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
-from _support import make_tool
+from _support import make_tool, reset_event_bus
 from wing.common.token_counter import TokenCounter
 from wing.chain import TrackedList
 from wing.event import ToolCallResultEvent
@@ -45,12 +45,10 @@ def _make_tool_call(tool_id: str = "call-1", name: str = "T") -> ToolCall:
 @pytest.fixture(autouse=True)
 def cleanup_globals():
     """每个测试前后清理全局 EventBus 与 HookRegistry。"""
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
     hooks.clear()
     yield
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
     hooks.clear()
 
 

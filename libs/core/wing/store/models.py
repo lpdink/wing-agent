@@ -113,7 +113,7 @@ class SessionMetadata(BaseModel):
     - last_turn_end / last_turn_subtype：最近一次**收口轮次**的结束时刻（本地 naive ISO，与
       ``last_interaction`` 同口径）与该轮的 ``TurnResultEvent.subtype``（``success`` /
       ``error_during_execution`` / ``error_max_turns``，逐字透传不收敛）。写点搭回合收口的 usage
-      flush 便车（每轮零新增写盘，见 ``Session._on_usage_event``）；下一次收口覆盖，两轮之间反映
+      flush 便车（每轮零新增写盘，见 ``Session.on_live_event``）；下一次收口覆盖，两轮之间反映
       上一轮。**中断不写**（中断沿 CancelledError 路径收场、不发 ``turn_result``——用户主动停止
       不是交付），因此字段只在真的收口过时才有值；从未收口读出 None。跨进程事实：落盘于
       ``metadata.json``，未加载 / 已逐出的会话读列表同样可得。

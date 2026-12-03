@@ -1,4 +1,4 @@
-.PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
+.PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-eventbus-scale test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
 
 # ── README 演示素材 ───────────────────────────────────────────
 
@@ -77,11 +77,14 @@ PYTEST_WORKER_ARGS = $(if $(filter 1,$(PYTEST_WORKERS)),,--dist loadfile -n $(PY
 # 成员里），hook 与 core 的事件/序列化边界强耦合——不纳入就会在 core 改动打挂它时
 # 无人发现；而它与 core 同进程会互相污染全局 EventBus / hooks 注册表（见
 # libs/wing_hooks/tests/conftest.py）。
-test-python:
+test-eventbus-scale:
+	uv run python scripts/capacity/microbench.py --case eventbus --check
+
+test-python: test-eventbus-scale
 	uv run pytest libs/wing_hooks/tests/ $(PYTEST_WORKER_ARGS)
 	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ $(PYTEST_WORKER_ARGS)
 
-test-python-cov:
+test-python-cov: test-eventbus-scale
 	uv run pytest libs/wing_hooks/tests/ --cov --cov-report= $(PYTEST_WORKER_ARGS)
 	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ --cov --cov-append \
 		$(PYTEST_WORKER_ARGS)

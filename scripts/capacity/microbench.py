@@ -10,7 +10,7 @@ case：
 
     read      单连接 20 ms 节奏下「每帧一次唤醒」的固定成本 vs 每事件边际成本
               （扫「一次读吃几帧」），再加目标档形态的多连接读数（1 → N 条连接 × 50 帧/s）。
-    eventbus  EventBus 的两处 O(N) 扇出簿记：`session → clients` 反查、活跃会话的订阅者解析。
+    eventbus  固定一个收件人，测量不同会话和客户端规模下的 EventBus.emit。
     emit      每事件的对象构造 + `wire_dump` + `json.dumps` + `build_frames`。
     egress    每事件的 `create_task` + `wait_for(ws.send_text)`（真 uvicorn + starlette WS）。
     all       上面四个 + 目标档预算表（µs/事件 → 折合多少核）。
@@ -29,7 +29,7 @@ case：
 - 所以「每事件成本随速率下降」的成因是**进程热起来后每次唤醒的固定开销被摊薄**，
   不是批量解析本身。`read` case 会同时打印 `reads/event`，让这一点自证。
 
-退出码：0 = 跑完；2 = 环境不满足（fd 上限不足 / 上游没起来）。
+退出码：0 = 通过；1 = EventBus 规模门禁失败；2 = 环境不满足（fd 上限不足 / 上游没起来）。
 """
 
 from __future__ import annotations
@@ -49,11 +49,12 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 
-from wing.event import EventTarget, TextEvent, wire_dump
-from wing.event_bus import EventBus
+from wing.event import EventTarget, TextEvent, ToolCallResultEvent, WingEvent, wire_dump
+from wing.event_bus import event_bus
 from wing.gateway.frames import build_frames
 from wing.provider.transport import (
     lines_with_idle_timeout,
@@ -474,93 +475,100 @@ async def _read_scale(
     return out, notes
 
 
-# ── eventbus：两处 O(N) 扇出簿记 ────────────────────────────────
+# ── eventbus：固定实际收件人数，增大会话与客户端工作集 ──────────────
 
 
-def _emit_samples(bus: EventBus, event: TextEvent, iterations: int) -> list[float]:
-    """把一个 session 定向事件 emit `iterations` 次，返回 3 次重复的 µs/次。
+EVENTBUS_SCALE = 10_000
+EVENTBUS_MAX_GROWTH = 2.0
 
-    复用同一个 `EventTarget` 对象：否则每次都摊一次 pydantic 构造（约 0.3 µs），
-    会把「扫描成本」淹没。`emit` 自己会替换 `event.target`，所以每次重新挂上。
-    """
+
+def _emit_samples(event: WingEvent, iterations: int) -> list[float]:
     scope = EventTarget(scope="session")
     samples: list[float] = []
     for _ in range(3):
         started = time.process_time()
         for _ in range(iterations):
             event.target = scope
-            bus.emit(event)
+            event_bus.emit(event)
         samples.append((time.process_time() - started) / iterations * 1e6)
     return samples
 
 
-def _routing_scan(size: int, iterations: int) -> Reading:
-    """`emit` 解析 `scope="session"` 的收件人时，遍历整张 `client_id → {session}` 表。
+async def _measure_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult:
+    from wing.runtime import WingRuntime
 
-    测的是：网关里有 `size` 条已订阅连接时，**每个会话事件**为找收件人付的扫描成本。
-    折算：纯 CPU，`核 = µs/事件 × 50 000 / 1e6`；它随连接数线性增长（O(N)）。
-    不可外推：扫描项数 = 已订阅的客户端数。一个客户端订阅多个会话时项数不变、命中变多，
-    读数会略低于线性（本 case 是每客户端恰好订阅 1 个会话的形态）。
-    """
-    bus = EventBus()
-    for i in range(size):
-        bus.route_attach(f"client-{i}", f"session-{i}")
-    event = TextEvent(session_id="session-0", content="hello world")
-    samples = _emit_samples(bus, event, iterations)
-    return Reading(
-        key=f"routing:{size}",
-        label=f"路由扫描 @ {size} 条连接",
-        us_per_event=_median(samples),
-        samples=samples,
-        extra={"clients": float(size)},
-    )
-
-
-def _subscriber_scan(size: int, iterations: int) -> Reading:
-    """每个活跃会话往**全局扁平**订阅者列表注册一个回调，`emit` 对每个事件遍历整表。
-
-    回调首行是 `event.session_id != self._session_id` 早退（`session/session.py` 的用量账本），
-    所以 `size` 次调用里只有 1 次真干活，其余全是空转。
-    折算：纯 CPU，随活跃会话数线性增长（O(N)）。
-    不可外推：项数 = 已接纳进工作集的会话数（被逐出的会话会退订）。容量驱动里连接与会话
-    一比一，真实部署可以更少。
-    """
-    bus = EventBus()
-    bus.route_attach("client-0", "session-0")
-
-    def subscribe(session_id: str) -> None:
-        def on_event(candidate: TextEvent) -> None:
-            if candidate.session_id != session_id:
-                return
-
-        bus.subscribe(on_event)  # type: ignore[arg-type]
-
-    for i in range(size):
-        subscribe(f"session-{i}")
-    event = TextEvent(session_id="session-0", content="hello world")
-    samples = _emit_samples(bus, event, iterations)
-    return Reading(
-        key=f"subscribers:{size}",
-        label=f"订阅者解析 @ {size} 个活跃会话",
-        us_per_event=_median(samples),
-        samples=samples,
-        extra={"sessions": float(size)},
-    )
-
-
-def _case_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult:
+    runtime = WingRuntime()
+    runtime.reaper.attach()
     result = CaseResult("eventbus")
-    for size in sizes:
-        result.readings.append(_routing_scan(size, iterations))
-        result.readings.append(_subscriber_scan(size, iterations))
-    baseline = _routing_scan(1, iterations)
-    baseline.key = "routing:1"
-    baseline.label = "基线（1 条连接 / 1 个会话）"
-    result.readings.append(baseline)
-    result.notes.append(
-        "两处都是 O(项数)：真正的 emit 固定成本约 1 µs（见「基线」行），其余全是扫描"
-    )
+    client_sessions: list[str] = []
+    try:
+        for size in sizes:
+            for i in range(len(client_sessions), size):
+                sid = runtime.create_session(backend="memory").session_id
+                event_bus.route_attach(f"bench-client-{i}", sid)
+                client_sessions.append(sid)
+            sid = client_sessions[-1]
+            # 合成工具结果也经过会话记账分派，无执行时长因而无写盘。
+            events = (
+                TextEvent(session_id=sid, content="hello world"),
+                ToolCallResultEvent(
+                    session_id=sid,
+                    tool_call_id="bench-tool",
+                    tool_name="bench",
+                    tool_args={},
+                    tool_result="interrupted",
+                    tool_success=False,
+                    tool_media=[],
+                ),
+            )
+            for event in events:
+                samples = _emit_samples(event, iterations)
+                result.readings.append(
+                    Reading(
+                        key=f"{event.type}:{size}",
+                        label=f"{event.type} @ {size} 个会话 / 客户端",
+                        us_per_event=_median(samples),
+                        samples=samples,
+                        extra={"subscribers": float(event_bus.subscriber_count)},
+                    )
+                )
+    finally:
+        for i in range(len(client_sessions)):
+            event_bus.route_detach_client(f"bench-client-{i}")
+        for session in runtime.sm.iter_sessions():
+            runtime.sm.evict(session.session_id, reason="event bus benchmark")
+        await runtime.sm.wait_teardowns()
+        runtime.reaper.detach()
     return result
+
+
+def _case_eventbus(conns: int, iterations: int) -> CaseResult:
+    from wing.config import Config
+    from wing.db import close_database
+
+    config = Config.model_validate(
+        {
+            "providers": [
+                {
+                    "name": "bench",
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "api_key": "bench",
+                    "models": [{"name": "bench"}],
+                }
+            ],
+            "agents": [{"name": "bench", "model": "bench", "tools": []}],
+        }
+    )
+    with (
+        tempfile.TemporaryDirectory(prefix="capacity-eventbus-") as root,
+        patch.dict(os.environ, {"WING_HOME": root, "WING_SESSIONS_PATH": root}),
+        patch("wing.config.loader._config", config),
+    ):
+        try:
+            sizes = sorted({1, conns, EVENTBUS_SCALE})
+            return run_sync(_measure_eventbus(sizes, iterations))
+        finally:
+            close_database()
 
 
 # ── emit：每个事件的对象与序列化 ────────────────────────────────
@@ -815,24 +823,20 @@ def _fit_fixed_marginal(readings: Sequence[Reading]) -> tuple[float, float]:
 def _budget(cases: dict[str, CaseResult], conns: int) -> dict[str, Any]:
     """把四个 case 拼成目标档预算（µs/事件 → 核）。
 
-    分量取值：读取 = `read` 里 `conns` 那一档（目标档形态）；扇出 = `eventbus` 里
-    `conns` 条连接 + `conns` 个活跃会话那两条之和；对象/序列化 = `emit` 的复合读数；
-    出网 = `egress` 的 `coalesce=1`。「扇出索引化后」把扇出降到 O(1) 的固定成本（约 1 µs）。
+    读取与 EventBus 取 `conns` 档，对象/序列化取 `emit` 的复合读数，
+    出网取 `egress` 的 `coalesce=1`。
     """
     read = cases["read"].by_key(f"scale:{conns}")
-    routing = cases["eventbus"].by_key(f"routing:{conns}")
-    subscribers = cases["eventbus"].by_key(f"subscribers:{conns}")
+    eventbus = cases["eventbus"].by_key(f"text:{conns}")
     emit = cases["emit"].by_key("composite")
     egress = cases["egress"].by_key("coalesce:1")
-    fanout = routing.us_per_event + subscribers.us_per_event
     components = [
         ("读 + SSE 解析", read.us_per_event),
-        ("EventBus 扇出（路由 + 订阅者）", fanout),
+        ("EventBus 扇出（路由 + 订阅者）", eventbus.us_per_event),
         ("事件对象 + 序列化", emit.us_per_event),
         ("WS 出网", egress.us_per_event),
     ]
     total = sum(value for _, value in components)
-    indexed = total - fanout + 1.0
     return {
         "target": {
             "conns": conns,
@@ -848,11 +852,6 @@ def _budget(cases: dict[str, CaseResult], conns: int) -> dict[str, Any]:
             for name, value in components
         ],
         "total": {"us_per_event": round(total, 2), "cores": round(cores(total), 3)},
-        "after_eventbus_index": {
-            "us_per_event": round(indexed, 2),
-            "cores": round(cores(indexed), 3),
-            "speedup": round(total / indexed, 3),
-        },
         "reads_per_event": round(read.extra.get("reads_per_event", 0.0), 4),
     }
 
@@ -919,11 +918,6 @@ def _print_budget(budget: dict[str, Any]) -> None:
         )
     total = budget["total"]
     print(f"  合计：{total['us_per_event']:.2f} µs/事件 → {total['cores']:.2f} 核")
-    indexed = budget["after_eventbus_index"]
-    print(
-        f"  扇出索引化后（两处 O(N) → O(1)）：{indexed['us_per_event']:.2f} µs/事件"
-        f" → {indexed['cores']:.2f} 核（{indexed['speedup']:.2f}x）"
-    )
     print(
         "  注：不含每轮固定成本（上下文装配 / 落盘 fsync / 审计 INSERT / 整段序列化）——"
         "那条轴随轮次频率变。"
@@ -956,13 +950,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--conns", type=int, default=None, help="覆盖目标档连接数（默认 1000）"
     )
+    parser.add_argument(
+        "--check", action="store_true", help="检查 eventbus 档位的每事件成本增幅"
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.check and args.case != "eventbus":
+        parser.error("--check requires --case eventbus")
+    if args.conns is not None and args.conns < 1:
+        parser.error("--conns must be positive")
 
     repeats = args.repeats or (4 if args.full else 3)
     conns = args.conns or TARGET_CONNS
     full = args.full
     fd_limit = limit_fds()
-    if fd_limit < conns + 64:
+    if args.case in ("read", "all") and fd_limit < conns + 64:
         print(
             f"fd 上限 {fd_limit} 开不下 {conns} 条连接；请调低 --conns 或抬高 ulimit",
             file=sys.stderr,
@@ -1016,9 +1017,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         result.notes.append(f"上游每帧 {len(SSE_FRAME)} B，{PACE_S * 1000:.0f} ms/帧")
         cases["read"] = result
 
+    status = 0
     if "eventbus" in wanted:
-        sizes = (conns, conns * 5) if not full else (conns, conns * 2, conns * 5)
-        cases["eventbus"] = _case_eventbus(sizes, 8000 if not full else 20000)
+        eventbus = _case_eventbus(conns, 8000 if not full else 20000)
+        cases["eventbus"] = eventbus
+        for reading in eventbus.readings:
+            event_type, _ = reading.key.split(":")
+            baseline = eventbus.by_key(f"{event_type}:1").us_per_event
+            growth = reading.us_per_event / baseline
+            reading.extra["growth"] = growth
+            if args.check and growth > EVENTBUS_MAX_GROWTH:
+                print(
+                    f"{reading.label}: {growth:.2f}x the 1-session cost "
+                    f"(limit {EVENTBUS_MAX_GROWTH:g}x)",
+                    file=sys.stderr,
+                )
+                status = 1
 
     if "emit" in wanted:
         cases["emit"] = _case_emit(50000 if not full else 200000)
@@ -1054,14 +1068,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 indent=2,
             )
         )
-        return 0
+        return status
 
     for result in cases.values():
         _print_case(result)
     if budget is not None:
         _print_budget(budget)
     print(f"\n总耗时 {time.monotonic() - started:.1f} s")
-    return 0
+    return status
 
 
 if __name__ == "__main__":

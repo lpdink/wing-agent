@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _support import reset_event_bus
 
 from wing.provider.base import ModelProvider
 
@@ -196,18 +197,14 @@ def _isolate_config():
 def cleanup_event_bus() -> Iterator[None]:
     """每个测试前后清空全局 EventBus 的订阅者与路由表。
 
-    EventBus 是进程级单例，构造 Session / Runtime 都会往它上面挂订阅。需要隔离的模块用
+    EventBus 是进程级单例，构造 SessionManager / Runtime 都会往它上面挂订阅。需要隔离的模块用
     ``pytestmark = pytest.mark.usefixtures("cleanup_event_bus")`` **显式声明**：不设成
     autouse 是为了让「哪些模块清空总线」留在各文件里可读（``_install_wing`` 的审计订阅
     同样会被这些模块清掉，改动前后一致）。
     """
-    from wing.event_bus import event_bus
-
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
     yield
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
 
 
 @pytest.fixture

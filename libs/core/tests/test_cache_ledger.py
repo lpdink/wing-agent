@@ -24,6 +24,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from _support import reset_event_bus
+
 from wing.agent.event_sink import AgentEventSink
 from wing.agent.react_loop import ReActLoop
 from wing.chain import TrackedList
@@ -1170,8 +1172,7 @@ class TestBestEffort:
             assert metrics[0].cache_verdict == ""
             assert metrics[0].cache_expected_tokens is None
         finally:
-            event_bus._subscribers.clear()
-            event_bus._routing.clear()
+            reset_event_bus()
 
 
 class TestWeakTyping:
@@ -1781,8 +1782,7 @@ class TestLiveMetricsAndCompact:
             # 分段确实含 system 侧与 wire 侧（探针开着）
             assert _segments_of("live", stored[0]["fp"]) == ["system:base"]
         finally:
-            event_bus._subscribers.clear()
-            event_bus._routing.clear()
+            reset_event_bus()
 
     @pytest.mark.asyncio
     async def test_manual_compact_is_recorded_with_compact_purpose(

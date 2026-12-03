@@ -23,7 +23,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _support import gateway_auth_config, wait_until_async
+from _support import gateway_auth_config, wait_until_async, reset_event_bus
 from fastapi import WebSocket
 from wing.config import ApiKeyEntry
 from wing.event import (
@@ -70,11 +70,9 @@ def _make_server():
 
 @pytest.fixture(autouse=True)
 def clean_event_bus():
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
     yield
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
 
 
 class _RecordingWs:

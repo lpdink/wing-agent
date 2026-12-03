@@ -23,7 +23,7 @@ import pytest
 from fastapi import WebSocket
 from fastapi.testclient import TestClient
 
-from _support import wait_until_sync
+from _support import wait_until_sync, reset_event_bus
 from _support import gateway_auth_config
 from wing.config import ApiKeyEntry
 from wing.event import EventTarget, NoticeEvent
@@ -64,11 +64,9 @@ def _make_server() -> GatewayServer:
 
 @pytest.fixture(autouse=True)
 def clean_event_bus():
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
     yield
-    event_bus._subscribers.clear()
-    event_bus._routing.clear()
+    reset_event_bus()
 
 
 class _HangingWs:

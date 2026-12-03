@@ -65,8 +65,18 @@ class TestRoutingTable:
         """route_detach_client 移除 client 所有关联."""
         bus.route_attach("client-a", "session-1")
         bus.route_attach("client-a", "session-2")
+        bus.route_attach("client-b", "session-1")
         bus.route_detach_client("client-a")
-        assert bus.routing_table == {}
+        assert bus.routing_table == {"client-b": {"session-1"}}
+        assert bus.subscribers_of("session-1") == {"client-b"}
+        assert bus.subscribers_of("session-2") == set()
+
+    def test_routing_views_are_snapshots(self, bus: EventBus):
+        bus.route_attach("client-a", "session-1")
+        bus.routing_table["client-a"].clear()
+        bus.subscribers_of("session-1").clear()
+        assert bus.routing_table == {"client-a": {"session-1"}}
+        assert bus.subscribers_of("session-1") == {"client-a"}
 
     def test_route_detach_client_nonexistent(self, bus: EventBus):
         """detach 不存在的 client 不报错."""
@@ -294,8 +304,51 @@ class TestSubscribeUnsubscribe:
         assert bus.subscriber_count == 1
 
 
+def test_owner_expiry_during_emit_keeps_later_subscribers(bus: EventBus):
+    received = []
+
+    class Owner:
+        def on_event(self, event):
+            received.append(event)
+
+    owners = [Owner()]
+    bus.subscribe(lambda _event: owners.clear())
+    bus.subscribe_weak(owners[0], Owner.on_event)
+    bus.subscribe(received.append)
+    assert bus.subscriber_count == 3
+
+    event = DeliveredEvent()
+    bus.emit(event)
+    assert received == [event]
+    assert bus.subscriber_count == 2
+
+
 class TestSessionScopeWithRoutingChanges:
     """路由表变更后，session scope 事件的目标随之变化."""
+
+    def test_client_order_and_target_snapshots(self, bus: EventBus):
+        bus.route_attach("a", "other")
+        bus.route_attach("b", "shared")
+        bus.route_attach("a", "shared")
+        bus.route_attach("a", "shared")
+        bus.route_detach("a", "missing")
+
+        first = DeliveredEvent(session_id="shared", target=EventTarget(scope="session"))
+        bus.emit(first)
+        assert first.target is not None and first.target.client_ids == ["a", "b"]
+        first.target.client_ids.clear()
+
+        second = DeliveredEvent(
+            session_id="shared", target=EventTarget(scope="session")
+        )
+        bus.emit(second)
+        bus.route_detach_client("a")
+        bus.route_attach("a", "shared")
+        assert second.target is not None and second.target.client_ids == ["a", "b"]
+
+        third = DeliveredEvent(session_id="shared", target=EventTarget(scope="session"))
+        bus.emit(third)
+        assert third.target is not None and third.target.client_ids == ["b", "a"]
 
     def test_attach_after_first_emit(self, bus: EventBus):
         """新增订阅后，下一次 emit 包含新 client."""
