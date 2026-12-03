@@ -1,10 +1,12 @@
 """The real gateway rejects foreign Origins and drops PTYs on restart."""
 
 import asyncio
+import hashlib
 import json
 import os
 import shlex
 import signal
+import sys
 from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlencode
@@ -363,5 +365,63 @@ async def test_terminal_ws_auth_and_size_errors_leave_terminal_alive(
         assert await http.request("GET", "/api/terminal/list") == {
             "terminals": [terminal]
         }
+    finally:
+        await http.request("POST", "/api/terminal/close", body={"id": terminal_id})
+
+
+@pytest.mark.asyncio
+async def test_terminal_preserves_large_binary_input(probe: Probe) -> None:
+    data = bytes(range(256)) * 512
+    (probe.workspace / "digest.py").write_text(
+        f"""\
+import hashlib
+import os
+import termios
+import tty
+
+original = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+    os.write(1, b"ready for input\\n")
+    received = bytearray()
+    while len(received) < {len(data)}:
+        received.extend(os.read(0, {len(data)} - len(received)))
+finally:
+    termios.tcsetattr(0, termios.TCSADRAIN, original)
+print(hashlib.sha256(received).hexdigest(), flush=True)
+""",
+        encoding="utf-8",
+    )
+    http = probe.driver_required.http
+    terminal = (
+        await http.request(
+            "POST",
+            "/api/terminal/create",
+            body={
+                "cols": 80,
+                "rows": 24,
+                "shell": "/bin/sh",
+                "cwd": str(probe.workspace),
+            },
+        )
+    )["terminal"]
+    terminal_id = terminal["id"]
+    url = _terminal_url(probe, terminal_id, cols=80, rows=24)
+    try:
+        async with connect(url, proxy=None) as ws, asyncio.timeout(10):
+            assert json.loads(await ws.recv())["type"] == "attached"
+            await ws.send(f"{shlex.quote(sys.executable)} ./digest.py\r".encode())
+            output = bytearray()
+            while b"ready for input\n" not in output:
+                frame = await ws.recv()
+                assert isinstance(frame, bytes)
+                output.extend(frame)
+            await ws.send(data)
+            expected = hashlib.sha256(data).hexdigest().encode() + b"\r\n"
+            output.clear()
+            while expected not in output:
+                frame = await ws.recv()
+                assert isinstance(frame, bytes)
+                output.extend(frame)
     finally:
         await http.request("POST", "/api/terminal/close", body={"id": terminal_id})

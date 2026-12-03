@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
 import yaml
 from _metrics_helpers import scrape_metrics as _scrape
 from _session_helpers import evict_and_wait_inactive
+from websockets.asyncio.client import connect
 
 from wing_probe import (
     DriverHttp,
@@ -17,6 +19,7 @@ from wing_probe import (
     Turn,
     Usage,
     assert_compact_transition,
+    ws_url,
 )
 from wing_probe.metrics_text import MetricsText
 
@@ -325,3 +328,32 @@ async def test_disabled_metrics_returns_not_found(probe: Probe) -> None:
     assert missing.value.call.response["error"] == "not_found", (
         missing.value.call.render()
     )
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_invalid_websocket_frames_count_without_poisoning_the_connection(
+    probe: Probe,
+) -> None:
+    probe.register(MODEL, Turn.of(text="valid response"))
+    session = await probe.session(model=MODEL)
+    http = probe.driver_required.http
+    url = ws_url(probe.env.gateway_url)
+    async with connect(url, proxy=None) as ws, asyncio.timeout(10):
+        hello = json.loads(await ws.recv())
+        assert hello["type"] == "connected"
+        await ws.send("{")
+        await ws.send(json.dumps({"session_id": session.session_id, "content": 4}))
+        schema_error = json.loads(await ws.recv())
+        assert schema_error["type"] == "error"
+        assert schema_error.get("session_id") is None
+        assert "content" in schema_error["message"]
+
+        await ws.send(
+            json.dumps({"session_id": session.session_id, "content": "valid input"})
+        )
+        result = await session.watch.expect("turn_result", within=10)
+        assert result.data["subtype"] == "success"
+    scraped = await _scrape(http)
+    assert scraped.value("wing_errors_total", component="ws", kind="invalid_frame") == 2
+    [request] = probe.requests.by_model(MODEL)
+    assert request.context().texts("user") == ["valid input"]
