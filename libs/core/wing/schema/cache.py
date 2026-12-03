@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from collections.abc import Iterable
 from typing import Any, Sequence
 
 # ── 段 label（契约 §1 的唯一声明处）────────────────────────────────────────
@@ -79,18 +80,20 @@ def _sha_of(canonical: str) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-def fingerprint(segments: Sequence["CachePart"]) -> str:
-    """指纹（契约 §2）：`sha256("|".join(f"{label}:{sha}"))[:16]`。
+SegmentKey = tuple[str, str]
+"""前缀比较使用的 (label, sha)。"""
 
-    段列表相同 ⇒ 指纹相同。用它识别前缀与定位账本的参照调用。不参与任何算术。
-    """
-    return _sha_of("|".join(f"{segment.label}:{segment.sha}" for segment in segments))
+
+def fingerprint_keys(keys: Iterable[SegmentKey]) -> str:
+    return _sha_of("|".join(f"{label}:{sha}" for label, sha in keys))
+
+
+def fingerprint(segments: Sequence["CachePart"]) -> str:
+    """指纹（契约 §2）：`sha256("|".join(f"{label}:{sha}"))[:16]`。"""
+    return fingerprint_keys(segment.key for segment in segments)
 
 
 # ── 段落 ──────────────────────────────────────────────────────────────────
-
-SegmentKey = tuple[str, str]
-"""前缀比较使用的 (label, sha)。"""
 
 
 @dataclass(frozen=True)

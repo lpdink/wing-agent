@@ -74,35 +74,27 @@ provider 满兑现能做到的水位）+ **分叉归因**（第几段、哪个�
   端点只读这个窗口，summary 和依赖窗口的 compact 归因仍实时派生。
 - `cache_head` 每个会话只保存最近一次调用的快照。按会话键覆盖写入，指纹用于核对快照与调用的对应关系。
   快照以一个版本字节开头，当前为 `0x01`，后接 zlib 打包的 JSON `[段键列表, 来源映射]`。
-  段键为有序 `(label, sha)`，`src` 以段序为键。只有需要逐段比较时才解码。参照已通过指纹验证为本次
-  调用的前缀，估算 `tokens_lost` 时直接使用本次分段里对应前缀的 `chars`。
+  段键为有序 `(label, sha)`，`src` 以段序为键。只有需要逐段比较时才解码，并重新计算指纹核对段键。
+  参照已通过指纹验证为本次调用的前缀，估算 `tokens_lost` 时直接使用本次分段里对应前缀的 `chars`。
 - 一次记账在 `BEGIN IMMEDIATE` 内选参照、计算分叉、追加调用行、更新快照并裁剪调用窗口。
   任一语句失败则整体回滚。编码后的快照字节完全相同时跳过覆盖。记账和端点读账本都在线程池里执行，
   记账等写锁的预算为 250 ms。库打不开或无法升级时沿用 `Database` 的降级语义。
-- v6 原地保留 `cache_call` 的调用窗口和索引。六个证据列在已有行上为 `null`，
-  分叉证据从升级后的记录开始保存。旧 `cache_segment` 原样封存为 `cache_segment_v3`，
-  `cache_head` 从空开始。查询、裁剪与会话清理仅访问活跃表。
+- v6 在同一迁移事务中清空 `cache_call` 窗口、删除 `cache_segment` 并创建 `cache_head`。
+  缓存账本是旁路数据，下一次模型调用会开始重建账本。释放的页进入 SQLite freelist，可供后续写入复用。
+  库文件尺寸不会立即缩小，如需归还磁盘空间可自行执行 `VACUUM`。
 
 **容量**
 
 活跃分段存储随最近一次调用的段数线性增长。历史分叉的证据每行只占一对 sha、一个时间戳和
-可选的来源事实。原结构每次上下文增长都得到新指纹，要重复写入整个前缀。在 200 条窗口填满前，
-增长形态可达到 `O(轮数²)`，填满后仍有最多 200 份历史段列表。
+可选的来源事实。旧结构每次上下文增长都得到新指纹，要重复写入整个前缀。旧结构的分段存储在 200 条
+窗口填满前可达到 `O(轮数²)`，填满后仍有最多 200 份历史段列表。
 
-运行合成增长会话可复现容量和耗时。脚本使用临时库，输出连接关闭后的 `wing.db` 字节数。
-在升级前后的代码上用相同脚本与参数比较，或在同一版本上逐步增加 `--calls`。
+每次 `record` 都对整份段键和来源做一次 JSON + zlib 编码。以下合成场景的预填记账中位数约为
+0.35–0.4 ms/次，包含编码和写入，相对一次 LLM 调用耗时很小。容量以连接关闭后的 `wing.db` 主文件字节数为准。
+跨版本比较时使用相同脚本、参数和尺寸口径，也可在同一版本上逐步增加 `--calls`。
 
 ```bash
 uv run python scripts/dev/bench_cache_ledger.py --calls 200 --per-round 2
-```
-
-封存的 `cache_segment_v3` 仍占原有空间。要回收这部分空间，先停止网关并备份数据库，再删除封存表并整理数据库。
-`DROP` 后只能从备份恢复被删除的段行。`VACUUM` 需要额外临时磁盘空间。
-
-```bash
-db="${WING_HOME:-$HOME/.wing}/core/wing.db"
-backup_dir=$(mktemp -d "$HOME/wing-db-backup.XXXXXX")
-cp -p "$db"* "$backup_dir/" && sqlite3 -bail "$db" 'DROP TABLE cache_segment_v3; VACUUM;'
 ```
 
 ### 三档 rate（`GET /api/session/cache` 的 `summary`）
@@ -189,8 +181,8 @@ provider_debt_rate = Σ max(0, expected - cached)
     删除时可用被删段的来源，新插入的段仅用自身来源。来源事实跟随具体调用。
   - `sha_before` / `sha_after` 是记录时对照调用和本次调用在分叉位点的 sha。
     某侧到达段列表末尾时，该侧的 sha 为 `null`。参照是本次的前缀，在同一位点无法提供不同的 sha。
-  - `ref_ts` 是记录时对照调用的时刻。新分叉总会保存该值，对照调用滚出窗口后仍可显示。
-    升级保留的旧分叉证据为 `null`。跨窗口的 `compact` 归因仍可退化为 `composition`。
+  - `ref_ts` 是记录时对照调用的时刻，对照调用滚出窗口后仍可显示。`null` 仅为防御性回退。
+    跨窗口的 `compact` 归因仍可退化为 `composition`。
 
 ## 3. 降级
 
@@ -201,7 +193,7 @@ provider_debt_rate = Σ max(0, expected - cached)
 | 会话还没调用过 / 库里没有行 / 会话不存在 / 会话已归档 | 端点 200 + 空 `forks` / `calls` + `summary` 计数 0、三 rate `null` | 显示「还没数据」（`—`），**不要**显示 0%，也不要当错误处理 |
 | 库打不开 / 降级（`ready=False`） | 查询返回空列表 → 端点 200 + 空账本；日志里是打开失败那一条 ERROR（`grep 'wing.db' <wing_*.log>`） | 不用管；库恢复后下一次调用会重建 |
 | 记账没落库（写失败 / 库降级） | 只 WARNING，本轮 LLM 调用照常返回（无 `cache_*` 字段） | 不用管；磁盘 / 权限 / 库文件问题在日志里 |
-| 快照缺失或损坏，且指纹快路径无法确认前缀延续 | 记为 `prefix_broken`、`expected=null`，该次调用没有分叉行。坏快照会记录 WARNING 并删除，本次成功记账后生成新快照 | 升级后首次需要比较快照时也适用。指纹能确认前缀延续的调用仍按正常规则判定 |
+| 快照缺失或损坏，且指纹快路径无法确认前缀延续 | 记为 `prefix_broken`、`expected=null`，该次调用没有分叉行。日志记录会话和对照指纹。坏快照会被删除，成功记账后生成新快照 | 指纹能确认前缀延续的调用仍按正常规则判定 |
 | 旧版本写下的 `<session-dir>/cache_ledger.json` | 不再读、也不删（文件留在原地，内容停在升级那一刻） | 想清掉就自己删；它已经与当前账本无关 |
 | `memory` 后端（建会话时 `backend: memory`，不是配置字段） | 账本行仍写进程级 `wing.db`（与审计行同口径），只是会话本身不落盘；**端点**仍要能解析到会话才读得到（进程重启后 memory 会话不在内存里 → 空报告），直接查库能看到行 | 想跨重启读就用 `sqlite3` 查库，别指望端点 |
 | 端点 404 | 运行中的网关**没有这个路由**（旧二进制 / 另一个 gateway 可执行文件） | 换当前 checkout 的网关；`wing cache` 的 404 只有这一个含义 |
@@ -281,23 +273,13 @@ sqlite3 -readonly "${WING_HOME:-$HOME/.wing}/core/wing.db" "SELECT hex(segments)
 ## 6. 回滚
 
 旧网关只认识 v5 或更早的 schema。用旧网关打开 v6 库会触发 `SchemaVersionTooNew`，
-审计、唤醒和账本都会随整库降级。可以保留新网关，或先停止网关，再按以下步骤备份和回退。
+审计、唤醒和账本都会随整库降级。
 
-升级前备份主库和现有的旁文件，并记下命令输出的备份目录。
-
-```bash
-db="${WING_HOME:-$HOME/.wing}/core/wing.db"
-backup_dir=$(mktemp -d "$HOME/wing-db-pre-v6.XXXXXX")
-cp -p "$db"* "$backup_dir/" && printf '%s\n' "$backup_dir"
-```
-
-回退时，先把升级后的库文件和旁文件一起移走。若要保留升级前的审计、唤醒与账本数据，
-在启动旧网关前将备份目录中的 `wing.db*` 一起复制回原目录。原目录留空时，旧网关会新建空库。
+保留新网关即可继续使用现有数据库。若要回退并让旧网关新建空库，先停止网关，再将主库和现有的旁文件一起移走。
+移走的库仍包含原有审计、唤醒和账本数据，继续用 v6 网关时可恢复整组文件。
 
 ```bash
 db="${WING_HOME:-$HOME/.wing}/core/wing.db"
 archive_dir=$(mktemp -d "$HOME/wing-db-v6.XXXXXX")
 mv "$db"* "$archive_dir/"
-# 要恢复旧库时，将下行路径换成升级前记录的备份目录。
-# cp -p /path/to/wing-db-pre-v6.XXXXXX/wing.db* "$(dirname "$db")/"
 ```

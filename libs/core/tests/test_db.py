@@ -62,7 +62,6 @@ class TestMigrations:
             "wake_trigger",
             "cache_call",
             "cache_head",
-            "cache_segment_v3",
             "audit_user_message",
             "session_catalog",
         }
@@ -155,7 +154,7 @@ class TestMigrations:
         assert len(upgraded.query("SELECT * FROM cache_call")) == 1
         upgraded.close()
 
-    def test_v6_retains_calls_and_seals_only_the_old_segments(
+    def test_v6_resets_the_cache_ledger(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import wing.db.database as db_mod
@@ -188,16 +187,15 @@ class TestMigrations:
         upgraded = Database(path)
         assert upgraded.ready
         assert upgraded.query("PRAGMA user_version")[0][0] == SCHEMA_VERSION
-        assert upgraded.query("SELECT * FROM cache_head") == []
-        assert [
-            tuple(row) for row in upgraded.query("SELECT fp, sha FROM cache_segment_v3")
-        ] == [(fp, base[0].sha)]
-        ledger = CacheLedger("s", upgraded)
-        before = ledger.report()
-        assert [row["prompt"] for row in before["calls"]] == [7]
-        assert before["forks"][0]["detail"] == dict.fromkeys(
-            ("sha_before", "sha_after", "ref_ts", "path", "mtime", "size")
+        assert {"cache_segment", "cache_segment_v3", "cache_call_v3"}.isdisjoint(
+            _tables(upgraded)
         )
+        assert "idx_cache_call_session" in _indexes(upgraded)
+        assert upgraded.query("SELECT * FROM cache_call") == []
+        assert upgraded.query("SELECT * FROM cache_head") == []
+        ledger = CacheLedger("s", upgraded)
+        assert ledger.report()["calls"] == []
+        assert ledger.report()["forks"] == []
 
         observation = ledger.record(
             base + [CachePart.text("history:u1:user", "next")],
@@ -207,8 +205,10 @@ class TestMigrations:
             prompt=9,
             cached=7,
         )
-        assert observation is not None and observation.verdict == "hit"
-        assert [row["prompt"] for row in ledger.report()["calls"]] == [9, 7]
+        assert observation is not None and observation.verdict == "cold"
+        calls = ledger.report()["calls"]
+        assert [row["prompt"] for row in calls] == [9]
+        assert upgraded.query("SELECT fp FROM cache_head")[0][0] == calls[0]["fp"]
         upgraded.close()
 
     def test_migration_list_is_appendable_shape(self) -> None:

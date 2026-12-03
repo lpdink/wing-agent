@@ -421,7 +421,7 @@ fn format_why(report: &CacheReportResponse, raw: &str) -> Result<String> {
         ),
         ("when", when_text(&fork.ts)),
     ];
-    // 新分叉恒有对照时刻。缺值时省略该行，包括升级前留下的分叉。
+    // 分叉恒有对照时刻。防御性省略缺值的行。
     if let Some(ref_ts) = detail.ref_ts.as_deref() {
         fields.push(("ref", when_text(ref_ts)));
     }
@@ -821,7 +821,7 @@ mod tests {
         assert!(text.contains("\n  ref      "), "{text}");
     }
 
-    /// 新分叉恒有对照时刻，渲染器也接受缺失的 `ref_ts`。
+    /// 分叉恒有对照时刻，渲染器也防御性处理缺失的 `ref_ts`。
     #[test]
     fn why_omits_the_reference_row_for_missing_ref_ts() {
         let mut report = report();

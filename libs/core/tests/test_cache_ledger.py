@@ -979,8 +979,17 @@ class TestBestEffort:
             b"\x01bad-zlib",
             b"\x02" + zlib.compress(b"[]"),
             b"\x01" + zlib.compress(b"[[[1,2]],{}]"),
+            b"\x01"
+            + zlib.compress(
+                json.dumps(
+                    [
+                        [part.key for part in parts("system:base", "history:new:user")],
+                        {},
+                    ]
+                ).encode()
+            ),
         ],
-        ids=["missing", "corrupt", "unknown-version", "bad-shape"],
+        ids=["missing", "corrupt", "unknown-version", "bad-shape", "wrong-fingerprint"],
     )
     def test_unreadable_snapshot_recovers_without_claiming_a_hit(
         self, blob, wing_warnings
@@ -1027,9 +1036,12 @@ class TestBestEffort:
         assert db_rows("SELECT total_changes()")[0][0] - before == (
             2 if blob is None else 3
         )
-        assert any("cache ledger snapshot unreadable" in m for m in wing_warnings) == (
-            blob is not None
-        )
+        warnings = [
+            message for message in wing_warnings if "cache ledger snapshot" in message
+        ]
+        assert warnings == [
+            f"cache ledger snapshot unavailable (session={session_id}, fp={fingerprint(old)})"
+        ]
 
     def test_write_failure_returns_none_and_warns(self):
         ledger = CacheLedger("boom", database=_ExplodingDatabase())  # ty: ignore[invalid-argument-type]

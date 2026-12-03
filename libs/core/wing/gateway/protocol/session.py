@@ -553,7 +553,7 @@ class CacheForkDetail(BaseModel):
     size: int | None = Field(default=None, description="来源文件字节数")
     ref_ts: str | None = Field(
         default=None,
-        description="分叉记录时保存的对照调用时刻，随分叉行保留。升级前的分叉可为 null",
+        description="记录时对照调用的时刻，随分叉行保留。null 仅为防御性回退",
     )
     sha_before: str | None = Field(
         default=None, description="对照侧（记录时分叉相对的那条调用）该段落的 sha"

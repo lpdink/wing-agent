@@ -525,7 +525,9 @@ class CacheLedger:
             return None, ref
         snapshot = self._store.latest_segments(latest.fp)
         if snapshot is None:
-            # 无法定位分叉，也无法确认参照可延续。
+            log.warning(
+                f"cache ledger snapshot unavailable (session={self._session_id}, fp={latest.fp})"
+            )
             return None, None
         keys, sources = snapshot
         return _compute_fork(keys, sources, segments, ref_length, latest.ts), ref

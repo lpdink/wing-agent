@@ -210,8 +210,9 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         ALTER TABLE cache_call ADD COLUMN fork_src_mtime TEXT;
         ALTER TABLE cache_call ADD COLUMN fork_src_size INTEGER;
 
-        -- 旧分段原地封存，新快照由后续调用写入。
-        ALTER TABLE cache_segment RENAME TO cache_segment_v3;
+        -- 账本是可重建的旁路数据。
+        DELETE FROM cache_call;
+        DROP TABLE cache_segment;
 
         -- 与同会话最新一条调用在同一事务中替换。
         CREATE TABLE cache_head (

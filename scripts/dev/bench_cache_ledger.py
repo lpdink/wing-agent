@@ -2,7 +2,7 @@
 """scripts/dev/bench_cache_ledger.py — 缓存账本读 / 写路径的微基准（跨版本可比）。
 
 用临时 `wing.db` 测量随会话增长的调用记录、报告读取与落盘大小。
-同一组参数可用于比较操作 `wing.db` 的不同版本。
+尺寸取关闭连接后的主文件字节数，跨版本比较使用相同参数和尺寸口径。
 
     uv run python scripts/dev/bench_cache_ledger.py                 # 典型 40 轮会话
     uv run python scripts/dev/bench_cache_ledger.py --calls 200 --per-round 2   # 环形上界形态

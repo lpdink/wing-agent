@@ -13,11 +13,10 @@ from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from typing import Any
 
-from wing.common.logger import log
 from wing.db import DIAGNOSTIC_BUSY_TIMEOUT_MS, Database, get_database
 from wing.db.database import Transaction
 from wing.schema import CacheCall, CacheFork, CachePart, CacheSource, canonical_json
-from wing.schema.cache import SegmentKey
+from wing.schema.cache import SegmentKey, fingerprint_keys
 
 _HEAD_VERSION = b"\x01"
 
@@ -219,11 +218,10 @@ class CacheStore:
                 ):
                     raise ValueError("invalid cache segment source")
                 sources[index] = CacheSource(path=path, mtime=mtime, size=size)
+            if fingerprint_keys(keys) != fp:
+                raise ValueError("cache snapshot fingerprint mismatch")
             return keys, sources
-        except (ValueError, TypeError, KeyError, zlib.error) as exc:
-            log.warning(
-                f"cache ledger snapshot unreadable (session={self._session_id}): {exc}"
-            )
+        except (ValueError, TypeError, KeyError, zlib.error):
             self.database().execute(
                 _DELETE_HEAD + " AND fp = ?", (self._session_id, fp)
             )
