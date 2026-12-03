@@ -7,8 +7,10 @@
   ——模型据此定位；
 - `-i` / `--glob` / `-C<context>` 只是透传，但**形状**必须对上（含上下文行时正文里带
   ``-`` 分隔符）；
-- **忽略规则**：默认尊重 `.ignore` / `.gitignore`，`respect_gitignore=False` 时透传
-  `--no-ignore`（同一个文件由此出现 / 消失）；
+- **忽略规则**（Grep）：默认尊重 `.ignore` / `.gitignore`，`respect_gitignore=False`
+  时透传 `--no-ignore`（同一个文件由此出现 / 消失）。Glob 的 `respect_gitignore`
+  **没有可观察效果**：它总是把模式作为正向 `--glob` 传给 ripgrep，而正向 glob 是白名单、
+  会压过忽略规则——所以 Glob 那一侧只能断言"文件清单"，不能断言这个旗标；
 - **上限**：`head_limit` 超限追加 ``[... truncated at N results]``，Glob 超过 100 个文件
   追加 ``[... N more files]``；
 - **失败面**：路径不存在 → `ToolError`（带路径原文）；非法正则 → `grep: invalid regex: …`；
@@ -77,7 +79,7 @@ async def test_grep_output_modes_and_ignore_rules(probe: Probe) -> None:
     WHEN workspace 预置 4 个文件（其中一个被 `.ignore` 排除）并连发三批 Grep
     THEN 目录搜索剥 ``./``、单文件搜索补文件名、count 形状为 ``文件: 次数``、
     content 形状为 ``文件:行:正文``；`-i` 命中大写、`--glob` 只看 markdown、
-    `-C 1` 带上下文行；`respect_gitignore=False` 让被忽略的文件出现；
+    `-C 1` 带上下文行；Grep 的 `respect_gitignore=False` 让被忽略的文件出现；
     非法正则报 ``invalid regex``、无匹配不是错误、`head_limit` 超限带截断标记。
     """
     probe.register(
@@ -177,11 +179,6 @@ async def test_grep_output_modes_and_ignore_rules(probe: Probe) -> None:
                 ToolCall(
                     "Glob", {"pattern": "**/*.txt", "path": "nope"}, id="glob_no_dir"
                 ),
-                ToolCall(
-                    "Glob",
-                    {"pattern": "**/*.txt", "respect_gitignore": False},
-                    id="glob_no_ignore",
-                ),
             ]
         ),
         Turn.of(text="glob batch"),
@@ -236,7 +233,12 @@ async def test_grep_output_modes_and_ignore_rules(probe: Probe) -> None:
         "alpha.txt:3:alpha again",
     ], with_context
 
-    assert "alpha.txt" in _text(session, "grep_icase"), _text(session, "grep_icase")
+    # 只有 notes.md 写的是大写 ALPHA：丢掉 `-i` 这份结果就少一个文件。
+    assert set(_text(session, "grep_icase").splitlines()) == {
+        "alpha.txt",
+        "sub/deep.txt",
+        "notes.md",
+    }, _text(session, "grep_icase")
     # 默认规则下 `ignored.txt` 被 `.ignore` 排除；`--no-ignore` 才看得见。
     # ``.ignore`` 自己也被 `--no-ignore` 一起扫到（正文里就有这个文件名）。
     assert set(_text(session, "grep_no_ignore").splitlines()) == {
@@ -256,7 +258,6 @@ async def test_grep_output_modes_and_ignore_rules(probe: Probe) -> None:
             f"grep: {needle}: No such file or directory"
         ), missing.data
 
-    # ── 第四批：Glob 的匹配 / 无匹配 / 目录不存在 / 忽略规则 ──
     # ── 树里有不可读目录：ripgrep 退出码 2（它已经打印了命中的文件）──
     locked_dir = probe.workspace / "locked-dir"
     locked_dir.mkdir()
@@ -264,13 +265,17 @@ async def test_grep_output_modes_and_ignore_rules(probe: Probe) -> None:
     locked_dir.chmod(0o000)
     await session.chat("search a tree with an unreadable directory")
     unreadable = _result(session, "grep_locked")
-    assert unreadable.data["tool_success"] is False, unreadable.data
-    assert str(unreadable.data["tool_result"]).startswith("grep: error: "), (
-        unreadable.data
-    )
-    assert "Permission denied" in str(unreadable.data["tool_result"]), unreadable.data
+    if os.geteuid() != 0:  # root 能读穿 000 目录，ripgrep 不会以 2 退出
+        assert unreadable.data["tool_success"] is False, unreadable.data
+        assert str(unreadable.data["tool_result"]).startswith("grep: error: "), (
+            unreadable.data
+        )
+        assert "Permission denied" in str(unreadable.data["tool_result"]), (
+            unreadable.data
+        )
     locked_dir.chmod(0o755)
 
+    # ── 第四批：Glob 的匹配 / 无匹配 / 目录不存在 ──
     await session.chat("list files")
     # 正向 `--glob` 是白名单：ripgrep 的忽略规则对命中白名单的文件不再生效
     # （`ignored.txt` 因此出现在 Glob 里；Grep 不带 `--glob` 时按忽略规则排除）。
@@ -283,9 +288,6 @@ async def test_grep_output_modes_and_ignore_rules(probe: Probe) -> None:
     assert no_dir.data["tool_success"] is False, no_dir.data
     assert no_dir.data["tool_result"] == "glob: nope: No such directory", no_dir.data
 
-    no_ignore_listed = _text(session, "glob_no_ignore").splitlines()
-    assert "ignored.txt" in no_ignore_listed, no_ignore_listed
-    assert set(no_ignore_listed) == set(listed), no_ignore_listed
     session.watch.assert_never("error")
 
 

@@ -51,7 +51,7 @@ def _result(session: Session, call_id: str) -> Event:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_todo_normalization_feedback_and_batch_note(probe: Probe) -> None:
-    """五轮 TodoWrite：归一化告警、in_progress 降级、批量完成提醒与整批无效的报错。
+    """六组 TodoWrite：归一化告警、in_progress 降级、批量完成提醒与整批无效的报错。
 
     WHEN 同一会话依次提交（1）含无效条目的混合列表（2）两个 in_progress
     （3）全完成（4）再次提交同一份全完成列表（5）全是无效条目
@@ -239,27 +239,32 @@ async def test_todo_normalization_feedback_and_batch_note(probe: Probe) -> None:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_todo_store_is_per_session(probe: Probe) -> None:
-    """todo 列表按 session 存：新会话没有旧列表，因此首轮全完成不带批量提醒。
+    """todo 列表按 session 存：另一个会话的旧状态不得参与批量完成的判定。
 
-    WHEN 会话 A 先把三项标成 completed（触发批量提醒），会话 B 随后第一次提交
-    同一份全完成列表
-    THEN A 的回执带 NOTE，B 的回执是干净的全完成文案（没有跨会话的旧状态可对比）。
+    WHEN 会话 A 先排三项 pending、把三项都标 completed（触发批量提醒），再把同一份
+    清单排回 pending（**A 的列表因此非空**）；随后会话 B 第一次就提交三项 completed
+    THEN A 的 completed 回执带 NOTE（同一会话里的状态变化确实会触发提醒），而 B 的回执
+    是干净的全完成文案——若列表跨会话共享，A 留下的 pending 状态会让 B 也数到 3 次变化。
     """
-    same_list = [
+    done_list = [
         {"content": "alpha", "status": "completed"},
         {"content": "beta", "status": "completed"},
         {"content": "gamma", "status": "completed"},
     ]
-    queued_list = [dict(item, status="pending") for item in same_list]
+    pending_list = [dict(item, status="pending") for item in done_list]
     probe.register(
         TODO_MODEL,
         Turn.of(
-            tool_calls=[ToolCall("TodoWrite", {"todos": queued_list}, id="a_queue")]
+            tool_calls=[ToolCall("TodoWrite", {"todos": pending_list}, id="a_queue")]
         ),
         Turn.of(text="a queued"),
-        Turn.of(tool_calls=[ToolCall("TodoWrite", {"todos": same_list}, id="a_done")]),
+        Turn.of(tool_calls=[ToolCall("TodoWrite", {"todos": done_list}, id="a_done")]),
         Turn.of(text="a done"),
-        Turn.of(tool_calls=[ToolCall("TodoWrite", {"todos": same_list}, id="b_done")]),
+        Turn.of(
+            tool_calls=[ToolCall("TodoWrite", {"todos": pending_list}, id="a_requeue")]
+        ),
+        Turn.of(text="a requeued"),
+        Turn.of(tool_calls=[ToolCall("TodoWrite", {"todos": done_list}, id="b_done")]),
         Turn.of(text="b done"),
     )
 
@@ -269,6 +274,7 @@ async def test_todo_store_is_per_session(probe: Probe) -> None:
     a_result = _result(first, "a_done")
     assert a_result.data["tool_success"] is True, a_result.data
     assert BATCH_NOTE in a_result.data["tool_result"], a_result.data["tool_result"]
+    await first.chat("queue them again")
 
     second = await probe.session(model=TODO_MODEL)
     await second.chat("finish all three too")

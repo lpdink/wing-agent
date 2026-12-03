@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 import pytest
@@ -125,7 +126,7 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
     (probe.workspace / "blob").write_bytes(BLOB_WITH_NUL)
     locked = probe.workspace / "locked.txt"
     locked.write_text("secret\n", encoding="utf-8")
-    locked.chmod(0o000)
+    locked.chmod(0o444 if os.geteuid() == 0 else 0o000)
 
     session = await probe.session(model=READ_MODEL, tools=["Read"])
     await session.chat("read everything")
@@ -136,9 +137,11 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
         f"read_file: {root}/missing.txt: No such file"
     )
     assert _error(session, "read_dir") == f"read_file: {root}/adir: Is a directory"
-    locked_error = _error(session, "read_locked")
-    assert locked_error.startswith(f"read_file: {root}/locked.txt: "), locked_error
-    assert "Permission denied" in locked_error, locked_error
+    # root 不受权限位约束（容器里跑测试时这一支会真的读到内容）。
+    if os.geteuid() != 0:
+        locked_error = _error(session, "read_locked")
+        assert locked_error.startswith(f"read_file: {root}/locked.txt: "), locked_error
+        assert "Permission denied" in locked_error, locked_error
 
     # ── 空文件 / 越界 / 尾部 / 截断 ──
     assert _text(session, "read_empty") == f"[file: {root}/empty.txt | empty | utf-8]"

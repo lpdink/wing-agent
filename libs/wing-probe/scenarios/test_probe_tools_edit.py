@@ -11,7 +11,8 @@
 - **单处替换**：回执 `edit: ok @ line N`，窗口同样是 ±3 行裁剪（贴在文件头 / 尾时
   裁到边界）；
 - **跨行匹配**：窗口按整行展开（匹配从行中开始也算整行）；
-- **换行归一**：窗口文本按 `\\n` 重排，CRLF 文件在窗口里是 LF（磁盘原样不动）。
+- **换行归一**：Edit 以文本模式读写整份文件，CRLF 素材编辑后窗口文本与磁盘都归一为
+  LF——这是整份重写的结果（不是窗口裁剪的副作用），对用户的含义是"编辑会把换行改成 LF"。
 
 断言面：事件时间线（工具回执 + `diff_content` 逐字段）、workspace 文件内容。
 """
@@ -70,13 +71,13 @@ def _diffs(session: Session, path: str) -> list[dict]:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
-    """十个 Edit：六类错误面 + `replace_all` / 单处 / 跨行 / CRLF 的窗口形状。
+    """十一个 Edit：六类错误面 + `replace_all` / 单处 / 跨行 / CRLF 的窗口形状。
 
     WHEN workspace 预置多份素材文件，剧本一次发出这些 Edit
     THEN 错误类回执逐字对上（含前三行贴出的 not-found、只列 5 个行号的 ambiguous）；
     AND `replace_all` 产出 3 条 diff（左→右），窗口在文件头 / 尾按 ±3 行裁剪且
     `old_start_line` / `new_start_line` 是绝对行号；单处替换的行号与窗口对得上；
-    跨行匹配按整行展开；CRLF 素材的窗口里没有 `\\r`（磁盘上的换行原样保留）。
+    跨行匹配按整行展开；CRLF 素材的窗口里没有 `\\r`，且磁盘上的文件也被改写成 LF。
     """
     probe.register(
         EDIT_MODEL,

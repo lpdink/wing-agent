@@ -8,8 +8,8 @@
 - **归一化**：字符串选项等价于 ``{label}``、缺 `header` 时回落 `id`、
   `multiSelect` 与 `multi_select` 两种写法同义；
 - **答复投影**：面板逐行 ``header: answer`` 回写被还原成答案正文（前缀剥掉、答案里的
-  冒号保留）、答案行多于问题数时多出来的行原样附在末尾、取消哨兵回给模型的是工具自己
-  的取消说明（哨兵不外泄）。
+  冒号保留）、答案行多于问题数时多出来的行原样附在末尾、空答复回给模型的是
+  ``(user gave no answer)`` 占位文案（取消哨兵的翻译归 `test_ask_settlement.py`）。
 
 断言面：事件时间线（`ask` 载荷、`tool_call_result` 回执、`ask_settled`）、ask 次数。
 """
@@ -188,7 +188,7 @@ async def test_ask_argument_validation_never_wakes_the_user(probe: Probe) -> Non
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_ask_normalizes_options_and_projects_answers(probe: Probe) -> None:
-    """字符串选项 / 缺 header / 两种 multiSelect 写法；答复投影与多余的答案行。
+    """字符串选项 / 缺 header / 两种 multiSelect 写法；答复投影与空答复。
 
     WHEN 一轮问两个问题（第一个用字符串选项 + 缺 header + `multi_select`，第二个用
     `multiSelect` + 对象选项），用户回写三行 ``header: answer``
@@ -226,6 +226,16 @@ async def test_ask_normalizes_options_and_projects_answers(probe: Probe) -> None
             ]
         ),
         Turn.of(text="thanks"),
+        Turn.of(
+            tool_calls=[
+                ToolCall(
+                    "AskUserQuestion",
+                    {"questions": [_valid_question("go", "Go", "proceed?")]},
+                    id="a_blank",
+                )
+            ]
+        ),
+        Turn.of(text="skipped anyway"),
     )
     session = await probe.session(model=ASK_MODEL, tools=["AskUserQuestion"])
 
@@ -259,46 +269,14 @@ async def test_ask_normalizes_options_and_projects_answers(probe: Probe) -> None
     finished = await session.watch.expect("turn_result", within=15)
     assert finished.data["subtype"] == "success", finished.data
 
-    session.watch.assert_never("error")
-
-
-@pytest.mark.probe_env(models=[ASK_MODEL])
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_ask_cancel_returns_the_tool_owned_message(probe: Probe) -> None:
-    """取消哨兵：工具返回自己的取消说明，模型看到的不是内部哨兵。
-
-    WHEN 用户在问题面板点取消（回写裸哨兵 ``__wing_ask_cancelled__``）
-    THEN `tool_success=true` 且回执恰好是 ``User cancelled the questions. …``；
-    AND 结算记录是 ``cancelled`` 且不带 answer（哨兵不落链）。
-    """
-    probe.register(
-        ASK_MODEL,
-        Turn.of(
-            tool_calls=[
-                ToolCall(
-                    "AskUserQuestion",
-                    {"questions": [_valid_question("go", "Go", "proceed?")]},
-                    id="a_cancel",
-                )
-            ]
-        ),
-        Turn.of(text="proceeding anyway"),
-    )
-    session = await probe.session(model=ASK_MODEL, tools=["AskUserQuestion"])
-
-    await session.send("ask then cancel")
-    ask = await session.watch.expect("ask", within=15)
-    await session.answer(ask.data["tool_call_id"], CANCEL_TOKEN)
-
-    result = await session.watch.expect("tool_call_result", within=15)
-    assert result.data["tool_success"] is True, result.data
-    assert result.data["tool_result"] == CANCEL_RESULT, result.data
-
-    settled = session.watch.events(
-        type="ask_settled", where={"tool_call_id": ask.data["tool_call_id"]}
-    )
-    assert len(settled) == 1, settled
-    assert settled[0].data["state"] == "cancelled", settled[0].data
-    assert "answer" not in settled[0].data, settled[0].data
+    # ── 空白答复（用户什么都没填就提交）：回执是工具自己的占位文案，不是空串 ──
+    await session.send("ask one more")
+    blank_ask = await session.watch.expect("ask", within=15)
+    await session.send("   ", tool_call_id=blank_ask.data["tool_call_id"])
+    blank = await session.watch.expect("tool_call_result", within=15)
+    assert blank.data["tool_success"] is True, blank.data
+    assert blank.data["tool_result"] == "(user gave no answer)", blank.data
+    assert (await session.watch.expect("turn_result", within=15)).data[
+        "subtype"
+    ] == "success"
     session.watch.assert_never("error")
