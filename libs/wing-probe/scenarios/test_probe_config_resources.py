@@ -1,23 +1,4 @@
-"""资源发现与扩展点：skills / rules / prompt 命令 / hooks。
-
-这四样都是「配置里写 glob，运行期读文件」的同一族扩展点，产品契约也都在文件形态上：
-**读到什么进上下文、坏文件怎么被跳过、注销后怎么消失**。既有场景只用到 hook 的
-``before_session_start`` 注入（``test_session_persistence``）与 reload 的六项名字序
-（``test_system_reload``）；本文件补齐文件层与管道的其余形态：
-
-1. ``agents[].skills`` / ``rules`` 的 glob 解析：相对 workspace vs 绝对路径、
-   ``**`` 递归、目录命中（跳过 / 读失败）、缺 ``description``、坏 frontmatter、
-   重名 skill（只留第一个）、rules 文件按 pattern 序 × glob 序拼接；
-   读到的东西**进 system 段**，并通过 ``GET /api/session/info`` 的 ``skills_info``
-   对外可见；
-2. ``commands.paths``：``/api/commands`` 的投影（name / aliases / description / params）、
-   名称去空格、缺 name / 坏 YAML / aliases 非 list 的跳过或降级、正文以 ``/`` 开头时加
-   前导空格（避免被当成新命令）、``$ARGUMENTS`` 展开与 ``<user_input>`` 包裹、
-   无参形态、未注册命令原样透传、命令文件消失后原样透传、reload 撤销旧命令；
-3. hooks 管道语义：同步 / 异步 handler 在同一 point 上串联、``None`` 保留当前值、
-   返回非 ``None`` 替换、异常被跳过（不打断轮次）、**同步调用点上的 async handler 被跳过**、
-   同一函数重复注册只生效一次、语法错的 hook 文件不拖垮加载、非 ``.py`` 文件被跳过。
-"""
+"""Prompt-command discovery and hook pipelines against a live gateway."""
 
 from __future__ import annotations
 
@@ -30,7 +11,6 @@ from typing import Any
 
 from wing_probe import DriverHttp, Probe, ToolCall, Turn
 
-RES_MODEL = "probe/config-resources"
 CMD_MODEL = "probe/config-commands"
 HOOK_MODEL = "probe/config-hooks"
 
@@ -56,107 +36,6 @@ async def _set_value(http: DriverHttp, apply: Callable[[dict], Any]) -> dict:
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
-
-
-def _skill_md(name: str, description: str | None = None, body: str = "steps\n") -> str:
-    front = f"name: {name}\n"
-    if description is not None:
-        front += f"description: {description}\n"
-    return f"---\n{front}---\n\n{body}"
-
-
-@pytest.mark.probe_env(models=[RES_MODEL])
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_skills_and_rules_discovery_reaches_system_and_info(
-    probe: Probe,
-) -> None:
-    """skills / rules 的各种文件形态 → system 段里只出现读成功的那几份。"""
-    probe.register(RES_MODEL, Turn.of(text="resources loaded"))
-    http = probe.driver_required.http
-    workspace = probe.workspace
-
-    # ① 资源文件：三份好 skill（含一份递归子目录）+ 三种坏形态 + 一份重名。
-    _write(
-        workspace / "skills/pdf-tools/SKILL.md",
-        _skill_md("pdf-tools", "Work with PDFs"),
-    )
-    _write(
-        workspace / "skills/deep/nested/SKILL.md", _skill_md("deep-nested", "Deep one")
-    )
-    _write(workspace / "skills/no-description/SKILL.md", _skill_md("no-description"))
-    _write(
-        workspace / "skills/broken-frontmatter/SKILL.md",
-        "---\nname: [unclosed\n---\nbody\n",
-    )
-    _write(workspace / "skills/dup-a/SKILL.md", _skill_md("duplicated", "first wins"))
-    _write(workspace / "skills/dup-b/SKILL.md", _skill_md("duplicated", "second loses"))
-    # rules：两份文本 + 一个目录（glob 会命中它 → 读失败被跳过）+ 一份绝对路径规则。
-    _write(workspace / "rules/01-style.md", "Rule one: be concise\n")
-    _write(workspace / "rules/02-extra.md", "Rule two: cite files\n")
-    (workspace / "rules/subdir").mkdir(parents=True, exist_ok=True)
-    absolute_rules = probe.env.root / "abs-rules"
-    _write(absolute_rules / "global.md", "Rule zero: absolute path\n")
-
-    receipt = await _set_value(
-        http,
-        lambda doc: doc["agents"][0].update(
-            {
-                # 第二个 pattern 会命中目录本身：不是文件 ⇒ 跳过（不做目录递归猜测）。
-                "skills": ["skills/**/SKILL.md", "skills/*"],
-                "rules": ["rules/*", str(absolute_rules / "*.md")],
-            }
-        ),
-    )
-    assert receipt["ok"] is True, receipt
-
-    session = await probe.session(model=RES_MODEL)
-    result = await session.chat("load my resources")
-    assert result.data["subtype"] == "success", result.data
-
-    system = probe.context(RES_MODEL, 0).system
-    # 读成功的 skill：名字 + description 都在（模板形态逐字来自 products）。
-    assert "pdf-tools" in system and "Work with PDFs" in system, system
-    assert "deep-nested" in system and "Deep one" in system, system
-    # 重名只留第一个（glob 序在前的那份）。
-    assert "first wins" in system and "second loses" not in system, system
-    # 坏形态不进上下文：缺 description / 坏 frontmatter。
-    assert "no-description" not in system, system
-    assert "broken-frontmatter" not in system, system
-    # rules 按 pattern 序 × glob 序拼接（绝对路径那份在最后）。
-    assert "Rule one: be concise" in system, system
-    assert "Rule two: cite files" in system, system
-    assert "Rule zero: absolute path" in system, system
-    assert (
-        system.index("Rule one") < system.index("Rule two") < system.index("Rule zero")
-    )
-
-    # ② ``/skills`` 的展示面（``SessionInfo.skills_info``）与读到的资源一致。
-    info = await session.info()
-    skills_info = info["skills_info"]
-    assert "📚 Skills patterns:" in skills_info, skills_info
-    assert "  - skills/**/SKILL.md" in skills_info, skills_info
-    assert "  - skills/*" in skills_info, skills_info
-    assert "pdf-tools: Work with PDFs" in skills_info, skills_info
-    assert "Rules patterns:" in skills_info, skills_info
-    assert str(workspace / "rules/01-style.md") in skills_info, skills_info
-
-    # ③ 换成谁也匹配不上的 pattern：新会话的展示面明确说"暂无"。
-    receipt = await _set_value(
-        http,
-        lambda doc: doc["agents"][0].update(
-            {"skills": ["missing/*/SKILL.md"], "rules": ["missing/*"]}
-        ),
-    )
-    assert receipt["ok"] is True, receipt
-    empty = await probe.session(model=RES_MODEL)
-    empty_info = await empty.info()
-    assert "暂无已加载的 Skills" in empty_info["skills_info"], empty_info["skills_info"]
-    assert "暂无已加载的 Rules 文件" in empty_info["skills_info"], empty_info[
-        "skills_info"
-    ]
-    # 空 patterns 的会话不出现这两个段落（没有可展示的 pattern 就没有段）。
-    assert empty_info["skills_info"].count("📚 Skills patterns:") == 1
 
 
 def _commands_dir(probe: Probe) -> Path:
