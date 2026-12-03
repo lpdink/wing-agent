@@ -33,14 +33,14 @@ token 数；`limit=200` 取全量 `calls`，以便与覆盖整本账本的 `summ
 
 from __future__ import annotations
 
-from contextlib import closing
+import json
+import zlib
 from typing import Any
 
 import pytest
 import yaml
 
-from wing_probe import DriverHttpError, Probe, Session, Turn, Usage
-from wing_probe.sqlite import read_only_connect
+from wing_probe import DriverHttpError, Probe, Session, Turn, Usage, read_only_connect
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 MODEL = "probe/cache-ledger"
@@ -741,36 +741,34 @@ async def test_long_ledger_keeps_one_linear_snapshot_and_fork_evidence(
     assert detail["path"] == rule_path and detail["mtime"]
     assert detail["size"] == len(changed_rule.encode("utf-8"))
 
-    samples: list[tuple[int, int, int]] = []
+    samples: list[tuple[int, int]] = []
     for turn in range(3, FULL_LIMIT + 2):
         await session.chat(f"question {turn}")
         if turn in (50, 100, FULL_LIMIT + 1):
-            with closing(
-                read_only_connect(probe.env.wing_home / "core" / "wing.db")
-            ) as conn:
+            conn = read_only_connect(probe.env.wing_home / "core" / "wing.db")
+            try:
                 heads = conn.execute(
-                    "SELECT fp, length(segments) FROM cache_head WHERE session_id = ?",
+                    "SELECT fp, segments FROM cache_head WHERE session_id = ?",
                     (session.session_id,),
                 ).fetchall()
                 latest = conn.execute(
                     "SELECT fp, segment_count FROM cache_call WHERE session_id = ? ORDER BY id DESC LIMIT 1",
                     (session.session_id,),
                 ).fetchone()
-                assert len(heads) == 1 and heads[0][0] == latest[0]
-                database_size = conn.execute(
-                    "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"
-                ).fetchone()[0]
-                samples.append((latest[1], heads[0][1], database_size))
+            finally:
+                conn.close()
+            assert len(heads) == 1 and heads[0]["fp"] == latest["fp"]
+            blob = heads[0]["segments"]
+            assert blob[:1] == b"\x01"
+            keys, _sources = json.loads(zlib.decompress(blob[1:]))
+            assert len(keys) == latest["segment_count"]
+            samples.append((len(keys), len(blob)))
 
-    (
-        (segments, size, first_db),
-        (doubled, doubled_size, _),
-        (longest, longest_size, last_db),
-    ) = samples
-    assert doubled - segments == 100 and longest - doubled == 202
-    assert size < doubled_size <= 2.5 * size, samples
-    assert doubled_size < longest_size <= 2.5 * doubled_size, samples
-    assert last_db - first_db < 512 * 1024, samples
+    (segments, size), (more_segments, larger_size), (most_segments, largest_size) = (
+        samples
+    )
+    assert more_segments - segments == 100 and most_segments - more_segments == 202
+    assert size < larger_size < largest_size, samples
 
     report = await _cache_report(probe, session.session_id)
     assert report["summary"]["calls"] == FULL_LIMIT

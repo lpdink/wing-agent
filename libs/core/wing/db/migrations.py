@@ -203,44 +203,15 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (
         6,
         """
-        -- 封存旧账本，不扫描或回填存量行。
-        ALTER TABLE cache_call RENAME TO cache_call_v3;
-        ALTER TABLE cache_segment RENAME TO cache_segment_v3;
+        ALTER TABLE cache_call ADD COLUMN fork_sha_before TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_sha_after TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_ref_ts TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_src_path TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_src_mtime TEXT;
+        ALTER TABLE cache_call ADD COLUMN fork_src_size INTEGER;
 
-        CREATE TABLE cache_call (
-            id INTEGER PRIMARY KEY,
-            session_id TEXT NOT NULL,
-            ts TEXT NOT NULL,
-            ts_ms INTEGER,
-            fp TEXT NOT NULL,
-            purpose TEXT NOT NULL,
-            model TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            prompt INTEGER NOT NULL,
-            cached INTEGER NOT NULL,
-            expected INTEGER,
-            ref_fp TEXT,
-            verdict TEXT NOT NULL,
-            segment_count INTEGER NOT NULL,
-            fork_kind TEXT,
-            fork_index INTEGER,
-            fork_label TEXT,
-            fork_segments_affected INTEGER,
-            fork_tokens_lost INTEGER,
-            fork_sha_before TEXT,
-            fork_sha_after TEXT,
-            fork_ref_ts TEXT,
-            fork_src_path TEXT,
-            fork_src_mtime TEXT,
-            fork_src_size INTEGER,
-            CHECK (
-                (fork_kind IS NULL AND fork_index IS NULL AND fork_label IS NULL
-                 AND fork_segments_affected IS NULL)
-                OR (fork_kind IS NOT NULL AND fork_index IS NOT NULL
-                    AND fork_label IS NOT NULL AND fork_segments_affected IS NOT NULL)
-            )
-        );
-        CREATE INDEX idx_cache_call_recent ON cache_call(session_id, id);
+        -- 旧分段原地封存，新快照由后续调用写入。
+        ALTER TABLE cache_segment RENAME TO cache_segment_v3;
 
         -- 与同会话最新一条调用在同一事务中替换。
         CREATE TABLE cache_head (

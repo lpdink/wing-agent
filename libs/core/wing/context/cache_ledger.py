@@ -27,6 +27,7 @@ from wing.schema.cache import (
     HISTORY_PREFIX,
     PURPOSE_COMPACT,
     RULES_PREFIX,
+    SegmentKey,
     SKILLS_PREFIX,
     SYSTEM_APPEND,
     SYSTEM_BASE,
@@ -114,21 +115,24 @@ def _find_ref(
     return None
 
 
+def _common_prefix(latest: Sequence[SegmentKey], segments: Sequence[CachePart]) -> int:
+    index = 0
+    for prior, current in zip(latest, segments):
+        if prior != current.key:
+            break
+        index += 1
+    return index
+
+
 def _compute_fork(
-    latest: Sequence[tuple[str, str]],
+    latest: Sequence[SegmentKey],
     sources: dict[int, CacheSource],
     segments: Sequence[CachePart],
     ref_length: int | None,
     latest_ts: str,
 ) -> CacheFork | None:
     """证据以最近一次调用为对照。公共前缀短于参照时才记分叉，无参照时以对照长度为准。"""
-    if not latest:
-        return None
-    index = 0
-    for prior, current in zip(latest, segments):
-        if prior != (current.label, current.sha):
-            break
-        index += 1
+    index = _common_prefix(latest, segments)
     limit = ref_length if ref_length is not None else len(latest)
     if index >= limit:
         return None
@@ -147,7 +151,9 @@ def _compute_fork(
     else:
         kind, label = "modify", new.label
 
-    source = new.src if new is not None else None
+    source = new.src if new is not None and new.label == label else None
+    if source is None and old_label == label:
+        source = sources.get(index)
     return CacheFork(
         kind=kind,
         index=index,
@@ -156,7 +162,7 @@ def _compute_fork(
         sha_before=old_sha,
         sha_after=new.sha if new is not None else None,
         ref_ts=latest_ts,
-        src=source or sources.get(index),
+        src=source,
     )
 
 
@@ -453,7 +459,7 @@ class CacheLedger:
         calls = self._store.recent(MAX_CALLS)
         latest = calls[0] if calls else None
         ref = _find_ref(calls, prefixes)
-        fork = self._fork(wire, prefixes, ref, latest)
+        fork, ref = self._fork(wire, prefixes, ref, latest)
         verdict, expected = _decide(
             ref, fork, cached=cached, has_history=latest is not None, now=stamp
         )
@@ -500,15 +506,15 @@ class CacheLedger:
         prefixes: _PrefixFingerprints,
         ref: CacheCall | None,
         latest: CacheCall | None,
-    ) -> CacheFork | None:
-        """与最近一条调用的分叉事实（前缀延续时一次段列表都不读）。
+    ) -> tuple[CacheFork | None, CacheCall | None]:
+        """返回分叉与可用于判定的参照，前缀延续时只看指纹。
 
         「最新一条调用的段列表就是本次的前缀」⟺ 它的指纹等于本次前 n 段的指纹
         （n = 它的段数）——一次哈希（惰性、多数情况早已算过）就能定案，不必把它的
         分段快照读出来逐段比对。
         """
         if latest is None:
-            return None
+            return None, ref
         ref_length = ref.segment_count if ref is not None else None
         if (
             latest.segment_count <= prefixes.size
@@ -516,6 +522,10 @@ class CacheLedger:
             and (ref_length is None or latest.segment_count >= ref_length)
         ):
             # 前缀延续（或是同一条请求的重放）：没有分叉
-            return None
-        pairs, sources = self._store.latest_segments(latest.fp)
-        return _compute_fork(pairs, sources, segments, ref_length, latest.ts)
+            return None, ref
+        snapshot = self._store.latest_segments(latest.fp)
+        if snapshot is None:
+            # 无法定位分叉，也无法确认参照可延续。
+            return None, None
+        keys, sources = snapshot
+        return _compute_fork(keys, sources, segments, ref_length, latest.ts), ref

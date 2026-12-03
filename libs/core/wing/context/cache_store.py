@@ -1,4 +1,8 @@
-"""缓存账本的 SQL 与快照编码（`cache_call` / `cache_head`）。"""
+# wing/context/cache_store.py
+"""缓存账本的 SQL 与快照编码（`cache_call` / `cache_head`）。
+
+本层不判断 `Database.ready`，库不可用时查询返回空列表、写入返回 False。
+"""
 
 from __future__ import annotations
 
@@ -9,9 +13,13 @@ from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from typing import Any
 
+from wing.common.logger import log
 from wing.db import DIAGNOSTIC_BUSY_TIMEOUT_MS, Database, get_database
 from wing.db.database import Transaction
 from wing.schema import CacheCall, CacheFork, CachePart, CacheSource, canonical_json
+from wing.schema.cache import SegmentKey
+
+_HEAD_VERSION = b"\x01"
 
 _COLUMNS = (
     "id, ts, ts_ms, fp, purpose, model, provider, prompt, cached, "
@@ -169,14 +177,57 @@ class CacheStore:
 
     def latest_segments(
         self, fp: str
-    ) -> tuple[list[tuple[str, str]], dict[int, CacheSource]]:
-        rows = self.database().query(_SELECT_HEAD, (self._session_id, fp))
-        if not rows:
-            return [], {}
-        pairs, sources = json.loads(zlib.decompress(rows[0]["segments"]))
-        return [tuple(pair) for pair in pairs], {
-            int(index): CacheSource(**source) for index, source in sources.items()
-        }
+    ) -> tuple[list[SegmentKey], dict[int, CacheSource]] | None:
+        """按指纹读取有序段键及按段序索引的来源。缺失或损坏时返回 None。
+
+        在记账事务内调用，坏行的删除与后续快照写入一起提交。
+        """
+        try:
+            rows = self.database().query(_SELECT_HEAD, (self._session_id, fp))
+            if not rows:
+                return None
+            blob = rows[0]["segments"]
+            if not isinstance(blob, bytes) or blob[:1] != _HEAD_VERSION:
+                raise ValueError("unknown cache snapshot format")
+            raw_keys, raw_sources = json.loads(zlib.decompress(blob[1:]))
+            if (
+                not isinstance(raw_keys, list)
+                or not raw_keys
+                or not isinstance(raw_sources, dict)
+            ):
+                raise ValueError("invalid cache snapshot shape")
+
+            keys: list[SegmentKey] = []
+            for pair in raw_keys:
+                if (
+                    not isinstance(pair, list)
+                    or len(pair) != 2
+                    or not all(isinstance(value, str) for value in pair)
+                ):
+                    raise ValueError("invalid cache segment key")
+                keys.append((pair[0], pair[1]))
+
+            sources: dict[int, CacheSource] = {}
+            for raw_index, source in raw_sources.items():
+                index = int(raw_index)
+                path, mtime, size = source["path"], source["mtime"], source["size"]
+                if (
+                    not 0 <= index < len(keys)
+                    or not isinstance(path, str)
+                    or (mtime is not None and not isinstance(mtime, str))
+                    or (size is not None and not _is_int(size))
+                ):
+                    raise ValueError("invalid cache segment source")
+                sources[index] = CacheSource(path=path, mtime=mtime, size=size)
+            return keys, sources
+        except (ValueError, TypeError, KeyError, zlib.error) as exc:
+            log.warning(
+                f"cache ledger snapshot unreadable (session={self._session_id}): {exc}"
+            )
+            self.database().execute(
+                _DELETE_HEAD + " AND fp = ?", (self._session_id, fp)
+            )
+            return None
 
     # ── 写 ───────────────────────────────────────
 
@@ -215,13 +266,13 @@ class CacheStore:
         )
 
     def save_head(self, fp: str, segments: Sequence[CachePart]) -> bool:
-        pairs = [(part.label, part.sha) for part in segments]
+        pairs = [part.key for part in segments]
         sources = {
-            index: part.src.to_wire()
+            index: {"path": source.path, "mtime": source.mtime, "size": source.size}
             for index, part in enumerate(segments)
-            if part.src is not None
+            if (source := part.src) is not None
         }
-        snapshot = zlib.compress(
+        snapshot = _HEAD_VERSION + zlib.compress(
             canonical_json([pairs, sources]).encode("utf-8"), level=1
         )
         return self.database().execute(_SAVE_HEAD, (self._session_id, fp, snapshot))

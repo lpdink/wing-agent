@@ -138,7 +138,7 @@ libs/core/wing/
 ├── commands.py                      prompt 命令：元数据注册表 + $ARGUMENTS 展开（无分发）
 ├── db/                              进程级 SQLite 门面（$WING_HOME/core/wing.db：迁移 + 降级 + 跨线程事务；与 store/ 的会话持久化正交）
 │   ├── database.py                  Database（WAL / user_version 迁移 / 跨线程单连接 + 事务 / 打开失败即降级）
-│   └── migrations.py                MIGRATIONS 可追加 tuple + SCHEMA_VERSION（v6 缓存账本改存最新快照）
+│   └── migrations.py                MIGRATIONS 可追加 tuple + SCHEMA_VERSION（v1 审计流水 / v2 wake_trigger / v3 缓存账本 / v4 audit_user_message + session_catalog / v5 用户消息发送方 / v6 缓存账本最新快照与分叉证据）
 ├── audit/                           审计：事件 → wing.db 的 audit_* 追加行（LLM 调用 / 工具调用 / 压缩 / 用户消息；EventBus 订阅，install() 由组合根显式调用）
 │   └── recorder.py                  AuditRecorder — LLM 调用 / 工具调用 / 压缩 / 用户消息各一条 INSERT
 ├── wake/                            会话唤醒（wake_trigger 表 + 事件/时间驱动 + 内置信封；投递经注入的 WakePorts）

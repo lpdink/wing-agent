@@ -73,15 +73,15 @@ provider 满兑现能做到的水位）+ **分叉归因**（第几段、哪个�
   参照指纹和 verdict。分叉行另存位点、估算代价和 `--why` 的两侧 sha、对照时刻、来源文件事实。
   端点只读这个窗口，summary 和依赖窗口的 compact 归因仍实时派生。
 - `cache_head` 每个会话只保存最近一次调用的快照。按会话键覆盖写入，指纹用于核对快照与调用的对应关系。
-  快照是 zlib 压缩的 JSON，包含有序 `(label, sha)` 和稀疏的 `src`（以段序为键）。只有需要逐段
-  比较时才解码。参照已经通过指纹验证为本次调用的前缀，估算 `tokens_lost` 时直接使用本次
-  分段里对应前缀的 `chars`。
+  快照以一个版本字节开头，当前为 `0x01`，后接 zlib 打包的 JSON `[段键列表, 来源映射]`。
+  段键为有序 `(label, sha)`，`src` 以段序为键。只有需要逐段比较时才解码。参照已通过指纹验证为本次
+  调用的前缀，估算 `tokens_lost` 时直接使用本次分段里对应前缀的 `chars`。
 - 一次记账在 `BEGIN IMMEDIATE` 内选参照、计算分叉、追加调用行、更新快照并裁剪调用窗口。
-  任一语句失败则整体回滚。每次压缩当前快照，内容逐字节相同的重试跳过覆盖。记账和端点读账本都在线程池里执行，
-  记账等写锁的预算为 250 ms。调用失败时按现有 best-effort 语义降级。
-- v6 把原来的两张表原样封存为 `cache_call_v3` 和 `cache_segment_v3`，新窗口从空开始。
-  升级只改 schema，旧行留在库中，文件大小不会因升级下降。当前代码的查询、裁剪与会话清理
-  只作用于活跃表。库打不开或无法升级时沿用 `Database` 的降级语义。
+  任一语句失败则整体回滚。编码后的快照字节完全相同时跳过覆盖。记账和端点读账本都在线程池里执行，
+  记账等写锁的预算为 250 ms。库打不开或无法升级时沿用 `Database` 的降级语义。
+- v6 原地保留 `cache_call` 的调用窗口和索引。六个证据列在已有行上为 `null`，
+  分叉证据从升级后的记录开始保存。旧 `cache_segment` 原样封存为 `cache_segment_v3`，
+  `cache_head` 从空开始。查询、裁剪与会话清理仅访问活跃表。
 
 **容量**
 
@@ -89,11 +89,21 @@ provider 满兑现能做到的水位）+ **分叉归因**（第几段、哪个�
 可选的来源事实。原结构每次上下文增长都得到新指纹，要重复写入整个前缀。在 200 条窗口填满前，
 增长形态可达到 `O(轮数²)`，填满后仍有最多 200 份历史段列表。
 
-基线库中，`cache_segment` 占约 437 MiB（约 326 万行），已有审计等数据也计入约 585 MiB 的整库。
-以同一台机器稍后的只读样本估算增量格式，234 个会话的最新调用合计 43,281 段，编码后共 1.50 MiB，
-在空 SQLite 中保存这些快照约占 1.95 MiB（含页开销）。基线头部会话从 161,097 条历史段（约 21 MiB）
-降到一份约 19 KiB 的最新快照（压缩数据大小）。调用行仍受 200 条窗口限制，头部会话与整库的
-数字均为相同数据按新格式记账的量级，原库封存数据仍占原有空间。
+运行合成增长会话可复现容量和耗时。脚本使用临时库，输出连接关闭后的 `wing.db` 字节数。
+在升级前后的代码上用相同脚本与参数比较，或在同一版本上逐步增加 `--calls`。
+
+```bash
+uv run python scripts/dev/bench_cache_ledger.py --calls 200 --per-round 2
+```
+
+封存的 `cache_segment_v3` 仍占原有空间。要回收这部分空间，先停止网关并备份数据库，再删除封存表并整理数据库。
+`DROP` 后只能从备份恢复被删除的段行。`VACUUM` 需要额外临时磁盘空间。
+
+```bash
+db="${WING_HOME:-$HOME/.wing}/core/wing.db"
+backup_dir=$(mktemp -d "$HOME/wing-db-backup.XXXXXX")
+cp -p "$db"* "$backup_dir/" && sqlite3 -bail "$db" 'DROP TABLE cache_segment_v3; VACUUM;'
+```
 
 ### 三档 rate（`GET /api/session/cache` 的 `summary`）
 
@@ -132,11 +142,11 @@ provider_debt_rate = Σ max(0, expected - cached)
 | `hit` | 参照存在且 `cached >= ref.prompt` | 什么都不用做 |
 | `block_granularity` | 参照存在且 `0 < ref.prompt - cached <= tol` | 什么都不用做（缓存按块兑现，见下） |
 | `provider_underdelivered` | 参照存在且 `cached < ref.prompt - tol` | **报 bug**：前缀没变而 provider 没兑现，本地无所作为 |
-| `prefix_broken` | 前缀没能延续（存在 fork）——优先级高于其余 | 看 `forks` 那行的 `blame` / `avoidable` |
+| `prefix_broken` | 前缀未延续，或慢路径缺少可比较的快照 | 有分叉证据时查看 `forks` 的 `blame` / `avoidable` |
 | `cold_expired` | 参照调用超过 72 小时 | 什么都不用做（常量，不可调） |
 
 `tol = max(256, ceil(0.02 × ref.prompt))`。优先级：`cold_expired` > `prefix_broken` > 其余；
-有 fork 一律 `prefix_broken` 且 `expected = null`。
+有 fork 时 `expected = null`。
 
 块粒度为什么不算 provider 的错：缓存按块兑现，差一个块的 token 数和块大小有关，provider
 无权「部分兑现」。连续多轮都贴 `tol` 上限说明块很大——想知道确切块大小只能去 provider 侧核对。
@@ -175,12 +185,12 @@ provider_debt_rate = Σ max(0, expected - cached)
 - `tokens_lost = round(ref.prompt × (1 - chars_before / ref_total_chars))`，**估算值**，
   展示必须带 `≈`；无参照时 `null`。
 - `detail`（`forks[].detail`）随分叉行保存。
-  - `path` / `mtime` / `size` 取该位点的新侧 `src`，新侧缺失时取旧侧。来源事实跟随具体调用，
-    文件内容相同而元数据有更新时，后续比较可以看到更新后的事实。
+  - `path` / `mtime` / `size` 只取与分叉 `label` 相同的段。新侧优先，同名修改时可回落到旧侧。
+    删除时可用被删段的来源，新插入的段仅用自身来源。来源事实跟随具体调用。
   - `sha_before` / `sha_after` 是记录时对照调用和本次调用在分叉位点的 sha。
     某侧到达段列表末尾时，该侧的 sha 为 `null`。参照是本次的前缀，在同一位点无法提供不同的 sha。
-  - `ref_ts` 是记录时对照调用的时刻。对照调用滚出窗口后，分叉行仍保留 `sha_before`、`ref_ts` 和来源。
-    跨窗口的 `compact` 归因仍可退化为 `composition`。
+  - `ref_ts` 是记录时对照调用的时刻。新分叉总会保存该值，对照调用滚出窗口后仍可显示。
+    升级保留的旧分叉证据为 `null`。跨窗口的 `compact` 归因仍可退化为 `composition`。
 
 ## 3. 降级
 
@@ -191,6 +201,7 @@ provider_debt_rate = Σ max(0, expected - cached)
 | 会话还没调用过 / 库里没有行 / 会话不存在 / 会话已归档 | 端点 200 + 空 `forks` / `calls` + `summary` 计数 0、三 rate `null` | 显示「还没数据」（`—`），**不要**显示 0%，也不要当错误处理 |
 | 库打不开 / 降级（`ready=False`） | 查询返回空列表 → 端点 200 + 空账本；日志里是打开失败那一条 ERROR（`grep 'wing.db' <wing_*.log>`） | 不用管；库恢复后下一次调用会重建 |
 | 记账没落库（写失败 / 库降级） | 只 WARNING，本轮 LLM 调用照常返回（无 `cache_*` 字段） | 不用管；磁盘 / 权限 / 库文件问题在日志里 |
+| 快照缺失或损坏，且指纹快路径无法确认前缀延续 | 记为 `prefix_broken`、`expected=null`，该次调用没有分叉行。坏快照会记录 WARNING 并删除，本次成功记账后生成新快照 | 升级后首次需要比较快照时也适用。指纹能确认前缀延续的调用仍按正常规则判定 |
 | 旧版本写下的 `<session-dir>/cache_ledger.json` | 不再读、也不删（文件留在原地，内容停在升级那一刻） | 想清掉就自己删；它已经与当前账本无关 |
 | `memory` 后端（建会话时 `backend: memory`，不是配置字段） | 账本行仍写进程级 `wing.db`（与审计行同口径），只是会话本身不落盘；**端点**仍要能解析到会话才读得到（进程重启后 memory 会话不在内存里 → 空报告），直接查库能看到行 | 想跨重启读就用 `sqlite3` 查库，别指望端点 |
 | 端点 404 | 运行中的网关**没有这个路由**（旧二进制 / 另一个 gateway 可执行文件） | 换当前 checkout 的网关；`wing cache` 的 404 只有这一个含义 |
@@ -200,7 +211,7 @@ provider_debt_rate = Σ max(0, expected - cached)
 | 症状 | 先看哪里 |
 |---|---|
 | 命中率突然掉 0%，`forks` 有一行 `rules:<path>` | 该文件是否刚被改 / 被别的工具重写：`wing cache <sid> --why <ts>` 看 `mtime` / `size` / `sha_before → sha_after`。`avoidable=YES` → 我能避免（改内容前先想清楚会碎前缀） |
-| 0% 但 `forks` 为空 | 看 `calls` 末尾的 `verdict`：`provider_underdelivered` → 报 bug；`block_granularity` → 只是块粒度，什么都不用做；`cold` → 首调用 |
+| 0% 但 `forks` 为空 | 看 `calls` 末尾的 `verdict`：`provider_underdelivered` → 报 bug；`block_granularity` → 只是块粒度，什么都不用做；`cold` → 首调用。`prefix_broken` 但无分叉行时，检查上一份快照是否缺失或损坏 |
 | 每轮都出现 `tools:…` 分叉 | 有东西在改工具集（编排器调 `/api/session/update`、hook、前端面板）。每次热切换都会冻结声明集 + 注入 reminder，前缀必然碎 |
 | `history:…` 分叉后跟 `compact` 归因 | 压缩的必然代价，不用追 |
 | `history:…` 分叉但没压缩 | 链拓扑变了（rewind / fork / steer）——回看那一轮的会话操作 |
@@ -230,9 +241,16 @@ sqlite3 ~/.wing/core/wing.db "SELECT id, ts, prompt, cached, expected, verdict F
 sqlite3 ~/.wing/core/wing.db "SELECT ts, fork_kind, fork_index, fork_label, fork_segments_affected,
                                       fork_tokens_lost FROM cache_call
                                WHERE session_id='<sid>' AND fork_kind IS NOT NULL ORDER BY id DESC"
-# 最新分段快照的压缩字节数
+# 最新分段快照的编码字节数
 sqlite3 ~/.wing/core/wing.db "SELECT fp, length(segments) AS snapshot_bytes FROM cache_head
                                WHERE session_id='<sid>'"
+```
+
+查看最新分段时，用 `hex(segments)` 导出版本字节和 zlib 内容，再解码为 JSON。
+
+```bash
+sqlite3 -readonly "${WING_HOME:-$HOME/.wing}/core/wing.db" "SELECT hex(segments) FROM cache_head WHERE session_id='<sid>'" |
+  python3 -c 'import json, sys, zlib; blob = bytes.fromhex(sys.stdin.read()); assert blob[:1] == b"\x01", "missing or unknown cache snapshot"; print(json.dumps(json.loads(zlib.decompress(blob[1:])), ensure_ascii=False, indent=2))'
 ```
 
 ## 5. 已知边界
@@ -262,6 +280,24 @@ sqlite3 ~/.wing/core/wing.db "SELECT fp, length(segments) AS snapshot_bytes FROM
 
 ## 6. 回滚
 
-账本是请求旁路，升级只改 `wing.db` 的账本 schema 和活跃窗口。
-回退到只认识 v5 或更早 schema 的网关时，现有 `SchemaVersionTooNew` 会让整库降级，
-审计和唤醒也会暂停写入。需要回退且要继续使用进程级数据库时，使用升级前的数据库备份。
+旧网关只认识 v5 或更早的 schema。用旧网关打开 v6 库会触发 `SchemaVersionTooNew`，
+审计、唤醒和账本都会随整库降级。可以保留新网关，或先停止网关，再按以下步骤备份和回退。
+
+升级前备份主库和现有的旁文件，并记下命令输出的备份目录。
+
+```bash
+db="${WING_HOME:-$HOME/.wing}/core/wing.db"
+backup_dir=$(mktemp -d "$HOME/wing-db-pre-v6.XXXXXX")
+cp -p "$db"* "$backup_dir/" && printf '%s\n' "$backup_dir"
+```
+
+回退时，先把升级后的库文件和旁文件一起移走。若要保留升级前的审计、唤醒与账本数据，
+在启动旧网关前将备份目录中的 `wing.db*` 一起复制回原目录。原目录留空时，旧网关会新建空库。
+
+```bash
+db="${WING_HOME:-$HOME/.wing}/core/wing.db"
+archive_dir=$(mktemp -d "$HOME/wing-db-v6.XXXXXX")
+mv "$db"* "$archive_dir/"
+# 要恢复旧库时，将下行路径换成升级前记录的备份目录。
+# cp -p /path/to/wing-db-pre-v6.XXXXXX/wing.db* "$(dirname "$db")/"
+```

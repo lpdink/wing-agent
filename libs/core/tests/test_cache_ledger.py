@@ -15,6 +15,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal, cast
@@ -795,7 +796,10 @@ class TestForkDetailSides:
         assert fork["detail"]["ref_ts"] == calls[1]["ts"]
         assert calls[1]["ts"] != calls[2]["ts"]
 
-    def test_removal_uses_the_latest_source_even_after_an_identical_retry(self):
+    @pytest.mark.parametrize("replaces_rule", [False, True])
+    def test_fork_source_matches_its_label_after_an_identical_retry(
+        self, replaces_rule: bool
+    ):
         ledger = CacheLedger("s-touch")
         base = parts("system:base")
         for minute in (1, 2):
@@ -813,9 +817,10 @@ class TestForkDetailSides:
                 )
                 is not None
             )
+        replacement = parts("history:replacement:user") if replaces_rule else []
         assert (
             ledger.record(
-                base,
+                [*base, *replacement],
                 purpose="main",
                 model="m",
                 provider="p",
@@ -826,6 +831,14 @@ class TestForkDetailSides:
             is not None
         )
         fork = ledger.report()["forks"][0]
+        if replaces_rule:
+            assert fork["kind"] == "insert"
+            assert fork["label"] == replacement[0].label
+            assert fork["detail"]["path"] is None
+            assert fork["detail"]["mtime"] is None
+            assert fork["detail"]["size"] is None
+            return
+
         assert fork["kind"] == "remove"
         assert fork["detail"] == {
             "path": "/r.md",
@@ -896,11 +909,16 @@ class TestRingBound:
     def test_identical_calls_reuse_the_snapshot(self):
         ledger = CacheLedger("dedup")
         base = parts("system:base", "tools:Bash")
-        for _ in range(5):
-            ledger.record(
-                base, purpose="main", model="m", provider="p", prompt=100, cached=0
+        for writes in (2, 1):
+            before = db_rows("SELECT total_changes()")[0][0]
+            assert (
+                ledger.record(
+                    base, purpose="main", model="m", provider="p", prompt=100, cached=0
+                )
+                is not None
             )
-        assert len(recorded_calls("dedup")) == 5
+            assert db_rows("SELECT total_changes()")[0][0] - before == writes
+        assert len(recorded_calls("dedup")) == 2
         heads = db_rows("SELECT fp FROM cache_head WHERE session_id = ?", ("dedup",))
         assert [row["fp"] for row in heads] == [fingerprint(base)]
         assert _segments_of("dedup", fingerprint(base)) == [part.label for part in base]
@@ -954,6 +972,65 @@ class _FailingDelete:
 
 
 class TestBestEffort:
+    @pytest.mark.parametrize(
+        "blob",
+        [
+            None,
+            b"\x01bad-zlib",
+            b"\x02" + zlib.compress(b"[]"),
+            b"\x01" + zlib.compress(b"[[[1,2]],{}]"),
+        ],
+        ids=["missing", "corrupt", "unknown-version", "bad-shape"],
+    )
+    def test_unreadable_snapshot_recovers_without_claiming_a_hit(
+        self, blob, wing_warnings
+    ):
+        session_id = "recover-head"
+        ledger = CacheLedger(session_id)
+        database = get_database()
+        base = parts("system:base")
+        old = base + parts("history:old:user")
+        new = base + parts("history:new:user")
+        for segments in (base, old):
+            assert (
+                ledger.record(
+                    segments,
+                    purpose="main",
+                    model="m",
+                    provider="p",
+                    prompt=100,
+                    cached=100,
+                )
+                is not None
+            )
+        if blob is None:
+            assert database.execute(
+                "DELETE FROM cache_head WHERE session_id = ?", (session_id,)
+            )
+        else:
+            assert database.execute(
+                "UPDATE cache_head SET segments = ? WHERE session_id = ?",
+                (blob, session_id),
+            )
+        before = db_rows("SELECT total_changes()")[0][0]
+        observation = ledger.record(
+            new, purpose="main", model="m", provider="p", prompt=150, cached=100
+        )
+        assert observation is not None
+        assert observation.verdict == "prefix_broken"
+        assert observation.expected is None and observation.diverged == ""
+        assert len(recorded_calls(session_id)) == 3
+        assert ledger.report()["forks"] == []
+        assert _segments_of(session_id, fingerprint(new)) == [
+            part.label for part in new
+        ]
+        assert db_rows("SELECT total_changes()")[0][0] - before == (
+            2 if blob is None else 3
+        )
+        assert any("cache ledger snapshot unreadable" in m for m in wing_warnings) == (
+            blob is not None
+        )
+
     def test_write_failure_returns_none_and_warns(self):
         ledger = CacheLedger("boom", database=_ExplodingDatabase())  # ty: ignore[invalid-argument-type]
         assert (
@@ -1637,8 +1714,8 @@ def _loop_for(cm: ContextManager) -> ReActLoop:
 
 
 def _segments_of(session_id: str, fp: str) -> list[str]:
-    pairs, _ = CacheStore(session_id).latest_segments(fp)
-    return [label for label, _sha in pairs]
+    snapshot = CacheStore(session_id).latest_segments(fp)
+    return [] if snapshot is None else [label for label, _sha in snapshot[0]]
 
 
 class TestLiveMetricsAndCompact:

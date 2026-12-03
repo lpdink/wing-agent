@@ -89,6 +89,9 @@ def fingerprint(segments: Sequence["CachePart"]) -> str:
 
 # ── 段落 ──────────────────────────────────────────────────────────────────
 
+SegmentKey = tuple[str, str]
+"""前缀比较使用的 (label, sha)。"""
+
 
 @dataclass(frozen=True)
 class CacheSource:
@@ -101,9 +104,6 @@ class CacheSource:
     path: str
     mtime: str | None = None
     size: int | None = None
-
-    def to_wire(self) -> dict[str, Any]:
-        return {"path": self.path, "mtime": self.mtime, "size": self.size}
 
 
 @dataclass(frozen=True)
@@ -118,15 +118,9 @@ class CachePart:
     chars: int
     src: CacheSource | None = None
 
-    def to_wire(self) -> dict[str, Any]:
-        wire: dict[str, Any] = {
-            "label": self.label,
-            "sha": self.sha,
-            "chars": self.chars,
-        }
-        if self.src is not None:
-            wire["src"] = self.src.to_wire()
-        return wire
+    @property
+    def key(self) -> SegmentKey:
+        return self.label, self.sha
 
     @classmethod
     def text(cls, label: str, text: str, src: CacheSource | None = None) -> "CachePart":
@@ -147,7 +141,10 @@ class CachePart:
 
 @dataclass(frozen=True)
 class CacheFork:
-    """前缀分叉事实；`tokens_lost` 是**估算值**。"""
+    """前缀分叉事实与代价估算。
+
+    两侧 SHA、对照调用的时刻和来源文件随分叉行保存，裁剪对照调用后仍可投影。
+    """
 
     kind: str
     index: int
