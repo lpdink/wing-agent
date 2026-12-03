@@ -296,7 +296,9 @@ async def test_unwritable_metadata_degrades_to_in_process_state(probe: Probe) ->
     metadata_path.rmdir()
     assert (await session.chat("recovered")).data["result"] == "recovered"
     # 标题仍是第一条真正送出的消息（失败那条没有顶掉它）。
-    assert probe.history(session).metadata()["session_name"] == "seed"
+    metadata = probe.history(session).metadata()
+    assert metadata is not None
+    assert metadata["session_name"] == "seed"
     assert metadata_path.is_file()
 
 

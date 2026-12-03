@@ -55,7 +55,6 @@ SUMMARY_TEXT = "Task: keep going. State: two turns done."
 SUMMARY_TURN_TEXT = f"<summary>{SUMMARY_TEXT}</summary>"
 
 #: 不合法压缩响应：没有 ``<summary>`` 标签 → 提取失败 → 后台压缩记 failed。
-BROKEN_SUMMARY_TEXT = "I would rather summarize in prose without the required tag."
 
 
 def _usage(prompt: int, completion: int = 5) -> Usage:

@@ -145,14 +145,14 @@ def render(payload: dict[str, Any], run_url: str | None) -> str:
     if base is None:
         out.append(
             f"本 PR `{_short(head.get('sha'))}` —— probe 场景集跑了一遍，"
-            "只计**网关子进程**的执行面（`wing` + `wing_sdk`）。"
+            "统计网关 `wing` 和参与场景的 `wing_sdk`。"
             "本轮没有对比：基线侧还没有采集链路（见「注意」）。"
         )
     else:
         out.append(
             f"基线 `{_short(base.get('sha'))}`（{base.get('ref', 'merge-base')}） "
             f"vs 本 PR `{_short(head.get('sha'))}` —— 两侧各跑一遍 probe 场景集，"
-            "只计**网关子进程**的执行面（`wing` + `wing_sdk`）。"
+            "统计网关 `wing` 和参与场景的 `wing_sdk`。"
         )
     out += ["", "### 总量", ""]
     if base is None:

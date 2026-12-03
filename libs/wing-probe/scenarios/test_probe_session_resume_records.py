@@ -120,7 +120,9 @@ async def test_append_system_prompt_survives_a_template_switch(probe: Probe) -> 
     probe.register(DEFAULT_MODEL, Turn.of(text="after"))
     session = await probe.session(model=MODEL, append_system_prompt=APPEND_MARKER)
     await session.chat("before")
-    assert APPEND_MARKER in probe.request(MODEL, index=0).context().system
+    before = probe.request(MODEL, index=0).context().system
+    assert before is not None
+    assert APPEND_MARKER in before
 
     # 声明第二个模板（同一模型、不同系统提示词），热重载后切过去。
     config_path = probe.env.config_path
@@ -140,6 +142,7 @@ async def test_append_system_prompt_survives_a_template_switch(probe: Probe) -> 
 
     assert (await session.chat("after")).data["result"] == "after"
     system = probe.request(DEFAULT_MODEL, index=0).context().system
+    assert system is not None
     assert "ALT PROMPT" in system, system
     # 会话级追加文本跨模板切换保留（否则前缀身份被切碎）。
     assert APPEND_MARKER in system, system

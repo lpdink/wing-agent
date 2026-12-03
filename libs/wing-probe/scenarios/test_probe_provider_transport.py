@@ -30,7 +30,6 @@ from wing_probe.driver import DriverHttpError
 
 OPENAI_MODEL = "probe/transport-openai"
 ANTHROPIC_MODEL = "probe/transport-anthropic"
-TIMEOUT_MODEL = "probe/transport-timeout"
 BACKOFF_MODEL = "probe/transport-backoff"
 BACKOFF_ANTHROPIC_MODEL = "probe/transport-backoff-anthropic"
 TOTAL_TIMEOUT_MODEL = "probe/transport-total-timeout"

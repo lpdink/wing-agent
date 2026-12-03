@@ -35,7 +35,6 @@ SLOW_TEXT = "slow turn streaming its way through"
 SLOW_CHUNK = 2
 SLOW_DELAY = 0.06
 
-FIRST_RESULT = "first result"
 SECOND_RESULT = "second result"
 
 

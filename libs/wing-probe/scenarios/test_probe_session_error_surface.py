@@ -247,7 +247,9 @@ async def test_invalid_inputs_are_400_not_500(probe: Probe) -> None:
     )
     assert "too many tags" in payload["detail"], payload
     # 拒绝是原子的：一条都没落盘。
-    assert session.history.metadata().get("tags") in (None, [], {})
+    metadata = session.history.metadata()
+    assert metadata is not None
+    assert metadata.get("tags") in (None, [], {})
 
     # ⑥ 非法 UTF-8（孤立代理字符）在三处闸门上都回 400：
     #    JSON 本身合法（\ud800 是合法转义），落盘 / 入请求体才会炸。
@@ -305,7 +307,9 @@ async def test_create_or_adopt_keeps_the_first_lineage(probe: Probe) -> None:
     assert adopted["session_id"] == first.session_id, adopted
     assert adopted["parent_session_id"] is None, adopted
     # 收养不写盘、不改链：还是同一个会话（同一份历史，链上没有新记录）。
-    assert first.history.metadata().get("parent_session_id") is None
+    metadata = first.history.metadata()
+    assert metadata is not None
+    assert metadata.get("parent_session_id") is None
     assert len(first.history.messages()) == 2, first.history.describe()
 
 

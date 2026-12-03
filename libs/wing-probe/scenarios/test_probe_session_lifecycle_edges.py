@@ -82,7 +82,9 @@ async def test_terminal_resolves_a_cold_session_workspace(probe: Probe) -> None:
     probe.register(MODEL, Turn.of(text="reply"))
     session = await probe.session(model=MODEL)
     await session.chat("hello")
-    workspace = session.history.metadata()["workspace"]
+    metadata = session.history.metadata()
+    assert metadata is not None
+    workspace = metadata["workspace"]
     http = probe.driver_required.http
     # 加载中的会话：workspace 取自 live 会话本身（不读盘）。
     live_terminal = await http.request(

@@ -296,6 +296,7 @@ async def test_hooks_modify_chain_skip_and_survive_broken_files(probe: Probe) ->
     user_message = first.messages[0].content
     assert user_message == "hooked: run the tool (async)", user_message
     # ② before_session_start：同步 handler 的副作用生效、async 与抛异常的都被跳过。
+    assert first.system is not None
     assert "<probe-hook>created</probe-hook>" in first.system, first.system
     assert "<async-hook>must-not-appear</async-hook>" not in first.system, first.system
     # ③ before_tool_call 就地改写参数：工具真的执行了改后的命令。

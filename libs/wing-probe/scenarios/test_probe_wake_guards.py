@@ -181,7 +181,7 @@ async def test_create_guards_reject_bad_combinations(probe: Probe) -> None:
     ]
     for body, fragment in cases:
         with pytest.raises(DriverHttpError) as failure:
-            await http.create_wake(**body)
+            await http.request("POST", "/api/wake/create", body=body)
         assert failure.value.status == 400, (body, failure.value.call.render())
         detail = failure.value.call.response.get("detail", "")
         assert fragment in detail, (body, detail)
@@ -198,7 +198,7 @@ async def test_create_guards_reject_bad_combinations(probe: Probe) -> None:
         },
     ):
         with pytest.raises(DriverHttpError) as failure:
-            await http.create_wake(**body)
+            await http.request("POST", "/api/wake/create", body=body)
         assert failure.value.status == 422, (body, failure.value.call.render())
 
     # 一条都没落库，也没有会话因为非法登记被物化
@@ -237,7 +237,7 @@ async def test_unresolvable_and_archived_sessions_are_404(probe: Probe) -> None:
         ),
     ):
         with pytest.raises(DriverHttpError) as failure:
-            await http.create_wake(**body)
+            await http.request("POST", "/api/wake/create", body=body)
         assert failure.value.status == 404, failure.value.call.render()
         detail = failure.value.call.response.get("detail", "")
         assert field in detail and "not found" in detail, detail
@@ -270,7 +270,7 @@ async def test_unresolvable_and_archived_sessions_are_404(probe: Probe) -> None:
         ),
     ):
         with pytest.raises(DriverHttpError) as failure:
-            await http.create_wake(**body)
+            await http.request("POST", "/api/wake/create", body=body)
         assert failure.value.status == 404, failure.value.call.render()
         detail = failure.value.call.response.get("detail", "")
         assert field in detail and "archived" in detail, detail
