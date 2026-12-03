@@ -28,9 +28,13 @@ capacity-selftest:
 run:
 	cargo run
 
+# 装进用户当下在用的环境。假设：PATH 上有 pip，且 ~/.cargo/bin 在 PATH 上。
+# uv 管理的 .venv 不带 pip——那个环境走 uv sync，不是这个入口。
 install:
-	cd crates/wing && maturin develop --release
-	uv sync
+	@command -v pip >/dev/null 2>&1 || { echo "make install: pip not found on PATH; this target installs into your active environment (for a uv-managed venv use uv sync)"; exit 1; }
+	pip install libs/core
+	cargo install --path crates/wing --locked
+	@echo "installed: wing-gateway=$$(command -v wing-gateway || echo MISSING-on-PATH) wing=$$(command -v wing || echo MISSING-on-PATH)"
 
 # ── 统一入口（Python + Rust）─────────────────────────────────
 

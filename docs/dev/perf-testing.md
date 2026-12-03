@@ -172,7 +172,8 @@ git -C <repo> worktree remove --force target/perf/base && rm -rf target/perf
 退出码：`0` = 全部测量成功；非 `0` = 有 `failures[]`（CI 视为基础设施故障）。suite 超时 /
 构建失败 / 输出不合契约都进 `failures[]`，其余测量继续。`--prepare` 的 uv 命令是
 `uv sync --frozen --no-install-package wing-cli`（跳过 maturin；本地若要 venv 里的 `wing`
-脚本，自己跑一次 `uv sync --frozen`）。
+脚本，自己跑一次 `uv sync --frozen`——装的是 dev 构建，仅供联调，性能测量一律用
+`target/release/wing`）。
 
 ## 4. 加东西的约定
 

@@ -59,7 +59,7 @@ uv run python scripts/ci/sticky_comment.py --repo owner/repo --pr 42 \
 `cargo build --release -p wing` + uv；gateway 只需 uv。uv 一律
 `uv sync --frozen --no-install-package wing-cli`（跳过 maturin 编译——套件只用
 `wing-gateway` 与 `target/release/wing`）；本地若要 venv 里的 `wing` 脚本，自己跑一次
-`uv sync --frozen`。
+`uv sync --frozen`（dev 构建，仅供联调，性能不代表发布版）。
 
 ## side.json（契约 §1）
 
