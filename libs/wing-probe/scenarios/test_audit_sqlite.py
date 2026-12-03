@@ -17,6 +17,9 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 from wing_probe import Probe, ToolCall, Turn, Usage, read_only_connect
@@ -123,3 +126,73 @@ async def test_unopenable_database_does_not_break_the_gateway(probe: Probe) -> N
         path.read_text(encoding="utf-8", errors="replace") for path in logs
     )
     assert "wing.db disabled" in text
+
+
+@pytest.mark.probe_env(models=[DEGRADED_MODEL])
+@pytest.mark.asyncio
+async def test_newer_database_schema_stays_intact_in_degraded_mode(
+    probe: Probe,
+) -> None:
+    await probe.env.kill_gateway()
+    path = probe.env.wing_home / "core" / "wing.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA user_version = 1000000")
+        db.execute("CREATE TABLE future_audit (payload TEXT NOT NULL)")
+        db.execute("INSERT INTO future_audit VALUES (?)", ("keep this future record",))
+
+    await probe.restart_gateway()
+    probe.register(
+        DEGRADED_MODEL,
+        Turn.of(text="still operational", usage=Usage(prompt_tokens=10)),
+    )
+    session = await probe.session(model=DEGRADED_MODEL)
+    assert (await session.chat("after startup")).data["subtype"] == "success"
+    usage = await probe.driver_required.http.request("GET", "/api/usage")
+    assert usage["totals"]["llm_calls"] == 0
+    with closing(read_only_connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1000000
+        assert db.execute("SELECT payload FROM future_audit").fetchone()[0] == (
+            "keep this future record"
+        )
+        assert db.execute("SELECT COUNT(*) FROM audit_llm_call").fetchone()[0] == 0
+
+
+@pytest.mark.probe_env(models=[AUDIT_MODEL])
+@pytest.mark.asyncio
+async def test_cache_write_error_rolls_back_without_losing_audit(probe: Probe) -> None:
+    path = probe.env.wing_home / "core" / "wing.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TRIGGER reject_cache_head BEFORE INSERT ON cache_head "
+            "BEGIN SELECT RAISE(ABORT, 'cache snapshot rejected'); END"
+        )
+
+    probe.register(
+        AUDIT_MODEL,
+        Turn.of(text="first reply", usage=Usage(prompt_tokens=21)),
+        Turn.of(text="second reply", usage=Usage(prompt_tokens=42)),
+    )
+    session = await probe.session(model=AUDIT_MODEL)
+    assert (await session.chat("while cache storage fails")).data[
+        "subtype"
+    ] == "success"
+    session.watch.assert_never("error")
+
+    http = probe.driver_required.http
+    scope = {"session_id": session.session_id}
+    report = await http.request("GET", "/api/session/cache", params=scope)
+    assert report["calls"] == []
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("SELECT COUNT(*) FROM cache_call").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM cache_head").fetchone()[0] == 0
+        assert db.execute("SELECT prompt_tokens FROM audit_llm_call").fetchall() == [
+            (21,)
+        ]
+        db.execute("DROP TRIGGER reject_cache_head")
+
+    assert (await session.chat("after removing the fault")).data["subtype"] == "success"
+    report = await http.request("GET", "/api/session/cache", params=scope)
+    [call] = report["calls"]
+    assert (call["prompt"], call["verdict"]) == (42, "cold")
+    usage = await http.request("GET", "/api/usage", params=scope)
+    assert (usage["totals"]["llm_calls"], usage["totals"]["prompt_tokens"]) == (2, 63)

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -187,3 +188,75 @@ async def test_workspace_file_api(probe: Probe) -> None:
         params={"path": str(base / "dangling.md")},
     )
     assert dangling.status == 404
+
+
+@pytest.mark.asyncio
+async def test_workspace_head_and_non_regular_entries(probe: Probe) -> None:
+    http = probe.driver_required.http
+    base = probe.workspace
+    fifo = base / "named-pipe"
+    os.mkfifo(fifo)
+    data = b"\x00\x01\x02\x03"
+    (base / "data.unknownwingext").write_bytes(data)
+    (base / "subdir").mkdir()
+    os.symlink("loop", base / "loop")
+
+    path = f"{base}/subdir/../data.unknownwingext"
+    stat = await http.request("GET", "/api/workspace/stat", params={"path": path})
+    assert stat["path"] == str(base / "data.unknownwingext")
+    assert stat["mime"] is None
+    head, body = await http.request_raw(
+        "HEAD", "/api/workspace/read", params={"path": path}
+    )
+    assert (head.status, body) == (200, b"")
+    assert head.response_headers["content-length"] == str(len(data))
+    assert head.response_headers["content-type"] == "application/octet-stream"
+    assert head.response_headers["accept-ranges"] == "bytes"
+    assert head.response_headers["x-content-type-options"] == "nosniff"
+    assert "content-security-policy" not in head.response_headers
+
+    pipe = await http.request("GET", "/api/workspace/stat", params={"path": str(fifo)})
+    assert (pipe["type"], pipe["size"], pipe["mime"]) == ("other", None, None)
+    empty_page = await http.request(
+        "GET", "/api/workspace/list", params={"path": str(base), "offset": 100}
+    )
+    assert empty_page == {
+        "path": str(base),
+        "entries": [],
+        "total": 4,
+        "next_offset": None,
+    }
+    for operation, target, status, detail in (
+        ("list", base / "missing", 404, "directory not found"),
+        ("list", base / "data.unknownwingext", 400, "not a directory"),
+        ("list", base / "loop", 400, "cannot list directory"),
+        ("read", fifo, 400, "not a regular file"),
+        ("read", base / "loop", 400, "cannot read"),
+        ("stat", base / "loop" / "child", 400, "cannot stat"),
+        ("stat", base / "bad\x00name", 400, "NUL byte"),
+    ):
+        error = await _failed(
+            http, "GET", f"/api/workspace/{operation}", params={"path": str(target)}
+        )
+        assert error.status == status
+        assert detail in error.response["detail"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses a non-UTF-8 Linux file name")
+@pytest.mark.asyncio
+async def test_workspace_listing_omits_non_utf8_names(probe: Probe) -> None:
+    base = os.fsencode(probe.workspace)
+    with open(base + b"/\xff", "wb") as f:
+        f.write(b"file")
+    os.symlink(b"\xff", base + b"/alias")
+    body = await probe.driver_required.http.request(
+        "GET", "/api/workspace/list", params={"path": str(probe.workspace)}
+    )
+    assert body["total"] == 1
+    [entry] = body["entries"]
+    assert (entry["name"], entry["type"], entry["symlink_target"], entry["broken"]) == (
+        "alias",
+        "symlink",
+        None,
+        False,
+    )

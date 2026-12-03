@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -134,3 +135,59 @@ async def test_compact_and_release_logs_carry_session(probe: Probe) -> None:
     content = await _wait_for_lines(probe, evict_line)
     assert compact_line.search(content), content
     assert evict_line.search(content), content
+
+
+@pytest.mark.probe_env(models=[LOG_MODEL], hooks=["hooks/*.py"])
+@pytest.mark.asyncio
+async def test_gateway_prunes_old_logs_and_records_unhandled_hook_callback(
+    probe: Probe,
+) -> None:
+    await probe.env.kill_gateway()
+    logs = _daily_log(probe).parent
+    stale = logs / "wing_2000-01-01.log"
+    malformed = logs / "wing_2000-02-30.log"
+    yesterday = date.today() - timedelta(days=1)
+    retained = logs / f"wing_{yesterday}.log"
+    for path in (stale, malformed, retained):
+        path.write_text("existing log\n", encoding="utf-8")
+
+    hooks = probe.env.root / "hooks"
+    hooks.mkdir()
+    (hooks / "detached.py").write_text(
+        """\
+import asyncio
+from wing.hooks import hooks
+
+
+def detached_callback():
+    raise ValueError("detached callback marker")
+
+
+@hooks.on("before_user_message")
+async def schedule_detached_callback(value, **context):
+    asyncio.get_running_loop().call_soon(detached_callback)
+""",
+        encoding="utf-8",
+    )
+
+    await probe.restart_gateway()
+    assert not stale.exists()
+    for path in (malformed, retained):
+        assert path.read_text(encoding="utf-8") == "existing log\n"
+    current_log = _daily_log(probe)
+    assert current_log.is_symlink()
+    assert current_log.resolve().parent == logs.resolve()
+    assert current_log.resolve().name == f"wing_{date.today()}.log"
+
+    probe.register(LOG_MODEL, Turn.of(text="hook did not stop the turn"))
+    session = await probe.session(model=LOG_MODEL)
+    assert (await session.chat("invoke callback")).data["subtype"] == "success"
+    content = await _wait_for_lines(
+        probe, re.compile("ValueError: detached callback marker")
+    )
+    assert re.search(
+        rf"^{_STAMP} - ERROR - wing/common/logger\.py:\d+ - "
+        rf"asyncio unhandled: .*detached_callback",
+        content,
+        re.MULTILINE,
+    )

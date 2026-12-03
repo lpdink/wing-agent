@@ -15,7 +15,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedError, InvalidStatus
 from websockets.typing import Origin
 
-from wing_probe import Probe
+from wing_probe import DriverHttpError, Probe
 
 
 @pytest.mark.asyncio
@@ -172,3 +172,196 @@ async def test_terminal_cli_restart_waits_for_slow_gateway(probe: Probe) -> None
         if pid_file.exists():
             with suppress(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), signal.SIGTERM)
+
+
+def _terminal_url(probe: Probe, terminal_id: str, **size: int | str) -> str:
+    query = urlencode({"id": terminal_id, **size})
+    return probe.env.gateway_url.replace("http:", "ws:") + "/ws/term?" + query
+
+
+@pytest.mark.probe_env(env_overrides={"SHELL": "/bin/sh"})
+@pytest.mark.asyncio
+async def test_terminal_replays_to_replacement_viewer_and_reports_exit(
+    probe: Probe,
+) -> None:
+    session = await probe.session()
+    http = probe.driver_required.http
+    terminal = (
+        await http.request(
+            "POST",
+            "/api/terminal/create",
+            body={"session_id": session.session_id, "cols": 80, "rows": 24},
+        )
+    )["terminal"]
+    terminal_id = terminal["id"]
+    assert Path(terminal["cwd"]).samefile(probe.workspace)
+    assert terminal["shell"] == "/bin/sh"
+    assert (terminal["alive"], terminal["exit"]) == (True, None)
+    (probe.workspace / "emit.sh").write_text(
+        "printf 'old-history\\n'\n"
+        "i=0\n"
+        'while [ "$i" -lt 5100 ]; do\n'
+        "    printf 'history-line-%04d\\n' \"$i\"\n"
+        "    i=$((i + 1))\n"
+        "done\n"
+        "printf 'session=%s\\n' \"$WING_SESSION_ID\"\n",
+        encoding="utf-8",
+    )
+    try:
+        first_url = _terminal_url(probe, terminal_id, cols=80, rows=24)
+        async with connect(first_url, proxy=None) as first, asyncio.timeout(15):
+            assert json.loads(await first.recv())["replayed"] is False
+            assert isinstance(await first.recv(), bytes)
+            await first.send(b"sh ./emit.sh\r")
+            seen = bytearray()
+            session_line = f"session={session.session_id}\r\n".encode()
+            while session_line not in seen:
+                frame = await first.recv()
+                assert isinstance(frame, bytes)
+                seen.extend(frame)
+            assert b"old-history\r\n" in seen
+            assert b"history-line-5099\r\n" in seen
+
+            second_url = _terminal_url(probe, terminal_id, cols=101, rows=37)
+            async with connect(second_url, proxy=None) as second:
+                assert json.loads(await second.recv()) == {
+                    "type": "attached",
+                    "id": terminal_id,
+                    "cols": 101,
+                    "rows": 37,
+                    "pid": terminal["pid"],
+                    "replayed": True,
+                }
+                replay = await second.recv()
+                assert isinstance(replay, bytes)
+                assert b"old-history\r\n" not in replay
+                assert b"history-line-5099\r\n" in replay
+                assert session_line in replay
+                await first.wait_closed()
+                assert (first.close_code, first.close_reason) == (4009, "superseded")
+
+                await second.send("not JSON")
+                await second.send('{"type":"unrecognized"}')
+                await second.send(b"exit 7\r")
+                async for frame in second:
+                    if isinstance(frame, str):
+                        assert json.loads(frame) == {
+                            "type": "exit",
+                            "code": 7,
+                            "signal": None,
+                        }
+                        break
+                else:
+                    pytest.fail("terminal disconnected without reporting its exit")
+    finally:
+        listed = await http.request("GET", "/api/terminal/list")
+        result = await http.request(
+            "POST", "/api/terminal/close", body={"id": terminal_id}
+        )
+    [exited] = listed["terminals"]
+    assert (exited["id"], exited["cols"], exited["rows"]) == (terminal_id, 101, 37)
+    assert (exited["alive"], exited["exit"]) == (False, {"code": 7, "signal": None})
+    assert result == {"ok": True, "closed": True}
+    assert await http.request(
+        "POST", "/api/terminal/close", body={"id": terminal_id}
+    ) == {"ok": True, "closed": False}
+
+
+@pytest.mark.asyncio
+async def test_terminal_rejects_invalid_lifecycle_requests(probe: Probe) -> None:
+    http = probe.driver_required.http
+    valid = {"cols": 80, "rows": 24, "shell": "/bin/sh"}
+    for body, status, detail in (
+        ({}, 400, "cols and rows"),
+        ({**valid, "cols": True}, 400, "cols and rows"),
+        ({**valid, "rows": 501}, 400, "cols and rows"),
+        ({**valid, "cwd": ""}, 400, "cwd must be a directory"),
+        ({**valid, "cwd": str(probe.workspace / "missing")}, 400, "not a directory"),
+        ({**valid, "session_id": "missing-session"}, 404, "session not found"),
+        (
+            {**valid, "shell": str(probe.workspace / "missing-shell")},
+            400,
+            "No such file or directory",
+        ),
+    ):
+        with pytest.raises(DriverHttpError) as failure:
+            await http.request("POST", "/api/terminal/create", body=body)
+        assert failure.value.status == status
+        assert detail in failure.value.call.response["detail"]
+
+    with pytest.raises(DriverHttpError) as invalid_id:
+        await http.request("POST", "/api/terminal/close", body={"id": "missing"})
+    assert invalid_id.value.status == 400
+    assert invalid_id.value.call.response["detail"] == "invalid terminal id"
+    async with connect(
+        _terminal_url(probe, "t-00000000", cols=80, rows=24), proxy=None
+    ) as missing:
+        with pytest.raises(ConnectionClosedError):
+            await missing.recv()
+        assert (missing.close_code, missing.close_reason) == (
+            4004,
+            "terminal not found",
+        )
+    assert await http.request("GET", "/api/terminal/list") == {"terminals": []}
+
+
+@pytest.mark.probe_env(
+    auth={
+        "enabled": True,
+        "keys": [
+            {"key": "terminal-admin"},
+            {"key": "terminal-tool", "role": "tool_runtime"},
+        ],
+    },
+    api_key="terminal-admin",
+)
+@pytest.mark.asyncio
+async def test_terminal_ws_auth_and_size_errors_leave_terminal_alive(
+    probe: Probe,
+) -> None:
+    http = probe.driver_required.http
+    terminal = (
+        await http.request(
+            "POST",
+            "/api/terminal/create",
+            body={
+                "cols": 80,
+                "rows": 24,
+                "shell": "/bin/sh",
+                "cwd": str(probe.workspace),
+            },
+        )
+    )["terminal"]
+    terminal_id = terminal["id"]
+    url = _terminal_url(probe, terminal_id, cols=80, rows=24)
+    try:
+        for headers in (None, {"Authorization": "Bearer terminal-tool"}):
+            with pytest.raises(InvalidStatus) as rejected:
+                async with connect(url, additional_headers=headers, proxy=None):
+                    pytest.fail(
+                        "terminal WebSocket accepted a client without admin access"
+                    )
+            assert rejected.value.response.status_code == 403
+
+        admin = {"Authorization": "Bearer terminal-admin"}
+        for cols in ("abc", 0):
+            invalid_url = _terminal_url(probe, terminal_id, cols=cols, rows=24)
+            async with connect(invalid_url, additional_headers=admin, proxy=None) as ws:
+                with pytest.raises(ConnectionClosedError):
+                    await ws.recv()
+                assert (ws.close_code, ws.close_reason) == (
+                    4008,
+                    "invalid terminal size",
+                )
+
+        async with connect(url, additional_headers=admin, proxy=None) as ws:
+            assert json.loads(await ws.recv())["id"] == terminal_id
+            assert isinstance(await ws.recv(), bytes)
+            await ws.send('{"type":"resize","cols":true,"rows":24}')
+            await ws.wait_closed()
+            assert (ws.close_code, ws.close_reason) == (4008, "invalid terminal size")
+        assert await http.request("GET", "/api/terminal/list") == {
+            "terminals": [terminal]
+        }
+    finally:
+        await http.request("POST", "/api/terminal/close", body={"id": terminal_id})
