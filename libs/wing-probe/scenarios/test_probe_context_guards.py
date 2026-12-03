@@ -100,13 +100,7 @@ async def _export_long_output() -> str:
 async def test_invalid_tool_references_are_rejected_without_touching_the_chain(
     probe: Probe,
 ) -> None:
-    """未知工具引用与重复工具名都回 400，链与声明集都不动。
-
-    WHEN 会话跑过一轮后 `POST /api/session/update` 依次发 `["Bash", "Nope.Missing"]`
-    与 `["Bash", "Bash"]`
-    THEN 两次都回 400（文案点名无法解析 / 重复的引用）；活跃链逐 uuid 未变（不会有
-    System Reminder 被塞进来）；下一轮请求声明的仍是模板的原始工具集。
-    """
+    """Reject malformed, unknown, or duplicate tools without mutating the session."""
     probe.register(
         TOOLS_MODEL,
         Turn.of(text="reply one", usage=_usage(1000)),
@@ -121,19 +115,19 @@ async def test_invalid_tool_references_are_rejected_without_touching_the_chain(
     before_uuids = [record["uuid"] for record in before.active_chain()]
     declared_before = probe.context(TOOLS_MODEL, index=0).tool_names
 
-    with pytest.raises(DriverHttpError) as unknown:
-        await http.set_session_tools(session.session_id, ["Bash", "Nope.Missing"])
-    assert unknown.value.call.status == 400, unknown.value.call.render()
-    assert "cannot resolve tool reference" in json.dumps(
-        unknown.value.call.response, ensure_ascii=False
-    ), unknown.value.call.render()
+    for ref in ("", ".Bash", "Bash.", "Nope.Missing"):
+        with pytest.raises(DriverHttpError) as unknown:
+            await http.set_session_tools(session.session_id, ["Bash", ref])
+        assert unknown.value.status == 400, unknown.value.call.render()
+        assert (
+            unknown.value.call.response["detail"]
+            == f"cannot resolve tool reference: '{ref}'"
+        )
 
     with pytest.raises(DriverHttpError) as duplicate:
         await http.set_session_tools(session.session_id, ["Bash", "Bash"])
     assert duplicate.value.call.status == 400, duplicate.value.call.render()
-    assert "Bash" in json.dumps(duplicate.value.call.response, ensure_ascii=False), (
-        duplicate.value.call.render()
-    )
+    assert "LLM name collision: 'Bash'" in duplicate.value.call.response["detail"]
 
     after = probe.history(session)
     assert [record["uuid"] for record in after.active_chain()] == before_uuids

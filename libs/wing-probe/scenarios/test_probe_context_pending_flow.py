@@ -1,20 +1,16 @@
-"""排队输入的取用时机、pending 压缩的换入时机、空闲逐出的开关。
+"""排队输入的取用时机、pending 压缩的换入时机。
 
-三条都是"什么时候动状态"的时序契约，共用一条原则：**排队的东西不丢、待生效的东西
-只在阈值到了才换入、开关关掉就真的不扫**。
+两条都是"什么时候动状态"的时序契约，共用一条原则：**排队的东西不丢、待生效的东西
+只在阈值到了才换入**。
 
 | 场景 | 契约 |
 |---|---|
 | `test_steer_input_is_requeued_at_the_max_turns_boundary` | 轮次预算用尽（`max_turns=1`）时到达的输入被**放回队首**：本轮照常收尾，紧接着它驱动下一轮（`user_message_queued` → `turn_result` → 新的 `turn_started` + `user_message_committed`），`user_messages_dropped` 不为它出现 |
 | `test_pending_compact_waits_for_the_apply_threshold` | early 触发产出的 pending 在 apply 阈值未到时**不换入**：请求仍是被摘要前的完整窗口、aux 里 pending 原样留着；两轮都在阈值之下后，第三轮才换入 |
-| `test_disabled_eviction_keeps_sessions_materialized` | `sessions.eviction.enabled=false` 时巡检不逐出（会话保持 `idle`）；**热重载打开**后同一个空闲会话按 TTL 被逐出（`inactive`） |
 """
 
 from __future__ import annotations
 
-import asyncio
-import time
-from typing import Any
 
 import pytest
 
@@ -23,7 +19,6 @@ from wing_probe import Probe, ToolCall, Turn, Usage, wait_pending
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 STEER_MODEL = "probe/context-steer-requeue"
 PENDING_MODEL = "probe/context-pending-wait"
-EVICT_MODEL = "probe/context-evict-switch"
 
 #: 压缩双阈值（模型声明）：early = 1000 − 400 = 600，apply = 1000。
 CONTEXT_WINDOW = 1000
@@ -172,77 +167,3 @@ async def test_pending_compact_waits_for_the_apply_threshold(probe: Probe) -> No
     assert applied.messages[0].content == pending["compact_content"], applied.describe()
     probe.history(session).assert_chain_invariants()
     session.watch.assert_never("error")
-
-
-@pytest.mark.probe_env(
-    models=[EVICT_MODEL],
-    sessions={
-        "eviction": {
-            "enabled": False,
-            "idle_ttl_seconds": 1.0,
-            "sweep_interval_seconds": 0.4,
-        }
-    },
-)
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_disabled_eviction_keeps_sessions_materialized(probe: Probe) -> None:
-    """逐出开关：关着就不扫（会话保持 idle），热重载打开后按 TTL 逐出。
-
-    WHEN `sessions.eviction.enabled=false` + TTL 1s：把会话从订阅表里摘掉，等过两个
-    巡检周期
-    THEN 会话仍在内存（`/api/session/list` 的 status 是 `idle`，不是 `inactive`）；
-    经 Setting API 打开开关（HOT）后，同一个空闲会话在下几个周期内变成 `inactive`
-    ——开关真的在这条路径上。
-    """
-    probe.register(
-        EVICT_MODEL,
-        Turn.of(text="reply one", usage=_usage(1000)),
-    )
-    session = await probe.session(model=EVICT_MODEL)
-    http = probe.driver_required.http
-    first = await session.chat("alpha")
-    assert first.data["subtype"] == "success", first.data
-
-    # 退订：逐出的三条判据里"无订阅"这一条必须先成立。
-    await http.request(
-        "POST",
-        "/api/session/unsubscribe",
-        body={"session_id": session.session_id},
-        headers={"X-Client-Id": probe.driver_required.client_id},
-    )
-
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        assert await _status(http, session.session_id) == "idle", (
-            "逐出关闭时会话不得被回收"
-        )
-        await asyncio.sleep(0.2)
-
-    current = await http.request("GET", "/api/settings/get")
-    document = current["values"]
-    document.setdefault("sessions", {}).setdefault("eviction", {})["enabled"] = True
-    receipt = await http.request(
-        "POST",
-        "/api/settings/set",
-        body={"base": current["fingerprint"], "document": document},
-    )
-    assert receipt["ok"] is True, receipt
-    assert "sessions.eviction.enabled" in receipt["changed"], receipt["changed"]
-
-    deadline = time.monotonic() + 20.0
-    observed = None
-    while time.monotonic() < deadline:
-        observed = await _status(http, session.session_id)
-        if observed == "inactive":
-            break
-        await asyncio.sleep(0.2)
-    assert observed == "inactive", f"打开开关后仍未被逐出：status={observed}"
-
-
-async def _status(http: Any, session_id: str) -> str | None:
-    """`/api/session/list` 里该会话的 status（逐出与否的唯一外部观测面）。"""
-    listing = await http.list_sessions()
-    rows = [row for row in listing.get("sessions", []) if row.get("id") == session_id]
-    assert rows, listing
-    return rows[0].get("status")

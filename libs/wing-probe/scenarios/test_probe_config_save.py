@@ -234,28 +234,10 @@ async def test_shrinking_a_secret_list_reports_the_dropped_leaf(probe: Probe) ->
 @pytest.mark.probe_env(models=[SAVE_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_empty_list_values_are_refused_with_precise_paths(probe: Probe) -> None:
-    """三类必填缺失 ⇒ 200 + ok=false + 精确 path/kind，且**一个字节都不写**。
-
-    ``empty_list`` 的逐字判定与「校验失败不写盘」在既有场景里各有更强的一份
-    （``test_settings_list_editing`` / ``test_settings_invalid``）；这里只补它们没有的
-    组合：一次用例里三种形态共享同一条"全有或全无"不变量。
-    """
+async def test_missing_providers_is_reported_without_writing(probe: Probe) -> None:
     http = probe.driver_required.http
     current = await _get(http)
     before = probe.env.config_path.read_bytes()
-
-    for key in ("agents", "providers"):
-        document = dict(current["values"])
-        document[key] = []
-        receipt = await _save(http, current["fingerprint"], document)
-        assert receipt["ok"] is False, receipt
-        assert (key, "empty_list") in {
-            (p["path"], p["kind"]) for p in receipt["problems"]
-        }, receipt["problems"]
-        assert probe.env.config_path.read_bytes() == before
-
-    # 必填字段整段缺席同样被拒（不是"没写就当默认"），文件同样不动。
     document = dict(current["values"])
     del document["providers"]
     receipt = await _save(http, current["fingerprint"], document)

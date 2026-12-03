@@ -29,6 +29,7 @@ import asyncio
 import time
 
 import pytest
+from _metrics_helpers import scrape_metrics
 
 from wing_probe import Probe, Turn
 from wing_probe.driver import DriverHttpError
@@ -47,6 +48,8 @@ SLOW_EVICTION: dict = {
 HYDRATE_MODEL = "probe/eviction-hydrate"
 PINNED_MODEL = "probe/eviction-pinned"
 RELEASE_MODEL = "probe/eviction-release"
+RUNNING_MODEL = "probe/eviction-running"
+EVICT_MODEL = "probe/eviction-switch"
 
 #: 状态翻转的轮询预算（TTL 1s + 扫描 0.5s，留足日志/CJ 抖动余量）。
 POLL_DEADLINE = 20.0
@@ -190,4 +193,92 @@ async def test_release_evicts_idle_session(probe: Probe) -> None:
     assert [message["content"] for message in probe.history(session).messages()] == [
         "hello",
         "reply",
+    ]
+
+
+@pytest.mark.probe_env(
+    models=[EVICT_MODEL],
+    sessions={
+        "eviction": {
+            "enabled": False,
+            "idle_ttl_seconds": 1.0,
+            "sweep_interval_seconds": 0.4,
+        }
+    },
+)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_disabled_eviction_keeps_sessions_materialized(probe: Probe) -> None:
+    """逐出开关：关着就不扫（会话保持 idle），热重载打开后按 TTL 逐出。
+
+    WHEN `sessions.eviction.enabled=false` + TTL 1s：把会话从订阅表里摘掉，等过两个
+    巡检周期
+    THEN 会话仍在内存（`/api/session/list` 的 status 是 `idle`，不是 `inactive`）；
+    经 Setting API 打开开关（HOT）后，同一个空闲会话在下几个周期内变成 `inactive`
+    ——开关真的在这条路径上。
+    """
+    probe.register(EVICT_MODEL, Turn.of(text="reply one"))
+    session = await probe.session(model=EVICT_MODEL)
+    http = probe.driver_required.http
+    first = await session.chat("alpha")
+    assert first.data["subtype"] == "success", first.data
+
+    await http.unsubscribe(session.session_id, probe.driver_required.client_id)
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        assert await _session_status(probe, session.session_id) == "idle", (
+            "逐出关闭时会话不得被回收"
+        )
+        await asyncio.sleep(0.2)
+
+    current = await http.request("GET", "/api/settings/get")
+    document = current["values"]
+    document.setdefault("sessions", {}).setdefault("eviction", {})["enabled"] = True
+    receipt = await http.request(
+        "POST",
+        "/api/settings/set",
+        body={"base": current["fingerprint"], "document": document},
+    )
+    assert receipt["ok"] is True, receipt
+    assert "sessions.eviction.enabled" in receipt["changed"], receipt["changed"]
+
+    assert await _wait_status(probe, session.session_id, "inactive") == "inactive"
+
+
+@pytest.mark.probe_env(models=[RUNNING_MODEL], sessions=FAST_EVICTION)
+@pytest.mark.asyncio
+async def test_running_unsubscribed_session_is_evicted_after_it_finishes(
+    probe: Probe,
+) -> None:
+    probe.register(RUNNING_MODEL, Turn.of(text="complete reply"))
+    driver = probe.driver_required
+    session = await probe.session(model=RUNNING_MODEL, subscribe=False)
+    http = driver.http
+    series = (
+        "wing_background_job_last_success_timestamp_seconds",
+        (("job", "session-eviction"),),
+    )
+    with probe.provider.hold_first_content(RUNNING_MODEL) as reached:
+        await session.send("hold the provider response")
+        await asyncio.wait_for(reached.wait(), timeout=10)
+        initial = (await scrape_metrics(http)).samples.get(series)
+        previous_sweep = initial.value if initial is not None else 0.0
+        started = time.monotonic()
+        async with asyncio.timeout(10):
+            while True:
+                current = (await scrape_metrics(http)).samples.get(series)
+                assert await _session_status(probe, session.session_id) == "working"
+                if (
+                    current is not None
+                    and current.value > previous_sweep
+                    and time.monotonic() - started > 1.5
+                ):
+                    break
+                await asyncio.sleep(0.1)
+    assert await _wait_status(probe, session.session_id, "inactive") == "inactive"
+    await http.subscribe(session.session_id, driver.client_id)
+    assert [m["content"] for m in probe.history(session).messages()] == [
+        "hold the provider response",
+        "complete reply",
     ]

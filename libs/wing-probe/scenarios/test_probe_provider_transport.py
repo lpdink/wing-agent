@@ -41,7 +41,7 @@ UPSTREAM_500_ANTHROPIC_MODEL = "probe/transport-upstream-500-anthropic"
 #: 首块超时（秒）：比流内停顿短，于是"响应头都到不了"。
 HEADER_TIMEOUT = 0.2
 #: 响应头前的停顿：撑开「请求在飞、头还没到」的窗口（远大于 HEADER_TIMEOUT）。
-HOLD = 5.0
+HOLD = 1.0
 #: 退避窗口里的定位点（HEADER_TIMEOUT 之后、首次重试之前，两侧都有余量）。
 BACKOFF_SAMPLE_DELAY = 0.5
 
