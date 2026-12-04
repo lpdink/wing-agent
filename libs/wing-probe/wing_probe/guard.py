@@ -5,9 +5,11 @@
    一旦 probe 里出现 ``import wing``，probe 就与实现共享了内部结构，"两边一起改、
    漂移抓不到"的测试退化会重新出现，而且这类退化是静默的（测试照常绿）。
 
-2. **场景隔离门禁**（`scenarios/`，见 :func:`scan_side_effects`）：禁止场景改**本进程**的
-   环境或工作目录。场景按文件并行跑（xdist），进程级全局状态一改就串到别的场景；而且
-   网关子进程的环境本来就应该经 ``env=`` 显式传给它，而不是改自己的。
+2. **场景隔离门禁**（`scenarios/`，见 :func:`scan_side_effects`）：禁止场景**直接**写
+   本进程的环境或工作目录（``os.environ`` 的赋值 / 删除 / 写方法、``os.putenv``、``os.chdir``）。
+   场景按文件并行跑（xdist），进程级全局状态一改就串到别的场景；网关子进程的环境应该经
+   ``env=`` 显式传给它。要临时改环境请用 pytest 的 ``monkeypatch``（自动回滚，不构成泄漏），
+   它不在本门禁的判据内——门禁管的是「改了不还」。
 
    第 1 条的扫描面是 ``libs/wing-probe/`` 下全部 Python 源码（``wing_probe/`` / ``scenarios/`` /
    ``tests/``），第 2 条只看 ``scenarios/``（``tests/`` 里的合成样例要能写违规代码）。
@@ -89,9 +91,14 @@ _STRING_IMPORT_SOURCES: dict[str, frozenset[str]] = {
 }
 
 
+#: 违规项的 category：两条纪律各一个（报告文案据此措辞）。
+CATEGORY_IMPORT = "import"
+CATEGORY_SIDE_EFFECT = "side effect"
+
+
 @dataclass(frozen=True)
 class Violation:
-    """一处违规导入。``kind`` 取值见模块级 ``KIND_*`` 常量。"""
+    """一处源码违规。``category`` 是哪条纪律（导入 / 场景副作用），``kind`` 见 ``KIND_*``。"""
 
     path: str
     lineno: int
@@ -99,11 +106,15 @@ class Violation:
     kind: str
     target: str
     line: str = ""
+    category: str = CATEGORY_IMPORT
 
     def __str__(self) -> str:
         where = f"{self.path}:{self.lineno}:{self.col_offset}"
         detail = f" → {self.line.strip()}" if self.line.strip() else ""
-        return f"{where}: forbidden import ({self.kind}) of '{self.target}'{detail}"
+        return (
+            f"{where}: forbidden {self.category} ({self.kind}) of "
+            f"'{self.target}'{detail}"
+        )
 
 
 KIND_IMPORT = "import"
@@ -285,16 +296,26 @@ def scan_tree(
     return violations
 
 
-def format_violations(violations: Sequence[Violation]) -> str:
-    """违规清单的可读报告（空清单给出"无违规"文案）。"""
+def _render(violations: Sequence[Violation], *, header: str, empty: str) -> str:
+    """违规清单的可读报告（``header`` 里的 ``{count}`` 会被替换）。"""
     if not violations:
-        return "no forbidden imports found"
-    header = (
-        f"{len(violations)} forbidden import(s) "
-        f"(probe code must not import '{FORBIDDEN_ROOT}'; "
-        f"allowed: {', '.join(ALLOWED_MODULES)}):"
+        return empty
+    return "\n".join(
+        [header.format(count=len(violations)), *(f"  {v}" for v in violations)]
     )
-    return "\n".join([header, *(f"  {v}" for v in violations)])
+
+
+def format_violations(violations: Sequence[Violation]) -> str:
+    """导入门禁的违规报告。"""
+    return _render(
+        violations,
+        header=(
+            "{count} forbidden import(s) "
+            f"(probe code must not import '{FORBIDDEN_ROOT}'; "
+            f"allowed: {', '.join(ALLOWED_MODULES)}):"
+        ),
+        empty="no forbidden imports found",
+    )
 
 
 def check_tree(root: str | Path) -> str:
@@ -323,23 +344,6 @@ _MUTATING_CALLS: dict[str, str] = {
 _ENVIRON_WRITE_METHODS: frozenset[str] = frozenset(
     {"update", "setdefault", "pop", "popitem", "clear"}
 )
-
-
-@dataclass(frozen=True)
-class SideEffect:
-    """场景里一处会改动**本进程**全局状态的操作。"""
-
-    path: str
-    lineno: int
-    col_offset: int
-    kind: str
-    target: str
-    line: str = ""
-
-    def __str__(self) -> str:
-        where = f"{self.path}:{self.lineno}:{self.col_offset}"
-        detail = f" → {self.line.strip()}" if self.line.strip() else ""
-        return f"{where}: scenario side effect ({self.kind}) on '{self.target}'{detail}"
 
 
 def _os_aliases(tree: ast.AST) -> dict[str, str]:
@@ -377,7 +381,7 @@ def _environ_targets(nodes: list[ast.expr], aliases: dict[str, str]) -> bool:
     )
 
 
-def scan_side_effects(source: str, *, path: str = "<string>") -> list[SideEffect]:
+def scan_side_effects(source: str, *, path: str = "<string>") -> list[Violation]:
     """扫描一段源码，返回全部「改本进程全局状态」的操作（按行号排序）。
 
     判据，全部是 AST 形态：
@@ -387,9 +391,10 @@ def scan_side_effects(source: str, *, path: str = "<string>") -> list[SideEffect
     - ``os.putenv(…)``；
     - ``os.chdir(…)``。
 
-    语法错误不做处理（返回空列表）——编译期 / ruff 的职责。残余风险与 import 门禁同款：
-    运行时才能定名的形态（``getattr(os, name)(…)``、``f = os.chdir; f(…)``、``exec``）
-    静态不猜。
+    只认**直接**写 ``os.*``：pytest 的 ``monkeypatch.setenv``（自动回滚）是允许的写法，
+    不在判据内。语法错误不做处理（返回空列表）——编译期 / ruff 的职责。残余风险与 import
+    门禁同款：运行时才能定名的形态（``getattr(os, name)(…)``、``f = os.chdir; f(…)``、
+    ``exec``）静态不猜。
     """
     try:
         tree = ast.parse(source, filename=path)
@@ -398,13 +403,15 @@ def scan_side_effects(source: str, *, path: str = "<string>") -> list[SideEffect
 
     lines = source.splitlines()
     aliases = _os_aliases(tree)
-    found: list[SideEffect] = []
+    found: list[Violation] = []
 
     def record(node: ast.AST, kind: str, target: str) -> None:
         lineno = getattr(node, "lineno", 1)
         col = getattr(node, "col_offset", 0)
         text = lines[lineno - 1] if 0 < lineno <= len(lines) else ""
-        found.append(SideEffect(path, lineno, col, kind, target, text))
+        found.append(
+            Violation(path, lineno, col, kind, target, text, CATEGORY_SIDE_EFFECT)
+        )
 
     def check_call(node: ast.Call) -> None:
         name = _canonical(node.func, aliases)
@@ -436,9 +443,9 @@ def scan_side_effects(source: str, *, path: str = "<string>") -> list[SideEffect
     return found
 
 
-def scan_scenario_side_effects(root: str | Path = SCENARIOS_DIR) -> list[SideEffect]:
+def scan_scenario_side_effects(root: str | Path = SCENARIOS_DIR) -> list[Violation]:
     """扫描场景目录下全部 Python 源码的进程级副作用（``root`` 缺席 = 空清单）。"""
-    violations: list[SideEffect] = []
+    violations: list[Violation] = []
     for path in iter_python_files(root):
         try:
             source = path.read_text(encoding="utf-8")
@@ -448,33 +455,36 @@ def scan_scenario_side_effects(root: str | Path = SCENARIOS_DIR) -> list[SideEff
     return violations
 
 
-def format_side_effects(violations: Sequence[SideEffect]) -> str:
-    """副作用清单的可读报告（空清单给出"无违规"文案）。"""
-    if not violations:
-        return "no scenario side effects found"
-    header = (
-        f"{len(violations)} scenario side effect(s) "
-        "(scenarios must not mutate this process's env or working directory; "
-        "pass env= to the child instead):"
+def format_side_effects(violations: Sequence[Violation]) -> str:
+    """场景隔离门禁的违规报告。"""
+    return _render(
+        violations,
+        header=(
+            "{count} scenario side effect(s) "
+            "(do not mutate this process's env or working directory directly — "
+            "pass env= to the child, or use pytest's monkeypatch, which reverts):"
+        ),
+        empty="no scenario side effects found",
     )
-    return "\n".join([header, *(f"  {v}" for v in violations)])
 
 
 __all__ = [
     "ALLOWED_MODULES",
+    "CATEGORY_IMPORT",
+    "CATEGORY_SIDE_EFFECT",
     "EXCLUDED_DIRS",
     "FORBIDDEN_ROOT",
     "KIND_CHDIR",
     "KIND_DUNDER_IMPORT",
     "KIND_ENVIRON_ASSIGN",
     "KIND_ENVIRON_DELETE",
+    "KIND_ENVIRON_MUTATE",
     "KIND_FROM_IMPORT",
     "KIND_IMPORT",
     "KIND_IMPORT_MODULE",
     "KIND_PUTENV",
     "PKG_ROOT",
     "SCENARIOS_DIR",
-    "SideEffect",
     "Violation",
     "check_tree",
     "format_side_effects",

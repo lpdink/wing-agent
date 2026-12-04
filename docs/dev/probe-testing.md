@@ -6,7 +6,10 @@
 
 为什么要有它：上下文红线（compact / rewind / fork 的链语义、tool 配对、瞬态不落盘）属于"改坏了不一定报错、报错了也看不出"的那一类；既有测试要么是 loopback 单测（`libs/core/tests/`），要么依赖真实模型与网络（跑一次要真 API key，无法进 CI——曾经的 `e2e/` 装置已退役，stdio 输出契约由 `crates/wing/src/stdio/` 的序列化单测守）。probe 提供可重复、可断言、离线跑的整机证据。
 
-硬约束：**probe 不得 `import wing`**（`wing_probe/guard.py` AST 门禁 + `tests/test_no_wing_imports.py` 每次运行强制）——它是"外部实现"，只通过 HTTP / WS 公开协议观测产品。
+硬约束（两条，`wing_probe/guard.py` 的 AST 门禁 + `tests/test_guard.py` / `tests/test_no_wing_imports.py` 每次运行强制）：
+
+- **probe 不得 `import wing`**——它是"外部实现"，只通过 HTTP / WS 公开协议观测产品；
+- **场景不得直接写本进程的环境或工作目录**（`os.environ` 的赋值 / 删除 / 写方法、`os.putenv`、`os.chdir`）——场景按文件并行，进程级全局状态一改就串到邻居；网关子进程的环境经 `env=` 显式传，临时改环境用 pytest 的 `monkeypatch`（自动回滚，不在门禁判据内）。
 
 ## 怎么跑
 
@@ -38,7 +41,7 @@
 
 **② worker 数 = 1.5×核数。** 快停机之后每例只剩一次网关启动（~0.22s：新解释器把导入图跑一遍，CPU 密集），曲线在 1.5× 附近拐平——同窗口 3 轮中位数：`-n 12/14/16/18/20/24` → **19.2 / 18.3 / 17.7 / 17.4 / 17.3 / 18.0s**，CPU（user+sys）**104 / 114 / 121 / 127 / 129 / 136s**。`-n 18`（1.5×）与 `-n 20` 的墙钟差 0.04s（在噪声内）而 CPU 差 2s，2× 反而回退 0.7s，所以取 1.5×。默认最多 32 个 worker。每个 worker 连同真网关约用 0.1～0.2 GB，64 核机器若按 1.5× 启动 96 个 worker，内存常驻可达约 16 GB。
 
-**③ 跨文件状态**：`loadfile` 会让同一个 worker **连续**跑多个文件，所以「用例之间零共享」必须真的成立（而不是靠"每条用例都可能落到不同 worker"）。约束是本包的设计本身：每个用例自带 tmp `WING_HOME` + 网关子进程 + 假 Provider，没有任何用例改 `os.environ` / `cwd` / 模块级全局（改了也走 `monkeypatch` 自动还原）。实测两遍：串行 589 例（**一个进程**跑完全部文件）全绿；**逆序文件顺序**（改变所有"前一个文件"的配对）全绿。
+**③ 跨文件状态**：`loadfile` 会让同一个 worker **连续**跑多个文件，所以「用例之间零共享」必须真的成立（而不是靠"每条用例都可能落到不同 worker"）。约束是本包的设计本身：每个用例自带 tmp `WING_HOME` + 网关子进程 + 假 Provider，没有任何用例直接改 `os.environ` / `cwd`（临时环境走 `monkeypatch` 自动还原）——这条现在是**门禁**（见上文硬约束第二条），不是自觉。实测两遍：串行 589 例（**一个进程**跑完全部文件）全绿；**逆序文件顺序**（改变所有"前一个文件"的配对）全绿。
 
 **编队内为什么不收**：`make test` 里另外两组按共享档收到约 1/3 核数，probe 保持 1.5× 核数——
 它等的是网关子进程而不是算力，少给 worker 只会更慢。12 核上的合计与取舍见
@@ -70,7 +73,7 @@ libs/wing-probe/
 │   ├── toolhost.py        # 最小 tool host（远程工具探针侧实现；只走公开 HTTP / WS 协议）
 │   ├── metrics_text.py    # Prometheus text 0.0.4 独立解析器（反验网关渲染器；自测在 tests/test_metrics_text.py）
 │   ├── files.py           # workspace 文件断言
-│   └── guard.py           # import 门禁（AST）
+│   └── guard.py           # 两条门禁（AST）：import 门禁 + 场景隔离门禁
 ├── conftest.py            # 唯一的公共 fixture 定义处（在 args 那一层，不是 scenarios/ 里）
 ├── tests/                 # 基础设施自测（不起网关；含 conftest 位置门禁；跨文件辅助在 _fake_provider.py）
 └── scenarios/             # 整机场景（可用 wing_probe 和 wing_sdk，禁止 import wing）
