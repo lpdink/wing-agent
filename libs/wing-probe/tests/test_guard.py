@@ -6,13 +6,21 @@
 from pathlib import Path
 
 from wing_probe.guard import (
+    KIND_CHDIR,
     KIND_DUNDER_IMPORT,
+    KIND_ENVIRON_ASSIGN,
+    KIND_ENVIRON_DELETE,
+    KIND_ENVIRON_MUTATE,
     KIND_FROM_IMPORT,
     KIND_IMPORT,
     KIND_IMPORT_MODULE,
+    KIND_PUTENV,
+    format_side_effects,
     format_violations,
     is_forbidden,
     scan_file,
+    scan_scenario_side_effects,
+    scan_side_effects,
     scan_source,
     scan_tree,
 )
@@ -234,3 +242,97 @@ def test_scan_tree_skips_caches_and_sorts(tmp_path: Path) -> None:
     violations = scan_tree(tmp_path)
     assert [Path(v.path).name for v in violations] == ["a.py", "b.py"]
     assert "forbidden import" in format_violations(violations)
+
+
+# ── 场景隔离门禁 ──────────────────────────────────────────────
+
+
+def _side_effect_kinds(source: str) -> list[str]:
+    return [v.kind for v in scan_side_effects(source)]
+
+
+def test_environ_writes_detected() -> None:
+    assert _side_effect_kinds('import os\nos.environ["WING_HOME"] = "/tmp/x"\n') == [
+        KIND_ENVIRON_ASSIGN
+    ]
+    assert _side_effect_kinds('import os\nos.environ.update({"A": "1"})\n') == [
+        KIND_ENVIRON_MUTATE
+    ]
+    assert _side_effect_kinds('import os\nos.environ.setdefault("A", "1")\n') == [
+        KIND_ENVIRON_MUTATE
+    ]
+    assert _side_effect_kinds('import os\nos.environ.pop("A", None)\n') == [
+        KIND_ENVIRON_MUTATE
+    ]
+
+
+def test_environ_delete_detected() -> None:
+    assert _side_effect_kinds('import os\ndel os.environ["WING_HOME"]\n') == [
+        KIND_ENVIRON_DELETE
+    ]
+
+
+def test_putenv_and_chdir_detected() -> None:
+    assert _side_effect_kinds('import os\nos.putenv("A", "1")\n') == [KIND_PUTENV]
+    violations = scan_side_effects('import os\nos.chdir("/tmp")\n')
+    assert [v.kind for v in violations] == [KIND_CHDIR]
+    assert violations[0].target == "os.chdir"
+    assert violations[0].lineno == 2
+
+
+def test_aliased_os_forms_detected() -> None:
+    """词法层改名（`import os as o` / `from os import chdir`）同样检出。"""
+    assert _side_effect_kinds('import os as o\no.chdir("/tmp")\n') == [KIND_CHDIR]
+    assert _side_effect_kinds('import os as o\no.environ["A"] = "1"\n') == [
+        KIND_ENVIRON_ASSIGN
+    ]
+    assert _side_effect_kinds("from os import chdir as cd\ncd('/tmp')\n") == [
+        KIND_CHDIR
+    ]
+    assert _side_effect_kinds("from os import environ\nenviron['A'] = '1'\n") == [
+        KIND_ENVIRON_ASSIGN
+    ]
+    assert _side_effect_kinds("from os import putenv\nputenv('A', '1')\n") == [
+        KIND_PUTENV
+    ]
+
+
+def test_reads_and_child_env_are_allowed() -> None:
+    """读环境、把环境显式传给子进程都不改本进程 —— 不检出。"""
+    source = "\n".join(
+        [
+            "import os",
+            "import subprocess",
+            "home = os.environ.get('WING_HOME')",
+            "keys = os.environ['PATH']",
+            "child = subprocess.run(['x'], env={'WING_HOME': home}, check=True)",
+            "cwd = os.getcwd()",
+            "print(os.path.join(home, 'x'))",
+        ]
+    )
+    assert scan_side_effects(source) == []
+
+
+def test_dynamic_side_effects_are_accepted_risk() -> None:
+    assert scan_side_effects("import os\nsetattr(os, 'chdir')('/tmp')\n") == []
+    assert scan_side_effects("import os\nf = os.chdir\n") == []
+    assert scan_side_effects("def broken(:\n") == []
+
+
+def test_scenarios_have_no_side_effects() -> None:
+    """真场景零违规：门禁在每次 `test-probe` 运行中自证。"""
+    violations = scan_scenario_side_effects()
+    assert not violations, (
+        "probe 场景禁止改本进程的环境 / 工作目录（要传环境就传 `env=` 给子进程）：\n"
+        + format_side_effects(violations)
+    )
+
+
+def test_scan_scenario_side_effects_reads_tree(tmp_path: Path) -> None:
+    bad = tmp_path / "test_bad.py"
+    bad.write_text('import os\nos.chdir("/tmp")\n', encoding="utf-8")
+    good = tmp_path / "test_good.py"
+    good.write_text("import os\nos.getcwd()\n", encoding="utf-8")
+    violations = scan_scenario_side_effects(tmp_path)
+    assert [Path(v.path).name for v in violations] == ["test_bad.py"]
+    assert format_side_effects([]) == "no scenario side effects found"

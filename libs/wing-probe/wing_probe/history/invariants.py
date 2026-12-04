@@ -74,6 +74,7 @@ TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
         "tool_execution_timing",
         "tool_call_result",
         "llm_call_metrics",
+        "llm_call_finished",
         "assistant_turn",
         "tool_result_turn",
         "user_message_queued",
@@ -84,6 +85,7 @@ TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
         "session_history_refreshed",
         "session_state_changed",
         "session_init",
+        "settings_changed",
         # event/query_response.py
         "context_stats",
         "branch_targets",
