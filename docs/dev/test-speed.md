@@ -10,7 +10,7 @@
 |---|---|---|---|
 | `make test-python` | 两段串行：`libs/wing_hooks/tests`（独立进程），然后 `libs/core/tests` + `libs/wing-sdk/tests`（xdist，`--dist loadfile`） | `min(8, 核数)`（`PYTEST_WORKERS`） | `max(2, min(4, 核数/3))`（`WING_TEST_BUDGET_PYTEST`） |
 | `make test-probe` | `libs/wing-probe`（xdist，`--dist loadfile`） | `1.5 × 核数`（`PROBE_WORKERS`） | 同左（见 §2.1，它要的是延迟覆盖不是算力） |
-| `make test-rust` | 55 个测试二进制 + doctests（`scripts/test_rust_parallel.py`） | `--cores 核数` | `max(2, min(4, 核数/3))`（`WING_TEST_BUDGET_RUST`） |
+| `make test-rust` | 全部测试二进制 + doctests（`scripts/test_rust_parallel.py` 按 cargo 消息自动发现，数不写死） | `--cores 核数` | `max(2, min(4, 核数/3))`（`WING_TEST_BUDGET_RUST`） |
 
 份额由 `scripts/collect_output.sh` 在三组并行时算成**数值**导出（`WING_TEST_BUDGET_PYTEST` /
 `_RUST`）——全仓只有那一处算它，各组只消费；同一条公式各自再写一份必然分叉。

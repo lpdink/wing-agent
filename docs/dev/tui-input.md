@@ -207,7 +207,7 @@ App 侧边沿（图片读，文本读不发前两支）:
 1. **接驳必须早于本进程任何一次 `poll`**。向导正是最早的机会（它自己也用 crossterm 的全局事件源），所以第一段就把接驳装上；反过来（先 `poll` 再装）泵线程会把真实 tty 的就绪吃掉，事件源从此再不被唤醒 —— 键盘永久哑掉（反面证据：`tests/stdin_proxy_stale_event_source.rs`）。
 2. **段与段之间绝不拆接驳**（`restore_terminal` 只写离开序列，raw mode 与 fd 0 归会话）——拆了就必须重装，而复用的单例仍指着旧的文件描述。
 
-两条都有测试，但分工要说清：`tests/stdin_proxy_two_segments.rs` / `stdin_proxy_stale_event_source.rs` 钉的是**机制**（同一单例跨段工作、注册先于接驳才有效），生产接线则由源码门禁 `tests/session_guard.rs` 钉住——它扫真实 `src/**`，断言 `stdin_proxy::install(` 恰好一处且位于 `begin_tui_session`、`stdin_proxy::restore(` 恰好一处且位于 `end_tui_session`、`restore_terminal` 不引用这两者，再加探针化的两条：`stdin_proxy::settle_paste_channel(` 恰好两处且各自早于本段第一次 poll（`run_app` 里早于 `spawn_event_stream`、`run_tui` 里早于 `run_setup_tui`）、`spawn_event_stream` 里 mode 5522 与协议机都门控在阳性判定之后（`\x1b[?5522h` 全生产唯一发送点）——零豁免；把安装挪走、把拆解加回段边界、或让协议机绕开判定，都会变红。
+两条都有测试，但分工要说清：`tests/stdin_proxy_two_segments.rs` / `stdin_proxy_stale_event_source.rs` 钉的是**机制**（同一单例跨段工作、注册先于接驳才有效），生产接线则由源码门禁 `tests/session_guard.rs` 钉住——它扫真实 `src/**`，断言 `stdin_proxy::install(` 恰好一处且位于 `begin_tui_session`、`stdin_proxy::restore(` 恰好一处且位于 `end_tui_session`、`restore_terminal` 不引用这两者，再加探针化的三条：`stdin_proxy::settle_paste_channel(` 恰好两处且各自早于本段第一次 poll（`run_app` 里早于 `spawn_event_stream`、`run_tui` 里早于 `run_setup_tui`）、`spawn_event_stream` 里 mode 5522 与协议机都门控在阳性判定之后（`\x1b[?5522h` 全生产唯一发送点）、`ImageSupport::detect(` 恰好一处且早于 `spawn_event_stream`——零豁免；把安装挪走、把拆解加回段边界、让协议机绕开判定、或把图像探测挪到事件流之后，都会变红。
 
 向导与主 TUI 的进入序列现在**逐字相同**（`?5522h` 移出 `enter_sequence`，见上「四态判定与时机」）：mode 只在协议机启动处（主 TUI 的 `spawn_event_stream`）才开，而向导自己的事件循环不驱动协议机——「向导把用户 Cmd+V 吞成没人读的协议事件」在构造上不再可能。向导同样在自己的第一次 poll 前收束探针判定（阴性共享拆解收益）。
 
