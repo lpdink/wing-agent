@@ -26,7 +26,10 @@
 - ``provider``：剧本模型（``Script`` / ``Turn`` / ``ToolCall`` / ``Usage``）、
   ``FakeProvider``、``ContextView``（请求上下文断言）。
 
-硬约束：本包不得 ``import wing``（门禁 ``wing_probe.guard`` 在每次测试运行强制）。
+硬约束（两条，门禁 ``wing_probe.guard`` 在每次测试运行强制）：
+
+- 本包不得 ``import wing``；
+- 场景不得直接写本进程的环境或工作目录（临时环境走 pytest 的 ``monkeypatch``）。
 
 硬约束之外没有别的进门要求：场景一律经公开 HTTP / WS 观测产品（见
 ``docs/dev/probe-testing.md``）。
