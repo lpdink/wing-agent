@@ -728,6 +728,16 @@ pub(crate) fn span_for_anchor(anchor: &ImageAnchor, line: usize, column: u16) ->
 mod tests {
     use super::*;
 
+    /// 布局常量的**值**是契约：用户文档按它们描述"一张图最多占多少行"，压力用例按它们
+    /// 断言预算。改一个数要同时改文档与验收清单，所以钉住（同组的前六个在
+    /// `ui/image/store.rs::the_budget_constants_keep_their_values`）。
+    #[test]
+    fn the_layout_constants_keep_their_values() {
+        assert_eq!(MIN_ANCHOR_ROWS, 1, "最矮的锚是一行（只有标题行）");
+        assert_eq!(MAX_ANCHOR_ROWS, 36, "最高 36 行（约一屏 40 行终端）");
+        assert_eq!(MAX_IMAGE_PATH_CHARS, 512, "接受的最长图片路径");
+    }
+
     // ── Row count: the shared fit ─────────────────────────────────
 
     /// The terminal every row count here is laid out for: a 10×20 pixel cell
