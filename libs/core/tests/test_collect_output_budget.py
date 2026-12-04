@@ -7,6 +7,9 @@
 断言的边界（核数 → 份额）：1→2、6→2、12→4、64→4，即 `核数/3`、下界 2、上界 4；串行模式
 （`WING_TEST_SERIAL=1`）不设预算。核数用 PATH 前置的假 `getconf` 注入，`TMPDIR` 指到 tmp
 目录——`--budget` 也会建日志目录，不碰宿主机真实的 `/tmp/wing-*-logs-*`。
+
+与 `scripts/bench_tests.py --selftest` 的分工：那边按**宿主机真实**核数钉一次（跑 `make
+check-python` 就会过一遍），这里注入核数把下限 / 上界 / 中间值三个分支都走到。
 """
 
 from __future__ import annotations
@@ -16,9 +19,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _support import fake_getconf_env
+from _support import REPO_ROOT, fake_getconf_env
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "scripts" / "collect_output.sh"
 
 

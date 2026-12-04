@@ -4,18 +4,17 @@ README 的「Built-in Tools」表是给还没跑起来的人看的工具全集�
 `crates/wing/src/shared/constants.rs` 的 `TOOL_*`（前端按这些常量认工具、渲染卡片）。
 两处名字对不上时，读者会照着 README 写一条 `tools:` 配置然后静默不生效。
 
-语言无关：只读文件比对名字集合（Python 侧不依赖 Rust 构建产物）。README 或 contexts 文件
-缺席（消融条件的极简文本状态 / 非完整 checkout）即跳过。
+语言无关：只读文件比对名字集合（Python 侧不依赖 Rust 构建产物）。README 或常量文件
+缺席（最小文本状态 / 非完整 checkout）即跳过。
 """
 
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 import pytest
+from _support import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 README = REPO_ROOT / "README.md"
 CONSTANTS = REPO_ROOT / "crates" / "wing" / "src" / "shared" / "constants.rs"
 

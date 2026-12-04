@@ -44,6 +44,9 @@ from wing.schema import (
 )
 from wing.store.file import FileMessageLog
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+"""仓库根：`libs/core/tests/<this>.py` 上溯三级。仓库级门禁（文档 / 脚本 / Makefile）用它定位。"""
+
 
 def reset_event_bus() -> None:
     """清空总线及会话管理器的订阅，仅用于不跨重置复用管理器的测试。"""
@@ -406,11 +409,22 @@ def materialize(session: Any) -> Any:
     return session
 
 
+#: 并行度旋钮：宿主机上 export 过的取值不该渗进「按核数算并行度」的断言。
+#: 新增旋钮时加到这里（环境变量赢过 Makefile 的 `?=`，漏一个就是假红）。
+PARALLELISM_KNOBS = (
+    "WING_TEST_SERIAL",
+    "WING_TEST_BUDGET_PYTEST",
+    "WING_TEST_BUDGET_RUST",
+    "PYTEST_WORKERS",
+    "PROBE_WORKERS",
+)
+
+
 def fake_getconf_env(tmp_path: Path, cores: int, **extra: str) -> dict[str, str]:
     """PATH 前置一个假 ``getconf``（只回答核数），用于测「按核数算并行度」的脚本与公式。
 
-    返回可直接传给 ``subprocess.run(env=...)`` 的环境。``WING_TEST_*`` 并行度相关变量
-    先清掉再按 ``extra`` 覆盖：宿主机上的取值不该渗进断言。
+    返回可直接传给 ``subprocess.run(env=...)`` 的环境：:data:`PARALLELISM_KNOBS` 先清掉，
+    再按 ``extra`` 覆盖。
     """
     shim = tmp_path / "fake-bin"
     shim.mkdir(exist_ok=True)
@@ -419,11 +433,7 @@ def fake_getconf_env(tmp_path: Path, cores: int, **extra: str) -> dict[str, str]
     getconf.chmod(0o755)
     env = dict(os.environ)
     env["PATH"] = f"{shim}{os.pathsep}{env.get('PATH', '')}"
-    for name in (
-        "WING_TEST_SERIAL",
-        "WING_TEST_BUDGET_PYTEST",
-        "WING_TEST_BUDGET_RUST",
-    ):
+    for name in PARALLELISM_KNOBS:
         env.pop(name, None)
     env.update(extra)
     return env

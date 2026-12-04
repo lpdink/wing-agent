@@ -20,9 +20,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _support import fake_getconf_env
+from _support import REPO_ROOT, fake_getconf_env
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 MAKEFILE = REPO_ROOT / "Makefile"
 _WORKERS = re.compile(r"(?:^|\s)-n\s+(\d+)\b")
 

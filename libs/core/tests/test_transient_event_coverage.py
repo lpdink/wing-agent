@@ -19,14 +19,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _support import REPO_ROOT
 
 from wing.event import EVENT_TYPES
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 INVARIANTS = (
     REPO_ROOT / "libs" / "wing-probe" / "wing_probe" / "history" / "invariants.py"
 )
-WANTED = ("DELTA_EVENT_TYPES", "TRANSIENT_EVENT_TYPES")
+EXTRACTED_CONSTANTS = ("DELTA_EVENT_TYPES", "TRANSIENT_EVENT_TYPES")
 
 
 def module_constants(path: Path, names: tuple[str, ...]) -> dict[str, Any]:
@@ -56,14 +56,22 @@ def module_constants(path: Path, names: tuple[str, ...]) -> dict[str, Any]:
             )
     namespace: dict[str, Any] = {}
     module = ast.fix_missing_locations(ast.Module(body=picked, type_ignores=[]))
-    exec(compile(module, str(path), "exec"), namespace)
+    try:
+        exec(compile(module, str(path), "exec"), namespace)
+    except NameError as exc:
+        pytest.fail(
+            f"{path} 里被抽取的常量依赖了不在抽取范围内的名字（{exc}）："
+            "常量顺序 / 定义位置变了，改这个抽取器"
+        )
     missing = [name for name in names if name not in namespace]
     assert not missing, f"{path} 里找不到这些模块级常量：{missing}"
     return {name: namespace[name] for name in names}
 
 
 def transient_event_types() -> frozenset[str]:
-    return frozenset(module_constants(INVARIANTS, WANTED)["TRANSIENT_EVENT_TYPES"])
+    return frozenset(
+        module_constants(INVARIANTS, EXTRACTED_CONSTANTS)["TRANSIENT_EVENT_TYPES"]
+    )
 
 
 def persisted_event_types() -> set[str]:
@@ -94,7 +102,7 @@ def test_extraction_matches_the_literal_in_the_source() -> None:
     """抽取面自证：真的从源码里读到了那份清单（而不是读到一个空集）。"""
     if not INVARIANTS.is_file():
         pytest.skip("probe package absent")
-    constants = module_constants(INVARIANTS, WANTED)
+    constants = module_constants(INVARIANTS, EXTRACTED_CONSTANTS)
     delta = frozenset(constants["DELTA_EVENT_TYPES"])
     transient = frozenset(constants["TRANSIENT_EVENT_TYPES"])
     assert {"text", "reasoning", "tool_call_stream"} == delta

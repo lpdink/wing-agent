@@ -5,71 +5,30 @@
 开头的站点绝对路径不在此列——它们不指向仓库内的文件。
 
 代码围栏与行内代码里的 `](...)` **不是链接**（CommonMark 在代码 span 内不解析链接），
-先剥掉再扫：`docs/dev/tui-rendering.md` 这类文档会把 `![alt](path)`、`[label]: url`
-当作渲染规则的例子写进代码里。
+先剥掉再扫（见 `_markdown.strip_code`）。
 
-条件中立：没有 md 文件时（消融条件的极简文本状态）本门禁自然退化为空扫描，不失败。
+缺席即跳过（两种形态）：文件被跟踪但不在磁盘上（删了没提交）→ 跳过那一个文件；链接落点
+所在的**顶层目录整棵不在**（例如 `docs/` 被整体移走）→ 跳过那一条链接。整棵树还在、只是
+某一篇被删或改名时仍然是红——那才是要抓的漂移。
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-"""`libs/core/tests/<this>.py` → 仓库根。"""
+from _markdown import strip_code
+from _support import REPO_ROOT
 
 #: 只看 git 跟踪的文件；这些目录即便被跟踪也不在交付面内（vendored / 构建产物）。
 EXCLUDED_PARTS = frozenset({"node_modules", "target", "vendor", ".venv"})
 
-_FENCE_MARKERS = ("```", "~~~")
 _LINK = re.compile(r"\]\(\s*([^)\s]+)")
 _SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
-
-
-def strip_code(text: str) -> str:
-    """剥掉围栏代码块与行内代码 span，保留其外的原文。"""
-    kept: list[str] = []
-    fence: str | None = None
-    for line in text.splitlines():
-        stripped = line.lstrip()
-        marker = next((m for m in _FENCE_MARKERS if stripped.startswith(m)), None)
-        if fence is None:
-            if marker is not None:
-                fence = marker
-                continue
-            kept.append(_strip_spans(line))
-        elif marker is not None and stripped.startswith(fence):
-            fence = None
-    return "\n".join(kept)
-
-
-def _strip_spans(line: str) -> str:
-    """把行内的反引号 span 替换成空格（CommonMark 的等长反引号配对规则）。"""
-    chars = list(line)
-    runs = [match for match in re.finditer(r"`+", line)]
-    index = 0
-    while index < len(runs):
-        opener = runs[index]
-        closer = next(
-            (
-                candidate
-                for candidate in runs[index + 1 :]
-                if len(candidate.group()) == len(opener.group())
-            ),
-            None,
-        )
-        if closer is None:  # 未配对：反引号就是普通文本
-            index += 1
-            continue
-        for position in range(opener.start(), closer.end()):
-            chars[position] = " "
-        index = runs.index(closer) + 1
-    return "".join(chars)
 
 
 def relative_links(text: str) -> list[str]:
@@ -85,13 +44,38 @@ def relative_links(text: str) -> list[str]:
     return targets
 
 
+def _tree_absent(markdown: Path, target: str) -> bool:
+    """落点所在的顶层目录在仓库里整棵不存在（= 这一套文档被整体移走）。"""
+    try:
+        relative = (markdown.parent / target).resolve().relative_to(REPO_ROOT)
+    except ValueError:  # 跑到仓库外：不是仓库内文档，交给普通存在性判定
+        return False
+    return not relative.parts or not (REPO_ROOT / relative.parts[0]).exists()
+
+
 def unresolvable_links(markdown: Path, text: str) -> list[str]:
-    """该文档里落不到实际文件的链接目标。"""
-    return [t for t in relative_links(text) if not (markdown.parent / t).exists()]
+    """该文档里落不到实际文件的链接目标（整棵文档树缺席的不算）。"""
+    return [
+        target
+        for target in relative_links(text)
+        if not (markdown.parent / target).exists()
+        and not _tree_absent(markdown, target)
+    ]
+
+
+def tracked_markdown_paths(names: list[str]) -> list[Path]:
+    """仓库相对名 → 要扫描的文档（排除 vendored 目录与磁盘上已经不存在的）。"""
+    return [
+        REPO_ROOT / name
+        for name in names
+        if name
+        and not (set(Path(name).parts) & EXCLUDED_PARTS)
+        and (REPO_ROOT / name).is_file()
+    ]
 
 
 def tracked_markdown() -> list[Path]:
-    """git 跟踪的全部 markdown（排除 vendored / 构建产物目录）。"""
+    """git 跟踪、且仍在磁盘上的 markdown。"""
     result = subprocess.run(
         ["git", "ls-files", "-z", "*.md"],
         cwd=REPO_ROOT,
@@ -100,12 +84,7 @@ def tracked_markdown() -> list[Path]:
     )
     if result.returncode != 0:
         pytest.skip("not a git checkout: cannot enumerate tracked markdown")
-    names = [name for name in result.stdout.decode().split("\0") if name]
-    return [
-        REPO_ROOT / name
-        for name in names
-        if not (set(Path(name).parts) & EXCLUDED_PARTS)
-    ]
+    return tracked_markdown_paths(result.stdout.decode().split("\0"))
 
 
 def test_tracked_markdown_relative_links_resolve() -> None:
@@ -145,3 +124,29 @@ def test_scan_finds_links_and_skips_code(tmp_path: Path) -> None:
 def test_multi_backtick_span_is_skipped() -> None:
     text = "``![alt](inside-span.png)`` 与 [真链接](docs/dev/README.md)\n"
     assert relative_links(text) == ["docs/dev/README.md"]
+
+
+def test_link_into_a_removed_document_tree_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`docs/` 整棵不在 ⇒ 跳过；`docs/` 在而某一篇不在 ⇒ 仍然红。"""
+    markdown = tmp_path / "README.md"
+    markdown.write_text("见 [接龙](docs/dev/usage.md)。\n", encoding="utf-8")
+    text = markdown.read_text(encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
+    assert unresolvable_links(markdown, text) == []
+
+    (tmp_path / "docs" / "dev").mkdir(parents=True)
+    assert unresolvable_links(markdown, text) == ["docs/dev/usage.md"]
+
+
+def test_tracked_but_deleted_markdown_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git 跟踪但磁盘已删的文件不参与扫描（否则 `FileNotFoundError` 而不是跳过）。"""
+    (tmp_path / "docs" / "dev").mkdir(parents=True)
+    (tmp_path / "docs" / "dev" / "usage.md").write_text("# x\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
+    assert tracked_markdown_paths(
+        ["docs/dev/usage.md", "docs/dev/deleted.md", "node_modules/x.md", ""]
+    ) == [tmp_path / "docs" / "dev" / "usage.md"]

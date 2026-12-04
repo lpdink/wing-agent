@@ -1,6 +1,6 @@
 """索引类文档与实际文件树的一致性门禁。
 
-三件事，全部**条件中立**（被检查的文档或章节缺席即跳过：消融条件的极简文本状态下同一套
+三件事，全部**条件中立**（被检查的文档或章节缺席即跳过：只保留最小文本时同一套
 代码必须绿）：
 
 1. `docs/dev/README.md` 的索引覆盖 `docs/dev/` 下除自身外的全部 `*.md`；
@@ -8,6 +8,14 @@
    （README 除外）全部被引用；
 3. AGENTS.md 的「项目结构」节：节内反引号里列出的路径必须存在（单向——只查列出的路径，
    不要求新模块被登记）。解析规则见 :func:`structure_violations`。
+
+两条索引**都**强制完备，是刻意的：AGENTS.md 深潜节是面向 agent 的入口，`docs/dev/README.md`
+是面向人的索引；代价是新增一篇文档要在两处登记（漏一处就红一次），换来的是两条入口都不会
+漏页。
+
+`structure_violations` 的基址是启发式（仓库根 + 本节里真实存在路径的祖先目录），所以它能
+保证的是「列出的名字**在仓库里完全不存在**」与「改名成另一个不存在的名字」会红；把某个条目
+挪到另一个已存在的同名目录下它看不出来。
 """
 
 from __future__ import annotations
@@ -17,8 +25,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from _markdown import heading_level, split_fences
+from _support import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 AGENTS = REPO_ROOT / "AGENTS.md"
 DEV_DOCS = REPO_ROOT / "docs" / "dev"
 DEV_INDEX = DEV_DOCS / "README.md"
@@ -31,22 +40,19 @@ _BRACE_GROUP = re.compile(r"^(?P<pre>.*)\{(?P<group>[^{}]*)\}(?P<post>.*)$")
 _GLOB_CHARS = frozenset("*?[")
 
 
-def _heading_level(line: str) -> int | None:
-    if not line.startswith("#"):
-        return None
-    return len(line) - len(line.lstrip("#"))
-
-
 def section(text: str, heading: str, *, level: int = 2) -> list[str] | None:
-    """markdown 里 `level` 级标题 `heading` 的正文行（到下一个同级或更高级标题为止）。"""
-    lines = text.splitlines()
+    """markdown 里 `level` 级标题 `heading` 的正文行（到下一个同级或更高级标题为止）。
+
+    先剥围栏代码块：块里的 `# 注释` 不是标题，否则会提前截断本节。
+    """
+    lines, _ = split_fences(text)
     start: int | None = None
     for index, line in enumerate(lines):
         if start is None:
-            if _heading_level(line) == level and heading in line:
+            if heading_level(line) == level and heading in line:
                 start = index + 1
             continue
-        line_level = _heading_level(line)
+        line_level = heading_level(line)
         if line_level is not None and line_level <= level:
             return lines[start:index]
     return None if start is None else lines[start:]

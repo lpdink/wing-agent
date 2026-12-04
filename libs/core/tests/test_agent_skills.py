@@ -1,15 +1,18 @@
 """`.agents/skills` 的形态门禁。
 
-两条一致性问题，都是「删散文之前先把事实钉住」：
+两条一致性问题：
 
-1. `SKILL.md` 的 frontmatter：`name` 必须等于所在目录名（加载器按目录名发现 skill，
-   name 写错就是静默不生效），`description` 必须非空（它是 skill 被检索/选择时唯一的摘要）。
-2. `wing-review` 与 `wing-scheduler` 两份 skill 里各有一份**同一份**七条架构审查清单
-   （review 的视角定义 × scheduler 派发 review 时的契约）。两份逐字相同才说明「同一个契约」，
-   否则 critic 的判据会随派发路径漂移。
+1. `SKILL.md` 的 frontmatter：`name` 必须等于所在目录名（目录名是发现单位，
+   `name` 是展示 / 去重键——两者脱钩后同一个 skill 会在不同入口显示成两个名字），
+   `description` 必须非空（它是 skill 被检索 / 选择时唯一的摘要）。
+2. `wing-review` 与 `wing-scheduler` 两份 skill 里各有一份七条架构审查清单：一边是
+   review 的视角定义，另一边是 scheduler 派发 review 时的契约。skill 没有 include
+   机制，所以同一份清单只能各写一遍、由这里逐字比对——取舍是「改清单要改两处」，
+   换来的是「两条派发路径的判据不会各说各话」。
 
-条件中立：`.agents/skills` 缺席（消融条件的极简文本状态）即跳过；两个 skill 只有一个时
-只查 frontmatter，不比对清单。
+条件中立：`.agents/skills` 缺席（最小文本状态）即跳过；两个 skill 只有一个时只查
+frontmatter，不比对清单。frontmatter 用产品同款的 `python-frontmatter` 解析，读到的就是
+加载器读到的东西。
 """
 
 from __future__ import annotations
@@ -17,9 +20,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import frontmatter as frontmatter_module
 import pytest
+from _support import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 SKILLS_DIR = REPO_ROOT / ".agents" / "skills"
 
 _CHECKLIST_FIRST = re.compile(r"^\s*1\. 分层与归属")
@@ -33,19 +37,9 @@ def skill_files() -> list[Path]:
     return sorted(SKILLS_DIR.glob("*/SKILL.md"))
 
 
-def frontmatter(text: str) -> dict[str, str]:
-    """`---` 包围的 frontmatter 的顶层 `key: value`（不做嵌套 / 多行解析）。"""
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return {}
-    fields: dict[str, str] = {}
-    for line in lines[1:]:
-        if line.strip() == "---":
-            return fields
-        key, separator, value = line.partition(":")
-        if separator and not line.startswith((" ", "\t")):
-            fields[key.strip()] = value.strip()
-    return {}
+def metadata(path: Path) -> dict[str, object]:
+    """`SKILL.md` 的 frontmatter 元数据（与 `wing/context/resources.py` 同一个解析器）。"""
+    return frontmatter_module.load(str(path)).metadata
 
 
 def numbered_checklist(text: str) -> list[str] | None:
@@ -71,7 +65,7 @@ def test_skill_frontmatter_matches_directory() -> None:
         pytest.skip(".agents/skills absent")
     problems: list[str] = []
     for path in skills:
-        fields = frontmatter(path.read_text(encoding="utf-8"))
+        fields = metadata(path)
         expected = path.parent.name
         if fields.get("name") != expected:
             problems.append(
@@ -101,14 +95,15 @@ def test_architecture_checklist_is_shared_verbatim() -> None:
     )
 
 
-def test_frontmatter_parser_reads_top_level_keys() -> None:
-    text = "---\nname: demo\ndescription: 一句话\ntags: [a, b]\n---\n\n# 标题\n"
-    assert frontmatter(text) == {
-        "name": "demo",
-        "description": "一句话",
-        "tags": "[a, b]",
-    }
-    assert frontmatter("# 没有 frontmatter\n") == {}
+def test_metadata_round_trips_a_skill_header(tmp_path: Path) -> None:
+    """扫描面自证：真 frontmatter（含多行 description 块）能被读到。"""
+    path = tmp_path / "SKILL.md"
+    path.write_text(
+        "---\nname: demo\ndescription: >\n  一句话\n  折成两行\n---\n\n# 标题\n",
+        encoding="utf-8",
+    )
+    assert metadata(path)["name"] == "demo"
+    assert "一句话" in str(metadata(path)["description"])
 
 
 def test_checklist_parser_needs_a_full_seven_item_run() -> None:

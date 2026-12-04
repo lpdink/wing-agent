@@ -16,19 +16,16 @@ from __future__ import annotations
 import ast
 import asyncio
 import time
-from pathlib import Path
 
 import pytest
 
-from _support import materialize
+from _support import REPO_ROOT, materialize
 from wing.agent import WingAgent
 from wing.agent.inbox import Inbound
 from wing.event import DeliveredEvent
 from wing.event_bus import event_bus
 from wing.runtime import WingRuntime
 from wing.schema import Message
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _runtime() -> WingRuntime:
@@ -330,8 +327,9 @@ class TestBlockedReasonVocabulary:
     """``_blocked_reason`` 的钉住条件集合（含手动压缩在飞）。
 
     手动压缩是会话级独占操作，压缩期间 status 仍是 idle——漏了这一条，逐出会把压缩
-    正在改写的链拆掉。另外把「一共几类」钉死：新增一类钉住条件时这条断言要红，
-    迫使同时更新这里的清单（以及能力面的文案）。
+    正在改写的链拆掉。另外把函数里 `return` 的**取值表达式集合**钉成字面清单：新增一类
+    钉住条件会红。代价是它同时钉住了表达式的写法（把这几个 `return` 改成先赋局部变量也算
+    变化）——那是刻意选的：这条断言的用途是「条件集合变了必须有人看一眼」。
     """
 
     @pytest.mark.asyncio

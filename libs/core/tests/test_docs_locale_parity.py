@@ -4,7 +4,7 @@
 可以各自措辞，但章节增删与示例数量必须同步，否则读者在一边找不到另一边的东西，翻译就成了
 两篇各自漂移的文档。
 
-只查两边都存在的文件；`docs/` 缺席（消融条件的极简文本状态）即跳过。标题与围栏都只在
+只查两边都存在的文件；`docs/` 缺席（只保留最小文本的状态）即跳过。标题与围栏都只在
 **代码块外**计数（示例里写的 `# 注释` 不是标题）。
 """
 
@@ -13,27 +13,16 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from _markdown import heading_level, split_fences
+from _support import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 LOCALES = {"en": REPO_ROOT / "docs" / "en", "zh": REPO_ROOT / "docs" / "zh"}
-_FENCE_MARKERS = ("```", "~~~")
 
 
 def structure(text: str) -> tuple[list[int], int]:
     """(代码块外的标题层级序列, 围栏代码块数量)。"""
-    levels: list[int] = []
-    fences = 0
-    inside = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(_FENCE_MARKERS):
-            inside = not inside
-            if inside:
-                fences += 1
-            continue
-        if not inside and stripped.startswith("#"):
-            levels.append(len(stripped) - len(stripped.lstrip("#")))
-    return levels, fences
+    lines, fences = split_fences(text)
+    return [level for level in map(heading_level, lines) if level is not None], fences
 
 
 def paired_documents() -> list[tuple[Path, Path]]:
