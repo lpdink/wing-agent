@@ -1348,6 +1348,20 @@ def _run(*levels: dict[str, Any], scenario: str = "pure_stream") -> dict[str, An
 
 def check_verdict() -> None:
     """判据：baseline / degraded / capped / unknown / low_confidence，阈值只有一处声明。"""
+    # 声明层的形态先钉住：后面所有池判据都从它派生（`cap + 1` 之类），
+    # 默认值变成 None 时这里先红，而不是在某个 evaluate 里抛 TypeError。
+    cap = verdict.DEFAULT_POOL_CAP
+    _check(
+        isinstance(cap, int) and cap > 0,
+        f"the default pool cap must be a positive int: {cap!r}",
+    )
+    declared_cap = ProviderConfig.model_fields["max_connections"].default
+    _check(
+        cap == declared_cap,
+        f"the declared default pool cap must match ProviderConfig.max_connections: "
+        f"{cap} != {declared_cap}",
+    )
+
     # 干净阶梯：基线最小 N，无命中。
     clean = verdict.evaluate_run(_run(_level(1), _level(10)))
     _check(
@@ -1364,20 +1378,8 @@ def check_verdict() -> None:
     )
 
     # 连接池上限：SSE 长连接下 sessions > 上限 ⇒ 超出的会话排队，读数不作数。
-    # 未设旗标时有效上限 = 产品配置的默认并发连接上限（声明层是唯一事实源，
-    # 这里交叉校验 verdict 没有手抄一份数字）；其余断言都从它派生，默认值改了也不会
-    # 留下「拿旧默认值当边界」的空转用例。
-    cap = verdict.DEFAULT_POOL_CAP
-    declared_cap = ProviderConfig.model_fields["max_connections"].default
-    _check(
-        isinstance(cap, int) and cap > 0,
-        f"the default pool cap must be a positive int: {cap!r}",
-    )
-    _check(
-        cap == declared_cap,
-        f"the declared default pool cap must match ProviderConfig.max_connections: "
-        f"{cap} != {declared_cap}",
-    )
+    # 未设旗标时有效上限 = 产品配置的默认并发连接上限（上面已钉住）；其余断言都从它派生，
+    # 默认值改了也不会留下「拿旧默认值当边界」的空转用例。
     default_cap = verdict.effective_pool_cap(
         {"args": {"provider_max_connections": None}}
     )
