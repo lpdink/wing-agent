@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import struct
 import time
 from collections.abc import AsyncIterator, Callable, Generator, Sequence
@@ -403,3 +404,26 @@ def materialize(session: Any) -> Any:
     session._metadata.last_interaction = datetime.now().isoformat()
     session.materialize()
     return session
+
+
+def fake_getconf_env(tmp_path: Path, cores: int, **extra: str) -> dict[str, str]:
+    """PATH 前置一个假 ``getconf``（只回答核数），用于测「按核数算并行度」的脚本与公式。
+
+    返回可直接传给 ``subprocess.run(env=...)`` 的环境。``WING_TEST_*`` 并行度相关变量
+    先清掉再按 ``extra`` 覆盖：宿主机上的取值不该渗进断言。
+    """
+    shim = tmp_path / "fake-bin"
+    shim.mkdir(exist_ok=True)
+    getconf = shim / "getconf"
+    getconf.write_text(f"#!/bin/sh\necho {cores}\n", encoding="utf-8")
+    getconf.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{shim}{os.pathsep}{env.get('PATH', '')}"
+    for name in (
+        "WING_TEST_SERIAL",
+        "WING_TEST_BUDGET_PYTEST",
+        "WING_TEST_BUDGET_RUST",
+    ):
+        env.pop(name, None)
+    env.update(extra)
+    return env
