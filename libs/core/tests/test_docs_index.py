@@ -143,6 +143,9 @@ def structure_violations(text: str) -> list[str]:
             if "/" not in token or token.startswith("/"):
                 # `/ws/term`、`/ss` 是路由与命令，不是仓库内路径。
                 continue
+            if "*" in token:
+                # glob 模式（如 `src/**`）不是字面路径。
+                continue
             if not any(
                 _resolves(base, candidate)
                 for candidate in _candidates(token)
@@ -220,6 +223,7 @@ def test_structure_violations_flags_renamed_entry(
         "## 项目结构\n"
         "### 后端：`libs/core/wing/`\n"
         "`session/session.py` 在；`session/renamed.py` 不在；`/ws/term` 是路由不是文件。\n"
+        "`src/**` 是 glob 不是字面路径。\n"
         "## 下一节\n"
         "`nope/missing.py` 不在结构节里，不检查\n"
     )
