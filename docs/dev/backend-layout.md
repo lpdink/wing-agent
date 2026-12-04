@@ -197,8 +197,12 @@
   改任何一侧都不影响另一侧。
 - 另有 `crates/wing/tests/session_guard.rs` 钉终端的**时序**不变量（不是分层，语义见
   [`tui-input.md`](tui-input.md)）与 `crates/wing/tests/program_status_guard.rs` 钉 OSC 7501 的
-  `kind`（语义见 [`tui-signals.md`](tui-signals.md)）；三者的扫描原语共用
+  `kind`（语义见 [`tui-signals.md`](tui-signals.md)）；三者的扫描原语与「生产源码」装配共用
   `crates/wing/tests/common/guard.rs`。
+- **扫描域不是同一个，这是刻意的**：两条分层规则判**整份文件**（`#[cfg(test)]` 边也算违规 ——
+  它们禁的是名字本身，而测试往上层伸手是同一种反向依赖）；时序 / `kind` / 「谁在画帧」三条规则
+  判**生产正文**（测试里调 `TestBackend` 画帧、构造 `State::Blocked(BlockKind::Permission)` 都是
+  合法的）。
 
 ## 5. 白名单：从基线 10 条到零（历史记录）
 
