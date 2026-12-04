@@ -5,8 +5,8 @@
 
 1. **英文**——含 CJK 字符即拒绝（commit message 与 PR 标题一律英文，PR 正文中文）；
 2. **首行格式**——`type(scope): description`，type ∈ feat/fix/refactor/test/docs/chore，
-   scope 为小写字母 / 数字 / 连字符，首行 ≤72 字符。`type(scope)!: description`
-   同样接受（conventional commits 的破坏性变更标记）。
+   scope 为小写字母 / 数字 / 连字符，首行 ≤72 字符。conventional commits 的破坏性变更标记
+   （`type(scope)!: …`）不在契约里：同一份契约由 `.github/workflows/pr-title.yml` 校验 PR 标题，两处必须同判。
 
 git 生成提交时调用本钩子，参数 = 提交信息文件（.git/COMMIT_EDITMSG）。注释行与 scissors
 之后是 git 的模板编排区（会被 git 移除），一并跳过，避免模板注释与 verbose diff 误报。
@@ -71,10 +71,10 @@ def offending_lines(message):
 
 
 def subject_line(message):
-    """提交信息首行（strip 后）；注释行 / 空提交返回 None。
+    """提交信息首行（strip 后）；整条信息没有可提交的正文时返回 None。
 
     空行与注释行**跳过**（git 的 cleanup 会把它们移除，模板本身就以空行 + 注释开头），
-    只有整条信息里没有可提交的正文时才返回 None。
+    不因为它们出现就放弃检查。
     """
     for line in message.splitlines():
         if SCISSORS_RE.match(line):

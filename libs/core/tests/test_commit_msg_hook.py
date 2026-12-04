@@ -15,15 +15,17 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
 import re
 import subprocess
 import sys
+import textwrap
 import types
 from pathlib import Path
 
 import pytest
+from _support import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 HOOK = REPO_ROOT / ".githooks" / "commit-msg"
 PR_TITLE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-title.yml"
 
@@ -67,6 +69,8 @@ def _require_hook() -> None:
 @pytest.fixture(scope="module")
 def hook() -> types.ModuleType:
     """把钩子当模块加载（它有 `__main__` 守卫，导入无副作用）。"""
+    if not HOOK.is_file():
+        pytest.skip(".githooks/commit-msg absent")
     loader = importlib.machinery.SourceFileLoader("wing_commit_msg_hook", str(HOOK))
     module = types.ModuleType(loader.name)
     loader.exec_module(module)
@@ -148,28 +152,44 @@ def test_reports_both_problems_at_once(tmp_path: Path) -> None:
     assert "CJK" in result.stderr
 
 
+def workflow_script() -> str:
+    """`pr-title.yml` 里那段内联 Python（heredoc 之间的正文，已去掉 YAML 缩进）。"""
+    workflow = PR_TITLE_WORKFLOW.read_text(encoding="utf-8")
+    block = re.search(r"python3 - <<'PY'\n(.*?)\n\s*PY\b", workflow, re.DOTALL)
+    assert block is not None, "pr-title.yml 的内联脚本找不到了"
+    return textwrap.dedent(block.group(1))
+
+
+def workflow_accepts(script: str, title: str) -> bool:
+    """真跑 workflow 那段脚本：退出码 0 = 标题通过。"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PR_TITLE": title},
+        check=False,
+    )
+    return result.returncode == 0
+
+
 def test_hook_and_pr_title_workflow_agree(hook: types.ModuleType) -> None:
-    """同一份契约的两个入口（提交信息 / PR 标题）判据一致。"""
+    """同一份契约的两个入口（提交信息 / PR 标题）判据一致。
+
+    不是比对两个正则的文本，而是**真跑** workflow 里的内联脚本（PR 标题经 `PR_TITLE`
+    环境变量传入，与 GitHub Actions 一致），拿它的退出码与钩子的判定逐条对账——
+    workflow 里新增/去掉某条判据会当场变红。
+    """
     if not PR_TITLE_WORKFLOW.is_file():
         pytest.skip(".github/workflows/pr-title.yml absent")
-    workflow = PR_TITLE_WORKFLOW.read_text(encoding="utf-8")
-    pattern = re.search(r'FORMAT_RE = re\.compile\(\s*\n\s*r"([^"]+)"', workflow)
-    max_len = re.search(r"^\s*MAX_LEN = (\d+)$", workflow, re.MULTILINE)
-    assert pattern is not None and max_len is not None, (
-        "pr-title.yml 的 FORMAT_RE / MAX_LEN 找不到了——两个入口的一致性断言需要它们"
-    )
-    title_re = re.compile(pattern.group(1))
-    title_max = int(max_len.group(1))
-    assert title_max == hook.SUBJECT_MAX, (
-        f"首行长度上限分叉：workflow {title_max} != 钩子 {hook.SUBJECT_MAX}"
-    )
-
-    def title_ok(subject: str) -> bool:
-        return bool(title_re.match(subject)) and len(subject) <= title_max
+    script = workflow_script()
 
     for subject in ACCEPTED:
-        assert title_ok(subject) is True, f"PR 标题门禁拒了合规标题：{subject}"
+        assert workflow_accepts(script, subject) is True, (
+            f"PR 标题门禁拒了合规标题：{subject}"
+        )
         assert hook.subject_problem(subject) is None, subject
-    for subject in REJECTED:
-        assert title_ok(subject) is False, f"PR 标题门禁放行了不合规标题：{subject}"
-        assert hook.subject_problem(subject) is not None, subject
+    for subject in [*REJECTED, "feat(gateway): 中文描述"]:
+        assert workflow_accepts(script, subject) is False, (
+            f"PR 标题门禁放行了不合规标题：{subject}"
+        )
+        assert hook.problems(f"{subject}\n"), subject
