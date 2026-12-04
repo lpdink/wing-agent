@@ -35,13 +35,10 @@
 //! 白空格不敏感（`stdin_proxy :: install (` 也算命中，与 `layer_guard` 同一约定）；测试代码
 //! 不算生产源码（文件尾部的 `#[cfg(test)] mod …` 之前的部分才是生产正文）。
 
-use std::path::PathBuf;
-
 mod common;
 
 use common::guard::{
-    Hit, SRC, collect, describe, hits as scan, hits_in as scan_in, is_test_file, production_text,
-    test_only_files,
+    Hit, Source, describe, hits as scan, hits_in as scan_in, production_sources, production_text,
 };
 
 /// 唯一的安装调用点所在文件。
@@ -56,6 +53,10 @@ const CMD_FILE: &str = "cmd/mod.rs";
 /// 一个**测试专用**文件的样本（`app/mod.rs` 的 `#[cfg(test)] mod tests;` 拥有整个目录）：
 /// 门禁必须把它排除，也要证明排除不是"扫漏了"。
 const TEST_ONLY_SAMPLE: &str = "app/tests/mod.rs";
+
+/// 本文件的针都是**调用形状**（`stdin_proxy::install(`、`State::Blocked(BlockKind::`…），
+/// 不需要整词边界：它们的记号本身不像长名字的前缀。
+const WHOLE_WORD: bool = false;
 
 const INSTALL_CALL: &str = "stdin_proxy::install(";
 const RESTORE_CALL: &str = "stdin_proxy::restore(";
@@ -73,53 +74,14 @@ const IMAGE_DETECT_CALL: &str = "ImageSupport::detect(";
 /// 源码里的字面量（含转义字节），不是渲染后的 `?5522h`。
 const PASTE_EVENTS_BYTES: &str = r"\x1b[?5522h";
 
-/// 逐文件扫描的产物：`src` 相对路径 + 生产正文（测试模块已切掉）。
-#[derive(Debug)]
-struct Production {
-    path: String,
-    production: String,
-}
-
-/// 生产源码：**生产文件**的生产正文（文件尾部内联测试模块已切掉，测试专用文件整份排除）。
-///
-/// 两种形态都要认：`#[cfg(test)] mod tests { … }` 是文件尾部；`#[cfg(test)] mod tests;`
-/// 声明一个目录，目录里的文件自己不带标记。漏掉后者会误报——测试里真的会调用本门禁的
-/// 针（`ImageSupport::detect` 在 `cargo test` 下天然降级，是写图像用例的顺手工具）。
-fn sources() -> Vec<Production> {
-    let root = PathBuf::from(SRC);
-    assert!(root.is_dir(), "源码根不存在：{}", root.display());
-    let mut raw = Vec::new();
-    collect(&root, &mut raw);
-    assert!(
-        raw.iter().any(|s| s.path == SESSION_FILE),
-        "门禁没有扫到 {SESSION_FILE}（walk 提前停了？）"
-    );
-    assert!(
-        raw.iter().any(|s| s.path == TEST_ONLY_SAMPLE),
-        "门禁没有扫到 {TEST_ONLY_SAMPLE}（walk 提前停了？）"
-    );
-    let test_only = test_only_files(&raw);
-    let production: Vec<Production> = raw
-        .into_iter()
-        .filter(|source| !is_test_file(&source.path, &test_only))
-        .map(|source| Production {
-            path: source.path,
-            production: production_text(&source.text).to_string(),
-        })
-        .collect();
-    assert!(
-        !production.iter().any(|s| s.path == TEST_ONLY_SAMPLE),
-        "{TEST_ONLY_SAMPLE} 是测试代码，必须排除在生产树之外"
-    );
-    production
+/// 生产源码：`[SESSION_FILE]` 等必须真扫到并留在生产树里；`[TEST_ONLY_SAMPLE]` 必须被排除。
+fn sources() -> Vec<Source> {
+    production_sources(&[SESSION_FILE, APP_FILE, CMD_FILE], &[TEST_ONLY_SAMPLE])
 }
 
 /// `needle` 在 `text` 里的全部命中（白空格不敏感，注释也算 —— 引用也是引用）。
-///
-/// 本门禁的针都是**调用形状**（`stdin_proxy::install(`、`State::Blocked(BlockKind::`…），
-/// 不需要整词边界：它们的记号本身不像长名字的前缀。
 fn hits(text: &str, needle: &str) -> Vec<Hit> {
-    scan(text, needle, false)
+    scan(text, needle, WHOLE_WORD)
 }
 
 /// 顶层函数声明（行首的 `fn` / `pub fn` / `pub(crate) fn`，含 `async fn`）：返回名字。
@@ -173,14 +135,7 @@ fn function_body(text: &str, name: &str) -> String {
 
 /// 全 `src/**`（生产文件的生产正文）里 `needle` 的命中，附文件路径。
 fn hits_in_sources(needle: &str) -> Vec<(String, Hit)> {
-    let sources = sources();
-    scan_in(
-        sources
-            .iter()
-            .map(|source| (source.path.as_str(), source.production.as_str())),
-        needle,
-        false,
-    )
+    scan_in(&sources(), needle, WHOLE_WORD)
 }
 
 /// 规则 1：接驳的安装点唯一、且在 `begin_tui_session`；会话确实由第一段 `init_terminal*` 开。
@@ -200,7 +155,7 @@ fn the_splice_is_installed_once_by_begin_tui_session() {
         .find(|s| s.path == SESSION_FILE)
         .expect("session file");
     assert_eq!(
-        enclosing_fn(&source.production, hit.line).as_deref(),
+        enclosing_fn(&source.text, hit.line).as_deref(),
         Some("begin_tui_session"),
         "安装点必须位于 `begin_tui_session`（真实 tty 进 raw 之后、任何 poll 之前）"
     );
@@ -211,7 +166,7 @@ fn the_splice_is_installed_once_by_begin_tui_session() {
         .filter(|(path, _)| path == SESSION_FILE)
         .filter(|(_, hit)| !hit.text.contains(BEGIN_DEF))
         .filter(|(_, hit)| {
-            enclosing_fn(&source.production, hit.line).as_deref() != Some("begin_tui_session")
+            enclosing_fn(&source.text, hit.line).as_deref() != Some("begin_tui_session")
         })
         .collect();
     assert_eq!(
@@ -221,7 +176,7 @@ fn the_splice_is_installed_once_by_begin_tui_session() {
         describe(&begins)
     );
     assert_eq!(
-        enclosing_fn(&source.production, begins[0].1.line).as_deref(),
+        enclosing_fn(&source.text, begins[0].1.line).as_deref(),
         Some("init_terminal_with"),
         "`begin_tui_session()` 只能由第一段 `init_terminal*` 调用"
     );
@@ -247,7 +202,7 @@ fn the_background_probe_stays_between_raw_mode_and_the_splice() {
         .find(|s| s.path == SESSION_FILE)
         .expect("session file");
     assert_eq!(
-        enclosing_fn(&source.production, hit.line).as_deref(),
+        enclosing_fn(&source.text, hit.line).as_deref(),
         Some("begin_tui_session"),
         "探测必须位于 `begin_tui_session`"
     );
@@ -286,7 +241,7 @@ fn the_splice_is_restored_once_by_end_tui_session() {
         .find(|s| s.path == SESSION_FILE)
         .expect("session file");
     assert_eq!(
-        enclosing_fn(&source.production, hit.line).as_deref(),
+        enclosing_fn(&source.text, hit.line).as_deref(),
         Some("end_tui_session"),
         "拆解点必须位于 `end_tui_session`（进程收尾：先还 fd 0 再写回 termios）"
     );
@@ -309,7 +264,7 @@ fn restore_terminal_never_touches_the_session() {
         .into_iter()
         .find(|s| s.path == SESSION_FILE)
         .expect("session file");
-    let body = function_body(&source.production, "restore_terminal");
+    let body = function_body(&source.text, "restore_terminal");
     for needle in ["stdin_proxy::install", "stdin_proxy::restore"] {
         assert!(
             !hits(&body, needle)
@@ -363,7 +318,7 @@ fn production_of(path: &str) -> String {
         .into_iter()
         .find(|source| source.path == path)
         .unwrap_or_else(|| panic!("门禁没有扫到 {path}"))
-        .production
+        .text
 }
 
 /// 规则 4：探针判定只在两处，且都赶在各自段的第一次 crossterm `poll` 之前。

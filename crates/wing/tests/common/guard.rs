@@ -127,6 +127,59 @@ impl Squashed {
     }
 }
 
+/// 生产源码：整棵 `SRC` 树 → 「必须是生产文件」的锚点 → 测试专用文件过滤 → 生产正文。
+///
+/// 这是门禁装配的**唯一**实现。三份门禁各自写一遍这五步，就是上一轮漂过的那一步：
+/// 「哪些文件算生产代码」的判断只要有一份忘了跟着改，那份门禁就会在合法代码上变红
+/// （或永远绿）——两种都不是能靠 review 看住的东西。
+///
+/// 两串锚点都是契约的一部分：
+///
+/// - `production_anchors`：必须存在于树里、且**留在**生产集里（既证明 walk 没提前停，
+///   也证明生产正文的切法没把它的生产代码切掉）；
+/// - `test_only_anchors`：必须存在于树里、且被**排除**（证明那些文件确实被识别成测试
+///   专用，而不是碰巧没扫到）。
+///
+/// 返回的 `Source.text` 已是生产正文（文件尾部内联 `#[cfg(test)] mod …` 之前的部分）。
+pub fn production_sources(production_anchors: &[&str], test_only_anchors: &[&str]) -> Vec<Source> {
+    let root = PathBuf::from(SRC);
+    assert!(root.is_dir(), "源码根不存在：{}", root.display());
+    let mut all = Vec::new();
+    collect(&root, &mut all);
+    assert!(
+        !all.is_empty(),
+        "扫描没有命中任何 `.rs` 文件（walk 提前停了？）"
+    );
+    for anchor in production_anchors.iter().chain(test_only_anchors) {
+        assert!(
+            all.iter().any(|source| source.path == *anchor),
+            "门禁没有扫到 {anchor}（walk 提前停了？）"
+        );
+    }
+    let test_only = test_only_files(&all);
+    let production: Vec<Source> = all
+        .into_iter()
+        .filter(|source| !is_test_file(&source.path, &test_only))
+        .map(|source| Source {
+            path: source.path,
+            text: production_text(&source.text).to_owned(),
+        })
+        .collect();
+    for anchor in production_anchors {
+        assert!(
+            production.iter().any(|source| source.path == *anchor),
+            "{anchor} 必须留在生产树里（测试代码过滤吞掉了生产文件？）"
+        );
+    }
+    for anchor in test_only_anchors {
+        assert!(
+            !production.iter().any(|source| source.path == *anchor),
+            "{anchor} 是测试代码（`#[cfg(test)] mod x;` 拥有），必须排除在生产树之外"
+        );
+    }
+    production
+}
+
 // ── 命中扫描（三份源码门禁共用）────────────────────────────────
 //
 // 「这段针在哪些行出现」只有一份实现：白空格不敏感（`stdin_proxy :: install (` 与
@@ -178,17 +231,14 @@ pub fn hits(text: &str, needle: &str, whole_word: bool) -> Vec<Hit> {
     out
 }
 
-/// 逐文件命中：`sources` 是 `(相对路径, 生产正文)`。
-pub fn hits_in<'a, I>(sources: I, needle: &str, whole_word: bool) -> Vec<(String, Hit)>
-where
-    I: IntoIterator<Item = (&'a str, &'a str)>,
-{
+/// 逐文件命中（`source.text` 是那份文件要被扫描的正文）。
+pub fn hits_in(sources: &[Source], needle: &str, whole_word: bool) -> Vec<(String, Hit)> {
     sources
-        .into_iter()
-        .flat_map(|(path, text)| {
-            hits(text, needle, whole_word)
+        .iter()
+        .flat_map(|source| {
+            hits(&source.text, needle, whole_word)
                 .into_iter()
-                .map(move |hit| (path.to_owned(), hit))
+                .map(move |hit| (source.path.clone(), hit))
         })
         .collect()
 }
@@ -206,7 +256,7 @@ pub fn describe(hits: &[(String, Hit)]) -> String {
 // `#[cfg(test)] mod tests;` 声明一个**目录**（`app/tests/` 下十几个文件），那些文件
 // 自己不带任何标记。要回答「这行代码会不会进二进制」，两种形态都得认。
 
-/// 一个模块的顶层声明：`(是否 `#[cfg(test)]` 标在它前面, 模块名)`。
+/// 一个模块的顶层声明：`(test_only, name)`（`#[cfg(test)]` 标在模块前 = 测试专用）。
 ///
 /// 对 `mod X;` 来说，前面的 `#[cfg(test)]` **就是**这个模块的配置，所以标了就是测试
 /// 专用；内联模块（`mod x {`）没有自己的文件，调用方按"解析不到"过滤掉。

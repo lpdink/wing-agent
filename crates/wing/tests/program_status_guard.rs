@@ -27,23 +27,24 @@
 //!   由 `#[cfg(test)] mod tests;` 拥有的整个目录（`app/tests/`）由 `is_test_file` 排除。
 //!   `util/program_status.rs` 的单测要构造 `Permission` 来验证格式化，那是合法的。
 
-use std::path::PathBuf;
-
 mod common;
 
 use common::guard::{
-    Hit, SRC, Source, collect, describe, hits as scan, hits_in as scan_in, is_test_file,
-    production_text, test_only_files,
+    Hit, Source, describe, hits as scan, hits_in as scan_in, production_sources, production_text,
 };
 
 /// 唯一允许产生 blocked 记录的文件。
 const APP_FILE: &str = "app/mod.rs";
 
 /// 一个**测试专用**的文件：它由 `app/mod.rs` 的 `#[cfg(test)] mod tests;` 拥有，自己不带
-/// 标记。排除它是**规则 2** 的需要 —— 该文件里有 4 处 `State::Blocked(BlockKind::Question)`
-/// （构造是合法测试数据）；`Permission` 的那几处构造在 `util/program_status.rs` 的内联
-/// `mod tests` 里，由 `production_text` 切掉，与这里无关。同时它也是「排除不是扫漏了」的锚。
+/// 标记。排除它是**规则 2** 的需要 —— 该文件里有 `State::Blocked(BlockKind::Question)` 的
+/// 构造（合法测试数据）；`Permission` 的那几处构造在 `util/program_status.rs` 的内联
+/// `mod tests` 里，由生产正文的切法处理，与这里无关。同时它也是「排除不是扫漏了」的锚。
 const TEST_FILE: &str = "app/tests/program_status.rs";
+
+/// 本文件的针是**变体名 / 生产者形状**：`CodeBlockKind::Fenced` 只是子串撞车，必须靠整词边界
+/// 排掉（另一个真同名的 `stdio/stream.rs::BlockKind` 靠变体名避开）。
+const WHOLE_WORD: bool = true;
 
 /// 生产者形状：只有 `State::Blocked(BlockKind::…` 构造 blocked 记录的 kind。
 const PRODUCER: &str = "State::Blocked(BlockKind::";
@@ -51,51 +52,19 @@ const PRODUCER: &str = "State::Blocked(BlockKind::";
 /// 已停发的 kind：构造它们就是漂移。
 const RETIRED_KINDS: &[&str] = &["BlockKind::Permission", "BlockKind::Auth"];
 
-/// 全生产树：**生产文件**的生产正文（文件尾部内联测试模块已切掉、测试专用文件已排除）。
-fn sources() -> Vec<(String, String)> {
-    let root = PathBuf::from(SRC);
-    assert!(root.is_dir(), "源码根不存在：{}", root.display());
-    let mut all: Vec<Source> = Vec::new();
-    collect(&root, &mut all);
-    assert!(
-        all.iter().any(|source| source.path == APP_FILE),
-        "门禁没有扫到 {APP_FILE}（walk 提前停了？）"
-    );
-    assert!(
-        all.iter().any(|source| source.path == TEST_FILE),
-        "门禁没有扫到 {TEST_FILE}（walk 提前停了？）"
-    );
-    let test_only = test_only_files(&all);
-    let production: Vec<(String, String)> = all
-        .into_iter()
-        .filter(|source| !is_test_file(&source.path, &test_only))
-        .map(|source| {
-            let text = production_text(&source.text).to_string();
-            (source.path, text)
-        })
-        .collect();
-    assert!(
-        !production.iter().any(|(path, _)| path == TEST_FILE),
-        "{TEST_FILE} 是测试代码（`#[cfg(test)] mod tests;` 拥有），必须排除"
-    );
-    production
+/// 全生产树：`[APP_FILE]` 必须留在生产集里，`[TEST_FILE]` 必须被排除。
+fn sources() -> Vec<Source> {
+    production_sources(&[APP_FILE], &[TEST_FILE])
 }
 
 /// `needle` 在 `text` 里的全部命中（整词口径，见 [`common::guard::hits`]）。
 fn hits(text: &str, needle: &str) -> Vec<Hit> {
-    scan(text, needle, true)
+    scan(text, needle, WHOLE_WORD)
 }
 
 /// 全生产树（生产文件的生产正文）里的命中，附文件路径。
 fn hits_in_sources(needle: &str) -> Vec<(String, Hit)> {
-    let sources = sources();
-    scan_in(
-        sources
-            .iter()
-            .map(|(path, production)| (path.as_str(), production.as_str())),
-        needle,
-        true,
-    )
+    scan_in(&sources(), needle, WHOLE_WORD)
 }
 
 /// 规则 1：`permission` / `auth` 两种 blocked kind 在生产代码里没有生产者。

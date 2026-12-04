@@ -35,7 +35,16 @@
 //! **Outside the coverage by design**: a forbidden name that is *not* the first
 //! member of a `crate::{…}` import group (`use crate::{ui, app};`), and
 //! whatever macro expansion or `include!` produces — both need a Rust parser
-//! rather than a text scan, and both are absent from this tree.
+//! rather than a text scan, and both are absent from this tree. (`wing-math`'s
+//! `tests/vendor_guard.rs` walks `std::{…}` members for its own rule; the two
+//! walks do not know about each other, and this rule has not adopted that one.)
+//!
+//! **Two scanning domains, on purpose.** The two layer rules judge the **whole
+//! file** — `#[cfg(test)]` code included. What they forbid is a name, and a test
+//! that reaches up into the layer above is the same reverse dependency; this is
+//! also what keeps the promise that even a stale doc pointer counts. The frame
+//! rule below is the opposite: a `TestBackend` draw in a test is legitimate, so
+//! it scans production code only (see [`common::guard::production_sources`]).
 //!
 //! There are no exemptions (`#[allow]`-style skips, whitelists and env switches
 //! are all absent): the rule is "zero occurrences" on both sides, so the only
@@ -46,8 +55,18 @@ use std::path::PathBuf;
 mod common;
 
 use common::guard::{
-    Hit, SRC, Source, collect, hits, is_test_file, production_text, test_only_files,
+    Hit, SRC, Source, collect, hits as scan, is_test_file, production_sources, production_text,
+    test_only_files,
 };
+
+/// The layer needles are paths (`crate::app`, `super::ui`): a match must not be
+/// part of a longer name (`crate::app_ui`, `mycrate::app`).
+const WHOLE_WORD: bool = true;
+
+/// Lines of `text` where `needle` appears as a whole path.
+fn hits(text: &str, needle: &str) -> Vec<Hit> {
+    scan(text, needle, WHOLE_WORD)
+}
 
 /// Every `.rs` file under `src/<layer>`, recursively (relative paths).
 fn layer_sources(layer: &str) -> Vec<Source> {
@@ -131,7 +150,7 @@ fn assert_clean(layer: &str, sources: &[Source], needles: &[String]) {
     let mut report = String::new();
     for source in sources {
         for needle in needles {
-            for offense in hits(&source.text, needle, true) {
+            for offense in hits(&source.text, needle) {
                 report.push_str(&format!(
                     "\n  {}:{}  `{}`  →  {}",
                     source.path, offense.line, needle, offense.text
@@ -272,26 +291,27 @@ fn draw_offenses(text: &str) -> Vec<(usize, String)> {
 
 #[test]
 fn only_the_frame_entry_point_draws_a_frame() {
-    let mut sources = Vec::new();
-    collect(&PathBuf::from(SRC), &mut sources);
-    assert_scanned(&sources, &[FRAME_ENTRY_POINT, "app/mod.rs", "cmd/setup.rs"]);
+    let sources = production_sources(
+        &[FRAME_ENTRY_POINT, "app/mod.rs", "cmd/setup.rs"],
+        &["app/tests/mod.rs"],
+    );
 
-    // The scan must really see the production code it is about.
+    // The scan must really see the production code it is about (`Source.text`
+    // is already the production part).
     for (path, anchor) in FRAME_ANCHORS {
         let source = sources
             .iter()
             .find(|source| source.path == *path)
             .unwrap_or_else(|| panic!("guard is not scanning {path}"));
         assert!(
-            production_text(&source.text).contains(anchor),
+            source.text.contains(anchor),
             "guard is not scanning the production part of {path} (`{anchor}`)"
         );
     }
 
-    let test_only = test_only_files(&sources);
     let mut report = String::new();
     for source in &sources {
-        if source.path == FRAME_ENTRY_POINT || is_test_file(&source.path, &test_only) {
+        if source.path == FRAME_ENTRY_POINT {
             continue;
         }
         for (line, text) in draw_offenses(&source.text) {
@@ -403,7 +423,7 @@ fn a_file_owned_by_a_test_module_is_test_code() {
 fn any_hit(needles: &[String], source: &str) -> bool {
     needles
         .iter()
-        .any(|needle| !hits(source, needle, true).is_empty())
+        .any(|needle| !hits(source, needle).is_empty())
 }
 
 #[test]
@@ -450,7 +470,7 @@ fn scanner_reports_the_original_line() {
     // Single line: the line and its text.
     let inline = "fn f() {\n    let r = crate::app::intent::AppIntent::Quit;\n}\n";
     assert_eq!(
-        hits(inline, "crate::app", true),
+        hits(inline, "crate::app"),
         vec![Hit {
             line: 2,
             text: "let r = crate::app::intent::AppIntent::Quit;".into(),
@@ -459,7 +479,7 @@ fn scanner_reports_the_original_line() {
     // A path split across lines is reported at the line it starts on.
     let split = "line one\nuse crate\n    ::app::App;\nline four\n";
     assert_eq!(
-        hits(split, "crate::app", true),
+        hits(split, "crate::app"),
         vec![Hit {
             line: 2,
             text: "use crate".into(),
@@ -467,9 +487,9 @@ fn scanner_reports_the_original_line() {
     );
     // A line is reported once, however many hits it holds.
     let twice = "use crate::app::x; use crate::app::y;\n";
-    assert_eq!(hits(twice, "crate::app", true).len(), 1);
+    assert_eq!(hits(twice, "crate::app").len(), 1);
     let doc = "//! State lives in `crate::app::ask_panel::AskPanel`.\n";
-    assert_eq!(hits(doc, "crate::app", true).len(), 1);
+    assert_eq!(hits(doc, "crate::app").len(), 1);
 }
 
 #[test]
@@ -484,10 +504,10 @@ fn scanner_ignores_lookalikes() {
     ]
     .join("\n");
     for needle in layer_needles(&["app", "ui", "gateway"]) {
-        assert_eq!(hits(&benign, &needle, true), Vec::new(), "{needle}");
+        assert_eq!(hits(&benign, &needle), Vec::new(), "{needle}");
     }
     // The same text under a needle it does contain.
-    let found = hits(&benign, "crate::shared", true);
+    let found = hits(&benign, "crate::shared");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].line, 1);
     // …and a longer name is not a path either, whichever side the extra
@@ -495,7 +515,7 @@ fn scanner_ignores_lookalikes() {
     for lookalike in ["use mycrate::app::App;", "use crate::app_ui::Thing;"] {
         for needle in layer_needles(&["app"]) {
             assert_eq!(
-                hits(lookalike, &needle, true),
+                hits(lookalike, &needle),
                 Vec::new(),
                 "{needle} in {lookalike}"
             );
