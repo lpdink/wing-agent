@@ -384,50 +384,6 @@ fn test_plain_up_moves_composer_cursor_while_reading() {
     assert!(!app.chat.is_at_bottom());
 }
 
-/// `↑` / `↓` 的路由是**无条件**的：归 composer（光标 / 面板导航），不因为"用户在读历史"
-/// 就改判成滚动。阅读历史的键盘通道只有 PageUp / PageDown 与 Ctrl+↑↓ / Ctrl+Home·End
-/// （鼠标滚轮自己一条通道）。
-///
-/// 这条曾是个启发式（在底边才 `↓` 滚、否则 `↑` 滚），它让"想移动光标"变成"翻走了历史"，
-/// 且上下两个方向语义相反。路由表是唯一判据，所以断言钉在 `route_key` 上而不是某次
-/// `handle_key` 的副作用上。
-#[test]
-fn test_plain_arrows_route_to_the_composer_even_while_reading() {
-    use crossterm::event::KeyCode;
-
-    let mut app = test_app();
-    set_chat_height(&mut app, 20);
-    app.chat.last_total = 100;
-    app.chat.scroll_up(5); // reading history: auto_scroll off
-    app.input.set_text("draft"); // …and there is a draft to move around in
-
-    for code in [KeyCode::Up, KeyCode::Down] {
-        assert_eq!(
-            app.route_key(&key(code)),
-            KeyRoute::Composer,
-            "{code:?} must belong to the composer, never to the chat viewport"
-        );
-    }
-    assert_eq!(
-        app.route_key(&key(KeyCode::PageUp)),
-        KeyRoute::ChatScroll(ChatScrollAction::PageUp)
-    );
-    assert_eq!(
-        app.route_key(&key(KeyCode::PageDown)),
-        KeyRoute::ChatScroll(ChatScrollAction::PageDown)
-    );
-    // Unmodified Home / End stay with the composer (line start / end); the
-    // Ctrl forms are the chat's top / bottom (pinned in
-    // `test_key_routing_of_the_idle_app`).
-    for code in [KeyCode::Home, KeyCode::End] {
-        assert_eq!(
-            app.route_key(&key(code)),
-            KeyRoute::Composer,
-            "{code:?} without a modifier belongs to the composer"
-        );
-    }
-}
-
 #[test]
 fn test_keyboard_scroll_keys_follow_the_same_contract() {
     let mut app = test_app();
@@ -832,11 +788,21 @@ fn test_key_routing_of_the_idle_app() {
         app.route_key(&key(crossterm::event::KeyCode::Char('x'))),
         KeyRoute::Composer
     );
-    // Plain arrows belong to the composer; the wheel has its own channel.
-    assert_eq!(
-        app.route_key(&key(crossterm::event::KeyCode::Up)),
-        KeyRoute::Composer
-    );
+    // Plain arrows and unmodified Home / End belong to the composer; scrolling
+    // the chat has its own channel (the page keys above, the Ctrl forms above,
+    // and the wheel on the mouse side).
+    for code in [
+        crossterm::event::KeyCode::Up,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyCode::Home,
+        crossterm::event::KeyCode::End,
+    ] {
+        assert_eq!(
+            app.route_key(&key(code)),
+            KeyRoute::Composer,
+            "{code:?} without a modifier belongs to the composer"
+        );
+    }
 }
 
 /// Ctrl+V / super+v 都是「读系统剪贴板」（L1）：前者是控制字节 0x16 的解码形态
