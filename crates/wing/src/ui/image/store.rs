@@ -1998,8 +1998,8 @@ mod tests {
     /// 断言），不是随手可调的旋钮 —— 改一个数要同时改文档与压力用例，所以把它钉住，
     /// 让"顺手调大一点"变成一次显式的决定。
     ///
-    /// 第七个（`MAX_ANCHOR_ROWS = 36` 行）在 `render/markdown/images.rs` 的单测里
-    /// （那张表「16 MiB / 16M px / 8 张 / 24 MiB / 256 / 64 / 36 行」的最后一行）。
+    /// 那张「资源上限」表的第七行（`MAX_ANCHOR_ROWS = 36`）在
+    /// `render/markdown/images.rs::the_layout_constants_keep_their_values`。
     #[test]
     fn the_budget_constants_keep_their_values() {
         assert_eq!(DEFAULT_FILE_BYTES, 16 * 1024 * 1024, "单文件 16 MiB");
