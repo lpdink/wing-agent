@@ -41,12 +41,13 @@
 //! are all absent): the rule is "zero occurrences" on both sides, so the only
 //! fix is to reference the neutral layer instead.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 mod common;
 
-use common::guard::{SRC, Source, Squashed, collect, is_insignificant, production_text};
+use common::guard::{
+    SRC, Source, Squashed, collect, is_test_file, production_text, test_only_files,
+};
 
 /// One forbidden path occurrence: 1-based line number + the line itself.
 #[derive(Debug, PartialEq, Eq)]
@@ -275,126 +276,6 @@ const FRAME_ANCHORS: &[(&str, &str)] = &[
         "pub fn push_pending(&mut self, request_id: String",
     ),
 ];
-
-/// Every module `text` declares at its top level, as `(test_only, name)`.
-///
-/// For a declaration a `#[cfg(test)]` marker in front of it *is* the module's
-/// configuration, so it is reported as test-only; an inline module (`mod x {`)
-/// has no file of its own and resolves to nothing, which the caller filters.
-fn declared_modules(text: &str) -> Vec<(bool, String)> {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut modules = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let (marked, line) = if line.starts_with("#[cfg(test)]") {
-            match lines[index + 1..]
-                .iter()
-                .find(|next| !is_insignificant(next))
-            {
-                Some(next) => (true, *next),
-                None => break,
-            }
-        } else {
-            (false, *line)
-        };
-        if let Some(name) = module_name(line) {
-            modules.push((marked, name.to_owned()));
-        }
-    }
-    modules
-}
-
-/// The name a module line declares (`mod tests;`, `pub mod planner {`).
-fn module_name(line: &str) -> Option<&str> {
-    let line = line.trim();
-    let line = line
-        .strip_prefix("pub(crate) ")
-        .or_else(|| line.strip_prefix("pub "))
-        .unwrap_or(line)
-        .strip_prefix("mod ")?
-        .trim_start();
-    let end = line
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(line.len());
-    let (name, tail) = line.split_at(end);
-    (!name.is_empty() && tail.trim_start().starts_with([';', '{'])).then_some(name)
-}
-
-/// The two paths a `mod NAME;` can name, in Rust's own resolution order.
-fn module_candidates(declaring: &str, name: &str) -> [String; 2] {
-    let dir = declaring.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-    let prefix = if dir.is_empty() {
-        String::new()
-    } else {
-        format!("{dir}/")
-    };
-    [
-        format!("{prefix}{name}.rs"),
-        format!("{prefix}{name}/mod.rs"),
-    ]
-}
-
-/// The files that are test code: the ones a `#[cfg(test)] mod` names, plus
-/// everything those declare in turn — `mod tests;` owns a whole directory, and
-/// the files in it carry no marker of their own.
-fn test_only_files(sources: &[Source]) -> BTreeSet<String> {
-    let present: BTreeSet<&str> = sources.iter().map(|source| source.path.as_str()).collect();
-    let mut test_only = BTreeSet::new();
-    let mut pending: Vec<String> = sources
-        .iter()
-        .flat_map(|source| {
-            declared_modules(&source.text)
-                .into_iter()
-                .filter(|(test_only, _)| *test_only)
-                .flat_map(|(_, name)| module_candidates(&source.path, &name))
-        })
-        .filter(|path| present.contains(path.as_str()))
-        .collect();
-    while let Some(path) = pending.pop() {
-        if !test_only.insert(path.clone()) {
-            continue;
-        }
-        let Some(source) = sources.iter().find(|source| source.path == path) else {
-            continue;
-        };
-        for (_, name) in declared_modules(&source.text) {
-            pending.extend(
-                module_candidates(&source.path, &name)
-                    .into_iter()
-                    .filter(|child| present.contains(child.as_str())),
-            );
-        }
-    }
-    test_only
-}
-
-/// Whether `path` is test code: a test module itself, or a file owned by one.
-fn is_test_file(path: &str, test_only: &BTreeSet<String>) -> bool {
-    let mut current = path.to_owned();
-    loop {
-        if test_only.contains(&current) {
-            return true;
-        }
-        match owner_module(&current) {
-            Some(owner) => current = owner,
-            None => return false,
-        }
-    }
-}
-
-/// The `mod.rs` owning `path`: `a/b/c.rs` and `a/b/c/mod.rs` are both owned by
-/// `a/b/mod.rs` (the tree keeps one at every level, so the walk terminates).
-fn owner_module(path: &str) -> Option<String> {
-    let dir = match path.strip_suffix("/mod.rs") {
-        // `a/b/mod.rs` is owned by `a/mod.rs`.
-        Some(module_dir) => module_dir.rsplit_once('/').map(|(up, _)| up).unwrap_or(""),
-        None => path.rsplit_once('/').map(|(dir, _)| dir)?,
-    };
-    Some(if dir.is_empty() {
-        "mod.rs".to_owned()
-    } else {
-        format!("{dir}/mod.rs")
-    })
-}
 
 /// Whether the draw call at `at` hands a frame to a terminal.
 ///

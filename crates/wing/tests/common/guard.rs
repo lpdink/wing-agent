@@ -1,8 +1,10 @@
-//! 源码扫描原语：`layer_guard`（分层规则）与 `session_guard`（终端时序规则）共用。
+//! 源码扫描原语：`layer_guard`（分层规则）、`session_guard`（终端时序规则）与
+//! `program_status_guard`（OSC 7501 的 kind 门禁）共用。
 //!
-//! 两份门禁的规则表完全不同，但「怎么读真实 `src/**`」只有一份：白空格处理、测试模块
-//! 截断、行号映射这些约定如果各写一遍，修 bug 只会修到一半。
+//! 三份门禁的规则表完全不同，但「怎么读真实 `src/**`」只有一份：白空格处理、测试模块
+//! 与测试专用文件的判定、行号映射这些约定如果各写一遍，修 bug 只会修到一半。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -123,4 +125,128 @@ impl Squashed {
                 .map_or((0, 1), |&(_, o, l)| (o, l)),
         }
     }
+}
+
+// ── 哪些文件是「测试代码」 ────────────────────────────────────────
+//
+// `production_text` 只切**文件尾部**的内联测试模块；本树还有第二种形态：
+// `#[cfg(test)] mod tests;` 声明一个**目录**（`app/tests/` 下十几个文件），那些文件
+// 自己不带任何标记。要回答「这行代码会不会进二进制」，两种形态都得认。
+
+/// 一个模块的顶层声明：`(是否 `#[cfg(test)]` 标在它前面, 模块名)`。
+///
+/// 对 `mod X;` 来说，前面的 `#[cfg(test)]` **就是**这个模块的配置，所以标了就是测试
+/// 专用；内联模块（`mod x {`）没有自己的文件，调用方按"解析不到"过滤掉。
+pub fn declared_modules(text: &str) -> Vec<(bool, String)> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut modules = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let (marked, line) = if line.starts_with("#[cfg(test)]") {
+            match lines[index + 1..]
+                .iter()
+                .find(|next| !is_insignificant(next))
+            {
+                Some(next) => (true, *next),
+                None => break,
+            }
+        } else {
+            (false, *line)
+        };
+        if let Some(name) = module_name(line) {
+            modules.push((marked, name.to_owned()));
+        }
+    }
+    modules
+}
+
+/// 模块行声明的名字（`mod tests;`、`pub mod planner {`）。
+fn module_name(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let line = line
+        .strip_prefix("pub(crate) ")
+        .or_else(|| line.strip_prefix("pub "))
+        .unwrap_or(line)
+        .strip_prefix("mod ")?
+        .trim_start();
+    let end = line
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(line.len());
+    let (name, tail) = line.split_at(end);
+    (!name.is_empty() && tail.trim_start().starts_with([';', '{'])).then_some(name)
+}
+
+/// `mod NAME;` 可能指向的两个路径，按 Rust 自己的解析顺序。
+fn module_candidates(declaring: &str, name: &str) -> [String; 2] {
+    let dir = declaring.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    [
+        format!("{prefix}{name}.rs"),
+        format!("{prefix}{name}/mod.rs"),
+    ]
+}
+
+/// 属于测试代码的文件：`#[cfg(test)] mod` 点名的那些，以及它们继续声明的
+/// （`mod tests;` 拥有整个目录，目录里的文件自己不带标记）。
+pub fn test_only_files(sources: &[Source]) -> BTreeSet<String> {
+    let present: BTreeSet<&str> = sources.iter().map(|source| source.path.as_str()).collect();
+    let mut test_only = BTreeSet::new();
+    let mut pending: Vec<String> = sources
+        .iter()
+        .flat_map(|source| {
+            declared_modules(&source.text)
+                .into_iter()
+                .filter(|(test_only, _)| *test_only)
+                .flat_map(|(_, name)| module_candidates(&source.path, &name))
+        })
+        .filter(|path| present.contains(path.as_str()))
+        .collect();
+    while let Some(path) = pending.pop() {
+        if !test_only.insert(path.clone()) {
+            continue;
+        }
+        let Some(source) = sources.iter().find(|source| source.path == path) else {
+            continue;
+        };
+        for (_, name) in declared_modules(&source.text) {
+            pending.extend(
+                module_candidates(&source.path, &name)
+                    .into_iter()
+                    .filter(|child| present.contains(child.as_str())),
+            );
+        }
+    }
+    test_only
+}
+
+/// `path` 是不是测试代码：测试模块本身，或由它拥有的文件。
+pub fn is_test_file(path: &str, test_only: &BTreeSet<String>) -> bool {
+    let mut current = path.to_owned();
+    loop {
+        if test_only.contains(&current) {
+            return true;
+        }
+        match owner_module(&current) {
+            Some(owner) => current = owner,
+            None => return false,
+        }
+    }
+}
+
+/// 拥有 `path` 的 `mod.rs`：`a/b/c.rs` 与 `a/b/c/mod.rs` 都由 `a/b/mod.rs` 拥有
+/// （每一层都有 `mod.rs`，所以这条链会终止）。
+fn owner_module(path: &str) -> Option<String> {
+    let dir = match path.strip_suffix("/mod.rs") {
+        // `a/b/mod.rs` is owned by `a/mod.rs`.
+        Some(module_dir) => module_dir.rsplit_once('/').map(|(up, _)| up).unwrap_or(""),
+        None => path.rsplit_once('/').map(|(dir, _)| dir)?,
+    };
+    Some(if dir.is_empty() {
+        "mod.rs".to_owned()
+    } else {
+        format!("{dir}/mod.rs")
+    })
 }
