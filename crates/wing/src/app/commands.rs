@@ -252,6 +252,15 @@ pub(super) const COMMANDS: &[CommandRoute] = &[
     },
 ];
 
+/// 命令路由表的机器可读投影（`tests/doc_command_table.rs` 的事实来源）。
+///
+/// 用户文档里的命令表只能靠人同步：这张投影让「文档列了哪些命令」与「路由器认识哪些
+/// 命令」可以逐项比对。不是运行期 API。
+#[doc(hidden)]
+pub fn routed_commands() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    COMMANDS.iter().map(|route| (route.name, route.aliases))
+}
+
 impl App {
     /// Submit the composer's product: try the command table, else send as
     /// message.

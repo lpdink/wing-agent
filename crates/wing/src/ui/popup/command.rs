@@ -182,11 +182,28 @@ static TUI_ONLY_COMMANDS: LazyLock<Vec<CommandInfo>> = LazyLock::new(|| {
     ]
 });
 
+/// TUI 补全表的机器可读投影（`tests/doc_command_table.rs` 的事实来源）。
+///
+/// 名字不带 `/`（补全表的口径），表本身是 `TUI_ONLY_COMMANDS`：用户文档里的命令表要与
+/// 路由器 `COMMANDS` 一起跟它比对。不是运行期 API。
+#[doc(hidden)]
+pub fn tui_only_table() -> Vec<(&'static str, Vec<&'static str>)> {
+    TUI_ONLY_COMMANDS
+        .iter()
+        .map(|cmd| {
+            (
+                cmd.name.as_str(),
+                cmd.aliases.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect()
+}
+
 /// The bare names of the TUI-only fallback table (tests keep it in step with
 /// the command router — see `app::tests::commands`).
 #[cfg(test)]
 pub(crate) fn tui_only_names() -> Vec<&'static str> {
-    TUI_ONLY_COMMANDS.iter().map(|c| c.name.as_str()).collect()
+    tui_only_table().into_iter().map(|(name, _)| name).collect()
 }
 
 /// Check if a bare name (without `/`) matches a TUI-only command (case-insensitive).
