@@ -6,6 +6,8 @@
 from pathlib import Path
 
 from wing_probe.guard import (
+    CATEGORY_IMPORT,
+    CATEGORY_SIDE_EFFECT,
     KIND_CHDIR,
     KIND_DUNDER_IMPORT,
     KIND_ENVIRON_ASSIGN,
@@ -218,9 +220,11 @@ def test_scan_file_and_format_report(tmp_path: Path) -> None:
 
     violations = scan_file(bad)
     assert len(violations) == 1
+    assert violations[0].category == CATEGORY_IMPORT
     report = format_violations(violations)
     assert str(bad) in report
     assert "1 forbidden import(s)" in report
+    assert "forbidden import (import)" in str(violations[0])
 
     assert scan_file(good) == []
     assert format_violations([]) == "no forbidden imports found"
@@ -270,6 +274,14 @@ def test_environ_delete_detected() -> None:
     assert _side_effect_kinds('import os\ndel os.environ["WING_HOME"]\n') == [
         KIND_ENVIRON_DELETE
     ]
+
+
+def test_side_effect_violations_render_under_their_own_category() -> None:
+    violations = scan_side_effects('import os\nos.chdir("/tmp")\n')
+    assert violations[0].category == CATEGORY_SIDE_EFFECT
+    assert "forbidden side effect (chdir)" in str(violations[0])
+    report = format_side_effects(violations)
+    assert "1 scenario side effect(s)" in report
 
 
 def test_putenv_and_chdir_detected() -> None:
