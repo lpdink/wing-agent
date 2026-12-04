@@ -2,9 +2,6 @@
 
 被守的语义：
 
-- **人类可读尺寸在两条通道上是同一份口径**：``format_size`` 的 KiB 形态
-  （``N.N KB``）与进位形态（``1024.0 KB`` → ``1.0 MB``）同时出现在工具信封与
-  上传拒绝文案里——同一个数值不该有两套写法，也不该有"1024.0 KB"这种单位内溢出；
 - **不看声明只看真实字节**：``Content-Length`` 缺席（chunked 收包）时预检无从判断，
   字节闸门必须按真实字节兜底——声明值是优化，不是判据；
 - **``name`` 是展示素材但有条数上限**：超限 400（在构造引用之前），恰好等于上限时
@@ -16,6 +13,7 @@
 """
 
 from __future__ import annotations
+
 
 import asyncio
 import contextlib
@@ -29,9 +27,8 @@ from _probe_media_images import (
     png,
     png_padded,
     sha256,
-    write_workspace_file,
 )
-from wing_probe import DriverHttpError, Probe, ToolCall, Turn
+from wing_probe import DriverHttpError, Probe
 
 # ── 模型与配置 ────────────────────────────────────────────────────
 
@@ -44,13 +41,8 @@ VISION_SPEC = {
     "capabilities": {"vision": True},
 }
 
-#: KiB 量级的上限：2500 B 的图超限（"2.4 KB"），1200 B 的图合法（"1.2 KB"）。
+#: KiB 量级的上限：2500 B 的图超限，1200 B 的图合法。
 KIB_LIMIT_IMAGES = {"max_bytes": 1500}
-
-#: 上限与载荷都落在 [1024 KiB, 1 MiB) 区间：`format_size` 的 KiB 数值会进位到
-#: 1024.0，必须改用 MB 表达（同一数值的两个单位不能同时出现）。
-CARRY_LIMIT_IMAGES = {"max_bytes": 1_048_000}
-CARRY_PAYLOAD_BYTES = 1_048_570
 
 #: 名称上限（字符数；`MediaRef.name` 与上传闸门共用同一常量）。
 NAME_MAX_CHARS = 255
@@ -59,80 +51,7 @@ NAME_MAX_CHARS = 255
 RAW_WAIT_SECONDS = 10.0
 
 
-########## 场景 1：KiB 形态与进位形态
-
-
-@pytest.mark.probe_env(models=[VISION_SPEC], images=KIB_LIMIT_IMAGES)
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_kilobyte_sizes_are_reported_on_both_sides_of_the_limit(
-    probe: Probe,
-) -> None:
-    """同一个 KiB 量级的数值：工具信封写 ``1.2 KB``、拒绝文案写 ``2.4 KB``。
-
-    覆盖点：``format_size`` 的 KiB 分支（此前只有 ``N bytes`` 与 ``N.N MB`` 两个
-    区间被覆盖，中间整整一段没有场景）。
-    """
-    small = png_padded(1200, tint=0x81)
-    big = png_padded(2500, tint=0x82)
-    write_workspace_file(probe, "small.png", small)
-
-    probe.register(
-        VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "small.png"})]),
-        Turn.of(text="small one read"),
-    )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
-    result = await session.chat("read the small image")
-    assert result.data["subtype"] == "success", result.data
-
-    event = session.watch.events("tool_call_result", where={"tool_name": "ReadImage"})[
-        0
-    ]
-    assert event.data["tool_success"] is True, event.data
-    envelope = str(event.data["tool_result"])
-    assert "| 1.2 KB |" in envelope, envelope
-    assert "bytes |" not in envelope, envelope
-
-    with pytest.raises(DriverHttpError) as failure:
-        await probe.driver_required.http.upload_media(session.session_id, big)
-    call = failure.value.call
-    assert call.status == 400, call.render()
-    assert (call.response or {}).get("detail") == (
-        "image too large: 2.4 KB exceeds the 1.5 KB per-image limit "
-        "(config images.max_bytes)"
-    ), call.render()
-    # 拒绝没有留下对象（上一轮 ReadImage 已经入库的对象还在，仅此一份）。
-    assert object_names(probe, session.session_id) == [sha256(small)]
-
-
-@pytest.mark.probe_env(models=[VISION_SPEC], images=CARRY_LIMIT_IMAGES)
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_sizes_that_round_to_1024_kb_are_reported_in_megabytes(
-    probe: Probe,
-) -> None:
-    """``1 048 570 B`` 四舍五入到 1024.0 KB → 文案改用 ``1.0 MB``（单位内不溢出）。
-
-    覆盖点：``format_size`` 的进位分支——KB 数值进位到 1024.0 时不写
-    "1024.0 KB"（同一单位内数值恒 < 1024），而是换成 MB 表达同一数值。
-    """
-    session = await probe.session(model=VISION_MODEL)
-    payload = png_padded(CARRY_PAYLOAD_BYTES, tint=0x83)
-    with pytest.raises(DriverHttpError) as failure:
-        await probe.driver_required.http.upload_media(session.session_id, payload)
-    call = failure.value.call
-    assert call.status == 400, call.render()
-    detail = str((call.response or {}).get("detail", ""))
-    assert detail == (
-        "image too large: 1.0 MB exceeds the 1023.4 KB per-image limit "
-        "(config images.max_bytes)"
-    ), detail
-    assert "1024.0 KB" not in detail, detail
-    assert not media_dir(probe, session.session_id).exists()
-
-
-########## 场景 2：没有 Content-Length 时按真实字节兜底
+########## 场景 1：不看声明，只看真实字节
 
 
 async def raw_chunked_upload(

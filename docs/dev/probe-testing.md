@@ -421,6 +421,8 @@ killpg 也 `start_new_session=True`（自成会话），所以**不在**那个�
 ## 已知取舍
 
 - **env 是 function 级**：每个场景一个新 tmp + 新网关进程 + 新假 Provider，正确性优先；实测每场景的自举 + 收尾约 0.24s（`start` 0.22s + `Driver.connect` 0.013s + `stop` 0.003s——teardown 走快停机，见上一节；`start` 里 200ms 上下是一个新解释器把网关的导入图跑一遍，其中 `fastapi` 一项占一半上下），**这部分开销靠并行摊掉，不靠共享环境**（并行不改变隔离语义，共享会）。场景数量再多一个量级、或并行度吃满之后，下一条路径仍是 spec 记的 session 级共享网关 + 按 model 名分域的剧本，`Probe` 与 `ProbeEnv` 分离就是为了那时只改 fixture 作用域；
+- **边界：这一层只守"多组件同时在场才成立"的契约**（公开 HTTP/WS/CLI 面、模型的可见回执、用户会手写的文件）。内部解析器 / 存储实现 / 派生表 / 日志布局的正确性归 `libs/core/tests`；为了凑覆盖去手改 `wing.db`、伪造产品写不出的磁盘现场（坏 `metadata.json`、`history.jsonl` 换成目录、手写 `.archive/index.json`），是把集成面变成"内部实现的第二份单测"，代价高、脆、且会把事故现场钉成契约。
+- **二批**（已收窄）：性能/时延断言、全事件类型 × `persist` 矩阵不在本层做。Anthropic 协议的自有 wire 契约已在 `scenarios/test_probe_provider_anthropic.py` 覆盖（网关 ↔ provider 是本层该守的跨组件面），但纯解析器的畸形字节矩阵仍在单测里。
 - 墙钟成本由网关启动、定时场景和最慢的单个测试文件共同决定。`test_worker_interrupt_recovery.py` 真正等待取消阶梯走完（约 18 秒），再断言迟到收口后的恢复。并行调度用 `--dist loadfile`。
 - 兜底：`make test-probe` 传 `--timeout=120`（另有场景级 `@pytest.mark.timeout(120)`），网关进程在 teardown 被 SIGKILL（快停机，见「停机：快路径与优雅路径」）；`shutdown()` 那条路径另有 wait → `terminate` → `kill` 的阶梯；
 - 网关重试在探测配置里显式打开（`max_retries=2` / `max_retry_delay=1s`，`wing_probe/env.py`）——语义重试场景需要它（`scenarios/test_react_invalid_generation.py`）。计数口径：**一次逻辑调用的剧本消费上界 = 1 + max_retries**，超出即 5xx，仍然可数。

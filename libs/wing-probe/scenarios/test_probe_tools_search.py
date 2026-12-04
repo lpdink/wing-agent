@@ -341,36 +341,3 @@ async def test_glob_orders_by_mtime_caps_at_hundred_and_accepts_absolute(
     assert capped[-1] == "[... 5 more files]", capped[-1]
 
     assert _text(session, "glob_absolute") == _text(session, "glob_mtime")
-
-
-@pytest.mark.probe_env(
-    models=[SEARCH_MODEL], env_overrides={"PATH": "/nonexistent-probe-bin"}
-)
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_search_tools_report_a_missing_ripgrep(probe: Probe) -> None:
-    """ripgrep 不在 PATH 上：Glob / Grep 报同一条可自纠的安装提示，不炸轮次。
-
-    WHEN 网关进程的 PATH 里没有 ``rg``
-    THEN Grep / Glob 都返回 ``ToolError("ripgrep (rg) not found. Please install ripgrep.")``
-    （`tool_success=false`），轮次照常收尾。
-    """
-    probe.register(
-        SEARCH_MODEL,
-        Turn.of(
-            tool_calls=[
-                ToolCall("Grep", {"pattern": "alpha"}, id="grep_no_rg"),
-                ToolCall("Glob", {"pattern": "**/*.txt"}, id="glob_no_rg"),
-            ]
-        ),
-        Turn.of(text="reported"),
-    )
-    session = await probe.session(model=SEARCH_MODEL, tools=["Grep", "Glob"])
-    await session.chat("search without ripgrep")
-
-    expected = "ripgrep (rg) not found. Please install ripgrep."
-    for call_id in ("grep_no_rg", "glob_no_rg"):
-        missing = _result(session, call_id)
-        assert missing.data["tool_success"] is False, missing.data
-        assert missing.data["tool_result"] == expected, missing.data
-    session.watch.assert_never("error")

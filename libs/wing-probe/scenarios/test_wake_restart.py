@@ -2,24 +2,22 @@
 
 被守的语义（`WakeService.recover_missed`，只靠 `wing.db` 的排期恢复，进程内状态全丢）：
 
-- **一次性**（`in:1h`）：停机窗口里错过的排期 → 新进程启动时**补发一次**，然后 `done`；
+- **一次性**（`in:1s`）：停机窗口里错过的排期 → 新进程启动时**补发一次**，然后 `done`；
 - **周期型**（`every:5s`）：错过的排期**不补发**，从启动时刻重新对齐下一次（错过的 tick 一律
   不追），之后照常触发一次（`#1`）；
 - 一条边都不漏、也不追债式连发（周期型的 `fire_count` 在重启后必须是 0，直到重新对齐的
   那一次真的到点）。
 
-硬停后将测试数据库内的排期拨到过去，确保两条触发都在网关下线期间到期。
-重启后的断言经 `/api/wake/list` 与落盘的 `history.jsonl` 观测。
+停机用 `kill -9`（`probe.env.kill_gateway()`）：优雅停机的话进程会在收尾前把到期的触发
+发掉，"错过"这个现场就造不出来。重启后旧句柄不再收事件——断言锚在 `/api/wake/list` 与
+落盘的 `history.jsonl` 上（与真实重启的用户路径一致）。
 """
 
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 import time
-from contextlib import closing
 from datetime import datetime, timedelta
-from pathlib import Path
 from collections.abc import Callable
 from typing import Any
 
@@ -33,7 +31,10 @@ PARENT_ACK = "ack"
 ONCE_PROMPT = "compensate me"
 TICK_PROMPT = "tick"
 
-ONCE_SPEC = "in:1h"
+ONCE_SPEC = "in:1s"
+
+#: 停机时长：必须 > 一次性 trigger 的 1s 排期（否则它还没到期，谈不上"错过"）。
+DOWN_SECONDS = 2.5
 
 #: 周期型间隔：要足够长，让「重启后立刻查一次」与「重新对齐后真的触发」两件事不重叠。
 TICK_SPEC = "every:5s"
@@ -82,32 +83,6 @@ async def _wait_history(
     raise AssertionError(f"{needle!r} never landed in {session_id}: {messages}")
 
 
-def _expire_stopped_gateway_timers(
-    database: Path, once_id: int, recurring_id: int
-) -> None:
-    """Prepare missed deadlines while the gateway and its scheduler are offline."""
-    overdue = int(time.time() * 1000) - 60_000
-    ids = (once_id, recurring_id)
-    with closing(sqlite3.connect(database)) as db, db:
-        columns = {
-            column[1] for column in db.execute("PRAGMA table_info(wake_trigger)")
-        }
-        required = {"id", "state", "fire_count", "next_fire_at_ms"}
-        assert required <= columns, (
-            f"wake fixture schema is missing {required - columns}"
-        )
-        rows = db.execute(
-            "SELECT id, state, fire_count FROM wake_trigger WHERE id IN (?, ?)", ids
-        ).fetchall()
-        assert set(rows) == {(wake_id, "active", 0) for wake_id in ids}, (
-            f"wake fixture requires two active timers that have never fired: {rows}"
-        )
-        db.execute(
-            "UPDATE wake_trigger SET next_fire_at_ms = ? WHERE id IN (?, ?)",
-            (overdue, *ids),
-        )
-
-
 @pytest.mark.probe_env(models=[PARENT_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
@@ -138,10 +113,9 @@ async def test_restart_compensates_once_and_realigns_recurring(probe: Probe) -> 
         )
     )["wake"]
 
+    # 硬杀：两条都还没到期（1s / 5s），收尾一行都没跑
     await probe.env.kill_gateway()
-    _expire_stopped_gateway_timers(
-        probe.env.wing_home / "core" / "wing.db", once["id"], tick["id"]
-    )
+    await asyncio.sleep(DOWN_SECONDS)
     restart_started = datetime.now()
     await probe.restart_gateway()
 

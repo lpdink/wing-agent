@@ -6,11 +6,8 @@
   对同一份字节给出同一个 mime；把 JPEG 存成 ``.png`` 读出来仍然是 ``jpeg``；
 - **尺寸只读头部**：PNG IHDR / GIF 逻辑屏 / JPEG SOFn 段扫描 / WebP 的
   VP8X·VP8L·VP8 三种 chunk——四个格式各自的真实宽高；
-- **畸形头归因为"尺寸不可解析"而不是"不支持"**：mime 认得出、尺寸认不出 → 400
-  ``cannot read <fmt> image dimensions (header truncated or corrupt)``；mime 都认不出
-  → ``not a supported image``。两条文案把"格式不认识"与"文件坏了"分开（模型 / 用户
-  的下一步动作不同：换格式 vs 换那份文件）；
-- **拒绝零副作用**：畸形字节不进媒体目录（目录整个不存在），闸门也不把会话弄坏；
+- **不认识的字节不是图片**：四种魔数之外一律 400 ``not a supported image``，且拒绝
+  不落任何字节（媒体目录整个不存在）；
 - **端到端 mime**：上传的 jpeg/gif/webp 引用进消息后，请求体 image part 的
   data URL 前缀必须是对应格式的 mime（写错会让上游 400），解码逐字节 == 上传字节。
 
@@ -27,40 +24,16 @@ from typing import Any
 import pytest
 
 from _probe_media_images import (
-    cgbi_png,
     gif,
-    gif_short,
-    gif_zero_height,
     jpeg,
-    jpeg_after_segment_not_marker,
-    jpeg_fill_bytes,
-    jpeg_only_app0,
-    jpeg_segment_overrun,
     jpeg_soi_without_marker,
-    jpeg_sof_too_short,
-    jpeg_sos_first,
-    jpeg_standalone_marker,
-    jpeg_truncated_length,
-    jpeg_zero_height,
-    jpeg_zero_segment_length,
     media_dir,
     object_names,
     png,
-    png_not_ihdr_first,
-    png_short_header,
-    png_zero_width,
     sha256,
-    webp_short_container,
-    webp_unknown_chunk,
     webp_vp8,
-    webp_vp8_bad_sync,
-    webp_vp8_short,
-    webp_vp8_zero_width,
     webp_vp8l,
-    webp_vp8l_bad_signature,
-    webp_vp8l_short,
     webp_vp8x,
-    webp_vp8x_short,
     write_workspace_file,
 )
 from wing_probe import DriverHttpError, Probe, ToolCall, Turn
@@ -75,9 +48,6 @@ VISION_SPEC: dict[str, Any] = {
     "description": "declares vision capability",
     "capabilities": {"vision": True},
 }
-
-#: 尺寸不可解析的拒绝文案模板（`upload_image_ref` 与 `image_dimensions` 的归因）。
-DIMENSIONS_DETAIL = "cannot read {label} image dimensions (header truncated or corrupt)"
 
 #: mime 认不出（既不是 png/jpeg/gif/webp）的拒绝文案。
 UNSUPPORTED_DETAIL = (
@@ -169,58 +139,6 @@ async def test_upload_reports_true_facts_for_every_supported_format(
 
 
 ########## 场景 2：畸形头 → "尺寸不可解析"（按格式归因）
-
-
-@pytest.mark.probe_env(models=[VISION_SPEC])
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_malformed_headers_are_rejected_as_unparsable_dimensions(
-    probe: Probe,
-) -> None:
-    """21 份"mime 认得出、尺寸认不出"的字节：400 + 按格式点名的文案 + 零副作用。
-
-    覆盖点：四个解析器里**每一条失败返回**——PNG 3 条（短头 / 非 IHDR / 零宽），
-    GIF 2 条（短头 / 零高），JPEG 8 条（非标记字节 / SOS 先到 / 长度字段截断 /
-    段长 < 2 / 段越界 / SOF 段过短 / 零高 / 只有 APP0 就走完），WebP 6 条
-    （未知 chunk / VP8X 过短 / VP8L 过短 / VP8L 签名错 / VP8 过短 / VP8 起始码错 /
-    零宽——其中 8 条各占一条分支）。
-    """
-    session = await probe.session(model=VISION_MODEL)
-    for label, data in (
-        ("png", png_short_header()),
-        ("png", png_not_ihdr_first()),
-        ("png", png_zero_width()),
-        ("gif", gif_short()),
-        ("gif", gif_zero_height()),
-        ("jpeg", jpeg_after_segment_not_marker()),
-        ("jpeg", jpeg_sos_first()),
-        ("jpeg", jpeg_truncated_length()),
-        ("jpeg", jpeg_zero_segment_length()),
-        ("jpeg", jpeg_segment_overrun()),
-        ("jpeg", jpeg_sof_too_short()),
-        ("jpeg", jpeg_zero_height()),
-        ("jpeg", jpeg_only_app0()),
-        ("webp", webp_unknown_chunk()),
-        ("webp", webp_vp8x_short()),
-        ("webp", webp_vp8l_short()),
-        ("webp", webp_vp8l_bad_signature()),
-        ("webp", webp_vp8_short()),
-        ("webp", webp_vp8_bad_sync()),
-        ("webp", webp_vp8_zero_width()),
-        ("webp", webp_short_container()),
-    ):
-        await assert_rejected(
-            probe, session.session_id, data, DIMENSIONS_DETAIL.format(label=label)
-        )
-
-    # 闸门没有把会话 / 存储弄坏：合法字节随后照常入库。
-    accepted = await probe.driver_required.http.upload_media(
-        session.session_id, png(2, 2, tint=0x31)
-    )
-    assert object_names(probe, session.session_id) == [accepted["media"]["id"]]
-
-
-########## 场景 3：mime 都认不出 → "不是受支持的图片"
 
 
 @pytest.mark.probe_env(models=[VISION_SPEC])
@@ -348,55 +266,3 @@ async def test_uploaded_formats_keep_their_mime_in_the_model_request(
 
 
 ########## 场景 6：同一格式的两条解析差异（fill bytes / standalone marker）
-
-
-@pytest.mark.probe_env(models=[VISION_SPEC])
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_jpeg_segment_scan_skips_fill_and_standalone_markers(
-    probe: Probe,
-) -> None:
-    """段间的 ``FF`` 填充与 RSTn 这类无长度标记不该打断 SOF 扫描。
-
-    覆盖点：`_jpeg_dimensions` 的两条"继续扫描"臂——它们若被当成段头处理，
-    尺寸会被读成垃圾值（或整份文件被判损坏）。
-    """
-    session = await probe.session(model=VISION_MODEL)
-    http = probe.driver_required.http
-    for data, expected in (
-        (jpeg_fill_bytes(), (640, 480)),
-        (jpeg_standalone_marker(), (640, 480)),
-        (jpeg(800, 600), (800, 600)),
-    ):
-        response = await http.upload_media(session.session_id, data)
-        assert response["media"]["mime"] == "image/jpeg", response
-        assert (
-            response["media"]["width"],
-            response["media"]["height"],
-        ) == expected, response
-
-
-########## 场景 7：CgBI 变体的归因（与"损坏"分开）
-
-
-@pytest.mark.probe_env(models=[VISION_SPEC])
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_apple_cgbi_png_is_attributed_as_a_variant(probe: Probe) -> None:
-    """Apple CgBI PNG：400 文案点名"变体 + 转换"，不是"头部损坏"。
-
-    覆盖点：`is_apple_cgbi_png` 的两个合取臂（前缀对 + CgBI chunk 在偏移 12），
-    以及 `upload_image_ref` 的 CgBI 分支。
-    """
-    session = await probe.session(model=VISION_MODEL)
-    with pytest.raises(DriverHttpError) as failure:
-        await probe.driver_required.http.upload_media(
-            session.session_id, cgbi_png(), name="apple.png"
-        )
-    call = failure.value.call
-    assert call.status == 400, call.render()
-    detail = str((call.response or {}).get("detail", ""))
-    assert detail.startswith("Apple CgBI PNG variant"), detail
-    assert "sips -s format png" in detail, detail
-    assert "corrupt" not in detail, detail
-    assert not media_dir(probe, session.session_id).exists()

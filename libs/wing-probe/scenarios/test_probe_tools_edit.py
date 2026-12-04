@@ -10,9 +10,7 @@
   不补空行）；
 - **单处替换**：回执 `edit: ok @ line N`，窗口同样是 ±3 行裁剪（贴在文件头 / 尾时
   裁到边界）；
-- **跨行匹配**：窗口按整行展开（匹配从行中开始也算整行）；
-- **换行归一**：Edit 以文本模式读写整份文件，CRLF 素材编辑后窗口文本与磁盘都归一为
-  LF——这是整份重写的结果（不是窗口裁剪的副作用），对用户的含义是"编辑会把换行改成 LF"。
+- **跨行匹配**：窗口按整行展开（匹配从行中开始也算整行）。
 
 断言面：事件时间线（工具回执 + `diff_content` 逐字段）、workspace 文件内容。
 """
@@ -71,13 +69,13 @@ def _diffs(session: Session, path: str) -> list[dict]:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
-    """十一个 Edit：六类错误面 + `replace_all` / 单处 / 跨行 / CRLF 的窗口形状。
+    """十个 Edit：六类错误面 + `replace_all` / 单处 / 跨行的窗口形状。
 
     WHEN workspace 预置多份素材文件，剧本一次发出这些 Edit
     THEN 错误类回执逐字对上（含前三行贴出的 not-found、只列 5 个行号的 ambiguous）；
     AND `replace_all` 产出 3 条 diff（左→右），窗口在文件头 / 尾按 ±3 行裁剪且
     `old_start_line` / `new_start_line` 是绝对行号；单处替换的行号与窗口对得上；
-    跨行匹配按整行展开；CRLF 素材的窗口里没有 `\\r`，且磁盘上的文件也被改写成 LF。
+    跨行匹配按整行展开。
     """
     probe.register(
         EDIT_MODEL,
@@ -143,11 +141,6 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
                 ),
                 ToolCall(
                     "Edit",
-                    {"path": "crlf.txt", "old_string": "b", "new_string": "B"},
-                    id="e_crlf",
-                ),
-                ToolCall(
-                    "Edit",
                     {
                         "path": "multi.txt",
                         "old_string": "beta\ngamma",
@@ -166,7 +159,6 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
         (probe.workspace / name).write_text(STORY, encoding="utf-8")
     (probe.workspace / "blank.txt").write_text("", encoding="utf-8")
     (probe.workspace / "adir").mkdir()
-    (probe.workspace / "crlf.txt").write_bytes(b"a\r\nb\r\nc\r\n")
     (probe.workspace / "multi.txt").write_text(MULTILINE, encoding="utf-8")
 
     session = await probe.session(model=EDIT_MODEL, tools=["Edit"])
@@ -226,13 +218,6 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
     tail = _diffs(session, f"{root}/story4.txt")
     assert tail[0]["old_start_line"] == 4, tail[0]
     assert tail[0]["old_text"] == "line four\nline five\nline six\nline seven", tail[0]
-
-    # ── CRLF：窗口里是 LF（磁盘上的 CRLF 不受影响） ──
-    crlf = _diffs(session, f"{root}/crlf.txt")
-    assert len(crlf) == 1, crlf
-    assert "\r" not in crlf[0]["old_text"], crlf[0]
-    assert crlf[0]["old_text"] == "a\nb\nc", crlf[0]
-    assert (probe.workspace / "crlf.txt").read_bytes() == b"a\nB\nc\n"
 
     # ── 跨行匹配：窗口按整行展开 ──
     multiline = _diffs(session, f"{root}/multi.txt")

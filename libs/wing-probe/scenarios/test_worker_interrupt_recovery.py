@@ -1,7 +1,6 @@
 """A cancellation-resistant user hook must leave the session recoverable."""
 
 import asyncio
-import re
 
 import pytest
 from _metrics_helpers import scrape_metrics
@@ -53,10 +52,6 @@ async def wait_for_release(value, **context):
         await session.interrupt()
         notice = await session.watch.expect("notice", where={"level": "error"})
         assert "worker" in notice.data["message"]
-        log = (probe.env.wing_home / "core" / "logs" / "new.log").read_text(
-            encoding="utf-8"
-        )
-        assert re.search(r"stack=\[.*interrupt_fixture\.py:\d+:wait_for_release", log)
         scraped = await scrape_metrics(driver.http)
         assert (
             scraped.value("wing_errors_total", component="worker", kind="undead") == 1

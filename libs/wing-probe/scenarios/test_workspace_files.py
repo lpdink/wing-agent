@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -240,23 +239,3 @@ async def test_workspace_head_and_non_regular_entries(probe: Probe) -> None:
         )
         assert error.status == status
         assert detail in error.response["detail"]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="uses a non-UTF-8 Linux file name")
-@pytest.mark.asyncio
-async def test_workspace_listing_omits_non_utf8_names(probe: Probe) -> None:
-    base = os.fsencode(probe.workspace)
-    with open(base + b"/\xff", "wb") as f:
-        f.write(b"file")
-    os.symlink(b"\xff", base + b"/alias")
-    body = await probe.driver_required.http.request(
-        "GET", "/api/workspace/list", params={"path": str(probe.workspace)}
-    )
-    assert body["total"] == 1
-    [entry] = body["entries"]
-    assert (entry["name"], entry["type"], entry["symlink_target"], entry["broken"]) == (
-        "alias",
-        "symlink",
-        None,
-        False,
-    )

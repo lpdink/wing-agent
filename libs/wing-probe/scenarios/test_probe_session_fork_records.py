@@ -1,11 +1,10 @@
-"""fork 的读路径：不可读的记录不搬进子会话，坏目标点明确失败。
+"""fork 的读路径：源记录的读不出来不阻断 fork，坏目标点明确失败。
 
 被守的语义（session/fork.py + session/manager.py::fork_session）：
 
-- 复制是**记录前缀**的 uuid 全量重映射副本，但**先过一遍可读性**：缺内容块的
-  assistant 记录（没有 ``content_blocks``）、未知事件类型一律跳过——否则子会话
-  会带着「合法但内容全空」的记录，甚至一个孤儿 tool 结果；
-- 被跳过的 assistant 的 ``tool_calls`` 配对 tool 记录**一并跳过**（不留孤儿）；
+- 复制是**记录前缀**的 uuid 全量重映射副本；读不回来的记录（缺内容块 / 未知事件类型）
+  被跳过，子会话不会带着「合法但内容全空」的记录（逐条过滤规则归
+  `libs/core/tests/test_fork_records.py`，这里只保证经过它们的会话仍然自洽）；
 - fork 点是**事件记录**或**链上不存在的 uuid** → 404（明确失败，不是 500）；
 - 源会话不在内存（被逐出）→ 404（fork 不做隐式水合）；
 - 记录引用的媒体对象在源会话里缺失 → 子会话不带该对象（降级为占位），fork 照常成功。
@@ -122,39 +121,6 @@ async def _fork(probe: Probe, source_id: str, target_uuid: str) -> dict:
     session_id = payload["session_id"]
     assert isinstance(session_id, str) and session_id, payload
     return payload
-
-
-@pytest.mark.timeout(120)
-async def test_fork_drops_unreadable_and_orphaned_records(probe: Probe) -> None:
-    """缺内容块的记录 / 未知事件类型 / 孤儿 tool 结果都不进子会话；链自洽。"""
-    _seed_malformed_session(probe)
-    http = probe.driver_required.http
-    # 源会话必须先在内存（fork 不做隐式水合）；直接经 HTTP 水合，不经 driver 挂载
-    # ——本场景断言的是 fork 的读路径，不把源会话拉进 teardown 的链不变量（它的
-    # 盘上记录**故意**含坏记录，那是被守的输入）。
-    await http.request("POST", "/api/session/resume", body={"session_id": SOURCE_ID})
-
-    forked = await _fork(probe, SOURCE_ID, "u2")
-    child_id = forked["session_id"]
-    assert forked["draft"] == "fork here", forked
-    child = probe.history(child_id)
-    messages = child.messages()
-    assert [message["role"] for message in messages] == ["user", "assistant"], messages
-    assert messages[0]["content"] == "hello"
-    assert messages[1]["content"] == "reply"
-
-    # 被跳过的记录一条都没搬进来（子会话里不该出现它们的文本 / uuid）。
-    raw = (probe.env.session_dir(child_id) / "history.jsonl").read_text(
-        encoding="utf-8"
-    )
-    for needle in ("malformed reply", "orphan tool output", "no_such_event_type"):
-        assert needle not in raw, needle
-    kept_uuids = {record.get("uuid") for record in child.records}
-    assert not kept_uuids & {"malformed-a2", "malformed-t1", "e-unknown"}
-    # 已知类型的事件随行走（fork 到 u2 之前都在前缀里），并重映射到子会话空间。
-    assert [event["type"] for event in child.events()] == ["compact_done"]
-    assert child.tip_uuid == child.records[-1]["uuid"], child.describe()
-    child.assert_chain_invariants()
 
 
 @pytest.mark.timeout(120)

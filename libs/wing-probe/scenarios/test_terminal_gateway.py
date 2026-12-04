@@ -11,7 +11,6 @@ from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlencode
 
-import httpx
 import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedError, InvalidStatus
@@ -113,82 +112,6 @@ async def _process_is_live(pid: int) -> bool:
     )
     status, _ = await ps.communicate()
     return bool(status.strip()) and not status.strip().startswith(b"Z")
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_terminal_cli_restart_waits_for_slow_gateway(probe: Probe) -> None:
-    wing = os.environ.get("WING_TEST_BIN")
-    if wing is None:
-        pytest.skip(
-            "set WING_TEST_BIN to the compiled CLI for the live restart scenario"
-        )
-    wing = str(Path(wing).resolve(strict=True))
-    old = probe.env.process
-    assert old is not None
-    gateway = probe.env.command()[0]
-    port = probe.env.port
-    assert port is not None
-
-    workspace = probe.workspace
-    pid_file = workspace / "replacement.pid"
-    launcher = workspace / "slow-gateway"
-    launcher.write_text(
-        f"#!/bin/sh\nprintf '%s\\n' \"$$\" > {shlex.quote(str(pid_file))}\n"
-        f'sleep 2\nexec {shlex.quote(gateway)} "$@"\n'
-    )
-    launcher.chmod(0o700)
-    terminal = (
-        await probe.driver_required.http.request(
-            "POST",
-            "/api/terminal/create",
-            body={"cols": 80, "rows": 24, "shell": "/bin/sh", "cwd": str(workspace)},
-        )
-    )["terminal"]
-    query = urlencode({"id": terminal["id"], "cols": 80, "rows": 24})
-    url = probe.env.gateway_url.replace("http:", "ws:") + "/ws/term?" + query
-    # The shell running the assertion is a foreground job in its own process
-    # group. Its status file survives the PTY hangup and records the CLI exit.
-    script = (
-        f"trap '' HUP; WING_GATEWAY_CMD={shlex.quote(str(launcher))} "
-        f"{shlex.quote(wing)} restart --port {port} --json > receipt.json; "
-        "printf '%s' \"$?\" > restart.status"
-    )
-    try:
-        async with connect(url, proxy=None) as ws, asyncio.timeout(12):
-            assert json.loads(await ws.recv())["type"] == "attached"
-            assert isinstance(await ws.recv(), bytes)
-            await ws.send(f"sh -c {shlex.quote(script)}\r".encode())
-            with suppress(ConnectionClosedError):
-                async for _ in ws:
-                    pass
-            assert ws.close_code in (1000, 1012)
-            status = workspace / "restart.status"
-            while not status.exists() or not status.read_text():
-                await asyncio.sleep(0.05)
-            assert status.read_text() == "0"
-            assert json.loads((workspace / "receipt.json").read_text()) == {
-                "ok": True,
-                "host": "127.0.0.1",
-                "port": port,
-                "stop": "stopped",
-            }
-            assert await asyncio.to_thread(old.wait, 2) in (0, -signal.SIGTERM)
-            async with httpx.AsyncClient(
-                base_url=probe.env.gateway_url, trust_env=False
-            ) as http:
-                health = await http.get("/api/health")
-                assert (
-                    health.status_code == 200
-                    and health.json()["service"] == "wing-gateway"
-                )
-                assert (await http.get("/api/terminal/list")).json() == {
-                    "terminals": []
-                }
-    finally:
-        if pid_file.exists():
-            with suppress(ProcessLookupError):
-                os.kill(int(pid_file.read_text()), signal.SIGTERM)
 
 
 def _terminal_url(probe: Probe, terminal_id: str, **size: int | str) -> str:

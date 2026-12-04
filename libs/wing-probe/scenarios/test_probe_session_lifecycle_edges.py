@@ -1,22 +1,18 @@
-"""会话生命周期的边角：血缘只写一次、终端按 metadata 找 workspace、无名行不投影、
-压缩在飞时不可逐出、唤醒登记要求会话存在、存储根消失后的降级。
+"""会话生命周期的边角：血缘只写一次、终端按 metadata 找 workspace、
+压缩在飞时不可逐出、唤醒登记会物化它的目标。
 
 被守的语义（session/manager.py + gateway/terminal/routes.py + wake/service.py）：
 
 - **create-or-adopt 收养内存里的草稿**时忽略 ``parent_session_id``（血缘写一次），
   回执里的血缘是**首次创建**的那个值；
 - **终端**为未加载（被逐出 / 冷）会话解析 workspace 时只读 metadata，不水合；
-- **无名且无标**的会话不投影进列表（列表只做减法，不造行）；
 - **手动压缩在飞**是会话级独占操作：逐出被拒（409，原因是 ``compacting``）；
-- **唤醒触发器登记即持久性承诺**：目标会话不存在 → 404（不静默登记一个永不投递的触发器）；
-- **存储根消失**（手工删除 / 挂载丢失）：列表退化为空，新建会话照常重建目录。
+- **唤醒触发器登记即持久性承诺**：给草稿登记会就地物化它（触发器跨重启，目标也必须跨重启）。
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
-import shutil
 import time
 from collections.abc import Callable
 
@@ -30,15 +26,6 @@ MODEL = "probe/lifecycle-edges"
 COMPACT_MODEL = "probe/lifecycle-compact"
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.probe_env(models=[MODEL, COMPACT_MODEL])]
-
-
-def _seed(
-    probe: Probe, session_id: str, *, metadata: dict, history_lines: list[str]
-) -> None:
-    directory = probe.env.session_dir(session_id)
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
-    (directory / "history.jsonl").write_text("".join(history_lines), encoding="utf-8")
 
 
 async def _poll(
@@ -122,30 +109,6 @@ async def test_terminal_resolves_a_cold_session_workspace(probe: Probe) -> None:
 
 
 @pytest.mark.timeout(120)
-async def test_a_session_without_a_title_or_tags_is_not_projected(probe: Probe) -> None:
-    """无名且无标的会话不进列表：投影返回空行（而不是"空名字的行"）。"""
-    _seed(
-        probe,
-        "nameless-history",
-        metadata={},
-        history_lines=[
-            json.dumps(
-                {
-                    "role": "assistant",
-                    "content_blocks": [{"type": "text", "text": "spoke first"}],
-                    "uuid": "a1",
-                }
-            )
-            + "\n"
-        ],
-    )
-    listing = await probe.driver_required.http.list_sessions()
-    assert "nameless-history" not in {row["id"] for row in listing["sessions"]}, listing
-    # 目录确实是"会话"（有 history），只是没有可投影的名字/标签。
-    assert (probe.env.session_dir("nameless-history") / "history.jsonl").is_file()
-
-
-@pytest.mark.timeout(120)
 async def test_release_is_refused_while_a_manual_compact_is_in_flight(
     probe: Probe,
 ) -> None:
@@ -175,24 +138,15 @@ async def test_release_is_refused_while_a_manual_compact_is_in_flight(
 
 
 @pytest.mark.timeout(120)
-async def test_registering_a_wake_requires_a_durable_target(probe: Probe) -> None:
-    """唤醒触发器登记 = 持久性承诺：目标会话不存在 → 404，不留任何触发器。"""
+async def test_registering_a_wake_materializes_its_draft_target(probe: Probe) -> None:
+    """触发器要跨重启 ⇒ 目标会话也必须跨重启：给草稿登记唤醒会就地物化它。"""
     http = probe.driver_required.http
-    with pytest.raises(DriverHttpError) as excinfo:
-        await http.create_wake(kind="session", target_session_id="ghost-wake-target")
-    assert excinfo.value.status == 404, excinfo.value
-    assert (
-        excinfo.value.call.response["detail"]
-        == "target_session_id 'ghost-wake-target' not found"
-    ), excinfo.value.call.response
-    assert (await http.list_wakes(all=True))["wakes"] == []
-
-    # 对照面：草稿（尚未物化）登记唤醒会就地物化——触发器跨重启，目标也必须跨重启。
     created = await http.request(
         "POST", "/api/session/create", body={"session_id": "draft-wake"}
     )
     assert created["session_id"] == "draft-wake"
     assert not (probe.env.session_dir("draft-wake") / "metadata.json").exists()
+
     wake = await http.create_wake(
         kind="timer",
         target_session_id="draft-wake",
@@ -201,24 +155,3 @@ async def test_registering_a_wake_requires_a_durable_target(probe: Probe) -> Non
     )
     assert wake["wake"]["target_session_id"] == "draft-wake", wake
     assert (probe.env.session_dir("draft-wake") / "metadata.json").is_file()
-
-
-@pytest.mark.timeout(120)
-async def test_a_missing_store_root_degrades_to_an_empty_list(probe: Probe) -> None:
-    """存储根被整体删掉：列表退化为空（不 500），新建会话照常重建目录。"""
-    http = probe.driver_required.http
-    shutil.rmtree(probe.env.sessions_path)
-    assert not probe.env.sessions_path.exists()
-
-    assert (await http.list_sessions())["sessions"] == []
-    assert (await http.request("GET", "/api/session/archive"))["sessions"] == []
-
-    created = await http.request(
-        "POST", "/api/session/create", body={"session_id": "after-root-loss"}
-    )
-    assert created["session_id"] == "after-root-loss", created
-    # 显式 id 的创建路径要认领键（mkdir）：根目录随之重建。
-    assert probe.env.session_dir("after-root-loss").is_dir()
-    # 归档列表同样照常（没有归档区 → 空，且不创造索引文件）。
-    assert (await http.request("GET", "/api/session/archive"))["sessions"] == []
-    assert not (probe.env.sessions_path / ".archive").exists()

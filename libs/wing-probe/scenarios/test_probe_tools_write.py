@@ -6,8 +6,9 @@
 - **覆盖**既有文件的旧内容读不出来时（二进制 / 非法 UTF-8）不失败：``old_text=None``
   （前端按"全新增"渲染）、行数按 0 计——"旧内容读不出"不是"写不进去"；
 - **写入目标政策**（与 Edit 共用 `resolve_write_target`）：符号链接写穿到真实目标
-  （链接目标父目录不存在 → ``No such file or directory``）、非常规文件**就地写**
-  （原子替换会把设备节点换掉）、既有但不可写的常规文件拒绝（只读位拦不住 rename）；
+  （链接目标父目录不存在 → ``No such file or directory``）、既有但不可写的常规文件
+  拒绝（只读位拦不住 rename）；非常规文件的"就地写"由单测
+  ``libs/core/tests/test_write_tool.py`` 负责；
 - **错误面**逐类独立：只读 → ``Permission denied``、目录 → ``Is a directory``、
   父路径是文件 → ``Not a directory``、路径含 NUL 字节 → ``write: error writing …``
   （非 OSError 也不逃逸成异常）；失败时**目标目录零残留**（tmp 被丢弃）；
@@ -21,10 +22,7 @@
 from __future__ import annotations
 
 import os
-import socket
 import stat
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -183,35 +181,3 @@ async def test_write_target_policy_and_error_wording(probe: Probe) -> None:
     session.watch.assert_never("error")
     sealed.chmod(0o700)
     readonly.chmod(0o644)
-
-
-@pytest.mark.probe_env(models=[WRITE_MODEL])
-@pytest.mark.asyncio
-async def test_write_does_not_replace_a_unix_socket(probe: Probe) -> None:
-    # Unix socket addresses have a short platform-wide length limit.
-    with (
-        TemporaryDirectory(prefix="wing-write-", dir="/tmp") as directory,
-        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
-    ):
-        path = Path(directory) / "s"
-        listener.bind(str(path))
-        original = path.lstat()
-        probe.register(
-            WRITE_MODEL,
-            Turn.of(
-                tool_calls=[
-                    ToolCall(
-                        "Write", {"path": str(path), "content": NEW_TEXT}, id="socket"
-                    )
-                ]
-            ),
-            Turn.of(text="finished"),
-        )
-        session = await probe.session(model=WRITE_MODEL, tools=["Write"])
-        assert (await session.chat("try writing to the socket path")).data[
-            "subtype"
-        ] == "success"
-        assert _error(session, "socket").startswith(f"write: cannot write '{path}':")
-        current = path.lstat()
-        assert stat.S_ISSOCK(current.st_mode)
-        assert (current.st_dev, current.st_ino) == (original.st_dev, original.st_ino)
