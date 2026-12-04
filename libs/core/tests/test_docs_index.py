@@ -229,9 +229,10 @@ def test_structure_violations_flags_renamed_entry(
 def test_structure_tree_inside_a_fence_is_still_checked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """结构树整个住在围栏里（AGENTS.md 就是这样）：围栏内的路径仍要检查。
+    """结构树整个住在围栏里（AGENTS.md 就是这样）：围栏内的路径必须照样检查。
 
-    回归：曾把「节的正文」按围栏剥离，结构节从 283 行掉到 25 行，围栏里的路径全部漏检。
+    节的边界只在围栏外认标题，正文（含围栏里的整棵树）按原始行交给扫描——按围栏剥正文
+    会把这份结构索引整块漏掉。
     """
     monkeypatch.setattr(
         sys.modules[__name__],

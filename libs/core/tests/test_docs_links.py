@@ -22,7 +22,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
-from _markdown import strip_code
+from _markdown import fence_flags, strip_code
 from _support import REPO_ROOT
 
 #: 只看 git 跟踪的文件；这些目录即便被跟踪也不在交付面内（vendored / 构建产物）。
@@ -156,6 +156,32 @@ def test_absent_tree_whitelist_does_not_hide_typos_or_root_files(
     text = "见 [接龙](doc/dev/usage.md) 与 [根](AGENTS.md)。\n"
     markdown.write_text(text, encoding="utf-8")
     assert unresolvable_links(markdown, text) == ["doc/dev/usage.md", "AGENTS.md"]
+
+
+def test_both_document_roots_may_be_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`docs/` 与 `.agents/` 都在白名单里（两棵都会被整体移走）。"""
+    monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
+    markdown = tmp_path / "README.md"
+    text = "见 [接龙](docs/dev/usage.md) 与 [技能](.agents/skills/x/SKILL.md)。\n"
+    markdown.write_text(text, encoding="utf-8")
+    assert unresolvable_links(markdown, text) == []
+
+
+def test_tracked_markdown_closes_every_fence() -> None:
+    """每篇文档的围栏代码块必须闭合。
+
+    未闭合的围栏会把后半篇都算成代码，链接门禁因此看不见它——而且这样的文档在渲染时
+    本来也是坏的（表格行会被多行 code span 拆断）。
+    """
+    unbalanced = [
+        str(path.relative_to(REPO_ROOT))
+        for path in tracked_markdown()
+        if (flags := fence_flags(path.read_text(encoding="utf-8", errors="replace")))
+        and flags[-1]
+    ]
+    assert not unbalanced, "这些文档有未闭合的围栏代码块：\n" + "\n".join(unbalanced)
 
 
 def test_tracked_but_deleted_markdown_is_skipped(
