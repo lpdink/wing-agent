@@ -38,9 +38,12 @@ jobs:
           )
 
           # 规范：type(scope): description；type 固定六种，scope 为模块名（小写字母/数字/连字符）。
+          # 与 .githooks/commit-msg 是同一份契约（形态 + 长度），
+          # libs/core/tests/test_commit_msg_hook.py 用同一批样本对跑两个实现。
           FORMAT_RE = re.compile(
               r"^(feat|fix|refactor|test|docs|chore)\([a-z0-9][a-z0-9-]*\): \S"
           )
+          MAX_LEN = 72
 
 
           def first_cjk(text):
@@ -62,6 +65,8 @@ jobs:
                   "需匹配 `type(scope): 描述`——type ∈ feat|fix|refactor|test|docs|chore，"
                   "scope 为模块名（例：feat(acp): add ...）"
               )
+          if len(title) > MAX_LEN:
+              problems.append(f"标题 {len(title)} 字符，超过 {MAX_LEN}")
 
           if problems:
               print("❌ PR 标题不符合规范：")
