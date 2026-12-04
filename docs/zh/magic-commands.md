@@ -21,6 +21,8 @@
 | `/clear` | | | 清空聊天视图 |
 | `/copy` | | `[N]` | 复制最近（或第 N 条）assistant 消息到剪贴板 |
 | `/tips` | | | 列出全部开屏提示（欢迎屏每次启动只轮换显示其中一条） |
+| `/recover` | | | 把「投递不确定」的最后一次提交放回输入区（本地「在飞 / 不确定」状态，见 `app/commands.rs::recover_submission`） |
+| `/sync` | | | 重新拉取当前会话的历史（本地视图与网关对齐） |
 | `/new` | | `[name]` | 创建新 session |
 | `/session` | `/ss` | `[session_id]` | 切换 session，或逐层浏览会话（`→` 进入某任务的子会话 / `←` 返回 / 打字搜索全部） |
 | `/fork` | | `<uuid>` | 从指定消息分叉出新 session |
@@ -35,8 +37,11 @@
 | `/skills` | | | 显示已加载的 skills |
 | `/rewind` | | `<uuid>` | 回退到指定消息（丢弃其后所有消息） |
 | `/reload` | | | 重载配置、hooks、provider、skills（无需重启） |
+| `/settings` | `/config` `/set` | | 打开设置面板（改 gateway 与界面配置；TUI 写配置的唯一入口） |
 
-本清单的事实来源是 `crates/wing/src/ui/popup/command.rs`（`TUI_ONLY_COMMANDS`）。
+本清单的事实来源是 `crates/wing/src/app/commands.rs`（`COMMANDS`，路由器）与
+`crates/wing/src/ui/popup/command.rs`（`TUI_ONLY_COMMANDS`，补全兜底）；两个表与本文的
+表格由 `crates/wing/tests/doc_command_table.rs` 逐项比对（名字 + 别名）。
 
 ## 会话管理
 

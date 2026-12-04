@@ -6,7 +6,7 @@
 //!   repo alone.
 //! - **`e2e` / `guard` / `pty`**: the scaffolding every integration-test family
 //!   shares (a fake gateway + `WING_HOME`, the source-scanning primitives behind
-//!   the two guards, the pty primitives). Each submodule's header states its own
+//!   the guards, the pty primitives). Each submodule's header states its own
 //!   contract; none of them is specific to the render tests.
 //!
 //! `BaselineCell::frame()` replicates the CURRENT production per-frame path

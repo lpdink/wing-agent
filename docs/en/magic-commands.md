@@ -21,6 +21,8 @@ Despite the name, there is no backend "magic dispatch" anymore. A slash command 
 | `/clear` | | | Clear the chat view |
 | `/copy` | | `[N]` | Copy the last (or Nth) assistant message to clipboard |
 | `/tips` | | | List every startup tip (the welcome block rotates one per launch) |
+| `/recover` | | | Put the last submission with uncertain delivery back in the input area (the local "uncertain" send state) |
+| `/sync` | | | Fetch the current session's history again (align the local view with the gateway) |
 | `/new` | | `[name]` | Create a new session |
 | `/session` | `/ss` | `[session_id]` | Switch to a session, or browse sessions one layer at a time (`→` enters a task's crew, `←` goes back, typing searches everything) |
 | `/fork` | | `<uuid>` | Fork a new session from a specific message |
@@ -35,8 +37,12 @@ Despite the name, there is no backend "magic dispatch" anymore. A slash command 
 | `/skills` | | | Show loaded skills |
 | `/rewind` | | `<uuid>` | Rewind to a specific message (discards later messages) |
 | `/reload` | | | Reload config, hooks, provider, skills (no restart needed) |
+| `/settings` | `/config` `/set` | | Open the settings panel (gateway & interface config; the TUI's only way to write config) |
 
-The source of truth for this list is `crates/wing/src/ui/popup/command.rs` (`TUI_ONLY_COMMANDS`).
+The source of truth for this list is `crates/wing/src/app/commands.rs` (`COMMANDS`, the
+router) and `crates/wing/src/ui/popup/command.rs` (`TUI_ONLY_COMMANDS`, the completion
+fallback); `crates/wing/tests/doc_command_table.rs` compares both tables with this one,
+name by name and alias by alias.
 
 ## Session management
 

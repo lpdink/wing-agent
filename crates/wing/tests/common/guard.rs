@@ -1,8 +1,10 @@
-//! 源码扫描原语：`layer_guard`（分层规则）与 `session_guard`（终端时序规则）共用。
+//! 源码扫描原语：`layer_guard`（分层规则）、`session_guard`（终端时序规则）与
+//! `program_status_guard`（OSC 7501 的 kind 门禁）共用。
 //!
-//! 两份门禁的规则表完全不同，但「怎么读真实 `src/**`」只有一份：白空格处理、测试模块
-//! 截断、行号映射这些约定如果各写一遍，修 bug 只会修到一半。
+//! 三份门禁的规则表完全不同，但「怎么读真实 `src/**`」只有一份：白空格处理、测试模块
+//! 与测试专用文件的判定、行号映射这些约定如果各写一遍，修 bug 只会修到一半。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -10,7 +12,10 @@ use std::path::PathBuf;
 /// 包内源码根（`crates/wing/src`）。
 pub const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 
-/// 逐文件扫描的产物：`path`（相对 `SRC`、斜杠分隔）+ 原始文本。
+/// 逐文件扫描的产物：`path`（相对 `SRC`、斜杠分隔）+ **该门禁要扫的那份正文**。
+///
+/// `collect` 给原文（「整份文件」域的规则用它，见 `layer_guard` 头部）；`production_sources`
+/// 给生产正文（「生产正文」域）。同一个类型两种产出，所以用它取数的一方要说清自己在哪个域。
 #[derive(Debug)]
 pub struct Source {
     pub path: String,
@@ -84,6 +89,9 @@ pub fn opens_a_module(line: &str) -> bool {
 /// 源码里有中文注释（多字节），命中偏移是**字节**偏移，所以映射必须按字节走。
 /// Rust 的 token 流不在乎路径里的空白（`crate :: app`、跨行的 `crate::{`），
 /// 门禁也不该在乎；但报告仍要给出真实行号。
+///
+/// `crates/wing-math/tests/vendor_guard.rs` 的 `Flattened` 是同一件事的跨 crate 版本
+/// （按**字节**建表）。改这里的语义请同时看那边。
 pub struct Squashed {
     pub text: String,
     /// 每个保留字符的 `(压缩串偏移, 原始字节偏移, 1 起的行号)`；只经 `origin` 读取。
@@ -122,5 +130,335 @@ impl Squashed {
                 .get(i.saturating_sub(1))
                 .map_or((0, 1), |&(_, o, l)| (o, l)),
         }
+    }
+}
+
+/// 生产源码：整棵 `SRC` 树 → 「必须是生产文件」的锚点 → 测试专用文件过滤 → 生产正文。
+///
+/// 这是门禁装配的**唯一**实现：「哪些文件算生产代码」的判断只要有一份忘了跟着改，
+/// 那份门禁就会在合法代码上变红（或永远绿）——两种都不是能靠 review 看住的东西。
+///
+/// 两串锚点都是契约的一部分：
+///
+/// - `production_anchors`：必须存在于树里、且**留在**生产集里（既证明 walk 没提前停，
+///   也证明生产正文的切法没把它的生产代码切掉）；
+/// - `test_only_anchors`：必须存在于树里、且被**排除**（证明那些文件确实被识别成测试
+///   专用，而不是碰巧没扫到）。
+///
+/// 返回的 `Source.text` 已是生产正文（文件尾部内联 `#[cfg(test)] mod …` 之前的部分）。
+pub fn production_sources(production_anchors: &[&str], test_only_anchors: &[&str]) -> Vec<Source> {
+    let root = PathBuf::from(SRC);
+    assert!(root.is_dir(), "源码根不存在：{}", root.display());
+    let mut all = Vec::new();
+    collect(&root, &mut all);
+    assert!(
+        !all.is_empty(),
+        "扫描没有命中任何 `.rs` 文件（walk 提前停了？）"
+    );
+    production_of(&all, production_anchors, test_only_anchors)
+}
+
+/// [`production_sources`] 的纯函数内核：从一棵**已读入**的树装配生产源码（锚点契约同它）。
+///
+/// 拆出来是为了让「不许空转」的四个契约能拿合成树直接测：真树上验「锚点缺席会 panic」
+/// 得先删掉真实源码文件。
+pub fn production_of(
+    all: &[Source],
+    production_anchors: &[&str],
+    test_only_anchors: &[&str],
+) -> Vec<Source> {
+    for anchor in production_anchors.iter().chain(test_only_anchors) {
+        assert!(
+            all.iter().any(|source| source.path == *anchor),
+            "{anchor} 不在源码树里（文件被改名 / 移动？请同步本门禁的锚点）"
+        );
+    }
+    let test_only = test_only_files(all);
+    let production: Vec<Source> = all
+        .iter()
+        .filter(|source| !is_test_file(&source.path, &test_only))
+        .map(|source| Source {
+            path: source.path.clone(),
+            text: production_text(&source.text).to_owned(),
+        })
+        .collect();
+    for anchor in production_anchors {
+        assert!(
+            production.iter().any(|source| source.path == *anchor),
+            "{anchor} 必须留在生产树里（测试代码过滤吞掉了生产文件？）"
+        );
+    }
+    for anchor in test_only_anchors {
+        assert!(
+            !production.iter().any(|source| source.path == *anchor),
+            "{anchor} 是测试代码（`#[cfg(test)] mod x;` 拥有），必须排除在生产树之外"
+        );
+    }
+    production
+}
+
+// ── 命中扫描（三份源码门禁共用）────────────────────────────────
+//
+// 「这段针在哪些行出现」只有一份实现：白空格不敏感（`stdin_proxy :: install (` 与
+// `State::Blocked(\n    BlockKind::` 都算命中）、注释也算（引用也是引用）、同一行只报
+// 一次、整词口径可选。三份门禁各自再写一遍的话，「整词」这类修正只会修到其中一处
+// ——而它们**已经**行为不同过（两份整词、一份不是）。
+
+/// 一条命中：文件内 1 起的行号 + 该行原文（已 trim）。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub line: usize,
+    pub text: String,
+}
+
+/// `needle` 在 `text` 里的全部命中。
+///
+/// `whole_word` 开启时两侧都不能是标识符字符（`mycrate::app`、`crate::app_ui`、
+/// `CodeBlockKind::` 都不算命中那个针）；判定读**原文**两侧的字符 —— 白空格压缩只是为了
+/// 让跨行 / 跨空格的写法也能命中，若在压缩串上判左边界，`use std::fs` 压成
+/// `usestd::fs` 后 `use` 的 `e` 会被当成名字的一部分。
+///
+/// 形状型针（`stdin_proxy::install(`、`State::Blocked(BlockKind::`）不需要整词：
+/// 它们的记号本身就不像长名字的前缀。
+pub fn hits(text: &str, needle: &str, whole_word: bool) -> Vec<Hit> {
+    fn ident(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_'
+    }
+    let squashed = Squashed::new(text);
+    let original: Vec<&str> = text.lines().collect();
+    let mut out: Vec<Hit> = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = squashed.text[from..].find(needle) {
+        let start = from + offset;
+        let end = start + needle.len();
+        let (first, line) = squashed.origin(start);
+        let (last, _) = squashed.origin(end - 1);
+        // ASCII 针：命中最后一个字符后面一个字节就是边界。
+        let head_ok = !whole_word || !needle.starts_with(ident) || !text[..first].ends_with(ident);
+        let tail_ok =
+            !whole_word || !needle.ends_with(ident) || !text[last + 1..].starts_with(ident);
+        if head_ok && tail_ok && !out.iter().any(|hit| hit.line == line) {
+            out.push(Hit {
+                line,
+                text: original.get(line - 1).unwrap_or(&"").trim().to_owned(),
+            });
+        }
+        from = start + 1;
+    }
+    out
+}
+
+/// 逐文件命中（`source.text` 是那份文件要被扫描的正文）。
+pub fn hits_in(sources: &[Source], needle: &str, whole_word: bool) -> Vec<(String, Hit)> {
+    sources
+        .iter()
+        .flat_map(|source| {
+            hits(&source.text, needle, whole_word)
+                .into_iter()
+                .map(move |hit| (source.path.clone(), hit))
+        })
+        .collect()
+}
+
+/// 命中清单 → 失败报告里的逐行清单（`\n  app/mod.rs:12  <原文>`）。
+pub fn describe(hits: &[(String, Hit)]) -> String {
+    hits.iter()
+        .map(|(path, hit)| format!("\n  {path}:{}  {}", hit.line, hit.text))
+        .collect()
+}
+
+// ── 哪些文件是「测试代码」 ────────────────────────────────────────
+//
+// `production_text` 只切**文件尾部**的内联测试模块；本树还有第二种形态：
+// `#[cfg(test)] mod tests;` 声明一个**目录**（`app/tests/` 下十几个文件），那些文件
+// 自己不带任何标记。要回答「这行代码会不会进二进制」，两种形态都得认。
+
+/// 一个模块的顶层声明：`(test_only, name)`（`#[cfg(test)]` 标在模块前 = 测试专用）。
+///
+/// 对 `mod X;` 来说，前面的 `#[cfg(test)]` **就是**这个模块的配置，所以标了就是测试
+/// 专用；内联模块（`mod x {`）没有自己的文件，调用方按"解析不到"过滤掉。
+pub fn declared_modules(text: &str) -> Vec<(bool, String)> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut modules = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let (marked, line) = if line.starts_with("#[cfg(test)]") {
+            match lines[index + 1..]
+                .iter()
+                .find(|next| !is_insignificant(next))
+            {
+                Some(next) => (true, *next),
+                None => break,
+            }
+        } else {
+            (false, *line)
+        };
+        if let Some(name) = module_name(line) {
+            modules.push((marked, name.to_owned()));
+        }
+    }
+    modules
+}
+
+/// 模块行声明的名字（`mod tests;`、`pub mod planner {`）。
+fn module_name(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let line = line
+        .strip_prefix("pub(crate) ")
+        .or_else(|| line.strip_prefix("pub "))
+        .unwrap_or(line)
+        .strip_prefix("mod ")?
+        .trim_start();
+    let end = line
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(line.len());
+    let (name, tail) = line.split_at(end);
+    (!name.is_empty() && tail.trim_start().starts_with([';', '{'])).then_some(name)
+}
+
+/// `mod NAME;` 可能指向的两个路径，按 Rust 自己的解析顺序。
+fn module_candidates(declaring: &str, name: &str) -> [String; 2] {
+    let dir = declaring.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    [
+        format!("{prefix}{name}.rs"),
+        format!("{prefix}{name}/mod.rs"),
+    ]
+}
+
+/// 属于测试代码的文件：`#[cfg(test)] mod` 点名的那些，以及它们继续声明的
+/// （`mod tests;` 拥有整个目录，目录里的文件自己不带标记）。
+pub fn test_only_files(sources: &[Source]) -> BTreeSet<String> {
+    let present: BTreeSet<&str> = sources.iter().map(|source| source.path.as_str()).collect();
+    let mut test_only = BTreeSet::new();
+    let mut pending: Vec<String> = sources
+        .iter()
+        .flat_map(|source| {
+            declared_modules(&source.text)
+                .into_iter()
+                .filter(|(test_only, _)| *test_only)
+                .flat_map(|(_, name)| module_candidates(&source.path, &name))
+        })
+        .filter(|path| present.contains(path.as_str()))
+        .collect();
+    while let Some(path) = pending.pop() {
+        if !test_only.insert(path.clone()) {
+            continue;
+        }
+        let Some(source) = sources.iter().find(|source| source.path == path) else {
+            continue;
+        };
+        for (_, name) in declared_modules(&source.text) {
+            pending.extend(
+                module_candidates(&source.path, &name)
+                    .into_iter()
+                    .filter(|child| present.contains(child.as_str())),
+            );
+        }
+    }
+    test_only
+}
+
+/// `path` 是不是测试代码：测试模块本身，或由它拥有的文件。
+pub fn is_test_file(path: &str, test_only: &BTreeSet<String>) -> bool {
+    let mut current = path.to_owned();
+    loop {
+        if test_only.contains(&current) {
+            return true;
+        }
+        match owner_module(&current) {
+            Some(owner) => current = owner,
+            None => return false,
+        }
+    }
+}
+
+/// 拥有 `path` 的 `mod.rs`：`a/b/c.rs` 与 `a/b/c/mod.rs` 都由 `a/b/mod.rs` 拥有
+/// （每一层都有 `mod.rs`，所以这条链会终止）。
+fn owner_module(path: &str) -> Option<String> {
+    let dir = match path.strip_suffix("/mod.rs") {
+        // `a/b/mod.rs` is owned by `a/mod.rs`.
+        Some(module_dir) => module_dir.rsplit_once('/').map(|(up, _)| up).unwrap_or(""),
+        None => path.rsplit_once('/').map(|(dir, _)| dir)?,
+    };
+    Some(if dir.is_empty() {
+        "mod.rs".to_owned()
+    } else {
+        format!("{dir}/mod.rs")
+    })
+}
+
+// ── 装配契约（合成树）：门禁不许空转 ────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree() -> Vec<Source> {
+        vec![
+            source("mod.rs", "pub mod a;\n\n#[cfg(test)]\nmod tests;\n"),
+            source(
+                "a.rs",
+                "fn production() {}\n\n#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n",
+            ),
+            source("tests/mod.rs", "mod x;\n"),
+            source("tests/x.rs", "fn helper() {}\n"),
+        ]
+    }
+
+    fn source(path: &str, text: &str) -> Source {
+        Source {
+            path: path.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    fn paths(sources: &[Source]) -> Vec<&str> {
+        sources.iter().map(|source| source.path.as_str()).collect()
+    }
+
+    /// 测试专用文件（`#[cfg(test)] mod tests;` 拥有的整个目录）被整份排除，生产文件的内联
+    /// 测试尾部被切掉，锚点在两个方向上都核过。
+    #[test]
+    fn the_assembly_keeps_production_files_and_drops_test_code() {
+        let production = production_of(
+            &tree(),
+            &["mod.rs", "a.rs"],
+            &["tests/mod.rs", "tests/x.rs"],
+        );
+        assert_eq!(paths(&production), ["mod.rs", "a.rs"]);
+        let a = production
+            .iter()
+            .find(|source| source.path == "a.rs")
+            .expect("a.rs is production");
+        assert!(a.text.contains("fn production()"));
+        assert!(
+            !a.text.contains("fn helper()"),
+            "the inline test tail must be cut: {}",
+            a.text
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "不在源码树里")]
+    fn a_missing_anchor_panics_instead_of_passing_vacuously() {
+        let _ = production_of(&tree(), &["nope.rs"], &[]);
+    }
+
+    /// 生产锚点被测试代码过滤吞掉 = 规则会扫一个空的正文（「永远绿」），必须响亮地失败。
+    #[test]
+    #[should_panic(expected = "必须留在生产树里")]
+    fn a_production_anchor_that_is_test_code_panics() {
+        let _ = production_of(&tree(), &["tests/x.rs"], &[]);
+    }
+
+    /// 测试专用锚点没被识别成测试代码 = 那份门禁的「已排除」断言是假的。
+    #[test]
+    #[should_panic(expected = "必须排除在生产树之外")]
+    fn a_test_only_anchor_that_is_not_excluded_panics() {
+        let _ = production_of(&tree(), &[], &["a.rs"]);
     }
 }

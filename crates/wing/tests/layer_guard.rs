@@ -35,24 +35,37 @@
 //! **Outside the coverage by design**: a forbidden name that is *not* the first
 //! member of a `crate::{…}` import group (`use crate::{ui, app};`), and
 //! whatever macro expansion or `include!` produces — both need a Rust parser
-//! rather than a text scan, and both are absent from this tree.
+//! rather than a text scan, and both are absent from this tree. (`wing-math`'s
+//! `tests/vendor_guard.rs` walks `std::{…}` members for its own rule; the two
+//! walks do not know about each other, and this rule has not adopted that one.)
+//!
+//! **Two scanning domains, on purpose.** The two layer rules judge the **whole
+//! file** — `#[cfg(test)]` code included. What they forbid is a name, and a test
+//! that reaches up into the layer above is the same reverse dependency; this is
+//! also what keeps the promise that even a stale doc pointer counts. The frame
+//! rule below is the opposite: a `TestBackend` draw in a test is legitimate, so
+//! it scans production code only (see [`common::guard::production_sources`]).
 //!
 //! There are no exemptions (`#[allow]`-style skips, whitelists and env switches
 //! are all absent): the rule is "zero occurrences" on both sides, so the only
 //! fix is to reference the neutral layer instead.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 mod common;
 
-use common::guard::{SRC, Source, Squashed, collect, is_insignificant, production_text};
+use common::guard::{
+    Hit, SRC, Source, collect, hits as scan, is_test_file, production_sources, production_text,
+    test_only_files,
+};
 
-/// One forbidden path occurrence: 1-based line number + the line itself.
-#[derive(Debug, PartialEq, Eq)]
-struct Offense {
-    line: usize,
-    text: String,
+/// The layer needles are paths (`crate::app`, `super::ui`): a match must not be
+/// part of a longer name (`crate::app_ui`, `mycrate::app`).
+const WHOLE_WORD: bool = true;
+
+/// Lines of `text` where `needle` appears as a whole path.
+fn hits(text: &str, needle: &str) -> Vec<Hit> {
+    scan(text, needle, WHOLE_WORD)
 }
 
 /// Every `.rs` file under `src/<layer>`, recursively (relative paths).
@@ -70,54 +83,6 @@ fn layer_sources(layer: &str) -> Vec<Source> {
         "layer `{layer}` holds no Rust sources — the guard would pass vacuously"
     );
     sources
-}
-
-// ── The scanner ─────────────────────────────────────────────────
-
-/// Do the original characters around `start..end` allow the match to be a whole
-/// path? A needle must not be part of a longer name on the sides where it ends
-/// in an identifier character — `crate::app_ui` is a different module, and
-/// `mycrate::app` is not the crate's `app`; a needle ending in `::` (`ratatui::`)
-/// expects an identifier after it.
-fn is_whole_path(source: &str, start: usize, end: usize, needle: &str) -> bool {
-    fn ident(c: char) -> bool {
-        c.is_alphanumeric() || c == '_'
-    }
-    let head = !needle.chars().next().is_some_and(ident)
-        || source[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !ident(c));
-    let tail = !needle.chars().next_back().is_some_and(ident)
-        || source[end..].chars().next().is_none_or(|c| !ident(c));
-    head && tail
-}
-
-/// Lines of `source` mentioning `needle` as a path, whitespace-insensitive and
-/// comments included. A line is reported once, however many hits it holds.
-fn find_offenses(source: &str, needle: &str) -> Vec<Offense> {
-    let squashed = Squashed::new(source);
-    let original: Vec<&str> = source.lines().collect();
-    let mut offenses: Vec<Offense> = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = squashed.text[from..].find(needle) {
-        let start = from + offset;
-        let end = start + needle.len();
-        let (first, line) = squashed.origin(start);
-        let (last, _) = squashed.origin(end - 1);
-        // ASCII needles: the byte after the last matched character is `last + 1`.
-        if is_whole_path(source, first, last + 1, needle)
-            && !offenses.iter().any(|o| o.line == line)
-        {
-            offenses.push(Offense {
-                line,
-                text: original.get(line - 1).unwrap_or(&"").trim().to_string(),
-            });
-        }
-        // The needle is ASCII, so one byte in is a character boundary.
-        from = start + 1;
-    }
-    offenses
 }
 
 // ── The rules ───────────────────────────────────────────────────
@@ -185,7 +150,7 @@ fn assert_clean(layer: &str, sources: &[Source], needles: &[String]) {
     let mut report = String::new();
     for source in sources {
         for needle in needles {
-            for offense in find_offenses(&source.text, needle) {
+            for offense in hits(&source.text, needle) {
                 report.push_str(&format!(
                     "\n  {}:{}  `{}`  →  {}",
                     source.path, offense.line, needle, offense.text
@@ -251,6 +216,11 @@ fn the_neutral_layer_never_reaches_up() {
 /// The one file allowed to hand a frame to a terminal.
 const FRAME_ENTRY_POINT: &str = "tui/mod.rs";
 
+/// A test-only file the frame rule must **not** scan (`app/mod.rs`'s `#[cfg(test)] mod
+/// tests;` owns the whole directory): it proves the filter step really ran, in the same
+/// way the two other guards prove it with their own anchor.
+const TEST_ONLY_SAMPLE: &str = "app/tests/mod.rs";
+
 /// The calls that hand a frame to a terminal: `Terminal::draw` and its
 /// `try_draw` sibling both end in `flush`, i.e. in the buffer diff.
 const DRAW_CALLS: [&str; 2] = [".draw(", ".try_draw("];
@@ -276,126 +246,6 @@ const FRAME_ANCHORS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Every module `text` declares at its top level, as `(test_only, name)`.
-///
-/// For a declaration a `#[cfg(test)]` marker in front of it *is* the module's
-/// configuration, so it is reported as test-only; an inline module (`mod x {`)
-/// has no file of its own and resolves to nothing, which the caller filters.
-fn declared_modules(text: &str) -> Vec<(bool, String)> {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut modules = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let (marked, line) = if line.starts_with("#[cfg(test)]") {
-            match lines[index + 1..]
-                .iter()
-                .find(|next| !is_insignificant(next))
-            {
-                Some(next) => (true, *next),
-                None => break,
-            }
-        } else {
-            (false, *line)
-        };
-        if let Some(name) = module_name(line) {
-            modules.push((marked, name.to_owned()));
-        }
-    }
-    modules
-}
-
-/// The name a module line declares (`mod tests;`, `pub mod planner {`).
-fn module_name(line: &str) -> Option<&str> {
-    let line = line.trim();
-    let line = line
-        .strip_prefix("pub(crate) ")
-        .or_else(|| line.strip_prefix("pub "))
-        .unwrap_or(line)
-        .strip_prefix("mod ")?
-        .trim_start();
-    let end = line
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(line.len());
-    let (name, tail) = line.split_at(end);
-    (!name.is_empty() && tail.trim_start().starts_with([';', '{'])).then_some(name)
-}
-
-/// The two paths a `mod NAME;` can name, in Rust's own resolution order.
-fn module_candidates(declaring: &str, name: &str) -> [String; 2] {
-    let dir = declaring.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-    let prefix = if dir.is_empty() {
-        String::new()
-    } else {
-        format!("{dir}/")
-    };
-    [
-        format!("{prefix}{name}.rs"),
-        format!("{prefix}{name}/mod.rs"),
-    ]
-}
-
-/// The files that are test code: the ones a `#[cfg(test)] mod` names, plus
-/// everything those declare in turn — `mod tests;` owns a whole directory, and
-/// the files in it carry no marker of their own.
-fn test_only_files(sources: &[Source]) -> BTreeSet<String> {
-    let present: BTreeSet<&str> = sources.iter().map(|source| source.path.as_str()).collect();
-    let mut test_only = BTreeSet::new();
-    let mut pending: Vec<String> = sources
-        .iter()
-        .flat_map(|source| {
-            declared_modules(&source.text)
-                .into_iter()
-                .filter(|(test_only, _)| *test_only)
-                .flat_map(|(_, name)| module_candidates(&source.path, &name))
-        })
-        .filter(|path| present.contains(path.as_str()))
-        .collect();
-    while let Some(path) = pending.pop() {
-        if !test_only.insert(path.clone()) {
-            continue;
-        }
-        let Some(source) = sources.iter().find(|source| source.path == path) else {
-            continue;
-        };
-        for (_, name) in declared_modules(&source.text) {
-            pending.extend(
-                module_candidates(&source.path, &name)
-                    .into_iter()
-                    .filter(|child| present.contains(child.as_str())),
-            );
-        }
-    }
-    test_only
-}
-
-/// Whether `path` is test code: a test module itself, or a file owned by one.
-fn is_test_file(path: &str, test_only: &BTreeSet<String>) -> bool {
-    let mut current = path.to_owned();
-    loop {
-        if test_only.contains(&current) {
-            return true;
-        }
-        match owner_module(&current) {
-            Some(owner) => current = owner,
-            None => return false,
-        }
-    }
-}
-
-/// The `mod.rs` owning `path`: `a/b/c.rs` and `a/b/c/mod.rs` are both owned by
-/// `a/b/mod.rs` (the tree keeps one at every level, so the walk terminates).
-fn owner_module(path: &str) -> Option<String> {
-    let dir = match path.strip_suffix("/mod.rs") {
-        // `a/b/mod.rs` is owned by `a/mod.rs`.
-        Some(module_dir) => module_dir.rsplit_once('/').map(|(up, _)| up).unwrap_or(""),
-        None => path.rsplit_once('/').map(|(dir, _)| dir)?,
-    };
-    Some(if dir.is_empty() {
-        "mod.rs".to_owned()
-    } else {
-        format!("{dir}/mod.rs")
-    })
-}
-
 /// Whether the draw call at `at` hands a frame to a terminal.
 ///
 /// Two signals, either one enough: the receiver says `terminal` / `term` (the
@@ -419,6 +269,9 @@ fn draws_a_frame(production: &str, at: usize, call: &str) -> bool {
 }
 
 /// `(line, text)` of every frame draw in the production part of `text`.
+///
+/// `text` may be a whole file (the synthetic self-checks feed one) or a production
+/// text already cut by `production_sources` — cutting twice is a no-op.
 fn draw_offenses(text: &str) -> Vec<(usize, String)> {
     let production = production_text(text);
     let mut offenses: Vec<(usize, String)> = DRAW_CALLS
@@ -446,26 +299,27 @@ fn draw_offenses(text: &str) -> Vec<(usize, String)> {
 
 #[test]
 fn only_the_frame_entry_point_draws_a_frame() {
-    let mut sources = Vec::new();
-    collect(&PathBuf::from(SRC), &mut sources);
-    assert_scanned(&sources, &[FRAME_ENTRY_POINT, "app/mod.rs", "cmd/setup.rs"]);
+    let sources = production_sources(
+        &[FRAME_ENTRY_POINT, "app/mod.rs", "cmd/setup.rs"],
+        &[TEST_ONLY_SAMPLE],
+    );
 
-    // The scan must really see the production code it is about.
+    // The scan must really see the production code it is about (`Source.text`
+    // is already the production part).
     for (path, anchor) in FRAME_ANCHORS {
         let source = sources
             .iter()
             .find(|source| source.path == *path)
             .unwrap_or_else(|| panic!("guard is not scanning {path}"));
         assert!(
-            production_text(&source.text).contains(anchor),
+            source.text.contains(anchor),
             "guard is not scanning the production part of {path} (`{anchor}`)"
         );
     }
 
-    let test_only = test_only_files(&sources);
     let mut report = String::new();
     for source in &sources {
-        if source.path == FRAME_ENTRY_POINT || is_test_file(&source.path, &test_only) {
+        if source.path == FRAME_ENTRY_POINT {
             continue;
         }
         for (line, text) in draw_offenses(&source.text) {
@@ -573,9 +427,11 @@ fn a_file_owned_by_a_test_module_is_test_code() {
 
 // ── The scanner itself (synthetic inputs) ───────────────────────
 
-/// Any needle hitting `source`?
-fn hits(needles: &[String], source: &str) -> bool {
-    needles.iter().any(|n| !find_offenses(source, n).is_empty())
+/// Does any of `needles` hit `source`?
+fn any_hit(needles: &[String], source: &str) -> bool {
+    needles
+        .iter()
+        .any(|needle| !hits(source, needle).is_empty())
 }
 
 #[test]
@@ -599,7 +455,7 @@ fn scanner_catches_every_spelling_of_a_reverse_dependency() {
         "//! the snapshot mirrors `crate :: app::App`\n",
     ];
     for spelling in spellings {
-        assert!(hits(&needles, spelling), "not caught: {spelling}");
+        assert!(any_hit(&needles, spelling), "not caught: {spelling}");
     }
 }
 
@@ -611,10 +467,10 @@ fn scanner_catches_an_external_crate_path() {
         "use ratatui :: Style;\n",
         "Style::default().fg(palette.text) // ratatui::style relies on it\n",
     ] {
-        assert!(hits(&needles, spelling), "not caught: {spelling}");
+        assert!(any_hit(&needles, spelling), "not caught: {spelling}");
     }
     // Naming the crate in prose is not a reference — only its path form is.
-    assert!(!hits(&needles, "//! never reaches for ratatui\n"));
+    assert!(!any_hit(&needles, "//! never reaches for ratatui\n"));
 }
 
 #[test]
@@ -622,8 +478,8 @@ fn scanner_reports_the_original_line() {
     // Single line: the line and its text.
     let inline = "fn f() {\n    let r = crate::app::intent::AppIntent::Quit;\n}\n";
     assert_eq!(
-        find_offenses(inline, "crate::app"),
-        vec![Offense {
+        hits(inline, "crate::app"),
+        vec![Hit {
             line: 2,
             text: "let r = crate::app::intent::AppIntent::Quit;".into(),
         }]
@@ -631,17 +487,17 @@ fn scanner_reports_the_original_line() {
     // A path split across lines is reported at the line it starts on.
     let split = "line one\nuse crate\n    ::app::App;\nline four\n";
     assert_eq!(
-        find_offenses(split, "crate::app"),
-        vec![Offense {
+        hits(split, "crate::app"),
+        vec![Hit {
             line: 2,
             text: "use crate".into(),
         }]
     );
     // A line is reported once, however many hits it holds.
     let twice = "use crate::app::x; use crate::app::y;\n";
-    assert_eq!(find_offenses(twice, "crate::app").len(), 1);
+    assert_eq!(hits(twice, "crate::app").len(), 1);
     let doc = "//! State lives in `crate::app::ask_panel::AskPanel`.\n";
-    assert_eq!(find_offenses(doc, "crate::app").len(), 1);
+    assert_eq!(hits(doc, "crate::app").len(), 1);
 }
 
 #[test]
@@ -656,10 +512,10 @@ fn scanner_ignores_lookalikes() {
     ]
     .join("\n");
     for needle in layer_needles(&["app", "ui", "gateway"]) {
-        assert_eq!(find_offenses(&benign, &needle), Vec::new(), "{needle}");
+        assert_eq!(hits(&benign, &needle), Vec::new(), "{needle}");
     }
     // The same text under a needle it does contain.
-    let found = find_offenses(&benign, "crate::shared");
+    let found = hits(&benign, "crate::shared");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].line, 1);
     // …and a longer name is not a path either, whichever side the extra
@@ -667,7 +523,7 @@ fn scanner_ignores_lookalikes() {
     for lookalike in ["use mycrate::app::App;", "use crate::app_ui::Thing;"] {
         for needle in layer_needles(&["app"]) {
             assert_eq!(
-                find_offenses(lookalike, &needle),
+                hits(lookalike, &needle),
                 Vec::new(),
                 "{needle} in {lookalike}"
             );
