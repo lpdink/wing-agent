@@ -126,6 +126,51 @@ fn sources() -> Vec<Source> {
     out
 }
 
+/// 白空格压缩后的文本 + 每个字节的 `(原始字节偏移, 1 起行号)`（针是 ASCII，命中总在字符
+/// 边界上；按字节建表才能用匹配偏移直接索引）。
+struct Flattened<'a> {
+    text: &'a str,
+    flat: String,
+    at: Vec<(usize, usize)>,
+}
+
+impl<'a> Flattened<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut flat = String::with_capacity(text.len());
+        let mut at: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+        let mut line = 1;
+        for (offset, ch) in text.char_indices() {
+            if ch == '\n' {
+                line += 1;
+                continue;
+            }
+            if ch.is_whitespace() {
+                continue;
+            }
+            for _ in 0..ch.len_utf8() {
+                at.push((offset, line));
+            }
+            flat.push(ch);
+        }
+        Self { text, flat, at }
+    }
+
+    /// 压缩串偏移上的 1 起行号。
+    fn line(&self, offset: usize) -> usize {
+        self.at[offset].1
+    }
+
+    /// 该行原文（trim）。
+    fn line_text(&self, line: usize) -> String {
+        self.text
+            .lines()
+            .nth(line - 1)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    }
+}
+
 /// `needle` 在 `text` 里作为**整段路径**的全部命中行。
 ///
 /// 整段判定：两侧都不能是标识符字符 —— `mystd::fs` / `std::fsx` 不是同一个名空间。
@@ -137,44 +182,104 @@ fn hits(text: &str, needle: &str) -> Vec<(usize, String)> {
     fn ident(ch: char) -> bool {
         ch.is_alphanumeric() || ch == '_'
     }
-    // 白空格压缩后的文本 + 每个字节的 `(原始字节偏移, 1 起行号)`（针是 ASCII，命中总在
-    // 字符边界上；按字节建表才能用匹配偏移直接索引）。
-    let mut flat = String::with_capacity(text.len());
-    let mut at: Vec<(usize, usize)> = Vec::with_capacity(text.len());
-    let mut line = 1;
-    for (offset, ch) in text.char_indices() {
-        if ch == '\n' {
-            line += 1;
-            continue;
-        }
-        if ch.is_whitespace() {
-            continue;
-        }
-        for _ in 0..ch.len_utf8() {
-            at.push((offset, line));
-        }
-        flat.push(ch);
-    }
-    let original: Vec<&str> = text.lines().collect();
+    let flat = Flattened::new(text);
     let mut out: Vec<(usize, String)> = Vec::new();
     let mut from = 0;
-    while let Some(offset) = flat[from..].find(needle) {
+    while let Some(offset) = flat.flat[from..].find(needle) {
         let start = from + offset;
         let end = start + needle.len();
-        let (origin, line_no) = at[start];
-        let last = at[end - 1].0;
+        let origin = flat.at[start].0;
+        let last = flat.at[end - 1].0;
         let after = last + text[last..].chars().next().map_or(0, char::len_utf8);
         let head_ok = !needle.starts_with(ident) || !text[..origin].ends_with(ident);
         let tail_ok = !needle.ends_with(ident) || !text[after..].starts_with(ident);
-        if head_ok && tail_ok && !out.iter().any(|(seen, _)| *seen == line_no) {
-            out.push((
-                line_no,
-                original.get(line_no - 1).unwrap_or(&"").trim().to_owned(),
-            ));
+        let line = flat.line(start);
+        if head_ok && tail_ok && !out.iter().any(|(seen, _)| *seen == line) {
+            out.push((line, flat.line_text(line)));
         }
         from = start + 1;
     }
     out
+}
+
+/// `std::{…}` 导入组里**任意位置**的成员（`use std::{fmt, io};` 的 `io` 不是首成员，
+/// 裸 `std::io` 针抓不到它）。
+///
+/// 定位在压缩串上做（`std :: {` 也算），成员判定回到**原文**做：压缩会吃掉 `io as _io`
+/// 里的空白，把别名导入粘成一个 token；原文里「成员的首个标识符」是干净的。
+/// 只认顶层成员的首段（`std::{io::Write}` 报 `io`），嵌套组（`std::{fmt::{self}, io}`）
+/// 靠深度计数跳到顶层。注释在 use 组里不是合法位置，不处理。
+fn grouped_hits(text: &str) -> Vec<(usize, String)> {
+    fn ident(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_'
+    }
+    const OPEN: &str = "std::{";
+    let flat = Flattened::new(text);
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = flat.flat[from..].find(OPEN) {
+        let group = from + offset + OPEN.len();
+        from = group;
+        // 回到原文：从组的 `{` 开始走（`group` 是 `{` 之后那个字节）。
+        let origin = flat.at[group - 1].0;
+        let bytes = text.as_bytes();
+        let mut cursor = origin + 1; // past '{'
+        let mut depth = 1usize;
+        let mut expect_member = true;
+        while cursor < bytes.len() {
+            let byte = bytes[cursor];
+            match byte {
+                b'{' => {
+                    depth += 1;
+                    expect_member = false;
+                    cursor += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    cursor += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                b',' if depth == 1 => {
+                    expect_member = true;
+                    cursor += 1;
+                }
+                _ if byte.is_ascii_whitespace() || byte == b',' => cursor += 1,
+                _ if expect_member && depth == 1 && (byte as char).is_alphanumeric()
+                    || (expect_member && depth == 1 && byte == b'_') =>
+                {
+                    let end = bytes[cursor..]
+                        .iter()
+                        .position(|b| !ident(*b as char))
+                        .map_or(bytes.len(), |len| cursor + len);
+                    let member = &text[cursor..end];
+                    if IO_MODULES.contains(&member) {
+                        let line = text[..cursor].matches('\n').count() + 1;
+                        if !out.iter().any(|(seen, _)| *seen == line) {
+                            out.push((line, flat.line_text(line)));
+                        }
+                    }
+                    expect_member = false;
+                    cursor = end;
+                }
+                _ => cursor += 1,
+            }
+        }
+    }
+    out
+}
+
+/// 一个文件里全部「碰外部世界」的命中：名空间针 + 导入组成员，按行去重。
+fn io_violations(text: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for needle in io_needles() {
+        found.extend(hits(text, &needle));
+    }
+    found.extend(grouped_hits(text));
+    found.sort();
+    found.dedup();
+    found
 }
 
 // ── 规则 1：src/** 是纯计算，不碰外部世界 ───────────────────────
@@ -183,13 +288,8 @@ fn hits(text: &str, needle: &str) -> Vec<(usize, String)> {
 fn the_engine_never_touches_the_outside_world() {
     let mut report = String::new();
     for source in sources() {
-        for needle in io_needles() {
-            for (line, text) in hits(&source.text, &needle) {
-                report.push_str(&format!(
-                    "\n  src/{}:{line}  `{needle}`  →  {text}",
-                    source.path
-                ));
-            }
+        for (line, text) in io_violations(&source.text) {
+            report.push_str(&format!("\n  src/{}:{line}  {text}", source.path));
         }
     }
     assert!(
@@ -208,13 +308,12 @@ fn the_scanner_sees_a_planted_reference_and_ignores_lookalikes() {
         "fn f() -> std::io::Result<()> { Ok(()) }\n",
         "let t = std::time::Instant::now();\n",
         "// 注释里也算引用：std::process::exit(1)\n",
+        // 导入组里的**非首成员**位置：裸 `std::io` 针抓不到这一种。
+        "use std::{fmt, io};\n",
+        "use std::{cmp::Ordering, process};\n",
+        "use std::{fmt, io::Write};\n",
     ] {
-        assert!(
-            io_needles()
-                .iter()
-                .any(|needle| !hits(planted, needle).is_empty()),
-            "漏掉了：{planted}"
-        );
+        assert!(!io_violations(planted).is_empty(), "漏掉了：{planted}");
     }
     // 长名字不是同名空间。
     for lookalike in [
@@ -222,12 +321,7 @@ fn the_scanner_sees_a_planted_reference_and_ignores_lookalikes() {
         "use std::fstree::Thing;\n",
         "let Instant = 1;\n",
     ] {
-        for needle in io_needles() {
-            assert!(
-                hits(lookalike, &needle).is_empty(),
-                "{needle} 误报：{lookalike}"
-            );
-        }
+        assert!(io_violations(lookalike).is_empty(), "误报：{lookalike}");
     }
     // 行号与原文：跨行路径报在它起始的那一行。
     let split = "line one\nuse std\n    ::fs;\n";
