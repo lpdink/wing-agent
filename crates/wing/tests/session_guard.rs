@@ -1,4 +1,4 @@
-//! TUI 会话门禁：两条硬不变量必须钉在**真实生产源码**上，而不是注释与代码结构里。
+//! TUI 会话门禁：几条硬不变量必须钉在**真实生产源码**上，而不是注释与代码结构里。
 //!
 //! r1 的 B1（向导 → 主 TUI 键盘全哑）修法是「用构造消灭坏时序」：接驳必须在**本进程任何
 //! 一次 crossterm `poll` 之前**装上（第一段 TUI 的 `begin_tui_session`），并且**段与段之间
@@ -12,7 +12,7 @@
 //!
 //! 所以这里用与 `tests/layer_guard.rs` **同构**的做法：扫描真实 `src/**`，文本匹配、零豁免。
 //!
-//! 六条规则：
+//! 七条规则：
 //!
 //! 1. `stdin_proxy::install(` 在生产源码里**恰好一次**，且位于 `begin_tui_session`
 //!    （安装点唯一 = 时序不可被挪走）；`begin_tui_session()` 的调用点恰好一次，位于
@@ -28,6 +28,9 @@
 //! 6. `appearance::probe_once(` **恰好一处**，位于 `begin_tui_session` 内、`enable_raw_mode()`
 //!    之后、`stdin_proxy::install(` 之前：读应答要非规范模式（raw 之后），而接驳之后 fd 0
 //!    不再是真实 tty（探测会与分流泵抢键，全量测试照样绿、端到端吃键）。
+//! 7. `ImageSupport::detect(` **恰好一处真调用**，在 `app/mod.rs::run_app` 内、早于
+//!    `spawn_event_stream()`：终端图形探测往 stdout 写查询、从 stdin 读应答，事件读任务
+//!    一起来就与它抢同一对 fd（应答被当键序吃掉，探测超时 → 图永远画不出来）。
 //!
 //! 白空格不敏感（`stdin_proxy :: install (` 也算命中，与 `layer_guard` 同一约定）；测试代码
 //! 不算生产源码（文件尾部的 `#[cfg(test)] mod …` 之前的部分才是生产正文）。
@@ -41,6 +44,12 @@ use common::guard::{SRC, Squashed, collect, production_text};
 /// 唯一的安装调用点所在文件。
 const SESSION_FILE: &str = "tui/mod.rs";
 
+/// 主 TUI 的事件循环 / 启动路径所在文件。
+const APP_FILE: &str = "app/mod.rs";
+
+/// 向导与 CLI 分发所在文件。
+const CMD_FILE: &str = "cmd/mod.rs";
+
 const INSTALL_CALL: &str = "stdin_proxy::install(";
 const RESTORE_CALL: &str = "stdin_proxy::restore(";
 const BEGIN_CALL: &str = "begin_tui_session(";
@@ -53,6 +62,7 @@ const VERDICT_READ: &str = "stdin_proxy::paste_channel()";
 const SPAWN_CALL: &str = "spawn_event_stream()";
 const MACHINE_CALL: &str = "clipboard_protocol::spawn(";
 const ENABLE_CALL: &str = "enable_paste_events(&mut";
+const IMAGE_DETECT_CALL: &str = "ImageSupport::detect(";
 /// 源码里的字面量（含转义字节），不是渲染后的 `?5522h`。
 const PASTE_EVENTS_BYTES: &str = r"\x1b[?5522h";
 
@@ -311,6 +321,43 @@ fn restore_terminal_never_touches_the_session() {
     }
 }
 
+/// 规则 7：终端图形能力探测唯一，且早于本进程第一次 crossterm `poll` 的创建点。
+///
+/// 探测（`ImageSupport::detect`）往 stdout 写设备查询、从 stdin 读应答；`spawn_event_stream()`
+/// 一起来，事件读线程与它抢同一对 fd —— 应答被当作键序吃掉，探测以超时收场：图永远画不出来，
+/// 或者更糟，那串应答被当成按键输入进草稿。全量测试看不见（`cargo test` 里 stdin 不是 tty，
+/// 探测本来就降级），所以这条时序只活在源码文本里。
+#[test]
+fn the_image_probe_precedes_the_event_stream() {
+    let detects = hits_in_sources(IMAGE_DETECT_CALL)
+        .into_iter()
+        .filter(|(_, hit)| !hit.text.starts_with("//"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        detects.len(),
+        1,
+        "`{IMAGE_DETECT_CALL}` 必须恰好一处真调用（探测不能有第二个入口）：{}",
+        describe(&detects)
+    );
+    let (path, hit) = &detects[0];
+    assert_eq!(path, APP_FILE, "探测点必须在 {APP_FILE}");
+    let app = production_of(APP_FILE);
+    assert_eq!(
+        enclosing_fn(&app, hit.line).as_deref(),
+        Some("run_app"),
+        "探测必须位于 `run_app`（{APP_FILE}:{}）",
+        hit.line
+    );
+    let spawns = live_hits(&app, SPAWN_CALL);
+    assert_eq!(spawns.len(), 1, "`{SPAWN_CALL}` 必须恰好一次：{spawns:?}");
+    assert!(
+        hit.line < spawns[0].line,
+        "探测（{}）必须早于 `{SPAWN_CALL}`（{}）——后者创建本进程第一次 poll，之后两个读者抢同一个 fd 0",
+        hit.line,
+        spawns[0].line
+    );
+}
+
 /// 某文件的生产正文（找不到即 panic：门禁不得空转）。
 fn production_of(path: &str) -> String {
     sources()
@@ -328,8 +375,6 @@ fn production_of(path: &str) -> String {
 /// 阴性拆接驳（`restore` 的 `dup2`）只有这一次机会：事件源单例一注册，fd 0 就不能再换。
 #[test]
 fn the_probe_settles_before_the_first_poll_of_each_segment() {
-    const APP_FILE: &str = "app/mod.rs";
-    const CMD_FILE: &str = "cmd/mod.rs";
     let settles = hits_in_sources(SETTLE_CALL)
         .into_iter()
         .filter(|(_, hit)| !hit.text.starts_with("//"))
