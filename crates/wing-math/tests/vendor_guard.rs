@@ -225,9 +225,13 @@ fn hits(text: &str, needle: &str) -> Vec<(usize, String)> {
 /// 就会 panic）。
 ///
 /// 只认顶层成员的首段（`std::{io::Write}` 报 `io`），嵌套组（`std::{fmt::{self}, io}`）
-/// 靠深度计数跳到顶层；组内的 `//` 与 `/* */` 注释是合法写法，按文本跳过（不跳的话注释里
-/// 的 `}` 会提前把深度减到 0，后面的成员就漏了）。成员名必须紧跟在 `{` 或 `,` 之后，
-/// 中间只允许空白。
+/// 靠深度计数跳到顶层；组内的 `//` 与 `/* */`（含嵌套）注释是合法写法，按文本跳过
+/// （不跳的话注释里的 `}` 会提前把深度减到 0，后面的成员就漏了）。成员名必须紧跟在
+/// `{` 或 `,` 之后，中间只允许空白与注释。
+///
+/// 边界判定用 `char::is_alphanumeric`，所以 CJK 也算标识符字符：`中文std::{io}` 不是
+/// `std` 的组（Rust 里那是一个合法标识符），紧贴路径的中文不会命中——与 `hits` 的整段
+/// 路径判定同一口径。
 fn grouped_hits(text: &str) -> Vec<(usize, String)> {
     fn ident(ch: char) -> bool {
         ch.is_alphanumeric() || ch == '_'
@@ -269,16 +273,31 @@ fn grouped_hits(text: &str) -> Vec<(usize, String)> {
                     skip_until(&mut chars, |c| c == '\n');
                 }
                 '/' if matches!(chars.peek(), Some((_, '*'))) => {
-                    let mut star = false;
-                    skip_until(&mut chars, |c| {
-                        let done = star && c == '/';
-                        star = c == '*';
-                        done
-                    });
+                    // Rust 的块注释可以嵌套（`/* /* */ */`）：按深度吃到配对的 `*/`。
+                    chars.next(); // '*'
+                    let mut nesting = 1usize;
+                    while let Some((_, c)) = chars.next() {
+                        match (c, chars.peek().map(|&(_, next)| next)) {
+                            ('/', Some('*')) => {
+                                chars.next();
+                                nesting += 1;
+                            }
+                            ('*', Some('/')) => {
+                                chars.next();
+                                nesting -= 1;
+                                if nesting == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 '{' => {
                     depth += 1;
-                    expect_member = false;
+                    // 顶层组的**第一个**成员也算成员（路径针 `std::{<模块>` 只盖得住
+                    // 「`{` 后紧贴成员名」那一种；中间夹一条注释就只有这里能认出来）。
+                    expect_member = depth == 1;
                 }
                 '}' => {
                     depth -= 1;
@@ -353,6 +372,10 @@ fn the_scanner_sees_a_planted_reference_and_ignores_lookalikes() {
         "use std::{fmt, io::Write};\n",
         // 组内的注释是合法写法：跳过之后成员仍要被认出来。
         "use std::{fmt /* } */, io};\n",
+        // `{` 与首个成员之间的注释（路径针 `std::{<模块>` 在这里接不上）。
+        "use std::{/* why */ process::exit};\n",
+        // 块注释可以嵌套：内层的 `*/` 不该把组提前关掉。
+        "use std::{fmt, /* /* */ */ io};\n",
         // 注释也算引用（与路径针同一口径），而组成员位置上的非 ASCII 记号不许 panic。
         "// 注释里提到 std::{格式, io} 这种写法（含 CJK）\n",
     ] {
@@ -375,6 +398,12 @@ fn the_scanner_sees_a_planted_reference_and_ignores_lookalikes() {
         hits(split, "std::fs"),
         vec![(2, "use std".to_owned())],
         "跨行写法必须报在起始行"
+    );
+    // 导入组的命中同样带行号（组内成员在第几行就报第几行）。
+    assert_eq!(
+        io_violations("use std::{\n    fmt,\n    io,\n};\n"),
+        vec![(3, "io,".to_owned())],
+        "组成员的行号必须精确到成员所在行"
     );
 }
 
