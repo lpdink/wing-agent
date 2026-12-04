@@ -8,8 +8,9 @@
 先剥掉再扫（见 `_markdown.strip_code`）。
 
 缺席即跳过（两种形态）：文件被跟踪但不在磁盘上（删了没提交）→ 跳过那一个文件；链接落点
-所在的**顶层目录整棵不在**（例如 `docs/` 被整体移走）→ 跳过那一条链接。整棵树还在、只是
-某一篇被删或改名时仍然是红——那才是要抓的漂移。
+落在 :data:`ABSENT_TREE_ROOTS` 里的文档树、且那棵树**整棵不在**（例如 `docs/` 被整体移走）
+→ 跳过那一条链接。整棵树还在、只是某一篇被删或改名时仍然是红——那才是要抓的漂移；树名写错
+（`doc/dev/x.md`）或根级文件被删（`AGENTS.md`）也仍然是红，白名单只管这两棵会被整体移走的树。
 """
 
 from __future__ import annotations
@@ -26,6 +27,10 @@ from _support import REPO_ROOT
 
 #: 只看 git 跟踪的文件；这些目录即便被跟踪也不在交付面内（vendored / 构建产物）。
 EXCLUDED_PARTS = frozenset({"node_modules", "target", "vendor", ".venv"})
+
+#: 会被**整棵**改写的文档树：最小文本状态下它们整体缺席，此时指向它们的链接按「该文档集
+#: 缺席」跳过。白名单故意只有这两棵树——别的路径（含树名打错一个字母）一律严格。
+ABSENT_TREE_ROOTS = frozenset({"docs", ".agents"})
 
 _LINK = re.compile(r"\]\(\s*([^)\s]+)")
 _SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
@@ -45,12 +50,14 @@ def relative_links(text: str) -> list[str]:
 
 
 def _tree_absent(markdown: Path, target: str) -> bool:
-    """落点所在的顶层目录在仓库里整棵不存在（= 这一套文档被整体移走）。"""
+    """落点落在白名单文档树里、而那棵树整棵不在（= 这一套文档被整体移走）。"""
     try:
         relative = (markdown.parent / target).resolve().relative_to(REPO_ROOT)
     except ValueError:  # 跑到仓库外：不是仓库内文档，交给普通存在性判定
         return False
-    return not relative.parts or not (REPO_ROOT / relative.parts[0]).exists()
+    if not relative.parts or relative.parts[0] not in ABSENT_TREE_ROOTS:
+        return False
+    return not (REPO_ROOT / relative.parts[0]).exists()
 
 
 def unresolvable_links(markdown: Path, text: str) -> list[str]:
@@ -138,6 +145,17 @@ def test_link_into_a_removed_document_tree_is_skipped(
 
     (tmp_path / "docs" / "dev").mkdir(parents=True)
     assert unresolvable_links(markdown, text) == ["docs/dev/usage.md"]
+
+
+def test_absent_tree_whitelist_does_not_hide_typos_or_root_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """白名单只认整棵文档树：树名打错、或根级文件被删，都仍然是坏链。"""
+    monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
+    markdown = tmp_path / "README.md"
+    text = "见 [接龙](doc/dev/usage.md) 与 [根](AGENTS.md)。\n"
+    markdown.write_text(text, encoding="utf-8")
+    assert unresolvable_links(markdown, text) == ["doc/dev/usage.md", "AGENTS.md"]
 
 
 def test_tracked_but_deleted_markdown_is_skipped(
