@@ -13,17 +13,22 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import time
+from pathlib import Path
 
 import pytest
 
 from _support import materialize
+from wing.agent import WingAgent
 from wing.agent.inbox import Inbound
 from wing.event import DeliveredEvent
 from wing.event_bus import event_bus
 from wing.runtime import WingRuntime
 from wing.schema import Message
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _runtime() -> WingRuntime:
@@ -319,6 +324,55 @@ class TestRelease:
         with pytest.raises(RuntimeError, match="non-durable"):
             runtime.release_session(session.session_id)
         assert runtime.sm.get_session(session.session_id) is not None
+
+
+class TestBlockedReasonVocabulary:
+    """``_blocked_reason`` 的钉住条件集合（含手动压缩在飞）。
+
+    手动压缩是会话级独占操作，压缩期间 status 仍是 idle——漏了这一条，逐出会把压缩
+    正在改写的链拆掉。另外把「一共几类」钉死：新增一类钉住条件时这条断言要红，
+    迫使同时更新这里的清单（以及能力面的文案）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_manual_compaction_in_flight_is_pinned(self, monkeypatch):
+        runtime = _runtime()
+        session = materialize(runtime.create_session())
+        sid = session.session_id
+        monkeypatch.setattr(WingAgent, "compacting", property(lambda _self: True))
+
+        assert runtime.sm._blocked_reason(session) == "compacting"
+        assert runtime.sm.evict_idle_sessions(ttl_seconds=0.0) == []
+        assert runtime.sm.get_session(sid) is not None
+        with pytest.raises(RuntimeError, match="compacting"):
+            runtime.release_session(sid)
+
+    def test_blocked_reason_branches_are_the_five_declared_ones(self):
+        source = (REPO_ROOT / "libs/core/wing/session/manager.py").read_text(
+            encoding="utf-8"
+        )
+        returns = _blocked_reason_returns(source)
+        assert returns == {
+            "None",
+            "f'status={session.status}'",
+            "'compacting'",
+            "'pending input'",
+            "f\"non-durable store '{session.store.name}'\"",
+            "'subscribed'",
+        }
+
+
+def _blocked_reason_returns(source: str) -> set[str]:
+    """``_blocked_reason`` 里全部 ``return`` 的取值表达式（ast.unparse 形态）。"""
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_blocked_reason":
+            return {
+                ast.unparse(child.value)
+                for child in ast.walk(node)
+                if isinstance(child, ast.Return) and child.value is not None
+            }
+    raise AssertionError("session/manager.py 里找不到 _blocked_reason")
 
 
 class TestHydration:
