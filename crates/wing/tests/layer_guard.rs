@@ -216,6 +216,11 @@ fn the_neutral_layer_never_reaches_up() {
 /// The one file allowed to hand a frame to a terminal.
 const FRAME_ENTRY_POINT: &str = "tui/mod.rs";
 
+/// A test-only file the frame rule must **not** scan (`app/mod.rs`'s `#[cfg(test)] mod
+/// tests;` owns the whole directory): it proves the filter step really ran, in the same
+/// way the two other guards prove it with their own anchor.
+const TEST_ONLY_SAMPLE: &str = "app/tests/mod.rs";
+
 /// The calls that hand a frame to a terminal: `Terminal::draw` and its
 /// `try_draw` sibling both end in `flush`, i.e. in the buffer diff.
 const DRAW_CALLS: [&str; 2] = [".draw(", ".try_draw("];
@@ -264,6 +269,9 @@ fn draws_a_frame(production: &str, at: usize, call: &str) -> bool {
 }
 
 /// `(line, text)` of every frame draw in the production part of `text`.
+///
+/// `text` may be a whole file (the synthetic self-checks feed one) or a production
+/// text already cut by `production_sources` — cutting twice is a no-op.
 fn draw_offenses(text: &str) -> Vec<(usize, String)> {
     let production = production_text(text);
     let mut offenses: Vec<(usize, String)> = DRAW_CALLS
@@ -293,7 +301,7 @@ fn draw_offenses(text: &str) -> Vec<(usize, String)> {
 fn only_the_frame_entry_point_draws_a_frame() {
     let sources = production_sources(
         &[FRAME_ENTRY_POINT, "app/mod.rs", "cmd/setup.rs"],
-        &["app/tests/mod.rs"],
+        &[TEST_ONLY_SAMPLE],
     );
 
     // The scan must really see the production code it is about (`Source.text`

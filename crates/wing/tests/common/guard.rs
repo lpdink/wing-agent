@@ -12,7 +12,10 @@ use std::path::PathBuf;
 /// 包内源码根（`crates/wing/src`）。
 pub const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 
-/// 逐文件扫描的产物：`path`（相对 `SRC`、斜杠分隔）+ 原始文本。
+/// 逐文件扫描的产物：`path`（相对 `SRC`、斜杠分隔）+ **该门禁要扫的那份正文**。
+///
+/// `collect` 给原文（「整份文件」域的规则用它，见 `layer_guard` 头部）；`production_sources`
+/// 给生产正文（「生产正文」域）。同一个类型两种产出，所以用它取数的一方要说清自己在哪个域。
 #[derive(Debug)]
 pub struct Source {
     pub path: String,
@@ -86,6 +89,9 @@ pub fn opens_a_module(line: &str) -> bool {
 /// 源码里有中文注释（多字节），命中偏移是**字节**偏移，所以映射必须按字节走。
 /// Rust 的 token 流不在乎路径里的空白（`crate :: app`、跨行的 `crate::{`），
 /// 门禁也不该在乎；但报告仍要给出真实行号。
+///
+/// `crates/wing-math/tests/vendor_guard.rs` 的 `Flattened` 是同一件事的跨 crate 版本
+/// （按**字节**建表）。改这里的语义请同时看那边。
 pub struct Squashed {
     pub text: String,
     /// 每个保留字符的 `(压缩串偏移, 原始字节偏移, 1 起的行号)`；只经 `origin` 读取。
@@ -129,9 +135,8 @@ impl Squashed {
 
 /// 生产源码：整棵 `SRC` 树 → 「必须是生产文件」的锚点 → 测试专用文件过滤 → 生产正文。
 ///
-/// 这是门禁装配的**唯一**实现。三份门禁各自写一遍这五步，就是上一轮漂过的那一步：
-/// 「哪些文件算生产代码」的判断只要有一份忘了跟着改，那份门禁就会在合法代码上变红
-/// （或永远绿）——两种都不是能靠 review 看住的东西。
+/// 这是门禁装配的**唯一**实现：「哪些文件算生产代码」的判断只要有一份忘了跟着改，
+/// 那份门禁就会在合法代码上变红（或永远绿）——两种都不是能靠 review 看住的东西。
 ///
 /// 两串锚点都是契约的一部分：
 ///
@@ -150,18 +155,30 @@ pub fn production_sources(production_anchors: &[&str], test_only_anchors: &[&str
         !all.is_empty(),
         "扫描没有命中任何 `.rs` 文件（walk 提前停了？）"
     );
+    production_of(&all, production_anchors, test_only_anchors)
+}
+
+/// [`production_sources`] 的纯函数内核：从一棵**已读入**的树装配生产源码（锚点契约同它）。
+///
+/// 拆出来是为了让「不许空转」的四个契约能拿合成树直接测：真树上验「锚点缺席会 panic」
+/// 得先删掉真实源码文件。
+pub fn production_of(
+    all: &[Source],
+    production_anchors: &[&str],
+    test_only_anchors: &[&str],
+) -> Vec<Source> {
     for anchor in production_anchors.iter().chain(test_only_anchors) {
         assert!(
             all.iter().any(|source| source.path == *anchor),
-            "门禁没有扫到 {anchor}（walk 提前停了？）"
+            "{anchor} 不在源码树里（文件被改名 / 移动？请同步本门禁的锚点）"
         );
     }
-    let test_only = test_only_files(&all);
+    let test_only = test_only_files(all);
     let production: Vec<Source> = all
-        .into_iter()
+        .iter()
         .filter(|source| !is_test_file(&source.path, &test_only))
         .map(|source| Source {
-            path: source.path,
+            path: source.path.clone(),
             text: production_text(&source.text).to_owned(),
         })
         .collect();
@@ -372,4 +389,76 @@ fn owner_module(path: &str) -> Option<String> {
     } else {
         format!("{dir}/mod.rs")
     })
+}
+
+// ── 装配契约（合成树）：门禁不许空转 ────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree() -> Vec<Source> {
+        vec![
+            source("mod.rs", "pub mod a;\n\n#[cfg(test)]\nmod tests;\n"),
+            source(
+                "a.rs",
+                "fn production() {}\n\n#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n",
+            ),
+            source("tests/mod.rs", "mod x;\n"),
+            source("tests/x.rs", "fn helper() {}\n"),
+        ]
+    }
+
+    fn source(path: &str, text: &str) -> Source {
+        Source {
+            path: path.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    fn paths(sources: &[Source]) -> Vec<&str> {
+        sources.iter().map(|source| source.path.as_str()).collect()
+    }
+
+    /// 测试专用文件（`#[cfg(test)] mod tests;` 拥有的整个目录）被整份排除，生产文件的内联
+    /// 测试尾部被切掉，锚点在两个方向上都核过。
+    #[test]
+    fn the_assembly_keeps_production_files_and_drops_test_code() {
+        let production = production_of(
+            &tree(),
+            &["mod.rs", "a.rs"],
+            &["tests/mod.rs", "tests/x.rs"],
+        );
+        assert_eq!(paths(&production), ["mod.rs", "a.rs"]);
+        let a = production
+            .iter()
+            .find(|source| source.path == "a.rs")
+            .expect("a.rs is production");
+        assert!(a.text.contains("fn production()"));
+        assert!(
+            !a.text.contains("fn helper()"),
+            "the inline test tail must be cut: {}",
+            a.text
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "不在源码树里")]
+    fn a_missing_anchor_panics_instead_of_passing_vacuously() {
+        let _ = production_of(&tree(), &["nope.rs"], &[]);
+    }
+
+    /// 生产锚点被测试代码过滤吞掉 = 规则会扫一个空的正文（「永远绿」），必须响亮地失败。
+    #[test]
+    #[should_panic(expected = "必须留在生产树里")]
+    fn a_production_anchor_that_is_test_code_panics() {
+        let _ = production_of(&tree(), &["tests/x.rs"], &[]);
+    }
+
+    /// 测试专用锚点没被识别成测试代码 = 那份门禁的「已排除」断言是假的。
+    #[test]
+    #[should_panic(expected = "必须排除在生产树之外")]
+    fn a_test_only_anchor_that_is_not_excluded_panics() {
+        let _ = production_of(&tree(), &[], &["a.rs"]);
+    }
 }
