@@ -30,11 +30,11 @@ const IO_MODULES: &[&str] = &["fs", "io", "process", "net", "env"];
 /// 时钟读数单独点名：`Duration` 是纯值，`Instant::now()` 是系统调用。
 const CLOCK_NEEDLE: &str = "std::time::Instant";
 
-/// 全部 I/O 针：`std::<模块>` 与嵌套导入的首成员 `std::{<模块>`。
+/// 路径针：`std::<模块>` 与嵌套导入的首成员 `std::{<模块>`。
 ///
 /// 后一种是 `use std::{fs, path::PathBuf};` 的形状（白空格压缩后是 `std::{fs,`）；
-/// 它同样覆盖 `std::{fs}`。首成员之外的位置（`use std::{fmt, io};`）**不在覆盖内** ——
-/// 那需要 Rust 解析器，本树的写法用不到（与 `tests/layer_guard.rs` 同一已知边界）。
+/// 它同样覆盖 `std::{fs}`。首成员之外的位置由 [`grouped_hits`] 逐个成员判（`use
+/// std::{fmt, io};` 的 `io`），两种扫描一起构成规则 1 的覆盖面。
 fn io_needles() -> Vec<String> {
     let mut needles = vec![CLOCK_NEEDLE.to_owned()];
     for module in IO_MODULES {
@@ -128,6 +128,10 @@ fn sources() -> Vec<Source> {
 
 /// 白空格压缩后的文本 + 每个字节的 `(原始字节偏移, 1 起行号)`（针是 ASCII，命中总在字符
 /// 边界上；按字节建表才能用匹配偏移直接索引）。
+///
+/// `crates/wing/tests/common/guard.rs` 的 `Squashed` 是同一件事的跨 crate 版本（只按
+/// **保留字符**建索引，索引前先算字符边界）。两个 crate 的测试支撑模块无法互用，所以
+/// 各有一份；改这里的语义时请同时看那边。
 struct Flattened<'a> {
     text: &'a str,
     flat: String,
@@ -158,6 +162,16 @@ impl<'a> Flattened<'a> {
     /// 压缩串偏移上的 1 起行号。
     fn line(&self, offset: usize) -> usize {
         self.at[offset].1
+    }
+
+    /// 原始字节偏移 `origin`（必须是字符起点）所在的行号。`at` 按原始偏移升序，
+    /// 二分即可（与 `hits` 的 `at[start].1` 是同一份行号来源）。
+    fn line_at(&self, origin: usize) -> usize {
+        let index = self.at.partition_point(|&(offset, _)| offset < origin);
+        self.at.get(index).map_or_else(
+            || self.at.last().map_or(1, |&(_, line)| line),
+            |&(_, line)| line,
+        )
     }
 
     /// 该行原文（trim）。
@@ -205,65 +219,90 @@ fn hits(text: &str, needle: &str) -> Vec<(usize, String)> {
 /// `std::{…}` 导入组里**任意位置**的成员（`use std::{fmt, io};` 的 `io` 不是首成员，
 /// 裸 `std::io` 针抓不到它）。
 ///
-/// 定位在压缩串上做（`std :: {` 也算），成员判定回到**原文**做：压缩会吃掉 `io as _io`
-/// 里的空白，把别名导入粘成一个 token；原文里「成员的首个标识符」是干净的。
+/// 定位在压缩串上做（`std :: {` 也算 + 左边界判定，`mystd::{…}` 不是 `std` 的组），
+/// 成员判定回到**原文**按**字符**走：压缩会吃掉 `io as _io` 里的空白，把别名导入粘成
+/// 一个 token，而逐字节判标识符会在多字节字符内部切断（中文注释里出现 `std::{格式, io}`
+/// 就会 panic）。
+///
 /// 只认顶层成员的首段（`std::{io::Write}` 报 `io`），嵌套组（`std::{fmt::{self}, io}`）
-/// 靠深度计数跳到顶层。注释在 use 组里不是合法位置，不处理。
+/// 靠深度计数跳到顶层；组内的 `//` 与 `/* */` 注释是合法写法，按文本跳过（不跳的话注释里
+/// 的 `}` 会提前把深度减到 0，后面的成员就漏了）。成员名必须紧跟在 `{` 或 `,` 之后，
+/// 中间只允许空白。
 fn grouped_hits(text: &str) -> Vec<(usize, String)> {
     fn ident(ch: char) -> bool {
         ch.is_alphanumeric() || ch == '_'
     }
     const OPEN: &str = "std::{";
+
+    /// 从 `chars` 里一直吃到 `stop(ch)` 为真（含该字符）。
+    fn skip_until(
+        chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+        mut stop: impl FnMut(char) -> bool,
+    ) {
+        for (_, ch) in chars.by_ref() {
+            if stop(ch) {
+                break;
+            }
+        }
+    }
+
     let flat = Flattened::new(text);
     let mut out: Vec<(usize, String)> = Vec::new();
     let mut from = 0;
     while let Some(offset) = flat.flat[from..].find(OPEN) {
-        let group = from + offset + OPEN.len();
+        let group = from + offset + OPEN.len(); // 压缩串里 `{` 之后一位
         from = group;
-        // 回到原文：从组的 `{` 开始走（`group` 是 `{` 之后那个字节）。
-        let origin = flat.at[group - 1].0;
-        let bytes = text.as_bytes();
-        let mut cursor = origin + 1; // past '{'
-        let mut depth = 1usize;
-        let mut expect_member = true;
-        while cursor < bytes.len() {
-            let byte = bytes[cursor];
-            match byte {
-                b'{' => {
+        // 左边界：`mystd::{` / `xstd::{` 不是 `std` 的导入组（与 `hits` 的整段路径
+        // 判定同一条规矩，读原文两侧的字符）。
+        let name_start = flat.at[group - OPEN.len()].0;
+        if text[..name_start].ends_with(ident) {
+            continue;
+        }
+        let open = flat.at[group - 1].0; // 原文里 `{` 的字节偏移
+        let mut chars = text[open..].char_indices().peekable();
+        let mut depth = 0usize;
+        let mut expect_member = false;
+        while let Some((offset, ch)) = chars.next() {
+            let at = open + offset;
+            match ch {
+                '/' if matches!(chars.peek(), Some((_, '/'))) => {
+                    skip_until(&mut chars, |c| c == '\n');
+                }
+                '/' if matches!(chars.peek(), Some((_, '*'))) => {
+                    let mut star = false;
+                    skip_until(&mut chars, |c| {
+                        let done = star && c == '/';
+                        star = c == '*';
+                        done
+                    });
+                }
+                '{' => {
                     depth += 1;
                     expect_member = false;
-                    cursor += 1;
                 }
-                b'}' => {
+                '}' => {
                     depth -= 1;
-                    cursor += 1;
                     if depth == 0 {
                         break;
                     }
                 }
-                b',' if depth == 1 => {
-                    expect_member = true;
-                    cursor += 1;
-                }
-                _ if byte.is_ascii_whitespace() || byte == b',' => cursor += 1,
-                _ if expect_member && depth == 1 && (byte as char).is_alphanumeric()
-                    || (expect_member && depth == 1 && byte == b'_') =>
-                {
-                    let end = bytes[cursor..]
-                        .iter()
-                        .position(|b| !ident(*b as char))
-                        .map_or(bytes.len(), |len| cursor + len);
-                    let member = &text[cursor..end];
-                    if IO_MODULES.contains(&member) {
-                        let line = text[..cursor].matches('\n').count() + 1;
-                        if !out.iter().any(|(seen, _)| *seen == line) {
-                            out.push((line, flat.line_text(line)));
+                ',' if depth == 1 => expect_member = true,
+                _ if ch.is_whitespace() => {}
+                c if expect_member && depth == 1 => {
+                    if ident(c) {
+                        let end = text[at..]
+                            .find(|n: char| !ident(n))
+                            .map_or(text.len(), |len| at + len);
+                        if IO_MODULES.contains(&&text[at..end]) {
+                            let line = flat.line_at(at);
+                            if !out.iter().any(|(seen, _)| *seen == line) {
+                                out.push((line, flat.line_text(line)));
+                            }
                         }
                     }
                     expect_member = false;
-                    cursor = end;
                 }
-                _ => cursor += 1,
+                _ => expect_member = false,
             }
         }
     }
@@ -312,14 +351,21 @@ fn the_scanner_sees_a_planted_reference_and_ignores_lookalikes() {
         "use std::{fmt, io};\n",
         "use std::{cmp::Ordering, process};\n",
         "use std::{fmt, io::Write};\n",
+        // 组内的注释是合法写法：跳过之后成员仍要被认出来。
+        "use std::{fmt /* } */, io};\n",
+        // 注释也算引用（与路径针同一口径），而组成员位置上的非 ASCII 记号不许 panic。
+        "// 注释里提到 std::{格式, io} 这种写法（含 CJK）\n",
     ] {
         assert!(!io_violations(planted).is_empty(), "漏掉了：{planted}");
     }
-    // 长名字不是同名空间。
+    // 长名字不是同名空间（导入组也要判左边界：`mystd::{…}` 里含有子串 `std::{`）。
     for lookalike in [
         "use mystd::fs::File;\n",
         "use std::fstree::Thing;\n",
+        "use mystd::{fmt, io};\n",
         "let Instant = 1;\n",
+        // 组成员位置上的非 ASCII 记号（不含 I/O 模块名）：不算命中，也不在字符内部切断。
+        "use std::{fmt, 中文};\n",
     ] {
         assert!(io_violations(lookalike).is_empty(), "误报：{lookalike}");
     }
