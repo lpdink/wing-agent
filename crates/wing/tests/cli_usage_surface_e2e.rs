@@ -19,9 +19,10 @@ mod common;
 use std::path::Path;
 
 use common::e2e::{run_wing, scratch_home};
+use wing::cmd::argv::EXIT_CODE_USAGE;
 
-/// clap 的用法错误码（`argv` 模块也用它，见 `cmd::argv::EXIT_CODE_USAGE`）。
-const USAGE_EXIT_CODE: i32 = 2;
+/// clap 的用法错误码（唯一来源是 `cmd::argv`，与 `main` 的解码失败共用）。
+const USAGE_EXIT_CODE: i32 = EXIT_CODE_USAGE as i32;
 
 /// 会被闸门拒绝的退出码（`ExitCode::FAILURE`）。
 const FAILURE_EXIT_CODE: i32 = 1;
