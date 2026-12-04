@@ -200,7 +200,10 @@ pub fn tui_only_table() -> impl Iterator<Item = (&'static str, Vec<&'static str>
 /// the command router — see `app::tests::commands`).
 #[cfg(test)]
 pub(crate) fn tui_only_names() -> Vec<&'static str> {
-    tui_only_table().map(|(name, _)| name).collect()
+    TUI_ONLY_COMMANDS
+        .iter()
+        .map(|cmd| cmd.name.as_str())
+        .collect()
 }
 
 /// Check if a bare name (without `/`) matches a TUI-only command (case-insensitive).
