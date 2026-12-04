@@ -205,3 +205,39 @@ async def test_list_stream_survives_provider_construction_failure(probe: Probe) 
         assert updated["name"] == "renamed"
         assert updated["model_display_name"] == row["model_display_name"]
         await watch.assert_snapshot_parity()
+
+
+async def test_list_subscription_token_belongs_to_one_connection(probe: Probe) -> None:
+    url = ws_url(probe.env.gateway_url)
+    http = probe.driver_required.http
+    async with (
+        connect(url, proxy=None) as first,
+        connect(url, proxy=None) as second,
+        asyncio.timeout(10),
+    ):
+        watcher = ListWatch(first, http, json.loads(await first.recv()))
+        other = ListWatch(second, http, json.loads(await second.recv()))
+        assert watcher.token != other.token
+        await watcher.subscribe(1)
+        with pytest.raises(DriverHttpError) as mismatch:
+            await http.request(
+                "POST",
+                f"{BASE}/unsubscribe",
+                headers=watcher.headers,
+                body={"generation": 2, "token": other.token},
+            )
+        assert mismatch.value.status == 403
+        assert (
+            "invalid session list subscription token"
+            in mismatch.value.call.response["detail"]
+        )
+        await other.subscribe(1)
+        probe.register(MODEL, Turn.of(text="listed"))
+        session = await probe.session(model=MODEL)
+        assert (await session.chat("listed for both subscribers")).data[
+            "subtype"
+        ] == "success"
+        for watch in (watcher, other):
+            assert (await watch.expect_status(session.session_id, "idle"))["name"] == (
+                "listed for both subscribers"
+            )

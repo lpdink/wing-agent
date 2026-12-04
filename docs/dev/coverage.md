@@ -4,9 +4,8 @@ PR 的门禁是**增量（patch）覆盖率**：这个 PR 的改动行必须有�
 PR 的 CI 把「增量覆盖率（门禁）」与「总量覆盖率（参考）」贴成一条 sticky comment
 （marker `<!-- wing-coverage -->`）。
 
-另有一条**独立**的集成覆盖率报告（marker `<!-- wing-probe-coverage -->`）：probe 场景
-驱动的网关子进程执行面，与 merge-base 做 A/B 对比。它与上面那条评论的口径、节奏与
-将来的门禁语义都不同，所以**不合并**——见文末「集成（probe）覆盖率」。
+集成覆盖率报告（marker `<!-- wing-probe-coverage -->`）比较 merge-base 与 PR head 的
+probe 执行结果。详见文末「集成（probe）覆盖率」。
 
 ## 口径与阈值
 
@@ -16,7 +15,7 @@ PR 的 CI 把「增量覆盖率（门禁）」与「总量覆盖率（参考）�
 | 增量 · Rust | 改动行 ∩ DA 行（**行级**） | `cargo llvm-cov report --lcov` | 同上 |
 | 总量 · Python | 语句 + 分支（coverage.py） | `coverage json` | —（参考，不门禁） |
 | 总量 · Rust | 行 + 区域（cargo-llvm-cov） | `cargo llvm-cov report --json` | —（参考，不门禁） |
-| 集成（probe） | 语句 + 分支，**只计网关子进程** | `make test-probe-cov` → `coverage-probe.json` | —（单独计项，与 merge-base A/B，暂不门禁 —— 见文末） |
+| 集成（probe） | 语句 + 分支，统计 `wing` 和 `wing_sdk` | `make test-probe-cov` → `coverage-probe.json` | —（单独计项，与 merge-base A/B，暂不门禁 —— 见文末） |
 
 - diff 基线 = `git merge-base $PATCH_BASE HEAD`；CI 传 `PATCH_BASE=origin/<目标分支>`，
   本地默认 `origin/develop`。只看**已提交**的改动（工作区不参与）。
@@ -111,7 +110,7 @@ python3 scripts/ci/sticky_comment.py --repo lpdink/wing-agent --pr 1 \
 **为什么单独计项**：probe 每个场景起一个**真网关子进程**（`wing-gateway -p <port>`），
 被测的运行时几乎全在那个进程里；单测覆盖率跑的是同一个解释器里的导入图。两者是
 两套运行面，**不做并集**——并起来会让"集成面根本没跑到"这件事消失在一个好看的数字里。
-统计面与单测**相同**（pyproject 的 `[tool.coverage.run] source`：`wing` + `wing_sdk`），
+统计面与单测**相同**（pyproject 的 `[tool.coverage.run]`：`wing` + `wing_sdk`），
 所以两份读数可以直接对照，但它们回答的是不同问题。
 
 **形状：A/B，不是与写死的基线比。** `.github/workflows/probe-coverage.yml` 在同一个
@@ -133,7 +132,7 @@ runner 镜像里跑两侧——merge-base（基线）与 PR head——各跑一�
 0/1/3 行与 0/3/15 行——那是时序相关场景（唤醒、逐出、中断、帧扇出）的抖动，所以
 「不作结论」的门槛取 15 行。**这也正是它还不能当门禁的原因**：先把量级看清楚。
 
-**采集链路**（`make test-probe-cov` → `scripts/ci/probe_coverage.py`）有三件事，缺一件
+**采集链路**（`make test-probe-cov` → `scripts/ci/probe_coverage.py`）有四件事，缺一件
 就"跑过了没数据"：
 
 1. **子进程自动测量**：coverage ≥ 7.7 自带 `a1_coverage.pth`，只要
@@ -147,6 +146,8 @@ runner 镜像里跑两侧——merge-base（基线）与 PR head——各跑一�
    `-9`、仍不跑 lifespan ——**被测语义不变**；这条链路由
    `libs/wing-probe/tests/test_env_coverage.py` 钉在外部可观察量上（日志标记 / 退出码 /
    数据里真的有 `wing` 的行），并挡住三个模块间常量（环境变量名 / 信号）的漂移。
+4. **pytest worker 刷盘**：`pytest_sessionfinish` 在 xdist worker 发回完成消息前保存当前采集数据，
+   让合并阶段能读到 SDK 的执行记录。
 
 **成本**：整套 probe（12 核 / 678 用例）22s → 46s（≈2×，插桩跑的是网关启动那一整张
 导入图）；两侧各一遍 ≈2.5min（含基线侧 `uv sync` + worktree 物化）。数据文件合计约
@@ -171,10 +172,15 @@ runner 镜像里跑两侧——merge-base（基线）与 PR head——各跑一�
 那一节给出「本 PR 的改动行在集成面跑到多少」+ **未覆盖的改动行清单**（补场景直接照它来），
 以及「不在统计面内、不判定」的改动文件。
 
+全量表同时给出 `wing`、`wing_sdk` 各自的语句与分支合并比例，便于核对网关与 SDK 对
+总量的贡献。
+
 **为什么不能直接上 90% 的门槛**：集成面总量只有 78%（语句 82%），而且大量行（内部工具
-函数、错误分支、平台分支）本来就不该由 probe 覆盖。同一把尺子会整片假红。参考量级：
-`develop` 上一个改动 `context/compaction.py` 的提交，改动行在集成面是 **98.8%（79/80）**
-——说明「改动行」这一口径本身并不低，低的是全量面。定门禁前先用几轮真实分布校准。
+函数、错误分支、平台分支）本来就不该由 probe 覆盖——它们的正确位置是 `libs/core/tests`。
+同一把尺子会整片假红，也会把"为了凑数字去伪造产品写不出的磁盘/数据库现场"变成合规动作。
+参考量级：`develop` 上一个改动 `context/compaction.py` 的提交，改动行在集成面是
+**98.8%（79/80）**——说明「改动行」这一口径本身并不低，低的是全量面。定门禁前先用几轮
+真实分布校准。
 
 **下一步（未实施）**：把它做成门禁。判据已经齐了（改动行的覆盖 + 未覆盖行清单），剩下
 两个决策：阈值形态（单一阈值 / 按目录分级）与删除场景、删除代码的归因。

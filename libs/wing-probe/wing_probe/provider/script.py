@@ -43,11 +43,23 @@ def split_text(text: str | None, size: int | None) -> list[str]:
 
 @dataclass(frozen=True)
 class Usage:
-    """一轮的 usage 数值（假 Provider 是压缩阈值的驱动源）。"""
+    """一轮的 usage 数值（假 Provider 是压缩阈值的驱动源）。
+
+    ``prompt_tokens`` 是**总输入**（含缓存命中与缓存写入）——与 OpenAI 口径一致，
+    也是产品侧两条协议共同的出账口径。Anthropic 线上把非缓存部分单独放在
+    ``input_tokens``，因此编码器按 ``prompt - cached - cache_creation`` 反推；
+    ``cache_creation_tokens`` 只有 Anthropic 协议有（OpenAI 兼容载荷无此字段，
+    ``to_wire`` 不写它）。
+    """
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
+    cache_creation_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        if self.cached_tokens + self.cache_creation_tokens > self.prompt_tokens:
+            raise ValueError("cached and cache creation tokens exceed prompt tokens")
 
     def to_wire(self) -> dict[str, Any]:
         """OpenAI 兼容 usage 载荷（含 cached_tokens 明细）。"""
@@ -57,6 +69,23 @@ class Usage:
             "total_tokens": self.prompt_tokens + self.completion_tokens,
             "prompt_tokens_details": {"cached_tokens": self.cached_tokens},
         }
+
+    @property
+    def anthropic_input_tokens(self) -> int:
+        """Anthropic 的 ``input_tokens``：总输入去掉缓存命中与缓存写入的部分。"""
+        return self.prompt_tokens - self.cached_tokens - self.cache_creation_tokens
+
+    def to_anthropic_wire(self) -> dict[str, Any]:
+        """Anthropic usage 载荷（缓存两项只在非零时出现——与官方出现条件同形）。"""
+        wire: dict[str, Any] = {
+            "input_tokens": self.anthropic_input_tokens,
+            "output_tokens": self.completion_tokens,
+        }
+        if self.cached_tokens:
+            wire["cache_read_input_tokens"] = self.cached_tokens
+        if self.cache_creation_tokens:
+            wire["cache_creation_input_tokens"] = self.cache_creation_tokens
+        return wire
 
 
 @dataclass(frozen=True)
@@ -135,6 +164,26 @@ class Turn:
     ``truncated=True``：模拟上游截断——流在 finish 帧之前被切断（tool call
     已开始输出但没有终结信号；「网关在非法 JSON 工具调用处直接截断」的形态）。
     与 ``finish`` 互斥。
+
+    三个 Anthropic 协议专用旋钮（OpenAI 编码器不读它们）：
+
+    - ``thinking_signature``：thinking 块尾部的 ``signature_delta``（官方签名；回放
+      时逐字出现在下一条 assistant 消息的 ``thinking`` 块里）；
+    - ``redacted_thinking``：加密推理块的 payload——一个无 delta 的
+      ``redacted_thinking`` 块（块起点即产出）；
+    - ``usage_in_delta``：Anthropic 代理风格的 usage 位置——完整 usage **只**随
+      ``message_delta`` 下发（缺省形态把它全部放在 ``message_start``）。两种形态
+      都必须各自断言：产品两条读取分支谁被删掉，只有对应的那一支会变红。
+
+    ``noise``：原样写出的 SSE 文本块（插在首帧之后），用于造传输层噪声——注释行
+    （``: keep-alive``）、非 JSON 载荷、无冒号行、未知事件类型、流中 error 事件。
+    块与块之间由调用方按需自带空行分隔（每个元素就是一个完整 SSE 块）。
+
+    ``header_delay``：**响应头之前**的等待秒数——"上游收了请求却迟迟不给响应头"。
+    与 ``first_delay`` 的区别是相位：``first_delay`` 撑开的是"头已到、首帧未到"
+    （对应用户侧的首 token 等待），``header_delay`` 撑开的是"请求在飞、头还没到"
+    （对应 provider 的首块超时 ``timeout_first_chunk``）。非流式响应同样遵守
+    （那份等待与 ``first_delay`` 取较大者）。
     """
 
     thinking: str | None = None
@@ -146,9 +195,33 @@ class Turn:
     delay: float = 0.0
     first_delay: float | None = None
     truncated: bool = False
+    header_delay: float = 0.0
+    thinking_signature: str | None = None
+    redacted_thinking: str | None = None
+    usage_in_delta: bool = False
+    noise: tuple[str, ...] = ()
+    noise_after: str = "first_frame"
 
     def __post_init__(self) -> None:
         self.tool_calls = list(self.tool_calls)
+        self.noise = tuple(self.noise)
+        if any(not isinstance(block, str) for block in self.noise):
+            raise ValueError(f"Turn.noise must be raw SSE text blocks: {self.noise!r}")
+        if any(not block.endswith("\n\n") for block in self.noise):
+            raise ValueError(
+                "each Turn.noise block must be a complete SSE block ending with a "
+                f"blank line: {self.noise!r}"
+            )
+        if self.noise_after not in ("first_frame", "first_content"):
+            raise ValueError(
+                f"Turn.noise_after must be 'first_frame' or 'first_content', "
+                f"got {self.noise_after!r}"
+            )
+        if self.thinking_signature is not None and self.thinking is None:
+            raise ValueError(
+                "Turn.thinking_signature needs Turn.thinking "
+                "(a signature belongs to a thinking block)"
+            )
         if self.chunk is not None and self.chunk < 1:
             raise ValueError(f"Turn.chunk must be >= 1 or None, got {self.chunk}")
         if self.delay < 0:
@@ -157,6 +230,8 @@ class Turn:
             raise ValueError(
                 f"Turn.first_delay must be >= 0 or None, got {self.first_delay}"
             )
+        if self.header_delay < 0:
+            raise ValueError(f"Turn.header_delay must be >= 0, got {self.header_delay}")
         if self.truncated and self.finish is not None:
             raise ValueError(
                 "Turn.truncated cannot declare finish "
@@ -176,6 +251,12 @@ class Turn:
         delay: float = 0.0,
         first_delay: float | None = None,
         truncated: bool = False,
+        header_delay: float = 0.0,
+        thinking_signature: str | None = None,
+        redacted_thinking: str | None = None,
+        usage_in_delta: bool = False,
+        noise: Sequence[str] = (),
+        noise_after: str = "first_frame",
     ) -> Turn:
         """关键字形式构造（可读性优先，与 design 示例一致）。"""
         return cls(
@@ -188,6 +269,12 @@ class Turn:
             delay=delay,
             first_delay=first_delay,
             truncated=truncated,
+            header_delay=header_delay,
+            thinking_signature=thinking_signature,
+            redacted_thinking=redacted_thinking,
+            usage_in_delta=usage_in_delta,
+            noise=tuple(noise),
+            noise_after=noise_after,
         )
 
     @property
@@ -229,8 +316,20 @@ class Turn:
             parts.append(f"delay={self.delay}")
         if self.first_delay is not None:
             parts.append(f"first_delay={self.first_delay}")
+        if self.header_delay:
+            parts.append(f"header_delay={self.header_delay}")
         if self.truncated:
             parts.append("truncated")
+        if self.redacted_thinking is not None:
+            parts.append(f"redacted_thinking={self.redacted_thinking!r}")
+        if self.thinking_signature is not None:
+            parts.append(f"signature={self.thinking_signature!r}")
+        if self.usage_in_delta:
+            parts.append("usage_in_delta")
+        if self.noise:
+            parts.append(f"noise={list(self.noise)!r}")
+            if self.noise_after != "first_frame":
+                parts.append(f"noise_after={self.noise_after}")
         return f"Turn({', '.join(parts)})"
 
 

@@ -61,6 +61,7 @@ import pytest
 import pytest_asyncio
 
 from wing_probe import Probe, ProbeInvariantError
+from wing_probe.env import coverage_enabled
 
 #: 现场转储策略（``on-fail`` / ``always`` / ``never``）。
 DUMP_MODE_ENV = "PROBE_DUMP"
@@ -130,6 +131,13 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     workeroutput = getattr(session.config, "workeroutput", None)
     if not isinstance(workeroutput, dict):
         return
+    if coverage_enabled():
+        from coverage import Coverage
+
+        if active := Coverage.current():
+            # The controller can combine data after the worker reports completion.
+            active.save()
+
     workeroutput[WORKER_REPORTS_KEY] = {
         nodeid: [str(path) if path is not None else None, reason]
         for nodeid, (path, reason) in _REPORTS.items()

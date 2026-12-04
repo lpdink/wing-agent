@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import datetime, timedelta
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +30,8 @@ PARENT_MODEL = "probe/wake-restart-parent"
 PARENT_ACK = "ack"
 ONCE_PROMPT = "compensate me"
 TICK_PROMPT = "tick"
+
+ONCE_SPEC = "in:1s"
 
 #: 停机时长：必须 > 一次性 trigger 的 1s 排期（否则它还没到期，谈不上"错过"）。
 DOWN_SECONDS = 2.5
@@ -87,13 +90,16 @@ async def test_restart_compensates_once_and_realigns_recurring(probe: Probe) -> 
     """一次性补发一次；周期型只重新对齐、不补发，之后照常触发。"""
     probe.register(PARENT_MODEL, *[Turn.of(text=PARENT_ACK) for _ in range(12)])
     parent = await probe.session(model=PARENT_MODEL)
+    assert (await parent.chat("materialize the timer target")).data[
+        "subtype"
+    ] == "success"
     http = probe.driver_required.http  # 重启会换 driver：之后一律重新取
 
     once = (
         await http.create_wake(
             kind="timer",
             target_session_id=parent.session_id,
-            spec="in:1s",
+            spec=ONCE_SPEC,
             prompt=ONCE_PROMPT,
         )
     )["wake"]
@@ -110,20 +116,21 @@ async def test_restart_compensates_once_and_realigns_recurring(probe: Probe) -> 
     # 硬杀：两条都还没到期（1s / 5s），收尾一行都没跑
     await probe.env.kill_gateway()
     await asyncio.sleep(DOWN_SECONDS)
+    restart_started = datetime.now()
     await probe.restart_gateway()
 
     # ── 周期型：启动时只重新对齐，不补发（fire_count 必须还是 0）──
     row = await _wake_row(probe, tick["id"])
     assert row["state"] == "active", row
     assert row["fire_count"] == 0, row
-    assert row["next_fire_at"] > row["created_at"], row
+    assert datetime.fromisoformat(row["next_fire_at"]) > restart_started, row
 
     # ── 一次性：补发一次并终结 ──
     comp = await _until(probe, once["id"], check=lambda r: r["state"] == "done")
     assert comp["fire_count"] == 1, comp
 
     message = await _wait_history(
-        probe, parent.session_id, "[wing] scheduled wake (in:1s, #1)"
+        probe, parent.session_id, f"[wing] scheduled wake ({ONCE_SPEC}, #1)"
     )
     assert ONCE_PROMPT in _envelope_text(message), message
 
@@ -142,3 +149,29 @@ async def test_restart_compensates_once_and_realigns_recurring(probe: Probe) -> 
     assert stopped["state"] == "canceled", stopped
     await asyncio.sleep(1.0)
     assert (await _wake_row(probe, tick["id"]))["fire_count"] == stopped["fire_count"]
+
+
+@pytest.mark.probe_env(models=[PARENT_MODEL])
+@pytest.mark.asyncio
+async def test_past_absolute_timer_fires_once(probe: Probe) -> None:
+    probe.register(PARENT_MODEL, Turn.of(text=PARENT_ACK))
+    target = await probe.session(model=PARENT_MODEL)
+    http = probe.driver_required.http
+    past = (datetime.now() - timedelta(hours=1)).replace(microsecond=0)
+    spec = f"at:{past.isoformat()}"
+    wake = (
+        await http.create_wake(
+            kind="timer",
+            target_session_id=target.session_id,
+            spec=spec,
+            prompt=ONCE_PROMPT,
+        )
+    )["wake"]
+    assert wake["spec"] == spec
+    finished = await _until(probe, wake["id"], check=lambda row: row["state"] == "done")
+    assert finished["fire_count"] == 1
+    assert finished["next_fire_at"] is None
+    message = await _wait_history(
+        probe, target.session_id, f"[wing] scheduled wake ({spec}, #1)"
+    )
+    assert ONCE_PROMPT in _envelope_text(message)

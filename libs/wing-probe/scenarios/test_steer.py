@@ -454,6 +454,9 @@ async def test_steer_respects_turn_boundaries(probe: Probe, boundary: str) -> No
     assert follow_up.messages[-1].content == (
         "after interrupt" if boundary == "interrupt" else "later"
     )
+    if boundary == "max_turns":
+        session.watch.assert_never("user_messages_dropped")
+        assert follow_up.texts("user").count("later") == 1
     if boundary == "disabled":
         assert requests[1].context().role_sequence() == ["user", "assistant", "tool"]
     if boundary == "interrupt":

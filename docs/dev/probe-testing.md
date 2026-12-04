@@ -14,13 +14,13 @@
 |------|--------|
 | `make test-probe` | 全部：基础设施自测 + 场景（= `uv run pytest libs/wing-probe/ --timeout=120 --dist loadfile -n 1.5×核数`） |
 | `make test-probe PROBE_WORKERS=1` | 串行跑（与 `-n 1` 不同：不经过 xdist，输出与失败语义都是原样的） |
-| `make test-probe-cov` | 同一套场景 + **集成覆盖率采集**（网关子进程的执行面，≈2× 墙钟）→ `coverage-probe.json`。与基线做 A/B 的对比链路见 `docs/dev/coverage.md` |
+| `make test-probe-cov` | 同一套场景 + **集成覆盖率采集**（`wing` 网关与 `wing_sdk` 客户端和工具宿主）→ `coverage-probe.json`。与基线做 A/B 的对比链路见 `docs/dev/coverage.md` |
 | `uv run pytest libs/wing-probe/tests/` | 只跑基础设施自测（绝大多数不起网关，秒级；就绪握手的反例要真网关，见 `test_env_readiness.py`） |
 | `uv run pytest libs/wing-probe/scenarios/test_rewind.py::test_rewind_skips_event_ancestors -v --timeout=120` | 单个场景 |
 | `make test` | 三组（python / probe / rust）**并行**跑完，末尾统一给结论（失败详情在结论之前）——见 `scripts/collect_output.sh` |
 | CI | `probe-check` job（与 `python-check` / `rust-check` 并列）跑 `make test-probe`；集成覆盖率的 A/B 报告在独立的 `probe-coverage` workflow（不改门禁） |
 
-前提：仓库根跑过 `uv sync`（产出 `.venv/bin/wing-gateway`）；全程离线、无外部 API key、不读写 `~/.wing`。
+前提：仓库根跑过 `uv sync`（产出 `.venv/bin/wing-gateway`），并安装 `ripgrep` 供 Grep 和 Glob 场景使用。全程离线、无外部 API key、不读写 `~/.wing`。
 
 环境变量：
 
@@ -73,8 +73,22 @@ libs/wing-probe/
 │   └── guard.py           # import 门禁（AST）
 ├── conftest.py            # 唯一的公共 fixture 定义处（在 args 那一层，不是 scenarios/ 里）
 ├── tests/                 # 基础设施自测（不起网关；含 conftest 位置门禁；跨文件辅助在 _fake_provider.py）
-└── scenarios/             # 整机场景（只 import wing_probe 与 pytest）
+└── scenarios/             # 整机场景（可用 wing_probe 和 wing_sdk，禁止 import wing）
 ```
+
+### 主要集成场景
+
+场景文件按主题组织。`test_probe_<主题>_*` 用于同一主题下覆盖多个独立观测面的场景组。
+
+| 测试文件 | 观测面 |
+|---|---|
+| `test_probe_tools_*.py`、`test_sdk_*.py` | 工具执行、宿主注册与连接生命周期、请求参数、回执和工作区副作用 |
+| `test_probe_provider_*.py`、`test_probe_media_*.py` | Anthropic / OpenAI 请求与响应、流中失败与重试、媒体预处理和投影 |
+| `test_probe_config_*.py` | 设置文档的读写、校验与热重载，以及命令和 hook 的实际生效 |
+| `test_probe_session_*.py`、`test_session_eviction.py` | 会话水合、归档、逐出和异常存储状态 |
+| `test_probe_context_*.py`、`test_pending_compact_threshold.py` | 技能与规则、压缩与缓存归因、会话链不变量 |
+| `test_probe_wake_*.py`、`test_wake_restart.py` | 触发器排期、重启补偿、取消和失败投递 |
+| `test_terminal_gateway.py`、`test_workspace_files.py`、`test_usage_metrics.py` | 终端接管、文件浏览和计量的 HTTP / WebSocket 契约 |
 
 ### 设置面场景（`scenarios/test_settings_*.py`，10 个文件 / 17 个用例）
 
@@ -142,7 +156,7 @@ async def test_bash_write_then_history(probe: Probe) -> None:
 
 四条要点：
 
-1. 用 `probe.register(model, Turn...)` 按顺序注册剧本。`Turn.of(...)` 支持 `text`、`thinking`、`tool_calls`、`usage`、`chunk`、`delay` 和 `first_delay`，也可用 `Script(...)` 编排多轮。`chunk` 控制正文和推理分片，`ToolCall(..., cut=...)` 控制参数切断，`delay` 控制逐帧节奏，`first_delay` 单独控制前导帧后的第一次等待。观察首个正文帧前的状态时，在发请求前进入 `with probe.provider.hold_first_content(model) as reached`。同模型只允许一个待领取的闸门，下一条带正文的流式请求领取它。空正文、纯工具流和非流式请求照常完成。收到 `reached.wait()` 后观察 HTTP 状态或 WS 快照。退出 `with` 时放行，观察截止应早于 Provider 30 秒兜底。兜底会记录模型和请求号并截断流。
+1. 用 `probe.register(model, Turn...)` 按顺序注册剧本。`Turn.of(...)` 支持 `text`、`thinking`、`tool_calls`、`usage`、`finish`、`chunk`、`delay`、`first_delay`、`truncated`，以及 Anthropic 协议侧的 `thinking_signature` / `redacted_thinking` / `usage_in_delta`，还有两个相位/噪声旋钮：`header_delay`（**响应头之前**的等待，唯一能触发 `timeout_first_chunk` 的相位）与 `noise` + `noise_after`（原样 SSE 噪声块，插在首帧或首个内容帧之后）。也可用 `Script(...)` 编排多轮。`chunk` 控制正文和推理分片，`ToolCall(..., cut=...)` 控制参数切断，`delay` 控制逐帧节奏，`first_delay` 单独控制前导帧后的第一次等待。等待类旋钮在客户端断开后立刻返回，不会把 teardown 拖到睡满。观察首个正文帧前的状态时，在发请求前进入 `with probe.provider.hold_first_content(model) as reached`。同模型只允许一个待领取的闸门，下一条带正文的流式请求领取它。空正文、纯工具流和非流式请求照常完成。收到 `reached.wait()` 后观察 HTTP 状态或 WS 快照。退出 `with` 时放行，观察截止应早于 Provider 30 秒兜底。兜底会记录模型和请求号并截断流。
 2. 剧本**按序消费**，请求次数超出即返回 5xx（`ScriptExhaustedError` 附可读报告）——"不该发生的额外调用"会立刻变红，这是特性不是噪音；
 3. 失败报告与场景断言并列：teardown 的内置不变量对**场景创建／挂载的全部会话**（含 fork 出来的子会话）自动运行，失败抛 `ProbeInvariantError`，报告标注 `built-in invariants` + session id + 不变量名；
 4. `record_shape` 检查的是**实现写出的记录**（原始形态：null 不写、assistant 不存 `content_blocks` 的派生物、非 assistant 不存块数组）。它读的是全量原始记录，不只活跃链——这是它与 `assert_chain_invariants` 的使用差别。
@@ -262,8 +276,11 @@ FAST_EVICTION = {"eviction": {"idle_ttl_seconds": 1.0, "sweep_interval_seconds":
 | `frame_emits: tuple[FrameEmit, ...]` | 只读快照，**访问时**按 `request_index` 再 `frame_index` 拍平（`FrameEmit` = `(request_index, frame_index, at, kind)`）；每次访问 O(总帧数)，只服务测试与交叉核对 |
 | `emits_for(request_index)` | 该请求的逐帧时刻（按 `frame_index` 升序，返回副本）；**列表位置即 `frame_index`**。`request_index` 是 `probe.request(...)` 留档的全局 `.index`（不是 `model_index`，也不是 `requests.get(model, index=…)` 的参数），从未留档的下标抛 `IndexError`（打错下标不该得到一张空延迟表） |
 
-口径：`frame_index` 从 0 起只数 `data: {json}` 载荷帧（`SSEFrame` 只有载荷帧与 `data: [DONE]`
-两种形态，后者不计），因此与客户端 SSE 解析器读到的事件序一一对应（0 是 role 空帧）。
+口径：`frame_index` 从 0 起只数 `data: {json}` **对象载荷帧**（`SSEFrame` 有三种形态：载荷帧、
+`data: [DONE]` 终止帧、以及 `Turn.noise` 的原样噪声帧——后两者都不计），因此与客户端 SSE
+解析器读到的事件序一一对应（0 是 role 空帧）。**噪声剧本是唯一例外**：噪声块自带 `data:` 行时
+客户端会照常解析成事件、而账本不记，逐位配对因此只对无噪声剧本成立（`tests/test_frame_emits.py`
+把这条口径差异钉住）。
 
 没有帧的请求——非流式压缩调用，或在产出任何帧之前就失败（剧本耗尽 5xx）——返回空列表；写失败
 （客户端断开）的那帧不进账，所以账本是「传输层接受了的帧」的**上限**（突发写会把内核缓冲填满，
@@ -401,10 +418,12 @@ killpg 也 `start_new_session=True`（自成会话），所以**不在**那个�
 
 `probe.allow_arguments_error(reason="...")` 是同一纪律的**窄口径**逃生舱：tool 配对不变量不再把 `arguments_error` 视为违规（用于有意构造"模型吐出坏参数"的场景，见 `scenarios/test_malformed_tool_args.py`；链拓扑与"瞬态记录不落盘"继续强制）。单次断言也可以自行放开：`view.assert_tool_pairing(allow_arguments_error=True)`。
 
-## 已知取舍（与二批范围）
+## 已知取舍
 
 - **env 是 function 级**：每个场景一个新 tmp + 新网关进程 + 新假 Provider，正确性优先；实测每场景的自举 + 收尾约 0.24s（`start` 0.22s + `Driver.connect` 0.013s + `stop` 0.003s——teardown 走快停机，见上一节；`start` 里 200ms 上下是一个新解释器把网关的导入图跑一遍，其中 `fastapi` 一项占一半上下），**这部分开销靠并行摊掉，不靠共享环境**（并行不改变隔离语义，共享会）。场景数量再多一个量级、或并行度吃满之后，下一条路径仍是 spec 记的 session 级共享网关 + 按 model 名分域的剧本，`Probe` 与 `ProbeEnv` 分离就是为了那时只改 fixture 作用域；
-- **二批**（已收窄）：Anthropic 协议路径、性能/时延断言、全事件类型 × `persist` 矩阵。已补齐：工具执行期中断（`scenarios/test_interrupt_tool_phase.py`）、后台自动压缩 / pending 跨进程重启（`scenarios/test_auto_compact.py`）、远程工具宿主（`scenarios/test_remote_tools.py` + `wing_probe/toolhost.py`）、帧切分与重组（`scenarios/test_frame_chunking.py`）；
+- **边界：这一层只守"多组件同时在场才成立"的契约**（公开 HTTP/WS/CLI 面、模型的可见回执、用户会手写的文件）。内部解析器 / 存储实现 / 派生表 / 日志布局的正确性归 `libs/core/tests`；为了凑覆盖去手改 `wing.db`、伪造产品写不出的磁盘现场（坏 `metadata.json`、`history.jsonl` 换成目录、手写 `.archive/index.json`），是把集成面变成"内部实现的第二份单测"，代价高、脆、且会把事故现场钉成契约。
+- **二批**（已收窄）：性能/时延断言、全事件类型 × `persist` 矩阵不在本层做。Anthropic 协议的自有 wire 契约已在 `scenarios/test_probe_provider_anthropic.py` 覆盖（网关 ↔ provider 是本层该守的跨组件面），但纯解析器的畸形字节矩阵仍在单测里。
+- 墙钟成本由网关启动、定时场景和最慢的单个测试文件共同决定。`test_worker_interrupt_recovery.py` 真正等待取消阶梯走完（约 18 秒），再断言迟到收口后的恢复。并行调度用 `--dist loadfile`。
 - 兜底：`make test-probe` 传 `--timeout=120`（另有场景级 `@pytest.mark.timeout(120)`），网关进程在 teardown 被 SIGKILL（快停机，见「停机：快路径与优雅路径」）；`shutdown()` 那条路径另有 wait → `terminate` → `kill` 的阶梯；
 - 网关重试在探测配置里显式打开（`max_retries=2` / `max_retry_delay=1s`，`wing_probe/env.py`）——语义重试场景需要它（`scenarios/test_react_invalid_generation.py`）。计数口径：**一次逻辑调用的剧本消费上界 = 1 + max_retries**，超出即 5xx，仍然可数。
 

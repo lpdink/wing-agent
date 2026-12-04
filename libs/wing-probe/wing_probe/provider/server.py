@@ -4,7 +4,8 @@
 
 - ``POST /v1/chat/completions``：``stream=true`` 走 SSE（见 ``sse.py``），
   ``stream=false`` 返回完整 message JSON（**压缩调用走非流式**，必须支持）；
-- ``POST /v1/messages``：Anthropic 流式文本与工具调用。
+- ``POST /v1/messages``：Anthropic 流式文本与工具调用；``stream=false`` 返回
+  Anthropic 非流式 ``message``（压缩调用在 Anthropic 协议下同样走非流式）。
 - ``POST /<prefix>/v1/chat/completions``（``path_prefixes`` 给定的每个前缀）：
   同一条处理链的第二入口——**附加 provider**（跨 provider 场景）的 base_url 指
   到这里，「这次调用打到哪个 provider」由请求留档的 ``path`` 判定。
@@ -43,6 +44,7 @@ from wing_probe.provider.script import (
 from wing_probe.provider.sse import (
     SSE_CONTENT_TYPE,
     SSEFrame,
+    anthropic_message_response,
     anthropic_stream_frames,
     completion_response,
     stream_frames,
@@ -51,6 +53,7 @@ from wing_probe.provider.sse import (
 CHAT_PATH = "/v1/chat/completions"
 MESSAGES_PATH = "/v1/messages"
 _FIRST_CONTENT_GATE_TIMEOUT = 30.0
+_DISCONNECT_POLL = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,8 +61,10 @@ class FrameEmit:
     """一帧被交给传输层之前的时刻（``FakeProvider.frame_emits`` 的条目）。
 
     ``request_index`` 是 ``RequestLog`` 留档的全局 ``index``（不是 ``model_index``）。
-    ``frame_index`` 从 0 起、只数 ``data: {json}`` 载荷帧（``[DONE]`` 不计），等于客户端
-    SSE 解析器读到的第几个事件（0 是 role 空帧）。``at`` 是该帧写之前的绝对
+    ``frame_index`` 从 0 起、只数 ``data: {json}`` **对象载荷帧**（``[DONE]`` 与
+    ``Turn.noise`` 的原样噪声帧都不计）。不带噪声的剧本里它等于客户端 SSE 解析器
+    读到的第几个事件（0 是 role 空帧）；噪声块若自带 ``data:`` 行，客户端仍会产出
+    事件而账本不记，逐位配对因此只在无噪声剧本上成立。``at`` 是该帧写之前的绝对
     ``time.monotonic()``（与 ``LoggedRequest.at`` 同原点；``watch`` 的 ``Event.at`` 则是
     相对 ``env.started_at`` 的）。
 
@@ -279,11 +284,6 @@ class FakeProvider:
             self._emits_generation = self.requests.generation
         headers = {"x-request-id": f"probe-{logged.index}"}
 
-        if request.path.endswith(MESSAGES_PATH) and not logged.stream:
-            return _error_response(
-                501, "Anthropic probe requires streaming", code="unsupported"
-            )
-
         try:
             turn, turn_index = self.scripts.consume(model)
         except ScriptError as exc:
@@ -307,18 +307,27 @@ class FakeProvider:
         # 非流式也撑得住"响应未到"的窗口：压缩这类非流式调用没有分片可断，只靠
         # 首帧前的那一段等待（``first_delay`` 优先，其次 ``delay``）表达慢调用。
         delay = turn.first_delay if turn.first_delay is not None else turn.delay
+        delay = max(delay, turn.header_delay)
         if delay:
-            await asyncio.sleep(delay)
-        return web.json_response(
-            completion_response(
+            await self._wait_delay(request, delay)
+        anthropic = request.path.endswith(MESSAGES_PATH)
+        payload = (
+            anthropic_message_response(
+                turn,
+                turn_index=turn_index,
+                model=model,
+                message_id=f"msg-probe-{logged.index}",
+            )
+            if anthropic
+            else completion_response(
                 turn,
                 turn_index=turn_index,
                 model=model,
                 completion_id=completion_id,
                 created=created,
-            ),
-            headers=headers,
+            )
         )
+        return web.json_response(payload, headers=headers)
 
     async def _stream_turn(
         self,
@@ -333,9 +342,6 @@ class FakeProvider:
         request_index: int,
     ) -> web.StreamResponse:
         # 两种编码器都用 Turn.content_chunks，空文本不生成正文帧。
-        first_content_gate = (
-            self._first_content_gates.pop(model, None) if turn.text else None
-        )
         response = web.StreamResponse(
             status=200,
             headers={
@@ -344,7 +350,20 @@ class FakeProvider:
                 **headers,
             },
         )
-        await response.prepare(request)
+        if turn.header_delay:
+            # 响应头之前就等：客户端的首块超时（timeout_first_chunk）包住整个
+            # "请求到响应头"的窗口，因此这个相位才能触发它。等过了头也没人收
+            # （客户端已按超时断开）是常态，不是错误。
+            await self._wait_delay(request, turn.header_delay)
+        try:
+            await response.prepare(request)
+        except ConnectionResetError:
+            return response
+        # 闸门在响应头交出之后才领取：与 ``header_delay`` 同轮时不会被"领取后放弃"
+        # （那会让 ``reached`` 永不置位，场景只能靠自身超时兜底）。
+        first_content_gate = (
+            self._first_content_gates.pop(model, None) if turn.text else None
+        )
         if request.path.endswith(MESSAGES_PATH):
             frames = anthropic_stream_frames(
                 turn,
@@ -383,6 +402,24 @@ class FakeProvider:
             # 客户端中途断开（interrupt 场景的常态）——不是错误。
             return response
         return response
+
+    @staticmethod
+    async def _wait_delay(request: web.Request, seconds: float) -> None:
+        """可中止的等待：客户端一断就返回（不把 sleep 睡满）。
+
+        等待类旋钮（``header_delay`` / 非流式 ``delay``）的存在意义是撑开"响应
+        未到"的窗口；窗口一旦被客户端放弃（首块超时、interrupt、场景结束），继续
+        睡只是把 teardown 拖长——probe 的单场景墙钟因此白付。
+        """
+        deadline = time.monotonic() + seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            transport = request.transport
+            if transport is None or transport.is_closing():
+                return
+            await asyncio.sleep(min(_DISCONNECT_POLL, remaining))
 
     async def _wait_for_release(
         self,

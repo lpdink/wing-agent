@@ -145,34 +145,53 @@ def render(payload: dict[str, Any], run_url: str | None) -> str:
     if base is None:
         out.append(
             f"本 PR `{_short(head.get('sha'))}` —— probe 场景集跑了一遍，"
-            "只计**网关子进程**的执行面（`wing` + `wing_sdk`）。"
+            "统计网关 `wing` 和参与场景的 `wing_sdk`。"
             "本轮没有对比：基线侧还没有采集链路（见「注意」）。"
         )
     else:
         out.append(
             f"基线 `{_short(base.get('sha'))}`（{base.get('ref', 'merge-base')}） "
             f"vs 本 PR `{_short(head.get('sha'))}` —— 两侧各跑一遍 probe 场景集，"
-            "只计**网关子进程**的执行面（`wing` + `wing_sdk`）。"
+            "统计网关 `wing` 和参与场景的 `wing_sdk`。"
         )
+    base_packages = (base or {}).get("packages") or {}
+    head_packages = head.get("packages") or {}
+    metrics = [
+        (
+            "语句 + 分支",
+            base_totals.get("percent_covered"),
+            head_totals.get("percent_covered"),
+        ),
+        (
+            "语句",
+            base_totals.get("percent_statements_covered"),
+            head_totals.get("percent_statements_covered"),
+        ),
+        (
+            "分支",
+            base_totals.get("percent_branches_covered"),
+            head_totals.get("percent_branches_covered"),
+        ),
+    ]
+    metrics.extend(
+        (
+            f"`{package}`（语句 + 分支）",
+            base_packages.get(package),
+            head_packages.get(package),
+        )
+        for package in ("wing", "wing_sdk")
+        if package in head_packages or package in base_packages
+    )
     out += ["", "### 总量", ""]
     if base is None:
         out += ["| 指标 | 本 PR |", "| --- | --- |"]
-        for label, key in (
-            ("语句 + 分支", "percent_covered"),
-            ("语句", "percent_statements_covered"),
-            ("分支", "percent_branches_covered"),
-        ):
-            out.append(f"| {label} | {_fmt(head_totals.get(key))} |")
+        for label, _, after in metrics:
+            out.append(f"| {label} | {_fmt(after)} |")
     else:
         out += ["| 指标 | 基线 | 本 PR | 变化 |", "| --- | --- | --- | --- |"]
-        for label, key in (
-            ("语句 + 分支", "percent_covered"),
-            ("语句", "percent_statements_covered"),
-            ("分支", "percent_branches_covered"),
-        ):
+        for label, before, after in metrics:
             out.append(
-                f"| {label} | {_fmt(base_totals.get(key))} | {_fmt(head_totals.get(key))} "
-                f"| {_delta(head_totals.get(key), base_totals.get(key))} |"
+                f"| {label} | {_fmt(before)} | {_fmt(after)} | {_delta(after, before)} |"
             )
     statements = head_totals.get("num_statements")
     if isinstance(statements, int):

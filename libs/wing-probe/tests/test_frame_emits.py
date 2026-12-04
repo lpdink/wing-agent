@@ -1,8 +1,9 @@
 """发射时刻账本：假 Provider 每帧交给传输层之前的 ``time.monotonic()``。
 
-被钉住的语义：``frame_index`` 只数 JSON 载荷帧（``[DONE]`` 不计）且与客户端读到的
-SSE 事件序一一对应；``at`` 取在写之前、写失败的那帧不进账；``request_index`` 在多请求
-并发时各归各（= ``RequestLog`` 留档的全局 ``index``）。全部在进程内跑，不起网关。
+被钉住的语义：``frame_index`` 只数 JSON 载荷帧（``[DONE]`` 与 ``Turn.noise`` 的原样噪声帧
+都不计），无噪声剧本里与客户端读到的 SSE 事件序一一对应；``at`` 取在写之前、写失败的那帧
+不进账；``request_index`` 在多请求并发时各归各（= ``RequestLog`` 留档的全局 ``index``）。
+全部在进程内跑，不起网关。
 """
 
 from __future__ import annotations
@@ -549,3 +550,38 @@ def test_frame_emit_and_facade_exports() -> None:
     assert "FrameEmit" in wing_probe.provider.server.__all__
     assert wing_probe.FrameEmit is wing_probe.provider.FrameEmit
     assert wing_probe.FrameEmit is FrameEmit
+
+
+@pytest.mark.asyncio
+async def test_noise_frames_do_not_enter_the_ledger() -> None:
+    """``Turn.noise`` 的原样帧不入账：账本仍只数对象载荷帧（条数与 ``kind`` 序不变）。
+
+    噪声字节里可以带 ``data:`` 行（客户端会照常解析成事件），但那不是账本口径的
+    载荷帧——否则 ``frame_index`` 与客户端事件的逐位配对会在噪声剧本上失真。
+    """
+    noise = (
+        ": keep-alive\n\n",
+        'data: {"type": "unknown_event"}\n\n',
+    )
+    async with running_provider() as provider:
+        quiet = Turn.of(text="abcd", chunk=2, usage=Usage(prompt_tokens=3))
+        provider.register(MODEL, Script(quiet))
+        before = len(await sse_payload_lines(provider))
+        quiet_emits = provider.emits_for(0)
+        quiet_kinds = [emit.kind for emit in provider.frame_emits]
+
+    async with running_provider() as provider:
+        provider.register(
+            MODEL,
+            Script(
+                Turn.of(text="abcd", chunk=2, usage=Usage(prompt_tokens=3), noise=noise)
+            ),
+        )
+        after = len(await sse_payload_lines(provider))
+        noisy_emits = provider.emits_for(0)
+        noisy_kinds = [emit.kind for emit in provider.frame_emits]
+
+    # 客户端多读到的那一条正是噪声里的 data: 行——账本不跟着涨，这就是口径差异。
+    assert after == before + 1, (before, after)
+    assert len(noisy_emits) == len(quiet_emits)
+    assert noisy_kinds == quiet_kinds

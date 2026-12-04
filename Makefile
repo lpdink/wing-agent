@@ -116,8 +116,8 @@ PROBE_PYTEST_ARGS = libs/wing-probe/ --timeout=120 $(PROBE_WORKER_ARGS)
 test-probe:
 	uv run pytest $(PROBE_PYTEST_ARGS)
 
-# 集成覆盖率：被测的是**网关子进程**的执行面（probe 每个场景起一个真网关），
-# 与单测覆盖率（同进程导入图）是两套完全不同的运行面。采集链路见
+# 集成覆盖率：采集 probe 运行期间的网关（wing）和客户端/远程工具宿主（wing_sdk）。
+# 数据独立于单测覆盖率。采集链路见
 # scripts/ci/probe_coverage.py：引导脚本 + 刷盘信号 + combine → coverage-probe.json。
 # 场景红的 run 也照样导出（覆盖率最需要看的正是"红在哪"）。
 test-probe-cov:

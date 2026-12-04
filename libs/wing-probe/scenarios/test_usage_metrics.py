@@ -18,11 +18,11 @@ sqlite3 连接交叉对账。
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
-from wing_probe import Probe, ToolCall, Turn, Usage, read_only_connect
+from wing_probe import DriverHttpError, Probe, ToolCall, Turn, Usage, read_only_connect
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 DATA_MODEL = "probe/usage-data"
@@ -276,3 +276,106 @@ async def test_lineage_splits_me_and_agents(probe: Probe) -> None:
     assert agents["prompt_tokens"] == 90
     assert agents["sessions"] == 1
     assert body["totals"]["prompt_tokens"] == 100
+
+
+@pytest.mark.probe_env(
+    models=[
+        {"name": DATA_MODEL, "display_name": "Usage primary"},
+        {"name": LINEAGE_MODEL, "display_name": "Usage child"},
+    ]
+)
+@pytest.mark.asyncio
+async def test_ranked_usage_keeps_totals_and_tree_anchor(probe: Probe) -> None:
+    probe.register(DATA_MODEL, Turn.of(text="root", usage=Usage(prompt_tokens=20)))
+    (probe.workspace / "input.txt").write_text("usage sample\n", encoding="utf-8")
+    probe.register(
+        LINEAGE_MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall("Bash", {"command": "exit 3"}),
+                ToolCall("Read", {"path": str(probe.workspace / "input.txt")}),
+            ],
+            usage=Usage(prompt_tokens=80),
+        ),
+        Turn.of(text="child", usage=Usage(prompt_tokens=100)),
+    )
+    root = await probe.session(model=DATA_MODEL)
+    assert (await root.chat("meter root")).data["subtype"] == "success"
+    driver = probe.driver_required
+    created = await driver.http.request(
+        "POST",
+        "/api/session/create",
+        body={
+            "parent_session_id": root.session_id,
+            "workspace": str(probe.workspace),
+            "agent": {"model_id": LINEAGE_MODEL, "yolo": True},
+        },
+    )
+    child = await driver.attach(created["session_id"])
+    assert (await child.chat("meter child")).data["subtype"] == "success"
+
+    by_session = await _usage(
+        probe, group_by="session", session_id=root.session_id, tree=True, limit=1
+    )
+    assert by_session["truncated"] is True
+    assert [(row["key"], row["parent_session_id"]) for row in by_session["rows"]] == [
+        (child.session_id, root.session_id),
+        (root.session_id, None),
+    ]
+    assert by_session["totals"]["prompt_tokens"] == 200
+    assert by_session["totals"]["tool_calls"] == 2
+    assert by_session["totals"]["tool_errors"] == 1
+
+    models = await _usage(probe, group_by="model", limit=1)
+    [model] = models["rows"]
+    assert models["truncated"] is True
+    assert model["key"] == f"probe/{LINEAGE_MODEL}"
+    assert model["label"] == "Usage child"
+    assert (model["prompt_tokens"], model["llm_calls"], model["tool_calls"]) == (
+        180,
+        2,
+        0,
+    )
+    assert models["totals"] == by_session["totals"]
+
+    tools = await _usage(probe, group_by="tool")
+    assert tools["truncated"] is False
+    assert [(row["key"], row["tool_errors"]) for row in tools["rows"]] == [
+        ("Bash", 1),
+        ("Read", 0),
+    ]
+    assert all(
+        row["tool_calls"] == 1 and row["llm_calls"] == 0 for row in tools["rows"]
+    )
+    assert tools["totals"] == models["totals"]
+
+    for group, key in (("workspace", str(probe.workspace)), ("agent", "default")):
+        result = await _usage(probe, group_by=group)
+        [row] = result["rows"]
+        assert row["key"] == key
+        assert row["sessions"] == 2
+        assert row["prompt_tokens"] == 200
+        assert result["totals"] == models["totals"]
+
+
+@pytest.mark.asyncio
+async def test_usage_date_bounds_and_invalid_queries(probe: Probe) -> None:
+    http = probe.driver_required.http
+    current = date.today()
+    default = await http.request("GET", "/api/usage")
+    reported_end = date.fromisoformat(default["range"]["until"])
+    assert reported_end in {current, date.today()}
+    assert default["range"]["since"] == (reported_end - timedelta(days=84)).isoformat()
+    assert len(default["rows"]) == 85
+
+    for params, detail in (
+        ({"group_by": "unrecognized"}, "unknown group_by"),
+        ({"tree": True}, "tree requires session_id"),
+        ({"since": "2026-02-29"}, "invalid since"),
+        ({"until": "yesterday"}, "invalid until"),
+        ({"since": "2026-04-02", "until": "2026-04-01"}, "is after until"),
+    ):
+        with pytest.raises(DriverHttpError) as rejected:
+            await _usage(probe, **params)
+        assert rejected.value.status == 400
+        assert detail in rejected.value.call.response["detail"]
