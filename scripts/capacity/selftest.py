@@ -1370,6 +1370,10 @@ def check_verdict() -> None:
     cap = verdict.DEFAULT_POOL_CAP
     declared_cap = ProviderConfig.model_fields["max_connections"].default
     _check(
+        isinstance(cap, int) and cap > 0,
+        f"the default pool cap must be a positive int: {cap!r}",
+    )
+    _check(
         cap == declared_cap,
         f"the declared default pool cap must match ProviderConfig.max_connections: "
         f"{cap} != {declared_cap}",

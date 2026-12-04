@@ -189,7 +189,7 @@ def evaluate_run(run: Mapping[str, Any]) -> list[Verdict]:
 
 
 def effective_pool_cap(meta: Mapping[str, Any]) -> int:
-    """本次运行的有效连接池上限：旗标值，未设置时是 httpx 的默认值。"""
+    """本次运行的有效连接池上限：旗标值，未设置时是产品配置的默认值。"""
     value = (meta.get("args") or {}).get("provider_max_connections")
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
