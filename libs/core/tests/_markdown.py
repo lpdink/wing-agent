@@ -2,8 +2,11 @@
 
 只覆盖门禁需要的那几件事，不追求 CommonMark 完备：
 
-- :func:`split_fences` —— 围栏代码块（``` / ~~~）之外的行 + 围栏块数量。代码块里的
-  `# 注释` 不是标题、`](x)` 不是链接，所以标题与链接扫描都先过这一层；
+- :func:`fence_flags` —— 逐行：该行是否落在围栏代码块（``` / ~~~）里，含围栏行本身。
+  「这块内容在不在代码里」与「这一行是不是标题」是两件事：代码块里的 `# 注释` 不是标题，
+  但代码块本身仍是文档内容（AGENTS.md 的项目结构树就整个住在围栏里）；
+- :func:`split_fences` —— 围栏之外的行 + 围栏块数量（供需要「只看正文」的扫描用；
+  围栏标记行本身留着，它们不是标题也不是链接）；
 - :func:`strip_code` —— 再把行内代码 span 剥掉（等长反引号配对）。文档会把渲染规则
   当作例子写进代码里（`![alt](path)`、`[label]: url`），那些不是链接；
 - :func:`heading_level` —— ATX 标题层级（`## x` → 2），非标题行返回 None。
@@ -17,10 +20,13 @@ _FENCE_MARKERS = ("```", "~~~")
 _BACKTICKS = re.compile(r"`+")
 
 
-def split_fences(text: str) -> tuple[list[str], int]:
-    """(围栏代码块之外的行, 围栏块数量)。"""
-    prose: list[str] = []
-    fences = 0
+def fence_flags(text: str) -> list[bool]:
+    """逐行：该行是否属于某个围栏代码块（开头标记与其后的内容算，收尾标记不算）。
+
+    收尾标记不算，是为了让相邻两块（```a``` 紧跟 ```b```）之间的边界可见——否则两块会
+    被数成一块。
+    """
+    flags: list[bool] = []
     fence: str | None = None
     for line in text.splitlines():
         stripped = line.strip()
@@ -28,12 +34,31 @@ def split_fences(text: str) -> tuple[list[str], int]:
         if fence is None:
             if marker is not None:
                 fence = marker
-                fences += 1
-                continue
-            prose.append(line)
+                flags.append(True)
+            else:
+                flags.append(False)
         elif marker is not None and stripped.startswith(fence):
             fence = None
-    return prose, fences
+            flags.append(False)
+        else:
+            flags.append(True)
+    return flags
+
+
+def split_fences(text: str) -> tuple[list[str], int]:
+    """(围栏代码块之外的行, 围栏块数量)。
+
+    围栏标记行本身留在正文里：它们既不是标题也不是链接，上层扫描对它们是空操作。
+    """
+    lines = text.splitlines()
+    flags = fence_flags(text)
+    prose = [line for line, inside in zip(lines, flags) if not inside]
+    blocks = sum(
+        1
+        for index, inside in enumerate(flags)
+        if inside and (index == 0 or not flags[index - 1])
+    )
+    return prose, blocks
 
 
 def strip_code(text: str) -> str:

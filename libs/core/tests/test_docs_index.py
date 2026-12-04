@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from _markdown import heading_level, split_fences
+from _markdown import fence_flags, heading_level
 from _support import REPO_ROOT
 
 AGENTS = REPO_ROOT / "AGENTS.md"
@@ -43,16 +43,21 @@ _GLOB_CHARS = frozenset("*?[")
 def section(text: str, heading: str, *, level: int = 2) -> list[str] | None:
     """markdown 里 `level` 级标题 `heading` 的正文行（到下一个同级或更高级标题为止）。
 
-    先剥围栏代码块：块里的 `# 注释` 不是标题，否则会提前截断本节。
+    节的**边界**只在围栏代码块外认标题（块里的 `# 注释` 不是标题，否则会提前截断本节），
+    返回的却是**原始行**：内容本身住在围栏里也要照原样交出去（AGENTS.md 的项目结构树就是
+    一个整块的围栏）。
     """
-    lines, _ = split_fences(text)
+    lines = text.splitlines()
+    inside = fence_flags(text)
     start: int | None = None
     for index, line in enumerate(lines):
-        if start is None:
-            if heading_level(line) == level and heading in line:
-                start = index + 1
+        if inside[index]:
             continue
         line_level = heading_level(line)
+        if start is None:
+            if line_level == level and heading in line:
+                start = index + 1
+            continue
         if line_level is not None and line_level <= level:
             return lines[start:index]
     return None if start is None else lines[start:]
@@ -219,6 +224,36 @@ def test_structure_violations_flags_renamed_entry(
         "`nope/missing.py` 不在结构节里，不检查\n"
     )
     assert structure_violations(text) == ["session/renamed.py"]
+
+
+def test_structure_tree_inside_a_fence_is_still_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """结构树整个住在围栏里（AGENTS.md 就是这样）：围栏内的路径仍要检查。
+
+    回归：曾把「节的正文」按围栏剥离，结构节从 283 行掉到 25 行，围栏里的路径全部漏检。
+    """
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "REPO_ROOT",
+        _fake_repo(tmp_path, ["libs/core/wing/session/session.py"]),
+    )
+    text = (
+        "## 项目结构\n"
+        "### 后端：`libs/core/wing/`\n"
+        "```\n"
+        "├── `session/session.py`    # 存在\n"
+        "├── `session/renamed.py`    # 不存在\n"
+        "```\n"
+        "## 下一节\n"
+    )
+    assert structure_violations(text) == ["session/renamed.py"]
+
+
+def test_headings_inside_a_fence_do_not_end_the_section() -> None:
+    """围栏里的 `# 注释` 不是标题，不会把本节提前截断。"""
+    text = "## 节\n```\n# 不是标题\n```\n仍在本节\n## 下一节\nx\n"
+    assert section(text, "节") == ["```", "# 不是标题", "```", "仍在本节"]
 
 
 def test_structure_violations_resolves_brace_groups_and_base_ancestors(
