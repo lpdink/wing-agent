@@ -5,8 +5,9 @@
 只测它的 `problems()` 函数会漏掉「参数怎么读、退出码怎么给」这半边契约。
 
 同一个契约还有第二个入口：`.github/workflows/pr-title.yml` 校验 PR 标题。两处各写一份
-实现就必然分叉，所以这里把 workflow 里的正则与长度限制抽出来，用同一批样本对跑两个
-实现（git 自己生成的提交前缀除外——`fixup! …` 是提交不是标题）。
+实现就必然分叉，所以这里**真跑** workflow 那段内联脚本（`PR_TITLE` 传入、看退出码），用同一批
+样本——含长度边界与每个 CJK 区各一个字符——逐个与钩子对账（git 自己生成的提交前缀除外：
+`fixup! …` 是提交不是标题）。
 
 条件中立：钩子或 workflow 文件缺席即跳过。
 """
@@ -29,6 +30,10 @@ from _support import REPO_ROOT
 HOOK = REPO_ROOT / ".githooks" / "commit-msg"
 PR_TITLE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-title.yml"
 
+pytestmark = pytest.mark.skipif(
+    not HOOK.is_file(), reason=".githooks/commit-msg absent"
+)
+
 #: 两个入口都必须同意的样本（不含 git 生成前缀：那是提交形态，不是标题形态）。
 ACCEPTED = [
     "feat(gateway): add HTTP session fork endpoint",
@@ -45,8 +50,17 @@ REJECTED = [
     "feat(ga teway): spaces in scope",
     "feat(api)!: drop the v0 frames",
     "just a sentence",
-    "feat(gateway): " + "x" * 60,
 ]
+
+#: CJK 族各取一个字符：两个入口的 CJK 区表逐段对齐，任何一段被删都该在这一组样本上分叉。
+CJK_SAMPLES = ["⺀", "あ", "㐀", "中", "가", "豈", "︰", "Ａ", "\U00020000"]
+
+_PREFIX = "feat(gateway): "
+
+
+def length_boundary(length: int) -> str:
+    """恰好 `length` 字符的合规 subject（前缀占满后补 x）。"""
+    return _PREFIX + "x" * (length - len(_PREFIX))
 
 
 def run_hook(tmp_path: Path, message: str) -> subprocess.CompletedProcess[str]:
@@ -60,17 +74,9 @@ def run_hook(tmp_path: Path, message: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-@pytest.fixture(autouse=True)
-def _require_hook() -> None:
-    if not HOOK.is_file():
-        pytest.skip(".githooks/commit-msg absent")
-
-
 @pytest.fixture(scope="module")
 def hook() -> types.ModuleType:
     """把钩子当模块加载（它有 `__main__` 守卫，导入无副作用）。"""
-    if not HOOK.is_file():
-        pytest.skip(".githooks/commit-msg absent")
     loader = importlib.machinery.SourceFileLoader("wing_commit_msg_hook", str(HOOK))
     module = types.ModuleType(loader.name)
     loader.exec_module(module)
@@ -183,13 +189,24 @@ def test_hook_and_pr_title_workflow_agree(hook: types.ModuleType) -> None:
         pytest.skip(".github/workflows/pr-title.yml absent")
     script = workflow_script()
 
-    for subject in ACCEPTED:
+    accepted = [
+        *ACCEPTED,
+        f"  {ACCEPTED[0]}  ",  # 首尾空白不算内容（两侧都 strip）
+        length_boundary(hook.SUBJECT_MAX),  # 恰好到上限
+    ]
+    rejected = [
+        *REJECTED,
+        *[f"{_PREFIX}{char}" for char in CJK_SAMPLES],
+        length_boundary(hook.SUBJECT_MAX + 1),  # 超一个字符
+    ]
+
+    for subject in accepted:
         assert workflow_accepts(script, subject) is True, (
-            f"PR 标题门禁拒了合规标题：{subject}"
+            f"PR 标题门禁拒了合规标题：{subject!r}"
         )
-        assert hook.subject_problem(subject) is None, subject
-    for subject in [*REJECTED, "feat(gateway): 中文描述"]:
+        assert hook.problems(f"{subject}\n") == [], subject
+    for subject in rejected:
         assert workflow_accepts(script, subject) is False, (
-            f"PR 标题门禁放行了不合规标题：{subject}"
+            f"PR 标题门禁放行了不合规标题：{subject!r}"
         )
         assert hook.problems(f"{subject}\n"), subject

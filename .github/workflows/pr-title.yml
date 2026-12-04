@@ -54,7 +54,8 @@ jobs:
               return None
 
 
-          title = os.environ["PR_TITLE"]
+          # 首尾空白不算内容：与 .githooks/commit-msg 对提交首行做 strip 的口径一致。
+          title = os.environ["PR_TITLE"].strip()
           problems = []
 
           hit = first_cjk(title)
