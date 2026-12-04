@@ -36,6 +36,8 @@ from typing import Any
 
 import metrics
 
+from wing.config.models import ProviderConfig
+
 # ── 阈值（唯一声明处：报告文案也不许另写一份）──────────────────
 
 DEGRADED_DELIVERY_FACTOR = 3.0
@@ -49,12 +51,16 @@ LOW_CONF_PROVIDER_CORES = 0.8
 LOW_CONF_SHARD_CORES = 0.9
 LOW_CONF_DROPPED_RATIO = 0.01
 
-DEFAULT_POOL_CAP = 100
-"""``--provider-max-connections`` 未设置时的有效上限 = httpx 的连接池默认值。
+DEFAULT_POOL_CAP = ProviderConfig.model_fields["max_connections"].default
+"""``--provider-max-connections`` 未设置时的有效上限 = 产品配置的默认并发连接上限。
 
-声明而非 ``import httpx``：``verdict`` 被纯投影层 ``report`` 导入，为了一个默认值把
-HTTP 客户端拖进来不划算。``--selftest`` 从 ``httpx.AsyncClient`` 的 ``limits`` 形参默认值交叉校验
-（产品侧不传 ``limits=`` 时落到的正是它），httpx 改默认值会当场变红。
+唯一事实源是 ``ProviderConfig.max_connections``（声明层；``make_http_limits`` 把它的值显式
+传给 httpx，因此网关建池用的就是它）。这里从声明层取而不是手抄数字：抄一份必然与产品分叉
+（曾写成 httpx 默认池的 100，而产品早已是 2000）。``--selftest`` 断言两者相等。
+
+显式把该键写成 ``null`` 才落回 httpx 客户端的默认池（``AsyncClient`` 的 ``limits`` 形参
+默认值，今天 ``max_connections=100``）——那时 ``DEFAULT_POOL_CAP`` 不代表有效上限，报告读
+``meta.args.provider_max_connections``。
 """
 
 #: 判据原文（报告与 ``reasons[]`` 都从这里取，不许就地拼阈值）。
