@@ -46,15 +46,8 @@ use std::path::PathBuf;
 mod common;
 
 use common::guard::{
-    SRC, Source, Squashed, collect, is_test_file, production_text, test_only_files,
+    Hit, SRC, Source, collect, hits, is_test_file, production_text, test_only_files,
 };
-
-/// One forbidden path occurrence: 1-based line number + the line itself.
-#[derive(Debug, PartialEq, Eq)]
-struct Offense {
-    line: usize,
-    text: String,
-}
 
 /// Every `.rs` file under `src/<layer>`, recursively (relative paths).
 fn layer_sources(layer: &str) -> Vec<Source> {
@@ -71,54 +64,6 @@ fn layer_sources(layer: &str) -> Vec<Source> {
         "layer `{layer}` holds no Rust sources — the guard would pass vacuously"
     );
     sources
-}
-
-// ── The scanner ─────────────────────────────────────────────────
-
-/// Do the original characters around `start..end` allow the match to be a whole
-/// path? A needle must not be part of a longer name on the sides where it ends
-/// in an identifier character — `crate::app_ui` is a different module, and
-/// `mycrate::app` is not the crate's `app`; a needle ending in `::` (`ratatui::`)
-/// expects an identifier after it.
-fn is_whole_path(source: &str, start: usize, end: usize, needle: &str) -> bool {
-    fn ident(c: char) -> bool {
-        c.is_alphanumeric() || c == '_'
-    }
-    let head = !needle.chars().next().is_some_and(ident)
-        || source[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !ident(c));
-    let tail = !needle.chars().next_back().is_some_and(ident)
-        || source[end..].chars().next().is_none_or(|c| !ident(c));
-    head && tail
-}
-
-/// Lines of `source` mentioning `needle` as a path, whitespace-insensitive and
-/// comments included. A line is reported once, however many hits it holds.
-fn find_offenses(source: &str, needle: &str) -> Vec<Offense> {
-    let squashed = Squashed::new(source);
-    let original: Vec<&str> = source.lines().collect();
-    let mut offenses: Vec<Offense> = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = squashed.text[from..].find(needle) {
-        let start = from + offset;
-        let end = start + needle.len();
-        let (first, line) = squashed.origin(start);
-        let (last, _) = squashed.origin(end - 1);
-        // ASCII needles: the byte after the last matched character is `last + 1`.
-        if is_whole_path(source, first, last + 1, needle)
-            && !offenses.iter().any(|o| o.line == line)
-        {
-            offenses.push(Offense {
-                line,
-                text: original.get(line - 1).unwrap_or(&"").trim().to_string(),
-            });
-        }
-        // The needle is ASCII, so one byte in is a character boundary.
-        from = start + 1;
-    }
-    offenses
 }
 
 // ── The rules ───────────────────────────────────────────────────
@@ -186,7 +131,7 @@ fn assert_clean(layer: &str, sources: &[Source], needles: &[String]) {
     let mut report = String::new();
     for source in sources {
         for needle in needles {
-            for offense in find_offenses(&source.text, needle) {
+            for offense in hits(&source.text, needle, true) {
                 report.push_str(&format!(
                     "\n  {}:{}  `{}`  →  {}",
                     source.path, offense.line, needle, offense.text
@@ -454,9 +399,11 @@ fn a_file_owned_by_a_test_module_is_test_code() {
 
 // ── The scanner itself (synthetic inputs) ───────────────────────
 
-/// Any needle hitting `source`?
-fn hits(needles: &[String], source: &str) -> bool {
-    needles.iter().any(|n| !find_offenses(source, n).is_empty())
+/// Does any of `needles` hit `source`?
+fn any_hit(needles: &[String], source: &str) -> bool {
+    needles
+        .iter()
+        .any(|needle| !hits(source, needle, true).is_empty())
 }
 
 #[test]
@@ -480,7 +427,7 @@ fn scanner_catches_every_spelling_of_a_reverse_dependency() {
         "//! the snapshot mirrors `crate :: app::App`\n",
     ];
     for spelling in spellings {
-        assert!(hits(&needles, spelling), "not caught: {spelling}");
+        assert!(any_hit(&needles, spelling), "not caught: {spelling}");
     }
 }
 
@@ -492,10 +439,10 @@ fn scanner_catches_an_external_crate_path() {
         "use ratatui :: Style;\n",
         "Style::default().fg(palette.text) // ratatui::style relies on it\n",
     ] {
-        assert!(hits(&needles, spelling), "not caught: {spelling}");
+        assert!(any_hit(&needles, spelling), "not caught: {spelling}");
     }
     // Naming the crate in prose is not a reference — only its path form is.
-    assert!(!hits(&needles, "//! never reaches for ratatui\n"));
+    assert!(!any_hit(&needles, "//! never reaches for ratatui\n"));
 }
 
 #[test]
@@ -503,8 +450,8 @@ fn scanner_reports_the_original_line() {
     // Single line: the line and its text.
     let inline = "fn f() {\n    let r = crate::app::intent::AppIntent::Quit;\n}\n";
     assert_eq!(
-        find_offenses(inline, "crate::app"),
-        vec![Offense {
+        hits(inline, "crate::app", true),
+        vec![Hit {
             line: 2,
             text: "let r = crate::app::intent::AppIntent::Quit;".into(),
         }]
@@ -512,17 +459,17 @@ fn scanner_reports_the_original_line() {
     // A path split across lines is reported at the line it starts on.
     let split = "line one\nuse crate\n    ::app::App;\nline four\n";
     assert_eq!(
-        find_offenses(split, "crate::app"),
-        vec![Offense {
+        hits(split, "crate::app", true),
+        vec![Hit {
             line: 2,
             text: "use crate".into(),
         }]
     );
     // A line is reported once, however many hits it holds.
     let twice = "use crate::app::x; use crate::app::y;\n";
-    assert_eq!(find_offenses(twice, "crate::app").len(), 1);
+    assert_eq!(hits(twice, "crate::app", true).len(), 1);
     let doc = "//! State lives in `crate::app::ask_panel::AskPanel`.\n";
-    assert_eq!(find_offenses(doc, "crate::app").len(), 1);
+    assert_eq!(hits(doc, "crate::app", true).len(), 1);
 }
 
 #[test]
@@ -537,10 +484,10 @@ fn scanner_ignores_lookalikes() {
     ]
     .join("\n");
     for needle in layer_needles(&["app", "ui", "gateway"]) {
-        assert_eq!(find_offenses(&benign, &needle), Vec::new(), "{needle}");
+        assert_eq!(hits(&benign, &needle, true), Vec::new(), "{needle}");
     }
     // The same text under a needle it does contain.
-    let found = find_offenses(&benign, "crate::shared");
+    let found = hits(&benign, "crate::shared", true);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].line, 1);
     // …and a longer name is not a path either, whichever side the extra
@@ -548,7 +495,7 @@ fn scanner_ignores_lookalikes() {
     for lookalike in ["use mycrate::app::App;", "use crate::app_ui::Thing;"] {
         for needle in layer_needles(&["app"]) {
             assert_eq!(
-                find_offenses(lookalike, &needle),
+                hits(lookalike, &needle, true),
                 Vec::new(),
                 "{needle} in {lookalike}"
             );

@@ -39,7 +39,10 @@ use std::path::PathBuf;
 
 mod common;
 
-use common::guard::{SRC, Squashed, collect, production_text};
+use common::guard::{
+    Hit, SRC, collect, describe, hits as scan, hits_in as scan_in, is_test_file, production_text,
+    test_only_files,
+};
 
 /// 唯一的安装调用点所在文件。
 const SESSION_FILE: &str = "tui/mod.rs";
@@ -49,6 +52,10 @@ const APP_FILE: &str = "app/mod.rs";
 
 /// 向导与 CLI 分发所在文件。
 const CMD_FILE: &str = "cmd/mod.rs";
+
+/// 一个**测试专用**文件的样本（`app/mod.rs` 的 `#[cfg(test)] mod tests;` 拥有整个目录）：
+/// 门禁必须把它排除，也要证明排除不是"扫漏了"。
+const TEST_ONLY_SAMPLE: &str = "app/tests/mod.rs";
 
 const INSTALL_CALL: &str = "stdin_proxy::install(";
 const RESTORE_CALL: &str = "stdin_proxy::restore(";
@@ -66,13 +73,6 @@ const IMAGE_DETECT_CALL: &str = "ImageSupport::detect(";
 /// 源码里的字面量（含转义字节），不是渲染后的 `?5522h`。
 const PASTE_EVENTS_BYTES: &str = r"\x1b[?5522h";
 
-/// 一条命中：文件内 1 起的行号 + 该行原文。
-#[derive(Debug, PartialEq, Eq)]
-struct Hit {
-    line: usize,
-    text: String,
-}
-
 /// 逐文件扫描的产物：`src` 相对路径 + 生产正文（测试模块已切掉）。
 #[derive(Debug)]
 struct Production {
@@ -80,6 +80,11 @@ struct Production {
     production: String,
 }
 
+/// 生产源码：**生产文件**的生产正文（文件尾部内联测试模块已切掉，测试专用文件整份排除）。
+///
+/// 两种形态都要认：`#[cfg(test)] mod tests { … }` 是文件尾部；`#[cfg(test)] mod tests;`
+/// 声明一个目录，目录里的文件自己不带标记。漏掉后者会误报——测试里真的会调用本门禁的
+/// 针（`ImageSupport::detect` 在 `cargo test` 下天然降级，是写图像用例的顺手工具）。
 fn sources() -> Vec<Production> {
     let root = PathBuf::from(SRC);
     assert!(root.is_dir(), "源码根不存在：{}", root.display());
@@ -89,32 +94,32 @@ fn sources() -> Vec<Production> {
         raw.iter().any(|s| s.path == SESSION_FILE),
         "门禁没有扫到 {SESSION_FILE}（walk 提前停了？）"
     );
-    raw.into_iter()
+    assert!(
+        raw.iter().any(|s| s.path == TEST_ONLY_SAMPLE),
+        "门禁没有扫到 {TEST_ONLY_SAMPLE}（walk 提前停了？）"
+    );
+    let test_only = test_only_files(&raw);
+    let production: Vec<Production> = raw
+        .into_iter()
+        .filter(|source| !is_test_file(&source.path, &test_only))
         .map(|source| Production {
             path: source.path,
             production: production_text(&source.text).to_string(),
         })
-        .collect()
+        .collect();
+    assert!(
+        !production.iter().any(|s| s.path == TEST_ONLY_SAMPLE),
+        "{TEST_ONLY_SAMPLE} 是测试代码，必须排除在生产树之外"
+    );
+    production
 }
 
 /// `needle` 在 `text` 里的全部命中（白空格不敏感，注释也算 —— 引用也是引用）。
+///
+/// 本门禁的针都是**调用形状**（`stdin_proxy::install(`、`State::Blocked(BlockKind::`…），
+/// 不需要整词边界：它们的记号本身不像长名字的前缀。
 fn hits(text: &str, needle: &str) -> Vec<Hit> {
-    let squashed = Squashed::new(text);
-    let original: Vec<&str> = text.lines().collect();
-    let mut out: Vec<Hit> = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = squashed.text[from..].find(needle) {
-        let start = from + offset;
-        let line = squashed.origin(start).1;
-        if !out.iter().any(|hit| hit.line == line) {
-            out.push(Hit {
-                line,
-                text: original.get(line - 1).unwrap_or(&"").trim().to_string(),
-            });
-        }
-        from = start + 1;
-    }
-    out
+    scan(text, needle, false)
 }
 
 /// 顶层函数声明（行首的 `fn` / `pub fn` / `pub(crate) fn`，含 `async fn`）：返回名字。
@@ -166,22 +171,16 @@ fn function_body(text: &str, name: &str) -> String {
     lines[start..start + end + 1].concat()
 }
 
-/// 全 `src/**` 里 `needle` 的命中，附文件路径。
+/// 全 `src/**`（生产文件的生产正文）里 `needle` 的命中，附文件路径。
 fn hits_in_sources(needle: &str) -> Vec<(String, Hit)> {
-    sources()
-        .into_iter()
-        .flat_map(|source| {
-            hits(&source.production, needle)
-                .into_iter()
-                .map(move |hit| (source.path.clone(), hit))
-        })
-        .collect()
-}
-
-fn describe(hits: &[(String, Hit)]) -> String {
-    hits.iter()
-        .map(|(path, hit)| format!("\n  {path}:{}  {}", hit.line, hit.text))
-        .collect()
+    let sources = sources();
+    scan_in(
+        sources
+            .iter()
+            .map(|source| (source.path.as_str(), source.production.as_str())),
+        needle,
+        false,
+    )
 }
 
 /// 规则 1：接驳的安装点唯一、且在 `begin_tui_session`；会话确实由第一段 `init_terminal*` 开。

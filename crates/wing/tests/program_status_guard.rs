@@ -16,25 +16,33 @@
 //! 1. 生产源码里不出现 `BlockKind::Permission` / `BlockKind::Auth`；
 //! 2. `State::Blocked(BlockKind::` 这个**生产者形状**恰好一处，且是 `Question`。
 //!
-//! 口径是整词匹配：本树里另有两个同名不同义的 `BlockKind`（`stdio/stream.rs` 的流式块
-//! 状态机、`render/markdown` 的 `CodeBlockKind`），裸子串匹配会立刻误报。测试代码不算
-//! 生产源码（`#[cfg(test)] mod …` 之前的部分才是生产正文）—— `program_status` 自己的
-//! 单测要构造 `Permission` 来验证格式化，那是合法的。
+//! 口径三件事：
+//!
+//! - **整词匹配**：`CodeBlockKind::`（pulldown-cmark 的）只是子串撞车，靠两侧边界排掉；
+//!   另一个真同名的枚举 `stdio/stream.rs::BlockKind`（流式块状态机）靠**变体名**避开 ——
+//!   它的变体是 `Text` / `Thinking` / `ToolUse`，与 `permission` / `auth` 不重名。
+//! - **文本口径**：规则 1 判的是「这段文本不出现」，所以比较 / 模式匹配
+//!   （`kind == BlockKind::Permission`）同样报红 —— 本树一个都不需要。
+//! - **测试代码不算生产源码**：文件尾部的内联 `mod tests` 由 `production_text` 切掉；
+//!   由 `#[cfg(test)] mod tests;` 拥有的整个目录（`app/tests/`）由 `is_test_file` 排除。
+//!   `util/program_status.rs` 的单测要构造 `Permission` 来验证格式化，那是合法的。
 
 use std::path::PathBuf;
 
 mod common;
 
 use common::guard::{
-    SRC, Source, Squashed, collect, is_test_file, production_text, test_only_files,
+    Hit, SRC, Source, collect, describe, hits as scan, hits_in as scan_in, is_test_file,
+    production_text, test_only_files,
 };
 
 /// 唯一允许产生 blocked 记录的文件。
 const APP_FILE: &str = "app/mod.rs";
 
 /// 一个**测试专用**的文件：它由 `app/mod.rs` 的 `#[cfg(test)] mod tests;` 拥有，自己不带
-/// 标记。门禁必须把它排除（否则 `program_status` 单测里构造 `Permission` 会误报），也要
-/// 证明排除不是"扫漏了"。
+/// 标记。排除它是**规则 2** 的需要 —— 该文件里有 4 处 `State::Blocked(BlockKind::Question)`
+/// （构造是合法测试数据）；`Permission` 的那几处构造在 `util/program_status.rs` 的内联
+/// `mod tests` 里，由 `production_text` 切掉，与这里无关。同时它也是「排除不是扫漏了」的锚。
 const TEST_FILE: &str = "app/tests/program_status.rs";
 
 /// 生产者形状：只有 `State::Blocked(BlockKind::…` 构造 blocked 记录的 kind。
@@ -42,13 +50,6 @@ const PRODUCER: &str = "State::Blocked(BlockKind::";
 
 /// 已停发的 kind：构造它们就是漂移。
 const RETIRED_KINDS: &[&str] = &["BlockKind::Permission", "BlockKind::Auth"];
-
-/// 一条命中：文件内 1 起的行号 + 该行原文。
-#[derive(Debug, PartialEq, Eq)]
-struct Hit {
-    line: usize,
-    text: String,
-}
 
 /// 全生产树：**生产文件**的生产正文（文件尾部内联测试模块已切掉、测试专用文件已排除）。
 fn sources() -> Vec<(String, String)> {
@@ -80,55 +81,21 @@ fn sources() -> Vec<(String, String)> {
     production
 }
 
-/// `needle` 在 `text` 里的全部命中（白空格不敏感、整词匹配、注释也算）。
-///
-/// 整词：两侧都不能是标识符字符 —— `CodeBlockKind::Fenced` 不是 `BlockKind::` 的一次
-/// 使用，`myBlockKind::` 也不是。判定用**原文**两侧的字符（白空格压缩只是为了跨越
-/// 换行 / 空格，比如 `State::Blocked(\n    BlockKind::Question`）。
+/// `needle` 在 `text` 里的全部命中（整词口径，见 [`common::guard::hits`]）。
 fn hits(text: &str, needle: &str) -> Vec<Hit> {
-    fn ident(ch: char) -> bool {
-        ch.is_alphanumeric() || ch == '_'
-    }
-    let squashed = Squashed::new(text);
-    let original: Vec<&str> = text.lines().collect();
-    let mut out: Vec<Hit> = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = squashed.text[from..].find(needle) {
-        let start = from + offset;
-        let end = start + needle.len();
-        let (first, line) = squashed.origin(start);
-        let (last, _) = squashed.origin(end - 1);
-        // 命中的最后一个字符是 ASCII（针是 ASCII），所以它后面一个字节就是边界。
-        let after = last + 1;
-        let head_ok = !needle.starts_with(ident) || !text[..first].ends_with(ident);
-        let tail_ok = !needle.ends_with(ident) || !text[after..].starts_with(ident);
-        if head_ok && tail_ok && !out.iter().any(|hit| hit.line == line) {
-            out.push(Hit {
-                line,
-                text: original.get(line - 1).unwrap_or(&"").trim().to_string(),
-            });
-        }
-        from = start + 1;
-    }
-    out
+    scan(text, needle, true)
 }
 
-/// 全生产树的命中，附文件路径。
+/// 全生产树（生产文件的生产正文）里的命中，附文件路径。
 fn hits_in_sources(needle: &str) -> Vec<(String, Hit)> {
-    sources()
-        .into_iter()
-        .flat_map(|(path, production)| {
-            hits(&production, needle)
-                .into_iter()
-                .map(move |hit| (path.clone(), hit))
-        })
-        .collect()
-}
-
-fn describe(hits: &[(String, Hit)]) -> String {
-    hits.iter()
-        .map(|(path, hit)| format!("\n  {path}:{}  {}", hit.line, hit.text))
-        .collect()
+    let sources = sources();
+    scan_in(
+        sources
+            .iter()
+            .map(|(path, production)| (path.as_str(), production.as_str())),
+        needle,
+        true,
+    )
 }
 
 /// 规则 1：`permission` / `auth` 两种 blocked kind 在生产代码里没有生产者。
@@ -138,8 +105,8 @@ fn the_retired_block_kinds_have_no_producer() {
         let found = hits_in_sources(kind);
         assert!(
             found.is_empty(),
-            "`{kind}` 在生产代码里被构造了（wing 没有批准 / 登录流程，报出去的类型是假的）：{}\n\
-             继续用 `BlockKind::Question`（ask 面板就是唯一的阻塞来源）。",
+            "`{kind}` 在生产代码里出现了（构造 / 比较 / 模式匹配都算；wing 没有批准 / 登录\
+             流程，报出去的类型是假的）：{}\n继续用 `BlockKind::Question`（ask 面板就是唯一的阻塞来源）。",
             describe(&found)
         );
     }

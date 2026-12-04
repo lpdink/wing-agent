@@ -127,6 +127,79 @@ impl Squashed {
     }
 }
 
+// ── 命中扫描（三份源码门禁共用）────────────────────────────────
+//
+// 「这段针在哪些行出现」只有一份实现：白空格不敏感（`stdin_proxy :: install (` 与
+// `State::Blocked(\n    BlockKind::` 都算命中）、注释也算（引用也是引用）、同一行只报
+// 一次、整词口径可选。三份门禁各自再写一遍的话，「整词」这类修正只会修到其中一处
+// ——而它们**已经**行为不同过（两份整词、一份不是）。
+
+/// 一条命中：文件内 1 起的行号 + 该行原文（已 trim）。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub line: usize,
+    pub text: String,
+}
+
+/// `needle` 在 `text` 里的全部命中。
+///
+/// `whole_word` 开启时两侧都不能是标识符字符（`mycrate::app`、`crate::app_ui`、
+/// `CodeBlockKind::` 都不算命中那个针）；判定读**原文**两侧的字符 —— 白空格压缩只是为了
+/// 让跨行 / 跨空格的写法也能命中，若在压缩串上判左边界，`use std::fs` 压成
+/// `usestd::fs` 后 `use` 的 `e` 会被当成名字的一部分。
+///
+/// 形状型针（`stdin_proxy::install(`、`State::Blocked(BlockKind::`）不需要整词：
+/// 它们的记号本身就不像长名字的前缀。
+pub fn hits(text: &str, needle: &str, whole_word: bool) -> Vec<Hit> {
+    fn ident(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_'
+    }
+    let squashed = Squashed::new(text);
+    let original: Vec<&str> = text.lines().collect();
+    let mut out: Vec<Hit> = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = squashed.text[from..].find(needle) {
+        let start = from + offset;
+        let end = start + needle.len();
+        let (first, line) = squashed.origin(start);
+        let (last, _) = squashed.origin(end - 1);
+        // ASCII 针：命中最后一个字符后面一个字节就是边界。
+        let head_ok = !whole_word || !needle.starts_with(ident) || !text[..first].ends_with(ident);
+        let tail_ok =
+            !whole_word || !needle.ends_with(ident) || !text[last + 1..].starts_with(ident);
+        if head_ok && tail_ok && !out.iter().any(|hit| hit.line == line) {
+            out.push(Hit {
+                line,
+                text: original.get(line - 1).unwrap_or(&"").trim().to_owned(),
+            });
+        }
+        from = start + 1;
+    }
+    out
+}
+
+/// 逐文件命中：`sources` 是 `(相对路径, 生产正文)`。
+pub fn hits_in<'a, I>(sources: I, needle: &str, whole_word: bool) -> Vec<(String, Hit)>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    sources
+        .into_iter()
+        .flat_map(|(path, text)| {
+            hits(text, needle, whole_word)
+                .into_iter()
+                .map(move |hit| (path.to_owned(), hit))
+        })
+        .collect()
+}
+
+/// 命中清单 → 失败报告里的逐行清单（`\n  app/mod.rs:12  <原文>`）。
+pub fn describe(hits: &[(String, Hit)]) -> String {
+    hits.iter()
+        .map(|(path, hit)| format!("\n  {path}:{}  {}", hit.line, hit.text))
+        .collect()
+}
+
 // ── 哪些文件是「测试代码」 ────────────────────────────────────────
 //
 // `production_text` 只切**文件尾部**的内联测试模块；本树还有第二种形态：
