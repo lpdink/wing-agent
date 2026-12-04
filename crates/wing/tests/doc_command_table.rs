@@ -3,16 +3,14 @@
 //!
 //! 事实来源有两个，缺一不可：`app::commands::COMMANDS` 是**路由器**（一行命令能不能被
 //! 执行），`ui::popup::command::TUI_ONLY_COMMANDS` 是**补全兜底表**（`/` 面板里能不能
-//! 看到它）。两者都是人肉维护的，`/tips` 上线时就漏过补全表；文档这第三份清单同样只能
-//! 靠人同步 —— 本文件把它变成断言：`/recover` `/sync` `/settings` 三条命令在文档里缺席
-//! 过很久，用户按文档找不到 `/settings`（TUI 写配置的唯一入口）。
+//! 看到它）。两者都是人肉维护的；文档这第三份清单同样只能靠人同步，本文件把它变成断言。
 //!
 //! 文档的比对口径是**双向相等**：少了是漂移，多了也是（删掉的命令还挂在文档里同样会
 //! 误导调用方）。
 //!
-//! **条件中立**：被检查的文档缺席时跳过（`Option::None`）—— 后续消融实验会删掉大部分
-//! 面向 agent 的 md，同一套检查代码在三种文本状态下都必须绿。文档**存在**但找不到标题 /
-//! 表格则红：改名标题不该悄悄关掉检查。
+//! **条件中立**：文档缺席（读不到，或是空文件）就跳过 —— 后续消融实验会删掉大部分
+//! 面向 agent 的 md，同一套检查代码在三种文本状态下都必须绿。文档**有内容**但找不到
+//! 标题 / 表格则红：改名标题不该悄悄关掉检查。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -123,10 +121,16 @@ fn normalize(token: &str) -> String {
     format!("/{}", token.trim_start_matches('/'))
 }
 
-/// 读文档并解析命令表；文档不存在 → `None`（条件中立：删掉文档不该让检查失败）。
+/// 读文档并解析命令表；文档不存在（或被截断成空文件）→ `None`。
+///
+/// 「缺席」的两种形态都要认：消融实验既可能 `rm` 掉整份文档，也可能把它截断成空文件——
+/// 后者不该被当成「文档在但表格被删」。
 fn load_table(root: &Path, rel: &str, heading: &str) -> Option<BTreeSet<String>> {
     let path = root.join(rel);
     let text = std::fs::read_to_string(&path).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
     Some(table_tokens(&text, heading))
 }
 
@@ -219,11 +223,31 @@ fn the_parser_reads_the_table_under_its_heading_only() {
 
 #[test]
 fn an_absent_document_skips_the_check() {
-    let root = std::env::temp_dir().join("wing-doc-command-table-absent");
+    let root = std::env::temp_dir().join(format!(
+        "wing-doc-command-table-absent-{}",
+        std::process::id()
+    ));
     assert!(
         load_table(&root, "docs/zh/magic-commands.md", "## 命令一览").is_none(),
         "文档缺席必须是 None（条件中立），不是 panic"
     );
+}
+
+/// 空文件与「文档不存在」同义（消融实验可能用截断而不是 `rm` 来表达"删掉这份文档"）。
+#[test]
+fn an_empty_document_counts_as_absent() {
+    let root = std::env::temp_dir().join(format!(
+        "wing-doc-command-table-empty-{}",
+        std::process::id()
+    ));
+    let doc = root.join("docs/zh/magic-commands.md");
+    std::fs::create_dir_all(doc.parent().expect("has a parent")).expect("create the temp home");
+    std::fs::write(&doc, "  \n\t\n").expect("write the empty doc");
+    assert!(
+        load_table(&root, "docs/zh/magic-commands.md", "## 命令一览").is_none(),
+        "空白文档必须被当成缺席，而不是「文档在但表格被删」"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
