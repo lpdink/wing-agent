@@ -24,8 +24,7 @@ def test_fence_flags_supports_tilde_fences_and_unclosed_blocks() -> None:
 def test_split_fences_counts_blocks_and_keeps_inner_text_out() -> None:
     text = "a\n```\ninner\n```\nb\n~~~\nc\n~~~\n"
     prose, blocks = split_fences(text)
-    assert "inner" not in prose and "c" not in prose
-    assert "a" in prose and "b" in prose
+    assert prose == ["a", "b"]
     assert blocks == 2
 
 

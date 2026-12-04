@@ -5,8 +5,7 @@
 - :func:`fence_flags` —— 逐行：该行是否落在围栏代码块（``` / ~~~）里，含围栏行本身。
   「这块内容在不在代码里」与「这一行是不是标题」是两件事：代码块里的 `# 注释` 不是标题，
   但代码块本身仍是文档内容（AGENTS.md 的项目结构树就整个住在围栏里）；
-- :func:`split_fences` —— 围栏之外的行 + 围栏块数量（供需要「只看正文」的扫描用；
-  围栏标记行本身留着，它们不是标题也不是链接）；
+- :func:`split_fences` —— 纯正文行（开、收两种围栏标记都不算正文）+ 围栏块数量；
 - :func:`strip_code` —— 再把行内代码 span 剥掉（等长反引号配对）。文档会把渲染规则
   当作例子写进代码里（`![alt](path)`、`[label]: url`），那些不是链接；
 - :func:`heading_level` —— ATX 标题层级（`## x` → 2），非标题行返回 None。
@@ -45,14 +44,20 @@ def fence_flags(text: str) -> list[bool]:
     return flags
 
 
-def split_fences(text: str) -> tuple[list[str], int]:
-    """(围栏代码块之外的行, 围栏块数量)。
+def _is_marker(line: str) -> bool:
+    stripped = line.strip()
+    return any(stripped.startswith(marker) for marker in _FENCE_MARKERS)
 
-    围栏标记行本身留在正文里：它们既不是标题也不是链接，上层扫描对它们是空操作。
-    """
+
+def split_fences(text: str) -> tuple[list[str], int]:
+    """(纯正文行, 围栏块数量)：围栏标记行（开与收）与块内内容都不算正文。"""
     lines = text.splitlines()
     flags = fence_flags(text)
-    prose = [line for line, inside in zip(lines, flags) if not inside]
+    prose = [
+        line
+        for line, inside in zip(lines, flags)
+        if not inside and not _is_marker(line)
+    ]
     blocks = sum(
         1
         for index, inside in enumerate(flags)
