@@ -52,26 +52,16 @@ LOW_CONF_SHARD_CORES = 0.9
 LOW_CONF_DROPPED_RATIO = 0.01
 
 
-def _declared_pool_cap() -> int:
-    """产品声明层里 ``providers[].max_connections`` 的默认值（校验形态后返回）。"""
-    value = ProviderConfig.model_fields["max_connections"].default
-    if not isinstance(value, int) or value <= 0:
-        raise RuntimeError(
-            "providers[].max_connections 的默认值必须是正整数（声明层 reading failed: "
-            f"{value!r}）——本工具的连接池判据以它为界"
-        )
-    return value
-
-
-DEFAULT_POOL_CAP: int = _declared_pool_cap()
+DEFAULT_POOL_CAP = ProviderConfig.model_fields["max_connections"].default
 """``--provider-max-connections`` 未设置时的有效上限 = 产品配置的默认并发连接上限。
 
 唯一事实源是 ``ProviderConfig.max_connections``（声明层；``make_http_limits`` 把它的值显式
 传给 httpx，因此网关建池用的就是它）。这里从声明层取而不是手抄数字：抄一份必然与产品分叉
-（曾写成 httpx 默认池的 100，而产品早已是 2000）。``--selftest`` 断言两者相等。
+（曾写成 httpx 默认池的 100，而产品早已是 2000）。形态（正整数）由 ``--selftest`` 的第一段
+校验——那是本工具唯一的校验点，不在这里复制第二份。
 
-本工具只看得见**旗标**与这个**声明层默认值**：某份 config.yaml 把该键显式写成 ``null``
-（回到 httpx 客户端的 100）或写成别的数字，都不在这条通道里——要那种读数就显式传
+本工具只看得见**旗标**与这个**声明层默认值**：某份 config.yaml 把该键写成别的值（含
+``null``，即交回 httpx 客户端自己的默认池）不在这条通道里——要那种读数就显式传
 ``--provider-max-connections``，报告里的 ``meta.args.provider_max_connections`` 会如实记下。
 """
 

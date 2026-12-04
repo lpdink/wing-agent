@@ -1349,7 +1349,7 @@ def _run(*levels: dict[str, Any], scenario: str = "pure_stream") -> dict[str, An
 def check_verdict() -> None:
     """判据：baseline / degraded / capped / unknown / low_confidence，阈值只有一处声明。"""
     # 声明层的形态先钉住：后面所有池判据都从它派生（`cap + 1` 之类），
-    # 默认值变成 None 时这里先红，而不是在某个 evaluate 里抛 TypeError。
+    # 默认值不是正整数时这里先红，而不是在某个 evaluate 里抛 TypeError。
     cap = verdict.DEFAULT_POOL_CAP
     _check(
         isinstance(cap, int) and cap > 0,

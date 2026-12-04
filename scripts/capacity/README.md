@@ -66,7 +66,7 @@ CLI（旗标名是下游脚本的契约，只允许追加）：
 | `--tool` | `read` | 工具循环用的工具：`read`（Read 一个 workspace 小文件，无子进程）/ `bash`（`Bash echo`，带子进程）。只有 `tool_cycle` 消费它 |
 | `--cycle-s` | `3` | 工具循环的**周期下限**（秒）：`0` = 不 pacing，压到机器能吃下的最大轮次频率。只有 `tool_cycle` / `mixed` 消费它 |
 | `--decode-duty` | `0.7` | 混合形态里处于纯流式输出中的会话占比。只有 `mixed` 消费它 |
-| `--provider-max-connections` | 不传（= 网关默认） | 透传给主 provider 的**连接池上限**（`providers[0].max_connections`）。不传时生成配置逐字不变，有效上限是网关自己的默认值（今天 = `ProviderConfig` 的 **2000**；显式写 `null` 才回到 httpx 的 100）。见「并发上限有两个数」 |
+| `--provider-max-connections` | 不传（= 网关默认） | 透传给主 provider 的**连接池上限**（`providers[0].max_connections`）。不传时生成配置逐字不变，有效上限是网关自己的默认值（今天 = `ProviderConfig` 的 **2000**；显式写 `null` 才交回 httpx 自己的默认池）。见「并发上限有两个数」 |
 | `--out` | `target/capacity/<UTC 时间戳>` | 产物目录 |
 | `--criteria` | — | 打印判据原文（`verdict.CRITERIA`）后退出——阈值只在代码里，这个旗标是它的读取口 |
 | `--selftest` | — | 离线自测 |
@@ -235,7 +235,7 @@ SSE 是**长连接**：一个会话在整轮里占住一条上游连接。所以
 
 | | 上限 | 怎么来的 |
 |---|---|---|
-| 出厂默认 | **2000** | `providers[].max_connections` 的声明层默认值（`ProviderConfig`）：网关按它显式建池。`verdict.DEFAULT_POOL_CAP` 从声明层取这个数，`--selftest` 断言两者相等。显式写 `null` 才回到 httpx 客户端的默认池（`AsyncClient` 的 `limits` 形参默认值，今天 `max_connections=100`） |
+| 出厂默认 | **2000** | `providers[].max_connections` 的声明层默认值（`ProviderConfig`）：网关按它显式建池。`verdict.DEFAULT_POOL_CAP` 从声明层取这个数，`--selftest` 断言两者相等。显式写 `null` 才交回 httpx 客户端自己的默认池（具体数值归 httpx，见 `provider/transport.py`） |
 | 打开池之后 | `--provider-max-connections N` | 键值合进 `providers[0]`（probe 的 `provider_extra` 透传），网关按它建池 |
 
 连接池曾经是第一道墙（0.8.0 之前缺省 `null` ⇒ httpx 的 100）：**下面这组实测数字都是那个状态下量的**，
