@@ -1,6 +1,6 @@
 """会话血缘（`parent_session_id`）数据面场景。
 
-被守的契约（`docs/dev/session-lineage.md` 的 §1 / §2，实现落点
+被守的契约（实现落点
 `libs/core/wing/{store/base.py,session/manager.py,gateway/**}`）：
 
 - ``POST /api/session/create`` 的 ``parent_session_id`` 是**创建时刻的一次性

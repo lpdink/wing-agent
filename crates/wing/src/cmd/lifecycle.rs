@@ -7,7 +7,7 @@
 //! the TUI, stdio).
 //!
 //! The empty session is a **draft**: nothing hits the disk until the first
-//! user message (see docs/dev/architecture.md "会话物化"), so the id is only
+//! user message, so the id is only
 //! valid while the gateway process keeps it in memory — drive it from the
 //! same session of work, not after a restart, and not after the idle reaper
 //! evicts it.

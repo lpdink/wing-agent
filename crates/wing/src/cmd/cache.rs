@@ -1,7 +1,7 @@
 //! `wing cache` — 会话的 KV 前缀缓存账本（理论 vs 实际命中率 + 分叉归因）。
 //!
 //! 人类视图**只列可行动的分叉**：`cold` / `block_granularity` 这类"前缀其实延续了"
-//! 的判定不出现在表里（契约 §7）——它们不是可修的东西，列出来只会稀释真正的行。
+//! 的判定不出现在表里（契约）——它们不是可修的东西，列出来只会稀释真正的行。
 //! 每次分叉行点名「第几段、哪个 label、该怪谁、能不能避开、代价多少」，`--why` 再展开
 //! 单条的 sha 对照与来源文件。
 //!
@@ -13,7 +13,7 @@
 //! wing cache "$SID" --json        # 端点响应 + resolved_session_id
 //! ```
 //!
-//! 会话不存在 / 无账本时网关回 200 + 空账本（契约 §6），所以这里的 404 只有一个含义：
+//! 会话不存在 / 无账本时网关回 200 + 空账本（契约），所以这里的 404 只有一个含义：
 //! 运行中的网关还没有这个路由（见 [`cache_error`]）。
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -39,7 +39,7 @@ use super::common::TableOutput;
 
 /// `--limit` 的默认值（与端点默认一致）。
 pub const DEFAULT_LIMIT: u32 = 20;
-/// `--limit` 的上界（端点契约 §6：1..=200）。
+/// `--limit` 的上界（端点契约：1..=200）。
 pub const MAX_LIMIT: u32 = 200;
 
 /// `ts`（本地 naive ISO，毫秒）的解析与展示形态。
@@ -222,8 +222,8 @@ fn format_report(
 
 /// 人类视图只列「前缀真的断了」的行。
 ///
-/// 契约 §7 的硬要求（`cold` / `block_granularity` 绝不出现）。它们按契约 §4 本来
-/// 就不会带上 `fork`，`verdict == ""`（契约 §9：未计算）也不该给结论，这道过滤是
+/// 契约的硬要求（`cold` / `block_granularity` 绝不出现）。它们按契约本来
+/// 就不会带上 `fork`，`verdict == ""`（契约：未计算）也不该给结论，这道过滤是
 /// **兜底**：网关若把非分叉判定也塞进 `forks`，稀释掉的正是用户要读的那几行。
 fn human_forks(forks: &[CacheFork]) -> Vec<&CacheFork> {
     forks
@@ -249,7 +249,7 @@ fn empty_line(report: &CacheReportResponse, hidden: usize) -> String {
     }
 }
 
-/// 头两行的第二行：三率 + 调用条数（契约 §7 的样列）。
+/// 头两行的第二行：三率 + 调用条数（契约的样列）。
 fn summary_line(report: &CacheReportResponse) -> String {
     let summary = &report.summary;
     format!(
@@ -269,7 +269,7 @@ fn header_field(value: Option<&str>) -> String {
     }
 }
 
-/// 分数 → `88.1%`；`None` / 非有限值 → `—`（不显示 0%，契约 §9）。
+/// 分数 → `88.1%`；`None` / 非有限值 → `—`（不显示 0%，契约）。
 fn percent_text(rate: Option<f64>) -> String {
     match rate {
         Some(rate) if rate.is_finite() => {
@@ -370,7 +370,7 @@ fn format_why(report: &CacheReportResponse, raw: &str) -> Result<String> {
     let (ordinal, fork) = select_fork(&forks, raw)?;
     let detail = &fork.detail;
 
-    // 参照那次调用的段数：契约 §4 里 `segments_affected = len(C) - k`，
+    // 参照那次调用的段数：契约里 `segments_affected = len(C) - k`，
     // 故 `len(C) = index + segments_affected`。
     let total_segments = fork.index.max(0) + fork.segments_affected.max(0);
     let sha = match (detail.sha_before.as_deref(), detail.sha_after.as_deref()) {
@@ -633,7 +633,7 @@ mod tests {
             .saturating_sub(1)
     }
 
-    /// 契约 §7 的硬要求：`cold` / `block_granularity` 绝不出现在人类视图。
+    /// 契约的硬要求：`cold` / `block_granularity` 绝不出现在人类视图。
     ///
     /// fixture 的 `forks` 里直接塞进这三类脏行——渲染只读 `forks`，所以把
     /// `human_forks` 的过滤删掉，这条测试必红。
@@ -711,7 +711,7 @@ mod tests {
         }
     }
 
-    /// COST = `≈-` + 既有 token 记法（契约 §7 样列的 `≈-14.20k`）；无参照 → `—`。
+    /// COST = `≈-` + 既有 token 记法（契约样列的 `≈-14.20k`）；无参照 → `—`。
     #[test]
     fn the_cost_column_uses_the_shared_token_notation() {
         let mut report = report();
@@ -796,7 +796,7 @@ mod tests {
     }
 
     /// `--why` 展开：`index / 总段数`、label、`sha_before → sha_after`、来源文件、mtime、
-    /// tokens_lost 全在（契约 §7 的逐项）。
+    /// tokens_lost 全在（契约的逐项）。
     #[test]
     fn why_expands_one_fork_with_its_segment_comparison() {
         let text = format_why(&report(), "1").unwrap();

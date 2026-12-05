@@ -18,8 +18,7 @@
 退出码：0 = 产出有效；2 = 参数 / 环境错误（未启动任何进程）；3 = 场景失败
 （仍落盘 ``ok=false`` 的产物，供 ab 记 ``failures[]`` 与人工取证）。
 
-时间戳口径与 CPU 测量方法见 ``docs/dev/perf-testing.md`` 的 gateway 一节。软异常
-（帧数 / 请求数对不上、采样不足）一律写 ``meta.notes``，不静默吞。
+软异常（帧数 / 请求数对不上、采样不足）一律写 ``meta.notes``，不静默吞。
 """
 
 from __future__ import annotations

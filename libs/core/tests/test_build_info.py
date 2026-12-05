@@ -16,11 +16,11 @@ from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
+from _support import REPO_ROOT
 
 from wing import build_info
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-_REPO_ROOT = _PACKAGE_ROOT.parents[1]
 
 
 def _load_hatch_build() -> ModuleType:
@@ -98,7 +98,7 @@ class TestResolveCommit:
     def test_blank_env_falls_back_to_git(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """空白环境变量视为未设置 → 走构建期 git rev-parse。"""
         monkeypatch.setenv("WING_COMMIT_HASH", "  ")
-        if not (_REPO_ROOT / ".git").exists():
+        if not (REPO_ROOT / ".git").exists():
             pytest.skip("not a git checkout")
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"],

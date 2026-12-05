@@ -1993,4 +1993,26 @@ mod tests {
         ));
         assert_eq!(store.stats().in_flight, 0);
     }
+
+    /// 预算常量本身：它们是**契约**（压力用例按这几个数断言），不是随手可调的旋钮 ——
+    /// 改一个数要同时改调用方与压力用例，所以把它钉住，让"顺手调大一点"变成一次显式的
+    /// 决定。
+    ///
+    /// 图片体积 / 像素 / 张数 / 缓存预算在这里断言；`MAX_ANCHOR_ROWS = 36` 那一类在
+    /// `render/markdown/images.rs::the_layout_constants_keep_their_values`。
+    #[test]
+    fn the_budget_constants_keep_their_values() {
+        assert_eq!(DEFAULT_FILE_BYTES, 16 * 1024 * 1024, "单文件 16 MiB");
+        assert_eq!(DEFAULT_PIXELS, 16_000_000, "单图 16M 像素");
+        assert_eq!(DEFAULT_CACHE_ENTRIES, 8, "LRU 张数");
+        assert_eq!(DEFAULT_CACHE_BYTES, 24 * 1024 * 1024, "LRU 字节");
+        assert_eq!(MAX_META_ENTRIES, 256, "元数据 memo 上限");
+        assert_eq!(MAX_FAILED_ENTRIES, 64, "编码失败 memo 上限");
+        // 默认 `Limits` 就是这四个默认值（换默认值时两处一起改）。
+        let limits = Limits::default();
+        assert_eq!(limits.cache_entries, DEFAULT_CACHE_ENTRIES);
+        assert_eq!(limits.cache_bytes, DEFAULT_CACHE_BYTES);
+        assert_eq!(limits.file_bytes, DEFAULT_FILE_BYTES);
+        assert_eq!(limits.pixels, DEFAULT_PIXELS);
+    }
 }

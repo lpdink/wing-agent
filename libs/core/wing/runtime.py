@@ -366,8 +366,7 @@ class WingRuntime:
             session_id: 指定 id 的 **create-or-adopt**（None = 自生成；
                 已存在则收养既有会话，语义同 :meth:`resume_session`）。
             parent_session_id: 创建者会话 id（血缘；None = 根会话）。只做格式
-                卫生、不校验存在性；收养路径忽略它。语义见
-                docs/dev/session-lineage.md。
+                卫生、不校验存在性；收养路径忽略它。
 
         Raises:
             ValueError: session_id / parent_session_id 不合规（含自指）/
@@ -464,7 +463,7 @@ class WingRuntime:
 
         不水合会话：账本在进程级 `wing.db` 里按会话键存着，查询不该把会话换入内存。
         会话不存在 / 在归档区 / 从没调用过模型 → 空报告（**200，不 404**——前端与 CLI
-        都按同一条路径渲染"还没数据"，见 docs/dev/cache-accounting.md）。
+        都按同一条路径渲染"还没数据"）。
 
         解析一次会话真名再读库：写路径用的是存储里的键（大小写 / Unicode 归一化之后
         的真名），读路径拿的是请求里的字符串，不归一就会读不到（`team-a` vs `Team-A`

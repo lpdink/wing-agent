@@ -84,8 +84,7 @@ const SEND_VERB: &str = "发送";
 /// How far the focus ink leans from `dim` toward `accent` (0 = dim, 1 = accent).
 ///
 /// A little under half: enough for the hue to read as "this card is waiting on
-/// you", not enough to reach the accent the caret and the commands use (the
-/// accent budget, see `docs/dev/tui-input.md`).
+/// you", not enough to reach the accent the caret and the commands use.
 const FOCUS_LEAN: f32 = 0.45;
 
 /// The card's rect inside the composer block the layout allocated.
@@ -198,8 +197,7 @@ impl Focus {
 /// * `Draft` — a *washed* accent (a mix: there is no "muted accent" slot), so
 ///   the frame says "waiting on your keys" by **hue**, not by weight: on both
 ///   presets it lands in the same contrast band as the empty frame (the numbers
-///   are pinned in `the_outline_faces_keep_their_ladder`, recorded in
-///   `docs/dev/tui-input.md`).
+///   are pinned in `the_outline_faces_keep_their_ladder`).
 /// * `Ghost` — `dim`: another layer owns the keys, the card promises nothing.
 ///
 /// Named colours are not frozen into RGB (they follow the terminal's theme —
@@ -1038,8 +1036,7 @@ mod tests {
 
     /// The ladder the three faces sit on, measured the way a reader sees it —
     /// contrast against the paper the preset actually paints
-    /// (`ui::html::page_colors`, the same page `splash_preview --html` exports,
-    /// so these numbers match the measurements in `docs/dev/tui-input.md`). The
+    /// (`ui::html::page_colors`, the same page `splash_preview --html` exports). The
     /// gate itself is `chip::contrast`, the one the bands use.
     ///
     /// Pinned rather than left in prose: an empty card is the strongest face (a
@@ -1182,7 +1179,7 @@ mod tests {
     }
 
     /// The lean is a fixed look, not a knob: both presets land where they were
-    /// tuned (`docs/dev/tui-input.md`), so changing `FOCUS_LEAN` has to be a
+    /// tuned, so changing `FOCUS_LEAN` has to be a
     /// decision someone re-took — not a quiet drift.
     #[test]
     fn the_focus_lean_is_the_recorded_one() {

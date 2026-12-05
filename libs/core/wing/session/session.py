@@ -12,7 +12,7 @@ Session 是有行为的对象，在构造器中创建 ContextManager 和 WingAge
     （metadata 读写、消息日志均委托 store；TrackedList 在第一条消息
     到来时经 MessageLog 创建底层存储）
   - **物化**：新建会话在第一条用户消息到来前只是内存草稿，磁盘上零痕迹
-    （见 `_materialize`；口径见 docs/dev/architecture.md「会话物化」）
+    （见 `_materialize`）
 """
 
 from __future__ import annotations
@@ -619,7 +619,7 @@ class Session:
         """创建路径专用：把创建者（血缘）写进 metadata——**唯一**写入点。
 
         由 ``SessionManager.create_session`` 在 Session 构造成功之后调用一次；
-        此后没有任何修改路径（血缘是创建时刻的事实，见 docs/dev/session-lineage.md）
+        此后没有任何修改路径（血缘是创建时刻的事实）
         ——本方法没有第二个调用方，也没有端点 / 命令路由到这里。
 
         写的是内存对象：会话尚未物化时 ``_save_metadata`` 是 no-op，字段随第一条
@@ -823,9 +823,8 @@ class Session:
         为什么必须封：摘除后的会话对象可能还有迟到的落盘（teardown 的
         ``aclose`` 收尾、节流窗口内的账本重试、任何仍持有引用的迟到调用方）
         ——写路径会把 ``<root>/<sid>/`` 连父目录一起重建，紧接着归档 rename
-        之后写回 = live 与归档区**双存在**（两侧 409、只能手工清理；见
-        architecture.md 的数据分裂红线）。摘除前的同步落盘
-        （``SessionManager.evict``）是最后一次正确写点。
+        之后写回 = live 与归档区**双存在**（两侧 409、只能手工清理）。摘除前的
+        同步落盘（``SessionManager.evict``）是最后一次正确写点。
 
         封的口径 = 三类写口：用量账本（``UsageTracker.seal``）、metadata
         （``_save_metadata``）、消息日志（``TrackedList.seal`` → 后端实例），外加
@@ -923,7 +922,7 @@ class Session:
 
         公开的第二类调用方是**持久消费者**：登记唤醒触发器是对「这个会话要活到
         重启之后」的显式承诺，``SessionManager.ensure_durable`` 因此会就地物化
-        草稿（见 docs/dev/wake.md）。
+        草稿。
         """
         if self._materialized or self._detached:
             return

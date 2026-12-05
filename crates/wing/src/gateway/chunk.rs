@@ -81,7 +81,7 @@ impl<'de> Deserialize<'de> for ChunkTag {
     }
 }
 
-/// 分片信封（字段与语义见 `docs/dev/http-api.md`）。
+/// 分片信封（字段与语义见 `libs/core/wing/gateway/frames.py`）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChunkEnvelope {
     #[serde(rename = "type")]

@@ -163,8 +163,9 @@ ARG_SPECS: tuple[ArgSpec, ...] = (
         "int",
         None,
         "provider connection-pool cap passed through to the generated config "
-        "(default: unset = the gateway's own default, today httpx's "
-        f"{verdict.DEFAULT_POOL_CAP}; streaming shapes hold one upstream connection "
+        "(default: unset = the gateway's own default, i.e. the declared "
+        f"providers[].max_connections = {verdict.DEFAULT_POOL_CAP}; "
+        "streaming shapes hold one upstream connection "
         "per session, "
         "so sessions above the cap queue for a connection and the window measures "
         "the pool instead of the gateway)",

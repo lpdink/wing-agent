@@ -1,7 +1,7 @@
 """分层守门 —— AST 解析 ``libs/core/wing/**`` 的 import 关系，锁定目标分层。
 
-规则、分层图与迁移映射见 ``docs/dev/backend-layout.md``。本文件是"可执行的那一份"：
-测试名里的 ``R<n>`` 对应文档中的规则 ``R<n>``。
+本文件是规则"可执行的那一份"：下面的「规则一览」就是规则本身，测试名里的
+``R<n>`` 与它一一对应。
 
 设计要点
 --------
@@ -18,10 +18,10 @@
     * 未登记的新违规 -> 红；
     * 已清除/已迁移的条目（stale，含行号漂移）-> 也红——白名单是待办清单，不是豁免开关。
 
-规则一览（细节与例外见 docs/dev/backend-layout.md）
+规则一览
 ---------------------------------------------------
 
-测试名 ``test_r<n>_…`` 与文档里的规则编号 ``R<n>`` 一一对应。
+测试名 ``test_r<n>_…`` 与下面的规则编号 ``R<n>`` 一一对应。
 
 R1 传输隔离：L0–L3 / root 不得 import ``wing.gateway.*``（runtime/background 例外）。
 R2 工具不越层：``tools`` 不得 import gateway/runtime/background/session/context/store；
@@ -36,8 +36,7 @@ R6 顶层无副作用：``wing/__init__.py`` 不得 import 任何 ``wing.*`` 子
 
 已知边界：动态导入（``importlib.import_module("wing…")`` / ``__import__`` / 运行时拼接的
 模块名）不在守门范围——静态 AST 不猜运行时才能定名的形态（口径对齐 probe 门禁
-``libs/wing-probe/wing_probe/guard.py`` 的残余风险声明）；与它的分工见
-``docs/dev/backend-layout.md`` §4。
+``libs/wing-probe/wing_probe/guard.py`` 的残余风险声明）。
 """
 
 from __future__ import annotations
@@ -71,7 +70,7 @@ class Family:
     layer: int | None
 
 
-# 包族 → 层。目标分层的完整表格（允许依赖 / 每包职责一句话）见 backend-layout.md。
+# 包族 → 层。目标分层：允许的依赖方向由 R1–R6 约束，模块到包族的登记见 ``FAMILY_RULES``。
 FAMILIES: dict[str, Family] = {
     "common": Family("common", L0),
     "build_info": Family("build_info", L0),
@@ -147,7 +146,6 @@ LEAF_GROUP: frozenset[str] = frozenset({"common", "media", "schema"})
 # 三条函数内懒加载是设计选择（import 期无结构依赖、无加载副作用），且无重构步骤负责——
 # 登记为规则的一部分，而不是"待清理违规"。其它任何跨组依赖照常变红：包括模块级的
 # 同类 import（same 文件 → 目标，但位置不满足 → 不豁免），由 `in_function` 维度强制。
-# 详情见 docs/dev/backend-layout.md §6 规则内例外。
 LEAF_LAZY_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
     {
         ("wing/common/logger.py", "wing.config"),
@@ -341,8 +339,7 @@ def _scan() -> ScanResult:
             continue
         if _family_of(_module_name(rel)) is None:
             problems.append(
-                f"[R0] {rel}: 模块未登记分层——请在 test_layering.py 的 FAMILY_RULES 登记，"
-                f"并在 docs/dev/backend-layout.md 写明归属"
+                f"[R0] {rel}: 模块未登记分层——请在 test_layering.py 的 FAMILY_RULES 登记归属"
             )
         for resolved in _iter_imports(tree, rel):
             dst = resolved.dst_module
@@ -485,7 +482,7 @@ RULES: tuple[Rule, ...] = (
 _RULE_BY_ID: dict[str, Rule] = {rule.id: rule for rule in RULES}
 
 FIX_HINT = (
-    "修复：按 docs/dev/backend-layout.md 的分层规范调整依赖（不要为了绿灯弱化规则）；"
+    "修复：按 test_layering.py 的分层规范调整依赖（不要为了绿灯弱化规则）；"
     "若确属过渡期现状，登记进 KNOWN_VIOLATIONS（须注明由哪个步骤清除）。"
 )
 
@@ -628,7 +625,7 @@ def test_every_module_and_target_is_registered() -> None:
         message = [
             "[R0] 未登记的模块 / 目标（守门无法判定层级）：",
             *(f"  {problem}" for problem in problems),
-            "  修复：在 test_layering.py 的 FAMILY_RULES 登记包族，并更新 docs/dev/backend-layout.md。",
+            "  修复：在 test_layering.py 的 FAMILY_RULES 登记包族。",
         ]
         pytest.fail("\n".join(message), pytrace=False)
 

@@ -1,7 +1,6 @@
 # wing-probe — 确定性集成测试基础设施（假 Provider + 断言库 + 场景）
 #
 # 独立包，硬约束：不得 import wing（由 wing_probe/guard.py 门禁强制）。
-# 详见 docs/dev/probe-testing.md。
 
 [project]
 name = "wing-probe"
@@ -21,7 +20,7 @@ dev = [
     "pytest>=9.0.2",
     "pytest-asyncio>=1.3.0",
     "pytest-timeout>=2.3.0",
-    # 场景按核数并行（`make test-probe` 的 `-n`；见 docs/dev/probe-testing.md）。
+    # 场景按核数并行（`make test-probe` 的 `-n`）。
     "pytest-xdist>=3.8.0",
 ]
 

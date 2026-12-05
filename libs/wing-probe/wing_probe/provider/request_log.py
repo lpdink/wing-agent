@@ -5,7 +5,7 @@ LLM 请求长什么样"。检索维度：model 名 + 序号（全局序号与同
 
 ``LoggedRequest`` 冻结原始 body（不做任何规范化）；需要规范化视图时走
 ``LoggedRequest.context()`` → ``ContextView``。**请求头**（``headers``）也留档：
-「网关实际用哪份凭据调用上游」是密文语义（§7.5：`null` = 保留现值）唯一可观测的
+「网关实际用哪份凭据调用上游」是密文语义（`null` = 保留现值）唯一可观测的
 证据面——body 里没有凭据，只有请求头的 ``Authorization`` 有。
 """
 

@@ -1,7 +1,7 @@
 """唤醒场景：投递失败 = 终态 `failed`（不重试、不影响 source、原因可读）。
 
-被守的语义（`WakeService._deliver` / `_describe_failure` + `store.set_state`，见
-`docs/dev/wake.md` §1）：到点的投递如果目标**已经不可解析**，唤醒以 `state=failed`
+被守的语义（`WakeService._deliver` / `_describe_failure` + `store.set_state`）：到点的
+投递如果目标**已经不可解析**，唤醒以 `state=failed`
 收场，并把原因写进 `last_error`；它不重试、不排队、也不让 source 付出任何代价。
 
 现场怎么造（全走公开契约，不碰内部存储）：

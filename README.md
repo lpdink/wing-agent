@@ -18,8 +18,6 @@
   <a href="https://github.com/lpdink/wing-agent/blob/develop/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
 </p>
 
-**[中文文档](https://github.com/lpdink/wing-agent/blob/develop/docs/zh/README.md)**
-
 > **⚠️ Experimental** — Expect breaking changes until v1.0.
 
 <p align="center">
@@ -72,7 +70,7 @@ pip install wing-agent
 wing
 ```
 
-On first run, wing creates a config template at `~/.wing/core/config.yaml` and exits. Open it and fill in your **provider, key, and model**:
+On first run, wing opens a **setup wizard**: fill in your **provider, key, and model** right there (or quit and edit `~/.wing/core/config.yaml` directly):
 
 ```yaml
 providers:
@@ -99,7 +97,7 @@ wing         # start fresh
 
 ## Configuration
 
-Backend config: `~/.wing/core/config.yaml` — generated on first run from the declaration layer, fully annotated (see `docs/dev/settings.md`).
+Backend config: `~/.wing/core/config.yaml` — generated on first run from the declaration layer, fully annotated.
 Frontend config: `~/.wing/tui/config.yaml`
 
 ## Built-in Tools
@@ -116,7 +114,7 @@ Frontend config: `~/.wing/tui/config.yaml`
 | `AskUserQuestion` | Ask the user a question |
 | `TodoWrite` | Track task progress |
 
-Custom tools: **[docs/en/custom-tools.md](https://github.com/lpdink/wing-agent/blob/develop/docs/en/custom-tools.md)**
+Custom tools: register them through the tool registry (`libs/core/wing/tool_registry.py`), or host them remotely with the SDK (`libs/wing-sdk`).
 
 A terminal UI that renders what the model actually produces, not a log of it: streaming
 markdown with syntax highlighting, LaTeX (`$…$`, `$$…$$`, AMS environments) composed into
@@ -133,8 +131,6 @@ the work moves forward — all three are in the demo at the top of this page.
 
 Type `/` in the TUI to see available commands.
 
-Full reference: **[docs/en/magic-commands.md](https://github.com/lpdink/wing-agent/blob/develop/docs/en/magic-commands.md)**
-
 ## Headless mode (stdio)
 
 `wing` also runs headless with a Claude Code compatible stdio protocol — alias `wing` as `claude` to plug into external orchestrators, or drive it from scripts:
@@ -147,18 +143,13 @@ wing -p "list files" --output-format stream-json              # real-time NDJSON
 
 Useful flags: `-m/--model`, `-r/--resume`, `--system-prompt`, `--append-system-prompt`, `--max-turns`, `--effort`, `--input-format`, `--yolo`. Unknown `--xxx` flags are ignored for Claude compatibility.
 
-## Documentation
+## Editor integration (ACP)
 
-| Document | English | 中文 |
-|----------|---------|------|
-| Custom Tools | [docs/en/custom-tools.md](https://github.com/lpdink/wing-agent/blob/develop/docs/en/custom-tools.md) | [docs/zh/custom-tools.md](https://github.com/lpdink/wing-agent/blob/develop/docs/zh/custom-tools.md) |
-| Magic Commands | [docs/en/magic-commands.md](https://github.com/lpdink/wing-agent/blob/develop/docs/en/magic-commands.md) | [docs/zh/magic-commands.md](https://github.com/lpdink/wing-agent/blob/develop/docs/zh/magic-commands.md) |
-
-Client integrations (ACP): **[docs/integrations/](https://github.com/lpdink/wing-agent/blob/develop/docs/integrations/README.md)** (中文) — use wing from Zed or omnigent.
+`wing acp` serves the Agent Client Protocol v1 on stdio, so editors and agent clients (Zed, omnigent, …) can drive wing directly.
 
 ## Developing
 
-Start with **[AGENTS.md](https://github.com/lpdink/wing-agent/blob/develop/AGENTS.md)** (high-density project overview). For mechanism-level deep dives (data flow, full HTTP API, glossary), see **[docs/dev/](https://github.com/lpdink/wing-agent/tree/develop/docs/dev/)** (中文).
+Start with **[AGENTS.md](https://github.com/lpdink/wing-agent/blob/develop/AGENTS.md)** (project overview for contributors and coding agents).
 
 ## License
 

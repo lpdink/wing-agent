@@ -6,7 +6,7 @@
 
 回答的是「网关能扛住多少个并发**活跃**会话、从哪里开始退化」——不是回归测量
 （那是 ``scripts/perf/``），也不是行为断言（那是 ``libs/wing-probe/``）。
-进程拓扑、口径与产物字段见同目录 ``README.md``（「进程拓扑」一节解释为什么这样分层）。
+进程拓扑见 ``orchestrator.py`` 的模块头，报告口径见 ``report.py``，产物字段见本文件。
 """
 
 from __future__ import annotations
@@ -206,7 +206,7 @@ def _meta_notes(levels: Sequence[dict[str, Any]]) -> list[str]:
 
 
 def _summary(payload: dict[str, Any]) -> dict[str, Any]:
-    """``--json`` 的一行摘要（字段见 README「常用命令」的表）。"""
+    """``--json`` 的一行摘要。"""
     out = Path(str(payload["meta"].get("out", "")))
     return {
         "ok": not payload["meta"]["failures"],

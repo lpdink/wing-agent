@@ -178,7 +178,7 @@ EVICTED_CHILD_MODEL = "probe/wake-done-evicted-child"
 async def test_wake_rehydrates_an_evicted_target(probe: Probe) -> None:
     """target 被逐出（release）后收口：投递自带水合，父会话照常收到信封。
 
-    `docs/dev/wake.md` §1 承诺「target 已逐出 → 投递自带水合（`ensure_loaded`）」。
+    契约：「target 已逐出 → 投递自带水合（`runtime.ensure_loaded`）」。
     逐出要求会话不在忙碌、没人订阅，所以父会话以 `subscribe=False` 建（本场景不看它的
     事件流，只读它落盘的历史——那才是「它确实被叫醒了」的持久证据）。
     """

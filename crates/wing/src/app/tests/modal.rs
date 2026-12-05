@@ -788,11 +788,21 @@ fn test_key_routing_of_the_idle_app() {
         app.route_key(&key(crossterm::event::KeyCode::Char('x'))),
         KeyRoute::Composer
     );
-    // Plain arrows belong to the composer; the wheel has its own channel.
-    assert_eq!(
-        app.route_key(&key(crossterm::event::KeyCode::Up)),
-        KeyRoute::Composer
-    );
+    // Plain arrows and unmodified Home / End belong to the composer; scrolling
+    // the chat has its own channel (the page keys above, the Ctrl forms above,
+    // and the wheel on the mouse side).
+    for code in [
+        crossterm::event::KeyCode::Up,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyCode::Home,
+        crossterm::event::KeyCode::End,
+    ] {
+        assert_eq!(
+            app.route_key(&key(code)),
+            KeyRoute::Composer,
+            "{code:?} without a modifier belongs to the composer"
+        );
+    }
 }
 
 /// Ctrl+V / super+v 都是「读系统剪贴板」（L1）：前者是控制字节 0x16 的解码形态

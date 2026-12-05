@@ -11,7 +11,7 @@
 //! the non-blocking replacement for `wing wait`. "Settles" = it will not run
 //! again on its own: a completion is held while sessions it spawned are still
 //! running, so a middle layer that has only dispatched its crew does not wake
-//! you (docs/dev/wake.md §1.2):
+//! you:
 //!
 //! ```sh
 //! SID=$(wing run -p "fix the bug" --json | jq -r .session_id)

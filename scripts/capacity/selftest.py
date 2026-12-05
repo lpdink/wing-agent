@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import os
 import sys
@@ -32,7 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
+from wing.config.models import ProviderConfig
 from wing_probe.history.invariants import DELTA_EVENT_TYPES
 from wing_probe.provider.request_log import RequestLog
 from wing_probe.provider.sse import FRAME_KINDS
@@ -1349,6 +1348,20 @@ def _run(*levels: dict[str, Any], scenario: str = "pure_stream") -> dict[str, An
 
 def check_verdict() -> None:
     """判据：baseline / degraded / capped / unknown / low_confidence，阈值只有一处声明。"""
+    # 声明层的形态先钉住：后面所有池判据都从它派生（`cap + 1` 之类），
+    # 默认值不是正整数时这里先红，而不是在某个 evaluate 里抛 TypeError。
+    cap = verdict.DEFAULT_POOL_CAP
+    _check(
+        isinstance(cap, int) and cap > 0,
+        f"the default pool cap must be a positive int: {cap!r}",
+    )
+    declared_cap = ProviderConfig.model_fields["max_connections"].default
+    _check(
+        cap == declared_cap,
+        f"the declared default pool cap must match ProviderConfig.max_connections: "
+        f"{cap} != {declared_cap}",
+    )
+
     # 干净阶梯：基线最小 N，无命中。
     clean = verdict.evaluate_run(_run(_level(1), _level(10)))
     _check(
@@ -1365,39 +1378,31 @@ def check_verdict() -> None:
     )
 
     # 连接池上限：SSE 长连接下 sessions > 上限 ⇒ 超出的会话排队，读数不作数。
-    # 未设旗标时有效上限 = httpx 的默认值（声明在 verdict，这里交叉校验产品事实）。
-    # 产品侧 ``make_http_limits(None)`` 不传 ``limits=``，落到 ``AsyncClient`` 的默认形参
-    # —— 从签名里读它，httpx 改默认值这条断言就红。
-    client_default = (
-        inspect.signature(httpx.AsyncClient.__init__).parameters["limits"].default
-    )
-    _check(
-        client_default.max_connections == verdict.DEFAULT_POOL_CAP,
-        f"the declared default pool cap must match the httpx client default: "
-        f"{verdict.DEFAULT_POOL_CAP} != {client_default.max_connections}",
-    )
+    # 未设旗标时有效上限 = 产品配置的默认并发连接上限（上面已钉住）；其余断言都从它派生，
+    # 默认值改了也不会留下「拿旧默认值当边界」的空转用例。
     default_cap = verdict.effective_pool_cap(
         {"args": {"provider_max_connections": None}}
     )
     _check(
-        default_cap == verdict.DEFAULT_POOL_CAP,
+        default_cap == cap,
         f"an unset flag must fall back to the gateway default: {default_cap}",
     )
-    over_pool = verdict.evaluate_run(_run(_level(1), _level(1000)))
+    over_pool = verdict.evaluate_run(_run(_level(1), _level(cap + 1)))
     _check(
         over_pool[1].low_confidence is True
         and any(
             reason.startswith(verdict.CRITERIA["low_confidence.pool"])
             for reason in over_pool[1].low_confidence_reasons
         ),
-        f"1000 sessions against the default pool must be low confidence: {over_pool[1]}",
+        f"{cap + 1} sessions against the default pool must be low confidence: "
+        f"{over_pool[1]}",
     )
     _check(
         over_pool[1].verdict == "ok",
         f"the pool cap must not turn a level into degraded: {over_pool[1]}",
     )
-    wide = _run(_level(1), _level(1000))
-    wide["meta"]["args"]["provider_max_connections"] = 2000
+    wide = _run(_level(1), _level(cap + 1))
+    wide["meta"]["args"]["provider_max_connections"] = cap + 1
     wide_result = verdict.evaluate_run(wide)
     _check(
         wide_result[1].low_confidence is False,
@@ -1406,19 +1411,19 @@ def check_verdict() -> None:
     # 池判据按形态声明生效：同一个池上限，驱动上游的形态命中、不驱动的（``hold``）不命中。
     hold = _run(
         _level(1, window_mode="hold", drives_upstream=False),
-        _level(1000, window_mode="hold", drives_upstream=False),
+        _level(cap + 1, window_mode="hold", drives_upstream=False),
     )
     hold_result = verdict.evaluate_run(hold)
     _check(
         hold_result[1].low_confidence is False,
         f"a shape that holds no upstream stream cannot be pool-bound: {hold_result[1]}",
     )
-    driving = verdict.evaluate_run(_run(_level(1), _level(1000)))
+    driving = verdict.evaluate_run(_run(_level(1), _level(cap + 1)))
     _check(
         driving[1].low_confidence is True,
         "the same pool cap must still flag a shape that does hold upstream streams",
     )
-    exact = verdict.evaluate_run(_run(_level(1), _level(100)))
+    exact = verdict.evaluate_run(_run(_level(1), _level(cap)))
     _check(
         exact[1].low_confidence is False,
         "sessions == cap is fine: every session still holds a connection",
@@ -1669,7 +1674,9 @@ def check_report_verdicts() -> None:
         "the conclusion must say the delivery axis was not measured",
     )
     # 连接池上限：横幅必须点名「哪档超出多少」，且不替这一档说「其余判据照常」。
+    # 这里显式把池设成 100（出厂默认已不是第一道墙）：钉的是横幅机制本身。
     pooled = _run(_level(1), _level(1000, delivery_p99=800.0))
+    pooled["meta"]["args"]["provider_max_connections"] = 100
     pooled_text = report.render(pooled)
     _check(
         "连接池上限" in pooled_text and "N=1000 > 100" in pooled_text,

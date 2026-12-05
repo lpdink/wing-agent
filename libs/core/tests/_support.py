@@ -2,6 +2,12 @@
 
 跨多个测试文件重复出现的构造与假对象放这里；按 pytest fixture 生命周期需要
 setup/teardown 的东西放 `conftest.py`。本模块只被测试 import，不被收集。
+
+仓库级门禁（读 checkout、跑 `make -n`、扫 `crates/**` 源码）与 runtime 单测同目录，
+是本目录既有约定（`test_layering.py` 起就是这样）：它们要在 `make test-python` 下跑，
+也要 `from _support import ...`，拆子包只会多一层 conftest。分界靠命名与归位：本文件里
+:data:`REPO_ROOT` / :func:`git_ls_files` / :data:`ABSENT_TREE_ROOTS` 是给仓库级门禁的
+checkout 工具，其余是 runtime 假对象与构造——新增符号时按这两类放。
 """
 
 from __future__ import annotations
@@ -9,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import struct
+import subprocess
 import time
 from collections.abc import AsyncIterator, Callable, Generator, Sequence
 from datetime import date, datetime, time as day_time
@@ -42,6 +50,29 @@ from wing.schema import (
     ToolParam,
 )
 from wing.store.file import FileMessageLog
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+"""仓库根：`libs/core/tests/<this>.py` 上溯三级。仓库级门禁（文档 / 脚本 / Makefile）用它定位。"""
+
+#: 可能整体不在的文档树根（文档被移走时）：markdown 链接门禁拿它判落点，代码路径指针门禁
+#: 拿它约束判据。改这一份等于同时改两处判据。
+ABSENT_TREE_ROOTS = frozenset({"docs", ".agents"})
+
+
+def git_ls_files(*patterns: str, root: Path = REPO_ROOT) -> list[str] | None:
+    """`git ls-files` 的仓库相对名；不是 git checkout（没有 git / 不是仓库）时返回 None。"""
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", *patterns],
+            cwd=root,
+            capture_output=True,
+            check=False,
+        )
+    except OSError:  # 没有 git 可执行文件
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.decode(errors="surrogateescape").split("\0")
 
 
 def reset_event_bus() -> None:
@@ -403,3 +434,33 @@ def materialize(session: Any) -> Any:
     session._metadata.last_interaction = datetime.now().isoformat()
     session.materialize()
     return session
+
+
+#: 并行度旋钮：宿主机上 export 过的取值不该渗进「按核数算并行度」的断言。
+#: 新增旋钮时加到这里（环境变量赢过 Makefile 的 `?=`，漏一个就是假红）。
+PARALLELISM_KNOBS = (
+    "WING_TEST_SERIAL",
+    "WING_TEST_BUDGET_PYTEST",
+    "WING_TEST_BUDGET_RUST",
+    "PYTEST_WORKERS",
+    "PROBE_WORKERS",
+)
+
+
+def fake_getconf_env(tmp_path: Path, cores: int, **extra: str) -> dict[str, str]:
+    """PATH 前置一个假 ``getconf``（只回答核数），用于测「按核数算并行度」的脚本与公式。
+
+    返回可直接传给 ``subprocess.run(env=...)`` 的环境：:data:`PARALLELISM_KNOBS` 先清掉，
+    再按 ``extra`` 覆盖。
+    """
+    shim = tmp_path / "fake-bin"
+    shim.mkdir(exist_ok=True)
+    getconf = shim / "getconf"
+    getconf.write_text(f"#!/bin/sh\necho {cores}\n", encoding="utf-8")
+    getconf.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{shim}{os.pathsep}{env.get('PATH', '')}"
+    for name in PARALLELISM_KNOBS:
+        env.pop(name, None)
+    env.update(extra)
+    return env

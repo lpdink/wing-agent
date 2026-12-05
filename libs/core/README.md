@@ -10,6 +10,6 @@ pip install wing-agent
 
 `wing-gateway` is published separately for deployments that only need the runtime. It is started directly (`wing-gateway`), or by the CLI (`wing start`).
 
-- Documentation: [docs/zh/README.md](https://github.com/lpdink/wing-agent/blob/develop/docs/zh/README.md)
-- HTTP / WebSocket protocol: [docs/dev/http-api.md](https://github.com/lpdink/wing-agent/blob/develop/docs/dev/http-api.md)
+- Documentation: [README](https://github.com/lpdink/wing-agent/blob/develop/README.md)
+- Protocol shapes live in the code: `wing/gateway/protocol/`
 - License: Apache-2.0

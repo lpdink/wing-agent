@@ -11,8 +11,6 @@
   （:class:`wing.wake.ports.WakePorts`）——本包不 import ``runtime`` / ``gateway``，也不持有会话对象。
 
 持久化在进程级 ``wing.db`` 的 ``wake_trigger`` 表（migration v2）；库打不开则整体不武装、网关照常跑。
-
-产品语义、时间语义、信封与已知边界见 ``docs/dev/wake.md``。
 """
 
 from __future__ import annotations

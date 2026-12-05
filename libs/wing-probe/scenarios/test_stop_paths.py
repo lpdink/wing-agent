@@ -1,9 +1,8 @@
 """两条停机路径的**可观察差别**（``stop()`` 快 vs ``shutdown()`` 优雅）。
 
-fixture teardown 用的是快路径（``Probe.stop`` → SIGKILL，不跑 lifespan），判据与
-理由见 ``docs/dev/probe-testing.md``「停机：快路径与优雅路径」。代价是「停机时发生
-的事」默认不会被验证——本文件把两条路径的差别钉在**外部可观察量**上，而不是钉在
-probe 自己的意图上：
+fixture teardown 用的是快路径（``Probe.stop`` → SIGKILL，不跑 lifespan）。代价是
+「停机时发生的事」默认不会被验证——本文件把两条路径的差别钉在**外部可观察量**上，
+而不是钉在 probe 自己的意图上：
 
 - 快路径：退出码是 SIGKILL（``-9``），且 ``core/wing.db-wal`` 留在盘上——lifespan 收尾的
   ``close_database()`` 根本没跑（SQLite 没机会 checkpoint + 删除 WAL）；

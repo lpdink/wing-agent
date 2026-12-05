@@ -242,10 +242,13 @@ LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def _allowed_origin(ws: WebSocket) -> bool:
-    """Allow loopback or matching Host for same-origin proxy deployments.
+    """Allow loopback, or an Origin whose host:port equals the `Host` header.
 
-    Host matching checks the request authority. See terminal.md §8 for the
-    DNS rebinding risk on unauthenticated gateways.
+    This is a same-origin convenience for LAN / VPN reverse proxies, **not** a
+    DNS-rebinding defence: a rebinding page makes the browser send a matching
+    `Origin` *and* a matching `Host`, so the comparison cannot tell it apart.
+    Terminal execution authority comes from the gateway's admin auth or from
+    access control at the deployment edge — never from this check.
     """
     origin = ws.headers.get("origin")
     if origin is None:

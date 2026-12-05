@@ -7,18 +7,18 @@
 //! cargo run -p wing --example export_logo -- /tmp/x  # 写到别处
 //! ```
 //!
-//! 产出三份（README 页头用前两份，`<picture>` 按 GitHub 主题切换）：
+//! 产出三份（前两份是页头图，`<picture>` 按 GitHub 主题切换）：
 //!
 //! * `banner-dark.svg` / `banner-light.svg` —— 飞行海鸥 + `❯ wing_` 字标；
-//! * `gull.svg` —— 站姿 mascot 单只（docs / favicon 底稿）。
+//! * `gull.svg` —— 站姿 mascot 单只（favicon 底稿）。
 //!
 //! **同一份数据源**：读的就是 [`wing::ui::welcome::art`]（引擎渲染终端的那几个
 //! 网格）与 [`wing::ui::welcome::wordmark::Size::settled_pixels`]（定格字标）。
-//! 改画之后重跑本 example，资产自动跟上 —— 不存在"README 和真机漂移"。
+//! 改画之后重跑本 example，资产自动跟上 —— 不存在"资产和真机漂移"。
 //!
 //! 社交预览图（`assets/social-preview.png`，1280×640）需要浏览器渲染，不在本
 //! example 里：把 banner 贴进一个 1280×640 的深色页面，用 headless Chrome 截
-//! `--window-size=1280,640` 即可（见 `docs/dev/welcome-mascot.md`）。
+//! `--window-size=1280,640` 即可。
 
 use std::fmt::Write as _;
 use std::fs;

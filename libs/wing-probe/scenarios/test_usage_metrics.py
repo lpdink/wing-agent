@@ -1,6 +1,6 @@
 """用量聚合端点（``GET /api/usage``）的确定性场景：真网关 + 假 Provider。
 
-被守的契约（``docs/dev/usage.md`` 的端点一节，实现落点
+被守的契约（实现落点
 ``libs/core/wing/{metrics,gateway/routes/usage.py}``）：
 
 - **数字是相对关系**：剧本给了多少次调用 / 多少 token，端点就报多少（不硬编码

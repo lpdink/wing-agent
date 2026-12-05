@@ -11,8 +11,6 @@
 - 守护进程 stdout 落盘 gateway.log（非 tty）不再混入 ANSI 色码；
 - ``test_compact_and_release_logs_carry_session``：显式绑定（compact 端点 /
   逐出拆解）的日志同样带 ``[<session_id>]``——没有请求来源的路径不该丢失归属。
-
-日志行格式的契约见 ``docs/dev/config-logging.md``「日志策略」。
 """
 
 from __future__ import annotations

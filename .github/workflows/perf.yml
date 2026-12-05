@@ -11,7 +11,6 @@ name: Perf
 #
 # 轮数：两个测量 job 都是 `--rounds 3`（交错 A/B + 轮次中位数）。tui / gateway 的单轮噪声
 # 大到 2 轮不够：2 轮的中位数就是两数均值，一颗负载尖峰就能翻档；3 轮取中可丢掉单颗尖峰。
-# 依据见 docs/dev/perf-testing.md 的「初始值与依据」。
 #
 # 并发：同一 PR 的后续推送 / 手工 dispatch 会取消上一轮 run。
 on:

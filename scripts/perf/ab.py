@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""perf-ci 的 A/B 编排器（契约 §5 / §6）。
+"""perf-ci 的 A/B 编排器（契约 §5 / §6；编号表见 ``common.py`` 模块头）。
 
 把 merge-base 与 head 两份代码放进**同一次 run**里交错测量：材料化 base worktree、
 按 suite 需要构建两侧、逐轮交错跑 `suite_<name>.py`、聚合出中位数与判定、落盘
@@ -20,8 +20,7 @@ report JSON（交给 `report.py` 渲染成 PR 评论）。
 （"判定仅供参考"），报告据此渲染逐轮原始值折叠块——**只加透明度，不动判定**。
 rust 的两个质量信号在这里被消费：**载荷指纹**两侧都采到且不一致 → 该 suite 的指标判
 n/a（比的可能不是同一份载荷）；**criterion CI 宽度** > 10% → 加一条提示 note（只提示
-样本抖动，不改判档）。契约（§1–§8）的形状见 ``scripts/perf/README.md`` 的对照表；
-阈值与判定口径见 ``docs/dev/perf-testing.md``。
+样本抖动，不改判档）。
 """
 
 from __future__ import annotations

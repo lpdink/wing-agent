@@ -131,7 +131,7 @@ async def _metric_or_zero(probe: Probe, name: str, **labels: str) -> float:
     """单次读计数；序列还没出现在暴露面上（KeyError）按 0 算。
 
     只服务「某个计数**不该**出现」的断言：调用点在收口之后，那之后没有新的写入路径，
-    因此不需要观察窗（`docs/dev/test-speed.md` §3 原则 1：不带被测语义的固定延迟一律砍掉）。
+    因此不需要观察窗（不带被测语义的固定延迟一律砍掉）。
     """
     try:
         return (await _scrape(probe)).value(name, **labels)

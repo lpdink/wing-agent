@@ -399,7 +399,7 @@ impl GatewayClient {
 
     /// 读取会话的 KV 前缀缓存账本报告（`forks` / `calls` 各最多 `limit` 条，新→旧）。
     ///
-    /// 会话不存在 / 无账本同样是 200 + 空账本（契约 §6）——所以这条路径上的 404
+    /// 会话不存在 / 无账本同样是 200 + 空账本（契约）——所以这条路径上的 404
     /// 只有一个解释：网关还没有这个路由。
     pub async fn get_cache_report(
         &self,
@@ -1138,7 +1138,7 @@ mod tests {
             .unwrap();
         assert!(resp.ok && resp.setup_mode_exited);
         assert_eq!(resp.backup_path.as_deref(), Some("/tmp/config.yaml.bak"));
-        // §9 的 `base: str | None` 没有默认值：省键会被判 422，必须显式写 null
+        // 协议的 `base: str | None` 没有默认值：省键会被判 422，必须显式写 null
         assert_eq!(server.recorded()[0].body, r#"{"base":null,"document":{}}"#);
     }
 
@@ -1396,7 +1396,7 @@ mod tests {
     // 缓存账本（GET /api/session/cache）
     // ============================================================
 
-    /// 契约 §6 的完整响应形状（L1 的真端点此刻还没实现，这是离线唯一可核对的样本）。
+    /// 契约的完整响应形状（L1 的真端点此刻还没实现，这是离线唯一可核对的样本）。
     const CACHE_REPORT_BODY: &str = r#"{
         "session_id": "sid-1",
         "summary": {"calls": 42, "prompt_tokens": 590000, "cached_tokens": 484000,

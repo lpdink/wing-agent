@@ -980,8 +980,7 @@ fn test_submitting_a_command_drops_the_pictures_with_a_notice() {
 
 /// A **must-select** command is the other rewrite point: Enter restores the
 /// draft as plain text and re-arms the popup instead of sending anything, so
-/// the pictures the draft carried go with the rewrite (the drop table in
-/// `docs/dev/tui-input.md` registers it).
+/// the pictures the draft carried go with the rewrite.
 ///
 /// The drop is announced here too — same notice as the command path, not a
 /// different one: the picture is gone either way, and the user is about to

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """一次容量测量的**一档**：进程拓扑、会话建立、采样窗口、样本回收。
 
-拓扑（为什么这样分层、如何避免测出假的退化 → ``README.md``「进程拓扑」）：
+拓扑（为什么这样分层、如何避免测出假的退化）：
 
     coordinator（本模块，run.py 驱动）
     ├── 假 Provider：同进程内 aiohttp（``wing_probe.provider.FakeProvider``）

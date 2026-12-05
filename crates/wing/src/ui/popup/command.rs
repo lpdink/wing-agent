@@ -186,7 +186,10 @@ static TUI_ONLY_COMMANDS: LazyLock<Vec<CommandInfo>> = LazyLock::new(|| {
 /// the command router — see `app::tests::commands`).
 #[cfg(test)]
 pub(crate) fn tui_only_names() -> Vec<&'static str> {
-    TUI_ONLY_COMMANDS.iter().map(|c| c.name.as_str()).collect()
+    TUI_ONLY_COMMANDS
+        .iter()
+        .map(|cmd| cmd.name.as_str())
+        .collect()
 }
 
 /// Check if a bare name (without `/`) matches a TUI-only command (case-insensitive).
@@ -398,8 +401,7 @@ pub struct SessionPanel {
     pub header: LevelHeader,
 }
 
-/// 会话面板的行集 —— **两种形状**，由参数是否为空决定（见
-/// docs/dev/session-lineage.md §4.1）：
+/// 会话面板的行集 —— **两种形状**，由参数是否为空决定：
 ///
 /// - 参数为空 → **层视图**：`query.scope` 那一层的直接子（一行不少，与会话在不在内存
 ///   无关），带 crew 徽章与当前会话标记，层名以标题行给出；

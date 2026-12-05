@@ -363,8 +363,8 @@ fn every_claimed_image_extension_has_a_working_codec() {
     assert_eq!(
         claimed, covered,
         "`IMAGE_EXTENSIONS` changed: add (or remove) the codec below and, if it \
-         is a real capability change, the note in docs/dev/tui-images.md — and \
-         the `image` feature list in the root Cargo.toml"
+         is a real capability change, update the `image` feature list in the \
+         root Cargo.toml"
     );
 
     let dir = TempDir::new("codecs");
@@ -388,8 +388,8 @@ fn every_claimed_image_extension_has_a_working_codec() {
                 "{extension} probed with the wrong dimensions"
             ),
             MetaState::Unavailable(reason) => panic!(
-                ".{extension} is advertised as drawable (IMAGE_EXTENSIONS + \
-                 docs/dev/tui-images.md) but this build cannot read it: {reason}"
+                ".{extension} is advertised as drawable (IMAGE_EXTENSIONS) but \
+                 this build cannot read it: {reason}"
             ),
             MetaState::Unknown => unreachable!("polled until answered"),
         }

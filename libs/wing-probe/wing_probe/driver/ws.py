@@ -1,8 +1,7 @@
 """WS 订阅客户端 —— 传输层契约的独立实现。
 
 网关出网帧的上界是客户端单帧上限（16 MiB），超限载荷在唯一 wire 出口被切成
-``_chunk`` 信封（``docs/dev/http-api.md``「单帧上界与分片」）。本客户端**独立复刻**
-这条传输契约（不 import 任何 wing 侧实现）：
+``_chunk`` 信封。本客户端**独立复刻**这条传输契约（不 import 任何 wing 侧实现）：
 
 - ``max_size = 16 MiB``——与 TUI 客户端（tungstenite 默认值）对等；
 - ``Reassembler``：纯状态机，按 ``type/_chunk, id, index, count, of_type, data`` 合并，
@@ -72,7 +71,7 @@ class ReassemblyError(WsError):
 
 @dataclass(frozen=True, slots=True)
 class ChunkEnvelope:
-    """``_chunk`` 信封（字段与语义见 ``docs/dev/http-api.md``）。"""
+    """``_chunk`` 信封。"""
 
     id: str
     index: int

@@ -972,7 +972,7 @@ pub(super) fn spawn_media_fetch(
 ///
 /// 事件循环**一步都不等网络**：逐张上传 + WS 发送在慢链路（远程网关 / SSH 隧道）上是
 /// N 个完整往返，内联 await 会把 UI（重绘 / 按键）冻住秒级；冻结足够久还会把
-/// `TermEvent` 通道填满，联动丢粘贴流量（见 `docs/dev/tui-input.md` 的「后台发送」段）。
+/// `TermEvent` 通道填满，联动丢粘贴流量。
 /// 与 `CompressClipboardImage` 同一个范式：副作用在后台跑，结果经 `FetchResult` 回执回 App。
 pub(super) fn dispatch_send_message(
     app: &mut App,

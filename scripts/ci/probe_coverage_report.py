@@ -226,7 +226,7 @@ def render(payload: dict[str, Any], run_url: str | None) -> str:
         if notes:
             out += ["", "---", "", "### ⚠️ 注意", ""]
             out += [f"- {note}" for note in notes]
-        footer = "口径与已知边界见 docs/dev/coverage.md"
+        footer = "口径见采集链路 scripts/ci/probe_coverage.py"
         if run_url:
             footer = f"[run 日志]({run_url}) · {footer}"
         out += ["", f"<sub>{footer}</sub>", ""]
@@ -300,7 +300,7 @@ def render(payload: dict[str, Any], run_url: str | None) -> str:
     footer = (
         "本地复现：`uv run python scripts/ci/probe_coverage_ab.py "
         "--out-json probe-coverage-ab.json` 后跑本脚本"
-        "（口径与已知边界见 docs/dev/coverage.md）"
+        "（口径见采集链路 scripts/ci/probe_coverage.py）"
     )
     if run_url:
         footer = f"[run 日志]({run_url}) · {footer}"

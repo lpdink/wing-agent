@@ -6,7 +6,7 @@
 * ``wing_cli-*.whl`` —— 二进制 ``--version`` 必须带 ``(<HEAD 的 7 位>)``。commit 由
   ``crates/wing/build.rs`` 解析（env → git → ``crates/wing/build_commit``），manylinux
   的 wheel 在 Docker 里构建，只有文件那一档可用；只挡 ``unknown`` 不够 —— 一个陈旧或
-  错写的 commit 同样会静默进 PyPI（见 ``docs/dev/architecture.md``「构建信息注入」）。
+  错写的 commit 同样会静默进 PyPI。
 * ``wing_gateway-*.whl`` —— ``wing/_build_info.py`` 的 ``commit`` 必须非 None（hatch
   钩子走 env → git，不经容器）。
 

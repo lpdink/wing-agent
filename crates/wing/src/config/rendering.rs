@@ -7,8 +7,7 @@ use serde::Serialize;
 ///
 /// 标题行（`⦁ 深度思考中 4s`，刷光 + 读秒）是所有思考块的固有部分：折叠时
 /// 它是全部可见内容，展开时它是 disclosure 头；`Ctrl+O` 全局翻转（所有轮
-/// 一起、会话内保持）。`visible` / `hidden` 只决定初始展开还是折叠 ——
-/// 语义与刷光细节见 `docs/dev/tui-rendering.md` 第二节·六。
+/// 一起、会话内保持）；`visible` / `hidden` 只决定初始展开还是折叠。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ThinkingMode {
     /// 默认展开：标题行 + reasoning 正文（正文整体两列续行缩进）。

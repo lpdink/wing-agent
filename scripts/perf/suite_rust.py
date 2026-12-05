@@ -21,8 +21,6 @@
 - 一侧缺 bench target（本 PR 的 base 早于 session_replay）→ 该 bench 的 case 记 n/a（notes），
   **退出码 0**，其余 bench 照常；编译错误 / 超时 / 坏 JSON → `ok=false` + 退出码 1
   （ab.py 记 infrastructure failure）。
-
-设计与取舍（过滤器表、n/a 语义、预算实测）见 ``docs/dev/perf-testing.md`` 的 rust 一节。
 """
 
 from __future__ import annotations
@@ -83,7 +81,7 @@ class Bench:
     quick_cases: tuple[str, ...]
 
 
-#: 四个 bench 的 quick 子集（契约 §4 的示例集合；完整清单见 docs/dev/perf-testing.md）。
+#: 四个 bench 的 quick 子集（契约 §4 的示例集合）。
 #: 生成的过滤正则是锚定精确式（见 filter_for），覆盖与任务书 filter 相同的集合。
 BENCHES: tuple[Bench, ...] = (
     Bench(
@@ -543,7 +541,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         prog="suite_rust.py",
         description=(
             "perf-ci rust suite: collect criterion medians from one side into the "
-            "contract suite output (see scripts/perf/README.md and the 06 design)"
+            "contract suite output"
         ),
         epilog=(
             "example: uv run python scripts/perf/suite_rust.py "

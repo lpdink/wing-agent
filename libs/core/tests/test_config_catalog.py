@@ -41,7 +41,7 @@ from wing.config.models import Config
 
 
 def _kind_table() -> dict[str, SettingNode]:
-    """一张「注解形态 → kind」的最小模型，覆盖 §5.3 规则表的每一行。
+    """一张「注解形态 → kind」的最小模型，覆盖规则表的每一行。
 
     用 ``create_model`` 声明（字段名只是 dict 键）：vulture 不会把类体里的声明
     误当「没人用的类变量」，而这个文件里没有需要被别处引用的模型。

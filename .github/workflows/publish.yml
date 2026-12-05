@@ -67,7 +67,7 @@ jobs:
         run: python scripts/sync_version.py "${{ needs.resolve-version.outputs.version }}"
 
       # commit 走文件而不是 step env：manylinux 构建在 Docker 里跑，宿主的 `env:`
-      # 不进容器，镜像也不带 git（见 build.rs / docs/dev/architecture.md）。
+      # 不进容器，镜像也不带 git（见 build.rs）。
       - name: Record build commit
         run: git rev-parse HEAD > crates/wing/build_commit
 

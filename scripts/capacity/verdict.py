@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """判据：什么算退化、什么算封顶、什么读数不可信——**本工具唯一的阈值声明处**。
 
+注意：本模块读产品配置的默认值（:data:`DEFAULT_POOL_CAP` 取自 ``wing.config``），因此
+``scripts/capacity`` 里这条链路依赖 ``wing``（pydantic）；其余 capacity 脚本仍是零依赖。
+
 判档是「看图说话」的反面：每个结论都要指回一条写死的判据原文。因此阈值是常量、
 判据原文是 :data:`CRITERIA` 里的字符串，报告从这张表渲染（不在文案里另写一份数字）。
 
@@ -36,6 +39,8 @@ from typing import Any
 
 import metrics
 
+from wing.config.models import ProviderConfig
+
 # ── 阈值（唯一声明处：报告文案也不许另写一份）──────────────────
 
 DEGRADED_DELIVERY_FACTOR = 3.0
@@ -49,12 +54,18 @@ LOW_CONF_PROVIDER_CORES = 0.8
 LOW_CONF_SHARD_CORES = 0.9
 LOW_CONF_DROPPED_RATIO = 0.01
 
-DEFAULT_POOL_CAP = 100
-"""``--provider-max-connections`` 未设置时的有效上限 = httpx 的连接池默认值。
 
-声明而非 ``import httpx``：``verdict`` 被纯投影层 ``report`` 导入，为了一个默认值把
-HTTP 客户端拖进来不划算。``--selftest`` 从 ``httpx.AsyncClient`` 的 ``limits`` 形参默认值交叉校验
-（产品侧不传 ``limits=`` 时落到的正是它），httpx 改默认值会当场变红。
+DEFAULT_POOL_CAP = ProviderConfig.model_fields["max_connections"].default
+"""``--provider-max-connections`` 未设置时的有效上限 = 产品配置的默认并发连接上限。
+
+唯一事实源是 ``ProviderConfig.max_connections``（声明层；``make_http_limits`` 把它的值显式
+传给 httpx，因此网关建池用的就是它）。这里从声明层取而不是手抄数字：抄一份必然与产品分叉
+（曾写成 httpx 默认池的 100，而产品早已是 2000）。形态（正整数）由 ``--selftest`` 的第一段
+校验——那是本工具唯一的校验点，不在这里复制第二份。
+
+本工具只看得见**旗标**与这个**声明层默认值**：某份 config.yaml 把该键写成别的值（含
+``null``，即交回 httpx 客户端自己的默认池）不在这条通道里——要那种读数就显式传
+``--provider-max-connections``，报告里的 ``meta.args.provider_max_connections`` 会如实记下。
 """
 
 #: 判据原文（报告与 ``reasons[]`` 都从这里取，不许就地拼阈值）。
@@ -166,7 +177,7 @@ def block(result: Verdict) -> dict[str, Any]:
 
 
 def evaluate_run(run: Mapping[str, Any]) -> list[Verdict]:
-    """对 ``run.json`` 的每个档位求判据（纯函数：报告与落盘各调一次，见 README）。"""
+    """对 ``run.json`` 的每个档位求判据（纯函数：报告与落盘各调一次）。"""
     levels = run.get("levels") or []
     meta = run.get("meta") or {}
     ulimit_n = (meta.get("host") or {}).get("ulimit_n")
@@ -183,7 +194,7 @@ def evaluate_run(run: Mapping[str, Any]) -> list[Verdict]:
 
 
 def effective_pool_cap(meta: Mapping[str, Any]) -> int:
-    """本次运行的有效连接池上限：旗标值，未设置时是 httpx 的默认值。"""
+    """本次运行的有效连接池上限：旗标值，未设置时是产品配置的默认值。"""
     value = (meta.get("args") or {}).get("provider_max_connections")
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
@@ -326,7 +337,7 @@ def _unjudged_criteria(
       那里没有「本该有的样本」。
 
     与 ``low_confidence`` 分开：这一档的读数**没有被判定为污染**，只是少了一条判据。
-    报告不得把这句话读成「读数是干净的」——那是另一件事，见 README。
+    报告不得把这句话读成「读数是干净的」——那是另一件事。
     """
     out: list[str] = []
     if baseline is not None and _turn_boundaries(record, baseline):

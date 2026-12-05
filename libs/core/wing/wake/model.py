@@ -1,7 +1,7 @@
 """wing/wake/model.py — 触发器的领域形状（行 ↔ 对象）。
 
 状态机是封闭的四值：``active`` → ``done`` / ``canceled`` / ``failed``，三个终态都不再武装、
-不再重试（详见 ``docs/dev/wake.md``）。这里只放常量与映射，没有 I/O。
+不再重试。这里只放常量与映射，没有 I/O。
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ class WakeTrigger:
 
     时间字段一律 epoch 毫秒（``None`` = 该 kind 不用它）：``created_at_ms`` / ``last_fire_at_ms`` /
     ``next_fire_at_ms``。``remaining_done`` 的语义按 ``kind`` 分岔（session = done 配额，
-    timer = 剩余触发数），见 ``docs/dev/wake.md``。
+    timer = 剩余触发数）。
     """
 
     id: int

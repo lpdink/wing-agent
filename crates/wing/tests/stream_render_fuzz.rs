@@ -8,7 +8,7 @@
 //! the invariant `reconcile_matrix_shapes` pins for handcrafted shapes.
 //!
 //! **Ignored by default, and expected to be non-empty while the documented
-//! boundaries in `docs/dev/tui-rendering.md` §4 remain** (mixed CRLF /
+//! boundaries remain** (mixed CRLF /
 //! indentation / blank-line slices). Run it when touching the splitter or the
 //! code cache to see the current landscape, and check whether a change moved
 //! the count in either direction:
@@ -48,7 +48,7 @@ fn pieces() -> Vec<&'static str> {
 }
 
 #[test]
-#[ignore = "diagnostic corpus: see the module docs and docs/dev/tui-rendering.md §4"]
+#[ignore = "diagnostic corpus: see the module docs"]
 fn fuzz_pathological_corpus() {
     let palette = ThemePalette::default();
     // Deterministic LCG so a failure is reproducible.

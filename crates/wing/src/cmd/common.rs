@@ -214,7 +214,7 @@ const SESSION_ID_MAX_BYTES: usize = 128;
 /// The lineage parent for a session being created right now, read from the
 /// environment: `WING_SESSION_ID` is injected into every agent shell by the
 /// Bash tool, so a CLI invocation that runs inside a session can record *who
-/// created it* (`docs/dev/session-lineage.md` §1/§3).
+/// created it*.
 ///
 /// The env is a **soft signal**: absent (`None`) means "the user's own shell"
 /// → a root session; a malformed value is dropped with a warning and never

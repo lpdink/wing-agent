@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""commit-msg 钩子：commit message 必须为英文——含 CJK 字符即拒绝。
+"""commit-msg 钩子：commit message 的形态契约（英文 + 首行 `type(scope): description`）。
 
-规则见 AGENTS.md「提交信息」。git 生成提交时调用本钩子，参数 = 提交信息文件
-（.git/COMMIT_EDITMSG）。注释行与 scissors 之后是 git 的模板编排区（会被 git
-移除），这里一并跳过，避免模板注释与 verbose diff 误报。
-逃生舱：git commit --no-verify。
+两条检查，一起报告：
+
+1. **英文**——含 CJK 字符即拒绝（commit message 与 PR 标题一律英文，PR 正文中文）；
+2. **首行格式**——`type(scope): description`，type ∈ feat/fix/refactor/test/docs/chore，
+   scope 为小写字母 / 数字 / 连字符，首行 ≤72 字符。conventional commits 的破坏性变更标记
+   （`type(scope)!: …`）不在契约里：同一份契约由 `.github/workflows/pr-title.yml` 校验 PR 标题，两处必须同判。
+
+git 生成提交时调用本钩子，参数 = 提交信息文件（.git/COMMIT_EDITMSG）。注释行与 scissors
+之后是 git 的模板编排区（会被 git 移除），一并跳过，避免模板注释与 verbose diff 误报。
+`.github/workflows/pr-title.yml` 把 PR 标题写进一个临时文件后原样调用本脚本——判据只有
+这一份实现，别在别处再写一遍（否则两处会分叉）。
+merge / revert / fixup / squash / amend 这五类 git 自己生成的提交不经格式检查（它们不由
+人写，格式归 git）。逃生舱：git commit --no-verify。
 """
 
 import re
@@ -26,6 +35,23 @@ CJK_RANGES = (
 # git commit -v 的裁剪线：其后的 diff 预览不属于提交信息。
 SCISSORS_RE = re.compile(r"^# -+ >8 -+ *$")
 
+#: 首行允许的 type 词表与形状；scope 只收小写 / 数字 / 连字符。
+#: 与 `.github/workflows/pr-title.yml` 的 FORMAT_RE 是同一份契约（同一个入口不该有两套
+#: 形态）：两边都只认 `type(scope): description`，`libs/core/tests/test_commit_msg_hook.py`
+#: 用同一批样本对跑两个实现，防它们各说各话。
+SUBJECT_RE = re.compile(
+    r"^(?:feat|fix|refactor|test|docs|chore)\([a-z0-9][a-z0-9-]*\): \S.*$"
+)
+SUBJECT_MAX = 72
+
+#: git 自己生成的提交前缀：不由人写，格式检查放行。
+GENERATED_PREFIXES = ("Merge ", "Revert ", "fixup! ", "squash! ", "amend! ")
+
+SUBJECT_HINT = (
+    "type(scope): description —— type ∈ feat/fix/refactor/test/docs/chore，"
+    f"scope 小写字母/数字/连字符，首行 ≤{SUBJECT_MAX} 字符"
+)
+
 
 def first_cjk(text):
     """返回文本中首个 CJK 字符；没有则返回 None。"""
@@ -46,6 +72,46 @@ def offending_lines(message):
             yield number, line.strip()
 
 
+def subject_line(message):
+    """提交信息首行（strip 后）；整条信息没有可提交的正文时返回 None。
+
+    空行与注释行**跳过**（git 的 cleanup 会把它们移除，模板本身就以空行 + 注释开头），
+    不因为它们出现就放弃检查。
+    """
+    for line in message.splitlines():
+        if SCISSORS_RE.match(line):
+            return None
+        subject = line.strip()
+        if not subject or subject.startswith("#"):
+            continue
+        return subject
+    return None
+
+
+def subject_problem(subject):
+    """首行不合 `type(scope): description` 的原因；合规返回 None。"""
+    if subject.startswith(GENERATED_PREFIXES):
+        return None
+    if len(subject) > SUBJECT_MAX:
+        return f"首行 {len(subject)} 字符，超过 {SUBJECT_MAX}"
+    if not SUBJECT_RE.match(subject):
+        return "首行不符合 `type(scope): description`"
+    return None
+
+
+def problems(message):
+    """(行号, 说明) 清单；空清单 = 通过。"""
+    found = [
+        (number, f"含 CJK 字符 {first_cjk(line)}")
+        for number, line in offending_lines(message)
+    ]
+    subject = subject_line(message)
+    detail = None if subject is None else subject_problem(subject)
+    if detail is not None:
+        found.insert(0, (1, detail))
+    return found
+
+
 def main():
     if len(sys.argv) < 2:
         return 0
@@ -55,16 +121,21 @@ def main():
     except OSError:
         return 0  # 读不到就不拦：钩子只管规则，不管基建故障
 
-    offenders = list(offending_lines(message))
-    if not offenders:
+    found = problems(message)
+    if not found:
         return 0
 
     print("", file=sys.stderr)
-    print("❌ 提交信息包含 CJK 字符：commit message 一律英文（AGENTS.md「提交信息」）。", file=sys.stderr)
-    for number, line in offenders[:5]:
-        print(f"   第 {number} 行：{line[:80]}", file=sys.stderr)
-    if len(offenders) > 5:
-        print(f"   …（其余 {len(offenders) - 5} 行略）", file=sys.stderr)
+    print(
+        "❌ 提交信息不合约定：commit message 一律英文，"
+        "首行格式与长度按下面的规则。",
+        file=sys.stderr,
+    )
+    for number, detail in found[:5]:
+        print(f"   第 {number} 行：{detail}", file=sys.stderr)
+    if len(found) > 5:
+        print(f"   …（其余 {len(found) - 5} 行略）", file=sys.stderr)
+    print(f"   规则：{SUBJECT_HINT}", file=sys.stderr)
     print("   改写后重新提交；确需原样提交：git commit --no-verify", file=sys.stderr)
     return 1
 

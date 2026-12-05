@@ -307,8 +307,8 @@ fn shapes() -> Vec<(&'static str, String)> {
         // backtick fence goes through `ensure_fences_on_own_line`, whose
         // insertion lands differently depending on the chunk boundary. Both
         // this build and the `a946327` baseline diverge from the reference for
-        // one chunk size (5), so it is pre-existing noise, registered in
-        // `docs/dev/tui-rendering.md` §4 instead of asserted here.
+        // one chunk size (5), so it is pre-existing noise, registered as a known
+        // boundary instead of asserted here.
         (
             "math_list_fence_prefixed_closer",
             "- ~~~\n  a\n  ~~~\n\nafter\n".into(),
@@ -355,8 +355,7 @@ fn shapes() -> Vec<(&'static str, String)> {
             // `ensure_fences_on_own_line`, whose insertion lands differently
             // depending on the chunk boundary — both this build and the
             // `a946327` baseline diverge from the reference for some chunk
-            // sizes (different ones), so it is pre-existing noise registered
-            // in `docs/dev/tui-rendering.md` §4.
+            // sizes (different ones), so it is pre-existing noise.
             "math_list_fence_then_top_fence",
             // Tilde fences: the backtick variants of these container shapes go
             // through `ensure_fences_on_own_line` (see the NOTE above).
@@ -1175,7 +1174,7 @@ fn reconcile_finalize() {
 /// 标题（`StreamingRender::set_header`）占第 0 行并接管 `⦁ `：正文因此整体
 /// 走两列续行缩进，链接与图片锚点全部**下移一行**（行号 == 索引不变）。
 /// 这条覆盖思考块展开时的形态 —— `visible` 默认（存量用户看到的），或
-/// `hidden` + Ctrl+O（见 `docs/dev/tui-rendering.md` 第三节）。
+/// `hidden` + Ctrl+O。
 #[test]
 fn header_shape_matches_the_reference_body() {
     let palette = ThemePalette::default();

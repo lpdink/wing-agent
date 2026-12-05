@@ -1,5 +1,5 @@
 //! 光标转义的**变化语义** —— 出帧口的 backend 装饰（唯一装配点是
-//! [`crate::tui::init_terminal`]）。为什么需要它见 `docs/dev/tui-signals.md`。
+//! [`crate::tui::init_terminal`]）。
 //!
 //! 契约：
 //!

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """capacity 的入口微基准：把「一帧事件在网关里要花多少 CPU」拆成可复现的 case。
 
-`docs/dev/capacity.md` §6.5 用本脚本测量现行事件通路。
 它**只**测事件通路（上游 SSE 帧 → 解析 → 事件对象 → 广播 → WS 出网）的每事件 CPU；
 每轮固定成本（上下文装配 / 落盘 fsync / 审计 INSERT / 整段序列化）不在本文件里，
 那是另一条测量轴，随**轮次频率**变化。
@@ -15,13 +14,13 @@ case：
     egress    每事件的 `create_task` + `wait_for(ws.send_text)`（真 uvicorn + starlette WS）。
     all       上面四个 + 目标档预算表（µs/事件 → 折合多少核）。
 
-口径（与 `docs/dev/capacity.md` §6 一致）：
+口径：
 
 - 一律 `time.process_time()`（进程 CPU，不含阻塞等待）。上游（假 Provider）与出口的接收端
   都跑在**子进程**里，它们的 CPU 不进读数——与真实部署里「模型服务在另一个进程/另一台机器」同形。
 - 全部核数按 `µs/事件 × 目标档事件率 / 1e6` 折算，事件率取目标连接数 × 50 帧/s。
   默认 1000 条目标连接对应 50 000 事件/s，`--conns` 可覆盖连接数。
-- **两类读数不可外推**（§6 的结论正建立在这两条上）：
+- **两类读数不可外推**（下面两条结论正建立在这两条上）：
   (a) 单连接、低速率的读数是「空闲进程被唤醒一次」的价格（缓存冷）。同一份代码在 1000 连接时
       每事件只要 1/10；把 N=1 的读数乘上 50k 事件/s 会高估一个数量级。
   (b) 单连接、一次读吃多帧的读数把「多帧摊一次读」的红利算进去了；50 帧/s/连接时每次读
@@ -874,7 +873,7 @@ def _case_egress(events: int, repeats: int, coalesced: int) -> CaseResult:
 def _fit_fixed_marginal(readings: Sequence[Reading]) -> tuple[float, float]:
     """对「每读帧数 → µs/读」做最小二乘，返回 (每次唤醒的固定成本, 每帧的边际成本)。
 
-    这两个数就是 §6 归因的形状：唤醒的固定成本在**空闲进程**上极高（缓存冷），
+    这两个数就是成本归因的形状：唤醒的固定成本在**空闲进程**上极高（缓存冷），
     而每帧的边际成本与进程忙闲无关；目标档每连接 50 帧/s ⇒ 唤醒次数 = 帧数，
     因此付的是「固定 + 边际」，而 1000 连接时同一份代码把固定项摊到几乎为零。
     """
@@ -1004,7 +1003,7 @@ def _print_budget(budget: dict[str, Any]) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="capacity 的入口微基准（docs/dev/capacity.md §6 的数字复现路径）",
+        description="capacity 的入口微基准（每事件 CPU 的数字复现路径）",
     )
     parser.add_argument(
         "--case",

@@ -19,6 +19,7 @@ import time
 import pytest
 
 from _support import materialize
+from wing.agent import WingAgent
 from wing.agent.inbox import Inbound
 from wing.event import DeliveredEvent
 from wing.event_bus import event_bus
@@ -319,6 +320,68 @@ class TestRelease:
         with pytest.raises(RuntimeError, match="non-durable"):
             runtime.release_session(session.session_id)
         assert runtime.sm.get_session(session.session_id) is not None
+
+
+class TestBlockedReasonVocabulary:
+    """``_blocked_reason`` 的每一种钉住条件都按**行为**钉住。
+
+    手动压缩是会话级独占操作，压缩期间 status 仍是 idle——漏了这一条，逐出会把压缩
+    正在改写的链拆掉。每个用例构造一种条件、断言返回的那句原因；新增一类钉住条件时
+    这里没有对应的用例，所以「条件集合变了」必须有人补一条（而不是靠源码文本比对）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_manual_compaction_in_flight_is_pinned(self, monkeypatch):
+        runtime = _runtime()
+        session = materialize(runtime.create_session())
+        sid = session.session_id
+        monkeypatch.setattr(WingAgent, "compacting", property(lambda _self: True))
+
+        assert runtime.sm._blocked_reason(session) == "compacting"
+        assert runtime.sm.evict_idle_sessions(ttl_seconds=0.0) == []
+        assert runtime.sm.get_session(sid) is not None
+        with pytest.raises(RuntimeError, match="compacting"):
+            runtime.release_session(sid)
+
+    @pytest.mark.asyncio
+    async def test_working_session_reports_its_status(self):
+        runtime = _runtime()
+        session = materialize(runtime.create_session())
+
+        assert runtime.sm._blocked_reason(session) is None
+        _go_working(session)
+        assert runtime.sm._blocked_reason(session) == "status=working"
+        _go_waiting(session)
+        assert runtime.sm._blocked_reason(session) == "status=waiting"
+
+    @pytest.mark.asyncio
+    async def test_pending_input_is_reported(self):
+        runtime = _runtime()
+        session = materialize(runtime.create_session())
+        try:
+            session.agent._inbox._enqueue(
+                Inbound(message=Message(role="user", content="queued"))
+            )
+            assert runtime.sm._blocked_reason(session) == "pending input"
+        finally:
+            await session.agent.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_non_durable_store_names_the_backend(self):
+        runtime = _runtime()
+        session = materialize(runtime.create_session(backend="memory"))
+
+        assert runtime.sm._blocked_reason(session) == "non-durable store 'memory'"
+
+    @pytest.mark.asyncio
+    async def test_subscribed_session_is_reported(self):
+        runtime = _runtime()
+        session = materialize(runtime.create_session())
+        event_bus.route_attach("client-x", session.session_id)
+        try:
+            assert runtime.sm._blocked_reason(session) == "subscribed"
+        finally:
+            event_bus.route_detach("client-x", session.session_id)
 
 
 class TestHydration:

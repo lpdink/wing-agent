@@ -359,7 +359,7 @@ def render(
     footer = (
         "本地复现：`make test-python-cov` / `make test-rust-cov` 后跑 "
         "`make patch-cov-python` / `make patch-cov-rust`"
-        "（基线 `PATCH_BASE`、阈值 `PATCH_COV_MIN`，见 docs/dev/coverage.md）"
+        "（基线 `PATCH_BASE`、阈值 `PATCH_COV_MIN`，都在 Makefile）"
     )
     if run_url:
         footer = f"[run 日志]({run_url}) · {footer}"

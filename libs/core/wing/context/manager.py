@@ -149,8 +149,7 @@ class ContextManager:
         # resume/重建 agent 时新 CM 走 init 路径（_declared_initialized=False）
         # 直接采用当前可执行集，不会误触热切换注入 reminder。代价是「热切换
         # 工具后又重启」会改变 tools 声明（前缀碎裂一次）——远程工具与动态
-        # 工具切换尚无系统化设计，先按最简单语义处理（已知限制，见
-        # docs/dev/architecture.md）。
+        # 工具切换尚无系统化设计，先按最简单语义处理（已知限制）。
         self._declared_initialized: bool = False
 
     @property
@@ -319,7 +318,7 @@ class ContextManager:
     # ── 缓存账本（探针只观察，绝不改写请求）─────────
 
     def cache_system_parts(self) -> list[CachePart]:
-        """system 侧分段（契约 §1）：base / append / rules:<path> / skills:<name>。
+        """system 侧分段（契约）：base / append / rules:<path> / skills:<name>。
 
         顺序即它们拼进系统提示的顺序；`src` 取自加载期快照——本方法在每次 LLM 调用的
         热路径上跑，只做 sha256，**不碰文件系统**。

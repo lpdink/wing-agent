@@ -618,8 +618,7 @@ async fn run_resident_loop(
                 Some(event) => {
                     // 终态帧（`turn_result` / interrupted 合成帧 / `done` 补的失败帧）
                     // = 本轮结束。兜底帧（`done` 补的那条）在这里就等于「后端把这一轮
-                    // 丢掉了」：stdin 已关闭时按失败码收口（响亮失败，见
-                    // `docs/dev/architecture.md` 的同一族路径 ⑤）。
+                    // 丢掉了」：stdin 已关闭时按失败码收口（响亮失败）。
                     if renderer.handle_event(&event) && policy.on_terminal() {
                         return Ok(renderer.exit_code());
                     }
@@ -803,7 +802,7 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         tracing::warn!("empty prompt in resident mode: skipping the initial send");
         false
     } else {
-        // 没有声明发送方：归属只由 `wing run` 报告（stdio 不承载，见 docs/dev/session-lineage.md）。
+        // 没有声明发送方：归属只由 `wing run` 报告（stdio 不承载）。
         if let Err(e) = http
             .send_message(&session_id, &prompt, args.tool_call_id.clone(), None)
             .await
@@ -1206,6 +1205,83 @@ mod tests {
                 "--yolo",
             ]
         );
+    }
+
+    // ---- 旗标表 ↔ clap 旗标面的同步 ----
+
+    /// clap 旗标面：`(长名, 短名)`，顶层 + 每个子命令（递归）。
+    fn declared_flags(cmd: &clap::Command) -> Vec<(Option<String>, Option<char>)> {
+        let mut out: Vec<(Option<String>, Option<char>)> = cmd
+            .get_arguments()
+            .map(|arg| (arg.get_long().map(str::to_owned), arg.get_short()))
+            .filter(|(long, short)| long.is_some() || short.is_some())
+            .collect();
+        for subcommand in cmd.get_subcommands() {
+            out.extend(declared_flags(subcommand));
+        }
+        out
+    }
+
+    fn filtered(args: &[&str]) -> Vec<String> {
+        filter_unknown_args(args.iter().map(|arg| (*arg).to_string()).collect())
+    }
+
+    /// 过滤器认识的旗标集必须与 clap 的旗标面**同步**：`KnownFlags` 从 `Cli::command()`
+    /// 现取（顶层 + 全部子命令），所以这条断言钉住的是那个"现取"——有人把它换回手写
+    /// 白名单，这里立刻红，而且红的是"哪个旗标被静默丢了"。
+    ///
+    /// 丢一个已知旗标是最坏的失败模式：旗标没进 clap，走的是默认值，调用方以为它生效了
+    /// （工具集没换、标签没打、ask 没被寻址）。所以每个旗标都要在自己那一侧（长 / 短）
+    /// 被保住一条。
+    #[test]
+    fn the_filter_keeps_every_flag_the_parser_declares() {
+        use clap::CommandFactory;
+        let flags = declared_flags(&Cli::command());
+        assert!(flags.len() > 20, "旗标面取少了：{} 条", flags.len());
+        // 两个「静默丢弃最致命」的已知点各钉一条（子命令旗标 + 顶层旗标）。
+        assert!(
+            flags
+                .iter()
+                .any(|(long, _)| long.as_deref() == Some("watch"))
+        );
+        assert!(
+            flags
+                .iter()
+                .any(|(long, _)| long.as_deref() == Some("resume-session-at"))
+        );
+        for (long, short) in flags {
+            if let Some(long) = long {
+                let kept = filtered(&["-p", "hi", &format!("--{long}")]);
+                assert!(
+                    kept.contains(&format!("--{long}")),
+                    "`--{long}` 被过滤器静默扔掉了"
+                );
+            }
+            if let Some(short) = short {
+                let kept = filtered(&["-p", "hi", &format!("-{short}")]);
+                assert!(
+                    kept.contains(&format!("-{short}")),
+                    "`-{short}` 被过滤器静默扔掉了"
+                );
+            }
+        }
+    }
+
+    /// 子命令旗标写在 stdio 调用里：过滤器把它送进 clap（不吞），clap 显式拒绝。
+    ///
+    /// 这是「静默丢弃」与「响亮拒绝」的分界：丢掉的旗标会让调用方以为它生效了，而
+    /// `-w/--watch` 只在 `ps` / `usage` 上有意义（见 `cmd::tests`）。
+    #[test]
+    fn a_subcommand_flag_is_kept_then_rejected_instead_of_dropped() {
+        use clap::Parser;
+        for flag in ["--watch", "-w"] {
+            let kept = filtered(&["-p", "hi", flag]);
+            assert!(kept.contains(&flag.to_string()), "`{flag}` 被静默扔掉了");
+            assert!(
+                Cli::try_parse_from(kept.iter().map(String::as_str)).is_err(),
+                "`{flag}` 送到 clap 之后必须被显式拒绝（exit 2 的用法错误）"
+            );
+        }
     }
 
     // ---- normalize_tools ----

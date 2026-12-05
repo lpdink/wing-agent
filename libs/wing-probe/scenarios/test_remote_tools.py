@@ -1,6 +1,6 @@
 """远程工具全链路场景：注册 → 调用 → 结果回灌 → 断连三面。
 
-远程工具是"工具不必跑在 gateway 进程内"（AGENTS.md 不变量 4）的**唯一整机证据**：
+远程工具是"工具不必跑在 gateway 进程内"的**唯一整机证据**：
 `RemoteToolManager` 为每个注册工具构造绑定 client_id 的 dispatch 闭包注入核心 registry，
 核心只看到一个普通 `Tool`——注册（HTTP + WS 归属校验）、调用（`tool_call_request` /
 `tool_call_result` 往返）、断连（在途 fail + 全局注销 + 已绑定工具保护）任何一处改坏，
@@ -19,8 +19,8 @@
   判别"立即失败 vs 超时兜底"用错误文案（`aborted` / `not connected` vs `timed out after`），
   墙钟只作宽松上界（默认 `remote_tool_timeout` = 1800s）。
 
-协议事实来源：`libs/core/wing/gateway/protocol/system.py`（ToolCallRequest / ToolCallResult /
-RemoteToolSpec）与 `docs/dev/http-api.md`「远程工具注册」。
+协议事实来源：`libs/core/wing/gateway/protocol/ws.py`（ToolCallRequest / ToolCallResult）与
+`libs/core/wing/gateway/protocol/system.py`（RemoteToolSpec）。
 """
 
 from __future__ import annotations

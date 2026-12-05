@@ -435,7 +435,7 @@ class SessionInfoResponse(BaseModel):
     parent_session_id: str | None = Field(
         default=None,
         description=(
-            "创建者会话 id（血缘：谁创建了我，见 docs/dev/session-lineage.md）；"
+            "创建者会话 id（血缘：谁创建了我）；"
             "根会话为 None。弱引用：不保证父会话当前可解析。"
         ),
     )
@@ -507,7 +507,7 @@ class UpdateSessionResponse(BaseModel):
 
 
 # ============================================================
-# 缓存账本（GET /api/session/cache）——字段语义见 docs/dev/cache-accounting.md
+# 缓存账本（GET /api/session/cache）——字段语义见下面的模型
 # ============================================================
 
 

@@ -11,7 +11,7 @@
   ``model_id`` 同刻换组；
 - 负面：**同一个 id** 声明在两个 provider → 网关**降级启动**（setup mode），
   设置端点精确报出问题（两个 provider 名 + 修复示例，唯一的修复动作是加显式 id）
-  ——坏配置不再让进程退出（降级启动，见 docs/dev/settings.md）。
+  ——坏配置不再让进程退出（降级启动）。
 """
 
 from __future__ import annotations

@@ -1,10 +1,10 @@
-//! TUI 会话门禁：两条硬不变量必须钉在**真实生产源码**上，而不是注释与代码结构里。
+//! TUI 会话门禁：几条硬不变量必须钉在**真实生产源码**上，而不是注释与代码结构里。
 //!
 //! r1 的 B1（向导 → 主 TUI 键盘全哑）修法是「用构造消灭坏时序」：接驳必须在**本进程任何
 //! 一次 crossterm `poll` 之前**装上（第一段 TUI 的 `begin_tui_session`），并且**段与段之间
 //! 绝不拆**（拆解只属于进程收尾 `end_tui_session`）。这两条只是时序约束，编译器管不着：
 //! 把 `install()` 挪走 / 删掉、或在 `restore_terminal` 里加回 `restore()`，全量测试照样
-//! 全绿，而端到端会精确复现 B1（复审 r2 的 M1/M2/M10 变异与实验）。
+//! 全绿，而端到端会精确复现这个缺陷（把任一条改坏都能看到）。
 //!
 //! 探针化（DECRQM）又加了两条同类时序：**settle 必须早于本段第一次 poll**（阴性拆接驳
 //! 只有这一次机会，事件源注册之后 fd 0 不能再换），**mode 5522 与协议机只在阳性后**启动
@@ -12,7 +12,7 @@
 //!
 //! 所以这里用与 `tests/layer_guard.rs` **同构**的做法：扫描真实 `src/**`，文本匹配、零豁免。
 //!
-//! 六条规则：
+//! 七条规则：
 //!
 //! 1. `stdin_proxy::install(` 在生产源码里**恰好一次**，且位于 `begin_tui_session`
 //!    （安装点唯一 = 时序不可被挪走）；`begin_tui_session()` 的调用点恰好一次，位于
@@ -28,18 +28,35 @@
 //! 6. `appearance::probe_once(` **恰好一处**，位于 `begin_tui_session` 内、`enable_raw_mode()`
 //!    之后、`stdin_proxy::install(` 之前：读应答要非规范模式（raw 之后），而接驳之后 fd 0
 //!    不再是真实 tty（探测会与分流泵抢键，全量测试照样绿、端到端吃键）。
+//! 7. `ImageSupport::detect(` **恰好一处真调用**，在 `app/mod.rs::run_app` 内、早于
+//!    `spawn_event_stream()`：终端图形探测往 stdout 写查询、从 stdin 读应答，事件读任务
+//!    一起来就与它抢同一对 fd（应答被当键序吃掉，探测超时 → 图永远画不出来）。
 //!
 //! 白空格不敏感（`stdin_proxy :: install (` 也算命中，与 `layer_guard` 同一约定）；测试代码
 //! 不算生产源码（文件尾部的 `#[cfg(test)] mod …` 之前的部分才是生产正文）。
 
-use std::path::PathBuf;
-
 mod common;
 
-use common::guard::{SRC, Squashed, collect, production_text};
+use common::guard::{
+    Hit, Source, describe, hits as scan, hits_in as scan_in, production_sources, production_text,
+};
 
 /// 唯一的安装调用点所在文件。
 const SESSION_FILE: &str = "tui/mod.rs";
+
+/// 主 TUI 的事件循环 / 启动路径所在文件。
+const APP_FILE: &str = "app/mod.rs";
+
+/// 向导与 CLI 分发所在文件。
+const CMD_FILE: &str = "cmd/mod.rs";
+
+/// 一个**测试专用**文件的样本（`app/mod.rs` 的 `#[cfg(test)] mod tests;` 拥有整个目录）：
+/// 门禁必须把它排除，也要证明排除不是"扫漏了"。
+const TEST_ONLY_SAMPLE: &str = "app/tests/mod.rs";
+
+/// 本文件的针都是**调用形状**（`stdin_proxy::install(`、`State::Blocked(BlockKind::`…），
+/// 不需要整词边界：它们的记号本身不像长名字的前缀。
+const WHOLE_WORD: bool = false;
 
 const INSTALL_CALL: &str = "stdin_proxy::install(";
 const RESTORE_CALL: &str = "stdin_proxy::restore(";
@@ -53,58 +70,18 @@ const VERDICT_READ: &str = "stdin_proxy::paste_channel()";
 const SPAWN_CALL: &str = "spawn_event_stream()";
 const MACHINE_CALL: &str = "clipboard_protocol::spawn(";
 const ENABLE_CALL: &str = "enable_paste_events(&mut";
+const IMAGE_DETECT_CALL: &str = "ImageSupport::detect(";
 /// 源码里的字面量（含转义字节），不是渲染后的 `?5522h`。
 const PASTE_EVENTS_BYTES: &str = r"\x1b[?5522h";
 
-/// 一条命中：文件内 1 起的行号 + 该行原文。
-#[derive(Debug, PartialEq, Eq)]
-struct Hit {
-    line: usize,
-    text: String,
-}
-
-/// 逐文件扫描的产物：`src` 相对路径 + 生产正文（测试模块已切掉）。
-#[derive(Debug)]
-struct Production {
-    path: String,
-    production: String,
-}
-
-fn sources() -> Vec<Production> {
-    let root = PathBuf::from(SRC);
-    assert!(root.is_dir(), "源码根不存在：{}", root.display());
-    let mut raw = Vec::new();
-    collect(&root, &mut raw);
-    assert!(
-        raw.iter().any(|s| s.path == SESSION_FILE),
-        "门禁没有扫到 {SESSION_FILE}（walk 提前停了？）"
-    );
-    raw.into_iter()
-        .map(|source| Production {
-            path: source.path,
-            production: production_text(&source.text).to_string(),
-        })
-        .collect()
+/// 生产源码：`[SESSION_FILE]` 等必须真扫到并留在生产树里；`[TEST_ONLY_SAMPLE]` 必须被排除。
+fn sources() -> Vec<Source> {
+    production_sources(&[SESSION_FILE, APP_FILE, CMD_FILE], &[TEST_ONLY_SAMPLE])
 }
 
 /// `needle` 在 `text` 里的全部命中（白空格不敏感，注释也算 —— 引用也是引用）。
 fn hits(text: &str, needle: &str) -> Vec<Hit> {
-    let squashed = Squashed::new(text);
-    let original: Vec<&str> = text.lines().collect();
-    let mut out: Vec<Hit> = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = squashed.text[from..].find(needle) {
-        let start = from + offset;
-        let line = squashed.origin(start).1;
-        if !out.iter().any(|hit| hit.line == line) {
-            out.push(Hit {
-                line,
-                text: original.get(line - 1).unwrap_or(&"").trim().to_string(),
-            });
-        }
-        from = start + 1;
-    }
-    out
+    scan(text, needle, WHOLE_WORD)
 }
 
 /// 顶层函数声明（行首的 `fn` / `pub fn` / `pub(crate) fn`，含 `async fn`）：返回名字。
@@ -156,22 +133,9 @@ fn function_body(text: &str, name: &str) -> String {
     lines[start..start + end + 1].concat()
 }
 
-/// 全 `src/**` 里 `needle` 的命中，附文件路径。
+/// 全 `src/**`（生产文件的生产正文）里 `needle` 的命中，附文件路径。
 fn hits_in_sources(needle: &str) -> Vec<(String, Hit)> {
-    sources()
-        .into_iter()
-        .flat_map(|source| {
-            hits(&source.production, needle)
-                .into_iter()
-                .map(move |hit| (source.path.clone(), hit))
-        })
-        .collect()
-}
-
-fn describe(hits: &[(String, Hit)]) -> String {
-    hits.iter()
-        .map(|(path, hit)| format!("\n  {path}:{}  {}", hit.line, hit.text))
-        .collect()
+    scan_in(&sources(), needle, WHOLE_WORD)
 }
 
 /// 规则 1：接驳的安装点唯一、且在 `begin_tui_session`；会话确实由第一段 `init_terminal*` 开。
@@ -191,7 +155,7 @@ fn the_splice_is_installed_once_by_begin_tui_session() {
         .find(|s| s.path == SESSION_FILE)
         .expect("session file");
     assert_eq!(
-        enclosing_fn(&source.production, hit.line).as_deref(),
+        enclosing_fn(&source.text, hit.line).as_deref(),
         Some("begin_tui_session"),
         "安装点必须位于 `begin_tui_session`（真实 tty 进 raw 之后、任何 poll 之前）"
     );
@@ -202,7 +166,7 @@ fn the_splice_is_installed_once_by_begin_tui_session() {
         .filter(|(path, _)| path == SESSION_FILE)
         .filter(|(_, hit)| !hit.text.contains(BEGIN_DEF))
         .filter(|(_, hit)| {
-            enclosing_fn(&source.production, hit.line).as_deref() != Some("begin_tui_session")
+            enclosing_fn(&source.text, hit.line).as_deref() != Some("begin_tui_session")
         })
         .collect();
     assert_eq!(
@@ -212,7 +176,7 @@ fn the_splice_is_installed_once_by_begin_tui_session() {
         describe(&begins)
     );
     assert_eq!(
-        enclosing_fn(&source.production, begins[0].1.line).as_deref(),
+        enclosing_fn(&source.text, begins[0].1.line).as_deref(),
         Some("init_terminal_with"),
         "`begin_tui_session()` 只能由第一段 `init_terminal*` 调用"
     );
@@ -238,7 +202,7 @@ fn the_background_probe_stays_between_raw_mode_and_the_splice() {
         .find(|s| s.path == SESSION_FILE)
         .expect("session file");
     assert_eq!(
-        enclosing_fn(&source.production, hit.line).as_deref(),
+        enclosing_fn(&source.text, hit.line).as_deref(),
         Some("begin_tui_session"),
         "探测必须位于 `begin_tui_session`"
     );
@@ -277,7 +241,7 @@ fn the_splice_is_restored_once_by_end_tui_session() {
         .find(|s| s.path == SESSION_FILE)
         .expect("session file");
     assert_eq!(
-        enclosing_fn(&source.production, hit.line).as_deref(),
+        enclosing_fn(&source.text, hit.line).as_deref(),
         Some("end_tui_session"),
         "拆解点必须位于 `end_tui_session`（进程收尾：先还 fd 0 再写回 termios）"
     );
@@ -300,7 +264,7 @@ fn restore_terminal_never_touches_the_session() {
         .into_iter()
         .find(|s| s.path == SESSION_FILE)
         .expect("session file");
-    let body = function_body(&source.production, "restore_terminal");
+    let body = function_body(&source.text, "restore_terminal");
     for needle in ["stdin_proxy::install", "stdin_proxy::restore"] {
         assert!(
             !hits(&body, needle)
@@ -311,13 +275,50 @@ fn restore_terminal_never_touches_the_session() {
     }
 }
 
+/// 规则 7：终端图形能力探测唯一，且早于本进程第一次 crossterm `poll` 的创建点。
+///
+/// 探测（`ImageSupport::detect`）往 stdout 写设备查询、从 stdin 读应答；`spawn_event_stream()`
+/// 一起来，事件读线程与它抢同一对 fd —— 应答被当作键序吃掉，探测以超时收场：图永远画不出来，
+/// 或者更糟，那串应答被当成按键输入进草稿。全量测试看不见（`cargo test` 里 stdin 不是 tty，
+/// 探测本来就降级），所以这条时序只活在源码文本里。
+#[test]
+fn the_image_probe_precedes_the_event_stream() {
+    let detects = hits_in_sources(IMAGE_DETECT_CALL)
+        .into_iter()
+        .filter(|(_, hit)| !hit.text.starts_with("//"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        detects.len(),
+        1,
+        "`{IMAGE_DETECT_CALL}` 必须恰好一处真调用（探测不能有第二个入口）：{}",
+        describe(&detects)
+    );
+    let (path, hit) = &detects[0];
+    assert_eq!(path, APP_FILE, "探测点必须在 {APP_FILE}");
+    let app = production_of(APP_FILE);
+    assert_eq!(
+        enclosing_fn(&app, hit.line).as_deref(),
+        Some("run_app"),
+        "探测必须位于 `run_app`（{APP_FILE}:{}）",
+        hit.line
+    );
+    let spawns = live_hits(&app, SPAWN_CALL);
+    assert_eq!(spawns.len(), 1, "`{SPAWN_CALL}` 必须恰好一次：{spawns:?}");
+    assert!(
+        hit.line < spawns[0].line,
+        "探测（{}）必须早于 `{SPAWN_CALL}`（{}）——后者创建本进程第一次 poll，之后两个读者抢同一个 fd 0",
+        hit.line,
+        spawns[0].line
+    );
+}
+
 /// 某文件的生产正文（找不到即 panic：门禁不得空转）。
 fn production_of(path: &str) -> String {
     sources()
         .into_iter()
         .find(|source| source.path == path)
         .unwrap_or_else(|| panic!("门禁没有扫到 {path}"))
-        .production
+        .text
 }
 
 /// 规则 4：探针判定只在两处，且都赶在各自段的第一次 crossterm `poll` 之前。
@@ -328,8 +329,6 @@ fn production_of(path: &str) -> String {
 /// 阴性拆接驳（`restore` 的 `dup2`）只有这一次机会：事件源单例一注册，fd 0 就不能再换。
 #[test]
 fn the_probe_settles_before_the_first_poll_of_each_segment() {
-    const APP_FILE: &str = "app/mod.rs";
-    const CMD_FILE: &str = "cmd/mod.rs";
     let settles = hits_in_sources(SETTLE_CALL)
         .into_iter()
         .filter(|(_, hit)| !hit.text.starts_with("//"))

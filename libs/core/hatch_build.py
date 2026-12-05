@@ -12,8 +12,7 @@ commit 解析顺序：
 与 Rust 侧 ``crates/wing/build_meta.rs`` 的差异（两处不一致，别照着抄）：
 CLI 在 env 与 git 之间多一档 ``crates/wing/build_commit`` 文件（manylinux 的
 构建在 Docker 里跑，env 与 git 都不可用），且全断时写 ``unknown`` 而不是
-保留旧值。两处都需要「构建期注入一个可自报的 commit」，但产物与失败语义
-不同，详见 ``docs/dev/architecture.md``「构建信息注入」。
+保留旧值。两处都需要「构建期注入一个可自报的 commit」，但产物与失败语义不同。
 
 仓库归属校验：``git rev-parse`` 会向上找到任意祖先仓库，vendored 拷贝或
 sdist 解包目录落在无关仓库内时会采信错误的 commit（比 ``unknown`` 更

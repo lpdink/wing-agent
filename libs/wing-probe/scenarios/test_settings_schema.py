@@ -28,7 +28,7 @@ import pytest
 
 from wing_probe import Probe
 
-#: 抽查表：规范路径 → 该节点的部分字段期望（真实响应形状，见 `docs/dev/probe-testing.md`）。
+#: 抽查表：规范路径 → 该节点的部分字段期望（真实响应形状）。
 PATH_EXPECTATIONS: dict[str, dict[str, Any]] = {
     # ── 根与两个列表容器（"不得为空"） ──
     "config": {"kind": "object", "apply": "restart"},

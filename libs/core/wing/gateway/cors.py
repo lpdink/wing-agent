@@ -49,7 +49,7 @@ def install_cors(app: FastAPI, origins: list[str], *, bound_loopback: bool) -> N
     """装配位于鉴权外侧的 CORS 中间件，直接应答无凭据的预检。
 
     ``origins`` 来自 ``gateway.cors.origins``——app 装配时读一次，属 **restart 域**
-    （改完要重启网关；见 ``docs/dev/http-api.md``）。
+    （改完要重启网关）。
 
     ``bound_loopback``：网关自身绑在 loopback 地址上才放通 loopback 来源（绑
     ``0.0.0.0`` / 外部地址时那不是「本机开发」形态，本机任意页面的跨源读权限随之

@@ -30,7 +30,7 @@ controller 不做收集** —— 它只为 `args` 调这个函数。所以 `pyte
    目录，expect 超时报告末行即引用它）与终端汇总。
 
 teardown 的停止是**快**路径（``Probe.stop`` → ``ProbeEnv.stop``：SIGKILL，不跑
-lifespan；判据与边界见 ``docs/dev/probe-testing.md``「停机：快路径与优雅路径」）。
+lifespan）。
 要观察停机语义的场景，在**场景体里**显式 ``await probe.shutdown()``。
 
 ``PROBE_DUMP`` 取值：

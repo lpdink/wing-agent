@@ -1,6 +1,6 @@
 """大帧切分端到端场景：> 8 MiB 出站事件 → `_chunk` 信封 → 客户端逐字节还原。
 
-背景（`docs/dev/http-api.md`「单帧上界与分片」）：客户端单帧上限是 16 MiB，而事件载荷
+背景：客户端单帧上限是 16 MiB，而事件载荷
 可以更大（`sync_session` 实测 22 MB）。上界由**发送方**保证——超过软上限（8 MiB）的
 序列化载荷在唯一 wire 出口（`GatewayServer._on_event` → `_send_frames`）按 UTF-8 边界
 切成 N 帧信封，客户端读任务内合并还原，应用层零感知。

@@ -544,7 +544,7 @@ mod tests {
 
         // 背景槽的 `reset` 是另一回事：它就是纸面本身（底被拦掉），而强调档的墨
         // 也取自 `surface` —— 于是它同时失去墨源，徽章退回正文色。这是**有意的**
-        // 降级，不是"看不见的字"：文档（模块头 / `welcome-mascot.md`）写的就是这条。
+        // 降级，不是"看不见的字"：本模块头写的就是这条。
         let no_paper = preset_with(ColorPreset::Dark, |cfg| {
             cfg.surface = Some("reset".to_string());
         });

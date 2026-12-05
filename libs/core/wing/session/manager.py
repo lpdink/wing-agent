@@ -292,7 +292,7 @@ class SessionManager:
         会话（此时 agent 覆盖是创建语义：全字段应用）。不给 ``session_id`` 时 id 由后端生成（见
         :meth:`_generate_session_id`）——**既有策略是默认，不是唯一**。
 
-        ``parent_session_id`` 是**血缘**（谁创建了我，产品语义见 docs/dev/session-lineage.md）：
+        ``parent_session_id`` 是**血缘**（谁创建了我）：
         只做格式卫生（同 session id 规则）、**不校验存在性**（弱引用——幽灵父由展示层降级为根），
         与 ``session_id`` 同时给出且字面相等（自指）即 400。带父创建时写进内存 metadata，
         随**物化**（第一条用户消息）落盘（此后没有修改路径）；**收养路径忽略它**（resume 语义：
@@ -779,9 +779,8 @@ class SessionManager:
         # fork 也是"创建新 session"（session id 变化）：before_session_start 在子会话
         # 上生效，hook 注入的环境信息属于这个新 session。子会话已继承源的追加内容
         # （上面的 metadata 快照 + 构造时还原），不自幂等的 hook 会在其上再叠一层
-        # （钩子自身的问题，钩子系统重做时收口，见 docs/zh/custom-tools.md 的 hook
-        # 契约与 issue #131）；session id 变化本就让上游缓存无法复用
-        # （见 docs/dev/architecture.md「压缩与缓存哲学」）。
+        # （钩子自身的问题，钩子系统重做时收口，见 issue #131）；session id 变化本就
+        # 让上游缓存无法复用。
         hooks.invoke("before_session_start", new_session)
 
         # 记录对齐（hook 注入后的 append + **实际生效**的工具集：按 ref 还原可能

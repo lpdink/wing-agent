@@ -18,12 +18,11 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _support import gateway_auth_config, wait_until_async, reset_event_bus
+from _support import REPO_ROOT, gateway_auth_config, reset_event_bus, wait_until_async
 from fastapi import WebSocket
 from wing.config import ApiKeyEntry
 from wing.event import (
@@ -43,8 +42,7 @@ from wing.gateway.frames import (
 
 SESSION = "test-session"
 _SYNC_SESSION_WIRE_FIXTURE = (
-    Path(__file__).resolve().parents[3]
-    / "crates/wing/tests/fixtures/sync_session_chunked.jsonl"
+    REPO_ROOT / "crates/wing/tests/fixtures/sync_session_chunked.jsonl"
 )
 
 

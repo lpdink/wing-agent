@@ -56,7 +56,7 @@ def _measure_columns(*, not_attributable: tuple[str, ...] = ()) -> str:
     ``not_attributable`` 点名的度量在该维度没有事实来源（工具行没有 model 列、
     模型行没有工具名列），一律 ``0 AS <name>`` —— 0 在这里的含义是「不可归因」，
     不是「测得 0」。词表只有 :data:`MEASURE_FIELDS` 一处声明，维度差异只在这里
-    以声明的方式出现（可归因性表见 docs/dev/usage.md）。
+    以声明的方式出现。
     """
     parts = [
         "0 AS sessions"
