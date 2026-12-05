@@ -13,13 +13,12 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import time
 
 import pytest
 
-from _support import REPO_ROOT, materialize
+from _support import materialize
 from wing.agent import WingAgent
 from wing.agent.inbox import Inbound
 from wing.event import DeliveredEvent
@@ -324,12 +323,11 @@ class TestRelease:
 
 
 class TestBlockedReasonVocabulary:
-    """``_blocked_reason`` 的钉住条件集合（含手动压缩在飞）。
+    """``_blocked_reason`` 的每一种钉住条件都按**行为**钉住。
 
     手动压缩是会话级独占操作，压缩期间 status 仍是 idle——漏了这一条，逐出会把压缩
-    正在改写的链拆掉。另外把函数里 `return` 的**取值表达式集合**钉成字面清单：新增一类
-    钉住条件会红。代价是它同时钉住了表达式的写法（把这几个 `return` 改成先赋局部变量也算
-    变化）——那是刻意选的：这条断言的用途是「条件集合变了必须有人看一眼」。
+    正在改写的链拆掉。每个用例构造一种条件、断言返回的那句原因；新增一类钉住条件时
+    这里没有对应的用例，所以「条件集合变了」必须有人补一条（而不是靠源码文本比对）。
     """
 
     @pytest.mark.asyncio
@@ -345,32 +343,45 @@ class TestBlockedReasonVocabulary:
         with pytest.raises(RuntimeError, match="compacting"):
             runtime.release_session(sid)
 
-    def test_blocked_reason_branches_are_the_five_declared_ones(self):
-        source = (REPO_ROOT / "libs/core/wing/session/manager.py").read_text(
-            encoding="utf-8"
-        )
-        returns = _blocked_reason_returns(source)
-        assert returns == {
-            "None",
-            "f'status={session.status}'",
-            "'compacting'",
-            "'pending input'",
-            "f\"non-durable store '{session.store.name}'\"",
-            "'subscribed'",
-        }
+    @pytest.mark.asyncio
+    async def test_working_session_reports_its_status(self):
+        runtime = _runtime()
+        session = materialize(runtime.create_session())
 
+        assert runtime.sm._blocked_reason(session) is None
+        _go_working(session)
+        assert runtime.sm._blocked_reason(session) == "status=working"
+        _go_waiting(session)
+        assert runtime.sm._blocked_reason(session) == "status=waiting"
 
-def _blocked_reason_returns(source: str) -> set[str]:
-    """``_blocked_reason`` 里全部 ``return`` 的取值表达式（ast.unparse 形态）。"""
-    tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_blocked_reason":
-            return {
-                ast.unparse(child.value)
-                for child in ast.walk(node)
-                if isinstance(child, ast.Return) and child.value is not None
-            }
-    raise AssertionError("session/manager.py 里找不到 _blocked_reason")
+    @pytest.mark.asyncio
+    async def test_pending_input_is_reported(self):
+        runtime = _runtime()
+        session = materialize(runtime.create_session())
+        try:
+            session.agent._inbox._enqueue(
+                Inbound(message=Message(role="user", content="queued"))
+            )
+            assert runtime.sm._blocked_reason(session) == "pending input"
+        finally:
+            await session.agent.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_non_durable_store_names_the_backend(self):
+        runtime = _runtime()
+        session = materialize(runtime.create_session(backend="memory"))
+
+        assert runtime.sm._blocked_reason(session) == "non-durable store 'memory'"
+
+    @pytest.mark.asyncio
+    async def test_subscribed_session_is_reported(self):
+        runtime = _runtime()
+        session = materialize(runtime.create_session())
+        event_bus.route_attach("client-x", session.session_id)
+        try:
+            assert runtime.sm._blocked_reason(session) == "subscribed"
+        finally:
+            event_bus.route_detach("client-x", session.session_id)
 
 
 class TestHydration:
