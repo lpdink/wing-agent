@@ -16,7 +16,7 @@
 //!
 //! 文案口径：`doc` 照抄 [`crate::config`] 里现有的字段文档注释（英文，已经打磨过的口径），
 //! 新增的 `notes` / `choices[].doc` / `section_doc` 用中文（TUI 的产品语言）。
-//! enum 的 `choices[].value` 与 `default` 都用**小写**拼写（用户文档口径），文件里已写下的值
+//! enum 的 `choices[].value` 与 `default` 都用**小写**拼写（设置文档的口径），文件里已写下的值
 //! 原样输出、靠 `Deserialize` 的大小写不敏感 round-trip。
 
 use ratatui::style::Color;

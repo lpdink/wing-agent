@@ -1998,7 +1998,7 @@ mod tests {
     /// 改一个数要同时改调用方与压力用例，所以把它钉住，让"顺手调大一点"变成一次显式的
     /// 决定。
     ///
-    /// 前六条上限在这里断言，第七条 `MAX_ANCHOR_ROWS = 36` 的断言在
+    /// 图片体积 / 像素 / 张数 / 缓存预算在这里断言；`MAX_ANCHOR_ROWS = 36` 那一类在
     /// `render/markdown/images.rs::the_layout_constants_keep_their_values`。
     #[test]
     fn the_budget_constants_keep_their_values() {

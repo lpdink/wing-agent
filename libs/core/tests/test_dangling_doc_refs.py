@@ -25,7 +25,7 @@ import pytest
 from _support import ABSENT_TREE_ROOTS, REPO_ROOT, git_ls_files
 
 #: 会被整体移走的文档路径（目录带尾斜杠；单篇文档写全名）。只列代码里可能被引用的那些——
-#: 删除集本身更大（同一次提交还删了几份只被人读的 README），它们不需要判据。
+#: 只被人读的 README 不进判据（读者不会顺着代码注释去找它们）。
 #: 报告按文件分组、每文件每条路径一行。
 REMOVED = (
     "docs/dev/",
@@ -56,7 +56,7 @@ GATE_INPUTS = frozenset(
 _HOME_PREFIX = b"~/"
 
 #: 紧跟路径之后出现这些字节，说明命中的不是路径本身（例如 `docs/development`）。
-_CONTINUES = b"_-."
+_CONTINUES = b"_"
 
 
 def _path_absent(target: str, root: Path) -> bool:
@@ -64,7 +64,7 @@ def _path_absent(target: str, root: Path) -> bool:
     return not (root / target.rstrip("/")).exists()
 
 
-def _hits(data: bytes, target: str) -> bool:
+def _mentions(data: bytes, target: str) -> bool:
     """正文里是否有一个**落地**的 `target`（尾斜杠可有可无，`~/` 前缀的配置值不算）。"""
     needle = target.rstrip("/").encode()
     start = 0
@@ -73,7 +73,7 @@ def _hits(data: bytes, target: str) -> bool:
         after = data[index + len(needle) : index + len(needle) + 1]
         if after and (after.isalnum() or after in _CONTINUES):
             continue
-        if data[:index].endswith(_HOME_PREFIX):
+        if data[max(index - len(_HOME_PREFIX), 0) : index] == _HOME_PREFIX:
             continue
         return True
     return False
@@ -86,7 +86,7 @@ def dangling_hits(files: list[tuple[str, bytes]], root: Path = REPO_ROOT) -> lis
     for name, data in files:
         if name in GATE_INPUTS:
             continue
-        hits.extend(f"{name}: {target}" for target in absent if _hits(data, target))
+        hits.extend(f"{name}: {target}" for target in absent if _mentions(data, target))
     return hits
 
 
@@ -180,8 +180,35 @@ def test_scan_reports_each_file_once_per_tree(tmp_path: Path) -> None:
     assert dangling_hits(files, root=tmp_path) == ["a.py: docs/dev/", "a.py: docs/zh/"]
 
 
-def test_renamed_copy_of_this_gate_hits_exactly_the_removed_set() -> None:
-    """整文件豁免的前提：本文件里的路径字面量**恰好**就是清单本身，没有额外的死指针。"""
+def test_renamed_copy_of_this_gate_hits_exactly_the_removed_set(
+    tmp_path: Path,
+) -> None:
+    """整文件豁免的前提：本文件里的路径字面量**恰好**就是清单本身。
+
+    `root` 用空目录（= 清单里每条都缺席），所以这条断言与仓库当前有哪些文本无关。
+    """
     data = Path(__file__).read_bytes()
-    hits = dangling_hits([("renamed_copy.py", data)])
+    hits = dangling_hits([("renamed_copy.py", data)], root=tmp_path)
     assert sorted(hits) == sorted(f"renamed_copy.py: {target}" for target in REMOVED)
+
+
+def test_git_ls_files_treats_a_missing_git_as_not_a_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非仓库（git 返回非零）与没有 git 可执行文件，都走 skip 而不是 error。"""
+    assert git_ls_files(root=tmp_path) is None
+
+    def missing_git(*args: object, **kwargs: object) -> None:
+        raise OSError("git not found")
+
+    monkeypatch.setattr("_support.subprocess.run", missing_git)
+    assert git_ls_files(root=tmp_path) is None
+
+
+def test_gate_inputs_each_hold_a_listed_path(tmp_path: Path) -> None:
+    """豁免不是免检：每个被豁免文件都真的在写清单里的路径，清单过期就要把它摘掉。"""
+    for name in sorted(GATE_INPUTS):
+        data = (REPO_ROOT / name).read_bytes()
+        # 换个不在名单里的名字才扫得到（豁免是按文件名的）。
+        hits = dangling_hits([(f"probe/{name}", data)], root=tmp_path)
+        assert hits, f"{name} 没有写出任何被禁路径，应从 GATE_INPUTS 移除"

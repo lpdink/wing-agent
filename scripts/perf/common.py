@@ -10,7 +10,8 @@
 - §2 suite 的调用形态与已知套件（``ab.SUITE_NAMES``）。
 - §3 suite 单轮输出 JSON，低置信也必须写进 ``meta``（``SuiteOutput``）。
 - §4 指标 id 与单位 ``<suite>.<area>.<case>.<stat>_<unit>``（``UNIT_SUFFIXES``）；
-  各族 id 与 quick 子集以 ``suite_<name>.py`` 的常量为准（``BENCHES[*].quick_cases``）。
+  各族 id 与 quick 子集以 ``suite_<name>.py`` 的常量为准（例如 ``suite_rust.py`` 的
+  ``BENCHES[*].quick_cases``）。
 - §5 A/B 编排与四档判定 flat / improved / watch / regression（``verdict_for``）。
 - §6 ``ab.json`` 顶层字段、``failures[]`` 与退出码（``ab.RunContext``）。
 - §7 评论渲染与「逐轮原始值」折叠块（``report.py``）。
