@@ -706,8 +706,7 @@ impl App {
                 // must-select 命令：参数必须来自候选选择。popup 若被关闭
                 //（如 Esc），重开 popup 而非发送自由文本——消灭未定义请求
                 //（如 /fork 携带未经验证的 uuid）。草稿被整体换回文本：图片
-                // 没有文本形态，因此这条路会丢图（`set_text` 的既定语义，
-                // 见 `docs/dev/tui-input.md` 的「草稿被重写的路径」）。
+                // 没有文本形态，因此这条路会丢图（`set_text` 的既定语义）。
                 if let Some((cmd, _)) = parse_slash_input(&payload.text)
                     && is_must_select_command(cmd)
                 {

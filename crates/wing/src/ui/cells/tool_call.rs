@@ -15,7 +15,7 @@
 //!   Failed    — always truncated to 50 chars
 //!
 //! `AskUserQuestion` has no renderer here on purpose: an ask is drawn by its own
-//! event pair (see `docs/dev/ask.md`), and no cell of this kind is ever built for
+//! event pair, and no cell of this kind is ever built for
 //! it (the projection and the replay both skip it).
 
 use std::time::{Duration, Instant};

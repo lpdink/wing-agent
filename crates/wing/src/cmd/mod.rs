@@ -537,9 +537,8 @@ pub enum Command {
     ///
     /// A `done` is held while that session still has work of its own: as long as
     /// sessions it spawned are running (or are themselves owed a wake-up) the
-    /// completion does not fire — it fires on the first settle instead
-    /// (docs/dev/wake.md §1.2). Questions are never held, and never consume the
-    /// quota.
+    /// completion does not fire — it fires on the first settle instead.
+    /// Questions are never held, and never consume the quota.
     ///
     /// The target defaults to `WING_SESSION_ID` (present in an agent's shell);
     /// outside one, pass `--to <sid>`. One `done` delivery consumes one unit of
@@ -1088,7 +1087,7 @@ fn restore_panic_hook() {
 
 /// Launch TUI: connect to gateway, init terminal, run app.
 ///
-/// 启动前的预检（见 `docs/dev/settings.md` 的 setup mode 一节）：配置不可用时先跑一个
+/// 启动前的预检：配置不可用时先跑一个
 /// **无 session 的 setup 循环**，用户修好并保存后继续走下面与今天逐字相同的启动链。
 /// 配置可用 ⇒ 一个分支都不进。
 async fn run_tui(host: &str, port: u16) -> Result<()> {
@@ -1187,7 +1186,7 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
     // 2. HTTP create session.
     // 血缘：TUI 自己也是被启动的进程——env 里有 `WING_SESSION_ID`（被 agent 拉起，
     // 例如让用户接手对话）就记下创建者；用户自己的 shell 里没有这个变量 = 根会话。
-    // 与 `/new` / stdio / acp 同一口径（docs/dev/session-lineage.md §3）。
+    // 与 `/new` / stdio / acp 同一口径。
     let create_req = wing_api_client::models::CreateSessionRequest {
         workspace: workspace.clone(),
         parent_session_id: common::parent_session_id_from_env(),

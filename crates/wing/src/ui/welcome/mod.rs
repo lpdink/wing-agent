@@ -729,7 +729,7 @@ fn tip_line(tip: &str, palette: &ThemePalette, banded: bool) -> Line<'static> {
 }
 
 /// 把 `/xxx` 形态的词染成 accent（palette 的约定：accent = logo / 命令 / 链接；输入卡的
-/// `❯` 与粘贴 / 图片 chip 也用它，品牌图形与 spinner 另算 —— 见 `docs/dev/tui-input.md`）。
+/// `❯` 与粘贴 / 图片 chip 也用它，品牌图形与 spinner 另算）。
 /// 名牌里若是 dim，命令就成了看不见的字。
 fn with_commands(text: &str, base: Style, cmds: Style) -> Vec<Span<'static>> {
     let flush = |out: &mut Vec<Span<'static>>, word: &mut String, is_cmd: bool| {

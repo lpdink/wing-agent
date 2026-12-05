@@ -618,8 +618,7 @@ async fn run_resident_loop(
                 Some(event) => {
                     // 终态帧（`turn_result` / interrupted 合成帧 / `done` 补的失败帧）
                     // = 本轮结束。兜底帧（`done` 补的那条）在这里就等于「后端把这一轮
-                    // 丢掉了」：stdin 已关闭时按失败码收口（响亮失败，见
-                    // `docs/dev/architecture.md` 的同一族路径 ⑤）。
+                    // 丢掉了」：stdin 已关闭时按失败码收口（响亮失败）。
                     if renderer.handle_event(&event) && policy.on_terminal() {
                         return Ok(renderer.exit_code());
                     }
@@ -803,7 +802,7 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         tracing::warn!("empty prompt in resident mode: skipping the initial send");
         false
     } else {
-        // 没有声明发送方：归属只由 `wing run` 报告（stdio 不承载，见 docs/dev/session-lineage.md）。
+        // 没有声明发送方：归属只由 `wing run` 报告（stdio 不承载）。
         if let Err(e) = http
             .send_message(&session_id, &prompt, args.tool_call_id.clone(), None)
             .await

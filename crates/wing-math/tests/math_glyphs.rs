@@ -8,7 +8,7 @@
 //!    `⊙ ⊕ ⊗ ∘ ∗ ⋆` 两侧各一个空格；`\top` 在上标位置的特例（⊤ → ᵀ）；
 //! 3. **三条支持边界**：不是本步骤要修的功能缺口，而是"刻意不修、现状如此"的行为
 //!    （多环境公式 / 行内 accent / 行内带下标的命名算子），这里钉住现状，免得将来有人
-//!    以为它们是回归。文档登记见 `docs/dev/tui-rendering.md` 第四节「已知边界」。
+//!    以为它们是回归。
 //!
 //! 只用公开 API（`render_inline` / `render_display` / `render_block` / `latex_to_unicode`）。
 
@@ -349,7 +349,6 @@ fn symbol_command_space_is_not_kept_before_a_row_separator() {
 /// 现状登记（N4）：`cases` 的值单元格**不 trim** 首尾空白 —— `matrix` / `array` /
 /// `aligned` 都走 `trim_node`，`layout_cases` 不走，所以源里 `a` 后面的空格会留下来
 /// （`{ a   if  b` 里 `if` 前是 3 个空格），矩阵的同形输入已被 trim。
-/// 见 `docs/dev/tui-rendering.md` 第四节「已知边界」。
 #[test]
 fn cases_cells_keep_trailing_blank_that_matrix_trims() {
     let cases = render_display(r"\begin{cases} a & b \end{cases}", 60).unwrap();
@@ -362,7 +361,6 @@ fn cases_cells_keep_trailing_blank_that_matrix_trims() {
 /// 现状登记（N5）：大括号内写尾随空格会让上标整条回退（`x^{d }` → 源码），因为
 /// `extract_flat_text` 不 trim，`to_superscript_char(' ')` 又是 `None`。三个版本一致、
 /// 非本轮引入 —— 本改动让 `x^{d}` 能渲染后容易误以为"多打一个空格也行"。
-/// 见 `docs/dev/tui-rendering.md` 第四节「已知边界」。
 #[test]
 fn trailing_space_inside_superscript_braces_still_falls_back() {
     assert_eq!(render_inline(r"x^{d }"), None);

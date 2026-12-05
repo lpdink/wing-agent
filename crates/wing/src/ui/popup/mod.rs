@@ -254,7 +254,7 @@ impl ActivePopup {
     /// [`command::session_panel`](crate::ui::popup::command::session_panel)）；这里只回答
     /// 「这个面板此刻是不是那个形状」。
     ///
-    /// 第三个条件是键盘接管的门槛（`docs/dev/tui-input.md` 的可见性口径）：一个高度为 0
+    /// 第三个条件是键盘接管的门槛（可见性口径）：一个高度为 0
     /// 的面板不接管任何键，否则「看起来空闲」的界面按键不响应。
     pub fn session_level_view(&self) -> bool {
         match self {

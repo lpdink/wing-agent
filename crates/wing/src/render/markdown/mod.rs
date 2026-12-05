@@ -17,8 +17,8 @@
 //!
 //! `cargo run -p wing --example render_probe -- <FILE>` renders arbitrary
 //! text through this pipeline (and through `stream::StreamingRender` with
-//! `--chunk`, reconciling the two with `--check`). The debugging workflow and
-//! the list of accepted boundaries live in `docs/dev/tui-rendering.md`.
+//! `--chunk`, reconciling the two with `--check`). The accepted boundaries are
+//! pinned by `tests/stream_render_reconcile.rs` and `tests/stream_render_fuzz.rs`.
 
 pub(crate) mod code_blocks;
 pub mod images;

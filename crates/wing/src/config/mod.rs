@@ -1012,8 +1012,7 @@ mod tests {
     /// Every role is a distinct hue, and distinct *perceptually*: roles that
     /// sit on top of each other defeat the point of splitting them.
     ///
-    /// One exemption is deliberate and documented
-    /// (`docs/dev/tui-rendering.md` 二·八): inline code sits next to `danger`,
+    /// One exemption is deliberate: inline code sits next to `danger`,
     /// because the choice of a rose for literals is the product decision — the
     /// two are told apart by context (prose vs a railed notice line), not by
     /// the swatch.

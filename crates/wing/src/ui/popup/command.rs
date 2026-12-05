@@ -415,8 +415,7 @@ pub struct SessionPanel {
     pub header: LevelHeader,
 }
 
-/// 会话面板的行集 —— **两种形状**，由参数是否为空决定（见
-/// docs/dev/session-lineage.md §4.1）：
+/// 会话面板的行集 —— **两种形状**，由参数是否为空决定：
 ///
 /// - 参数为空 → **层视图**：`query.scope` 那一层的直接子（一行不少，与会话在不在内存
 ///   无关），带 crew 徽章与当前会话标记，层名以标题行给出；

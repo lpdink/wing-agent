@@ -22,8 +22,7 @@ pub(super) fn api_failure(error: &ApiClientError, http_base: &str, what: &str) -
                 .to_string(),
         );
     }
-    // 503 + error=="setup_mode"：settings 端点按 allowlist 不该被守门（见
-    // `docs/dev/settings.md` 的 setup mode 一节），
+    // 503 + error=="setup_mode"：settings 端点按 allowlist 不该被守门，
     // 真出现说明网关状态异常——至少把"网关处于修复模式"这个事实告诉用户。
     if error.is_setup_mode() {
         return (

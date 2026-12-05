@@ -6,8 +6,7 @@
 //! （`git rev-parse`）→ `build_commit` 文件。文件档只为 manylinux 存在：maturin 在
 //! Docker 里构建，宿主 step 的 env 不进容器、镜像也不带 git，另两条路会同时断。
 //! 它排在 git **之后**：一份陈旧的、被 gitignore 藏起来的输入绝不能盖住仓库真实的
-//! HEAD（静默的假 hash 比 `unknown` 危险）。细节见 `docs/dev/architecture.md`
-//! 「构建信息注入」。
+//! HEAD（静默的假 hash 比 `unknown` 危险）。
 
 use std::path::Path;
 

@@ -17,7 +17,7 @@ pub struct SessionInfo {
     pub created_at: Option<DateTime<Utc>>,
     pub template_name: Option<String>,
     pub workspace: Option<String>,
-    /// 创建该会话的父会话 id（血缘：谁创建了我，见 docs/dev/session-lineage.md）；
+    /// 创建该会话的父会话 id（血缘：谁创建了我）；
     /// 根会话（用户直接创建）为 None。**弱引用**：不保证父会话当前可解析。
     /// 缺省 = 根会话（没有父）。
     #[serde(default)]
@@ -725,8 +725,8 @@ pub struct UsageRange {
 /// 10 个计数：全零填充、永不省略、**不含派生值**（命中率 / 工时由消费方算）。
 ///
 /// 某一维度上不可归因的度量也填 0（例如 `group_by=model` 的 `tool_calls`——工具行
-/// 没有 model 列）：「0」在这里的含义是「不可归因」，不是「测得 0」。可归因性表见
-/// `docs/dev/usage.md`；`totals` 永远由独立的全量查询给出，是唯一对账基准。
+/// 没有 model 列）：「0」在这里的含义是「不可归因」，不是「测得 0」。`totals` 永远由
+/// 独立的全量查询给出，是唯一对账基准。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageMeasures {
     /// 桶内有 ≥1 条审计事实（LLM / 工具 / 用户消息）的不同会话数。

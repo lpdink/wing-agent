@@ -27,9 +27,8 @@
 //!   cargo bench --bench image_frame -- 'frame'
 //!   cargo bench --bench image_frame -- 'first_encode'
 //!
-//! The numbers these produce are recorded in `docs/dev/tui-images.md`; the
-//! behavior behind them is pinned by `src/app/tests/images.rs` (there is no
-//! timing assertion anywhere — a threshold would be a flaky test, not a budget).
+//! The behavior behind these numbers is pinned by `src/app/tests/images.rs` (there
+//! is no timing assertion anywhere — a threshold would be a flaky test, not a budget).
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -728,8 +728,7 @@ pub(crate) fn span_for_anchor(anchor: &ImageAnchor, line: usize, column: u16) ->
 mod tests {
     use super::*;
 
-    /// 布局常量的**值**是契约：`docs/dev/tui-images.md` 的「资源上限」表按它们描述
-    /// "一张图最多占多少行"，压力用例按它们断言预算。
+    /// 布局常量的**值**是契约：它们描述"一张图最多占多少行"，压力用例按它们断言预算。
     ///
     /// 那张表的七行里，前六项在 `ui/image/store.rs::the_budget_constants_keep_their_values`，
     /// 第七项 `MAX_ANCHOR_ROWS` 在这里。同处的 `MIN_ANCHOR_ROWS` / `MAX_IMAGE_PATH_CHARS`
