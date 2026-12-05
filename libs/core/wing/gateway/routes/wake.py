@@ -7,8 +7,6 @@ route handler 只做「参数校验 → 调 runtime.wake → 投影」。错误�
 - ``LookupError`` → 404（源 / 目标会话不存在或已归档；cancel 的 id 不存在）；
 - ``ValueError`` → 400（kind / spec / on_events / 自指 / times 组合非法）；
 - ``WakeUnavailableError`` → 503（``wing.db`` 不可用，唤醒整体未武装）。
-
-产品语义见 ``docs/dev/wake.md``。
 """
 
 from __future__ import annotations

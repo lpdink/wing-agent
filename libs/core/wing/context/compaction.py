@@ -150,7 +150,7 @@ def parse_last_user_slot(content: str) -> str | None:
     定界符包含模板自己补的那对换行（见 `_compact_block`），块内字节**原样**返回——首尾空白
     与缩进都是原话的一部分，跨轮继承因此与首次写入逐字节一致。
 
-    其余块一律不解析：文件清单随本轮区间替换、不继承（见 docs/dev/compaction.md）。
+    其余块一律不解析：文件清单随本轮区间替换、不继承。
     块缺失 / 内容为空 → ``None``（老节点因此自然退化）。
 
     止于**最后一个**闭合标签（贪婪）：原话里行首出现 ``</last-user-message>`` 时，
@@ -276,7 +276,7 @@ def pick_cut(messages: list[Message], *, measured_end: int | None) -> int:
     ``prompt_tokens`` 的 assistant 的窗口下标。它的度量只覆盖**它之前**的窗口：不含它
     自己的 reasoning / content / tool_calls，也不含其后的工具结果与本轮输入。压缩区间
     严格取它之前，多压一条就超出了这次测量的边界——压缩请求会比"被上游接受过的那份
-    前缀"更大，换入后的保留区也随之被那段吃掉。判据全文见 `docs/dev/compaction.md` §2。
+    前缀"更大，换入后的保留区也随之被那段吃掉。
 
     ``measured_end is None``：一条可信 usage 都没有（阈值按本地估算）——估算覆盖整个
     窗口，切点取整窗末端；末尾那条 user 消息除外（本轮输入，原话留在链上，节点正文的

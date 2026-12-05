@@ -1,7 +1,7 @@
 """
 Logging for the wing backend.
 
-Policy (kept in sync with the TUI frontend, see docs/dev/config-logging.md):
+Policy (kept in sync with the TUI frontend):
 
 - One file per **local** calendar day: ``wing_YYYY-MM-DD.log`` under
   ``$WING_HOME/core/logs/`` (default ``~/.wing/core/logs/``), opened in
@@ -53,9 +53,9 @@ class LogContext(Protocol):
     """日志关联标识的只读视图（``session_id`` / ``request_id``）。
 
     实现方是 ``wing.request_context.RequestContext``——logger 住 L0、request
-    上下文住 L2，分层规则不允许反向 import（见 docs/dev/backend-layout.md
-    §6），因此这里只声明**结构化契约**，接线由组合根完成：``gateway/cli.py``
-    把 ``get_request_context`` 交给 :func:`setup_logger`，formatter 在**每条
+    上下文住 L2，分层规则不允许反向 import（`test_layering.py`），因此这里只声明
+    **结构化契约**，接线由组合根完成：``gateway/cli.py`` 把 ``get_request_context``
+    交给 :func:`setup_logger`，formatter 在**每条
     记录格式化时**（= 调用方协程上下文里）读取，无需把 id 传过来传过去。
     """
 

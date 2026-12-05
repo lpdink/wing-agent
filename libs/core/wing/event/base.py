@@ -81,9 +81,8 @@ class SessionInfo(BaseModel):
     缺省，展示层自行回落（展示名 → 调用名 → 引用词）。身份仍是 ``model_id``，
     展示名只是素材。
 
-    parent_session_id：创建者会话 id（血缘：谁创建了我，见
-    docs/dev/session-lineage.md）。根会话（用户直接创建）为 None。**弱引用**：
-    不保证父会话当前可解析（幽灵父由展示层降级为根），也不参与任何门禁。
+    parent_session_id：创建者会话 id（血缘：谁创建了我）。根会话（用户直接创建）为 None。
+    **弱引用**：不保证父会话当前可解析（幽灵父由展示层降级为根），也不参与任何门禁。
 
     last_turn_end / last_turn_subtype：最近一次收口轮次的结束时刻（本地 naive
     ISO）与该轮 subtype（``success`` / ``error_during_execution`` /

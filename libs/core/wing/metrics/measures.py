@@ -4,8 +4,8 @@
 
 ``Measures`` 是**唯一的度量词表**：10 个整数、缺省 0、永不省略。“缺省 0”不是
 “测量得 0”的同义词——某一维度上不可归因的度量也填 0（例如工具行没有 model 列，
-所以 ``group_by=model`` 的 ``tool_calls`` 恒为 0）。可归因性表见
-``docs/dev/usage.md``；``totals`` 永远由独立的全量查询算出，是唯一的对账基准。
+所以 ``group_by=model`` 的 ``tool_calls`` 恒为 0）。``totals`` 永远由独立的全量查询
+算出，是唯一的对账基准。
 
 不做派生值：命中率 = ``cached_tokens / prompt_tokens``、工时 = ``llm_time_ms +
 tool_time_ms`` 一律由消费方算（与全仓既有口径一致——线格式不放派生值）。

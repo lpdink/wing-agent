@@ -149,8 +149,7 @@ class ContextManager:
         # resume/重建 agent 时新 CM 走 init 路径（_declared_initialized=False）
         # 直接采用当前可执行集，不会误触热切换注入 reminder。代价是「热切换
         # 工具后又重启」会改变 tools 声明（前缀碎裂一次）——远程工具与动态
-        # 工具切换尚无系统化设计，先按最简单语义处理（已知限制，见
-        # docs/dev/architecture.md）。
+        # 工具切换尚无系统化设计，先按最简单语义处理（已知限制）。
         self._declared_initialized: bool = False
 
     @property

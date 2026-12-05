@@ -6,7 +6,7 @@ Route handler 只做：参数校验 → 调 ``service`` → 投影协议模型 /
 错误映射：``WorkspaceError`` → ``HTTPException``，由 app 级 exception handler 统一
 输出 ``ErrorResponse`` 形状（error / detail 与其它端点一致）。
 
-鉴权 / 限幅 / 符号链接等语义见 ``service.py`` 与 ``docs/dev/http-api.md``。
+鉴权 / 限幅 / 符号链接等语义见 ``service.py``。
 """
 
 from __future__ import annotations

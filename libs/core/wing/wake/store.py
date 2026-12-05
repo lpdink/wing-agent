@@ -323,7 +323,7 @@ class WakeStore:
 
         这张图是 ``done`` 静息判据的输入（``wing/wake/quiescence.py``）：``source`` 收口会
         叫醒 ``target``，所以「谁欠谁一次叫醒」是一条持久事实，不必再读会话树。扫描量 =
-        ``state='active'`` 的行数（``wake_trigger`` 只增不删，见 ``docs/dev/wake.md`` §9），
+        ``state='active'`` 的行数（``wake_trigger`` 只增不删），
         挂在每一次 ``turn_result`` 上——行数上千时该考虑保留期或 ``(state, kind)`` 索引。
 
         ``exclude`` 是本进程**已 stalled** 的 id（与 :meth:`due_timers` 同款）：那条线不会

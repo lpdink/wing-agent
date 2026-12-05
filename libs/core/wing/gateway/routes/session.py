@@ -669,7 +669,7 @@ async def session_cache(
         20, ge=1, le=200, description="forks / calls 各返回多少条（新→旧，1..200）"
     ),
 ) -> SessionCacheResponse:
-    """缓存账本报告（字段语义见 ``docs/dev/cache-accounting.md``）。
+    """缓存账本报告。
 
     只读观察面：账本由 LLM 调用路径 best-effort 写进进程级 `wing.db`，本端点**不水
     合**会话（解析一次会话真名 + 按会话键查库）。会话不存在 / 已归档 / 没有行 →

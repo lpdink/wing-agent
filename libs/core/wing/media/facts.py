@@ -84,7 +84,7 @@ def is_apple_cgbi_png(data: bytes) -> bool:
     而不是误报"头部截断或损坏"。
 
     刻意**不**尝试解析 CgBI 的尺寸：其字节序是 Apple 私有约定，没有可验证的
-    规范来源（见 docs/dev/media-images.md「已知边界」）。只识别、不解析。
+    规范来源。只识别、不解析。
     """
     return data.startswith(_PNG_SIG) and data[12:16] == b"CgBI"
 

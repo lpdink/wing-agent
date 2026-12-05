@@ -13,7 +13,7 @@
 
 ``Measures`` 的 10 个整数**永远全在**（全零填充、永不省略）。某个维度上不可归因的
 度量也填 0（例如 ``group_by=model`` 的 ``tool_calls``——工具行没有 model 列）：
-可归因性表见 ``docs/dev/usage.md``，``totals`` 永远由独立的全量查询给出。
+``totals`` 永远由独立的全量查询给出。
 """
 
 from __future__ import annotations

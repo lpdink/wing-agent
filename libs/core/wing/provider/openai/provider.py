@@ -246,8 +246,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         # prompt_cache_key（显式缓存模式）：key 来自调用方注入的会话 id
         # （缓存亲和的存量行为，option 缺省即不下发）。
         # 已知限制：key 是**本会话**的 session id——fork 出的子会话用自己的
-        # id，若上游按 key 隔离缓存，父→子无法复用同一前缀的缓存块
-        # （见 docs/dev/architecture.md「压缩与缓存哲学」的已知边界）。
+        # id，若上游按 key 隔离缓存，父→子无法复用同一前缀的缓存块。
         if self.explicit_cache_mode and options.session_id:
             body["prompt_cache_key"] = options.session_id
 

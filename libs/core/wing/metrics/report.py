@@ -9,7 +9,7 @@
   ``parent_session_id``；目录里没有的会话按 ``me`` 计（不知道就当是自己开的）；
 - ``session`` / ``workspace`` / ``agent``：都来自 per-session 聚合，按桶相加；
 - ``model`` / ``tool``：只有一边的度量可归因（工具行没有 model 列、模型行没有工具名），
-  另一边恒为 0——可归因性表见 ``docs/dev/usage.md``。
+  另一边恒为 0。
 
 ``totals`` 永远由独立的全量查询给出（不依赖被 ``limit`` 截断的行），因此消费方的
 TOTAL 行永远可对账；行和 ≠ totals 只发生在「不可归因」与「被截断」两种情形。

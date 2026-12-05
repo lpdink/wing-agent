@@ -3,7 +3,7 @@
 投递到 target 的是一条**普通用户消息**：目标会话照常把它当输入处理（开着 TUI 的会话会把它渲染成
 用户消息，因为投递带了 ``request_id``）。信封只负责「一眼看懂发生了什么 + 下一条命令怎么拼」。
 
-三种形态（契约见 ``docs/dev/wake.md``）：
+三种形态：
 
 - done：source 收口（任意 subtype）；
 - ask：source 提问（带 ``tool_call_id``，回答必须定向回那一个 waiter）；

@@ -392,7 +392,7 @@ class WakeService:
         self._scheduler.notify()
 
     async def recover_missed(self) -> int:
-        """重启恢复：处理启动时已经错过的 timer（详见 ``docs/dev/wake.md``）。
+        """重启恢复：处理启动时已经错过的 timer。
 
         - 一次性（``in`` / ``at``）：立刻补发一次，然后 ``done``；
         - 周期型（``every`` / ``daily``）：**不补发**，从 now 重新对齐下一次。

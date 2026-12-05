@@ -257,7 +257,6 @@ class ProviderConfig(BaseModel):
             "排队时长计入 timeout_first_chunk（它包住整个响应头请求），超过即按首块超时失败并重试。\n"
             "默认 2000：1000 会话同时生成时池不再是限制，过载留给 CPU（p99 变长）而不是在池里"
             "排队后按首块超时失败——httpx 的 100 会让第 101 个并发调用卡满 timeout_first_chunk。"
-            "实测见 docs/dev/capacity.md §3.1。"
         ),
         apply=ApplyScope.HOT,
         default=2000,
