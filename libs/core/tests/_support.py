@@ -48,20 +48,22 @@ from wing.store.file import FileMessageLog
 REPO_ROOT = Path(__file__).resolve().parents[3]
 """仓库根：`libs/core/tests/<this>.py` 上溯三级。仓库级门禁（文档 / 脚本 / Makefile）用它定位。"""
 
-#: 会被**整棵**移走的文档树根（最小文本状态下它们整体缺席）。两个门禁共用这份知识：
-#: `test_docs_links.py` 拿它判 markdown 链接的落点，`test_dangling_doc_refs.py` 拿它约束
-#: 代码里路径指针的判据——两边都改时必须一起改。
+#: 会被**整棵**移走的文档树根（最小文本状态下它们整体缺席）：markdown 链接门禁拿它判落点，
+#: 代码路径指针门禁拿它约束判据。改这一份等于同时改两处判据。
 ABSENT_TREE_ROOTS = frozenset({"docs", ".agents"})
 
 
-def git_ls_files(*patterns: str) -> list[str] | None:
+def git_ls_files(*patterns: str, root: Path = REPO_ROOT) -> list[str] | None:
     """`git ls-files` 的仓库相对名；不是 git checkout（没有 git / 不是仓库）时返回 None。"""
-    result = subprocess.run(
-        ["git", "ls-files", "-z", *patterns],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", *patterns],
+            cwd=root,
+            capture_output=True,
+            check=False,
+        )
+    except OSError:  # 没有 git 可执行文件
+        return None
     if result.returncode != 0:
         return None
     return result.stdout.decode(errors="surrogateescape").split("\0")
