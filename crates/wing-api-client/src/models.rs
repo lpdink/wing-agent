@@ -625,7 +625,7 @@ pub struct CacheForkDetail {
     pub sha_after: Option<String>,
 }
 
-/// 一次**可点名**的前缀分叉（契约 §4 的 `fork` + 读取侧派生的 `blame`）。
+/// 一次**可点名**的前缀分叉（契约的 `fork` + 读取侧派生的 `blame`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheFork {
     /// 本次调用的时间戳（本地 naive ISO，毫秒）。
@@ -652,7 +652,7 @@ pub struct CacheFork {
     /// 这次分叉丢掉的 token（估算值，展示必须带 `≈`）；无参照 → None。
     #[serde(default)]
     pub tokens_lost: Option<i64>,
-    /// 最近一条调用（分叉的对照侧）fork 点之后的段数（契约 §4 的 `len(C) - k`）。
+    /// 最近一条调用（分叉的对照侧）fork 点之后的段数（契约的 `len(C) - k`）。
     #[serde(default)]
     pub segments_affected: i64,
     #[serde(default)]
@@ -1168,7 +1168,7 @@ pub struct ToolsListResponse {
 // 镜像 Python `wing.gateway.protocol.settings`（已冻结）。两条不变量贯穿本节：
 //
 // 1. **前向兼容**：未知 enum 值落 `Unknown(String)`（原样保留拼写，反序列化永不失败）；
-//    多余字段一律忽略（绝不用 `deny_unknown_fields`）；可选字段缺失时按 §9 声明的默认值补齐。
+//    多余字段一律忽略（绝不用 `deny_unknown_fields`）；可选字段缺失时按协议声明的默认值补齐。
 //    网关与 TUI 各自升级（`pip install -U` 了后端但没换二进制，或反过来）都必须能用。
 // 2. **值形状照抄**：`values` / `document` / `default` 是任意 JSON（`serde_json::Value`），
 //    其余字段一律 typed——不给下游留"这里是啥"的悬念。
@@ -1277,14 +1277,14 @@ wire_enum! {
 }
 
 impl Default for ApplyScope {
-    /// 镜像 §9 的 `apply: ApplyScope = ApplyScope.HOT`（缺键时的默认）。
+    /// 镜像协议的 `apply: ApplyScope = ApplyScope.HOT`（缺键时的默认）。
     fn default() -> Self {
         Self::Hot
     }
 }
 
 wire_enum! {
-    /// 密文在磁盘上的三态（镜像 §7.5）。前端据此渲染 `•••••••• ab12` / `(empty)` / `(not set)`。
+    /// 密文在磁盘上的三态（镜像协议）。前端据此渲染 `•••••••• ab12` / `(empty)` / `(not set)`。
     pub enum SecretPresence {
         /// 键在文档里且值非空
         Set => "set",
@@ -1306,7 +1306,7 @@ pub struct SettingChoice {
 
 /// 设置目录里的一棵树节点（镜像 Python `SettingNode` / 协议 `SettingNodeProto`）。
 ///
-/// `path` 是规范地址（§5.2 文法）：catalog 里用 `[]` 表示元素模板
+/// `path` 是规范地址（规范路径文法）：catalog 里用 `[]` 表示元素模板
 /// （`providers[].models[].id`），文档 / problems / changed 里用具体下标
 /// （`providers[0].models[2].id`）。寻址见 [`SettingNode::node_at`]。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1414,12 +1414,12 @@ pub struct SettingNode {
     pub value_hint: Option<String>,
 }
 
-/// `bool` 字段的缺省为 `true`（§9 的 `editable: bool = True`）。
+/// `bool` 字段的缺省为 `true`（协议里的 `editable: bool = True`）。
 fn default_true() -> bool {
     true
 }
 
-/// 规范路径的一步（§5.2 文法：`segment := name | name "[" idx "]" | name "[]"`）。
+/// 规范路径的一步（文法：`segment := name | name "[" idx "]" | name "[]"`）。
 ///
 /// `Key` 与它的下标总成对出现：下标属于**前一个** `Key`（`a[0].b` → `Key("a"), Index(0), Key("b")`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1434,7 +1434,7 @@ pub enum PathStep {
 }
 
 impl SettingNode {
-    /// 按规范路径查节点（§5.2 文法：`a.b` / `a[i].b` / `a[].b`）。
+    /// 按规范路径查节点（文法：`a.b` / `a[i].b` / `a[].b`）。
     ///
     /// - 根节点的 `key` 是**可选**前缀：`config.gateway.port` 与 `gateway.port` 等价
     ///   （仅当首段不命中任何子节点、且等于本节点的 `key` 时吃掉它）；
@@ -1555,7 +1555,7 @@ impl SettingNode {
 
 /// 解析规范路径；文法之外的输入返回 `None`。
 ///
-/// 这是 §5.2 文法的 Rust 侧实现（Python 侧是 `document.py` 的同名函数）：catalog 寻址
+/// 这是规范路径文法的 Rust 侧实现（Python 侧是 `document.py` 的同名函数）：catalog 寻址
 /// （[`SettingNode::node_at`]）与前端路径工具共用它，避免第二份实现漂移。
 ///
 /// 空串是合法路径（= 根自己）。`[i]` 必须是**非负十进制整数**：没有符号位（`a[+1]` / `a[-1]`
@@ -1582,7 +1582,7 @@ pub fn parse_path(path: &str) -> Option<Vec<PathStep>> {
             None => {}
             Some("") => steps.push(PathStep::Element),
             Some(raw) => {
-                // §5.2 的下标是**非负十进制整数**，没有符号位：`usize::from_str` 会接受
+                // 规范路径的下标是**非负十进制整数**，没有符号位：`usize::from_str` 会接受
                 // 前导 `+`（`a[+1]`），而 Python 侧按 `str.isdigit()` 会拒 —— 两边同口径。
                 // 溢出仍由 `parse` 的 `Err` 兜住。
                 if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -1595,7 +1595,7 @@ pub fn parse_path(path: &str) -> Option<Vec<PathStep>> {
     Some(steps)
 }
 
-/// `name := [A-Za-z_][A-Za-z0-9_]*`（§5.2）。
+/// `name := [A-Za-z_][A-Za-z0-9_]*`（文法）。
 fn is_path_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
@@ -1642,7 +1642,7 @@ pub struct SettingsSchemaResponse {
 
 /// 一条配置问题（镜像 Python `ConfigProblem`）。
 ///
-/// `kind` 保持裸字符串（§9 就是 `kind: str`）：种类只用于展示与排序，**未知种类必须容忍**
+/// `kind` 保持裸字符串（协议就是 `kind: str`）：种类只用于展示与排序，**未知种类必须容忍**
 /// ——枚举化会多一个 fallback 变体而无消费者。已知种类见 `ProblemKind`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingProblem {
@@ -1704,7 +1704,7 @@ pub struct SettingsStatusResponse {
 pub struct SettingsSetRequest {
     /// 保存基线指纹。`None` ⇒ **不做并发检查**（CLI `--force` 的路径）。
     ///
-    /// 注意：`None` 会显式序列化成 `"base": null`（不省键）——§9 的 `base: str | None`
+    /// 注意：`None` 会显式序列化成 `"base": null`（不省键）——协议的 `base: str | None`
     /// 没有默认值，省键会被 pydantic 判 422。
     pub base: Option<String>,
     /// 稀疏文档（密文三态：`null` = 保留现值 / 字符串 = 设为该值 / 缺键 = 不被覆盖）。
@@ -2214,7 +2214,7 @@ mod settings_tests {
     use serde_json::Value;
     use serde_json::json;
 
-    /// 全字段节点：§5.1 的**每个**字段都显式给出。
+    /// 全字段节点：**每个**字段都显式给出。
     ///
     /// 用它做「输入 ↔ 结构」的逐值 round-trip——键全在场时，解码 → 编码必须与输入
     /// **逐值相等**，这是"没有漏字段 / 没有改名 / 没有默认值污染"的机器证据。
@@ -2460,8 +2460,8 @@ mod settings_tests {
         assert!(node.min_length.is_none() && node.min_items.is_none() && node.max_items.is_none());
         assert!(node.choices.is_empty() && node.pattern.is_none());
         assert!(!node.secret);
-        assert_eq!(node.apply, ApplyScope::Hot, "§9: apply 缺省 = hot");
-        assert!(node.editable, "§9: editable 缺省 = true");
+        assert_eq!(node.apply, ApplyScope::Hot, "apply 缺省 = hot");
+        assert!(node.editable, "editable 缺省 = true");
         assert!(node.deprecated.is_none() && node.section.is_none() && node.section_doc.is_none());
         assert!(node.children.is_empty() && node.element.is_none() && node.variants.is_none());
         assert!(node.summary_fields.is_empty() && node.value_hint.is_none());
@@ -3024,7 +3024,7 @@ mod settings_tests {
             json!({"base": "sha256:abc", "document": {"gateway": {"port": 32523}}})
         );
 
-        // base=None 必须显式写成 null（省键会被 §9 的 `base: str | None` 判 422）
+        // base=None 必须显式写成 null（省键会被协议的 `base: str | None` 判 422）
         let forced = SettingsSetRequest {
             base: None,
             document: json!({}),

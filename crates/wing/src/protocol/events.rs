@@ -1322,7 +1322,7 @@ mod tests {
         }
     }
 
-    /// 缓存账本探针的三个可选字段（契约 §5）：带字段的帧可读，缺字段的旧帧照样解码成功。
+    /// 缓存账本探针的三个可选字段（契约）：带字段的帧可读，缺字段的旧帧照样解码成功。
     #[test]
     fn deserialize_llm_call_metrics_with_and_without_the_cache_fields() {
         let with_cache = r#"{

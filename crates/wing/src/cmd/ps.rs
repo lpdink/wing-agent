@@ -1419,7 +1419,7 @@ mod tests {
         );
     }
 
-    /// pin 分层（文档 §4）：pin 的**根**整棵上浮；pin 的**子**只在兄弟组里
+    /// pin 分层：pin 的**根**整棵上浮；pin 的**子**只在兄弟组里
     /// 排前，不提升父节点。
     #[test]
     fn tree_rows_float_a_pinned_root_with_its_subtree() {
