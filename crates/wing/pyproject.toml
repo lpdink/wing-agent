@@ -21,7 +21,7 @@ Homepage = "https://github.com/lpdink/wing-agent"
 Repository = "https://github.com/lpdink/wing-agent"
 Issues = "https://github.com/lpdink/wing-agent/issues"
 Changelog = "https://github.com/lpdink/wing-agent/releases"
-Documentation = "https://github.com/lpdink/wing-agent/blob/develop/AGENTS.md"
+Documentation = "https://github.com/lpdink/wing-agent"
 
 [build-system]
 requires = ["maturin>=1.9.3,<2.0"]
