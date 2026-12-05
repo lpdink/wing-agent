@@ -32,14 +32,14 @@ node_modules/
 .DS_Store
 Thumbs.db
 
-# 覆盖率产物（pytest-cov / cargo-llvm-cov / 增量门禁；见 docs/dev/coverage.md）
+# 覆盖率产物（pytest-cov / cargo-llvm-cov / 增量门禁）
 .coverage
 .coverage.*
 htmlcov/
 coverage-python.json
 coverage-rust.json
 coverage-rust.lcov
-# 集成（probe）覆盖率：单侧产物 + A/B 对比载荷（见 docs/dev/coverage.md）
+# 集成（probe）覆盖率：单侧产物 + A/B 对比载荷
 coverage-probe.json
 probe-coverage-ab.json
 patch-python.json

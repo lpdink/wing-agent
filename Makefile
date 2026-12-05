@@ -1,17 +1,16 @@
 .PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-eventbus-scale test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
 
-# ── README 演示素材 ───────────────────────────────────────────
+# ── 演示素材（GIF / 录屏）─────────────────────────────────────
 
 # 真 TUI + 假 Provider（剧本）的确定性回放：tmux 抓真彩屏幕 → asciinema cast →
-# 重录 README 的 hero（剧情回放），渲染后发布到 readme-assets 这个 rolling release
-# （URL 不变；速度演示那 4 张要单独跑，配方见 scripts/demo/README.md）。cast 与静态图
-# 落在 target/demo/。
+# 渲染后发布到 readme-assets 这个 rolling release（URL 不变；速度演示那 4 张要单独
+# 跑）。cast 与静态图落在 target/demo/。
 demo:
 	uv run python scripts/demo/record.py --release
 
 # ── 容量阶梯扫描（手工、单机串行）───────────────────────────
 # 阶梯扫描 N 个并发活跃会话，采网关侧 CPU / RSS / fd / 投递延迟。读数是机器相关的，
-# 因此只做手工测量；口径、产物与已知边界见 scripts/capacity/README.md。
+# 因此只做手工测量。
 # fd 软限先抬（每个会话约 4 个 fd）：抬不动时 run.py 会带可行动的错误退出，
 # 而不是跑到一半 EMFILE 后产出一张好看的空表。
 # 参数默认值只有一处（cli.py / shapes.py），旗标一律经 CAPACITY_ARGS 透传，
@@ -100,10 +99,10 @@ test-python-html:
 		$(PYTEST_WORKER_ARGS)
 
 # 确定性集成测试（假 Provider + 临时 WING_HOME，离线、无外部 API key）。
-# 场景见 libs/wing-probe/scenarios/，说明见 docs/dev/probe-testing.md。
+# 场景见 libs/wing-probe/scenarios/。
 #
 # xdist 按文件派发（--dist loadfile），worker 默认取 1.5×核数且上限 32。
-# 依据见 docs/dev/probe-testing.md「为什么敢并行」。用 PROBE_WORKERS 覆盖。
+# 用 PROBE_WORKERS 覆盖。
 # WING_TEST_SERIAL=1（排查并发干扰的逃生舱）也归串行——只关组间并行等于没关。
 # 解析成 1 时不传 -n/--dist：逃生舱要的是原样的串行，不是"xdist 里只开一个 worker"。
 PROBE_WORKERS ?= $(shell if [ -n "$(WING_TEST_SERIAL)" ] && [ "$(WING_TEST_SERIAL)" != "0" ]; then echo 1; else n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); w=$$((n + n / 2)); [ "$$w" -gt 32 ] && w=32; echo $$w; fi)

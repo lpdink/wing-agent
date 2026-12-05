@@ -1,6 +1,6 @@
 name: PR Title
 
-# PR 标题门禁：`type(scope): description` + 全英文（禁 CJK）。规则见 AGENTS.md「提交信息」。
+# PR 标题门禁：`type(scope): description` + 全英文（禁 CJK）。规则见 AGENTS.md「开发」。
 # 独立于 ci.yml 的 workflow：标题变更（edited）与代码推送是两条生命周期，互不牵连；
 # 本项也适合单独设为必需检查（分支保护里勾 "Check PR title"）。
 on:

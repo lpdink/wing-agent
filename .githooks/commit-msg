@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""commit-msg 钩子：commit message 的形态契约（规则见 AGENTS.md「提交信息」）。
+"""commit-msg 钩子：commit message 的形态契约（规则见 AGENTS.md「开发」）。
 
 两条检查，一起报告：
 
@@ -125,7 +125,7 @@ def main():
 
     print("", file=sys.stderr)
     print(
-        "❌ 提交信息不合约定（AGENTS.md「提交信息」）：commit message 一律英文，"
+        "❌ 提交信息不合约定（AGENTS.md「开发」）：commit message 一律英文，"
         "首行格式与长度按下面的规则。",
         file=sys.stderr,
     )
