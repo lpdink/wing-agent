@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """capacity 的入口微基准：把「一帧事件在网关里要花多少 CPU」拆成可复现的 case。
 
-`docs/dev/capacity.md` §6.5 用本脚本测量现行事件通路。
 它**只**测事件通路（上游 SSE 帧 → 解析 → 事件对象 → 广播 → WS 出网）的每事件 CPU；
 每轮固定成本（上下文装配 / 落盘 fsync / 审计 INSERT / 整段序列化）不在本文件里，
 那是另一条测量轴，随**轮次频率**变化。
@@ -15,7 +14,7 @@ case：
     egress    每事件的 `create_task` + `wait_for(ws.send_text)`（真 uvicorn + starlette WS）。
     all       上面四个 + 目标档预算表（µs/事件 → 折合多少核）。
 
-口径（与 `docs/dev/capacity.md` §6 一致）：
+口径：
 
 - 一律 `time.process_time()`（进程 CPU，不含阻塞等待）。上游（假 Provider）与出口的接收端
   都跑在**子进程**里，它们的 CPU 不进读数——与真实部署里「模型服务在另一个进程/另一台机器」同形。
@@ -1004,7 +1003,7 @@ def _print_budget(budget: dict[str, Any]) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="capacity 的入口微基准（docs/dev/capacity.md §6 的数字复现路径）",
+        description="capacity 的入口微基准（每事件 CPU 的数字复现路径）",
     )
     parser.add_argument(
         "--case",

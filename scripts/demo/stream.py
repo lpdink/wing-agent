@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """速度演示的假 Provider：把语料按目标 tok/s 灌进 TUI（OpenAI 兼容，stdlib only）。
 
-它回答的是另一个问题：**TUI 在高速流下什么观感**（README「Built for machine speed」
-那一节的 GIF 与延迟数字）。剧情是假的、速度是真的：
+它回答的是另一个问题：**TUI 在高速流下什么观感**（录屏 GIF 与延迟数字都由它灌料）。
+剧情是假的、速度是真的：
 
 * **不看请求内容**：每次请求从语料游标往后取一段，先 ``reasoning_content`` 再
   ``content``，永不发 tool_calls；
@@ -40,7 +40,7 @@ from corpus import build_corpus
 #: 与主流 provider 的量级一致：一个 token 平均 2.83 个字符（fast-stream 实测口径）。
 DEFAULT_CPT = 2.83
 #: 每帧携带的 token 数。1 = 一 token 一帧：和真 provider 同形，也是渲染的最坏情形
-#: （3000 tok/s ⇒ 3000 帧/s，latency.py 与 README 的数字都按这个口径）。
+#: （3000 tok/s ⇒ 3000 帧/s，latency.py 的数字按这个口径）。
 DEFAULT_CHUNK_TOKENS = 1
 #: 首帧前的等待：真模型有 ttft，底栏会显示它。放在**响应头之前**——网关的 ttft
 #: 口径是"发请求 → 收到响应头"，放在头之后会让底栏显示 1ms，一眼假。

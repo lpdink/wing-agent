@@ -174,7 +174,7 @@ def block(result: Verdict) -> dict[str, Any]:
 
 
 def evaluate_run(run: Mapping[str, Any]) -> list[Verdict]:
-    """对 ``run.json`` 的每个档位求判据（纯函数：报告与落盘各调一次，见 README）。"""
+    """对 ``run.json`` 的每个档位求判据（纯函数：报告与落盘各调一次）。"""
     levels = run.get("levels") or []
     meta = run.get("meta") or {}
     ulimit_n = (meta.get("host") or {}).get("ulimit_n")
@@ -334,7 +334,7 @@ def _unjudged_criteria(
       那里没有「本该有的样本」。
 
     与 ``low_confidence`` 分开：这一档的读数**没有被判定为污染**，只是少了一条判据。
-    报告不得把这句话读成「读数是干净的」——那是另一件事，见 README。
+    报告不得把这句话读成「读数是干净的」——那是另一件事。
     """
     out: list[str] = []
     if baseline is not None and _turn_boundaries(record, baseline):

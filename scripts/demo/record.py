@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Record the README demos: real TUI in tmux → screen frames → cast → GIF/PNG.
+"""Record the demo assets: real TUI in tmux → screen frames → cast → GIF/PNG.
 
-    # ① 剧情回放（README 顶部 hero）：假 Provider 按剧本吐工具调用
+    # ① 剧情回放（hero）：假 Provider 按剧本吐工具调用
     uv run python scripts/demo/record.py
 
     # ② 速度演示（渲染性能那一节）：同一份语料按不同 tok/s 灌进来（96 列是为了让
-    #    状态栏那栏累积 token 让出去，见 scripts/demo/README.md）
+    #    状态栏那栏累积 token 让出去）
     uv run python scripts/demo/record.py --serve stream.py --serve-arg=--tps=3000 \
         --serve-arg=--usage-every=1 --seconds 8 --cols 96 --rows 24 --fps 10 \
         --fps-cap 10 --name speed-3000 --release
@@ -22,7 +22,7 @@ Pipeline
 
 收尾方式两种：剧情模式等「剧本耗尽 + 会话回 idle」，速度模式按 ``--seconds`` 计时。
 
-``font_size`` 与 ``cols`` 直接决定成图宽度（``cols × 0.6 × font_size`` px）：README
+``font_size`` 与 ``cols`` 直接决定成图宽度（``cols × 0.6 × font_size`` px）：
 正文显示宽度约 880px，成图别离太远，否则 GitHub 会把它压糊。
 
 依赖：tmux、``agg``（首次运行自动下到 ``target/demo-tools/``，``$DEMO_AGG`` 可覆盖）、
@@ -107,7 +107,7 @@ SPEED_EXPECT = (" t/s ", "walk me through", "job queue")
 
 @dataclass
 class Config:
-    """一次录制用到的全部旋钮（默认 = README 顶部的剧情 hero）。"""
+    """一次录制用到的全部旋钮（默认 = 剧情 hero）。"""
 
     # ── 画面 ──────────────────────────────────────────────────────
     cols: int = 130
@@ -137,7 +137,7 @@ class Config:
     name: str = "demo"  # 产物基名：<name>.gif / <name>.cast
     #: 必须在某一帧里出现的内容（坏录制的守门；见 main 里的用法）。
     expect: tuple[str, ...] = ()
-    #: 录完传一份到 rolling release（README 的图从这里来）。
+    #: 录完传一份到 rolling release（发布出去的图从这里来）。
     publish: bool = False
     stills: list[tuple[str, str]] = field(default_factory=lambda: list(STILLS))
 
@@ -356,11 +356,11 @@ def _agg_triple() -> str:
     return AGG_TARGETS.get((platform.system(), platform.machine()), "")
 
 
-#: README 里的 GIF 挂在同一个 rolling release 上：同名资产用 --clobber 覆盖，URL 不变，
+#: 发布出去的 GIF 挂在同一个 rolling release 上：同名资产用 --clobber 覆盖，URL 不变，
 #: 也就不必把几 MB 的二进制塞进 git 历史。
 RELEASE_TAG = "readme-assets"
 RELEASE_NOTES = (
-    "Automatically published GIFs used by the README (see `scripts/demo/`).\n\n"
+    "Automatically published GIFs produced by `scripts/demo/`.\n\n"
     "Assets are re-uploaded to this tag with `--clobber`, so the raw URLs stay stable.\n"
     "Nothing here is a source release."
 )
@@ -690,7 +690,7 @@ def render_stills(cfg: Config, cast: Cast, out: Path) -> list[Path]:
 
 
 def parse_args() -> tuple[Config, argparse.Namespace]:
-    parser = argparse.ArgumentParser(description="record the wing README demos")
+    parser = argparse.ArgumentParser(description="record the wing demo assets")
     parser.add_argument("--out", default=str(REPO / "target" / "demo"), help="输出目录")
     parser.add_argument(
         "--name", default="demo", help="产物基名（<name>.gif / <name>.cast）"

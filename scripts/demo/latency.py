@@ -19,8 +19,8 @@ pty 字节流里找它首次出现 → ``lag = 出现在终端 − Provider 发�
 （``scripts/perf/suite_tui.py``）在进程内调用 :func:`run_rate`，不经过 CLI。
 
 与 `lag_marker.py`（fast-stream 时代的 CTE 工具）同源；这里接的是本仓库自己的
-`stream.py`（同一份语料、同一个 deadline 自校正发射器），所以 README 里引的性能
-数字可以用仓库里的东西复算。
+`stream.py`（同一份语料、同一个 deadline 自校正发射器），所以公开过的性能数字
+可以用仓库里的东西复算。
 """
 
 from __future__ import annotations

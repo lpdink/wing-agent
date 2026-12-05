@@ -630,8 +630,7 @@ def render(run: Mapping[str, Any]) -> str:
             "`--rate` 只是注入参数，结论一律以这两个实测值为准。",
             "- `turns/s` = 窗口内完成的轮次 / 窗口秒——与 `ev/s` 一起把「每轮固定成本」和"
             "「每事件成本」分开（`cpu_cores / turns/s` 就是每轮成本）。",
-            "- 百分位为 nearest-rank（p99 = 升序第 `ceil(0.99·n)` 个值）；"
-            "完整口径、判读方法与各形态回答什么问题见 `scripts/capacity/README.md`。",
+            "- 百分位为 nearest-rank（p99 = 升序第 `ceil(0.99·n)` 个值）。",
             "- `—` / `null` = 没有样本，**不是 0**。",
             "",
         ]

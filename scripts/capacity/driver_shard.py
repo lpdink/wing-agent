@@ -2,9 +2,8 @@
 """容量测量的 driver 分片（独立子进程，只经公开 WS / HTTP 驱动网关）。
 
 一片负责若干会话：连 ``/ws`` 拿 ``client_id`` → 逐会话 ``/api/session/subscribe`` →
-按形态给的 prompt 文本驱动轮次，记录**采样窗口内**的到达时刻。为什么要独立进程
-见 ``README.md``「进程拓扑」：分片与假 Provider 同进程会互相抢事件循环，让客户端
-饱和被误读成网关退化。
+按形态给的 prompt 文本驱动轮次，记录**采样窗口内**的到达时刻。为什么要独立进程：
+分片与假 Provider 同进程会互相抢事件循环，让客户端饱和被误读成网关退化。
 
 窗口里做什么由 ``mode`` 决定（``shapes.WINDOW_MODES`` + 预置专用的 ``seed``）：
 
@@ -410,7 +409,7 @@ class Shard:
             # 重复 / 迟到的终止事件：同一轮已经结过账（不重复计数、不重复驱动）。
             return
         if in_window and data.get("is_error"):
-            # 失败数只认 turn_result.is_error（每个失败轮恰好一个），见 README 口径表。
+            # 失败数只认 turn_result.is_error（每个失败轮恰好一个）。
             self.errors += 1
             self._note(f"error turn: {str(data)[:200]}")
         arrivals, state.arrivals = state.arrivals, _empty_arrivals()

@@ -3,7 +3,7 @@
 阈值与判定（§4/§8）、JSON 与子进程。
 
 `suite_<name>.py`（测量本体）与 `ab.py`（编排）都 import 本模块，所以这里的 API 是
-三个 suite 的共同依赖面——这些形状就是「契约」，编号对照表在 `README.md`（§1–§8）。
+三个 suite 的共同依赖面——这些形状就是「契约」（编号 §1–§8）。
 
 只用标准库（``write_json`` 除外：它与容量扫描共用 ``wing_probe.procsample``，
 本模块把 ``libs/wing-probe`` 放进 ``sys.path`` 再取它）。

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """TUI 端到端显示延迟 suite（perf-ci 04）：复用 ``scripts/demo/latency.py`` 的核心测量。
 
-契约（§2 CLI / §3 输出 JSON）见 ``scripts/perf/README.md`` 的 § 对照表；口径（指标映射、
-档位、环境隔离与清理）见 ``docs/dev/perf-testing.md`` 的 tui 一节。一句话：真网关（side 的
+契约（§2 CLI / §3 输出 JSON）与口径（指标映射、档位、环境隔离与清理）由本文件自己定义。
+一句话：真网关（side 的
 wing-gateway）+ 真 TUI（side 的 release wing），假 Provider 按 3000 tok/s 灌语料并每 400 帧插一行
 ``⟦M#####⟧`` 标记，``lag = 标记出现在 pty 字节流 − Provider 发射``。
 

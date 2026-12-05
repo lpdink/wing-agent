@@ -39,9 +39,9 @@ case "$MODE" in
 esac
 
 TMP_BASE="${TMPDIR:-/tmp}"
-# 日志目录按 checkout 分开：一台机器上并行开几个 worktree 是常态（见 AGENTS.md
-# 「Worktree 纪律」），而每个 worktree 里都有 agent 在跑 `make test`。共用一个目录
-# 时并发两轮会互相覆盖 .code / .dur / *.log——实测出现过「失败的组被判成通过」
+# 日志目录按 checkout 分开：一台机器上并行开几个 worktree 是常态，而每个 worktree
+# 里都有 agent 在跑 `make test`。共用一个目录时并发两轮会互相覆盖 .code / .dur /
+# *.log——实测出现过「失败的组被判成通过」
 # （结论块读到了另一轮刚写下的 exit=0）。cksum 是 POSIX，macOS / Linux 都能用。
 ROOT_TAG="$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
 LOG_DIR="${TMP_BASE%/}/wing-${MODE}-logs-${ROOT_TAG}"
@@ -66,10 +66,10 @@ rm -f "$LOG_DIR"/*.code "$LOG_DIR"/*.dur "$LOG_DIR"/*.ms
 
 # ── 编队预算（唯一的定义处）────────────────────────────────────
 # 三组并行 ⇒ 每组都不独占整机。各自按"我独占"配并行度会把机器压到两倍以上超订
-# （12 核上约 3×，量法见 docs/dev/test-speed.md §4），**每一组都变慢**。
+# （12 核上约 3×），**每一组都变慢**。
 # 所以这里把份额算成**数值**发给各组（`WING_TEST_BUDGET_*`），各组只消费、不再各算一遍
 # ——同一条公式各自再写一份必然分叉。probe 不在这里收：它是延迟受限而不是算力受限，
-# 少给 worker 只会让它更慢（见 docs/dev/test-speed.md §1）。
+# 少给 worker 只会让它更慢。
 # 不设这些变量时（单独跑一组）各组按独占配——一个人跑 `make test-rust` 应该拿满机器。
 # 串行模式（WING_TEST_SERIAL=1）也不设：那时每组本来就独占。
 # 除数 3 是调参常数（不是组数）：probe 不领份额、`check` 模式只有两组，两边都不按组数均分。
