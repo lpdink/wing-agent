@@ -1,8 +1,8 @@
 """`.githooks/commit-msg` 的行为契约，以及它与 PR 标题门禁的一致性。
 
-钩子是仓库里唯一自动执行的提交信息规则（AGENTS.md「开发」：英文 + 首行
-`type(scope): description` ≤72 字符）。这里用 subprocess 真跑它——钩子是独立脚本，
-只测它的 `problems()` 函数会漏掉「参数怎么读、退出码怎么给」这半边契约。
+钩子是仓库里唯一自动执行的提交信息规则：英文 + 首行 `type(scope): description`
+≤72 字符（约定见 AGENTS.md「开发」，长度与字符集由钩子钉死）。这里用 subprocess 真跑它
+——钩子是独立脚本，只测它的 `problems()` 函数会漏掉「参数怎么读、退出码怎么给」这半边契约。
 
 同一个契约还有第二个入口：`.github/workflows/pr-title.yml` 校验 PR 标题。两处各写一份
 实现就必然分叉，所以这里**真跑** workflow 那段内联脚本（`PR_TITLE` 传入、看退出码），用同一批

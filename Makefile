@@ -1,6 +1,6 @@
 .PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-eventbus-scale test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
 
-# ── 演示素材（GIF / 录屏）─────────────────────────────────────
+# ── 演示素材 ──────────────────────────────────────────────────
 
 # 真 TUI + 假 Provider（剧本）的确定性回放：tmux 抓真彩屏幕 → asciinema cast →
 # 渲染后发布到 readme-assets 这个 rolling release（URL 不变；速度演示那 4 张要单独

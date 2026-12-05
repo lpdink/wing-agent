@@ -823,8 +823,7 @@ class Session:
         为什么必须封：摘除后的会话对象可能还有迟到的落盘（teardown 的
         ``aclose`` 收尾、节流窗口内的账本重试、任何仍持有引用的迟到调用方）
         ——写路径会把 ``<root>/<sid>/`` 连父目录一起重建，紧接着归档 rename
-        之后写回 = live 与归档区**双存在**（两侧 409、只能手工清理；见
-        architecture.md 的数据分裂红线）。摘除前的同步落盘
+        之后写回 = live 与归档区**双存在**（两侧 409、只能手工清理）。摘除前的同步落盘
         （``SessionManager.evict``）是最后一次正确写点。
 
         封的口径 = 三类写口：用量账本（``UsageTracker.seal``）、metadata

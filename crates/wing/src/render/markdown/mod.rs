@@ -18,7 +18,8 @@
 //! `cargo run -p wing --example render_probe -- <FILE>` renders arbitrary
 //! text through this pipeline (and through `stream::StreamingRender` with
 //! `--chunk`, reconciling the two with `--check`). The accepted boundaries are
-//! pinned by `tests/stream_render_reconcile.rs` and `tests/stream_render_fuzz.rs`.
+//! listed under "Known limits" in [`stream`] (reconcile's `shapes()` excludes
+//! them by design; `tests/stream_render_fuzz.rs` is the diagnostic corpus).
 
 pub(crate) mod code_blocks;
 pub mod images;

@@ -244,8 +244,8 @@ LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 def _allowed_origin(ws: WebSocket) -> bool:
     """Allow loopback or matching Host for same-origin proxy deployments.
 
-    Host matching checks the request authority. See terminal.md §8 for the
-    DNS rebinding risk on unauthenticated gateways.
+    Host matching checks the request authority: that is what keeps the DNS
+    rebinding risk closed on unauthenticated gateways.
     """
     origin = ws.headers.get("origin")
     if origin is None:

@@ -562,7 +562,7 @@ class FileSessionStore(SessionStore):
 
         无名但带标的会话也列出（例如首条消息是纯图）：是否最终进列表由
         SessionManager 决定（无名且无标的条目会被它过滤）。草稿（第一条用户
-        消息之前）不写 metadata，因此不在这里（见 architecture.md「会话物化」）。
+        消息之前）不写 metadata，因此不在这里（草稿还没有磁盘痕迹）。
 
         目录名不过 session id 闸门的一律跳过：它们不是会话（也无法经任何
         API 寻址——解析闸门同样拒绝），可能只是 root 里的杂物，或是存储

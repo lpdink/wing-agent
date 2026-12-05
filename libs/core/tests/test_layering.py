@@ -70,7 +70,7 @@ class Family:
     layer: int | None
 
 
-# 包族 → 层。目标分层的完整表格（允许依赖 / 每包职责一句话）见 backend-layout.md。
+# 包族 → 层。目标分层：允许的依赖方向由 R1–R6 约束，模块到包族的登记见 ``FAMILY_RULES``。
 FAMILIES: dict[str, Family] = {
     "common": Family("common", L0),
     "build_info": Family("build_info", L0),

@@ -541,7 +541,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         prog="suite_rust.py",
         description=(
             "perf-ci rust suite: collect criterion medians from one side into the "
-            "contract suite output (see the 06 design)"
+            "contract suite output"
         ),
         epilog=(
             "example: uv run python scripts/perf/suite_rust.py "
