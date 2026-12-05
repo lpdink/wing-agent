@@ -29,7 +29,7 @@ Homepage = "https://github.com/lpdink/wing-agent"
 Repository = "https://github.com/lpdink/wing-agent"
 Issues = "https://github.com/lpdink/wing-agent/issues"
 Changelog = "https://github.com/lpdink/wing-agent/releases"
-Documentation = "https://github.com/lpdink/wing-agent/blob/develop/docs/zh/README.md"
+Documentation = "https://github.com/lpdink/wing-agent/blob/develop/AGENTS.md"
 
 [project.scripts]
 wing-gateway = "wing.gateway.cli:main"
