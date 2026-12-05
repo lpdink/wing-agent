@@ -1,13 +1,12 @@
 """代码里指向**已删文档路径**的悬空指针门禁。
 
-最小文本状态会把这几套文档整体移走：`docs/dev` / `docs/zh` / `docs/en` /
+这几套文档可能整体不在（它们的知识已经搬进代码）：`docs/dev` / `docs/zh` / `docs/en` /
 `docs/integrations` / `.agents/skills` / `.agents/commands` / `scripts/*/README.md`。
 注释、docstring、workflow 注释、脚本文案里任何写成这些路径的句子都是死指针——读者按它找不到
 任何东西，而它看起来像个可信的出处。删指针、留信息：不变量与 why 照写，只是不再挂在已删文件上。
 
-条件中立（validate-if-present）：**只有该路径整个不存在**时才判红。这些文档还在时（例如 `docs/`
-完整、只有 `.agents/` 缺席）这条规则什么都不说，因此同一份 enforcement 代码在所有文本状态下
-都通过。
+判据是 validate-if-present：**只有该路径整个不存在**时才判红。文档还在时（例如 `docs/`
+完整、只有 `.agents/` 缺席）这条规则什么都不说，因此文档在不在都通过。
 
 覆盖范围只到「带目录分隔符的路径」（尾斜杠可有可无）。裸文件名（`见 xxx.md`）与章节号
 （`契约 §7`）没有目录前缀，判不了存在性，因此不在判据内——它们靠 review 兜，不靠这条门禁。
@@ -43,7 +42,6 @@ REMOVED = (
 #: 这些路径字符串是门禁的输入，不是指路：它们必须逐字写出被检查 / 被禁止的路径。
 GATE_INPUTS = frozenset(
     {
-        "crates/wing/tests/doc_command_table.rs",
         "libs/core/tests/test_agent_skills.py",
         "libs/core/tests/test_dangling_doc_refs.py",
         "libs/core/tests/test_docs_index.py",
@@ -55,8 +53,9 @@ GATE_INPUTS = frozenset(
 #: 只在 home 目录下成立的同名路径（配置值），不是仓库路径。
 _HOME_PREFIX = b"~/"
 
-#: 紧跟路径之后出现这些字节，说明命中的不是路径本身（例如 `docs/development`）。
+#: 紧邻路径的这些字节说明命中的不是路径本身（例如 `docs/development`、`xdocs/dev`）。
 _CONTINUES = b"_"
+_PRECEDES = b"_-."
 
 
 def _path_absent(target: str, root: Path) -> bool:
@@ -65,13 +64,19 @@ def _path_absent(target: str, root: Path) -> bool:
 
 
 def _mentions(data: bytes, target: str) -> bool:
-    """正文里是否有一个**落地**的 `target`（尾斜杠可有可无，`~/` 前缀的配置值不算）。"""
+    """正文里是否有一个**落地**的 `target`（尾斜杠可有可无，`~/` 前缀的配置值不算）。
+
+    两侧都要是边界：`xdocs/dev`、`docs/development` 不是这条路径。
+    """
     needle = target.rstrip("/").encode()
     start = 0
     while (index := data.find(needle, start)) != -1:
         start = index + 1
+        before = data[max(index - 1, 0) : index]
         after = data[index + len(needle) : index + len(needle) + 1]
         if after and (after.isalnum() or after in _CONTINUES):
+            continue
+        if before and (before.isalnum() or before in _PRECEDES):
             continue
         if data[max(index - len(_HOME_PREFIX), 0) : index] == _HOME_PREFIX:
             continue
@@ -148,6 +153,16 @@ def test_every_removed_path_is_caught(tmp_path: Path) -> None:
         for text in (f"见 {target}。\n", f"见 {bare} 下的内容。\n"):
             hits = dangling_hits([("x.py", text.encode())], root=tmp_path)
             assert hits == [f"x.py: {target}"], (target, text, hits)
+
+
+def test_left_boundary_keeps_longer_paths_out(tmp_path: Path) -> None:
+    """`xdocs/dev` / `mydocs/dev` 不是这条路径（右边界见 `docs/development`）。"""
+    files = [
+        ("a.py", b"see xdocs/dev/x.md\n"),
+        ("b.py", b"see docs/development notes\n"),
+        ("c.py", b"see docs/dev\n"),
+    ]
+    assert dangling_hits(files, root=tmp_path) == ["c.py: docs/dev/"]
 
 
 def test_scan_flags_missing_tree_and_ignores_home_config(tmp_path: Path) -> None:

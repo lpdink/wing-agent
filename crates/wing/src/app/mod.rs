@@ -35,9 +35,6 @@ mod selection_session;
 mod session_sidebar;
 mod settings;
 
-/// 命令表的机器可读投影（见 [`commands::routed_commands`]）；不是运行期 API。
-#[doc(hidden)]
-pub use commands::routed_commands;
 pub use intent::AppIntent;
 
 use std::sync::Arc;
