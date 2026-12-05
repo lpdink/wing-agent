@@ -193,7 +193,7 @@ class MemorySessionStore(SessionStore):
 
         无名但带标的会话也列出（例如首条消息是纯图）：是否最终进列表由
         SessionManager 决定（无名且无标的条目会被它过滤）。草稿（第一条用户
-        消息之前）不写 metadata，因此不在这里（见 architecture.md「会话物化」）。
+        消息之前）不写 metadata，因此不在这里。
 
         与 file 后端"目录名不过闸门即跳过"的口径一致：memory 后端的 key 由
         会话层确定（默认自生成，编排方可经 create-or-adopt 指定），天然通过

@@ -1994,11 +1994,11 @@ mod tests {
         assert_eq!(store.stats().in_flight, 0);
     }
 
-    /// 预算常量本身：它们是**契约**（用户文档按这几个数描述资源上限，压力用例按它们
-    /// 断言），不是随手可调的旋钮 —— 改一个数要同时改文档与压力用例，所以把它钉住，
-    /// 让"顺手调大一点"变成一次显式的决定。
+    /// 预算常量本身：它们是**契约**（压力用例按这几个数断言），不是随手可调的旋钮 ——
+    /// 改一个数要同时改调用方与压力用例，所以把它钉住，让"顺手调大一点"变成一次显式的
+    /// 决定。
     ///
-    /// 那张「资源上限」表的第七行（`MAX_ANCHOR_ROWS = 36`）在
+    /// 前六条上限在这里断言，第七条 `MAX_ANCHOR_ROWS = 36` 的断言在
     /// `render/markdown/images.rs::the_layout_constants_keep_their_values`。
     #[test]
     fn the_budget_constants_keep_their_values() {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """perf harness 的共用工具层：side 描述符（契约 §1）、suite 输出（§3）、
-阈值与判定（§4/§8）、JSON 与子进程。
+阈值与判定（§8 / §5）、JSON 与子进程。
 
 `suite_<name>.py`（测量本体）与 `ab.py`（编排）都 import 本模块，所以这里的 API 是
 三个 suite 的共同依赖面——这些形状就是「契约」。全部代码里写的
@@ -9,7 +9,8 @@
 - §1 side 描述符：两侧各自的绝对路径集合（``SIDE_FIELDS``）。
 - §2 suite 的调用形态与已知套件（``ab.SUITE_NAMES``）。
 - §3 suite 单轮输出 JSON，低置信也必须写进 ``meta``（``SuiteOutput``）。
-- §4 指标 id 与单位 ``<suite>.<area>.<case>.<stat>_<unit>``（``UNIT_SUFFIXES``）。
+- §4 指标 id 与单位 ``<suite>.<area>.<case>.<stat>_<unit>``（``UNIT_SUFFIXES``）；
+  各族 id 与 quick 子集以 ``suite_<name>.py`` 的常量为准（``BENCHES[*].quick_cases``）。
 - §5 A/B 编排与四档判定 flat / improved / watch / regression（``verdict_for``）。
 - §6 ``ab.json`` 顶层字段、``failures[]`` 与退出码（``ab.RunContext``）。
 - §7 评论渲染与「逐轮原始值」折叠块（``report.py``）。
@@ -326,7 +327,7 @@ class Failure:
         return payload
 
 
-# ── 阈值与判定（契约 §4/§8） ───────────────────────────────────
+# ── 阈值与判定（契约 §8 / §5） ─────────────────────────────────
 
 #: 轮间极差 / 中位数超过它 → 该指标的"逐轮漂移大"（判定仅供参考）。
 #: ab 用它产聚合 note、report 用它给逐轮原始值折叠块加 ⚠️ —— 两边共用一个数。

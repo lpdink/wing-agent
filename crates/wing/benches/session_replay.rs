@@ -165,7 +165,7 @@ const FILES: &[&str] = &[
     "libs/core/wing/runtime.py",
     "libs/core/wing/session/session.py",
     "libs/core/wing/gateway/routes/ws.py",
-    "AGENTS.md",
+    "crates/wing-math/README.md",
 ];
 
 const COMMANDS: &[&str] = &[

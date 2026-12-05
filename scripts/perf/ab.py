@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""perf-ci 的 A/B 编排器（契约 §5 / §6）。
+"""perf-ci 的 A/B 编排器（契约 §5 / §6；编号表见 ``common.py`` 模块头）。
 
 把 merge-base 与 head 两份代码放进**同一次 run**里交错测量：材料化 base worktree、
 按 suite 需要构建两侧、逐轮交错跑 `suite_<name>.py`、聚合出中位数与判定、落盘
