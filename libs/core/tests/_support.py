@@ -11,6 +11,7 @@ import contextlib
 import json
 import os
 import struct
+import subprocess
 import time
 from collections.abc import AsyncIterator, Callable, Generator, Sequence
 from datetime import date, datetime, time as day_time
@@ -46,6 +47,24 @@ from wing.store.file import FileMessageLog
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 """仓库根：`libs/core/tests/<this>.py` 上溯三级。仓库级门禁（文档 / 脚本 / Makefile）用它定位。"""
+
+#: 会被**整棵**移走的文档树根（最小文本状态下它们整体缺席）。两个门禁共用这份知识：
+#: `test_docs_links.py` 拿它判 markdown 链接的落点，`test_dangling_doc_refs.py` 拿它约束
+#: 代码里路径指针的判据——两边都改时必须一起改。
+ABSENT_TREE_ROOTS = frozenset({"docs", ".agents"})
+
+
+def git_ls_files(*patterns: str) -> list[str] | None:
+    """`git ls-files` 的仓库相对名；不是 git checkout（没有 git / 不是仓库）时返回 None。"""
+    result = subprocess.run(
+        ["git", "ls-files", "-z", *patterns],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.decode(errors="surrogateescape").split("\0")
 
 
 def reset_event_bus() -> None:

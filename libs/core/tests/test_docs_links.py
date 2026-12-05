@@ -16,21 +16,16 @@
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
 from _markdown import fence_flags, strip_code
-from _support import REPO_ROOT
+from _support import ABSENT_TREE_ROOTS, REPO_ROOT, git_ls_files
 
 #: 只看 git 跟踪的文件；这些目录即便被跟踪也不在交付面内（vendored / 构建产物）。
 EXCLUDED_PARTS = frozenset({"node_modules", "target", "vendor", ".venv"})
-
-#: 会被**整棵**改写的文档树：最小文本状态下它们整体缺席，此时指向它们的链接按「该文档集
-#: 缺席」跳过。白名单故意只有这两棵树——别的路径（含树名打错一个字母）一律严格。
-ABSENT_TREE_ROOTS = frozenset({"docs", ".agents"})
 
 _LINK = re.compile(r"\]\(\s*([^)\s]+)")
 _SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
@@ -83,15 +78,10 @@ def tracked_markdown_paths(names: list[str]) -> list[Path]:
 
 def tracked_markdown() -> list[Path]:
     """git 跟踪、且仍在磁盘上的 markdown。"""
-    result = subprocess.run(
-        ["git", "ls-files", "-z", "*.md"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode != 0:
+    names = git_ls_files("*.md")
+    if names is None:
         pytest.skip("not a git checkout: cannot enumerate tracked markdown")
-    return tracked_markdown_paths(result.stdout.decode().split("\0"))
+    return tracked_markdown_paths(names)
 
 
 def test_tracked_markdown_relative_links_resolve() -> None:
