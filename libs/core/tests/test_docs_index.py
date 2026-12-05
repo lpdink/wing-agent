@@ -1,7 +1,6 @@
 """索引类文档与实际文件树的一致性门禁。
 
-三件事，全部**条件中立**（被检查的文档或章节缺席即跳过：只保留最小文本时同一套
-代码必须绿）：
+三件事，被检查的文档或章节不在时一一跳过：
 
 1. `docs/dev/README.md` 的索引覆盖 `docs/dev/` 下除自身外的全部 `*.md`；
 2. AGENTS.md 的「深潜阅读」节：引用的 `docs/dev/*.md` 全部存在，且 `docs/dev/` 下的文档
@@ -189,7 +188,10 @@ def test_agents_deep_dive_references_dev_docs() -> None:
 def test_agents_structure_paths_exist() -> None:
     if not AGENTS.is_file():
         pytest.skip("AGENTS.md absent")
-    missing = structure_violations(AGENTS.read_text(encoding="utf-8"))
+    text = AGENTS.read_text(encoding="utf-8")
+    if section(text, _STRUCTURE_HEADING) is None:
+        pytest.skip("AGENTS.md has no project-structure section")
+    missing = structure_violations(text)
     assert not missing, "AGENTS.md 结构树列出的路径在仓库里不存在：\n" + "\n".join(
         missing
     )

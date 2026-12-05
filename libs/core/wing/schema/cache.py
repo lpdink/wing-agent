@@ -1,5 +1,5 @@
 # wing/schema/cache.py
-"""缓存账本的领域类型与纯函数（契约 §1–§5 的词汇表）。
+"""缓存账本的领域类型与纯函数（契约的词汇表）。
 
 一次 LLM 请求的前缀被切成**有序具名段**；本模块只负责「段落 → 事实」的纯计算：段 label 的
 唯一声明处、确定性规范形、段落 hash、指纹，以及 provider 侧探针（`CacheProbe`）与归因结果
@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from collections.abc import Iterable
 from typing import Any, Sequence
 
-# ── 段 label（契约 §1 的唯一声明处）────────────────────────────────────────
+# ── 段 label（契约的唯一声明处）─────────────────────────────────────────────
 
 SYSTEM_BASE = "system:base"
 """"模板自带的系统提示词主体（ContextManager 产出）。"""
@@ -34,7 +34,7 @@ SKILLS_PREFIX = "skills:"
 TOOLS_PREFIX = "tools:"
 HISTORY_PREFIX = "history:"
 
-# ── 归因词汇（契约 §4 / §5 的唯一声明处）─────────────────────────────────
+# ── 归因词汇（契约的唯一声明处）───────────────────────────────────────────
 
 VERDICT_HIT = "hit"
 VERDICT_BLOCK_GRANULARITY = "block_granularity"
@@ -64,7 +64,7 @@ def history_label(uuid: str | None, role: str) -> str:
     return f"{HISTORY_PREFIX}{uuid or '-'}:{role}"
 
 
-# ── 确定性规范形与 hash（契约 §1 / §2）────────────────────────────────────
+# ── 确定性规范形与 hash（契约）────────────────────────────────────────────
 
 
 def canonical_json(obj: Any) -> str:
@@ -89,7 +89,7 @@ def fingerprint_keys(keys: Iterable[SegmentKey]) -> str:
 
 
 def fingerprint(segments: Sequence["CachePart"]) -> str:
-    """指纹（契约 §2）：`sha256("|".join(f"{label}:{sha}"))[:16]`。"""
+    """指纹（契约）：`sha256("|".join(f"{label}:{sha}"))[:16]`。"""
     return fingerprint_keys(segment.key for segment in segments)
 
 
@@ -167,7 +167,7 @@ class CacheCall:
     `ts` 是本地 naive ISO（对外展示与 `forks[].detail.ref_ts` 都用它）；`ts_ms` 只用于
     判「参照调用是否过期」，缺失 / 不可解析时为 None。`segment_count` 是这次调用前缀的
     段数（前缀比较的边界）；`expected is None` = 这一轮没有理论水位（cold / 分叉 /
-    过期）；`fork` 非空 = 前缀没能延续（契约 §4）。
+    过期）；`fork` 非空 = 前缀没能延续（契约）。
     """
 
     ts: str

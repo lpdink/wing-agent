@@ -5,7 +5,7 @@ README 的「Built-in Tools」表是给还没跑起来的人看的工具全集�
 两处名字对不上时，读者会照着 README 写一条 `tools:` 配置然后静默不生效。
 
 语言无关：只读文件比对名字集合（Python 侧不依赖 Rust 构建产物）。README 或常量文件
-缺席（最小文本状态 / 非完整 checkout）即跳过。
+缺席（例如非完整 checkout）即跳过。
 """
 
 from __future__ import annotations

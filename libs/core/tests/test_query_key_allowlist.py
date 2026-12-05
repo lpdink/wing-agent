@@ -13,7 +13,7 @@
 `JSONResponse` 的 `Response` 子类）。`/metrics` 运行时也吐 text 字节，但它声明的是默认 JSON
 响应、且不是浏览器子资源的目标，因此不在投影内、也不该进白名单。
 
-条件中立：`wing.gateway` 路由始终存在（它是产品代码），本检查不依赖任何文档。
+`wing.gateway` 路由始终存在（它是产品代码），本检查不依赖任何文档。
 """
 
 from __future__ import annotations

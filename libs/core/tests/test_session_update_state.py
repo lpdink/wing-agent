@@ -158,7 +158,7 @@ class TestModelDisplayName:
 class TestNonUtf8UpdateState:
     """update_state 的文本字段闸门：拒绝在 mutation 之前，活会话不被毒化。
 
-    背景（终轮复审 S1）：`model_id` / `reasoning_effort` 先写内存态、再落 metadata；
+    背景：`model_id` / `reasoning_effort` 先写内存态、再落 metadata；
     `_persist_model` 只在 `encode("utf-8")` 处抛 `UnicodeEncodeError`（`ValueError`
     子类，被路由当成"客户端的错"→ 400），但**内存态已经是非法值**——此后该会话
     `/info` 序列化就炸、所有写操作全失败（不落盘、逐出/重启自愈）。

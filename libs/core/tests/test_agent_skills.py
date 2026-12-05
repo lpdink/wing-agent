@@ -10,7 +10,7 @@
    机制，所以同一份清单只能各写一遍、由这里逐字比对——取舍是「改清单要改两处」，
    换来的是「两条派发路径的判据不会各说各话」。
 
-条件中立：`.agents/skills` 缺席（最小文本状态）即跳过；两个 skill 只有一个时只查
+`.agents/skills` 不在时跳过；两个 skill 只有一个时只查
 frontmatter，不比对清单。frontmatter 用产品同款的 `python-frontmatter` 解析，读到的就是
 加载器读到的东西。
 """

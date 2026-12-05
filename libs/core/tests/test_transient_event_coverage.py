@@ -74,14 +74,15 @@ def transient_event_types() -> frozenset[str]:
     )
 
 
-def persisted_event_types() -> set[str]:
+def transient_product_event_types() -> set[str]:
+    """产品里 `persist=False`（落盘后读不回来、下一轮就没了）的事件类型。"""
     return {name for name, cls in EVENT_TYPES.items() if not cls.persist}
 
 
 def test_probe_blacklist_covers_every_transient_event() -> None:
     if not INVARIANTS.is_file():
         pytest.skip("probe package absent")
-    missing = sorted(persisted_event_types() - transient_event_types())
+    missing = sorted(transient_product_event_types() - transient_event_types())
     assert not missing, (
         "probe 的 TRANSIENT_EVENT_TYPES 漏登记了产品里 persist=False 的事件类型"
         f"（{INVARIANTS.relative_to(REPO_ROOT)}）：\n" + "\n".join(missing)

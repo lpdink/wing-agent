@@ -2,15 +2,15 @@
 
 这是「首次运行 = 向导，用户永远见不到 YAML」这句话的唯一机器证据，也是整个
 设计的地基（配置非法 ⇒ 网关进程直接崩溃退出，最需要设置面板的
-那一刻后端不存在）。断言逐条对应 §8：
+那一刻后端不存在）。断言逐条对应降级启动的契约：
 
-1. 进程活着且 ``/api/health`` 200（§8.2 降级启动）；
-2. ``schema`` / ``get`` / ``status`` 三条读路径可用（§8.3 白名单，§7.4 表）；
-3. 受限路径一律 **503 且 ``error == "setup_mode"``**（§8.3 + 增补 P4 的错误码）；
-4. ``/ws`` 握手被拒（§8.3 末条：accept 之前 close，客户端看到 403 升级拒绝）；
+1. 进程活着且 ``/api/health`` 200（降级启动）；
+2. ``schema`` / ``get`` / ``status`` 三条读路径可用（白名单读路径）；
+3. 受限路径一律 **503 且 ``error == "setup_mode"``**（白名单 + 错误码）；
+4. ``/ws`` 握手被拒（accept 之前 close，客户端看到 403 升级拒绝）；
 5. ``status`` 报 ``valid=false`` + **精确 problems**（字段级 + 跨字段两类来源）；
 6. ``POST /api/settings/set`` 一份合法文档 → ``setup_mode_exited=true`` +
-   六项「进入正常模式」明细（§8.5；与热重载的六项**不是**同一份列表）；
+   六项「进入正常模式」明细（与热重载的六项**不是**同一份列表）；
 7. **就地**：进程 pid 不变（不偷偷重启）；
 8. 守门解除：``/api/session/create`` 200、``/api/settings/status`` ``valid=true``；
 9. WS 可连（``connect_driver``）→ 建会话跑一轮成功（假 Provider 收到请求）→
@@ -126,7 +126,7 @@ async def test_broken_config_repairs_in_place(probe: Probe) -> None:
         assert create_failure.value.status == 503, create_failure.value.call.render()
         refusal = create_failure.value.call.response
         assert refusal["error"] == "setup_mode", refusal
-        # detail 是「为什么降级 + 怎么修」的可操作摘要（§8.3 render_setup_detail）。
+        # detail 是「为什么降级 + 怎么修」的可操作摘要（见 render_setup_detail）。
         assert "providers[0].protocol" in refusal["detail"], refusal
         assert "agents[0].model" in refusal["detail"], refusal
 

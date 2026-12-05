@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """判据：什么算退化、什么算封顶、什么读数不可信——**本工具唯一的阈值声明处**。
 
+注意：本模块读产品配置的默认值（:data:`DEFAULT_POOL_CAP` 取自 ``wing.config``），因此
+``scripts/capacity`` 里这条链路依赖 ``wing``（pydantic）；其余 capacity 脚本仍是零依赖。
+
 判档是「看图说话」的反面：每个结论都要指回一条写死的判据原文。因此阈值是常量、
 判据原文是 :data:`CRITERIA` 里的字符串，报告从这张表渲染（不在文案里另写一份数字）。
 

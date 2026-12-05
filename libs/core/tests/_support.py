@@ -2,6 +2,12 @@
 
 跨多个测试文件重复出现的构造与假对象放这里；按 pytest fixture 生命周期需要
 setup/teardown 的东西放 `conftest.py`。本模块只被测试 import，不被收集。
+
+仓库级门禁（读 checkout、跑 `make -n`、扫 `crates/**` 源码）与 runtime 单测同目录，
+是本目录既有约定（`test_layering.py` 起就是这样）：它们要在 `make test-python` 下跑，
+也要 `from _support import ...`，拆子包只会多一层 conftest。分界靠命名与归位：本文件里
+:data:`REPO_ROOT` / :func:`git_ls_files` / :data:`ABSENT_TREE_ROOTS` 是给仓库级门禁的
+checkout 工具，其余是 runtime 假对象与构造——新增符号时按这两类放。
 """
 
 from __future__ import annotations
@@ -48,8 +54,8 @@ from wing.store.file import FileMessageLog
 REPO_ROOT = Path(__file__).resolve().parents[3]
 """仓库根：`libs/core/tests/<this>.py` 上溯三级。仓库级门禁（文档 / 脚本 / Makefile）用它定位。"""
 
-#: 会被**整棵**移走的文档树根（最小文本状态下它们整体缺席）：markdown 链接门禁拿它判落点，
-#: 代码路径指针门禁拿它约束判据。改这一份等于同时改两处判据。
+#: 可能整体不在的文档树根（文档被移走时）：markdown 链接门禁拿它判落点，代码路径指针门禁
+#: 拿它约束判据。改这一份等于同时改两处判据。
 ABSENT_TREE_ROOTS = frozenset({"docs", ".agents"})
 
 

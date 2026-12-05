@@ -318,7 +318,7 @@ class ContextManager:
     # ── 缓存账本（探针只观察，绝不改写请求）─────────
 
     def cache_system_parts(self) -> list[CachePart]:
-        """system 侧分段（契约 §1）：base / append / rules:<path> / skills:<name>。
+        """system 侧分段（契约）：base / append / rules:<path> / skills:<name>。
 
         顺序即它们拼进系统提示的顺序；`src` 取自加载期快照——本方法在每次 LLM 调用的
         热路径上跑，只做 sha256，**不碰文件系统**。
