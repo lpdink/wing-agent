@@ -15,28 +15,42 @@ from __future__ import annotations
 
 import re
 
-_FENCE_MARKERS = ("```", "~~~")
+_FENCE_CHARS = ("`", "~")
 _BACKTICKS = re.compile(r"`+")
+
+
+def _fence_run(stripped: str) -> str | None:
+    """行首连续的围栏字符（` ``` ` / `~~~~` / ...）；不是围栏行则 None。
+
+    长度是判据的一部分：CommonMark 的收围栏必须**不短于**开围栏，所以 ```` 块里的
+    ``` 行是内容，不是收尾。
+    """
+    if not stripped or stripped[0] not in _FENCE_CHARS:
+        return None
+    char = stripped[0]
+    run = len(stripped) - len(stripped.lstrip(char))
+    if run < 3:
+        return None
+    return stripped[:run]
 
 
 def fence_flags(text: str) -> list[bool]:
     """逐行：该行是否属于某个围栏代码块（开头标记与其后的内容算，收尾标记不算）。
 
     收尾标记不算，是为了让相邻两块（```a``` 紧跟 ```b```）之间的边界可见——否则两块会
-    被数成一块。
+    被数成一块。收围栏按 CommonMark 判：字符相同且长度不短于开围栏。
     """
     flags: list[bool] = []
     fence: str | None = None
     for line in text.splitlines():
-        stripped = line.strip()
-        marker = next((m for m in _FENCE_MARKERS if stripped.startswith(m)), None)
+        marker = _fence_run(line.strip())
         if fence is None:
             if marker is not None:
                 fence = marker
                 flags.append(True)
             else:
                 flags.append(False)
-        elif marker is not None and stripped.startswith(fence):
+        elif marker is not None and marker[0] == fence[0] and len(marker) >= len(fence):
             fence = None
             flags.append(False)
         else:
@@ -45,8 +59,7 @@ def fence_flags(text: str) -> list[bool]:
 
 
 def _is_marker(line: str) -> bool:
-    stripped = line.strip()
-    return any(stripped.startswith(marker) for marker in _FENCE_MARKERS)
+    return _fence_run(line.strip()) is not None
 
 
 def split_fences(text: str) -> tuple[list[str], int]:

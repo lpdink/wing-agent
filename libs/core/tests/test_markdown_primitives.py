@@ -21,6 +21,12 @@ def test_fence_flags_supports_tilde_fences_and_unclosed_blocks() -> None:
     assert fence_flags("x\n~~~\ny\n~~~\nz\n") == [False, True, True, False, False]
 
 
+def test_a_short_fence_does_not_close_a_longer_one() -> None:
+    """CommonMark：收围栏不短于开围栏。4 反引号块里的 ``` 行是内容。"""
+    assert fence_flags("````\n```\n````\n") == [True, True, False]
+    assert fence_flags("~~~\n~~~\n") == [True, False]
+
+
 def test_split_fences_counts_blocks_and_keeps_inner_text_out() -> None:
     text = "a\n```\ninner\n```\nb\n~~~\nc\n~~~\n"
     prose, blocks = split_fences(text)
