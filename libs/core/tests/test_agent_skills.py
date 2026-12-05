@@ -5,14 +5,11 @@
 1. `SKILL.md` 的 frontmatter：`name` 必须等于所在目录名（目录名是发现单位，
    `name` 是展示 / 去重键——两者脱钩后同一个 skill 会在不同入口显示成两个名字），
    `description` 必须非空（它是 skill 被检索 / 选择时唯一的摘要）。
-2. `wing-review` 与 `wing-scheduler` 两份 skill 里各有一份七条架构审查清单：一边是
-   review 的视角定义，另一边是 scheduler 派发 review 时的契约。skill 没有 include
-   机制，所以同一份清单只能各写一遍、由这里逐字比对——取舍是「改清单要改两处」，
-   换来的是「两条派发路径的判据不会各说各话」。
+2. 七条架构审查清单**只有一份**，住在 `wing-review`；`wing-scheduler` 派发 review
+   时链接过去，不复制第二份——单一事实来源，改清单只改一处。
 
-`.agents/skills` 不在时跳过；两个 skill 只有一个时只查
-frontmatter，不比对清单。frontmatter 用产品同款的 `python-frontmatter` 解析，读到的就是
-加载器读到的东西。
+`.agents/skills` 不在时跳过；`wing-review` 缺席时清单检查跳过。frontmatter 用产品同款的
+`python-frontmatter` 解析，读到的就是加载器读到的东西。
 """
 
 from __future__ import annotations
@@ -76,23 +73,20 @@ def test_skill_frontmatter_matches_directory() -> None:
     assert not problems, "SKILL.md frontmatter 不合约定：\n" + "\n".join(problems)
 
 
-def test_architecture_checklist_is_shared_verbatim() -> None:
+def test_architecture_checklist_has_a_single_source() -> None:
     review = SKILLS_DIR / "wing-review" / "SKILL.md"
     scheduler = SKILLS_DIR / "wing-scheduler" / "SKILL.md"
-    if not (review.is_file() and scheduler.is_file()):
-        pytest.skip("both review skills must exist to compare their checklists")
-    review_items = numbered_checklist(review.read_text(encoding="utf-8"))
-    scheduler_items = numbered_checklist(scheduler.read_text(encoding="utf-8"))
-    assert review_items is not None, "wing-review 的七条架构审查清单不见了"
-    assert scheduler_items is not None, "wing-scheduler 的七条架构审查清单不见了"
-    assert review_items == scheduler_items, (
-        "两份 skill 的架构审查清单不一致（同一份契约只声明一次）：\n"
-        + "\n".join(
-            f"  {index + 1}. review: {left!r}\n     scheduler: {right!r}"
-            for index, (left, right) in enumerate(zip(review_items, scheduler_items))
-            if left != right
-        )
+    if not review.is_file():
+        pytest.skip("wing-review absent: no checklist to guard")
+    assert numbered_checklist(review.read_text(encoding="utf-8")) is not None, (
+        "wing-review 的七条架构审查清单不见了"
     )
+    if scheduler.is_file():
+        text = scheduler.read_text(encoding="utf-8")
+        assert numbered_checklist(text) is None, (
+            "wing-scheduler 复制了第二份架构清单——清单只住 wing-review，链接过去"
+        )
+        assert "wing-review" in text, "wing-scheduler 必须链接 wing-review 的审查契约"
 
 
 def test_metadata_round_trips_a_skill_header(tmp_path: Path) -> None:
