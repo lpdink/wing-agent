@@ -1,7 +1,7 @@
 """启动读取的磁盘异常面：模板写不出、文件读不了、endpoint 解析兜底。
 
 `boot_config()` 的契约是"永不抛"——磁盘满 / 只读挂载 / 权限不足都只能降级成
-一个带 reason 的 BootResult，让网关还能起来给用户修（见 docs/dev/settings.md）。
+一个带 reason 的 BootResult，让网关还能起来给用户修。
 """
 
 from __future__ import annotations

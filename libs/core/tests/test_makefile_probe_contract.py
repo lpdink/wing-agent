@@ -1,6 +1,6 @@
 """Makefile 的 probe 并行契约。
 
-`make test-probe` 有三条被文档与 CI 依赖的性质（docs/dev/test-speed.md、docs/dev/probe-testing.md）：
+`make test-probe` 有三条被 CI 依赖的性质：
 
 1. xdist 按**文件**派发（`--dist loadfile`）——probe 的场景隔离靠它，跨文件的时序耦合不得
    落进同一个 worker；

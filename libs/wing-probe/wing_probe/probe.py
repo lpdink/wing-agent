@@ -216,8 +216,7 @@ class Probe:
     async def stop(self) -> None:
         """**快**收尾（默认）：关 driver，再 SIGKILL 网关（不跑 lifespan）。
 
-        判据与理由见 :meth:`ProbeEnv.stop` 与 ``docs/dev/probe-testing.md``
-        「停机：快路径与优雅路径」。幂等、不抛（失败场景的 teardown 也要安全）。
+        判据与理由见 :meth:`ProbeEnv.stop`。幂等、不抛（失败场景的 teardown 也要安全）。
         """
         try:
             await self._close_driver()

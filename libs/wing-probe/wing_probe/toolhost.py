@@ -6,7 +6,7 @@ SDK**，是"外部宿主"的一种参考实现；probe 需要的是*测试控制
 probe 其它部分同纪律：**不得 import wing**（AST 门禁），只经公开协议说话：
 
 1. WS 连接 ``/ws?client_id=<id>``（首帧必须是 ``ConnectResponse``；声明 client_id 的
-   连接即具备注册资格，见 ``docs/dev/http-api.md``）；
+   连接即具备注册资格）；
 2. ``POST /api/tools/register``（``X-Client-Id`` header）注册工具规格；
 3. 服务循环：收 ``tool_call_request`` 帧 → 执行 handler → 回 ``tool_call_result``
    帧（同 ``call_id``）。

@@ -1,6 +1,6 @@
 """唤醒场景：``done`` 的静息判据（多级编排 manager → scheduler → executor）。
 
-被守的语义（`docs/dev/wake.md` §1.2 + `wing/wake/quiescence.py`）：
+被守的语义（`wing/wake/quiescence.py`）：
 
 - ``done`` 是「**这一层不会再自己动了**」，不是「这一轮说完了」。中间层（scheduler）派完活
   就结束本轮时，只要子树里还有会话会动（executor 在跑 / 它自己已经排上下一轮），这次收口
@@ -12,7 +12,7 @@
 
 判据走的是**唤醒线**（父子派发时登记的那些订阅），不是血缘树：第一个用例刻意**不写
 ``parent_session_id``**，押住与收敛照样成立；第二个用例带上血缘并断言它落库，证明两条
-事实各管各的（[`docs/dev/session-lineage.md`](../../../docs/dev/session-lineage.md) §1.1）。
+事实各管各的。
 """
 
 from __future__ import annotations

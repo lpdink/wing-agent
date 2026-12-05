@@ -17,7 +17,7 @@
 整个上下文窗口压成单条摘要节点（无保留区）；**后台**自动压缩才是"摘要节点 +
 重链接保留区"。本文件断言手动路径。
 
-另有一组**独占语义**场景（同一份文件，判据见 docs/dev/compaction.md §3）：
+另有一组**独占语义**场景（同一份文件）：
 ``test_manual_compact_refused_while_working``（turn 在飞 → 409）·
 ``test_manual_compact_discards_pending_auto_compact``（丢掉待生效的自动压缩）·
 ``test_message_during_manual_compact_waits``（压缩期间投递的消息排在收口之后）·

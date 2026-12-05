@@ -31,8 +31,7 @@
 - 本包不得 ``import wing``；
 - 场景不得直接写本进程的环境或工作目录（临时环境走 pytest 的 ``monkeypatch``）。
 
-硬约束之外没有别的进门要求：场景一律经公开 HTTP / WS 观测产品（见
-``docs/dev/probe-testing.md``）。
+硬约束之外没有别的进门要求：场景一律经公开 HTTP / WS 观测产品。
 """
 
 from wing_probe.driver import (

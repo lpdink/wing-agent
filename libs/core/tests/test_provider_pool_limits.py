@@ -4,8 +4,8 @@
 
 - **默认值是有意的**：``max_connections`` 未声明时装配成 ``Limits(2000, 20)``。httpx 的默认池
   只有 100 条，第 101 个并发调用会在 ``send(stream=True)`` 里排队，被 ``timeout_first_chunk``
-  包住 ⇒ 表现为「卡满首块超时后失败并重试」，而不是变慢（容量实测见 ``docs/dev/capacity.md``
-  §3.1）。显式写 ``null`` 才是「交回 httpx 默认」——那种情况下**根本**不传 ``limits`` 这个键；
+  包住 ⇒ 表现为「卡满首块超时后失败并重试」，而不是变慢。显式写 ``null`` 才是「交回 httpx
+  默认」——那种情况下**根本**不传 ``limits`` 这个键；
 - 声明值 → ``Limits(max_connections=n, max_keepalive_connections=min(n, 20))``；
 - 非法值（``0`` / 负数）落在**配置校验期**并带精确路径，而不是等到构造 provider 才炸栈；
 - 两个协议实现同形（openai / anthropic 各一个 ``AsyncClient``）。

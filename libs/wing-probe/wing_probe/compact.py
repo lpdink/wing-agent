@@ -27,7 +27,7 @@ if TYPE_CHECKING:  # 只服务类型标注：运行时避免 env / driver 的循
 #: pending compact 的 aux key（`ContextManager._PENDING_COMPACT_AUX_KEY`）。
 PENDING_KEY = "pending_compact"
 
-#: 压缩节点模板的块标签（契约见 `docs/dev/compaction.md` §2）。
+#: 压缩节点模板的块标签。
 COMPACT_LAST_USER_TAG = "last-user-message"
 COMPACT_READ_FILES_TAG = "read-files"
 COMPACT_MODIFIED_FILES_TAG = "modified-files"

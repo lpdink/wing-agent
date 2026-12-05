@@ -1,6 +1,6 @@
 """发送方归属（origin）：CLI 只报事实，后端在**模型请求序列化**时表征。
 
-契约（见 ``wing/attribution.py`` 与 ``docs/dev/session-lineage.md`` §1.1）：
+契约（见 ``wing/attribution.py``）：
 
 - ``/api/session/send`` 的 ``origin_session_id`` 是**事实**：随消息落盘、随投影出网；
   **正文一个字节都不改**（标题推导 / prompt 命令展开 / ``wing tail`` 因此不需要认出它）；

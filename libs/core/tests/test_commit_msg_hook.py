@@ -1,6 +1,6 @@
 """`.githooks/commit-msg` 的行为契约，以及它与 PR 标题门禁的一致性。
 
-钩子是仓库里唯一自动执行的提交信息规则（AGENTS.md「提交信息」：英文 + 首行
+钩子是仓库里唯一自动执行的提交信息规则（AGENTS.md「开发」：英文 + 首行
 `type(scope): description` ≤72 字符）。这里用 subprocess 真跑它——钩子是独立脚本，
 只测它的 `problems()` 函数会漏掉「参数怎么读、退出码怎么给」这半边契约。
 

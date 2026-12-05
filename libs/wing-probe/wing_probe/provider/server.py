@@ -75,8 +75,6 @@ class FrameEmit:
     - ``thinking``：``delta.reasoning_content`` 增量 → 客户端 ``reasoning`` 事件；
     - ``tool_call``：``delta.tool_calls[]`` 增量 → 客户端 ``tool_call_stream`` 事件；
     - ``meta``：role 空帧 / finish_reason 帧 / usage 帧——**不产生**任何客户端 delta 事件。
-
-    配对口径与账本的生命周期见 ``docs/dev/probe-testing.md``。
     """
 
     request_index: int

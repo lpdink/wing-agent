@@ -1,6 +1,6 @@
 """会话列表的子集过滤（``GET /api/session/list`` 的 ``status`` / ``tag`` 参数）场景。
 
-被守的契约（`docs/dev/http-api.md` 的 `/api/session/list` 行）：
+被守的契约（`libs/core/wing/gateway/routes/session.py` 的 `/api/session/list`）：
 
 - ``status``：逗号分隔的状态过滤（``inactive`` / ``idle`` / ``working`` /
   ``waiting``）；``tag``：逗号分隔的标签过滤（AND —— 必须全部携带）；两者同时

@@ -1,6 +1,6 @@
 """位置门禁：必须在 xdist controller 上生效的钩子只能住 ``libs/wing-probe/conftest.py``。
 
-**为什么需要**（实测机制，见 `docs/dev/probe-testing.md` 的「并行」一节）：
+**为什么需要**（实测机制）：
 pytest 的 conftest 加载只从某个路径**向上**走（`Config._importconftest`：
 `for parent in reversed((directory, *directory.parents))`），而从不下潜。
 执行测试的进程在收集时会逐层加载，但 **xdist 的 controller 不做收集**——它只为

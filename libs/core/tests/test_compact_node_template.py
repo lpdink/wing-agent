@@ -1,6 +1,6 @@
 """压缩节点模板：槽位渲染 / 解析 / 文件清单 / 标签剥离。
 
-契约见 ``docs/dev/compaction.md`` §2：节点正文是一条 user 消息，正文按模板承载四个
+契约：节点正文是一条 user 消息，正文按模板承载四个
 槽位——``[Compact]`` 摘要 + ``last-user-message`` / ``read-files`` / ``modified-files``。
 槽位**有则替换、无则继承（仅 last-user）、空则整块省略**，因此节点不随压缩次数增长。
 
@@ -572,7 +572,7 @@ class TestDoCompactSlots:
         消息不进摘要），连压缩都不发生；**后面跟着的只有 assistant / tool 消息**时切点
         落在整窗末端，压掉的是节点自己——新节点继承同一份原话、大小不变。（区间里带上
         更新的原话时槽位被替换、节点随之缩小，那是正常多轮对话的形态，不属于这条边界。）
-        这是"不限制槽位长度"的代价，不是崩溃；边界登记在 docs/dev/compaction.md。
+        这是"不限制槽位长度"的代价，不是崩溃。
         """
         huge = "x" * 40_000
         cm = make_cm(
@@ -671,9 +671,8 @@ class TestDoCompactSlots:
         """已知边界：区间里带媒体时，压缩请求不再逐字节等于 ``[system] + 区间``。
 
         ``_for_summary`` 剥掉媒体引用（摘要目标是文本），纯图消息换成短标记——协议层
-        因此与主请求不同。原链消息零改动；这是**既有**行为，红线只对纯文本区间成立
-        （见 docs/dev/compaction.md 的已知边界）。这条用例钉住现状，防止它被顺手改成
-        另一副样子而无人察觉。
+        因此与主请求不同。原链消息零改动；这是**既有**行为，红线只对纯文本区间成立。
+        这条用例钉住现状，防止它被顺手改成另一副样子而无人察觉。
         """
         media = MediaRef(id="a" * 64, mime="image/png", bytes=3, width=1, height=1)
         text_with_image = Message(role="user", content="look", media=[media])

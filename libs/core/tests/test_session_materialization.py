@@ -1,7 +1,6 @@
 """会话物化（materialization）：第一条用户消息之前，磁盘上零痕迹。
 
-不变量（本次变更的核心；口径见 ``docs/dev/usage.md`` 与
-``docs/dev/architecture.md`` 的会话生命周期一节）：
+不变量（本次变更的核心）：
 
 - 新建会话在第一条用户消息到来前**只是内存草稿**：不建目录、不写
   ``metadata.json`` / ``history.jsonl``，也不写用量目录（``session_catalog``）；
