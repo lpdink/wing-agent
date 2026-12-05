@@ -1,26 +1,21 @@
-"""`.githooks/commit-msg` 的行为契约，以及它与 PR 标题门禁的一致性。
+"""`.githooks/commit-msg` 的行为契约。
 
-钩子是仓库里唯一自动执行的提交信息规则：英文 + 首行 `type(scope): description`
-≤72 字符（约定见 AGENTS.md「开发」，长度与字符集由钩子钉死）。这里用 subprocess 真跑它
-——钩子是独立脚本，只测它的 `problems()` 函数会漏掉「参数怎么读、退出码怎么给」这半边契约。
+钩子是仓库里唯一自动执行的提交信息规则：英文 + 首行 `type(scope): description` ≤72 字符。
+这里用 subprocess 真跑它——钩子是独立脚本，只测它的 `problems()` 函数会漏掉「参数怎么写、
+退出码怎么给」这半边契约。
 
-同一个契约还有第二个入口：`.github/workflows/pr-title.yml` 校验 PR 标题。两处各写一份
-实现就必然分叉，所以这里**真跑** workflow 那段内联脚本（`PR_TITLE` 传入、看退出码），用同一批
-样本——含长度边界与每个 CJK 区各一个字符——逐个与钩子对账（git 自己生成的提交前缀除外：
-`fixup! …` 是提交不是标题）。
+PR 标题门禁（`.github/workflows/pr-title.yml`）不另写一份判据，而是把标题喂给同一个脚本；
+本文件最后一条用例盯住这一点（别再长出第二份实现）。
 
-条件中立：钩子或 workflow 文件缺席即跳过。
+钩子文件缺席即跳过。
 """
 
 from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
-import os
-import re
 import subprocess
 import sys
-import textwrap
 import types
 from pathlib import Path
 
@@ -158,55 +153,32 @@ def test_reports_both_problems_at_once(tmp_path: Path) -> None:
     assert "CJK" in result.stderr
 
 
-def workflow_script() -> str:
-    """`pr-title.yml` 里那段内联 Python（heredoc 之间的正文，已去掉 YAML 缩进）。"""
-    workflow = PR_TITLE_WORKFLOW.read_text(encoding="utf-8")
-    block = re.search(r"python3 - <<'PY'\n(.*?)\n\s*PY\b", workflow, re.DOTALL)
-    assert block is not None, "pr-title.yml 的内联脚本找不到了"
-    return textwrap.dedent(block.group(1))
+@pytest.mark.parametrize("char", CJK_SAMPLES)
+def test_every_cjk_range_is_rejected(tmp_path: Path, char: str) -> None:
+    """CJK 区表逐段生效：任何一段被删，这一组样本里就有一条会漏过。"""
+    assert run_hook(tmp_path, f"{_PREFIX}{char}\n").returncode == 1
 
 
-def workflow_accepts(script: str, title: str) -> bool:
-    """真跑 workflow 那段脚本：退出码 0 = 标题通过。"""
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PR_TITLE": title},
-        check=False,
-    )
-    return result.returncode == 0
+def test_length_boundary_is_the_hook_limit(
+    hook: types.ModuleType, tmp_path: Path
+) -> None:
+    """上限边界：恰好 72 通过、73 拒绝。"""
+    assert run_hook(tmp_path, length_boundary(hook.SUBJECT_MAX) + "\n").returncode == 0
+    over = length_boundary(hook.SUBJECT_MAX + 1)
+    assert run_hook(tmp_path, over + "\n").returncode == 1
 
 
-def test_hook_and_pr_title_workflow_agree(hook: types.ModuleType) -> None:
-    """同一份契约的两个入口（提交信息 / PR 标题）判据一致。
+def test_pr_title_workflow_runs_this_hook_instead_of_reimplementing_it() -> None:
+    """PR 标题门禁只有一份实现：workflow 把标题喂给 `.githooks/commit-msg`。
 
-    不是比对两个正则的文本，而是**真跑** workflow 里的内联脚本（PR 标题经 `PR_TITLE`
-    环境变量传入，与 GitHub Actions 一致），拿它的退出码与钩子的判定逐条对账——
-    workflow 里新增/去掉某条判据会当场变红。
+    复述判据（正则 / CJK 区表 / 长度常量）在 workflow 里再写一遍就必然与钩子分叉；
+    这条用例盯住「没有第二份实现」这个结构事实。
     """
     if not PR_TITLE_WORKFLOW.is_file():
         pytest.skip(".github/workflows/pr-title.yml absent")
-    script = workflow_script()
-
-    accepted = [
-        *ACCEPTED,
-        f"  {ACCEPTED[0]}  ",  # 首尾空白不算内容（两侧都 strip）
-        length_boundary(hook.SUBJECT_MAX),  # 恰好到上限
-    ]
-    rejected = [
-        *REJECTED,
-        *[f"{_PREFIX}{char}" for char in CJK_SAMPLES],
-        length_boundary(hook.SUBJECT_MAX + 1),  # 超一个字符
-    ]
-
-    for subject in accepted:
-        assert workflow_accepts(script, subject) is True, (
-            f"PR 标题门禁拒了合规标题：{subject!r}"
+    workflow = PR_TITLE_WORKFLOW.read_text(encoding="utf-8")
+    assert ".githooks/commit-msg" in workflow
+    for duplicate in ("re.compile", "CJK_RANGES", "MAX_LEN", "-- ignore"):
+        assert duplicate not in workflow, (
+            f"pr-title.yml 里出现了第二份判据：{duplicate}"
         )
-        assert hook.problems(f"{subject}\n") == [], subject
-    for subject in rejected:
-        assert workflow_accepts(script, subject) is False, (
-            f"PR 标题门禁放行了不合规标题：{subject!r}"
-        )
-        assert hook.problems(f"{subject}\n"), subject

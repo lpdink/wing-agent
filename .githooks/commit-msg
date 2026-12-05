@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""commit-msg 钩子：commit message 的形态契约（规则见 AGENTS.md「开发」）。
+"""commit-msg 钩子：commit message 的形态契约（英文 + 首行 `type(scope): description`）。
 
 两条检查，一起报告：
 
@@ -10,6 +10,8 @@
 
 git 生成提交时调用本钩子，参数 = 提交信息文件（.git/COMMIT_EDITMSG）。注释行与 scissors
 之后是 git 的模板编排区（会被 git 移除），一并跳过，避免模板注释与 verbose diff 误报。
+`.github/workflows/pr-title.yml` 把 PR 标题写进一个临时文件后原样调用本脚本——判据只有
+这一份实现，别在别处再写一遍（否则两处会分叉）。
 merge / revert / fixup / squash / amend 这五类 git 自己生成的提交不经格式检查（它们不由
 人写，格式归 git）。逃生舱：git commit --no-verify。
 """
@@ -125,7 +127,7 @@ def main():
 
     print("", file=sys.stderr)
     print(
-        "❌ 提交信息不合约定（AGENTS.md「开发」）：commit message 一律英文，"
+        "❌ 提交信息不合约定：commit message 一律英文，"
         "首行格式与长度按下面的规则。",
         file=sys.stderr,
     )
