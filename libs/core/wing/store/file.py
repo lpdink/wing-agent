@@ -599,7 +599,7 @@ class FileSessionStore(SessionStore):
                     for entry in entries
                     if entry.name in valid_ids and Path(entry.path).is_dir()
                 }
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return
         yield from super().read_summaries_for_ids(matches)
 

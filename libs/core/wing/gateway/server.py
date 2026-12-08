@@ -607,6 +607,10 @@ class GatewayServer:
         frames = _event_frames(json.dumps(wire_dump(event)), event.type)
         if self._schedule_send(ws, frames, event.type, reply=reply):
             await reply
+        else:
+            log.debug(
+                f"Request error could not be queued for {self._ws_to_client.get(ws)}"
+            )
 
     def _schedule_send(
         self,
