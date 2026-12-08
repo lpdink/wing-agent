@@ -588,13 +588,16 @@ class FileSessionStore(SessionStore):
         return result
 
     def read_summaries_for_ids(self, session_ids: Set[str]) -> Iterator[SessionSummary]:
-        # 文件系统可能按别名打开目录。按枚举出的真实名字筛选后再读取摘要。
+        valid_ids = {validate_session_id(session_id) for session_id in session_ids}
+        if not valid_ids:
+            return
+        # 文件系统可能按别名打开目录。枚举真实名字并沿用全量列表的目录判据。
         try:
             with os.scandir(self._root) as entries:
                 matches = {
                     entry.name
                     for entry in entries
-                    if entry.name in session_ids and entry.is_dir()
+                    if entry.name in valid_ids and Path(entry.path).is_dir()
                 }
         except FileNotFoundError:
             return

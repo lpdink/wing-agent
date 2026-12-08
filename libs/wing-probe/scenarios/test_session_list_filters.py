@@ -293,6 +293,30 @@ async def test_active_filters_use_exact_directory_keys_for_draft_aliases(
     assert await _list(http, status=ACTIVE_STATUSES) == full[:-1]
 
 
+@pytest.mark.probe_env(models=[FILTER_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_active_filters_skip_a_symlink_loop(probe: Probe) -> None:
+    probe.register(FILTER_MODEL, Turn.of(text="healthy reply"))
+    http = probe.driver_required.http
+    loop = probe.env.session_dir("loop-key")
+    loop.symlink_to(loop.name, target_is_directory=True)
+    created = await http.request(
+        "POST",
+        "/api/session/create",
+        body={"session_id": loop.name, "agent": {"model_id": FILTER_MODEL}},
+    )
+    assert created["session_id"] == loop.name
+
+    healthy = await probe.session(model=FILTER_MODEL)
+    assert (await healthy.chat("healthy turn")).data["subtype"] == "success"
+    full = await _list(http)
+    assert _ids(full) == [healthy.session_id]
+    assert await _list(http, status="idle,inactive") == full
+    assert await _list(http, status=ACTIVE_STATUSES) == full
+    assert await _list(http, status="waiting") == []
+
+
 @pytest.mark.probe_env(models=[RAIL_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio

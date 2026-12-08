@@ -479,6 +479,10 @@ class TestIdResolution:
 
 
 class TestListSummaries:
+    def test_batch_rejects_invalid_ids(self, store: SessionStore):
+        with pytest.raises(ValueError, match="invalid session id"):
+            list(store.read_summaries_for_ids({".."}))
+
     def test_requires_messages_or_tags(self, store: SessionStore):
         # 只有 metadata（不带标签）又没有消息 → 不列出
         store.save_metadata(_sid("meta-only"), SessionMetadata(session_name="x"))

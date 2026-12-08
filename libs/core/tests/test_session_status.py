@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -445,8 +446,14 @@ class TestListSessionFilters:
 
         live_ids = [_sid("live-idle"), _sid("live-working")]
         cold_id = _sid("disk-only")
-        assert _ids_filtered(sm, statuses={"idle", "working", "waiting"}) == live_ids
+        scandir = Mock(wraps=os.scandir)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", scandir)
+            assert (
+                _ids_filtered(sm, statuses={"idle", "working", "waiting"}) == live_ids
+            )
         list_summaries.assert_not_called()
+        scandir.assert_called_once_with(store.root)
         assert read_summary.call_count == len(live_ids)
         read_summary.assert_has_calls([call(sid) for sid in live_ids], any_order=True)
 
