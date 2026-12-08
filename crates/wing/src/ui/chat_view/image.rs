@@ -73,24 +73,18 @@ impl ChatView {
     /// up in its own table anyway, which is both the dedupe and the "already
     /// probed" check.
     ///
-    /// The concatenation is buffered and only rebuilt when the cell set or some
-    /// cell's list changed — the frame asks for it twice, and a re-collection
-    /// copies every path of the whole view. The signature folds both halves
-    /// (cell count and the epochs' sum): the sum alone is not monotone (removing
-    /// a projected cell lowers it), so counting the cells with it keeps a
-    /// removal from cancelling a rebuild.
+    /// Projection reports changes when it measures a cell or draws it. Removing or moving cells
+    /// also invalidates the concatenation.
     ///
     /// User messages are not walked for *media* either: their pictures are gateway objects,
     /// not files, so there is no header to probe (`media::render_body` gets the shape from
     /// the ref itself). This walk is about local files only.
     pub fn image_candidates(&mut self) -> &[PathBuf] {
-        let signature = self.candidates_signature_now();
-        if self.candidates_signature != Some(signature) {
+        if std::mem::take(&mut self.candidates_dirty) {
             self.candidates.clear();
             for cell in &self.cells {
                 self.candidates.extend_from_slice(cell.image_candidates());
             }
-            self.candidates_signature = Some(signature);
         }
         &self.candidates
     }
@@ -98,17 +92,7 @@ impl ChatView {
     /// Drop the candidate buffer (the cells are gone).
     pub(super) fn forget_candidates(&mut self) {
         self.candidates.clear();
-        self.candidates_signature = None;
-    }
-
-    /// What the candidate buffer was built from: the cell count and the sum of
-    /// their `candidates_epoch`s.
-    fn candidates_signature_now(&self) -> (usize, u64) {
-        let epochs = self
-            .cells
-            .iter()
-            .fold(0u64, |acc, cell| acc.wrapping_add(cell.candidates_epoch()));
-        (self.cells.len(), epochs)
+        self.candidates_dirty = false;
     }
 }
 

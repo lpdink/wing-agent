@@ -14,6 +14,7 @@ mod interaction;
 mod modal;
 mod program_status;
 mod projection;
+mod render_performance;
 mod scrollbar;
 mod selection;
 mod send;

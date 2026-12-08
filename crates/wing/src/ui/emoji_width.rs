@@ -86,7 +86,11 @@ fn pin_cell(cell: &mut Cell) -> bool {
     // columns, and measuring them would make this cell look far wider than it
     // is. The injection pins its own cells, so this is the belt-and-braces
     // measure for anything else that ever carries a sequence.
-    let symbol = strip_osc8(cell.symbol());
+    let raw = cell.symbol();
+    if !raw.contains(EMOJI_PRESENTATION) {
+        return false;
+    }
+    let symbol = strip_osc8(raw);
     if !symbol.contains(EMOJI_PRESENTATION) {
         return false;
     }

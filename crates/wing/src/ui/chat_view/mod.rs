@@ -31,6 +31,7 @@
 
 mod cell;
 mod frame;
+mod heights;
 mod image;
 mod link;
 pub(crate) mod media;
@@ -57,6 +58,7 @@ use ratatui::text::Line;
 use crate::ui::cached_cell::CachedCell;
 
 use frame::FrameSnapshot;
+use heights::CellHeights;
 use link::LinkTable;
 
 /// Scrollable chat view — the viewport the overlay scrollbar (`ui::scrollbar`)
@@ -71,8 +73,8 @@ use link::LinkTable;
 /// block without widening the type's visibility.
 pub struct ChatView {
     pub(crate) cells: Vec<CachedCell>,
-    /// Cached wrap-aware line count per cell (mirrors cells.len()).
-    cell_heights: Vec<usize>,
+    cell_heights: CellHeights,
+    has_active_thinking: bool,
     /// Pending inputs below history, in gateway order followed by optimistic sends.
     pub(crate) pending: Vec<PendingMessage>,
     /// User Message UUIDs projected into this transcript by replay or live commit.
@@ -128,9 +130,8 @@ pub struct ChatView {
     frame_insets: Vec<u16>,
     /// The cells' image paths, concatenated — see [`ChatView::image_candidates`].
     candidates: Vec<PathBuf>,
-    /// What `candidates` was built from — `(cell count, Σ CachedCell::candidates_epoch)`
-    /// (`None` = never built). See [`ChatView::image_candidates`].
-    candidates_signature: Option<(usize, u64)>,
+    /// A committed cell's projected candidate list or position changed.
+    candidates_dirty: bool,
     /// Graphemes of the visible chat rows as of the last *drag* frame — the
     /// copy-on-select source (see [`FrameSnapshot`]).
     ///
@@ -153,7 +154,8 @@ impl ChatView {
     pub fn new() -> Self {
         Self {
             cells: Vec::new(),
-            cell_heights: Vec::new(),
+            cell_heights: CellHeights::default(),
+            has_active_thinking: false,
             pending: Vec::new(),
             committed_user_messages: HashSet::new(),
             pending_heights: Vec::new(),
@@ -170,7 +172,7 @@ impl ChatView {
             frame_images: Vec::new(),
             frame_insets: Vec::new(),
             candidates: Vec::new(),
-            candidates_signature: None,
+            candidates_dirty: false,
             snapshot: FrameSnapshot::default(),
         }
     }

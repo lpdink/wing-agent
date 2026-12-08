@@ -21,6 +21,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::widgets::Widget;
 use ratatui::widgets::Wrap;
 
+use crate::render::markdown::MAX_ANCHOR_ROWS;
 use crate::render::renderable::CellContext;
 
 use super::ChatCell;
@@ -191,23 +192,24 @@ impl ChatView {
         if viewport == 0 {
             return false;
         }
-        let Some(&height) = self.cell_heights.get(index) else {
+        if index >= self.cell_heights.len() {
             return false;
-        };
-        let mut start = self.header_lines.len();
-        for h in self.cell_heights.iter().take(index) {
-            start += h;
         }
-        let end = start + height;
+        let header = self.header_lines.len();
+        let start = header + self.cell_heights.start(index);
+        let end = header + self.cell_heights.end(index);
         let top = self.geometry.scroll_offset;
         start < top + viewport && end > top
     }
 
     fn update_heights(&mut self, width: u16, ctx: &CellContext<'_>) {
-        self.cell_heights.resize(self.cells.len(), 0);
-        for (i, cached) in self.cells.iter_mut().enumerate() {
-            self.cell_heights[i] = cached.compute_height(width, ctx);
-        }
+        self.cell_heights
+            .refresh(&mut self.cells, width, ctx, |cell| {
+                let epoch = cell.candidates_epoch();
+                let height = cell.compute_height(width, ctx);
+                self.candidates_dirty |= epoch != cell.candidates_epoch();
+                height
+            });
         self.pending_heights.resize(self.pending.len(), 0);
         for (i, msg) in self.pending.iter_mut().enumerate() {
             self.pending_heights[i] = msg.cell.compute_height(width, ctx);
@@ -248,7 +250,7 @@ impl Widget for ChatViewWidget<'_> {
         // Update heights for stale cells.
         self.view.update_heights(area.width, &self.ctx);
         let header_height = self.view.header_lines.len();
-        let cell_total: usize = self.view.cell_heights.iter().sum();
+        let cell_total: usize = self.view.cell_heights.total();
         let pending_total: usize = self.view.pending_heights.iter().sum();
         let total = header_height + cell_total + pending_total;
 
@@ -339,18 +341,21 @@ impl Widget for ChatViewWidget<'_> {
         // `frame_insets`; the copy path reads that table instead of replaying
         // the layout (the test `frame::tests::snapshot_row_insets_match_the_rendered_rows`
         // compares the table against the columns actually written).
-        let mut accumulated = header_height;
         let cell_count = self.view.cell_heights.len();
         let pending_count = self.view.pending_heights.len();
+        let first = self
+            .view
+            .cell_heights
+            .first_visible(scroll.saturating_sub(header_height));
+        let mut accumulated = header_height + self.view.cell_heights.start(first);
 
-        for i in 0..cell_count + pending_count {
-            let height = if i < cell_count {
-                self.view.cell_heights[i]
-            } else {
-                self.view.pending_heights[i - cell_count]
-            };
+        for i in first..cell_count + pending_count {
             let cell_start = accumulated;
-            let cell_end = accumulated + height;
+            let cell_end = if i < cell_count {
+                header_height + self.view.cell_heights.end(i)
+            } else {
+                accumulated + self.view.pending_heights[i - cell_count]
+            };
             accumulated = cell_end;
 
             // Skip cells entirely before the visible window.
@@ -424,8 +429,10 @@ impl Widget for ChatViewWidget<'_> {
             // before and after their turn-end reconcile): every line is
             // already ≤ width — blit the visible slice directly, no
             // Paragraph wrap Composer, no to_vec clone.
+            let epoch = cached.candidates_epoch();
             if cached.is_prewrapped(content_area.width, &self.ctx) {
                 let cell = cached.compute_cell_frame(content_area.width, &self.ctx);
+                self.view.candidates_dirty |= i < cell_count && epoch != cell.candidates_epoch;
                 record_frame_images(
                     &mut frame_images,
                     &cell,
@@ -465,7 +472,7 @@ impl Widget for ChatViewWidget<'_> {
             }
 
             let cell = cached.compute_cell_frame(content_area.width, &self.ctx);
-            let cell_lines = cell.lines.to_vec();
+            self.view.candidates_dirty |= i < cell_count && epoch != cell.candidates_epoch;
             record_frame_images(
                 &mut frame_images,
                 &cell,
@@ -497,9 +504,12 @@ impl Widget for ChatViewWidget<'_> {
                     cell_area.width.saturating_sub(super::media::TEXT_WIDTH_SUB),
                     cell_visible.saturating_sub(top_pad + bottom_pad) as u16,
                 );
-                Paragraph::new(cell_lines)
+                // Row 0 is top padding.
+                let (lines, scroll) =
+                    cell.paragraph_window(skip.saturating_sub(1) as u16, text_area.height);
+                Paragraph::new(lines.to_vec())
                     .wrap(Wrap { trim: false })
-                    .scroll((skip.saturating_sub(1) as u16, 0)) // row 0 is top padding
+                    .scroll((scroll, 0))
                     .render(text_area, buf);
                 render_y += cell_visible as u16;
                 if render_y >= content_area.bottom() {
@@ -508,9 +518,10 @@ impl Widget for ChatViewWidget<'_> {
                 continue;
             }
 
-            Paragraph::new(cell_lines)
+            let (lines, scroll) = cell.paragraph_window(skip as u16, cell_area.height);
+            Paragraph::new(lines.to_vec())
                 .wrap(Wrap { trim: false })
-                .scroll((skip as u16, 0))
+                .scroll((scroll, 0))
                 .render(cell_area, buf);
 
             // The user-message branch above owns its own padding rows, so link
@@ -564,13 +575,31 @@ fn record_frame_images(
     render_y: u16,
     cell_visible: usize,
 ) {
-    if !cell.has_images() {
-        return;
-    }
-    for span in cell.images.iter().flatten() {
-        let row = cell.image_row(span.line);
-        if let Some(frame) = frame_image_for(span, row, band, skip, render_y, cell_visible) {
-            out.push(frame);
+    // An anchor can start above the viewport and still intersect it. The layout caps each
+    // image's height, so rows any further up cannot contribute to this frame.
+    let first = skip.saturating_sub(usize::from(MAX_ANCHOR_ROWS) - 1);
+    let end = skip + cell_visible;
+    if cell.image_rows.is_empty() {
+        let rows = &cell.images[first.min(cell.images.len())..end.min(cell.images.len())];
+        for span in rows.iter().flatten() {
+            if let Some(frame) =
+                frame_image_for(span, span.line, band, skip, render_y, cell_visible)
+            {
+                out.push(frame);
+            }
+        }
+    } else {
+        let first_anchor = cell.image_rows.partition_point(|&(_, row)| row < first);
+        for &(line, row) in &cell.image_rows[first_anchor..] {
+            if row >= end {
+                break;
+            }
+            for span in &cell.images[line] {
+                if let Some(frame) = frame_image_for(span, row, band, skip, render_y, cell_visible)
+                {
+                    out.push(frame);
+                }
+            }
         }
     }
 }
@@ -640,6 +669,65 @@ mod tests {
     ///
     /// 本条锚定的是「两条快路之间」的等价（两边都断言走了 blit）；「快路 == `Paragraph`」
     /// 由上面的 `a_fitting_line_set_blits_identically_to_a_paragraph` 闭合。
+    #[test]
+    fn paragraph_window_matches_full_reflow_at_every_scroll_offset() {
+        let (palette, layout) = test_ctx();
+        let ctx = make_ctx(&palette, &layout);
+        let text = format!(
+            "short\n\n{}\n{}\nend",
+            "⚠️ 中文 plain words ".repeat(40),
+            "a".repeat(110)
+        );
+        let mut cell = crate::ui::cached_cell::CachedCell::new(ChatCell::UserMessage(text.into()));
+        let width = 27;
+        let height = cell.compute_height(width, &ctx);
+        let frame = cell.compute_cell_frame(width, &ctx);
+        let area = Rect::new(0, 0, width - super::super::media::TEXT_WIDTH_SUB, 4);
+        for skip in 0..=height as u16 {
+            let mut background = ratatui::buffer::Cell::EMPTY;
+            background.set_style(Style::default().bg(palette.surface));
+            let base = Buffer::filled(area, background);
+            let mut full = base.clone();
+            Paragraph::new(frame.lines.to_vec())
+                .wrap(Wrap { trim: false })
+                .scroll((skip, 0))
+                .render(area, &mut full);
+            let mut visible = base;
+            let (lines, scroll) = frame.paragraph_window(skip, area.height);
+            Paragraph::new(lines.to_vec())
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0))
+                .render(area, &mut visible);
+            assert_eq!(visible, full, "scroll offset {skip}");
+        }
+    }
+
+    #[test]
+    fn offscreen_tool_result_updates_the_height_index() {
+        let mut view = ChatView::new();
+        let tool = crate::ui::cells::tool_call::ToolCallBlock::new(
+            "Bash".into(),
+            serde_json::json!({"command": "pwd"}),
+            "tool".into(),
+        );
+        view.push(ChatCell::ToolCall(tool));
+        view.push(ChatCell::UserMessage("visible tail".into()));
+        let before = render_view(&mut view, 40, 3);
+        let before_height = view.content_height();
+        let before_offset = view.scroll_position();
+        assert!(buffer_text(&before).contains("visible tail"));
+
+        view.set_tool_result_by_index(0, "first\nsecond\nthird".into(), true);
+        let after = render_view(&mut view, 40, 3);
+        assert_eq!(after, before);
+        assert_eq!(view.content_height(), before_height + 3);
+        assert_eq!(view.scroll_position(), before_offset + 3);
+
+        view.jump_top();
+        let at_top = render_view(&mut view, 40, 5);
+        assert!(buffer_text(&at_top).contains("third"));
+    }
+
     #[test]
     fn a_finalized_stream_and_a_plain_cell_render_the_same_frame() {
         let text = concat!(
@@ -754,8 +842,8 @@ mod tests {
         let ctx = make_ctx(&p, &l);
         view.update_heights(80, &ctx);
         assert_eq!(view.cell_heights.len(), 2);
-        assert!(view.cell_heights[0] > 0);
-        assert!(view.cell_heights[1] > 0);
+        assert!(view.cell_heights.end(0) > 0);
+        assert!(view.cell_heights.end(1) > view.cell_heights.start(1));
     }
 
     #[test]
@@ -990,8 +1078,7 @@ mod tests {
         assert_eq!(view.reasoning_sweep_deadline(now), None, "不可见就 park");
 
         // 画一帧的等价物：缓存高度 + 写几何（widget 在渲染时做这两件事）。
-        let height = view.cells[0].compute_height(80, &ctx);
-        view.cell_heights = vec![height];
+        view.update_heights(80, &ctx);
         view.geometry = super::super::ChatGeometry {
             area: Rect::new(0, 0, 80, 24),
             scroll_offset: 0,
@@ -1002,7 +1089,7 @@ mod tests {
         assert!(deadline > now, "截止时刻必须严格在未来");
 
         // 滚出视口：park（看不见的动画不花钱）——滚回来又排上。
-        let height = view.cell_heights[0];
+        let height = view.cell_heights.end(0);
         view.geometry.scroll_offset = height + 10;
         assert_eq!(
             view.reasoning_sweep_deadline(now),
