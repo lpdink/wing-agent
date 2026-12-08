@@ -22,9 +22,17 @@ use wing_api_client::GatewayClient as GatewayApiClient;
 /// `color` is off unless stdout is a TTY, `NO_COLOR` is unset-or-empty (the
 /// no-color.org semantics: "present and not an empty string") and the
 /// terminal does not declare itself dumb.
+///
+/// `agent`: the command runs inside a session's shell ([`in_agent_shell`]) —
+/// the reader is an agent, so tables drop the box drawing ([`render_table`]).
+/// It answers "what shape", not "who": the reader's *id* is
+/// [`session_id_from_env`] (which additionally validates the value), and
+/// `--json` is unaffected either way: the machine surface never had a shape to
+/// lose.
 pub struct TableOutput {
     pub width: usize,
     pub color: bool,
+    pub agent: bool,
 }
 
 /// Table width for non-TTY output: the width the hand-laid tables used to be
@@ -41,6 +49,7 @@ impl TableOutput {
                 std::env::var_os("NO_COLOR").as_deref(),
                 std::env::var_os("TERM").as_deref(),
             ),
+            agent: in_agent_shell(),
         }
     }
 
@@ -80,6 +89,9 @@ pub fn single_line(s: &str) -> String {
 
 /// Render a plain table through the shared engine with the standard CLI inks
 /// (dim frame, bold header), sized to `out`. Trailing newline included.
+///
+/// The frame is skipped when `out.agent` is set: a session's shell reads the
+/// values, not the box drawing (see [`TableOutput`]).
 pub fn render_table(
     table: &crate::render::table::plain::PlainTable,
     palette: &crate::config::ThemePalette,
@@ -90,6 +102,7 @@ pub fn render_table(
     let opts = crate::render::table::plain::PlainOpts {
         width: out.width,
         color: out.color,
+        framed: !out.agent,
         frame: Style::new().fg(palette.dim),
         header: Style::new().fg(palette.text).bold(),
     };
@@ -211,24 +224,35 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 /// session id 的字节上限——与后端闸门 `common.utils.SESSION_ID_MAX_BYTES` 同值。
 const SESSION_ID_MAX_BYTES: usize = 128;
 
-/// The lineage parent for a session being created right now, read from the
-/// environment: `WING_SESSION_ID` is injected into every agent shell by the
-/// Bash tool, so a CLI invocation that runs inside a session can record *who
-/// created it*.
+/// 命令是不是在某个会话的 shell 里跑的：`WING_SESSION_ID` **在场**即可（值好坏不由它判）。
+///
+/// 这一个问题只决定**输出形状**——读者是不是 agent（表格去边框）。谁的会话 id、值是否
+/// 可用是另一个问题（[`session_id_from_env`]），两者刻意分开：形状不需要一个能用的 id，
+/// 而一个坏值也不该让输出退回人类形状。
+pub fn in_agent_shell() -> bool {
+    std::env::var_os("WING_SESSION_ID").is_some()
+}
+
+/// The session id of the shell this command runs in (`WING_SESSION_ID`), read
+/// from the environment: the Bash tool injects it into every agent shell, so a
+/// CLI invocation that runs inside a session knows *which* session that is.
+///
+/// 每个消费面各自解释这个值，读法只有这一份：血缘（新建会话的父）、唤醒目标、
+/// `wing ps` 的「读者自己那一行」。
 ///
 /// The env is a **soft signal**: absent (`None`) means "the user's own shell"
-/// → a root session; a malformed value is dropped with a warning and never
-/// blocks creation. The hygiene gate mirrors the backend's
+/// → a root session / no reader row; a malformed value is dropped with a
+/// warning and never blocks anything. The hygiene gate mirrors the backend's
 /// `is_valid_session_id` (a bad value would be a 400 there anyway) — this
 /// side just fails earlier and leaves a trace.
-pub fn parent_session_id_from_env() -> Option<String> {
+pub fn session_id_from_env() -> Option<String> {
     match std::env::var_os("WING_SESSION_ID") {
         Some(raw) => match raw.into_string() {
             Ok(value) => parent_session_id(Some(value)),
             Err(raw) => {
                 tracing::warn!(
                     value = ?raw,
-                    "WING_SESSION_ID is not valid UTF-8; ignoring it (lineage is a soft signal)"
+                    "WING_SESSION_ID is not valid UTF-8; ignoring it (it is a soft signal)"
                 );
                 None
             }
@@ -237,12 +261,12 @@ pub fn parent_session_id_from_env() -> Option<String> {
     }
 }
 
-/// [`parent_session_id_from_env`]'s pure core (the env is process-global and
+/// [`session_id_from_env`]'s pure core (the env is process-global and
 /// therefore untestable): `None` = variable absent, `Some` = its value.
 ///
-/// 归一化在这里做一次（首尾空白 trim）：三个消费者（血缘 / 唤醒目标 / 发送方声明）
-/// 拿到的是同一个规范形——同一个 env 读值不会在三处给出三种答案。trim 之后才判空，
-/// 所以纯空白等同于没设。
+/// 归一化在这里做一次（首尾空白 trim）：所有消费者（血缘 / 唤醒目标 / 发送方声明 /
+/// `wing ps` 的读者行）拿到的是同一个规范形——同一个 env 读值不会在各处给出不同答案。
+/// trim 之后才判空，所以纯空白等同于没设。
 ///
 /// Hygiene rules (same gate as the backend): non-empty, ≤ 128 **bytes**,
 /// no leading `.`, no path separators or `..`, no ASCII control characters.
@@ -262,7 +286,7 @@ fn parent_session_id(raw: Option<String>) -> Option<String> {
     // be able to inject newlines into the log.
     tracing::warn!(
         value = ?value,
-        "WING_SESSION_ID is not a well-formed session id; ignoring it (lineage is a soft signal)"
+        "WING_SESSION_ID is not a well-formed session id; ignoring it (it is a soft signal)"
     );
     None
 }

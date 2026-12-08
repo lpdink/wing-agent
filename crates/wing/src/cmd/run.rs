@@ -234,7 +234,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
 
             // 血缘采集：Bash 工具给 agent 的 shell 注入了 `WING_SESSION_ID`，
             // 于是"由谁创建"在创建请求里带上（软信号，非法值丢弃 + 留痕）。
-            let requested_parent = common::parent_session_id_from_env();
+            let requested_parent = common::session_id_from_env();
             let create_req = CreateSessionRequest {
                 template_name: args.agent.clone(),
                 workspace: workspace.clone(),
@@ -270,7 +270,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //    lose the only notification we care about. Failures are warnings —
     //    notify is a soft mechanism (same posture as lineage), and an explicit
     //    `--notify-to` mistake is reported verbatim rather than swallowed.
-    let parent = common::parent_session_id_from_env();
+    let parent = common::session_id_from_env();
     let answering = args.tool_call_id.is_some();
     // `created` 决定 send 失败时能不能撤：只有**本次新建**的那一行才是我们的东西。
     let mut created_by_us = false;

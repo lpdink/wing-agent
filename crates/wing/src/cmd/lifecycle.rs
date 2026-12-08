@@ -101,7 +101,7 @@ async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
     // 血缘采集：Bash 工具给 agent 的 shell 注入了 `WING_SESSION_ID`，于是"由谁
     // 创建"随创建请求带上；用户自己的 shell 里没有它 = 根会话（软信号：
     // 非法值丢弃 + 留痕，绝不阻断创建）。
-    let requested_parent = common::parent_session_id_from_env();
+    let requested_parent = common::session_id_from_env();
     let request = CreateSessionRequest {
         template_name: args.agent.clone(),
         workspace,

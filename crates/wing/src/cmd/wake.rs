@@ -292,7 +292,7 @@ pub(crate) fn resolve_target(explicit: Option<&str>) -> Result<String> {
     if let Some(value) = explicit.map(str::trim).filter(|v| !v.is_empty()) {
         return Ok(value.to_string());
     }
-    match common::parent_session_id_from_env() {
+    match common::session_id_from_env() {
         Some(session_id) => Ok(session_id),
         None => bail!(NO_TARGET),
     }
@@ -881,12 +881,36 @@ mod tests {
         assert!(has_schedule(&args));
     }
 
+    /// 会话 shell 里 `wing watch --list` 也不画框线（与 `wing ps` 同一条规则：
+    /// 表格形状由输出环境决定，不是各命令自己说了算）；人类 shell 仍画。
+    #[test]
+    fn the_list_drops_the_frame_inside_a_session_shell() {
+        let palette = ThemePalette::from_config(&AppConfig::load().colors);
+        let out = |agent| TableOutput {
+            width: common::PIPE_WIDTH,
+            color: false,
+            agent,
+        };
+        let human = format_wakes(&[wake_info("timer")], true, &palette, &out(false));
+        assert!(human.starts_with('┏'), "{human}");
+        assert!(human.contains("NEXT"), "表头在：{human}");
+
+        let agent = format_wakes(&[wake_info("timer")], true, &palette, &out(true));
+        assert!(
+            !agent.contains(['┏', '┓', '┗', '┛', '┃', '│', '━']),
+            "agent shell 不画框线：{agent}"
+        );
+        assert!(agent.starts_with("ID"), "header 仍在：{agent}");
+        assert!(agent.contains("#7"), "{agent}");
+    }
+
     #[test]
     fn the_next_column_never_shows_the_last_fire_time() {
         let palette = ThemePalette::from_config(&AppConfig::load().colors);
         let out = TableOutput {
             width: common::PIPE_WIDTH,
             color: false,
+            agent: false,
         };
         let mut finished = wake_info("timer");
         finished.state = "done".into();
@@ -918,6 +942,7 @@ mod tests {
         let out = TableOutput {
             width: common::PIPE_WIDTH,
             color: false,
+            agent: false,
         };
         let active = format_wakes(&[], false, &palette, &out);
         assert!(active.contains("--all"), "{active}");
@@ -931,6 +956,7 @@ mod tests {
         let out = TableOutput {
             width: common::PIPE_WIDTH,
             color: false,
+            agent: false,
         };
         let text = format_wakes(
             &[wake_info("timer"), wake_info("session")],

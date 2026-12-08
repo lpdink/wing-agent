@@ -29,8 +29,9 @@
 //! **层投影**：[`Forest::level`] 取某 scope 的**直接子**，一行不少——一层的行集就是
 //! 拓扑本身，与「会话在不在内存」无关。存活闭包 `kept(r) = live(r) ∨ pinned(r) ∨
 //! ∃ 子 c: kept(c)`（`live = status != inactive`）只服务 [`Forest::level_live`]：
-//! `wing ps` 的默认口径「只列活的、一行一个任务」。闭包在那里是必要的——否则一个已
-//! 逐出的父任务凭空消失，它的活子会升成假根。
+//! `wing ps` 默认视图的**任务行**（一行一个任务，外加任意深度的活跃 sub；那条行集规则
+//! 是 CLI 的事，见 `cmd::ps::level_rows`）。闭包在这里是必要的——否则一个已逐出的父任务
+//! 凭空消失，它的活子会升成假根。
 //!
 //! 不变量（本模块的测试锚定）：投影是 `(rows, scope)` 的**纯函数**——不看时钟、不看
 //! 随机数、不看输入顺序（同 id 的重复行例外：只可能来自畸形的输入，届时按输入序兜底
@@ -299,6 +300,20 @@ impl<'a> Forest<'a> {
         self.parent.get(index).copied().flatten()
     }
 
+    /// 该行的祖先链（父 → 根）。有效父链在 [`Self::build`] 里已断环，所以这条链必然
+    /// 终止、不含重复——消费面不必自己防环（别拿原始 `parent_session_id` 走那条链）。
+    ///
+    /// 三个消费面共用它：层视图的 `❯` 祖先标记（`ui::popup`）、侧栏 reveal 的展开链
+    /// （`app::session_sidebar`）、`wing ps` 的「这行是我派发的吗」。
+    pub fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.parent_of(index), |parent| self.parent_of(*parent))
+    }
+
+    /// `index` 是不是 `ancestor` 的后代（严格：自己不算自己的后代）。
+    pub fn is_descendant_of(&self, index: usize, ancestor: usize) -> bool {
+        self.ancestors(index).any(|parent| parent == ancestor)
+    }
+
     /// 层投影：`scope` 的直接子，顺序 = 森林全序在该层的限制。
     ///
     /// `None` = 根层；`Some(id)` = 该会话的子层，未知 id（已归档 / 不在本轮列表）→
@@ -320,8 +335,9 @@ impl<'a> Forest<'a> {
         }
     }
 
-    /// 层投影的存活视图：[`Self::level`] ∩ 保留集。`wing ps` 的默认口径（`--all` 才用
-    /// [`Self::level`]）——那里的问题「今天在跑什么」本来就以存活为答案。
+    /// 层投影的存活视图：[`Self::level`] ∩ 保留集。`wing ps` 默认视图的**任务行**取自
+    /// 这里（`--all` 才用 [`Self::level`]）——那里的问题「今天在跑什么」本来就以存活为
+    /// 答案；它在任务行之上再并上「活跃的 sub」与「读者自己」（见 `cmd::ps::level_rows`）。
     ///
     /// 这里返回拥有型（`level` 借用）：它是 CLI 每次调用算一次的行集，多一次分配无妨；
     /// 面板那条热路径（每次按键）走 [`Self::level`] 的零分配切片。
@@ -344,11 +360,11 @@ pub fn build_forest(rows: &[TreeRow<'_>]) -> Vec<TreeEntry> {
 /// 「画成什么样」，与「留不留这一行」是两个问题。）
 ///
 /// 它是保留集的**种子**（`build` 里再并上 pin 与「有被保留的子」），只被
-/// [`Forest::level_live`] 消费。`wing ps` 的 `--flat` / `--tree` / `--json` 走的是
-/// 早先的行集（逐字兼容）：默认（无 `--all` / `--tag` / `--parent`）先丢掉
-/// `inactive`，`--tree` 因此是在剪过的集合上建森林——闭包不生效，被逐出的父不成行、
-/// 它的活子升成根；`--flat` / `--json` 干脆不建森林。默认的层视图不走那条路：它在
-/// 全集上建森林，过滤发生在投影之后。
+/// [`Forest::level_live`] 消费。`wing ps` 的 `--tree` / `--json` 走的是早先的行集
+/// （逐字兼容）：默认（无 `--all` / `--tag` / `--parent`）先丢掉 `inactive`，
+/// `--tree` 因此是在剪过的集合上建森林——闭包不生效，被逐出的父不成行、它的活子升成
+/// 根；`--json` 干脆不建森林。默认的层视图不走那条路：它在全集上建森林，过滤发生在
+/// 投影之后。
 fn is_live(status: Option<SessionStatus>) -> bool {
     status != Some(SessionStatus::Inactive)
 }
@@ -475,6 +491,46 @@ mod tests {
 
     fn micros(at: &str) -> i64 {
         parse_timestamp_micros(at).expect("fixture timestamp parses")
+    }
+
+    /// 祖先链（父 → 根）与后代判定：三个消费面（`❯` 标记 / 侧栏 reveal / `wing ps`
+    /// 的「我派的」）共用这一份，所以链的形状本身就是契约。
+    #[test]
+    fn ancestors_walk_from_the_parent_to_the_root() {
+        let rows = [
+            row("root", None),
+            row("child", Some("root")),
+            row("grand", Some("child")),
+            row("orphan", Some("ghost")),
+        ];
+        let forest = Forest::build(&rows);
+        assert_eq!(
+            ids(&rows, &forest.ancestors(2).collect::<Vec<_>>()),
+            ["child", "root"]
+        );
+        assert_eq!(
+            ids(&rows, &forest.ancestors(1).collect::<Vec<_>>()),
+            ["root"]
+        );
+        assert!(forest.ancestors(0).next().is_none(), "根没有祖先");
+        // 幽灵父（不在集合里）断了链：孤儿与根一样没有祖先。
+        assert!(forest.ancestors(3).next().is_none());
+
+        assert!(forest.is_descendant_of(2, 0), "孙是根的后代");
+        assert!(forest.is_descendant_of(2, 1));
+        assert!(forest.is_descendant_of(1, 0));
+        assert!(!forest.is_descendant_of(0, 2), "严格：父不是子的后代");
+        assert!(!forest.is_descendant_of(1, 1), "自己不是自己的后代");
+        assert!(!forest.is_descendant_of(3, 0), "幽灵链不算血缘");
+    }
+
+    /// 环（只可能来自手改 metadata）不会让祖先链挂死：环上的节点升根，链为空。
+    #[test]
+    fn ancestors_terminate_on_a_cycle() {
+        let rows = [row("a", Some("b")), row("b", Some("a"))];
+        let forest = Forest::build(&rows);
+        assert!(forest.ancestors(0).next().is_none());
+        assert!(forest.ancestors(1).next().is_none());
     }
 
     /// 从根层起递归收集各层的行（层序拼接 = 全序）。

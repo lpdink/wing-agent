@@ -494,6 +494,7 @@ mod tests {
             &PlainOpts {
                 width: 60,
                 color: false,
+                framed: true,
                 frame: Style::new(),
                 header: Style::new(),
             },
@@ -517,6 +518,7 @@ mod tests {
                 &PlainOpts {
                     width: budget,
                     color: false,
+                    framed: true,
                     frame: Style::new(),
                     header: Style::new(),
                 },

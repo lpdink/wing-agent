@@ -1181,6 +1181,7 @@ mod tests {
         TableOutput {
             width: common::PIPE_WIDTH,
             color: false,
+            agent: false,
         }
     }
 
@@ -1738,6 +1739,7 @@ mod tests {
         let narrow = TableOutput {
             width: 60,
             color: false,
+            agent: false,
         };
         let plan = Plan::resolve_at(&opts(), date("2026-10-25")).unwrap();
         let text = format_dashboard(

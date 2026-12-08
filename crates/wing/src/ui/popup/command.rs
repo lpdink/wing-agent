@@ -476,14 +476,9 @@ fn current_chain(
     let Some(start) = candidates.iter().position(|c| c.id == current) else {
         return chain;
     };
-    let mut cursor = Some(start);
-    while let Some(index) = cursor {
-        if !chain.insert(index) {
-            // 有效父链已由内核断环；这里只保证「不挂死」而不是「画得对」。
-            break;
-        }
-        cursor = forest.parent_of(index);
-    }
+    // 有效父链已由内核断环：`ancestors` 必然终止且不含重复。
+    chain.insert(start);
+    chain.extend(forest.ancestors(start));
     chain
 }
 

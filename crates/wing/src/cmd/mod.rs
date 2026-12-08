@@ -251,24 +251,31 @@ pub enum Command {
         timeout: u64,
     },
 
-    /// List sessions, one row per task (descendants fold into a SUB column).
+    /// List sessions: one row per task plus one row per active sub-agent.
     ///
-    /// The human default is level 0 of the lineage: one row per task, every
-    /// descendant folded into a `SUB` column (`40 ?1 ●3` = descendants /
-    /// of them waiting for you / of them working). A task stays in that view
-    /// while any of its descendants is still around, so the inactive filter
-    /// never cuts a subs off from the task that spawned it. Expand with
-    /// `--parent <sid>` (that task's subs, one level down) or `--tree` (the
-    /// whole forest); `--flat` prints the flat list this command used to
-    /// print. `--tag` and `--parent` narrow the row set and therefore carry
-    /// neither the SUB column nor the footer (see those flags).
+    /// The human default lists **tasks** — level 0 of the lineage, one row
+    /// each, descendants counted in a `SUB` column (`40 ?1 ●3` = sub-agents /
+    /// of them waiting for you / of them working; the count includes the ones
+    /// that also get their own row) — **and** one row per active sub-agent
+    /// (`working` / `waiting`, at any depth): what is running never hides
+    /// behind a fold. A task stays in that view while any of its descendants is
+    /// still around, so the inactive filter never cuts a subtree off from the
+    /// task that spawned it. Sub rows carry a `↳` before their id.
+    ///
+    /// Row order answers the reader's questions in turn: yourself (only inside
+    /// a session's shell, marked `->you`), the active sessions in your subtree,
+    /// every other active session, pinned, idle. In a session's shell the table
+    /// is printed without a frame. Expand with `--parent <sid>` (that task's
+    /// sub-agents, one level down) or `--tree` (the whole forest, every status);
+    /// `--tag` and `--parent` narrow the row set and therefore carry neither
+    /// the SUB column nor the footer (see those flags).
     Ps {
         /// Show all sessions including inactive ones.
         ///
-        /// In the default (one row per task) view this widens which tasks
-        /// appear — rows stay folded into their task; use --flat to list
-        /// every session. Pinned sessions are shown even without this flag
-        /// (pin means "keep this one in sight").
+        /// In the default (task) view this widens which tasks appear — rows
+        /// stay folded into their task, and sub-agents are listed only while
+        /// active. Pinned sessions are shown even without this flag (pin means
+        /// "keep this one in sight").
         #[arg(long = "all")]
         all: bool,
         /// Filter by tag (repeatable / comma-separated; multiple tags = AND).
@@ -287,7 +294,7 @@ pub enum Command {
         ///
         /// Lineage in one question: "who did I spawn?" — one level down, one
         /// row per child. Implies --all — lineage is a long-term fact (same
-        /// rationale as --tag): a scheduler's subs is usually idle or
+        /// rationale as --tag): a scheduler's subs are usually idle or
         /// inactive by the time you look. No SUB column here either: these
         /// rows are the subs, and their rollups would count grandchildren
         /// outside this layer (a gateway that answers ?parent= with direct
@@ -303,15 +310,8 @@ pub enum Command {
         /// creator is not in the listed set renders as a root (so
         /// `--parent X --tree` shows X's children at depth 0). Human table
         /// only: with --json the machine surface stays the flat list.
-        #[arg(long = "tree", conflicts_with = "flat")]
+        #[arg(long = "tree")]
         tree: bool,
-        /// Print the flat list: one row per session, six columns, no SUB.
-        ///
-        /// The layout `wing ps` printed before the level view — same rows in
-        /// the same order. Scripts that parse the human table should read
-        /// --json instead.
-        #[arg(long = "flat")]
-        flat: bool,
         /// Redraw every 2 seconds (clear screen + reprint).
         ///
         /// A display mode, not a stream: each redraw repeats the whole table, so
@@ -871,14 +871,13 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 tag,
                 parent,
                 tree,
-                flat,
                 watch,
             } => {
                 crate::cmd::ps::run_ps(
                     all,
                     &tag,
                     parent.as_deref(),
-                    crate::cmd::ps::TableMode::pick(tree, flat),
+                    crate::cmd::ps::TableMode::pick(tree),
                     cli.json,
                     watch,
                 )
@@ -1189,7 +1188,7 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
     // 与 `/new` / stdio / acp 同一口径。
     let create_req = wing_api_client::models::CreateSessionRequest {
         workspace: workspace.clone(),
-        parent_session_id: common::parent_session_id_from_env(),
+        parent_session_id: common::session_id_from_env(),
         ..Default::default()
     };
     let session = http

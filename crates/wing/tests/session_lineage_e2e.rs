@@ -186,7 +186,7 @@ async fn wing_run_reports_the_recorded_parent() {
 
     let child = spawn_wing(
         home.path(),
-        &["run", "-p", "task for the subs", "--json"],
+        &["run", "-p", "task for the team", "--json"],
         Some("sched"),
     );
     let output = child.wait_with_output().await.expect("wing run exits");
@@ -206,7 +206,7 @@ async fn wing_run_reports_the_origin_without_touching_the_body() {
     let home = TempHome::new(gateway.port());
 
     let (code, stdout, stderr) = e2e::run_wing_with_env(
-        &["run", "-p", "task for the subs", "--json"],
+        &["run", "-p", "task for the team", "--json"],
         home.path(),
         &[("WING_SESSION_ID", "sched")],
     )
@@ -214,10 +214,10 @@ async fn wing_run_reports_the_origin_without_touching_the_body() {
     assert_eq!(code, 0, "stderr: {stderr}");
 
     let sent = wait_send(&gateway).await;
-    assert_eq!(sent["content"], "task for the subs", "正文原样，不加前缀");
+    assert_eq!(sent["content"], "task for the team", "正文原样，不加前缀");
     assert_eq!(sent["origin_session_id"], "sched");
     let printed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
-    assert_eq!(printed["prompt"], "task for the subs");
+    assert_eq!(printed["prompt"], "task for the team");
     assert_eq!(printed["attribution"], "sched");
 }
 
@@ -480,10 +480,10 @@ async fn wing_ps_tree_draws_the_forest() {
     assert!(stdout.contains("┃ sched"), "{stdout}");
 }
 
-/// `wing ps` 的人类默认输出是层视图：一行一个任务、后代折进 `SUB` 列、行尾说明
-/// 两条展开出口。
+/// `wing ps` 的人类默认输出：一行一个任务 **+ 一行一个活跃的 sub**，idle 的后代折进
+/// `SUB` 列，行尾说明两条展开出口。
 #[tokio::test(flavor = "multi_thread")]
-async fn wing_ps_default_folds_the_crew_into_one_row() {
+async fn wing_ps_default_lists_tasks_and_active_subs() {
     let gateway = FakeGateway::start();
     let home = TempHome::new(gateway.port());
     gateway.set_sessions(vec![
@@ -509,6 +509,8 @@ async fn wing_ps_default_folds_the_crew_into_one_row() {
             &[],
             "2026-10-15T21:20:00.000000",
         ),
+        // 未 pin 的 inactive 根：默认视图不显示（`--all` 才列）。
+        row_with("gone", None, "inactive", &[], "2026-10-15T19:00:00.000000"),
     ]);
 
     let child = spawn_wing(home.path(), &["ps"], None);
@@ -516,23 +518,24 @@ async fn wing_ps_default_folds_the_crew_into_one_row() {
     let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
     assert!(output.status.success(), "{stdout}");
 
-    // 一行一个任务：subs 不逐行枚举。
+    // inactive 且未 pin 的根默认不显示；任务行 + 活跃的 sub 各自成行。
     assert!(stdout.contains("sched"), "{stdout}");
     assert!(stdout.contains("quiet"), "{stdout}");
     assert!(
-        !stdout.contains("kid-asking"),
-        "默认视图不列 subs：{stdout}"
+        !stdout.contains("gone"),
+        "inactive 且未 pin：不显示：{stdout}"
     );
-    assert!(!stdout.contains("kid-working"), "{stdout}");
+    assert!(stdout.contains("↳ kid-asking"), "活跃的 sub 成行：{stdout}");
+    assert!(stdout.contains("↳ kid-working"), "{stdout}");
 
     // SUB：2 个后代，其中 1 个在等、1 个在干活。
     assert!(stdout.contains("SUB"), "{stdout}");
     assert!(stdout.contains("2 ?1 ●1"), "{stdout}");
 
-    // 行尾汇总：折起多少、两条出口都在。
+    // 行尾汇总：任务数 / sub 数 + 两条出口。
     let summary = stdout.lines().last().expect("summary line");
     assert!(
-        summary.starts_with("2 tasks · 2 subs folded"),
+        summary.starts_with("2 tasks · 2 subs"),
         "汇总行：{summary}\n{stdout}"
     );
     assert!(
@@ -543,46 +546,46 @@ async fn wing_ps_default_folds_the_crew_into_one_row() {
     assert!(!summary.starts_with('┗'), "{summary}");
 }
 
-/// `--flat` 是本命令改动前的输出：一行一个会话、没有 `SUB` 列、没有汇总行。
+/// 会话 shell（`WING_SESSION_ID`）里：无框线、第一行是读者自己（`->you`）、
+/// 然后是自己派发的活跃 sub，再是其他的活跃。
 #[tokio::test(flavor = "multi_thread")]
-async fn wing_ps_flat_prints_the_old_flat_table() {
+async fn wing_ps_in_a_session_shell_prints_the_reader_first() {
     let gateway = FakeGateway::start();
     let home = TempHome::new(gateway.port());
     gateway.set_sessions(vec![
+        row_with("me", None, "idle", &[], "2026-10-15T20:00:00.000000"),
         row_with(
-            "sched",
-            None,
+            "my-kid",
+            Some("me"),
             "working",
-            &["pin"],
+            &[],
             "2026-10-15T21:00:00.000000",
         ),
-        row_with(
-            "kid-asking",
-            Some("sched"),
-            "waiting",
-            &[],
-            "2026-10-15T21:10:00.000000",
-        ),
-        // 老口径：inactive 且未 pin 的行默认不进列表（`--flat` 沿用）。
-        row("gone", None, "inactive"),
+        row_with("other", None, "working", &[], "2026-10-15T21:10:00.000000"),
     ]);
 
-    let child = spawn_wing(home.path(), &["ps", "--flat"], None);
+    let child = spawn_wing(home.path(), &["ps"], Some("me"));
     let output = child.wait_with_output().await.expect("wing ps exits");
     let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
     assert!(output.status.success(), "{stdout}");
 
-    assert!(stdout.contains("kid-asking"), "subs 各占一行：{stdout}");
-    assert!(!stdout.contains("gone"), "inactive 仍被默认过滤：{stdout}");
-    assert!(!stdout.contains("SUB"), "{stdout}");
-    assert!(!stdout.contains("folded"), "{stdout}");
-    // 六列：SUB 之外的老表头都还在。
-    for header in ["SESSION ID", "STATUS", "LAST", "NAME", "MODEL", "TAGS"] {
-        assert!(stdout.contains(header), "缺列 {header}：{stdout}");
+    // 没有框线（框线字符一个都不该出现）。
+    for glyph in ["┏", "┓", "┗", "┛", "┃", "│", "━"] {
+        assert!(
+            !stdout.contains(glyph),
+            "agent shell 不画框线（{glyph}）：{stdout}"
+        );
     }
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines[0].starts_with("SESSION ID"), "{stdout}");
+    // 第一行数据是自己，带箭头；第二行是自己派发的活跃 sub；再是别的活跃会话。
+    assert!(lines[1].starts_with("me"), "{stdout}");
+    assert!(lines[1].contains("->you"), "{stdout}");
+    assert!(lines[2].contains("↳ my-kid"), "{stdout}");
+    assert!(lines[3].contains("other"), "{stdout}");
 }
 
-/// `--json` 是数据面：`--flat` / `--tree` 都不改变它的行集与字段。
+/// `--json` 是数据面：`--tree` 不改变它的行集与字段。
 #[tokio::test(flavor = "multi_thread")]
 async fn wing_ps_json_ignores_the_human_modes() {
     let gateway = FakeGateway::start();
@@ -594,7 +597,7 @@ async fn wing_ps_json_ignores_the_human_modes() {
     ]);
 
     let mut printed: Vec<Vec<serde_json::Value>> = Vec::new();
-    for extra in [&[][..], &["--flat"][..], &["--tree"][..]] {
+    for extra in [&[][..], &["--tree"][..]] {
         let mut args = vec!["ps", "--json"];
         args.extend_from_slice(extra);
         let child = spawn_wing(home.path(), &args, None);
@@ -602,8 +605,7 @@ async fn wing_ps_json_ignores_the_human_modes() {
         assert!(output.status.success(), "{output:?}");
         printed.push(serde_json::from_slice(&output.stdout).expect("JSON rows"));
     }
-    assert_eq!(printed[0], printed[1], "--flat 不影响 --json");
-    assert_eq!(printed[0], printed[2], "--tree 不影响 --json");
+    assert_eq!(printed[0], printed[1], "--tree 不影响 --json");
     let ids: Vec<&str> = printed[0]
         .iter()
         .filter_map(|row| row["id"].as_str())
@@ -649,8 +651,8 @@ async fn wing_ps_parent_lists_children_without_a_rollup() {
     assert!(!stdout.contains("grandkid"), "孙是第三层：{stdout}");
     assert!(!stdout.contains("SUB"), "子层不给 rollup：{stdout}");
     assert!(!stdout.contains("1 ?1"), "不数屏外的孙辈：{stdout}");
-    // 子层的行集不是「根层」：subs 汇总行不打（否则数字把屏幕上已有的行也算进去）。
-    assert!(!stdout.contains("folded"), "{stdout}");
+    // 子层的行集不是「根层」：汇总行不打（否则数字把屏幕上已有的行也算进去）。
+    assert!(!stdout.contains("`--parent <sid>`"), "{stdout}");
 
     // 现代网关只回直接子（`?parent=` 过滤在网关侧）：行集相同，没有后代可折。
     gateway.set_sessions(vec![row("kid", Some("sched"), "working")]);
@@ -660,21 +662,7 @@ async fn wing_ps_parent_lists_children_without_a_rollup() {
     assert!(output.status.success(), "{stdout}");
     assert!(stdout.contains("kid"), "{stdout}");
     assert!(!stdout.contains("SUB"), "没有后代就没有列：{stdout}");
-    assert!(!stdout.contains("folded"), "{stdout}");
-}
-
-/// `--flat` 与 `--tree` 互斥：两种「全量」画法没有叠加语义（clap 直接拒）。
-#[tokio::test(flavor = "multi_thread")]
-async fn wing_ps_rejects_flat_with_tree() {
-    let gateway = FakeGateway::start();
-    let home = TempHome::new(gateway.port());
-
-    let child = spawn_wing(home.path(), &["ps", "--flat", "--tree"], None);
-    let output = child.wait_with_output().await.expect("wing ps exits");
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
-    assert!(stderr.contains("cannot be used with"), "{stderr}");
-    assert_eq!(gateway.count("/api/session/list"), 0, "不该发列表请求");
+    assert!(!stdout.contains("`--parent <sid>`"), "{stdout}");
 }
 
 /// `--tag` 是标签子集（不是一层）：命中的行逐行列出（任意深度，不折叠），
@@ -729,7 +717,28 @@ async fn wing_ps_tag_lists_every_match_without_folding() {
     assert!(!stdout.contains("SUB"), "标签子集没有 SUB 列：{stdout}");
     assert!(!stdout.contains("?1"), "不数屏外的后代：{stdout}");
     // 行集不是一层 → 不打汇总行。
-    assert!(!stdout.contains("folded"), "{stdout}");
+    assert!(!stdout.contains("`--parent <sid>`"), "{stdout}");
+}
+
+/// 坏掉的 `WING_SESSION_ID`：形状按「在会话的 shell 里」走（无框线），但没有能用的
+/// id ⇒ 没有读者那一行、没有 `->you`。两个问题刻意分开（见 `cmd::common`）。
+#[tokio::test(flavor = "multi_thread")]
+async fn wing_ps_with_a_malformed_env_keeps_the_shape_without_a_reader_row() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    gateway.set_sessions(vec![row("live", None, "idle")]);
+
+    let child = spawn_wing(home.path(), &["ps"], Some("bad/value"));
+    let output = child.wait_with_output().await.expect("wing ps exits");
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+    assert!(output.status.success(), "{stdout}");
+    assert!(!stdout.contains('┏'), "形状仍在场即无框：{stdout}");
+    assert!(stdout.starts_with("SESSION ID"), "{stdout}");
+    assert!(
+        !stdout.contains("->you"),
+        "没有能用的 id 就没有读者行：{stdout}"
+    );
+    assert!(stdout.contains("live"), "{stdout}");
 }
 
 /// 一行 `/api/session/list` 会话（只给血缘相关的字段）。

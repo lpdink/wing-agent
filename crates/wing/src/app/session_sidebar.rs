@@ -396,10 +396,8 @@ impl SessionSidebar {
         if let Some(index) =
             reveal.and_then(|id| self.candidates.iter().position(|row| row.id == id))
         {
-            let mut parent = forest.parent_of(index);
-            while let Some(index) = parent {
-                self.expanded.insert(self.candidates[index].id.clone());
-                parent = forest.parent_of(index);
+            for ancestor in forest.ancestors(index) {
+                self.expanded.insert(self.candidates[ancestor].id.clone());
             }
         }
 
