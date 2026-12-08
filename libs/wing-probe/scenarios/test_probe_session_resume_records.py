@@ -58,6 +58,27 @@ def _seed(
     )
 
 
+@pytest.mark.parametrize("lookup_id", ["Cold-Lookup", "cold-lookup"])
+async def test_cold_resume_preserves_on_disk_session_identity(
+    probe: Probe, lookup_id: str
+) -> None:
+    _seed(probe, "other", user_text="an unrelated session")
+    canonical_id = "Cold-Lookup"
+    expected_text = "canonical history"
+    _seed(probe, canonical_id, user_text=expected_text)
+    if not probe.env.session_dir(lookup_id).is_dir():
+        canonical_id = lookup_id
+        expected_text = "separate history on a case-sensitive filesystem"
+        _seed(probe, canonical_id, user_text=expected_text)
+
+    driver = probe.driver_required
+    resumed = await driver.http.resume_session(lookup_id)
+    assert resumed["session_id"] == canonical_id, resumed
+    handle = await driver.attach(canonical_id)
+    sync = await handle.watch.expect("sync_session", within=10)
+    assert [message["content"] for message in sync.data["messages"]] == [expected_text]
+
+
 @pytest.mark.timeout(120)
 async def test_recorded_tools_that_no_longer_resolve_are_skipped(probe: Probe) -> None:
     """记录工具集里的失效 ref 被跳过；全失效时保留模板工具集。"""

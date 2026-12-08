@@ -378,8 +378,8 @@ class SessionManager:
         # **认领键**（create 路径专用，会建目录）：大小写 / 归一化不敏感的文件系统
         # 上，"两个只差大小写的 id"在两个会话都还没落盘时看不见别名——`mkdir` 的
         # 成败把它变成确定事实（EEXIST ⇒ 该路径已解析到某个目录，取真实目录名）。
-        # 认领回来的键若已在内存（空会话变体），走收养而不是新建：内存键 == 目录名
-        # 这条不变量对所有写入路径成立，同一目录才不会被两个 Session 各写一份链。
+        # 认领回来的键若已在内存（空会话变体），走收养而不是新建。自生成的草稿
+        # 延迟建目录，认领时还看不到它尚未落盘的键。
         sid = (
             self._generate_session_id()
             if session_id is None
@@ -493,12 +493,14 @@ class SessionManager:
         绝不允许它进入任何 store 调用——file 后端拿它拼路径，这是路径穿越的
         唯一入口（gate 在这里，所有网络路径都经过本方法）。
 
-        **返回的是存储里的真实键**（不是请求字符串）：大小写 / Unicode 归一化不
-        敏感的文件系统上（macOS APFS / Windows NTFS），``team-a`` 与 ``Team-A``
-        解析到同一个目录——按请求字符串建内存索引会让两个 Session 共用一份
-        history.jsonl（静默数据混合）。归一是**正确性要求**：调用方拿到的一律是
-        磁盘上的真名（别名会留一行 warning），因此「两个不同 id 指向同一目录」
-        在内存里不可能出现。
+        **存储命中返回真实键**：大小写 / Unicode 归一化不敏感的文件系统上
+        （macOS APFS / Windows NTFS），``team-a`` 与 ``Team-A`` 可指向同一目录。
+        回读时以存储枚举出的名字登记，别名命中会留一行 warning。内存命中则
+        返回已登记的键，其中可能包含尚未认领目录的自生成草稿。
+
+        已知边界：在不区分大小写的文件系统上，显式创建一个自生成草稿 ID 的
+        大小写变体时，草稿可能尚未建目录。变体可先认领目录，随后两个已登记
+        的会话都能解析到该目录并将记录追加到同一个 ``history.jsonl``。
 
         解析失败与闸门拒绝最终都映射为 404，不向客户端区分（不给探测反馈）。
         """
@@ -1462,25 +1464,16 @@ class SessionManager:
         过滤发生在**可见性规则之后**：无名且无标的会话本就不进列表（无论状态如何），
         过滤不会让它们出现——过滤只做减法，不造行。
 
-        过滤发生在聚合之后：结果是**全量列表的子序列**（同样的行、同样的相对顺序，
-        只是少了几行）——调用方可以按"全量 + 谓词"理解它。服务端成本与不过滤时
-        相同（聚合本身即既有的一次跨 store 遍历），省下的是响应体积与调用方的
-        清洗/合并成本。
+        结果是**全量列表的子序列**（同样的行、同样的相对顺序）。仅查询活跃状态时，
+        候选来自当前工作集；查询包含 ``inactive`` 或缺省状态时，候选来自各 store。
         """
         config = get_config()
+        active_only = statuses is not None and "inactive" not in statuses
         result = []
-        seen = set()
-        for store in self._stores.values():
-            for summary in store.list_summaries():
-                loaded = self._sessions.get(summary.id)
-                if summary.id in seen or (
-                    loaded is not None and loaded.store is not store
-                ):
-                    continue
-                seen.add(summary.id)
-                row = self._list_row(summary, config)
-                if row is not None:
-                    result.append(row)
+        for summary in self._iter_list_summaries(active_only=active_only):
+            row = self._list_row(summary, config)
+            if row is not None:
+                result.append(row)
 
         if statuses is not None:
             result = [s for s in result if s.status in statuses]
@@ -1499,6 +1492,26 @@ class SessionManager:
         )
 
         return result
+
+    def _iter_list_summaries(self, *, active_only: bool) -> Iterable[SessionSummary]:
+        if active_only:
+            ids_by_store: dict[SessionStore, set[str]] = {}
+            for session_id, session in self._sessions.items():
+                ids_by_store.setdefault(session.store, set()).add(session_id)
+            for store, session_ids in ids_by_store.items():
+                yield from store.read_summaries_for_ids(session_ids)
+            return
+
+        seen = set()
+        for store in self._stores.values():
+            for summary in store.list_summaries():
+                loaded = self._sessions.get(summary.id)
+                if summary.id in seen or (
+                    loaded is not None and loaded.store is not store
+                ):
+                    continue
+                seen.add(summary.id)
+                yield summary
 
     def read_session_workspace(self, session_id: str) -> str | None:
         """Read workspace metadata without loading the session or its history."""

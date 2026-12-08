@@ -421,6 +421,36 @@ class TestIdResolution:
         assert store.resolve_stored_id("Player") is None
         assert sorted(p.name for p in (tmp_path / "sessions").iterdir()) == ["Team-Z"]
 
+    def test_exact_file_id_skips_inode_probes(self, tmp_path: Path, monkeypatch):
+        root = tmp_path / "sessions"
+        store = FileSessionStore(root)
+        store.save_metadata("target", SessionMetadata(session_name="x"))
+        monkeypatch.setattr("wing.store.file.os.listdir", lambda _: ["other", "target"])
+
+        def unexpected_probe(*_):
+            pytest.fail("An exact directory name needs no inode comparison")
+
+        monkeypatch.setattr("wing.store.file._is_same_entry", unexpected_probe)
+        assert store.resolve_stored_id("target") == "target"
+
+    @pytest.mark.parametrize("alias_exists", [True, False])
+    def test_file_id_without_exact_spelling_probes_inode(
+        self, tmp_path: Path, monkeypatch, alias_exists: bool
+    ):
+        root = tmp_path / "sessions"
+        store = FileSessionStore(root)
+        store.save_metadata("target", SessionMetadata(session_name="x"))
+        # Simulate enumeration with a case-variant entry on any filesystem.
+        monkeypatch.setattr("wing.store.file.os.listdir", lambda _: ["other", "Target"])
+
+        def same_entry(candidate, target):
+            return (
+                alias_exists and candidate.name == "Target" and target.name == "target"
+            )
+
+        monkeypatch.setattr("wing.store.file._is_same_entry", same_entry)
+        assert store.resolve_stored_id("target") == ("Target" if alias_exists else None)
+
     def test_file_resolve_sees_alias_on_this_filesystem(self, tmp_path: Path):
         """真实 FS 上的别名探针：不敏感（macOS/Windows）→ 返回真名；敏感 → None。"""
         root = tmp_path / "sessions"
@@ -449,6 +479,10 @@ class TestIdResolution:
 
 
 class TestListSummaries:
+    def test_batch_rejects_invalid_ids(self, store: SessionStore):
+        with pytest.raises(ValueError, match="invalid session id"):
+            list(store.read_summaries_for_ids({".."}))
+
     def test_requires_messages_or_tags(self, store: SessionStore):
         # 只有 metadata（不带标签）又没有消息 → 不列出
         store.save_metadata(_sid("meta-only"), SessionMetadata(session_name="x"))

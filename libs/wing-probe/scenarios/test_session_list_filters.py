@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncGenerator, Callable, Mapping
 
 import pytest
+import yaml
+from _session_helpers import evict_and_wait_inactive
 
 from wing_probe import Probe, ToolCall, Turn
 from wing_probe.driver import DriverHttp, DriverHttpError
@@ -154,6 +157,189 @@ async def test_filters_select_a_subsequence_of_the_full_list(probe: Probe) -> No
         ]
         # 未知标签：按字面匹配 → 空结果（不是 400）。
         assert await _list(observer, tag="no-such-tag") == []
+
+
+@pytest.mark.probe_env(models=[{"name": FILTER_MODEL, "display_name": "Before"}])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_active_filters_follow_store_ownership_and_lifecycle(
+    probe: Probe,
+) -> None:
+    probe.register(
+        FILTER_MODEL, Turn.of(text="file reply"), Turn.of(text="memory reply")
+    )
+    http = probe.driver_required.http
+    parent_id = "list-parent"
+    file_id = "file-child"
+    memory_id = "memory-child"
+    for session_id, backend in ((file_id, "file"), (memory_id, "memory")):
+        created = await http.request(
+            "POST",
+            "/api/session/create",
+            body={
+                "session_id": session_id,
+                "parent_session_id": parent_id,
+                "backend": backend,
+                "agent": {"model_id": FILTER_MODEL},
+            },
+        )
+        session = await probe.driver_required.attach(created["session_id"])
+        assert (await session.chat(f"{backend} title")).data["subtype"] == "success"
+        await _tag(http, session_id, ["crew", "pin"])
+
+    draft = await probe.session(model=FILTER_MODEL)
+    await _tag(http, draft.session_id, ["crew", "pin"])
+    assert not probe.env.session_dir(draft.session_id).exists()
+
+    # A disk record with the same ID must not shadow a loaded memory session.
+    # A persisted tag-only record also retains its visibility after it is loaded.
+    unnamed_id = "unnamed-child"
+    for session_id, metadata in (
+        (memory_id, {"session_name": "disk shadow", "tags": ["other"]}),
+        (unnamed_id, {"parent_session_id": parent_id, "tags": ["crew"]}),
+    ):
+        directory = probe.env.session_dir(session_id)
+        directory.mkdir()
+        (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    await probe.resume(unnamed_id)
+
+    full = await _list(http)
+    assert set(_ids(full)) == {file_id, memory_id, unnamed_id}
+    assert await _list(http, status=ACTIVE_STATUSES) == full
+    by_id = {row["id"]: row for row in full}
+    assert by_id[memory_id]["name"] == "memory title"
+    assert by_id[unnamed_id]["name"] is None
+    assert by_id[file_id]["last_turn_subtype"] == "success"
+    assert by_id[file_id]["last_turn_end"]
+    assert by_id[file_id]["tag_meta"]
+    assert by_id[file_id]["model_display_name"] == "Before"
+
+    params = {"tag": "crew,pin", "parent": parent_id}
+    assert await _list(http, status="idle", **params) == [
+        row for row in full if row["id"] in (file_id, memory_id)
+    ]
+    assert await _list(http, status="idle", tag="crew,pin", parent="other-parent") == []
+
+    config_path = probe.env.config_path
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    model_config = next(
+        model
+        for model in config["providers"][0]["models"]
+        if model["name"] == FILTER_MODEL
+    )
+    model_config["display_name"] = "After"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert (await http.reload())["ok"] is True
+
+    await evict_and_wait_inactive(probe, file_id)
+    full = await _list(http)
+    assert _ids(full)[-1] == file_id
+    assert await _list(http, status=ACTIVE_STATUSES) == full[:-1]
+    assert await _list(http, status="idle,inactive", **params) == [
+        row for row in full if row["id"] in (file_id, memory_id)
+    ]
+
+    await probe.resume(file_id)
+    full = await _list(http)
+    assert await _list(http, status=ACTIVE_STATUSES) == full
+    assert await _list(http, status="idle", **params) == [
+        {**row, "model_display_name": "After"}
+        for row in by_id.values()
+        if row["id"] in (file_id, memory_id)
+    ]
+
+
+@pytest.mark.probe_env(models=[FILTER_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_active_filters_use_exact_directory_keys_for_draft_aliases(
+    probe: Probe,
+) -> None:
+    probe.register(
+        FILTER_MODEL, Turn.of(text="draft reply"), Turn.of(text="alias reply")
+    )
+    driver = probe.driver_required
+    http = driver.http
+    for _ in range(5):
+        draft = await probe.session(model=FILTER_MODEL)
+        alias_id = draft.session_id.upper()
+        if alias_id != draft.session_id:
+            break
+    else:
+        pytest.skip("Generated IDs have no case variants")
+
+    draft_dir = probe.env.session_dir(draft.session_id)
+    assert not draft_dir.exists()
+    created = await http.request(
+        "POST",
+        "/api/session/create",
+        body={"session_id": alias_id, "agent": {"model_id": FILTER_MODEL}},
+    )
+    assert created["session_id"] == alias_id
+    shares_directory = draft_dir.is_dir()
+
+    assert (await draft.chat("first draft turn")).data["subtype"] == "success"
+    full = await _list(http)
+    assert _ids(full) == [alias_id if shares_directory else draft.session_id]
+    assert await _list(http, status=ACTIVE_STATUSES) == full
+
+    alias = await driver.attach(alias_id)
+    assert (await alias.chat("first alias turn")).data["subtype"] == "success"
+    await evict_and_wait_inactive(probe, alias_id)
+    full = await _list(http)
+    assert _ids(full) == (
+        [alias_id] if shares_directory else [draft.session_id, alias_id]
+    )
+    assert await _list(http, status=ACTIVE_STATUSES) == full[:-1]
+
+
+@pytest.mark.probe_env(models=[FILTER_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_active_filters_skip_a_symlink_loop(probe: Probe) -> None:
+    probe.register(FILTER_MODEL, Turn.of(text="healthy reply"))
+    http = probe.driver_required.http
+    loop = probe.env.session_dir("loop-key")
+    loop.symlink_to(loop.name, target_is_directory=True)
+    created = await http.request(
+        "POST",
+        "/api/session/create",
+        body={"session_id": loop.name, "agent": {"model_id": FILTER_MODEL}},
+    )
+    assert created["session_id"] == loop.name
+
+    healthy = await probe.session(model=FILTER_MODEL)
+    assert (await healthy.chat("healthy turn")).data["subtype"] == "success"
+    full = await _list(http)
+    assert _ids(full) == [healthy.session_id]
+    assert await _list(http, status="idle,inactive") == full
+    assert await _list(http, status=ACTIVE_STATUSES) == full
+    assert await _list(http, status="waiting") == []
+
+
+@pytest.mark.probe_env(models=[FILTER_MODEL])
+@pytest.mark.asyncio
+async def test_active_filters_keep_memory_if_file_root_is_unavailable(
+    probe: Probe,
+) -> None:
+    probe.register(
+        FILTER_MODEL, Turn.of(text="file reply"), Turn.of(text="memory reply")
+    )
+    for backend in ("file", "memory"):
+        session = await probe.session(model=FILTER_MODEL, backend=backend)
+        await session.chat(f"{backend} turn")
+    root = probe.env.sessions_path
+    moved = root.with_name("moved-sessions")
+    root.rename(moved)
+    root.symlink_to(root.name, target_is_directory=True)
+    try:
+        http = probe.driver_required.http
+        full = await _list(http)
+        assert _ids(full) == [session.session_id]
+        assert await _list(http, status=ACTIVE_STATUSES) == full
+    finally:
+        root.unlink()
+        moved.rename(root)
 
 
 @pytest.mark.probe_env(models=[RAIL_MODEL])

@@ -58,9 +58,9 @@ class _HoldingResponse:
         self._hold = hold
         self.headers = {"request-id": "test-rid", "x-request-id": "test-rid"}
 
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for line in self._lines:
-            yield line
+            yield line + "\n"
         if self._hold:
             await asyncio.Event().wait()  # 挂起：等待被取消
 

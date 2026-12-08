@@ -36,7 +36,9 @@ class TokenCounter:
     @classmethod
     def count(cls, text: str) -> int:
         """估算文本的 token 数量。"""
-        _, cjk = _CJK_PATTERN.subn("", text)
+        cjk = 0
+        if not str.isascii(text):
+            _, cjk = _CJK_PATTERN.subn("", text)
         non_cjk = len(text) - cjk
         return int(cjk * cls.CJK_RATIO + non_cjk * cls.NON_CJK_RATIO)
 

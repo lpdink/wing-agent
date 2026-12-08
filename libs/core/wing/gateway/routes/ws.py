@@ -29,7 +29,7 @@ from pydantic import ValidationError
 
 from wing.common.logger import log
 from wing.common.utils import InvalidInputError, validate_request_id
-from wing.event import ErrorEvent, wire_dump
+from wing.event import ErrorEvent
 from wing.request_context import (
     get_request_context,
     reset_request_context,
@@ -37,7 +37,6 @@ from wing.request_context import (
 )
 
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
-from wing.gateway.frames import build_frames
 from wing.gateway.protocol import ClientRequest, ConnectResponse, ToolCallResult
 from wing.telemetry.errors import record_error
 from wing.tool_registry import DEFAULT_NAMESPACE
@@ -134,14 +133,11 @@ async def handle_ws(ws: WebSocket) -> None:
                 else:
                     # tool_runtime 是纯工具执行远端，禁止投递用户消息。
                     if is_tool_host:
-                        await ws.send_text(
-                            json.dumps(
-                                wire_dump(
-                                    ErrorEvent(
-                                        message="tool_runtime role cannot send user messages"
-                                    )
-                                )
-                            )
+                        await server.send_ws_error(
+                            ws,
+                            ErrorEvent(
+                                message="tool_runtime role cannot send user messages"
+                            ),
                         )
                         continue
                     req = ClientRequest(**payload)
@@ -187,8 +183,7 @@ async def handle_ws(ws: WebSocket) -> None:
                     status_code=400 if rejected else 500,
                     error_code=getattr(e, "code", None) if rejected else None,
                 )
-                for frame in build_frames(json.dumps(wire_dump(error)), error.type):
-                    await ws.send_text(frame.text)
+                await server.send_ws_error(ws, error)
             finally:
                 # 恢复必须在 except 之后：失败日志本身也要带归属。
                 if token is not None:

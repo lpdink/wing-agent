@@ -48,7 +48,7 @@ _CONTROL_RE = re.compile(rb"[\x00-\x1f]")
 _chunk_ids = itertools.count(1)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Frame:
     """一个待发送的文本帧 + 精确 UTF-8 字节数。"""
 
@@ -163,8 +163,9 @@ def build_frames(payload: str, of_type: str) -> list[Frame]:
 
     小载荷（绝大多数事件）原样返回单帧——快路径不 encode、不切分，零额外开销。
     """
-    if len(payload) <= SOFT_LIMIT_BYTES and payload.isascii():
-        return [Frame(text=payload, size=len(payload))]
+    length = len(payload)
+    if length <= SOFT_LIMIT_BYTES and payload.isascii():
+        return [Frame(text=payload, size=length)]
 
     raw = payload.encode("utf-8")
     if len(raw) <= SOFT_LIMIT_BYTES:

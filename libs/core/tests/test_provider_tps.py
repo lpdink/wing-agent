@@ -37,9 +37,9 @@ class _FakeResponse:
         self._lines = lines
         self.headers = {"request-id": "tps-rid", "x-request-id": "tps-rid"}
 
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for line in self._lines:
-            yield line
+            yield line + "\n"
 
     async def aclose(self) -> None:
         pass

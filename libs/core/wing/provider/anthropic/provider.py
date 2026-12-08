@@ -38,7 +38,6 @@ from wing.provider.transport import (
     STREAM_IDLE_TIMEOUT,
     ProviderStreamError,
     await_post,
-    lines_with_idle_timeout,
     make_http_limits,
     make_http_timeout,
     open_stream,
@@ -429,11 +428,9 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
 
         try:
             async for event in parse_sse_stream(
-                lines_with_idle_timeout(
-                    resp.aiter_lines(),
-                    timeout=STREAM_IDLE_TIMEOUT,
-                    context=f"anthropic {model}",
-                )
+                resp.aiter_text(),
+                timeout=STREAM_IDLE_TIMEOUT,
+                context=f"anthropic {model}",
             ):
                 data = parse_json_event(event)
                 if data is None:

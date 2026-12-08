@@ -116,53 +116,75 @@ class SSEParser:
         return None
 
 
-async def parse_sse_stream(
-    lines: AsyncIterator[str],
-) -> AsyncIterator[SSEEvent]:
-    """将异步行迭代器转换为 SSE 事件流。
+class _SSELineDecoder:
+    """Split decoded text at LF, CRLF or CR and keep a partial line across reads."""
 
-    跳过 data 为 "[DONE]" 的终止事件。
-    """
-    parser = SSEParser()
-    async for line in lines:
-        event = parser.feed(line)
-        if event is not None:
-            if event.data == "[DONE]":
-                return
-            yield event
+    def __init__(self) -> None:
+        self._partial: list[str] = []
+        self._skip_lf = False
+
+    def decode(self, text: str) -> list[str]:
+        if not text:
+            return []
+        if self._skip_lf:
+            # The preceding CR already completed a line.
+            text = text.removeprefix("\n")
+            self._skip_lf = False
+        if "\r" in text:
+            self._skip_lf = text.endswith("\r")
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = text.split("\n")
+        tail = lines.pop()
+        if lines and self._partial:
+            self._partial.append(lines[0])
+            lines[0] = "".join(self._partial)
+            self._partial.clear()
+        if tail:
+            self._partial.append(tail)
+        return lines
 
 
-async def lines_with_idle_timeout(
-    lines: AsyncIterator[str],
-    *,
-    timeout: float = STREAM_IDLE_TIMEOUT,
-    context: str = "LLM stream",
-) -> AsyncGenerator[str]:
-    """逐行透传 `lines`，但两次读取之间的间隔不得超过 `timeout` 秒。
-
-    闲置超时抛 `TimeoutError`（内建类型，与 timeout_total / timeout_first_chunk
-    的失败同类）；正常结束（含 `StopAsyncIteration`）不抛。调用方负责在
-    finally 里 `aclose()` 响应体——超时后底层流可能仍停在读中。
-
-    `context` 只用于日志与异常文案（响应头已收到，必须说清是谁的响应体停滞）。
-    """
+async def _line_batches(
+    chunks: AsyncIterator[str], timeout: float, context: str
+) -> AsyncIterator[list[str]]:
+    decoder = _SSELineDecoder()
     while True:
         try:
-            line = await asyncio.wait_for(anext(lines), timeout=timeout)
+            # Partial data does not extend the deadline. Any complete line,
+            # including a comment, starts a fresh deadline on the next read.
+            async with asyncio.timeout(timeout):
+                while not (lines := decoder.decode(await anext(chunks))):
+                    pass
         except StopAsyncIteration:
-            return
+            return  # A partial line cannot terminate an SSE event.
         except TimeoutError:
-            # 响应头超时（timeout_first_chunk）走不到这里：本函数只包响应体读取。
             log.error(
-                f"{context}: no data for {timeout:.0f}s after response header — "
+                f"{context}: no complete SSE line for {timeout:.0f}s after response header — "
                 f"treating the stream as stalled"
             )
             error = TimeoutError(
-                f"{context} stalled: no data for {timeout:.0f}s after response header"
+                f"{context} stalled: no complete SSE line for {timeout:.0f}s after response header"
             )
             error.__dict__["error_class"] = "stream_idle"
             raise error from None
-        yield line
+        yield lines
+
+
+async def parse_sse_stream(
+    chunks: AsyncIterator[str],
+    *,
+    timeout: float = STREAM_IDLE_TIMEOUT,
+    context: str = "LLM stream",
+) -> AsyncGenerator[SSEEvent]:
+    """Parse SSE from decoded response batches, with a complete-line idle timeout."""
+    parser = SSEParser()
+    async for lines in _line_batches(chunks, timeout, context):
+        for line in lines:
+            event = parser.feed(line)
+            if event is not None:
+                if event.data == "[DONE]":
+                    return
+                yield event
 
 
 def parse_json_event(event: SSEEvent) -> dict | None:

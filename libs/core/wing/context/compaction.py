@@ -10,6 +10,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from sys import getsizeof
 from typing import TYPE_CHECKING
 
 from wing.common.logger import log
@@ -296,9 +297,26 @@ def resolve_context_tokens(
     这是**唯一**口径：压缩阈值与 `context_stats` 的显示数字共用它，否则会出现
     "面板显示没超、却触发了压缩"。
     """
+    return _resolve_context_tokens(messages, server_tokens, _estimate_window)
+
+
+def _estimate_window(messages: list[Message]) -> int:
+    return sum(m.estimate_tokens() for m in messages)
+
+
+def _resolve_context_tokens(
+    messages: list[Message],
+    server_tokens: int | None,
+    estimate_window: Callable[[list[Message]], int],
+) -> int:
     if server_tokens is not None and server_tokens > 0:
         return server_tokens
-    return sum(m.estimate_tokens() for m in messages)
+    return estimate_window(messages)
+
+
+_TEXT_ESTIMATE_MIN_CHARS = 256
+_TEXT_ESTIMATE_MAX_ENTRIES = 128
+_TEXT_ESTIMATE_MAX_BYTES = 512 * 1024
 
 
 class Compactor:
@@ -362,6 +380,7 @@ class Compactor:
         context_window_tokens: int,
         keep_recent_tokens: int,
     ) -> None:
+        self._text_estimates: dict[tuple[str, str], int] = {}
         self.set_window(context_window_tokens, keep_recent_tokens)
 
     def set_window(self, context_window_tokens: int, keep_recent_tokens: int) -> None:
@@ -379,6 +398,46 @@ class Compactor:
         """独立副本——每个会话持有自己的阈值（换模型只改本会话）。"""
         return Compactor(self.context_window_tokens, self.keep_recent_tokens)
 
+    def context_tokens(
+        self, messages: list[Message], server_tokens: int | None = None
+    ) -> int:
+        return _resolve_context_tokens(messages, server_tokens, self._estimate_window)
+
+    def _estimate_window(self, messages: list[Message]) -> int:
+        previous = self._text_estimates
+        current: dict[tuple[str, str], int] = {}
+        retained_bytes = 0
+
+        def estimate(message: Message) -> int:
+            nonlocal retained_bytes
+            key = Message.text_estimate_key(message, _TEXT_ESTIMATE_MIN_CHARS)
+            if key is None:
+                return message.estimate_tokens()
+
+            tokens = current.get(key)
+            if tokens is not None:
+                return tokens
+            tokens = previous.get(key)
+            if tokens is None:
+                tokens = message.estimate_tokens()
+
+            if len(current) < _TEXT_ESTIMATE_MAX_ENTRIES:
+                text = key[1]
+                size = getsizeof(text)
+                if not text.isascii():
+                    # Serializers can attach a UTF-8 buffer to a Unicode string.
+                    size += 4 * len(text) + 1
+                if retained_bytes + size <= _TEXT_ESTIMATE_MAX_BYTES:
+                    current[key] = tokens
+                    retained_bytes += size
+            return tokens
+
+        total = sum(map(estimate, messages))
+        # Keep only inputs from this scan. Earlier entries remain usable throughout
+        # the scan even when the new window exceeds the cache capacity.
+        self._text_estimates = current
+        return total
+
     # ── 阈值判断 ────────────────────────────────
 
     def need_early_trigger(
@@ -389,8 +448,7 @@ class Compactor:
         当 tokens >= compact_window_tokens 时触发。
         """
         return (
-            resolve_context_tokens(messages, server_tokens)
-            >= self.compact_window_tokens
+            self.context_tokens(messages, server_tokens) >= self.compact_window_tokens
         )
 
     def need_apply_compact(
@@ -401,8 +459,7 @@ class Compactor:
         当 tokens >= context_window_tokens 时触发。
         """
         return (
-            resolve_context_tokens(messages, server_tokens)
-            >= self.context_window_tokens
+            self.context_tokens(messages, server_tokens) >= self.context_window_tokens
         )
 
     # ── 压缩执行 ────────────────────────────────

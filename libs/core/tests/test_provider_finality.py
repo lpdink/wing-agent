@@ -166,9 +166,9 @@ class _FakeStreamResponse:
         self._lines = lines
         self.headers = {"x-request-id": "rid-stop-reason"}
 
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for line in self._lines:
-            yield line
+            yield line + "\n"
 
     async def aclose(self) -> None:
         pass

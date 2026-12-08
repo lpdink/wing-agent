@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from sys import getsizeof
 from typing import AsyncIterator
 
 import pytest
+from pydantic import TypeAdapter
 
 from _support import default_compactor, make_cm
-from wing.context import Compactor, pick_cut
+from wing.context import Compactor, pick_cut, resolve_context_tokens
+from wing.context.compaction import (
+    _TEXT_ESTIMATE_MAX_BYTES,
+    _TEXT_ESTIMATE_MAX_ENTRIES,
+    _TEXT_ESTIMATE_MIN_CHARS,
+)
 from wing.schema import (
+    ContentBlock,
     LLMResponse,
+    LLMUsage,
+    MediaRef,
     Message,
     TextBlock,
+    ThinkingBlock,
     ToolCall,
+    ToolUseBlock,
 )
 
 
@@ -172,6 +184,152 @@ class TestThresholdMethods:
         msgs = [Message(role="user", content="short")]
         assert c.need_apply_compact(msgs, server_tokens=100_000) is True
         assert c.need_apply_compact(msgs, server_tokens=99_999) is False
+
+
+def test_context_estimates_follow_mutable_message_inputs():
+    compactor = Compactor(context_window_tokens=800, keep_recent_tokens=200)
+    user = Message(role="user", content="a" * 300)
+    block = TextBlock(text="b" * 300)
+    assistant = Message(role="assistant", content_blocks=[block])
+    messages = [user, assistant]
+
+    def check_estimate() -> int:
+        expected = sum(message.estimate_tokens() for message in messages)
+        assert resolve_context_tokens(messages) == expected
+        assert compactor.context_tokens(messages) == expected
+        assert compactor.need_early_trigger(messages) is (expected >= 600)
+        assert compactor.need_apply_compact(messages) is (expected >= 800)
+        return expected
+
+    initial = check_estimate()
+    user.content = "a\n'\t\\🙂" * 120
+    block.text = "中" * 700
+    assert check_estimate() > 800 > initial
+
+    thinking = ThinkingBlock(thinking="思考" * 30)
+    tool = ToolUseBlock(id="call", name="Read", input={"nested": ["file"]})
+    assistant.content_blocks = [block, thinking, tool, TextBlock(text="tail")]
+    before_edit = check_estimate()
+    tool.input["nested"].append("文件" * 20)
+    assert check_estimate() > before_edit
+    thinking.redacted = True
+    assert check_estimate() < before_edit
+
+    ref = MediaRef(id="image", mime="image/png", bytes=200, width=30, height=30)
+    without_media = check_estimate()
+    user.media = [ref, ref]
+    assert check_estimate() == without_media + 4
+    ref.width = 50
+    assert check_estimate() == without_media + 4
+    ref.width = 51
+    assert check_estimate() == without_media + 6
+
+    user.media = None
+    user.tool_call_id = "tool-result"
+    assert check_estimate() > without_media
+    user.tool_call_id = None
+    user.role = "system"
+    check_estimate()
+    assert compactor.context_tokens(messages, server_tokens=23) == 23
+
+
+@pytest.mark.parametrize("role", ["system", "user", "assistant", "tool"])
+def test_equal_plain_text_cache_keys_have_equal_estimates(role):
+    text = "Mixed 中文\n'\t🙂 " * 40
+    content = None if role == "assistant" else text
+    blocks: list[ContentBlock] | None = (
+        [TextBlock(text=text)] if role == "assistant" else None
+    )
+    first = Message(role=role, content=content, content_blocks=blocks)
+    second = Message(
+        role=role,
+        content=content,
+        content_blocks=blocks,
+        uuid="another-message",
+        parent_uuid="a-previous-message",
+        unzip_last_uuid="a-different-chain-tail",
+        usage_boundary_uuid="another-boundary",
+        ts="2026-01-01T00:00:00",
+        stop_reason="length",
+        usage=LLMUsage(prompt_tokens=192),
+        origin_session_id="another-session",
+        tool_success=True,
+    )
+    first_key = first.text_estimate_key(_TEXT_ESTIMATE_MIN_CHARS)
+    second_key = second.text_estimate_key(_TEXT_ESTIMATE_MIN_CHARS)
+    assert first_key == second_key == (role, text)
+    assert repr(first) == repr(second)
+
+    compactor = default_compactor()
+    assert compactor.context_tokens([first]) == first.estimate_tokens()
+    assert compactor.context_tokens([first, second]) == sum(
+        message.estimate_tokens() for message in (first, second)
+    )
+
+
+@pytest.mark.parametrize(
+    "count", [_TEXT_ESTIMATE_MAX_ENTRIES, _TEXT_ESTIMATE_MAX_ENTRIES + 1]
+)
+def test_repeated_window_reuses_bounded_prefix(monkeypatch, count):
+    compactor = default_compactor()
+    messages = [
+        Message(role="user", content=f"{i:03d}" + "x" * 300) for i in range(count)
+    ]
+    estimate_tokens = Message.estimate_tokens
+    scored = []
+
+    def track(message: Message) -> int:
+        scored.append(message)
+        return estimate_tokens(message)
+
+    monkeypatch.setattr(Message, "estimate_tokens", track)
+    expected = compactor.context_tokens(messages)
+    assert scored == messages
+    scored.clear()
+    assert compactor.context_tokens(messages) == expected
+    assert scored == messages[_TEXT_ESTIMATE_MAX_ENTRIES:]
+
+
+def test_window_estimates_bound_retained_text_and_drop_old_inputs():
+    compactor = default_compactor()
+    messages = [Message(role="user", content=f"{i}" + "x" * 100_000) for i in range(6)]
+    combined = Message(
+        role="assistant",
+        content_blocks=[TextBlock(text="a" * 300_000), TextBlock(text="b" * 300_000)],
+    )
+    oversized = Message(role="user", content="c" * 600_000)
+    window = [*messages, combined, oversized]
+    assert compactor.context_tokens(window) == resolve_context_tokens(window)
+    retained = {text for _, text in compactor._text_estimates}
+    assert retained == {message.content for message in messages[:5]}
+    assert sum(getsizeof(text) for text in retained) <= _TEXT_ESTIMATE_MAX_BYTES
+
+    messages[0].content = "revised " * 300
+    window = messages[:1]
+    assert compactor.context_tokens(window) == resolve_context_tokens(window)
+    assert set(compactor._text_estimates) == {("user", messages[0].content)}
+
+
+def test_window_estimates_reserve_space_for_unicode_serialization():
+    compactor = default_compactor()
+    texts = ("中" * 40_000, "界" * 40_000, "字" * 120_000)
+    messages = [Message(role="user", content=text) for text in texts]
+    expected = compactor.context_tokens(messages)
+    assert set(compactor._text_estimates) == {("user", text) for text in texts[:2]}
+
+    serializer = TypeAdapter(str)
+    for text in texts:
+        serializer.dump_json(text)
+
+    assert (
+        sum(getsizeof(text) for _, text in compactor._text_estimates)
+        <= _TEXT_ESTIMATE_MAX_BYTES
+    )
+    assert (
+        compactor.context_tokens(messages)
+        == resolve_context_tokens(messages)
+        == expected
+    )
 
 
 # ===================================================================

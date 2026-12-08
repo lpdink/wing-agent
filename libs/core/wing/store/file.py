@@ -26,7 +26,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 from contextlib import contextmanager
-from collections.abc import Collection
+from collections.abc import Collection, Set
 from time import perf_counter
 from typing import Any, BinaryIO, Generator, Iterator
 
@@ -549,13 +549,14 @@ class FileSessionStore(SessionStore):
         """
         if not target.is_dir():
             return None
-        alias: str | None = None
-        for entry in parent.iterdir():
-            if entry.name == target.name:
-                return target.name
-            if alias is None and _is_same_entry(entry, target):
-                alias = entry.name
-        return alias
+        names = os.listdir(parent)
+        name = target.name
+        if name in names:
+            return name
+        for name in names:
+            if _is_same_entry(parent / name, target):
+                return name
+        return None
 
     def list_summaries(self) -> list[SessionSummary]:
         """列举 session（存在性判据：history.jsonl **或** 带标签的 metadata）。
@@ -585,6 +586,22 @@ class FileSessionStore(SessionStore):
             if summary is not None:
                 result.append(summary)
         return result
+
+    def read_summaries_for_ids(self, session_ids: Set[str]) -> Iterator[SessionSummary]:
+        valid_ids = {validate_session_id(session_id) for session_id in session_ids}
+        if not valid_ids or not self._root.exists():
+            return
+        # 文件系统可能按别名打开目录。枚举真实名字并沿用全量列表的目录判据。
+        try:
+            with os.scandir(self._root) as entries:
+                matches = {
+                    entry.name
+                    for entry in entries
+                    if entry.name in valid_ids and Path(entry.path).is_dir()
+                }
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        yield from super().read_summaries_for_ids(matches)
 
     def read_summary(self, session_id: str) -> SessionSummary | None:
         session_dir = self._session_dir(session_id)
