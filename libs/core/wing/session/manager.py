@@ -1462,25 +1462,16 @@ class SessionManager:
         过滤发生在**可见性规则之后**：无名且无标的会话本就不进列表（无论状态如何），
         过滤不会让它们出现——过滤只做减法，不造行。
 
-        过滤发生在聚合之后：结果是**全量列表的子序列**（同样的行、同样的相对顺序，
-        只是少了几行）——调用方可以按"全量 + 谓词"理解它。服务端成本与不过滤时
-        相同（聚合本身即既有的一次跨 store 遍历），省下的是响应体积与调用方的
-        清洗/合并成本。
+        结果是**全量列表的子序列**（同样的行、同样的相对顺序）。仅查询活跃状态时，
+        候选来自当前工作集；查询包含 ``inactive`` 或缺省状态时，候选来自各 store。
         """
         config = get_config()
+        active_only = statuses is not None and "inactive" not in statuses
         result = []
-        seen = set()
-        for store in self._stores.values():
-            for summary in store.list_summaries():
-                loaded = self._sessions.get(summary.id)
-                if summary.id in seen or (
-                    loaded is not None and loaded.store is not store
-                ):
-                    continue
-                seen.add(summary.id)
-                row = self._list_row(summary, config)
-                if row is not None:
-                    result.append(row)
+        for summary in self._iter_list_summaries(active_only=active_only):
+            row = self._list_row(summary, config)
+            if row is not None:
+                result.append(row)
 
         if statuses is not None:
             result = [s for s in result if s.status in statuses]
@@ -1499,6 +1490,25 @@ class SessionManager:
         )
 
         return result
+
+    def _iter_list_summaries(self, *, active_only: bool) -> Iterable[SessionSummary]:
+        if active_only:
+            for session_id, session in self._sessions.items():
+                summary = session.store.read_summary(session_id)
+                if summary is not None:
+                    yield summary
+            return
+
+        seen = set()
+        for store in self._stores.values():
+            for summary in store.list_summaries():
+                loaded = self._sessions.get(summary.id)
+                if summary.id in seen or (
+                    loaded is not None and loaded.store is not store
+                ):
+                    continue
+                seen.add(summary.id)
+                yield summary
 
     def read_session_workspace(self, session_id: str) -> str | None:
         """Read workspace metadata without loading the session or its history."""
