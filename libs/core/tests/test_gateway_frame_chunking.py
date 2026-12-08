@@ -26,6 +26,7 @@ from _support import REPO_ROOT, gateway_auth_config, reset_event_bus, wait_until
 from fastapi import WebSocket
 from wing.config import ApiKeyEntry
 from wing.event import (
+    ErrorEvent,
     EventTarget,
     NoticeEvent,
     SyncSessionEvent,
@@ -497,6 +498,19 @@ class TestChunkedDelivery:
         assert task is not None and sender.pending_bytes > 0
         if source == "before_start":
             task.cancel()
+            guard_result = asyncio.get_running_loop().create_future()
+
+            def check_enqueue_before_cleanup():
+                guard_result.set_result(
+                    (
+                        task.done(),
+                        sender.recycling,
+                        server._schedule_send(ws, [], "test"),
+                    )
+                )
+
+            asyncio.get_running_loop().call_soon(check_enqueue_before_cleanup)
+            assert await guard_result == (True, False, False)
         else:
             await asyncio.wait_for(entered.wait(), timeout=1)
             if source == "detach":
@@ -515,6 +529,32 @@ class TestChunkedDelivery:
         )
         await wait_until_async(lambda: len(fast.sent) == 2)
         await server.drop_client(other, reason="test complete")
+
+    async def test_drop_releases_a_queued_error_reply(self, monkeypatch):
+        server = _make_server()
+        stub = _RecordingWs()
+        ws = _as_ws(stub)
+        _register(server, ws)
+        write_entered = asyncio.Event()
+        unavailable = asyncio.Event()
+
+        async def block(_):
+            write_entered.set()
+            await unavailable.wait()
+
+        monkeypatch.setattr(stub, "send_text", block)
+        server._on_event(_notice("first"))
+        await asyncio.wait_for(write_entered.wait(), timeout=1)
+        sender = server._event_senders[ws]
+        reply = asyncio.create_task(
+            server.send_ws_error(ws, ErrorEvent(message="error"))
+        )
+        await wait_until_async(lambda: bool(sender.pending_replies))
+        assert not reply.done()
+        await server.drop_client(ws, reason="test disconnect")
+        await asyncio.wait_for(reply, timeout=1)
+        assert not sender.pending_replies
+        assert not sender.queue
 
     async def test_failed_write_keeps_its_request_context(self, monkeypatch):
         server = _make_server()

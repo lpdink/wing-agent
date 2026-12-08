@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any, cast
@@ -160,3 +161,53 @@ class TestErrorFrameCorrelation:
         assert errors[0]["request_id"] == REQUEST, errors[0]
         assert errors[0]["session_id"] == SESSION, errors[0]
         assert errors[0]["message"] == "boom", errors[0]
+
+
+@pytest.mark.asyncio
+async def test_error_fragments_wait_for_queued_event(monkeypatch):
+    from wing.gateway.routes.ws import handle_ws
+
+    monkeypatch.setattr("wing.gateway.frames.SOFT_LIMIT_BYTES", 300)
+    monkeypatch.setattr("wing.gateway.server.EVENT_DRAIN_SLICE_SECONDS", 0)
+    server = _make_server()
+    error_message = "invalid input " * 100
+    server.runtime.post = AsyncMock(side_effect=InvalidInputError(error_message))
+    first_fragment = asyncio.Event()
+    snapshot = json.dumps({"content": "x" * 1000})
+
+    class InterleavingWs(_FrameWs):
+        async def receive_text(self) -> str:
+            if self._frames:
+                assert server._send_session_list_frame(
+                    cast("WebSocket", self), "snapshot", snapshot
+                )
+                await first_fragment.wait()
+            return await super().receive_text()
+
+        async def send_text(self, data: str) -> None:
+            await super().send_text(data)
+            if self.sent[-1].get("of_type") == "snapshot":
+                first_fragment.set()
+
+    ws = InterleavingWs(
+        [{"request_id": REQUEST, "session_id": SESSION, "content": "hi"}]
+    )
+    ws.app.state.server = server
+    await asyncio.wait_for(handle_ws(cast("WebSocket", ws)), timeout=3)
+
+    fragments = [item for item in ws.sent if item.get("type") == "_chunk"]
+    snapshot_count = fragments[0]["count"]
+    snapshot_fragments, error_fragments = (
+        fragments[:snapshot_count],
+        fragments[snapshot_count:],
+    )
+    assert snapshot_count > 1 and len(error_fragments) > 1
+    for batch, kind in ((snapshot_fragments, "snapshot"), (error_fragments, "error")):
+        assert all(frame["of_type"] == kind for frame in batch)
+        assert len({frame["id"] for frame in batch}) == 1
+        assert [frame["index"] for frame in batch] == list(range(batch[0]["count"]))
+    assert "".join(frame["data"] for frame in snapshot_fragments) == snapshot
+    error = json.loads("".join(frame["data"] for frame in error_fragments))
+    assert error["request_id"] == REQUEST
+    assert error["session_id"] == SESSION
+    assert error["message"] == error_message

@@ -39,7 +39,7 @@ from wing.config import (
     load_config,
 )
 from wing.config.boot import BootFailure, BootResult, boot_config
-from wing.event import LLMCallFinishedEvent, WingEvent, wire_dump
+from wing.event import ErrorEvent, LLMCallFinishedEvent, WingEvent, wire_dump
 from wing.event_bus import event_bus
 from wing.request_context import get_request_context
 from wing.runtime import WingRuntime, WriteEffectResult
@@ -93,6 +93,13 @@ _ws_delivery = registry.histogram(
 )
 
 
+def _event_frames(payload: str, of_type: str) -> list[Frame]:
+    frames = build_frames(payload, of_type)
+    if len(frames) > 1:
+        _ws_events_chunked.inc()
+    return frames
+
+
 @dataclass(slots=True)
 class _PendingEvent:
     frames: list[Frame]
@@ -100,12 +107,14 @@ class _PendingEvent:
     size: int
     scheduled_at: float
     context: Context
+    reply: asyncio.Future[None] | None = None
 
 
 @dataclass(slots=True)
 class _EventSender:
     queue: deque[_PendingEvent] = field(default_factory=deque)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
+    pending_replies: set[asyncio.Future[None]] = field(default_factory=set)
     task: asyncio.Task[None] | None = None
     active_context: Context | None = None
     pending_bytes: int = 0
@@ -575,9 +584,7 @@ class GatewayServer:
             return
 
         payload = json.dumps(wire_dump(event))
-        frames = build_frames(payload, event.type)
-        if len(frames) > 1:
-            _ws_events_chunked.inc()
+        frames = _event_frames(payload, event.type)
 
         if target.scope == "global":
             for cid, ws in list(self._client_to_ws.items()):
@@ -592,12 +599,23 @@ class GatewayServer:
                     self._schedule_send(ws, frames, event.type)
 
     def _send_session_list_frame(self, ws: WebSocket, kind: str, payload: str) -> bool:
-        frames = build_frames(payload, kind)
-        if len(frames) > 1:
-            _ws_events_chunked.inc()
-        return self._schedule_send(ws, frames, kind)
+        return self._schedule_send(ws, _event_frames(payload, kind), kind)
 
-    def _schedule_send(self, ws: WebSocket, frames: list[Frame], of_type: str) -> bool:
+    async def send_ws_error(self, ws: WebSocket, event: ErrorEvent) -> None:
+        """Serialize a request error with events already queued on the connection."""
+        reply = asyncio.get_running_loop().create_future()
+        frames = _event_frames(json.dumps(wire_dump(event)), event.type)
+        if self._schedule_send(ws, frames, event.type, reply=reply):
+            await reply
+
+    def _schedule_send(
+        self,
+        ws: WebSocket,
+        frames: list[Frame],
+        of_type: str,
+        *,
+        reply: asyncio.Future[None] | None = None,
+    ) -> bool:
         """入队一个已序列化的事件，分片共享同一个队列条目。"""
         try:
             loop = asyncio.get_running_loop()
@@ -620,8 +638,10 @@ class GatewayServer:
             )
             return False
         sender.pending_bytes += size
+        if reply is not None:
+            sender.pending_replies.add(reply)
         sender.queue.append(
-            _PendingEvent(frames, of_type, size, perf_counter(), copy_context())
+            _PendingEvent(frames, of_type, size, perf_counter(), copy_context(), reply)
         )
         if len(sender.queue) == 1:
             sender.ready.set()
@@ -651,6 +671,10 @@ class GatewayServer:
                 finally:
                     if not sender.recycling:
                         sender.pending_bytes -= item.size
+                    if item.reply is not None:
+                        sender.pending_replies.discard(item.reply)
+                        if not item.reply.done():
+                            item.reply.set_result(None)
                     # Release the last event's frames before waiting for work.
                     del item
                 sender.active_context = None
@@ -708,6 +732,10 @@ class GatewayServer:
         if sender is not None:
             sender.recycling = True
             sender.queue.clear()
+            for reply in sender.pending_replies:
+                if not reply.done():
+                    reply.set_result(None)
+            sender.pending_replies.clear()
             sender.active_context = None
             sender.pending_bytes = 0
             task, sender.task = sender.task, None
