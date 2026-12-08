@@ -7,10 +7,10 @@
 """
 
 import re
-from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from sys import getsizeof
 from typing import TYPE_CHECKING
 
 from wing.common.logger import log
@@ -290,21 +290,32 @@ def pick_cut(messages: list[Message], *, measured_end: int | None) -> int:
 
 
 def resolve_context_tokens(
-    messages: list[Message],
-    server_tokens: int | None = None,
-    *,
-    estimate_message: Callable[[Message], int] | None = None,
+    messages: list[Message], server_tokens: int | None = None
 ) -> int:
     """当前上下文的 token 数：服务端回传的 prompt_tokens（非零）优先，否则本地估算。
 
     这是**唯一**口径：压缩阈值与 `context_stats` 的显示数字共用它，否则会出现
     "面板显示没超、却触发了压缩"。
     """
+    return _resolve_context_tokens(messages, server_tokens, _estimate_window)
+
+
+def _estimate_window(messages: list[Message]) -> int:
+    return sum(m.estimate_tokens() for m in messages)
+
+
+def _resolve_context_tokens(
+    messages: list[Message],
+    server_tokens: int | None,
+    estimate_window: Callable[[list[Message]], int],
+) -> int:
     if server_tokens is not None and server_tokens > 0:
         return server_tokens
-    if estimate_message is not None:
-        return sum(map(estimate_message, messages))
-    return sum(m.estimate_tokens() for m in messages)
+    return estimate_window(messages)
+
+
+_TEXT_ESTIMATE_MAX_ENTRIES = 128
+_TEXT_ESTIMATE_MAX_BYTES = 512 * 1024
 
 
 class Compactor:
@@ -368,7 +379,7 @@ class Compactor:
         context_window_tokens: int,
         keep_recent_tokens: int,
     ) -> None:
-        self._text_estimates: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._text_estimates: dict[tuple[str, str], int] = {}
         self.set_window(context_window_tokens, keep_recent_tokens)
 
     def set_window(self, context_window_tokens: int, keep_recent_tokens: int) -> None:
@@ -389,25 +400,38 @@ class Compactor:
     def context_tokens(
         self, messages: list[Message], server_tokens: int | None = None
     ) -> int:
-        return resolve_context_tokens(
-            messages, server_tokens, estimate_message=self._estimate_message
-        )
+        return _resolve_context_tokens(messages, server_tokens, self._estimate_window)
 
-    def _estimate_message(self, message: Message) -> int:
-        key = message.text_estimate_key()
-        if key is None:
-            return message.estimate_tokens()
+    def _estimate_window(self, messages: list[Message]) -> int:
+        previous = self._text_estimates
+        current: dict[tuple[str, str], int] = {}
+        retained_bytes = 0
 
-        cached = self._text_estimates.get(key)
-        if cached is not None:
-            self._text_estimates.move_to_end(key)
-            return cached
+        def estimate(message: Message) -> int:
+            nonlocal retained_bytes
+            key = Message.text_estimate_key(message)
+            if key is None:
+                return message.estimate_tokens()
 
-        tokens = message.estimate_tokens()
-        self._text_estimates[key] = tokens
-        if len(self._text_estimates) > 128:
-            self._text_estimates.popitem(last=False)
-        return tokens
+            tokens = current.get(key)
+            if tokens is not None:
+                return tokens
+            tokens = previous.get(key)
+            if tokens is None:
+                tokens = message.estimate_tokens()
+
+            if len(current) < _TEXT_ESTIMATE_MAX_ENTRIES:
+                size = getsizeof(key[1])
+                if retained_bytes + size <= _TEXT_ESTIMATE_MAX_BYTES:
+                    current[key] = tokens
+                    retained_bytes += size
+            return tokens
+
+        total = sum(map(estimate, messages))
+        # Keep only inputs from this scan. Earlier entries remain usable throughout
+        # the scan even when the new window exceeds the cache capacity.
+        self._text_estimates = current
+        return total
 
     # ── 阈值判断 ────────────────────────────────
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from sys import getsizeof
 from typing import AsyncIterator
 
 import pytest
@@ -193,7 +194,7 @@ def test_context_estimates_follow_mutable_message_inputs():
         return expected
 
     initial = check_estimate()
-    user.content = "a\\n'\\t\\\\🙂" * 120
+    user.content = "a\n'\t\\🙂" * 120
     block.text = "中" * 700
     assert check_estimate() > 800 > initial
 
@@ -222,6 +223,47 @@ def test_context_estimates_follow_mutable_message_inputs():
     user.role = "system"
     check_estimate()
     assert compactor.context_tokens(messages, server_tokens=23) == 23
+
+
+@pytest.mark.parametrize("count", [128, 129])
+def test_repeated_window_reuses_bounded_prefix(monkeypatch, count):
+    compactor = default_compactor()
+    messages = [
+        Message(role="user", content=f"{i:03d}" + "x" * 300) for i in range(count)
+    ]
+    estimate_tokens = Message.estimate_tokens
+    scored = []
+
+    def track(message: Message) -> int:
+        scored.append(message)
+        return estimate_tokens(message)
+
+    monkeypatch.setattr(Message, "estimate_tokens", track)
+    expected = compactor.context_tokens(messages)
+    assert scored == messages
+    scored.clear()
+    assert compactor.context_tokens(messages) == expected
+    assert scored == messages[128:]
+
+
+def test_window_estimates_bound_retained_text_and_drop_old_inputs():
+    compactor = default_compactor()
+    messages = [Message(role="user", content=f"{i}" + "x" * 100_000) for i in range(6)]
+    combined = Message(
+        role="assistant",
+        content_blocks=[TextBlock(text="a" * 300_000), TextBlock(text="b" * 300_000)],
+    )
+    oversized = Message(role="user", content="c" * 600_000)
+    window = [*messages, combined, oversized]
+    assert compactor.context_tokens(window) == resolve_context_tokens(window)
+    retained = {text for _, text in compactor._text_estimates}
+    assert retained == {message.content for message in messages[:5]}
+    assert sum(getsizeof(text) for text in retained) <= 512 * 1024
+
+    messages[0].content = "revised " * 300
+    window = messages[:1]
+    assert compactor.context_tokens(window) == resolve_context_tokens(window)
+    assert set(compactor._text_estimates) == {("user", messages[0].content)}
 
 
 # ===================================================================

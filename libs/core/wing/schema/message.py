@@ -409,12 +409,23 @@ class Message(ChainNode):
         Read the current content on every lookup so block edits and replacements
         pick up the new value. The normal estimator handles all other messages.
         """
-        if type(self) is not Message or self.media or self.tool_call_id:
+        if (
+            type(self) is not Message
+            or type(self.role) is not str
+            or self.media
+            or self.tool_call_id
+        ):
             return None
-        content = self.content
-        if type(content) is not str or len(content) < 256 or type(self.role) is not str:
-            return None
-        if self.reasoning_content or self.tool_calls:
+        blocks = self.content_blocks
+        if self.role == "assistant":
+            if not blocks or len(blocks) != 1 or type(blocks[0]) is not TextBlock:
+                return None
+            content = blocks[0].text
+        else:
+            if blocks or self._tool_calls:
+                return None
+            content = self._content
+        if type(content) is not str or len(content) < 256:
             return None
         return self.role, content
 

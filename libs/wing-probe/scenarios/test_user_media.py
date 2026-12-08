@@ -667,7 +667,7 @@ async def test_inbound_media_integers_fit_rust_and_javascript(probe: Probe) -> N
 async def test_local_context_stats_follow_compaction_and_rewind(probe: Probe) -> None:
     """HTTP and WS report exact local scores for the active text and image history."""
     user_text = "look at the two images"
-    reply = "ASCII 'text' \\t\\n with a backslash \\" * 20 + "中🙂" * 30
+    reply = "ASCII 'text' \t\n with a backslash \\" * 20 + "中🙂" * 30
     probe.register(
         VISION_MODEL,
         Turn.of(text=reply),
@@ -728,6 +728,14 @@ async def test_local_context_stats_follow_compaction_and_rewind(probe: Probe) ->
         + text_score("assistant", "reply after rewind"),
     )
     request = probe.context(VISION_MODEL, 3)
-    restored_user = user_messages(request.body)[0]
-    assert [image_bytes(part) for part in image_parts(restored_user)] == [data, data]
-    assert reply in [message.content for message in request.messages]
+    conversation = [m for m in messages_of(request.body) if m["role"] != "system"]
+    assert [m["role"] for m in conversation] == ["user", "assistant", "user"]
+    restored_user, restored_assistant, continued = conversation
+    parts = content_parts(restored_user)
+    assert [part["type"] for part in parts] == ["text", "image_url", "image_url"]
+    assert parts[0]["text"] == user_text
+    assert [image_bytes(part) for part in parts[1:]] == [data, data]
+    assert restored_assistant["content"] == reply
+    assert [(part["type"], part["text"]) for part in content_parts(continued)] == [
+        ("text", "continue")
+    ]
