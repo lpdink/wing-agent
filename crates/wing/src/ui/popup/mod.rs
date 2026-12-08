@@ -3,7 +3,7 @@
 pub mod command;
 pub mod selection;
 
-use crate::shared::session_tree::Crew;
+use crate::shared::session_tree::Subs;
 use command::CandidateCache;
 use command::PopupAction;
 use command::SessionQuery;
@@ -327,17 +327,17 @@ impl ActivePopup {
         }
     }
 
-    /// 高亮行的 crew 聚合（只有层视图的行有；`None` = 没有选中 / 不是层视图的行）。
+    /// 高亮行的 sub 聚合（只有层视图的行有；`None` = 没有选中 / 不是层视图的行）。
     ///
     /// 「能不能进去」= `descendants > 0`：事实来自这次投影（内核聚合，每个有效子贡献
     /// 1 + 自己的后代），调用方不用另算一遍拓扑。
-    pub fn selected_crew(&self) -> Option<Crew> {
+    pub fn selected_subs(&self) -> Option<Subs> {
         match self {
             Self::Command { rows, state, .. } | Self::SubCommand { rows, state, .. } => rows
                 .get(state.selected)
                 .and_then(|row| row.rich.as_ref())
                 .and_then(|rich| rich.level)
-                .map(|level| level.crew),
+                .map(|level| level.subs),
             Self::None => None,
         }
     }

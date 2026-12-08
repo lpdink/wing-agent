@@ -404,7 +404,7 @@ pub struct SessionPanel {
 /// 会话面板的行集 —— **两种形状**，由参数是否为空决定：
 ///
 /// - 参数为空 → **层视图**：`query.scope` 那一层的直接子（一行不少，与会话在不在内存
-///   无关），带 crew 徽章与当前会话标记，层名以标题行给出；
+///   无关），带 sub 徽章与当前会话标记，层名以标题行给出；
 /// - 参数非空 → **全量搜索**：与树形之前的搜索逐字一致（exact > prefix > contains，
 ///   跨层、无徽章、无标记、无标题行）。
 pub fn session_panel(
@@ -423,7 +423,7 @@ pub fn session_panel(
 
 /// 层视图：一次一层的投影，全部事实来自内核（`shared::session_tree`）。
 ///
-/// 森林在这里重建一次（候选 → `TreeRow`）：层投影、crew 聚合与祖先链都是 `Forest`
+/// 森林在这里重建一次（候选 → `TreeRow`）：层投影、sub 聚合与祖先链都是 `Forest`
 /// 的只读视图，自己按 `parent` 过滤会在幽灵父 / 环上与内核分叉。
 /// [`session_forest`] 是**保序保长**的一一映射，故森林的下标空间 ≡ `candidates` 的下标。
 fn level_panel(candidates: &[SessionCandidate], query: SessionQuery<'_>) -> SessionPanel {
@@ -440,7 +440,7 @@ fn level_panel(candidates: &[SessionCandidate], query: SessionQuery<'_>) -> Sess
         .iter()
         .map(|&index| {
             let c = &candidates[index];
-            let crew = forest.crew(index);
+            let subs = forest.subs(index);
             // 越界不会发生：`index` 来自上面那次 `level` 投影。
             let source = forest.activity_of(index).unwrap_or(index);
             let last_active = format_last_active(&candidates[source].last_interaction);
@@ -448,7 +448,7 @@ fn level_panel(candidates: &[SessionCandidate], query: SessionQuery<'_>) -> Sess
                 c,
                 last_active,
                 Some(LevelDecor {
-                    crew,
+                    subs,
                     current: chain.contains(&index),
                 }),
             )
@@ -840,15 +840,15 @@ mod tests {
 
     /// 每一行的（后代总数，后代在等你，后代在干活）。
     fn badges(panel: &SessionPanel) -> Vec<(usize, usize, usize)> {
-        let crew = |index: usize| {
+        let subs = |index: usize| {
             let level = rich(panel, index).level.as_ref().expect("level decor");
             (
-                level.crew.descendants,
-                level.crew.waiting,
-                level.crew.working,
+                level.subs.descendants,
+                level.subs.waiting,
+                level.subs.working,
             )
         };
-        (0..panel.rows.len()).map(crew).collect()
+        (0..panel.rows.len()).map(subs).collect()
     }
 
     /// 带「你在这里」标记的行（id）。
@@ -876,7 +876,7 @@ mod tests {
     }
 
     /// 一个 pinned 任务 + 40 个子会话（现场形状：pin 的父任务把 1 行乘成 1+N 行）。
-    fn pinned_crew() -> Vec<SessionCandidate> {
+    fn pinned_subs() -> Vec<SessionCandidate> {
         let mut candidates = vec![at(
             session("boss", "the team", "/ws", "idle"),
             "2026-10-01T00:00:00",
@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn a_pinned_task_with_forty_children_is_one_row_at_the_root_level() {
-        let candidates = pinned_crew();
+        let candidates = pinned_subs();
         let panel = session_panel(&candidates, "", root_query());
         assert_eq!(ids(&panel), ["boss"], "根层一行一个任务");
         assert_eq!(
@@ -923,7 +923,7 @@ mod tests {
             },
         );
         assert_eq!(ids(&level), ["kid"], "孙不在这一层");
-        assert_eq!(badges(&level), [(1, 0, 0)], "kid 自己的 crew 只有 grand");
+        assert_eq!(badges(&level), [(1, 0, 0)], "kid 自己的 subs 只有 grand");
 
         // 层标题行按标题命名当前层；根层没有这一行。
         assert_eq!(level.header.title.as_deref(), Some("r"));
@@ -1070,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn a_level_whose_crew_is_all_inactive_is_still_a_full_level() {
+    fn a_level_whose_subs_are_all_inactive_is_still_a_full_level() {
         let candidates = vec![
             session("root", "r", "/ws", "idle"),
             under(session("parked", "evicted", "/ws", "inactive"), "root"),
@@ -1129,9 +1129,9 @@ mod tests {
     }
 
     #[test]
-    fn a_cycle_leaves_no_crew_to_enter() {
+    fn a_cycle_leaves_no_subs_to_enter() {
         // A ↔ B（只可能来自手改 metadata）：内核把两者都升为根、断开那条边。所以两个
-        // 根都没有 crew——面板因此不给「能进去」的假象（按原始 parent 边数就会给）。
+        // 根都没有 subs——面板因此不给「能进去」的假象（按原始 parent 边数就会给）。
         let cyclic = vec![
             under(session("A", "a", "/ws", "idle"), "B"),
             under(session("B", "b", "/ws", "idle"), "A"),

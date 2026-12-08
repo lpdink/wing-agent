@@ -20,7 +20,7 @@ use crate::config::{SessionSidebarConfig, SidebarSide};
 use crate::protocol::SessionStatus;
 use crate::shared::pinning::local_activity_date;
 use crate::shared::session_list::{SessionAge, SessionCandidate, session_forest};
-use crate::shared::session_tree::Crew;
+use crate::shared::session_tree::Subs;
 use crate::ui::session_sidebar::{self as ui, RowAction, SidebarContext, SidebarFrame, SidebarRow};
 use crate::ui::toast::Toast;
 
@@ -87,7 +87,7 @@ struct TreeRow {
     index: usize,
     group: SessionAge,
     depth: usize,
-    crew: Crew,
+    subs: Subs,
     folded: bool,
 }
 
@@ -406,8 +406,8 @@ impl SessionSidebar {
         self.rows.clear();
         let mut remaining = forest.tree();
         while let Some(root) = remaining.first() {
-            // Crew counts include every descendant, so the preorder slice contains the whole tree.
-            let (tree, rest) = remaining.split_at(forest.crew(root.index).descendants + 1);
+            // Sub counts include every descendant, so the preorder slice contains the whole tree.
+            let (tree, rest) = remaining.split_at(forest.subs(root.index).descendants + 1);
             remaining = rest;
             let date = if synthetic == Some(root.index) {
                 Some(today)
@@ -422,14 +422,14 @@ impl SessionSidebar {
                 if folded_depth.is_some_and(|depth| entry.depth > depth) {
                     continue;
                 }
-                let crew = forest.crew(entry.index);
-                let folded = crew.descendants > 0
+                let subs = forest.subs(entry.index);
+                let folded = subs.descendants > 0
                     && !self.expanded.contains(&self.candidates[entry.index].id);
                 folded_depth = folded.then_some(entry.depth);
                 self.rows.push(TreeRow {
                     index: entry.index,
                     depth: entry.depth,
-                    crew,
+                    subs,
                     group,
                     folded,
                 });
@@ -584,7 +584,7 @@ impl App {
                     candidate,
                     group: row.group,
                     depth: row.depth,
-                    crew: row.crew,
+                    subs: row.subs,
                     collapsed: row.folded,
                 }
             }),

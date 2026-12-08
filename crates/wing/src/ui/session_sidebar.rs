@@ -6,12 +6,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::session_row::{PIN_MARK, PIN_WIDTH, UNTITLED, crew_badges, format_last_active};
+use super::session_row::{PIN_MARK, PIN_WIDTH, UNTITLED, format_last_active, sub_badges};
 use crate::config::{SidebarSide, ThemePalette};
 use crate::protocol::SessionStatus;
 use crate::render::markdown::elide_to_display_width;
 use crate::shared::session_list::{SessionAge, SessionCandidate};
-use crate::shared::session_tree::Crew;
+use crate::shared::session_tree::Subs;
 use crate::util::title::dir_label;
 
 const ROW_HEIGHT: u16 = 2;
@@ -21,7 +21,7 @@ pub(crate) struct SidebarRow<'a> {
     pub candidate: &'a SessionCandidate,
     pub group: SessionAge,
     pub depth: usize,
-    pub crew: Crew,
+    pub subs: Subs,
     pub collapsed: bool,
 }
 
@@ -182,7 +182,7 @@ fn render_row(
     buf.set_style(area, base);
 
     let indent = row.depth.min(3) * 2 + 1;
-    let expandable = row.crew.descendants > 0;
+    let expandable = row.subs.descendants > 0;
     let disclosure = match (expandable, row.collapsed) {
         (true, true) => "▸",
         (true, false) => "▾",
@@ -212,7 +212,7 @@ fn render_row(
     let time = format_last_active(&candidate.last_interaction);
     let mut info = vec![Span::styled(" ".repeat(text_indent), base)];
     let (badges, badge_width) = if row.collapsed {
-        crew_badges(row.crew, palette, base, auxiliary_width)
+        sub_badges(row.subs, palette, base, auxiliary_width)
     } else {
         (Vec::new(), 0)
     };
@@ -278,7 +278,7 @@ mod tests {
                 candidate: &candidate,
                 group: SessionAge::Week,
                 depth: 16,
-                crew: Crew {
+                subs: Subs {
                     descendants: 20,
                     waiting: 4,
                     working: 3,

@@ -6,7 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::config::ThemePalette;
 use crate::protocol::SessionStatus;
-use crate::shared::session_tree::Crew;
+use crate::shared::session_tree::Subs;
 
 pub(super) const UNTITLED: &str = "(untitled)";
 pub(super) const PIN_MARK: &str = " ★";
@@ -61,21 +61,21 @@ pub fn format_last_active(iso: &str) -> String {
     format!("{}-{} {}:{}", &s[5..7], &s[8..10], &s[11..13], minute)
 }
 
-/// crew 徽章：`▸N`（dim，全部后代）/ `?k`（accent，后代在等你）/ `●k`（warning，后代在
+/// sub 徽章：`▸N`（dim，全部后代）/ `?k`（accent，后代在等你）/ `●k`（warning，后代在
 /// 干活）。三个计数为 0 的标记**不出现**——0 是常态，画出来只会把每一行都塞满。
 ///
 /// `budget` 是徽章块可用的列（调用方已扣掉后面那格空气）：极窄面板上按声明序**截尾**
 /// （先丢 `●`、再丢 `?`），绝不把星标或时间标签顶出行外。返回（span 列表，显示宽度）。
-pub(super) fn crew_badges(
-    crew: Crew,
+pub(super) fn sub_badges(
+    subs: Subs,
     palette: &ThemePalette,
     base: Style,
     budget: usize,
 ) -> (Vec<Span<'static>>, usize) {
     let items = [
-        (crew.descendants, "▸", palette.dim),
-        (crew.waiting, "?", palette.accent),
-        (crew.working, "●", palette.warning),
+        (subs.descendants, "▸", palette.dim),
+        (subs.waiting, "?", palette.accent),
+        (subs.working, "●", palette.warning),
     ];
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut width = 0usize;

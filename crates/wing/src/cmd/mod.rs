@@ -251,17 +251,17 @@ pub enum Command {
         timeout: u64,
     },
 
-    /// List sessions, one row per task (descendants fold into a CREW column).
+    /// List sessions, one row per task (descendants fold into a SUB column).
     ///
     /// The human default is level 0 of the lineage: one row per task, every
-    /// descendant folded into a `CREW` column (`40 ?1 ●3` = descendants /
+    /// descendant folded into a `SUB` column (`40 ?1 ●3` = descendants /
     /// of them waiting for you / of them working). A task stays in that view
     /// while any of its descendants is still around, so the inactive filter
-    /// never cuts a crew off from the task that spawned it. Expand with
-    /// `--parent <sid>` (that task's crew, one level down) or `--tree` (the
+    /// never cuts a subs off from the task that spawned it. Expand with
+    /// `--parent <sid>` (that task's subs, one level down) or `--tree` (the
     /// whole forest); `--flat` prints the flat list this command used to
     /// print. `--tag` and `--parent` narrow the row set and therefore carry
-    /// neither the CREW column nor the footer (see those flags).
+    /// neither the SUB column nor the footer (see those flags).
     Ps {
         /// Show all sessions including inactive ones.
         ///
@@ -275,9 +275,9 @@ pub enum Command {
         ///
         /// A tag match is a row of its own (any depth, not folded into a
         /// task: tags cut across the lineage). Implies --all: tags describe
-        /// long-term taxonomy (favorites / task crews are often inactive),
+        /// long-term taxonomy (favorites / task subs are often inactive),
         /// so inactive matches are included. The narrowed row set carries no
-        /// CREW column: a per-row rollup would count descendants that are not
+        /// SUB column: a per-row rollup would count descendants that are not
         /// on screen (a tagged task and its tagged child would count the same
         /// grandchild twice) — same rule as the missing footer. Use --tree for
         /// structure.
@@ -287,9 +287,9 @@ pub enum Command {
         ///
         /// Lineage in one question: "who did I spawn?" — one level down, one
         /// row per child. Implies --all — lineage is a long-term fact (same
-        /// rationale as --tag): a scheduler's crew is usually idle or
-        /// inactive by the time you look. No CREW column here either: these
-        /// rows are the crew, and their rollups would count grandchildren
+        /// rationale as --tag): a scheduler's subs is usually idle or
+        /// inactive by the time you look. No SUB column here either: these
+        /// rows are the subs, and their rollups would count grandchildren
         /// outside this layer (a gateway that answers ?parent= with direct
         /// children only has nothing to count anyway). Drill one level down
         /// per child, or use --tree.
@@ -305,7 +305,7 @@ pub enum Command {
         /// only: with --json the machine surface stays the flat list.
         #[arg(long = "tree", conflicts_with = "flat")]
         tree: bool,
-        /// Print the flat list: one row per session, six columns, no CREW.
+        /// Print the flat list: one row per session, six columns, no SUB.
         ///
         /// The layout `wing ps` printed before the level view — same rows in
         /// the same order. Scripts that parse the human table should read

@@ -15,7 +15,7 @@
 //!   "pinned" and how pinned sessions sort first — one implementation shared
 //!   by the session panel, the status bar and `wing ps`), the session-lineage
 //!   forest ([`session_tree`]: flat session rows → tree order + drawing
-//!   prefixes + crew rollup + level projection — one implementation shared by
+//!   prefixes + subs rollup + level projection — one implementation shared by
 //!   the session panel, `wing ps` and `wing usage --tree`), and the sparse
 //!   settings document primitives
 //!   ([`doc_edit`]: canonical-path algebra, the stub built from the catalog,

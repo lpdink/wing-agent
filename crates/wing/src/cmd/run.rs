@@ -10,7 +10,7 @@
 //! (or asks a question) — inside an agent's shell (`WING_SESSION_ID`) that is
 //! the non-blocking replacement for `wing wait`. "Settles" = it will not run
 //! again on its own: a completion is held while sessions it spawned are still
-//! running, so a middle layer that has only dispatched its crew does not wake
+//! running, so a middle layer that has only dispatched its subs does not wake
 //! you:
 //!
 //! ```sh
