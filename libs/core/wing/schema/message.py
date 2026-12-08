@@ -390,17 +390,33 @@ class Message(ChainNode):
         parts: list[str] = [self.role]
         if self.tool_call_id:
             parts.append(f"tool_call_id={self.tool_call_id}")
-        if self.reasoning_content:
-            parts.append(f"reasoning={self.reasoning_content!r}")
-        if self.content:
-            parts.append(f"content={self.content!r}")
-        if self.tool_calls:
+        if reasoning := self.reasoning_content:
+            parts.append(f"reasoning={reasoning!r}")
+        if content := self.content:
+            parts.append(f"content={content!r}")
+        if tool_calls := self.tool_calls:
             tc_strs = []
-            for tc in self.tool_calls:
+            for tc in tool_calls:
                 args = json.dumps(tc.arguments, ensure_ascii=False)
                 tc_strs.append(f"{tc.name}({args})")
             parts.append(f"tool_calls=[{', '.join(tc_strs)}]")
         return f"Message({' '.join(parts)})"
+
+    def text_estimate_key(self) -> tuple[str, str] | None:
+        """Return the complete scoring inputs for large plain-text messages.
+
+        Keep this in sync with ``__repr__`` and ``TokenCounter.estimate_message``.
+        Read the current content on every lookup so block edits and replacements
+        pick up the new value. The normal estimator handles all other messages.
+        """
+        if type(self) is not Message or self.media or self.tool_call_id:
+            return None
+        content = self.content
+        if type(content) is not str or len(content) < 256 or type(self.role) is not str:
+            return None
+        if self.reasoning_content or self.tool_calls:
+            return None
+        return self.role, content
 
     def estimate_tokens(self) -> int:
         """Estimate token count from string representation.

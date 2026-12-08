@@ -1033,7 +1033,12 @@ class ContextManager:
         """
         msgs = self.get_context_window()
         count = len(msgs)
-        tokens = resolve_context_tokens(msgs, self._last_prompt_tokens())
+        server_tokens = self._last_prompt_tokens()
+        tokens = (
+            self.compactor.context_tokens(msgs, server_tokens)
+            if self.compactor is not None
+            else resolve_context_tokens(msgs, server_tokens)
+        )
         return count, tokens
 
     def rewind(self, target_uuid: str) -> str | None:

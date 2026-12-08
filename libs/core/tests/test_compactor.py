@@ -8,12 +8,15 @@ from typing import AsyncIterator
 import pytest
 
 from _support import default_compactor, make_cm
-from wing.context import Compactor, pick_cut
+from wing.context import Compactor, pick_cut, resolve_context_tokens
 from wing.schema import (
     LLMResponse,
+    MediaRef,
     Message,
     TextBlock,
+    ThinkingBlock,
     ToolCall,
+    ToolUseBlock,
 )
 
 
@@ -172,6 +175,53 @@ class TestThresholdMethods:
         msgs = [Message(role="user", content="short")]
         assert c.need_apply_compact(msgs, server_tokens=100_000) is True
         assert c.need_apply_compact(msgs, server_tokens=99_999) is False
+
+
+def test_context_estimates_follow_mutable_message_inputs():
+    compactor = Compactor(context_window_tokens=800, keep_recent_tokens=200)
+    user = Message(role="user", content="a" * 300)
+    block = TextBlock(text="b" * 300)
+    assistant = Message(role="assistant", content_blocks=[block])
+    messages = [user, assistant]
+
+    def check_estimate() -> int:
+        expected = sum(message.estimate_tokens() for message in messages)
+        assert resolve_context_tokens(messages) == expected
+        assert compactor.context_tokens(messages) == expected
+        assert compactor.need_early_trigger(messages) is (expected >= 600)
+        assert compactor.need_apply_compact(messages) is (expected >= 800)
+        return expected
+
+    initial = check_estimate()
+    user.content = "a\\n'\\t\\\\🙂" * 120
+    block.text = "中" * 700
+    assert check_estimate() > 800 > initial
+
+    thinking = ThinkingBlock(thinking="思考" * 30)
+    tool = ToolUseBlock(id="call", name="Read", input={"nested": ["file"]})
+    assistant.content_blocks = [block, thinking, tool, TextBlock(text="tail")]
+    before_edit = check_estimate()
+    tool.input["nested"].append("文件" * 20)
+    assert check_estimate() > before_edit
+    thinking.redacted = True
+    assert check_estimate() < before_edit
+
+    ref = MediaRef(id="image", mime="image/png", bytes=200, width=30, height=30)
+    without_media = check_estimate()
+    user.media = [ref, ref]
+    assert check_estimate() == without_media + 4
+    ref.width = 50
+    assert check_estimate() == without_media + 4
+    ref.width = 51
+    assert check_estimate() == without_media + 6
+
+    user.media = None
+    user.tool_call_id = "tool-result"
+    assert check_estimate() > without_media
+    user.tool_call_id = None
+    user.role = "system"
+    check_estimate()
+    assert compactor.context_tokens(messages, server_tokens=23) == 23
 
 
 # ===================================================================

@@ -7,6 +7,7 @@
 """
 
 import re
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -289,7 +290,10 @@ def pick_cut(messages: list[Message], *, measured_end: int | None) -> int:
 
 
 def resolve_context_tokens(
-    messages: list[Message], server_tokens: int | None = None
+    messages: list[Message],
+    server_tokens: int | None = None,
+    *,
+    estimate_message: Callable[[Message], int] | None = None,
 ) -> int:
     """当前上下文的 token 数：服务端回传的 prompt_tokens（非零）优先，否则本地估算。
 
@@ -298,6 +302,8 @@ def resolve_context_tokens(
     """
     if server_tokens is not None and server_tokens > 0:
         return server_tokens
+    if estimate_message is not None:
+        return sum(map(estimate_message, messages))
     return sum(m.estimate_tokens() for m in messages)
 
 
@@ -362,6 +368,7 @@ class Compactor:
         context_window_tokens: int,
         keep_recent_tokens: int,
     ) -> None:
+        self._text_estimates: OrderedDict[tuple[str, str], int] = OrderedDict()
         self.set_window(context_window_tokens, keep_recent_tokens)
 
     def set_window(self, context_window_tokens: int, keep_recent_tokens: int) -> None:
@@ -379,6 +386,29 @@ class Compactor:
         """独立副本——每个会话持有自己的阈值（换模型只改本会话）。"""
         return Compactor(self.context_window_tokens, self.keep_recent_tokens)
 
+    def context_tokens(
+        self, messages: list[Message], server_tokens: int | None = None
+    ) -> int:
+        return resolve_context_tokens(
+            messages, server_tokens, estimate_message=self._estimate_message
+        )
+
+    def _estimate_message(self, message: Message) -> int:
+        key = message.text_estimate_key()
+        if key is None:
+            return message.estimate_tokens()
+
+        cached = self._text_estimates.get(key)
+        if cached is not None:
+            self._text_estimates.move_to_end(key)
+            return cached
+
+        tokens = message.estimate_tokens()
+        self._text_estimates[key] = tokens
+        if len(self._text_estimates) > 128:
+            self._text_estimates.popitem(last=False)
+        return tokens
+
     # ── 阈值判断 ────────────────────────────────
 
     def need_early_trigger(
@@ -389,8 +419,7 @@ class Compactor:
         当 tokens >= compact_window_tokens 时触发。
         """
         return (
-            resolve_context_tokens(messages, server_tokens)
-            >= self.compact_window_tokens
+            self.context_tokens(messages, server_tokens) >= self.compact_window_tokens
         )
 
     def need_apply_compact(
@@ -401,8 +430,7 @@ class Compactor:
         当 tokens >= context_window_tokens 时触发。
         """
         return (
-            resolve_context_tokens(messages, server_tokens)
-            >= self.context_window_tokens
+            self.context_tokens(messages, server_tokens) >= self.context_window_tokens
         )
 
     # ── 压缩执行 ────────────────────────────────

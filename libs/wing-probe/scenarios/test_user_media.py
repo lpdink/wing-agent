@@ -41,7 +41,7 @@ from typing import Any
 
 import pytest
 
-from wing_probe import DriverHttpError, Probe, Session, ToolCall, Turn
+from wing_probe import COMPACT_PREFIX, DriverHttpError, Probe, Session, ToolCall, Turn
 
 # ── 模型 / 环境旋钮（场景之间零共享） ────────────────────────────
 
@@ -660,3 +660,74 @@ async def test_inbound_media_integers_fit_rust_and_javascript(probe: Probe) -> N
     assert commit.data["content"] == "" and commit.data["media"] == [ref]
     await session.watch.expect("done")
     assert (await session.get())["messages"][0]["media"] == [ref]
+
+
+@pytest.mark.probe_env(models=[VISION_SPEC])
+@pytest.mark.asyncio
+async def test_local_context_stats_follow_compaction_and_rewind(probe: Probe) -> None:
+    """HTTP and WS report exact local scores for the active text and image history."""
+    user_text = "look at the two images"
+    reply = "ASCII 'text' \\t\\n with a backslash \\" * 20 + "中🙂" * 30
+    probe.register(
+        VISION_MODEL,
+        Turn.of(text=reply),
+        Turn.of(text="second reply"),
+        Turn.of(text="<summary>two turns folded</summary>"),
+        Turn.of(text="reply after rewind"),
+    )
+    session = await probe.session(model=VISION_MODEL)
+    data = png(30, 30)
+    upload = await probe.driver_required.http.upload_media(session.session_id, data)
+    ref = upload["media"]
+
+    def text_score(role: str, text: str) -> int:
+        rendered = f"Message({role} content={text!r})"
+        # The fixture's only CJK character is 中.
+        cjk = rendered.count("中")
+        return int(cjk * 0.7 + (len(rendered) - cjk) * 0.3)
+
+    async def assert_stats(count: int, tokens: int) -> None:
+        http_stats = (await session.info())["context_stats"]
+        ws_stats = session.watch.events(type="context_stats")[-1].data
+        for stats in (http_stats, ws_stats):
+            assert (stats["message_count"], stats["total_tokens"]) == (count, tokens), (
+                stats
+            )
+
+    await send_with_media(session, user_text, [ref, ref])
+    # Each occurrence costs ceil(30 * 30 / 750) = 2 tokens.
+    first_turn = text_score("user", user_text) + 4 + text_score("assistant", reply)
+    await assert_stats(2, first_turn)
+
+    await session.chat("fold these turns")
+    await assert_stats(
+        4,
+        first_turn
+        + text_score("user", "fold these turns")
+        + text_score("assistant", "second reply"),
+    )
+    target = (await session.get())["messages"][2]["uuid"]
+
+    assert (await session.compact())["ok"] is True
+    await session.watch.expect("context_stats")
+    compacted = (await session.get())["messages"]
+    assert len(compacted) == 1
+    summary = compacted[0]["content"]
+    assert summary.startswith(COMPACT_PREFIX), summary
+    await assert_stats(1, text_score("user", summary))
+
+    assert (await session.rewind(target))["draft"] == "fold these turns"
+    await session.watch.expect("context_stats")
+    await assert_stats(2, first_turn)
+
+    await session.chat("continue")
+    await assert_stats(
+        4,
+        first_turn
+        + text_score("user", "continue")
+        + text_score("assistant", "reply after rewind"),
+    )
+    request = probe.context(VISION_MODEL, 3)
+    restored_user = user_messages(request.body)[0]
+    assert [image_bytes(part) for part in image_parts(restored_user)] == [data, data]
+    assert reply in [message.content for message in request.messages]
