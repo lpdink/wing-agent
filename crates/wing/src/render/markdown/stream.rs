@@ -250,7 +250,7 @@ struct FlatLines {
     /// `images[i]` belongs to `lines[i]` (empty unless the line opens an
     /// anchor).
     images: Vec<Vec<ImageSpan>>,
-    /// Consecutive rows whose side channels have not changed since the last candidate scan.
+    /// Number of leading rows already scanned for candidates whose side channels are unchanged.
     scanned_prefix: usize,
 }
 
@@ -565,6 +565,8 @@ impl StreamingRender {
     }
 
     /// Composed rows and the unchanged prefix since the last image candidate scan.
+    /// The caller scans every row after that prefix, or all rows when reusing prior results would
+    /// change candidate ordering. Truncation or a rebuild reduces the next prefix accordingly.
     pub(crate) fn composed_for_image_scan(
         &mut self,
         width: u16,
@@ -573,6 +575,7 @@ impl StreamingRender {
         self.sync_composed(width, palette);
         let len = self.flat_lines.len();
         let prefix = std::mem::replace(&mut self.flat_lines.scanned_prefix, len);
+        debug_assert!(prefix <= len);
         (self.stream_lines(), prefix)
     }
 
@@ -1312,7 +1315,6 @@ fn compose_into<I>(
     flat.links.extend(wrapped_links);
     // The side channel covers this batch's rows only; everything above `base`
     // is untouched (and unchanged).
-    flat.scanned_prefix = flat.scanned_prefix.min(base);
     flat.images.truncate(base);
     flat.images.extend(side_channel);
     flat.assert_parallel();

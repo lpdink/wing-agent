@@ -1,8 +1,8 @@
 //! The viewport: scroll position, the follow contract, the per-frame geometry and the widget that
 //! draws the band.
 //!
-//! VIRTUALIZED drawing with a height cache: `update_heights` refreshes the per-cell wrap-aware
-//! heights (through `CachedCell`), the widget walks the cells that intersect the visible window and
+//! VIRTUALIZED drawing with a height cache: `update_heights` refreshes stale transcript heights
+//! and checks the pending queue (through `CachedCell`), the widget walks the cells that intersect the visible window and
 //! renders each one — pre-wrapped streaming lines are blitted directly, everything else goes through
 //! `Paragraph`.
 //!
@@ -430,9 +430,10 @@ impl Widget for ChatViewWidget<'_> {
             // already ≤ width — blit the visible slice directly, no
             // Paragraph wrap Composer, no to_vec clone.
             let epoch = cached.candidates_epoch();
-            if cached.is_prewrapped(content_area.width, &self.ctx) {
-                let cell = cached.compute_cell_frame(content_area.width, &self.ctx);
-                self.view.candidates_dirty |= i < cell_count && epoch != cell.candidates_epoch;
+            let prewrapped = cached.is_prewrapped(content_area.width, &self.ctx);
+            let cell = cached.compute_cell_frame(content_area.width, &self.ctx);
+            self.view.candidates_dirty |= i < cell_count && epoch != cell.candidates_epoch;
+            if prewrapped {
                 record_frame_images(
                     &mut frame_images,
                     &cell,
@@ -471,8 +472,6 @@ impl Widget for ChatViewWidget<'_> {
                 continue;
             }
 
-            let cell = cached.compute_cell_frame(content_area.width, &self.ctx);
-            self.view.candidates_dirty |= i < cell_count && epoch != cell.candidates_epoch;
             record_frame_images(
                 &mut frame_images,
                 &cell,
@@ -562,7 +561,7 @@ impl Widget for ChatViewWidget<'_> {
 /// Deliberately **not** gated on the cell-level `rows_exact`: that flag is the
 /// *link* layer's precondition (its spans are turned into absolute columns and
 /// rows for hit tests and OSC8 injection), while a picture only needs the rows
-/// above it — `CellFrame::image_row` gives the anchor's true screen row, so an
+/// above it — the wrapped-row index gives the anchor's true screen row, so an
 /// over-wide line elsewhere in the cell no longer suppresses the picture. What
 /// remains is the visibility test: an anchor is recorded when its box meets the
 /// cell's visible window (the app's paint pass re-checks the box's top-left cell
@@ -577,6 +576,12 @@ fn record_frame_images(
 ) {
     // An anchor can start above the viewport and still intersect it. The layout caps each
     // image's height, so rows any further up cannot contribute to this frame.
+    debug_assert!(
+        cell.images
+            .iter()
+            .flatten()
+            .all(|span| span.rows <= MAX_ANCHOR_ROWS)
+    );
     let first = skip.saturating_sub(usize::from(MAX_ANCHOR_ROWS) - 1);
     let end = skip + cell_visible;
     if cell.image_rows.is_empty() {
@@ -663,18 +668,57 @@ mod tests {
         }
     }
 
-    /// 帧级等价：同一段文本，「流式 cell 走到 finalize」与「普通冻结 cell」画出的整帧逐
-    /// cell 相同 —— 包括把内容滚到中段（快路的 `skip` 映射只在滚动时才被走到）与本应
-    /// 折行的行（长段落）。
-    ///
-    /// 本条锚定的是「两条快路之间」的等价（两边都断言走了 blit）；「快路 == `Paragraph`」
-    /// 由上面的 `a_fitting_line_set_blits_identically_to_a_paragraph` 闭合。
+    #[test]
+    fn the_tallest_image_is_recorded_until_its_last_row_leaves() {
+        use crate::render::markdown::ImageSpan;
+        use crate::render::picture::PictureSource;
+        use crate::ui::cached_cell::CellFrame;
+
+        let mut images = vec![Vec::new(); usize::from(MAX_ANCHOR_ROWS) + 1];
+        images[0].push(ImageSpan {
+            line: 0,
+            column: 0,
+            cols: 20,
+            rows: MAX_ANCHOR_ROWS,
+            source: PictureSource::File("/ws/tall.png".into()),
+            alt: "tall picture".into(),
+            px_w: 20,
+            px_h: 720,
+        });
+        let cell = CellFrame {
+            lines: &[],
+            links: &[],
+            images: &images,
+            rows_exact: true,
+            image_rows: &[],
+            candidates_epoch: 0,
+            wrapped_ends: &[],
+        };
+        let band = Rect::new(0, 0, 20, 1);
+        let mut frames = Vec::new();
+        record_frame_images(
+            &mut frames,
+            &cell,
+            band,
+            usize::from(MAX_ANCHOR_ROWS - 1),
+            0,
+            1,
+        );
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].area, band);
+        frames.clear();
+        record_frame_images(&mut frames, &cell, band, usize::from(MAX_ANCHOR_ROWS), 0, 1);
+        assert!(frames.is_empty());
+    }
+
     #[test]
     fn paragraph_window_matches_full_reflow_at_every_scroll_offset() {
         let (palette, layout) = test_ctx();
         let ctx = make_ctx(&palette, &layout);
         let text = format!(
-            "short\n\n{}\n{}\nend",
+            "short\n\n{}\n{}\n{}\n{}\nend",
+            "ｶﾞ".repeat(24),
+            "لا".repeat(24),
             "⚠️ 中文 plain words ".repeat(40),
             "a".repeat(110)
         );
@@ -703,14 +747,17 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_tool_result_updates_the_height_index() {
+    fn offscreen_tool_results_update_the_height_index() {
         let mut view = ChatView::new();
-        let tool = crate::ui::cells::tool_call::ToolCallBlock::new(
-            "Bash".into(),
-            serde_json::json!({"command": "pwd"}),
-            "tool".into(),
-        );
-        view.push(ChatCell::ToolCall(tool));
+        for id in ["tool-a", "tool-b"] {
+            let tool = crate::ui::cells::tool_call::ToolCallBlock::new(
+                "Bash".into(),
+                serde_json::json!({"command": "pwd"}),
+                id.into(),
+            );
+            view.push(ChatCell::ToolCall(tool));
+        }
+        view.set_tool_result_by_index(1, "first\nsecond".into(), true);
         view.push(ChatCell::UserMessage("visible tail".into()));
         let before = render_view(&mut view, 40, 3);
         let before_height = view.content_height();
@@ -718,16 +765,23 @@ mod tests {
         assert!(buffer_text(&before).contains("visible tail"));
 
         view.set_tool_result_by_index(0, "first\nsecond\nthird".into(), true);
+        view.set_tool_result_by_index(1, "shorter".into(), true);
         let after = render_view(&mut view, 40, 3);
         assert_eq!(after, before);
-        assert_eq!(view.content_height(), before_height + 3);
-        assert_eq!(view.scroll_position(), before_offset + 3);
+        assert_eq!(view.content_height(), before_height + 2);
+        assert_eq!(view.scroll_position(), before_offset + 2);
 
         view.jump_top();
         let at_top = render_view(&mut view, 40, 5);
         assert!(buffer_text(&at_top).contains("third"));
     }
 
+    /// 帧级等价：同一段文本，「流式 cell 走到 finalize」与「普通冻结 cell」画出的整帧逐
+    /// cell 相同 —— 包括把内容滚到中段（快路的 `skip` 映射只在滚动时才被走到）与本应
+    /// 折行的行（长段落）。
+    ///
+    /// 本条锚定的是「两条快路之间」的等价（两边都断言走了 blit）；「快路 == `Paragraph`」
+    /// 由上面的 `a_fitting_line_set_blits_identically_to_a_paragraph` 闭合。
     #[test]
     fn a_finalized_stream_and_a_plain_cell_render_the_same_frame() {
         let text = concat!(

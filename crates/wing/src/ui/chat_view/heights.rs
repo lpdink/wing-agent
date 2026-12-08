@@ -4,6 +4,9 @@ use crate::render::markdown::ImageOpts;
 use crate::render::renderable::CellContext;
 use crate::ui::cached_cell::CachedCell;
 
+/// The ends keep their last-frame positions until refresh. Content edits dirty individual cells;
+/// insertions and removals invalidate every position from the edit onward. Tail appends enter the
+/// unmeasured suffix automatically.
 #[derive(Default)]
 pub(super) struct CellHeights {
     ends: Vec<usize>,
@@ -34,26 +37,45 @@ impl CellHeights {
             .as_ref()
             .is_none_or(|(w, e, images)| *w != width || *e != expanded || images != ctx.images)
         {
+            // Image metadata and workspace changes can move rows or reveal candidates even in
+            // offscreen cells. Reproject them before the app submits the next batch of probes.
             self.context = Some((width, expanded, ctx.images.clone()));
             self.structure_changed(0);
         }
         let old_len = self.ends.len();
+        debug_assert!(cells.len() >= old_len || self.rebuild_from.is_some());
         let rebuild_from = self.rebuild_from.take().unwrap_or(old_len).min(old_len);
         self.ends.truncate(rebuild_from.min(cells.len()));
         // Mutations to indices at and after a structural edit are covered by rebuilding the suffix.
         // The prefix is still indexed by the same cell positions.
         self.dirty.sort_unstable();
         self.dirty.dedup();
-        for index in self.dirty.drain(..) {
-            if index >= self.ends.len() {
-                break;
-            }
-            let start = index.checked_sub(1).map_or(0, |prior| self.ends[prior]);
-            let previous_end = self.ends[index];
-            let end = start + measure(&mut cells[index]);
-            if end != previous_end {
-                for row in &mut self.ends[index..] {
-                    *row = *row - previous_end + end;
+        {
+            let retained_len = self.ends.len();
+            let mut dirty = self
+                .dirty
+                .drain(..)
+                .take_while(|&index| index < retained_len);
+            let changed = dirty.find_map(|index| {
+                let start = index.checked_sub(1).map_or(0, |prior| self.ends[prior]);
+                let end = start + measure(&mut cells[index]);
+                (end != self.ends[index]).then_some((index, end))
+            });
+            if let Some((index, end)) = changed {
+                // Walk the suffix once after the first height change. Additional dirty cells may
+                // change that suffix again, so apply their new heights as we pass them.
+                let mut old_end = std::mem::replace(&mut self.ends[index], end);
+                let mut new_end = end;
+                let mut dirty = dirty.peekable();
+                for (index, end) in self.ends.iter_mut().enumerate().skip(index + 1) {
+                    let height = if dirty.next_if_eq(&index).is_some() {
+                        measure(&mut cells[index])
+                    } else {
+                        *end - old_end
+                    };
+                    old_end = *end;
+                    new_end += height;
+                    *end = new_end;
                 }
             }
         }
@@ -62,6 +84,8 @@ impl CellHeights {
             end += measure(cell);
             self.ends.push(end);
         }
+        debug_assert_eq!(self.ends.len(), cells.len());
+        debug_assert!(self.ends.is_sorted());
     }
 
     pub(super) fn len(&self) -> usize {
@@ -82,5 +106,66 @@ impl CellHeights {
 
     pub(super) fn first_visible(&self, row: usize) -> usize {
         self.ends.partition_point(|&end| end <= row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::markdown::CellPixels;
+    use crate::ui::chat_view::ChatCell;
+
+    fn cell(text: &str) -> CachedCell {
+        CachedCell::new(ChatCell::SystemMessage(text.into()))
+    }
+
+    #[test]
+    fn invalidation_preserves_the_prefix_and_rebuilds_changed_positions() {
+        let (palette, layout) = super::super::test_support::test_ctx();
+        let mut ctx = super::super::test_support::make_ctx(&palette, &layout);
+        let mut cells = vec![cell("one"), cell("four"), cell("seven")];
+        let mut heights = CellHeights::default();
+        let refresh = |heights: &mut CellHeights,
+                       cells: &mut [CachedCell],
+                       width,
+                       ctx: &CellContext<'_>,
+                       want| {
+            let mut visited = 0;
+            heights.refresh(cells, width, ctx, |cell| {
+                visited += 1;
+                let ChatCell::SystemMessage(text) = cell.cell() else {
+                    unreachable!();
+                };
+                text.len()
+            });
+            assert_eq!(visited, want);
+        };
+
+        refresh(&mut heights, &mut cells, 80, &ctx, 3);
+        refresh(&mut heights, &mut cells, 80, &ctx, 0);
+        assert_eq!(heights.total(), 12);
+        assert_eq!(heights.first_visible(2), 0);
+        assert_eq!(heights.first_visible(3), 1);
+
+        cells[0] = cell("to");
+        heights.invalidate(0);
+        cells.insert(2, cell("a"));
+        heights.structure_changed(2);
+        refresh(&mut heights, &mut cells, 80, &ctx, 3);
+        assert_eq!(heights.ends, [2, 6, 7, 12]);
+        assert_eq!(heights.first_visible(6), 2);
+        assert_eq!(heights.first_visible(12), 4);
+
+        cells.remove(1);
+        heights.structure_changed(1);
+        refresh(&mut heights, &mut cells, 80, &ctx, 2);
+        assert_eq!(heights.ends, [2, 3, 8]);
+        refresh(&mut heights, &mut cells, 40, &ctx, 3);
+        ctx.thinking_expanded = Some(false);
+        refresh(&mut heights, &mut cells, 40, &ctx, 3);
+        let images = ImageOpts::anchor(None, Vec::new(), CellPixels::new(10, 20));
+        ctx.images = &images;
+        refresh(&mut heights, &mut cells, 40, &ctx, 3);
+        refresh(&mut heights, &mut cells, 40, &ctx, 0);
     }
 }

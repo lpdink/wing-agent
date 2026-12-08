@@ -64,8 +64,7 @@ impl ChatView {
             self.cells.push(CachedCell::new(ChatCell::Separator));
         }
 
-        self.has_active_thinking |= matches!(&cell, ChatCell::Thinking(block) if block.is_active());
-        self.cells.push(CachedCell::new(cell));
+        self.insert_cell(self.cells.len(), cell);
     }
 
     /// Show a local submission immediately, before the gateway confirms its queue position.
@@ -236,9 +235,7 @@ impl ChatView {
         {
             at += 1;
         }
-        self.has_active_thinking |= matches!(&cell, ChatCell::Thinking(block) if block.is_active());
-        self.cells.insert(at + 1, CachedCell::new(cell));
-        self.cell_heights.structure_changed(at + 1);
+        self.insert_cell(at + 1, cell);
         Ok(at + 1)
     }
 
@@ -256,9 +253,7 @@ impl ChatView {
             |c| matches!(c.cell(), ChatCell::Ask(msg) if msg.panel.tool_call_id == tool_call_id),
         );
         if let Some(i) = idx {
-            let cell = self.cells.remove(i);
-            self.candidates_dirty |= !cell.image_candidates().is_empty();
-            self.cell_heights.structure_changed(i);
+            self.remove_cell(i);
         }
     }
 
@@ -351,11 +346,7 @@ impl ChatView {
     /// this deliberately bypasses [`Self::push`]'s separator insertion.
     pub fn place_ask(&mut self, panel: AskPanel, at: Option<usize>) -> usize {
         let index = at.unwrap_or(self.cells.len()).min(self.cells.len());
-        self.cell_heights.structure_changed(index);
-        self.cells.insert(
-            index,
-            CachedCell::new(ChatCell::Ask(AskMessage::new(panel))),
-        );
+        self.insert_cell(index, ChatCell::Ask(AskMessage::new(panel)));
         index
     }
 
@@ -363,8 +354,7 @@ impl ChatView {
     /// previous picker cell) and bring it into view.
     pub fn show_model_picker(&mut self, panel: ModelPanel) {
         self.remove_model_picker();
-        self.cells
-            .push(CachedCell::new(ChatCell::ModelPicker(panel)));
+        self.insert_cell(self.cells.len(), ChatCell::ModelPicker(panel));
         self.jump_bottom();
     }
 
@@ -386,9 +376,7 @@ impl ChatView {
             .iter()
             .position(|c| matches!(c.cell(), ChatCell::ModelPicker(_)));
         if let Some(i) = idx {
-            let cell = self.cells.remove(i);
-            self.candidates_dirty |= !cell.image_candidates().is_empty();
-            self.cell_heights.structure_changed(i);
+            self.remove_cell(i);
         }
     }
 
@@ -606,8 +594,8 @@ impl ChatView {
     /// 冻结所有还在计时的思考块：模型进入下一阶段（正文 / 工具调用）或回合
     /// 结束。
     ///
-    /// 扫描全表而不是缓存下标 —— 下标会被锚定插入 / 面板开合 / Ask 卡片顶偏
-    /// （见 `app/render_context.rs` 的文件头约定）。没有活跃块时直接返回。
+    /// 锚定插入、面板和 Ask 卡片可能改变活跃块的位置。只要还有活跃块，扫描就会找到
+    /// 并冻结它们，即使最后一个 cell 已经换成别的内容。
     pub fn finish_active_thinking(&mut self, now: std::time::Instant) {
         if !std::mem::take(&mut self.has_active_thinking) {
             return;
@@ -690,6 +678,20 @@ impl ChatView {
         }
     }
 
+    fn insert_cell(&mut self, index: usize, cell: ChatCell) {
+        self.has_active_thinking |= matches!(&cell, ChatCell::Thinking(block) if block.is_active());
+        if index < self.cells.len() {
+            self.cell_heights.structure_changed(index);
+        }
+        self.cells.insert(index, CachedCell::new(cell));
+    }
+
+    fn remove_cell(&mut self, index: usize) {
+        self.cells.remove(index);
+        self.cell_heights.structure_changed(index);
+        self.candidates_dirty = true;
+    }
+
     /// Get a committed cell for a model mutation, scheduling height refresh at the next draw.
     fn cell_mut(&mut self, index: usize) -> Option<&mut CachedCell> {
         let cell = self.cells.get_mut(index)?;
@@ -724,9 +726,9 @@ impl ChatView {
 
     /// Append a raw args fragment to a streaming tool call block by index.
     ///
-    /// O(1) and cache-neutral: the fragment is buffered, and the parse (plus
-    /// the render-cache invalidation it implies) runs at the frame boundary
-    /// — see [`ChatView::flush_tool_args_by_index`] for the eager path.
+    /// The fragment is buffered in O(1) and schedules a layout refresh at the next draw, where
+    /// the parse runs even if the card is offscreen. See [`ChatView::flush_tool_args_by_index`]
+    /// for the eager path.
     pub fn append_tool_args_fragment_by_index(&mut self, index: usize, fragment: &str) {
         if let Some(cached) = self.cell_mut(index) {
             cached.append_tool_args_fragment(fragment);
@@ -848,6 +850,35 @@ mod tests {
     use super::super::test_support::{buffer_text, make_ctx, render_view, span_texts, test_ctx};
     use crate::ui::cells::tool_call::ToolCallBlock;
     use std::time::Duration;
+
+    #[test]
+    fn active_thinking_survives_anchored_insertion_and_resets_on_clear() {
+        let now = Instant::now();
+        let mut view = ChatView::new();
+        view.push(ChatCell::ToolCall(ToolCallBlock::new(
+            "Bash".into(),
+            serde_json::json!({"command": "pwd"}),
+            "tool".into(),
+        )));
+        view.append_to_last_thinking_at("live reasoning", now);
+        let before = view.last_active_thinking().unwrap();
+        view.insert_after_tool_call("tool", ChatCell::SystemMessage("anchored update".into()))
+            .unwrap();
+        view.push(ChatCell::UserMessage("a later cell".into()));
+        assert_eq!(view.last_active_thinking(), Some(before + 1));
+        assert!(view.tick_active_thinking(now + Duration::from_millis(100)));
+        view.finish_active_thinking(now + Duration::from_millis(200));
+        assert!(
+            matches!(view.cells[before + 1].cell(), ChatCell::Thinking(block) if block.is_finished())
+        );
+        assert_eq!(view.last_active_thinking(), None);
+
+        view.append_to_last_thinking_at("next turn", now);
+        assert!(view.last_active_thinking().is_some());
+        view.clear();
+        assert!(!view.has_active_thinking);
+        assert_eq!(view.last_active_thinking(), None);
+    }
 
     /// A panel carrying one question with the given text (the cell content
     /// that tells the two same-id cells apart).

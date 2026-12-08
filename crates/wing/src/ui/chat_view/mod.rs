@@ -74,6 +74,8 @@ use link::LinkTable;
 pub struct ChatView {
     pub(crate) cells: Vec<CachedCell>,
     cell_heights: CellHeights,
+    /// Set when a thinking block starts or enters the list. Cleared by the scan that freezes
+    /// every active block, and when the transcript is cleared.
     has_active_thinking: bool,
     /// Pending inputs below history, in gateway order followed by optimistic sends.
     pub(crate) pending: Vec<PendingMessage>,

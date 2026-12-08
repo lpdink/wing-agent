@@ -103,7 +103,7 @@ struct CachedLines {
     /// Every line contributes at least one row, so "every line fits" implies
     /// `rows == the line count` — but not the other way round (see [`Self::fits`]).
     rows: usize,
-    /// Cumulative screen-row ends when any source line occupies multiple rows.
+    /// Cumulative screen-row ends for the Paragraph path when a source line wraps.
     wrapped_ends: Vec<usize>,
     /// Whether every line fits the width its renderer wraps at — the blit
     /// path's precondition (see [`CachedCell::is_prewrapped`]).
@@ -168,36 +168,52 @@ fn wrapped_rows(line: &Line<'static>, width: u16) -> usize {
     if width == 0 || line.width() <= usize::from(width) {
         return 1;
     }
+    paragraph_rows(line, width)
+}
+
+fn paragraph_rows(line: &Line<'static>, width: u16) -> usize {
     Paragraph::new(vec![line.clone()])
         .wrap(Wrap { trim: false })
         .line_count(width)
 }
 
-/// Screen rows a whole line set occupies at `width`.
-///
-/// The sum of the per-line measure below: `WordWrapper` resets its state per
-/// input line, so the composer's total is exactly the sum of the lines' own
-/// row counts (`cached_rows_match_the_paragraph_line_count` pins it against
-/// `Paragraph::line_count`).
-///
-/// A zero width is degenerate and unreachable from the render path (a band of
-/// width 0 never lays cells out); it answers 0 because `WordWrapper` yields no
-/// line at all in that case — the same thing `Paragraph::line_count(0)` says.
-fn measure_rows(lines: &[Line<'static>], width: u16) -> (usize, Vec<usize>) {
+/// Measure the cell using the layout's existing width rule. For a Paragraph viewport, also
+/// track exact source-line boundaries in the widget's own wrap coordinates. It measures styled
+/// graphemes individually, so a line's Unicode width can differ from its rendered width.
+fn measure_rows(lines: &[Line<'static>], width: u16, paragraph: bool) -> (usize, Vec<usize>) {
     if width == 0 {
         return (0, Vec::new());
     }
     let mut total = 0;
+    let mut paragraph_total = 0;
     let mut ends = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        let rows = wrapped_rows(line, width);
+        let fits = line.width() <= usize::from(width);
+        let rows = if fits { 1 } else { paragraph_rows(line, width) };
         total += rows;
-        if rows != 1 || !ends.is_empty() {
-            if ends.is_empty() {
-                ends = Vec::with_capacity(lines.len());
-                ends.extend(1..=index);
+        if paragraph {
+            // UTF-8 byte length bounds the sum of grapheme widths. A line strictly below
+            // that bound cannot fill the width, even with zero-width trailing graphemes.
+            let rendered_rows = if fits
+                && line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.len())
+                    .sum::<usize>()
+                    >= usize::from(width)
+            {
+                paragraph_rows(line, width)
+            } else {
+                rows
+            };
+            paragraph_total += rendered_rows;
+            if rendered_rows != 1 || !ends.is_empty() {
+                if ends.is_empty() {
+                    ends = Vec::with_capacity(lines.len());
+                    ends.extend(1..=index);
+                }
+                ends.push(paragraph_total);
             }
-            ends.push(total);
         }
     }
     (total, ends)
@@ -695,8 +711,8 @@ impl CachedCell {
                 rows: height,
                 wrapped_ends: Vec::new(),
                 fits,
-                // …and it is rendered line by line (the blit path), so an
-                // anchor's row *is* its line index — no wrapped-row walk.
+                // Finalized streams always blit, including widths at which a wide glyph is
+                // clipped. Both the paragraph window and its anchor remapping are bypassed.
                 image_rows: Vec::new(),
             });
             self.cached_height = Some(CachedHeight {
@@ -811,7 +827,11 @@ impl CachedCell {
             // than point a click or a picture at the wrong rows.
             let fits = composed.rows_are_exact(content_width);
             let rows_exact = !composed.has_spans() || fits;
-            let (rows, wrapped_ends) = measure_rows(composed.lines(), content_width);
+            let (rows, wrapped_ends) = measure_rows(
+                composed.lines(),
+                content_width,
+                self.cell.is_user_bubble() || !fits,
+            );
             // The pictures' own row arithmetic: an over-wide line above an
             // anchor wraps into extra rows and pushes it down, and the widget's
             // `Paragraph` scroll counts rows — so the anchor's screen row is the
@@ -1111,7 +1131,11 @@ mod tests {
             let want = Paragraph::new(lines.clone())
                 .wrap(Wrap { trim: false })
                 .line_count(width);
-            assert_eq!(measure_rows(&lines, width).0, want, "width = {width}");
+            assert_eq!(
+                measure_rows(&lines, width, false).0,
+                want,
+                "width = {width}"
+            );
         }
     }
 

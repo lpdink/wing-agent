@@ -73,8 +73,8 @@ impl ChatView {
     /// up in its own table anyway, which is both the dedupe and the "already
     /// probed" check.
     ///
-    /// Projection reports changes when it measures a cell or draws it. Removing or moving cells
-    /// also invalidates the concatenation.
+    /// Candidate changes are discovered during frozen-cell measurement or visible-cell drawing.
+    /// Removing a cell also invalidates the concatenation.
     ///
     /// User messages are not walked for *media* either: their pictures are gateway objects,
     /// not files, so there is no header to probe (`media::render_body` gets the shape from
@@ -86,6 +86,11 @@ impl ChatView {
                 self.candidates.extend_from_slice(cell.image_candidates());
             }
         }
+        debug_assert!(
+            self.candidates
+                .iter()
+                .eq(self.cells.iter().flat_map(|cell| cell.image_candidates()))
+        );
         &self.candidates
     }
 
@@ -181,6 +186,45 @@ mod tests {
             px_w: 800,
             px_h: 600,
         }
+    }
+
+    #[test]
+    fn candidate_list_tracks_stream_projection_and_image_options() {
+        use ratatui::buffer::Buffer;
+        use ratatui::widgets::Widget;
+
+        use crate::render::markdown::{ImageEntry, ImageOpts};
+        use crate::ui::chat_view::ChatViewWidget;
+
+        let (palette, layout) = super::super::test_support::test_ctx();
+        let path = PathBuf::from("/ws/plot.png");
+        let images = ImageOpts::anchor(
+            Some(PathBuf::from("/ws")),
+            vec![ImageEntry::new(path.clone(), ImageShape::new(800, 600))],
+            CELL,
+        );
+        let draw = |view: &mut ChatView, images: &ImageOpts, width| {
+            let mut ctx = super::super::test_support::make_ctx(&palette, &layout);
+            ctx.images = images;
+            let area = Rect::new(0, 0, width, 20);
+            ChatViewWidget::new(view, ctx).render(area, &mut Buffer::empty(area));
+        };
+        let mut view = ChatView::new();
+        view.append_to_last_assistant("[remote](https://example.com/a.png)\n\n");
+        draw(&mut view, &images, 80);
+        assert!(view.image_candidates().is_empty());
+        view.append_to_last_assistant("![plot](./plot.png)\n\n");
+        draw(&mut view, &images, 80);
+        assert_eq!(view.image_candidates(), std::slice::from_ref(&path));
+        view.finalize_streams();
+        draw(&mut view, &images, 40);
+        assert_eq!(view.image_candidates(), std::slice::from_ref(&path));
+        draw(&mut view, ImageOpts::off(), 40);
+        assert!(view.image_candidates().is_empty());
+        draw(&mut view, &images, 40);
+        assert_eq!(view.image_candidates(), std::slice::from_ref(&path));
+        view.clear();
+        assert!(view.image_candidates().is_empty());
     }
 
     #[test]

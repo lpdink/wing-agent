@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::io::{self, Write as _};
 use std::time::{Duration, Instant};
 
+use crossterm::event::KeyCode;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -20,7 +21,8 @@ use crate::ui::cells::tool_call::{ToolCallBlock, ToolStatus};
 use crate::ui::chat_view::ChatCell;
 
 use super::images::{app_with_images, kitty};
-use super::support::{test_app, wheel_down, wheel_up};
+use super::settings::open_with_cache;
+use super::support::{key, test_app, test_terminal, wheel_down, wheel_up};
 
 const ASSISTANT: &str = "### Render sample\n\nMixed 中文 text with ⚠️ and [the docs](https://example.com/docs).\n\n```rust\nlet value = sample.render_frame();\n```\n\nThe final paragraph exercises emphasis, wrapping and line styles. *Expected* output stays visible when you scroll through the transcript.\n\n";
 
@@ -74,6 +76,10 @@ fn transcript(cells: usize, images: bool) -> App {
 }
 
 fn percentiles(samples: &mut [Duration]) -> [f64; 3] {
+    assert!(
+        !samples.is_empty(),
+        "benchmark must record at least one frame"
+    );
     samples.sort_unstable();
     [50, 95, 99].map(|p| samples[(samples.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6)
 }
@@ -108,6 +114,8 @@ fn render_performance() {
             continue;
         }
         let mut app = transcript(cells, images);
+        let actual_cells = app.chat.len();
+        assert!(actual_cells >= cells);
         let wire = RefCell::new(Vec::with_capacity(64 * 1024));
         let backend = CursorGate::new(CrosstermBackend::new(Wire(&wire)));
         let mut terminal = Terminal::with_options(
@@ -156,6 +164,7 @@ fn render_performance() {
             output.update((ansi.len() as u64).to_le_bytes());
             output.update(ansi.as_slice());
         }
+        assert!(bytes > 0, "the draw path must produce ANSI output");
         let digest: String = output
             .finalize()
             .iter()
@@ -164,13 +173,64 @@ fn render_performance() {
         let mut out = io::stderr().lock();
         writeln!(
             out,
-            "{scenario} cells={cells} size={}x{} images={images} frames={} bytes={bytes} \
+            "{scenario} cells={actual_cells} size={}x{} images={images} frames={} bytes={bytes} \
              sha256={digest} cold={cold:?} draw_us(p50,p95,p99)={:?} event_us(p50,p95,p99)={:?}",
             area.width,
             area.height,
             draw_times.len(),
             percentiles(&mut draw_times),
             percentiles(&mut event_times),
+        )
+        .unwrap();
+    }
+}
+
+/// Interactive redraws with application and widget work isolated from ANSI encoding.
+#[test]
+#[ignore = "release benchmark, run explicitly"]
+fn render_performance_interaction() {
+    for scenario in ["resize", "draft", "settings"] {
+        let mut app = transcript(2000, false);
+        if scenario == "draft" {
+            app.input
+                .set_text(&"a draft with 中文 text and emoji 👋\n".repeat(120));
+        }
+        if scenario == "settings" {
+            open_with_cache(&mut app);
+            assert!(app.settings_panel.is_some());
+        }
+        let mut term = test_terminal(120, 40);
+        let now = Instant::now();
+        app.draw_at(&mut term, now).unwrap();
+        let mut samples = Vec::with_capacity(100);
+        for i in 0..110 {
+            let start = Instant::now();
+            match (scenario, i % 2 == 0) {
+                ("resize", narrow) => {
+                    let (width, height) = if narrow { (80, 24) } else { (120, 40) };
+                    term.backend_mut().resize(width, height);
+                    app.needs_full_redraw = true;
+                }
+                ("draft", insert) => app.handle_key(key(if insert {
+                    KeyCode::Char('x')
+                } else {
+                    KeyCode::Backspace
+                })),
+                ("settings", down) => {
+                    app.handle_key(key(if down { KeyCode::Down } else { KeyCode::Up }))
+                }
+                _ => unreachable!(),
+            }
+            app.draw_at(&mut term, now).unwrap();
+            if i >= 10 {
+                samples.push(start.elapsed());
+            }
+        }
+        assert_eq!(app.geometry.area(), Rect::new(0, 0, 120, 40));
+        writeln!(
+            io::stderr().lock(),
+            "interaction {scenario} event_us(p50,p95,p99)={:?}",
+            percentiles(&mut samples),
         )
         .unwrap();
     }

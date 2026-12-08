@@ -282,7 +282,7 @@ fn app_with_settings_panel() -> App {
     app
 }
 
-fn open_with_cache(app: &mut App) {
+pub(super) fn open_with_cache(app: &mut App) {
     app.settings_cache = Some((gateway_schema(), gateway_state(sample_values(), "fp-1")));
     app.open_settings_panel();
 }
