@@ -16,7 +16,7 @@ import json
 import socket
 import sys
 from collections import deque
-from contextvars import Context
+from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from time import perf_counter
@@ -98,6 +98,7 @@ class _PendingEvent:
     of_type: str
     size: int
     scheduled_at: float
+    context: Context
 
 
 @dataclass(slots=True)
@@ -106,6 +107,7 @@ class _EventSender:
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
     pending_bytes: int = 0
+    yield_at: float = 0.0
     recycling: bool = False
 
 
@@ -616,7 +618,9 @@ class GatewayServer:
             )
             return False
         sender.pending_bytes += size
-        sender.queue.append(_PendingEvent(frames, of_type, size, perf_counter()))
+        sender.queue.append(
+            _PendingEvent(frames, of_type, size, perf_counter(), copy_context())
+        )
         if len(sender.queue) == 1:
             sender.ready.set()
         if sender.task is None:
@@ -627,27 +631,36 @@ class GatewayServer:
         return True
 
     async def _drain_events(self, ws: WebSocket, sender: _EventSender) -> None:
-        while not sender.recycling:
-            if not sender.queue:
-                sender.ready.clear()
-                await sender.ready.wait()
-            yield_at = perf_counter() + EVENT_DRAIN_SLICE_SECONDS
-            while sender.queue and not sender.recycling:
-                item = sender.queue.popleft()
-                try:
-                    complete = await self._send_frames(
-                        ws, sender, item.frames, item.of_type
-                    )
-                    finished_at = perf_counter()
-                    if complete:
-                        _ws_delivery.observe(finished_at - item.scheduled_at)
-                finally:
-                    if not sender.recycling:
-                        sender.pending_bytes -= item.size
-                    del item  # Release the last event's frames before waiting for work.
-                if sender.queue and finished_at >= yield_at:
-                    await asyncio.sleep(0)
-                    yield_at = perf_counter() + EVENT_DRAIN_SLICE_SECONDS
+        context: Context | None = None
+        try:
+            while not sender.recycling:
+                if not sender.queue:
+                    sender.ready.clear()
+                    await sender.ready.wait()
+                sender.yield_at = perf_counter() + EVENT_DRAIN_SLICE_SECONDS
+                while sender.queue and not sender.recycling:
+                    item = sender.queue.popleft()
+                    context = item.context
+                    try:
+                        complete = await self._send_frames(ws, sender, item)
+                        finished_at = perf_counter()
+                        if complete:
+                            _ws_delivery.observe(finished_at - item.scheduled_at)
+                    finally:
+                        if not sender.recycling:
+                            sender.pending_bytes -= item.size
+                        # Release the last event's frames before waiting for work.
+                        del item
+                    context = None
+                    if sender.queue and finished_at >= sender.yield_at:
+                        await asyncio.sleep(0)
+                        sender.yield_at = perf_counter() + EVENT_DRAIN_SLICE_SECONDS
+        except (Exception, asyncio.CancelledError) as exc:
+            if not sender.recycling:
+                detail = f"event writer stopped: {exc!r}"
+                (context or copy_context()).run(log.error, detail)
+                await self._recycle_client(ws, "send_failed", detail=detail)
+            raise
 
     def _receives_events(self, client_id: str) -> bool:
         """client 是否接收事件。tool_runtime（attached 且 receives_events=False）
@@ -678,8 +691,9 @@ class GatewayServer:
             sender.recycling = True
             sender.queue.clear()
             sender.pending_bytes = 0
-            if sender.task is not None and sender.task is not asyncio.current_task():
-                sender.task.cancel()
+            task, sender.task = sender.task, None
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
         self.session_list.detach(ws)
         event_bus.route_detach_client(client_id)
         if self._remote_tools.is_attached(client_id):
@@ -707,7 +721,7 @@ class GatewayServer:
             log.debug(f"Failed to close recycled client {client_id}: {e}")
 
     async def _send_frames(
-        self, ws: WebSocket, sender: _EventSender, frames: list[Frame], of_type: str
+        self, ws: WebSocket, sender: _EventSender, item: _PendingEvent
     ) -> bool:
         """同一个 task 按序发送事件的全部帧，返回是否完整写出。
 
@@ -719,31 +733,38 @@ class GatewayServer:
         不产生重复失败日志。
         """
         complete = True
-        for frame in frames:
+        for index, frame in enumerate(item.frames):
+            if index and perf_counter() >= sender.yield_at:
+                await asyncio.sleep(0)
+                sender.yield_at = perf_counter() + EVENT_DRAIN_SLICE_SECONDS
             if sender.recycling:
                 return False
             if frame.size > HARD_LIMIT_BYTES:
                 client_id = self._ws_to_client.get(ws, "unknown")
                 complete = False
                 record_error("ws", "frame_oversized")
-                log.warning(
+                item.context.run(
+                    log.warning,
                     f"Dropping oversized frame for client {client_id}: "
-                    f"type={of_type} size={frame.size} > {HARD_LIMIT_BYTES}"
+                    f"type={item.of_type} size={frame.size} > {HARD_LIMIT_BYTES}",
                 )
                 continue
-            if not await self._send_text(ws, frame):
+            if not await self._send_text(ws, frame, item.context):
                 return False
         return complete
 
-    async def _send_text(self, ws: WebSocket, frame: Frame) -> bool:
+    async def _send_text(
+        self, ws: WebSocket, frame: Frame, context: Context | None = None
+    ) -> bool:
         """写出单帧并统计 UTF-8 字节。写超时或失败时回收连接。"""
         try:
             async with asyncio.timeout(WRITE_TIMEOUT_SECONDS):
                 await ws.send_text(frame.text)
         except TimeoutError:
-            log.error(
+            (context or copy_context()).run(
+                log.error,
                 f"Dropping slow client {self._ws_to_client.get(ws)}: "
-                f"send blocked for >{WRITE_TIMEOUT_SECONDS:.0f}s"
+                f"send blocked for >{WRITE_TIMEOUT_SECONDS:.0f}s",
             )
             await self._recycle_client(
                 ws,
@@ -752,7 +773,9 @@ class GatewayServer:
             )
             return False
         except Exception as e:
-            log.error(f"Failed to send to client {self._ws_to_client.get(ws)}: {e}")
+            (context or copy_context()).run(
+                log.error, f"Failed to send to client {self._ws_to_client.get(ws)}: {e}"
+            )
             await self._recycle_client(ws, "send_failed", detail=f"send failed: {e}")
             return False
         _ws_outbound_bytes.inc(frame.size)

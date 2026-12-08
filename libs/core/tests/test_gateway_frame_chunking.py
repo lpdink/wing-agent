@@ -39,6 +39,11 @@ from wing.gateway.frames import (
     SOFT_LIMIT_BYTES,
     build_frames,
 )
+from wing.request_context import (
+    get_request_context,
+    reset_request_context,
+    set_request_context,
+)
 
 SESSION = "test-session"
 _SYNC_SESSION_WIRE_FIXTURE = (
@@ -467,33 +472,107 @@ class TestChunkedDelivery:
         finally:
             blocked.set()
 
-    async def test_drain_gives_other_tasks_a_turn_and_keeps_fragments_adjacent(
+    @pytest.mark.parametrize("source", ["detach", "send"])
+    async def test_cancelled_write_cleans_up_sender_and_route(
+        self, monkeypatch, source
+    ):
+        server = _make_server()
+        slow, fast = _RecordingWs(), _RecordingWs()
+        ws, other = _as_ws(slow), _as_ws(fast)
+        _register(server, ws, "slow")
+        _register(server, other, "fast")
+        event_bus.route_attach("slow", SESSION)
+        entered = asyncio.Event()
+        write = asyncio.get_running_loop().create_future()
+
+        async def block(data: str) -> None:
+            entered.set()
+            await write
+
+        monkeypatch.setattr(slow, "send_text", block)
+        server._on_event(_notice("first"))
+        server._on_event(_notice("queued"))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        sender = server._event_senders[ws]
+        task = sender.task
+        assert task is not None and sender.pending_bytes > 0
+        if source == "detach":
+            await server.drop_client(ws, reason="peer disconnected")
+        else:
+            write.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        assert ws not in server._event_senders and "slow" not in server.clients
+        assert "slow" not in event_bus.routing_table
+        assert sender.pending_bytes == 0 and not sender.queue
+        assert slow.close_calls == (
+            [(1013, "slow consumer")] if source == "send" else []
+        )
+        await wait_until_async(lambda: len(fast.sent) == 2)
+        await server.drop_client(other, reason="test complete")
+
+    async def test_failed_write_keeps_its_request_context(self, monkeypatch):
+        server = _make_server()
+        stub = _RecordingWs(fail_after=1)
+        ws = _as_ws(stub)
+        _register(server, ws)
+        errors = []
+        monkeypatch.setattr(
+            "wing.gateway.server.log.error",
+            lambda _msg: errors.append(get_request_context()),
+        )
+        for request in ("first", "second"):
+            token = set_request_context(
+                request_id=request, session_id=f"session-{request}"
+            )
+            try:
+                server._on_event(_notice(request))
+            finally:
+                reset_request_context(token)
+        await wait_until_async(lambda: bool(stub.close_calls))
+        assert [(error.request_id, error.session_id) for error in errors] == [
+            ("second", "session-second")
+        ]
+
+    async def test_drain_gives_other_connections_a_turn_between_fragments(
         self, monkeypatch
     ):
         monkeypatch.setattr("wing.gateway.frames.SOFT_LIMIT_BYTES", 300)
         monkeypatch.setattr("wing.gateway.server.EVENT_DRAIN_SLICE_SECONDS", 0)
         server = _make_server()
-        stub = _RecordingWs()
-        ws = _as_ws(stub)
-        _register(server, ws)
-        server._on_event(_notice("a" * 800))
-        server._on_event(_notice("b" * 800))
-        frames_at_yield: list[str] = []
-        asyncio.get_running_loop().call_soon(lambda: frames_at_yield.extend(stub.sent))
+        stub, other = _RecordingWs(), _RecordingWs()
+        ws, other_ws = _as_ws(stub), _as_ws(other)
+        _register(server, ws, "first")
+        _register(server, other_ws, "second")
+        first_payload = json.dumps("a" * 800)
+        second_payload = json.dumps("b" * 800)
+        frames_before_other_write = []
+
+        async def other_send(data: str) -> None:
+            frames_before_other_write.extend(stub.sent)
+            server._send_session_list_frame(ws, "snapshot", second_payload)
+
+        monkeypatch.setattr(other, "send_text", other_send)
+        server._send_session_list_frame(ws, "snapshot", first_payload)
+        server._send_session_list_frame(other_ws, "snapshot", "{}")
         try:
             await wait_until_async(lambda: server._event_senders[ws].pending_bytes == 0)
-            first = [json.loads(frame) for frame in frames_at_yield]
-            second = [json.loads(frame) for frame in stub.sent[len(first) :]]
-            assert len(first) >= 2 and len(second) >= 2
-            assert [frame["index"] for frame in first] == list(range(first[0]["count"]))
-            assert [frame["index"] for frame in second] == list(
-                range(second[0]["count"])
-            )
-            assert {frame["id"] for frame in first} == {first[0]["id"]}
-            assert {frame["id"] for frame in second} == {second[0]["id"]}
-            assert first[0]["id"] != second[0]["id"]
+            frames = [json.loads(frame) for frame in stub.sent]
+            first_count = frames[0]["count"]
+            assert 0 < len(frames_before_other_write) < first_count
+            for fragments, payload in zip(
+                (frames[:first_count], frames[first_count:]),
+                (first_payload, second_payload),
+            ):
+                assert [frame["index"] for frame in fragments] == list(
+                    range(fragments[0]["count"])
+                )
+                assert {frame["id"] for frame in fragments} == {fragments[0]["id"]}
+                assert "".join(frame["data"] for frame in fragments) == payload
+            assert frames[0]["id"] != frames[first_count]["id"]
         finally:
             await server.drop_client(ws, reason="test complete")
+            await server.drop_client(other_ws, reason="test complete")
 
     async def test_small_events_keep_the_single_frame_path(self):
         """小事件必须与既有实现逐字节一致（不包装、不切分）。"""

@@ -41,7 +41,7 @@ from wing_probe import (
     parse_envelope,
     ws_url,
 )
-from wing_probe.driver.ws import ChunkLimits, Delivery
+from wing_probe.driver import ChunkLimits, Delivery
 
 MODEL = "probe/frame-chunking"
 
@@ -218,8 +218,8 @@ async def test_slow_connection_is_recycled_while_live_streams_continue(
     probe.register(
         MODEL,
         Turn.of(text=LONG_TEXT, chunk=SSE_CHUNK_CHARS),
-        Turn.of(text=left_text, chunk=3, delay=0.001),
-        Turn.of(text=right_text, chunk=3, delay=0.001),
+        Turn.of(text=left_text, chunk=3, delay=0.005),
+        Turn.of(text=right_text, chunk=3, delay=0.005),
     )
     seed = await probe.session(model=MODEL)
     await seed.chat("seed a large replay")
@@ -242,17 +242,35 @@ async def test_slow_connection_is_recycled_while_live_streams_continue(
             left_id = await left.send("start the first stream")
             await left.watch.expect("text", where={"request_id": left_id})
             right_id = await right.send("start the second stream")
-            assert (await http.health())["status"] == "ok"
+            await right.watch.expect("text", where={"request_id": right_id})
 
-            # Each subscription requests a fresh replay above 8 MiB. Keep the
-            # socket unread until its pending events exceed the 128 MiB limit.
-            for _ in range(20):
-                try:
-                    await http.subscribe(seed.session_id, "slow-probe")
-                except DriverHttpError as err:
-                    assert err.status == 400
-                    assert err.call.response["detail"] == "client not connected"
-                    break
+            async def flood_replays() -> None:
+                # Each replay exceeds 8 MiB. Keep the socket unread until the
+                # pending events exceed the 128 MiB connection limit.
+                for _ in range(20):
+                    try:
+                        await http.subscribe(seed.session_id, "slow-probe")
+                    except DriverHttpError as err:
+                        assert err.status == 400
+                        assert err.call.response["detail"] == "client not connected"
+                        break
+
+            left.timeline.set_cursor(len(left.timeline))
+            right.timeline.set_cursor(len(right.timeline))
+            async with asyncio.TaskGroup() as tasks:
+                flood = tasks.create_task(flood_replays())
+                async with asyncio.timeout(4):
+                    health, _, _ = await asyncio.gather(
+                        http.health(),
+                        left.watch.expect("text", where={"request_id": left_id}),
+                        right.watch.expect("text", where={"request_id": right_id}),
+                    )
+                    assert health["status"] == "ok"
+                    pressure = await scrape_metrics(http)
+                assert not flood.done()
+                assert (
+                    pressure.value("wing_ws_send_backlog_max_bytes") > SOFT_LIMIT_BYTES
+                )
             metrics = await scrape_metrics(http)
             assert (
                 metrics.value(

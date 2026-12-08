@@ -16,7 +16,6 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
 import httpx
-from httpx._decoders import LineDecoder
 
 from wing.common.logger import log
 
@@ -99,10 +98,14 @@ class SSEParser:
             self._event_type = ""
             return None
 
-        field_name, _, value = line.partition(":")
-        # SSE 规范：冒号后有一个可选空格
-        if value.startswith(" "):
-            value = value[1:]
+        if ":" in line:
+            field_name, _, value = line.partition(":")
+            # SSE 规范：冒号后有一个可选空格
+            if value.startswith(" "):
+                value = value[1:]
+        else:
+            field_name = line
+            value = ""
 
         if field_name == "data":
             self._data_lines.append(value)
@@ -113,12 +116,38 @@ class SSEParser:
         return None
 
 
+class _SSELineDecoder:
+    """Split decoded text at LF, CRLF or CR and keep a partial line across reads."""
+
+    def __init__(self) -> None:
+        self._partial: list[str] = []
+        self._skip_lf = False
+
+    def decode(self, text: str) -> list[str]:
+        if not text:
+            return []
+        if self._skip_lf:
+            # The preceding CR already completed a line.
+            text = text.removeprefix("\n")
+            self._skip_lf = False
+        if "\r" in text:
+            self._skip_lf = text.endswith("\r")
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = text.split("\n")
+        tail = lines.pop()
+        if lines and self._partial:
+            self._partial.append(lines[0])
+            lines[0] = "".join(self._partial)
+            self._partial.clear()
+        if tail:
+            self._partial.append(tail)
+        return lines
+
+
 async def _line_batches(
     chunks: AsyncIterator[str], timeout: float, context: str
 ) -> AsyncIterator[list[str]]:
-    # Reuse the decoder behind httpx.Response.aiter_lines() to preserve its
-    # handling of split line endings and EOF while processing one read at a time.
-    decoder = LineDecoder()
+    decoder = _SSELineDecoder()
     while True:
         try:
             # Partial data does not extend the deadline. Any complete line,
@@ -127,15 +156,14 @@ async def _line_batches(
                 while not (lines := decoder.decode(await anext(chunks))):
                     pass
         except StopAsyncIteration:
-            yield decoder.flush()
-            return
+            return  # A partial line cannot terminate an SSE event.
         except TimeoutError:
             log.error(
-                f"{context}: no data for {timeout:.0f}s after response header — "
+                f"{context}: no complete SSE line for {timeout:.0f}s after response header — "
                 f"treating the stream as stalled"
             )
             error = TimeoutError(
-                f"{context} stalled: no data for {timeout:.0f}s after response header"
+                f"{context} stalled: no complete SSE line for {timeout:.0f}s after response header"
             )
             error.__dict__["error_class"] = "stream_idle"
             raise error from None

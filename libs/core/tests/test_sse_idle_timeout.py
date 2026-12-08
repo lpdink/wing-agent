@@ -32,11 +32,12 @@ class TestStreamIdleTimeout:
         await stream.aclose()
 
     @pytest.mark.asyncio
-    async def test_complete_heartbeat_lines_extend_timeout(self):
+    @pytest.mark.parametrize("ending", ["\n", "\r"])
+    async def test_complete_heartbeat_lines_extend_timeout(self, ending):
         async def chunks():
             for _ in range(5):
                 await asyncio.sleep(FAST / 3)
-                yield ": heartbeat\n"
+                yield ": heartbeat" + ending
             yield "data: ready\n\n"
 
         assert [

@@ -11,8 +11,8 @@ case：
               （扫「一次读吃几帧」），再加目标档形态的多连接读数（1 → N 条连接 × 50 帧/s）。
     eventbus  固定一个收件人，测量不同会话和客户端规模下的 EventBus.emit。
     emit      每事件的对象构造 + `wire_dump` + `json.dumps` + `build_frames`。
-    egress    每事件的 `create_task` + `wait_for(ws.send_text)`（真 uvicorn + starlette WS）。
-    all       上面四个 + 目标档预算表（µs/事件 → 折合多少核）。
+    egress    基线发送调度与合帧实验（真 uvicorn + starlette WS）。
+    all       上面四个 + 按基线发送调度估算的目标档预算（µs/事件 → 折合多少核）。
 
 口径：
 
@@ -319,8 +319,8 @@ async def _read_wakeup(
 ) -> tuple[list[Reading], list[str]]:
     """单连接、20 ms/帧：扫「一次读吃几帧」，分离每次唤醒的固定成本与每事件边际成本。
 
-    测的是：一次 socket 唤醒的**固定**开销（读系统调用 + httpx 四层解码 + 每行
-    `wait_for` + SSE 解析），以及每次读带回的每帧要额外付的边际成本。
+    测的是：一次 socket 唤醒的**固定**开销（读系统调用 + httpx 解码 + 批次分行与
+    闲置超时），以及每次读带回的每帧要额外付的解析成本。
     折算：`µs/读 = CPU / 实测读次数`（一次 write 不保证等于一次 read），
     再对「每读帧数 → µs/读」做最小二乘，分离出固定项与每帧边际项。
     每档固定写 `writes` 次（而不是固定帧数）：于是每个样本都平均同样多次唤醒，
@@ -423,7 +423,7 @@ async def _read_scale(
 ) -> tuple[list[Reading], list[str]]:
     """目标档形态：N 条连接各 50 帧/s，每条一帧一次读。
 
-    测的是：生产里真正要付的读取路径成本（httpx 栈 + SSE 解析 + 每行 `wait_for`）。
+    测的是：生产读取路径的成本（httpx 栈、批次分行与闲置超时、SSE 解析）。
     折算：`核 = µs/事件 × 50 000 / 1e6`。这一档是预算表里「读 + SSE 解析」的取值来源。
     不可外推：`reads/event ≈ 1` 说明每次读只带回一帧 —— 多帧摊一次读的优化在这里无处摊；
     反过来这一档也不能往下推：它已经是「进程忙」的状态，低负载时同一份代码还要更贵。
@@ -850,6 +850,9 @@ def _case_egress(events: int, repeats: int, coalesced: int) -> CaseResult:
     不可外推：接收端在本机 loopback 且只收不发；跨网络的写会阻塞（走 `write_timeout` 分支）。
     """
     result = CaseResult("egress")
+    result.notes.append(
+        "Synthetic baseline sender with one task per WebSocket write; coalescing is experimental."
+    )
     for coalesce in (1, coalesced):
         _egress_warmup(min(events, 500), coalesce)
         samples = run_sync(_egress_async(events, coalesce, repeats))
@@ -903,7 +906,7 @@ def _budget(cases: dict[str, CaseResult], conns: int) -> dict[str, Any]:
         ("读 + SSE 解析", read.us_per_event),
         ("EventBus 分派（1 个收件人）", eventbus.us_per_event),
         ("事件对象 + 序列化", emit.us_per_event),
-        ("WS 出网", egress.us_per_event),
+        ("WS 出网（基线发送调度）", egress.us_per_event),
     ]
     total = sum(value for _, value in components)
     events_per_s = conns * TARGET_FPS

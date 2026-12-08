@@ -173,6 +173,23 @@ class TestParseSSEStream:
             event async for event in parse_sse_stream(batched.aiter_text())
         ] == expected
 
+    @pytest.mark.timeout(5)
+    @pytest.mark.asyncio
+    async def test_cr_terminal_marker_stops_reading_an_open_body(self):
+        async def chunks():
+            yield "data: first\r\rdata: [DONE]\r\r"
+            pytest.fail("the terminal event should stop before another read")
+
+        assert [event.data async for event in parse_sse_stream(chunks())] == ["first"]
+
+    @pytest.mark.asyncio
+    async def test_unicode_separators_remain_in_json_payload(self):
+        payload = '{"content":"one\u0085two\u2028three"}'
+        response = httpx.Response(200, content=f"data: {payload}\r\n\r\n".encode())
+        events = [event async for event in parse_sse_stream(response.aiter_text())]
+        assert [event.data for event in events] == [payload]
+        assert parse_json_event(events[0]) == {"content": "one\u0085two\u2028three"}
+
 
 class TestParseJsonEvent:
     def test_valid_json(self):
