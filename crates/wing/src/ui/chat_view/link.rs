@@ -185,7 +185,8 @@ pub(super) fn place_links(
 /// sequence to the whole glyph, and writing anything into the filler cells
 /// would print a space over its right half.
 fn inject_osc8(buf: &mut Buffer, row: u16, start: u16, end: u16, target: &str) {
-    let open = osc8_open(&sanitize_osc8_target(target));
+    let mut linked = osc8_open(&sanitize_osc8_target(target));
+    let prefix_len = linked.len();
     let close = osc8_close();
     let end = end.min(buf.area.right());
     if row >= buf.area.bottom() {
@@ -199,9 +200,11 @@ fn inject_osc8(buf: &mut Buffer, row: u16, start: u16, end: u16, target: &str) {
             // cursor — bail instead of looping forever.
             break;
         }
-        let symbol = buf[(x, row)].symbol().to_string();
+        linked.truncate(prefix_len);
+        linked.push_str(buf[(x, row)].symbol());
+        linked.push_str(&close);
         let cell = &mut buf[(x, row)];
-        cell.set_symbol(&format!("{open}{symbol}{close}"))
+        cell.set_symbol(&linked)
             .set_diff_option(CellDiffOption::ForcedWidth(
                 // The width the terminal renders, see the note above: the
                 // diff and the backend's adjacency shortcut both have to

@@ -64,7 +64,7 @@ impl ChatView {
             self.cells.push(CachedCell::new(ChatCell::Separator));
         }
 
-        self.cells.push(CachedCell::new(cell));
+        self.insert_cell(self.cells.len(), cell);
     }
 
     /// Show a local submission immediately, before the gateway confirms its queue position.
@@ -212,8 +212,7 @@ impl ChatView {
     ///
     /// When no ToolCall cell matches (unknown id, lost event), the cell is handed back
     /// via `Err` (boxed to keep the `Result` small) so the caller can fall back to `push` without a
-    /// pre-check or clone. `cell_heights` needs no maintenance — it is resized/recomputed lazily in
-    /// `update_heights` on every draw (same as `remove_ask`).
+    /// pre-check or clone.
     ///
     /// `Ok(index)` is where the cell landed — the replay needs it to keep its ask
     /// anchors (positions recorded earlier in the assembly) in step.
@@ -236,7 +235,7 @@ impl ChatView {
         {
             at += 1;
         }
-        self.cells.insert(at + 1, CachedCell::new(cell));
+        self.insert_cell(at + 1, cell);
         Ok(at + 1)
     }
 
@@ -254,7 +253,7 @@ impl ChatView {
             |c| matches!(c.cell(), ChatCell::Ask(msg) if msg.panel.tool_call_id == tool_call_id),
         );
         if let Some(i) = idx {
-            self.cells.remove(i);
+            self.remove_cell(i);
         }
     }
 
@@ -263,10 +262,11 @@ impl ChatView {
     ///
     /// Addressed by id so concurrent Ask cells don't clobber each other.
     pub fn update_ask_panel(&mut self, tool_call_id: &str, panel: AskPanel) {
-        for cell in self.cells.iter_mut().rev() {
+        for (index, cell) in self.cells.iter_mut().enumerate().rev() {
             if let ChatCell::Ask(msg) = cell.cell()
                 && msg.panel.tool_call_id == tool_call_id
             {
+                self.cell_heights.invalidate(index);
                 cell.mutate(|c| {
                     if let ChatCell::Ask(msg) = c {
                         msg.panel = panel;
@@ -310,12 +310,13 @@ impl ChatView {
         at: Option<usize>,
     ) -> Option<usize> {
         let answer = answer.map(str::to_string);
-        for cell in self.cells.iter_mut() {
+        for (index, cell) in self.cells.iter_mut().enumerate() {
             if let ChatCell::Ask(msg) = cell.cell()
                 && msg.panel.tool_call_id == tool_call_id
                 && !msg.panel.is_settled()
             {
                 let answer = answer.clone();
+                self.cell_heights.invalidate(index);
                 cell.mutate(|c| {
                     if let ChatCell::Ask(msg) = c {
                         msg.panel.settle(state, answer);
@@ -345,10 +346,7 @@ impl ChatView {
     /// this deliberately bypasses [`Self::push`]'s separator insertion.
     pub fn place_ask(&mut self, panel: AskPanel, at: Option<usize>) -> usize {
         let index = at.unwrap_or(self.cells.len()).min(self.cells.len());
-        self.cells.insert(
-            index,
-            CachedCell::new(ChatCell::Ask(AskMessage::new(panel))),
-        );
+        self.insert_cell(index, ChatCell::Ask(AskMessage::new(panel)));
         index
     }
 
@@ -356,15 +354,15 @@ impl ChatView {
     /// previous picker cell) and bring it into view.
     pub fn show_model_picker(&mut self, panel: ModelPanel) {
         self.remove_model_picker();
-        self.cells
-            .push(CachedCell::new(ChatCell::ModelPicker(panel)));
+        self.insert_cell(self.cells.len(), ChatCell::ModelPicker(panel));
         self.jump_bottom();
     }
 
     /// Replace the picker's render snapshot (no-op when the cell is absent).
     pub fn update_model_picker(&mut self, panel: ModelPanel) {
-        for cell in self.cells.iter_mut().rev() {
+        for (index, cell) in self.cells.iter_mut().enumerate().rev() {
             if matches!(cell.cell(), ChatCell::ModelPicker(_)) {
+                self.cell_heights.invalidate(index);
                 cell.mutate(|c| *c = ChatCell::ModelPicker(panel));
                 return;
             }
@@ -378,7 +376,7 @@ impl ChatView {
             .iter()
             .position(|c| matches!(c.cell(), ChatCell::ModelPicker(_)));
         if let Some(i) = idx {
-            self.cells.remove(i);
+            self.remove_cell(i);
         }
     }
 
@@ -405,6 +403,7 @@ impl ChatView {
     /// assembly to restore cell-for-cell parity.
     pub fn drop_stale_separators(&mut self) {
         let mut after_tool_call = false;
+        let len = self.cells.len();
         self.cells.retain(|cell| match cell.cell() {
             ChatCell::ToolCall(_) => {
                 after_tool_call = true;
@@ -420,6 +419,9 @@ impl ChatView {
                 true
             }
         });
+        if self.cells.len() != len {
+            self.cell_heights.structure_changed(0);
+        }
     }
 
     /// Get the number of cells.
@@ -454,7 +456,8 @@ impl ChatView {
     pub fn clear(&mut self) {
         self.cells.clear();
         self.committed_user_messages.clear();
-        self.cell_heights.clear();
+        self.cell_heights = Default::default();
+        self.has_active_thinking = false;
         self.pending.clear();
         self.pending_heights.clear();
         self.forget_candidates();
@@ -526,7 +529,7 @@ impl ChatView {
     /// Routes through the incremental `StreamingRender` (stable prefix +
     /// active tail) — no full re-render per delta.
     pub fn append_to_last_assistant(&mut self, text: &str) {
-        if let Some(last) = self.cells.last_mut()
+        if let Some(last) = self.last_cell_mut()
             && matches!(last.cell(), ChatCell::AssistantMessage(_))
         {
             last.append_stream(text);
@@ -536,7 +539,7 @@ impl ChatView {
         // stream too — otherwise the incremental state would start one
         // delta late and never render the first block.
         self.push(ChatCell::AssistantMessage(String::new()));
-        if let Some(last) = self.cells.last_mut() {
+        if let Some(last) = self.last_cell_mut() {
             last.append_stream(text);
         }
     }
@@ -564,7 +567,8 @@ impl ChatView {
             Some(ChatCell::Thinking(block)) if !block.is_finished()
         );
         if continues {
-            if let Some(last) = self.cells.last_mut() {
+            self.has_active_thinking = true;
+            if let Some(last) = self.last_cell_mut() {
                 last.mutate(|cell| {
                     if let ChatCell::Thinking(block) = cell {
                         // 重放半截块：首个 live delta 补开始时刻。
@@ -575,14 +579,14 @@ impl ChatView {
             }
             return;
         }
-        // 上一段推理到此为止（幂等；没有活跃块时是一次纯匹配扫描）。
+        // 上一段推理到此为止（幂等）。
         self.finish_active_thinking(now);
         // New cell: push it EMPTY and route the first delta through the
         // stream too (see append_to_last_assistant).
         let mut block = ThinkingBlock::new();
         block.start(now);
         self.push(ChatCell::Thinking(block));
-        if let Some(last) = self.cells.last_mut() {
+        if let Some(last) = self.last_cell_mut() {
             last.append_stream(text);
         }
     }
@@ -590,13 +594,16 @@ impl ChatView {
     /// 冻结所有还在计时的思考块：模型进入下一阶段（正文 / 工具调用）或回合
     /// 结束。
     ///
-    /// 扫描全表而不是缓存下标 —— 下标会被锚定插入 / 面板开合 / Ask 卡片顶偏
-    /// （见 `app/render_context.rs` 的文件头约定），扫描是自愈的：哪怕活跃块
-    /// 被劈开过，任何一个转折点都会把它收掉。幂等，没有活跃块时零失效成本。
+    /// 锚定插入、面板和 Ask 卡片可能改变活跃块的位置。只要还有活跃块，扫描就会找到
+    /// 并冻结它们，即使最后一个 cell 已经换成别的内容。
     pub fn finish_active_thinking(&mut self, now: std::time::Instant) {
-        for cached in self.cells.iter_mut() {
+        if !std::mem::take(&mut self.has_active_thinking) {
+            return;
+        }
+        for (index, cached) in self.cells.iter_mut().enumerate() {
             let active = matches!(cached.cell(), ChatCell::Thinking(block) if block.is_active());
             if active {
+                self.cell_heights.invalidate(index);
                 cached.mutate(|cell| {
                     if let ChatCell::Thinking(block) = cell {
                         block.finish(now);
@@ -612,7 +619,7 @@ impl ChatView {
         let Some(index) = self.last_active_thinking() else {
             return false;
         };
-        let Some(cached) = self.cells.get_mut(index) else {
+        let Some(cached) = self.cell_mut(index) else {
             return false;
         };
         cached.tick_thinking(now)
@@ -623,6 +630,9 @@ impl ChatView {
     /// `pub(super)`：视口层判断「它在不在屏幕上」时要先找到它
     /// （`reasoning_sweep_deadline` 在 `viewport.rs`），内容扫描本身留在这里。
     pub(super) fn last_active_thinking(&self) -> Option<usize> {
+        if !self.has_active_thinking {
+            return None;
+        }
         self.cells.iter().rposition(
             |cached| matches!(cached.cell(), ChatCell::Thinking(block) if block.is_active()),
         )
@@ -637,11 +647,12 @@ impl ChatView {
         let next = !self.thinking_expanded.unwrap_or(default_expanded);
         self.thinking_expanded = Some(next);
         let mut changed = false;
-        for cached in self.cells.iter_mut() {
+        for (index, cached) in self.cells.iter_mut().enumerate() {
             if matches!(cached.cell(), ChatCell::Thinking(_)) {
                 // presentation 不在缓存键里（见 `CellContext`）：必须显式作废
                 // 行 / 高度缓存，下一帧才会按新模式重排。
                 cached.invalidate();
+                self.cell_heights.invalidate(index);
                 changed = true;
             }
         }
@@ -661,14 +672,41 @@ impl ChatView {
     /// 预览换调色板走的就是这条路（与 [`Self::toggle_thinking_expansion`] 同一个
     /// 问题的另一面）。
     pub fn invalidate_cells(&mut self) {
-        for cached in self.cells.iter_mut() {
+        self.cell_heights.structure_changed(0);
+        for cached in &mut self.cells {
             cached.invalidate();
         }
     }
 
+    fn insert_cell(&mut self, index: usize, cell: ChatCell) {
+        self.has_active_thinking |= matches!(&cell, ChatCell::Thinking(block) if block.is_active());
+        if index < self.cells.len() {
+            self.cell_heights.structure_changed(index);
+        }
+        self.cells.insert(index, CachedCell::new(cell));
+    }
+
+    fn remove_cell(&mut self, index: usize) {
+        self.cells.remove(index);
+        self.cell_heights.structure_changed(index);
+        self.candidates_dirty = true;
+    }
+
+    /// Get a committed cell for a model mutation, scheduling height refresh at the next draw.
+    fn cell_mut(&mut self, index: usize) -> Option<&mut CachedCell> {
+        let cell = self.cells.get_mut(index)?;
+        self.cell_heights.invalidate(index);
+        Some(cell)
+    }
+
+    fn last_cell_mut(&mut self) -> Option<&mut CachedCell> {
+        let index = self.cells.len().checked_sub(1)?;
+        self.cell_mut(index)
+    }
+
     /// Set the result on a tool call block by index (from RenderContext).
     pub fn set_tool_result_by_index(&mut self, index: usize, result: String, success: bool) {
-        if let Some(cached) = self.cells.get_mut(index)
+        if let Some(cached) = self.cell_mut(index)
             && matches!(cached.cell(), ChatCell::ToolCall(_))
         {
             cached.mutate(|cell| {
@@ -688,11 +726,11 @@ impl ChatView {
 
     /// Append a raw args fragment to a streaming tool call block by index.
     ///
-    /// O(1) and cache-neutral: the fragment is buffered, and the parse (plus
-    /// the render-cache invalidation it implies) runs at the frame boundary
-    /// — see [`ChatView::flush_tool_args_by_index`] for the eager path.
+    /// The fragment is buffered in O(1) and schedules a layout refresh at the next draw, where
+    /// the parse runs even if the card is offscreen. See [`ChatView::flush_tool_args_by_index`]
+    /// for the eager path.
     pub fn append_tool_args_fragment_by_index(&mut self, index: usize, fragment: &str) {
-        if let Some(cached) = self.cells.get_mut(index) {
+        if let Some(cached) = self.cell_mut(index) {
             cached.append_tool_args_fragment(fragment);
         }
     }
@@ -700,7 +738,7 @@ impl ChatView {
     /// Force the deferred args parse for one cell (`is_final` / authoritative
     /// args). Idempotent — a cell with nothing pending is left untouched.
     pub fn flush_tool_args_by_index(&mut self, index: usize, syntax: crate::config::SyntaxTheme) {
-        if let Some(cached) = self.cells.get_mut(index) {
+        if let Some(cached) = self.cell_mut(index) {
             cached.flush_pending_args(syntax);
         }
     }
@@ -708,7 +746,7 @@ impl ChatView {
     /// Set authoritative tool args on a tool call block by index
     /// (execution start — releases any streaming buffer).
     pub fn update_tool_args_by_index(&mut self, index: usize, args: serde_json::Value) {
-        if let Some(cached) = self.cells.get_mut(index)
+        if let Some(cached) = self.cell_mut(index)
             && matches!(cached.cell(), ChatCell::ToolCall(_))
         {
             cached.mutate(|cell| {
@@ -721,7 +759,7 @@ impl ChatView {
 
     /// Set tool status on a tool call block by index.
     pub fn set_tool_status_by_index(&mut self, index: usize, status: ToolStatus) {
-        if let Some(cached) = self.cells.get_mut(index)
+        if let Some(cached) = self.cell_mut(index)
             && matches!(cached.cell(), ChatCell::ToolCall(_))
         {
             cached.mutate(|cell| {
@@ -734,7 +772,7 @@ impl ChatView {
 
     pub fn set_tool_execution_timing(&mut self, call_id: &str, timing: ToolExecutionTiming) {
         if let Some(index) = self.tool_call_index(call_id)
-            && let Some(cached) = self.cells.get_mut(index)
+            && let Some(cached) = self.cell_mut(index)
             && let ChatCell::ToolCall(block) = cached.cell()
             && block.tool_name == TOOL_BASH
             && block.status == ToolStatus::Pending
@@ -760,23 +798,25 @@ impl ChatView {
     /// desync the timer. The caller gates this on `turn.working`, so idle sessions pay nothing for
     /// the scan.
     pub fn tick_bash_timers(&mut self) {
-        for cached in &mut self.cells {
+        for (index, cached) in self.cells.iter_mut().enumerate() {
             if let ChatCell::ToolCall(block) = cached.cell()
                 && block.tool_name == TOOL_BASH
                 && block.status == ToolStatus::Pending
+                && cached.tick_bash_timer()
             {
-                cached.tick_bash_timer();
+                self.cell_heights.invalidate(index);
             }
         }
     }
 
     /// Turn end: clear running timers for Bash cards that received no result.
     pub fn discard_pending_bash_timers(&mut self) {
-        for cached in &mut self.cells {
+        for (index, cached) in self.cells.iter_mut().enumerate() {
             if let ChatCell::ToolCall(block) = cached.cell()
                 && block.tool_name == TOOL_BASH
                 && block.status == ToolStatus::Pending
             {
+                self.cell_heights.invalidate(index);
                 cached.mutate(|cell| {
                     if let ChatCell::ToolCall(block) = cell {
                         block.discard_timer();
@@ -790,8 +830,11 @@ impl ChatView {
     /// render (width known there) installs the full reference render and
     /// drops the incremental state.
     pub fn finalize_streams(&mut self) {
-        for cached in &mut self.cells {
-            cached.request_finalize();
+        for (index, cached) in self.cells.iter_mut().enumerate() {
+            if cached.is_streaming() {
+                cached.request_finalize();
+                self.cell_heights.invalidate(index);
+            }
         }
     }
 }
@@ -807,6 +850,35 @@ mod tests {
     use super::super::test_support::{buffer_text, make_ctx, render_view, span_texts, test_ctx};
     use crate::ui::cells::tool_call::ToolCallBlock;
     use std::time::Duration;
+
+    #[test]
+    fn active_thinking_survives_anchored_insertion_and_resets_on_clear() {
+        let now = Instant::now();
+        let mut view = ChatView::new();
+        view.push(ChatCell::ToolCall(ToolCallBlock::new(
+            "Bash".into(),
+            serde_json::json!({"command": "pwd"}),
+            "tool".into(),
+        )));
+        view.append_to_last_thinking_at("live reasoning", now);
+        let before = view.last_active_thinking().unwrap();
+        view.insert_after_tool_call("tool", ChatCell::SystemMessage("anchored update".into()))
+            .unwrap();
+        view.push(ChatCell::UserMessage("a later cell".into()));
+        assert_eq!(view.last_active_thinking(), Some(before + 1));
+        assert!(view.tick_active_thinking(now + Duration::from_millis(100)));
+        view.finish_active_thinking(now + Duration::from_millis(200));
+        assert!(
+            matches!(view.cells[before + 1].cell(), ChatCell::Thinking(block) if block.is_finished())
+        );
+        assert_eq!(view.last_active_thinking(), None);
+
+        view.append_to_last_thinking_at("next turn", now);
+        assert!(view.last_active_thinking().is_some());
+        view.clear();
+        assert!(!view.has_active_thinking);
+        assert_eq!(view.last_active_thinking(), None);
+    }
 
     /// A panel carrying one question with the given text (the cell content
     /// that tells the two same-id cells apart).

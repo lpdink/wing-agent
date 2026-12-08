@@ -250,6 +250,8 @@ struct FlatLines {
     /// `images[i]` belongs to `lines[i]` (empty unless the line opens an
     /// anchor).
     images: Vec<Vec<ImageSpan>>,
+    /// Number of leading rows already scanned for candidates whose side channels are unchanged.
+    scanned_prefix: usize,
 }
 
 impl FlatLines {
@@ -262,6 +264,7 @@ impl FlatLines {
     }
 
     fn truncate(&mut self, len: usize) {
+        self.scanned_prefix = self.scanned_prefix.min(len);
         self.lines.truncate(len);
         self.links.truncate(len);
         self.images.truncate(len);
@@ -282,6 +285,7 @@ impl FlatLines {
         links: Vec<Vec<LinkSpan>>,
         images: Vec<Vec<ImageSpan>>,
     ) {
+        self.scanned_prefix = 0;
         self.lines = lines;
         self.links = links;
         self.images = images;
@@ -458,6 +462,7 @@ impl StreamingRender {
         };
         // 首部插一行：既有锚点的**绝对**行号跟着下移（`line` 不随侧通道条目
         // 自动挪位 —— 不平移就会指向错行，图片静默消失，见 `images.rs`）。
+        self.flat_lines.scanned_prefix = 0;
         shift_anchors_after_insert(&mut self.flat_lines.images, 0);
         self.flat_lines.lines.insert(0, header);
         self.flat_lines.links.insert(0, Vec::new());
@@ -494,6 +499,7 @@ impl StreamingRender {
                 None => return,
             }
         };
+        self.flat_lines.scanned_prefix = self.flat_lines.scanned_prefix.min(target);
         self.flat_lines.lines.remove(target);
         self.flat_lines.links.remove(target);
         self.flat_lines.images.remove(target);
@@ -554,19 +560,35 @@ impl StreamingRender {
     /// This is the accessor the ui layer wants — [`lines`](Self::lines) is its
     /// line-only view.
     pub fn composed(&mut self, width: u16, palette: &ThemePalette) -> StreamLines<'_> {
+        self.sync_composed(width, palette);
+        self.stream_lines()
+    }
+
+    /// Composed rows and the unchanged prefix since the last image candidate scan.
+    /// The caller scans every row after that prefix, or all rows when reusing prior results would
+    /// change candidate ordering. Truncation or a rebuild reduces the next prefix accordingly.
+    pub(crate) fn composed_for_image_scan(
+        &mut self,
+        width: u16,
+        palette: &ThemePalette,
+    ) -> (StreamLines<'_>, usize) {
+        self.sync_composed(width, palette);
+        let len = self.flat_lines.len();
+        let prefix = std::mem::replace(&mut self.flat_lines.scanned_prefix, len);
+        debug_assert!(prefix <= len);
+        (self.stream_lines(), prefix)
+    }
+
+    fn sync_composed(&mut self, width: u16, palette: &ThemePalette) {
         if self.finalized && self.width == Some(width) {
-            return self.stream_lines();
+            return;
         }
         if self.width != Some(width) {
-            // First render at this width (or a width change): full
-            // deterministic rebuild from the buffer.
+            // First render at this width (or a width change): full deterministic rebuild.
             self.rebuild(width, palette);
-            return self.stream_lines();
-        }
-        if self.dirty {
+        } else if self.dirty {
             self.sync(width, palette);
         }
-        self.stream_lines()
     }
 
     /// The current buffer's slices, without syncing.

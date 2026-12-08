@@ -73,42 +73,31 @@ impl ChatView {
     /// up in its own table anyway, which is both the dedupe and the "already
     /// probed" check.
     ///
-    /// The concatenation is buffered and only rebuilt when the cell set or some
-    /// cell's list changed — the frame asks for it twice, and a re-collection
-    /// copies every path of the whole view. The signature folds both halves
-    /// (cell count and the epochs' sum): the sum alone is not monotone (removing
-    /// a projected cell lowers it), so counting the cells with it keeps a
-    /// removal from cancelling a rebuild.
+    /// Candidate changes are discovered during frozen-cell measurement or visible-cell drawing.
+    /// Removing a cell also invalidates the concatenation.
     ///
     /// User messages are not walked for *media* either: their pictures are gateway objects,
     /// not files, so there is no header to probe (`media::render_body` gets the shape from
     /// the ref itself). This walk is about local files only.
     pub fn image_candidates(&mut self) -> &[PathBuf] {
-        let signature = self.candidates_signature_now();
-        if self.candidates_signature != Some(signature) {
+        if std::mem::take(&mut self.candidates_dirty) {
             self.candidates.clear();
             for cell in &self.cells {
                 self.candidates.extend_from_slice(cell.image_candidates());
             }
-            self.candidates_signature = Some(signature);
         }
+        debug_assert!(
+            self.candidates
+                .iter()
+                .eq(self.cells.iter().flat_map(|cell| cell.image_candidates()))
+        );
         &self.candidates
     }
 
     /// Drop the candidate buffer (the cells are gone).
     pub(super) fn forget_candidates(&mut self) {
         self.candidates.clear();
-        self.candidates_signature = None;
-    }
-
-    /// What the candidate buffer was built from: the cell count and the sum of
-    /// their `candidates_epoch`s.
-    fn candidates_signature_now(&self) -> (usize, u64) {
-        let epochs = self
-            .cells
-            .iter()
-            .fold(0u64, |acc, cell| acc.wrapping_add(cell.candidates_epoch()));
-        (self.cells.len(), epochs)
+        self.candidates_dirty = false;
     }
 }
 
@@ -197,6 +186,45 @@ mod tests {
             px_w: 800,
             px_h: 600,
         }
+    }
+
+    #[test]
+    fn candidate_list_tracks_stream_projection_and_image_options() {
+        use ratatui::buffer::Buffer;
+        use ratatui::widgets::Widget;
+
+        use crate::render::markdown::{ImageEntry, ImageOpts};
+        use crate::ui::chat_view::ChatViewWidget;
+
+        let (palette, layout) = super::super::test_support::test_ctx();
+        let path = PathBuf::from("/ws/plot.png");
+        let images = ImageOpts::anchor(
+            Some(PathBuf::from("/ws")),
+            vec![ImageEntry::new(path.clone(), ImageShape::new(800, 600))],
+            CELL,
+        );
+        let draw = |view: &mut ChatView, images: &ImageOpts, width| {
+            let mut ctx = super::super::test_support::make_ctx(&palette, &layout);
+            ctx.images = images;
+            let area = Rect::new(0, 0, width, 20);
+            ChatViewWidget::new(view, ctx).render(area, &mut Buffer::empty(area));
+        };
+        let mut view = ChatView::new();
+        view.append_to_last_assistant("[remote](https://example.com/a.png)\n\n");
+        draw(&mut view, &images, 80);
+        assert!(view.image_candidates().is_empty());
+        view.append_to_last_assistant("![plot](./plot.png)\n\n");
+        draw(&mut view, &images, 80);
+        assert_eq!(view.image_candidates(), std::slice::from_ref(&path));
+        view.finalize_streams();
+        draw(&mut view, &images, 40);
+        assert_eq!(view.image_candidates(), std::slice::from_ref(&path));
+        draw(&mut view, ImageOpts::off(), 40);
+        assert!(view.image_candidates().is_empty());
+        draw(&mut view, &images, 40);
+        assert_eq!(view.image_candidates(), std::slice::from_ref(&path));
+        view.clear();
+        assert!(view.image_candidates().is_empty());
     }
 
     #[test]

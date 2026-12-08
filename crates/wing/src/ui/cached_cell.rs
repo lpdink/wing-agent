@@ -65,14 +65,7 @@ pub struct CachedCell {
     /// [`CachedCell::image_candidates`]. Rebuilt with the lines, never with
     /// per-frame work.
     image_candidates: Vec<PathBuf>,
-    /// Bumped whenever [`Self::image_candidates`] is rebuilt. The view folds
-    /// these into one signature to decide whether its concatenated buffer is
-    /// stale — a line rebuild happens inside the cell, so the view cannot know
-    /// about it by itself.
-    ///
-    /// The fold (`ChatView::image_candidates`) relies on `epoch == 0` meaning
-    /// "never projected, so the list is empty": a removed cell whose epoch is
-    /// still 0 therefore leaves nothing behind in the view's buffer.
+    /// Bumped when the list of candidate paths changes.
     candidates_epoch: u64,
 }
 
@@ -110,6 +103,8 @@ struct CachedLines {
     /// Every line contributes at least one row, so "every line fits" implies
     /// `rows == the line count` — but not the other way round (see [`Self::fits`]).
     rows: usize,
+    /// Cumulative screen-row ends for the Paragraph path when a source line wraps.
+    wrapped_ends: Vec<usize>,
     /// Whether every line fits the width its renderer wraps at — the blit
     /// path's precondition (see [`CachedCell::is_prewrapped`]).
     ///
@@ -173,26 +168,55 @@ fn wrapped_rows(line: &Line<'static>, width: u16) -> usize {
     if width == 0 || line.width() <= usize::from(width) {
         return 1;
     }
+    paragraph_rows(line, width)
+}
+
+fn paragraph_rows(line: &Line<'static>, width: u16) -> usize {
     Paragraph::new(vec![line.clone()])
         .wrap(Wrap { trim: false })
         .line_count(width)
 }
 
-/// Screen rows a whole line set occupies at `width`.
-///
-/// The sum of the per-line measure below: `WordWrapper` resets its state per
-/// input line, so the composer's total is exactly the sum of the lines' own
-/// row counts (`cached_rows_match_the_paragraph_line_count` pins it against
-/// `Paragraph::line_count`).
-///
-/// A zero width is degenerate and unreachable from the render path (a band of
-/// width 0 never lays cells out); it answers 0 because `WordWrapper` yields no
-/// line at all in that case — the same thing `Paragraph::line_count(0)` says.
-fn row_count(lines: &[Line<'static>], width: u16) -> usize {
+/// Measure the cell using the layout's existing width rule. For a Paragraph viewport, also
+/// track exact source-line boundaries in the widget's own wrap coordinates. It measures styled
+/// graphemes individually, so a line's Unicode width can differ from its rendered width.
+fn measure_rows(lines: &[Line<'static>], width: u16, paragraph: bool) -> (usize, Vec<usize>) {
     if width == 0 {
-        return 0;
+        return (0, Vec::new());
     }
-    lines.iter().map(|line| wrapped_rows(line, width)).sum()
+    let mut total = 0;
+    let mut paragraph_total = 0;
+    let mut ends = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let fits = line.width() <= usize::from(width);
+        let rows = if fits { 1 } else { paragraph_rows(line, width) };
+        total += rows;
+        if paragraph {
+            // UTF-8 byte length bounds the sum of grapheme widths. A line strictly below
+            // that bound cannot fill the width, even with zero-width trailing graphemes.
+            let rendered_rows = if fits
+                && line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.len())
+                    .sum::<usize>()
+                    >= usize::from(width)
+            {
+                paragraph_rows(line, width)
+            } else {
+                rows
+            };
+            paragraph_total += rendered_rows;
+            if rendered_rows != 1 || !ends.is_empty() {
+                if ends.is_empty() {
+                    ends = Vec::with_capacity(lines.len());
+                    ends.extend(1..=index);
+                }
+                ends.push(paragraph_total);
+            }
+        }
+    }
+    (total, ends)
 }
 
 /// What the chat view needs to render a cell: its lines, their link spans and
@@ -236,9 +260,34 @@ pub struct CellFrame<'a> {
     /// widget renders with — empty when the line index *is* the row index (see
     /// [`CellFrame::image_row`]).
     pub image_rows: &'a [(usize, usize)],
+    pub(crate) candidates_epoch: u64,
+    pub(crate) wrapped_ends: &'a [usize],
 }
 
 impl CellFrame<'_> {
+    /// Source lines intersecting a paragraph viewport, and the scroll within its first line.
+    /// Paragraph reflows each input line independently, so offscreen lines can be omitted.
+    pub(crate) fn paragraph_window(&self, skip: u16, visible: u16) -> (&[Line<'static>], u16) {
+        if visible == 0 {
+            return (&[], 0);
+        }
+        let skip = usize::from(skip);
+        let end = skip + usize::from(visible);
+        if self.wrapped_ends.is_empty() {
+            return (
+                &self.lines[skip.min(self.lines.len())..end.min(self.lines.len())],
+                0,
+            );
+        }
+        let first = self.wrapped_ends.partition_point(|&row| row <= skip);
+        let last = self.wrapped_ends.partition_point(|&row| row < end);
+        let start = first
+            .checked_sub(1)
+            .map_or(0, |index| self.wrapped_ends[index]);
+        let end = last.saturating_add(1).min(self.lines.len());
+        (&self.lines[first..end], (skip - start) as u16)
+    }
+
     /// Whether any line carries a link.
     pub fn has_links(&self) -> bool {
         self.links.iter().any(|line| !line.is_empty())
@@ -316,7 +365,7 @@ impl CachedCell {
             stream: None,
             prewrapped_width: None,
             pending_finalize: false,
-            image_opts: ImageOpts::default(),
+            image_opts: ImageOpts::off().clone(),
             image_candidates: Vec::new(),
             candidates_epoch: 0,
         }
@@ -660,9 +709,10 @@ impl CachedCell {
                 // A finalized stream renders one line per row (see above).
                 rows_exact: true,
                 rows: height,
+                wrapped_ends: Vec::new(),
                 fits,
-                // …and it is rendered line by line (the blit path), so an
-                // anchor's row *is* its line index — no wrapped-row walk.
+                // Finalized streams always blit, including widths at which a wide glyph is
+                // clipped. Both the paragraph window and its anchor remapping are bypassed.
                 image_rows: Vec::new(),
             });
             self.cached_height = Some(CachedHeight {
@@ -723,10 +773,23 @@ impl CachedCell {
             // produces the returned slices is taken.
             self.prewrapped_width = Some(width);
             let stream = self.stream.as_mut().expect("checked active");
-            let rendered = stream.composed(width, ctx.palette);
-            self.image_candidates =
-                image_candidates_of(rendered.links, rendered.images, ctx.images);
-            self.candidates_epoch += 1;
+            let (rendered, prefix) = stream.composed_for_image_scan(width, ctx.palette);
+            // If the previous scan found nothing, its unchanged rows still have no candidates.
+            // Nonempty results use the full list to preserve anchor-first ordering and deduping.
+            let start = if self.image_candidates.is_empty() {
+                prefix
+            } else {
+                0
+            };
+            let candidates = image_candidates_of(
+                &rendered.links[start..],
+                &rendered.images[start..],
+                ctx.images,
+            );
+            if candidates != self.image_candidates {
+                self.image_candidates = candidates;
+                self.candidates_epoch = self.candidates_epoch.wrapping_add(1);
+            }
             // Streaming lines are hard-wrapped to the width by construction, and
             // blitted line by line: the line index *is* the screen row.
             return CellFrame {
@@ -735,6 +798,8 @@ impl CachedCell {
                 images: rendered.images,
                 rows_exact: true,
                 image_rows: &[],
+                candidates_epoch: self.candidates_epoch,
+                wrapped_ends: &[],
             };
         }
         let cached_valid = self
@@ -762,7 +827,11 @@ impl CachedCell {
             // than point a click or a picture at the wrong rows.
             let fits = composed.rows_are_exact(content_width);
             let rows_exact = !composed.has_spans() || fits;
-            let rows = row_count(composed.lines(), content_width);
+            let (rows, wrapped_ends) = measure_rows(
+                composed.lines(),
+                content_width,
+                self.cell.is_user_bubble() || !fits,
+            );
             // The pictures' own row arithmetic: an over-wide line above an
             // anchor wraps into extra rows and pushes it down, and the widget's
             // `Paragraph` scroll counts rows — so the anchor's screen row is the
@@ -778,9 +847,11 @@ impl CachedCell {
             };
             // Discover the pictures this cell may want drawn while its lines
             // are being built (the harvest rides the same invalidation).
-            self.image_candidates =
-                image_candidates_of(composed.links(), composed.images(), ctx.images);
-            self.candidates_epoch += 1;
+            let candidates = image_candidates_of(composed.links(), composed.images(), ctx.images);
+            if candidates != self.image_candidates {
+                self.image_candidates = candidates;
+                self.candidates_epoch = self.candidates_epoch.wrapping_add(1);
+            }
             self.cached_lines = Some(CachedLines {
                 width,
                 generation: self.generation,
@@ -788,6 +859,7 @@ impl CachedCell {
                 rows_exact,
                 image_rows,
                 rows,
+                wrapped_ends,
                 fits,
             });
             // `prewrapped_width` is the streaming engine's flag, and this line
@@ -803,6 +875,8 @@ impl CachedCell {
             images: cached.composed.images(),
             rows_exact: cached.rows_exact,
             image_rows: &cached.image_rows,
+            candidates_epoch: self.candidates_epoch,
+            wrapped_ends: &cached.wrapped_ends,
         }
     }
 
@@ -1057,7 +1131,11 @@ mod tests {
             let want = Paragraph::new(lines.clone())
                 .wrap(Wrap { trim: false })
                 .line_count(width);
-            assert_eq!(row_count(&lines, width), want, "width = {width}");
+            assert_eq!(
+                measure_rows(&lines, width, false).0,
+                want,
+                "width = {width}"
+            );
         }
     }
 
@@ -1367,6 +1445,23 @@ mod tests {
             vec![std::path::PathBuf::from("/ws/plot.png")]
         );
         assert_eq!(plain.image_candidates(), streaming.image_candidates());
+    }
+
+    #[test]
+    fn stream_discovers_an_image_after_a_prefix_without_candidates() {
+        let palette = ThemePalette::default();
+        let layout = LayoutConfig::default();
+        let opts = image_opts();
+        let ctx = image_ctx(&palette, &layout, &opts);
+        let mut cell = CachedCell::new(ChatCell::AssistantMessage(String::new()));
+        cell.append_stream("[remote](https://example.com/a.png)\n\n");
+        let _ = cell.compute_cell_frame(80, &ctx);
+        assert!(cell.image_candidates().is_empty());
+
+        cell.append_stream("![plot](./plot.png)\n\n");
+        let _ = cell.compute_height(80, &ctx);
+        let _ = cell.compute_cell_frame(80, &ctx);
+        assert_eq!(cell.image_candidates(), &[PathBuf::from("/ws/plot.png")]);
     }
 
     /// Candidates are the *discovery* channel: a cell whose image is anchored
