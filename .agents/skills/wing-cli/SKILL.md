@@ -22,11 +22,11 @@ tags: [cli, orchestration, reference, wake, headless]
 
 ## 唤醒与等待
 
-- `wing run` 默认登记「子会话 done/ask → 唤醒我」，目标 = `$WING_SESSION_ID`（Bash 工具注入）；不在 agent shell 里则静默关闭（`--notify-to` 指定）。打算用 `wing wait` 阻塞等就带 `--no-notify`，免得收口后再被信封叫醒一次。
+- `wing run` 默认登记「子会话 done/ask → 唤醒我」，目标 = `$WING_SESSION_ID`（Bash 工具注入）；不在 agent shell 里则静默关闭（`--notify-to` 指定）。收口一律长等：`wing wait <sid...> --timeout 1800`（Bash timeout 1900；`set -e` 脚本用 `|| true` 接住超时退出码再解析 JSON）。`status=timeout` 原样重等（wait 幂等），别的失败先看 `result`/`subtype`。wait 返回只说明这一轮结束（WS 的 TurnResult，或状态已 `idle`/`inactive`），不代表它下面已静息；done 信封才是整支静息的判据，所以通知保持默认开——信封随后到就按它判读，不是重复。
 - **done = 整支静息**，不是「本轮说完」：它派出的会话还在跑时这次收口押住不投，等真静息才叫你。ask 永远立即送达。
 - 同一 `(source, target, on_events)` 重复登记 = 刷新那一条订阅，不产生第二条投递路径。
-- **`wing wait` 只认 idle/inactive**：会话停在 waiting（有在挂的 ask）不会返回。超时先 `wing asks` 看提问，答完重 wait（wait 幂等）。
-- 唤醒落在工具结果边界上：长 sleep 会把唤醒压到睡醒才送达。等会话用 notify 或 wait，不用 sleep。
+- **`wing wait` 不会放行提问中的会话**：它停在 waiting（有在挂的 ask）时既没有 TurnResult、状态也不是 idle，wait 不返回。超时先 `wing asks` 看提问，答完重 wait（wait 幂等）。
+- 唤醒落在工具结果边界上：长 sleep 会把唤醒压到睡醒才送达。等会话用长 wait，不用 sleep。
 
 ## 回答 ask
 
@@ -47,7 +47,7 @@ wing run -r <sid> --tool-call-id <id> -p "<header>: <answer>"   # 每题一行�
 ```sh
 cd <worktree>   # workspace = 派发进程的 cwd
 SID=$(wing run --json --tools "Bash,Read,Write,Edit,Grep,Glob" --tag task=<name> -p "$(cat prompt.md)" | jq -r .session_id)
-# 派完去干别的，被叫醒再 wing tail / wing info 判读；要阻塞就 wing wait（派发时 --no-notify）
+# 派完长等收口：wing wait "$SID" --timeout 1800（Bash timeout 1900）；被唤醒时用 wing tail / wing info 判读
 ```
 
 任务归属：自己的任务自己做，不转手子 agent 抄结果；执行者交付前可派一轮独立 review；reviewer 不再派发。多 agent 排期见 [wing-scheduler](../wing-scheduler/SKILL.md)，单批审查见 [wing-review](../wing-review/SKILL.md)。
