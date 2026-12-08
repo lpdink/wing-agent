@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
 
 import pytest
 from _metrics_helpers import scrape_metrics
@@ -234,9 +233,8 @@ async def test_slow_connection_is_recycled_while_live_streams_continue(
     ) as slow:
         assert json.loads(await slow.recv())["client_id"] == "slow-probe"
         transport = slow.transport
-        tcp = transport.get_extra_info("socket")
-        receive_buffer = tcp.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16_384)
+        # Pause application reads while leaving the negotiated TCP window intact
+        # so the client can drain the in-flight frame and observe the close.
         transport.pause_reading()
         try:
             backlog = "wing_ws_send_backlog_max_bytes"
@@ -292,7 +290,6 @@ async def test_slow_connection_is_recycled_while_live_streams_continue(
                 == 1
             )
         finally:
-            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
             transport.resume_reading()
 
         async with asyncio.timeout(10):
