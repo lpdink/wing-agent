@@ -5,7 +5,7 @@
 //! - Filter text highlighting (matching chars bold)
 //! - Scroll window for long lists
 //!
-//! 会话面板另外画两样东西：双行富行（[`RichSessionRow`]，层视图多出 crew 徽章与
+//! 会话面板另外画两样东西：双行富行（[`RichSessionRow`]，层视图多出 sub 徽章与
 //! 「你在这里」标记）与层标题行（[`LevelHeader`]：当前层的名字）。
 //! 标题行**不是候选行**：它只占矩形顶上一行，光标与 `Enter` 都碰不到它。
 
@@ -24,9 +24,9 @@ use crate::protocol::SessionStatus;
 use crate::render::markdown::elide_to_display_width;
 use crate::render::markdown::truncate_left_to_display_width;
 use crate::render::markdown::truncate_to_display_width;
-use crate::shared::session_tree::Crew;
+use crate::shared::session_tree::Subs;
 pub use crate::ui::session_row::format_last_active;
-use crate::ui::session_row::{PIN_MARK, PIN_WIDTH, UNTITLED, crew_badges};
+use crate::ui::session_row::{PIN_MARK, PIN_WIDTH, UNTITLED, sub_badges};
 
 /// Maximum rows to show before scrolling (single-line popups).
 const MAX_VISIBLE_ROWS: usize = 8;
@@ -51,19 +51,19 @@ const GUTTER_W: usize = 2;
 /// 层标题行的键位尾巴（固定词表，见 [`render_header_line`]）。
 const BACK_HINT: &str = " · ← back";
 
-/// 层视图的行事实：这一行的 crew 聚合 + 它是否在当前会话的祖先链上。
+/// 层视图的行事实：这一行的 sub 聚合 + 它是否在当前会话的祖先链上。
 ///
 /// 只有层视图给 `Some`（一次一层的投影）；搜索态没有层级信息，`None` 让整行退回树形
 /// 之前的形状——那个状态下的行是逐字不变的。
 ///
-/// 两个字段都是**事实**：`crew.descendants > 0` 有渲染之外的读者（「这一行能不能进去」
+/// 两个字段都是**事实**：`subs.descendants > 0` 有渲染之外的读者（「这一行能不能进去」
 /// —— `→` 的判据），`current` 只决定左槽那个标记。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LevelDecor {
-    /// 内核的 crew 聚合：三个计数画徽章。`activity` 只给内核排序用——要显示子树活跃，
+    /// 内核的 sub 聚合：三个计数画徽章。`activity` 只给内核排序用——要显示子树活跃，
     /// 走 [`crate::shared::session_tree::Forest::activity_of`] 取来源行的原文，别把微秒
     /// 格式化回来。
-    pub crew: Crew,
+    pub subs: Subs,
     /// 这一行在当前会话的祖先链上（含自己）。
     pub current: bool,
 }
@@ -484,11 +484,11 @@ impl<'a> SelectionPopup<'a> {
     }
 
     /// Render a rich two-line session row:
-    /// line 1 = `[gutter] <icon> [<crew badges> ]<workspace> [<last_active>]` + ` ★`（仅 pinned）,
+    /// line 1 = `[gutter] <icon> [<subs badges> ]<workspace> [<last_active>]` + ` ★`（仅 pinned）,
     /// line 2 = `<title>`（缩进与行 1 的图标列对齐）。
     ///
     /// 层视图（`rich.level` 为 `Some`）多两样东西：左槽的「你在这里」标记与图标后面的
-    /// crew 徽章；搜索态两样都没有——那一态的行与树形之前逐字一致。
+    /// sub 徽章；搜索态两样都没有——那一态的行与树形之前逐字一致。
     ///
     /// workspace 只做展示（#145 删掉的是「按 workspace 排序」，不是这段显示）：
     /// 行 1 的容量先让给时间标签与星标，再让给徽章，剩下的才画 workspace（超长截断）。
@@ -531,8 +531,8 @@ impl<'a> SelectionPopup<'a> {
         let (badges, badges_w) = match &rich.level {
             // 徽章块还带一格尾随空气：预算先把它扣掉，别让「恰好填满」超出一列
             // （那会让行尾的星标被裁掉，而星标的优先级更高）。
-            Some(level) => crew_badges(
-                level.crew,
+            Some(level) => sub_badges(
+                level.subs,
                 self.palette,
                 base_style,
                 spare.saturating_sub(1),
@@ -1034,7 +1034,7 @@ mod tests {
     }
 
     /// 层视图的行：后代 `descendants` 个，其中 `waiting` 在等人类回答、`working` 在干活。
-    fn crew_row(
+    fn subs_row(
         status: SessionStatus,
         title: &str,
         workspace: &str,
@@ -1043,7 +1043,7 @@ mod tests {
         waiting: usize,
         working: usize,
     ) -> SelectionRow {
-        let crew = Crew {
+        let subs = Subs {
             descendants,
             waiting,
             working,
@@ -1056,7 +1056,7 @@ mod tests {
             workspace,
             pinned,
             Some(LevelDecor {
-                crew,
+                subs,
                 current: false,
             }),
         )
@@ -1139,7 +1139,7 @@ mod tests {
         );
     }
 
-    // ── 层视图：左槽标记 + crew 徽章 ─────────────────────────────
+    // ── 层视图：左槽标记 + sub 徽章 ─────────────────────────────
 
     #[test]
     fn test_level_row_puts_the_gutter_before_the_icon_and_aligns_line2() {
@@ -1148,20 +1148,20 @@ mod tests {
         let row = session_row_level(
             SessionStatus::Idle,
             "07-22 21:41",
-            "a crew",
+            "a sub",
             "/ws",
             false,
             Some(LevelDecor {
-                crew: Crew {
+                subs: Subs {
                     descendants: 3,
-                    ..Crew::default()
+                    ..Subs::default()
                 },
                 current: true,
             }),
         );
         let (line1, line2) = rich_lines(&row, "", 40);
         assert_eq!(line1, "❯  ● ▸3 /ws [07-22 21:41]");
-        assert_eq!(line2, "      a crew", "缩进 = 图标列（3）+ 3");
+        assert_eq!(line2, "      a sub", "缩进 = 图标列（3）+ 3");
     }
 
     #[test]
@@ -1174,7 +1174,7 @@ mod tests {
             "/ws",
             false,
             Some(LevelDecor {
-                crew: Crew::default(),
+                subs: Subs::default(),
                 current: true,
             }),
         );
@@ -1185,7 +1185,7 @@ mod tests {
             "/ws",
             false,
             Some(LevelDecor {
-                crew: Crew::default(),
+                subs: Subs::default(),
                 current: false,
             }),
         );
@@ -1208,8 +1208,8 @@ mod tests {
     }
 
     #[test]
-    fn test_crew_badges_show_the_three_counts_in_a_fixed_order() {
-        let row = crew_row(SessionStatus::Working, "the team", "/ws", false, 40, 1, 3);
+    fn test_sub_badges_show_the_three_counts_in_a_fixed_order() {
+        let row = subs_row(SessionStatus::Working, "the team", "/ws", false, 40, 1, 3);
         let (line1, _) = rich_lines(&row, "", 40);
         assert!(
             line1.contains("▸40 ?1 ●3 "),
@@ -1217,13 +1217,13 @@ mod tests {
         );
 
         // 为 0 的标记不出现：叶子只有图标与内容（`▸0` 只会把每一行都塞满）。
-        let leaf = crew_row(SessionStatus::Idle, "leaf", "/ws", false, 0, 0, 0);
+        let leaf = subs_row(SessionStatus::Idle, "leaf", "/ws", false, 0, 0, 0);
         let (line1, _) = rich_lines(&leaf, "", 40);
         assert_eq!(line1, "   ● /ws [07-22 21:41]");
         assert!(!line1.contains('▸') && !line1.contains('?'), "{line1:?}");
 
         // 只有注意力：`▸` 照样在最前。
-        let waiting = crew_row(SessionStatus::Idle, "w", "/ws", false, 2, 2, 0);
+        let waiting = subs_row(SessionStatus::Idle, "w", "/ws", false, 2, 2, 0);
         let (line1, _) = rich_lines(&waiting, "", 40);
         assert!(line1.contains("▸2 ?2 "), "{line1:?}");
         assert_eq!(
@@ -1237,7 +1237,7 @@ mod tests {
     fn test_the_badges_colours_are_three_registers() {
         // ▸ dim / ? accent / ● warning：三个计数各有各的墨，读的是「谁在等」而不是
         // 一串同色的数字。
-        let rows = vec![crew_row(SessionStatus::Idle, "t", "/ws", false, 40, 1, 3)];
+        let rows = vec![subs_row(SessionStatus::Idle, "t", "/ws", false, 40, 1, 3)];
         let state = SelectionState::new(1);
         let area = Rect::new(0, 0, 40, 2);
         let (buf, lines, palette) = render_frame(&rows, &state, area);
@@ -1257,7 +1257,7 @@ mod tests {
     fn a_badge_block_that_exactly_fills_the_budget_never_overflows_the_row() {
         // 预算边界：`spare` 恰好等于徽章宽度时，徽章块还带一格尾随空气 —— 那一列
         // 必须先扣掉，否则行 1 超宽一列、被裁掉的是优先级更高的星标。
-        let row = crew_row(
+        let row = subs_row(
             SessionStatus::Idle,
             "title",
             "/a/very/long/workspace",
@@ -1280,7 +1280,7 @@ mod tests {
     fn test_a_narrow_level_row_keeps_the_badges_time_and_star_before_the_workspace() {
         // 让位顺序：星标 / 时间标签 → 徽章 → workspace。窄面板上 workspace 左截断，
         // 再窄就变空，但行 1 绝不超宽。
-        let row = crew_row(
+        let row = subs_row(
             SessionStatus::Idle,
             "title",
             "/a/very/long/workspace/path",

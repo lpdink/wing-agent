@@ -363,6 +363,7 @@ mod tests {
         crate::cmd::common::TableOutput {
             width: 120,
             color: false,
+            agent: false,
         }
     }
 

@@ -535,7 +535,7 @@ impl SessionHub {
             session_id: None,
             // 血缘（软信号）：本进程被 agent 拉起时（env 里有 `WING_SESSION_ID`）
             // 记下创建者。
-            parent_session_id: crate::cmd::common::parent_session_id_from_env(),
+            parent_session_id: crate::cmd::common::session_id_from_env(),
         };
         let created = self
             .http

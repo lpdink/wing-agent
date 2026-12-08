@@ -74,7 +74,7 @@ impl LevelView {
         self.path.len()
     }
 
-    /// 进入 `id` 的 crew（下一层）。
+    /// 进入 `id` 的子会话（下一层）。
     pub fn enter(&mut self, id: &str) {
         self.path.push(id.to_string());
     }

@@ -265,6 +265,7 @@ mod tests {
         TableOutput {
             width: 100,
             color: false,
+            agent: false,
         }
     }
 

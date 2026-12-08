@@ -70,7 +70,7 @@ pub struct RunArgs {
     /// (`WING_SESSION_ID`, or `--notify-to`) when the spawned one settles or
     /// asks a question. "Settles" means the spawned session will not run again
     /// on its own: a `done` is held while sessions it spawned are still moving,
-    /// so a middle layer that has merely dispatched its crew does not wake you.
+    /// so a middle layer that has merely dispatched its subs does not wake you.
     /// Inside an agent's shell that notification is the non-blocking
     /// replacement for `wing wait`; outside one there is no target and the
     /// registration is silently off either way.

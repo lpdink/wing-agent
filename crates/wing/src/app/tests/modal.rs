@@ -1101,7 +1101,7 @@ fn test_ctrl_a_falls_back_to_the_composer_and_loses_the_level() {
 }
 
 #[test]
-fn test_a_crew_of_inactive_sessions_is_a_normal_level() {
+fn test_subs_of_inactive_sessions_are_a_normal_level() {
     use crossterm::event::KeyCode;
 
     // 逐出与否不是导航要看的东西：`→` 进去照样是一层正常的行——inactive 不会把一层变空。

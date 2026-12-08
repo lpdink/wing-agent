@@ -602,6 +602,7 @@ mod tests {
         TableOutput {
             width: common::PIPE_WIDTH,
             color: false,
+            agent: false,
         }
     }
 
@@ -735,6 +736,7 @@ mod tests {
         let out = TableOutput {
             width: 60,
             color: false,
+            agent: false,
         };
         let text = format_report(
             &report(),

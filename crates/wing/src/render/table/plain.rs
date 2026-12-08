@@ -9,9 +9,11 @@
 //!   cell must not shift its column (the reason the old hand-padded tables
 //!   went ragged).
 //!
-//! Output is a `Vec<String>` of equal-width lines; ANSI colour is emitted only
-//! when the caller asks for it (the caller decides TTY / `NO_COLOR`), and the
-//! escapes never count towards the measured width.
+//! Two shapes, one width engine: the framed grid (a bordered table's lines are
+//! all the same display width) and the borderless one a session's shell gets
+//! (header + data rows, two spaces between columns, no trailing padding). ANSI
+//! colour is emitted only when the caller asks for it (the caller decides
+//! TTY / `NO_COLOR`), and the escapes never count towards the measured width.
 
 use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
@@ -97,18 +99,26 @@ pub struct PlainTable {
 }
 
 /// Render options: the available width, whether ANSI colour may be emitted,
-/// and the two chrome inks (the frame/grid and the header text).
+/// whether the table is drawn as a grid, and the two chrome inks (the
+/// frame/grid and the header text).
 pub struct PlainOpts {
     pub width: usize,
     pub color: bool,
+    /// `true` = the box-drawing grid (a human's table). `false` = the
+    /// borderless shape a session's shell gets: header row, data rows,
+    /// columns separated by two spaces (an agent reads the values; the grid
+    /// is noise it cannot use). Column widths are allocated the same way
+    /// either way — only the chrome goes away.
+    pub framed: bool,
     pub frame: Style,
     pub header: Style,
 }
 
-/// Render `table` as framed plain-text lines (no trailing newline).
+/// Render `table` as plain-text lines (no trailing newline).
 ///
-/// Every returned line has the same display width (ANSI escapes excluded), so
-/// a caller can print them back to back.
+/// A bordered table's lines all share one display width (ANSI escapes
+/// excluded) so a caller can print them back to back; a borderless one has no
+/// trailing padding (its last column ends the line).
 pub fn render(table: &PlainTable, opts: &PlainOpts) -> Vec<String> {
     let col_count = table.columns.len();
     if col_count == 0 {
@@ -145,22 +155,94 @@ pub fn render(table: &PlainTable, opts: &PlainOpts) -> Vec<String> {
         })
         .collect();
 
-    let content_budget = Some(opts.width.saturating_sub(frame_overhead(col_count)));
+    let content_budget = Some(opts.width.saturating_sub(if opts.framed {
+        frame_overhead(col_count)
+    } else {
+        borderless_overhead(col_count)
+    }));
     let widths = compute_column_widths(&metrics, content_budget);
 
+    if opts.framed {
+        return framed_lines(table, &widths, opts);
+    }
+    borderless_lines(table, &widths, opts)
+}
+
+/// Fixed width cost of a borderless table: two separating spaces between
+/// adjacent columns, nothing around the edges.
+pub fn borderless_overhead(col_count: usize) -> usize {
+    col_count.saturating_sub(1) * 2
+}
+
+/// The grid shape: rules around and between the rows.
+fn framed_lines(table: &PlainTable, widths: &[usize], opts: &PlainOpts) -> Vec<String> {
+    let col_count = widths.len();
     let skin = TableSkin::framed();
     let mut lines = Vec::with_capacity(table.rows.len() * 2 + 3);
-    lines.push(rule_line(&skin.top, &widths, opts));
-    lines.push(header_line(table, &widths, opts, &skin));
-    lines.push(rule_line(&skin.header_sep, &widths, opts));
+    lines.push(rule_line(&skin.top, widths, opts));
+    lines.push(header_line(table, widths, opts, &skin));
+    lines.push(rule_line(&skin.header_sep, widths, opts));
     for (row_idx, row) in table.rows.iter().enumerate() {
-        lines.push(body_line(row, col_count, &widths, opts, &skin));
+        lines.push(body_line(row, col_count, widths, opts, &skin));
         if row_idx + 1 < table.rows.len() {
-            lines.push(rule_line(&skin.body_sep, &widths, opts));
+            lines.push(rule_line(&skin.body_sep, widths, opts));
         }
     }
-    lines.push(rule_line(&skin.bottom, &widths, opts));
+    lines.push(rule_line(&skin.bottom, widths, opts));
     lines
+}
+
+/// The borderless shape: the header row, then one line per data row. Cells are
+/// padded to their column width (so the columns line up) with two spaces in
+/// between; the line ends with the last cell's value, no trailing blanks.
+fn borderless_lines(table: &PlainTable, widths: &[usize], opts: &PlainOpts) -> Vec<String> {
+    let mut lines = Vec::with_capacity(table.rows.len() + 1);
+    lines.push(borderless_line(
+        table
+            .columns
+            .iter()
+            .map(|column| (column.header.as_str(), opts.header)),
+        widths,
+        opts.color,
+    ));
+    for row in &table.rows {
+        lines.push(borderless_line(
+            (0..widths.len()).map(|i| {
+                row.get(i).map_or(("", Style::default()), |cell| {
+                    (cell.text.as_str(), cell.style.unwrap_or_default())
+                })
+            }),
+            widths,
+            opts.color,
+        ));
+    }
+    lines
+}
+
+/// One borderless line: `cells` is read in column order, one `(text, ink)` per
+/// column; every cell but the last is padded out to its column width.
+fn borderless_line<'a>(
+    cells: impl Iterator<Item = (&'a str, Style)>,
+    widths: &[usize],
+    color: bool,
+) -> String {
+    let mut out = String::new();
+    let mut cells = cells;
+    for (i, &width) in widths.iter().enumerate() {
+        let (text, style) = cells.next().unwrap_or_default();
+        let text = fit_truncate(text, width);
+        // 分隔符只在「这一格之后还有内容」时才有意义：末列为空时补上两空格就变成
+        // 行尾空白，而这一形状承诺「最后一列结束即行尾」。
+        if i > 0 && !out.is_empty() {
+            out.push_str("  ");
+        }
+        out.push_str(&paint(style, &text, color));
+        if i + 1 < widths.len() {
+            let pad = width.saturating_sub(UnicodeWidthStr::width(text.as_str()));
+            out.push_str(&" ".repeat(pad));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// One horizontal rule spanning every column.
@@ -275,8 +357,17 @@ mod tests {
         PlainOpts {
             width,
             color,
+            framed: true,
             frame: Style::new().fg(Color::Rgb(0x5b, 0x64, 0x78)),
             header: Style::new().fg(Color::White).bold(),
+        }
+    }
+
+    /// The shape a session's shell gets: same columns, no grid.
+    fn flat_opts(width: usize, color: bool) -> PlainOpts {
+        PlainOpts {
+            framed: false,
+            ..opts(width, color)
         }
     }
 
@@ -430,5 +521,111 @@ mod tests {
     fn no_columns_renders_nothing() {
         let t = table(vec![], vec![]);
         assert!(render(&t, &opts(80, false)).is_empty());
+        assert!(render(&t, &flat_opts(80, false)).is_empty());
+    }
+
+    // ── 无边框（会话 shell 里的形状）─────────────────────────────
+
+    /// 表头 + 数据行，两空格分列，没有一条框线；行尾不带空白。
+    #[test]
+    fn borderless_keeps_the_columns_and_drops_the_grid() {
+        let t = table(cols(), vec![vec!["1", "22"], vec!["333", "4"]]);
+        let lines = render(&t, &flat_opts(80, false));
+        assert_eq!(lines, ["A    B", "1    22", "333  4"]);
+    }
+
+    /// 每行宽度不超过预算，且列对齐到同一偏移（显示列记账，CJK 不推歪）。
+    #[test]
+    fn borderless_lines_align_by_display_width() {
+        let t = table(
+            vec![
+                PlainColumn::keep_natural("SESSION ID", ColumnKind::Compact),
+                PlainColumn::new("NAME", ColumnKind::Narrative),
+                PlainColumn::new("STATUS", ColumnKind::Compact),
+            ],
+            vec![
+                vec!["20261009-210702-217d85f2", "调度者", "working"],
+                vec!["x", "执行者一号：表格渲染", "idle"],
+            ],
+        );
+        let lines = render(&t, &flat_opts(120, false));
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines.iter().all(|line| !line.contains(['┃', '┏', '│'])),
+            "无边框形状不该有框线：{lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                UnicodeWidthStr::width(line.as_str()) <= 120,
+                "超预算：{line:?}"
+            );
+            assert_eq!(*line, line.trim_end(), "行尾不该有补白：{line:?}");
+        }
+        // 第三列（STATUS）在每一行的起始列相同（按显示列，不按字节）。
+        let column_start = |line: &str, value: &str| {
+            let at = line.find(value).expect("cell present");
+            UnicodeWidthStr::width(&line[..at])
+        };
+        assert_eq!(
+            column_start(&lines[1], "working"),
+            column_start(&lines[2], "idle"),
+            "{lines:?}"
+        );
+        // id 是精确句柄：窄预算下也不截断。
+        let narrow = render(&t, &flat_opts(40, false));
+        assert!(narrow[1].contains("20261009-210702-217d85f2"), "{narrow:?}");
+    }
+
+    /// 着色只在要求时出现，去 ANSI 后与无色版逐字符相同（颜色不改几何）。
+    #[test]
+    fn borderless_colors_only_when_asked() {
+        let t = table(cols(), vec![vec!["1", "2"]]);
+        let plain = render(&t, &flat_opts(80, false));
+        let colored = render(&t, &flat_opts(80, true));
+        for (p, c) in plain.iter().zip(&colored) {
+            assert_eq!(strip_ansi(c), *p);
+        }
+        assert!(
+            colored[0].contains("\u{1b}[97;1m"),
+            "表头仍是表头的墨：{:?}",
+            colored[0]
+        );
+        assert!(
+            !colored[1].contains("\u{1b}[38;2;91;100;120m"),
+            "没有框线就没有框线的墨：{:?}",
+            colored[1]
+        );
+    }
+
+    /// 末列是空串时不留行尾空白（`wing branch` 的空 CONTENT 会走到这里）：
+    /// 行尾空白是看不见的噪声，而「最后一列结束即行尾」是这个形状的承诺。
+    #[test]
+    fn borderless_never_leaves_trailing_blanks() {
+        let t = table(cols(), vec![vec!["1", ""], vec!["2", "x"]]);
+        let lines = render(&t, &flat_opts(80, false));
+        for line in &lines {
+            assert_eq!(*line, line.trim_end(), "行尾不该有补白：{line:?}");
+        }
+        assert_eq!(lines[1], "1", "末列为空就是行尾：{lines:?}");
+        // 列宽仍按硬地板 / 最宽行算：`2` 与 `x` 之间的分隔不受上一行影响。
+        assert_eq!(lines[2], "2    x", "{lines:?}");
+    }
+
+    /// 无边框的预算只花在两空格分列上：同样的终端宽度下，内容装得下就不截断。
+    #[test]
+    fn borderless_spends_the_budget_on_separators_only() {
+        assert_eq!(borderless_overhead(1), 0);
+        assert_eq!(borderless_overhead(2), 2);
+        assert_eq!(borderless_overhead(6), 10);
+        let t = table(
+            vec![
+                PlainColumn::new("A", ColumnKind::Compact),
+                PlainColumn::new("B", ColumnKind::Compact),
+            ],
+            vec![vec!["aaaa", "bbbb"]],
+        );
+        // 内容 4 + 4 + 分隔 2 = 10：刚好放得下。
+        let lines = render(&t, &flat_opts(10, false));
+        assert_eq!(lines, ["A     B", "aaaa  bbbb"]);
     }
 }

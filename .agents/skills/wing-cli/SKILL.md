@@ -37,7 +37,8 @@ wing run -r <sid> --tool-call-id <id> -p "<header>: <answer>"   # 每题一行�
 
 ## 读输出
 
-- `wing ps` 人类默认一行一个任务，后代折进 CREW 列；`--parent` 看直接子、`--tree` 看森林、`--flat` 全量平铺。脚本解析用 `--json`。
+- `wing ps` 默认一行一个任务 + **一行一个活跃的 sub**（`working`/`waiting`，任意深度，带 `↳`）；其余后代不单独成行。`SUB` 是**全部**后代（`?k` 在等你 / `●k` 在干活）——活跃的那些既成行也计入，别把它读成「还藏着几个」。桶序：自己 > 自己子树里的活跃 > 其他活跃 > PIN > idle（`pin` 只在 `--json` 里置顶；人类视图里它排在所有活跃行之后）。`--parent` 看直接子、`--tree` 看整片森林（含 idle 后代）。脚本解析用 `--json`（行集是过滤后的平铺列表，顺序仍是 pin 在前）。
+- **在会话的 shell 里（`WING_SESSION_ID` 在场）所有表格都不画框线**（`wing ps` / `wing watch --list` / `wing usage` …）：表头 + 对齐的列。`wing ps` 还会把「你自己」那一行标成 `->you`（默认视图里它是第一行）。人类 shell 仍是框线表格。
 - 管道下游关闭 → 进程死于 SIGPIPE（shell 见 141），这是正常 unix 行为不是故障；判成败配 `set -o pipefail`。
 - 一台机器同一个 `$WING_HOME` 只跑一个网关（定时唤醒没有认领语义，多网关会重复投递）。
 

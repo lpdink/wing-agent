@@ -1109,7 +1109,7 @@ mod session_list {
     }
 
     /// 40 个子会话的 pinned 任务（现场形状）+ 另一个根。
-    fn crew_fixture() -> Vec<SessionInfo> {
+    fn subs_fixture() -> Vec<SessionInfo> {
         let mut sessions = vec![
             session(
                 "boss",
@@ -1149,7 +1149,7 @@ mod session_list {
     fn test_a_forty_child_task_is_one_row_at_the_root_level() {
         // 用户按 40 多次 ↓ 才能到下一个关心的事——现在那个任务占 1 行。
         let mut app = app();
-        feed(&mut app, crew_fixture());
+        feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         app.update_popup_from_input();
         assert_eq!(panel_ids(&app), ["boss", "other"]);
@@ -1260,7 +1260,7 @@ mod session_list {
         assert_eq!(panel_ids(&app), ["aaa", "zzz"], "按子树活跃定序");
         app.drain_intents();
 
-        // ↓ 到第二行，→ 进入它的 crew。
+        // ↓ 到第二行，→ 进入它的子会话。
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Right));
         assert_eq!(panel_ids(&app), ["kid"], "层里只剩它的直接子");
@@ -1281,7 +1281,7 @@ mod session_list {
         // 当前会话是 boss 的一个子会话：进层后光标应当落在它那一行。
         let mut app = app();
         app.session_id = "kid-07".into();
-        feed(&mut app, crew_fixture());
+        feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         app.update_popup_from_input();
         app.handle_key(key(KeyCode::Right));
@@ -1292,7 +1292,7 @@ mod session_list {
     fn test_the_current_session_marks_its_row_and_its_root_ancestor() {
         let mut app = app();
         app.session_id = "kid-07".into();
-        feed(&mut app, crew_fixture());
+        feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         let rows = {
             app.update_popup_from_input();
@@ -1391,7 +1391,7 @@ mod session_list {
     #[test]
     fn test_the_level_title_names_the_level_and_never_at_the_root() {
         let mut app = app();
-        feed(&mut app, crew_fixture());
+        feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         app.update_popup_from_input();
         assert_eq!(panel_level_title(&app), None, "根层不占行");
@@ -1411,9 +1411,9 @@ mod session_list {
     }
 
     #[test]
-    fn test_a_leaf_has_no_crew_to_enter() {
+    fn test_a_leaf_has_no_subs_to_enter() {
         let mut app = app();
-        feed(&mut app, crew_fixture());
+        feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         app.update_popup_from_input();
         app.popup.active.move_down(); // 光标到 "other"（没有子会话）
@@ -1423,7 +1423,7 @@ mod session_list {
 
     #[test]
     fn test_a_cyclic_parent_offers_nothing_to_enter() {
-        // A ↔ B（手改 metadata）：内核把两者升为根、断开那条边 ⇒ 谁都没有 crew。
+        // A ↔ B（手改 metadata）：内核把两者升为根、断开那条边 ⇒ 谁都没有 subs。
         // 面板因此不把「→」变成一次进入空层的旅行。
         let mut app = app();
         feed(
@@ -1443,21 +1443,21 @@ mod session_list {
         app.update_popup_from_input();
         assert_eq!(panel_ids(&app), ["A", "B"]);
         app.handle_key(key(KeyCode::Right));
-        assert_eq!(app.popup.level_view.depth(), 0, "两个根都没有 crew");
+        assert_eq!(app.popup.level_view.depth(), 0, "两个根都没有 subs");
         assert!(app.popup.active.is_active(), "面板留着");
     }
 
     #[test]
     fn test_an_archived_scope_falls_back_to_the_root_level() {
         let mut app = app();
-        feed(&mut app, crew_fixture());
+        feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         app.update_popup_from_input();
         app.handle_key(key(KeyCode::Right));
         assert_eq!(app.popup.level_view.depth(), 1);
 
         // 刷新回来的 payload 里那一层已经不在了（归档 / 删除）。
-        let mut sessions = crew_fixture();
+        let mut sessions = subs_fixture();
         sessions.retain(|s| s.id == "other");
         feed(&mut app, sessions);
         assert_eq!(app.popup.level_view.depth(), 0, "回落根层，不报错");
@@ -1468,7 +1468,7 @@ mod session_list {
     fn test_enter_switches_to_the_session_at_any_level() {
         // Enter 永远是「切到该行会话」，不是「进层」——进了层也一样。
         let mut app = app();
-        feed(&mut app, crew_fixture());
+        feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         app.update_popup_from_input();
         app.handle_key(key(KeyCode::Right));
@@ -1490,7 +1490,7 @@ mod session_list {
     #[test]
     fn test_paging_moves_by_a_screen_and_clamps() {
         let mut app = app();
-        feed(&mut app, crew_fixture());
+        feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         app.update_popup_from_input();
         app.handle_key(key(KeyCode::Right)); // 40 条子会话
@@ -1568,7 +1568,7 @@ mod session_list {
         app.update_popup_from_input();
 
         let rows = frame_lines(&mut app, 60, 32);
-        // 根层：A 一行带 crew 徽章（2 个子，其中 1 个在等你）。行 1 用时间标签定位
+        // 根层：A 一行带 sub 徽章（2 个子，其中 1 个在等你）。行 1 用时间标签定位
         // （A 的 LAST 是子树最大活跃 = C 的时间；标题在行 2）。
         let a = row_of(&rows, "[03-01 00:00]");
         assert!(rows[a].contains("▸2 ?1"), "{}", frame_rows(&rows));
@@ -1604,7 +1604,7 @@ mod session_list {
     fn test_the_search_state_keeps_the_previous_row_shape() {
         // 搜索态与树形之前逐字一致：无徽章、无标记、无标题行、两行形状不变。
         let mut app = app();
-        feed(&mut app, crew_fixture());
+        feed(&mut app, subs_fixture());
         app.input.set_text("/ss worker");
         app.update_popup_from_input();
         assert_eq!(panel_level_title(&app), None, "搜索态没有标题行");

@@ -130,7 +130,7 @@ fn app_reserved_key(key: &crossterm::event::KeyEvent) -> bool {
 /// 会话面板层视图接管的键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionLevelAction {
-    /// `→` 进入高亮行的 crew（该行没有子会话 = no-op）。**不是 `Enter` 键**：
+    /// `→` 进入高亮行的子会话（该行没有子会话 = no-op）。**不是 `Enter` 键**：
     /// `Enter` 在任何层都是「切到该行会话」。
     Descend,
     /// `←`（层 ≥ 1 的 `Esc` 同义）退回上一层；根层 = no-op。
@@ -852,14 +852,14 @@ impl App {
                 let Some(id) = self.popup.active.selected_name().map(str::to_string) else {
                     return;
                 };
-                // 无子 = no-op（不进空层）。事实来自这次投影（内核的 crew 聚合：后代数
+                // 无子 = no-op（不进空层）。事实来自这次投影（内核的 sub 聚合：后代数
                 // 为 0 ⟺ 没有直接子），不另算一遍拓扑——环 / 幽灵父上两套规则会分叉。
-                let has_crew = self
+                let has_subs = self
                     .popup
                     .active
-                    .selected_crew()
-                    .is_some_and(|crew| crew.descendants > 0);
-                if !has_crew {
+                    .selected_subs()
+                    .is_some_and(|subs| subs.descendants > 0);
+                if !has_subs {
                     return;
                 }
                 self.popup.level_view.enter(&id);

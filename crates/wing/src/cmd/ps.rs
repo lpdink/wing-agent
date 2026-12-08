@@ -6,24 +6,39 @@
 //! The human-readable session list is rendered through the shared table
 //! engine (`render::table`) with the same skin as TUI markdown tables; every
 //! measurement is display columns (CJK-safe). `--json` is the machine surface:
-//! a flat list in the existing order — the three human modes only shape the
-//! table (the lineage feature adds just the `parent_session_id` key to each
-//! row).
+//! the filtered flat list (inactive dropped, pinned kept) in its own pin-first
+//! order. The level view is a **read of that list, not a copy of it**: it folds
+//! every non-active descendant and always keeps the reader's own row, so its
+//! row set is neither a superset nor a subset of the JSON's.
 //!
-//! Three human modes ([`TableMode`]), one row set each:
+//! Two human modes ([`TableMode`]):
 //!
-//! - **level** (default): one row per task — level 0 of the lineage forest,
-//!   descendants folded into a `CREW` column. `--parent <sid>` drills one
-//!   level down, `--tree` draws the whole forest, `--flat` prints the flat
-//!   list this command used to print. `--tag` / `--parent` narrow the row set
-//!   to a tag subset / a child layer (see `level_rows`), and only the root
-//!   level carries the "N crew folded" footer;
-//! - **flat**: every session on its own row;
+//! - **level** (default): one row per task — level 0 of the lineage forest —
+//!   **plus one row per active sub-agent** (`working` / `waiting`, at any
+//!   depth): what is running must never hide behind a fold. `SUB` carries every
+//!   descendant of the row (the active ones therefore appear twice: once as
+//!   their own `↳` row, once in the count) with `?k` waiting / `●k` working
+//!   among them. `--parent <sid>` drills one level down, `--tag` narrows the
+//!   row set to a tag subset (see [`level_rows`]), and only the whole level
+//!   carries the `SUB` column and the footer;
 //! - **tree**: the lineage forest with `├─` / `└─` prefixes.
 //!
-//! Ordering, crew rollup and the liveness closure all come from
-//! [`crate::shared::session_tree`] — the CLI consumes them, it does not
-//! reimplement them.
+//! Row order in the level view is the order of the questions a reader asks, one
+//! bucket each ([`bucket`]): **yourself** (only when the command runs inside a
+//! session's shell — `WING_SESSION_ID`) → the active sessions **in your
+//! subtree** → every other active session → pinned → idle (inactive stays out
+//! unless pinned, or kept as the parent of something live). Inside a bucket the
+//! forest order still speaks (pin time / attention / subtree activity); the
+//! backend's flat order only survives in `--json`.
+//!
+//! Which facts come from where: the lineage topology, the `SUB` rollup, the
+//! liveness closure and the forest order all come from
+//! [`crate::shared::session_tree`] — the CLI consumes them and adds only its own
+//! reading (which rows to show, the bucket order, the reader's row).
+//!
+//! Inside a session's shell the tables are also printed **without a frame**
+//! ([`crate::cmd::common::TableOutput`]): an agent reads the values, not the
+//! box drawing. `--json` never changes shape.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -48,7 +63,7 @@ use crate::protocol::SessionStatus;
 use crate::render::table::ColumnKind;
 use crate::render::table::plain::{PlainCell, PlainColumn, PlainTable};
 use crate::shared::pinning::{is_pinned, pin_added_at, pin_key};
-use crate::shared::session_tree::{Crew, Forest, TreeRow};
+use crate::shared::session_tree::{Forest, Subs, TreeRow};
 use crate::tui::appearance;
 use crate::util::format;
 use crate::util::format::{NONE_MARK, count, work_time};
@@ -56,6 +71,12 @@ use crate::util::format::{NONE_MARK, count, work_time};
 use super::common;
 use super::common::TableOutput;
 use super::usage;
+
+/// sub 行在 SESSION ID 列里的前缀：一行是「某人的 sub」，不是一棵任务树。
+const SUB_PREFIX: &str = "↳ ";
+
+/// 读者自己那一行在 `ME` 列里的标记。
+const ME_MARK: &str = "->you";
 
 /// Entry point for `wing ps`.
 pub async fn run_ps(
@@ -77,10 +98,15 @@ pub async fn run_ps(
             }
             let out = TableOutput::detect();
             let palette = terminal_palette(&out, json);
-            print!(
-                "{}",
-                sessions_table(sessions, mode, all, tags, parent, &palette, &out)
-            );
+            let me = common::session_id_from_env();
+            let view = View {
+                all,
+                tags,
+                parent,
+                me: me.as_deref(),
+                ..View::new(mode)
+            };
+            print!("{}", sessions_table(sessions, &view, &palette, &out));
             ExitCode::SUCCESS
         }
         Err(e) => common::fail("ps", e),
@@ -107,6 +133,14 @@ async fn run_ps_watch(
     };
     let out = TableOutput::detect();
     let palette = terminal_palette(&out, json);
+    let me = common::session_id_from_env();
+    let view = View {
+        all,
+        tags,
+        parent,
+        me: me.as_deref(),
+        ..View::new(mode)
+    };
 
     loop {
         match http.list_sessions_with_parent(parent).await {
@@ -116,8 +150,7 @@ async fn run_ps_watch(
                 if json {
                     emit_json(resp.sessions, all, tags, parent);
                 } else {
-                    let table =
-                        sessions_table(resp.sessions, mode, all, tags, parent, &palette, &out);
+                    let table = sessions_table(resp.sessions, &view, &palette, &out);
                     print!("{table}");
                 }
             }
@@ -211,49 +244,69 @@ fn terminal_palette(out: &TableOutput, json: bool) -> ThemePalette {
     ThemePalette::from_config_with_appearance(&colors, detected)
 }
 
-/// `--json` 的机器面：过滤 + 呈现序 + 紧凑输出。`--tree` / `--flat` 不影响它
-/// （呈现方式是表格的事；血缘特性只在每行上新增一个可忽略的 `parent_session_id` 键）。
+/// `--json` 的机器面：过滤 + 呈现序 + 紧凑输出。人类模式不影响它（呈现方式是表格
+/// 的事；血缘特性只在每行上新增一个可忽略的 `parent_session_id` 键）。顺序保持它自己的
+/// 契约（pin 在前 + 后端基准序），与本命令默认视图的桶序无关——表是给人 / agent 看的，
+/// 程序自己会排序。
 fn emit_json(sessions: Vec<SessionInfo>, all: bool, tags: &[String], parent: Option<&str>) {
     let mut filtered = filter_sessions(sessions, all, tags, parent);
     order_sessions(&mut filtered);
     common::print_json_compact(&filtered);
 }
 
-/// 一次人类输出的完整文本（表格 + 行尾汇总，或「没有会话」）——三种模式的唯一
-/// 渲染入口，`-w/--watch` 走同一条路。
-fn sessions_table(
-    sessions: Vec<SessionInfo>,
+/// 人类视图的输入：旗标 + 读者身份（一次收成一个入参，逐层往下传）。
+struct View<'a> {
     mode: TableMode,
     all: bool,
-    tags: &[String],
-    parent: Option<&str>,
-    palette: &ThemePalette,
-    out: &TableOutput,
-) -> String {
-    let now = Local::now().naive_local();
-    match mode {
-        // 层视图的森林建在**未按存活过滤**的行集上：`filter_sessions` 只决定
-        // 「哪些行进视图」，crew 的三个计数与存活闭包要按全集算。
-        TableMode::Level => {
-            let view = level_rows(&sessions, all, tags, parent);
-            let footer = view.whole_level.then(|| crew_summary(&view.rows)).flatten();
-            render_view(&view.rows, palette, out, now, footer)
-        }
-        TableMode::Flat => {
-            let mut filtered = filter_sessions(sessions, all, tags, parent);
-            order_sessions(&mut filtered);
-            render_view(&flat_rows(&filtered), palette, out, now, None)
-        }
-        TableMode::Tree => {
-            let filtered = filter_sessions(sessions, all, tags, parent);
-            render_view(&tree_rows(&filtered), palette, out, now, None)
+    tags: &'a [String],
+    parent: Option<&'a str>,
+    /// 读者自己的会话 id（`WING_SESSION_ID`，只在会话的 shell 里有值）。
+    me: Option<&'a str>,
+}
+
+impl<'a> View<'a> {
+    fn new(mode: TableMode) -> Self {
+        Self {
+            mode,
+            all: false,
+            tags: &[],
+            parent: None,
+            me: None,
         }
     }
 }
 
-/// 表格 + 行尾（`footer` 由 [`level_rows`] 的 `whole_level` 决定，别的模式没有）。
+/// 一次人类输出的完整文本（表格 + 行尾汇总，或「没有会话」）——两种模式的唯一
+/// 渲染入口，`-w/--watch` 走同一条路。
+fn sessions_table(
+    sessions: Vec<SessionInfo>,
+    view: &View<'_>,
+    palette: &ThemePalette,
+    out: &TableOutput,
+) -> String {
+    let now = Local::now().naive_local();
+    match view.mode {
+        // 层视图的森林建在**未按存活过滤**的行集上：`filter_sessions` 只决定
+        // 「哪些行进视图」，sub 的三个计数与存活闭包要按全集算。
+        TableMode::Level => {
+            let level = level_rows(&sessions, view);
+            let footer = level
+                .whole_level
+                .then(|| sub_summary(&level.rows))
+                .flatten();
+            render_view(&level.rows, view.me, palette, out, now, footer)
+        }
+        TableMode::Tree => {
+            let filtered = filter_sessions(sessions, view.all, view.tags, view.parent);
+            render_view(&tree_rows(&filtered), view.me, palette, out, now, None)
+        }
+    }
+}
+
+/// 表格 + 行尾（`footer` 由 [`level_rows`] 的 `whole_level` 决定，树模式没有）。
 fn render_view(
     rows: &[SessionRow<'_>],
+    me: Option<&str>,
     palette: &ThemePalette,
     out: &TableOutput,
     now: NaiveDateTime,
@@ -262,7 +315,7 @@ fn render_view(
     if rows.is_empty() {
         return "No sessions found.\n".to_string();
     }
-    let mut text = format_sessions_table(rows, palette, out, now);
+    let mut text = format_sessions_table(rows, me, palette, out, now);
     if let Some(footer) = footer {
         text.push_str(&footer);
         text.push('\n');
@@ -270,61 +323,40 @@ fn render_view(
     text
 }
 
-/// 人类输出的三种模式（互斥；`--json` 不走这里）。旗标 → 模式的转换只发生在
+/// 人类输出的两种模式（互斥；`--json` 不走这里）。旗标 → 模式的转换只发生在
 /// clap 边界（`cmd::mod` 的 dispatch），别处一律按模式分派。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableMode {
-    /// 默认：一层一个任务 + `CREW` 列。`--tag` / `--parent` 把行集收窄成标签子集 /
-    /// 子层（行尾汇总随之消失，见 `level_rows`）。
+    /// 默认：一行一个任务 + 活跃的 sub 各自成行 + `SUB` 列。`--tag` / `--parent` 把
+    /// 行集收窄成标签子集 / 子层（折叠与行尾汇总随之消失，见 [`level_rows`]）。
     Level,
-    /// `--flat`：一行一个会话，没有 `CREW` 列（本命令改动前的样子）。
-    Flat,
     /// `--tree`：整棵森林的缩进画法。
     Tree,
 }
 
 impl TableMode {
-    /// 两个旗标 → 模式。`--flat` 与 `--tree` 由 clap 声明互斥；`--tree` 优先是这里
-    /// 的兜底（保持函数全域，不产生「两个都给了会怎样」的未定义行为）。
-    pub fn pick(tree: bool, flat: bool) -> Self {
-        if tree {
-            Self::Tree
-        } else if flat {
-            Self::Flat
-        } else {
-            Self::Level
-        }
+    /// 旗标 → 模式。
+    pub fn pick(tree: bool) -> Self {
+        if tree { Self::Tree } else { Self::Level }
     }
 }
 
-/// 表格的一行素材：会话本体 + 树前缀（层视图与平铺模式恒为空串）。
+/// 表格的一行素材：会话本体 + 渲染前缀（层视图只有 sub 行带 `↳ `，树模式带森林前缀）。
 struct SessionRow<'a> {
     session: &'a SessionInfo,
     prefix: String,
-    /// 层视图的行：LAST 读子树活跃的**来源行**（叶子行的来源行就是它自己）。平铺与
-    /// 树状模式没有这条投影，读会话自己的时间。
+    /// 层视图的行：LAST 读子树活跃的**来源行**（叶子行的来源行就是它自己）。树模式
+    /// 没有这条投影，读会话自己的时间。
     level: bool,
-    /// 折进 `CREW` 列的聚合：**只在整层视图**给值。收窄视图（`--tag` / `--parent`）
+    /// 折进 `SUB` 列的聚合：**只在整层视图**给值。收窄视图（`--tag` / `--parent`）
     /// 的行集是子集，逐行 rollup 会把不在屏上的后代一起数进来（同一批会话可能同屏
-    /// 重复计数）——与行尾汇总同一条判据。平铺 / 树状模式没有这一列。
-    crew: Option<Crew>,
+    /// 重复计数）——与行尾汇总同一条判据。树模式没有这一列。
+    subs: Option<Subs>,
     /// 层视图里 LAST 读**哪一行的原文**：内核给出的「子树活跃来自哪一行」（叶子 = 自己）。
-    /// 平铺与树状模式不用它（读 `session` 自己的时间）。
+    /// 树模式不用它（读 `session` 自己的时间）。
     activity_source: Option<&'a str>,
-}
-
-/// 平铺呈现序（后端基准序 + pin 叠加，由 [`order_sessions`] 定）。
-fn flat_rows(sessions: &[SessionInfo]) -> Vec<SessionRow<'_>> {
-    sessions
-        .iter()
-        .map(|session| SessionRow {
-            session,
-            prefix: String::new(),
-            level: false,
-            crew: None,
-            activity_source: None,
-        })
-        .collect()
+    /// 这一行是任务（森林的根）：`↳` 前缀与行尾「N tasks」只数它。
+    task: bool,
 }
 
 /// 树序：交给 [`Forest::build`] 定序（输入序不参与），每个节点带回自己的
@@ -338,20 +370,21 @@ fn tree_rows(sessions: &[SessionInfo]) -> Vec<SessionRow<'_>> {
             session: &sessions[entry.index],
             prefix: entry.prefix.clone(),
             level: false,
-            crew: None,
+            subs: None,
             activity_source: None,
+            task: entry.depth == 0,
         })
         .collect()
 }
 
-/// 层视图的一次投影：行 + 这份行集是不是**完整的一层**。（同族的 `flat_rows` /
-/// `tree_rows` 只给行集；这条通路还要那个判据来决定打不打行尾汇总与 `CREW` 列。）
+/// 层视图的一次投影：行 + 这份行集是不是**完整的一层**。（同族的 `tree_rows`
+/// 只给行集；这条通路还要那个判据来决定打不打行尾汇总与 `SUB` 列。）
 struct LevelRows<'a> {
     rows: Vec<SessionRow<'a>>,
-    /// 根层且没有任何筛（`--all` 不影响这一点）。行尾汇总与 `CREW` 列只描述这里：它是
-    /// 「你看到的任务，它们的 crew 折起来了」这句入口提示。`--tag` 的行是标签子集（父与
+    /// 根层且没有任何筛（`--all` 不影响这一点）。行尾汇总与 `SUB` 列只描述这里：它是
+    /// 「你看到的任务，它们的 sub 折在 `SUB` 里」这句入口提示。`--tag` 的行是标签子集（父与
     /// 子可能同时成行，逐行 rollup 把屏幕上已有的会话又数一遍）、`--parent` 的行是子层
-    /// （数字本身没错，但那些行是 crew 不是任务，而且用户已经在往下钻）——两者都不打
+    /// （数字本身没错，但那些行是 sub 不是任务，而且用户已经在往下钻）——两者都不打
     /// 汇总、也不给这一列。
     whole_level: bool,
 }
@@ -362,65 +395,139 @@ fn is_narrowed(parent: Option<&str>, tags: &[String]) -> bool {
     parent.is_some() || !tags.is_empty()
 }
 
-/// 层视图的行集：一行一个任务。
+/// 层视图的行集：一行一个任务 + **一行一个活跃的 sub**。
 ///
 /// - 没有 `--tag` / `--parent`（`whole_level`）：`--all` 取 `level(None)`（一层的全部
 ///   直接子），否则取 `level_live(None)`——默认口径是「存活（`status != inactive`）或
 ///   被 pin」**加上祖先闭包**（一个已逐出的父任务不因为它自己不在内存就消失，否则它的
-///   活子会升成假根）。
+///   活子会升成假根）。这批是**任务行**。
+/// - 在此之上，任何状态为活跃（`working` / `waiting`）的会话**再各自成一行**：谁在跑、
+///   谁在等你回答，不该因为它是别人的 sub 就藏起来。idle / inactive 的后代仍只折在
+///   `SUB` 里（否则一屏几十行 sub，任务列表就淹了）。
 /// - 有 `--tag` / `--parent`：标签与血缘是另一类筛（都隐含 `--all`），行集是同时满足
-///   二者的行（AND），按**森林全序**取——定序契约因此对这两种筛同样成立。
+///   二者的行（AND），按**森林全序**取——不摊开活跃的 sub（用户已经在指定自己要什么）。
+///
+/// 整层视图的行序是**桶序**（见 [`bucket`]）：自己 → 自己派发的活跃 sub → 其他活跃 →
+/// pin → idle。桶内保持森林全序（pin 时间 / 注意力 / 子树活跃的既有契约仍然说话）。
 ///
 /// 两种情形都把森林建在 `sessions`（网关返回的原始列表，**未按存活 / 标签过滤**）上：
-/// crew 的后代计数要含未加载的后代、存活闭包要看到被逐出的父，过滤不能发生在建森林
+/// sub 的后代计数要含未加载的后代、存活闭包要看到被逐出的父，过滤不能发生在建森林
 /// 之前（它只决定「哪些行进视图」）。
-fn level_rows<'a>(
-    sessions: &'a [SessionInfo],
-    all: bool,
-    tags: &[String],
-    parent: Option<&str>,
-) -> LevelRows<'a> {
+fn level_rows<'a>(sessions: &'a [SessionInfo], view: &View<'_>) -> LevelRows<'a> {
+    let View {
+        all,
+        tags,
+        parent,
+        me,
+        ..
+    } = *view;
     let forest = forest_of(sessions);
     let whole_level = !is_narrowed(parent, tags);
-    let visible = if whole_level {
-        if all {
+    let me_index = me.and_then(|id| sessions.iter().position(|session| session.id == id));
+    // 选中集按「森林的下标空间」记账（下标就是 `sessions` 的坐标，两处同一份数组）。
+    let mut selected = vec![false; sessions.len()];
+    if whole_level {
+        let tasks = if all {
             forest.level(None).to_vec()
         } else {
             forest.level_live(None)
+        };
+        for index in tasks {
+            selected[index] = true;
+        }
+        // 活跃的 sub 一律成行——不管它的父在不在这一屏上。
+        for entry in forest.tree() {
+            if is_active(&sessions[entry.index]) {
+                selected[entry.index] = true;
+            }
+        }
+        // 读者自己那一行只要在本次列表里就一定成行（它可能 inactive / 不在默认行集里，
+        // 但「我在哪」是 ps 的第一个问题）。网关的可见性规则先剔掉的会话这里救不回来。
+        if let Some(index) = me_index {
+            selected[index] = true;
         }
     } else {
-        in_total_order(&forest, |index| {
-            passes_flag_filters(&sessions[index], parent, tags)
-        })
-    };
-    let rows = visible
-        .into_iter()
-        .map(|index| SessionRow {
-            session: &sessions[index],
-            prefix: String::new(),
-            level: true,
-            // 收窄视图不给 rollup（行集是子集，逐行计数会重复/越界数）。
-            crew: whole_level.then(|| forest.crew(index)),
-            activity_source: forest
-                .activity_of(index)
-                .and_then(|source| sessions[source].last_interaction.as_deref()),
-        })
-        .collect();
-    LevelRows { rows, whole_level }
-}
+        for entry in forest.tree() {
+            if passes_flag_filters(&sessions[entry.index], parent, tags) {
+                selected[entry.index] = true;
+            }
+        }
+    }
 
-/// 满足 `keep` 的行下标，顺序 = 森林全序（树序遍历）在该子集上的限制。
-///
-/// 只吃下标谓词：森林的下标空间是传给 [`Forest::build`] 的那个切片，把「另一份
-/// 数组」和森林配在一起是内核最怕的误用（静默画错行），所以由调用方在自己的
-/// 数组上捕获。
-fn in_total_order(forest: &Forest<'_>, keep: impl Fn(usize) -> bool) -> Vec<usize> {
-    forest
+    // 森林全序取行（收窄视图到此为止），整层视图再按桶稳定排序。
+    let mut rows: Vec<(u8, SessionRow<'_>)> = forest
         .tree()
         .iter()
-        .map(|entry| entry.index)
-        .filter(|&index| keep(index))
-        .collect()
+        .filter(|entry| selected[entry.index])
+        .map(|entry| {
+            let index = entry.index;
+            let session = &sessions[index];
+            let row = SessionRow {
+                session,
+                // 整层视图混合任务行与 sub 行：`↳` 是「这行是某人的 sub」的唯一提示
+                // （收窄视图的行集用户自己指定，不再加标记）。
+                prefix: if whole_level && entry.depth > 0 {
+                    SUB_PREFIX.to_string()
+                } else {
+                    String::new()
+                },
+                level: true,
+                // 收窄视图不给 rollup（行集是子集，逐行计数会重复/越界数）。
+                subs: whole_level.then(|| forest.subs(index)),
+                activity_source: forest
+                    .activity_of(index)
+                    .and_then(|source| sessions[source].last_interaction.as_deref()),
+                task: entry.depth == 0,
+            };
+            let key = if whole_level {
+                bucket(
+                    session,
+                    me_index == Some(index),
+                    is_mine(&forest, index, me_index),
+                )
+            } else {
+                0
+            };
+            (key, row)
+        })
+        .collect();
+    if whole_level {
+        // 稳定排序：桶内保持森林全序。
+        rows.sort_by_key(|(key, _)| *key);
+    }
+    LevelRows {
+        rows: rows.into_iter().map(|(_, row)| row).collect(),
+        whole_level,
+    }
+}
+
+/// 行是不是**读者自己派发的**（自己子树里的会话，任意深度）。祖先链是内核的事实
+/// （[`Forest::ancestors`]），这里只问「我在不在里面」。
+fn is_mine(forest: &Forest<'_>, index: usize, me: Option<usize>) -> bool {
+    me.is_some_and(|me| forest.is_descendant_of(index, me))
+}
+
+/// 会话是不是活跃（跑着一轮，或在等人类回答）。状态串不可解析 = 不是活跃。
+fn is_active(session: &SessionInfo) -> bool {
+    SessionStatus::parse(&session.status).is_some_and(SessionStatus::turn_in_flight)
+}
+
+/// 整层视图的呈现桶（升序 = 先看什么）：读者自己 → 读者自己派发的活跃 sub →
+/// 其他活跃 → pin → 其余（idle；被逐出但作为活子的父被保留下来的行也落这里）。
+///
+/// 前两桶只在会话 shell 里存在（没有 `me` 就都退化成「其他活跃」）。桶内保持森林全序。
+fn bucket(session: &SessionInfo, self_row: bool, mine: bool) -> u8 {
+    if self_row {
+        0
+    } else if mine && is_active(session) {
+        1
+    } else if is_active(session) {
+        2
+    } else if is_pinned(&session.tags) {
+        3
+    } else {
+        4
+    }
 }
 
 /// 会话行 → 森林输入（内核要的四件事：拓扑 / pin / 最后交互 / 行状态）。
@@ -442,7 +549,7 @@ fn forest_of<'a>(sessions: &'a [SessionInfo]) -> Forest<'a> {
 /// `--tag` / `--parent` 的**唯一**判定：`parent` 逐字相等（不给则不筛）∧ 所有
 /// `tags` 命中（AND）。
 ///
-/// 两个消费点（平铺 / 树状 / `--json` 的 [`filter_sessions`]，层视图的子集分支）
+/// 两个消费点（树状 / `--json` 的 [`filter_sessions`]，层视图的子集分支）
 /// 必须都走这里：副本漂移是静默的——同一条命令的不同画法会对同一组旗标给出不同
 /// 的行集，编译器和测试都不会说话。
 fn passes_flag_filters(session: &SessionInfo, parent: Option<&str>, tags: &[String]) -> bool {
@@ -453,7 +560,7 @@ fn passes_flag_filters(session: &SessionInfo, parent: Option<&str>, tags: &[Stri
 /// Filter sessions by status, tags and lineage parent.
 ///
 /// - With `tags` given: keep sessions carrying ALL tags (AND), **inactive
-///   included** — tags describe long-term taxonomy (favorites / task crews
+///   included** — tags describe long-term taxonomy (favorites / task subs
 ///   are often archived), so the inactive-drop does not apply.
 /// - With `parent` given: keep the parent's **direct children**, inactive
 ///   included (same rationale as `tags` — lineage is a long-term fact). The
@@ -480,13 +587,13 @@ fn filter_sessions(
     sessions
 }
 
-/// 呈现顺序（平铺模式）：后端基准序 + 前端 pin 叠加 —— 被 pin 的置顶，组内后
+/// 呈现顺序（`--json`）：后端基准序 + 前端 pin 叠加 —— 被 pin 的置顶，组内后
 /// pin 的更靠前（pin 排序键见 [`crate::shared::pinning`]）；其余保持后端下发的
 /// 顺序（活跃优先、组内按最后交互时间降序）。
 ///
-/// 只作用于平铺与 `--json` 输出；层视图与 `--tree` 的定序归 [`Forest::build`]
-/// （它不读输入顺序），这里的排序对它们没有意义。`/ss` 面板的两条行集同样不读输入序
-/// ——层视图是森林全序在某一层的限制，搜索态是树序的子序列；pin 在那里的语义是
+/// 只作用于 `--json`：默认视图的行序是 [`bucket`] 定的（那是给人 / agent 读的顺序），
+/// `--tree` 的定序归 [`Forest::build`]（它不读输入顺序）。`/ss` 面板的两条行集同样不读
+/// 输入序——层视图是森林全序在某一层的限制，搜索态是树序的子序列；pin 在那里的语义是
 /// 「分两层」（见 session_tree）。
 fn order_sessions(sessions: &mut [SessionInfo]) {
     sessions.sort_by_cached_key(|s| pin_key(is_pinned(&s.tags), pin_added_at(&s.tag_meta)));
@@ -519,27 +626,36 @@ async fn fetch_session_info(
 /// SESSION ID the secondary one (copied on demand), LAST stays the faintest —
 /// and STATUS carries the one semantic colour per state.
 ///
-/// The tree prefix (empty in every mode but `--tree`) is part of the SESSION ID
-/// cell: the column is `keep_natural`, so the widest `prefix + id` sets the
-/// column and the engine keeps every row at the same display width.
+/// The prefix (empty for a task row, `↳` for a sub row, the forest drawing in
+/// `--tree`) is part of the SESSION ID cell: the column is `keep_natural`, so
+/// the widest `prefix + id` sets the column and the engine keeps every framed
+/// row at the same display width.
+///
+/// The reader's own row (`me`) is marked in a trailing `ME` column (`->you`),
+/// which exists only while that row is on screen. It is deliberately **not**
+/// inside the SESSION ID cell: that cell is the copy handle (it matches ids
+/// exactly), and the reader is the one most likely to copy it.
 ///
 /// MODEL is the model's display name (gateway config) with the call name / id
 /// as fallback; it is a short label rather than prose, so it classifies as
 /// `Compact` (shrinks after NAME/TAGS) and is capped like the other columns.
 ///
-/// CREW (whole-level view only) appears last and only when some row actually
-/// has a rollup — a list without a crew is not made wider for a column of
+/// SUB (whole-level view only) appears last and only when some row actually
+/// has sub-agents — a list without subs is not made wider for a column of
 /// zeros. The narrowed views (`--tag` / `--parent`) carry no rollup at all
 /// (their row set is a subset; see [`level_rows`]), so the column never shows
 /// there. It is `Compact` (a count is one short token) and its width is the
 /// engine's business like every other column.
 fn format_sessions_table(
     rows: &[SessionRow<'_>],
+    me: Option<&str>,
     palette: &ThemePalette,
     out: &TableOutput,
     now: NaiveDateTime,
 ) -> String {
-    let show_crew = folded_crew(rows) > 0;
+    let show_subs = subs_total(rows) > 0;
+    // 读者自己那一行在屏上时才开 `ME` 列：没有它就没有可标的东西。
+    let show_me = me.is_some_and(|me| rows.iter().any(|row| row.session.id == me));
     let mut columns = vec![
         // The id is the copyable handle and only matches exactly — it must
         // never be truncated, even on a narrow terminal (the table overflows
@@ -551,18 +667,18 @@ fn format_sessions_table(
         PlainColumn::capped("MODEL", ColumnKind::Compact, 32),
         PlainColumn::capped("TAGS", ColumnKind::Narrative, 40),
     ];
-    if show_crew {
-        columns.push(PlainColumn::new("CREW", ColumnKind::Compact));
+    if show_subs {
+        columns.push(PlainColumn::new("SUB", ColumnKind::Compact));
+    }
+    if show_me {
+        columns.push(PlainColumn::new("ME", ColumnKind::Compact));
     }
     let table_rows = rows
         .iter()
         .map(|row| {
             let session = row.session;
             let mut cells = vec![
-                PlainCell::styled(
-                    format!("{}{}", row.prefix, session.id),
-                    Style::new().fg(palette.tool_result),
-                ),
+                PlainCell::styled(id_text(row), Style::new().fg(palette.tool_result)),
                 PlainCell::styled(
                     session.status.clone(),
                     status_style(&session.status, palette),
@@ -578,11 +694,22 @@ fn format_sessions_table(
                     Style::new().fg(palette.tool_result),
                 ),
             ];
-            if show_crew {
+            if show_subs {
                 cells.push(PlainCell::styled(
-                    // `None`（这一行没有聚合）留空，`0` 才是「这个任务没有后代」。
-                    row.crew.map(crew_text).unwrap_or_default(),
+                    // 只有整层视图的行带聚合（列出现 ⟺ 某些行有），收窄 / 树模式根本
+                    // 不到这里；`0` 才是「这个任务没有后代」。
+                    row.subs.map(subs_text).unwrap_or_default(),
                     Style::new().fg(palette.tool_result),
+                ));
+            }
+            if show_me {
+                cells.push(PlainCell::styled(
+                    if me == Some(session.id.as_str()) {
+                        ME_MARK
+                    } else {
+                        ""
+                    },
+                    Style::new().fg(palette.accent),
                 ));
             }
             cells
@@ -596,37 +723,52 @@ fn format_sessions_table(
     common::render_table(&table, palette, out)
 }
 
-/// 折进 `CREW` 列的后代数（= 该列之和）：列出现与否读这一个数。收窄视图（`--tag` /
-/// `--parent`）的行没有聚合，所以这个数在那里恒为 0 —— 列与行尾汇总同一条判据
-/// （见 [`level_rows`]）。
-fn folded_crew(rows: &[SessionRow<'_>]) -> usize {
+/// SESSION ID 单元格：前缀（`↳` / 森林）+ id，一个字节都不多——这一格是逐字复制的
+/// 句柄（`wing tail/info/wait` 都要完整 id），标记另立 `ME` 列。
+fn id_text(row: &SessionRow<'_>) -> String {
+    format!("{}{}", row.prefix, row.session.id)
+}
+
+/// `SUB` 列的后代总数（= 该列之和）：列出现与否读这一个数。它数的是**全部**后代
+/// ——活跃的那些也各自成行，却仍然计在这里（`SUB` 回答「这个任务有多大」，不是「还藏
+/// 着几个」）。收窄视图（`--tag` / `--parent`）的行没有聚合，所以这个数在那里恒为 0
+/// ——列与行尾汇总同一条判据（见 [`level_rows`]）。
+fn subs_total(rows: &[SessionRow<'_>]) -> usize {
     rows.iter()
-        .filter_map(|row| row.crew)
-        .map(|crew| crew.descendants)
+        .filter_map(|row| row.subs)
+        .map(|subs| subs.descendants)
         .sum()
 }
 
-/// 行尾汇总：说明折了多少 crew、以及两条展开出口。没有 crew 时返回 `None`（不打空话）。
-fn crew_summary(rows: &[SessionRow<'_>]) -> Option<String> {
-    let folded = folded_crew(rows);
-    (folded > 0).then(|| {
-        let tasks = if rows.len() == 1 { "task" } else { "tasks" };
-        format!(
-            "{} {tasks} · {} crew folded — `--parent <sid>` drills in, `--tree` shows all",
-            rows.len(),
-            folded
-        )
+/// 行尾汇总：说明这一屏有多少任务、它们的 sub 有多少、以及两条展开出口。没有 sub 时
+/// 返回 `None`（不打空话）。
+///
+/// 任务数只数任务行（`↳` 行是 sub，不是任务）；sub 数也只累加任务行的聚合（活跃的 sub
+/// 既是自己的行、又是任务的后代，逐行相加会把它数两遍），所以它是「这些任务名下的全部
+/// sub」，不是「还藏着几个」。
+fn sub_summary(rows: &[SessionRow<'_>]) -> Option<String> {
+    let tasks = rows.iter().filter(|row| row.task).count();
+    let subs: usize = rows
+        .iter()
+        .filter(|row| row.task)
+        .filter_map(|row| row.subs)
+        .map(|subs| subs.descendants)
+        .sum();
+    (subs > 0).then(|| {
+        let task = if tasks == 1 { "task" } else { "tasks" };
+        let sub = if subs == 1 { "sub" } else { "subs" };
+        format!("{tasks} {task} · {subs} {sub} — `--parent <sid>` drills in, `--tree` shows all")
     })
 }
 
-/// `CREW` 列的读法：后代总数，再按非零追加 `?k`（后代在等你）与 `●k`（后代在干活）。
-fn crew_text(crew: Crew) -> String {
-    let mut text = crew.descendants.to_string();
-    if crew.waiting > 0 {
-        text.push_str(&format!(" ?{}", crew.waiting));
+/// `SUB` 列的读法：后代总数，再按非零追加 `?k`（后代在等你）与 `●k`（后代在干活）。
+fn subs_text(subs: Subs) -> String {
+    let mut text = subs.descendants.to_string();
+    if subs.waiting > 0 {
+        text.push_str(&format!(" ?{}", subs.waiting));
     }
-    if crew.working > 0 {
-        text.push_str(&format!(" ●{}", crew.working));
+    if subs.working > 0 {
+        text.push_str(&format!(" ●{}", subs.working));
     }
     text
 }
@@ -909,24 +1051,14 @@ mod tests {
         info
     }
 
-    /// 平铺表格（多数渲染用例的形态）。
-    fn flat_table(
-        sessions: &[SessionInfo],
-        palette: &ThemePalette,
-        out: &TableOutput,
-        now: NaiveDateTime,
-    ) -> String {
-        format_sessions_table(&flat_rows(sessions), palette, out, now)
-    }
-
-    /// 树表格（`--tree` 的渲染面）。
+    /// 树表格（`--tree` 的渲染面；六列、没有 `SUB`）。
     fn tree_table(
         sessions: &[SessionInfo],
         palette: &ThemePalette,
         out: &TableOutput,
         now: NaiveDateTime,
     ) -> String {
-        format_sessions_table(&tree_rows(sessions), palette, out, now)
+        format_sessions_table(&tree_rows(sessions), None, palette, out, now)
     }
 
     // ── 表格渲染（共享引擎 + 显示宽度记账）────────────────────────
@@ -1073,14 +1205,27 @@ mod tests {
         let out = TableOutput {
             width: 100,
             color: false,
+            agent: false,
         };
-        let table = flat_table(&sessions, &palette, &out, naive("2026-10-09T21:11:00"));
+        let table = tree_table(&sessions, &palette, &out, naive("2026-10-09T21:11:00"));
 
         let lines: Vec<&str> = table.lines().collect();
         assert!(lines[1].contains("MODEL"), "{table}");
+        let row = |needle: &str| {
+            table
+                .lines()
+                .find(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle}:\n{table}"))
+        };
         // 展示名优先；无展示名的行回落到调用名。
-        assert!(lines[3].contains("DeepSeek Flash"), "{table}");
-        assert!(lines[5].contains("probe/model"), "{table}");
+        assert!(
+            row("20261009-210702-217d85f2").contains("DeepSeek Flash"),
+            "{table}"
+        );
+        assert!(
+            row("20261008-123133-3f465dd1").contains("probe/model"),
+            "{table}"
+        );
 
         // 等宽的格子（引擎的契约），且不超终端宽。
         let widths: Vec<usize> = lines
@@ -1099,8 +1244,9 @@ mod tests {
         let out = TableOutput {
             width: 100,
             color: false,
+            agent: false,
         };
-        let table = flat_table(&sessions, &palette, &out, naive("2026-10-09T21:11:00"));
+        let table = tree_table(&sessions, &palette, &out, naive("2026-10-09T21:11:00"));
         let row: Vec<&str> = table.lines().filter(|l| l.contains("idle")).collect();
         assert_eq!(row.len(), 1, "{table}");
         // 单元格按体行分隔符切：SESSION ID / STATUS / LAST / NAME / MODEL / TAGS。
@@ -1132,8 +1278,9 @@ mod tests {
         let out = TableOutput {
             width: 100,
             color: false,
+            agent: false,
         };
-        let table = flat_table(&sessions, &palette, &out, naive("2026-10-09T21:11:00"));
+        let table = tree_table(&sessions, &palette, &out, naive("2026-10-09T21:11:00"));
 
         let lines: Vec<&str> = table.lines().collect();
         // 顶框 / 表头 / 表头分隔 / 行 / 行分隔 / 行 / 底框。
@@ -1179,8 +1326,9 @@ mod tests {
             let out = TableOutput {
                 width,
                 color: false,
+                agent: false,
             };
-            let table = flat_table(&sessions, &palette, &out, now);
+            let table = tree_table(&sessions, &palette, &out, now);
             assert!(
                 table.contains("20261009-210702-217d85f2"),
                 "width={width}: id 不能被截断\n{table}"
@@ -1198,15 +1346,17 @@ mod tests {
         let plain_out = TableOutput {
             width: 100,
             color: false,
+            agent: false,
         };
-        let plain = flat_table(&sessions, &palette, &plain_out, now);
+        let plain = tree_table(&sessions, &palette, &plain_out, now);
         assert!(!plain.contains('\u{1b}'), "no ANSI when colour is off");
 
         let colored_out = TableOutput {
             width: 100,
             color: true,
+            agent: false,
         };
-        let colored = flat_table(&sessions, &palette, &colored_out, now);
+        let colored = tree_table(&sessions, &palette, &colored_out, now);
         assert!(
             colored.contains('\u{1b}'),
             "ANSI expected when colour is on"
@@ -1239,8 +1389,9 @@ mod tests {
         let out = TableOutput {
             width: 100,
             color: false,
+            agent: false,
         };
-        let table = flat_table(&[s], &palette, &out, naive("2026-10-09T21:11:00"));
+        let table = tree_table(&[s], &palette, &out, naive("2026-10-09T21:11:00"));
         assert!(!table.contains("第一行\n第二行"), "{table}");
         assert!(table.contains("第一行 第二行"), "{table}");
     }
@@ -1514,7 +1665,7 @@ mod tests {
     }
 
     /// 树表格：前缀进 SESSION ID 列，行等宽（显示列记账）、不超终端宽；
-    /// 无父子关系的会话在树模式下与平铺逐行一致（退化面）。
+    /// 无父子关系的会话在树模式下不带前缀（退化面）。
     #[test]
     fn tree_table_indents_the_session_id_column_and_stays_aligned() {
         let mut parent = session("20261015-211837-87e3fac2", "working", &[]);
@@ -1530,6 +1681,7 @@ mod tests {
         let out = TableOutput {
             width: 100,
             color: false,
+            agent: false,
         };
         let table = tree_table(&sessions, &palette, &out, naive("2026-10-15T22:00:00"));
 
@@ -1548,9 +1700,9 @@ mod tests {
         assert!(table.contains("执行者一号"), "{table}");
     }
 
-    /// 空前缀 = 平滑退化：没有任何血缘时，树模式的表格与平铺一模一样。
+    /// 没有任何血缘时树模式退化成一列一件事：没有前缀，行与一行一会话的布局一致。
     #[test]
-    fn tree_table_without_lineage_matches_the_flat_table() {
+    fn tree_table_without_lineage_draws_no_prefix() {
         let sessions = vec![
             session("a", "working", &[]),
             session("b", "idle", &["task=a"]),
@@ -1559,12 +1711,18 @@ mod tests {
         let out = TableOutput {
             width: 100,
             color: false,
+            agent: false,
         };
-        let now = naive("2026-10-09T21:11:00");
-        assert_eq!(
-            tree_table(&sessions, &palette, &out, now),
-            flat_table(&sessions, &palette, &out, now)
-        );
+        let table = tree_table(&sessions, &palette, &out, naive("2026-10-09T21:11:00"));
+        assert!(!table.contains("└─"), "{table}");
+        assert!(!table.contains("├─"), "{table}");
+        let ids: Vec<String> = table
+            .lines()
+            .filter(|line| line.starts_with('┃'))
+            .skip(1) // 表头
+            .map(|line| row_cells(line)[0].clone())
+            .collect();
+        assert_eq!(ids, ["a", "b"], "没有前缀，第一列就是 id：{table}");
     }
 
     /// 深链防御：前缀宽度封顶（`shared::session_tree::MAX_INDENT_DEPTH`），
@@ -1584,6 +1742,7 @@ mod tests {
         let out = TableOutput {
             width: 200,
             color: false,
+            agent: false,
         };
         let table = tree_table(&sessions, &palette, &out, naive("2026-10-15T22:00:00"));
         // 最深一行仍存在（被放置），但前缀长度封顶（不随链深无限加宽）。
@@ -1601,16 +1760,37 @@ mod tests {
         );
     }
 
-    // ---- 层视图（默认渲染）：一行一个任务 + CREW ----
+    // ---- 层视图（默认渲染）：一行一个任务 + SUB ----
 
-    /// 层视图的行（这些用例只看行与 crew；`whole_level` 有自己的用例）。
+    /// 层视图的行（这些用例只看行与 subs；`whole_level` 有自己的用例）。
     fn level<'a>(
         sessions: &'a [SessionInfo],
         all: bool,
         tags: &[String],
         parent: Option<&str>,
     ) -> Vec<SessionRow<'a>> {
-        level_rows(sessions, all, tags, parent).rows
+        level_rows(
+            sessions,
+            &View {
+                all,
+                tags,
+                parent,
+                ..View::new(TableMode::Level)
+            },
+        )
+        .rows
+    }
+
+    /// 会话 shell 里的层视图行（带读者身份）。
+    fn level_as<'a>(sessions: &'a [SessionInfo], me: &str) -> Vec<SessionRow<'a>> {
+        level_rows(
+            sessions,
+            &View {
+                me: Some(me),
+                ..View::new(TableMode::Level)
+            },
+        )
+        .rows
     }
 
     /// 一条数据行的各单元格文本（去外框与内边距；表头带的 `┃` 与数据行的 `│`
@@ -1641,20 +1821,18 @@ mod tests {
         let out = TableOutput {
             width,
             color: false,
+            agent: false,
         };
         sessions_table(
             sessions.to_vec(),
-            TableMode::Level,
-            false,
-            &[],
-            None,
+            &View::new(TableMode::Level),
             &palette,
             &out,
         )
     }
 
     /// 一个 pin 住的调度者 + `kids` 个执行者（状态按 4 取模轮转）+ 一个陌生人。
-    fn crew_fixture(kids: usize) -> Vec<SessionInfo> {
+    fn subs_fixture(kids: usize) -> Vec<SessionInfo> {
         let mut sessions = vec![pinned("sched", "working", Some("2026-10-15T20:00:00"))];
         for i in 0..kids {
             let status = match i % 4 {
@@ -1672,61 +1850,155 @@ mod tests {
     }
 
     #[test]
-    fn table_mode_prefers_tree_then_flat() {
-        assert_eq!(TableMode::pick(false, false), TableMode::Level);
-        assert_eq!(TableMode::pick(false, true), TableMode::Flat);
-        assert_eq!(TableMode::pick(true, false), TableMode::Tree);
-        // clap 声明二者互斥；全序兜底让 tree 赢（不产生未定义行为）。
-        assert_eq!(TableMode::pick(true, true), TableMode::Tree);
+    fn table_mode_picks_the_tree_flag() {
+        assert_eq!(TableMode::pick(false), TableMode::Level);
+        assert_eq!(TableMode::pick(true), TableMode::Tree);
     }
 
     #[test]
-    fn crew_text_counts_then_flags_only_the_nonzero_parts() {
-        let crew = |descendants, waiting, working| Crew {
+    fn subs_text_counts_then_flags_only_the_nonzero_parts() {
+        let subs = |descendants, waiting, working| Subs {
             descendants,
             waiting,
             working,
             activity: None,
         };
-        assert_eq!(crew_text(crew(40, 0, 0)), "40");
-        assert_eq!(crew_text(crew(40, 1, 3)), "40 ?1 ●3");
-        assert_eq!(crew_text(crew(1, 1, 0)), "1 ?1");
-        assert_eq!(crew_text(crew(2, 0, 3)), "2 ●3");
-        assert_eq!(crew_text(Crew::default()), "0");
+        assert_eq!(subs_text(subs(40, 0, 0)), "40");
+        assert_eq!(subs_text(subs(40, 1, 3)), "40 ?1 ●3");
+        assert_eq!(subs_text(subs(1, 1, 0)), "1 ?1");
+        assert_eq!(subs_text(subs(2, 0, 3)), "2 ●3");
+        assert_eq!(subs_text(Subs::default()), "0");
     }
 
-    /// 默认视图一行一个任务：40 个执行者只让调度者多一列，不多 40 行。
+    /// 默认视图：一行一个任务 **+ 一行一个活跃的 sub**。40 个 sub 里 20 个在跑 / 在等，
+    /// 它们各自成行（不管爹是谁）；另外 20 个 idle 只折在 `SUB` 列里。
     #[test]
-    fn level_view_folds_a_crew_into_one_row_and_one_column() {
-        let sessions = crew_fixture(40);
+    fn level_view_lists_tasks_and_every_active_sub() {
+        let sessions = subs_fixture(40);
         let table = level_table(&sessions, 120);
         let data: Vec<&str> = table.lines().filter(|l| l.starts_with('┃')).collect();
-        // 表头 + 2 个任务（调度者 / 陌生人）。
-        assert_eq!(data.len(), 3, "{table}");
-        assert!(data[0].contains("CREW"), "{table}");
+        // 表头 + 2 个任务（调度者 / 陌生人）+ 20 个活跃 sub。
+        assert_eq!(data.len(), 23, "{table}");
+        assert!(data[0].contains("SUB"), "{table}");
+        // 任务行没有 `↳`；SUB 是**全部**后代（含已经单独成行的那些）。
         let sched = row_cells(data[1]);
         assert_eq!(sched[0], "sched");
-        // 40 个后代：i%4==0 的 10 个在等、i%4==1 的 10 个在干活。
         assert_eq!(sched[6], "40 ?10 ●10", "{table}");
-        // 没有后代的行在列存在时显示 0。
-        assert_eq!(row_cells(data[2])[6], "0");
-        assert!(!table.contains("kid00"), "crew 不逐行枚举：{table}");
+        // 活跃的 sub 各自成行，id 前带 `↳`；idle 的 sub 不成行。
+        assert!(table.contains("↳ kid00"), "{table}");
+        assert!(table.contains("↳ kid01"), "{table}");
+        assert!(
+            !table.contains("kid02"),
+            "idle 的 sub 只折在 SUB 里：{table}"
+        );
+        // sub 行自己的 SUB：没有后代 → 0。
+        let kid = table
+            .lines()
+            .find(|l| l.contains("kid00"))
+            .expect("kid row");
+        assert_eq!(row_cells(kid)[6], "0", "{table}");
+        // 没有后代的任务行在列存在时显示 0。
+        let stranger = table
+            .lines()
+            .find(|l| l.contains("stranger"))
+            .expect("stranger row");
+        assert_eq!(row_cells(stranger)[0], "stranger");
+        assert_eq!(row_cells(stranger)[6], "0", "{table}");
     }
 
-    /// 没有 crew 时不打扰：`CREW` 列与汇总行都不出现。
+    /// 桶序：其他活跃 > PIN > idle（人类 shell：没有「自己」与「自己派发的」两桶）。
+    /// 桶内保持森林全序（注意力 / 子树活跃的既有契约仍然说话）。
     #[test]
-    fn level_view_omits_the_crew_column_without_descendants() {
+    fn level_view_orders_active_then_pinned_then_idle() {
+        let sessions = vec![
+            pinned("pinned-idle", "idle", Some("2026-10-15T20:00:00")),
+            session("working-task", "working", &[]),
+            session("idle-task", "idle", &[]),
+            child_of(session("waiting-kid", "waiting", &[]), "idle-task"),
+        ];
+        let rows = level(&sessions, false, &[], None);
+        assert_eq!(
+            row_ids(&rows),
+            ["waiting-kid", "working-task", "pinned-idle", "idle-task"]
+        );
+    }
+
+    /// 会话 shell 里：第一行是读者自己，然后是自己派发的活跃 sub（含孙），再是其他活跃。
+    #[test]
+    fn agent_view_puts_the_reader_first_then_its_active_subs() {
+        let sessions = vec![
+            session("other", "working", &[]),
+            child_of(session("other-kid", "waiting", &[]), "other"),
+            session("me", "idle", &[]),
+            child_of(session("my-kid", "working", &[]), "me"),
+            child_of(session("my-grandkid", "waiting", &[]), "my-kid"),
+            session("idle-task", "idle", &[]),
+        ];
+        let rows = level_as(&sessions, "me");
+        assert_eq!(
+            row_ids(&rows),
+            [
+                "me",
+                "my-kid",
+                "my-grandkid",
+                "other",
+                "other-kid",
+                "idle-task"
+            ]
+        );
+        let mine: Vec<&SessionRow<'_>> =
+            rows.iter().filter(|row| row.prefix == SUB_PREFIX).collect();
+        assert_eq!(
+            mine.iter()
+                .map(|row| row.session.id.as_str())
+                .collect::<Vec<_>>(),
+            ["my-kid", "my-grandkid", "other-kid"],
+            "sub 行才带 `↳`"
+        );
+    }
+
+    /// 读者自己那一行**永远在**（哪怕它 inactive、默认行集里本来没有它）。
+    #[test]
+    fn agent_view_keeps_the_reader_row_even_when_it_is_not_live() {
+        let sessions = vec![session("me", "inactive", &[])];
+        let rows = level_as(&sessions, "me");
+        assert_eq!(row_ids(&rows), ["me"]);
+        assert!(rows[0].task, "自己那一行按任务行算（它没有父）");
+    }
+
+    /// 人类 shell 没有「自己」：同一批会话里，me 那一桶不出现。
+    #[test]
+    fn a_human_shell_has_no_reader_bucket() {
+        let sessions = vec![
+            session("me", "working", &[]),
+            child_of(session("my-kid", "working", &[]), "me"),
+        ];
+        let rows = level(&sessions, false, &[], None);
+        assert_eq!(row_ids(&rows), ["me", "my-kid"], "活跃序仍然成立");
+        assert!(
+            rows.iter()
+                .all(|row| row.prefix.is_empty() || row.session.id == "my-kid"),
+            "没有自己那一行，`↳` 仍只标 sub"
+        );
+    }
+
+    /// 没有 subs 时不打扰：`SUB` 列与汇总行都不出现。
+    #[test]
+    fn level_view_omits_the_sub_column_without_descendants() {
         let sessions = vec![session("a", "idle", &[]), session("b", "working", &[])];
         let table = level_table(&sessions, 120);
-        assert!(!table.contains("CREW"), "{table}");
-        assert!(!table.contains("folded"), "{table}");
+        assert!(!table.contains("SUB"), "{table}");
+        assert!(
+            !table.contains("`--parent <sid>`"),
+            "没有 sub 就没有汇总行：{table}"
+        );
         for line in table.lines().filter(|l| l.starts_with('┃')) {
             assert_eq!(row_cells(line).len(), 6, "{line}");
         }
     }
 
     /// 存活闭包：已逐出的父任务只要还有活着的子就仍在默认视图里（否则它的活子
-    /// 会升成假根，crew 也数不全）；整棵都不在内存的任务不列。
+    /// 会升成假根，subs 也数不全）；整棵都不在内存的任务不列。
     #[test]
     fn level_view_keeps_an_inactive_parent_of_a_live_child() {
         let sessions = vec![
@@ -1740,9 +2012,9 @@ mod tests {
         let rows = level(&sessions, false, &[], None);
         assert_eq!(row_ids(&rows), ["parked", "live"]);
         assert_eq!(
-            rows[0].crew.map(|crew| crew.descendants),
+            rows[0].subs.map(|subs| subs.descendants),
             Some(1),
-            "活子是已逐出父的 crew"
+            "活子是已逐出父的 subs"
         );
 
         let sessions = vec![
@@ -1755,7 +2027,7 @@ mod tests {
 
     /// `--all` 不过滤：整棵都不在内存的任务也在（仍是一层一行）。
     #[test]
-    fn all_lists_every_root_and_still_folds_the_crew() {
+    fn all_lists_every_root_and_still_folds_the_subs() {
         let sessions = vec![
             session("live", "idle", &[]),
             session("gone", "inactive", &[]),
@@ -1767,7 +2039,7 @@ mod tests {
             .iter()
             .find(|row| row.session.id == "gone")
             .expect("row");
-        assert_eq!(gone.crew.map(|crew| crew.descendants), Some(1));
+        assert_eq!(gone.subs.map(|subs| subs.descendants), Some(1));
     }
 
     /// `--tag` 不是「一层」而是标签子集：行按森林全序取，**不带 rollup**（行集是子集，
@@ -1786,7 +2058,7 @@ mod tests {
         let rows = level(&sessions, true, &["task=a".to_string()], None);
         assert_eq!(row_ids(&rows), ["tagged-quiet", "tagged-busy"]);
         assert!(
-            rows.iter().all(|row| row.crew.is_none()),
+            rows.iter().all(|row| row.subs.is_none()),
             "收窄视图不给 rollup"
         );
         assert!(
@@ -1807,14 +2079,73 @@ mod tests {
         let rows = level(&sessions, false, &[], Some("P"));
         assert_eq!(row_ids(&rows), ["c1", "c2"], "注意力让带人的子排在前面");
         assert!(
-            rows.iter().all(|row| row.crew.is_none()),
-            "子层的行是 crew 不是任务：数字留给 --tree"
+            rows.iter().all(|row| row.subs.is_none()),
+            "子层的行是 subs 不是任务：数字留给 --tree"
         );
         // 未知 / 已归档的父：空行集（诚实降级，不猜）。
         assert!(level(&sessions, false, &[], Some("gone")).is_empty());
     }
 
-    /// `--tag` 与 `--parent` 是 AND（与平铺模式的 `filter_sessions` 同一条规则）。
+    /// 收窄视图（`--tag` / `--parent`）不摊开活跃的 sub、不给 `SUB` 列与汇总；读者自己
+    /// 若命中筛选，那一行仍带 `->you`（标记是身份，不是位置）。
+    #[test]
+    fn narrowed_views_keep_the_reader_mark_but_not_the_fan_out() {
+        let sessions = vec![
+            session("me", "working", &["task=a"]),
+            child_of(session("kid", "waiting", &["task=a"]), "me"),
+            child_of(session("grandkid", "working", &[]), "kid"),
+        ];
+        let rows = level_rows(
+            &sessions,
+            &View {
+                all: true,
+                tags: &["task=a".to_string()],
+                me: Some("me"),
+                ..View::new(TableMode::Level)
+            },
+        )
+        .rows;
+        assert_eq!(row_ids(&rows), ["me", "kid"], "只列命中标签的行");
+        assert!(
+            rows.iter().all(|row| row.subs.is_none()),
+            "收窄视图不给 rollup"
+        );
+        assert!(
+            rows.iter().all(|row| row.prefix.is_empty()),
+            "收窄视图不加 `↳`"
+        );
+
+        let palette = ThemePalette::default();
+        let out = TableOutput {
+            width: 120,
+            color: false,
+            agent: true,
+        };
+        let text = sessions_table(
+            sessions,
+            &View {
+                all: true,
+                tags: &["task=a".to_string()],
+                me: Some("me"),
+                ..View::new(TableMode::Level)
+            },
+            &palette,
+            &out,
+        );
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("me"))
+            .expect("reader row");
+        assert!(row.contains("->you"), "{text}");
+        assert_eq!(
+            row.split("  ").next().map(str::trim),
+            Some("me"),
+            "标记不在 id 格里：{text}"
+        );
+        assert!(!text.contains("`--parent <sid>`"), "不打汇总：{text}");
+    }
+
+    /// `--tag` 与 `--parent` 是 AND（与 `--json` 的 `filter_sessions` 同一条规则）。
     #[test]
     fn parent_and_tag_filters_are_anded() {
         let sessions = vec![
@@ -1826,8 +2157,7 @@ mod tests {
         assert_eq!(row_ids(&rows), ["s1"]);
     }
 
-    /// 层视图的 LAST 对父行是子树活跃（与面板同口径）；叶子行仍是自己的时间
-    /// ——与平铺逐字一致。
+    /// 层视图的 LAST 对父行是子树活跃（与面板同口径）；叶子行仍是自己的时间。
     #[test]
     fn level_view_last_is_the_subtree_activity_for_a_parent() {
         let sessions = vec![
@@ -1841,22 +2171,29 @@ mod tests {
         let out = TableOutput {
             width: 120,
             color: false,
+            agent: false,
         };
         let now = naive("2026-10-15T22:00:00");
 
-        let level = format_sessions_table(&level(&sessions, false, &[], None), &palette, &out, now);
+        let level = format_sessions_table(
+            &level(&sessions, false, &[], None),
+            None,
+            &palette,
+            &out,
+            now,
+        );
         let row = level
             .lines()
             .find(|l| l.contains("old-parent"))
             .expect("row");
         assert_eq!(row_cells(row)[2], "38s", "父行取子树最近动静：{level}");
 
-        let flat = format_sessions_table(&flat_rows(&sessions[..1]), &palette, &out, now);
-        let row = flat
+        let plain = format_sessions_table(&tree_rows(&sessions[..1]), None, &palette, &out, now);
+        let row = plain
             .lines()
             .find(|l| l.contains("old-parent"))
             .expect("row");
-        assert_eq!(row_cells(row)[2], "12h", "平铺仍是自己的时间：{flat}");
+        assert_eq!(row_cells(row)[2], "12h", "树模式读自己的时间：{plain}");
     }
 
     /// 父行的 LAST 与叶子行**同一条降级**（同一个格式化函数：原样展示 / 空串留空 /
@@ -1867,11 +2204,17 @@ mod tests {
         let out = TableOutput {
             width: 120,
             color: false,
+            agent: false,
         };
         let now = naive("2026-10-15T22:00:00");
         let last_of = |sessions: &[SessionInfo], id: &str| {
-            let table =
-                format_sessions_table(&level(sessions, false, &[], None), &palette, &out, now);
+            let table = format_sessions_table(
+                &level(sessions, false, &[], None),
+                None,
+                &palette,
+                &out,
+                now,
+            );
             let row = table
                 .lines()
                 .find(|l| l.contains(id))
@@ -1903,36 +2246,40 @@ mod tests {
         assert_eq!(cell, "2026-10-15T21:59:22+08:00", "原样展示：{table}");
     }
 
-    /// `--flat` / `--tree` 里没有 `CREW` 列：老布局逐字保留（层视图才是新面）。
+    /// `--tree` 里没有 `SUB` 列：森林自己就是结构，不需要另一列计数。
     #[test]
-    fn flat_and_tree_tables_have_no_crew_column() {
-        let sessions = crew_fixture(4);
+    fn tree_tables_have_no_sub_column() {
+        let sessions = subs_fixture(4);
         let palette = ThemePalette::default();
         let out = TableOutput {
             width: 120,
             color: false,
+            agent: false,
         };
         let now = naive("2026-10-15T22:00:00");
-        for table in [
-            format_sessions_table(&flat_rows(&sessions), &palette, &out, now),
-            format_sessions_table(&tree_rows(&sessions), &palette, &out, now),
-        ] {
-            assert!(!table.contains("CREW"), "{table}");
-            assert!(!table.contains("folded"), "{table}");
+        for table in [format_sessions_table(
+            &tree_rows(&sessions),
+            None,
+            &palette,
+            &out,
+            now,
+        )] {
+            assert!(!table.contains("SUB"), "{table}");
+            assert!(!table.contains("`--parent <sid>`"), "{table}");
             for line in table.lines().filter(|l| l.starts_with('┃')) {
                 assert_eq!(row_cells(line).len(), 6, "{line}");
             }
         }
     }
 
-    /// 行尾汇总只在有 crew 被折起时出现，且必须说明两条出口；单数形态不写
-    /// `1 tasks`，整行不超过 80 列（80 列终端是最常见的窄宽）。
+    /// 行尾汇总只在有 sub 时出现，且必须说明两条出口；单复数不写 `1 tasks` / `1 subs`，
+    /// 整行不超过 80 列（80 列终端是最常见的窄宽）。
     #[test]
     fn the_summary_line_names_both_ways_out() {
-        let sessions = crew_fixture(3);
+        let sessions = subs_fixture(3);
         let text = level_table(&sessions, 120);
         let last = text.lines().last().expect("summary line");
-        assert!(last.starts_with("2 tasks · 3 crew folded"), "{text}");
+        assert!(last.starts_with("2 tasks · 3 subs"), "{text}");
         assert!(last.contains("`--parent <sid>`"), "{text}");
         assert!(last.contains("`--tree`"), "{text}");
         assert!(
@@ -1940,10 +2287,18 @@ mod tests {
             "汇总行要能塞进 80 列终端：{last}"
         );
 
-        let single = crew_summary(&level(&sessions[..4], false, &[], None)).expect("crew");
-        assert!(single.starts_with("1 task · 3 crew folded"), "{single}");
-        // 没有 crew 被折起 → 不打。
-        assert_eq!(crew_summary(&level(&sessions[4..], false, &[], None)), None);
+        let single = sub_summary(&level(&sessions[..4], false, &[], None)).expect("subs");
+        assert!(single.starts_with("1 task · 3 subs"), "{single}");
+
+        // 单数：1 个 sub 写 `1 sub`，不写 `1 subs`。
+        let one = vec![
+            pinned("sched", "working", Some("2026-10-15T20:00:00")),
+            child_of(session("kid", "idle", &[]), "sched"),
+        ];
+        let summary = sub_summary(&level(&one, false, &[], None)).expect("subs");
+        assert!(summary.starts_with("1 task · 1 sub "), "{summary}");
+        // 没有 subs 被折起 → 不打。
+        assert_eq!(sub_summary(&level(&sessions[4..], false, &[], None)), None);
     }
 
     /// 行尾汇总只描述**根层**：`--tag`（标签子集）与 `--parent`（子层）不打。这里走
@@ -1960,14 +2315,17 @@ mod tests {
         let out = TableOutput {
             width: 120,
             color: false,
+            agent: false,
         };
         let table = |tags: &[String], parent: Option<&str>| {
             sessions_table(
                 sessions.clone(),
-                TableMode::Level,
-                true,
-                tags,
-                parent,
+                &View {
+                    all: true,
+                    tags,
+                    parent,
+                    ..View::new(TableMode::Level)
+                },
                 &palette,
                 &out,
             )
@@ -1975,25 +2333,26 @@ mod tests {
 
         // 根层（默认）：P 折起 c1 / c2 / g → 有汇总行。
         let root = table(&[], None);
-        assert!(root.contains("1 task · 3 crew folded"), "{root}");
-        assert!(root.contains("CREW"), "{root}");
+        assert!(root.contains("1 task · 3 subs"), "{root}");
+        let header = root.lines().nth(1).expect("header");
+        assert_eq!(row_cells(header).len(), 7, "7 列（含 SUB）：{root}");
 
-        // 子层（`--parent`）：行集是子集 ⇒ 既没有汇总行，也没有 `CREW` 列（同一条判据：
+        // 子层（`--parent`）：行集是子集 ⇒ 既没有汇总行，也没有 `SUB` 列（同一条判据：
         // 逐行 rollup 会把不在这一层的孙辈也数进来，同屏重复计数）。
         let children = table(&[], Some("P"));
-        assert!(!children.contains("CREW"), "{children}");
-        assert!(!children.contains("folded"), "{children}");
+        assert!(!children.contains("SUB"), "{children}");
+        assert!(!children.contains("`--parent <sid>`"), "{children}");
 
         // 标签子集：同上（命中的行逐行列出，行集不是一层）。
         let tagged = table(&["task=a".to_string()], None);
-        assert!(!tagged.contains("CREW"), "{tagged}");
-        assert!(!tagged.contains("folded"), "{tagged}");
+        assert!(!tagged.contains("SUB"), "{tagged}");
+        assert!(!tagged.contains("`--parent <sid>`"), "{tagged}");
     }
 
-    /// 收窄视图（`--tag` / `--parent`）没有 `CREW` 列，但 LAST 仍是子树活跃
+    /// 收窄视图（`--tag` / `--parent`）没有 `SUB` 列，但 LAST 仍是子树活跃
     /// ——列消失不改投影口径。
     #[test]
-    fn narrowed_level_views_carry_no_crew_column_but_keep_the_subtree_last() {
+    fn narrowed_level_views_carry_no_sub_column_but_keep_the_subtree_last() {
         let sessions = vec![
             last_at(
                 session("tagged-parent", "idle", &["task=a"]),
@@ -2016,13 +2375,14 @@ mod tests {
         let out = TableOutput {
             width: 120,
             color: false,
+            agent: false,
         };
         let now = naive("2026-10-15T22:00:00");
         let rows = level(&sessions, true, &["task=a".to_string()], None);
-        let table = format_sessions_table(&rows, &palette, &out, now);
-        assert!(!table.contains("CREW"), "{table}");
+        let table = format_sessions_table(&rows, None, &palette, &out, now);
+        assert!(!table.contains("SUB"), "{table}");
         assert!(!table.contains("▸"), "没有徽章列：{table}");
-        // 六列（老的布局）：CREW 不在其中。
+        // 六列（老的布局）：SUB 不在其中。
         for line in table.lines().filter(|l| l.starts_with('┃')) {
             assert_eq!(row_cells(line).len(), 6, "{line}");
         }
@@ -2034,11 +2394,11 @@ mod tests {
         assert_eq!(row_cells(kid)[2], "38s", "{table}");
     }
 
-    /// `CREW` 列在窄终端（80 列）下参与同一套让位：7 列都在、行等宽、id 完整；
+    /// `SUB` 列在窄终端（80 列）下参与同一套让位：7 列都在、行等宽、id 完整；
     /// `?k` / `●k` 会被截掉（列宽交给引擎，不为它开 `keep_natural` —— 那会让整表
     /// 溢出终端）。要读注意力标记就加宽终端或看 `--tree`。
     #[test]
-    fn the_crew_column_yields_with_the_rest_on_a_narrow_terminal() {
+    fn the_sub_column_yields_with_the_rest_on_a_narrow_terminal() {
         // 真实形态的宽度：22 列 id + CJK 名字，自然宽度明显超过 80。
         let mut sessions = vec![pinned(
             "20261015-211837-sched",
@@ -2062,7 +2422,7 @@ mod tests {
 
         let table = level_table(&sessions, 80);
         let lines: Vec<&str> = table.lines().filter(|l| l.starts_with('┃')).collect();
-        assert!(lines[0].contains("CREW"), "{table}");
+        assert!(lines[0].contains("SUB"), "{table}");
         for line in &lines {
             assert_eq!(row_cells(line).len(), 7, "{line}");
             assert_eq!(
@@ -2073,21 +2433,109 @@ mod tests {
         }
         // id 是精确句柄：窄终端下仍完整。
         assert!(table.contains("20261015-211837-sched"), "{table}");
-        // CREW 的第一段（后代总数）还在；`?k` / `●k` 已让位让掉了（12 个后代里 4 个
+        // SUB 的第一段（后代总数）还在；`?k` / `●k` 已让位让掉了（12 个后代里 4 个
         // 在等、8 个在干活，完整形态是 `12 ?4 ●8`）。
         let row = lines
             .iter()
             .find(|l| l.contains("20261015-211837-sched"))
             .expect("scheduler row");
-        let crew = &row_cells(row)[6];
-        assert!(crew.starts_with("12"), "CREW：{crew}\n{table}");
+        let subs = &row_cells(row)[6];
+        assert!(subs.starts_with("12"), "SUB：{subs}\n{table}");
         assert!(
             !table.contains("12 ?4 ●8"),
             "80 列下注意力标记应被让位：{table}"
         );
     }
 
-    /// 一行都没有（全都不在内存）时与平铺同一个出口。
+    /// 会话 shell 里的默认视图：没有框线、header 仍在、自己那一行带 `->you`。
+    #[test]
+    fn agent_shell_renders_without_a_frame() {
+        let sessions = vec![
+            session("me", "working", &[]),
+            child_of(session("my-kid", "waiting", &[]), "me"),
+        ];
+        let palette = ThemePalette::default();
+        let out = TableOutput {
+            width: 120,
+            color: false,
+            agent: true,
+        };
+        let text = sessions_table(
+            sessions,
+            &View {
+                me: Some("me"),
+                ..View::new(TableMode::Level)
+            },
+            &palette,
+            &out,
+        );
+        assert!(
+            !text.contains(['┏', '┓', '┗', '┛', '┃', '│', '━']),
+            "agent shell 不画框线：\n{text}"
+        );
+        assert!(text.starts_with("SESSION ID"), "header 仍在：\n{text}");
+        // 自己第一行、`ME` 列里带箭头；活跃的 sub 第二行、带 `↳`。
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].starts_with("me"), "{text}");
+        assert!(lines[1].contains("->you"), "{text}");
+        assert!(lines[2].contains("↳ my-kid"), "{text}");
+        // id 格仍然是逐字句柄：标记不在里面（复制走 `--json` / 这一格）。
+        let cells: Vec<&str> = lines[1].split("  ").collect();
+        assert_eq!(cells[0].trim(), "me", "SESSION ID 格里只有 id：{text}");
+        // 列对齐：每一行都不带行尾补白，宽度不超预算。
+        for line in &lines {
+            assert_eq!(*line, line.trim_end(), "行尾不该有补白：{line:?}");
+            assert!(
+                unicode_width::UnicodeWidthStr::width(*line) <= 120,
+                "{line:?}"
+            );
+        }
+    }
+
+    /// 人类 shell（`agent: false`，没有读者身份）：仍然画框线，也没有 `->you`。
+    #[test]
+    fn a_human_shell_keeps_the_frame() {
+        let sessions = vec![session("me", "working", &[])];
+        let palette = ThemePalette::default();
+        let out = TableOutput {
+            width: 120,
+            color: false,
+            agent: false,
+        };
+        let text = sessions_table(sessions, &View::new(TableMode::Level), &palette, &out);
+        assert!(text.starts_with('┏'), "{text}");
+        assert!(!text.contains("->you"), "{text}");
+    }
+
+    /// `->you` 只跟「这一行是我」有关，与表格形状无关（框线表格里同一行也带标记）。
+    #[test]
+    fn the_reader_mark_is_independent_of_the_table_shape() {
+        let sessions = vec![session("me", "working", &[])];
+        let palette = ThemePalette::default();
+        let out = TableOutput {
+            width: 120,
+            color: false,
+            agent: false,
+        };
+        let text = sessions_table(
+            sessions,
+            &View {
+                me: Some("me"),
+                ..View::new(TableMode::Level)
+            },
+            &palette,
+            &out,
+        );
+        assert!(text.starts_with('┏'), "{text}");
+        let row = text
+            .lines()
+            .find(|line| line.contains("me"))
+            .expect("reader row");
+        assert!(row.contains("->you"), "{text}");
+        assert_eq!(row_cells(row)[0], "me", "标记不在 id 格里：{text}");
+    }
+
+    /// 一行都没有（全都不在内存）时的出口：一句话，不是空表。
     #[test]
     fn an_empty_level_view_says_there_are_no_sessions() {
         let sessions = vec![session("gone", "inactive", &[])];

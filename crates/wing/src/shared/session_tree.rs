@@ -1,8 +1,8 @@
-//! 会话血缘森林 —— 扁平会话行 → 树序 + 连接前缀 + crew 聚合 + 层投影。
+//! 会话血缘森林 —— 扁平会话行 → 树序 + 连接前缀 + sub 聚合 + 层投影。
 //!
 //! 输入是一次列表投影（id / 父 id / pin / 最后交互 / 行自身状态），输出是一份
 //! [`Forest`]：展示全序（树序遍历 + 每行的深度与渲染前缀）、每个节点的后代聚合
-//! （[`Crew`]）、以及「给定 scope 取一层」的投影（[`Forest::level`]）。三个消费面
+//! （[`Subs`]）、以及「给定 scope 取一层」的投影（[`Forest::level`]）。三个消费面
 //! 共用这一份实现（TUI 的会话面板、`wing ps`（`--tree` 与层视图）、`wing usage
 //! --tree`）；外部的 web / 桌面前端按同一份契约在 TS 侧另实现。TUI 侧栏按活动日
 //! 展示整棵树，组内保留森林顺序。
@@ -22,15 +22,16 @@
 //! - parent 不在集合（被过滤 / 幽灵引用）→ 该节点升为根；
 //! - 环（只可能来自手改 metadata）→ 环上节点全部升为根（诚实降级，不挂死）。
 //!
-//! **crew 聚合**（[`Crew`]）：每个节点带后代总数（含未加载的子会话——它回答「这个
+//! **sub 聚合**（[`Subs`]）：每个节点带后代总数（含未加载的子会话——它回答「这个
 //! 任务有多大」，不是「这一屏有多少行」）、后代里在等人类回答 / 在跑轮次的条数、
 //! 子树 `max(last_interaction)`。一次自底向上算全，与排序用的子树活跃同源。
 //!
 //! **层投影**：[`Forest::level`] 取某 scope 的**直接子**，一行不少——一层的行集就是
 //! 拓扑本身，与「会话在不在内存」无关。存活闭包 `kept(r) = live(r) ∨ pinned(r) ∨
 //! ∃ 子 c: kept(c)`（`live = status != inactive`）只服务 [`Forest::level_live`]：
-//! `wing ps` 的默认口径「只列活的、一行一个任务」。闭包在那里是必要的——否则一个已
-//! 逐出的父任务凭空消失，它的活子会升成假根。
+//! `wing ps` 默认视图的**任务行**（一行一个任务，外加任意深度的活跃 sub；那条行集规则
+//! 是 CLI 的事，见 `cmd::ps::level_rows`）。闭包在这里是必要的——否则一个已逐出的父任务
+//! 凭空消失，它的活子会升成假根。
 //!
 //! 不变量（本模块的测试锚定）：投影是 `(rows, scope)` 的**纯函数**——不看时钟、不看
 //! 随机数、不看输入顺序（同 id 的重复行例外：只可能来自畸形的输入，届时按输入序兜底
@@ -67,7 +68,7 @@ pub struct TreeRow<'a> {
     /// 最后一次交互（本地 naive ISO，与后端 `last_interaction` 同口径）。
     pub last_interaction: Option<&'a str>,
     /// 行自身状态（列表行的 `status`，用 [`SessionStatus::parse`] 填）。它只被问
-    /// 三件事：`waiting` = 注意力、`working` = crew 计数、`inactive` = 存活。
+    /// 三件事：`waiting` = 注意力、`working` = subs 计数、`inactive` = 存活。
     /// `None` = 这个消费面没有状态可给（`wing usage --tree`）：按存活处理、不参与
     /// 注意力、不计 working。
     pub status: Option<SessionStatus>,
@@ -85,10 +86,10 @@ pub struct TreeEntry {
     pub prefix: String,
 }
 
-/// 一个节点的 crew 聚合。三个计数只数**后代**（含未加载的后代）；`activity` 是
+/// 一个节点的 sub 聚合。三个计数只数**后代**（含未加载的后代）；`activity` 是
 /// **含自己**的子树 max。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Crew {
+pub struct Subs {
     /// 后代总数。
     pub descendants: usize,
     /// 后代里在等人类回答（`waiting`）的条数。注意它不含自己——「本行有没有注意力」
@@ -102,8 +103,8 @@ pub struct Crew {
     pub activity: Option<i64>,
 }
 
-/// 一次构建的全部派生事实：拓扑（有效父 / 子 / 深度）、crew 聚合、存活闭包、
-/// 展示全序。投影（[`Self::tree`] / [`Self::crew`] / [`Self::activity_of`] /
+/// 一次构建的全部派生事实：拓扑（有效父 / 子 / 深度）、sub 聚合、存活闭包、
+/// 展示全序。投影（[`Self::tree`] / [`Self::subs`] / [`Self::activity_of`] /
 /// [`Self::parent_of`] / [`Self::level`] / [`Self::level_live`]）都是它的只读视图
 /// ——消费面构建一次，之后按需取。
 ///
@@ -111,9 +112,9 @@ pub struct Crew {
 /// 那个切片的坐标。消费面按原序持有自己的行（不要在两次投影之间 sort / filter 那份
 /// 数组），否则投影会静默指到别的行——不 panic、不报错，只是画错。
 ///
-/// **输入是未按存活过滤的行集**：存活闭包与 [`Crew`] 的三个计数都按**全集**算——
+/// **输入是未按存活过滤的行集**：存活闭包与 [`Subs`] 的三个计数都按**全集**算——
 /// 消费面若在 [`Self::build`] 之前按存活剪过行，两件事一起失效（一个已逐出的父被
-/// 剪掉，它的活子就升成假根，crew 也少算那些后代）。过滤是投影的事，不能发生在
+/// 剪掉，它的活子就升成假根，subs 也少算那些后代）。过滤是投影的事，不能发生在
 /// 投影之前。
 #[derive(Debug, Default)]
 pub struct Forest<'a> {
@@ -128,8 +129,8 @@ pub struct Forest<'a> {
     roots: Vec<usize>,
     /// 存活闭包：`live ∨ pinned ∨ 有 kept 子`（[`Self::level_live`] 的保留集）。
     kept: Vec<bool>,
-    crew: Vec<Crew>,
-    /// 子树活跃来自哪一行（输入下标）：`crew` 的 `activity` 与它同源。
+    subs: Vec<Subs>,
+    /// 子树活跃来自哪一行（输入下标）：`subs` 的 `activity` 与它同源。
     activity_row: Vec<usize>,
     tree: Vec<TreeEntry>,
 }
@@ -186,12 +187,12 @@ impl<'a> Forest<'a> {
             }
         }
 
-        // 自底向上（深 → 浅，父的深度严格小于子）一遍算全：crew 聚合 + 存活闭包。
-        let mut crew: Vec<Crew> = rows
+        // 自底向上（深 → 浅，父的深度严格小于子）一遍算全：sub 聚合 + 存活闭包。
+        let mut subs: Vec<Subs> = rows
             .iter()
-            .map(|row| Crew {
+            .map(|row| Subs {
                 activity: row.last_interaction.and_then(parse_timestamp_micros),
-                ..Crew::default()
+                ..Subs::default()
             })
             .collect();
         // 子树活跃的来源行：默认自己（整棵子树都解析不了时消费面据此显示自己的原文，
@@ -205,13 +206,13 @@ impl<'a> Forest<'a> {
         by_depth.sort_by_key(|&i| std::cmp::Reverse(depth[i]));
         for &i in &by_depth {
             let Some(p) = parent[i] else { continue };
-            crew[p].descendants += crew[i].descendants + 1;
-            crew[p].waiting +=
-                crew[i].waiting + usize::from(rows[i].status == Some(SessionStatus::Waiting));
-            crew[p].working +=
-                crew[i].working + usize::from(rows[i].status == Some(SessionStatus::Working));
-            if crew[i].activity > crew[p].activity {
-                crew[p].activity = crew[i].activity;
+            subs[p].descendants += subs[i].descendants + 1;
+            subs[p].waiting +=
+                subs[i].waiting + usize::from(rows[i].status == Some(SessionStatus::Waiting));
+            subs[p].working +=
+                subs[i].working + usize::from(rows[i].status == Some(SessionStatus::Working));
+            if subs[i].activity > subs[p].activity {
+                subs[p].activity = subs[i].activity;
                 activity_row[p] = activity_row[i];
             }
             kept[p] = kept[p] || kept[i];
@@ -219,7 +220,7 @@ impl<'a> Forest<'a> {
 
         // 子树注意力：自己或任一后代在等人类回答。
         let attention: Vec<bool> = (0..n)
-            .map(|i| rows[i].status == Some(SessionStatus::Waiting) || crew[i].waiting > 0)
+            .map(|i| rows[i].status == Some(SessionStatus::Waiting) || subs[i].waiting > 0)
             .collect();
         // pin 时间只对 pin 的节点有意义：其余取 None。
         let pin_micros: Vec<Option<i64>> = rows
@@ -240,7 +241,7 @@ impl<'a> Forest<'a> {
                 .cmp(&rows[a].pinned)
                 .then_with(|| pin_micros[b].cmp(&pin_micros[a]))
                 .then_with(|| attention[b].cmp(&attention[a]))
-                .then_with(|| crew[b].activity.cmp(&crew[a].activity))
+                .then_with(|| subs[b].activity.cmp(&subs[a].activity))
                 .then_with(|| rows[a].id.cmp(rows[b].id))
                 .then_with(|| a.cmp(&b))
         };
@@ -262,7 +263,7 @@ impl<'a> Forest<'a> {
             children,
             roots,
             kept,
-            crew,
+            subs,
             activity_row,
             tree,
         }
@@ -276,19 +277,19 @@ impl<'a> Forest<'a> {
         &self.tree
     }
 
-    /// 该行（[`Self::tree`] / [`Self::level`] 给出的输入下标）的 crew 聚合；越界 = 空
+    /// 该行（[`Self::tree`] / [`Self::level`] 给出的输入下标）的 sub 聚合；越界 = 空
     /// 聚合（调用方只该传自己拿到的行下标）。
-    pub fn crew(&self, index: usize) -> Crew {
-        self.crew.get(index).copied().unwrap_or_default()
+    pub fn subs(&self, index: usize) -> Subs {
+        self.subs.get(index).copied().unwrap_or_default()
     }
 
-    /// 子树活跃**来自哪一行**（输入下标，与投影同一份下标空间）：`crew(index).activity`
+    /// 子树活跃**来自哪一行**（输入下标，与投影同一份下标空间）：`subs(index).activity`
     /// 就是从这一行的 `last_interaction` 解析出来的。
     ///
     /// 消费面据此显示子树活跃的**原文**——自己格式化回来会与各自的既有口径分叉（面板是
     /// `MM-DD HH:MM`、CLI 是年龄词表），而同一时刻的两种书写也不能靠微秒反查（那是有损键）。
     /// 整棵子树都没有可解析的时间时回落到该行自己（此时 `activity` 为 `None`）：消费面
-    /// 仍能显示自己的原文，而不是把解析失败画成空白。越界 = `None`（同 [`Self::crew`]）。
+    /// 仍能显示自己的原文，而不是把解析失败画成空白。越界 = `None`（同 [`Self::subs`]）。
     pub fn activity_of(&self, index: usize) -> Option<usize> {
         self.activity_row.get(index).copied()
     }
@@ -297,6 +298,20 @@ impl<'a> Forest<'a> {
     /// 标记）按它向上走，不要拿原始 `parent_session_id` 走——那条链可能带环。
     pub fn parent_of(&self, index: usize) -> Option<usize> {
         self.parent.get(index).copied().flatten()
+    }
+
+    /// 该行的祖先链（父 → 根）。有效父链在 [`Self::build`] 里已断环，所以这条链必然
+    /// 终止、不含重复——消费面不必自己防环（别拿原始 `parent_session_id` 走那条链）。
+    ///
+    /// 三个消费面共用它：层视图的 `❯` 祖先标记（`ui::popup`）、侧栏 reveal 的展开链
+    /// （`app::session_sidebar`）、`wing ps` 的「这行是我派发的吗」。
+    pub fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.parent_of(index), |parent| self.parent_of(*parent))
+    }
+
+    /// `index` 是不是 `ancestor` 的后代（严格：自己不算自己的后代）。
+    pub fn is_descendant_of(&self, index: usize, ancestor: usize) -> bool {
+        self.ancestors(index).any(|parent| parent == ancestor)
     }
 
     /// 层投影：`scope` 的直接子，顺序 = 森林全序在该层的限制。
@@ -320,8 +335,9 @@ impl<'a> Forest<'a> {
         }
     }
 
-    /// 层投影的存活视图：[`Self::level`] ∩ 保留集。`wing ps` 的默认口径（`--all` 才用
-    /// [`Self::level`]）——那里的问题「今天在跑什么」本来就以存活为答案。
+    /// 层投影的存活视图：[`Self::level`] ∩ 保留集。`wing ps` 默认视图的**任务行**取自
+    /// 这里（`--all` 才用 [`Self::level`]）——那里的问题「今天在跑什么」本来就以存活为
+    /// 答案；它在任务行之上再并上「活跃的 sub」与「读者自己」（见 `cmd::ps::level_rows`）。
     ///
     /// 这里返回拥有型（`level` 借用）：它是 CLI 每次调用算一次的行集，多一次分配无妨；
     /// 面板那条热路径（每次按键）走 [`Self::level`] 的零分配切片。
@@ -344,11 +360,11 @@ pub fn build_forest(rows: &[TreeRow<'_>]) -> Vec<TreeEntry> {
 /// 「画成什么样」，与「留不留这一行」是两个问题。）
 ///
 /// 它是保留集的**种子**（`build` 里再并上 pin 与「有被保留的子」），只被
-/// [`Forest::level_live`] 消费。`wing ps` 的 `--flat` / `--tree` / `--json` 走的是
-/// 早先的行集（逐字兼容）：默认（无 `--all` / `--tag` / `--parent`）先丢掉
-/// `inactive`，`--tree` 因此是在剪过的集合上建森林——闭包不生效，被逐出的父不成行、
-/// 它的活子升成根；`--flat` / `--json` 干脆不建森林。默认的层视图不走那条路：它在
-/// 全集上建森林，过滤发生在投影之后。
+/// [`Forest::level_live`] 消费。`wing ps` 的 `--tree` / `--json` 走的是早先的行集
+/// （逐字兼容）：默认（无 `--all` / `--tag` / `--parent`）先丢掉 `inactive`，
+/// `--tree` 因此是在剪过的集合上建森林——闭包不生效，被逐出的父不成行、它的活子升成
+/// 根；`--json` 干脆不建森林。默认的层视图不走那条路：它在全集上建森林，过滤发生在
+/// 投影之后。
 fn is_live(status: Option<SessionStatus>) -> bool {
     status != Some(SessionStatus::Inactive)
 }
@@ -477,6 +493,46 @@ mod tests {
         parse_timestamp_micros(at).expect("fixture timestamp parses")
     }
 
+    /// 祖先链（父 → 根）与后代判定：三个消费面（`❯` 标记 / 侧栏 reveal / `wing ps`
+    /// 的「我派的」）共用这一份，所以链的形状本身就是契约。
+    #[test]
+    fn ancestors_walk_from_the_parent_to_the_root() {
+        let rows = [
+            row("root", None),
+            row("child", Some("root")),
+            row("grand", Some("child")),
+            row("orphan", Some("ghost")),
+        ];
+        let forest = Forest::build(&rows);
+        assert_eq!(
+            ids(&rows, &forest.ancestors(2).collect::<Vec<_>>()),
+            ["child", "root"]
+        );
+        assert_eq!(
+            ids(&rows, &forest.ancestors(1).collect::<Vec<_>>()),
+            ["root"]
+        );
+        assert!(forest.ancestors(0).next().is_none(), "根没有祖先");
+        // 幽灵父（不在集合里）断了链：孤儿与根一样没有祖先。
+        assert!(forest.ancestors(3).next().is_none());
+
+        assert!(forest.is_descendant_of(2, 0), "孙是根的后代");
+        assert!(forest.is_descendant_of(2, 1));
+        assert!(forest.is_descendant_of(1, 0));
+        assert!(!forest.is_descendant_of(0, 2), "严格：父不是子的后代");
+        assert!(!forest.is_descendant_of(1, 1), "自己不是自己的后代");
+        assert!(!forest.is_descendant_of(3, 0), "幽灵链不算血缘");
+    }
+
+    /// 环（只可能来自手改 metadata）不会让祖先链挂死：环上的节点升根，链为空。
+    #[test]
+    fn ancestors_terminate_on_a_cycle() {
+        let rows = [row("a", Some("b")), row("b", Some("a"))];
+        let forest = Forest::build(&rows);
+        assert!(forest.ancestors(0).next().is_none());
+        assert!(forest.ancestors(1).next().is_none());
+    }
+
     /// 从根层起递归收集各层的行（层序拼接 = 全序）。
     fn collect_levels<'a>(rows: &[TreeRow<'a>], forest: &Forest) -> Vec<&'a str> {
         fn walk<'a>(
@@ -504,7 +560,7 @@ mod tests {
         assert!(forest.level(None).is_empty());
         assert!(forest.level(Some("anything")).is_empty());
         assert_eq!(forest.parent_of(0), None);
-        assert_eq!(forest.crew(0), Crew::default());
+        assert_eq!(forest.subs(0), Subs::default());
     }
 
     #[test]
@@ -772,7 +828,7 @@ mod tests {
 
     #[test]
     fn a_working_row_does_not_buy_attention() {
-        // `working` 进 crew 计数，但不进排序键：一次长轮次不该把行顶到
+        // `working` 进 subs 计数，但不进排序键：一次长轮次不该把行顶到
         // 「有人等你」前面。
         let rows = [
             working(active(row("running", None), "2026-10-01T00:00:00")),
@@ -791,10 +847,10 @@ mod tests {
         assert_eq!(indices, [2, 0, 1]);
     }
 
-    // ── crew 聚合 ────────────────────────────────────────────────
+    // ── sub 聚合 ────────────────────────────────────────────────
 
     #[test]
-    fn crew_counts_every_descendant_including_inactive_ones() {
+    fn subs_count_every_descendant_including_inactive_ones() {
         let rows = [
             row("P", None),
             working(row("w1", Some("P"))),
@@ -804,8 +860,8 @@ mod tests {
         ];
         let forest = Forest::build(&rows);
         assert_eq!(
-            forest.crew(0),
-            Crew {
+            forest.subs(0),
+            Subs {
                 descendants: 4,
                 waiting: 1,
                 working: 1,
@@ -814,8 +870,8 @@ mod tests {
         );
         // 中间节点只数自己的后代。
         assert_eq!(
-            forest.crew(1),
-            Crew {
+            forest.subs(1),
+            Subs {
                 descendants: 1,
                 waiting: 1,
                 working: 0,
@@ -823,17 +879,17 @@ mod tests {
             }
         );
         // inactive 分支照样聚合（d1 → gd）。
-        assert_eq!(forest.crew(2).descendants, 1);
-        assert_eq!(forest.crew(2).waiting, 0);
+        assert_eq!(forest.subs(2).descendants, 1);
+        assert_eq!(forest.subs(2).waiting, 0);
     }
 
     #[test]
-    fn crew_of_a_leaf_is_empty_but_still_carries_its_activity() {
+    fn subs_of_a_leaf_is_empty_but_still_carries_its_activity() {
         let rows = [active(row("leaf", None), "2026-10-05T00:00:00")];
         let forest = Forest::build(&rows);
         assert_eq!(
-            forest.crew(0),
-            Crew {
+            forest.subs(0),
+            Subs {
                 descendants: 0,
                 waiting: 0,
                 working: 0,
@@ -841,11 +897,11 @@ mod tests {
             }
         );
         // 越界 = 空聚合（调用方只会传自己拿到的下标）。
-        assert_eq!(forest.crew(9), Crew::default());
+        assert_eq!(forest.subs(9), Subs::default());
     }
 
     #[test]
-    fn crew_activity_is_the_sort_key_and_ignores_unparsable_times() {
+    fn subs_activity_is_the_sort_key_and_ignores_unparsable_times() {
         let rows = [
             row("P", None),
             active(row("old", Some("P")), "2026-09-01T00:00:00"),
@@ -853,7 +909,7 @@ mod tests {
             active(row("garbage", Some("P")), "not-a-time"),
         ];
         let forest = Forest::build(&rows);
-        assert_eq!(forest.crew(0).activity, Some(micros("2026-10-01T00:00:00")));
+        assert_eq!(forest.subs(0).activity, Some(micros("2026-10-01T00:00:00")));
     }
 
     // ── 子树活跃的来源行 ────────────────────────────────────────
@@ -873,9 +929,9 @@ mod tests {
         // 父与中间节点都指向孙那一行（来源行跟着递归走，不是只比直接子）。
         assert_eq!(forest.activity_of(2), Some(3));
         assert_eq!(forest.activity_of(0), Some(3));
-        assert_eq!(forest.crew(2).activity, Some(micros("2026-10-05T00:00:00")));
-        assert_eq!(forest.crew(0).activity, Some(micros("2026-10-05T00:00:00")));
-        // 越界 = `None`（同 crew 的空聚合）。
+        assert_eq!(forest.subs(2).activity, Some(micros("2026-10-05T00:00:00")));
+        assert_eq!(forest.subs(0).activity, Some(micros("2026-10-05T00:00:00")));
+        // 越界 = `None`（同 subs 的空聚合）。
         assert_eq!(forest.activity_of(99), None);
     }
 
@@ -887,7 +943,7 @@ mod tests {
             row("child", Some("P")),
         ];
         let forest = Forest::build(&rows);
-        assert_eq!(forest.crew(0).activity, None);
+        assert_eq!(forest.subs(0).activity, None);
         assert_eq!(forest.activity_of(0), Some(0));
         assert_eq!(forest.activity_of(1), Some(1));
     }
@@ -902,7 +958,7 @@ mod tests {
             active(row("utc", Some("P")), "2026-10-31T08:21:49"),
         ];
         let forest = Forest::build(&rows);
-        assert_eq!(forest.crew(1).activity, forest.crew(2).activity);
+        assert_eq!(forest.subs(1).activity, forest.subs(2).activity);
         // 并列时取先算到的那一行（同深度按输入序兜底）：再构建一次也不漂移。
         assert_eq!(forest.activity_of(0), Some(1));
         assert_eq!(Forest::build(&rows).activity_of(0), Some(1));
@@ -1102,7 +1158,7 @@ mod tests {
                 .iter()
                 .position(|other| other.id == r.id)
                 .expect("fixture ids are unique");
-            assert_eq!(forward.crew(i), backward.crew(j), "crew of {}", r.id);
+            assert_eq!(forward.subs(i), backward.subs(j), "subs of {}", r.id);
         }
     }
 }
