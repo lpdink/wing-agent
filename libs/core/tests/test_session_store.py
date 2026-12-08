@@ -421,6 +421,18 @@ class TestIdResolution:
         assert store.resolve_stored_id("Player") is None
         assert sorted(p.name for p in (tmp_path / "sessions").iterdir()) == ["Team-Z"]
 
+    def test_exact_file_id_skips_inode_probes(self, tmp_path: Path, monkeypatch):
+        root = tmp_path / "sessions"
+        store = FileSessionStore(root)
+        store.save_metadata("target", SessionMetadata(session_name="x"))
+        monkeypatch.setattr("wing.store.file.os.listdir", lambda _: ["other", "target"])
+
+        def unexpected_probe(*_):
+            pytest.fail("An exact directory name needs no inode comparison")
+
+        monkeypatch.setattr("wing.store.file._is_same_entry", unexpected_probe)
+        assert store.resolve_stored_id("target") == "target"
+
     def test_file_resolve_sees_alias_on_this_filesystem(self, tmp_path: Path):
         """真实 FS 上的别名探针：不敏感（macOS/Windows）→ 返回真名；敏感 → None。"""
         root = tmp_path / "sessions"

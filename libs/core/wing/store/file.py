@@ -549,13 +549,14 @@ class FileSessionStore(SessionStore):
         """
         if not target.is_dir():
             return None
-        alias: str | None = None
-        for entry in parent.iterdir():
-            if entry.name == target.name:
-                return target.name
-            if alias is None and _is_same_entry(entry, target):
-                alias = entry.name
-        return alias
+        names = os.listdir(parent)
+        name = target.name
+        if name in names:
+            return name
+        for name in names:
+            if _is_same_entry(parent / name, target):
+                return name
+        return None
 
     def list_summaries(self) -> list[SessionSummary]:
         """列举 session（存在性判据：history.jsonl **或** 带标签的 metadata）。
