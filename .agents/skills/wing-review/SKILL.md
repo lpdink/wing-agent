@@ -7,7 +7,7 @@ tags: [review, headless, quality-gate]
 
 # Wing Review — 双视角独立审查
 
-改动已 commit 未 push → 同一轮并发派两个**不给任务背景**的审查员（正确性 / 架构）→ 读两份报告修一轮 → 你 push / 开 PR。多波次大任务的编排见 [wing-scheduler](../wing-scheduler/SKILL.md)。
+改动已 commit 未 push → 同一轮并发派两个**不给任务背景**的审查员（正确性 / 架构）→ 读两份报告修一轮 → 你 push / 开 PR。**只派一轮、两个角度**：修完 B/S 不请复审，返修也不重新派审查员。多波次大任务的编排见 [wing-scheduler](../wing-scheduler/SKILL.md)。
 
 ## 审查者契约（两个视角共用骨架）
 
@@ -33,7 +33,7 @@ tags: [review, headless, quality-gate]
 
 ## 派发与处置
 
-- 两个 `wing run` 同一轮发出（`--tools "Bash,Read,Glob,Grep,Write,Edit"`，`--tag reviewer-correctness` / `reviewer-arch`），随后 `wing wait "$SID_CORRECTNESS" "$SID_ARCH" --timeout 1800`（Bash timeout 1900）收口。报告落 worktree 之外、两份分开命名（`review_r<N>.md` / `review_arch_r<N>.md`）。
+- 两个 `wing run` 同一轮发出（`--tools "Bash,Read,Glob,Grep,Write,Edit"`，`--tag reviewer-correctness` / `reviewer-arch`），随后 `wing wait "$SID_CORRECTNESS" "$SID_ARCH" --timeout 1800`（Bash timeout 1900）收口。报告落 worktree 之外、两份分开命名（`review_r1.md` / `review_arch_r1.md`）。
 - 两份都读：B/S 必修（不修给明确理由写进汇报），N 自行判断；冲突优先级：用户既定决策 > 正确性 > 架构。
-- 修复追加说明性 commit；默认一轮不请复审。审查后 `git status --porcelain` 确认 worktree 未被弄脏。
+- 修复追加说明性 commit；**不请复审**——一轮就是终局，修完自己按报告逐条核对 B/S 是否落地。审查后 `git status --porcelain` 确认 worktree 未被弄脏。
 - push / 开 PR 仍是你的活。
