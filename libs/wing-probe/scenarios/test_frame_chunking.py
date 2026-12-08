@@ -21,10 +21,27 @@
 
 from __future__ import annotations
 
-import pytest
+import asyncio
+import json
+import socket
 
-from wing_probe import ChunkEnvelope, Driver, Frame, Probe, Turn, parse_envelope
-from wing_probe.driver.ws import ChunkLimits
+import pytest
+from _metrics_helpers import scrape_metrics
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+
+from wing_probe import (
+    ChunkEnvelope,
+    Driver,
+    DriverHttpError,
+    Frame,
+    GatewayWS,
+    Probe,
+    Turn,
+    parse_envelope,
+    ws_url,
+)
+from wing_probe.driver.ws import ChunkLimits, Delivery
 
 MODEL = "probe/frame-chunking"
 
@@ -186,5 +203,110 @@ async def test_oversized_replay_can_be_skipped_on_reconnect(probe: Probe) -> Non
         live.watch.assert_never("sync_session")
         assert not any(frame.chunk for frame in reconnected.frames.frames)
         assert not reconnected.websocket.closed
+    finally:
+        await reconnected.close()
+
+
+@pytest.mark.probe_env(models=[MODEL])
+@pytest.mark.timeout(60)
+@pytest.mark.asyncio
+async def test_slow_connection_is_recycled_while_live_streams_continue(
+    probe: Probe,
+) -> None:
+    left_text = "左🙂0123456789" * 30
+    right_text = "右🌙9876543210" * 30
+    probe.register(
+        MODEL,
+        Turn.of(text=LONG_TEXT, chunk=SSE_CHUNK_CHARS),
+        Turn.of(text=left_text, chunk=3, delay=0.001),
+        Turn.of(text=right_text, chunk=3, delay=0.001),
+    )
+    seed = await probe.session(model=MODEL)
+    await seed.chat("seed a large replay")
+    left = await probe.session(model=MODEL)
+    right = await probe.session(model=MODEL)
+    http = probe.driver_required.http
+    url = f"{ws_url(probe.env.gateway_url)}?client_id=slow-probe"
+
+    async with connect(
+        url, proxy=None, compression=None, max_size=None, close_timeout=2
+    ) as slow:
+        assert json.loads(await slow.recv())["client_id"] == "slow-probe"
+        transport = slow.transport
+        tcp = transport.get_extra_info("socket")
+        receive_buffer = tcp.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16_384)
+        transport.pause_reading()
+        try:
+            await http.subscribe(seed.session_id, "slow-probe")
+            left_id = await left.send("start the first stream")
+            await left.watch.expect("text", where={"request_id": left_id})
+            right_id = await right.send("start the second stream")
+            assert (await http.health())["status"] == "ok"
+
+            # Each subscription requests a fresh replay above 8 MiB. Keep the
+            # socket unread until its pending events exceed the 128 MiB limit.
+            for _ in range(20):
+                try:
+                    await http.subscribe(seed.session_id, "slow-probe")
+                except DriverHttpError as err:
+                    assert err.status == 400
+                    assert err.call.response["detail"] == "client not connected"
+                    break
+            metrics = await scrape_metrics(http)
+            assert (
+                metrics.value(
+                    "wing_ws_clients_recycled_total", reason="backlog_exceeded"
+                )
+                == 1
+            )
+        finally:
+            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
+            transport.resume_reading()
+
+        async with asyncio.timeout(10):
+            with pytest.raises(ConnectionClosed) as closed:
+                while True:
+                    await slow.recv()
+        assert closed.value.rcvd is not None
+        assert closed.value.rcvd.code == 1013
+        assert closed.value.rcvd.reason == "slow consumer"
+
+    for session, request_id, text in (
+        (left, left_id, left_text),
+        (right, right_id, right_text),
+    ):
+        result = await session.watch.expect(
+            "turn_result", where={"request_id": request_id}
+        )
+        assert result.data.get("result") == text, result.data
+        assert [
+            event.data["content"]
+            for event in session.watch.events("text")
+            if event.data["request_id"] == request_id
+        ] == [text[start : start + 3] for start in range(0, len(text), 3)]
+        session.watch.assert_never("error")
+
+    await http.unsubscribe(seed.session_id, probe.driver_required.client_id)
+    assert (await http.release_session(seed.session_id))["released"] is True
+
+    ready = asyncio.Event()
+
+    def receive(
+        session_id: str | None, event_type: str, data: dict, delivery: Delivery
+    ) -> None:
+        if event_type == "session_init" and session_id == left.session_id:
+            ready.set()
+
+    reconnected = await GatewayWS.connect(url, handler=receive)
+    try:
+        reply = await http.request(
+            "POST",
+            "/api/session/subscribe",
+            body={"session_id": left.session_id, "replay": False},
+            headers={"X-Client-Id": reconnected.client_id},
+        )
+        assert reply == {"ok": True}
+        await asyncio.wait_for(ready.wait(), timeout=5)
     finally:
         await reconnected.close()

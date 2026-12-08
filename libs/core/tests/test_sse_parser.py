@@ -1,6 +1,7 @@
 # tests/test_sse_parser.py
 """SSE 解析器单元测试。"""
 
+import httpx
 import pytest
 
 from wing.provider.transport import (
@@ -91,15 +92,14 @@ class TestSSEParser:
 
 class TestParseSSEStream:
     @staticmethod
-    async def _lines_from(lines: list[str]):
-        for line in lines:
-            yield line
+    async def _chunks_from(lines: list[str]):
+        yield "\n".join(lines) + "\n"
 
     @pytest.mark.asyncio
     async def test_standard_stream(self):
         lines = ['data: {"a":1}', "", 'data: {"b":2}', "", "data: [DONE]", ""]
         events = []
-        async for event in parse_sse_stream(self._lines_from(lines)):
+        async for event in parse_sse_stream(self._chunks_from(lines)):
             events.append(event)
         assert len(events) == 2
         assert events[0].data == '{"a":1}'
@@ -109,7 +109,7 @@ class TestParseSSEStream:
     async def test_done_terminates(self):
         lines = ["data: [DONE]", "", 'data: {"after":true}', ""]
         events = []
-        async for event in parse_sse_stream(self._lines_from(lines)):
+        async for event in parse_sse_stream(self._chunks_from(lines)):
             events.append(event)
         assert len(events) == 0
 
@@ -117,7 +117,7 @@ class TestParseSSEStream:
     async def test_keepalive_skipped(self):
         lines = [": ping", "", 'data: {"x":1}', ""]
         events = []
-        async for event in parse_sse_stream(self._lines_from(lines)):
+        async for event in parse_sse_stream(self._chunks_from(lines)):
             events.append(event)
         assert len(events) == 1
         assert events[0].data == '{"x":1}'
@@ -136,12 +136,42 @@ class TestParseSSEStream:
             "",
         ]
         events = []
-        async for event in parse_sse_stream(self._lines_from(lines)):
+        async for event in parse_sse_stream(self._chunks_from(lines)):
             events.append(event)
         assert len(events) == 3
         assert events[0].event == "content_block_start"
         assert events[1].event == "content_block_delta"
         assert events[2].event == "message_stop"
+
+    @pytest.mark.asyncio
+    async def test_batched_decode_matches_httpx_line_boundaries(self):
+        class ResponseBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for part in parts:
+                    yield part
+
+        # Split UTF-8, CRLF, multiline data, and a final bare CR. Multiple
+        # lines share one read while some reads produce no complete lines.
+        utf8 = "雨🙂".encode()
+        parts = [
+            b": heartbeat\r",
+            b"\nevent: example\r\ndata: " + utf8[:2],
+            utf8[2:5],
+            utf8[5:] + b"\r\ndata: second\r\n\r",
+            b"\ndata: last\n\r",
+        ]
+        baseline = httpx.Response(200, stream=ResponseBody())
+        parser = SSEParser()
+        expected = []
+        async for line in baseline.aiter_lines():
+            if (event := parser.feed(line)) is not None:
+                expected.append(event)
+        assert expected == [SSEEvent("example", "雨🙂\nsecond"), SSEEvent(data="last")]
+
+        batched = httpx.Response(200, stream=ResponseBody())
+        assert [
+            event async for event in parse_sse_stream(batched.aiter_text())
+        ] == expected
 
 
 class TestParseJsonEvent:

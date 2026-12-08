@@ -37,7 +37,7 @@ from wing.provider.transport import (
     ProviderHTTPError,
     ProviderStreamError,
     await_post,
-    lines_with_idle_timeout,
+    parse_sse_stream,
 )
 from wing.runtime import WingRuntime, _metrics_identity
 from wing.schema import LLMResponse, LLMRetryStage, TextBlock, ToolCall
@@ -463,7 +463,7 @@ async def test_transport_marks_builtin_timeout_at_raise_sites():
         raise TimeoutError("request failed")
 
     async def lines():
-        yield "first line"
+        yield "data: first line\n\n"
         raise TimeoutError("read failed")
 
     with pytest.raises(TimeoutError) as total:
@@ -471,8 +471,8 @@ async def test_transport_marks_builtin_timeout_at_raise_sites():
     assert type(total.value) is TimeoutError
     assert classify_llm_error(total.value) == "total_timeout"
 
-    stream = lines_with_idle_timeout(lines())
-    assert await anext(stream) == "first line"
+    stream = parse_sse_stream(lines())
+    assert (await anext(stream)).data == "first line"
     with pytest.raises(TimeoutError) as idle:
         await anext(stream)
     assert type(idle.value) is TimeoutError

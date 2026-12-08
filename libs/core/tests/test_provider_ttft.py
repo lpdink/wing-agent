@@ -66,11 +66,11 @@ class _FakeResponse:
         self._clock = clock
         self.headers = {"request-id": "ttft-rid", "x-request-id": "ttft-rid"}
 
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for delay, line in self._lines:
             if delay:
                 self._clock.advance(delay)
-            yield line
+            yield line + "\n"
 
     async def aclose(self) -> None:
         pass

@@ -467,6 +467,34 @@ class TestChunkedDelivery:
         finally:
             blocked.set()
 
+    async def test_drain_gives_other_tasks_a_turn_and_keeps_fragments_adjacent(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr("wing.gateway.frames.SOFT_LIMIT_BYTES", 300)
+        monkeypatch.setattr("wing.gateway.server.EVENT_DRAIN_SLICE_SECONDS", 0)
+        server = _make_server()
+        stub = _RecordingWs()
+        ws = _as_ws(stub)
+        _register(server, ws)
+        server._on_event(_notice("a" * 800))
+        server._on_event(_notice("b" * 800))
+        frames_at_yield: list[str] = []
+        asyncio.get_running_loop().call_soon(lambda: frames_at_yield.extend(stub.sent))
+        try:
+            await wait_until_async(lambda: server._event_senders[ws].pending_bytes == 0)
+            first = [json.loads(frame) for frame in frames_at_yield]
+            second = [json.loads(frame) for frame in stub.sent[len(first) :]]
+            assert len(first) >= 2 and len(second) >= 2
+            assert [frame["index"] for frame in first] == list(range(first[0]["count"]))
+            assert [frame["index"] for frame in second] == list(
+                range(second[0]["count"])
+            )
+            assert {frame["id"] for frame in first} == {first[0]["id"]}
+            assert {frame["id"] for frame in second} == {second[0]["id"]}
+            assert first[0]["id"] != second[0]["id"]
+        finally:
+            await server.drop_client(ws, reason="test complete")
+
     async def test_small_events_keep_the_single_frame_path(self):
         """小事件必须与既有实现逐字节一致（不包装、不切分）。"""
         server = _make_server()

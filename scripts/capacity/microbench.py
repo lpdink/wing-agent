@@ -58,10 +58,7 @@ import httpx
 from wing.event import EventTarget, TextEvent, ToolCallResultEvent, WingEvent, wire_dump
 from wing.event_bus import event_bus
 from wing.gateway.frames import build_frames
-from wing.provider.transport import (
-    lines_with_idle_timeout,
-    parse_sse_stream,
-)
+from wing.provider.transport import parse_sse_stream
 
 # ── 目标档与常量 ──────────────────────────────────────────────
 
@@ -279,9 +276,8 @@ class SseFarm:
 # ── read：读取路径的每帧成本 ──────────────────────────────────
 
 
-#: 现状链（与 `provider/openai/provider.py` 的泵同形）：
-#: `aiter_lines()` → `lines_with_idle_timeout`（每行一次 `wait_for`）→ `parse_sse_stream`。
-#: 读次数靠临时替换实例方法 `aiter_raw` 统计（httpx 的三层解码都经它取字节）；
+#: 生产链：`aiter_text()` → `parse_sse_stream`，按批次分行并处理闲置超时。
+#: 读次数靠临时替换实例方法 `aiter_raw` 统计；
 #: 只多一层空 async generator（0.06 µs/读），对读数的影响 < 0.5%。
 async def _consume_chain(resp: httpx.Response, reads: dict[str, int]) -> int:
     original = resp.aiter_raw
@@ -297,7 +293,7 @@ async def _consume_chain(resp: httpx.Response, reads: dict[str, int]) -> int:
     resp.aiter_raw = counted  # type: ignore[method-assign]
     events = 0
     async for _event in parse_sse_stream(
-        lines_with_idle_timeout(resp.aiter_lines(), context="capacity-microbench")
+        resp.aiter_text(), context="capacity-microbench"
     ):
         events += 1
     return events
@@ -743,15 +739,15 @@ if __name__ == "__main__":
     main()
 '''
 
-#: 与 `GatewayServer._send_text` 同形的有界等待。
+#: 基线网关的单帧写超时。
 WRITE_TIMEOUT_S = 60.0
 
 
 async def _egress_once(events: int, coalesce: int) -> float:
     """起一个真 uvicorn + starlette WS，把 `events` 个事件推给子进程里的接收端。
 
-    `coalesce=1` 是现状：每事件一次 `create_task` + 一次 `wait_for(send_text)`。
-    `coalesce=M` 把 M 个事件合成一帧 —— 这条杠杆的上限就在这两档之差里。
+    `coalesce=1` 复现基线的每帧 `create_task` + `wait_for(send_text)`。
+    `coalesce=M` 把 M 个事件合成一帧，用于估算合帧上限。
     """
     import uvicorn
     from starlette.applications import Starlette

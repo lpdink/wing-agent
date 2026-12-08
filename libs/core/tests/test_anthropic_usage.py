@@ -21,7 +21,7 @@ from wing.provider.anthropic.provider import AnthropicProvider
 
 
 class _FakeResponse:
-    """伪造 httpx 流式响应：headers + aiter_lines + aclose。"""
+    """伪造 httpx 流式响应：headers + aiter_text + aclose。"""
 
     is_error = False
 
@@ -32,9 +32,9 @@ class _FakeResponse:
     def raise_for_status(self) -> None:
         pass
 
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for line in self._lines:
-            yield line
+            yield line + "\n"
 
     async def aclose(self) -> None:
         pass

@@ -1,16 +1,4 @@
-"""流式响应体闲置超时契约（`lines_with_idle_timeout`，120s 硬编码阈值）。
-
-背景（2026-09-13 实测）：响应头秒回之后上游 12.6 分钟一个字节都不发，而
-`timeout_first_chunk` 只包住等响应头、`parse_sse_stream(resp.aiter_lines())`
-没有任何应用层超时——唯一兜底是 httpx 的 `read=1200s`，只要上游偶发吐字节
-就永不触发。turn 因此无界挂在 reasoning 中间。
-
-本文件钉死：
-- 闲置判定的语义（读取间隔，而不是总时长）；
-- 超时抛内建 `TimeoutError`（交由既有 with_retry，不另写重试）；
-- 两个 provider 都经共享 helper 读取响应体（同构）；
-- 「停滞 → 重试」在真实 provider 路径上可自愈。
-"""
+"""Streaming response body deadlines and their provider retry behavior."""
 
 from __future__ import annotations
 
@@ -22,75 +10,71 @@ import pytest
 from wing.config import ProviderConfig
 from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.openai.provider import OpenAICompatProvider
-from wing.provider.transport import STREAM_IDLE_TIMEOUT, lines_with_idle_timeout
+from wing.provider.transport import STREAM_IDLE_TIMEOUT, parse_sse_stream
 
-# 测试阈值：毫秒级，绝不真的等 120 秒。
 FAST = 0.05
 
 
-def _lines(items: list[str]):
-    """普通（不阻塞）的行来源。"""
-
-    async def gen():
-        for item in items:
-            yield item
-
-    return gen()
-
-
-def _stalling_lines(first: list[str]):
-    """先给出 `first` 行，然后永久挂起（模拟"响应头已到、再无一字节"）。"""
-
-    async def gen():
-        for item in first:
-            yield item
-        await asyncio.Event().wait()  # 永不 set：停滞
-
-    return gen()
-
-
-class TestLinesWithIdleTimeout:
+class TestStreamIdleTimeout:
+    @pytest.mark.timeout(10)
     @pytest.mark.asyncio
-    async def test_passthrough_and_normal_eof(self):
-        got = [line async for line in lines_with_idle_timeout(_lines(["a", "b"]))]
-        assert got == ["a", "b"]
+    async def test_partial_line_does_not_extend_timeout(self):
+        async def chunks():
+            yield "data: incomplete"
+            while True:
+                await asyncio.sleep(FAST / 5)
+                yield " still incomplete"
 
-    @pytest.mark.timeout(10)  # 回归（缺闲置超时）会挂起，而不是失败
-    @pytest.mark.asyncio
-    async def test_stall_raises_builtin_timeout_error(self):
-        stream = lines_with_idle_timeout(
-            _stalling_lines(["a"]), timeout=FAST, context="openai_compat test-model"
-        )
-        assert await anext(stream) == "a"
-        with pytest.raises(TimeoutError) as err:
+        stream = parse_sse_stream(chunks(), timeout=FAST, context="test model")
+        with pytest.raises(TimeoutError, match="test model stalled") as err:
             await anext(stream)
-        # 文案必须说清"谁在什么之后停滞"——现场那条空消息异常的反面。
-        text = str(err.value)
-        assert "openai_compat test-model" in text
-        assert "stalled" in text
+        assert err.value.__dict__["error_class"] == "stream_idle"
         await stream.aclose()
 
     @pytest.mark.asyncio
-    async def test_slow_but_alive_stream_is_not_killed(self):
-        """判据是**读取间隔**而非总时长：持续吐字节的慢流不触发。"""
+    async def test_complete_heartbeat_lines_extend_timeout(self):
+        async def chunks():
+            for _ in range(5):
+                await asyncio.sleep(FAST / 3)
+                yield ": heartbeat\n"
+            yield "data: ready\n\n"
 
-        async def gen():
-            for i in range(5):
-                await asyncio.sleep(FAST / 5)
-                yield f"line-{i}"
-
-        got = [line async for line in lines_with_idle_timeout(gen(), timeout=FAST)]
-        assert got == [f"line-{i}" for i in range(5)]
+        assert [
+            event.data async for event in parse_sse_stream(chunks(), timeout=FAST)
+        ] == ["ready"]
 
     @pytest.mark.asyncio
-    async def test_aclose_after_timeout_is_safe(self):
-        stream = lines_with_idle_timeout(_stalling_lines([]), timeout=FAST)
-        with pytest.raises(TimeoutError):
-            await anext(stream)
-        await stream.aclose()  # 幂等：超时后上游可能仍在读
+    async def test_consumer_pause_is_outside_the_idle_timeout(self):
+        async def chunks():
+            yield "data: first\n\ndata: second\n\n"
+            yield "data: third\n\n"
+
+        stream = parse_sse_stream(chunks(), timeout=FAST)
+        assert (await anext(stream)).data == "first"
+        await asyncio.sleep(FAST * 2)
+        assert [event.data async for event in stream] == ["second", "third"]
+
+    @pytest.mark.asyncio
+    async def test_external_cancellation_is_not_an_idle_timeout(self):
+        reading = asyncio.Event()
+        released = asyncio.Event()
+
+        async def chunks():
+            try:
+                yield "data: incomplete"
+                reading.set()
+                await asyncio.Event().wait()
+            finally:
+                released.set()
+
+        read = asyncio.ensure_future(anext(parse_sse_stream(chunks())))
+        await reading.wait()
+        read.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await read
+        assert released.is_set()
 
     def test_default_threshold_is_120s(self):
-        """阈值硬编码 120s（无配置项）——本 change 的决策。"""
         assert STREAM_IDLE_TIMEOUT == 120.0
 
 
@@ -100,7 +84,7 @@ class TestLinesWithIdleTimeout:
 
 
 class _FakeResponse:
-    """伪造 httpx 流式响应：headers + aiter_lines + aclose。"""
+    """伪造 httpx 流式响应：headers + aiter_text + aclose。"""
 
     is_error = False
 
@@ -110,9 +94,8 @@ class _FakeResponse:
         self.headers = {"x-request-id": "req", "request-id": "req"}
         self.closed = False
 
-    async def aiter_lines(self):
-        for item in self._items:
-            yield item
+    async def aiter_text(self):
+        yield "\n".join(self._items) + "\n"
         if self._stall:
             await asyncio.Event().wait()
 
