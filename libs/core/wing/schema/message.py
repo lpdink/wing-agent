@@ -402,32 +402,36 @@ class Message(ChainNode):
             parts.append(f"tool_calls=[{', '.join(tc_strs)}]")
         return f"Message({' '.join(parts)})"
 
-    def text_estimate_key(self) -> tuple[str, str] | None:
-        """Return the complete scoring inputs for large plain-text messages.
+    def text_estimate_key(self, min_chars: int) -> tuple[str, str] | None:
+        """Return the complete scoring inputs for eligible plain-text messages.
 
         Keep this in sync with ``__repr__`` and ``TokenCounter.estimate_message``.
         Read the current content on every lookup so block edits and replacements
         pick up the new value. The normal estimator handles all other messages.
         """
-        if (
-            type(self) is not Message
-            or type(self.role) is not str
-            or self.media
-            or self.tool_call_id
-        ):
+        if type(self) is not Message:
+            return None
+        role = self.role
+        if type(role) is not str:
             return None
         blocks = self.content_blocks
-        if self.role == "assistant":
+        if role == "assistant":
             if not blocks or len(blocks) != 1 or type(blocks[0]) is not TextBlock:
                 return None
             content = blocks[0].text
         else:
-            if blocks or self._tool_calls:
+            if blocks:
                 return None
             content = self._content
-        if type(content) is not str or len(content) < 256:
+        if type(content) is not str or len(content) < min_chars:
             return None
-        return self.role, content
+        if (
+            self.media
+            or self.tool_call_id
+            or (role != "assistant" and self._tool_calls)
+        ):
+            return None
+        return role, content
 
     def estimate_tokens(self) -> int:
         """Estimate token count from string representation.

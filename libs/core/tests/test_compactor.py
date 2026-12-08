@@ -7,6 +7,7 @@ from sys import getsizeof
 from typing import AsyncIterator
 
 import pytest
+from pydantic import TypeAdapter
 
 from _support import default_compactor, make_cm
 from wing.context import Compactor, pick_cut, resolve_context_tokens
@@ -264,6 +265,25 @@ def test_window_estimates_bound_retained_text_and_drop_old_inputs():
     window = messages[:1]
     assert compactor.context_tokens(window) == resolve_context_tokens(window)
     assert set(compactor._text_estimates) == {("user", messages[0].content)}
+
+
+def test_window_estimates_reserve_space_for_unicode_serialization():
+    compactor = default_compactor()
+    texts = ("中" * 40_000, "界" * 40_000, "字" * 120_000)
+    messages = [Message(role="user", content=text) for text in texts]
+    expected = compactor.context_tokens(messages)
+    assert set(compactor._text_estimates) == {("user", text) for text in texts[:2]}
+
+    serializer = TypeAdapter(str)
+    for text in texts:
+        serializer.dump_json(text)
+
+    assert sum(getsizeof(text) for _, text in compactor._text_estimates) <= 512 * 1024
+    assert (
+        compactor.context_tokens(messages)
+        == resolve_context_tokens(messages)
+        == expected
+    )
 
 
 # ===================================================================

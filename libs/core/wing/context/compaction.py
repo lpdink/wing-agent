@@ -314,6 +314,7 @@ def _resolve_context_tokens(
     return estimate_window(messages)
 
 
+_TEXT_ESTIMATE_MIN_CHARS = 256
 _TEXT_ESTIMATE_MAX_ENTRIES = 128
 _TEXT_ESTIMATE_MAX_BYTES = 512 * 1024
 
@@ -409,7 +410,7 @@ class Compactor:
 
         def estimate(message: Message) -> int:
             nonlocal retained_bytes
-            key = Message.text_estimate_key(message)
+            key = Message.text_estimate_key(message, _TEXT_ESTIMATE_MIN_CHARS)
             if key is None:
                 return message.estimate_tokens()
 
@@ -421,7 +422,11 @@ class Compactor:
                 tokens = message.estimate_tokens()
 
             if len(current) < _TEXT_ESTIMATE_MAX_ENTRIES:
-                size = getsizeof(key[1])
+                text = key[1]
+                size = getsizeof(text)
+                if not text.isascii():
+                    # Serializers can attach a UTF-8 buffer to a Unicode string.
+                    size += 4 * len(text) + 1
                 if retained_bytes + size <= _TEXT_ESTIMATE_MAX_BYTES:
                     current[key] = tokens
                     retained_bytes += size
