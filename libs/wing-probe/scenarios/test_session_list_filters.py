@@ -317,6 +317,31 @@ async def test_active_filters_skip_a_symlink_loop(probe: Probe) -> None:
     assert await _list(http, status="waiting") == []
 
 
+@pytest.mark.probe_env(models=[FILTER_MODEL])
+@pytest.mark.asyncio
+async def test_active_filters_keep_memory_if_file_root_is_unavailable(
+    probe: Probe,
+) -> None:
+    probe.register(
+        FILTER_MODEL, Turn.of(text="file reply"), Turn.of(text="memory reply")
+    )
+    for backend in ("file", "memory"):
+        session = await probe.session(model=FILTER_MODEL, backend=backend)
+        await session.chat(f"{backend} turn")
+    root = probe.env.sessions_path
+    moved = root.with_name("moved-sessions")
+    root.rename(moved)
+    root.symlink_to(root.name, target_is_directory=True)
+    try:
+        http = probe.driver_required.http
+        full = await _list(http)
+        assert _ids(full) == [session.session_id]
+        assert await _list(http, status=ACTIVE_STATUSES) == full
+    finally:
+        root.unlink()
+        moved.rename(root)
+
+
 @pytest.mark.probe_env(models=[RAIL_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio

@@ -432,6 +432,32 @@ class TestListSessionFilters:
         assert _ids_filtered(sm, statuses={"inactive"}) == [_sid("disk-only")]
         assert _ids_filtered(sm, statuses={"working"}) == [_sid("live-working")]
 
+    @pytest.mark.parametrize("root_failure", ["symlink_loop", "not_directory"])
+    def test_active_filter_keeps_memory_when_file_root_is_unavailable(
+        self, tmp_path: Path, root_failure: str
+    ):
+        from wing.store import MemorySessionStore, SessionMetadata
+
+        sessions_path = tmp_path / "data" / "sessions"
+        _write_session_dir(sessions_path, "file-session", "2025-03-01T00:00:00")
+        sm = _make_manager(sessions_path)
+        memory_store = MemorySessionStore()
+        sm._stores["memory"] = memory_store
+        memory_store.save_metadata("memory-session", SessionMetadata(tags=["live"]))
+        _mark_active(sm, "file-session")
+        _mark_active(sm, "memory-session")
+        sm._sessions["memory-session"].store = memory_store
+        if root_failure == "symlink_loop":
+            sessions_path.rename(sessions_path.with_name("moved"))
+            sessions_path.symlink_to(sessions_path.name, target_is_directory=True)
+        else:
+            parent = sessions_path.parent
+            parent.rename(parent.with_name("moved"))
+            parent.touch()
+
+        assert _ids(sm) == ["memory-session"]
+        assert _ids_filtered(sm, statuses={"idle"}) == ["memory-session"]
+
     def test_active_filter_reads_only_workset_summaries(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):

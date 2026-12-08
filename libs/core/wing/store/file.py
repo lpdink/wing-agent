@@ -589,7 +589,7 @@ class FileSessionStore(SessionStore):
 
     def read_summaries_for_ids(self, session_ids: Set[str]) -> Iterator[SessionSummary]:
         valid_ids = {validate_session_id(session_id) for session_id in session_ids}
-        if not valid_ids:
+        if not valid_ids or not self._root.exists():
             return
         # 文件系统可能按别名打开目录。枚举真实名字并沿用全量列表的目录判据。
         try:
