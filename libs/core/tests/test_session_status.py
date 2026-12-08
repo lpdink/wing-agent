@@ -403,7 +403,7 @@ class TestListSessionFilters:
     """列表的子集过滤（`/api/session/list` 的 `status` / `tag` 参数）。
 
     契约：过滤结果是**全量列表的子序列**（同样的行、同样的相对顺序，只是少了几行）
-    ——调用方可以按"全量 + 谓词"理解它；服务端聚合成本与不过滤时相同。
+    ——调用方可以按"全量 + 谓词"理解它。
     """
 
     def _sm(self, tmp_path: Path):
@@ -430,6 +430,33 @@ class TestListSessionFilters:
         ]
         assert _ids_filtered(sm, statuses={"inactive"}) == [_sid("disk-only")]
         assert _ids_filtered(sm, statuses={"working"}) == [_sid("live-working")]
+
+    def test_active_filter_reads_only_workset_summaries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from unittest.mock import Mock, call
+
+        sm = self._sm(tmp_path)
+        store = sm._stores["file"]
+        list_summaries = Mock(wraps=store.list_summaries)
+        read_summary = Mock(wraps=store.read_summary)
+        monkeypatch.setattr(store, "list_summaries", list_summaries)
+        monkeypatch.setattr(store, "read_summary", read_summary)
+
+        live_ids = [_sid("live-idle"), _sid("live-working")]
+        cold_id = _sid("disk-only")
+        assert _ids_filtered(sm, statuses={"idle", "working", "waiting"}) == live_ids
+        list_summaries.assert_not_called()
+        assert read_summary.call_count == len(live_ids)
+        read_summary.assert_has_calls([call(sid) for sid in live_ids], any_order=True)
+
+        read_summary.reset_mock()
+        assert _ids_filtered(sm, statuses={"idle", "working", "inactive"}) == [
+            *live_ids,
+            cold_id,
+        ]
+        list_summaries.assert_called_once_with()
+        read_summary.assert_any_call(cold_id)
 
     def test_empty_status_set_matches_nothing(self, tmp_path: Path):
         # "" 与 None 是两回事：空集合是谓词本身的语义（无行），None 才是不过滤。
