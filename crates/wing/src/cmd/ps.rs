@@ -75,8 +75,8 @@ use super::usage;
 /// sub 行在 SESSION ID 列里的前缀：一行是「某人的 sub」，不是一棵任务树。
 const SUB_PREFIX: &str = "↳ ";
 
-/// 读者自己那一行的标记（紧跟 SESSION ID）。
-const ME_MARK: &str = " ->you";
+/// 读者自己那一行在 `ME` 列里的标记。
+const ME_MARK: &str = "->you";
 
 /// Entry point for `wing ps`.
 pub async fn run_ps(
@@ -441,8 +441,8 @@ fn level_rows<'a>(sessions: &'a [SessionInfo], view: &View<'_>) -> LevelRows<'a>
                 selected[entry.index] = true;
             }
         }
-        // 读者自己那一行永远在（它可能 inactive / 不在默认行集里，但「我在哪」是 ps 的
-        // 第一个问题）。
+        // 读者自己那一行只要在本次列表里就一定成行（它可能 inactive / 不在默认行集里，
+        // 但「我在哪」是 ps 的第一个问题）。网关的可见性规则先剔掉的会话这里救不回来。
         if let Some(index) = me_index {
             selected[index] = true;
         }
@@ -631,9 +631,10 @@ async fn fetch_session_info(
 /// the widest `prefix + id` sets the column and the engine keeps every framed
 /// row at the same display width.
 ///
-/// The reader's own row (`me`) is marked inside the same cell with `->you`:
-/// the first row of an agent's `wing ps` is itself, and the arrow is what says
-/// so.
+/// The reader's own row (`me`) is marked in a trailing `ME` column (`->you`),
+/// which exists only while that row is on screen. It is deliberately **not**
+/// inside the SESSION ID cell: that cell is the copy handle (it matches ids
+/// exactly), and the reader is the one most likely to copy it.
 ///
 /// MODEL is the model's display name (gateway config) with the call name / id
 /// as fallback; it is a short label rather than prose, so it classifies as
@@ -653,6 +654,8 @@ fn format_sessions_table(
     now: NaiveDateTime,
 ) -> String {
     let show_subs = subs_total(rows) > 0;
+    // 读者自己那一行在屏上时才开 `ME` 列：没有它就没有可标的东西。
+    let show_me = me.is_some_and(|me| rows.iter().any(|row| row.session.id == me));
     let mut columns = vec![
         // The id is the copyable handle and only matches exactly — it must
         // never be truncated, even on a narrow terminal (the table overflows
@@ -667,12 +670,15 @@ fn format_sessions_table(
     if show_subs {
         columns.push(PlainColumn::new("SUB", ColumnKind::Compact));
     }
+    if show_me {
+        columns.push(PlainColumn::new("ME", ColumnKind::Compact));
+    }
     let table_rows = rows
         .iter()
         .map(|row| {
             let session = row.session;
             let mut cells = vec![
-                PlainCell::styled(id_text(row, me), Style::new().fg(palette.tool_result)),
+                PlainCell::styled(id_text(row), Style::new().fg(palette.tool_result)),
                 PlainCell::styled(
                     session.status.clone(),
                     status_style(&session.status, palette),
@@ -696,6 +702,16 @@ fn format_sessions_table(
                     Style::new().fg(palette.tool_result),
                 ));
             }
+            if show_me {
+                cells.push(PlainCell::styled(
+                    if me == Some(session.id.as_str()) {
+                        ME_MARK
+                    } else {
+                        ""
+                    },
+                    Style::new().fg(palette.accent),
+                ));
+            }
             cells
         })
         .collect();
@@ -707,16 +723,10 @@ fn format_sessions_table(
     common::render_table(&table, palette, out)
 }
 
-/// SESSION ID 单元格：前缀（`↳` / 森林）+ id，读者自己那一行再缀 `->you`。
-///
-/// 「我是谁」是 ps 读起来的第一个问题，所以标记与 id 同一格——它是这一行的身份，
-/// 不是另一列的数据。
-fn id_text(row: &SessionRow<'_>, me: Option<&str>) -> String {
-    let mut text = format!("{}{}", row.prefix, row.session.id);
-    if me == Some(row.session.id.as_str()) {
-        text.push_str(ME_MARK);
-    }
-    text
+/// SESSION ID 单元格：前缀（`↳` / 森林）+ id，一个字节都不多——这一格是逐字复制的
+/// 句柄（`wing tail/info/wait` 都要完整 id），标记另立 `ME` 列。
+fn id_text(row: &SessionRow<'_>) -> String {
+    format!("{}{}", row.prefix, row.session.id)
 }
 
 /// `SUB` 列的后代总数（= 该列之和）：列出现与否读这一个数。它数的是**全部**后代
@@ -2122,7 +2132,16 @@ mod tests {
             &palette,
             &out,
         );
-        assert!(text.contains("me ->you"), "{text}");
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("me"))
+            .expect("reader row");
+        assert!(row.contains("->you"), "{text}");
+        assert_eq!(
+            row.split("  ").next().map(str::trim),
+            Some("me"),
+            "标记不在 id 格里：{text}"
+        );
         assert!(!text.contains("`--parent <sid>`"), "不打汇总：{text}");
     }
 
@@ -2455,11 +2474,14 @@ mod tests {
             "agent shell 不画框线：\n{text}"
         );
         assert!(text.starts_with("SESSION ID"), "header 仍在：\n{text}");
-        // 自己第一行、带箭头；活跃的 sub 第二行、带 `↳`。
+        // 自己第一行、`ME` 列里带箭头；活跃的 sub 第二行、带 `↳`。
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[1].starts_with("me"), "{text}");
         assert!(lines[1].contains("->you"), "{text}");
         assert!(lines[2].contains("↳ my-kid"), "{text}");
+        // id 格仍然是逐字句柄：标记不在里面（复制走 `--json` / 这一格）。
+        let cells: Vec<&str> = lines[1].split("  ").collect();
+        assert_eq!(cells[0].trim(), "me", "SESSION ID 格里只有 id：{text}");
         // 列对齐：每一行都不带行尾补白，宽度不超预算。
         for line in &lines {
             assert_eq!(*line, line.trim_end(), "行尾不该有补白：{line:?}");
@@ -2505,7 +2527,12 @@ mod tests {
             &out,
         );
         assert!(text.starts_with('┏'), "{text}");
-        assert!(text.contains("me ->you"), "{text}");
+        let row = text
+            .lines()
+            .find(|line| line.contains("me"))
+            .expect("reader row");
+        assert!(row.contains("->you"), "{text}");
+        assert_eq!(row_cells(row)[0], "me", "标记不在 id 格里：{text}");
     }
 
     /// 一行都没有（全都不在内存）时的出口：一句话，不是空表。

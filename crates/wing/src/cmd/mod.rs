@@ -275,7 +275,8 @@ pub enum Command {
         /// In the default (task) view this widens which tasks appear — rows
         /// stay folded into their task, and sub-agents are listed only while
         /// active. Pinned sessions are shown even without this flag (pin means
-        /// "keep this one in sight").
+        /// "keep this one in sight"): they rank after every active row but
+        /// before the idle ones — only `--json` floats them to the top.
         #[arg(long = "all")]
         all: bool,
         /// Filter by tag (repeatable / comma-separated; multiple tags = AND).

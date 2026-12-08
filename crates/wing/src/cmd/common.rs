@@ -224,13 +224,17 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 /// session id 的字节上限——与后端闸门 `common.utils.SESSION_ID_MAX_BYTES` 同值。
 const SESSION_ID_MAX_BYTES: usize = 128;
 
-/// 命令是不是在某个会话的 shell 里跑的：`WING_SESSION_ID` **在场**即可（值好坏不由它判）。
+/// 命令是不是在某个会话的 shell 里跑的：`WING_SESSION_ID` **在场且非空白**即可（值是否
+/// 像一个 id 不由它判）。
 ///
 /// 这一个问题只决定**输出形状**——读者是不是 agent（表格去边框）。谁的会话 id、值是否
 /// 可用是另一个问题（[`session_id_from_env`]），两者刻意分开：形状不需要一个能用的 id，
-/// 而一个坏值也不该让输出退回人类形状。
+/// 而一个坏值也不该让输出退回人类形状。两者共享一条边界：空白值等于没设（与
+/// [`session_id_from_env`] 的 trim-后判空同一条纪律），所以不会出现「人类 shell 里因为
+/// `export WING_SESSION_ID=` 静默去边框」。
 pub fn in_agent_shell() -> bool {
-    std::env::var_os("WING_SESSION_ID").is_some()
+    std::env::var_os("WING_SESSION_ID")
+        .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
 }
 
 /// The session id of the shell this command runs in (`WING_SESSION_ID`), read
@@ -519,6 +523,23 @@ mod tests {
                 "{bad:?} must be dropped"
             );
         }
+    }
+
+    /// 形状判据的边界：空白值等于没设（与身份闸门同一条纪律）。
+    #[test]
+    fn a_blank_session_id_does_not_count_as_an_agent_shell() {
+        use std::ffi::OsStr;
+        let counts = |value: Option<&OsStr>| {
+            value.is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+        };
+        assert!(!counts(None));
+        assert!(!counts(Some(OsStr::new(""))));
+        assert!(!counts(Some(OsStr::new("   "))));
+        assert!(counts(Some(OsStr::new("20261015-211837-87e3fac2"))));
+        assert!(
+            counts(Some(OsStr::new("  sched  "))),
+            "非空白就够，好坏归身份闸门"
+        );
     }
 
     #[test]
