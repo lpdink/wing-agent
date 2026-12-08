@@ -19,6 +19,7 @@ from collections import deque
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from time import perf_counter
 from typing import Any, Literal
 
@@ -106,6 +107,7 @@ class _EventSender:
     queue: deque[_PendingEvent] = field(default_factory=deque)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
+    active_context: Context | None = None
     pending_bytes: int = 0
     yield_at: float = 0.0
     recycling: bool = False
@@ -606,7 +608,7 @@ class GatewayServer:
         sender = self._event_senders.get(ws)
         if sender is None:
             sender = self._event_senders[ws] = _EventSender()
-        if sender.recycling:
+        if sender.recycling or (sender.task is not None and sender.task.done()):
             return False
         size = frames[0].size if len(frames) == 1 else sum(f.size for f in frames)
         if sender.pending_bytes + size > MAX_PENDING_EVENT_BYTES:
@@ -625,42 +627,58 @@ class GatewayServer:
             sender.ready.set()
         if sender.task is None:
             # A writer serves multiple requests over the lifetime of the connection.
-            sender.task = loop.create_task(
-                self._drain_events(ws, sender), context=Context()
+            task = loop.create_task(self._drain_events(ws, sender), context=Context())
+            sender.task = task
+            task.add_done_callback(
+                partial(self._event_writer_done, ws, sender), context=Context()
             )
         return True
 
     async def _drain_events(self, ws: WebSocket, sender: _EventSender) -> None:
-        context: Context | None = None
-        try:
-            while not sender.recycling:
-                if not sender.queue:
-                    sender.ready.clear()
-                    await sender.ready.wait()
-                sender.yield_at = perf_counter() + EVENT_DRAIN_SLICE_SECONDS
-                while sender.queue and not sender.recycling:
-                    item = sender.queue.popleft()
-                    context = item.context
-                    try:
-                        complete = await self._send_frames(ws, sender, item)
-                        finished_at = perf_counter()
-                        if complete:
-                            _ws_delivery.observe(finished_at - item.scheduled_at)
-                    finally:
-                        if not sender.recycling:
-                            sender.pending_bytes -= item.size
-                        # Release the last event's frames before waiting for work.
-                        del item
-                    context = None
-                    if sender.queue and finished_at >= sender.yield_at:
-                        await asyncio.sleep(0)
-                        sender.yield_at = perf_counter() + EVENT_DRAIN_SLICE_SECONDS
-        except (Exception, asyncio.CancelledError) as exc:
-            if not sender.recycling:
-                detail = f"event writer stopped: {exc!r}"
-                (context or copy_context()).run(log.error, detail)
-                await self._recycle_client(ws, "send_failed", detail=detail)
-            raise
+        while not sender.recycling:
+            if not sender.queue:
+                sender.ready.clear()
+                await sender.ready.wait()
+            sender.yield_at = perf_counter() + EVENT_DRAIN_SLICE_SECONDS
+            while sender.queue and not sender.recycling:
+                item = sender.queue.popleft()
+                sender.active_context = item.context
+                try:
+                    complete = await self._send_frames(ws, sender, item)
+                    finished_at = perf_counter()
+                    if complete:
+                        _ws_delivery.observe(finished_at - item.scheduled_at)
+                finally:
+                    if not sender.recycling:
+                        sender.pending_bytes -= item.size
+                    # Release the last event's frames before waiting for work.
+                    del item
+                sender.active_context = None
+                if sender.queue and finished_at >= sender.yield_at:
+                    await asyncio.sleep(0)
+                    sender.yield_at = perf_counter() + EVENT_DRAIN_SLICE_SECONDS
+
+    def _event_writer_done(
+        self, ws: WebSocket, sender: _EventSender, task: asyncio.Task[None]
+    ) -> None:
+        error = None if task.cancelled() else task.exception()
+        if (
+            sender.recycling
+            or self._event_senders.get(ws) is not sender
+            or sender.task is not task
+        ):
+            return
+        # The callback runs even when cancellation precedes the coroutine's first turn.
+        sender.recycling = True
+        detail = (
+            "event writer cancelled" if task.cancelled() else "event writer stopped"
+        )
+        if error is not None:
+            detail = f"{detail}: {error}"
+        (sender.active_context or Context()).run(
+            log.error, f"Client {self._ws_to_client.get(ws)}: {detail}", exc_info=error
+        )
+        asyncio.create_task(self._recycle_client(ws, "send_failed", detail=detail))
 
     def _receives_events(self, client_id: str) -> bool:
         """client 是否接收事件。tool_runtime（attached 且 receives_events=False）
@@ -690,6 +708,7 @@ class GatewayServer:
         if sender is not None:
             sender.recycling = True
             sender.queue.clear()
+            sender.active_context = None
             sender.pending_bytes = 0
             task, sender.task = sender.task, None
             if task is not None and task is not asyncio.current_task():

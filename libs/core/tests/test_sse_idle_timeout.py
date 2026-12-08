@@ -34,14 +34,17 @@ class TestStreamIdleTimeout:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("ending", ["\n", "\r"])
     async def test_complete_heartbeat_lines_extend_timeout(self, ending):
+        timeout = 0.15
+
         async def chunks():
-            for _ in range(5):
-                await asyncio.sleep(FAST / 3)
+            for _ in range(3):
+                # Buffering a trailing CR until the next read exceeds the deadline.
+                await asyncio.sleep(0.10)
                 yield ": heartbeat" + ending
             yield "data: ready\n\n"
 
         assert [
-            event.data async for event in parse_sse_stream(chunks(), timeout=FAST)
+            event.data async for event in parse_sse_stream(chunks(), timeout=timeout)
         ] == ["ready"]
 
     @pytest.mark.asyncio

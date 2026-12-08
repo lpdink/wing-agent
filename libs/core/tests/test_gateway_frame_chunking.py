@@ -472,7 +472,7 @@ class TestChunkedDelivery:
         finally:
             blocked.set()
 
-    @pytest.mark.parametrize("source", ["detach", "send"])
+    @pytest.mark.parametrize("source", ["before_start", "detach", "send"])
     async def test_cancelled_write_cleans_up_sender_and_route(
         self, monkeypatch, source
     ):
@@ -492,21 +492,26 @@ class TestChunkedDelivery:
         monkeypatch.setattr(slow, "send_text", block)
         server._on_event(_notice("first"))
         server._on_event(_notice("queued"))
-        await asyncio.wait_for(entered.wait(), timeout=1)
         sender = server._event_senders[ws]
         task = sender.task
         assert task is not None and sender.pending_bytes > 0
-        if source == "detach":
-            await server.drop_client(ws, reason="peer disconnected")
+        if source == "before_start":
+            task.cancel()
         else:
-            write.cancel()
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            if source == "detach":
+                await server.drop_client(ws, reason="peer disconnected")
+            else:
+                write.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=1)
-        assert ws not in server._event_senders and "slow" not in server.clients
+        assert not server._send_session_list_frame(ws, "snapshot", "{}")
+        await wait_until_async(lambda: "slow" not in server.clients)
+        assert ws not in server._event_senders
         assert "slow" not in event_bus.routing_table
         assert sender.pending_bytes == 0 and not sender.queue
         assert slow.close_calls == (
-            [(1013, "slow consumer")] if source == "send" else []
+            [] if source == "detach" else [(1013, "slow consumer")]
         )
         await wait_until_async(lambda: len(fast.sent) == 2)
         await server.drop_client(other, reason="test complete")

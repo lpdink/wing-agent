@@ -44,6 +44,7 @@ from wing_probe import (
 from wing_probe.driver import ChunkLimits, Delivery
 
 MODEL = "probe/frame-chunking"
+PEER_MODEL = "probe/frame-chunking-peer"
 
 #: 网关侧的软上限（`gateway/frames.py::SOFT_LIMIT_BYTES`）——线上契约，文档化。
 SOFT_LIMIT_BYTES = 8 * 1024 * 1024
@@ -207,7 +208,7 @@ async def test_oversized_replay_can_be_skipped_on_reconnect(probe: Probe) -> Non
         await reconnected.close()
 
 
-@pytest.mark.probe_env(models=[MODEL])
+@pytest.mark.probe_env(models=[MODEL, PEER_MODEL])
 @pytest.mark.timeout(60)
 @pytest.mark.asyncio
 async def test_slow_connection_is_recycled_while_live_streams_continue(
@@ -218,13 +219,13 @@ async def test_slow_connection_is_recycled_while_live_streams_continue(
     probe.register(
         MODEL,
         Turn.of(text=LONG_TEXT, chunk=SSE_CHUNK_CHARS),
-        Turn.of(text=left_text, chunk=3, delay=0.005),
-        Turn.of(text=right_text, chunk=3, delay=0.005),
+        Turn.of(text=left_text, chunk=3, delay=0.001),
     )
+    probe.register(PEER_MODEL, Turn.of(text=right_text, chunk=3, delay=0.001))
     seed = await probe.session(model=MODEL)
     await seed.chat("seed a large replay")
     left = await probe.session(model=MODEL)
-    right = await probe.session(model=MODEL)
+    right = await probe.session(model=PEER_MODEL)
     http = probe.driver_required.http
     url = f"{ws_url(probe.env.gateway_url)}?client_id=slow-probe"
 
@@ -238,39 +239,51 @@ async def test_slow_connection_is_recycled_while_live_streams_continue(
         tcp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16_384)
         transport.pause_reading()
         try:
+            backlog = "wing_ws_send_backlog_max_bytes"
             await http.subscribe(seed.session_id, "slow-probe")
-            left_id = await left.send("start the first stream")
-            await left.watch.expect("text", where={"request_id": left_id})
-            right_id = await right.send("start the second stream")
-            await right.watch.expect("text", where={"request_id": right_id})
+            initial_backlog = (await scrape_metrics(http)).value(backlog)
+            assert initial_backlog > SOFT_LIMIT_BYTES
+            replay_queued = asyncio.Event()
+            continue_flood = asyncio.Event()
 
             async def flood_replays() -> None:
-                # Each replay exceeds 8 MiB. Keep the socket unread until the
-                # pending events exceed the 128 MiB connection limit.
-                for _ in range(20):
+                # Leave room below 128 MiB until both live streams make progress.
+                for index in range(20):
                     try:
                         await http.subscribe(seed.session_id, "slow-probe")
                     except DriverHttpError as err:
                         assert err.status == 400
                         assert err.call.response["detail"] == "client not connected"
-                        break
+                        return
+                    replay_queued.set()
+                    if index == 3:
+                        await continue_flood.wait()
 
-            left.timeline.set_cursor(len(left.timeline))
-            right.timeline.set_cursor(len(right.timeline))
             async with asyncio.TaskGroup() as tasks:
-                flood = tasks.create_task(flood_replays())
-                async with asyncio.timeout(4):
+                with (
+                    probe.provider.hold_first_content(MODEL) as left_ready,
+                    probe.provider.hold_first_content(PEER_MODEL) as right_ready,
+                ):
+                    left_id = await left.send("start the first stream")
+                    right_id = await right.send("start the second stream")
+                    async with asyncio.timeout(5):
+                        await asyncio.gather(left_ready.wait(), right_ready.wait())
+                        flood = tasks.create_task(flood_replays())
+                        await replay_queued.wait()
+                        pressure = await scrape_metrics(http)
+                    assert pressure.value(backlog) >= initial_backlog + SOFT_LIMIT_BYTES
+
+                # Provider output is released only after a new replay grows the queue.
+                async with asyncio.timeout(5):
                     health, _, _ = await asyncio.gather(
                         http.health(),
                         left.watch.expect("text", where={"request_id": left_id}),
                         right.watch.expect("text", where={"request_id": right_id}),
                     )
                     assert health["status"] == "ok"
-                    pressure = await scrape_metrics(http)
+                    assert (await scrape_metrics(http)).value(backlog) > initial_backlog
                 assert not flood.done()
-                assert (
-                    pressure.value("wing_ws_send_backlog_max_bytes") > SOFT_LIMIT_BYTES
-                )
+                continue_flood.set()
             metrics = await scrape_metrics(http)
             assert (
                 metrics.value(
