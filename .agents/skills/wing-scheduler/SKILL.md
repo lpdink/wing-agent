@@ -25,7 +25,7 @@ tags: [orchestration, scheduler, multi-agent, delivery, headless]
 - 任务文档放 `$WING_HOME/tasks/<task>/`（worktree 之外，不污染 diff）；先记 base commit 再派发（review 范围 = `<base>..HEAD`）。
 - 每个派发的 session 当场登记进 `scheduler_log.md` 并 `--tag`（角色 + `task=<name>`）；执行者自派的 reviewer 靠它的回执补记。别信记忆，信日志。
 - 不设 `--max-turns`；不改模板默认模型。子 agent 没有 AskUserQuestion——契约写明「不确定就自行决策并记录假设」。
-- 等子会话只有一条路，而且必须是长等：`wing wait <sid...> --timeout 1800`（Bash timeout 给 1900）。超时先 `wing asks` 确认没在等回答（wait 不放行提问中的会话），再原样重等；不要几十秒一轮的短等。唤醒落在工具结果边界，长 sleep 会压住它。
+- 等子会话只有一条路，而且必须是长等：`wing wait <sid...> --timeout 1800`（Bash timeout 给 1900；`set -e` 脚本用 `|| true` 接住超时退出码）。超时先 `wing asks` 确认没在等回答（wait 不放行提问中的会话），再原样重等；不要几十秒一轮的短等。唤醒落在工具结果边界，长 sleep 会压住它。
 - 自己的任务不外包；执行者除那一轮 review 外不再派发；reviewer 一次都不派发。
 
 ## 流程
@@ -46,14 +46,14 @@ tags: [orchestration, scheduler, multi-agent, delivery, headless]
 【流程】先写 design.md（Context/Goals/Non-Goals/Decisions/Assumptions）→ task.md 勾选清单随做随勾
 → 实施并真实跑验证 → 精确 git add + commit（英文 type(scope)）→ 交付前自派一轮双视角 review：
 写 review_request.md（范围 <base>..HEAD / 验收标准 / 你的总结），按两份审查者契约同一轮并发派
-正确性 + 架构 reviewer，`wing wait <sid...> --timeout 1800` 后读报告修 B/S——只派这一轮，不请复审。
+正确性 + 架构 reviewer，`wing wait <sid...> --timeout 1800` 后读报告修 B/S——只派这一轮，不请复审；最终消息逐条给出 B/S 闭环证据（文件:行 + 改法）。
 【最终消息】做了什么 / 验证命令与真实结果 / 两个 reviewer 回执（视角/sid/结论/报告路径）/ 假设与风险 / commit sha。
 【边界】只改本 worktree 与自己的任务文档；不 push / 不切分支 / 不 rebase；不弱化测试；不留后台进程。
 ```
 
 ## 审查者契约
 
-骨架与七条架构清单见 [wing-review](../wing-review/SKILL.md)（逐字一致）；正确性视角 = 读 commit 判对错、复现执行者的验证、独立设计额外实验。整体 review 用同一契约，范围换成集成分支全量 diff，重点看跨 step 接缝。
+骨架与七条架构清单见 [wing-review](../wing-review/SKILL.md)（清单只此一份）；正确性视角 = 读 commit 判对错、复现执行者的验证、独立设计额外实验。整体 review 用同一契约，范围换成集成分支全量 diff，重点看跨 step 接缝。
 
 ## 产物形状
 

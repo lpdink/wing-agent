@@ -33,7 +33,7 @@ tags: [review, headless, quality-gate]
 
 ## 派发与处置
 
-- 两个 `wing run` 同一轮发出（`--tools "Bash,Read,Glob,Grep,Write,Edit"`，`--tag reviewer-correctness` / `reviewer-arch`），随后 `wing wait "$SID_CORRECTNESS" "$SID_ARCH" --timeout 1800`（Bash timeout 1900）收口。报告落 worktree 之外、两份分开命名（`review_r1.md` / `review_arch_r1.md`）。
+- 两个 `wing run` 同一轮发出（`--tools "Bash,Read,Glob,Grep,Write,Edit"`，`--tag reviewer-correctness` / `reviewer-arch`），随后 `wing wait <正确性 sid> <架构 sid> --timeout 1800`（Bash timeout 1900；sid 取 `wing run --json` 的 `session_id`）收口。报告落 worktree 之外、两份分开命名（`review_r1.md` / `review_arch_r1.md`）。
 - 两份都读：B/S 必修（不修给明确理由写进汇报），N 自行判断；冲突优先级：用户既定决策 > 正确性 > 架构。
 - 修复追加说明性 commit；**不请复审**——一轮就是终局，修完自己按报告逐条核对 B/S 是否落地。审查后 `git status --porcelain` 确认 worktree 未被弄脏。
 - push / 开 PR 仍是你的活。

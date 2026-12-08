@@ -22,10 +22,10 @@ tags: [cli, orchestration, reference, wake, headless]
 
 ## 唤醒与等待
 
-- `wing run` 默认登记「子会话 done/ask → 唤醒我」，目标 = `$WING_SESSION_ID`（Bash 工具注入）；不在 agent shell 里则静默关闭（`--notify-to` 指定）。收口一律长等：`wing wait <sid...> --timeout 1800`（Bash timeout 1900），`status=timeout` 原样重等（wait 幂等）；别的失败先看 `result`/`subtype`，别当超时重试。wait 只看 `idle`/`inactive`——随后到的 done 信封说明它下面还有活，按信封继续等。
+- `wing run` 默认登记「子会话 done/ask → 唤醒我」，目标 = `$WING_SESSION_ID`（Bash 工具注入）；不在 agent shell 里则静默关闭（`--notify-to` 指定）。收口一律长等：`wing wait <sid...> --timeout 1800`（Bash timeout 1900；`set -e` 脚本用 `|| true` 接住超时退出码再解析 JSON）。`status=timeout` 原样重等（wait 幂等），别的失败先看 `result`/`subtype`。wait 返回只说明这一轮结束（WS 的 TurnResult，或状态已 `idle`/`inactive`），不代表它下面已静息；done 信封才是整支静息的判据，所以通知保持默认开——信封随后到就按它判读，不是重复。
 - **done = 整支静息**，不是「本轮说完」：它派出的会话还在跑时这次收口押住不投，等真静息才叫你。ask 永远立即送达。
 - 同一 `(source, target, on_events)` 重复登记 = 刷新那一条订阅，不产生第二条投递路径。
-- **`wing wait` 只认 idle/inactive**：会话停在 waiting（有在挂的 ask）不会返回。超时先 `wing asks` 看提问，答完重 wait（wait 幂等）。
+- **`wing wait` 不会放行提问中的会话**：它停在 waiting（有在挂的 ask）时既没有 TurnResult、状态也不是 idle，wait 不返回。超时先 `wing asks` 看提问，答完重 wait（wait 幂等）。
 - 唤醒落在工具结果边界上：长 sleep 会把唤醒压到睡醒才送达。等会话用长 wait，不用 sleep。
 
 ## 回答 ask
