@@ -20,6 +20,7 @@ wing/store/base.py — 持久化层抽象。
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Set
 from contextlib import contextmanager
 from typing import Any, Generator, Iterator, TYPE_CHECKING
 
@@ -149,6 +150,13 @@ class SessionStore(ABC):
     @abstractmethod
     def read_summary(self, session_id: str) -> SessionSummary | None:
         """按规范 ID 读取摘要，结果与 list_summaries 中的对应条目一致。"""
+
+    def read_summaries_for_ids(self, session_ids: Set[str]) -> Iterator[SessionSummary]:
+        """读取 ``list_summaries`` 中 ID 逐字匹配的条目。"""
+        for session_id in session_ids:
+            summary = self.read_summary(session_id)
+            if summary is not None:
+                yield summary
 
     @abstractmethod
     def exists(self, session_id: str) -> bool:

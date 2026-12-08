@@ -249,6 +249,50 @@ async def test_active_filters_follow_store_ownership_and_lifecycle(
     ]
 
 
+@pytest.mark.probe_env(models=[FILTER_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_active_filters_use_exact_directory_keys_for_draft_aliases(
+    probe: Probe,
+) -> None:
+    probe.register(
+        FILTER_MODEL, Turn.of(text="draft reply"), Turn.of(text="alias reply")
+    )
+    driver = probe.driver_required
+    http = driver.http
+    for _ in range(5):
+        draft = await probe.session(model=FILTER_MODEL)
+        alias_id = draft.session_id.upper()
+        if alias_id != draft.session_id:
+            break
+    else:
+        pytest.skip("Generated IDs have no case variants")
+
+    draft_dir = probe.env.session_dir(draft.session_id)
+    assert not draft_dir.exists()
+    created = await http.request(
+        "POST",
+        "/api/session/create",
+        body={"session_id": alias_id, "agent": {"model_id": FILTER_MODEL}},
+    )
+    assert created["session_id"] == alias_id
+    shares_directory = draft_dir.is_dir()
+
+    assert (await draft.chat("first draft turn")).data["subtype"] == "success"
+    full = await _list(http)
+    assert _ids(full) == [alias_id if shares_directory else draft.session_id]
+    assert await _list(http, status=ACTIVE_STATUSES) == full
+
+    alias = await driver.attach(alias_id)
+    assert (await alias.chat("first alias turn")).data["subtype"] == "success"
+    await evict_and_wait_inactive(probe, alias_id)
+    full = await _list(http)
+    assert _ids(full) == (
+        [alias_id] if shares_directory else [draft.session_id, alias_id]
+    )
+    assert await _list(http, status=ACTIVE_STATUSES) == full[:-1]
+
+
 @pytest.mark.probe_env(models=[RAIL_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio

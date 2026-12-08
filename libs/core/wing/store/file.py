@@ -26,7 +26,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 from contextlib import contextmanager
-from collections.abc import Collection
+from collections.abc import Collection, Set
 from time import perf_counter
 from typing import Any, BinaryIO, Generator, Iterator
 
@@ -586,6 +586,19 @@ class FileSessionStore(SessionStore):
             if summary is not None:
                 result.append(summary)
         return result
+
+    def read_summaries_for_ids(self, session_ids: Set[str]) -> Iterator[SessionSummary]:
+        # 文件系统可能按别名打开目录。按枚举出的真实名字筛选后再读取摘要。
+        try:
+            with os.scandir(self._root) as entries:
+                matches = {
+                    entry.name
+                    for entry in entries
+                    if entry.name in session_ids and entry.is_dir()
+                }
+        except FileNotFoundError:
+            return
+        yield from super().read_summaries_for_ids(matches)
 
     def read_summary(self, session_id: str) -> SessionSummary | None:
         session_dir = self._session_dir(session_id)

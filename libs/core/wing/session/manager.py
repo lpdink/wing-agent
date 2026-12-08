@@ -1493,11 +1493,11 @@ class SessionManager:
 
     def _iter_list_summaries(self, *, active_only: bool) -> Iterable[SessionSummary]:
         if active_only:
-            # 创建和恢复时，工作集以所属 store 的规范 ID 登记。
+            ids_by_store: dict[SessionStore, set[str]] = {}
             for session_id, session in self._sessions.items():
-                summary = session.store.read_summary(session_id)
-                if summary is not None:
-                    yield summary
+                ids_by_store.setdefault(session.store, set()).add(session_id)
+            for store, session_ids in ids_by_store.items():
+                yield from store.read_summaries_for_ids(session_ids)
             return
 
         seen = set()
