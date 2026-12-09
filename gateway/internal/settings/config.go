@@ -339,6 +339,9 @@ func (c *Config) LookupAgent(name string) (AgentConfig, bool) {
 }
 
 func (c *Config) DefaultAgent() AgentConfig {
+	if len(c.values.Agents) == 0 {
+		return AgentConfig{}
+	}
 	for _, agent := range c.values.Agents {
 		if agent.Default {
 			if agent.Name != "" {

@@ -82,3 +82,21 @@ func TestAliasesAndFailedReload(t *testing.T) {
 		t.Fatalf("failed registry = %q, %v", text, err)
 	}
 }
+
+func TestSharedYAMLScalarsAndDuplicateMetadata(t *testing.T) {
+	cwd := t.TempDir()
+	writeCommand(t, cwd, "scalar.md", "---\nname: first\nname: 1e3\naliases: [012, 1:20, yes, '1:20']\n---\nUse $ARGUMENTS\n")
+	registry, diagnostics, err := Load(cwd, []string{"scalar.md"})
+	if err != nil || len(diagnostics) != 0 {
+		t.Fatalf("load = %v, %v", diagnostics, err)
+	}
+	list := registry.List()
+	if len(list) != 1 || list[0].Name != "1e3" || !slices.Equal(list[0].Aliases, []string{"10", "80", "True", "1:20"}) {
+		t.Fatalf("metadata = %+v", list)
+	}
+	for _, input := range []string{"/1e3 args", "/80 args", "/10 args"} {
+		if text, err := registry.ExpandInput(input); err != nil || text != "Use args <user_input>args</user_input>" {
+			t.Fatalf("expansion for %s = %q, %v", input, text, err)
+		}
+	}
+}

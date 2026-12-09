@@ -7,14 +7,23 @@ import (
 )
 
 func atomicWrite(path string, contents []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
 	mode := os.FileMode(0o600)
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return atomicPublish(path, contents, mode, os.Rename)
+}
+
+func atomicCreate(path string, contents []byte) error {
+	// Linking the synced temporary inode publishes a complete file only if the name is absent.
+	return atomicPublish(path, contents, 0o600, os.Link)
+}
+
+func atomicPublish(path string, contents []byte, mode os.FileMode, publish func(string, string) error) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	file, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
@@ -35,5 +44,5 @@ func atomicWrite(path string, contents []byte) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), path)
+	return publish(file.Name(), path)
 }

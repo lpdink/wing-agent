@@ -2,13 +2,14 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/lpdink/wing-agent/gateway/internal/settings/resourcepath"
+	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
 )
 
 type Command struct {
@@ -42,9 +43,6 @@ func Load(cwd string, patterns []string) (*Registry, []Diagnostic, error) {
 			return &Registry{}, diagnostics, err
 		}
 		for _, path := range paths {
-			if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-				continue
-			}
 			command, diagnostic := loadCommand(path)
 			if diagnostic != "" {
 				diagnostics = append(diagnostics, Diagnostic{Path: path, Message: diagnostic})
@@ -131,6 +129,9 @@ func (r *Registry) ExpandInput(input string) (string, error) {
 
 func loadCommand(path string) (*Command, string) {
 	metadata, _, err := readMarkdown(path)
+	if errors.Is(err, errNotRegular) {
+		return nil, ""
+	}
 	if err != nil {
 		return nil, fmt.Sprintf("Failed to load prompt command: %v", err)
 	}
@@ -139,11 +140,11 @@ func loadCommand(path string) (*Command, string) {
 		return nil, "missing required 'name' field"
 	}
 	command := Command{
-		Name:    strings.ReplaceAll(metadataText(originalName), " ", ""),
+		Name:    strings.ReplaceAll(yamlvalue.String(originalName), " ", ""),
 		Aliases: []string{}, Params: "[args]", file: path,
 	}
 	if description, exists := metadata["description"]; exists {
-		command.Description = metadataText(description)
+		command.Description = yamlvalue.String(description)
 	}
 	raw, exists := metadata["aliases"]
 	if !exists {
@@ -154,7 +155,7 @@ func loadCommand(path string) (*Command, string) {
 		return &command, "'aliases' should be a list"
 	}
 	for _, alias := range aliases {
-		command.Aliases = append(command.Aliases, metadataText(alias))
+		command.Aliases = append(command.Aliases, yamlvalue.String(alias))
 	}
 	return &command, ""
 }

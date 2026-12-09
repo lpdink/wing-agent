@@ -23,7 +23,7 @@ func InspectHooks(cwd string, patterns []string) (HookDiagnostics, error) {
 		}
 		slices.Sort(paths)
 		for _, path := range paths {
-			if filepath.Ext(path) != ".py" {
+			if filepath.Ext(path) != ".py" || filepath.Base(path) == ".py" {
 				continue
 			}
 			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {

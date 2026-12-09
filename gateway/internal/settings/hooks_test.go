@@ -27,3 +27,28 @@ func TestHookPatternsReportFilesAndExpansionFailure(t *testing.T) {
 		t.Fatal("unknown user should fail Hook path resolution")
 	}
 }
+
+func TestHookCharacterClassesAndDotfileSuffix(t *testing.T) {
+	cwd := t.TempDir()
+	for _, name := range []string{"-.py", "a.py", "b.py", "c.py", ".py", ".hidden.py"} {
+		writeFixture(t, filepath.Join(cwd, name), "# inert")
+	}
+	for pattern, names := range map[string][]string{
+		"[a-].py":  {"-.py", "a.py"},
+		"[-a].py":  {"-.py", "a.py"},
+		"[a-c].py": {"a.py", "b.py", "c.py"},
+		"[!a-].py": {"b.py", "c.py"},
+		".py":      {},
+		".*.py":    {".hidden.py"},
+	} {
+		t.Run(pattern, func(t *testing.T) {
+			hooks, err := InspectHooks(cwd, []string{pattern})
+			for i, path := range hooks.PythonFiles {
+				hooks.PythonFiles[i] = filepath.Base(path)
+			}
+			if err != nil || !slices.Equal(hooks.PythonFiles, names) || len(hooks.Unmatched) != 0 {
+				t.Fatalf("pattern matches = %+v, %v", hooks, err)
+			}
+		})
+	}
+}

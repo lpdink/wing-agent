@@ -91,7 +91,7 @@ func resolveSecrets(node *SettingNode, value, current any, path string, warnings
 			return resolveSecretList(node, value, old, path, warnings)
 		}
 	}
-	if node.Kind == "map" && equalValues(value, projectValue(current)) {
+	if node.Kind == "map" && equalEditorValues(value, current) {
 		return current
 	}
 	return cloneValue(value)
@@ -173,6 +173,6 @@ func secretSentinels(node *SettingNode, value, candidate any, path string) []str
 	return out
 }
 
-func equalValues(left, right any) bool {
+func equalEditorValues(left, right any) bool {
 	return reflect.DeepEqual(projectValue(left), projectValue(right))
 }

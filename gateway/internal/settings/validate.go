@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
 )
 
 type ProblemKind string
@@ -18,6 +20,7 @@ const (
 	InvalidValue     ProblemKind = "invalid_value"
 	EmptyList        ProblemKind = "empty_list"
 	Duplicate        ProblemKind = "duplicate"
+	Conflict         ProblemKind = "conflict"
 	UnknownReference ProblemKind = "unknown_reference"
 )
 
@@ -102,7 +105,7 @@ func Validate(values map[string]any) (*Config, []Problem) {
 	if len(problems) > 0 {
 		return nil, problems
 	}
-	data, err := json.Marshal(projectValue(verified))
+	data, err := json.Marshal(projectRuntime(verified))
 	if err != nil {
 		return nil, []Problem{documentProblem("config.yaml 无法解析：配置值不能转换为 JSON")}
 	}
@@ -140,11 +143,17 @@ func validateField(node *SettingNode, raw any, path string, problems *[]Problem)
 	switch node.Kind {
 	case "object":
 		if object, ok := raw.(map[string]any); ok {
+			before := len(*problems)
 			out := make(map[string]any, len(node.Children))
 			for _, child := range node.Children {
 				value := validateField(child, getField(object, child.Key), childPath(path, child.Key), problems)
 				if value != missing {
 					out[child.Key] = value
+				}
+			}
+			if node.Path == "providers[]" && len(*problems) == before {
+				if duplicates := duplicateModelNames(modelDeclarations([]any{out})[0]); len(duplicates) != 0 {
+					*problems = append(*problems, problem(path, InvalidValue, duplicates[0].Message, ""))
 				}
 			}
 			return out
@@ -164,13 +173,13 @@ func validateField(node *SettingNode, raw any, path string, problems *[]Problem)
 		message = "Input should be a valid list"
 	case "map":
 		switch raw.(type) {
-		case map[string]any, yamlMapping:
+		case map[string]any, yamlvalue.Mapping:
 			return raw
 		}
 		message = "Input should be a valid dictionary"
 	case "str", "secret", "enum":
 		value, ok := raw.(string)
-		if binary, isBinary := raw.([]byte); isBinary && node.Kind != "enum" && utf8.Valid(binary) {
+		if binary, isBinary := raw.([]byte); isBinary && !node.limitedChoices && utf8.Valid(binary) {
 			value, ok = string(binary), true
 		}
 		if !ok {
@@ -212,7 +221,7 @@ func validateField(node *SettingNode, raw any, path string, problems *[]Problem)
 }
 
 func validateString(node *SettingNode, value string) string {
-	if node.Kind == "enum" {
+	if node.limitedChoices {
 		var choices []string
 		for _, choice := range node.Choices {
 			if choice.Value == value {
@@ -317,21 +326,32 @@ func asBool(raw any) (bool, bool) {
 	return false, false
 }
 
+var integerText = regexp.MustCompile(`^[+-]?[0-9](?:_?[0-9])*(?:\.0+)?$`)
+
 func asInt(raw any) (int, bool) {
 	switch value := raw.(type) {
 	case int:
 		return value, true
+	case int64:
+		return int(value), int64(int(value)) == value
+	case uint64:
+		converted := int(value)
+		return converted, converted >= 0 && uint64(converted) == value
 	case json.Number:
 		if parsed, err := strconv.Atoi(string(value)); err == nil {
 			return parsed, true
 		}
-	case string:
-		if parsed, err := strconv.Atoi(strings.ReplaceAll(strings.TrimSpace(value), "_", "")); err == nil {
-			return parsed, true
-		}
-		if !decimalInteger.MatchString(strings.TrimSpace(value)) {
+		if !strings.ContainsAny(string(value), ".eE") {
 			return 0, false
 		}
+	case string:
+		text := strings.TrimSpace(value)
+		if !integerText.MatchString(text) {
+			return 0, false
+		}
+		whole, _, _ := strings.Cut(text, ".")
+		parsed, err := strconv.Atoi(strings.ReplaceAll(whole, "_", ""))
+		return parsed, err == nil
 	case []byte:
 		return asInt(string(value))
 	}
@@ -342,8 +362,6 @@ func asInt(raw any) (int, bool) {
 	}
 	return int(value), true
 }
-
-var decimalInteger = regexp.MustCompile(`^[+-]?[0-9][0-9_]*\.0+$`)
 
 func asFloat(raw any) (float64, bool) {
 	switch value := raw.(type) {
