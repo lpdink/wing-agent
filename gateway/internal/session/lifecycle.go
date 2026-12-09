@@ -18,9 +18,11 @@ type ReleaseResult struct {
 
 // ArchiveResult describes the actual state after an archive or restore request.
 type ArchiveResult struct {
-	Archived bool   `json:"archived"`
-	Changed  bool   `json:"changed"`
-	Detail   string `json:"detail"`
+	Archived  bool   `json:"archived"`
+	Changed   bool   `json:"changed"`
+	Detail    string `json:"detail"`
+	changedID string
+	evicted   bool
 }
 
 type archiveBackend interface {
@@ -34,18 +36,21 @@ type archiveBackend interface {
 
 func (s *Service) Release(ctx context.Context, id string) (ReleaseResult, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	key, _, err := s.resolveMutationLocked(ctx, id)
+	owner := s.loaded[key]
+	if err == nil && owner != nil {
+		err = s.evictLocked(ctx, key, owner, "released", time.Time{})
+	}
+	s.mu.Unlock()
 	if err != nil {
 		return ReleaseResult{}, err
 	}
-	if owner := s.loaded[key]; owner != nil {
-		if err := s.evictLocked(ctx, key, owner, "released", time.Time{}); err != nil {
-			return ReleaseResult{}, err
-		}
-		return ReleaseResult{true, "released"}, nil
+	if owner == nil {
+		return ReleaseResult{false, "not loaded"}, nil
 	}
-	return ReleaseResult{false, "not loaded"}, nil
+	s.notifyEvict(key, "released")
+	s.notifyChange(key)
+	return ReleaseResult{true, "released"}, nil
 }
 
 func (s *Service) evictLocked(ctx context.Context, id string, owner *Session, action string, inactiveBefore time.Time) error {
@@ -66,7 +71,6 @@ func (s *Service) evictLocked(ctx context.Context, id string, owner *Session, ac
 	// before permitting an operation on the canonical storage key.
 	<-owner.done
 	delete(s.loaded, id)
-	s.notifyChange(id)
 	return nil
 }
 
@@ -89,18 +93,45 @@ func (st *state) blocker() string {
 }
 
 func (s *Service) Archive(ctx context.Context, id string, archived bool) (ArchiveResult, error) {
+	// Maintain the order of archive/restore notifications across transitions.
+	// Callbacks can resolve sessions because the registry lock is already free.
+	s.archiveMu.Lock()
+	defer s.archiveMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var result ArchiveResult
+	var err error
 	if archived {
-		return s.archiveLocked(ctx, id, false)
+		result, err = s.archiveLocked(ctx, id, false)
+	} else {
+		result, err = s.restoreLocked(id)
 	}
-	return s.restoreLocked(id)
+	s.mu.Unlock()
+	s.notifyArchive(result)
+	return result, err
+}
+
+func (s *Service) notifyArchive(result ArchiveResult) {
+	if result.evicted {
+		s.notifyEvict(result.changedID, "archived")
+	}
+	if result.changedID != "" {
+		s.notifyChange(result.changedID)
+	}
+	if !result.Changed {
+		return
+	}
+	if result.Archived && s.options.OnArchive != nil {
+		s.options.OnArchive(result.changedID)
+	}
+	if s.options.OnArchiveChanged != nil {
+		s.options.OnArchiveChanged()
+	}
 }
 
 func (s *Service) archiveLocked(ctx context.Context, id string, automatic bool) (ArchiveResult, error) {
 	key, store, err := s.resolveMutationLocked(ctx, id)
 	if errors.Is(err, ErrArchived) {
-		return ArchiveResult{true, false, "already archived"}, nil
+		return ArchiveResult{Archived: true, Detail: "already archived"}, nil
 	}
 	if err != nil {
 		return ArchiveResult{}, err
@@ -117,7 +148,7 @@ func (s *Service) archiveLocked(ctx context.Context, id string, automatic bool) 
 		return ArchiveResult{}, err
 	}
 	if !listed {
-		return ArchiveResult{false, false, "nothing to archive"}, nil
+		return ArchiveResult{Detail: "nothing to archive"}, nil
 	}
 	other, err := backend.ResolveArchivedID(key)
 	if err != nil {
@@ -129,25 +160,20 @@ func (s *Service) archiveLocked(ctx context.Context, id string, automatic bool) 
 	if pending, err := backend.RequiresRecovery(key); err != nil || pending {
 		return ArchiveResult{}, fmt.Errorf("%w: %w", ErrBusy, errors.Join(storage.ErrRecoveryRequired, err))
 	}
+	evictedID := ""
 	if owner := s.loaded[key]; owner != nil {
 		if automatic {
-			return ArchiveResult{false, false, "loaded"}, nil
+			return ArchiveResult{Detail: "loaded"}, nil
 		}
 		if err := s.evictLocked(ctx, key, owner, "archived", time.Time{}); err != nil {
 			return ArchiveResult{}, err
 		}
+		evictedID = key
 	}
 	if err := backend.Archive(key, time.Now()); err != nil {
-		return ArchiveResult{}, busyf("session '%s' could not be moved to the archive: %s", key, err)
+		return ArchiveResult{changedID: evictedID, evicted: evictedID != ""}, busyf("session '%s' could not be moved to the archive: %s", key, err)
 	}
-	s.notifyChange(key)
-	if s.options.OnArchive != nil {
-		s.options.OnArchive(key)
-	}
-	if s.options.OnArchiveChanged != nil {
-		s.options.OnArchiveChanged()
-	}
-	return ArchiveResult{true, true, "archived"}, nil
+	return ArchiveResult{Archived: true, Changed: true, Detail: "archived", changedID: key, evicted: evictedID != ""}, nil
 }
 
 func (s *Service) restoreLocked(id string) (ArchiveResult, error) {
@@ -170,7 +196,7 @@ func (s *Service) restoreLocked(id string) (ArchiveResult, error) {
 		if archiveKey != "" {
 			return ArchiveResult{}, busyf("session %q exists in both live and archive dirs", id)
 		}
-		return ArchiveResult{false, false, "not archived"}, nil
+		return ArchiveResult{Detail: "not archived"}, nil
 	}
 	if archiveKey == "" {
 		return ArchiveResult{}, notFound(id)
@@ -189,11 +215,7 @@ func (s *Service) restoreLocked(id string) (ArchiveResult, error) {
 	if err != nil {
 		slog.Warn("Restored session could not refresh its last interaction", "session_id", archiveKey, "error", err)
 	}
-	s.notifyChange(archiveKey)
-	if s.options.OnArchiveChanged != nil {
-		s.options.OnArchiveChanged()
-	}
-	return ArchiveResult{false, true, "restored"}, nil
+	return ArchiveResult{Changed: true, Detail: "restored", changedID: archiveKey}, nil
 }
 
 func (s *Service) ListArchived(_ context.Context) ([]storage.ArchiveEntry, error) {
@@ -212,10 +234,13 @@ func (s *Service) EvictIdle(ctx context.Context, ttl time.Duration) []string {
 			break
 		}
 		s.mu.Lock()
-		if s.loaded[owner.id] == owner && s.evictLocked(ctx, owner.id, owner, "released", cutoff) == nil {
-			evicted = append(evicted, owner.id)
-		}
+		isEvicted := s.loaded[owner.id] == owner && s.evictLocked(ctx, owner.id, owner, "released", cutoff) == nil
 		s.mu.Unlock()
+		if isEvicted {
+			evicted = append(evicted, owner.id)
+			s.notifyEvict(owner.id, "idle")
+			s.notifyChange(owner.id)
+		}
 	}
 	return evicted
 }
@@ -238,26 +263,43 @@ func (s *Service) ArchiveIdle(ctx context.Context, idle time.Duration) ([]string
 		if !archiveEligible(summary.ID, summary.Metadata, cutoff) {
 			continue
 		}
-		s.mu.Lock()
-		if s.loaded[summary.ID] == nil {
-			meta, err := s.options.File.LoadMetadata(summary.ID)
-			if err == nil && archiveEligible(summary.ID, value(meta), cutoff) {
-				result, err := s.archiveLocked(ctx, summary.ID, true)
-				if result.Changed {
-					archived = append(archived, summary.ID)
-				}
-				if err != nil && !errors.Is(err, ErrNotFound) {
-					slog.Warn("Could not auto-archive session", "session_id", summary.ID, "error", err)
-				}
-			}
+		changed, err := s.archiveIdleOne(ctx, summary.ID, cutoff)
+		if changed {
+			archived = append(archived, summary.ID)
 		}
-		s.mu.Unlock()
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			slog.Warn("Could not auto-archive session", "session_id", summary.ID, "error", err)
+		}
 	}
 	return archived, nil
+}
+
+func (s *Service) archiveIdleOne(ctx context.Context, id string, cutoff time.Time) (bool, error) {
+	s.archiveMu.Lock()
+	defer s.archiveMu.Unlock()
+	s.mu.Lock()
+	if s.loaded[id] != nil {
+		s.mu.Unlock()
+		return false, nil
+	}
+	meta, err := s.options.File.LoadMetadata(id)
+	var result ArchiveResult
+	if err == nil && archiveEligible(id, value(meta), cutoff) {
+		result, err = s.archiveLocked(ctx, id, true)
+	}
+	s.mu.Unlock()
+	s.notifyArchive(result)
+	return result.Changed, err
 }
 
 func (s *Service) notifyChange(id string) {
 	if s.options.OnChange != nil {
 		s.options.OnChange(id)
+	}
+}
+
+func (s *Service) notifyEvict(id, reason string) {
+	if s.options.OnEvict != nil {
+		s.options.OnEvict(id, reason)
 	}
 }

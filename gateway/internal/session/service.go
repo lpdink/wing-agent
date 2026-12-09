@@ -60,6 +60,8 @@ type Options struct {
 	Summarize        Summarize
 	OnCompact        func(CompactRequest, Summary)
 	OnWorkerStall    func(string)
+	OnEvict          func(id, reason string)
+	OnEventFanout    func(eventType string, elapsed time.Duration)
 	InterruptWait    time.Duration
 }
 
@@ -69,10 +71,11 @@ type Service struct {
 	options Options
 	memory  *storage.MemoryStore
 
-	mu      sync.Mutex
-	loaded  map[string]*Session
-	loading map[string]chan struct{}
-	closing bool
+	archiveMu sync.Mutex
+	mu        sync.Mutex
+	loaded    map[string]*Session
+	loading   map[string]chan struct{}
+	closing   bool
 }
 
 // CreateOptions carries the initial session options and explicit overrides.
@@ -134,6 +137,9 @@ func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, erro
 		return Snapshot{}, err
 	}
 	if adopted {
+		if req.ParentSessionID != nil {
+			slog.Warn(fmt.Sprintf("Session %s: create-or-adopt ignores parent session id %q (lineage is written once, at creation)", owner.id, *req.ParentSessionID))
+		}
 		return owner.updateBinding(ctx, req.Override.resume(), tags)
 	}
 	return owner.Snapshot(ctx)
@@ -501,9 +507,6 @@ func (s *Service) EnsureDurable(ctx context.Context, id string) error {
 		return err
 	}
 	return change(ctx, owner, func(st *state) error {
-		if !owner.managed.store.Durable() {
-			return fmt.Errorf("%w: session uses a non-durable backend", ErrUnsupported)
-		}
 		return st.materialize(false)
 	})
 }
