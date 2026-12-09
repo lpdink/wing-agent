@@ -441,3 +441,181 @@ func TestDiskAliasesUseTheStoredName(t *testing.T) {
 		t.Fatalf("aliased stale log wrote after restore: %v %v", result, err)
 	}
 }
+
+func TestArchiveRejectsStaleIndexAfterFailedRearchivePublication(t *testing.T) {
+	store := openFileStore(t)
+	log, err := store.OpenLog("moving")
+	must(t, err)
+	appendRecord(t, log, `{"role":"user","content":"archive title"}`)
+	first := "old name"
+	must(t, store.SaveMetadata("moving", Metadata{SessionName: &first}))
+	must(t, store.Archive("moving", time.Now().Add(-time.Hour)))
+	if _, err := store.OpenLog("moving"); !errors.Is(err, ErrArchived) {
+		t.Fatalf("archived directory issued a live log handle: %v", err)
+	}
+	index := pathIn(pathIn(store.root, archiveDir), archiveIndex)
+	staleIndex, err := os.ReadFile(index)
+	must(t, err)
+	storageFault := errors.New("index publication blocked")
+	store.writeArchiveIndex = func(string, []byte) error { return storageFault }
+	must(t, store.Unarchive("moving"))
+	newName := "new name"
+	must(t, store.SaveMetadata("moving", Metadata{SessionName: &newName}))
+	must(t, store.Archive("moving", time.Now()))
+	after, err := os.ReadFile(index)
+	must(t, err)
+	if !bytes.Equal(staleIndex, after) {
+		t.Fatal("fault injection replaced the stale readable index")
+	}
+	cold, err := NewFile(store.root)
+	must(t, err)
+	entries, err := cold.ListArchived()
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name == nil || *entries[0].Name != newName || entries[0].ArchivedAt != nil {
+		t.Fatalf("cold store trusted stale archive instance: %+v", entries)
+	}
+	must(t, cold.Unarchive("moving"))
+	fresh, err := cold.OpenLog("moving")
+	must(t, err)
+	must(t, fresh.WriteAux("pending_compact", json.RawMessage(`{"fresh":true}`)))
+}
+
+func TestArchiveRejectsInvalidTagElements(t *testing.T) {
+	store := openFileStore(t)
+	archive := pathIn(store.root, archiveDir)
+	writeAt(t, pathIn(pathIn(archive, "bad-index"), metadataFile), []byte(`{"session_name":"from-directory","tags":["keep"]}`))
+	writeAt(t, pathIn(archive, archiveIndex), []byte(`{"sessions":[{"id":"bad-index","name":"stale","tags":[null]}]}`))
+	entries, err := store.ListArchived()
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name == nil || *entries[0].Name != "from-directory" || fmt.Sprint(entries[0].Tags) != "[keep]" {
+		t.Fatalf("did not adopt directory after bad tags: %+v", entries)
+	}
+}
+
+func TestAuxUnreadablePayloadAllowsColdOpen(t *testing.T) {
+	store := openFileStore(t)
+	log, err := store.OpenLog("cold")
+	must(t, err)
+	aux := pathIn(pathIn(store.root, "cold"), "pending_compact.json")
+	must(t, os.MkdirAll(aux, 0o755))
+	if raw, err := log.ReadAux("pending_compact"); raw != nil || err != nil {
+		t.Fatalf("unreadable aux affected cold open: %s %v", raw, err)
+	}
+	if info, err := os.Stat(aux); err != nil || !info.IsDir() {
+		t.Fatalf("aux cleanup deleted directory: %v", err)
+	}
+	must(t, os.Remove(aux))
+	writeAt(t, aux, []byte("broken"))
+	log.Seal()
+	if raw, err := log.ReadAux("pending_compact"); raw != nil || err != nil {
+		t.Fatalf("sealed log read corrupt aux: %s %v", raw, err)
+	}
+	if _, err := os.Stat(aux); err != nil {
+		t.Fatalf("sealed log cleaned up aux: %v", err)
+	}
+}
+
+func TestBackendCapabilitiesAndMissingData(t *testing.T) {
+	file := openFileStore(t)
+	memory := NewMemory()
+	if !file.Durable() || !file.Archivable() || memory.Durable() || memory.Archivable() {
+		t.Fatal("unexpected backend capabilities")
+	}
+	if resolved, err := memory.ResolveID("draft"); err != nil || resolved != "" {
+		t.Fatalf("unopened memory draft: %q %v", resolved, err)
+	}
+	log, err := memory.OpenLog("draft")
+	must(t, err)
+	if resolved, err := memory.ResolveID("draft"); err != nil || resolved != "draft" {
+		t.Fatalf("opened memory draft: %q %v", resolved, err)
+	}
+	if recovering, err := memory.RequiresRecovery("draft"); err != nil || recovering {
+		t.Fatalf("memory log recovery: %t %v", recovering, err)
+	}
+	if archived, err := memory.ResolveArchivedID("draft"); err != nil || archived != "" {
+		t.Fatalf("memory archive resolution: %q %v", archived, err)
+	}
+	if meta, err := memory.LoadArchivedMetadata("draft"); meta != nil || err != nil {
+		t.Fatalf("memory archive metadata: %v %v", meta, err)
+	}
+	for _, err := range []error{memory.Archive("draft", time.Now()), memory.Unarchive("draft")} {
+		if !errors.Is(err, ErrArchiveUnsupported) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := memory.ListArchived(); !errors.Is(err, ErrArchiveUnsupported) {
+		t.Fatal(err)
+	}
+	batch := memory.ArchiveBatch([]string{"draft", "../escape"}, time.Now())
+	if len(batch) != 2 || !errors.Is(batch[0], ErrArchiveUnsupported) || !errors.Is(batch[1], ErrInvalidName) {
+		t.Fatal(batch)
+	}
+	if err := log.WriteAux("metadata", json.RawMessage(`{}`)); !errors.Is(err, ErrInvalidName) {
+		t.Fatal(err)
+	}
+	if err := log.WriteAux("pending_compact", json.RawMessage(`null`)); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatal(err)
+	}
+	fileLog, err := file.OpenLog("cold")
+	must(t, err)
+	appendRecord(t, fileLog, `{"role":"user","content":"found"}`)
+	name := "frozen metadata"
+	must(t, file.SaveMetadata("cold", Metadata{SessionName: &name}))
+	must(t, file.Archive("cold", time.Now()))
+	meta, err := file.LoadArchivedMetadata("cold")
+	must(t, err)
+	if meta == nil || meta.SessionName == nil || *meta.SessionName != name {
+		t.Fatalf("archive metadata: %+v", meta)
+	}
+	missing, err := file.LoadArchivedMetadata("missing")
+	must(t, err)
+	if missing != nil {
+		t.Fatalf("missing archived metadata: %+v", missing)
+	}
+}
+
+func TestFileClaimsAndAtomicMetadataUnderBlockedPaths(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+	store, err := NewFile("sessions")
+	must(t, err)
+	if _, err := NewFile(""); err == nil {
+		t.Fatal("empty root accepted")
+	}
+	blocked := pathIn(store.root, "blocker")
+	writeAt(t, blocked, []byte("ordinary file"))
+	claimed, err := store.ClaimID("blocker")
+	must(t, err)
+	if claimed != "blocker" {
+		t.Fatal(claimed)
+	}
+	name := "new title"
+	if err := store.SaveMetadata("blocker", Metadata{SessionName: &name}); err == nil {
+		t.Fatal("materialization accepted a nondirectory")
+	}
+	path := pathIn(pathIn(store.root, "safe"), metadataFile)
+	writeAt(t, path, []byte(`{}`))
+	must(t, os.Chmod(path, 0o640))
+	must(t, store.SaveMetadata("safe", Metadata{SessionName: &name}))
+	info, err := os.Stat(path)
+	must(t, err)
+	if info.Mode().Perm() != 0o640 {
+		t.Fatal(info.Mode())
+	}
+	archive := pathIn(store.root, archiveDir)
+	writeAt(t, archive, []byte("ordinary file"))
+	if _, err := store.ResolveArchivedID("safe"); err != nil {
+		t.Fatalf("blocker should not announce a session: %v", err)
+	}
+	if err := store.Archive("safe", time.Now()); err == nil {
+		t.Fatal("moved to a nondirectory archive")
+	}
+	if entries, err := store.ListArchived(); err != nil || len(entries) != 0 {
+		t.Fatalf("nondirectory archive should list nothing: %v %v", entries, err)
+	}
+	meta, err := store.LoadMetadata("safe")
+	must(t, err)
+	if meta == nil || meta.SessionName == nil || *meta.SessionName != name {
+		t.Fatalf("failed move changed metadata: %+v", meta)
+	}
+}

@@ -79,8 +79,11 @@ func (s *FileStore) Exists(id string) (bool, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	id, unlock, err := s.lockSession(id, false, false)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	dir := pathIn(s.root, id)
 	directory, err := stat(dir)
 	if err != nil || directory == nil || !directory.IsDir() {
@@ -106,8 +109,11 @@ func (s *FileStore) IsListedSession(id string) (bool, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	id, unlock, err := s.lockSession(id, false, false)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	dir := pathIn(s.root, id)
 	info, err := stat(dir)
 	if err != nil || info == nil || !info.IsDir() {
@@ -168,9 +174,10 @@ func (s *FileStore) ReadSummary(id string) (*Summary, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
+	s.layout.RLock()
+	unlock := s.lockCanonical(id)
 	summary, file, size, err := s.summarySnapshot(id)
-	s.mu.Unlock()
+	unlock()
 	if file != nil {
 		defer file.Close()
 		summary.FirstUserMessage = firstUserTitle(func(yield func(json.RawMessage) bool) error {

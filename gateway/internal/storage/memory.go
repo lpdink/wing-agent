@@ -337,9 +337,6 @@ func (l *memoryLog) AppendBatch(records []json.RawMessage) (WriteResult, error) 
 	if err != nil {
 		return NotCommitted, err
 	}
-	for i, record := range prepared {
-		prepared[i] = record[:len(record)-1]
-	}
 	l.store.mu.Lock()
 	defer l.store.mu.Unlock()
 	if l.sealed {
