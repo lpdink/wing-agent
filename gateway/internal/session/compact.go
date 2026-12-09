@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,8 +31,8 @@ type Summary struct {
 type Summarize func(context.Context, CompactRequest) (Summary, error)
 
 type CompactResult struct {
-	OriginalTokens   int64 `json:"original_tokens"`
-	CompressedTokens int64 `json:"compressed_tokens"`
+	OriginalTokens   json.Number `json:"original_tokens"`
+	CompressedTokens json.Number `json:"compressed_tokens"`
 }
 
 type compactOperation struct {
@@ -136,7 +137,7 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 		}
 		return compactOutcome{err: err}
 	}
-	result := CompactResult{summary.Usage.PromptTokens, summary.Usage.CompletionTokens}
+	result := CompactResult{summary.Usage.PromptTokenCount(), summary.Usage.CompletionTokenCount()}
 	st.syncDeclarations()
 	st.publish(Event{Type: "compact_done", SessionID: st.managed.id, Data: map[string]any{
 		"original_tokens": result.OriginalTokens, "compressed_tokens": result.CompressedTokens, "model": st.managed.binding.model.Name,
