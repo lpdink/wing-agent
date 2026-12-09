@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -72,6 +73,10 @@ type ForkResult struct {
 	Draft   string
 }
 
+type forkStager interface {
+	StageFork(context.Context, storage.ForkContent) (storage.ForkStage, error)
+}
+
 type forkSource struct {
 	plan     conversation.ForkPlan
 	metadata storage.Metadata
@@ -87,7 +92,7 @@ func (s *Service) Fork(ctx context.Context, id, target string) (ForkResult, erro
 	}
 	var source forkSource
 	for {
-		source, err = invoke(ctx, owner, func(st *state) (forkSource, error) { return st.forkSnapshot(target) })
+		source, err = invoke(ctx, owner, func(st *state) (forkSource, error) { return st.forkSnapshot(ctx, target) })
 		if err != nil {
 			return ForkResult{}, err
 		}
@@ -100,15 +105,13 @@ func (s *Service) Fork(ctx context.Context, id, target string) (ForkResult, erro
 			return ForkResult{}, ctx.Err()
 		}
 	}
-	owner, err = s.installFork(source)
-	if err != nil {
-		return ForkResult{}, err
-	}
-	created, err := owner.Snapshot(ctx)
-	return ForkResult{Session: created, Draft: source.plan.Draft}, err
+	return s.installFork(ctx, source)
 }
 
-func (st *state) forkSnapshot(target string) (forkSource, error) {
+func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, error) {
+	if err := ctx.Err(); err != nil {
+		return forkSource{}, err
+	}
 	if st.closing {
 		return forkSource{}, ErrClosed
 	}
@@ -121,7 +124,12 @@ func (st *state) forkSnapshot(target string) (forkSource, error) {
 		if m.log == nil {
 			return nil
 		}
-		scanErr = m.log.Scan(yield)
+		scanErr = m.log.Scan(func(line json.RawMessage) bool {
+			return ctx.Err() == nil && yield(line)
+		})
+		if scanErr == nil {
+			scanErr = ctx.Err()
+		}
 		return scanErr
 	}, target, messageID)
 	if scanErr != nil {
@@ -140,6 +148,9 @@ func (st *state) forkSnapshot(target string) (forkSource, error) {
 	}
 	objects := make(map[string][]byte, len(plan.MediaIDs))
 	for _, id := range plan.MediaIDs {
+		if err := ctx.Err(); err != nil {
+			return forkSource{}, err
+		}
 		data, err := m.store.ReadMedia(m.id, id)
 		if err != nil || len(data) == 0 {
 			m.service.options.Logger.Warn("Fork source media is unavailable", "session_id", m.id, "media_id", id, "error", err)
@@ -150,48 +161,94 @@ func (st *state) forkSnapshot(target string) (forkSource, error) {
 	return forkSource{plan: plan, metadata: meta, backend: m.store, media: objects}, nil
 }
 
-func (s *Service) installFork(source forkSource) (*Session, error) {
+func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResult, error) {
+	store, ok := source.backend.(forkStager)
+	if !ok {
+		return ForkResult{}, fmt.Errorf("%w: backend %q cannot publish a fork", ErrUnsupported, source.backend.Name())
+	}
 	cfg, err := s.config()
 	if err != nil {
-		return nil, err
+		return ForkResult{}, err
 	}
 	binding, err := s.initialBinding(cfg, &source.metadata, nil, Override{}, true)
 	if err != nil {
-		return nil, err
+		return ForkResult{}, err
 	}
+	content := storage.ForkContent{Metadata: source.metadata, Media: source.media}
+	nodes := make([]conversation.Node, 0, len(source.plan.Records))
+	for _, record := range source.plan.Records {
+		if err := ctx.Err(); err != nil {
+			return ForkResult{}, err
+		}
+		line, err := conversation.EncodeRecord(record)
+		if err != nil {
+			return ForkResult{}, err
+		}
+		node, err := conversation.DecodeNode(record)
+		if err != nil {
+			return ForkResult{}, err
+		}
+		content.Records = append(content.Records, line)
+		nodes = append(nodes, node)
+	}
+	chain := conversation.NewChain(nodes)
+	stage, err := store.StageFork(ctx, content)
+	if err != nil {
+		return ForkResult{}, err
+	}
+	defer stage.Discard()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing {
-		return nil, ErrClosed
+	if s.closing || s.root.Err() != nil {
+		return ForkResult{}, ErrClosed
 	}
 	id := generatedID()
-	// The new ID is private until the metadata and log can both be hydrated.
-	// Backends may implement atomic installation to also cover interrupted writes.
-	log, err := source.backend.OpenLog(id)
+	if err := s.checkForkID(id, source.backend); err != nil {
+		return ForkResult{}, err
+	}
+	log, err := stage.Publish(ctx, id)
 	if err != nil {
-		return nil, err
-	}
-	if err := appendRecords(log, source.plan.Records); err != nil {
-		log.Seal()
-		return nil, err
-	}
-	for mediaID, data := range source.media {
-		if err := source.backend.WriteMedia(id, mediaID, data); err != nil {
-			s.options.Logger.Warn("Could not copy fork media", "session_id", id, "media_id", mediaID, "error", err)
-		}
-	}
-	chain, err := loadChain(log, s.options.Logger, id)
-	if err == nil {
-		err = source.backend.SaveMetadata(id, source.metadata)
-	}
-	if err != nil {
-		log.Seal()
-		return nil, err
+		return ForkResult{}, err
 	}
 	owner := s.install(id, source.backend, log, source.metadata, binding, chain, true, false)
 	if s.options.OnMaterialize != nil {
 		s.options.OnMaterialize(id, cloneMetadata(source.metadata))
 	}
 	s.notifyChange(id)
-	return owner, nil
+	// Once the backend publishes, settle the request even if its caller left.
+	created, err := owner.Snapshot(context.WithoutCancel(ctx))
+	return ForkResult{Session: created, Draft: source.plan.Draft}, err
+}
+
+// checkForkID runs with the registry locked. The stage itself claims the ID
+// exclusively in its backend.
+func (s *Service) checkForkID(id string, target Backend) error {
+	collision := fmt.Errorf("publish fork %q: %w", id, fs.ErrExist)
+	if s.loaded[id] != nil || s.loading[id] != nil {
+		return collision
+	}
+	var other Backend = s.memory
+	if target == s.memory {
+		other = s.options.File
+		if archive, ok := other.(fileArchive); ok {
+			key, err := archive.ResolveArchivedID(id)
+			if err != nil {
+				return err
+			}
+			if key != "" {
+				return collision
+			}
+		}
+	}
+	if other != nil {
+		key, err := other.ResolveID(id)
+		if err != nil {
+			return err
+		}
+		if key != "" {
+			return collision
+		}
+	}
+	return nil
 }

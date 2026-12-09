@@ -19,6 +19,7 @@ type FileStore struct {
 	// index publication is independent of the live tree.
 	layout            sync.RWMutex
 	archiveMu         sync.Mutex
+	cleanForkStages   sync.Once
 	locksMu           sync.Mutex
 	locks             map[string]*fileSessionLock
 	recovery          sync.Map // canonical ID to confirmed byte offset
