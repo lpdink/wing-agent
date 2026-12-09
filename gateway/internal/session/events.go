@@ -117,7 +117,7 @@ func resultFields(kind string, result Result) map[string]any {
 }
 
 func turnUsage(usage conversation.Usage) map[string]int64 {
-	return map[string]int64{"prompt_tokens": usage.PromptTokens, "completion_tokens": usage.CompletionTokens, "cached_tokens": usage.CachedTokens}
+	return map[string]int64{"input_tokens": usage.PromptTokens, "output_tokens": usage.CompletionTokens, "cached_tokens": usage.CachedTokens}
 }
 
 // AgentInfo is the configuration display used by get, info and sync.
