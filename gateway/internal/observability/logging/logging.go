@@ -178,7 +178,7 @@ func (h handler) Handle(ctx context.Context, record slog.Record) error {
 		return os.ErrClosed
 	}
 	now := s.now().Local()
-	line := now.Format("2006-01-02 15:04:05") + " - " + level + " - " + correlation + diagnostic + " - " + oneLine(record.Message) + fields.String()
+	line := now.Format("2006-01-02 15:04:05") + " - " + level + " - " + correlation + diagnostic + " - " + strings.ToValidUTF8(record.Message, "�") + fields.String()
 	var consoleErr, fileErr error
 	if record.Level >= s.level.Level() {
 		consoleLine := line
@@ -219,8 +219,10 @@ func writeAttr(out *strings.Builder, group string, attr slog.Attr) {
 	out.WriteString(" " + strconv.QuoteToGraphic(group+attr.Key) + "=" + strconv.QuoteToGraphic(value.String()))
 }
 
+var singleLineEscapes = strings.NewReplacer("\r", `\r`, "\n", `\n`, "\x1b", `\x1b`)
+
 func oneLine(text string) string {
-	return strings.NewReplacer("\r", `\r`, "\n", `\n`, "\x1b", `\x1b`).Replace(strings.ToValidUTF8(text, "�"))
+	return singleLineEscapes.Replace(strings.ToValidUTF8(text, "�"))
 }
 
 func goSource(pc uintptr) string {
