@@ -49,7 +49,15 @@ func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
 func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64, error) {
 	offset, recovering := s.confirmedOffset(id)
 	recovering = recovering && live
-	f, err := os.Open(pathIn(pathIn(root, id), historyFile))
+	dir := pathIn(root, id)
+	directory, err := realDirectory(dir)
+	if err != nil || !directory {
+		if recovering {
+			return nil, 0, s.recoverError(id, errors.Join(fs.ErrNotExist, err))
+		}
+		return nil, 0, err
+	}
+	f, err := os.Open(pathIn(dir, historyFile))
 	if err != nil {
 		if recovering {
 			return nil, 0, s.recoverError(id, err)
@@ -117,9 +125,15 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 	}
 	defer unlock()
 	l.id = id
-	path := pathIn(pathIn(s.root, id), historyFile)
+	dir := pathIn(s.root, id)
+	path := pathIn(dir, historyFile)
 	previous, recovering := s.confirmedOffset(id)
-	if !recovering {
+	if recovering {
+		directory, err := realDirectory(dir)
+		if err != nil || !directory {
+			return Indeterminate, s.recoverError(id, errors.Join(fs.ErrNotExist, err))
+		}
+	} else {
 		info, err := stat(path)
 		if err != nil {
 			return NotCommitted, err
@@ -237,7 +251,12 @@ func (l *fileLog) ReadAux(key string) (json.RawMessage, error) {
 		return nil, err
 	}
 	defer unlock()
-	path := pathIn(pathIn(s.root, id), name)
+	dir := pathIn(s.root, id)
+	directory, err := realDirectory(dir)
+	if err != nil || !directory {
+		return nil, err
+	}
+	path := pathIn(dir, name)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -286,7 +305,12 @@ func (l *fileLog) DeleteAux(key string) error {
 		return err
 	}
 	defer unlock()
-	err = syscall.Unlink(pathIn(pathIn(s.root, id), name))
+	dir := pathIn(s.root, id)
+	directory, err := realDirectory(dir)
+	if err != nil || !directory {
+		return err
+	}
+	err = syscall.Unlink(pathIn(dir, name))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}

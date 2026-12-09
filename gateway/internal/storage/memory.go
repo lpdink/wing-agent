@@ -157,7 +157,7 @@ func (s *MemoryStore) ReadSummary(id string) (*Summary, error) {
 		return nil, err
 	}
 	summary := &Summary{ID: id, Metadata: meta}
-	if meta.SessionName == nil {
+	if meta.SessionName == nil || *meta.SessionName == "" {
 		summary.FirstUserMessage = firstUserTitle(func(yield func(json.RawMessage) bool) error {
 			for _, record := range records {
 				if !yield(record) {
