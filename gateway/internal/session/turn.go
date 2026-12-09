@@ -178,7 +178,7 @@ func (t *Turn) append(
 		}
 		committed(st, plan.Tip())
 		if pending != nil {
-			st.appliedPending(t.RequestID, *pending)
+			st.appliedPending(t.RequestID)
 		}
 		return nil
 	})
@@ -197,8 +197,7 @@ func (t *Turn) Emit(ctx context.Context, kind string, data any) error {
 				delete(st.toolTimings, id)
 			}
 		}
-		st.publish(event)
-		return nil
+		return st.publishRequired(event)
 	})
 }
 

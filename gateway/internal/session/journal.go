@@ -97,3 +97,20 @@ func (st *state) persistEvent(event Event) (Event, error) {
 	_ = json.Unmarshal(wire["created_at"], &event.CreatedAt)
 	return event, nil
 }
+
+// publishRequired exposes a durable event only after storage confirms it.
+// Terminal recovery uses publish, which can still notify subscribers on error.
+func (st *state) publishRequired(event Event) error {
+	if st.managed != nil && conversation.EventPersists(event.Type) {
+		if st.writing {
+			return errCommitInFlight
+		}
+		var err error
+		event, err = st.persistEvent(stampEvent(event))
+		if err != nil {
+			return err
+		}
+	}
+	st.publish(event)
+	return nil
+}

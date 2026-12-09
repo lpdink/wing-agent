@@ -229,10 +229,12 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 				return err
 			}
 		}
-		if in.ToolCallID != "" || in.Directed {
-			return st.answer(s.id, in)
+		directed := in.ToolCallID != "" || in.Directed
+		waiting := st.questions[in.ToolCallID]
+		if directed && waiting == nil {
+			return ErrInactiveAsk
 		}
-		if in.Content == "" && len(in.Media) == 0 {
+		if !directed && in.Content == "" && len(in.Media) == 0 {
 			return ErrEmptyInput
 		}
 		st.publish(Event{Type: "delivered", SessionID: s.id, RequestID: in.RequestID})
@@ -247,6 +249,10 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 			if err := st.materialize(true, in.Content); err != nil {
 				return err
 			}
+		}
+		if directed {
+			st.answer(waiting, in)
+			return nil
 		}
 		if err := st.inbox.enqueue(in); err != nil {
 			return err
@@ -292,7 +298,7 @@ func (st *state) publish(events ...Event) {
 				continue
 			}
 			event = stampEvent(event)
-			if conversation.EventPersists(event.Type) {
+			if event.wire == nil && conversation.EventPersists(event.Type) {
 				persisted, err := st.persistEvent(event)
 				if err == nil {
 					event = persisted
@@ -416,7 +422,10 @@ func (s *Session) Interrupt(ctx context.Context) error {
 				return nil
 			}
 			slog.Error("Session worker stalled during interrupt", "session_id", s.id)
-			st.publish(st.active.event("notice", map[string]any{"level": "error", "message": "Worker did not stop after cancellation"}))
+			if st.managed != nil && st.managed.service.options.OnWorkerStall != nil {
+				st.managed.service.options.OnWorkerStall(s.id)
+			}
+			st.publish(st.active.event("notice", map[string]any{"level": "error", "message": "worker did not stop after cancellation"}))
 			for _, ids := range st.interrupted {
 				st.publish(st.active.event("interrupted", ids))
 			}
@@ -469,7 +478,7 @@ func (st *state) finish(t *Turn, result Result, canceled bool) {
 	}
 	if canceled || len(st.interrupted) != 0 {
 		for index, ids := range st.interrupted {
-			if index == 0 {
+			if index == 0 && !errors.Is(result.Err, ErrUncertainHistory) {
 				ids = append(preparing, ids...)
 			}
 			st.publish(t.event("interrupted", ids))
@@ -480,9 +489,9 @@ func (st *state) finish(t *Turn, result Result, canceled bool) {
 			st.publish(t.event("error", result.Err.Error()))
 		}
 		st.publish(t.event("done", result))
-		if errors.Is(result.Err, ErrUncertainHistory) {
-			st.publish(t.event("session_history_refreshed", st.snapshot(t.session.id)))
-		}
+	}
+	if errors.Is(result.Err, ErrUncertainHistory) {
+		st.publish(t.event("session_history_refreshed", st.snapshot(t.session.id)))
 	}
 	st.interrupted = nil
 	st.changed()

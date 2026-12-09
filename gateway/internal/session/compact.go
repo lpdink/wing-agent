@@ -57,13 +57,13 @@ func (s *Service) Compact(ctx context.Context, id, instruction string) (CompactR
 	err = change(ctx, owner, func(st *state) error {
 		switch {
 		case st.compact != nil:
-			return fmt.Errorf("%w: compaction already in progress", ErrBusy)
+			return busyf("compaction already in progress")
 		case st.closing || st.replacing:
-			return fmt.Errorf("%w: session is shutting down", ErrBusy)
+			return busyf("session is shutting down")
 		case st.active != nil:
-			return fmt.Errorf("%w: session is not idle; interrupt the running turn before compacting", ErrBusy)
+			return busyf("session is not idle; interrupt the running turn before compacting")
 		case len(st.inbox.queued) != 0:
-			return fmt.Errorf("%w: session has queued input; wait for it to be accepted", ErrBusy)
+			return busyf("session has queued input; wait for it to be accepted")
 		case s.options.Summarize == nil || st.managed.binding.limits == nil:
 			return invalidf("compactor not configured")
 		}
@@ -110,7 +110,7 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 		st.changed()
 	}()
 	if ctx.Err() != nil || st.closing {
-		return compactOutcome{err: fmt.Errorf("%w: compaction interrupted", ErrBusy)}
+		return compactOutcome{err: busyf("compaction interrupted")}
 	}
 	if workErr != nil {
 		return compactOutcome{err: workErr}
@@ -137,7 +137,11 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 		return compactOutcome{err: err}
 	}
 	result := CompactResult{summary.Usage.PromptTokens, summary.Usage.CompletionTokens}
-	st.compactCommitted("", result, request.Execution.Model.Name)
+	st.syncDeclarations()
+	st.publish(Event{Type: "compact_done", SessionID: st.managed.id, Data: map[string]any{
+		"original_tokens": result.OriginalTokens, "compressed_tokens": result.CompressedTokens, "model": st.managed.binding.model.Name,
+	}})
+	st.publish(Event{Type: "context_stats", SessionID: st.managed.id, Data: st.snapshot(st.managed.id)})
 	return compactOutcome{result: result}
 }
 
@@ -161,7 +165,7 @@ func (t *Turn) PrepareContext(ctx context.Context) error {
 			if err := st.record(plan); err != nil {
 				return err
 			}
-			st.appliedPending(t.RequestID, pending)
+			st.appliedPending(t.RequestID)
 		}
 		if decision.Start != nil {
 			t.startBackground(st, *decision.Start)
@@ -249,19 +253,15 @@ func (st *state) cancelBackground() {
 	}
 }
 
-func (st *state) appliedPending(requestID string, pending conversation.PendingCompact) {
+func (st *state) appliedPending(requestID string) {
 	st.clearPending()
-	usage := value(pending.Usage)
-	st.compactCommitted(requestID, CompactResult{usage.PromptTokens, usage.CompletionTokens}, usage.Model)
+	st.syncDeclarations()
+	st.refreshHistory(requestID)
 }
 
-func (st *state) compactCommitted(requestID string, result CompactResult, model string) {
+func (st *state) syncDeclarations() {
 	b := &st.managed.binding
 	b.declarations = conversation.SyncDeclarations(b.executable)
-	st.publish(Event{Type: "compact_done", SessionID: st.managed.id, RequestID: requestID, Data: map[string]any{
-		"original_tokens": result.OriginalTokens, "compressed_tokens": result.CompressedTokens, "model": model,
-	}})
-	st.refreshHistory(requestID)
 }
 
 func (st *state) refreshHistory(requestID string) {
@@ -271,7 +271,6 @@ func (st *state) refreshHistory(requestID string) {
 }
 
 func (st *state) recordCompactUsage(request CompactRequest, summary Summary) {
-	st.recordLLMUsage(summary.Usage.PromptTokens, summary.Usage.CompletionTokens, summary.Usage.CachedTokens, summary.DurationMS)
 	if notify := st.managed.service.options.OnCompact; notify != nil {
 		notify(request, summary)
 	}

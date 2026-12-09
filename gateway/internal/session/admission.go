@@ -3,6 +3,8 @@ package session
 import (
 	"context"
 	"regexp"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -20,8 +22,13 @@ func validateInput(in Input) error {
 	if !utf8.ValidString(in.Content) {
 		return invalidf("content must be UTF-8 encodable (lone surrogates are not valid UTF-8)")
 	}
-	if in.OriginSessionID != "" {
-		return validateID(in.OriginSessionID, "origin session id")
+	if in.OriginSessionID != "" || in.OriginProvided {
+		if err := validateID(in.OriginSessionID, "origin session id"); err != nil {
+			return err
+		}
+		if strings.ContainsFunc(in.OriginSessionID, func(r rune) bool { return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) }) {
+			return invalidf("invalid origin session id: %q (must stay on one line: no Unicode line/paragraph separator or format character)", in.OriginSessionID)
+		}
 	}
 	return nil
 }

@@ -35,7 +35,7 @@ type archiveBackend interface {
 func (s *Service) Release(ctx context.Context, id string) (ReleaseResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key, _, err := s.resolveLocked(id)
+	key, _, err := s.resolveMutationLocked(ctx, id)
 	if err != nil {
 		return ReleaseResult{}, err
 	}
@@ -54,7 +54,7 @@ func (s *Service) evictLocked(ctx context.Context, id string, owner *Session, ac
 			return ErrBusy
 		}
 		if reason := st.blocker(); reason != "" {
-			return fmt.Errorf("%w: session cannot be %s: %s", ErrBusy, action, reason)
+			return busyf("session cannot be %s: %s", action, reason)
 		}
 		st.close()
 		return nil
@@ -98,7 +98,7 @@ func (s *Service) Archive(ctx context.Context, id string, archived bool) (Archiv
 }
 
 func (s *Service) archiveLocked(ctx context.Context, id string, automatic bool) (ArchiveResult, error) {
-	key, store, err := s.resolveLocked(id)
+	key, store, err := s.resolveMutationLocked(ctx, id)
 	if errors.Is(err, ErrArchived) {
 		return ArchiveResult{true, false, "already archived"}, nil
 	}
@@ -106,7 +106,7 @@ func (s *Service) archiveLocked(ctx context.Context, id string, automatic bool) 
 		return ArchiveResult{}, err
 	}
 	if !store.Durable() {
-		return ArchiveResult{}, fmt.Errorf("%w: store '%s' does not support archiving", ErrBusy, store.Name())
+		return ArchiveResult{}, busyf("store '%s' does not support archiving", store.Name())
 	}
 	backend, ok := store.(archiveBackend)
 	if !ok {
@@ -124,7 +124,7 @@ func (s *Service) archiveLocked(ctx context.Context, id string, automatic bool) 
 		return ArchiveResult{}, err
 	}
 	if other != "" {
-		return ArchiveResult{}, fmt.Errorf("%w: session '%s' exists in both live and archive dirs", ErrBusy, key)
+		return ArchiveResult{}, busyf("session '%s' exists in both live and archive dirs", key)
 	}
 	if pending, err := backend.RequiresRecovery(key); err != nil || pending {
 		return ArchiveResult{}, fmt.Errorf("%w: %w", ErrBusy, errors.Join(storage.ErrRecoveryRequired, err))
@@ -138,7 +138,7 @@ func (s *Service) archiveLocked(ctx context.Context, id string, automatic bool) 
 		}
 	}
 	if err := backend.Archive(key, time.Now()); err != nil {
-		return ArchiveResult{}, fmt.Errorf("%w: session '%s' could not be moved to the archive: %w", ErrBusy, key, err)
+		return ArchiveResult{}, busyf("session '%s' could not be moved to the archive: %s", key, err)
 	}
 	s.notifyChange(key)
 	if s.options.OnArchive != nil {
@@ -168,7 +168,7 @@ func (s *Service) restoreLocked(id string) (ArchiveResult, error) {
 	}
 	if live != "" {
 		if archiveKey != "" {
-			return ArchiveResult{}, fmt.Errorf("%w: session %q exists in both live and archive dirs", ErrBusy, id)
+			return ArchiveResult{}, busyf("session %q exists in both live and archive dirs", id)
 		}
 		return ArchiveResult{false, false, "not archived"}, nil
 	}
@@ -176,7 +176,7 @@ func (s *Service) restoreLocked(id string) (ArchiveResult, error) {
 		return ArchiveResult{}, notFound(id)
 	}
 	if err := backend.Unarchive(archiveKey); err != nil {
-		return ArchiveResult{}, fmt.Errorf("%w: session '%s' could not be moved back from the archive: %w", ErrBusy, archiveKey, err)
+		return ArchiveResult{}, busyf("session '%s' could not be moved back from the archive: %s", archiveKey, err)
 	}
 	meta, err := backend.LoadMetadata(archiveKey)
 	if err == nil {
