@@ -94,13 +94,14 @@ func (c *gatedConn) Write(data []byte) (int, error) {
 }
 
 func (c *gatedConn) SetWriteDeadline(deadline time.Time) error {
-	if c.blocked.Load() {
+	err := c.Conn.SetWriteDeadline(deadline)
+	if err == nil && c.blocked.Load() {
 		select {
 		case c.gate.deadline <- deadline:
 		default:
 		}
 	}
-	return c.Conn.SetWriteDeadline(deadline)
+	return err
 }
 
 func TestSlowConsumerDetachesBeforeSocketDrains(t *testing.T) {
@@ -189,14 +190,16 @@ func TestTerminalCancelsBlockedViewerWrites(t *testing.T) {
 			}
 			gate.waitStart(t)
 			code, reason := 4009, "superseded"
+			var closeResult chan bool
 			if action == "replace" {
 				next := dial(t, path, nil)
 				readWS(t, next, &attached)
 			} else {
 				code, reason = 1000, "terminal closed"
-				if !terms.Close(created.Terminal.ID) {
-					t.Fatal("terminal had already closed")
-				}
+				// Close also waits for PTY and process-group cleanup. Release the
+				// socket write when its deadline is armed, while Close is running.
+				closeResult = make(chan bool, 1)
+				go func() { closeResult <- terms.Close(created.Terminal.ID) }()
 			}
 			gate.waitDeadline(t)
 			gate.unblock()
@@ -207,6 +210,16 @@ func TestTerminalCancelsBlockedViewerWrites(t *testing.T) {
 						t.Fatalf("expected close %d %s, got %v", code, reason, err)
 					}
 					break
+				}
+			}
+			if closeResult != nil {
+				select {
+				case closed := <-closeResult:
+					if !closed {
+						t.Fatal("terminal had already closed")
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("terminal close did not complete")
 				}
 			}
 		})

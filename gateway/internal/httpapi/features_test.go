@@ -346,7 +346,7 @@ func TestTerminalExplicitCloseReapsBackgroundGroup(t *testing.T) {
 	t.Setenv("WING_HOME", filepath.Join(home, "wing"))
 	terms := terminal.New()
 	t.Cleanup(terms.Shutdown)
-	_, server := testServer(t, Options{Terminals: terms})
+	_, server, gate := gatedServer(t, Options{Terminals: terms})
 	status, data := post(t, server.URL+"/api/terminal/create", "", `{"cols":80,"rows":24,"shell":"/bin/sh"}`)
 	var created struct {
 		Terminal terminal.Info `json:"terminal"`
@@ -382,9 +382,38 @@ func TestTerminalExplicitCloseReapsBackgroundGroup(t *testing.T) {
 	if pgid, err := unix.Getpgid(child); err != nil || pgid == info.PID {
 		t.Fatalf("expected separate job group, got %d (%v)", pgid, err)
 	}
-	if status, body := post(t, server.URL+"/api/terminal/close", "", fmt.Sprintf(`{"id":%q}`, info.ID)); status != 200 || body != `{"ok":true,"closed":true}` {
-		t.Fatalf("close %d: %s", status, body)
+	gate.armed.Store(true)
+	if err := ws.WriteMessage(websocket.BinaryMessage, []byte("printf 'closing\\n'\r")); err != nil {
+		t.Fatal(err)
 	}
+	gate.waitStart(t)
+
+	closeReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/api/terminal/close",
+		strings.NewReader(fmt.Sprintf(`{"id":%q}`, info.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeReq.Header.Set("Content-Type", "application/json")
+	type closeResponse struct {
+		status int
+		body   []byte
+		err    error
+	}
+	closed := make(chan closeResponse, 1)
+	go func() {
+		res, err := (&http.Client{Timeout: 8 * time.Second}).Do(closeReq)
+		if err != nil {
+			closed <- closeResponse{err: err}
+			return
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		closed <- closeResponse{res.StatusCode, body, err}
+	}()
+	// The background group keeps HTTP close waiting through its signal grace
+	// periods. The viewer can finish its blocked write during that cleanup.
+	gate.waitDeadline(t)
+	gate.unblock()
 	for {
 		_, _, err := ws.ReadMessage()
 		if err != nil {
@@ -393,6 +422,10 @@ func TestTerminalExplicitCloseReapsBackgroundGroup(t *testing.T) {
 			}
 			break
 		}
+	}
+	res := <-closed
+	if res.err != nil || res.status != 200 || string(res.body) != `{"ok":true,"closed":true}` {
+		t.Fatalf("close %d: %s (%v)", res.status, res.body, res.err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
