@@ -14,10 +14,10 @@ from unittest.mock import patch
 from wing.chain import TrackedList
 from wing.context.compaction import Compactor, PendingCompact, pick_cut
 from wing.context.manager import ContextManager
-from wing.event import wire_dump
+from wing.event import EVENT_TYPES, FACT_EVENTS, wire_dump
 from wing.schema import LLMResponse, LLMUsage, Message, Tool, ToolParam
 from wing.session.fork import _fork_slice, _remap_record_uuids
-from wing.session.session import Session, serialize_message
+from wing.session.session import Session
 
 STAMP = "2026-01-02T03:04:05.123456"
 MEDIA = {"id": "a" * 64, "mime": "image/png", "bytes": 421, "width": 31, "height": 82}
@@ -313,7 +313,11 @@ def main() -> dict[str, object]:
                 "tool_old": old.to_openai(),
                 "tool_new": new.to_openai(),
                 "reminder": cm.get_context_window()[-1].content,
-                "pure_image_projection": serialize_message(window[-1]),
+                "resources_info": cm.get_skills_info(),
+                "event_policy": {
+                    name: {"persist": cls.persist, "replay": name in FACT_EVENTS}
+                    for name, cls in sorted(EVENT_TYPES.items())
+                },
             }
         finally:
             os.chdir(old_dir)

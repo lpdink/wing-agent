@@ -33,21 +33,16 @@ func appendJSONValue(text *strings.Builder, decoder *json.Decoder) error {
 	}
 	switch value := token.(type) {
 	case json.Delim:
-		if value != '{' && value != '[' {
+		if value == '{' {
+			return appendJSONObject(text, decoder)
+		}
+		if value != '[' {
 			return fmt.Errorf("unexpected JSON delimiter %q", value)
 		}
 		text.WriteRune(rune(value))
 		for first := true; decoder.More(); first = false {
 			if !first {
 				text.WriteString(", ")
-			}
-			if value == '{' {
-				key, err := decoder.Token()
-				if err != nil {
-					return err
-				}
-				text.WriteString(jsonText(key.(string)))
-				text.WriteString(": ")
 			}
 			if err := appendJSONValue(text, decoder); err != nil {
 				return err
@@ -67,6 +62,45 @@ func appendJSONValue(text *strings.Builder, decoder *json.Decoder) error {
 	case nil:
 		text.WriteString("null")
 	}
+	return nil
+}
+
+func appendJSONObject(text *strings.Builder, decoder *json.Decoder) error {
+	type field struct {
+		key, value string
+	}
+	var fields []field
+	positions := make(map[string]int)
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		key := token.(string)
+		var value strings.Builder
+		if err := appendJSONValue(&value, decoder); err != nil {
+			return err
+		}
+		if index, found := positions[key]; found {
+			fields[index].value = value.String()
+		} else {
+			positions[key] = len(fields)
+			fields = append(fields, field{key, value.String()})
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return err
+	}
+	text.WriteByte('{')
+	for i, field := range fields {
+		if i > 0 {
+			text.WriteString(", ")
+		}
+		text.WriteString(jsonText(field.key))
+		text.WriteString(": ")
+		text.WriteString(field.value)
+	}
+	text.WriteByte('}')
 	return nil
 }
 
@@ -194,5 +228,9 @@ func jsonFloat(raw json.RawMessage) (float64, bool) {
 		text = trimSpace(text)
 	}
 	value, err := strconv.ParseFloat(text, 64)
-	return value, err == nil && !math.IsInf(value, 0) && !math.IsNaN(value)
+	return value, err == nil && finite(value)
+}
+
+func finite(value float64) bool {
+	return !math.IsInf(value, 0) && !math.IsNaN(value)
 }

@@ -1259,21 +1259,135 @@
     }
   },
   "reminder": "[System Reminder] Your available tools have changed.\n\nRemoved: Remove (namespace: z-client)\nAdded: New (namespace: a-client)\n\nAvailable tools (full schema):\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"New\", \"description\": \"新 <>& \", \"parameters\": {\"type\": \"object\", \"properties\": {\"z\": {\"type\": \"boolean\", \"default\": false}, \"a\": {\"type\": \"number\", \"default\": 1.0}, \"messages\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"x\": null}}}, \"required\": [\"messages\"]}}}\n</tools>\n\nThe tools listed in the system prompt above may be outdated.\nUse ONLY the tools listed in this reminder going forward.\nIf you attempt to call a removed tool, you will receive an error.",
-  "pure_image_projection": {
-    "role": "user",
-    "content": "",
-    "uuid": "p",
-    "ts": "2026-01-02T03:04:05.123456",
-    "media": [
-      {
-        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "mime": "image/png",
-        "bytes": 421,
-        "width": 31,
-        "height": 82,
-        "name": null
-      }
-    ],
-    "origin_session_id": "sender"
+  "resources_info": "📚 Skills patterns:\n  - skills/**/SKILL.md\n\n已加载的 Skills:\n  same: First <>&\n  测试: two\nlines\n\n\nRules patterns:\n  - rules/*.md\n  - rules/a.md\n已加载的 Rules 文件:\n  rules/a.md\n  rules/z.md\n  rules/a.md",
+  "event_policy": {
+    "ask": {
+      "persist": true,
+      "replay": true
+    },
+    "ask_settled": {
+      "persist": true,
+      "replay": true
+    },
+    "assistant_turn": {
+      "persist": false,
+      "replay": false
+    },
+    "branch_targets": {
+      "persist": false,
+      "replay": false
+    },
+    "compact_done": {
+      "persist": true,
+      "replay": true
+    },
+    "context_stats": {
+      "persist": false,
+      "replay": false
+    },
+    "delivered": {
+      "persist": false,
+      "replay": false
+    },
+    "diff_content": {
+      "persist": true,
+      "replay": true
+    },
+    "done": {
+      "persist": true,
+      "replay": false
+    },
+    "error": {
+      "persist": true,
+      "replay": true
+    },
+    "interrupted": {
+      "persist": true,
+      "replay": true
+    },
+    "llm_call_finished": {
+      "persist": false,
+      "replay": false
+    },
+    "llm_call_metrics": {
+      "persist": false,
+      "replay": false
+    },
+    "notice": {
+      "persist": false,
+      "replay": false
+    },
+    "reasoning": {
+      "persist": false,
+      "replay": false
+    },
+    "session_history_refreshed": {
+      "persist": false,
+      "replay": false
+    },
+    "session_init": {
+      "persist": false,
+      "replay": false
+    },
+    "session_state_changed": {
+      "persist": false,
+      "replay": false
+    },
+    "settings_changed": {
+      "persist": false,
+      "replay": false
+    },
+    "sync_session": {
+      "persist": false,
+      "replay": false
+    },
+    "text": {
+      "persist": false,
+      "replay": false
+    },
+    "tool_call": {
+      "persist": false,
+      "replay": false
+    },
+    "tool_call_result": {
+      "persist": false,
+      "replay": false
+    },
+    "tool_call_stream": {
+      "persist": false,
+      "replay": false
+    },
+    "tool_execution_timing": {
+      "persist": false,
+      "replay": false
+    },
+    "tool_result_turn": {
+      "persist": false,
+      "replay": false
+    },
+    "turn_result": {
+      "persist": true,
+      "replay": false
+    },
+    "turn_started": {
+      "persist": true,
+      "replay": false
+    },
+    "user_message_accepted": {
+      "persist": true,
+      "replay": false
+    },
+    "user_message_committed": {
+      "persist": false,
+      "replay": false
+    },
+    "user_message_queued": {
+      "persist": false,
+      "replay": false
+    },
+    "user_messages_dropped": {
+      "persist": false,
+      "replay": false
+    }
   }
 }

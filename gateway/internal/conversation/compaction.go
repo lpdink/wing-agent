@@ -210,8 +210,8 @@ func (chain *Chain) PlanManualCommit(work CompactWork, content, newUUID, timesta
 		end = window[len(window)-1].UUID
 	}
 	root := Message{UUID: newUUID, Role: RoleUser, Timestamp: timestamp, Content: &content, UnzipLastUUID: end, UsageBoundaryUUID: newUUID}
-	plan := HistoryPlan{BaseTip: chain.tip, Nodes: []Node{{Message: &root}}, Tip: newUUID}
-	return plan, chain.Validate(plan)
+	plan := HistoryPlan{baseTip: chain.tip, nodes: []Node{{Message: &root}}, tip: newUUID, replace: true}
+	return plan, chain.validate(plan)
 }
 
 func (chain *Chain) PlanPendingCompact(pending PendingCompact, next *Message, newID func() string, timestamp string) (HistoryPlan, error) {
@@ -221,7 +221,7 @@ func (chain *Chain) PlanPendingCompact(pending PendingCompact, next *Message, ne
 		return HistoryPlan{}, ErrCompactionAborted
 	}
 	root := Message{UUID: newID(), Role: RoleUser, Timestamp: timestamp, Content: &pending.CompactContent, UnzipLastUUID: pending.EndUUID}
-	plan := HistoryPlan{BaseTip: chain.tip, Nodes: []Node{{Message: &root}}, Tip: root.UUID}
+	plan := HistoryPlan{baseTip: chain.tip, nodes: []Node{{Message: &root}}, tip: root.UUID, replace: true}
 	tail := window[end+1:]
 	ids := make(map[string]string, len(tail))
 	for _, message := range tail {
@@ -229,23 +229,23 @@ func (chain *Chain) PlanPendingCompact(pending PendingCompact, next *Message, ne
 	}
 	for _, message := range tail {
 		oldUUID := message.UUID
-		message.UUID, message.ParentUUID = ids[oldUUID], plan.Tip
+		message.UUID, message.ParentUUID = ids[oldUUID], plan.tip
 		message.emptyUUID, message.emptyParent = false, false
 		message.UsageBoundaryUUID, message.emptyBoundary = ids[message.UsageBoundaryUUID], false
 		stampMessage(&message, timestamp)
-		plan.Nodes = append(plan.Nodes, Node{Message: &message})
-		plan.Tip = message.UUID
+		plan.nodes = append(plan.nodes, Node{Message: &message})
+		plan.tip = message.UUID
 	}
 	if next != nil {
 		message := *next
-		message.UUID, message.ParentUUID = newID(), plan.Tip
+		message.UUID, message.ParentUUID = newID(), plan.tip
 		message.emptyUUID, message.emptyParent = false, false
 		stampMessage(&message, timestamp)
-		plan.Nodes = append(plan.Nodes, Node{Message: &message})
-		plan.Tip = message.UUID
+		plan.nodes = append(plan.nodes, Node{Message: &message})
+		plan.tip = message.UUID
 	}
-	root.UsageBoundaryUUID = plan.Tip
-	return plan, chain.Validate(plan)
+	root.UsageBoundaryUUID = plan.tip
+	return plan, chain.validate(plan)
 }
 
 func renderCompactNode(interval []Message, summary string) string {
