@@ -191,41 +191,53 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 		content.Records = append(content.Records, line)
 		nodes = append(nodes, node)
 	}
-	chain := conversation.NewChain(nodes)
+	id := generatedID()
+	_, release, err := s.reserveSession(ctx, id)
+	if err != nil {
+		return ForkResult{}, err
+	}
+	defer release()
+	if err := s.checkForkID(id, source.backend); err != nil {
+		return ForkResult{}, err
+	}
 	stage, err := store.StageFork(ctx, content)
 	if err != nil {
 		return ForkResult{}, err
 	}
 	defer stage.Discard()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closing || s.root.Err() != nil {
+	// An admitted fork may finish while Close waits for its reservation.
+	// Once published, its receipt comes from the prepared state, even if
+	// Close has already stopped admitting new hot owners.
+	chain := conversation.NewChain(nodes)
+	initial := state{inbox: newInbox(), chain: chain, managed: &managedSession{
+		service: s, store: source.backend, id: id, metadata: source.metadata,
+		materialized: true, binding: binding,
+	}}
+	created := initial.snapshot(id)
+	if s.isClosing() || s.root.Err() != nil {
 		return ForkResult{}, ErrClosed
-	}
-	id := generatedID()
-	if err := s.checkForkID(id, source.backend); err != nil {
-		return ForkResult{}, err
 	}
 	log, err := stage.Publish(ctx, id)
 	if err != nil {
 		return ForkResult{}, err
 	}
-	owner := s.install(id, source.backend, log, source.metadata, binding, chain, true, false)
+	if _, err := s.publishSession(id, source.backend, log, source.metadata, binding, chain, true, false); err != nil {
+		// Close already owns teardown. The complete cold child is committed.
+		log.Seal()
+	}
 	if s.options.OnMaterialize != nil {
 		s.options.OnMaterialize(id, cloneMetadata(source.metadata))
 	}
 	s.notifyChange(id)
-	// Once the backend publishes, settle the request even if its caller left.
-	created, err := owner.Snapshot(context.WithoutCancel(ctx))
-	return ForkResult{Session: created, Draft: source.plan.Draft}, err
+	return ForkResult{Session: created, Draft: source.plan.Draft}, nil
 }
 
-// checkForkID runs with the registry locked. The stage itself claims the ID
-// exclusively in its backend.
+// checkForkID runs with the canonical key reserved. The stage itself claims
+// the ID exclusively in its backend.
 func (s *Service) checkForkID(id string, target Backend) error {
 	collision := fmt.Errorf("publish fork %q: %w", id, fs.ErrExist)
-	if s.loaded[id] != nil || s.loading[id] != nil {
+	if s.owner(id) != nil {
 		return collision
 	}
 	var other Backend = s.memory

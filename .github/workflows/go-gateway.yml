@@ -2,14 +2,16 @@ name: Go Gateway
 
 on:
   push:
-    branches: [feature/go-gateway]
+    branches: [develop, feature/go-gateway]
+  pull_request:
+    branches: [develop, feature/go-gateway]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: go-gateway-${{ github.ref }}
+  group: go-gateway-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,6 +24,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       GO_GATEWAY_VERSION: 0.0.0+branch
+      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
@@ -30,8 +33,8 @@ jobs:
           cache-dependency-path: gateway/go.sum
       - name: Format and static analysis
         run: make check-go
-      - name: Unit tests under race detector
-        run: make test-go-race
+      - name: Unit tests and race detector at the minimum Go version
+        run: make test-go test-go-race
       - uses: dtolnay/rust-toolchain@stable
       - name: Build and install the native gateway and Rust CLI
         env:
@@ -78,7 +81,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
-          go-version-file: gateway/go.mod
+          go-version-file: gateway/.go-coverage-version
           cache-dependency-path: gateway/go.sum
       - uses: astral-sh/setup-uv@v6
         with:
@@ -102,6 +105,8 @@ jobs:
             target/go/probe-python-execution.json target/go/probe-go-coverage-execution.json
       - name: Check patch coverage
         if: ${{ !cancelled() }}
+        env:
+          PATCH_BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || github.ref == 'refs/heads/develop' && github.event.before || 'origin/develop' }}
         run: make patch-cov-go
       - uses: actions/upload-artifact@v4
         if: always()
@@ -109,6 +114,7 @@ jobs:
           name: coverage-go
           path: |
             target/go/coverage-*.out
+            target/go/coverage-*.out.toolchain
             target/go/patch.json
             target/go/probe-*.xml
             target/go/probe-*-execution.json
