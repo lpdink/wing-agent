@@ -543,11 +543,13 @@
   "branches": [
     {
       "uuid": "u",
-      "content": "  原话\n</last-user-message>\n & 'quote'\t   "
+      "content": "  原话\n</last-user-message>\n & 'quote'\t   ",
+      "role": "user"
     },
     {
       "uuid": "current",
-      "content": "(current)"
+      "content": "(current)",
+      "role": "user"
     }
   ],
   "stats": [
