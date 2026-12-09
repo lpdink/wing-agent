@@ -12,7 +12,6 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
-	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
 func (s *sessionTransport) list(w http.ResponseWriter, r *http.Request) {
@@ -111,25 +110,8 @@ func watchRow(row session.Row) httpapi.SessionListRow {
 		LastTurnEnd: row.LastTurnEnd, LastTurnSubtype: row.LastTurnSubtype, Status: row.Status,
 		Tags: row.Tags, TagMeta: tags, ModelID: row.ModelID, ModelName: &row.ModelName,
 		ProviderName: &row.ProviderName, ModelDisplayName: row.DisplayName,
-		SortTime: sortTime(row.ID, row.LastInteraction),
+		SortTime: row.SortTime,
 	}
-}
-
-func sortTime(id string, interaction *string) float64 {
-	if interaction != nil {
-		for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
-			if stamp, err := time.ParseInLocation(layout, *interaction, time.Local); err == nil {
-				return float64(stamp.UnixMicro()) / 1e6
-			}
-		}
-	}
-	const layout = "20060102-150405"
-	if len(id) >= len(layout) {
-		if stamp, err := time.ParseInLocation(layout, id[:len(layout)], time.Local); err == nil {
-			return float64(stamp.Unix())
-		}
-	}
-	return 0
 }
 
 func nonemptyString(value string) *string {
@@ -307,8 +289,17 @@ func (s *sessionTransport) listArchived(w http.ResponseWriter, r *http.Request) 
 	}
 	config := s.config()
 	type archivedRow struct {
-		storage.ArchiveEntry
-		DisplayName *string `json:"model_display_name"`
+		ID              string   `json:"id"`
+		Name            *string  `json:"name"`
+		Workspace       *string  `json:"workspace"`
+		TemplateName    *string  `json:"template_name"`
+		LastInteraction *string  `json:"last_interaction"`
+		ArchivedAt      *string  `json:"archived_at"`
+		Tags            []string `json:"tags"`
+		ModelID         *string  `json:"model_id"`
+		ModelName       *string  `json:"model_name"`
+		ProviderName    *string  `json:"provider_name"`
+		DisplayName     *string  `json:"model_display_name"`
 	}
 	result := make([]archivedRow, 0, len(rows))
 	for _, row := range rows {
@@ -318,7 +309,11 @@ func (s *sessionTransport) listArchived(w http.ResponseWriter, r *http.Request) 
 				displayName = ref.Spec.DisplayName
 			}
 		}
-		result = append(result, archivedRow{row, displayName})
+		result = append(result, archivedRow{
+			ID: row.ID, Name: row.Name, Workspace: row.Workspace, TemplateName: row.TemplateName,
+			LastInteraction: row.LastInteraction, ArchivedAt: row.ArchivedAt, Tags: append([]string{}, row.Tags...),
+			ModelID: row.ModelID, ModelName: row.ModelName, ProviderName: row.ProviderName, DisplayName: displayName,
+		})
 	}
 	httpapi.WriteJSON(w, 200, struct {
 		Sessions []archivedRow `json:"sessions"`
@@ -365,7 +360,12 @@ func (s *sessionTransport) compact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		httpapi.WriteError(w, sessionError(err))
+		response := sessionError(err)
+		var coded *httpapi.Error
+		if !errors.As(response, &coded) {
+			response = &httpapi.Error{Status: 500, Detail: "compact failed: " + err.Error()}
+		}
+		httpapi.WriteError(w, response)
 		return
 	}
 	httpapi.WriteJSON(w, 200, struct {

@@ -10,7 +10,6 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/cacheledger"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/media"
-	"github.com/lpdink/wing-agent/gateway/internal/observability/logging"
 	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
@@ -36,12 +35,11 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 		},
 	})
 	service, wakes := newWakeSessionService(ctx, deps, session.Options{
-		File: deps.Storage, Config: deps.Config, Tools: deps.Tools,
-		Run: func(ctx context.Context, active *session.Turn) session.Result {
-			ctx = logging.WithCorrelation(ctx, logging.Correlation{SessionID: active.SessionID(), RequestID: active.RequestID})
-			return runner.Run(ctx, active)
-		},
-		OnEvent: deps.Metrics.onEvent,
+		File: deps.Storage, Config: deps.Config, Tools: deps.Tools, Logger: deps.Logger,
+		Run:     deps.Metrics.runTurn(runner.Run),
+		OnEvent: deps.Metrics.onEvent, OnEventFanout: deps.Metrics.observeEventFanout,
+		OnMaterialize: deps.Metrics.onMaterialize, OnCompact: deps.Metrics.onCompact, OnEvict: deps.Metrics.onEvict,
+		OnWorkerStall: func(string) { deps.Metrics.registry.RecordError("worker", "undead") },
 		ExpandInput: func(input string) (string, error) {
 			expanded, err := deps.Commands().ExpandInput(input)
 			if err != nil {
@@ -53,15 +51,10 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 		OnChange: deps.SessionChanged, OnArchiveChanged: deps.ArchiveChanged,
 		OnArchive: func(id string) { ledger.Clear(ctx, id) },
 		Summarize: func(ctx context.Context, request session.CompactRequest) (session.Summary, error) {
-			reply, err := runner.Summarize(ctx, turn.CompactRequest{SessionID: request.SessionID,
-				Binding: deps.turnBinding(request.SessionID, request.Execution), Work: request.Work, Instruction: request.Instruction})
-			summary := session.Summary{Text: reply.Text, DurationMS: reply.Duration.Milliseconds()}
-			if reply.Usage != nil {
-				summary.Usage = *reply.Usage
-			}
-			return summary, err
+			return deps.Metrics.summarize(ctx, runner, request, deps.turnBinding(request.SessionID, request.Execution))
 		},
 	})
+	deps.Metrics.wakeMetrics = wakes.Metrics
 	deps.Metrics.sessions = func(ctx context.Context) (metrics.SessionReadout, error) {
 		live, err := service.LiveStats(ctx)
 		return metrics.SessionReadout(live), err
@@ -76,6 +69,9 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			registerCacheRoutes(router, ledger, service.ResolveSession)
 		},
 		Start: func(ctx context.Context, config *settings.Config) error {
+			if _, err := service.ListArchived(ctx); err != nil && ctx.Err() == nil {
+				deps.Logger.WarnContext(ctx, "reconcile archive index", "error", err)
+			}
 			wakes.Start(ctx)
 			jobs.start(ctx, config, deps, service)
 			return nil
@@ -172,28 +168,18 @@ func (j *sessionJobs) start(ctx context.Context, config *settings.Config, deps D
 	j.done = make(chan struct{})
 	boot := config.Values().Sessions
 	var running sync.WaitGroup
-	running.Go(func() { deps.Metrics.registry.RunHeartbeat(ctx) })
+	running.Go(func() { deps.Metrics.backfillCatalog(ctx) })
 	running.Go(func() {
 		interval := seconds(boot.Eviction.SweepIntervalSeconds)
 		periodic(ctx, interval, interval, func() {
 			eviction := deps.Config().Values().Sessions.Eviction
 			if eviction.Enabled {
-				for _, id := range service.EvictIdle(ctx, seconds(eviction.IdleTTLSeconds)) {
-					loggerCtx := logging.WithCorrelation(ctx, logging.Correlation{SessionID: id})
-					deps.Logger.DebugContext(loggerCtx, "session evicted", logging.SessionEvicted.Attr())
-				}
+				service.EvictIdle(ctx, seconds(eviction.IdleTTLSeconds))
 			}
 		})
 	})
 	running.Go(func() {
-		first := true
 		periodic(ctx, seconds(boot.Archive.StartupDelaySeconds), seconds(boot.Archive.SweepIntervalSeconds), func() {
-			if first {
-				first = false
-				if _, err := service.ListArchived(ctx); err != nil && ctx.Err() == nil {
-					deps.Logger.WarnContext(ctx, "reconcile archive index", "error", err)
-				}
-			}
 			idleDays := deps.Config().Values().Sessions.Archive.IdleDays
 			if idleDays <= 0 {
 				return

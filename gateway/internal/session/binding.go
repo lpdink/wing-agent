@@ -3,10 +3,12 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"unicode/utf8"
@@ -82,7 +84,11 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 		if selected, ok := cfg.LookupAgent(*templateName); ok {
 			template = selected
 		} else if !restore {
-			return binding{}, invalidf("Agent 模板 '%s' 不存在。", *templateName)
+			names := make([]string, 0)
+			for _, agent := range cfg.Values().Agents {
+				names = append(names, fmt.Sprintf("'%s'", agent.Name))
+			}
+			return binding{}, invalidf("Agent 模板 '%s' 不存在。可用模板: [%s]", *templateName, strings.Join(names, ", "))
 		}
 	}
 	meta.TemplateName = ptr(template.Name)
@@ -198,7 +204,7 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bo
 	}
 	bindings, missing := registry.ResolveRefs(requested)
 	if !restore && refs != nil && len(missing) != 0 {
-		return invalidf("Unknown tool reference %q", missing[0])
+		return invalidf("cannot resolve tool reference: '%s'", missing[0])
 	}
 	if restore && refs != nil && len(requested) != 0 && len(bindings) == 0 {
 		bindings, _ = registry.ResolveRefs(b.template.Tools)
@@ -358,4 +364,40 @@ func cloneMetadata(meta storage.Metadata) storage.Metadata {
 	meta.Tags = slices.Clone(meta.Tags)
 	meta.TagMeta = maps.Clone(meta.TagMeta)
 	return meta
+}
+
+// skillsInfo renders the loaded resource snapshot, using the patterns bound
+// when this agent was installed and any resources loaded since then.
+func (b binding) skillsInfo() string {
+	var lines []string
+	if len(b.template.Skills) > 0 {
+		lines = append(lines, "📚 Skills patterns:")
+		for _, pattern := range b.template.Skills {
+			lines = append(lines, "  - "+pattern)
+		}
+		lines = append(lines, "")
+	}
+	if len(b.resources.Skills) == 0 {
+		lines = append(lines, "暂无已加载的 Skills")
+	} else {
+		lines = append(lines, "已加载的 Skills:")
+		for _, skill := range b.resources.Skills {
+			lines = append(lines, "  "+skill.Name+": "+skill.Description)
+		}
+	}
+	if len(b.template.Rules) > 0 {
+		lines = append(lines, "", "Rules patterns:")
+		for _, pattern := range b.template.Rules {
+			lines = append(lines, "  - "+pattern)
+		}
+		if len(b.resources.Rules) == 0 {
+			lines = append(lines, "暂无已加载的 Rules 文件")
+		} else {
+			lines = append(lines, "已加载的 Rules 文件:")
+			for _, rule := range b.resources.Rules {
+				lines = append(lines, "  "+rule.Source.Path)
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }

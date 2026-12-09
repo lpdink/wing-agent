@@ -239,12 +239,14 @@ func New(ctx context.Context, options Options) (*App, error) {
 		}
 		return tools.DefaultRemoteTimeout
 	})
+	remoteAdapter := &remoteTools{remote: remote, log: logger, hosts: make(map[*httpapi.Client]*tools.Host)}
 	a.wire = httpapi.New(httpapi.Options{
 		Host: policyHost, Version: options.Version, Commit: options.Commit, Started: started,
 		Origins: origins, Policy: func() httpapi.Policy { return a.state.Load().policy },
 		Shutdown: options.Shutdown, Sessions: a.services.Sessions, HTTPMiddleware: a.serializeSettings,
-		RemoteTools: &remoteTools{remote: remote, log: logger, hosts: make(map[*httpapi.Client]*tools.Host)},
-		Terminals:   a.terminal, SessionWorkspace: a.services.SessionWorkspace,
+		RemoteTools: remoteAdapter, OnWebSocketError: a.metrics.onWebSocketError,
+		OnHTTPRequest: a.metrics.observeHTTP, OnAuthRejection: a.metrics.observeAuthRejection,
+		Terminals: a.terminal, SessionWorkspace: a.services.SessionWorkspace,
 		SessionFiles: a.services.SessionFiles, SessionList: a.services.SessionList,
 		Register: func(router *httpapi.Router) {
 			a.register(router)
@@ -255,6 +257,11 @@ func New(ctx context.Context, options Options) (*App, error) {
 		},
 	})
 	a.activeWire.Store(a.wire)
+	a.metrics.attachWebSockets(func() (httpapi.WebSocketStats, int) {
+		stats := a.wire.WebSocketStats()
+		return stats, stats.Clients
+	}, remoteAdapter)
+	a.metrics.startHeartbeat()
 	a.server = &http.Server{Handler: http.HandlerFunc(a.serveRequest), ReadHeaderTimeout: 10 * time.Second}
 	ready = true
 	return a, nil
@@ -288,7 +295,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 		err = errors.Join(err, a.services.Close(ctx))
 	}
 	a.pool.Close()
-	err = errors.Join(err, a.db.Close())
+	err = errors.Join(err, a.metrics.close(ctx), a.db.Close())
 	if a.logSink != nil {
 		err = errors.Join(err, a.logSink.Close())
 	}

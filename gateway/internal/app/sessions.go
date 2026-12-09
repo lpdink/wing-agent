@@ -51,13 +51,17 @@ func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client
 		s.keys[client] = key
 	}
 	s.mu.Unlock()
-	return sessionError(s.service.Subscribe(ctx, id, key, replay, func(events ...session.Event) bool {
+	err := s.service.Subscribe(ctx, id, key, replay, func(events ...session.Event) bool {
 		batch := make([]httpapi.Event, 0, len(events))
 		for _, event := range events {
 			batch = append(batch, httpapi.Event{Type: event.Type, Value: event.Wire()})
 		}
 		return client.Enqueue(batch...)
-	}))
+	})
+	if err != nil && client.Context().Err() != nil {
+		return &httpapi.Error{Status: 400, Detail: "client not connected"}
+	}
+	return sessionError(err)
 }
 
 func (s *sessionTransport) Unsubscribe(ctx context.Context, client *httpapi.Client, id string) {
@@ -212,7 +216,8 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		"session_name": meta.SessionName, "workdir": meta.Workspace, "parent_session_id": meta.ParentSessionID,
 		"last_turn_end": meta.LastTurnEnd, "last_turn_subtype": meta.LastTurnSubtype, "status": snap.Status,
 		"context_stats": map[string]any{"message_count": snap.Stats.MessageCount, "total_tokens": snap.Stats.Tokens},
-		"system_prompt": exec.System.Compose().Text(), "tags": append([]string{}, meta.Tags...),
+		"system_prompt": exec.System.Compose().Text(), "skills_info": snap.SkillsInfo,
+		"tags":     append([]string{}, meta.Tags...),
 		"tag_meta": tagMeta, "usage": usage,
 	})
 }

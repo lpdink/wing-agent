@@ -36,6 +36,15 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		if target != "current" && (st.willRunAgain() || st.replacing || st.writing) {
 			return nil, busyf("wait or interrupt before rewinding")
 		}
+		if target != "current" {
+			node, ok := st.chain.Find(target)
+			if !ok {
+				return nil, invalidf("UUID '%s' not found in history", target)
+			}
+			if node.Event != nil {
+				return nil, invalidf("UUID '%s' is not a message node", target)
+			}
+		}
 		plan, err := st.chain.PlanRewind(target, messageID(), stamp(time.Now()))
 		if err != nil {
 			return nil, invalidf("%s", err)

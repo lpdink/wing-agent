@@ -174,7 +174,7 @@ func (a *App) setLogLevel(value string) error {
 }
 
 func (a *App) resetProviders(values settings.Values) (int, error) {
-	configs, err := providerConfigs(values)
+	configs, err := a.providerConfigs(values)
 	if err != nil {
 		return 0, err
 	}
@@ -185,7 +185,7 @@ func (a *App) resetProviders(values settings.Values) (int, error) {
 // client cannot be constructed. Subsequent reload still replaces the entire
 // provider pool only after all proposed clients can be constructed.
 func (a *App) startProviders(values settings.Values) (map[string]error, error) {
-	configs, err := providerConfigs(values)
+	configs, err := a.providerConfigs(values)
 	if err != nil {
 		return nil, err
 	}
@@ -218,10 +218,11 @@ func (a *App) generate(ctx context.Context, name string, call provider.Call, emi
 	return a.pool.Generate(ctx, name, call, emit)
 }
 
-func providerConfigs(values settings.Values) ([]provider.Config, error) {
+func (a *App) providerConfigs(values settings.Values) ([]provider.Config, error) {
 	configs := make([]provider.Config, 0, len(values.Providers))
 	for _, value := range values.Providers {
 		config := provider.DefaultConfig()
+		config.OnResponse = a.metrics.onProviderResponse
 		config.Name = value.Name
 		config.Protocol = provider.Protocol(value.Protocol)
 		config.BaseURL = value.BaseURL
