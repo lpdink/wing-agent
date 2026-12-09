@@ -188,3 +188,25 @@ func TestContextStatsAlwaysIncludesSystemPromptParts(t *testing.T) {
 		t.Fatalf("context stats system_prompt_parts = %s", raw)
 	}
 }
+
+func TestEventSubscriberCountDoesNotIncludeConnections(t *testing.T) {
+	ctx := testContext(t)
+	unconfigured, _, _ := fileService(t, ctx, Options{})
+	if unconfigured.EventSubscriberCount() != 0 {
+		t.Fatal("missing process dispatcher was counted")
+	}
+	service, _, _ := fileService(t, ctx, Options{OnEvent: func(Event) {}})
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr("watchable")}); err != nil {
+		t.Fatal(err)
+	}
+	serviceWatcher(t, ctx, service, "watchable", "first")
+	serviceWatcher(t, ctx, service, "watchable", "second")
+	if service.EventSubscriberCount() != 1 {
+		t.Fatal("session observers affected process dispatcher count")
+	}
+	service.Disconnect(ctx, "first")
+	service.Disconnect(ctx, "second")
+	if service.EventSubscriberCount() != 1 {
+		t.Fatal("disconnect removed the process dispatcher")
+	}
+}
