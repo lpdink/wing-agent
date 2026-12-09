@@ -3,7 +3,7 @@
 
 **为什么是 A/B，而不是与一个写死的基线比**：覆盖率基线的数字会随场景集、平台分支、
 Python 版本漂移；写进仓库的那份很快变成"没人知道它代表什么"。拿 merge-base 当基线，
-两侧在同一次 run、同一个 runner 镜像里跑（Python / OS / 依赖版本一致），差异才只剩
+两侧在同一次 run 的同类 runner 上跑，各自安装 lockfile 里的依赖，差异对应
 「这个 PR 改的东西」。与 ``scripts/perf/ab.py`` 同一个范式，但不做交错多轮：
 覆盖率对「同一份代码 + 同一套场景」是确定性的（±0.1pt 来自时序相关场景），
 一轮足够，判定只看量级（见 ``probe_coverage_report.py`` 的持平阈值）。
@@ -355,14 +355,14 @@ def main(argv: list[str] | None = None) -> int:
         base_sha = base["sha"]
         base_ref = base["ref"]
         if base["available"]:
-            materialize_worktree(REPO_ROOT, base_dir, base_sha)
+            materialize_worktree(head_dir, base_dir, base_sha)
         head_artifact = workdir / ARTIFACT
         write_json(head_artifact, patch_input(head["coverage"], Path(head["worktree"])))
     else:
         base_ref = args.base_ref
-        base_sha = git(REPO_ROOT, "merge-base", base_ref, head_sha)
+        base_sha = git(head_dir, "merge-base", base_ref, head_sha)
         print(f"[probe-ab] base {base_ref} → {base_sha}", flush=True)
-        materialize_worktree(REPO_ROOT, base_dir, base_sha)
+        materialize_worktree(head_dir, base_dir, base_sha)
         print("[probe-ab] measuring base side …", flush=True)
         base = measure(base_dir, base_dir / ARTIFACT)
         if args.measure_side == "base":

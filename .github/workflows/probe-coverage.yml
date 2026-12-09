@@ -30,6 +30,7 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/probe-coverage.yml"
+      - ".github/actions/install-ripgrep/**"
   workflow_dispatch:
     inputs:
       pr_number:
@@ -116,31 +117,31 @@ jobs:
           ref: ${{ needs.resolve.outputs.head_sha }}
           fetch-depth: ${{ matrix.side == 'base' && '0' || '1' }}
 
+      # 编排脚本属于当前 workflow，被测 PR head 可能还没有分侧采集入口。
+      - name: Checkout coverage tools
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .probe-coverage-tools
+          sparse-checkout: |
+            .github/actions/install-ripgrep
+            scripts/ci
+          persist-credentials: false
+
       - name: Install uv
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
 
       - name: Install ripgrep
-        run: |
-          set -euo pipefail
-          version=14.1.1
-          release="ripgrep-$version-x86_64-unknown-linux-musl"
-          checksum=4cf9f2741e6c465ffdb7c26f38056a59e2a2544b51f7cc128ef28337eeae4d8e
-          cd "$RUNNER_TEMP"
-          curl --fail --silent --show-error --location --retry 3 --connect-timeout 10 \
-            --output "$release.tar.gz" \
-            "https://github.com/BurntSushi/ripgrep/releases/download/$version/$release.tar.gz"
-          printf '%s  %s\n' "$checksum" "$release.tar.gz" | sha256sum --check
-          tar -xzf "$release.tar.gz" "$release/rg"
-          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
+        uses: ./.probe-coverage-tools/.github/actions/install-ripgrep
 
       - name: Selftests (coverage plumbing)
         if: matrix.side == 'head'
         run: |
           set -euo pipefail
-          python3 scripts/ci/probe_coverage.py --selftest
-          python3 scripts/ci/probe_coverage_ab.py --selftest
+          python3 .probe-coverage-tools/scripts/ci/probe_coverage.py --selftest
+          python3 .probe-coverage-tools/scripts/ci/probe_coverage_ab.py --selftest
 
       - name: Measure coverage
         env:
@@ -152,8 +153,9 @@ jobs:
           if [ "$SIDE" = base ] && ! git rev-parse --verify --quiet "origin/$BASE_REF" >/dev/null; then
             git fetch --no-tags origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
           fi
-          python3 scripts/ci/probe_coverage_ab.py \
+          python3 .probe-coverage-tools/scripts/ci/probe_coverage_ab.py \
             --measure-side "$SIDE" \
+            --head-worktree "$GITHUB_WORKSPACE" \
             --base-ref "origin/$BASE_REF" \
             --workdir "$RUNNER_TEMP/probe-coverage" \
             --out-json "probe-coverage-$SIDE.json"
@@ -187,6 +189,16 @@ jobs:
           ref: ${{ needs.resolve.outputs.head_sha }}
           fetch-depth: 0
 
+      # 编排脚本属于当前 workflow，被测 PR head 可能还没有分侧采集入口。
+      - name: Checkout coverage tools
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .probe-coverage-tools
+          sparse-checkout: |
+            scripts/ci
+          persist-credentials: false
+
       - name: Download measurements
         if: needs.measure.result == 'success'
         uses: actions/download-artifact@v4
@@ -206,11 +218,12 @@ jobs:
           if [ "$MEASURE_RESULT" = success ] &&
             [ -f artifacts/probe-coverage-base.json ] &&
             [ -f artifacts/probe-coverage-head.json ] &&
-            python3 scripts/ci/probe_coverage_ab.py \
+            python3 .probe-coverage-tools/scripts/ci/probe_coverage_ab.py \
               --from-artifacts artifacts \
+              --head-worktree "$GITHUB_WORKSPACE" \
               --workdir "$RUNNER_TEMP/probe-coverage" \
               --out-json probe-coverage-ab.json &&
-            python3 scripts/ci/probe_coverage_report.py \
+            python3 .probe-coverage-tools/scripts/ci/probe_coverage_report.py \
               --json probe-coverage-ab.json \
               --out-md comment.md \
               --run-url "$RUN_URL" && [ -s comment.md ]; then
@@ -242,7 +255,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 scripts/ci/sticky_comment.py \
+          python3 .probe-coverage-tools/scripts/ci/sticky_comment.py \
             --repo "$GITHUB_REPOSITORY" \
             --pr "${{ needs.resolve.outputs.pr_number }}" \
             --marker '<!-- wing-probe-coverage -->' \
