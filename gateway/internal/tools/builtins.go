@@ -6,15 +6,15 @@ import (
 )
 
 type builtinState struct {
-	files  fileLocks
-	todoMu sync.Mutex
-	todos  map[string][]todoItem
+	fileSlot chan struct{}
+	todoMu   sync.Mutex
+	todos    map[string][]todoItem
 }
 
 // InstallBuiltins installs the nine product tools and creates the state owned
 // by this catalog. Invoke once when assembling a gateway runtime.
 func InstallBuiltins(registry *Registry) error {
-	state := &builtinState{todos: make(map[string][]todoItem)}
+	state := &builtinState{fileSlot: make(chan struct{}, 1), todos: make(map[string][]todoItem)}
 	definitions := []struct {
 		spec    Spec
 		handler Handler
@@ -250,5 +250,9 @@ Returns:
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	return registry.registerLocked(DefaultNamespace, bindings)
+	if err := registry.registerLocked(DefaultNamespace, bindings); err != nil {
+		return err
+	}
+	registry.builtins = state
+	return nil
 }

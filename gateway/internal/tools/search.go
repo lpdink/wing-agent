@@ -17,12 +17,12 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/process"
 )
 
-func runRG(ctx context.Context, cwd string, args []string) (process.Result, error) {
+func runRG(ctx context.Context, cwd, tempDir string, args []string) (process.Result, error) {
 	path, err := exec.LookPath("rg")
 	if err != nil {
 		return process.Result{}, fail("ripgrep (rg) not found. Please install ripgrep.")
 	}
-	result, err := process.Run(ctx, process.Command{Path: path, Args: args, Dir: cwd, Timeout: 60 * time.Second})
+	result, err := process.Run(ctx, process.Command{Path: path, Args: args, Dir: cwd, Timeout: 60 * time.Second, TempDir: tempDir})
 	if errors.Is(err, process.ErrTimeout) {
 		return process.Result{}, fail("ripgrep command timed out")
 	}
@@ -49,7 +49,7 @@ func globFiles(ctx context.Context, inv Invocation, raw json.RawMessage) (Output
 	if !args.RespectIgnore {
 		rgArgs = append(rgArgs, "--no-ignore")
 	}
-	result, err := runRG(ctx, base, rgArgs)
+	result, err := runRG(ctx, base, inv.TempDir, rgArgs)
 	if err != nil {
 		return Output{}, err
 	}
@@ -134,8 +134,12 @@ func grepFiles(ctx context.Context, inv Invocation, raw json.RawMessage) (Output
 	if args.Glob != "*" && info.IsDir() {
 		rgArgs = append(rgArgs, "--glob", args.Glob)
 	}
-	rgArgs = append(rgArgs, "-e", args.Pattern, "--", target)
-	result, err := runRG(ctx, cwd, rgArgs)
+	searchTarget := target
+	if singleFile && target == "-" {
+		searchTarget = "./-"
+	}
+	rgArgs = append(rgArgs, "-e", args.Pattern, "--", searchTarget)
+	result, err := runRG(ctx, cwd, inv.TempDir, rgArgs)
 	if err != nil {
 		return Output{}, err
 	}

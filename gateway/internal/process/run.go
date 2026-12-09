@@ -2,7 +2,6 @@
 package process
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -13,7 +12,7 @@ import (
 )
 
 // Command describes a process and the budget for its foreground execution.
-// Measure, if set, begins after spawn and returns the callback that ends timing.
+// Measure, if set, begins after spawn and returns the callback for exit or timeout.
 type Command struct {
 	Path    string
 	Args    []string
@@ -21,6 +20,10 @@ type Command struct {
 	Env     []string
 	Timeout time.Duration
 	Measure func(time.Duration) func()
+	TempDir string
+	// Stdout and Stderr can stream directly to a caller-provided writer.
+	// Writers must finish promptly. The corresponding result bytes are empty.
+	Stdout, Stderr io.Writer
 }
 
 // Result contains captured output, including any output produced before timeout.
@@ -65,14 +68,23 @@ func Run(ctx context.Context, spec Command) (Result, error) {
 	}
 	outWriter.Close()
 	errWriter.Close()
-	var out, stderrOut bytes.Buffer
-	outDone, errDone := make(chan struct{}), make(chan struct{})
-	go capture(&out, stdout, outDone)
-	go capture(&stderrOut, stderr, errDone)
+	out, errOut := captureBuffer{scratchDir: spec.TempDir}, captureBuffer{scratchDir: spec.TempDir}
+	defer out.close()
+	defer errOut.close()
+	outSink, errSink := spec.Stdout, spec.Stderr
+	if outSink == nil {
+		outSink = &out
+	}
+	if errSink == nil {
+		errSink = &errOut
+	}
+	outDone, errDone := make(chan error, 1), make(chan error, 1)
+	go capture(stdout, outSink, outDone)
+	go capture(stderr, errSink, errDone)
 	drained := make(chan struct{})
+	var captureErr error
 	go func() {
-		<-outDone
-		<-errDone
+		captureErr = errors.Join(<-outDone, <-errDone)
 		close(drained)
 	}()
 
@@ -97,7 +109,9 @@ func Run(ctx context.Context, spec Command) (Result, error) {
 		err = ErrTimeout
 	}
 	budget.Stop()
-	stopMeasure()
+	if ctx.Err() == nil && (err == nil || errors.Is(err, ErrTimeout)) {
+		stopMeasure()
+	}
 	if err == nil {
 		drainLimit := time.NewTimer(time.Second)
 		select {
@@ -147,10 +161,10 @@ func Run(ctx context.Context, spec Command) (Result, error) {
 	if err == nil && waitErr != nil && !errors.As(waitErr, &exitErr) {
 		err = waitErr
 	}
-	return Result{Stdout: out.Bytes(), Stderr: stderrOut.Bytes(), ExitCode: exitCode, Elapsed: time.Since(started)}, err
-}
-
-func capture(dst *bytes.Buffer, src *os.File, done chan<- struct{}) {
-	defer close(done)
-	_, _ = io.Copy(dst, src)
+	outBytes, outErr := out.bytes()
+	errBytes, errErr := errOut.bytes()
+	if err == nil {
+		err = errors.Join(captureErr, outErr, errErr)
+	}
+	return Result{Stdout: outBytes, Stderr: errBytes, ExitCode: exitCode, Elapsed: time.Since(started)}, err
 }

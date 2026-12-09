@@ -1,9 +1,14 @@
 package tools
 
 import (
+	"bytes"
 	"context"
-	"encoding/binary"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/png"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 )
 
 func builtinsForTest(t *testing.T, refs ...string) Snapshot {
@@ -117,23 +124,36 @@ func TestReadImageVisionAndStoredContent(t *testing.T) {
 	if denied.Success || !strings.Contains(denied.Content, "No file was read.") || !strings.Contains(denied.Content, `- name: "plain: model"`) {
 		t.Fatalf("vision gate %+v", denied)
 	}
-	png := make([]byte, 24)
-	copy(png, pngSignature)
-	copy(png[12:], "IHDR")
-	binary.BigEndian.PutUint32(png[16:], 123)
-	binary.BigEndian.PutUint32(png[20:], 45)
-	if err := os.WriteFile(filepath.Join(inv.CWD, "image.bin"), png, 0o600); err != nil {
+	var imageBytes bytes.Buffer
+	if err := png.Encode(&imageBytes, image.NewGray(image.Rect(0, 0, 123, 45))); err != nil {
+		t.Fatal(err)
+	}
+	source := imageBytes.Bytes()
+	if err := os.WriteFile(filepath.Join(inv.CWD, "image.bin"), source, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var data []byte
 	var id string
 	inv.Vision = true
+	inv.Images = ImageCodec{
+		Inspect: func(data []byte) ImageHeader {
+			img, err := png.DecodeConfig(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ImageHeader{MIME: "image/png", Width: int64(img.Width), Height: int64(img.Height), ID: fmt.Sprintf("%x", sha256.Sum256(data))}
+		},
+		FormatSize: func(bytes int64) string { return fmt.Sprintf("%d bytes", bytes) },
+		Envelope: func(_ string, ref conversation.MediaRef, _ int64) string {
+			return fmt.Sprintf("png %dx%d | %d bytes", ref.Width, ref.Height, ref.Bytes)
+		},
+	}
 	inv.Media = mediaFunc(func(_ context.Context, key string, contents []byte) error {
 		id, data = key, slices.Clone(contents)
 		return nil
 	})
 	attached := execute(t, s, inv, "ReadImage", `{"path":"image.bin"}`)
-	if !attached.Success || len(attached.Media) != 1 || attached.Media[0].MIME != "image/png" || attached.Media[0].ID != id || len(id) != 64 || !slices.Equal(png, data) || !strings.Contains(attached.Content, "png 123x45 | 24 bytes") {
+	if !attached.Success || len(attached.Media) != 1 || attached.Media[0].MIME != "image/png" || attached.Media[0].ID != id || len(id) != 64 || !slices.Equal(source, data) || attached.Content != fmt.Sprintf("png 123x45 | %d bytes", len(source)) {
 		t.Fatalf("image result %+v; bytes=%x", attached, data)
 	}
 }
@@ -206,6 +226,206 @@ func TestCanceledFIFOReadAndWrite(t *testing.T) {
 		cancel()
 		if err != context.DeadlineExceeded {
 			t.Fatalf("%s: cancellation = %v", call.Name, err)
+		}
+	}
+}
+
+func TestBuiltinArgumentsUseExactKeysAndRejectNull(t *testing.T) {
+	s := builtinsForTest(t, "Write", "Read")
+	inv := Invocation{CWD: t.TempDir()}
+	w := execute(t, s, inv, "Write", `{"path":"chosen","PATH":"unrecognized","content":"ok"}`)
+	if !w.Success {
+		t.Fatalf("write %+v", w)
+	}
+	if _, err := os.Stat(filepath.Join(inv.CWD, "unrecognized")); !os.IsNotExist(err) {
+		t.Fatalf("unknown key selected another file: %v", err)
+	}
+	r := execute(t, s, inv, "Read", `{"path":"chosen","PATH":"unrecognized","LIMIT":1}`)
+	if !r.Success || !strings.HasSuffix(r.Content, "\nok") {
+		t.Fatalf("read %+v", r)
+	}
+	null := execute(t, s, inv, "Read", `{"path":"chosen","limit":null}`)
+	if null.Success || !strings.Contains(null.Content, "invalid null argument: 'limit'") {
+		t.Fatalf("null result %+v", null)
+	}
+}
+
+func TestEditFollowsAliasAfterLockAcquisition(t *testing.T) {
+	registry := NewRegistry()
+	if err := InstallBuiltins(registry); err != nil {
+		t.Fatal(err)
+	}
+	binding, _ := registry.Resolve("Edit")
+	s, err := Bind([]Binding{binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	for _, name := range []string{"first", "second"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name+" contents"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink("first", alias); err != nil {
+		t.Fatal(err)
+	}
+	release, err := registry.builtins.lockFiles(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+
+	results := make(chan Result, 1)
+	begin := make(chan struct{})
+	go func() {
+		close(begin)
+		result, _ := s.Execute(t.Context(), Invocation{CWD: root}, Call{Name: "Edit", Arguments: json.RawMessage(`{"path":"alias","old_string":"contents","new_string":"edited"}`)})
+		results <- result
+	}()
+	<-begin
+	if err := os.Symlink("second", filepath.Join(root, "replacement")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(root, "replacement"), alias); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	release = nil
+	if result := readChannel(t, results); !result.Success {
+		t.Fatalf("edit %+v", result)
+	}
+	for name, want := range map[string]string{"first": "first contents", "second": "second edited"} {
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s: %q, %v", name, data, err)
+		}
+	}
+}
+
+func TestConcurrentEditsWithCaseAliases(t *testing.T) {
+	s := builtinsForTest(t, "Edit")
+	root := t.TempDir()
+	lower, upper := filepath.Join(root, "note"), filepath.Join(root, "NOTE")
+	if err := os.WriteFile(lower, []byte("left right"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(upper)
+	insensitive := err == nil
+	if !insensitive {
+		if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(upper, []byte("left right"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	results := make(chan Result, 2)
+	start := make(chan struct{})
+	for _, raw := range []string{`{"path":"note","old_string":"left","new_string":"LEFT"}`, `{"path":"NOTE","old_string":"right","new_string":"RIGHT"}`} {
+		go func() {
+			<-start
+			result, _ := s.Execute(t.Context(), Invocation{CWD: root}, Call{Name: "Edit", Arguments: json.RawMessage(raw)})
+			results <- result
+		}()
+	}
+	close(start)
+	for range 2 {
+		if result := readChannel(t, results); !result.Success {
+			t.Fatalf("edit result %+v", result)
+		}
+	}
+	wantLower, wantUpper := "LEFT right", "left RIGHT"
+	if insensitive {
+		wantLower, wantUpper = "LEFT RIGHT", "LEFT RIGHT"
+	}
+	for path, want := range map[string]string{lower: wantLower, upper: wantUpper} {
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != want {
+			t.Fatalf("%s: %q, %v", path, data, err)
+		}
+	}
+}
+
+func TestFIFOEmptyAndNonemptyWriterClose(t *testing.T) {
+	for _, want := range []string{"", "payload"} {
+		path := filepath.Join(t.TempDir(), "pipe")
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			reader.Close()
+			t.Fatal(err)
+		}
+		_, writeErr := writer.WriteString(want)
+		_ = writer.Close()
+		if writeErr != nil {
+			reader.Close()
+			t.Fatal(writeErr)
+		}
+		conn, err := reader.SyscallConn()
+		if err != nil {
+			reader.Close()
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+		data, err := io.ReadAll(fifoReader{ctx: ctx, conn: conn})
+		cancel()
+		_ = reader.Close()
+		if err != nil || string(data) != want {
+			t.Fatalf("want %q, got %q, %v", want, data, err)
+		}
+	}
+}
+
+func TestGrepSingleDashFilename(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("ripgrep unavailable")
+	}
+	s := builtinsForTest(t, "Grep")
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "-"), []byte("marker\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for mode, want := range map[string]string{"files_with_matches": "-", "content": "-:1:marker", "count": "-: 1"} {
+		result := execute(t, s, Invocation{CWD: root}, "Grep", fmt.Sprintf(`{"path":"-","pattern":"marker","output_mode":%q}`, mode))
+		if !result.Success || result.Content != want {
+			t.Fatalf("Grep %s: %+v", mode, result)
+		}
+	}
+}
+
+func TestForgetSessionClearsOnlyThatTodoList(t *testing.T) {
+	r := NewRegistry()
+	if err := InstallBuiltins(r); err != nil {
+		t.Fatal(err)
+	}
+	binding, _ := r.Resolve("TodoWrite")
+	s, err := Bind([]Binding{binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pending = `{"todos":[{"content":"one","status":"pending"},{"content":"two","status":"in_progress"},{"content":"three","status":"pending"}]}`
+	const done = `{"todos":[{"content":"one","status":"completed"},{"content":"two","status":"completed"},{"content":"three","status":"completed"}]}`
+	for _, session := range []string{"removed", "retained"} {
+		if result := execute(t, s, Invocation{SessionID: session}, "TodoWrite", pending); !result.Success {
+			t.Fatalf("start %+v", result)
+		}
+	}
+	r.ForgetSession("removed")
+	for _, session := range []string{"removed", "retained"} {
+		result := execute(t, s, Invocation{SessionID: session}, "TodoWrite", done)
+		if !result.Success || strings.Contains(result.Content, "marked 3 tasks") != (session == "retained") {
+			t.Fatalf("%s: %+v", session, result)
 		}
 	}
 }

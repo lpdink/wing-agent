@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -17,19 +18,24 @@ const DefaultNamespace = "default"
 // Invocation grants the handler the capabilities of one session tool call.
 type Invocation struct {
 	SessionID, CallID, CWD string
+	TempDir                string
 	Yolo                   bool
 	SetYolo                func(bool)
-	SafeCommandPatterns    []string
+	BashRules              BashRules
 	Ask                    AskPort
 	MeasureBash            func(time.Duration) func()
 	EmitDiff               func(Diff)
 	Media                  MediaWriter
+	Images                 ImageCodec
 	Model                  string
 	Vision                 bool
 	ImageMaxBytes          int64
 	ModelProviders         []ModelProvider
 }
 
+// AskPort is bound to the invocation's session. Register the waiter before
+// publishing the question, and settle it before returning. A call may ask again
+// with the same ID. Return context.DeadlineExceeded when the waiter expires.
 type AskPort interface {
 	Ask(ctx context.Context, callID string, questions []Question, timeout time.Duration) (string, error)
 }
@@ -49,6 +55,21 @@ type Option struct {
 
 type MediaWriter interface {
 	WriteMedia(ctx context.Context, id string, data []byte) error
+}
+
+// ImageCodec is the media package's pure image inspection and display port.
+// Inspect returns the MIME for a recognized signature even on a malformed header.
+// For a valid header it also supplies dimensions and the content hash.
+type ImageCodec struct {
+	Inspect    func(data []byte) ImageHeader
+	FormatSize func(bytes int64) string
+	Envelope   func(path string, ref conversation.MediaRef, mtime int64) string
+}
+
+type ImageHeader struct {
+	MIME, ID      string
+	Width, Height int64
+	AppleCgBI     bool
 }
 
 // ModelProvider gives ReadImage the config providers that declare the active
@@ -142,13 +163,23 @@ func decodeArgs(raw json.RawMessage, into any, required ...string) error {
 		return err
 	}
 	for _, key := range required {
-		v, ok := fields[key]
-		if !ok {
+		if _, ok := fields[key]; !ok {
 			return fmt.Errorf("missing required argument: '%s'", key)
 		}
-		if string(v) == "null" {
+	}
+	dst := reflect.ValueOf(into).Elem()
+	for i := range dst.NumField() {
+		key := dst.Type().Field(i).Tag.Get("json")
+		value, ok := fields[key]
+		if !ok {
+			continue
+		}
+		if string(value) == "null" {
 			return fmt.Errorf("invalid null argument: '%s'", key)
 		}
+		if err := json.Unmarshal(value, dst.Field(i).Addr().Interface()); err != nil {
+			return fmt.Errorf("argument '%s': %w", key, err)
+		}
 	}
-	return json.Unmarshal(raw, into)
+	return nil
 }
