@@ -209,7 +209,7 @@ func paramType(kind string) bool {
 func (s *Server) receiveToolResult(c *Client, raw []byte, fields map[string]json.RawMessage) {
 	for _, field := range []string{"type", "call_id", "result", "is_error"} {
 		if bytes.Equal(fields[field], []byte("null")) {
-			c.sendFrameError(errors.New("invalid tool call result: "+field), "", "")
+			s.rejectMalformedFrame(c, errors.New("invalid tool call result: "+field))
 			return
 		}
 	}
@@ -218,7 +218,7 @@ func (s *Server) receiveToolResult(c *Client, raw []byte, fields map[string]json
 		ToolCallResult
 	}{Type: "tool_call_result"}
 	if err := json.Unmarshal(raw, &body); err != nil || body.Type != "tool_call_result" || invalidUnicode(raw) {
-		c.sendFrameError(errors.New("invalid tool call result"), "", "")
+		s.rejectMalformedFrame(c, errors.New("invalid tool call result"))
 		return
 	}
 	if c.declared && s.options.RemoteTools != nil {

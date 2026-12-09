@@ -166,6 +166,9 @@ func (m *Min) exchange(ctx context.Context, stream bool, request PreparedRequest
 		}
 		return &HTTPError{StatusCode: resp.StatusCode, URL: request.URL, Body: strings.ToValidUTF8(string(body), "\ufffd")}
 	}
+	if m.config.OnResponse != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		m.config.OnResponse(req.Context(), m.config.Protocol, stream)
+	}
 	if !stream {
 		body, err := io.ReadAll(resp.Body)
 		stop()

@@ -404,9 +404,10 @@ func (s *Server) readLoop(conn *websocket.Conn, c *Client) {
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(data, &fields); err != nil {
 			if !json.Valid(data) {
+				s.observeInvalidFrame()
 				continue
 			}
-			c.sendFrameError(err, "", "")
+			s.rejectMalformedFrame(c, err)
 			continue
 		}
 		if _, isResult := fields["call_id"]; isResult {
@@ -414,25 +415,28 @@ func (s *Server) readLoop(conn *websocket.Conn, c *Client) {
 			continue
 		}
 		if c.role == RoleToolRuntime {
+			if fields == nil { // JSON null is a valid JSON value but not a request object.
+				s.observeInvalidFrame()
+			}
 			c.sendFrameError(errors.New("tool_runtime role cannot send user messages"), "", "")
 			continue
 		}
 		var body sendBody
 		if err := json.Unmarshal(data, &body); err != nil {
-			c.sendFrameError(err, "", "")
+			s.rejectMalformedFrame(c, err)
 			continue
 		}
 		if body.SessionID == nil || body.Content == nil || (fields["request_id"] != nil && body.RequestID == nil) {
-			c.sendFrameError(errors.New("invalid client request"), "", "")
+			s.rejectMalformedFrame(c, errors.New("invalid client request"))
 			continue
 		}
 		message, err := body.message(c)
 		if err != nil {
-			c.sendFrameError(err, "", "")
+			s.rejectMalformedFrame(c, err)
 			continue
 		}
 		if err := validateRequestID(message.RequestID); err != nil {
-			c.sendFrameError(err, "", "")
+			s.rejectMalformedFrame(c, err)
 			continue
 		}
 		if field := unicodeField(data, ""); field != "" {
@@ -446,6 +450,17 @@ func (s *Server) readLoop(conn *websocket.Conn, c *Client) {
 		if err := s.options.Sessions.Post(c.ctx, message); err != nil {
 			c.sendFrameError(err, message.SessionID, message.RequestID)
 		}
+	}
+}
+
+func (s *Server) rejectMalformedFrame(c *Client, err error) {
+	s.observeInvalidFrame()
+	c.sendFrameError(err, "", "")
+}
+
+func (s *Server) observeInvalidFrame() {
+	if observe := s.options.OnWebSocketError; observe != nil {
+		observe("invalid_frame")
 	}
 }
 
@@ -479,8 +494,10 @@ func (c *Client) sendFrameError(err error, session, request string) {
 	c.enqueue(batch)
 }
 
-// WebSocketStats reports the event writer counters and current queue sizes.
+// WebSocketStats reports live /ws clients, event writer counters and queue sizes.
 type WebSocketStats struct {
+	// Clients includes tool-runtime sockets. Terminal sockets have their own lifecycle.
+	Clients                       int
 	BacklogBytes, MaxBacklogBytes int64
 	OutboundBytes, OutboundFrames int64
 	EventsChunked                 int64
@@ -503,14 +520,16 @@ func (s *Server) WebSocketStats() WebSocketStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range s.peers {
-		if !c.ReceivesEvents() {
-			continue
-		}
 		c.mu.Lock()
-		queued := int64(c.eventBytes)
+		if c.ready && c.ctx.Err() == nil {
+			stats.Clients++
+			if c.ReceivesEvents() {
+				queued := int64(c.eventBytes)
+				stats.BacklogBytes += queued
+				stats.MaxBacklogBytes = max(stats.MaxBacklogBytes, queued)
+			}
+		}
 		c.mu.Unlock()
-		stats.BacklogBytes += queued
-		stats.MaxBacklogBytes = max(stats.MaxBacklogBytes, queued)
 	}
 	return stats
 }

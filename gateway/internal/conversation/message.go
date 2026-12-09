@@ -48,14 +48,17 @@ type MediaRef struct {
 
 // Usage records consumption as reported by a provider.
 type Usage struct {
-	PromptTokens     int64   `json:"prompt_tokens"`
-	CompletionTokens int64   `json:"completion_tokens"`
-	CachedTokens     int64   `json:"cached_tokens"`
-	FirstChunkRTMS   float64 `json:"first_chunk_rt_ms"`
-	TokensPerSecond  float64 `json:"tokens_per_sec"`
-	Model            string  `json:"model"`
-	RequestID        string  `json:"request_id"`
-	StopReason       *string `json:"stop_reason,omitempty"`
+	PromptTokens            int64 `json:"prompt_tokens"`
+	CompletionTokens        int64 `json:"completion_tokens"`
+	CachedTokens            int64 `json:"cached_tokens"`
+	promptTokenOverflow     json.Number
+	completionTokenOverflow json.Number
+	cachedTokenOverflow     json.Number
+	FirstChunkRTMS          float64 `json:"first_chunk_rt_ms"`
+	TokensPerSecond         float64 `json:"tokens_per_sec"`
+	Model                   string  `json:"model"`
+	RequestID               string  `json:"request_id"`
+	StopReason              *string `json:"stop_reason,omitempty"`
 }
 
 // Message stores conversation facts. Assistant text, thinking, and tool calls

@@ -25,7 +25,10 @@ type Options struct {
 	Shutdown              func()
 	// HTTPMiddleware wraps ordinary HTTP requests. WebSocket upgrades use the
 	// transport lifecycle and WebSocketStats.
-	HTTPMiddleware   func(http.Handler) http.Handler
+	HTTPMiddleware func(http.Handler) http.Handler
+	// OnWebSocketError receives "invalid_frame" once for each malformed /ws frame.
+	// It runs synchronously and may be called concurrently across connections.
+	OnWebSocketError func(kind string)
 	Sessions         Sessions
 	RemoteTools      RemoteTools
 	SessionList      SessionListSource
