@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -72,10 +73,12 @@ func (m *gatewayMetrics) metricIdentity(provider, model string) (string, string)
 	if !ok {
 		return "other", "other"
 	}
-	if _, ok := p.LookupModel(model); !ok {
-		return provider, "other"
+	for _, spec := range p.Models {
+		if model == spec.Name || model == spec.EffectiveID() {
+			return provider, model
+		}
 	}
-	return provider, model
+	return provider, "other"
 }
 
 func (m *gatewayMetrics) scrape(w http.ResponseWriter, r *http.Request) {
@@ -153,13 +156,28 @@ func parseUsageRequest(values url.Values) (observability.UsageQuery, error) {
 		}
 	}
 	if limit := usageParameter(values, "limit"); limit != nil {
-		n, err := strconv.Atoi(strings.TrimSpace(*limit))
-		if err != nil || n < 1 || n > observability.MaxLimit {
-			return query, &httpapi.Error{Status: 422, Detail: "limit must be an integer between 1 and " + strconv.Itoa(observability.MaxLimit)}
+		n, err := parseUsageLimit(*limit)
+		if err != nil {
+			return query, err
 		}
 		query.Limit = &n
 	}
 	return query, nil
+}
+
+// The query's integer decoder accepts digit separators and an all-zero
+// fractional part. Strip both before parsing to keep the range check exact.
+var usageLimitPattern = regexp.MustCompile(`^[+-]?[0-9]+(?:_[0-9]+)*(?:\.0+)?$`)
+
+func parseUsageLimit(value string) (int, error) {
+	value = strings.TrimSpace(value)
+	if usageLimitPattern.MatchString(value) {
+		whole, _, _ := strings.Cut(value, ".")
+		if n, err := strconv.Atoi(strings.ReplaceAll(whole, "_", "")); err == nil && n >= 1 && n <= observability.MaxLimit {
+			return n, nil
+		}
+	}
+	return 0, &httpapi.Error{Status: 422, Detail: "limit must be an integer between 1 and " + strconv.Itoa(observability.MaxLimit)}
 }
 
 func usageParameter(values url.Values, name string) *string {
@@ -188,6 +206,13 @@ func (m *gatewayMetrics) onWebSocketError(kind string) { m.registry.RecordError(
 
 func (m *gatewayMetrics) observeHTTP(method, path, route string, status int, elapsed time.Duration) {
 	m.registry.RecordHTTP(method, path, route, status, elapsed)
+}
+
+func (m *gatewayMetrics) observeAuthRejection(reason string) {
+	switch reason {
+	case "missing_key", "invalid_key", "role_forbidden", "setup_non_loopback", "setup_non_loopback_bind":
+		m.registry.Add(metrics.AuthRejections, 1, reason)
+	}
 }
 
 func (m *gatewayMetrics) observeEventFanout(_ string, elapsed time.Duration) {
@@ -219,7 +244,7 @@ func (m *gatewayMetrics) onProviderResponse(ctx context.Context, protocol provid
 }
 
 func (m *gatewayMetrics) summarize(ctx context.Context, runner *turn.Runner, request session.CompactRequest, binding turn.Binding) (session.Summary, error) {
-	ctx = metricsCorrelation(ctx, request.SessionID, "")
+	ctx = metricsCorrelation(ctx, request.SessionID, request.RequestID)
 	response := &syncProviderResponse{}
 	ctx = context.WithValue(ctx, syncProviderResponse{}, response)
 	reply, err := runner.Summarize(ctx, turn.CompactRequest{SessionID: request.SessionID,
