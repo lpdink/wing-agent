@@ -318,11 +318,6 @@ func (m *gatewayMetrics) recordSessionEvent(event session.Event) {
 		m.ledger.RecordCompaction(ctx, observability.Compaction{At: at, SessionID: event.SessionID,
 			Model: metricField[string](wire, "model"), OriginalTokens: metricField[int64](wire, "original_tokens"),
 			CompressedTokens: metricField[int64](wire, "compressed_tokens")})
-		mode := "manual"
-		if event.RequestID != "" {
-			mode = "auto"
-		}
-		m.registry.RecordCompaction(mode, "applied")
 	case "user_message_accepted":
 		m.ledger.RecordUserMessage(ctx, observability.UserMessage{At: at, SessionID: event.SessionID,
 			OriginSessionID: metricField[string](wire, "origin_session_id")})
