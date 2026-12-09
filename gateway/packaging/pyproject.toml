@@ -1,0 +1,23 @@
+[project]
+name = "wing-gateway"
+dynamic = ["version"]
+description = "Native Wing agent runtime and HTTP/WebSocket gateway"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+
+[project.urls]
+Repository = "https://github.com/lpdink/wing-agent"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "env"
+variable = "GO_GATEWAY_VERSION"
+
+[tool.hatch.build.targets.wheel]
+exclude = ["*"]
+bypass-selection = true
+
+[tool.hatch.build.targets.wheel.hooks.custom]
