@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 	"time"
 
@@ -10,6 +11,9 @@ import (
 
 // Wire projects the same protocol envelope for live and recovered events.
 func (e Event) Wire() conversation.RawRecord {
+	if e.wire != nil {
+		return maps.Clone(e.wire)
+	}
 	var fields map[string]any
 	switch data := e.Data.(type) {
 	case Input:

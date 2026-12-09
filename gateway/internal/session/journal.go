@@ -34,7 +34,7 @@ func loadChain(log storage.MessageLog) (*conversation.Chain, error) {
 }
 
 func appendPlan(log storage.MessageLog, plan conversation.HistoryPlan) error {
-	records, err := plan.Records("")
+	records, err := plan.Records()
 	if err != nil {
 		return err
 	}
@@ -86,6 +86,14 @@ func (st *state) persistEvent(event Event) (Event, error) {
 	if err != nil {
 		return event, fmt.Errorf("persist %s: %w", event.Type, err)
 	}
-	event.UUID = plan.Tip
+	event.UUID = plan.Tip()
+	committed, _ := st.chain.Find(event.UUID)
+	wire, err := committed.Event.Wire()
+	if err != nil {
+		return event, err
+	}
+	event.wire = wire
+	_ = json.Unmarshal(wire["request_id"], &event.RequestID)
+	_ = json.Unmarshal(wire["created_at"], &event.CreatedAt)
 	return event, nil
 }
