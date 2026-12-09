@@ -1,6 +1,7 @@
 package cacheledger
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"math/big"
@@ -14,9 +15,30 @@ type Summary struct {
 	PromptTokens     json.Number `json:"prompt_tokens"`
 	CachedTokens     json.Number `json:"cached_tokens"`
 	ExpectedTokens   json.Number `json:"expected_tokens"`
-	TheoryRate       *float64    `json:"theory_rate"`
-	ActualRate       *float64    `json:"actual_rate"`
-	ProviderDebtRate *float64    `json:"provider_debt_rate"`
+	TheoryRate       *reportRate `json:"theory_rate"`
+	ActualRate       *reportRate `json:"actual_rate"`
+	ProviderDebtRate *reportRate `json:"provider_debt_rate"`
+}
+
+// reportRate uses the Python response's float notation, including a decimal
+// point on integral rates. Summary totals and call counts use JSON integers.
+type reportRate float64
+
+func (r reportRate) MarshalJSON() ([]byte, error) {
+	value := float64(r)
+	if value >= 1e16 || (value > 0 && value < 1e-5) {
+		number := strconv.AppendFloat(nil, value, 'e', -1, 64)
+		exponent := bytes.IndexByte(number, 'e') + 2 // Skip the marker and sign.
+		if number[exponent] == '0' {
+			number = append(number[:exponent], number[exponent+1:]...)
+		}
+		return number, nil
+	}
+	number := strconv.AppendFloat(nil, value, 'f', -1, 64)
+	if bytes.IndexByte(number, '.') == -1 {
+		number = append(number, '.', '0')
+	}
+	return number, nil
 }
 
 type CallRow struct {
@@ -117,11 +139,11 @@ func summarize(calls []record) Summary {
 	summary := Summary{Calls: len(calls), PromptTokens: json.Number(prompt.String()),
 		CachedTokens: json.Number(cached.String()), ExpectedTokens: json.Number(expected.String())}
 	if prompt.Sign() > 0 {
-		rate := func(numerator *big.Int) *float64 {
+		rate := func(numerator *big.Int) *reportRate {
 			ratio, _ := new(big.Rat).SetFrac(numerator, &prompt).Float64()
 			formatted := strconv.FormatFloat(ratio, 'f', 6, 64)
 			value, _ := strconv.ParseFloat(formatted, 64)
-			return &value
+			return new(reportRate(value))
 		}
 		summary.TheoryRate = rate(&expected)
 		summary.ActualRate = rate(&cached)
