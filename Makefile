@@ -32,13 +32,13 @@ test-eventbus-scale:
 run:
 	cargo run
 
-# 装进用户当下在用的环境。假设：PATH 上有 pip，且 ~/.cargo/bin 在 PATH 上。
-# uv 管理的 .venv 不带 pip——那个环境走 uv sync，不是这个入口。
-install:
-	@command -v pip >/dev/null 2>&1 || { echo "make install: pip not found on PATH; this target installs into your active environment (for a uv-managed venv use uv sync)"; exit 1; }
-	pip install libs/core
-	cargo install --path crates/wing --locked
-	@echo "installed: wing-gateway=$$(command -v wing-gateway || echo MISSING-on-PATH) wing=$$(command -v wing || echo MISSING-on-PATH)"
+# Keep both executables in the same installation, including under a custom root.
+INSTALL_ROOT ?= $(or $(CARGO_INSTALL_ROOT),$(CARGO_HOME),$(HOME)/.cargo)
+
+install: build-go
+	cargo install --path crates/wing --locked --root "$(INSTALL_ROOT)"
+	install -m 0755 "$(GO_GATEWAY)" "$(INSTALL_ROOT)/bin/wing-gateway"
+	@printf 'Installed wing and wing-gateway in %s/bin\n' "$(INSTALL_ROOT)"
 
 # ── 统一入口（Python + Rust）─────────────────────────────────
 
@@ -56,10 +56,11 @@ fmt-check: fmt-check-python fmt-check-rust fmt-check-go
 test:
 	bash scripts/collect_output.sh test
 
-# ── Python ────────────────────────────────────────────────────
+GATEWAY_ARGS ?=
+gateway: build-go
+	"$(GO_GATEWAY)" $(GATEWAY_ARGS)
 
-gateway:
-	uv run wing-gateway
+# ── Python ────────────────────────────────────────────────────
 
 # 单测并行度：独占时 min(8, 核数)，与另外两组同时跑时降到约 1/3 核数。
 # `--dist loadfile` 把**整文件**派给一个 worker，所以墙钟 ≈ max(总工作量 / n, 最长
@@ -275,14 +276,19 @@ GO_UNIT_COVERAGE := $(GO_OUT)/coverage-unit.out
 GO_PROBE_COVERAGE := $(GO_OUT)/coverage-probe.out
 PYTHON_GATEWAY_BIN ?= $(CURDIR)/.venv/bin/wing-gateway
 GO_PROBE_PYTEST_ARGS = --timeout=120 $(PROBE_WORKER_ARGS)
+GO_GATEWAY_VERSION ?= $(shell git describe --tags --always)
+GO_GATEWAY_COMMIT ?= $(shell git rev-parse HEAD | cut -c1-7)
+GO_GATEWAY_LDFLAGS = -ldflags '-X main.version=$(GO_GATEWAY_VERSION) -X main.commit=$(GO_GATEWAY_COMMIT)'
 
 build-go:
 	mkdir -p "$(GO_OUT)"
-	$(GO) -C gateway build -mod=readonly -trimpath -o "$(GO_GATEWAY)" ./cmd/wing-gateway
+	CGO_ENABLED=0 $(GO) -C gateway build -mod=readonly -trimpath $(GO_GATEWAY_LDFLAGS) \
+		-o "$(GO_GATEWAY)" ./cmd/wing-gateway
 
 build-go-cov:
 	mkdir -p "$(GO_OUT)"
-	$(GO) -C gateway build -mod=readonly -covermode=atomic -cover -tags wing_probe_coverage \
+	$(GO) -C gateway build -mod=readonly $(GO_GATEWAY_LDFLAGS) \
+		-covermode=atomic -cover -tags wing_probe_coverage \
 		-o "$(GO_COVER_GATEWAY)" ./cmd/wing-gateway
 
 fmt-go:
