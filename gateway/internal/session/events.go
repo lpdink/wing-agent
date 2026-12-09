@@ -123,8 +123,8 @@ func resultFields(kind string, result Result) map[string]any {
 		"num_turns": result.Rounds, "duration_ms": result.DurationMS, "usage": turnUsage(result.Usage), "errors": errors}
 }
 
-func turnUsage(usage conversation.Usage) map[string]int64 {
-	return map[string]int64{"input_tokens": usage.PromptTokens, "output_tokens": usage.CompletionTokens, "cached_tokens": usage.CachedTokens}
+func turnUsage(usage conversation.Usage) map[string]json.Number {
+	return map[string]json.Number{"input_tokens": usage.PromptTokenCount(), "output_tokens": usage.CompletionTokenCount(), "cached_tokens": usage.CachedTokenCount()}
 }
 
 // AgentInfo is the configuration display used by get, info and sync.

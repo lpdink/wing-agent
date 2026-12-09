@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -131,7 +130,7 @@ func (st *state) forkSnapshot(target string) (forkSource, error) {
 	for _, id := range plan.MediaIDs {
 		data, err := m.store.ReadMedia(m.id, id)
 		if err != nil || len(data) == 0 {
-			slog.Warn("Fork source media is unavailable", "session_id", m.id, "media_id", id, "error", err)
+			m.service.options.Logger.Warn("Fork source media is unavailable", "session_id", m.id, "media_id", id, "error", err)
 			continue
 		}
 		objects[id] = data
@@ -166,10 +165,10 @@ func (s *Service) installFork(source forkSource) (*Session, error) {
 	}
 	for mediaID, data := range source.media {
 		if err := source.backend.WriteMedia(id, mediaID, data); err != nil {
-			slog.Warn("Could not copy fork media", "session_id", id, "media_id", mediaID, "error", err)
+			s.options.Logger.Warn("Could not copy fork media", "session_id", id, "media_id", mediaID, "error", err)
 		}
 	}
-	chain, err := loadChain(log)
+	chain, err := loadChain(log, s.options.Logger, id)
 	if err == nil {
 		err = source.backend.SaveMetadata(id, source.metadata)
 	}

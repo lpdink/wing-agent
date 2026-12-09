@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"reflect"
+	"strings"
+
 	"testing"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -144,5 +146,28 @@ func TestTurnResultKeepsPublicUsageKeys(t *testing.T) {
 	want := map[string]int64{"input_tokens": 13, "output_tokens": 7, "cached_tokens": 3}
 	if !reflect.DeepEqual(actual, want) {
 		t.Fatalf("turn_result.usage = %v, want %v", actual, want)
+	}
+}
+
+func TestCompactReceiptAndLiveEventPreserveJSONIntegerTokens(t *testing.T) {
+	for _, exponent := range []int{308, 309} {
+		usage := conversation.Usage{}
+		exact := "1" + strings.Repeat("0", exponent)
+		usage.SetTokenCounts(json.Number(exact), "7", "0")
+		if usage.PromptTokens != 0 || usage.CompletionTokens != 7 {
+			t.Fatalf("arithmetic projection = %+v", usage)
+		}
+		result := CompactResult{usage.PromptTokenCount(), usage.CompletionTokenCount()}
+		body, err := json.Marshal(struct {
+			OK bool `json:"ok"`
+			CompactResult
+		}{true, result})
+		if err != nil || string(body) != `{"ok":true,"original_tokens":`+exact+`,"compressed_tokens":7}` {
+			t.Fatalf("compaction receipt = %s, %v", body, err)
+		}
+		wire := (Event{Type: "compact_done", Data: result}).Wire()
+		if string(wire["original_tokens"]) != exact || string(wire["compressed_tokens"]) != "7" {
+			t.Fatalf("live compaction token counts = %+v", wire)
+		}
 	}
 }

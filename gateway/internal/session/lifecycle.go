@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
@@ -213,7 +212,7 @@ func (s *Service) restoreLocked(id string) (ArchiveResult, error) {
 		err = backend.SaveMetadata(archiveKey, *meta)
 	}
 	if err != nil {
-		slog.Warn("Restored session could not refresh its last interaction", "session_id", archiveKey, "error", err)
+		s.options.Logger.Warn("Restored session could not refresh its last interaction", "session_id", archiveKey, "error", err)
 	}
 	return ArchiveResult{Changed: true, Detail: "restored", changedID: archiveKey}, nil
 }
@@ -267,8 +266,13 @@ func (s *Service) ArchiveIdle(ctx context.Context, idle time.Duration) ([]string
 		if changed {
 			archived = append(archived, summary.ID)
 		}
-		if err != nil && !errors.Is(err, ErrNotFound) {
-			slog.Warn("Could not auto-archive session", "session_id", summary.ID, "error", err)
+		if err != nil {
+			message := fmt.Sprintf("Archive sweep: skipping '%s': %s", summary.ID, err)
+			if errors.Is(err, ErrBusy) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrArchived) {
+				s.options.Logger.WarnContext(ctx, message, "session_id", summary.ID)
+			} else {
+				s.options.Logger.ErrorContext(ctx, fmt.Sprintf("Archive sweep: '%s' failed: %s", summary.ID, err), "session_id", summary.ID)
+			}
 		}
 	}
 	return archived, nil
