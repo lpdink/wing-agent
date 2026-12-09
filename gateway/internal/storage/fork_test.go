@@ -59,6 +59,56 @@ func TestFileForkMetadataFailureNeverPublishes(t *testing.T) {
 	}
 }
 
+func TestFileForkStopsHistoryWritesOnCancellation(t *testing.T) {
+	const total = 4
+	for _, test := range []struct {
+		name                  string
+		wantWrites, wantSyncs int
+	}{
+		{name: "after first record", wantWrites: 1},
+		{name: "after final record", wantWrites: total},
+		{name: "during history sync", wantWrites: total, wantSyncs: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			store := openForkTestFile(t, root)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var writes, syncs int
+			store.writeHistory = func(file *os.File, line []byte) (int, error) {
+				n, err := file.Write(line)
+				writes++
+				if test.wantSyncs == 0 && writes == test.wantWrites {
+					cancel()
+				}
+				return n, err
+			}
+			store.syncHistory = func(file *os.File) error {
+				syncs++
+				if test.wantSyncs != 0 {
+					cancel()
+				}
+				return file.Sync()
+			}
+			content := forkFixture()
+			line := content.Records[0]
+			for len(content.Records) < total {
+				content.Records = append(content.Records, line)
+			}
+			stage, err := store.StageFork(ctx, content)
+			if stage != nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled stage: %v, %v", stage, err)
+			}
+			if writes != test.wantWrites || syncs != test.wantSyncs {
+				t.Errorf("canceled stage wrote %d records and synced %d times, want %d writes and %d syncs", writes, syncs, test.wantWrites, test.wantSyncs)
+			}
+			if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+				t.Fatalf("canceled stage left paths: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
 func TestFileForkAbandonedStageAndCollision(t *testing.T) {
 	root := t.TempDir()
 	store := openForkTestFile(t, root)
