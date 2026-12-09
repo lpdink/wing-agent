@@ -2,7 +2,6 @@ package observability
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"iter"
 	"time"
@@ -33,8 +32,8 @@ func (l *Ledger) RecordSessionCreated(ctx context.Context, session CatalogSessio
 		return
 	}
 	args := catalogArgs(session, l.now().Local(), "create")
-	err := l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, insertCatalog, args...)
+	err := l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
+		_, err := queries.ExecContext(ctx, insertCatalog, args...)
 		return err
 	})
 	if err != nil {
@@ -82,14 +81,9 @@ func (l *Ledger) BackfillCatalog(ctx context.Context, candidates iter.Seq2[Catal
 		return 0, nil
 	}
 	var inserted int64
-	err = l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, insertCatalog)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
+	err = l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
 		for _, args := range batch {
-			result, err := stmt.ExecContext(ctx, args...)
+			result, err := queries.ExecContext(ctx, insertCatalog, args...)
 			if err != nil {
 				return err
 			}
@@ -113,8 +107,8 @@ func (l *Ledger) BackfillCatalog(ctx context.Context, candidates iter.Seq2[Catal
 
 func (l *Ledger) catalogIDs(ctx context.Context) (map[string]struct{}, error) {
 	known := make(map[string]struct{})
-	err := l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(conn *sql.Conn) error {
-		rows, err := conn.QueryContext(ctx, "SELECT session_id FROM session_catalog")
+	err := l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
+		rows, err := queries.QueryContext(ctx, "SELECT session_id FROM session_catalog")
 		if err != nil {
 			return err
 		}

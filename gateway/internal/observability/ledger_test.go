@@ -226,8 +226,8 @@ func TestCatalogFailedBatchCanBeRetried(t *testing.T) {
 func writeSQL(t *testing.T, ledger *Ledger, query string, args ...any) {
 	t.Helper()
 	ctx := t.Context()
-	if err := ledger.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, query, args...)
+	if err := ledger.db.WithConn(ctx, 0, func(queries *sqlite.Queries) error {
+		_, err := queries.ExecContext(ctx, query, args...)
 		return err
 	}); err != nil {
 		t.Fatal(err)
