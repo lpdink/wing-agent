@@ -34,7 +34,7 @@ type Dependencies struct {
 	Config         func() *settings.Config
 	Commands       func() *commands.Registry
 	BashRules      func() tools.BashRules
-	Providers      *provider.Pool
+	Generate       func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error)
 	Tools          *tools.Registry
 	Storage        *storage.FileStore
 	SessionsPath   string
@@ -42,6 +42,7 @@ type Dependencies struct {
 	WorkingDir     string
 	DB             *sqlite.DB
 	Logger         *slog.Logger
+	Metrics        *gatewayMetrics
 	SessionChanged func(string)
 	ArchiveChanged func()
 }
@@ -86,6 +87,7 @@ type App struct {
 	pool         *provider.Pool
 	tools        *tools.Registry
 	db           *sqlite.DB
+	metrics      *gatewayMetrics
 	services     Services
 	wire         *httpapi.Server
 	activeWire   atomic.Pointer[httpapi.Server]
@@ -98,11 +100,12 @@ type App struct {
 }
 
 type state struct {
-	config    *settings.Config
-	commands  *commands.Registry
-	bashRules tools.BashRules
-	policy    httpapi.Policy
-	problems  []settings.Problem
+	config           *settings.Config
+	commands         *commands.Registry
+	bashRules        tools.BashRules
+	policy           httpapi.Policy
+	problems         []settings.Problem
+	providerFailures map[string]error
 }
 
 func New(ctx context.Context, options Options) (*App, error) {
@@ -189,6 +192,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		docs: settings.NewStore(path), logger: logger, logSink: logSink, storeErr: errors.Join(storeErr, logErr),
 		pool: pool, tools: registry, db: db, sessionsPath: sessionsPath, coreLock: coreLock}
 	a.setSetup(boot.Problems)
+	a.metrics = a.newMetrics(started, options.Commit, store)
 	createServices := options.Services
 	if createServices == nil {
 		createServices = newServices
@@ -197,8 +201,8 @@ func New(ctx context.Context, options Options) (*App, error) {
 		Config:    func() *settings.Config { return a.state.Load().config },
 		Commands:  func() *commands.Registry { return a.state.Load().commands },
 		BashRules: func() tools.BashRules { return a.state.Load().bashRules },
-		Providers: pool, Tools: registry, Storage: store, SessionsPath: sessionsPath, CorePath: core,
-		WorkingDir: cwd, DB: db, Logger: logger,
+		Generate:  a.generate, Tools: registry, Storage: store, SessionsPath: sessionsPath, CorePath: core,
+		WorkingDir: cwd, DB: db, Logger: logger, Metrics: a.metrics,
 		SessionChanged: func(id string) {
 			if wire := a.activeWire.Load(); wire != nil {
 				wire.SessionChanged(id)
@@ -244,6 +248,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		SessionFiles: a.services.SessionFiles, SessionList: a.services.SessionList,
 		Register: func(router *httpapi.Router) {
 			a.register(router)
+			a.metrics.register(router)
 			if a.services.Register != nil {
 				a.services.Register(router)
 			}
@@ -311,7 +316,7 @@ func (a *App) setSetup(problems []settings.Problem) {
 	a.state.Store(&state{policy: httpapi.Policy{Setup: true, SetupDetail: strings.Join(lines, "\n")}, problems: problems})
 }
 
-func (a *App) publish(config *settings.Config, registry *commands.Registry) {
+func (a *App) configuredState(config *settings.Config, registry *commands.Registry, failures map[string]error) *state {
 	auth := config.Gateway().Auth
 	keys := make([]httpapi.APIKey, 0, len(auth.Keys))
 	for _, key := range auth.Keys {
@@ -321,7 +326,7 @@ func (a *App) publish(config *settings.Config, registry *commands.Registry) {
 	for _, warning := range warnings {
 		a.logger.Warn("compile Bash auto-approval rule", "error", warning)
 	}
-	a.state.Store(&state{config: config, commands: registry, bashRules: rules, policy: httpapi.Policy{
+	return &state{config: config, commands: registry, bashRules: rules, providerFailures: failures, policy: httpapi.Policy{
 		AuthEnabled: auth.Enabled, Keys: keys,
-	}})
+	}}
 }

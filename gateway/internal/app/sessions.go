@@ -5,7 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net/http"
-	"slices"
+	"strings"
 	"sync"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -36,8 +36,15 @@ func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) er
 	}
 	if message.ToolCallID != nil {
 		input.ToolCallID = *message.ToolCallID
+		if input.ToolCallID == "" {
+			return feedbackError(message.Client)
+		}
 	}
-	return sessionError(s.service.Post(ctx, message.SessionID, input))
+	err := s.service.Post(ctx, message.SessionID, input)
+	if errors.Is(err, session.ErrInactiveAsk) {
+		return feedbackError(message.Client)
+	}
+	return sessionError(err)
 }
 
 func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client, id string, replay bool) error {
@@ -205,7 +212,7 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		"session_name": meta.SessionName, "workdir": meta.Workspace, "parent_session_id": meta.ParentSessionID,
 		"last_turn_end": meta.LastTurnEnd, "last_turn_subtype": meta.LastTurnSubtype, "status": snap.Status,
 		"context_stats": map[string]any{"message_count": snap.Stats.MessageCount, "total_tokens": snap.Stats.Tokens},
-		"system_prompt": exec.System.Compose().Text(), "tags": slices.Concat([]string{}, meta.Tags),
+		"system_prompt": exec.System.Compose().Text(), "tags": append([]string{}, meta.Tags...),
 		"tag_meta": tagMeta, "usage": usage,
 	})
 }
@@ -240,13 +247,25 @@ func (s *sessionTransport) workspace(ctx context.Context, id string) (string, er
 	return *workspace, nil
 }
 
+func feedbackError(client *httpapi.Client) error {
+	rejection := &httpapi.Error{Status: 400, Detail: session.ErrInactiveAsk.Error()}
+	if client != nil {
+		rejection.Code = "feedback_waiter_inactive"
+	}
+	return rejection
+}
+
 func sessionError(err error) error {
 	if err == nil {
 		return nil
 	}
 	switch {
 	case errors.Is(err, session.ErrArchived):
-		return &httpapi.Error{Status: 404, Code: "session_archived", Detail: err.Error()}
+		detail := err.Error()
+		if !strings.Contains(detail, "restore") {
+			detail = strings.TrimSuffix(detail, ": "+session.ErrArchived.Error()) + "; restore it before use"
+		}
+		return &httpapi.Error{Status: 404, Code: "session_archived", Detail: detail}
 	case errors.Is(err, session.ErrNotFound):
 		return &httpapi.Error{Status: 404, Detail: "session not found"}
 	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrDuplicateRequest), errors.Is(err, session.ErrUncertainHistory):
