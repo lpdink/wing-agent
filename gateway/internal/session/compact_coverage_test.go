@@ -6,8 +6,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
 func coverageCompactionConfig(t *testing.T) func() *settings.Config {
@@ -22,6 +25,104 @@ func coverageCompactionConfig(t *testing.T) func() *settings.Config {
 		t.Fatalf("invalid configuration: %v", issues)
 	}
 	return func() *settings.Config { return cfg }
+}
+
+func TestCoverageCompactionRefreshLeavesQueuedInputAddressable(t *testing.T) {
+	ctx := testContext(t)
+	store, err := storage.NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	preparing := make(chan struct{})
+	commit := make(chan struct{})
+	summaries := make(chan CompactRequest, 2)
+	service := coverageService(t, ctx, Options{
+		File: store, Config: coverageCompactionConfig(t),
+		Run: func(runCtx context.Context, turn *Turn) Result {
+			if turn.RequestID == "delta" {
+				close(preparing)
+				select {
+				case <-commit:
+				case <-runCtx.Done():
+					return Result{Err: runCtx.Err()}
+				}
+			}
+			if err := turn.CommitInput(runCtx); err != nil {
+				return Result{Err: err}
+			}
+			if turn.RequestID == "original" {
+				if err := turn.Commit(runCtx, []conversation.Message{{Role: conversation.RoleAssistant, Blocks: []conversation.Block{{Type: conversation.BlockText, Text: "seed answer with enough details to start a background compaction"}}}}); err != nil {
+					return Result{Err: err}
+				}
+				if err := turn.PrepareContext(runCtx); err != nil {
+					return Result{Err: err}
+				}
+				// Model the successful main response headers that authorize the summary.
+				return Result{Err: turn.StartPreparedCompaction(runCtx)}
+			}
+			return Result{Text: turn.RequestID}
+		},
+		Summarize: func(_ context.Context, req CompactRequest) (Summary, error) {
+			summaries <- req
+			return Summary{Text: "<summary>retained seed facts</summary>", Usage: conversation.Usage{PromptTokens: 40, CompletionTokens: 12}}, nil
+		},
+	})
+	id := "compaction"
+	if _, err := service.Create(ctx, CreateOptions{ID: &id}); err != nil {
+		t.Fatal(err)
+	}
+	_, events := coverageSubscription(t, ctx, service, id, "pre-compaction")
+	if err := service.Post(ctx, id, Input{RequestID: "original", Content: "seed request with enough context to trigger a background summary"}); err != nil {
+		t.Fatal(err)
+	}
+	coverageEvent(t, ctx, events, "done", "error")
+	if req := coverageReceive(t, ctx, summaries); req.Mode != "auto" || req.RequestID != "original" || req.SessionID != id {
+		t.Fatalf("background summary request: %+v", req)
+	}
+	log, err := store.OpenLog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Seal()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		pending, err := log.ReadAux(conversation.PendingCompactKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) > 0 {
+			break
+		}
+		coverageReceive(t, ctx, ticker.C)
+	}
+	text := strings.Repeat("new material to cross the compaction threshold; ", 8)
+	if err := service.Post(ctx, id, Input{RequestID: "delta", Content: text}); err != nil {
+		t.Fatal(err)
+	}
+	coverageReceive(t, ctx, preparing)
+	if err := service.Post(ctx, id, Input{RequestID: "queued", Content: "still queued"}); err != nil {
+		t.Fatal(err)
+	}
+	close(commit)
+	fresh := coverageEvent(t, ctx, events, "session_history_refreshed", "sync_session", "error").Data.(Snapshot)
+	if len(fresh.Messages) != 2 || !strings.Contains(fresh.Messages[0].Text(), "retained seed facts") || fresh.Messages[1].Text() != text ||
+		len(fresh.Pending) != 1 || fresh.Pending[0].RequestID != "queued" || fresh.Pending[0].Content != "still queued" {
+		t.Fatalf("refresh after replacing chain: %+v", fresh)
+	}
+	if done := coverageEvent(t, ctx, events, "done", "sync_session", "error"); done.RequestID != "delta" {
+		t.Fatalf("unexpected first completion: %+v", done)
+	}
+	accepted := coverageEvent(t, ctx, events, "user_message_accepted", "sync_session", "error").Data.(Input)
+	if accepted.RequestID != "queued" {
+		t.Fatalf("queued input lost its request ID: %+v", accepted)
+	}
+	if done := coverageEvent(t, ctx, events, "done", "sync_session", "error"); done.RequestID != "queued" || done.Data.(Result).Text != "queued" {
+		t.Fatalf("unexpected queued completion: %+v", done)
+	}
+	if pending, err := log.ReadAux(conversation.PendingCompactKey); err != nil || len(pending) != 0 {
+		t.Fatalf("committed compaction left pending state: %s, %v", pending, err)
+	}
 }
 
 func TestCoverageManualCompactionGuardsAndCancellation(t *testing.T) {
