@@ -3,6 +3,8 @@ package cacheledger
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
 	"math"
 	"time"
@@ -57,25 +59,31 @@ func (l *Ledger) Record(ctx context.Context, call Call) Attribution {
 }
 
 func (l *Ledger) recordAt(ctx context.Context, call Call, now time.Time) Attribution {
-	if l.db == nil || len(call.Segments) == 0 {
+	if l.db == nil || len(call.Segments) == 0 || ctx.Err() != nil {
 		return Attribution{}
 	}
-	blob, err := encodeHead(call.Segments)
+	ctx, cancel := context.WithTimeout(ctx, sqlite.DiagnosticBusyTimeout)
+	defer cancel()
+	prefixes := prefixFingerprints{segments: call.Segments, hashes: make(map[int]string)}
+	fp, err := prefixes.at(ctx, len(call.Segments))
+	if err != nil {
+		return Attribution{}
+	}
+	blob, err := encodeHead(ctx, call.Segments)
 	if err != nil {
 		l.warn(ctx, "encode cache snapshot", call.SessionID, err)
 		return Attribution{}
 	}
 	var result Attribution
-	ctx, cancel := context.WithTimeout(ctx, sqlite.DiagnosticBusyTimeout)
-	defer cancel()
 	err = l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
 		calls, err := recent(ctx, q, call.SessionID)
 		if err != nil {
 			return err
 		}
-		prefixes := prefixFingerprints{segments: call.Segments, hashes: make(map[int]string)}
-		fp := prefixes.at(len(call.Segments))
-		ref := findReference(calls, prefixes)
+		ref, err := findReference(ctx, calls, prefixes)
+		if err != nil {
+			return err
+		}
 		fork, ref, err := l.findFork(ctx, q, call.SessionID, prefixes, calls, ref)
 		if err != nil {
 			return err
@@ -119,23 +127,60 @@ type prefixFingerprints struct {
 	hashes   map[int]string
 }
 
-func (p prefixFingerprints) at(length int) string {
-	if fp, ok := p.hashes[length]; ok {
-		return fp
+func (p prefixFingerprints) at(ctx context.Context, length int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	fp := cache.Fingerprint(p.segments[:length])
+	if fp, ok := p.hashes[length]; ok {
+		return fp, nil
+	}
+	fp, err := hashSegments(ctx, p.segments[:length])
+	if err != nil {
+		return "", err
+	}
 	p.hashes[length] = fp
-	return fp
+	return fp, nil
 }
 
-func findReference(calls []record, prefixes prefixFingerprints) *record {
-	for i, call := range calls {
-		if call.Prompt > 0 && call.Segments >= 0 && call.Segments <= len(prefixes.segments) &&
-			call.Fingerprint == prefixes.at(call.Segments) {
-			return &calls[i]
+// Consume the same label:sha stream as cache.Fingerprint in bounded writes.
+// Candidates and persisted heads can be large while SQLite is leased.
+func hashSegments(ctx context.Context, segments []cache.Segment) (string, error) {
+	digest := sha256.New()
+	for i, segment := range segments {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if i != 0 {
+			_, _ = digest.Write([]byte{'|'})
+		}
+		for _, part := range [...]string{segment.Label, ":", segment.SHA} {
+			for len(part) > 0 {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				n := min(len(part), snapshotChunkSize)
+				_, _ = digest.Write([]byte(part[:n]))
+				part = part[n:]
+			}
 		}
 	}
-	return nil
+	return hex.EncodeToString(digest.Sum(nil)[:8]), ctx.Err()
+}
+
+func findReference(ctx context.Context, calls []record, prefixes prefixFingerprints) (*record, error) {
+	for i, call := range calls {
+		if call.Prompt <= 0 || call.Segments < 0 || call.Segments > len(prefixes.segments) {
+			continue
+		}
+		fp, err := prefixes.at(ctx, call.Segments)
+		if err != nil {
+			return nil, err
+		}
+		if call.Fingerprint == fp {
+			return &calls[i], nil
+		}
+	}
+	return nil, ctx.Err()
 }
 
 func decide(ref *record, hasFork bool, cached int64, hasHistory bool, now time.Time) (string, *int64) {

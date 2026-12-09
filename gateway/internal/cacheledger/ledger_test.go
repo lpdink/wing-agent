@@ -1,8 +1,12 @@
 package cacheledger
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,5 +97,112 @@ func TestReferenceExpiryAndExactAggregate(t *testing.T) {
 	if report.Summary.PromptTokens != "27670116110564327421" || report.Summary.ActualRate == nil || *report.Summary.ActualRate != 1 ||
 		report.Summary.Calls != 3 || len(report.Calls) != 1 {
 		t.Fatalf("large counts report = %+v", report)
+	}
+}
+
+func TestRecordCancellationPreservesTheCommittedWindow(t *testing.T) {
+	ledger := testLedger(t)
+	const id = "session"
+	call := Call{SessionID: id, Prompt: 1000, Segments: []cache.Segment{cache.Text("first", "part", nil)}}
+	first := ledger.Record(t.Context(), call)
+	if first.Verdict != cold {
+		t.Fatalf("first attribution = %+v", first)
+	}
+	fp := cache.Fingerprint(call.Segments)
+	readHead := func() []byte {
+		t.Helper()
+		var blob []byte
+		err := ledger.db.WithConn(t.Context(), 0, func(q *sqlite.Queries) error {
+			var err error
+			blob, err = lookupHead(t.Context(), q, id, fp)
+			return err
+		})
+		if err != nil || len(blob) == 0 {
+			t.Fatalf("read committed head: %x, %v", blob, err)
+		}
+		return blob
+	}
+	prior := readHead()
+	call.Segments = make([]cache.Segment, 10000)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var got Attribution
+	if allocs := testing.AllocsPerRun(3, func() { got = ledger.Record(ctx, call) }); allocs != 0 || got != (Attribution{}) {
+		t.Fatalf("canceled record allocated %v and returned %+v", allocs, got)
+	}
+
+	ready, release := make(chan struct{}), make(chan struct{})
+	leased := make(chan error, 1)
+	go func() {
+		leased <- ledger.db.WithConn(t.Context(), 0, func(*sqlite.Queries) error {
+			close(ready)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-ready:
+	case err := <-leased:
+		t.Fatalf("lease connection: %v", err)
+	}
+	ctx, cancel = context.WithTimeout(t.Context(), 25*time.Millisecond)
+	got = ledger.Record(ctx, call)
+	cause := ctx.Err()
+	cancel()
+	close(release)
+	if err := <-leased; err != nil {
+		t.Fatal(err)
+	}
+	if got != (Attribution{}) || !errors.Is(cause, context.DeadlineExceeded) {
+		t.Fatalf("record with leased connection returned %+v, context error %v", got, cause)
+	}
+	if current := readHead(); !bytes.Equal(prior, current) {
+		t.Fatal("cancellation changed the committed head bytes")
+	}
+	if report := ledger.Report(t.Context(), id, id, MaxCalls); report.Summary.Calls != 1 {
+		t.Fatalf("cancellation changed the call window: %+v", report)
+	}
+}
+
+type cancelSnapshotAfter struct {
+	context.Context
+	checks int
+	cancel context.CancelFunc
+}
+
+func (c *cancelSnapshotAfter) Err() error {
+	c.checks--
+	if c.checks == 0 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestSnapshotProcessingObservesCancellation(t *testing.T) {
+	segments := make([]cache.Segment, 100)
+	for i := range segments {
+		segments[i] = cache.Segment{Label: "规则 🐥" + strings.Repeat("a", snapshotChunkSize), SHA: "abcdef"}
+	}
+	want := cache.Fingerprint(segments)
+	if fingerprint, err := hashSegments(t.Context(), segments); err != nil || fingerprint != want {
+		t.Fatalf("context fingerprint = %q, %v, want %q", fingerprint, err, want)
+	}
+	blob, err := encodeHead(t.Context(), segments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, work := range map[string]func(context.Context) error{
+		"fingerprint": func(ctx context.Context) error { _, err := hashSegments(ctx, segments); return err },
+		"encode":      func(ctx context.Context) error { _, err := encodeHead(ctx, segments); return err },
+		"decode":      func(ctx context.Context) error { _, err := decodeHead(ctx, blob, want); return err },
+	} {
+		t.Run(label, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if err := work(&cancelSnapshotAfter{Context: ctx, checks: 5, cancel: cancel}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("work returned %v, want context canceled", err)
+			}
+		})
 	}
 }
