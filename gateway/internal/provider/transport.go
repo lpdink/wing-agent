@@ -15,7 +15,11 @@ import (
 	"time"
 )
 
-const fallbackTimeout = 1200 * time.Second
+const (
+	fallbackTimeout      = 1200 * time.Second
+	terminalDrainTimeout = 500 * time.Millisecond
+	terminalDrainBytes   = 64 << 10
+)
 
 // HTTPError retains the full upstream response while limiting its display.
 type HTTPError struct {
@@ -187,6 +191,9 @@ func (m *Min) exchange(ctx context.Context, stream bool, request PreparedRequest
 			if m.config.Protocol == OpenAI {
 				emit(acc.finishOpenAI())
 			}
+			if err == nil {
+				m.drainTerminalBody(cancel, reader.reader)
+			}
 			return nil
 		}
 		if err != nil {
@@ -199,10 +206,19 @@ func (m *Min) exchange(ctx context.Context, stream bool, request PreparedRequest
 		if frame != nil {
 			emit(*frame)
 			if frame.Blocks != nil {
+				m.drainTerminalBody(cancel, reader.reader)
 				return nil
 			}
 		}
 	}
+}
+
+// An authoritative response is already published. Drain ordinary HTTP tails
+// to keep the connection reusable, and bound late data and network stalls.
+func (m *Min) drainTerminalBody(cancel context.CancelCauseFunc, body io.Reader) {
+	stop := stopTimeout(cancel, min(terminalDrainTimeout, m.config.StreamIdleTimeout), "stream_idle")
+	defer stop()
+	_, _ = io.CopyN(io.Discard, body, terminalDrainBytes+1)
 }
 
 // sseReader retains incomplete lines between reads and discards an incomplete

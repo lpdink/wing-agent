@@ -11,6 +11,8 @@ import (
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/media"
+	"github.com/lpdink/wing-agent/gateway/internal/provider/cache"
+	"github.com/lpdink/wing-agent/gateway/internal/provider/internal/wirejson"
 )
 
 type ImageDelivery string
@@ -96,7 +98,7 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 			}
 			tools = append(tools, tool)
 			if call.ProbeCache {
-				toolSegments = objectSegment(toolSegments, "tools:"+name, tool)
+				toolSegments = objectSegment(toolSegments, cache.ToolLabel(name), tool)
 			}
 		}
 		body["tools"] = tools
@@ -162,12 +164,12 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 			systemWire = systems
 		}
 		segments := make([]CacheSegment, 0, len(call.CacheParts)+1+len(toolSegments)+len(history))
-		segments = append(segments, call.CacheParts...)
-		segments = objectSegment(segments, "system:wire", systemWire)
+		segments = append(segments, cloneSegments(call.CacheParts)...)
+		segments = objectSegment(segments, cache.SystemWire, systemWire)
 		segments = append(segments, toolSegments...)
 		prepared.CacheSegments = append(segments, history...)
 	}
-	encoded, err := marshalJSON(body)
+	encoded, err := wirejson.Marshal(body)
 	if err != nil {
 		return PreparedRequest{}, err
 	}
@@ -218,7 +220,7 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 		policy = *call.MediaPolicy
 	}
 	plans := media.Plan(call.Messages, policy, call.Vision, m.config.ImageMaxBytes)
-	cache := make(map[string]imageEncoding)
+	images := make(map[string]imageEncoding)
 	messages = make([]object, 0, len(call.Messages))
 	anthropic := m.config.Protocol == Anthropic
 	followup := m.config.ImageDelivery == Followup
@@ -257,7 +259,7 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 		for len(plans) > 0 && plans[0].MessageIndex == index {
 			plan := plans[0]
 			plans = plans[1:]
-			part, image := projectImage(ctx, call.Media, msg.Role, plan, cache, anthropic)
+			part, image := projectImage(ctx, call.Media, msg.Role, plan, images, anthropic)
 			if followup && msg.Role == conversation.RoleTool && image {
 				pending = append(pending, part)
 			} else {
@@ -274,11 +276,7 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 			continue
 		}
 		if call.ProbeCache && msg.Role != conversation.RoleSystem {
-			id := msg.UUID
-			if id == "" {
-				id = "-"
-			}
-			history = objectSegment(history, "history:"+id+":"+string(msg.Role), wire)
+			history = objectSegment(history, cache.HistoryLabel(msg.UUID, string(msg.Role)), wire)
 		}
 		appendWire(wire)
 	}
@@ -348,7 +346,7 @@ func openAIMessage(msg conversation.Message, extra []object) object {
 					thought.WriteString(block.Thinking)
 				}
 			case conversation.BlockToolUse:
-				arguments, err := formatJSON(toolInput(block), false)
+				arguments, err := wirejson.ToolArguments(toolInput(block))
 				if err != nil {
 					arguments = "{}"
 				}

@@ -180,3 +180,116 @@ func TestConnectionWaitCountsTowardHeaderTimeout(t *testing.T) {
 		t.Errorf("first cancellation %v", err)
 	}
 }
+
+func TestPoolBindBeforeFirstRequest(t *testing.T) {
+	upstream := func(text string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeEvents(w, fmt.Sprintf(`{"choices":[{"delta":{"content":%q}}]}`, text))
+		}))
+	}
+	old, fresh := upstream("old"), upstream("new")
+	defer old.Close()
+	defer fresh.Close()
+	pool, err := provider.NewPool([]provider.Config{{Name: "bound", BaseURL: old.URL}, {Name: "unbound", BaseURL: old.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := pool.Bind("bound"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Reset(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Bind("unbound"); err == nil {
+		t.Fatal("provider removed before binding was retained")
+	}
+	check := func(text string) {
+		t.Helper()
+		result, err := pool.Generate(t.Context(), "bound", provider.Call{Stream: true}, nil)
+		if err != nil || !result.Final || len(result.Blocks) != 1 || result.Blocks[0].Text != text {
+			t.Fatalf("result %+v err=%v", result, err)
+		}
+	}
+	check("old")
+	if _, err := pool.Reset([]provider.Config{{Name: "bound", BaseURL: fresh.URL}}); err != nil {
+		t.Fatal(err)
+	}
+	check("new")
+}
+
+func TestConnectionReusedAfterStreamTerminal(t *testing.T) {
+	for _, protocol := range []provider.Protocol{provider.OpenAI, provider.Anthropic} {
+		t.Run(string(protocol), func(t *testing.T) {
+			addresses := make(chan string, 2)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				addresses <- r.RemoteAddr
+				if protocol == provider.OpenAI {
+					writeEvents(w, "[DONE]")
+				} else {
+					writeEvents(w, `{"type":"message_stop"}`)
+				}
+				w.(http.Flusher).Flush()
+				time.Sleep(200 * time.Millisecond)
+				fmt.Fprint(w, ": tail\n\n")
+			}))
+			defer upstream.Close()
+			client := newClient(t, provider.Config{Protocol: protocol, BaseURL: upstream.URL})
+			for range 2 {
+				result, err := client.Generate(t.Context(), provider.Call{Stream: true}, nil)
+				if err != nil || !result.Final {
+					t.Fatalf("result %+v error=%v", result, err)
+				}
+			}
+			first, second := <-addresses, <-addresses
+			if first != second {
+				t.Fatalf("socket changed from %s to %s", first, second)
+			}
+		})
+	}
+}
+
+func TestStalledTerminalTailDoesNotRetry(t *testing.T) {
+	stopped := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		writeEvents(w, `{"type":"message_stop"}`)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(stopped)
+	}))
+	defer upstream.Close()
+	client := newClient(t, provider.Config{Protocol: provider.Anthropic, BaseURL: upstream.URL, StreamIdleTimeout: 60 * time.Millisecond, MaxRetries: 2})
+	result, err := client.Generate(t.Context(), provider.Call{Stream: true}, func(frame provider.Frame) {
+		if frame.Retry != nil {
+			t.Errorf("unexpected retry after a terminal frame: %+v", frame.Retry)
+		}
+	})
+	if err != nil || !result.Final || result.Attempt != 1 {
+		t.Fatalf("result %+v error=%v", result, err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("stalled upstream kept its connection")
+	}
+}
+
+func TestResolvedProviderConfigLimits(t *testing.T) {
+	defaults := provider.DefaultConfig()
+	for _, test := range []struct {
+		connections *int
+		retries     int
+		delay       time.Duration
+		want        int
+	}{
+		{ptr(2000), 10, 180 * time.Second, 2000},
+		{nil, 0, 0, 100},
+		{ptr(8), 3, time.Second, 8},
+	} {
+		cfg := defaults.WithResolvedLimits(test.connections, test.retries, test.delay)
+		if cfg.MaxConnections != test.want || cfg.MaxRetries != test.retries || cfg.MaxRetryDelay != test.delay {
+			t.Fatalf("provider config %+v", cfg)
+		}
+	}
+}

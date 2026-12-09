@@ -59,6 +59,19 @@ func DefaultConfig() Config {
 	}
 }
 
+// WithResolvedLimits applies the limits in an effective settings snapshot.
+// Settings supplies 2000 for an omitted connection limit and nil for an
+// explicit null. Retry limits have already had any defaults applied.
+func (c Config) WithResolvedLimits(connections *int, retries int, retryDelay time.Duration) Config {
+	c.MaxConnections = DefaultHTTPConnections
+	if connections != nil {
+		c.MaxConnections = *connections
+	}
+	c.MaxRetries = retries
+	c.MaxRetryDelay = retryDelay
+	return c
+}
+
 // ToolDelta is a partial argument fragment for the live tool projection.
 type ToolDelta struct {
 	ID           string
@@ -187,7 +200,7 @@ func New(config Config) (*Min, error) {
 	if config.Protocol == Anthropic {
 		headers.Set("x-api-key", config.APIKey)
 		headers.Set("anthropic-version", config.AnthropicVersion)
-		headers.Set("User-Agent", "python-httpx/0.28.1")
+		headers.Set("User-Agent", "python-httpx/0.29.0")
 	} else {
 		if err := setUserAgent(headers, config.UserAgentPreset); err != nil {
 			return nil, err
@@ -199,8 +212,12 @@ func New(config Config) (*Min, error) {
 			}
 		}
 	}
+	proxy, err := proxyFromEnvironment()
+	if err != nil {
+		return nil, err
+	}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxy,
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: fallbackTimeout,

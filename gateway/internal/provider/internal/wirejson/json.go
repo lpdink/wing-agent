@@ -1,4 +1,5 @@
-package provider
+// Package wirejson formats JSON for upstream requests and cache observations.
+package wirejson
 
 import (
 	"bytes"
@@ -11,8 +12,13 @@ import (
 	"unicode/utf8"
 )
 
-// Python serializes tool arguments with insertion order and spaces, and cache
-// segments with sorted keys and no spaces. Preserve numbers through both paths.
+// Canonical mirrors the Python cache serializer's sorted keys and numbers.
+func Canonical(raw []byte) (string, error) { return formatJSON(raw, true) }
+
+// ToolArguments keeps insertion order and uses Python spacing and numeric
+// spelling where it can do so without changing the argument's number value.
+func ToolArguments(raw []byte) (string, error) { return formatJSON(raw, false) }
+
 func formatJSON(raw []byte, canonical bool) (string, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
@@ -52,9 +58,14 @@ func writeJSONValue(out *strings.Builder, decoder *json.Decoder, canonical bool)
 		}
 		return fmt.Errorf("unexpected JSON delimiter %q", value)
 	case string:
-		writeJSONString(out, value)
+		AppendString(out, value)
 	case json.Number:
-		out.WriteString(pythonNumber(value.String()))
+		raw := value.String()
+		formatted := pythonNumber(raw)
+		if !canonical && formatted != raw && !sameDecimalValue(raw, formatted) {
+			formatted = raw
+		}
+		out.WriteString(formatted)
 	case bool:
 		out.WriteString(strconv.FormatBool(value))
 	case nil:
@@ -95,7 +106,7 @@ func writeJSONObject(out *strings.Builder, decoder *json.Decoder, canonical bool
 		if i > 0 {
 			writeSeparator(out, ',', canonical)
 		}
-		writeJSONString(out, key)
+		AppendString(out, key)
 		writeSeparator(out, ':', canonical)
 		out.WriteString(values[key])
 	}
@@ -110,7 +121,7 @@ func writeSeparator(out *strings.Builder, delimiter byte, canonical bool) {
 	}
 }
 
-func writeJSONString(out *strings.Builder, text string) {
+func AppendString(out *strings.Builder, text string) {
 	out.WriteByte('"')
 	start := 0
 	for i, r := range text {
@@ -176,7 +187,37 @@ func pythonNumber(text string) string {
 	return formatted
 }
 
-func marshalJSON(value any) ([]byte, error) {
+// Compare the exact decimals before using a float-derived spelling on wire.
+func sameDecimalValue(a, b string) bool {
+	left, leftExponent, ok := decimalParts(a)
+	right, rightExponent, rightOK := decimalParts(b)
+	return ok && rightOK && left == right && leftExponent == rightExponent
+}
+
+func decimalParts(number string) (digits string, exponent int64, ok bool) {
+	mantissa, exp, hasExponent := strings.Cut(strings.ToLower(number), "e")
+	if hasExponent {
+		var err error
+		exponent, err = strconv.ParseInt(exp, 10, 32)
+		if err != nil {
+			return "", 0, false
+		}
+	}
+	negative := strings.HasPrefix(mantissa, "-")
+	integer, fraction, _ := strings.Cut(strings.TrimPrefix(mantissa, "-"), ".")
+	combined := strings.TrimLeft(integer+fraction, "0")
+	if combined == "" {
+		return "0", 0, true
+	}
+	digits = strings.TrimRight(combined, "0")
+	if negative {
+		digits = "-" + digits
+		combined = "-" + combined
+	}
+	return digits, exponent + int64(len(combined)-len(digits)-len(fraction)), true
+}
+
+func Marshal(value any) ([]byte, error) {
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
 	encoder.SetEscapeHTML(false)

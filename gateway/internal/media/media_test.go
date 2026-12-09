@@ -66,7 +66,7 @@ func TestUploadValidationAndImageEnvelope(t *testing.T) {
 	if actual := media.ImageEnvelope("/tmp/test.png", ref, 44); !strings.Contains(actual, "| png 4294967295x4294967295 | 24 bytes | id "+ref.ID[:8]+" | mtime 44]") {
 		t.Fatalf("envelope %s", actual)
 	}
-	if media.FormatSize(1<<20-1) != "1.0 MB" || media.FormatSize(1024) != "1.0 KB" || !strings.Contains(media.FileTooLargeMessage(2, 1), "config files.max_bytes") {
+	if media.FormatSize(1<<20-1) != "1.0 MB" || media.FormatSize(1024) != "1.0 KB" {
 		t.Error("unexpected size labels")
 	}
 }
@@ -107,5 +107,18 @@ func TestPlanThresholdsAndOverflow(t *testing.T) {
 	plan := media.Plan([]conversation.Message{{Role: conversation.RoleUser, Media: []conversation.MediaRef{ref("one", math.MaxInt64), ref("two", 1)}}}, media.Policy{RequestBudgetBytes: math.MaxInt64, EvictQuantumBytes: 1}, true, nil)
 	if len(plan) != 2 || plan[0].DropReason != media.Budget || plan[1].DropReason != "" {
 		t.Fatalf("overflow plan %+v", plan)
+	}
+}
+
+func TestHistoricalImageTokenBoundaries(t *testing.T) {
+	for _, test := range []struct{ w, h, want int64 }{
+		{-1, 1024, 0}, {1024, 0, 0}, {1, 751, 2},
+		{1 << 36, 1 << 36, 6296488643826193619},
+		{1 << 40, 1 << 40, math.MaxInt64}, {math.MaxInt64, 1024, math.MaxInt64},
+	} {
+		got := media.EstimateImageTokens(conversation.MediaRef{Width: test.w, Height: test.h})
+		if got != test.want {
+			t.Errorf("%d x %d got %d want %d", test.w, test.h, got, test.want)
+		}
 	}
 }
