@@ -117,9 +117,21 @@ func quietOptions(c *testClock) Options {
 	return Options{Clock: c.now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 }
 
+func createRequest(s *Service, ctx context.Context, req CreateRequest, by string) (CreateResponse, error) {
+	params, err := req.Registration()
+	if err != nil {
+		return CreateResponse{}, err
+	}
+	result, err := s.Create(ctx, params, by)
+	if err != nil {
+		return CreateResponse{}, err
+	}
+	return CreateResponse{Wake: Project(result.Trigger, s.clock().Location()), Created: result.Created}, nil
+}
+
 func create(t *testing.T, s *Service, req CreateRequest) CreateResponse {
 	t.Helper()
-	response, err := s.Create(t.Context(), req, "gateway")
+	response, err := createRequest(s, t.Context(), req, "gateway")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,9 +157,9 @@ func waitFor(t *testing.T, condition func() bool) {
 	}
 }
 
-func waitRow(t *testing.T, s *Service, id int64, predicate func(trigger) bool) trigger {
+func waitRow(t *testing.T, s *Service, id int64, predicate func(Trigger) bool) Trigger {
 	t.Helper()
-	var row trigger
+	var row Trigger
 	waitFor(t, func() bool {
 		var err error
 		row, err = s.store.get(t.Context(), id)
@@ -207,7 +219,7 @@ func TestSQLiteDoneTimerRestartAndCancel(t *testing.T) {
 	if m.id != "parent" || m.content != "[wing] session child finished (subtype=success, turns=2, 1.2s)\n\nLast message:\npatched\n\nInspect:   wing tail child\nContinue:  wing run -r child -p \"...\"" {
 		t.Fatalf("done delivery %+v", m)
 	}
-	r := waitRow(t, s, done.ID, func(t trigger) bool { return t.State == Done })
+	r := waitRow(t, s, done.ID, func(t Trigger) bool { return t.State == Done })
 	if r.FireCount != 1 || r.LastFireAtMS == nil || r.NextFireAtMS != nil || value(r.RemainingDone) != 0 || value(r.CreatedBy) != "gateway" {
 		t.Fatalf("done accounting %+v", r)
 	}
@@ -218,7 +230,7 @@ func TestSQLiteDoneTimerRestartAndCancel(t *testing.T) {
 	if m := receive(t, ports); m.content != "[wing] scheduled wake (in:1s, #1)\n\nonline" {
 		t.Fatalf("timer delivery %+v", m)
 	}
-	waitRow(t, s, online.ID, func(t trigger) bool { return t.State == Done })
+	waitRow(t, s, online.ID, func(t Trigger) bool { return t.State == Done })
 	stop(t, s)
 	once := create(t, s, timerRequest("parent", "in:1s", "offline")).Wake
 	repeat := create(t, s, timerRequest("parent", "every:2s", "repeat")).Wake
@@ -239,9 +251,9 @@ func TestSQLiteDoneTimerRestartAndCancel(t *testing.T) {
 	if m := receive(t, ports); m.content != "[wing] scheduled wake (in:1s, #1)\n\noffline" {
 		t.Fatalf("restart delivery %+v", m)
 	}
-	waitRow(t, restarted, once.ID, func(t trigger) bool { return t.State == Done })
+	waitRow(t, restarted, once.ID, func(t Trigger) bool { return t.State == Done })
 	aligned := clock.now().Add(2 * time.Second).UnixMilli()
-	waitRow(t, restarted, repeat.ID, func(t trigger) bool {
+	waitRow(t, restarted, repeat.ID, func(t Trigger) bool {
 		return t.State == Active && t.FireCount == 0 && value(t.NextFireAtMS) == aligned
 	})
 	noPost(t, ports)
@@ -250,11 +262,11 @@ func TestSQLiteDoneTimerRestartAndCancel(t *testing.T) {
 	if m := receive(t, ports); m.content != "[wing] scheduled wake (every:2s, #1)\n\nrepeat" {
 		t.Fatalf("realigned delivery %+v", m)
 	}
-	r = waitRow(t, restarted, canceled.ID, func(t trigger) bool { return t.State == Canceled })
+	r = waitRow(t, restarted, canceled.ID, func(t Trigger) bool { return t.State == Canceled })
 	if r.FireCount != 0 || r.NextFireAtMS != nil {
 		t.Fatalf("canceled accounting %+v", r)
 	}
-	waitRow(t, restarted, repeat.ID, func(t trigger) bool { return t.FireCount == 1 })
+	waitRow(t, restarted, repeat.ID, func(t Trigger) bool { return t.FireCount == 1 })
 	noPost(t, ports)
 }
 

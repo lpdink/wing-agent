@@ -54,7 +54,7 @@ type CancelResponse struct {
 	Canceled bool `json:"canceled"`
 }
 
-func project(t trigger, loc *time.Location) Info {
+func Project(t Trigger, loc *time.Location) Info {
 	local := func(ms *int64) *string {
 		if ms == nil {
 			return nil
@@ -91,28 +91,66 @@ func ParseAll(text string) (bool, error) {
 	}
 }
 
+// Registration validates required wire fields before dispatching to the service.
+func (r CreateRequest) Registration() (Registration, error) {
+	if r.Kind != Session && r.Kind != Timer {
+		return Registration{}, errorf(ErrValidation, "kind must be session or timer")
+	}
+	if r.TargetSessionID == nil {
+		return Registration{}, errorf(ErrValidation, "target_session_id is required")
+	}
+	return Registration{
+		Kind: r.Kind, TargetSessionID: *r.TargetSessionID, SourceSessionID: r.SourceSessionID,
+		OnEvents: r.OnEvents, Spec: r.Spec, Prompt: r.Prompt, Times: r.Times,
+	}, nil
+}
+
 func (r *CreateRequest) UnmarshalJSON(data []byte) error {
-	type fields CreateRequest
-	body := struct {
-		*fields
-		Times *wireInteger `json:"times"`
-	}{fields: (*fields)(r)}
-	if err := json.Unmarshal(data, &body); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	r.Times = (*int64)(body.Times)
+	*r = CreateRequest{}
+	var times *wireInteger
+	for _, field := range []struct {
+		name string
+		dst  any
+	}{
+		{"kind", &r.Kind}, {"target_session_id", &r.TargetSessionID}, {"source_session_id", &r.SourceSessionID},
+		{"on_events", &r.OnEvents}, {"spec", &r.Spec}, {"prompt", &r.Prompt}, {"times", &times},
+	} {
+		if raw, ok := fields[field.name]; ok {
+			if err := json.Unmarshal(raw, field.dst); err != nil {
+				return err
+			}
+		}
+	}
+	r.Times = (*int64)(times)
 	return nil
 }
 
 func (r *CancelRequest) UnmarshalJSON(data []byte) error {
-	var body struct {
-		ID *wireInteger `json:"id"`
-	}
-	if err := json.Unmarshal(data, &body); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	r.ID = (*int64)(body.ID)
+	var id *wireInteger
+	if raw, ok := fields["id"]; ok {
+		if err := json.Unmarshal(raw, &id); err != nil {
+			return err
+		}
+	}
+	r.ID = (*int64)(id)
 	return nil
+}
+
+// ProjectList retains an empty array when there are no visible triggers.
+func ProjectList(rows []Trigger, loc *time.Location) ListResponse {
+	response := ListResponse{Wakes: make([]Info, 0, len(rows))}
+	for _, t := range rows {
+		response.Wakes = append(response.Wakes, Project(t, loc))
+	}
+	return response
 }
 
 var integerText = regexp.MustCompile(`^[+-]?[0-9]+(?:_[0-9]+)*(?:\.0+)?$`)
@@ -146,7 +184,7 @@ func (i *wireInteger) UnmarshalJSON(data []byte) error {
 	}
 	if strings.ContainsAny(text, ".eE") {
 		n, err := strconv.ParseFloat(text, 64)
-		if err == nil && n == math.Trunc(n) && n >= -0x1p63 && n < 0x1p63 {
+		if err == nil && n == math.Trunc(n) && n > -0x1p63 && n < 0x1p63 {
 			*i = wireInteger(n)
 			return nil
 		}

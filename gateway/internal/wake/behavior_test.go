@@ -41,7 +41,7 @@ func TestAskAndRefreshKeepIntentAndAccounting(t *testing.T) {
 	if first.content != "[wing] session child is waiting for your answer (tool_call_id=call-1)\n\nQuestion:\n- [Color] Which color?  (red / blue)\n- Size?  (L)\n\nAnswer: wing run -r child --tool-call-id call-1 -p \"<header>: <answer>  # 每题一行\"" {
 		t.Fatalf("ask delivery %q", first.content)
 	}
-	row := waitRow(t, s, created.Wake.ID, func(r trigger) bool { return r.FireCount == 1 })
+	row := waitRow(t, s, created.Wake.ID, func(r Trigger) bool { return r.FireCount == 1 })
 	if row.State != Active || value(row.RemainingDone) != 2 {
 		t.Fatalf("ask consumed budget %+v", row)
 	}
@@ -61,9 +61,9 @@ func TestAskAndRefreshKeepIntentAndAccounting(t *testing.T) {
 		if m.content != *r.Prompt || m.requestID == first.requestID {
 			t.Fatalf("custom delivery %+v", m)
 		}
-		waitRow(t, s, created.Wake.ID, func(r trigger) bool { return r.FireCount == wantCount })
+		waitRow(t, s, created.Wake.ID, func(r Trigger) bool { return r.FireCount == wantCount })
 	}
-	if len(s.List(t.Context(), false).Wakes) != 0 || s.List(t.Context(), true).Wakes[0].State != Done || s.Metrics().Session.Delivered != 3 {
+	if len(ProjectList(s.List(t.Context(), false), s.clock().Location()).Wakes) != 0 || ProjectList(s.List(t.Context(), true), s.clock().Location()).Wakes[0].State != Done || s.Metrics().Session.Delivered != 3 {
 		t.Fatal("terminal session trigger is still armed or has incorrect metrics")
 	}
 }
@@ -92,7 +92,7 @@ func TestQuiescenceFollowsDoneEdgesAndIgnoresTimersAndAskEdges(t *testing.T) {
 	if m := receive(t, ports); m.id != "parent" || !strings.Contains(m.content, `-p "one: <answer>"`) {
 		t.Fatalf("ask bypassed incorrectly: %+v", m)
 	}
-	waitRow(t, s, watch.ID, func(r trigger) bool { return r.FireCount == 1 })
+	waitRow(t, s, watch.ID, func(r Trigger) bool { return r.FireCount == 1 })
 	ports.mu.Lock()
 	ports.busy["leaf"] = false
 	ports.mu.Unlock()
@@ -107,7 +107,7 @@ func TestQuiescenceFollowsDoneEdgesAndIgnoresTimersAndAskEdges(t *testing.T) {
 	if m := receive(t, ports); m.id != "child" {
 		t.Fatalf("cycle-side delivery %+v", m)
 	}
-	waitRow(t, s, watch.ID, func(r trigger) bool { return r.State == Done && r.FireCount == 2 })
+	waitRow(t, s, watch.ID, func(r Trigger) bool { return r.State == Done && r.FireCount == 2 })
 }
 
 func TestQuiescenceReadFailureStillDeliversAndTruncates(t *testing.T) {
@@ -149,12 +149,12 @@ func TestVanishedAndArchivedTargetsFailAfterRestart(t *testing.T) {
 		id   int64
 		text string
 	}{{ghost.ID, "LookupError"}, {archived.ID, "target session cold is archived (restore it to resume wake-ups)"}} {
-		r := waitRow(t, s, tc.id, func(r trigger) bool { return r.State == Failed })
+		r := waitRow(t, s, tc.id, func(r Trigger) bool { return r.State == Failed })
 		if r.FireCount != 0 || r.NextFireAtMS != nil || r.LastFireAtMS != nil || !strings.Contains(value(r.LastError), tc.text) {
 			t.Fatalf("failure row %+v", r)
 		}
 	}
-	waitRow(t, s, live.ID, func(r trigger) bool { return r.State == Done })
+	waitRow(t, s, live.ID, func(r Trigger) bool { return r.State == Done })
 	if got := s.Metrics().Timer; got != (DeliveryCounts{Delivered: 1, Failed: 2}) {
 		t.Fatalf("timer metrics %+v", got)
 	}
@@ -184,8 +184,8 @@ func TestLostTimerWriteStallsUntilReopen(t *testing.T) {
 	if m := receive(t, ports); !strings.HasSuffix(m.content, "next") {
 		t.Fatalf("stalled timer fired again: %+v", m)
 	}
-	waitRow(t, s, next.ID, func(r trigger) bool { return r.State == Done })
-	waitRow(t, s, lost.ID, func(r trigger) bool { return r.State == Active && r.FireCount == 0 })
+	waitRow(t, s, next.ID, func(r Trigger) bool { return r.State == Done })
+	waitRow(t, s, lost.ID, func(r Trigger) bool { return r.State == Active && r.FireCount == 0 })
 	stop(t, s)
 	execSQL(t, db, "DROP TRIGGER lose_timer_write")
 	if err := db.Close(); err != nil {
@@ -197,7 +197,7 @@ func TestLostTimerWriteStallsUntilReopen(t *testing.T) {
 	if m := receive(t, ports); !strings.HasSuffix(m.content, "unconfirmed") {
 		t.Fatalf("recovered delivery %+v", m)
 	}
-	waitRow(t, restarted, lost.ID, func(r trigger) bool { return r.State == Done && r.FireCount == 1 })
+	waitRow(t, restarted, lost.ID, func(r Trigger) bool { return r.State == Done && r.FireCount == 1 })
 	noPost(t, ports)
 }
 
@@ -222,7 +222,7 @@ func TestStalledSessionIsExcludedFromReverseGraphAndRefreshRearms(t *testing.T) 
 	if m := receive(t, ports); m.id != "parent" {
 		t.Fatalf("stalled subscription still firing: %+v", m)
 	}
-	waitRow(t, s, up.ID, func(r trigger) bool { return r.State == Done })
+	waitRow(t, s, up.ID, func(r Trigger) bool { return r.State == Done })
 	noPost(t, ports)
 	execSQL(t, db, "DROP TRIGGER lose_session_write")
 	again := create(t, s, sessionRequest("child", "middle"))
@@ -233,7 +233,7 @@ func TestStalledSessionIsExcludedFromReverseGraphAndRefreshRearms(t *testing.T) 
 	if m := receive(t, ports); m.id != "middle" || !strings.Contains(m.content, "tool_call_id=rearmed") {
 		t.Fatalf("rearmed delivery %+v", m)
 	}
-	waitRow(t, s, lost.ID, func(r trigger) bool { return r.FireCount == 1 && r.State == Active })
+	waitRow(t, s, lost.ID, func(r Trigger) bool { return r.FireCount == 1 && r.State == Active })
 }
 
 func TestConcurrentCancelWinsOverInFlightSettlement(t *testing.T) {
@@ -267,16 +267,17 @@ func TestConcurrentCancelWinsOverInFlightSettlement(t *testing.T) {
 		}
 	}
 	close(release)
-	s.ObserveTurnResult(TurnResult{SessionID: "middle", Result: "marker"})
-	if m := receive(t, ports); m.id != "middle" {
+	m := receive(t, ports)
+	if m.id != "middle" {
 		t.Fatalf("the in-flight post should finish, got %+v", m)
 	}
+	s.ObserveTurnResult(TurnResult{SessionID: "middle", RequestID: m.requestID, Result: "marker"})
 	if m := receive(t, ports); !strings.Contains(m.content, "marker") {
 		t.Fatalf("unclaimed post escaped cancellation %+v", m)
 	}
-	waitRow(t, s, marker.ID, func(r trigger) bool { return r.State == Done })
+	waitRow(t, s, marker.ID, func(r Trigger) bool { return r.State == Done })
 	for _, id := range []int64{inFlight.ID, queued.ID} {
-		waitRow(t, s, id, func(r trigger) bool { return r.State == Canceled && r.FireCount == 0 })
+		waitRow(t, s, id, func(r Trigger) bool { return r.State == Canceled && r.FireCount == 0 })
 	}
 	if s.Metrics().WriteLost != 0 {
 		t.Fatal("canceled in-flight row was reported as a lost write")
@@ -298,14 +299,14 @@ func TestArchiveCancelsBothSidesOrReportsWriteLoss(t *testing.T) {
 	if ok, err := s.Cancel(t.Context(), timer.ID); ok || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("lost cancel: %v, %v", ok, err)
 	}
-	if n := s.CancelForSession(t.Context(), "archive"); n != 0 || len(s.List(t.Context(), false).Wakes) != 3 || s.Metrics().WriteLost != 2 {
+	if n := s.CancelForSession(t.Context(), "archive"); n != 0 || len(ProjectList(s.List(t.Context(), false), s.clock().Location()).Wakes) != 3 || s.Metrics().WriteLost != 2 {
 		t.Fatalf("archive falsely confirmed cancellation of %d rows", n)
 	}
 	execSQL(t, db, "DROP TRIGGER lose_cancel")
 	if n := s.CancelForSession(t.Context(), "archive"); n != 3 {
 		t.Fatalf("archive canceled %d wakes", n)
 	}
-	for _, r := range s.List(t.Context(), true).Wakes {
+	for _, r := range ProjectList(s.List(t.Context(), true), s.clock().Location()).Wakes {
 		if r.State != Canceled || r.NextFireAt != nil || r.FireCount != 0 {
 			t.Fatalf("archive row %+v", r)
 		}
@@ -323,7 +324,7 @@ func TestConcurrentRegistrationsLeaveOneSubscription(t *testing.T) {
 	results := make(chan CreateResponse, count)
 	for range count {
 		wg.Go(func() {
-			result, err := s.Create(t.Context(), sessionRequest("child", "parent"), "gateway")
+			result, err := createRequest(s, t.Context(), sessionRequest("child", "parent"), "gateway")
 			if err != nil {
 				t.Error(err)
 				return
@@ -342,7 +343,7 @@ func TestConcurrentRegistrationsLeaveOneSubscription(t *testing.T) {
 			t.Errorf("unexpected wake ID %d", r.Wake.ID)
 		}
 	}
-	if inserted != 1 || len(s.List(t.Context(), true).Wakes) != 1 {
+	if inserted != 1 || len(ProjectList(s.List(t.Context(), true), s.clock().Location()).Wakes) != 1 {
 		t.Fatalf("created %d subscriptions", inserted)
 	}
 }
@@ -359,14 +360,14 @@ func TestUnavailableReturnsEmptyArrayAndLogs(t *testing.T) {
 	if !strings.Contains(logs.String(), "wake disabled") {
 		t.Fatalf("unavailable startup logs %q", logs.String())
 	}
-	if _, err := s.Create(t.Context(), timerRequest("target", "in:1s", "x"), "gateway"); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "wing.db") {
+	if _, err := createRequest(s, t.Context(), timerRequest("target", "in:1s", "x"), "gateway"); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "wing.db") {
 		t.Fatalf("unavailable create %v", err)
 	}
 	if ok, err := s.Cancel(t.Context(), 1); ok || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("unavailable cancel %v, %v", ok, err)
 	}
 	for _, all := range []bool{false, true} {
-		body, err := json.Marshal(s.List(t.Context(), all))
+		body, err := json.Marshal(ProjectList(s.List(t.Context(), all), s.clock().Location()))
 		if string(body) != `{"wakes":[]}` || err != nil {
 			t.Fatalf("unavailable list %s, %v", body, err)
 		}
@@ -398,12 +399,12 @@ func TestWakeWireAndValidation(t *testing.T) {
 			if err := json.Unmarshal([]byte(tc.input), &req); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.Create(t.Context(), req, "gateway"); !errors.Is(err, tc.kind) || !strings.Contains(err.Error(), tc.detail) {
+			if _, err := createRequest(s, t.Context(), req, "gateway"); !errors.Is(err, tc.kind) || !strings.Contains(err.Error(), tc.detail) {
 				t.Fatalf("invalid request error %v", err)
 			}
 		})
 	}
-	if len(ports.durable) != 0 || len(s.List(t.Context(), true).Wakes) != 0 {
+	if len(ports.durable) != 0 || len(ProjectList(s.List(t.Context(), true), s.clock().Location()).Wakes) != 0 {
 		t.Fatal("invalid request left durable state")
 	}
 	var req CreateRequest
