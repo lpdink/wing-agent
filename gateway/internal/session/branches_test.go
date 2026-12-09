@@ -1,0 +1,210 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"os"
+	"reflect"
+	"testing"
+
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
+)
+
+const forkTestParent = "fork-parent"
+
+var errForkMetadataTest = errors.New("injected child metadata failure")
+
+type forkTestStore struct {
+	*storage.FileStore
+	stage func(context.Context, storage.ForkContent) (storage.ForkStage, error)
+}
+
+func (s *forkTestStore) StageFork(ctx context.Context, content storage.ForkContent) (storage.ForkStage, error) {
+	return s.stage(ctx, content)
+}
+
+// SaveMetadata injects the corresponding fault when this test is run against
+// the historical implementation, which writes directly to the live store.
+func (s *forkTestStore) SaveMetadata(id string, metadata storage.Metadata) error {
+	if metadata.ForkedFrom != nil {
+		return errForkMetadataTest
+	}
+	return s.FileStore.SaveMetadata(id, metadata)
+}
+
+func TestForkMetadataFailureDoesNotPublishChild(t *testing.T) {
+	ctx, service, store, root := forkTestService(t, Options{})
+	store.stage = func(_ context.Context, content storage.ForkContent) (storage.ForkStage, error) {
+		if value(content.Metadata.ForkedFrom) != forkTestParent || len(content.Records) == 0 {
+			t.Fatalf("incomplete fork staging input: %+v", content)
+		}
+		return nil, errForkMetadataTest
+	}
+	if _, err := service.Fork(ctx, forkTestParent, "current"); !errors.Is(err, errForkMetadataTest) {
+		t.Fatalf("fork failure: %v", err)
+	}
+	rows, err := service.List(ctx, ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.ID != forkTestParent {
+			_, resumeErr := service.Resume(ctx, row.ID, Override{})
+			t.Fatalf("failed fork is listed as %s (%s), resume error: %v", row.ID, row.Status, resumeErr)
+		}
+	}
+	if len(rows) != 1 {
+		t.Fatalf("list after failed fork: %+v", rows)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+		t.Fatalf("paths after failed fork: %v, %v", entries, err)
+	}
+	store.stage = store.FileStore.StageFork
+	branch, err := service.Fork(ctx, forkTestParent, "current")
+	if err != nil || value(branch.Session.Metadata.ForkedFrom) != forkTestParent || len(branch.Session.Messages) != 1 {
+		t.Fatalf("retry fork: %+v, %v", branch, err)
+	}
+}
+
+func TestForkCancellationAndNotificationsFollowPublication(t *testing.T) {
+	type notification struct {
+		kind, id string
+	}
+	notifications := make(chan notification, 16)
+	var file *storage.FileStore
+	ctx, service, store, _ := forkTestService(t, Options{
+		OnMaterialize: func(id string, _ storage.Metadata) {
+			meta, err := file.LoadMetadata(id)
+			listed, listErr := file.IsListedSession(id)
+			if err != nil || meta == nil || value(meta.ForkedFrom) != forkTestParent || !listed || listErr != nil {
+				t.Errorf("materialization notification preceded file publication: %+v, %v, %v, %v", meta, err, listed, listErr)
+			}
+			notifications <- notification{"materialized", id}
+		},
+		OnChange: func(id string) { notifications <- notification{"changed", id} },
+	})
+	file = store.FileStore
+	for len(notifications) != 0 {
+		<-notifications
+	}
+	prepared := make(chan struct{})
+	var attempted string
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	store.stage = func(ctx context.Context, content storage.ForkContent) (storage.ForkStage, error) {
+		stage, err := store.FileStore.StageFork(ctx, content)
+		if err != nil {
+			return nil, err
+		}
+		close(prepared)
+		<-ctx.Done()
+		return &observedForkStage{ForkStage: stage, publish: func(ctx context.Context, id string) (storage.MessageLog, error) {
+			attempted = id
+			return stage.Publish(ctx, id)
+		}}, nil
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := service.Fork(cancelCtx, forkTestParent, "current")
+		result <- err
+	}()
+	select {
+	case <-prepared:
+	case err := <-result:
+		t.Fatalf("fork returned before staging: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if rows, err := service.List(ctx, ListFilter{}); err != nil || len(rows) != 1 || rows[0].ID != forkTestParent {
+		t.Fatalf("in-flight fork leaked into list: %+v, %v", rows, err)
+	}
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled fork: %v", err)
+	}
+	if attempted == "" {
+		t.Fatal("publication was not reached")
+	}
+	if _, err := service.Resume(ctx, attempted, Override{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("canceled fork was resumable: %v", err)
+	}
+	if _, err := service.ResolveSession(ctx, attempted); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("canceled fork resolved to a canonical ID: %v", err)
+	}
+	select {
+	case notice := <-notifications:
+		t.Fatalf("notified before publication: %+v", notice)
+	default:
+	}
+
+	committing, cancelCommit := context.WithCancel(ctx)
+	defer cancelCommit()
+	store.stage = func(ctx context.Context, content storage.ForkContent) (storage.ForkStage, error) {
+		stage, err := store.FileStore.StageFork(ctx, content)
+		if err != nil {
+			return nil, err
+		}
+		return &observedForkStage{ForkStage: stage, publish: func(ctx context.Context, id string) (storage.MessageLog, error) {
+			log, err := stage.Publish(ctx, id)
+			if err == nil {
+				cancelCommit()
+			}
+			return log, err
+		}}, nil
+	}
+	branch, err := service.Fork(committing, forkTestParent, "current")
+	if err != nil || committing.Err() == nil || branch.Session.ID == "" || branch.Draft != "" {
+		t.Fatalf("committed fork receipt: %+v, %v", branch, err)
+	}
+	child := branch.Session.ID
+	for _, kind := range []string{"materialized", "changed"} {
+		select {
+		case notice := <-notifications:
+			if notice != (notification{kind, child}) {
+				t.Fatalf("unexpected fork notification: %+v", notice)
+			}
+		default:
+			t.Fatalf("missing fork notification %q", kind)
+		}
+	}
+	if result, err := service.Release(ctx, child); err != nil || !result.Released {
+		t.Fatalf("release committed fork: %+v, %v", result, err)
+	}
+	resumed, err := service.Resume(ctx, child, Override{})
+	if err != nil || value(resumed.Metadata.ForkedFrom) != forkTestParent || resumed.Execution.System.Append != "  retained\n第二行\n" ||
+		!reflect.DeepEqual(branch.Session.Messages, resumed.Messages) {
+		t.Fatalf("resumed fork: %+v, %v", resumed, err)
+	}
+}
+
+type observedForkStage struct {
+	storage.ForkStage
+	publish func(context.Context, string) (storage.MessageLog, error)
+}
+
+func (s *observedForkStage) Publish(ctx context.Context, id string) (storage.MessageLog, error) {
+	return s.publish(ctx, id)
+}
+
+func forkTestService(t *testing.T, opts Options) (context.Context, *Service, *forkTestStore, string) {
+	t.Helper()
+	ctx := testContext(t)
+	root := t.TempDir()
+	file, err := storage.NewFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &forkTestStore{FileStore: file}
+	config := serviceConfig(t)
+	opts.File = store
+	opts.Config = func() *settings.Config { return config }
+	service := NewService(ctx, opts)
+	closeLifecycleService(t, service)
+	seedHistory(t, root, forkTestParent, `{"append_system_prompt":"  retained\n第二行\n"}`,
+		`{"uuid":"source-user","role":"user","content":"original history"}`)
+	if _, err := service.Resume(ctx, forkTestParent, Override{}); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, service, store, root
+}
