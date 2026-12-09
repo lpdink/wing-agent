@@ -75,3 +75,24 @@ func TestSummaryUsesSameModelBindingAndTextOnlyWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestMalformedSummaryRetainsUsageForSessionValidation(t *testing.T) {
+	usage := conversation.Usage{PromptTokens: 32, CompletionTokens: 4}
+	response := provider.Result{Final: true, Usage: &usage,
+		Blocks:        []conversation.Block{{Type: conversation.BlockText, Text: "missing summary tags"}},
+		CacheSegments: []provider.CacheSegment{{Label: "system:wire"}},
+	}
+	runner := New(Dependencies{
+		Generate: func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error) {
+			return response, nil
+		},
+		ObserveCache: func(context.Context, CacheCall) CacheAttribution {
+			t.Error("malformed summary entered the cache ledger")
+			return CacheAttribution{}
+		},
+	})
+	got, err := runner.Summarize(t.Context(), CompactRequest{})
+	if err != nil || got.Text != "missing summary tags" || got.Usage == nil || *got.Usage != usage {
+		t.Fatalf("session must receive the failed summary and its cost: %+v (%v)", got, err)
+	}
+}
