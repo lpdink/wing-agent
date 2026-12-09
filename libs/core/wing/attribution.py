@@ -35,10 +35,13 @@ _LINE_BREAKING_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 """会把归属行**折成第二行**的 Unicode 类别：`Cc`（ASCII 控制字符与 C1）、`Cf`（格式字符，
 含双向覆盖）、`Zl` / `Zp`（U+2028 行分隔、U+2029 段分隔）。
 
-``is_valid_session_id`` 只拦 ASCII 控制字符——那时归它管的只有路径与日志；归属行是
-"一行提示"，前提就是不折行，所以这里单独收严，不动那道闸门（session id 由编排方自带，
-收紧会碰到既有消费方）。
+会话 id 可含其中部分字符。客户端自述的 origin 拒绝这些字符，wake 触发源保留原值、
+在生成归属行时转义。
 """
+
+
+def _is_line_breaking(char: str) -> bool:
+    return unicodedata.category(char) in _LINE_BREAKING_CATEGORIES
 
 
 def attribution_prefix(session_id: str) -> str:
@@ -47,16 +50,18 @@ def attribution_prefix(session_id: str) -> str:
     纯媒体消息（正文为空）把它作为**前导** text 块发射——多模态顺序（文本在前、
     图片在后）与有正文时一致。
     """
-    return f"{ATTRIBUTION_PREFIX}{session_id}\n\n"
+    rendered_id = "".join(
+        ascii(char)[1:-1] if _is_line_breaking(char) else char for char in session_id
+    )
+    return f"{ATTRIBUTION_PREFIX}{rendered_id}\n\n"
 
 
 def validate_origin_session_id(value: str | None) -> str | None:
     """校验调用方自述的来源会话 id，原样返回；不合规 raise ``InvalidInputError``。
 
     判据 = session id 的卫生闸门（:func:`wing.common.utils.is_valid_session_id`）**加上**
-    「不折行」（见 :data:`_LINE_BREAKING_CATEGORIES`）。必须在这里拦下：这个值会拼进
-    **模型请求的正文**，能折行就能造出第二行伪造内容。异常类型用 ``InvalidInputError``
-    ——它是"请求输入问题"：HTTP 回 400，WS 错误帧同样带 400。
+    「不折行」（见 :data:`_LINE_BREAKING_CATEGORIES`）。非法声明在 HTTP 和 WS 中
+    均返回 400。
     """
     if value is None:
         return None
@@ -66,7 +71,7 @@ def validate_origin_session_id(value: str | None) -> str | None:
             f"≤ {SESSION_ID_MAX_BYTES} bytes, no path separator / '..' / control char / "
             "leading '.')"
         )
-    if any(unicodedata.category(ch) in _LINE_BREAKING_CATEGORIES for ch in value):
+    if any(_is_line_breaking(char) for char in value):
         raise InvalidInputError(
             f"invalid origin session id: {value!r} (must stay on one line: "
             "no Unicode line/paragraph separator or format character)"

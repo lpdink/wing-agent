@@ -187,10 +187,8 @@ class TestDrainAndMerge:
         assert user_message.content == "part-0\npart-1"
         assert (user_message.sender, user_message.origin_session_id) == expected
         (commit,) = committed
-        assert (
-            wire_dump(commit)["sender"],
-            wire_dump(commit).get("origin_session_id"),
-        ) == expected
+        commit_data = wire_dump(commit)
+        assert (commit_data["sender"], commit_data.get("origin_session_id")) == expected
         assert [(msg.sender, msg.origin_session_id) for msg in accepted] == inputs
         assert [wire_dump(msg)["sender"] for msg in accepted] == [
             sender for sender, _ in inputs

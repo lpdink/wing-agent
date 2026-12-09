@@ -45,6 +45,7 @@ from .message import (
     TextBlock,
     ThinkingBlock,
     ToolUseBlock,
+    validate_message_sender,
 )
 from .tool import AgentSkill, Tool, ToolError, ToolOutput, ToolParam
 
@@ -78,4 +79,5 @@ __all__ = [
     "usage_wire",
     "canonical_json",
     "fingerprint",
+    "validate_message_sender",
 ]

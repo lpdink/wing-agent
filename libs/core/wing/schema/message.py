@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Annotated, Any, Callable, Literal, Union
+from typing import Annotated, Any, Callable, Literal, Union, get_args
 
 from pydantic import (
     BaseModel,
@@ -103,6 +103,15 @@ class MediaRef(BaseModel):
 
 
 MessageSender = Literal["user", "agent", "wake", "system", "compaction", "mixed"]
+_MESSAGE_SENDERS = get_args(MessageSender)
+
+
+def validate_message_sender(sender: MessageSender | None) -> None:
+    """Validate an internal post override before any delivery side effects."""
+    if sender is None:
+        return
+    if not isinstance(sender, str) or sender not in _MESSAGE_SENDERS:
+        raise ValueError(f"invalid message sender: {sender!r}")
 
 
 class Message(ChainNode):

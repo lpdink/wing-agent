@@ -41,7 +41,14 @@ from wing.event import (
 )
 from wing.event_bus import event_bus
 from wing.media import SUPPORTED_IMAGE_MIMES, MediaAccess
-from wing.schema import ChainNode, MediaRef, Message, MessageSender, Tool
+from wing.schema import (
+    ChainNode,
+    MediaRef,
+    Message,
+    MessageSender,
+    Tool,
+    validate_message_sender,
+)
 from wing.store import (
     SessionMetadata,
     SessionStore,
@@ -1334,8 +1341,8 @@ class Session:
         先写入第一条消息 metadata（标题）与最后互动时间，再转发给 agent。
         tool_call_id 非 None 时表示这是对某个 Ask 事件的定向回复。
         media 非空时消息携带媒体引用（字节在会话媒体目录；引用已由
-        ``SessionManager._post`` 闸门校验可兑现）。``origin_session_id`` 是发送方
-        自述（已过格式闸门），只当事实带进消息——正文不改。
+        ``SessionManager._post`` 校验可兑现）。来源会话 id 可以是客户端声明或
+        wake 触发源，随内部 ``sender`` 覆盖值透传给 agent。
 
         第一条消息是会话的**出生**时刻（见 :meth:`materialize`）：草稿里的全部
         状态随它一次落盘。已经在盘上的会话（fork 子会话 / resume）没有「草稿期」，
@@ -1348,6 +1355,7 @@ class Session:
         """
         # SessionManager._post 的 waiter 准入与 Inbox.resolve 必须在同一事件循环轮次。
         # 期间若挂起，waiter 可能先失效，导致被拒的答复已修改 metadata 或物化草稿。
+        validate_message_sender(sender)
         require_utf8(content, field="message content")
         previous_title = self._metadata.session_name
         self._check_first_message_metadata(content)

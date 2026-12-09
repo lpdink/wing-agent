@@ -13,12 +13,13 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 from _support import mock_generate
 from wing.event import (
+    DeliveredEvent,
     PendingUserMessage,
     SyncSessionEvent,
     TextEvent,
@@ -31,6 +32,7 @@ from wing.event_bus import event_bus
 from wing.schema import (
     LLMResponse,
     LLMUsage,
+    MessageSender,
     TextBlock,
     Tool,
     ToolCall,
@@ -77,6 +79,46 @@ def test_absent_sender_is_omitted_from_nested_pending_message():
         session_id="session", status="working", pending_user_messages=[pending]
     )
     assert "sender" not in wire_dump(snapshot)["pending_user_messages"][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["runtime", "session", "agent"])
+@pytest.mark.parametrize("tool_call_id", [None, "ask-id"])
+async def test_invalid_sender_is_rejected_before_post_side_effects(
+    runtime, entry, tool_call_id
+):
+    session = runtime.create_session()
+    agent = session.agent
+    await _stop_worker(agent)
+    waiter = agent._inbox.register_waiter("ask-id")
+    events: list[Any] = []
+    event_bus.subscribe(events.append)
+    if entry == "runtime":
+        post = runtime.post
+        target = {"session_id": session.session_id}
+    else:
+        post = session.post if entry == "session" else agent.post
+        target = {}
+
+    try:
+        with pytest.raises(ValueError, match="sender"):
+            await post(
+                "invalid sender must not become the title or answer",
+                request_id="req-invalid",
+                tool_call_id=tool_call_id,
+                sender=cast(MessageSender, "bogus"),
+                **target,
+            )
+        assert not any(isinstance(event, DeliveredEvent) for event in events)
+        assert not session.materialized
+        assert session.session_name is None
+        assert session.last_interaction is None
+        assert session.store.load_metadata(session.session_id) is None
+        assert not agent.has_pending_input
+        assert not waiter.done()
+    finally:
+        agent._inbox.unregister_waiter("ask-id")
+        waiter.cancel()
 
 
 class TestTurnStartAcceptance:

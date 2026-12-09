@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from wing.common.logger import log, log_excerpt
 from wing.common.utils import InvalidInputError
 from wing.event import PendingUserMessage
-from wing.schema import MediaRef, Message, MessageSender
+from wing.schema import MediaRef, Message, MessageSender, validate_message_sender
 
 
 class InactiveFeedbackWaiterError(InvalidInputError):
@@ -241,6 +241,7 @@ class Inbox:
         入队的 user 消息优先使用内部调用方指定的 ``sender``，否则根据
         ``origin_session_id`` 推导。定向答复走文本 waiter。
         """
+        validate_message_sender(sender)
         self.input_request_ids.require_available(request_id)
         if tool_call_id is not None:
             self.resolve(tool_call_id, content)

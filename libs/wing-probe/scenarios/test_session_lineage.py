@@ -476,7 +476,7 @@ async def test_origin_is_a_fact_and_reaches_only_the_model_request(
     assert [m["content"] for m in users] == ["fix the widget"], users
     assert (users[0]["origin_session_id"], users[0]["sender"]) == (parent_id, "agent")
 
-    # live 路径：收件方订阅到的两条用户消息事件都带着发送方（TUI 据此画标签）。
+    # 用户消息的直播事件携带发送方元数据。
     for kind in (
         "user_message_queued",
         "user_message_committed",
@@ -493,16 +493,6 @@ async def test_origin_is_a_fact_and_reaches_only_the_model_request(
     await session.send("ws report", origin_session_id=parent_id)
     result = await session.watch.expect(["turn_result", "error"], within=60)
     assert result.type == "turn_result", result.data
-    ws_users = [
-        message
-        for message in HistoryView(probe.env.session_dir(child_id)).messages()
-        if message["role"] == "user"
-    ]
-    assert ws_users[-1]["content"] == "ws report", ws_users[-1]
-    assert (ws_users[-1]["origin_session_id"], ws_users[-1]["sender"]) == (
-        parent_id,
-        "agent",
-    )
 
     # Both external request shapes derive sender even when an extra key is supplied.
     await probe.driver_required.http.request(

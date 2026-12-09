@@ -78,6 +78,11 @@ class TestPrefix:
             "[wing] comes from wing session: 20261015-211837-sched\n\n"
         )
 
+    def test_custom_session_id_renders_in_one_line(self) -> None:
+        assert attribution_prefix("会话\u200dwith\u2028separator") == (
+            r"[wing] comes from wing session: 会话\u200dwith\u2028separator" "\n\n"
+        )
+
 
 class TestOriginGate:
     def test_absent_is_fine(self) -> None:

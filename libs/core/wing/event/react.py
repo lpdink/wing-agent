@@ -302,8 +302,9 @@ class PendingUserMessage(BaseModel):
     可能是显式 `null`（与 `ToolExecutionTiming` 同口径）；读侧一律按缺席处理。
     """
 
+    # Pydantic uses the model's field schema when the serializer has no return annotation.
     @model_serializer(mode="wrap")
-    def _serialize_pending(self, handler: SerializerFunctionWrapHandler) -> dict:
+    def _serialize_pending(self, handler: SerializerFunctionWrapHandler):  # noqa: ANN202
         data = handler(self)
         if self.sender is None:
             data.pop("sender", None)

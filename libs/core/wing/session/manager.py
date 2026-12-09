@@ -47,7 +47,13 @@ from wing.event import (
 from wing.event_bus import event_bus
 from wing.commands import expand_prompt_command
 from wing.request_context import session_context
-from wing.schema import ChainNode, MediaRef, Message, MessageSender
+from wing.schema import (
+    ChainNode,
+    MediaRef,
+    Message,
+    MessageSender,
+    validate_message_sender,
+)
 from wing.store import (
     ArchivedSession,
     FileRef,
@@ -1588,8 +1594,8 @@ class SessionManager:
         - 不在内存的会话先按需水合（逐出后仍可投递）
         - 携带的媒体引用先过闸门（id 格式 + 对象存在）——不可兑现即拒（幽灵引用
           不进历史，也**没有**送达 ack：拒绝发生在 DeliveredEvent 之前）
-        - ``origin_session_id``（发送方自述）过格式卫生闸门后**作为事实**交给消息
-          ——正文一个字节都不改，表征只在模型请求序列化时发生（见 wing.attribution）
+        - 客户端自述的 ``origin_session_id`` 必须是可直接放进单行归属提示的 id。
+          内部 wake 来源沿用会话 id 的规则，归属提示需要的转义由模型投影完成。
         - / 开头且匹配 prompt 命令 → 展开为纯文本后投递
         - 否则 → 直接投递给 session.post()
 
@@ -1599,7 +1605,11 @@ class SessionManager:
         """
         assert session_id is not None, "session_id is required by WingRuntime"
 
-        origin_session_id = validate_origin_session_id(origin_session_id)
+        validate_message_sender(sender)
+        if sender == "wake" and origin_session_id is not None:
+            validate_session_id(origin_session_id, field="wake source session id")
+        else:
+            validate_origin_session_id(origin_session_id)
         session = self.ensure_loaded(session_id)
         validate_media_refs(session.store, session.session_id, media)
         session.agent.require_input_id_available(request_id)

@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from wing_probe import Probe, Turn
+from wing_probe import DriverHttpError, Probe, Turn
 
 #: 场景私有 model 名（剧本按 model 名路由；父子各一条，剧本互不干扰）。
 CHILD_MODEL = "probe/wake-done-child"
@@ -176,6 +176,63 @@ async def test_done_wake_reaches_the_parent(probe: Probe) -> None:
 
     # 信封里的 id 就是子会话（防止把 source / target 写反）
     assert re.search(r"session \S+ finished", envelope)
+
+
+@pytest.mark.probe_env(models=[CHILD_MODEL, PARENT_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_session_wake_preserves_custom_source_id(probe: Probe) -> None:
+    probe.register(CHILD_MODEL, Turn.of(text="done"))
+    probe.register(PARENT_MODEL, Turn.of(text=PARENT_ACK))
+    driver = probe.driver_required
+    parent = await probe.session(model=PARENT_MODEL)
+    source_id = "source\u200dchild"
+    created = await driver.http.request(
+        "POST",
+        "/api/session/create",
+        body={"session_id": source_id, "agent": {"model_id": CHILD_MODEL}},
+    )
+    assert created["session_id"] == source_id
+    child = await driver.attach(source_id, workspace=probe.workspace)
+    with pytest.raises(DriverHttpError) as rejected:
+        await driver.http.request(
+            "POST",
+            "/api/session/send",
+            body={
+                "session_id": parent.session_id,
+                "content": "client post",
+                "origin_session_id": source_id,
+                "sender": "wake",
+            },
+        )
+    assert rejected.value.status == 400
+
+    wake = (
+        await driver.http.create_wake(
+            kind="session",
+            target_session_id=parent.session_id,
+            source_session_id=source_id,
+            prompt="continue after wake",
+        )
+    )["wake"]
+    assert wake["state"] == "active"
+    assert (await child.chat("finish")).data["subtype"] == "success"
+
+    event = await parent.watch.expect("user_message_accepted", within=8)
+    assert (event.data["sender"], event.data["origin_session_id"]) == (
+        "wake",
+        source_id,
+    )
+    assert (await parent.watch.expect("turn_result")).data["result"] == PARENT_ACK
+    (row,) = [msg for msg in probe.history(parent).messages() if msg["role"] == "user"]
+    assert (row["sender"], row["origin_session_id"]) == ("wake", source_id)
+    (wire_message,) = probe.last_request(PARENT_MODEL).context().messages_of("user")
+    assert wire_message.content == (
+        r"[wing] comes from wing session: source\u200dchild"
+        "\n\ncontinue after wake"
+    )
+    done = await _wait_wake(probe, wake["id"], state="done")
+    assert done["fire_count"] == 1
 
 
 #: 「target 已被逐出」场景：父会话不订阅（逐出要求没人订阅），断言只读落盘链。
