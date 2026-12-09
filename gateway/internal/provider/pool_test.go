@@ -22,7 +22,7 @@ func TestPoolKeepsLeaseAcrossResetAndRetry(t *testing.T) {
 			t.Errorf("old endpoint got %q", r.Header.Get("Authorization"))
 		}
 		if oldRequests.Add(1) == 1 {
-			http.Error(w, "retry", 503)
+			http.Error(w, "retry", http.StatusServiceUnavailable)
 			return
 		}
 		writeEvents(w, `{"choices":[{"delta":{"content":"old"}}]}`)
