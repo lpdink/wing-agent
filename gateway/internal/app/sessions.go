@@ -27,7 +27,7 @@ func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) er
 	media := make([]conversation.MediaRef, 0, len(message.Media))
 	for _, ref := range message.Media {
 		media = append(media, conversation.MediaRef{
-			ID: ref.ID, MIME: ref.MIME, Bytes: ref.Bytes, Width: int64(ref.Width), Height: int64(ref.Height), Name: ref.Name,
+			ID: ref.ID, MIME: ref.MIME, Bytes: ref.Bytes, Width: ref.Width, Height: ref.Height, Name: ref.Name,
 		})
 	}
 	input := session.Input{Content: message.Content, RequestID: message.RequestID, Media: media}
@@ -84,7 +84,12 @@ func (s *sessionTransport) register(router *httpapi.Router) {
 	router.RegisterApplication(httpapi.ApplicationRoutes{
 		CreateSession: http.HandlerFunc(s.create), ResumeSession: http.HandlerFunc(s.resume),
 		GetSession: http.HandlerFunc(s.get), InterruptSession: http.HandlerFunc(s.interrupt),
-		SessionInfo: http.HandlerFunc(s.info),
+		SessionInfo: http.HandlerFunc(s.info), ListSessions: http.HandlerFunc(s.list),
+		ListArchivedSessions: http.HandlerFunc(s.listArchived), ArchiveSession: http.HandlerFunc(s.archive),
+		ForkSession: http.HandlerFunc(s.fork), RewindSession: http.HandlerFunc(s.rewind),
+		SessionBranches: http.HandlerFunc(s.branches), ReleaseSession: http.HandlerFunc(s.release),
+		TagSession: http.HandlerFunc(s.tag), UpdateSession: http.HandlerFunc(s.update),
+		CompactSession: http.HandlerFunc(s.compact),
 	})
 }
 
@@ -180,7 +185,6 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	exec, meta := snap.Execution, snap.Metadata
-	config, _ := s.config().LookupProvider(exec.Model.ProviderName)
 	window := int64(0)
 	if exec.Limits != nil {
 		window = exec.Limits.WindowTokens
@@ -195,9 +199,9 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 	}
 	httpapi.WriteJSON(w, 200, map[string]any{
 		"model": exec.Model.Name, "model_id": exec.Model.ID, "provider_name": exec.Model.ProviderName,
-		"model_display_name": exec.Model.Spec.DisplayName, "api_url": config.BaseURL, "tools": snap.AgentInfo()["tools"],
+		"model_display_name": exec.Model.Spec.DisplayName, "api_url": exec.ProviderURL, "tools": snap.AgentInfo()["tools"],
 		"total_tokens": snap.Stats.Tokens, "context_window_tokens": window,
-		"thinking": exec.Thinking != nil && *exec.Thinking, "reasoning_effort": exec.Effort, "yolo": exec.Yolo,
+		"thinking": exec.EffectiveThinking, "reasoning_effort": exec.EffectiveEffort, "yolo": exec.Yolo,
 		"session_name": meta.SessionName, "workdir": meta.Workspace, "parent_session_id": meta.ParentSessionID,
 		"last_turn_end": meta.LastTurnEnd, "last_turn_subtype": meta.LastTurnSubtype, "status": snap.Status,
 		"context_stats": map[string]any{"message_count": snap.Stats.MessageCount, "total_tokens": snap.Stats.Tokens},
@@ -226,11 +230,14 @@ func (s *sessionTransport) interrupt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *sessionTransport) workspace(ctx context.Context, id string) (string, error) {
-	snap, err := s.service.Get(ctx, id)
+	workspace, err := s.service.ReadWorkspace(ctx, id)
 	if err != nil {
 		return "", sessionError(err)
 	}
-	return snap.Execution.Workspace, nil
+	if workspace == nil {
+		return "", nil
+	}
+	return *workspace, nil
 }
 
 func sessionError(err error) error {
@@ -242,7 +249,7 @@ func sessionError(err error) error {
 		return &httpapi.Error{Status: 404, Code: "session_archived", Detail: err.Error()}
 	case errors.Is(err, session.ErrNotFound):
 		return &httpapi.Error{Status: 404, Detail: "session not found"}
-	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrDuplicateRequest):
+	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrDuplicateRequest), errors.Is(err, session.ErrUncertainHistory):
 		return &httpapi.Error{Status: 409, Code: "conflict", Detail: err.Error()}
 	case errors.Is(err, session.ErrInvalidInput), errors.Is(err, session.ErrEmptyInput),
 		errors.Is(err, session.ErrInactiveAsk), errors.Is(err, session.ErrUnsupported):
