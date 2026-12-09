@@ -29,6 +29,7 @@ type Event struct {
 	UUID         string
 	CreatedAt    string
 	WillRunAgain bool
+	wire         conversation.RawRecord
 	SessionID    string
 	RequestID    string
 	Data         any

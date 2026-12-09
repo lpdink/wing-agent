@@ -68,9 +68,10 @@ type InputCommit struct {
 
 func (t *Turn) commitInputs(ctx context.Context, batch []Input, start bool) error {
 	messages := []conversation.Message{mergeInput(batch)}
-	committed := func(st *state) {
+	committed := func(st *state, tip string) {
 		ids := st.inbox.commit()
-		st.publish(t.event("user_message_committed", InputCommit{Message: messages[0], RequestIDs: ids}))
+		node, _ := st.chain.Find(tip)
+		st.publish(t.event("user_message_committed", InputCommit{Message: *node.Message, RequestIDs: ids}))
 		for _, input := range batch {
 			st.publish(t.event("user_message_accepted", input))
 		}
@@ -93,13 +94,13 @@ func (t *Turn) Commit(ctx context.Context, messages []conversation.Message) erro
 	if len(messages) == 0 {
 		return nil
 	}
-	return t.append(ctx, slices.Clone(messages), func(st *state) { st.uncommitted = nil }, nil)
+	return t.append(ctx, slices.Clone(messages), func(st *state, _ string) { st.uncommitted = nil }, nil)
 }
 
 func (t *Turn) append(
 	ctx context.Context,
 	messages []conversation.Message,
-	committed func(*state),
+	committed func(*state, string),
 	failed func(*state, error),
 ) error {
 	var plan conversation.HistoryPlan
@@ -119,8 +120,18 @@ func (t *Turn) append(
 		if err != nil {
 			return err
 		}
-		for index, node := range plan.Nodes {
-			messages[index] = *node.Message
+		if t.session.managed == nil {
+			records, err := plan.Records()
+			if err != nil {
+				return err
+			}
+			for index, record := range records {
+				node, err := conversation.DecodeNode(record)
+				if err != nil {
+					return err
+				}
+				messages[index] = *node.Message
+			}
 		}
 		st.writing = true
 		return nil
@@ -152,7 +163,7 @@ func (t *Turn) append(
 			}
 			return appendErr
 		}
-		committed(st)
+		committed(st, plan.Tip())
 		return nil
 	})
 }
