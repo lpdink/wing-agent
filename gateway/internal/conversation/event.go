@@ -2,81 +2,217 @@ package conversation
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
-// Event is a history event with protocol fields in Payload. Topology is kept
-// alongside the payload so that replay never exposes storage links.
+// Event is a history event with protocol fields in Payload. Topology and the
+// disk row's timestamp are retained independently of protocol fields.
 type Event struct {
 	UUID          string
 	ParentUUID    string
 	UnzipLastUUID string
 	Type          string
 	Payload       RawRecord
+	Timestamp     string
+
+	emptyUUID, emptyParent, emptyUnzip bool
 }
 
-var knownEvents = strings.Fields(`error delivered notice text reasoning tool_call
- tool_execution_timing tool_call_stream tool_call_result llm_call_metrics llm_call_finished
- ask ask_settled done turn_started user_message_queued user_message_committed user_messages_dropped
- user_message_accepted diff_content assistant_turn tool_result_turn turn_result sync_session
- session_history_refreshed session_state_changed interrupted compact_done settings_changed
- session_init context_stats branch_targets`)
+type eventSchema struct {
+	persist bool
+	fields  map[string]eventField
+}
+
+type eventField struct {
+	kind     string
+	required bool
+	fallback json.RawMessage
+}
+
+// Field specifications are name:type for required, name:type? for nullable,
+// and name:type=JSON for defaulted fields. Arrays specify their element type.
+func eventFields(persist bool, specs string) eventSchema {
+	fields := make(map[string]eventField)
+	for _, spec := range strings.Fields(specs) {
+		name, spec, _ := strings.Cut(spec, ":")
+		kind, fallback, hasDefault := strings.Cut(spec, "=")
+		fields[name] = eventField{
+			kind: strings.TrimSuffix(kind, "?"), required: !hasDefault && !strings.HasSuffix(kind, "?"),
+			fallback: json.RawMessage(fallback),
+		}
+	}
+	return eventSchema{persist, fields}
+}
+
+// EventPersists reports the default history policy of a known protocol event.
+func EventPersists(kind string) bool {
+	return eventSchemas[kind].persist
+}
+
+var commonEventFields = eventFields(false, `created_at:s? request_id:s? session_id:s?`).fields
+
+var snapshotEvent = eventFields(false, `messages:[]o=[] uncommitted:o? uncommitted_tools:[]o=[] events:[]o=[] pending_user_messages:[]o status:idle|inactive|working|waiting turn_started_at:s? tool_execution_timings:o={} agent:o? name:s? draft:s? usage:o?`)
+
+var eventSchemas = map[string]eventSchema{
+	"ask":                       eventFields(true, `tool_call_id:s="" questions:[]o`),
+	"ask_settled":               eventFields(true, `tool_call_id:s="" questions:[]o state:answered|cancelled|expired|interrupted answer:s?`),
+	"assistant_turn":            eventFields(false, `content_blocks:[]o ts:s? model:s="" stop_reason:s? usage:o?`),
+	"branch_targets":            eventFields(false, `targets:[]o=[]`),
+	"compact_done":              eventFields(true, `original_tokens:i compressed_tokens:i model:s=""`),
+	"context_stats":             eventFields(false, `message_count:i total_tokens:i context_window_tokens:i=0 system_prompt_parts:[]s=[]`),
+	"delivered":                 eventFields(false, ``),
+	"diff_content":              eventFields(true, `path:s old_text:s? new_text:s old_start_line:i new_start_line:i tool_call_id:s`),
+	"done":                      eventFields(true, ``),
+	"error":                     eventFields(true, `status_code:i=500 message:s="" error_code:s? detail:s?`),
+	"interrupted":               eventFields(true, `dropped_request_ids:[]s`),
+	"llm_call_finished":         eventFields(false, `stop_reason:s?`),
+	"llm_call_metrics":          eventFields(false, `model:s="" provider:s="" prompt_tokens:i completion_tokens:i cached_tokens:i first_chunk_rt_ms:f tokens_per_sec:f stop_reason:s? duration_ms:i=0 cache_expected_tokens:i? cache_verdict:s="" cache_diverged:s=""`),
+	"notice":                    eventFields(false, `level:info|warning|error="info" message:s="" attempt:i? max_attempts:i? retry_in_s:f?`),
+	"reasoning":                 eventFields(false, `content:s`),
+	"session_history_refreshed": snapshotEvent,
+	"session_init":              eventFields(false, `tools:[]s=[] model:s="" permission_mode:s="default" cwd:s=""`),
+	"session_state_changed":     eventFields(false, `model:s? model_id:s? provider_name:s? model_display_name:s? thinking:b? reasoning_effort:s? yolo:b? title:s? agent:s?`),
+	"settings_changed":          eventFields(false, `changed:[]s restart_required:[]s setup_mode_exited:b=false fingerprint:s`),
+	"sync_session":              snapshotEvent,
+	"text":                      eventFields(false, `content:s`),
+	"tool_call":                 eventFields(false, `tool_name:s tool_args:o tool_call_id:s`),
+	"tool_call_result":          eventFields(false, `tool_name:s tool_args:o tool_call_id:s tool_result:s tool_success:b model:s="" tool_media:[]o duration_ms:i?`),
+	"tool_call_stream":          eventFields(false, `tool_call_id:s tool_name:s args_fragment:s="" is_final:b=false`),
+	"tool_execution_timing":     eventFields(false, `tool_call_id:s timing:o`),
+	"tool_result_turn":          eventFields(false, `tool_use_id:s tool_name:s content:s is_error:b=false`),
+	"turn_result":               eventFields(true, `subtype:s="success" is_error:b=false result:s? num_turns:i=0 duration_ms:i=0 usage:o? errors:[]s=[]`),
+	"turn_started":              eventFields(true, ``),
+	"user_message_accepted":     eventFields(true, `content:s origin_request_id:s="" origin_session_id:s?`),
+	"user_message_committed":    eventFields(false, `message_uuid:s ts:s? origin_request_ids:[]s content:s media:[]o origin_session_id:s?`),
+	"user_message_queued":       eventFields(false, `origin_request_id:s content:s media:[]o origin_session_id:s?`),
+	"user_messages_dropped":     eventFields(false, `origin_request_ids:[]s`),
+}
 
 func decodeEvent(raw RawRecord) (Event, error) {
-	kind := textField(raw, "type")
-	if !registeredEvent(kind) {
-		return Event{}, fmt.Errorf("%w: %q", ErrUnknownEvent, kind)
-	}
-	var coordinates struct {
-		UUID          string `json:"uuid"`
-		ParentUUID    string `json:"parent_uuid"`
-		UnzipLastUUID string `json:"unzip_last_uuid"`
-	}
-	fields := RawRecord{"uuid": raw["uuid"], "parent_uuid": raw["parent_uuid"], "unzip_last_uuid": raw["unzip_last_uuid"]}
-	data, err := json.Marshal(withoutFields(fields))
+	event := Event{Type: textField(raw, "type"), Timestamp: textField(raw, "ts")}
+	payload, err := normalizeEvent(event.Type, raw)
 	if err != nil {
 		return Event{}, err
 	}
-	if err := json.Unmarshal(data, &coordinates); err != nil {
-		return Event{}, err
-	}
-	return Event{
-		UUID: coordinates.UUID, ParentUUID: coordinates.ParentUUID, UnzipLastUUID: coordinates.UnzipLastUUID,
-		Type: kind, Payload: withoutFields(raw, "role", "type", "uuid", "parent_uuid", "unzip_last_uuid", "target", "ts"),
-	}, nil
-}
-
-func registeredEvent(kind string) bool {
-	for _, known := range knownEvents {
-		if known == kind {
-			return true
+	event.Payload = payload
+	for _, field := range []struct {
+		key      string
+		value    *string
+		wasEmpty *bool
+	}{
+		{"uuid", &event.UUID, &event.emptyUUID},
+		{"parent_uuid", &event.ParentUUID, &event.emptyParent},
+		{"unzip_last_uuid", &event.UnzipLastUUID, &event.emptyUnzip},
+	} {
+		if !absent(raw[field.key]) {
+			if err := json.Unmarshal(raw[field.key], field.value); err != nil {
+				return Event{}, fmt.Errorf("event %s: %w", field.key, err)
+			}
+			*field.wasEmpty = *field.value == ""
 		}
 	}
-	return false
+	return event, nil
+}
+
+func normalizeEvent(kind string, raw RawRecord) (RawRecord, error) {
+	schema, ok := eventSchemas[kind]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownEvent, kind)
+	}
+	payload := make(RawRecord, len(schema.fields)+len(commonEventFields))
+	for _, fields := range []map[string]eventField{commonEventFields, schema.fields} {
+		for key, field := range fields {
+			value := raw[key]
+			if len(value) == 0 {
+				value = field.fallback
+			}
+			if absent(value) {
+				if field.required || (len(raw[key]) != 0 && len(field.fallback) != 0) {
+					return nil, fmt.Errorf("%s event needs %s", kind, key)
+				}
+				continue
+			}
+			value, err := normalizeEventValue(value, field.kind)
+			if err != nil {
+				return nil, fmt.Errorf("%s event %s: %w", kind, key, err)
+			}
+			payload[key] = value
+		}
+	}
+	return payload, nil
+}
+
+func normalizeEventValue(value json.RawMessage, kind string) (json.RawMessage, error) {
+	invalid := errors.New("invalid " + kind + " field")
+	if subtype, array := strings.CutPrefix(kind, "[]"); array {
+		var list []json.RawMessage
+		if json.Unmarshal(value, &list) != nil || list == nil {
+			return nil, invalid
+		}
+		for _, item := range list {
+			if _, err := normalizeEventValue(item, subtype); err != nil {
+				return nil, invalid
+			}
+		}
+		return value, nil
+	}
+	switch kind {
+	case "o":
+		if objectOrMissing(value) && len(value) > 0 {
+			return value, nil
+		}
+	case "i":
+		if parsed, ok := jsonInteger(value); ok {
+			return fmt.Append(nil, parsed), nil
+		}
+	case "b":
+		if parsed, ok := jsonBool(value); ok {
+			return fmt.Append(nil, parsed), nil
+		}
+	case "f":
+		if parsed, ok := jsonFloat(value); ok {
+			return fmt.Append(nil, parsed), nil
+		}
+	default:
+		var parsed *string
+		if json.Unmarshal(value, &parsed) == nil && parsed != nil &&
+			(kind == "s" || slices.Contains(strings.Split(kind, "|"), *parsed)) {
+			return value, nil
+		}
+	}
+	return nil, invalid
 }
 
 func encodeEvent(event Event, timestamp string) (RawRecord, error) {
-	if !registeredEvent(event.Type) {
-		return nil, fmt.Errorf("%w: %q", ErrUnknownEvent, event.Type)
+	row, err := normalizeEvent(event.Type, event.Payload)
+	if err != nil {
+		return nil, err
 	}
-	row := withoutFields(event.Payload, "role", "type", "uuid", "parent_uuid", "unzip_last_uuid", "target", "ts")
 	if event.Type == "turn_result" {
 		delete(row, "result")
 	}
-	if event.Type == "done" {
-		delete(row, "turn")
-	}
 	row["role"], row["type"] = jsonString("event"), jsonString(event.Type)
-	setText(row, "uuid", event.UUID)
-	setText(row, "parent_uuid", event.ParentUUID)
-	setText(row, "unzip_last_uuid", event.UnzipLastUUID)
-	setText(row, "ts", timestamp)
+	setOptionalText(row, "uuid", event.UUID, event.emptyUUID)
+	setOptionalText(row, "parent_uuid", event.ParentUUID, event.emptyParent)
+	setOptionalText(row, "unzip_last_uuid", event.UnzipLastUUID, event.emptyUnzip)
+	if absent(row["ts"]) {
+		if event.Timestamp != "" {
+			timestamp = event.Timestamp
+		}
+		setText(row, "ts", timestamp)
+	}
 	return row, nil
 }
 
 func setText(row RawRecord, key, value string) {
-	if value == "" {
+	setOptionalText(row, key, value, false)
+}
+
+func setOptionalText(row RawRecord, key, value string, present bool) {
+	if value == "" && !present {
 		delete(row, key)
 	} else {
 		row[key] = jsonString(value)

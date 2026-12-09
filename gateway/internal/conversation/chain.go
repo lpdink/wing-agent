@@ -46,7 +46,7 @@ func (node Node) links() (uuid, parent, unzip string) {
 
 func (node Node) hasParentField() bool {
 	_, parent, _ := node.links()
-	return parent != "" || (node.Message != nil && node.Message.emptyParent)
+	return parent != "" || (node.Message != nil && node.Message.emptyParent) || (node.Event != nil && node.Event.emptyParent)
 }
 
 func (chain *Chain) walk(tip string, acrossCompact bool) []Node {
