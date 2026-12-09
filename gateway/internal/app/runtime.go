@@ -55,6 +55,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			return deps.Metrics.summarize(ctx, runner, request, deps.turnBinding(request.SessionID, request.Execution))
 		},
 	})
+	deps.Metrics.eventSubscribers = service.EventSubscriberCount
 	deps.Metrics.wakeMetrics = wakes.Metrics
 	deps.Metrics.sessions = func(ctx context.Context) (metrics.SessionReadout, error) {
 		live, err := service.LiveStats(ctx)
@@ -173,21 +174,23 @@ func (j *sessionJobs) start(ctx context.Context, config *settings.Config, deps D
 	running.Go(func() {
 		interval := seconds(boot.Eviction.SweepIntervalSeconds)
 		periodic(ctx, interval, interval, func() {
+			started := time.Now()
 			eviction := deps.Config().Values().Sessions.Eviction
 			if eviction.Enabled {
 				service.EvictIdle(ctx, seconds(eviction.IdleTTLSeconds))
 			}
+			deps.Metrics.observeBackgroundJob(ctx, "session-eviction", started, nil)
 		})
 	})
 	running.Go(func() {
 		periodic(ctx, seconds(boot.Archive.StartupDelaySeconds), seconds(boot.Archive.SweepIntervalSeconds), func() {
+			started := time.Now()
 			idleDays := deps.Config().Values().Sessions.Archive.IdleDays
-			if idleDays <= 0 {
-				return
+			var err error
+			if idleDays > 0 {
+				_, err = service.ArchiveIdle(ctx, seconds(idleDays*86400))
 			}
-			if _, err := service.ArchiveIdle(ctx, seconds(idleDays*86400)); err != nil && ctx.Err() == nil {
-				deps.Logger.ErrorContext(ctx, "archive stale sessions", "error", err)
-			}
+			deps.Metrics.observeBackgroundJob(ctx, "session-archive", started, err)
 		})
 	})
 	go func() {
