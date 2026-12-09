@@ -1,0 +1,274 @@
+package storage
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"syscall"
+)
+
+const (
+	bindingIntentFile = ".wing-binding-intent"
+	bindingStageFile  = ".wing-binding-metadata"
+	noPreviousHistory = -1
+)
+
+type bindingState struct {
+	previousSize int64
+	staged       bool
+}
+
+func liveBindingState(dir string) (*bindingState, error) {
+	return readBindingState(
+		func(name string) (fs.FileInfo, error) { return os.Lstat(pathIn(dir, name)) },
+		func(name string, flags int, mode fs.FileMode) (*os.File, error) {
+			return os.OpenFile(pathIn(dir, name), flags, mode)
+		},
+	)
+}
+
+func readBindingState(lstat func(string) (fs.FileInfo, error), open func(string, int, fs.FileMode) (*os.File, error)) (*bindingState, error) {
+	file, err := open(bindingIntentFile, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 1024 {
+		return nil, ErrInvalidRecord
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 1024))
+	if err != nil {
+		return nil, err
+	}
+	var intent struct {
+		PreviousSize *int64 `json:"previous_size"`
+	}
+	if err := json.Unmarshal(data, &intent); err != nil || intent.PreviousSize == nil || *intent.PreviousSize < noPreviousHistory {
+		return nil, ErrInvalidRecord
+	}
+	stage, err := lstat(bindingStageFile)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return &bindingState{previousSize: *intent.PreviousSize}, nil
+	case err != nil:
+		return nil, err
+	case !stage.Mode().IsRegular():
+		return nil, ErrInvalidRecord
+	default:
+		return &bindingState{previousSize: *intent.PreviousSize, staged: true}, nil
+	}
+}
+
+// CommitBinding installs metadata and its history records together. The rename
+// consumes the staged metadata file, which is the durable commit witness even
+// when the new metadata equals the old metadata byte for byte.
+func (l *fileLog) CommitBinding(meta Metadata, records []json.RawMessage) (WriteResult, error) {
+	data, err := encodeMetadata(meta)
+	if err != nil {
+		return NotCommitted, err
+	}
+	prepared, err := prepareRecords(records)
+	if err != nil {
+		return NotCommitted, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id, unlock, err := l.lockWrite(true)
+	if err != nil {
+		return NotCommitted, err
+	}
+	defer unlock()
+	l.id = id
+	return l.store.commitBinding(id, data, prepared)
+}
+
+func (s *FileStore) commitBinding(id string, data []byte, records []json.RawMessage) (WriteResult, error) {
+	dir := pathIn(s.root, id)
+	if err := s.settleBinding(dir); err != nil {
+		return Indeterminate, err
+	}
+	if previous, recovering := s.confirmedOffset(id); recovering {
+		directory, err := realDirectory(dir)
+		if err != nil || !directory {
+			return Indeterminate, s.recoverError(id, errors.Join(fs.ErrNotExist, err))
+		}
+		if err := s.restoreBindingHistory(dir, previous); err != nil {
+			return Indeterminate, s.recoverError(id, err)
+		}
+		s.recovery.Delete(id)
+	}
+	metaPath := pathIn(dir, metadataFile)
+	info, err := stat(metaPath)
+	if err != nil {
+		return NotCommitted, err
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return NotCommitted, fmt.Errorf("metadata %q: %w", metaPath, fs.ErrInvalid)
+	}
+	if len(records) == 0 {
+		if err := atomicWrite(metaPath, data); err != nil {
+			return NotCommitted, err
+		}
+		return Committed, nil
+	}
+	historyPath := pathIn(dir, historyFile)
+	previous := int64(noPreviousHistory)
+	info, err = stat(historyPath)
+	if err != nil {
+		return NotCommitted, err
+	}
+	if info != nil {
+		if !info.Mode().IsRegular() {
+			return NotCommitted, fmt.Errorf("history %q: %w", historyPath, fs.ErrInvalid)
+		}
+		previous = info.Size()
+	} else if _, err := os.Lstat(historyPath); !errors.Is(err, fs.ErrNotExist) {
+		return NotCommitted, fmt.Errorf("inspect missing history %q: %w", historyPath, errors.Join(fs.ErrInvalid, err))
+	}
+	// Fence a prior intent removal before reusing the staging name.
+	if err := s.syncBindingDir(dir); err != nil {
+		return NotCommitted, err
+	}
+	stage := pathIn(dir, bindingStageFile)
+	if err := stageFile(metaPath, stage, func(file *os.File) error {
+		_, err := file.Write(data)
+		return err
+	}, (*os.File).Sync); err != nil {
+		return NotCommitted, err
+	}
+	// Sync the stage first so any durable intent has a durable witness.
+	if err := s.syncBindingDir(dir); err != nil {
+		return NotCommitted, err
+	}
+	intent := fmt.Appendf(nil, `{"previous_size":%d}`, previous)
+	if err := atomicWrite(pathIn(dir, bindingIntentFile), intent); err != nil {
+		return NotCommitted, err
+	}
+	if err := s.syncBindingDir(dir); err != nil {
+		return NotCommitted, err
+	}
+	if err := s.appendBindingHistory(dir, previous, records); err != nil {
+		return s.abortBinding(dir, err)
+	}
+	if err := os.Rename(stage, metaPath); err != nil {
+		return s.abortBinding(dir, err)
+	}
+	if err := s.settleBinding(dir); err != nil {
+		// The rename succeeded. Keep the intent for the next write to settle.
+		slog.Warn("Could not finish binding commit cleanup", "session_id", id, "error", err)
+	}
+	return Committed, nil
+}
+
+func (s *FileStore) appendBindingHistory(dir string, previous int64, records []json.RawMessage) (err error) {
+	flags := os.O_RDWR | os.O_APPEND
+	if previous == noPreviousHistory {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	file, err := os.OpenFile(pathIn(dir, historyFile), flags, 0o666)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	if err := s.writeBatch(file, max(0, previous), records); err != nil {
+		return err
+	}
+	if err := s.syncHistory(file); err != nil {
+		return err
+	}
+	if previous == noPreviousHistory {
+		return s.syncBindingDir(dir)
+	}
+	return nil
+}
+
+func (s *FileStore) abortBinding(dir string, cause error) (WriteResult, error) {
+	if err := s.settleBinding(dir); err != nil {
+		return Indeterminate, errors.Join(cause, err)
+	}
+	return NotCommitted, cause
+}
+
+// settleBinding runs under the canonical write lock. Readers do not need to
+// repair an abandoned append to read its previous confirmed history.
+func (s *FileStore) settleBinding(dir string) error {
+	exists, err := realDirectory(dir)
+	if err != nil || !exists {
+		return err
+	}
+	state, err := liveBindingState(dir)
+	if err != nil {
+		return errors.Join(ErrRecoveryRequired, err)
+	}
+	if state != nil {
+		if state.staged {
+			if err := s.restoreBindingHistory(dir, state.previousSize); err != nil {
+				return errors.Join(ErrRecoveryRequired, err)
+			}
+		}
+		// Sync a committed rename or a rollback before removing the intent.
+		if err := s.syncBindingDir(dir); err != nil {
+			return err
+		}
+		if err := syscall.Unlink(pathIn(dir, bindingIntentFile)); err != nil {
+			return err
+		}
+	}
+	stage := pathIn(dir, bindingStageFile)
+	if _, err := os.Lstat(stage); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	// The abort witness must stay present until intent removal is durable.
+	if err := s.syncBindingDir(dir); err != nil {
+		return err
+	}
+	return syscall.Unlink(stage)
+}
+
+func (s *FileStore) restoreBindingHistory(dir string, previous int64) (err error) {
+	path := pathIn(dir, historyFile)
+	if previous == noPreviousHistory {
+		if err := syscall.Unlink(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	file, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	return s.restoreTail(file, previous)
+}
+
+func (l *memoryLog) CommitBinding(meta Metadata, records []json.RawMessage) (WriteResult, error) {
+	data, err := encodeMetadata(meta)
+	if err != nil {
+		return NotCommitted, err
+	}
+	prepared, err := prepareRecords(records)
+	if err != nil {
+		return NotCommitted, err
+	}
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	if l.sealed {
+		return NotCommitted, ErrSealed
+	}
+	l.session.metadata = data
+	l.session.records = append(l.session.records, prepared...)
+	return Committed, nil
+}

@@ -345,9 +345,13 @@ func (s *FileStore) SaveMetadata(id string, meta Metadata) error {
 		return err
 	}
 	defer unlock()
-	path := pathIn(pathIn(s.root, id), metadataFile)
+	dir := pathIn(s.root, id)
+	path := pathIn(dir, metadataFile)
+	if err := s.settleBinding(dir); err != nil {
+		return err
+	}
 	if string(data) == "{}" {
-		directory, err := realDirectory(pathIn(s.root, id))
+		directory, err := realDirectory(dir)
 		if err != nil || !directory {
 			return err
 		}

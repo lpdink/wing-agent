@@ -91,6 +91,14 @@ func (s *FileStore) Exists(id string) (bool, error) {
 	if err != nil || meta != nil {
 		return meta != nil, err
 	}
+	return liveHistoryExists(dir)
+}
+
+func liveHistoryExists(dir string) (bool, error) {
+	intent, err := liveBindingState(dir)
+	if err != nil || (intent != nil && intent.staged && intent.previousSize == noPreviousHistory) {
+		return false, err
+	}
 	history, err := stat(pathIn(dir, historyFile))
 	return history != nil, err
 }
@@ -117,7 +125,10 @@ func (s *FileStore) IsListedSession(id string) (bool, error) {
 	if err != nil || !directory {
 		return false, err
 	}
-	return isListed(dir, valueMetadata(loadMetadata(dir)))
+	if meta := loadMetadata(dir); meta != nil && len(meta.Tags) != 0 {
+		return true, nil
+	}
+	return liveHistoryExists(dir)
 }
 
 func valueMetadata(meta *Metadata) Metadata {
@@ -325,7 +336,18 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 		return nil, nil, 0, err
 	}
 	meta := valueMetadata(metadataFromRead(pathIn(dir.Name(), metadataFile), data, err))
+	offset, recovering := s.confirmedOffset(id)
+	intent, err := readBindingState(dir.Lstat, dir.OpenFile)
+	if err != nil {
+		return nil, nil, 0, nil // an unreadable intent cannot establish a history boundary
+	}
+	if intent != nil && intent.staged {
+		offset, recovering = intent.previousSize, true
+	}
 	if len(meta.Tags) == 0 {
+		if recovering && offset == noPreviousHistory {
+			return nil, nil, 0, nil
+		}
 		history, err := dir.Lstat(historyFile)
 		if err != nil {
 			return nil, nil, 0, err
@@ -340,7 +362,6 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	if meta.SessionName != nil && *meta.SessionName != "" {
 		return summary, nil, 0, nil
 	}
-	offset, recovering := s.confirmedOffset(id)
 	file, size, _ := s.openHistorySnapshot(id, offset, recovering, func() (*os.File, error) {
 		return dir.OpenFile(historyFile, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	})

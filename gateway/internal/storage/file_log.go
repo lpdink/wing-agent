@@ -57,16 +57,28 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 		}
 		return nil, 0, err
 	}
+	if live {
+		intent, err := liveBindingState(dir)
+		if err != nil {
+			return nil, 0, errors.Join(ErrRecoveryRequired, err)
+		}
+		if intent != nil && intent.staged {
+			offset, recovering = intent.previousSize, true
+		}
+	}
 	return s.openHistorySnapshot(id, offset, recovering, func() (*os.File, error) {
 		return os.Open(pathIn(dir, historyFile))
 	})
 }
 
 func (s *FileStore) openHistorySnapshot(id string, offset int64, recovering bool, open func() (*os.File, error)) (*os.File, int64, error) {
+	if recovering && offset == noPreviousHistory {
+		return nil, 0, nil
+	}
 	f, err := open()
 	if err != nil {
 		if recovering {
-			return nil, 0, s.recoverError(id, err)
+			return nil, 0, historyRecoveryError(id, offset, err)
 		}
 		if errors.Is(err, fs.ErrNotExist) {
 			err = nil
@@ -132,6 +144,9 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 	defer unlock()
 	l.id = id
 	dir := pathIn(s.root, id)
+	if err := s.settleBinding(dir); err != nil {
+		return Indeterminate, err
+	}
 	path := pathIn(dir, historyFile)
 	previous, recovering := s.confirmedOffset(id)
 	if recovering {

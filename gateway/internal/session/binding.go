@@ -3,7 +3,6 @@ package session
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -364,19 +363,21 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding) error {
 	if err := m.openLog(); err != nil {
 		return err
 	}
-	// The owner withholds the reminder and executable binding until both
-	// writes succeed. A failed append retains the last confirmed history.
-	if m.materialized {
-		if err := m.store.SaveMetadata(m.id, meta); err != nil {
-			return err
-		}
+	committer, ok := m.log.(interface {
+		CommitBinding(storage.Metadata, []json.RawMessage) (storage.WriteResult, error)
+	})
+	if !ok {
+		return fmt.Errorf("commit tool binding: %w", ErrUnsupported)
 	}
-	if err := appendPlan(m.log, plan); err != nil {
-		if m.materialized {
-			if rollbackErr := m.store.SaveMetadata(m.id, m.metadata); rollbackErr != nil {
-				return errors.Join(err, fmt.Errorf("restore tool metadata: %w", rollbackErr))
-			}
-		}
+	records, err := plan.Records()
+	if err != nil {
+		return err
+	}
+	lines, err := encodeHistoryRecords(records)
+	if err != nil {
+		return err
+	}
+	if err := historyWriteError(committer.CommitBinding(meta, lines)); err != nil {
 		return err
 	}
 	if err := st.chain.Apply(plan); err != nil {

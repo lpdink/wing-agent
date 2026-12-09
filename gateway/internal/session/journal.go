@@ -43,15 +43,26 @@ func appendPlan(log storage.MessageLog, plan conversation.HistoryPlan) error {
 }
 
 func appendRecords(log storage.MessageLog, records []conversation.RawRecord) error {
+	lines, err := encodeHistoryRecords(records)
+	if err != nil {
+		return err
+	}
+	return historyWriteError(log.AppendBatch(lines))
+}
+
+func encodeHistoryRecords(records []conversation.RawRecord) ([]json.RawMessage, error) {
 	lines := make([]json.RawMessage, 0, len(records))
 	for _, record := range records {
 		line, err := conversation.EncodeRecord(record)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		lines = append(lines, line)
 	}
-	outcome, err := log.AppendBatch(lines)
+	return lines, nil
+}
+
+func historyWriteError(outcome storage.WriteResult, err error) error {
 	switch outcome {
 	case storage.Committed:
 		return nil
