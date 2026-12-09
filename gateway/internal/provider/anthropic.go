@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"maps"
+	"math/big"
 	"slices"
 	"strings"
 	"time"
@@ -11,10 +12,10 @@ import (
 )
 
 type anthropicUsage struct {
-	Input       *int64 `json:"input_tokens"`
-	Output      *int64 `json:"output_tokens"`
-	CacheRead   *int64 `json:"cache_read_input_tokens"`
-	CacheCreate *int64 `json:"cache_creation_input_tokens"`
+	Input       *json.Number `json:"input_tokens"`
+	Output      *json.Number `json:"output_tokens"`
+	CacheRead   *json.Number `json:"cache_read_input_tokens"`
+	CacheCreate *json.Number `json:"cache_creation_input_tokens"`
 }
 
 func (u *anthropicUsage) update(delta anthropicUsage) {
@@ -32,8 +33,16 @@ func (u *anthropicUsage) update(delta anthropicUsage) {
 	}
 }
 
-func (u anthropicUsage) counts() (prompt, completion, cached int64) {
-	return value(u.Input) + value(u.CacheRead) + value(u.CacheCreate), value(u.Output), value(u.CacheRead)
+func (u anthropicUsage) counts() (prompt, completion, cached json.Number) {
+	var total, part big.Int
+	for _, tokens := range []*json.Number{u.Input, u.CacheRead, u.CacheCreate} {
+		if tokens != nil {
+			if _, ok := part.SetString(tokens.String(), 10); ok {
+				total.Add(&total, &part)
+			}
+		}
+	}
+	return json.Number(total.String()), value(u.Output), value(u.CacheRead)
 }
 
 type anthropicBlockData struct {
@@ -201,7 +210,7 @@ func (s *attemptState) anthropicDelta(index int, delta anthropicDelta) *Frame {
 	default:
 		return nil
 	}
-	frame.Usage = s.streamUsage(0, 0, 0)
+	frame.Usage = s.streamUsage("", "", "")
 	return frame
 }
 
@@ -215,7 +224,7 @@ func (s *attemptState) anthropicStop(index int) *Frame {
 	if block := s.indexed[index]; block != nil && block.block.Type == conversation.BlockToolUse {
 		block.block = tool
 	}
-	return &Frame{ToolCalls: []conversation.Block{tool}, ToolDeltas: []ToolDelta{call.delta(true)}, Usage: s.streamUsage(0, 0, 0)}
+	return &Frame{ToolCalls: []conversation.Block{tool}, ToolDeltas: []ToolDelta{call.delta(true)}, Usage: s.streamUsage("", "", "")}
 }
 
 func (s *attemptState) anthropicResponse(data []byte, elapsed time.Duration) (Frame, error) {
@@ -253,6 +262,6 @@ func (s *attemptState) anthropicResponse(data []byte, elapsed time.Duration) (Fr
 	}
 	s.stopReason = response.StopReason
 	prompt, completion, cached := response.Usage.counts()
-	usage := s.makeUsage(prompt, completion, cached, elapsed, decodeRate(completion, elapsed))
+	usage := s.makeUsage(prompt, completion, cached, elapsed, elapsed)
 	return s.publish(Frame{Text: text.String(), Thinking: thinking.String(), ToolCalls: tools, Blocks: s.final, Usage: usage}), nil
 }
