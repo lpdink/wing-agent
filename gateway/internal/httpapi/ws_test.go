@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -204,5 +205,106 @@ func TestPolicyBeforeRoutingAndUpgrade(t *testing.T) {
 			t.Fatalf("expected handshake rejection for %s, got err=%v response=%v", suffix, err, res)
 		}
 		res.Body.Close()
+	}
+}
+
+func TestWebSocketObservesEachMalformedFrame(t *testing.T) {
+	observed := make(chan string, 16)
+	posted := make(chan Message, 1)
+	_, server := testServer(t, Options{
+		Sessions:         wireSessions{posted: posted},
+		OnWebSocketError: func(kind string) { observed <- kind },
+	})
+	ws := dial(t, server.URL+"/ws", nil)
+	var hello ConnectResponse
+	readWS(t, ws, &hello)
+	write := func(payload string) {
+		t.Helper()
+		if err := ws.WriteMessage(websocket.TextMessage, []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("{")
+	for _, tc := range []struct {
+		body string
+		code int
+	}{
+		{`{"session_id":"s","content":4}`, 500},
+		{`[]`, 500},
+		{`null`, 500},
+		{`{"session_id":"s","content":"hello","request_id":"!"}`, 400},
+		{`{"session_id":"s","content":"hello","media":[null]}`, 500},
+		{`{"call_id":"call","result":null}`, 500},
+	} {
+		write(tc.body)
+		var rejected ErrorFrame
+		readWS(t, ws, &rejected)
+		if rejected.Type != "error" || rejected.Status != tc.code || rejected.SessionID != "" || rejected.RequestID == "" || rejected.RequestID == "!" {
+			t.Fatalf("unexpected rejection of %s: %+v", tc.body, rejected)
+		}
+	}
+	write(`{"session_id":"s","content":"hello","request_id":"valid-request"}`)
+	var rejected ErrorFrame
+	readWS(t, ws, &rejected)
+	if rejected.Status != 400 || rejected.SessionID != "s" || rejected.RequestID != "valid-request" || rejected.ErrorCode != "bad_message" {
+		t.Fatalf("application rejection lost correlation: %+v", rejected)
+	}
+	if got := <-posted; got.RequestID != "valid-request" || got.Client.ID() != hello.ClientID {
+		t.Fatalf("unexpected post: %+v", got)
+	}
+	if len(observed) != 7 {
+		t.Fatalf("observed %d malformed frames, want 7", len(observed))
+	}
+	for range 7 {
+		if kind := <-observed; kind != "invalid_frame" {
+			t.Fatalf("unexpected observation %q", kind)
+		}
+	}
+}
+
+func TestWebSocketStatsCountsLiveConnections(t *testing.T) {
+	remote := testRemote{attached: make(chan *Client, 1), detached: make(chan *Client, 1)}
+	var observed atomic.Int64
+	s, server := testServer(t, Options{
+		OnWebSocketError: func(string) { observed.Add(1) },
+		RemoteTools:      remote,
+		Policy: func() Policy {
+			return Policy{AuthEnabled: true, Keys: []APIKey{{"admin", "admin"}, {"tool", RoleToolRuntime}}}
+		},
+	})
+	if got := s.WebSocketStats().Clients; got != 0 {
+		t.Fatalf("initial clients = %d", got)
+	}
+	admin := dial(t, server.URL+"/ws?api_key=admin", nil)
+	var hello ConnectResponse
+	readWS(t, admin, &hello)
+	if got := s.WebSocketStats().Clients; got != 1 {
+		t.Fatalf("clients after admin upgrade = %d", got)
+	}
+	host := dial(t, server.URL+"/ws?client_id=host&api_key=tool", nil)
+	readWS(t, host, &hello)
+	if got := s.WebSocketStats().Clients; got != 2 {
+		t.Fatalf("clients with tool runtime = %d", got)
+	}
+	if err := host.WriteMessage(websocket.TextMessage, []byte(`{"session_id":"s","content":"hello"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var rejected ErrorFrame
+	readWS(t, host, &rejected)
+	if rejected.Type != "error" || !strings.Contains(rejected.Message, "tool_runtime role") {
+		t.Fatalf("unexpected role rejection: %+v", rejected)
+	}
+	host.Close()
+	select {
+	case <-remote.detached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("tool runtime did not detach")
+	}
+	if got := s.WebSocketStats().Clients; got != 1 || observed.Load() != 0 {
+		t.Fatalf("after tool detach: clients=%d malformed frames=%d", got, observed.Load())
+	}
+	s.Close()
+	if got := s.WebSocketStats().Clients; got != 0 {
+		t.Fatalf("closing connections still counted: %d", got)
 	}
 }
