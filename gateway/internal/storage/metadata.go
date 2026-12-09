@@ -292,6 +292,14 @@ func (usage *SessionUsage) fields() map[string]*int64 {
 }
 
 func loadMetadata(dir string) *Metadata {
+	directory, err := realDirectory(dir)
+	if err != nil {
+		slog.Warn("Could not inspect session metadata directory", "path", dir, "error", err)
+		return &Metadata{}
+	}
+	if !directory {
+		return nil
+	}
 	path := pathIn(dir, metadataFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -335,6 +343,10 @@ func (s *FileStore) SaveMetadata(id string, meta Metadata) error {
 	defer unlock()
 	path := pathIn(pathIn(s.root, id), metadataFile)
 	if string(data) == "{}" {
+		directory, err := realDirectory(pathIn(s.root, id))
+		if err != nil || !directory {
+			return err
+		}
 		info, err := stat(path)
 		if err != nil || info == nil {
 			return err

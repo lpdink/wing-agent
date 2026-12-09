@@ -75,10 +75,35 @@ func stat(path string) (os.FileInfo, error) {
 	return info, err
 }
 
+// realDirectory checks the directory entry itself. Session names and reserved
+// children of the configured root do not redirect to another directory.
+func realDirectory(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil && info.IsDir(), err
+}
+
+func mkdirDirectory(path string) error {
+	err := os.Mkdir(path, 0o777)
+	if errors.Is(err, fs.ErrExist) {
+		if real, inspectErr := realDirectory(path); inspectErr != nil {
+			return inspectErr
+		} else if real {
+			return nil
+		}
+	}
+	return err
+}
+
 // diskName prefers an exact directory entry, then checks filesystem aliases by inode.
 func diskName(dir, name string, mode fs.FileMode) (string, error) {
-	info, err := stat(pathIn(dir, name))
-	if err != nil || info == nil || info.Mode().Type() != mode {
+	info, err := os.Lstat(pathIn(dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil || info.Mode().Type() != mode {
 		return "", err
 	}
 	entries, err := os.ReadDir(dir)
@@ -94,8 +119,8 @@ func diskName(dir, name string, mode fs.FileMode) (string, error) {
 		if !validName(entry.Name()) {
 			continue
 		}
-		other, err := stat(pathIn(dir, entry.Name()))
-		if err == nil && other != nil && os.SameFile(info, other) {
+		other, err := os.Lstat(pathIn(dir, entry.Name()))
+		if err == nil && os.SameFile(info, other) {
 			return entry.Name(), nil
 		}
 	}
@@ -134,10 +159,17 @@ func (s *FileStore) ClaimID(id string) (string, error) {
 }
 
 func (s *FileStore) claim(id string) (string, error) {
-	if err := os.MkdirAll(pathIn(s.root, id), 0o777); err != nil {
+	if err := os.MkdirAll(s.root, 0o777); err != nil {
 		return "", err
 	}
-	return diskName(s.root, id, fs.ModeDir)
+	if err := mkdirDirectory(pathIn(s.root, id)); err != nil {
+		return "", err
+	}
+	real, err := diskName(s.root, id, fs.ModeDir)
+	if real == "" && err == nil {
+		err = fmt.Errorf("claimed session directory %q unavailable: %w", id, fs.ErrNotExist)
+	}
+	return real, err
 }
 
 func (s *FileStore) canonicalID(id string, write, create bool, generation *uint64) (string, error) {
