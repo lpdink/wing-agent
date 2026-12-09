@@ -283,6 +283,7 @@ mod tests {
     fn sample_usage() -> SessionUsage {
         SessionUsage {
             user_messages: 4,
+            human_messages: 3,
             llm_calls: 9,
             tool_calls: 7,
             turns: 3,

@@ -446,6 +446,9 @@ pub struct SessionUsage {
     /// 被消费进上下文的用户消息条数。
     #[serde(default)]
     pub user_messages: i64,
+    /// 其中发送方明确标记为 `user` 的输入数（真人；编排注入 / 唤醒不计）。
+    #[serde(default)]
+    pub human_messages: i64,
     /// 完成的 LLM 调用次数（只覆盖 ReAct 循环内的调用；压缩等旁路调用不计）。
     #[serde(default)]
     pub llm_calls: i64,
@@ -722,7 +725,7 @@ pub struct UsageRange {
     pub data_since: Option<String>,
 }
 
-/// 10 个计数：全零填充、永不省略、**不含派生值**（命中率 / 工时由消费方算）。
+/// 11 个计数：全零填充、永不省略、**不含派生值**（命中率 / 工时由消费方算）。
 ///
 /// 某一维度上不可归因的度量也填 0（例如 `group_by=model` 的 `tool_calls`——工具行
 /// 没有 model 列）：「0」在这里的含义是「不可归因」，不是「测得 0」。`totals` 永远由
@@ -735,6 +738,9 @@ pub struct UsageMeasures {
     /// `user_message_accepted` 事件数（含编排方投递与唤醒信封）。
     #[serde(default)]
     pub user_messages: i64,
+    /// 其中发送方明确标记为 `user` 的输入数。
+    #[serde(default)]
+    pub human_messages: i64,
     #[serde(default)]
     pub llm_calls: i64,
     /// 真实执行的工具调用次数。
@@ -784,6 +790,7 @@ impl UsageMeasures {
         UsageMeasures {
             sessions: self.sessions - other.sessions,
             user_messages: self.user_messages - other.user_messages,
+            human_messages: self.human_messages - other.human_messages,
             llm_calls: self.llm_calls - other.llm_calls,
             tool_calls: self.tool_calls - other.tool_calls,
             tool_errors: self.tool_errors - other.tool_errors,
@@ -796,7 +803,7 @@ impl UsageMeasures {
     }
 }
 
-/// 聚合结果的一行：桶的键 + 可选展示素材 + **扁平**的 10 个度量。
+/// 聚合结果的一行：桶的键 + 可选展示素材 + **扁平**的 11 个度量。
 ///
 /// `key` 的语义随维度变（日期 / `provider/model` / session id / 工具名 / workspace /
 /// 模板名 / `me`|`agents`）；`label` 只有 `model` 维度会填（配置里的展示名）；
@@ -1920,6 +1927,7 @@ mod tests {
             "context_stats": {"message_count": 0, "total_tokens": 0},
             "usage": {
                 "user_messages": 2,
+                "human_messages": 1,
                 "llm_calls": 3,
                 "tool_calls": 1,
                 "turns": 1,
@@ -1933,6 +1941,7 @@ mod tests {
         let info: SessionInfoResponse = serde_json::from_str(json).unwrap();
         let usage = info.usage.expect("usage present");
         assert_eq!(usage.user_messages, 2);
+        assert_eq!(usage.human_messages, 1);
         assert_eq!(usage.llm_calls, 3);
         assert_eq!(usage.tool_calls, 1);
         assert_eq!(usage.turns, 1);
@@ -3035,7 +3044,7 @@ mod settings_tests {
         );
     }
 
-    /// `rows[]` 是**扁平**行：`key` / `label` / `parent_session_id` 与 10 个度量同层。
+    /// `rows[]` 是**扁平**行：`key` / `label` / `parent_session_id` 与 11 个度量同层。
     /// 反过来序列化也必须还原成同一个扁平对象（`--json` 是端点响应的原样转发）。
     #[test]
     fn usage_row_is_flat_on_the_wire_and_round_trips() {
@@ -3045,6 +3054,7 @@ mod settings_tests {
             "parent_session_id": null,
             "sessions": 6,
             "user_messages": 34,
+            "human_messages": 21,
             "llm_calls": 156,
             "tool_calls": 210,
             "tool_errors": 2,
@@ -3057,6 +3067,7 @@ mod settings_tests {
         let row: UsageRow = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(row.key, "2026-10-23");
         assert_eq!(row.measures.tool_errors, 2);
+        assert_eq!(row.measures.human_messages, 21);
         assert_eq!(row.measures.cached_tokens, 936_000);
         assert_eq!(row.measures.work_time_ms(), 6_340_000);
         assert_eq!(serde_json::to_value(&row).unwrap(), wire, "扁平来、扁平去");
