@@ -1,10 +1,9 @@
 package conversation
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
-	"iter"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -95,7 +94,15 @@ func TestUsageBoundaryAndForkPin(t *testing.T) {
 	if dangling := load(rows[:2]).ContextStats(); dangling.Anchor != nil || dangling.DanglingBoundary == nil || *dangling.DanglingBoundary != "tip" {
 		t.Fatalf("stats=%+v", dangling)
 	}
-	fork, err := PlanFork(slices.Values(rows), "tip", fixtureIDs("fork"))
+	var raw []json.RawMessage
+	for _, row := range rows {
+		data, err := EncodeRecord(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = append(raw, data)
+	}
+	fork, err := PlanFork(scanRows(raw), "tip", fixtureIDs("fork"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,15 +121,20 @@ func TestForkStopsAtTargetAndDropsUnusableTools(t *testing.T) {
 		rawRow(t, `{"role":"event","type":"ask","uuid":"bad","questions":null}`),
 		rawRow(t, `{"role":"assistant","uuid":"target","content_blocks":[{"type":"text","text":"draft"}]}`),
 	}
-	var seq iter.Seq[RawRecord] = func(yield func(RawRecord) bool) {
+	scan := func(yield func(json.RawMessage) bool) error {
 		for _, row := range prefix {
-			if !yield(row) {
-				return
+			data, err := json.Marshal(row)
+			if err != nil {
+				return err
+			}
+			if !yield(data) {
+				return nil
 			}
 		}
 		t.Fatal("read past target")
+		return nil
 	}
-	plan, err := PlanFork(seq, "target", fixtureIDs("fork"))
+	plan, err := PlanFork(scan, "target", fixtureIDs("fork"))
 	if err != nil || plan.Draft != "draft" || len(plan.Records) != 0 {
 		t.Fatalf("fork=%+v, %v", plan, err)
 	}
@@ -143,7 +155,7 @@ func TestManualCommitChecksMessagesAndRejectsStaleWrite(t *testing.T) {
 	}
 	appendNodes(Node{Event: &Event{UUID: "e", Type: "done"}})
 	plan, err := chain.PlanManualCommit(work, "[Compact] summary", "manual", fixtureTimestamp)
-	if err != nil || plan.BaseTip != "e" || plan.Nodes[0].Message.UsageBoundaryUUID != "manual" {
+	if err != nil || plan.BaseTip() != "e" || plan.nodes[0].Message.UsageBoundaryUUID != "manual" {
 		t.Fatalf("plan=%+v, %v", plan, err)
 	}
 	appendNodes(Node{Message: &Message{UUID: "u", Role: RoleUser}})
@@ -170,5 +182,16 @@ func TestDeclarationsFreezeInitializedEmpty(t *testing.T) {
 	synced := SyncDeclarations(tools).Tools()
 	if synced[0].Name != "A" || tools[0].Name != "Z" {
 		t.Fatalf("order: synced=%v input=%v", synced, tools)
+	}
+}
+
+func scanRows(rows []json.RawMessage) func(func(json.RawMessage) bool) error {
+	return func(yield func(json.RawMessage) bool) error {
+		for _, row := range rows {
+			if !yield(row) {
+				break
+			}
+		}
+		return nil
 	}
 }

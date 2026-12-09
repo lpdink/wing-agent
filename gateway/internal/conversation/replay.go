@@ -86,27 +86,29 @@ func (chain *Chain) Replay(pendingAskIDs map[string]bool) ([]ReplayMessage, []Ra
 		case "interrupted":
 			anchor = -1
 		}
-		switch event.Type {
-		case "ask":
+		if !replaysEvent(event.Type) {
+			continue
+		}
+		if event.Type == "ask" {
 			id := textField(event.Payload, "tool_call_id")
 			if !pendingAskIDs[id] || lastAsk[id] != i {
 				continue
 			}
-			fallthrough
-		case "ask_settled", "diff_content", "interrupted", "error", "compact_done":
-			events = append(events, event.Wire())
+		}
+		if wire, err := event.Wire(); err == nil {
+			events = append(events, wire)
 		}
 	}
 	return messages, events
 }
 
 // Wire projects a live or recovered event to the public protocol envelope.
-func (event Event) Wire() RawRecord {
-	row := withoutFields(event.Payload, "target", "role", "parent_uuid", "unzip_last_uuid", "uuid")
+func (event Event) Wire() (RawRecord, error) {
+	row, err := normalizeEvent(event.Type, event.Payload)
+	if err != nil {
+		return nil, err
+	}
 	row["type"] = jsonString(event.Type)
 	setOptionalText(row, "uuid", event.UUID, event.emptyUUID)
-	if event.Type == "done" {
-		delete(row, "turn")
-	}
-	return row
+	return row, nil
 }

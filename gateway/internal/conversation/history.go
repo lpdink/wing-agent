@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"iter"
 	"strings"
 )
 
@@ -79,15 +78,20 @@ func truncateRunes(text string, limit int) string {
 // HistoryPlan is one sequential append batch and the tip it installs. Values
 // can be encoded before I/O. Session applies a plan only after confirmed append.
 type HistoryPlan struct {
-	BaseTip string
-	Nodes   []Node
-	Tip     string
+	baseTip string
+	nodes   []Node
+	tip     string
+	replace bool
 }
 
-func (plan HistoryPlan) Records(timestamp string) ([]RawRecord, error) {
-	records := make([]RawRecord, 0, len(plan.Nodes))
-	for _, node := range plan.Nodes {
-		row, err := EncodeNode(node, timestamp)
+func (plan HistoryPlan) BaseTip() string { return plan.baseTip }
+
+func (plan HistoryPlan) Tip() string { return plan.tip }
+
+func (plan HistoryPlan) Records() ([]RawRecord, error) {
+	records := make([]RawRecord, 0, len(plan.nodes))
+	for _, node := range plan.nodes {
+		row, err := EncodeNode(node, "")
 		if err != nil {
 			return nil, err
 		}
@@ -99,7 +103,7 @@ func (plan HistoryPlan) Records(timestamp string) ([]RawRecord, error) {
 // PlanAppend assigns caller-provided IDs and timestamps to ordinary messages
 // and events. Each new row follows the last node in the confirmed chain.
 func (chain *Chain) PlanAppend(nodes []Node, newID func() string, timestamp string) (HistoryPlan, error) {
-	plan := HistoryPlan{BaseTip: chain.tip, Tip: chain.tip, Nodes: make([]Node, 0, len(nodes))}
+	plan := HistoryPlan{baseTip: chain.tip, tip: chain.tip, nodes: make([]Node, 0, len(nodes))}
 	for _, node := range nodes {
 		switch {
 		case node.Message != nil && node.Event == nil:
@@ -107,47 +111,47 @@ func (chain *Chain) PlanAppend(nodes []Node, newID func() string, timestamp stri
 			if message.UUID == "" {
 				message.UUID = newID()
 			}
-			message.ParentUUID, message.emptyParent = plan.Tip, false
+			message.ParentUUID, message.emptyParent = plan.tip, false
 			stampMessage(&message, timestamp)
-			plan.Tip = message.UUID
-			plan.Nodes = append(plan.Nodes, Node{Message: &message})
+			plan.tip = message.UUID
+			plan.nodes = append(plan.nodes, Node{Message: &message})
 		case node.Event != nil && node.Message == nil:
 			event := *node.Event
-			payload, err := normalizeEvent(event.Type, event.Payload)
-			if err != nil {
-				return HistoryPlan{}, err
-			}
-			event.Payload = payload
 			if event.UUID == "" {
 				event.UUID = newID()
 			}
-			event.ParentUUID, event.emptyParent = plan.Tip, false
+			event.ParentUUID, event.emptyParent = plan.tip, false
 			if event.Timestamp == "" {
 				event.Timestamp = timestamp
 			}
-			plan.Tip = event.UUID
-			plan.Nodes = append(plan.Nodes, Node{Event: &event})
+			payload := eventDefaults(event.Payload, timestamp, func() string { return requestID(newID()) })
+			var err error
+			event.Payload, err = normalizeEvent(event.Type, payload)
+			if err != nil {
+				return HistoryPlan{}, err
+			}
+			plan.tip = event.UUID
+			plan.nodes = append(plan.nodes, Node{Event: &event})
 		default:
 			return HistoryPlan{}, errors.New("append requires a message or an event")
 		}
 	}
-	return plan, chain.Validate(plan)
+	return plan, chain.validate(plan)
 }
 
 func stampMessage(message *Message, timestamp string) {
-	if message.Timestamp == "" {
+	if trimSpace(message.Timestamp) == "" {
 		message.Timestamp = timestamp
 	}
 }
 
-// Validate checks coordinates before the caller authorizes a storage append.
-func (chain *Chain) Validate(plan HistoryPlan) error {
-	if plan.BaseTip != chain.tip {
+func (chain *Chain) validate(plan HistoryPlan) error {
+	if plan.baseTip != chain.tip {
 		return errors.New("history plan base tip changed")
 	}
-	seen := make(map[string]bool, len(plan.Nodes))
-	tip := plan.BaseTip
-	for _, node := range plan.Nodes {
+	seen := make(map[string]bool, len(plan.nodes))
+	tip := plan.baseTip
+	for index, node := range plan.nodes {
 		if (node.Message == nil) == (node.Event == nil) {
 			return errors.New("history plan requires a message or an event")
 		}
@@ -155,37 +159,38 @@ func (chain *Chain) Validate(plan HistoryPlan) error {
 		if _, exists := chain.indexed[id]; id == "" || exists || seen[id] {
 			return fmt.Errorf("invalid or duplicate history UUID %q", id)
 		}
-		if _, exists := chain.indexed[parent]; parent != "" && !exists && !seen[parent] {
-			return fmt.Errorf("unknown parent UUID %q", parent)
+		if (index != 0 || !plan.replace) && parent != tip {
+			return fmt.Errorf("history node %q must follow %q", id, tip)
+		}
+		if node.Message != nil {
+			if err := validateMessage(*node.Message); err != nil {
+				return fmt.Errorf("history node %q: %w", id, err)
+			}
 		}
 		seen[id], tip = true, id
 	}
-	if plan.Tip != tip {
+	if plan.tip != tip {
 		return errors.New("history plan tip must be its last node")
 	}
 	return nil
 }
 
 func (chain *Chain) Apply(plan HistoryPlan) error {
-	if err := chain.Validate(plan); err != nil {
+	if err := chain.validate(plan); err != nil {
 		return err
 	}
 	if chain.indexed == nil {
 		chain.indexed = make(map[string]Node)
 	}
-	fast := true
-	for _, node := range plan.Nodes {
-		id, parent, _ := node.links()
+	for _, node := range plan.nodes {
+		id, _, _ := node.links()
 		chain.indexed[id] = node
-		if parent != chain.tip {
-			fast = false
-		}
-		chain.tip = id
 	}
-	if fast {
-		chain.active = append(chain.active, plan.Nodes...)
-	} else {
+	chain.tip = plan.tip
+	if plan.replace {
 		chain.active = chain.walk(chain.tip, false)
+	} else {
+		chain.active = append(chain.active, plan.nodes...)
 	}
 	return nil
 }
@@ -199,7 +204,7 @@ type RewindPlan struct {
 
 func (chain *Chain) PlanRewind(targetUUID, newUUID, timestamp string) (RewindPlan, error) {
 	if targetUUID == "current" {
-		return RewindPlan{HistoryPlan: HistoryPlan{BaseTip: chain.tip, Tip: chain.tip}}, nil
+		return RewindPlan{HistoryPlan: HistoryPlan{baseTip: chain.tip, tip: chain.tip}}, nil
 	}
 	target, ok := chain.Find(targetUUID)
 	if !ok || target.Message == nil {
@@ -209,7 +214,8 @@ func (chain *Chain) PlanRewind(targetUUID, newUUID, timestamp string) (RewindPla
 	marker := "[rewind_to_root]"
 	message := Message{Role: RoleSystem, Content: &marker}
 	visited := map[string]bool{targetUUID: true}
-	for parent := target.Message.ParentUUID; parent != ""; {
+	for current := target; current.hasParentField(); {
+		_, parent, _ := current.links()
 		node, ok := chain.Find(parent)
 		if !ok || visited[parent] {
 			return RewindPlan{}, fmt.Errorf("cannot resolve rewind parent %q", parent)
@@ -219,13 +225,13 @@ func (chain *Chain) PlanRewind(targetUUID, newUUID, timestamp string) (RewindPla
 			message = *node.Message
 			break
 		}
-		parent = node.Event.ParentUUID
+		current = node
 	}
 	message.UUID, message.UsageBoundaryUUID, message.Timestamp = newUUID, newUUID, timestamp
 	message.emptyUUID, message.emptyBoundary = false, false
 	message.Usage, message.StopReason = nil, nil
-	plan := HistoryPlan{BaseTip: chain.tip, Nodes: []Node{{Message: &message}}, Tip: newUUID}
-	return RewindPlan{HistoryPlan: plan, Draft: &draft}, chain.Validate(plan)
+	plan := HistoryPlan{baseTip: chain.tip, nodes: []Node{{Message: &message}}, tip: newUUID, replace: true}
+	return RewindPlan{HistoryPlan: plan, Draft: &draft}, chain.validate(plan)
 }
 
 // ForkPlan is a remapped physical log prefix, plus the draft and the referenced
@@ -236,39 +242,47 @@ type ForkPlan struct {
 	MediaIDs []string
 }
 
-func PlanFork(records iter.Seq[RawRecord], target string, newID func() string) (ForkPlan, error) {
+// PlanFork consumes a readable prefix using the same callback shape as the
+// history store. A read error invalidates the whole prefix.
+func PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID func() string) (ForkPlan, error) {
 	plan := ForkPlan{Records: make([]RawRecord, 0)}
 	found := target == "current"
+	var targetErr error
 	droppedToolIDs := make(map[string]bool)
 	seenMedia := make(map[string]bool)
-	for row := range records {
+	err := scan(func(line json.RawMessage) bool {
+		row, err := ParseRecord(line)
+		if err != nil {
+			return true
+		}
 		role := textField(row, "role")
-		if target != "current" && !absent(row["uuid"]) && textField(row, "uuid") == target {
-			if role == "event" {
-				return ForkPlan{}, fmt.Errorf("UUID %q belongs to an event", target)
-			}
+		if target != "current" && fieldEquals(row["uuid"], target) {
 			found = true
-			if node, err := DecodeNode(row); err == nil {
+			if role == "event" {
+				targetErr = fmt.Errorf("UUID %q belongs to an event", target)
+			} else if node, err := DecodeNode(row); err == nil {
 				plan.Draft = node.Message.Text()
 			}
-			break
+			return false
 		}
 		if role == string(RoleTool) && droppedToolIDs[textField(row, "tool_call_id")] {
-			continue
+			return true
 		}
 		node, err := DecodeNode(row)
 		if err != nil {
 			if role == string(RoleAssistant) {
-				var calls []RawRecord
+				var calls []json.RawMessage
 				if json.Unmarshal(row["tool_calls"], &calls) == nil {
 					for _, call := range calls {
-						if id := textField(call, "id"); id != "" {
-							droppedToolIDs[id] = true
+						var fields RawRecord
+						var id *string
+						if json.Unmarshal(call, &fields) == nil && json.Unmarshal(fields["id"], &id) == nil && id != nil {
+							droppedToolIDs[*id] = true
 						}
 					}
 				}
 			}
-			continue
+			return true
 		}
 		plan.Records = append(plan.Records, canonicalRecord(row))
 		if node.Message != nil {
@@ -279,6 +293,13 @@ func PlanFork(records iter.Seq[RawRecord], target string, newID func() string) (
 				}
 			}
 		}
+		return true
+	})
+	if err != nil {
+		return ForkPlan{}, err
+	}
+	if targetErr != nil {
+		return ForkPlan{}, targetErr
 	}
 	if !found {
 		return ForkPlan{}, fmt.Errorf("UUID %q not found in history", target)
@@ -287,6 +308,11 @@ func PlanFork(records iter.Seq[RawRecord], target string, newID func() string) (
 		return ForkPlan{}, err
 	}
 	return plan, nil
+}
+
+func fieldEquals(raw json.RawMessage, text string) bool {
+	var value *string
+	return json.Unmarshal(raw, &value) == nil && value != nil && *value == text
 }
 
 func remapFork(records []RawRecord, newID func() string) error {

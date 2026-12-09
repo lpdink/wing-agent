@@ -293,8 +293,8 @@ func decodeMedia(value json.RawMessage) ([]MediaRef, error) {
 			if err := json.Unmarshal(name, &ref.Name); err != nil {
 				return nil, err
 			}
-			if ref.Name != nil && utf8.RuneCountInString(*ref.Name) > 255 {
-				return nil, errors.New("media reference name exceeds 255 characters")
+			if err := validateMediaName(ref.Name); err != nil {
+				return nil, err
 			}
 		}
 		refs = append(refs, ref)
@@ -393,15 +393,53 @@ func optionalField(value string, explicitEmpty bool) *string {
 	return nil
 }
 
-func encodeMessage(message Message, timestamp string) (RawRecord, error) {
+func validateMessage(message Message) error {
 	if !validRole(message.Role) {
-		return nil, fmt.Errorf("invalid message role %q", message.Role)
+		return fmt.Errorf("invalid message role %q", message.Role)
 	}
 	if message.Role == RoleAssistant && (message.Content != nil || len(message.FlatToolCalls) != 0) {
-		return nil, errors.New("assistant history requires ordered blocks")
+		return errors.New("assistant history requires ordered blocks")
 	}
 	if message.Role != RoleAssistant && message.Blocks != nil {
-		return nil, errors.New("only assistant records may have content blocks")
+		return errors.New("only assistant records may have content blocks")
+	}
+	for _, media := range message.Media {
+		if err := validateMediaName(media.Name); err != nil {
+			return err
+		}
+	}
+	for _, call := range message.FlatToolCalls {
+		if absent(call.Arguments) || !objectOrMissing(call.Arguments) {
+			return errors.New("flat tool arguments must be a JSON object")
+		}
+	}
+	for _, block := range message.Blocks {
+		switch block.Type {
+		case BlockText, BlockThinking:
+		case BlockToolUse:
+			if !objectOrMissing(block.Input) {
+				return errors.New("tool input must be a JSON object")
+			}
+		default:
+			return fmt.Errorf("invalid content block type %q", block.Type)
+		}
+	}
+	if usage := message.Usage; usage != nil && (!finite(usage.FirstChunkRTMS) || !finite(usage.TokensPerSecond)) {
+		return errors.New("usage times must be finite")
+	}
+	return nil
+}
+
+func validateMediaName(name *string) error {
+	if name != nil && utf8.RuneCountInString(*name) > 255 {
+		return errors.New("media reference name exceeds 255 characters")
+	}
+	return nil
+}
+
+func encodeMessage(message Message, timestamp string) (RawRecord, error) {
+	if err := validateMessage(message); err != nil {
+		return nil, err
 	}
 	row := messageRecord{
 		UUID: optionalField(message.UUID, message.emptyUUID), ParentUUID: optionalField(message.ParentUUID, message.emptyParent),
@@ -412,7 +450,7 @@ func encodeMessage(message Message, timestamp string) (RawRecord, error) {
 		ToolCallID: optionalField(message.ToolCallID, message.emptyToolCall), ToolSuccess: message.ToolSuccess,
 		Usage: message.Usage, StopReason: message.StopReason, ToolCalls: message.FlatToolCalls,
 	}
-	if row.Timestamp == "" {
+	if trimSpace(row.Timestamp) == "" {
 		row.Timestamp = timestamp
 	}
 	if message.Blocks != nil {
@@ -425,12 +463,7 @@ func encodeMessage(message Message, timestamp string) (RawRecord, error) {
 			case BlockThinking:
 				row.Thinking, row.Signature, row.Redacted = &block.Thinking, block.Signature, &block.Redacted
 			case BlockToolUse:
-				if !objectOrMissing(block.Input) {
-					return nil, errors.New("tool input must be a JSON object")
-				}
 				row.ID, row.Name, row.Input, row.InputError = &block.ID, &block.Name, toolArguments(block.Input), block.InputError
-			default:
-				return nil, fmt.Errorf("invalid content block type %q", block.Type)
 			}
 			blocks = append(blocks, row)
 		}

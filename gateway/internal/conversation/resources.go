@@ -138,8 +138,13 @@ func parseSkill(content string) (string, string, error) {
 	if len(bounds) != 2 || bounds[0][0] != 0 {
 		return "", "", fmt.Errorf("expected YAML front matter with name and description")
 	}
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(text[bounds[0][1]:bounds[1][0]]), &node); err != nil {
+		return "", "", err
+	}
+	applyYAML11Booleans(&node)
 	var document map[string]any
-	if err := yaml.Unmarshal([]byte(text[bounds[0][1]:bounds[1][0]]), &document); err != nil {
+	if err := node.Decode(&document); err != nil {
 		return "", "", err
 	}
 	name, description := skillScalar(document["name"]), skillScalar(document["description"])
@@ -147,6 +152,22 @@ func parseSkill(content string) (string, string, error) {
 		return "", "", fmt.Errorf("expected YAML front matter with name and description")
 	}
 	return name, description, nil
+}
+
+// Front matter uses PyYAML's YAML 1.1 implicit booleans. Quoted strings
+// and explicit string tags keep their original text.
+func applyYAML11Booleans(node *yaml.Node) {
+	if node.Kind == yaml.ScalarNode && (node.Style == 0 || node.ShortTag() == "!!bool") {
+		switch node.Value {
+		case "yes", "Yes", "YES", "on", "On", "ON":
+			node.Tag, node.Value = "!!bool", "true"
+		case "no", "No", "NO", "off", "Off", "OFF":
+			node.Tag, node.Value = "!!bool", "false"
+		}
+	}
+	for _, child := range node.Content {
+		applyYAML11Booleans(child)
+	}
 }
 
 func skillScalar(value any) string {
@@ -239,12 +260,18 @@ func resourceMatches(pattern string, recursive bool) []string {
 	if filepath.IsAbs(pattern) {
 		root, components = "/", components[1:]
 	}
+	directoriesOnly := strings.HasSuffix(pattern, "/")
 	var matches []string
 	var visit func(string, []string)
 	visit = func(path string, remaining []string) {
 		if len(remaining) == 0 {
 			if path != "" {
-				if _, err := os.Lstat(path); err == nil {
+				stat := os.Lstat
+				if directoriesOnly {
+					stat = os.Stat
+					path = strings.TrimRight(path, "/") + "/"
+				}
+				if info, err := stat(path); err == nil && (!directoriesOnly || info.IsDir()) {
 					matches = append(matches, path)
 				}
 			}
@@ -355,6 +382,41 @@ func (resources Resources) SystemPrompt(base, appendText string) SystemPrompt {
 		skills = append(skills, skill.promptBlock())
 	}
 	return SystemPrompt{base, appendText, strings.Join(rules, "\n\n"), strings.Join(skills, "\n")}
+}
+
+// Info renders the resource view served by the session's /skills command.
+func (resources Resources) Info(patterns ResourcePatterns) string {
+	var lines []string
+	if len(patterns.Skills) > 0 {
+		lines = append(lines, "📚 Skills patterns:")
+		for _, pattern := range patterns.Skills {
+			lines = append(lines, "  - "+pattern)
+		}
+		lines = append(lines, "")
+	}
+	if len(resources.Skills) > 0 {
+		lines = append(lines, "已加载的 Skills:")
+		for _, skill := range resources.Skills {
+			lines = append(lines, "  "+skill.Name+": "+skill.Description)
+		}
+	} else {
+		lines = append(lines, "暂无已加载的 Skills")
+	}
+	if len(patterns.Rules) > 0 {
+		lines = append(lines, "", "Rules patterns:")
+		for _, pattern := range patterns.Rules {
+			lines = append(lines, "  - "+pattern)
+		}
+		if len(resources.Rules) == 0 {
+			lines = append(lines, "暂无已加载的 Rules 文件")
+		} else {
+			lines = append(lines, "已加载的 Rules 文件:")
+			for _, rule := range resources.Rules {
+				lines = append(lines, "  "+rule.Source.Path)
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // SystemCachePart is a system-side segment ready for the request cache probe.
