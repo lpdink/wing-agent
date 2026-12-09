@@ -80,7 +80,7 @@ func TestSummaryUsesSameModelBindingAndTextOnlyWindow(t *testing.T) {
 }
 
 func TestMalformedSummaryRetainsUsageForSessionValidation(t *testing.T) {
-	usage := conversation.Usage{PromptTokens: 32, CompletionTokens: 4}
+	usage := conversation.Usage{PromptTokens: 1<<53 + 1, CompletionTokens: 4}
 	response := provider.Result{Final: true, Usage: &usage,
 		Blocks:        []conversation.Block{{Type: conversation.BlockText, Text: "missing summary tags"}},
 		CacheSegments: []provider.CacheSegment{{Label: "system:wire"}},
@@ -95,7 +95,7 @@ func TestMalformedSummaryRetainsUsageForSessionValidation(t *testing.T) {
 		},
 	})
 	got, err := runner.Summarize(t.Context(), CompactRequest{})
-	if err != nil || got.Text != "missing summary tags" || got.Usage == nil || *got.Usage != usage {
+	if err != nil || got.Text != "missing summary tags" || got.Usage != &usage {
 		t.Fatalf("session must receive the failed summary and its cost: %+v (%v)", got, err)
 	}
 }
