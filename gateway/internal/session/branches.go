@@ -23,6 +23,8 @@ func (s *Service) Branches(ctx context.Context, id string) ([]conversation.Branc
 	})
 }
 
+type rewindSyncSnapshot Snapshot
+
 func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error) {
 	owner, err := s.hot(id)
 	if err != nil {
@@ -63,7 +65,7 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		snap := st.snapshot(owner.id)
 		snap.Draft = plan.Draft
 		st.publish(Event{Type: "context_stats", SessionID: owner.id, Data: snap},
-			Event{Type: "sync_session", SessionID: owner.id, Data: snap},
+			Event{Type: "sync_session", SessionID: owner.id, Data: rewindSyncSnapshot(snap)},
 			Event{Type: "branch_targets", SessionID: owner.id, Data: map[string]any{"targets": snap.Targets}})
 		return plan.Draft, nil
 	})
@@ -175,6 +177,8 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, err
 	}
+	// Python records the child's resolved tools by effective model name.
+	source.metadata.Tools = ptr(binding.tools.RefsByLLMName())
 	content := storage.ForkContent{Metadata: source.metadata, Media: source.media}
 	nodes := make([]conversation.Node, 0, len(source.plan.Records))
 	for _, record := range source.plan.Records {

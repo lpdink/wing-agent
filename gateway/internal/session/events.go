@@ -33,7 +33,9 @@ func (e Event) Wire() conversation.RawRecord {
 	case Result:
 		fields = resultFields(e.Type, data)
 	case Snapshot:
-		fields = snapshotFields(e.Type, data)
+		fields = snapshotFields(e.Type, data, true)
+	case rewindSyncSnapshot:
+		fields = snapshotFields(e.Type, Snapshot(data), false)
 	case []string:
 		if data == nil {
 			data = []string{}
@@ -152,7 +154,7 @@ func nonempty(value string) *string {
 	return &value
 }
 
-func snapshotFields(kind string, snap Snapshot) map[string]any {
+func snapshotFields(kind string, snap Snapshot, includeAgent bool) map[string]any {
 	switch kind {
 	case "session_init":
 		agent := snap.AgentInfo()
@@ -183,8 +185,11 @@ func snapshotFields(kind string, snap Snapshot) map[string]any {
 		tools = []PendingTool{}
 	}
 	fields := map[string]any{"messages": snap.Replay, "events": snap.Events, "pending_user_messages": pending,
-		"status": snap.Status, "agent": snap.AgentInfo(), "name": snap.Metadata.SessionName, "usage": snap.Metadata.Usage,
+		"status": snap.Status, "usage": snap.Metadata.Usage,
 		"uncommitted_tools": tools, "tool_execution_timings": snap.ToolTimings}
+	if includeAgent {
+		fields["agent"], fields["name"] = snap.AgentInfo(), snap.Metadata.SessionName
+	}
 	if len(snap.Uncommitted) != 0 {
 		msg := conversation.Message{Role: conversation.RoleAssistant, Blocks: snap.Uncommitted}
 		fields["uncommitted"] = conversation.ProjectMessage(msg)

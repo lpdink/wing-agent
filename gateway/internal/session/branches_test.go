@@ -14,6 +14,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
+	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
 const forkTestParent = "fork-parent"
@@ -100,6 +101,60 @@ func TestMemoryForkWithLoopingFileRoot(t *testing.T) {
 	if err != nil || child.Backend != "memory" || value(child.Metadata.ForkedFrom) != source.ID ||
 		len(child.Messages) != 1 || child.Messages[0].Text() != "memory history" {
 		t.Fatalf("resumed memory fork: %+v, %v", child, err)
+	}
+}
+
+type forkRemoteSender struct{}
+
+func (forkRemoteSender) SendToolCall(context.Context, tools.RemoteRequest) error {
+	return errors.New("unexpected tool dispatch in fork test")
+}
+
+func TestForkPersistsToolRefsOrderedByEffectiveModelName(t *testing.T) {
+	ctx := testContext(t)
+	registry := tools.NewRegistry()
+	if err := tools.InstallBuiltins(registry); err != nil {
+		t.Fatal(err)
+	}
+	remote := tools.NewRemote(registry, nil)
+	host, err := remote.Attach("z-host", forkRemoteSender{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { remote.Drop(host, "test finished") })
+	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Zulu", LLMName: ptr("Alpha")}}); err != nil {
+		t.Fatal(err)
+	}
+	service, store, root := fileService(t, ctx, Options{Tools: registry})
+	const source = "fork-mixed-tools"
+	seedHistory(t, root, source, `{"tools":["Read","z-host.Zulu"]}`,
+		`{"uuid":"seed","role":"user","content":"retain history"}`)
+	original, err := service.Resume(ctx, source, Override{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch, err := service.Fork(ctx, source, "current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := branch.Session.ID
+	meta, err := store.LoadMetadata(id)
+	want := []string{"z-host.Zulu", "Read"}
+	if err != nil || meta == nil {
+		t.Fatalf("fork metadata: %+v, %v", meta, err)
+	}
+	if !reflect.DeepEqual(value(meta.Tools), want) || !reflect.DeepEqual(value(branch.Session.Metadata.Tools), want) {
+		t.Fatalf("fork tools: disk=%v receipt=%v, want %v", value(meta.Tools), value(branch.Session.Metadata.Tools), want)
+	}
+	if result, err := service.Release(ctx, id); err != nil || !result.Released {
+		t.Fatalf("release fork: %+v, %v", result, err)
+	}
+	cold, err := service.Resume(ctx, id, Override{})
+	if err != nil || !reflect.DeepEqual(cold.Messages, branch.Session.Messages) || len(cold.Messages) != 1 || cold.Messages[0].Text() != "retain history" {
+		t.Fatalf("resumed history: %+v, %v", cold.Messages, err)
+	}
+	if !reflect.DeepEqual(original.Execution.Declarations, branch.Session.Execution.Declarations) || !reflect.DeepEqual(original.Execution.Declarations, cold.Execution.Declarations) {
+		t.Fatalf("tool declarations changed across fork: parent=%v hot=%v cold=%v", original.Execution.Declarations, branch.Session.Execution.Declarations, cold.Execution.Declarations)
 	}
 }
 
