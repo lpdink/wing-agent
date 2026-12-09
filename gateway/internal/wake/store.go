@@ -1,0 +1,167 @@
+package wake
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+const columns = `id, kind, target_session_id, source_session_id, on_events, spec,
+ next_fire_at_ms, remaining_done, prompt, state, fire_count, last_fire_at_ms,
+ last_error, created_at_ms, created_by`
+
+const selectTrigger = "SELECT " + columns + " FROM wake_trigger "
+
+type store struct{ db DB }
+
+func (s store) ready(ctx context.Context) error {
+	if s.db == nil {
+		return ErrUnavailable
+	}
+	return s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+		var exists bool
+		return conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM wake_trigger)").Scan(&exists)
+	})
+}
+
+func scanTrigger(row interface{ Scan(...any) error }) (trigger, error) {
+	var t trigger
+	err := row.Scan(&t.ID, &t.Kind, &t.TargetSessionID, &t.SourceSessionID, &t.OnEvents,
+		&t.Spec, &t.NextFireAtMS, &t.RemainingDone, &t.Prompt, &t.State, &t.FireCount,
+		&t.LastFireAtMS, &t.LastError, &t.CreatedAtMS, &t.CreatedBy)
+	return t, err
+}
+
+func (s store) query(ctx context.Context, where string, args ...any) ([]trigger, error) {
+	if s.db == nil {
+		return nil, ErrUnavailable
+	}
+	var found []trigger
+	err := s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, selectTrigger+where, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			t, err := scanTrigger(rows)
+			if err != nil {
+				return err
+			}
+			found = append(found, t)
+		}
+		return rows.Err()
+	})
+	return found, err
+}
+
+func (s store) get(ctx context.Context, id int64) (trigger, error) {
+	var t trigger
+	err := s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+		var err error
+		t, err = scanTrigger(conn.QueryRowContext(ctx, selectTrigger+"WHERE id = ?", id))
+		return err
+	})
+	return t, err
+}
+
+func (s store) register(ctx context.Context, t trigger, explicitTimes *int64) (trigger, bool, error) {
+	var saved trigger
+	created := false
+	err := s.db.WithTx(ctx, 0, func(tx *sql.Tx) error {
+		if t.Kind == Session {
+			old, err := scanTrigger(tx.QueryRowContext(ctx, selectTrigger+`WHERE state = 'active'
+ AND kind = 'session' AND source_session_id = ? AND target_session_id = ? AND on_events = ?
+ ORDER BY id DESC LIMIT 1`, t.SourceSessionID, t.TargetSessionID, t.OnEvents))
+			if err == nil {
+				saved, err = scanTrigger(tx.QueryRowContext(ctx, `UPDATE wake_trigger
+ SET remaining_done = COALESCE(?, remaining_done), prompt = COALESCE(?, prompt), last_error = NULL
+ WHERE id = ? RETURNING `+columns, explicitTimes, t.Prompt, old.ID))
+				return err
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		created = true
+		var err error
+		saved, err = scanTrigger(tx.QueryRowContext(ctx, `INSERT INTO wake_trigger
+ (kind, target_session_id, source_session_id, on_events, spec, next_fire_at_ms,
+  remaining_done, prompt, created_at_ms, created_by)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING `+columns,
+			t.Kind, t.TargetSessionID, t.SourceSessionID, t.OnEvents, t.Spec, t.NextFireAtMS,
+			t.RemainingDone, t.Prompt, t.CreatedAtMS, t.CreatedBy))
+		return err
+	})
+	return saved, created, err
+}
+
+func (s store) cancel(ctx context.Context, id int64) (bool, error) {
+	if s.db == nil {
+		return false, ErrUnavailable
+	}
+	var canceled bool
+	err := s.db.WithTx(ctx, 0, func(tx *sql.Tx) error {
+		var state string
+		if err := tx.QueryRowContext(ctx, "SELECT state FROM wake_trigger WHERE id = ?", id).Scan(&state); err != nil {
+			return err
+		}
+		if state != Active {
+			return nil
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE wake_trigger SET state = 'canceled', next_fire_at_ms = NULL
+ WHERE id = ? AND state = 'active'`, id)
+		count, err := rowsAffected(result, err)
+		if err == nil && count != 1 {
+			return errors.New("active wake row was not updated")
+		}
+		canceled = count == 1
+		return err
+	})
+	return canceled && err == nil, err
+}
+
+func (s store) update(ctx context.Context, query string, args ...any) (int64, error) {
+	if s.db == nil {
+		return 0, ErrUnavailable
+	}
+	var count int64
+	err := s.db.WithTx(ctx, 0, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, query, args...)
+		count, err = rowsAffected(result, err)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func rowsAffected(result sql.Result, err error) (int64, error) {
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+func (s store) cancelForSession(ctx context.Context, id string) (int64, error) {
+	return s.update(ctx, `UPDATE wake_trigger SET state = 'canceled', next_fire_at_ms = NULL
+ WHERE state = 'active' AND (source_session_id = ? OR target_session_id = ?)`, id, id)
+}
+
+func (s store) recordFire(ctx context.Context, id, ms, decrement int64, next *int64) (int64, error) {
+	return s.update(ctx, `UPDATE wake_trigger SET fire_count = fire_count + 1, last_fire_at_ms = ?1,
+ remaining_done = remaining_done - ?2,
+ next_fire_at_ms = CASE WHEN remaining_done - ?2 <= 0 THEN NULL ELSE ?3 END,
+ state = CASE WHEN remaining_done - ?2 <= 0 THEN 'done' ELSE 'active' END
+ WHERE id = ?4 AND state = 'active'`, ms, decrement, next, id)
+}
+
+func (s store) fail(ctx context.Context, id int64, reason string) (int64, error) {
+	return s.update(ctx, `UPDATE wake_trigger SET state = 'failed', last_error = ?, next_fire_at_ms = NULL
+ WHERE id = ? AND state = 'active'`, reason, id)
+}
+
+func (s store) reschedule(ctx context.Context, id, ms int64) (int64, error) {
+	return s.update(ctx, `UPDATE wake_trigger SET next_fire_at_ms = ? WHERE id = ? AND state = 'active'`, ms, id)
+}
