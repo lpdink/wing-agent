@@ -215,23 +215,12 @@ func (t *Terminal) wait(cmd *exec.Cmd) {
 }
 
 func (t *Terminal) pump() {
-	buf := make([]byte, 64<<10)
+	buf := make([]byte, OutputFrameBytes)
 	for {
 		_ = t.master.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 		n, err := t.master.Read(buf)
 		if n > 0 {
-			data := slices.Clone(buf[:n])
-			t.mu.Lock()
-			t.history.append(data)
-			if t.viewer != nil {
-				select {
-				case t.viewer.output <- data:
-				default:
-					t.viewer.finish(1013, "slow consumer")
-					t.viewer = nil
-				}
-			}
-			t.mu.Unlock()
+			t.appendOutput(slices.Clone(buf[:n]))
 		}
 		if err == nil {
 			continue
@@ -251,8 +240,17 @@ func (t *Terminal) pump() {
 	defer t.mu.Unlock()
 	close(t.pumped)
 	if t.viewer != nil {
-		t.viewer.exit = t.info.Exit
-		close(t.viewer.output)
+		t.viewer.endOutput(t.info.Exit)
+	}
+}
+
+func (t *Terminal) appendOutput(data []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.history.append(data)
+	if v := t.viewer; v != nil && !v.queueOutput(data) {
+		v.finish(1013, "slow consumer")
+		t.viewer = nil
 	}
 }
 

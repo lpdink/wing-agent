@@ -16,7 +16,8 @@ type Attachment struct {
 
 type Viewer struct {
 	term   *Terminal
-	output chan []byte
+	output outputBuffer
+	ready  chan struct{}
 	done   chan struct{}
 	code   int
 	reason string
@@ -35,13 +36,12 @@ func (t *Terminal) Attach(cols, rows int) (*Viewer, Attachment, []byte, error) {
 	if t.viewer != nil {
 		t.viewer.finish(4009, "superseded")
 	}
-	viewer := &Viewer{term: t, output: make(chan []byte, 128), done: make(chan struct{})}
+	viewer := &Viewer{term: t, ready: make(chan struct{}, 1), done: make(chan struct{})}
 	t.viewer = viewer
 	t.resize(cols, rows, false)
 	select {
 	case <-t.pumped:
-		viewer.exit = t.info.Exit
-		close(viewer.output)
+		viewer.endOutput(t.info.Exit)
 	default:
 	}
 	info := Attachment{t.info.ID, t.info.Cols, t.info.Rows, t.info.PID, t.history.truncated}
@@ -123,19 +123,53 @@ func (v *Viewer) Detach() {
 
 func (v *Viewer) finish(code int, reason string) {
 	v.code, v.reason = code, reason
+	v.output = outputBuffer{}
 	close(v.done)
 }
 
-func (v *Viewer) Output() <-chan []byte { return v.output }
+func (v *Viewer) queueOutput(data []byte) bool {
+	if !v.output.push(data) {
+		return false
+	}
+	v.notifyOutput()
+	return true
+}
+
+func (v *Viewer) endOutput(status *ExitStatus) {
+	v.exit = status
+	v.notifyOutput()
+}
+
+func (v *Viewer) notifyOutput() {
+	select {
+	case v.ready <- struct{}{}:
+	default:
+	}
+}
+
+// OutputReady signals pending bytes or an exit. The viewer has a single reader.
+func (v *Viewer) OutputReady() <-chan struct{} { return v.ready }
+
+// ReadOutput copies pending bytes into the writer's frame buffer. An exit is
+// available after all pending bytes have been handed to the writer.
+func (v *Viewer) ReadOutput(dst []byte) (int, *ExitStatus) {
+	v.term.mu.Lock()
+	defer v.term.mu.Unlock()
+	if v.term.viewer != v {
+		return 0, nil
+	}
+	if n := v.output.read(dst); n > 0 {
+		if v.output.size > 0 || v.exit != nil {
+			v.notifyOutput()
+		}
+		return n, nil
+	}
+	return 0, v.exit
+}
+
 func (v *Viewer) Done() <-chan struct{} { return v.done }
 
 func (v *Viewer) CloseStatus() (int, string) {
 	<-v.done
 	return v.code, v.reason
-}
-
-func (v *Viewer) ExitStatus() *ExitStatus {
-	v.term.mu.Lock()
-	defer v.term.mu.Unlock()
-	return v.exit
 }
