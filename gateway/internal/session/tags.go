@@ -1,6 +1,8 @@
 package session
 
 import (
+	"context"
+
 	"slices"
 	"strings"
 	"time"
@@ -78,4 +80,77 @@ func applyTags(meta *storage.Metadata, add, remove []string, now time.Time) (add
 	}
 	meta.Tags, meta.TagMeta = tags, tagMeta
 	return added, removed, nil
+}
+
+// TagResult reports effective tags and their net mutation at one commit point.
+type TagResult struct {
+	Tags    []string                   `json:"tags"`
+	Added   []string                   `json:"added"`
+	Removed []string                   `json:"removed"`
+	TagMeta map[string]storage.TagMeta `json:"tag_meta"`
+}
+
+func cleanTagMeta(meta map[string]storage.TagMeta, tags []string) map[string]storage.TagMeta {
+	result := make(map[string]storage.TagMeta, len(meta))
+	for _, tag := range tags {
+		if value, ok := meta[tag]; ok {
+			result[tag] = value
+		}
+	}
+	return result
+}
+
+func (s *Service) Tags(ctx context.Context, id string, add, remove []string) (TagResult, error) {
+	add, err := normalizeTags(add)
+	if err != nil {
+		return TagResult{}, err
+	}
+	remove, err = normalizeTags(remove)
+	if err != nil {
+		return TagResult{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key, store, err := s.resolveLocked(id)
+	if err != nil {
+		return TagResult{}, err
+	}
+	if owner := s.loaded[key]; owner != nil {
+		return invoke(ctx, owner, func(st *state) (TagResult, error) {
+			if st.closing {
+				return TagResult{}, ErrClosed
+			}
+			return mutateTags(st.managed.metadata, add, remove, func(meta storage.Metadata) error {
+				if err := st.saveMetadata(meta); err != nil {
+					return err
+				}
+				st.changed()
+				return nil
+			})
+		})
+	}
+	meta, err := store.LoadMetadata(key)
+	if err != nil {
+		return TagResult{}, err
+	}
+	return mutateTags(value(meta), add, remove, func(meta storage.Metadata) error {
+		if err := store.SaveMetadata(key, meta); err != nil {
+			return err
+		}
+		s.notifyChange(key)
+		return nil
+	})
+}
+
+func mutateTags(meta storage.Metadata, add, remove []string, save func(storage.Metadata) error) (TagResult, error) {
+	added, removed, err := applyTags(&meta, add, remove, time.Now())
+	if err != nil {
+		return TagResult{}, err
+	}
+	if len(added)+len(removed) != 0 {
+		if err := save(meta); err != nil {
+			return TagResult{}, err
+		}
+	}
+	return TagResult{meta.Tags, added, removed, meta.TagMeta}, nil
 }

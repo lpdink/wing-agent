@@ -73,6 +73,10 @@ func TestWorkspaceHostFiles(t *testing.T) {
 		headers.Get("Content-Disposition") != `inline; filename="linked.html"` {
 		t.Fatalf("byte range (%d): %s %v", status, data, headers)
 	}
+	status, headers, data = request("GET", "read", filepath.Join(base, "linked.html"), "bytes=0-99999999999999999999")
+	if status != 206 || headers.Get("Content-Range") != "bytes 0-4/5" || string(data) != "abcde" {
+		t.Fatalf("oversized range end (%d): %s %v", status, data, headers)
+	}
 	status, headers, data = request("HEAD", "read", filepath.Join(base, "linked.html"), "")
 	if status != 200 || headers.Get("Content-Length") != "5" || headers.Get("Accept-Ranges") != "bytes" || len(data) != 0 {
 		t.Fatalf("HEAD (%d): %v length %d", status, headers, len(data))
@@ -180,21 +184,37 @@ func TestToolRuntimeTransport(t *testing.T) {
 	if hello.ClientID != "remote" || hello.SessionListWatch != 0 || s.Client("remote") != c {
 		t.Fatalf("unexpected tool handshake: %+v", hello)
 	}
-	r, err := http.NewRequest("POST", server.URL+"/api/tools/register",
-		strings.NewReader(`{"tools":[{"name":"echo","params":[{"name":"message","type":"string"}]}]}`))
-	if err != nil {
-		t.Fatal(err)
+	register := func(data string) (int, []byte) {
+		t.Helper()
+		r, err := http.NewRequest("POST", server.URL+"/api/tools/register", strings.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-API-Key", "key")
+		r.Header.Set("X-Client-Id", hello.ClientID)
+		res, err := (&http.Client{Timeout: 5 * time.Second}).Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.StatusCode, body
 	}
-	r.Header.Set("X-API-Key", "key")
-	r.Header.Set("X-Client-Id", hello.ClientID)
-	res, err := (&http.Client{Timeout: 5 * time.Second}).Do(r)
-	if err != nil {
-		t.Fatal(err)
+	for _, invalid := range []string{
+		`{"tools":[{"name":"echo","params":[{"type":"string"}]}]}`,
+		`{"tools":[{"name":"echo","params":null}]}`,
+		`{"tools":[{"name":"echo","description":null}]}`,
+	} {
+		if status, body := register(invalid); status != 422 || len(p.registered) != 0 {
+			t.Fatalf("invalid registration reached tool port: %d %s", status, body)
+		}
 	}
-	body, err := io.ReadAll(res.Body)
-	res.Body.Close()
-	if err != nil || res.StatusCode != 200 || string(body) != `{"ok":true,"registered":["remote.echo"]}` {
-		t.Fatalf("register %d: %s (%v)", res.StatusCode, body, err)
+	if status, body := register(`{"tools":[{"name":"echo","params":[{"name":"message","type":"string"}]}]}`); status != 200 || string(body) != `{"ok":true,"registered":["remote.echo"]}` {
+		t.Fatalf("register %d: %s", status, body)
 	}
 	if got := <-p.registered; got[0].Params[0].Name != "message" {
 		t.Fatalf("incorrect registration: %+v", got)

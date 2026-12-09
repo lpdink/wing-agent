@@ -50,22 +50,28 @@ type listState struct {
 	generation int64
 	seq        int64
 	visible    map[string]struct{}
+	revision   uint64
 }
 
 type listWatch struct {
-	mu      sync.Mutex
-	source  SessionListSource
-	states  map[*Client]*listState
-	active  int
-	pending []string
-	seen    map[string]bool
-	archive bool
-	timer   *time.Timer
-	epoch   uint64
+	mu          sync.Mutex
+	ctx         context.Context
+	cancel      context.CancelFunc
+	source      SessionListSource
+	states      map[*Client]*listState
+	active      int
+	pending     []string
+	seen        map[string]bool
+	archive     bool
+	timer       *time.Timer
+	epoch       uint64
+	revision    uint64
+	flushCancel context.CancelFunc
 }
 
 func newListWatch(source SessionListSource) *listWatch {
-	return &listWatch{source: source, states: make(map[*Client]*listState), seen: make(map[string]bool)}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &listWatch{ctx: ctx, cancel: cancel, source: source, states: make(map[*Client]*listState), seen: make(map[string]bool)}
 }
 
 func (l *listWatch) attach(c *Client) string {
@@ -85,12 +91,24 @@ func (l *listWatch) detach(c *Client) {
 	}
 }
 
+func (l *listWatch) close() {
+	l.cancel()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.clearPending()
+}
+
 func (l *listWatch) clearPending() {
 	if l.timer != nil {
 		l.timer.Stop()
 		l.timer = nil
 	}
+	if l.flushCancel != nil {
+		l.flushCancel()
+		l.flushCancel = nil
+	}
 	l.epoch++
+	l.revision++
 	l.pending = nil
 	clear(l.seen)
 	l.archive = false
@@ -152,40 +170,68 @@ func (s *Server) listSubscription(subscribe bool) http.HandlerFunc {
 }
 
 func (l *listWatch) subscription(ctx context.Context, c *Client, generation int64, token string, subscribe bool) (any, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	for {
+		l.mu.Lock()
+		state, err := l.authorize(c, token)
+		if err != nil {
+			l.mu.Unlock()
+			return nil, err
+		}
+		if !subscribe {
+			l.unsubscribe(state, generation)
+			l.mu.Unlock()
+			return OK{true}, nil
+		}
+		if generation <= state.generation {
+			l.mu.Unlock()
+			return nil, &Error{Status: 409, Detail: "session list generation is obsolete"}
+		}
+		revision := l.revision
+		l.mu.Unlock()
+
+		rows, err := l.source.ListRows(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		result := make([]SessionListRow, len(rows))
+		visible := make(map[string]struct{}, len(rows))
+		for i, row := range rows {
+			visible[row.ID] = struct{}{}
+			result[i] = normalizeRow(row)
+		}
+		l.mu.Lock()
+		// Changes racing the snapshot must be reflected by the snapshot or
+		// published after it. Retry if a notification crossed the source read.
+		if l.revision != revision || l.states[c] != state || c.ctx.Err() != nil || generation <= state.generation {
+			l.mu.Unlock()
+			continue
+		}
+		if state.visible == nil {
+			l.active++
+		}
+		state.generation, state.seq, state.revision = generation, 0, revision
+		state.visible = visible
+		l.mu.Unlock()
+		return SessionListSnapshot{Generation: generation, Sessions: result}, nil
+	}
+}
+
+func (l *listWatch) authorize(c *Client, token string) (*listState, error) {
 	state := l.states[c]
-	if state == nil || c.ctx.Err() != nil {
+	if state == nil || c.ctx.Err() != nil || l.ctx.Err() != nil {
 		return nil, &Error{Status: 400, Detail: "client is not connected for session list events"}
 	}
 	if subtle.ConstantTimeCompare([]byte(token), []byte(state.token)) != 1 {
 		return nil, &Error{Status: 403, Detail: "invalid session list subscription token"}
 	}
-	if !subscribe {
-		l.unsubscribe(state, generation)
-		return OK{true}, nil
-	}
-	if generation <= state.generation {
-		return nil, &Error{Status: 409, Detail: "session list generation is obsolete"}
-	}
-	rows, err := l.source.ListRows(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if c.ctx.Err() != nil {
-		return nil, &Error{Status: 400, Detail: "client is not connected for session list events"}
-	}
-	result := make([]SessionListRow, len(rows))
-	if state.visible == nil {
-		l.active++
-	}
-	state.generation, state.seq = generation, 0
-	state.visible = make(map[string]struct{}, len(rows))
-	for i, row := range rows {
-		state.visible[row.ID] = struct{}{}
-		result[i] = normalizeRow(row)
-	}
-	return SessionListSnapshot{Generation: generation, Sessions: result}, nil
+	return state, nil
 }
 
 func normalizeRow(row SessionListRow) SessionListRow {
@@ -224,7 +270,8 @@ func (s *Server) ResetSessionList() {
 func (l *listWatch) changed(id string, archive bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.active == 0 {
+	l.revision++
+	if l.active == 0 || l.ctx.Err() != nil {
 		return
 	}
 	if archive {
@@ -237,7 +284,7 @@ func (l *listWatch) changed(id string, archive bool) {
 }
 
 func (l *listWatch) schedule(delay time.Duration) {
-	if l.timer == nil {
+	if l.timer == nil && l.flushCancel == nil {
 		epoch := l.epoch
 		l.timer = time.AfterFunc(delay, func() { l.flush(epoch) })
 	}
@@ -260,33 +307,40 @@ type SessionListReset struct {
 
 func (l *listWatch) flush(epoch uint64) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if epoch != l.epoch {
+	if epoch != l.epoch || l.ctx.Err() != nil {
+		l.mu.Unlock()
 		return
 	}
 	l.timer = nil
+	ctx, cancel := context.WithCancel(l.ctx)
+	l.flushCancel = cancel
+	defer cancel()
 	n := min(len(l.pending), listBatchRows)
-	upsert := make([]SessionListRow, 0, n)
-	remove := make([]string, 0, n)
-	for _, id := range l.pending[:n] {
+	ids := append([]string(nil), l.pending[:n]...)
+	for _, id := range ids {
 		delete(l.seen, id)
-		row, err := l.source.ListRow(context.Background(), id)
-		if err != nil || (row != nil && row.ID != id) {
-			l.reset()
-			return
-		}
-		if row == nil {
-			remove = append(remove, id)
-		} else {
-			upsert = append(upsert, normalizeRow(*row))
-		}
 	}
 	clear(l.pending[:n])
 	l.pending = l.pending[n:]
-	archive := l.archive
+	archive, revision := l.archive, l.revision
 	l.archive = false
+	l.mu.Unlock()
+
+	upsert, remove, ok := l.projectRows(ctx, ids)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if epoch != l.epoch || l.ctx.Err() != nil {
+		return
+	}
+	l.flushCancel = nil
+	if !ok {
+		l.reset()
+		return
+	}
 	for c, state := range l.states {
-		if state.visible == nil {
+		// A snapshot published after this batch began already covers its changes.
+		if state.visible == nil || state.revision >= revision {
 			continue
 		}
 		removed := make([]string, 0, len(remove))
@@ -309,9 +363,26 @@ func (l *listWatch) flush(epoch uint64) {
 			state.visible[row.ID] = struct{}{}
 		}
 	}
-	if l.active > 0 && len(l.pending) > 0 {
+	if l.active > 0 && (len(l.pending) > 0 || l.archive) {
 		l.schedule(0)
 	}
+}
+
+func (l *listWatch) projectRows(ctx context.Context, ids []string) ([]SessionListRow, []string, bool) {
+	upsert := make([]SessionListRow, 0, len(ids))
+	remove := make([]string, 0, len(ids))
+	for _, id := range ids {
+		row, err := l.source.ListRow(ctx, id)
+		if err != nil || ctx.Err() != nil || (row != nil && row.ID != id) {
+			return nil, nil, false
+		}
+		if row == nil {
+			remove = append(remove, id)
+		} else {
+			upsert = append(upsert, normalizeRow(*row))
+		}
+	}
+	return upsert, remove, true
 }
 
 func sendListChanges(c *Client, state *listState, upsert []SessionListRow, remove []string, archive bool) bool {

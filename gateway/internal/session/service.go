@@ -47,15 +47,19 @@ type Backend interface {
 // Options supplies process-scoped dependencies. Callbacks run at the owner’s
 // commit point and must enqueue their work without reentering the service.
 type Options struct {
-	File          Backend
-	Config        func() *settings.Config
-	Tools         *tools.Registry
-	Run           RunTurn
-	ExpandInput   func(string) (string, error)
-	OnEvent       func(Event)
-	OnMaterialize func(string, storage.Metadata)
-	OnChange      func(string)
-	OnArchive     func(string)
+	File             Backend
+	Config           func() *settings.Config
+	Tools            *tools.Registry
+	Run              RunTurn
+	ExpandInput      func(string) (string, error)
+	OnEvent          func(Event)
+	OnMaterialize    func(string, storage.Metadata)
+	OnChange         func(string)
+	OnArchive        func(string)
+	OnArchiveChanged func()
+	Summarize        Summarize
+	OnCompact        func(CompactRequest, Summary)
+	InterruptWait    time.Duration
 }
 
 // Service owns the registry of loaded sessions and its memory backend.
@@ -372,6 +376,9 @@ func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, se
 		}
 		events = append(events, Event{Type: "session_init", SessionID: owner.id, Data: snapshot},
 			Event{Type: "context_stats", SessionID: owner.id, Data: snapshot})
+		for i := range events {
+			events[i] = stampEvent(events[i])
+		}
 		return send(events...)
 	}, send)
 }
@@ -451,13 +458,19 @@ func (s *Service) Close(ctx context.Context) error {
 
 func (st *state) willRunAgain() bool { return st.active != nil || len(st.inbox.queued) > 0 }
 
-func (st *state) materialize(touch bool) error {
+func (st *state) materialize(touch bool, content ...string) error {
 	m := st.managed
 	if m.materialized && !touch {
 		return nil
 	}
 	meta := m.metadata
-	meta.LastInteraction = ptr(stamp(time.Now()))
+	if touch {
+		if meta.SessionName == nil && len(content) != 0 && content[0] != "" {
+			title := []rune(content[0])
+			meta.SessionName = ptr(string(title[:min(100, len(title))]))
+		}
+		meta.LastInteraction = ptr(stamp(time.Now()))
+	}
 	if err := m.store.SaveMetadata(m.id, meta); err != nil {
 		return err
 	}
@@ -471,8 +484,8 @@ func (st *state) materialize(touch bool) error {
 }
 
 func (st *state) changed() {
-	if st.managed != nil && st.managed.service.options.OnChange != nil {
-		st.managed.service.options.OnChange(st.managed.id)
+	if st.managed != nil && st.managed.materialized {
+		st.managed.service.notifyChange(st.managed.id)
 	}
 }
 

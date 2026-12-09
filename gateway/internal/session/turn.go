@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -86,7 +87,7 @@ func (t *Turn) commitInputs(ctx context.Context, batch []Input, start bool) erro
 			st.inbox.restoreBatch()
 		}
 	}
-	return t.append(ctx, messages, committed, failed)
+	return t.append(ctx, messages, true, committed, failed)
 }
 
 // Commit appends assistant and tool messages together in model call order.
@@ -94,16 +95,18 @@ func (t *Turn) Commit(ctx context.Context, messages []conversation.Message) erro
 	if len(messages) == 0 {
 		return nil
 	}
-	return t.append(ctx, slices.Clone(messages), func(st *state, _ string) { st.uncommitted = nil }, nil)
+	return t.append(ctx, slices.Clone(messages), false, func(st *state, _ string) { st.clearUncommitted() }, nil)
 }
 
 func (t *Turn) append(
 	ctx context.Context,
 	messages []conversation.Message,
+	input bool,
 	committed func(*state, string),
 	failed func(*state, error),
 ) error {
 	var plan conversation.HistoryPlan
+	var pending *conversation.PendingCompact
 	err := t.update(ctx, func(st *state) error {
 		if st.writing {
 			return errCommitInFlight
@@ -116,7 +119,13 @@ func (t *Turn) append(
 			nodes = append(nodes, conversation.Node{Message: &messages[index]})
 		}
 		var err error
-		plan, err = st.chain.PlanAppend(nodes, messageID, stamp(time.Now()))
+		now := stamp(time.Now())
+		if input && st.managed != nil && st.compactDecision(&messages[0]).ApplyPending {
+			pending = st.pendingCompact
+			plan, err = st.chain.PlanPendingCompact(*pending, &messages[0], messageID, now)
+		} else {
+			plan, err = st.chain.PlanAppend(nodes, messageID, now)
+		}
 		if err != nil {
 			return err
 		}
@@ -134,6 +143,7 @@ func (t *Turn) append(
 			}
 		}
 		st.writing = true
+		st.writeDone = make(chan struct{})
 		return nil
 	})
 	if err != nil {
@@ -151,6 +161,8 @@ func (t *Turn) append(
 	}
 	return t.update(settlement, func(st *state) error {
 		st.writing = false
+		close(st.writeDone)
+		st.writeDone = nil
 		if appendErr == nil {
 			appendErr = st.chain.Apply(plan)
 		}
@@ -164,21 +176,63 @@ func (t *Turn) append(
 			return appendErr
 		}
 		committed(st, plan.Tip())
+		if pending != nil {
+			st.appliedPending(t.RequestID, *pending)
+		}
 		return nil
 	})
 }
 
 // Emit publishes a live turn event, rejecting frames from stale executions.
 func (t *Turn) Emit(ctx context.Context, kind string, data any) error {
-	return t.update(ctx, func(st *state) error { st.publish(t.event(kind, data)); return nil })
+	return t.update(ctx, func(st *state) error {
+		event := t.event(kind, data)
+		if kind == "tool_execution_timing" {
+			st.observeToolTiming(event)
+		}
+		st.publish(event)
+		return nil
+	})
 }
 
-// EmitBlocks updates the snapshot and emits delta events in the same operation.
+// PendingTool is a provider tool call whose argument stream is still open.
+type PendingTool struct {
+	ID           string `json:"tool_call_id"`
+	Name         string `json:"tool_name"`
+	ArgsFragment string `json:"args_fragment"`
+}
+
+// ToolTiming is the last timing sample for a tool in the uncommitted batch.
+type ToolTiming struct {
+	ElapsedMS      int64    `json:"elapsed_ms"`
+	Running        bool     `json:"running"`
+	TimeoutSeconds *float64 `json:"timeout_secs"`
+}
+
+func (st *state) observeToolTiming(event Event) {
+	wire := event.Wire()
+	var id string
+	var timing ToolTiming
+	if json.Unmarshal(wire["tool_call_id"], &id) == nil && json.Unmarshal(wire["timing"], &timing) == nil {
+		if st.toolTimings == nil {
+			st.toolTimings = make(map[string]ToolTiming)
+		}
+		st.toolTimings[id] = timing
+	}
+}
+
+// EmitBlocks updates the assistant snapshot and emits delta events together.
 func (t *Turn) EmitBlocks(ctx context.Context, blocks []conversation.Block, events ...Event) error {
+	return t.EmitStream(ctx, blocks, nil, events...)
+}
+
+// EmitStream commits a single cut of the assistant and in-flight tool stream.
+func (t *Turn) EmitStream(ctx context.Context, blocks []conversation.Block, pending []PendingTool, events ...Event) error {
 	return t.update(ctx, func(st *state) error {
 		st.uncommitted = slices.Clone(blocks)
+		st.uncommittedTools = slices.Clone(pending)
 		for index := range events {
-			events[index].SessionID = t.session.id
+			events[index].SessionID = t.SessionID()
 			events[index].RequestID = t.RequestID
 		}
 		st.publish(events...)

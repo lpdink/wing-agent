@@ -1,14 +1,17 @@
 package httpapi
 
 import (
+	_ "embed"
+	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
 func (s *Server) registerDocs() {
-	s.router.HandleFunc(http.MethodGet, "/openapi.json", s.openapi)
-	s.router.HandleFunc(http.MethodHead, "/openapi.json", s.openapi)
+	s.router.HandleFunc(http.MethodGet, "/openapi.json", s.serveOpenAPI)
+	s.router.HandleFunc(http.MethodHead, "/openapi.json", s.serveOpenAPI)
 	for _, page := range []struct{ path, html string }{
 		{"/docs", swaggerUI}, {"/docs/oauth2-redirect", swaggerOAuth}, {"/redoc", redocUI},
 	} {
@@ -21,29 +24,55 @@ func (s *Server) registerDocs() {
 	}
 }
 
-func (s *Server) openapi(w http.ResponseWriter, _ *http.Request) {
-	type operation struct {
-		Responses map[string]map[string]string `json:"responses"`
+// Generated from the public FastAPI route definitions and protocol models.
+// Only methods registered on this server appear in the served paths.
+//
+//go:embed openapi.json
+var gatewayOpenAPI []byte
+
+func (s *Server) buildOpenAPI() []byte {
+	var document struct {
+		OpenAPI    string                                `json:"openapi"`
+		Info       json.RawMessage                       `json:"info"`
+		Servers    json.RawMessage                       `json:"servers"`
+		Tags       json.RawMessage                       `json:"tags"`
+		Paths      map[string]map[string]json.RawMessage `json:"paths"`
+		Components json.RawMessage                       `json:"components"`
 	}
-	paths := make(map[string]map[string]operation)
+	if err := json.Unmarshal(gatewayOpenAPI, &document); err != nil {
+		panic(err)
+	}
+	knownPaths := document.Paths
+	document.Paths = make(map[string]map[string]json.RawMessage)
 	for path, methods := range s.router.routes {
 		if !strings.HasPrefix(path, "/api/") {
 			continue
 		}
-		paths[path] = make(map[string]operation)
-		for _, method := range methods {
-			paths[path][strings.ToLower(method.method)] = operation{map[string]map[string]string{
-				"200": {"description": "Successful Response"},
-			}}
+		operations := make(map[string]json.RawMessage, len(methods))
+		for _, route := range methods {
+			method := strings.ToLower(route.method)
+			operation := route.openapi
+			if operation == nil {
+				operation = knownPaths[path][method]
+			}
+			if operation == nil {
+				operation = json.RawMessage(`{"responses":{"200":{"description":"Successful Response"}}}`)
+			}
+			operations[method] = operation
 		}
+		document.Paths[path] = operations
 	}
-	WriteJSON(w, 200, struct {
-		OpenAPI string                          `json:"openapi"`
-		Info    map[string]string               `json:"info"`
-		Paths   map[string]map[string]operation `json:"paths"`
-		Servers []map[string]string             `json:"servers"`
-	}{"3.1.0", map[string]string{"title": "Wing Gateway API", "version": "0.1.0"}, paths,
-		[]map[string]string{{"url": "http://127.0.0.1:32523", "description": "Local development"}}})
+	return mustEncode(document)
+}
+
+func (s *Server) serveOpenAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(len(s.openapi)))
+		w.WriteHeader(200)
+		return
+	}
+	_, _ = w.Write(s.openapi)
 }
 
 const swaggerUI = `<!doctype html><html lang="en"><head><meta charset="utf-8">
