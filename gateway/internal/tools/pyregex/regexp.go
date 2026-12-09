@@ -13,6 +13,7 @@ import (
 // shell process budget, which begins only after permission is established.
 const MatchTimeout = 250 * time.Millisecond
 
+//lint:ignore ST1005 Python is a proper noun.
 var ErrMatchTimeout = errors.New("Python regex search timed out")
 
 // Regexp is an immutable compiled Python string pattern.

@@ -254,6 +254,7 @@ func (r *Registry) registerLocked(namespace string, bindings []Binding) error {
 	current := r.namespaces[namespace]
 	for _, b := range bindings {
 		if _, ok := current[b.entry.Name]; ok {
+			//lint:ignore ST1005 Preserve the remote tool registration error asserted by SDK probes.
 			return fmt.Errorf("Tool '%s' already registered in namespace '%s'", b.entry.Name, namespace)
 		}
 	}

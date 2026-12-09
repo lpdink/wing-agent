@@ -195,6 +195,7 @@ func UploadImageRef(data []byte, maxBytes int64, name string) (conversation.Medi
 	width, height, ok := ImageDimensions(data, mime)
 	if !ok {
 		if IsAppleCgBIPNG(data) {
+			//lint:ignore ST1005 Preserve the Python gateway's upload error detail.
 			return ref, fmt.Errorf("Apple CgBI PNG variant — dimensions cannot be read (non-standard layout: the CgBI chunk precedes IHDR; the file itself is valid). Convert it first, e.g.: sips -s format png <file> --out <file>.png")
 		}
 		return ref, fmt.Errorf("cannot read %s image dimensions (header truncated or corrupt)", ImageMIMELabel(mime))
