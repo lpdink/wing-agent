@@ -2,89 +2,154 @@ package wake
 
 import (
 	"context"
-	"crypto/rand"
-	"database/sql"
 	"errors"
-	"fmt"
 	"maps"
-	"slices"
-	"strings"
+	"sync/atomic"
 	"time"
 )
 
-const minTick = 10 * time.Millisecond
+const (
+	minTick          = 10 * time.Millisecond
+	maxDispatch      = 16
+	maxTimerDispatch = maxDispatch / 2
+	maxLiveFacts     = 1024
+	implicitShutdown = 15 * time.Second
+)
 
 type observed struct {
 	source, kind, envelope string
+	requestID              string
 	willRunAgain           bool
+	sequence               uint64
 }
 
 type worker struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	done        chan struct{}
-	queue       []observed     // guarded by Service.mu
-	pendingDone map[string]int // guarded by Service.mu
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	err        error          // published by closing done
+	stopping   bool           // guarded by Service.mu
+	queue      []observed     // guarded by Service.mu
+	queuedDone map[string]int // guarded by Service.mu
+	facts      int            // guarded by Service.mu
+	rejected   int            // guarded by Service.mu
 }
 
-// Start starts recovery and live dispatch. Pass the application lifetime
-// context and call before accepting requests or publishing live events.
-func (s *Service) Start(ctx context.Context) {
+// Start starts recovery and live dispatch before app publishes events.
+func (s *Service) Start(root context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.run != nil || ctx.Err() != nil {
+	if s.run != nil || root.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	w := &worker{ctx: ctx, cancel: cancel, done: make(chan struct{}), pendingDone: make(map[string]int)}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(root))
+	w := &worker{ctx: ctx, cancel: cancel, done: make(chan struct{}), queuedDone: make(map[string]int)}
 	s.run = w
-	go s.runWorker(w, s.clock().UnixMilli())
+	s.lastStopErr = nil
+	startedAt := s.clock().UnixMilli()
+	stopRoot := context.AfterFunc(root, func() {
+		s.drain(w)
+		timer := time.NewTimer(implicitShutdown)
+		defer timer.Stop()
+		select {
+		case <-w.done:
+		case <-timer.C:
+			w.cancel()
+		}
+	})
+	go func() {
+		defer stopRoot()
+		s.runWorker(w, startedAt)
+	}()
 }
 
-// Stop cancels outstanding dispatch and waits for the worker. A successful
-// acceptance already returned by Post is accounted for before it stops.
+// Stop closes observation admission, stops scheduling new timers, and drains
+// accepted live events while the session and SQLite ports remain available.
+// When ctx expires it cancels outstanding Post calls. Call Stop again to join
+// their settlement before closing dependencies after a timeout.
 func (s *Service) Stop(ctx context.Context) error {
 	s.mu.Lock()
-	w := s.run
-	if w != nil {
-		w.cancel()
-	}
+	w, lastErr := s.run, s.lastStopErr
 	s.mu.Unlock()
 	if w == nil {
-		return nil
+		return lastErr
 	}
+	s.drain(w)
 	select {
 	case <-w.done:
-		return nil
+		return w.err
 	case <-ctx.Done():
+		w.cancel()
 		return ctx.Err()
 	}
 }
 
-// ObserveTurnResult accepts only live turn_result facts, including error
-// results. The session owner must publish its settled run state first.
-func (s *Service) ObserveTurnResult(e TurnResult) {
-	s.observe(observed{source: e.SessionID, kind: Done, envelope: doneEnvelope(e), willRunAgain: e.WillRunAgain})
-}
-
-// ObserveAsk accepts live ask facts. Ask settlement and historical replay do
-// not call either observation method.
-func (s *Service) ObserveAsk(e Ask) {
-	s.observe(observed{source: e.SessionID, kind: "ask", envelope: askEnvelope(e)})
-}
-
-func (s *Service) observe(event observed) {
-	if event.source == "" {
-		return
-	}
+func (s *Service) drain(w *worker) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if w := s.run; w != nil && w.ctx.Err() == nil {
-		w.queue = append(w.queue, event)
-		if event.kind == Done && !event.willRunAgain {
-			w.pendingDone[event.source]++
-		}
+	w.stopping = true
+	s.notify()
+}
+
+func (s *Service) draining(w *worker) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return w.stopping
+}
+
+// ObserveTurnResult accepts live turn_result facts after run-state publication.
+// False indicates admission is closed or the live backlog is full.
+func (s *Service) ObserveTurnResult(e TurnResult) bool {
+	return s.observe(observed{source: e.SessionID, kind: Done, envelope: doneEnvelope(e), willRunAgain: e.WillRunAgain, requestID: e.RequestID})
+}
+
+// ObserveAsk accepts live asks. Settlement and replay bypass observation.
+// False indicates admission is closed or the live backlog is full.
+func (s *Service) ObserveAsk(e Ask) bool {
+	return s.observe(observed{source: e.SessionID, kind: "ask", envelope: askEnvelope(e)})
+}
+
+func (s *Service) observe(events ...observed) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.run
+	if w == nil || w.stopping || w.ctx.Err() != nil {
+		return false
+	}
+	if len(events)+w.facts > maxLiveFacts {
+		w.rejected += len(events)
 		s.notify()
+		return false
+	}
+	for _, e := range events {
+		if e.source == "" {
+			continue
+		}
+		e.sequence = s.sequence.Add(1)
+		w.queue = append(w.queue, e)
+		w.facts++
+		if e.kind == Done && !e.willRunAgain {
+			w.queuedDone[e.source]++
+		}
+	}
+	s.notify()
+	return true
+}
+
+func (s *Service) releaseFact(w *worker) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w.facts--
+}
+
+func (s *Service) reportRejected(w *worker) {
+	s.mu.Lock()
+	rejected := w.rejected
+	w.rejected = 0
+	s.mu.Unlock()
+	if rejected > 0 {
+		s.counters.dispatchFailed.Add(uint64(rejected))
+		s.log.Warn("wake: live observation backlog full", "rejected", rejected)
 	}
 }
 
@@ -103,11 +168,7 @@ func (s *Service) pop(w *worker) (observed, bool) {
 	}
 	e := w.queue[0]
 	if e.kind == Done && !e.willRunAgain {
-		if w.pendingDone[e.source] == 1 {
-			delete(w.pendingDone, e.source)
-		} else {
-			w.pendingDone[e.source]--
-		}
+		decrementPending(w.queuedDone, e.source)
 	}
 	w.queue[0] = observed{}
 	w.queue = w.queue[1:]
@@ -117,68 +178,276 @@ func (s *Service) pop(w *worker) (observed, bool) {
 	return e, true
 }
 
+func decrementPending(counts map[string]int, source string) {
+	if counts[source] <= 1 {
+		delete(counts, source)
+	} else {
+		counts[source]--
+	}
+}
+
+func (s *Service) stalledSnapshot() map[int64]struct{} {
+	s.writesMu.Lock()
+	defer s.writesMu.Unlock()
+	return maps.Clone(s.stalled)
+}
+
+type attempt struct {
+	id, cutoff      int64
+	target          string
+	requestID       string
+	accepted        *atomic.Bool
+	timer, recovery bool
+	event           observed
+}
+
+type completion struct {
+	attempt        attempt
+	acceptedTarget string
+	unsettled      error
+}
+
+type deferredDone struct {
+	event           observed
+	upstreamTargets map[string]bool
+}
+
+// dispatchQueue belongs to the coordinator. Busy IDs serialize each trigger
+// and a busy fact keeps its subscription fanout in the original ID order.
+type dispatchQueue struct {
+	pending      []attempt
+	activeTimers int
+	busyIDs      map[int64]attempt
+	busyFacts    map[uint64]bool
+	factAttempts map[uint64]int
+	timers       map[int64]struct{}
+	pendingDone  map[string]int
+	deferred     map[string]deferredDone
+	completed    chan completion
+}
+
+func newDispatchQueue() *dispatchQueue {
+	return &dispatchQueue{
+		busyIDs: make(map[int64]attempt), busyFacts: make(map[uint64]bool), factAttempts: make(map[uint64]int), timers: make(map[int64]struct{}),
+		pendingDone: make(map[string]int), deferred: make(map[string]deferredDone), completed: make(chan completion, maxDispatch),
+	}
+}
+
+func (d *dispatchQueue) add(a attempt) {
+	d.pending = append(d.pending, a)
+	if a.timer {
+		d.timers[a.id] = struct{}{}
+	} else {
+		d.factAttempts[a.event.sequence]++
+		if a.event.kind == Done {
+			d.pendingDone[a.event.source]++
+		}
+	}
+}
+
+func (d *dispatchQueue) launch(s *Service, w *worker, stopping bool) {
+	remaining := d.pending[:0]
+	blockedIDs := make(map[int64]bool)
+	blockedFacts := make(map[uint64]bool)
+	for _, a := range d.pending {
+		if stopping && a.timer {
+			delete(d.timers, a.id)
+			continue
+		}
+		kindFull := a.timer && d.activeTimers >= maxTimerDispatch ||
+			!a.timer && len(d.busyIDs)-d.activeTimers >= maxDispatch-maxTimerDispatch
+		_, busy := d.busyIDs[a.id]
+		if kindFull || busy || blockedIDs[a.id] || d.busyFacts[a.event.sequence] || blockedFacts[a.event.sequence] {
+			blockedIDs[a.id] = true
+			if !a.timer {
+				blockedFacts[a.event.sequence] = true
+			}
+			remaining = append(remaining, a)
+			continue
+		}
+		a.requestID = newRequestID()
+		a.accepted = new(atomic.Bool)
+		d.busyIDs[a.id] = a
+		if a.timer {
+			d.activeTimers++
+		} else {
+			d.busyFacts[a.event.sequence] = true
+		}
+		go func() {
+			d.completed <- s.execute(w.ctx, a)
+		}()
+	}
+	clear(d.pending[len(remaining):])
+	d.pending = remaining
+}
+
+func (d *dispatchQueue) finish(s *Service, w *worker, c completion) {
+	a := c.attempt
+	delete(d.busyIDs, a.id)
+	delete(d.busyFacts, a.event.sequence)
+	if a.timer {
+		d.activeTimers--
+		delete(d.timers, a.id)
+	} else {
+		if a.event.kind == Done {
+			decrementPending(d.pendingDone, a.event.source)
+		}
+		sequence := a.event.sequence
+		if d.factAttempts[sequence] <= 1 {
+			delete(d.factAttempts, sequence)
+			s.releaseFact(w)
+		} else {
+			d.factAttempts[sequence]--
+		}
+	}
+	if c.acceptedTarget != "" {
+		for source, held := range d.deferred {
+			if held.upstreamTargets[c.acceptedTarget] && held.event.requestID != a.requestID {
+				// Acceptance will drive the held branch to another settle.
+				delete(d.deferred, source)
+				s.releaseFact(w)
+			}
+		}
+	}
+}
+
 func (s *Service) runWorker(w *worker, startedAt int64) {
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		w.cancel()
 		s.run = nil
+		s.lastStopErr = w.err
 		close(w.done)
 	}()
-	ctx := w.ctx
-	if err := s.store.ready(ctx); err != nil {
-		if ctx.Err() == nil {
-			s.log.Error("wake disabled: wing.db unavailable", "error", err)
+	if !s.readyWorker(w) {
+		s.mu.Lock()
+		queued := len(w.queue)
+		s.mu.Unlock()
+		if queued > 0 {
+			w.err = ErrUnsettled
+			s.log.Warn("wake: shutdown before storage became ready", "observations", queued)
 		}
 		return
 	}
-	s.log.Info("wake service installed")
-	for ctx.Err() == nil {
-		ids, _, err := s.store.timerSchedule(ctx, startedAt, s.stalledSnapshot())
-		if err == nil {
-			for _, id := range ids {
-				s.fireTimer(ctx, id, startedAt, true)
+	d := newDispatchQueue()
+	var recovering = true
+	timerDirty := true
+	var deadline *int64
+	var retryAt time.Time
+	for w.ctx.Err() == nil {
+		s.reportRejected(w)
+		select {
+		case c := <-d.completed:
+			d.finish(s, w, c)
+			s.noteSettlement(w, c)
+			timerDirty = true
+		default:
+		}
+		stopping := s.draining(w)
+		if !stopping && timerDirty && !time.Now().Before(retryAt) {
+			var err error
+			var recoveryFinished bool
+			deadline, recoveryFinished, err = s.scheduleTimers(w.ctx, d, startedAt, recovering)
+			if err != nil {
+				if w.ctx.Err() == nil {
+					s.counters.dispatchFailed.Add(1)
+					s.log.Warn("wake: could not read timers", "error", err)
+				}
+				retryAt = time.Now().Add(time.Second)
+			} else {
+				timerDirty = recovering && recoveryFinished
+				if recoveryFinished {
+					recovering = false
+				}
+				retryAt = time.Time{}
 			}
-			break
 		}
-		if ctx.Err() == nil {
-			s.counters.dispatchFailed.Add(1)
-			s.log.Error("wake: startup recovery failed", "error", err)
+		event, hasEvent := s.pop(w)
+		if hasEvent {
+			s.planEvent(w, d, event)
 		}
-		s.wait(ctx, time.Second)
-	}
-	for ctx.Err() == nil {
-		now := s.clock()
-		ids, next, err := s.store.timerSchedule(ctx, now.UnixMilli(), s.stalledSnapshot())
-		if err != nil && ctx.Err() == nil {
-			s.counters.dispatchFailed.Add(1)
-			s.log.Warn("wake: could not read timers", "error", err)
-		}
-		if err == nil {
-			for _, id := range ids {
-				s.fireTimer(ctx, id, now.UnixMilli(), false)
-			}
-		}
-		if e, ok := s.pop(w); ok {
-			s.dispatch(ctx, e)
+		s.reconsiderDeferred(w, d)
+		d.launch(s, w, stopping)
+		if hasEvent || (!stopping && timerDirty && retryAt.IsZero()) {
 			continue
 		}
-		var delay time.Duration
-		switch {
-		case err != nil:
-			delay = time.Second
-		case len(ids) > 0:
-			// Firing can introduce a deadline before any of the future rows
-			// from the scan. Re-read the schedule before deriving the wait.
-			delay = minTick
-		case next != nil:
-			delay = max(minTick, time.UnixMilli(*next).Sub(s.clock()))
+		if stopping && len(d.busyIDs) == 0 && len(d.pending) == 0 {
+			return
 		}
-		s.wait(ctx, delay)
+		var delay time.Duration
+		if !stopping {
+			switch {
+			case !retryAt.IsZero():
+				delay = max(minTick, time.Until(retryAt))
+			case deadline != nil:
+				delay = max(minTick, time.UnixMilli(*deadline).Sub(s.clock()))
+			}
+		}
+		if c, ok := s.wait(w.ctx, d.completed, delay); ok {
+			d.finish(s, w, c)
+			s.noteSettlement(w, c)
+		}
+		timerDirty = true
+	}
+	s.mu.Lock()
+	queued := len(w.queue)
+	s.mu.Unlock()
+	if queued+len(d.pending)+len(d.deferred) > 0 {
+		s.log.Warn("wake: shutdown expired with unprocessed live observations or dispatches", "observations", queued, "dispatches", len(d.pending), "deferred", len(d.deferred))
+		w.err = errors.Join(w.err, w.ctx.Err())
+	}
+	for len(d.busyIDs) > 0 {
+		c := <-d.completed
+		d.finish(s, w, c)
+		s.noteSettlement(w, c)
 	}
 }
 
-func (s *Service) wait(ctx context.Context, delay time.Duration) {
+func (s *Service) noteSettlement(w *worker, c completion) {
+	if c.unsettled != nil && (w.ctx.Err() != nil || s.draining(w)) {
+		w.err = errors.Join(w.err, ErrUnsettled, c.unsettled)
+	}
+}
+
+func (s *Service) readyWorker(w *worker) bool {
+	for w.ctx.Err() == nil {
+		if err := s.prepareStore(w.ctx); err == nil {
+			s.log.Info("wake service installed")
+			return true
+		} else if w.ctx.Err() == nil {
+			s.log.Error("wake disabled: wing.db unavailable", "error", err)
+		}
+		if s.store.db == nil || s.draining(w) {
+			return false
+		}
+		s.wait(w.ctx, nil, time.Second)
+	}
+	return false
+}
+
+func (s *Service) scheduleTimers(ctx context.Context, d *dispatchQueue, startedAt int64, recovering bool) (*int64, bool, error) {
+	capacity := maxTimerDispatch - len(d.timers)
+	if capacity == 0 {
+		return nil, false, nil
+	}
+	cutoff := s.clock().UnixMilli()
+	if recovering {
+		cutoff = startedAt
+	}
+	excluded := s.stalledSnapshot()
+	maps.Copy(excluded, d.timers)
+	ids, next, err := s.store.timerSchedule(ctx, cutoff, excluded, capacity)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, id := range ids {
+		d.add(attempt{id: id, cutoff: cutoff, timer: true, recovery: recovering})
+	}
+	return next, len(ids) < capacity, nil
+}
+
+func (s *Service) wait(ctx context.Context, done <-chan completion, delay time.Duration) (completion, bool) {
 	var elapsed <-chan time.Time
 	if delay != 0 {
 		timer := time.NewTimer(delay)
@@ -186,227 +455,11 @@ func (s *Service) wait(ctx context.Context, delay time.Duration) {
 		elapsed = timer.C
 	}
 	select {
+	case c := <-done:
+		return c, true
 	case <-s.signal:
 	case <-elapsed:
 	case <-ctx.Done():
 	}
-}
-
-func (s *Service) stalledSnapshot() map[int64]struct{} {
-	s.mutations.Lock()
-	defer s.mutations.Unlock()
-	return maps.Clone(s.stalled)
-}
-
-// claim re-reads the row after previous dispatches or cancellation. There is
-// only one firing worker, so the row has at most one in-flight attempt.
-func (s *Service) claim(ctx context.Context, id int64) (trigger, bool) {
-	s.mutations.Lock()
-	defer s.mutations.Unlock()
-	if _, stalled := s.stalled[id]; stalled || ctx.Err() != nil {
-		return trigger{}, false
-	}
-	t, err := s.store.get(ctx, id)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
-		s.counters.dispatchFailed.Add(1)
-		s.log.Warn("wake: could not read trigger", "id", id, "error", err)
-	}
-	return t, err == nil && t.State == Active
-}
-
-func (s *Service) dispatch(ctx context.Context, e observed) {
-	if ctx.Err() != nil {
-		return
-	}
-	triggers, err := s.store.query(ctx, `WHERE state = 'active' AND kind = 'session'
- AND source_session_id = ? ORDER BY id`, e.source)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.counters.dispatchFailed.Add(1)
-			s.log.Warn("wake: failed to load triggers", "source_session_id", e.source, "error", err)
-		}
-		return
-	}
-	stalled := s.stalledSnapshot()
-	triggers = slices.DeleteFunc(triggers, func(t trigger) bool {
-		_, excluded := stalled[t.ID]
-		return excluded || !subscribes(t, e.kind)
-	})
-	if len(triggers) == 0 {
-		return
-	}
-	var decrement int64
-	if e.kind == Done {
-		if s.held(ctx, e) {
-			s.counters.held.Add(1)
-			s.log.Info("wake: held done", "source_session_id", e.source, "triggers", len(triggers))
-			return
-		}
-		decrement = 1
-	}
-	for _, candidate := range triggers {
-		t, ok := s.claim(ctx, candidate.ID)
-		if !ok {
-			continue
-		}
-		content := e.envelope
-		if prompt := value(t.Prompt); prompt != "" {
-			content = prompt
-		}
-		if s.deliver(ctx, t, content) {
-			s.record(ctx, t.ID, s.clock().UnixMilli(), decrement, nil)
-		}
-	}
-}
-
-func subscribes(t trigger, kind string) bool {
-	return slices.Contains(strings.Split(t.OnEvents, ","), kind)
-}
-
-func (s *Service) held(ctx context.Context, e observed) bool {
-	held, err := s.willMoveAgain(ctx, e)
-	if err != nil {
-		s.log.Warn("wake: failed to judge quiescence; delivering anyway", "source_session_id", e.source, "error", err)
-	}
-	return held && err == nil
-}
-
-func (s *Service) willMoveAgain(ctx context.Context, e observed) (bool, error) {
-	if e.willRunAgain {
-		return true, nil
-	}
-	if runs, err := s.ports.SessionWillRunAgain(ctx, e.source); runs || err != nil {
-		return runs, err
-	}
-	upstream, err := s.store.doneSources(ctx, s.stalledSnapshot())
-	if err != nil {
-		return false, err
-	}
-	seen := map[string]bool{e.source: true}
-	stack := slices.Clone(upstream[e.source])
-	for len(stack) > 0 {
-		node := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if seen[node] {
-			continue
-		}
-		seen[node] = true
-		if runs, err := s.ports.SessionWillRunAgain(ctx, node); runs || err != nil {
-			return runs, err
-		}
-		// An upstream turn may have finished while this notification waited
-		// in the same queue. Its pending done can still wake this branch.
-		if s.hasPendingDone(node) {
-			return true, nil
-		}
-		stack = append(stack, upstream[node]...)
-	}
-	return false, nil
-}
-
-func (s *Service) hasPendingDone(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.run != nil && s.run.pendingDone[id] > 0
-}
-
-func (s *Service) fireTimer(ctx context.Context, id, cutoff int64, recovery bool) {
-	t, ok := s.claim(ctx, id)
-	if !ok || t.Kind != Timer || t.NextFireAtMS == nil || *t.NextFireAtMS > cutoff {
-		return
-	}
-	now := s.clock()
-	if recovery {
-		now = time.UnixMilli(cutoff).In(now.Location())
-	}
-	spec, err := parseSpec(value(t.Spec), now.Location())
-	if err != nil {
-		s.fail(ctx, id, "spec failed", err.Error())
-		return
-	}
-	var next *int64
-	if !spec.oneShot() {
-		ms, err := spec.next(now)
-		if err != nil {
-			s.fail(ctx, id, "spec failed", err.Error())
-			return
-		}
-		if recovery {
-			s.settle(ctx, id, "realign", func(ctx context.Context) (int64, error) {
-				return s.store.reschedule(ctx, id, ms)
-			})
-			return
-		}
-		next = &ms
-	}
-	content := fmt.Sprintf("[wing] scheduled wake (%s, #%d)\n\n%s", value(t.Spec), t.FireCount+1, value(t.Prompt))
-	if s.deliver(ctx, t, content) {
-		s.record(ctx, id, now.UnixMilli(), 1, next)
-	}
-}
-
-func (s *Service) deliver(ctx context.Context, t trigger, content string) bool {
-	var id [16]byte
-	_, _ = rand.Read(id[:])
-	id[6] = id[6]&0x0f | 0x40
-	id[8] = id[8]&0x3f | 0x80
-	err := s.ports.Post(ctx, t.TargetSessionID, content, fmt.Sprintf("%x", id))
-	counter := &s.counters.session
-	if t.Kind == Timer {
-		counter = &s.counters.timer
-	}
-	if err == nil {
-		counter.delivered.Add(1)
-		return true
-	}
-	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-		return false
-	}
-	counter.failed.Add(1)
-	reason := err.Error()
-	_, resolveErr := s.ports.ResolveSession(ctx, t.TargetSessionID)
-	switch {
-	case errors.Is(err, ErrArchived) || errors.Is(resolveErr, ErrArchived):
-		reason = fmt.Sprintf("target session %s is archived (restore it to resume wake-ups)", t.TargetSessionID)
-	case errors.Is(err, ErrNotFound):
-		reason = "LookupError: " + reason
-	}
-	s.log.Warn("wake: delivery failed", "id", t.ID, "session_id", t.TargetSessionID, "reason", reason)
-	s.fail(ctx, t.ID, "record failure", truncate(reason, 500, ""))
-	return false
-}
-
-func (s *Service) fail(ctx context.Context, id int64, operation, reason string) {
-	s.settle(ctx, id, operation, func(ctx context.Context) (int64, error) {
-		return s.store.fail(ctx, id, reason)
-	})
-}
-
-func (s *Service) record(ctx context.Context, id, ms, decrement int64, next *int64) {
-	s.settle(ctx, id, "record fire", func(ctx context.Context) (int64, error) {
-		return s.store.recordFire(ctx, id, ms, decrement, next)
-	})
-}
-
-func (s *Service) settle(ctx context.Context, id int64, operation string, write func(context.Context) (int64, error)) {
-	// Finish committing an accepted post even if shutdown raced its return.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	s.mutations.Lock()
-	defer s.mutations.Unlock()
-	count, err := write(ctx)
-	if err == nil && count == 0 {
-		current, readErr := s.store.get(ctx, id)
-		switch {
-		case readErr == nil && current.State == Active:
-			err = errors.New("active wake row was not updated")
-		case readErr != nil && !errors.Is(readErr, sql.ErrNoRows):
-			err = readErr
-		}
-	}
-	if err != nil {
-		s.stalled[id] = struct{}{}
-		s.counters.writeLost.Add(1)
-		s.log.Error("wake: trigger stalled (wing.db write lost)", "id", id, "operation", operation, "error", err)
-	}
+	return completion{}, false
 }

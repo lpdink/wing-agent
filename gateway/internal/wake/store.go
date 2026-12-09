@@ -26,19 +26,19 @@ func (s store) ready(ctx context.Context) error {
 	})
 }
 
-func scanTrigger(row interface{ Scan(...any) error }) (trigger, error) {
-	var t trigger
+func scanTrigger(row interface{ Scan(...any) error }) (Trigger, error) {
+	var t Trigger
 	err := row.Scan(&t.ID, &t.Kind, &t.TargetSessionID, &t.SourceSessionID, &t.OnEvents,
 		&t.Spec, &t.NextFireAtMS, &t.RemainingDone, &t.Prompt, &t.State, &t.FireCount,
 		&t.LastFireAtMS, &t.LastError, &t.CreatedAtMS, &t.CreatedBy)
 	return t, err
 }
 
-func (s store) query(ctx context.Context, where string, args ...any) ([]trigger, error) {
+func (s store) query(ctx context.Context, where string, args ...any) ([]Trigger, error) {
 	if s.db == nil {
 		return nil, ErrUnavailable
 	}
-	var found []trigger
+	var found []Trigger
 	err := s.db.WithConn(ctx, 0, func(conn *sqlite.Queries) error {
 		rows, err := conn.QueryContext(ctx, selectTrigger+where, args...)
 		if err != nil {
@@ -57,8 +57,8 @@ func (s store) query(ctx context.Context, where string, args ...any) ([]trigger,
 	return found, err
 }
 
-func (s store) get(ctx context.Context, id int64) (trigger, error) {
-	var t trigger
+func (s store) get(ctx context.Context, id int64) (Trigger, error) {
+	var t Trigger
 	err := s.db.WithConn(ctx, 0, func(conn *sqlite.Queries) error {
 		var err error
 		t, err = scanTrigger(conn.QueryRowContext(ctx, selectTrigger+"WHERE id = ?", id))
@@ -67,8 +67,8 @@ func (s store) get(ctx context.Context, id int64) (trigger, error) {
 	return t, err
 }
 
-func (s store) register(ctx context.Context, t trigger, explicitTimes *int64) (trigger, bool, error) {
-	var saved trigger
+func (s store) register(ctx context.Context, t Trigger, explicitTimes *int64) (Trigger, bool, error) {
+	var saved Trigger
 	created := false
 	err := s.db.WithTx(ctx, 0, func(tx *sqlite.Queries) error {
 		if t.Kind == Session {
@@ -205,7 +205,7 @@ func (s store) reschedule(ctx context.Context, id, ms int64) (int64, error) {
 
 // timerSchedule reads only the due IDs and the first future deadline. Slots
 // excluded after a lost write are filtered without SQLite parameter limits.
-func (s store) timerSchedule(ctx context.Context, cutoff int64, stalled map[int64]struct{}) ([]int64, *int64, error) {
+func (s store) timerSchedule(ctx context.Context, cutoff int64, stalled map[int64]struct{}, limit int) ([]int64, *int64, error) {
 	var ids []int64
 	var next *int64
 	err := s.db.WithConn(ctx, 0, func(conn *sqlite.Queries) error {
@@ -229,6 +229,9 @@ func (s store) timerSchedule(ctx context.Context, cutoff int64, stalled map[int6
 				break
 			}
 			ids = append(ids, id)
+			if len(ids) == limit {
+				break
+			}
 		}
 		return rows.Err()
 	})
@@ -258,4 +261,35 @@ func (s store) doneSources(ctx context.Context, stalled map[int64]struct{}) (map
 		return rows.Err()
 	})
 	return upstream, err
+}
+
+func (s store) list(ctx context.Context, includeFinished bool) ([]Trigger, error) {
+	if includeFinished {
+		return s.query(ctx, "ORDER BY id DESC")
+	}
+	return s.query(ctx, "WHERE state = 'active' ORDER BY id DESC")
+}
+
+func (s store) activeForSource(ctx context.Context, id string) ([]Trigger, error) {
+	return s.query(ctx, `WHERE state = 'active' AND kind = 'session' AND source_session_id = ? ORDER BY id`, id)
+}
+
+func (s store) normalize(ctx context.Context, changes []Trigger) error {
+	return s.db.WithTx(ctx, 0, func(q *sqlite.Queries) error {
+		for _, t := range changes {
+			if _, err := q.ExecContext(ctx, `UPDATE wake_trigger SET source_session_id = ?, target_session_id = ?
+ WHERE state = 'active' AND id = ?`, t.SourceSessionID, t.TargetSessionID, t.ID); err != nil {
+				return err
+			}
+		}
+		// The newest active subscription is the row that a Python refresh
+		// would select. Preserve its original quota, content and provenance.
+		_, err := q.ExecContext(ctx, `UPDATE wake_trigger AS older SET state = 'canceled', next_fire_at_ms = NULL
+ WHERE older.state = 'active' AND older.kind = 'session' AND EXISTS (
+     SELECT 1 FROM wake_trigger AS newer
+     WHERE newer.state = 'active' AND newer.kind = 'session' AND newer.id > older.id
+       AND newer.target_session_id = older.target_session_id AND newer.source_session_id = older.source_session_id
+       AND newer.on_events = older.on_events)`)
+		return err
+	})
 }

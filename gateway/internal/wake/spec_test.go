@@ -1,6 +1,8 @@
 package wake
 
 import (
+	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +78,7 @@ func TestRecurringTimersUseEarliestRescheduleAndStopAfterQuota(t *testing.T) {
 	if first.content != "[wing] scheduled wake (every:1s, #1)\n\nrepeat" {
 		t.Fatalf("recurring first %q", first.content)
 	}
-	waitRow(t, s, repeat.ID, func(r trigger) bool {
+	waitRow(t, s, repeat.ID, func(r Trigger) bool {
 		return r.State == Active && r.FireCount == 1 && value(r.NextFireAtMS) == clock.now().Add(time.Second).UnixMilli()
 	})
 	// No scheduler notification here. A recurring deadline earlier than the
@@ -86,14 +88,47 @@ func TestRecurringTimersUseEarliestRescheduleAndStopAfterQuota(t *testing.T) {
 	if second.content != "[wing] scheduled wake (every:1s, #2)\n\nrepeat" || first.requestID == second.requestID {
 		t.Fatalf("recurring second %+v", second)
 	}
-	waitRow(t, s, repeat.ID, func(r trigger) bool { return r.State == Done && r.FireCount == 2 && r.NextFireAtMS == nil })
-	waitRow(t, s, later.ID, func(r trigger) bool { return r.State == Active && r.FireCount == 0 })
+	waitRow(t, s, repeat.ID, func(r Trigger) bool { return r.State == Done && r.FireCount == 2 && r.NextFireAtMS == nil })
+	waitRow(t, s, later.ID, func(r Trigger) bool { return r.State == Active && r.FireCount == 0 })
 	bad := create(t, s, timerRequest("parent", "in:1s", "invalid stored spec")).Wake
 	execSQL(t, db, "UPDATE wake_trigger SET spec = 'invalid' WHERE id = ?", bad.ID)
 	clock.advance(time.Second)
 	s.notify()
-	waitRow(t, s, bad.ID, func(r trigger) bool {
+	waitRow(t, s, bad.ID, func(r Trigger) bool {
 		return r.State == Failed && r.FireCount == 0 && r.NextFireAtMS == nil && strings.Contains(value(r.LastError), "invalid wake spec")
 	})
 	noPost(t, ports)
+}
+
+type timedMaterialization struct {
+	*fakeSessions
+	clock *testClock
+}
+
+func (p timedMaterialization) EnsureDurable(ctx context.Context, id string) error {
+	p.clock.advance(25 * time.Millisecond)
+	return p.fakeSessions.EnsureDurable(ctx, id)
+}
+
+func TestTimerCreationAndFirstDeadlineShareClockAcrossMaterialization(t *testing.T) {
+	clock := &testClock{}
+	clock.ms.Store(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC).UnixMilli())
+	db := openDB(t, filepath.Join(t.TempDir(), "wing.db"))
+	s := New(db, timedMaterialization{fakeSessions: newSessions("parent"), clock: clock}, quietOptions(clock))
+	for _, spec := range []string{"in:90m", "every:90m"} {
+		before := clock.now()
+		wake := create(t, s, timerRequest("parent", spec, "test")).Wake
+		const layout = "2006-01-02T15:04:05.999999"
+		created, err := time.Parse(layout, value(wake.CreatedAt))
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, err := time.Parse(layout, value(wake.NextFireAt))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !created.Equal(before) || next.Sub(created) != 90*time.Minute || clock.now().Sub(created) != 25*time.Millisecond {
+			t.Fatalf("%s: created=%s next=%s after_materialization=%s", spec, created, next, clock.now())
+		}
+	}
 }
