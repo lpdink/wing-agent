@@ -1,0 +1,177 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+)
+
+var errCommitInFlight = errors.New("a history append is still in flight")
+
+// Turn belongs to one execution. Its methods reenter the session owner to
+// validate the execution identity and publish state transitions.
+type Turn struct {
+	session   *Session
+	inputs    []Input
+	cancel    context.CancelFunc
+	settled   chan struct{}
+	RequestID string
+}
+
+// SessionID is the canonical, loaded session ID.
+func (t *Turn) SessionID() string { return t.session.id }
+
+// History reads the active message window for the next provider call.
+func (t *Turn) History(ctx context.Context) ([]conversation.Message, error) {
+	return invoke(ctx, t.session, func(st *state) ([]conversation.Message, error) {
+		if st.active != t {
+			return nil, ErrStaleTurn
+		}
+		return slices.Clone(st.messages), nil
+	})
+}
+
+// CommitInput commits the input reserved when the turn began.
+func (t *Turn) CommitInput(ctx context.Context) error {
+	return t.commitInputs(ctx, t.inputs, true)
+}
+
+// Steer takes input waiting at a tool-batch boundary and appends it to the
+// same turn. A failed append with no durable effects restores the batch.
+func (t *Turn) Steer(ctx context.Context) (bool, error) {
+	batch, err := invoke(ctx, t.session, func(st *state) ([]Input, error) {
+		if st.active != t {
+			return nil, ErrStaleTurn
+		}
+		if len(st.inbox.preparing) != 0 || st.writing {
+			return nil, errCommitInFlight
+		}
+		return st.inbox.beginBatch(), nil
+	})
+	if err != nil || len(batch) == 0 {
+		return false, err
+	}
+	if err := t.commitInputs(ctx, batch, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// InputCommit identifies the single durable node for all inputs in a batch.
+type InputCommit struct {
+	Message    conversation.Message
+	RequestIDs []string
+}
+
+func (t *Turn) commitInputs(ctx context.Context, batch []Input, start bool) error {
+	messages := []conversation.Message{mergeInput(batch)}
+	committed := func(st *state) {
+		ids := st.inbox.commit()
+		st.publish(t.event("user_message_committed", InputCommit{Message: messages[0], RequestIDs: ids}))
+		for _, input := range batch {
+			st.publish(t.event("user_message_accepted", input))
+		}
+		if start {
+			now := time.Now()
+			st.startedAt = &now
+			st.publish(t.event("turn_started", nil))
+		}
+	}
+	failed := func(st *state, err error) {
+		if !start && !errors.Is(err, ErrUncertainHistory) && ctx.Err() == nil {
+			st.inbox.restoreBatch()
+		}
+	}
+	return t.append(ctx, messages, committed, failed)
+}
+
+// Commit appends assistant and tool messages together in model call order.
+func (t *Turn) Commit(ctx context.Context, messages []conversation.Message) error {
+	if len(messages) == 0 {
+		return nil
+	}
+	return t.append(ctx, slices.Clone(messages), func(st *state) { st.uncommitted = nil }, nil)
+}
+
+func (t *Turn) append(
+	ctx context.Context,
+	messages []conversation.Message,
+	committed func(*state),
+	failed func(*state, error),
+) error {
+	err := t.update(ctx, func(st *state) error {
+		if st.writing {
+			return errCommitInFlight
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		st.writing = true
+		parent := ""
+		if len(st.messages) > 0 {
+			parent = st.messages[len(st.messages)-1].UUID
+		}
+		for index := range messages {
+			message := &messages[index]
+			message.UUID = messageID()
+			message.ParentUUID = parent
+			message.Timestamp = time.Now().Local().Format("2006-01-02T15:04:05.000000")
+			parent = message.UUID
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	// An authorized append must report its actual durability, including when
+	// the model request was canceled while the filesystem write was running.
+	settlement := context.WithoutCancel(ctx)
+	appendErr := t.session.journal.Append(settlement, messages)
+	return t.update(settlement, func(st *state) error {
+		st.writing = false
+		if appendErr != nil {
+			if failed != nil {
+				failed(st, appendErr)
+			}
+			return appendErr
+		}
+		st.messages = append(st.messages, messages...)
+		committed(st)
+		return nil
+	})
+}
+
+// Emit publishes a live turn event, rejecting frames from stale executions.
+func (t *Turn) Emit(ctx context.Context, kind string, data any) error {
+	return t.update(ctx, func(st *state) error { st.publish(t.event(kind, data)); return nil })
+}
+
+// EmitBlocks updates the snapshot and emits delta events in the same operation.
+func (t *Turn) EmitBlocks(ctx context.Context, blocks []conversation.Block, events ...Event) error {
+	return t.update(ctx, func(st *state) error {
+		st.uncommitted = slices.Clone(blocks)
+		for index := range events {
+			events[index].SessionID = t.session.id
+			events[index].RequestID = t.RequestID
+		}
+		st.publish(events...)
+		return nil
+	})
+}
+
+func (t *Turn) update(ctx context.Context, edit func(*state) error) error {
+	return change(ctx, t.session, func(st *state) error {
+		if st.active != t {
+			return ErrStaleTurn
+		}
+		return edit(st)
+	})
+}
+
+func (t *Turn) event(kind string, data any) Event {
+	return Event{Type: kind, SessionID: t.session.id, RequestID: t.RequestID, Data: data}
+}

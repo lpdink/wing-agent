@@ -1,0 +1,116 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+)
+
+// AskCancelToken is the directed answer used by clients to cancel a question.
+const AskCancelToken = "__wing_ask_cancelled__"
+
+// Question contains the original tool question data for live and replay views.
+type Question struct {
+	ToolCallID string
+	Questions  json.RawMessage
+	CreatedAt  time.Time
+}
+
+// Answer records the single terminal state of a question.
+type Answer struct {
+	Question Question
+	State    string
+	Text     *string
+}
+
+type pendingQuestion struct {
+	turn     *Turn
+	question Question
+	result   chan askResult
+}
+
+type askResult struct {
+	text string
+	err  error
+}
+
+// Ask registers a tool question and returns the exact directed user answer.
+func (t *Turn) Ask(ctx context.Context, callID string, questions json.RawMessage, timeout time.Duration) (string, error) {
+	waiting := &pendingQuestion{
+		turn: t, result: make(chan askResult, 1),
+		question: Question{ToolCallID: callID, Questions: slices.Clone(questions), CreatedAt: time.Now()},
+	}
+	if err := t.update(ctx, func(st *state) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, exists := st.questions[callID]; exists {
+			return errors.New("tool call already has a pending question")
+		}
+		st.questions[callID] = waiting
+		st.publish(t.event("ask", waiting.question))
+		return nil
+	}); err != nil {
+		return "", err
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var result askResult
+	select {
+	case result = <-waiting.result:
+	case <-timer.C:
+		result = t.endWaiting(waiting, "expired", context.DeadlineExceeded)
+	case <-ctx.Done():
+		result = t.endWaiting(waiting, "interrupted", ctx.Err())
+	}
+	return result.text, result.err
+}
+
+func (t *Turn) endWaiting(waiting *pendingQuestion, status string, cause error) askResult {
+	_ = change(context.Background(), t.session, func(st *state) error {
+		if st.questions[waiting.question.ToolCallID] == waiting {
+			st.settleQuestion(waiting, status, nil, askResult{err: cause})
+		}
+		return nil
+	})
+	// If a reply or interrupt beat the timeout to the owner, honor its result.
+	select {
+	case outcome := <-waiting.result:
+		return outcome
+	default:
+		return askResult{err: cause}
+	}
+}
+
+func (st *state) answer(sessionID string, input Input) error {
+	waiting := st.questions[input.ToolCallID]
+	if waiting == nil {
+		return ErrInactiveAsk
+	}
+	st.publish(Event{Type: "delivered", SessionID: sessionID, RequestID: input.RequestID})
+	result := askResult{text: input.Content}
+	if strings.TrimSpace(input.Content) == AskCancelToken {
+		st.settleQuestion(waiting, "cancelled", nil, result)
+	} else {
+		st.settleQuestion(waiting, "answered", &input.Content, result)
+	}
+	return nil
+}
+
+func (st *state) settleQuestion(waiting *pendingQuestion, status string, answer *string, result askResult) {
+	delete(st.questions, waiting.question.ToolCallID)
+	st.publish(waiting.turn.event("ask_settled", Answer{
+		Question: waiting.question, State: status, Text: answer,
+	}))
+	waiting.result <- result
+}
+
+func (st *state) interruptQuestions() {
+	for _, waiting := range st.questions {
+		st.settleQuestion(waiting, "interrupted", nil, askResult{err: context.Canceled})
+	}
+}
