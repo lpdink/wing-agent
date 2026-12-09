@@ -47,3 +47,12 @@ func (s *Service) LiveStats(ctx context.Context) (LiveStats, error) {
 	}
 	return total, nil
 }
+
+// EventSubscriberCount reports the process-wide event dispatcher registration.
+// Session subscriptions belong to each owner and are outside this count.
+func (s *Service) EventSubscriberCount() int {
+	if s.options.OnEvent != nil {
+		return 1
+	}
+	return 0
+}

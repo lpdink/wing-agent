@@ -482,7 +482,16 @@ func TestAutomaticCompactRefreshPreservesPendingInputForExistingSubscriber(t *te
 	}
 	release.Do(func() { close(store.proceed) })
 	committed := awaitEvent(t, ctx, watch, "user_message_committed").Data.(InputCommit)
-	refresh := awaitEvent(t, ctx, watch, "session_history_refreshed").Data.(Snapshot)
+	event := nextEvent(t, ctx, watch, "user_message_accepted")
+	if !event.WillRunAgain {
+		t.Fatal("accepted compacted input did not retain the active turn")
+	}
+	refreshEvent := nextEvent(t, ctx, watch, "session_history_refreshed")
+	refresh := refreshEvent.Data.(Snapshot)
+	var started string
+	if err := json.Unmarshal(refreshEvent.Wire()["turn_started_at"], &started); err != nil || !strings.HasSuffix(started, "+00:00") {
+		t.Fatalf("working refresh is missing the UTC turn time: %q, %v", started, err)
+	}
 	if len(refresh.Replay) != 2 || value(refresh.Replay[1].UUID) != committed.Message.UUID ||
 		len(refresh.Pending) != 1 || refresh.Pending[0].RequestID != "pending" {
 		t.Fatalf("old subscriber cannot reconcile refreshed input: %+v, %+v", committed, refresh)
@@ -730,5 +739,34 @@ func TestToolYoloIsRuntimeOnlyUntilAnExplicitSessionUpdate(t *testing.T) {
 	meta, err = store.LoadMetadata(id)
 	if err != nil || meta == nil || meta.Yolo == nil || *meta.Yolo {
 		t.Fatalf("explicit permission was not persisted: %+v, %v", meta, err)
+	}
+}
+
+func TestCompactOutlierSurvivesAColdSessionReplay(t *testing.T) {
+	ctx := testContext(t)
+	exact := "1" + strings.Repeat("0", 309)
+	var usage conversation.Usage
+	usage.SetTokenCounts(json.Number(exact), "7", "0")
+	service, _, root := fileService(t, ctx, Options{Summarize: func(context.Context, CompactRequest) (Summary, error) {
+		return Summary{Text: "<summary>compact</summary>", Usage: usage}, nil
+	}})
+	const id = "exact-compact"
+	seedHistory(t, root, id, `{"session_name":"seed"}`, `{"uuid":"u1","role":"user","content":"first"}`)
+	watch := serviceWatcher(t, ctx, service, id, "watch")
+	result, err := service.Compact(ctx, id, "")
+	if err != nil || result.OriginalTokens != json.Number(exact) || result.CompressedTokens != "7" {
+		t.Fatalf("compaction receipt = %+v, %v", result, err)
+	}
+	live := awaitEvent(t, ctx, watch, "compact_done").Wire()
+	service.Unsubscribe(ctx, id, "watch")
+	if _, err := service.Release(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	cold, err := service.Resume(ctx, id, Override{})
+	if err != nil || len(cold.Events) != 1 || !reflect.DeepEqual(live, cold.Events[0]) {
+		t.Fatalf("cold compaction event differs: %+v, %v", cold.Events, err)
+	}
+	if cold.Metadata.Usage.LLMCalls != 0 || cold.Metadata.Usage.PromptTokens != 0 {
+		t.Fatalf("compaction entered the turn usage ledger: %+v", cold.Metadata.Usage)
 	}
 }

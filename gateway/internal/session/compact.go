@@ -302,8 +302,7 @@ func (st *state) syncDeclarations() {
 
 func (st *state) refreshHistory(requestID string) {
 	snap := st.snapshot(st.managed.id)
-	st.publish(Event{Type: "context_stats", SessionID: snap.ID, RequestID: requestID, Data: snap},
-		Event{Type: "session_history_refreshed", SessionID: snap.ID, RequestID: requestID, Data: snap})
+	st.publish(Event{Type: "session_history_refreshed", SessionID: snap.ID, RequestID: requestID, Data: snap})
 }
 
 func (st *state) recordCompactUsage(request CompactRequest, summary Summary) {

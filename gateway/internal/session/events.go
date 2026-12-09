@@ -71,6 +71,9 @@ func (e Event) Wire() conversation.RawRecord {
 }
 
 func (e Event) envelope(raw conversation.RawRecord) conversation.RawRecord {
+	if e.Type == "context_stats" && (len(raw["system_prompt_parts"]) == 0 || string(raw["system_prompt_parts"]) == "null") {
+		raw["system_prompt_parts"] = json.RawMessage(`[]`)
+	}
 	for key, value := range map[string]string{
 		"type": e.Type, "session_id": e.SessionID, "request_id": e.RequestID, "uuid": e.UUID, "created_at": e.CreatedAt,
 	} {
