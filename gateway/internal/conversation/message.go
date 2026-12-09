@@ -75,4 +75,17 @@ type Message struct {
 	ToolSuccess       *bool
 	Usage             *Usage
 	StopReason        *string
+
+	// FlatToolCalls is used for flat tool call facts on non-assistant records.
+	FlatToolCalls []ToolCall
+
+	emptyUUID, emptyParent, emptyUnzip, emptyBoundary, emptyOrigin, emptyToolCall bool
+}
+
+// ToolCall is the flat history projection of a tool use.
+type ToolCall struct {
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	Arguments      json.RawMessage `json:"arguments"`
+	ArgumentsError *string         `json:"arguments_error,omitempty"`
 }
