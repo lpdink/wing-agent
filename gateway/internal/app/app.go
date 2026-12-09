@@ -31,17 +31,19 @@ import (
 // Dependencies are shared by the application's process-scoped services. Config
 // is nil before the first successful assembly. Published snapshots are immutable.
 type Dependencies struct {
-	Config       func() *settings.Config
-	Commands     func() *commands.Registry
-	BashRules    func() tools.BashRules
-	Providers    *provider.Pool
-	Tools        *tools.Registry
-	Storage      *storage.FileStore
-	SessionsPath string
-	CorePath     string
-	WorkingDir   string
-	DB           *sqlite.DB
-	Logger       *slog.Logger
+	Config         func() *settings.Config
+	Commands       func() *commands.Registry
+	BashRules      func() tools.BashRules
+	Providers      *provider.Pool
+	Tools          *tools.Registry
+	Storage        *storage.FileStore
+	SessionsPath   string
+	CorePath       string
+	WorkingDir     string
+	DB             *sqlite.DB
+	Logger         *slog.Logger
+	SessionChanged func(string)
+	ArchiveChanged func()
 }
 
 // Services supplies session transport and application-owned lifecycle callbacks.
@@ -50,6 +52,8 @@ type Dependencies struct {
 type Services struct {
 	Sessions         httpapi.Sessions
 	SessionWorkspace httpapi.SessionWorkspace
+	SessionFiles     httpapi.SessionFiles
+	SessionList      httpapi.SessionListSource
 	Register         func(*httpapi.Router)
 	Start            func(context.Context, *settings.Config) error
 	ReloadResources  func(context.Context, *settings.Config) error
@@ -84,6 +88,7 @@ type App struct {
 	db           *sqlite.DB
 	services     Services
 	wire         *httpapi.Server
+	activeWire   atomic.Pointer[httpapi.Server]
 	terminal     *terminal.Service
 	server       *http.Server
 
@@ -194,6 +199,16 @@ func New(ctx context.Context, options Options) (*App, error) {
 		BashRules: func() tools.BashRules { return a.state.Load().bashRules },
 		Providers: pool, Tools: registry, Storage: store, SessionsPath: sessionsPath, CorePath: core,
 		WorkingDir: cwd, DB: db, Logger: logger,
+		SessionChanged: func(id string) {
+			if wire := a.activeWire.Load(); wire != nil {
+				wire.SessionChanged(id)
+			}
+		},
+		ArchiveChanged: func() {
+			if wire := a.activeWire.Load(); wire != nil {
+				wire.ArchiveChanged()
+			}
+		},
 	})
 	if boot.OK() {
 		result := a.enterOperational(boot.Config)
@@ -226,6 +241,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		Shutdown: options.Shutdown, Sessions: a.services.Sessions, HTTPMiddleware: a.serializeSettings,
 		RemoteTools: &remoteTools{remote: remote, log: logger, hosts: make(map[*httpapi.Client]*tools.Host)},
 		Terminals:   a.terminal, SessionWorkspace: a.services.SessionWorkspace,
+		SessionFiles: a.services.SessionFiles, SessionList: a.services.SessionList,
 		Register: func(router *httpapi.Router) {
 			a.register(router)
 			if a.services.Register != nil {
@@ -233,6 +249,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 			}
 		},
 	})
+	a.activeWire.Store(a.wire)
 	a.server = &http.Server{Handler: http.HandlerFunc(a.serveRequest), ReadHeaderTimeout: 10 * time.Second}
 	ready = true
 	return a, nil

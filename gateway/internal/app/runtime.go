@@ -8,23 +8,43 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/media"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 	"github.com/lpdink/wing-agent/gateway/internal/turn"
 )
 
 func newServices(ctx context.Context, deps Dependencies) Services {
 	runner := turn.New(turn.Dependencies{
-		Generate: deps.Providers.Generate,
-		Resolve:  deps.resolveTurn,
+		Generate:    deps.Providers.Generate,
+		Resolve:     deps.resolveTurn,
+		BeforeModel: func(ctx context.Context, active *session.Turn) error { return active.PrepareContext(ctx) },
+		PublishStream: func(ctx context.Context, active *session.Turn, update turn.StreamUpdate) error {
+			pending := make([]session.PendingTool, len(update.Pending))
+			for index, tool := range update.Pending {
+				pending[index] = session.PendingTool(tool)
+			}
+			return active.PublishStream(ctx, update.Blocks, pending, update.Events...)
+		},
 	})
 	service := session.NewService(ctx, session.Options{
 		File: deps.Storage, Config: deps.Config, Tools: deps.Tools, Run: runner.Run,
 		ExpandInput: func(input string) (string, error) { return deps.Commands().ExpandInput(input) },
+		OnChange:    deps.SessionChanged, OnArchiveChanged: deps.ArchiveChanged,
+		Summarize: func(ctx context.Context, request session.CompactRequest) (session.Summary, error) {
+			reply, err := runner.Summarize(ctx, turn.CompactRequest{SessionID: request.SessionID,
+				Binding: deps.turnBinding(request.SessionID, request.Execution), Work: request.Work, Instruction: request.Instruction})
+			summary := session.Summary{Text: reply.Text, DurationMS: reply.Duration.Milliseconds()}
+			if reply.Usage != nil {
+				summary.Usage = *reply.Usage
+			}
+			return summary, err
+		},
 	})
 	adapter := &sessionTransport{ctx: ctx, service: service, config: deps.Config, keys: make(map[*httpapi.Client]string)}
 	return Services{
-		Sessions: adapter, SessionWorkspace: adapter.workspace,
+		Sessions: adapter, SessionWorkspace: adapter.workspace, SessionFiles: adapter, SessionList: adapter,
 		Register: adapter.register, Close: service.Close,
+		ReloadResources: func(ctx context.Context, _ *settings.Config) error { return service.ReloadResources(ctx) },
 	}
 }
 
@@ -33,19 +53,29 @@ func (d Dependencies) resolveTurn(ctx context.Context, current *session.Turn) (t
 	if err != nil {
 		return turn.Binding{}, err
 	}
+	binding := d.turnBinding(current.SessionID(), execution)
+	binding.Invocation.EmitDiff = func(diff tools.Diff) {
+		if err := current.Emit(ctx, "diff_content", diff); err != nil && ctx.Err() == nil {
+			d.Logger.ErrorContext(ctx, "publish tool diff", "error", err)
+		}
+	}
+	binding.Invocation.SetYolo = func(yolo bool) {
+		if err := current.SetYolo(ctx, yolo); err != nil && ctx.Err() == nil {
+			d.Logger.ErrorContext(ctx, "set session tool permissions", "error", err)
+		}
+	}
+	return binding, nil
+}
+
+func (d Dependencies) turnBinding(id string, execution session.Execution) turn.Binding {
 	cfg := d.Config()
 	values := cfg.Values()
 	model := execution.Model
 	invocation := tools.Invocation{
-		SessionID: current.SessionID(), CWD: execution.Workspace, Yolo: execution.Yolo,
+		SessionID: id, CWD: execution.WorkDir, Yolo: execution.Yolo,
 		BashRules: d.BashRules(), Media: execution.Media,
 		Images: toolImageCodec, TempDir: filepath.Join(d.CorePath, "tmp"),
 		Model: model.Name, Vision: model.Spec.Capabilities.Vision, ImageMaxBytes: int64(values.Images.MaxBytes),
-		EmitDiff: func(diff tools.Diff) {
-			if err := current.Emit(ctx, "diff_content", diff); err != nil && ctx.Err() == nil {
-				d.Logger.ErrorContext(ctx, "publish tool diff", "error", err)
-			}
-		},
 	}
 	for _, item := range values.Providers {
 		if _, ok := item.LookupModel(model.Name); !ok {
@@ -76,7 +106,7 @@ func (d Dependencies) resolveTurn(ctx context.Context, current *session.Turn) (t
 		binding.Truncation = &turn.Truncation{TempDir: filepath.Join(d.CorePath, "tmp"),
 			MaxLength: *truncate.MaxLength, KeepChars: truncate.KeepChars}
 	}
-	return binding, nil
+	return binding
 }
 
 var toolImageCodec = tools.ImageCodec{

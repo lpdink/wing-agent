@@ -115,6 +115,9 @@ func (a *App) reload(ctx context.Context, config *settings.Config) reloadResult 
 	result.add("provider", fmt.Sprintf("rebuilt %d provider(s)", count), err)
 	// Publish the valid config even when one of the independent resource steps fails.
 	a.publish(config, registry)
+	if wire := a.activeWire.Load(); wire != nil {
+		wire.ResetSessionList()
+	}
 	err = nil
 	if a.services.ReloadResources != nil {
 		err = a.services.ReloadResources(ctx, config)
