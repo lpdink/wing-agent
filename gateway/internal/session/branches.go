@@ -109,6 +109,9 @@ func (st *state) forkSnapshot(target string) (forkSource, error) {
 	m := st.managed
 	var scanErr error
 	plan, err := conversation.PlanFork(func(yield func(json.RawMessage) bool) error {
+		if m.log == nil {
+			return nil
+		}
 		scanErr = m.log.Scan(yield)
 		return scanErr
 	}, target, messageID)

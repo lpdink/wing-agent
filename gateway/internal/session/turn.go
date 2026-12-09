@@ -37,6 +37,23 @@ func (t *Turn) History(ctx context.Context) ([]conversation.Message, error) {
 	})
 }
 
+// ReportContextStats publishes metrics for the actor's confirmed chain. An
+// interrupted turn may report its settled partial commit with WithoutCancel.
+func (t *Turn) ReportContextStats(ctx context.Context) error {
+	return t.update(ctx, func(st *state) error {
+		stats := st.chain.ContextStats()
+		window := int64(0)
+		if st.managed != nil && st.managed.binding.limits != nil {
+			window = st.managed.binding.limits.WindowTokens
+		}
+		st.publish(t.event("context_stats", map[string]any{
+			"message_count": stats.MessageCount, "total_tokens": stats.Tokens,
+			"context_window_tokens": window, "system_prompt_parts": []string{},
+		}))
+		return nil
+	})
+}
+
 // CommitInput commits the input reserved when the turn began.
 func (t *Turn) CommitInput(ctx context.Context) error {
 	return t.commitInputs(ctx, t.inputs, true)

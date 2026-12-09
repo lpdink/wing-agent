@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"maps"
+	"math"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -197,11 +198,11 @@ func snapshotFields(kind string, snap Snapshot) map[string]any {
 func (st *state) recordLLMUsage(prompt, completion, cached, duration int64) {
 	m := st.managed
 	usage := value(m.metadata.Usage)
-	usage.LLMCalls++
-	usage.PromptTokens += max(prompt, 0)
-	usage.CompletionTokens += max(completion, 0)
-	usage.CachedTokens += max(cached, 0)
-	usage.LLMTimeMS += max(duration, 0)
+	usage.LLMCalls = addUsage(usage.LLMCalls, 1)
+	usage.PromptTokens = addUsage(usage.PromptTokens, prompt)
+	usage.CompletionTokens = addUsage(usage.CompletionTokens, completion)
+	usage.CachedTokens = addUsage(usage.CachedTokens, cached)
+	usage.LLMTimeMS = addUsage(usage.LLMTimeMS, duration)
 	m.metadata.Usage = &usage
 	st.usageDirty = true
 	if time.Since(st.lastUsageFlush) >= 10*time.Second {
@@ -215,12 +216,14 @@ func (st *state) recordUsage(e Event) {
 	var wire conversation.RawRecord
 	number := func(key string) int64 {
 		var value int64
-		_ = json.Unmarshal(wire[key], &value)
-		return max(value, 0)
+		if err := json.Unmarshal(wire[key], &value); err != nil {
+			return 0
+		}
+		return value
 	}
 	switch e.Type {
 	case "user_message_accepted":
-		usage.UserMessages++
+		usage.UserMessages = addUsage(usage.UserMessages, 1)
 	case "llm_call_metrics":
 		wire = e.Wire()
 		st.recordLLMUsage(number("prompt_tokens"), number("completion_tokens"), number("cached_tokens"), number("duration_ms"))
@@ -230,14 +233,14 @@ func (st *state) recordUsage(e Event) {
 		if _, ok := wire["duration_ms"]; !ok {
 			return
 		}
-		usage.ToolCalls++
-		usage.ToolTimeMS += number("duration_ms")
+		usage.ToolCalls = addUsage(usage.ToolCalls, 1)
+		usage.ToolTimeMS = addUsage(usage.ToolTimeMS, number("duration_ms"))
 	case "turn_result":
 		wire = e.Wire()
 		var subtype string
 		_ = json.Unmarshal(wire["subtype"], &subtype)
 		m.metadata.LastTurnEnd, m.metadata.LastTurnSubtype = ptr(e.CreatedAt), nonempty(subtype)
-		usage.Turns++
+		usage.Turns = addUsage(usage.Turns, 1)
 	default:
 		return
 	}
@@ -246,4 +249,15 @@ func (st *state) recordUsage(e Event) {
 	if e.Type == "turn_result" || time.Since(st.lastUsageFlush) >= 10*time.Second {
 		st.flush()
 	}
+}
+
+// addUsage keeps the persisted int64 aggregate monotonic on large inputs.
+func addUsage(total, delta int64) int64 {
+	if delta <= 0 {
+		return total
+	}
+	if total > math.MaxInt64-delta {
+		return math.MaxInt64
+	}
+	return total + delta
 }

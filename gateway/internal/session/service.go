@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -183,19 +185,11 @@ func (s *Service) createLocked(ctx context.Context, req CreateOptions, tags []st
 	}
 	id := generatedID()
 	if req.ID != nil {
-		// An auto-generated draft delays creating its directory. Establish its
-		// actual disk identity before claiming an explicit spelling that may alias it.
-		if store.Durable() {
-			for key, loaded := range s.loaded {
-				if loaded.managed.store.Durable() && loaded.managed.generated && strings.EqualFold(key, *req.ID) {
-					if _, err := store.ClaimID(key); err != nil {
-						return nil, false, err
-					}
-					break
-				}
-			}
-		}
 		id, err = store.ClaimID(*req.ID)
+		if errors.Is(err, syscall.ELOOP) {
+			id, err = *req.ID, nil
+			s.options.Logger.WarnContext(ctx, "Could not claim session directory", "session_id", id, "error", syscall.ELOOP)
+		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -204,7 +198,9 @@ func (s *Service) createLocked(ctx context.Context, req CreateOptions, tags []st
 		}
 	}
 	log, err := store.OpenLog(id)
-	if err != nil {
+	// An unusable path can still have an in-memory draft. Its first write
+	// retries opening storage and reports any continuing path failure.
+	if err != nil && !errors.Is(err, syscall.ELOOP) {
 		return nil, false, err
 	}
 	return s.install(id, store, log, meta, cfg, conversation.NewChain(nil), false, req.ID == nil), false, nil
@@ -240,6 +236,9 @@ func (s *Service) resolveLocked(id string) (string, Backend, error) {
 	}
 	for _, store := range []Backend{s.options.File, s.memory} {
 		key, err := store.ResolveID(id)
+		if errors.Is(err, syscall.ELOOP) {
+			continue
+		}
 		if err != nil {
 			return "", nil, err
 		}
@@ -265,6 +264,9 @@ func (s *Service) resolveLocked(id string) (string, Backend, error) {
 func (s *Service) missing(id string) error {
 	if archive, ok := s.options.File.(fileArchive); ok {
 		key, err := archive.ResolveArchivedID(id)
+		if errors.Is(err, syscall.ELOOP) {
+			return notFound(id)
+		}
 		if err != nil {
 			return err
 		}
@@ -456,19 +458,98 @@ func (s *Service) Post(ctx context.Context, id string, input Input) error {
 	if err := validateInput(input); err != nil {
 		return err
 	}
-	owner, err := s.ensure(ctx, id)
+	s.mu.Lock()
+	owner, err := s.ensureLocked(ctx, id)
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	return owner.Post(ctx, input)
+	return s.withWriteOwnerLocked(ctx, owner, func(owner *Session) error { return owner.Post(ctx, input) })
 }
+
+// withWriteOwnerLocked consumes the caller's registry lock. Unclaimed drafts
+// retain it through the first write so an explicit spelling cannot take the
+// filesystem key between the alias check and metadata materialization.
+func (s *Service) withWriteOwnerLocked(ctx context.Context, owner *Session, apply func(*Session) error) error {
+	if owner.managed.generated && owner.managed.store.Durable() {
+		canonical, err := owner.managed.store.ResolveID(owner.id)
+		if err != nil && !errors.Is(err, syscall.ELOOP) {
+			s.mu.Unlock()
+			return err
+		}
+		if canonical == "" {
+			defer s.mu.Unlock()
+			return apply(owner)
+		}
+		if canonical != owner.id {
+			owner, err = s.convergeDraftLocked(ctx, owner, canonical)
+			if err != nil {
+				s.mu.Unlock()
+				return err
+			}
+		}
+	}
+	s.mu.Unlock()
+	return apply(owner)
+}
+
+// A generated draft and an explicit spelling can coexist before either writes.
+// Once both paths resolve to one directory, move the draft's subscribers to
+// the registered canonical owner before admitting the first write.
+func (s *Service) convergeDraftLocked(ctx context.Context, draft *Session, canonical string) (*Session, error) {
+	owner, err := s.ensureLocked(ctx, canonical)
+	if err != nil {
+		return nil, err
+	}
+	watchers, err := invoke(ctx, draft, func(st *state) (map[string]Send, error) {
+		if st.closing {
+			return nil, ErrClosed
+		}
+		if st.managed.materialized || st.willRunAgain() {
+			return nil, ErrBusy
+		}
+		watchers := st.watchers
+		st.watchers = nil
+		st.close()
+		return watchers, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	<-draft.done
+	delete(s.loaded, draft.id)
+	err = change(context.WithoutCancel(ctx), owner, func(st *state) error {
+		if st.closing {
+			return ErrClosed
+		}
+		for key, send := range watchers {
+			st.aliasWatchers[key] = struct{}{}
+			st.watchers[key] = func(events ...Event) bool {
+				projected := slices.Clone(events)
+				for index := range projected {
+					e := &projected[index]
+					e.SessionID = draft.id
+					if e.wire != nil {
+						e.wire = maps.Clone(e.wire)
+						e.wire["session_id"], _ = json.Marshal(draft.id)
+					}
+				}
+				return send(projected...)
+			}
+		}
+		return nil
+	})
+	return owner, err
+}
+
+func subscriptionKey(client, id string) string { return client + "\x00" + id }
 
 func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, send Send) error {
 	owner, err := s.ensure(ctx, id)
 	if err != nil {
 		return err
 	}
-	return owner.Attach(ctx, key, func(snapshot Snapshot) bool {
+	return owner.Attach(ctx, subscriptionKey(key, id), func(snapshot Snapshot) bool {
 		events := make([]Event, 0, 3)
 		if replay {
 			events = append(events, Event{Type: "sync_session", SessionID: owner.id, Data: snapshot})
@@ -484,7 +565,7 @@ func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, se
 
 func (s *Service) Unsubscribe(ctx context.Context, id, key string) {
 	if owner, err := s.hot(id); err == nil {
-		_ = owner.Detach(ctx, key)
+		_ = owner.Detach(ctx, subscriptionKey(key, id))
 	}
 }
 
@@ -495,23 +576,36 @@ func (s *Service) owners() []*Session {
 }
 
 func (s *Service) Disconnect(ctx context.Context, key string) {
+	prefix := key + "\x00"
 	for _, owner := range s.owners() {
-		_ = owner.Detach(ctx, key)
+		_ = change(ctx, owner, func(st *state) error {
+			for key := range st.watchers {
+				if strings.HasPrefix(key, prefix) {
+					delete(st.watchers, key)
+					delete(st.aliasWatchers, key)
+					st.lastActive = time.Now()
+				}
+			}
+			return nil
+		})
 	}
 }
 
 func (s *Service) EnsureDurable(ctx context.Context, id string) error {
-	owner, err := s.hot(id)
-	if errors.Is(err, ErrNotFound) {
-		// A cold, existing file session is already materialized.
-		_, err = s.ResolveSession(ctx, id)
+	s.mu.Lock()
+	key, _, err := s.resolveMutationLocked(ctx, id)
+	owner := s.loaded[key]
+	if err != nil || owner == nil {
+		s.mu.Unlock()
 		return err
 	}
-	if err != nil {
-		return err
-	}
-	return change(ctx, owner, func(st *state) error {
-		return st.materialize(false)
+	return s.withWriteOwnerLocked(ctx, owner, func(owner *Session) error {
+		return change(ctx, owner, func(st *state) error {
+			if st.closing {
+				return ErrClosed
+			}
+			return st.materialize(false)
+		})
 	})
 }
 
@@ -567,6 +661,9 @@ func (st *state) materialize(touch bool, content ...string) error {
 	if m.materialized && !touch {
 		return nil
 	}
+	if err := m.openLog(); err != nil {
+		return err
+	}
 	meta := m.metadata
 	if touch {
 		if meta.SessionName == nil && len(content) != 0 && content[0] != "" {
@@ -613,4 +710,16 @@ func (st *state) flush() {
 			st.usageDirty = false
 		}
 	}
+}
+
+func (m *managedSession) openLog() error {
+	if m.log != nil {
+		return nil
+	}
+	log, err := m.store.OpenLog(m.id)
+	if err != nil {
+		return err
+	}
+	m.log = log
+	return nil
 }

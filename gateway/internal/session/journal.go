@@ -69,6 +69,9 @@ func stamp(now time.Time) string { return now.Local().Format("2006-01-02T15:04:0
 // record appends an already validated service operation at the actor's commit
 // point. Turn message appends use the split authorization/settlement path.
 func (st *state) record(plan conversation.HistoryPlan) error {
+	if err := st.managed.openLog(); err != nil {
+		return err
+	}
 	if err := appendPlan(st.managed.log, plan); err != nil {
 		return err
 	}
