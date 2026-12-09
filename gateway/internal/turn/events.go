@@ -27,11 +27,15 @@ func frameEvents(frame provider.Frame, providerName string, elapsed time.Duratio
 		}})
 	}
 	if usage := frame.Usage; nonzeroUsage(usage) {
+		durationMS := elapsed.Milliseconds()
+		if elapsed > 0 {
+			durationMS = max(1, durationMS)
+		}
 		data := fields{
 			"model": usage.Model, "provider": providerName, "prompt_tokens": usage.PromptTokenCount(),
 			"completion_tokens": usage.CompletionTokenCount(), "cached_tokens": usage.CachedTokenCount(),
 			"first_chunk_rt_ms": usage.FirstChunkRTMS, "tokens_per_sec": usage.TokensPerSecond,
-			"duration_ms": elapsed.Milliseconds(), "cache_verdict": cache.Verdict, "cache_diverged": cache.Diverged,
+			"duration_ms": durationMS, "cache_verdict": cache.Verdict, "cache_diverged": cache.Diverged,
 		}
 		if usage.StopReason != nil {
 			data["stop_reason"] = *usage.StopReason
