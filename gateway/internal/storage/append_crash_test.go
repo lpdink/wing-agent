@@ -115,20 +115,23 @@ func TestFileAppendCrashWorker(t *testing.T) {
 		select {}
 	}
 	attempts := 0
+	syncAppendHistory, syncHistory, syncAppendIntent := store.syncAppendHistory, store.syncHistory, store.syncAppendIntent
 	switch phase {
 	case "intent-synced":
 		store.writeHistory = func(*os.File, []byte) (int, error) { kill(); return 0, nil }
-	case "history-synced", "first-staged":
-		store.syncHistory = func(file *os.File) error { must(t, file.Sync()); kill(); return nil }
+	case "history-synced":
+		store.syncAppendHistory = func(file *os.File) error { must(t, syncAppendHistory(file)); kill(); return nil }
+	case "first-staged":
+		store.syncHistory = func(file *os.File) error { must(t, syncHistory(file)); kill(); return nil }
 	case "first-renamed":
 		store.syncAppendIntent = func(file *os.File) error {
 			if data, err := os.ReadFile(path); err == nil && strings.Contains(string(data), newRecord) {
 				kill()
 			}
-			return file.Sync()
+			return syncAppendIntent(file)
 		}
 	case "failed-fsync-and-rollback":
-		store.syncHistory = func(*os.File) error { return fault }
+		store.syncAppendHistory = func(*os.File) error { return fault }
 		store.truncateHistory = func(*os.File, int64) error { return fault }
 	case "completion-sync-retry-and-unlink-fault", "completion-sync-uncertain", "first-completion-sync-uncertain", "completion-rearm-fails-rollback-succeeds", "completion-and-rollback-unknown":
 		store.syncAppendDir = func(dir string) error {
@@ -150,7 +153,7 @@ func TestFileAppendCrashWorker(t *testing.T) {
 				if attempts >= 2 {
 					return fault
 				}
-				return file.Sync()
+				return syncAppendIntent(file)
 			}
 			if phase == "completion-and-rollback-unknown" {
 				store.truncateHistory = func(*os.File, int64) error { return fault }
@@ -204,7 +207,7 @@ func TestBindingClearsConfirmedAppendBoundaryBeforeAddingHistory(t *testing.T) {
 	must(t, err)
 	appendRecord(t, log, oldRecord)
 	fault := errors.New("test history fault")
-	store.syncHistory = func(*os.File) error { return fault }
+	store.syncAppendHistory = func(*os.File) error { return fault }
 	store.truncateHistory = func(*os.File, int64) error { return fault }
 	if outcome, err := log.AppendBatch([]json.RawMessage{json.RawMessage(`{"faulted":true}`)}); outcome != Indeterminate || !errors.Is(err, fault) {
 		t.Fatalf("expected unconfirmed append: %v, %v", outcome, err)

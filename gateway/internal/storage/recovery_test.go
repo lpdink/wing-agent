@@ -23,13 +23,10 @@ func TestAppendRecovery(t *testing.T) {
 			history := pathIn(pathIn(store.root, "history"), historyFile)
 			before, err := os.ReadFile(history)
 			must(t, err)
-			syncs := 0
-			store.syncHistory = func(file *os.File) error {
-				syncs++
-				if syncs == 1 || fault == "sync during rollback" {
-					return failure
-				}
-				return file.Sync()
+			syncAppendHistory, syncHistory := store.syncAppendHistory, store.syncHistory
+			store.syncAppendHistory = func(*os.File) error { return failure }
+			if fault == "sync during rollback" {
+				store.syncHistory = func(*os.File) error { return failure }
 			}
 			if fault == "truncate during rollback" {
 				store.truncateHistory = func(*os.File, int64) error { return truncation }
@@ -58,7 +55,7 @@ func TestAppendRecovery(t *testing.T) {
 			if (len(after) > len(before)) != (fault == "truncate during rollback") {
 				t.Fatalf("unexpected physical history size: %d -> %d", len(before), len(after))
 			}
-			store.syncHistory = (*os.File).Sync
+			store.syncAppendHistory, store.syncHistory = syncAppendHistory, syncHistory
 			store.truncateHistory = (*os.File).Truncate
 			appendRecord(t, reader, `{"recovered":true}`)
 			if records := readRecords(t, writer); len(records) != 2 || records[1] != `{"recovered":true}` {
@@ -79,7 +76,8 @@ func TestRecoveryRefusesMissingConfirmedPrefix(t *testing.T) {
 	must(t, err)
 	appendRecord(t, log, `{"confirmed":true}`)
 	fault := errors.New("disk fault")
-	store.syncHistory = func(*os.File) error { return fault }
+	syncAppendHistory := store.syncAppendHistory
+	store.syncAppendHistory = func(*os.File) error { return fault }
 	store.truncateHistory = func(*os.File, int64) error { return fault }
 	if result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(`{"unconfirmed":true}`)}); result != Indeterminate || !errors.Is(err, ErrRecoveryRequired) {
 		t.Fatalf("could not establish recovery prefix: %v %v", result, err)
@@ -90,7 +88,7 @@ func TestRecoveryRefusesMissingConfirmedPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	must(t, os.Remove(path))
-	store.syncHistory = (*os.File).Sync
+	store.syncAppendHistory = syncAppendHistory
 	store.truncateHistory = (*os.File).Truncate
 	if result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(`{"unsafe":true}`)}); result != Indeterminate || !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("append bypassed missing confirmed prefix: %v %v", result, err)
@@ -138,6 +136,33 @@ func TestFirstFailedBatchDoesNotMaterializeHistory(t *testing.T) {
 	}
 }
 
+func TestFirstAppendRequiresHistoryNameSyncBeforeConfirmation(t *testing.T) {
+	store := openFileStore(t)
+	log, err := store.OpenLog("draft")
+	must(t, err)
+	fault := errors.New("history directory sync failed")
+	store.syncAppendDir = func(dir string) error {
+		if _, err := os.Stat(pathIn(dir, historyFile)); err == nil {
+			return fault
+		}
+		return syncDirectory(dir)
+	}
+	if result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(`{"text":"first"}`)}); result != Indeterminate || !errors.Is(err, fault) {
+		t.Fatalf("first append returned %v, %v", result, err)
+	}
+	cold, err := NewFile(store.root)
+	must(t, err)
+	reader, err := cold.OpenLog("draft")
+	must(t, err)
+	if rows := readRecords(t, reader); len(rows) != 0 {
+		t.Fatalf("cold reader saw unconfirmed first history: %v", rows)
+	}
+	appendRecord(t, reader, `{"text":"retry"}`)
+	if rows := readRecords(t, reader); len(rows) != 1 || rows[0] != `{"text":"retry"}` {
+		t.Fatalf("history after retry: %v", rows)
+	}
+}
+
 func TestSlowHistorySyncIsolatesOnlyItsSession(t *testing.T) {
 	store := openFileStore(t)
 	slow, err := store.OpenLog("slow")
@@ -148,12 +173,13 @@ func TestSlowHistorySyncIsolatesOnlyItsSession(t *testing.T) {
 	appendRecord(t, fast, `{"known":true}`)
 	syncing := make(chan struct{})
 	release := make(chan struct{})
-	store.syncHistory = func(file *os.File) error {
+	syncAppendHistory := store.syncAppendHistory
+	store.syncAppendHistory = func(file *os.File) error {
 		if file.Name() == pathIn(pathIn(store.root, "slow"), historyFile) {
 			close(syncing)
 			<-release
 		}
-		return file.Sync()
+		return syncAppendHistory(file)
 	}
 	slowDone := make(chan error, 1)
 	go func() {

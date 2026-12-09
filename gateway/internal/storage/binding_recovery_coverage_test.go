@@ -18,12 +18,13 @@ func TestCoverageBindingRetrySettlesUncertainOrdinaryAppend(t *testing.T) {
 	appendRecord(t, log, oldRecord)
 	const orphan = `{"uuid":"orphan","role":"user","content":"unconfirmed ordinary append"}`
 	writeFault, truncateFault := errors.New("append sync fault"), errors.New("tail truncate fault")
-	store.syncHistory = func(*os.File) error { return writeFault }
+	syncAppendHistory := store.syncAppendHistory
+	store.syncAppendHistory = func(*os.File) error { return writeFault }
 	store.truncateHistory = func(*os.File, int64) error { return truncateFault }
 	if result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(orphan)}); result != Indeterminate || !errors.Is(err, writeFault) || !errors.Is(err, truncateFault) {
 		t.Fatalf("ordinary append = %v, %v", result, err)
 	}
-	store.syncHistory = (*os.File).Sync
+	store.syncAppendHistory = syncAppendHistory
 	dir := filepath.Join(store.root, bindingTestID)
 	path := filepath.Join(dir, historyFile)
 	uncertain, err := os.ReadFile(path)

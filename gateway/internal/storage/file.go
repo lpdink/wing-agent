@@ -29,6 +29,7 @@ type FileStore struct {
 	generation          uint64
 	writeHistory        func(*os.File, []byte) (int, error)
 	syncHistory         func(*os.File) error
+	syncAppendHistory   func(*os.File) error
 	syncBindingDir      func(string) error
 	syncAppendDir       func(string) error
 	syncAppendIntent    func(*os.File) error
@@ -62,9 +63,10 @@ func NewFile(root string) (*FileStore, error) {
 		archiveGeneration:   make(map[string]uint64),
 		writeHistory:        (*os.File).Write,
 		syncHistory:         (*os.File).Sync,
+		syncAppendHistory:   syncAppendHistory,
 		syncBindingDir:      syncDirectory,
 		syncAppendDir:       syncDirectory,
-		syncAppendIntent:    (*os.File).Sync,
+		syncAppendIntent:    syncAppendWitness,
 		unlinkAppendIntent:  syscall.Unlink,
 		unlinkBindingIntent: syscall.Unlink,
 		truncateHistory:     (*os.File).Truncate,

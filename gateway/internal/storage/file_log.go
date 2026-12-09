@@ -209,7 +209,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 	}
 	writeErr := s.writeBatch(file, start, prepared)
 	if writeErr == nil {
-		writeErr = s.syncHistory(file)
+		writeErr = s.syncAppendHistory(file)
 	}
 	if writeErr != nil {
 		if rollbackErr := s.restoreTail(file, start); rollbackErr != nil {
@@ -248,6 +248,10 @@ func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawM
 	if err != nil {
 		s.cleanAppendIntent(id, dir)
 		return NotCommitted, err
+	}
+	// Make the new history name durable before a cold reader can see confirmation.
+	if err := s.syncAppendDir(dir); err != nil {
+		return Indeterminate, historyRecoveryError(id, previous, err)
 	}
 	return s.confirmAppend(id, dir, previous)
 }
