@@ -11,6 +11,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/media"
 	"github.com/lpdink/wing-agent/gateway/internal/observability/logging"
+	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
@@ -50,6 +51,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			return expanded, nil
 		},
 		OnChange: deps.SessionChanged, OnArchiveChanged: deps.ArchiveChanged,
+		OnArchive: func(id string) { ledger.Clear(ctx, id) },
 		Summarize: func(ctx context.Context, request session.CompactRequest) (session.Summary, error) {
 			reply, err := runner.Summarize(ctx, turn.CompactRequest{SessionID: request.SessionID,
 				Binding: deps.turnBinding(request.SessionID, request.Execution), Work: request.Work, Instruction: request.Instruction})
@@ -60,6 +62,10 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			return summary, err
 		},
 	})
+	deps.Metrics.sessions = func(ctx context.Context) (metrics.SessionReadout, error) {
+		live, err := service.LiveStats(ctx)
+		return metrics.SessionReadout(live), err
+	}
 	adapter := &sessionTransport{ctx: ctx, service: service, config: deps.Config, keys: make(map[*httpapi.Client]string)}
 	var jobs sessionJobs
 	return Services{

@@ -24,21 +24,13 @@ type sessionTransport struct {
 }
 
 func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) error {
-	media := make([]conversation.MediaRef, 0, len(message.Media))
-	for _, ref := range message.Media {
-		media = append(media, conversation.MediaRef{
-			ID: ref.ID, MIME: ref.MIME, Bytes: ref.Bytes, Width: ref.Width, Height: ref.Height, Name: ref.Name,
-		})
-	}
-	input := session.Input{Content: message.Content, RequestID: message.RequestID, Media: media}
+	input := session.Input{Content: message.Content, RequestID: message.RequestID, Media: message.Media,
+		Directed: message.ToolCallID != nil, OriginProvided: message.OriginSessionID != nil}
 	if message.OriginSessionID != nil {
 		input.OriginSessionID = *message.OriginSessionID
 	}
 	if message.ToolCallID != nil {
 		input.ToolCallID = *message.ToolCallID
-		if input.ToolCallID == "" {
-			return feedbackError(message.Client)
-		}
 	}
 	err := s.service.Post(ctx, message.SessionID, input)
 	if errors.Is(err, session.ErrInactiveAsk) {
@@ -192,6 +184,14 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	exec, meta := snap.Execution, snap.Metadata
+	var displayName *string
+	if cfg := s.config(); cfg != nil {
+		if provider, ok := cfg.LookupProvider(exec.Model.ProviderName); ok {
+			if model, ok := provider.LookupModel(exec.Model.Name); ok {
+				displayName = model.DisplayName
+			}
+		}
+	}
 	window := int64(0)
 	if exec.Limits != nil {
 		window = exec.Limits.WindowTokens
@@ -205,8 +205,8 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		tagMeta = map[string]storage.TagMeta{}
 	}
 	httpapi.WriteJSON(w, 200, map[string]any{
-		"model": exec.Model.Name, "model_id": exec.Model.ID, "provider_name": exec.Model.ProviderName,
-		"model_display_name": exec.Model.Spec.DisplayName, "api_url": exec.ProviderURL, "tools": snap.AgentInfo()["tools"],
+		"model": exec.Model.Name, "model_id": nonemptyString(exec.Model.ID), "provider_name": exec.Model.ProviderName,
+		"model_display_name": displayName, "api_url": exec.ProviderURL, "tools": snap.AgentInfo()["tools"],
 		"total_tokens": snap.Stats.Tokens, "context_window_tokens": window,
 		"thinking": exec.EffectiveThinking, "reasoning_effort": exec.EffectiveEffort, "yolo": exec.Yolo,
 		"session_name": meta.SessionName, "workdir": meta.Workspace, "parent_session_id": meta.ParentSessionID,

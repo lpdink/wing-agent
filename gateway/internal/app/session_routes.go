@@ -109,8 +109,8 @@ func watchRow(row session.Row) httpapi.SessionListRow {
 	return httpapi.SessionListRow{ID: row.ID, Name: row.Name, Workspace: row.Workspace,
 		ParentSessionID: row.ParentSessionID, LastInteraction: row.LastInteraction,
 		LastTurnEnd: row.LastTurnEnd, LastTurnSubtype: row.LastTurnSubtype, Status: row.Status,
-		Tags: row.Tags, TagMeta: tags, ModelID: row.ModelID, ModelName: nonemptyString(row.ModelName),
-		ProviderName: nonemptyString(row.ProviderName), ModelDisplayName: row.DisplayName,
+		Tags: row.Tags, TagMeta: tags, ModelID: row.ModelID, ModelName: &row.ModelName,
+		ProviderName: &row.ProviderName, ModelDisplayName: row.DisplayName,
 		SortTime: sortTime(row.ID, row.LastInteraction),
 	}
 }
