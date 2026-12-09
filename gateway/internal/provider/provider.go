@@ -297,7 +297,7 @@ func (m *Min) Generate(ctx context.Context, call Call, emit func(Frame)) (Result
 		acc.begin(attempt, m.config.Protocol, call.Model)
 		prepared, err := m.BuildRequest(ctx, call)
 		if err == nil {
-			err = m.exchange(ctx, call.Stream, prepared, acc, emit)
+			err = m.exchange(ctx, call, prepared, acc, emit)
 		}
 		result := acc.Snapshot()
 		if result.Final || err == nil {
