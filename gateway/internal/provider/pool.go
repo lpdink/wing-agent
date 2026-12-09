@@ -89,22 +89,38 @@ func (p *Pool) Reset(configs []Config) (int, error) {
 	return len(fresh), nil
 }
 
-// Generate acquires and registers the lease atomically against Reset and Close.
-func (p *Pool) Generate(ctx context.Context, name string, call Call, emit func(Frame)) (Result, error) {
+// Bind records that a session has resolved a provider name, including before
+// its first model call. Call it when accepting a new session or model binding.
+func (p *Pool) Bind(name string) error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, err := p.resolveLocked(name)
+	return err
+}
+
+func (p *Pool) resolveLocked(name string) (*poolEntry, error) {
 	if p.closed {
-		p.mu.Unlock()
-		if emit != nil {
-			emit(Frame{Attempt: 1, Retry: &Retry{Stage: "transport", Attempt: 1, Exhausted: true, Err: ErrClosed}})
-		}
-		return Result{}, ErrClosed
+		return nil, ErrClosed
 	}
 	entry := p.current[name]
 	if entry == nil {
-		p.mu.Unlock()
-		return Result{}, fmt.Errorf("unknown provider %q", name)
+		return nil, fmt.Errorf("unknown provider %q", name)
 	}
 	entry.visible = true
+	return entry, nil
+}
+
+// Generate acquires and registers the lease atomically against Reset and Close.
+func (p *Pool) Generate(ctx context.Context, name string, call Call, emit func(Frame)) (Result, error) {
+	p.mu.Lock()
+	entry, err := p.resolveLocked(name)
+	if err != nil {
+		p.mu.Unlock()
+		if err == ErrClosed && emit != nil {
+			emit(Frame{Attempt: 1, Retry: &Retry{Stage: "transport", Attempt: 1, Exhausted: true, Err: ErrClosed}})
+		}
+		return Result{}, err
+	}
 	entry.active++
 	p.mu.Unlock()
 	defer p.release(entry)

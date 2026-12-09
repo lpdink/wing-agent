@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/bits"
 	"strings"
 	"unicode/utf8"
@@ -149,10 +150,21 @@ func ImageEnvelope(path string, ref conversation.MediaRef, mtime int64) string {
 	return fmt.Sprintf("[image: %s | %s %dx%d | %s | id %.8s | mtime %d]", path, ImageMIMELabel(ref.MIME), ref.Width, ref.Height, FormatSize(ref.Bytes), ref.ID, mtime)
 }
 
-// EstimateImageTokens returns ceil(width*height/750) for a validated reference.
+// EstimateImageTokens returns ceil(width*height/750). Historical nonpositive
+// dimensions count as zero and estimates above the result range saturate.
 func EstimateImageTokens(ref conversation.MediaRef) int64 {
+	if ref.Width <= 0 || ref.Height <= 0 {
+		return 0
+	}
 	hi, lo := bits.Mul64(uint64(ref.Width), uint64(ref.Height))
-	whole, rest := bits.Div64(hi, lo, 750)
+	const pixelsPerToken = 750
+	if hi >= pixelsPerToken {
+		return math.MaxInt64
+	}
+	whole, rest := bits.Div64(hi, lo, pixelsPerToken)
+	if whole >= math.MaxInt64 {
+		return math.MaxInt64
+	}
 	if rest != 0 {
 		whole++
 	}
@@ -161,10 +173,6 @@ func EstimateImageTokens(ref conversation.MediaRef) int64 {
 
 func TooLargeMessage(n, limit int64) string {
 	return fmt.Sprintf("image too large: %s exceeds the %s per-image limit (config images.max_bytes)", FormatSize(n), FormatSize(limit))
-}
-
-func FileTooLargeMessage(n, limit int64) string {
-	return fmt.Sprintf("file too large: %s exceeds the %s per-file limit (config files.max_bytes)", FormatSize(n), FormatSize(limit))
 }
 
 // UploadImageRef validates uploaded bytes before the caller writes them to storage.

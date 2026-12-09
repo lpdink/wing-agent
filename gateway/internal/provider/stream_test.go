@@ -255,3 +255,37 @@ func TestEmptyAuthoritativeArray(t *testing.T) {
 		t.Fatalf("result %+v, frame blocks %#v, err %v", result, got, err)
 	}
 }
+
+func TestOpenAIOnlyDecodesFirstChoice(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		stream bool
+		body   string
+		text   string
+		failed bool
+	}{
+		{"stream with heterogeneous second choice", true, `{"choices":[{"delta":{"content":"keep"}},{"delta":{"content":[]}}]}`, "keep", false},
+		{"stream with invalid first choice", true, `{"choices":[{"delta":{"content":[]}},{"delta":{"content":"discard"}}]}`, "", false},
+		{"sync with heterogeneous second choice", false, `{"choices":[{"message":{"content":"keep"}},{"message":{"content":[]}}]}`, "keep", false},
+		{"sync with invalid first choice", false, `{"choices":[{"message":{"content":[]}},{"message":{"content":"discard"}}]}`, "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.stream {
+					writeEvents(w, test.body, "[DONE]")
+				} else {
+					fmt.Fprint(w, test.body)
+				}
+			}))
+			defer upstream.Close()
+			client := newClient(t, provider.Config{BaseURL: upstream.URL})
+			result, err := client.Generate(t.Context(), provider.Call{Stream: test.stream}, nil)
+			if (err != nil) != test.failed || result.Final == test.failed {
+				t.Fatalf("result %+v error %v", result, err)
+			}
+			if test.text == "" && len(result.Blocks) != 0 || test.text != "" && (len(result.Blocks) != 1 || result.Blocks[0].Text != test.text) {
+				t.Fatalf("blocks %+v", result.Blocks)
+			}
+		})
+	}
+}
