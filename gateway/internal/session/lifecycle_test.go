@@ -482,7 +482,16 @@ func TestAutomaticCompactRefreshPreservesPendingInputForExistingSubscriber(t *te
 	}
 	release.Do(func() { close(store.proceed) })
 	committed := awaitEvent(t, ctx, watch, "user_message_committed").Data.(InputCommit)
-	refresh := awaitEvent(t, ctx, watch, "session_history_refreshed").Data.(Snapshot)
+	event := nextEvent(t, ctx, watch, "user_message_accepted")
+	if !event.WillRunAgain {
+		t.Fatal("accepted compacted input did not retain the active turn")
+	}
+	refreshEvent := nextEvent(t, ctx, watch, "session_history_refreshed")
+	refresh := refreshEvent.Data.(Snapshot)
+	var started string
+	if err := json.Unmarshal(refreshEvent.Wire()["turn_started_at"], &started); err != nil || !strings.HasSuffix(started, "+00:00") {
+		t.Fatalf("working refresh is missing the UTC turn time: %q, %v", started, err)
+	}
 	if len(refresh.Replay) != 2 || value(refresh.Replay[1].UUID) != committed.Message.UUID ||
 		len(refresh.Pending) != 1 || refresh.Pending[0].RequestID != "pending" {
 		t.Fatalf("old subscriber cannot reconcile refreshed input: %+v, %+v", committed, refresh)

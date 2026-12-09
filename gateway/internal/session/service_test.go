@@ -181,3 +181,32 @@ func TestSessionUsageSaturatesFieldsIndependently(t *testing.T) {
 		t.Fatalf("saturated usage = %+v", got)
 	}
 }
+
+func TestContextStatsAlwaysIncludesSystemPromptParts(t *testing.T) {
+	event := Event{Type: "context_stats", Data: map[string]int{"message_count": 1, "total_tokens": 12}}
+	if raw := event.Wire()["system_prompt_parts"]; string(raw) != "[]" {
+		t.Fatalf("context stats system_prompt_parts = %s", raw)
+	}
+}
+
+func TestEventSubscriberCountDoesNotIncludeConnections(t *testing.T) {
+	ctx := testContext(t)
+	unconfigured, _, _ := fileService(t, ctx, Options{})
+	if unconfigured.EventSubscriberCount() != 0 {
+		t.Fatal("missing process dispatcher was counted")
+	}
+	service, _, _ := fileService(t, ctx, Options{OnEvent: func(Event) {}})
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr("watchable")}); err != nil {
+		t.Fatal(err)
+	}
+	serviceWatcher(t, ctx, service, "watchable", "first")
+	serviceWatcher(t, ctx, service, "watchable", "second")
+	if service.EventSubscriberCount() != 1 {
+		t.Fatal("session observers affected process dispatcher count")
+	}
+	service.Disconnect(ctx, "first")
+	service.Disconnect(ctx, "second")
+	if service.EventSubscriberCount() != 1 {
+		t.Fatal("disconnect removed the process dispatcher")
+	}
+}
