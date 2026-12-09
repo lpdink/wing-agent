@@ -13,6 +13,26 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
+// Serializing before transport authentication ensures a request queued during
+// keyless repair observes the authorization policy committed by an earlier save.
+func (a *App) serializeSettings(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/settings/get" || r.URL.Path == "/api/settings/status"):
+		case r.Method == http.MethodPost && (r.URL.Path == "/api/settings/set" || r.URL.Path == "/api/system/reload"):
+			controller := http.NewResponseController(w)
+			_ = controller.SetReadDeadline(time.Now().Add(15 * time.Second))
+			defer controller.SetReadDeadline(time.Time{})
+		default:
+			next.ServeHTTP(w, r)
+			return
+		}
+		a.changes.Lock()
+		defer a.changes.Unlock()
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (a *App) register(router *httpapi.Router) {
 	router.HandleFunc(http.MethodGet, "/api/settings/schema", a.schema)
 	router.HandleFunc(http.MethodGet, "/api/settings/get", a.getSettings)
@@ -30,8 +50,6 @@ func (a *App) schema(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *App) readSettings() (settings.Document, bool) {
-	a.changes.Lock()
-	defer a.changes.Unlock()
 	current := a.state.Load()
 	doc, err := a.docs.ReadDocument()
 	if err != nil {
@@ -80,8 +98,6 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.changes.Lock()
-	defer a.changes.Unlock()
 	saved, err := a.docs.Save(document, req.Base)
 	if err != nil {
 		var conflict *settings.ConflictError
@@ -100,13 +116,13 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 	if saved.OK {
 		var outcome reloadResult
 		if a.state.Load().policy.Setup {
-			outcome = a.enterOperational(r.Context(), saved.Config)
+			outcome = a.enterOperational(saved.Config)
 			receipt.Exited = outcome.OK
 			if !outcome.OK {
 				a.setSetup([]settings.Problem{setupFailure(outcome)})
 			}
 		} else {
-			outcome = a.reload(r.Context(), saved.Config)
+			outcome = a.reload(a.ctx, saved.Config)
 		}
 		receipt.Reload = &outcome
 		a.broadcastSettingsChange(saved, receipt.Exited)
@@ -124,10 +140,8 @@ func (a *App) broadcastSettingsChange(saved settings.SaveResult, exited bool) {
 	}})
 }
 
-func (a *App) reloadSettings(w http.ResponseWriter, r *http.Request) {
-	a.changes.Lock()
-	defer a.changes.Unlock()
-	httpapi.WriteJSON(w, http.StatusOK, a.reload(r.Context(), nil))
+func (a *App) reloadSettings(w http.ResponseWriter, _ *http.Request) {
+	httpapi.WriteJSON(w, http.StatusOK, a.reload(a.ctx, nil))
 }
 
 func (a *App) listCommands(w http.ResponseWriter, _ *http.Request) {
