@@ -45,6 +45,13 @@ func readFile(ctx context.Context, inv Invocation, raw json.RawMessage) (Output,
 	}
 	data, err := readBytes(ctx, path, -1)
 	if err != nil {
+		var pathErr *os.PathError
+		var errno syscall.Errno
+		if errors.As(err, &pathErr) && pathErr.Op == "open" && errors.As(pathErr.Err, &errno) {
+			reason := errno.Error()
+			reason = strings.ToUpper(reason[:1]) + reason[1:]
+			return Output{}, fail("read_file: %s: [Errno %d] %s: %s", path, int(errno), reason, displayRepr(pathErr.Path))
+		}
 		return Output{}, fail("read_file: %s: %v", path, err)
 	}
 	if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
