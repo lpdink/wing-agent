@@ -70,7 +70,7 @@ var eventSchemas = map[string]eventSchema{
 	"ask_settled":               eventFields(true, `tool_call_id:s="" questions:[]o state:answered|cancelled|expired|interrupted answer:s?`),
 	"assistant_turn":            eventFields(false, `content_blocks:[]o ts:s? model:s="" stop_reason:s? usage:o?`),
 	"branch_targets":            eventFields(false, `targets:[]o=[]`),
-	"compact_done":              eventFields(true, `original_tokens:i compressed_tokens:i model:s=""`),
+	"compact_done":              eventFields(true, `original_tokens:integer compressed_tokens:integer model:s=""`),
 	"context_stats":             eventFields(false, `message_count:i total_tokens:i context_window_tokens:i=0 system_prompt_parts:[]s=[]`),
 	"delivered":                 eventFields(false, ``),
 	"diff_content":              eventFields(true, `path:s old_text:s? new_text:s old_start_line:i new_start_line:i tool_call_id:s`),
@@ -181,6 +181,10 @@ func normalizeEventValue(value json.RawMessage, kind string) (json.RawMessage, e
 	case "i":
 		if parsed, ok := jsonInteger(value); ok {
 			return fmt.Append(nil, parsed), nil
+		}
+	case "integer":
+		if parsed, ok := exactJSONInteger(value); ok {
+			return json.RawMessage(parsed), nil
 		}
 	case "b":
 		if parsed, ok := jsonBool(value); ok {
