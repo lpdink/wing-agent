@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,6 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
-	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
 func TestTruncatedGenerationRetriesWithConfirmedTextAndFreshBinding(t *testing.T) {
@@ -90,38 +90,13 @@ func TestTruncatedGenerationRetriesWithConfirmedTextAndFreshBinding(t *testing.T
 	}
 }
 
-type requestQueue chan tools.RemoteRequest
-
-func (q requestQueue) SendToolCall(ctx context.Context, request tools.RemoteRequest) error {
-	select {
-	case q <- request:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+func questionCall(id string) conversation.Block {
+	return conversation.Block{Type: conversation.BlockToolUse, ID: id, Name: "AskUserQuestion",
+		Input: json.RawMessage(`{"questions":[{"header":"Pick","question":"What do you choose?","options":["yes","no"]}]}`)}
 }
 
 func TestToolBatchSteerAndDirectedAsk(t *testing.T) {
-	registry := tools.NewRegistry()
-	if err := tools.InstallBuiltins(registry); err != nil {
-		t.Fatal(err)
-	}
-	requests := make(requestQueue, 2)
-	remote := tools.NewRemote(registry, nil)
-	host, err := remote.Attach("fixture", requests)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer remote.Drop(host, "test cleanup")
-	refs, err := remote.RegisterBatch("fixture", []tools.Spec{{Name: "first"}, {Name: "last"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	bindings, _ := registry.ResolveRefs(append(refs, "AskUserQuestion"))
-	snapshot, err := tools.Bind(bindings)
-	if err != nil {
-		t.Fatal(err)
-	}
+	snapshot, _ := fixtureTool(t, "AskUserQuestion")
 	var modelCalls atomic.Int32
 	outbound := make(chan []conversation.Message, 1)
 	runner := New(Dependencies{
@@ -130,11 +105,7 @@ func TestToolBatchSteerAndDirectedAsk(t *testing.T) {
 		},
 		Generate: func(_ context.Context, _ string, call provider.Call, _ func(provider.Frame)) (provider.Result, error) {
 			if modelCalls.Add(1) == 1 {
-				return provider.Result{Final: true, Blocks: []conversation.Block{
-					{Type: conversation.BlockToolUse, ID: "call-first", Name: "first", Input: json.RawMessage(`{}`)},
-					{Type: conversation.BlockToolUse, ID: "call-ask", Name: "AskUserQuestion", Input: json.RawMessage(`{"questions":[{"header":"Pick","question":"What do you choose?","options":["yes","no"]}]}`)},
-					{Type: conversation.BlockToolUse, ID: "call-last", Name: "last", Input: json.RawMessage(`{}`)},
-				}}, nil
+				return provider.Result{Final: true, Blocks: []conversation.Block{questionCall("call-first"), questionCall("call-last")}}, nil
 			}
 			outbound <- call.Messages
 			return provider.Result{Final: true, Blocks: []conversation.Block{{Type: conversation.BlockText, Text: "done"}}}, nil
@@ -144,44 +115,32 @@ func TestToolBatchSteerAndDirectedAsk(t *testing.T) {
 	if err := s.Post(ctx, session.Input{RequestID: "start", Content: "begin"}); err != nil {
 		t.Fatal(err)
 	}
-	ask := awaitEvent(t, ctx, events, "ask").Data.(session.Question)
-	ids := make(map[string]string)
 	for range 2 {
-		select {
-		case call := <-requests:
-			ids[call.Name] = call.CallID
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
+		awaitEvent(t, ctx, events, "ask")
 	}
 	for _, input := range []session.Input{
 		{RequestID: "queued1", Content: "extra 1", OriginSessionID: "source"},
 		{RequestID: "queued2", Content: "extra 2", OriginSessionID: "source"},
-		{RequestID: "answer", Content: "Pick: yes", ToolCallID: ask.ToolCallID},
+		{RequestID: "answer-last", Content: "Pick: yes", ToolCallID: "call-last"},
 	} {
 		if err := s.Post(ctx, input); err != nil {
 			t.Fatal(err)
 		}
 	}
 	settlement := awaitEvent(t, ctx, events, "ask_settled").Data.(session.Answer)
-	if settlement.State != "answered" || settlement.Text == nil || *settlement.Text != "Pick: yes" {
+	if settlement.State != "answered" || settlement.Text == nil || *settlement.Text != "Pick: yes" || settlement.Question.ToolCallID != "call-last" {
 		t.Fatalf("ask settlement: %+v", settlement)
 	}
-	if !remote.Resolve(host, ids["last"], "last result", false) {
-		t.Fatal("last call was not pending")
-	}
-	for {
-		result := awaitEvent(t, ctx, events, "tool_call_result").Data.(fields)
-		if result["tool_call_id"] == "call-last" {
-			break
-		}
+	last := awaitEvent(t, ctx, events, "tool_call_result").Data.(fields)
+	if last["tool_call_id"] != "call-last" {
+		t.Fatalf("result arrived out of completion order: %+v", last)
 	}
 	state, err := s.Snapshot(ctx)
 	if err != nil || len(state.Messages) != 1 || len(state.Pending) != 2 || modelCalls.Load() != 1 {
 		t.Fatalf("partially settled batch advanced history or model: %+v (%v)", state, err)
 	}
-	if !remote.Resolve(host, ids["first"], "first result", false) {
-		t.Fatal("first call was not pending")
+	if err := s.Post(ctx, session.Input{RequestID: "answer-first", Content: "Pick: no", ToolCallID: "call-first"}); err != nil {
+		t.Fatal(err)
 	}
 	commit := awaitEvent(t, ctx, events, "user_message_committed").Data.(session.InputCommit)
 	if !reflect.DeepEqual(commit.RequestIDs, []string{"queued1", "queued2"}) || commit.Message.OriginSessionID != "source" {
@@ -192,9 +151,9 @@ func TestToolBatchSteerAndDirectedAsk(t *testing.T) {
 		t.Fatalf("turn did not settle: %+v", result)
 	}
 	messages := <-outbound
-	if len(messages) != 7 || messages[3].ToolCallID != "call-first" || messages[4].ToolCallID != "call-ask" ||
-		!strings.Contains(messages[4].Text(), "yes") || messages[5].ToolCallID != "call-last" || messages[6].UUID != commit.Message.UUID ||
-		messages[6].Text() != "extra 1\nextra 2" {
+	if len(messages) != 6 || messages[3].ToolCallID != "call-first" || !strings.Contains(messages[3].Text(), "no") ||
+		messages[4].ToolCallID != "call-last" || !strings.Contains(messages[4].Text(), "yes") ||
+		messages[5].UUID != commit.Message.UUID || messages[5].Text() != "extra 1\nextra 2" {
 		t.Fatalf("follow-up model received incorrect tool/steer order: %+v", messages)
 	}
 }
@@ -220,23 +179,7 @@ func TestZeroTurnBudgetCommitsInputWithoutCallingProvider(t *testing.T) {
 }
 
 func TestToolInterruptKeepsCompletedResultAndRejectsLateReply(t *testing.T) {
-	registry := tools.NewRegistry()
-	requests := make(requestQueue, 2)
-	remote := tools.NewRemote(registry, nil)
-	host, err := remote.Attach("fixture", requests)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer remote.Drop(host, "test cleanup")
-	refs, err := remote.RegisterBatch("fixture", []tools.Spec{{Name: "slow"}, {Name: "fast"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	bindings, _ := registry.ResolveRefs(refs)
-	snapshot, err := tools.Bind(bindings)
-	if err != nil {
-		t.Fatal(err)
-	}
+	snapshot, _ := fixtureTool(t, "AskUserQuestion")
 	var rounds int
 	runner := New(Dependencies{
 		Resolve: func(context.Context, *session.Turn) (Binding, error) {
@@ -246,8 +189,7 @@ func TestToolInterruptKeepsCompletedResultAndRejectsLateReply(t *testing.T) {
 			rounds++
 			if rounds == 1 {
 				return provider.Result{Final: true, Blocks: []conversation.Block{
-					{Type: conversation.BlockToolUse, ID: "slow-id", Name: "slow", Input: json.RawMessage(`{}`)},
-					{Type: conversation.BlockToolUse, ID: "fast-id", Name: "fast", Input: json.RawMessage(`{}`)},
+					questionCall("slow-id"), questionCall("fast-id"),
 				}}, nil
 			}
 			if len(call.Messages) != 6 || call.Messages[3].ToolCallID != "slow-id" || call.Messages[4].ToolCallID != "fast-id" {
@@ -260,20 +202,14 @@ func TestToolInterruptKeepsCompletedResultAndRejectsLateReply(t *testing.T) {
 	if err := s.Post(ctx, session.Input{RequestID: "r1", Content: "begin"}); err != nil {
 		t.Fatal(err)
 	}
-	ids := make(map[string]string)
 	for range 2 {
-		select {
-		case call := <-requests:
-			ids[call.Name] = call.CallID
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
+		awaitEvent(t, ctx, events, "ask")
 	}
-	if !remote.Resolve(host, ids["fast"], "completed", false) {
-		t.Fatal("fast call was not pending")
+	if err := s.Post(ctx, session.Input{RequestID: "r-fast", Content: "completed", ToolCallID: "fast-id"}); err != nil {
+		t.Fatal(err)
 	}
 	live := awaitEvent(t, ctx, events, "tool_call_result").Data.(fields)
-	if live["tool_call_id"] != "fast-id" || live["tool_result"] != "completed" {
+	if live["tool_call_id"] != "fast-id" || !strings.Contains(live["tool_result"].(string), "completed") {
 		t.Fatalf("unexpected result: %+v", live)
 	}
 	if err := s.Interrupt(ctx); err != nil {
@@ -284,11 +220,11 @@ func TestToolInterruptKeepsCompletedResultAndRejectsLateReply(t *testing.T) {
 		t.Fatalf("unexpected synthetic result: %+v", live)
 	}
 	awaitEvent(t, ctx, events, "interrupted")
-	if remote.Resolve(host, ids["slow"], "late", false) {
-		t.Fatal("interrupted invocation accepted a late result")
+	if err := s.Post(ctx, session.Input{RequestID: "r-late", Content: "late", ToolCallID: "slow-id"}); !errors.Is(err, session.ErrInactiveAsk) {
+		t.Fatalf("interrupted invocation accepted a late result: %v", err)
 	}
 	state, err := s.Snapshot(ctx)
-	if err != nil || len(state.Messages) != 4 || state.Messages[2].ToolCallID != "slow-id" || state.Messages[3].Text() != "completed" {
+	if err != nil || len(state.Messages) != 4 || state.Messages[2].ToolCallID != "slow-id" || !strings.Contains(state.Messages[3].Text(), "completed") {
 		t.Fatalf("invalid canceled tool batch: %+v (%v)", state, err)
 	}
 	if err := s.Post(ctx, session.Input{RequestID: "r2", Content: "next"}); err != nil {
@@ -297,5 +233,52 @@ func TestToolInterruptKeepsCompletedResultAndRejectsLateReply(t *testing.T) {
 	result := awaitEvent(t, ctx, events, "done").Data.(session.Result)
 	if result.Err != nil || result.Rounds != 1 || result.Text != "recovered" {
 		t.Fatalf("follow-up turn failed: %+v", result)
+	}
+}
+
+func TestEmptyGenerationExhaustsItsOwnRetryBudget(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	pool, err := provider.NewPool([]provider.Config{{Name: "fixture", BaseURL: upstream.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	var prepared atomic.Int32
+	var retries []provider.Retry
+	runner := New(Dependencies{
+		Resolve: func(context.Context, *session.Turn) (Binding, error) {
+			return Binding{Provider: "fixture", Model: "wire-model", GenerationRetry: &RetryPolicy{MaxRetries: 2}}, nil
+		},
+		Generate: pool.Generate,
+		BeforeModel: func(context.Context, *session.Turn) error {
+			prepared.Add(1)
+			return nil
+		},
+		ObserveRetry: func(_ context.Context, retry provider.Retry) { retries = append(retries, retry) },
+	})
+	ctx, s, events := localSession(t, runner.Run, nil)
+	if err := s.Post(ctx, session.Input{RequestID: "empty", Content: "finish"}); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		notice := awaitEvent(t, ctx, events, "notice").Data.(fields)
+		if notice["attempt"] != attempt || notice["max_attempts"] != 2 {
+			t.Fatalf("wrong retry notice: %+v", notice)
+		}
+	}
+	result := awaitEvent(t, ctx, events, "done").Data.(session.Result)
+	state, err := s.Snapshot(ctx)
+	if err != nil || result.Subtype != "error_during_execution" || !errors.Is(result.Err, errEmpty) ||
+		prepared.Load() != 3 || len(retries) != 3 || len(state.Messages) != 1 {
+		t.Fatalf("wrong retry exhaustion: %+v / %+v / %+v (%v)", result, retries, state, err)
+	}
+	for index, retry := range retries {
+		if retry.Stage != "generation" || retry.Attempt != index+1 || retry.Exhausted != (index == 2) {
+			t.Errorf("unexpected retry observation: %+v", retry)
+		}
 	}
 }

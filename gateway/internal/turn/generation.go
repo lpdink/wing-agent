@@ -13,7 +13,10 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
-func maxTurnsError(limit int) error { return fmt.Errorf("Reached max turns limit: %d", limit) }
+func maxTurnsError(limit int) error {
+	//lint:ignore ST1005 The message is part of the public turn result.
+	return fmt.Errorf("Reached max turns limit: %d", limit)
+}
 
 var (
 	errNoFinal = errors.New("provider did not emit authoritative content_blocks (stream ended without a complete block array)")
