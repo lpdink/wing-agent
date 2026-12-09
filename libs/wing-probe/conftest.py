@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+from collections import defaultdict
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,44 @@ _REPORTS: dict[str, tuple[Path | None, str | None]] = {}
 
 #: artifacts 台账从 worker 交回 controller 的键（见 ``pytest_sessionfinish``）。
 WORKER_REPORTS_KEY = "probe_artifacts"
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--probe-shard", metavar="INDEX/TOTAL", help="Run one Probe shard (one-based)."
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    shard = config.getoption("--probe-shard")
+    if shard is None:
+        return
+    try:
+        index, total = map(int, shard.split("/"))
+        if not 1 <= index <= total:
+            raise ValueError
+    except ValueError as exc:
+        raise pytest.UsageError("--probe-shard requires 1 <= INDEX <= TOTAL") from exc
+
+    files: dict[Path, list[pytest.Item]] = defaultdict(list)
+    for item in items:
+        files[item.path].append(item)
+    # Match xdist's file granularity and use case count to balance the runner
+    # matrix. Sorting ties by path keeps assignments identical in every worker.
+    sizes = [0] * total
+    selected: set[Path] = set()
+    for path in sorted(files, key=lambda path: (-len(files[path]), path)):
+        slot = min(range(total), key=sizes.__getitem__)
+        sizes[slot] += len(files[path])
+        if slot == index - 1:
+            selected.add(path)
+
+    deselected = [item for item in items if item.path not in selected]
+    config.hook.pytest_deselected(items=deselected)
+    items[:] = [item for item in items if item.path in selected]
 
 
 def dump_mode() -> str:

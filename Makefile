@@ -112,8 +112,10 @@ PROBE_WORKER_ARGS = $(if $(filter 1,$(PROBE_WORKERS)),,--dist loadfile -n $(PROB
 # 必须跑与门禁完全相同的场景集与并行度，否则两份读数没有可比性。
 PROBE_PYTEST_ARGS = libs/wing-probe/ --timeout=120 $(PROBE_WORKER_ARGS)
 
+PROBE_TEST_ARGS ?=
+
 test-probe:
-	uv run pytest $(PROBE_PYTEST_ARGS)
+	uv run pytest $(PROBE_PYTEST_ARGS) $(PROBE_TEST_ARGS)
 
 # 集成覆盖率：采集 probe 运行期间的网关（wing）和客户端/远程工具宿主（wing_sdk）。
 # 数据独立于单测覆盖率。采集链路见

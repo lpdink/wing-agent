@@ -25,27 +25,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ── Python: lint + format + type check + dead code + test ──
-  python-check:
-    name: Python Check
+  python-static:
+    name: Python Static Checks
     runs-on: ubuntu-latest
     env:
-      # uv run 默认会重新同步并安装显式同步跳过的 wing-cli。
       UV_NO_SYNC: "1"
-
     steps:
-      # fetch-depth: 0 —— 增量覆盖率门禁要算与目标分支的 merge-base（非 PR 没用上，
-      # 但 steps 里无法按事件条件化 checkout；仓库不大，全历史检出可接受）。
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
-          fetch-depth: 0
 
-      - name: Install ripgrep
-        run: sudo apt-get update && sudo apt-get install -y ripgrep
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
 
@@ -60,6 +50,35 @@ jobs:
 
       - name: EventBus scale regression
         run: make test-eventbus-scale
+
+  python-check:
+    name: Python Check
+    runs-on: ubuntu-latest
+    env:
+      # uv run 默认会重新同步并安装显式同步跳过的 wing-cli。
+      UV_NO_SYNC: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Install ripgrep
+        if: inputs.ref == ''
+        uses: ./.github/actions/install-ripgrep
+
+      # 手工检出任意历史 ref 时，工作树可能没有当前 workflow 的本地 action。
+      - name: Install ripgrep for an explicit ref
+        if: inputs.ref != ''
+        run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --no-install-package wing-cli
 
       # core + SDK + hooks（hooks 独立进程，见 Makefile）；总量覆盖率只作参考。
       # 必须走带覆盖率的 target：本地的 `make test-python` 为提速不带 `--cov`，
@@ -101,12 +120,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  # ── Probe: deterministic integration scenarios (fake provider) ─
   probe-check:
-    name: Probe Check
+    name: Probe Check (${{ matrix.shard || 'all' }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 手工检出历史 ref 时沿用该版本的完整 Probe 入口。
+        shard: ${{ fromJSON(inputs.ref == '' && '[1, 2, 3, 4]' || '[0]') }}
     env:
-      # uv run 默认会重新同步并安装显式同步跳过的 wing-cli。
       UV_NO_SYNC: "1"
 
     steps:
@@ -114,21 +136,58 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.ref }}
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
 
       - name: Install dependencies
         run: uv sync --locked --no-install-package wing-cli
 
-      - name: Ensure ripgrep is installed
+      - name: Install ripgrep
+        if: matrix.shard != 0
+        uses: ./.github/actions/install-ripgrep
+
+      - name: Install ripgrep for an explicit ref
+        if: matrix.shard == 0
         run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
 
       - name: Probe scenarios
+        if: matrix.shard != 0
+        env:
+          PROBE_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: make test-probe PROBE_TEST_ARGS="--probe-shard $PROBE_SHARD --durations=10"
+
+      - name: Probe scenarios for an explicit ref
+        if: matrix.shard == 0
         run: make test-probe
 
-  # ── Rust: format + clippy + test (with a coverage gate) ──────
+  rust-static:
+    name: Rust Clippy and Doctests
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo fmt check
+        run: cargo fmt --check
+
+      - name: Cargo clippy
+        run: cargo clippy -- -D warnings
+
+      - name: Cargo doctests
+        run: cargo test --workspace --doc
+
   rust-check:
     name: Rust Check
     runs-on: ubuntu-latest
@@ -149,26 +208,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           # llvm-tools-preview 是 cargo-llvm-cov 的运行时依赖（llvm-profdata / llvm-cov）。
-          components: rustfmt, clippy, llvm-tools-preview
+          components: llvm-tools-preview
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Install cargo-llvm-cov
+      - name: Install coverage and test tools
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov,cargo-nextest
 
-      - name: Cargo fmt check
-        run: cargo fmt --check
-
-      - name: Cargo clippy
-        run: cargo clippy -- -D warnings
-
-      # 与本地默认命令不同：这里必须用插桩构建，覆盖率产物供增量门禁与评论复用。
-      # 插桩构建落在 target/llvm-cov-target/（独立于普通构建产物，互不失效）。
+      # nextest 同时执行多个测试二进制，稳定版 doctest 走 rust-static。
       - name: Cargo test (instrumented)
-        run: make test-rust-cov
+        run: cargo llvm-cov nextest --workspace --no-report --no-fail-fast
 
       # 覆盖率产物（供 coverage-report job 渲染 PR 评论）：测试挂掉时也要导。
       # 只读既有 profraw 生成报告，不重跑测试；--summary-only 去掉 segments 明细

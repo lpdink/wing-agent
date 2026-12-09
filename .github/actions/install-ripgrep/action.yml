@@ -1,0 +1,19 @@
+name: Install ripgrep
+description: Install the pinned Linux x64 ripgrep binary on hosted CI runners
+runs:
+  using: composite
+  steps:
+    - name: Install rg from the upstream release
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=15.1.0
+        package="ripgrep-$version-x86_64-unknown-linux-musl"
+        archive="$RUNNER_TEMP/$package.tar.gz"
+        curl --fail --silent --show-error --location --retry 2 --max-time 30 \
+          --output "$archive" \
+          "https://github.com/BurntSushi/ripgrep/releases/download/$version/$package.tar.gz"
+        printf '%s  %s\n' 1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599 "$archive" \
+          | sha256sum --check
+        tar -xzf "$archive" -C "$RUNNER_TEMP" "$package/rg"
+        printf '%s\n' "$RUNNER_TEMP/$package" >> "$GITHUB_PATH"

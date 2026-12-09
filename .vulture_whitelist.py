@@ -69,6 +69,8 @@ UNKNOWN_KEY
 
 # ── pytest 插件钩子 ────────────────────────────────────────────────────
 # pytest 按名字调用，没有静态引用。
+pytest_addoption
+pytest_collection_modifyitems
 pytest_runtest_makereport
 pytest_terminal_summary
 pytest_sessionfinish
