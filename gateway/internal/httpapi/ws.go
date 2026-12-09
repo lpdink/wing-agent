@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -34,6 +35,7 @@ type outbound struct {
 	frames [][]byte
 	bytes  int
 	sent   chan struct{}
+	chunks int64
 	ctx    context.Context
 }
 
@@ -42,24 +44,28 @@ type outbound struct {
 type Client struct {
 	id, role string
 	declared bool
+	stats    *wsCounters
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	mu        sync.Mutex
-	ready     bool
-	out       []outbound
-	bytes     int
-	wake      chan struct{}
-	closeCode int
-	closeText string
+	mu         sync.Mutex
+	ready      bool
+	out        []outbound
+	bytes      int
+	eventBytes int
+	wake       chan struct{}
+	closeCode  int
+	closeText  string
 }
 
 func (c *Client) ID() string               { return c.id }
 func (c *Client) Context() context.Context { return c.ctx }
 
+func (c *Client) ReceivesEvents() bool { return c.role != RoleToolRuntime }
+
 // Enqueue appends an ordered and indivisible batch of application events.
 func (c *Client) Enqueue(events ...Event) bool {
-	if c.role == RoleToolRuntime {
+	if !c.ReceivesEvents() {
 		return false
 	}
 	batch, err := encodeEvents(events)
@@ -82,6 +88,9 @@ func encodeEvents(events []Event) (outbound, error) {
 		frames, err := eventFrames(data, event.Type)
 		if err != nil {
 			return outbound{}, err
+		}
+		if len(frames) > 1 {
+			batch.chunks++
 		}
 		batch.frames = append(batch.frames, frames...)
 		for _, frame := range frames {
@@ -123,6 +132,10 @@ func (c *Client) enqueue(batch outbound) bool {
 	}
 	if len(batch.frames) > 0 {
 		c.bytes += batch.bytes
+		if batch.sent == nil {
+			c.eventBytes += batch.bytes
+			c.stats.eventsChunked.Add(batch.chunks)
+		}
 		c.out = append(c.out, batch)
 		select {
 		case c.wake <- struct{}{}:
@@ -147,6 +160,9 @@ func (c *Client) stop(code int, text string) {
 func (c *Client) stopLocked(code int, text string) {
 	if c.closeCode == 0 {
 		c.closeCode, c.closeText = code, text
+		if code == websocket.CloseTryAgainLater {
+			c.stats.recycled.Add(1)
+		}
 	}
 	c.cancel()
 }
@@ -162,7 +178,8 @@ func (s *Server) Close() {
 	}
 }
 
-func (s *Server) client(id string) *Client {
+// Client finds the currently ready connection for id.
+func (s *Server) Client(id string) *Client {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c := s.peers[id]; c != nil && c.isReady() {
@@ -183,7 +200,7 @@ func (s *Server) reserve(r *http.Request, id, role string) *Client {
 		}
 	}
 	ctx, cancel := context.WithCancel(r.Context())
-	c := &Client{id: id, role: role, declared: declared, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
+	c := &Client{id: id, role: role, declared: declared, stats: &s.wsStats, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
 	s.peers[id] = c
 	return c
 }
@@ -212,7 +229,31 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(HardFrameBytes)
+	var cleanup []func()
+	if c.declared && s.options.RemoteTools != nil {
+		s.options.RemoteTools.Attach(c)
+		cleanup = append(cleanup, func() { s.options.RemoteTools.Detach(c) })
+	}
 	hello := ConnectResponse{Type: "connected", ClientID: c.id}
+	if c.role != RoleToolRuntime && s.list != nil {
+		hello.SessionListWatch = 1
+		hello.SessionListToken = s.list.attach(c)
+		cleanup = append(cleanup, func() { s.list.detach(c) })
+	}
+	if s.options.Sessions != nil && c.ReceivesEvents() {
+		cleanup = append(cleanup, func() { s.options.Sessions.Disconnect(c) })
+	}
+	disconnected := make(chan struct{})
+	context.AfterFunc(c.ctx, func() {
+		defer close(disconnected)
+		for _, release := range cleanup {
+			release()
+		}
+	})
+	defer func() {
+		c.cancel()
+		<-disconnected
+	}()
 	c.mu.Lock()
 	c.ready = true
 	c.mu.Unlock()
@@ -228,9 +269,6 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	}()
 	s.readLoop(conn, c)
 	c.stop(websocket.CloseNormalClosure, "")
-	if s.options.Sessions != nil {
-		s.options.Sessions.Disconnect(c)
-	}
 	<-done
 }
 
@@ -250,6 +288,11 @@ func (c *Client) write(conn *websocket.Conn, data []byte) bool {
 func (c *Client) writeLoop(conn *websocket.Conn) {
 	defer conn.Close()
 	defer c.cancel()
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.out, c.bytes, c.eventBytes = nil, 0, 0
+	}()
 	for c.ctx.Err() == nil {
 		c.mu.Lock()
 		if len(c.out) == 0 {
@@ -269,6 +312,10 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 				if !c.write(conn, frame) {
 					return
 				}
+				if batch.sent == nil {
+					c.stats.outboundFrames.Add(1)
+					c.stats.outboundBytes.Add(int64(len(frame)))
+				}
 			}
 			if batch.sent != nil {
 				close(batch.sent)
@@ -276,11 +323,13 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 		}
 		c.mu.Lock()
 		c.bytes -= batch.bytes
+		if batch.sent == nil {
+			c.eventBytes -= batch.bytes
+		}
 		c.mu.Unlock()
 	}
 	c.mu.Lock()
 	code, text := c.closeCode, c.closeText
-	c.out, c.bytes = nil, 0
 	c.mu.Unlock()
 	if code != 0 {
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, text), time.Now().Add(time.Second))
@@ -299,6 +348,10 @@ func (s *Server) readLoop(conn *websocket.Conn, c *Client) {
 				continue
 			}
 			c.sendFrameError(err, "", "")
+			continue
+		}
+		if _, isResult := fields["call_id"]; isResult {
+			s.receiveToolResult(c, data, fields)
 			continue
 		}
 		if c.role == RoleToolRuntime {
@@ -361,4 +414,35 @@ func (c *Client) sendFrameError(err error, session, request string) {
 		batch.bytes += len(data)
 	}
 	c.enqueue(batch)
+}
+
+// WebSocketStats reports the event writer counters and current queue sizes.
+type WebSocketStats struct {
+	BacklogBytes, MaxBacklogBytes      int64
+	OutboundBytes, OutboundFrames      int64
+	EventsChunked, SlowClientsRecycled int64
+}
+
+type wsCounters struct {
+	outboundBytes, outboundFrames, eventsChunked, recycled atomic.Int64
+}
+
+func (s *Server) WebSocketStats() WebSocketStats {
+	stats := WebSocketStats{
+		OutboundBytes: s.wsStats.outboundBytes.Load(), OutboundFrames: s.wsStats.outboundFrames.Load(),
+		EventsChunked: s.wsStats.eventsChunked.Load(), SlowClientsRecycled: s.wsStats.recycled.Load(),
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.peers {
+		if !c.ReceivesEvents() {
+			continue
+		}
+		c.mu.Lock()
+		queued := int64(c.eventBytes)
+		c.mu.Unlock()
+		stats.BacklogBytes += queued
+		stats.MaxBacklogBytes = max(stats.MaxBacklogBytes, queued)
+	}
+	return stats
 }

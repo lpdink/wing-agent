@@ -130,7 +130,7 @@ func (s *Server) subscription(subscribe bool) http.HandlerFunc {
 			WriteError(w, err)
 			return
 		}
-		c := s.client(id)
+		c := s.Client(id)
 		if subscribe {
 			if c == nil {
 				WriteError(w, &Error{Status: 400, Detail: "client not connected"})

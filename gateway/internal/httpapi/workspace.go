@@ -1,0 +1,212 @@
+package httpapi
+
+import (
+	"cmp"
+	"crypto/md5"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/lpdink/wing-agent/gateway/internal/workspace"
+)
+
+func (s *Server) registerWorkspace() {
+	s.router.HandleFunc(http.MethodGet, "/api/workspace/roots", func(w http.ResponseWriter, _ *http.Request) {
+		WriteJSON(w, 200, struct {
+			Roots []workspace.Root `json:"roots"`
+		}{workspace.Roots()})
+	})
+	s.router.HandleFunc(http.MethodGet, "/api/workspace/list", workspacePath(workspaceList))
+	s.router.HandleFunc(http.MethodGet, "/api/workspace/stat", workspacePath(func(w http.ResponseWriter, _ *http.Request, path string) {
+		entry, err := workspace.Stat(path)
+		if err != nil {
+			writeWorkspaceError(w, err)
+			return
+		}
+		WriteJSON(w, 200, entry)
+	}))
+	s.router.HandleFunc(http.MethodGet, "/api/workspace/read", workspacePath(workspaceRead))
+	s.router.HandleFunc(http.MethodHead, "/api/workspace/read", workspacePath(workspaceRead))
+}
+
+func workspacePath(handler func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !r.URL.Query().Has("path") {
+			WriteError(w, required("path"))
+			return
+		}
+		handler(w, r, queryLast(r, "path"))
+	}
+}
+
+func workspaceList(w http.ResponseWriter, r *http.Request, path string) {
+	offset, limit := 0, workspace.DefaultListLimit
+	for name, target := range map[string]*int{"offset": &offset, "limit": &limit} {
+		if r.URL.Query().Has(name) {
+			value, err := strconv.Atoi(strings.TrimSpace(queryLast(r, name)))
+			if err != nil {
+				WriteError(w, &Error{Status: 422, Detail: name + " must be an integer"})
+				return
+			}
+			*target = value
+		}
+	}
+	listing, err := workspace.List(path, offset, limit)
+	if err != nil {
+		writeWorkspaceError(w, err)
+		return
+	}
+	WriteJSON(w, 200, listing)
+}
+
+func writeWorkspaceError(w http.ResponseWriter, err error) {
+	var fileErr *workspace.Error
+	if errors.As(err, &fileErr) {
+		err = &Error{Status: fileErr.Status, Detail: fileErr.Detail}
+	}
+	WriteError(w, err)
+}
+
+func workspaceRead(w http.ResponseWriter, r *http.Request, path string) {
+	file, err := workspace.OpenRead(path)
+	if err != nil {
+		writeWorkspaceError(w, err)
+		return
+	}
+	defer file.Close()
+	size, modTime := file.Info.Size(), file.Info.ModTime()
+	mtime := float64(modTime.Unix()) + float64(modTime.Nanosecond())/1e9
+	stamp := strconv.FormatFloat(mtime, 'f', -1, 64)
+	if !strings.Contains(stamp, ".") {
+		stamp += ".0"
+	}
+	etag := fmt.Sprintf(`"%x"`, md5.Sum([]byte(stamp+"-"+strconv.FormatInt(size, 10))))
+	modified := modTime.UTC().Format(http.TimeFormat)
+	rangeValue := r.Header.Get("Range")
+	if ifRange := r.Header.Get("If-Range"); ifRange != "" && ifRange != etag && ifRange != modified {
+		rangeValue = ""
+	}
+	var ranges []byteRange
+	if rangeValue != "" {
+		var detail string
+		var status int
+		ranges, status, detail = parseByteRanges(rangeValue, size)
+		if status != 0 {
+			if status == http.StatusRequestedRangeNotSatisfiable {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Length", strconv.Itoa(len(detail)))
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, detail)
+			return
+		}
+	}
+	contentType := file.MIME
+	switch contentType {
+	case "text/html", "application/xhtml+xml", "image/svg+xml", "application/xml", "text/xml":
+		w.Header().Set("Content-Security-Policy", "sandbox")
+	}
+	if strings.HasPrefix(contentType, "text/") {
+		contentType += "; charset=utf-8"
+	} else if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	disposition := `inline; filename="` + file.Name + `"`
+	if escaped := strings.ReplaceAll(url.QueryEscape(file.Name), "+", "%20"); escaped != file.Name {
+		disposition = "inline; filename*=utf-8''" + escaped
+	}
+	headers := w.Header()
+	headers.Set("Content-Type", contentType)
+	headers.Set("Content-Disposition", disposition)
+	headers.Set("X-Content-Type-Options", "nosniff")
+	headers.Set("ETag", etag)
+	headers.Set("Last-Modified", modified)
+
+	// ServeContent handles streaming and multipart encoding. The workspace wire
+	// contract has its own Range parser and recognizes only If-Range.
+	request := &http.Request{Method: r.Method, Header: make(http.Header)}
+	var normalized []string
+	for _, part := range ranges {
+		normalized = append(normalized, fmt.Sprintf("%d-%d", part.start, part.end-1))
+	}
+	if len(normalized) != 0 {
+		request.Header.Set("Range", "bytes="+strings.Join(normalized, ","))
+	}
+	http.ServeContent(w, request, file.Name, modTime, io.NewSectionReader(file, 0, size))
+}
+
+type byteRange struct{ start, end int64 }
+
+func parseByteRanges(value string, size int64) ([]byteRange, int, string) {
+	unit, specs, ok := strings.Cut(value, "=")
+	if !ok {
+		return nil, 400, "Malformed range header"
+	}
+	if !strings.EqualFold(strings.TrimSpace(unit), "bytes") {
+		return nil, 400, "Only support bytes range"
+	}
+	if strings.Count(specs, ",") >= 100 {
+		return nil, 0, ""
+	}
+	var ranges []byteRange
+	for _, spec := range strings.Split(specs, ",") {
+		a, b, ok := strings.Cut(spec, "-")
+		a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+		if !ok || (a == "" && b == "") {
+			continue
+		}
+		start, end := int64(0), size
+		if a == "" {
+			n, err := strconv.ParseInt(b, 10, 64)
+			if err != nil {
+				continue
+			}
+			if n <= 0 {
+				return nil, 416, ""
+			}
+			start = size - min(size, n)
+		} else {
+			var err error
+			start, err = strconv.ParseInt(a, 10, 64)
+			if err != nil {
+				continue
+			}
+			if b != "" {
+				n, err := strconv.ParseInt(b, 10, 64)
+				if err != nil {
+					continue
+				}
+				if n < size {
+					end = n + 1
+				}
+			}
+		}
+		if start < 0 || start >= size {
+			return nil, 416, ""
+		}
+		if start >= end {
+			return nil, 400, "Range header: start must be less than end"
+		}
+		ranges = append(ranges, byteRange{start, end})
+	}
+	if len(ranges) == 0 {
+		return nil, 400, "Range header: range must be requested"
+	}
+	slices.SortFunc(ranges, func(a, b byteRange) int { return cmp.Compare(a.start, b.start) })
+	merged := ranges[:1]
+	for _, part := range ranges[1:] {
+		last := &merged[len(merged)-1]
+		if part.start <= last.end {
+			last.end = max(last.end, part.end)
+		} else {
+			merged = append(merged, part)
+		}
+	}
+	return merged, 0, ""
+}
