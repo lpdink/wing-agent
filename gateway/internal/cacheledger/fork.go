@@ -3,7 +3,6 @@ package cacheledger
 import (
 	"context"
 	"math"
-	"slices"
 	"strings"
 
 	"github.com/lpdink/wing-agent/gateway/internal/provider/cache"
@@ -17,15 +16,24 @@ func (l *Ledger) findFork(ctx context.Context, q *sqlite.Queries, id string, pre
 	latest := calls[0]
 	// The normal append path can decide from the stored fingerprint alone.
 	if latest.Segments >= 0 && latest.Segments <= len(prefixes.segments) &&
-		(ref == nil || latest.Segments >= ref.Segments) && latest.Fingerprint == prefixes.at(latest.Segments) {
-		return nil, ref, nil
+		(ref == nil || latest.Segments >= ref.Segments) {
+		fp, err := prefixes.at(ctx, latest.Segments)
+		if err != nil {
+			return nil, nil, err
+		}
+		if latest.Fingerprint == fp {
+			return nil, ref, nil
+		}
 	}
 	blob, err := lookupHead(ctx, q, id, latest.Fingerprint)
 	if err != nil {
 		return nil, nil, err
 	}
-	prior, err := decodeHead(blob, latest.Fingerprint)
+	prior, err := decodeHead(ctx, blob, latest.Fingerprint)
 	if err != nil {
+		if cause := ctx.Err(); cause != nil {
+			return nil, nil, cause
+		}
 		// The upsert in this transaction replaces a missing or damaged head.
 		l.warn(ctx, "cache snapshot unavailable", id, err)
 		return nil, nil, nil
@@ -34,16 +42,19 @@ func (l *Ledger) findFork(ctx context.Context, q *sqlite.Queries, id string, pre
 	if ref != nil {
 		limit = ref.Segments
 	}
-	fork := compareHead(prior, prefixes.segments, limit, latest.TS)
+	fork := compareHead(ctx, prior, prefixes.segments, limit, latest.TS)
 	if fork != nil && ref != nil {
-		fork.TokensLost = new(estimateLostTokens(prefixes.segments, fork.Index, ref))
+		fork.TokensLost = new(estimateLostTokens(ctx, prefixes.segments, fork.Index, ref))
 	}
-	return fork, ref, nil
+	return fork, ref, ctx.Err()
 }
 
-func compareHead(prior, current []cache.Segment, limit int, latestTS string) *ForkRow {
+func compareHead(ctx context.Context, prior, current []cache.Segment, limit int, latestTS string) *ForkRow {
 	index := 0
 	for index < min(len(prior), len(current)) && sameKey(prior[index], current[index]) {
+		if ctx.Err() != nil {
+			return nil
+		}
 		index++
 	}
 	if index >= limit {
@@ -62,9 +73,9 @@ func compareHead(prior, current []cache.Segment, limit int, latestTS string) *Fo
 	switch {
 	case next == nil:
 		fork.Kind, fork.Label = "remove", old.Label
-	case old == nil || !hasLabel(prior[index:], next.Label):
+	case old == nil || !hasLabel(ctx, prior[index:], next.Label):
 		fork.Kind, fork.Label = "insert", next.Label
-	case !hasLabel(current[index:], old.Label):
+	case !hasLabel(ctx, current[index:], old.Label):
 		fork.Kind, fork.Label = "remove", old.Label
 	default:
 		fork.Kind, fork.Label = "modify", next.Label
@@ -86,13 +97,24 @@ func sameKey(left, right cache.Segment) bool {
 	return left.Label == right.Label && left.SHA == right.SHA
 }
 
-func hasLabel(segments []cache.Segment, label string) bool {
-	return slices.ContainsFunc(segments, func(segment cache.Segment) bool { return segment.Label == label })
+func hasLabel(ctx context.Context, segments []cache.Segment, label string) bool {
+	for _, segment := range segments {
+		if ctx.Err() != nil {
+			return false
+		}
+		if segment.Label == label {
+			return true
+		}
+	}
+	return false
 }
 
-func estimateLostTokens(segments []cache.Segment, forkIndex int, ref *record) int64 {
+func estimateLostTokens(ctx context.Context, segments []cache.Segment, forkIndex int, ref *record) int64 {
 	var before, total int64
 	for index, segment := range segments[:ref.Segments] {
+		if ctx.Err() != nil {
+			return 0
+		}
 		total += int64(segment.Chars)
 		if index < forkIndex {
 			before = total
