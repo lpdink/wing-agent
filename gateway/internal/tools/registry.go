@@ -165,6 +165,7 @@ func (s Snapshot) Declarations() []Declaration {
 		d.Parameters = bytes.Clone(d.Parameters)
 		out = append(out, d)
 	}
+	slices.SortFunc(out, func(a, b Declaration) int { return cmp.Compare(a.Name, b.Name) })
 	return out
 }
 
