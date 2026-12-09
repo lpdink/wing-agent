@@ -109,12 +109,12 @@ func (s *Service) Tags(ctx context.Context, id string, add, remove []string) (Ta
 	if err != nil {
 		return TagResult{}, err
 	}
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return TagResult{}, err
 	}
-	defer release()
-	key, store, err := s.resolve(id)
+	defer reservation.release()
+	key, store, err := reservation.target.id, reservation.target.store, reservation.target.err
 	if err != nil {
 		return TagResult{}, err
 	}

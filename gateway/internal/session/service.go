@@ -142,21 +142,21 @@ func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, erro
 		id = generatedID()
 	}
 	for {
-		key, release, err := s.reserveSession(ctx, id)
+		reservation, err := s.reserveSession(ctx, id)
 		if err != nil {
 			return Snapshot{}, err
 		}
-		owner, adopted, retry, err := s.createReserved(ctx, req, tags, id, key)
+		owner, adopted, retry, err := s.createReserved(ctx, req, tags, id, reservation)
 		if err != nil {
-			release()
+			reservation.release()
 			return Snapshot{}, err
 		}
 		if retry != "" {
-			release()
+			reservation.release()
 			id = retry
 			continue
 		}
-		defer release()
+		defer reservation.release()
 		if adopted {
 			if req.ParentSessionID != nil {
 				s.options.Logger.WarnContext(ctx, fmt.Sprintf("Session %s: create-or-adopt ignores parent session id %q (lineage is written once, at creation)", owner.id, *req.ParentSessionID), "session_id", owner.id)
@@ -169,19 +169,23 @@ func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, erro
 
 // createReserved returns the canonical spelling for a fresh reservation if the
 // atomic filesystem claim resolved a previously unknown alias.
-func (s *Service) createReserved(ctx context.Context, req CreateOptions, tags []string, id, key string) (*Session, bool, string, error) {
+func (s *Service) createReserved(ctx context.Context, req CreateOptions, tags []string, requested string, reservation *sessionReservation) (*Session, bool, string, error) {
+	id := reservation.target.id
 	if req.ID != nil {
-		owner, err := s.ensureReserved(id)
+		owner, err := reservation.ensure(reservation.target)
 		if !errors.Is(err, ErrNotFound) {
 			return owner, true, "", err
 		}
 	} else {
-		_, _, err := s.resolve(id)
+		err := reservation.target.err
 		if err == nil || errors.Is(err, ErrArchived) {
 			return nil, false, generatedID(), nil
 		}
 		if !errors.Is(err, ErrNotFound) {
 			return nil, false, "", err
+		}
+		if id != requested {
+			return nil, false, generatedID(), nil
 		}
 	}
 	store := s.options.File
@@ -211,7 +215,7 @@ func (s *Service) createReserved(ctx context.Context, req CreateOptions, tags []
 		if err != nil {
 			return nil, false, "", err
 		}
-		if reservationKey(canonical) != key {
+		if reservationKey(canonical) != reservation.key {
 			return nil, false, canonical, nil
 		}
 		id = canonical
@@ -224,7 +228,7 @@ func (s *Service) createReserved(ctx context.Context, req CreateOptions, tags []
 	if err != nil && !errors.Is(err, syscall.ELOOP) {
 		return nil, false, "", err
 	}
-	owner, err := s.publishSession(id, store, log, meta, cfg, conversation.NewChain(nil), false, req.ID == nil)
+	owner, err := reservation.publish(id, store, log, meta, cfg, conversation.NewChain(nil), false, req.ID == nil)
 	if err != nil && log != nil {
 		log.Seal()
 	}
@@ -253,62 +257,76 @@ func generatedID() string {
 	return time.Now().Local().Format("20060102-150405-") + messageID()[:8]
 }
 
-func (s *Service) install(id string, store Backend, log storage.MessageLog, meta storage.Metadata, cfg binding, chain *conversation.Chain, materialized, generated bool) *Session {
-	entry := &managedSession{s, store, log, id, meta, materialized, generated, cfg}
-	owner := startOwner(s.root, id, nil, chain, s.options.Run, entry)
-	s.loaded[id] = owner
-	return owner
-}
-
 // resolve returns an existing live key and backend without hydration.
 func (s *Service) resolve(id string) (string, Backend, error) {
+	target := s.lookupSession(id, "")
+	if target.err != nil {
+		return "", nil, target.err
+	}
+	return target.id, target.store, nil
+}
+
+// lookupSession identifies the live or archived directory. A mutation can
+// use its result only if the resolved identity matches the reservation.
+func (s *Service) lookupSession(id, heldKey string) sessionLookup {
 	if storage.ValidateSessionID(id) != nil {
-		return "", nil, notFound(id)
+		return sessionLookup{err: notFound(id)}
 	}
+	matches := func(key string) bool { return heldKey == "" || reservationKey(key) == heldKey }
 	if owner := s.owner(id); owner != nil {
-		return id, owner.managed.store, nil
+		if !matches(id) {
+			return sessionLookup{id: id, err: errSessionKeyChanged}
+		}
+		return sessionLookup{id: id, store: owner.managed.store}
 	}
+	claimed := id
 	for _, store := range []Backend{s.options.File, s.memory} {
 		key, err := store.ResolveID(id)
 		if errors.Is(err, syscall.ELOOP) {
 			continue
 		}
 		if err != nil {
-			return "", nil, err
+			return sessionLookup{err: err}
 		}
 		if key == "" {
 			continue
 		}
+		claimed = key
 		if owner := s.owner(key); owner != nil {
+			if !matches(key) {
+				return sessionLookup{id: key, err: errSessionKeyChanged}
+			}
 			s.logAlias(id, key)
-			return key, owner.managed.store, nil
+			return sessionLookup{id: key, store: owner.managed.store}
 		}
 		exists, err := store.Exists(key)
 		if err != nil {
-			return "", nil, err
+			return sessionLookup{err: err}
 		}
 		if exists {
+			if !matches(key) {
+				return sessionLookup{id: key, err: errSessionKeyChanged}
+			}
 			s.logAlias(id, key)
-			return key, store, nil
+			return sessionLookup{id: key, store: store}
 		}
 	}
-	return "", nil, s.missing(id)
-}
-
-func (s *Service) missing(id string) error {
 	if archive, ok := s.options.File.(fileArchive); ok {
 		key, err := archive.ResolveArchivedID(id)
-		if errors.Is(err, syscall.ELOOP) {
-			return notFound(id)
-		}
-		if err != nil {
-			return err
+		if err != nil && !errors.Is(err, syscall.ELOOP) {
+			return sessionLookup{err: err}
 		}
 		if key != "" {
-			return fmt.Errorf("Session %q is archived: %w", key, ErrArchived)
+			if !matches(key) {
+				return sessionLookup{id: key, err: errSessionKeyChanged}
+			}
+			return sessionLookup{id: key, err: fmt.Errorf("Session %q is archived: %w", key, ErrArchived)}
 		}
 	}
-	return notFound(id)
+	if !matches(claimed) {
+		return sessionLookup{id: claimed, err: errSessionKeyChanged}
+	}
+	return sessionLookup{id: claimed, err: notFound(id)}
 }
 
 func notFound(id string) error { return fmt.Errorf("%w: %q", ErrNotFound, id) }
@@ -342,25 +360,28 @@ func (s *Service) logAlias(requested, canonical string) {
 	}
 }
 
-// ensureReserved hydrates and publishes a canonical owner under its per-key reservation.
-func (s *Service) ensureReserved(id string) (*Session, error) {
-	key, store, err := s.resolve(id)
-	if err != nil {
-		return nil, err
+// ensure hydrates the resolved target while its reservation is held.
+func (r *sessionReservation) ensure(target sessionLookup) (*Session, error) {
+	if target.err != nil {
+		return nil, target.err
 	}
-	if owner := s.owner(key); owner != nil {
+	if reservationKey(target.id) != r.key {
+		return nil, errSessionKeyChanged
+	}
+	s := r.service
+	if owner := s.owner(target.id); owner != nil {
 		return owner, nil
 	}
-	log, meta, cfg, chain, err := s.readSession(key, store)
+	log, meta, cfg, chain, err := s.readSession(target.id, target.store)
 	if err != nil {
 		return nil, err
 	}
-	owner, err := s.publishSession(key, store, log, meta, cfg, chain, true, false)
+	owner, err := r.publish(target.id, target.store, log, meta, cfg, chain, true, false)
 	if err != nil {
 		log.Seal()
 		return nil, err
 	}
-	s.notifyChange(key)
+	s.notifyChange(target.id)
 	return owner, nil
 }
 
@@ -400,12 +421,12 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 }
 
 func (s *Service) ensure(ctx context.Context, id string) (*Session, error) {
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
-	return s.ensureReserved(id)
+	defer reservation.release()
+	return reservation.ensure(reservation.target)
 }
 
 func (s *Service) hot(id string) (*Session, error) {
@@ -427,12 +448,12 @@ func (s *Service) findLoaded(id string) (*Session, error) {
 }
 
 func (s *Service) Resume(ctx context.Context, id string, override Override) (Snapshot, error) {
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	defer release()
-	owner, err := s.ensureReserved(id)
+	defer reservation.release()
+	owner, err := reservation.ensure(reservation.target)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -456,16 +477,16 @@ func (s *Service) Post(ctx context.Context, id string, input Input) error {
 	if err := validateInput(input); err != nil {
 		return err
 	}
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return err
 	}
-	defer release()
-	owner, err := s.ensureReserved(id)
+	defer reservation.release()
+	owner, err := reservation.ensure(reservation.target)
 	if err != nil {
 		return err
 	}
-	owner, err = s.writableOwner(ctx, owner)
+	owner, err = reservation.writableOwner(ctx, owner)
 	if err != nil {
 		return err
 	}
@@ -474,7 +495,7 @@ func (s *Service) Post(ctx context.Context, id string, input Input) error {
 
 // writableOwner resolves a generated draft to its physical owner before a
 // first write. The caller holds the requested ID's reservation throughout.
-func (s *Service) writableOwner(ctx context.Context, owner *Session) (*Session, error) {
+func (r *sessionReservation) writableOwner(ctx context.Context, owner *Session) (*Session, error) {
 	if !owner.managed.generated || !owner.managed.store.Durable() {
 		return owner, nil
 	}
@@ -483,7 +504,7 @@ func (s *Service) writableOwner(ctx context.Context, owner *Session) (*Session, 
 		return nil, err
 	}
 	if canonical != "" && canonical != owner.id {
-		return s.convergeDraft(ctx, owner, canonical)
+		return r.convergeDraft(ctx, owner, canonical)
 	}
 	return owner, nil
 }
@@ -491,8 +512,9 @@ func (s *Service) writableOwner(ctx context.Context, owner *Session) (*Session, 
 // A generated draft and an explicit spelling can coexist before either writes.
 // Once both paths resolve to one directory, move the draft's subscribers to
 // the registered canonical owner before admitting the first write.
-func (s *Service) convergeDraft(ctx context.Context, draft *Session, canonical string) (*Session, error) {
-	owner, err := s.ensureReserved(canonical)
+func (r *sessionReservation) convergeDraft(ctx context.Context, draft *Session, canonical string) (*Session, error) {
+	s := r.service
+	owner, err := r.ensure(s.lookupSession(canonical, r.key))
 	if err != nil {
 		return nil, err
 	}
@@ -587,20 +609,19 @@ func (s *Service) Disconnect(ctx context.Context, key string) {
 }
 
 func (s *Service) EnsureDurable(ctx context.Context, id string) error {
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return err
 	}
-	defer release()
-	key, _, err := s.resolve(id)
-	if err != nil {
-		return err
+	defer reservation.release()
+	if reservation.target.err != nil {
+		return reservation.target.err
 	}
-	owner := s.owner(key)
+	owner := s.owner(reservation.target.id)
 	if owner == nil {
 		return nil
 	}
-	owner, err = s.writableOwner(ctx, owner)
+	owner, err = reservation.writableOwner(ctx, owner)
 	if err != nil {
 		return err
 	}
@@ -624,20 +645,20 @@ func (s *Service) SessionWillRunAgain(ctx context.Context, id string) (bool, err
 }
 
 func (s *Service) Interrupt(ctx context.Context, id string) error {
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return err
 	}
-	owner, err := s.hot(id)
+	owner, err := reservation.hot()
 	if err == nil {
-		owner, err = s.writableOwner(ctx, owner)
+		owner, err = reservation.writableOwner(ctx, owner)
 	}
 	if err != nil {
-		release()
+		reservation.release()
 		return err
 	}
 	settled, err := owner.beginInterrupt(ctx)
-	release()
+	reservation.release()
 	if err != nil {
 		return err
 	}
