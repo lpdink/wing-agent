@@ -3,8 +3,6 @@ package app
 import (
 	"context"
 	"net/http"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/lpdink/wing-agent/gateway/internal/cacheledger"
@@ -32,7 +30,7 @@ func cacheObserver(ledger *cacheledger.Ledger) func(context.Context, turn.CacheC
 
 func registerCacheRoutes(router *httpapi.Router, ledger *cacheledger.Ledger, resolve func(context.Context, string) (string, error)) {
 	router.RegisterApplication(httpapi.ApplicationRoutes{SessionCache: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query()
+		query := httpapi.ParseQuery(r.URL.RawQuery)
 		var requested string
 		var problems []string
 		if ids := query["session_id"]; len(ids) == 0 {
@@ -43,7 +41,7 @@ func registerCacheRoutes(router *httpapi.Router, ledger *cacheledger.Ledger, res
 		limit := cacheledger.DefaultLimit
 		if limits := query["limit"]; len(limits) != 0 {
 			var problem string
-			limit, problem = cacheLimit(limits[len(limits)-1])
+			limit, problem = httpapi.QueryInt(limits[len(limits)-1], 1, cacheledger.MaxCalls)
 			if problem != "" {
 				problems = append(problems, problem)
 			}
@@ -58,24 +56,4 @@ func registerCacheRoutes(router *httpapi.Router, ledger *cacheledger.Ledger, res
 		}
 		httpapi.WriteJSON(w, http.StatusOK, ledger.Report(r.Context(), canonical, requested, limit))
 	})})
-}
-
-// Match the query integer coercion used by FastAPI, including string numbers
-// with a zero fractional part or digit separators.
-var cacheLimitSyntax = regexp.MustCompile(`^[+-]?[0-9]+(_[0-9]+)*(\.0+)?$`)
-
-func cacheLimit(raw string) (int, string) {
-	raw = strings.TrimSpace(raw)
-	if !cacheLimitSyntax.MatchString(raw) {
-		return 0, "Input should be a valid integer, unable to parse string as an integer"
-	}
-	integer, _, _ := strings.Cut(raw, ".")
-	limit, _ := strconv.ParseInt(strings.ReplaceAll(integer, "_", ""), 10, 64)
-	if limit < 1 {
-		return 0, "Input should be greater than or equal to 1"
-	}
-	if limit > cacheledger.MaxCalls {
-		return 0, "Input should be less than or equal to 200"
-	}
-	return int(limit), ""
 }
