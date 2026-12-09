@@ -298,23 +298,35 @@ func (s *Session) Detach(ctx context.Context, key string) error {
 }
 
 func (st *state) publish(events ...Event) {
-	if st.managed != nil && len(events) > 0 {
-		st.lastActive = time.Now()
-		prepared := make([]Event, 0, len(events))
+	st.publishPrepared(st.preparePublication(events)...)
+}
+
+// preparePublication settles history before a subscriber or application
+// observer can see the first event. After an append failure the stamped events
+// remain available for best-effort notification.
+func (st *state) preparePublication(events []Event) []Event {
+	if st.managed == nil || len(events) == 0 {
+		return events
+	}
+	st.lastActive = time.Now()
+	prepared := make([]Event, 0, len(events))
+	for _, event := range events {
+		if st.writing && (len(st.deferred) != 0 || conversation.EventPersists(event.Type)) {
+			st.deferred = append(st.deferred, event)
+			continue
+		}
+		prepared = append(prepared, stampEvent(event))
+	}
+	if err := st.persistEvents(prepared); err != nil {
+		st.managed.service.options.Logger.Warn("Could not persist session events", "session_id", st.managed.id, "error", err)
+	}
+	return prepared
+}
+
+func (st *state) publishPrepared(events ...Event) {
+	if st.managed != nil {
+		visible := events[:0]
 		for _, event := range events {
-			if st.writing && (len(st.deferred) != 0 || conversation.EventPersists(event.Type)) {
-				st.deferred = append(st.deferred, event)
-				continue
-			}
-			event = stampEvent(event)
-			if event.wire == nil && conversation.EventPersists(event.Type) {
-				persisted, err := st.persistEvent(event)
-				if err == nil {
-					event = persisted
-				} else {
-					st.managed.service.options.Logger.Warn("Could not persist session event", "session_id", event.SessionID, "error", err)
-				}
-			}
 			event.WillRunAgain = st.willRunAgain()
 			st.recordUsage(event)
 			if observer := st.managed.service.options.OnEvent; observer != nil {
@@ -324,10 +336,10 @@ func (st *state) publish(events ...Event) {
 				st.changed()
 			}
 			if event.Type != "llm_call_finished" {
-				prepared = append(prepared, event)
+				visible = append(visible, event)
 			}
 		}
-		events = prepared
+		events = visible
 	}
 	if len(events) == 0 {
 		return
@@ -461,9 +473,12 @@ func (s *Session) waitInterrupt(ctx context.Context, settled <-chan struct{}) er
 			if st.managed != nil && st.managed.service.options.OnWorkerStall != nil {
 				st.managed.service.options.OnWorkerStall(s.id)
 			}
-			st.publish(st.active.event("notice", map[string]any{"level": "error", "message": "worker did not stop after cancellation"}))
+			events := []Event{st.active.event("notice", map[string]any{"level": "error", "message": "worker did not stop after cancellation"})}
 			for _, ids := range st.interrupted {
-				st.publish(st.active.event("interrupted", ids))
+				events = append(events, st.active.event("interrupted", ids))
+			}
+			for _, event := range st.preparePublication(events) {
+				st.publishPrepared(event)
 			}
 			st.interrupted = nil
 			return nil
@@ -508,22 +523,26 @@ func (st *state) finish(t *Turn, result Result, canceled bool) {
 	st.active = nil
 	st.startedAt = nil
 	st.clearUncommitted()
+	var events []Event
 	if len(preparing) != 0 && !errors.Is(result.Err, ErrUncertainHistory) {
-		st.publish(t.event("user_messages_dropped", preparing))
+		events = append(events, t.event("user_messages_dropped", preparing))
 	}
 	if canceled || len(st.interrupted) != 0 {
 		for index, ids := range st.interrupted {
 			if index == 0 && !errors.Is(result.Err, ErrUncertainHistory) {
 				ids = append(preparing, ids...)
 			}
-			st.publish(t.event("interrupted", ids))
+			events = append(events, t.event("interrupted", ids))
 		}
 	} else {
-		st.publish(t.event("turn_result", result))
+		events = append(events, t.event("turn_result", result))
 		if result.Err != nil && result.Subtype != "error_max_turns" {
-			st.publish(t.event("error", result.Err.Error()))
+			events = append(events, t.event("error", result.Err.Error()))
 		}
-		st.publish(t.event("done", result))
+		events = append(events, t.event("done", result))
+	}
+	for _, event := range st.preparePublication(events) {
+		st.publishPrepared(event)
 	}
 	if errors.Is(result.Err, ErrUncertainHistory) {
 		st.publish(t.event("session_history_refreshed", st.snapshot(t.session.id)))

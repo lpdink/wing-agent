@@ -37,6 +37,9 @@ func (s *FileStore) StageFork(ctx context.Context, content ForkContent) (ForkSta
 		return nil, err
 	}
 	s.cleanForkStages.Do(s.removeAbandonedForks)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dir, err := os.MkdirTemp(s.root, forkStagePrefix)
 	if err != nil {
 		return nil, err
@@ -50,14 +53,22 @@ func (s *FileStore) StageFork(ctx context.Context, content ForkContent) (ForkSta
 }
 
 func (s *FileStore) writeFork(ctx context.Context, dir string, content ForkContent) error {
-	lines, err := prepareRecords(content.Records)
+	lines, err := prepareRecordsContext(ctx, content.Records)
 	if err != nil {
 		return err
 	}
 	if len(lines) != 0 {
 		err = publishFile(pathIn(dir, historyFile), func(file *os.File) error {
-			return s.writeBatch(file, 0, lines)
-		}, s.syncHistory)
+			return s.writeHistoryRecords(ctx, file, lines)
+		}, func(file *os.File) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.syncHistory(file); err != nil {
+				return err
+			}
+			return ctx.Err()
+		})
 		if err != nil {
 			return fmt.Errorf("stage fork history: %w", err)
 		}
@@ -85,10 +96,16 @@ func (s *FileStore) writeFork(ctx context.Context, dir string, content ForkConte
 			slog.WarnContext(ctx, "Could not copy fork media", "media_id", id, "error", err)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(content.Media) != 0 {
 		if err := syncDirectory(media); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			slog.WarnContext(ctx, "Could not sync fork media directory", "error", err)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := syncDirectory(dir); err != nil {
 		return fmt.Errorf("sync fork stage: %w", err)
@@ -170,7 +187,7 @@ func (s *MemoryStore) StageFork(ctx context.Context, content ForkContent) (ForkS
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	records, err := prepareRecords(content.Records)
+	records, err := prepareRecordsContext(ctx, content.Records)
 	if err != nil {
 		return nil, err
 	}

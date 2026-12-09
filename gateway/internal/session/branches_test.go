@@ -1,14 +1,17 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
@@ -66,6 +69,79 @@ func TestForkMetadataFailureDoesNotPublishChild(t *testing.T) {
 	branch, err := service.Fork(ctx, forkTestParent, "current")
 	if err != nil || value(branch.Session.Metadata.ForkedFrom) != forkTestParent || len(branch.Session.Messages) != 1 {
 		t.Fatalf("retry fork: %+v, %v", branch, err)
+	}
+}
+
+func TestMemoryForkWithLoopingFileRoot(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	source, err := service.Create(ctx, CreateOptions{Backend: ptr("memory")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := serviceWatcher(t, ctx, service, source.ID, "memory-source")
+	if err := service.Post(ctx, source.ID, Input{RequestID: "seed", Content: "memory history"}); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, ctx, events, "done")
+
+	moved := filepath.Join(t.TempDir(), "sessions")
+	if err := os.Rename(root, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(root), root); err != nil {
+		t.Fatal(err)
+	}
+	branch, err := service.Fork(ctx, source.ID, "current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := service.Resume(ctx, branch.Session.ID, Override{})
+	if err != nil || child.Backend != "memory" || value(child.Metadata.ForkedFrom) != source.ID ||
+		len(child.Messages) != 1 || child.Messages[0].Text() != "memory history" {
+		t.Fatalf("resumed memory fork: %+v, %v", child, err)
+	}
+}
+
+func TestForkToolArgumentsMatchStagedJSONAndColdHistory(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	const source = "legacy-tool-input"
+	const input = `{ "file_path" : "old.txt", "data" : [ 1, { "a" : "<>&\u4e2d", "b": null } ] }`
+	const canonical = `{"file_path":"old.txt","data":[1,{"a":"<>&\u4e2d","b":null}]}`
+	seedHistory(t, root, source, `{}`,
+		`{"uuid":"u1","role":"user","content":"read the file"}`,
+		`{"uuid":"a1","parent_uuid":"u1","role":"assistant","content_blocks":[{"type":"tool_use","id":"call-1","name":"Read","input":`+input+`}]}`,
+		`{"uuid":"t1","parent_uuid":"a1","role":"tool","tool_call_id":"call-1","content":"file contents"}`,
+	)
+	original, err := service.Resume(ctx, source, Override{})
+	if err != nil || len(original.Messages) != 3 || len(original.Messages[1].Blocks) != 1 || string(original.Messages[1].Blocks[0].Input) != input {
+		t.Fatalf("legacy source did not retain raw tool input: %+v, %v", original.Messages, err)
+	}
+	branch, err := service.Fork(ctx, source, "current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := branch.Session.ID
+	hot, err := service.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := service.Release(ctx, id); err != nil || !result.Released {
+		t.Fatalf("release fork: %+v, %v", result, err)
+	}
+	cold, err := service.Resume(ctx, id, Override{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := os.ReadFile(filepath.Join(root, id, "history.jsonl"))
+	if err != nil || !bytes.Contains(history, []byte(`"input":`+canonical)) {
+		t.Fatalf("published tool input is not canonical: %s, %v", history, err)
+	}
+	for i, messages := range [][]conversation.Message{branch.Session.Messages, hot.Messages, cold.Messages} {
+		if len(messages) != 3 || len(messages[1].Blocks) != 1 || string(messages[1].Blocks[0].Input) != canonical {
+			t.Errorf("snapshot %d differs from published tool input: %+v", i, messages)
+		}
 	}
 }
 

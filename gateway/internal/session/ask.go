@@ -98,16 +98,31 @@ func (st *state) answer(waiting *pendingQuestion, input Input) {
 	}
 }
 
+func (waiting *pendingQuestion) settledEvent(status string, answer *string) Event {
+	return waiting.turn.event("ask_settled", Answer{Question: waiting.question, State: status, Text: answer})
+}
+
 func (st *state) settleQuestion(waiting *pendingQuestion, status string, answer *string, result askResult) {
 	delete(st.questions, waiting.question.ToolCallID)
-	st.publish(waiting.turn.event("ask_settled", Answer{
-		Question: waiting.question, State: status, Text: answer,
-	}))
+	st.publish(waiting.settledEvent(status, answer))
 	waiting.result <- result
 }
 
 func (st *state) interruptQuestions() {
+	waiters := make([]*pendingQuestion, 0, len(st.questions))
+	events := make([]Event, 0, len(st.questions))
 	for _, waiting := range st.questions {
-		st.settleQuestion(waiting, "interrupted", nil, askResult{err: context.Canceled})
+		waiters = append(waiters, waiting)
+		events = append(events, waiting.settledEvent("interrupted", nil))
+	}
+	events = st.preparePublication(events)
+	for index, waiting := range waiters {
+		delete(st.questions, waiting.question.ToolCallID)
+		// If a message append is in flight, all these events are deferred
+		// together. Settle the waiters while their notifications wait on it.
+		if len(events) != 0 {
+			st.publishPrepared(events[index])
+		}
+		waiting.result <- askResult{err: context.Canceled}
 	}
 }

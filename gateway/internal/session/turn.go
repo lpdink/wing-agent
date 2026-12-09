@@ -92,16 +92,25 @@ func (t *Turn) commitInputs(ctx context.Context, batch []Input, start bool) erro
 	committed := func(st *state, tip string, appliedCompact bool) {
 		ids := st.inbox.commit()
 		node, _ := st.chain.Find(tip)
-		st.publish(t.event("user_message_committed", InputCommit{Message: *node.Message, RequestIDs: ids}))
+		events := []Event{t.event("user_message_committed", InputCommit{Message: *node.Message, RequestIDs: ids})}
 		for _, input := range batch {
-			st.publish(t.event("user_message_accepted", input))
+			events = append(events, t.event("user_message_accepted", input))
+		}
+		if start {
+			events = append(events, t.event("turn_started", nil))
+		}
+		// The append has settled. Confirm its lifecycle records together but
+		// leave refresh after acceptance and before the turn-started event.
+		events = st.preparePublication(events)
+		for _, event := range events[:len(batch)+1] {
+			st.publishPrepared(event)
 		}
 		if appliedCompact {
 			t.compactionApplied = true
 			st.appliedPending(t.RequestID)
 		}
 		if start {
-			st.publish(t.event("turn_started", nil))
+			st.publishPrepared(events[len(events)-1])
 		}
 	}
 	failed := func(st *state, err error) {

@@ -3,6 +3,7 @@ package storage
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -222,12 +223,19 @@ func (s *FileStore) writeBatch(file *os.File, start int64, lines []json.RawMessa
 			}
 		}
 	}
+	return s.writeHistoryRecords(context.Background(), file, lines)
+}
+
+func (s *FileStore) writeHistoryRecords(ctx context.Context, file *os.File, lines []json.RawMessage) error {
 	for _, line := range lines {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if _, err := s.writeHistory(file, append(line, '\n')); err != nil {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (s *FileStore) restoreTail(file *os.File, offset int64) error {
