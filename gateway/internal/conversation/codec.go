@@ -45,7 +45,7 @@ func EncodeRecord(record RawRecord) ([]byte, error) {
 }
 
 func canonicalRecord(record RawRecord) RawRecord {
-	canonical := withoutFields(record, "target")
+	canonical := withoutFields(record)
 	if textField(record, "role") == string(RoleAssistant) {
 		delete(canonical, "content")
 		delete(canonical, "reasoning_content")
@@ -168,7 +168,7 @@ func decodeMessage(raw RawRecord) (Message, error) {
 	}
 	var row messageRecord
 	// Python accepts arbitrary flat content on read. Only text can be projected.
-	fields := withoutFields(raw, "ts", "content")
+	fields := withoutFields(raw, "ts", "content", "content_blocks", "media", "usage", "tool_calls", "tool_success")
 	data, err := json.Marshal(fields)
 	if err != nil {
 		return Message{}, err
@@ -177,6 +177,25 @@ func decodeMessage(raw RawRecord) (Message, error) {
 		return Message{}, err
 	}
 	_ = json.Unmarshal(raw["content"], &row.Content)
+	if !absent(raw["tool_success"]) {
+		flag, ok := jsonBool(raw["tool_success"])
+		if !ok {
+			return Message{}, errors.New("invalid tool_success field")
+		}
+		row.ToolSuccess = &flag
+	}
+	row.Media, err = decodeMedia(raw["media"])
+	if err != nil {
+		return Message{}, err
+	}
+	row.Usage, err = decodeUsage(raw["usage"])
+	if err != nil {
+		return Message{}, err
+	}
+	row.ToolCalls, err = decodeFlatToolCalls(raw["tool_calls"])
+	if err != nil {
+		return Message{}, err
+	}
 	timestamp := textField(raw, "ts")
 	if trimSpace(timestamp) == "" {
 		timestamp = ""
@@ -192,10 +211,14 @@ func decodeMessage(raw RawRecord) (Message, error) {
 	message.UsageBoundaryUUID = optionalText(row.UsageBoundaryUUID, &message.emptyBoundary)
 	message.OriginSessionID = optionalText(row.OriginSessionID, &message.emptyOrigin)
 	message.ToolCallID = optionalText(row.ToolCallID, &message.emptyToolCall)
-	if row.Blocks != nil {
-		message.Blocks = make([]Block, 0, len(*row.Blocks))
-		for _, row := range *row.Blocks {
-			block, err := row.block()
+	if !absent(raw["content_blocks"]) {
+		var blocks []RawRecord
+		if err := json.Unmarshal(raw["content_blocks"], &blocks); err != nil {
+			return Message{}, err
+		}
+		message.Blocks = make([]Block, 0, len(blocks))
+		for _, raw := range blocks {
+			block, err := decodeBlock(raw)
 			if err != nil {
 				return Message{}, err
 			}
@@ -205,28 +228,143 @@ func decodeMessage(raw RawRecord) (Message, error) {
 	return message, nil
 }
 
-func (row blockRecord) block() (Block, error) {
-	switch row.Type {
+func decodeBlock(raw RawRecord) (Block, error) {
+	kind := BlockType(textField(raw, "type"))
+	var block Block
+	block.Type = kind
+	switch kind {
 	case BlockText:
-		if row.Text != nil {
-			return Block{Type: row.Type, Text: *row.Text}, nil
+		if !absent(raw["text"]) && json.Unmarshal(raw["text"], &block.Text) == nil {
+			return block, nil
 		}
 	case BlockThinking:
-		var block Block
-		block.Type, block.Signature = row.Type, row.Signature
-		if row.Thinking != nil {
-			block.Thinking = *row.Thinking
+		if value, ok := raw["thinking"]; ok {
+			if absent(value) || json.Unmarshal(value, &block.Thinking) != nil {
+				break
+			}
 		}
-		if row.Redacted != nil {
-			block.Redacted = *row.Redacted
+		if signature := raw["signature"]; len(signature) != 0 && json.Unmarshal(signature, &block.Signature) != nil {
+			break
+		}
+		if value, ok := raw["redacted"]; ok {
+			redacted, valid := jsonBool(value)
+			if !valid {
+				break
+			}
+			block.Redacted = redacted
 		}
 		return block, nil
 	case BlockToolUse:
-		if row.ID != nil && row.Name != nil && objectOrMissing(row.Input) {
-			return Block{Type: row.Type, ID: *row.ID, Name: *row.Name, Input: toolArguments(row.Input), InputError: row.InputError}, nil
+		if !absent(raw["id"]) && json.Unmarshal(raw["id"], &block.ID) == nil &&
+			!absent(raw["name"]) && json.Unmarshal(raw["name"], &block.Name) == nil && objectOrMissing(raw["input"]) {
+			if value := raw["input_error"]; len(value) != 0 && json.Unmarshal(value, &block.InputError) != nil {
+				break
+			}
+			block.Input = toolArguments(raw["input"])
+			return block, nil
 		}
 	}
-	return Block{}, fmt.Errorf("invalid %q content block", row.Type)
+	return Block{}, fmt.Errorf("invalid %q content block", kind)
+}
+
+func decodeMedia(value json.RawMessage) ([]MediaRef, error) {
+	if absent(value) {
+		return nil, nil
+	}
+	var rows []RawRecord
+	if err := json.Unmarshal(value, &rows); err != nil {
+		return nil, err
+	}
+	var refs []MediaRef
+	for _, row := range rows {
+		var ref MediaRef
+		if absent(row["id"]) || json.Unmarshal(row["id"], &ref.ID) != nil ||
+			absent(row["mime"]) || json.Unmarshal(row["mime"], &ref.MIME) != nil {
+			return nil, errors.New("media reference needs id and mime")
+		}
+		for key, dst := range map[string]*int64{"bytes": &ref.Bytes, "width": &ref.Width, "height": &ref.Height} {
+			number, ok := jsonInteger(row[key])
+			if !ok {
+				return nil, fmt.Errorf("media reference needs %s", key)
+			}
+			*dst = number
+		}
+		if name := row["name"]; len(name) != 0 {
+			if err := json.Unmarshal(name, &ref.Name); err != nil {
+				return nil, err
+			}
+			if ref.Name != nil && utf8.RuneCountInString(*ref.Name) > 255 {
+				return nil, errors.New("media reference name exceeds 255 characters")
+			}
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+func decodeFlatToolCalls(value json.RawMessage) ([]ToolCall, error) {
+	if absent(value) {
+		return nil, nil
+	}
+	var rows []RawRecord
+	if err := json.Unmarshal(value, &rows); err != nil {
+		return nil, err
+	}
+	var calls []ToolCall
+	for _, row := range rows {
+		var call ToolCall
+		if absent(row["id"]) || json.Unmarshal(row["id"], &call.ID) != nil ||
+			absent(row["name"]) || json.Unmarshal(row["name"], &call.Name) != nil ||
+			absent(row["arguments"]) || !objectOrMissing(row["arguments"]) {
+			return nil, errors.New("flat tool call needs id, name and an arguments object")
+		}
+		call.Arguments = row["arguments"]
+		if value := row["arguments_error"]; len(value) != 0 && json.Unmarshal(value, &call.ArgumentsError) != nil {
+			return nil, errors.New("invalid arguments_error")
+		}
+		calls = append(calls, call)
+	}
+	return calls, nil
+}
+
+func decodeUsage(value json.RawMessage) (*Usage, error) {
+	if absent(value) {
+		return nil, nil
+	}
+	var row RawRecord
+	if err := json.Unmarshal(value, &row); err != nil {
+		return nil, err
+	}
+	var usage Usage
+	for key, dst := range map[string]*int64{
+		"prompt_tokens": &usage.PromptTokens, "completion_tokens": &usage.CompletionTokens, "cached_tokens": &usage.CachedTokens,
+	} {
+		if raw, exists := row[key]; exists {
+			number, ok := jsonInteger(raw)
+			if !ok {
+				return nil, fmt.Errorf("invalid usage field %s", key)
+			}
+			*dst = number
+		}
+	}
+	for key, dst := range map[string]*float64{"first_chunk_rt_ms": &usage.FirstChunkRTMS, "tokens_per_sec": &usage.TokensPerSecond} {
+		if raw, exists := row[key]; exists {
+			value, ok := jsonFloat(raw)
+			if !ok {
+				return nil, fmt.Errorf("invalid usage field %s", key)
+			}
+			*dst = value
+		}
+	}
+	for key, dst := range map[string]*string{"model": &usage.Model, "request_id": &usage.RequestID} {
+		if raw, exists := row[key]; exists && (absent(raw) || json.Unmarshal(raw, dst) != nil) {
+			return nil, fmt.Errorf("invalid usage field %s", key)
+		}
+	}
+	if raw, exists := row["stop_reason"]; exists && json.Unmarshal(raw, &usage.StopReason) != nil {
+		return nil, errors.New("invalid usage stop_reason")
+	}
+	return &usage, nil
 }
 
 func objectOrMissing(raw json.RawMessage) bool {

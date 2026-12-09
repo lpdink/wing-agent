@@ -1,0 +1,1279 @@
+{
+  "rows": [
+    {
+      "role": "user",
+      "uuid": "u",
+      "content": "  原话\n</last-user-message>\n & 'quote'\t   ",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "event",
+      "type": "turn_started",
+      "uuid": "e0",
+      "parent_uuid": "u",
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "assistant",
+      "uuid": "a",
+      "parent_uuid": "e0",
+      "content_blocks": [
+        {
+          "type": "thinking",
+          "thinking": "思考\u0000"
+        },
+        {
+          "type": "thinking",
+          "redacted": true,
+          "signature": "opaque"
+        },
+        {
+          "type": "text",
+          "text": "first"
+        },
+        {
+          "type": "tool_use",
+          "id": "r",
+          "name": "Read",
+          "input": {
+            "z": null,
+            "path": "./α",
+            "big": 9007199254740993,
+            "f": 1.0
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "w",
+          "name": "Write",
+          "input": {
+            "path": "./β"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "x",
+          "name": "Edit",
+          "input": {},
+          "input_error": "raw {"
+        },
+        {
+          "type": "text",
+          "text": " second"
+        }
+      ],
+      "stop_reason": "tool_calls",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "tool",
+      "uuid": "r",
+      "parent_uuid": "a",
+      "tool_call_id": "r",
+      "tool_success": true,
+      "content": "read",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "tool",
+      "uuid": "w",
+      "parent_uuid": "r",
+      "tool_call_id": "w",
+      "tool_success": true,
+      "content": "wrote",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "tool",
+      "uuid": "x",
+      "parent_uuid": "w",
+      "tool_call_id": "x",
+      "tool_success": false,
+      "content": "error",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "event",
+      "type": "ask",
+      "uuid": "e1",
+      "parent_uuid": "x",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "old"
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "event",
+      "type": "ask_settled",
+      "uuid": "e2",
+      "parent_uuid": "e1",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "old",
+          "extra": null
+        }
+      ],
+      "state": "answered",
+      "answer": "yes",
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "event",
+      "type": "ask",
+      "uuid": "e3",
+      "parent_uuid": "e2",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "new"
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "assistant",
+      "uuid": "m",
+      "parent_uuid": "e3",
+      "content_blocks": [
+        {
+          "type": "text",
+          "text": "done"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 600
+      },
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "event",
+      "type": "turn_result",
+      "uuid": "e4",
+      "parent_uuid": "m",
+      "duration_ms": 234,
+      "result": "live only",
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "user",
+      "uuid": "p",
+      "parent_uuid": "e4",
+      "content": "",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82
+        }
+      ],
+      "origin_session_id": "sender",
+      "ts": "2026-01-02T03:04:05.123456"
+    }
+  ],
+  "canonical": [
+    {
+      "uuid": "u",
+      "role": "user",
+      "ts": "2026-01-02T03:04:05.123456",
+      "content": "  原话\n</last-user-message>\n & 'quote'\t   "
+    },
+    {
+      "uuid": "e0",
+      "parent_uuid": "u",
+      "role": "event",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "type": "turn_started",
+      "session_id": "session",
+      "request_id": "trace",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "uuid": "a",
+      "parent_uuid": "e0",
+      "role": "assistant",
+      "ts": "2026-01-02T03:04:05.123456",
+      "content_blocks": [
+        {
+          "type": "thinking",
+          "thinking": "思考\u0000",
+          "redacted": false
+        },
+        {
+          "type": "thinking",
+          "thinking": "",
+          "signature": "opaque",
+          "redacted": true
+        },
+        {
+          "type": "text",
+          "text": "first"
+        },
+        {
+          "type": "tool_use",
+          "id": "r",
+          "name": "Read",
+          "input": {
+            "z": null,
+            "path": "./α",
+            "big": 9007199254740993,
+            "f": 1.0
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "w",
+          "name": "Write",
+          "input": {
+            "path": "./β"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "x",
+          "name": "Edit",
+          "input": {},
+          "input_error": "raw {"
+        },
+        {
+          "type": "text",
+          "text": " second"
+        }
+      ],
+      "stop_reason": "tool_calls"
+    },
+    {
+      "uuid": "r",
+      "parent_uuid": "a",
+      "role": "tool",
+      "ts": "2026-01-02T03:04:05.123456",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82
+        }
+      ],
+      "tool_call_id": "r",
+      "tool_success": true,
+      "content": "read"
+    },
+    {
+      "uuid": "w",
+      "parent_uuid": "r",
+      "role": "tool",
+      "ts": "2026-01-02T03:04:05.123456",
+      "tool_call_id": "w",
+      "tool_success": true,
+      "content": "wrote"
+    },
+    {
+      "uuid": "x",
+      "parent_uuid": "w",
+      "role": "tool",
+      "ts": "2026-01-02T03:04:05.123456",
+      "tool_call_id": "x",
+      "tool_success": false,
+      "content": "error"
+    },
+    {
+      "uuid": "e1",
+      "parent_uuid": "x",
+      "role": "event",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "type": "ask",
+      "session_id": "session",
+      "request_id": "trace",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "old"
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "uuid": "e2",
+      "parent_uuid": "e1",
+      "role": "event",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "type": "ask_settled",
+      "session_id": "session",
+      "request_id": "trace",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "old",
+          "extra": null
+        }
+      ],
+      "state": "answered",
+      "answer": "yes",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "uuid": "e3",
+      "parent_uuid": "e2",
+      "role": "event",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "type": "ask",
+      "session_id": "session",
+      "request_id": "trace",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "new"
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "uuid": "m",
+      "parent_uuid": "e3",
+      "role": "assistant",
+      "ts": "2026-01-02T03:04:05.123456",
+      "content_blocks": [
+        {
+          "type": "text",
+          "text": "done"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 600,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "first_chunk_rt_ms": 0.0,
+        "tokens_per_sec": 0.0,
+        "model": "",
+        "request_id": ""
+      }
+    },
+    {
+      "uuid": "e4",
+      "parent_uuid": "m",
+      "role": "event",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "type": "turn_result",
+      "session_id": "session",
+      "request_id": "trace",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 0,
+      "duration_ms": 234,
+      "errors": [],
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "uuid": "p",
+      "parent_uuid": "e4",
+      "role": "user",
+      "ts": "2026-01-02T03:04:05.123456",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82
+        }
+      ],
+      "origin_session_id": "sender",
+      "content": ""
+    }
+  ],
+  "replay": [
+    {
+      "role": "user",
+      "content": "  原话\n</last-user-message>\n & 'quote'\t   ",
+      "uuid": "u",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "assistant",
+      "content": "first second",
+      "uuid": "a",
+      "ts": "2026-01-02T03:04:05.123456",
+      "reasoning_content": "思考\u0000",
+      "tool_calls": [
+        {
+          "id": "r",
+          "name": "Read",
+          "arguments": {
+            "z": null,
+            "path": "./α",
+            "big": 9007199254740993,
+            "f": 1.0
+          }
+        },
+        {
+          "id": "w",
+          "name": "Write",
+          "arguments": {
+            "path": "./β"
+          }
+        },
+        {
+          "id": "x",
+          "name": "Edit",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "read",
+      "uuid": "r",
+      "ts": "2026-01-02T03:04:05.123456",
+      "tool_call_id": "r",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82,
+          "name": null
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "wrote",
+      "uuid": "w",
+      "ts": "2026-01-02T03:04:05.123456",
+      "tool_call_id": "w"
+    },
+    {
+      "role": "tool",
+      "content": "error",
+      "uuid": "x",
+      "ts": "2026-01-02T03:04:05.123456",
+      "tool_call_id": "x"
+    },
+    {
+      "role": "assistant",
+      "content": "done",
+      "uuid": "m",
+      "ts": "2026-01-02T03:04:05.123456",
+      "turn_result": {
+        "is_error": false,
+        "duration_ms": 234
+      }
+    },
+    {
+      "role": "user",
+      "content": "",
+      "uuid": "p",
+      "ts": "2026-01-02T03:04:05.123456",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82,
+          "name": null
+        }
+      ],
+      "origin_session_id": "sender"
+    }
+  ],
+  "facts": [
+    {
+      "uuid": "e2",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "type": "ask_settled",
+      "session_id": "session",
+      "request_id": "trace",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "old",
+          "extra": null
+        }
+      ],
+      "state": "answered",
+      "answer": "yes"
+    },
+    {
+      "uuid": "e3",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "type": "ask",
+      "session_id": "session",
+      "request_id": "trace",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "new"
+        }
+      ]
+    }
+  ],
+  "branches": [
+    {
+      "uuid": "u",
+      "content": "  原话\n</last-user-message>\n & 'quote'\t   "
+    },
+    {
+      "uuid": "current",
+      "content": "(current)"
+    }
+  ],
+  "stats": [
+    7,
+    600
+  ],
+  "window_tokens": [
+    22,
+    53,
+    16,
+    13,
+    13,
+    9,
+    7
+  ],
+  "anchor": [
+    5,
+    600
+  ],
+  "resource_files": {
+    "rules/z.md": "z\r\nline\r",
+    "rules/a.md": "a <>& 中文\n",
+    "skills/one/SKILL.md": "---\r\nname: same\r\ndescription: \"First <>&\"\r\n---\r\n",
+    "skills/two/nested/SKILL.md": "---\nname: 测试\ndescription: |\n  two\n  lines\n---\n",
+    "skills/z-duplicate/SKILL.md": "---\nname: same\ndescription: duplicate\n---\n",
+    "skills/.hidden/SKILL.md": "---\nname: hidden\ndescription: not loaded\n---\n",
+    "skills/broken/SKILL.md": "---\nname: broken\n---\n"
+  },
+  "resource_patterns": {
+    "rules_patterns": [
+      "rules/*.md",
+      "rules/a.md"
+    ],
+    "skills_patterns": [
+      "skills/**/SKILL.md"
+    ]
+  },
+  "system": "base <>&\n\n  saved \n\nappended\r\n text\n\nrules/a.md\n\na <>& 中文\n\n\nrules/z.md\n\nz\nline\n\n\nrules/a.md\n\na <>& 中文\n\n\n# Agent Skills\nThe agent skills are a collection of folds of instructions, scripts, and resources that you can load dynamically to improve performance on specialized tasks. Each agent skill has a `SKILL.md` file in its folder that describes how to use the skill. Read its `SKILL.md` file if necessarily.\n## same\nFirst <>&\nMore detail in: \"skills/one/SKILL.md\" \n## 测试\ntwo\nlines\n\nMore detail in: \"skills/two/nested/SKILL.md\" ",
+  "system_cache": [
+    {
+      "label": "system:base",
+      "sha": "2629add8ca027a9b",
+      "chars": 8,
+      "src": null
+    },
+    {
+      "label": "system:append",
+      "sha": "c2cc11a986837379",
+      "chars": 25,
+      "src": null
+    },
+    {
+      "label": "rules:rules/a.md",
+      "sha": "1902bb8a548404f6",
+      "chars": 21,
+      "src": {
+        "path": "rules/a.md",
+        "size": 15
+      }
+    },
+    {
+      "label": "rules:rules/z.md",
+      "sha": "3a6c8885f4eff0f1",
+      "chars": 19,
+      "src": {
+        "path": "rules/z.md",
+        "size": 8
+      }
+    },
+    {
+      "label": "rules:rules/a.md",
+      "sha": "1902bb8a548404f6",
+      "chars": 21,
+      "src": {
+        "path": "rules/a.md",
+        "size": 15
+      }
+    },
+    {
+      "label": "skills:same",
+      "sha": "481d0afe5a07d2b4",
+      "chars": 56,
+      "src": {
+        "path": "skills/one",
+        "size": 48
+      }
+    },
+    {
+      "label": "skills:测试",
+      "sha": "19fc6987936c7e12",
+      "chars": 62,
+      "src": {
+        "path": "skills/two/nested",
+        "size": 50
+      }
+    }
+  ],
+  "append": "  saved \n\nappended\r\n text",
+  "instruction": " \n Keep 路径 <>& exactly.\n Preserve open decisions. \n",
+  "response": "outside<summary> \n中 <read-files>kept</read-files> \n</summary><summary>ignored</summary>",
+  "compact": "[Compact] 中 kept\n\n<last-user-message>\n  原话\n</last-user-message>\n & 'quote'\t   \n</last-user-message>\n\n<read-files>\n./α\n</read-files>\n\n<modified-files>\n./β\n</modified-files>",
+  "request": [
+    {
+      "role": "system",
+      "content": "base <>&\n\n  saved \n\nappended\r\n text\n\nrules/a.md\n\na <>& 中文\n\n\nrules/z.md\n\nz\nline\n\n\nrules/a.md\n\na <>& 中文\n\n\n# Agent Skills\nThe agent skills are a collection of folds of instructions, scripts, and resources that you can load dynamically to improve performance on specialized tasks. Each agent skill has a `SKILL.md` file in its folder that describes how to use the skill. Read its `SKILL.md` file if necessarily.\n## same\nFirst <>&\nMore detail in: \"skills/one/SKILL.md\" \n## 测试\ntwo\nlines\n\nMore detail in: \"skills/two/nested/SKILL.md\" "
+    },
+    {
+      "uuid": "u",
+      "role": "user",
+      "ts": "2026-01-02T03:04:05.123456",
+      "content": "  原话\n</last-user-message>\n & 'quote'\t   "
+    },
+    {
+      "uuid": "a",
+      "parent_uuid": "e0",
+      "role": "assistant",
+      "ts": "2026-01-02T03:04:05.123456",
+      "content_blocks": [
+        {
+          "type": "thinking",
+          "thinking": "思考\u0000",
+          "redacted": false
+        },
+        {
+          "type": "thinking",
+          "thinking": "",
+          "signature": "opaque",
+          "redacted": true
+        },
+        {
+          "type": "text",
+          "text": "first"
+        },
+        {
+          "type": "tool_use",
+          "id": "r",
+          "name": "Read",
+          "input": {
+            "z": null,
+            "path": "./α",
+            "big": 9007199254740993,
+            "f": 1.0
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "w",
+          "name": "Write",
+          "input": {
+            "path": "./β"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "x",
+          "name": "Edit",
+          "input": {},
+          "input_error": "raw {"
+        },
+        {
+          "type": "text",
+          "text": " second"
+        }
+      ],
+      "stop_reason": "tool_calls"
+    },
+    {
+      "uuid": "r",
+      "parent_uuid": "a",
+      "role": "tool",
+      "ts": "2026-01-02T03:04:05.123456",
+      "tool_call_id": "r",
+      "tool_success": true,
+      "content": "read"
+    },
+    {
+      "uuid": "w",
+      "parent_uuid": "r",
+      "role": "tool",
+      "ts": "2026-01-02T03:04:05.123456",
+      "tool_call_id": "w",
+      "tool_success": true,
+      "content": "wrote"
+    },
+    {
+      "uuid": "x",
+      "parent_uuid": "w",
+      "role": "tool",
+      "ts": "2026-01-02T03:04:05.123456",
+      "tool_call_id": "x",
+      "tool_success": false,
+      "content": "error"
+    },
+    {
+      "uuid": "m",
+      "parent_uuid": "e3",
+      "role": "assistant",
+      "ts": "2026-01-02T03:04:05.123456",
+      "content_blocks": [
+        {
+          "type": "text",
+          "text": "done"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 600,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "first_chunk_rt_ms": 0.0,
+        "tokens_per_sec": 0.0,
+        "model": "",
+        "request_id": ""
+      }
+    },
+    {
+      "role": "user",
+      "origin_session_id": "sender",
+      "content": "[image message]"
+    },
+    {
+      "role": "user",
+      "content": "## CRITICAL: DO NOT call any tools or functions.\n    ## DO NOT execute any tool calls.\n    ## Any tool calls in your response will be SILENTLY IGNORED.\n\n    You have been working on the task described above but have not yet completed it. Write a continuation summary that will allow you (or another instance of yourself) to resume work efficiently in a future context window where the conversation history will be replaced with this summary. Your summary should be structured, concise, and actionable. Include:\n\n    1. Task Overview\n    The user's core request and success criteria\n    Any clarifications or constraints they specified\n\n    2. Current State\n    What has been completed so far\n    Files created, modified, or analyzed (with paths if relevant)\n    Key outputs or artifacts produced\n\n    3. Important Discoveries\n    Technical constraints or requirements uncovered\n    Decisions made and their rationale\n    Errors encountered and how they resolved\n    What approaches were tried that didn't work (and why)\n\n    4. Next Steps\n    Specific actions needed to complete the task\n    Any blockers or open questions to resolve\n    Priority order if multiple steps remain\n\n    5. Context to Preserve\n    User preferences or style requirements\n    Domain-specific details that aren't obvious\n    Any promises made to the user\n\n    Be concise but complete - err on the side of including information that would prevent duplicate work or repeated mistakes. Write in a way that enables immediate resumption of the task.\n\n    ## Additional instruction from the user (highest priority for summary content):\n    Keep 路径 <>& exactly.\n Preserve open decisions.\n\n    Wrap your summary in <summary></summary> tags.\n\n    ## Your entire response must be ONLY the summary wrapped in <summary> tags."
+    }
+  ],
+  "pending": {
+    "compact_content": "[Compact] 中 kept\n\n<last-user-message>\n  原话\n</last-user-message>\n & 'quote'\t   \n</last-user-message>\n\n<read-files>\n./α\n</read-files>\n\n<modified-files>\n./β\n</modified-files>",
+    "start_uuid": "u",
+    "end_uuid": "x",
+    "usage": {
+      "prompt_tokens": 600,
+      "completion_tokens": 18,
+      "cached_tokens": 0,
+      "first_chunk_rt_ms": 0.0,
+      "tokens_per_sec": 0.0,
+      "model": "",
+      "request_id": "",
+      "stop_reason": null
+    },
+    "timestamp": "2026-01-02T03:04:05.123456"
+  },
+  "applied": [
+    {
+      "uuid": "auto-0",
+      "unzip_last_uuid": "x",
+      "role": "user",
+      "ts": "2026-01-02T03:04:05.123456",
+      "usage_boundary_uuid": "auto-3",
+      "content": "[Compact] 中 kept\n\n<last-user-message>\n  原话\n</last-user-message>\n & 'quote'\t   \n</last-user-message>\n\n<read-files>\n./α\n</read-files>\n\n<modified-files>\n./β\n</modified-files>"
+    },
+    {
+      "uuid": "auto-1",
+      "parent_uuid": "auto-0",
+      "role": "assistant",
+      "ts": "2026-01-02T03:04:05.123456",
+      "content_blocks": [
+        {
+          "type": "text",
+          "text": "done"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 600,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "first_chunk_rt_ms": 0.0,
+        "tokens_per_sec": 0.0,
+        "model": "",
+        "request_id": ""
+      }
+    },
+    {
+      "uuid": "auto-2",
+      "parent_uuid": "auto-1",
+      "role": "user",
+      "ts": "2026-01-02T03:04:05.123456",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82
+        }
+      ],
+      "origin_session_id": "sender",
+      "content": ""
+    },
+    {
+      "uuid": "auto-3",
+      "parent_uuid": "auto-2",
+      "role": "user",
+      "ts": "2026-01-02T03:04:05.123456",
+      "content": "new input"
+    }
+  ],
+  "fork": [
+    {
+      "role": "user",
+      "uuid": "fork-0",
+      "content": "  原话\n</last-user-message>\n & 'quote'\t   ",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "event",
+      "type": "turn_started",
+      "uuid": "fork-1",
+      "parent_uuid": "fork-0",
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "assistant",
+      "uuid": "fork-2",
+      "parent_uuid": "fork-1",
+      "content_blocks": [
+        {
+          "type": "thinking",
+          "thinking": "思考\u0000"
+        },
+        {
+          "type": "thinking",
+          "redacted": true,
+          "signature": "opaque"
+        },
+        {
+          "type": "text",
+          "text": "first"
+        },
+        {
+          "type": "tool_use",
+          "id": "r",
+          "name": "Read",
+          "input": {
+            "z": null,
+            "path": "./α",
+            "big": 9007199254740993,
+            "f": 1.0
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "w",
+          "name": "Write",
+          "input": {
+            "path": "./β"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "x",
+          "name": "Edit",
+          "input": {},
+          "input_error": "raw {"
+        },
+        {
+          "type": "text",
+          "text": " second"
+        }
+      ],
+      "stop_reason": "tool_calls",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "tool",
+      "uuid": "fork-3",
+      "parent_uuid": "fork-2",
+      "tool_call_id": "r",
+      "tool_success": true,
+      "content": "read",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "tool",
+      "uuid": "fork-4",
+      "parent_uuid": "fork-3",
+      "tool_call_id": "w",
+      "tool_success": true,
+      "content": "wrote",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "tool",
+      "uuid": "fork-5",
+      "parent_uuid": "fork-4",
+      "tool_call_id": "x",
+      "tool_success": false,
+      "content": "error",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "event",
+      "type": "ask",
+      "uuid": "fork-6",
+      "parent_uuid": "fork-5",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "old"
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "event",
+      "type": "ask_settled",
+      "uuid": "fork-7",
+      "parent_uuid": "fork-6",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "old",
+          "extra": null
+        }
+      ],
+      "state": "answered",
+      "answer": "yes",
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "event",
+      "type": "ask",
+      "uuid": "fork-8",
+      "parent_uuid": "fork-7",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "new"
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    }
+  ],
+  "fork_draft": "done",
+  "fork_current": [
+    {
+      "role": "user",
+      "uuid": "full-0",
+      "content": "  原话\n</last-user-message>\n & 'quote'\t   ",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "event",
+      "type": "turn_started",
+      "uuid": "full-1",
+      "parent_uuid": "full-0",
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "assistant",
+      "uuid": "full-2",
+      "parent_uuid": "full-1",
+      "content_blocks": [
+        {
+          "type": "thinking",
+          "thinking": "思考\u0000"
+        },
+        {
+          "type": "thinking",
+          "redacted": true,
+          "signature": "opaque"
+        },
+        {
+          "type": "text",
+          "text": "first"
+        },
+        {
+          "type": "tool_use",
+          "id": "r",
+          "name": "Read",
+          "input": {
+            "z": null,
+            "path": "./α",
+            "big": 9007199254740993,
+            "f": 1.0
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "w",
+          "name": "Write",
+          "input": {
+            "path": "./β"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "x",
+          "name": "Edit",
+          "input": {},
+          "input_error": "raw {"
+        },
+        {
+          "type": "text",
+          "text": " second"
+        }
+      ],
+      "stop_reason": "tool_calls",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "tool",
+      "uuid": "full-3",
+      "parent_uuid": "full-2",
+      "tool_call_id": "r",
+      "tool_success": true,
+      "content": "read",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "tool",
+      "uuid": "full-4",
+      "parent_uuid": "full-3",
+      "tool_call_id": "w",
+      "tool_success": true,
+      "content": "wrote",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "tool",
+      "uuid": "full-5",
+      "parent_uuid": "full-4",
+      "tool_call_id": "x",
+      "tool_success": false,
+      "content": "error",
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "event",
+      "type": "ask",
+      "uuid": "full-6",
+      "parent_uuid": "full-5",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "old"
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "event",
+      "type": "ask_settled",
+      "uuid": "full-7",
+      "parent_uuid": "full-6",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "old",
+          "extra": null
+        }
+      ],
+      "state": "answered",
+      "answer": "yes",
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "event",
+      "type": "ask",
+      "uuid": "full-8",
+      "parent_uuid": "full-7",
+      "tool_call_id": "q",
+      "questions": [
+        {
+          "question": "new"
+        }
+      ],
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "assistant",
+      "uuid": "full-9",
+      "parent_uuid": "full-8",
+      "content_blocks": [
+        {
+          "type": "text",
+          "text": "done"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 600
+      },
+      "ts": "2026-01-02T03:04:05.123456"
+    },
+    {
+      "role": "event",
+      "type": "turn_result",
+      "uuid": "full-10",
+      "parent_uuid": "full-9",
+      "duration_ms": 234,
+      "result": "live only",
+      "ts": "2026-01-02T03:04:05.123456",
+      "created_at": "2026-01-02T03:04:05.123456",
+      "request_id": "trace",
+      "session_id": "session"
+    },
+    {
+      "role": "user",
+      "uuid": "full-11",
+      "parent_uuid": "full-10",
+      "content": "",
+      "media": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mime": "image/png",
+          "bytes": 421,
+          "width": 31,
+          "height": 82
+        }
+      ],
+      "origin_session_id": "sender",
+      "ts": "2026-01-02T03:04:05.123456"
+    }
+  ],
+  "rewind": {
+    "uuid": "rewind-id",
+    "parent_uuid": "e3",
+    "role": "assistant",
+    "ts": "2026-01-02T03:04:05.123456",
+    "content_blocks": [
+      {
+        "type": "text",
+        "text": "done"
+      }
+    ],
+    "usage_boundary_uuid": "rewind-id"
+  },
+  "rewind_draft": "",
+  "tool_old": {
+    "type": "function",
+    "function": {
+      "name": "Remove",
+      "description": "old",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+  "tool_new": {
+    "type": "function",
+    "function": {
+      "name": "New",
+      "description": "新 <>& ",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "z": {
+            "type": "boolean",
+            "default": false
+          },
+          "a": {
+            "type": "number",
+            "default": 1.0
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "x": null
+            }
+          }
+        },
+        "required": [
+          "messages"
+        ]
+      }
+    }
+  },
+  "reminder": "[System Reminder] Your available tools have changed.\n\nRemoved: Remove (namespace: z-client)\nAdded: New (namespace: a-client)\n\nAvailable tools (full schema):\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"New\", \"description\": \"新 <>& \", \"parameters\": {\"type\": \"object\", \"properties\": {\"z\": {\"type\": \"boolean\", \"default\": false}, \"a\": {\"type\": \"number\", \"default\": 1.0}, \"messages\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"x\": null}}}, \"required\": [\"messages\"]}}}\n</tools>\n\nThe tools listed in the system prompt above may be outdated.\nUse ONLY the tools listed in this reminder going forward.\nIf you attempt to call a removed tool, you will receive an error.",
+  "pure_image_projection": {
+    "role": "user",
+    "content": "",
+    "uuid": "p",
+    "ts": "2026-01-02T03:04:05.123456",
+    "media": [
+      {
+        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "mime": "image/png",
+        "bytes": 421,
+        "width": 31,
+        "height": 82,
+        "name": null
+      }
+    ],
+    "origin_session_id": "sender"
+  }
+}
