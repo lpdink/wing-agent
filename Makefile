@@ -132,10 +132,10 @@ test-probe-cov-html:
 check-python:
 	@RUFF_FAILED=0; RUFF_FMT_FAILED=0; TY_FAILED=0; VULTURE_FAILED=0; SELFTEST_FAILED=0; \
 	echo "🔍 Running ruff..."; \
-	if ! uv run ruff check libs/ scripts/; then RUFF_FAILED=1; echo "❌ ruff failed"; else echo "✅ ruff passed"; fi; \
+	if ! uv run ruff check libs/ scripts/ gateway/packaging/; then RUFF_FAILED=1; echo "❌ ruff failed"; else echo "✅ ruff passed"; fi; \
 	echo ""; \
 	echo "🔍 Running ruff format check..."; \
-	if ! uv run ruff format --check libs/ scripts/; then RUFF_FMT_FAILED=1; echo "❌ ruff format failed"; else echo "✅ ruff format passed"; fi; \
+	if ! uv run ruff format --check libs/ scripts/ gateway/packaging/; then RUFF_FMT_FAILED=1; echo "❌ ruff format failed"; else echo "✅ ruff format passed"; fi; \
 	echo ""; \
 	echo "🔍 Running ty..."; \
 	if ! uv run ty check libs; then TY_FAILED=1; echo "❌ ty failed"; else echo "✅ ty passed"; fi; \
@@ -154,10 +154,10 @@ check-python:
 	fi
 
 fmt-python:
-	uv run ruff format libs/ scripts/
+	uv run ruff format libs/ scripts/ gateway/packaging/
 
 fmt-check-python:
-	uv run ruff format --check libs/ scripts/
+	uv run ruff format --check libs/ scripts/ gateway/packaging/
 
 # ── Rust ──────────────────────────────────────────────────────
 
@@ -262,9 +262,9 @@ test-rust-html:
 
 # ── Go Gateway ─────────────────────────────────────────────────
 
-.PHONY: build-go build-go-cov check-go test-go test-go-race test-go-cov \
+.PHONY: build-go build-go-cov package-go check-go test-go test-go-race test-go-cov \
         fmt-go fmt-check-go test-probe-go test-probe-go-full \
-        test-probe-go-cov test-probe-python-contract patch-cov-go
+        test-probe-go-cov test-probe-python-contract build-python-gateway-baseline patch-cov-go
 
 GO ?= go
 GOFMT ?= gofmt
@@ -274,8 +274,13 @@ GO_GATEWAY := $(GO_OUT)/wing-gateway
 GO_COVER_GATEWAY := $(GO_OUT)/wing-gateway-cover
 GO_UNIT_COVERAGE := $(GO_OUT)/coverage-unit.out
 GO_PROBE_COVERAGE := $(GO_OUT)/coverage-probe.out
-PYTHON_GATEWAY_BIN ?= $(CURDIR)/.venv/bin/wing-gateway
-GO_PROBE_PYTEST_ARGS = --timeout=120 $(PROBE_WORKER_ARGS)
+PYTHON_GATEWAY_BASE := 0f0cff788da9a81dc443467c956f723ef2b4b585
+PYTHON_GATEWAY_BASE_VERSION := 0.8.1.dev22+g0f0cff78
+PYTHON_GATEWAY_BASE_DIR := $(GO_OUT)/python-baseline/$(PYTHON_GATEWAY_BASE)
+PYTHON_GATEWAY_BASE_BIN := $(PYTHON_GATEWAY_BASE_DIR)/.venv/bin/wing-gateway
+PYTHON_GATEWAY_BIN ?=
+GO_PROBE_ARGS ?=
+GO_PROBE_PYTEST_ARGS = --timeout=120 $(PROBE_WORKER_ARGS) $(GO_PROBE_ARGS)
 GO_GATEWAY_VERSION ?= $(shell git describe --tags --always)
 GO_GATEWAY_COMMIT ?= $(shell git rev-parse HEAD | cut -c1-7)
 GO_GATEWAY_LDFLAGS = -ldflags '-X main.version=$(GO_GATEWAY_VERSION) -X main.commit=$(GO_GATEWAY_COMMIT)'
@@ -284,6 +289,13 @@ build-go:
 	mkdir -p "$(GO_OUT)"
 	CGO_ENABLED=0 $(GO) -C gateway build -mod=readonly -trimpath $(GO_GATEWAY_LDFLAGS) \
 		-o "$(GO_GATEWAY)" ./cmd/wing-gateway
+
+package-go: build-go
+	@set -eu; cd "$(GO_OUT)"; \
+	platform="$$($(GO) env GOOS)-$$($(GO) env GOARCH)"; \
+	archive="wing-gateway-$$platform.tar.gz"; \
+	tar -czf "$$archive" wing-gateway -C "$(CURDIR)" LICENSE; \
+	shasum -a 256 "$$archive" > "$$archive.sha256"
 
 build-go-cov:
 	mkdir -p "$(GO_OUT)"
@@ -299,6 +311,7 @@ fmt-check-go:
 	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
 
 check-go: fmt-check-go
+	$(GO) -C gateway mod verify
 	$(GO) -C gateway vet -mod=readonly ./...
 	cd gateway && $(GO) run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
 
@@ -312,7 +325,7 @@ test-go-cov:
 	mkdir -p "$(GO_OUT)"
 	$(GO) -C gateway test -mod=readonly -covermode=atomic -coverpkg=./... \
 		-coverprofile="$(GO_UNIT_COVERAGE)" ./...
-	$(GO) tool cover -func="$(GO_UNIT_COVERAGE)"
+	$(GO) -C gateway tool cover -func="$(GO_UNIT_COVERAGE)"
 
 test-probe-go: build-go
 	uv run python scripts/ci/go_probe.py go --binary "$(GO_GATEWAY)" -- $(GO_PROBE_PYTEST_ARGS)
@@ -320,17 +333,33 @@ test-probe-go: build-go
 test-probe-go-full: build-go
 	uv run python scripts/ci/go_probe.py go-full --binary "$(GO_GATEWAY)" -- $(GO_PROBE_PYTEST_ARGS)
 
-test-probe-python-contract:
-	uv run python scripts/ci/go_probe.py python --binary "$(PYTHON_GATEWAY_BIN)" -- $(GO_PROBE_PYTEST_ARGS)
+build-python-gateway-baseline:
+	mkdir -p "$(PYTHON_GATEWAY_BASE_DIR)"
+	bash -o pipefail -c 'git archive $(PYTHON_GATEWAY_BASE) | tar -xf - -C "$$1"' _ "$(PYTHON_GATEWAY_BASE_DIR)"
+	UV_PROJECT_ENVIRONMENT="$(PYTHON_GATEWAY_BASE_DIR)/.venv" \
+		WING_COMMIT_HASH=$(PYTHON_GATEWAY_BASE) \
+		SETUPTOOLS_SCM_PRETEND_VERSION=$(PYTHON_GATEWAY_BASE_VERSION) \
+		uv sync --project "$(PYTHON_GATEWAY_BASE_DIR)" --locked --no-editable --no-install-package wing-cli
+
+test-probe-python-contract: $(if $(PYTHON_GATEWAY_BIN),,build-python-gateway-baseline)
+	uv run python scripts/ci/go_probe.py python \
+		--binary "$(or $(PYTHON_GATEWAY_BIN),$(PYTHON_GATEWAY_BASE_BIN))" -- $(GO_PROBE_PYTEST_ARGS)
 
 test-probe-go-cov: build-go-cov
 	@set -eu; \
 	raw=$$(mktemp -d "$(GO_OUT)/covdata.XXXXXX"); \
 	trap 'rm -rf "$$raw"' EXIT; \
+	rm -f "$(GO_PROBE_COVERAGE)"; \
+	status=0; \
 	uv run python scripts/ci/go_probe.py go --binary "$(GO_COVER_GATEWAY)" \
-		--coverage-dir "$$raw" -- $(GO_PROBE_PYTEST_ARGS); \
-	$(GO) tool covdata textfmt -i="$$raw" -o="$(GO_PROBE_COVERAGE)"; \
-	$(GO) tool cover -func="$(GO_PROBE_COVERAGE)"
+		--coverage-dir "$$raw" -- $(GO_PROBE_PYTEST_ARGS) || status=$$?; \
+	set -- "$$raw"/covcounters.*; \
+	[ -f "$$1" ] || { echo 'No Go gateway process wrote coverage counters' >&2; exit 1; }; \
+	set -- "$$raw"/flush-error.*; \
+	if [ -f "$$1" ]; then cat "$$@" >&2; status=1; fi; \
+	$(GO) -C gateway tool covdata textfmt -i="$$raw" -o="$(GO_PROBE_COVERAGE)"; \
+	$(GO) -C gateway tool cover -func="$(GO_PROBE_COVERAGE)"; \
+	exit "$$status"
 
 patch-cov-go:
 	test -s "$(GO_UNIT_COVERAGE)" && test -s "$(GO_PROBE_COVERAGE)"

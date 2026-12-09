@@ -20,6 +20,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-26]
     runs-on: ${{ matrix.os }}
+    env:
+      GO_GATEWAY_VERSION: 0.0.0+branch
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
@@ -30,16 +32,34 @@ jobs:
         run: make check-go
       - name: Unit tests under race detector
         run: make test-go-race
-      - name: Build native gateway
-        env:
-          CGO_ENABLED: "0"
-        run: make build-go
-      - name: Package gateway
-        run: tar -czf "wing-gateway-$(go env GOOS)-$(go env GOARCH).tar.gz" -C target/go wing-gateway
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and install the native gateway and Rust CLI
+        run: make install package-go INSTALL_ROOT="$RUNNER_TEMP/wing-install"
+      - name: Verify the packaged and installed executables
+        run: |
+          cd target/go
+          archive="wing-gateway-$(go env GOOS)-$(go env GOARCH).tar.gz"
+          shasum -a 256 -c "$archive.sha256"
+          mkdir -p "$RUNNER_TEMP/gateway-archive"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/gateway-archive"
+          cmp "$RUNNER_TEMP/gateway-archive/wing-gateway" "$RUNNER_TEMP/wing-install/bin/wing-gateway"
+          file "$RUNNER_TEMP/wing-install/bin/wing-gateway"
+          go version -m "$RUNNER_TEMP/wing-install/bin/wing-gateway"
+          if [ "$(go env GOOS)" = linux ]; then
+            readelf -l -d wing-gateway > "$RUNNER_TEMP/gateway-elf.txt"
+            if grep -E 'INTERP|NEEDED' "$RUNNER_TEMP/gateway-elf.txt"; then
+              exit 1
+            fi
+          else
+            otool -L wing-gateway
+          fi
+          python3 ../../scripts/ci/smoke_go_gateway.py "$RUNNER_TEMP/wing-install/bin/wing-gateway" \
+            --wing "$RUNNER_TEMP/wing-install/bin/wing" \
+            --version "$GO_GATEWAY_VERSION" --commit "$(git rev-parse HEAD)"
       - uses: actions/upload-artifact@v4
         with:
           name: wing-gateway-${{ matrix.os }}
-          path: wing-gateway-*.tar.gz
+          path: target/go/wing-gateway-*.tar.gz*
           if-no-files-found: error
 
   probe:
@@ -63,12 +83,13 @@ jobs:
       - name: Install command dependencies
         run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
       - name: Run Python-specific baseline contracts
-        run: make test-probe-python-contract
+        run: make test-probe-python-contract GO_PROBE_ARGS="--junitxml=$PWD/target/go/probe-python.xml"
       - name: Record Go unit coverage
         run: make test-go-cov
       - name: Run unchanged probes against the instrumented Go gateway
-        run: make test-probe-go-cov
+        run: make test-probe-go-cov GO_PROBE_ARGS="--junitxml=$PWD/target/go/probe-go.xml"
       - name: Check patch coverage
+        if: ${{ !cancelled() }}
         run: make patch-cov-go
       - uses: actions/upload-artifact@v4
         if: always()
@@ -77,4 +98,5 @@ jobs:
           path: |
             target/go/coverage-*.out
             target/go/patch.json
+            target/go/probe-*.xml
           if-no-files-found: warn

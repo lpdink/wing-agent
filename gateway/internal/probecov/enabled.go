@@ -4,9 +4,11 @@ package probecov
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/coverage"
 	"strings"
 	"sync"
@@ -33,6 +35,10 @@ func Start() func() {
 		flushOnce.Do(func() {
 			if err := errors.Join(coverage.WriteMetaDir(directory), coverage.WriteCountersDir(directory)); err != nil {
 				slog.Error("flush gateway coverage", "error", err)
+				report := filepath.Join(directory, fmt.Sprintf("flush-error.%d", os.Getpid()))
+				if writeErr := os.WriteFile(report, []byte(err.Error()+"\n"), 0o600); writeErr != nil {
+					slog.Error("record gateway coverage failure", "error", writeErr)
+				}
 			}
 			signal.Stop(fastStop)
 			close(done)
