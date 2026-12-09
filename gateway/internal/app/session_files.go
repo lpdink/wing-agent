@@ -16,9 +16,8 @@ func (s *sessionTransport) PreflightUpload(ctx context.Context, upload httpapi.U
 	if _, err := s.service.ResolveSession(ctx, upload.SessionID); err != nil {
 		return httpapi.UploadLimit{}, sessionFileError(upload.SessionID, err)
 	}
-	config := s.config().Values()
 	if upload.Kind == httpapi.UploadMedia {
-		return httpapi.UploadLimit{MaxBytes: int64(config.Images.MaxBytes), TooLarge: media.TooLargeMessage}, nil
+		return httpapi.UploadLimit{MaxBytes: int64(s.config().Values().Images.MaxBytes), TooLarge: media.TooLargeMessage}, nil
 	}
 	if upload.Name == nil {
 		return httpapi.UploadLimit{}, &httpapi.Error{Status: 400, Detail: "file name is required: pass ?name=<basename>"}
@@ -29,7 +28,7 @@ func (s *sessionTransport) PreflightUpload(ctx context.Context, upload httpapi.U
 			Detail: fmt.Sprintf("invalid file name: %q (expect non-empty UTF-8 encodable name, ≤ 128 bytes, no path separator / '..' / control char / leading '.')", name),
 		}
 	}
-	return httpapi.UploadLimit{MaxBytes: int64(config.Files.MaxBytes), TooLarge: func(size, limit int64) string {
+	return httpapi.UploadLimit{MaxBytes: int64(s.config().Values().Files.MaxBytes), TooLarge: func(size, limit int64) string {
 		return fmt.Sprintf("file too large: %s exceeds the %s per-file limit (config files.max_bytes)", media.FormatSize(size), media.FormatSize(limit))
 	}}, nil
 }
@@ -44,6 +43,10 @@ func (s *sessionTransport) UploadMedia(ctx context.Context, upload httpapi.Uploa
 
 func (s *sessionTransport) UploadFile(ctx context.Context, upload httpapi.Upload, data []byte) (httpapi.FileRef, error) {
 	ref, err := s.service.UploadFile(ctx, upload.SessionID, uploadName(upload), data)
+	if errors.Is(err, storage.ErrInvalidName) {
+		// The original name passed preflight. A collision can make the suffixed name too long.
+		return httpapi.FileRef{}, &httpapi.Error{Status: 400, Detail: err.Error()}
+	}
 	return httpapi.FileRef{Name: ref.Name, Path: nonemptyString(ref.Path), Bytes: int64(ref.Bytes)}, sessionFileError(upload.SessionID, err)
 }
 
@@ -64,8 +67,6 @@ func sessionFileError(id string, err error) error {
 		return &httpapi.Error{Status: 404, Code: "session_archived", Detail: fmt.Sprintf("session %q is archived; restore it before use", id)}
 	case errors.Is(err, session.ErrInvalidInput):
 		return &httpapi.Error{Status: 400, Detail: strings.TrimPrefix(err.Error(), session.ErrInvalidInput.Error()+": ")}
-	case errors.Is(err, storage.ErrInvalidName):
-		return &httpapi.Error{Status: 400, Detail: err.Error()}
 	default:
 		return sessionError(err)
 	}
