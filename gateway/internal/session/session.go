@@ -303,7 +303,7 @@ func (st *state) publish(events ...Event) {
 				if err == nil {
 					event = persisted
 				} else {
-					slog.Warn("Could not persist session event", "session_id", event.SessionID, "error", err)
+					st.managed.service.options.Logger.Warn("Could not persist session event", "session_id", event.SessionID, "error", err)
 				}
 			}
 			event.WillRunAgain = st.willRunAgain()
@@ -428,7 +428,11 @@ func (s *Session) Interrupt(ctx context.Context) error {
 			if st.active == nil || st.active.settled != settled {
 				return nil
 			}
-			slog.Error("Session worker stalled during interrupt", "session_id", s.id)
+			logger := slog.Default()
+			if st.managed != nil {
+				logger = st.managed.service.options.Logger
+			}
+			logger.ErrorContext(ctx, "Session worker stalled during interrupt", "session_id", s.id)
 			if st.managed != nil && st.managed.service.options.OnWorkerStall != nil {
 				st.managed.service.options.OnWorkerStall(s.id)
 			}

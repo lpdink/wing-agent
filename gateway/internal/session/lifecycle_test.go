@@ -321,7 +321,7 @@ func TestManualCompactQueuesInputAndRejectsRewind(t *testing.T) {
 	close(finish)
 	select {
 	case actual := <-outcome:
-		if actual.result != (CompactResult{28, 4}) || actual.err != nil {
+		if actual.result != (CompactResult{"28", "4"}) || actual.err != nil {
 			t.Fatalf("compact result: %+v", actual)
 		}
 	case <-ctx.Done():

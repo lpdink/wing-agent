@@ -22,14 +22,22 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
+	"github.com/lpdink/wing-agent/gateway/internal/turn"
+	"github.com/lpdink/wing-agent/gateway/internal/wake"
 )
 
 type gatewayMetrics struct {
-	app      *App
-	registry *metrics.Registry
-	ledger   *observability.Ledger
-	store    *storage.FileStore
-	sessions func(context.Context) (metrics.SessionReadout, error)
+	app             *App
+	registry        *metrics.Registry
+	ledger          *observability.Ledger
+	store           *storage.FileStore
+	sessions        func(context.Context) (metrics.SessionReadout, error)
+	webSockets      func() metrics.WebSocketReadout
+	remoteToolHosts func() int
+	wakeMetrics     func() wake.Metrics
+
+	stopHeartbeat context.CancelFunc
+	heartbeatDone <-chan struct{}
 }
 
 func (a *App) newMetrics(started time.Time, commit string, store *storage.FileStore) *gatewayMetrics {
@@ -76,12 +84,13 @@ func (m *gatewayMetrics) scrape(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, &httpapi.Error{Status: 404, Detail: "Not Found"})
 		return
 	}
-	sources := metrics.Sources{SetupMode: state.policy.Setup, DBReady: m.app.db != nil}
-	if wire := m.app.activeWire.Load(); wire != nil {
-		sources.Backlog = func() (int64, int64, error) {
-			stats := wire.WebSocketStats()
-			return stats.BacklogBytes, stats.MaxBacklogBytes, nil
-		}
+	sources := metrics.Sources{SetupMode: state.policy.Setup, DBReady: m.app.db != nil, Wake: m.wakeMetrics}
+	if m.webSockets != nil {
+		stats := m.webSockets()
+		sources.WebSockets = &stats
+	}
+	if m.remoteToolHosts != nil {
+		sources.RemoteToolHosts = func() (int, error) { return m.remoteToolHosts(), nil }
 	}
 	if terminal := m.app.terminal; terminal != nil {
 		sources.Terminals = func() (int, error) { return len(terminal.List()), nil }
@@ -161,6 +170,87 @@ func usageParameter(values url.Values, name string) *string {
 	return &items[len(items)-1]
 }
 
+func (m *gatewayMetrics) attachWebSockets(read func() (httpapi.WebSocketStats, int), remote *remoteTools) {
+	m.webSockets = func() metrics.WebSocketReadout {
+		stats, clients := read()
+		return metrics.WebSocketReadout{Clients: int64(clients), BacklogBytes: stats.BacklogBytes, MaxBacklogBytes: stats.MaxBacklogBytes,
+			OutboundBytes: stats.OutboundBytes, OutboundFrames: stats.OutboundFrames, EventsChunked: stats.EventsChunked,
+			RecycledBacklog: stats.RecycledBacklog, RecycledTimeout: stats.RecycledWriteTimeout, RecycledFailed: stats.RecycledSendFailed}
+	}
+	m.remoteToolHosts = func() int {
+		remote.mu.Lock()
+		defer remote.mu.Unlock()
+		return len(remote.hosts)
+	}
+}
+
+func (m *gatewayMetrics) onWebSocketError(kind string) { m.registry.RecordError("ws", kind) }
+
+func (m *gatewayMetrics) observeHTTP(method, path, route string, status int, elapsed time.Duration) {
+	m.registry.RecordHTTP(method, path, route, status, elapsed)
+}
+
+func (m *gatewayMetrics) observeEventFanout(_ string, elapsed time.Duration) {
+	m.registry.Observe(metrics.EventBusFanout, elapsed.Seconds())
+}
+
+func metricsCorrelation(ctx context.Context, sessionID, requestID string) context.Context {
+	return logging.WithCorrelation(ctx, logging.Correlation{SessionID: sessionID, RequestID: requestID})
+}
+
+func (m *gatewayMetrics) runTurn(run session.RunTurn) session.RunTurn {
+	return func(ctx context.Context, active *session.Turn) session.Result {
+		return run(metricsCorrelation(ctx, active.SessionID(), active.RequestID), active)
+	}
+}
+
+type syncProviderResponse struct{ openAI bool }
+
+// onProviderResponse runs when the provider accepts the response headers.
+func (m *gatewayMetrics) onProviderResponse(ctx context.Context, protocol provider.Protocol, stream bool) {
+	if protocol != provider.OpenAI {
+		return
+	}
+	if stream {
+		m.app.logger.LogAttrs(ctx, slog.LevelInfo, "[DONE] openai_compat response header received", logging.OpenAIResponseHeaders.Attr())
+	} else if response, ok := ctx.Value(syncProviderResponse{}).(*syncProviderResponse); ok {
+		response.openAI = true
+	}
+}
+
+func (m *gatewayMetrics) summarize(ctx context.Context, runner *turn.Runner, request session.CompactRequest, binding turn.Binding) (session.Summary, error) {
+	ctx = metricsCorrelation(ctx, request.SessionID, "")
+	response := &syncProviderResponse{}
+	ctx = context.WithValue(ctx, syncProviderResponse{}, response)
+	reply, err := runner.Summarize(ctx, turn.CompactRequest{SessionID: request.SessionID,
+		Binding: binding, Work: request.Work, Instruction: request.Instruction})
+	m.registry.Observe(metrics.CompactionDuration, reply.Duration.Seconds(), request.Mode)
+	if err == nil && response.openAI {
+		m.app.logger.LogAttrs(ctx, slog.LevelInfo, "[DONE] openai_compat sync call", logging.OpenAISyncComplete.Attr())
+	}
+	summary := session.Summary{Text: reply.Text, DurationMS: reply.Duration.Milliseconds()}
+	if reply.Usage != nil {
+		summary.Usage = *reply.Usage
+	}
+	return summary, err
+}
+
+func (m *gatewayMetrics) onEvict(id, reason string) {
+	m.registry.Add(metrics.SessionsEvicted, 1, reason)
+	ctx := metricsCorrelation(m.app.ctx, id, "")
+	m.app.logger.LogAttrs(ctx, slog.LevelInfo, "Session evicted: "+id+" ("+reason+")", logging.SessionEvicted.Attr())
+}
+
+func (m *gatewayMetrics) onCompact(request session.CompactRequest, summary session.Summary) {
+	ctx := metricsCorrelation(m.app.ctx, request.SessionID, request.RequestID)
+	usage := summary.Usage
+	m.registry.RecordCompactionTokens(ctx, request.Mode, usage.PromptTokens, usage.CompletionTokens, usage.CachedTokens)
+}
+
+func (m *gatewayMetrics) onMaterialize(id string, meta storage.Metadata) {
+	m.ledger.RecordSessionCreated(metricsCorrelation(m.app.ctx, id, ""), catalogSession(id, meta))
+}
+
 func (m *gatewayMetrics) observeRetry(_ context.Context, retry provider.Retry) {
 	class := provider.ErrorClass(retry.Err)
 	if retry.Stage == "generation" {
@@ -177,11 +267,11 @@ func (m *gatewayMetrics) onEvent(event session.Event) {
 	case "llm_call_metrics", "llm_call_finished", "tool_call_result", "compact_done", "user_message_accepted", "turn_result", "ask_settled", "interrupted", "turn_started":
 		m.recordSessionEvent(event)
 	}
-	m.registry.RecordEvent(event.Type, 0)
+	m.registry.CountEvent(event.Type)
 }
 
 func (m *gatewayMetrics) recordSessionEvent(event session.Event) {
-	ctx := logging.WithCorrelation(m.app.ctx, logging.Correlation{SessionID: event.SessionID, RequestID: event.RequestID})
+	ctx := metricsCorrelation(m.app.ctx, event.SessionID, event.RequestID)
 	at, err := time.ParseInLocation("2006-01-02T15:04:05", event.CreatedAt, time.Local)
 	if err != nil {
 		at = time.Now()
@@ -203,6 +293,11 @@ func (m *gatewayMetrics) recordSessionEvent(event session.Event) {
 		m.ledger.RecordCompaction(ctx, observability.Compaction{At: at, SessionID: event.SessionID,
 			Model: metricField[string](wire, "model"), OriginalTokens: metricField[int64](wire, "original_tokens"),
 			CompressedTokens: metricField[int64](wire, "compressed_tokens")})
+		mode := "manual"
+		if event.RequestID != "" {
+			mode = "auto"
+		}
+		m.registry.RecordCompaction(mode, "applied")
 	case "user_message_accepted":
 		m.ledger.RecordUserMessage(ctx, observability.UserMessage{At: at, SessionID: event.SessionID,
 			OriginSessionID: metricField[string](wire, "origin_session_id")})
@@ -213,7 +308,7 @@ func (m *gatewayMetrics) recordSessionEvent(event session.Event) {
 	case "ask_settled":
 		state := metricValue[string](wire, "state")
 		switch state {
-		case "answered", "timed_out", "cancelled":
+		case "answered", "expired", "cancelled", "interrupted":
 			m.registry.Add(metrics.AsksSettled, 1, state)
 		}
 	case "interrupted":
@@ -271,4 +366,102 @@ func metricDuration(ms *int64) *time.Duration {
 	}
 	duration := time.Duration(*ms) * time.Millisecond
 	return &duration
+}
+
+// startHeartbeat attaches the scrape clock to the application's lifetime,
+// including setup mode. Call it once before serving requests.
+func (m *gatewayMetrics) startHeartbeat() {
+	ctx, cancel := context.WithCancel(m.app.ctx)
+	done := make(chan struct{})
+	m.stopHeartbeat, m.heartbeatDone = cancel, done
+	go func() {
+		defer close(done)
+		m.registry.RunHeartbeat(ctx)
+	}()
+}
+
+func (m *gatewayMetrics) close(ctx context.Context) error {
+	if m.stopHeartbeat == nil {
+		return nil
+	}
+	m.stopHeartbeat()
+	select {
+	case <-m.heartbeatDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// backfillCatalog is a supervised startup job in operational mode, after the
+// application acquires the session directory lock.
+func (m *gatewayMetrics) backfillCatalog(ctx context.Context) {
+	if m.store == nil || m.app.db == nil {
+		return
+	}
+	if _, err := m.ledger.BackfillCatalog(ctx, m.catalogCandidates); err != nil && ctx.Err() == nil {
+		m.app.logger.WarnContext(ctx, "Could not backfill the session catalog", "error", err)
+	}
+}
+
+func (m *gatewayMetrics) catalogCandidates(yield func(observability.CatalogCandidate, error) bool) {
+	live, err := m.store.ListSummaries()
+	if err != nil && !yield(observability.CatalogCandidate{}, err) {
+		return
+	}
+	for _, row := range live {
+		candidate := catalogCandidate(row.ID, row.Metadata)
+		candidate.FirstRecord = func(ctx context.Context) (json.RawMessage, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			log, err := m.store.OpenLog(row.ID)
+			if err != nil {
+				return nil, err
+			}
+			var first json.RawMessage
+			err = log.Scan(func(record json.RawMessage) bool {
+				first = record
+				return false
+			})
+			return first, err
+		}
+		if !yield(candidate, nil) {
+			return
+		}
+	}
+	archived, err := m.store.ListArchived()
+	if err != nil {
+		yield(observability.CatalogCandidate{}, err)
+		return
+	}
+	for _, row := range archived {
+		meta, err := m.store.LoadArchivedMetadata(row.ID)
+		if err != nil {
+			if !yield(observability.CatalogCandidate{}, err) {
+				return
+			}
+			continue
+		}
+		if meta == nil {
+			meta = &storage.Metadata{Workspace: row.Workspace, TemplateName: row.TemplateName,
+				ModelID: row.ModelID, LastInteraction: row.LastInteraction}
+		}
+		if !yield(catalogCandidate(row.ID, *meta), nil) {
+			return
+		}
+	}
+}
+
+func catalogCandidate(id string, meta storage.Metadata) observability.CatalogCandidate {
+	candidate := observability.CatalogCandidate{CatalogSession: catalogSession(id, meta)}
+	if meta.LastInteraction != nil {
+		candidate.LastInteraction = *meta.LastInteraction
+	}
+	return candidate
+}
+
+func catalogSession(id string, meta storage.Metadata) observability.CatalogSession {
+	return observability.CatalogSession{SessionID: id, ParentSessionID: meta.ParentSessionID,
+		ForkedFrom: meta.ForkedFrom, Workspace: meta.Workspace, TemplateName: meta.TemplateName, ModelID: meta.ModelID}
 }

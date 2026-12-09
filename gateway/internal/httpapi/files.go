@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +8,8 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+
+	"github.com/lpdink/wing-agent/gateway/internal/media"
 )
 
 type UploadKind string
@@ -165,26 +166,15 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, &Error{Status: 404, Detail: "media not found"})
 		return
 	}
+	mime := media.SniffImageMIME(data)
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
 	h := w.Header()
-	h.Set("Content-Type", imageType(data))
+	h.Set("Content-Type", mime)
 	h.Set("Content-Length", strconv.Itoa(len(data)))
 	h.Set("Cache-Control", "private, max-age=31536000, immutable")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("ETag", `"`+id+`"`)
 	_, _ = w.Write(data)
-}
-
-func imageType(data []byte) string {
-	switch {
-	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")):
-		return "image/png"
-	case bytes.HasPrefix(data, []byte("\xff\xd8\xff")):
-		return "image/jpeg"
-	case bytes.HasPrefix(data, []byte("GIF87a")), bytes.HasPrefix(data, []byte("GIF89a")):
-		return "image/gif"
-	case len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && string(data[8:12]) == "WEBP":
-		return "image/webp"
-	default:
-		return "application/octet-stream"
-	}
 }

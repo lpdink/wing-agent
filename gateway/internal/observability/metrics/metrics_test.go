@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/wake"
 )
 
 func requireLines(t *testing.T, body string, lines ...string) {
@@ -67,9 +69,11 @@ func TestMetricsUsesBoundedLabelsAndExactTokenAccumulation(t *testing.T) {
 	r.RecordError("ws", "invalid_frame")
 	r.RecordError("ws", "invalid_frame")
 	r.RecordError("ws", "arbitrary request")
-	r.Add(WakeDeliveries, 1, "timer", "failed")
-	r.Add(WakeHeld, 1)
-	body := r.Render(Sources{})
+	sources := Sources{Wake: func() wake.Metrics {
+		return wake.Metrics{Timer: wake.DeliveryCounts{Failed: 1}, Session: wake.DeliveryCounts{Delivered: 3}, Held: 1, DispatchFailed: 2, WriteLost: 4}
+	}}
+	_ = r.Render(sources)
+	body := r.Render(sources)
 	requireLines(t, body,
 		`# TYPE wing_llm_calls_total counter`,
 		`wing_llm_calls_total{provider="probe",model="known"} 7`,
@@ -108,6 +112,9 @@ func TestMetricsUsesBoundedLabelsAndExactTokenAccumulation(t *testing.T) {
 		`wing_errors_total{component="ws",kind="invalid_frame"} 2`,
 		`wing_wake_deliveries_total{kind="timer",outcome="failed"} 1`,
 		`wing_wake_held_total 1`,
+		`wing_wake_deliveries_total{kind="session",outcome="delivered"} 3`,
+		`wing_errors_total{component="wake",kind="dispatch_failed"} 2`,
+		`wing_errors_total{component="wake",kind="write_lost"} 4`,
 	)
 	for _, invalid := range []string{`tool="external tool"`, `model="caller data"`, `class="unexpected"`, `kind="arbitrary request"`,
 		`wing_llm_duration_seconds_count{provider="probe",model="other"}`, `wing_tool_duration_seconds_count{tool="other"}`, `kind="prompt"} 0`} {

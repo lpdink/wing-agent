@@ -7,11 +7,21 @@ import (
 	"slices"
 	"time"
 	"unicode/utf8"
+
+	"github.com/lpdink/wing-agent/gateway/internal/wake"
 )
 
 type SessionReadout struct {
 	Idle, Working, Waiting int
 	AsksOpen               int
+}
+
+// WebSocketReadout is one transport snapshot. The counters are cumulative
+// since process start and remain owned by the transport.
+type WebSocketReadout struct {
+	Clients, BacklogBytes, MaxBacklogBytes           int64
+	OutboundBytes, OutboundFrames, EventsChunked     int64
+	RecycledBacklog, RecycledTimeout, RecycledFailed int64
 }
 
 // Sources supplies the state owned by other gateway packages. Each optional
@@ -20,6 +30,8 @@ type SessionReadout struct {
 type Sources struct {
 	SetupMode       bool
 	DBReady         bool
+	WebSockets      *WebSocketReadout
+	Wake            func() wake.Metrics
 	WSClients       func() (int, error)
 	Backlog         func() (totalBytes, maxBytes int64, err error)
 	RemoteToolHosts func() (int, error)
@@ -78,6 +90,29 @@ func (r *Registry) Render(sources Sources) string {
 			put(WSBacklogMax, float64(maximum))
 		}
 	}
+	if ws := sources.WebSockets; ws != nil {
+		put(WSClients, float64(ws.Clients))
+		put(WSBacklog, float64(ws.BacklogBytes))
+		put(WSBacklogMax, float64(ws.MaxBacklogBytes))
+		put(WSOutboundBytes, float64(ws.OutboundBytes))
+		put(WSOutboundFrames, float64(ws.OutboundFrames))
+		put(WSEventsChunked, float64(ws.EventsChunked))
+		for _, recycled := range []struct {
+			reason string
+			count  int64
+		}{
+			{"backlog_exceeded", ws.RecycledBacklog},
+			{"write_timeout", ws.RecycledTimeout},
+			{"send_failed", ws.RecycledFailed},
+		} {
+			if recycled.count > 0 {
+				put(WSClientsRecycled, float64(recycled.count), recycled.reason)
+			}
+		}
+	}
+	if sources.Wake != nil {
+		collectWake(sources.Wake(), put)
+	}
 	if !sources.SetupMode && sources.Sessions != nil {
 		sessions, err := sources.Sessions()
 		if err != nil {
@@ -112,6 +147,31 @@ func (r *Registry) Render(sources Sources) string {
 	body := render(r.snapshots(live))
 	r.Set(ScrapeDuration, time.Since(started).Seconds())
 	return body
+}
+
+func collectWake(snapshot wake.Metrics, put func(Metric, float64, ...string)) {
+	for _, kind := range []struct {
+		name   string
+		counts wake.DeliveryCounts
+	}{
+		{"session", snapshot.Session}, {"timer", snapshot.Timer},
+	} {
+		if kind.counts.Delivered != 0 {
+			put(WakeDeliveries, float64(kind.counts.Delivered), kind.name, "delivered")
+		}
+		if kind.counts.Failed != 0 {
+			put(WakeDeliveries, float64(kind.counts.Failed), kind.name, "failed")
+		}
+	}
+	if snapshot.Held != 0 {
+		put(WakeHeld, float64(snapshot.Held))
+	}
+	if snapshot.DispatchFailed != 0 {
+		put(Errors, float64(snapshot.DispatchFailed), "wake", "dispatch_failed")
+	}
+	if snapshot.WriteLost != 0 {
+		put(Errors, float64(snapshot.WriteLost), "wake", "write_lost")
+	}
 }
 
 func (r *Registry) collectProviders(values map[string]int, put func(Metric, float64, ...string)) bool {

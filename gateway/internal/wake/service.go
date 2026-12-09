@@ -21,14 +21,21 @@ type Service struct {
 
 	// mutations orders trigger registration, cancellation, and delivery claims.
 	// No session port is called under this lock.
-	mutations sync.Mutex
-	archive   atomic.Uint64
+	mutations    mutationGate
+	archive      atomic.Uint64
+	sequence     atomic.Uint64
+	aliasesReady atomic.Bool
+
+	writesMu  sync.Mutex
 	stalled   map[int64]struct{}
+	activated map[int64]uint64
+	inFlight  map[int64]*flight
 	counters  counters
 
-	mu     sync.Mutex
-	run    *worker
-	signal chan struct{}
+	mu          sync.Mutex
+	run         *worker
+	lastStopErr error
+	signal      chan struct{}
 }
 
 func New(db DB, ports SessionPorts, options Options) *Service {
@@ -40,51 +47,53 @@ func New(db DB, ports SessionPorts, options Options) *Service {
 	}
 	return &Service{
 		store: store{db}, ports: ports, clock: options.Clock, log: options.Logger,
-		stalled: make(map[int64]struct{}), signal: make(chan struct{}, 1),
+		mutations: make(mutationGate, 1), stalled: make(map[int64]struct{}),
+		activated: make(map[int64]uint64), inFlight: make(map[int64]*flight), signal: make(chan struct{}, 1),
 	}
 }
 
-// Create validates the wire fields and semantics, materializes live drafts,
-// and persists or refreshes the trigger. Pass "gateway" for the HTTP route.
-func (s *Service) Create(ctx context.Context, req CreateRequest, createdBy string) (CreateResponse, error) {
+// Create validates wake semantics, materializes live drafts, and persists or
+// refreshes the trigger. The caller supplies the creation provenance.
+func (s *Service) Create(ctx context.Context, req Registration, createdBy string) (Registered, error) {
 	if req.Kind != Session && req.Kind != Timer {
-		return CreateResponse{}, errorf(ErrValidation, "kind must be session or timer")
+		return Registered{}, errorf(ErrInvalid, "unknown wake kind %q (expected session|timer)", req.Kind)
 	}
-	if req.TargetSessionID == nil {
-		return CreateResponse{}, errorf(ErrValidation, "target_session_id is required")
-	}
-	if err := s.store.ready(ctx); err != nil {
+	if err := s.prepareStore(ctx); err != nil {
+		if ctx.Err() != nil {
+			return Registered{}, ctx.Err()
+		}
 		s.log.Warn("wake: wing.db unavailable", "error", err)
-		return CreateResponse{}, errorf(ErrUnavailable, "wake unavailable: wing.db not usable")
+		return Registered{}, errorf(ErrUnavailable, "wake unavailable: wing.db not usable")
 	}
 
 	revision := s.archive.Load()
 	t, err := s.validate(ctx, req, createdBy)
 	if err != nil {
-		return CreateResponse{}, err
+		return Registered{}, err
 	}
 	if err := s.materialize(ctx, t.TargetSessionID, "target_session_id"); err != nil {
-		return CreateResponse{}, err
+		return Registered{}, err
 	}
 	if t.SourceSessionID != nil {
 		if err := s.materialize(ctx, *t.SourceSessionID, "source_session_id"); err != nil {
-			return CreateResponse{}, err
+			return Registered{}, err
 		}
 	}
 	return s.register(ctx, t, req.Times, revision)
 }
 
-func (s *Service) validate(ctx context.Context, req CreateRequest, createdBy string) (trigger, error) {
-	t := trigger{Kind: req.Kind, OnEvents: defaultEvents, CreatedBy: &createdBy}
+func (s *Service) validate(ctx context.Context, req Registration, createdBy string) (Trigger, error) {
+	now := s.clock()
+	t := Trigger{Kind: req.Kind, OnEvents: defaultEvents, CreatedAtMS: now.UnixMilli(), CreatedBy: &createdBy}
 	var err error
-	t.TargetSessionID, err = s.requireSession(ctx, value(req.TargetSessionID), "target_session_id")
+	t.TargetSessionID, err = s.requireSession(ctx, req.TargetSessionID, "target_session_id")
 	if err != nil {
-		return trigger{}, err
+		return Trigger{}, err
 	}
 	if req.OnEvents != nil {
 		t.OnEvents, err = parseEvents(*req.OnEvents)
 		if err != nil {
-			return trigger{}, err
+			return Trigger{}, err
 		}
 	}
 	if strings.TrimSpace(value(req.Prompt)) != "" {
@@ -95,40 +104,39 @@ func (s *Service) validate(ctx context.Context, req CreateRequest, createdBy str
 		source := strings.TrimSpace(value(req.SourceSessionID))
 		switch {
 		case source == "":
-			return trigger{}, errorf(ErrInvalid, "session wake requires source_session_id")
+			return Trigger{}, errorf(ErrInvalid, "session wake requires source_session_id")
 		case value(req.Spec) != "":
-			return trigger{}, errorf(ErrInvalid, "spec only applies to timer wakes")
-		case source == strings.TrimSpace(value(req.TargetSessionID)):
-			return trigger{}, selfWakeError()
+			return Trigger{}, errorf(ErrInvalid, "spec only applies to timer wakes")
+		case source == strings.TrimSpace(req.TargetSessionID):
+			return Trigger{}, selfWakeError()
 		}
 		source, err = s.requireSession(ctx, source, "source_session_id")
 		if err != nil {
-			return trigger{}, err
+			return Trigger{}, err
 		}
 		if source == t.TargetSessionID {
-			return trigger{}, selfWakeError()
+			return Trigger{}, selfWakeError()
 		}
 		t.SourceSessionID = &source
 		if req.Times == nil {
 			t.RemainingDone = new(int64(1))
 		}
-	} else if err := s.validateTimer(req, &t); err != nil {
-		return trigger{}, err
+	} else if err := s.validateTimer(req, &t, now); err != nil {
+		return Trigger{}, err
 	}
 	if req.Times != nil && *req.Times <= 0 {
-		return trigger{}, errorf(ErrInvalid, "times must be >= 1, got %d", *req.Times)
+		return Trigger{}, errorf(ErrInvalid, "times must be >= 1, got %d", *req.Times)
 	}
 	return t, nil
 }
 
-func (s *Service) validateTimer(req CreateRequest, t *trigger) error {
+func (s *Service) validateTimer(req Registration, t *Trigger, now time.Time) error {
 	if value(req.SourceSessionID) != "" {
 		return errorf(ErrInvalid, "timer wake does not take source_session_id")
 	}
 	if strings.TrimSpace(value(req.Spec)) == "" {
 		return errorf(ErrInvalid, "timer wake requires a spec (in/at/every/daily)")
 	}
-	now := s.clock()
 	spec, err := parseSpec(*req.Spec, now.Location())
 	if err != nil {
 		return err
@@ -203,21 +211,29 @@ func sessionError(err error, field, id string) error {
 	}
 }
 
-func (s *Service) register(ctx context.Context, t trigger, times *int64, revision uint64) (CreateResponse, error) {
+func (s *Service) register(ctx context.Context, t Trigger, times *int64, revision uint64) (Registered, error) {
 	for ctx.Err() == nil {
-		s.mutations.Lock()
+		if err := s.mutations.lock(ctx); err != nil {
+			return Registered{}, err
+		}
 		current := s.archive.Load()
 		if current == revision {
-			now := s.clock()
-			t.CreatedAtMS = now.UnixMilli()
 			saved, created, err := s.store.register(ctx, t, times)
 			if err == nil {
+				s.writesMu.Lock()
 				delete(s.stalled, saved.ID)
+				if created || times != nil || t.Prompt != nil {
+					s.activated[saved.ID] = s.sequence.Add(1)
+					if f := s.inFlight[saved.ID]; f != nil {
+						f.replaced = true
+					}
+				}
+				s.writesMu.Unlock()
 			}
-			s.mutations.Unlock()
+			s.mutations.unlock()
 			if err != nil {
 				s.log.Warn("wake: failed to persist trigger", "error", err)
-				return CreateResponse{}, errorf(ErrUnavailable, "wake unavailable: failed to persist trigger")
+				return Registered{}, errorf(ErrUnavailable, "wake unavailable: failed to persist trigger")
 			}
 			action := "wake: refreshed trigger"
 			if created {
@@ -225,49 +241,44 @@ func (s *Service) register(ctx context.Context, t trigger, times *int64, revisio
 			}
 			s.log.Info(action, "id", saved.ID, "kind", saved.Kind, "target_session_id", saved.TargetSessionID)
 			s.notify()
-			return CreateResponse{Wake: project(saved, now.Location()), Created: created}, nil
+			return Registered{Trigger: saved, Created: created}, nil
 		}
 		// An archive callback crossed validation/materialization. Recheck the
 		// live endpoints outside the lock before committing against this epoch.
-		s.mutations.Unlock()
+		s.mutations.unlock()
 		revision = current
 		if _, err := s.requireSession(ctx, t.TargetSessionID, "target_session_id"); err != nil {
-			return CreateResponse{}, err
+			return Registered{}, err
 		}
 		if t.SourceSessionID != nil {
 			if _, err := s.requireSession(ctx, *t.SourceSessionID, "source_session_id"); err != nil {
-				return CreateResponse{}, err
+				return Registered{}, err
 			}
 		}
 	}
-	return CreateResponse{}, ctx.Err()
+	return Registered{}, ctx.Err()
 }
 
-func (s *Service) List(ctx context.Context, includeFinished bool) ListResponse {
-	where := "WHERE state = 'active' ORDER BY id DESC"
-	if includeFinished {
-		where = "ORDER BY id DESC"
-	}
-	response := ListResponse{Wakes: []Info{}}
-	rows, err := s.store.query(ctx, where)
+func (s *Service) List(ctx context.Context, includeFinished bool) []Trigger {
+	rows, err := s.store.list(ctx, includeFinished)
 	if err != nil {
-		return response
+		return nil
 	}
-	loc := s.clock().Location()
-	for _, t := range rows {
-		response.Wakes = append(response.Wakes, project(t, loc))
-	}
-	return response
+	return rows
 }
 
 func (s *Service) Cancel(ctx context.Context, id int64) (bool, error) {
-	s.mutations.Lock()
+	if err := s.mutations.lock(ctx); err != nil {
+		return false, err
+	}
 	canceled, err := s.store.cancel(ctx, id)
 	if canceled {
-		delete(s.stalled, id)
+		s.forget(id)
 	}
-	s.mutations.Unlock()
+	s.mutations.unlock()
 	switch {
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		return false, err
 	case errors.Is(err, sql.ErrNoRows):
 		return false, errorf(ErrNotFound, "wake trigger not found: %d", id)
 	case err != nil:
@@ -285,13 +296,17 @@ func (s *Service) Cancel(ctx context.Context, id int64) (bool, error) {
 // CancelForSession is called after an explicit or automatic archive commits.
 // It returns the number of committed cancellations and logs storage failures.
 func (s *Service) CancelForSession(ctx context.Context, canonicalID string) int64 {
-	s.mutations.Lock()
+	if err := s.normalizeAliases(ctx); err != nil && ctx.Err() == nil {
+		s.log.Warn("wake: could not canonicalize archived triggers", "session_id", canonicalID, "error", err)
+	}
+	if err := s.mutations.lock(ctx); err != nil {
+		s.log.Warn("wake: archive cancellation did not enter SQLite", "session_id", canonicalID, "error", err)
+		return 0
+	}
 	s.archive.Add(1)
 	canceled, err := s.store.cancelForSession(ctx, canonicalID)
-	for _, id := range canceled {
-		delete(s.stalled, id)
-	}
-	s.mutations.Unlock()
+	s.forget(canceled...)
+	s.mutations.unlock()
 	if err != nil {
 		s.counters.writeLost.Add(1)
 		s.log.Warn("wake: failed to cancel triggers for archived session", "session_id", canonicalID, "error", err)
@@ -301,4 +316,31 @@ func (s *Service) CancelForSession(ctx context.Context, canonicalID string) int6
 		s.notify()
 	}
 	return int64(len(canceled))
+}
+
+// mutationGate keeps admission cancellable while another DB mutation is in progress.
+type mutationGate chan struct{}
+
+func (g mutationGate) lock(ctx context.Context) error {
+	select {
+	case g <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			g.unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g mutationGate) unlock() { <-g }
+
+func (s *Service) forget(ids ...int64) {
+	s.writesMu.Lock()
+	defer s.writesMu.Unlock()
+	for _, id := range ids {
+		delete(s.stalled, id)
+		delete(s.activated, id)
+	}
 }

@@ -2,9 +2,9 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -30,8 +30,8 @@ type Summary struct {
 type Summarize func(context.Context, CompactRequest) (Summary, error)
 
 type CompactResult struct {
-	OriginalTokens   int64 `json:"original_tokens"`
-	CompressedTokens int64 `json:"compressed_tokens"`
+	OriginalTokens   json.Number `json:"original_tokens"`
+	CompressedTokens json.Number `json:"compressed_tokens"`
 }
 
 type compactOperation struct {
@@ -136,7 +136,7 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 		}
 		return compactOutcome{err: err}
 	}
-	result := CompactResult{summary.Usage.PromptTokens, summary.Usage.CompletionTokens}
+	result := CompactResult{summary.Usage.PromptTokenCount(), summary.Usage.CompletionTokenCount()}
 	st.syncDeclarations()
 	st.publish(Event{Type: "compact_done", SessionID: st.managed.id, Data: map[string]any{
 		"original_tokens": result.OriginalTokens, "compressed_tokens": result.CompressedTokens, "model": st.managed.binding.model.Name,
@@ -206,7 +206,7 @@ func (t *Turn) startBackground(st *state, work conversation.CompactWork) {
 			st.recordCompactUsage(request, summary)
 			pending, err := request.Work.Pending(summary.Text, &summary.Usage, stamp(time.Now()))
 			if err != nil {
-				slog.Warn("Background compaction did not produce a summary", "session_id", owner.id, "error", err)
+				st.managed.service.options.Logger.Warn("Background compaction did not produce a summary", "session_id", owner.id, "error", err)
 				return nil
 			}
 			st.pendingCompact = &pending
@@ -218,7 +218,7 @@ func (t *Turn) startBackground(st *state, work conversation.CompactWork) {
 				err = st.managed.log.WriteAux(conversation.PendingCompactKey, data)
 			}
 			if err != nil {
-				slog.Warn("Could not save pending compaction", "session_id", owner.id, "error", err)
+				st.managed.service.options.Logger.Warn("Could not save pending compaction", "session_id", owner.id, "error", err)
 			}
 			return nil
 		})
@@ -239,14 +239,14 @@ func (st *state) loadPending() {
 			return
 		}
 	}
-	slog.Warn("Could not load pending compaction", "session_id", st.managed.id, "error", err)
+	st.managed.service.options.Logger.Warn("Could not load pending compaction", "session_id", st.managed.id, "error", err)
 	st.clearPending()
 }
 
 func (st *state) clearPending() {
 	st.pendingCompact = nil
 	if err := st.managed.log.DeleteAux(conversation.PendingCompactKey); err != nil {
-		slog.Warn("Could not discard pending compaction", "session_id", st.managed.id, "error", err)
+		st.managed.service.options.Logger.Warn("Could not discard pending compaction", "session_id", st.managed.id, "error", err)
 	}
 }
 
