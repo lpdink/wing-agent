@@ -3,7 +3,6 @@ package observability
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -103,18 +102,18 @@ func (l *Ledger) Report(ctx context.Context, query UsageQuery, label ModelLabel)
 	var totals Measures
 	var buckets []usageBucket
 	if l.db != nil {
-		err = l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(conn *sql.Conn) error {
-			dataSince, err = earliestDay(ctx, conn)
+		err = l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
+			dataSince, err = earliestDay(ctx, queries)
 			if err != nil {
 				return err
 			}
 			window.resolveAll(dataSince)
 			if window.sessionID != nil {
-				if err := checkUsageScope(ctx, conn, *window.sessionID); err != nil {
+				if err := checkUsageScope(ctx, queries, *window.sessionID); err != nil {
 					return err
 				}
 			}
-			totals, buckets, err = readUsage(ctx, conn, window, group)
+			totals, buckets, err = readUsage(ctx, queries, window, group)
 			return err
 		})
 		if err != nil {
