@@ -52,6 +52,12 @@ func readout(name Metric, help string, labels ...string) declaration {
 	return def
 }
 
+func cumulativeReadout(name Metric, help string, labels ...string) declaration {
+	def := counter(name, help, labels...)
+	def.live = true
+	return def
+}
+
 func histogram(name Metric, help string, buckets []float64, labels ...string) declaration {
 	if buckets == nil {
 		buckets = []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60}
@@ -234,8 +240,8 @@ func (r *Registry) snapshots(live map[Metric][]reading) []snapshot {
 		f := r.families[name]
 		result = append(result, snapshot{declaration: f.declaration})
 		item := &result[len(result)-1]
+		item.readings = live[name]
 		if f.live {
-			item.readings = live[name]
 			continue
 		}
 		for _, s := range f.series {

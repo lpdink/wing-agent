@@ -81,8 +81,6 @@ const (
 )
 
 func declarations() []declaration {
-	cpu := counter(ProcessCPU, "Process CPU time in seconds")
-	cpu.live = true
 	return []declaration{
 		counter(MetricsSeriesDropped, "Series dropped because the metric family reached its limit", "family"),
 		counter(MetricsCollectorErrors, "Errors while collecting metric samples", "collector"),
@@ -100,7 +98,7 @@ func declarations() []declaration {
 		readout(AsksOpen, "Pending asks in live sessions"),
 		readout(ProviderInflight, "In-flight LLM calls including retries", "provider"),
 		readout(ProcessStartTime, "Gateway start time in Unix seconds"),
-		cpu,
+		cumulativeReadout(ProcessCPU, "Process CPU time in seconds"),
 		readout(ProcessPeakRSS, "Peak process resident memory in bytes"),
 		readout(ProcessOpenFDs, "Open process file descriptors"),
 		readout(ProcessMaxFDs, "Process file descriptor soft limit"),
@@ -138,17 +136,17 @@ func declarations() []declaration {
 		counter(Compactions, "Compaction outcomes", "mode", "outcome"),
 		histogram(CompactionDuration, "Time spent in compaction calls", nil, "mode"),
 		counter(CompactionTokens, "Tokens used by compaction calls", "mode", "kind"),
-		counter(WakeDeliveries, "Wake message delivery attempts", "kind", "outcome"),
-		counter(WakeHeld, "Done events held by the quiescence check"),
+		cumulativeReadout(WakeDeliveries, "Wake message delivery attempts", "kind", "outcome"),
+		cumulativeReadout(WakeHeld, "Done events held by the quiescence check"),
 		counter(AuthRejections, "HTTP requests rejected by gateway auth", "reason"),
 		counter(EventBusEvents, "Events emitted through the event bus", "type"),
 		histogram(EventBusFanout, "Time spent invoking event bus subscribers for one event", []float64{.0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1}),
 		counter(EventBusErrors, "Exceptions raised by event bus subscribers"),
 		readout(EventBusSubscribers, "Current subscribers of the process event bus"),
-		counter(WSClientsRecycled, "Event WS connections recycled", "reason"),
-		counter(WSOutboundBytes, "UTF-8 bytes sent by the event WS sender"),
-		counter(WSOutboundFrames, "Frames sent by the event WS sender"),
-		counter(WSEventsChunked, "Event WS payloads split into multiple frames"),
+		cumulativeReadout(WSClientsRecycled, "Event WS connections recycled", "reason"),
+		cumulativeReadout(WSOutboundBytes, "UTF-8 bytes sent by the event WS sender"),
+		cumulativeReadout(WSOutboundFrames, "Frames sent by the event WS sender"),
+		cumulativeReadout(WSEventsChunked, "Event WS payloads split into multiple frames"),
 		histogram(WSDelivery, "Time from scheduling an event to sending all its frames", nil),
 		counter(SessionsEvicted, "Sessions evicted from memory", "reason"),
 		counter(SessionsArchived, "Sessions moved into the archive", "trigger"),
