@@ -100,8 +100,6 @@ func (t *Turn) commitInputs(ctx context.Context, batch []Input, start bool) erro
 			st.appliedPending(t.RequestID)
 		}
 		if start {
-			now := time.Now()
-			st.startedAt = &now
 			st.publish(t.event("turn_started", nil))
 		}
 	}

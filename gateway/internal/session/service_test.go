@@ -181,3 +181,10 @@ func TestSessionUsageSaturatesFieldsIndependently(t *testing.T) {
 		t.Fatalf("saturated usage = %+v", got)
 	}
 }
+
+func TestContextStatsAlwaysIncludesSystemPromptParts(t *testing.T) {
+	event := Event{Type: "context_stats", Data: map[string]int{"message_count": 1, "total_tokens": 12}}
+	if raw := event.Wire()["system_prompt_parts"]; string(raw) != "[]" {
+		t.Fatalf("context stats system_prompt_parts = %s", raw)
+	}
+}

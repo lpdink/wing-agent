@@ -471,6 +471,7 @@ func (s *Session) startTurn(st *state) {
 	ctx, cancel := context.WithCancel(s.root)
 	t := &Turn{session: s, context: ctx, inputs: batch, RequestID: batch[0].RequestID, cancel: cancel, settled: make(chan struct{})}
 	st.active = t
+	st.startedAt = ptr(time.Now().UTC())
 	go func() {
 		result := s.run(ctx, t)
 		canceled := ctx.Err() != nil
