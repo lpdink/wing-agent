@@ -134,3 +134,15 @@ func TestServiceColdResumeContinuesConfirmedHistory(t *testing.T) {
 		t.Fatalf("resumed append: %+v, %v", after.Messages, err)
 	}
 }
+
+func TestTurnResultKeepsPublicUsageKeys(t *testing.T) {
+	event := Event{Type: "turn_result", Data: Result{Usage: conversation.Usage{PromptTokens: 13, CompletionTokens: 7, CachedTokens: 3}}}
+	var actual map[string]int64
+	if err := json.Unmarshal(event.Wire()["usage"], &actual); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{"input_tokens": 13, "output_tokens": 7, "cached_tokens": 3}
+	if !reflect.DeepEqual(actual, want) {
+		t.Fatalf("turn_result.usage = %v, want %v", actual, want)
+	}
+}

@@ -176,6 +176,7 @@ func (st *state) close() {
 	st.inbox.discardQueue()
 	st.interruptQuestions()
 	if st.active != nil {
+		st.clearUncommitted()
 		st.active.cancel()
 	}
 }
@@ -395,6 +396,7 @@ func (s *Session) Interrupt(ctx context.Context) error {
 		}
 		st.interrupted = append(st.interrupted, ids)
 		st.interruptQuestions()
+		st.clearUncommitted()
 		st.active.cancel()
 		return st.active.settled, nil
 	})
@@ -441,7 +443,7 @@ func (s *Session) Close(ctx context.Context) error {
 func (s *Session) startTurn(st *state) {
 	batch := st.inbox.beginBatch()
 	ctx, cancel := context.WithCancel(s.root)
-	t := &Turn{session: s, inputs: batch, RequestID: batch[0].RequestID, cancel: cancel, settled: make(chan struct{})}
+	t := &Turn{session: s, context: ctx, inputs: batch, RequestID: batch[0].RequestID, cancel: cancel, settled: make(chan struct{})}
 	st.active = t
 	go func() {
 		result := s.run(ctx, t)
@@ -474,7 +476,7 @@ func (st *state) finish(t *Turn, result Result, canceled bool) {
 		}
 	} else {
 		st.publish(t.event("turn_result", result))
-		if result.Err != nil {
+		if result.Err != nil && result.Subtype != "error_max_turns" {
 			st.publish(t.event("error", result.Err.Error()))
 		}
 		st.publish(t.event("done", result))
