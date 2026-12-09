@@ -188,8 +188,14 @@ func (t *Turn) append(
 func (t *Turn) Emit(ctx context.Context, kind string, data any) error {
 	return t.update(ctx, func(st *state) error {
 		event := t.event(kind, data)
-		if kind == "tool_execution_timing" {
+		switch kind {
+		case "tool_execution_timing":
 			st.observeToolTiming(event)
+		case "tool_call_result":
+			var id string
+			if json.Unmarshal(event.Wire()["tool_call_id"], &id) == nil {
+				delete(st.toolTimings, id)
+			}
 		}
 		st.publish(event)
 		return nil
