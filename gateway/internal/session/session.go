@@ -301,10 +301,26 @@ func (st *state) publish(events ...Event) {
 	st.publishPrepared(st.preparePublication(events)...)
 }
 
-// preparePublication settles history before a subscriber or application
-// observer can see the first event. After an append failure the stamped events
-// remain available for best-effort notification.
+// preparePublication is the best-effort path for notifications whose callers
+// have already settled. Terminal results use confirmPublication to decide
+// what completion they can report.
 func (st *state) preparePublication(events []Event) []Event {
+	prepared, err := st.confirmPublication(events)
+	if err != nil {
+		st.logPublicationError(err)
+	}
+	return prepared
+}
+
+func (st *state) confirmPublication(events []Event) ([]Event, error) {
+	prepared := st.stagePublication(events)
+	if st.managed == nil {
+		return prepared, nil
+	}
+	return prepared, st.persistEvents(prepared)
+}
+
+func (st *state) stagePublication(events []Event) []Event {
 	if st.managed == nil || len(events) == 0 {
 		return events
 	}
@@ -317,10 +333,11 @@ func (st *state) preparePublication(events []Event) []Event {
 		}
 		prepared = append(prepared, stampEvent(event))
 	}
-	if err := st.persistEvents(prepared); err != nil {
-		st.managed.service.options.Logger.Warn("Could not persist session events", "session_id", st.managed.id, "error", err)
-	}
 	return prepared
+}
+
+func (st *state) logPublicationError(err error) {
+	st.managed.service.options.Logger.Warn("Could not persist session events", "session_id", st.managed.id, "error", err)
 }
 
 func (st *state) publishPrepared(events ...Event) {
@@ -527,24 +544,22 @@ func (st *state) finish(t *Turn, result Result, canceled bool) {
 	if len(preparing) != 0 && !errors.Is(result.Err, ErrUncertainHistory) {
 		events = append(events, t.event("user_messages_dropped", preparing))
 	}
+	uncertain := errors.Is(result.Err, ErrUncertainHistory)
 	if canceled || len(st.interrupted) != 0 {
 		for index, ids := range st.interrupted {
-			if index == 0 && !errors.Is(result.Err, ErrUncertainHistory) {
+			if index == 0 && !uncertain {
 				ids = append(preparing, ids...)
 			}
 			events = append(events, t.event("interrupted", ids))
 		}
+		events = st.preparePublication(events)
 	} else {
-		events = append(events, t.event("turn_result", result))
-		if result.Err != nil && result.Subtype != "error_max_turns" {
-			events = append(events, t.event("error", result.Err.Error()))
-		}
-		events = append(events, t.event("done", result))
+		events, uncertain = st.settleTurnResult(t, result, events)
 	}
-	for _, event := range st.preparePublication(events) {
+	for _, event := range events {
 		st.publishPrepared(event)
 	}
-	if errors.Is(result.Err, ErrUncertainHistory) {
+	if uncertain {
 		st.publish(t.event("session_history_refreshed", st.snapshot(t.session.id)))
 	}
 	st.interrupted = nil
