@@ -1,0 +1,253 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"net/http"
+	"slices"
+	"sync"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
+	"github.com/lpdink/wing-agent/gateway/internal/session"
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
+)
+
+type sessionTransport struct {
+	ctx     context.Context
+	service *session.Service
+	config  func() *settings.Config
+	mu      sync.Mutex
+	keys    map[*httpapi.Client]string
+}
+
+func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) error {
+	media := make([]conversation.MediaRef, 0, len(message.Media))
+	for _, ref := range message.Media {
+		media = append(media, conversation.MediaRef{
+			ID: ref.ID, MIME: ref.MIME, Bytes: ref.Bytes, Width: int64(ref.Width), Height: int64(ref.Height), Name: ref.Name,
+		})
+	}
+	input := session.Input{Content: message.Content, RequestID: message.RequestID, Media: media}
+	if message.OriginSessionID != nil {
+		input.OriginSessionID = *message.OriginSessionID
+	}
+	if message.ToolCallID != nil {
+		input.ToolCallID = *message.ToolCallID
+	}
+	return sessionError(s.service.Post(ctx, message.SessionID, input))
+}
+
+func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client, id string, replay bool) error {
+	s.mu.Lock()
+	key := s.keys[client]
+	if client.Context().Err() != nil {
+		s.mu.Unlock()
+		return &httpapi.Error{Status: 400, Detail: "client not connected"}
+	}
+	if key == "" {
+		key = rand.Text()
+		s.keys[client] = key
+	}
+	s.mu.Unlock()
+	return sessionError(s.service.Subscribe(ctx, id, key, replay, func(events ...session.Event) bool {
+		batch := make([]httpapi.Event, 0, len(events))
+		for _, event := range events {
+			batch = append(batch, httpapi.Event{Type: event.Type, Value: event.Wire()})
+		}
+		return client.Enqueue(batch...)
+	}))
+}
+
+func (s *sessionTransport) Unsubscribe(ctx context.Context, client *httpapi.Client, id string) {
+	s.mu.Lock()
+	key := s.keys[client]
+	s.mu.Unlock()
+	if key != "" {
+		s.service.Unsubscribe(ctx, id, key)
+	}
+}
+
+func (s *sessionTransport) Disconnect(client *httpapi.Client) {
+	s.mu.Lock()
+	key := s.keys[client]
+	delete(s.keys, client)
+	s.mu.Unlock()
+	if key != "" {
+		s.service.Disconnect(s.ctx, key)
+	}
+}
+
+func (s *sessionTransport) register(router *httpapi.Router) {
+	router.RegisterApplication(httpapi.ApplicationRoutes{
+		CreateSession: http.HandlerFunc(s.create), ResumeSession: http.HandlerFunc(s.resume),
+		GetSession: http.HandlerFunc(s.get), InterruptSession: http.HandlerFunc(s.interrupt),
+		SessionInfo: http.HandlerFunc(s.info),
+	})
+}
+
+func (s *sessionTransport) create(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID              *string          `json:"session_id"`
+		ParentSessionID *string          `json:"parent_session_id"`
+		Template        *string          `json:"template_name"`
+		Workspace       *string          `json:"workspace"`
+		Backend         *string          `json:"backend"`
+		Tags            []string         `json:"tags"`
+		Override        session.Override `json:"agent"`
+	}
+	if err := httpapi.DecodeJSON(w, r, &body); err != nil {
+		httpapi.WriteError(w, err)
+		return
+	}
+	snap, err := s.service.Create(r.Context(), session.CreateOptions{
+		ID: body.ID, ParentSessionID: body.ParentSessionID, Template: body.Template,
+		Workspace: body.Workspace, Backend: body.Backend, Tags: body.Tags, Override: body.Override,
+	})
+	if err != nil {
+		httpapi.WriteError(w, sessionError(err))
+		return
+	}
+	template := ""
+	if snap.Metadata.TemplateName != nil {
+		template = *snap.Metadata.TemplateName
+	}
+	httpapi.WriteJSON(w, 200, struct {
+		ID        string  `json:"session_id"`
+		Template  string  `json:"template_name"`
+		Workspace *string `json:"workspace"`
+		Backend   string  `json:"backend"`
+		ParentID  *string `json:"parent_session_id"`
+	}{snap.ID, template, snap.Metadata.Workspace, snap.Backend, snap.Metadata.ParentSessionID})
+}
+
+func (s *sessionTransport) resume(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID       *string          `json:"session_id"`
+		Override session.Override `json:"agent"`
+	}
+	if err := httpapi.DecodeJSON(w, r, &body); err != nil {
+		httpapi.WriteError(w, err)
+		return
+	}
+	if body.ID == nil {
+		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "Field required: session_id"})
+		return
+	}
+	snap, err := s.service.Resume(r.Context(), *body.ID, body.Override)
+	if err != nil {
+		httpapi.WriteError(w, sessionError(err))
+		return
+	}
+	httpapi.WriteJSON(w, 200, struct {
+		ID        string  `json:"session_id"`
+		Template  *string `json:"template_name"`
+		Workspace *string `json:"workspace"`
+	}{snap.ID, snap.Metadata.TemplateName, snap.Metadata.Workspace})
+}
+
+func (s *sessionTransport) get(w http.ResponseWriter, r *http.Request) {
+	if !r.URL.Query().Has("session_id") {
+		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "Field required: session_id"})
+		return
+	}
+	snap, err := s.service.Get(r.Context(), r.URL.Query().Get("session_id"))
+	if err != nil {
+		httpapi.WriteError(w, sessionError(err))
+		return
+	}
+	httpapi.WriteJSON(w, 200, struct {
+		ID        string                       `json:"session_id"`
+		Name      *string                      `json:"name"`
+		Template  *string                      `json:"template_name"`
+		Workspace *string                      `json:"workspace"`
+		Status    string                       `json:"status"`
+		Messages  []conversation.ReplayMessage `json:"messages"`
+		Agent     map[string]any               `json:"agent"`
+	}{snap.ID, snap.Metadata.SessionName, snap.Metadata.TemplateName, snap.Metadata.Workspace, snap.Status, snap.Replay, snap.AgentInfo()})
+}
+
+func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
+	if !r.URL.Query().Has("session_id") {
+		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "Field required: session_id"})
+		return
+	}
+	snap, err := s.service.Get(r.Context(), r.URL.Query().Get("session_id"))
+	if err != nil {
+		httpapi.WriteError(w, sessionError(err))
+		return
+	}
+	exec, meta := snap.Execution, snap.Metadata
+	config, _ := s.config().LookupProvider(exec.Model.ProviderName)
+	window := int64(0)
+	if exec.Limits != nil {
+		window = exec.Limits.WindowTokens
+	}
+	usage := storage.SessionUsage{}
+	if meta.Usage != nil {
+		usage = *meta.Usage
+	}
+	tagMeta := meta.TagMeta
+	if tagMeta == nil {
+		tagMeta = map[string]storage.TagMeta{}
+	}
+	httpapi.WriteJSON(w, 200, map[string]any{
+		"model": exec.Model.Name, "model_id": exec.Model.ID, "provider_name": exec.Model.ProviderName,
+		"model_display_name": exec.Model.Spec.DisplayName, "api_url": config.BaseURL, "tools": snap.AgentInfo()["tools"],
+		"total_tokens": snap.Stats.Tokens, "context_window_tokens": window,
+		"thinking": exec.Thinking != nil && *exec.Thinking, "reasoning_effort": exec.Effort, "yolo": exec.Yolo,
+		"session_name": meta.SessionName, "workdir": meta.Workspace, "parent_session_id": meta.ParentSessionID,
+		"last_turn_end": meta.LastTurnEnd, "last_turn_subtype": meta.LastTurnSubtype, "status": snap.Status,
+		"context_stats": map[string]any{"message_count": snap.Stats.MessageCount, "total_tokens": snap.Stats.Tokens},
+		"system_prompt": exec.System.Compose().Text(), "tags": slices.Concat([]string{}, meta.Tags),
+		"tag_meta": tagMeta, "usage": usage,
+	})
+}
+
+func (s *sessionTransport) interrupt(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID *string `json:"session_id"`
+	}
+	if err := httpapi.DecodeJSON(w, r, &body); err != nil {
+		httpapi.WriteError(w, err)
+		return
+	}
+	if body.ID == nil {
+		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "Field required: session_id"})
+		return
+	}
+	if err := s.service.Interrupt(r.Context(), *body.ID); err != nil {
+		httpapi.WriteError(w, sessionError(err))
+		return
+	}
+	httpapi.WriteJSON(w, 200, httpapi.OK{OK: true})
+}
+
+func (s *sessionTransport) workspace(ctx context.Context, id string) (string, error) {
+	snap, err := s.service.Get(ctx, id)
+	if err != nil {
+		return "", sessionError(err)
+	}
+	return snap.Execution.Workspace, nil
+}
+
+func sessionError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, session.ErrArchived):
+		return &httpapi.Error{Status: 404, Code: "session_archived", Detail: err.Error()}
+	case errors.Is(err, session.ErrNotFound):
+		return &httpapi.Error{Status: 404, Detail: "session not found"}
+	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrDuplicateRequest):
+		return &httpapi.Error{Status: 409, Code: "conflict", Detail: err.Error()}
+	case errors.Is(err, session.ErrInvalidInput), errors.Is(err, session.ErrEmptyInput),
+		errors.Is(err, session.ErrInactiveAsk), errors.Is(err, session.ErrUnsupported):
+		return &httpapi.Error{Status: 400, Detail: err.Error()}
+	default:
+		return err
+	}
+}

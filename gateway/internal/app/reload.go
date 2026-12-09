@@ -70,10 +70,17 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 		_ = closeDirectory(sessionLock)
 		return result
 	}
+	previous := a.state.Load()
+	// Startup work can resolve the candidate configuration while the setup
+	// policy still guards the HTTP and WebSocket front doors.
+	candidate := *previous
+	candidate.config, candidate.commands = config, registry
+	a.state.Store(&candidate)
 	if a.services.Start != nil {
 		err = a.services.Start(a.ctx, config)
 	}
 	if !result.add("background jobs", "", err) {
+		a.state.Store(previous)
 		_ = closeDirectory(sessionLock)
 		return result
 	}
@@ -150,7 +157,9 @@ func (a *App) setLogLevel(value string) error {
 			return err
 		}
 	}
-	a.level.Set(level)
+	if a.logSink != nil {
+		a.logSink.SetConsoleLevel(level)
+	}
 	return nil
 }
 
