@@ -34,7 +34,12 @@ jobs:
         run: make test-go-race
       - uses: dtolnay/rust-toolchain@stable
       - name: Build and install the native gateway and Rust CLI
-        run: make install package-go INSTALL_ROOT="$RUNNER_TEMP/wing-install"
+        env:
+          CARGO_HOME: ${{ runner.temp }}/wing-cargo
+        run: |
+          mkdir -p "$CARGO_HOME"
+          printf '[install]\nroot = "%s"\n' "$RUNNER_TEMP/wing-install" > "$CARGO_HOME/config.toml"
+          make install package-go
       - name: Verify the packaged and installed executables
         run: |
           cd target/go
@@ -86,8 +91,15 @@ jobs:
         run: make test-probe-python-contract GO_PROBE_ARGS="--junitxml=$PWD/target/go/probe-python.xml"
       - name: Record Go unit coverage
         run: make test-go-cov
+      - name: Reject coverage when a gateway cannot flush
+        run: make test-probe-go-coverage-guard
       - name: Run unchanged probes against the instrumented Go gateway
         run: make test-probe-go-cov GO_PROBE_ARGS="--junitxml=$PWD/target/go/probe-go.xml"
+      - name: Verify the Python and Go runtime reports partition the suite
+        if: ${{ !cancelled() }}
+        run: |
+          uv run python scripts/ci/go_probe.py verify-partition \
+            target/go/probe-python-execution.json target/go/probe-go-coverage-execution.json
       - name: Check patch coverage
         if: ${{ !cancelled() }}
         run: make patch-cov-go
@@ -99,4 +111,5 @@ jobs:
             target/go/coverage-*.out
             target/go/patch.json
             target/go/probe-*.xml
+            target/go/probe-*-execution.json
           if-no-files-found: warn

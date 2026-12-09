@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 
 	"testing"
 	"time"
@@ -677,8 +677,18 @@ func TestSymlinkLoopAllowsDraftCreationButRetainsWriteFailure(t *testing.T) {
 	if err != nil || snap.ID != id {
 		t.Fatalf("create symlink-loop draft: %+v, %v", snap, err)
 	}
-	if err := service.EnsureDurable(ctx, id); !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("materialization hid the write failure: %v", err)
+	if err := service.EnsureDurable(ctx, id); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("materialization did not report the occupied directory entry: %v", err)
+	}
+	if err := service.Post(ctx, id, Input{RequestID: "rejected", Content: "do not write"}); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("posting did not report the occupied directory entry: %v", err)
+	}
+	if target, err := os.Readlink(path); err != nil || target != id {
+		t.Fatalf("session storage replaced the original symlink: %q, %v", target, err)
+	}
+	rejected, err := service.Get(ctx, id)
+	if err != nil || len(rejected.Messages) != 0 || len(rejected.Pending) != 0 || rejected.Status != "idle" {
+		t.Fatalf("rejected write left session activity: %+v, %v", rejected, err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
