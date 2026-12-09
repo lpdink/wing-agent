@@ -49,14 +49,20 @@ func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
 }
 
 func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64, error) {
-	offset, recovering := s.confirmedOffset(id)
-	recovering = recovering && live
 	dir := pathIn(root, id)
 	directory, err := realDirectory(dir)
 	if err != nil || !directory {
-		if recovering {
-			return nil, 0, s.recoverError(id, errors.Join(fs.ErrNotExist, err))
+		if offset, pending := s.appendPublish.Load(id); live && pending {
+			return nil, 0, historyRecoveryError(id, offset.(int64), errors.Join(fs.ErrNotExist, err))
 		}
+		return nil, 0, err
+	}
+	appendIntent, err := liveAppendIntent(dir)
+	if err != nil {
+		return nil, 0, errors.Join(ErrRecoveryRequired, err)
+	}
+	offset, recovering, err := s.appendBoundary(id, dir, appendIntent)
+	if err != nil {
 		return nil, 0, err
 	}
 	if live {
@@ -100,7 +106,7 @@ func (s *FileStore) openHistorySnapshot(id string, offset int64, recovering bool
 	if err != nil {
 		_ = f.Close()
 		if recovering {
-			err = s.recoverError(id, err)
+			err = historyRecoveryError(id, offset, err)
 		}
 		return nil, 0, err
 	}
@@ -153,45 +159,28 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		return Indeterminate, err
 	}
 	path := pathIn(dir, historyFile)
-	previous, recovering := s.confirmedOffset(id)
-	if recovering {
-		directory, err := realDirectory(dir)
-		if err != nil || !directory {
-			return Indeterminate, s.recoverError(id, errors.Join(fs.ErrNotExist, err))
-		}
-	} else {
-		info, err := stat(path)
-		if err != nil {
-			return NotCommitted, err
-		}
-		if info == nil {
-			err := publishFile(path, func(file *os.File) error {
-				return s.writeBatch(file, 0, prepared)
-			}, s.syncHistory)
-			if err != nil {
-				return NotCommitted, err
-			}
-			return Committed, nil
-		}
-		if !info.Mode().IsRegular() {
-			return NotCommitted, errors.New("history is not a regular file")
-		}
+	intent, err := liveAppendIntent(dir)
+	if err != nil {
+		return Indeterminate, errors.Join(ErrRecoveryRequired, err)
 	}
-	flags := os.O_RDWR | os.O_APPEND
-	file, err := os.OpenFile(path, flags, 0o666)
+	previous, recovering, err := s.appendBoundary(id, dir, intent)
+	if err != nil {
+		return Indeterminate, err
+	}
+	if recovering && previous == noPreviousHistory {
+		return s.appendFirstHistory(id, dir, path, prepared, true)
+	}
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if recovering {
-			return Indeterminate, s.recoverError(id, err)
+			return Indeterminate, historyRecoveryError(id, previous, err)
 		}
-		return NotCommitted, err
+		if !errors.Is(err, fs.ErrNotExist) {
+			return NotCommitted, err
+		}
+		return s.appendFirstHistory(id, dir, path, prepared, false)
 	}
 	defer file.Close()
-	if recovering {
-		if err := s.restoreTail(file, previous); err != nil {
-			return Indeterminate, s.recoverError(id, err)
-		}
-		s.recovery.Delete(id)
-	}
 	info, err := file.Stat()
 	if err != nil {
 		return NotCommitted, err
@@ -200,18 +189,67 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		return NotCommitted, errors.New("history is not a regular file")
 	}
 	start := info.Size()
+	if recovering {
+		start = previous
+	}
+	pending := historyAppendIntent{PreviousSize: start}
+	// The old boundary must be durable even if the subsequent append and
+	// its rollback both fail, including before a process restart.
+	if err := s.writeAppendIntent(dir, pending); err != nil {
+		if recovering {
+			return Indeterminate, historyRecoveryError(id, start, err)
+		}
+		return NotCommitted, err
+	}
+	if recovering {
+		if err := s.restoreTail(file, start); err != nil {
+			return Indeterminate, historyRecoveryError(id, start, err)
+		}
+		s.appendPublish.Delete(id)
+	}
 	writeErr := s.writeBatch(file, start, prepared)
 	if writeErr == nil {
 		writeErr = s.syncHistory(file)
 	}
 	if writeErr != nil {
 		if rollbackErr := s.restoreTail(file, start); rollbackErr != nil {
-			s.recovery.Store(id, start)
-			return Indeterminate, s.recoverError(id, errors.Join(writeErr, rollbackErr))
+			return Indeterminate, historyRecoveryError(id, start, errors.Join(writeErr, rollbackErr))
 		}
+		s.cleanAppendIntent(id, dir)
 		return NotCommitted, writeErr
 	}
-	return Committed, nil
+	return s.confirmAppend(id, dir, start)
+}
+
+func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawMessage, recovering bool) (WriteResult, error) {
+	// The file is staged and synced before its first rename. The intent
+	// also covers a crash after that rename but before its confirmation.
+	const previous = noPreviousHistory
+	// Include a freshly claimed session directory in the publication fence.
+	if err := s.syncAppendPublication(s.root); err != nil {
+		if recovering {
+			return Indeterminate, historyRecoveryError(id, previous, err)
+		}
+		return NotCommitted, err
+	}
+	if err := s.writeAppendIntent(dir, historyAppendIntent{PreviousSize: previous}); err != nil {
+		if recovering {
+			return Indeterminate, historyRecoveryError(id, previous, err)
+		}
+		return NotCommitted, err
+	}
+	if recovering {
+		if err := s.restoreAppendHistory(dir, previous); err != nil {
+			return Indeterminate, historyRecoveryError(id, previous, err)
+		}
+		s.appendPublish.Delete(id)
+	}
+	err := publishFile(path, func(file *os.File) error { return s.writeBatch(file, 0, records) }, s.syncHistory)
+	if err != nil {
+		s.cleanAppendIntent(id, dir)
+		return NotCommitted, err
+	}
+	return s.confirmAppend(id, dir, previous)
 }
 
 func (s *FileStore) writeBatch(file *os.File, start int64, lines []json.RawMessage) error {

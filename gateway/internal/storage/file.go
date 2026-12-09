@@ -23,13 +23,16 @@ type FileStore struct {
 	cleanForkStages     sync.Once
 	locksMu             sync.Mutex
 	locks               map[string]*fileSessionLock
-	recovery            sync.Map // canonical ID to confirmed byte offset
+	appendPublish       sync.Map // live owners awaiting confirmation of an append witness
 	bindingPublish      sync.Map // canonical ID to the log awaiting directory sync
 	archiveGeneration   map[string]uint64
 	generation          uint64
 	writeHistory        func(*os.File, []byte) (int, error)
 	syncHistory         func(*os.File) error
 	syncBindingDir      func(string) error
+	syncAppendDir       func(string) error
+	syncAppendIntent    func(*os.File) error
+	unlinkAppendIntent  func(string) error
 	unlinkBindingIntent func(string) error
 	truncateHistory     func(*os.File, int64) error
 	writeArchiveIndex   func(string, []byte) error
@@ -59,6 +62,9 @@ func NewFile(root string) (*FileStore, error) {
 		writeHistory:        (*os.File).Write,
 		syncHistory:         (*os.File).Sync,
 		syncBindingDir:      syncDirectory,
+		syncAppendDir:       syncDirectory,
+		syncAppendIntent:    (*os.File).Sync,
+		unlinkAppendIntent:  syscall.Unlink,
 		unlinkBindingIntent: syscall.Unlink,
 		truncateHistory:     (*os.File).Truncate,
 		writeArchiveIndex:   atomicWrite,
@@ -200,7 +206,7 @@ func (s *FileStore) canonicalID(id string, write, create bool, generation *uint6
 		return "", ErrSealed
 	}
 	if real == "" && create {
-		if _, pending := s.recovery.Load(id); !pending {
+		if _, pending := s.appendPublish.Load(id); !pending {
 			return s.claim(id)
 		}
 	}
@@ -262,9 +268,6 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 		return false, err
 	}
 	defer unlock()
-	if _, recovering := s.confirmedOffset(id); recovering {
-		return true, nil
-	}
 	if _, pending := s.bindingPublish.Load(id); pending {
 		return true, nil
 	}
@@ -272,6 +275,13 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	exists, err := realDirectory(dir)
 	if err != nil || !exists {
 		return false, err
+	}
+	appendIntent, err := liveAppendIntent(dir)
+	if err != nil {
+		return true, errors.Join(ErrRecoveryRequired, err)
+	}
+	if _, recovering, err := s.appendBoundary(id, dir, appendIntent); err != nil || recovering {
+		return true, err
 	}
 	intent, err := liveBindingState(dir)
 	if err != nil || (intent != nil && intent.staged) {
@@ -281,19 +291,6 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	return err != nil, err
 }
 
-func (s *FileStore) recoverError(id string, cause error) error {
-	offset, _ := s.confirmedOffset(id)
-	return historyRecoveryError(id, offset, cause)
-}
-
 func historyRecoveryError(id string, offset int64, cause error) error {
 	return fmt.Errorf("%w for %q at offset %d: %w", ErrRecoveryRequired, id, offset, cause)
-}
-
-func (s *FileStore) confirmedOffset(id string) (int64, bool) {
-	value, ok := s.recovery.Load(id)
-	if !ok {
-		return 0, false
-	}
-	return value.(int64), true
 }

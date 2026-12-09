@@ -156,10 +156,14 @@ func (s *FileStore) moveToArchive(archive, id string) (string, error) {
 	if real == "" {
 		return "", fmt.Errorf("live session %q: %w", id, fs.ErrNotExist)
 	}
-	if _, recovering := s.recovery.Load(real); recovering {
-		return "", fmt.Errorf("%w before archiving %q", ErrRecoveryRequired, real)
-	}
 	live := pathIn(s.root, real)
+	appendIntent, err := liveAppendIntent(live)
+	if err != nil {
+		return "", errors.Join(ErrRecoveryRequired, err)
+	}
+	if _, recovering, err := s.appendBoundary(real, live, appendIntent); err != nil || recovering {
+		return "", fmt.Errorf("%w before archiving %q", errors.Join(ErrRecoveryRequired, err), real)
+	}
 	intent, err := liveBindingState(live)
 	if err != nil || (intent != nil && intent.staged) {
 		return "", fmt.Errorf("binding settlement before archiving %q: %w", real, errors.Join(ErrRecoveryRequired, err))
