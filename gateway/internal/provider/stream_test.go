@@ -289,3 +289,58 @@ func TestOpenAIOnlyDecodesFirstChoice(t *testing.T) {
 		})
 	}
 }
+
+func TestOnResponseObservesSuccessBeforeBodyOnEveryAttempt(t *testing.T) {
+	type correlationKey struct{}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprint(stream), func(t *testing.T) {
+			var requests atomic.Int32
+			header := make(chan struct{}, 3)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				request := requests.Add(1)
+				if request == 1 {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				select {
+				case <-header:
+				case <-r.Context().Done():
+					return
+				}
+				if request == 2 {
+					if stream {
+						writeEvents(w, `{"type":"error","error":{"message":"retry"}}`)
+					} else {
+						fmt.Fprint(w, "invalid JSON")
+					}
+					return
+				}
+				if stream {
+					writeEvents(w, `{"type":"message_stop"}`)
+				} else {
+					fmt.Fprint(w, `{"content":[{"type":"text","text":"done"}]}`)
+				}
+			}))
+			defer upstream.Close()
+			var observed []int32
+			client := newClient(t, provider.Config{
+				Protocol: provider.Anthropic, BaseURL: upstream.URL, MaxRetries: 2,
+				TimeoutTotal: time.Second, StreamIdleTimeout: time.Second,
+				OnResponse: func(ctx context.Context, protocol provider.Protocol, streaming bool) {
+					if ctx.Value(correlationKey{}) != "session/request" || protocol != provider.Anthropic || streaming != stream {
+						t.Errorf("observation context, protocol, or mode mismatch")
+					}
+					observed = append(observed, requests.Load())
+					header <- struct{}{}
+				},
+			})
+			ctx := context.WithValue(t.Context(), correlationKey{}, "session/request")
+			result, err := client.Generate(ctx, provider.Call{Stream: stream}, nil)
+			if err != nil || !result.Final || !reflect.DeepEqual(observed, []int32{2, 3}) {
+				t.Fatalf("result %+v observed %v error %v", result, observed, err)
+			}
+		})
+	}
+}

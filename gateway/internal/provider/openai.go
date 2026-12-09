@@ -9,10 +9,10 @@ import (
 )
 
 type openAIUsage struct {
-	Prompt     int64 `json:"prompt_tokens"`
-	Completion int64 `json:"completion_tokens"`
+	Prompt     json.Number `json:"prompt_tokens"`
+	Completion json.Number `json:"completion_tokens"`
 	Details    struct {
-		Cached int64 `json:"cached_tokens"`
+		Cached json.Number `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 }
 
@@ -142,6 +142,6 @@ func (s *attemptState) openAIResponse(data []byte, elapsed time.Duration) (Frame
 	}
 	s.final = openAIBlocks(msg.Reasoning, msg.Content, tools)
 	u := response.Usage
-	usage := s.makeUsage(u.Prompt, u.Completion, u.Details.Cached, elapsed, decodeRate(u.Completion, elapsed))
+	usage := s.makeUsage(u.Prompt, u.Completion, u.Details.Cached, elapsed, elapsed)
 	return s.publish(Frame{Text: msg.Content, Thinking: msg.Reasoning, ToolCalls: tools, Blocks: s.final, Usage: usage}), nil
 }
