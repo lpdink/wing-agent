@@ -16,6 +16,11 @@ const (
 	invalidBooleanValue = invalidBoolean + ", unable to interpret input"
 )
 
+// scalarValidationError carries a public validation detail verbatim.
+type scalarValidationError string
+
+func (e scalarValidationError) Error() string { return string(e) }
+
 // mediaInteger is used only by the inbound MediaRef DTO. Integer tokens and
 // decimal strings keep their integer precision. JSON fractional and exponent
 // tokens take the same binary64 conversion as the Python JSON parser.
@@ -34,24 +39,24 @@ func (n *mediaInteger) UnmarshalJSON(raw []byte) error {
 	if strings.HasPrefix(text, `"`) {
 		var value string
 		if err := json.Unmarshal(raw, &value); err != nil {
-			return errors.New(invalidIntegerText)
+			return scalarValidationError(invalidIntegerText)
 		}
 		decimal, issue := mediaIntegerText(value)
 		if issue != "" {
-			return errors.New(issue)
+			return scalarValidationError(issue)
 		}
 		text = decimal
 	} else if strings.ContainsAny(text, ".eE") {
 		value, issue := integerFromJSONFloat(text)
 		if issue != "" {
-			return errors.New(issue)
+			return scalarValidationError(issue)
 		}
 		*n = mediaInteger(value)
 		return nil
 	}
 	value, err := strconv.ParseInt(text, 10, 64)
 	if err != nil && !errors.Is(err, strconv.ErrRange) {
-		return errors.New(invalidInteger)
+		return scalarValidationError(invalidInteger)
 	}
 	// strconv returns the nearest signed bound on overflow. Both bounds are
 	// outside the session's media limits, so the existing range check rejects
