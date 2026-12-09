@@ -39,7 +39,7 @@ func TestProxySelection(t *testing.T) {
 	t.Setenv("https_proxy", "")
 	t.Setenv("all_proxy", "socks5h://fallback.test:1080")
 	t.Setenv("no_proxy", "localhost, 10.0.0.0/8, .child.test, domain.test, [::1]:81, https://exact.test")
-	proxy, err := proxyFromEnvironment()
+	proxy, err := proxyForClient()
 	if err != nil || proxy == nil {
 		t.Fatalf("proxy selection failed: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestProxySelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	target, _ := url.Parse("https://secure-endpoint.test")
-	proxy, err = proxyFromEnvironment()
+	proxy, err = proxyForClient()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestProxySelection(t *testing.T) {
 		t.Fatalf("uppercase HTTPS override returned %v (err=%v)", got, err)
 	}
 	t.Setenv("no_proxy", "localhost,*,example.com")
-	if proxy, err := proxyFromEnvironment(); proxy != nil || err != nil {
+	if proxy, err := proxyForClient(); proxy != nil || err != nil {
 		t.Fatalf("wildcard should disable proxies: %v", err)
 	}
 }
@@ -136,6 +136,51 @@ func TestProviderUsesAllProxyForLoopback(t *testing.T) {
 			}
 			if greeting := <-greetings; !bytes.Equal(greeting, []byte{5, 1, 0}) {
 				t.Fatalf("proxy got greeting %v", greeting)
+			}
+		})
+	}
+}
+
+func TestProxySourcePrecedence(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		environment []string
+		readsSystem bool
+		http, https string
+	}{
+		{"empty environment", nil, true, "http://system.test:3128", "http://secure.test:3129"},
+		{"HTTP environment replaces system set", []string{"HTTP_PROXY=http://env.test:8080"}, false, "http://env.test:8080", ""},
+		{"no proxy entry alone", []string{"NO_PROXY=internal.test"}, false, "", ""},
+		{"other scheme entry alone", []string{"FTP_PROXY=ftp://env.test"}, false, "", ""},
+		{"lowercase replaces uppercase", []string{"HTTP_PROXY=http://upper.test", "http_proxy=http://lower.test"}, false, "http://lower.test", ""},
+		{"empty lowercase removes uppercase", []string{"HTTP_PROXY=http://upper.test", "http_proxy="}, true, "http://system.test:3128", "http://secure.test:3129"},
+		{"empty lowercase no proxy removes uppercase", []string{"NO_PROXY=*", "no_proxy="}, true, "http://system.test:3128", "http://secure.test:3129"},
+		{"lowercase suffix overrides in CGI", []string{"HTTP_PROXY=http://upper.test", "Http_proxy=http://lower.test", "REQUEST_METHOD=GET"}, false, "http://lower.test", ""},
+		{"CGI drops uppercase proxy", []string{"HTTP_PROXY=http://injected.test", "REQUEST_METHOD=GET"}, true, "http://system.test:3128", "http://secure.test:3129"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reads := 0
+			proxy, err := proxyFromSources(test.environment, func() (map[string]string, error) {
+				reads++
+				return map[string]string{"http": "http://system.test:3128", "https": "http://secure.test:3129"}, nil
+			})
+			if err != nil || (reads == 1) != test.readsSystem {
+				t.Fatalf("system reads=%d, err=%v", reads, err)
+			}
+			for scheme, expected := range map[string]string{"http": test.http, "https": test.https} {
+				var actual string
+				if proxy != nil {
+					chosen, err := proxy(&http.Request{URL: &url.URL{Scheme: scheme, Host: "model.test"}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if chosen != nil {
+						actual = chosen.String()
+					}
+				}
+				if actual != expected {
+					t.Errorf("%s proxy=%q, want %q", scheme, actual, expected)
+				}
 			}
 		})
 	}

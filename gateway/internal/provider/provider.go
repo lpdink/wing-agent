@@ -212,7 +212,7 @@ func New(config Config) (*Min, error) {
 			}
 		}
 	}
-	proxy, err := proxyFromEnvironment()
+	proxy, err := proxyForClient()
 	if err != nil {
 		return nil, err
 	}
