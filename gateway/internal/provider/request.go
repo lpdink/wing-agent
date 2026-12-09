@@ -43,6 +43,10 @@ type Call struct {
 	ProbeCache      bool
 	CacheParts      []CacheSegment
 	Accumulator     *Accumulator
+
+	// OnResponse runs synchronously on each successful response, before its
+	// body is read. The context is scoped to the upstream attempt.
+	OnResponse func(context.Context)
 }
 
 // PreparedRequest is an upstream request with the optional cache observation.

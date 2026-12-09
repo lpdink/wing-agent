@@ -128,6 +128,12 @@ func addTokenCounts(left, right json.Number) json.Number {
 func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Binding, window []conversation.Message) (provider.Result, error) {
 	call := binding.call(active.SessionID(), modelWindow(binding.System, window), true)
 	call.Accumulator = new(provider.Accumulator)
+	if r.deps.BeforeModel != nil {
+		// Headers acknowledge the main request while its body is still streaming.
+		call.OnResponse = func(responseCtx context.Context) {
+			_ = active.StartPreparedCompaction(responseCtx)
+		}
+	}
 	started := time.Now()
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
