@@ -67,7 +67,16 @@ func workspaceList(w http.ResponseWriter, r *http.Request, path string) {
 func writeWorkspaceError(w http.ResponseWriter, err error) {
 	var fileErr *workspace.Error
 	if errors.As(err, &fileErr) {
-		err = &Error{Status: fileErr.Status, Detail: fileErr.Detail}
+		status := http.StatusBadRequest
+		switch fileErr.Kind {
+		case workspace.MissingEntry:
+			status = http.StatusNotFound
+		case workspace.PermissionDenied:
+			status = http.StatusForbidden
+		case workspace.InvalidPagination:
+			status = http.StatusUnprocessableEntity
+		}
+		err = &Error{Status: status, Detail: fileErr.Detail}
 	}
 	WriteError(w, err)
 }
@@ -143,6 +152,16 @@ func workspaceRead(w http.ResponseWriter, r *http.Request, path string) {
 
 type byteRange struct{ start, end int64 }
 
+func parseRangeNumber(value string) (int64, error) {
+	n, err := strconv.ParseInt(value, 10, 64)
+	if errors.Is(err, strconv.ErrRange) {
+		// ParseInt gives the saturated bound. The file size will cap the end
+		// of the range or mark its start unsatisfiable.
+		return n, nil
+	}
+	return n, err
+}
+
 func parseByteRanges(value string, size int64) ([]byteRange, int, string) {
 	unit, specs, ok := strings.Cut(value, "=")
 	if !ok {
@@ -163,7 +182,7 @@ func parseByteRanges(value string, size int64) ([]byteRange, int, string) {
 		}
 		start, end := int64(0), size
 		if a == "" {
-			n, err := strconv.ParseInt(b, 10, 64)
+			n, err := parseRangeNumber(b)
 			if err != nil {
 				continue
 			}
@@ -173,12 +192,12 @@ func parseByteRanges(value string, size int64) ([]byteRange, int, string) {
 			start = size - min(size, n)
 		} else {
 			var err error
-			start, err = strconv.ParseInt(a, 10, 64)
+			start, err = parseRangeNumber(a)
 			if err != nil {
 				continue
 			}
 			if b != "" {
-				n, err := strconv.ParseInt(b, 10, 64)
+				n, err := parseRangeNumber(b)
 				if err != nil {
 					continue
 				}

@@ -35,19 +35,23 @@ func (o Override) resume() Override {
 // Execution is the model and tool binding captured at one session commit point.
 // Use a fresh value for each model request or tool batch after a runtime update.
 type Execution struct {
-	Model        settings.ModelRef
-	System       conversation.SystemPrompt
-	SystemCache  []conversation.SystemCachePart
-	Tools        tools.Snapshot
-	Declarations []conversation.ToolDeclaration
-	Workspace    string
-	Thinking     *bool
-	Effort       *string
-	Yolo         bool
-	MaxTurns     *int
-	Steer        bool
-	Media        MediaAccess
-	Limits       *conversation.CompactLimits
+	Model             settings.ModelRef
+	System            conversation.SystemPrompt
+	SystemCache       []conversation.SystemCachePart
+	Tools             tools.Snapshot
+	Declarations      []conversation.ToolDeclaration
+	Workspace         string
+	WorkDir           string
+	Thinking          *bool
+	Effort            *string
+	Yolo              bool
+	MaxTurns          *int
+	Steer             bool
+	Media             MediaAccess
+	Limits            *conversation.CompactLimits
+	EffectiveThinking bool
+	EffectiveEffort   *string
+	ProviderURL       string
 }
 
 type binding struct {
@@ -81,9 +85,7 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 			return binding{}, invalidf("Agent 模板 '%s' 不存在。", *templateName)
 		}
 	}
-	if !restore {
-		meta.TemplateName = ptr(template.Name)
-	}
+	meta.TemplateName = ptr(template.Name)
 	model, _ := cfg.LookupModel(template.Model)
 	b := binding{template: template, model: model, limits: modelLimits(model), workspace: runtimeWorkspace(value(meta.Workspace))}
 	if ref, ok := recordedModel(cfg, *meta); ok {
@@ -228,6 +230,26 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bo
 }
 
 func (b binding) execution(m *managedSession) Execution {
+	effectiveThinking := true
+	effort := copyPtr(m.metadata.ReasoningEffort)
+	providerURL := ""
+	if cfg, err := m.service.config(); err == nil {
+		if provider, ok := cfg.LookupProvider(b.model.ProviderName); ok {
+			providerURL = provider.BaseURL
+			if effort == nil {
+				effort = provider.ReasoningEffort
+			}
+			if provider.Protocol == "anthropic" {
+				options, _ := provider.ExtraBody["thinking"].(map[string]any)
+				effectiveThinking = options["type"] == "enabled"
+			} else if enabled, ok := provider.ExtraBody["enable_thinking"].(bool); ok {
+				effectiveThinking = enabled
+			}
+		}
+	}
+	if m.metadata.Thinking != nil {
+		effectiveThinking = *m.metadata.Thinking
+	}
 	base := b.template.SystemPrompt
 	if m.metadata.SystemPrompt != nil {
 		base = *m.metadata.SystemPrompt
@@ -237,11 +259,16 @@ func (b binding) execution(m *managedSession) Execution {
 	if m.metadata.MaxTurns != nil {
 		maxTurns = m.metadata.MaxTurns
 	}
+	workDir := ""
+	if value(m.metadata.Workspace) != "" {
+		workDir = b.workspace
+	}
 	return Execution{
 		Model: b.model, System: b.resources.SystemPrompt(base, appendText), SystemCache: b.resources.CacheParts(base, appendText),
-		Tools: b.tools, Declarations: b.declarations.Tools(), Workspace: b.workspace, Thinking: copyPtr(m.metadata.Thinking),
+		Tools: b.tools, Declarations: b.declarations.Tools(), Workspace: b.workspace, WorkDir: workDir, Thinking: copyPtr(m.metadata.Thinking),
 		Effort: copyPtr(m.metadata.ReasoningEffort), Yolo: b.yolo, MaxTurns: copyPtr(maxTurns), Steer: b.steer,
 		Media: MediaAccess{store: m.store, id: m.id}, Limits: copyPtr(b.limits),
+		EffectiveThinking: effectiveThinking, EffectiveEffort: effort, ProviderURL: providerURL,
 	}
 }
 
@@ -298,17 +325,7 @@ func (st *state) changeTools(b *binding, refs *[]string) error {
 	if err != nil {
 		return err
 	}
-	if reminder != nil {
-		plan, err := st.chain.PlanAppend([]conversation.Node{{Message: reminder}}, messageID, stamp(time.Now()))
-		if err != nil {
-			return err
-		}
-		if err := st.record(plan); err != nil {
-			return err
-		}
-	}
-	b.declarations = declarations
-	return nil
+	return st.recordToolChange(b, declarations, reminder)
 }
 
 func runtimeWorkspace(workspace string) string {

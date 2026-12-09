@@ -25,7 +25,7 @@ func spawn(shell, cwd string, env []string, cols, rows int) (*os.File, *exec.Cmd
 	defer slave.Close()
 
 	// Hand a nonblocking descriptor to os.NewFile so Close interrupts both
-	// directions through the runtime poller, including on viewer replacement.
+	// directions through the runtime poller when the terminal closes.
 	fd, err := unix.FcntlInt(master.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, err

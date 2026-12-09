@@ -33,7 +33,7 @@ func New() *Service {
 }
 
 type CreateOptions struct {
-	CWD, Shell string
+	CWD, Shell *string
 	SessionID  *string
 	Cols, Rows int
 }
@@ -60,6 +60,11 @@ func (s *Service) Create(options CreateOptions) (Info, error) {
 	if !ValidSize(options.Cols, options.Rows) {
 		return Info{}, errors.New("cols and rows must be integers in 1..500")
 	}
+	cwd, err := workingDirectory(options.CWD)
+	if err != nil {
+		return Info{}, err
+	}
+	shell := shellPath(options.Shell)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping || len(s.terms)+len(s.closing) >= MaxTerminals {
@@ -74,11 +79,11 @@ func (s *Service) Create(options CreateOptions) (Info, error) {
 			break
 		}
 	}
-	file, cmd, err := spawn(options.Shell, options.CWD, terminalEnv(options.SessionID), options.Cols, options.Rows)
+	file, cmd, err := spawn(shell, cwd, terminalEnv(options.SessionID), options.Cols, options.Rows)
 	if err != nil {
 		return Info{}, err
 	}
-	info := Info{ID: id, Title: filepath.Base(options.Shell), CWD: options.CWD, Shell: options.Shell,
+	info := Info{ID: id, Title: filepath.Base(shell), CWD: cwd, Shell: shell,
 		PID: cmd.Process.Pid, Cols: options.Cols, Rows: options.Rows, CreatedAt: time.Now().UTC(), Alive: true}
 	t := &Terminal{info: info, master: file, exited: make(chan struct{}), pumped: make(chan struct{})}
 	s.terms[id] = t

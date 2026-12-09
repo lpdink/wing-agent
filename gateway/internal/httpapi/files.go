@@ -37,20 +37,27 @@ type FileRef struct {
 
 // SessionFiles resolves sessions without hydrating them. PreflightUpload checks
 // existence and filename, then provides the current limit before any body read.
-// Upload methods recheck eligibility before committing. ReadMedia returns nil
-// for an absent object. It resolves session existence (including archived errors)
-// before validating the media ID and must validate the ID before storage access.
+// Upload methods recheck eligibility before committing. ResolveMediaSession
+// resolves session existence and archive status before any storage lookup by ID.
 type SessionFiles interface {
 	PreflightUpload(context.Context, Upload) (UploadLimit, error)
 	UploadMedia(context.Context, Upload, []byte) (MediaRef, error)
 	UploadFile(context.Context, Upload, []byte) (FileRef, error)
-	ReadMedia(context.Context, string, string) ([]byte, error)
+	ResolveMediaSession(context.Context, string) (MediaReader, error)
 }
+
+// MediaReader is bound to a resolved session. It returns nil for a missing object.
+type MediaReader func(context.Context, MediaID) ([]byte, error)
+
+type MediaID struct{ value string }
+
+func (id MediaID) String() string { return id.value }
 
 func (s *Server) upload(kind UploadKind) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		if !query.Has("session_id") {
+			closeUnreadUpload(w, r)
 			WriteError(w, required("session_id"))
 			return
 		}
@@ -62,6 +69,7 @@ func (s *Server) upload(kind UploadKind) http.HandlerFunc {
 		files := s.options.SessionFiles
 		limit, err := files.PreflightUpload(r.Context(), request)
 		if err != nil {
+			closeUnreadUpload(w, r)
 			WriteError(w, err)
 			return
 		}
@@ -94,8 +102,17 @@ func (s *Server) upload(kind UploadKind) http.HandlerFunc {
 	}
 }
 
+func closeUnreadUpload(w http.ResponseWriter, r *http.Request) {
+	// HTTP/1.x normally drains a small request body before sending a response.
+	// The upload preflight must respond even when the client withholds that body.
+	if r.ProtoMajor == 1 && r.ContentLength != 0 {
+		w.Header().Set("Connection", "close")
+	}
+}
+
 func readUpload(w http.ResponseWriter, r *http.Request, limit UploadLimit) ([]byte, error) {
 	if limit.MaxBytes <= 0 {
+		closeUnreadUpload(w, r)
 		return nil, errors.New("invalid upload limit")
 	}
 	tooLarge := func(declared int64) error {
@@ -106,6 +123,7 @@ func readUpload(w http.ResponseWriter, r *http.Request, limit UploadLimit) ([]by
 		return &Error{Status: 400, Detail: detail}
 	}
 	if r.ContentLength > limit.MaxBytes {
+		closeUnreadUpload(w, r)
 		return nil, tooLarge(r.ContentLength)
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit.MaxBytes))
@@ -121,8 +139,6 @@ func readUpload(w http.ResponseWriter, r *http.Request, limit UploadLimit) ([]by
 
 var mediaIDPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-func ValidMediaID(id string) bool { return mediaIDPattern.MatchString(id) }
-
 func (s *Server) readMedia(w http.ResponseWriter, r *http.Request) {
 	for _, name := range []string{"session_id", "media_id"} {
 		if !r.URL.Query().Has(name) {
@@ -130,13 +146,22 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	id := queryLast(r, "media_id")
-	data, err := s.options.SessionFiles.ReadMedia(r.Context(), queryLast(r, "session_id"), id)
+	read, err := s.options.SessionFiles.ResolveMediaSession(r.Context(), queryLast(r, "session_id"))
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	if data == nil || !ValidMediaID(id) {
+	id := queryLast(r, "media_id")
+	if !mediaIDPattern.MatchString(id) {
+		WriteError(w, &Error{Status: 404, Detail: "media not found"})
+		return
+	}
+	data, err := read(r.Context(), MediaID{id})
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	if data == nil {
 		WriteError(w, &Error{Status: 404, Detail: "media not found"})
 		return
 	}

@@ -21,9 +21,7 @@ func (e Event) Wire() conversation.RawRecord {
 	case InputCommit:
 		m := data.Message
 		fields = map[string]any{"message_uuid": m.UUID, "ts": m.Timestamp, "content": m.Text(), "origin_request_ids": data.RequestIDs}
-		if len(m.Media) > 0 {
-			fields["media"] = m.Media
-		}
+		fields["media"] = slices.Concat([]conversation.MediaRef{}, m.Media)
 		if m.OriginSessionID != "" {
 			fields["origin_session_id"] = m.OriginSessionID
 		}
@@ -85,9 +83,7 @@ func (e Event) envelope(raw conversation.RawRecord) conversation.RawRecord {
 
 func inputFields(in Input) map[string]any {
 	fields := map[string]any{"content": in.Content, "origin_request_id": in.RequestID}
-	if len(in.Media) != 0 {
-		fields["media"] = in.Media
-	}
+	fields["media"] = slices.Concat([]conversation.MediaRef{}, in.Media)
 	if in.OriginSessionID != "" {
 		fields["origin_session_id"] = in.OriginSessionID
 	}
@@ -151,30 +147,29 @@ func snapshotFields(kind string, snap Snapshot) map[string]any {
 		agent := snap.AgentInfo()
 		mode := "default"
 		if snap.Execution.Yolo {
-			mode = "yolo"
+			mode = "bypassPermissions"
 		}
-		return map[string]any{"tools": agent["tools"], "model": snap.Execution.Model.Name, "permission_mode": mode, "cwd": snap.Execution.Workspace}
+		return map[string]any{"tools": agent["tools"], "model": snap.Execution.Model.Name, "permission_mode": mode, "cwd": snap.Execution.WorkDir}
 	case "context_stats":
 		window := int64(0)
 		if snap.Execution.Limits != nil {
 			window = snap.Execution.Limits.WindowTokens
 		}
-		groups := []string{}
-		for _, part := range snap.Execution.SystemCache {
-			if group, ok := cacheGroup(part.Label); ok && !slices.Contains(groups, group) {
-				groups = append(groups, group)
-			}
-		}
+
 		return map[string]any{"message_count": snap.Stats.MessageCount, "total_tokens": snap.Stats.Tokens,
-			"context_window_tokens": window, "system_prompt_parts": groups}
+			"context_window_tokens": window, "system_prompt_parts": []string{}}
 	}
 	pending := make([]map[string]any, 0, len(snap.Pending))
 	for _, input := range snap.Pending {
-		pending = append(pending, inputFields(input))
+		fields := inputFields(input)
+		if input.OriginSessionID == "" {
+			fields["origin_session_id"] = nil
+		}
+		pending = append(pending, fields)
 	}
 	fields := map[string]any{"messages": snap.Replay, "events": snap.Events, "pending_user_messages": pending,
 		"status": snap.Status, "agent": snap.AgentInfo(), "name": snap.Metadata.SessionName, "usage": snap.Metadata.Usage,
-		"uncommitted_tools": []any{}, "tool_execution_timings": map[string]any{}}
+		"uncommitted_tools": snap.UncommittedTools, "tool_execution_timings": snap.ToolTimings}
 	if len(snap.Uncommitted) != 0 {
 		msg := conversation.Message{Role: conversation.RoleAssistant, Blocks: snap.Uncommitted}
 		fields["uncommitted"] = conversation.ProjectMessage(msg)
@@ -188,19 +183,19 @@ func snapshotFields(kind string, snap Snapshot) map[string]any {
 	return fields
 }
 
-func cacheGroup(label string) (string, bool) {
-	switch label {
-	case "system:base":
-		return "base", true
-	case "system:append":
-		return "append", true
+func (st *state) recordLLMUsage(prompt, completion, cached, duration int64) {
+	m := st.managed
+	usage := value(m.metadata.Usage)
+	usage.LLMCalls++
+	usage.PromptTokens += max(prompt, 0)
+	usage.CompletionTokens += max(completion, 0)
+	usage.CachedTokens += max(cached, 0)
+	usage.LLMTimeMS += max(duration, 0)
+	m.metadata.Usage = &usage
+	st.usageDirty = true
+	if time.Since(st.lastUsageFlush) >= 10*time.Second {
+		st.flush()
 	}
-	for _, group := range []string{"rules", "skills"} {
-		if len(label) > len(group) && label[:len(group)+1] == group+":" {
-			return group, true
-		}
-	}
-	return "", false
 }
 
 func (st *state) recordUsage(e Event) {
@@ -217,11 +212,8 @@ func (st *state) recordUsage(e Event) {
 		usage.UserMessages++
 	case "llm_call_metrics":
 		wire = e.Wire()
-		usage.LLMCalls++
-		usage.PromptTokens += number("prompt_tokens")
-		usage.CompletionTokens += number("completion_tokens")
-		usage.CachedTokens += number("cached_tokens")
-		usage.LLMTimeMS += number("duration_ms")
+		st.recordLLMUsage(number("prompt_tokens"), number("completion_tokens"), number("cached_tokens"), number("duration_ms"))
+		return
 	case "tool_call_result":
 		wire = e.Wire()
 		if _, ok := wire["duration_ms"]; !ok {

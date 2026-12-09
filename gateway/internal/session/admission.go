@@ -6,6 +6,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/media"
+
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
@@ -79,4 +81,76 @@ func (m MediaAccess) WriteMedia(ctx context.Context, id string, data []byte) err
 		return err
 	}
 	return m.store.WriteMedia(m.id, id, data)
+}
+
+// ReadWorkspace resolves existing live metadata without hydrating its history.
+func (s *Service) ReadWorkspace(ctx context.Context, id string) (*string, error) {
+	s.mu.Lock()
+	key, store, err := s.resolveLocked(id)
+	owner := s.loaded[key]
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if owner != nil {
+		return invoke(ctx, owner, func(st *state) (*string, error) {
+			return copyPtr(st.managed.metadata.Workspace), nil
+		})
+	}
+	meta, err := store.LoadMetadata(key)
+	return value(meta).Workspace, err
+}
+
+func (s *Service) UploadMedia(_ context.Context, id, name string, data []byte) (conversation.MediaRef, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key, store, err := s.resolveLocked(id)
+	if err != nil {
+		return conversation.MediaRef{}, err
+	}
+	cfg, err := s.config()
+	if err != nil {
+		return conversation.MediaRef{}, err
+	}
+	ref, err := media.UploadImageRef(data, int64(cfg.Values().Images.MaxBytes), name)
+	if err != nil {
+		return conversation.MediaRef{}, invalidf("%s", err)
+	}
+	return ref, store.WriteMedia(key, ref.ID, data)
+}
+
+func (s *Service) ReadMedia(_ context.Context, id, mediaID string) ([]byte, error) {
+	if storage.ValidateMediaID(mediaID) != nil {
+		return nil, notFound(id)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key, store, err := s.resolveLocked(id)
+	if err != nil {
+		return nil, err
+	}
+	return store.ReadMedia(key, mediaID)
+}
+
+func (s *Service) UploadFile(_ context.Context, id, name string, data []byte) (storage.FileRef, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key, store, err := s.resolveLocked(id)
+	if err != nil {
+		return storage.FileRef{}, err
+	}
+	if err := storage.ValidateFileName(name); err != nil {
+		return storage.FileRef{}, invalidf("%s", err)
+	}
+	if len(data) == 0 {
+		return storage.FileRef{}, invalidf("empty request body: expected file bytes")
+	}
+	cfg, err := s.config()
+	if err != nil {
+		return storage.FileRef{}, err
+	}
+	if limit := cfg.Values().Files.MaxBytes; len(data) > limit {
+		return storage.FileRef{}, invalidf("file too large: %s exceeds the %s per-file limit (config files.max_bytes)", media.FormatSize(int64(len(data))), media.FormatSize(int64(limit)))
+	}
+	return store.WriteFile(key, name, data)
 }

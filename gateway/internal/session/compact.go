@@ -1,8 +1,278 @@
 package session
 
-import "context"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+)
+
+// CompactRequest captures the immutable context for one summarizer call.
+// The summarizer uses Work.Request with the composed system prompt.
+type CompactRequest struct {
+	SessionID   string
+	RequestID   string
+	Mode        string
+	Execution   Execution
+	Work        conversation.CompactWork
+	Instruction string
+}
+
+type Summary struct {
+	Text       string
+	Usage      conversation.Usage
+	DurationMS int64
+}
+
+type Summarize func(context.Context, CompactRequest) (Summary, error)
+
+type CompactResult struct {
+	OriginalTokens   int64 `json:"original_tokens"`
+	CompressedTokens int64 `json:"compressed_tokens"`
+}
 
 type compactOperation struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+}
+
+type compactOutcome struct {
+	result CompactResult
+	err    error
+}
+
+const compactTimeout = 20 * time.Minute
+
+func (s *Service) Compact(ctx context.Context, id, instruction string) (CompactResult, error) {
+	owner, err := s.hot(id)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, compactTimeout)
+	defer cancel()
+	result := make(chan compactOutcome, 1)
+	err = change(ctx, owner, func(st *state) error {
+		switch {
+		case st.compact != nil:
+			return fmt.Errorf("%w: compaction already in progress", ErrBusy)
+		case st.closing || st.replacing:
+			return fmt.Errorf("%w: session is shutting down", ErrBusy)
+		case st.active != nil:
+			return fmt.Errorf("%w: session is not idle; interrupt the running turn before compacting", ErrBusy)
+		case len(st.inbox.queued) != 0:
+			return fmt.Errorf("%w: session has queued input; wait for it to be accepted", ErrBusy)
+		case s.options.Summarize == nil || st.managed.binding.limits == nil:
+			return invalidf("compactor not configured")
+		}
+		st.clearPending()
+		st.cancelBackground()
+		workCtx, stop := context.WithCancel(ctx)
+		op := &compactOperation{cancel: stop, done: make(chan struct{})}
+		st.compact = op
+		request := st.compactRequest("manual", "", st.chain.PlanManualCompact(), instruction)
+		go owner.runManualCompact(workCtx, op, request, result)
+		return nil
+	})
+	if err != nil {
+		return CompactResult{}, err
+	}
+	select {
+	case outcome := <-result:
+		return outcome.result, outcome.err
+	case <-ctx.Done():
+		return CompactResult{}, ctx.Err()
+	}
+}
+
+func (st *state) compactRequest(mode, requestID string, work conversation.CompactWork, instruction string) CompactRequest {
+	return CompactRequest{st.managed.id, requestID, mode, st.managed.binding.execution(st.managed), work, instruction}
+}
+
+func (s *Session) runManualCompact(ctx context.Context, op *compactOperation, request CompactRequest, result chan<- compactOutcome) {
+	defer op.cancel()
+	summary, err := s.managed.service.options.Summarize(ctx, request)
+	outcome, closeErr := invoke(context.Background(), s, func(st *state) (compactOutcome, error) {
+		return st.settleManualCompact(ctx, op, request, summary, err), nil
+	})
+	if closeErr != nil {
+		outcome.err = closeErr
+	}
+	result <- outcome
+}
+
+func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, request CompactRequest, summary Summary, workErr error) compactOutcome {
+	defer func() {
+		st.compact = nil
+		close(op.done)
+		st.changed()
+	}()
+	if ctx.Err() != nil || st.closing {
+		return compactOutcome{err: fmt.Errorf("%w: compaction interrupted", ErrBusy)}
+	}
+	if workErr != nil {
+		return compactOutcome{err: workErr}
+	}
+	st.recordCompactUsage(request, summary)
+	content, err := request.Work.Render(summary.Text)
+	if err != nil {
+		return compactOutcome{err: invalidf("%s", err)}
+	}
+	plan, err := st.chain.PlanManualCommit(request.Work, content, messageID(), stamp(time.Now()))
+	if errors.Is(err, conversation.ErrCompactionAborted) {
+		return compactOutcome{err: fmt.Errorf("%w: %w", ErrBusy, err)}
+	}
+	if err == nil {
+		err = st.materialize(false)
+	}
+	if err == nil {
+		err = st.record(plan)
+	}
+	if err != nil {
+		if errors.Is(err, ErrUncertainHistory) {
+			st.refreshHistory("")
+		}
+		return compactOutcome{err: err}
+	}
+	result := CompactResult{summary.Usage.PromptTokens, summary.Usage.CompletionTokens}
+	st.compactCommitted("", result, request.Execution.Model.Name)
+	return compactOutcome{result: result}
+}
+
+// PrepareContext applies ready background work and schedules the next summary.
+// The turn lane calls it immediately before resolving a main model request.
+func (t *Turn) PrepareContext(ctx context.Context) error {
+	return t.update(ctx, func(st *state) error {
+		if st.managed == nil || st.managed.service.options.Summarize == nil {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		decision := st.compactDecision(nil)
+		if decision.ApplyPending {
+			pending := *st.pendingCompact
+			plan, err := st.chain.PlanPendingCompact(pending, nil, messageID, stamp(time.Now()))
+			if err != nil {
+				return err
+			}
+			if err := st.record(plan); err != nil {
+				return err
+			}
+			st.appliedPending(t.RequestID, pending)
+		}
+		if decision.Start != nil {
+			t.startBackground(st, *decision.Start)
+		}
+		return nil
+	})
+}
+
+func (st *state) compactDecision(next *conversation.Message) conversation.CompactDecision {
+	decision := st.chain.DecideCompaction(st.managed.binding.limits, st.pendingCompact, st.background != nil, next)
+	if decision.DiscardPending {
+		st.clearPending()
+	}
+	return decision
+}
+
+func (t *Turn) startBackground(st *state, work conversation.CompactWork) {
+	owner := t.session
+	workCtx, cancel := context.WithTimeout(owner.root, compactTimeout)
+	op := &compactOperation{cancel: cancel}
+	st.background = op
+	request := st.compactRequest("auto", t.RequestID, work, "")
+	go func() {
+		defer cancel()
+		summary, err := owner.managed.service.options.Summarize(workCtx, request)
+		_ = change(context.Background(), owner, func(st *state) error {
+			if st.background != op || st.closing {
+				return nil
+			}
+			st.background = nil
+			if err != nil || workCtx.Err() != nil {
+				return nil
+			}
+			st.recordCompactUsage(request, summary)
+			pending, err := request.Work.Pending(summary.Text, &summary.Usage, stamp(time.Now()))
+			if err != nil {
+				slog.Warn("Background compaction did not produce a summary", "session_id", owner.id, "error", err)
+				return nil
+			}
+			st.pendingCompact = &pending
+			if st.compactDecision(nil).DiscardPending {
+				return nil
+			}
+			data, err := conversation.EncodePendingCompact(pending)
+			if err == nil {
+				err = st.managed.log.WriteAux(conversation.PendingCompactKey, data)
+			}
+			if err != nil {
+				slog.Warn("Could not save pending compaction", "session_id", owner.id, "error", err)
+			}
+			return nil
+		})
+	}()
+}
+
+func (st *state) loadPending() {
+	data, err := st.managed.log.ReadAux(conversation.PendingCompactKey)
+	if err == nil && len(data) == 0 {
+		return
+	}
+	if err == nil {
+		var pending conversation.PendingCompact
+		pending, err = conversation.DecodePendingCompact(data)
+		if err == nil {
+			st.pendingCompact = &pending
+			st.compactDecision(nil)
+			return
+		}
+	}
+	slog.Warn("Could not load pending compaction", "session_id", st.managed.id, "error", err)
+	st.clearPending()
+}
+
+func (st *state) clearPending() {
+	st.pendingCompact = nil
+	if err := st.managed.log.DeleteAux(conversation.PendingCompactKey); err != nil {
+		slog.Warn("Could not discard pending compaction", "session_id", st.managed.id, "error", err)
+	}
+}
+
+func (st *state) cancelBackground() {
+	if st.background != nil {
+		st.background.cancel()
+		st.background = nil
+	}
+}
+
+func (st *state) appliedPending(requestID string, pending conversation.PendingCompact) {
+	st.clearPending()
+	usage := value(pending.Usage)
+	st.compactCommitted(requestID, CompactResult{usage.PromptTokens, usage.CompletionTokens}, usage.Model)
+}
+
+func (st *state) compactCommitted(requestID string, result CompactResult, model string) {
+	b := &st.managed.binding
+	b.declarations = conversation.SyncDeclarations(b.executable)
+	st.publish(Event{Type: "compact_done", SessionID: st.managed.id, RequestID: requestID, Data: map[string]any{
+		"original_tokens": result.OriginalTokens, "compressed_tokens": result.CompressedTokens, "model": model,
+	}})
+	st.refreshHistory(requestID)
+}
+
+func (st *state) refreshHistory(requestID string) {
+	snap := st.snapshot(st.managed.id)
+	st.publish(Event{Type: "context_stats", SessionID: snap.ID, RequestID: requestID, Data: snap},
+		Event{Type: "session_history_refreshed", SessionID: snap.ID, RequestID: requestID, Data: snap})
+}
+
+func (st *state) recordCompactUsage(request CompactRequest, summary Summary) {
+	st.recordLLMUsage(summary.Usage.PromptTokens, summary.Usage.CompletionTokens, summary.Usage.CachedTokens, summary.DurationMS)
+	if notify := st.managed.service.options.OnCompact; notify != nil {
+		notify(request, summary)
+	}
 }

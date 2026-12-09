@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -70,7 +71,7 @@ func (c *Client) Enqueue(events ...Event) bool {
 	}
 	batch, err := encodeEvents(events)
 	if errors.Is(err, errQueueFull) {
-		c.stop(websocket.CloseTryAgainLater, "slow consumer")
+		c.recycle(&c.stats.recycledBacklog)
 	}
 	return err == nil && c.enqueue(batch)
 }
@@ -113,7 +114,7 @@ func (s *Server) Broadcast(event Event) {
 			continue
 		}
 		if errors.Is(err, errQueueFull) {
-			client.stop(websocket.CloseTryAgainLater, "slow consumer")
+			client.recycle(&client.stats.recycledBacklog)
 		} else if err == nil {
 			client.enqueue(batch)
 		}
@@ -127,7 +128,7 @@ func (c *Client) enqueue(batch outbound) bool {
 		return false
 	}
 	if c.bytes+batch.bytes > queueBytes {
-		c.stopLocked(websocket.CloseTryAgainLater, "slow consumer")
+		c.recycleLocked(&c.stats.recycledBacklog)
 		return false
 	}
 	if len(batch.frames) > 0 {
@@ -160,21 +161,34 @@ func (c *Client) stop(code int, text string) {
 func (c *Client) stopLocked(code int, text string) {
 	if c.closeCode == 0 {
 		c.closeCode, c.closeText = code, text
-		if code == websocket.CloseTryAgainLater {
-			c.stats.recycled.Add(1)
-		}
 	}
 	c.cancel()
+}
+
+func (c *Client) recycle(counter *atomic.Int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recycleLocked(counter)
+}
+
+func (c *Client) recycleLocked(counter *atomic.Int64) {
+	if c.closeCode == 0 {
+		counter.Add(1)
+	}
+	c.stopLocked(websocket.CloseTryAgainLater, "slow consumer")
 }
 
 // Close starts shutdown of all upgraded session sockets and rejects new ones.
 // Their handlers run disconnect callbacks before returning.
 func (s *Server) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
 	for _, c := range s.peers {
 		c.stop(websocket.CloseGoingAway, "gateway shutdown")
+	}
+	s.mu.Unlock()
+	if s.list != nil {
+		s.list.close()
 	}
 }
 
@@ -205,6 +219,14 @@ func (s *Server) reserve(r *http.Request, id, role string) *Client {
 	return c
 }
 
+func (s *Server) release(c *Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.peers[c.id] == c {
+		delete(s.peers, c.id)
+	}
+}
+
 func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	policy := s.policy()
 	role, authorized := policy.authorize(extractKey(r, true))
@@ -220,15 +242,14 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() {
 		c.stop(websocket.CloseNormalClosure, "")
-		s.mu.Lock()
-		delete(s.peers, c.id)
-		s.mu.Unlock()
+		s.release(c)
 	}()
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	conn.SetReadLimit(HardFrameBytes)
+	defer interruptSocketWrite(conn, c.ctx.Done())()
 	var cleanup []func()
 	if c.declared && s.options.RemoteTools != nil {
 		s.options.RemoteTools.Attach(c)
@@ -246,6 +267,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	disconnected := make(chan struct{})
 	context.AfterFunc(c.ctx, func() {
 		defer close(disconnected)
+		s.release(c)
 		for _, release := range cleanup {
 			release()
 		}
@@ -257,7 +279,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	c.ready = true
 	c.mu.Unlock()
-	if !c.write(conn, mustEncode(hello)) {
+	if err := c.write(conn, mustEncode(hello)); err != nil {
 		c.cancel()
 		_ = conn.Close()
 		return
@@ -280,9 +302,9 @@ func mustEncode(value any) []byte {
 	return data
 }
 
-func (c *Client) write(conn *websocket.Conn, data []byte) bool {
+func (c *Client) write(conn *websocket.Conn, data []byte) error {
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-	return conn.WriteMessage(websocket.TextMessage, data) == nil
+	return conn.WriteMessage(websocket.TextMessage, data)
 }
 
 func (c *Client) writeLoop(conn *websocket.Conn) {
@@ -309,7 +331,17 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 		c.mu.Unlock()
 		if batch.ctx == nil || batch.ctx.Err() == nil {
 			for _, frame := range batch.frames {
-				if !c.write(conn, frame) {
+				if c.ctx.Err() != nil {
+					break
+				}
+				if err := c.write(conn, frame); err != nil {
+					var networkError net.Error
+					if errors.As(err, &networkError) && networkError.Timeout() {
+						c.recycle(&c.stats.recycledWriteTimeout)
+					} else {
+						c.recycle(&c.stats.recycledSendFailed)
+					}
+					c.writeClose(conn)
 					return
 				}
 				if batch.sent == nil {
@@ -317,7 +349,7 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 					c.stats.outboundBytes.Add(int64(len(frame)))
 				}
 			}
-			if batch.sent != nil {
+			if batch.sent != nil && c.ctx.Err() == nil {
 				close(batch.sent)
 			}
 		}
@@ -328,12 +360,39 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 		}
 		c.mu.Unlock()
 	}
+	c.writeClose(conn)
+}
+
+func (c *Client) writeClose(conn *websocket.Conn) {
 	c.mu.Lock()
 	code, text := c.closeCode, c.closeText
 	c.mu.Unlock()
 	if code != 0 {
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, text), time.Now().Add(time.Second))
 	}
+}
+
+// Give an in-flight write a short chance to complete so the writer can send
+// its close frame. A broken or blocked socket cannot delay logical detach.
+func interruptSocketWrite(conn *websocket.Conn, done <-chan struct{}) func() {
+	finished := make(chan struct{})
+	go func() {
+		select {
+		case <-finished:
+			return
+		case <-done:
+		}
+		const grace = time.Second
+		_ = conn.UnderlyingConn().SetWriteDeadline(time.Now().Add(grace))
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-finished:
+		case <-timer.C:
+			_ = conn.Close()
+		}
+	}()
+	return func() { close(finished) }
 }
 
 func (s *Server) readLoop(conn *websocket.Conn, c *Client) {
@@ -367,7 +426,11 @@ func (s *Server) readLoop(conn *websocket.Conn, c *Client) {
 			c.sendFrameError(errors.New("invalid client request"), "", "")
 			continue
 		}
-		message := body.message(c)
+		message, err := body.message(c)
+		if err != nil {
+			c.sendFrameError(err, "", "")
+			continue
+		}
 		if err := validateRequestID(message.RequestID); err != nil {
 			c.sendFrameError(err, "", "")
 			continue
@@ -418,19 +481,24 @@ func (c *Client) sendFrameError(err error, session, request string) {
 
 // WebSocketStats reports the event writer counters and current queue sizes.
 type WebSocketStats struct {
-	BacklogBytes, MaxBacklogBytes      int64
-	OutboundBytes, OutboundFrames      int64
-	EventsChunked, SlowClientsRecycled int64
+	BacklogBytes, MaxBacklogBytes int64
+	OutboundBytes, OutboundFrames int64
+	EventsChunked                 int64
+	RecycledBacklog               int64
+	RecycledWriteTimeout          int64
+	RecycledSendFailed            int64
 }
 
 type wsCounters struct {
-	outboundBytes, outboundFrames, eventsChunked, recycled atomic.Int64
+	outboundBytes, outboundFrames, eventsChunked              atomic.Int64
+	recycledBacklog, recycledWriteTimeout, recycledSendFailed atomic.Int64
 }
 
 func (s *Server) WebSocketStats() WebSocketStats {
 	stats := WebSocketStats{
 		OutboundBytes: s.wsStats.outboundBytes.Load(), OutboundFrames: s.wsStats.outboundFrames.Load(),
-		EventsChunked: s.wsStats.eventsChunked.Load(), SlowClientsRecycled: s.wsStats.recycled.Load(),
+		EventsChunked: s.wsStats.eventsChunked.Load(), RecycledBacklog: s.wsStats.recycledBacklog.Load(),
+		RecycledWriteTimeout: s.wsStats.recycledWriteTimeout.Load(), RecycledSendFailed: s.wsStats.recycledSendFailed.Load(),
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 )
 
 // Sessions is the message and event subscription surface. For WS messages
@@ -24,8 +26,8 @@ type MediaRef struct {
 	ID     string  `json:"id"`
 	MIME   string  `json:"mime"`
 	Bytes  int64   `json:"bytes"`
-	Width  int     `json:"width"`
-	Height int     `json:"height"`
+	Width  int64   `json:"width"`
+	Height int64   `json:"height"`
 	Name   *string `json:"name"`
 }
 
@@ -33,22 +35,44 @@ type Message struct {
 	SessionID       string
 	Content         string
 	RequestID       string
-	Media           []MediaRef
+	Media           []conversation.MediaRef
 	ToolCallID      *string
 	OriginSessionID *string
 	Client          *Client
 }
 
 type sendBody struct {
-	SessionID       *string    `json:"session_id"`
-	Content         *string    `json:"content"`
-	RequestID       *string    `json:"request_id"`
-	Media           []MediaRef `json:"media"`
-	ToolCallID      *string    `json:"tool_call_id"`
-	OriginSessionID *string    `json:"origin_session_id"`
+	SessionID       *string       `json:"session_id"`
+	Content         *string       `json:"content"`
+	RequestID       *string       `json:"request_id"`
+	Media           []*mediaInput `json:"media"`
+	ToolCallID      *string       `json:"tool_call_id"`
+	OriginSessionID *string       `json:"origin_session_id"`
 }
 
-func (b sendBody) message(c *Client) Message {
+type mediaInput struct {
+	ID     *string `json:"id"`
+	MIME   *string `json:"mime"`
+	Bytes  *int64  `json:"bytes"`
+	Width  *int64  `json:"width"`
+	Height *int64  `json:"height"`
+	Name   *string `json:"name"`
+}
+
+func (b sendBody) message(c *Client) (Message, error) {
+	var media []conversation.MediaRef
+	if b.Media != nil {
+		media = make([]conversation.MediaRef, 0, len(b.Media))
+	}
+	for _, ref := range b.Media {
+		if ref == nil || ref.ID == nil || ref.MIME == nil || ref.Bytes == nil || ref.Width == nil || ref.Height == nil {
+			return Message{}, &Error{Status: 422, Detail: "media entries require id, mime, bytes, width and height"}
+		}
+		if ref.Name != nil && utf8.RuneCountInString(*ref.Name) > 255 {
+			return Message{}, &Error{Status: 422, Detail: "media name must have at most 255 characters"}
+		}
+		media = append(media, conversation.MediaRef{ID: *ref.ID, MIME: *ref.MIME, Bytes: *ref.Bytes, Width: *ref.Width, Height: *ref.Height, Name: ref.Name})
+	}
 	requestID := ""
 	if b.RequestID == nil {
 		requestID = randomID()
@@ -56,7 +80,7 @@ func (b sendBody) message(c *Client) Message {
 		requestID = *b.RequestID
 	}
 	return Message{SessionID: *b.SessionID, Content: *b.Content, RequestID: requestID,
-		Media: b.Media, ToolCallID: b.ToolCallID, OriginSessionID: b.OriginSessionID, Client: c}
+		Media: media, ToolCallID: b.ToolCallID, OriginSessionID: b.OriginSessionID, Client: c}, nil
 }
 
 var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -95,7 +119,11 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, required("content"))
 		return
 	}
-	message := body.message(nil)
+	message, err := body.message(nil)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
 	if err := validateRequestID(message.RequestID); err != nil {
 		WriteError(w, err)
 		return
@@ -114,11 +142,16 @@ func (s *Server) subscription(subscribe bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			SessionID *string `json:"session_id"`
-			Replay    bool    `json:"replay"`
+			Replay    *bool   `json:"replay"`
 		}
-		body.Replay = true
+		replay := true
+		body.Replay = &replay
 		if err := DecodeJSON(w, r, &body); err != nil {
 			WriteError(w, err)
+			return
+		}
+		if subscribe && body.Replay == nil {
+			WriteError(w, &Error{Status: 422, Detail: "replay must be a boolean"})
 			return
 		}
 		if body.SessionID == nil {
@@ -136,7 +169,7 @@ func (s *Server) subscription(subscribe bool) http.HandlerFunc {
 				WriteError(w, &Error{Status: 400, Detail: "client not connected"})
 				return
 			}
-			if err := s.options.Sessions.Subscribe(r.Context(), c, *body.SessionID, body.Replay); err != nil {
+			if err := s.options.Sessions.Subscribe(r.Context(), c, *body.SessionID, *body.Replay); err != nil {
 				WriteError(w, err)
 				return
 			}

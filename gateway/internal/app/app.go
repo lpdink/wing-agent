@@ -18,11 +18,13 @@ import (
 
 	"github.com/lpdink/wing-agent/gateway/internal/commands"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
+	"github.com/lpdink/wing-agent/gateway/internal/observability/logging"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/settings/resourcepath"
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
+	"github.com/lpdink/wing-agent/gateway/internal/terminal"
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
@@ -31,10 +33,12 @@ import (
 type Dependencies struct {
 	Config       func() *settings.Config
 	Commands     func() *commands.Registry
+	BashRules    func() tools.BashRules
 	Providers    *provider.Pool
 	Tools        *tools.Registry
 	Storage      *storage.FileStore
 	SessionsPath string
+	CorePath     string
 	WorkingDir   string
 	DB           *sqlite.DB
 	Logger       *slog.Logger
@@ -44,11 +48,12 @@ type Dependencies struct {
 // Start runs after settings are validated and before the app admits traffic.
 // It must clean up any partial initialization on error so setup can retry.
 type Services struct {
-	Sessions        httpapi.Sessions
-	Register        func(*httpapi.Router)
-	Start           func(context.Context, *settings.Config) error
-	ReloadResources func(context.Context, *settings.Config) error
-	Close           func(context.Context) error
+	Sessions         httpapi.Sessions
+	SessionWorkspace httpapi.SessionWorkspace
+	Register         func(*httpapi.Router)
+	Start            func(context.Context, *settings.Config) error
+	ReloadResources  func(context.Context, *settings.Config) error
+	Close            func(context.Context) error
 }
 
 type Options struct {
@@ -73,12 +78,13 @@ type App struct {
 	coreLock     *os.File
 	sessionLock  *os.File
 	logger       *slog.Logger
-	level        *slog.LevelVar
+	logSink      *logging.Sink
 	pool         *provider.Pool
 	tools        *tools.Registry
 	db           *sqlite.DB
 	services     Services
 	wire         *httpapi.Server
+	terminal     *terminal.Service
 	server       *http.Server
 
 	changes  sync.Mutex
@@ -87,10 +93,11 @@ type App struct {
 }
 
 type state struct {
-	config   *settings.Config
-	commands *commands.Registry
-	policy   httpapi.Policy
-	problems []settings.Problem
+	config    *settings.Config
+	commands  *commands.Registry
+	bashRules tools.BashRules
+	policy    httpapi.Policy
+	problems  []settings.Problem
 }
 
 func New(ctx context.Context, options Options) (*App, error) {
@@ -136,9 +143,18 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if options.LogOutput == nil {
 		options.LogOutput = os.Stderr
 	}
-	level := new(slog.LevelVar)
-	level.Set(slog.LevelWarn)
-	logger := slog.New(slog.NewTextHandler(options.LogOutput, &slog.HandlerOptions{Level: level}))
+	logSink, logErr := logging.New(filepath.Join(core, "logs"), options.LogOutput, slog.LevelWarn, nil)
+	logger := slog.New(slog.NewTextHandler(options.LogOutput, nil))
+	if logErr != nil {
+		logger.Error("initialize gateway log", "error", logErr)
+	} else {
+		logger = logSink.Logger()
+	}
+	defer func() {
+		if !ready && logSink != nil {
+			_ = logSink.Close()
+		}
+	}()
 	sessionsPath := options.SessionsPath
 	if sessionsPath == "" {
 		sessionsPath = filepath.Join(core, "sessions")
@@ -165,17 +181,20 @@ func New(ctx context.Context, options Options) (*App, error) {
 		logger.Error("wing.db disabled", "error", err)
 	}
 	a := &App{Endpoint: endpoint, ctx: ctx, path: path, version: options.Version, cwd: cwd,
-		docs: settings.NewStore(path), logger: logger, level: level, storeErr: storeErr,
+		docs: settings.NewStore(path), logger: logger, logSink: logSink, storeErr: errors.Join(storeErr, logErr),
 		pool: pool, tools: registry, db: db, sessionsPath: sessionsPath, coreLock: coreLock}
 	a.setSetup(boot.Problems)
-	if options.Services != nil {
-		a.services = options.Services(ctx, Dependencies{
-			Config:    func() *settings.Config { return a.state.Load().config },
-			Commands:  func() *commands.Registry { return a.state.Load().commands },
-			Providers: pool, Tools: registry, Storage: store, SessionsPath: sessionsPath,
-			WorkingDir: cwd, DB: db, Logger: logger,
-		})
+	createServices := options.Services
+	if createServices == nil {
+		createServices = newServices
 	}
+	a.services = createServices(ctx, Dependencies{
+		Config:    func() *settings.Config { return a.state.Load().config },
+		Commands:  func() *commands.Registry { return a.state.Load().commands },
+		BashRules: func() tools.BashRules { return a.state.Load().bashRules },
+		Providers: pool, Tools: registry, Storage: store, SessionsPath: sessionsPath, CorePath: core,
+		WorkingDir: cwd, DB: db, Logger: logger,
+	})
 	if boot.OK() {
 		result := a.enterOperational(boot.Config)
 		if !result.OK {
@@ -194,10 +213,19 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if policyHost == "" {
 		policyHost = "0.0.0.0"
 	}
+	a.terminal = terminal.New()
+	remote := tools.NewRemote(registry, func() time.Duration {
+		if cfg := a.state.Load().config; cfg != nil {
+			return seconds(cfg.Gateway().RemoteToolTimeout)
+		}
+		return tools.DefaultRemoteTimeout
+	})
 	a.wire = httpapi.New(httpapi.Options{
 		Host: policyHost, Version: options.Version, Commit: options.Commit, Started: started,
 		Origins: origins, Policy: func() httpapi.Policy { return a.state.Load().policy },
 		Shutdown: options.Shutdown, Sessions: a.services.Sessions, Middleware: a.serializeSettings,
+		RemoteTools: &remoteTools{remote: remote, log: logger, hosts: make(map[*httpapi.Client]*tools.Host)},
+		Terminals:   a.terminal,
 		Register: func(router *httpapi.Router) {
 			a.register(router)
 			if a.services.Register != nil {
@@ -222,6 +250,7 @@ func (a *App) Serve(listener net.Listener) error {
 func (a *App) Shutdown(ctx context.Context) error {
 	drained := a.requests.stop()
 	a.wire.Close()
+	a.terminal.Shutdown()
 	err := a.server.Shutdown(ctx)
 	if err != nil {
 		err = errors.Join(err, a.server.Close())
@@ -238,6 +267,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 	a.pool.Close()
 	err = errors.Join(err, a.db.Close())
+	if a.logSink != nil {
+		err = errors.Join(err, a.logSink.Close())
+	}
 	if err != nil {
 		// A timed-out handler may still hold a storage reference. The process
 		// keeps its locks until exit in that case.
@@ -268,7 +300,11 @@ func (a *App) publish(config *settings.Config, registry *commands.Registry) {
 	for _, key := range auth.Keys {
 		keys = append(keys, httpapi.APIKey{Key: key.Key, Role: key.Role})
 	}
-	a.state.Store(&state{config: config, commands: registry, policy: httpapi.Policy{
+	rules, warnings := tools.CompileBashRules(config.Values().SafeCommandPatterns)
+	for _, warning := range warnings {
+		a.logger.Warn("compile Bash auto-approval rule", "error", warning)
+	}
+	a.state.Store(&state{config: config, commands: registry, bashRules: rules, policy: httpapi.Policy{
 		AuthEnabled: auth.Enabled, Keys: keys,
 	}})
 }

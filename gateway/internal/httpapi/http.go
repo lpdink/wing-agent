@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"slices"
 	"strings"
@@ -22,22 +23,25 @@ type Options struct {
 	Origins               []string
 	Policy                func() Policy
 	Shutdown              func()
-	Middleware            func(http.Handler) http.Handler
-	Sessions              Sessions
-	RemoteTools           RemoteTools
-	SessionList           SessionListSource
-	Terminals             *terminal.Service
-	SessionWorkspace      SessionWorkspace
-	SessionFiles          SessionFiles
-	Metrics               http.Handler
-	MetricsEnabled        func() bool
-	Register              func(*Router)
+	// HTTPMiddleware wraps ordinary HTTP requests. WebSocket upgrades use the
+	// transport lifecycle and WebSocketStats.
+	HTTPMiddleware   func(http.Handler) http.Handler
+	Sessions         Sessions
+	RemoteTools      RemoteTools
+	SessionList      SessionListSource
+	Terminals        *terminal.Service
+	SessionWorkspace SessionWorkspace
+	SessionFiles     SessionFiles
+	Metrics          http.Handler
+	MetricsEnabled   func() bool
+	Register         func(*Router)
 }
 
 type Server struct {
 	options Options
 	router  Router
 	http    http.Handler
+	openapi []byte
 	mu      sync.Mutex
 	peers   map[string]*Client
 	closed  bool
@@ -101,9 +105,10 @@ func New(options Options) *Server {
 	if options.Register != nil {
 		options.Register(&s.router)
 	}
+	s.openapi = s.buildOpenAPI()
 	s.http = http.HandlerFunc(s.serveHTTP)
-	if options.Middleware != nil {
-		s.http = options.Middleware(s.http)
+	if options.HTTPMiddleware != nil {
+		s.http = options.HTTPMiddleware(s.http)
 	}
 	return s
 }
@@ -113,7 +118,7 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	if s.options.Commit != "" {
 		commit = &s.options.Commit
 	}
-	WriteJSON(w, 200, HealthResponse{"wing-gateway", "ok", s.options.Version, commit, time.Since(s.options.Started).Seconds()})
+	WriteJSON(w, 200, HealthResponse{"wing-gateway", "ok", s.options.Version, commit, int64(time.Since(s.options.Started) / time.Second)})
 }
 
 type HealthResponse struct {
@@ -121,7 +126,7 @@ type HealthResponse struct {
 	Status  string  `json:"status"`
 	Version string  `json:"version"`
 	Commit  *string `json:"commit"`
-	Uptime  float64 `json:"uptime"`
+	Uptime  int64   `json:"uptime"`
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +152,7 @@ type Router struct {
 type route struct {
 	method  string
 	handler http.Handler
+	openapi json.RawMessage
 }
 
 func (r *Router) Handle(method, path string, handler http.Handler) {
@@ -161,11 +167,27 @@ func (r *Router) Handle(method, path string, handler http.Handler) {
 			panic("duplicate gateway route: " + method + " " + path)
 		}
 	}
-	r.routes[path] = append(r.routes[path], route{method, handler})
+	r.routes[path] = append(r.routes[path], route{method: method, handler: handler})
 }
 
 func (r *Router) HandleFunc(method, path string, handler http.HandlerFunc) {
 	r.Handle(method, path, handler)
+}
+
+// Document changes the OpenAPI operation for a registered application route.
+// The operation is a JSON object in the OpenAPI 3.1 Operation shape.
+func (r *Router) Document(method, path string, operation json.RawMessage) {
+	var value map[string]json.RawMessage
+	if err := json.Unmarshal(operation, &value); err != nil || value == nil {
+		panic("invalid OpenAPI operation: " + method + " " + path)
+	}
+	for i := range r.routes[path] {
+		if r.routes[path][i].method == method {
+			r.routes[path][i].openapi = slices.Clone(operation)
+			return
+		}
+	}
+	panic("unregistered OpenAPI operation: " + method + " " + path)
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -254,13 +276,20 @@ func encodeJSON(value any) ([]byte, error) {
 
 // DecodeJSON decodes one complete JSON value. Request DTOs can use pointers to
 // distinguish required fields from null and omitted fields.
+var errMissingBody = &Error{Status: 422, Detail: "Field required"}
+
 func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, HardFrameBytes))
 	if err != nil {
 		return &Error{Status: 400, Detail: "There was an error parsing the body"}
 	}
 	if len(bytes.TrimSpace(body)) == 0 || bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
-		return &Error{Status: 422, Detail: "Field required"}
+		return errMissingBody
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || (mediaType != "application/json" &&
+		!(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))) {
+		return &Error{Status: 422, Detail: "Input should be a valid dictionary or object to extract fields from"}
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		detail := "Invalid request body"

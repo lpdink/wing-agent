@@ -45,8 +45,17 @@ type Listing struct {
 	NextOffset *int    `json:"next_offset"`
 }
 
+type ErrorKind int
+
+const (
+	InvalidPath ErrorKind = iota + 1
+	MissingEntry
+	PermissionDenied
+	InvalidPagination
+)
+
 type Error struct {
-	Status int
+	Kind   ErrorKind
 	Detail string
 }
 
@@ -73,13 +82,13 @@ func Roots() []Root {
 
 func normalize(raw string) (string, error) {
 	if strings.ContainsRune(raw, 0) {
-		return "", &Error{400, "path contains a NUL byte"}
+		return "", &Error{InvalidPath, "path contains a NUL byte"}
 	}
 	if !utf8.ValidString(raw) {
-		return "", &Error{400, "path must be UTF-8 encodable"}
+		return "", &Error{InvalidPath, "path must be UTF-8 encodable"}
 	}
 	if !filepath.IsAbs(raw) {
-		return "", &Error{400, fmt.Sprintf("path must be absolute: %q", raw)}
+		return "", &Error{InvalidPath, fmt.Sprintf("path must be absolute: %q", raw)}
 	}
 	path := filepath.Clean(raw)
 	if strings.HasPrefix(raw, "//") && !strings.HasPrefix(raw, "///") {
@@ -98,11 +107,11 @@ func fileName(path string) string {
 func classify(err error, path, absent, fallback string) error {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return &Error{404, absent + ": " + path}
+		return &Error{MissingEntry, absent + ": " + path}
 	case errors.Is(err, fs.ErrPermission):
-		return &Error{403, "permission denied: " + path}
+		return &Error{PermissionDenied, "permission denied: " + path}
 	default:
-		return &Error{400, fallback + ": " + path}
+		return &Error{InvalidPath, fallback + ": " + path}
 	}
 }
 
@@ -171,7 +180,7 @@ func Stat(raw string) (Entry, error) {
 
 func List(raw string, offset, limit int) (Listing, error) {
 	if offset < 0 || limit < 1 || limit > MaxListLimit {
-		return Listing{}, &Error{422, "invalid workspace offset or limit"}
+		return Listing{}, &Error{InvalidPagination, "invalid workspace offset or limit"}
 	}
 	path, err := normalize(raw)
 	if err != nil {
@@ -179,7 +188,7 @@ func List(raw string, offset, limit int) (Listing, error) {
 	}
 	scanned, err := os.ReadDir(path)
 	if errors.Is(err, unix.ENOTDIR) {
-		return Listing{}, &Error{400, "not a directory: " + path}
+		return Listing{}, &Error{InvalidPath, "not a directory: " + path}
 	}
 	if err != nil {
 		return Listing{}, classify(err, path, "directory not found", "cannot list directory")
@@ -254,7 +263,7 @@ func OpenRead(raw string) (*ReadFile, error) {
 		return nil, classify(err, path, "no such entry", "cannot read")
 	}
 	if info.IsDir() {
-		return nil, &Error{400, "is a directory: " + path}
+		return nil, &Error{InvalidPath, "is a directory: " + path}
 	}
-	return nil, &Error{400, "not a regular file: " + path}
+	return nil, &Error{InvalidPath, "not a regular file: " + path}
 }
