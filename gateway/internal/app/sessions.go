@@ -51,13 +51,17 @@ func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client
 		s.keys[client] = key
 	}
 	s.mu.Unlock()
-	return sessionError(s.service.Subscribe(ctx, id, key, replay, func(events ...session.Event) bool {
+	err := s.service.Subscribe(ctx, id, key, replay, func(events ...session.Event) bool {
 		batch := make([]httpapi.Event, 0, len(events))
 		for _, event := range events {
 			batch = append(batch, httpapi.Event{Type: event.Type, Value: event.Wire()})
 		}
 		return client.Enqueue(batch...)
-	}))
+	})
+	if err != nil && client.Context().Err() != nil {
+		return &httpapi.Error{Status: 400, Detail: "client not connected"}
+	}
+	return sessionError(err)
 }
 
 func (s *sessionTransport) Unsubscribe(ctx context.Context, client *httpapi.Client, id string) {
