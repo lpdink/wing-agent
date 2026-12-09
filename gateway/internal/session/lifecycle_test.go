@@ -687,3 +687,38 @@ func TestSymlinkLoopAllowsDraftCreationButRetainsWriteFailure(t *testing.T) {
 		t.Fatalf("materialization did not retry the repaired path: %v", err)
 	}
 }
+
+func TestToolYoloIsRuntimeOnlyUntilAnExplicitSessionUpdate(t *testing.T) {
+	ctx := testContext(t)
+	service, store, _ := fileService(t, ctx, Options{Run: func(ctx context.Context, turn *Turn) Result {
+		if err := turn.CommitInput(ctx); err != nil {
+			return Result{Err: err}
+		}
+		return Result{Err: turn.SetYolo(ctx, true)}
+	}})
+	const id = "tool-permission"
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr(id)}); err != nil {
+		t.Fatal(err)
+	}
+	events := serviceWatcher(t, ctx, service, id, "watcher")
+	if err := service.Post(ctx, id, Input{RequestID: "request", Content: "run Bash"}); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, ctx, events, "done")
+	meta, err := store.LoadMetadata(id)
+	if err != nil || meta == nil || meta.Yolo != nil {
+		t.Fatalf("tool permission persisted: %+v, %v", meta, err)
+	}
+	snapshot, err := service.Update(ctx, id, UpdateOptions{Title: ptr("renamed")})
+	if err != nil || !snapshot.Execution.Yolo || snapshot.Metadata.Yolo != nil {
+		t.Fatalf("unrelated update reset or persisted runtime permission: %+v, %v", snapshot, err)
+	}
+	snapshot, err = service.Update(ctx, id, UpdateOptions{Yolo: ptr(false)})
+	if err != nil || snapshot.Execution.Yolo {
+		t.Fatalf("explicit permission did not take effect: %+v, %v", snapshot, err)
+	}
+	meta, err = store.LoadMetadata(id)
+	if err != nil || meta == nil || meta.Yolo == nil || *meta.Yolo {
+		t.Fatalf("explicit permission was not persisted: %+v, %v", meta, err)
+	}
+}

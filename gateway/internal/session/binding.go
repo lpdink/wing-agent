@@ -93,7 +93,13 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	}
 	meta.TemplateName = ptr(template.Name)
 	model, _ := cfg.LookupModel(template.Model)
-	b := binding{template: template, model: model, limits: modelLimits(model), workspace: runtimeWorkspace(value(meta.Workspace))}
+	b := binding{template: template, model: model, limits: modelLimits(model), workspace: runtimeWorkspace(value(meta.Workspace)), yolo: cfg.Values().Yolo}
+	if template.Yolo != nil {
+		b.yolo = *template.Yolo
+	}
+	if meta.Yolo != nil {
+		b.yolo = *meta.Yolo
+	}
 	if ref, ok := recordedModel(cfg, *meta); ok {
 		b.setModel(ref)
 	}
@@ -154,15 +160,9 @@ func (b *binding) applyOverride(cfg *settings.Config, meta *storage.Metadata, o 
 	}
 	if o.Yolo != nil {
 		meta.Yolo = copyPtr(o.Yolo)
+		b.yolo = *o.Yolo
 	}
-	values := cfg.Values()
-	b.steer, b.yolo = values.Steer, values.Yolo
-	if b.template.Yolo != nil {
-		b.yolo = *b.template.Yolo
-	}
-	if meta.Yolo != nil {
-		b.yolo = *meta.Yolo
-	}
+	b.steer = cfg.Values().Steer
 	return nil
 }
 
