@@ -273,40 +273,45 @@ async fn wing_run_resuming_a_session_reports_the_origin() {
     assert_eq!(printed["attribution"], "child");
 }
 
-/// 回答 ask（`--tool-call-id`）不声明来源：答复正文原样交给工具，回执也没有该字段。
+/// 回答 ask（`--tool-call-id`）时，答复正文、路由 ID 和发送方分别上报。
 #[tokio::test(flavor = "multi_thread")]
-async fn wing_run_answering_an_ask_declares_no_origin() {
-    let gateway = FakeGateway::start();
-    let home = TempHome::new(gateway.port());
-    gateway.add_resumable("asking", None);
+async fn wing_run_answering_an_ask_reports_origin() {
+    for (caller, expected_origin) in [
+        ("sched", Some("sched")),
+        (" sched ", Some(" sched ")),
+        ("caller\u{200d}session", None),
+    ] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        gateway.add_resumable("asking", None);
 
-    let (code, stdout, stderr) = e2e::run_wing_with_env(
-        &[
-            "run",
-            "-r",
-            "asking",
-            "--tool-call-id",
-            "call_abc",
-            "-p",
-            "y",
-            "--json",
-        ],
-        home.path(),
-        &[("WING_SESSION_ID", "sched")],
-    )
-    .await;
-    assert_eq!(code, 0, "stderr: {stderr}");
+        let (code, stdout, stderr) = e2e::run_wing_with_env(
+            &[
+                "run",
+                "-r",
+                "asking",
+                "--tool-call-id",
+                "call_abc",
+                "-p",
+                "y",
+                "--json",
+            ],
+            home.path(),
+            &[("WING_SESSION_ID", caller)],
+        )
+        .await;
+        assert_eq!(code, 0, "stderr: {stderr}");
 
-    let sent = wait_send(&gateway).await;
-    assert_eq!(sent["session_id"], "asking");
-    assert_eq!(sent["content"], "y", "答复正文一个字节都不动");
-    assert_eq!(sent["tool_call_id"], "call_abc");
-    assert!(
-        sent.get("origin_session_id").is_none(),
-        "键必须缺席：{sent}"
-    );
-    let printed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
-    assert!(printed.get("attribution").is_none(), "{printed}");
+        let sent = wait_send(&gateway).await;
+        assert_eq!(sent["session_id"], "asking");
+        assert_eq!(sent["content"], "y", "答复正文一个字节都不动");
+        assert_eq!(sent["tool_call_id"], "call_abc");
+        let printed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+        let expected = expected_origin.map(serde_json::Value::from);
+        assert_eq!(sent.get("origin_session_id"), expected.as_ref());
+        assert_eq!(printed.get("attribution"), expected.as_ref());
+        assert_eq!(printed["prompt"], "y");
+    }
 }
 
 /// 用户自己的 shell（没有 `WING_SESSION_ID`）→ 什么都不声明；文本输出也没有归属行。

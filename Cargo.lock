@@ -4297,6 +4297,7 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "ratatui-image",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml_ng",

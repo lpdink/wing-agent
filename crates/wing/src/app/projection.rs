@@ -158,7 +158,7 @@ impl App {
                 self.chat.queue_user_message(
                     message.origin_request_id,
                     UserMessageBody::new(message.content, message.media)
-                        .from_sender(message.origin_session_id),
+                        .with_sender(message.sender, message.origin_session_id),
                 );
             }
             WingEvent::UserMessageCommitted {
@@ -166,13 +166,14 @@ impl App {
                 origin_request_ids,
                 content,
                 media,
+                sender,
                 origin_session_id,
                 ..
             } => {
                 self.chat.remove_pending(&origin_request_ids);
                 self.chat.push_committed_user_message(
                     Some(message_uuid),
-                    UserMessageBody::new(content, media).from_sender(origin_session_id),
+                    UserMessageBody::new(content, media).with_sender(sender, origin_session_id),
                 );
             }
             WingEvent::UserMessagesDropped {
@@ -768,7 +769,7 @@ impl App {
                 (
                     message.origin_request_id,
                     UserMessageBody::new(message.content, message.media)
-                        .from_sender(message.origin_session_id),
+                        .with_sender(message.sender, message.origin_session_id),
                 )
             }),
             !switched,

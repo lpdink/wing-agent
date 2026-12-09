@@ -27,18 +27,11 @@
 //!
 //! # Sender attribution (inside an agent's shell)
 //!
-//! A `wing run` issued from a session reports **who is sending** on the wire
-//! (`origin_session_id`), and nothing else: the body goes out verbatim, so the
-//! receiving side stores a clean message. How that fact is shown is the
-//! gateway's business — today it prepends one line to the *model request*
-//! (`[wing] comes from wing session: <sid>`), which is why `wing tail` and the
-//! TUI transcript stay untouched (see `libs/core/wing/attribution.py`).
-//!
-//! It is deliberately **absent** when `--tool-call-id` answers a pending ask:
-//! that body goes to the tool verbatim (`ask_user` reads it line by line, a Bash
-//! confirmation may be just `y`). The receipt says whether it happened
-//! (`attribution` in `--json`, an `attributed:` line in text) and always reports
-//! the **requested** prompt.
+//! A `wing run` issued from a session reports the caller as `origin_session_id`.
+//! Inbox messages carry it as metadata for display and model attribution.
+//! A `--tool-call-id` reply reports the caller when the gateway accepts its ID
+//! as a declared origin. Both routes send the prompt verbatim over HTTP. The
+//! receipt reports the declared caller separately from the requested prompt.
 //!
 //! It is a **hint, not a credential**: any client can declare any well-formed
 //! session id, so a receiver should check lineage (`wing ps --parent`,
@@ -65,6 +58,7 @@ use wing_api_client::models::{AgentOverride, CreateSessionRequest, WakeCreateReq
 use super::args::RunArgs;
 use super::common;
 use super::wake;
+use crate::protocol::attribution::origin_requires_escaping;
 
 /// Output of `wing run`.
 #[derive(Serialize)]
@@ -122,14 +116,8 @@ enum NotifyPlan {
     Off(String),
 }
 
-/// `--no-notify` / 定向回答 / 目标解析 → 计划。目标解析为空的隐式缺省是**静默关闭**
-/// （没有父会话可叫，不是错误）。`parent` 是 `WING_SESSION_ID` 的**读回值**（注入以便单测）。
-///
-/// `answering` = 这次调用带着 `--tool-call-id`，即**定向回答一个待答复的 ask**。这种调用
-/// 不登记唤醒：派发时那条触发器仍在武装（ask 从不消耗 done 配额），再登记一次只会让同一个
-/// ask / 同一个收口被投递多次——父会话照两条信封各答一次时，第二次答复已经找不到 waiter，
-/// 会掉进子会话的 inbox 变成一条普通用户消息（凭空多起一轮）。网关侧对同源订阅做的是
-/// 刷新而不是新增，但这里连一次无意义的写都不发，并且**在输出里说明原因**。
+/// Resolve the wake target. A targeted reply uses the subscription already
+/// registered when the task was dispatched.
 fn plan_notify(
     no_notify: bool,
     answering: bool,
@@ -153,20 +141,14 @@ fn plan_notify(
     }
 }
 
-/// 发送方声明的决策（纯逻辑，单测覆盖）：`Some(sid)` = 这次把 `origin_session_id`
-/// 报给后端。
-///
-/// `caller` 是 `WING_SESSION_ID` 的**读回值**（注入以便单测）——只有调用者本身也是
-/// wing 会话时才有这个事实可报。
-///
-/// `answering`（带着 `--tool-call-id` 回答 ask）时不报：那条正文会被原样交给工具
-/// （`ask_user` 按 `header: answer` 逐行还原，Bash 确认的答案可能就是一个 `y`），
-/// 与 [`plan_notify`] 里 `answering` 关闭 notify 是同一条理由。
-fn plan_attribution(caller: Option<&str>, answering: bool) -> Option<String> {
-    if answering {
+fn plan_feedback_attribution(caller: Option<String>) -> Option<String> {
+    let caller = caller?;
+    // The gateway applies its single-line origin check before routing feedback.
+    if origin_requires_escaping(&caller) {
+        tracing::warn!(caller = ?caller, "caller ID cannot be sent as an origin on this gateway");
         return None;
     }
-    caller.map(str::to_string)
+    Some(caller)
 }
 
 /// Entry point for `wing run`.
@@ -300,12 +282,16 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //
     //    Inside an agent's shell the request also reports who is sending
     //    (`origin_session_id`); the prompt itself is sent as given.
-    let attribution = plan_attribution(parent.as_deref(), answering);
+    let attribution = if answering {
+        plan_feedback_attribution(common::feedback_caller_from_env())
+    } else {
+        parent
+    };
     if let Err(e) = http
         .send_message(
             &session_id,
             &args.prompt,
-            args.tool_call_id.clone(),
+            args.tool_call_id,
             attribution.clone(),
         )
         .await
@@ -525,23 +511,19 @@ mod tests {
     }
 
     #[test]
-    fn a_caller_session_reports_itself_as_the_origin() {
-        // 在 agent 的 shell 里（新建 / `-r` / 带 `--notify-*` / `--json` 都一样）。
-        assert_eq!(
-            plan_attribution(Some("20261015-211837-sched"), false),
-            Some("20261015-211837-sched".into())
-        );
+    fn answering_an_ask_reports_origin() {
+        for caller in ["parent-1", " parent-1 ", " ", "会话-🧪"] {
+            let origin = plan_feedback_attribution(Some(caller.into()));
+            assert_eq!(origin.as_deref(), Some(caller));
+        }
     }
 
     #[test]
-    fn answering_an_ask_reports_no_origin() {
-        // 答复正文原样交给工具（`ask_user` 逐行还原，Bash 确认可能就是一个 `y`）。
-        assert_eq!(plan_attribution(Some("parent-1"), true), None);
-    }
-
-    #[test]
-    fn a_root_shell_reports_no_origin() {
-        assert_eq!(plan_attribution(None, false), None);
+    fn feedback_origin_follows_the_gateway_single_line_rule() {
+        for caller in ["a\u{200d}b", "a\u{2028}b", "a\u{2029}b", "a\u{85}b"] {
+            assert_eq!(plan_feedback_attribution(Some(caller.into())), None);
+        }
+        assert_eq!(plan_feedback_attribution(None), None);
     }
 
     /// 回执的两个字段各说各的事：`prompt` 是**请求的原文**，声明了谁发的由

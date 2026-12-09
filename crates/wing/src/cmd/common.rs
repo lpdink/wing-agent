@@ -250,33 +250,33 @@ pub fn in_agent_shell() -> bool {
 /// `is_valid_session_id` (a bad value would be a 400 there anyway) — this
 /// side just fails earlier and leaves a trace.
 pub fn session_id_from_env() -> Option<String> {
-    match std::env::var_os("WING_SESSION_ID") {
-        Some(raw) => match raw.into_string() {
-            Ok(value) => parent_session_id(Some(value)),
-            Err(raw) => {
-                tracing::warn!(
-                    value = ?raw,
-                    "WING_SESSION_ID is not valid UTF-8; ignoring it (it is a soft signal)"
-                );
-                None
-            }
-        },
-        None => parent_session_id(None),
+    parent_session_id(read_session_id_env())
+}
+
+/// Preserve the caller's exact ID when attributing a targeted reply.
+pub(super) fn feedback_caller_from_env() -> Option<String> {
+    checked_session_id(read_session_id_env())
+}
+
+fn read_session_id_env() -> Option<String> {
+    let raw = std::env::var_os("WING_SESSION_ID")?;
+    match raw.into_string() {
+        Ok(value) => Some(value),
+        Err(raw) => {
+            tracing::warn!(value = ?raw, "WING_SESSION_ID is not valid UTF-8; ignoring it");
+            None
+        }
     }
 }
 
-/// [`session_id_from_env`]'s pure core (the env is process-global and
-/// therefore untestable): `None` = variable absent, `Some` = its value.
-///
-/// 归一化在这里做一次（首尾空白 trim）：所有消费者（血缘 / 唤醒目标 / 发送方声明 /
-/// `wing ps` 的读者行）拿到的是同一个规范形——同一个 env 读值不会在各处给出不同答案。
-/// trim 之后才判空，所以纯空白等同于没设。
-///
-/// Hygiene rules (same gate as the backend): non-empty, ≤ 128 **bytes**,
-/// no leading `.`, no path separators or `..`, no ASCII control characters.
-/// (`String` is UTF-8 by construction, so the encodability rule coincides.)
+/// Normalize the environment value used for the parent and default wake target.
 fn parent_session_id(raw: Option<String>) -> Option<String> {
-    let value = raw?.trim().to_string();
+    checked_session_id(raw.map(|value| value.trim().to_owned()))
+}
+
+/// Check the path and ASCII control-character rules shared by gateway session IDs.
+fn checked_session_id(raw: Option<String>) -> Option<String> {
+    let value = raw?;
     if !value.is_empty()
         && value.len() <= SESSION_ID_MAX_BYTES
         && !value.starts_with('.')
@@ -485,8 +485,7 @@ mod tests {
         assert_eq!(parent_session_id(None), None, "absent is silent");
     }
 
-    /// 归一化只在这里做一次：三个消费者（血缘 / 唤醒目标 / 发送方声明）拿到同一个值。
-    /// 纯空白 trim 成空 → 等同于没设（不是「来自一个空会话」）。
+    /// Parent and wake defaults use the trimmed shell value.
     #[test]
     fn the_gate_normalises_surrounding_whitespace_once() {
         assert_eq!(
