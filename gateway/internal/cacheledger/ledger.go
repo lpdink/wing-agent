@@ -1,0 +1,142 @@
+// Package cacheledger records and reports a session's provider cache observations.
+package cacheledger
+
+import (
+	"context"
+	"log/slog"
+	"math"
+	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/provider/cache"
+	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
+)
+
+const (
+	MaxCalls     = 200
+	DefaultLimit = 20
+
+	cold          = "cold"
+	coldExpired   = "cold_expired"
+	prefixBroken  = "prefix_broken"
+	hit           = "hit"
+	granular      = "block_granularity"
+	underdelivery = "provider_underdelivered"
+)
+
+// Call describes the exact ordered segments and usage observed for a request.
+type Call struct {
+	SessionID string
+	Purpose   string
+	Model     string
+	Provider  string
+	Prompt    int64
+	Cached    int64
+	Segments  []cache.Segment
+}
+
+// Attribution is returned only after SQLite confirms the ledger transaction.
+// The zero value denotes unavailable attribution.
+type Attribution struct {
+	Expected *int64
+	Verdict  string
+	Diverged string
+}
+
+// Ledger shares the gateway's database and keeps no in-memory session state.
+type Ledger struct {
+	db  *sqlite.DB
+	log *slog.Logger
+}
+
+func New(db *sqlite.DB, logger *slog.Logger) *Ledger {
+	return &Ledger{db: db, log: logger}
+}
+
+func (l *Ledger) Record(ctx context.Context, call Call) Attribution {
+	return l.recordAt(ctx, call, time.Now().Local())
+}
+
+func (l *Ledger) recordAt(ctx context.Context, call Call, now time.Time) Attribution {
+	if l.db == nil || len(call.Segments) == 0 {
+		return Attribution{}
+	}
+	var result Attribution
+	ctx, cancel := context.WithTimeout(ctx, sqlite.DiagnosticBusyTimeout)
+	defer cancel()
+	err := l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
+		calls, err := recent(ctx, q, call.SessionID)
+		if err != nil {
+			return err
+		}
+		prefixes := prefixFingerprints{segments: call.Segments, hashes: make(map[int]string)}
+		fp := prefixes.at(len(call.Segments))
+		ref := findReference(calls, prefixes)
+		verdict, expected := decide(ref, call.Cached, len(calls) != 0, now)
+		result = Attribution{Expected: expected, Verdict: verdict}
+		entry := record{
+			CallRow: CallRow{TS: now.Format("2006-01-02T15:04:05.000"), Model: call.Model, Purpose: call.Purpose,
+				Prompt: call.Prompt, Cached: call.Cached, Expected: expected, Verdict: verdict, Fingerprint: fp},
+			Segments: len(call.Segments), TSMillis: new(now.UnixMilli()),
+		}
+		if ref != nil {
+			entry.RefFingerprint = &ref.Fingerprint
+		}
+		return appendCall(ctx, q, call.SessionID, call.Provider, entry)
+	})
+	if err != nil {
+		l.warn(ctx, "record cache call", call.SessionID, err)
+		return Attribution{}
+	}
+	return result
+}
+
+func (l *Ledger) warn(ctx context.Context, message, id string, err error) {
+	if l.log != nil {
+		l.log.WarnContext(ctx, message, "session_id", id, "error", err)
+	}
+}
+
+type prefixFingerprints struct {
+	segments []cache.Segment
+	hashes   map[int]string
+}
+
+func (p prefixFingerprints) at(length int) string {
+	if fp, ok := p.hashes[length]; ok {
+		return fp
+	}
+	fp := cache.Fingerprint(p.segments[:length])
+	p.hashes[length] = fp
+	return fp
+}
+
+func findReference(calls []record, prefixes prefixFingerprints) *record {
+	for i, call := range calls {
+		if call.Prompt > 0 && call.Segments >= 0 && call.Segments <= len(prefixes.segments) &&
+			call.Fingerprint == prefixes.at(call.Segments) {
+			return &calls[i]
+		}
+	}
+	return nil
+}
+
+func decide(ref *record, cached int64, hasHistory bool, now time.Time) (string, *int64) {
+	if ref == nil {
+		if hasHistory {
+			return prefixBroken, nil
+		}
+		return cold, nil
+	}
+	if ref.TSMillis != nil && float64(now.UnixMilli())-float64(*ref.TSMillis) > float64((72*time.Hour).Milliseconds()) {
+		return coldExpired, nil
+	}
+	tolerance := max(256, int64(math.Ceil(0.02*float64(ref.Prompt))))
+	switch {
+	case cached >= ref.Prompt:
+		return hit, &ref.Prompt
+	case cached >= ref.Prompt-tolerance:
+		return granular, &ref.Prompt
+	default:
+		return underdelivery, &ref.Prompt
+	}
+}
