@@ -127,7 +127,7 @@ func readUpload(w http.ResponseWriter, r *http.Request, limit UploadLimit) ([]by
 		closeUnreadUpload(w, r)
 		return nil, tooLarge(r.ContentLength)
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit.MaxBytes))
+	data, err := io.ReadAll(http.MaxBytesReader(limitWriter(w), r.Body, limit.MaxBytes))
 	if err != nil {
 		var size *http.MaxBytesError
 		if errors.As(err, &size) {
