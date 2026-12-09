@@ -302,6 +302,10 @@ func loadMetadata(dir string) *Metadata {
 	}
 	path := pathIn(dir, metadataFile)
 	data, err := os.ReadFile(path)
+	return metadataFromRead(path, data, err)
+}
+
+func metadataFromRead(path string, data []byte, err error) *Metadata {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}

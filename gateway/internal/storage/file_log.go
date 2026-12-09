@@ -57,7 +57,13 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 		}
 		return nil, 0, err
 	}
-	f, err := os.Open(pathIn(dir, historyFile))
+	return s.openHistorySnapshot(id, offset, recovering, func() (*os.File, error) {
+		return os.Open(pathIn(dir, historyFile))
+	})
+}
+
+func (s *FileStore) openHistorySnapshot(id string, offset int64, recovering bool, open func() (*os.File, error)) (*os.File, int64, error) {
+	f, err := open()
 	if err != nil {
 		if recovering {
 			return nil, 0, s.recoverError(id, err)
@@ -87,7 +93,7 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 	return f, info.Size(), nil
 }
 
-func scanHistory(file *os.File, size int64, yield func(json.RawMessage) bool) error {
+func scanHistory(file io.Reader, size int64, yield func(json.RawMessage) bool) error {
 	limited := &io.LimitedReader{R: file, N: size}
 	reader := bufio.NewReader(limited)
 	for {
