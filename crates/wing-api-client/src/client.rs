@@ -228,7 +228,7 @@ impl GatewayClient {
     /// 定向 resolve 对应的 feedback waiter。
     ///
     /// `origin_session_id` — 谁发的（agent 的 shell 里就是 `WING_SESSION_ID`）。
-    /// 只是**事实**：正文原样发送，后端把它落在消息上并在模型请求里表征。
+    /// 正文原样发送，来源作为单独的字段上报。
     pub async fn send_message(
         &self,
         session_id: &str,
@@ -242,7 +242,15 @@ impl GatewayClient {
             tool_call_id,
             origin_session_id,
         };
-        self.post_json("/api/session/send", &body).await
+        self.send_message_request(&body).await
+    }
+
+    /// Send a prepared inbox message or a targeted feedback reply.
+    pub async fn send_message_request(
+        &self,
+        body: &SendMessageRequest,
+    ) -> Result<SendMessageResponse, ApiClientError> {
+        self.post_json("/api/session/send", body).await
     }
 
     // ============================================================

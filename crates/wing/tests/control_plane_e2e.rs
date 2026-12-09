@@ -2556,7 +2556,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
             "parent-1",
         ],
         &stub.home,
-        &[],
+        &[("WING_SESSION_ID", "caller")],
     )
     .await;
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -2570,6 +2570,11 @@ async fn run_notify_registration_and_its_four_opt_outs() {
         stub.path_hits("/api/wake/create").len(),
         before,
         "回答 ask 不得再登记一条同源订阅"
+    );
+
+    assert_eq!(
+        body_of(&stub, "/api/session/send")["origin_session_id"],
+        "caller"
     );
 
     // 4) 没有父会话也没有 `--to`：静默关闭（不是错误）

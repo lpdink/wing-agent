@@ -27,18 +27,11 @@
 //!
 //! # Sender attribution (inside an agent's shell)
 //!
-//! A `wing run` issued from a session reports **who is sending** on the wire
-//! (`origin_session_id`), and nothing else: the body goes out verbatim, so the
-//! receiving side stores a clean message. How that fact is shown is the
-//! gateway's business — today it prepends one line to the *model request*
-//! (`[wing] comes from wing session: <sid>`), which is why `wing tail` and the
-//! TUI transcript stay untouched (see `libs/core/wing/attribution.py`).
-//!
-//! It is deliberately **absent** when `--tool-call-id` answers a pending ask:
-//! that body goes to the tool verbatim (`ask_user` reads it line by line, a Bash
-//! confirmation may be just `y`). The receipt says whether it happened
-//! (`attribution` in `--json`, an `attributed:` line in text) and always reports
-//! the **requested** prompt.
+//! A `wing run` issued from a session reports the caller as `origin_session_id`.
+//! Inbox messages carry it as metadata for display and model attribution.
+//! A `--tool-call-id` reply also reports the caller, and the feedback waiter
+//! receives the reply verbatim. The receipt shows the requested prompt and
+//! reports the caller separately (`attribution` in JSON, `attributed:` in text).
 //!
 //! It is a **hint, not a credential**: any client can declare any well-formed
 //! session id, so a receiver should check lineage (`wing ps --parent`,
@@ -60,7 +53,9 @@ use std::process::ExitCode;
 use anyhow::Result;
 use serde::Serialize;
 use wing_api_client::GatewayClient as GatewayApiClient;
-use wing_api_client::models::{AgentOverride, CreateSessionRequest, WakeCreateRequest};
+use wing_api_client::models::{
+    AgentOverride, CreateSessionRequest, SendMessageRequest, WakeCreateRequest,
+};
 
 use super::args::RunArgs;
 use super::common;
@@ -153,20 +148,18 @@ fn plan_notify(
     }
 }
 
-/// 发送方声明的决策（纯逻辑，单测覆盖）：`Some(sid)` = 这次把 `origin_session_id`
-/// 报给后端。
-///
-/// `caller` 是 `WING_SESSION_ID` 的**读回值**（注入以便单测）——只有调用者本身也是
-/// wing 会话时才有这个事实可报。
-///
-/// `answering`（带着 `--tool-call-id` 回答 ask）时不报：那条正文会被原样交给工具
-/// （`ask_user` 按 `header: answer` 逐行还原，Bash 确认的答案可能就是一个 `y`），
-/// 与 [`plan_notify`] 里 `answering` 关闭 notify 是同一条理由。
-fn plan_attribution(caller: Option<&str>, answering: bool) -> Option<String> {
-    if answering {
-        return None;
+fn plan_send(
+    session_id: String,
+    content: String,
+    tool_call_id: Option<String>,
+    caller: Option<String>,
+) -> SendMessageRequest {
+    SendMessageRequest {
+        session_id,
+        content,
+        tool_call_id,
+        origin_session_id: caller,
     }
-    caller.map(str::to_string)
 }
 
 /// Entry point for `wing run`.
@@ -300,16 +293,8 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //
     //    Inside an agent's shell the request also reports who is sending
     //    (`origin_session_id`); the prompt itself is sent as given.
-    let attribution = plan_attribution(parent.as_deref(), answering);
-    if let Err(e) = http
-        .send_message(
-            &session_id,
-            &args.prompt,
-            args.tool_call_id.clone(),
-            attribution.clone(),
-        )
-        .await
-    {
+    let request = plan_send(session_id, args.prompt, args.tool_call_id, parent);
+    if let Err(e) = http.send_message_request(&request).await {
         // The prompt never went out: drop the registration instead of leaving a
         // trigger that would fire on some later completion nobody asked about.
         //
@@ -331,7 +316,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //    identity comes from the session itself (`model_id` + call name +
     //    provider fact + declared label).
     let (model, model_id, provider, model_display_name, tools_list, tags, info_parent) =
-        match http.get_session_info(&session_id).await {
+        match http.get_session_info(&request.session_id).await {
             Ok(info) => (
                 info.model,
                 info.model_id,
@@ -365,7 +350,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     let parent_session_id = created_parent.or(info_parent);
 
     Ok(RunOutput {
-        session_id,
+        session_id: request.session_id,
         parent_session_id,
         template_name,
         model,
@@ -375,8 +360,8 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         tools: tools_list,
         tags,
         workspace: resolved_workspace,
-        prompt: args.prompt,
-        attribution,
+        prompt: request.content,
+        attribution: request.origin_session_id,
         started_at,
         notify,
         notify_off,
@@ -526,22 +511,35 @@ mod tests {
 
     #[test]
     fn a_caller_session_reports_itself_as_the_origin() {
-        // 在 agent 的 shell 里（新建 / `-r` / 带 `--notify-*` / `--json` 都一样）。
+        let request = plan_send(
+            "target".into(),
+            "task".into(),
+            None,
+            Some("20261015-211837-sched".into()),
+        );
         assert_eq!(
-            plan_attribution(Some("20261015-211837-sched"), false),
-            Some("20261015-211837-sched".into())
+            request.origin_session_id.as_deref(),
+            Some("20261015-211837-sched")
         );
     }
 
     #[test]
-    fn answering_an_ask_reports_no_origin() {
-        // 答复正文原样交给工具（`ask_user` 逐行还原，Bash 确认可能就是一个 `y`）。
-        assert_eq!(plan_attribution(Some("parent-1"), true), None);
+    fn answering_an_ask_reports_origin() {
+        let request = plan_send(
+            "target".into(),
+            "y".into(),
+            Some("call-42".into()),
+            Some("parent-1".into()),
+        );
+        assert_eq!(request.origin_session_id.as_deref(), Some("parent-1"));
+        assert_eq!(request.tool_call_id.as_deref(), Some("call-42"));
+        assert_eq!(request.content, "y");
     }
 
     #[test]
     fn a_root_shell_reports_no_origin() {
-        assert_eq!(plan_attribution(None, false), None);
+        let request = plan_send("target".into(), "task".into(), None, None);
+        assert_eq!(request.origin_session_id, None);
     }
 
     /// 回执的两个字段各说各的事：`prompt` 是**请求的原文**，声明了谁发的由

@@ -20,8 +20,8 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
 
-use crate::protocol::MediaRef;
 use crate::protocol::is_media_id;
+use crate::protocol::{MediaRef, MessageSender};
 use crate::render::markdown::ComposedLines;
 use crate::render::markdown::ImageOpts;
 use crate::render::markdown::ImageShape;
@@ -41,7 +41,7 @@ pub(crate) const LEFT_INSET: u16 = 2;
 /// 气泡文本区比 cell 窄掉的列数：左内缩 + 右侧留白 1 列。
 pub(crate) const TEXT_WIDTH_SUB: u16 = LEFT_INSET + 1;
 
-/// 发送方标注行的箭头（`↳ from <sid>`）——一行 dim 小字，压在气泡内容之上。
+/// The arrow at the start of the dim sender label.
 pub(crate) const SENDER_ARROW: &str = "↳";
 
 /// 一条 user 消息的内容：正文 + 它携带的图片引用。
@@ -55,10 +55,8 @@ pub struct UserMessageBody {
     pub text: String,
     /// 消息携带的图片引用，按消息内顺序。
     pub media: Vec<MediaRef>,
-    /// 谁发的（`wing run` 声明的发送方会话 id）；`None` = 本会话自己的用户 / 未知。
-    ///
-    /// 只影响**标注**：渲染时在气泡内容的**第一行**（正文之上）加一行 dim
-    /// `↳ from <sid>`；正文一个字节都不改——后端把提示行写在模型请求里，不写进消息。
+    pub sender: Option<MessageSender>,
+    /// Source session, if known. Used only for the label above the message.
     pub origin_session_id: Option<String>,
 }
 
@@ -68,12 +66,12 @@ impl UserMessageBody {
         Self {
             text: text.into(),
             media,
-            origin_session_id: None,
+            ..Self::default()
         }
     }
 
-    /// 同一份正文，但声明了发送方（渲染时气泡内容的第一行多一条 `↳ from <sid>`）。
-    pub fn from_sender(mut self, origin: Option<String>) -> Self {
+    pub fn with_sender(mut self, sender: Option<MessageSender>, origin: Option<String>) -> Self {
+        self.sender = sender;
         self.origin_session_id = origin;
         self
     }
@@ -83,11 +81,25 @@ impl UserMessageBody {
         self.text.is_empty() && self.media.is_empty()
     }
 
-    /// 发送方标注行（`None` = 不标注）。
-    pub fn origin_label(&self) -> Option<String> {
-        self.origin_session_id
-            .as_ref()
-            .map(|origin| format!("{SENDER_ARROW} from {origin}"))
+    /// Sender label drawn above the message body.
+    pub fn sender_label(&self) -> Option<String> {
+        let origin = self.origin_session_id.as_deref();
+        let kind = match (self.sender, origin) {
+            (Some(MessageSender::User), _) | (None, None) => return None,
+            (None | Some(MessageSender::Agent), Some(origin)) => {
+                return Some(format!("{SENDER_ARROW} from {origin}"));
+            }
+            (Some(MessageSender::Agent), None) => "agent",
+            (Some(MessageSender::Wake), _) => "wake",
+            (Some(MessageSender::System), _) => "system",
+            (Some(MessageSender::Compaction), _) => "compaction",
+            (Some(MessageSender::Mixed), _) => "mixed",
+        };
+        Some(match origin {
+            // Internal wake delivery preserves the raw session ID on the wire.
+            Some(origin) => format!("{SENDER_ARROW} {kind} from {}", origin.escape_debug()),
+            None => format!("{SENDER_ARROW} {kind}"),
+        })
     }
 
     /// 显示文本：正文 + 每张图一行标签（**不含**发送方标注——那行由渲染层单独加，
@@ -102,21 +114,13 @@ impl UserMessageBody {
 
 impl From<&str> for UserMessageBody {
     fn from(text: &str) -> Self {
-        Self {
-            text: text.to_string(),
-            media: Vec::new(),
-            origin_session_id: None,
-        }
+        Self::new(text, Vec::new())
     }
 }
 
 impl From<String> for UserMessageBody {
     fn from(text: String) -> Self {
-        Self {
-            text,
-            media: Vec::new(),
-            origin_session_id: None,
-        }
+        Self::new(text, Vec::new())
     }
 }
 
@@ -179,7 +183,7 @@ pub(super) fn render_body(
     if !anchors || !images.is_enabled() {
         let mut lines = plain_lines(&body.label_text(), style);
         // 发送方标注（`↳ from <sid>`）：一行 dim 小字压在气泡内容之上。
-        if let Some(label) = body.origin_label() {
+        if let Some(label) = body.sender_label() {
             lines.insert(0, Line::from(Span::styled(label, label_style)));
         }
         return ComposedLines::plain(lines);
@@ -188,7 +192,7 @@ pub(super) fn render_body(
     let cell = images.cell_pixels();
 
     let mut lines = plain_lines(&body.text, style);
-    if let Some(label) = body.origin_label() {
+    if let Some(label) = body.sender_label() {
         // 先插标注再算图片锚点：`ImageSpan.line` 是数组下标，插在后面就全错位。
         lines.insert(0, Line::from(Span::styled(label, label_style)));
     }
@@ -329,14 +333,38 @@ mod tests {
         assert!(!composed.has_images(), "画不了就没有锚点");
     }
 
+    #[test]
+    fn sender_labels_show_kind_and_source_session() {
+        for (sender, origin, expected) in [
+            (Some(MessageSender::User), None, None),
+            (None, None, None),
+            (Some(MessageSender::Agent), None, Some("↳ agent")),
+            (Some(MessageSender::Wake), None, Some("↳ wake")),
+            (Some(MessageSender::System), None, Some("↳ system")),
+            (Some(MessageSender::Compaction), None, Some("↳ compaction")),
+            (Some(MessageSender::Mixed), None, Some("↳ mixed")),
+            (
+                Some(MessageSender::Wake),
+                Some("agent-\u{2028}\u{202e}\u{85}source"),
+                Some(r"↳ wake from agent-\u{2028}\u{202e}\u{85}source"),
+            ),
+        ] {
+            let body = UserMessageBody::from("body").with_sender(sender, origin.map(str::to_owned));
+            assert_eq!(body.sender_label().as_deref(), expected);
+            assert_eq!(body.text, "body");
+            assert_eq!(body.origin_session_id.as_deref(), origin);
+        }
+    }
+
     /// 发送方标注插在**正文之前**：图片锚点记的是"第几行"，插入后必须整体下移一行，
     /// 否则图块会盖到标注或错位一行（这条正是实现里那句注释的风险面）。
     #[test]
     fn a_labelled_message_shifts_its_picture_rows_by_one() {
         let plain = UserMessageBody::new("看这张", vec![media(1024, 768, 393_216)]);
-        let labelled = plain
-            .clone()
-            .from_sender(Some("20261015-211837-child".into()));
+        let labelled = plain.clone().with_sender(
+            Some(MessageSender::Agent),
+            Some("20261015-211837-child".into()),
+        );
 
         let plain_rows = render_body(
             &plain,

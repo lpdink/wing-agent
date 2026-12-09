@@ -1363,6 +1363,7 @@ fn accepted_event(origin_request_id: &str) -> WingEvent {
     WingEvent::UserMessageAccepted {
         content: String::new(),
         origin_request_id: origin_request_id.into(),
+        sender: None,
         meta: event_meta(),
     }
 }
@@ -1567,6 +1568,7 @@ fn committed_event(origin_request_id: &str, content: &str) -> WingEvent {
         origin_request_ids: vec![origin_request_id.into()],
         content: content.into(),
         media: Vec::new(),
+        sender: Some(crate::protocol::MessageSender::User),
         origin_session_id: None,
         meta: event_meta(),
     }
@@ -2854,6 +2856,7 @@ fn a_committed_message_from_another_session_is_labelled() {
         origin_request_ids: vec!["req-origin".into()],
         content: "done: all green".into(),
         media: Vec::new(),
+        sender: Some(crate::protocol::MessageSender::Agent),
         origin_session_id: Some("20261015-211837-child".into()),
         meta: event_meta(),
     });
@@ -2875,6 +2878,59 @@ fn a_committed_message_from_another_session_is_labelled() {
 
     let drawn = drawn_frame(&mut app);
     assert!(drawn.contains("↳ from 20261015-211837-child"), "{drawn}");
+}
+
+#[test]
+fn a_wake_message_keeps_its_label_through_live_events_and_snapshots() {
+    use serde_json::json;
+
+    let mut live = test_app();
+    live.clear_welcome();
+    let mut resumed = test_app();
+    resumed.clear_welcome();
+    let pending = json!({
+        "origin_request_id": "req-wake",
+        "content": "source session settled",
+        "media": [],
+        "sender": "wake",
+        "origin_session_id": "source",
+    });
+    live.handle_event(user_input_event("user_message_queued", pending.clone()));
+    resumed.handle_event(user_input_snapshot(json!([]), json!([pending])));
+    let label = "↳ wake from source";
+    for app in [&mut live, &mut resumed] {
+        assert_eq!(app.chat.pending.len(), 1);
+        let frame = drawn_frame(app);
+        assert!(frame.contains(label), "{frame}");
+    }
+
+    live.handle_event(user_input_event(
+        "user_message_committed",
+        json!({
+            "message_uuid": "wake-message",
+            "origin_request_ids": ["req-wake"],
+            "content": "source session settled",
+            "media": [],
+            "sender": "wake",
+            "origin_session_id": "source",
+        }),
+    ));
+    resumed.handle_event(user_input_snapshot(
+        json!([{
+            "role": "user",
+            "uuid": "wake-message",
+            "content": "source session settled",
+            "sender": "wake",
+            "origin_session_id": "source",
+        }]),
+        json!([]),
+    ));
+    for app in [&mut live, &mut resumed] {
+        assert!(app.chat.pending.is_empty());
+        let frame = drawn_frame(app);
+        assert_eq!(frame.matches(label).count(), 1, "{frame}");
+        assert!(frame.contains("source session settled"), "{frame}");
+    }
 }
 
 #[test]
