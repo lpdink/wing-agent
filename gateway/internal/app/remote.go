@@ -38,7 +38,7 @@ func (r *remoteTools) Attach(client *httpapi.Client) {
 func (r *remoteTools) Detach(client *httpapi.Client) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.remote.Drop(r.hosts[client], "WebSocket disconnected")
+	r.remote.Drop(r.hosts[client], "connection closed")
 	delete(r.hosts, client)
 }
 

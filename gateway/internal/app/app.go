@@ -223,9 +223,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 	a.wire = httpapi.New(httpapi.Options{
 		Host: policyHost, Version: options.Version, Commit: options.Commit, Started: started,
 		Origins: origins, Policy: func() httpapi.Policy { return a.state.Load().policy },
-		Shutdown: options.Shutdown, Sessions: a.services.Sessions, Middleware: a.serializeSettings,
+		Shutdown: options.Shutdown, Sessions: a.services.Sessions, HTTPMiddleware: a.serializeSettings,
 		RemoteTools: &remoteTools{remote: remote, log: logger, hosts: make(map[*httpapi.Client]*tools.Host)},
-		Terminals:   a.terminal,
+		Terminals:   a.terminal, SessionWorkspace: a.services.SessionWorkspace,
 		Register: func(router *httpapi.Router) {
 			a.register(router)
 			if a.services.Register != nil {
