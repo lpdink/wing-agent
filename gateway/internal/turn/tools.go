@@ -18,7 +18,16 @@ type toolCompletion struct {
 
 func executeTools(ctx context.Context, active *session.Turn, model string, binding Binding, calls []conversation.ToolCall) []conversation.Message {
 	completed := make(chan toolCompletion, len(calls))
+	launched := 0
 	for index, call := range calls {
+		if ctx.Err() != nil {
+			break
+		}
+		// Publish starts in model order, then let each tool run independently.
+		if err := active.Emit(ctx, "tool_call", fields{"tool_name": call.Name, "tool_args": call.Arguments, "tool_call_id": call.ID}); err != nil {
+			continue
+		}
+		launched++
 		go func() {
 			out, err := executeTool(ctx, active, binding, call)
 			completed <- toolCompletion{index, out, err}
@@ -26,7 +35,7 @@ func executeTools(ctx context.Context, active *session.Turn, model string, bindi
 	}
 	settlement := context.WithoutCancel(ctx)
 	messages := make([]conversation.Message, len(calls))
-	for range calls {
+	for range launched {
 		completion := <-completed
 		if completion.err != nil {
 			continue
@@ -47,9 +56,6 @@ func executeTools(ctx context.Context, active *session.Turn, model string, bindi
 
 func executeTool(ctx context.Context, active *session.Turn, binding Binding, call conversation.ToolCall) (tools.Result, error) {
 	if err := ctx.Err(); err != nil {
-		return tools.Result{}, err
-	}
-	if err := active.Emit(ctx, "tool_call", fields{"tool_name": call.Name, "tool_args": call.Arguments, "tool_call_id": call.ID}); err != nil {
 		return tools.Result{}, err
 	}
 	inv := binding.Invocation
