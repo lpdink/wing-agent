@@ -155,6 +155,10 @@ func (t *Turn) PrepareContext(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if t.compactionApplied {
+			t.compactionApplied = false
+			return nil
+		}
 		decision := st.compactDecision(nil)
 		if decision.ApplyPending {
 			pending := *st.pendingCompact
