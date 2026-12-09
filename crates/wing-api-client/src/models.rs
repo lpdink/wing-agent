@@ -208,10 +208,11 @@ pub struct SendMessageRequest {
     pub tool_call_id: Option<String>,
     /// Who is sending this (`WING_SESSION_ID` inside an agent's shell).
     ///
-    /// A **fact, not a rendering choice**: the body is sent verbatim; the
-    /// gateway stores the field on the message and decides how to tell the
-    /// model (one `[wing] comes from wing session: <sid>` line, prepended at
-    /// request serialization). Absent = "not a wing session" / unknown.
+    /// A **fact, not a rendering choice**: the body is sent verbatim. For inbox
+    /// messages the gateway stores the field on the message and prepends one
+    /// `[wing] comes from wing session: <sid>` line at request serialization;
+    /// targeted replies (`tool_call_id`) never enter history — their origin is
+    /// recorded in the audit trail. Absent = no sender declared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_session_id: Option<String>,
 }

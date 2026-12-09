@@ -2556,7 +2556,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
             "parent-1",
         ],
         &stub.home,
-        &[("WING_SESSION_ID", "caller")],
+        &[],
     )
     .await;
     assert_eq!(code, 0, "stderr: {stderr}");

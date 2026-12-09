@@ -253,9 +253,22 @@ pub fn session_id_from_env() -> Option<String> {
     parent_session_id(read_session_id_env())
 }
 
-/// Preserve the caller's exact ID when attributing a targeted reply.
-pub(super) fn feedback_caller_from_env() -> Option<String> {
+/// Preserve the caller's exact ID when declaring the sender (no trimming —
+/// session IDs may legally contain spaces).
+pub(crate) fn caller_id_from_env() -> Option<String> {
     checked_session_id(read_session_id_env())
+}
+
+/// The sender declaration for CLI sends (normal and targeted replies alike):
+/// the caller's exact ID, omitted with a warning when the gateway's
+/// single-line origin gate would reject it — the message itself still goes out.
+pub(crate) fn plan_attribution(caller: Option<String>) -> Option<String> {
+    let caller = caller?;
+    if crate::protocol::attribution::origin_requires_escaping(&caller) {
+        tracing::warn!(caller = ?caller, "caller ID cannot be sent as an origin on this gateway");
+        return None;
+    }
+    Some(caller)
 }
 
 fn read_session_id_env() -> Option<String> {
@@ -456,6 +469,22 @@ fn missing_tags<'a>(requested: &'a [String], actual: &[String]) -> Vec<&'a str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attribution_preserves_the_callers_exact_id() {
+        for caller in ["parent-1", " parent-1 ", " ", "会话-🧪"] {
+            let origin = plan_attribution(Some(caller.into()));
+            assert_eq!(origin.as_deref(), Some(caller));
+        }
+    }
+
+    #[test]
+    fn attribution_follows_the_gateway_single_line_rule() {
+        for caller in ["a\u{200d}b", "a\u{2028}b", "a\u{2029}b", "a\u{85}b"] {
+            assert_eq!(plan_attribution(Some(caller.into())), None);
+        }
+        assert_eq!(plan_attribution(None), None);
+    }
 
     #[test]
     fn missing_tags_reports_only_absent() {

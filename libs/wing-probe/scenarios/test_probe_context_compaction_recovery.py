@@ -399,6 +399,7 @@ async def test_tool_switch_during_manual_compact_aborts_the_compaction(
     assert len(new_records) == 1, after.describe()
     reminder = new_records[0]
     assert reminder["role"] == "user", reminder
+    assert reminder["sender"] == "system", reminder
     reminder_text = reminder["content"]
     assert reminder_text.startswith(
         "[System Reminder] Your available tools have changed."
@@ -408,8 +409,7 @@ async def test_tool_switch_during_manual_compact_aborts_the_compaction(
     assert "Bash (namespace: " not in reminder_text, reminder
     assert "Available tools (full schema):" in reminder_text, reminder
     assert all(
-        not (record.get("content") or "").startswith(COMPACT_PREFIX)
-        for record in after.active_chain()
+        record.get("sender") != "compaction" for record in after.active_chain()
     ), after.describe()
     assert after.aux("pending_compact") is None
     after.assert_chain_invariants()
@@ -487,8 +487,8 @@ async def test_corrupt_pending_compact_is_dropped_on_resume(probe: Probe) -> Non
     assert fourth.data["subtype"] == "success", fourth.data
     context = _streamed(probe, CORRUPT_MODEL)[-1].context()
     assert not any(
-        (message.content or "").startswith(COMPACT_PREFIX)
-        for message in context.messages
+        record.get("sender") == "compaction"
+        for record in probe.history(resumed).active_chain()
     ), context.describe()
     fresh = await wait_pending(probe, resumed)
     assert fresh_summary in fresh["compact_content"]

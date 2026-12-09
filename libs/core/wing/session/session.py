@@ -44,6 +44,8 @@ from wing.media import SUPPORTED_IMAGE_MIMES, MediaAccess
 from wing.schema import (
     NON_USER_TEXT_SENDERS,
     ChainNode,
+    HistoryMessage,
+    HistoryToolCall,
     MediaRef,
     Message,
     MessageSender,
@@ -77,14 +79,14 @@ if TYPE_CHECKING:
     from .template import AgentTemplate
 
 
-def serialize_message(msg: Message) -> dict:
-    """Message → 前端重放投影 dict。
+def serialize_message(msg: Message) -> HistoryMessage:
+    """Message → 前端重放投影（形状契约见 :class:`HistoryMessage`）。
 
     SyncSessionEvent.messages（已提交）与 uncommitted（未提交 assistant
     投影）共用此形状——前端经同一条 replay_messages 路径渲染。assistant 的
     content / reasoning_content / tool_calls 实时派生自 content_blocks。
     """
-    d: dict = {
+    d: HistoryMessage = {
         "role": msg.role,
         "content": msg.content or "",
         "uuid": msg.uuid,
@@ -94,15 +96,16 @@ def serialize_message(msg: Message) -> dict:
     if msg.reasoning_content:
         d["reasoning_content"] = msg.reasoning_content
     if msg.tool_calls:
-        d["tool_calls"] = [
+        calls: list[HistoryToolCall] = [
             {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
             for tc in msg.tool_calls
         ]
+        d["tool_calls"] = calls
     if msg.tool_call_id:
         d["tool_call_id"] = msg.tool_call_id
     if msg.media:
         # 引用式媒体（MediaRef 元数据），绝无 base64——字节在 SessionStore。
-        d["media"] = [ref.model_dump() for ref in msg.media]
+        d["media"] = list(msg.media)
     if msg.origin_session_id is not None:
         # 发送方事实（resume 路径）：前端据此在气泡上方标注谁发的。
         d["origin_session_id"] = msg.origin_session_id
@@ -726,10 +729,10 @@ class Session:
             model_display_name=binding.model_display_name,
         )
 
-    def serialize_messages(self) -> list[dict]:
+    def serialize_messages(self) -> list[HistoryMessage]:
         """投影活跃链消息，在最后一段上附加其轮次结果。"""
-        messages: list[dict] = []
-        anchor: dict | None = None
+        messages: list[HistoryMessage] = []
+        anchor: HistoryMessage | None = None
         for node in self._messages:
             if isinstance(node, Message):
                 message = serialize_message(node)

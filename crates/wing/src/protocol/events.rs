@@ -483,6 +483,9 @@ pub enum WingEvent {
         origin_request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender: Option<MessageSender>,
+        /// The source session of this input (independent of the batch merge).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_session_id: Option<String>,
         #[serde(flatten)]
         meta: EventMeta,
     },
@@ -1449,6 +1452,51 @@ mod tests {
                     wire.as_ref().filter(|value| !value.is_null())
                 );
             }
+        }
+    }
+
+    #[test]
+    fn user_message_events_round_trip_origin_independently_of_sender() {
+        use serde_json::json;
+
+        for kind in [
+            "user_message_queued",
+            "user_message_accepted",
+            "user_message_committed",
+        ] {
+            let frame = json!({
+                "type": kind,
+                "content": "body",
+                "origin_request_id": "req-42",
+                "origin_request_ids": ["req-42"],
+                "message_uuid": "msg",
+                "sender": "wake",
+                "origin_session_id": "source-session",
+                "created_at": "2025-01-01T00:00:00",
+                "request_id": "req-turn",
+            });
+            let event: WingEvent = serde_json::from_value(frame).unwrap();
+            let (sender, origin) = match &event {
+                WingEvent::UserMessageQueued { message, .. } => {
+                    (message.sender, message.origin_session_id.as_deref())
+                }
+                WingEvent::UserMessageAccepted {
+                    sender,
+                    origin_session_id,
+                    ..
+                } => (*sender, origin_session_id.as_deref()),
+                WingEvent::UserMessageCommitted {
+                    sender,
+                    origin_session_id,
+                    ..
+                } => (*sender, origin_session_id.as_deref()),
+                _ => panic!("unexpected event {event:?}"),
+            };
+            assert_eq!(sender, Some(MessageSender::Wake), "{kind}");
+            assert_eq!(origin, Some("source-session"), "{kind}");
+            let encoded = serde_json::to_value(event).unwrap();
+            assert_eq!(encoded["sender"], "wake", "{kind}");
+            assert_eq!(encoded["origin_session_id"], "source-session", "{kind}");
         }
     }
 

@@ -140,7 +140,9 @@ def _sync_session_wire_sample() -> bytes:
         created_at=datetime(2026, 9, 13, tzinfo=UTC),
         request_id="wire-req",
         uuid="wire-uuid",
-        messages=[{"role": "assistant", "content": '中🙂 "quote" \\ path'}],
+        messages=[
+            {"role": "assistant", "content": '中🙂 "quote" \\ path', "uuid": None}
+        ],
     )
     payload = json.dumps(wire_dump(event))
     with (

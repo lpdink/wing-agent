@@ -343,7 +343,7 @@ class UserMessageAcceptedEvent(WingEvent):
     origin_request_id: str = ""
     sender: MessageSender | None = None
     origin_session_id: str | None = None
-    """发送方会话 id（谁发的；None = 本会话自己 / 未知）。审计流水据此统计跨会话流量。"""
+    """发送方会话 id（谁发的；None = 未声明 / 未知）。审计流水保留它；流量聚合按 sender_kind。"""
 
 
 class DiffContentEvent(WingEvent):

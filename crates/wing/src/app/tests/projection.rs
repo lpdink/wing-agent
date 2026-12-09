@@ -1364,6 +1364,7 @@ fn accepted_event(origin_request_id: &str) -> WingEvent {
         content: String::new(),
         origin_request_id: origin_request_id.into(),
         sender: None,
+        origin_session_id: None,
         meta: event_meta(),
     }
 }

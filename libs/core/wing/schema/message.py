@@ -3,7 +3,16 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Annotated, Any, Callable, Literal, Union, get_args
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Literal,
+    NotRequired,
+    TypedDict,
+    Union,
+    get_args,
+)
 
 from pydantic import (
     BaseModel,
@@ -123,6 +132,42 @@ def validate_message_sender(sender: MessageSender | None) -> None:
         return
     if not isinstance(sender, str) or sender not in _MESSAGE_SENDERS:
         raise ValueError(f"invalid message sender: {sender!r}")
+
+
+class HistoryToolCall(TypedDict):
+    """历史条目里 tool_calls 的元素（assistant 派生值的出网子集）。"""
+
+    id: str
+    name: str
+    arguments: dict
+
+
+class HistoryTurnResult(TypedDict):
+    """历史条目附加的轮次收口摘要（serialize_messages 挂在段末消息上）。"""
+
+    is_error: bool
+    duration_ms: int
+
+
+class HistoryMessage(TypedDict):
+    """前端重放的历史条目——``serialize_message`` 的输出形状，HTTP 历史与 WS
+    快照共用，生成 schema 由它声明（含 sender 值域与可缺席性）。
+
+    与存储模型 ``Message`` 分开：这是出网投影——content 恒为字符串、assistant
+    的派生值已展开、缺席键不写。入站请求体没有 sender（发送方由后端推导/盖章）。
+    """
+
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str
+    uuid: str | None
+    ts: NotRequired[str]
+    reasoning_content: NotRequired[str]
+    tool_calls: NotRequired[list[HistoryToolCall]]
+    tool_call_id: NotRequired[str]
+    media: NotRequired[list[MediaRef]]
+    origin_session_id: NotRequired[str]
+    sender: NotRequired[MessageSender]
+    turn_result: NotRequired[HistoryTurnResult]
 
 
 class Message(ChainNode):

@@ -191,7 +191,8 @@ class TestDayDimension:
             assert row["human_messages"] == row["user_messages"] == 0
             assert report["totals"]["human_messages"] == 1
 
-    def test_directed_reply_alone_counts_a_session_but_no_accepted_inputs(self) -> None:
+    def test_directed_reply_rows_do_not_count_as_usage_activity(self) -> None:
+        """定向答复行只进审计：不产生会话 / 日期桶，也不把 data_since 往前拉。"""
         AuditRecorder().record_user_message(
             "reply-only",
             created_at=local_time(YESTERDAY),
@@ -199,21 +200,24 @@ class TestDayDimension:
             sender="user",
             tool_call_id="ask",
         )
-        seed_user_message("ordinary", local_time(TODAY))
-        day = YESTERDAY.isoformat()
-        scoped = _report(since="all", group_by="session", session_id="reply-only")
-        assert scoped["range"] == {"since": day, "until": UNTIL, "data_since": day}
-        row = _row_by_key(scoped, "reply-only")
-        for bucket in (row, scoped["totals"]):
-            assert (
-                bucket["sessions"],
-                bucket["user_messages"],
-                bucket["human_messages"],
-            ) == (1, 0, 0)
+        AuditRecorder().record_user_message(
+            "ordinary",
+            created_at=local_time(TODAY),
+            origin_session_id=None,
+            sender="user",
+            tool_call_id=None,
+        )
+        today = TODAY.isoformat()
+        report = _report(since="all", group_by="session")
+        assert report["range"]["data_since"] == today
+        assert report["totals"]["sessions"] == 1
+        assert report["totals"]["user_messages"] == 1
+        assert report["totals"]["human_messages"] == 1
+        assert [row["key"] for row in report["rows"]] == ["ordinary"]
 
-        report = _report(since=day, until=day)
-        assert report["totals"] == Measures(sessions=1).wire()
-        assert _row_by_key(report, day)["sessions"] == 1
+        yesterday = YESTERDAY.isoformat()
+        day_report = _report(since=yesterday, until=yesterday)
+        assert day_report["totals"] == Measures().wire()
 
     def test_rows_sum_to_totals_except_sessions(self) -> None:
         """可加度量行和 == totals（TOTAL 行可对账的前提）。

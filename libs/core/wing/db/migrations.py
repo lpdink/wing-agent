@@ -194,7 +194,9 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (
         5,
         """
-        -- 记录可归属的来源会话；没有来源会话或早期流水时为 NULL。
+        -- 用户消息流水带上发送方（谁发的）：`wing run` 在 agent 的 shell 里声明
+        -- origin_session_id，人工消息 / 存量行为 NULL。只为将来的「Agent 与 Agent
+        -- 之间」流量统计留列，现有聚合一个都不读它。
         ALTER TABLE audit_user_message ADD COLUMN origin_session_id TEXT;
         """,
     ),
@@ -223,7 +225,8 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
     (
         7,
         """
-        -- sender_kind 记录发送方种类；tool_call_id 仅由定向 Ask 答复填写。
+        -- sender_kind 记录发送方种类（origin_session_id 为 NULL 不再等于人工）；
+        -- tool_call_id 仅由定向 Ask 答复填写，用量聚合只读它为 NULL 的行。
         ALTER TABLE audit_user_message ADD COLUMN sender_kind TEXT;
         ALTER TABLE audit_user_message ADD COLUMN tool_call_id TEXT;
         """,

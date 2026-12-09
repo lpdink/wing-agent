@@ -60,6 +60,8 @@ def message(
     usage: dict[str, Any] | None = None,
     unzip: str | None = None,
     boundary: str | None = None,
+    sender: str | None = None,
+    origin: str | None = None,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "role": role,
@@ -71,6 +73,10 @@ def message(
         record["unzip_last_uuid"] = unzip
     if boundary is not None:
         record["usage_boundary_uuid"] = boundary
+    if sender is not None:
+        record["sender"] = sender
+    if origin is not None:
+        record["origin_session_id"] = origin
     if role == "assistant":
         blocks: list[dict[str, Any]] = []
         if reasoning:
@@ -202,7 +208,13 @@ def manual_compact_after(before: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     """手动 compact：整窗压成一条压缩节点 + runtime 的 compact_done 事件。"""
     return [
         *[dict(record) for record in before],
-        message("user", uuid="c1", content="[Compact] 摘要：进行中", unzip="a3"),
+        message(
+            "user",
+            uuid="c1",
+            content="[Compact] 摘要：进行中",
+            unzip="a3",
+            sender="compaction",
+        ),
         event("cd1", parent="c1", type_="compact_done", original_tokens=100),
     ]
 
@@ -213,7 +225,13 @@ def background_compact_after(
     """后台 apply：压缩 [u1..u2]，保留区 [a2, t1, a3] 换新 uuid 重链接。"""
     return [
         *[dict(record) for record in before],
-        message("user", uuid="c1", content="[Compact] 摘要：进行中", unzip="u2"),
+        message(
+            "user",
+            uuid="c1",
+            content="[Compact] 摘要：进行中",
+            unzip="u2",
+            sender="compaction",
+        ),
         *relink(relinked_tail(), parent="c1"),
     ]
 
@@ -478,6 +496,51 @@ def test_compact_transition_trailing_message_is_strict_by_default(
     assert "unexpected extra Message node" in str(excinfo.value)
     material = assert_compact_transition(before, after, allow_trailing=True)
     assert material["trailing_uuids"] == ["cd1", "n1"]
+
+
+def test_compact_transition_requires_sender_on_the_node_and_the_tail(
+    tmp_path: Path,
+) -> None:
+    """压缩节点必须盖 sender；保留区重链接必须携带 sender / origin。"""
+    before_records = [
+        message("user", uuid="u1", content="任务开始"),
+        message("assistant", uuid="a1", parent="u1", content="收到"),
+        message(
+            "user",
+            uuid="u2",
+            parent="a1",
+            content="agent words",
+            sender="agent",
+            origin="sched",
+        ),
+    ]
+    node = message(
+        "user", uuid="c1", content="[Compact] 摘要", unzip="a1", sender="compaction"
+    )
+    kept = message(
+        "user", uuid="x1", content="agent words", sender="agent", origin="sched"
+    )
+    write_session(tmp_path, "s1", before_records)
+    before = view_of(tmp_path, "s1")
+    write_session(tmp_path, "s1", [*before_records, node, *relink([kept], parent="c1")])
+    assert_compact_transition(before, view_of(tmp_path, "s1"))
+
+    # 节点缺 sender → 失败。
+    bare_node = message("user", uuid="c1", content="[Compact] 摘要", unzip="a1")
+    write_session(
+        tmp_path, "s1", [*before_records, bare_node, *relink([kept], parent="c1")]
+    )
+    with pytest.raises(HistoryAssertionError) as excinfo:
+        assert_compact_transition(before, view_of(tmp_path, "s1"))
+    assert "sender must be 'compaction'" in str(excinfo.value)
+
+    # 保留区丢 sender / origin → 失败。
+    dropped = message("user", uuid="x1", content="agent words")
+    write_session(
+        tmp_path, "s1", [*before_records, node, *relink([dropped], parent="c1")]
+    )
+    with pytest.raises(HistoryAssertionError):
+        assert_compact_transition(before, view_of(tmp_path, "s1"))
 
 
 # ── rewind ──────────────────────────────────────────────────────

@@ -6,8 +6,9 @@
 //!   时，创建请求带上它；
 //! - `wing new` / `wing run` 请求带上它，且 `--json` 输出 = **读回**的 parent；
 //! - 环境里没有它（用户自己的 shell）= 根会话（请求不带字段、输出 null）；
-//! - 同一个 env 还让 `wing run` 在发送请求里**报告发送方**（`origin_session_id`，
-//!   回答 ask 除外）：正文一个字节都不改，回执里 `prompt` 与 `attribution` 分开说。
+//! - 同一个 env 还让 `wing run` 与 stdio 在发送请求里**报告发送方**
+//!   （`origin_session_id`，普通发送与回答 ask 同一条规则）：正文一个字节都不改，
+//!   回执里 `prompt` 与 `attribution` 分开说。
 //!
 //! 假网关复用 [`acp_harness::gateway`]（自包含），这里只补它依赖的两个最小 fixture；
 //! 子进程的环境设置走共享底座 [`e2e::wing_command`]（root shell 是缺省，要父会话就显式叠加）。
@@ -314,6 +315,57 @@ async fn wing_run_answering_an_ask_reports_origin() {
     }
 }
 
+/// 普通发送与回答 ask 同一条规则：caller 的**精确** ID（会话 id 合法地可含空格）。
+#[tokio::test(flavor = "multi_thread")]
+async fn wing_run_normal_send_preserves_the_exact_caller_id() {
+    for caller in [" child ", " "] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        gateway.add_resumable("target", None);
+
+        let (code, stdout, stderr) = e2e::run_wing_with_env(
+            &["run", "-r", "target", "-p", "agent input", "--json"],
+            home.path(),
+            &[("WING_SESSION_ID", caller)],
+        )
+        .await;
+        assert_eq!(code, 0, "stderr: {stderr}");
+
+        let sent = wait_send(&gateway).await;
+        assert_eq!(sent["content"], "agent input");
+        assert_eq!(sent["origin_session_id"], caller);
+        let printed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+        assert_eq!(printed["attribution"], caller);
+    }
+}
+
+/// stdio（`wing -p`）与 `wing run` 共用发送方声明：普通发送与定向答复都报 caller。
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_sends_report_the_caller_like_wing_run() {
+    for tool_call_id in [None, Some("call_abc")] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        gateway.add_resumable("asking", None);
+
+        let mut args = vec!["-r", "asking", "-p", "y", "--output-format", "json"];
+        if let Some(id) = tool_call_id {
+            args.extend(["--tool-call-id", id]);
+        }
+        let mut child = spawn_wing(home.path(), &args, Some("sched"));
+
+        let sent = wait_send(&gateway).await;
+        assert_eq!(sent["session_id"], "asking");
+        assert_eq!(sent["content"], "y");
+        assert_eq!(sent["origin_session_id"], "sched");
+        assert_eq!(
+            sent.get("tool_call_id").and_then(|v| v.as_str()),
+            tool_call_id
+        );
+
+        let _ = child.kill().await;
+    }
+}
+
 /// 用户自己的 shell（没有 `WING_SESSION_ID`）→ 什么都不声明；文本输出也没有归属行。
 #[tokio::test(flavor = "multi_thread")]
 async fn wing_run_outside_an_agent_shell_declares_no_origin() {
@@ -345,7 +397,6 @@ async fn an_invalid_caller_env_declares_no_origin() {
         "a/b".to_string(),         // 路径分隔符
         "line\nbreak".to_string(), // 控制字符
         ".hidden".to_string(),     // 点开头（存储的点命名空间）
-        "   ".to_string(),         // 纯空白（trim 后为空）
         "x".repeat(129),           // 超过 128 字节
     ] {
         let (code, stdout, stderr) = e2e::run_wing_with_env(

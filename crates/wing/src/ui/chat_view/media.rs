@@ -88,7 +88,7 @@ impl UserMessageBody {
         let kind = match (self.sender, origin) {
             (Some(MessageSender::User), _) | (None, None) => return None,
             (None | Some(MessageSender::Agent), Some(origin)) => {
-                return Some(format!("{SENDER_ARROW} from {origin}"));
+                return Some(format!("{SENDER_ARROW} from {}", escape_origin(origin)));
             }
             (Some(MessageSender::Agent), None) => "agent",
             (Some(MessageSender::Wake), _) => "wake",
@@ -346,8 +346,14 @@ mod tests {
             (
                 Some(MessageSender::Wake),
                 Some("agent-\u{2028}\u{202e}\u{85}quo'te\"源"),
-                Some(r#"↳ wake from agent-\u{2028}\u{202e}\u{85}quo'te"源"#),
+                Some(r#"↳ wake from agent-\u2028\u202e\x85quo'te"源"#),
             ),
+            (
+                Some(MessageSender::Agent),
+                Some("a\u{200d}b"),
+                Some(r"↳ from a\u200db"),
+            ),
+            (None, Some("a\u{85}b"), Some(r"↳ from a\x85b")),
         ] {
             let body = UserMessageBody::from("body").with_sender(sender, origin.map(str::to_owned));
             assert_eq!(body.sender_label().as_deref(), expected);

@@ -27,11 +27,12 @@
 //!
 //! # Sender attribution (inside an agent's shell)
 //!
-//! A `wing run` issued from a session reports the caller as `origin_session_id`.
-//! Inbox messages carry it as metadata for display and model attribution.
-//! A `--tool-call-id` reply reports the caller when the gateway accepts its ID
-//! as a declared origin. Both routes send the prompt verbatim over HTTP. The
-//! receipt reports the declared caller separately from the requested prompt.
+//! A `wing run` issued from a session reports the caller as `origin_session_id`
+//! — both normal sends and `--tool-call-id` replies, with the caller's exact ID
+//! (no trimming). IDs the gateway's single-line origin gate would reject are
+//! omitted with a warning so the message still gets delivered. Both routes
+//! send the prompt verbatim over HTTP. The receipt reports the declared caller
+//! separately from the requested prompt.
 //!
 //! It is a **hint, not a credential**: any client can declare any well-formed
 //! session id, so a receiver should check lineage (`wing ps --parent`,
@@ -58,7 +59,6 @@ use wing_api_client::models::{AgentOverride, CreateSessionRequest, WakeCreateReq
 use super::args::RunArgs;
 use super::common;
 use super::wake;
-use crate::protocol::attribution::origin_requires_escaping;
 
 /// Output of `wing run`.
 #[derive(Serialize)]
@@ -139,16 +139,6 @@ fn plan_notify(
         Some(target) => NotifyPlan::Register(target.to_string()),
         None => NotifyPlan::Off("off (no parent session)".to_string()),
     }
-}
-
-fn plan_feedback_attribution(caller: Option<String>) -> Option<String> {
-    let caller = caller?;
-    // The gateway applies its single-line origin check before routing feedback.
-    if origin_requires_escaping(&caller) {
-        tracing::warn!(caller = ?caller, "caller ID cannot be sent as an origin on this gateway");
-        return None;
-    }
-    Some(caller)
 }
 
 /// Entry point for `wing run`.
@@ -252,8 +242,13 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //    lose the only notification we care about. Failures are warnings —
     //    notify is a soft mechanism (same posture as lineage), and an explicit
     //    `--notify-to` mistake is reported verbatim rather than swallowed.
-    let parent = common::session_id_from_env();
     let answering = args.tool_call_id.is_some();
+    // Trimmed parent feeds the wake target only; attribution keeps the raw ID.
+    let parent = if answering {
+        None
+    } else {
+        common::session_id_from_env()
+    };
     // `created` 决定 send 失败时能不能撤：只有**本次新建**的那一行才是我们的东西。
     let mut created_by_us = false;
     let (notify, notify_off) = match plan_notify(
@@ -282,16 +277,12 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //
     //    Inside an agent's shell the request also reports who is sending
     //    (`origin_session_id`); the prompt itself is sent as given.
-    let attribution = if answering {
-        plan_feedback_attribution(common::feedback_caller_from_env())
-    } else {
-        parent
-    };
+    let attribution = common::plan_attribution(common::caller_id_from_env());
     if let Err(e) = http
         .send_message(
             &session_id,
             &args.prompt,
-            args.tool_call_id,
+            args.tool_call_id.clone(),
             attribution.clone(),
         )
         .await
@@ -508,22 +499,6 @@ mod tests {
             plan_notify(false, true, Some("other"), Some("parent-1")),
             NotifyPlan::Off(_)
         ));
-    }
-
-    #[test]
-    fn answering_an_ask_reports_origin() {
-        for caller in ["parent-1", " parent-1 ", " ", "会话-🧪"] {
-            let origin = plan_feedback_attribution(Some(caller.into()));
-            assert_eq!(origin.as_deref(), Some(caller));
-        }
-    }
-
-    #[test]
-    fn feedback_origin_follows_the_gateway_single_line_rule() {
-        for caller in ["a\u{200d}b", "a\u{2028}b", "a\u{2029}b", "a\u{85}b"] {
-            assert_eq!(plan_feedback_attribution(Some(caller.into())), None);
-        }
-        assert_eq!(plan_feedback_attribution(None), None);
     }
 
     /// 回执的两个字段各说各的事：`prompt` 是**请求的原文**，声明了谁发的由

@@ -38,7 +38,14 @@ from wing.event import (
 from wing.provider import RequestOptions
 from wing.provider.base import ModelProvider
 from wing.provider.pool import get_provider
-from wing.schema import CacheProbe, MediaRef, Message, MessageSender, Tool
+from wing.schema import (
+    CacheProbe,
+    HistoryMessage,
+    MediaRef,
+    Message,
+    MessageSender,
+    Tool,
+)
 from wing.telemetry.errors import record_error
 
 from .diagnostics import _worker_frames
@@ -357,8 +364,8 @@ class WingAgent:
     def tool_execution_timings(self) -> dict[str, ToolExecutionTiming]:
         return self._executor.tool_execution_timings()
 
-    def uncommitted_message(self) -> dict | None:
-        """未提交的 assistant Message 投影（单个 Message 形状 dict | None）。
+    def uncommitted_message(self) -> HistoryMessage | None:
+        """未提交的 assistant Message 投影（单个历史条目形状，见 HistoryMessage）。
 
         按需快照当前一轮的 provider accumulator（未提交内容的唯一权威），
         取**已终结**块组装为 assistant Message 再投影为前端重放形状——与
