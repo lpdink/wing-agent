@@ -7,7 +7,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/settings/resourcepath"
 )
@@ -166,15 +165,9 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	if update.Workspace != nil {
 		meta.Workspace, b.workspace = copyPtr(update.Workspace), *update.Workspace
 	}
-	if update.Tools != nil {
-		if err := st.changeTools(&b, meta.Tools); err != nil {
-			return Snapshot{}, err
-		}
-	}
-	if err := st.saveMetadata(meta); err != nil {
+	if err := st.commitBinding(meta, b, update.Tools != nil); err != nil {
 		return Snapshot{}, err
 	}
-	m.binding = b
 	if update.Agent != nil {
 		st.clearPending()
 	}
@@ -227,19 +220,5 @@ func (s *Service) ReloadResources(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
-}
-
-func (st *state) recordToolChange(b *binding, declarations conversation.Declarations, reminder *conversation.Message) error {
-	if reminder != nil {
-		plan, err := st.chain.PlanAppend([]conversation.Node{{Message: reminder}}, messageID, stamp(time.Now()))
-		if err != nil {
-			return err
-		}
-		if err := st.record(plan); err != nil {
-			return err
-		}
-	}
-	b.declarations = declarations
 	return nil
 }
