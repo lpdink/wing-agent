@@ -405,7 +405,7 @@ class TestBuildCompactNode:
         interval = [_node("old summary", "original ask"), _user("later ask")]
         assert parse_last_user_slot(build_compact_node(interval, "s")) == "later ask"
 
-    @pytest.mark.parametrize("sender", ["wake", "system", "compaction"])
+    @pytest.mark.parametrize("sender", ["wake", "system", "compaction", "mixed"])
     def test_machine_text_does_not_fill_the_slot(self, sender):
         machine = _user("machine text", sender)
         interval = [_user("please fix the parser"), _reply("ok"), machine]
@@ -428,7 +428,7 @@ class TestBuildCompactNode:
         interval = [Message(role="user", content="")]
         assert build_compact_node(interval, "s") == "[Compact] s"
 
-    @pytest.mark.parametrize("sender", ["user", "agent", "mixed", None])
+    @pytest.mark.parametrize("sender", ["user", "agent", None])
     @pytest.mark.parametrize("prefix", ["[Compact]", "[System Reminder]", "[wing]"])
     def test_sender_allows_quoting_original_text_with_any_prefix(self, sender, prefix):
         text = f"{prefix} original text"

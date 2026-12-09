@@ -224,17 +224,16 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 /// session id 的字节上限——与后端闸门 `common.utils.SESSION_ID_MAX_BYTES` 同值。
 const SESSION_ID_MAX_BYTES: usize = 128;
 
-/// 命令是不是在某个会话的 shell 里跑的：`WING_SESSION_ID` **在场且非空白**即可（值是否
+/// 命令是不是在某个会话的 shell 里跑的：`WING_SESSION_ID` **在场且非空**即可（值是否
 /// 像一个 id 不由它判）。
 ///
 /// 这一个问题只决定**输出形状**——读者是不是 agent（表格去边框）。谁的会话 id、值是否
 /// 可用是另一个问题（[`session_id_from_env`]），两者刻意分开：形状不需要一个能用的 id，
-/// 而一个坏值也不该让输出退回人类形状。两者共享一条边界：空白值等于没设（与
-/// [`session_id_from_env`] 的 trim-后判空同一条纪律），所以不会出现「人类 shell 里因为
-/// `export WING_SESSION_ID=` 静默去边框」。
+/// 而一个坏值也不该让输出退回人类形状。两者共享一条边界：空值等于没设，所以不会出现
+/// 「人类 shell 里因为 `export WING_SESSION_ID=` 静默去边框」；空白但非空的值是合法
+/// 会话 id（网关放行），形状与归属一致地按 agent 对待。
 pub fn in_agent_shell() -> bool {
-    std::env::var_os("WING_SESSION_ID")
-        .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+    std::env::var_os("WING_SESSION_ID").is_some_and(|value| !value.to_string_lossy().is_empty())
 }
 
 /// The session id of the shell this command runs in (`WING_SESSION_ID`), read
@@ -242,7 +241,8 @@ pub fn in_agent_shell() -> bool {
 /// CLI invocation that runs inside a session knows *which* session that is.
 ///
 /// 每个消费面各自解释这个值，读法只有这一份：血缘（新建会话的父）、唤醒目标、
-/// `wing ps` 的「读者自己那一行」。
+/// 发送方归属、`wing ps` 的「读者自己那一行」。值**原样**保留（不 trim——会话 id
+/// 合法地可含首尾空格，trim 会让血缘与归属指向两个不同的 id）。
 ///
 /// The env is a **soft signal**: absent (`None`) means "the user's own shell"
 /// → a root session / no reader row; a malformed value is dropped with a
@@ -250,12 +250,6 @@ pub fn in_agent_shell() -> bool {
 /// `is_valid_session_id` (a bad value would be a 400 there anyway) — this
 /// side just fails earlier and leaves a trace.
 pub fn session_id_from_env() -> Option<String> {
-    parent_session_id(read_session_id_env())
-}
-
-/// Preserve the caller's exact ID when declaring the sender (no trimming —
-/// session IDs may legally contain spaces).
-pub(crate) fn caller_id_from_env() -> Option<String> {
     checked_session_id(read_session_id_env())
 }
 
@@ -280,11 +274,6 @@ fn read_session_id_env() -> Option<String> {
             None
         }
     }
-}
-
-/// Normalize the environment value used for the parent and default wake target.
-fn parent_session_id(raw: Option<String>) -> Option<String> {
-    checked_session_id(raw.map(|value| value.trim().to_owned()))
 }
 
 /// Check the path and ASCII control-character rules shared by gateway session IDs.
@@ -498,36 +487,29 @@ mod tests {
     /// 合法 env 值原样带上；缺席（`None`）静默——两类合法形态。
     /// 卫生判据与后端闸门同口径：只防穿越与卫生，不限定 id 形态。
     #[test]
-    fn a_well_formed_parent_passes_through_verbatim() {
+    fn a_well_formed_caller_passes_through_verbatim() {
         for ok in [
             "20261015-211837-87e3fac2",
             "team-A_1.2", // 内部点、任意 Unicode 都放行（只防穿越与卫生）
             "会话-一",
+            "  sched  ", // 首尾空格是合法 id 的一部分：原样保留
+            " ",
             &"x".repeat(SESSION_ID_MAX_BYTES), // 上限本身是合法值（字节）
         ] {
             assert_eq!(
-                parent_session_id(Some(ok.to_string())).as_deref(),
+                checked_session_id(Some(ok.to_string())).as_deref(),
                 Some(ok),
                 "{ok:?} should pass"
             );
         }
-        assert_eq!(parent_session_id(None), None, "absent is silent");
+        assert_eq!(checked_session_id(None), None, "absent is silent");
     }
 
-    /// Parent and wake defaults use the trimmed shell value.
+    /// 控制字符（含首尾 tab / 换行）整条拒绝并留 warn——与后端闸门同口径。
     #[test]
-    fn the_gate_normalises_surrounding_whitespace_once() {
-        assert_eq!(
-            parent_session_id(Some("  sched  ".to_string())),
-            Some("sched".to_string())
-        );
-        // 首尾任何空白（含 tab / 换行）都 trim 掉；**内部**控制字符照旧被拒。
-        assert_eq!(
-            parent_session_id(Some("\t sched\n".to_string())),
-            Some("sched".to_string())
-        );
-        assert_eq!(parent_session_id(Some("sch\ted".to_string())), None);
-        assert_eq!(parent_session_id(Some("   ".to_string())), None);
+    fn control_characters_reject_the_whole_value() {
+        assert_eq!(checked_session_id(Some("\t sched\n".to_string())), None);
+        assert_eq!(checked_session_id(Some("sch\ted".to_string())), None);
     }
 
     #[test]
@@ -546,27 +528,27 @@ mod tests {
             too_long.as_str(),
         ] {
             assert_eq!(
-                parent_session_id(Some(bad.to_string())),
+                checked_session_id(Some(bad.to_string())),
                 None,
                 "{bad:?} must be dropped"
             );
         }
     }
 
-    /// 形状判据的边界：空白值等于没设（与身份闸门同一条纪律）。
+    /// 形状判据的边界：空值等于没设；空白但非空是合法会话 id，
+    /// 形状与归属一致地按 agent 对待。
     #[test]
-    fn a_blank_session_id_does_not_count_as_an_agent_shell() {
+    fn only_an_empty_session_id_counts_as_a_human_shell() {
         use std::ffi::OsStr;
-        let counts = |value: Option<&OsStr>| {
-            value.is_some_and(|value| !value.to_string_lossy().trim().is_empty())
-        };
+        let counts =
+            |value: Option<&OsStr>| value.is_some_and(|value| !value.to_string_lossy().is_empty());
         assert!(!counts(None));
         assert!(!counts(Some(OsStr::new(""))));
-        assert!(!counts(Some(OsStr::new("   "))));
+        assert!(counts(Some(OsStr::new("   "))));
         assert!(counts(Some(OsStr::new("20261015-211837-87e3fac2"))));
         assert!(
             counts(Some(OsStr::new("  sched  "))),
-            "非空白就够，好坏归身份闸门"
+            "非空就够，好坏归身份闸门"
         );
     }
 

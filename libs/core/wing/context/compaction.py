@@ -233,7 +233,8 @@ def _compact_block(tag: str, body: str) -> str:
 def _last_user_text(interval: list[Message]) -> str | None:
     """区间内最后一条可入槽的原话，按发送方及正文是否有文本筛选。
 
-    user、agent、mixed 与缺失 sender 的旧记录可入槽。跳过唤醒、系统提醒与压缩节点。
+    user、agent 与缺失 sender 的旧记录可入槽。跳过唤醒、系统提醒、压缩节点
+    与异源合并批（mixed 可能混有机器文本）。
     """
     for message in reversed(interval):
         if message.role != "user" or message.sender in NON_USER_TEXT_SENDERS:

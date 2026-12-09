@@ -113,8 +113,17 @@ class MediaRef(BaseModel):
 
 MessageSender = Literal["user", "agent", "wake", "system", "compaction", "mixed"]
 _MESSAGE_SENDERS = get_args(MessageSender)
-NON_USER_TEXT_SENDERS: tuple[MessageSender, ...] = ("wake", "system", "compaction")
-"""发送方种类中，正文不作为标题或压缩槽的用户原话。"""
+NON_USER_TEXT_SENDERS: tuple[MessageSender, ...] = (
+    "wake",
+    "system",
+    "compaction",
+    "mixed",
+)
+"""发送方种类中，正文不作为标题或压缩槽的用户原话。
+
+mixed 是异源合并批——可能混有 wake/system 的机器文本，整批排除，
+否则「机器文本不入槽、不做标题」在合并场景下不成立。
+"""
 
 
 def resolve_message_sender(
@@ -159,7 +168,7 @@ class HistoryMessage(TypedDict):
 
     role: Literal["system", "user", "assistant", "tool"]
     content: str
-    uuid: str | None
+    uuid: NotRequired[str | None]
     ts: NotRequired[str]
     reasoning_content: NotRequired[str]
     tool_calls: NotRequired[list[HistoryToolCall]]

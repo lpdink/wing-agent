@@ -538,7 +538,7 @@ class TestListSummaries:
         assert len(summaries) == 1
         assert summaries[0].first_user_message == "later text"
 
-    @pytest.mark.parametrize("sender", ["agent", "mixed", "user", None])
+    @pytest.mark.parametrize("sender", ["agent", "user", None])
     def test_title_uses_the_first_eligible_sender(self, store: SessionStore, sender):
         sid = _sid("first-eligible")
         store.save_metadata(sid, SessionMetadata(workspace="/ws"))
@@ -547,6 +547,7 @@ class TestListSummaries:
                 {"role": "user", "content": "wake envelope", "sender": "wake"},
                 {"role": "user", "content": "tools changed", "sender": "system"},
                 {"role": "user", "content": "summary", "sender": "compaction"},
+                {"role": "user", "content": "merged batch", "sender": "mixed"},
                 {
                     "role": "user",
                     "content": "[Compact] original text",

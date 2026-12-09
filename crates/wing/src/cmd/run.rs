@@ -135,7 +135,7 @@ fn plan_notify(
     if let Some(target) = notify_to.map(str::trim).filter(|value| !value.is_empty()) {
         return NotifyPlan::Register(target.to_string());
     }
-    match parent.map(str::trim).filter(|value| !value.is_empty()) {
+    match parent.filter(|value| !value.is_empty()) {
         Some(target) => NotifyPlan::Register(target.to_string()),
         None => NotifyPlan::Off("off (no parent session)".to_string()),
     }
@@ -243,12 +243,9 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //    notify is a soft mechanism (same posture as lineage), and an explicit
     //    `--notify-to` mistake is reported verbatim rather than swallowed.
     let answering = args.tool_call_id.is_some();
-    // Trimmed parent feeds the wake target only; attribution keeps the raw ID.
-    let parent = if answering {
-        None
-    } else {
-        common::session_id_from_env()
-    };
+    // One read of the caller env feeds both the wake target and attribution.
+    let caller = common::session_id_from_env();
+    let parent = if answering { None } else { caller.clone() };
     // `created` 决定 send 失败时能不能撤：只有**本次新建**的那一行才是我们的东西。
     let mut created_by_us = false;
     let (notify, notify_off) = match plan_notify(
@@ -277,7 +274,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //
     //    Inside an agent's shell the request also reports who is sending
     //    (`origin_session_id`); the prompt itself is sent as given.
-    let attribution = common::plan_attribution(common::caller_id_from_env());
+    let attribution = common::plan_attribution(caller);
     if let Err(e) = http
         .send_message(
             &session_id,
@@ -468,10 +465,19 @@ mod tests {
             plan_notify(false, false, None, None),
             NotifyPlan::Off("off (no parent session)".into())
         );
-        // 空白值等同于没给
+        // 显式 --notify-to 的空白值视作没给；parent 缺席 → off。
         assert_eq!(
-            plan_notify(false, false, Some("   "), Some("  ")),
+            plan_notify(false, false, Some("   "), None),
             NotifyPlan::Off("off (no parent session)".into())
+        );
+    }
+
+    #[test]
+    fn a_whitespace_parent_is_a_legal_wake_target() {
+        // 会话 id 合法地可含空格：env 读出的值原样当目标，不 trim。
+        assert_eq!(
+            plan_notify(false, false, None, Some("  ")),
+            NotifyPlan::Register("  ".into())
         );
     }
 

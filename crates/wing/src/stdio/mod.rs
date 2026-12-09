@@ -642,7 +642,7 @@ async fn run_resident_loop(
                         &text,
                         None,
                         crate::cmd::common::plan_attribution(
-                            crate::cmd::common::caller_id_from_env(),
+                            crate::cmd::common::session_id_from_env(),
                         ),
                     )
                     .await
@@ -816,7 +816,7 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
                 &session_id,
                 &prompt,
                 args.tool_call_id.clone(),
-                crate::cmd::common::plan_attribution(crate::cmd::common::caller_id_from_env()),
+                crate::cmd::common::plan_attribution(crate::cmd::common::session_id_from_env()),
             )
             .await
         {

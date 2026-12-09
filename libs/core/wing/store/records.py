@@ -26,7 +26,7 @@ def first_user_title(records: Iterator[dict[str, Any]]) -> str | None:
     """会话标题回退：第一条**非空文本** user 记录（截断 100 字符）；没有文本但有
     携带 media 的 user 记录时回退为 ``IMAGE_ONLY_TITLE``；两者都没有 → None。
 
-    跳过唤醒、系统提醒和压缩节点。跳过空 content 的 user 记录继续往后找——"图片先行"的会话不该因为第一条
+    跳过唤醒、系统提醒、压缩节点与异源合并批。跳过空 content 的 user 记录继续往后找——"图片先行"的会话不该因为第一条
     用户消息没有文本而在列表里无名。两个后端共用本函数（同一条规则只有一份实现）。
     """
     image_only = False

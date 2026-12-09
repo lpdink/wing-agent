@@ -368,7 +368,8 @@ pub enum Command {
         /// Breakdown dimension: day | model | session | tool | workspace | agent | origin.
         #[arg(long, value_name = "DIM")]
         by: Option<String>,
-        /// Heatmap metric: tokens | messages | calls | tools | sessions (dashboard only).
+        /// Heatmap metric: tokens | messages | human-messages | calls | tools | sessions
+        /// (dashboard only; human-messages counts inputs explicitly sent by a human).
         #[arg(long, value_name = "METRIC", default_value = "tokens")]
         metric: String,
         /// Scope every number to this session (and, with --tree, its descendants).
