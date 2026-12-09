@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -52,7 +53,15 @@ func EventPersists(kind string) bool {
 	return eventSchemas[kind].persist
 }
 
-var commonEventFields = eventFields(false, `created_at:s? request_id:s? session_id:s?`).fields
+func replaysEvent(kind string) bool {
+	switch kind {
+	case "ask", "ask_settled", "diff_content", "interrupted", "error", "compact_done":
+		return true
+	}
+	return false
+}
+
+var commonEventFields = eventFields(false, `created_at:d request_id:s session_id:s?`).fields
 
 var snapshotEvent = eventFields(false, `messages:[]o=[] uncommitted:o? uncommitted_tools:[]o=[] events:[]o=[] pending_user_messages:[]o status:idle|inactive|working|waiting turn_started_at:s? tool_execution_timings:o={} agent:o? name:s? draft:s? usage:o?`)
 
@@ -93,7 +102,12 @@ var eventSchemas = map[string]eventSchema{
 
 func decodeEvent(raw RawRecord) (Event, error) {
 	event := Event{Type: textField(raw, "type"), Timestamp: textField(raw, "ts")}
-	payload, err := normalizeEvent(event.Type, raw)
+	diskTime := event.Timestamp
+	if _, ok := normalizeEventTime(jsonString(diskTime)); !ok {
+		diskTime = "1970-01-01T00:00:00Z"
+	}
+	fields := eventDefaults(raw, diskTime, func() string { return requestID(textField(raw, "uuid")) })
+	payload, err := normalizeEvent(event.Type, fields)
 	if err != nil {
 		return Event{}, err
 	}
@@ -172,6 +186,10 @@ func normalizeEventValue(value json.RawMessage, kind string) (json.RawMessage, e
 		if parsed, ok := jsonBool(value); ok {
 			return fmt.Append(nil, parsed), nil
 		}
+	case "d":
+		if parsed, ok := normalizeEventTime(value); ok {
+			return jsonString(parsed), nil
+		}
 	case "f":
 		if parsed, ok := jsonFloat(value); ok {
 			return fmt.Append(nil, parsed), nil
@@ -184,6 +202,22 @@ func normalizeEventValue(value json.RawMessage, kind string) (json.RawMessage, e
 		}
 	}
 	return nil, invalid
+}
+
+func eventDefaults(payload RawRecord, timestamp string, newRequestID func() string) RawRecord {
+	fields := make(RawRecord, len(payload)+2)
+	maps.Copy(fields, payload)
+	if _, exists := fields["created_at"]; !exists {
+		fields["created_at"] = jsonString(timestamp)
+	}
+	if _, exists := fields["request_id"]; !exists {
+		fields["request_id"] = jsonString(newRequestID())
+	}
+	return fields
+}
+
+func requestID(uuid string) string {
+	return strings.ReplaceAll(uuid, "-", "")
 }
 
 func encodeEvent(event Event, timestamp string) (RawRecord, error) {

@@ -25,8 +25,10 @@ type parityFixture struct {
 		Skills []string `json:"skills_patterns"`
 	} `json:"resource_patterns"`
 	System, Append, Instruction, Response, Compact, Reminder string
-	ToolOld                                                  json.RawMessage `json:"tool_old"`
-	ToolNew                                                  json.RawMessage `json:"tool_new"`
+	ResourcesInfo                                            string                                    `json:"resources_info"`
+	EventPolicy                                              map[string]struct{ Persist, Replay bool } `json:"event_policy"`
+	ToolOld                                                  json.RawMessage                           `json:"tool_old"`
+	ToolNew                                                  json.RawMessage                           `json:"tool_new"`
 	Pending, Rewind, Branches                                json.RawMessage
 	ForkDraft                                                string `json:"fork_draft"`
 	RewindDraft                                              string `json:"rewind_draft"`
@@ -42,11 +44,8 @@ func TestPythonParity(t *testing.T) {
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	var rows []RawRecord
 	var nodes []Node
 	for _, record := range fixture.Rows {
-		row := rawRow(t, string(record))
-		rows = append(rows, row)
 		nodes = append(nodes, typedRow(t, string(record)))
 	}
 	t.Run("codec and replay", func(t *testing.T) {
@@ -61,6 +60,14 @@ func TestPythonParity(t *testing.T) {
 			}
 			assertEquivalentJSON(t, json.RawMessage(line), fixture.Canonical[i])
 		}
+		if len(eventSchemas) != len(fixture.EventPolicy) {
+			t.Fatalf("Go registered %d events, Python registered %d", len(eventSchemas), len(fixture.EventPolicy))
+		}
+		for kind, policy := range fixture.EventPolicy {
+			if _, ok := eventSchemas[kind]; !ok || EventPersists(kind) != policy.Persist || replaysEvent(kind) != policy.Replay {
+				t.Fatalf("event policy mismatch for %s", kind)
+			}
+		}
 		chain := NewChain(nodes)
 		replay, events := chain.Replay(map[string]bool{"q": true})
 		assertEquivalentJSON(t, replay, fixture.Replay)
@@ -74,7 +81,7 @@ func TestPythonParity(t *testing.T) {
 			{"m", "fork", fixture.ForkDraft, fixture.Fork},
 			{"current", "full", "", fixture.ForkCurrent},
 		} {
-			plan, err := PlanFork(slices.Values(rows), test.target, fixtureIDs(test.id))
+			plan, err := PlanFork(scanRows(fixture.Rows), test.target, fixtureIDs(test.id))
 			if err != nil || plan.Draft != test.draft || len(plan.MediaIDs) != 1 {
 				t.Fatalf("fork %q: draft=%q media=%v, %v", test.target, plan.Draft, plan.MediaIDs, err)
 			}
@@ -85,7 +92,7 @@ func TestPythonParity(t *testing.T) {
 		if err != nil || plan.Draft == nil || *plan.Draft != fixture.RewindDraft {
 			t.Fatalf("rewind: %+v, %v", plan, err)
 		}
-		records, err := plan.Records(fixtureTimestamp)
+		records, err := plan.Records()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +114,11 @@ func TestPythonParity(t *testing.T) {
 			}
 		}
 		t.Chdir(dir)
-		resources, warnings := LoadResources(ResourcePatterns{Rules: fixture.ResourcePatterns.Rules, Skills: fixture.ResourcePatterns.Skills})
+		patterns := ResourcePatterns{Rules: fixture.ResourcePatterns.Rules, Skills: fixture.ResourcePatterns.Skills}
+		resources, warnings := LoadResources(patterns)
+		if got := resources.Info(patterns); got != fixture.ResourcesInfo {
+			t.Fatalf("resources info = %q, want %q", got, fixture.ResourcesInfo)
+		}
 		if len(warnings) != 2 {
 			t.Fatalf("resource diagnostics: %v", warnings)
 		}
@@ -177,7 +188,7 @@ func TestPythonParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		records, err := plan.Records(fixtureTimestamp)
+		records, err := plan.Records()
 		if err != nil {
 			t.Fatal(err)
 		}
