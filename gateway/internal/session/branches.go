@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"syscall"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -184,7 +185,13 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 		if err != nil {
 			return ForkResult{}, err
 		}
-		node, err := conversation.DecodeNode(record)
+		// The storage writer drops the line delimiter. EncodeRecord already
+		// compacts nested JSON, so decode the same bytes that will be hydrated.
+		encoded, err := conversation.ParseRecord(line)
+		if err != nil {
+			return ForkResult{}, err
+		}
+		node, err := conversation.DecodeNode(encoded)
 		if err != nil {
 			return ForkResult{}, err
 		}
@@ -242,10 +249,11 @@ func (s *Service) checkForkID(id string, target Backend) error {
 	}
 	var other Backend = s.memory
 	if target == s.memory {
+		// Match live resolution when an inaccessible file root is a symlink loop.
 		other = s.options.File
 		if archive, ok := other.(fileArchive); ok {
 			key, err := archive.ResolveArchivedID(id)
-			if err != nil {
+			if err != nil && !errors.Is(err, syscall.ELOOP) {
 				return err
 			}
 			if key != "" {
@@ -255,7 +263,7 @@ func (s *Service) checkForkID(id string, target Backend) error {
 	}
 	if other != nil {
 		key, err := other.ResolveID(id)
-		if err != nil {
+		if err != nil && !errors.Is(err, syscall.ELOOP) {
 			return err
 		}
 		if key != "" {

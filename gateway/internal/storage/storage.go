@@ -3,6 +3,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,8 +110,15 @@ func validAux(data json.RawMessage) bool {
 }
 
 func prepareRecords(records []json.RawMessage) ([]json.RawMessage, error) {
+	return prepareRecordsContext(context.Background(), records)
+}
+
+func prepareRecordsContext(ctx context.Context, records []json.RawMessage) ([]json.RawMessage, error) {
 	prepared := make([]json.RawMessage, len(records))
 	for i, record := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		record = historyObject(record)
 		if record == nil || !validUnicodeEscapes(record) {
 			return nil, fmt.Errorf("history record %d: %w", i, ErrInvalidRecord)
@@ -121,5 +129,5 @@ func prepareRecords(records []json.RawMessage) ([]json.RawMessage, error) {
 		}
 		prepared[i] = line.Bytes()
 	}
-	return prepared, nil
+	return prepared, ctx.Err()
 }
