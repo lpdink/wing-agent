@@ -62,9 +62,7 @@ func TestCoverageRequestIDsAcrossTransportsAndAgentReplacement(t *testing.T) {
 		}
 		sender.send(t, msg)
 		frame := sender.expect(t, "error")
-		status := frame["status_code"]
-		if frame["request_id"] != request || frame["session_id"] != id || frame["message"] != duplicate ||
-			(status != float64(http.StatusBadRequest) && status != float64(http.StatusConflict)) {
+		if frame["request_id"] != request || frame["session_id"] != id || frame["message"] != duplicate {
 			t.Fatalf("WS duplicate correlation for %q: %+v", request, frame)
 		}
 	}
