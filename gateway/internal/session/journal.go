@@ -83,42 +83,62 @@ func (st *state) record(plan conversation.HistoryPlan) error {
 	return st.chain.Apply(plan)
 }
 
-func (st *state) persistEvent(event Event) (Event, error) {
-	record := event.Wire()
-	delete(record, "type")
-	node := conversation.Node{Event: &conversation.Event{Type: event.Type, Payload: record}}
-	plan, err := st.chain.PlanAppend([]conversation.Node{node}, messageID, event.CreatedAt)
-	if err == nil {
-		err = st.record(plan)
-	}
-	if err != nil {
-		return event, fmt.Errorf("persist %s: %w", event.Type, err)
-	}
-	event.UUID = plan.Tip()
-	committed, _ := st.chain.Find(event.UUID)
-	wire, err := committed.Event.Wire()
-	if err != nil {
-		return event, err
-	}
-	event.wire = wire
-	_ = json.Unmarshal(wire["request_id"], &event.RequestID)
-	_ = json.Unmarshal(wire["created_at"], &event.CreatedAt)
-	return event, nil
-}
-
-// publishRequired exposes a durable event only after storage confirms it.
-// Terminal recovery uses publish, which can still notify subscribers on error.
-func (st *state) publishRequired(event Event) error {
-	if st.managed != nil && conversation.EventPersists(event.Type) {
-		if st.writing {
-			return errCommitInFlight
+// persistEvents confirms the durable records in publication order. It only
+// replaces the live envelopes after the complete history plan has settled.
+func (st *state) persistEvents(events []Event) error {
+	var nodes []conversation.Node
+	var positions []int
+	for i, event := range events {
+		if event.wire != nil || !conversation.EventPersists(event.Type) {
+			continue
 		}
-		var err error
-		event, err = st.persistEvent(stampEvent(event))
+		payload := event.Wire()
+		delete(payload, "type")
+		nodes = append(nodes, conversation.Node{Event: &conversation.Event{
+			UUID: messageID(), Type: event.Type, Timestamp: event.CreatedAt, Payload: payload,
+		}})
+		positions = append(positions, i)
+	}
+	if len(nodes) == 0 {
+		return nil
+	}
+	plan, err := st.chain.PlanAppend(nodes, messageID, events[positions[0]].CreatedAt)
+	if err != nil {
+		return err
+	}
+	if err := st.record(plan); err != nil {
+		return err
+	}
+	for index, position := range positions {
+		event := &events[position]
+		event.UUID = nodes[index].Event.UUID
+		committed, _ := st.chain.Find(event.UUID)
+		wire, err := committed.Event.Wire()
 		if err != nil {
 			return err
 		}
+		event.wire = wire
+		_ = json.Unmarshal(wire["request_id"], &event.RequestID)
+		_ = json.Unmarshal(wire["created_at"], &event.CreatedAt)
 	}
-	st.publish(event)
+	return nil
+}
+
+// publishRequired exposes a durable event only after storage confirms it.
+// Recovery notifications still use publish when history cannot be written.
+func (st *state) publishRequired(event Event) error {
+	if st.managed == nil || !conversation.EventPersists(event.Type) {
+		st.publish(event)
+		return nil
+	}
+	if st.writing {
+		return errCommitInFlight
+	}
+	events := []Event{stampEvent(event)}
+	if err := st.persistEvents(events); err != nil {
+		return fmt.Errorf("persist %s: %w", event.Type, err)
+	}
+	st.lastActive = time.Now()
+	st.publishPrepared(events...)
 	return nil
 }
