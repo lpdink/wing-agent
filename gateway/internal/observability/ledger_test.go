@@ -369,18 +369,44 @@ func TestConcurrentAuditAndReport(t *testing.T) {
 	at := time.Now()
 	ledger, _ := openLedger(t, at)
 	ctx := t.Context()
-	var work sync.WaitGroup
-	for i := range 20 {
-		work.Go(func() {
-			ledger.RecordUserMessage(ctx, UserMessage{At: at, SessionID: fmt.Sprintf("session-%d", i)})
-			if _, err := ledger.Report(ctx, UsageQuery{Since: ptr("all")}, nil); err != nil {
-				t.Error(err)
-			}
-		})
+	ledger.dbFailure = func(kind string) { t.Errorf("unexpected database outcome: %s", kind) }
+	ledger.RecordLLMCall(ctx, LLMCall{Attribution: Attribution{At: at, SessionID: ptr("session-0")}, Model: "probe"})
+
+	projecting := make(chan struct{})
+	projectionReleased := make(chan struct{})
+	releaseProjection := sync.OnceFunc(func() { close(projectionReleased) })
+	defer releaseProjection()
+	type reportResult struct {
+		report UsageReport
+		err    error
 	}
-	work.Wait()
+	read := make(chan reportResult, 1)
+	go func() {
+		report, err := ledger.Report(ctx, UsageQuery{Since: ptr("all"), GroupBy: ptr(ByModel)}, func(_, _ string) *string {
+			// Model labels are resolved after the report releases its SQLite lease.
+			close(projecting)
+			<-projectionReleased
+			return nil
+		})
+		read <- reportResult{report: report, err: err}
+	}()
+	select {
+	case <-projecting:
+	case result := <-read:
+		t.Fatalf("report finished without reaching model projection: %+v, %v", result.report, result.err)
+	}
+
+	const sessions = 20
+	for i := range sessions {
+		ledger.RecordUserMessage(ctx, UserMessage{At: at, SessionID: fmt.Sprintf("session-%d", i)})
+	}
+	releaseProjection()
+	first := <-read
+	if first.err != nil || first.report.Totals.UserMessages != 0 || first.report.Totals.LLMCalls != 1 {
+		t.Fatalf("report in flight should retain its prior snapshot: %+v, %v", first.report, first.err)
+	}
 	report, err := ledger.Report(ctx, UsageQuery{Since: ptr("all")}, nil)
-	if err != nil || report.Totals.Sessions != 20 || report.Totals.UserMessages != 20 {
+	if err != nil || report.Totals.Sessions != sessions || report.Totals.UserMessages != sessions {
 		t.Fatalf("report = %+v, %v", report, err)
 	}
 }
