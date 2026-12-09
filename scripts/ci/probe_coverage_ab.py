@@ -15,6 +15,7 @@ Python 版本漂移；写进仓库的那份很快变成"没人知道它代表什
     # 离线自检（不建 worktree、不跑场景）
     uv run python scripts/ci/probe_coverage_ab.py --selftest
 
+CI 用 ``--measure-side`` 在各自的 runner 采集，再用 ``--from-artifacts`` 合成报告。
 两侧都跑**各自那一版**的 ``make test-probe-cov``（同一份命令行见 Makefile 的
 ``PROBE_PYTEST_ARGS``）：base 侧用的是自己那份场景集与网关。代价是"PR 新增场景"
 会同时出现在 head 的代码与场景里，收益是两侧都各自自洽（base 跑不动 head 的新场景）。
@@ -31,8 +32,8 @@ import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from coverage_report import python_packages
@@ -42,9 +43,6 @@ REPO_ROOT = HERE.parents[1]
 
 #: 两侧产物文件名（``make test-probe-cov`` 的 ``--out-json``）。
 ARTIFACT = "coverage-probe.json"
-#: 增量（改动行）判定：**复用单测增量门禁的同一份实现**，只是数据源换成集成覆盖率。
-#: 与门禁的区别只有一个：这里 ``--min 0``（不判定，只算数字）。
-PATCH_GATE = HERE / "patch_coverage.py"
 PATCH_ARTIFACT = "probe-patch.json"
 #: 基线侧 worktree 的落点（复用：同一 workdir 下重复跑只换 sha）。
 #: 必须与 `probe_coverage.py --data-dir`（单侧采集的临时目录，每轮整个 rmtree）**分开**：
@@ -234,7 +232,32 @@ def measure(side_dir: Path, artifact: Path) -> dict[str, Any]:
             "reason": f"no {ARTIFACT} (make exit status {status})",
         }
     data = json.loads(artifact.read_text(encoding="utf-8"))
-    return {"available": True, "normalized": normalize(data), "run_status": status}
+    return {"available": True, "coverage": data, "run_status": status}
+
+
+def require_head(head: dict[str, Any]) -> None:
+    if not head["available"]:
+        raise SystemExit(
+            f"head side produced no {ARTIFACT} ({head['reason']}) — "
+            "the probe coverage lane itself is broken"
+        )
+
+
+def write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+    )
+
+
+def patch_input(coverage: dict[str, Any], measured_tree: Path) -> dict[str, Any]:
+    """把 head 采集路径转成仓库相对路径，供另一 runner 上的 patch 门禁读取。"""
+    files: dict[str, Any] = {}
+    for name, entry in (coverage.get("files") or {}).items():
+        path = Path(name)
+        if path.is_relative_to(measured_tree):
+            name = path.relative_to(measured_tree).as_posix()
+        files[name] = entry
+    return {"files": files}
 
 
 def materialize_worktree(repo: Path, path: Path, sha: str) -> None:
@@ -275,8 +298,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=str(REPO_ROOT / DEFAULT_WORKDIR),
         help="scratch dir for the base worktree + raw artifacts",
     )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--measure-side", choices=("base", "head"), help="measure one side for CI"
+    )
+    modes.add_argument(
+        "--from-artifacts", type=Path, help="compare the two CI measurement JSON files"
+    )
     parser.add_argument(
-        "--out-json", help="comparison payload (required unless --selftest)"
+        "--out-json", type=Path, help="output payload (required unless --selftest)"
     )
     parser.add_argument(
         "--selftest", action="store_true", help="offline self-checks, nothing measured"
@@ -291,33 +321,61 @@ def main(argv: list[str] | None = None) -> int:
     if not args.out_json:
         raise SystemExit("--out-json is required (unless --selftest)")
 
-    repo = REPO_ROOT
     head_dir = Path(args.head_worktree).resolve()
     workdir = Path(args.workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     base_dir = workdir / "base"
-
     head_sha = git(head_dir, "rev-parse", args.head_ref)
-    base_sha = git(repo, "merge-base", args.base_ref, head_sha)
-    print(f"[probe-ab] base {args.base_ref} → {base_sha}", flush=True)
     print(f"[probe-ab] head {args.head_ref} → {head_sha}", flush=True)
 
     notes: list[str] = []
     if git(head_dir, "status", "--porcelain", "--untracked-files=no"):
         notes.append("head 工作区有未提交改动：head 侧数字对应工作区，不对应任何 sha")
-    materialize_worktree(repo, base_dir, base_sha)
+    head_artifact = head_dir / ARTIFACT
+    if args.measure_side == "head":
+        head = measure(head_dir, head_artifact)
+        require_head(head)
+        write_json(args.out_json, {"sha": head_sha, "worktree": str(head_dir), **head})
+        return 0
 
-    print("[probe-ab] measuring base side …", flush=True)
-    base = measure(base_dir, base_dir / ARTIFACT)
-    print("[probe-ab] measuring head side …", flush=True)
-    head = measure(head_dir, head_dir / ARTIFACT)
-    patch: dict[str, Any] | None = None
-
-    if not head["available"]:
-        raise SystemExit(
-            f"head side produced no {ARTIFACT} ({head['reason']}) — "
-            "the probe coverage lane itself is broken"
+    if args.from_artifacts:
+        base = json.loads(
+            (args.from_artifacts / "probe-coverage-base.json").read_text(
+                encoding="utf-8"
+            )
         )
+        head = json.loads(
+            (args.from_artifacts / "probe-coverage-head.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        if head["sha"] != head_sha or base["head_sha"] != head_sha:
+            raise SystemExit("coverage measurements do not match the checked-out head")
+        require_head(head)
+        base_sha = base["sha"]
+        base_ref = base["ref"]
+        if base["available"]:
+            materialize_worktree(REPO_ROOT, base_dir, base_sha)
+        head_artifact = workdir / ARTIFACT
+        write_json(head_artifact, patch_input(head["coverage"], Path(head["worktree"])))
+    else:
+        base_ref = args.base_ref
+        base_sha = git(REPO_ROOT, "merge-base", base_ref, head_sha)
+        print(f"[probe-ab] base {base_ref} → {base_sha}", flush=True)
+        materialize_worktree(REPO_ROOT, base_dir, base_sha)
+        print("[probe-ab] measuring base side …", flush=True)
+        base = measure(base_dir, base_dir / ARTIFACT)
+        if args.measure_side == "base":
+            write_json(
+                args.out_json,
+                {"sha": base_sha, "ref": base_ref, "head_sha": head_sha, **base},
+            )
+            return 0
+        print("[probe-ab] measuring head side …", flush=True)
+        head = measure(head_dir, head_artifact)
+        require_head(head)
+
+    patch: dict[str, Any] | None = None
     # 增量（改动行 ∩ 集成覆盖率）：head 侧的产物 + merge-base 的 diff。口径与单测
     # 增量门禁**完全一致**（复用 patch_coverage.py），差别只在数据源，以及本轮
     # `--min 0`（只算数字、不判定）。
@@ -328,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
             "--lang",
             "python",
             "--coverage",
-            str(head_dir / ARTIFACT),
+            str(head_artifact),
             "--base",
             base_sha,
             "--min",
@@ -360,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
                 "——数字可能不完整，见该侧日志"
             )
 
+    head_normalized = normalize(head["coverage"])
     if base["available"]:
 
         def same_text(rel: str) -> bool:
@@ -368,25 +427,24 @@ def main(argv: list[str] | None = None) -> int:
             after = source_lines(head_dir, rel)
             return before is not None and before == after
 
-        changes = diff(base["normalized"], head["normalized"], same_text=same_text)
+        base_normalized = normalize(base["coverage"])
+        changes = diff(base_normalized, head_normalized, same_text=same_text)
         base_payload: dict[str, Any] | None = {
             "sha": base_sha,
-            "ref": args.base_ref,
-            **base["normalized"],
+            "ref": base_ref,
+            **base_normalized,
         }
     else:
         changes = {}
         base_payload = None
     payload = {
         "base": base_payload,
-        "head": {"sha": head_sha, "ref": args.head_ref, **head["normalized"]},
+        "head": {"sha": head_sha, "ref": args.head_ref, **head_normalized},
         "changes": changes,
         "patch": patch,
         "notes": notes,
     }
-    Path(args.out_json).write_text(
-        json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
-    )
+    write_json(args.out_json, payload)
     print(f"[probe-ab] wrote {args.out_json}", flush=True)
     return 0
 
@@ -416,6 +474,27 @@ def _run_selftest() -> int:
     check(
         "relpath passes through json-relative keys",
         relpath("libs/core/wing/x.py") == "core/wing/x.py",
+    )
+    measured_tree = Path("/runner/head")
+    check(
+        "patch input is portable across runner worktrees",
+        patch_input(
+            {
+                "files": {
+                    "/runner/head/libs/core/wing/x.py": {"executed_lines": [3]},
+                    "libs/wing-sdk/wing_sdk/y.py": {"missing_lines": [4]},
+                    "/runner/head-other/z.py": {"executed_lines": [1]},
+                }
+            },
+            measured_tree,
+        )
+        == {
+            "files": {
+                "libs/core/wing/x.py": {"executed_lines": [3]},
+                "libs/wing-sdk/wing_sdk/y.py": {"missing_lines": [4]},
+                "/runner/head-other/z.py": {"executed_lines": [1]},
+            }
+        },
     )
 
     def side(executed: dict[str, list[int]], missing: dict[str, list[int]]) -> dict:

@@ -4,8 +4,7 @@ name: Probe Coverage
 #
 # 口径：采集 probe 运行期间的网关（wing）和客户端/远程工具宿主（wing_sdk）。
 # 与单测覆盖率分开报告。基线 = 与 PR 目标分支的
-# merge-base，两侧在同一个 job / 同一个 runner 镜像里各跑一遍场景集（覆盖率对
-# 「同一份代码 + 同一套场景」近确定性，不需要 perf 那套交错多轮）。
+# merge-base，两侧在独立的 ubuntu-latest runner 上并行各跑一遍全量场景集。
 #
 # 形状：独立 sticky comment（marker `<!-- wing-probe-coverage -->`），不与主覆盖率
 # 评论（`<!-- wing-coverage -->`）合并 —— 两者的口径与将来的门禁语义都不同。
@@ -101,21 +100,21 @@ jobs:
 
   # ── 两侧测量：merge-base worktree 与 PR head 各跑一遍 ────────────────
   measure:
-    name: Probe Coverage A/B
+    name: Probe Coverage (${{ matrix.side }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     needs: resolve
-    env:
-      # `uv run` 默认会重新同步、把显式跳过的 wing-cli（maturin/Rust）装回来；
-      # 与 ci.yml / perf.yml 同一约定。ab.py 自己会给两侧各做一次 --frozen 的 sync。
-      UV_NO_SYNC: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - name: Checkout PR head
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.head_sha }}
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.side == 'base' && '0' || '1' }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6
@@ -123,43 +122,49 @@ jobs:
           enable-cache: true
 
       - name: Install ripgrep
-        run: sudo apt-get update && sudo apt-get install -y ripgrep
+        run: |
+          set -euo pipefail
+          version=14.1.1
+          release="ripgrep-$version-x86_64-unknown-linux-musl"
+          checksum=4cf9f2741e6c465ffdb7c26f38056a59e2a2544b51f7cc128ef28337eeae4d8e
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --connect-timeout 10 \
+            --output "$release.tar.gz" \
+            "https://github.com/BurntSushi/ripgrep/releases/download/$version/$release.tar.gz"
+          printf '%s  %s\n' "$checksum" "$release.tar.gz" | sha256sum --check
+          tar -xzf "$release.tar.gz" "$release/rg"
+          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
 
-      # 采集链路与两个比对脚本的自检（纯 stdlib，不跑场景）：链路坏了要在这里红，
-      # 而不是产出一份"跑了但没数据"的评论。
       - name: Selftests (coverage plumbing)
+        if: matrix.side == 'head'
         run: |
           set -euo pipefail
           python3 scripts/ci/probe_coverage.py --selftest
           python3 scripts/ci/probe_coverage_ab.py --selftest
 
-      - name: Install dependencies
-        run: uv sync --frozen --no-install-package wing-cli
-
-      - name: Measure both sides
+      - name: Measure coverage
         env:
           BASE_REF: ${{ needs.resolve.outputs.base_ref }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          SIDE: ${{ matrix.side }}
         run: |
           set -euo pipefail
-          # fetch-depth: 0 已带上所有分支；这里只在 origin/<base> 缺席时补拉（幂等）。
-          if ! git rev-parse --verify --quiet "origin/$BASE_REF" >/dev/null; then
+          # 基线侧用完整历史计算一次 merge-base，并把该 sha 交给 report。
+          if [ "$SIDE" = base ] && ! git rev-parse --verify --quiet "origin/$BASE_REF" >/dev/null; then
             git fetch --no-tags origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
           fi
-          # ab.py 自己算 merge-base、物化 base worktree、两侧各跑一次 `make test-probe-cov`。
-          uv run python scripts/ci/probe_coverage_ab.py \
+          python3 scripts/ci/probe_coverage_ab.py \
+            --measure-side "$SIDE" \
             --base-ref "origin/$BASE_REF" \
-            --head-worktree "$GITHUB_WORKSPACE" \
             --workdir "$RUNNER_TEMP/probe-coverage" \
-            --out-json probe-coverage-ab.json
+            --out-json "probe-coverage-$SIDE.json"
 
-      - name: Upload comparison payload
-        if: always()
+      - name: Upload measurement
         uses: actions/upload-artifact@v4
         with:
-          name: probe-coverage-ab
-          path: probe-coverage-ab.json
-          if-no-files-found: warn
+          name: probe-coverage-side-${{ matrix.side }}
+          path: probe-coverage-${{ matrix.side }}.json
+          if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   # ── 渲染：独立 sticky comment（与主覆盖率评论互不影响）────────────────
@@ -176,17 +181,20 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - name: Checkout PR head (scripts only)
+      - name: Checkout PR head for comparison
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.head_sha }}
+          fetch-depth: 0
 
-      - name: Download comparison payload
+      - name: Download measurements
+        if: needs.measure.result == 'success'
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
-          name: probe-coverage-ab
+          pattern: probe-coverage-side-*
           path: artifacts
-          if-no-files-found: warn
+          merge-multiple: true
 
       - name: Compose the comment body
         id: compose
@@ -195,23 +203,38 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          if [ -f artifacts/probe-coverage-ab.json ]; then
+          if [ "$MEASURE_RESULT" = success ] &&
+            [ -f artifacts/probe-coverage-base.json ] &&
+            [ -f artifacts/probe-coverage-head.json ] &&
+            python3 scripts/ci/probe_coverage_ab.py \
+              --from-artifacts artifacts \
+              --workdir "$RUNNER_TEMP/probe-coverage" \
+              --out-json probe-coverage-ab.json &&
             python3 scripts/ci/probe_coverage_report.py \
-              --json artifacts/probe-coverage-ab.json \
+              --json probe-coverage-ab.json \
               --out-md comment.md \
-              --run-url "$RUN_URL"
+              --run-url "$RUN_URL" && [ -s comment.md ]; then
+            exit 0
           fi
-          if [ ! -s comment.md ]; then
-            {
-              printf '%s\n' '<!-- wing-probe-coverage -->' '' \
-                '### ❌ 集成覆盖率没有产出对比数据' \
-                '' \
-                "测量 job 结果：\`${MEASURE_RESULT}\` —— 两侧没有跑出可比的产物（基础设施故障）。" \
-                '' \
-                "[run 日志]($RUN_URL)"
-            } > comment.md
-            echo "measure_failed=true" >> "$GITHUB_OUTPUT"
-          fi
+          {
+            printf '%s\n' '<!-- wing-probe-coverage -->' '' \
+              '### ❌ 集成覆盖率没有产出对比数据' \
+              '' \
+              "测量 job 结果：\`${MEASURE_RESULT}\` —— 两侧没有跑出可比的产物（基础设施故障）。" \
+              '' \
+              "[run 日志]($RUN_URL)"
+          } > comment.md
+          echo "measure_failed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload comparison payload
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-coverage-ab
+          path: probe-coverage-ab.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
 
       - name: Upsert sticky PR comment
         if: needs.resolve.outputs.pr_number != '' && needs.resolve.outputs.is_fork != 'true'
