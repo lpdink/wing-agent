@@ -38,7 +38,7 @@ from wing.event import (
 from wing.provider import RequestOptions
 from wing.provider.base import ModelProvider
 from wing.provider.pool import get_provider
-from wing.schema import CacheProbe, MediaRef, Message, Tool
+from wing.schema import CacheProbe, MediaRef, Message, MessageSender, Tool
 from wing.telemetry.errors import record_error
 
 from .diagnostics import _worker_frames
@@ -527,6 +527,8 @@ class WingAgent:
         tool_call_id: str | None = None,
         media: list[MediaRef] | None = None,
         origin_session_id: str | None = None,
+        *,
+        sender: MessageSender | None = None,
     ) -> None:
         """接收用户消息或 feedback。media 非空时消息携带媒体引用（字节在存储）。
 
@@ -541,6 +543,7 @@ class WingAgent:
             tool_call_id,
             media=media,
             origin_session_id=origin_session_id,
+            sender=sender,
         )
         pending = item.pending_user_message() if item is not None else None
         if pending is not None:

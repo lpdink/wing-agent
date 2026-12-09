@@ -675,8 +675,16 @@ class TestDoCompactSlots:
         这条用例钉住现状，防止它被顺手改成另一副样子而无人察觉。
         """
         media = MediaRef(id="a" * 64, mime="image/png", bytes=3, width=1, height=1)
-        text_with_image = Message(role="user", content="look", media=[media])
-        image_only = Message(role="user", content="", media=[media])
+        text_with_image = Message(
+            role="user", content="look", media=[media], sender="user"
+        )
+        image_only = Message(
+            role="user",
+            content="",
+            media=[media],
+            sender="agent",
+            origin_session_id="source",
+        )
         cm = _make_cm(tmp_dir)
         cm.add_messages([text_with_image, image_only])
         provider, captured = _provider()
@@ -687,6 +695,8 @@ class TestDoCompactSlots:
         assert request[:-1] != [cm.system_prompt, text_with_image, image_only]
         assert [message.media for message in request[:-1]] == [None, None, None]
         assert request[2].content == COMPACT_IMAGE_MARKER
+        assert (request[1].sender, request[2].sender) == ("user", "agent")
+        assert request[2].origin_session_id == "source"
         # 投影只发生在请求副本上：原链消息（含媒体引用）零改动。
         assert text_with_image.media == [media]
         assert image_only.media == [media]

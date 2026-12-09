@@ -139,6 +139,10 @@ async def test_done_wake_reaches_the_parent(probe: Probe) -> None:
         within=20,
     )
     envelope = event.data["content"]
+    assert (event.data["sender"], event.data["origin_session_id"]) == (
+        "wake",
+        child.session_id,
+    )
     assert f"[wing] session {child.session_id} finished" in envelope, envelope
     assert "subtype=success" in envelope and "turns=" in envelope, envelope
     assert "Last message:\npatched the parser" in envelope, envelope
@@ -149,12 +153,19 @@ async def test_done_wake_reaches_the_parent(probe: Probe) -> None:
     parent_turn = await parent.watch.expect("turn_result", within=20)
     assert parent_turn.data["result"] == PARENT_ACK, parent_turn.data
 
-    # 落盘链：父会话历史里有一条以信封开头的 user 消息
-    messages = probe.history(parent).messages()
-    assert any(
-        message["role"] == "user" and "[wing] session" in (message.get("content") or "")
-        for message in messages
-    ), messages
+    (message,) = [
+        msg for msg in probe.history(parent).messages() if msg["role"] == "user"
+    ]
+    assert message["content"] == envelope
+    assert (message["sender"], message["origin_session_id"]) == (
+        "wake",
+        child.session_id,
+    )
+    (wire_message,) = probe.last_request(PARENT_MODEL).context().messages_of("user")
+    assert (
+        wire_message.content
+        == f"[wing] comes from wing session: {child.session_id}\n\n{envelope}"
+    )
 
     finished = await _wait_wake(probe, wake["id"], state="done")
     assert finished["fire_count"] == 1, finished

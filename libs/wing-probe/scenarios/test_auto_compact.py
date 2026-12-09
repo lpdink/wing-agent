@@ -145,6 +145,7 @@ def _assert_applied(
     # 落盘链：压缩节点（unzip 指向被压缩区末端）+ 重链接 tail（uuid 全新）。
     assert material["compact_uuid"] is not None
     compact_node = after.by_uuid[material["compact_uuid"]]
+    assert compact_node["sender"] == "compaction"
     assert compact_node["content"] == COMPACT_CONTENT, compact_node
     assert compact_node["unzip_last_uuid"] == material["unzip_last_uuid"]
     assert material["compressed_messages"] == 3, material
@@ -329,6 +330,7 @@ async def hold_delta(content):
                 "origin_request_id": queued_id,
                 "content": "still queued",
                 "media": [],
+                "sender": "user",
                 "origin_session_id": None,
             }
         ]

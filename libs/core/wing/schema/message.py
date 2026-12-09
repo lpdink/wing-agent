@@ -102,6 +102,9 @@ class MediaRef(BaseModel):
     ——客户端可控字符串，进响应、进 history、进界面，不能无界。"""
 
 
+MessageSender = Literal["user", "agent", "wake", "system", "compaction", "mixed"]
+
+
 class Message(ChainNode):
     role: Literal["system", "user", "assistant", "tool"]
     ts: str | None = None
@@ -115,13 +118,17 @@ class Message(ChainNode):
     当前两条链路使用：**user**（用户贴图，WS/HTTP 消息的 media 列表）与
     **tool**（ReadImage 读图结果）；assistant / system 不携带。None = 无媒体——
     落盘时 None 被自然剥除，无媒体消息的 history 记录与引入 media 之前完全一致。"""
-    origin_session_id: str | None = None
-    """发送方会话 id（谁发的：跨会话投递时由调用方声明，仅 user 消息携带）。
+    sender: MessageSender | None = None
+    """user 消息的发送方种类，与来源会话独立。旧记录缺席时读作 ``None``。
 
-    这是**事实**不是正文：它随消息落盘、随投影出网，正文一个字节都不改。表征只有
-    一处——模型请求序列化时前置一行 ``[wing] comes from wing session: <sid>``
-    （见 :mod:`wing.attribution`）。None = 来源未知（用户自己的 shell、旧记录、或
-    多条不同来源的输入被合并成一条）。"""
+    随消息落盘、随会话投影出网。模型请求序列化不读取此字段。
+    """
+    origin_session_id: str | None = None
+    """user 消息的来源会话 id，由跨会话调用方自述或由唤醒服务提供。
+
+    模型请求序列化时据此前置一行 ``[wing] comes from wing session: <sid>``
+    （见 :mod:`wing.attribution`）。None 表示没有可归于整条消息的来源会话。
+    """
     tool_call_id: str | None = None
     tool_success: bool | None = None
     """tool 消息的成功位：``True`` 正常返回；``False`` 失败或未执行（工具抛错 /
@@ -188,6 +195,7 @@ class Message(ChainNode):
         content_blocks: list[ContentBlock] | None = None,
         media: list[MediaRef] | None = None,
         origin_session_id: str | None = None,
+        sender: MessageSender | None = None,
         tool_calls: list[ToolCall] | None = None,
         tool_call_id: str | None = None,
         tool_success: bool | None = None,
@@ -215,6 +223,7 @@ class Message(ChainNode):
                 ("content_blocks", content_blocks),
                 ("media", media),
                 ("origin_session_id", origin_session_id),
+                ("sender", sender),
                 ("tool_calls", tool_calls),
                 ("tool_call_id", tool_call_id),
                 ("tool_success", tool_success),
@@ -258,6 +267,8 @@ class Message(ChainNode):
         tool_calls = data.pop("tool_calls", None)
 
         role = data.get("role")
+        if role != "user" and data.get("sender") is not None:
+            raise ValueError("only user messages carry sender")
         if role == "assistant":
             # 判据是「有没有给」（不是真值）：`content=""` / `tool_calls=[]`
             # 同样是旧形态的入参，不能被静默吞掉。

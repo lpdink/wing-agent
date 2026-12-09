@@ -78,7 +78,7 @@ def _for_summary(message: Message) -> Message:
     无媒体的消息原样返回（同一个对象——请求路径只读）；有媒体的浅拷贝，
     原链消息（含 uuid / media）零改动。``content`` 为空且有 media 的消息
     （user 贴图；正常链路 tool 消息恒有文本）重建为等价消息：正文换成短标记、
-    保留 role 与 tool_call_id（tool 消息在两条协议里都必须携带它）。
+    保留 role、tool_call_id 与发送方元数据。
     """
     if not message.media:
         return message
@@ -89,6 +89,7 @@ def _for_summary(message: Message) -> Message:
         content=COMPACT_IMAGE_MARKER,
         tool_call_id=message.tool_call_id,
         origin_session_id=message.origin_session_id,
+        sender=message.sender,
     )
 
 

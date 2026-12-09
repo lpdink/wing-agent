@@ -19,10 +19,13 @@ from unittest.mock import patch
 import pytest
 from _support import mock_generate
 from wing.event import (
+    PendingUserMessage,
+    SyncSessionEvent,
     TextEvent,
     TurnStartedEvent,
     UserMessageAcceptedEvent,
     UserMessageCommittedEvent,
+    wire_dump,
 )
 from wing.event_bus import event_bus
 from wing.schema import (
@@ -66,6 +69,14 @@ def _put(agent, content: str, request_id: str | None = None) -> None:
     agent._inbox._enqueue(
         Inbound(message=Message(role="user", content=content), request_id=request_id)
     )
+
+
+def test_absent_sender_is_omitted_from_nested_pending_message():
+    pending = PendingUserMessage(origin_request_id="req", content="message", media=[])
+    snapshot = SyncSessionEvent(
+        session_id="session", status="working", pending_user_messages=[pending]
+    )
+    assert "sender" not in wire_dump(snapshot)["pending_user_messages"][0]
 
 
 class TestTurnStartAcceptance:
@@ -144,6 +155,7 @@ class TestTurnStartAcceptance:
         assert len(committed) == 1
         assert committed[0].origin_request_ids == []
         assert committed[0].content == "internal-post"
+        assert "sender" not in wire_dump(committed[0])
 
 
 class TestSteerAcceptance:

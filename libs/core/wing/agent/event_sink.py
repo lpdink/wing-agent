@@ -61,7 +61,7 @@ from wing.request_context import get_request_context
 
 if TYPE_CHECKING:
     from wing.event import PendingUserMessage, WingEvent
-    from wing.schema import LLMUsage, MediaRef, Message, ToolCall
+    from wing.schema import LLMUsage, MediaRef, Message, MessageSender, ToolCall
 
 
 def _stamp_turn_duration(event: WingEvent) -> None:
@@ -204,6 +204,7 @@ class AgentEventSink:
                 content=pending.content,
                 media=pending.media,
                 origin_session_id=pending.origin_session_id,
+                sender=pending.sender,
             )
         )
 
@@ -219,6 +220,7 @@ class AgentEventSink:
                 content=message.content or "",
                 media=message.media or [],
                 origin_session_id=message.origin_session_id,
+                sender=message.sender,
             )
         )
 
@@ -231,12 +233,15 @@ class AgentEventSink:
         content: str,
         origin_request_id: str | None,
         origin_session_id: str | None = None,
+        *,
+        sender: MessageSender | None = None,
     ) -> None:
         self.emit(
             UserMessageAcceptedEvent(
                 content=content,
                 origin_request_id=origin_request_id or "",
                 origin_session_id=origin_session_id,
+                sender=sender,
             )
         )
 

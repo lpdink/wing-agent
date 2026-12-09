@@ -164,10 +164,15 @@ async def test_system_reminder_is_not_a_user_words_slot(probe: Probe) -> None:
     await session.set_tools(["Read"])
     reminder = probe.history(session).messages()[-1]
     assert reminder["role"] == "user", reminder
+    assert reminder["sender"] == "system"
+    assert (await session.get())["messages"][-1]["sender"] == "system"
     assert reminder["content"].startswith("[System Reminder]"), reminder
 
     await session.compact()
     await session.watch.expect("compact_done", within=15)
+    wire_messages = probe.last_request(REMINDER_MODEL).body["messages"]
+    assert any(message["content"] == reminder["content"] for message in wire_messages)
+    assert all("sender" not in message for message in wire_messages)
 
     content = probe.history(session).messages()[0]["content"]
     assert content == (

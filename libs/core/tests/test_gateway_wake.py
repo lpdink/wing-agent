@@ -51,7 +51,14 @@ class FakePorts:
         # 本组测试只看端点形状：所有会话都"已静默"，done 的静息判据一律放行。
         return False
 
-    async def deliver(self, *, session_id: str, content: str, request_id: str) -> None:
+    async def deliver(
+        self,
+        *,
+        session_id: str,
+        content: str,
+        request_id: str,
+        origin_session_id: str | None,
+    ) -> None:
         self.delivered.append((session_id, content, request_id))
 
 

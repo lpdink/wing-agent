@@ -125,6 +125,36 @@ class TestNonAssistantStorage:
         assert Message(role="user", content="ok", content_blocks=None).content == "ok"
 
 
+class TestSenderStorage:
+    @pytest.mark.parametrize(
+        "sender", ["user", "agent", "wake", "system", "compaction", "mixed"]
+    )
+    def test_user_sender_round_trips(self, sender):
+        record = {"role": "user", "content": "hello", "sender": sender}
+        message = Message.model_validate(record)
+        assert message.sender == sender
+        assert message.dump_for_history() == record
+        assert message.to_openai() == {"role": "user", "content": "hello"}
+
+    @pytest.mark.parametrize("role", ["assistant", "tool", "system"])
+    def test_non_user_sender_is_rejected(self, role):
+        with pytest.raises(ValueError, match="only user messages carry sender"):
+            Message(role=role, sender="wake")
+        with pytest.raises(ValueError, match="only user messages carry sender"):
+            Message.model_validate({"role": role, "sender": "wake"})
+        assert "sender" not in Message(role=role).dump_for_history()
+
+    def test_unknown_sender_kind_is_rejected(self):
+        with pytest.raises(ValueError, match="sender"):
+            Message.model_validate({"role": "user", "sender": "other"})
+
+    def test_missing_sender_stays_unknown_even_with_an_origin(self):
+        record = {"role": "user", "content": "hello", "origin_session_id": "origin"}
+        message = Message.model_validate(record)
+        assert message.sender is None
+        assert message.dump_for_history() == record
+
+
 class TestAssistantConstruction:
     def test_flat_args_rejected(self):
         """扁平内容入参一律拒绝：块数组是唯一存储（不猜、不重建）。"""

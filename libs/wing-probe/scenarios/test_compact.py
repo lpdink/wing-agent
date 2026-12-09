@@ -117,6 +117,8 @@ async def test_manual_compact_chain_shape(probe: Probe) -> None:
     compact_node = messages[0]
     assert compact_node["uuid"] == material["compact_uuid"]
     assert compact_node["role"] == "user", compact_node
+    assert compact_node["sender"] == "compaction"
+    assert (await session.get())["messages"][0]["sender"] == "compaction"
     assert compact_node["content"] == COMPACT_CONTENT, compact_node
     assert compact_node["content"].startswith("[Compact]"), compact_node
     assert "parent_uuid" not in compact_node or not compact_node["parent_uuid"]
@@ -203,6 +205,7 @@ async def test_request_after_compact(probe: Probe) -> None:
 
     # 被压缩区间的**消息**在其后的请求里彻底不出现；最后一条用户原话是唯一例外
     # ——它以 last-user 槽的形式留在节点正文里（这正是模板要保住的事实）。
+    assert all("sender" not in message for message in context.body["messages"])
     body = json.dumps(context.body, ensure_ascii=False)
     for compressed in ("reply one", "reply two"):
         assert compressed not in body, (compressed, context.describe())

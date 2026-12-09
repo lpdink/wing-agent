@@ -2,7 +2,8 @@
 """发送方归属（origin）：跨会话消息「谁发的」这个事实的唯一字面量与闸门。
 
 ``wing run`` 在 agent 的 shell 里（``WING_SESSION_ID`` 有值）把调用者会话 id 作为
-``origin_session_id`` 放进发送请求——**CLI 只报告事实**，怎么表征由后端决定：
+``origin_session_id`` 放进发送请求。会话型 wake 投递也携带触发源会话 id。归属行只看
+来源会话，独立于 ``Message.sender`` 记录的发送方种类：
 
 - 事实随消息落盘（``Message.origin_session_id``，见 ``history.jsonl``）；
 - 表征只有一个地方——**模型请求序列化**（``provider/{openai,anthropic}/serialize.py``）：
@@ -11,7 +12,7 @@
 - 收件方前端经 ``serialize_message``（resume）与 ``user_message_*`` 事件（live）看到同一个
   字段，自己决定怎么画（TUI：user 气泡里的第一行 dim 标注）。
 
-**提示，不是凭据**：字段由调用方自述，任何客户端都能填任意**合法形态**的 session id。据此
+**提示，不是凭据**：客户端可以自述任意**合法形态**的 session id。据此
 路由前应自行核对血缘（``wing ps --parent <sid>`` / ``wing info <sid>``）。与
 ``parent_session_id``、唤醒一样，它是软机制——唯一的硬约束是格式卫生
 （:func:`validate_origin_session_id`），因为它会进模型请求正文。

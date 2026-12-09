@@ -594,7 +594,7 @@ async def test_rewind_copy_keeps_the_sender_fact(probe: Probe) -> None:
 
     before = probe.history(session)
     origin_row = before.messages()[0]
-    assert origin_row["origin_session_id"] == caller, origin_row
+    assert (origin_row["origin_session_id"], origin_row["sender"]) == (caller, "agent")
     reply = before.messages()[1]
 
     await session.rewind(reply["uuid"])
@@ -602,7 +602,7 @@ async def test_rewind_copy_keeps_the_sender_fact(probe: Probe) -> None:
     copy = probe.history(session).active_chain()[-1]
     assert copy["role"] == "user", copy
     assert copy["content"] == "report back", copy
-    assert copy["origin_session_id"] == caller, copy
+    assert (copy["origin_session_id"], copy["sender"]) == (caller, "agent")
     # 与 `test_middle_rewind_chain_shape_and_draft` 同一判据（两个方向都钉）。
     assert set(copy) - {"usage_boundary_uuid"} <= set(origin_row), sorted(
         set(copy) - set(origin_row)

@@ -5,7 +5,7 @@
   - **创建**：校验（可解析的 source / target、非自指、spec 与 times 的合法组合）→ 落库 → 叫醒调度器；
   - **触发**：事件驱动（``TurnResultEvent`` / ``AskEvent``，**同步 handler 只投递 task**）与时间驱动
     （调度器到点调 :meth:`fire_timer`）；
-  - **投递**：``ports.deliver``（= ``runtime.post``，带新 ``request_id``）；失败一律 ``state=failed``
+  - **投递**：``ports.deliver``（新 ``request_id``，会话型带触发源 id）；失败一律 ``state=failed``
     + 一行 WARN，**异常绝不外溢**——唤醒失败永不影响 source 会话。
 
 不变量：
@@ -563,6 +563,9 @@ class WakeService:
                 session_id=trigger.target_session_id,
                 content=content,
                 request_id=uuid.uuid4().hex,
+                origin_session_id=(
+                    trigger.source_session_id if trigger.kind == KIND_SESSION else None
+                ),
             )
         except Exception as exc:
             if trigger.kind in KINDS:

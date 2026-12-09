@@ -41,7 +41,7 @@ from wing.event import (
 )
 from wing.event_bus import event_bus
 from wing.media import SUPPORTED_IMAGE_MIMES, MediaAccess
-from wing.schema import ChainNode, MediaRef, Message, Tool
+from wing.schema import ChainNode, MediaRef, Message, MessageSender, Tool
 from wing.store import (
     SessionMetadata,
     SessionStore,
@@ -98,6 +98,8 @@ def serialize_message(msg: Message) -> dict:
     if msg.origin_session_id is not None:
         # 发送方事实（resume 路径）：前端据此在气泡上方标注谁发的。
         d["origin_session_id"] = msg.origin_session_id
+    if msg.sender is not None:
+        d["sender"] = msg.sender
     return d
 
 
@@ -1324,6 +1326,8 @@ class Session:
         tool_call_id: str | None = None,
         media: list[MediaRef] | None = None,
         origin_session_id: str | None = None,
+        *,
+        sender: MessageSender | None = None,
     ) -> None:
         """投递用户消息。
 
@@ -1365,4 +1369,5 @@ class Session:
             tool_call_id=tool_call_id,
             media=media,
             origin_session_id=origin_session_id,
+            sender=sender,
         )

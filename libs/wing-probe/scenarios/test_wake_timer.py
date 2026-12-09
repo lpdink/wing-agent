@@ -85,6 +85,8 @@ async def test_timer_fires_and_cancel_does_not(probe: Probe) -> None:
         within=20,
     )
     envelope = _envelope_text(event)
+    assert event.data["sender"] == "wake"
+    assert "origin_session_id" not in event.data
     assert envelope == f"[wing] scheduled wake (in:1s, #1)\n\n{FIRE_PROMPT}", envelope
 
     done = await _wait_wake(probe, fired["id"], state="done")
@@ -102,13 +104,16 @@ async def test_timer_fires_and_cancel_does_not(probe: Probe) -> None:
 
     messages = probe.history(parent).messages()
     wake_messages = [
-        message["content"]
+        message
         for message in messages
         if message["role"] == "user"
         and "scheduled wake" in (message.get("content") or "")
     ]
     assert len(wake_messages) == 1, wake_messages
-    assert CANCELED_PROMPT not in wake_messages[0], wake_messages[0]
+    (message,) = wake_messages
+    assert CANCELED_PROMPT not in message["content"], message
+    assert message["sender"] == "wake"
+    assert "origin_session_id" not in message
 
 
 @pytest.mark.probe_env(models=[PARENT_MODEL])

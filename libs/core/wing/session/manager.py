@@ -47,7 +47,7 @@ from wing.event import (
 from wing.event_bus import event_bus
 from wing.commands import expand_prompt_command
 from wing.request_context import session_context
-from wing.schema import ChainNode, MediaRef, Message
+from wing.schema import ChainNode, MediaRef, Message, MessageSender
 from wing.store import (
     ArchivedSession,
     FileRef,
@@ -1578,6 +1578,8 @@ class SessionManager:
         tool_call_id: str | None = None,
         media: list[MediaRef] | None = None,
         origin_session_id: str | None = None,
+        *,
+        sender: MessageSender | None = None,
     ) -> None:
         """路由消息到指定 session。（内部方法，由 WingRuntime 调用）
 
@@ -1630,4 +1632,5 @@ class SessionManager:
             tool_call_id=tool_call_id,
             media=media,
             origin_session_id=origin_session_id,
+            sender=sender,
         )
