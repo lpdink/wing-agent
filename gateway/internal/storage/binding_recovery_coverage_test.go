@@ -68,7 +68,7 @@ func TestCoverageBindingDirectorySyncFailurePreservesCommitWitness(t *testing.T)
 		{"before any witness is installed", false, false, NotCommitted, false},
 		{"while only the staged metadata exists", true, false, NotCommitted, false},
 		{"after the intent is written", true, true, NotCommitted, true},
-		{"after metadata is published", false, true, Committed, false},
+		{"after metadata is published", false, true, Indeterminate, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := openFileStore(t)
@@ -98,11 +98,12 @@ func TestCoverageBindingDirectorySyncFailurePreservesCommitWitness(t *testing.T)
 				t.Fatalf("sync phase not exercised: failed=%t, result=%v, error=%v", failed, result, err)
 			}
 			refs, records := []string{"Read"}, []string{oldRecord}
-			if result == Committed {
-				must(t, err)
-				refs, records = []string{"Write"}, append(records, newRecord)
-			} else if !errors.Is(err, syncFault) {
+			if !errors.Is(err, syncFault) {
 				t.Fatalf("missing sync failure: %v", err)
+			}
+			if !tc.stage && tc.intent {
+				// A fresh owner can confirm the visible rename once sync recovers.
+				refs, records = []string{"Write"}, append(records, newRecord)
 			}
 			log.Seal()
 			fresh, err := NewFile(store.root)

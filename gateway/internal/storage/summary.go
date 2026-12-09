@@ -341,6 +341,9 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	if err != nil {
 		return nil, nil, 0, nil // an unreadable intent cannot establish a history boundary
 	}
+	if err := s.confirmBindingRead(id, dir.Name(), intent); err != nil {
+		return nil, nil, 0, nil // a publication without confirmed durability cannot be listed
+	}
 	if intent != nil && intent.staged {
 		offset, recovering = intent.previousSize, true
 	}

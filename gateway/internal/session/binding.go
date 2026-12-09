@@ -1,13 +1,16 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -57,16 +60,18 @@ type Execution struct {
 }
 
 type binding struct {
-	template     settings.AgentConfig
-	model        settings.ModelRef
-	limits       *conversation.CompactLimits
-	resources    conversation.Resources
-	tools        tools.Snapshot
-	executable   []conversation.ToolDeclaration
-	declarations conversation.Declarations
-	workspace    string
-	yolo         bool
-	steer        bool
+	pendingPublication   *pendingToolPublication
+	recoveredPublication bool
+	template             settings.AgentConfig
+	model                settings.ModelRef
+	limits               *conversation.CompactLimits
+	resources            conversation.Resources
+	tools                tools.Snapshot
+	executable           []conversation.ToolDeclaration
+	declarations         conversation.Declarations
+	workspace            string
+	yolo                 bool
+	steer                bool
 }
 
 func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, templateName *string, override Override, restore bool) (binding, error) {
@@ -294,13 +299,17 @@ func (t *Turn) Execution(ctx context.Context) (Execution, error) {
 		if st.active != t {
 			return Execution{}, ErrStaleTurn
 		}
+		if st.managed.binding.pendingPublication != nil {
+			return Execution{}, errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
+		}
 		return st.managed.binding.execution(st.managed), nil
 	})
 }
 
 func (s *Session) updateBinding(ctx context.Context, override Override, addTags []string) (Snapshot, error) {
 	return invoke(ctx, s, func(st *state) (Snapshot, error) {
-		if override.ModelID == nil && override.Tools == nil && override.Effort == nil && len(addTags) == 0 {
+		noUpdate := override.ModelID == nil && override.Tools == nil && override.Effort == nil && len(addTags) == 0
+		if noUpdate && st.managed.binding.pendingPublication == nil {
 			return st.snapshot(s.id), nil
 		}
 		if st.closing {
@@ -308,6 +317,12 @@ func (s *Session) updateBinding(ctx context.Context, override Override, addTags 
 		}
 		if st.replacing {
 			return Snapshot{}, ErrBusy
+		}
+		if err := st.confirmToolPublication(); err != nil {
+			return Snapshot{}, err
+		}
+		if noUpdate {
+			return st.snapshot(s.id), nil
 		}
 		cfg, err := st.managed.service.config()
 		if err != nil {
@@ -326,6 +341,43 @@ func (s *Session) updateBinding(ctx context.Context, override Override, addTags 
 		st.changed()
 		return st.snapshot(s.id), nil
 	})
+}
+
+type pendingToolPublication struct {
+	confirm func() error
+	plan    conversation.HistoryPlan
+	meta    storage.Metadata
+	next    binding
+}
+
+func (st *state) confirmToolPublication() error {
+	m := st.managed
+	pending := m.binding.pendingPublication
+	if pending == nil {
+		return nil
+	}
+	if st.writing {
+		return ErrBusy
+	}
+	if err := pending.confirm(); err != nil {
+		return errors.Join(ErrUncertainHistory, err)
+	}
+	if err := st.chain.Apply(pending.plan); err != nil {
+		return err
+	}
+	// Accounting can advance in memory while an existing turn is unwinding.
+	pending.meta.Usage = m.metadata.Usage
+	pending.meta.LastTurnEnd = m.metadata.LastTurnEnd
+	pending.meta.LastTurnSubtype = m.metadata.LastTurnSubtype
+	changedAgent := m.binding.template.Name != pending.next.template.Name
+	pending.next.recoveredPublication = true
+	m.metadata, m.binding = pending.meta, pending.next
+	if changedAgent {
+		st.clearPending()
+	}
+	st.refreshHistory("")
+	st.changed()
+	return nil
 }
 
 func (st *state) commitBinding(meta storage.Metadata, next binding, changeTools bool) error {
@@ -348,6 +400,19 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding) error {
 	if err := next.bindTools(m.service.options.Tools, meta.Tools, nil); err != nil {
 		return err
 	}
+	// A retry can arrive after the original reminder has just been confirmed.
+	if m.binding.recoveredPublication && next.template.Name == m.binding.template.Name &&
+		slices.EqualFunc(next.executable, m.binding.executable, func(a, b conversation.ToolDeclaration) bool {
+			return a.Namespace == b.Namespace && a.Name == b.Name && bytes.Equal(a.OpenAI, b.OpenAI)
+		}) {
+		next.declarations = m.binding.declarations
+		next.recoveredPublication = true
+		if reflect.DeepEqual(meta, m.metadata) {
+			return nil
+		}
+		return st.saveMetadata(meta)
+	}
+	next.recoveredPublication = false
 	declarations, reminder, err := next.declarations.PlanToolChange(st.chain.Window(), next.executable)
 	if err != nil {
 		return err
@@ -377,7 +442,13 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding) error {
 	if err != nil {
 		return err
 	}
-	if err := historyWriteError(committer.CommitBinding(meta, lines)); err != nil {
+	result, err := committer.CommitBinding(meta, lines)
+	if result == storage.Indeterminate && errors.Is(err, storage.ErrBindingUnconfirmed) {
+		if confirmer, ok := m.log.(interface{ ConfirmBinding() error }); ok {
+			m.binding.pendingPublication = &pendingToolPublication{confirm: confirmer.ConfirmBinding, plan: plan, meta: meta, next: *next}
+		}
+	}
+	if err := historyWriteError(result, err); err != nil {
 		return err
 	}
 	if err := st.chain.Apply(plan); err != nil {

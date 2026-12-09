@@ -253,3 +253,123 @@ func TestMemoryBindingCommit(t *testing.T) {
 	}
 	requireBinding(t, store, log, []string{"Write"}, oldRecord, newRecord)
 }
+
+func TestFileBindingPublicationSync(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		syncFailures  int
+		cleanupFailed bool
+	}{
+		{"first sync fails", 1, false},
+		{"sync keeps failing", 4, false},
+		{"only cleanup fails", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openFileStore(t)
+			must(t, store.SaveMetadata(bindingTestID, bindingMetadata("Read")))
+			log, err := store.OpenLog(bindingTestID)
+			must(t, err)
+			appendRecord(t, log, oldRecord)
+			dir := filepath.Join(store.root, bindingTestID)
+			syncFault := errors.New("directory sync failed after rename")
+			attempts := 0
+			store.syncBindingDir = func(path string) error {
+				state, err := liveBindingState(path)
+				if err != nil {
+					return err
+				}
+				if state != nil && !state.staged {
+					attempts++
+					if attempts <= tc.syncFailures {
+						return syncFault
+					}
+				}
+				return syncDirectory(path)
+			}
+			if tc.cleanupFailed {
+				store.unlinkBindingIntent = func(string) error { return fs.ErrPermission }
+			}
+			outcome, err := commitTestBinding(log, bindingMetadata("Read", "Write"), newRecord)
+			state, stateErr := liveBindingState(dir)
+			must(t, stateErr)
+			if tc.syncFailures > 1 {
+				if outcome != Indeterminate || attempts != 2 || !errors.Is(err, syncFault) || !errors.Is(err, ErrBindingUnconfirmed) {
+					t.Fatalf("unconfirmed rename = %v, %v after %d attempts", outcome, err, attempts)
+				}
+				if state == nil || state.staged {
+					t.Fatalf("visible rename lost its intent: %+v", state)
+				}
+				if meta, err := store.LoadMetadata(bindingTestID); meta != nil || !errors.Is(err, ErrRecoveryRequired) {
+					t.Fatalf("metadata exposed before live confirmation: %+v, %v", meta, err)
+				}
+				var yielded int
+				if err := log.Scan(func(json.RawMessage) bool { yielded++; return true }); yielded != 0 || !errors.Is(err, ErrRecoveryRequired) {
+					t.Fatalf("history exposed before live confirmation: %d, %v", yielded, err)
+				}
+				if result, err := commitTestBinding(log, bindingMetadata("Write"), laterRecord); result != Indeterminate || !errors.Is(err, ErrRecoveryRequired) || errors.Is(err, ErrBindingUnconfirmed) {
+					t.Fatalf("new transaction bypassed pending publication: %v, %v", result, err)
+				}
+				confirmer := log.(interface{ ConfirmBinding() error })
+				if err := confirmer.ConfirmBinding(); !errors.Is(err, syncFault) || attempts != 4 {
+					t.Fatalf("persistent retry = %v after %d attempts", err, attempts)
+				}
+				state, err = liveBindingState(dir)
+				must(t, err)
+				if state == nil || state.staged {
+					t.Fatalf("retry cleared unconfirmed intent: %+v", state)
+				}
+				must(t, confirmer.ConfirmBinding())
+			} else {
+				if outcome != Committed || err != nil || attempts != tc.syncFailures+1 {
+					t.Fatalf("confirmed rename = %v, %v after %d attempts", outcome, err, attempts)
+				}
+				if (state != nil) != tc.cleanupFailed {
+					t.Fatalf("unexpected intent after confirmed rename: %+v", state)
+				}
+			}
+			requireBinding(t, store, log, []string{"Read", "Write"}, oldRecord, newRecord)
+			log.Seal()
+			fresh, err := NewFile(store.root)
+			must(t, err)
+			reopened, err := fresh.OpenLog(bindingTestID)
+			must(t, err)
+			requireBinding(t, fresh, reopened, []string{"Read", "Write"}, oldRecord, newRecord)
+			requireBindingFilesCleared(t, dir)
+		})
+	}
+}
+
+func TestFileBindingColdPublicationRequiresSync(t *testing.T) {
+	store := openFileStore(t)
+	must(t, store.SaveMetadata(bindingTestID, bindingMetadata("Read")))
+	log, err := store.OpenLog(bindingTestID)
+	must(t, err)
+	appendRecord(t, log, oldRecord)
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFileBindingCrashWorker$")
+	child.Env = append(os.Environ(), "WING_BINDING_TEST_ROOT="+store.root, "WING_BINDING_TEST_PHASE=after-publish")
+	output, err := child.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 79 {
+		t.Fatalf("worker did not exit after the rename: %v\n%s", err, output)
+	}
+	fresh, err := NewFile(store.root)
+	must(t, err)
+	fault := errors.New("cold directory sync denied")
+	fresh.syncBindingDir = func(string) error { return fault }
+	reopened, err := fresh.OpenLog(bindingTestID)
+	must(t, err)
+	if meta, err := fresh.LoadMetadata(bindingTestID); meta != nil || !errors.Is(err, fault) {
+		t.Fatalf("cold metadata exposed before sync: %+v, %v", meta, err)
+	}
+	var yielded int
+	if err := reopened.Scan(func(json.RawMessage) bool { yielded++; return true }); yielded != 0 || !errors.Is(err, fault) {
+		t.Fatalf("cold history exposed before sync: %d, %v", yielded, err)
+	}
+	dir := filepath.Join(store.root, bindingTestID)
+	if _, err := os.Lstat(filepath.Join(dir, bindingIntentFile)); err != nil {
+		t.Fatalf("unconfirmed cold read removed the marker: %v", err)
+	}
+	fresh.syncBindingDir = syncDirectory
+	requireBinding(t, fresh, reopened, []string{"Read", "Write"}, oldRecord, newRecord)
+	requireBindingFilesCleared(t, dir)
+}
