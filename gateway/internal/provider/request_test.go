@@ -114,7 +114,7 @@ func TestRequestOptionPresenceAndAnthropicReplay(t *testing.T) {
 	call := provider.Call{Model: "m", Messages: messages, Thinking: ptr(false), SessionID: "ignored", ReasoningEffort: ptr("ignored"), ProbeCache: true}
 	req := prepare(t, client, call)
 	body := decodeBody(t, req)
-	if req.URL != "https://example.test/root/v1/messages" || req.Headers.Get("x-api-key") != "key" || req.Headers.Get("anthropic-version") != "custom" || req.Headers.Get("anthropic-beta") != "" || body["max_tokens"] != json.Number("7000") {
+	if req.URL != "https://example.test/root/v1/messages" || req.Headers.Get("x-api-key") != "key" || req.Headers.Get("anthropic-version") != "custom" || req.Headers.Get("User-Agent") != "python-httpx/0.29.0" || req.Headers.Get("anthropic-beta") != "" || body["max_tokens"] != json.Number("7000") {
 		t.Fatalf("request metadata %+v", req.Headers)
 	}
 	if _, ok := body["prompt_cache_key"]; ok {
@@ -236,5 +236,59 @@ func TestMediaBudgetAppliedBeforeReads(t *testing.T) {
 	body := string(prepare(t, client, call).Body)
 	if !strings.Contains(body, "per-image size limit") || !strings.Contains(body, "still in the session") || !strings.Contains(body, "AQID") || strings.Count(body, "cache_control") != 1 {
 		t.Fatalf("body %s", body)
+	}
+}
+
+func TestToolReplayPreservesExactDecimals(t *testing.T) {
+	for _, protocol := range []provider.Protocol{provider.OpenAI, provider.Anthropic} {
+		t.Run(string(protocol), func(t *testing.T) {
+			client := newClient(t, provider.Config{Protocol: protocol, BaseURL: "https://example.test"})
+			call := provider.Call{ProbeCache: true, Messages: []conversation.Message{
+				{Role: conversation.RoleAssistant, UUID: "assistant", Blocks: []conversation.Block{
+					{Type: conversation.BlockToolUse, ID: "call", Name: "Read", Input: json.RawMessage(`{"z":9007199254740993.0,"a":1.234567890123456789e1,"c":1e-5,"b":-0.0}`)},
+				}},
+			}}
+			prepared := prepare(t, client, call)
+			body := decodeBody(t, prepared)
+			msg := body["messages"].([]any)[0].(map[string]any)
+			if protocol == provider.OpenAI {
+				tool := msg["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
+				if tool["arguments"] != `{"z": 9007199254740993.0, "a": 1.234567890123456789e1, "c": 1e-05, "b": -0.0}` {
+					t.Errorf("OpenAI arguments %s", tool["arguments"])
+				}
+			} else {
+				input := msg["content"].([]any)[0].(map[string]any)["input"].(map[string]any)
+				if input["z"] != json.Number("9007199254740993.0") || input["a"] != json.Number("1.234567890123456789e1") {
+					t.Errorf("Anthropic input %+v", input)
+				}
+			}
+			if len(prepared.CacheSegments) != 2 || prepared.CacheSegments[1].Label != "history:assistant:assistant" {
+				t.Errorf("cache segments %+v", prepared.CacheSegments)
+			}
+		})
+	}
+}
+
+func TestPreparedCacheSourcesAreIndependent(t *testing.T) {
+	client := newClient(t, provider.Config{BaseURL: "https://example.test"})
+	source := &provider.CacheSource{Path: "/rule", Size: ptr(int64(2)), MTime: ptr("t1")}
+	call := provider.Call{ProbeCache: true, CacheParts: []provider.CacheSegment{provider.TextSegment("rules:/rule", "text", source)}}
+	prepared := prepare(t, client, call)
+	*prepared.CacheSegments[0].Src.Size = 7
+	*prepared.CacheSegments[0].Src.MTime = "t2"
+	prepared.CacheSegments[0].Src.Path = "/other"
+	if *source.Size != 2 || *source.MTime != "t1" || source.Path != "/rule" {
+		t.Fatalf("input source changed: %+v", source)
+	}
+}
+
+func TestOpenCodeUserAgentPreset(t *testing.T) {
+	client := newClient(t, provider.Config{BaseURL: "https://example.test", UserAgentPreset: "opencode"})
+	request := prepare(t, client, provider.Call{})
+	if !strings.HasPrefix(request.Headers.Get("User-Agent"), "opencode/1.3.17 (") || request.Headers.Get("X-DashScope-AuthType") != "" {
+		t.Fatalf("headers %+v", request.Headers)
+	}
+	if _, err := provider.New(provider.Config{BaseURL: "https://example.test", UserAgentPreset: "unknown"}); err == nil {
+		t.Fatal("unknown preset was accepted")
 	}
 }

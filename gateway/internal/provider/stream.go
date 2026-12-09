@@ -107,22 +107,24 @@ func (s *attemptState) tick() {
 	}
 }
 
-func (s *attemptState) streamUsage(prompt, completion, cached int64) *conversation.Usage {
+func (s *attemptState) streamUsage(prompt, completion, cached json.Number) *conversation.Usage {
 	elapsed := s.headerTime
-	var tps float64
+	var decodeElapsed time.Duration
 	if !s.firstToken.IsZero() {
 		elapsed = s.firstToken.Sub(s.started)
-		tps = decodeRate(completion, time.Since(s.firstToken))
+		decodeElapsed = time.Since(s.firstToken)
 	}
-	return s.makeUsage(prompt, completion, cached, elapsed, tps)
+	return s.makeUsage(prompt, completion, cached, elapsed, decodeElapsed)
 }
 
-func (s *attemptState) makeUsage(prompt, completion, cached int64, elapsed time.Duration, tps float64) *conversation.Usage {
-	return &conversation.Usage{
-		PromptTokens: prompt, CompletionTokens: completion, CachedTokens: cached,
+func (s *attemptState) makeUsage(prompt, completion, cached json.Number, elapsed, decodeElapsed time.Duration) *conversation.Usage {
+	usage := &conversation.Usage{
 		Model: s.model, RequestID: s.requestID, StopReason: s.stopReason,
-		FirstChunkRTMS: float64(elapsed) / float64(time.Millisecond), TokensPerSecond: tps,
+		FirstChunkRTMS: float64(elapsed) / float64(time.Millisecond),
 	}
+	usage.SetTokenCounts(prompt, completion, cached)
+	usage.TokensPerSecond = decodeRate(usage.CompletionTokens, decodeElapsed)
+	return usage
 }
 
 func decodeRate(count int64, elapsed time.Duration) float64 {
@@ -132,17 +134,13 @@ func decodeRate(count int64, elapsed time.Duration) float64 {
 	return 0
 }
 
-func hasTokens(usage *conversation.Usage) bool {
-	return usage.PromptTokens != 0 || usage.CompletionTokens != 0 || usage.CachedTokens != 0
-}
-
 func (s *attemptState) publish(frame Frame) Frame {
 	frame.Attempt = s.attempt
 	if frame.Usage != nil {
-		if hasTokens(frame.Usage) || s.usage == nil || !hasTokens(s.usage) {
+		if frame.Usage.HasTokenCounts() || s.usage == nil || !s.usage.HasTokenCounts() {
 			s.usage = frame.Usage
 		}
-		if hasTokens(frame.Usage) {
+		if frame.Usage.HasTokenCounts() {
 			frame.CacheSegments = cloneSegments(s.segments)
 		}
 		frame.Usage = cloneUsage(frame.Usage)
@@ -221,7 +219,7 @@ func (a *Accumulator) finishOpenAI() Frame {
 	defer a.mu.Unlock()
 	s := a.state
 	s.final = openAIBlocks(s.thinking.String(), s.text.String(), s.tools)
-	return s.publish(Frame{Blocks: s.final, Usage: s.streamUsage(0, 0, 0)})
+	return s.publish(Frame{Blocks: s.final, Usage: s.streamUsage("", "", "")})
 }
 
 func (a *Accumulator) nonStreaming(body []byte, elapsed time.Duration) (Frame, error) {

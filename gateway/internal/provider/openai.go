@@ -9,10 +9,10 @@ import (
 )
 
 type openAIUsage struct {
-	Prompt     int64 `json:"prompt_tokens"`
-	Completion int64 `json:"completion_tokens"`
+	Prompt     json.Number `json:"prompt_tokens"`
+	Completion json.Number `json:"completion_tokens"`
 	Details    struct {
-		Cached int64 `json:"cached_tokens"`
+		Cached json.Number `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 }
 
@@ -32,12 +32,8 @@ type openAIMessageData struct {
 }
 
 type openAIResponseData struct {
-	Choices []struct {
-		Message      *openAIMessageData
-		Delta        openAIMessageData
-		FinishReason *string `json:"finish_reason"`
-	}
-	Usage openAIUsage
+	Choices []json.RawMessage
+	Usage   openAIUsage
 }
 
 func openAIBlocks(thinking, text string, tools []conversation.Block) []conversation.Block {
@@ -58,7 +54,13 @@ func (s *attemptState) openAIEvent(data []byte) *Frame {
 	}
 	frame := Frame{}
 	if len(chunk.Choices) > 0 {
-		choice := chunk.Choices[0]
+		var choice struct {
+			Delta        openAIMessageData
+			FinishReason *string `json:"finish_reason"`
+		}
+		if json.Unmarshal(chunk.Choices[0], &choice) != nil {
+			return nil
+		}
 		delta := choice.Delta
 		frame.Text, frame.Thinking = delta.Content, delta.Reasoning
 		s.text.WriteString(delta.Content)
@@ -80,6 +82,9 @@ func (s *attemptState) openAIEvent(data []byte) *Frame {
 }
 
 func (s *attemptState) openAIToolDeltas(deltas []openAITool, isFinal bool, frame *Frame) {
+	if len(deltas) == 0 && !isFinal {
+		return
+	}
 	for _, delta := range deltas {
 		call := s.pending[delta.Index]
 		if call == nil {
@@ -116,11 +121,20 @@ func (s *attemptState) openAIResponse(data []byte, elapsed time.Duration) (Frame
 	if err := json.Unmarshal(data, &response); err != nil {
 		return Frame{}, err
 	}
-	if len(response.Choices) == 0 || response.Choices[0].Message == nil {
-		return Frame{}, fmt.Errorf("OpenAI response does not contain a choice with a message")
+	if len(response.Choices) == 0 {
+		return Frame{}, fmt.Errorf("OpenAI response does not contain a choice")
 	}
-	choice := response.Choices[0]
+	var choice struct {
+		Message      *openAIMessageData
+		FinishReason *string `json:"finish_reason"`
+	}
+	if err := json.Unmarshal(response.Choices[0], &choice); err != nil {
+		return Frame{}, err
+	}
 	msg := choice.Message
+	if msg == nil {
+		return Frame{}, fmt.Errorf("OpenAI response choice does not contain a message")
+	}
 	s.stopReason = choice.FinishReason
 	var tools []conversation.Block
 	for _, tool := range msg.Tools {
@@ -128,6 +142,6 @@ func (s *attemptState) openAIResponse(data []byte, elapsed time.Duration) (Frame
 	}
 	s.final = openAIBlocks(msg.Reasoning, msg.Content, tools)
 	u := response.Usage
-	usage := s.makeUsage(u.Prompt, u.Completion, u.Details.Cached, elapsed, decodeRate(u.Completion, elapsed))
+	usage := s.makeUsage(u.Prompt, u.Completion, u.Details.Cached, elapsed, elapsed)
 	return s.publish(Frame{Text: msg.Content, Thinking: msg.Reasoning, ToolCalls: tools, Blocks: s.final, Usage: usage}), nil
 }
