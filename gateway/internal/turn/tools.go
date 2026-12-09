@@ -1,0 +1,107 @@
+package turn
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/session"
+	"github.com/lpdink/wing-agent/gateway/internal/tools"
+)
+
+type toolCompletion struct {
+	index  int
+	result tools.Result
+	err    error
+}
+
+func executeTools(ctx context.Context, active *session.Turn, model string, binding Binding, calls []conversation.ToolCall) []conversation.Message {
+	completed := make(chan toolCompletion, len(calls))
+	for index, call := range calls {
+		go func() {
+			out, err := executeTool(ctx, active, binding, call)
+			completed <- toolCompletion{index, out, err}
+		}()
+	}
+	settlement := context.WithoutCancel(ctx)
+	messages := make([]conversation.Message, len(calls))
+	for range calls {
+		completion := <-completed
+		if completion.err != nil {
+			continue
+		}
+		call := calls[completion.index]
+		emitToolResult(settlement, active, model, call, completion.result)
+		messages[completion.index] = toolMessage(call, completion.result, binding.Truncation)
+	}
+	for index, call := range calls {
+		if messages[index].Role == "" {
+			out := interruptedResult()
+			emitToolResult(settlement, active, model, call, out)
+			messages[index] = toolMessage(call, out, nil)
+		}
+	}
+	return messages
+}
+
+func executeTool(ctx context.Context, active *session.Turn, binding Binding, call conversation.ToolCall) (tools.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return tools.Result{}, err
+	}
+	if err := active.Emit(ctx, "tool_call", fields{"tool_name": call.Name, "tool_args": call.Arguments, "tool_call_id": call.ID}); err != nil {
+		return tools.Result{}, err
+	}
+	inv := binding.Invocation
+	inv.SessionID, inv.CallID, inv.Model = active.SessionID(), call.ID, binding.Model
+	inv.Ask = askAdapter{active}
+	inv.EmitDiff = func(diff tools.Diff) { _ = active.Emit(ctx, "diff_content", diff) }
+	inv.MeasureBash = func(timeout time.Duration) func() {
+		start := time.Now()
+		toolTiming(ctx, active, call.ID, timeout, 0, true)
+		return func() { toolTiming(ctx, active, call.ID, timeout, time.Since(start), false) }
+	}
+	var argumentsError string
+	if call.ArgumentsError != nil {
+		argumentsError = *call.ArgumentsError
+	}
+	return binding.Tools.Execute(ctx, inv, tools.Call{Name: call.Name, Arguments: call.Arguments, ArgumentsError: argumentsError})
+}
+
+func toolTiming(ctx context.Context, active *session.Turn, id string, timeout, elapsed time.Duration, running bool) {
+	_ = active.Emit(ctx, "tool_execution_timing", fields{
+		"tool_call_id": id, "timing": fields{"elapsed_ms": elapsed.Milliseconds(), "running": running, "timeout_secs": timeout.Seconds()},
+	})
+}
+
+type askAdapter struct{ active *session.Turn }
+
+func (a askAdapter) Ask(ctx context.Context, callID string, questions []tools.Question, timeout time.Duration) (string, error) {
+	raw, err := json.Marshal(questions)
+	if err != nil {
+		return "", err
+	}
+	return a.active.Ask(ctx, callID, raw, timeout)
+}
+
+func toolMessage(call conversation.ToolCall, out tools.Result, truncate *Truncation) conversation.Message {
+	text := out.Content
+	if truncate != nil {
+		text = tools.Truncate(text, truncate.TempDir, truncate.MaxLength, truncate.KeepChars)
+	}
+	return conversation.Message{Role: conversation.RoleTool, ToolCallID: call.ID, Content: &text, Media: out.Media, ToolSuccess: &out.Success}
+}
+
+func emitToolResult(ctx context.Context, active *session.Turn, model string, call conversation.ToolCall, out tools.Result) {
+	media := make([]conversation.ReplayMediaRef, 0, len(out.Media))
+	for _, ref := range out.Media {
+		media = append(media, conversation.ReplayMediaRef(ref))
+	}
+	_ = active.Emit(ctx, "tool_call_result", fields{
+		"tool_name": call.Name, "tool_args": call.Arguments, "tool_call_id": call.ID, "tool_result": out.Content,
+		"tool_success": out.Success, "model": model, "tool_media": media, "duration_ms": out.DurationMS,
+	})
+	_ = active.Emit(ctx, "tool_result_turn", fields{
+		"uuid": eventID(), "tool_use_id": call.ID, "tool_name": call.Name, "content": out.Content, "is_error": !out.Success,
+	})
+}
