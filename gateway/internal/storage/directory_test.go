@@ -114,6 +114,15 @@ func TestSessionAndArchiveDirectoryLinksDoNotRedirectIO(t *testing.T) {
 			t.Fatalf("blocked write changed %s: %q", file, data)
 		}
 	}
+	archiveRoot := pathIn(store.root, archiveDir)
+	must(t, os.Mkdir(archiveRoot, 0o755))
+	archivedLink := pathIn(archiveRoot, id)
+	must(t, os.Symlink(outside, archivedLink))
+	if meta, err := store.LoadCanonicalArchivedMetadata(id); meta != nil || err != nil {
+		t.Fatalf("direct lookup followed an archived session link: %+v %v", meta, err)
+	}
+	must(t, os.Remove(archivedLink))
+	must(t, os.Remove(archiveRoot))
 	if err := store.Archive(id, time.Now()); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("archived a linked session: %v", err)
 	}
@@ -121,6 +130,9 @@ func TestSessionAndArchiveDirectoryLinksDoNotRedirectIO(t *testing.T) {
 	writeAt(t, filepath.Join(outside, "archived-key", historyFile), nil)
 	if real, err := store.ResolveArchivedID("archived-key"); real != "" || err != nil {
 		t.Fatalf("followed archive root link: %q %v", real, err)
+	}
+	if meta, err := store.LoadCanonicalArchivedMetadata("archived-key"); meta != nil || err != nil {
+		t.Fatalf("direct lookup followed the archive root link: %+v %v", meta, err)
 	}
 	if entries, err := store.ListArchived(); len(entries) != 0 || err != nil {
 		t.Fatalf("listed archive root link: %v %v", entries, err)
@@ -130,5 +142,40 @@ func TestSessionAndArchiveDirectoryLinksDoNotRedirectIO(t *testing.T) {
 	appendRecord(t, live, `{"role":"user","content":"safe"}`)
 	if err := store.Archive("safe", time.Now()); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("archive write did not refuse redirect: %v", err)
+	}
+}
+
+func TestLoadCanonicalArchivedMetadataUsesDirectLookup(t *testing.T) {
+	store := openFileStore(t)
+	if meta, err := store.LoadCanonicalArchivedMetadata("missing"); meta != nil || err != nil {
+		t.Fatalf("missing archive metadata: %+v, %v", meta, err)
+	}
+	if _, err := store.LoadCanonicalArchivedMetadata("../escape"); !errors.Is(err, ErrInvalidName) {
+		t.Fatalf("invalid archive ID accepted: %v", err)
+	}
+	root := pathIn(store.root, archiveDir)
+	writeAt(t, pathIn(pathIn(root, "Stored-Session"), metadataFile), []byte(`{"parent_session_id":"parent","tags":["listed"]}`))
+	writeAt(t, pathIn(pathIn(root, "no-metadata"), historyFile), nil)
+	entries, err := store.ListArchived()
+	must(t, err)
+	if len(entries) != 2 || entries[0].ID != "Stored-Session" {
+		t.Fatalf("unexpected canonical entries: %+v", entries)
+	}
+
+	// Search permission permits access by known name without allowing ReadDir.
+	must(t, os.Chmod(root, 0o111))
+	defer func() { must(t, os.Chmod(root, 0o755)) }()
+	meta, err := store.LoadCanonicalArchivedMetadata(entries[0].ID)
+	must(t, err)
+	if meta == nil || meta.ParentSessionID == nil || *meta.ParentSessionID != "parent" {
+		t.Fatalf("canonical lookup did not read metadata: %+v", meta)
+	}
+	if _, err := os.ReadDir(root); errors.Is(err, fs.ErrPermission) {
+		if _, err := store.LoadArchivedMetadata(entries[0].ID); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("expected alias-resolving lookup to need enumeration: %v", err)
+		}
+	}
+	if meta, err := store.LoadCanonicalArchivedMetadata("no-metadata"); meta != nil || err != nil {
+		t.Fatalf("missing metadata file: %+v, %v", meta, err)
 	}
 }

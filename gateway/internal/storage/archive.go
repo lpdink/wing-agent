@@ -80,6 +80,23 @@ func (s *FileStore) LoadArchivedMetadata(id string) (*Metadata, error) {
 	return loadMetadata(pathIn(pathIn(s.root, archiveDir), real)), nil
 }
 
+// LoadCanonicalArchivedMetadata reads metadata for an ID already obtained from
+// ListArchived. It addresses that directory directly and returns nil when the
+// directory or metadata has disappeared.
+func (s *FileStore) LoadCanonicalArchivedMetadata(id string) (*Metadata, error) {
+	if err := ValidateSessionID(id); err != nil {
+		return nil, err
+	}
+	s.archiveMu.Lock()
+	defer s.archiveMu.Unlock()
+	root := pathIn(s.root, archiveDir)
+	directory, err := realDirectory(root)
+	if err != nil || !directory {
+		return nil, err
+	}
+	return loadMetadata(pathIn(root, id)), nil
+}
+
 // Archive moves a session directory intact. An index write failure is recoverable
 // on the next listing because the moved directory is authoritative.
 func (s *FileStore) Archive(id string, at time.Time) error {
