@@ -32,7 +32,11 @@ func TestCoverageOldWebSocketKeepsQueuedInputAcrossCompactionRefresh(t *testing.
 				if err := active.Commit(ctx, []conversation.Message{{Role: conversation.RoleAssistant, Blocks: []conversation.Block{block}}}); err != nil {
 					return session.Result{Err: err}
 				}
-				return session.Result{Err: active.PrepareContext(ctx)}
+				if err := active.PrepareContext(ctx); err != nil {
+					return session.Result{Err: err}
+				}
+				// Model the successful main response headers that authorize the summary.
+				return session.Result{Err: active.StartPreparedCompaction(ctx)}
 			case "delta":
 				close(entered)
 				select {
