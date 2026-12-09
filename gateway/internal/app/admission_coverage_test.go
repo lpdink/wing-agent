@@ -54,15 +54,14 @@ func TestCoverageRequestIDsAcrossTransportsAndAgentReplacement(t *testing.T) {
 	rejectDuplicate := func(request string) {
 		t.Helper()
 		msg := coverageMessage(id, request, "duplicate input")
-		// These assertions exercise reservation across the two transports. The
-		// Python-reference replay independently checks the HTTP status contract.
-		response := h.json(t, http.MethodPost, "/api/session/send", msg, "", http.StatusBadRequest, http.StatusConflict)
-		if response["detail"] != duplicate {
+		response := postError(msg)
+		if response["error"] != "bad_request" || response["detail"] != duplicate {
 			t.Fatalf("HTTP duplicate: %+v", response)
 		}
 		sender.send(t, msg)
 		frame := sender.expect(t, "error")
-		if frame["request_id"] != request || frame["session_id"] != id || frame["message"] != duplicate {
+		if frame["status_code"] != float64(http.StatusBadRequest) || frame["error_code"] != nil ||
+			frame["request_id"] != request || frame["session_id"] != id || frame["message"] != duplicate {
 			t.Fatalf("WS duplicate correlation for %q: %+v", request, frame)
 		}
 	}
