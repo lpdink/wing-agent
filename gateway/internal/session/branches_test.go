@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
@@ -175,6 +177,119 @@ func TestForkCancellationAndNotificationsFollowPublication(t *testing.T) {
 	if err != nil || value(resumed.Metadata.ForkedFrom) != forkTestParent || resumed.Execution.System.Append != "  retained\n第二行\n" ||
 		!reflect.DeepEqual(branch.Session.Messages, resumed.Messages) {
 		t.Fatalf("resumed fork: %+v, %v", resumed, err)
+	}
+}
+
+func TestForkReservesCanonicalKeyWithoutBlockingOtherSessions(t *testing.T) {
+	ctx, service, store, _ := forkTestService(t, Options{})
+	publishing, resume := pauseForkPublication(t, ctx, service, store)
+	id := waitForkPublication(t, ctx, publishing)
+	alias := strings.ToUpper(id)
+	wait, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if _, err := service.Create(wait, CreateOptions{ID: &alias}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("create bypassed the reserved fork key: %v", err)
+	}
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr("unrelated")}); err != nil {
+		t.Fatalf("fork blocked unrelated creation: %v", err)
+	}
+	if _, err := service.ResolveSession(ctx, id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unpublished fork resolved to a session: %v", err)
+	}
+	branch, err := resume()
+	if err != nil || branch.Session.ID != id {
+		t.Fatalf("fork after claim competition: %+v, %v", branch, err)
+	}
+	adopted, err := service.Create(ctx, CreateOptions{ID: &id})
+	if err != nil || value(adopted.Metadata.ForkedFrom) != forkTestParent || !reflect.DeepEqual(adopted.Messages, branch.Session.Messages) {
+		t.Fatalf("create did not adopt the complete fork: %+v, %v", adopted, err)
+	}
+}
+
+func TestForkCommitSettlesWhenServiceCloses(t *testing.T) {
+	ctx, service, store, root := forkTestService(t, Options{})
+	publishing, resume := pauseForkPublication(t, ctx, service, store)
+	id := waitForkPublication(t, ctx, publishing)
+	closed := make(chan error, 1)
+	go func() { closed <- service.Close(ctx) }()
+	select {
+	case <-service.admissionClosed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("service closed with a fork commit in progress: %v", err)
+	default:
+	}
+	branch, err := resume()
+	if err != nil || branch.Session.ID != id || value(branch.Session.Metadata.ForkedFrom) != forkTestParent {
+		t.Fatalf("fork receipt during close: %+v, %v", branch, err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := storage.NewFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened := NewService(ctx, Options{File: fresh, Config: service.options.Config})
+	closeLifecycleService(t, reopened)
+	cold, err := reopened.Resume(ctx, id, Override{})
+	if err != nil || value(cold.Metadata.ForkedFrom) != forkTestParent || !reflect.DeepEqual(cold.Messages, branch.Session.Messages) {
+		t.Fatalf("cold fork after closing: %+v, %v", cold, err)
+	}
+}
+
+func pauseForkPublication(t *testing.T, ctx context.Context, service *Service, store *forkTestStore) (<-chan string, func() (ForkResult, error)) {
+	t.Helper()
+	publishing := make(chan string, 1)
+	release := make(chan struct{})
+	forkCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	store.stage = func(ctx context.Context, content storage.ForkContent) (storage.ForkStage, error) {
+		stage, err := store.FileStore.StageFork(ctx, content)
+		if err != nil {
+			return nil, err
+		}
+		return &observedForkStage{ForkStage: stage, publish: func(ctx context.Context, id string) (storage.MessageLog, error) {
+			publishing <- id
+			select {
+			case <-release:
+				return stage.Publish(ctx, id)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}}, nil
+	}
+	type result struct {
+		fork ForkResult
+		err  error
+	}
+	settled := make(chan result, 1)
+	go func() {
+		branch, err := service.Fork(forkCtx, forkTestParent, "current")
+		settled <- result{branch, err}
+	}()
+	return publishing, func() (ForkResult, error) {
+		close(release)
+		select {
+		case reply := <-settled:
+			return reply.fork, reply.err
+		case <-ctx.Done():
+			return ForkResult{}, ctx.Err()
+		}
+	}
+}
+
+func waitForkPublication(t *testing.T, ctx context.Context, publishing <-chan string) string {
+	t.Helper()
+	select {
+	case id := <-publishing:
+		return id
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+		return ""
 	}
 }
 
