@@ -342,14 +342,6 @@ func (s *Service) logAlias(requested, canonical string) {
 	}
 }
 
-// resolveLocked supports a paired registry lookup by list projections.
-// The registry lock is temporarily released for physical directory probes.
-func (s *Service) resolveLocked(id string) (string, Backend, error) {
-	s.mu.Unlock()
-	defer s.mu.Lock()
-	return s.resolve(id)
-}
-
 // ensureReserved hydrates and publishes a canonical owner under its per-key reservation.
 func (s *Service) ensureReserved(id string) (*Session, error) {
 	key, store, err := s.resolve(id)
