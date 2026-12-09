@@ -1,0 +1,258 @@
+package provider
+
+import (
+	"encoding/json"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+)
+
+type anthropicUsage struct {
+	Input       *int64 `json:"input_tokens"`
+	Output      *int64 `json:"output_tokens"`
+	CacheRead   *int64 `json:"cache_read_input_tokens"`
+	CacheCreate *int64 `json:"cache_creation_input_tokens"`
+}
+
+func (u *anthropicUsage) update(delta anthropicUsage) {
+	if delta.Input != nil {
+		u.Input = delta.Input
+	}
+	if delta.Output != nil {
+		u.Output = delta.Output
+	}
+	if delta.CacheRead != nil {
+		u.CacheRead = delta.CacheRead
+	}
+	if delta.CacheCreate != nil {
+		u.CacheCreate = delta.CacheCreate
+	}
+}
+
+func (u anthropicUsage) counts() (prompt, completion, cached int64) {
+	return value(u.Input) + value(u.CacheRead) + value(u.CacheCreate), value(u.Output), value(u.CacheRead)
+}
+
+type anthropicBlockData struct {
+	Type      string
+	Text      string
+	Thinking  string
+	Signature *string
+	Data      string
+	ID        string
+	Name      string
+	Input     json.RawMessage
+}
+
+type anthropicBlock struct {
+	block     conversation.Block
+	text      strings.Builder
+	thinking  strings.Builder
+	signature strings.Builder
+}
+
+func (b *anthropicBlock) snapshot() conversation.Block {
+	block := b.block
+	switch block.Type {
+	case conversation.BlockText:
+		block.Text = b.text.String()
+	case conversation.BlockThinking:
+		if !block.Redacted {
+			block.Thinking = b.thinking.String()
+			signature := b.signature.String()
+			block.Signature = &signature
+		}
+	}
+	return block
+}
+
+func (s *attemptState) anthropicBlocks() []conversation.Block {
+	blocks := make([]conversation.Block, 0, len(s.indexed))
+	for _, index := range slices.Sorted(maps.Keys(s.indexed)) {
+		if s.pending[index] != nil {
+			continue
+		}
+		block := s.indexed[index].snapshot()
+		if !zeroInfo(block) {
+			blocks = append(blocks, block)
+		}
+	}
+	return blocks
+}
+
+func (s *attemptState) anthropicEvent(event string, data []byte) *Frame {
+	switch event {
+	case "content_block_start":
+		var payload struct {
+			Index int
+			Block anthropicBlockData `json:"content_block"`
+		}
+		if json.Unmarshal(data, &payload) == nil {
+			s.anthropicStart(payload.Index, payload.Block)
+		}
+	case "content_block_delta":
+		var payload struct {
+			Index int
+			Delta anthropicDelta
+		}
+		if json.Unmarshal(data, &payload) == nil {
+			return s.anthropicDelta(payload.Index, payload.Delta)
+		}
+	case "content_block_stop":
+		var payload struct{ Index int }
+		if json.Unmarshal(data, &payload) == nil {
+			return s.anthropicStop(payload.Index)
+		}
+	case "message_start":
+		var payload struct {
+			Message struct{ Usage anthropicUsage }
+		}
+		if json.Unmarshal(data, &payload) == nil {
+			usage := payload.Message.Usage
+			usage.Output = nil
+			s.anthroUsage.update(usage)
+		}
+	case "message_delta":
+		var payload struct {
+			Usage anthropicUsage
+			Delta struct {
+				StopReason *string `json:"stop_reason"`
+			}
+		}
+		if json.Unmarshal(data, &payload) == nil {
+			s.anthroUsage.update(payload.Usage)
+			if value(payload.Delta.StopReason) != "" {
+				s.stopReason = payload.Delta.StopReason
+			}
+		}
+	case "message_stop":
+		s.final = s.anthropicBlocks()
+		return &Frame{Blocks: s.final, Usage: s.streamUsage(s.anthroUsage.counts())}
+	}
+	return nil
+}
+
+func (s *attemptState) anthropicStart(index int, raw anthropicBlockData) {
+	block := &anthropicBlock{}
+	switch raw.Type {
+	case "text":
+		block.block.Type = conversation.BlockText
+	case "thinking":
+		block.block.Type = conversation.BlockThinking
+	case "redacted_thinking":
+		block.block = conversation.Block{Type: conversation.BlockThinking, Redacted: true, Signature: &raw.Data}
+		s.tick()
+	case "tool_use":
+		block.block = finalizedTool(raw.ID, raw.Name, "")
+		s.pending[index] = &pendingCall{id: raw.ID, name: raw.Name}
+		s.tick()
+	default:
+		return
+	}
+	s.indexed[index] = block
+}
+
+type anthropicDelta struct {
+	Type        string
+	Text        string
+	Thinking    string
+	Signature   string
+	PartialJSON string `json:"partial_json"`
+}
+
+func (s *attemptState) anthropicDelta(index int, delta anthropicDelta) *Frame {
+	block := s.indexed[index]
+	frame := &Frame{}
+	switch delta.Type {
+	case "text_delta":
+		if delta.Text != "" {
+			s.tick()
+		}
+		if block != nil && block.block.Type == conversation.BlockText {
+			block.text.WriteString(delta.Text)
+		}
+		frame.Text = delta.Text
+	case "thinking_delta":
+		if delta.Thinking != "" {
+			s.tick()
+		}
+		if block != nil && block.block.Type == conversation.BlockThinking && !block.block.Redacted {
+			block.thinking.WriteString(delta.Thinking)
+		}
+		frame.Thinking = delta.Thinking
+	case "signature_delta":
+		if block != nil && block.block.Type == conversation.BlockThinking && !block.block.Redacted {
+			block.signature.WriteString(delta.Signature)
+		}
+		return nil
+	case "input_json_delta":
+		call := s.pending[index]
+		if call == nil {
+			return nil
+		}
+		call.args.WriteString(delta.PartialJSON)
+		if call.id == "" || call.emitted == call.args.Len() {
+			return nil
+		}
+		frame.ToolDeltas = []ToolDelta{call.delta(false)}
+	default:
+		return nil
+	}
+	frame.Usage = s.streamUsage(0, 0, 0)
+	return frame
+}
+
+func (s *attemptState) anthropicStop(index int) *Frame {
+	call := s.pending[index]
+	delete(s.pending, index)
+	if call == nil || call.id == "" {
+		return nil
+	}
+	tool := finalizedTool(call.id, call.name, call.args.String())
+	if block := s.indexed[index]; block != nil && block.block.Type == conversation.BlockToolUse {
+		block.block = tool
+	}
+	return &Frame{ToolCalls: []conversation.Block{tool}, ToolDeltas: []ToolDelta{call.delta(true)}, Usage: s.streamUsage(0, 0, 0)}
+}
+
+func (s *attemptState) anthropicResponse(data []byte, elapsed time.Duration) (Frame, error) {
+	var response struct {
+		Content    []anthropicBlockData
+		Usage      anthropicUsage
+		StopReason *string `json:"stop_reason"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return Frame{}, err
+	}
+	var text, thinking strings.Builder
+	var tools []conversation.Block
+	s.final = make([]conversation.Block, 0, len(response.Content))
+	for _, raw := range response.Content {
+		var block conversation.Block
+		switch raw.Type {
+		case "text":
+			text.WriteString(raw.Text)
+			block = conversation.Block{Type: conversation.BlockText, Text: raw.Text}
+		case "thinking":
+			thinking.WriteString(raw.Thinking)
+			block = conversation.Block{Type: conversation.BlockThinking, Thinking: raw.Thinking, Signature: raw.Signature}
+		case "redacted_thinking":
+			block = conversation.Block{Type: conversation.BlockThinking, Redacted: true, Signature: &raw.Data}
+		case "tool_use":
+			block = finalizedTool(raw.ID, raw.Name, string(raw.Input))
+			tools = append(tools, block)
+		default:
+			continue
+		}
+		if !zeroInfo(block) {
+			s.final = append(s.final, block)
+		}
+	}
+	s.stopReason = response.StopReason
+	prompt, completion, cached := response.Usage.counts()
+	usage := s.makeUsage(prompt, completion, cached, elapsed, decodeRate(completion, elapsed))
+	return s.publish(Frame{Text: text.String(), Thinking: thinking.String(), ToolCalls: tools, Blocks: s.final, Usage: usage}), nil
+}
