@@ -125,6 +125,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		}
 		previous, recovering = s.recovery[id]
 	}
+	l.id = id
 	path := pathIn(pathIn(s.root, id), historyFile)
 	flags := os.O_RDWR | os.O_APPEND
 	if !recovering {
@@ -220,7 +221,7 @@ func (l *fileLog) ReadAux(key string) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !isJSONObject(bytes.Trim(data, " \t\r\n")) {
+	if !validAux(data) {
 		slog.Warn("Corrupted session auxiliary file", "path", path)
 		if _, err := l.writeID(); err == nil {
 			if err := os.Remove(path); err != nil {
@@ -237,7 +238,7 @@ func (l *fileLog) WriteAux(key string, data json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	if !isJSONObject(bytes.Trim(data, " \t\r\n")) {
+	if !validAux(data) {
 		return fmt.Errorf("auxiliary file %q: %w", key, ErrInvalidRecord)
 	}
 	s := l.store

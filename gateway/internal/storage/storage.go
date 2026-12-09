@@ -104,6 +104,10 @@ func isJSONObject(raw []byte) bool {
 	return len(raw) != 0 && raw[0] == '{' && utf8.Valid(raw) && json.Valid(raw)
 }
 
+func validAux(data json.RawMessage) bool {
+	return isJSONObject(bytes.Trim(data, " \t\r\n"))
+}
+
 func prepareRecords(records []json.RawMessage) ([]json.RawMessage, error) {
 	prepared := make([]json.RawMessage, len(records))
 	for i, record := range records {

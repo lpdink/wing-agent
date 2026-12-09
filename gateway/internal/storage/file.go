@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 )
 
 // FileStore coordinates writes and snapshot creation within a single gateway.
@@ -105,6 +104,10 @@ func (s *FileStore) ClaimID(id string) (string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	id, err := s.liveWriteID(id, nil)
+	if err != nil {
+		return "", err
+	}
 	return s.claim(id)
 }
 
@@ -116,8 +119,8 @@ func (s *FileStore) claim(id string) (string, error) {
 }
 
 func (s *FileStore) liveWriteID(id string, generation *uint64) (string, error) {
-	archived, err := diskName(pathIn(s.root, archiveDir), id, fs.ModeDir)
-	if err != nil && !errors.Is(err, syscall.ENOTDIR) {
+	archived, err := s.resolveArchived(id)
+	if err != nil {
 		return "", err
 	}
 	if archived != "" {
@@ -142,6 +145,13 @@ func (s *FileStore) OpenLog(id string) (MessageLog, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	real, err := diskName(s.root, id, fs.ModeDir)
+	if err != nil {
+		return nil, err
+	}
+	if real != "" {
+		id = real
+	}
 	return &fileLog{store: s, id: id, generation: s.generation}, nil
 }
 
