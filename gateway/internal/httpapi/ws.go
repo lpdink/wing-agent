@@ -440,7 +440,7 @@ func (s *Server) readLoop(conn *websocket.Conn, c *Client) {
 			continue
 		}
 		if field := unicodeField(data, ""); field != "" {
-			c.sendFrameError(unicodeError(field), message.SessionID, message.RequestID)
+			c.sendFrameError(messageUnicodeError(field), message.SessionID, message.RequestID)
 			continue
 		}
 		if s.options.Sessions == nil {

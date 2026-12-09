@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -21,7 +22,7 @@ func (s *Server) registerWorkspace() {
 			Roots []workspace.Root `json:"roots"`
 		}{workspace.Roots()})
 	})
-	s.router.HandleFunc(http.MethodGet, "/api/workspace/list", workspacePath(workspaceList))
+	s.router.HandleFunc(http.MethodGet, "/api/workspace/list", workspaceList)
 	s.router.HandleFunc(http.MethodGet, "/api/workspace/stat", workspacePath(func(w http.ResponseWriter, _ *http.Request, path string) {
 		entry, err := workspace.Stat(path)
 		if err != nil {
@@ -36,25 +37,45 @@ func (s *Server) registerWorkspace() {
 
 func workspacePath(handler func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !r.URL.Query().Has("path") {
-			WriteError(w, required("path"))
+		paths := ParseQuery(r.URL.RawQuery)["path"]
+		if len(paths) == 0 {
+			WriteError(w, &Error{Status: 422, Detail: fieldRequired})
 			return
 		}
-		handler(w, r, queryLast(r, "path"))
+		handler(w, r, paths[len(paths)-1])
 	}
 }
 
-func workspaceList(w http.ResponseWriter, r *http.Request, path string) {
+func workspaceList(w http.ResponseWriter, r *http.Request) {
+	query := ParseQuery(r.URL.RawQuery)
+	var issues validationIssues
+	var path string
+	if paths := query["path"]; len(paths) == 0 {
+		issues = append(issues, fieldRequired)
+	} else {
+		path = paths[len(paths)-1]
+	}
 	offset, limit := 0, workspace.DefaultListLimit
-	for name, target := range map[string]*int{"offset": &offset, "limit": &limit} {
-		if r.URL.Query().Has(name) {
-			value, err := strconv.Atoi(strings.TrimSpace(queryLast(r, name)))
-			if err != nil {
-				WriteError(w, &Error{Status: 422, Detail: name + " must be an integer"})
-				return
+	for _, param := range []struct {
+		name     string
+		min, max int
+		value    *int
+	}{
+		{"offset", 0, math.MaxInt, &offset},
+		{"limit", 1, workspace.MaxListLimit, &limit},
+	} {
+		if values := query[param.name]; len(values) != 0 {
+			n, detail := QueryInt(values[len(values)-1], param.min, param.max)
+			if detail != "" {
+				issues = append(issues, detail)
+			} else {
+				*param.value = n
 			}
-			*target = value
 		}
+	}
+	if err := issues.err(); err != nil {
+		WriteError(w, err)
+		return
 	}
 	listing, err := workspace.List(path, offset, limit)
 	if err != nil {

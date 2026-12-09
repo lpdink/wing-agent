@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"mime"
 	"net/http"
 	"slices"
 	"strings"
@@ -283,43 +281,12 @@ func encodeJSON(value any) ([]byte, error) {
 	return buf.Bytes()[:buf.Len()-1], nil
 }
 
-// DecodeJSON decodes one complete JSON value. Request DTOs can use pointers to
-// distinguish required fields from null and omitted fields.
-var errMissingBody = &Error{Status: 422, Detail: "Field required"}
-
-func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	body, err := io.ReadAll(http.MaxBytesReader(limitWriter(w), r.Body, HardFrameBytes))
-	if err != nil {
-		return &Error{Status: 400, Detail: "There was an error parsing the body"}
-	}
-	if len(bytes.TrimSpace(body)) == 0 || bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
-		return errMissingBody
-	}
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || (mediaType != "application/json" &&
-		!(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))) {
-		return &Error{Status: 422, Detail: "Input should be a valid dictionary or object to extract fields from"}
-	}
-	if err := json.Unmarshal(body, dst); err != nil {
-		detail := "Invalid request body"
-		var syntax *json.SyntaxError
-		if errors.As(err, &syntax) {
-			detail = "JSON decode error"
-		}
-		return &Error{Status: 422, Detail: detail}
-	}
-	if field := unicodeField(body, ""); field != "" {
-		return unicodeError(field)
-	}
-	return nil
-}
-
 func RequireClientID(r *http.Request) (string, error) {
-	id := r.Header.Get("X-Client-Id")
-	if id == "" {
+	values := r.Header.Values("X-Client-Id")
+	if len(values) == 0 {
 		return "", &Error{Status: 400, Detail: "missing X-Client-Id header"}
 	}
-	return id, nil
+	return values[0], nil
 }
 
 func required(field string) *Error {

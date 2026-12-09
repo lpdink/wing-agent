@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -17,6 +18,9 @@ import (
 // commit point as live fanout. Disconnect removes subscriptions by handle.
 type Sessions interface {
 	Post(context.Context, Message) error
+	// CheckMessageSession reports lookup errors before an HTTP send is rejected
+	// for an invalid request ID. It must not mutate session state.
+	CheckMessageSession(context.Context, string) error
 	Subscribe(context.Context, *Client, string, bool) error
 	Unsubscribe(context.Context, *Client, string)
 	Disconnect(*Client)
@@ -105,18 +109,62 @@ func unicodeError(path string) *Error {
 	return &Error{Status: 400, Detail: path + " must be UTF-8 encodable (lone surrogates are not valid UTF-8)"}
 }
 
-func (s *Server) send(w http.ResponseWriter, r *http.Request) {
+func messageUnicodeError(field string) *Error {
+	if field == "content" {
+		field = "message content"
+	}
+	return unicodeError(field)
+}
+
+func decodeSendBody(fields map[string]json.RawMessage) (sendBody, error) {
 	var body sendBody
-	if err := DecodeJSON(w, r, &body); err != nil {
+	var issues validationIssues
+	issues.decode(fields["session_id"], true, invalidString, &body.SessionID)
+	issues.decode(fields["content"], true, invalidString, &body.Content)
+	issues.decode(fields["request_id"], false, invalidString, &body.RequestID)
+	var media []json.RawMessage
+	issues.decode(fields["media"], false, "Input should be a valid list", &media)
+	if media != nil {
+		body.Media = make([]*mediaInput, 0, len(media))
+		for _, raw := range media {
+			var ref map[string]json.RawMessage
+			issues.decode(raw, true, "Input should be a valid dictionary or instance of MediaRef", &ref)
+			if ref == nil {
+				continue
+			}
+			var entry mediaInput
+			issues.decode(ref["id"], true, invalidString, &entry.ID)
+			issues.decode(ref["mime"], true, invalidString, &entry.MIME)
+			const invalidInteger = "Input should be a valid integer"
+			issues.decode(ref["bytes"], true, invalidInteger, &entry.Bytes)
+			issues.decode(ref["width"], true, invalidInteger, &entry.Width)
+			issues.decode(ref["height"], true, invalidInteger, &entry.Height)
+			issues.decode(ref["name"], false, invalidString, &entry.Name)
+			if entry.Name != nil && utf8.RuneCountInString(*entry.Name) > 255 {
+				issues = append(issues, "String should have at most 255 characters")
+			}
+			body.Media = append(body.Media, &entry)
+		}
+	}
+	issues.decode(fields["tool_call_id"], false, invalidString, &body.ToolCallID)
+	issues.decode(fields["origin_session_id"], false, invalidString, &body.OriginSessionID)
+	return body, issues.err()
+}
+
+func (s *Server) send(w http.ResponseWriter, r *http.Request) {
+	payload, err := readRequestBody(w, r)
+	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	if body.SessionID == nil {
-		WriteError(w, required("session_id"))
+	fields, err := payload.fields()
+	if err != nil {
+		WriteError(w, err)
 		return
 	}
-	if body.Content == nil {
-		WriteError(w, required("content"))
+	body, err := decodeSendBody(fields)
+	if err != nil {
+		WriteError(w, err)
 		return
 	}
 	message, err := body.message(nil)
@@ -124,8 +172,16 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
-	if err := validateRequestID(message.RequestID); err != nil {
-		WriteError(w, err)
+	if inputErr := validateRequestID(message.RequestID); inputErr != nil {
+		if err := s.options.Sessions.CheckMessageSession(r.Context(), message.SessionID); err != nil {
+			WriteError(w, err)
+			return
+		}
+		WriteError(w, inputErr)
+		return
+	}
+	if field := unicodeField(payload.data, ""); field != "" {
+		WriteError(w, messageUnicodeError(field))
 		return
 	}
 	if err := s.options.Sessions.Post(r.Context(), message); err != nil {
@@ -140,27 +196,38 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) subscription(subscribe bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			SessionID *string `json:"session_id"`
-			Replay    *bool   `json:"replay"`
-		}
-		replay := true
-		body.Replay = &replay
-		if err := DecodeJSON(w, r, &body); err != nil {
+		body, err := readRequestBody(w, r)
+		if err != nil {
 			WriteError(w, err)
-			return
-		}
-		if subscribe && body.Replay == nil {
-			WriteError(w, &Error{Status: 422, Detail: "replay must be a boolean"})
-			return
-		}
-		if body.SessionID == nil {
-			WriteError(w, required("session_id"))
 			return
 		}
 		id, err := RequireClientID(r)
 		if err != nil {
 			WriteError(w, err)
+			return
+		}
+		fields, err := body.fields()
+		if err != nil {
+			WriteError(w, err)
+			return
+		}
+		var sessionID string
+		var issues validationIssues
+		issues.decode(fields["session_id"], true, invalidString, &sessionID)
+		replay := true
+		if subscribe && fields["replay"] != nil {
+			var valid bool
+			replay, valid = decodeReplay(fields["replay"])
+			if !valid {
+				issues = append(issues, invalidBoolean)
+			}
+		}
+		if err := issues.err(); err != nil {
+			WriteError(w, err)
+			return
+		}
+		if invalidUnicode(fields["session_id"]) {
+			WriteError(w, unicodeError("session_id"))
 			return
 		}
 		c := s.Client(id)
@@ -169,13 +236,34 @@ func (s *Server) subscription(subscribe bool) http.HandlerFunc {
 				WriteError(w, &Error{Status: 400, Detail: "client not connected"})
 				return
 			}
-			if err := s.options.Sessions.Subscribe(r.Context(), c, *body.SessionID, *body.Replay); err != nil {
+			if err := s.options.Sessions.Subscribe(r.Context(), c, sessionID, replay); err != nil {
 				WriteError(w, err)
 				return
 			}
 		} else if c != nil {
-			s.options.Sessions.Unsubscribe(r.Context(), c, *body.SessionID)
+			s.options.Sessions.Unsubscribe(r.Context(), c, sessionID)
 		}
 		WriteJSON(w, 200, OK{true})
 	}
+}
+
+func decodeReplay(raw json.RawMessage) (bool, bool) {
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return false, false
+	}
+	switch value := value.(type) {
+	case bool:
+		return value, true
+	case float64:
+		return value == 1, value == 0 || value == 1
+	case string:
+		switch strings.ToLower(value) {
+		case "1", "t", "true", "y", "yes", "on":
+			return true, true
+		case "0", "f", "false", "n", "no", "off":
+			return false, true
+		}
+	}
+	return false, false
 }
