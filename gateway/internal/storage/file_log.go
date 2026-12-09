@@ -61,7 +61,7 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 	if err != nil {
 		return nil, 0, errors.Join(ErrRecoveryRequired, err)
 	}
-	offset, recovering, err := s.appendBoundary(id, dir, appendIntent)
+	offset, recovering, err := s.appendBoundary(id, dir, appendIntent, live)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -163,7 +163,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 	if err != nil {
 		return Indeterminate, errors.Join(ErrRecoveryRequired, err)
 	}
-	previous, recovering, err := s.appendBoundary(id, dir, intent)
+	previous, recovering, err := s.appendBoundary(id, dir, intent, true)
 	if err != nil {
 		return Indeterminate, err
 	}

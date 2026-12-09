@@ -161,7 +161,7 @@ func (s *FileStore) moveToArchive(archive, id string) (string, error) {
 	if err != nil {
 		return "", errors.Join(ErrRecoveryRequired, err)
 	}
-	if _, recovering, err := s.appendBoundary(real, live, appendIntent); err != nil || recovering {
+	if _, recovering, err := s.appendBoundary(real, live, appendIntent, true); err != nil || recovering {
 		return "", fmt.Errorf("%w before archiving %q", errors.Join(ErrRecoveryRequired, err), real)
 	}
 	intent, err := liveBindingState(live)

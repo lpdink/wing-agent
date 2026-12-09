@@ -111,6 +111,13 @@ func (s *FileStore) liveHistoryExists(id, dir string) (bool, error) {
 	if offset, pending := s.appendPublish.Load(id); pending && offset.(int64) == noPreviousHistory {
 		return false, nil
 	}
+	state, err := liveAppendIntent(dir)
+	if err != nil {
+		return false, errors.Join(ErrRecoveryRequired, err)
+	}
+	if _, _, err := s.appendBoundary(id, dir, state, true); err != nil {
+		return false, err
+	}
 	return liveHistoryExists(dir)
 }
 
@@ -350,7 +357,7 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	if err != nil {
 		return nil, nil, 0, nil
 	}
-	offset, recovering, err := s.appendBoundary(id, dir.Name(), appendIntent)
+	offset, recovering, err := s.appendBoundary(id, dir.Name(), appendIntent, true)
 	if err != nil {
 		return nil, nil, 0, nil
 	}

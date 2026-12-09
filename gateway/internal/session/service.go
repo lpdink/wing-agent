@@ -410,11 +410,15 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 		log.Seal()
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
+	metadataChanged := reconcileTurnMetadata(meta, chain)
 	if ref, ok := recordedModel(config, *meta); ok && ref.ID != "" &&
 		(ref.ID != value(meta.ModelID) || ref.Name != value(meta.ModelName) || ref.ProviderName != value(meta.ProviderName)) {
 		meta.ModelID, meta.ModelName, meta.ProviderName = ptr(ref.ID), ptr(ref.Name), ptr(ref.ProviderName)
+		metadataChanged = true
+	}
+	if metadataChanged {
 		if err := store.SaveMetadata(id, *meta); err != nil {
-			s.options.Logger.Warn("Could not align persisted model record", "session_id", id, "error", err)
+			s.options.Logger.Warn("Could not align persisted session metadata", "session_id", id, "error", err)
 		}
 	}
 	return log, *meta, cfg, chain, nil

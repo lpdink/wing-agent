@@ -302,7 +302,7 @@ func (s *FileStore) settleBinding(id, dir string) error {
 func (s *FileStore) restoreBindingHistory(dir string, previous int64) (err error) {
 	path := pathIn(dir, historyFile)
 	if previous == noPreviousHistory {
-		if err := syscall.Unlink(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := s.unlinkHistory(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		return nil
