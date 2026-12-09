@@ -59,6 +59,7 @@ type Options struct {
 	OnArchiveChanged func()
 	Summarize        Summarize
 	OnCompact        func(CompactRequest, Summary)
+	OnWorkerStall    func(string)
 	InterruptWait    time.Duration
 }
 
@@ -70,6 +71,7 @@ type Service struct {
 
 	mu      sync.Mutex
 	loaded  map[string]*Session
+	loading map[string]chan struct{}
 	closing bool
 }
 
@@ -104,7 +106,7 @@ func NewService(ctx context.Context, opts Options) *Service {
 	if opts.Tools == nil {
 		opts.Tools = tools.NewRegistry()
 	}
-	return &Service{root: ctx, options: opts, memory: storage.NewMemory(), loaded: make(map[string]*Session)}
+	return &Service{root: ctx, options: opts, memory: storage.NewMemory(), loaded: make(map[string]*Session), loading: make(map[string]chan struct{})}
 }
 
 func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, error) {
@@ -126,7 +128,7 @@ func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, erro
 		return Snapshot{}, err
 	}
 	s.mu.Lock()
-	owner, adopted, err := s.createLocked(req, tags)
+	owner, adopted, err := s.createLocked(ctx, req, tags)
 	s.mu.Unlock()
 	if err != nil {
 		return Snapshot{}, err
@@ -137,12 +139,12 @@ func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, erro
 	return owner.Snapshot(ctx)
 }
 
-func (s *Service) createLocked(req CreateOptions, tags []string) (*Session, bool, error) {
+func (s *Service) createLocked(ctx context.Context, req CreateOptions, tags []string) (*Session, bool, error) {
 	if s.closing {
 		return nil, false, ErrClosed
 	}
 	if req.ID != nil {
-		owner, err := s.ensureLocked(*req.ID)
+		owner, err := s.ensureLocked(ctx, *req.ID)
 		if !errors.Is(err, ErrNotFound) {
 			return owner, true, err
 		}
@@ -235,6 +237,7 @@ func (s *Service) resolveLocked(id string) (string, Backend, error) {
 			continue
 		}
 		if owner := s.loaded[key]; owner != nil {
+			logAlias(id, key)
 			return key, owner.managed.store, nil
 		}
 		exists, err := store.Exists(key)
@@ -242,6 +245,7 @@ func (s *Service) resolveLocked(id string) (string, Backend, error) {
 			return "", nil, err
 		}
 		if exists {
+			logAlias(id, key)
 			return key, store, nil
 		}
 	}
@@ -262,8 +266,21 @@ func (s *Service) missing(id string) error {
 }
 
 func notFound(id string) error { return fmt.Errorf("%w: %q", ErrNotFound, id) }
+
+type serviceError struct {
+	kind   error
+	detail string
+}
+
+func (e serviceError) Error() string { return e.detail }
+func (e serviceError) Unwrap() error { return e.kind }
+
 func invalidf(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalidInput, fmt.Sprintf(format, args...))
+	return serviceError{ErrInvalidInput, fmt.Sprintf(format, args...)}
+}
+
+func busyf(format string, args ...any) error {
+	return serviceError{ErrBusy, fmt.Sprintf(format, args...)}
 }
 
 func validateID(id, field string) error {
@@ -273,48 +290,120 @@ func validateID(id, field string) error {
 	return nil
 }
 
-func (s *Service) ensureLocked(id string) (*Session, error) {
+func logAlias(requested, canonical string) {
+	if requested != canonical {
+		slog.Warn(fmt.Sprintf("session id %q resolves to existing session %q on this filesystem (case / Unicode-normalization insensitive); using the on-disk id", requested, canonical))
+	}
+}
+
+func (s *Service) ensureLocked(ctx context.Context, id string) (*Session, error) {
+	for {
+		if s.closing {
+			return nil, ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		key, store, err := s.resolveLocked(id)
+		if err != nil {
+			return nil, err
+		}
+		if owner := s.loaded[key]; owner != nil {
+			return owner, nil
+		}
+		if pending := s.loading[key]; pending != nil {
+			if err := s.waitForLoadLocked(ctx, pending); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		return s.loadLocked(key, store)
+	}
+}
+
+// The reservation remains visible while the potentially large raw log and
+// workspace resources are read. A different canonical key can load in parallel.
+func (s *Service) loadLocked(id string, store Backend) (*Session, error) {
+	pending := make(chan struct{})
+	s.loading[id] = pending
+	s.mu.Unlock()
+	log, meta, cfg, chain, err := s.readSession(id, store)
+	s.mu.Lock()
+	delete(s.loading, id)
+	close(pending)
+	if err != nil {
+		return nil, err
+	}
 	if s.closing {
+		log.Seal()
 		return nil, ErrClosed
 	}
-	id, store, err := s.resolveLocked(id)
-	if err != nil {
-		return nil, err
+	owner := s.install(id, store, log, meta, cfg, chain, true, false)
+	s.notifyChange(id)
+	return owner, nil
+}
+
+func (s *Service) waitForLoadLocked(ctx context.Context, pending <-chan struct{}) error {
+	s.mu.Unlock()
+	defer s.mu.Lock()
+	select {
+	case <-pending:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	if owner := s.loaded[id]; owner != nil {
-		return owner, nil
-	}
+}
+
+func (s *Service) readSession(id string, store Backend) (storage.MessageLog, storage.Metadata, binding, *conversation.Chain, error) {
 	config, err := s.config()
 	if err != nil {
-		return nil, err
+		return nil, storage.Metadata{}, binding{}, nil, err
 	}
 	meta, err := store.LoadMetadata(id)
 	if err != nil {
-		return nil, err
+		return nil, storage.Metadata{}, binding{}, nil, err
 	}
 	if meta == nil {
 		meta = &storage.Metadata{}
 	}
 	cfg, err := s.initialBinding(config, meta, nil, Override{}, true)
 	if err != nil {
-		return nil, err
+		return nil, storage.Metadata{}, binding{}, nil, err
 	}
 	log, err := store.OpenLog(id)
 	if err != nil {
-		return nil, err
+		return nil, storage.Metadata{}, binding{}, nil, err
 	}
 	chain, err := loadChain(log)
 	if err != nil {
 		log.Seal()
-		return nil, err
 	}
-	return s.install(id, store, log, *meta, cfg, chain, true, false), nil
+	return log, *meta, cfg, chain, err
 }
 
-func (s *Service) ensure(id string) (*Session, error) {
+func (s *Service) ensure(ctx context.Context, id string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ensureLocked(id)
+	return s.ensureLocked(ctx, id)
+}
+
+// resolveMutationLocked waits for a read already reserved for this key before
+// applying a store-level mutation. An inactive tag edit and a cold hydration
+// cannot race a stale metadata snapshot into the live registry.
+func (s *Service) resolveMutationLocked(ctx context.Context, id string) (string, Backend, error) {
+	for {
+		key, store, err := s.resolveLocked(id)
+		if err != nil {
+			return "", nil, err
+		}
+		if pending := s.loading[key]; pending != nil {
+			if err := s.waitForLoadLocked(ctx, pending); err != nil {
+				return "", nil, err
+			}
+			continue
+		}
+		return key, store, nil
+	}
 }
 
 func (s *Service) hot(id string) (*Session, error) {
@@ -331,7 +420,7 @@ func (s *Service) hot(id string) (*Session, error) {
 }
 
 func (s *Service) Resume(ctx context.Context, id string, override Override) (Snapshot, error) {
-	owner, err := s.ensure(id)
+	owner, err := s.ensure(ctx, id)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -357,7 +446,7 @@ func (s *Service) Post(ctx context.Context, id string, input Input) error {
 	if err := validateInput(input); err != nil {
 		return err
 	}
-	owner, err := s.ensure(id)
+	owner, err := s.ensure(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -365,7 +454,7 @@ func (s *Service) Post(ctx context.Context, id string, input Input) error {
 }
 
 func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, send Send) error {
-	owner, err := s.ensure(id)
+	owner, err := s.ensure(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -442,6 +531,7 @@ func (s *Service) Close(ctx context.Context) error {
 	s.mu.Lock()
 	s.closing = true
 	owners := slices.Collect(maps.Values(s.loaded))
+	loads := slices.Collect(maps.Values(s.loading))
 	s.mu.Unlock()
 	var results []error
 	settled := make(chan error, len(owners))
@@ -451,6 +541,13 @@ func (s *Service) Close(ctx context.Context) error {
 	for range owners {
 		if err := <-settled; err != nil {
 			results = append(results, err)
+		}
+	}
+	for _, pending := range loads {
+		select {
+		case <-pending:
+		case <-ctx.Done():
+			return errors.Join(append(results, ctx.Err())...)
 		}
 	}
 	return errors.Join(results...)

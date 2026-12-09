@@ -61,7 +61,7 @@ func applyTags(meta *storage.Metadata, add, remove []string, now time.Time) (add
 	}
 	tags = slices.DeleteFunc(tags, func(tag string) bool { return slices.Contains(remove, tag) })
 	if len(tags) > 64 && len(tags) > len(old) {
-		return nil, nil, invalidf("too many session tags (%d > 64)", len(tags))
+		return nil, nil, invalidf("too many tags: %d > 64 (remove some tags first)", len(tags))
 	}
 	added, removed = []string{}, []string{}
 	tagMeta := make(map[string]storage.TagMeta, len(tags))
@@ -111,7 +111,7 @@ func (s *Service) Tags(ctx context.Context, id string, add, remove []string) (Ta
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key, store, err := s.resolveLocked(id)
+	key, store, err := s.resolveMutationLocked(ctx, id)
 	if err != nil {
 		return TagResult{}, err
 	}

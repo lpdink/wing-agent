@@ -51,7 +51,10 @@ func (t *Turn) Ask(ctx context.Context, callID string, questions json.RawMessage
 			return errors.New("tool call already has a pending question")
 		}
 		st.questions[callID] = waiting
-		st.publish(t.event("ask", waiting.question))
+		if err := st.publishRequired(t.event("ask", waiting.question)); err != nil {
+			delete(st.questions, callID)
+			return err
+		}
 		return nil
 	}); err != nil {
 		return "", err
@@ -86,19 +89,13 @@ func (t *Turn) endWaiting(waiting *pendingQuestion, status string, cause error) 
 	}
 }
 
-func (st *state) answer(sessionID string, input Input) error {
-	waiting := st.questions[input.ToolCallID]
-	if waiting == nil {
-		return ErrInactiveAsk
-	}
-	st.publish(Event{Type: "delivered", SessionID: sessionID, RequestID: input.RequestID})
+func (st *state) answer(waiting *pendingQuestion, input Input) {
 	result := askResult{text: input.Content}
 	if strings.TrimSpace(input.Content) == AskCancelToken {
 		st.settleQuestion(waiting, "cancelled", nil, result)
 	} else {
 		st.settleQuestion(waiting, "answered", &input.Content, result)
 	}
-	return nil
 }
 
 func (st *state) settleQuestion(waiting *pendingQuestion, status string, answer *string, result askResult) {

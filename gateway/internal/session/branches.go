@@ -32,10 +32,10 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 			return nil, ErrClosed
 		}
 		if st.compact != nil {
-			return nil, fmt.Errorf("%w: session is compacting; wait for it to finish before rewinding", ErrBusy)
+			return nil, busyf("session is compacting; wait for it to finish before rewinding")
 		}
 		if target != "current" && (st.willRunAgain() || st.replacing || st.writing) {
-			return nil, fmt.Errorf("%w: wait or interrupt before rewinding", ErrBusy)
+			return nil, busyf("wait or interrupt before rewinding")
 		}
 		plan, err := st.chain.PlanRewind(target, messageID(), stamp(time.Now()))
 		if err != nil {

@@ -23,6 +23,7 @@ type Input struct {
 	OriginSessionID string
 	ToolCallID      string
 	Directed        bool
+	OriginProvided  bool
 }
 
 const recentRequestLimit = 1024

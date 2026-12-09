@@ -15,12 +15,13 @@ var errCommitInFlight = errors.New("a history append is still in flight")
 // Turn belongs to one execution. Its methods reenter the session owner to
 // validate the execution identity and publish state transitions.
 type Turn struct {
-	session   *Session
-	context   context.Context
-	inputs    []Input
-	cancel    context.CancelFunc
-	settled   chan struct{}
-	RequestID string
+	session           *Session
+	context           context.Context
+	inputs            []Input
+	cancel            context.CancelFunc
+	settled           chan struct{}
+	RequestID         string
+	compactionApplied bool // owned by the session actor
 }
 
 // SessionID is the canonical, loaded session ID.
@@ -70,12 +71,16 @@ type InputCommit struct {
 
 func (t *Turn) commitInputs(ctx context.Context, batch []Input, start bool) error {
 	messages := []conversation.Message{mergeInput(batch)}
-	committed := func(st *state, tip string) {
+	committed := func(st *state, tip string, appliedCompact bool) {
 		ids := st.inbox.commit()
 		node, _ := st.chain.Find(tip)
 		st.publish(t.event("user_message_committed", InputCommit{Message: *node.Message, RequestIDs: ids}))
 		for _, input := range batch {
 			st.publish(t.event("user_message_accepted", input))
+		}
+		if appliedCompact {
+			t.compactionApplied = true
+			st.appliedPending(t.RequestID)
 		}
 		if start {
 			now := time.Now()
@@ -96,14 +101,14 @@ func (t *Turn) Commit(ctx context.Context, messages []conversation.Message) erro
 	if len(messages) == 0 {
 		return nil
 	}
-	return t.append(ctx, slices.Clone(messages), false, func(st *state, _ string) { st.clearUncommitted() }, nil)
+	return t.append(ctx, slices.Clone(messages), false, func(st *state, _ string, _ bool) { st.clearUncommitted() }, nil)
 }
 
 func (t *Turn) append(
 	ctx context.Context,
 	messages []conversation.Message,
 	input bool,
-	committed func(*state, string),
+	committed func(*state, string, bool),
 	failed func(*state, error),
 ) error {
 	var plan conversation.HistoryPlan
@@ -176,10 +181,7 @@ func (t *Turn) append(
 			}
 			return appendErr
 		}
-		committed(st, plan.Tip())
-		if pending != nil {
-			st.appliedPending(t.RequestID, *pending)
-		}
+		committed(st, plan.Tip(), pending != nil)
 		return nil
 	})
 }
@@ -197,8 +199,7 @@ func (t *Turn) Emit(ctx context.Context, kind string, data any) error {
 				delete(st.toolTimings, id)
 			}
 		}
-		st.publish(event)
-		return nil
+		return st.publishRequired(event)
 	})
 }
 
