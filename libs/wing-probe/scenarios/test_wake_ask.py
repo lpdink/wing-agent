@@ -258,18 +258,22 @@ async def test_one_envelope_per_ask_even_when_resubscribed(probe: Probe) -> None
 
     finished = await _wait_wake(probe, created["id"], state="done")
     assert finished["fire_count"] == 3, finished  # 两次 ask + 一次 done
-    # wake 记账完成后，父会话仍可能尚未把信封写入历史。
-    deadline = time.monotonic() + 20.0
-    dones: list[str] = []
-    while time.monotonic() < deadline:
-        dones = [
-            message["content"]
-            for message in probe.history(parent.session_id).messages()
-            if message["role"] == "user"
-            and "[wing] session" in (message.get("content") or "")
-            and "finished" in (message.get("content") or "")
-        ]
-        if dones:
-            break
-        await asyncio.sleep(0.05)
+    # wake 入队后记账，等父会话消费后再核对唯一性和落盘。
+    done_header = f"[wing] session {child.session_id} finished"
+
+    def is_done(event: Event) -> bool:
+        return done_header in _envelope_text(event)
+
+    await parent.watch.expect("user_message_accepted", where=is_done, within=20)
+    queued = parent.watch.events("user_message_queued", where=is_done)
+    assert len(queued) == 1, queued
+    await parent.watch.expect_none("user_message_queued", where=is_done, within=1.0)
+
+    dones = [
+        message["content"]
+        for message in probe.history(parent.session_id).messages()
+        if message["role"] == "user"
+        and "[wing] session" in (message.get("content") or "")
+        and "finished" in (message.get("content") or "")
+    ]
     assert len(dones) == 1, dones
