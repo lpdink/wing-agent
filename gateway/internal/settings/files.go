@@ -2,11 +2,8 @@ package settings
 
 import (
 	"errors"
-	"fmt"
 	"os"
-	"os/user"
 	"path/filepath"
-	"strings"
 )
 
 func atomicWrite(path string, contents []byte) error {
@@ -39,29 +36,4 @@ func atomicWrite(path string, contents []byte) error {
 		return err
 	}
 	return os.Rename(file.Name(), path)
-}
-
-func expandUser(path string) (string, error) {
-	if !strings.HasPrefix(path, "~") {
-		return path, nil
-	}
-	name, tail, _ := strings.Cut(path[1:], "/")
-	var home string
-	var err error
-	if name == "" {
-		home, err = os.UserHomeDir()
-	} else {
-		var account *user.User
-		account, err = user.Lookup(name)
-		if err == nil {
-			home = account.HomeDir
-		}
-	}
-	if err != nil || home == "" {
-		return "", fmt.Errorf("could not determine home directory for %q", path)
-	}
-	if tail == "" {
-		return home, nil
-	}
-	return strings.TrimRight(home, "/") + "/" + tail, nil
 }
