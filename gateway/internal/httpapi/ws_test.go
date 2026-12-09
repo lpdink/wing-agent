@@ -97,6 +97,8 @@ func (s wireSessions) Subscribe(_ context.Context, c *Client, id string, replay 
 	return nil
 }
 
+func (wireSessions) CheckMessageSession(context.Context, string) error { return nil }
+
 func (wireSessions) Unsubscribe(context.Context, *Client, string) {}
 func (wireSessions) Disconnect(*Client)                           {}
 
@@ -243,8 +245,14 @@ func TestWebSocketObservesEachMalformedFrame(t *testing.T) {
 			t.Fatalf("unexpected rejection of %s: %+v", tc.body, rejected)
 		}
 	}
-	write(`{"session_id":"s","content":"hello","request_id":"valid-request"}`)
+	write(`{"session_id":"s","content":"\ud800","request_id":"bad-content"}`)
 	var rejected ErrorFrame
+	readWS(t, ws, &rejected)
+	if rejected.Status != 400 || rejected.SessionID != "s" || rejected.RequestID != "bad-content" || rejected.Message != "message content must be UTF-8 encodable (lone surrogates are not valid UTF-8)" {
+		t.Fatalf("Unicode rejection lost wire detail or correlation: %+v", rejected)
+	}
+	write(`{"session_id":"s","content":"hello","request_id":"valid-request"}`)
+	rejected = ErrorFrame{}
 	readWS(t, ws, &rejected)
 	if rejected.Status != 400 || rejected.SessionID != "s" || rejected.RequestID != "valid-request" || rejected.ErrorCode != "bad_message" {
 		t.Fatalf("application rejection lost correlation: %+v", rejected)
