@@ -1,6 +1,7 @@
 package app
 
 import (
+	"database/sql"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -55,6 +56,8 @@ func TestMetricsAndUsageRoutes(t *testing.T) {
 		{"/api/usage?tree=no&limit=10&limit=2", "admin", 200},
 		{"/api/usage?tree=t", "admin", 400}, {"/api/usage?tree=bogus", "admin", 422},
 		{"/api/usage?limit=0", "admin", 422}, {"/api/usage?limit=201", "admin", 422},
+		{"/api/usage?limit=%2B1_0.000", "admin", 200}, {"/api/usage?limit=1.0_0", "admin", 422},
+		{"/api/usage?limit=200.000000000000000000001", "admin", 422},
 		{"/api/usage?group_by=", "admin", 400}, {"/api/usage?since=", "admin", 400},
 	} {
 		if got := call(item.path, item.key); got.Code != item.status {
@@ -101,6 +104,23 @@ func TestMetricsEventAuditPrecedesScrapeAndUsage(t *testing.T) {
 	publish("tool_call_result", map[string]any{"tool_name": "Bash", "tool_success": true, "duration_ms": 0})
 	publish("tool_call_result", map[string]any{"tool_name": "Bash"})
 	publish("turn_result", session.Result{Rounds: 2})
+	observer.onEvent(session.Event{Type: "compact_done", SessionID: "session-a", Data: map[string]any{
+		"original_tokens": json.Number("1" + strings.Repeat("0", 309)), "compressed_tokens": 7,
+	}})
+	err = db.WithConn(t.Context(), sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
+		var original sql.NullInt64
+		var compressed int64
+		if err := queries.QueryRowContext(t.Context(), "SELECT original_tokens, compressed_tokens FROM audit_compaction").Scan(&original, &compressed); err != nil {
+			return err
+		}
+		if original.Valid || compressed != 7 {
+			t.Errorf("compaction audit tokens = (%+v, %d), want (NULL, 7)", original, compressed)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	wire := httpapi.New(httpapi.Options{Register: observer.register})
 	out := httptest.NewRecorder()
 	wire.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/api/usage?group_by=session", nil))
