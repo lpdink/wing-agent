@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -25,6 +27,11 @@ func TestMetricsAndUsageRoutes(t *testing.T) {
 	gateway := &App{ctx: t.Context(), path: path, logger: slog.New(slog.DiscardHandler), version: "test"}
 	gateway.setSetup(nil)
 	observer := gateway.newMetrics(time.Now(), "revision", nil)
+	subscriberReads := 0
+	observer.eventSubscribers = func() int {
+		subscriberReads++
+		return 1
+	}
 	wire := httpapi.New(httpapi.Options{
 		Policy: func() httpapi.Policy { return gateway.state.Load().policy }, Register: observer.register,
 	})
@@ -38,7 +45,8 @@ func TestMetricsAndUsageRoutes(t *testing.T) {
 	}
 	w := call("/metrics", "")
 	if w.Code != 200 || w.Header().Get("Content-Type") != metrics.ContentType ||
-		!strings.Contains(w.Body.String(), "wing_gateway_setup_mode 1\n") {
+		!strings.Contains(w.Body.String(), "wing_gateway_setup_mode 1\n") ||
+		!strings.Contains(w.Body.String(), "wing_event_bus_subscribers 1\n") || subscriberReads != 1 {
 		t.Fatalf("setup scrape returned %d: %s", w.Code, w.Body)
 	}
 	if got := call("/api/usage", ""); got.Code != 503 {
@@ -144,4 +152,38 @@ func TestMetricsEventAuditPrecedesScrapeAndUsage(t *testing.T) {
 			t.Errorf("missing %s", row)
 		}
 	}
+}
+
+func TestMetricsRecordBackgroundJobCompletion(t *testing.T) {
+	gateway := &App{ctx: t.Context(), logger: slog.New(slog.DiscardHandler)}
+	observer := gateway.newMetrics(time.Now(), "", nil)
+	const job = "session-eviction"
+	started := time.Now().Add(-time.Second)
+	observer.observeBackgroundJob(t.Context(), job, started, nil)
+	first := backgroundSuccessSample(observer.registry.Render(metrics.Sources{}))
+	if first == "" {
+		t.Fatal("successful job did not publish its completion time")
+	}
+	observer.observeBackgroundJob(t.Context(), job, started, errors.New("scan failed"))
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	observer.observeBackgroundJob(canceled, job, started, nil)
+	scrape := observer.registry.Render(metrics.Sources{})
+	if got := backgroundSuccessSample(scrape); got != first {
+		t.Errorf("unsuccessful runs replaced completion reading %q with %q", first, got)
+	}
+	if !strings.Contains(scrape, `wing_background_job_failures_total{job="session-eviction"} 1`+"\n") ||
+		!strings.Contains(scrape, `wing_background_job_duration_seconds{job="session-eviction"} `) {
+		t.Errorf("job duration or failure count missing: %s", scrape)
+	}
+}
+
+func backgroundSuccessSample(scrape string) string {
+	const prefix = `wing_background_job_last_success_timestamp_seconds{job="session-eviction"} `
+	for line := range strings.SplitSeq(scrape, "\n") {
+		if value, ok := strings.CutPrefix(line, prefix); ok {
+			return value
+		}
+	}
+	return ""
 }
