@@ -219,10 +219,17 @@ jobs:
           tool: cargo-llvm-cov,cargo-nextest
 
       # nextest 同时执行多个测试二进制，稳定版 doctest 走 rust-static。
-      - name: Cargo test (instrumented)
+      - name: Cargo nextest (instrumented)
+        id: rust_tests
         run: |
           cargo llvm-cov clean --profraw-only
-          cargo llvm-cov nextest --workspace --no-report --no-fail-fast
+          cargo llvm-cov nextest --workspace --no-report --no-fail-fast \
+            -E 'not binary(tui_event_stream_events)'
+
+      # 这个测试二进制要调用 setsid()，nextest 为每个用例创建的进程组会阻止它。
+      - name: Cargo test (instrumented TUI terminal)
+        if: ${{ !cancelled() && steps.rust_tests.outcome != 'skipped' }}
+        run: cargo llvm-cov --workspace --test tui_event_stream_events --no-report
 
       # 覆盖率产物（供 coverage-report job 渲染 PR 评论）：测试挂掉时也要导。
       # 只读既有 profraw 生成报告，不重跑测试；--summary-only 去掉 segments 明细
