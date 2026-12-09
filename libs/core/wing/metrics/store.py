@@ -262,13 +262,14 @@ def _contributions(window: Window) -> tuple[str, list[Any]]:
 
     摊平是同一条流上 ``COUNT(DISTINCT session_id)`` 的前提：``sessions`` 必须跨表
     去重（同一会话既调模型又用工具时，两次 ``COUNT(DISTINCT)`` 相加会翻倍）。
-    用户输入度量只统计 accepted 输入，对应 ``tool_call_id IS NULL`` 的审计行。
+    定向答复参与会话去重，两个消息度量只统计 ``tool_call_id IS NULL`` 的 accepted 输入。
     """
     where, params = _audit_predicate(window)
     sql = (
         "SELECT session_id AS session_id, substr(ts, 1, 10) AS day,"
         " 1 AS llm_calls, 0 AS tool_calls, 0 AS tool_errors, 0 AS user_messages,"
-        " 0 AS human_messages, prompt_tokens AS prompt_tokens, completion_tokens AS completion_tokens,"
+        " 0 AS human_messages, prompt_tokens AS prompt_tokens,"
+        " completion_tokens AS completion_tokens,"
         " cached_tokens AS cached_tokens, COALESCE(duration_ms, 0) AS llm_time_ms,"
         " 0 AS tool_time_ms"
         f" FROM audit_llm_call WHERE {where}"
@@ -278,9 +279,11 @@ def _contributions(window: Window) -> tuple[str, list[Any]]:
         " COALESCE(duration_ms, 0)"
         f" FROM audit_tool_call WHERE {where}"
         " UNION ALL"
-        " SELECT session_id, substr(ts, 1, 10), 0, 0, 0, 1,"
-        " CASE WHEN sender_kind = 'user' THEN 1 ELSE 0 END, 0, 0, 0, 0, 0"
-        f" FROM audit_user_message WHERE {where} AND tool_call_id IS NULL"
+        " SELECT session_id, substr(ts, 1, 10), 0, 0, 0,"
+        " CASE WHEN tool_call_id IS NULL THEN 1 ELSE 0 END,"
+        " CASE WHEN tool_call_id IS NULL AND sender_kind = 'user' THEN 1 ELSE 0 END,"
+        " 0, 0, 0, 0, 0"
+        f" FROM audit_user_message WHERE {where}"
     )
     return sql, params * 3
 

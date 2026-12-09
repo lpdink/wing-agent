@@ -1347,8 +1347,7 @@ class Session:
     ) -> None:
         """投递用户消息。
 
-        先写入第一条消息 metadata（标题）与最后互动时间，再转发给 agent。
-        tool_call_id 非 None 时表示这是对某个 Ask 事件的定向回复。
+        普通输入可设置会话标题。普通输入和定向 Ask 回复均在转发前更新互动时间。
         media 非空时消息携带媒体引用（字节在会话媒体目录；引用已由
         ``SessionManager._post`` 校验可兑现）。来源会话 id 可以是客户端声明或
         wake 触发源，随内部 ``sender`` 覆盖值透传给 agent。
@@ -1367,7 +1366,8 @@ class Session:
         validate_message_sender(sender)
         require_utf8(content, field="message content")
         previous_title = self._metadata.session_name
-        self._check_first_message_metadata(content, sender)
+        if tool_call_id is None:
+            self._check_first_message_metadata(content, sender)
         self._metadata.last_interaction = datetime.now().isoformat()
         try:
             if self._materialized:

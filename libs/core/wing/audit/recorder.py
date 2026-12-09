@@ -1,7 +1,6 @@
 """wing/audit/recorder.py — 将事件与定向 Ask 答复追加到 ``audit_*`` 表。
 
-每条审计事实一次 INSERT（同步、自动提交、微秒级），不再有「读整份 JSON → 聚合 → 重写」
-的写放大。记录器只做分发与取值，落库语义（降级 / 迁移）全在 ``wing.db``。
+每条审计事实同步追加一行，使用事实发生时的时间戳。数据库降级与迁移由 ``wing.db`` 处理。
 
 不变量：
   - ``ToolCallResultEvent.duration_ms is None`` = 未真实执行（中断合成 / 参数非法 /
@@ -60,9 +59,9 @@ def _stamp(created_at: datetime) -> tuple[int, str]:
 
 
 class AuditRecorder:
-    """EventBus 订阅者：按事件类型把一行行事实写进 ``wing.db``。
+    """将 EventBus 事件和成功投递的定向答复写入 ``wing.db``。
 
-    ``database`` 缺省时每条事件现取进程单例 ``get_database()``——``reset_database()``
+    ``database`` 缺省时每次写入现取进程单例 ``get_database()``——``reset_database()``
     之后的状态切换对已订阅的记录器透明（测试隔离依赖这一点）。
     """
 
