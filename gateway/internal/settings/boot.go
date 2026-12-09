@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/lpdink/wing-agent/gateway/internal/settings/resourcepath"
 )
 
 type BootFailure string
@@ -46,7 +48,7 @@ func Boot(path string) BootResult {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		initial := map[string]any{"providers": []any{}, "agents": []any{}}
-		if err := atomicWrite(path, []byte(bootTemplate())); err != nil {
+		if err := atomicWrite(path, []byte(emitConfig(initial, nil))); err != nil {
 			result.Reason = MissingFile
 			result.Detail = fmt.Sprintf("config.yaml 不存在，模板也写不出来：%v", err)
 			result.Problems = append(result.Problems, documentProblem(result.Detail))
@@ -147,10 +149,6 @@ func endpointOf(mapping yamlMapping) Endpoint {
 	return endpoint
 }
 
-func bootTemplate() string {
-	return "# wing-agent configuration — $WING_HOME/core/config.yaml\n\n# ── Providers\nproviders: []\n\n# ── Agents\nagents: []\n"
-}
-
 // ConfigPath resolves the settings file in the supplied WING_HOME. An empty
 // argument selects the default home. The caller supplies any environment override.
 func ConfigPath(wingHome string) (string, error) {
@@ -161,7 +159,7 @@ func ConfigPath(wingHome string) (string, error) {
 		}
 		wingHome = filepath.Join(home, ".wing")
 	}
-	path, err := expandUser(wingHome)
+	path, err := resourcepath.ExpandUser(wingHome)
 	if err != nil {
 		return "", err
 	}

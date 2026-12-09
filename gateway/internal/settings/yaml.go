@@ -398,6 +398,15 @@ func projectValue(value any) any {
 		return value.value
 	case []byte:
 		return strings.ToValidUTF8(string(value), "\uFFFD")
+	case int:
+		return json.Number(strconv.Itoa(value))
+	case json.Number:
+		if strings.ContainsAny(string(value), ".eE") {
+			if number, err := value.Float64(); err == nil {
+				return projectValue(number)
+			}
+		}
+		return value
 	case float64:
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return nil
