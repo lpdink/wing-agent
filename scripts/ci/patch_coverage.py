@@ -5,6 +5,7 @@
 - diff = ``git diff --unified=0 -M <merge-base(--base, HEAD)> HEAD`` 的新增行；
 - Python = coverage.py JSON 的 ``executed_lines`` / ``missing_lines``（语句行；
   排除行不参与）；Rust = cargo-llvm-cov 的 LCOV（``DA`` 行记录，count 0 = 未执行）；
+- Go = 单测与进程级覆盖率 profile 的可执行区间，计入每个区间上的源码行；
 - 覆盖率 = 命中行 / 可执行行（**行级**，与总量统计的语句+分支/区域口径不同）。
 
 **统计面** = 覆盖率产物自己覆盖的文件（Python 是 pyproject 的 ``source``，Rust 是
@@ -227,6 +228,42 @@ def parse_lcov(text: str, root: Path) -> dict[str, dict[int, int]]:
     return out
 
 
+_GO_BLOCK = re.compile(r"^(.+):(\d+)\.(\d+),(\d+)\.(\d+) (\d+) (\d+)$")
+
+
+def parse_go_profiles(profiles: list[Path], root: Path) -> dict[str, dict[int, int]]:
+    """Merge unit and process profiles by block before projecting to source lines."""
+    blocks: dict[tuple[str, int, int, int, int], int] = {}
+    for profile in profiles:
+        with profile.open(encoding="utf-8") as handle:
+            if next(handle, "").strip() != "mode: atomic":
+                raise ValueError(f"expected atomic Go coverage: {profile}")
+            for line in handle:
+                match = _GO_BLOCK.fullmatch(line.rstrip("\n"))
+                if not match:
+                    raise ValueError(
+                        f"invalid Go coverage block in {profile}: {line!r}"
+                    )
+                path = _rel(
+                    match[1].removeprefix("github.com/lpdink/wing-agent/"), root
+                )
+                if not path.startswith("gateway/") or int(match[6]) == 0:
+                    continue
+                start, start_column, end, end_column = map(int, match.group(2, 3, 4, 5))
+                key = (path, start, start_column, end, end_column)
+                blocks[key] = blocks.get(key, 0) + int(match[7])
+    out: dict[str, dict[int, int]] = {}
+    for (path, start, _, end, end_column), hits in blocks.items():
+        lines = out.setdefault(path, {})
+        for line in range(start, end + (end_column > 1)):
+            lines[line] = min(lines.get(line, hits), hits)
+    return out
+
+
+def _is_go_test(path: str) -> bool:
+    return path.endswith("_test.go")
+
+
 # ─── 判定 ────────────────────────────────────────────────────────
 
 
@@ -255,7 +292,7 @@ def compute_python(
     return files
 
 
-def compute_rust(
+def compute_line_counts(
     added: dict[str, set[int]],
     coverage: dict[str, dict[int, int]],
 ) -> list[FilePatch]:
@@ -367,6 +404,7 @@ def run_gate(
     base: str,
     min_percent: float,
     root: Path,
+    coverage_extra: list[Path] | None = None,
 ) -> PatchResult:
     result = PatchResult(lang=lang, base=base, merge_base=None, min=min_percent)
     if not coverage_path.exists():
@@ -394,16 +432,18 @@ def run_gate(
             diff, suffix=".py", is_test=_is_python_test
         )
     else:
-        coverage = parse_lcov(coverage_path.read_text(), root)
-        result.files = compute_rust(diff.added, coverage)
+        if lang == "go":
+            coverage = parse_go_profiles([coverage_path, *(coverage_extra or [])], root)
+            suffix, is_test = ".go", _is_go_test
+        else:
+            coverage = parse_lcov(coverage_path.read_text(), root)
+            suffix, is_test = ".rs", _is_rust_test
+        result.files = compute_line_counts(diff.added, coverage)
         result.unmeasured = collect_unmeasured(
-            diff.added,
-            set(coverage),
-            suffix=".rs",
-            is_test=_is_rust_test,
+            diff.added, set(coverage), suffix=suffix, is_test=is_test
         )
         result.removed_tests = collect_removed_tests(
-            diff, suffix=".rs", is_test=_is_rust_test
+            diff, suffix=suffix, is_test=is_test
         )
     return judge(result)
 
@@ -420,8 +460,15 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--lang", choices=["python", "rust"], help="coverage format")
-    parser.add_argument("--coverage", metavar="PATH", help="coverage JSON / LCOV")
+    parser.add_argument(
+        "--lang", choices=["python", "rust", "go"], help="coverage format"
+    )
+    parser.add_argument(
+        "--coverage", metavar="PATH", help="coverage JSON / LCOV / Go profile"
+    )
+    parser.add_argument(
+        "--coverage-extra", type=Path, action="append", help="additional Go profile"
+    )
     parser.add_argument(
         "--base", metavar="REF", help="base branch ref (merge-base with HEAD)"
     )
@@ -487,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         base=args.base,
         min_percent=args.min,
         root=root,
+        coverage_extra=args.coverage_extra,
     )
     print(format_report(result))
     if args.out_json:
@@ -635,6 +683,23 @@ def _run_selftest() -> int:
     rs = parse_lcov(lcov, root)
     check("lcov: 解析与归一", rs["src/lib.rs"] == {1: 1, 2: 0, 3: 7}, repr(rs))
 
+    with tempfile.TemporaryDirectory(prefix="wing-go-coverage-") as temporary:
+        unit = Path(temporary) / "unit.out"
+        probe = Path(temporary) / "probe.out"
+        source = "github.com/lpdink/wing-agent/gateway/internal/test/file.go"
+        unit.write_text(
+            f"mode: atomic\n{source}:5.2,6.1 1 2\n{source}:5.5,7.2 2 0\n"
+            f"{source}:9.1,9.12 1 0\n",
+            encoding="utf-8",
+        )
+        probe.write_text(f"mode: atomic\n{source}:5.5,7.2 2 1\n", encoding="utf-8")
+        go = parse_go_profiles([unit, probe], root)
+        check(
+            "go: 合并单测和探针区间后按行计数",
+            go == {"gateway/internal/test/file.go": {5: 1, 6: 1, 7: 1, 9: 0}},
+            repr(go),
+        )
+
     files = compute_python(
         {"x.py": {1, 2, 3, 4, 5}, "nope.py": {1}}, {"x.py": ({1, 2}, {1, 2, 3})}
     )
@@ -643,7 +708,9 @@ def _run_selftest() -> int:
         files == [FilePatch("x.py", covered=2, total=3, missing=[3])],
         repr(files),
     )
-    files = compute_rust({"src/lib.rs": {1, 2, 3}}, {"src/lib.rs": {1: 1, 2: 0, 99: 1}})
+    files = compute_line_counts(
+        {"src/lib.rs": {1, 2, 3}}, {"src/lib.rs": {1: 1, 2: 0, 99: 1}}
+    )
     check(
         "rust: count 0 计未命中",
         files == [FilePatch("src/lib.rs", covered=1, total=2, missing=[2])],

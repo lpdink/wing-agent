@@ -1,0 +1,80 @@
+name: Go Gateway
+
+on:
+  push:
+    branches: [feature/go-gateway]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-gateway-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Go check and race tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - name: Format and static analysis
+        run: make check-go
+      - name: Unit tests under race detector
+        run: make test-go-race
+      - name: Build native gateway
+        env:
+          CGO_ENABLED: "0"
+        run: make build-go
+      - name: Package gateway
+        run: tar -czf "wing-gateway-$(go env GOOS)-$(go env GOARCH).tar.gz" -C target/go wing-gateway
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wing-gateway-${{ matrix.os }}
+          path: wing-gateway-*.tar.gz
+          if-no-files-found: error
+
+  probe:
+    name: Go Gateway probe and coverage
+    runs-on: ubuntu-latest
+    env:
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install preserved Python probes
+        run: uv sync --locked --no-install-package wing-cli
+      - name: Install command dependencies
+        run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+      - name: Run Python-specific baseline contracts
+        run: make test-probe-python-contract
+      - name: Record Go unit coverage
+        run: make test-go-cov
+      - name: Run unchanged probes against the instrumented Go gateway
+        run: make test-probe-go-cov
+      - name: Check patch coverage
+        run: make patch-cov-go
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-go
+          path: |
+            target/go/coverage-*.out
+            target/go/patch.json
+          if-no-files-found: warn

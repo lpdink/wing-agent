@@ -20,12 +20,12 @@ cd "$ROOT" || exit 2
 
 case "$MODE" in
   test)
-    LABELS=("python" "probe" "rust")
-    CMDS=("make test-python" "make test-probe" "make test-rust")
+    LABELS=("python" "probe" "rust" "go")
+    CMDS=("make test-python" "make test-probe" "make test-rust" "make test-go test-probe-go")
     ;;
   check)
-    LABELS=("python" "rust")
-    CMDS=("make check-python" "make check-rust")
+    LABELS=("python" "rust" "go")
+    CMDS=("make check-python" "make check-rust" "make check-go")
     ;;
   --budget)
     # 只回答"这一处算出来的份额是多少"，见下面的 `--budget` 出口。

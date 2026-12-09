@@ -47,10 +47,10 @@ install:
 check:
 	bash scripts/collect_output.sh check
 
-fmt: fmt-python fmt-rust
+fmt: fmt-python fmt-rust fmt-go
 
-# 与 CI 的格式门禁等价（Ruff format check + cargo fmt --check），供 pre-commit 快速拦截
-fmt-check: fmt-check-python fmt-check-rust
+# 与 CI 的格式门禁等价，供 pre-commit 快速拦截。
+fmt-check: fmt-check-python fmt-check-rust fmt-check-go
 
 # 只跑测试，不做静态检查（与 `check` 不重合）。
 test:
@@ -258,3 +258,76 @@ test-rust-cov:
 # 覆盖率 HTML 报告（本地排查用）
 test-rust-html:
 	cargo llvm-cov --workspace --html --output-dir target/coverage-rust
+
+# ── Go Gateway ─────────────────────────────────────────────────
+
+.PHONY: build-go build-go-cov check-go test-go test-go-race test-go-cov \
+        fmt-go fmt-check-go test-probe-go test-probe-go-full \
+        test-probe-go-cov test-probe-python-contract patch-cov-go
+
+GO ?= go
+GOFMT ?= gofmt
+STATICCHECK_VERSION := v0.8.2
+GO_OUT := $(CURDIR)/target/go
+GO_GATEWAY := $(GO_OUT)/wing-gateway
+GO_COVER_GATEWAY := $(GO_OUT)/wing-gateway-cover
+GO_UNIT_COVERAGE := $(GO_OUT)/coverage-unit.out
+GO_PROBE_COVERAGE := $(GO_OUT)/coverage-probe.out
+PYTHON_GATEWAY_BIN ?= $(CURDIR)/.venv/bin/wing-gateway
+GO_PROBE_PYTEST_ARGS = --timeout=120 $(PROBE_WORKER_ARGS)
+
+build-go:
+	mkdir -p "$(GO_OUT)"
+	$(GO) -C gateway build -mod=readonly -trimpath -o "$(GO_GATEWAY)" ./cmd/wing-gateway
+
+build-go-cov:
+	mkdir -p "$(GO_OUT)"
+	$(GO) -C gateway build -mod=readonly -covermode=atomic -cover -tags wing_probe_coverage \
+		-o "$(GO_COVER_GATEWAY)" ./cmd/wing-gateway
+
+fmt-go:
+	$(GOFMT) -w gateway
+
+fmt-check-go:
+	@files=$$($(GOFMT) -l gateway) || exit $$?; \
+	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
+
+check-go: fmt-check-go
+	$(GO) -C gateway vet -mod=readonly ./...
+	cd gateway && $(GO) run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
+
+test-go:
+	$(GO) -C gateway test -mod=readonly ./...
+
+test-go-race:
+	$(GO) -C gateway test -mod=readonly -race ./...
+
+test-go-cov:
+	mkdir -p "$(GO_OUT)"
+	$(GO) -C gateway test -mod=readonly -covermode=atomic -coverpkg=./... \
+		-coverprofile="$(GO_UNIT_COVERAGE)" ./...
+	$(GO) tool cover -func="$(GO_UNIT_COVERAGE)"
+
+test-probe-go: build-go
+	uv run python scripts/ci/go_probe.py go --binary "$(GO_GATEWAY)" -- $(GO_PROBE_PYTEST_ARGS)
+
+test-probe-go-full: build-go
+	uv run python scripts/ci/go_probe.py go-full --binary "$(GO_GATEWAY)" -- $(GO_PROBE_PYTEST_ARGS)
+
+test-probe-python-contract:
+	uv run python scripts/ci/go_probe.py python --binary "$(PYTHON_GATEWAY_BIN)" -- $(GO_PROBE_PYTEST_ARGS)
+
+test-probe-go-cov: build-go-cov
+	@set -eu; \
+	raw=$$(mktemp -d "$(GO_OUT)/covdata.XXXXXX"); \
+	trap 'rm -rf "$$raw"' EXIT; \
+	uv run python scripts/ci/go_probe.py go --binary "$(GO_COVER_GATEWAY)" \
+		--coverage-dir "$$raw" -- $(GO_PROBE_PYTEST_ARGS); \
+	$(GO) tool covdata textfmt -i="$$raw" -o="$(GO_PROBE_COVERAGE)"; \
+	$(GO) tool cover -func="$(GO_PROBE_COVERAGE)"
+
+patch-cov-go:
+	test -s "$(GO_UNIT_COVERAGE)" && test -s "$(GO_PROBE_COVERAGE)"
+	python3 scripts/ci/patch_coverage.py --lang go --coverage "$(GO_UNIT_COVERAGE)" \
+		--coverage-extra "$(GO_PROBE_COVERAGE)" --base $(PATCH_BASE) \
+		--min $(PATCH_COV_MIN) --out-json "$(GO_OUT)/patch.json"
