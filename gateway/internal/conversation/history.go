@@ -100,8 +100,9 @@ func (plan HistoryPlan) Records() ([]RawRecord, error) {
 	return records, nil
 }
 
-// PlanAppend assigns caller-provided IDs and timestamps to ordinary messages
-// and events. Each new row follows the last node in the confirmed chain.
+// PlanAppend fills missing IDs and timestamps. A pre-stamped message keeps
+// the same timestamp it carried in live events. Each row follows the confirmed tip
+// or the preceding row in the batch.
 func (chain *Chain) PlanAppend(nodes []Node, newID func() string, timestamp string) (HistoryPlan, error) {
 	plan := HistoryPlan{baseTip: chain.tip, tip: chain.tip, nodes: make([]Node, 0, len(nodes))}
 	for _, node := range nodes {

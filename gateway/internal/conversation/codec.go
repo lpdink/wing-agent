@@ -131,7 +131,7 @@ type messageRecord struct {
 	OriginSessionID   *string        `json:"origin_session_id,omitempty"`
 	ToolCallID        *string        `json:"tool_call_id,omitempty"`
 	ToolSuccess       *bool          `json:"tool_success,omitempty"`
-	Usage             *Usage         `json:"usage,omitempty"`
+	Usage             *usageRecord   `json:"usage,omitempty"`
 	StopReason        *string        `json:"stop_reason,omitempty"`
 	ToolCalls         []ToolCall     `json:"tool_calls,omitempty"`
 }
@@ -188,7 +188,7 @@ func decodeMessage(raw RawRecord) (Message, error) {
 	if err != nil {
 		return Message{}, err
 	}
-	row.Usage, err = decodeUsage(raw["usage"])
+	usage, err := decodeUsage(raw["usage"])
 	if err != nil {
 		return Message{}, err
 	}
@@ -202,7 +202,7 @@ func decodeMessage(raw RawRecord) (Message, error) {
 	}
 	message := Message{
 		Role: role, Timestamp: timestamp, Content: row.Content, Media: row.Media,
-		ToolSuccess: row.ToolSuccess, Usage: row.Usage, StopReason: row.StopReason,
+		ToolSuccess: row.ToolSuccess, Usage: usage, StopReason: row.StopReason,
 		FlatToolCalls: row.ToolCalls,
 	}
 	message.UUID = optionalText(row.UUID, &message.emptyUUID)
@@ -327,6 +327,28 @@ func decodeFlatToolCalls(value json.RawMessage) ([]ToolCall, error) {
 	return calls, nil
 }
 
+type usageRecord struct {
+	PromptTokens     json.Number `json:"prompt_tokens"`
+	CompletionTokens json.Number `json:"completion_tokens"`
+	CachedTokens     json.Number `json:"cached_tokens"`
+	FirstChunkRTMS   float64     `json:"first_chunk_rt_ms"`
+	TokensPerSecond  float64     `json:"tokens_per_sec"`
+	Model            string      `json:"model"`
+	RequestID        string      `json:"request_id"`
+	StopReason       *string     `json:"stop_reason,omitempty"`
+}
+
+func encodeUsage(usage *Usage) *usageRecord {
+	if usage == nil {
+		return nil
+	}
+	return &usageRecord{
+		PromptTokens: usage.PromptTokenCount(), CompletionTokens: usage.CompletionTokenCount(), CachedTokens: usage.CachedTokenCount(),
+		FirstChunkRTMS: usage.FirstChunkRTMS, TokensPerSecond: usage.TokensPerSecond,
+		Model: usage.Model, RequestID: usage.RequestID, StopReason: usage.StopReason,
+	}
+}
+
 func decodeUsage(value json.RawMessage) (*Usage, error) {
 	if absent(value) {
 		return nil, nil
@@ -336,17 +358,17 @@ func decodeUsage(value json.RawMessage) (*Usage, error) {
 		return nil, err
 	}
 	var usage Usage
-	for key, dst := range map[string]*int64{
-		"prompt_tokens": &usage.PromptTokens, "completion_tokens": &usage.CompletionTokens, "cached_tokens": &usage.CachedTokens,
-	} {
+	var counts [3]json.Number
+	for index, key := range [3]string{"prompt_tokens", "completion_tokens", "cached_tokens"} {
 		if raw, exists := row[key]; exists {
-			number, ok := jsonInteger(raw)
+			number, ok := exactJSONInteger(raw)
 			if !ok {
 				return nil, fmt.Errorf("invalid usage field %s", key)
 			}
-			*dst = number
+			counts[index] = number
 		}
 	}
+	usage.SetTokenCounts(counts[0], counts[1], counts[2])
 	for key, dst := range map[string]*float64{"first_chunk_rt_ms": &usage.FirstChunkRTMS, "tokens_per_sec": &usage.TokensPerSecond} {
 		if raw, exists := row[key]; exists {
 			value, ok := jsonFloat(raw)
@@ -448,7 +470,7 @@ func encodeMessage(message Message, timestamp string) (RawRecord, error) {
 		Role:              message.Role, Timestamp: message.Timestamp, Content: message.Content,
 		Media: message.Media, OriginSessionID: optionalField(message.OriginSessionID, message.emptyOrigin),
 		ToolCallID: optionalField(message.ToolCallID, message.emptyToolCall), ToolSuccess: message.ToolSuccess,
-		Usage: message.Usage, StopReason: message.StopReason, ToolCalls: message.FlatToolCalls,
+		Usage: encodeUsage(message.Usage), StopReason: message.StopReason, ToolCalls: message.FlatToolCalls,
 	}
 	if trimSpace(row.Timestamp) == "" {
 		row.Timestamp = timestamp
