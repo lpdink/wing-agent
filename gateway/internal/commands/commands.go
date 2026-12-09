@@ -1,0 +1,160 @@
+// Package commands loads user Markdown commands and renders their prompt text.
+package commands
+
+import (
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"unicode"
+
+	"github.com/lpdink/wing-agent/gateway/internal/settings/resourcepath"
+)
+
+type Command struct {
+	Name        string   `json:"name"`
+	Aliases     []string `json:"aliases"`
+	Description string   `json:"description"`
+	Params      string   `json:"params"`
+	file        string
+}
+
+type Diagnostic struct {
+	Path    string
+	Message string
+}
+
+// Registry is an immutable registration snapshot. Registering a name or alias
+// again changes its binding while retaining the order of the original key.
+type Registry struct {
+	byName map[string]Command
+	order  []string
+}
+
+// Load reads command metadata from each path pattern in declaration order.
+// Per-file errors produce diagnostics. A pattern error returns an empty registry.
+func Load(cwd string, patterns []string) (*Registry, []Diagnostic, error) {
+	registry := &Registry{byName: make(map[string]Command)}
+	var diagnostics []Diagnostic
+	for _, pattern := range patterns {
+		paths, err := resourcepath.Match(cwd, pattern, true)
+		if err != nil {
+			return &Registry{}, diagnostics, err
+		}
+		for _, path := range paths {
+			if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			command, diagnostic := loadCommand(path)
+			if diagnostic != "" {
+				diagnostics = append(diagnostics, Diagnostic{Path: path, Message: diagnostic})
+			}
+			if command != nil {
+				registry.register(*command)
+			}
+		}
+	}
+	return registry, diagnostics, nil
+}
+
+func (r *Registry) register(command Command) {
+	keys := append([]string{command.Name}, command.Aliases...)
+	for _, key := range keys {
+		if _, exists := r.byName[key]; !exists {
+			r.order = append(r.order, key)
+		}
+		r.byName[key] = command
+	}
+}
+
+func (r *Registry) List() []Command {
+	commands := []Command{}
+	if r == nil {
+		return commands
+	}
+	seen := make(map[string]bool)
+	for _, key := range r.order {
+		command := r.byName[key]
+		if !seen[command.Name] {
+			seen[command.Name] = true
+			command.Aliases = slices.Clone(command.Aliases)
+			commands = append(commands, command)
+		}
+	}
+	return commands
+}
+
+// Expand reads the command's current file contents when the name is registered.
+func (r *Registry) Expand(name, args string) (text string, found bool, err error) {
+	if r == nil {
+		return "", false, nil
+	}
+	command, found := r.byName[name]
+	if !found {
+		return "", false, nil
+	}
+	_, text, err = readMarkdown(command.file)
+	if err != nil {
+		return "", false, fmt.Errorf("read prompt command file %s: %w", command.file, err)
+	}
+	text = strings.ReplaceAll(text, "$ARGUMENTS", args)
+	if strings.HasPrefix(strings.TrimSpace(text), "/") {
+		text = " " + text
+	}
+	if args != "" {
+		text += " <user_input>" + args + "</user_input>"
+	}
+	return text, true, nil
+}
+
+// ExpandInput resolves a slash command. Unknown commands and unreadable files
+// return the original input, so callers can record a diagnostic and still deliver it.
+func (r *Registry) ExpandInput(input string) (string, error) {
+	if !strings.HasPrefix(input, "/") {
+		return input, nil
+	}
+	inputBody := strings.TrimLeftFunc(strings.TrimLeft(input, "/"), unicode.IsSpace)
+	name, args := inputBody, ""
+	if index := strings.IndexFunc(inputBody, unicode.IsSpace); index >= 0 {
+		name = inputBody[:index]
+		args = strings.TrimLeftFunc(inputBody[index:], unicode.IsSpace)
+	}
+	if name == "" {
+		return input, nil
+	}
+	text, found, err := r.Expand(name, args)
+	if !found {
+		return input, err
+	}
+	return text, nil
+}
+
+func loadCommand(path string) (*Command, string) {
+	metadata, _, err := readMarkdown(path)
+	if err != nil {
+		return nil, fmt.Sprintf("Failed to load prompt command: %v", err)
+	}
+	originalName := metadata["name"]
+	if !truthy(originalName) {
+		return nil, "missing required 'name' field"
+	}
+	command := Command{
+		Name:    strings.ReplaceAll(metadataText(originalName), " ", ""),
+		Aliases: []string{}, Params: "[args]", file: path,
+	}
+	if description, exists := metadata["description"]; exists {
+		command.Description = metadataText(description)
+	}
+	raw, exists := metadata["aliases"]
+	if !exists {
+		return &command, ""
+	}
+	aliases, ok := raw.([]any)
+	if !ok {
+		return &command, "'aliases' should be a list"
+	}
+	for _, alias := range aliases {
+		command.Aliases = append(command.Aliases, metadataText(alias))
+	}
+	return &command, ""
+}
