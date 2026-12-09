@@ -72,6 +72,37 @@ func TestForkMetadataFailureDoesNotPublishChild(t *testing.T) {
 	}
 }
 
+func TestMemoryForkWithLoopingFileRoot(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	source, err := service.Create(ctx, CreateOptions{Backend: ptr("memory")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := serviceWatcher(t, ctx, service, source.ID, "memory-source")
+	if err := service.Post(ctx, source.ID, Input{RequestID: "seed", Content: "memory history"}); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, ctx, events, "done")
+
+	moved := filepath.Join(t.TempDir(), "sessions")
+	if err := os.Rename(root, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(root), root); err != nil {
+		t.Fatal(err)
+	}
+	branch, err := service.Fork(ctx, source.ID, "current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := service.Resume(ctx, branch.Session.ID, Override{})
+	if err != nil || child.Backend != "memory" || value(child.Metadata.ForkedFrom) != source.ID ||
+		len(child.Messages) != 1 || child.Messages[0].Text() != "memory history" {
+		t.Fatalf("resumed memory fork: %+v, %v", child, err)
+	}
+}
+
 func TestForkToolArgumentsMatchStagedJSONAndColdHistory(t *testing.T) {
 	ctx := testContext(t)
 	service, _, root := fileService(t, ctx, Options{})
