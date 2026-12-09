@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
-from collections import defaultdict
+from collections import Counter
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,7 @@ import pytest_asyncio
 
 from wing_probe import Probe, ProbeInvariantError
 from wing_probe.env import coverage_enabled
+from wing_probe.sharding import shard_paths
 
 #: 现场转储策略（``on-fail`` / ``always`` / ``never``）。
 DUMP_MODE_ENV = "PROBE_DUMP"
@@ -95,19 +96,7 @@ def pytest_collection_modifyitems(
     except ValueError as exc:
         raise pytest.UsageError("--probe-shard requires 1 <= INDEX <= TOTAL") from exc
 
-    files: dict[Path, list[pytest.Item]] = defaultdict(list)
-    for item in items:
-        files[item.path].append(item)
-    # Match xdist's file granularity and use case count to balance the runner
-    # matrix. Sorting ties by path keeps assignments identical in every worker.
-    sizes = [0] * total
-    selected: set[Path] = set()
-    for path in sorted(files, key=lambda path: (-len(files[path]), path)):
-        slot = min(range(total), key=sizes.__getitem__)
-        sizes[slot] += len(files[path])
-        if slot == index - 1:
-            selected.add(path)
-
+    selected = shard_paths(Counter(item.path for item in items), total)[index - 1]
     deselected = [item for item in items if item.path not in selected]
     config.hook.pytest_deselected(items=deselected)
     items[:] = [item for item in items if item.path in selected]

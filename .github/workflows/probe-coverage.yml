@@ -102,7 +102,7 @@ jobs:
   # ── 两侧测量：merge-base worktree 与 PR head 各跑一遍 ────────────────
   measure:
     name: Probe Coverage (${{ matrix.side }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     needs: resolve
     strategy:

@@ -243,7 +243,7 @@ jobs:
       - name: Install coverage and test tools
         uses: taiki-e/install-action@v2
         with:
-          tool: ${{ inputs.ref == '' && 'cargo-llvm-cov,cargo-nextest' || 'cargo-llvm-cov' }}
+          tool: ${{ inputs.ref == '' && 'cargo-llvm-cov,cargo-nextest@0.9.152' || 'cargo-llvm-cov' }}
 
       # nextest 同时执行多个测试二进制，稳定版 doctest 走 rust-static。
       - name: Cargo nextest (instrumented)
