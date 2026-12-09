@@ -11,7 +11,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
-func loadChain(log storage.MessageLog) (*conversation.Chain, error) {
+func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*conversation.Chain, error) {
 	var nodes []conversation.Node
 	err := log.Scan(func(line json.RawMessage) bool {
 		raw, err := conversation.ParseRecord(line)
@@ -23,7 +23,7 @@ func loadChain(log storage.MessageLog) (*conversation.Chain, error) {
 			}
 		}
 		if err != nil {
-			slog.Debug("Skipping unreadable session history record", "error", err)
+			logger.Debug("Skipping unreadable session history record", "session_id", id, "error", err)
 		}
 		return true
 	})

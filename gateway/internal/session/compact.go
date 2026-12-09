@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -207,7 +206,7 @@ func (t *Turn) startBackground(st *state, work conversation.CompactWork) {
 			st.recordCompactUsage(request, summary)
 			pending, err := request.Work.Pending(summary.Text, &summary.Usage, stamp(time.Now()))
 			if err != nil {
-				slog.Warn("Background compaction did not produce a summary", "session_id", owner.id, "error", err)
+				st.managed.service.options.Logger.Warn("Background compaction did not produce a summary", "session_id", owner.id, "error", err)
 				return nil
 			}
 			st.pendingCompact = &pending
@@ -219,7 +218,7 @@ func (t *Turn) startBackground(st *state, work conversation.CompactWork) {
 				err = st.managed.log.WriteAux(conversation.PendingCompactKey, data)
 			}
 			if err != nil {
-				slog.Warn("Could not save pending compaction", "session_id", owner.id, "error", err)
+				st.managed.service.options.Logger.Warn("Could not save pending compaction", "session_id", owner.id, "error", err)
 			}
 			return nil
 		})
@@ -240,14 +239,14 @@ func (st *state) loadPending() {
 			return
 		}
 	}
-	slog.Warn("Could not load pending compaction", "session_id", st.managed.id, "error", err)
+	st.managed.service.options.Logger.Warn("Could not load pending compaction", "session_id", st.managed.id, "error", err)
 	st.clearPending()
 }
 
 func (st *state) clearPending() {
 	st.pendingCompact = nil
 	if err := st.managed.log.DeleteAux(conversation.PendingCompactKey); err != nil {
-		slog.Warn("Could not discard pending compaction", "session_id", st.managed.id, "error", err)
+		st.managed.service.options.Logger.Warn("Could not discard pending compaction", "session_id", st.managed.id, "error", err)
 	}
 }
 

@@ -48,6 +48,7 @@ type Backend interface {
 // commit point and must enqueue their work without reentering the service.
 type Options struct {
 	File             Backend
+	Logger           *slog.Logger
 	Config           func() *settings.Config
 	Tools            *tools.Registry
 	Run              RunTurn
@@ -106,6 +107,9 @@ type managedSession struct {
 }
 
 func NewService(ctx context.Context, opts Options) *Service {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
 	if opts.Tools == nil {
 		opts.Tools = tools.NewRegistry()
 	}
@@ -138,7 +142,7 @@ func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, erro
 	}
 	if adopted {
 		if req.ParentSessionID != nil {
-			slog.Warn(fmt.Sprintf("Session %s: create-or-adopt ignores parent session id %q (lineage is written once, at creation)", owner.id, *req.ParentSessionID))
+			s.options.Logger.WarnContext(ctx, fmt.Sprintf("Session %s: create-or-adopt ignores parent session id %q (lineage is written once, at creation)", owner.id, *req.ParentSessionID), "session_id", owner.id)
 		}
 		return owner.updateBinding(ctx, req.Override.resume(), tags)
 	}
@@ -243,7 +247,7 @@ func (s *Service) resolveLocked(id string) (string, Backend, error) {
 			continue
 		}
 		if owner := s.loaded[key]; owner != nil {
-			logAlias(id, key)
+			s.logAlias(id, key)
 			return key, owner.managed.store, nil
 		}
 		exists, err := store.Exists(key)
@@ -251,7 +255,7 @@ func (s *Service) resolveLocked(id string) (string, Backend, error) {
 			return "", nil, err
 		}
 		if exists {
-			logAlias(id, key)
+			s.logAlias(id, key)
 			return key, store, nil
 		}
 	}
@@ -296,9 +300,9 @@ func validateID(id, field string) error {
 	return nil
 }
 
-func logAlias(requested, canonical string) {
+func (s *Service) logAlias(requested, canonical string) {
 	if requested != canonical {
-		slog.Warn(fmt.Sprintf("session id %q resolves to existing session %q on this filesystem (case / Unicode-normalization insensitive); using the on-disk id", requested, canonical))
+		s.options.Logger.Warn(fmt.Sprintf("session id %q resolves to existing session %q on this filesystem (case / Unicode-normalization insensitive); using the on-disk id", requested, canonical))
 	}
 }
 
@@ -380,7 +384,7 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	if err != nil {
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
-	chain, err := loadChain(log)
+	chain, err := loadChain(log, s.options.Logger, id)
 	if err != nil {
 		log.Seal()
 	}
@@ -604,7 +608,7 @@ func (st *state) flush() {
 	if m := st.managed; m != nil && m.materialized && st.usageDirty {
 		st.lastUsageFlush = time.Now()
 		if err := m.store.SaveMetadata(m.id, m.metadata); err != nil {
-			slog.Warn("Could not flush session metadata", "session_id", m.id, "error", err)
+			m.service.options.Logger.Warn("Could not flush session metadata", "session_id", m.id, "error", err)
 		} else {
 			st.usageDirty = false
 		}
