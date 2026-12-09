@@ -41,7 +41,9 @@ func TestSummaryUsesSameModelBindingAndTextOnlyWindow(t *testing.T) {
 		Media: []conversation.MediaRef{{ID: "image", MIME: "image/png", Bytes: 20, Width: 1, Height: 1}}}
 	work := conversation.NewChain([]conversation.Node{{Message: &window}}).PlanManualCompact()
 	thinking, effort := false, "low"
-	resources := conversation.Resources{}
+	resources := conversation.Resources{Rules: []conversation.RuleFile{{
+		Source: conversation.ResourceSource{Path: "/fixture/rules.md", Mtime: "2026-12-08T00:00:00"}, Content: "rules",
+	}}}
 	request := CompactRequest{SessionID: "compact-fixture", Work: work, Instruction: "  preserve exact facts  ", Binding: Binding{
 		Model: "wire-model", Provider: "fixture", Thinking: &thinking, Effort: &effort,
 		System: resources.SystemPrompt("base", "append"), SystemCache: resources.CacheParts("base", "append"),
@@ -70,7 +72,8 @@ func TestSummaryUsesSameModelBindingAndTextOnlyWindow(t *testing.T) {
 		}
 		observation := <-observed
 		segments := observation.Segments
-		if observation.Purpose != "compact" || observation.Provider != "fixture" || len(segments) < 4 || segments[0].Label != "system:base" || segments[1].Label != "system:append" || segments[2].Label != "system:wire" {
+		if observation.Purpose != "compact" || observation.Provider != "fixture" || len(segments) < 4 || segments[0].Label != "system:base" || segments[1].Label != "system:append" || segments[2].Label != "rules:/fixture/rules.md" || segments[2].Src == nil || segments[2].Src.MTime == nil ||
+			*segments[2].Src.MTime != "2026-12-08T00:00:00" || segments[3].Label != "system:wire" {
 			t.Fatalf("wrong summary cache observation: %+v", observation)
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
@@ -280,5 +281,92 @@ func TestEmptyGenerationExhaustsItsOwnRetryBudget(t *testing.T) {
 		if retry.Stage != "generation" || retry.Attempt != index+1 || retry.Exhausted != (index == 2) {
 			t.Errorf("unexpected retry observation: %+v", retry)
 		}
+	}
+}
+
+func TestTransportRetriesDoNotConsumeGenerationBudget(t *testing.T) {
+	for _, recover := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recover_%t", recover), func(t *testing.T) {
+			var requests atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if requests.Add(1) == 1 || !recover {
+					http.Error(w, "upstream busy", http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"retained"},"finish_reason":"length"}]}`+"\n\n",
+					`data: {"choices":[],"usage":{"prompt_tokens":18,"completion_tokens":2}}`+"\n\n", "data: [DONE]\n\n")
+			}))
+			defer upstream.Close()
+			pool, err := provider.NewPool([]provider.Config{{Name: "fixture", BaseURL: upstream.URL, MaxRetries: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			var retries []provider.Retry
+			runner := New(Dependencies{
+				Resolve: func(context.Context, *session.Turn) (Binding, error) {
+					return Binding{Provider: "fixture", Model: "wire-model", GenerationRetry: &RetryPolicy{}}, nil
+				},
+				Generate:     pool.Generate,
+				ObserveRetry: func(_ context.Context, retry provider.Retry) { retries = append(retries, retry) },
+				ObserveCache: func(context.Context, CacheCall) CacheAttribution {
+					expected := int64(12)
+					return CacheAttribution{Expected: &expected, Verdict: "hit"}
+				},
+			})
+			ctx, s, events := localSession(t, runner.Run, nil)
+			if err := s.Post(ctx, session.Input{RequestID: "transient", Content: "finish"}); err != nil {
+				t.Fatal(err)
+			}
+			notice := awaitEvent(t, ctx, events, "notice").Data.(fields)
+			if notice["attempt"] != 1 || !strings.HasPrefix(notice["message"].(string), "_generate") {
+				t.Fatalf("expected a transport notice: %+v", notice)
+			}
+			if recover {
+				live := awaitEvent(t, ctx, events, "llm_call_metrics").Data.(fields)
+				assistant := awaitEvent(t, ctx, events, "assistant_turn").Data.(fields)
+				if live["cache_expected_tokens"] != int64(12) || assistant["stop_reason"] != "max_tokens" {
+					t.Fatalf("lost cache attribution or exact finish reason: %+v / %+v", live, assistant)
+				}
+			}
+			result := awaitEvent(t, ctx, events, "done").Data.(session.Result)
+			if recover {
+				if result.Err != nil || result.Rounds != 1 || len(retries) != 1 {
+					t.Fatalf("unexpected recovered transport: %+v, retries %+v", result, retries)
+				}
+			} else if provider.ErrorClass(result.Err) != "http_5xx" || len(retries) != 2 || !retries[1].Exhausted {
+				t.Fatalf("unexpected transport failure: %+v, retries %+v", result, retries)
+			}
+			if requests.Load() != 2 || retries[0].Stage != "transport" || retries[0].Exhausted {
+				t.Fatalf("retry budget or stage: requests %d, retries %+v", requests.Load(), retries)
+			}
+		})
+	}
+}
+
+func TestInterruptedGenerationBackoffDoesNotRetry(t *testing.T) {
+	var attempts atomic.Int32
+	runner := New(Dependencies{
+		Resolve: func(context.Context, *session.Turn) (Binding, error) {
+			return Binding{GenerationRetry: &RetryPolicy{MaxRetries: 1, MaxDelay: time.Minute}}, nil
+		},
+		Generate: func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error) {
+			attempts.Add(1)
+			return provider.Result{Final: true}, nil
+		},
+	})
+	ctx, s, events := localSession(t, runner.Run, nil)
+	if err := s.Post(ctx, session.Input{RequestID: "backoff", Content: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, ctx, events, "notice")
+	if err := s.Interrupt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, ctx, events, "interrupted")
+	state, err := s.Snapshot(ctx)
+	if err != nil || attempts.Load() != 1 || state.Status != "idle" || len(state.Messages) != 1 {
+		t.Fatalf("interrupted retry advanced the conversation: %+v (%v)", state, err)
 	}
 }
