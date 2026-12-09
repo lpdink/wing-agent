@@ -157,7 +157,7 @@ func (s *MemoryStore) ReadSummary(id string) (*Summary, error) {
 		return nil, err
 	}
 	summary := &Summary{ID: id, Metadata: meta}
-	if meta.SessionName == nil {
+	if meta.SessionName == nil || *meta.SessionName == "" {
 		summary.FirstUserMessage = firstUserTitle(func(yield func(json.RawMessage) bool) error {
 			for _, record := range records {
 				if !yield(record) {
@@ -336,9 +336,6 @@ func (l *memoryLog) AppendBatch(records []json.RawMessage) (WriteResult, error) 
 	prepared, err := prepareRecords(records)
 	if err != nil {
 		return NotCommitted, err
-	}
-	for i, record := range prepared {
-		prepared[i] = record[:len(record)-1]
 	}
 	l.store.mu.Lock()
 	defer l.store.mu.Unlock()

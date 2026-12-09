@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const archiveIndex = "index.json"
@@ -28,29 +30,49 @@ type ArchiveEntry struct {
 	ProviderName    *string  `json:"provider_name,omitempty"`
 }
 
+type archiveRevision struct {
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
+	Change int64  `json:"changed_ns"`
+}
+
+type indexedArchiveEntry struct {
+	ArchiveEntry
+	Revision *archiveRevision `json:"_wing_revision,omitempty"`
+}
+
+func revisionAt(path string) (archiveRevision, error) {
+	var info unix.Stat_t
+	if err := unix.Lstat(path, &info); err != nil {
+		return archiveRevision{}, err
+	}
+	return archiveRevision{Device: uint64(info.Dev), Inode: uint64(info.Ino), Change: info.Ctim.Nano()}, nil
+}
+
 func (s *FileStore) ResolveArchivedID(id string) (string, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.archiveMu.Lock()
+	defer s.archiveMu.Unlock()
 	return s.resolveArchived(id)
 }
 
 func (s *FileStore) resolveArchived(id string) (string, error) {
-	real, err := diskName(pathIn(s.root, archiveDir), id, fs.ModeDir)
-	if errors.Is(err, syscall.ENOTDIR) {
-		return "", nil
+	root := pathIn(s.root, archiveDir)
+	directory, err := realDirectory(root)
+	if err != nil || !directory {
+		return "", err
 	}
-	return real, err
+	return diskName(root, id, fs.ModeDir)
 }
 
 func (s *FileStore) LoadArchivedMetadata(id string) (*Metadata, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.archiveMu.Lock()
+	defer s.archiveMu.Unlock()
 	real, err := s.resolveArchived(id)
 	if err != nil || real == "" {
 		return nil, err
@@ -67,12 +89,17 @@ func (s *FileStore) Archive(id string, at time.Time) error {
 // ArchiveBatch moves each session independently and publishes the index once.
 // Each returned error corresponds to the input ID at the same position.
 func (s *FileStore) ArchiveBatch(ids []string, at time.Time) []error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.archiveMu.Lock()
+	defer s.archiveMu.Unlock()
 	results := make([]error, len(ids))
 	updates := make(map[string]ArchiveEntry)
 	archive := pathIn(s.root, archiveDir)
-	stamp := at.Local().Truncate(time.Microsecond).Format("2006-01-02T15:04:05.999999")
+	at = at.Local().Truncate(time.Microsecond)
+	layout := "2006-01-02T15:04:05"
+	if at.Nanosecond() != 0 {
+		layout += ".000000"
+	}
+	stamp := at.Format(layout)
 	for i, id := range ids {
 		entry, err := s.archiveOne(archive, id, stamp)
 		if err == nil {
@@ -92,33 +119,42 @@ func (s *FileStore) archiveOne(archive, id, stamp string) (ArchiveEntry, error) 
 	if err := ValidateSessionID(id); err != nil {
 		return ArchiveEntry{}, err
 	}
-	real, err := diskName(s.root, id, fs.ModeDir)
+	real, err := s.moveToArchive(archive, id)
 	if err != nil {
 		return ArchiveEntry{}, err
 	}
+	meta := valueMetadata(loadMetadata(pathIn(archive, real)))
+	entry := s.archiveEntry(archive, real, meta)
+	entry.ArchivedAt = &stamp
+	return entry, nil
+}
+
+func (s *FileStore) moveToArchive(archive, id string) (string, error) {
+	s.layout.Lock()
+	defer s.layout.Unlock()
+	real, err := diskName(s.root, id, fs.ModeDir)
+	if err != nil {
+		return "", err
+	}
 	if real == "" {
-		return ArchiveEntry{}, fmt.Errorf("live session %q: %w", id, fs.ErrNotExist)
+		return "", fmt.Errorf("live session %q: %w", id, fs.ErrNotExist)
 	}
-	live := pathIn(s.root, real)
-	if _, recovering := s.recovery[real]; recovering {
-		return ArchiveEntry{}, fmt.Errorf("%w before archiving %q", ErrRecoveryRequired, real)
+	if _, recovering := s.recovery.Load(real); recovering {
+		return "", fmt.Errorf("%w before archiving %q", ErrRecoveryRequired, real)
 	}
-	if err := os.MkdirAll(archive, 0o777); err != nil {
-		return ArchiveEntry{}, err
+	if err := mkdirDirectory(archive); err != nil {
+		return "", err
 	}
 	target := pathIn(archive, real)
 	if err := vacant(target); err != nil {
-		return ArchiveEntry{}, err
+		return "", err
 	}
-	meta := valueMetadata(loadMetadata(live))
-	entry := s.archiveEntry(s.root, real, meta, true)
-	entry.ArchivedAt = &stamp
-	if err := os.Rename(live, target); err != nil {
-		return ArchiveEntry{}, err
+	if err := os.Rename(pathIn(s.root, real), target); err != nil {
+		return "", err
 	}
 	s.generation++
 	s.archiveGeneration[real] = s.generation
-	return entry, nil
+	return real, nil
 }
 
 func vacant(path string) error {
@@ -138,8 +174,8 @@ func (s *FileStore) Unarchive(id string) error {
 	if err := ValidateSessionID(id); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.archiveMu.Lock()
+	defer s.archiveMu.Unlock()
 	real, err := s.resolveArchived(id)
 	if err != nil {
 		return err
@@ -152,7 +188,10 @@ func (s *FileStore) Unarchive(id string) error {
 	if err := vacant(target); err != nil {
 		return err
 	}
-	if err := os.Rename(pathIn(archive, real), target); err != nil {
+	s.layout.Lock()
+	err = os.Rename(pathIn(archive, real), target)
+	s.layout.Unlock()
+	if err != nil {
 		return err
 	}
 	if _, err := s.reconcileArchive(archive, nil); err != nil {
@@ -162,55 +201,75 @@ func (s *FileStore) Unarchive(id string) error {
 }
 
 func (s *FileStore) ListArchived() ([]ArchiveEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.archiveMu.Lock()
+	defer s.archiveMu.Unlock()
 	return s.reconcileArchive(pathIn(s.root, archiveDir), nil)
 }
 
-func readArchiveIndex(path string) ([]ArchiveEntry, bool) {
-	data, err := os.ReadFile(path)
+func readArchiveIndex(path string) ([]indexedArchiveEntry, time.Time, bool) {
+	file, err := os.Open(path)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			slog.Warn("Could not read archive index", "path", path, "error", err)
+			slog.Warn("Could not open archive index", "path", path, "error", err)
 		}
-		return nil, true
+		return nil, time.Time{}, true
 	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		slog.Warn("Could not stat archive index", "path", path, "error", err)
+		return nil, time.Time{}, true
+	}
+	data, err := io.ReadAll(file)
 	var payload struct {
 		Sessions []json.RawMessage `json:"sessions"`
 	}
-	if !isJSONObject(bytes.Trim(data, " \t\r\n")) || json.Unmarshal(data, &payload) != nil || payload.Sessions == nil {
+	if err != nil || !isJSONObject(bytes.Trim(data, " \t\r\n")) || json.Unmarshal(data, &payload) != nil || payload.Sessions == nil {
 		slog.Warn("Corrupted archive index, rebuilding", "path", path)
-		return nil, true
+		return nil, time.Time{}, true
 	}
-	entries := make([]ArchiveEntry, 0, len(payload.Sessions))
+	entries := make([]indexedArchiveEntry, 0, len(payload.Sessions))
 	for _, raw := range payload.Sessions {
-		var entry ArchiveEntry
-		if isJSONObject(raw) && json.Unmarshal(raw, &entry) == nil && validName(entry.ID) {
-			if entry.Tags == nil {
-				entry.Tags = []string{}
-			}
-			entries = append(entries, entry)
+		var entry struct {
+			indexedArchiveEntry
+			Tags json.RawMessage `json:"tags"`
 		}
+		if !isJSONObject(raw) || json.Unmarshal(raw, &entry) != nil || !validName(entry.ID) {
+			continue
+		}
+		tags := []string{}
+		if entry.Tags != nil {
+			tags, err = diskStrings(entry.Tags)
+			if err != nil {
+				continue
+			}
+		}
+		entry.ArchiveEntry.Tags = tags
+		entries = append(entries, entry.indexedArchiveEntry)
 	}
-	return entries, len(entries) != len(payload.Sessions)
+	return entries, info.ModTime(), len(entries) != len(payload.Sessions)
 }
 
 func (s *FileStore) reconcileArchive(root string, updates map[string]ArchiveEntry) ([]ArchiveEntry, error) {
-	dirs, err := sessionDirs(root)
-	if errors.Is(err, syscall.ENOTDIR) {
+	directory, err := realDirectory(root)
+	if err != nil {
+		return nil, err
+	}
+	if !directory {
 		return []ArchiveEntry{}, nil
 	}
+	dirs, err := sessionDirs(root)
 	if err != nil {
 		return nil, err
 	}
 	path := pathIn(root, archiveIndex)
-	old, dirty := readArchiveIndex(path)
+	old, publishedAt, dirty := readArchiveIndex(path)
 	present := make(map[string]bool, len(dirs))
 	for _, id := range dirs {
 		present[id] = true
 	}
 	seen := make(map[string]bool, len(dirs))
-	entries := make([]ArchiveEntry, 0, len(dirs))
+	entries := make([]indexedArchiveEntry, 0, len(dirs))
 	for _, entry := range old {
 		id := entry.ID
 		if !present[id] {
@@ -223,12 +282,24 @@ func (s *FileStore) reconcileArchive(root string, updates map[string]ArchiveEntr
 			dirty = true
 			continue
 		}
+		revision, err := revisionAt(pathIn(root, id))
+		if err != nil {
+			return nil, err
+		}
 		if replacement, ok := updates[id]; ok {
-			entry = replacement
+			entry = indexedArchiveEntry{ArchiveEntry: replacement, Revision: &revision}
 			dirty = true
-		} else if entry.ID != id {
+		} else if staleArchiveEntry(entry, revision, publishedAt) {
+			// A restore and rearchive can both succeed while the same index
+			// replacement keeps failing. Recover from the current directory.
+			dirty = true
+			continue
+		} else {
+			if entry.Revision == nil || entry.ID != id {
+				dirty = true
+			}
 			entry.ID = id
-			dirty = true
+			entry.Revision = &revision
 		}
 		seen[id] = true
 		entries = append(entries, entry)
@@ -248,30 +319,47 @@ func (s *FileStore) reconcileArchive(root string, updates map[string]ArchiveEntr
 			if !listed {
 				continue
 			}
-			entry = s.archiveEntry(root, id, meta, false)
+			entry = s.archiveEntry(root, id, meta)
 		}
-		entries = append(entries, entry)
+		revision, err := revisionAt(pathIn(root, id))
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, indexedArchiveEntry{ArchiveEntry: entry, Revision: &revision})
 		dirty = true
 	}
 	if dirty && (len(entries) > 0 || old != nil) {
 		payload := struct {
-			Sessions []ArchiveEntry `json:"sessions"`
+			Sessions []indexedArchiveEntry `json:"sessions"`
 		}{Sessions: entries}
 		data, err := json.Marshal(payload)
 		if err == nil {
-			err = atomicWrite(path, data)
+			err = s.writeArchiveIndex(path, data)
 		}
 		if err != nil {
 			slog.Warn("Could not write archive index", "path", path, "error", err)
 		}
 	}
-	return entries, nil
+	result := make([]ArchiveEntry, len(entries))
+	for i, entry := range entries {
+		result[i] = entry.ArchiveEntry
+	}
+	return result, nil
 }
 
-func (s *FileStore) archiveEntry(root, id string, meta Metadata, live bool) ArchiveEntry {
+func staleArchiveEntry(entry indexedArchiveEntry, revision archiveRevision, publishedAt time.Time) bool {
+	if entry.Revision != nil {
+		return *entry.Revision != revision
+	}
+	// Older indexes omit the revision. Accept their snapshot if the entry
+	// has not changed since the index was written.
+	return revision.Change > publishedAt.UnixNano()
+}
+
+func (s *FileStore) archiveEntry(root, id string, meta Metadata) ArchiveEntry {
 	name := meta.SessionName
 	if name == nil || *name == "" {
-		file, size, err := s.historySnapshot(root, id, live)
+		file, size, err := s.historySnapshot(root, id, false)
 		if err == nil && file != nil {
 			defer file.Close()
 			name = firstUserTitle(func(yield func(json.RawMessage) bool) error {

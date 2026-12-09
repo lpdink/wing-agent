@@ -111,15 +111,14 @@ func validAux(data json.RawMessage) bool {
 func prepareRecords(records []json.RawMessage) ([]json.RawMessage, error) {
 	prepared := make([]json.RawMessage, len(records))
 	for i, record := range records {
-		record = bytes.Trim(record, " \t\r\n")
-		if !isJSONObject(record) {
+		record = historyObject(record)
+		if record == nil || !validUnicodeEscapes(record) {
 			return nil, fmt.Errorf("history record %d: %w", i, ErrInvalidRecord)
 		}
 		var line bytes.Buffer
 		if err := json.Compact(&line, record); err != nil {
 			return nil, err
 		}
-		line.WriteByte('\n')
 		prepared[i] = line.Bytes()
 	}
 	return prepared, nil

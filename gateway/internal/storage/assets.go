@@ -40,31 +40,46 @@ func checkMediaContent(id string, data []byte) error {
 }
 
 func (s *FileStore) WriteMedia(id, mediaID string, data []byte) error {
-	if err := ValidateSessionID(id); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id, err := s.liveWriteID(id, nil)
-	if err != nil {
-		return err
-	}
 	path, err := mediaPath(s.root, id, mediaID)
 	if err != nil {
 		return err
 	}
-	info, err := stat(path)
+	directory, err := realDirectory(pathIn(s.root, id))
 	if err != nil {
 		return err
 	}
-	if info != nil {
-		if info.Mode().IsRegular() {
+	var info fs.FileInfo
+	if directory {
+		info, err = stat(path)
+		if err != nil {
+			return err
+		}
+	}
+	if info == nil {
+		if err := checkMediaContent(mediaID, data); err != nil {
+			return err
+		}
+	}
+	id, unlock, err := s.lockSession(id, true, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	path, _ = mediaPath(s.root, id, mediaID)
+	current, err := stat(path)
+	if err != nil {
+		return err
+	}
+	if current != nil {
+		if current.Mode().IsRegular() {
 			return nil
 		}
 		return fmt.Errorf("media path %q is not a regular file", path)
 	}
-	if err := checkMediaContent(mediaID, data); err != nil {
-		return err
+	if info != nil {
+		if err := checkMediaContent(mediaID, data); err != nil {
+			return err
+		}
 	}
 	return atomicWrite(path, data)
 }
@@ -74,7 +89,14 @@ func (s *FileStore) ReadMedia(id, mediaID string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := stat(path)
+	directory, err := realDirectory(pathIn(s.root, id))
+	if err == nil && !directory {
+		return nil, nil
+	}
+	var info fs.FileInfo
+	if err == nil {
+		info, err = stat(path)
+	}
 	if err == nil && (info == nil || !info.Mode().IsRegular()) {
 		return nil, nil
 	}
@@ -101,6 +123,10 @@ func (s *FileStore) MediaPath(id, mediaID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	directory, err := realDirectory(pathIn(s.root, id))
+	if err != nil || !directory {
+		return "", err
+	}
 	info, err := stat(path)
 	if err != nil || info == nil || !info.Mode().IsRegular() {
 		return "", err
@@ -115,12 +141,11 @@ func (s *FileStore) WriteFile(id, name string, data []byte) (FileRef, error) {
 	if err := ValidateFileName(name); err != nil {
 		return FileRef{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id, err := s.liveWriteID(id, nil)
+	id, unlock, err := s.lockSession(id, true, true)
 	if err != nil {
 		return FileRef{}, err
 	}
+	defer unlock()
 	dir := pathIn(pathIn(s.root, id), filesDir)
 	candidate := name
 	for index := 2; ; index++ {
@@ -135,13 +160,7 @@ func (s *FileStore) WriteFile(id, name string, data []byte) (FileRef, error) {
 		if err != nil {
 			return FileRef{}, err
 		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			info, err = stat(path)
-			if err != nil {
-				return FileRef{}, err
-			}
-		}
-		if info != nil && info.Mode().IsRegular() && info.Size() == int64(len(data)) {
+		if info.Mode().IsRegular() && info.Size() == int64(len(data)) {
 			existing, err := os.ReadFile(path)
 			if err != nil {
 				return FileRef{}, err

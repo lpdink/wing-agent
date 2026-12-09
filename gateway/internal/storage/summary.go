@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"syscall"
 )
 
 // Summary holds the storage facts used to build a live session listing.
@@ -61,15 +62,8 @@ func sessionDirs(root string) ([]string, error) {
 	}
 	ids := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if !validName(entry.Name()) {
-			continue
-		}
-		if entry.IsDir() {
+		if entry.IsDir() && validName(entry.Name()) {
 			ids = append(ids, entry.Name())
-		} else if entry.Type()&fs.ModeSymlink != 0 {
-			if info, err := stat(pathIn(root, entry.Name())); err == nil && info != nil && info.IsDir() {
-				ids = append(ids, entry.Name())
-			}
 		}
 	}
 	return ids, nil
@@ -79,11 +73,14 @@ func (s *FileStore) Exists(id string) (bool, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	id, unlock, err := s.lockSession(id, false, false)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	dir := pathIn(s.root, id)
-	directory, err := stat(dir)
-	if err != nil || directory == nil || !directory.IsDir() {
+	directory, err := realDirectory(dir)
+	if err != nil || !directory {
 		return false, err
 	}
 	meta, err := stat(pathIn(dir, metadataFile))
@@ -106,11 +103,14 @@ func (s *FileStore) IsListedSession(id string) (bool, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	id, unlock, err := s.lockSession(id, false, false)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	dir := pathIn(s.root, id)
-	info, err := stat(dir)
-	if err != nil || info == nil || !info.IsDir() {
+	directory, err := realDirectory(dir)
+	if err != nil || !directory {
 		return false, err
 	}
 	return isListed(dir, valueMetadata(loadMetadata(dir)))
@@ -152,7 +152,10 @@ func (s *FileStore) readSummaries(filters map[string]bool) ([]Summary, error) {
 		if filters != nil && !filters[id] {
 			continue
 		}
-		summary, err := s.ReadSummary(id)
+		summary, err := s.readSummary(id, false)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -163,14 +166,26 @@ func (s *FileStore) readSummaries(filters map[string]bool) ([]Summary, error) {
 	return summaries, nil
 }
 
-// ReadSummary expects a canonical session ID.
+// ReadSummary looks up the session by its exact directory spelling.
 func (s *FileStore) ReadSummary(id string) (*Summary, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
+	return s.readSummary(id, true)
+}
+
+func (s *FileStore) readSummary(id string, checkSpelling bool) (*Summary, error) {
+	s.layout.RLock()
+	unlock := s.lockCanonical(id)
+	if checkSpelling {
+		real, err := diskName(s.root, id, fs.ModeDir)
+		if err != nil || real != id {
+			unlock()
+			return nil, err
+		}
+	}
 	summary, file, size, err := s.summarySnapshot(id)
-	s.mu.Unlock()
+	unlock()
 	if file != nil {
 		defer file.Close()
 		summary.FirstUserMessage = firstUserTitle(func(yield func(json.RawMessage) bool) error {
@@ -182,8 +197,8 @@ func (s *FileStore) ReadSummary(id string) (*Summary, error) {
 
 func (s *FileStore) summarySnapshot(id string) (*Summary, *os.File, int64, error) {
 	dir := pathIn(s.root, id)
-	info, err := stat(dir)
-	if err != nil || info == nil || !info.IsDir() {
+	directory, err := realDirectory(dir)
+	if err != nil || !directory {
 		return nil, nil, 0, err
 	}
 	meta := valueMetadata(loadMetadata(dir))
@@ -192,7 +207,7 @@ func (s *FileStore) summarySnapshot(id string) (*Summary, *os.File, int64, error
 		return nil, nil, 0, err
 	}
 	summary := &Summary{ID: id, Metadata: meta}
-	if meta.SessionName != nil {
+	if meta.SessionName != nil && *meta.SessionName != "" {
 		return summary, nil, 0, nil
 	}
 	file, size, _ := s.historySnapshot(s.root, id, true)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,13 +14,25 @@ import (
 // FileStore coordinates writes and snapshot creation within a single gateway.
 // A gateway opens one FileStore for the configured sessions directory.
 type FileStore struct {
-	root              string
-	mu                sync.Mutex
-	recovery          map[string]int64
+	root string
+	// Layout coordinates directory moves with active session I/O. Archive
+	// index publication is independent of the live tree.
+	layout            sync.RWMutex
+	archiveMu         sync.Mutex
+	locksMu           sync.Mutex
+	locks             map[string]*fileSessionLock
+	recovery          sync.Map // canonical ID to confirmed byte offset
 	archiveGeneration map[string]uint64
 	generation        uint64
+	writeHistory      func(*os.File, []byte) (int, error)
 	syncHistory       func(*os.File) error
 	truncateHistory   func(*os.File, int64) error
+	writeArchiveIndex func(string, []byte) error
+}
+
+type fileSessionLock struct {
+	mu    sync.Mutex
+	users int
 }
 
 // NewFile binds a filesystem backend without creating any directories.
@@ -36,10 +49,12 @@ func NewFile(root string) (*FileStore, error) {
 	}
 	return &FileStore{
 		root:              root,
-		recovery:          make(map[string]int64),
+		locks:             make(map[string]*fileSessionLock),
 		archiveGeneration: make(map[string]uint64),
+		writeHistory:      (*os.File).Write,
 		syncHistory:       (*os.File).Sync,
 		truncateHistory:   (*os.File).Truncate,
+		writeArchiveIndex: atomicWrite,
 	}, nil
 }
 
@@ -60,10 +75,35 @@ func stat(path string) (os.FileInfo, error) {
 	return info, err
 }
 
+// realDirectory checks the directory entry itself. Session names and reserved
+// children of the configured root do not redirect to another directory.
+func realDirectory(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil && info.IsDir(), err
+}
+
+func mkdirDirectory(path string) error {
+	err := os.Mkdir(path, 0o777)
+	if errors.Is(err, fs.ErrExist) {
+		if real, inspectErr := realDirectory(path); inspectErr != nil {
+			return inspectErr
+		} else if real {
+			return nil
+		}
+	}
+	return err
+}
+
 // diskName prefers an exact directory entry, then checks filesystem aliases by inode.
 func diskName(dir, name string, mode fs.FileMode) (string, error) {
-	info, err := stat(pathIn(dir, name))
-	if err != nil || info == nil || info.Mode().Type() != mode {
+	info, err := os.Lstat(pathIn(dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil || info.Mode().Type() != mode {
 		return "", err
 	}
 	entries, err := os.ReadDir(dir)
@@ -79,8 +119,8 @@ func diskName(dir, name string, mode fs.FileMode) (string, error) {
 		if !validName(entry.Name()) {
 			continue
 		}
-		other, err := stat(pathIn(dir, entry.Name()))
-		if err == nil && other != nil && os.SameFile(info, other) {
+		other, err := os.Lstat(pathIn(dir, entry.Name()))
+		if err == nil && os.SameFile(info, other) {
 			return entry.Name(), nil
 		}
 	}
@@ -92,8 +132,8 @@ func (s *FileStore) ResolveID(id string) (string, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.layout.RLock()
+	defer s.layout.RUnlock()
 	return diskName(s.root, id, fs.ModeDir)
 }
 
@@ -102,29 +142,45 @@ func (s *FileStore) ClaimID(id string) (string, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id, err := s.liveWriteID(id, nil)
+	s.layout.RLock()
+	defer s.layout.RUnlock()
+	real, err := s.canonicalID(id, true, false, nil)
 	if err != nil {
 		return "", err
 	}
-	return s.claim(id)
+	claimed, err := s.claim(real)
+	if err != nil {
+		// Claiming is best effort for drafts. The write that materializes
+		// the session reports any continuing filesystem failure.
+		slog.Warn("Could not claim session directory", "id", real, "error", err)
+		return real, nil
+	}
+	return claimed, nil
 }
 
 func (s *FileStore) claim(id string) (string, error) {
-	if err := os.MkdirAll(pathIn(s.root, id), 0o777); err != nil {
+	if err := os.MkdirAll(s.root, 0o777); err != nil {
 		return "", err
 	}
-	return diskName(s.root, id, fs.ModeDir)
+	if err := mkdirDirectory(pathIn(s.root, id)); err != nil {
+		return "", err
+	}
+	real, err := diskName(s.root, id, fs.ModeDir)
+	if real == "" && err == nil {
+		err = fmt.Errorf("claimed session directory %q unavailable: %w", id, fs.ErrNotExist)
+	}
+	return real, err
 }
 
-func (s *FileStore) liveWriteID(id string, generation *uint64) (string, error) {
-	archived, err := s.resolveArchived(id)
-	if err != nil {
-		return "", err
-	}
-	if archived != "" {
-		return "", ErrArchived
+func (s *FileStore) canonicalID(id string, write, create bool, generation *uint64) (string, error) {
+	if write {
+		archived, err := s.resolveArchived(id)
+		if err != nil {
+			return "", err
+		}
+		if archived != "" {
+			return "", ErrArchived
+		}
 	}
 	real, err := diskName(s.root, id, fs.ModeDir)
 	if err != nil {
@@ -136,21 +192,56 @@ func (s *FileStore) liveWriteID(id string, generation *uint64) (string, error) {
 	if generation != nil && s.archiveGeneration[id] > *generation {
 		return "", ErrSealed
 	}
+	if real == "" && create {
+		if _, pending := s.recovery.Load(id); !pending {
+			return s.claim(id)
+		}
+	}
 	return id, nil
+}
+
+func (s *FileStore) lockSession(id string, write, create bool) (string, func(), error) {
+	s.layout.RLock()
+	real, err := s.canonicalID(id, write, create, nil)
+	if err != nil {
+		s.layout.RUnlock()
+		return "", nil, err
+	}
+	return real, s.lockCanonical(real), nil
+}
+
+// lockCanonical takes ownership of the layout read lock.
+func (s *FileStore) lockCanonical(id string) func() {
+	s.locksMu.Lock()
+	lock := s.locks[id]
+	if lock == nil {
+		lock = &fileSessionLock{}
+		s.locks[id] = lock
+	}
+	lock.users++
+	s.locksMu.Unlock()
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		s.locksMu.Lock()
+		lock.users--
+		if lock.users == 0 {
+			delete(s.locks, id)
+		}
+		s.locksMu.Unlock()
+		s.layout.RUnlock()
+	}
 }
 
 func (s *FileStore) OpenLog(id string) (MessageLog, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	real, err := diskName(s.root, id, fs.ModeDir)
+	s.layout.RLock()
+	defer s.layout.RUnlock()
+	id, err := s.canonicalID(id, true, false, nil)
 	if err != nil {
 		return nil, err
-	}
-	if real != "" {
-		id = real
 	}
 	return &fileLog{store: s, id: id, generation: s.generation}, nil
 }
@@ -159,8 +250,8 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.layout.RLock()
+	defer s.layout.RUnlock()
 	real, err := diskName(s.root, id, fs.ModeDir)
 	if err != nil {
 		return false, err
@@ -168,10 +259,19 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	if real != "" {
 		id = real
 	}
-	_, recovering := s.recovery[id]
+	_, recovering := s.recovery.Load(id)
 	return recovering, nil
 }
 
 func (s *FileStore) recoverError(id string, cause error) error {
-	return fmt.Errorf("%w for %q at offset %d: %w", ErrRecoveryRequired, id, s.recovery[id], cause)
+	offset, _ := s.confirmedOffset(id)
+	return fmt.Errorf("%w for %q at offset %d: %w", ErrRecoveryRequired, id, offset, cause)
+}
+
+func (s *FileStore) confirmedOffset(id string) (int64, bool) {
+	value, ok := s.recovery.Load(id)
+	if !ok {
+		return 0, false
+	}
+	return value.(int64), true
 }
