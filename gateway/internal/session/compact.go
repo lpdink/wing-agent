@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -35,8 +36,10 @@ type CompactResult struct {
 }
 
 type compactOperation struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel  context.CancelFunc
+	done    chan struct{}
+	revoked bool // owned by the session actor
+	commit  atomic.Uint32
 }
 
 type compactOutcome struct {
@@ -46,19 +49,54 @@ type compactOutcome struct {
 
 const compactTimeout = 20 * time.Minute
 
+const (
+	compactUndecided = iota
+	compactAuthorized
+	compactCanceled
+)
+
 func (s *Service) Compact(ctx context.Context, id, instruction string) (CompactResult, error) {
-	owner, err := s.hot(id)
+	ctx, cancel := context.WithTimeout(ctx, compactTimeout)
+	defer cancel()
+	op, result, err := s.admitManualCompact(ctx, id, instruction)
 	if err != nil {
 		return CompactResult{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, compactTimeout)
-	defer cancel()
+	select {
+	case outcome := <-result:
+		return outcome.result, outcome.err
+	case <-ctx.Done():
+		// The caller may abandon an uncommitted summary. An authorized disk
+		// operation uses its actual outcome, including an indeterminate write.
+		if op.commit.CompareAndSwap(compactUndecided, compactCanceled) {
+			return CompactResult{}, ctx.Err()
+		}
+		outcome := <-result
+		return outcome.result, outcome.err
+	}
+}
+
+func (s *Service) admitManualCompact(ctx context.Context, id, instruction string) (*compactOperation, <-chan compactOutcome, error) {
+	_, release, err := s.reserveSession(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+	owner, err := s.hot(id)
+	if err == nil {
+		owner, err = s.writableOwner(ctx, owner)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	workCtx, stop := context.WithCancel(ctx)
+	op := &compactOperation{cancel: stop, done: make(chan struct{})}
 	result := make(chan compactOutcome, 1)
 	err = change(ctx, owner, func(st *state) error {
 		switch {
 		case st.compact != nil:
 			return busyf("compaction already in progress")
-		case st.closing || st.replacing:
+		case st.closing || st.replacing || owner.root.Err() != nil:
 			return busyf("session is shutting down")
 		case st.active != nil:
 			return busyf("session is not idle; interrupt the running turn before compacting")
@@ -67,24 +105,30 @@ func (s *Service) Compact(ctx context.Context, id, instruction string) (CompactR
 		case s.options.Summarize == nil || st.managed.binding.limits == nil:
 			return invalidf("compactor not configured")
 		}
+		// Stick to this spelling across the provider call. The directory claim
+		// does not publish metadata or history, and allows queued inputs once
+		// the admission reservation is released.
+		if st.managed.generated && !st.managed.materialized && st.managed.store.Durable() {
+			key, err := s.claimDraft(ctx, st.managed.store, owner.id)
+			if err != nil {
+				return err
+			}
+			if key != owner.id {
+				return busyf("session directory was claimed by %q", key)
+			}
+		}
 		st.discardPending()
 		st.cancelBackground()
-		workCtx, stop := context.WithCancel(ctx)
-		op := &compactOperation{cancel: stop, done: make(chan struct{})}
 		st.compact = op
 		request := st.compactRequest("manual", "", st.chain.PlanManualCompact(), instruction)
 		go owner.runManualCompact(workCtx, op, request, result)
 		return nil
 	})
 	if err != nil {
-		return CompactResult{}, err
+		stop()
+		return nil, nil, err
 	}
-	select {
-	case outcome := <-result:
-		return outcome.result, outcome.err
-	case <-ctx.Done():
-		return CompactResult{}, ctx.Err()
-	}
+	return op, result, nil
 }
 
 func (st *state) compactRequest(mode, requestID string, work conversation.CompactWork, instruction string) CompactRequest {
@@ -129,6 +173,9 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 		return compactOutcome{err: fmt.Errorf("%w: %w", ErrBusy, err)}
 	}
 	if err == nil {
+		if ctx.Err() != nil || !op.commit.CompareAndSwap(compactUndecided, compactAuthorized) {
+			return compactOutcome{err: busyf("compaction interrupted")}
+		}
 		err = st.materialize(false)
 	}
 	if err == nil {
@@ -152,7 +199,7 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 }
 
 // PrepareContext applies ready background work and schedules the next summary.
-// The turn lane calls it immediately before resolving a main model request.
+// Call it immediately before resolving a main model request.
 func (t *Turn) PrepareContext(ctx context.Context) error {
 	return t.update(ctx, func(st *state) error {
 		if st.managed == nil || st.managed.service.options.Summarize == nil {
@@ -202,10 +249,13 @@ func (t *Turn) startBackground(st *state, work conversation.CompactWork) {
 		defer cancel()
 		summary, err := owner.managed.service.options.Summarize(workCtx, request)
 		_ = change(context.Background(), owner, func(st *state) error {
-			if st.background != op || st.closing {
+			if st.background != op {
 				return nil
 			}
 			st.background = nil
+			if op.revoked || st.closing {
+				return nil
+			}
 			if workCtx.Err() != nil {
 				if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
 					st.compactionOutcome("auto", "failed")
@@ -270,8 +320,10 @@ func (st *state) clearPending() {
 
 func (st *state) cancelBackground() {
 	if st.background != nil {
+		// A canceled summarizer still owns its provider and storage dependencies.
+		// Only its actual return can retire the operation from the actor.
+		st.background.revoked = true
 		st.background.cancel()
-		st.background = nil
 	}
 }
 

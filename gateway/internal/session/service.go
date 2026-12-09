@@ -75,11 +75,11 @@ type Service struct {
 	options Options
 	memory  *storage.MemoryStore
 
-	archiveMu sync.Mutex
-	mu        sync.Mutex
-	loaded    map[string]*Session
-	loading   map[string]chan struct{}
-	closing   bool
+	mu              sync.Mutex
+	loaded          map[string]*Session
+	reservations    map[string]chan struct{}
+	admissionClosed chan struct{}
+	closing         bool
 }
 
 // CreateOptions carries the initial session options and explicit overrides.
@@ -116,7 +116,7 @@ func NewService(ctx context.Context, opts Options) *Service {
 	if opts.Tools == nil {
 		opts.Tools = tools.NewRegistry()
 	}
-	return &Service{root: ctx, options: opts, memory: storage.NewMemory(), loaded: make(map[string]*Session), loading: make(map[string]chan struct{})}
+	return &Service{root: ctx, options: opts, memory: storage.NewMemory(), loaded: make(map[string]*Session), reservations: make(map[string]chan struct{}), admissionClosed: make(chan struct{})}
 }
 
 func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, error) {
@@ -137,29 +137,49 @@ func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, erro
 	if err != nil {
 		return Snapshot{}, err
 	}
-	s.mu.Lock()
-	owner, adopted, err := s.createLocked(ctx, req, tags)
-	s.mu.Unlock()
-	if err != nil {
-		return Snapshot{}, err
+	id := value(req.ID)
+	if req.ID == nil {
+		id = generatedID()
 	}
-	if adopted {
-		if req.ParentSessionID != nil {
-			s.options.Logger.WarnContext(ctx, fmt.Sprintf("Session %s: create-or-adopt ignores parent session id %q (lineage is written once, at creation)", owner.id, *req.ParentSessionID), "session_id", owner.id)
+	for {
+		key, release, err := s.reserveSession(ctx, id)
+		if err != nil {
+			return Snapshot{}, err
 		}
-		return owner.updateBinding(ctx, req.Override.resume(), tags)
+		owner, adopted, retry, err := s.createReserved(ctx, req, tags, id, key)
+		release()
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if retry != "" {
+			id = retry
+			continue
+		}
+		if adopted {
+			if req.ParentSessionID != nil {
+				s.options.Logger.WarnContext(ctx, fmt.Sprintf("Session %s: create-or-adopt ignores parent session id %q (lineage is written once, at creation)", owner.id, *req.ParentSessionID), "session_id", owner.id)
+			}
+			return owner.updateBinding(ctx, req.Override.resume(), tags)
+		}
+		return owner.Snapshot(ctx)
 	}
-	return owner.Snapshot(ctx)
 }
 
-func (s *Service) createLocked(ctx context.Context, req CreateOptions, tags []string) (*Session, bool, error) {
-	if s.closing {
-		return nil, false, ErrClosed
-	}
+// createReserved returns the canonical spelling for a fresh reservation if the
+// atomic filesystem claim resolved a previously unknown alias.
+func (s *Service) createReserved(ctx context.Context, req CreateOptions, tags []string, id, key string) (*Session, bool, string, error) {
 	if req.ID != nil {
-		owner, err := s.ensureLocked(ctx, *req.ID)
+		owner, err := s.ensureReserved(id)
 		if !errors.Is(err, ErrNotFound) {
-			return owner, true, err
+			return owner, true, "", err
+		}
+	} else {
+		_, _, err := s.resolve(id)
+		if err == nil || errors.Is(err, ErrArchived) {
+			return nil, false, generatedID(), nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return nil, false, "", err
 		}
 	}
 	store := s.options.File
@@ -169,42 +189,53 @@ func (s *Service) createLocked(ctx context.Context, req CreateOptions, tags []st
 			store = s.memory
 		case "file":
 		default:
-			return nil, false, invalidf("Unknown storage backend '%s'. Available: ['file', 'memory']", *req.Backend)
+			return nil, false, "", invalidf("Unknown storage backend '%s'. Available: ['file', 'memory']", *req.Backend)
 		}
 	}
 	config, err := s.config()
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	meta := storage.Metadata{Workspace: copyPtr(req.Workspace), ParentSessionID: copyPtr(req.ParentSessionID)}
 	if _, _, err := applyTags(&meta, tags, nil, time.Now()); err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	cfg, err := s.initialBinding(config, &meta, req.Template, req.Override, false)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
-	id := generatedID()
 	if req.ID != nil {
-		id, err = store.ClaimID(*req.ID)
-		if errors.Is(err, syscall.ELOOP) {
-			id, err = *req.ID, nil
-			s.options.Logger.WarnContext(ctx, "Could not claim session directory", "session_id", id, "error", syscall.ELOOP)
-		}
+		canonical, err := s.claimDraft(ctx, store, id)
 		if err != nil {
-			return nil, false, err
+			return nil, false, "", err
 		}
-		if owner := s.loaded[id]; owner != nil {
-			return owner, true, nil
+		if reservationKey(canonical) != key {
+			return nil, false, canonical, nil
+		}
+		id = canonical
+		if owner := s.owner(id); owner != nil {
+			return owner, true, "", nil
 		}
 	}
 	log, err := store.OpenLog(id)
-	// An unusable path can still have an in-memory draft. Its first write
-	// retries opening storage and reports any continuing path failure.
+	// Let an unusable draft path report its filesystem error on the first write.
 	if err != nil && !errors.Is(err, syscall.ELOOP) {
-		return nil, false, err
+		return nil, false, "", err
 	}
-	return s.install(id, store, log, meta, cfg, conversation.NewChain(nil), false, req.ID == nil), false, nil
+	owner, err := s.publishSession(id, store, log, meta, cfg, conversation.NewChain(nil), false, req.ID == nil)
+	if err != nil && log != nil {
+		log.Seal()
+	}
+	return owner, false, "", err
+}
+
+func (s *Service) claimDraft(ctx context.Context, store Backend, id string) (string, error) {
+	key, err := store.ClaimID(id)
+	if errors.Is(err, syscall.ELOOP) {
+		s.options.Logger.WarnContext(ctx, "Could not claim session directory", "session_id", id, "error", err)
+		return id, nil
+	}
+	return key, err
 }
 
 func (s *Service) config() (*settings.Config, error) {
@@ -227,12 +258,12 @@ func (s *Service) install(id string, store Backend, log storage.MessageLog, meta
 	return owner
 }
 
-// resolveLocked returns an existing live key and backend without hydration.
-func (s *Service) resolveLocked(id string) (string, Backend, error) {
+// resolve returns an existing live key and backend without hydration.
+func (s *Service) resolve(id string) (string, Backend, error) {
 	if storage.ValidateSessionID(id) != nil {
 		return "", nil, notFound(id)
 	}
-	if owner := s.loaded[id]; owner != nil {
+	if owner := s.owner(id); owner != nil {
 		return id, owner.managed.store, nil
 	}
 	for _, store := range []Backend{s.options.File, s.memory} {
@@ -246,7 +277,7 @@ func (s *Service) resolveLocked(id string) (string, Backend, error) {
 		if key == "" {
 			continue
 		}
-		if owner := s.loaded[key]; owner != nil {
+		if owner := s.owner(key); owner != nil {
 			s.logAlias(id, key)
 			return key, owner.managed.store, nil
 		}
@@ -309,62 +340,34 @@ func (s *Service) logAlias(requested, canonical string) {
 	}
 }
 
-func (s *Service) ensureLocked(ctx context.Context, id string) (*Session, error) {
-	for {
-		if s.closing {
-			return nil, ErrClosed
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		key, store, err := s.resolveLocked(id)
-		if err != nil {
-			return nil, err
-		}
-		if owner := s.loaded[key]; owner != nil {
-			return owner, nil
-		}
-		if pending := s.loading[key]; pending != nil {
-			if err := s.waitForLoadLocked(ctx, pending); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		return s.loadLocked(key, store)
-	}
+// resolveLocked supports a paired registry lookup by list projections.
+// The registry lock is temporarily released for physical directory probes.
+func (s *Service) resolveLocked(id string) (string, Backend, error) {
+	s.mu.Unlock()
+	defer s.mu.Lock()
+	return s.resolve(id)
 }
 
-// The reservation remains visible while the potentially large raw log and
-// workspace resources are read. A different canonical key can load in parallel.
-func (s *Service) loadLocked(id string, store Backend) (*Session, error) {
-	pending := make(chan struct{})
-	s.loading[id] = pending
-	s.mu.Unlock()
-	log, meta, cfg, chain, err := s.readSession(id, store)
-	s.mu.Lock()
-	delete(s.loading, id)
-	close(pending)
+// ensureReserved hydrates and publishes a canonical owner under its per-key reservation.
+func (s *Service) ensureReserved(id string) (*Session, error) {
+	key, store, err := s.resolve(id)
 	if err != nil {
 		return nil, err
 	}
-	if s.closing {
+	if owner := s.owner(key); owner != nil {
+		return owner, nil
+	}
+	log, meta, cfg, chain, err := s.readSession(key, store)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := s.publishSession(key, store, log, meta, cfg, chain, true, false)
+	if err != nil {
 		log.Seal()
-		return nil, ErrClosed
+		return nil, err
 	}
-	owner := s.install(id, store, log, meta, cfg, chain, true, false)
-	s.notifyChange(id)
+	s.notifyChange(key)
 	return owner, nil
-}
-
-func (s *Service) waitForLoadLocked(ctx context.Context, pending <-chan struct{}) error {
-	s.mu.Unlock()
-	defer s.mu.Lock()
-	select {
-	case <-pending:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func (s *Service) readSession(id string, store Backend) (storage.MessageLog, storage.Metadata, binding, *conversation.Chain, error) {
@@ -403,38 +406,20 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 }
 
 func (s *Service) ensure(ctx context.Context, id string) (*Session, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ensureLocked(ctx, id)
-}
-
-// resolveMutationLocked waits for a read already reserved for this key before
-// applying a store-level mutation. An inactive tag edit and a cold hydration
-// cannot race a stale metadata snapshot into the live registry.
-func (s *Service) resolveMutationLocked(ctx context.Context, id string) (string, Backend, error) {
-	for {
-		key, store, err := s.resolveLocked(id)
-		if err != nil {
-			return "", nil, err
-		}
-		if pending := s.loading[key]; pending != nil {
-			if err := s.waitForLoadLocked(ctx, pending); err != nil {
-				return "", nil, err
-			}
-			continue
-		}
-		return key, store, nil
-	}
-}
-
-func (s *Service) hot(id string) (*Session, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key, _, err := s.resolveLocked(id)
+	_, release, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if owner := s.loaded[key]; owner != nil {
+	defer release()
+	return s.ensureReserved(id)
+}
+
+func (s *Service) hot(id string) (*Session, error) {
+	key, _, err := s.resolve(id)
+	if err != nil {
+		return nil, err
+	}
+	if owner := s.owner(key); owner != nil {
 		return owner, nil
 	}
 	return nil, notFound(id)
@@ -457,9 +442,7 @@ func (s *Service) Get(ctx context.Context, id string) (Snapshot, error) {
 }
 
 func (s *Service) ResolveSession(_ context.Context, id string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key, _, err := s.resolveLocked(id)
+	key, _, err := s.resolve(id)
 	return key, err
 }
 
@@ -467,46 +450,43 @@ func (s *Service) Post(ctx context.Context, id string, input Input) error {
 	if err := validateInput(input); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	owner, err := s.ensureLocked(ctx, id)
+	_, release, err := s.reserveSession(ctx, id)
 	if err != nil {
-		s.mu.Unlock()
 		return err
 	}
-	return s.withWriteOwnerLocked(ctx, owner, func(owner *Session) error { return owner.Post(ctx, input) })
+	defer release()
+	owner, err := s.ensureReserved(id)
+	if err != nil {
+		return err
+	}
+	owner, err = s.writableOwner(ctx, owner)
+	if err != nil {
+		return err
+	}
+	return owner.Post(ctx, input)
 }
 
-// withWriteOwnerLocked consumes the caller's registry lock. Unclaimed drafts
-// retain it through the first write so an explicit spelling cannot take the
-// filesystem key between the alias check and metadata materialization.
-func (s *Service) withWriteOwnerLocked(ctx context.Context, owner *Session, apply func(*Session) error) error {
-	if owner.managed.generated && owner.managed.store.Durable() {
-		canonical, err := owner.managed.store.ResolveID(owner.id)
-		if err != nil && !errors.Is(err, syscall.ELOOP) {
-			s.mu.Unlock()
-			return err
-		}
-		if canonical == "" {
-			defer s.mu.Unlock()
-			return apply(owner)
-		}
-		if canonical != owner.id {
-			owner, err = s.convergeDraftLocked(ctx, owner, canonical)
-			if err != nil {
-				s.mu.Unlock()
-				return err
-			}
-		}
+// writableOwner resolves a generated draft to its physical owner before a
+// first write. The caller holds the requested ID's reservation throughout.
+func (s *Service) writableOwner(ctx context.Context, owner *Session) (*Session, error) {
+	if !owner.managed.generated || !owner.managed.store.Durable() {
+		return owner, nil
 	}
-	s.mu.Unlock()
-	return apply(owner)
+	canonical, err := owner.managed.store.ResolveID(owner.id)
+	if err != nil && !errors.Is(err, syscall.ELOOP) {
+		return nil, err
+	}
+	if canonical != "" && canonical != owner.id {
+		return s.convergeDraft(ctx, owner, canonical)
+	}
+	return owner, nil
 }
 
 // A generated draft and an explicit spelling can coexist before either writes.
 // Once both paths resolve to one directory, move the draft's subscribers to
 // the registered canonical owner before admitting the first write.
-func (s *Service) convergeDraftLocked(ctx context.Context, draft *Session, canonical string) (*Session, error) {
-	owner, err := s.ensureLocked(ctx, canonical)
+func (s *Service) convergeDraft(ctx context.Context, draft *Session, canonical string) (*Session, error) {
+	owner, err := s.ensureReserved(canonical)
 	if err != nil {
 		return nil, err
 	}
@@ -526,7 +506,7 @@ func (s *Service) convergeDraftLocked(ctx context.Context, draft *Session, canon
 		return nil, err
 	}
 	<-draft.done
-	delete(s.loaded, draft.id)
+	s.removeOwner(draft)
 	err = change(context.WithoutCancel(ctx), owner, func(st *state) error {
 		if st.closing {
 			return ErrClosed
@@ -601,20 +581,28 @@ func (s *Service) Disconnect(ctx context.Context, key string) {
 }
 
 func (s *Service) EnsureDurable(ctx context.Context, id string) error {
-	s.mu.Lock()
-	key, _, err := s.resolveMutationLocked(ctx, id)
-	owner := s.loaded[key]
-	if err != nil || owner == nil {
-		s.mu.Unlock()
+	_, release, err := s.reserveSession(ctx, id)
+	if err != nil {
 		return err
 	}
-	return s.withWriteOwnerLocked(ctx, owner, func(owner *Session) error {
-		return change(ctx, owner, func(st *state) error {
-			if st.closing {
-				return ErrClosed
-			}
-			return st.materialize(false)
-		})
+	defer release()
+	key, _, err := s.resolve(id)
+	if err != nil {
+		return err
+	}
+	owner := s.owner(key)
+	if owner == nil {
+		return nil
+	}
+	owner, err = s.writableOwner(ctx, owner)
+	if err != nil {
+		return err
+	}
+	return change(ctx, owner, func(st *state) error {
+		if st.closing {
+			return ErrClosed
+		}
+		return st.materialize(false)
 	})
 }
 
@@ -630,18 +618,34 @@ func (s *Service) SessionWillRunAgain(ctx context.Context, id string) (bool, err
 }
 
 func (s *Service) Interrupt(ctx context.Context, id string) error {
-	owner, err := s.hot(id)
+	_, release, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return err
 	}
-	return owner.Interrupt(ctx)
+	owner, err := s.hot(id)
+	if err == nil {
+		owner, err = s.writableOwner(ctx, owner)
+	}
+	if err != nil {
+		release()
+		return err
+	}
+	settled, err := owner.beginInterrupt(ctx)
+	release()
+	if err != nil {
+		return err
+	}
+	return owner.waitInterrupt(ctx, settled)
 }
 
 func (s *Service) Close(ctx context.Context) error {
 	s.mu.Lock()
-	s.closing = true
+	if !s.closing {
+		s.closing = true
+		close(s.admissionClosed)
+	}
 	owners := slices.Collect(maps.Values(s.loaded))
-	loads := slices.Collect(maps.Values(s.loading))
+	operations := slices.Collect(maps.Values(s.reservations))
 	s.mu.Unlock()
 	var results []error
 	settled := make(chan error, len(owners))
@@ -653,7 +657,7 @@ func (s *Service) Close(ctx context.Context) error {
 			results = append(results, err)
 		}
 	}
-	for _, pending := range loads {
+	for _, pending := range operations {
 		select {
 		case <-pending:
 		case <-ctx.Done():
