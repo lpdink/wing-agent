@@ -116,8 +116,23 @@ func TestToolBatchSteerAndDirectedAsk(t *testing.T) {
 	if err := s.Post(ctx, session.Input{RequestID: "start", Content: "begin"}); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		awaitEvent(t, ctx, events, "ask")
+	var starts []string
+	asks := 0
+	for asks < 2 || len(starts) < 2 {
+		select {
+		case event := <-events:
+			switch event.Type {
+			case "tool_call":
+				starts = append(starts, event.Data.(fields)["tool_call_id"].(string))
+			case "ask":
+				asks++
+			}
+		case <-ctx.Done():
+			t.Fatalf("tool starts: %v, pending asks: %d (%v)", starts, asks, ctx.Err())
+		}
+	}
+	if !reflect.DeepEqual(starts, []string{"call-first", "call-last"}) {
+		t.Fatalf("tool starts did not follow model order: %v", starts)
 	}
 	for _, input := range []session.Input{
 		{RequestID: "queued1", Content: "extra 1", OriginSessionID: "source"},

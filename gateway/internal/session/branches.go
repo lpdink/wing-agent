@@ -23,6 +23,8 @@ func (s *Service) Branches(ctx context.Context, id string) ([]conversation.Branc
 	})
 }
 
+type rewindSyncSnapshot Snapshot
+
 func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error) {
 	owner, err := s.hot(id)
 	if err != nil {
@@ -63,7 +65,7 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		snap := st.snapshot(owner.id)
 		snap.Draft = plan.Draft
 		st.publish(Event{Type: "context_stats", SessionID: owner.id, Data: snap},
-			Event{Type: "sync_session", SessionID: owner.id, Data: snap},
+			Event{Type: "sync_session", SessionID: owner.id, Data: rewindSyncSnapshot(snap)},
 			Event{Type: "branch_targets", SessionID: owner.id, Data: map[string]any{"targets": snap.Targets}})
 		return plan.Draft, nil
 	})
@@ -175,6 +177,8 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, err
 	}
+	// Python records the child's resolved tools by effective model name.
+	source.metadata.Tools = ptr(binding.tools.RefsByLLMName())
 	content := storage.ForkContent{Metadata: source.metadata, Media: source.media}
 	nodes := make([]conversation.Node, 0, len(source.plan.Records))
 	for _, record := range source.plan.Records {
@@ -199,11 +203,11 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 		nodes = append(nodes, node)
 	}
 	id := generatedID()
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveKey(ctx, reservationKey(id))
 	if err != nil {
 		return ForkResult{}, err
 	}
-	defer release()
+	defer reservation.release()
 	if err := s.checkForkID(id, source.backend); err != nil {
 		return ForkResult{}, err
 	}
@@ -229,7 +233,7 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, err
 	}
-	if _, err := s.publishSession(id, source.backend, log, source.metadata, binding, chain, true, false); err != nil {
+	if _, err := reservation.publish(id, source.backend, log, source.metadata, binding, chain, true, false); err != nil {
 		// Close already owns teardown. The complete cold child is committed.
 		log.Seal()
 	}

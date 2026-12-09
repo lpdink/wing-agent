@@ -39,6 +39,18 @@ func TestCoverageRequestIDsAcrossTransportsAndAgentReplacement(t *testing.T) {
 	postError := func(msg coverageFields) coverageFields {
 		return h.json(t, http.MethodPost, "/api/session/send", msg, "", http.StatusBadRequest)
 	}
+	missing := coverageMessage("id-missing", "", "reject me")
+	response := h.json(t, http.MethodPost, "/api/session/send", missing, "", http.StatusNotFound)
+	if response["error"] != "not_found" || response["detail"] != "session not found" {
+		t.Fatalf("HTTP must resolve the session before rejecting the request ID: %+v", response)
+	}
+	sender.send(t, missing)
+	frame := sender.expect(t, "error")
+	generated, _ := frame["request_id"].(string)
+	if frame["status_code"] != float64(http.StatusBadRequest) || frame["session_id"] != nil ||
+		generated == "" || !strings.HasPrefix(frame["message"].(string), "request_id must be") {
+		t.Fatalf("WS must reject the request ID before associating it with the session: %+v", frame)
+	}
 	for _, invalid := range []string{"", "non/ascii", "带空格", "with space", strings.Repeat("a", 65)} {
 		msg := coverageMessage(id, invalid, "reject me")
 		if frame := postError(msg); !strings.HasPrefix(frame["detail"].(string), "request_id must be") {

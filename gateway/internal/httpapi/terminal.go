@@ -194,6 +194,7 @@ func (s *Server) serveTerminalWS(w http.ResponseWriter, r *http.Request) {
 	viewer.Redraw()
 	received := make(chan bool, 1)
 	go func() { received <- terminalRead(conn, viewer) }()
+	output := make([]byte, terminal.OutputFrameBytes)
 	for {
 		if terminalViewerClose(conn, viewer) {
 			return
@@ -209,21 +210,20 @@ func (s *Server) serveTerminalWS(w http.ResponseWriter, r *http.Request) {
 				terminalCloseFrame(conn, 4008, "invalid terminal size")
 			}
 			return
-		case data, open := <-viewer.Output():
+		case <-viewer.OutputReady():
+			n, status := viewer.ReadOutput(output)
 			if terminalViewerClose(conn, viewer) {
 				return
 			}
-			if !open {
-				if status := viewer.ExitStatus(); status != nil {
-					terminalWrite(conn, websocket.TextMessage, mustEncode(struct {
-						Type string `json:"type"`
-						terminal.ExitStatus
-					}{"exit", *status}))
-				}
+			if status != nil {
+				terminalWrite(conn, websocket.TextMessage, mustEncode(struct {
+					Type string `json:"type"`
+					terminal.ExitStatus
+				}{"exit", *status}))
 				terminalCloseFrame(conn, websocket.CloseNormalClosure, "")
 				return
 			}
-			if !terminalWrite(conn, websocket.BinaryMessage, data) {
+			if n > 0 && !terminalWrite(conn, websocket.BinaryMessage, output[:n]) {
 				terminalViewerClose(conn, viewer)
 				return
 			}
