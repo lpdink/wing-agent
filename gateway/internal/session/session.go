@@ -500,6 +500,7 @@ func (s *Session) startTurn(st *state) {
 }
 
 func (st *state) finish(t *Turn, result Result, canceled bool) {
+	t.preparedCompact = nil
 	if result.DurationMS == 0 && st.startedAt != nil {
 		result.DurationMS = time.Since(*st.startedAt).Milliseconds()
 	}

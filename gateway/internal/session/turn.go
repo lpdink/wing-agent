@@ -21,7 +21,8 @@ type Turn struct {
 	cancel            context.CancelFunc
 	settled           chan struct{}
 	RequestID         string
-	compactionApplied bool // owned by the session actor
+	compactionApplied bool            // owned by the session actor
+	preparedCompact   *CompactRequest // owned by the session actor
 }
 
 // SessionID is the canonical, loaded session ID.
