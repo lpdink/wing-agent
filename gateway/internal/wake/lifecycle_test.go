@@ -47,6 +47,11 @@ func TestShutdownDistinguishesAcceptedAndCanceledPosts(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("delivery did not start")
 			}
+			deadline, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			if err := s.Stop(deadline); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("deadline stop: %v", err)
+			}
 			stop(t, s)
 			r, err := s.store.get(t.Context(), wake.ID)
 			if err != nil || r.State != tc.state || r.FireCount != tc.count || s.Metrics().Timer.Failed != 0 {
@@ -57,46 +62,27 @@ func TestShutdownDistinguishesAcceptedAndCanceledPosts(t *testing.T) {
 }
 
 func TestQueuedUpstreamDoneStillCountsAsWork(t *testing.T) {
-	ports := newSessions("leaf", "middle", "parent", "blocker")
-	blocked, release := make(chan struct{}), make(chan struct{})
-	ports.post = func(ctx context.Context, m message) error {
-		if m.id == "blocker" {
-			close(blocked)
-			select {
-			case <-release:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		return nil
-	}
+	ports := newSessions("leaf", "middle", "parent")
 	s, _, _ := testService(t, ports)
 	parent := create(t, s, sessionRequest("middle", "parent")).Wake
 	create(t, s, sessionRequest("leaf", "middle"))
-	create(t, s, timerRequest("blocker", "at:2026-02-28", "barrier"))
 	s.Start(t.Context())
-	select {
-	case <-blocked:
-	case <-time.After(3 * time.Second):
-		t.Fatal("dispatcher did not reach post barrier")
+	if !s.observe(observed{source: "middle", kind: Done, envelope: "middle before leaf"},
+		observed{source: "leaf", kind: Done, envelope: "leaf done"}) {
+		t.Fatal("live facts not accepted")
 	}
-	s.ObserveTurnResult(TurnResult{SessionID: "middle", Result: "middle before leaf"})
-	s.ObserveTurnResult(TurnResult{SessionID: "leaf", Result: "leaf done"})
-	close(release)
-	if m := receive(t, ports); m.id != "blocker" {
-		t.Fatalf("unexpected first post %+v", m)
-	}
-	if m := receive(t, ports); m.id != "middle" || !strings.Contains(m.content, "leaf done") {
+	m := receive(t, ports)
+	if m.id != "middle" || !strings.Contains(m.content, "leaf done") {
 		t.Fatalf("premature parent wake %+v", m)
 	}
 	if s.Metrics().Held != 1 {
 		t.Fatal("middle done was not held for queued upstream delivery")
 	}
-	s.ObserveTurnResult(TurnResult{SessionID: "middle", Result: "finished after leaf"})
+	s.ObserveTurnResult(TurnResult{SessionID: "middle", RequestID: m.requestID, Result: "finished after leaf"})
 	if m := receive(t, ports); m.id != "parent" || !strings.Contains(m.content, "finished after leaf") {
 		t.Fatalf("incorrect final wake %+v", m)
 	}
-	waitRow(t, s, parent.ID, func(r trigger) bool { return r.State == Done })
+	waitRow(t, s, parent.ID, func(r Trigger) bool { return r.State == Done })
 }
 
 type durabilityBarrier struct {
@@ -122,7 +108,7 @@ func TestArchiveRacingRegistrationRevalidatesSession(t *testing.T) {
 	s, _, _ := testService(t, b)
 	outcome := make(chan error, 1)
 	go func() {
-		_, err := s.Create(t.Context(), timerRequest("target", "in:1s", "archive race"), "gateway")
+		_, err := createRequest(s, t.Context(), timerRequest("target", "in:1s", "archive race"), "gateway")
 		outcome <- err
 	}()
 	select {
@@ -146,7 +132,7 @@ func TestArchiveRacingRegistrationRevalidatesSession(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("registration did not settle")
 	}
-	if len(s.List(t.Context(), true).Wakes) != 0 {
+	if len(ProjectList(s.List(t.Context(), true), s.clock().Location()).Wakes) != 0 {
 		t.Fatal("archive race left an armed trigger")
 	}
 }
@@ -184,7 +170,7 @@ func TestExistingV2WakeSurvivesMigrationAndKeepsProvenance(t *testing.T) {
 	s := New(db, ports, quietOptions(clock))
 	s.Start(t.Context())
 	t.Cleanup(func() { stop(t, s) })
-	aligned := waitRow(t, s, 42, func(r trigger) bool { return value(r.NextFireAtMS) > clock.ms.Load() })
+	aligned := waitRow(t, s, 42, func(r Trigger) bool { return value(r.NextFireAtMS) > clock.ms.Load() })
 	if aligned.RemainingDone != nil || aligned.FireCount != 0 {
 		t.Fatalf("old recurring timer changed quota %+v", aligned)
 	}
@@ -196,7 +182,7 @@ func TestExistingV2WakeSurvivesMigrationAndKeepsProvenance(t *testing.T) {
 	if m := receive(t, ports); m.content != "old handoff" {
 		t.Fatalf("preexisting prompt delivery %+v", m)
 	}
-	r := waitRow(t, s, 41, func(r trigger) bool { return r.FireCount == 8 })
+	r := waitRow(t, s, 41, func(r Trigger) bool { return r.FireCount == 8 })
 	if value(r.CreatedBy) != "previous gateway" || r.CreatedAtMS != 1735000000000 || r.State != Active || value(r.RemainingDone) != 1 {
 		t.Fatalf("preexisting row was not preserved %+v", r)
 	}

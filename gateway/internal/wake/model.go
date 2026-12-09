@@ -28,6 +28,8 @@ var (
 	ErrValidation  = errors.New("invalid wake request body")
 	ErrNotFound    = errors.New("not found")
 	ErrArchived    = errors.New("session archived")
+	ErrClosing     = errors.New("session service is shutting down")
+	ErrUnsettled   = errors.New("wake delivery could not be durably settled during shutdown")
 	ErrUnavailable = errors.New("wake unavailable")
 )
 
@@ -55,7 +57,7 @@ type DB interface {
 // inspect existing state without hydrating or emitting events.
 type SessionPorts interface {
 	// ResolveSession returns ErrNotFound for a missing or invalid ID and
-	// ErrArchived for a session in the archive.
+	// ErrArchived with the canonical storage ID for a session in the archive.
 	ResolveSession(ctx context.Context, id string) (canonicalID string, err error)
 	// EnsureDurable materializes a live draft using the session's backend.
 	EnsureDurable(ctx context.Context, id string) error
@@ -63,7 +65,8 @@ type SessionPorts interface {
 	// session reports false.
 	SessionWillRunAgain(ctx context.Context, id string) (bool, error)
 	// Post admits an ordinary user input through the runtime, allowing cold
-	// hydration. Success means the input was accepted, not that the turn ran.
+	// hydration. Success confirms input acceptance. Return ErrClosing when
+	// process shutdown rejects admission.
 	Post(ctx context.Context, id, content, requestID string) error
 }
 
@@ -79,6 +82,7 @@ type Options struct {
 // if it finishes before the dispatcher reads the current state.
 type TurnResult struct {
 	SessionID    string
+	RequestID    string
 	Subtype      string
 	NumTurns     int
 	DurationMS   int64
@@ -103,7 +107,20 @@ type Option struct {
 	Label string `json:"label"`
 }
 
-type trigger struct {
+// Registration is validated transport input for the trigger service.
+type Registration struct {
+	Kind, TargetSessionID                   string
+	SourceSessionID, OnEvents, Spec, Prompt *string
+	Times                                   *int64
+}
+
+type Registered struct {
+	Trigger Trigger
+	Created bool
+}
+
+// Trigger is the persisted trigger state in epoch milliseconds.
+type Trigger struct {
 	ID              int64
 	Kind            string
 	TargetSessionID string
