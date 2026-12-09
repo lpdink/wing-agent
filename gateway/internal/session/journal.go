@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"time"
 
@@ -59,6 +60,9 @@ func appendRecords(log storage.MessageLog, records []conversation.RawRecord) err
 	default:
 		if err == nil {
 			err = errors.New("history append was not committed")
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("Permission denied: %w", err)
 		}
 		return err
 	}

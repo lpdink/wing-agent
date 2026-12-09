@@ -66,6 +66,7 @@ type Snapshot struct {
 	Targets          []conversation.BranchTarget
 	Backend          string
 	Skills           []string
+	SkillsInfo       string
 	Rules            []string
 	Draft            *string
 }
@@ -374,6 +375,7 @@ func (st *state) snapshot(id string) Snapshot {
 		snapshot.Stats = st.chain.ContextStats()
 		snapshot.Targets = st.chain.BranchTargets()
 		snapshot.Backend = st.managed.store.Name()
+		snapshot.SkillsInfo = st.managed.binding.skillsInfo()
 		snapshot.Skills = make([]string, 0)
 		snapshot.Rules = make([]string, 0)
 		for _, sk := range st.managed.binding.resources.Skills {

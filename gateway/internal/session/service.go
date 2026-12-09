@@ -389,8 +389,16 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	chain, err := loadChain(log, s.options.Logger, id)
 	if err != nil {
 		log.Seal()
+		return nil, storage.Metadata{}, binding{}, nil, err
 	}
-	return log, *meta, cfg, chain, err
+	if ref, ok := recordedModel(config, *meta); ok && ref.ID != "" &&
+		(ref.ID != value(meta.ModelID) || ref.Name != value(meta.ModelName) || ref.ProviderName != value(meta.ProviderName)) {
+		meta.ModelID, meta.ModelName, meta.ProviderName = ptr(ref.ID), ptr(ref.Name), ptr(ref.ProviderName)
+		if err := store.SaveMetadata(id, *meta); err != nil {
+			s.options.Logger.Warn("Could not align persisted model record", "session_id", id, "error", err)
+		}
+	}
+	return log, *meta, cfg, chain, nil
 }
 
 func (s *Service) ensure(ctx context.Context, id string) (*Session, error) {
