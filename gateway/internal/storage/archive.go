@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -60,11 +59,12 @@ func (s *FileStore) ResolveArchivedID(id string) (string, error) {
 }
 
 func (s *FileStore) resolveArchived(id string) (string, error) {
-	real, err := diskName(pathIn(s.root, archiveDir), id, fs.ModeDir)
-	if errors.Is(err, syscall.ENOTDIR) {
-		return "", nil
+	root := pathIn(s.root, archiveDir)
+	directory, err := realDirectory(root)
+	if err != nil || !directory {
+		return "", err
 	}
-	return real, err
+	return diskName(root, id, fs.ModeDir)
 }
 
 func (s *FileStore) LoadArchivedMetadata(id string) (*Metadata, error) {
@@ -142,7 +142,7 @@ func (s *FileStore) moveToArchive(archive, id string) (string, error) {
 	if _, recovering := s.recovery.Load(real); recovering {
 		return "", fmt.Errorf("%w before archiving %q", ErrRecoveryRequired, real)
 	}
-	if err := os.MkdirAll(archive, 0o777); err != nil {
+	if err := mkdirDirectory(archive); err != nil {
 		return "", err
 	}
 	target := pathIn(archive, real)
@@ -251,10 +251,14 @@ func readArchiveIndex(path string) ([]indexedArchiveEntry, time.Time, bool) {
 }
 
 func (s *FileStore) reconcileArchive(root string, updates map[string]ArchiveEntry) ([]ArchiveEntry, error) {
-	dirs, err := sessionDirs(root)
-	if errors.Is(err, syscall.ENOTDIR) {
+	directory, err := realDirectory(root)
+	if err != nil {
+		return nil, err
+	}
+	if !directory {
 		return []ArchiveEntry{}, nil
 	}
+	dirs, err := sessionDirs(root)
 	if err != nil {
 		return nil, err
 	}

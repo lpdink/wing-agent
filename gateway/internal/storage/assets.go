@@ -44,9 +44,16 @@ func (s *FileStore) WriteMedia(id, mediaID string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	info, err := stat(path)
+	directory, err := realDirectory(pathIn(s.root, id))
 	if err != nil {
 		return err
+	}
+	var info fs.FileInfo
+	if directory {
+		info, err = stat(path)
+		if err != nil {
+			return err
+		}
 	}
 	if info == nil {
 		if err := checkMediaContent(mediaID, data); err != nil {
@@ -82,7 +89,14 @@ func (s *FileStore) ReadMedia(id, mediaID string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := stat(path)
+	directory, err := realDirectory(pathIn(s.root, id))
+	if err == nil && !directory {
+		return nil, nil
+	}
+	var info fs.FileInfo
+	if err == nil {
+		info, err = stat(path)
+	}
 	if err == nil && (info == nil || !info.Mode().IsRegular()) {
 		return nil, nil
 	}
@@ -107,6 +121,10 @@ func (s *FileStore) MediaExists(id, mediaID string) (bool, error) {
 func (s *FileStore) MediaPath(id, mediaID string) (string, error) {
 	path, err := mediaPath(s.root, id, mediaID)
 	if err != nil {
+		return "", err
+	}
+	directory, err := realDirectory(pathIn(s.root, id))
+	if err != nil || !directory {
 		return "", err
 	}
 	info, err := stat(path)
@@ -142,13 +160,7 @@ func (s *FileStore) WriteFile(id, name string, data []byte) (FileRef, error) {
 		if err != nil {
 			return FileRef{}, err
 		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			info, err = stat(path)
-			if err != nil {
-				return FileRef{}, err
-			}
-		}
-		if info != nil && info.Mode().IsRegular() && info.Size() == int64(len(data)) {
+		if info.Mode().IsRegular() && info.Size() == int64(len(data)) {
 			existing, err := os.ReadFile(path)
 			if err != nil {
 				return FileRef{}, err

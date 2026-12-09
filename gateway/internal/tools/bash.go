@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lpdink/wing-agent/gateway/internal/process"
+	"github.com/lpdink/wing-agent/gateway/internal/tools/pyregex"
 )
 
 const confirmHeader = "Dangerous command"
@@ -88,26 +89,26 @@ func confirmBash(ctx context.Context, inv Invocation, command string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		feedback = strings.TrimSpace(feedback)
-		if feedback == AskCancelToken || feedback == "" {
+		feedback = strings.TrimFunc(feedback, pyregex.IsSpace)
+		if feedback == AskCancelToken {
 			return rejected
 		}
 		const prefix = confirmHeader + ": "
 		var last string
 		unanswered := true
 		for _, line := range splitLines(feedback) {
-			line = strings.TrimSpace(line)
+			line = strings.TrimFunc(line, pyregex.IsSpace)
 			if line == "" {
 				continue
 			}
 			last = line
-			unanswered = unanswered && strings.TrimSpace(strings.TrimPrefix(line, prefix)) == UnansweredAnswer
+			unanswered = unanswered && strings.TrimFunc(strings.TrimPrefix(line, prefix), pyregex.IsSpace) == UnansweredAnswer
 		}
-		if unanswered {
+		if last != "" && unanswered {
 			return rejected
 		}
 		if answer, ok := strings.CutPrefix(last, prefix); ok {
-			switch strings.ToLower(strings.TrimSpace(answer)) {
+			switch strings.ToLower(strings.TrimFunc(answer, pyregex.IsSpace)) {
 			case "y":
 				return nil
 			case "n":

@@ -429,3 +429,20 @@ func TestForgetSessionClearsOnlyThatTodoList(t *testing.T) {
 		}
 	}
 }
+
+func TestReadReportsOpenPermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can open a mode 000 file")
+	}
+	s := builtinsForTest(t, "Read")
+	root := t.TempDir()
+	path := filepath.Join(root, "locked.txt")
+	if err := os.WriteFile(path, []byte("secret\n"), 0); err != nil {
+		t.Fatal(err)
+	}
+	result := execute(t, s, Invocation{CWD: root}, "Read", `{"path":"locked.txt"}`)
+	want := fmt.Sprintf("read_file: %s: [Errno %d] Permission denied: '%s'", path, syscall.EACCES, path)
+	if result.Success || result.Content != want {
+		t.Fatalf("read = %+v, want %q", result, want)
+	}
+}

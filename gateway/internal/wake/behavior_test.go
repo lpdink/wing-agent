@@ -390,6 +390,9 @@ func TestWakeWireAndValidation(t *testing.T) {
 		{"missing target", `{"kind":"timer","target_session_id":"missing"}`, "not found", ErrNotFound},
 		{"bad event", `{"kind":"timer","target_session_id":"target","on_events":"done,error"}`, "unknown on_events", ErrInvalid},
 		{"missing prompt", `{"kind":"timer","target_session_id":"target","spec":"in:5s"}`, "requires a prompt", ErrInvalid},
+		{"timer source", `{"kind":"timer","target_session_id":"target","source_session_id":"source","spec":"in:5s","prompt":"x"}`, "does not take source_session_id", ErrInvalid},
+		{"timer spec", `{"kind":"timer","target_session_id":"target","spec":"  ","prompt":"x"}`, "requires a spec", ErrInvalid},
+		{"blank target", `{"kind":"timer","target_session_id":" "}`, "target_session_id is required", ErrInvalid},
 		{"one shot quota", `{"kind":"timer","target_session_id":"target","spec":"in:5s","prompt":"x","times":2.0}`, "only applies to recurring", ErrInvalid},
 		{"negative quota", `{"kind":"timer","target_session_id":"target","spec":"every:5s","prompt":"x","times":-1}`, "times must be >= 1", ErrInvalid},
 	}

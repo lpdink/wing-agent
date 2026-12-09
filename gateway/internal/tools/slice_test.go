@@ -249,3 +249,25 @@ func TestRemoteAcceptsReplyDuringSend(t *testing.T) {
 		t.Fatalf("reply %+v, %v", out, err)
 	}
 }
+
+func TestBashReasksOnBlankFeedbackBeforeRejectingUnanswered(t *testing.T) {
+	const prompt = "⚠️ Please choose one of the options."
+	answers := []string{"yes", "\n   \n", "\x1c", "Dangerous command: " + UnansweredAnswer + "\n\nDangerous command: " + UnansweredAnswer}
+	cwd := t.TempDir()
+	asks := 0
+	inv := Invocation{CallID: "bash-reask", CWD: cwd, Ask: askFunc(func(_ context.Context, callID string, questions []Question, _ time.Duration) (string, error) {
+		if callID != "bash-reask" || len(questions) != 1 || (asks > 0 && questions[0].Question != prompt) || asks >= len(answers) {
+			t.Fatalf("ask %d = %q %+v", asks, callID, questions)
+		}
+		answer := answers[asks]
+		asks++
+		return answer, nil
+	})}
+	_, err := bash(t.Context(), inv, json.RawMessage(`{"command":"printf unexpected > marker"}`))
+	if err == nil || err.Error() != "❌ Command rejected by user." || asks != len(answers) {
+		t.Fatalf("Bash = %v after %d asks", err, asks)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "marker")); !os.IsNotExist(err) {
+		t.Fatalf("command ran before approval: %v", err)
+	}
+}

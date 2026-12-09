@@ -203,13 +203,12 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	return snapshot, nil
 }
 
-// SetYolo persists an explicit permission change originating from the active tool.
+// SetYolo changes only the permission state of the loaded agent. A session
+// update is the explicit route for persisting the permission override.
 func (t *Turn) SetYolo(ctx context.Context, yolo bool) error {
 	return t.update(ctx, func(st *state) error {
-		meta := st.managed.metadata
-		meta.Yolo = &yolo
-		if err := st.saveMetadata(meta); err != nil {
-			return err
+		if st.managed == nil {
+			return ErrUnsupported
 		}
 		st.managed.binding.yolo = yolo
 		st.publish(t.event("session_state_changed", map[string]any{"yolo": yolo}))
