@@ -97,10 +97,14 @@ func emitToolResult(ctx context.Context, active *session.Turn, model string, cal
 	for _, ref := range out.Media {
 		media = append(media, conversation.ReplayMediaRef(ref))
 	}
-	_ = active.Emit(ctx, "tool_call_result", fields{
+	data := fields{
 		"tool_name": call.Name, "tool_args": call.Arguments, "tool_call_id": call.ID, "tool_result": out.Content,
-		"tool_success": out.Success, "model": model, "tool_media": media, "duration_ms": out.DurationMS,
-	})
+		"tool_success": out.Success, "model": model, "tool_media": media,
+	}
+	if out.DurationMS != nil {
+		data["duration_ms"] = *out.DurationMS
+	}
+	_ = active.Emit(ctx, "tool_call_result", data)
 	_ = active.Emit(ctx, "tool_result_turn", fields{
 		"uuid": eventID(), "tool_use_id": call.ID, "tool_name": call.Name, "content": out.Content, "is_error": !out.Success,
 	})
