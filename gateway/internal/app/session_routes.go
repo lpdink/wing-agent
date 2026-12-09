@@ -266,9 +266,10 @@ func (s *sessionTransport) rewind(w http.ResponseWriter, r *http.Request) {
 func (s *sessionTransport) archive(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID       *string `json:"session_id"`
-		Archived bool    `json:"archived"`
+		Archived *bool   `json:"archived"`
 	}
-	body.Archived = true
+	// A missing field keeps the default. An explicit null clears the pointer.
+	body.Archived = new(true)
 	if err := httpapi.DecodeJSON(w, r, &body); err != nil {
 		httpapi.WriteError(w, err)
 		return
@@ -277,7 +278,11 @@ func (s *sessionTransport) archive(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, requiredSessionField("session_id"))
 		return
 	}
-	result, err := s.service.Archive(r.Context(), *body.ID, body.Archived)
+	if body.Archived == nil {
+		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "Input should be a valid boolean"})
+		return
+	}
+	result, err := s.service.Archive(r.Context(), *body.ID, *body.Archived)
 	if err != nil {
 		httpapi.WriteError(w, sessionError(err))
 		return
@@ -363,6 +368,10 @@ func (s *sessionTransport) compact(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Minute)
 	defer cancel()
 	result, err := s.service.Compact(ctx, *body.ID, body.Instruction)
+	if errors.Is(err, context.Canceled) {
+		httpapi.WriteError(w, &httpapi.Error{Status: 409, Code: "conflict", Detail: "compaction interrupted"})
+		return
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		httpapi.WriteError(w, &httpapi.Error{Status: 504, Detail: "compact timed out (1200s)"})
 		return
