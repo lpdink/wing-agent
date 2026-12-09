@@ -256,25 +256,12 @@ func (s *sessionTransport) rewind(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *sessionTransport) archive(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ID       *string `json:"session_id"`
-		Archived *bool   `json:"archived"`
-	}
-	// A missing field keeps the default. An explicit null clears the pointer.
-	body.Archived = new(true)
-	if err := httpapi.DecodeJSON(w, r, &body); err != nil {
+	body, err := httpapi.DecodeArchiveRequest(w, r)
+	if err != nil {
 		httpapi.WriteError(w, err)
 		return
 	}
-	if body.ID == nil {
-		httpapi.WriteError(w, requiredSessionField("session_id"))
-		return
-	}
-	if body.Archived == nil {
-		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "Input should be a valid boolean"})
-		return
-	}
-	result, err := s.service.Archive(r.Context(), *body.ID, *body.Archived)
+	result, err := s.service.Archive(r.Context(), body.SessionID, body.Archived)
 	if err != nil {
 		httpapi.WriteError(w, sessionError(err))
 		return
@@ -283,7 +270,7 @@ func (s *sessionTransport) archive(w http.ResponseWriter, r *http.Request) {
 		httpapi.OK
 		ID string `json:"session_id"`
 		session.ArchiveResult
-	}{httpapi.OK{OK: true}, *body.ID, result})
+	}{httpapi.OK{OK: true}, body.SessionID, result})
 }
 
 func (s *sessionTransport) listArchived(w http.ResponseWriter, r *http.Request) {

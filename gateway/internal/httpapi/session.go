@@ -55,12 +55,12 @@ type sendBody struct {
 }
 
 type mediaInput struct {
-	ID     *string `json:"id"`
-	MIME   *string `json:"mime"`
-	Bytes  *int64  `json:"bytes"`
-	Width  *int64  `json:"width"`
-	Height *int64  `json:"height"`
-	Name   *string `json:"name"`
+	ID     *string       `json:"id"`
+	MIME   *string       `json:"mime"`
+	Bytes  *mediaInteger `json:"bytes"`
+	Width  *mediaInteger `json:"width"`
+	Height *mediaInteger `json:"height"`
+	Name   *string       `json:"name"`
 }
 
 func (b sendBody) message(c *Client) (Message, error) {
@@ -75,7 +75,7 @@ func (b sendBody) message(c *Client) (Message, error) {
 		if ref.Name != nil && utf8.RuneCountInString(*ref.Name) > 255 {
 			return Message{}, &Error{Status: 422, Detail: "media name must have at most 255 characters"}
 		}
-		media = append(media, conversation.MediaRef{ID: *ref.ID, MIME: *ref.MIME, Bytes: *ref.Bytes, Width: *ref.Width, Height: *ref.Height, Name: ref.Name})
+		media = append(media, conversation.MediaRef{ID: *ref.ID, MIME: *ref.MIME, Bytes: int64(*ref.Bytes), Width: int64(*ref.Width), Height: int64(*ref.Height), Name: ref.Name})
 	}
 	requestID := ""
 	if b.RequestID == nil {
@@ -135,10 +135,9 @@ func decodeSendBody(fields map[string]json.RawMessage) (sendBody, error) {
 			var entry mediaInput
 			issues.decode(ref["id"], true, invalidString, &entry.ID)
 			issues.decode(ref["mime"], true, invalidString, &entry.MIME)
-			const invalidInteger = "Input should be a valid integer"
-			issues.decode(ref["bytes"], true, invalidInteger, &entry.Bytes)
-			issues.decode(ref["width"], true, invalidInteger, &entry.Width)
-			issues.decode(ref["height"], true, invalidInteger, &entry.Height)
+			entry.Bytes = issues.mediaInteger(ref["bytes"])
+			entry.Width = issues.mediaInteger(ref["width"])
+			entry.Height = issues.mediaInteger(ref["height"])
 			issues.decode(ref["name"], false, invalidString, &entry.Name)
 			if entry.Name != nil && utf8.RuneCountInString(*entry.Name) > 255 {
 				issues = append(issues, "String should have at most 255 characters")
@@ -216,9 +215,9 @@ func (s *Server) subscription(subscribe bool) http.HandlerFunc {
 		issues.decode(fields["session_id"], true, invalidString, &sessionID)
 		replay := true
 		if subscribe && fields["replay"] != nil {
-			var valid bool
-			replay, valid = decodeReplay(fields["replay"])
-			if !valid {
+			var issue string
+			replay, issue = decodeModelBoolean(fields["replay"])
+			if issue != "" {
 				issues = append(issues, invalidBoolean)
 			}
 		}
@@ -247,23 +246,49 @@ func (s *Server) subscription(subscribe bool) http.HandlerFunc {
 	}
 }
 
-func decodeReplay(raw json.RawMessage) (bool, bool) {
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
-		return false, false
+func (v *validationIssues) mediaInteger(raw json.RawMessage) *mediaInteger {
+	if raw == nil {
+		*v = append(*v, fieldRequired)
+		return nil
 	}
-	switch value := value.(type) {
-	case bool:
-		return value, true
-	case float64:
-		return value == 1, value == 0 || value == 1
-	case string:
-		switch strings.ToLower(value) {
-		case "1", "t", "true", "y", "yes", "on":
-			return true, true
-		case "0", "f", "false", "n", "no", "off":
-			return false, true
+	var n mediaInteger
+	if err := n.UnmarshalJSON(raw); err != nil {
+		*v = append(*v, err.Error())
+		return nil
+	}
+	return &n
+}
+
+// ArchiveRequest is the validated body of POST /api/session/archive.
+type ArchiveRequest struct {
+	SessionID string
+	Archived  bool
+}
+
+func DecodeArchiveRequest(w http.ResponseWriter, r *http.Request) (ArchiveRequest, error) {
+	body, err := readRequestBody(w, r)
+	if err != nil {
+		return ArchiveRequest{}, err
+	}
+	fields, err := body.fields()
+	if err != nil {
+		return ArchiveRequest{}, err
+	}
+	request := ArchiveRequest{Archived: true}
+	var issues validationIssues
+	issues.decode(fields["session_id"], true, invalidString, &request.SessionID)
+	if fields["archived"] != nil {
+		var issue string
+		request.Archived, issue = decodeModelBoolean(fields["archived"])
+		if issue != "" {
+			issues = append(issues, issue)
 		}
 	}
-	return false, false
+	if err := issues.err(); err != nil {
+		return ArchiveRequest{}, err
+	}
+	if invalidUnicode(fields["session_id"]) {
+		return ArchiveRequest{}, unicodeError("session_id")
+	}
+	return request, nil
 }
