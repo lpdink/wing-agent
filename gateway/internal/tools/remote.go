@@ -88,9 +88,8 @@ func (r *Remote) Drop(host *Host, reason string) {
 	if r.hosts[host.clientID] != host {
 		return
 	}
-	for callID, call := range host.pending {
-		call.done <- remoteResult{err: fail("remote tool call aborted: %s", reason)}
-		delete(host.pending, callID)
+	for callID := range host.pending {
+		settle(host, callID, remoteResult{err: fail("remote tool call aborted: %s", reason)})
 	}
 	delete(r.hosts, host.clientID)
 	delete(r.registry.namespaces, host.clientID)
@@ -102,6 +101,14 @@ var llmNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 // ValidateRemoteSpec lets the HTTP adapter classify invalid specs before any
 // lookup or attempted catalog mutation.
 func ValidateRemoteSpec(spec Spec) error {
+	if err := validateRemoteName(spec); err != nil {
+		return err
+	}
+	_, err := spec.declaration()
+	return err
+}
+
+func validateRemoteName(spec Spec) error {
 	switch trimmed := strings.TrimSpace(spec.Name); {
 	case trimmed == "":
 		return fmt.Errorf("tool name must not be empty")
@@ -117,19 +124,22 @@ func ValidateRemoteSpec(spec Spec) error {
 	if !llmNamePattern.MatchString(spec.EffectiveName()) {
 		return fmt.Errorf("effective LLM-visible name (llm_name or name) must match %s", grammar)
 	}
-	_, err := spec.declaration()
-	return err
+	return nil
 }
 
-// RegisterBatch attaches specs to the active host selected by the HTTP
-// client ID. The entire batch is visible together or no entries are added.
-func (r *Remote) RegisterBatch(clientID string, specs []Spec) ([]string, error) {
+// RegisterBatch atomically installs specs for the connection selected by the
+// HTTP adapter.
+func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
+	if host == nil {
+		return nil, fmt.Errorf("no active WebSocket connection")
+	}
+	clientID := host.clientID
 	bindings := make([]Binding, 0, len(specs))
 	refs := make([]string, 0, len(specs))
 	seen := make(map[string]int, len(specs))
 	var duplicates []string
 	for _, spec := range specs {
-		if err := ValidateRemoteSpec(spec); err != nil {
+		if err := validateRemoteName(spec); err != nil {
 			return nil, err
 		}
 		seen[spec.Name]++
@@ -147,7 +157,7 @@ func (r *Remote) RegisterBatch(clientID string, specs []Spec) ([]string, error) 
 	}
 	r.registry.mu.Lock()
 	defer r.registry.mu.Unlock()
-	if r.hosts[clientID] == nil {
+	if r.hosts[clientID] != host {
 		return nil, fmt.Errorf("client '%s' has no active WebSocket connection", clientID)
 	}
 	if len(duplicates) > 0 {
@@ -175,19 +185,16 @@ func (r *Remote) Resolve(host *Host, callID, result string, isError bool) bool {
 		return false
 	}
 	call := host.pending[callID]
-	if call == nil || call.ctx.Err() != nil || (!call.deadline.IsZero() && !time.Now().Before(call.deadline)) {
+	if call == nil || call.ctx.Err() != nil || !time.Now().Before(call.deadline) {
 		return false
 	}
-	delete(host.pending, callID)
 	if isError {
 		if result == "" {
 			result = "remote tool error"
 		}
-		call.done <- remoteResult{err: ToolError(result)}
-	} else {
-		call.done <- remoteResult{text: result}
+		return settle(host, callID, remoteResult{err: ToolError(result)})
 	}
-	return true
+	return settle(host, callID, remoteResult{text: result})
 }
 
 func (r *Remote) dispatch(ctx context.Context, clientID, name string, args json.RawMessage) (Output, error) {
@@ -198,7 +205,10 @@ func (r *Remote) dispatch(ctx context.Context, clientID, name string, args json.
 	var idBytes [16]byte
 	_, _ = rand.Read(idBytes[:])
 	callID := hex.EncodeToString(idBytes[:])
-	call := &pendingCall{ctx: ctx, done: make(chan remoteResult, 1)}
+	budget, stopBudget := context.WithTimeout(ctx, timeout)
+	defer stopBudget()
+	deadline, _ := budget.Deadline()
+	call := &pendingCall{ctx: ctx, deadline: deadline, done: make(chan remoteResult, 1)}
 	r.registry.mu.Lock()
 	host := r.hosts[clientID]
 	if host == nil {
@@ -207,60 +217,57 @@ func (r *Remote) dispatch(ctx context.Context, clientID, name string, args json.
 	}
 	host.pending[callID] = call
 	r.registry.mu.Unlock()
-	defer func() {
-		r.registry.mu.Lock()
-		delete(host.pending, callID)
-		r.registry.mu.Unlock()
-	}()
 
-	sendCtx, cancel := context.WithTimeout(ctx, timeout)
-	stop := context.AfterFunc(host.ctx, cancel)
-	err := host.sender.SendToolCall(sendCtx, RemoteRequest{CallID: callID, Name: name, Arguments: args})
-	sendErr := sendCtx.Err()
-	stop()
-	cancel()
-	if err != nil || sendErr != nil {
-		r.registry.mu.Lock()
-		delete(host.pending, callID)
-		r.registry.mu.Unlock()
-		select {
-		case outcome := <-call.done:
-			return Output{Content: outcome.text}, outcome.err
-		default:
-		}
-		if ctx.Err() != nil {
-			return Output{}, ctx.Err()
-		}
-		if sendErr == context.DeadlineExceeded {
-			return Output{}, remoteTimeout(name, timeout)
-		}
-		if err == nil {
-			err = sendErr
-		}
-		return Output{}, fail("remote tool '%s' failed to dispatch: connection error: %v", name, err)
+	sendCtx, cancelSend := context.WithCancel(budget)
+	defer cancelSend()
+	stopOnDrop := context.AfterFunc(host.ctx, cancelSend)
+	defer stopOnDrop()
+	if host.ctx.Err() != nil {
+		cancelSend()
 	}
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	r.registry.mu.Lock()
-	call.deadline = time.Now().Add(timeout)
-	r.registry.mu.Unlock()
+	err := sendCtx.Err()
+	if err == nil {
+		err = host.sender.SendToolCall(sendCtx, RemoteRequest{CallID: callID, Name: name, Arguments: args})
+	}
+	if err != nil || budget.Err() != nil {
+		r.finish(host, callID, remoteResult{err: remoteCallError(ctx, deadline, timeout, name, err)})
+	}
 	select {
 	case outcome := <-call.done:
 		return Output{Content: outcome.text}, outcome.err
-	case <-ctx.Done():
-		return Output{}, ctx.Err()
-	case <-timer.C:
-		r.registry.mu.Lock()
-		delete(host.pending, callID)
-		r.registry.mu.Unlock()
-		select {
-		case outcome := <-call.done:
-			return Output{Content: outcome.text}, outcome.err
-		default:
-			return Output{}, remoteTimeout(name, timeout)
-		}
+	case <-budget.Done():
+		r.finish(host, callID, remoteResult{err: remoteCallError(ctx, deadline, timeout, name, nil)})
+		outcome := <-call.done
+		return Output{Content: outcome.text}, outcome.err
 	}
+}
+
+func (r *Remote) finish(host *Host, id string, outcome remoteResult) {
+	r.registry.mu.Lock()
+	defer r.registry.mu.Unlock()
+	settle(host, id, outcome)
+}
+
+// settle is called with the registry lock held. A buffered result lets the
+// winner publish and release the lock even while the call is still sending.
+func settle(host *Host, id string, outcome remoteResult) bool {
+	call := host.pending[id]
+	if call == nil {
+		return false
+	}
+	delete(host.pending, id)
+	call.done <- outcome
+	return true
+}
+
+func remoteCallError(ctx context.Context, deadline time.Time, timeout time.Duration, name string, sendErr error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !time.Now().Before(deadline) {
+		return remoteTimeout(name, timeout)
+	}
+	return fail("remote tool '%s' failed to dispatch: connection error: %v", name, sendErr)
 }
 
 func remoteTimeout(name string, timeout time.Duration) error {

@@ -50,7 +50,7 @@ func readFile(ctx context.Context, inv Invocation, raw json.RawMessage) (Output,
 	if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
 		kind := binaryMIME(path)
 		hint := ""
-		if sniffImage(data) != "" || isImageMIME(kind) {
+		if isImageMIME(kind) || (inv.Images.Inspect != nil && inv.Images.Inspect(data[:min(len(data), 64)]).MIME != "") {
 			hint = " — use ReadImage to view images"
 		}
 		return Output{}, fail("read_file: %s: Binary file (%s)%s", path, kind, hint)
@@ -135,23 +135,28 @@ func (s *builtinState) write(ctx context.Context, inv Invocation, raw json.RawMe
 }
 
 func (s *builtinState) writeFile(ctx context.Context, inv Invocation, path, content string) (Diff, string, error) {
+	release, err := s.lockFiles(ctx)
+	if err != nil {
+		return Diff{}, "", err
+	}
+	defer func() { release() }()
 	target, linked, err := writePath(path)
 	if err != nil {
 		return Diff{}, "", err
 	}
-	release, err := s.files.acquire(ctx, writeLockKey(target))
-	if err != nil {
-		return Diff{}, "", err
-	}
-	defer release()
+	target = resolvedWriteParent(target)
 	info, err := os.Stat(target)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return Diff{}, "", err
 	}
+	if info != nil && !info.IsDir() && !info.Mode().IsRegular() {
+		release()
+		release = func() {}
+	}
 	var old *string
 	oldLines := 0
 	if info != nil && info.Mode().IsRegular() {
-		if text, err := readText(ctx, path); err == nil {
+		if text, err := readText(ctx, target); err == nil {
 			old = &text
 			oldLines = len(splitLines(text))
 		}
@@ -207,17 +212,25 @@ type editResult struct {
 }
 
 func (s *builtinState) editFile(ctx context.Context, path, old, replacement string, all bool) (editResult, error) {
-	target, linked, targetErr := writePath(path)
-	lockPath := target
-	if targetErr != nil {
-		lockPath = path
-	}
-	release, err := s.files.acquire(ctx, writeLockKey(lockPath))
+	release, err := s.lockFiles(ctx)
 	if err != nil {
 		return editResult{}, err
 	}
-	defer release()
-	text, err := readText(ctx, path)
+	defer func() { release() }()
+	target, linked, targetErr := writePath(path)
+	if targetErr != nil {
+		if errors.Is(targetErr, fs.ErrNotExist) || errors.Is(targetErr, fs.ErrPermission) {
+			return editResult{}, fail("edit: %s: %s", path, fileReason(targetErr))
+		}
+		return editResult{}, targetErr
+	}
+	target = resolvedWriteParent(target)
+	info, statErr := os.Stat(target)
+	if statErr == nil && !info.IsDir() && !info.Mode().IsRegular() {
+		release()
+		release = func() {}
+	}
+	text, err := readText(ctx, target)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EISDIR) {
 			return editResult{}, fail("edit: %s: %s", path, fileReason(err))
@@ -255,12 +268,8 @@ func (s *builtinState) editFile(ctx context.Context, path, old, replacement stri
 		start = pos + len(old)
 	}
 	newText := strings.ReplaceAll(text, old, replacement)
-	if targetErr != nil {
-		return editResult{}, fail("edit: write failed: %v", targetErr)
-	}
-	info, err := os.Stat(target)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return editResult{}, fail("edit: write failed: %s", fileReason(err))
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return editResult{}, fail("edit: write failed: %s", fileReason(statErr))
 	}
 	if err := replaceText(ctx, target, newText, info, linked); err != nil {
 		return editResult{}, fail("edit: write failed: %s", fileReason(err))

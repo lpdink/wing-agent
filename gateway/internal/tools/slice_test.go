@@ -99,10 +99,10 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := Spec{Name: "Echo"}
-	if refs, err := remote.RegisterBatch("org.host", []Spec{spec}); err != nil || len(refs) != 1 || refs[0] != "org.host.Echo" {
+	if refs, err := remote.RegisterBatch(old, []Spec{spec}); err != nil || len(refs) != 1 || refs[0] != "org.host.Echo" {
 		t.Fatalf("Register = %v, %v", refs, err)
 	}
-	if _, err := remote.RegisterBatch("org.host", []Spec{{Name: "Extra"}, spec}); err == nil || len(registry.List()) != 1 {
+	if _, err := remote.RegisterBatch(old, []Spec{{Name: "Extra"}, spec}); err == nil || len(registry.List()) != 1 {
 		t.Fatalf("non-atomic collision: %v, %+v", err, registry.List())
 	}
 	binding, ok := registry.Resolve("org.host.Echo")
@@ -136,6 +136,9 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	remote.Drop(old, "late drop")
+	if _, err := remote.RegisterBatch(old, []Spec{{Name: "Stale"}}); err == nil || len(registry.List()) != 0 {
+		t.Fatalf("stale registration mutated replacement: %v, %+v", err, registry.List())
+	}
 	go invoke()
 	second := readChannel(t, requests)
 	if second.CallID == first.CallID || remote.Resolve(old, second.CallID, "stolen", false) || !remote.Resolve(fresh, second.CallID, "ok", false) || remote.Resolve(fresh, second.CallID, "twice", false) {
@@ -162,7 +165,7 @@ func TestRemoteCancellationDuringSendAndReply(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := remote.RegisterBatch("host", []Spec{{Name: "Echo"}}); err != nil {
+		if _, err := remote.RegisterBatch(host, []Spec{{Name: "Echo"}}); err != nil {
 			t.Fatal(err)
 		}
 		binding, _ := registry.Resolve("host.Echo")
@@ -183,5 +186,66 @@ func TestRemoteCancellationDuringSendAndReply(t *testing.T) {
 				t.Fatal("pending call leaked")
 			}
 		}
+	}
+}
+
+func TestRemoteSharesSendAndReplyDeadline(t *testing.T) {
+	const timeout = 250 * time.Millisecond
+	for _, lateReply := range []bool{false, true} {
+		registry := NewRegistry()
+		remote := NewRemote(registry, func() time.Duration { return timeout })
+		var host *Host
+		var sendDeadline time.Time
+		var lateAccepted bool
+		sender := senderFunc(func(ctx context.Context, request RemoteRequest) error {
+			sendDeadline, _ = ctx.Deadline()
+			if lateReply {
+				<-ctx.Done()
+				lateAccepted = remote.Resolve(host, request.CallID, "too late", false)
+				return ctx.Err()
+			}
+			time.Sleep(180 * time.Millisecond)
+			return nil
+		})
+		var err error
+		host, err = remote.Attach("test", sender)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remote.RegisterBatch(host, []Spec{{Name: "Echo"}}); err != nil {
+			t.Fatal(err)
+		}
+		binding, _ := registry.Resolve("test.Echo")
+		_, err = binding.handler(t.Context(), Invocation{}, json.RawMessage(`{}`))
+		if err == nil || !strings.Contains(err.Error(), "timed out") || lateAccepted {
+			t.Fatalf("lateReply=%t accepted=%t err=%v", lateReply, lateAccepted, err)
+		}
+		if extra := time.Since(sendDeadline); extra > 120*time.Millisecond {
+			t.Fatalf("reply got an extra budget: %v", extra)
+		}
+	}
+}
+
+func TestRemoteAcceptsReplyDuringSend(t *testing.T) {
+	registry := NewRegistry()
+	remote := NewRemote(registry, nil)
+	var host *Host
+	var err error
+	host, err = remote.Attach("fast", senderFunc(func(_ context.Context, request RemoteRequest) error {
+		if !remote.Resolve(host, request.CallID, "fast reply", false) {
+			t.Fatal("rejected reply before sender acknowledgement")
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.RegisterBatch(host, []Spec{{Name: "Echo"}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, _ := registry.Resolve("fast.Echo")
+	out, err := binding.handler(t.Context(), Invocation{}, json.RawMessage(`{}`))
+	if err != nil || out.Content != "fast reply" {
+		t.Fatalf("reply %+v, %v", out, err)
 	}
 }

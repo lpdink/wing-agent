@@ -182,9 +182,25 @@ func (s Snapshot) Refs() []string {
 type Registry struct {
 	mu         sync.Mutex
 	namespaces map[string]map[string]Binding
+	builtins   *builtinState
 }
 
 func NewRegistry() *Registry { return &Registry{namespaces: make(map[string]map[string]Binding)} }
+
+// ForgetSession releases TodoWrite state after permanent session removal.
+// Call after the session's tool workers stop. An eviction of a resumable
+// session keeps its list for the remainder of this gateway process.
+func (r *Registry) ForgetSession(sessionID string) {
+	r.mu.Lock()
+	state := r.builtins
+	r.mu.Unlock()
+	if state == nil {
+		return
+	}
+	state.todoMu.Lock()
+	defer state.todoMu.Unlock()
+	delete(state.todos, sessionID)
+}
 
 func (r *Registry) List() []Entry {
 	r.mu.Lock()

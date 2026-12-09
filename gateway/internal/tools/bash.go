@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,7 +24,7 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 	if err := decodeArgs(raw, &args, "command"); err != nil {
 		return Output{}, err
 	}
-	if !inv.Yolo && !safeCommand(args.Command, inv.SafeCommandPatterns) {
+	if !inv.Yolo && !inv.BashRules.Allows(args.Command) {
 		if err := confirmBash(ctx, inv, args.Command); err != nil {
 			return Output{}, err
 		}
@@ -33,7 +32,7 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 	budget := time.Duration(min(max(0, args.Timeout), math.MaxInt64/int64(time.Second))) * time.Second
 	result, err := process.Run(ctx, process.Command{
 		Path: "/bin/sh", Args: []string{"-c", args.Command}, Dir: inv.CWD,
-		Env: append(os.Environ(), "WING_SESSION_ID="+inv.SessionID), Timeout: budget, Measure: inv.MeasureBash,
+		Env: append(os.Environ(), "WING_SESSION_ID="+inv.SessionID), Timeout: budget, Measure: inv.MeasureBash, TempDir: inv.TempDir,
 	})
 	if ctx.Err() != nil {
 		return Output{}, ctx.Err()
@@ -64,38 +63,6 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 		return Output{}, ToolError(text)
 	}
 	return Output{Content: text}, nil
-}
-
-func safeCommand(command string, patterns []string) bool {
-	command = strings.TrimSpace(command)
-	if command == "" {
-		return true
-	}
-	for _, pattern := range patterns {
-		// Go's shorthand classes and word boundaries are ASCII. Keep commands
-		// containing non-ASCII text on the confirmation path for those patterns.
-		if !isASCII(command) && strings.ContainsAny(pattern, `\`) {
-			continue
-		}
-		// RE2's \z and \p escapes have no Python re equivalent.
-		if strings.Contains(pattern, `\z`) || strings.Contains(pattern, `\p`) || strings.Contains(pattern, `\P`) || strings.Contains(pattern, `\C`) || strings.Contains(pattern, `\Q`) {
-			continue
-		}
-		re, err := regexp.Compile(pattern)
-		if err == nil && re.MatchString(command) {
-			return true
-		}
-	}
-	return false
-}
-
-func isASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= utf8.RuneSelf {
-			return false
-		}
-	}
-	return true
 }
 
 func confirmBash(ctx context.Context, inv Invocation, command string) error {

@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -95,11 +94,13 @@ func readBytes(ctx context.Context, path string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
-	var reader io.Reader = file
+	var reader io.Reader = contextReader{ctx: ctx, reader: file}
 	if stat, err := file.Stat(); err == nil && stat.Mode()&os.ModeNamedPipe != 0 {
-		// A FIFO opened nonblocking can report EOF before the first writer
-		// opens it. Retry only until a writer has been observed.
-		reader = &fifoReader{ctx: ctx, file: file}
+		conn, err := file.SyscallConn()
+		if err != nil {
+			return nil, err
+		}
+		reader = fifoReader{ctx: ctx, conn: conn}
 	}
 	if limit >= 0 {
 		reader = io.LimitReader(reader, limit)
@@ -107,43 +108,50 @@ func readBytes(ctx context.Context, path string, limit int64) ([]byte, error) {
 	return io.ReadAll(reader)
 }
 
-type fifoReader struct {
-	ctx       context.Context
-	file      *os.File
-	sawWriter bool
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
 }
 
-func (r *fifoReader) Read(p []byte) (int, error) {
-	// Fd keeps these reads in nonblocking mode because the file was opened
-	// explicitly with O_NONBLOCK. Read through SyscallConn to observe EAGAIN.
-	fd, err := r.file.SyscallConn()
-	if err != nil {
+func (r contextReader) Read(buf []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
+	return r.reader.Read(buf)
+}
+
+type fifoReader struct {
+	ctx  context.Context
+	conn syscall.RawConn
+}
+
+func (r fifoReader) Read(p []byte) (int, error) {
 	for {
 		if err := r.ctx.Err(); err != nil {
 			return 0, err
 		}
+		var ready bool
 		var n int
 		var readErr error
-		if err := fd.Control(func(u uintptr) { n, readErr = syscall.Read(int(u), p) }); err != nil {
+		if err := r.conn.Control(func(fd uintptr) {
+			ready, readErr = fifoReadable(fd)
+			if ready && readErr == nil {
+				n, readErr = syscall.Read(int(fd), p)
+			}
+		}); err != nil {
 			return 0, err
 		}
-		switch {
-		case readErr == syscall.EAGAIN:
-			r.sawWriter = true
-		case readErr == syscall.EINTR:
+		if readErr == syscall.EAGAIN || readErr == syscall.EINTR {
 			continue
-		case readErr != nil:
-			return 0, readErr
-		case n > 0:
-			r.sawWriter = true
-			return n, nil
-		case r.sawWriter:
-			return 0, io.EOF
 		}
-		if err := waitFIFO(r.ctx); err != nil {
-			return 0, err
+		if readErr != nil {
+			return 0, readErr
+		}
+		if ready {
+			if n == 0 {
+				return 0, io.EOF
+			}
+			return n, nil
 		}
 	}
 }
@@ -159,41 +167,14 @@ func waitFIFO(ctx context.Context) error {
 	}
 }
 
-type fileLocks struct {
-	mu     sync.Mutex
-	byPath map[string]*fileLock
-}
-
-type fileLock struct {
-	users int
-	slot  chan struct{}
-}
-
-func (l *fileLocks) acquire(ctx context.Context, path string) (func(), error) {
-	l.mu.Lock()
-	if l.byPath == nil {
-		l.byPath = make(map[string]*fileLock)
-	}
-	lock := l.byPath[path]
-	if lock == nil {
-		lock = &fileLock{slot: make(chan struct{}, 1)}
-		l.byPath[path] = lock
-	}
-	lock.users++
-	l.mu.Unlock()
-	leave := func() {
-		l.mu.Lock()
-		lock.users--
-		if lock.users == 0 {
-			delete(l.byPath, path)
-		}
-		l.mu.Unlock()
-	}
+// lockFiles serializes read-modify-replace across paths, including names
+// equivalent on case-insensitive filesystems and paths created concurrently.
+// Special files release the slot before waiting for their peer.
+func (s *builtinState) lockFiles(ctx context.Context) (func(), error) {
 	select {
-	case lock.slot <- struct{}{}:
-		return func() { <-lock.slot; leave() }, nil
+	case s.fileSlot <- struct{}{}:
+		return func() { <-s.fileSlot }, nil
 	case <-ctx.Done():
-		leave()
 		return nil, ctx.Err()
 	}
 }
@@ -234,17 +215,13 @@ func parentPath(path string) string {
 	return pathSpelling(parent)
 }
 
-// writeLockKey uses the physical parent when it exists (or the nearest
-// existing ancestor before mkdir) so aliases serialize with direct writes.
-func writeLockKey(path string) string {
-	parent := parentPath(path)
-	if real, err := filepath.EvalSymlinks(parent); err == nil {
+// resolvedWriteParent pins the checked parent spelling across a file operation.
+// Missing ancestors are left for the normal creation path.
+func resolvedWriteParent(path string) string {
+	if real, err := filepath.EvalSymlinks(parentPath(path)); err == nil {
 		return filepath.Join(real, filepath.Base(path))
 	}
-	if parent == path || parent == "." || parent == "/" {
-		return path
-	}
-	return filepath.Join(writeLockKey(parent), filepath.Base(path))
+	return path
 }
 
 func replaceText(ctx context.Context, target, content string, info fs.FileInfo, linked bool) error {
