@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
@@ -151,16 +153,32 @@ func (s wakeRoutes) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s wakeRoutes) list(w http.ResponseWriter, r *http.Request) {
-	var all bool
-	if values := r.URL.Query()["all"]; len(values) != 0 {
-		var err error
-		all, err = wake.ParseAll(values[len(values)-1])
-		if err != nil {
-			httpapi.WriteError(w, wakeAPIError(err))
-			return
-		}
+	all, err := parseWakeAll(r.URL.RawQuery)
+	if err != nil {
+		httpapi.WriteError(w, &httpapi.Error{
+			Status: http.StatusUnprocessableEntity,
+			Detail: "Input should be a valid boolean, unable to interpret input",
+		})
+		return
 	}
 	httpapi.WriteJSON(w, http.StatusOK, wake.ProjectList(s.List(r.Context(), all), time.Local))
+}
+
+func parseWakeAll(query string) (bool, error) {
+	// The Python route uses the last value, including malformed values that
+	// url.ParseQuery discards. Only ampersands separate its query parameters.
+	last := "false"
+	for field := range strings.SplitSeq(query, "&") {
+		name, value, _ := strings.Cut(field, "=")
+		if name, err := url.QueryUnescape(name); err == nil && name == "all" {
+			last = value
+		}
+	}
+	value, err := url.QueryUnescape(last)
+	if err != nil {
+		return false, err
+	}
+	return wake.ParseAll(value)
 }
 
 func (s wakeRoutes) cancel(w http.ResponseWriter, r *http.Request) {
