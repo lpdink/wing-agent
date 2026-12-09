@@ -85,7 +85,7 @@ func (st *state) blocker() string {
 		return "pending input"
 	case !st.managed.store.Durable():
 		return fmt.Sprintf("non-durable store '%s'", st.managed.store.Name())
-	case len(st.watchers) > 0:
+	case len(st.watchers) > len(st.aliasWatchers):
 		return "subscribed"
 	}
 	return ""

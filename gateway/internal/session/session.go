@@ -112,6 +112,7 @@ type state struct {
 	usageDirty       bool
 	compact          *compactOperation
 	watchers         map[string]Send
+	aliasWatchers    map[string]struct{}
 	active           *Turn
 	questions        map[string]*pendingQuestion
 	uncommitted      []conversation.Block
@@ -134,7 +135,7 @@ func New(ctx context.Context, id string, journal Journal, history []conversation
 
 func startOwner(ctx context.Context, id string, journal Journal, chain *conversation.Chain, run RunTurn, managed *managedSession) *Session {
 	s := &Session{id: id, root: ctx, journal: journal, managed: managed, run: run, operations: make(chan operation), done: make(chan struct{})}
-	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]Send), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
+	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]Send), aliasWatchers: make(map[string]struct{}), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
 	return s
 }
 
@@ -154,7 +155,7 @@ func (s *Session) loop(st state) {
 		}
 		if st.closing && st.active == nil && st.compact == nil {
 			st.flush()
-			if st.managed != nil {
+			if st.managed != nil && st.managed.log != nil {
 				st.managed.log.Seal()
 			}
 			return
@@ -274,6 +275,7 @@ func (s *Session) Attach(ctx context.Context, key string, prepare func(Snapshot)
 			return ErrClosed
 		}
 		st.watchers[key] = send
+		delete(st.aliasWatchers, key)
 		st.lastActive = time.Now()
 		return nil
 	})
@@ -283,6 +285,7 @@ func (s *Session) Attach(ctx context.Context, key string, prepare func(Snapshot)
 func (s *Session) Detach(ctx context.Context, key string) error {
 	return change(ctx, s, func(st *state) error {
 		delete(st.watchers, key)
+		delete(st.aliasWatchers, key)
 		st.lastActive = time.Now()
 		return nil
 	})
@@ -327,6 +330,7 @@ func (st *state) publish(events ...Event) {
 	for key, send := range st.watchers {
 		if !send(events...) {
 			delete(st.watchers, key)
+			delete(st.aliasWatchers, key)
 		}
 	}
 	if st.managed != nil && st.managed.service.options.OnEventFanout != nil {
@@ -352,7 +356,7 @@ func (st *state) snapshot(id string) Snapshot {
 		ID: id, Messages: st.chain.Window(), Pending: st.inbox.pending(),
 		Uncommitted:      slices.Clone(st.uncommitted),
 		UncommittedTools: slices.Concat([]PendingTool{}, st.uncommittedTools), ToolTimings: emptyTimings(st.toolTimings), Questions: questions, Status: st.status(),
-		TurnStartedAt: st.startedAt, SubscriberCount: len(st.watchers),
+		TurnStartedAt: st.startedAt, SubscriberCount: len(st.watchers) - len(st.aliasWatchers),
 	}
 	if st.managed != nil {
 		pending := make(map[string]bool, len(st.questions))

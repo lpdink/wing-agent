@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
+
 	"testing"
 	"time"
 
@@ -606,5 +608,82 @@ func TestSnapshotTagsStayAnArrayWhileDraftMetadataIsSparse(t *testing.T) {
 	projected, err := json.Marshal(snap.Metadata.Tags)
 	if err != nil || string(projected) != "[]" {
 		t.Fatalf("snapshot tags = %s, err = %v", projected, err)
+	}
+}
+
+func TestGeneratedDraftUsesCanonicalWriterAfterExplicitAliasClaim(t *testing.T) {
+	ctx := testContext(t)
+	service, store, _ := fileService(t, ctx, Options{})
+	var draft Snapshot
+	for range 5 {
+		created, err := service.Create(ctx, CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft = created
+		if strings.ToUpper(draft.ID) != draft.ID {
+			break
+		}
+	}
+	alias := strings.ToUpper(draft.ID)
+	if alias == draft.ID {
+		t.Skip("generated IDs have no case variants")
+	}
+	watch := serviceWatcher(t, ctx, service, draft.ID, "original")
+	if _, err := service.Create(ctx, CreateOptions{ID: &alias}); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := store.ResolveID(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Post(ctx, draft.ID, Input{RequestID: "draft", Content: "draft turn"}); err != nil {
+		t.Fatal(err)
+	}
+	if event := awaitEvent(t, ctx, watch, "done"); event.SessionID != draft.ID {
+		t.Fatalf("original subscription lost its session correlation: %+v", event)
+	}
+	if actual != alias {
+		return // Each spelling is its own durable key on this filesystem.
+	}
+	snap, err := service.Get(ctx, alias)
+	if err != nil || len(snap.Messages) != 1 || snap.Messages[0].Text() != "draft turn" {
+		t.Fatalf("canonical owner did not receive draft input: %+v, %v", snap.Messages, err)
+	}
+	aliasWatch := serviceWatcher(t, ctx, service, alias, "alias")
+	if err := service.Post(ctx, alias, Input{RequestID: "alias", Content: "alias turn"}); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, ctx, aliasWatch, "done")
+	service.Unsubscribe(ctx, alias, "alias")
+	if _, err := service.Release(ctx, alias); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = service.Resume(ctx, alias, Override{})
+	if err != nil || len(snap.Messages) != 2 || snap.Messages[1].Text() != "alias turn" {
+		t.Fatalf("cold canonical chain: %+v, %v", snap.Messages, err)
+	}
+}
+
+func TestSymlinkLoopAllowsDraftCreationButRetainsWriteFailure(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	const id = "loop-key"
+	path := filepath.Join(root, id)
+	if err := os.Symlink(id, path); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := service.Create(ctx, CreateOptions{ID: ptr(id)})
+	if err != nil || snap.ID != id {
+		t.Fatalf("create symlink-loop draft: %+v, %v", snap, err)
+	}
+	if err := service.EnsureDurable(ctx, id); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("materialization hid the write failure: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.EnsureDurable(ctx, id); err != nil {
+		t.Fatalf("materialization did not retry the repaired path: %v", err)
 	}
 }

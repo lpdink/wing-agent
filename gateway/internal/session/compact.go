@@ -245,6 +245,9 @@ func (st *state) loadPending() {
 
 func (st *state) clearPending() {
 	st.pendingCompact = nil
+	if st.managed.log == nil {
+		return
+	}
 	if err := st.managed.log.DeleteAux(conversation.PendingCompactKey); err != nil {
 		st.managed.service.options.Logger.Warn("Could not discard pending compaction", "session_id", st.managed.id, "error", err)
 	}
