@@ -267,6 +267,10 @@ test-rust-html:
 
 GO ?= go
 GOFMT ?= gofmt
+# Keep compiler coverage intervals and covdata on the same toolchain in CI and locally.
+GO_COVERAGE_TOOLCHAIN := go$(shell cat gateway/.go-coverage-version)
+GO_COVERAGE_ENV = GOTOOLCHAIN=$(GO_COVERAGE_TOOLCHAIN)
+GO_COVERAGE = $(GO_COVERAGE_ENV) $(GO)
 STATICCHECK_VERSION := v0.8.2
 GO_OUT := $(CURDIR)/target/go
 GO_GATEWAY := $(GO_OUT)/wing-gateway
@@ -301,7 +305,7 @@ package-go: build-go
 
 build-go-cov:
 	mkdir -p "$(GO_OUT)"
-	$(GO) -C gateway build -mod=readonly $(GO_GATEWAY_LDFLAGS) \
+	$(GO_COVERAGE) -C gateway build -mod=readonly $(GO_GATEWAY_LDFLAGS) \
 		-covermode=atomic -cover -tags wing_probe_coverage \
 		-o "$(GO_COVER_GATEWAY)" ./cmd/wing-gateway
 
@@ -325,9 +329,11 @@ test-go-race:
 
 test-go-cov:
 	mkdir -p "$(GO_OUT)"
-	$(GO) -C gateway test -mod=readonly -covermode=atomic -coverpkg=./... \
+	rm -f "$(GO_UNIT_COVERAGE).toolchain"
+	$(GO_COVERAGE) -C gateway test -mod=readonly -covermode=atomic -coverpkg=./... \
 		-coverprofile="$(GO_UNIT_COVERAGE)" ./...
-	$(GO) -C gateway tool cover -func="$(GO_UNIT_COVERAGE)"
+	$(GO_COVERAGE) -C gateway tool cover -func="$(GO_UNIT_COVERAGE)"
+	$(GO_COVERAGE) -C gateway env GOVERSION > "$(GO_UNIT_COVERAGE).toolchain"
 
 test-probe-go: build-go
 	uv run python scripts/ci/go_probe.py go --go "$(GO)" --binary "$(GO_GATEWAY)" $(call go_probe_execution,probe-go) -- $(GO_PROBE_PYTEST_ARGS)
@@ -349,22 +355,31 @@ test-probe-python-contract: $(if $(PYTHON_GATEWAY_BIN),,build-python-gateway-bas
 		$(call go_probe_execution,probe-python) -- $(GO_PROBE_PYTEST_ARGS)
 
 test-probe-go-coverage-guard: build-go-cov
-	uv run python scripts/ci/test_go_probe_coverage.py "$(GO_COVER_GATEWAY)" --go "$(GO)"
+	$(GO_COVERAGE_ENV) uv run python scripts/ci/test_go_probe_coverage.py "$(GO_COVER_GATEWAY)" --go "$(GO)"
 
 test-probe-go-cov: build-go-cov
 	@set -eu; \
-	rm -f "$(GO_PROBE_COVERAGE)"; \
+	rm -f "$(GO_PROBE_COVERAGE)" "$(GO_PROBE_COVERAGE).toolchain"; \
 	status=0; \
-	uv run python scripts/ci/go_probe.py go --go "$(GO)" --binary "$(GO_COVER_GATEWAY)" \
+	$(GO_COVERAGE_ENV) uv run python scripts/ci/go_probe.py go --go "$(GO)" --binary "$(GO_COVER_GATEWAY)" \
 		--coverage-profile "$(GO_PROBE_COVERAGE)" $(call go_probe_execution,probe-go-coverage) \
 		-- $(GO_PROBE_PYTEST_ARGS) || status=$$?; \
 	if [ -s "$(GO_PROBE_COVERAGE)" ]; then \
-		$(GO) -C gateway tool cover -func="$(GO_PROBE_COVERAGE)"; \
+		$(GO_COVERAGE) -C gateway tool cover -func="$(GO_PROBE_COVERAGE)"; \
+		$(GO_COVERAGE) -C gateway env GOVERSION > "$(GO_PROBE_COVERAGE).toolchain"; \
 	fi; \
 	exit "$$status"
 
 patch-cov-go:
-	test -s "$(GO_UNIT_COVERAGE)" && test -s "$(GO_PROBE_COVERAGE)"
+	@set -eu; \
+	for profile in "$(GO_UNIT_COVERAGE)" "$(GO_PROBE_COVERAGE)"; do \
+		if [ ! -s "$$profile" ] || [ ! -f "$$profile.toolchain" ] || \
+			[ "$$(cat "$$profile.toolchain")" != "$(GO_COVERAGE_TOOLCHAIN)" ]; then \
+			printf '%s requires %s coverage. Run make test-go-cov test-probe-go-cov.\n' \
+				"$$profile" '$(GO_COVERAGE_TOOLCHAIN)' >&2; \
+			exit 1; \
+		fi; \
+	done
 	python3 scripts/ci/patch_coverage.py --lang go --coverage "$(GO_UNIT_COVERAGE)" \
 		--coverage-extra "$(GO_PROBE_COVERAGE)" --base $(PATCH_BASE) \
 		--min $(PATCH_COV_MIN) --out-json "$(GO_OUT)/patch.json"
