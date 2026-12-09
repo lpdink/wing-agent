@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
@@ -23,6 +24,51 @@ var (
 	ErrInvalidUsageQuery = errors.New("invalid usage query")
 	ErrUnknownSession    = errors.New("usage session not found")
 )
+
+type usageError struct {
+	kind   error
+	detail string
+}
+
+func (e usageError) Error() string { return e.detail }
+func (e usageError) Unwrap() error { return e.kind }
+
+func invalidUsage(format string, args ...any) error {
+	return usageError{kind: ErrInvalidUsageQuery, detail: fmt.Sprintf(format, args...)}
+}
+
+// usageValueRepr matches the Python error envelope's quoted user input.
+func usageValueRepr(value string) string {
+	quote := '\''
+	if strings.ContainsRune(value, '\'') && !strings.ContainsRune(value, '"') {
+		quote = '"'
+	}
+	var out strings.Builder
+	out.WriteRune(quote)
+	for _, char := range value {
+		switch {
+		case char == quote || char == '\\':
+			out.WriteByte('\\')
+			out.WriteRune(char)
+		case char == '\n':
+			out.WriteString(`\n`)
+		case char == '\r':
+			out.WriteString(`\r`)
+		case char == '\t':
+			out.WriteString(`\t`)
+		case unicode.IsPrint(char):
+			out.WriteRune(char)
+		case char < 0x100:
+			fmt.Fprintf(&out, `\x%02x`, char)
+		case char < 0x10000:
+			fmt.Fprintf(&out, `\u%04x`, char)
+		default:
+			fmt.Fprintf(&out, `\U%08x`, char)
+		}
+	}
+	out.WriteRune(quote)
+	return out.String()
+}
 
 type GroupBy string
 
@@ -149,21 +195,21 @@ func parseUsageQuery(q UsageQuery, now time.Time) (usageWindow, GroupBy, int, er
 	switch group {
 	case ByDay, ByModel, BySession, ByTool, ByWorkspace, ByAgent, ByOrigin:
 	default:
-		return usageWindow{}, group, 0, fmt.Errorf("%w: unknown group_by %q; available: day, model, session, tool, workspace, agent, origin", ErrInvalidUsageQuery, group)
+		return usageWindow{}, group, 0, invalidUsage("unknown group_by: %s; available: day, model, session, tool, workspace, agent, origin", usageValueRepr(string(group)))
 	}
 	limit := DefaultLimit
 	if q.Limit != nil {
 		limit = *q.Limit
 	}
 	if limit < 1 || limit > MaxLimit {
-		return usageWindow{}, group, 0, fmt.Errorf("%w: limit must be between 1 and %d (got %d)", ErrInvalidUsageQuery, MaxLimit, limit)
+		return usageWindow{}, group, 0, invalidUsage("limit must be between 1 and %d (got %d)", MaxLimit, limit)
 	}
 	if q.SessionID != nil {
 		if err := storage.ValidateSessionID(*q.SessionID); err != nil {
-			return usageWindow{}, group, 0, fmt.Errorf("%w: %v", ErrInvalidUsageQuery, err)
+			return usageWindow{}, group, 0, invalidUsage("invalid session id: %s (expect non-empty UTF-8 encodable id, ≤ 128 bytes, no path separator / '..' / control char / leading '.')", usageValueRepr(*q.SessionID))
 		}
 	} else if q.Tree {
-		return usageWindow{}, group, 0, fmt.Errorf("%w: tree requires session_id", ErrInvalidUsageQuery)
+		return usageWindow{}, group, 0, invalidUsage("tree requires session_id")
 	}
 	end := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	if q.Until != nil {
@@ -183,10 +229,10 @@ func parseUsageQuery(q UsageQuery, now time.Time) (usageWindow, GroupBy, int, er
 		}
 	}
 	if !all && start.After(end) {
-		return usageWindow{}, group, 0, fmt.Errorf("%w: since (%s) is after until (%s)", ErrInvalidUsageQuery, start.Format(time.DateOnly), end.Format(time.DateOnly))
+		return usageWindow{}, group, 0, invalidUsage("since (%s) is after until (%s)", start.Format(time.DateOnly), end.Format(time.DateOnly))
 	}
 	if !all && start.Year() < 1 {
-		return usageWindow{}, group, 0, fmt.Errorf("%w: default since precedes year 1", ErrInvalidUsageQuery)
+		return usageWindow{}, group, 0, invalidUsage("default since precedes year 1")
 	}
 	return usageWindow{start: start, end: end, all: all, sessionID: q.SessionID, tree: q.Tree}, group, limit, nil
 }
@@ -195,7 +241,7 @@ func parseUsageDay(raw, field string) (time.Time, error) {
 	// Python's strptime accepts a single-digit month or day as well.
 	day, err := time.Parse("2006-1-2", strings.TrimSpace(raw))
 	if err != nil || day.Year() == 0 {
-		return time.Time{}, fmt.Errorf("%w: invalid %s %q (expect YYYY-MM-DD)", ErrInvalidUsageQuery, field, raw)
+		return time.Time{}, invalidUsage("invalid %s: %s (expect YYYY-MM-DD)", field, usageValueRepr(raw))
 	}
 	return day, nil
 }

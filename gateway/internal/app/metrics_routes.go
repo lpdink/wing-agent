@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -88,10 +86,16 @@ func (m *gatewayMetrics) scrape(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, &httpapi.Error{Status: 404, Detail: "Not Found"})
 		return
 	}
-	sources := metrics.Sources{SetupMode: state.policy.Setup, DBReady: m.app.db != nil, Wake: m.wakeMetrics}
+	sources := metrics.Sources{SetupMode: state.policy.Setup, DBReady: m.app.db != nil}
 	if m.webSockets != nil {
-		stats := m.webSockets()
-		sources.WebSockets = &stats
+		sources.WebSockets = func() (metrics.WebSocketReadout, error) { return m.webSockets(), nil }
+	}
+	if m.wakeMetrics != nil {
+		sources.Wake = func() metrics.WakeReadout {
+			wake := m.wakeMetrics()
+			return metrics.WakeReadout{Session: metrics.WakeDeliveryReadout(wake.Session), Timer: metrics.WakeDeliveryReadout(wake.Timer),
+				Held: wake.Held, DispatchFailed: wake.DispatchFailed, WriteLost: wake.WriteLost}
+		}
 	}
 	if m.remoteToolHosts != nil {
 		sources.RemoteToolHosts = func() (int, error) { return m.remoteToolHosts(), nil }
@@ -113,7 +117,7 @@ func (m *gatewayMetrics) scrape(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *gatewayMetrics) usage(w http.ResponseWriter, r *http.Request) {
-	query, err := parseUsageRequest(r.URL.Query())
+	query, err := parseUsageRequest(httpapi.ParseQuery(r.URL.RawQuery))
 	if err != nil {
 		httpapi.WriteError(w, err)
 		return
@@ -122,7 +126,7 @@ func (m *gatewayMetrics) usage(w http.ResponseWriter, r *http.Request) {
 	report, err := m.ledger.Report(r.Context(), query, func(provider, model string) *string {
 		if cfg != nil {
 			if p, ok := cfg.LookupProvider(provider); ok {
-				if spec, ok := p.LookupModel(model); ok {
+				if spec, ok := p.LookupModel(model); ok && spec.DisplayName != nil && strings.TrimSpace(*spec.DisplayName) != "" {
 					return spec.DisplayName
 				}
 			}
@@ -150,38 +154,28 @@ func parseUsageRequest(values url.Values) (observability.UsageQuery, error) {
 		value := observability.GroupBy(*group)
 		query.GroupBy = &value
 	}
+	var problems []string
 	if tree := usageParameter(values, "tree"); tree != nil {
 		switch strings.ToLower(*tree) {
 		case "1", "true", "t", "on", "yes", "y":
 			query.Tree = true
 		case "0", "false", "f", "off", "no", "n":
 		default:
-			return query, &httpapi.Error{Status: 422, Detail: "Invalid boolean query parameter: tree"}
+			problems = append(problems, "Input should be a valid boolean, unable to interpret input")
 		}
 	}
 	if limit := usageParameter(values, "limit"); limit != nil {
-		n, err := parseUsageLimit(*limit)
-		if err != nil {
-			return query, err
+		n, problem := httpapi.QueryInt(*limit, 1, observability.MaxLimit)
+		if problem == "" {
+			query.Limit = &n
+		} else {
+			problems = append(problems, problem)
 		}
-		query.Limit = &n
+	}
+	if len(problems) > 0 {
+		return query, &httpapi.Error{Status: 422, Detail: strings.Join(problems, "; ")}
 	}
 	return query, nil
-}
-
-// The query's integer decoder accepts digit separators and an all-zero
-// fractional part. Strip both before parsing to keep the range check exact.
-var usageLimitPattern = regexp.MustCompile(`^[+-]?[0-9]+(?:_[0-9]+)*(?:\.0+)?$`)
-
-func parseUsageLimit(value string) (int, error) {
-	value = strings.TrimSpace(value)
-	if usageLimitPattern.MatchString(value) {
-		whole, _, _ := strings.Cut(value, ".")
-		if n, err := strconv.Atoi(strings.ReplaceAll(whole, "_", "")); err == nil && n >= 1 && n <= observability.MaxLimit {
-			return n, nil
-		}
-	}
-	return 0, &httpapi.Error{Status: 422, Detail: "limit must be an integer between 1 and " + strconv.Itoa(observability.MaxLimit)}
 }
 
 func usageParameter(values url.Values, name string) *string {
@@ -438,7 +432,9 @@ func (m *gatewayMetrics) backfillCatalog(ctx context.Context) {
 	started := time.Now()
 	var err error
 	if m.store != nil && m.app.db != nil {
-		_, err = m.ledger.BackfillCatalog(ctx, m.catalogCandidates)
+		_, err = m.ledger.BackfillCatalog(ctx, func(yield func(observability.CatalogCandidate, error) bool) {
+			m.catalogCandidates(ctx, yield)
+		})
 	}
 	m.observeBackgroundJob(ctx, "session-catalog", started, err)
 	if err != nil && ctx.Err() == nil {
@@ -446,7 +442,10 @@ func (m *gatewayMetrics) backfillCatalog(ctx context.Context) {
 	}
 }
 
-func (m *gatewayMetrics) catalogCandidates(yield func(observability.CatalogCandidate, error) bool) {
+func (m *gatewayMetrics) catalogCandidates(ctx context.Context, yield func(observability.CatalogCandidate, error) bool) {
+	if ctx.Err() != nil {
+		return
+	}
 	live, err := m.store.ListSummaries()
 	if err != nil && !yield(observability.CatalogCandidate{}, err) {
 		return
@@ -472,24 +471,33 @@ func (m *gatewayMetrics) catalogCandidates(yield func(observability.CatalogCandi
 			return
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	archived, err := m.store.ListArchived()
 	if err != nil {
 		yield(observability.CatalogCandidate{}, err)
 		return
 	}
 	for _, row := range archived {
-		meta, err := m.store.LoadArchivedMetadata(row.ID)
-		if err != nil {
-			if !yield(observability.CatalogCandidate{}, err) {
-				return
+		if ctx.Err() != nil {
+			return
+		}
+		fallback := catalogCandidate(row.ID, storage.Metadata{Workspace: row.Workspace,
+			TemplateName: row.TemplateName, ModelID: row.ModelID, LastInteraction: row.LastInteraction})
+		candidate := fallback
+		candidate.LoadDetails = func(ctx context.Context) (observability.CatalogSession, string, error) {
+			if err := ctx.Err(); err != nil {
+				return observability.CatalogSession{}, "", err
 			}
-			continue
+			meta, err := m.store.LoadCanonicalArchivedMetadata(row.ID)
+			if err != nil || meta == nil {
+				return fallback.CatalogSession, fallback.LastInteraction, err
+			}
+			details := catalogCandidate(row.ID, *meta)
+			return details.CatalogSession, details.LastInteraction, nil
 		}
-		if meta == nil {
-			meta = &storage.Metadata{Workspace: row.Workspace, TemplateName: row.TemplateName,
-				ModelID: row.ModelID, LastInteraction: row.LastInteraction}
-		}
-		if !yield(catalogCandidate(row.ID, *meta), nil) {
+		if !yield(candidate, nil) {
 			return
 		}
 	}

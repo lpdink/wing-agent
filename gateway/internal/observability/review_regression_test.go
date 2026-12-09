@@ -238,3 +238,97 @@ func TestCatalogAcceptsPersistedISODateTimeForms(t *testing.T) {
 		}
 	}
 }
+
+func TestDiagnosticWriteBudgetIncludesConnectionLease(t *testing.T) {
+	ledger, _ := openLedger(t, time.Now())
+	ctx := t.Context()
+	outcomes := make(chan string, 8)
+	ledger.dbFailure = func(kind string) { outcomes <- kind }
+	acquired, release, holderDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		holderDone <- ledger.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(*sqlite.Queries) error {
+			close(acquired)
+			<-release
+			return nil
+		})
+	}()
+	defer func() {
+		close(release)
+		if err := <-holderDone; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-acquired:
+	case err := <-holderDone:
+		holderDone <- err
+		t.Fatalf("could not acquire test lease: %v", err)
+	}
+	for _, test := range []struct {
+		name  string
+		write func(context.Context)
+	}{
+		{"audit", func(ctx context.Context) {
+			ledger.RecordUserMessage(ctx, UserMessage{At: time.Now(), SessionID: "audit"})
+		}},
+		{"materialize", func(ctx context.Context) { ledger.RecordSessionCreated(ctx, CatalogSession{SessionID: "catalog"}) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			done := make(chan struct{})
+			go func() { defer close(done); test.write(ctx) }()
+			select {
+			case <-done:
+			case <-time.After(3 * diagnosticWriteBudget):
+				t.Fatal("diagnostic write waited for the occupied connection beyond its budget")
+			}
+			select {
+			case kind := <-outcomes:
+				if kind != "busy" {
+					t.Errorf("outcome = %q, want busy", kind)
+				}
+			default:
+				t.Error("budget exhaustion was not recorded")
+			}
+			cancelCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			test.write(cancelCtx)
+			cancel()
+			if len(outcomes) != 0 {
+				t.Error("caller cancellation was counted as a database error")
+			}
+		})
+	}
+}
+
+func TestCatalogLoadsArchiveDetailsOnlyForMissingIDs(t *testing.T) {
+	ledger, _ := openLedger(t, time.Now())
+	ctx := t.Context()
+	ledger.RecordSessionCreated(ctx, CatalogSession{SessionID: "known-archive"})
+	loaded := 0
+	candidates := func(yield func(CatalogCandidate, error) bool) {
+		if !yield(CatalogCandidate{CatalogSession: CatalogSession{SessionID: "known-archive"},
+			LoadDetails: func(context.Context) (CatalogSession, string, error) {
+				t.Error("known archive metadata was loaded")
+				return CatalogSession{}, "", nil
+			}}, nil) {
+			return
+		}
+		yield(CatalogCandidate{CatalogSession: CatalogSession{SessionID: "new-archive"},
+			LoadDetails: func(context.Context) (CatalogSession, string, error) {
+				loaded++
+				return CatalogSession{ParentSessionID: ptr("known-archive")}, "2026-01-02T03:04:05", nil
+			}}, nil)
+	}
+	if inserted, err := ledger.BackfillCatalog(ctx, candidates); err != nil || inserted != 1 {
+		t.Fatalf("backfill = %d, %v", inserted, err)
+	}
+	if inserted, err := ledger.BackfillCatalog(ctx, candidates); err != nil || inserted != 0 || loaded != 1 {
+		t.Fatalf("repeated backfill = %d, %v, metadata reads = %d", inserted, err, loaded)
+	}
+	var parent string
+	err := ledger.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
+		return q.QueryRowContext(ctx, `SELECT parent_session_id FROM session_catalog WHERE session_id = 'new-archive'`).Scan(&parent)
+	})
+	if err != nil || parent != "known-archive" {
+		t.Fatalf("archive parent = %q, %v", parent, err)
+	}
+}

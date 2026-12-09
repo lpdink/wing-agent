@@ -32,14 +32,8 @@ func (l *Ledger) RecordSessionCreated(ctx context.Context, session CatalogSessio
 		return
 	}
 	ms, ts := timestamp(l.now())
-	args := catalogArgs(session, catalogStamp{ms: ms, text: ts}, "create")
-	err := l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
-		_, err := queries.ExecContext(ctx, insertCatalog, args...)
-		return err
-	})
-	if err != nil {
-		l.recordDatabaseFailure(ctx, "create session catalog row", err)
-	}
+	l.writeDiagnostic(ctx, "create session catalog row", insertCatalog,
+		catalogArgs(session, catalogStamp{ms: ms, text: ts}, "create")...)
 }
 
 // CatalogCandidate is a storage-owned summary. FirstRecord is read lazily for
@@ -48,6 +42,9 @@ type CatalogCandidate struct {
 	CatalogSession
 	LastInteraction string
 	FirstRecord     func(context.Context) (json.RawMessage, error)
+	// LoadDetails fills in metadata after the ledger filters known session IDs.
+	// The candidate's canonical ID is retained from the directory enumeration.
+	LoadDetails func(context.Context) (CatalogSession, string, error)
 }
 
 // BackfillCatalog inserts the missing candidates in one transaction. The iterator
@@ -76,6 +73,18 @@ func (l *Ledger) BackfillCatalog(ctx context.Context, candidates iter.Seq2[Catal
 		}
 		if _, exists := known[candidate.SessionID]; exists {
 			continue
+		}
+		if candidate.LoadDetails != nil {
+			details, interaction, err := candidate.LoadDetails(ctx)
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if err != nil {
+				l.log.WarnContext(ctx, "session_catalog: cannot read session metadata", "session_id", candidate.SessionID, "error", err)
+				continue
+			}
+			details.SessionID = candidate.SessionID
+			candidate.CatalogSession, candidate.LastInteraction = details, interaction
 		}
 		at, source, ok := l.catalogTime(ctx, candidate, location)
 		if err := ctx.Err(); err != nil {

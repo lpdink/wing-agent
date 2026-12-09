@@ -232,7 +232,7 @@ type snapshot struct {
 	readings []reading
 }
 
-func (r *Registry) snapshots(live map[Metric][]reading) []snapshot {
+func (r *Registry) snapshots(live map[Metric][]reading, wakeOwnsErrors bool) []snapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	result := make([]snapshot, 0, len(r.order))
@@ -245,6 +245,10 @@ func (r *Registry) snapshots(live map[Metric][]reading) []snapshot {
 			continue
 		}
 		for _, s := range f.series {
+			// The wake snapshot owns its cumulative errors, including zero.
+			if wakeOwnsErrors && name == Errors && s.labels[0] == "wake" {
+				continue
+			}
 			value := s.value
 			if f.kind == counterKind {
 				value, _ = s.count.Float64()

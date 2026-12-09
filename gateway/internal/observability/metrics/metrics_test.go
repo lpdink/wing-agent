@@ -8,8 +8,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/lpdink/wing-agent/gateway/internal/wake"
 )
 
 func requireLines(t *testing.T, body string, lines ...string) {
@@ -69,8 +67,9 @@ func TestMetricsUsesBoundedLabelsAndExactTokenAccumulation(t *testing.T) {
 	r.RecordError("ws", "invalid_frame")
 	r.RecordError("ws", "invalid_frame")
 	r.RecordError("ws", "arbitrary request")
-	sources := Sources{Wake: func() wake.Metrics {
-		return wake.Metrics{Timer: wake.DeliveryCounts{Failed: 1}, Session: wake.DeliveryCounts{Delivered: 3}, Held: 1, DispatchFailed: 2, WriteLost: 4}
+	r.RecordError("wake", "dispatch_failed")
+	sources := Sources{Wake: func() WakeReadout {
+		return WakeReadout{Timer: WakeDeliveryReadout{Failed: 1}, Session: WakeDeliveryReadout{Delivered: 3}, Held: 1, DispatchFailed: 2, WriteLost: 4}
 	}}
 	_ = r.Render(sources)
 	body := r.Render(sources)
@@ -116,8 +115,11 @@ func TestMetricsUsesBoundedLabelsAndExactTokenAccumulation(t *testing.T) {
 		`wing_errors_total{component="wake",kind="dispatch_failed"} 2`,
 		`wing_errors_total{component="wake",kind="write_lost"} 4`,
 	)
+	if count := strings.Count(body, "\n"+`wing_errors_total{component="wake",kind="dispatch_failed"} `); count != 1 {
+		t.Errorf("wake dispatch failure appeared %d times", count)
+	}
 	for _, invalid := range []string{`tool="external tool"`, `model="caller data"`, `class="unexpected"`, `kind="arbitrary request"`,
-		`wing_llm_duration_seconds_count{provider="probe",model="other"}`, `wing_tool_duration_seconds_count{tool="other"}`, `kind="prompt"} 0`} {
+		`wing_llm_duration_seconds_count{provider="probe",model="other"}`, `wing_tool_duration_seconds_count{tool="other"}`, `kind="prompt"} 0`, `wing_errors_total{component="wake",kind="dispatch_failed"} 1`} {
 		if strings.Contains(body, invalid) {
 			t.Error("unexpected sample:", invalid)
 		}
@@ -161,7 +163,10 @@ func TestScrapeSnapshotsAndHTTPFiltering(t *testing.T) {
 	first := r.Render(Sources{
 		SetupMode: true,
 		Sessions:  func() (SessionReadout, error) { t.Error("sessions read during setup"); return SessionReadout{}, nil },
-		Backlog:   func() (int64, int64, error) { calls++; return 0, 0, errors.New("snapshot disappeared") },
+		WebSockets: func() (WebSocketReadout, error) {
+			calls++
+			return WebSocketReadout{}, errors.New("snapshot disappeared")
+		},
 		Providers: func() (map[string]int, error) { return map[string]int{"probe": 1}, nil },
 	})
 	if calls != 1 {
@@ -191,9 +196,10 @@ func TestScrapeSnapshotsAndHTTPFiltering(t *testing.T) {
 		}
 	}
 	second := r.Render(Sources{
-		DBReady: true, WSClients: func() (int, error) { return 2, nil },
+		DBReady: true, WebSockets: func() (WebSocketReadout, error) {
+			return WebSocketReadout{Clients: 2, BacklogBytes: 5, MaxBacklogBytes: 4}, nil
+		},
 		Sessions:    func() (SessionReadout, error) { return SessionReadout{Idle: 1, Working: 2, AsksOpen: 3}, nil },
-		Backlog:     func() (int64, int64, error) { return 5, 4, nil },
 		Subscribers: func() (int, error) { return 4, nil },
 		Providers:   func() (map[string]int, error) { return map[string]int{"probe": 0}, nil },
 	})

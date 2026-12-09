@@ -72,6 +72,24 @@ func TestMetricsAndUsageRoutes(t *testing.T) {
 			t.Errorf("%s with key %q returned %d: %s", item.path, item.key, got.Code, got.Body)
 		}
 	}
+	for _, item := range []struct {
+		query  string
+		status int
+		detail string
+	}{
+		{"limit=1;2", 422, "Input should be a valid integer, unable to parse string as an integer"},
+		{"limit=1%3B2", 422, "Input should be a valid integer, unable to parse string as an integer"},
+		{"limit=%GG", 422, "Input should be a valid integer, unable to parse string as an integer"},
+		{"tree=broken&limit=0", 422, "Input should be a valid boolean, unable to interpret input; Input should be greater than or equal to 1"},
+		{"group_by=bad;tree=false", 400, "bad;tree=false"},
+	} {
+		response := call("/api/usage?"+item.query, "admin")
+		var body httpapi.Error
+		err := json.Unmarshal(response.Body.Bytes(), &body)
+		if response.Code != item.status || err != nil || !strings.Contains(body.Detail, item.detail) {
+			t.Errorf("query %q returned %d: %s (%v)", item.query, response.Code, response.Body, err)
+		}
+	}
 	cfg = metricsTestConfig(t, path, `,"gateway":{"metrics":{"enabled":false}}`)
 	gateway.state.Store(&state{config: cfg})
 	if got := call("/metrics", ""); got.Code != 404 || !strings.Contains(got.Body.String(), `"not_found"`) {
