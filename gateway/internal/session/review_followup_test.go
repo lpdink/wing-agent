@@ -41,7 +41,10 @@ func TestCloseWaitsForCanceledBackgroundSummary(t *testing.T) {
 					if err := turn.CommitInput(ctx); err != nil {
 						return Result{Err: err}
 					}
-					return Result{Err: turn.PrepareContext(ctx)}
+					if err := turn.PrepareContext(ctx); err != nil {
+						return Result{Err: err}
+					}
+					return Result{Err: turn.StartPreparedCompaction(ctx)}
 				},
 			})
 			const id = "closing-background"
@@ -441,5 +444,103 @@ func TestManualCompactUsesCanonicalDraftOwner(t *testing.T) {
 	if err != nil || cold.ID != actual || value(cold.Metadata.AppendSystemPrompt) != "canonical override" ||
 		!slices.EqualFunc(warm.Messages, cold.Messages, func(a, b conversation.Message) bool { return a.UUID == b.UUID }) {
 		t.Fatalf("cold alias lost the compacted chain or override: %+v, %v", cold, err)
+	}
+}
+
+func TestAutomaticCompactionWaitsForPrimaryResponseBoundary(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		name := "primary_failed_before_headers"
+		if accepted {
+			name = "primary_headers"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			prepared := make(chan *Turn, 1)
+			continueMain := make(chan struct{})
+			started := make(chan CompactRequest, 2)
+			allowExit := make(chan struct{})
+			var releaseMain, releaseSummary sync.Once
+			defer releaseMain.Do(func() { close(continueMain) })
+			defer releaseSummary.Do(func() { close(allowExit) })
+			service, _, root := fileService(t, ctx, Options{
+				Summarize: func(ctx context.Context, req CompactRequest) (Summary, error) {
+					started <- req
+					select {
+					case <-allowExit:
+						return Summary{Text: "<summary>background</summary>"}, nil
+					case <-ctx.Done():
+						return Summary{}, ctx.Err()
+					}
+				},
+				Run: func(ctx context.Context, turn *Turn) Result {
+					if err := turn.CommitInput(ctx); err != nil {
+						return Result{Err: err}
+					}
+					if err := turn.PrepareContext(ctx); err != nil {
+						return Result{Err: err}
+					}
+					prepared <- turn
+					<-continueMain
+					if !accepted {
+						return Result{Err: errors.New("primary failed before headers")}
+					}
+					if err := turn.StartPreparedCompaction(ctx); err != nil {
+						return Result{Err: err}
+					}
+					return Result{Err: turn.StartPreparedCompaction(ctx)}
+				},
+			})
+			const id = "prepared"
+			seedHistory(t, root, id, `{"session_name":"prepared"}`, `{"uuid":"u1","role":"user","content":"`+strings.Repeat("old context ", 20)+`"}`)
+			watch := serviceWatcher(t, ctx, service, id, "watch")
+			owner, err := service.hot(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := change(ctx, owner, func(st *state) error {
+				st.managed.binding.limits = &conversation.CompactLimits{WindowTokens: 30, KeepRecentTokens: 10}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.Post(ctx, id, Input{RequestID: "main", Content: "use old context"}); err != nil {
+				t.Fatal(err)
+			}
+			var turn *Turn
+			select {
+			case turn = <-prepared:
+			case <-ctx.Done():
+				t.Fatal("primary turn did not prepare")
+			}
+			staged, err := invoke(ctx, owner, func(st *state) (bool, error) {
+				return turn.preparedCompact != nil && st.background == nil && st.pendingCompact == nil, nil
+			})
+			if err != nil || !staged {
+				t.Fatalf("primary preparation started a background provider request: %v, %v", staged, err)
+			}
+			releaseMain.Do(func() { close(continueMain) })
+			awaitEvent(t, ctx, watch, "done")
+			if accepted {
+				select {
+				case request := <-started:
+					if request.Mode != "auto" || request.RequestID != "main" || request.Execution.Model.Name != "model" {
+						t.Fatalf("incorrect preserved compaction request: %+v", request)
+					}
+				case <-ctx.Done():
+					t.Fatal("main response did not launch the prepared summary")
+				}
+			}
+			if err := turn.StartPreparedCompaction(ctx); !errors.Is(err, ErrStaleTurn) {
+				t.Fatalf("finished turn was allowed to start deferred work: %v", err)
+			}
+			select {
+			case request := <-started:
+				t.Fatalf("unexpected second or unaccepted background request: %+v", request)
+			default:
+			}
+			if turn.preparedCompact != nil {
+				t.Fatal("finished turn retained a prepared summary")
+			}
+		})
 	}
 }

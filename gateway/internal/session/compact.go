@@ -198,14 +198,15 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 	return compactOutcome{result: result}
 }
 
-// PrepareContext applies ready background work and schedules the next summary.
-// Call it immediately before resolving a main model request.
+// PrepareContext applies ready work and freezes a possible summary request.
+// The runner starts it only when the main provider accepts the request.
 func (t *Turn) PrepareContext(ctx context.Context) error {
 	return t.update(ctx, func(st *state) error {
+		t.preparedCompact = nil
 		if st.managed == nil || st.managed.service.options.Summarize == nil {
 			return nil
 		}
-		if err := ctx.Err(); err != nil {
+		if err := t.compactionContextError(ctx, st); err != nil {
 			return err
 		}
 		if t.compactionApplied {
@@ -225,10 +226,40 @@ func (t *Turn) PrepareContext(ctx context.Context) error {
 			st.appliedPending(t.RequestID)
 		}
 		if decision.Start != nil {
-			t.startBackground(st, *decision.Start)
+			request := st.compactRequest("auto", t.RequestID, *decision.Start, "")
+			t.preparedCompact = &request
 		}
 		return nil
 	})
+}
+
+// StartPreparedCompaction consumes the summary plan after the main provider
+// returns successful response headers. Repeated notifications are harmless.
+func (t *Turn) StartPreparedCompaction(ctx context.Context) error {
+	return t.update(ctx, func(st *state) error {
+		request := t.preparedCompact
+		t.preparedCompact = nil
+		if err := t.compactionContextError(ctx, st); err != nil {
+			return err
+		}
+		if request != nil && st.background == nil && st.pendingCompact == nil {
+			t.startBackground(st, *request)
+		}
+		return nil
+	})
+}
+
+func (t *Turn) compactionContextError(ctx context.Context, st *state) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := t.context.Err(); err != nil {
+		return err
+	}
+	if st.closing || st.replacing {
+		return ErrClosed
+	}
+	return nil
 }
 
 func (st *state) compactDecision(next *conversation.Message) conversation.CompactDecision {
@@ -239,12 +270,11 @@ func (st *state) compactDecision(next *conversation.Message) conversation.Compac
 	return decision
 }
 
-func (t *Turn) startBackground(st *state, work conversation.CompactWork) {
+func (t *Turn) startBackground(st *state, request CompactRequest) {
 	owner := t.session
 	workCtx, cancel := context.WithTimeout(owner.root, compactTimeout)
 	op := &compactOperation{cancel: cancel}
 	st.background = op
-	request := st.compactRequest("auto", t.RequestID, work, "")
 	go func() {
 		defer cancel()
 		summary, err := owner.managed.service.options.Summarize(workCtx, request)
