@@ -8,10 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"os/exec"
-	"os/user"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -58,7 +55,7 @@ func (s *Server) createTerminal(w http.ResponseWriter, r *http.Request) {
 		Shell     *string `json:"shell"`
 	}
 	if err := DecodeJSON(w, r, &request); err != nil {
-		if e, ok := err.(*Error); !ok || e.Detail != "Field required" {
+		if !errors.Is(err, errMissingBody) {
 			WriteError(w, err)
 			return
 		}
@@ -68,18 +65,12 @@ func (s *Server) createTerminal(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, &Error{Status: 400, Detail: "cols and rows must be integers in 1..500"})
 		return
 	}
-	cwd, err := s.terminalDirectory(r.Context(), request.SessionID, request.CWD)
+	cwd, err := s.terminalWorkspace(r.Context(), request.SessionID, request.CWD)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	shell := "/bin/zsh"
-	if request.Shell != nil {
-		shell = *request.Shell
-	} else if value := os.Getenv("SHELL"); value != "" {
-		shell = value
-	}
-	info, err := s.options.Terminals.Create(terminal.CreateOptions{CWD: cwd, Shell: shell, SessionID: request.SessionID, Cols: cols, Rows: rows})
+	info, err := s.options.Terminals.Create(terminal.CreateOptions{CWD: cwd, Shell: request.Shell, SessionID: request.SessionID, Cols: cols, Rows: rows})
 	if err != nil {
 		WriteError(w, terminalCreateError(err))
 		return
@@ -103,55 +94,24 @@ func terminalCreateError(err error) *Error {
 	return &Error{Status: 400, Detail: err.Error()}
 }
 
-func (s *Server) terminalDirectory(ctx context.Context, sessionID, requestedCWD *string) (string, error) {
-	var cwd string
-	if sessionID != nil {
-		if err := ValidateSessionID(*sessionID, "session_id"); err != nil {
-			return "", err
-		}
-		if s.options.SessionWorkspace == nil {
-			return "", &Error{Status: 404, Detail: "session not found"}
-		}
-		var err error
-		cwd, err = s.options.SessionWorkspace(ctx, *sessionID)
-		if err != nil {
-			return "", err
-		}
+func (s *Server) terminalWorkspace(ctx context.Context, sessionID, requestedCWD *string) (*string, error) {
+	if sessionID == nil {
+		return requestedCWD, nil
+	}
+	if err := ValidateSessionID(*sessionID, "session_id"); err != nil {
+		return nil, err
+	}
+	if s.options.SessionWorkspace == nil {
+		return nil, &Error{Status: 404, Detail: "session not found"}
+	}
+	cwd, err := s.options.SessionWorkspace(ctx, *sessionID)
+	if err != nil {
+		return nil, err
 	}
 	if requestedCWD != nil {
-		cwd = *requestedCWD
-	} else if sessionID == nil {
-		cwd = "~"
+		return requestedCWD, nil
 	}
-	if cwd == "" {
-		return "", &Error{Status: 400, Detail: "cwd must be a directory"}
-	}
-	if strings.HasPrefix(cwd, "~") {
-		name, relative, _ := strings.Cut(cwd[1:], "/")
-		var err error
-		var home string
-		if name == "" {
-			home, err = os.UserHomeDir()
-		} else {
-			var u *user.User
-			u, err = user.Lookup(name)
-			if err == nil {
-				home = u.HomeDir
-			}
-		}
-		if err != nil {
-			return "", &Error{Status: 400, Detail: "could not determine home directory"}
-		}
-		cwd = filepath.Join(home, relative)
-	}
-	path, err := filepath.Abs(cwd)
-	if err != nil {
-		return "", &Error{Status: 400, Detail: err.Error()}
-	}
-	if info, err := os.Stat(path); err != nil || !info.IsDir() {
-		return "", &Error{Status: 400, Detail: "cwd is not a directory: " + path}
-	}
-	return path, nil
+	return &cwd, nil
 }
 
 func (s *Server) closeTerminal(w http.ResponseWriter, r *http.Request) {
@@ -223,32 +183,36 @@ func (s *Server) serveTerminalWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer viewer.Detach()
+	defer interruptSocketWrite(conn, viewer.Done())()
 	if !terminalWrite(conn, websocket.TextMessage, mustEncode(struct {
 		Type string `json:"type"`
 		terminal.Attachment
 	}{"attached", attached})) || !terminalWrite(conn, websocket.BinaryMessage, history) {
+		terminalViewerClose(conn, viewer)
 		return
 	}
 	viewer.Redraw()
 	received := make(chan bool, 1)
 	go func() { received <- terminalRead(conn, viewer) }()
 	for {
-		select {
-		case <-viewer.Done():
-			code, reason := viewer.CloseStatus()
-			terminalCloseFrame(conn, code, reason)
+		if terminalViewerClose(conn, viewer) {
 			return
-		default:
 		}
 		select {
 		case <-viewer.Done():
 			// The next iteration sends the close frame ahead of queued output.
 		case invalid := <-received:
+			if terminalViewerClose(conn, viewer) {
+				return
+			}
 			if invalid {
 				terminalCloseFrame(conn, 4008, "invalid terminal size")
 			}
 			return
 		case data, open := <-viewer.Output():
+			if terminalViewerClose(conn, viewer) {
+				return
+			}
 			if !open {
 				if status := viewer.ExitStatus(); status != nil {
 					terminalWrite(conn, websocket.TextMessage, mustEncode(struct {
@@ -260,9 +224,21 @@ func (s *Server) serveTerminalWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if !terminalWrite(conn, websocket.BinaryMessage, data) {
+				terminalViewerClose(conn, viewer)
 				return
 			}
 		}
+	}
+}
+
+func terminalViewerClose(conn *websocket.Conn, viewer *terminal.Viewer) bool {
+	select {
+	case <-viewer.Done():
+		code, reason := viewer.CloseStatus()
+		terminalCloseFrame(conn, code, reason)
+		return true
+	default:
+		return false
 	}
 }
 

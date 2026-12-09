@@ -1,0 +1,261 @@
+package httpapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/lpdink/wing-agent/gateway/internal/terminal"
+)
+
+func gatedServer(t *testing.T, options Options) (*Server, *httptest.Server, *writeGate) {
+	t.Helper()
+	s := New(options)
+	h := httptest.NewUnstartedServer(s)
+	gate := &writeGate{started: make(chan struct{}), deadline: make(chan time.Time, 1), release: make(chan struct{})}
+	h.Listener = gatedListener{Listener: h.Listener, gate: gate}
+	h.Start()
+	t.Cleanup(func() {
+		gate.unblock()
+		s.Close()
+		h.Close()
+	})
+	return s, h, gate
+}
+
+type writeGate struct {
+	armed    atomic.Bool
+	started  chan struct{}
+	deadline chan time.Time
+	release  chan struct{}
+	once     sync.Once
+}
+
+func (g *writeGate) unblock() { g.once.Do(func() { close(g.release) }) }
+
+func (g *writeGate) waitStart(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no blocked socket write")
+	}
+}
+
+func (g *writeGate) waitDeadline(t *testing.T) {
+	t.Helper()
+	select {
+	case deadline := <-g.deadline:
+		if wait := time.Until(deadline); wait > 2*time.Second {
+			t.Fatalf("socket retained normal write deadline: %v", wait)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked socket did not receive a shutdown deadline")
+	}
+}
+
+type gatedListener struct {
+	net.Listener
+	gate *writeGate
+}
+
+func (l gatedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &gatedConn{Conn: c, gate: l.gate}, nil
+}
+
+type gatedConn struct {
+	net.Conn
+	gate    *writeGate
+	blocked atomic.Bool
+}
+
+func (c *gatedConn) Write(data []byte) (int, error) {
+	if c.gate.armed.CompareAndSwap(true, false) {
+		c.blocked.Store(true)
+		close(c.gate.started)
+		<-c.gate.release
+		c.blocked.Store(false)
+	}
+	return c.Conn.Write(data)
+}
+
+func (c *gatedConn) SetWriteDeadline(deadline time.Time) error {
+	if c.blocked.Load() {
+		select {
+		case c.gate.deadline <- deadline:
+		default:
+		}
+	}
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func TestSlowConsumerDetachesBeforeSocketDrains(t *testing.T) {
+	p := testRemote{attached: make(chan *Client, 2), detached: make(chan *Client, 2)}
+	s, server, gate := gatedServer(t, Options{RemoteTools: p})
+	address := server.URL + "/ws?client_id=reused"
+	old := dial(t, address, nil)
+	var hello ConnectResponse
+	readWS(t, old, &hello)
+	c := <-p.attached
+	gate.armed.Store(true)
+	if !c.Enqueue(
+		Event{"first", map[string]string{"type": "first"}},
+		Event{"obsolete", map[string]string{"type": "obsolete"}},
+	) {
+		t.Fatal("seed batch did not enqueue")
+	}
+	gate.waitStart(t)
+	// Share immutable wire bytes so the real byte budget can be exercised
+	// without allocating the whole backlog in the test process.
+	large := mustEncode(map[string]string{"type": "queued", "text": strings.Repeat("x", SoftFrameBytes-128)})
+	batch := outbound{frames: [][]byte{large}, bytes: len(large)}
+	filled := queueBytes / batch.bytes
+	for i := 0; i < filled; i++ {
+		if !c.enqueue(batch) {
+			t.Fatalf("queue rejected frame %d below its byte budget", i)
+		}
+	}
+	if c.enqueue(batch) {
+		t.Fatal("a queue overflow was accepted")
+	}
+	select {
+	case got := <-p.detached:
+		if got != c || s.Client("reused") != nil {
+			t.Fatal("old adapter retained its connection")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("detach waited on the socket writer")
+	}
+	gate.waitDeadline(t)
+	next := dial(t, address, nil)
+	readWS(t, next, &hello)
+	replacement := <-p.attached
+	gate.unblock()
+	var first struct{ Type string }
+	readWS(t, old, &first)
+	if first.Type != "first" {
+		t.Fatalf("unexpected in-flight event: %+v", first)
+	}
+	_, _, err := old.ReadMessage()
+	if !websocket.IsCloseError(err, 1013) || !strings.Contains(err.Error(), "slow consumer") {
+		t.Fatalf("expected 1013 after the in-flight frame, got %v", err)
+	}
+	if stats := s.WebSocketStats(); stats.RecycledBacklog != 1 || stats.RecycledWriteTimeout != 0 || stats.RecycledSendFailed != 0 {
+		t.Fatalf("incorrect recycle accounting: %+v", stats)
+	}
+	if s.Client("reused") != replacement || c == replacement {
+		t.Fatal("old connection cleanup removed its replacement")
+	}
+}
+
+func TestTerminalCancelsBlockedViewerWrites(t *testing.T) {
+	for _, action := range []string{"replace", "close"} {
+		t.Run(action, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("WING_HOME", filepath.Join(home, "wing"))
+			terms := terminal.New()
+			t.Cleanup(terms.Shutdown)
+			_, server, gate := gatedServer(t, Options{Terminals: terms})
+			status, body := post(t, server.URL+"/api/terminal/create", "", `{"cols":80,"rows":24,"shell":"/bin/sh"}`)
+			var created struct{ Terminal terminal.Info }
+			if err := json.Unmarshal([]byte(body), &created); err != nil || status != 200 {
+				t.Fatalf("create: %d %s", status, body)
+			}
+			path := server.URL + "/ws/term?cols=80&rows=24&id=" + created.Terminal.ID
+			old := dial(t, path, nil)
+			var attached terminal.Attachment
+			readWS(t, old, &attached)
+			if _, _, err := old.ReadMessage(); err != nil {
+				t.Fatal(err)
+			}
+			gate.armed.Store(true)
+			if err := old.WriteMessage(websocket.BinaryMessage, []byte("printf 'hello\\n'\r")); err != nil {
+				t.Fatal(err)
+			}
+			gate.waitStart(t)
+			code, reason := 4009, "superseded"
+			if action == "replace" {
+				next := dial(t, path, nil)
+				readWS(t, next, &attached)
+			} else {
+				code, reason = 1000, "terminal closed"
+				if !terms.Close(created.Terminal.ID) {
+					t.Fatal("terminal had already closed")
+				}
+			}
+			gate.waitDeadline(t)
+			gate.unblock()
+			for {
+				_, _, err := old.ReadMessage()
+				if err != nil {
+					if !websocket.IsCloseError(err, code) || !strings.Contains(err.Error(), reason) {
+						t.Fatalf("expected close %d %s, got %v", code, reason, err)
+					}
+					break
+				}
+			}
+		})
+	}
+}
+
+func TestTerminalLetsOSResolveSymlinkAndParent(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WING_HOME", filepath.Join(home, "wing"))
+	for _, path := range []string{"left", "right/child"} {
+		if err := os.MkdirAll(filepath.Join(home, path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../right/child", filepath.Join(home, "left/link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "right", "where"), []byte("right-directory\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	terms := terminal.New()
+	t.Cleanup(terms.Shutdown)
+	_, server := testServer(t, Options{Terminals: terms})
+	for _, cwd := range []string{home + "/left/link/..", "~/left/link/.."} {
+		status, body := post(t, server.URL+"/api/terminal/create", "", fmt.Sprintf(`{"cols":80,"rows":24,"shell":"/bin/sh","cwd":%q}`, cwd))
+		var created struct{ Terminal terminal.Info }
+		if err := json.Unmarshal([]byte(body), &created); err != nil || status != 200 {
+			t.Fatalf("terminal in %s: %d %s", cwd, status, body)
+		}
+		ws := dial(t, server.URL+"/ws/term?cols=80&rows=24&id="+created.Terminal.ID, nil)
+		if err := ws.WriteMessage(websocket.BinaryMessage, []byte("cat ./where; exit\r")); err != nil {
+			t.Fatal(err)
+		}
+		var output []byte
+		for {
+			kind, data, err := ws.ReadMessage()
+			if err != nil {
+				if !websocket.IsCloseError(err, 1000) {
+					t.Fatal(err)
+				}
+				break
+			}
+			if kind == websocket.BinaryMessage {
+				output = append(output, data...)
+			}
+		}
+		if !bytes.Contains(output, []byte("right-directory\r\n")) {
+			t.Fatalf("shell in %s lost kernel path resolution: %q", cwd, output)
+		}
+	}
+}

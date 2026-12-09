@@ -85,7 +85,7 @@ func (c *Client) SendToolCall(ctx context.Context, call ToolCallRequest) error {
 
 func (s *Server) registerTools(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Tools []RemoteToolSpec `json:"tools"`
+		Tools []json.RawMessage `json:"tools"`
 	}
 	if err := DecodeJSON(w, r, &body); err != nil {
 		WriteError(w, err)
@@ -95,11 +95,14 @@ func (s *Server) registerTools(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, required("tools"))
 		return
 	}
-	for i := range body.Tools {
-		if err := body.Tools[i].validate(); err != nil {
+	specs := make([]RemoteToolSpec, 0, len(body.Tools))
+	for _, raw := range body.Tools {
+		spec, err := decodeRemoteTool(raw)
+		if err != nil {
 			WriteError(w, &Error{Status: 422, Detail: err.Error()})
 			return
 		}
+		specs = append(specs, spec)
 	}
 	id, err := RequireClientID(r)
 	if err != nil {
@@ -111,7 +114,7 @@ func (s *Server) registerTools(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, &Error{Status: 400, Detail: "client '" + id + "' has no active WebSocket connection"})
 		return
 	}
-	refs, err := s.options.RemoteTools.Register(r.Context(), c, body.Tools)
+	refs, err := s.options.RemoteTools.Register(r.Context(), c, specs)
 	if err != nil {
 		var coded *Error
 		if !errors.As(err, &coded) {
@@ -129,6 +132,43 @@ func (s *Server) registerTools(w http.ResponseWriter, r *http.Request) {
 	}{OK{true}, refs})
 }
 
+func decodeRemoteTool(raw json.RawMessage) (RemoteToolSpec, error) {
+	description := ""
+	body := struct {
+		Name        *string         `json:"name"`
+		LLMName     *string         `json:"llm_name"`
+		Description *string         `json:"description"`
+		Params      json.RawMessage `json:"params"`
+	}{Description: &description}
+	if err := json.Unmarshal(raw, &body); err != nil || body.Name == nil || body.Description == nil {
+		return RemoteToolSpec{}, errors.New("invalid remote tool: name and non-null description required")
+	}
+	spec := RemoteToolSpec{Name: *body.Name, LLMName: body.LLMName, Description: *body.Description, Params: []ToolParam{}}
+	if body.Params != nil {
+		var params []json.RawMessage
+		if err := json.Unmarshal(body.Params, &params); err != nil || params == nil {
+			return RemoteToolSpec{}, errors.New("tool params must be a list")
+		}
+		for _, raw := range params {
+			paramDescription := ""
+			var param struct {
+				Name        *string         `json:"name"`
+				Type        string          `json:"type"`
+				Description *string         `json:"description"`
+				Default     json.RawMessage `json:"default"`
+				Enum        []string        `json:"enum"`
+				Items       json.RawMessage `json:"items"`
+			}
+			param.Description = &paramDescription
+			if err := json.Unmarshal(raw, &param); err != nil || param.Name == nil || param.Description == nil {
+				return RemoteToolSpec{}, errors.New("invalid tool parameter: name and non-null description required")
+			}
+			spec.Params = append(spec.Params, ToolParam{*param.Name, param.Type, *param.Description, param.Default, param.Enum, param.Items})
+		}
+	}
+	return spec, spec.validate()
+}
+
 func (spec *RemoteToolSpec) validate() error {
 	switch {
 	case strings.TrimSpace(spec.Name) == "":
@@ -141,9 +181,6 @@ func (spec *RemoteToolSpec) validate() error {
 		return errors.New("llm_name must match ^[a-zA-Z0-9_-]{1,64}$ (provider function-name grammar)")
 	case spec.LLMName == nil && !requestIDPattern.MatchString(spec.Name):
 		return errors.New("effective LLM-visible name (llm_name or name) must match ^[a-zA-Z0-9_-]{1,64}$ (provider function-name grammar)")
-	}
-	if spec.Params == nil {
-		spec.Params = []ToolParam{}
 	}
 	for _, param := range spec.Params {
 		if !paramType(param.Type) {
