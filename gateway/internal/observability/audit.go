@@ -4,7 +4,9 @@ package observability
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
@@ -13,19 +15,29 @@ import (
 // Ledger borrows the gateway database. A nil database disables persistence.
 // It holds no session state and never owns or closes the database.
 type Ledger struct {
-	db  *sqlite.DB
-	log *slog.Logger
-	now func() time.Time
+	db        *sqlite.DB
+	log       *slog.Logger
+	now       func() time.Time
+	dbFailure func(kind string)
+	warned    atomic.Bool
 }
 
-func NewLedger(db *sqlite.DB, log *slog.Logger, now func() time.Time) *Ledger {
-	if now == nil {
-		now = time.Now
+type LedgerOptions struct {
+	Logger *slog.Logger
+	Now    func() time.Time
+	// DatabaseFailure observes operational SQLite failures as busy or write_failed.
+	// The callback must be concurrency-safe. Startup degradation belongs to the database owner.
+	DatabaseFailure func(kind string)
+}
+
+func NewLedger(db *sqlite.DB, options LedgerOptions) *Ledger {
+	if options.Now == nil {
+		options.Now = time.Now
 	}
-	if log == nil {
-		log = slog.New(slog.DiscardHandler)
+	if options.Logger == nil {
+		options.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Ledger{db: db, log: log, now: now}
+	return &Ledger{db: db, log: options.Logger, now: options.Now, dbFailure: options.DatabaseFailure}
 }
 
 // Attribution identifies the event independently of the context used to write it.
@@ -122,7 +134,27 @@ func (l *Ledger) appendAudit(ctx context.Context, event string, query string, ar
 		return err
 	})
 	if err != nil {
-		l.log.ErrorContext(ctx, "audit: failed to record "+event, "error", err)
+		l.recordDatabaseFailure(ctx, event, err)
+	}
+}
+
+func (l *Ledger) recordDatabaseFailure(ctx context.Context, operation string, err error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	kind := "write_failed"
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) {
+		switch coded.Code() & 0xff {
+		case 5, 6: // SQLITE_BUSY and SQLITE_LOCKED, including their extended codes.
+			kind = "busy"
+		}
+	}
+	if l.dbFailure != nil {
+		l.dbFailure(kind)
+	}
+	if l.warned.CompareAndSwap(false, true) {
+		l.log.WarnContext(ctx, "wing.db write failed", "operation", operation, "error", err)
 	}
 }
 
