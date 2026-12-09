@@ -92,10 +92,8 @@ func (m MediaAccess) WriteMedia(ctx context.Context, id string, data []byte) err
 
 // ReadWorkspace resolves existing live metadata without hydrating its history.
 func (s *Service) ReadWorkspace(ctx context.Context, id string) (*string, error) {
-	s.mu.Lock()
-	key, store, err := s.resolveLocked(id)
-	owner := s.loaded[key]
-	s.mu.Unlock()
+	key, store, err := s.resolve(id)
+	owner := s.owner(key)
 	if err != nil {
 		return nil, err
 	}
@@ -108,10 +106,13 @@ func (s *Service) ReadWorkspace(ctx context.Context, id string) (*string, error)
 	return value(meta).Workspace, err
 }
 
-func (s *Service) UploadMedia(_ context.Context, id, name string, data []byte) (conversation.MediaRef, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key, store, err := s.resolveLocked(id)
+func (s *Service) UploadMedia(ctx context.Context, id, name string, data []byte) (conversation.MediaRef, error) {
+	_, release, err := s.reserveSession(ctx, id)
+	if err != nil {
+		return conversation.MediaRef{}, err
+	}
+	defer release()
+	key, store, err := s.resolve(id)
 	if err != nil {
 		return conversation.MediaRef{}, err
 	}
@@ -130,19 +131,20 @@ func (s *Service) ReadMedia(_ context.Context, id, mediaID string) ([]byte, erro
 	if storage.ValidateMediaID(mediaID) != nil {
 		return nil, notFound(id)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key, store, err := s.resolveLocked(id)
+	key, store, err := s.resolve(id)
 	if err != nil {
 		return nil, err
 	}
 	return store.ReadMedia(key, mediaID)
 }
 
-func (s *Service) UploadFile(_ context.Context, id, name string, data []byte) (storage.FileRef, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key, store, err := s.resolveLocked(id)
+func (s *Service) UploadFile(ctx context.Context, id, name string, data []byte) (storage.FileRef, error) {
+	_, release, err := s.reserveSession(ctx, id)
+	if err != nil {
+		return storage.FileRef{}, err
+	}
+	defer release()
+	key, store, err := s.resolve(id)
 	if err != nil {
 		return storage.FileRef{}, err
 	}
