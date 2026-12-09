@@ -28,14 +28,15 @@ import (
 )
 
 type gatewayMetrics struct {
-	app             *App
-	registry        *metrics.Registry
-	ledger          *observability.Ledger
-	store           *storage.FileStore
-	sessions        func(context.Context) (metrics.SessionReadout, error)
-	webSockets      func() metrics.WebSocketReadout
-	remoteToolHosts func() int
-	wakeMetrics     func() wake.Metrics
+	app              *App
+	registry         *metrics.Registry
+	ledger           *observability.Ledger
+	store            *storage.FileStore
+	sessions         func(context.Context) (metrics.SessionReadout, error)
+	webSockets       func() metrics.WebSocketReadout
+	remoteToolHosts  func() int
+	eventSubscribers func() int
+	wakeMetrics      func() wake.Metrics
 
 	stopHeartbeat context.CancelFunc
 	heartbeatDone <-chan struct{}
@@ -94,6 +95,9 @@ func (m *gatewayMetrics) scrape(w http.ResponseWriter, r *http.Request) {
 	}
 	if m.remoteToolHosts != nil {
 		sources.RemoteToolHosts = func() (int, error) { return m.remoteToolHosts(), nil }
+	}
+	if m.eventSubscribers != nil {
+		sources.Subscribers = func() (int, error) { return m.eventSubscribers(), nil }
 	}
 	if terminal := m.app.terminal; terminal != nil {
 		sources.Terminals = func() (int, error) { return len(terminal.List()), nil }
@@ -217,6 +221,21 @@ func (m *gatewayMetrics) observeAuthRejection(reason string) {
 
 func (m *gatewayMetrics) observeEventFanout(_ string, elapsed time.Duration) {
 	m.registry.Observe(metrics.EventBusFanout, elapsed.Seconds())
+}
+
+// observeBackgroundJob records completed runs, including an empty sweep.
+// Cancellation while the application stops does not represent a job outcome.
+func (m *gatewayMetrics) observeBackgroundJob(ctx context.Context, job string, started time.Time, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	finished := time.Now()
+	m.registry.Set(metrics.BackgroundDuration, finished.Sub(started).Seconds(), job)
+	if err != nil {
+		m.registry.Add(metrics.BackgroundFailures, 1, job)
+		return
+	}
+	m.registry.Set(metrics.BackgroundSuccess, float64(finished.UnixMicro())/1e6, job)
 }
 
 func metricsCorrelation(ctx context.Context, sessionID, requestID string) context.Context {
@@ -416,10 +435,13 @@ func (m *gatewayMetrics) close(ctx context.Context) error {
 // backfillCatalog is a supervised startup job in operational mode, after the
 // application acquires the session directory lock.
 func (m *gatewayMetrics) backfillCatalog(ctx context.Context) {
-	if m.store == nil || m.app.db == nil {
-		return
+	started := time.Now()
+	var err error
+	if m.store != nil && m.app.db != nil {
+		_, err = m.ledger.BackfillCatalog(ctx, m.catalogCandidates)
 	}
-	if _, err := m.ledger.BackfillCatalog(ctx, m.catalogCandidates); err != nil && ctx.Err() == nil {
+	m.observeBackgroundJob(ctx, "session-catalog", started, err)
+	if err != nil && ctx.Err() == nil {
 		m.app.logger.WarnContext(ctx, "Could not backfill the session catalog", "error", err)
 	}
 }
