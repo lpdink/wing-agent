@@ -1,0 +1,72 @@
+package session
+
+import (
+	"errors"
+	"reflect"
+	"slices"
+	"testing"
+
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/tools"
+)
+
+func TestRestoreRecordedTools(t *testing.T) {
+	ctx := testContext(t)
+	registry := tools.NewRegistry()
+	if err := tools.InstallBuiltins(registry); err != nil {
+		t.Fatal(err)
+	}
+	config, issues := settings.Validate(map[string]any{
+		"providers": []any{map[string]any{"name": "probe", "base_url": "http://127.0.0.1:9", "api_key": "test", "models": []any{map[string]any{"name": "model"}}}},
+		"agents":    []any{map[string]any{"name": "probe-agent", "model": "model", "tools": []any{"Read"}}},
+	})
+	if config == nil {
+		t.Fatalf("invalid test configuration: %+v", issues)
+	}
+	service, store, root := fileService(t, ctx, Options{Tools: registry, Config: func() *settings.Config { return config }})
+	for _, test := range []struct {
+		id       string
+		metadata string
+		refs     []string
+	}{
+		{"collision", `{"tools":["Write","Write"]}`, []string{"Read"}},
+		{"partial", `{"tools":["Write","missing"]}`, []string{"Write"}},
+		{"missing", `{"tools":["missing"]}`, []string{"Read"}},
+		{"empty", `{"tools":[]}`, []string{}},
+		{"absent", `{}`, []string{"Read"}},
+	} {
+		t.Run(test.id, func(t *testing.T) {
+			seedHistory(t, root, test.id, test.metadata, `{"uuid":"seed","role":"user","content":"saved context"}`)
+			before, err := store.LoadMetadata(test.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				snapshot, err := service.Resume(ctx, test.id, Override{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := snapshot.Execution.Tools.Refs(); !slices.Equal(got, test.refs) {
+					t.Fatalf("bound tools: %v, want %v", got, test.refs)
+				}
+				if len(snapshot.Execution.Declarations) != len(test.refs) || (len(test.refs) != 0 && snapshot.Execution.Declarations[0].Name != test.refs[0]) {
+					t.Fatalf("declarations: %+v", snapshot.Execution.Declarations)
+				}
+				if len(snapshot.Messages) != 1 || snapshot.Messages[0].Text() != "saved context" || !reflect.DeepEqual(snapshot.Metadata.Tools, before.Tools) {
+					t.Fatalf("restored history or metadata changed: %+v", snapshot)
+				}
+			}
+			after, err := store.LoadMetadata(test.id)
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("persisted metadata changed: before=%+v after=%+v err=%v", before, after, err)
+			}
+		})
+	}
+	duplicate := []string{"Write", "Write"}
+	if _, err := service.Update(ctx, "collision", UpdateOptions{Tools: &duplicate}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("explicit collision update: %v", err)
+	}
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr("collision"), Override: Override{Tools: &duplicate}}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("explicit collision adopt: %v", err)
+	}
+}
