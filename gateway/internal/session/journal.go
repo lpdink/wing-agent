@@ -62,6 +62,7 @@ func appendRecords(log storage.MessageLog, records []conversation.RawRecord) err
 			err = errors.New("history append was not committed")
 		}
 		if errors.Is(err, fs.ErrPermission) {
+			//lint:ignore ST1005 The permission marker is part of the public turn result.
 			return fmt.Errorf("Permission denied: %w", err)
 		}
 		return err
