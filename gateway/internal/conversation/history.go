@@ -51,6 +51,7 @@ func (message Message) ToolCalls() []ToolCall {
 type BranchTarget struct {
 	UUID    string `json:"uuid"`
 	Content string `json:"content"`
+	Role    Role   `json:"role"`
 }
 
 func (chain *Chain) BranchTargets() []BranchTarget {
@@ -58,11 +59,11 @@ func (chain *Chain) BranchTargets() []BranchTarget {
 	for _, node := range chain.Full() {
 		if node.Message != nil && node.Message.Role == RoleUser {
 			if text := node.Message.Text(); text != "" {
-				targets = append(targets, BranchTarget{node.Message.UUID, truncateRunes(text, 100)})
+				targets = append(targets, BranchTarget{UUID: node.Message.UUID, Content: truncateRunes(text, 100), Role: RoleUser})
 			}
 		}
 	}
-	return append(targets, BranchTarget{"current", "(current)"})
+	return append(targets, BranchTarget{UUID: "current", Content: "(current)", Role: RoleUser})
 }
 
 func truncateRunes(text string, limit int) string {

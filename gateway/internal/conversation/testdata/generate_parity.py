@@ -15,6 +15,7 @@ from wing.chain import TrackedList
 from wing.context.compaction import Compactor, PendingCompact, pick_cut
 from wing.context.manager import ContextManager
 from wing.event import EVENT_TYPES, FACT_EVENTS, wire_dump
+from wing.event.query_response import BranchTargetInfo
 from wing.schema import LLMResponse, LLMUsage, Message, Tool, ToolParam
 from wing.session.fork import _fork_slice, _remap_record_uuids
 from wing.session.session import Session
@@ -290,7 +291,10 @@ def main() -> dict[str, object]:
                 "canonical": canonical,
                 "replay": replay,
                 "facts": facts,
-                "branches": rewind_context.get_branch_targets(),
+                "branches": [
+                    BranchTargetInfo(**target).model_dump()
+                    for target in rewind_context.get_branch_targets()
+                ],
                 "stats": stats,
                 "window_tokens": [message.estimate_tokens() for message in window],
                 "anchor": anchor,
