@@ -1,0 +1,233 @@
+{
+  "root": {"key": "config", "path": "config", "title": "Wing 配置", "doc": "wing-agent 后端配置（模型 / Agent / 网关 / 日志）", "kind": "object", "apply": "restart",
+    "children": [
+      {"key": "providers", "path": "providers", "title": "providers", "doc": "LLM provider 声明（模型目录的唯一来源）", "notes": ["至少一个；providers[].models 声明的 id 是全局唯一的模型引用词。", "每个 provider 声明协议（openai / anthropic）、端点与凭据；models 至少一个", "（没有远端 /models 发现），每项是对象：", "  - name: dfmodel-2026             # 每项都是对象；id 缺省 = 调用名", "    display_name: DeepSeek-Flash", "  - id: ds-flash                   # 显式 id（全局唯一引用词）", "    name: dfmodel-2026             # 实际发给上游的调用名", "    capabilities: {vision: true}   # 未声明 = 纯文本（ReadImage 不附图）", "    context_window_tokens: 128000  # 缺省 256000；keep_recent_tokens 缺省 50000", "Anthropic 协议最小示例（max_tokens 必填；image_delivery 默认 inline）：", "  - name: claude", "    protocol: anthropic", "    base_url: https://api.anthropic.com", "    api_key: sk-ant-xxx", "    anthropic_version: \"2023-06-01\"", "    max_tokens: 8192", "    models:  # 每项是对象", "      - name: claude-sonnet-4-20250514", "    extra_body: {thinking: {type: enabled, budget_tokens: 4096}}"], "kind": "list", "required": true, "min_items": 1, "apply": "next_session", "section": "Providers", "section_doc": "LLM provider 与模型目录（目录只有一个来源：这里的声明）", "summary_fields": ["name", "protocol", "base_url"], "identity_field": "name",
+        "element": {"key": "[]", "path": "providers[]", "title": "[]", "doc": "", "kind": "object", "apply": "next_session",
+          "children": [
+            {"key": "name", "path": "providers[].name", "title": "name", "doc": "Provider 标识（全局唯一）", "notes": ["只接受 [a-zA-Z0-9_-]+；它是运行期事实维度，不是模型引用词。"], "kind": "str", "required": true, "pattern": "^[a-zA-Z0-9_-]+$", "apply": "next_session"},
+            {"key": "protocol", "path": "providers[].protocol", "title": "protocol", "doc": "协议类型", "order": 1, "kind": "enum", "default": "openai", "has_default": true, "choices": [{"value": "openai", "doc": "OpenAI 兼容协议（/chat/completions）"}, {"value": "anthropic", "doc": "Anthropic Messages 协议"}], "apply": "hot"},
+            {"key": "base_url", "path": "providers[].base_url", "title": "base_url", "doc": "服务端点", "example": "https://api.openai.com/v1", "order": 2, "kind": "str", "required": true, "apply": "hot"},
+            {"key": "api_key", "path": "providers[].api_key", "title": "api_key", "doc": "API 密钥", "order": 3, "kind": "secret", "required": true, "secret": true, "apply": "hot"},
+            {"key": "timeout_first_chunk", "path": "providers[].timeout_first_chunk", "title": "timeout_first_chunk", "doc": "流式首块超时（秒）", "notes": ["这是**响应头**超时；响应体停滞另有硬编码 120s 判定（provider/transport.py）。"], "order": 4, "kind": "float", "default": 300.0, "has_default": true, "apply": "hot"},
+            {"key": "timeout_total", "path": "providers[].timeout_total", "title": "timeout_total", "doc": "非流式调用总超时（秒）", "notes": ["流式调用只受首块超时约束。"], "order": 5, "kind": "float", "default": 600.0, "has_default": true, "apply": "hot"},
+            {"key": "max_connections", "path": "providers[].max_connections", "title": "max_connections", "doc": "单 provider 的并发连接上限", "notes": ["null = 沿用 httpx 默认连接池（max_connections=100 / keepalive=20）。", "设置后 keepalive 上限取 min(该值, 20)。", "SSE 是长连接：并发调用超过上限时，多出的请求在本地连接池排队，表现为首帧延迟；排队时长计入 timeout_first_chunk（它包住整个响应头请求），超过即按首块超时失败并重试。", "默认 2000：1000 会话同时生成时池不再是限制，过载留给 CPU（p99 变长）而不是在池里排队后按首块超时失败——httpx 的 100 会让第 101 个并发调用卡满 timeout_first_chunk。"], "order": 6, "kind": "int", "nullable": true, "default": 2000, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
+            {"key": "max_retries", "path": "providers[].max_retries", "title": "max_retries", "doc": "LLM 调用失败时的最大重试次数", "order": 7, "kind": "int", "default": 10, "has_default": true, "apply": "hot"},
+            {"key": "max_retry_delay", "path": "providers[].max_retry_delay", "title": "max_retry_delay", "doc": "指数退避最大重试间隔（秒）", "notes": ["退避被钳制在该上界（默认 3 分钟）。"], "order": 8, "kind": "float", "default": 180.0, "has_default": true, "apply": "hot"},
+            {"key": "explicit_cache_mode", "path": "providers[].explicit_cache_mode", "title": "explicit_cache_mode", "doc": "显式缓存模式（追加 cache_control 标记）", "notes": ["给最后一个 content block 追加 cache_control ephemeral 标记；不支持的 provider 静默忽略。"], "order": 9, "kind": "bool", "default": true, "has_default": true, "apply": "hot"},
+            {"key": "reasoning_effort", "path": "providers[].reasoning_effort", "title": "reasoning_effort", "doc": "推理强度", "notes": ["low / medium / high / max；null = 交给 provider 决定。"], "order": 10, "kind": "enum", "nullable": true, "has_default": true, "choices": [{"value": "low", "doc": "低推理强度（更快、更省）"}, {"value": "medium", "doc": "中等推理强度"}, {"value": "high", "doc": "高推理强度"}, {"value": "max", "doc": "最高推理强度"}], "apply": "hot"},
+            {"key": "max_tokens", "path": "providers[].max_tokens", "title": "max_tokens", "doc": "最大输出 token 数（Anthropic 协议必填）", "order": 11, "kind": "int", "default": 128000, "has_default": true, "apply": "hot"},
+            {"key": "extra_body", "path": "providers[].extra_body", "title": "extra_body", "doc": "透传到 request body 顶层的额外字段", "notes": ["面板里用单行 JSON 编辑器。例：{\"thinking\":{\"type\":\"enabled\"}}。", "openai 协议下 enable_thinking / preserve_thinking 默认随每个请求发送；在这里显式写出可覆盖。"], "order": 12, "kind": "map", "default": {}, "has_default": true, "apply": "hot"},
+            {"key": "anthropic_version", "path": "providers[].anthropic_version", "title": "anthropic_version", "doc": "Anthropic API 版本 header", "notes": ["仅 anthropic 协议使用。"], "order": 13, "kind": "str", "default": "2023-06-01", "has_default": true, "apply": "hot"},
+            {"key": "models", "path": "providers[].models", "title": "models", "doc": "模型声明（目录的唯一来源）", "notes": ["每项是对象：`name` 必填，`id` 缺省时等于 `name`。", "可声明展示名 / 描述 / 能力 / 上下文窗口（context_window_tokens、keep_recent_tokens——压缩阈值的唯一来源）。", "没有远端 /models 发现；至少声明一个。"], "order": 14, "kind": "list", "has_default": true, "min_items": 1, "apply": "next_session", "summary_fields": ["id", "name", "display_name"],
+              "element": {"key": "[]", "path": "providers[].models[]", "title": "[]", "doc": "", "kind": "object", "apply": "next_session",
+                "children": [
+                  {"key": "id", "path": "providers[].models[].id", "title": "id", "doc": "全局唯一引用词（缺省 = name）", "notes": ["声明后，一切请求 / 协议 / metadata 引用它；name 只作为发给上游的调用名。", "允许 : / @ 等可见字符（外部系统的值域不能比我们窄），但不接受首尾空白 / 控制字符 / 空串 / 超长——引用词是查表的键，静默改写会在两台机器上得到不同的查找结果。"], "kind": "str", "nullable": true, "has_default": true, "apply": "hot"},
+                  {"key": "name", "path": "providers[].models[].name", "title": "name", "doc": "实际调用名（传给 provider.generate）", "order": 1, "kind": "str", "required": true, "apply": "hot"},
+                  {"key": "display_name", "path": "providers[].models[].display_name", "title": "display_name", "doc": "展示名（缺省由前端回落调用名）", "order": 2, "kind": "str", "nullable": true, "has_default": true, "apply": "hot"},
+                  {"key": "description", "path": "providers[].models[].description", "title": "description", "doc": "模型描述（人类可读，可选）", "order": 3, "kind": "str", "nullable": true, "has_default": true, "apply": "hot"},
+                  {"key": "context_window_tokens", "path": "providers[].models[].context_window_tokens", "title": "context_window_tokens", "doc": "上下文窗口 token 上限", "notes": ["达到后触发压缩（双阈值：窗口 − 保留区启动后台压缩，窗口换入结果）。", "必须大于 keep_recent_tokens（加载期与设置面板共用同一校验）。", "模型级是唯一配置来源：生效窗口与压缩行为跟随**当前模型**，会话换模型即换阈值。"], "order": 4, "kind": "int", "default": 256000, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "next_session"},
+                  {"key": "keep_recent_tokens", "path": "providers[].models[].keep_recent_tokens", "title": "keep_recent_tokens", "doc": "压缩后的保留区目标（触发点 = 窗口 − 它）", "notes": ["触发点（窗口 − 保留区）启动后台压缩，窗口处换入：换入后留下来的就是这两点之间新增的那段（≈ 它）。这份余量同时要装压缩 prompt 与摘要 completion。", "必须小于 context_window_tokens。"], "order": 5, "kind": "int", "default": 50000, "has_default": true, "min": 0.0, "apply": "next_session"},
+                  {"key": "capabilities", "path": "providers[].models[].capabilities", "title": "capabilities", "doc": "能力声明（未声明 = 全 false 的安全默认）", "order": 6, "kind": "object", "has_default": true, "apply": "hot",
+                    "children": [
+                      {"key": "vision", "path": "providers[].models[].capabilities.vision", "title": "vision", "doc": "是否接受图片输入（本期唯一能力）", "notes": ["未声明或 false 时，ReadImage 不会为该模型附图片（请求里只留占位文本）。"], "kind": "bool", "default": false, "has_default": true, "apply": "hot"}
+                    ]
+                  }
+                ]
+              }
+            },
+            {"key": "image_delivery", "path": "providers[].image_delivery", "title": "image_delivery", "doc": "图片投递形态", "notes": ["null = 按协议默认（openai → followup；anthropic → inline）。"], "order": 15, "kind": "enum", "nullable": true, "has_default": true, "choices": [{"value": "inline", "doc": "图片留在原消息里（tool_result 内嵌 image block）"}, {"value": "followup", "doc": "图片汇总为段后的 user 消息（最宽兼容）"}], "apply": "hot"},
+            {"key": "image_max_bytes", "path": "providers[].image_max_bytes", "title": "image_max_bytes", "doc": "单图请求期兜底上限（字节）", "notes": ["超过的图片位降级为占位文本；null = 不设上限。"], "order": 16, "kind": "int", "nullable": true, "has_default": true, "apply": "hot"}
+          ]
+        }
+      },
+      {"key": "agents", "path": "agents", "title": "agents", "doc": "Agent 模板（至少一个）", "notes": ["每个 agent 定义模型、工具集与系统提示词。"], "order": 1, "kind": "list", "required": true, "min_items": 1, "apply": "next_session", "section": "Agents", "section_doc": "Agent 模板：模型引用 / 工具集 / 提示词 / skills 与 rules", "summary_fields": ["name", "model"],
+        "element": {"key": "[]", "path": "agents[]", "title": "[]", "doc": "", "kind": "object", "apply": "next_session",
+          "children": [
+            {"key": "name", "path": "agents[].name", "title": "name", "doc": "Agent 名称（全局唯一）", "kind": "str", "required": true, "apply": "next_session"},
+            {"key": "model", "path": "agents[].model", "title": "model", "doc": "引用的 model id（∈ providers[].models 声明的 id 空间）", "notes": ["配置加载期强制：未命中即报错。"], "order": 1, "kind": "str", "required": true, "apply": "next_session"},
+            {"key": "default", "path": "agents[].default", "title": "default", "doc": "是否默认 agent（未显式选择时使用）", "order": 2, "kind": "bool", "default": false, "has_default": true, "apply": "next_session"},
+            {"key": "system_prompt", "path": "agents[].system_prompt", "title": "system_prompt", "doc": "系统提示词（附加在每次对话开头）", "order": 3, "kind": "str", "default": "", "has_default": true, "apply": "next_session"},
+            {"key": "tools", "path": "agents[].tools", "title": "tools", "doc": "可用工具名列表（注册表中的名字）", "order": 4, "kind": "list", "has_default": true, "apply": "next_session",
+              "element": {"key": "[]", "path": "agents[].tools[]", "title": "[]", "doc": "", "kind": "str", "apply": "next_session"}
+            },
+            {"key": "skills", "path": "agents[].skills", "title": "skills", "doc": "技能 glob 模式", "notes": ["每个匹配加载一个 SKILL.md 作为 agent 上下文。"], "order": 5, "kind": "list", "has_default": true, "apply": "next_session",
+              "element": {"key": "[]", "path": "agents[].skills[]", "title": "[]", "doc": "", "kind": "str", "apply": "next_session"}
+            },
+            {"key": "rules", "path": "agents[].rules", "title": "rules", "doc": "规则 glob 模式", "notes": ["每个匹配加载一个 markdown 文件作为 agent 规则。"], "order": 6, "kind": "list", "has_default": true, "apply": "next_session",
+              "element": {"key": "[]", "path": "agents[].rules[]", "title": "[]", "doc": "", "kind": "str", "apply": "next_session"}
+            },
+            {"key": "max_turns", "path": "agents[].max_turns", "title": "max_turns", "doc": "单轮最大工具调用轮数", "notes": ["null = 不限制。"], "order": 7, "kind": "int", "nullable": true, "has_default": true, "apply": "next_session"},
+            {"key": "yolo", "path": "agents[].yolo", "title": "yolo", "doc": "该 agent 是否跳过危险命令确认", "notes": ["null = 跟随顶层 yolo。"], "order": 8, "kind": "bool", "nullable": true, "has_default": true, "apply": "next_session"}
+          ]
+        }
+      },
+      {"key": "safe_command_patterns", "path": "safe_command_patterns", "title": "safe_command_patterns", "doc": "自动放行的命令正则（不需要确认）", "notes": ["例：^git\\s+(status|log|diff)"], "order": 2, "kind": "list", "has_default": true, "apply": "hot", "section": "Behavior", "section_doc": "Agent 行为与内置工具的通用开关（bash 安全 / 结果截断）",
+        "element": {"key": "[]", "path": "safe_command_patterns[]", "title": "[]", "doc": "", "kind": "str", "apply": "hot"}
+      },
+      {"key": "yolo", "path": "yolo", "title": "yolo", "doc": "跳过危险命令的安全检查", "notes": ["谨慎使用——所有命令不经确认直接执行。"], "order": 3, "kind": "bool", "default": false, "has_default": true, "apply": "next_session", "section": "Behavior"},
+      {"key": "steer", "path": "steer", "title": "steer", "doc": "工具批次结束后，将排队的用户输入加入当前轮的下一次模型调用", "order": 4, "kind": "bool", "default": true, "has_default": true, "apply": "next_session", "section": "Behavior"},
+      {"key": "tool_result_truncate", "path": "tool_result_truncate", "title": "tool_result_truncate", "doc": "工具结果截断策略", "order": 5, "kind": "object", "has_default": true, "apply": "hot", "section": "Behavior",
+        "children": [
+          {"key": "max_length", "path": "tool_result_truncate.max_length", "title": "max_length", "doc": "触发截断的字符阈值", "notes": ["null 或负数 = 关闭截断。", "超限的完整结果存到临时文件，上下文里只留头尾。"], "kind": "int", "nullable": true, "default": 100000, "has_default": true, "apply": "hot"},
+          {"key": "keep_chars", "path": "tool_result_truncate.keep_chars", "title": "keep_chars", "doc": "截断时头 / 尾各保留的字符数", "order": 1, "kind": "int", "default": 200, "has_default": true, "apply": "hot"}
+        ]
+      },
+      {"key": "images", "path": "images", "title": "images", "doc": "图片读入与请求期保留预算", "order": 6, "kind": "object", "has_default": true, "apply": "hot", "section": "Images", "section_doc": "ReadImage 与请求期图片投影（预算按请求生效）",
+        "children": [
+          {"key": "max_bytes", "path": "images.max_bytes", "title": "max_bytes", "doc": "单图原始字节上限（默认 4.5 MiB）", "notes": ["两个入口同口径：ReadImage 读时拒绝 + 降采样提示；上传端点（POST /api/session/media）超限即 400（客户端压缩目标要留在它之下）。", "4.5 MiB 是对多数 provider 服务端单图上限（约 5 MB 档）的保守取值；你的 provider 接受更大时可以调大。"], "kind": "int", "default": 4718592, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
+          {"key": "max_images", "path": "images.max_images", "title": "max_images", "doc": "计数高水位（≤0 = 关闭计数驱逐）", "notes": ["默认 -1（关闭）：重读图会话里计数高水位会让请求图片集合周期性变化，从首个受影响 token 起打断前缀 / KV cache。", "设为正数时，从最旧开始按 count_quantum 批量丢（KV-cache 友好）。"], "order": 1, "kind": "int", "default": -1, "has_default": true, "apply": "hot"},
+          {"key": "count_quantum", "path": "images.count_quantum", "title": "count_quantum", "doc": "计数驱逐量子（每次超限批量丢这么多张；max_images > 0 时生效）", "order": 2, "kind": "int", "default": 8, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
+          {"key": "request_budget_bytes", "path": "images.request_budget_bytes", "title": "request_budget_bytes", "doc": "请求内图片累计字节高水位（base64 口径）", "notes": ["36 MiB ≈ DeepSeek 48 MiB 的 75%。"], "order": 3, "kind": "int", "default": 37748736, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
+          {"key": "evict_quantum_bytes", "path": "images.evict_quantum_bytes", "title": "evict_quantum_bytes", "doc": "字节驱逐量子（= 预算一半，与 DSH 同构）", "order": 4, "kind": "int", "default": 18874368, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"}
+        ]
+      },
+      {"key": "files", "path": "files", "title": "files", "doc": "用户上传文件的落盘预算", "order": 7, "kind": "object", "has_default": true, "apply": "hot", "section": "Files", "section_doc": "用户上传文件（文件系统通道：落盘 + 路径告知 agent）",
+        "children": [
+          {"key": "max_bytes", "path": "files.max_bytes", "title": "max_bytes", "doc": "单份上传文件的字节上限（默认 64 MiB）", "notes": ["两道闸门共用它：`Content-Length` 预检（声明超限不读 body）+ 真实字节兜底。", "只管用户上传的**文件**；图片走 images.max_bytes。"], "kind": "int", "default": 67108864, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"}
+        ]
+      },
+      {"key": "sessions", "path": "sessions", "title": "sessions", "doc": "会话管理", "order": 8, "kind": "object", "has_default": true, "apply": "restart", "section": "Sessions", "section_doc": "会话内存态回收（磁盘状态一概不动）",
+        "children": [
+          {"key": "eviction", "path": "sessions.eviction", "title": "eviction", "doc": "空闲会话逐出（只回收内存态，磁盘不动）", "notes": ["只有同时满足「没有轮次在跑、没有排队输入、没有客户端订阅、空闲超过阈值」才会被逐出；空闲计时器随会话状态变化重置。", "被逐出的会话在下次被需要时按需水合（resume / subscribe / send）。", "存储路径不是配置字段：由 WING_SESSIONS_PATH / WING_HOME 决定。", "想立刻回收某个会话用 `wing release <session-id>`。"], "kind": "object", "has_default": true, "apply": "restart",
+            "children": [
+              {"key": "enabled", "path": "sessions.eviction.enabled", "title": "enabled", "doc": "总开关（关闭后 reaper 不扫描）", "notes": ["调试 / 保守回滚用。"], "kind": "bool", "default": true, "has_default": true, "apply": "hot"},
+              {"key": "idle_ttl_seconds", "path": "sessions.eviction.idle_ttl_seconds", "title": "idle_ttl_seconds", "doc": "空闲时长阈值（秒）", "notes": ["无订阅且超过该时长即逐出；计时器由会话状态变化重置。"], "order": 1, "kind": "float", "default": 1800.0, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
+              {"key": "sweep_interval_seconds", "path": "sessions.eviction.sweep_interval_seconds", "title": "sweep_interval_seconds", "doc": "扫描周期（秒）", "notes": ["启动时读取；热重载不改变已注册 job 的间隔。"], "order": 2, "kind": "float", "default": 300.0, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "restart"}
+            ]
+          },
+          {"key": "archive", "path": "sessions.archive", "title": "archive", "doc": "会话归档（超过 N 天未交互的会话移入 .archive，不再参与列表）", "notes": ["归档 = 会话目录移入存储根的 .archive/（纯移动，字节不变）；归档后从列表消失且不可使用，恢复用 `wing archive --restore <session-id>`。", "归档区不在 /api/session/list 中（这是 ps 性能的解法），列出用 `wing archive --list`（读索引，不扫会话目录）。", "memory 后端的会话不支持归档。"], "order": 1, "kind": "object", "has_default": true, "apply": "restart",
+            "children": [
+              {"key": "idle_days", "path": "sessions.archive.idle_days", "title": "idle_days", "doc": "超过该天数未交互的会话自动归档；<= 0 = 关闭自动归档", "notes": ["年龄按 metadata.last_interaction 判定（缺失时回退 session id 的时间前缀；都取不到则跳过该会话）。", "带 pin 标签（TUI 置顶）的会话不自动归档；钉住条件（忙碌 / 排队输入 / 被订阅）命中的会话跳过本轮。", "显式归档（`wing archive <session-id>`）不受本项影响。"], "kind": "float", "default": 90.0, "has_default": true, "apply": "hot"},
+              {"key": "sweep_interval_seconds", "path": "sessions.archive.sweep_interval_seconds", "title": "sweep_interval_seconds", "doc": "扫描周期（秒）", "notes": ["启动时读取；热重载不改变已注册 job 的间隔。"], "order": 1, "kind": "float", "default": 86400.0, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "restart"},
+              {"key": "startup_delay_seconds", "path": "sessions.archive.startup_delay_seconds", "title": "startup_delay_seconds", "doc": "启动后首轮扫描的延迟（秒）", "notes": ["「启动过一会先扫一轮」，避免与启动竞争资源；之后按扫描周期运行。"], "order": 2, "kind": "float", "default": 60.0, "has_default": true, "min": 0.0, "apply": "restart"}
+            ]
+          }
+        ]
+      },
+      {"key": "gateway", "path": "gateway", "title": "gateway", "doc": "网关服务配置", "order": 9, "kind": "object", "has_default": true, "apply": "restart", "section": "Gateway", "section_doc": "网关监听 / 鉴权 / 远程工具",
+        "children": [
+          {"key": "host", "path": "gateway.host", "title": "host", "doc": "监听地址", "kind": "str", "default": "127.0.0.1", "has_default": true, "apply": "restart"},
+          {"key": "port", "path": "gateway.port", "title": "port", "doc": "监听端口", "order": 1, "kind": "int", "default": 32523, "has_default": true, "apply": "restart"},
+          {"key": "auth", "path": "gateway.auth", "title": "auth", "doc": "API key 鉴权配置", "order": 2, "kind": "object", "has_default": true, "apply": "hot",
+            "children": [
+              {"key": "enabled", "path": "gateway.auth.enabled", "title": "enabled", "doc": "是否启用 API key 鉴权", "notes": ["启用后除豁免路径（/api/health）外全部 HTTP/WS 请求必须携带有效 key：Authorization: Bearer / X-API-Key / WS ?api_key=。", "WS 的 query 参数写法会被反向代理的访问日志记下，能改 header 时优先用 header。"], "kind": "bool", "default": false, "has_default": true, "apply": "hot"},
+              {"key": "keys", "path": "gateway.auth.keys", "title": "keys", "doc": "API key 列表", "notes": ["enabled=true 且 keys 为空会锁死全部请求（含 reload），启动时告警。"], "order": 1, "kind": "list", "has_default": true, "apply": "hot",
+                "element": {"key": "[]", "path": "gateway.auth.keys[]", "title": "[]", "doc": "", "kind": "object", "apply": "hot",
+                  "children": [
+                    {"key": "key", "path": "gateway.auth.keys[].key", "title": "key", "doc": "API 密钥", "notes": ["仅限 ASCII 可打印字符（0x20–0x7E）：HTTP header 是 latin-1 编码，非 ASCII 会在两端静默错配。"], "kind": "secret", "required": true, "secret": true, "apply": "hot"},
+                    {"key": "role", "path": "gateway.auth.keys[].role", "title": "role", "doc": "密钥角色（RBAC）", "order": 1, "kind": "enum", "default": "admin", "has_default": true, "choices": [{"value": "admin", "doc": "全量访问（隐式的非受限角色）"}, {"value": "tool_runtime", "doc": "仅允许注册远程工具（并持有其 WS）"}], "apply": "hot"}
+                  ]
+                }
+              }
+            ]
+          },
+          {"key": "cors", "path": "gateway.cors", "title": "cors", "doc": "跨源访问（异机 Web 前端）", "order": 3, "kind": "object", "has_default": true, "apply": "restart",
+            "children": [
+              {"key": "origins", "path": "gateway.cors.origins", "title": "origins", "doc": "额外允许的跨源来源（loopback 默认放通）", "notes": ["**推荐同源部署**：前端静态文件与 API 走同一个反向代理——该形态下 CORS", "完全不被用到，这里保持为空即可。", "默认放通 loopback 来源（http/https + localhost / 127.0.0.1 / [::1]，任意", "端口；仅当网关自身绑 loopback 时——绑 0.0.0.0 / 外部地址的远端可达部署", "默认不放通，要放就写进这里）；异机前端是**跨源**的，把它的来源写进来", "（如 https://ui.example.com；写 * 会放开全部来源）。值必须与浏览器 Origin", "**逐字一致**（带 scheme、无尾斜杠、无路径），否则静默不匹配。", "**restart 域**：中间件在网关启动时装配，改完要重启。WebSocket 不受 CORS 约束。"], "kind": "list", "has_default": true, "apply": "restart",
+                "element": {"key": "[]", "path": "gateway.cors.origins[]", "title": "[]", "doc": "", "kind": "str", "apply": "restart"}
+              }
+            ]
+          },
+          {"key": "metrics", "path": "gateway.metrics", "title": "metrics", "doc": "Prometheus 指标暴露配置", "order": 4, "kind": "object", "has_default": true, "apply": "hot",
+            "children": [
+              {"key": "enabled", "path": "gateway.metrics.enabled", "title": "enabled", "doc": "是否开放 Prometheus 指标端点", "notes": ["仅控制指标暴露，采集始终开启。设为 false 时 /metrics 返回 404。鉴权跟随 gateway.auth；setup mode 下仍可通过本机访问。"], "kind": "bool", "default": true, "has_default": true, "apply": "hot"}
+            ]
+          },
+          {"key": "remote_tool_timeout", "path": "gateway.remote_tool_timeout", "title": "remote_tool_timeout", "doc": "远程工具调用总超时（秒）", "notes": ["安全网，非小超时：远程工具（如 Bash）可能执行很久，默认宽口径 30 分钟。", "断连是首要失败信号（WS 关闭立即 fail 在途调用），此值仅兜底客户端静默挂死。"], "order": 5, "kind": "float", "default": 1800.0, "has_default": true, "apply": "hot"}
+        ]
+      },
+      {"key": "hooks", "path": "hooks", "title": "hooks", "doc": "hook 文件的 glob 模式", "notes": ["hook 是 Python 模块，经 wing hook API 注册处理器。"], "order": 10, "kind": "list", "has_default": true, "apply": "hot", "section": "Advanced", "section_doc": "扩展点（hooks / prompt 命令）· 日志 · 低层少用开关",
+        "element": {"key": "[]", "path": "hooks[]", "title": "[]", "doc": "", "kind": "str", "apply": "hot"}
+      },
+      {"key": "commands", "path": "commands", "title": "commands", "doc": "prompt 命令配置", "order": 11, "kind": "object", "has_default": true, "apply": "hot", "section": "Advanced",
+        "children": [
+          {"key": "paths", "path": "commands.paths", "title": "paths", "doc": "prompt 命令定义文件的 glob 模式", "notes": ["每个 .md（YAML frontmatter: name/description/aliases；正文用 $ARGUMENTS）定义一个斜杠命令。例：~/.wing/commands/*.md"], "kind": "list", "has_default": true, "apply": "hot",
+            "element": {"key": "[]", "path": "commands.paths[]", "title": "[]", "doc": "", "kind": "str", "apply": "hot"}
+          }
+        ]
+      },
+      {"key": "log", "path": "log", "title": "log", "doc": "日志配置", "order": 12, "kind": "object", "has_default": true, "apply": "hot", "section": "Advanced",
+        "children": [
+          {"key": "level", "path": "log.level", "title": "level", "doc": "网关控制台日志级别", "notes": ["daemon 的 stdout/stderr（日志经 wing 侧重定向到 ~/.wing/core/logs/gateway.log）。", "每日文件日志（wing_YYYY-MM-DD.log）恒为 DEBUG，不受此项影响。"], "kind": "enum", "default": "WARNING", "has_default": true, "choices": [{"value": "DEBUG", "doc": "最详细（含第三方库）"}, {"value": "INFO", "doc": "常规运行信息"}, {"value": "WARNING", "doc": "警告与错误"}, {"value": "ERROR", "doc": "仅错误"}, {"value": "CRITICAL", "doc": "仅致命错误"}], "apply": "hot"}
+        ]
+      },
+      {"key": "user_agent", "path": "user_agent", "title": "user_agent", "doc": "HTTP User-Agent 预设", "order": 13, "kind": "object", "has_default": true, "apply": "hot", "section": "Advanced",
+        "children": [
+          {"key": "preset", "path": "user_agent.preset", "title": "preset", "doc": "HTTP User-Agent 预设", "kind": "enum", "default": "qwen-code", "has_default": true, "choices": [{"value": "opencode", "doc": "UA 形如 opencode/<版本>（system release; arch）"}, {"value": "qwen-code", "doc": "UA 形如 QwenCode/<版本>，并附带 X-DashScope-* 请求头"}], "apply": "hot"}
+        ]
+      }
+    ]
+  },
+  "groups": [
+  {
+    "id": "providers",
+    "title": "Providers",
+    "doc": "LLM provider 与模型目录（目录只有一个来源：这里的声明）",
+    "members": [
+      "providers"
+    ]
+  },
+  {
+    "id": "agents",
+    "title": "Agents",
+    "doc": "Agent 模板：模型引用 / 工具集 / 提示词 / skills 与 rules",
+    "members": [
+      "agents"
+    ]
+  },
+  {
+    "id": "behavior",
+    "title": "Behavior",
+    "doc": "Agent 行为与内置工具的通用开关（bash 安全 / 结果截断）",
+    "members": [
+      "safe_command_patterns",
+      "yolo",
+      "steer",
+      "tool_result_truncate"
+    ]
+  },
+  {
+    "id": "images",
+    "title": "Images",
+    "doc": "ReadImage 与请求期图片投影（预算按请求生效）",
+    "members": [
+      "images"
+    ]
+  },
+  {
+    "id": "files",
+    "title": "Files",
+    "doc": "用户上传文件（文件系统通道：落盘 + 路径告知 agent）",
+    "members": [
+      "files"
+    ]
+  },
+  {
+    "id": "sessions",
+    "title": "Sessions",
+    "doc": "会话内存态回收（磁盘状态一概不动）",
+    "members": [
+      "sessions"
+    ]
+  },
+  {
+    "id": "gateway",
+    "title": "Gateway",
+    "doc": "网关监听 / 鉴权 / 远程工具",
+    "members": [
+      "gateway"
+    ]
+  },
+  {
+    "id": "advanced",
+    "title": "Advanced",
+    "doc": "扩展点（hooks / prompt 命令）· 日志 · 低层少用开关",
+    "members": [
+      "hooks",
+      "commands",
+      "log",
+      "user_agent"
+    ]
+  }
+]
+}
