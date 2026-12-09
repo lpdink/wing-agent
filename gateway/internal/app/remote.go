@@ -32,7 +32,7 @@ func (r *remoteTools) Attach(client *httpapi.Client) {
 	if client.ReceivesEvents() {
 		receivesEvents = "True"
 	}
-	r.log.Info("attached tool host " + client.ID() + " receives_events=" + receivesEvents)
+	r.log.Info(fmt.Sprintf("attached tool host '%s' receives_events=%s", client.ID(), receivesEvents))
 }
 
 func (r *remoteTools) Detach(client *httpapi.Client) {
