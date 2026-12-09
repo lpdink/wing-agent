@@ -10,8 +10,8 @@
 - 非法 spec 一律 400 且**什么都不落库**（校验在物化之前）。
 
 断言的锚：HTTP 响应体的 `spec` / `created_at` / `next_fire_at`（网关宿主的本地 naive ISO）
-与 `/api/wake/list` 的回显一致性。排期一律**相对 `created_at`** 断言，不读测试进程的
-墙钟：同一份回执里的两个时刻才算得出「跨分界点」这类结论，断言因此可重复。
+与 `/api/wake/list` 的回显一致性。相对排期以发出请求至登记创建的区间为锚，
+每日排期以同一份回执的 `created_at` 为锚。
 """
 
 from __future__ import annotations
@@ -65,10 +65,14 @@ def _since_created(wake: WakeRow) -> timedelta:
     return _parse(wake["next_fire_at"]) - _parse(wake["created_at"])
 
 
-def _assert_since_created(wake: WakeRow, *, seconds: float) -> None:
-    """排期相对创建时刻必须是 ``seconds``（wire 上是毫秒精度，容差取 10ms）。"""
-    observed = _since_created(wake).total_seconds()
-    assert abs(observed - seconds) <= 0.01, (observed, seconds, wake)
+def _assert_relative_schedule(
+    wake: WakeRow, *, requested_at: datetime, seconds: int
+) -> None:
+    # 网关先计算排期，再物化草稿和落库；调度或磁盘等待可能发生在两次读钟之间。
+    scheduled_at = _parse(wake["next_fire_at"]) - timedelta(seconds=seconds)
+    earliest = requested_at - timedelta(milliseconds=1)  # wire 为毫秒精度
+    created_at = _parse(wake["created_at"])
+    assert earliest <= scheduled_at <= created_at, (earliest, scheduled_at, wake)
 
 
 @pytest.mark.probe_env(models=[SPEC_MODEL])
@@ -80,15 +84,17 @@ async def test_spec_text_is_normalized_and_scheduled_per_kind(probe: Probe) -> N
     http = probe.driver_required.http
     target = session.session_id
 
-    # ── in / every：时长被规范化成唯一写法，排期 = 创建时刻 + 时长 ──
+    # ── in / every：时长被规范化成唯一写法，排期 = 网关处理请求的时刻 + 时长 ──
+    requested_at = datetime.now()
     in_wake = (
         await http.create_wake(
             kind="timer", target_session_id=target, spec="in:90m", prompt="once"
         )
     )["wake"]
     assert in_wake["spec"] == "in:1h30m", in_wake
-    _assert_since_created(in_wake, seconds=90 * 60)
+    _assert_relative_schedule(in_wake, requested_at=requested_at, seconds=90 * 60)
 
+    requested_at = datetime.now()
     every_wake = (
         await http.create_wake(
             kind="timer",
@@ -99,7 +105,7 @@ async def test_spec_text_is_normalized_and_scheduled_per_kind(probe: Probe) -> N
         )
     )["wake"]
     assert every_wake["spec"] == "every:1h30m", every_wake
-    _assert_since_created(every_wake, seconds=90 * 60)
+    _assert_relative_schedule(every_wake, requested_at=requested_at, seconds=90 * 60)
 
     # ── at：非规范 ISO（空格分隔、无秒）回显成规范形态，排期就是那个时刻 ──
     at_wake = (
