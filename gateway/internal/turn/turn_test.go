@@ -232,9 +232,21 @@ func TestInterruptPairsCompletedCallsAndDropsPendingArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	runner := New(Dependencies{Generate: pool.Generate, Resolve: func(context.Context, *session.Turn) (Binding, error) {
-		return Binding{Model: "wire-model", Provider: "fixture"}, nil
-	}})
+	progress := make(chan provider.PendingTool, 1)
+	runner := New(Dependencies{
+		Generate: pool.Generate,
+		Resolve: func(context.Context, *session.Turn) (Binding, error) {
+			return Binding{Model: "wire-model", Provider: "fixture"}, nil
+		},
+		PublishStream: func(ctx context.Context, active *session.Turn, update StreamUpdate) error {
+			for _, pending := range update.Pending {
+				if pending.ID == "pending" && pending.ArgsFragment != "" {
+					progress <- pending
+				}
+			}
+			return active.EmitBlocks(ctx, update.Blocks, update.Events...)
+		},
+	})
 	ctx, s, events := localSession(t, runner.Run, nil)
 	if err := s.Post(ctx, session.Input{RequestID: "r1", Content: "partial input"}); err != nil {
 		t.Fatal(err)
@@ -244,6 +256,14 @@ func TestInterruptPairsCompletedCallsAndDropsPendingArguments(t *testing.T) {
 		if fragment["tool_call_id"] == "pending" && fragment["args_fragment"] != "" {
 			break
 		}
+	}
+	select {
+	case tool := <-progress:
+		if tool.Name != "Read" || tool.ArgsFragment != `{"path":` {
+			t.Fatalf("unexpected pending tool: %+v", tool)
+		}
+	default:
+		t.Fatal("pending tool was missing from the matching stream progress cut")
 	}
 	state, err := s.Snapshot(ctx)
 	if err != nil || len(state.Uncommitted) != 2 || state.Uncommitted[1].ID != "complete" {
