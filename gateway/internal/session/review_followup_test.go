@@ -232,7 +232,7 @@ type metadataBarrierStore struct {
 }
 
 func (s *metadataBarrierStore) SaveMetadata(id string, meta storage.Metadata) error {
-	if id == s.blockedID && value(meta.SessionName) == "blocked first write" {
+	if id == s.blockedID {
 		select {
 		case <-s.entered:
 		default:
@@ -542,5 +542,45 @@ func TestAutomaticCompactionWaitsForPrimaryResponseBoundary(t *testing.T) {
 				t.Fatal("finished turn retained a prepared summary")
 			}
 		})
+	}
+}
+
+func TestServiceCloseWaitsForAdmittedColdTagWrite(t *testing.T) {
+	ctx := testContext(t)
+	root := t.TempDir()
+	file, err := storage.NewFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "cold-tag-write"
+	seedHistory(t, root, id, `{"session_name":"cold"}`, `{"uuid":"u1","role":"user","content":"seed"}`)
+	store := &metadataBarrierStore{Backend: file, blockedID: id, entered: make(chan struct{}), release: make(chan struct{})}
+	var unblock sync.Once
+	defer unblock.Do(func() { close(store.release) })
+	service := NewService(ctx, Options{File: store})
+	written := make(chan error, 1)
+	go func() {
+		_, err := service.Tags(ctx, id, []string{"admitted"}, nil)
+		written <- err
+	}()
+	waitForBarrier(t, ctx, store.entered, "cold tag update did not reach SaveMetadata")
+	deadline, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := service.Close(deadline); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("close returned while cold write still owned storage: %v", err)
+	}
+	if _, err := service.Tags(ctx, id, []string{"late"}, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("cold mutation crossed the close admission gate: %v", err)
+	}
+	unblock.Do(func() { close(store.release) })
+	if err := service.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	meta, err := file.LoadMetadata(id)
+	if err != nil || meta == nil || !slices.Equal(meta.Tags, []string{"admitted"}) {
+		t.Fatalf("cold write did not settle before successful close: %+v, %v", meta, err)
 	}
 }
