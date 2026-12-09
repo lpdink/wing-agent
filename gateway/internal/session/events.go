@@ -167,15 +167,19 @@ func snapshotFields(kind string, snap Snapshot) map[string]any {
 		}
 		pending = append(pending, fields)
 	}
+	tools := snap.UncommittedTools
+	if tools == nil {
+		tools = []PendingTool{}
+	}
 	fields := map[string]any{"messages": snap.Replay, "events": snap.Events, "pending_user_messages": pending,
 		"status": snap.Status, "agent": snap.AgentInfo(), "name": snap.Metadata.SessionName, "usage": snap.Metadata.Usage,
-		"uncommitted_tools": snap.UncommittedTools, "tool_execution_timings": snap.ToolTimings}
+		"uncommitted_tools": tools, "tool_execution_timings": snap.ToolTimings}
 	if len(snap.Uncommitted) != 0 {
 		msg := conversation.Message{Role: conversation.RoleAssistant, Blocks: snap.Uncommitted}
 		fields["uncommitted"] = conversation.ProjectMessage(msg)
 	}
 	if snap.TurnStartedAt != nil {
-		fields["turn_started_at"] = stamp(*snap.TurnStartedAt)
+		fields["turn_started_at"] = snap.TurnStartedAt.UTC().Format("2006-01-02T15:04:05.000000+00:00")
 	}
 	if snap.Draft != nil {
 		fields["draft"] = snap.Draft
