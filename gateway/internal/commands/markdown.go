@@ -3,20 +3,18 @@ package commands
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"os"
 	"regexp"
 	"strings"
-	"time"
 	"unicode/utf8"
 
-	"go.yaml.in/yaml/v3"
+	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
 )
 
 var (
-	yamlBoundary = regexp.MustCompile(`(?m)^-{3,}[\t \n]*$`)
-	jsonBoundary = regexp.MustCompile(`(?m)^[{}]$`)
+	errNotRegular = errors.New("command file is not a regular file")
+	yamlBoundary  = regexp.MustCompile(`(?m)^-{3,}[\t \n]*$`)
+	jsonBoundary  = regexp.MustCompile(`(?m)^[{}]$`)
 )
 
 func readMarkdown(path string) (map[string]any, string, error) {
@@ -25,7 +23,7 @@ func readMarkdown(path string) (map[string]any, string, error) {
 		return nil, "", err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, "", errors.New("command file is not a regular file")
+		return nil, "", errNotRegular
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -50,56 +48,27 @@ func readMarkdown(path string) (map[string]any, string, error) {
 }
 
 func decodeMetadata(frontmatter string, isJSON bool) (map[string]any, error) {
-	var metadata any
 	if isJSON {
+		var metadata map[string]any
 		decoder := json.NewDecoder(strings.NewReader("{" + frontmatter + "}"))
 		decoder.UseNumber()
 		if err := decoder.Decode(&metadata); err != nil {
 			return nil, err
 		}
-	} else {
-		reader := yaml.NewDecoder(strings.NewReader(frontmatter))
-		var node yaml.Node
-		if err := reader.Decode(&node); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, nil
-			}
-			return nil, err
-		}
-		var next yaml.Node
-		if err := reader.Decode(&next); !errors.Is(err, io.EOF) {
-			return nil, errors.New("expected one YAML frontmatter document")
-		}
-		normalizeBools(&node)
-		if err := node.Decode(&metadata); err != nil {
-			return nil, err
+		return metadata, nil
+	}
+	value, err := yamlvalue.Parse([]byte(frontmatter))
+	if err != nil {
+		return nil, err
+	}
+	mapping, _ := value.(yamlvalue.Mapping)
+	fields := make(map[string]any, len(mapping))
+	for _, entry := range mapping {
+		if key, ok := entry.Key.(string); ok {
+			fields[key] = entry.Value
 		}
 	}
-	if object, ok := metadata.(map[any]any); ok {
-		fields := make(map[string]any)
-		for key, value := range object {
-			if key, ok := key.(string); ok {
-				fields[key] = value
-			}
-		}
-		return fields, nil
-	}
-	fields, _ := metadata.(map[string]any)
 	return fields, nil
-}
-
-func normalizeBools(node *yaml.Node) {
-	if node.Kind == yaml.ScalarNode && node.Style == 0 {
-		switch node.Value {
-		case "yes", "Yes", "YES", "on", "On", "ON":
-			node.Tag, node.Value = "!!bool", "true"
-		case "no", "No", "NO", "off", "Off", "OFF":
-			node.Tag, node.Value = "!!bool", "false"
-		}
-	}
-	for _, child := range node.Content {
-		normalizeBools(child)
-	}
 }
 
 func truthy(value any) bool {
@@ -117,32 +86,17 @@ func truthy(value any) bool {
 	case json.Number:
 		number, _ := value.Float64()
 		return number != 0
+	case []byte:
+		return len(value) != 0
+	case yamlvalue.Set:
+		return len(value) != 0
 	case []any:
 		return len(value) != 0
 	case map[string]any:
 		return len(value) != 0
-	case map[any]any:
+	case yamlvalue.Mapping:
 		return len(value) != 0
 	default:
 		return true
-	}
-}
-
-func metadataText(value any) string {
-	switch value := value.(type) {
-	case nil:
-		return "None"
-	case bool:
-		if value {
-			return "True"
-		}
-		return "False"
-	case time.Time:
-		if value.Hour() == 0 && value.Minute() == 0 && value.Second() == 0 && value.Nanosecond() == 0 {
-			return value.Format(time.DateOnly)
-		}
-		return value.Format(time.DateTime)
-	default:
-		return fmt.Sprint(value)
 	}
 }

@@ -1,5 +1,7 @@
 package settings
 
+import "github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
+
 type extraKey struct {
 	parent string
 	key    string
@@ -8,14 +10,14 @@ type extraKey struct {
 
 func splitKnown(node *SettingNode, value any, path string, extras *[]extraKey) any {
 	if node.Kind == "object" {
-		if mapping, ok := value.(yamlMapping); ok {
+		if mapping, ok := value.(yamlvalue.Mapping); ok {
 			out := make(map[string]any, len(mapping))
 			for _, entry := range mapping {
-				key, isString := entry.key.(string)
+				key, isString := entry.Key.(string)
 				if child := node.child(key); isString && child != nil {
-					out[key] = splitKnown(child, entry.value, childPath(path, key), extras)
+					out[key] = splitKnown(child, entry.Value, childPath(path, key), extras)
 				} else if extras != nil {
-					*extras = append(*extras, extraKey{path, pythonScalar(entry.key), entry.value})
+					*extras = append(*extras, extraKey{path, yamlvalue.String(entry.Key), entry.Value})
 				}
 			}
 			return out

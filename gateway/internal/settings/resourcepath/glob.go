@@ -128,8 +128,9 @@ func matchPattern(part string) string {
 			if negated {
 				result.WriteByte('^')
 			}
-			for _, char := range part[start:end] {
-				if char == '\\' || char == ']' || char == '^' {
+			class := part[start:end]
+			for offset, char := range class {
+				if char == '\\' || char == ']' || char == '^' || (char == '-' && (offset == 0 || offset == len(class)-1)) {
 					result.WriteByte('\\')
 				}
 				result.WriteRune(char)

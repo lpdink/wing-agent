@@ -3,27 +3,32 @@ package settings
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
 	"go.yaml.in/yaml/v3"
 )
 
 const unknownKeyNote = "# unknown key (not recognized by this wing version)"
 
 type emitter struct {
-	lines []string
-	extra []extraKey
-	used  map[string]bool
+	lines     []string
+	extra     []extraKey
+	used      map[string]bool
+	extraKeys map[string]map[string]bool
+	problems  []Problem
 }
 
-func emitConfig(values map[string]any, extras []extraKey) string {
+func emitConfig(values map[string]any, extras []extraKey) (string, []Problem) {
 	e := emitter{
-		lines: []string{"# wing-agent configuration — $WING_HOME/core/config.yaml"},
-		extra: extras,
-		used:  make(map[string]bool),
+		lines:     []string{"# wing-agent configuration — $WING_HOME/core/config.yaml"},
+		extra:     extras,
+		used:      make(map[string]bool),
+		extraKeys: make(map[string]map[string]bool),
 	}
 	section := ""
 	for _, node := range catalog.Children {
@@ -38,11 +43,10 @@ func emitConfig(values map[string]any, extras []extraKey) string {
 	for _, entry := range extras {
 		if !e.used[entry.parent] {
 			e.lines = append(e.lines, "")
-			e.line(0, unknownKeyNote, false)
-			e.raw(quoteKey(entry.key)+":", entry.value, 0, false)
+			e.extraField(entry, "", 0)
 		}
 	}
-	return strings.Join(e.lines, "\n") + "\n"
+	return strings.Join(e.lines, "\n") + "\n", e.problems
 }
 
 func (e *emitter) line(indent int, text string, commented bool) {
@@ -122,10 +126,36 @@ func (e *emitter) extras(path string, indent int) {
 	e.used[path] = true
 	for _, entry := range e.extra {
 		if entry.parent == path {
-			e.line(indent, unknownKeyNote, false)
-			e.raw(quoteKey(entry.key)+":", entry.value, indent, false)
+			e.extraField(entry, path, indent)
 		}
 	}
+}
+
+func (e *emitter) extraField(entry extraKey, destination string, indent int) {
+	keys := e.extraKeys[destination]
+	if keys == nil {
+		keys = make(map[string]bool)
+		e.extraKeys[destination] = keys
+	}
+	if keys[entry.key] || (destination == "" && catalog.child(entry.key) != nil) {
+		source := childPath(entry.parent, entry.key)
+		e.problems = append(e.problems, problem("", Conflict,
+			fmt.Sprintf("无法保留未知字段 %q：写回位置与其他字段 %q 冲突", source, childPath(destination, entry.key)),
+			"在 config.yaml 中重命名或移除冲突的未知字段后重试"))
+		return
+	}
+	keys[entry.key] = true
+	e.line(indent, unknownKeyNote, false)
+	e.keyed(quoteKey(entry.key), entry.value, indent, false)
+}
+
+func (e *emitter) keyed(key string, value any, indent int, commented bool) {
+	if utf8.RuneCountInString(key) > 1024 {
+		e.line(indent, "? "+key, commented)
+		e.raw(":", value, indent, commented)
+		return
+	}
+	e.raw(key+":", value, indent, commented)
 }
 
 func (e *emitter) listItem(node *SettingNode, value any, path string, indent int, commented, defaults bool) {
@@ -153,28 +183,28 @@ func (e *emitter) listItem(node *SettingNode, value any, path string, indent int
 func (e *emitter) raw(prefix string, value any, indent int, commented bool) {
 	switch value := value.(type) {
 	case map[string]any:
-		mapping := make(yamlMapping, 0, len(value))
+		mapping := make(yamlvalue.Mapping, 0, len(value))
 		keys := make([]string, 0, len(value))
 		for key := range value {
 			keys = append(keys, key)
 		}
 		slices.Sort(keys)
 		for _, key := range keys {
-			mapping = append(mapping, yamlEntry{key, value[key]})
+			mapping = append(mapping, yamlvalue.Entry{Key: key, Value: value[key]})
 		}
 		e.raw(prefix, mapping, indent, commented)
-	case yamlMapping:
+	case yamlvalue.Mapping:
 		if len(value) == 0 {
 			e.line(indent, prefix+" {}", commented)
 			return
 		}
 		e.line(indent, prefix, commented)
 		for _, entry := range value {
-			key := scalarText(entry.key)
-			if text, ok := entry.key.(string); ok {
+			key := scalarText(entry.Key)
+			if text, ok := entry.Key.(string); ok {
 				key = quoteKey(text)
 			}
-			e.raw(key+":", entry.value, indent+2, commented)
+			e.keyed(key, entry.Value, indent+2, commented)
 		}
 	case []any:
 		if len(value) == 0 {
@@ -185,7 +215,7 @@ func (e *emitter) raw(prefix string, value any, indent int, commented bool) {
 		for _, item := range value {
 			e.raw("-", item, indent+2, commented)
 		}
-	case yamlSet:
+	case yamlvalue.Set:
 		if len(value) == 0 {
 			e.line(indent, prefix+" !!set {}", commented)
 			return
@@ -196,7 +226,7 @@ func (e *emitter) raw(prefix string, value any, indent int, commented bool) {
 			if text, ok := item.(string); ok {
 				key = quoteKey(text)
 			}
-			e.line(indent+2, key+": null", commented)
+			e.keyed(key, nil, indent+2, commented)
 		}
 	default:
 		e.line(indent, prefix+" "+scalarText(value), commented)
@@ -224,6 +254,8 @@ func scalarText(value any) string {
 			}
 		}
 		return string(value)
+	case float32:
+		return scalarText(float64(value))
 	case float64:
 		if math.IsNaN(value) {
 			return ".nan"
@@ -234,34 +266,34 @@ func scalarText(value any) string {
 		if math.IsInf(value, -1) {
 			return "-.inf"
 		}
-		text := pythonScalar(value)
+		text := yamlvalue.String(value)
 		if whole, exponent, scientific := strings.Cut(text, "e"); scientific && !strings.Contains(whole, ".") {
 			return whole + ".0e" + exponent
 		}
 		return text
-	case yamlTime:
-		return value.value
+	case yamlvalue.Timestamp:
+		return value.ISO
 	case []byte:
 		return "!!binary " + quoteYAML(base64.StdEncoding.EncodeToString(value))
 	default:
-		return pythonScalar(value)
+		return yamlvalue.String(value)
 	}
 }
 
 func safePlainString(value string) bool {
-	if value == "" || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\r\n\t\u0085\u2028\u2029") || plainTag(value) != "!!str" {
+	if value == "" || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\r\n\t\u0085\u2028\u2029") || yamlvalue.PlainTag(value) != "!!str" {
 		return false
 	}
-	loaded, err := parseYAML([]byte("value: " + value))
-	mapping, ok := loaded.(yamlMapping)
-	return err == nil && ok && len(mapping) == 1 && mapping[0].value == value
+	loaded, err := yamlvalue.Parse([]byte("value: " + value))
+	mapping, ok := loaded.(yamlvalue.Mapping)
+	return err == nil && ok && len(mapping) == 1 && mapping[0].Value == value
 }
 
 func quoteKey(key string) string {
 	if safePlainString(key) {
-		loaded, err := parseYAML([]byte(key + ": null"))
-		mapping, ok := loaded.(yamlMapping)
-		if err == nil && ok && len(mapping) == 1 && mapping[0].key == key {
+		loaded, err := yamlvalue.Parse([]byte(key + ": null"))
+		mapping, ok := loaded.(yamlvalue.Mapping)
+		if err == nil && ok && len(mapping) == 1 && mapping[0].Key == key {
 			return key
 		}
 	}

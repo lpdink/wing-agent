@@ -127,12 +127,22 @@ func (s *Store) Save(document map[string]any, base *string) (SaveResult, error) 
 	if len(result.Problems) > 0 {
 		return result, nil
 	}
-	encoded := []byte(emitConfig(incoming, disk.extra))
+	text, conflicts := emitConfig(incoming, disk.extra)
+	if len(conflicts) != 0 {
+		result.Problems = conflicts
+		return result, nil
+	}
+	encoded := []byte(text)
 	parsed, err := parseConfig(encoded)
 	if err != nil {
 		return SaveResult{}, fmt.Errorf("render config.yaml: %w", err)
 	}
 	written := splitKnown(catalog, parsed, "", nil).(map[string]any)
+	var renderDiff SaveResult
+	diff(catalog, incoming, written, "", &renderDiff)
+	if len(renderDiff.Changed) != 0 {
+		return SaveResult{}, errors.New("render config.yaml: merged document changes declared settings")
+	}
 	config, problems := Validate(written)
 	if len(problems) > 0 {
 		return SaveResult{}, errors.New("render config.yaml: merged document is invalid")
@@ -164,33 +174,4 @@ func (s *Store) Save(document map[string]any, base *string) (SaveResult, error) 
 	result.Fingerprint = Fingerprint(encoded)
 	diff(catalog, disk.values, written, "", &result)
 	return result, nil
-}
-
-func diff(node *SettingNode, old, next any, path string, result *SaveResult) {
-	switch node.Kind {
-	case "object":
-		oldObject, oldOK := old.(map[string]any)
-		nextObject, nextOK := next.(map[string]any)
-		if (oldOK || old == missing) && (nextOK || next == missing) {
-			for _, child := range node.Children {
-				diff(child, getField(oldObject, child.Key), getField(nextObject, child.Key), childPath(path, child.Key), result)
-			}
-			return
-		}
-	case "list":
-		oldList, oldOK := old.([]any)
-		nextList, nextOK := next.([]any)
-		if (oldOK || old == missing) && (nextOK || next == missing) {
-			for index := range max(len(oldList), len(nextList)) {
-				diff(node.Element, getIndex(oldList, index), getIndex(nextList, index), indexPath(path, index), result)
-			}
-			return
-		}
-	}
-	if !equalValues(old, next) {
-		result.Changed = append(result.Changed, path)
-		if node.Apply == "restart" && node.Kind != "object" && node.Kind != "list" {
-			result.RestartRequired = append(result.RestartRequired, path)
-		}
-	}
 }

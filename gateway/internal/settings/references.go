@@ -67,23 +67,12 @@ func crossProblems(values map[string]any) []Problem {
 	agents := fieldList(values, "agents")
 	declarations := modelDeclarations(providers)
 	for _, provider := range declarations {
-		seen := make(map[string]int)
-		for _, model := range provider {
-			if !model.valid {
-				continue
-			}
-			name := model.ref.Name
-			seen[name]++
-			if seen[name] == 2 {
-				out = append(out, problem(model.path+".name", Duplicate,
-					fmt.Sprintf("duplicate model name: '%s'", name), "同一个 provider 内两条声明的调用名不能重复"))
-			}
-		}
+		out = append(out, duplicateModelNames(provider)...)
 	}
-	if len(agents) == 0 {
+	if belowMinItems(catalog.child("agents"), len(agents)) {
 		out = append(out, problem("agents", EmptyList, "agents list cannot be empty", "至少声明一个 agent，并让它引用某个 model id"))
 	}
-	if len(providers) == 0 {
+	if belowMinItems(catalog.child("providers"), len(providers)) {
 		out = append(out, problem("providers", EmptyList, "providers list cannot be empty", "至少声明一个 provider（模型目录的唯一来源）"))
 	}
 	out = append(out, duplicateNames(providers, "providers", "provider")...)
@@ -91,7 +80,7 @@ func crossProblems(values map[string]any) []Problem {
 	var refs []ModelRef
 	owners := make(map[string]modelDeclaration)
 	for index, models := range declarations {
-		if name, ok := fieldString(providers[index], "name"); ok && len(models) == 0 {
+		if name, ok := fieldString(providers[index], "name"); ok && belowMinItems(catalog.child("providers").Element.child("models"), len(models)) {
 			out = append(out, problem(indexPath("providers", index)+".models", MissingRequired,
 				fmt.Sprintf("provider '%s' declares no models: providers[].models must declare at least one model (the model catalog comes from configuration only)", name),
 				"给该 provider 至少声明一个模型"))
@@ -124,6 +113,27 @@ func crossProblems(values map[string]any) []Problem {
 				out = append(out, problem(indexPath("agents", index)+".model", UnknownReference,
 					unknownModelMessage(refs, id), "把 agents[].model 改成上面列出的某个 id"))
 			}
+		}
+	}
+	return out
+}
+
+func belowMinItems(node *SettingNode, length int) bool {
+	return node.MinItems != nil && length < *node.MinItems
+}
+
+func duplicateModelNames(provider []modelDeclaration) []Problem {
+	var out []Problem
+	seen := make(map[string]int)
+	for _, model := range provider {
+		if !model.valid {
+			continue
+		}
+		name := model.ref.Name
+		seen[name]++
+		if seen[name] == 2 {
+			out = append(out, problem(model.path+".name", Duplicate,
+				fmt.Sprintf("duplicate model name: '%s'", name), "同一个 provider 内两条声明的调用名不能重复"))
 		}
 	}
 	return out
