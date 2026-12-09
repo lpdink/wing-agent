@@ -22,6 +22,7 @@ type Input struct {
 	Media           []conversation.MediaRef
 	OriginSessionID string
 	ToolCallID      string
+	Directed        bool
 }
 
 const recentRequestLimit = 1024
