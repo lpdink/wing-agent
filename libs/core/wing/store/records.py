@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any, Iterator
 
+from wing.schema import NON_USER_TEXT_SENDERS
+
 
 IMAGE_ONLY_TITLE = "[image message]"
 """会话标题回退：链上只有纯图 user 消息（content 为空、内容全在 media）时的占位名。
@@ -24,12 +26,15 @@ def first_user_title(records: Iterator[dict[str, Any]]) -> str | None:
     """会话标题回退：第一条**非空文本** user 记录（截断 100 字符）；没有文本但有
     携带 media 的 user 记录时回退为 ``IMAGE_ONLY_TITLE``；两者都没有 → None。
 
-    跳过空 content 的 user 记录继续往后找——"图片先行"的会话不该因为第一条
+    跳过唤醒、系统提醒和压缩节点。跳过空 content 的 user 记录继续往后找——"图片先行"的会话不该因为第一条
     用户消息没有文本而在列表里无名。两个后端共用本函数（同一条规则只有一份实现）。
     """
     image_only = False
     for record in records:
-        if record.get("role") != "user":
+        if (
+            record.get("role") != "user"
+            or record.get("sender") in NON_USER_TEXT_SENDERS
+        ):
             continue
         text = str(record.get("content") or "")[:100]
         if text:

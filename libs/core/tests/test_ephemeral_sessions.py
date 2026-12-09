@@ -67,7 +67,7 @@ class TestMemorySessionNoDisk:
         cm.add_message(Message(role="user", content="q"))
 
         # metadata 写入路径（正常流程由 post 触发）
-        session._check_first_message_metadata("hello")
+        session._check_first_message_metadata("hello", "user")
         materialize(session)
 
         # fork（复制 target 之前的子链）

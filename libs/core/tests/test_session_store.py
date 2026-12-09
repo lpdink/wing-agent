@@ -538,6 +538,26 @@ class TestListSummaries:
         assert len(summaries) == 1
         assert summaries[0].first_user_message == "later text"
 
+    @pytest.mark.parametrize("sender", ["agent", "mixed", "user", None])
+    def test_title_uses_the_first_eligible_sender(self, store: SessionStore, sender):
+        sid = _sid("first-eligible")
+        store.save_metadata(sid, SessionMetadata(workspace="/ws"))
+        store.open_log(sid).append(
+            [
+                {"role": "user", "content": "wake envelope", "sender": "wake"},
+                {"role": "user", "content": "tools changed", "sender": "system"},
+                {"role": "user", "content": "summary", "sender": "compaction"},
+                {
+                    "role": "user",
+                    "content": "[Compact] original text",
+                    "sender": sender,
+                },
+            ]
+        )
+
+        (summary,) = store.list_summaries()
+        assert summary.first_user_message == "[Compact] original text"
+
     def test_image_only_session_gets_marker_title(self, store: SessionStore):
         """整条链只有纯图 user 消息：回退名是短标记——会话不再因"无名"被隐藏。"""
         sid = _sid("image-only")

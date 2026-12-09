@@ -37,6 +37,7 @@ from .llm import (
 )
 from .message import (
     MEDIA_NAME_MAX_LENGTH,
+    NON_USER_TEXT_SENDERS,
     ChainNode,
     ContentBlock,
     MediaRef,
@@ -45,6 +46,7 @@ from .message import (
     TextBlock,
     ThinkingBlock,
     ToolUseBlock,
+    resolve_message_sender,
     validate_message_sender,
 )
 from .tool import AgentSkill, Tool, ToolError, ToolOutput, ToolParam
@@ -66,6 +68,7 @@ __all__ = [
     "MediaRef",
     "Message",
     "MessageSender",
+    "NON_USER_TEXT_SENDERS",
     "PendingCall",
     "TextBlock",
     "ThinkingBlock",
@@ -79,5 +82,6 @@ __all__ = [
     "usage_wire",
     "canonical_json",
     "fingerprint",
+    "resolve_message_sender",
     "validate_message_sender",
 ]

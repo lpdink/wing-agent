@@ -24,6 +24,7 @@ from datetime import datetime
 from typing import Literal, Protocol, TYPE_CHECKING
 
 from wing.attribution import validate_origin_session_id
+from wing.audit import AuditRecorder
 from wing.chain import TrackedList
 from wing.context.cache_store import CacheStore
 from wing.common.logger import log, log_excerpt
@@ -52,6 +53,7 @@ from wing.schema import (
     MediaRef,
     Message,
     MessageSender,
+    resolve_message_sender,
     validate_message_sender,
 )
 from wing.store import (
@@ -206,6 +208,7 @@ class SessionManager:
         self._stores = stores
         self._default_backend = default_backend
         self._list_observer = list_observer
+        self._audit = AuditRecorder()
         self._archive_notification_batches = 0
         self._archive_notification_pending = False
 
@@ -1644,3 +1647,11 @@ class SessionManager:
             origin_session_id=origin_session_id,
             sender=sender,
         )
+        if tool_call_id is not None:
+            self._audit.record_user_message(
+                session.session_id,
+                created_at=datetime.now(),
+                origin_session_id=origin_session_id,
+                sender=resolve_message_sender(sender, origin_session_id),
+                tool_call_id=tool_call_id,
+            )

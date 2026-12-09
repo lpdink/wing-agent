@@ -16,6 +16,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
+from wing.schema import MessageSender
 from wing.store import SessionUsage
 
 #: 回合内的落盘节流（秒）。回合收尾 / 释放 / 进程退出是显式落盘点，不依赖
@@ -53,8 +54,10 @@ class UsageTracker:
 
     # ── 记录（事件驱动，各入口一次记一个增量）────
 
-    def record_user_message(self) -> None:
+    def record_user_message(self, sender: MessageSender | None) -> None:
         self._usage.user_messages += 1
+        if sender == "user":
+            self._usage.human_messages += 1
         self._touch()
 
     def record_llm_call(

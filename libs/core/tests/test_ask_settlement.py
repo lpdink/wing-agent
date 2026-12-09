@@ -20,6 +20,7 @@ from _support import sessions_root
 
 from wing.agent import WingAgent
 from wing.agent.tool_executor import _current_tool_call_id
+from wing.db import get_database
 from wing.event import (
     ASK_CANCEL_TOKEN,
     AskEvent,
@@ -115,6 +116,39 @@ class TestSettlementPaths:
 
         await agent.shutdown()
         del session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("origin", [None, "answering-agent"])
+    async def test_runtime_audits_a_directed_reply_once(self, runtime, origin):
+        session, agent = _session(runtime)
+        task = asyncio.create_task(_ask(agent, "tc-audit"))
+        try:
+            await asyncio.sleep(0)
+            assert agent.pending_ask_ids() == {"tc-audit"}
+            await runtime.post(
+                "Proceed: y",
+                session_id=session.session_id,
+                tool_call_id="tc-audit",
+                origin_session_id=origin,
+            )
+            with pytest.raises(ValueError, match="no active feedback waiter"):
+                await runtime.post(
+                    "duplicate", session_id=session.session_id, tool_call_id="tc-audit"
+                )
+            assert await asyncio.wait_for(task, timeout=2.0) == "Proceed: y"
+
+            rows = get_database().query(
+                "SELECT session_id, origin_session_id, sender_kind, tool_call_id "
+                "FROM audit_user_message WHERE session_id = ?",
+                (session.session_id,),
+            )
+            expected_sender = "agent" if origin else "user"
+            assert [tuple(row) for row in rows] == [
+                (session.session_id, origin, expected_sender, "tc-audit")
+            ]
+            assert session.usage.user_messages == session.usage.human_messages == 0
+        finally:
+            await agent.shutdown()
 
     @pytest.mark.asyncio
     async def test_cancelled_settles_without_the_sentinel(self, runtime):

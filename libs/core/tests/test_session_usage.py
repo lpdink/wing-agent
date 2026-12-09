@@ -55,7 +55,7 @@ def test_tracker_accumulates_every_dimension():
     persisted: list[SessionUsage] = []
     tracker = UsageTracker(persist=persisted.append)
 
-    tracker.record_user_message()
+    tracker.record_user_message("user")
     tracker.record_llm_call(
         prompt_tokens=100, completion_tokens=20, cached_tokens=40, duration_ms=1200
     )
@@ -64,6 +64,7 @@ def test_tracker_accumulates_every_dimension():
 
     usage = tracker.snapshot()
     assert usage.user_messages == 1
+    assert usage.human_messages == 1
     assert usage.llm_calls == 1
     assert usage.prompt_tokens == 100
     assert usage.completion_tokens == 20
@@ -73,6 +74,16 @@ def test_tracker_accumulates_every_dimension():
     assert usage.tool_time_ms == 30
     assert usage.turns == 1
     assert persisted == []
+
+
+def test_tracker_counts_only_explicit_user_inputs_as_human():
+    tracker = UsageTracker(SessionUsage(user_messages=5), persist=lambda usage: None)
+
+    for sender in ("user", "agent", "wake", "system", "compaction", "mixed", None):
+        tracker.record_user_message(sender)
+
+    usage = tracker.snapshot()
+    assert (usage.user_messages, usage.human_messages) == (12, 1)
 
 
 def test_tracker_seeds_from_the_recorded_baseline():
@@ -102,12 +113,12 @@ def test_tracker_throttles_flushes_and_flush_is_idempotent():
     persisted: list[SessionUsage] = []
     tracker = UsageTracker(persist=persisted.append, flush_interval_s=10.0, clock=clock)
 
-    tracker.record_user_message()  # 距上次落盘 0s：只标脏
+    tracker.record_user_message("user")  # 距上次落盘 0s：只标脏
     assert persisted == []
     tracker.flush()
     assert len(persisted) == 1
 
-    tracker.record_user_message()
+    tracker.record_user_message("user")
     tracker.flush()  # 显式落盘点：有脏就写，不等节流
     assert len(persisted) == 2
     assert persisted[-1].user_messages == 2
@@ -116,7 +127,7 @@ def test_tracker_throttles_flushes_and_flush_is_idempotent():
     assert len(persisted) == 2
 
     clock.now = 10.0
-    tracker.record_user_message()  # 节流到期：记完即落
+    tracker.record_user_message("user")  # 节流到期：记完即落
     assert len(persisted) == 3
     assert persisted[-1].user_messages == 3
 
@@ -131,7 +142,7 @@ def test_tracker_keeps_dirty_on_persist_failure():
             raise OSError("disk full")
 
     tracker = UsageTracker(persist=persist, flush_interval_s=10.0, clock=clock)
-    tracker.record_user_message()
+    tracker.record_user_message("user")
     tracker.flush()  # 第一次失败：脏标记保留
     tracker.flush()  # 显式落盘点重试
     assert len(calls) == 2
@@ -160,7 +171,7 @@ async def test_session_records_usage_from_live_events(runtime):
     # 未产生任何用量前不落记录（无写噪声）。
     assert _usage_of(session.store, session.session_id) is None
 
-    sink.user_message_accepted("hello", "r1")
+    sink.user_message_accepted("hello", "r1", sender="user")
     sink.llm_metrics(
         LLMUsage(prompt_tokens=100, completion_tokens=20, cached_tokens=40),
         duration_ms=1200,
@@ -170,6 +181,7 @@ async def test_session_records_usage_from_live_events(runtime):
 
     usage = session.usage
     assert usage.user_messages == 1
+    assert usage.human_messages == 1
     assert usage.llm_calls == 1
     assert usage.prompt_tokens == 100
     assert usage.completion_tokens == 20

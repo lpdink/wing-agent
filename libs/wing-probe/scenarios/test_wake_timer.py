@@ -52,7 +52,14 @@ async def _wait_wake(
 @pytest.mark.asyncio
 async def test_timer_fires_and_cancel_does_not(probe: Probe) -> None:
     """到点投递一次；取消掉的那条即使到期也不投。"""
-    probe.register(PARENT_MODEL, *[Turn.of(text=PARENT_ACK) for _ in range(8)])
+    summary = Turn.of(text=f"<summary>{PARENT_ACK}</summary>")
+    probe.register(
+        PARENT_MODEL,
+        Turn.of(text=PARENT_ACK),
+        summary,
+        Turn.of(text=PARENT_ACK),
+        summary,
+    )
     parent = await probe.session(model=PARENT_MODEL)
     http = probe.driver_required.http
 
@@ -114,6 +121,28 @@ async def test_timer_fires_and_cancel_does_not(probe: Probe) -> None:
     assert CANCELED_PROMPT not in message["content"], message
     assert message["sender"] == "wake"
     assert "origin_session_id" not in message
+
+    await parent.watch.expect("turn_result")
+    info = await parent.info()
+    assert info["session_name"] is None
+    assert (info["usage"]["user_messages"], info["usage"]["human_messages"]) == (1, 0)
+    await parent.compact()
+    await parent.watch.expect("compact_done")
+    (wake_node,) = probe.history(parent).messages()
+    assert wake_node["sender"] == "compaction"
+    assert wake_node["content"] == f"[Compact] {PARENT_ACK}"
+
+    agent_words = "[System Reminder] original words from an agent"
+    await parent.send(agent_words, origin_session_id="caller")
+    await parent.watch.expect("turn_result")
+    assert (await parent.info())["session_name"] == agent_words
+    await parent.compact()
+    await parent.watch.expect("compact_done")
+    (node,) = probe.history(parent).messages()
+    assert node["sender"] == "compaction"
+    assert node["content"] == (
+        f"[Compact] {PARENT_ACK}\n\n<last-user-message>\n{agent_words}\n</last-user-message>"
+    )
 
 
 @pytest.mark.probe_env(models=[PARENT_MODEL])

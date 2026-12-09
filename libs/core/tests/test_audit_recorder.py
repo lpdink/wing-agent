@@ -155,7 +155,7 @@ class TestRows:
 
     def test_user_message_row_fields(self, tmp_path: Path) -> None:
         recorder, db = _recorder(tmp_path)
-        event = _user_message_event()
+        event = _user_message_event(sender="user")
 
         recorder.on_event(event)
 
@@ -165,18 +165,21 @@ class TestRows:
         # 时间戳口径同另外三张表：事件的创建时刻（本地 naive ISO + epoch 毫秒）
         assert rows[0]["ts"] == event.created_at.isoformat()
         assert rows[0]["ts_ms"] == int(event.created_at.timestamp() * 1000)
-        # 人工消息：来源未知（该列可空，将来的「Agent 与 Agent 之间」统计靠它）
         assert rows[0]["origin_session_id"] is None
+        assert rows[0]["sender_kind"] == "user"
+        assert rows[0]["tool_call_id"] is None
         db.close()
 
     def test_user_message_row_records_the_declared_origin(self, tmp_path: Path) -> None:
-        """`wing run` 投递的消息：审计行带上发送方（跨会话流量的原始素材）。"""
+        """发送方种类与来源会话独立，审计照录事件的两个值。"""
         recorder, db = _recorder(tmp_path)
 
-        recorder.on_event(_user_message_event(origin_session_id="sched"))
+        recorder.on_event(_user_message_event(origin_session_id="sched", sender="wake"))
 
         rows = db.query("SELECT * FROM audit_user_message")
-        assert [row["origin_session_id"] for row in rows] == ["sched"]
+        assert [(row["origin_session_id"], row["sender_kind"]) for row in rows] == [
+            ("sched", "wake")
+        ]
         db.close()
 
     def test_compaction_row_fields(self, tmp_path: Path) -> None:

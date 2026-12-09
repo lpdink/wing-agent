@@ -21,6 +21,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from wing_probe import (
@@ -92,13 +94,55 @@ async def test_empty_slots_render_no_tags(probe: Probe) -> None:
     await session.compact()
     await session.watch.expect("compact_done", within=15)
     first = probe.history(session).messages()
+    assert [message["sender"] for message in first] == ["compaction"]
     assert [message["content"] for message in first] == ["[Compact] first summary"]
 
     await session.compact()
     await session.watch.expect("compact_done", within=15)
     second = probe.history(session).messages()
+    assert [message["sender"] for message in second] == ["compaction"]
     assert [message["content"] for message in second] == ["[Compact] second summary"]
     assert "<" not in second[0]["content"], second[0]
+
+
+@pytest.mark.probe_env(models=[EMPTY_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_old_history_without_sender_is_quoted_and_can_title(probe: Probe) -> None:
+    probe.register(EMPTY_MODEL, Turn.of(text="<summary>new summary</summary>"))
+    sid = "old-history-without-sender"
+    directory = probe.env.session_dir(sid)
+    directory.mkdir(parents=True)
+    (directory / "metadata.json").write_text(
+        json.dumps(
+            {
+                "model_id": EMPTY_MODEL,
+                "model_name": EMPTY_MODEL,
+                "provider_name": "probe",
+            }
+        ),
+        encoding="utf-8",
+    )
+    words = "[Compact] ordinary text in an old record"
+    (directory / "history.jsonl").write_text(
+        json.dumps({"role": "user", "content": words, "uuid": "old-user"}) + "\n",
+        encoding="utf-8",
+    )
+    session = await probe.resume(sid)
+
+    (message,) = (await session.get())["messages"]
+    assert message["content"] == words
+    assert "sender" not in message
+    listing = await probe.driver_required.http.request("GET", "/api/session/list")
+    assert {row["id"]: row["name"] for row in listing["sessions"]}[sid] == words
+
+    await session.compact()
+    await session.watch.expect("compact_done", within=15)
+    (node,) = probe.history(session).messages()
+    assert node["sender"] == "compaction"
+    assert node["content"] == (
+        f"[Compact] new summary\n\n<last-user-message>\n{words}\n</last-user-message>"
+    )
 
 
 @pytest.mark.probe_env(models=[TAG_MODEL])

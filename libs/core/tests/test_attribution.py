@@ -360,8 +360,9 @@ async def _routed(
 
 class TestNoSideEffectsOnContent:
     @pytest.mark.asyncio
-    async def test_title_is_the_clean_content(
-        self, sm: SessionManager, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("sender", ["wake", "system", "compaction"])
+    async def test_title_skips_machine_text_and_uses_agent_text(
+        self, sm: SessionManager, monkeypatch: pytest.MonkeyPatch, sender: MessageSender
     ) -> None:
         """带 origin 的首条消息：标题就是正文前 100 字符（没有前缀要剥）。"""
         content = f"{PROMPT} " * 30
@@ -372,6 +373,8 @@ class TestNoSideEffectsOnContent:
             return None
 
         monkeypatch.setattr(session.agent, "post", capture)
+        await sm._post("machine text", session_id=session.session_id, sender=sender)
+        assert session.session_name is None
         await sm._post(content, session_id=session.session_id, origin_session_id=CALLER)
         assert session.session_name == content[:100]
 

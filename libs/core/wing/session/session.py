@@ -42,6 +42,7 @@ from wing.event import (
 from wing.event_bus import event_bus
 from wing.media import SUPPORTED_IMAGE_MIMES, MediaAccess
 from wing.schema import (
+    NON_USER_TEXT_SENDERS,
     ChainNode,
     MediaRef,
     Message,
@@ -864,7 +865,7 @@ class Session:
         elif isinstance(event, UserMessageCommittedEvent):
             self._list_changed()
         elif isinstance(event, UserMessageAcceptedEvent):
-            self._usage.record_user_message()
+            self._usage.record_user_message(event.sender)
         elif isinstance(event, TurnResultEvent):
             # 收口事实先写进 metadata、再记账本：``record_turn`` 的 ``_touch`` 在
             # 节流窗口到期时会立刻落盘，字段晚写就只能留在内存里（随后的显式
@@ -1308,8 +1309,12 @@ class Session:
 
     # ── 第一条消息 metadata 写入 ──────────────────
 
-    def _check_first_message_metadata(self, content: str) -> None:
-        """首条用户消息时设置标题（仅变更模型，不落盘）。
+    def _check_first_message_metadata(
+        self, content: str, sender: MessageSender | None
+    ) -> None:
+        """首条可用的用户文本设置标题（仅变更模型，不落盘）。
+
+        跳过唤醒、系统提醒和压缩节点。
 
         判断条件是 metadata.session_name 为 None（而非存储中是否存在记录）——
         fork 产生的 session 已有 metadata（forked_from 等），但标题仍为空，
@@ -1322,7 +1327,11 @@ class Session:
         （标题与 last_interaction 合并成首条消息的**唯一**一次落盘），既有会话由
         ``_save_metadata`` 直接落盘。
         """
-        if self._metadata.session_name is not None or not content:
+        if (
+            self._metadata.session_name is not None
+            or not content
+            or sender in NON_USER_TEXT_SENDERS
+        ):
             return
         self._metadata.session_name = content[:100]
 
@@ -1358,7 +1367,7 @@ class Session:
         validate_message_sender(sender)
         require_utf8(content, field="message content")
         previous_title = self._metadata.session_name
-        self._check_first_message_metadata(content)
+        self._check_first_message_metadata(content, sender)
         self._metadata.last_interaction = datetime.now().isoformat()
         try:
             if self._materialized:

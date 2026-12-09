@@ -21,9 +21,11 @@ from unittest.mock import patch
 
 import pytest
 
+from wing.audit import AuditRecorder
 from wing.config import AgentConfig, Config, ProviderConfig
 from wing.config.models import ModelSpec
 from wing.db import DIAGNOSTIC_BUSY_TIMEOUT_MS, Database, get_database
+from wing.event import UserMessageAcceptedEvent
 from wing.metrics import (
     MEASURE_FIELDS,
     Measures,
@@ -83,7 +85,7 @@ def _row_by_key(report: dict, key: str) -> dict:
 class TestMeasures:
     def test_wire_carries_all_measure_fields(self) -> None:
         assert tuple(Measures().wire()) == MEASURE_FIELDS
-        assert len(MEASURE_FIELDS) == 10
+        assert len(MEASURE_FIELDS) == 11
         # 全零填充：默认值一个都不省略
         assert set(Measures().wire().values()) == {0}
 
@@ -156,6 +158,39 @@ class TestDayDimension:
         # 空天全 0（不是缺行）
         empty = _row_by_key(report, TODAY.isoformat())
         assert all(empty[name] == 0 for name in MEASURE_FIELDS)
+
+    def test_human_messages_counts_explicit_user_inputs(self) -> None:
+        at = local_time(TODAY)
+        recorder = AuditRecorder()
+        for sender in ("user", "agent", "wake", None):
+            recorder.on_event(
+                UserMessageAcceptedEvent(
+                    session_id="s1", content="hi", created_at=at, sender=sender
+                )
+            )
+        recorder.record_user_message(
+            "s1",
+            created_at=at,
+            origin_session_id=None,
+            sender="user",
+            tool_call_id="ask",
+        )
+
+        for group in (
+            "day",
+            "session",
+            "workspace",
+            "agent",
+            "origin",
+            "model",
+            "tool",
+        ):
+            report = _report(group_by=group)
+            assert report["totals"]["user_messages"] == 4
+            assert report["totals"]["human_messages"] == 1
+            assert sum(row["human_messages"] for row in report["rows"]) == int(
+                group not in ("model", "tool")
+            )
 
     def test_rows_sum_to_totals_except_sessions(self) -> None:
         """可加度量行和 == totals（TOTAL 行可对账的前提）。

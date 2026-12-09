@@ -11,7 +11,7 @@
 - **标题**：``session`` 维度的 ``label`` 恒为 ``null``（本端点不做文件 I/O 去取名，
   CLI 自己 join ``/api/session/list``）。
 
-``Measures`` 的 10 个整数**永远全在**（全零填充、永不省略）。某个维度上不可归因的
+``UsageMeasures`` 的整数**永远全在**（全零填充、永不省略）。某个维度上不可归因的
 度量也填 0（例如 ``group_by=model`` 的 ``tool_calls``——工具行没有 model 列）。
 ``totals`` 永远由独立的全量查询给出。
 """
@@ -38,7 +38,7 @@ class UsageRange(BaseModel):
 
 
 class UsageMeasures(BaseModel):
-    """10 个计数（全零填充、永不省略、无派生值）。"""
+    """计数（全零填充、永不省略、无派生值）。"""
 
     sessions: int = Field(
         default=0,
@@ -46,6 +46,9 @@ class UsageMeasures(BaseModel):
     )
     user_messages: int = Field(
         default=0, description="`user_message_accepted` 事件数（被接受的用户输入）"
+    )
+    human_messages: int = Field(
+        default=0, description="被接受的输入中明确标记为 sender=user 的条数"
     )
     llm_calls: int = Field(default=0, description="LLM 调用次数")
     tool_calls: int = Field(default=0, description="真实执行的工具调用次数")
@@ -60,7 +63,7 @@ class UsageMeasures(BaseModel):
 
 
 class UsageRow(UsageMeasures):
-    """一个桶（维度的一行）：键 + 可选展示素材 + 10 个度量（扁平）。"""
+    """一个桶（维度的一行）：键 + 可选展示素材 + 度量（扁平）。"""
 
     key: str = Field(
         description="桶的键：日期 / `provider/model` / session id / 工具名 / "

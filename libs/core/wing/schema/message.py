@@ -104,6 +104,17 @@ class MediaRef(BaseModel):
 
 MessageSender = Literal["user", "agent", "wake", "system", "compaction", "mixed"]
 _MESSAGE_SENDERS = get_args(MessageSender)
+NON_USER_TEXT_SENDERS: tuple[MessageSender, ...] = ("wake", "system", "compaction")
+"""发送方种类中，正文不作为标题或压缩槽的用户原话。"""
+
+
+def resolve_message_sender(
+    sender: MessageSender | None, origin_session_id: str | None
+) -> MessageSender:
+    """投递时优先使用内部盖章，否则按来源会话推导发送方。"""
+    if sender is not None:
+        return sender
+    return "agent" if origin_session_id else "user"
 
 
 def validate_message_sender(sender: MessageSender | None) -> None:

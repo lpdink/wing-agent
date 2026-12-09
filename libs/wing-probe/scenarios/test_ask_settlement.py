@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import pytest
 
-from wing_probe import Driver, Probe, Session, ToolCall, Turn
+from wing_probe import Driver, Probe, Session, ToolCall, Turn, read_only_connect
 from wing_probe.watch import Event
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
@@ -128,11 +128,33 @@ async def test_answered_ask_leaves_a_self_contained_settlement(probe: Probe) -> 
         ("ask", "call_ask")
     ], waiting["events"]
 
-    await session.answer(ask, "Flavor: mocha")
+    await session.send(
+        "Flavor: mocha",
+        tool_call_id=ask.data["tool_call_id"],
+        origin_session_id="caller",
+    )
     settled: Event = await session.watch.expect("ask_settled", within=15)
     assert settled.data["tool_call_id"] == "call_ask"
     assert settled.data["answer"] == "Flavor: mocha", settled.data
     assert settled.data["questions"] == ASK_QUESTIONS, "结算记录自包含"
+
+    conn = read_only_connect(probe.env.wing_home / "core" / "wing.db")
+    try:
+        rows = conn.execute(
+            "SELECT origin_session_id, sender_kind, tool_call_id "
+            "FROM audit_user_message WHERE session_id = ? ORDER BY id",
+            (session.session_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert [tuple(row) for row in rows] == [
+        (None, "user", None),
+        ("caller", "agent", "call_ask"),
+    ]
+    assert len(session.watch.events("user_message_accepted")) == 1
+    assert [
+        m["content"] for m in probe.history(session).messages() if m["role"] == "user"
+    ] == ["pick something"]
 
     result = await session.watch.expect("tool_call_result", within=15)
     assert result.data["tool_result"] == "mocha", result.data

@@ -96,6 +96,40 @@ class TestMigrations:
         assert len(second.query("SELECT * FROM audit_llm_call")) == 1
         second.close()
 
+    def test_sender_migration_preserves_existing_user_audit_rows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import wing.db.database as db_mod
+
+        path = tmp_path / "wing.db"
+        with monkeypatch.context() as patch:
+            patch.setattr(db_mod, "MIGRATIONS", MIGRATIONS[:-1])
+            patch.setattr(db_mod, "SCHEMA_VERSION", 6)
+            previous = Database(path)
+            assert previous.execute(
+                "INSERT INTO audit_user_message "
+                "(ts_ms, ts, session_id, origin_session_id) VALUES (?, ?, ?, ?)",
+                (1, "2024-01-01T00:00:00", "target", "source"),
+            )
+            previous.close()
+
+        upgraded = Database(path)
+        try:
+            (row,) = upgraded.query(
+                "SELECT ts_ms, ts, session_id, origin_session_id, sender_kind, tool_call_id "
+                "FROM audit_user_message"
+            )
+            assert tuple(row) == (
+                1,
+                "2024-01-01T00:00:00",
+                "target",
+                "source",
+                None,
+                None,
+            )
+        finally:
+            upgraded.close()
+
     def test_v1_database_upgrades_in_place(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
