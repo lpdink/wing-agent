@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/terminal"
 )
 
 type Options struct {
@@ -22,6 +24,13 @@ type Options struct {
 	Shutdown              func()
 	Middleware            func(http.Handler) http.Handler
 	Sessions              Sessions
+	RemoteTools           RemoteTools
+	SessionList           SessionListSource
+	Terminals             *terminal.Service
+	SessionWorkspace      SessionWorkspace
+	SessionFiles          SessionFiles
+	Metrics               http.Handler
+	MetricsEnabled        func() bool
 	Register              func(*Router)
 }
 
@@ -32,6 +41,8 @@ type Server struct {
 	mu      sync.Mutex
 	peers   map[string]*Client
 	closed  bool
+	list    *listWatch
+	wsStats wsCounters
 }
 
 func New(options Options) *Server {
@@ -47,6 +58,25 @@ func New(options Options) *Server {
 	options.Origins = slices.Clone(options.Origins)
 	s := &Server{options: options, router: Router{routes: make(map[string][]route)}, peers: make(map[string]*Client)}
 	s.router.HandleFunc(http.MethodGet, "/api/health", s.health)
+	s.registerWorkspace()
+	s.registerDocs()
+	if options.Metrics != nil {
+		s.router.HandleFunc(http.MethodGet, "/metrics", func(w http.ResponseWriter, r *http.Request) {
+			if !s.policy().Setup && options.MetricsEnabled != nil && !options.MetricsEnabled() {
+				WriteError(w, &Error{Status: 404, Detail: "Not Found"})
+				return
+			}
+			options.Metrics.ServeHTTP(w, r)
+		})
+	}
+	if options.SessionFiles != nil {
+		s.router.HandleFunc(http.MethodGet, "/api/session/media", s.readMedia)
+		s.router.HandleFunc(http.MethodPost, "/api/session/media", s.upload(UploadMedia))
+		s.router.HandleFunc(http.MethodPost, "/api/session/files", s.upload(UploadFile))
+	}
+	if options.Terminals != nil {
+		s.registerTerminal()
+	}
 	if options.Shutdown != nil {
 		s.router.HandleFunc(http.MethodPost, "/api/shutdown", func(w http.ResponseWriter, _ *http.Request) {
 			WriteJSON(w, 200, struct {
@@ -59,6 +89,14 @@ func New(options Options) *Server {
 		s.router.HandleFunc(http.MethodPost, "/api/session/send", s.send)
 		s.router.HandleFunc(http.MethodPost, "/api/session/subscribe", s.subscription(true))
 		s.router.HandleFunc(http.MethodPost, "/api/session/unsubscribe", s.subscription(false))
+	}
+	if options.RemoteTools != nil {
+		s.router.HandleFunc(http.MethodPost, "/api/tools/register", s.registerTools)
+	}
+	if options.SessionList != nil {
+		s.list = newListWatch(options.SessionList)
+		s.router.HandleFunc(http.MethodPost, "/api/session/list/subscribe", s.listSubscription(true))
+		s.router.HandleFunc(http.MethodPost, "/api/session/list/unsubscribe", s.listSubscription(false))
 	}
 	if options.Register != nil {
 		options.Register(&s.router)
@@ -87,9 +125,15 @@ type HealthResponse struct {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && r.URL.Path == "/ws" && isUpgrade(r) {
-		s.serveWebSocket(w, r)
-		return
+	if r.Method == http.MethodGet && isUpgrade(r) {
+		switch {
+		case r.URL.Path == "/ws":
+			s.serveWebSocket(w, r)
+			return
+		case r.URL.Path == "/ws/term" && s.options.Terminals != nil:
+			s.serveTerminalWS(w, r)
+			return
+		}
 	}
 	s.http.ServeHTTP(w, r)
 }

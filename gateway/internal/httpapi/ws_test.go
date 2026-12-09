@@ -172,7 +172,7 @@ func TestPolicyBeforeRoutingAndUpgrade(t *testing.T) {
 	}{
 		{"/api/health", "", 200},
 		{"/unregistered?api_key=secret", "", 401},
-		{"/api/workspace/read?api_key=secret", "", 404},
+		{"/api/workspace/read?api_key=secret", "", 422},
 		{"/api/workspace/read?api_key=secret", "wrong", 401},
 	} {
 		r := httptest.NewRequest(http.MethodGet, tc.path, nil)
