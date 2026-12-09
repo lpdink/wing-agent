@@ -8,12 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-
-	"github.com/lpdink/wing-agent/gateway/internal/storage"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
 var (
@@ -47,24 +48,26 @@ type Journal interface {
 
 // Snapshot represents one coherent point in the session's commit sequence.
 type Snapshot struct {
-	ID              string
-	Messages        []conversation.Message
-	Pending         []Input
-	Uncommitted     []conversation.Block
-	Questions       []Question
-	Status          string
-	TurnStartedAt   *time.Time
-	SubscriberCount int
-	Metadata        storage.Metadata
-	Execution       Execution
-	Replay          []conversation.ReplayMessage
-	Events          []conversation.RawRecord
-	Stats           conversation.ContextStats
-	Targets         []conversation.BranchTarget
-	Backend         string
-	Skills          []string
-	Rules           []string
-	Draft           *string
+	ID               string
+	Messages         []conversation.Message
+	Pending          []Input
+	Uncommitted      []conversation.Block
+	UncommittedTools []PendingTool
+	ToolTimings      map[string]ToolTiming
+	Questions        []Question
+	Status           string
+	TurnStartedAt    *time.Time
+	SubscriberCount  int
+	Metadata         storage.Metadata
+	Execution        Execution
+	Replay           []conversation.ReplayMessage
+	Events           []conversation.RawRecord
+	Stats            conversation.ContextStats
+	Targets          []conversation.BranchTarget
+	Backend          string
+	Skills           []string
+	Rules            []string
+	Draft            *string
 }
 
 // Result describes one completed turn.
@@ -96,21 +99,28 @@ type Session struct {
 }
 
 type state struct {
-	inbox          inbox
-	chain          *conversation.Chain
-	managed        *managedSession
-	deferred       []Event
-	lastUsageFlush time.Time
-	usageDirty     bool
-	compact        *compactOperation
-	watchers       map[string]Send
-	active         *Turn
-	questions      map[string]*pendingQuestion
-	uncommitted    []conversation.Block
-	interrupted    [][]string
-	startedAt      *time.Time
-	writing        bool
-	closing        bool
+	writeDone        chan struct{}
+	lastActive       time.Time
+	replacing        bool
+	background       *compactOperation
+	pendingCompact   *conversation.PendingCompact
+	inbox            inbox
+	chain            *conversation.Chain
+	managed          *managedSession
+	deferred         []Event
+	lastUsageFlush   time.Time
+	usageDirty       bool
+	compact          *compactOperation
+	watchers         map[string]Send
+	active           *Turn
+	questions        map[string]*pendingQuestion
+	uncommitted      []conversation.Block
+	uncommittedTools []PendingTool
+	toolTimings      map[string]ToolTiming
+	interrupted      [][]string
+	startedAt        *time.Time
+	writing          bool
+	closing          bool
 }
 
 // New starts the state owner. History is the already recovered active chain.
@@ -124,12 +134,15 @@ func New(ctx context.Context, id string, journal Journal, history []conversation
 
 func startOwner(ctx context.Context, id string, journal Journal, chain *conversation.Chain, run RunTurn, managed *managedSession) *Session {
 	s := &Session{id: id, root: ctx, journal: journal, managed: managed, run: run, operations: make(chan operation), done: make(chan struct{})}
-	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]Send), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now()})
+	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]Send), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
 	return s
 }
 
 func (s *Session) loop(st state) {
 	defer close(s.done)
+	if st.managed != nil && st.managed.materialized {
+		st.loadPending()
+	}
 	canceled := s.root.Done()
 	for {
 		select {
@@ -146,7 +159,7 @@ func (s *Session) loop(st state) {
 			}
 			return
 		}
-		if !st.closing && st.active == nil && st.compact == nil && len(st.inbox.queued) != 0 {
+		if !st.closing && !st.replacing && st.active == nil && st.compact == nil && len(st.inbox.queued) != 0 {
 			s.startTurn(&st)
 		}
 	}
@@ -156,6 +169,9 @@ func (st *state) close() {
 	st.closing = true
 	if st.compact != nil {
 		st.compact.cancel()
+	}
+	if st.background != nil {
+		st.background.cancel()
 	}
 	st.inbox.discardQueue()
 	st.interruptQuestions()
@@ -198,6 +214,9 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 		if st.closing {
 			return ErrClosed
 		}
+		if st.replacing {
+			return ErrBusy
+		}
 		if s.run == nil {
 			return ErrUnsupported
 		}
@@ -224,7 +243,7 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 				}
 				in.Content = content
 			}
-			if err := st.materialize(true); err != nil {
+			if err := st.materialize(true, in.Content); err != nil {
 				return err
 			}
 		}
@@ -248,6 +267,7 @@ func (s *Session) Attach(ctx context.Context, key string, prepare func(Snapshot)
 			return ErrClosed
 		}
 		st.watchers[key] = send
+		st.lastActive = time.Now()
 		return nil
 	})
 }
@@ -256,21 +276,21 @@ func (s *Session) Attach(ctx context.Context, key string, prepare func(Snapshot)
 func (s *Session) Detach(ctx context.Context, key string) error {
 	return change(ctx, s, func(st *state) error {
 		delete(st.watchers, key)
+		st.lastActive = time.Now()
 		return nil
 	})
 }
 
 func (st *state) publish(events ...Event) {
-	if st.managed != nil {
+	if st.managed != nil && len(events) > 0 {
+		st.lastActive = time.Now()
 		prepared := make([]Event, 0, len(events))
 		for _, event := range events {
 			if st.writing && (len(st.deferred) != 0 || conversation.EventPersists(event.Type)) {
 				st.deferred = append(st.deferred, event)
 				continue
 			}
-			if event.CreatedAt == "" {
-				event.CreatedAt = stamp(time.Now())
-			}
+			event = stampEvent(event)
 			if conversation.EventPersists(event.Type) {
 				persisted, err := st.persistEvent(event)
 				if err == nil {
@@ -283,6 +303,9 @@ func (st *state) publish(events ...Event) {
 			st.recordUsage(event)
 			if observer := st.managed.service.options.OnEvent; observer != nil {
 				observer(event)
+			}
+			if event.Type == "ask" || event.Type == "ask_settled" || event.Type == "turn_started" {
+				st.changed()
 			}
 			if event.Type != "llm_call_finished" {
 				prepared = append(prepared, event)
@@ -306,12 +329,6 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 }
 
 func (st *state) snapshot(id string) Snapshot {
-	status := "idle"
-	if len(st.questions) != 0 {
-		status = "waiting"
-	} else if st.active != nil {
-		status = "working"
-	}
 	questions := make([]Question, 0, len(st.questions))
 	for _, waiting := range st.questions {
 		questions = append(questions, waiting.question)
@@ -319,7 +336,8 @@ func (st *state) snapshot(id string) Snapshot {
 	slices.SortFunc(questions, func(a, b Question) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	snapshot := Snapshot{
 		ID: id, Messages: st.chain.Window(), Pending: st.inbox.pending(),
-		Uncommitted: slices.Clone(st.uncommitted), Questions: questions, Status: status,
+		Uncommitted:      slices.Clone(st.uncommitted),
+		UncommittedTools: slices.Concat([]PendingTool{}, st.uncommittedTools), ToolTimings: emptyTimings(st.toolTimings), Questions: questions, Status: st.status(),
 		TurnStartedAt: st.startedAt, SubscriberCount: len(st.watchers),
 	}
 	if st.managed != nil {
@@ -330,6 +348,7 @@ func (st *state) snapshot(id string) Snapshot {
 		snapshot.Replay, snapshot.Events = st.chain.Replay(pending)
 		snapshot.Metadata = cloneMetadata(st.managed.metadata)
 		snapshot.Metadata.Tags = cleanTags(snapshot.Metadata.Tags)
+		snapshot.Metadata.TagMeta = cleanTagMeta(snapshot.Metadata.TagMeta, snapshot.Metadata.Tags)
 		if snapshot.Metadata.Usage == nil {
 			snapshot.Metadata.Usage = &storage.SessionUsage{}
 		}
@@ -348,6 +367,16 @@ func (st *state) snapshot(id string) Snapshot {
 	}
 	return snapshot
 
+}
+
+func (st *state) status() string {
+	status := "idle"
+	if len(st.questions) != 0 {
+		status = "waiting"
+	} else if st.active != nil {
+		status = "working"
+	}
+	return status
 }
 
 // Interrupt cancels the turn and drops the input present at admission. Inputs
@@ -372,11 +401,26 @@ func (s *Session) Interrupt(ctx context.Context) error {
 	if err != nil || settled == nil {
 		return err
 	}
+	wait := time.NewTimer(s.interruptWait())
+	defer wait.Stop()
 	select {
 	case <-settled:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-wait.C:
+		return change(context.WithoutCancel(ctx), s, func(st *state) error {
+			if st.active == nil || st.active.settled != settled {
+				return nil
+			}
+			slog.Error("Session worker stalled during interrupt", "session_id", s.id)
+			st.publish(st.active.event("notice", map[string]any{"level": "error", "message": "Worker did not stop after cancellation"}))
+			for _, ids := range st.interrupted {
+				st.publish(st.active.event("interrupted", ids))
+			}
+			st.interrupted = nil
+			return nil
+		})
 	}
 }
 
@@ -417,7 +461,7 @@ func (st *state) finish(t *Turn, result Result, canceled bool) {
 	preparing := st.inbox.discardBatch()
 	st.active = nil
 	st.startedAt = nil
-	st.uncommitted = nil
+	st.clearUncommitted()
 	if len(preparing) != 0 && !errors.Is(result.Err, ErrUncertainHistory) {
 		st.publish(t.event("user_messages_dropped", preparing))
 	}
@@ -449,4 +493,35 @@ func messageID() string {
 	bytes[6] = bytes[6]&0x0f | 0x40
 	bytes[8] = bytes[8]&0x3f | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", bytes[:4], bytes[4:6], bytes[6:8], bytes[8:10], bytes[10:])
+}
+
+func (s *Session) interruptWait() time.Duration {
+	if s.managed != nil && s.managed.service.options.InterruptWait > 0 {
+		return s.managed.service.options.InterruptWait
+	}
+	return 18 * time.Second
+}
+
+func stampEvent(e Event) Event {
+	if e.RequestID == "" {
+		e.RequestID = strings.ReplaceAll(messageID(), "-", "")
+	}
+	if e.CreatedAt == "" {
+		e.CreatedAt = stamp(time.Now())
+	}
+	if e.Type == "session_init" && e.UUID == "" {
+		e.UUID = strings.ReplaceAll(messageID(), "-", "")
+	}
+	return e
+}
+
+func (st *state) clearUncommitted() {
+	st.uncommitted, st.uncommittedTools, st.toolTimings = nil, nil, nil
+}
+
+func emptyTimings(timings map[string]ToolTiming) map[string]ToolTiming {
+	if timings == nil {
+		return map[string]ToolTiming{}
+	}
+	return maps.Clone(timings)
 }
