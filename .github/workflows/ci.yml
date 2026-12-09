@@ -220,7 +220,9 @@ jobs:
 
       # nextest 同时执行多个测试二进制，稳定版 doctest 走 rust-static。
       - name: Cargo test (instrumented)
-        run: cargo llvm-cov nextest --workspace --no-report --no-fail-fast
+        run: |
+          cargo llvm-cov clean --profraw-only
+          cargo llvm-cov nextest --workspace --no-report --no-fail-fast
 
       # 覆盖率产物（供 coverage-report job 渲染 PR 评论）：测试挂掉时也要导。
       # 只读既有 profraw 生成报告，不重跑测试；--summary-only 去掉 segments 明细
