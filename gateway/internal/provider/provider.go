@@ -45,6 +45,9 @@ type Config struct {
 	ExtraBody         json.RawMessage
 	ImageDelivery     ImageDelivery
 	ImageMaxBytes     *int64
+	// OnResponse observes each successful response before its body is read.
+	// It runs synchronously with the request context and its streaming flag.
+	OnResponse func(context.Context, Protocol, bool)
 }
 
 const DefaultHTTPConnections = 100
