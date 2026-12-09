@@ -7,6 +7,7 @@
 //! Session-history records (the Message projection from `wing/session/session.py`)
 //! live in [`history`] and decode through `SessionMessage::from_json`.
 
+pub(crate) mod attribution;
 mod client_request;
 mod connect_response;
 mod events;

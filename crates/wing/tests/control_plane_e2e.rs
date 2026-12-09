@@ -2572,11 +2572,6 @@ async fn run_notify_registration_and_its_four_opt_outs() {
         "回答 ask 不得再登记一条同源订阅"
     );
 
-    assert_eq!(
-        body_of(&stub, "/api/session/send")["origin_session_id"],
-        "caller"
-    );
-
     // 4) 没有父会话也没有 `--to`：静默关闭（不是错误）
     let (code, stdout, stderr) = run_wing_with_env(&["run", "-p", "x"], &stub.home, &[]).await;
     assert_eq!(code, 0, "stderr: {stderr}");

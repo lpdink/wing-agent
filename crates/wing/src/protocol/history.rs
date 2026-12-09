@@ -78,11 +78,7 @@ pub struct SessionMessage {
     pub media: Vec<MediaRef>,
     #[serde(default)]
     pub sender: Option<MessageSender>,
-    /// The source session, if known.
-    ///
-    /// Absent = unknown (the user's own shell, an old record, a merged batch of
-    /// mixed senders). The transcript shows it as a label above the bubble; the
-    /// body itself is never modified.
+    /// The source session, if known, independent of the sender kind.
     #[serde(default)]
     pub origin_session_id: Option<String>,
 }

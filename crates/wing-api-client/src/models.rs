@@ -208,8 +208,10 @@ pub struct SendMessageRequest {
     pub tool_call_id: Option<String>,
     /// Who is sending this (`WING_SESSION_ID` inside an agent's shell).
     ///
-    /// The gateway receives this separately from the verbatim content, including
-    /// on targeted feedback replies. An absent value means the caller is unknown.
+    /// A **fact, not a rendering choice**: the body is sent verbatim; the
+    /// gateway stores the field on the message and decides how to tell the
+    /// model (one `[wing] comes from wing session: <sid>` line, prepended at
+    /// request serialization). Absent = "not a wing session" / unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_session_id: Option<String>,
 }

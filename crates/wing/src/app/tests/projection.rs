@@ -1568,7 +1568,7 @@ fn committed_event(origin_request_id: &str, content: &str) -> WingEvent {
         origin_request_ids: vec![origin_request_id.into()],
         content: content.into(),
         media: Vec::new(),
-        sender: Some(crate::protocol::MessageSender::User),
+        sender: None,
         origin_session_id: None,
         meta: event_meta(),
     }
@@ -2927,31 +2927,42 @@ fn a_wake_message_keeps_its_label_through_live_events_and_snapshots() {
     ));
     for app in [&mut live, &mut resumed] {
         assert!(app.chat.pending.is_empty());
-        let frame = drawn_frame(app);
+        let mut terminal = test_terminal(60, 20);
+        draw(app, &mut terminal);
+        let buffer = terminal.backend().buffer();
+        let frame = frame_text(buffer);
         assert_eq!(frame.matches(label).count(), 1, "{frame}");
         assert!(frame.contains("source session settled"), "{frame}");
+        let arrow = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "↳")
+            .unwrap();
+        assert_eq!(arrow.fg, app.palette().dim);
     }
 }
 
 #[test]
-fn a_plain_user_message_carries_no_label() {
+fn an_explicit_user_message_hides_the_source_session_label() {
+    use serde_json::json;
+
     let mut app = test_app();
     app.clear_welcome();
-    app.handle_event(committed_event("req-local", "typed by me"));
-
-    let body = app
-        .chat
-        .cells
-        .iter()
-        .find_map(|cell| match cell.cell() {
-            ChatCell::UserMessage(body) => Some(body.clone()),
-            _ => None,
-        })
-        .expect("committed user cell");
-    assert!(body.origin_session_id.is_none());
+    app.handle_event(user_input_event(
+        "user_message_committed",
+        json!({
+            "message_uuid": "human-message",
+            "origin_request_ids": ["req-local"],
+            "content": "typed by me",
+            "sender": "user",
+            "origin_session_id": "source",
+        }),
+    ));
 
     let drawn = drawn_frame(&mut app);
-    assert!(!drawn.contains("↳ from"), "{drawn}");
+    assert!(drawn.contains("typed by me"), "{drawn}");
+    assert!(!drawn.contains('↳'), "{drawn}");
+    assert!(!drawn.contains("source"), "{drawn}");
 }
 
 /// 真正上屏的一帧（文本形态）：标注行是气泡内容的第一行，所以断言必须读像素化之后的帧。

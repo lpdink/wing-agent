@@ -29,9 +29,9 @@
 //!
 //! A `wing run` issued from a session reports the caller as `origin_session_id`.
 //! Inbox messages carry it as metadata for display and model attribution.
-//! A `--tool-call-id` reply also reports the caller, and the feedback waiter
-//! receives the reply verbatim. The receipt shows the requested prompt and
-//! reports the caller separately (`attribution` in JSON, `attributed:` in text).
+//! A `--tool-call-id` reply reports the caller when the gateway accepts its ID
+//! as a declared origin. Both routes send the prompt verbatim over HTTP. The
+//! receipt reports the declared caller separately from the requested prompt.
 //!
 //! It is a **hint, not a credential**: any client can declare any well-formed
 //! session id, so a receiver should check lineage (`wing ps --parent`,
@@ -53,13 +53,12 @@ use std::process::ExitCode;
 use anyhow::Result;
 use serde::Serialize;
 use wing_api_client::GatewayClient as GatewayApiClient;
-use wing_api_client::models::{
-    AgentOverride, CreateSessionRequest, SendMessageRequest, WakeCreateRequest,
-};
+use wing_api_client::models::{AgentOverride, CreateSessionRequest, WakeCreateRequest};
 
 use super::args::RunArgs;
 use super::common;
 use super::wake;
+use crate::protocol::attribution::origin_requires_escaping;
 
 /// Output of `wing run`.
 #[derive(Serialize)]
@@ -117,14 +116,8 @@ enum NotifyPlan {
     Off(String),
 }
 
-/// `--no-notify` / 定向回答 / 目标解析 → 计划。目标解析为空的隐式缺省是**静默关闭**
-/// （没有父会话可叫，不是错误）。`parent` 是 `WING_SESSION_ID` 的**读回值**（注入以便单测）。
-///
-/// `answering` = 这次调用带着 `--tool-call-id`，即**定向回答一个待答复的 ask**。这种调用
-/// 不登记唤醒：派发时那条触发器仍在武装（ask 从不消耗 done 配额），再登记一次只会让同一个
-/// ask / 同一个收口被投递多次——父会话照两条信封各答一次时，第二次答复已经找不到 waiter，
-/// 会掉进子会话的 inbox 变成一条普通用户消息（凭空多起一轮）。网关侧对同源订阅做的是
-/// 刷新而不是新增，但这里连一次无意义的写都不发，并且**在输出里说明原因**。
+/// Resolve the wake target. A targeted reply uses the subscription already
+/// registered when the task was dispatched.
 fn plan_notify(
     no_notify: bool,
     answering: bool,
@@ -148,18 +141,14 @@ fn plan_notify(
     }
 }
 
-fn plan_send(
-    session_id: String,
-    content: String,
-    tool_call_id: Option<String>,
-    caller: Option<String>,
-) -> SendMessageRequest {
-    SendMessageRequest {
-        session_id,
-        content,
-        tool_call_id,
-        origin_session_id: caller,
+fn plan_feedback_attribution(caller: Option<String>) -> Option<String> {
+    let caller = caller?;
+    // The gateway applies its single-line origin check before routing feedback.
+    if origin_requires_escaping(&caller) {
+        tracing::warn!(caller = ?caller, "caller ID cannot be sent as an origin on this gateway");
+        return None;
     }
+    Some(caller)
 }
 
 /// Entry point for `wing run`.
@@ -293,8 +282,20 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //
     //    Inside an agent's shell the request also reports who is sending
     //    (`origin_session_id`); the prompt itself is sent as given.
-    let request = plan_send(session_id, args.prompt, args.tool_call_id, parent);
-    if let Err(e) = http.send_message_request(&request).await {
+    let attribution = if answering {
+        plan_feedback_attribution(common::feedback_caller_from_env())
+    } else {
+        parent
+    };
+    if let Err(e) = http
+        .send_message(
+            &session_id,
+            &args.prompt,
+            args.tool_call_id,
+            attribution.clone(),
+        )
+        .await
+    {
         // The prompt never went out: drop the registration instead of leaving a
         // trigger that would fire on some later completion nobody asked about.
         //
@@ -316,7 +317,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //    identity comes from the session itself (`model_id` + call name +
     //    provider fact + declared label).
     let (model, model_id, provider, model_display_name, tools_list, tags, info_parent) =
-        match http.get_session_info(&request.session_id).await {
+        match http.get_session_info(&session_id).await {
             Ok(info) => (
                 info.model,
                 info.model_id,
@@ -350,7 +351,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     let parent_session_id = created_parent.or(info_parent);
 
     Ok(RunOutput {
-        session_id: request.session_id,
+        session_id,
         parent_session_id,
         template_name,
         model,
@@ -360,8 +361,8 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         tools: tools_list,
         tags,
         workspace: resolved_workspace,
-        prompt: request.content,
-        attribution: request.origin_session_id,
+        prompt: args.prompt,
+        attribution,
         started_at,
         notify,
         notify_off,
@@ -510,36 +511,19 @@ mod tests {
     }
 
     #[test]
-    fn a_caller_session_reports_itself_as_the_origin() {
-        let request = plan_send(
-            "target".into(),
-            "task".into(),
-            None,
-            Some("20261015-211837-sched".into()),
-        );
-        assert_eq!(
-            request.origin_session_id.as_deref(),
-            Some("20261015-211837-sched")
-        );
-    }
-
-    #[test]
     fn answering_an_ask_reports_origin() {
-        let request = plan_send(
-            "target".into(),
-            "y".into(),
-            Some("call-42".into()),
-            Some("parent-1".into()),
-        );
-        assert_eq!(request.origin_session_id.as_deref(), Some("parent-1"));
-        assert_eq!(request.tool_call_id.as_deref(), Some("call-42"));
-        assert_eq!(request.content, "y");
+        for caller in ["parent-1", " parent-1 ", " ", "会话-🧪"] {
+            let origin = plan_feedback_attribution(Some(caller.into()));
+            assert_eq!(origin.as_deref(), Some(caller));
+        }
     }
 
     #[test]
-    fn a_root_shell_reports_no_origin() {
-        let request = plan_send("target".into(), "task".into(), None, None);
-        assert_eq!(request.origin_session_id, None);
+    fn feedback_origin_follows_the_gateway_single_line_rule() {
+        for caller in ["a\u{200d}b", "a\u{2028}b", "a\u{2029}b", "a\u{85}b"] {
+            assert_eq!(plan_feedback_attribution(Some(caller.into())), None);
+        }
+        assert_eq!(plan_feedback_attribution(None), None);
     }
 
     /// 回执的两个字段各说各的事：`prompt` 是**请求的原文**，声明了谁发的由

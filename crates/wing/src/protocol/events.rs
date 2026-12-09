@@ -1432,8 +1432,8 @@ mod tests {
                 (Some(serde_json::Value::Null), None),
                 (Some(json!("wake")), Some(MessageSender::Wake)),
             ] {
-                if let Some(wire) = wire {
-                    frame["sender"] = wire;
+                if let Some(wire) = &wire {
+                    frame["sender"] = wire.clone();
                 }
                 let event: WingEvent = serde_json::from_value(frame.clone()).unwrap();
                 let sender = match &event {
@@ -1446,7 +1446,7 @@ mod tests {
                 let encoded = serde_json::to_value(event).unwrap();
                 assert_eq!(
                     encoded.get("sender"),
-                    expected.map(|_| json!("wake")).as_ref()
+                    wire.as_ref().filter(|value| !value.is_null())
                 );
             }
         }

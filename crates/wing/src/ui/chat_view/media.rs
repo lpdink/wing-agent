@@ -20,6 +20,7 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
 
+use crate::protocol::attribution::escape_origin;
 use crate::protocol::is_media_id;
 use crate::protocol::{MediaRef, MessageSender};
 use crate::render::markdown::ComposedLines;
@@ -96,8 +97,7 @@ impl UserMessageBody {
             (Some(MessageSender::Mixed), _) => "mixed",
         };
         Some(match origin {
-            // Internal wake delivery preserves the raw session ID on the wire.
-            Some(origin) => format!("{SENDER_ARROW} {kind} from {}", origin.escape_debug()),
+            Some(origin) => format!("{SENDER_ARROW} {kind} from {}", escape_origin(origin)),
             None => format!("{SENDER_ARROW} {kind}"),
         })
     }
@@ -182,7 +182,6 @@ pub(super) fn render_body(
 ) -> ComposedLines {
     if !anchors || !images.is_enabled() {
         let mut lines = plain_lines(&body.label_text(), style);
-        // 发送方标注（`↳ from <sid>`）：一行 dim 小字压在气泡内容之上。
         if let Some(label) = body.sender_label() {
             lines.insert(0, Line::from(Span::styled(label, label_style)));
         }
@@ -337,6 +336,7 @@ mod tests {
     fn sender_labels_show_kind_and_source_session() {
         for (sender, origin, expected) in [
             (Some(MessageSender::User), None, None),
+            (Some(MessageSender::User), Some("source"), None),
             (None, None, None),
             (Some(MessageSender::Agent), None, Some("↳ agent")),
             (Some(MessageSender::Wake), None, Some("↳ wake")),
@@ -345,8 +345,8 @@ mod tests {
             (Some(MessageSender::Mixed), None, Some("↳ mixed")),
             (
                 Some(MessageSender::Wake),
-                Some("agent-\u{2028}\u{202e}\u{85}source"),
-                Some(r"↳ wake from agent-\u{2028}\u{202e}\u{85}source"),
+                Some("agent-\u{2028}\u{202e}\u{85}quo'te\"源"),
+                Some(r#"↳ wake from agent-\u{2028}\u{202e}\u{85}quo'te"源"#),
             ),
         ] {
             let body = UserMessageBody::from("body").with_sender(sender, origin.map(str::to_owned));
