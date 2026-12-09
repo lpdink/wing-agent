@@ -245,8 +245,8 @@ func New(ctx context.Context, options Options) (*App, error) {
 		Origins: origins, Policy: func() httpapi.Policy { return a.state.Load().policy },
 		Shutdown: options.Shutdown, Sessions: a.services.Sessions, HTTPMiddleware: a.serializeSettings,
 		RemoteTools: remoteAdapter, OnWebSocketError: a.metrics.onWebSocketError,
-		OnHTTPRequest: a.metrics.observeHTTP,
-		Terminals:     a.terminal, SessionWorkspace: a.services.SessionWorkspace,
+		OnHTTPRequest: a.metrics.observeHTTP, OnAuthRejection: a.metrics.observeAuthRejection,
+		Terminals: a.terminal, SessionWorkspace: a.services.SessionWorkspace,
 		SessionFiles: a.services.SessionFiles, SessionList: a.services.SessionList,
 		Register: func(router *httpapi.Router) {
 			a.register(router)

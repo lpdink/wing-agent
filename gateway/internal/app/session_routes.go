@@ -360,7 +360,12 @@ func (s *sessionTransport) compact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		httpapi.WriteError(w, sessionError(err))
+		response := sessionError(err)
+		var coded *httpapi.Error
+		if !errors.As(response, &coded) {
+			response = &httpapi.Error{Status: 500, Detail: "compact failed: " + err.Error()}
+		}
+		httpapi.WriteError(w, response)
 		return
 	}
 	httpapi.WriteJSON(w, 200, struct {

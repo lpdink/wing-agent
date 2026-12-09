@@ -216,7 +216,8 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		"session_name": meta.SessionName, "workdir": meta.Workspace, "parent_session_id": meta.ParentSessionID,
 		"last_turn_end": meta.LastTurnEnd, "last_turn_subtype": meta.LastTurnSubtype, "status": snap.Status,
 		"context_stats": map[string]any{"message_count": snap.Stats.MessageCount, "total_tokens": snap.Stats.Tokens},
-		"system_prompt": exec.System.Compose().Text(), "tags": append([]string{}, meta.Tags...),
+		"system_prompt": exec.System.Compose().Text(), "skills_info": snap.SkillsInfo,
+		"tags":     append([]string{}, meta.Tags...),
 		"tag_meta": tagMeta, "usage": usage,
 	})
 }

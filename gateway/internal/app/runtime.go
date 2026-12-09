@@ -39,6 +39,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 		Run:     deps.Metrics.runTurn(runner.Run),
 		OnEvent: deps.Metrics.onEvent, OnEventFanout: deps.Metrics.observeEventFanout,
 		OnMaterialize: deps.Metrics.onMaterialize, OnCompact: deps.Metrics.onCompact, OnEvict: deps.Metrics.onEvict,
+		OnWorkerStall: func(string) { deps.Metrics.registry.RecordError("worker", "undead") },
 		ExpandInput: func(input string) (string, error) {
 			expanded, err := deps.Commands().ExpandInput(input)
 			if err != nil {
