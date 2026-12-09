@@ -1,0 +1,239 @@
+// Package app owns the gateway's configuration and process-scoped services.
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/commands"
+	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
+	"github.com/lpdink/wing-agent/gateway/internal/provider"
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/settings/resourcepath"
+	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
+	"github.com/lpdink/wing-agent/gateway/internal/tools"
+)
+
+// Dependencies are shared by the application's process-scoped services. Config
+// is nil before the first successful assembly. Published snapshots are immutable.
+type Dependencies struct {
+	Config       func() *settings.Config
+	Commands     func() *commands.Registry
+	Providers    *provider.Pool
+	Tools        *tools.Registry
+	Storage      *storage.FileStore
+	SessionsPath string
+	WorkingDir   string
+	DB           *sqlite.DB
+	Logger       *slog.Logger
+}
+
+// Services supplies session transport and application-owned lifecycle callbacks.
+// Start runs after settings are validated and before the app admits traffic.
+// It must clean up any partial initialization on error so setup can retry.
+type Services struct {
+	Sessions        httpapi.Sessions
+	Register        func(*httpapi.Router)
+	Start           func(context.Context, *settings.Config) error
+	ReloadResources func(context.Context, *settings.Config) error
+	Close           func(context.Context) error
+}
+
+type Options struct {
+	WingHome, SessionsPath string
+	Host                   *string
+	Port                   *int
+	Version, Commit        string
+	LogOutput              *os.File
+	Shutdown               func()
+	Services               func(context.Context, Dependencies) Services
+}
+
+type App struct {
+	Endpoint settings.Endpoint
+	version  string
+	docs     *settings.Store
+	path     string
+	cwd      string
+	storeErr error
+	logger   *slog.Logger
+	level    *slog.LevelVar
+	pool     *provider.Pool
+	tools    *tools.Registry
+	db       *sqlite.DB
+	services Services
+	wire     *httpapi.Server
+	server   *http.Server
+
+	changes sync.Mutex
+	state   atomic.Pointer[state]
+}
+
+type state struct {
+	config   *settings.Config
+	commands *commands.Registry
+	policy   httpapi.Policy
+	problems []settings.Problem
+}
+
+func New(ctx context.Context, options Options) (*App, error) {
+	started := time.Now()
+	path, err := settings.ConfigPath(options.WingHome)
+	if err != nil {
+		return nil, err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	boot := settings.Boot(path)
+	endpoint := settings.DefaultEndpoint()
+	if boot.Endpoint != nil {
+		endpoint = *boot.Endpoint
+	}
+	if boot.OK() {
+		gateway := boot.Config.Gateway()
+		endpoint = settings.Endpoint{Host: gateway.Host, Port: gateway.Port}
+	}
+	if options.Host != nil {
+		endpoint.Host = *options.Host
+	}
+	if options.Port != nil {
+		endpoint.Port = *options.Port
+	}
+
+	if options.Version == "" {
+		options.Version = "dev"
+	}
+	if options.LogOutput == nil {
+		options.LogOutput = os.Stderr
+	}
+	level := new(slog.LevelVar)
+	level.Set(slog.LevelWarn)
+	logger := slog.New(slog.NewTextHandler(options.LogOutput, &slog.HandlerOptions{Level: level}))
+	core := filepath.Dir(path)
+	sessionsPath := options.SessionsPath
+	if sessionsPath == "" {
+		sessionsPath = filepath.Join(core, "sessions")
+	}
+	sessionsPath, storeErr := resourcepath.ExpandUser(sessionsPath)
+	var store *storage.FileStore
+	if storeErr == nil {
+		store, storeErr = storage.NewFile(sessionsPath)
+	}
+	if storeErr == nil && !filepath.IsAbs(sessionsPath) {
+		sessionsPath = cwd + string(os.PathSeparator) + sessionsPath
+	}
+
+	registry := tools.NewRegistry()
+	if err := tools.InstallBuiltins(registry); err != nil {
+		return nil, fmt.Errorf("install built-in tools: %w", err)
+	}
+	pool, err := provider.NewPool(nil)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sqlite.Open(ctx, filepath.Join(core, "wing.db"))
+	if err != nil {
+		logger.Error("wing.db disabled", "error", err)
+	}
+	a := &App{Endpoint: endpoint, path: path, version: options.Version, cwd: cwd,
+		docs: settings.NewStore(path), logger: logger, level: level, storeErr: storeErr,
+		pool: pool, tools: registry, db: db}
+	a.setSetup(boot.Problems)
+	if options.Services != nil {
+		a.services = options.Services(ctx, Dependencies{
+			Config:    func() *settings.Config { return a.state.Load().config },
+			Commands:  func() *commands.Registry { return a.state.Load().commands },
+			Providers: pool, Tools: registry, Storage: store, SessionsPath: sessionsPath,
+			WorkingDir: cwd, DB: db, Logger: logger,
+		})
+	}
+	if boot.OK() {
+		result := a.enterOperational(ctx, boot.Config)
+		if !result.OK {
+			boot.Reason = settings.InvalidConfig
+			a.setSetup([]settings.Problem{setupFailure(result)})
+		}
+	}
+	snapshot := a.state.Load()
+	var origins []string
+	if snapshot.config == nil {
+		logger.Warn("gateway started in setup mode", "reason", boot.Reason, "config", path, "detail", snapshot.policy.SetupDetail)
+	} else {
+		origins = snapshot.config.Gateway().CORS.Origins
+	}
+	a.wire = httpapi.New(httpapi.Options{
+		Host: endpoint.Host, Version: options.Version, Commit: options.Commit, Started: started,
+		Origins: origins, Policy: func() httpapi.Policy { return a.state.Load().policy },
+		Shutdown: options.Shutdown, Sessions: a.services.Sessions,
+		Register: func(router *httpapi.Router) {
+			a.register(router)
+			if a.services.Register != nil {
+				a.services.Register(router)
+			}
+		},
+	})
+	a.server = &http.Server{Handler: a.wire, ReadHeaderTimeout: 10 * time.Second}
+	return a, nil
+}
+
+func (a *App) Serve(listener net.Listener) error {
+	a.logger.Info("gateway listening", "address", listener.Addr())
+	err := a.server.Serve(listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func (a *App) Shutdown(ctx context.Context) error {
+	a.wire.Close()
+	err := a.server.Shutdown(ctx)
+	if err != nil {
+		err = errors.Join(err, a.server.Close())
+	}
+	if a.services.Close != nil {
+		err = errors.Join(err, a.services.Close(ctx))
+	}
+	a.pool.Close()
+	return errors.Join(err, a.db.Close())
+}
+
+func (a *App) setSetup(problems []settings.Problem) {
+	lines := []string{fmt.Sprintf("网关处于修复模式（配置不可用，共 %d 条问题）：", len(problems))}
+	for _, problem := range problems[:min(len(problems), 10)] {
+		path := "<document>"
+		if problem.Path != nil {
+			path = *problem.Path
+		}
+		lines = append(lines, "- "+path+": "+problem.Message)
+	}
+	if len(problems) > 10 {
+		lines = append(lines, fmt.Sprintf("……另有 %d 条问题。", len(problems)-10))
+	}
+	lines = append(lines, "运行 `wing` 打开设置面板修复，或 `wing config doctor` 查看详情。")
+	a.state.Store(&state{policy: httpapi.Policy{Setup: true, SetupDetail: strings.Join(lines, "\n")}, problems: problems})
+}
+
+func (a *App) publish(config *settings.Config, registry *commands.Registry) {
+	auth := config.Gateway().Auth
+	keys := make([]httpapi.APIKey, 0, len(auth.Keys))
+	for _, key := range auth.Keys {
+		keys = append(keys, httpapi.APIKey{Key: key.Key, Role: key.Role})
+	}
+	a.state.Store(&state{config: config, commands: registry, policy: httpapi.Policy{
+		AuthEnabled: auth.Enabled, Keys: keys,
+	}})
+}
