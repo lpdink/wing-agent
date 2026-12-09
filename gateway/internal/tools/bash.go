@@ -24,9 +24,15 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 	if err := decodeArgs(raw, &args, "command"); err != nil {
 		return Output{}, err
 	}
-	if !inv.Yolo && !inv.BashRules.Allows(args.Command) {
-		if err := confirmBash(ctx, inv, args.Command); err != nil {
+	if !inv.Yolo {
+		allowed, err := inv.BashRules.check(ctx, args.Command)
+		if err != nil {
 			return Output{}, err
+		}
+		if !allowed {
+			if err := confirmBash(ctx, inv, args.Command); err != nil {
+				return Output{}, err
+			}
 		}
 	}
 	budget := time.Duration(min(max(0, args.Timeout), math.MaxInt64/int64(time.Second))) * time.Second
