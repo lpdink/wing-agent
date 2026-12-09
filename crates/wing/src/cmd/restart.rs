@@ -2,8 +2,8 @@
 //!
 //! The scripted `wing stop && wing start` pair, with the two idempotent cases
 //! handled the same way they are on their own: a gateway that is not running
-//! is simply started, and one that is running is shut down first (polling
-//! health until it is gone) before the replacement is spawned and probed.
+//! is simply started, and one that is running stops serving and releases
+//! its data lock before the replacement is spawned and probed.
 //!
 //! **A stop that does not finish is a failed restart, not a warning.** When
 //! the old process is still reachable after the stop window, starting anyway
@@ -36,8 +36,8 @@ struct RestartOutput {
     host: String,
     port: u16,
     /// What the stop half found — `"stopped"` / `"not_running"` /
-    /// `"shutdown_initiated"` (`false`-`ok` case: the old process was still
-    /// reachable after the stop window, so nothing was started).
+    /// `"shutdown_initiated"` (the old gateway was still reachable or held
+    /// its data lock after the stop window).
     stop: &'static str,
 }
 
@@ -106,7 +106,7 @@ fn report_unreplaced(host: String, port: u16, json: bool) -> ExitCode {
     }
     let _ = writeln!(
         std::io::stderr(),
-        "wing restart error: the previous gateway process at ws://{}:{}/ws was still reachable \
+        "wing restart error: the previous gateway process at ws://{}:{}/ws was still reachable or held the data lock \
          after the stop window and no new gateway was started; check `wing status` \
          and retry once it is gone",
         output.host,
