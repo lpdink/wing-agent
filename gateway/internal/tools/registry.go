@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -173,6 +174,16 @@ func (s Snapshot) Refs() []string {
 	refs := make([]string, 0, len(s.ordered))
 	for _, b := range s.ordered {
 		refs = append(refs, b.entry.Ref)
+	}
+	return refs
+}
+
+// RefsByLLMName returns the stored references ordered by effective model name.
+func (s Snapshot) RefsByLLMName() []string {
+	names := slices.Sorted(maps.Keys(s.byName))
+	refs := make([]string, 0, len(names))
+	for _, name := range names {
+		refs = append(refs, s.byName[name].entry.Ref)
 	}
 	return refs
 }

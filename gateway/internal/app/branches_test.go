@@ -39,8 +39,20 @@ func TestRewindBroadcastsSameBranchTargetsAsHTTP(t *testing.T) {
 	}
 
 	gateway.post(t, "rewind", coverageFields{"session_id": id, "target_uuid": "current"})
+	rewind := client.expect(t, "sync_session", "branch_targets", "error")
+	for _, key := range []string{"agent", "name"} {
+		if _, exists := rewind[key]; exists {
+			t.Errorf("rewind sync_session contains %q: %v", key, rewind)
+		}
+	}
 	frame := client.expect(t, "branch_targets", "error")
 	if frame["session_id"] != id || !reflect.DeepEqual(frame["targets"], want) {
 		t.Fatalf("WS branch targets: got %v, want %v", frame, want)
+	}
+
+	reconnected := gateway.socket(t, "branch-targets-reconnected")
+	replay := gateway.subscribe(t, reconnected, id)
+	if replay["agent"] == nil || replay["name"] != "ordinary user target" || !reflect.DeepEqual(replay["messages"], rewind["messages"]) {
+		t.Fatalf("subscription snapshot after rewind: %v", replay)
 	}
 }
