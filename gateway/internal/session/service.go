@@ -49,23 +49,24 @@ type Backend interface {
 // Options supplies process-scoped dependencies. Callbacks run at the owner’s
 // commit point and must enqueue their work without reentering the service.
 type Options struct {
-	File             Backend
-	Logger           *slog.Logger
-	Config           func() *settings.Config
-	Tools            *tools.Registry
-	Run              RunTurn
-	ExpandInput      func(string) (string, error)
-	OnEvent          func(Event)
-	OnMaterialize    func(string, storage.Metadata)
-	OnChange         func(string)
-	OnArchive        func(string)
-	OnArchiveChanged func()
-	Summarize        Summarize
-	OnCompact        func(CompactRequest, Summary)
-	OnWorkerStall    func(string)
-	OnEvict          func(id, reason string)
-	OnEventFanout    func(eventType string, elapsed time.Duration)
-	InterruptWait    time.Duration
+	File                Backend
+	Logger              *slog.Logger
+	Config              func() *settings.Config
+	Tools               *tools.Registry
+	Run                 RunTurn
+	ExpandInput         func(string) (string, error)
+	OnEvent             func(Event)
+	OnMaterialize       func(string, storage.Metadata)
+	OnChange            func(string)
+	OnArchive           func(string)
+	OnArchiveChanged    func()
+	Summarize           Summarize
+	OnCompact           func(CompactRequest, Summary)
+	OnCompactionOutcome func(mode, outcome string)
+	OnWorkerStall       func(string)
+	OnEvict             func(id, reason string)
+	OnEventFanout       func(eventType string, elapsed time.Duration)
+	InterruptWait       time.Duration
 }
 
 // Service owns the registry of loaded sessions and its memory backend.

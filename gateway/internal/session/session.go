@@ -273,7 +273,7 @@ func (s *Session) Attach(ctx context.Context, key string, prepare func(Snapshot)
 			return ErrClosed
 		}
 		if !prepare(st.snapshot(s.id)) {
-			return ErrClosed
+			return invalidf("client not connected")
 		}
 		st.watchers[key] = send
 		delete(st.aliasWatchers, key)
