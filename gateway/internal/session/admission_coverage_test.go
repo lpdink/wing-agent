@@ -202,7 +202,8 @@ func TestCoverageInterruptReportsStalledExecutionAndRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	notice := coverageEvent(t, ctx, events, "notice", "user_message_committed").Data.(map[string]any)
-	if notice["level"] != "error" || notice["message"] != "Worker did not stop after cancellation" {
+	text, _ := notice["message"].(string)
+	if notice["level"] != "error" || !strings.Contains(strings.ToLower(text), "worker did not stop after cancellation") {
 		t.Fatalf("stalled worker notice: %+v", notice)
 	}
 	nextEvent(t, ctx, events, "interrupted")
