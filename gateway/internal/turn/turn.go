@@ -53,8 +53,27 @@ type Truncation struct {
 // Dependencies provides live execution binding and the leased provider call.
 // Generate invokes its frame callback synchronously, as provider.Pool does.
 type Dependencies struct {
-	Resolve  func(context.Context, *session.Turn) (Binding, error)
-	Generate func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error)
+	Resolve       func(context.Context, *session.Turn) (Binding, error)
+	Generate      func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error)
+	BeforeModel   func(context.Context, *session.Turn) error
+	PublishStream func(context.Context, *session.Turn, StreamUpdate) error
+	ObserveCache  func(context.Context, CacheCall) CacheAttribution
+	ObserveRetry  func(context.Context, provider.Retry)
+}
+
+// StreamUpdate identifies the exact snapshot cut associated with these live
+// events. Pending tools remain outside the assistant's durable block list.
+type StreamUpdate struct {
+	Blocks  []conversation.Block
+	Pending []provider.PendingTool
+	Events  []session.Event
+}
+
+func (r *Runner) publishStream(ctx context.Context, active *session.Turn, update StreamUpdate) error {
+	if r.deps.PublishStream != nil {
+		return r.deps.PublishStream(ctx, active, update)
+	}
+	return active.EmitBlocks(ctx, update.Blocks, update.Events...)
 }
 
 type Runner struct{ deps Dependencies }
@@ -112,20 +131,23 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		result.Rounds++
 		if len(calls) != 0 {
 			binding, err = r.deps.Resolve(ctx, active)
 			if err != nil {
 				return err
 			}
-			if binding.Steer && (binding.MaxTurns == nil || result.Rounds < *binding.MaxTurns) {
+			if binding.Steer && (binding.MaxTurns == nil || result.Rounds+1 < *binding.MaxTurns) {
 				if _, err := active.Steer(ctx); err != nil {
 					return err
 				}
 			}
 		}
-		if err := contextStats(ctx, active, binding.Limits); err != nil || len(calls) == 0 {
+		if err := contextStats(ctx, active, binding.Limits); err != nil {
 			return err
+		}
+		result.Rounds++
+		if len(calls) == 0 {
+			return nil
 		}
 	}
 }
