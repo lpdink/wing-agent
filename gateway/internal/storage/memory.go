@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -117,17 +118,31 @@ func (s *MemoryStore) RequiresRecovery(id string) (bool, error) {
 }
 
 func (s *MemoryStore) ListSummaries() ([]Summary, error) {
-	s.mu.Lock()
-	ids := make([]string, 0, len(s.sessions))
-	for id := range s.sessions {
-		ids = append(ids, id)
-	}
-	s.mu.Unlock()
-	sort.Strings(ids)
-	return s.ReadSummariesForIDs(ids)
+	return s.ReadSummaries(context.Background(), nil)
 }
 
 func (s *MemoryStore) ReadSummariesForIDs(ids []string) ([]Summary, error) {
+	if len(ids) == 0 {
+		return []Summary{}, nil
+	}
+	return s.ReadSummaries(context.Background(), ids)
+}
+
+// ReadSummaries reads all sessions for a nil selection, or only the exact
+// session keys in a non-nil selection.
+func (s *MemoryStore) ReadSummaries(ctx context.Context, ids []string) ([]Summary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ids == nil {
+		s.mu.Lock()
+		ids = make([]string, 0, len(s.sessions))
+		for id := range s.sessions {
+			ids = append(ids, id)
+		}
+		s.mu.Unlock()
+		sort.Strings(ids)
+	}
 	seen := make(map[string]bool, len(ids))
 	summaries := make([]Summary, 0, len(ids))
 	for _, id := range ids {
@@ -135,13 +150,16 @@ func (s *MemoryStore) ReadSummariesForIDs(ids []string) ([]Summary, error) {
 			continue
 		}
 		seen[id] = true
-		item, err := s.ReadSummary(id)
+		item, err := s.readSummary(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		if item != nil {
 			summaries = append(summaries, *item)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return summaries, nil
 }
@@ -152,6 +170,13 @@ func (s *MemoryStore) IsListedSession(id string) (bool, error) {
 }
 
 func (s *MemoryStore) ReadSummary(id string) (*Summary, error) {
+	return s.readSummary(context.Background(), id)
+}
+
+func (s *MemoryStore) readSummary(ctx context.Context, id string) (*Summary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	meta, records, err := s.summaryData(id)
 	if err != nil || (len(meta.Tags) == 0 && len(records) == 0) {
 		return nil, err
@@ -160,6 +185,9 @@ func (s *MemoryStore) ReadSummary(id string) (*Summary, error) {
 	if meta.SessionName == nil || *meta.SessionName == "" {
 		summary.FirstUserMessage = firstUserTitle(func(yield func(json.RawMessage) bool) error {
 			for _, record := range records {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if !yield(record) {
 					break
 				}

@@ -2,10 +2,12 @@ package session
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
@@ -125,25 +127,129 @@ func TestListDeltaUsesExactDirectoryKey(t *testing.T) {
 func TestListSortTimeMatchesSingleRows(t *testing.T) {
 	ctx := testContext(t)
 	service, store := newListService(t, filepath.Join(t.TempDir(), "sessions"))
-	for _, facts := range []struct{ id, stamp string }{
-		{"a", "2025-01-01T00:00:00.000001100Z"},
-		{"b", "2025-01-01T00:00:00.000001900Z"},
-		{"unknown", "bad"},
-		{"before-epoch", "1969-12-31T23:59:59Z"},
-	} {
+	factsByOrder := []struct {
+		id, stamp string
+		key       float64
+	}{
+		{"a", "2025-01-01T00:00:00.000001100Z", 1735689600.000001},
+		{"b", "2025-01-01T00:00:00.000001900Z", 1735689600.000001},
+		{"20010101-000000-recovered", "unparseable", float64(time.Date(2001, 1, 1, 0, 0, 0, 0, time.Local).Unix())},
+		{"unknown", "bad", 0},
+		{"before-epoch", "1969-12-31T23:59:59Z", -1},
+		{"year-one", "0001-01-01T00:00:00Z", -62135596800},
+	}
+	for _, facts := range factsByOrder {
 		if err := store.SaveMetadata(facts.id, storage.Metadata{Tags: []string{"disk"}, LastInteraction: ptr(facts.stamp)}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rows, err := service.List(ctx, ListFilter{})
-	want := []string{"a", "b", "unknown", "before-epoch"}
-	if err != nil || len(rows) != len(want) {
+	if err != nil || len(rows) != len(factsByOrder) {
 		t.Fatalf("full listing: %#v, %v", rows, err)
 	}
-	for index, id := range want {
-		row, err := service.ReadListRow(ctx, id)
+	for index, facts := range factsByOrder {
+		if row := rows[index]; row.ID != facts.id || row.SortTime != facts.key {
+			t.Fatalf("row %d: got %s (%v), want %s (%v)", index, row.ID, row.SortTime, facts.id, facts.key)
+		}
+		row, err := service.ReadListRow(ctx, facts.id)
 		if err != nil || row == nil || !reflect.DeepEqual(*row, rows[index]) {
 			t.Fatalf("row %d: got %#v, want %#v, err %v", index, row, rows[index], err)
 		}
+	}
+}
+
+func TestListEpochUsesFirstLocalOccurrence(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	utc := time.Date(2025, 10, 26, 0, 15, 0, 0, time.UTC)
+	for _, sample := range []struct{ id, stamp string }{
+		{"unused", "2025-10-26T02:15:00.000000"},
+		{"20251026-021500-generated", "invalid timestamp"},
+		{"unused", "2025-10-26T02:15:00+02:00"},
+	} {
+		got, ok := sessionEpoch(sample.id, &sample.stamp, berlin)
+		if !ok || !got.Equal(utc) {
+			t.Fatalf("epoch for %+v: %s (%t), want %s", sample, got, ok, utc)
+		}
+	}
+	offset, ok := sessionEpoch("unused", ptr("2025-10-26T00:30:00Z"), berlin)
+	if !ok || !utc.Before(offset) {
+		t.Fatalf("explicit offset: %s (%t)", offset, ok)
+	}
+}
+
+func TestListPreservesHealthyRowsAlongsideBadHistory(t *testing.T) {
+	ctx := testContext(t)
+	root := filepath.Join(t.TempDir(), "sessions")
+	service, store := newListService(t, root)
+	for _, id := range []string{"a-healthy", "z-loop"} {
+		if _, err := service.Create(ctx, CreateOptions{ID: ptr(id)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("history.jsonl", filepath.Join(root, "z-loop", "history.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMetadata("a-healthy", storage.Metadata{Tags: []string{"kept"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr("memory"), Backend: ptr("memory")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.memory.SaveMetadata("memory", storage.Metadata{Tags: []string{"kept"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, filter := range []ListFilter{{}, {Statuses: []string{"idle"}}} {
+		rows, err := service.List(ctx, filter)
+		if err != nil || len(rows) != 2 || rows[0].ID != "a-healthy" || rows[1].ID != "memory" {
+			t.Fatalf("filter %+v: %#v, %v", filter, rows, err)
+		}
+		for _, want := range rows {
+			got, err := service.ReadListRow(ctx, want.ID)
+			if err != nil || got == nil || !reflect.DeepEqual(*got, want) {
+				t.Fatalf("delta for %s: %#v, %v", want.ID, got, err)
+			}
+		}
+	}
+	if row, err := service.ReadListRow(ctx, "z-loop"); err != nil || row != nil {
+		t.Fatalf("bad delta: %#v, %v", row, err)
+	}
+}
+
+type trackedSummaryStore struct {
+	*storage.FileStore
+	reads int
+}
+
+func (s *trackedSummaryStore) ReadSummaries(ctx context.Context, ids []string) ([]storage.Summary, error) {
+	s.reads++
+	return s.FileStore.ReadSummaries(ctx, ids)
+}
+
+func TestListCancelledColdRequests(t *testing.T) {
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	store, err := storage.NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMetadata("cold", storage.Metadata{Tags: []string{"cold"}}); err != nil {
+		t.Fatal(err)
+	}
+	tracked := &trackedSummaryStore{FileStore: store}
+	cfg := serviceConfig(t)
+	service := NewService(ctx, Options{File: tracked, Config: func() *settings.Config { return cfg }})
+	t.Cleanup(func() { _ = service.Close(context.Background()) })
+	cancel()
+	if rows, err := service.List(ctx, ListFilter{}); !errors.Is(err, context.Canceled) || rows != nil {
+		t.Fatalf("full list: %#v, %v", rows, err)
+	}
+	if row, err := service.ReadListRow(ctx, "cold"); !errors.Is(err, context.Canceled) || row != nil {
+		t.Fatalf("delta: %#v, %v", row, err)
+	}
+	if tracked.reads != 0 {
+		t.Fatalf("canceled reads called storage %d times", tracked.reads)
 	}
 }

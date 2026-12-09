@@ -39,11 +39,14 @@ type Row struct {
 }
 
 type listingBackend interface {
-	ReadSummary(string) (*storage.Summary, error)
-	ReadSummariesForIDs([]string) ([]storage.Summary, error)
+	// A nil selection reads the full snapshot; otherwise only exact keys qualify.
+	ReadSummaries(context.Context, []string) ([]storage.Summary, error)
 }
 
 func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for _, status := range filter.Statuses {
 		if !slices.Contains([]string{"idle", "working", "waiting", "inactive"}, status) {
 			return nil, invalidf("invalid session status %q", status)
@@ -69,6 +72,9 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 	seen := make(map[string]bool)
 	owners := s.ownersByID()
 	for _, backend := range []Backend{s.options.File, s.memory} {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var ids []string
 		if activeOnly {
 			for id, owner := range owners {
@@ -80,19 +86,14 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 				continue
 			}
 		}
-		var summaries []storage.Summary
-		if reader, ok := backend.(listingBackend); activeOnly && ok {
-			summaries, err = reader.ReadSummariesForIDs(ids)
-		} else {
-			summaries, err = backend.ListSummaries()
-		}
+		summaries, err := readListSummaries(ctx, backend, ids)
 		if err != nil {
-			if listPathUnavailable(backend, err) {
-				continue
-			}
 			return nil, err
 		}
 		for _, summary := range summaries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			owner := owners[summary.ID]
 			if seen[summary.ID] || (owner != nil && owner.managed.store != backend) {
 				continue
@@ -114,6 +115,9 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 			cmp.Compare(a.ID, b.ID),
 		)
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return rows, nil
 }
 
@@ -128,6 +132,9 @@ func (s *Service) ownersByID() map[string]*Session {
 // ReadListRow projects the exact key reported by a list change notification.
 // An owner shadows the same key in other backends, even when its row is hidden.
 func (s *Service) ReadListRow(ctx context.Context, id string) (*Row, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if storage.ValidateSessionID(id) != nil {
 		return nil, nil
 	}
@@ -139,40 +146,52 @@ func (s *Service) ReadListRow(ctx context.Context, id string) (*Row, error) {
 		backends = []Backend{owner.managed.store}
 	}
 	for _, backend := range backends {
-		// FileStore opens paths using filesystem identity. Require the exact
-		// directory entry so a notification for an alias cannot recreate a row.
-		if backend.Durable() {
-			key, err := backend.ResolveID(id)
-			if listPathUnavailable(backend, err) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			if key != id {
-				continue
-			}
-		}
-		reader, ok := backend.(listingBackend)
-		if !ok {
-			return nil, ErrUnsupported
-		}
-		summary, err := reader.ReadSummary(id)
-		if listPathUnavailable(backend, err) {
-			continue
-		}
+		summaries, err := readListSummaries(ctx, backend, []string{id})
 		if err != nil {
 			return nil, err
 		}
-		if summary != nil {
+		if len(summaries) != 0 {
 			cfg, err := s.config()
 			if err != nil {
 				return nil, err
 			}
-			return listRow(ctx, cfg, *summary, owner)
+			row, err := listRow(ctx, cfg, summaries[0], owner)
+			if cancelErr := ctx.Err(); cancelErr != nil {
+				return nil, cancelErr
+			}
+			return row, err
 		}
 	}
 	return nil, nil
+}
+
+func readListSummaries(ctx context.Context, backend Backend, ids []string) ([]storage.Summary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var rows []storage.Summary
+	var err error
+	if reader, ok := backend.(listingBackend); ok {
+		rows, err = reader.ReadSummaries(ctx, ids)
+	} else {
+		rows, err = backend.ListSummaries()
+		if ids != nil && err == nil {
+			filtered := make([]storage.Summary, 0, len(ids))
+			for _, row := range rows {
+				if slices.Contains(ids, row.ID) {
+					filtered = append(filtered, row)
+				}
+			}
+			rows = filtered
+		}
+	}
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return nil, cancelErr
+	}
+	if listPathUnavailable(backend, err) {
+		return nil, nil
+	}
+	return rows, err
 }
 
 func listPathUnavailable(backend Backend, err error) bool {
@@ -234,8 +253,8 @@ func ModelDisplayName(config *settings.Config, providerName, modelName string) *
 }
 
 func sessionSortTime(id string, interaction *string) float64 {
-	epoch := sessionEpoch(id, interaction)
-	if epoch.IsZero() {
+	epoch, ok := sessionEpoch(id, interaction, time.Local)
+	if !ok {
 		return 0
 	}
 	return float64(epoch.UnixMicro()) / 1e6
@@ -260,22 +279,44 @@ func statusOrder(status string) int {
 	return 0
 }
 
-func sessionEpoch(id string, interaction *string) time.Time {
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
-		if ts, err := time.ParseInLocation(layout, value(interaction), time.Local); err == nil {
-			return ts
+func sessionEpoch(id string, interaction *string, location *time.Location) (time.Time, bool) {
+	if ts, err := time.Parse(time.RFC3339Nano, value(interaction)); err == nil {
+		return ts, true
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+		if ts, err := time.ParseInLocation(layout, value(interaction), location); err == nil {
+			return firstLocalOccurrence(ts), true
 		}
 	}
 	const prefix = "20060102-150405"
 	if len(id) >= len(prefix) {
-		if ts, err := time.ParseInLocation(prefix, id[:len(prefix)], time.Local); err == nil {
-			return ts
+		if ts, err := time.ParseInLocation(prefix, id[:len(prefix)], location); err == nil {
+			return firstLocalOccurrence(ts), true
 		}
 	}
-	return time.Time{}
+	return time.Time{}, false
+}
+
+// Legacy naive timestamps use Python's fold=0 when a clock change repeats a
+// wall time. Go may select the second occurrence depending on the location.
+func firstLocalOccurrence(ts time.Time) time.Time {
+	start, _ := ts.ZoneBounds()
+	if start.IsZero() {
+		return ts
+	}
+	_, offset := ts.Zone()
+	_, previous := start.Add(-time.Nanosecond).Zone()
+	if previous > offset {
+		earlier := ts.Add(-time.Duration(previous-offset) * time.Second)
+		_, earlierOffset := earlier.Zone()
+		if earlierOffset == previous {
+			return earlier
+		}
+	}
+	return ts
 }
 
 func archiveEligible(id string, meta storage.Metadata, cutoff time.Time) bool {
-	activity := sessionEpoch(id, meta.LastInteraction)
-	return !activity.IsZero() && activity.Before(cutoff) && !slices.Contains(meta.Tags, "pin")
+	activity, ok := sessionEpoch(id, meta.LastInteraction, time.Local)
+	return ok && activity.Before(cutoff) && !slices.Contains(meta.Tags, "pin")
 }

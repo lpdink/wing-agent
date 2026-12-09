@@ -1,10 +1,14 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
+	"maps"
 	"os"
+	"slices"
 	"syscall"
 )
 
@@ -124,92 +128,249 @@ func valueMetadata(meta *Metadata) Metadata {
 }
 
 func (s *FileStore) ListSummaries() ([]Summary, error) {
-	return s.readSummaries(nil)
+	return s.ReadSummaries(context.Background(), nil)
 }
 
 // ReadSummariesForIDs matches the stored spelling of each requested ID.
 func (s *FileStore) ReadSummariesForIDs(ids []string) ([]Summary, error) {
-	filters := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		if err := ValidateSessionID(id); err != nil {
-			return nil, err
-		}
-		filters[id] = true
-	}
-	if len(filters) == 0 {
+	if len(ids) == 0 {
 		return []Summary{}, nil
 	}
-	return s.readSummaries(filters)
+	return s.ReadSummaries(context.Background(), ids)
 }
 
-func (s *FileStore) readSummaries(filters map[string]bool) ([]Summary, error) {
-	ids, err := sessionDirs(s.root)
+// ReadSummary looks up the session by its exact directory spelling.
+func (s *FileStore) ReadSummary(id string) (*Summary, error) {
+	rows, err := s.ReadSummaries(context.Background(), []string{id})
+	if len(rows) == 0 || err != nil {
+		return nil, err
+	}
+	return &rows[0], nil
+}
+
+// ReadSummaries reads all sessions for a nil selection, or only the exact
+// directory keys in a non-nil selection. Unavailable entries are skipped.
+func (s *FileStore) ReadSummaries(ctx context.Context, ids []string) ([]Summary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var selection map[string]struct{}
+	if ids != nil {
+		selection = make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			if err := ValidateSessionID(id); err != nil {
+				return nil, err
+			}
+			selection[id] = struct{}{}
+		}
+		if len(selection) == 0 {
+			return []Summary{}, nil
+		}
+	}
+	rootInfo, err := os.Stat(s.root)
+	if errors.Is(err, fs.ErrNotExist) || (err == nil && !rootInfo.IsDir()) {
+		return []Summary{}, ctx.Err()
+	}
 	if err != nil {
 		return nil, err
 	}
-	summaries := make([]Summary, 0, len(ids))
-	for _, id := range ids {
-		if filters != nil && !filters[id] {
-			continue
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		// OpenRoot does not preserve ENOTDIR when the leaf changed type.
+		if now, statErr := os.Stat(s.root); errors.Is(statErr, fs.ErrNotExist) || (statErr == nil && !now.IsDir()) {
+			return []Summary{}, ctx.Err()
 		}
-		summary, err := s.readSummary(id, false)
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+		return nil, err
+	}
+	defer root.Close()
+	entries, err := summaryDirectories(ctx, root, selection)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]Summary, 0, len(entries))
+	for _, id := range slices.Sorted(maps.Keys(entries)) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		row, err := s.readSummary(ctx, root, id, entries[id])
+		if summaryEntryUnavailable(err) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if summary != nil {
-			summaries = append(summaries, *summary)
+		if row != nil {
+			rows = append(rows, *row)
 		}
 	}
-	return summaries, nil
-}
-
-// ReadSummary looks up the session by its exact directory spelling.
-func (s *FileStore) ReadSummary(id string) (*Summary, error) {
-	if err := ValidateSessionID(id); err != nil {
+	if len(rows) == 0 {
+		return rows, ctx.Err()
+	}
+	// A directory handle pins the data, but its name can change while we
+	// read. Compare a fresh exact enumeration before publishing old keys.
+	current, err := summaryDirectories(ctx, root, selection)
+	if err != nil {
 		return nil, err
 	}
-	return s.readSummary(id, true)
+	pinnedRoot, err := root.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	currentRoot, err := os.Stat(s.root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return []Summary{}, ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(pinnedRoot, currentRoot) {
+		return []Summary{}, ctx.Err()
+	}
+	rows = slices.DeleteFunc(rows, func(row Summary) bool {
+		entry := current[row.ID]
+		return entry == nil || !os.SameFile(entries[row.ID], entry)
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
-func (s *FileStore) readSummary(id string, checkSpelling bool) (*Summary, error) {
-	s.layout.RLock()
-	unlock := s.lockCanonical(id)
-	if checkSpelling {
-		real, err := diskName(s.root, id, fs.ModeDir)
-		if err != nil || real != id {
-			unlock()
+func summaryEntryUnavailable(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) ||
+		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP)
+}
+
+func summaryDirectories(ctx context.Context, root *os.Root, selection map[string]struct{}) (map[string]fs.FileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	entries := make(map[string]fs.FileInfo)
+	for {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		batch, err := dir.Readdirnames(128)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		for _, id := range batch {
+			if _, selected := selection[id]; selection != nil && !selected {
+				continue
+			}
+			if !validName(id) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			info, err := root.Lstat(id)
+			if summaryEntryUnavailable(err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if info.IsDir() {
+				entries[id] = info
+			}
+		}
+		if errors.Is(err, io.EOF) || (selection != nil && len(entries) == len(selection)) {
+			return entries, ctx.Err()
+		}
 	}
-	summary, file, size, err := s.summarySnapshot(id)
+}
+
+func (s *FileStore) readSummary(ctx context.Context, root *os.Root, id string, entry fs.FileInfo) (*Summary, error) {
+	s.layout.RLock()
+	unlock := s.lockCanonical(id)
+	summary, file, size, err := s.summarySnapshot(ctx, root, id, entry)
 	unlock()
 	if file != nil {
 		defer file.Close()
 		summary.FirstUserMessage = firstUserTitle(func(yield func(json.RawMessage) bool) error {
-			return scanHistory(file, size, yield)
+			return scanHistory(summaryReader{ctx, file}, size, yield)
 		})
+	}
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return nil, cancelErr
 	}
 	return summary, err
 }
 
-func (s *FileStore) summarySnapshot(id string) (*Summary, *os.File, int64, error) {
-	dir := pathIn(s.root, id)
-	directory, err := realDirectory(dir)
-	if err != nil || !directory {
+func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id string, entry fs.FileInfo) (*Summary, *os.File, int64, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, nil, 0, err
 	}
-	meta := valueMetadata(loadMetadata(dir))
-	listed, err := isListed(dir, meta)
-	if err != nil || !listed {
+	dir, err := root.OpenRoot(id)
+	if err != nil {
+		current, statErr := root.Lstat(id)
+		if summaryEntryUnavailable(statErr) || (statErr == nil && !os.SameFile(entry, current)) {
+			return nil, nil, 0, nil
+		}
 		return nil, nil, 0, err
+	}
+	defer dir.Close()
+	info, err := dir.Stat(".")
+	if err != nil || !os.SameFile(entry, info) {
+		return nil, nil, 0, err
+	}
+	data, err := readSummaryMetadata(ctx, dir)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, 0, err
+	}
+	meta := valueMetadata(metadataFromRead(pathIn(dir.Name(), metadataFile), data, err))
+	if len(meta.Tags) == 0 {
+		history, err := dir.Lstat(historyFile)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if history.Mode()&fs.ModeSymlink != 0 {
+			if _, err := dir.Stat(historyFile); err != nil {
+				return nil, nil, 0, nil
+			}
+		}
 	}
 	summary := &Summary{ID: id, Metadata: meta}
 	if meta.SessionName != nil && *meta.SessionName != "" {
 		return summary, nil, 0, nil
 	}
-	file, size, _ := s.historySnapshot(s.root, id, true)
+	offset, recovering := s.confirmedOffset(id)
+	file, size, _ := s.openHistorySnapshot(id, offset, recovering, func() (*os.File, error) {
+		return dir.OpenFile(historyFile, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	})
 	return summary, file, size, nil
+}
+
+func readSummaryMetadata(ctx context.Context, dir *os.Root) ([]byte, error) {
+	file, err := dir.OpenFile(metadataFile, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fs.ErrInvalid
+	}
+	return io.ReadAll(summaryReader{ctx, file})
+}
+
+type summaryReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r summaryReader) Read(data []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(data)
 }
