@@ -197,6 +197,17 @@ func jsonInteger(raw json.RawMessage) (int64, bool) {
 	return 0, false
 }
 
+// exactJSONInteger also accepts decimal JSON integers beyond int64. The
+// bounded decoder handles the same legacy coercions for small values.
+func exactJSONInteger(raw json.RawMessage) (json.Number, bool) {
+	raw = bytes.TrimSpace(raw)
+	if count, ok := jsonInteger(raw); ok {
+		return exactTokenCount(count, ""), true
+	}
+	_, overflow := tokenCount(json.Number(raw))
+	return overflow, overflow != ""
+}
+
 func jsonBool(raw json.RawMessage) (bool, bool) {
 	text := string(raw)
 	if strings.HasPrefix(text, `"`) {

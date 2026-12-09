@@ -65,12 +65,12 @@ func DecodePendingCompact(data []byte) (PendingCompact, error) {
 
 func EncodePendingCompact(pending PendingCompact) ([]byte, error) {
 	type diskUsage struct {
-		Usage
+		usageRecord
 		StopReason *string `json:"stop_reason"`
 	}
 	var usage *diskUsage
-	if pending.Usage != nil {
-		usage = &diskUsage{Usage: *pending.Usage, StopReason: pending.Usage.StopReason}
+	if record := encodeUsage(pending.Usage); record != nil {
+		usage = &diskUsage{usageRecord: *record, StopReason: record.StopReason}
 	}
 	return json.Marshal(struct {
 		PendingCompact
