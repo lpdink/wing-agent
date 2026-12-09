@@ -77,14 +77,14 @@ func (s *Service) Compact(ctx context.Context, id, instruction string) (CompactR
 }
 
 func (s *Service) admitManualCompact(ctx context.Context, id, instruction string) (*compactOperation, <-chan compactOutcome, error) {
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer release()
-	owner, err := s.hot(id)
+	defer reservation.release()
+	owner, err := reservation.hot()
 	if err == nil {
-		owner, err = s.writableOwner(ctx, owner)
+		owner, err = reservation.writableOwner(ctx, owner)
 	}
 	if err != nil {
 		return nil, nil, err

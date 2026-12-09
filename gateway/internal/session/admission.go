@@ -107,12 +107,12 @@ func (s *Service) ReadWorkspace(ctx context.Context, id string) (*string, error)
 }
 
 func (s *Service) UploadMedia(ctx context.Context, id, name string, data []byte) (conversation.MediaRef, error) {
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return conversation.MediaRef{}, err
 	}
-	defer release()
-	key, store, err := s.resolve(id)
+	defer reservation.release()
+	key, store, err := reservation.target.id, reservation.target.store, reservation.target.err
 	if err != nil {
 		return conversation.MediaRef{}, err
 	}
@@ -139,12 +139,12 @@ func (s *Service) ReadMedia(_ context.Context, id, mediaID string) ([]byte, erro
 }
 
 func (s *Service) UploadFile(ctx context.Context, id, name string, data []byte) (storage.FileRef, error) {
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return storage.FileRef{}, err
 	}
-	defer release()
-	key, store, err := s.resolve(id)
+	defer reservation.release()
+	key, store, err := reservation.target.id, reservation.target.store, reservation.target.err
 	if err != nil {
 		return storage.FileRef{}, err
 	}

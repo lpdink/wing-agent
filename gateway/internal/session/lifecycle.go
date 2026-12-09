@@ -34,12 +34,12 @@ type archiveBackend interface {
 }
 
 func (s *Service) Release(ctx context.Context, id string) (ReleaseResult, error) {
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return ReleaseResult{}, err
 	}
-	defer release()
-	key, _, err := s.resolve(id)
+	defer reservation.release()
+	key, err := reservation.target.id, reservation.target.err
 	owner := s.owner(key)
 	if err == nil && owner != nil {
 		err = s.evict(ctx, owner, "released", time.Time{})
@@ -97,16 +97,16 @@ func (st *state) blocker() string {
 func (s *Service) Archive(ctx context.Context, id string, archived bool) (ArchiveResult, error) {
 	// Keep this key reserved through notifications so a restore cannot
 	// overtake the archive callback. Read-only callbacks can resolve IDs.
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return ArchiveResult{}, err
 	}
-	defer release()
+	defer reservation.release()
 	var result ArchiveResult
 	if archived {
-		result, err = s.archiveReserved(ctx, id, false)
+		result, err = s.archiveReserved(ctx, reservation.target, false)
 	} else {
-		result, err = s.restoreReserved(id)
+		result, err = s.restoreReserved(id, reservation.target)
 	}
 	s.notifyArchive(result)
 	return result, err
@@ -130,8 +130,8 @@ func (s *Service) notifyArchive(result ArchiveResult) {
 	}
 }
 
-func (s *Service) archiveReserved(ctx context.Context, id string, automatic bool) (ArchiveResult, error) {
-	key, store, err := s.resolve(id)
+func (s *Service) archiveReserved(ctx context.Context, target sessionLookup, automatic bool) (ArchiveResult, error) {
+	key, store, err := target.id, target.store, target.err
 	if errors.Is(err, ErrArchived) {
 		return ArchiveResult{Archived: true, Detail: "already archived"}, nil
 	}
@@ -178,31 +178,25 @@ func (s *Service) archiveReserved(ctx context.Context, id string, automatic bool
 	return ArchiveResult{Archived: true, Changed: true, Detail: "archived", changedID: key, evicted: evictedID != ""}, nil
 }
 
-func (s *Service) restoreReserved(id string) (ArchiveResult, error) {
-	if storage.ValidateSessionID(id) != nil {
-		return ArchiveResult{}, notFound(id)
-	}
+func (s *Service) restoreReserved(id string, target sessionLookup) (ArchiveResult, error) {
 	backend, ok := s.options.File.(archiveBackend)
 	if !ok {
 		return ArchiveResult{}, ErrUnsupported
 	}
-	archiveKey, err := backend.ResolveArchivedID(id)
-	if err != nil {
-		return ArchiveResult{}, err
-	}
-	live, _, err := s.resolve(id)
-	if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrArchived) {
-		return ArchiveResult{}, err
-	}
-	if live != "" {
+	switch {
+	case target.err == nil:
+		archiveKey, err := backend.ResolveArchivedID(id)
+		if err != nil {
+			return ArchiveResult{}, err
+		}
 		if archiveKey != "" {
 			return ArchiveResult{}, busyf("session %q exists in both live and archive dirs", id)
 		}
 		return ArchiveResult{Detail: "not archived"}, nil
+	case !errors.Is(target.err, ErrArchived):
+		return ArchiveResult{}, target.err
 	}
-	if archiveKey == "" {
-		return ArchiveResult{}, notFound(id)
-	}
+	archiveKey := target.id
 	if err := backend.Unarchive(archiveKey); err != nil {
 		return ArchiveResult{}, busyf("session '%s' could not be moved back from the archive: %s", archiveKey, err)
 	}
@@ -235,7 +229,7 @@ func (s *Service) EvictIdle(ctx context.Context, ttl time.Duration) []string {
 		if ctx.Err() != nil {
 			break
 		}
-		_, release, err := s.reserveSession(ctx, owner.id)
+		reservation, err := s.reserveSession(ctx, owner.id)
 		if err != nil {
 			break
 		}
@@ -245,7 +239,7 @@ func (s *Service) EvictIdle(ctx context.Context, ttl time.Duration) []string {
 			s.notifyEvict(owner.id, "idle")
 			s.notifyChange(owner.id)
 		}
-		release()
+		reservation.release()
 	}
 	return evicted
 }
@@ -294,18 +288,22 @@ func (s *Service) archiveIdleOne(ctx context.Context, id string, cutoff time.Tim
 	if s.owner(id) != nil {
 		return false, nil
 	}
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return false, err
 	}
-	defer release()
-	if s.owner(id) != nil {
+	defer reservation.release()
+	target := reservation.target
+	if target.err != nil {
+		return false, target.err
+	}
+	if s.owner(target.id) != nil {
 		return false, nil
 	}
-	meta, err := s.options.File.LoadMetadata(id)
+	meta, err := target.store.LoadMetadata(target.id)
 	var result ArchiveResult
-	if err == nil && archiveEligible(id, value(meta), cutoff) {
-		result, err = s.archiveReserved(ctx, id, true)
+	if err == nil && archiveEligible(target.id, value(meta), cutoff) {
+		result, err = s.archiveReserved(ctx, target, true)
 	}
 	s.notifyArchive(result)
 	return result.Changed, err

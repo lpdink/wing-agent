@@ -199,11 +199,11 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 		nodes = append(nodes, node)
 	}
 	id := generatedID()
-	_, release, err := s.reserveSession(ctx, id)
+	reservation, err := s.reserveKey(ctx, reservationKey(id))
 	if err != nil {
 		return ForkResult{}, err
 	}
-	defer release()
+	defer reservation.release()
 	if err := s.checkForkID(id, source.backend); err != nil {
 		return ForkResult{}, err
 	}
@@ -229,7 +229,7 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, err
 	}
-	if _, err := s.publishSession(id, source.backend, log, source.metadata, binding, chain, true, false); err != nil {
+	if _, err := reservation.publish(id, source.backend, log, source.metadata, binding, chain, true, false); err != nil {
 		// Close already owns teardown. The complete cold child is committed.
 		log.Seal()
 	}
