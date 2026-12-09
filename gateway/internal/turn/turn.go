@@ -4,6 +4,7 @@ package turn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"time"
 
@@ -110,6 +111,7 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 		if err != nil {
 			return err
 		}
+		message.Timestamp = time.Now().Local().Format("2006-01-02T15:04:05.000000")
 		if text := message.Text(); text != "" {
 			result.Text = text
 		}
@@ -129,6 +131,9 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 			return err
 		}
 		if err := ctx.Err(); err != nil {
+			if len(calls) != 0 {
+				return errors.Join(err, active.ReportContextStats(context.WithoutCancel(ctx)))
+			}
 			return err
 		}
 		if len(calls) != 0 {
@@ -142,7 +147,7 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 				}
 			}
 		}
-		if err := contextStats(ctx, active, binding.Limits); err != nil {
+		if err := active.ReportContextStats(ctx); err != nil {
 			return err
 		}
 		result.Rounds++
@@ -173,29 +178,6 @@ func (binding Binding) call(id string, messages []conversation.Message, stream b
 		Thinking: binding.Thinking, ReasoningEffort: binding.Effort, Media: binding.Media,
 		MediaPolicy: binding.MediaPolicy, Vision: binding.Invocation.Vision, ProbeCache: true, CacheParts: cacheParts,
 	}
-}
-
-func contextStats(ctx context.Context, active *session.Turn, limits *conversation.CompactLimits) error {
-	window, err := active.History(ctx)
-	if err != nil {
-		return err
-	}
-	nodes := make([]conversation.Node, 0, len(window))
-	for _, message := range window {
-		copy := message
-		if len(nodes) > 0 {
-			copy.ParentUUID = nodes[len(nodes)-1].Message.UUID
-		}
-		nodes = append(nodes, conversation.Node{Message: &copy})
-	}
-	stats := conversation.NewChain(nodes).ContextStats()
-	var size int64
-	if limits != nil {
-		size = limits.WindowTokens
-	}
-	return active.Emit(ctx, "context_stats", fields{
-		"message_count": len(window), "total_tokens": stats.Tokens, "context_window_tokens": size,
-	})
 }
 
 func modelWindow(system conversation.SystemPrompt, history []conversation.Message) []conversation.Message {

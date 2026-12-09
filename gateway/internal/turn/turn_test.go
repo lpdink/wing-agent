@@ -20,15 +20,25 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
-type testJournal struct{}
+type testJournal func([]conversation.Message) error
 
-func (testJournal) Append(context.Context, []conversation.Message) error { return nil }
+func (appendBatch testJournal) Append(_ context.Context, messages []conversation.Message) error {
+	if appendBatch == nil {
+		return nil
+	}
+	return appendBatch(messages)
+}
 
 func localSession(t *testing.T, run session.RunTurn, history []conversation.Message) (context.Context, *session.Session, <-chan session.Event) {
 	t.Helper()
+	return localSessionWithJournal(t, run, history, testJournal(nil))
+}
+
+func localSessionWithJournal(t *testing.T, run session.RunTurn, history []conversation.Message, journal session.Journal) (context.Context, *session.Session, <-chan session.Event) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
-	s := session.New(ctx, "turn-fixture", testJournal{}, history, run)
+	s := session.New(ctx, "turn-fixture", journal, history, run)
 	t.Cleanup(func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
 		defer stop()
@@ -131,6 +141,8 @@ func TestProviderToolRoundtrip(t *testing.T) {
 			if err := s.Post(ctx, session.Input{RequestID: "r1", Content: "read it", OriginSessionID: "origin"}); err != nil {
 				t.Fatal(err)
 			}
+			firstAssistant := awaitEvent(t, ctx, events, "assistant_turn").Data.(fields)
+			lastAssistant := awaitEvent(t, ctx, events, "assistant_turn").Data.(fields)
 			result := awaitEvent(t, ctx, events, "done").Data.(session.Result)
 			if result.Err != nil || result.Rounds != 2 || result.Text != "done" || result.Usage.PromptTokens != 20 {
 				t.Fatalf("unexpected turn result: %+v", result)
@@ -138,6 +150,9 @@ func TestProviderToolRoundtrip(t *testing.T) {
 			state, err := s.Snapshot(ctx)
 			if err != nil || len(state.Messages) != 4 {
 				t.Fatalf("unexpected history: %+v (%v)", state, err)
+			}
+			if firstAssistant["ts"] != state.Messages[1].Timestamp || lastAssistant["ts"] != state.Messages[3].Timestamp {
+				t.Fatalf("assistant timestamps differ from confirmed history: %v / %v", firstAssistant["ts"], lastAssistant["ts"])
 			}
 			message := state.Messages[2]
 			if message.Role != conversation.RoleTool || message.ToolCallID != "read-1" || message.ToolSuccess == nil || !*message.ToolSuccess || !strings.Contains(message.Text(), "hello") {
