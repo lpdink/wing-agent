@@ -207,9 +207,9 @@ func (s *sessionTransport) fork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpapi.WriteJSON(w, 200, struct {
-		ID    string  `json:"session_id"`
-		Draft *string `json:"draft"`
-	}{fork.Session.ID, nonemptyString(fork.Draft)})
+		ID    string `json:"session_id"`
+		Draft string `json:"draft"`
+	}{fork.Session.ID, fork.Draft})
 }
 
 func (s *sessionTransport) branches(w http.ResponseWriter, r *http.Request) {
@@ -222,9 +222,17 @@ func (s *sessionTransport) branches(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, sessionError(err))
 		return
 	}
+	type branchTarget struct {
+		conversation.BranchTarget
+		Role conversation.Role `json:"role"`
+	}
+	out := make([]branchTarget, 0, len(targets))
+	for _, target := range targets {
+		out = append(out, branchTarget{target, conversation.RoleUser})
+	}
 	httpapi.WriteJSON(w, 200, struct {
-		Targets []conversation.BranchTarget `json:"targets"`
-	}{targets})
+		Targets []branchTarget `json:"targets"`
+	}{out})
 }
 
 func (s *sessionTransport) rewind(w http.ResponseWriter, r *http.Request) {
