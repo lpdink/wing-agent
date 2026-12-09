@@ -82,3 +82,42 @@ func TestBuiltinDiffTimingAndResultTruncation(t *testing.T) {
 		t.Fatalf("saved full result differs from live output (%v)", err)
 	}
 }
+
+func TestCanceledBashPublishesOnlyStartTiming(t *testing.T) {
+	bound, _ := fixtureTool(t, "Bash")
+	workspace := t.TempDir()
+	runner := New(Dependencies{
+		Resolve: func(context.Context, *session.Turn) (Binding, error) {
+			return Binding{Model: "fixture", Tools: bound, Invocation: tools.Invocation{CWD: workspace, Yolo: true}}, nil
+		},
+		Generate: func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error) {
+			return provider.Result{Final: true, Blocks: []conversation.Block{{
+				Type: conversation.BlockToolUse, ID: "bash", Name: "Bash", Input: json.RawMessage(`{"command":"while :; do sleep 1; done"}`),
+			}}}, nil
+		},
+	})
+	ctx, s, events := localSession(t, runner.Run, nil)
+	if err := s.Post(ctx, session.Input{RequestID: "r1", Content: "start"}); err != nil {
+		t.Fatal(err)
+	}
+	started := awaitEvent(t, ctx, events, "tool_execution_timing").Data.(fields)
+	if started["timing"].(fields)["running"] != true {
+		t.Fatalf("first timing sample was not running: %+v", started)
+	}
+	if err := s.Interrupt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case event := <-events:
+			switch event.Type {
+			case "tool_execution_timing":
+				t.Errorf("canceled process produced a completion sample: %+v", event)
+			case "interrupted":
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}

@@ -69,6 +69,9 @@ func executeTool(ctx context.Context, active *session.Turn, binding Binding, cal
 }
 
 func toolTiming(ctx context.Context, active *session.Turn, id string, timeout, elapsed time.Duration, running bool) {
+	if ctx.Err() != nil {
+		return
+	}
 	_ = active.Emit(ctx, "tool_execution_timing", fields{
 		"tool_call_id": id, "timing": fields{"elapsed_ms": elapsed.Milliseconds(), "running": running, "timeout_secs": timeout.Seconds()},
 	})
