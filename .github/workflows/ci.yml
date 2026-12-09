@@ -25,15 +25,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  resolve-ref:
+    name: Resolve explicit ref
+    if: inputs.ref != ''
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.revision.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Resolve commit
+        id: revision
+        run: printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   python-static:
     name: Python Static Checks
+    needs: resolve-ref
+    if: ${{ !cancelled() && (needs.resolve-ref.result == 'success' || needs.resolve-ref.result == 'skipped') }}
     runs-on: ubuntu-latest
     env:
       UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha || github.sha }}
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -53,6 +71,8 @@ jobs:
 
   python-check:
     name: Python Check
+    needs: resolve-ref
+    if: ${{ !cancelled() && (needs.resolve-ref.result == 'success' || needs.resolve-ref.result == 'skipped') }}
     runs-on: ubuntu-latest
     env:
       # uv run 默认会重新同步并安装显式同步跳过的 wing-cli。
@@ -61,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha || github.sha }}
           fetch-depth: 0
 
       - name: Install ripgrep
@@ -122,6 +142,8 @@ jobs:
 
   probe-check:
     name: Probe Check (${{ matrix.shard || 'all' }})
+    needs: resolve-ref
+    if: ${{ !cancelled() && (needs.resolve-ref.result == 'success' || needs.resolve-ref.result == 'skipped') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -134,7 +156,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha || github.sha }}
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -163,13 +185,15 @@ jobs:
 
   rust-static:
     name: Rust Clippy and Doctests
+    needs: resolve-ref
+    if: ${{ !cancelled() && (needs.resolve-ref.result == 'success' || needs.resolve-ref.result == 'skipped') }}
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha || github.sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -186,10 +210,13 @@ jobs:
         run: cargo clippy -- -D warnings
 
       - name: Cargo doctests
+        if: inputs.ref == ''
         run: cargo test --workspace --doc
 
   rust-check:
     name: Rust Check
+    needs: resolve-ref
+    if: ${{ !cancelled() && (needs.resolve-ref.result == 'success' || needs.resolve-ref.result == 'skipped') }}
     runs-on: ubuntu-latest
     env:
       # 每次都是干净 checkout，增量产物不会跨 run 复用（rust-cache 存缓存前会丢掉
@@ -201,7 +228,7 @@ jobs:
       # fetch-depth: 0 —— 增量覆盖率门禁要算与目标分支的 merge-base（同 python-check）。
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha || github.sha }}
           fetch-depth: 0
 
       - name: Install Rust toolchain
@@ -216,10 +243,11 @@ jobs:
       - name: Install coverage and test tools
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov,cargo-nextest
+          tool: ${{ inputs.ref == '' && 'cargo-llvm-cov,cargo-nextest' || 'cargo-llvm-cov' }}
 
       # nextest 同时执行多个测试二进制，稳定版 doctest 走 rust-static。
       - name: Cargo nextest (instrumented)
+        if: inputs.ref == ''
         id: rust_tests
         run: |
           cargo llvm-cov clean --profraw-only
@@ -230,6 +258,10 @@ jobs:
       - name: Cargo test (instrumented TUI terminal)
         if: ${{ !cancelled() && steps.rust_tests.outcome != 'skipped' }}
         run: cargo llvm-cov --workspace --test tui_event_stream_events --no-report
+
+      - name: Cargo test (instrumented explicit ref)
+        if: inputs.ref != ''
+        run: make test-rust-cov
 
       # 覆盖率产物（供 coverage-report job 渲染 PR 评论）：测试挂掉时也要导。
       # 只读既有 profraw 生成报告，不重跑测试；--summary-only 去掉 segments 明细
@@ -267,7 +299,7 @@ jobs:
     name: Coverage Report
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [python-check, rust-check]
+    needs: [resolve-ref, python-check, rust-check]
     if: >-
       always() && !cancelled() &&
       github.event_name == 'pull_request' &&
@@ -281,7 +313,7 @@ jobs:
       - name: Checkout (scripts only)
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.resolve-ref.outputs.sha || github.sha }}
 
       - name: Download coverage data
         uses: actions/download-artifact@v4

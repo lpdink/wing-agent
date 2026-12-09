@@ -32,6 +32,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -249,6 +250,21 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
     )
 
 
+def read_measurements(
+    directory: Path, head_sha: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    base = json.loads(
+        (directory / "probe-coverage-base.json").read_text(encoding="utf-8")
+    )
+    head = json.loads(
+        (directory / "probe-coverage-head.json").read_text(encoding="utf-8")
+    )
+    if head["sha"] != head_sha or base["head_sha"] != head_sha:
+        raise SystemExit("coverage measurements do not match the checked-out head")
+    require_head(head)
+    return base, head
+
+
 def patch_input(coverage: dict[str, Any], measured_tree: Path) -> dict[str, Any]:
     """把 head 采集路径转成仓库相对路径，供另一 runner 上的 patch 门禁读取。"""
     files: dict[str, Any] = {}
@@ -339,19 +355,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.from_artifacts:
-        base = json.loads(
-            (args.from_artifacts / "probe-coverage-base.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        head = json.loads(
-            (args.from_artifacts / "probe-coverage-head.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        if head["sha"] != head_sha or base["head_sha"] != head_sha:
-            raise SystemExit("coverage measurements do not match the checked-out head")
-        require_head(head)
+        base, head = read_measurements(args.from_artifacts, head_sha)
         base_sha = base["sha"]
         base_ref = base["ref"]
         if base["available"]:
@@ -382,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     status = _run(
         [
             sys.executable,
-            str(head_dir / "scripts" / "ci" / "patch_coverage.py"),
+            str(HERE / "patch_coverage.py"),
             "--lang",
             "python",
             "--coverage",
@@ -496,6 +500,35 @@ def _run_selftest() -> int:
             }
         },
     )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        artifacts = Path(tmp)
+        base_file = artifacts / "probe-coverage-base.json"
+        head_file = artifacts / "probe-coverage-head.json"
+        base_measurement = {
+            "head_sha": "a" * 40,
+            "available": False,
+            "reason": "no coverage",
+        }
+        head_measurement = {
+            "sha": "a" * 40,
+            "available": True,
+            "coverage": {"files": {}},
+        }
+        write_json(base_file, base_measurement)
+        write_json(head_file, head_measurement)
+        check(
+            "read both side artifacts even when the base is unavailable",
+            read_measurements(artifacts, "a" * 40)
+            == (base_measurement, head_measurement),
+        )
+        write_json(base_file, {**base_measurement, "head_sha": "b" * 40})
+        try:
+            read_measurements(artifacts, "a" * 40)
+        except SystemExit as exc:
+            check("reject an artifact for a different head", "do not match" in str(exc))
+        else:
+            check("reject an artifact for a different head", False)
 
     def side(executed: dict[str, list[int]], missing: dict[str, list[int]]) -> dict:
         paths = set(executed) | set(missing)

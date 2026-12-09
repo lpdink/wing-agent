@@ -17,6 +17,8 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -79,3 +81,30 @@ def test_serial_paths_drop_xdist_entirely(tmp_path: Path) -> None:
     ):
         assert worker_count(command) is None, command
         assert "--dist" not in command, command
+
+
+def test_probe_shards_cover_all_collected_cases() -> None:
+    def collect(*options: str) -> list[str]:
+        output = subprocess.check_output(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "libs/wing-probe/",
+                "--collect-only",
+                "-q",
+                *options,
+            ],
+            cwd=REPO_ROOT,
+            text=True,
+            timeout=60,
+        )
+        return [line for line in output.splitlines() if ".py::" in line]
+
+    full = collect()
+    assert full
+    shards = [collect("--probe-shard", f"{index}/4") for index in range(1, 5)]
+    assert all(shards)
+    assert Counter(case for shard in shards for case in shard) == Counter(full)
+    paths = [{case.split("::", 1)[0] for case in shard} for shard in shards]
+    assert len(set().union(*paths)) == sum(map(len, paths))

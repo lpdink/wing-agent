@@ -184,13 +184,17 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout PR head for comparison
+        id: head
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.head_sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       # 编排脚本属于当前 workflow，被测 PR head 可能还没有分侧采集入口。
       - name: Checkout coverage tools
+        id: tools
+        if: ${{ !cancelled() }}
         uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -200,7 +204,7 @@ jobs:
           persist-credentials: false
 
       - name: Download measurements
-        if: needs.measure.result == 'success'
+        if: ${{ !cancelled() && steps.head.outcome == 'success' && steps.tools.outcome == 'success' && needs.measure.result == 'success' }}
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
@@ -210,6 +214,7 @@ jobs:
 
       - name: Compose the comment body
         id: compose
+        if: ${{ !cancelled() }}
         env:
           MEASURE_RESULT: ${{ needs.measure.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -239,18 +244,10 @@ jobs:
           } > comment.md
           echo "measure_failed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Upload comparison payload
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: probe-coverage-ab
-          path: probe-coverage-ab.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 14
-
       - name: Upsert sticky PR comment
-        if: needs.resolve.outputs.pr_number != '' && needs.resolve.outputs.is_fork != 'true'
+        if: >-
+          !cancelled() && steps.tools.outcome == 'success' && steps.compose.outcome == 'success' &&
+          needs.resolve.outputs.pr_number != '' && needs.resolve.outputs.is_fork != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -260,6 +257,16 @@ jobs:
             --pr "${{ needs.resolve.outputs.pr_number }}" \
             --marker '<!-- wing-probe-coverage -->' \
             --body-file comment.md
+
+      - name: Upload comparison payload
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-coverage-ab
+          path: probe-coverage-ab.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
 
       - name: Upload the comment body
         if: always()

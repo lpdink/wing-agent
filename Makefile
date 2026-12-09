@@ -108,8 +108,8 @@ test-python-html:
 PROBE_WORKERS ?= $(shell if [ -n "$(WING_TEST_SERIAL)" ] && [ "$(WING_TEST_SERIAL)" != "0" ]; then echo 1; else n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); w=$$((n + n / 2)); [ "$$w" -gt 32 ] && w=32; echo $$w; fi)
 PROBE_WORKER_ARGS = $(if $(filter 1,$(PROBE_WORKERS)),,--dist loadfile -n $(PROBE_WORKERS))
 
-# probe 的 pytest 命令行：`test-probe` 与 `test-probe-cov` **共用这一份**——采集链路
-# 必须跑与门禁完全相同的场景集与并行度，否则两份读数没有可比性。
+# `test-probe` 与 `test-probe-cov` 共用全量场景集。CI 门禁通过 PROBE_TEST_ARGS
+# 分片执行，集成覆盖率的每个对比侧独立运行全量。
 PROBE_PYTEST_ARGS = libs/wing-probe/ --timeout=120 $(PROBE_WORKER_ARGS)
 
 PROBE_TEST_ARGS ?=
@@ -238,7 +238,7 @@ test-rust:
 	uv run python scripts/test_rust_parallel.py $(RUST_TEST_ARGS)
 
 # Rust 测试（插桩构建；覆盖率产物供上面的增量门禁与 PR 评论复用）。
-# 本地只在需要复现覆盖率问题时才跑；CI 的 rust-check job 走这条。
+# 本地复现覆盖率或 CI 显式检出历史 ref 时走这条。默认 CI 用 nextest 并行跑插桩测试。
 #
 # - cargo-llvm-cov 是 cargo 子命令、不在 Cargo.toml 依赖里：缺失时硬失败 + 安装指引，
 #   不静默退化成裸 `cargo test` —— 那样「跑过了」而门禁没有数据。
