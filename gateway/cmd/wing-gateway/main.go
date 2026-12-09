@@ -112,7 +112,12 @@ func run(args []string) (int, os.Signal) {
 func stop(gateway *app.App) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := gateway.Shutdown(ctx); err != nil {
+	err := gateway.Shutdown(ctx)
+	if err != nil && errors.Is(err, ctx.Err()) {
+		fmt.Fprintln(os.Stderr, "wing-gateway: shutdown grace period expired, waiting for pending work to settle")
+		err = gateway.Shutdown(context.Background())
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "wing-gateway: shutdown:", err)
 	}
 }

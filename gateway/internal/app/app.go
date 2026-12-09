@@ -58,7 +58,10 @@ type Services struct {
 	Register         func(*httpapi.Router)
 	Start            func(context.Context, *settings.Config) error
 	ReloadResources  func(context.Context, *settings.Config) error
-	Close            func(context.Context) error
+	// Drain uses the graceful deadline to cancel unfinished work and joins
+	// its settlement before Close releases session resources.
+	Drain func(context.Context) error
+	Close func(context.Context) error
 }
 
 type Options struct {
@@ -97,6 +100,10 @@ type App struct {
 	changes  sync.Mutex
 	requests requestDrain
 	state    atomic.Pointer[state]
+
+	shutdownOnce sync.Once
+	shutdownDone chan struct{}
+	shutdownErr  error
 }
 
 type state struct {
@@ -190,7 +197,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	}
 	a := &App{Endpoint: endpoint, ctx: ctx, path: path, version: options.Version, cwd: cwd,
 		docs: settings.NewStore(path), logger: logger, logSink: logSink, storeErr: errors.Join(storeErr, logErr),
-		pool: pool, tools: registry, db: db, sessionsPath: sessionsPath, coreLock: coreLock}
+		pool: pool, tools: registry, db: db, sessionsPath: sessionsPath, coreLock: coreLock, shutdownDone: make(chan struct{})}
 	a.setSetup(boot.Problems)
 	a.metrics = a.newMetrics(started, options.Commit, store)
 	createServices := options.Services
@@ -276,35 +283,54 @@ func (a *App) Serve(listener net.Listener) error {
 	return err
 }
 
+// Shutdown starts the one process shutdown and waits up to ctx's deadline.
+// A timed-out caller may join again. The process retains ownership of its
+// dependencies until all work using them has finished.
 func (a *App) Shutdown(ctx context.Context) error {
+	a.shutdownOnce.Do(func() {
+		go func() {
+			a.shutdownErr = a.shutdown(ctx)
+			close(a.shutdownDone)
+		}()
+	})
+	select {
+	case <-a.shutdownDone:
+		return a.shutdownErr
+	case <-ctx.Done():
+		select {
+		case <-a.shutdownDone:
+			return a.shutdownErr
+		default:
+			return ctx.Err()
+		}
+	}
+}
+
+func (a *App) shutdown(grace context.Context) error {
 	drained := a.requests.stop()
 	a.wire.Close()
 	a.terminal.Shutdown()
-	err := a.server.Shutdown(ctx)
+	err := a.server.Shutdown(grace)
 	if err != nil {
+		if errors.Is(err, grace.Err()) {
+			err = nil
+		}
 		err = errors.Join(err, a.server.Close())
 	}
-	if err == nil {
-		select {
-		case <-drained:
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
+	<-drained
+	if a.services.Drain != nil {
+		err = errors.Join(err, a.services.Drain(grace))
 	}
+	settlement := context.WithoutCancel(grace)
 	if a.services.Close != nil {
-		err = errors.Join(err, a.services.Close(ctx))
+		err = errors.Join(err, a.services.Close(settlement))
 	}
 	a.pool.Close()
-	err = errors.Join(err, a.metrics.close(ctx), a.db.Close())
+	err = errors.Join(err, a.metrics.close(settlement), a.db.Close())
 	if a.logSink != nil {
 		err = errors.Join(err, a.logSink.Close())
 	}
-	if err != nil {
-		// A timed-out handler may still hold a storage reference. The process
-		// keeps its locks until exit in that case.
-		return err
-	}
-	return errors.Join(closeDirectory(a.sessionLock), closeDirectory(a.coreLock))
+	return errors.Join(err, closeDirectory(a.sessionLock), closeDirectory(a.coreLock))
 }
 
 func (a *App) setSetup(problems []settings.Problem) {
