@@ -2,10 +2,15 @@ package app
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"sync"
+	"time"
 
+	"github.com/lpdink/wing-agent/gateway/internal/cacheledger"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/media"
+	"github.com/lpdink/wing-agent/gateway/internal/observability/logging"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
@@ -14,10 +19,13 @@ import (
 )
 
 func newServices(ctx context.Context, deps Dependencies) Services {
+	ledger := cacheledger.New(deps.DB, deps.Logger)
 	runner := turn.New(turn.Dependencies{
-		Generate:    deps.Providers.Generate,
-		Resolve:     deps.resolveTurn,
-		BeforeModel: func(ctx context.Context, active *session.Turn) error { return active.PrepareContext(ctx) },
+		ObserveRetry: deps.Metrics.observeRetry,
+		ObserveCache: cacheObserver(ledger),
+		Generate:     deps.Generate,
+		Resolve:      deps.resolveTurn,
+		BeforeModel:  func(ctx context.Context, active *session.Turn) error { return active.PrepareContext(ctx) },
 		PublishStream: func(ctx context.Context, active *session.Turn, update turn.StreamUpdate) error {
 			pending := make([]session.PendingTool, len(update.Pending))
 			for index, tool := range update.Pending {
@@ -26,10 +34,22 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			return active.PublishStream(ctx, update.Blocks, pending, update.Events...)
 		},
 	})
-	service := session.NewService(ctx, session.Options{
-		File: deps.Storage, Config: deps.Config, Tools: deps.Tools, Run: runner.Run,
-		ExpandInput: func(input string) (string, error) { return deps.Commands().ExpandInput(input) },
-		OnChange:    deps.SessionChanged, OnArchiveChanged: deps.ArchiveChanged,
+	service, wakes := newWakeSessionService(ctx, deps, session.Options{
+		File: deps.Storage, Config: deps.Config, Tools: deps.Tools,
+		Run: func(ctx context.Context, active *session.Turn) session.Result {
+			ctx = logging.WithCorrelation(ctx, logging.Correlation{SessionID: active.SessionID(), RequestID: active.RequestID})
+			return runner.Run(ctx, active)
+		},
+		OnEvent: deps.Metrics.onEvent,
+		ExpandInput: func(input string) (string, error) {
+			expanded, err := deps.Commands().ExpandInput(input)
+			if err != nil {
+				deps.Logger.Warn("read registered prompt command", "error", err)
+				return input, nil
+			}
+			return expanded, nil
+		},
+		OnChange: deps.SessionChanged, OnArchiveChanged: deps.ArchiveChanged,
 		Summarize: func(ctx context.Context, request session.CompactRequest) (session.Summary, error) {
 			reply, err := runner.Summarize(ctx, turn.CompactRequest{SessionID: request.SessionID,
 				Binding: deps.turnBinding(request.SessionID, request.Execution), Work: request.Work, Instruction: request.Instruction})
@@ -41,9 +61,24 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 		},
 	})
 	adapter := &sessionTransport{ctx: ctx, service: service, config: deps.Config, keys: make(map[*httpapi.Client]string)}
+	var jobs sessionJobs
 	return Services{
 		Sessions: adapter, SessionWorkspace: adapter.workspace, SessionFiles: adapter, SessionList: adapter,
-		Register: adapter.register, Close: service.Close,
+		Register: func(router *httpapi.Router) {
+			adapter.register(router)
+			wakes.register(router)
+			registerCacheRoutes(router, ledger, service.ResolveSession)
+		},
+		Start: func(ctx context.Context, config *settings.Config) error {
+			wakes.Start(ctx)
+			jobs.start(ctx, config, deps, service)
+			return nil
+		},
+		Close: func(ctx context.Context) error {
+			jobsErr := jobs.stop(ctx)
+			wakeErr := wakes.Stop(ctx)
+			return errors.Join(jobsErr, wakeErr, service.Close(ctx))
+		},
 		ReloadResources: func(ctx context.Context, _ *settings.Config) error { return service.ReloadResources(ctx) },
 	}
 }
@@ -117,4 +152,83 @@ var toolImageCodec = tools.ImageCodec{
 			AppleCgBI: media.IsAppleCgBIPNG(data)}
 	},
 	FormatSize: media.FormatSize, Envelope: media.ImageEnvelope,
+}
+
+// sessionJobs keeps restart-scoped schedules and reads live age thresholds on
+// each tick. Close joins the jobs before the session registry is drained.
+type sessionJobs struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (j *sessionJobs) start(ctx context.Context, config *settings.Config, deps Dependencies, service *session.Service) {
+	ctx, j.cancel = context.WithCancel(ctx)
+	j.done = make(chan struct{})
+	boot := config.Values().Sessions
+	var running sync.WaitGroup
+	running.Go(func() { deps.Metrics.registry.RunHeartbeat(ctx) })
+	running.Go(func() {
+		interval := seconds(boot.Eviction.SweepIntervalSeconds)
+		periodic(ctx, interval, interval, func() {
+			eviction := deps.Config().Values().Sessions.Eviction
+			if eviction.Enabled {
+				for _, id := range service.EvictIdle(ctx, seconds(eviction.IdleTTLSeconds)) {
+					loggerCtx := logging.WithCorrelation(ctx, logging.Correlation{SessionID: id})
+					deps.Logger.DebugContext(loggerCtx, "session evicted", logging.SessionEvicted.Attr())
+				}
+			}
+		})
+	})
+	running.Go(func() {
+		first := true
+		periodic(ctx, seconds(boot.Archive.StartupDelaySeconds), seconds(boot.Archive.SweepIntervalSeconds), func() {
+			if first {
+				first = false
+				if _, err := service.ListArchived(ctx); err != nil && ctx.Err() == nil {
+					deps.Logger.WarnContext(ctx, "reconcile archive index", "error", err)
+				}
+			}
+			idleDays := deps.Config().Values().Sessions.Archive.IdleDays
+			if idleDays <= 0 {
+				return
+			}
+			if _, err := service.ArchiveIdle(ctx, seconds(idleDays*86400)); err != nil && ctx.Err() == nil {
+				deps.Logger.ErrorContext(ctx, "archive stale sessions", "error", err)
+			}
+		})
+	})
+	go func() {
+		running.Wait()
+		close(j.done)
+	}()
+}
+
+func (j *sessionJobs) stop(ctx context.Context) error {
+	if j.cancel == nil {
+		return nil
+	}
+	j.cancel()
+	select {
+	case <-j.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func periodic(ctx context.Context, first, interval time.Duration, run func()) {
+	if interval <= 0 {
+		return
+	}
+	timer := time.NewTimer(first)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			run()
+			timer.Reset(interval)
+		}
+	}
 }

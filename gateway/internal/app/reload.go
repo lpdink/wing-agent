@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -63,8 +64,9 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 	if err == nil {
 		sessionLock, err = lockDirectory(a.sessionsPath, a.coreLock)
 	}
+	var failures map[string]error
 	if err == nil {
-		_, err = a.resetProviders(values)
+		failures, err = a.startProviders(values)
 	}
 	if !result.add("runtime", "", err) {
 		_ = closeDirectory(sessionLock)
@@ -73,8 +75,9 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 	previous := a.state.Load()
 	// Startup work can resolve the candidate configuration while the setup
 	// policy still guards the HTTP and WebSocket front doors.
-	candidate := *previous
-	candidate.config, candidate.commands = config, registry
+	next := a.configuredState(config, registry, failures)
+	candidate := *next
+	candidate.policy, candidate.problems = previous.policy, previous.problems
 	a.state.Store(&candidate)
 	if a.services.Start != nil {
 		err = a.services.Start(a.ctx, config)
@@ -91,7 +94,7 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 		a.logger.Warn(authDetail)
 	}
 	result.add("auth", authDetail, nil)
-	a.publish(config, registry)
+	a.state.Store(next)
 	return result
 }
 
@@ -113,8 +116,12 @@ func (a *App) reload(ctx context.Context, config *settings.Config) reloadResult 
 	result.add("prompt commands", "", err)
 	count, err := a.resetProviders(values)
 	result.add("provider", fmt.Sprintf("rebuilt %d provider(s)", count), err)
+	var failures map[string]error
+	if err != nil {
+		failures = a.state.Load().providerFailures
+	}
 	// Publish the valid config even when one of the independent resource steps fails.
-	a.publish(config, registry)
+	a.state.Store(a.configuredState(config, registry, failures))
 	if wire := a.activeWire.Load(); wire != nil {
 		wire.ResetSessionList()
 	}
@@ -167,6 +174,51 @@ func (a *App) setLogLevel(value string) error {
 }
 
 func (a *App) resetProviders(values settings.Values) (int, error) {
+	configs, err := providerConfigs(values)
+	if err != nil {
+		return 0, err
+	}
+	return a.pool.Reset(configs)
+}
+
+// Startup can serve configuration and session operations when one upstream
+// client cannot be constructed. Subsequent reload still replaces the entire
+// provider pool only after all proposed clients can be constructed.
+func (a *App) startProviders(values settings.Values) (map[string]error, error) {
+	configs, err := providerConfigs(values)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := a.pool.Reset(configs); err == nil {
+		return nil, nil
+	}
+	available := make([]provider.Config, 0, len(configs))
+	failures := make(map[string]error)
+	for _, config := range configs {
+		client, err := provider.New(config)
+		if err != nil {
+			if _, parseErr := url.Parse(config.BaseURL); parseErr != nil {
+				err = fmt.Errorf("InvalidURL: %w", err)
+			}
+			failures[config.Name] = err
+			a.logger.Warn("provider unavailable", "provider", config.Name, "error", err)
+			continue
+		}
+		client.Close()
+		available = append(available, config)
+	}
+	_, err = a.pool.Reset(available)
+	return failures, err
+}
+
+func (a *App) generate(ctx context.Context, name string, call provider.Call, emit func(provider.Frame)) (provider.Result, error) {
+	if err := a.state.Load().providerFailures[name]; err != nil {
+		return provider.Result{}, err
+	}
+	return a.pool.Generate(ctx, name, call, emit)
+}
+
+func providerConfigs(values settings.Values) ([]provider.Config, error) {
 	configs := make([]provider.Config, 0, len(values.Providers))
 	for _, value := range values.Providers {
 		config := provider.DefaultConfig()
@@ -199,13 +251,13 @@ func (a *App) resetProviders(values settings.Values) (int, error) {
 		if len(value.ExtraBody) != 0 {
 			encoded, err := json.Marshal(value.ExtraBody)
 			if err != nil {
-				return 0, fmt.Errorf("provider %q extra body: %w", value.Name, err)
+				return nil, fmt.Errorf("provider %q extra body: %w", value.Name, err)
 			}
 			config.ExtraBody = encoded
 		}
 		configs = append(configs, config)
 	}
-	return a.pool.Reset(configs)
+	return configs, nil
 }
 
 func seconds(value float64) time.Duration { return time.Duration(value * float64(time.Second)) }
