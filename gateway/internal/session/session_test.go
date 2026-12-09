@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+
 	"testing"
 	"time"
 
@@ -178,5 +180,71 @@ func TestUncertainHistoryRefreshesAfterFailureWithoutClaimingDrop(t *testing.T) 
 		if len(refresh.Messages) != 0 || len(refresh.Pending) != 0 || refresh.Status != "idle" {
 			t.Fatalf("unexpected refresh: %+v", refresh)
 		}
+	}
+}
+
+func TestPublishStreamKeepsSnapshotCutAndClearsOnRetryAndInterrupt(t *testing.T) {
+	ctx := testContext(t)
+	journal := appendFunc(func(context.Context, []conversation.Message) error { return nil })
+	active := make(chan *Turn, 1)
+	interrupted := make(chan struct{})
+	finish := make(chan struct{})
+	s := New(ctx, "stream", journal, nil, func(turnContext context.Context, turn *Turn) Result {
+		if err := turn.CommitInput(turnContext); err != nil {
+			return Result{Err: err}
+		}
+		active <- turn
+		<-turnContext.Done()
+		close(interrupted)
+		<-finish
+		return Result{Err: turnContext.Err()}
+	})
+	defer close(finish)
+	events := observe(t, ctx, s, nil)
+	if err := s.Post(ctx, Input{RequestID: "stream", Content: "start"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"delivered", "user_message_queued", "user_message_committed", "user_message_accepted", "turn_started"} {
+		nextEvent(t, ctx, events, kind)
+	}
+	turn := <-active
+	blocks := []conversation.Block{{Type: conversation.BlockText, Text: "checking"}}
+	pending := []PendingTool{{ID: "part", Name: "Bash", ArgsFragment: `{"comm`}}
+	frame := Event{Type: "tool_call_stream", Data: map[string]any{"tool_call_id": "part", "tool_name": "Bash", "args_fragment": `{"comm`}}
+	if err := turn.PublishStream(ctx, blocks, pending, frame); err != nil {
+		t.Fatal(err)
+	}
+	got := nextEvent(t, ctx, events, "tool_call_stream")
+	if got.SessionID != "stream" || got.RequestID != "stream" {
+		t.Fatalf("missing event correlation: %+v", got)
+	}
+	cut, err := s.Snapshot(ctx)
+	if err != nil || len(cut.Uncommitted) != 1 || cut.Uncommitted[0].Text != "checking" || !slices.Equal(cut.UncommittedTools, pending) {
+		t.Fatalf("inconsistent midstream cut: %+v, %v", cut, err)
+	}
+	checkCleared := func() {
+		t.Helper()
+		cut, err := s.Snapshot(ctx)
+		if err != nil || len(cut.Uncommitted) != 0 || len(cut.UncommittedTools) != 0 {
+			t.Fatalf("stream fields survived reset: %+v, %v", cut, err)
+		}
+	}
+	if err := turn.PublishStream(ctx, nil, nil, Event{Type: "notice", Data: "retry"}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, ctx, events, "notice")
+	checkCleared()
+	if err := turn.PublishStream(ctx, blocks, pending, frame); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = s.Interrupt(ctx) }()
+	select {
+	case <-interrupted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	checkCleared()
+	if err := turn.PublishStream(ctx, blocks, pending, frame); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled execution accepted new stream state: %v", err)
 	}
 }

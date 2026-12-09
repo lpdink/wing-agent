@@ -114,6 +114,7 @@ func (s *Session) beginReplacement(ctx context.Context) error {
 		if st.active != nil {
 			st.interrupted = append(st.interrupted, ids)
 			st.interruptQuestions()
+			st.clearUncommitted()
 			st.active.cancel()
 			return st.active.settled, nil
 		}

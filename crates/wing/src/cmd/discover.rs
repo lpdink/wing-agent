@@ -19,7 +19,7 @@ pub fn find_gateway_executable() -> anyhow::Result<PathBuf> {
         anyhow::bail!("$WING_GATEWAY_CMD set to '{cmd}' but not an executable file");
     }
 
-    if let Ok(wing) = std::env::current_exe() {
+    if let Ok(wing) = std::env::current_exe().and_then(|path| path.canonicalize()) {
         let sibling = wing.with_file_name("wing-gateway");
         if is_executable(&sibling) {
             return Ok(sibling);

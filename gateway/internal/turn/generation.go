@@ -13,7 +13,10 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
-func maxTurnsError(limit int) error { return fmt.Errorf("Reached max turns limit: %d", limit) }
+func maxTurnsError(limit int) error {
+	//lint:ignore ST1005 The message is part of the public turn result.
+	return fmt.Errorf("Reached max turns limit: %d", limit)
+}
 
 var (
 	errNoFinal = errors.New("provider did not emit authoritative content_blocks (stream ended without a complete block array)")
@@ -31,9 +34,21 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 	delay := min(3*time.Second, maxDelay)
 	model := binding.Model
 	for attempt := 1; ; attempt++ {
+		if r.deps.BeforeModel != nil {
+			if err := r.deps.BeforeModel(ctx, active); err != nil {
+				return conversation.Message{}, err
+			}
+		}
 		window, err := active.History(ctx)
 		if err != nil {
 			return conversation.Message{}, err
+		}
+		if attempt > 1 || r.deps.BeforeModel != nil {
+			binding, err = r.deps.Resolve(ctx, active)
+			if err != nil {
+				return conversation.Message{}, err
+			}
+			binding.Model = model
 		}
 		stream, err := r.stream(ctx, active, binding, window)
 		message := conversation.Message{Role: conversation.RoleAssistant, Blocks: stream.Blocks, Usage: stream.Usage, StopReason: stream.StopReason}
@@ -66,10 +81,16 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 		if stream.Final {
 			addUsage(&turnResult.Usage, message.Usage)
 		}
-		if err := active.EmitBlocks(ctx, nil); err != nil {
-			return conversation.Message{}, err
+		err = fmt.Errorf("InvalidGenerationError: %w", err)
+		if resetErr := r.publishStream(ctx, active, StreamUpdate{}); resetErr != nil {
+			return conversation.Message{}, resetErr
 		}
+		retry := provider.Retry{Stage: "generation", Attempt: attempt, MaxRetries: policy.MaxRetries, Delay: delay, Err: err}
 		if attempt > policy.MaxRetries {
+			retry.Exhausted, retry.Delay = true, 0
+		}
+		r.observeRetry(ctx, retry)
+		if retry.Exhausted {
 			return conversation.Message{}, err
 		}
 		if err := active.Emit(ctx, "notice", retryEvent("模型生成", attempt, policy.MaxRetries, delay, err)); err != nil {
@@ -83,11 +104,6 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 		case <-timer.C:
 		}
 		delay += min(delay, maxDelay-delay)
-		binding, err = r.deps.Resolve(ctx, active)
-		if err != nil {
-			return conversation.Message{}, err
-		}
-		binding.Model = model
 	}
 }
 
@@ -103,38 +119,63 @@ func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Bindi
 	call := binding.call(active.SessionID(), modelWindow(binding.System, window), true)
 	call.Accumulator = new(provider.Accumulator)
 	started := time.Now()
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var lastUsage *conversation.Usage
+	var lastStop *string
 	var usageAttempt, finalAttempt int
+	var observed bool
 	var emitErr error
-	result, err := r.deps.Generate(ctx, binding.Provider, call, func(frame provider.Frame) {
+	result, err := r.deps.Generate(requestCtx, binding.Provider, call, func(frame provider.Frame) {
 		if emitErr != nil || ctx.Err() != nil {
 			return
 		}
 		if frame.Blocks != nil {
 			finalAttempt = frame.Attempt
 		}
+		if frame.Usage != nil && frame.Usage.StopReason != nil {
+			lastStop = frame.Usage.StopReason
+		}
+		elapsed := time.Since(started)
+		var attribution CacheAttribution
 		if nonzeroUsage(frame.Usage) {
 			lastUsage = frame.Usage
 			usageAttempt = frame.Attempt
+			if !observed {
+				observed = true
+				attribution = r.observeCache(ctx, active.SessionID(), "main", binding, frame.Usage, frame.CacheSegments)
+			}
 		}
-		events := frameEvents(frame, binding.Provider, time.Since(started))
-		if frame.Retry != nil && frame.Retry.Exhausted {
-			// The session terminal path reports the failed generation.
-			return
-		}
-		blocks := call.Accumulator.Snapshot().Blocks
+		var update StreamUpdate
 		if frame.Retry != nil {
-			blocks = nil
+			r.observeRetry(ctx, *frame.Retry)
+			if frame.Retry.Exhausted {
+				return
+			}
+		} else {
+			snapshot := call.Accumulator.Snapshot()
+			update.Blocks, update.Pending = snapshot.Blocks, snapshot.Pending
 		}
-		emitErr = active.EmitBlocks(ctx, blocks, events...)
+		update.Events = frameEvents(frame, binding.Provider, elapsed, attribution)
+		emitErr = r.publishStream(ctx, active, update)
+		if emitErr != nil {
+			cancel()
+		}
 	})
 	if lastUsage != nil {
 		result.Usage = lastUsage
 	} else if !nonzeroUsage(result.Usage) {
 		result.Usage = nil
 	}
-	if err == nil && emitErr == nil && result.Final && finalAttempt != 0 && finalAttempt == usageAttempt {
-		emitErr = active.Emit(ctx, "llm_call_finished", fields{"stop_reason": result.StopReason})
+	if err == nil && emitErr == nil && result.Final && finalAttempt != 0 && finalAttempt == usageAttempt && finalAttempt == result.Attempt {
+		data := fields{}
+		if result.StopReason != nil {
+			data["stop_reason"] = *result.StopReason
+		}
+		emitErr = active.Emit(ctx, "llm_call_finished", data)
+	}
+	if result.StopReason == nil {
+		result.StopReason = lastStop
 	}
 	return result, errors.Join(err, emitErr)
 }

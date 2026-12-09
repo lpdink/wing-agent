@@ -16,6 +16,7 @@ var errCommitInFlight = errors.New("a history append is still in flight")
 // validate the execution identity and publish state transitions.
 type Turn struct {
 	session   *Session
+	context   context.Context
 	inputs    []Input
 	cancel    context.CancelFunc
 	settled   chan struct{}
@@ -223,12 +224,21 @@ func (st *state) observeToolTiming(event Event) {
 
 // EmitBlocks updates the assistant snapshot and emits delta events together.
 func (t *Turn) EmitBlocks(ctx context.Context, blocks []conversation.Block, events ...Event) error {
-	return t.EmitStream(ctx, blocks, nil, events...)
+	return t.PublishStream(ctx, blocks, nil, events...)
 }
 
-// EmitStream commits a single cut of the assistant and in-flight tool stream.
-func (t *Turn) EmitStream(ctx context.Context, blocks []conversation.Block, pending []PendingTool, events ...Event) error {
+// PublishStream commits a single cut of the assistant and in-flight tool stream.
+func (t *Turn) PublishStream(ctx context.Context, blocks []conversation.Block, pending []PendingTool, events ...Event) error {
 	return t.update(ctx, func(st *state) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := t.context.Err(); err != nil {
+			return err
+		}
+		if len(blocks) == 0 && len(pending) == 0 {
+			st.clearUncommitted()
+		}
 		st.uncommitted = slices.Clone(blocks)
 		st.uncommittedTools = slices.Clone(pending)
 		for index := range events {

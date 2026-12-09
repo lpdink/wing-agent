@@ -7,8 +7,8 @@
   ``crates/wing/build.rs`` 解析（env → git → ``crates/wing/build_commit``），manylinux
   的 wheel 在 Docker 里构建，只有文件那一档可用；只挡 ``unknown`` 不够 —— 一个陈旧或
   错写的 commit 同样会静默进 PyPI。
-* ``wing_gateway-*.whl`` —— ``wing/_build_info.py`` 的 ``commit`` 必须非 None（hatch
-  钩子走 env → git，不经容器）。
+* ``wing_gateway-*.whl`` —— 从 wheel 取出 Go 二进制，通过 `/api/health` 校验
+  平台产物的版本与 commit。
 
 这条不变量只能在发布流水线验证：CI 不构建 wheel（manylinux 需要容器，成本太高），
 所以 PR 期由 ``build_meta.rs`` 的单测守三档顺序，发布期由本脚本守真实产物。
@@ -25,12 +25,13 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from email.parser import BytesParser
 from pathlib import Path
+
+from smoke_go_gateway import check_gateway
 
 #: `wing 0.7.0 (a7e7126) built ... [target]` —— 长 `--version` 才带 commit（`-V` 不带）。
 VERSION_LINE = re.compile(r"^wing (\S+) \(([^)]+)\)")
-#: hatch 生成文件里的一行：`commit: str | None = 'a7e7126'`（也可能是 `= None`）
-BUILD_INFO_COMMIT = re.compile(r"^commit: str \| None = (.+)$", re.MULTILINE)
 #: 开发构建的占位版本（`scripts/sync_version.py` 没生效时会原样发出去）。
 PLACEHOLDER_VERSION = "0.0.0"
 
@@ -91,21 +92,23 @@ def check_cli(wheel: Path, want: str) -> None:
             fail(f"{wheel.name}: commit is {commit_field!r}, expected {want!r}")
 
 
-def check_gateway(wheel: Path) -> None:
-    with zipfile.ZipFile(wheel) as archive:
-        try:
-            build_info = archive.read("wing/_build_info.py").decode()
-        except KeyError:
-            fail(f"{wheel.name}: wing/_build_info.py missing")
-
-    match = BUILD_INFO_COMMIT.search(build_info)
-    if match is None:
-        fail(f"{wheel.name}: no commit field in _build_info.py")
-    raw = match.group(1).strip()
-    if raw in {"None", "''", '""'}:
-        fail(f"{wheel.name}: commit not injected ({raw})")
-    commit = raw.strip("'\"")
-    print(f"{wheel.name}: commit={commit}")
+def check_gateway_wheel(wheel: Path, want: str) -> None:
+    with zipfile.ZipFile(wheel) as archive, tempfile.TemporaryDirectory() as tmp:
+        members = [
+            name
+            for name in archive.namelist()
+            if name.endswith(".data/scripts/wing-gateway")
+        ]
+        metadata = [
+            name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+        ]
+        if len(members) != 1 or len(metadata) != 1:
+            fail(f"{wheel.name}: expected one Gateway script and one METADATA file")
+        version = BytesParser().parsebytes(archive.read(metadata[0]))["Version"]
+        binary = Path(tmp) / "wing-gateway"
+        binary.write_bytes(archive.read(members[0]))
+        binary.chmod(0o755)
+        check_gateway(binary, version, want)
 
 
 def main() -> int:
@@ -125,7 +128,7 @@ def main() -> int:
             check_cli(wheel, want)
             checked += 1
         elif wheel.name.startswith("wing_gateway-"):
-            check_gateway(wheel)
+            check_gateway_wheel(wheel, want)
             checked += 1
         else:
             print(f"{wheel.name}: no commit contract, skipped")

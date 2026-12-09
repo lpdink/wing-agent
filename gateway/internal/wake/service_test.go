@@ -2,7 +2,6 @@ package wake
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"io"
 	"log/slog"
@@ -261,7 +260,7 @@ func TestSQLiteDoneTimerRestartAndCancel(t *testing.T) {
 
 func execSQL(t *testing.T, db DB, query string, args ...any) {
 	t.Helper()
-	if err := db.WithTx(t.Context(), 0, func(tx *sql.Tx) error {
+	if err := db.WithTx(t.Context(), 0, func(tx *sqlite.Queries) error {
 		_, err := tx.ExecContext(t.Context(), query, args...)
 		return err
 	}); err != nil {

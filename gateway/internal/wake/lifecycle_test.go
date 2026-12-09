@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 )
 
 type postPort struct {
@@ -198,7 +200,7 @@ func TestExistingV2WakeSurvivesMigrationAndKeepsProvenance(t *testing.T) {
 	if value(r.CreatedBy) != "previous gateway" || r.CreatedAtMS != 1735000000000 || r.State != Active || value(r.RemainingDone) != 1 {
 		t.Fatalf("preexisting row was not preserved %+v", r)
 	}
-	if err := db.WithConn(t.Context(), 0, func(conn *sql.Conn) error {
+	if err := db.WithConn(t.Context(), 0, func(conn *sqlite.Queries) error {
 		var version int
 		if err := conn.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil {
 			return err

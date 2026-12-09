@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 )
 
 const earliestUsageDay = `SELECT MIN(day) FROM (
@@ -55,22 +57,22 @@ const measureColumns = `COUNT(DISTINCT session_id) AS sessions,
 	SUM(cached_tokens) AS cached_tokens, SUM(llm_time_ms) AS llm_time_ms,
 	SUM(tool_time_ms) AS tool_time_ms`
 
-func earliestDay(ctx context.Context, conn *sql.Conn) (*string, error) {
+func earliestDay(ctx context.Context, queries *sqlite.Queries) (*string, error) {
 	var raw any
-	err := conn.QueryRowContext(ctx, earliestUsageDay).Scan(&raw)
+	err := queries.QueryRowContext(ctx, earliestUsageDay).Scan(&raw)
 	return usageText(raw), err
 }
 
-func checkUsageScope(ctx context.Context, conn *sql.Conn, id string) error {
+func checkUsageScope(ctx context.Context, queries *sqlite.Queries, id string) error {
 	var found int
-	err := conn.QueryRowContext(ctx, usageScopeExists, sql.Named("sid", id)).Scan(&found)
+	err := queries.QueryRowContext(ctx, usageScopeExists, sql.Named("sid", id)).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: session not found: %q", ErrUnknownSession, id)
 	}
 	return err
 }
 
-func readUsage(ctx context.Context, conn *sql.Conn, window usageWindow, group GroupBy) (Measures, []usageBucket, error) {
+func readUsage(ctx context.Context, queries *sqlite.Queries, window usageWindow, group GroupBy) (Measures, []usageBucket, error) {
 	predicate := usageFilter
 	// Day boundaries are frozen in ts. The widened epoch envelope lets SQLite
 	// seek by its index even if the write and read time zones differ.
@@ -89,7 +91,7 @@ func readUsage(ctx context.Context, conn *sql.Conn, window usageWindow, group Gr
 	}
 	all := llmFacts + predicate + " UNION ALL " + toolFacts + predicate + " UNION ALL " + userFacts + predicate
 	var raw [10]any
-	if err := conn.QueryRowContext(ctx, "SELECT "+measureColumns+" FROM ("+all+")", args...).Scan(measureTargets(&raw)...); err != nil {
+	if err := queries.QueryRowContext(ctx, "SELECT "+measureColumns+" FROM ("+all+")", args...).Scan(measureTargets(&raw)...); err != nil {
 		return Measures{}, nil, err
 	}
 	totals := readMeasures(raw)
@@ -108,7 +110,7 @@ func readUsage(ctx context.Context, conn *sql.Conn, window usageWindow, group Gr
 			FROM (SELECT session_id, ` + measureColumns + ` FROM (` + all + `) GROUP BY session_id) b
 			LEFT JOIN session_catalog c ON c.session_id = b.session_id`
 	}
-	rows, err := conn.QueryContext(ctx, query, args...)
+	rows, err := queries.QueryContext(ctx, query, args...)
 	if err != nil {
 		return Measures{}, nil, err
 	}

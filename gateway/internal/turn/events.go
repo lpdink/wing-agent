@@ -13,7 +13,7 @@ import (
 
 type fields map[string]any
 
-func frameEvents(frame provider.Frame, providerName string, elapsed time.Duration) []session.Event {
+func frameEvents(frame provider.Frame, providerName string, elapsed time.Duration, cache CacheAttribution) []session.Event {
 	var events []session.Event
 	if frame.Thinking != "" {
 		events = append(events, session.Event{Type: "reasoning", Data: fields{"content": frame.Thinking}})
@@ -27,16 +27,22 @@ func frameEvents(frame provider.Frame, providerName string, elapsed time.Duratio
 		}})
 	}
 	if retry := frame.Retry; retry != nil && !retry.Exhausted {
-		events = append(events, session.Event{Type: "notice", Data: retryEvent("模型 API", retry.Attempt, retry.MaxRetries, retry.Delay, retry.Err)})
+		events = append(events, session.Event{Type: "notice", Data: retryEvent("_generate", retry.Attempt, retry.MaxRetries, retry.Delay, retry.Err)})
 	}
 	if usage := frame.Usage; nonzeroUsage(usage) {
-		events = append(events, session.Event{Type: "llm_call_metrics", Data: fields{
+		data := fields{
 			"model": usage.Model, "provider": providerName, "prompt_tokens": usage.PromptTokens,
 			"completion_tokens": usage.CompletionTokens, "cached_tokens": usage.CachedTokens,
 			"first_chunk_rt_ms": usage.FirstChunkRTMS, "tokens_per_sec": usage.TokensPerSecond,
-			"stop_reason": usage.StopReason, "duration_ms": elapsed.Milliseconds(),
-			"cache_expected_tokens": nil, "cache_verdict": "", "cache_diverged": "",
-		}})
+			"duration_ms": elapsed.Milliseconds(), "cache_verdict": cache.Verdict, "cache_diverged": cache.Diverged,
+		}
+		if usage.StopReason != nil {
+			data["stop_reason"] = *usage.StopReason
+		}
+		if cache.Expected != nil {
+			data["cache_expected_tokens"] = *cache.Expected
+		}
+		events = append(events, session.Event{Type: "llm_call_metrics", Data: data})
 	}
 	return events
 }
@@ -59,15 +65,14 @@ func assistantEvent(message conversation.Message, model string) fields {
 	for _, call := range message.ToolCalls() {
 		blocks = append(blocks, fields{"type": "tool_use", "id": call.ID, "name": call.Name, "input": call.Arguments})
 	}
-	var usage fields
-	if u := message.Usage; u != nil {
-		usage = fields{"input_tokens": u.PromptTokens, "output_tokens": u.CompletionTokens,
-			"cached_tokens": u.CachedTokens}
-	}
-	return fields{
+	data := fields{
 		"uuid": eventID(), "content_blocks": blocks, "ts": time.Now().Local().Format("2006-01-02T15:04:05.000000"),
-		"model": model, "stop_reason": claudeStopReason(message, len(message.ToolCalls()) != 0), "usage": usage,
+		"model": model, "stop_reason": claudeStopReason(message, len(message.ToolCalls()) != 0),
 	}
+	if u := message.Usage; u != nil {
+		data["usage"] = fields{"input_tokens": u.PromptTokens, "output_tokens": u.CompletionTokens, "cached_tokens": u.CachedTokens}
+	}
+	return data
 }
 
 func eventID() string {

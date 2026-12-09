@@ -3,7 +3,6 @@ package observability
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"log/slog"
 	"sync/atomic"
@@ -129,8 +128,8 @@ func (l *Ledger) appendAudit(ctx context.Context, event string, query string, ar
 	if l.db == nil {
 		return
 	}
-	err := l.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, query, args...)
+	err := l.db.WithConn(ctx, 0, func(queries *sqlite.Queries) error {
+		_, err := queries.ExecContext(ctx, query, args...)
 		return err
 	})
 	if err != nil {
