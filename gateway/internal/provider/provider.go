@@ -2,13 +2,15 @@
 package provider
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 )
@@ -21,128 +23,296 @@ const (
 	Anthropic Protocol = "anthropic"
 )
 
-// Config describes one provider connection and its request defaults.
+// Config describes one upstream client. MaxRetries counts retries after the
+// first attempt. A zero MaxRetryDelay allows immediate retries. Settings that
+// specify a null connection limit map to DefaultHTTPConnections.
 type Config struct {
-	Protocol Protocol
-	BaseURL  string
-	APIKey   string
+	Name              string
+	Protocol          Protocol
+	BaseURL           string
+	APIKey            string
+	UserAgentPreset   string
+	AnthropicVersion  string
+	TimeoutFirstChunk time.Duration
+	TimeoutTotal      time.Duration
+	StreamIdleTimeout time.Duration
+	MaxConnections    int
+	MaxRetries        int
+	MaxRetryDelay     time.Duration
+	ExplicitCacheMode *bool
+	ReasoningEffort   string
+	MaxTokens         int64
+	ExtraBody         json.RawMessage
+	ImageDelivery     ImageDelivery
+	ImageMaxBytes     *int64
 }
 
-// Call describes a model invocation.
-type Call struct {
-	Model    string
-	Messages []conversation.Message
-	Stream   bool
+const DefaultHTTPConnections = 100
+
+// DefaultConfig returns defaults for a newly declared provider.
+func DefaultConfig() Config {
+	return Config{
+		Protocol: OpenAI, UserAgentPreset: "qwen-code", AnthropicVersion: "2023-06-01",
+		TimeoutFirstChunk: 300 * time.Second, TimeoutTotal: 600 * time.Second,
+		StreamIdleTimeout: 120 * time.Second, MaxConnections: 2000,
+		MaxRetries: 10, MaxRetryDelay: 180 * time.Second, MaxTokens: 128000,
+	}
 }
 
-// Frame carries an incremental text fragment or an authoritative final array.
+// ToolDelta is a partial argument fragment for the live tool projection.
+type ToolDelta struct {
+	ID           string
+	Name         string
+	ArgsFragment string
+	Final        bool
+}
+
+// PendingTool is the full argument fragment received so far for one tool.
+type PendingTool struct {
+	ID           string
+	Name         string
+	ArgsFragment string
+}
+
+// Frame carries live fragments, completed tool calls, usage, a retry notice,
+// or the authoritative Blocks array. Attempt is one-based.
 type Frame struct {
-	Text   string
-	Blocks []conversation.Block
+	Attempt       int
+	Text          string
+	Thinking      string
+	ToolDeltas    []ToolDelta
+	ToolCalls     []conversation.Block
+	Blocks        []conversation.Block
+	Usage         *conversation.Usage
+	CacheSegments []CacheSegment
+	Retry         *Retry
 }
 
-// Result is the accumulated output, including on interruption.
+// Result snapshots the most recent attempt, even when Generate is interrupted.
+// Final indicates delivery of an authoritative array, which can be empty.
 type Result struct {
-	Blocks []conversation.Block
-	Final  bool
+	Attempt       int
+	Blocks        []conversation.Block
+	Final         bool
+	Pending       []PendingTool
+	Unfinished    int
+	Usage         *conversation.Usage
+	StopReason    *string
+	CacheSegments []CacheSegment
 }
 
-// Min executes isolated calls against one upstream configuration.
+// Retry reports each failed transport attempt, including the exhausted one.
+type Retry struct {
+	Stage      string
+	Attempt    int
+	MaxRetries int
+	Delay      time.Duration
+	Exhausted  bool
+	Err        error
+}
+
+// Min executes model calls against one immutable upstream configuration.
 type Min struct {
-	config Config
-	client *http.Client
+	config        Config
+	explicitCache bool
+	extra         map[string]json.RawMessage
+	endpoint      string
+	headers       http.Header
+	client        *http.Client
+	lifetime      context.Context
+	close         context.CancelCauseFunc
 }
 
 func New(config Config) (*Min, error) {
+	defaults := DefaultConfig()
+	if config.Protocol == "" {
+		config.Protocol = defaults.Protocol
+	}
 	if config.Protocol != OpenAI && config.Protocol != Anthropic {
 		return nil, fmt.Errorf("unknown provider protocol %q", config.Protocol)
 	}
-	return &Min{config: config, client: &http.Client{}}, nil
-}
-
-func (m *Min) Generate(ctx context.Context, call Call, emit func(Frame)) (Result, error) {
-	var result Result
-	anthropic := m.config.Protocol == Anthropic
-	messages := make([]map[string]any, 0, len(call.Messages))
-	for _, msg := range call.Messages {
-		text := ""
-		if msg.Content != nil {
-			text = *msg.Content
+	if config.MaxConnections < 0 || config.MaxRetries < 0 || config.MaxRetryDelay < 0 {
+		return nil, fmt.Errorf("provider connection and retry limits must be nonnegative")
+	}
+	if config.MaxConnections == 0 {
+		config.MaxConnections = defaults.MaxConnections
+	}
+	if config.MaxTokens == 0 {
+		config.MaxTokens = defaults.MaxTokens
+	}
+	if config.TimeoutFirstChunk == 0 {
+		config.TimeoutFirstChunk = defaults.TimeoutFirstChunk
+	}
+	if config.TimeoutTotal == 0 {
+		config.TimeoutTotal = defaults.TimeoutTotal
+	}
+	if config.StreamIdleTimeout == 0 {
+		config.StreamIdleTimeout = defaults.StreamIdleTimeout
+	}
+	if config.AnthropicVersion == "" {
+		config.AnthropicVersion = defaults.AnthropicVersion
+	}
+	if config.UserAgentPreset == "" {
+		config.UserAgentPreset = defaults.UserAgentPreset
+	}
+	if config.ImageDelivery == "" {
+		config.ImageDelivery = Followup
+		if config.Protocol == Anthropic {
+			config.ImageDelivery = Inline
 		}
-		messages = append(messages, map[string]any{"role": msg.Role, "content": text})
 	}
-	body := map[string]any{"model": call.Model, "messages": messages, "stream": call.Stream}
-	path := "/chat/completions"
-	if anthropic {
-		path = "/v1/messages"
-		body["max_tokens"] = 128000
+	if config.ImageDelivery != Inline && config.ImageDelivery != Followup {
+		return nil, fmt.Errorf("unknown image delivery %q", config.ImageDelivery)
 	}
-	encoded, err := json.Marshal(body)
+	config.ImageMaxBytes = copyPointer(config.ImageMaxBytes)
+	endpoint, err := modelEndpoint(config.BaseURL, config.Protocol)
 	if err != nil {
-		return result, err
+		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(m.config.BaseURL, "/")+path, bytes.NewReader(encoded))
-	if err != nil {
-		return result, err
+	extra := make(map[string]json.RawMessage)
+	if len(config.ExtraBody) > 0 {
+		if err := json.Unmarshal(config.ExtraBody, &extra); err != nil {
+			return nil, fmt.Errorf("invalid provider extra body: %w", err)
+		}
+		if extra == nil {
+			return nil, fmt.Errorf("provider extra body must be a JSON object")
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if anthropic {
-		req.Header.Set("x-api-key", m.config.APIKey)
-		req.Header.Set("anthropic-version", "2023-06-01")
+	explicitCache := config.ExplicitCacheMode == nil || *config.ExplicitCacheMode
+	config.ExtraBody = nil
+	config.ExplicitCacheMode = nil
+	headers := make(http.Header)
+	headers.Set("Content-Type", "application/json")
+	headers.Set("Accept", "*/*")
+	if config.Protocol == Anthropic {
+		headers.Set("x-api-key", config.APIKey)
+		headers.Set("anthropic-version", config.AnthropicVersion)
+		headers.Set("User-Agent", "python-httpx/0.28.1")
 	} else {
-		req.Header.Set("Authorization", "Bearer "+m.config.APIKey)
-	}
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return result, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return result, fmt.Errorf("LLM API error %d", resp.StatusCode)
-	}
-	var text strings.Builder
-	scan := bufio.NewScanner(resp.Body)
-	for scan.Scan() {
-		data, ok := strings.CutPrefix(scan.Text(), "data: ")
-		if !ok {
-			continue
+		if err := setUserAgent(headers, config.UserAgentPreset); err != nil {
+			return nil, err
 		}
-		if data == "[DONE]" {
-			break
-		}
-		var event struct {
-			Type    string
-			Delta   struct{ Text string }
-			Choices []struct{ Delta struct{ Content string } }
-		}
-		if json.Unmarshal([]byte(data), &event) != nil {
-			continue
-		}
-		if event.Type == "message_stop" {
-			result.Final = true
-			break
-		}
-		fragment := event.Delta.Text
-		if !anthropic && len(event.Choices) > 0 {
-			fragment = event.Choices[0].Delta.Content
-		}
-		if fragment != "" {
-			text.WriteString(fragment)
-			if emit != nil {
-				emit(Frame{Text: fragment})
+		headers.Set("Authorization", "Bearer "+config.APIKey)
+		for _, name := range []string{"enable_thinking", "preserve_thinking"} {
+			if _, exists := extra[name]; !exists {
+				extra[name] = json.RawMessage(`true`)
 			}
 		}
 	}
-	result.Blocks = []conversation.Block{}
-	if text.Len() > 0 {
-		result.Blocks = append(result.Blocks, conversation.Block{Type: conversation.BlockText, Text: text.String()})
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: fallbackTimeout,
+		MaxConnsPerHost:       config.MaxConnections,
+		MaxIdleConnsPerHost:   min(config.MaxConnections, 20),
+		IdleConnTimeout:       5 * time.Second,
 	}
-	if err := scan.Err(); err != nil {
-		return result, err
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
-	result.Final = result.Final || !anthropic
-	if result.Final && emit != nil {
-		emit(Frame{Blocks: result.Blocks})
+	lifetime, closeClient := context.WithCancelCause(context.Background())
+	return &Min{config: config, explicitCache: explicitCache, extra: extra, endpoint: endpoint, headers: headers, client: client, lifetime: lifetime, close: closeClient}, nil
+}
+
+func modelEndpoint(base string, protocol Protocol) (string, error) {
+	u, err := url.Parse(strings.TrimRight(base, "/"))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("provider base URL must be an HTTP or HTTPS URL")
 	}
-	return result, nil
+	path := "/chat/completions"
+	if protocol == Anthropic {
+		path = "/v1/messages"
+	}
+	// The existing HTTP client joins the endpoint against the raw base target.
+	if u.RawQuery != "" {
+		u.RawQuery = strings.TrimRight(u.RawQuery, "/") + path
+	} else {
+		escaped := strings.TrimRight(u.EscapedPath(), "/") + path
+		u.Path, _ = url.PathUnescape(escaped)
+		u.RawPath = escaped
+	}
+	return u.String(), nil
+}
+
+// Close cancels active requests and releases idle upstream connections.
+func (m *Min) Close() {
+	m.close(ErrClosed)
+	m.client.CloseIdleConnections()
+}
+
+// Generate emits frames synchronously and returns the final or partial result.
+// A clean Anthropic EOF without message_stop returns Final=false and no
+// transport error. The caller owns any retry based on generation validity.
+func (m *Min) Generate(ctx context.Context, call Call, emit func(Frame)) (Result, error) {
+	if emit == nil {
+		emit = func(Frame) {}
+	}
+	if m.lifetime.Err() != nil {
+		m.reportRetry(emit, 1, ErrClosed, 0, true)
+		return Result{}, ErrClosed
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop := context.AfterFunc(m.lifetime, func() { cancel(ErrClosed) })
+	defer stop()
+	if m.lifetime.Err() != nil {
+		cancel(ErrClosed)
+	}
+	acc := call.Accumulator
+	if acc == nil {
+		acc = new(Accumulator)
+	}
+	delay := min(3*time.Second, m.config.MaxRetryDelay)
+	for attempt := 1; ; attempt++ {
+		if err := context.Cause(ctx); err != nil {
+			if attempt == 1 {
+				acc.begin(0, m.config.Protocol, call.Model)
+			}
+			return acc.Snapshot(), err
+		}
+		acc.begin(attempt, m.config.Protocol, call.Model)
+		prepared, err := m.BuildRequest(ctx, call)
+		if err == nil {
+			err = m.exchange(ctx, call.Stream, prepared, acc, emit)
+		}
+		result := acc.Snapshot()
+		if result.Final || err == nil {
+			return result, err
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			return result, cause
+		}
+		if attempt > m.config.MaxRetries {
+			m.reportRetry(emit, attempt, err, 0, true)
+			return result, err
+		}
+		m.reportRetry(emit, attempt, err, delay, false)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return result, context.Cause(ctx)
+		case <-timer.C:
+		}
+		delay += min(delay, m.config.MaxRetryDelay-delay)
+	}
+}
+
+func (m *Min) reportRetry(emit func(Frame), attempt int, err error, delay time.Duration, exhausted bool) {
+	emit(Frame{Attempt: attempt, Retry: &Retry{Stage: "transport", Attempt: attempt, MaxRetries: m.config.MaxRetries, Delay: delay, Exhausted: exhausted, Err: err}})
+}
+
+// ErrClosed marks a call rejected or cancelled by the client lifecycle.
+var ErrClosed = errors.New("provider client has been closed")
+
+func copyPointer[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }

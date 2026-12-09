@@ -1,0 +1,439 @@
+package provider
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"strings"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/media"
+)
+
+type ImageDelivery string
+
+const (
+	Inline   ImageDelivery = "inline"
+	Followup ImageDelivery = "followup"
+)
+
+// MediaAccess is scoped to the calling session. Missing bytes degrade to text.
+type MediaAccess struct {
+	Read func(context.Context, string) ([]byte, error)
+	Path func(context.Context, string) (string, error)
+}
+
+// Call carries an immutable request snapshot for the duration of Generate.
+// Tools are full OpenAI function declarations in caller-provided order. Vision
+// is the capability of the outbound model name in the selected configuration.
+type Call struct {
+	Model           string
+	Messages        []conversation.Message
+	Tools           []json.RawMessage
+	Stream          bool
+	SessionID       string
+	Thinking        *bool
+	ReasoningEffort *string
+	Vision          bool
+	Media           MediaAccess
+	MediaPolicy     *media.Policy
+	ProbeCache      bool
+	CacheParts      []CacheSegment
+	Accumulator     *Accumulator
+}
+
+// PreparedRequest is an upstream request with the optional cache observation.
+type PreparedRequest struct {
+	URL           string
+	Headers       http.Header
+	Body          []byte
+	CacheSegments []CacheSegment
+}
+
+type object map[string]any
+
+func value[T any](ptr *T) (result T) {
+	if ptr != nil {
+		return *ptr
+	}
+	return result
+}
+
+func textPart(text string) object { return object{"type": "text", "text": text} }
+func cacheControl() object        { return object{"type": "ephemeral"} }
+
+// BuildRequest projects one full request, including any session media reads.
+func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, error) {
+	var prepared PreparedRequest
+	messages, system, history := m.projectMessages(ctx, call)
+	if err := ctx.Err(); err != nil {
+		return prepared, err
+	}
+	body := object{"model": call.Model, "messages": messages, "stream": call.Stream}
+	anthropic := m.config.Protocol == Anthropic
+	if anthropic {
+		body["max_tokens"] = m.config.MaxTokens
+		if system != "" {
+			if m.explicitCache {
+				body["system"] = []object{{"type": "text", "text": system, "cache_control": cacheControl()}}
+			} else {
+				body["system"] = system
+			}
+		}
+	} else if call.Stream {
+		body["stream_options"] = object{"include_usage": true}
+	}
+	var toolSegments []CacheSegment
+	if len(call.Tools) > 0 {
+		tools := make([]any, 0, len(call.Tools))
+		for i, raw := range call.Tools {
+			tool, name, err := projectTool(raw, anthropic)
+			if err != nil {
+				return prepared, fmt.Errorf("tool declaration %d: %w", i, err)
+			}
+			tools = append(tools, tool)
+			if call.ProbeCache {
+				toolSegments = objectSegment(toolSegments, "tools:"+name, tool)
+			}
+		}
+		body["tools"] = tools
+	}
+	for key, raw := range m.extra {
+		if _, present := body[key]; !present {
+			body[key] = raw
+		}
+	}
+	headers := m.headers.Clone()
+	if anthropic {
+		var thinking map[string]json.RawMessage
+		_ = json.Unmarshal(m.extra["thinking"], &thinking)
+		var mode string
+		_ = json.Unmarshal(thinking["type"], &mode)
+		if call.Thinking != nil {
+			if thinking == nil {
+				thinking = make(map[string]json.RawMessage)
+			}
+			mode = "disabled"
+			if *call.Thinking {
+				mode = "enabled"
+				if _, ok := thinking["budget_tokens"]; !ok {
+					thinking["budget_tokens"] = json.RawMessage(`4096`)
+				}
+			}
+			thinking["type"] = json.RawMessage(`"` + mode + `"`)
+			body["thinking"] = thinking
+		}
+		if mode == "enabled" {
+			headers.Set("anthropic-beta", "interleaved-thinking-2025-05-14")
+		} else if _, ok := thinking["budget_tokens"]; ok {
+			delete(thinking, "budget_tokens")
+			body["thinking"] = thinking
+		}
+	} else {
+		if call.Thinking != nil {
+			body["enable_thinking"] = *call.Thinking
+		}
+		effort := m.config.ReasoningEffort
+		if call.ReasoningEffort != nil {
+			effort = *call.ReasoningEffort
+		}
+		if effort != "" {
+			body["reasoning_effort"] = effort
+		}
+		if m.explicitCache && call.SessionID != "" {
+			body["prompt_cache_key"] = call.SessionID
+		}
+	}
+	if m.explicitCache {
+		markLastCacheControl(messages)
+	}
+	if call.ProbeCache {
+		var systemWire any = body["system"]
+		if !anthropic {
+			systems := []object{}
+			for _, msg := range messages {
+				if msg["role"] == conversation.RoleSystem {
+					systems = append(systems, msg)
+				}
+			}
+			systemWire = systems
+		}
+		segments := make([]CacheSegment, 0, len(call.CacheParts)+1+len(toolSegments)+len(history))
+		segments = append(segments, call.CacheParts...)
+		segments = objectSegment(segments, "system:wire", systemWire)
+		segments = append(segments, toolSegments...)
+		prepared.CacheSegments = append(segments, history...)
+	}
+	encoded, err := marshalJSON(body)
+	if err != nil {
+		return PreparedRequest{}, err
+	}
+	prepared.URL, prepared.Headers, prepared.Body = m.endpoint, headers, encoded
+	return prepared, nil
+}
+
+func projectTool(raw json.RawMessage, anthropic bool) (any, string, error) {
+	var declaration struct {
+		Function *struct {
+			Name        string
+			Description json.RawMessage
+			Parameters  json.RawMessage
+		}
+	}
+	if err := json.Unmarshal(raw, &declaration); err != nil {
+		return nil, "", err
+	}
+	if declaration.Function == nil {
+		return nil, "", fmt.Errorf("missing function definition")
+	}
+	fn := declaration.Function
+	if !anthropic {
+		return raw, fn.Name, nil
+	}
+	if len(fn.Description) == 0 {
+		fn.Description = json.RawMessage(`""`)
+	}
+	if len(fn.Parameters) == 0 {
+		fn.Parameters = json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	return object{"name": fn.Name, "description": fn.Description, "input_schema": fn.Parameters}, fn.Name, nil
+}
+
+const (
+	followupGuide = "Images read by the preceding tool results are attached below."
+	unavailable   = "(image unavailable: stored image bytes could not be read; re-read the file to attach it again)"
+)
+
+type imageEncoding struct {
+	data string
+	ok   bool
+}
+
+func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object, system string, history []CacheSegment) {
+	policy := media.DefaultPolicy()
+	if call.MediaPolicy != nil {
+		policy = *call.MediaPolicy
+	}
+	plans := media.Plan(call.Messages, policy, call.Vision, m.config.ImageMaxBytes)
+	cache := make(map[string]imageEncoding)
+	messages = make([]object, 0, len(call.Messages))
+	anthropic := m.config.Protocol == Anthropic
+	followup := m.config.ImageDelivery == Followup
+	var pending []object
+	var systems []string
+	appendWire := func(wire object) {
+		if anthropic && len(messages) > 0 {
+			previous := messages[len(messages)-1]
+			if previous["role"] == wire["role"] {
+				previous["content"] = append(previous["content"].([]object), wire["content"].([]object)...)
+				return
+			}
+		}
+		messages = append(messages, wire)
+	}
+	flush := func() {
+		if len(pending) > 0 {
+			appendWire(object{"role": conversation.RoleUser, "content": append([]object{textPart(followupGuide)}, pending...)})
+			pending = nil
+		}
+	}
+	for index, msg := range call.Messages {
+		if ctx.Err() != nil {
+			break
+		}
+		if anthropic && msg.Role == conversation.RoleSystem {
+			if text := value(msg.Content); text != "" {
+				systems = append(systems, text)
+			}
+			continue
+		}
+		if msg.Role != conversation.RoleTool {
+			flush()
+		}
+		var extra []object
+		for len(plans) > 0 && plans[0].MessageIndex == index {
+			plan := plans[0]
+			plans = plans[1:]
+			part, image := projectImage(ctx, call.Media, msg.Role, plan, cache, anthropic)
+			if followup && msg.Role == conversation.RoleTool && image {
+				pending = append(pending, part)
+			} else {
+				extra = append(extra, part)
+			}
+		}
+		var wire object
+		if anthropic {
+			wire = anthropicMessage(msg, extra)
+		} else {
+			wire = openAIMessage(msg, extra)
+		}
+		if wire == nil {
+			continue
+		}
+		if call.ProbeCache && msg.Role != conversation.RoleSystem {
+			id := msg.UUID
+			if id == "" {
+				id = "-"
+			}
+			history = objectSegment(history, "history:"+id+":"+string(msg.Role), wire)
+		}
+		appendWire(wire)
+	}
+	flush()
+	return messages, strings.Join(systems, "\n\n"), history
+}
+
+func projectImage(ctx context.Context, access MediaAccess, role conversation.Role, plan media.Occurrence, cache map[string]imageEncoding, anthropic bool) (object, bool) {
+	id := plan.Ref.ID
+	if plan.DropReason != "" {
+		var path string
+		if plan.DropReason == media.NoVision && role == conversation.RoleUser && access.Path != nil {
+			if found, err := access.Path(ctx, id); err == nil {
+				path = found
+			}
+		}
+		return textPart(media.Placeholder(plan.DropReason, role, path)), false
+	}
+	encoded, found := cache[id]
+	if !found {
+		if access.Read != nil {
+			if data, err := access.Read(ctx, id); err == nil && data != nil {
+				encoded = imageEncoding{data: base64.StdEncoding.EncodeToString(data), ok: true}
+			}
+		}
+		cache[id] = encoded
+	}
+	if !encoded.ok {
+		return textPart(unavailable), false
+	}
+	if anthropic {
+		return object{"type": "image", "source": object{"type": "base64", "media_type": plan.Ref.MIME, "data": encoded.data}}, true
+	}
+	return object{"type": "image_url", "image_url": object{"url": "data:" + plan.Ref.MIME + ";base64," + encoded.data}}, true
+}
+
+func userText(msg conversation.Message) string {
+	text := value(msg.Content)
+	if msg.OriginSessionID != "" {
+		return "[wing] comes from wing session: " + msg.OriginSessionID + "\n\n" + text
+	}
+	return text
+}
+
+func appendText(text string, tail []object) []object {
+	if text == "" {
+		return tail
+	}
+	return append([]object{textPart(text)}, tail...)
+}
+
+func openAIMessage(msg conversation.Message, extra []object) object {
+	wire := object{"role": msg.Role}
+	text := value(msg.Content)
+	if msg.Role == conversation.RoleUser {
+		text = userText(msg)
+	}
+	if msg.Role == conversation.RoleAssistant {
+		var body, thought strings.Builder
+		var tools []object
+		for _, block := range msg.Blocks {
+			switch block.Type {
+			case conversation.BlockText:
+				body.WriteString(block.Text)
+			case conversation.BlockThinking:
+				if !block.Redacted {
+					thought.WriteString(block.Thinking)
+				}
+			case conversation.BlockToolUse:
+				arguments, err := formatJSON(toolInput(block), false)
+				if err != nil {
+					arguments = "{}"
+				}
+				tools = append(tools, object{"type": "function", "id": block.ID, "function": object{"name": block.Name, "arguments": arguments}})
+			}
+		}
+		text = body.String()
+		if thought.Len() != 0 {
+			wire["reasoning_content"] = thought.String()
+		}
+		if len(tools) > 0 {
+			wire["tool_calls"] = tools
+		}
+	}
+	wire["content"] = text
+	if len(extra) > 0 {
+		wire["content"] = appendText(text, extra)
+	}
+	if msg.ToolCallID != "" {
+		wire["tool_call_id"] = msg.ToolCallID
+	}
+	return wire
+}
+
+func anthropicMessage(msg conversation.Message, extra []object) object {
+	var blocks []object
+	role := msg.Role
+	switch role {
+	case conversation.RoleAssistant:
+		for _, block := range msg.Blocks {
+			switch block.Type {
+			case conversation.BlockText:
+				if block.Text != "" {
+					blocks = append(blocks, textPart(block.Text))
+				}
+			case conversation.BlockThinking:
+				if block.Redacted {
+					blocks = append(blocks, object{"type": "redacted_thinking", "data": value(block.Signature)})
+				} else if !zeroInfo(block) {
+					blocks = append(blocks, object{"type": "thinking", "thinking": block.Thinking, "signature": value(block.Signature)})
+				}
+			case conversation.BlockToolUse:
+				blocks = append(blocks, object{"type": "tool_use", "id": block.ID, "name": block.Name, "input": toolInput(block)})
+			}
+		}
+	case conversation.RoleTool:
+		role = conversation.RoleUser
+		var content any = value(msg.Content)
+		if len(extra) > 0 {
+			content = appendText(value(msg.Content), extra)
+		}
+		blocks = []object{{"type": "tool_result", "tool_use_id": msg.ToolCallID, "content": content}}
+	case conversation.RoleUser:
+		blocks = appendText(userText(msg), extra)
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	return object{"role": role, "content": blocks}
+}
+
+func toolInput(block conversation.Block) json.RawMessage {
+	if len(block.Input) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	return block.Input
+}
+
+func markLastCacheControl(messages []object) {
+	if len(messages) == 0 {
+		return
+	}
+	last := messages[len(messages)-1]
+	if text, ok := last["content"].(string); ok {
+		last["content"] = []object{textPart(text)}
+	}
+	blocks, _ := last["content"].([]object)
+	for i := len(blocks) - 1; i >= 0; i-- {
+		part := blocks[i]
+		if part["type"] == "image" || part["type"] == "image_url" {
+			continue
+		}
+		marked := maps.Clone(part)
+		marked["cache_control"] = cacheControl()
+		blocks[i] = marked
+		return
+	}
+}
