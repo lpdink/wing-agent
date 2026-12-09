@@ -100,14 +100,14 @@ func (s *FileStore) writeFork(ctx context.Context, dir string, content ForkConte
 		return err
 	}
 	if len(content.Media) != 0 {
-		if err := syncForkDirectory(media); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := syncDirectory(media); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			slog.WarnContext(ctx, "Could not sync fork media directory", "error", err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := syncForkDirectory(dir); err != nil {
+	if err := syncDirectory(dir); err != nil {
 		return fmt.Errorf("sync fork stage: %w", err)
 	}
 	return ctx.Err()
@@ -157,7 +157,7 @@ func (stage *fileForkStage) Publish(ctx context.Context, id string) (MessageLog,
 		return nil, fmt.Errorf("publish fork %q: %w", id, err)
 	}
 	stage.dir = ""
-	if err := syncForkDirectory(s.root); err != nil {
+	if err := syncDirectory(s.root); err != nil {
 		slog.WarnContext(ctx, "Could not sync published fork directory", "session_id", id, "error", err)
 	}
 	return &fileLog{store: s, id: id, generation: s.generation}, nil
@@ -174,15 +174,6 @@ func removeForkDirectory(dir string) {
 	if err := os.RemoveAll(dir); err != nil {
 		slog.Warn("Could not remove fork stage", "path", dir, "error", err)
 	}
-}
-
-func syncForkDirectory(dir string) error {
-	file, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	return file.Sync()
 }
 
 func forkMedia(id string, data []byte) error {

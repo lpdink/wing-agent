@@ -27,6 +27,7 @@ type FileStore struct {
 	generation        uint64
 	writeHistory      func(*os.File, []byte) (int, error)
 	syncHistory       func(*os.File) error
+	syncBindingDir    func(string) error
 	truncateHistory   func(*os.File, int64) error
 	writeArchiveIndex func(string, []byte) error
 }
@@ -54,6 +55,7 @@ func NewFile(root string) (*FileStore, error) {
 		archiveGeneration: make(map[string]uint64),
 		writeHistory:      (*os.File).Write,
 		syncHistory:       (*os.File).Sync,
+		syncBindingDir:    syncDirectory,
 		truncateHistory:   (*os.File).Truncate,
 		writeArchiveIndex: atomicWrite,
 	}, nil
@@ -251,21 +253,29 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return false, err
 	}
-	s.layout.RLock()
-	defer s.layout.RUnlock()
-	real, err := diskName(s.root, id, fs.ModeDir)
+	id, unlock, err := s.lockSession(id, false, false)
 	if err != nil {
 		return false, err
 	}
-	if real != "" {
-		id = real
+	defer unlock()
+	if _, recovering := s.confirmedOffset(id); recovering {
+		return true, nil
 	}
-	_, recovering := s.recovery.Load(id)
-	return recovering, nil
+	dir := pathIn(s.root, id)
+	exists, err := realDirectory(dir)
+	if err != nil || !exists {
+		return false, err
+	}
+	intent, err := liveBindingState(dir)
+	return intent != nil && intent.staged, err
 }
 
 func (s *FileStore) recoverError(id string, cause error) error {
 	offset, _ := s.confirmedOffset(id)
+	return historyRecoveryError(id, offset, cause)
+}
+
+func historyRecoveryError(id string, offset int64, cause error) error {
 	return fmt.Errorf("%w for %q at offset %d: %w", ErrRecoveryRequired, id, offset, cause)
 }
 

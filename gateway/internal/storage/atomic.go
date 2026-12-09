@@ -2,6 +2,7 @@ package storage
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,6 +20,19 @@ func publishFile(path string, write func(*os.File) error, sync func(*os.File) er
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return err
 	}
+	name := pathIn(dir, ".wing-"+rand.Text())
+	if err := stageFile(path, name, write, sync); err != nil {
+		return err
+	}
+	defer os.Remove(name)
+	if err := os.Rename(name, path); err != nil {
+		return fmt.Errorf("publish %s: %w", path, err)
+	}
+	return nil
+}
+
+// stageFile creates and syncs a private replacement with the destination mode.
+func stageFile(path, name string, write func(*os.File) error, sync func(*os.File) error) (err error) {
 	info, err := stat(path)
 	if err != nil {
 		return err
@@ -27,13 +41,16 @@ func publishFile(path string, write func(*os.File) error, sync func(*os.File) er
 	if info != nil {
 		mode = 0o600
 	}
-	name := pathIn(dir, ".wing-"+rand.Text())
 	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(name)
-	defer file.Close()
+	defer func() {
+		err = errors.Join(err, file.Close())
+		if err != nil {
+			_ = os.Remove(name)
+		}
+	}()
 	if err := write(file); err != nil {
 		return err
 	}
@@ -43,14 +60,14 @@ func publishFile(path string, write func(*os.File) error, sync func(*os.File) er
 			return err
 		}
 	}
-	if err := sync(file); err != nil {
+	return sync(file)
+}
+
+func syncDirectory(dir string) error {
+	file, err := os.Open(dir)
+	if err != nil {
 		return err
 	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		return fmt.Errorf("publish %s: %w", path, err)
-	}
-	return nil
+	defer file.Close()
+	return file.Sync()
 }
