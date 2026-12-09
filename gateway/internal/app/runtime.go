@@ -78,13 +78,22 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			jobs.start(ctx, config, deps, service)
 			return nil
 		},
-		Close: func(ctx context.Context) error {
-			jobsErr := jobs.stop(ctx)
-			wakeErr := wakes.Stop(ctx)
-			return errors.Join(jobsErr, wakeErr, service.Close(ctx))
-		},
+		Drain:           func(grace context.Context) error { return drainSessionWork(grace, &jobs, wakes) },
+		Close:           service.Close,
 		ReloadResources: func(ctx context.Context, _ *settings.Config) error { return service.ReloadResources(ctx) },
 	}
+}
+
+// Drain background work before closing wake admission. A wake stop deadline
+// triggers cancellation, then a second stop joins its durable settlement.
+func drainSessionWork(grace context.Context, jobs *sessionJobs, wakes wakeRoutes) error {
+	settlement := context.WithoutCancel(grace)
+	jobsErr := jobs.stop(settlement)
+	wakeErr := wakes.Stop(grace)
+	if wakeErr != nil && errors.Is(wakeErr, grace.Err()) {
+		wakeErr = wakes.Stop(settlement)
+	}
+	return errors.Join(jobsErr, wakeErr)
 }
 
 func (d Dependencies) resolveTurn(ctx context.Context, current *session.Turn) (turn.Binding, error) {
