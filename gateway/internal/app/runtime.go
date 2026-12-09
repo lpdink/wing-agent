@@ -190,6 +190,9 @@ func (j *sessionJobs) start(ctx context.Context, config *settings.Config, deps D
 			if idleDays > 0 {
 				_, err = service.ArchiveIdle(ctx, seconds(idleDays*86400))
 			}
+			if err != nil && ctx.Err() == nil {
+				deps.Logger.ErrorContext(ctx, "archive stale sessions", "error", err)
+			}
 			deps.Metrics.observeBackgroundJob(ctx, "session-archive", started, err)
 		})
 	})
