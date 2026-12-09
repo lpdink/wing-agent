@@ -468,3 +468,85 @@ func TestIndependentFanoutPreservesSameTriggerFIFO(t *testing.T) {
 		t.Fatalf("fanout missing: %v", seen)
 	}
 }
+
+type startupBarrier struct {
+	DB
+	first            atomic.Bool
+	entered, release chan struct{}
+}
+
+func (d *startupBarrier) WithConn(ctx context.Context, busy time.Duration, fn func(*sqlite.Queries) error) error {
+	if d.first.CompareAndSwap(false, true) {
+		close(d.entered)
+		select {
+		case <-d.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return d.DB.WithConn(ctx, busy, fn)
+}
+
+func TestLiveBacklogReportsOverloadAndReleasesAdmissionCredits(t *testing.T) {
+	db := &startupBarrier{
+		DB: openDB(t, filepath.Join(t.TempDir(), "wing.db")), entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	s := New(db, newSessions("child"), quietOptions(&testClock{}))
+	t.Cleanup(func() { stop(t, s) })
+	s.Start(t.Context())
+	await(t, db.entered)
+	facts := make([]observed, maxLiveFacts)
+	for i := range facts {
+		facts[i] = observed{source: "child", kind: "ask"}
+	}
+	if !s.observe(facts...) || s.ObserveAsk(Ask{SessionID: "child"}) {
+		t.Fatal("observation backlog did not enforce admission limit")
+	}
+	close(db.release)
+	waitFor(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.run != nil && s.run.facts == 0
+	})
+	if s.Metrics().DispatchFailed != 1 || !s.ObserveAsk(Ask{SessionID: "child"}) {
+		t.Fatal("overload report or admission recovery was lost")
+	}
+}
+
+func TestRecoveryBatchesDoNotFireMissedRecurringTimers(t *testing.T) {
+	ports := newSessions("parent")
+	s, _, clock := testService(t, ports)
+	var ids []int64
+	for i := range maxTimerDispatch + 1 {
+		wake := create(t, s, timerRequest("parent", "every:1s", fmt.Sprintf("recurring %d", i))).Wake
+		ids = append(ids, wake.ID)
+	}
+	clock.advance(time.Hour)
+	s.Start(t.Context())
+	for _, id := range ids {
+		waitRow(t, s, id, func(r Trigger) bool {
+			return r.State == Active && r.FireCount == 0 && value(r.NextFireAtMS) == clock.now().Add(time.Second).UnixMilli()
+		})
+	}
+	noPost(t, ports)
+}
+
+func TestShutdownWithUnreadyStorageReportsAdmittedFacts(t *testing.T) {
+	db := &startupBarrier{
+		DB: openDB(t, filepath.Join(t.TempDir(), "wing.db")), entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	s := New(db, newSessions("child"), quietOptions(&testClock{}))
+	s.Start(t.Context())
+	await(t, db.entered)
+	if !s.ObserveTurnResult(TurnResult{SessionID: "child"}) {
+		t.Fatal("startup admission closed too early")
+	}
+	deadline, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := s.Stop(deadline); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("startup must honor the shutdown deadline, got %v", err)
+	}
+	if err := s.Stop(t.Context()); !errors.Is(err, ErrUnsettled) {
+		t.Fatalf("startup shutdown silently lost an admitted fact: %v", err)
+	}
+}
