@@ -134,6 +134,12 @@ func (r *Registry) RecordCompaction(mode, outcome string) {
 }
 
 func (r *Registry) RecordEvent(event string, fanout time.Duration) {
+	r.CountEvent(event)
+	r.Observe(EventBusFanout, fanout.Seconds())
+}
+
+// CountEvent records a live event before its transport fanout completes.
+func (r *Registry) CountEvent(event string) {
 	switch event {
 	case "assistant_turn", "ask", "ask_settled", "branch_targets", "compact_done", "context_stats",
 		"delivered", "diff_content", "done", "error", "interrupted", "llm_call_finished", "llm_call_metrics",
@@ -145,7 +151,6 @@ func (r *Registry) RecordEvent(event string, fanout time.Duration) {
 		event = "other"
 	}
 	r.Add(EventBusEvents, 1, event)
-	r.Observe(EventBusFanout, fanout.Seconds())
 }
 
 func (r *Registry) RecordError(component, kind string) {
