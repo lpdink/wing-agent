@@ -60,10 +60,15 @@ func (l *Ledger) recordAt(ctx context.Context, call Call, now time.Time) Attribu
 	if l.db == nil || len(call.Segments) == 0 {
 		return Attribution{}
 	}
+	blob, err := encodeHead(call.Segments)
+	if err != nil {
+		l.warn(ctx, "encode cache snapshot", call.SessionID, err)
+		return Attribution{}
+	}
 	var result Attribution
 	ctx, cancel := context.WithTimeout(ctx, sqlite.DiagnosticBusyTimeout)
 	defer cancel()
-	err := l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
+	err = l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
 		calls, err := recent(ctx, q, call.SessionID)
 		if err != nil {
 			return err
@@ -71,17 +76,30 @@ func (l *Ledger) recordAt(ctx context.Context, call Call, now time.Time) Attribu
 		prefixes := prefixFingerprints{segments: call.Segments, hashes: make(map[int]string)}
 		fp := prefixes.at(len(call.Segments))
 		ref := findReference(calls, prefixes)
-		verdict, expected := decide(ref, call.Cached, len(calls) != 0, now)
+		fork, ref, err := l.findFork(ctx, q, call.SessionID, prefixes, calls, ref)
+		if err != nil {
+			return err
+		}
+		verdict, expected := decide(ref, fork != nil, call.Cached, len(calls) != 0, now)
 		result = Attribution{Expected: expected, Verdict: verdict}
+		if fork != nil {
+			result.Diverged = fork.Label
+		}
 		entry := record{
 			CallRow: CallRow{TS: now.Format("2006-01-02T15:04:05.000"), Model: call.Model, Purpose: call.Purpose,
 				Prompt: call.Prompt, Cached: call.Cached, Expected: expected, Verdict: verdict, Fingerprint: fp},
-			Segments: len(call.Segments), TSMillis: new(now.UnixMilli()),
+			Segments: len(call.Segments), TSMillis: new(now.UnixMilli()), Fork: fork,
 		}
 		if ref != nil {
 			entry.RefFingerprint = &ref.Fingerprint
 		}
-		return appendCall(ctx, q, call.SessionID, call.Provider, entry)
+		if err := insertCall(ctx, q, call.SessionID, call.Provider, entry); err != nil {
+			return err
+		}
+		if err := saveHead(ctx, q, call.SessionID, fp, blob); err != nil {
+			return err
+		}
+		return trimCalls(ctx, q, call.SessionID)
 	})
 	if err != nil {
 		l.warn(ctx, "record cache call", call.SessionID, err)
@@ -120,15 +138,18 @@ func findReference(calls []record, prefixes prefixFingerprints) *record {
 	return nil
 }
 
-func decide(ref *record, cached int64, hasHistory bool, now time.Time) (string, *int64) {
+func decide(ref *record, hasFork bool, cached int64, hasHistory bool, now time.Time) (string, *int64) {
 	if ref == nil {
-		if hasHistory {
+		if hasHistory || hasFork {
 			return prefixBroken, nil
 		}
 		return cold, nil
 	}
-	if ref.TSMillis != nil && float64(now.UnixMilli())-float64(*ref.TSMillis) > float64((72*time.Hour).Milliseconds()) {
+	if ref.TSMillis != nil && now.Sub(time.UnixMilli(*ref.TSMillis)) > 72*time.Hour {
 		return coldExpired, nil
+	}
+	if hasFork {
+		return prefixBroken, nil
 	}
 	tolerance := max(256, int64(math.Ceil(0.02*float64(ref.Prompt))))
 	switch {

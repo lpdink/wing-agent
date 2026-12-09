@@ -2,19 +2,21 @@ package cacheledger
 
 import (
 	"context"
-	"math"
+	"encoding/json"
+	"math/big"
+	"strconv"
 
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 )
 
 type Summary struct {
-	Calls            int      `json:"calls"`
-	PromptTokens     int64    `json:"prompt_tokens"`
-	CachedTokens     int64    `json:"cached_tokens"`
-	ExpectedTokens   int64    `json:"expected_tokens"`
-	TheoryRate       *float64 `json:"theory_rate"`
-	ActualRate       *float64 `json:"actual_rate"`
-	ProviderDebtRate *float64 `json:"provider_debt_rate"`
+	Calls            int         `json:"calls"`
+	PromptTokens     json.Number `json:"prompt_tokens"`
+	CachedTokens     json.Number `json:"cached_tokens"`
+	ExpectedTokens   json.Number `json:"expected_tokens"`
+	TheoryRate       *float64    `json:"theory_rate"`
+	ActualRate       *float64    `json:"actual_rate"`
+	ProviderDebtRate *float64    `json:"provider_debt_rate"`
 }
 
 type CallRow struct {
@@ -28,19 +30,41 @@ type CallRow struct {
 	Fingerprint string `json:"fp"`
 }
 
+type ForkDetail struct {
+	Path      *string `json:"path"`
+	MTime     *string `json:"mtime"`
+	Size      *int64  `json:"size"`
+	RefTS     *string `json:"ref_ts"`
+	SHABefore *string `json:"sha_before"`
+	SHAAfter  *string `json:"sha_after"`
+}
+
+type ForkRow struct {
+	TS               string     `json:"ts"`
+	Index            int        `json:"index"`
+	Label            string     `json:"label"`
+	Kind             string     `json:"kind"`
+	Blame            string     `json:"blame"`
+	Avoidable        *bool      `json:"avoidable"`
+	TokensLost       *int64     `json:"tokens_lost"`
+	SegmentsAffected int        `json:"segments_affected"`
+	Verdict          string     `json:"verdict"`
+	Detail           ForkDetail `json:"detail"`
+}
+
 type Report struct {
 	SessionID string    `json:"session_id"`
 	Summary   Summary   `json:"summary"`
-	Forks     []any     `json:"forks"`
+	Forks     []ForkRow `json:"forks"`
 	Calls     []CallRow `json:"calls"`
 }
 
 // Report reads the canonical key and echoes the request's spelling. An empty
 // canonical key represents a session that could not be resolved.
 func (l *Ledger) Report(ctx context.Context, canonical, requested string, limit int) Report {
-	empty := Report{SessionID: requested, Forks: []any{}, Calls: []CallRow{}}
+	report := Report{SessionID: requested, Forks: []ForkRow{}, Calls: []CallRow{}}
 	if l.db == nil || canonical == "" {
-		return empty
+		return report
 	}
 	ctx, cancel := context.WithTimeout(ctx, sqlite.DiagnosticBusyTimeout)
 	defer cancel()
@@ -52,36 +76,56 @@ func (l *Ledger) Report(ctx context.Context, canonical, requested string, limit 
 	})
 	if err != nil {
 		l.warn(ctx, "read cache report", canonical, err)
-		return empty
+		return report
 	}
 	for _, call := range calls[:min(max(limit, 0), len(calls))] {
-		empty.Calls = append(empty.Calls, call.CallRow)
+		report.Calls = append(report.Calls, call.CallRow)
 	}
-	empty.Summary = summarize(calls)
-	return empty
+
+	for position, call := range calls {
+		if len(report.Forks) >= limit {
+			break
+		}
+		if call.Fork == nil {
+			continue
+		}
+		row := *call.Fork
+		row.TS, row.Verdict = call.TS, call.Verdict
+		row.Blame, row.Avoidable = blame(calls, position, row.Label)
+		report.Forks = append(report.Forks, row)
+	}
+	report.Summary = summarize(calls)
+	return report
 }
 
 func summarize(calls []record) Summary {
-	summary := Summary{Calls: len(calls)}
-	var debt int64
+	var prompt, cached, expected, debt big.Int
+	var amount big.Int
+	add := func(total *big.Int, count int64) {
+		total.Add(total, amount.SetInt64(max(0, count)))
+	}
 	for _, call := range calls {
-		summary.PromptTokens += max(0, call.Prompt)
-		cached := max(0, call.Cached)
-		summary.CachedTokens += cached
+		add(&prompt, call.Prompt)
+		add(&cached, call.Cached)
 		if call.Expected != nil {
-			summary.ExpectedTokens += max(0, *call.Expected)
-			if (call.Verdict == granular || call.Verdict == underdelivery) && *call.Expected > cached {
-				debt += *call.Expected - cached
+			add(&expected, *call.Expected)
+			if (call.Verdict == granular || call.Verdict == underdelivery) && *call.Expected > max(0, call.Cached) {
+				add(&debt, *call.Expected-max(0, call.Cached))
 			}
 		}
 	}
-	if summary.PromptTokens > 0 {
-		rate := func(numerator int64) *float64 {
-			return new(math.RoundToEven(float64(numerator)/float64(summary.PromptTokens)*1e6) / 1e6)
+	summary := Summary{Calls: len(calls), PromptTokens: json.Number(prompt.String()),
+		CachedTokens: json.Number(cached.String()), ExpectedTokens: json.Number(expected.String())}
+	if prompt.Sign() > 0 {
+		rate := func(numerator *big.Int) *float64 {
+			ratio, _ := new(big.Rat).SetFrac(numerator, &prompt).Float64()
+			formatted := strconv.FormatFloat(ratio, 'f', 6, 64)
+			value, _ := strconv.ParseFloat(formatted, 64)
+			return &value
 		}
-		summary.TheoryRate = rate(summary.ExpectedTokens)
-		summary.ActualRate = rate(summary.CachedTokens)
-		summary.ProviderDebtRate = rate(debt)
+		summary.TheoryRate = rate(&expected)
+		summary.ActualRate = rate(&cached)
+		summary.ProviderDebtRate = rate(&debt)
 	}
 	return summary
 }
