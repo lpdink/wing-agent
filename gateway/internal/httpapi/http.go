@@ -26,6 +26,11 @@ type Options struct {
 	// HTTPMiddleware wraps ordinary HTTP requests. WebSocket upgrades use the
 	// transport lifecycle and WebSocketStats.
 	HTTPMiddleware func(http.Handler) http.Handler
+	// OnHTTPRequest observes completed HTTP dispatch. The route is the matched
+	// template or "unmatched". The path has no query string.
+	OnHTTPRequest func(method, path, route string, status int, elapsed time.Duration)
+	// OnAuthRejection receives the reason at each HTTP authentication denial.
+	OnAuthRejection func(reason string)
 	// OnWebSocketError receives "invalid_frame" once for each malformed /ws frame.
 	// It runs synchronously and may be called concurrently across connections.
 	OnWebSocketError func(kind string)
@@ -143,7 +148,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.http.ServeHTTP(w, r)
+	s.serveObservedHTTP(w, r)
 }
 
 // Router registers exact public paths. Register routes during construction.
@@ -196,6 +201,7 @@ func (r *Router) Document(method, path string, operation json.RawMessage) {
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	path := req.URL.Path
 	if methods := r.routes[path]; len(methods) != 0 {
+		recordHTTPRoute(req, path)
 		for _, route := range methods {
 			if req.Method == route.method {
 				route.handler.ServeHTTP(w, req)
@@ -282,7 +288,7 @@ func encodeJSON(value any) ([]byte, error) {
 var errMissingBody = &Error{Status: 422, Detail: "Field required"}
 
 func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, HardFrameBytes))
+	body, err := io.ReadAll(http.MaxBytesReader(limitWriter(w), r.Body, HardFrameBytes))
 	if err != nil {
 		return &Error{Status: 400, Detail: "There was an error parsing the body"}
 	}

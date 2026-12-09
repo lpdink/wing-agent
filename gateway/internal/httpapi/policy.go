@@ -95,9 +95,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		peer, _, _ := net.SplitHostPort(r.RemoteAddr)
 		switch {
 		case !loopback(peer):
+			s.observeAuthRejection("setup_non_loopback")
 			WriteError(w, &Error{Status: 403, Detail: "gateway is in setup mode: only loopback clients may read or repair the configuration"})
 			return
 		case !loopback(s.options.Host):
+			s.observeAuthRejection("setup_non_loopback_bind")
 			WriteError(w, &Error{Status: 403, Detail: "gateway is in setup mode: it is bound to a non-loopback address (" + s.options.Host + ") — keyless repair access is not offered; set gateway.host back to 127.0.0.1 and restart, or edit config.yaml directly"})
 			return
 		case !setupAllowed(path):
@@ -105,17 +107,30 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if path != "/api/health" {
-		role, ok := p.authorize(extractKey(r, path == "/api/session/media" || path == "/api/workspace/read"))
+		key := extractKey(r, path == "/api/session/media" || path == "/api/workspace/read")
+		role, ok := p.authorize(key)
 		if !ok {
+			reason := "invalid_key"
+			if key == "" {
+				reason = "missing_key"
+			}
+			s.observeAuthRejection(reason)
 			WriteError(w, &Error{Status: 401, Detail: "Invalid or missing API key"})
 			return
 		}
 		if role == RoleToolRuntime && path != "/api/tools/register" {
+			s.observeAuthRejection("role_forbidden")
 			WriteError(w, &Error{Status: 403, Detail: "Role not permitted to access this endpoint"})
 			return
 		}
 	}
 	s.router.ServeHTTP(w, r)
+}
+
+func (s *Server) observeAuthRejection(reason string) {
+	if observe := s.options.OnAuthRejection; observe != nil {
+		observe(reason)
+	}
 }
 
 var loopbackOrigin = regexp.MustCompile(`^https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?$`)
