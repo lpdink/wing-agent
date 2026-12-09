@@ -3,11 +3,12 @@ package wake
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 )
 
 const (
@@ -45,8 +46,8 @@ func errorf(kind error, format string, args ...any) error {
 // DB is the connection and transaction surface of internal/sqlite.DB.
 // A transaction succeeds only after commit. Callbacks must consume rows inline.
 type DB interface {
-	WithConn(context.Context, time.Duration, func(*sql.Conn) error) error
-	WithTx(context.Context, time.Duration, func(*sql.Tx) error) error
+	WithConn(context.Context, time.Duration, func(*sqlite.Queries) error) error
+	WithTx(context.Context, time.Duration, func(*sqlite.Queries) error) error
 }
 
 // SessionPorts is implemented by the app's session adapter. All IDs supplied

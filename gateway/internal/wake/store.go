@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 )
 
 const columns = `id, kind, target_session_id, source_session_id, on_events, spec,
@@ -18,7 +20,7 @@ func (s store) ready(ctx context.Context) error {
 	if s.db == nil {
 		return ErrUnavailable
 	}
-	return s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+	return s.db.WithConn(ctx, 0, func(conn *sqlite.Queries) error {
 		var exists bool
 		return conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM wake_trigger)").Scan(&exists)
 	})
@@ -37,7 +39,7 @@ func (s store) query(ctx context.Context, where string, args ...any) ([]trigger,
 		return nil, ErrUnavailable
 	}
 	var found []trigger
-	err := s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+	err := s.db.WithConn(ctx, 0, func(conn *sqlite.Queries) error {
 		rows, err := conn.QueryContext(ctx, selectTrigger+where, args...)
 		if err != nil {
 			return err
@@ -57,7 +59,7 @@ func (s store) query(ctx context.Context, where string, args ...any) ([]trigger,
 
 func (s store) get(ctx context.Context, id int64) (trigger, error) {
 	var t trigger
-	err := s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+	err := s.db.WithConn(ctx, 0, func(conn *sqlite.Queries) error {
 		var err error
 		t, err = scanTrigger(conn.QueryRowContext(ctx, selectTrigger+"WHERE id = ?", id))
 		return err
@@ -68,7 +70,7 @@ func (s store) get(ctx context.Context, id int64) (trigger, error) {
 func (s store) register(ctx context.Context, t trigger, explicitTimes *int64) (trigger, bool, error) {
 	var saved trigger
 	created := false
-	err := s.db.WithTx(ctx, 0, func(tx *sql.Tx) error {
+	err := s.db.WithTx(ctx, 0, func(tx *sqlite.Queries) error {
 		if t.Kind == Session {
 			old, err := scanTrigger(tx.QueryRowContext(ctx, selectTrigger+`WHERE state = 'active'
  AND kind = 'session' AND source_session_id = ? AND target_session_id = ? AND on_events = ?
@@ -101,7 +103,7 @@ func (s store) cancel(ctx context.Context, id int64) (bool, error) {
 		return false, ErrUnavailable
 	}
 	var canceled bool
-	err := s.db.WithTx(ctx, 0, func(tx *sql.Tx) error {
+	err := s.db.WithTx(ctx, 0, func(tx *sqlite.Queries) error {
 		var state string
 		if err := tx.QueryRowContext(ctx, "SELECT state FROM wake_trigger WHERE id = ?", id).Scan(&state); err != nil {
 			return err
@@ -126,7 +128,7 @@ func (s store) update(ctx context.Context, query string, args ...any) (int64, er
 		return 0, ErrUnavailable
 	}
 	var count int64
-	err := s.db.WithTx(ctx, 0, func(tx *sql.Tx) error {
+	err := s.db.WithTx(ctx, 0, func(tx *sqlite.Queries) error {
 		result, err := tx.ExecContext(ctx, query, args...)
 		count, err = rowsAffected(result, err)
 		return err
@@ -150,7 +152,7 @@ func (s store) cancelForSession(ctx context.Context, id string) ([]int64, error)
 	}
 	const matching = " WHERE state = 'active' AND (source_session_id = ? OR target_session_id = ?)"
 	var canceled []int64
-	err := s.db.WithTx(ctx, 0, func(tx *sql.Tx) error {
+	err := s.db.WithTx(ctx, 0, func(tx *sqlite.Queries) error {
 		var matched int
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM wake_trigger"+matching, id, id).Scan(&matched); err != nil {
 			return err
@@ -206,7 +208,7 @@ func (s store) reschedule(ctx context.Context, id, ms int64) (int64, error) {
 func (s store) timerSchedule(ctx context.Context, cutoff int64, stalled map[int64]struct{}) ([]int64, *int64, error) {
 	var ids []int64
 	var next *int64
-	err := s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+	err := s.db.WithConn(ctx, 0, func(conn *sqlite.Queries) error {
 		rows, err := conn.QueryContext(ctx, `SELECT id, next_fire_at_ms FROM wake_trigger
  WHERE state = 'active' AND kind = 'timer' AND next_fire_at_ms IS NOT NULL
  ORDER BY next_fire_at_ms, id`)
@@ -235,7 +237,7 @@ func (s store) timerSchedule(ctx context.Context, cutoff int64, stalled map[int6
 
 func (s store) doneSources(ctx context.Context, stalled map[int64]struct{}) (map[string][]string, error) {
 	upstream := make(map[string][]string)
-	err := s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+	err := s.db.WithConn(ctx, 0, func(conn *sqlite.Queries) error {
 		rows, err := conn.QueryContext(ctx, `SELECT id, source_session_id, target_session_id FROM wake_trigger
  WHERE state = 'active' AND kind = 'session'
  AND source_session_id IS NOT NULL AND on_events IN ('done', 'done,ask') ORDER BY id`)
