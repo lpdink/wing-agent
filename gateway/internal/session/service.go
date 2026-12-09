@@ -147,14 +147,16 @@ func (s *Service) Create(ctx context.Context, req CreateOptions) (Snapshot, erro
 			return Snapshot{}, err
 		}
 		owner, adopted, retry, err := s.createReserved(ctx, req, tags, id, key)
-		release()
 		if err != nil {
+			release()
 			return Snapshot{}, err
 		}
 		if retry != "" {
+			release()
 			id = retry
 			continue
 		}
+		defer release()
 		if adopted {
 			if req.ParentSessionID != nil {
 				s.options.Logger.WarnContext(ctx, fmt.Sprintf("Session %s: create-or-adopt ignores parent session id %q (lineage is written once, at creation)", owner.id, *req.ParentSessionID), "session_id", owner.id)
@@ -340,14 +342,6 @@ func (s *Service) logAlias(requested, canonical string) {
 	}
 }
 
-// resolveLocked supports a paired registry lookup by list projections.
-// The registry lock is temporarily released for physical directory probes.
-func (s *Service) resolveLocked(id string) (string, Backend, error) {
-	s.mu.Unlock()
-	defer s.mu.Lock()
-	return s.resolve(id)
-}
-
 // ensureReserved hydrates and publishes a canonical owner under its per-key reservation.
 func (s *Service) ensureReserved(id string) (*Session, error) {
 	key, store, err := s.resolve(id)
@@ -415,6 +409,13 @@ func (s *Service) ensure(ctx context.Context, id string) (*Session, error) {
 }
 
 func (s *Service) hot(id string) (*Session, error) {
+	if s.isClosing() {
+		return nil, ErrClosed
+	}
+	return s.findLoaded(id)
+}
+
+func (s *Service) findLoaded(id string) (*Session, error) {
 	key, _, err := s.resolve(id)
 	if err != nil {
 		return nil, err
@@ -426,7 +427,12 @@ func (s *Service) hot(id string) (*Session, error) {
 }
 
 func (s *Service) Resume(ctx context.Context, id string, override Override) (Snapshot, error) {
-	owner, err := s.ensure(ctx, id)
+	_, release, err := s.reserveSession(ctx, id)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer release()
+	owner, err := s.ensureReserved(id)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -434,7 +440,7 @@ func (s *Service) Resume(ctx context.Context, id string, override Override) (Sna
 }
 
 func (s *Service) Get(ctx context.Context, id string) (Snapshot, error) {
-	owner, err := s.hot(id)
+	owner, err := s.findLoaded(id)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -553,7 +559,7 @@ func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, se
 }
 
 func (s *Service) Unsubscribe(ctx context.Context, id, key string) {
-	if owner, err := s.hot(id); err == nil {
+	if owner, err := s.findLoaded(id); err == nil {
 		_ = owner.Detach(ctx, subscriptionKey(key, id))
 	}
 }
@@ -607,7 +613,7 @@ func (s *Service) EnsureDurable(ctx context.Context, id string) error {
 }
 
 func (s *Service) SessionWillRunAgain(ctx context.Context, id string) (bool, error) {
-	owner, err := s.hot(id)
+	owner, err := s.findLoaded(id)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}

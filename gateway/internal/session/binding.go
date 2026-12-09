@@ -306,6 +306,9 @@ func (s *Session) updateBinding(ctx context.Context, override Override, addTags 
 		if st.closing {
 			return Snapshot{}, ErrClosed
 		}
+		if st.replacing {
+			return Snapshot{}, ErrBusy
+		}
 		cfg, err := st.managed.service.config()
 		if err != nil {
 			return Snapshot{}, err
@@ -317,32 +320,71 @@ func (s *Session) updateBinding(ctx context.Context, override Override, addTags 
 		if err := b.applyOverride(cfg, &meta, override); err != nil {
 			return Snapshot{}, err
 		}
-		if override.Tools != nil {
-			if err := st.changeTools(&b, meta.Tools); err != nil {
-				return Snapshot{}, err
-			}
-		}
-		if err := st.saveMetadata(meta); err != nil {
+		if err := st.commitBinding(meta, b, override.Tools != nil); err != nil {
 			return Snapshot{}, err
 		}
-		st.managed.binding = b
 		st.changed()
 		return st.snapshot(s.id), nil
 	})
 }
 
-func (st *state) changeTools(b *binding, refs *[]string) error {
+func (st *state) commitBinding(meta storage.Metadata, next binding, changeTools bool) error {
+	if changeTools {
+		if err := st.commitToolChange(meta, &next); err != nil {
+			return err
+		}
+	} else if err := st.saveMetadata(meta); err != nil {
+		return err
+	}
+	st.managed.binding = next
+	return nil
+}
+
+func (st *state) commitToolChange(meta storage.Metadata, next *binding) error {
 	if st.writing {
 		return ErrBusy
 	}
-	if err := b.bindTools(st.managed.service.options.Tools, refs, nil); err != nil {
+	m := st.managed
+	if err := next.bindTools(m.service.options.Tools, meta.Tools, nil); err != nil {
 		return err
 	}
-	declarations, reminder, err := b.declarations.PlanToolChange(st.chain.Window(), b.executable)
+	declarations, reminder, err := next.declarations.PlanToolChange(st.chain.Window(), next.executable)
 	if err != nil {
 		return err
 	}
-	return st.recordToolChange(b, declarations, reminder)
+	next.declarations = declarations
+	if reminder == nil {
+		return st.saveMetadata(meta)
+	}
+	plan, err := st.chain.PlanAppend([]conversation.Node{{Message: reminder}}, messageID, stamp(time.Now()))
+	if err != nil {
+		return err
+	}
+	if err := m.openLog(); err != nil {
+		return err
+	}
+	committer, ok := m.log.(interface {
+		CommitBinding(storage.Metadata, []json.RawMessage) (storage.WriteResult, error)
+	})
+	if !ok {
+		return fmt.Errorf("commit tool binding: %w", ErrUnsupported)
+	}
+	records, err := plan.Records()
+	if err != nil {
+		return err
+	}
+	lines, err := encodeHistoryRecords(records)
+	if err != nil {
+		return err
+	}
+	if err := historyWriteError(committer.CommitBinding(meta, lines)); err != nil {
+		return err
+	}
+	if err := st.chain.Apply(plan); err != nil {
+		return err
+	}
+	m.metadata = meta
+	return nil
 }
 
 func runtimeWorkspace(workspace string) string {

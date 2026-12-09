@@ -23,6 +23,11 @@ type sessionTransport struct {
 	keys    map[*httpapi.Client]string
 }
 
+func (s *sessionTransport) CheckMessageSession(ctx context.Context, id string) error {
+	_, err := s.service.ResolveSession(ctx, id)
+	return sessionError(err)
+}
+
 func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) error {
 	input := session.Input{Content: message.Content, RequestID: message.RequestID, Media: message.Media,
 		Directed: message.ToolCallID != nil, OriginProvided: message.OriginSessionID != nil}
@@ -273,10 +278,10 @@ func sessionError(err error) error {
 		return &httpapi.Error{Status: 404, Code: "session_archived", Detail: detail}
 	case errors.Is(err, session.ErrNotFound):
 		return &httpapi.Error{Status: 404, Detail: "session not found"}
-	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrDuplicateRequest), errors.Is(err, session.ErrUncertainHistory):
+	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrUncertainHistory):
 		return &httpapi.Error{Status: 409, Code: "conflict", Detail: err.Error()}
 	case errors.Is(err, session.ErrInvalidInput), errors.Is(err, session.ErrEmptyInput),
-		errors.Is(err, session.ErrInactiveAsk), errors.Is(err, session.ErrUnsupported):
+		errors.Is(err, session.ErrInactiveAsk), errors.Is(err, session.ErrUnsupported), errors.Is(err, session.ErrDuplicateRequest):
 		return &httpapi.Error{Status: 400, Detail: err.Error()}
 	default:
 		return err

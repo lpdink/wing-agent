@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -100,32 +102,58 @@ func TestCoverageJSONUnicodeFieldPaths(t *testing.T) {
 	}
 }
 
-func TestCoverageHTTPAdmissionErrorsPreservePublicFields(t *testing.T) {
+type admissionWireSessions struct {
+	wireSessions
+	checked []string
+}
+
+func (s *admissionWireSessions) CheckMessageSession(_ context.Context, id string) error {
+	s.checked = append(s.checked, id)
+	if id == "unknown" {
+		return &Error{Status: 404, Detail: "session not found"}
+	}
+	return nil
+}
+
+func TestCoverageHTTPAdmissionSharedErrors(t *testing.T) {
 	posted := make(chan Message, 1)
-	server := New(Options{Sessions: wireSessions{posted: posted}})
+	sessions := &admissionWireSessions{wireSessions: wireSessions{posted: posted}}
+	server := New(Options{Sessions: sessions})
 	t.Cleanup(server.Close)
 	for _, fixture := range []struct {
 		method, path, body, client, detail, code string
 		status                                   int
 	}{
 		{"GET", "/api/session/send", "", "", "Method Not Allowed", "method_not_allowed", 405},
-		{"POST", "/api/session/send", "null", "", "Field required", "validation_error", 422},
+		{"POST", "/api/session/send", "null", "", "Input should be a valid dictionary or object to extract fields from", "validation_error", 422},
+		{"POST", "/api/session/send", "[]", "", "Input should be a valid dictionary or object to extract fields from", "validation_error", 422},
+		{"POST", "/api/session/send", "", "", "Field required", "validation_error", 422},
 		{"POST", "/api/session/send", `{"session_id":`, "", "JSON decode error", "validation_error", 422},
-		{"POST", "/api/session/send", `{"session_id":7}`, "", "Invalid request body", "validation_error", 422},
-		{"POST", "/api/session/send", `{"content":"hello"}`, "", "Field required: session_id", "validation_error", 422},
-		{"POST", "/api/session/send", `{"session_id":"s","content":null}`, "", "Field required: content", "validation_error", 422},
+		{"POST", "/api/session/send", `{"session_id":7}`, "", "Input should be a valid string; Field required", "validation_error", 422},
+		{"POST", "/api/session/send", `{"content":"hello"}`, "", "Field required", "validation_error", 422},
+		{"POST", "/api/session/send", `{"session_id":"s","content":null}`, "", "Input should be a valid string", "validation_error", 422},
+		{"POST", "/api/session/send", `{"session_id":"unknown","content":"hello","request_id":""}`, "", "session not found", "not_found", 404},
 		{"POST", "/api/session/send", `{"session_id":"s","content":"hello","request_id":""}`, "", "request_id must be 1–64 ASCII letters, digits, underscores or hyphens", "bad_request", 400},
-		{"POST", "/api/session/send", `{"session_id":"s","content":"\ud800"}`, "", "content must be UTF-8 encodable (lone surrogates are not valid UTF-8)", "bad_request", 400},
-		{"POST", "/api/session/subscribe", `{"session_id":"s","replay":null}`, "", "replay must be a boolean", "validation_error", 422},
+		{"POST", "/api/session/send", `{"session_id":"s","content":"\ud800"}`, "", "message content must be UTF-8 encodable (lone surrogates are not valid UTF-8)", "bad_request", 400},
 		{"POST", "/api/session/subscribe", `{"session_id":"s"}`, "", "missing X-Client-Id header", "bad_request", 400},
 		{"POST", "/api/session/subscribe", `{"session_id":"s"}`, "offline", "client not connected", "bad_request", 400},
-		{"GET", "/api/workspace/list", "", "", "Field required: path", "validation_error", 422},
-		{"GET", "/api/workspace/list?path=/&offset=bad", "", "", "offset must be an integer", "validation_error", 422},
-		{"GET", "/api/workspace/list?path=/&limit=0", "", "", "invalid workspace offset or limit", "validation_error", 422},
+		{"POST", "/api/session/subscribe", `{"session_id":"s","replay":null}`, "", "missing X-Client-Id header", "bad_request", 400},
+		{"POST", "/api/session/subscribe", `{"session_id":"s","replay":null}`, "offline", "Input should be a valid boolean", "validation_error", 422},
+		{"POST", "/api/session/subscribe", `{"session_id":`, "", "JSON decode error", "validation_error", 422},
+		{"POST", "/api/session/subscribe", `{"session_id":3,"replay":null}`, "offline", "Input should be a valid string; Input should be a valid boolean", "validation_error", 422},
+		{"GET", "/api/workspace/list", "", "", "Field required", "validation_error", 422},
+		{"GET", "/api/workspace/stat", "", "", "Field required", "validation_error", 422},
+		{"GET", "/api/workspace/read", "", "", "Field required", "validation_error", 422},
+		{"GET", "/api/workspace/list?path=/&offset=bad", "", "", "Input should be a valid integer, unable to parse string as an integer", "validation_error", 422},
+		{"GET", "/api/workspace/list?path=/&limit=0", "", "", "Input should be greater than or equal to 1", "validation_error", 422},
+		{"GET", "/api/workspace/list?offset=bad&limit=1001", "", "", "Field required; Input should be a valid integer, unable to parse string as an integer; Input should be less than or equal to 1000", "validation_error", 422},
+		{"GET", "/api/workspace/list?path=/&offset=-1&limit=bad", "", "", "Input should be greater than or equal to 0; Input should be a valid integer, unable to parse string as an integer", "validation_error", 422},
 	} {
 		request := httptest.NewRequest(fixture.method, fixture.path, strings.NewReader(fixture.body))
 		request.Header.Set("Content-Type", "application/json")
-		request.Header.Set("X-Client-Id", fixture.client)
+		if fixture.client != "" {
+			request.Header.Set("X-Client-Id", fixture.client)
+		}
 		response := httptest.NewRecorder()
 		server.ServeHTTP(response, request)
 		var errBody Error
@@ -137,6 +165,15 @@ func TestCoverageHTTPAdmissionErrorsPreservePublicFields(t *testing.T) {
 		}
 	}
 	if len(posted) != 0 {
-		t.Fatal("invalid HTTP input reached the application")
+		t.Fatal("invalid HTTP input reached admission")
+	}
+	request := httptest.NewRequest("POST", "/api/session/send", strings.NewReader(`{"session_id":"s","content":"hello","request_id":"valid"}`))
+	request.Header.Set("Content-Type", "application/json")
+	server.ServeHTTP(httptest.NewRecorder(), request)
+	if len(posted) != 1 || (<-posted).RequestID != "valid" {
+		t.Fatal("valid HTTP request did not reach Post")
+	}
+	if !slices.Equal(sessions.checked, []string{"unknown", "s"}) {
+		t.Fatalf("unexpected read-only session checks: %v", sessions.checked)
 	}
 }

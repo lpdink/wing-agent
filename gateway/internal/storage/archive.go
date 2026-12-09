@@ -159,6 +159,14 @@ func (s *FileStore) moveToArchive(archive, id string) (string, error) {
 	if _, recovering := s.recovery.Load(real); recovering {
 		return "", fmt.Errorf("%w before archiving %q", ErrRecoveryRequired, real)
 	}
+	live := pathIn(s.root, real)
+	intent, err := liveBindingState(live)
+	if err != nil || (intent != nil && intent.staged) {
+		return "", fmt.Errorf("binding settlement before archiving %q: %w", real, errors.Join(ErrRecoveryRequired, err))
+	}
+	if err := s.settleBinding(live); err != nil {
+		return "", err
+	}
 	if err := mkdirDirectory(archive); err != nil {
 		return "", err
 	}
@@ -166,7 +174,7 @@ func (s *FileStore) moveToArchive(archive, id string) (string, error) {
 	if err := vacant(target); err != nil {
 		return "", err
 	}
-	if err := os.Rename(pathIn(s.root, real), target); err != nil {
+	if err := os.Rename(live, target); err != nil {
 		return "", err
 	}
 	s.generation++

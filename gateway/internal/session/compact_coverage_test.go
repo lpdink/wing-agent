@@ -54,7 +54,11 @@ func TestCoverageCompactionRefreshLeavesQueuedInputAddressable(t *testing.T) {
 				if err := turn.Commit(runCtx, []conversation.Message{{Role: conversation.RoleAssistant, Blocks: []conversation.Block{{Type: conversation.BlockText, Text: "seed answer with enough details to start a background compaction"}}}}); err != nil {
 					return Result{Err: err}
 				}
-				return Result{Err: turn.PrepareContext(runCtx)}
+				if err := turn.PrepareContext(runCtx); err != nil {
+					return Result{Err: err}
+				}
+				// Model the successful main response headers that authorize the summary.
+				return Result{Err: turn.StartPreparedCompaction(runCtx)}
 			}
 			return Result{Text: turn.RequestID}
 		},
