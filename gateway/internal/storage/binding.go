@@ -17,6 +17,9 @@ const (
 	noPreviousHistory = -1
 )
 
+// ErrBindingUnconfirmed identifies a visible rename awaiting durable confirmation.
+var ErrBindingUnconfirmed = errors.New("binding publication is not confirmed")
+
 type bindingState struct {
 	previousSize int64
 	staged       bool
@@ -71,7 +74,7 @@ func readBindingState(lstat func(string) (fs.FileInfo, error), open func(string,
 }
 
 // CommitBinding installs metadata and its history records together. The rename
-// consumes the staged metadata file, which is the durable commit witness even
+// consumes the stage, and a directory sync confirms that publication even
 // when the new metadata equals the old metadata byte for byte.
 func (l *fileLog) CommitBinding(meta Metadata, records []json.RawMessage) (WriteResult, error) {
 	data, err := encodeMetadata(meta)
@@ -90,12 +93,13 @@ func (l *fileLog) CommitBinding(meta Metadata, records []json.RawMessage) (Write
 	}
 	defer unlock()
 	l.id = id
-	return l.store.commitBinding(id, data, prepared)
+	return l.commitBinding(id, data, prepared)
 }
 
-func (s *FileStore) commitBinding(id string, data []byte, records []json.RawMessage) (WriteResult, error) {
+func (l *fileLog) commitBinding(id string, data []byte, records []json.RawMessage) (WriteResult, error) {
+	s := l.store
 	dir := pathIn(s.root, id)
-	if err := s.settleBinding(dir); err != nil {
+	if err := s.settleBinding(id, dir); err != nil {
 		return Indeterminate, err
 	}
 	if previous, recovering := s.confirmedOffset(id); recovering {
@@ -159,16 +163,76 @@ func (s *FileStore) commitBinding(id string, data []byte, records []json.RawMess
 		return NotCommitted, err
 	}
 	if err := s.appendBindingHistory(dir, previous, records); err != nil {
-		return s.abortBinding(dir, err)
+		return s.abortBinding(id, dir, err)
 	}
 	if err := os.Rename(stage, metaPath); err != nil {
-		return s.abortBinding(dir, err)
+		return s.abortBinding(id, dir, err)
 	}
-	if err := s.settleBinding(dir); err != nil {
-		// The rename succeeded. Keep the intent for the next write to settle.
+	if err := s.syncBindingPublication(dir); err != nil {
+		s.bindingPublish.Store(id, l)
+		return Indeterminate, errors.Join(ErrBindingUnconfirmed, err)
+	}
+	s.cleanPublishedBinding(id, dir)
+	return Committed, nil
+}
+
+// ConfirmBinding retries the rename's directory sync for the log that owns the
+// publication. The owner can then apply the original history plan once.
+func (l *fileLog) ConfirmBinding() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id, unlock, err := l.lockWrite(false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s := l.store
+	owner, ok := s.bindingPublish.Load(id)
+	if !ok || owner != l {
+		return ErrBindingUnconfirmed
+	}
+	dir := pathIn(s.root, id)
+	state, err := liveBindingState(dir)
+	if err != nil || state == nil || state.staged {
+		return errors.Join(ErrBindingUnconfirmed, ErrRecoveryRequired, err)
+	}
+	if err := s.syncBindingPublication(dir); err != nil {
+		return err
+	}
+	s.bindingPublish.Delete(id)
+	s.cleanPublishedBinding(id, dir)
+	return nil
+}
+
+func (s *FileStore) syncBindingPublication(dir string) error {
+	if first := s.syncBindingDir(dir); first != nil {
+		if retry := s.syncBindingDir(dir); retry != nil {
+			return errors.Join(ErrRecoveryRequired, first, retry)
+		}
+	}
+	return nil
+}
+
+func (s *FileStore) cleanPublishedBinding(id, dir string) {
+	if err := s.unlinkBindingIntent(pathIn(dir, bindingIntentFile)); err != nil {
 		slog.Warn("Could not finish binding commit cleanup", "session_id", id, "error", err)
 	}
-	return Committed, nil
+}
+
+// A cold reader may confirm an abandoned publication. A live owner must apply
+// the original plan before other storage operations can use the new binding.
+func (s *FileStore) confirmBindingRead(id, dir string, state *bindingState) error {
+	if _, pending := s.bindingPublish.Load(id); pending {
+		return ErrRecoveryRequired
+	}
+	if state == nil || state.staged {
+		return nil
+	}
+	if err := s.syncBindingPublication(dir); err != nil {
+		return err
+	}
+	s.cleanPublishedBinding(id, dir)
+	return nil
 }
 
 func (s *FileStore) appendBindingHistory(dir string, previous int64, records []json.RawMessage) (err error) {
@@ -193,8 +257,8 @@ func (s *FileStore) appendBindingHistory(dir string, previous int64, records []j
 	return nil
 }
 
-func (s *FileStore) abortBinding(dir string, cause error) (WriteResult, error) {
-	if err := s.settleBinding(dir); err != nil {
+func (s *FileStore) abortBinding(id, dir string, cause error) (WriteResult, error) {
+	if err := s.settleBinding(id, dir); err != nil {
 		return Indeterminate, errors.Join(cause, err)
 	}
 	return NotCommitted, cause
@@ -202,7 +266,10 @@ func (s *FileStore) abortBinding(dir string, cause error) (WriteResult, error) {
 
 // settleBinding runs under the canonical write lock. Readers do not need to
 // repair an abandoned append to read its previous confirmed history.
-func (s *FileStore) settleBinding(dir string) error {
+func (s *FileStore) settleBinding(id, dir string) error {
+	if _, pending := s.bindingPublish.Load(id); pending {
+		return ErrRecoveryRequired
+	}
 	exists, err := realDirectory(dir)
 	if err != nil || !exists {
 		return err
@@ -216,12 +283,13 @@ func (s *FileStore) settleBinding(dir string) error {
 			if err := s.restoreBindingHistory(dir, state.previousSize); err != nil {
 				return errors.Join(ErrRecoveryRequired, err)
 			}
-		}
-		// Sync a committed rename or a rollback before removing the intent.
-		if err := s.syncBindingDir(dir); err != nil {
+			if err := s.syncBindingDir(dir); err != nil {
+				return err
+			}
+		} else if err := s.syncBindingPublication(dir); err != nil {
 			return err
 		}
-		if err := syscall.Unlink(pathIn(dir, bindingIntentFile)); err != nil {
+		if err := s.unlinkBindingIntent(pathIn(dir, bindingIntentFile)); err != nil {
 			return err
 		}
 	}

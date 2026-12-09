@@ -141,6 +141,9 @@ func (s *Session) beginReplacement(ctx context.Context) error {
 }
 
 func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapshot, error) {
+	if err := st.confirmToolPublication(); err != nil {
+		return Snapshot{}, err
+	}
 	m := st.managed
 	meta, b := cloneMetadata(m.metadata), m.binding
 	if update.Agent != nil {

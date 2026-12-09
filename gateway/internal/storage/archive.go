@@ -164,7 +164,7 @@ func (s *FileStore) moveToArchive(archive, id string) (string, error) {
 	if err != nil || (intent != nil && intent.staged) {
 		return "", fmt.Errorf("binding settlement before archiving %q: %w", real, errors.Join(ErrRecoveryRequired, err))
 	}
-	if err := s.settleBinding(live); err != nil {
+	if err := s.settleBinding(real, live); err != nil {
 		return "", err
 	}
 	if err := mkdirDirectory(archive); err != nil {

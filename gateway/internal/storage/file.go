@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // FileStore coordinates writes and snapshot creation within a single gateway.
@@ -17,19 +18,21 @@ type FileStore struct {
 	root string
 	// Layout coordinates directory moves with active session I/O. Archive
 	// index publication is independent of the live tree.
-	layout            sync.RWMutex
-	archiveMu         sync.Mutex
-	cleanForkStages   sync.Once
-	locksMu           sync.Mutex
-	locks             map[string]*fileSessionLock
-	recovery          sync.Map // canonical ID to confirmed byte offset
-	archiveGeneration map[string]uint64
-	generation        uint64
-	writeHistory      func(*os.File, []byte) (int, error)
-	syncHistory       func(*os.File) error
-	syncBindingDir    func(string) error
-	truncateHistory   func(*os.File, int64) error
-	writeArchiveIndex func(string, []byte) error
+	layout              sync.RWMutex
+	archiveMu           sync.Mutex
+	cleanForkStages     sync.Once
+	locksMu             sync.Mutex
+	locks               map[string]*fileSessionLock
+	recovery            sync.Map // canonical ID to confirmed byte offset
+	bindingPublish      sync.Map // canonical ID to the log awaiting directory sync
+	archiveGeneration   map[string]uint64
+	generation          uint64
+	writeHistory        func(*os.File, []byte) (int, error)
+	syncHistory         func(*os.File) error
+	syncBindingDir      func(string) error
+	unlinkBindingIntent func(string) error
+	truncateHistory     func(*os.File, int64) error
+	writeArchiveIndex   func(string, []byte) error
 }
 
 type fileSessionLock struct {
@@ -50,14 +53,15 @@ func NewFile(root string) (*FileStore, error) {
 		root = pathIn(cwd, root)
 	}
 	return &FileStore{
-		root:              root,
-		locks:             make(map[string]*fileSessionLock),
-		archiveGeneration: make(map[string]uint64),
-		writeHistory:      (*os.File).Write,
-		syncHistory:       (*os.File).Sync,
-		syncBindingDir:    syncDirectory,
-		truncateHistory:   (*os.File).Truncate,
-		writeArchiveIndex: atomicWrite,
+		root:                root,
+		locks:               make(map[string]*fileSessionLock),
+		archiveGeneration:   make(map[string]uint64),
+		writeHistory:        (*os.File).Write,
+		syncHistory:         (*os.File).Sync,
+		syncBindingDir:      syncDirectory,
+		unlinkBindingIntent: syscall.Unlink,
+		truncateHistory:     (*os.File).Truncate,
+		writeArchiveIndex:   atomicWrite,
 	}, nil
 }
 
@@ -261,13 +265,20 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	if _, recovering := s.confirmedOffset(id); recovering {
 		return true, nil
 	}
+	if _, pending := s.bindingPublish.Load(id); pending {
+		return true, nil
+	}
 	dir := pathIn(s.root, id)
 	exists, err := realDirectory(dir)
 	if err != nil || !exists {
 		return false, err
 	}
 	intent, err := liveBindingState(dir)
-	return intent != nil && intent.staged, err
+	if err != nil || (intent != nil && intent.staged) {
+		return intent != nil, err
+	}
+	err = s.confirmBindingRead(id, dir, intent)
+	return err != nil, err
 }
 
 func (s *FileStore) recoverError(id string, cause error) error {

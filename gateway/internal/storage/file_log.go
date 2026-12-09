@@ -27,6 +27,7 @@ func (l *fileLog) Seal() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.sealed = true
+	l.store.bindingPublish.CompareAndDelete(l.id, l)
 }
 
 func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
@@ -62,6 +63,9 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 		intent, err := liveBindingState(dir)
 		if err != nil {
 			return nil, 0, errors.Join(ErrRecoveryRequired, err)
+		}
+		if err := s.confirmBindingRead(id, dir, intent); err != nil {
+			return nil, 0, err
 		}
 		if intent != nil && intent.staged {
 			offset, recovering = intent.previousSize, true
@@ -145,7 +149,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 	defer unlock()
 	l.id = id
 	dir := pathIn(s.root, id)
-	if err := s.settleBinding(dir); err != nil {
+	if err := s.settleBinding(id, dir); err != nil {
 		return Indeterminate, err
 	}
 	path := pathIn(dir, historyFile)
