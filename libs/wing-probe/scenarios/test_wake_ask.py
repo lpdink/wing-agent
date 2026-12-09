@@ -258,11 +258,18 @@ async def test_one_envelope_per_ask_even_when_resubscribed(probe: Probe) -> None
 
     finished = await _wait_wake(probe, created["id"], state="done")
     assert finished["fire_count"] == 3, finished  # 两次 ask + 一次 done
-    dones = [
-        message["content"]
-        for message in probe.history(parent.session_id).messages()
-        if message["role"] == "user"
-        and "[wing] session" in (message.get("content") or "")
-        and "finished" in (message.get("content") or "")
-    ]
+    # wake 记账完成后，父会话仍可能尚未把信封写入历史。
+    deadline = time.monotonic() + 20.0
+    dones: list[str] = []
+    while time.monotonic() < deadline:
+        dones = [
+            message["content"]
+            for message in probe.history(parent.session_id).messages()
+            if message["role"] == "user"
+            and "[wing] session" in (message.get("content") or "")
+            and "finished" in (message.get("content") or "")
+        ]
+        if dones:
+            break
+        await asyncio.sleep(0.05)
     assert len(dones) == 1, dones
