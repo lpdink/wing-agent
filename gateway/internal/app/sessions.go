@@ -23,6 +23,11 @@ type sessionTransport struct {
 	keys    map[*httpapi.Client]string
 }
 
+func (s *sessionTransport) CheckMessageSession(ctx context.Context, id string) error {
+	_, err := s.service.ResolveSession(ctx, id)
+	return sessionError(err)
+}
+
 func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) error {
 	input := session.Input{Content: message.Content, RequestID: message.RequestID, Media: message.Media,
 		Directed: message.ToolCallID != nil, OriginProvided: message.OriginSessionID != nil}

@@ -164,7 +164,8 @@ type disconnectingSessions struct {
 	started, proceed chan struct{}
 }
 
-func (disconnectingSessions) Post(context.Context, httpapi.Message) error { return nil }
+func (disconnectingSessions) Post(context.Context, httpapi.Message) error       { return nil }
+func (disconnectingSessions) CheckMessageSession(context.Context, string) error { return nil }
 func (disconnectingSessions) Subscribe(context.Context, *httpapi.Client, string, bool) error {
 	return nil
 }
