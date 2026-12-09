@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
@@ -74,7 +73,7 @@ func checkUsageScope(ctx context.Context, queries *sqlite.Queries, id string) er
 	var found int
 	err := queries.QueryRowContext(ctx, usageScopeExists, sql.Named("sid", id)).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w: session not found: %q", ErrUnknownSession, id)
+		return usageError{kind: ErrUnknownSession, detail: "session not found: " + usageValueRepr(id)}
 	}
 	return err
 }

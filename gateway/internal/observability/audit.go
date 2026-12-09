@@ -85,7 +85,7 @@ type UserMessage struct {
 // RecordLLMCall appends a live llm_call_metrics fact.
 func (l *Ledger) RecordLLMCall(ctx context.Context, call LLMCall) {
 	ms, ts := timestamp(call.At.Local())
-	l.appendAudit(ctx, "llm_call_metrics", `INSERT INTO audit_llm_call (
+	l.writeDiagnostic(ctx, "llm_call_metrics", `INSERT INTO audit_llm_call (
 		ts_ms, ts, session_id, request_id, model, provider, prompt_tokens, completion_tokens,
 		cached_tokens, first_chunk_rt_ms, tokens_per_sec, duration_ms, stop_reason
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -99,7 +99,7 @@ func (l *Ledger) RecordToolCall(ctx context.Context, call ToolCall) {
 		return
 	}
 	ms, ts := timestamp(call.At.Local())
-	l.appendAudit(ctx, "tool_call_result", `INSERT INTO audit_tool_call (
+	l.writeDiagnostic(ctx, "tool_call_result", `INSERT INTO audit_tool_call (
 		ts_ms, ts, session_id, request_id, tool_name, tool_call_id, success, duration_ms
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, ms, ts, call.SessionID, call.RequestID, call.Name,
 		call.CallID, call.Success, call.DurationMS)
@@ -110,7 +110,7 @@ func (l *Ledger) RecordCompaction(ctx context.Context, event Compaction) {
 		return
 	}
 	ms, ts := timestamp(event.At.Local())
-	l.appendAudit(ctx, "compact_done", `INSERT INTO audit_compaction (
+	l.writeDiagnostic(ctx, "compact_done", `INSERT INTO audit_compaction (
 		ts_ms, ts, session_id, model, original_tokens, compressed_tokens
 	) VALUES (?, ?, ?, ?, ?, ?)`, ms, ts, event.SessionID, event.Model, event.OriginalTokens, event.CompressedTokens)
 }
@@ -120,21 +120,33 @@ func (l *Ledger) RecordUserMessage(ctx context.Context, event UserMessage) {
 		return
 	}
 	ms, ts := timestamp(event.At.Local())
-	l.appendAudit(ctx, "user_message_accepted", `INSERT INTO audit_user_message
+	l.writeDiagnostic(ctx, "user_message_accepted", `INSERT INTO audit_user_message
 		(ts_ms, ts, session_id, origin_session_id) VALUES (?, ?, ?, ?)`, ms, ts, event.SessionID, event.OriginSessionID)
 }
 
-func (l *Ledger) appendAudit(ctx context.Context, event string, query string, args ...any) {
-	if l.db == nil {
+const diagnosticWriteBudget = 500 * time.Millisecond
+
+// writeDiagnostic bounds the whole synchronous write, including time spent
+// waiting for the single internal connection. The same deadline also caps
+// SQLite's busy timeout after the lease has been acquired.
+func (l *Ledger) writeDiagnostic(ctx context.Context, operation, query string, args ...any) {
+	if l.db == nil || ctx.Err() != nil {
 		return
 	}
-	err := l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
-		_, err := queries.ExecContext(ctx, query, args...)
+	writeCtx, cancel := context.WithTimeout(ctx, diagnosticWriteBudget)
+	defer cancel()
+	err := l.db.WithConn(writeCtx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
+		_, err := queries.ExecContext(writeCtx, query, args...)
 		return err
 	})
-	if err != nil {
-		l.recordDatabaseFailure(ctx, event, err)
+	if err == nil || ctx.Err() != nil {
+		return
 	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(writeCtx.Err(), context.DeadlineExceeded) {
+		l.reportDatabaseFailure(ctx, operation, "busy", err)
+		return
+	}
+	l.recordDatabaseFailure(ctx, operation, err)
 }
 
 func (l *Ledger) recordDatabaseFailure(ctx context.Context, operation string, err error) {
@@ -149,6 +161,10 @@ func (l *Ledger) recordDatabaseFailure(ctx context.Context, operation string, er
 			kind = "busy"
 		}
 	}
+	l.reportDatabaseFailure(ctx, operation, kind, err)
+}
+
+func (l *Ledger) reportDatabaseFailure(ctx context.Context, operation, kind string, err error) {
 	if l.dbFailure != nil {
 		l.dbFailure(kind)
 	}

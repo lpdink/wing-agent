@@ -7,8 +7,6 @@ import (
 	"slices"
 	"time"
 	"unicode/utf8"
-
-	"github.com/lpdink/wing-agent/gateway/internal/wake"
 )
 
 type SessionReadout struct {
@@ -24,16 +22,23 @@ type WebSocketReadout struct {
 	RecycledBacklog, RecycledTimeout, RecycledFailed int64
 }
 
+type WakeDeliveryReadout struct {
+	Delivered, Failed uint64
+}
+
+type WakeReadout struct {
+	Session, Timer                  WakeDeliveryReadout
+	Held, DispatchFailed, WriteLost uint64
+}
+
 // Sources supplies the state owned by other gateway packages. Each optional
 // reader is invoked once per scrape and must provide its own race-free snapshot.
 // An error omits its samples and increments each affected collector's counter.
 type Sources struct {
 	SetupMode       bool
 	DBReady         bool
-	WebSockets      *WebSocketReadout
-	Wake            func() wake.Metrics
-	WSClients       func() (int, error)
-	Backlog         func() (totalBytes, maxBytes int64, err error)
+	WebSockets      func() (WebSocketReadout, error)
+	Wake            func() WakeReadout
 	RemoteToolHosts func() (int, error)
 	Terminals       func() (int, error)
 	Sessions        func() (SessionReadout, error)
@@ -69,7 +74,7 @@ func (r *Registry) Render(sources Sources) string {
 		metric Metric
 		read   func() (int, error)
 	}{
-		{WSClients, sources.WSClients}, {RemoteToolHosts, sources.RemoteToolHosts}, {Terminals, sources.Terminals},
+		{RemoteToolHosts, sources.RemoteToolHosts}, {Terminals, sources.Terminals},
 		{EventBusSubscribers, sources.Subscribers},
 	} {
 		if scalar.read == nil {
@@ -81,33 +86,11 @@ func (r *Registry) Render(sources Sources) string {
 			failed(scalar.metric)
 		}
 	}
-	if sources.Backlog != nil {
-		total, maximum, err := sources.Backlog()
-		if err != nil {
-			failed(WSBacklog, WSBacklogMax)
+	if sources.WebSockets != nil {
+		if ws, err := sources.WebSockets(); err != nil {
+			failed(WSClients, WSBacklog, WSBacklogMax, WSOutboundBytes, WSOutboundFrames, WSEventsChunked, WSClientsRecycled)
 		} else {
-			put(WSBacklog, float64(total))
-			put(WSBacklogMax, float64(maximum))
-		}
-	}
-	if ws := sources.WebSockets; ws != nil {
-		put(WSClients, float64(ws.Clients))
-		put(WSBacklog, float64(ws.BacklogBytes))
-		put(WSBacklogMax, float64(ws.MaxBacklogBytes))
-		put(WSOutboundBytes, float64(ws.OutboundBytes))
-		put(WSOutboundFrames, float64(ws.OutboundFrames))
-		put(WSEventsChunked, float64(ws.EventsChunked))
-		for _, recycled := range []struct {
-			reason string
-			count  int64
-		}{
-			{"backlog_exceeded", ws.RecycledBacklog},
-			{"write_timeout", ws.RecycledTimeout},
-			{"send_failed", ws.RecycledFailed},
-		} {
-			if recycled.count > 0 {
-				put(WSClientsRecycled, float64(recycled.count), recycled.reason)
-			}
+			collectWebSockets(ws, put)
 		}
 	}
 	if sources.Wake != nil {
@@ -144,15 +127,36 @@ func (r *Registry) Render(sources Sources) string {
 	put(EventLoopLagMax, r.maxLag.Seconds())
 	r.maxLag = 0
 	r.mu.Unlock()
-	body := render(r.snapshots(live))
+	body := render(r.snapshots(live, sources.Wake != nil))
 	r.Set(ScrapeDuration, time.Since(started).Seconds())
 	return body
 }
 
-func collectWake(snapshot wake.Metrics, put func(Metric, float64, ...string)) {
+func collectWebSockets(ws WebSocketReadout, put func(Metric, float64, ...string)) {
+	put(WSClients, float64(ws.Clients))
+	put(WSBacklog, float64(ws.BacklogBytes))
+	put(WSBacklogMax, float64(ws.MaxBacklogBytes))
+	put(WSOutboundBytes, float64(ws.OutboundBytes))
+	put(WSOutboundFrames, float64(ws.OutboundFrames))
+	put(WSEventsChunked, float64(ws.EventsChunked))
+	for _, recycled := range []struct {
+		reason string
+		count  int64
+	}{
+		{"backlog_exceeded", ws.RecycledBacklog},
+		{"write_timeout", ws.RecycledTimeout},
+		{"send_failed", ws.RecycledFailed},
+	} {
+		if recycled.count > 0 {
+			put(WSClientsRecycled, float64(recycled.count), recycled.reason)
+		}
+	}
+}
+
+func collectWake(snapshot WakeReadout, put func(Metric, float64, ...string)) {
 	for _, kind := range []struct {
 		name   string
-		counts wake.DeliveryCounts
+		counts WakeDeliveryReadout
 	}{
 		{"session", snapshot.Session}, {"timer", snapshot.Timer},
 	} {
