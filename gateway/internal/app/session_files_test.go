@@ -16,7 +16,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
-func TestUploadFileRejectsCollisionThatExceedsNameLimit(t *testing.T) {
+func TestUploadFileNameErrorDetails(t *testing.T) {
 	var document map[string]any
 	if err := json.Unmarshal([]byte(validDocument+"}"), &document); err != nil {
 		t.Fatal(err)
@@ -38,28 +38,50 @@ func TestUploadFileRejectsCollisionThatExceedsNameLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httpapi.New(httpapi.Options{SessionFiles: &sessionTransport{service: service, config: currentConfig}})
-	name := strings.Repeat("n", 124) + ".txt"
-	query := url.Values{"session_id": {id}, "name": {name}}
-	post := func(data string) *httptest.ResponseRecorder {
+	post := func(name, data string) *httptest.ResponseRecorder {
 		t.Helper()
+		query := url.Values{"session_id": {id}, "name": {name}}
 		response := httptest.NewRecorder()
 		server.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/session/files?"+query.Encode(), strings.NewReader(data)))
 		return response
 	}
+	assertBadRequest := func(response *httptest.ResponseRecorder, detail string) {
+		t.Helper()
+		var body httpapi.Error
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code != http.StatusBadRequest || body.Code != "bad_request" || body.Detail != detail {
+			t.Errorf("got %d %s\nwant 400 bad_request, detail %q", response.Code, response.Body, detail)
+		}
+	}
+	for _, tc := range []struct{ name, repr string }{
+		{"", `''`},
+		{"../escape", `'../escape'`},
+		{"a\x01b", `'a\x01b'`},
+		{"a'\x01b", `"a'\x01b"`},
+		{"a'\"\x01b", `'a\'"\x01b'`},
+		{"a\\\t\n\r", `'a\\\t\n\r'`},
+		{"a\u200b/\U000e0001b", `'a\u200b/\U000e0001b'`},
+		{strings.Repeat("图", 43), "'" + strings.Repeat("图", 43) + "'"},
+	} {
+		response := post(tc.name, "invalid name")
+		assertBadRequest(response, "invalid file name: "+tc.repr+" (expect non-empty UTF-8 encodable name, ≤ 128 bytes, no path separator / '..' / control char / leading '.')")
+	}
+	files := filepath.Join(root, id, "files")
+	if _, err := os.Stat(files); !os.IsNotExist(err) {
+		t.Fatalf("file directory after rejecting invalid names: %v", err)
+	}
+	stem := strings.Repeat("图", 40) + "ab'c"
+	name := stem + ".txt"
 	for range 2 {
-		if response := post("original"); response.Code != http.StatusOK {
+		if response := post(name, "original"); response.Code != http.StatusOK {
 			t.Fatalf("upload or retry: %d %s", response.Code, response.Body)
 		}
 	}
-	response := post("different bytes")
-	var body httpapi.Error
-	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if response.Code != http.StatusBadRequest || body.Code != "bad_request" || !strings.HasPrefix(body.Detail, "file name too long to disambiguate:") {
-		t.Fatalf("collision: %d %s", response.Code, response.Body)
-	}
-	files := filepath.Join(root, id, "files")
+	response := post(name, "changed!")
+	detail := `file name too long to disambiguate: "` + name + `" is already taken by different bytes, and the suffixed name "` + stem + `-2.txt" exceeds the 128 byte limit`
+	assertBadRequest(response, detail)
 	entries, err := os.ReadDir(files)
 	if err != nil || len(entries) != 1 || entries[0].Name() != name {
 		t.Fatalf("uploaded files after rejection: %v, %v", entries, err)
