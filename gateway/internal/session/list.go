@@ -4,7 +4,10 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"io/fs"
 	"slices"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
@@ -32,6 +35,7 @@ type Row struct {
 	ModelName       string                     `json:"model_name"`
 	ProviderName    string                     `json:"provider_name"`
 	DisplayName     *string                    `json:"model_display_name"`
+	SortTime        float64                    `json:"-"`
 }
 
 type listingBackend interface {
@@ -58,23 +62,34 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 		return nil, err
 	}
 	rows := make([]Row, 0)
+	if filter.Statuses != nil && len(filter.Statuses) == 0 {
+		return rows, nil
+	}
+	activeOnly := filter.Statuses != nil && !slices.Contains(filter.Statuses, "inactive")
 	seen := make(map[string]bool)
 	owners := s.ownersByID()
 	for _, backend := range []Backend{s.options.File, s.memory} {
-		var summaries []storage.Summary
-		scope, subset := backend.(listingBackend)
-		if subset && filter.Statuses != nil && !slices.Contains(filter.Statuses, "inactive") {
-			var ids []string
+		var ids []string
+		if activeOnly {
 			for id, owner := range owners {
 				if owner.managed.store == backend {
 					ids = append(ids, id)
 				}
 			}
-			summaries, err = scope.ReadSummariesForIDs(ids)
+			if len(ids) == 0 {
+				continue
+			}
+		}
+		var summaries []storage.Summary
+		if reader, ok := backend.(listingBackend); activeOnly && ok {
+			summaries, err = reader.ReadSummariesForIDs(ids)
 		} else {
 			summaries, err = backend.ListSummaries()
 		}
 		if err != nil {
+			if listPathUnavailable(backend, err) {
+				continue
+			}
 			return nil, err
 		}
 		for _, summary := range summaries {
@@ -95,7 +110,7 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 	slices.SortFunc(rows, func(a, b Row) int {
 		return cmp.Or(
 			cmp.Compare(statusOrder(a.Status), statusOrder(b.Status)),
-			sessionEpoch(b.ID, b.LastInteraction).Compare(sessionEpoch(a.ID, a.LastInteraction)),
+			cmp.Compare(b.SortTime, a.SortTime),
 			cmp.Compare(a.ID, b.ID),
 		)
 	})
@@ -110,30 +125,59 @@ func (s *Service) ownersByID() map[string]*Session {
 	return owners
 }
 
+// ReadListRow projects the exact key reported by a list change notification.
+// An owner shadows the same key in other backends, even when its row is hidden.
 func (s *Service) ReadListRow(ctx context.Context, id string) (*Row, error) {
-	s.mu.Lock()
-	key, store, err := s.resolveLocked(id)
-	owner := s.loaded[key]
-	s.mu.Unlock()
-	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrArchived) {
+	if storage.ValidateSessionID(id) != nil {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
+	s.mu.Lock()
+	owner := s.loaded[id]
+	s.mu.Unlock()
+	backends := []Backend{s.options.File, s.memory}
+	if owner != nil {
+		backends = []Backend{owner.managed.store}
 	}
-	backend, ok := store.(listingBackend)
-	if !ok {
-		return nil, ErrUnsupported
+	for _, backend := range backends {
+		// FileStore opens paths using filesystem identity. Require the exact
+		// directory entry so a notification for an alias cannot recreate a row.
+		if backend.Durable() {
+			key, err := backend.ResolveID(id)
+			if listPathUnavailable(backend, err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if key != id {
+				continue
+			}
+		}
+		reader, ok := backend.(listingBackend)
+		if !ok {
+			return nil, ErrUnsupported
+		}
+		summary, err := reader.ReadSummary(id)
+		if listPathUnavailable(backend, err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if summary != nil {
+			cfg, err := s.config()
+			if err != nil {
+				return nil, err
+			}
+			return listRow(ctx, cfg, *summary, owner)
+		}
 	}
-	summary, err := backend.ReadSummary(key)
-	if err != nil || summary == nil {
-		return nil, err
-	}
-	cfg, err := s.config()
-	if err != nil {
-		return nil, err
-	}
-	return listRow(ctx, cfg, *summary, owner)
+	return nil, nil
+}
+
+func listPathUnavailable(backend Backend, err error) bool {
+	return backend.Durable() && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) ||
+		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP))
 }
 
 func listRow(ctx context.Context, config *settings.Config, summary storage.Summary, owner *Session) (*Row, error) {
@@ -173,8 +217,28 @@ func listRow(ctx context.Context, config *settings.Config, summary storage.Summa
 		ID: summary.ID, Name: name, Workspace: meta.Workspace, ParentSessionID: meta.ParentSessionID,
 		LastInteraction: meta.LastInteraction, LastTurnEnd: meta.LastTurnEnd, LastTurnSubtype: meta.LastTurnSubtype,
 		Status: status, Tags: tags, TagMeta: cleanTagMeta(meta.TagMeta, tags), ModelID: nonempty(model.ID),
-		ModelName: model.Name, ProviderName: model.ProviderName, DisplayName: model.Spec.DisplayName,
+		ModelName: model.Name, ProviderName: model.ProviderName,
+		DisplayName: ModelDisplayName(config, model.ProviderName, model.Name),
+		SortTime:    sessionSortTime(summary.ID, meta.LastInteraction),
 	}, nil
+}
+
+// ModelDisplayName resolves the current display declaration for a bound call name.
+func ModelDisplayName(config *settings.Config, providerName, modelName string) *string {
+	provider, _ := config.LookupProvider(providerName)
+	spec, _ := provider.LookupModel(modelName)
+	if strings.TrimSpace(value(spec.DisplayName)) == "" {
+		return nil
+	}
+	return spec.DisplayName
+}
+
+func sessionSortTime(id string, interaction *string) float64 {
+	epoch := sessionEpoch(id, interaction)
+	if epoch.IsZero() {
+		return 0
+	}
+	return float64(epoch.UnixMicro()) / 1e6
 }
 
 func (f ListFilter) matches(row Row) bool {
