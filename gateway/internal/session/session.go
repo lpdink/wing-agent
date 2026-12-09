@@ -92,6 +92,7 @@ type operation func(*state)
 type Session struct {
 	id         string
 	root       context.Context
+	stop       context.CancelFunc
 	journal    Journal
 	managed    *managedSession
 	run        RunTurn
@@ -135,13 +136,15 @@ func New(ctx context.Context, id string, journal Journal, history []conversation
 }
 
 func startOwner(ctx context.Context, id string, journal Journal, chain *conversation.Chain, run RunTurn, managed *managedSession) *Session {
-	s := &Session{id: id, root: ctx, journal: journal, managed: managed, run: run, operations: make(chan operation), done: make(chan struct{})}
+	root, stop := context.WithCancel(ctx)
+	s := &Session{id: id, root: root, stop: stop, journal: journal, managed: managed, run: run, operations: make(chan operation), done: make(chan struct{})}
 	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]Send), aliasWatchers: make(map[string]struct{}), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
 	return s
 }
 
 func (s *Session) loop(st state) {
 	defer close(s.done)
+	defer s.stop()
 	if st.managed != nil && st.managed.materialized {
 		st.loadPending()
 	}
@@ -154,7 +157,11 @@ func (s *Session) loop(st state) {
 			canceled = nil
 			st.close()
 		}
-		if st.closing && st.active == nil && st.compact == nil {
+		if !st.closing && s.root.Err() != nil {
+			canceled = nil
+			st.close()
+		}
+		if st.closing && st.active == nil && st.compact == nil && st.background == nil {
 			st.flush()
 			if st.managed != nil && st.managed.log != nil {
 				st.managed.log.Seal()
@@ -172,9 +179,7 @@ func (st *state) close() {
 	if st.compact != nil {
 		st.compact.cancel()
 	}
-	if st.background != nil {
-		st.background.cancel()
-	}
+	st.cancelBackground()
 	st.inbox.discardQueue()
 	st.interruptQuestions()
 	if st.active != nil {
@@ -402,7 +407,18 @@ func (st *state) status() string {
 // Interrupt cancels the turn and drops the input present at admission. Inputs
 // posted while the turn settles can still start a successor turn.
 func (s *Session) Interrupt(ctx context.Context) error {
-	settled, err := invoke(ctx, s, func(st *state) (<-chan struct{}, error) {
+	settled, err := s.beginInterrupt(ctx)
+	if err != nil {
+		return err
+	}
+	return s.waitInterrupt(ctx, settled)
+}
+
+func (s *Session) beginInterrupt(ctx context.Context) (<-chan struct{}, error) {
+	return invoke(ctx, s, func(st *state) (<-chan struct{}, error) {
+		if st.closing || s.root.Err() != nil {
+			return nil, ErrClosed
+		}
 		ids := st.inbox.discardQueue()
 		if st.compact != nil {
 			st.compact.cancel()
@@ -419,8 +435,11 @@ func (s *Session) Interrupt(ctx context.Context) error {
 		st.active.cancel()
 		return st.active.settled, nil
 	})
-	if err != nil || settled == nil {
-		return err
+}
+
+func (s *Session) waitInterrupt(ctx context.Context, settled <-chan struct{}) error {
+	if settled == nil {
+		return nil
 	}
 	wait := time.NewTimer(s.interruptWait())
 	defer wait.Stop()
@@ -454,10 +473,7 @@ func (s *Session) Interrupt(ctx context.Context) error {
 
 // Close waits for outstanding work to settle and stops the owner.
 func (s *Session) Close(ctx context.Context) error {
-	err := change(ctx, s, func(st *state) error { st.close(); return nil })
-	if err != nil && !errors.Is(err, ErrClosed) {
-		return err
-	}
+	s.stop()
 	select {
 	case <-s.done:
 		return nil

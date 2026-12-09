@@ -96,6 +96,7 @@ type App struct {
 	activeWire   atomic.Pointer[httpapi.Server]
 	terminal     *terminal.Service
 	server       *http.Server
+	cancelHTTP   context.CancelFunc
 
 	changes  sync.Mutex
 	requests requestDrain
@@ -269,7 +270,12 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return stats, stats.Clients
 	}, remoteAdapter)
 	a.metrics.startHeartbeat()
-	a.server = &http.Server{Handler: http.HandlerFunc(a.serveRequest), ReadHeaderTimeout: 10 * time.Second}
+	requestContext, cancelHTTP := context.WithCancel(context.Background())
+	a.cancelHTTP = cancelHTTP
+	a.server = &http.Server{
+		Handler: http.HandlerFunc(a.serveRequest), ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return requestContext },
+	}
 	ready = true
 	return a, nil
 }
@@ -308,15 +314,20 @@ func (a *App) Shutdown(ctx context.Context) error {
 
 func (a *App) shutdown(grace context.Context) error {
 	drained := a.requests.stop()
+	a.cancelHTTP()
 	a.wire.Close()
-	a.terminal.Shutdown()
-	err := a.server.Shutdown(grace)
+	// Bound the transport drain so a stalled connection leaves time for wake
+	// settlement. Canceling requests also interrupts work like manual compaction.
+	httpGrace, cancelHTTPGrace := context.WithTimeout(grace, time.Second)
+	err := a.server.Shutdown(httpGrace)
 	if err != nil {
-		if errors.Is(err, grace.Err()) {
+		if errors.Is(err, httpGrace.Err()) {
 			err = nil
 		}
 		err = errors.Join(err, a.server.Close())
 	}
+	cancelHTTPGrace()
+	a.terminal.Shutdown()
 	<-drained
 	if a.services.Drain != nil {
 		err = errors.Join(err, a.services.Drain(grace))

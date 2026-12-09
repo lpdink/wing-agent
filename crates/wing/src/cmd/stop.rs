@@ -16,8 +16,7 @@ pub enum StopOutcome {
     Stopped,
     /// Nothing was listening on the configured endpoint (already stopped).
     NotRunning,
-    /// Shutdown was accepted but the process was still reachable after the
-    /// poll window (a restart may therefore race the old process).
+    /// The gateway was still reachable or held the data lock after the poll window.
     ShutdownInitiated,
 }
 
@@ -34,7 +33,7 @@ pub async fn stop_gateway() -> anyhow::Result<()> {
             super::common::println_or_ignore(format_args!("Gateway is not running"))
         }
         StopOutcome::ShutdownInitiated => super::common::println_or_ignore(format_args!(
-            "Gateway shutdown initiated (still reachable after 5s)"
+            "Gateway shutdown initiated (still reachable after 5s or the data lock is held)"
         )),
     }
     Ok(())
@@ -56,29 +55,57 @@ pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOut
     let client = wing_api_client::GatewayClient::new(&http_base, api_key.as_deref())
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
-    // Send shutdown request.
-    match client.shutdown().await {
-        Ok(()) => {}
-        Err(wing_api_client::ApiClientError::Transport(e)) if e.is_connect() => {
-            // Connection refused — gateway is not running.
-            return Ok(StopOutcome::NotRunning);
-        }
-        Err(e) => {
-            anyhow::bail!("Failed to stop gateway: {e}");
-        }
-    }
+    let mut reachable = match client.shutdown().await {
+        Ok(()) => true,
+        Err(wing_api_client::ApiClientError::Transport(e)) if e.is_connect() => false,
+        Err(e) => anyhow::bail!("Failed to stop gateway: {e}"),
+    };
+    let outcome = if reachable {
+        StopOutcome::Stopped
+    } else {
+        StopOutcome::NotRunning
+    };
 
-    // Poll health endpoint until gateway is down (max 5 seconds).
     let poll_interval = Duration::from_millis(100);
-    let timeout = Duration::from_secs(5);
-    let deadline = std::time::Instant::now() + timeout;
-
-    while std::time::Instant::now() < deadline {
-        tokio::time::sleep(poll_interval).await;
-        if client.health().await.is_err() {
-            return Ok(StopOutcome::Stopped);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !reachable && gateway_data_released()? {
+            return Ok(outcome);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(StopOutcome::ShutdownInitiated);
+        }
+        tokio::time::sleep(poll_interval.min(remaining)).await;
+        match tokio::time::timeout_at(deadline, client.health()).await {
+            Ok(health) => reachable = health.is_ok(),
+            Err(_) => return Ok(StopOutcome::ShutdownInitiated),
         }
     }
+}
 
-    Ok(StopOutcome::ShutdownInitiated)
+/// The native gateway locks the core directory until SQLite and the session
+/// store have closed. A shared probe checks the same inode without creating a
+/// file. A legacy gateway leaves this directory unlocked.
+#[cfg(unix)]
+fn gateway_data_released() -> std::io::Result<bool> {
+    use std::fs::{File, TryLockError};
+    use std::io::ErrorKind;
+
+    let core = super::backend_config::wing_root().join("core");
+    let directory = match File::open(core) {
+        Ok(directory) => directory,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(err),
+    };
+    match directory.try_lock_shared() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn gateway_data_released() -> std::io::Result<bool> {
+    Ok(true)
 }
