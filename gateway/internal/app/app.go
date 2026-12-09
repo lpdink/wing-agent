@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -55,29 +56,34 @@ type Options struct {
 	Host                   *string
 	Port                   *int
 	Version, Commit        string
-	LogOutput              *os.File
+	LogOutput              io.Writer
 	Shutdown               func()
 	Services               func(context.Context, Dependencies) Services
 }
 
 type App struct {
-	Endpoint settings.Endpoint
-	version  string
-	docs     *settings.Store
-	path     string
-	cwd      string
-	storeErr error
-	logger   *slog.Logger
-	level    *slog.LevelVar
-	pool     *provider.Pool
-	tools    *tools.Registry
-	db       *sqlite.DB
-	services Services
-	wire     *httpapi.Server
-	server   *http.Server
+	Endpoint     settings.Endpoint
+	ctx          context.Context
+	version      string
+	docs         *settings.Store
+	path         string
+	cwd          string
+	storeErr     error
+	sessionsPath string
+	coreLock     *os.File
+	sessionLock  *os.File
+	logger       *slog.Logger
+	level        *slog.LevelVar
+	pool         *provider.Pool
+	tools        *tools.Registry
+	db           *sqlite.DB
+	services     Services
+	wire         *httpapi.Server
+	server       *http.Server
 
-	changes sync.Mutex
-	state   atomic.Pointer[state]
+	changes  sync.Mutex
+	requests requestDrain
+	state    atomic.Pointer[state]
 }
 
 type state struct {
@@ -97,6 +103,17 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	core := filepath.Dir(path)
+	coreLock, err := lockDirectory(core, nil)
+	if err != nil {
+		return nil, err
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			_ = coreLock.Close()
+		}
+	}()
 	boot := settings.Boot(path)
 	endpoint := settings.DefaultEndpoint()
 	if boot.Endpoint != nil {
@@ -122,7 +139,6 @@ func New(ctx context.Context, options Options) (*App, error) {
 	level := new(slog.LevelVar)
 	level.Set(slog.LevelWarn)
 	logger := slog.New(slog.NewTextHandler(options.LogOutput, &slog.HandlerOptions{Level: level}))
-	core := filepath.Dir(path)
 	sessionsPath := options.SessionsPath
 	if sessionsPath == "" {
 		sessionsPath = filepath.Join(core, "sessions")
@@ -148,9 +164,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if err != nil {
 		logger.Error("wing.db disabled", "error", err)
 	}
-	a := &App{Endpoint: endpoint, path: path, version: options.Version, cwd: cwd,
+	a := &App{Endpoint: endpoint, ctx: ctx, path: path, version: options.Version, cwd: cwd,
 		docs: settings.NewStore(path), logger: logger, level: level, storeErr: storeErr,
-		pool: pool, tools: registry, db: db}
+		pool: pool, tools: registry, db: db, sessionsPath: sessionsPath, coreLock: coreLock}
 	a.setSetup(boot.Problems)
 	if options.Services != nil {
 		a.services = options.Services(ctx, Dependencies{
@@ -161,7 +177,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		})
 	}
 	if boot.OK() {
-		result := a.enterOperational(ctx, boot.Config)
+		result := a.enterOperational(boot.Config)
 		if !result.OK {
 			boot.Reason = settings.InvalidConfig
 			a.setSetup([]settings.Problem{setupFailure(result)})
@@ -174,10 +190,14 @@ func New(ctx context.Context, options Options) (*App, error) {
 	} else {
 		origins = snapshot.config.Gateway().CORS.Origins
 	}
+	policyHost := endpoint.Host
+	if policyHost == "" {
+		policyHost = "0.0.0.0"
+	}
 	a.wire = httpapi.New(httpapi.Options{
-		Host: endpoint.Host, Version: options.Version, Commit: options.Commit, Started: started,
+		Host: policyHost, Version: options.Version, Commit: options.Commit, Started: started,
 		Origins: origins, Policy: func() httpapi.Policy { return a.state.Load().policy },
-		Shutdown: options.Shutdown, Sessions: a.services.Sessions,
+		Shutdown: options.Shutdown, Sessions: a.services.Sessions, Middleware: a.serializeSettings,
 		Register: func(router *httpapi.Router) {
 			a.register(router)
 			if a.services.Register != nil {
@@ -185,7 +205,8 @@ func New(ctx context.Context, options Options) (*App, error) {
 			}
 		},
 	})
-	a.server = &http.Server{Handler: a.wire, ReadHeaderTimeout: 10 * time.Second}
+	a.server = &http.Server{Handler: http.HandlerFunc(a.serveRequest), ReadHeaderTimeout: 10 * time.Second}
+	ready = true
 	return a, nil
 }
 
@@ -199,16 +220,30 @@ func (a *App) Serve(listener net.Listener) error {
 }
 
 func (a *App) Shutdown(ctx context.Context) error {
+	drained := a.requests.stop()
 	a.wire.Close()
 	err := a.server.Shutdown(ctx)
 	if err != nil {
 		err = errors.Join(err, a.server.Close())
 	}
+	if err == nil {
+		select {
+		case <-drained:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
 	if a.services.Close != nil {
 		err = errors.Join(err, a.services.Close(ctx))
 	}
 	a.pool.Close()
-	return errors.Join(err, a.db.Close())
+	err = errors.Join(err, a.db.Close())
+	if err != nil {
+		// A timed-out handler may still hold a storage reference. The process
+		// keeps its locks until exit in that case.
+		return err
+	}
+	return errors.Join(closeDirectory(a.sessionLock), closeDirectory(a.coreLock))
 }
 
 func (a *App) setSetup(problems []settings.Problem) {

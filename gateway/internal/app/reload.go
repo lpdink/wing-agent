@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -42,7 +43,7 @@ func setupFailure(result reloadResult) settings.Problem {
 	return settings.Problem{Kind: settings.InvalidValue, Message: "配置合法但运行时装配失败：" + last.Name + ": " + *last.Detail}
 }
 
-func (a *App) enterOperational(ctx context.Context, config *settings.Config) reloadResult {
+func (a *App) enterOperational(config *settings.Config) reloadResult {
 	result := reloadResult{OK: true}
 	result.add("config.yaml", "", nil)
 	values := config.Values()
@@ -58,18 +59,25 @@ func (a *App) enterOperational(ctx context.Context, config *settings.Config) rel
 	if err == nil {
 		err = a.storeErr
 	}
+	var sessionLock *os.File
+	if err == nil {
+		sessionLock, err = lockDirectory(a.sessionsPath, a.coreLock)
+	}
 	if err == nil {
 		_, err = a.resetProviders(values)
 	}
 	if !result.add("runtime", "", err) {
+		_ = closeDirectory(sessionLock)
 		return result
 	}
 	if a.services.Start != nil {
-		err = a.services.Start(ctx, config)
+		err = a.services.Start(a.ctx, config)
 	}
 	if !result.add("background jobs", "", err) {
+		_ = closeDirectory(sessionLock)
 		return result
 	}
+	a.sessionLock = sessionLock
 	var authDetail string
 	if values.Gateway.Auth.Enabled && len(values.Gateway.Auth.Keys) == 0 {
 		authDetail = "gateway.auth.enabled=true but keys list is empty — ALL requests (including /api/system/reload) will be rejected with 401. Edit config.yaml and restart to fix."
