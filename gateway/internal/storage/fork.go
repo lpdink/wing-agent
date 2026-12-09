@@ -147,7 +147,7 @@ func (stage *fileForkStage) Publish(ctx context.Context, id string) (MessageLog,
 	if err != nil {
 		return nil, err
 	}
-	if _, recovering := s.confirmedOffset(id); archived != "" || recovering {
+	if _, recovering := s.appendPublish.Load(id); archived != "" || recovering {
 		return nil, fmt.Errorf("publish fork %q: %w", id, fs.ErrExist)
 	}
 	if err := ctx.Err(); err != nil {

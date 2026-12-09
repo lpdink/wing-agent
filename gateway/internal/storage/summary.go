@@ -91,7 +91,7 @@ func (s *FileStore) Exists(id string) (bool, error) {
 	if err != nil || meta != nil {
 		return meta != nil, err
 	}
-	return liveHistoryExists(dir)
+	return s.liveHistoryExists(id, dir)
 }
 
 func liveHistoryExists(dir string) (bool, error) {
@@ -99,16 +99,26 @@ func liveHistoryExists(dir string) (bool, error) {
 	if err != nil || (intent != nil && intent.staged && intent.previousSize == noPreviousHistory) {
 		return false, err
 	}
+	appendIntent, err := liveAppendIntent(dir)
+	if err != nil || (appendIntent != nil && !appendIntent.Confirmed && appendIntent.PreviousSize == noPreviousHistory) {
+		return false, err
+	}
 	history, err := stat(pathIn(dir, historyFile))
 	return history != nil, err
+}
+
+func (s *FileStore) liveHistoryExists(id, dir string) (bool, error) {
+	if offset, pending := s.appendPublish.Load(id); pending && offset.(int64) == noPreviousHistory {
+		return false, nil
+	}
+	return liveHistoryExists(dir)
 }
 
 func isListed(dir string, meta Metadata) (bool, error) {
 	if len(meta.Tags) != 0 {
 		return true, nil
 	}
-	history, err := stat(pathIn(dir, historyFile))
-	return history != nil, err
+	return liveHistoryExists(dir)
 }
 
 func (s *FileStore) IsListedSession(id string) (bool, error) {
@@ -128,7 +138,7 @@ func (s *FileStore) IsListedSession(id string) (bool, error) {
 	if meta := loadMetadata(dir); meta != nil && len(meta.Tags) != 0 {
 		return true, nil
 	}
-	return liveHistoryExists(dir)
+	return s.liveHistoryExists(id, dir)
 }
 
 func valueMetadata(meta *Metadata) Metadata {
@@ -336,7 +346,14 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 		return nil, nil, 0, err
 	}
 	meta := valueMetadata(metadataFromRead(pathIn(dir.Name(), metadataFile), data, err))
-	offset, recovering := s.confirmedOffset(id)
+	appendIntent, err := readAppendIntent(dir.OpenFile)
+	if err != nil {
+		return nil, nil, 0, nil
+	}
+	offset, recovering, err := s.appendBoundary(id, dir.Name(), appendIntent)
+	if err != nil {
+		return nil, nil, 0, nil
+	}
 	intent, err := readBindingState(dir.Lstat, dir.OpenFile)
 	if err != nil {
 		return nil, nil, 0, nil // an unreadable intent cannot establish a history boundary

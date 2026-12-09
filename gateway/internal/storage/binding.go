@@ -102,15 +102,8 @@ func (l *fileLog) commitBinding(id string, data []byte, records []json.RawMessag
 	if err := s.settleBinding(id, dir); err != nil {
 		return Indeterminate, err
 	}
-	if previous, recovering := s.confirmedOffset(id); recovering {
-		directory, err := realDirectory(dir)
-		if err != nil || !directory {
-			return Indeterminate, s.recoverError(id, errors.Join(fs.ErrNotExist, err))
-		}
-		if err := s.restoreBindingHistory(dir, previous); err != nil {
-			return Indeterminate, s.recoverError(id, err)
-		}
-		s.recovery.Delete(id)
+	if err := s.settleAppend(id, dir); err != nil {
+		return Indeterminate, err
 	}
 	metaPath := pathIn(dir, metadataFile)
 	info, err := stat(metaPath)
