@@ -272,6 +272,9 @@ func (s *Sink) rotate(now time.Time) error {
 	if day == s.day {
 		return nil
 	}
+	if err := os.MkdirAll(s.dir, 0o777); err != nil {
+		return err
+	}
 	name := "wing_" + day + ".log"
 	file, err := os.OpenFile(filepath.Join(s.dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o666)
 	if err != nil {

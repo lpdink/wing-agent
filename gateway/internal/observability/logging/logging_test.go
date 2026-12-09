@@ -191,3 +191,32 @@ func TestDailyFileRecoversAfterFailedOpen(t *testing.T) {
 		t.Fatalf("write after close: %v", err)
 	}
 }
+
+func TestRotationRecreatesMissingLogDirectory(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "logs")
+	now := time.Date(2026, 3, 5, 23, 59, 58, 0, time.Local)
+	sink, err := New(dir, io.Discard, slog.LevelInfo, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	logger := sink.Logger()
+	logger.InfoContext(t.Context(), "before archive")
+	archived := filepath.Join(root, "logs-archived")
+	if err := os.Rename(dir, archived); err != nil {
+		t.Fatal(err)
+	}
+	now = now.AddDate(0, 0, 1)
+	logger.InfoContext(t.Context(), "after archive")
+	link, err := os.Readlink(filepath.Join(dir, "new.log"))
+	if err != nil || link != "wing_2026-03-06.log" {
+		t.Fatalf("recreated link = %q, %v", link, err)
+	}
+	if got := readFile(t, filepath.Join(dir, "new.log")); !strings.Contains(got, "after archive") || strings.Contains(got, "before archive") {
+		t.Fatalf("recreated log: %s", got)
+	}
+	if got := readFile(t, filepath.Join(archived, "new.log")); !strings.Contains(got, "before archive") || strings.Contains(got, "after archive") {
+		t.Fatalf("archived log: %s", got)
+	}
+}

@@ -31,7 +31,8 @@ func (l *Ledger) RecordSessionCreated(ctx context.Context, session CatalogSessio
 	if l.db == nil {
 		return
 	}
-	args := catalogArgs(session, l.now().Local(), "create")
+	ms, ts := timestamp(l.now())
+	args := catalogArgs(session, catalogStamp{ms: ms, text: ts}, "create")
 	err := l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
 		_, err := queries.ExecContext(ctx, insertCatalog, args...)
 		return err
@@ -52,6 +53,9 @@ type CatalogCandidate struct {
 // BackfillCatalog inserts the missing candidates in one transaction. The iterator
 // may report a source error and continue yielding candidates from other sources.
 func (l *Ledger) BackfillCatalog(ctx context.Context, candidates iter.Seq2[CatalogCandidate, error]) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if l.db == nil {
 		return 0, nil
 	}
@@ -61,6 +65,7 @@ func (l *Ledger) BackfillCatalog(ctx context.Context, candidates iter.Seq2[Catal
 		return 0, err
 	}
 	var batch [][]any
+	location := l.now().Location()
 	for candidate, err := range candidates {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -72,10 +77,17 @@ func (l *Ledger) BackfillCatalog(ctx context.Context, candidates iter.Seq2[Catal
 		if _, exists := known[candidate.SessionID]; exists {
 			continue
 		}
-		if at, source, ok := l.catalogTime(ctx, candidate); ok {
+		at, source, ok := l.catalogTime(ctx, candidate, location)
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if ok {
 			batch = append(batch, catalogArgs(candidate.CatalogSession, at, source))
 			known[candidate.SessionID] = struct{}{}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	if len(batch) == 0 {
 		return 0, nil
@@ -127,15 +139,18 @@ func (l *Ledger) catalogIDs(ctx context.Context) (map[string]struct{}, error) {
 	return known, err
 }
 
-func (l *Ledger) catalogTime(ctx context.Context, candidate CatalogCandidate) (time.Time, string, bool) {
+func (l *Ledger) catalogTime(ctx context.Context, candidate CatalogCandidate, location *time.Location) (catalogStamp, string, bool) {
 	const idTimeLayout = "20060102-150405"
 	if len(candidate.SessionID) >= len(idTimeLayout) {
-		if at, err := time.ParseInLocation(idTimeLayout, candidate.SessionID[:len(idTimeLayout)], time.Local); err == nil && at.Year() > 0 {
-			return at, "id", true
+		if at, err := time.Parse(idTimeLayout, candidate.SessionID[:len(idTimeLayout)]); err == nil && at.Year() > 0 {
+			return localCatalogStamp(at, location), "id", true
 		}
 	}
 	if candidate.FirstRecord != nil {
 		raw, err := candidate.FirstRecord(ctx)
+		if ctx.Err() != nil {
+			return catalogStamp{}, "", false
+		}
 		if err != nil {
 			l.log.WarnContext(ctx, "session_catalog: cannot read first history record", "session_id", candidate.SessionID, "error", err)
 		} else {
@@ -144,7 +159,7 @@ func (l *Ledger) catalogTime(ctx context.Context, candidate CatalogCandidate) (t
 				for _, key := range []string{"ts", "created_at"} {
 					var stamp string
 					if json.Unmarshal(record[key], &stamp) == nil {
-						if at, ok := parseCatalogTime(stamp); ok {
+						if at, ok := parseCatalogTime(stamp, location); ok {
 							return at, "log", true
 						}
 					}
@@ -152,33 +167,19 @@ func (l *Ledger) catalogTime(ctx context.Context, candidate CatalogCandidate) (t
 			}
 		}
 	}
-	at, ok := parseCatalogTime(candidate.LastInteraction)
+	at, ok := parseCatalogTime(candidate.LastInteraction, location)
 	return at, "meta", ok
 }
 
-func parseCatalogTime(raw string) (time.Time, bool) {
-	const dateTime = "2006-01-02T15:04:05"
-	if len(raw) > len(time.DateOnly) && raw[10] == ' ' {
-		raw = raw[:10] + "T" + raw[11:]
-	}
-	for _, layout := range []string{time.RFC3339Nano, dateTime, "2006-01-02T15:04", time.DateOnly, "20060102"} {
-		if at, err := time.ParseInLocation(layout, raw, time.Local); err == nil && at.Year() > 0 {
-			if layout == time.RFC3339Nano {
-				_, offset := at.Zone()
-				at = at.In(time.FixedZone("explicit offset", offset))
-			}
-			return at, true
-		}
-	}
-	return time.Time{}, false
+func catalogArgs(session CatalogSession, at catalogStamp, source string) []any {
+	return []any{session.SessionID, at.ms, at.text, source, sqlText(session.ParentSessionID), sqlText(session.ForkedFrom),
+		sqlText(session.Workspace), sqlText(session.TemplateName), sqlText(session.ModelID)}
 }
 
-func catalogArgs(session CatalogSession, at time.Time, source string) []any {
-	ms, ts := timestamp(at)
-	if at.Location() != time.Local {
-		// Existing aware metadata retains its original offset in created_ts.
-		ts += at.Format("-07:00")
+// Copy optional fields before returning to an iterator that may reuse them.
+func sqlText(value *string) any {
+	if value == nil {
+		return nil
 	}
-	return []any{session.SessionID, ms, ts, source, session.ParentSessionID, session.ForkedFrom,
-		session.Workspace, session.TemplateName, session.ModelID}
+	return *value
 }

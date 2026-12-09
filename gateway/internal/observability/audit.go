@@ -128,7 +128,7 @@ func (l *Ledger) appendAudit(ctx context.Context, event string, query string, ar
 	if l.db == nil {
 		return
 	}
-	err := l.db.WithConn(ctx, 0, func(queries *sqlite.Queries) error {
+	err := l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
 		_, err := queries.ExecContext(ctx, query, args...)
 		return err
 	})
