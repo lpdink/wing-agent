@@ -94,6 +94,9 @@ type usageWindow struct {
 // Report reads a single connection's view of the audit facts. A degraded database
 // yields the same empty shape as an available one, without a false scope 404.
 func (l *Ledger) Report(ctx context.Context, query UsageQuery, label ModelLabel) (UsageReport, error) {
+	if err := ctx.Err(); err != nil {
+		return UsageReport{}, err
+	}
 	window, group, limit, err := parseUsageQuery(query, l.now().Local())
 	if err != nil {
 		return UsageReport{}, err
@@ -128,7 +131,10 @@ func (l *Ledger) Report(ctx context.Context, query UsageQuery, label ModelLabel)
 		}
 	}
 	window.resolveAll(dataSince)
-	rows, truncated := projectUsage(window, group, limit, buckets, label)
+	rows, truncated, err := projectUsage(ctx, window, group, limit, buckets, label)
+	if err != nil {
+		return UsageReport{}, err
+	}
 	return UsageReport{
 		Range:   UsageRange{window.start.Format(time.DateOnly), window.end.Format(time.DateOnly), dataSince},
 		GroupBy: group, Totals: totals, Rows: rows, Truncated: truncated,
@@ -215,32 +221,47 @@ type usageBucket struct {
 	measures  Measures
 }
 
-func projectUsage(window usageWindow, group GroupBy, limit int, buckets []usageBucket, label ModelLabel) ([]UsageRow, bool) {
+func projectUsage(ctx context.Context, window usageWindow, group GroupBy, limit int, buckets []usageBucket, label ModelLabel) ([]UsageRow, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	rows := make([]UsageRow, 0, len(buckets))
 	switch group {
 	case ByDay:
 		days := make(map[string]Measures, len(buckets))
 		for _, bucket := range buckets {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
 			days[bucket.key] = bucket.measures
 		}
 		for day := window.start; !day.After(window.end); day = day.AddDate(0, 0, 1) {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
 			key := day.Format(time.DateOnly)
 			rows = append(rows, UsageRow{Key: key, Measures: days[key]})
 		}
-		return rows, false
+		return rows, false, ctx.Err()
 	case ByOrigin:
 		rows = []UsageRow{{Key: "me"}, {Key: "agents"}}
 		for _, bucket := range buckets {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
 			i := 0
 			if bucket.parent != nil {
 				i = 1
 			}
 			rows[i].Measures.add(bucket.measures)
 		}
-		return rows, false
+		return rows, false, ctx.Err()
 	case ByWorkspace, ByAgent:
 		groups := make(map[string]Measures)
 		for _, bucket := range buckets {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
 			key := bucket.workspace
 			if group == ByAgent {
 				key = bucket.template
@@ -251,10 +272,16 @@ func projectUsage(window usageWindow, group GroupBy, limit int, buckets []usageB
 			groups[name] = sum
 		}
 		for key, measures := range groups {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
 			rows = append(rows, UsageRow{Key: key, Measures: measures})
 		}
 	default:
 		for _, bucket := range buckets {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
 			row := UsageRow{Key: bucket.key, Measures: bucket.measures, ParentSessionID: bucket.parent}
 			if group == ByModel {
 				row.Key = bucket.provider + "/" + bucket.key
@@ -264,6 +291,9 @@ func projectUsage(window usageWindow, group GroupBy, limit int, buckets []usageB
 			}
 			rows = append(rows, row)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 	slices.SortStableFunc(rows, func(a, b UsageRow) int {
 		order := cmp.Compare(b.ToolCalls, a.ToolCalls)
@@ -280,9 +310,12 @@ func projectUsage(window usageWindow, group GroupBy, limit int, buckets []usageB
 	if group == BySession && window.sessionID != nil {
 		anchor := UsageRow{Key: *window.sessionID}
 		for index, row := range rows {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
 			if row.Key == anchor.Key {
 				if index < len(kept) {
-					return kept, truncated
+					return kept, truncated, ctx.Err()
 				}
 				anchor = row
 				break
@@ -290,7 +323,7 @@ func projectUsage(window usageWindow, group GroupBy, limit int, buckets []usageB
 		}
 		kept = append(kept, anchor)
 	}
-	return kept, truncated
+	return kept, truncated, ctx.Err()
 }
 
 // Compare full-width sums without overflowing a signed 64-bit token count.

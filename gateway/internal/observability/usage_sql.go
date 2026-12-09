@@ -10,10 +10,17 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 )
 
+// Every local offset is less than 24 hours in magnitude. Once a fact is
+// 48 hours after the first epoch in its table, its frozen wall time cannot
+// be earlier than that first fact's wall time, even across offset changes.
+// Bound each textual MIN by that indexed prefix to avoid full history scans.
 const earliestUsageDay = `SELECT MIN(day) FROM (
-	SELECT (SELECT substr(ts, 1, 10) FROM audit_llm_call ORDER BY ts_ms LIMIT 1) AS day
-	UNION ALL SELECT (SELECT substr(ts, 1, 10) FROM audit_tool_call ORDER BY ts_ms LIMIT 1)
-	UNION ALL SELECT (SELECT substr(ts, 1, 10) FROM audit_user_message ORDER BY ts_ms LIMIT 1)
+	SELECT MIN(substr(ts, 1, 10)) AS day FROM audit_llm_call
+	WHERE ts_ms <= (SELECT MIN(ts_ms) FROM audit_llm_call) + :epoch_guard
+	UNION ALL SELECT MIN(substr(ts, 1, 10)) FROM audit_tool_call
+	WHERE ts_ms <= (SELECT MIN(ts_ms) FROM audit_tool_call) + :epoch_guard
+	UNION ALL SELECT MIN(substr(ts, 1, 10)) FROM audit_user_message
+	WHERE ts_ms <= (SELECT MIN(ts_ms) FROM audit_user_message) + :epoch_guard
 )`
 
 const usageScopeExists = `SELECT 1 FROM (
@@ -59,7 +66,7 @@ const measureColumns = `COUNT(DISTINCT session_id) AS sessions,
 
 func earliestDay(ctx context.Context, queries *sqlite.Queries) (*string, error) {
 	var raw any
-	err := queries.QueryRowContext(ctx, earliestUsageDay).Scan(&raw)
+	err := queries.QueryRowContext(ctx, earliestUsageDay, sql.Named("epoch_guard", (48*time.Hour).Milliseconds())).Scan(&raw)
 	return usageText(raw), err
 }
 
