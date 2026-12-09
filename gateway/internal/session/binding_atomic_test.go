@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
@@ -149,5 +151,99 @@ func TestToolBindingWriteFailures(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The storage tests inject directory sync errors on disk. This adapter holds
+// the outcome at the session port so the owner can be tested deterministically.
+type withheldBindingStore struct {
+	*storage.FileStore
+	allowConfirmation bool
+}
+
+func (s *withheldBindingStore) OpenLog(id string) (storage.MessageLog, error) {
+	log, err := s.FileStore.OpenLog(id)
+	if err != nil {
+		return nil, err
+	}
+	return &withheldBindingLog{MessageLog: log, store: s}, nil
+}
+
+type withheldBindingLog struct {
+	storage.MessageLog
+	store   *withheldBindingStore
+	meta    storage.Metadata
+	records []json.RawMessage
+}
+
+func (l *withheldBindingLog) CommitBinding(meta storage.Metadata, records []json.RawMessage) (storage.WriteResult, error) {
+	if l.records != nil {
+		return storage.Indeterminate, storage.ErrRecoveryRequired
+	}
+	l.meta, l.records = meta, records
+	return storage.Indeterminate, storage.ErrBindingUnconfirmed
+}
+
+func (l *withheldBindingLog) ConfirmBinding() error {
+	if !l.store.allowConfirmation {
+		return storage.ErrRecoveryRequired
+	}
+	committer := l.MessageLog.(interface {
+		CommitBinding(storage.Metadata, []json.RawMessage) (storage.WriteResult, error)
+	})
+	if err := historyWriteError(committer.CommitBinding(l.meta, l.records)); err != nil {
+		return err
+	}
+	l.records = nil
+	return nil
+}
+
+func TestBindingPublicationRetryAppliesOriginalReminderOnce(t *testing.T) {
+	ctx := testContext(t)
+	registry := tools.NewRegistry()
+	if err := tools.InstallBuiltins(registry); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	file, err := storage.NewFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &withheldBindingStore{FileStore: file}
+	config := serviceConfig(t)
+	service := NewService(ctx, Options{File: store, Tools: registry, Config: func() *settings.Config { return config }})
+	closeLifecycleService(t, service)
+	const id = "uncertain-binding"
+	seedHistory(t, root, id, `{"tools":["Read"],"session_name":"original"}`, `{"uuid":"seed","role":"user","content":"saved context"}`)
+	previous, err := service.Resume(ctx, id, Override{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := []string{"Read", "Write"}
+	update := UpdateOptions{Tools: &refs, Title: ptr("confirmed title")}
+	if _, err := service.Update(ctx, id, update); !errors.Is(err, ErrUncertainHistory) || !errors.Is(err, storage.ErrBindingUnconfirmed) {
+		t.Fatalf("initial update = %v", err)
+	}
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr(id), Override: Override{Tools: &refs}}); !errors.Is(err, ErrUncertainHistory) {
+		t.Fatalf("unconfirmed adopt retry = %v", err)
+	}
+	hot, err := service.Get(ctx, id)
+	if err != nil || !slices.Equal(hot.Execution.Tools.Refs(), []string{"Read"}) || !reflect.DeepEqual(previous.Messages, hot.Messages) || value(hot.Metadata.SessionName) != "original" {
+		t.Fatalf("unconfirmed candidate was visible: %+v, %v", hot, err)
+	}
+	store.allowConfirmation = true
+	for i := 0; i < 2; i++ {
+		retried, err := service.Update(ctx, id, update)
+		if err != nil || !slices.Equal(retried.Execution.Tools.Refs(), refs) || value(retried.Metadata.SessionName) != "confirmed title" ||
+			len(retried.Messages) != 2 || !strings.Contains(retried.Messages[1].Text(), "Added: Write") {
+			t.Fatalf("retry %d: tools=%v history=%v err=%v", i, retried.Execution.Tools.Refs(), retried.Messages, err)
+		}
+	}
+	if _, err := service.Release(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	cold, err := service.Resume(ctx, id, Override{Tools: &refs})
+	if err != nil || len(cold.Messages) != 2 || !slices.Equal(cold.Execution.Tools.Refs(), refs) {
+		t.Fatalf("cold retry: tools=%v history=%v err=%v", cold.Execution.Tools.Refs(), cold.Messages, err)
 	}
 }
