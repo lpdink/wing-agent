@@ -3,7 +3,6 @@ package session
 import (
 	"encoding/json"
 	"maps"
-	"slices"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -21,7 +20,7 @@ func (e Event) Wire() conversation.RawRecord {
 	case InputCommit:
 		m := data.Message
 		fields = map[string]any{"message_uuid": m.UUID, "ts": m.Timestamp, "content": m.Text(), "origin_request_ids": data.RequestIDs}
-		fields["media"] = slices.Concat([]conversation.MediaRef{}, m.Media)
+		fields["media"] = wireMedia(m.Media)
 		if m.OriginSessionID != "" {
 			fields["origin_session_id"] = m.OriginSessionID
 		}
@@ -83,11 +82,19 @@ func (e Event) envelope(raw conversation.RawRecord) conversation.RawRecord {
 
 func inputFields(in Input) map[string]any {
 	fields := map[string]any{"content": in.Content, "origin_request_id": in.RequestID}
-	fields["media"] = slices.Concat([]conversation.MediaRef{}, in.Media)
+	fields["media"] = wireMedia(in.Media)
 	if in.OriginSessionID != "" {
 		fields["origin_session_id"] = in.OriginSessionID
 	}
 	return fields
+}
+
+func wireMedia(media []conversation.MediaRef) []conversation.ReplayMediaRef {
+	refs := make([]conversation.ReplayMediaRef, 0, len(media))
+	for _, ref := range media {
+		refs = append(refs, conversation.ReplayMediaRef(ref))
+	}
+	return refs
 }
 
 func questionFields(question Question) map[string]any {

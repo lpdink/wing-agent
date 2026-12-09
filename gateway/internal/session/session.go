@@ -323,9 +323,16 @@ func (st *state) publish(events ...Event) {
 	if len(events) == 0 {
 		return
 	}
+	start := time.Now()
 	for key, send := range st.watchers {
 		if !send(events...) {
 			delete(st.watchers, key)
+		}
+	}
+	if st.managed != nil && st.managed.service.options.OnEventFanout != nil {
+		elapsed := time.Since(start)
+		for _, event := range events {
+			st.managed.service.options.OnEventFanout(event.Type, elapsed)
 		}
 	}
 }

@@ -35,7 +35,7 @@ func fileService(t *testing.T, ctx context.Context, options Options) (*Service, 
 		options.Run = func(ctx context.Context, turn *Turn) Result { return Result{Err: turn.CommitInput(ctx)} }
 	}
 	service := NewService(ctx, options)
-	t.Cleanup(func() { _ = service.Close(ctx) })
+	closeLifecycleService(t, service)
 	return service, store, root
 }
 
@@ -226,7 +226,7 @@ func TestUncertainServiceAppendRefreshesBothSubscribersAndCanResume(t *testing.T
 	service := NewService(ctx, Options{File: store, Config: func() *settings.Config { return config }, Run: func(ctx context.Context, turn *Turn) Result {
 		return Result{Err: turn.CommitInput(ctx)}
 	}})
-	t.Cleanup(func() { _ = service.Close(ctx) })
+	closeLifecycleService(t, service)
 	const id = "disk-failure"
 	if _, err := service.Create(ctx, CreateOptions{ID: ptr(id)}); err != nil {
 		t.Fatal(err)
@@ -400,5 +400,211 @@ func TestDurabilityMaterializesDraftWithoutCreatingATurn(t *testing.T) {
 	cold, err := service.Resume(ctx, snap.ID, Override{})
 	if err != nil || len(cold.Messages) != 0 || cold.Execution.System.Append != "retained" {
 		t.Fatalf("cold draft: %+v, %v", cold, err)
+	}
+}
+
+type compactBarrierStore struct {
+	Backend
+	entered chan struct{}
+	proceed chan struct{}
+}
+
+func (store compactBarrierStore) OpenLog(id string) (storage.MessageLog, error) {
+	log, err := store.Backend.OpenLog(id)
+	if err != nil {
+		return nil, err
+	}
+	return compactBarrierLog{log, store.entered, store.proceed}, nil
+}
+
+type compactBarrierLog struct {
+	storage.MessageLog
+	entered chan struct{}
+	proceed chan struct{}
+}
+
+func (log compactBarrierLog) AppendBatch(records []json.RawMessage) (storage.WriteResult, error) {
+	if len(records) > 1 && strings.Contains(string(records[0]), "[Compact] seeded") {
+		close(log.entered)
+		<-log.proceed
+	}
+	return log.MessageLog.AppendBatch(records)
+}
+
+func TestAutomaticCompactRefreshPreservesPendingInputForExistingSubscriber(t *testing.T) {
+	ctx := testContext(t)
+	root := t.TempDir()
+	file, err := storage.NewFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "compact-refresh"
+	seedHistory(t, root, id, `{"session_name":"seed"}`, `{"uuid":"u1","role":"user","content":"seeded history"}`)
+	log, err := file.OpenLog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := log.WriteAux(conversation.PendingCompactKey, json.RawMessage(`{"compact_content":"[Compact] seeded","start_uuid":"u1","end_uuid":"u1"}`)); err != nil {
+		t.Fatal(err)
+	}
+	log.Seal()
+	store := compactBarrierStore{file, make(chan struct{}), make(chan struct{})}
+	var release sync.Once
+	defer release.Do(func() { close(store.proceed) })
+	config := serviceConfig(t)
+	service := NewService(ctx, Options{File: store, Config: func() *settings.Config { return config }, Run: func(ctx context.Context, turn *Turn) Result {
+		return Result{Err: turn.CommitInput(ctx)}
+	}})
+	closeLifecycleService(t, service)
+	watch := serviceWatcher(t, ctx, service, id, "already-subscribed")
+	owner, err := service.hot(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := change(ctx, owner, func(st *state) error {
+		st.managed.binding.limits = &conversation.CompactLimits{WindowTokens: 20, KeepRecentTokens: 4}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Post(ctx, id, Input{RequestID: "swap", Content: strings.Repeat("input ", 20)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-store.entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := service.Post(ctx, id, Input{RequestID: "pending", Content: "queued during append"}); err != nil {
+		t.Fatal(err)
+	}
+	release.Do(func() { close(store.proceed) })
+	committed := awaitEvent(t, ctx, watch, "user_message_committed").Data.(InputCommit)
+	refresh := awaitEvent(t, ctx, watch, "session_history_refreshed").Data.(Snapshot)
+	if len(refresh.Replay) != 2 || value(refresh.Replay[1].UUID) != committed.Message.UUID ||
+		len(refresh.Pending) != 1 || refresh.Pending[0].RequestID != "pending" {
+		t.Fatalf("old subscriber cannot reconcile refreshed input: %+v, %+v", committed, refresh)
+	}
+	next := awaitEvent(t, ctx, watch, "user_message_committed").Data.(InputCommit)
+	if !slices.Equal(next.RequestIDs, []string{"pending"}) {
+		t.Fatalf("queued request lost its correlation: %+v", next)
+	}
+	awaitEvent(t, ctx, watch, "done")
+}
+
+func closeLifecycleService(t *testing.T, service *Service) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := service.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestArchiveCallbacksResolveCanonicalAliasAndCannotBeOvertakenByRestore(t *testing.T) {
+	ctx := testContext(t)
+	const id = "Archive-Alias"
+	root := t.TempDir()
+	file, err := storage.NewFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedHistory(t, root, id, `{"session_name":"archive alias"}`, `{"uuid":"first","role":"user","content":"seed"}`)
+	alias := strings.ToLower(id)
+	if resolved, err := file.ResolveID(alias); err != nil || resolved != id {
+		alias = id
+	}
+	callback := make(chan error, 1)
+	observed := make(chan bool, 2)
+	proceed := make(chan struct{})
+	var release sync.Once
+	defer release.Do(func() { close(proceed) })
+	var service *Service
+	config := serviceConfig(t)
+	service = NewService(ctx, Options{
+		File: file, Config: func() *settings.Config { return config },
+		OnArchive: func(canonical string) {
+			if canonical != id {
+				t.Errorf("callback key = %q, want %q", canonical, id)
+			}
+			_, err := service.ResolveSession(ctx, alias)
+			callback <- err
+			<-proceed
+		},
+		OnArchiveChanged: func() {
+			_, err := service.ResolveSession(ctx, alias)
+			observed <- errors.Is(err, ErrArchived)
+		},
+	})
+	old, err := service.ensure(ctx, alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, restored := make(chan error, 1), make(chan error, 1)
+	go func() {
+		result, err := service.Archive(ctx, alias, true)
+		if err == nil && (!result.Changed || !result.Archived) {
+			err = errors.New("archive did not report the move")
+		}
+		archived <- err
+	}()
+	select {
+	case err := <-callback:
+		if !errors.Is(err, ErrArchived) {
+			t.Fatalf("callback ran before durable archive: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("archive callback could not reenter session resolution")
+	}
+	closeLifecycleService(t, service)
+	go func() {
+		result, err := service.Archive(ctx, alias, false)
+		if err == nil && (!result.Changed || result.Archived) {
+			err = errors.New("restore did not report the move")
+		}
+		restored <- err
+	}()
+	release.Do(func() { close(proceed) })
+	for _, outcome := range []chan error{archived, restored} {
+		select {
+		case err := <-outcome:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if first, second := <-observed, <-observed; !first || second {
+		t.Fatalf("archive notifications out of order: %t, %t", first, second)
+	}
+	current, err := service.ensure(ctx, alias)
+	if err != nil || current == old || current.id != id {
+		t.Fatalf("restored key has stale owner: old=%p current=%p error=%v", old, current, err)
+	}
+	if _, err := old.Snapshot(ctx); !errors.Is(err, ErrClosed) {
+		t.Fatalf("old alias owner remains available after restore: %v", err)
+	}
+}
+
+func TestSnapshotTagsStayAnArrayWhileDraftMetadataIsSparse(t *testing.T) {
+	ctx := testContext(t)
+	service, store, _ := fileService(t, ctx, Options{})
+	snap, err := service.Create(ctx, CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.EnsureDurable(ctx, snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := store.LoadMetadata(snap.ID)
+	if err != nil || meta == nil || meta.Tags != nil {
+		t.Fatalf("persisted optional tags = %+v, err = %v", meta, err)
+	}
+	projected, err := json.Marshal(snap.Metadata.Tags)
+	if err != nil || string(projected) != "[]" {
+		t.Fatalf("snapshot tags = %s, err = %v", projected, err)
 	}
 }
