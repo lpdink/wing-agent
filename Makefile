@@ -32,13 +32,11 @@ test-eventbus-scale:
 run:
 	cargo run
 
-# Keep both executables in the same installation, including under a custom root.
-INSTALL_ROOT ?= $(or $(CARGO_INSTALL_ROOT),$(CARGO_HOME),$(HOME)/.cargo)
+# An explicit override is passed to Cargo. Otherwise Cargo resolves its own root.
+INSTALL_ROOT ?=
 
 install: build-go
-	cargo install --path crates/wing --locked --root "$(INSTALL_ROOT)"
-	install -m 0755 "$(GO_GATEWAY)" "$(INSTALL_ROOT)/bin/wing-gateway"
-	@printf 'Installed wing and wing-gateway in %s/bin\n' "$(INSTALL_ROOT)"
+	bash scripts/install_gateway.sh "$(GO_GATEWAY)" "$(INSTALL_ROOT)"
 
 # ── 统一入口（Python + Rust）─────────────────────────────────
 
@@ -264,7 +262,8 @@ test-rust-html:
 
 .PHONY: build-go build-go-cov package-go check-go test-go test-go-race test-go-cov \
         fmt-go fmt-check-go test-probe-go test-probe-go-full \
-        test-probe-go-cov test-probe-python-contract build-python-gateway-baseline patch-cov-go
+        test-probe-go-cov test-probe-go-coverage-guard test-probe-python-contract \
+        build-python-gateway-baseline patch-cov-go
 
 GO ?= go
 GOFMT ?= gofmt
@@ -280,6 +279,9 @@ PYTHON_GATEWAY_BASE_DIR := $(GO_OUT)/python-baseline/$(PYTHON_GATEWAY_BASE)
 PYTHON_GATEWAY_BASE_BIN := $(PYTHON_GATEWAY_BASE_DIR)/.venv/bin/wing-gateway
 PYTHON_GATEWAY_BIN ?=
 GO_PROBE_ARGS ?=
+# Set to 0 for intentional local pytest filtering, never for the branch gate.
+GO_PROBE_STRICT ?= 1
+go_probe_execution = $(if $(filter 1,$(GO_PROBE_STRICT)),--execution-report "$(GO_OUT)/$(1)-execution.json")
 GO_PROBE_PYTEST_ARGS = --timeout=120 $(PROBE_WORKER_ARGS) $(GO_PROBE_ARGS)
 GO_GATEWAY_VERSION ?= $(shell git describe --tags --always)
 GO_GATEWAY_COMMIT ?= $(shell git rev-parse HEAD | cut -c1-7)
@@ -328,10 +330,10 @@ test-go-cov:
 	$(GO) -C gateway tool cover -func="$(GO_UNIT_COVERAGE)"
 
 test-probe-go: build-go
-	uv run python scripts/ci/go_probe.py go --binary "$(GO_GATEWAY)" -- $(GO_PROBE_PYTEST_ARGS)
+	uv run python scripts/ci/go_probe.py go --go "$(GO)" --binary "$(GO_GATEWAY)" $(call go_probe_execution,probe-go) -- $(GO_PROBE_PYTEST_ARGS)
 
 test-probe-go-full: build-go
-	uv run python scripts/ci/go_probe.py go-full --binary "$(GO_GATEWAY)" -- $(GO_PROBE_PYTEST_ARGS)
+	uv run python scripts/ci/go_probe.py go-full --go "$(GO)" --binary "$(GO_GATEWAY)" $(call go_probe_execution,probe-go-full) -- $(GO_PROBE_PYTEST_ARGS)
 
 build-python-gateway-baseline:
 	mkdir -p "$(PYTHON_GATEWAY_BASE_DIR)"
@@ -343,22 +345,22 @@ build-python-gateway-baseline:
 
 test-probe-python-contract: $(if $(PYTHON_GATEWAY_BIN),,build-python-gateway-baseline)
 	uv run python scripts/ci/go_probe.py python \
-		--binary "$(or $(PYTHON_GATEWAY_BIN),$(PYTHON_GATEWAY_BASE_BIN))" -- $(GO_PROBE_PYTEST_ARGS)
+		--binary "$(or $(PYTHON_GATEWAY_BIN),$(PYTHON_GATEWAY_BASE_BIN))" \
+		$(call go_probe_execution,probe-python) -- $(GO_PROBE_PYTEST_ARGS)
+
+test-probe-go-coverage-guard: build-go-cov
+	uv run python scripts/ci/test_go_probe_coverage.py "$(GO_COVER_GATEWAY)" --go "$(GO)"
 
 test-probe-go-cov: build-go-cov
 	@set -eu; \
-	raw=$$(mktemp -d "$(GO_OUT)/covdata.XXXXXX"); \
-	trap 'rm -rf "$$raw"' EXIT; \
 	rm -f "$(GO_PROBE_COVERAGE)"; \
 	status=0; \
-	uv run python scripts/ci/go_probe.py go --binary "$(GO_COVER_GATEWAY)" \
-		--coverage-dir "$$raw" -- $(GO_PROBE_PYTEST_ARGS) || status=$$?; \
-	set -- "$$raw"/covcounters.*; \
-	[ -f "$$1" ] || { echo 'No Go gateway process wrote coverage counters' >&2; exit 1; }; \
-	set -- "$$raw"/flush-error.*; \
-	if [ -f "$$1" ]; then cat "$$@" >&2; status=1; fi; \
-	$(GO) -C gateway tool covdata textfmt -i="$$raw" -o="$(GO_PROBE_COVERAGE)"; \
-	$(GO) -C gateway tool cover -func="$(GO_PROBE_COVERAGE)"; \
+	uv run python scripts/ci/go_probe.py go --go "$(GO)" --binary "$(GO_COVER_GATEWAY)" \
+		--coverage-profile "$(GO_PROBE_COVERAGE)" $(call go_probe_execution,probe-go-coverage) \
+		-- $(GO_PROBE_PYTEST_ARGS) || status=$$?; \
+	if [ -s "$(GO_PROBE_COVERAGE)" ]; then \
+		$(GO) -C gateway tool cover -func="$(GO_PROBE_COVERAGE)"; \
+	fi; \
 	exit "$$status"
 
 patch-cov-go:

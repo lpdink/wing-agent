@@ -7,24 +7,35 @@ import http.client
 import json
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 HOST = "127.0.0.1"
 
 
-def request(port: int, path: str, method: str = "GET") -> dict[str, Any]:
+def request(
+    port: int, path: str, method: str = "GET", body: dict[str, Any] | None = None
+) -> dict[str, Any]:
     connection = http.client.HTTPConnection(HOST, port, timeout=1)
     try:
-        connection.request(method, path)
+        if body is None:
+            connection.request(method, path)
+        else:
+            connection.request(
+                method, path, json.dumps(body), {"Content-Type": "application/json"}
+            )
         response = connection.getresponse()
-        body = response.read()
+        payload = response.read()
         if response.status != 200:
-            raise RuntimeError(f"{method} {path} returned {response.status}: {body!r}")
-        return json.loads(body)
+            raise RuntimeError(
+                f"{method} {path} returned {response.status}: {payload!r}"
+            )
+        return json.loads(payload)
     finally:
         connection.close()
 
@@ -48,6 +59,48 @@ def ready(port: int, version: str, commit: str, config: Path) -> None:
     assert Path(settings["config_path"]) == config, settings
     status = request(port, "/api/settings/status")
     assert status["valid"] and not status["setup_mode"], status
+
+
+def assert_wal_open(port: int, config: Path) -> None:
+    database = config.with_name("wing.db")
+    wal = config.with_name("wing.db-wal")
+    assert database.is_file(), f"Gateway did not open {database}"
+    if not wal.is_file() or wal.stat().st_size <= 32:
+        # An already migrated database may open with an empty WAL. A future wake
+        # writes synchronously through the gateway without talking to a provider.
+        session = request(port, "/api/session/create", "POST", {"backend": "file"})
+        wake = request(
+            port,
+            "/api/wake/create",
+            "POST",
+            {
+                "kind": "timer",
+                "spec": "in:1h",
+                "target_session_id": session["session_id"],
+                "prompt": "installation smoke",
+            },
+        )
+        assert wake["created"], wake
+    assert wal.is_file() and wal.stat().st_size > 32, (
+        f"Gateway did not write WAL frames to {wal}"
+    )
+    with closing(
+        sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+    ) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",), (
+            database
+        )
+
+
+def assert_stopped(port: int, config: Path) -> None:
+    try:
+        request(port, "/api/health")
+    except ConnectionRefusedError:
+        pass
+    else:
+        raise AssertionError("the Gateway is still listening after shutdown")
+    wal = config.with_name("wing.db-wal")
+    assert not wal.exists(), f"Gateway left {wal} behind"
 
 
 def check_gateway(
@@ -85,11 +138,12 @@ def check_gateway(
         ) as gateway:
             try:
                 ready(port, version, commit, config)
+                assert_wal_open(port, config)
                 assert request(port, "/api/shutdown", "POST") == {
                     "status": "shutting_down"
                 }
                 assert gateway.wait(timeout=10) == -signal.SIGTERM
-                assert not config.with_name("wing.db-wal").exists()
+                assert_stopped(port, config)
             finally:
                 if gateway.poll() is None:
                     gateway.kill()
@@ -106,19 +160,12 @@ def check_gateway(
                         [wing, command], cwd=root, env=env, check=True, timeout=20
                     )
                     ready(port, version, commit, config)
+                    assert_wal_open(port, config)
                 stopped = subprocess.check_output(
                     [wing, "stop"], cwd=root, env=env, timeout=20, text=True
                 )
                 assert stopped.strip() == "Gateway stopped", stopped
-                try:
-                    request(port, "/api/health")
-                except ConnectionRefusedError:
-                    pass
-                else:
-                    raise AssertionError(
-                        "the Gateway is still listening after wing stop"
-                    )
-                assert not config.with_name("wing.db-wal").exists()
+                assert_stopped(port, config)
                 override = subprocess.run(
                     [wing, "start"],
                     cwd=root,

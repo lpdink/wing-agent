@@ -4,11 +4,9 @@ package probecov
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime/coverage"
 	"strings"
 	"sync"
@@ -33,11 +31,15 @@ func Start() func() {
 	var flushOnce sync.Once
 	flush := func() {
 		flushOnce.Do(func() {
+			result := "ok"
 			if err := errors.Join(coverage.WriteMetaDir(directory), coverage.WriteCountersDir(directory)); err != nil {
 				slog.Error("flush gateway coverage", "error", err)
-				report := filepath.Join(directory, fmt.Sprintf("flush-error.%d", os.Getpid()))
-				if writeErr := os.WriteFile(report, []byte(err.Error()+"\n"), 0o600); writeErr != nil {
-					slog.Error("record gateway coverage failure", "error", writeErr)
+				result = err.Error()
+			}
+			// The launcher records this path independently of the counters directory.
+			if receipt := os.Getenv("WING_PROBE_COVERAGE_RECEIPT"); receipt != "" {
+				if err := os.WriteFile(receipt, []byte(result+"\n"), 0o600); err != nil {
+					slog.Error("record gateway coverage result", "error", err)
 				}
 			}
 			signal.Stop(fastStop)
