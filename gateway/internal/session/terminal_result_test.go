@@ -19,15 +19,16 @@ import (
 
 func TestTerminalAppendFailureSettlesWithFailedResult(t *testing.T) {
 	for _, tc := range []struct {
-		name                 string
-		faults               []storage.WriteResult
-		attempts             int32
-		confirmed, uncertain bool
+		name                                     string
+		faults                                   []storage.WriteResult
+		attempts                                 int32
+		confirmed, uncertain, publicationUnknown bool
 	}{
-		{"retry_reports_failure", []storage.WriteResult{storage.NotCommitted}, 2, true, false},
-		{"unwritable_report", []storage.WriteResult{storage.NotCommitted, storage.NotCommitted}, 2, false, false},
-		{"uncertain_completion", []storage.WriteResult{storage.Indeterminate}, 1, false, true},
-		{"uncertain_failure_report", []storage.WriteResult{storage.NotCommitted, storage.Indeterminate}, 2, false, true},
+		{"retry_reports_failure", []storage.WriteResult{storage.NotCommitted}, 2, true, false, false},
+		{"unwritable_report", []storage.WriteResult{storage.NotCommitted, storage.NotCommitted}, 2, false, false, false},
+		{"uncertain_completion", []storage.WriteResult{storage.Indeterminate}, 1, false, true, false},
+		{"uncertain_failure_report", []storage.WriteResult{storage.NotCommitted, storage.Indeterminate}, 2, false, true, false},
+		{"unknown_publication", []storage.WriteResult{storage.Indeterminate}, 1, false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.faults[0] == storage.NotCommitted && os.Geteuid() == 0 {
@@ -40,7 +41,7 @@ func TestTerminalAppendFailureSettlesWithFailedResult(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := &terminalWriteFaultStore{FileStore: file, path: filepath.Join(root, id, "history.jsonl"), request: failed, faults: tc.faults}
+			store := &terminalWriteFaultStore{FileStore: file, path: filepath.Join(root, id, "history.jsonl"), request: failed, faults: tc.faults, publicationUnknown: tc.publicationUnknown}
 			config := serviceConfig(t)
 			observed := make(chan Event, 1)
 			service := NewService(ctx, Options{
@@ -75,23 +76,32 @@ func TestTerminalAppendFailureSettlesWithFailedResult(t *testing.T) {
 			if err := service.Post(ctx, id, Input{RequestID: failed, Content: "input before terminal fault"}); err != nil {
 				t.Fatal(err)
 			}
+			subtype := "error_during_execution"
+			if tc.publicationUnknown {
+				subtype = "outcome_unknown"
+			}
 			check := func(event Event) {
 				t.Helper()
 				result := event.Data.(Result)
-				if event.RequestID != failed || event.WillRunAgain || result.Subtype != "error_during_execution" || result.Text != "" || result.Err == nil || result.Rounds != 1 {
+				if event.RequestID != failed || event.WillRunAgain || result.Subtype != subtype || result.Text != "" || result.Err == nil || result.Rounds != 1 {
 					t.Fatalf("incorrect failure settlement: %+v", event)
 				}
 				if errors.Is(result.Err, ErrUncertainHistory) != tc.uncertain || (event.UUID != "") != tc.confirmed {
 					t.Fatalf("incorrect durability or uncertainty: %+v", event)
 				}
 			}
-			check(awaitEvent(t, ctx, observed, "turn_result"))
+			if !tc.publicationUnknown {
+				check(awaitEvent(t, ctx, observed, "turn_result"))
+			}
 			check(awaitEvent(t, ctx, events, "turn_result"))
 			fault := nextEvent(t, ctx, events, "error")
 			if fault.RequestID != failed || (fault.UUID != "") != tc.confirmed || strings.Contains(fault.Data.(string), "write outcome unknown") != tc.uncertain {
 				t.Fatalf("incorrect history write error: %+v", fault)
 			}
 			check(nextEvent(t, ctx, events, "done"))
+			if tc.publicationUnknown && len(observed) != 0 {
+				t.Fatal("observer received an unsettled outcome")
+			}
 			if tc.uncertain {
 				refresh := nextEvent(t, ctx, events, "session_history_refreshed").Data.(Snapshot)
 				if refresh.Status != "idle" || len(refresh.Pending) != 0 || len(refresh.Messages) != 4 {
@@ -105,7 +115,11 @@ func TestTerminalAppendFailureSettlesWithFailedResult(t *testing.T) {
 				t.Fatalf("changed confirmed history: %v", err)
 			}
 			meta, err := file.LoadMetadata(id)
-			if err != nil || meta == nil || value(meta.LastTurnSubtype) != "error_during_execution" {
+			last := "error_during_execution"
+			if tc.publicationUnknown {
+				last = "success"
+			}
+			if err != nil || meta == nil || value(meta.LastTurnSubtype) != last {
 				t.Fatalf("last reported result: %+v, %v", meta, err)
 			}
 			reader, err := file.OpenLog(id)
@@ -152,9 +166,10 @@ func TestTerminalAppendFailureSettlesWithFailedResult(t *testing.T) {
 
 type terminalWriteFaultStore struct {
 	*storage.FileStore
-	path, request string
-	faults        []storage.WriteResult
-	attempts      atomic.Int32
+	path, request      string
+	faults             []storage.WriteResult
+	attempts           atomic.Int32
+	publicationUnknown bool
 }
 
 func (s *terminalWriteFaultStore) OpenLog(id string) (storage.MessageLog, error) {
@@ -185,6 +200,9 @@ func (l terminalWriteFaultLog) AppendBatch(records []json.RawMessage) (storage.W
 			break
 		}
 		if s.faults[attempt-1] == storage.Indeterminate {
+			if s.publicationUnknown {
+				return storage.Indeterminate, storage.ErrAppendPublicationUnknown
+			}
 			return storage.Indeterminate, storage.ErrRecoveryRequired
 		}
 		if err := os.Chmod(s.path, 0o400); err != nil {
@@ -200,4 +218,28 @@ func (l terminalWriteFaultLog) AppendBatch(records []json.RawMessage) (storage.W
 		return outcome, err
 	}
 	return l.MessageLog.AppendBatch(records)
+}
+
+func TestColdMetadataAdvancesOnlyForANewerConfirmedResult(t *testing.T) {
+	for _, tc := range []struct{ metadataTime, want string }{
+		{"2025-01-01T00:00:00", "success"},
+		{"2025-01-03T00:00:00", "error_during_execution"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			ctx := testContext(t)
+			service, file, root := fileService(t, ctx, Options{})
+			const id = "confirmed-cold-turn"
+			seedHistory(t, root, id, `{"last_turn_end":"`+tc.metadataTime+`","last_turn_subtype":"error_during_execution"}`,
+				`{"uuid":"u","role":"user","content":"first"}`,
+				`{"uuid":"r","parent_uuid":"u","role":"event","type":"turn_result","subtype":"success","ts":"2025-01-02T00:00:00"}`)
+			cold, err := service.Resume(ctx, id, Override{})
+			if err != nil || len(cold.Replay) != 1 || cold.Replay[0].TurnResult == nil || value(cold.Metadata.LastTurnSubtype) != tc.want {
+				t.Fatalf("cold result: %+v, %v", cold, err)
+			}
+			meta, err := file.LoadMetadata(id)
+			if err != nil || meta == nil || value(meta.LastTurnSubtype) != tc.want {
+				t.Fatalf("durable completion metadata: %+v, %v", meta, err)
+			}
+		})
+	}
 }

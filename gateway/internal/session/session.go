@@ -345,9 +345,13 @@ func (st *state) publishPrepared(events ...Event) {
 		visible := events[:0]
 		for _, event := range events {
 			event.WillRunAgain = st.willRunAgain()
-			st.recordUsage(event)
-			if observer := st.managed.service.options.OnEvent; observer != nil {
-				observer(event)
+			// An unknown receipt releases the client without recording a turn
+			// outcome in metadata, turn metrics or wake dispatch.
+			if !reportsUnknownPublication(event) {
+				st.recordUsage(event)
+				if observer := st.managed.service.options.OnEvent; observer != nil {
+					observer(event)
+				}
 			}
 			if event.Type == "ask" || event.Type == "ask_settled" || event.Type == "turn_started" {
 				st.changed()

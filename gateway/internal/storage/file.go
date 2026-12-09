@@ -35,6 +35,7 @@ type FileStore struct {
 	unlinkAppendIntent  func(string) error
 	unlinkBindingIntent func(string) error
 	truncateHistory     func(*os.File, int64) error
+	unlinkHistory       func(string) error
 	writeArchiveIndex   func(string, []byte) error
 }
 
@@ -67,6 +68,7 @@ func NewFile(root string) (*FileStore, error) {
 		unlinkAppendIntent:  syscall.Unlink,
 		unlinkBindingIntent: syscall.Unlink,
 		truncateHistory:     (*os.File).Truncate,
+		unlinkHistory:       syscall.Unlink,
 		writeArchiveIndex:   atomicWrite,
 	}, nil
 }
@@ -280,7 +282,7 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	if err != nil {
 		return true, errors.Join(ErrRecoveryRequired, err)
 	}
-	if _, recovering, err := s.appendBoundary(id, dir, appendIntent); err != nil || recovering {
+	if _, recovering, err := s.appendBoundary(id, dir, appendIntent, true); err != nil || recovering {
 		return true, err
 	}
 	intent, err := liveBindingState(dir)
