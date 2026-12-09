@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
-
 	"unicode/utf8"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -106,7 +106,11 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	if err := b.applyOverride(cfg, meta, override); err != nil {
 		return binding{}, err
 	}
-	if err := b.bindTools(s.options.Tools, meta.Tools, restore && override.Tools == nil); err != nil {
+	var restoreLogger *slog.Logger
+	if restore && override.Tools == nil {
+		restoreLogger = s.options.Logger
+	}
+	if err := b.bindTools(s.options.Tools, meta.Tools, restoreLogger); err != nil {
 		return binding{}, err
 	}
 	b.declarations = conversation.SyncDeclarations(b.executable)
@@ -197,19 +201,26 @@ func recordedModel(cfg *settings.Config, meta storage.Metadata) (settings.ModelR
 	return settings.ModelRef{}, false
 }
 
-func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bool) error {
+func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLogger *slog.Logger) error {
 	requested := b.template.Tools
 	if refs != nil {
 		requested = *refs
 	}
 	bindings, missing := registry.ResolveRefs(requested)
-	if !restore && refs != nil && len(missing) != 0 {
+	if restoreLogger == nil && refs != nil && len(missing) != 0 {
 		return invalidf("cannot resolve tool reference: '%s'", missing[0])
 	}
-	if restore && refs != nil && len(requested) != 0 && len(bindings) == 0 {
-		bindings, _ = registry.ResolveRefs(b.template.Tools)
-	}
 	snapshot, err := tools.Bind(bindings)
+	if restoreLogger != nil && refs != nil {
+		if len(missing) != 0 {
+			restoreLogger.Warn("Skipping unresolved recorded tools", "template", b.template.Name, "refs", missing)
+		}
+		if err != nil || (len(requested) != 0 && len(bindings) == 0) {
+			restoreLogger.Warn("Restoring template tools", "template", b.template.Name, "refs", requested, "error", err)
+			bindings, _ = registry.ResolveRefs(b.template.Tools)
+			snapshot, err = tools.Bind(bindings)
+		}
+	}
 	if err != nil {
 		return invalidf("%s", err)
 	}
@@ -324,7 +335,7 @@ func (st *state) changeTools(b *binding, refs *[]string) error {
 	if st.writing {
 		return ErrBusy
 	}
-	if err := b.bindTools(st.managed.service.options.Tools, refs, false); err != nil {
+	if err := b.bindTools(st.managed.service.options.Tools, refs, nil); err != nil {
 		return err
 	}
 	declarations, reminder, err := b.declarations.PlanToolChange(st.chain.Window(), b.executable)

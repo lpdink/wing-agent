@@ -109,13 +109,16 @@ func (s *Service) Tags(ctx context.Context, id string, add, remove []string) (Ta
 	if err != nil {
 		return TagResult{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key, store, err := s.resolveMutationLocked(ctx, id)
+	_, release, err := s.reserveSession(ctx, id)
 	if err != nil {
 		return TagResult{}, err
 	}
-	if owner := s.loaded[key]; owner != nil {
+	defer release()
+	key, store, err := s.resolve(id)
+	if err != nil {
+		return TagResult{}, err
+	}
+	if owner := s.owner(key); owner != nil {
 		return invoke(ctx, owner, func(st *state) (TagResult, error) {
 			if st.closing {
 				return TagResult{}, ErrClosed
