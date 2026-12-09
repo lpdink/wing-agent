@@ -18,30 +18,24 @@ type proxyExclusion struct {
 	matchChild bool
 }
 
-// proxyFromEnvironment snapshots the proxy configuration for a provider. An
-// explicitly configured proxy is also used for loopback unless NO_PROXY says
-// otherwise. The standard library's ProxyFromEnvironment omits both cases.
-func proxyFromEnvironment() (func(*http.Request) (*url.URL, error), error) {
-	env := make(map[string]string, 4)
-	selected := func(key string) bool {
-		return key == "http_proxy" || key == "https_proxy" || key == "all_proxy" || key == "no_proxy"
-	}
-	for _, item := range os.Environ() {
-		key, value, _ := strings.Cut(item, "=")
-		if key = strings.ToLower(key); selected(key) && value != "" {
-			env[key] = value
-		}
-	}
-	if _, cgi := os.LookupEnv("REQUEST_METHOD"); cgi {
-		delete(env, "http_proxy")
-	}
-	for _, key := range []string{"http_proxy", "https_proxy", "all_proxy", "no_proxy"} {
-		if value, set := os.LookupEnv(key); set {
-			env[key] = value
+// proxyForClient snapshots the proxy configuration at client creation.
+func proxyForClient() (func(*http.Request) (*url.URL, error), error) {
+	return proxyFromSources(os.Environ(), systemProxySettings)
+}
+
+func proxyFromSources(environ []string, system func() (map[string]string, error)) (func(*http.Request) (*url.URL, error), error) {
+	// urllib decides whether to consult the system before HTTPX filters to
+	// the schemes it uses. Any remaining *_proxy entry takes precedence.
+	settings := environmentProxySettings(environ)
+	if len(settings) == 0 {
+		var err error
+		settings, err = system()
+		if err != nil {
+			return nil, err
 		}
 	}
 	var exclusions []proxyExclusion
-	for _, item := range strings.Split(env["no_proxy"], ",") {
+	for _, item := range strings.Split(settings["no"], ",") {
 		item = strings.TrimSpace(item)
 		if item == "*" {
 			return nil, nil
@@ -54,7 +48,7 @@ func proxyFromEnvironment() (func(*http.Request) (*url.URL, error), error) {
 	}
 	proxies := make(map[string]*url.URL, 3)
 	for _, scheme := range []string{"http", "https", "all"} {
-		raw := env[scheme+"_proxy"]
+		raw := settings[scheme]
 		if raw == "" {
 			continue
 		}
@@ -87,6 +81,35 @@ func proxyFromEnvironment() (func(*http.Request) (*url.URL, error), error) {
 		}
 		return proxy, nil
 	}, nil
+}
+
+func environmentProxySettings(environ []string) map[string]string {
+	settings := make(map[string]string)
+	cgi := false
+	for _, item := range environ {
+		name, value, _ := strings.Cut(item, "=")
+		if name == "REQUEST_METHOD" {
+			cgi = true
+		}
+		if scheme, ok := strings.CutSuffix(strings.ToLower(name), "_proxy"); ok && value != "" {
+			settings[scheme] = value
+		}
+	}
+	if cgi {
+		delete(settings, "http")
+	}
+	for _, item := range environ {
+		name, value, _ := strings.Cut(item, "=")
+		if scheme, ok := strings.CutSuffix(name, "_proxy"); ok {
+			scheme = strings.ToLower(scheme)
+			if value == "" {
+				delete(settings, scheme)
+			} else {
+				settings[scheme] = value
+			}
+		}
+	}
+	return settings
 }
 
 func parseProxyExclusion(item string) (proxyExclusion, bool) {
