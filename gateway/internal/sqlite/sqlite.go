@@ -55,7 +55,8 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	}
 	uri := url.URL{Scheme: "file", Path: path}
 	params := uri.Query()
-	params.Add("_pragma", "busy_timeout(5000)")
+	// A replacement connection also needs NORMAL. Leave its initial busy
+	// timeout at SQLite's zero default until the caller has leased it.
 	params.Add("_pragma", "synchronous(NORMAL)")
 	params.Set("_txlock", "immediate")
 	uri.RawQuery = params.Encode()
@@ -69,7 +70,7 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	startup, cancel := context.WithTimeout(ctx, startupBudget)
 	defer cancel()
 	for delay := 50 * time.Millisecond; ; delay = min(delay+50*time.Millisecond, 200*time.Millisecond) {
-		err = db.WithConn(startup, startupBusyTimeout, func(conn *sql.Conn) error {
+		err = db.withConn(startup, startupBusyTimeout, func(conn *sql.Conn) error {
 			return initialize(startup, conn)
 		})
 		if err == nil {
@@ -141,9 +142,15 @@ func migrate(ctx context.Context, conn *sql.Conn, target int) error {
 	})
 }
 
-// WithConn runs fn on the active connection. Zero busy uses the default budget.
-// Consume rows in fn and return any operation errors before releasing the connection.
-func (db *DB) WithConn(ctx context.Context, busy time.Duration, fn func(*sql.Conn) error) error {
+// WithConn runs fn on the active connection. Zero busy uses the default lock
+// budget. The caller's context governs time spent waiting for the connection.
+func (db *DB) WithConn(ctx context.Context, busy time.Duration, fn func(*Queries) error) error {
+	return db.withConn(ctx, busy, func(conn *sql.Conn) error {
+		return runQueries(conn, fn)
+	})
+}
+
+func (db *DB) withConn(ctx context.Context, busy time.Duration, fn func(*sql.Conn) error) error {
 	if db == nil {
 		return ErrUnavailable
 	}
@@ -155,24 +162,36 @@ func (db *DB) WithConn(ctx context.Context, busy time.Duration, fn func(*sql.Con
 		return err
 	}
 	defer conn.Close()
-	if busy != 0 && busy != DefaultBusyTimeout {
+	if busy == 0 {
+		busy = DefaultBusyTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		busy = min(busy, time.Until(deadline))
+	}
+	if busy < 0 {
+		return context.DeadlineExceeded
+	}
+	if err := setBusyTimeout(ctx, conn, busy); err != nil {
+		discard(conn)
+		return err
+	}
+	if busy != DefaultBusyTimeout {
 		defer func() {
 			if err := setBusyTimeout(context.Background(), conn, DefaultBusyTimeout); err != nil {
 				discard(conn)
 			}
 		}()
-		if err := setBusyTimeout(ctx, conn, busy); err != nil {
-			return err
-		}
 	}
 	return fn(conn)
 }
 
-// WithTx runs an immediate transaction on one connection. Return statement,
-// iteration and scan errors from fn to roll back. A nil return confirms commit.
-func (db *DB) WithTx(ctx context.Context, busy time.Duration, fn func(*sql.Tx) error) error {
-	return db.WithConn(ctx, busy, func(conn *sql.Conn) error {
-		return transact(ctx, conn, fn)
+// WithTx runs an immediate transaction on one connection. An operation or
+// callback error rolls back the transaction. A nil return confirms commit.
+func (db *DB) WithTx(ctx context.Context, busy time.Duration, fn func(*Queries) error) error {
+	return db.withConn(ctx, busy, func(conn *sql.Conn) error {
+		return transact(ctx, conn, func(tx *sql.Tx) error {
+			return runQueries(tx, fn)
+		})
 	})
 }
 

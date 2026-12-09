@@ -8,6 +8,13 @@ import (
 )
 
 func atomicWrite(path string, data []byte) error {
+	return publishFile(path, func(file *os.File) error {
+		_, err := file.Write(data)
+		return err
+	}, (*os.File).Sync)
+}
+
+func publishFile(path string, write func(*os.File) error, sync func(*os.File) error) error {
 	dir, _ := filepath.Split(path)
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return err
@@ -27,7 +34,7 @@ func atomicWrite(path string, data []byte) error {
 	}
 	defer os.Remove(name)
 	defer file.Close()
-	if _, err := file.Write(data); err != nil {
+	if err := write(file); err != nil {
 		return err
 	}
 	if info != nil {
@@ -36,7 +43,7 @@ func atomicWrite(path string, data []byte) error {
 			return err
 		}
 	}
-	if err := file.Sync(); err != nil {
+	if err := sync(file); err != nil {
 		return err
 	}
 	if err := file.Close(); err != nil {
