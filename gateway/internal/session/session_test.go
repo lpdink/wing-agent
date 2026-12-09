@@ -248,3 +248,40 @@ func TestPublishStreamKeepsSnapshotCutAndClearsOnRetryAndInterrupt(t *testing.T)
 		t.Fatalf("canceled execution accepted new stream state: %v", err)
 	}
 }
+
+func TestReportContextStatsAfterCanceledTurnUsesConfirmedHistory(t *testing.T) {
+	ctx := testContext(t)
+	journal := appendFunc(func(context.Context, []conversation.Message) error { return nil })
+	const assistantStamp = "2026-01-01T12:34:56.123456"
+	const id = "stats-after-cancel"
+	s := New(ctx, id, journal, nil, func(ctx context.Context, active *Turn) Result {
+		if err := active.CommitInput(ctx); err != nil {
+			return Result{Err: err}
+		}
+		<-ctx.Done()
+		settlement := context.WithoutCancel(ctx)
+		message := conversation.Message{Role: conversation.RoleAssistant, Timestamp: assistantStamp,
+			Blocks: []conversation.Block{{Type: conversation.BlockText, Text: "partial"}}}
+		if err := active.Commit(settlement, []conversation.Message{message}); err != nil {
+			return Result{Err: err}
+		}
+		return Result{Err: active.ReportContextStats(settlement)}
+	})
+	events := observe(t, ctx, s, nil)
+	if err := s.Post(ctx, Input{RequestID: "one", Content: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, ctx, events, "turn_started")
+	if err := s.Interrupt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stats := nextEvent(t, ctx, events, "context_stats").Wire()
+	if string(stats["message_count"]) != "2" {
+		t.Fatalf("stats did not include committed partial: %+v", stats)
+	}
+	nextEvent(t, ctx, events, "interrupted")
+	snapshot, err := s.Snapshot(ctx)
+	if err != nil || len(snapshot.Messages) != 2 || snapshot.Messages[1].Timestamp != assistantStamp {
+		t.Fatalf("append changed the assistant timestamp: %+v, %v", snapshot, err)
+	}
+}

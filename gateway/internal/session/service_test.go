@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -169,5 +170,14 @@ func TestCompactReceiptAndLiveEventPreserveJSONIntegerTokens(t *testing.T) {
 		if string(wire["original_tokens"]) != exact || string(wire["compressed_tokens"]) != "7" {
 			t.Fatalf("live compaction token counts = %+v", wire)
 		}
+	}
+}
+
+func TestSessionUsageSaturatesFieldsIndependently(t *testing.T) {
+	st := state{managed: &managedSession{metadata: storage.Metadata{Usage: &storage.SessionUsage{PromptTokens: math.MaxInt64 - 2, CompletionTokens: 3}}}}
+	st.recordLLMUsage(7, 7, 0, 0)
+	got := st.managed.metadata.Usage
+	if got.PromptTokens != math.MaxInt64 || got.CompletionTokens != 10 || got.LLMCalls != 1 {
+		t.Fatalf("saturated usage = %+v", got)
 	}
 }
