@@ -27,6 +27,12 @@ func TestWakeRoutesWithUnavailableDatabase(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/wake/list?all=bad&all=YES", "", http.StatusOK},
 		{http.MethodGet, "/api/wake/list?all=true&all=bad", "", http.StatusUnprocessableEntity},
+		{http.MethodGet, "/api/wake/list?all=invalid;other=1", "", http.StatusUnprocessableEntity},
+		{http.MethodGet, "/api/wake/list?all=true&all=invalid;other=1", "", http.StatusUnprocessableEntity},
+		{http.MethodGet, "/api/wake/list?all=invalid;other=1&%61ll=%59ES", "", http.StatusOK},
+		{http.MethodGet, "/api/wake/list?other=1;all=bad", "", http.StatusOK},
+		{http.MethodGet, "/api/wake/list?all=%", "", http.StatusUnprocessableEntity},
+		{http.MethodGet, "/api/wake/list?all", "", http.StatusUnprocessableEntity},
 		{http.MethodPost, "/api/wake/create", `{"Kind":"timer","target_session_id":"s"}`, http.StatusUnprocessableEntity},
 		{http.MethodPost, "/api/wake/create", `{"kind":"timer","target_session_id":"s"}`, http.StatusServiceUnavailable},
 		{http.MethodPost, "/api/wake/cancel", `{"id":null}`, http.StatusUnprocessableEntity},
@@ -42,6 +48,12 @@ func TestWakeRoutesWithUnavailableDatabase(t *testing.T) {
 			}
 			if response.Code == http.StatusOK && response.Body.String() != `{"wakes":[]}` {
 				t.Fatalf("unavailable wake list: %s", response.Body)
+			}
+			if test.method == http.MethodGet && response.Code == http.StatusUnprocessableEntity {
+				const expected = `{"error":"validation_error","detail":"Input should be a valid boolean, unable to interpret input"}`
+				if response.Body.String() != expected {
+					t.Fatalf("query validation response: %s", response.Body)
+				}
 			}
 		})
 	}
