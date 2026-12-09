@@ -144,9 +144,44 @@ func rowsAffected(result sql.Result, err error) (int64, error) {
 	return result.RowsAffected()
 }
 
-func (s store) cancelForSession(ctx context.Context, id string) (int64, error) {
-	return s.update(ctx, `UPDATE wake_trigger SET state = 'canceled', next_fire_at_ms = NULL
- WHERE state = 'active' AND (source_session_id = ? OR target_session_id = ?)`, id, id)
+func (s store) cancelForSession(ctx context.Context, id string) ([]int64, error) {
+	if s.db == nil {
+		return nil, nil
+	}
+	const matching = " WHERE state = 'active' AND (source_session_id = ? OR target_session_id = ?)"
+	var canceled []int64
+	err := s.db.WithTx(ctx, 0, func(tx *sql.Tx) error {
+		var matched int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM wake_trigger"+matching, id, id).Scan(&matched); err != nil {
+			return err
+		}
+		if matched == 0 {
+			return nil
+		}
+		rows, err := tx.QueryContext(ctx, `UPDATE wake_trigger SET state = 'canceled', next_fire_at_ms = NULL`+matching+" RETURNING id", id, id)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var canceledID int64
+			if err := rows.Scan(&canceledID); err != nil {
+				return err
+			}
+			canceled = append(canceled, canceledID)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(canceled) != matched {
+			return errors.New("archive left active wake rows")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return canceled, nil
 }
 
 func (s store) recordFire(ctx context.Context, id, ms, decrement int64, next *int64) (int64, error) {
@@ -164,4 +199,61 @@ func (s store) fail(ctx context.Context, id int64, reason string) (int64, error)
 
 func (s store) reschedule(ctx context.Context, id, ms int64) (int64, error) {
 	return s.update(ctx, `UPDATE wake_trigger SET next_fire_at_ms = ? WHERE id = ? AND state = 'active'`, ms, id)
+}
+
+// timerSchedule reads only the due IDs and the first future deadline. Slots
+// excluded after a lost write are filtered without SQLite parameter limits.
+func (s store) timerSchedule(ctx context.Context, cutoff int64, stalled map[int64]struct{}) ([]int64, *int64, error) {
+	var ids []int64
+	var next *int64
+	err := s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `SELECT id, next_fire_at_ms FROM wake_trigger
+ WHERE state = 'active' AND kind = 'timer' AND next_fire_at_ms IS NOT NULL
+ ORDER BY next_fire_at_ms, id`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, due int64
+			if err := rows.Scan(&id, &due); err != nil {
+				return err
+			}
+			if _, excluded := stalled[id]; excluded {
+				continue
+			}
+			if due > cutoff {
+				next = &due
+				break
+			}
+			ids = append(ids, id)
+		}
+		return rows.Err()
+	})
+	return ids, next, err
+}
+
+func (s store) doneSources(ctx context.Context, stalled map[int64]struct{}) (map[string][]string, error) {
+	upstream := make(map[string][]string)
+	err := s.db.WithConn(ctx, 0, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `SELECT id, source_session_id, target_session_id FROM wake_trigger
+ WHERE state = 'active' AND kind = 'session'
+ AND source_session_id IS NOT NULL AND on_events IN ('done', 'done,ask') ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var source, target string
+			if err := rows.Scan(&id, &source, &target); err != nil {
+				return err
+			}
+			if _, excluded := stalled[id]; !excluded {
+				upstream[target] = append(upstream[target], source)
+			}
+		}
+		return rows.Err()
+	})
+	return upstream, err
 }

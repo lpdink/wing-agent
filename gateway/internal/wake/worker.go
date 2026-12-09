@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -19,10 +20,11 @@ type observed struct {
 }
 
 type worker struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
-	queue  []observed // guarded by Service.mu
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	queue       []observed     // guarded by Service.mu
+	pendingDone map[string]int // guarded by Service.mu
 }
 
 // Start starts recovery and live dispatch. Pass the application lifetime
@@ -34,7 +36,7 @@ func (s *Service) Start(ctx context.Context) {
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	w := &worker{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	w := &worker{ctx: ctx, cancel: cancel, done: make(chan struct{}), pendingDone: make(map[string]int)}
 	s.run = w
 	go s.runWorker(w, s.clock().UnixMilli())
 }
@@ -79,6 +81,9 @@ func (s *Service) observe(event observed) {
 	defer s.mu.Unlock()
 	if w := s.run; w != nil && w.ctx.Err() == nil {
 		w.queue = append(w.queue, event)
+		if event.kind == Done && !event.willRunAgain {
+			w.pendingDone[event.source]++
+		}
 		s.notify()
 	}
 }
@@ -97,6 +102,13 @@ func (s *Service) pop(w *worker) (observed, bool) {
 		return observed{}, false
 	}
 	e := w.queue[0]
+	if e.kind == Done && !e.willRunAgain {
+		if w.pendingDone[e.source] == 1 {
+			delete(w.pendingDone, e.source)
+		} else {
+			w.pendingDone[e.source]--
+		}
+	}
 	w.queue[0] = observed{}
 	w.queue = w.queue[1:]
 	if len(w.queue) == 0 {
@@ -120,70 +132,70 @@ func (s *Service) runWorker(w *worker, startedAt int64) {
 		}
 		return
 	}
-	s.recover(ctx, startedAt)
+	s.log.Info("wake service installed")
 	for ctx.Err() == nil {
-		timers, err := s.store.query(ctx, `WHERE state = 'active' AND kind = 'timer'
- AND next_fire_at_ms IS NOT NULL ORDER BY next_fire_at_ms, id`)
+		ids, _, err := s.store.timerSchedule(ctx, startedAt, s.stalledSnapshot())
+		if err == nil {
+			for _, id := range ids {
+				s.fireTimer(ctx, id, startedAt, true)
+			}
+			break
+		}
+		if ctx.Err() == nil {
+			s.counters.dispatchFailed.Add(1)
+			s.log.Error("wake: startup recovery failed", "error", err)
+		}
+		s.wait(ctx, time.Second)
+	}
+	for ctx.Err() == nil {
+		now := s.clock()
+		ids, next, err := s.store.timerSchedule(ctx, now.UnixMilli(), s.stalledSnapshot())
 		if err != nil && ctx.Err() == nil {
+			s.counters.dispatchFailed.Add(1)
 			s.log.Warn("wake: could not read timers", "error", err)
 		}
-		now := s.clock().UnixMilli()
-		var delay time.Duration
-		for _, t := range timers {
-			if s.isStalled(t.ID) {
-				continue
+		if err == nil {
+			for _, id := range ids {
+				s.fireTimer(ctx, id, now.UnixMilli(), false)
 			}
-			due := *t.NextFireAtMS
-			if due > now {
-				delay = max(minTick, time.UnixMilli(due).Sub(time.UnixMilli(now)))
-				break
-			}
-			s.fireTimer(ctx, t.ID, now, false)
-			delay = minTick
 		}
 		if e, ok := s.pop(w); ok {
 			s.dispatch(ctx, e)
 			continue
 		}
-		if err != nil {
+		var delay time.Duration
+		switch {
+		case err != nil:
 			delay = time.Second
+		case len(ids) > 0:
+			// Firing can introduce a deadline before any of the future rows
+			// from the scan. Re-read the schedule before deriving the wait.
+			delay = minTick
+		case next != nil:
+			delay = max(minTick, time.UnixMilli(*next).Sub(s.clock()))
 		}
-		if delay == 0 {
-			select {
-			case <-s.signal:
-			case <-ctx.Done():
-			}
-			continue
-		}
+		s.wait(ctx, delay)
+	}
+}
+
+func (s *Service) wait(ctx context.Context, delay time.Duration) {
+	var elapsed <-chan time.Time
+	if delay != 0 {
 		timer := time.NewTimer(delay)
-		select {
-		case <-s.signal:
-		case <-timer.C:
-		case <-ctx.Done():
-		}
-		timer.Stop()
+		defer timer.Stop()
+		elapsed = timer.C
+	}
+	select {
+	case <-s.signal:
+	case <-elapsed:
+	case <-ctx.Done():
 	}
 }
 
-func (s *Service) recover(ctx context.Context, startedAt int64) {
-	timers, err := s.store.query(ctx, `WHERE state = 'active' AND kind = 'timer'
- AND next_fire_at_ms <= ? ORDER BY next_fire_at_ms, id`, startedAt)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.log.Error("wake: startup recovery failed", "error", err)
-		}
-		return
-	}
-	for _, t := range timers {
-		s.fireTimer(ctx, t.ID, startedAt, true)
-	}
-}
-
-func (s *Service) isStalled(id int64) bool {
+func (s *Service) stalledSnapshot() map[int64]struct{} {
 	s.mutations.Lock()
 	defer s.mutations.Unlock()
-	_, stalled := s.stalled[id]
-	return stalled
+	return maps.Clone(s.stalled)
 }
 
 // claim re-reads the row after previous dispatches or cancellation. There is
@@ -196,6 +208,7 @@ func (s *Service) claim(ctx context.Context, id int64) (trigger, bool) {
 	}
 	t, err := s.store.get(ctx, id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
+		s.counters.dispatchFailed.Add(1)
 		s.log.Warn("wake: could not read trigger", "id", id, "error", err)
 	}
 	return t, err == nil && t.State == Active
@@ -208,11 +221,16 @@ func (s *Service) dispatch(ctx context.Context, e observed) {
 	triggers, err := s.store.query(ctx, `WHERE state = 'active' AND kind = 'session'
  AND source_session_id = ? ORDER BY id`, e.source)
 	if err != nil {
-		s.log.Warn("wake: failed to load triggers", "source_session_id", e.source, "error", err)
+		if ctx.Err() == nil {
+			s.counters.dispatchFailed.Add(1)
+			s.log.Warn("wake: failed to load triggers", "source_session_id", e.source, "error", err)
+		}
 		return
 	}
+	stalled := s.stalledSnapshot()
 	triggers = slices.DeleteFunc(triggers, func(t trigger) bool {
-		return !subscribes(t, e.kind) || s.isStalled(t.ID)
+		_, excluded := stalled[t.ID]
+		return excluded || !subscribes(t, e.kind)
 	})
 	if len(triggers) == 0 {
 		return
@@ -220,6 +238,8 @@ func (s *Service) dispatch(ctx context.Context, e observed) {
 	var decrement int64
 	if e.kind == Done {
 		if s.held(ctx, e) {
+			s.counters.held.Add(1)
+			s.log.Info("wake: held done", "source_session_id", e.source, "triggers", len(triggers))
 			return
 		}
 		decrement = 1
@@ -258,16 +278,9 @@ func (s *Service) willMoveAgain(ctx context.Context, e observed) (bool, error) {
 	if runs, err := s.ports.SessionWillRunAgain(ctx, e.source); runs || err != nil {
 		return runs, err
 	}
-	triggers, err := s.store.query(ctx, `WHERE state = 'active' AND kind = 'session'
- AND source_session_id IS NOT NULL AND on_events IN ('done', 'done,ask')`)
+	upstream, err := s.store.doneSources(ctx, s.stalledSnapshot())
 	if err != nil {
 		return false, err
-	}
-	upstream := make(map[string][]string)
-	for _, t := range triggers {
-		if !s.isStalled(t.ID) {
-			upstream[t.TargetSessionID] = append(upstream[t.TargetSessionID], *t.SourceSessionID)
-		}
 	}
 	seen := map[string]bool{e.source: true}
 	stack := slices.Clone(upstream[e.source])
@@ -281,9 +294,20 @@ func (s *Service) willMoveAgain(ctx context.Context, e observed) (bool, error) {
 		if runs, err := s.ports.SessionWillRunAgain(ctx, node); runs || err != nil {
 			return runs, err
 		}
+		// An upstream turn may have finished while this notification waited
+		// in the same queue. Its pending done can still wake this branch.
+		if s.hasPendingDone(node) {
+			return true, nil
+		}
 		stack = append(stack, upstream[node]...)
 	}
 	return false, nil
+}
+
+func (s *Service) hasPendingDone(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.run != nil && s.run.pendingDone[id] > 0
 }
 
 func (s *Service) fireTimer(ctx context.Context, id, cutoff int64, recovery bool) {
@@ -327,15 +351,22 @@ func (s *Service) deliver(ctx context.Context, t trigger, content string) bool {
 	id[6] = id[6]&0x0f | 0x40
 	id[8] = id[8]&0x3f | 0x80
 	err := s.ports.Post(ctx, t.TargetSessionID, content, fmt.Sprintf("%x", id))
+	counter := &s.counters.session
+	if t.Kind == Timer {
+		counter = &s.counters.timer
+	}
 	if err == nil {
+		counter.delivered.Add(1)
 		return true
 	}
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		return false
 	}
+	counter.failed.Add(1)
 	reason := err.Error()
+	_, resolveErr := s.ports.ResolveSession(ctx, t.TargetSessionID)
 	switch {
-	case errors.Is(err, ErrArchived):
+	case errors.Is(err, ErrArchived) || errors.Is(resolveErr, ErrArchived):
 		reason = fmt.Sprintf("target session %s is archived (restore it to resume wake-ups)", t.TargetSessionID)
 	case errors.Is(err, ErrNotFound):
 		reason = "LookupError: " + reason
@@ -363,8 +394,19 @@ func (s *Service) settle(ctx context.Context, id int64, operation string, write 
 	defer cancel()
 	s.mutations.Lock()
 	defer s.mutations.Unlock()
-	if _, err := write(ctx); err != nil {
+	count, err := write(ctx)
+	if err == nil && count == 0 {
+		current, readErr := s.store.get(ctx, id)
+		switch {
+		case readErr == nil && current.State == Active:
+			err = errors.New("active wake row was not updated")
+		case readErr != nil && !errors.Is(readErr, sql.ErrNoRows):
+			err = readErr
+		}
+	}
+	if err != nil {
 		s.stalled[id] = struct{}{}
+		s.counters.writeLost.Add(1)
 		s.log.Error("wake: trigger stalled (wing.db write lost)", "id", id, "operation", operation, "error", err)
 	}
 }
