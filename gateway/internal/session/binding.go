@@ -1,0 +1,344 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"unicode/utf8"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
+	"github.com/lpdink/wing-agent/gateway/internal/tools"
+)
+
+// Override contains explicit session options. Resume uses model, effort and tools.
+type Override struct {
+	ModelID            *string   `json:"model_id"`
+	SystemPrompt       *string   `json:"system_prompt"`
+	AppendSystemPrompt *string   `json:"append_system_prompt"`
+	Tools              *[]string `json:"tools"`
+	MaxTurns           *int      `json:"max_turns"`
+	Effort             *string   `json:"effort"`
+	Yolo               *bool     `json:"yolo"`
+}
+
+func (o Override) resume() Override {
+	return Override{ModelID: o.ModelID, Tools: o.Tools, Effort: o.Effort}
+}
+
+// Execution is the model and tool binding captured at one session commit point.
+// Use a fresh value for each model request or tool batch after a runtime update.
+type Execution struct {
+	Model        settings.ModelRef
+	System       conversation.SystemPrompt
+	SystemCache  []conversation.SystemCachePart
+	Tools        tools.Snapshot
+	Declarations []conversation.ToolDeclaration
+	Workspace    string
+	Thinking     *bool
+	Effort       *string
+	Yolo         bool
+	MaxTurns     *int
+	Steer        bool
+	Media        MediaAccess
+	Limits       *conversation.CompactLimits
+}
+
+type binding struct {
+	template     settings.AgentConfig
+	model        settings.ModelRef
+	limits       *conversation.CompactLimits
+	resources    conversation.Resources
+	tools        tools.Snapshot
+	executable   []conversation.ToolDeclaration
+	declarations conversation.Declarations
+	workspace    string
+	yolo         bool
+	steer        bool
+}
+
+func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, templateName *string, override Override, restore bool) (binding, error) {
+	if err := validateOverride(override); err != nil {
+		return binding{}, err
+	}
+	if meta.Workspace != nil && !utf8.ValidString(*meta.Workspace) {
+		return binding{}, invalidf("workspace must be UTF-8 encodable")
+	}
+	template := cfg.DefaultAgent()
+	if restore {
+		templateName = meta.TemplateName
+	}
+	if templateName != nil {
+		if selected, ok := cfg.LookupAgent(*templateName); ok {
+			template = selected
+		} else if !restore {
+			return binding{}, invalidf("Agent 模板 '%s' 不存在。", *templateName)
+		}
+	}
+	if !restore {
+		meta.TemplateName = ptr(template.Name)
+	}
+	model, _ := cfg.LookupModel(template.Model)
+	b := binding{template: template, model: model, limits: modelLimits(model), workspace: runtimeWorkspace(value(meta.Workspace))}
+	if ref, ok := recordedModel(cfg, *meta); ok {
+		b.setModel(ref)
+	}
+	if err := b.applyOverride(cfg, meta, override); err != nil {
+		return binding{}, err
+	}
+	if err := b.bindTools(s.options.Tools, meta.Tools, restore && override.Tools == nil); err != nil {
+		return binding{}, err
+	}
+	b.declarations = conversation.SyncDeclarations(b.executable)
+	b.loadResources(value(meta.Workspace))
+	return b, nil
+}
+
+func (b *binding) loadResources(workspace string) {
+	b.resources, _ = conversation.LoadResources(conversation.ResourcePatterns{
+		Workspace: workspace, Rules: b.template.Rules, Skills: b.template.Skills,
+	})
+}
+
+func validateOverride(o Override) error {
+	for _, str := range []*string{o.ModelID, o.SystemPrompt, o.AppendSystemPrompt, o.Effort} {
+		if str != nil && !utf8.ValidString(*str) {
+			return invalidf("agent override must be UTF-8 encodable")
+		}
+	}
+	return nil
+}
+
+func (b *binding) applyOverride(cfg *settings.Config, meta *storage.Metadata, o Override) error {
+	if err := validateOverride(o); err != nil {
+		return err
+	}
+	if o.ModelID != nil {
+		ref, err := cfg.RequireModel(*o.ModelID)
+		if err != nil {
+			return invalidf("%s", err)
+		}
+		b.setModel(ref)
+		meta.ModelID, meta.ModelName, meta.ProviderName = ptr(ref.ID), ptr(ref.Name), ptr(ref.ProviderName)
+	}
+	if o.SystemPrompt != nil {
+		meta.SystemPrompt = copyPtr(o.SystemPrompt)
+	}
+	if o.AppendSystemPrompt != nil {
+		if combined := conversation.AppendSystemPrompt(value(meta.AppendSystemPrompt), *o.AppendSystemPrompt); combined != "" {
+			meta.AppendSystemPrompt = &combined
+		}
+	}
+	if o.Tools != nil {
+		meta.Tools = ptr(slices.Clone(*o.Tools))
+	}
+	if o.MaxTurns != nil {
+		meta.MaxTurns = copyPtr(o.MaxTurns)
+	}
+	if o.Effort != nil {
+		meta.ReasoningEffort = copyPtr(o.Effort)
+	}
+	if o.Yolo != nil {
+		meta.Yolo = copyPtr(o.Yolo)
+	}
+	values := cfg.Values()
+	b.steer, b.yolo = values.Steer, values.Yolo
+	if b.template.Yolo != nil {
+		b.yolo = *b.template.Yolo
+	}
+	if meta.Yolo != nil {
+		b.yolo = *meta.Yolo
+	}
+	return nil
+}
+
+func (b *binding) setModel(ref settings.ModelRef) {
+	b.model = ref
+	if limits := modelLimits(ref); limits != nil {
+		b.limits = limits
+	}
+}
+
+func modelLimits(ref settings.ModelRef) *conversation.CompactLimits {
+	if ref.Spec.ContextWindowTokens <= 0 {
+		return nil
+	}
+	return &conversation.CompactLimits{WindowTokens: int64(ref.Spec.ContextWindowTokens), KeepRecentTokens: int64(ref.Spec.KeepRecentTokens)}
+}
+
+func recordedModel(cfg *settings.Config, meta storage.Metadata) (settings.ModelRef, bool) {
+	if ref, ok := cfg.LookupModel(value(meta.ModelID)); ok {
+		return ref, true
+	}
+	if meta.ModelName != nil && meta.ProviderName != nil {
+		if provider, ok := cfg.LookupProvider(*meta.ProviderName); ok {
+			spec, declared := provider.LookupModel(*meta.ModelName)
+			id := ""
+			if declared {
+				id = spec.EffectiveID()
+			}
+			return settings.ModelRef{ID: id, Name: *meta.ModelName, ProviderName: *meta.ProviderName, Spec: spec}, true
+		}
+	}
+	return settings.ModelRef{}, false
+}
+
+func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bool) error {
+	requested := b.template.Tools
+	if refs != nil {
+		requested = *refs
+	}
+	bindings, missing := registry.ResolveRefs(requested)
+	if !restore && refs != nil && len(missing) != 0 {
+		return invalidf("Unknown tool reference %q", missing[0])
+	}
+	if restore && refs != nil && len(requested) != 0 && len(bindings) == 0 {
+		bindings, _ = registry.ResolveRefs(b.template.Tools)
+	}
+	snapshot, err := tools.Bind(bindings)
+	if err != nil {
+		return invalidf("%s", err)
+	}
+	namespaces := make(map[string]string, len(bindings))
+	for _, tool := range bindings {
+		entry := tool.Entry()
+		namespaces[entry.LLMName] = entry.Namespace
+	}
+	declarations := make([]conversation.ToolDeclaration, 0, len(bindings))
+	for _, declaration := range snapshot.Declarations() {
+		schema, err := json.Marshal(struct {
+			Type     string            `json:"type"`
+			Function tools.Declaration `json:"function"`
+		}{"function", declaration})
+		if err != nil {
+			return err
+		}
+		declarations = append(declarations, conversation.ToolDeclaration{
+			Namespace: namespaces[declaration.Name], Name: declaration.Name, OpenAI: schema,
+		})
+	}
+	b.tools, b.executable = snapshot, declarations
+	return nil
+}
+
+func (b binding) execution(m *managedSession) Execution {
+	base := b.template.SystemPrompt
+	if m.metadata.SystemPrompt != nil {
+		base = *m.metadata.SystemPrompt
+	}
+	appendText := value(m.metadata.AppendSystemPrompt)
+	maxTurns := b.template.MaxTurns
+	if m.metadata.MaxTurns != nil {
+		maxTurns = m.metadata.MaxTurns
+	}
+	return Execution{
+		Model: b.model, System: b.resources.SystemPrompt(base, appendText), SystemCache: b.resources.CacheParts(base, appendText),
+		Tools: b.tools, Declarations: b.declarations.Tools(), Workspace: b.workspace, Thinking: copyPtr(m.metadata.Thinking),
+		Effort: copyPtr(m.metadata.ReasoningEffort), Yolo: b.yolo, MaxTurns: copyPtr(maxTurns), Steer: b.steer,
+		Media: MediaAccess{store: m.store, id: m.id}, Limits: copyPtr(b.limits),
+	}
+}
+
+func (t *Turn) Execution(ctx context.Context) (Execution, error) {
+	return invoke(ctx, t.session, func(st *state) (Execution, error) {
+		if st.active != t {
+			return Execution{}, ErrStaleTurn
+		}
+		return st.managed.binding.execution(st.managed), nil
+	})
+}
+
+func (s *Session) updateBinding(ctx context.Context, override Override, addTags []string) (Snapshot, error) {
+	return invoke(ctx, s, func(st *state) (Snapshot, error) {
+		if override.ModelID == nil && override.Tools == nil && override.Effort == nil && len(addTags) == 0 {
+			return st.snapshot(s.id), nil
+		}
+		if st.closing {
+			return Snapshot{}, ErrClosed
+		}
+		cfg, err := st.managed.service.config()
+		if err != nil {
+			return Snapshot{}, err
+		}
+		meta, b := cloneMetadata(st.managed.metadata), st.managed.binding
+		if _, _, err := applyTags(&meta, addTags, nil, time.Now()); err != nil {
+			return Snapshot{}, err
+		}
+		if err := b.applyOverride(cfg, &meta, override); err != nil {
+			return Snapshot{}, err
+		}
+		if override.Tools != nil {
+			if err := st.changeTools(&b, meta.Tools); err != nil {
+				return Snapshot{}, err
+			}
+		}
+		if err := st.saveMetadata(meta); err != nil {
+			return Snapshot{}, err
+		}
+		st.managed.binding = b
+		st.changed()
+		return st.snapshot(s.id), nil
+	})
+}
+
+func (st *state) changeTools(b *binding, refs *[]string) error {
+	if st.writing {
+		return ErrBusy
+	}
+	if err := b.bindTools(st.managed.service.options.Tools, refs, false); err != nil {
+		return err
+	}
+	declarations, reminder, err := b.declarations.PlanToolChange(st.chain.Window(), b.executable)
+	if err != nil {
+		return err
+	}
+	if reminder != nil {
+		plan, err := st.chain.PlanAppend([]conversation.Node{{Message: reminder}}, messageID, stamp(time.Now()))
+		if err != nil {
+			return err
+		}
+		if err := st.record(plan); err != nil {
+			return err
+		}
+	}
+	b.declarations = declarations
+	return nil
+}
+
+func runtimeWorkspace(workspace string) string {
+	if cwd, err := filepath.Abs(workspace); err == nil {
+		if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
+			return resolved
+		}
+		return cwd
+	}
+	cwd, _ := os.Getwd()
+	return cwd
+}
+
+func ptr[T any](v T) *T { return &v }
+func value[T any](v *T) (zero T) {
+	if v != nil {
+		return *v
+	}
+	return zero
+}
+func copyPtr[T any](v *T) *T {
+	if v != nil {
+		return ptr(*v)
+	}
+	return nil
+}
+
+func cloneMetadata(meta storage.Metadata) storage.Metadata {
+	// The owner replaces scalar pointers and uses copy-on-write on collections.
+	meta.Tags = slices.Clone(meta.Tags)
+	meta.TagMeta = maps.Clone(meta.TagMeta)
+	return meta
+}

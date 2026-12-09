@@ -30,7 +30,7 @@ func (t *Turn) History(ctx context.Context) ([]conversation.Message, error) {
 		if st.active != t {
 			return nil, ErrStaleTurn
 		}
-		return slices.Clone(st.messages), nil
+		return st.chain.Window(), nil
 	})
 }
 
@@ -102,6 +102,7 @@ func (t *Turn) append(
 	committed func(*state),
 	failed func(*state, error),
 ) error {
+	var plan conversation.HistoryPlan
 	err := t.update(ctx, func(st *state) error {
 		if st.writing {
 			return errCommitInFlight
@@ -109,18 +110,19 @@ func (t *Turn) append(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		st.writing = true
-		parent := ""
-		if len(st.messages) > 0 {
-			parent = st.messages[len(st.messages)-1].UUID
-		}
+		nodes := make([]conversation.Node, 0, len(messages))
 		for index := range messages {
-			message := &messages[index]
-			message.UUID = messageID()
-			message.ParentUUID = parent
-			message.Timestamp = time.Now().Local().Format("2006-01-02T15:04:05.000000")
-			parent = message.UUID
+			nodes = append(nodes, conversation.Node{Message: &messages[index]})
 		}
+		var err error
+		plan, err = st.chain.PlanAppend(nodes, messageID, stamp(time.Now()))
+		if err != nil {
+			return err
+		}
+		for index, node := range plan.Nodes {
+			messages[index] = *node.Message
+		}
+		st.writing = true
 		return nil
 	})
 	if err != nil {
@@ -130,16 +132,26 @@ func (t *Turn) append(
 	// An authorized append must report its actual durability, including when
 	// the model request was canceled while the filesystem write was running.
 	settlement := context.WithoutCancel(ctx)
-	appendErr := t.session.journal.Append(settlement, messages)
+	var appendErr error
+	if t.session.managed != nil {
+		appendErr = appendPlan(t.session.managed.log, plan)
+	} else {
+		appendErr = t.session.journal.Append(settlement, messages)
+	}
 	return t.update(settlement, func(st *state) error {
 		st.writing = false
+		if appendErr == nil {
+			appendErr = st.chain.Apply(plan)
+		}
+		deferred := st.deferred
+		st.deferred = nil
+		st.publish(deferred...)
 		if appendErr != nil {
 			if failed != nil {
 				failed(st, appendErr)
 			}
 			return appendErr
 		}
-		st.messages = append(st.messages, messages...)
 		committed(st)
 		return nil
 	})

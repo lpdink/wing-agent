@@ -1,0 +1,136 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
+)
+
+func serviceConfig(t *testing.T) *settings.Config {
+	t.Helper()
+	config, issues := settings.Validate(map[string]any{
+		"providers": []any{map[string]any{"name": "probe", "base_url": "http://127.0.0.1:9", "api_key": "test", "models": []any{map[string]any{"name": "model"}}}},
+		"agents":    []any{map[string]any{"name": "probe-agent", "model": "model", "system_prompt": "test prompt", "tools": []any{}}},
+	})
+	if config == nil {
+		t.Fatalf("invalid test configuration: %+v", issues)
+	}
+	return config
+}
+
+func TestServiceColdResumeContinuesConfirmedHistory(t *testing.T) {
+	ctx := testContext(t)
+	root := filepath.Join(t.TempDir(), "sessions")
+	config := serviceConfig(t)
+	openService := func() (*Service, *storage.FileStore) {
+		t.Helper()
+		store, err := storage.NewFile(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service := NewService(ctx, Options{File: store, Config: func() *settings.Config { return config }, Run: func(ctx context.Context, turn *Turn) Result {
+			if err := turn.CommitInput(ctx); err != nil {
+				return Result{Err: err}
+			}
+			window, err := turn.History(ctx)
+			if err != nil {
+				return Result{Err: err}
+			}
+			exec, err := turn.Execution(ctx)
+			if err != nil {
+				return Result{Err: err}
+			}
+			text := exec.System.Compose().Text() + ": " + window[len(window)-1].Text()
+			return Result{Text: text, Rounds: 1, Err: turn.Commit(ctx, []conversation.Message{{Role: conversation.RoleAssistant, Blocks: []conversation.Block{{Type: conversation.BlockText, Text: text}}}})}
+		}})
+		t.Cleanup(func() { _ = service.Close(context.Background()) })
+		return service, store
+	}
+
+	id := "checkpoint"
+	a, store := openService()
+	if _, err := a.Create(ctx, CreateOptions{ID: &id, Override: Override{AppendSystemPrompt: ptr("kept")}}); err != nil {
+		t.Fatal(err)
+	}
+	subscribe := func(s *Service, replay bool) chan Event {
+		t.Helper()
+		events := make(chan Event, 20)
+		if err := s.Subscribe(ctx, id, "test", replay, func(batch ...Event) bool {
+			for _, e := range batch {
+				events <- e
+			}
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return events
+	}
+	finish := func(events chan Event) {
+		t.Helper()
+		for _, kind := range []string{"delivered", "user_message_queued", "user_message_committed", "user_message_accepted", "turn_started", "turn_result", "done"} {
+			e := nextEvent(t, ctx, events, kind)
+			if conversation.EventPersists(kind) && e.UUID == "" {
+				t.Fatalf("%s has no persisted UUID", kind)
+			}
+		}
+	}
+
+	events := subscribe(a, false)
+	nextEvent(t, ctx, events, "session_init")
+	nextEvent(t, ctx, events, "context_stats")
+	if err := a.Post(ctx, id, Input{Content: "first", RequestID: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	finish(events)
+	before, err := a.Get(ctx, id)
+	if err != nil || len(before.Replay) != 2 || before.Replay[1].Content != "test prompt\n\nkept: first" || before.Replay[1].TurnResult == nil {
+		t.Fatalf("warm replay: %+v, %v", before.Replay, err)
+	}
+	if err := a.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	log, err := store.OpenLog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var previous string
+	if err := log.Scan(func(row json.RawMessage) bool {
+		var fields struct {
+			UUID   string `json:"uuid"`
+			Parent string `json:"parent_uuid"`
+		}
+		if err := json.Unmarshal(row, &fields); err != nil || fields.Parent != previous || fields.UUID == "" {
+			t.Errorf("broken physical record after %q: %s, %v", previous, row, err)
+		}
+		previous = fields.UUID
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b, _ := openService()
+	after, err := b.Resume(ctx, id, Override{})
+	if err != nil || !reflect.DeepEqual(after.Replay, before.Replay) || after.Metadata.Usage.Turns != 1 {
+		t.Fatalf("cold replay: %+v, %v", after.Replay, err)
+	}
+	events = subscribe(b, true)
+	if replay := nextEvent(t, ctx, events, "sync_session").Data.(Snapshot).Replay; !reflect.DeepEqual(replay, before.Replay) {
+		t.Fatalf("cold subscription replay: %+v", replay)
+	}
+	nextEvent(t, ctx, events, "session_init")
+	nextEvent(t, ctx, events, "context_stats")
+	if err := b.Post(ctx, id, Input{Content: "second", RequestID: "second"}); err != nil {
+		t.Fatal(err)
+	}
+	finish(events)
+	after, err = b.Get(ctx, id)
+	if err != nil || len(after.Messages) != 4 || after.Messages[2].ParentUUID != previous || after.Metadata.Usage.UserMessages != 2 {
+		t.Fatalf("resumed append: %+v, %v", after.Messages, err)
+	}
+}
