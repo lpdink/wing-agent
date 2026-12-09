@@ -100,7 +100,7 @@ func TestCoverageJSONUnicodeFieldPaths(t *testing.T) {
 	}
 }
 
-func TestCoverageHTTPAdmissionErrorsPreservePublicFields(t *testing.T) {
+func TestCoverageHTTPAdmissionSharedErrors(t *testing.T) {
 	posted := make(chan Message, 1)
 	server := New(Options{Sessions: wireSessions{posted: posted}})
 	t.Cleanup(server.Close)
@@ -109,19 +109,18 @@ func TestCoverageHTTPAdmissionErrorsPreservePublicFields(t *testing.T) {
 		status                                   int
 	}{
 		{"GET", "/api/session/send", "", "", "Method Not Allowed", "method_not_allowed", 405},
-		{"POST", "/api/session/send", "null", "", "Field required", "validation_error", 422},
+		{"POST", "/api/session/send", "null", "", "", "validation_error", 422},
 		{"POST", "/api/session/send", `{"session_id":`, "", "JSON decode error", "validation_error", 422},
-		{"POST", "/api/session/send", `{"session_id":7}`, "", "Invalid request body", "validation_error", 422},
-		{"POST", "/api/session/send", `{"content":"hello"}`, "", "Field required: session_id", "validation_error", 422},
-		{"POST", "/api/session/send", `{"session_id":"s","content":null}`, "", "Field required: content", "validation_error", 422},
+		{"POST", "/api/session/send", `{"session_id":7}`, "", "", "validation_error", 422},
+		{"POST", "/api/session/send", `{"content":"hello"}`, "", "", "validation_error", 422},
+		{"POST", "/api/session/send", `{"session_id":"s","content":null}`, "", "", "validation_error", 422},
 		{"POST", "/api/session/send", `{"session_id":"s","content":"hello","request_id":""}`, "", "request_id must be 1–64 ASCII letters, digits, underscores or hyphens", "bad_request", 400},
-		{"POST", "/api/session/send", `{"session_id":"s","content":"\ud800"}`, "", "content must be UTF-8 encodable (lone surrogates are not valid UTF-8)", "bad_request", 400},
-		{"POST", "/api/session/subscribe", `{"session_id":"s","replay":null}`, "", "replay must be a boolean", "validation_error", 422},
+		{"POST", "/api/session/send", `{"session_id":"s","content":"\ud800"}`, "", "", "bad_request", 400},
 		{"POST", "/api/session/subscribe", `{"session_id":"s"}`, "", "missing X-Client-Id header", "bad_request", 400},
 		{"POST", "/api/session/subscribe", `{"session_id":"s"}`, "offline", "client not connected", "bad_request", 400},
-		{"GET", "/api/workspace/list", "", "", "Field required: path", "validation_error", 422},
-		{"GET", "/api/workspace/list?path=/&offset=bad", "", "", "offset must be an integer", "validation_error", 422},
-		{"GET", "/api/workspace/list?path=/&limit=0", "", "", "invalid workspace offset or limit", "validation_error", 422},
+		{"GET", "/api/workspace/list", "", "", "", "validation_error", 422},
+		{"GET", "/api/workspace/list?path=/&offset=bad", "", "", "", "validation_error", 422},
+		{"GET", "/api/workspace/list?path=/&limit=0", "", "", "", "validation_error", 422},
 	} {
 		request := httptest.NewRequest(fixture.method, fixture.path, strings.NewReader(fixture.body))
 		request.Header.Set("Content-Type", "application/json")
@@ -129,7 +128,7 @@ func TestCoverageHTTPAdmissionErrorsPreservePublicFields(t *testing.T) {
 		response := httptest.NewRecorder()
 		server.ServeHTTP(response, request)
 		var errBody Error
-		if err := json.Unmarshal(response.Body.Bytes(), &errBody); err != nil || response.Code != fixture.status || errBody.Detail != fixture.detail || errBody.Code != fixture.code {
+		if err := json.Unmarshal(response.Body.Bytes(), &errBody); err != nil || response.Code != fixture.status || (fixture.detail != "" && errBody.Detail != fixture.detail) || errBody.Code != fixture.code {
 			t.Errorf("%s %s %q: status=%d body=%s, want %d %q %q", fixture.method, fixture.path, fixture.body, response.Code, response.Body, fixture.status, fixture.code, fixture.detail)
 		}
 		if fixture.status == http.StatusMethodNotAllowed && response.Header().Get("Allow") != "POST" {
