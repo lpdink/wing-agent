@@ -7,13 +7,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const specHint = "in:30m | at:2026-03-01T09:00 | every:30m | daily:07:00"
 
 var (
-	durationPart = regexp.MustCompile(`^([0-9]+)[\s\p{Zs}]*([smhd])`)
-	dailyTime    = regexp.MustCompile(`^([01]?[0-9]|2[0-3]):([0-5][0-9])$`)
+	durationPart = regexp.MustCompile(`^(\p{Nd}+)[\s\p{Z}\x{000b}\x{001c}-\x{001f}\x{0085}]*([smhd])`)
+	dailyTime    = regexp.MustCompile(`^([01]?\p{Nd}|2[0-3]):([0-5]\p{Nd})$`)
 )
 
 var units = [...]struct {
@@ -51,15 +52,15 @@ func parseSpec(text string, loc *time.Location) (timerSpec, error) {
 		if err != nil {
 			return timerSpec{}, errorf(ErrInvalid, "invalid at time %q (expected local ISO, e.g. 2026-03-01T09:00)", body)
 		}
-		s.instant = instant.UnixMicro() / 1000
+		s.instant = int64((float64(instant.Unix()) + float64(instant.Nanosecond())/1e9) * 1000)
 		s.text = "at:" + localISO(time.UnixMilli(s.instant).In(loc))
 	case "daily":
 		parts := dailyTime.FindStringSubmatch(body)
 		if parts == nil {
 			return timerSpec{}, errorf(ErrInvalid, "invalid daily time %q (expected HH:MM, 24h)", body)
 		}
-		s.hour, _ = strconv.Atoi(parts[1])
-		s.minute, _ = strconv.Atoi(parts[2])
+		s.hour, _ = strconv.Atoi(asciiDigits(parts[1]))
+		s.minute, _ = strconv.Atoi(asciiDigits(parts[2]))
 		s.text = fmt.Sprintf("daily:%02d:%02d", s.hour, s.minute)
 	default:
 		return timerSpec{}, errorf(ErrInvalid, "unknown wake spec kind %q (expected %s)", kind, specHint)
@@ -74,7 +75,7 @@ func parseDuration(text string) (int64, error) {
 		if parts == nil {
 			return 0, errorf(ErrInvalid, "invalid duration %q (expected e.g. 30s / 10m / 2h / 1d / 1h30m)", text)
 		}
-		amount, err := strconv.ParseInt(parts[1], 10, 64)
+		amount, err := strconv.ParseInt(asciiDigits(parts[1]), 10, 64)
 		for _, unit := range units {
 			if unit.suffix == parts[2] {
 				if err != nil || amount > (math.MaxInt64/1000-total)/unit.size {
@@ -104,15 +105,23 @@ func formatDuration(seconds int64) string {
 	return text.String()
 }
 
-func parseAt(text string, loc *time.Location) (time.Time, error) {
-	text = strings.Replace(text, " ", "T", 1)
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04Z07:00", "2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02"} {
-		t, err := time.ParseInLocation(layout, text, loc)
-		if err == nil {
-			return t, nil
+func asciiDigits(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 128 {
+			return r
 		}
-	}
-	return time.Time{}, fmt.Errorf("invalid ISO time %q", text)
+		for _, digit := range unicode.Digit.R16 {
+			if r >= rune(digit.Lo) && r <= rune(digit.Hi) {
+				return '0' + (r-rune(digit.Lo))/rune(digit.Stride)%10
+			}
+		}
+		for _, digit := range unicode.Digit.R32 {
+			if r >= rune(digit.Lo) && r <= rune(digit.Hi) {
+				return '0' + (r-rune(digit.Lo))/rune(digit.Stride)%10
+			}
+		}
+		return r
+	}, text)
 }
 
 func (s timerSpec) first(now time.Time) (int64, error) {
@@ -125,11 +134,22 @@ func (s timerSpec) first(now time.Time) (int64, error) {
 func (s timerSpec) next(now time.Time) (int64, error) {
 	switch s.kind {
 	case "daily":
-		wall := time.Date(now.Year(), now.Month(), now.Day(), s.hour, s.minute, 0, 0, now.Location())
-		if !wall.After(now) {
+		wall := time.Date(now.Year(), now.Month(), now.Day(), s.hour, s.minute, 0, 0, time.UTC)
+		if now.Hour()*60+now.Minute() >= s.hour*60+s.minute {
 			wall = wall.AddDate(0, 0, 1)
 		}
-		return wall.UnixMilli(), nil
+		loc := now.Location()
+		target := localWall(wall, loc)
+		if !target.After(now) {
+			// During the repeated hour the first occurrence may have passed
+			// even though the wall clock has not reached the requested HH:MM.
+			_, offset := wall.Add(24 * time.Hour).In(loc).Zone()
+			target = wall.Add(-time.Duration(offset) * time.Second)
+			if !target.After(now) {
+				target = localWall(wall.AddDate(0, 0, 1), loc)
+			}
+		}
+		return target.UnixMilli(), nil
 	case "in", "every":
 		ms := now.UnixMilli()
 		if ms > math.MaxInt64-s.seconds*1000 {

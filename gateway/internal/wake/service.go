@@ -24,6 +24,7 @@ type Service struct {
 	mutations sync.Mutex
 	archive   atomic.Uint64
 	stalled   map[int64]struct{}
+	counters  counters
 
 	mu     sync.Mutex
 	run    *worker
@@ -203,7 +204,7 @@ func sessionError(err error, field, id string) error {
 }
 
 func (s *Service) register(ctx context.Context, t trigger, times *int64, revision uint64) (CreateResponse, error) {
-	for {
+	for ctx.Err() == nil {
 		s.mutations.Lock()
 		current := s.archive.Load()
 		if current == revision {
@@ -218,6 +219,11 @@ func (s *Service) register(ctx context.Context, t trigger, times *int64, revisio
 				s.log.Warn("wake: failed to persist trigger", "error", err)
 				return CreateResponse{}, errorf(ErrUnavailable, "wake unavailable: failed to persist trigger")
 			}
+			action := "wake: refreshed trigger"
+			if created {
+				action = "wake: created trigger"
+			}
+			s.log.Info(action, "id", saved.ID, "kind", saved.Kind, "target_session_id", saved.TargetSessionID)
 			s.notify()
 			return CreateResponse{Wake: project(saved, now.Location()), Created: created}, nil
 		}
@@ -234,6 +240,7 @@ func (s *Service) register(ctx context.Context, t trigger, times *int64, revisio
 			}
 		}
 	}
+	return CreateResponse{}, ctx.Err()
 }
 
 func (s *Service) List(ctx context.Context, includeFinished bool) ListResponse {
@@ -264,10 +271,12 @@ func (s *Service) Cancel(ctx context.Context, id int64) (bool, error) {
 	case errors.Is(err, sql.ErrNoRows):
 		return false, errorf(ErrNotFound, "wake trigger not found: %d", id)
 	case err != nil:
+		s.counters.writeLost.Add(1)
 		s.log.Warn("wake: cancel failed", "id", id, "error", err)
 		return false, errorf(ErrUnavailable, "wake unavailable: wing.db write lost: cancel of wake #%d", id)
 	}
 	if canceled {
+		s.log.Info("wake: canceled trigger", "id", id)
 		s.notify()
 	}
 	return canceled, nil
@@ -278,13 +287,18 @@ func (s *Service) Cancel(ctx context.Context, id int64) (bool, error) {
 func (s *Service) CancelForSession(ctx context.Context, canonicalID string) int64 {
 	s.mutations.Lock()
 	s.archive.Add(1)
-	count, err := s.store.cancelForSession(ctx, canonicalID)
+	canceled, err := s.store.cancelForSession(ctx, canonicalID)
+	for _, id := range canceled {
+		delete(s.stalled, id)
+	}
 	s.mutations.Unlock()
 	if err != nil {
+		s.counters.writeLost.Add(1)
 		s.log.Warn("wake: failed to cancel triggers for archived session", "session_id", canonicalID, "error", err)
 	}
-	if count > 0 {
+	if len(canceled) > 0 {
+		s.log.Info("wake: canceled triggers for archived session", "session_id", canonicalID, "count", len(canceled))
 		s.notify()
 	}
-	return count
+	return int64(len(canceled))
 }

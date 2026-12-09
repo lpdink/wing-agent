@@ -1,6 +1,14 @@
 package wake
 
-import "time"
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
 
 type CreateRequest struct {
 	Kind            string  `json:"kind"`
@@ -68,4 +76,80 @@ func localISO(t time.Time) string {
 		layout += ".000000"
 	}
 	return t.Format(layout)
+}
+
+// ParseAll validates an explicitly provided /api/wake/list all value. The
+// transport supplies false for an absent query parameter.
+func ParseAll(text string) (bool, error) {
+	switch strings.ToLower(text) {
+	case "1", "true", "t", "on", "yes", "y":
+		return true, nil
+	case "0", "false", "f", "off", "no", "n":
+		return false, nil
+	default:
+		return false, errorf(ErrValidation, "all must be a boolean")
+	}
+}
+
+func (r *CreateRequest) UnmarshalJSON(data []byte) error {
+	type fields CreateRequest
+	body := struct {
+		*fields
+		Times *wireInteger `json:"times"`
+	}{fields: (*fields)(r)}
+	if err := json.Unmarshal(data, &body); err != nil {
+		return err
+	}
+	r.Times = (*int64)(body.Times)
+	return nil
+}
+
+func (r *CancelRequest) UnmarshalJSON(data []byte) error {
+	var body struct {
+		ID *wireInteger `json:"id"`
+	}
+	if err := json.Unmarshal(data, &body); err != nil {
+		return err
+	}
+	r.ID = (*int64)(body.ID)
+	return nil
+}
+
+var integerText = regexp.MustCompile(`^[+-]?[0-9]+(?:_[0-9]+)*(?:\.0+)?$`)
+
+type wireInteger int64
+
+func (i *wireInteger) UnmarshalJSON(data []byte) error {
+	text := string(data)
+	invalid := errors.New("expected an integer")
+	switch text {
+	case "true":
+		*i = 1
+		return nil
+	case "false":
+		*i = 0
+		return nil
+	}
+	if strings.HasPrefix(text, `"`) {
+		if err := json.Unmarshal(data, &text); err != nil {
+			return err
+		}
+		text = strings.TrimSpace(text)
+		if !integerText.MatchString(text) {
+			return invalid
+		}
+		text, _, _ = strings.Cut(strings.ReplaceAll(text, "_", ""), ".")
+	}
+	if n, err := strconv.ParseInt(text, 10, 64); err == nil {
+		*i = wireInteger(n)
+		return nil
+	}
+	if strings.ContainsAny(text, ".eE") {
+		n, err := strconv.ParseFloat(text, 64)
+		if err == nil && n == math.Trunc(n) && n >= -0x1p63 && n < 0x1p63 {
+			*i = wireInteger(n)
+			return nil
+		}
+	}
+	return invalid
 }
