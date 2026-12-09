@@ -1,0 +1,1 @@
+{"session_name": "Fixture 会话", "model_id": "from-python", "tools": [], "yolo": false, "max_turns": 9223372036854775808, "tags": ["keep"], "usage": {"user_messages": 0, "llm_calls": 2, "tool_calls": 0, "turns": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "llm_time_ms": 0, "tool_time_ms": 0}}

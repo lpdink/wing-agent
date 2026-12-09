@@ -1,0 +1,3 @@
+{"uuid": "u", "role": "user", "content": "Python fixture user"}
+{"uuid": "a", "role": "assistant", "parent_uuid": "u", "content_blocks": [{"type": "tool_use", "id": "tool1", "name": "Echo", "input": {"big": 9007199254740993, "nan": NaN, "pos": Infinity, "neg": -Infinity, "text": "literal Infinity and NaN"}}]}
+{"uuid": "t", "role": "tool", "parent_uuid": "a", "tool_call_id": "tool1", "content": "Python fixture tool"}

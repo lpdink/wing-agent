@@ -10,25 +10,35 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"sync"
+	"syscall"
 )
 
 type fileLog struct {
 	store      *FileStore
 	id         string
 	generation uint64
-	sealed     bool // guarded by store.mu
+	mu         sync.Mutex // guards the handle’s canonical ID and seal
+	sealed     bool
 }
 
 func (l *fileLog) Seal() {
-	l.store.mu.Lock()
-	defer l.store.mu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.sealed = true
 }
 
 func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
-	l.store.mu.Lock()
-	file, size, err := l.snapshot()
-	l.store.mu.Unlock()
+	l.mu.Lock()
+	s := l.store
+	id, unlock, err := s.lockSession(l.id, false, false)
+	if err != nil {
+		l.mu.Unlock()
+		return err
+	}
+	file, size, err := s.historySnapshot(s.root, id, true)
+	unlock()
+	l.mu.Unlock()
 	if err != nil || file == nil {
 		return err
 	}
@@ -36,20 +46,8 @@ func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
 	return scanHistory(file, size, yield)
 }
 
-func (l *fileLog) snapshot() (*os.File, int64, error) {
-	s := l.store
-	id, err := diskName(s.root, l.id, fs.ModeDir)
-	if err != nil {
-		return nil, 0, err
-	}
-	if id == "" {
-		id = l.id
-	}
-	return s.historySnapshot(s.root, id, true)
-}
-
 func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64, error) {
-	offset, recovering := s.recovery[id]
+	offset, recovering := s.confirmedOffset(id)
 	recovering = recovering && live
 	f, err := os.Open(pathIn(pathIn(root, id), historyFile))
 	if err != nil {
@@ -93,7 +91,7 @@ func scanHistory(file *os.File, size int64, yield func(json.RawMessage) bool) er
 			return io.ErrUnexpectedEOF
 		}
 		line = bytes.Trim(line, " \t\r\n")
-		if isJSONObject(line) && !yield(line) {
+		if record := historyObject(line); record != nil && !yield(record) {
 			return nil
 		}
 		if errors.Is(err, io.EOF) {
@@ -111,25 +109,35 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		return NotCommitted, err
 	}
 	s := l.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id, err := l.writeID()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id, unlock, err := l.lockWrite(true)
 	if err != nil {
 		return NotCommitted, err
 	}
-	previous, recovering := s.recovery[id]
+	defer unlock()
+	l.id = id
+	path := pathIn(pathIn(s.root, id), historyFile)
+	previous, recovering := s.confirmedOffset(id)
 	if !recovering {
-		id, err = s.claim(id)
+		info, err := stat(path)
 		if err != nil {
 			return NotCommitted, err
 		}
-		previous, recovering = s.recovery[id]
+		if info == nil {
+			err := publishFile(path, func(file *os.File) error {
+				return s.writeBatch(file, 0, prepared)
+			}, s.syncHistory)
+			if err != nil {
+				return NotCommitted, err
+			}
+			return Committed, nil
+		}
+		if !info.Mode().IsRegular() {
+			return NotCommitted, errors.New("history is not a regular file")
+		}
 	}
-	path := pathIn(pathIn(s.root, id), historyFile)
 	flags := os.O_RDWR | os.O_APPEND
-	if !recovering {
-		flags |= os.O_CREATE
-	}
 	file, err := os.OpenFile(path, flags, 0o666)
 	if err != nil {
 		if recovering {
@@ -142,7 +150,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		if err := s.restoreTail(file, previous); err != nil {
 			return Indeterminate, s.recoverError(id, err)
 		}
-		delete(s.recovery, id)
+		s.recovery.Delete(id)
 	}
 	info, err := file.Stat()
 	if err != nil {
@@ -152,12 +160,16 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		return NotCommitted, errors.New("history is not a regular file")
 	}
 	start := info.Size()
-	if err := s.writeBatch(file, start, prepared); err != nil {
+	writeErr := s.writeBatch(file, start, prepared)
+	if writeErr == nil {
+		writeErr = s.syncHistory(file)
+	}
+	if writeErr != nil {
 		if rollbackErr := s.restoreTail(file, start); rollbackErr != nil {
-			s.recovery[id] = start
-			return Indeterminate, s.recoverError(id, errors.Join(err, rollbackErr))
+			s.recovery.Store(id, start)
+			return Indeterminate, s.recoverError(id, errors.Join(writeErr, rollbackErr))
 		}
-		return NotCommitted, err
+		return NotCommitted, writeErr
 	}
 	return Committed, nil
 }
@@ -176,11 +188,11 @@ func (s *FileStore) writeBatch(file *os.File, start int64, lines []json.RawMessa
 		}
 	}
 	for _, line := range lines {
-		if _, err := file.Write(line); err != nil {
+		if _, err := s.writeHistory(file, append(line, '\n')); err != nil {
 			return err
 		}
 	}
-	return s.syncHistory(file)
+	return nil
 }
 
 func (s *FileStore) restoreTail(file *os.File, offset int64) error {
@@ -197,11 +209,19 @@ func (s *FileStore) restoreTail(file *os.File, offset int64) error {
 	return s.syncHistory(file)
 }
 
-func (l *fileLog) writeID() (string, error) {
+func (l *fileLog) lockWrite(create bool) (string, func(), error) {
 	if l.sealed {
-		return "", ErrSealed
+		return "", nil, ErrSealed
 	}
-	return l.store.liveWriteID(l.id, &l.generation)
+	// Check the generation before doing any directory creation.
+	s := l.store
+	s.layout.RLock()
+	id, err := s.canonicalID(l.id, true, create, &l.generation)
+	if err != nil {
+		s.layout.RUnlock()
+		return "", nil, err
+	}
+	return id, s.lockCanonical(id), nil
 }
 
 func (l *fileLog) ReadAux(key string) (json.RawMessage, error) {
@@ -210,20 +230,22 @@ func (l *fileLog) ReadAux(key string) (json.RawMessage, error) {
 		return nil, err
 	}
 	s := l.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	path := pathIn(pathIn(s.root, l.id), name)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id, unlock, err := s.lockSession(l.id, false, false)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	path := pathIn(pathIn(s.root, id), name)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if !isJSONObject(bytes.Trim(data, " \t\r\n")) {
-		slog.Warn("Corrupted session auxiliary file", "path", path)
-		if _, err := l.writeID(); err == nil {
-			if err := os.Remove(path); err != nil {
+	if err != nil || !validAux(data) {
+		slog.Warn("Unreadable session auxiliary file", "path", path, "error", err)
+		if !l.sealed && s.archiveGeneration[id] <= l.generation {
+			if err := syscall.Unlink(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				slog.Warn("Could not remove corrupted session auxiliary file", "path", path, "error", err)
 			}
 		}
@@ -237,16 +259,17 @@ func (l *fileLog) WriteAux(key string, data json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	if !isJSONObject(bytes.Trim(data, " \t\r\n")) {
+	if !validAux(data) {
 		return fmt.Errorf("auxiliary file %q: %w", key, ErrInvalidRecord)
 	}
 	s := l.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id, err := l.writeID()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id, unlock, err := l.lockWrite(true)
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	return atomicWrite(pathIn(pathIn(s.root, id), name), data)
 }
 
@@ -256,13 +279,14 @@ func (l *fileLog) DeleteAux(key string) error {
 		return err
 	}
 	s := l.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id, err := l.writeID()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id, unlock, err := l.lockWrite(false)
 	if err != nil {
 		return err
 	}
-	err = os.Remove(pathIn(pathIn(s.root, id), name))
+	defer unlock()
+	err = syscall.Unlink(pathIn(pathIn(s.root, id), name))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
