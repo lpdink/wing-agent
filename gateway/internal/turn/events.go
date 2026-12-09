@@ -26,13 +26,10 @@ func frameEvents(frame provider.Frame, providerName string, elapsed time.Duratio
 			"tool_call_id": delta.ID, "tool_name": delta.Name, "args_fragment": delta.ArgsFragment, "is_final": delta.Final,
 		}})
 	}
-	if retry := frame.Retry; retry != nil && !retry.Exhausted {
-		events = append(events, session.Event{Type: "notice", Data: retryEvent("_generate", retry.Attempt, retry.MaxRetries, retry.Delay, retry.Err)})
-	}
 	if usage := frame.Usage; nonzeroUsage(usage) {
 		data := fields{
-			"model": usage.Model, "provider": providerName, "prompt_tokens": usage.PromptTokens,
-			"completion_tokens": usage.CompletionTokens, "cached_tokens": usage.CachedTokens,
+			"model": usage.Model, "provider": providerName, "prompt_tokens": usage.PromptTokenCount(),
+			"completion_tokens": usage.CompletionTokenCount(), "cached_tokens": usage.CachedTokenCount(),
 			"first_chunk_rt_ms": usage.FirstChunkRTMS, "tokens_per_sec": usage.TokensPerSecond,
 			"duration_ms": elapsed.Milliseconds(), "cache_verdict": cache.Verdict, "cache_diverged": cache.Diverged,
 		}
@@ -66,11 +63,11 @@ func assistantEvent(message conversation.Message, model string) fields {
 		blocks = append(blocks, fields{"type": "tool_use", "id": call.ID, "name": call.Name, "input": call.Arguments})
 	}
 	data := fields{
-		"uuid": eventID(), "content_blocks": blocks, "ts": time.Now().Local().Format("2006-01-02T15:04:05.000000"),
+		"uuid": eventID(), "content_blocks": blocks, "ts": message.Timestamp,
 		"model": model, "stop_reason": claudeStopReason(message, len(message.ToolCalls()) != 0),
 	}
 	if u := message.Usage; u != nil {
-		data["usage"] = fields{"input_tokens": u.PromptTokens, "output_tokens": u.CompletionTokens, "cached_tokens": u.CachedTokens}
+		data["usage"] = fields{"input_tokens": u.PromptTokenCount(), "output_tokens": u.CompletionTokenCount(), "cached_tokens": u.CachedTokenCount()}
 	}
 	return data
 }

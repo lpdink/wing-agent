@@ -2,8 +2,10 @@ package turn
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"time"
 
@@ -61,11 +63,13 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 		if err != nil {
 			return conversation.Message{}, err
 		}
+		if stream.Final {
+			addUsage(&turnResult.Usage, message.Usage)
+		}
 		switch {
 		case !stream.Final:
 			err = errNoFinal
 		case len(message.ToolCalls()) != 0:
-			addUsage(&turnResult.Usage, message.Usage)
 			return message, nil
 		case strings.TrimSpace(message.Text()) == "":
 			err = errEmpty
@@ -75,11 +79,7 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 			}
 			err = errCutTool
 		default:
-			addUsage(&turnResult.Usage, message.Usage)
 			return message, nil
-		}
-		if stream.Final {
-			addUsage(&turnResult.Usage, message.Usage)
 		}
 		err = fmt.Errorf("InvalidGenerationError: %w", err)
 		if resetErr := r.publishStream(ctx, active, StreamUpdate{}); resetErr != nil {
@@ -108,11 +108,21 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 }
 
 func addUsage(total *conversation.Usage, usage *conversation.Usage) {
-	if usage != nil {
-		total.PromptTokens += usage.PromptTokens
-		total.CompletionTokens += usage.CompletionTokens
-		total.CachedTokens += usage.CachedTokens
+	if usage == nil {
+		return
 	}
+	total.SetTokenCounts(
+		addTokenCounts(total.PromptTokenCount(), usage.PromptTokenCount()),
+		addTokenCounts(total.CompletionTokenCount(), usage.CompletionTokenCount()),
+		addTokenCounts(total.CachedTokenCount(), usage.CachedTokenCount()),
+	)
+}
+
+func addTokenCounts(left, right json.Number) json.Number {
+	var sum, addend big.Int
+	sum.SetString(left.String(), 10)
+	addend.SetString(right.String(), 10)
+	return json.Number(sum.Add(&sum, &addend).String())
 }
 
 func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Binding, window []conversation.Message) (provider.Result, error) {
@@ -126,42 +136,59 @@ func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Bindi
 	var usageAttempt, finalAttempt int
 	var observed bool
 	var emitErr error
+	var accepted provider.Result
 	result, err := r.deps.Generate(requestCtx, binding.Provider, call, func(frame provider.Frame) {
 		if emitErr != nil || ctx.Err() != nil {
 			return
 		}
-		if frame.Blocks != nil {
-			finalAttempt = frame.Attempt
+		if retry := frame.Retry; retry != nil {
+			r.observeRetry(ctx, *retry)
+			if !retry.Exhausted {
+				emitErr = active.Emit(ctx, "notice", retryEvent("_generate", retry.Attempt, retry.MaxRetries, retry.Delay, retry.Err))
+				if emitErr != nil {
+					cancel()
+				}
+			}
+			return
 		}
 		if frame.Usage != nil && frame.Usage.StopReason != nil {
 			lastStop = frame.Usage.StopReason
 		}
 		elapsed := time.Since(started)
 		var attribution CacheAttribution
-		if nonzeroUsage(frame.Usage) {
-			lastUsage = frame.Usage
-			usageAttempt = frame.Attempt
-			if !observed {
-				observed = true
-				attribution = r.observeCache(ctx, active.SessionID(), "main", binding, frame.Usage, frame.CacheSegments)
-			}
+		if nonzeroUsage(frame.Usage) && !observed {
+			observed = true
+			attribution = r.observeCache(ctx, active.SessionID(), "main", binding, frame.Usage, frame.CacheSegments)
 		}
-		var update StreamUpdate
-		if frame.Retry != nil {
-			r.observeRetry(ctx, *frame.Retry)
-			if frame.Retry.Exhausted {
-				return
-			}
-		} else {
-			snapshot := call.Accumulator.Snapshot()
-			update.Blocks, update.Pending = snapshot.Blocks, snapshot.Pending
+		snapshot := call.Accumulator.Snapshot()
+		if frame.Blocks != nil {
+			snapshot.Blocks = frame.Blocks
 		}
-		update.Events = frameEvents(frame, binding.Provider, elapsed, attribution)
+		update := StreamUpdate{Blocks: snapshot.Blocks, Pending: snapshot.Pending, Events: frameEvents(frame, binding.Provider, elapsed, attribution)}
 		emitErr = r.publishStream(ctx, active, update)
 		if emitErr != nil {
 			cancel()
+			return
+		}
+		accepted = snapshot
+		accepted.Attempt = frame.Attempt
+		if frame.Blocks != nil {
+			finalAttempt = frame.Attempt
+		}
+		if nonzeroUsage(frame.Usage) {
+			lastUsage = frame.Usage
+			usageAttempt = frame.Attempt
 		}
 	})
+	if ctx.Err() != nil {
+		// Only frames accepted by the active owner can supply interrupted
+		// history. A provider may return new blocks after cancellation.
+		if accepted.Attempt != result.Attempt {
+			return provider.Result{}, errors.Join(err, emitErr)
+		}
+		accepted.Usage = lastUsage
+		return accepted, errors.Join(err, emitErr)
+	}
 	if lastUsage != nil {
 		result.Usage = lastUsage
 	} else if !nonzeroUsage(result.Usage) {
@@ -181,7 +208,7 @@ func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Bindi
 }
 
 func nonzeroUsage(usage *conversation.Usage) bool {
-	return usage != nil && (usage.PromptTokens != 0 || usage.CompletionTokens != 0)
+	return usage != nil && (usage.PromptTokenCount() != "0" || usage.CompletionTokenCount() != "0")
 }
 
 func commitPartial(ctx context.Context, active *session.Turn, model string, assistant conversation.Message) error {

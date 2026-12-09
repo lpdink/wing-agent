@@ -220,6 +220,10 @@ func TestToolInterruptKeepsCompletedResultAndRejectsLateReply(t *testing.T) {
 	if live["tool_call_id"] != "slow-id" || live["tool_success"] != false || live["duration_ms"] != nil {
 		t.Fatalf("unexpected synthetic result: %+v", live)
 	}
+	stats := awaitEvent(t, ctx, events, "context_stats")
+	if stats.RequestID != "r1" {
+		t.Fatalf("tool batch statistics lost turn correlation: %+v", stats)
+	}
 	awaitEvent(t, ctx, events, "interrupted")
 	if err := s.Post(ctx, session.Input{RequestID: "r-late", Content: "late", ToolCallID: "slow-id"}); !errors.Is(err, session.ErrInactiveAsk) {
 		t.Fatalf("interrupted invocation accepted a late result: %v", err)

@@ -2,6 +2,7 @@ package turn
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
@@ -30,9 +31,19 @@ func (r *Runner) observeCache(ctx context.Context, sessionID, purpose string, bi
 	if r.deps.ObserveCache == nil || usage == nil || len(segments) == 0 {
 		return CacheAttribution{}
 	}
+	// An outlier projected to zero would replace the cache head with a
+	// measurement that was never reported by the provider.
+	if !boundedCacheTokens(usage.PromptTokenCount()) || !boundedCacheTokens(usage.CachedTokenCount()) {
+		return CacheAttribution{}
+	}
 	return r.deps.ObserveCache(ctx, CacheCall{
 		SessionID: sessionID, Purpose: purpose, Model: binding.Model, Provider: binding.Provider, Usage: *usage, Segments: segments,
 	})
+}
+
+func boundedCacheTokens(count json.Number) bool {
+	tokens, err := count.Int64()
+	return err == nil && tokens >= 0 && tokens <= 1<<53
 }
 
 func (r *Runner) observeRetry(ctx context.Context, retry provider.Retry) {
