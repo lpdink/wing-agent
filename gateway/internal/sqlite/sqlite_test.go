@@ -413,7 +413,7 @@ func TestSchemasMatchPythonMigrationFixture(t *testing.T) {
 	must(t, err)
 	defer conn.Close()
 	for version := 1; version <= SchemaVersion; version++ {
-		must(t, migrate(ctx, conn, version))
+		must(t, migrate(ctx, conn, migrations, version))
 		rows, err := conn.QueryContext(ctx, "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
 		must(t, err)
 		var schema strings.Builder
