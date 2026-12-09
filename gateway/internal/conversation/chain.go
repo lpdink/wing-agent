@@ -1,0 +1,92 @@
+package conversation
+
+import "slices"
+
+// Chain indexes a confirmed history prefix. Session owns mutations. Returned
+// nodes and their nested message and event values are read-only snapshots.
+type Chain struct {
+	indexed map[string]Node
+	active  []Node
+	tip     string
+}
+
+// NewChain restores the last leaf in physical append order. Duplicate IDs
+// resolve to the last readable node. Missing parents stop traversal.
+func NewChain(nodes []Node) *Chain {
+	chain := &Chain{indexed: make(map[string]Node, len(nodes))}
+	parents := make(map[string]bool)
+	for _, node := range nodes {
+		id, parent, _ := node.links()
+		if id != "" {
+			chain.indexed[id] = node
+			parents[parent] = true
+			chain.tip = id
+		}
+	}
+	for index := len(nodes) - 1; index >= 0; index-- {
+		id, _, _ := nodes[index].links()
+		if id != "" && !parents[id] {
+			chain.tip = id
+			break
+		}
+	}
+	chain.active = chain.walk(chain.tip, false)
+	return chain
+}
+
+func (node Node) links() (uuid, parent, unzip string) {
+	if node.Message != nil {
+		return node.Message.UUID, node.Message.ParentUUID, node.Message.UnzipLastUUID
+	}
+	if node.Event != nil {
+		return node.Event.UUID, node.Event.ParentUUID, node.Event.UnzipLastUUID
+	}
+	return "", "", ""
+}
+
+func (node Node) hasParentField() bool {
+	_, parent, _ := node.links()
+	return parent != "" || (node.Message != nil && node.Message.emptyParent)
+}
+
+func (chain *Chain) walk(tip string, acrossCompact bool) []Node {
+	result := make([]Node, 0)
+	seen := make(map[string]bool)
+	for tip != "" && !seen[tip] {
+		node, ok := chain.indexed[tip]
+		if !ok {
+			break
+		}
+		seen[tip] = true
+		result = append(result, node)
+		_, parent, unzip := node.links()
+		tip = parent
+		if acrossCompact && !node.hasParentField() {
+			tip = unzip
+		}
+	}
+	slices.Reverse(result)
+	return result
+}
+
+func (chain *Chain) Tip() string { return chain.tip }
+
+func (chain *Chain) Find(uuid string) (Node, bool) {
+	node, ok := chain.indexed[uuid]
+	return node, ok
+}
+
+func (chain *Chain) Active() []Node { return slices.Clone(chain.active) }
+
+func (chain *Chain) Full() []Node { return chain.walk(chain.tip, true) }
+
+// Window projects the active chain to model messages in chain order.
+func (chain *Chain) Window() []Message {
+	messages := make([]Message, 0, len(chain.active))
+	for _, node := range chain.active {
+		if node.Message != nil {
+			messages = append(messages, *node.Message)
+		}
+	}
+	return messages
+}
