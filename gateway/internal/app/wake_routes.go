@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
@@ -73,6 +74,9 @@ func (s *wakeSessions) SessionWillRunAgain(ctx context.Context, id string) (bool
 }
 
 func (s *wakeSessions) Post(ctx context.Context, id, content, requestID string) error {
+	if ctx.Err() != nil {
+		return wake.ErrClosing
+	}
 	return wakeSessionError(s.service.Post(ctx, id, session.Input{Content: content, RequestID: requestID}))
 }
 
@@ -103,7 +107,7 @@ func (s wakeRoutes) observe(event session.Event, logger *slog.Logger) {
 			}
 		}
 		s.ObserveTurnResult(wake.TurnResult{
-			SessionID: event.SessionID, Subtype: subtype, NumTurns: data.Rounds,
+			SessionID: event.SessionID, RequestID: event.RequestID, Subtype: subtype, NumTurns: data.Rounds,
 			DurationMS: data.DurationMS, Result: data.Text, WillRunAgain: event.WillRunAgain,
 		})
 	case session.Question:
@@ -131,12 +135,19 @@ func (s wakeRoutes) create(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, err)
 		return
 	}
-	created, err := s.Create(r.Context(), body, "gateway")
+	registration, err := body.Registration()
 	if err != nil {
 		httpapi.WriteError(w, wakeAPIError(err))
 		return
 	}
-	httpapi.WriteJSON(w, http.StatusOK, created)
+	created, err := s.Create(r.Context(), registration, "gateway")
+	if err != nil {
+		httpapi.WriteError(w, wakeAPIError(err))
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, wake.CreateResponse{
+		Wake: wake.Project(created.Trigger, time.Local), Created: created.Created,
+	})
 }
 
 func (s wakeRoutes) list(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +160,7 @@ func (s wakeRoutes) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, s.List(r.Context(), all))
+	httpapi.WriteJSON(w, http.StatusOK, wake.ProjectList(s.List(r.Context(), all), time.Local))
 }
 
 func (s wakeRoutes) cancel(w http.ResponseWriter, r *http.Request) {
