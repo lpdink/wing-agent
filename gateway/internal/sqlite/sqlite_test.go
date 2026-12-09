@@ -3,12 +3,14 @@ package sqlite
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -77,7 +79,7 @@ func TestOpenMigrationsPreserveExistingRows(t *testing.T) {
 			db, err := Open(t.Context(), path)
 			must(t, err)
 			defer db.Close()
-			must(t, db.WithConn(t.Context(), 0, func(conn *sql.Conn) error {
+			must(t, db.WithConn(t.Context(), 0, func(conn *Queries) error {
 				checks := []struct {
 					query string
 					want  int
@@ -187,7 +189,7 @@ func TestConcurrentFirstOpen(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if err := db.WithConn(t.Context(), 0, func(conn *sql.Conn) error {
+			if err := db.WithConn(t.Context(), 0, func(conn *Queries) error {
 				_, err := conn.ExecContext(t.Context(), "INSERT INTO audit_llm_call(ts_ms,ts,model) VALUES(0,'now','m')")
 				return err
 			}); err != nil {
@@ -215,7 +217,7 @@ func TestBusyBudgetAndWAL(t *testing.T) {
 	peer := rawDB(t, path)
 	_, err = peer.Exec("BEGIN IMMEDIATE; INSERT INTO audit_llm_call(ts_ms,ts,model) VALUES(0,'now','pending')")
 	must(t, err)
-	must(t, db.WithConn(t.Context(), 50*time.Millisecond, func(conn *sql.Conn) error {
+	must(t, db.WithConn(t.Context(), 50*time.Millisecond, func(conn *Queries) error {
 		var count, wait int
 		if err := conn.QueryRowContext(t.Context(), "SELECT count(*) FROM audit_llm_call").Scan(&count); err != nil {
 			return err
@@ -229,7 +231,7 @@ func TestBusyBudgetAndWAL(t *testing.T) {
 		return nil
 	}))
 	begin := time.Now()
-	err = db.WithTx(t.Context(), DiagnosticBusyTimeout, func(*sql.Tx) error {
+	err = db.WithTx(t.Context(), DiagnosticBusyTimeout, func(*Queries) error {
 		t.Fatal("ran transaction body while sqlite write lock was held")
 		return nil
 	})
@@ -238,7 +240,7 @@ func TestBusyBudgetAndWAL(t *testing.T) {
 	}
 	_, err = peer.Exec("COMMIT")
 	must(t, err)
-	must(t, db.WithConn(t.Context(), 0, func(conn *sql.Conn) error {
+	must(t, db.WithConn(t.Context(), 0, func(conn *Queries) error {
 		var wait, count int
 		if err := conn.QueryRowContext(t.Context(), "SELECT count(*) FROM audit_llm_call").Scan(&count); err != nil {
 			return err
@@ -258,7 +260,7 @@ func TestFailedTransactionNeverReportsCommit(t *testing.T) {
 	db, err := Open(t.Context(), path)
 	must(t, err)
 	defer db.Close()
-	must(t, db.WithConn(t.Context(), 0, func(conn *sql.Conn) error {
+	must(t, db.WithConn(t.Context(), 0, func(conn *Queries) error {
 		_, err := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=ON;
 			CREATE TABLE parent(id INTEGER PRIMARY KEY);
 			CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);`)
@@ -266,7 +268,7 @@ func TestFailedTransactionNeverReportsCommit(t *testing.T) {
 	}))
 	for _, fault := range []string{"read", "write", "commit"} {
 		t.Run(fault, func(t *testing.T) {
-			err := db.WithTx(t.Context(), DiagnosticBusyTimeout, func(tx *sql.Tx) error {
+			err := db.WithTx(t.Context(), DiagnosticBusyTimeout, func(tx *Queries) error {
 				if _, err := tx.ExecContext(t.Context(), "INSERT INTO parent VALUES(1)"); err != nil {
 					return err
 				}
@@ -285,7 +287,7 @@ func TestFailedTransactionNeverReportsCommit(t *testing.T) {
 			if err == nil {
 				t.Fatalf("transaction with %s failure committed", fault)
 			}
-			must(t, db.WithConn(t.Context(), 0, func(conn *sql.Conn) error {
+			must(t, db.WithConn(t.Context(), 0, func(conn *Queries) error {
 				var count, wait int
 				if err := conn.QueryRowContext(t.Context(), "SELECT count(*) FROM parent").Scan(&count); err != nil {
 					return err
@@ -300,10 +302,131 @@ func TestFailedTransactionNeverReportsCommit(t *testing.T) {
 			}))
 		})
 	}
-	if err := (*DB)(nil).WithConn(context.Background(), 0, func(*sql.Conn) error {
+	if err := (*DB)(nil).WithConn(context.Background(), 0, func(*Queries) error {
 		t.Fatal("disabled connection ran callback")
 		return nil
 	}); !errors.Is(err, ErrUnavailable) {
 		t.Fatal(err)
+	}
+}
+
+func TestStartupExclusiveLockHonorsBudgets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wing.db")
+	peer := rawDB(t, path)
+	_, err := peer.Exec(`PRAGMA journal_mode=DELETE; CREATE TABLE locked(id); BEGIN EXCLUSIVE; INSERT INTO locked VALUES (1)`)
+	must(t, err)
+	defer peer.Exec("ROLLBACK")
+	for _, tc := range []struct {
+		name          string
+		callerTimeout time.Duration
+		minTime       time.Duration
+		maxTime       time.Duration
+	}{
+		{"caller deadline", 35 * time.Millisecond, 20 * time.Millisecond, 550 * time.Millisecond},
+		{"startup deadline", 0, 1500 * time.Millisecond, 2500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.callerTimeout != 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.callerTimeout)
+				defer cancel()
+			}
+			start := time.Now()
+			db, err := Open(ctx, path)
+			duration := time.Since(start)
+			if db != nil {
+				must(t, db.Close())
+			}
+			if db != nil || !errors.Is(err, context.DeadlineExceeded) || duration < tc.minTime || duration > tc.maxTime {
+				t.Fatalf("Open = %v, %v in %s, want deadline in [%s, %s]", db, err, duration, tc.minTime, tc.maxTime)
+			}
+		})
+	}
+}
+
+func TestQueryErrorsAbortEvenWhenCallbackReturnsNil(t *testing.T) {
+	db, err := Open(t.Context(), filepath.Join(t.TempDir(), "wing.db"))
+	must(t, err)
+	defer db.Close()
+	ctx := t.Context()
+	for _, fault := range []string{"exec", "query", "row", "iteration", "scan"} {
+		t.Run(fault, func(t *testing.T) {
+			err := db.WithTx(ctx, 0, func(tx *Queries) error {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO audit_llm_call(ts_ms,ts,model) VALUES(0,'now','rolled back')"); err != nil {
+					return err
+				}
+				switch fault {
+				case "exec":
+					_, _ = tx.ExecContext(ctx, "INSERT INTO missing_table VALUES(1)")
+				case "query":
+					_, _ = tx.QueryContext(ctx, "SELECT * FROM missing_table")
+				case "row":
+					var model string
+					_ = tx.QueryRowContext(ctx, "SELECT * FROM missing_table").Scan(&model)
+				case "iteration":
+					rows, err := tx.QueryContext(ctx, "SELECT 1 UNION ALL SELECT abs(-9223372036854775808)")
+					if err == nil {
+						for rows.Next() {
+						}
+					}
+				case "scan":
+					var model int
+					_ = tx.QueryRowContext(ctx, "SELECT model FROM audit_llm_call").Scan(&model)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatalf("%s failure did not abort transaction", fault)
+			}
+		})
+	}
+	must(t, db.WithTx(ctx, 0, func(tx *Queries) error {
+		// An unscanned row or an unclosed set is released at scope exit.
+		_ = tx.QueryRowContext(ctx, "SELECT 1")
+		_, err := tx.QueryContext(ctx, "SELECT 1")
+		if err != nil {
+			return err
+		}
+		var count int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM audit_llm_call").Scan(&count); err != nil || count != 0 {
+			return fmt.Errorf("rolled-back rows remained: %d %v", count, err)
+		}
+		var none int
+		if err := tx.QueryRowContext(ctx, "SELECT 1 WHERE 0").Scan(&none); !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("empty result returned %v", err)
+		}
+		return nil
+	}))
+}
+
+func TestSchemasMatchPythonMigrationFixture(t *testing.T) {
+	fixture, err := os.ReadFile(filepath.Join("testdata", "python_schema.sha256"))
+	must(t, err)
+	expected := strings.Split(strings.TrimSpace(string(fixture)), "\n")
+	if len(expected) != SchemaVersion {
+		t.Fatalf("fixture has %d versions, expected %d", len(expected), SchemaVersion)
+	}
+	ctx := t.Context()
+	db := rawDB(t, filepath.Join(t.TempDir(), "wing.db"))
+	conn, err := db.Conn(ctx)
+	must(t, err)
+	defer conn.Close()
+	for version := 1; version <= SchemaVersion; version++ {
+		must(t, migrate(ctx, conn, version))
+		rows, err := conn.QueryContext(ctx, "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+		must(t, err)
+		var schema strings.Builder
+		for rows.Next() {
+			var kind, name, table, sqlText string
+			must(t, rows.Scan(&kind, &name, &table, &sqlText))
+			schema.WriteString(strings.Join([]string{kind, name, table, strings.Join(strings.Fields(sqlText), "")}, "\t"))
+			schema.WriteByte('\n')
+		}
+		must(t, rows.Err())
+		must(t, rows.Close())
+		if digest := fmt.Sprintf("%d %x", version, sha256.Sum256([]byte(schema.String()))); digest != expected[version-1] {
+			t.Errorf("SQLite migration digest %q, Python fixture %q", digest, expected[version-1])
+		}
 	}
 }

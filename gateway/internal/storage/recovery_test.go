@@ -99,3 +99,111 @@ func TestRecoveryRefusesMissingConfirmedPrefix(t *testing.T) {
 		t.Fatalf("append recreated history: %v", err)
 	}
 }
+
+func TestFirstFailedBatchDoesNotMaterializeHistory(t *testing.T) {
+	store := openFileStore(t)
+	log, err := store.OpenLog("draft")
+	must(t, err)
+	failed := errors.New("first sync failed")
+	store.syncHistory = func(*os.File) error { return failed }
+	for range 2 {
+		result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(`{"role":"user","content":"failed to write"}`)})
+		if result != NotCommitted || !errors.Is(err, failed) {
+			t.Fatalf("first append returned %v, %v", result, err)
+		}
+		exists, err := store.Exists("draft")
+		must(t, err)
+		listed, err := store.IsListedSession("draft")
+		must(t, err)
+		entries, err := os.ReadDir(pathIn(store.root, "draft"))
+		must(t, err)
+		if exists || listed || len(readRecords(t, log)) != 0 || len(entries) != 0 {
+			t.Fatalf("failed first write became visible: %t %t %v", exists, listed, entries)
+		}
+	}
+	store.syncHistory = (*os.File).Sync
+	appendRecord(t, log, `{"role":"user","content":"committed"}`)
+	exists, err := store.Exists("draft")
+	must(t, err)
+	listed, err := store.IsListedSession("draft")
+	must(t, err)
+	if !exists || !listed {
+		t.Fatal("committed history did not materialize draft")
+	}
+	writeAt(t, pathIn(pathIn(store.root, "existing-empty"), historyFile), nil)
+	exists, err = store.Exists("existing-empty")
+	must(t, err)
+	if !exists {
+		t.Fatal("existing zero-length Python history was hidden")
+	}
+}
+
+func TestSlowHistorySyncIsolatesOnlyItsSession(t *testing.T) {
+	store := openFileStore(t)
+	slow, err := store.OpenLog("slow")
+	must(t, err)
+	fast, err := store.OpenLog("fast")
+	must(t, err)
+	appendRecord(t, slow, `{"known":true}`)
+	appendRecord(t, fast, `{"known":true}`)
+	syncing := make(chan struct{})
+	release := make(chan struct{})
+	store.syncHistory = func(file *os.File) error {
+		if file.Name() == pathIn(pathIn(store.root, "slow"), historyFile) {
+			close(syncing)
+			<-release
+		}
+		return file.Sync()
+	}
+	slowDone := make(chan error, 1)
+	go func() {
+		_, err := slow.AppendBatch([]json.RawMessage{json.RawMessage(`{"second":true}`)})
+		slowDone <- err
+	}()
+	<-syncing
+	fastDone := make(chan error, 1)
+	go func() {
+		_, err := fast.AppendBatch([]json.RawMessage{json.RawMessage(`{"second":true}`)})
+		if err == nil {
+			err = fast.Scan(func(json.RawMessage) bool { return true })
+		}
+		fastDone <- err
+	}()
+	select {
+	case err = <-fastDone:
+		close(release)
+		must(t, err)
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("different session was blocked by slow sync")
+	}
+	must(t, <-slowDone)
+}
+
+func TestPartialSecondRecordRollsBackEntireBatch(t *testing.T) {
+	store := openFileStore(t)
+	writer, err := store.OpenLog("write-fault")
+	must(t, err)
+	appendRecord(t, writer, `{"confirmed":true}`)
+	writes := 0
+	fault := errors.New("disk filled")
+	store.writeHistory = func(file *os.File, buffer []byte) (int, error) {
+		writes++
+		if writes != 2 {
+			return file.Write(buffer)
+		}
+		count, err := file.Write(buffer[:len(buffer)/2])
+		return count, errors.Join(err, fault)
+	}
+	result, err := writer.AppendBatch([]json.RawMessage{json.RawMessage(`{"whole":true}`), json.RawMessage(`{"partial":true}`)})
+	if result != NotCommitted || !errors.Is(err, fault) {
+		t.Fatalf("partial batch reported %v, %v", result, err)
+	}
+	cold, err := NewFile(store.root)
+	must(t, err)
+	reader, err := cold.OpenLog("write-fault")
+	must(t, err)
+	if records := readRecords(t, reader); len(records) != 1 || records[0] != `{"confirmed":true}` {
+		t.Fatalf("reopened history retains failed batch: %v", records)
+	}
+}
