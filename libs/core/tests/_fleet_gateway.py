@@ -9,12 +9,14 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import httpx
 from fastapi import Request, WebSocket
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route, WebSocketRoute
 
 from wing.config.boot import BootResult
 from wing.gateway import cli
+from wing.gateway.fleet import supervisor as fleet_supervisor
 from wing.gateway.fleet.ssh_config import HostSpec
 from wing.gateway.fleet.supervisor import FleetSupervisor
 from wing.gateway.routes.ws import handle_ws
@@ -74,6 +76,15 @@ async def _stream(request: Request) -> StreamingResponse:
     return StreamingResponse(respond(), media_type="application/octet-stream")
 
 
+async def _wait_headers(request: Request) -> Response:
+    Path("waiting-for-headers").write_bytes(b"ready")
+    async with asyncio.timeout(8):
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+    Path("upstream-disconnected").write_bytes(b"closed")
+    return Response(status_code=499)
+
+
 async def _ws(ws: WebSocket) -> None:
     if "fleet_echo" not in ws.query_params:
         await handle_ws(ws)
@@ -100,6 +111,8 @@ class _ProbeGateway(GatewayServer):
             if ssh_config
             else Path.cwd() / "empty-ssh-config",
         )
+        if ssh_config:
+            fleet_supervisor._PROXY_LIMITS = httpx.Limits(max_connections=1)
         super().__init__(host, port, boot=boot, fleet=fleet)
         if not ssh_config:
             self._app.router.routes[:0] = [
@@ -118,6 +131,7 @@ class _ProbeGateway(GatewayServer):
                     ],
                 ),
                 Route("/probe/stream", _stream, methods=["POST"]),
+                Route("/probe/wait-headers", _wait_headers),
                 WebSocketRoute("/ws", _ws),
             ]
 

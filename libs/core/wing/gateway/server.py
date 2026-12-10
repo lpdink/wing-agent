@@ -170,6 +170,14 @@ class _SetupRuntime(WingRuntime):
     async def post_write_effect(self) -> WriteEffectResult:
         """⑦：转入正常模式（而不是热重载）——``setup_mode_exited`` 因此为真。"""
         reload_result = self._server._enter_operational()
+        if reload_result.ok:
+            try:
+                await self._server._apply_fleet_config(load_config())
+            except Exception as exc:
+                reload_result.items.append(
+                    ReloadResultItem(name="fleet", ok=False, detail=str(exc))
+                )
+                reload_result.ok = False
         return WriteEffectResult(
             reload=reload_result,
             setup_mode_exited=not self._server.in_setup_mode,
@@ -335,7 +343,10 @@ class GatewayServer:
 
         # ④ runtime（hooks 随之加载；providers 池按需懒建）。
         try:
-            runtime = WingRuntime(list_observer=self.session_list)
+            runtime = WingRuntime(
+                list_observer=self.session_list,
+                on_config_reload=self._apply_fleet_config,
+            )
         except Exception as e:
             items.append(ReloadResultItem(name="runtime", ok=False, detail=str(e)))
             log.error(f"setup mode: cannot enter operational mode — {e}")
@@ -522,11 +533,8 @@ class GatewayServer:
     async def start_fleet(self) -> None:
         await self.fleet.start(None if self.in_setup_mode else load_config().fleet)
 
-    async def reconcile_fleet(self, result: ReloadResult) -> None:
-        if any(item.name == "config.yaml" and item.ok for item in result.items):
-            await self.fleet.reconcile(
-                None if self.in_setup_mode else load_config().fleet
-            )
+    async def _apply_fleet_config(self, config: Config) -> None:
+        await self.fleet.reconcile(config.fleet)
 
     async def refresh_fleet(self) -> None:
         if not self.in_setup_mode:

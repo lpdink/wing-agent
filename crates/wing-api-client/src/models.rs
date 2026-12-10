@@ -1463,7 +1463,7 @@ pub struct SettingNode {
     /// 子节点（`kind == object`）。
     #[serde(default)]
     pub children: Vec<SettingNode>,
-    /// 元素模板（`kind == list` 且元素是**单一**类型）。
+    /// 单一列表元素或有类型的 map 值模板。
     #[serde(default)]
     pub element: Option<Box<SettingNode>>,
     /// 元素形态（`kind == list` 且元素是 **union**，如 `list[A | B]`）：

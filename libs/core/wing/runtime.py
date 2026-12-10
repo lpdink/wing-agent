@@ -76,7 +76,7 @@ from wing.session import (
     SessionReaper,
     TagMutation,
 )
-from wing.system import ReloadResult, reload_system as _reload_system
+from wing.system import ConfigReloadHook, ReloadResult, reload_system as _reload_system
 from wing.wake import WakeService
 from wing.store import (
     ArchivedSession,
@@ -203,17 +203,6 @@ class WriteEffectResult:
     setup_mode_exited: bool = False
 
 
-async def settings_write_effect(sm: SessionManager) -> ReloadResult:
-    """保存写盘后的「生效」步骤（``apply_settings`` 的 ⑦）的正常模式实现体。
-
-    热重载（config.yaml → hooks → prompt commands → provider → skills & rules → log level）。
-    唯一调用点：``WingRuntime.post_write_effect()``（接点住实例方法，见那里的说明）。
-    失败**不回滚文件**——配置本身是合法的，回执按
-    ``ReloadResult`` 的逐项 ok 如实报告（与 ``/api/system/reload`` 同语义）。
-    """
-    return await _reload_system(sm)
-
-
 # ============================================================
 # Wake ports —— 唤醒服务（L3）需要的会话能力，由本层（L4）注入
 # ============================================================
@@ -282,7 +271,13 @@ class WingRuntime:
     将请求路由到 Session/ContextManager，管理事件发射。
     """
 
-    def __init__(self, *, list_observer: SessionListObserver | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        list_observer: SessionListObserver | None = None,
+        on_config_reload: ConfigReloadHook | None = None,
+    ) -> None:
+        self._on_config_reload = on_config_reload
         # 显式安装内置能力（顶层 wing/__init__ 不再有 import 副作用）：
         #   - import wing.tools：装饰器注册内置工具（第一次 tool_registry.resolve
         #     之前必须完成，否则 AgentTemplate.from_config 解析不到任何工具）
@@ -924,7 +919,7 @@ class WingRuntime:
         流程本体在 ``wing/system.py``（步骤顺序与失败语义是对外契约）——
         本方法只做委托，调用点（gateway 路由）不变。
         """
-        return await _reload_system(self.sm)
+        return await _reload_system(self.sm, on_config_reload=self._on_config_reload)
 
     # ============================================================
     # Setting API —— 保存事务（唯一写盘路径）
@@ -935,18 +930,16 @@ class WingRuntime:
 
         唯一调用点是 :meth:`apply_settings` 的第 ⑦ 步。
 
-        - 正常模式（本类）：热重载（:func:`settings_write_effect` 的六项逐项结果）。
+        - 正常模式（本类）：热重载（:meth:`reload_system` 的逐项结果）。
         - setup mode：``gateway.server._SetupRuntime`` 覆盖本方法——换成
           「转入正常模式」（``GatewayServer._enter_operational()``），并把
           ``setup_mode_exited`` 置真。
 
-        把接点从模块级函数（``settings_write_effect``）上移成**实例方法**，
-        是因为「setup mode 下的 runtime」是 ``WingRuntime`` 的替身（见
-        ``gateway/server.py`` 的 ``_SetupRuntime``）——覆盖一个方法是替身唯一的
-        介入点，而事务本体（①–⑥、⑧–⑩）因此只有一份实现。失败**不回滚文件**：
+        setup mode 的替身只覆盖这个生效接点，事务本体（①–⑥、⑧–⑩）共用。
+        失败**不回滚文件**：
         配置本身合法，回执按 ``ReloadResult`` 逐项如实报告。
         """
-        return WriteEffectResult(reload=await settings_write_effect(self.sm))
+        return WriteEffectResult(reload=await self.reload_system())
 
     async def apply_settings(
         self, document: dict[str, Any], base: str | None = None

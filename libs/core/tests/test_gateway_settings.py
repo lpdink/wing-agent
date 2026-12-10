@@ -362,6 +362,32 @@ class TestSettingsSet:
         assert emitted[0].target is not None
         assert emitted[0].target.scope == "global"
 
+    def test_fleet_reconciles_before_settings_broadcast(self, gateway):
+        client, _, server = gateway
+        values, fingerprint = _get_doc(client)
+        values["fleet"] = {"enabled": False}
+        observed = []
+        original = server.fleet.reconcile
+
+        async def reconcile(config):
+            await original(config)
+            observed.append(("fleet", config.enabled))
+
+        def capture(event):
+            if isinstance(event, SettingsChangedEvent):
+                observed.append(("broadcast", event.changed))
+
+        event_bus.subscribe(capture)
+        try:
+            with patch.object(server.fleet, "reconcile", side_effect=reconcile):
+                response = client.post(
+                    "/api/settings/set", json={"base": fingerprint, "document": values}
+                )
+        finally:
+            event_bus.unsubscribe(capture)
+        assert response.json()["ok"], response.text
+        assert observed == [("fleet", False), ("broadcast", ["fleet.enabled"])]
+
     def test_set_reports_restart_required_for_leaves(self, gateway):
         client, _, _ = gateway
         values, fingerprint = _get_doc(client)

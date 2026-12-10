@@ -18,6 +18,7 @@ from .transport import LOOPBACK, Tunnel, TunnelFactory, open_ssh_tunnel
 
 _INITIAL_BACKOFF = 1.0
 _MAX_BACKOFF = 60.0
+_PROXY_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
 
 
 @dataclass(eq=False)
@@ -173,6 +174,7 @@ class FleetSupervisor:
                         httpx.AsyncClient(
                             base_url=f"http://{LOOPBACK}:{tunnel.port}",
                             trust_env=False,
+                            limits=_PROXY_LIMITS,
                             timeout=httpx.Timeout(None, connect=host.timeout),
                         ),
                     )
@@ -219,7 +221,10 @@ class FleetSupervisor:
                 host.probe_requested.clear()
                 async with asyncio.timeout(host.timeout):
                     # Health is the same public, keyless endpoint used by local callers.
-                    response = await connection.client.get("/api/health")
+                    async with httpx.AsyncClient(trust_env=False) as probe:
+                        response = await probe.get(
+                            connection.client.base_url.join("/api/health")
+                        )
                 response.raise_for_status()
                 data = response.json()
                 if (

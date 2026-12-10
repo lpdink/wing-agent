@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import getpass
 import glob
 import hashlib
+import os
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -15,7 +17,8 @@ from wing.config import FleetConfig, FleetHostConfig
 
 LOCAL_ALIAS = "local"
 _ALIAS = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
-_DIRECTIVE = re.compile(r"\s*([A-Za-z]+)(?:\s*=\s*|\s+)(.*)")
+_DIRECTIVE = re.compile(r"\s*([A-Za-z][A-Za-z0-9]*)(?:\s*=\s*|\s+)(.*)")
+_ENV = re.compile(r"\$\{([^}]+)\}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,12 +40,7 @@ class _Directive:
     includes: list[list[_Directive]] = field(default_factory=list)
 
 
-def _read(
-    path: Path,
-    root: Path,
-    parents: tuple[Path, ...],
-    sources: dict[Path, str],
-) -> list[_Directive]:
+def _read(path: Path, root: Path, parents: tuple[Path, ...]) -> list[_Directive]:
     try:
         path = path.resolve()
         if path in parents or len(parents) > 16:
@@ -53,31 +51,28 @@ def _read(
             log.warning(f"Could not read SSH config {path}: {exc}")
         return []
 
-    sources[path] = text
     directives = []
     for line in text.splitlines():
         match = _DIRECTIVE.fullmatch(line)
         if match is None:
             continue
         name, value = match.groups()
-        name = name.lower()
-        if name not in {"host", "hostname", "user", "match", "include"}:
-            continue
         try:
             args = shlex.split(value, comments=True)
         except ValueError:
             continue
-        directive = _Directive(name, args)
-        if name == "include":
+        directive = _Directive(name.lower(), args)
+        if directive.name == "include":
             for pattern in args:
                 try:
-                    include = Path(pattern).expanduser()
+                    expanded = _ENV.sub(lambda m: os.environ[m[1]], pattern)
+                    include = Path(expanded).expanduser()
                     paths = sorted(glob.glob(str(root / include)))
-                except (OSError, RuntimeError):
+                except (KeyError, OSError, RuntimeError):
                     continue
                 for included in paths:
                     directive.includes.append(
-                        _read(Path(included), root, (*parents, path), sources)
+                        _read(Path(included), root, (*parents, path))
                     )
         directives.append(directive)
     return directives
@@ -85,77 +80,146 @@ def _read(
 
 def _aliases(directives: list[_Directive]) -> set[str]:
     aliases: set[str] = set()
-    in_match = False
     for directive in directives:
         if directive.name == "host":
-            in_match = False
             aliases.update(
                 alias
                 for alias in directive.args
                 if _ALIAS.fullmatch(alias) and _matches_host(alias, directive.args)
             )
-        elif directive.name == "match":
-            in_match = True
-        elif directive.name == "include" and not in_match:
+        elif directive.name == "include":
             for included in directive.includes:
                 aliases.update(_aliases(included))
     return aliases - {LOCAL_ALIAS, ".", ".."}
 
 
-def _matches_host(alias: str, patterns: list[str]) -> bool:
-    # OpenSSH Host matching uses * and ? with negation and ignores case.
+def _matches_host(
+    value: str, patterns: list[str], *, case_sensitive: bool = False
+) -> bool:
     def matches(pattern: str) -> bool:
-        return fnmatchcase(alias.lower(), pattern.lower().replace("[", "[[]"))
+        if not case_sensitive:
+            pattern = pattern.lower()
+        candidate = value if case_sensitive else value.lower()
+        return fnmatchcase(candidate, pattern.replace("[", "[[]"))
 
     return any(matches(p) for p in patterns if not p.startswith("!")) and not any(
         matches(p[1:]) for p in patterns if p.startswith("!")
     )
 
 
-def _metadata(directives: list[_Directive], alias: str, values: dict[str, str]) -> None:
-    active = True
-    for directive in directives:
-        if directive.name == "host":
-            active = _matches_host(alias, directive.args)
-        elif directive.name == "match":
-            # Match can execute commands. Leave its evaluation to the actual SSH connection.
-            active = False
-        elif active and directive.name == "include":
-            for included in directive.includes:
-                _metadata(included, alias, values)
-        elif active and directive.args:
-            values.setdefault(directive.name, directive.args[0])
+def _match(
+    args: list[str], alias: str, values: dict[str, str], local_user: str
+) -> bool | None:
+    """Evaluate static criteria. None means SSH must evaluate the remaining condition."""
+    fields = {
+        "host": values.get("hostname", alias).replace("%h", alias),
+        "originalhost": alias,
+        "user": values.get("user", local_user),
+        "localuser": local_user,
+        "tagged": values.get("tag", ""),
+    }
+    state: bool | None = True
+    arguments = iter(args)
+    for raw in arguments:
+        condition = raw.removeprefix("!").lower()
+        if condition == "all":
+            matched = True
+        elif condition in {"canonical", "final"}:
+            matched = None
+        else:
+            patterns = next(arguments, "")
+            matched = (
+                _matches_host(
+                    fields[condition],
+                    patterns.split(","),
+                    case_sensitive=condition in {"user", "localuser", "tagged"},
+                )
+                if condition in fields
+                else None
+            )
+        if matched is None:
+            state = None
+        elif matched == raw.startswith("!"):
+            return False
+    return state
+
+
+@dataclass
+class _Effective:
+    values: dict[str, str]
+    local_user: str
+    declared: bool = False
+    options: list[tuple[str, list[str]]] = field(default_factory=list)
+
+    def read(
+        self, directives: list[_Directive], alias: str, enclosing: bool | None = True
+    ) -> None:
+        active = enclosing
+        for directive in directives:
+            name, args = directive.name, directive.args
+            if name == "host":
+                active = enclosing if _matches_host(alias, args) else False
+                if active and any(p.lower() == alias.lower() for p in args):
+                    self.declared = True
+            elif name == "match":
+                condition = _match(args, alias, self.values, self.local_user)
+                active = (
+                    False
+                    if enclosing is False or condition is False
+                    else (None if enclosing is None or condition is None else True)
+                )
+                if active is None:
+                    self.options.append((name, args))
+            elif active is not False and name == "include":
+                for included in directive.includes:
+                    self.read(included, alias, active)
+            elif active is not False and args:
+                self.options.append((name, args))
+                if active:
+                    self.values.setdefault(name, args[0])
 
 
 def discover_hosts(path: Path, config: FleetConfig) -> list[HostSpec]:
-    """Read explicit aliases with a HostName (or a configured override)."""
-    sources: dict[Path, str] = {}
-    directives = _read(path, path.parent, (), sources)
-    revision = hashlib.sha256(repr(sources).encode()).hexdigest()
+    """Read explicit aliases with a statically known HostName or a configured override."""
+    directives = _read(path, path.parent, ())
+    aliases = _aliases(directives)
+    if not aliases:
+        return []
+    local_user = getpass.getuser()
     hosts = []
-    for alias in sorted(_aliases(directives)):
+    for alias in sorted(aliases):
         if config.include and not any(fnmatchcase(alias, p) for p in config.include):
             continue
         if any(fnmatchcase(alias, p) for p in config.exclude):
             continue
         override = config.hosts.get(alias) or FleetHostConfig()
-        values: dict[str, str] = {}
-        _metadata(directives, alias, values)
-        hostname = override.hostname or values.get("hostname")
-        if not hostname:
+        effective = _Effective(
+            {
+                name: value
+                for name, value in {
+                    "hostname": override.hostname,
+                    "user": override.user,
+                }.items()
+                if value is not None
+            },
+            local_user,
+        )
+        effective.read(directives, alias)
+        hostname = effective.values.get("hostname")
+        if not effective.declared or not hostname:
             continue
         hosts.append(
             HostSpec(
                 alias=alias,
-                hostname=hostname.replace("%h", alias)
-                if hostname != override.hostname
-                else hostname,
-                user=override.user or values.get("user"),
+                hostname=hostname.replace("%h", alias),
+                user=effective.values.get("user"),
                 port=override.port or config.remote_port,
                 hostname_override=override.hostname,
                 user_override=override.user,
                 api_key=override.api_key or None,
-                ssh_revision=revision,
+                ssh_revision=hashlib.sha256(
+                    repr(effective.options).encode()
+                ).hexdigest(),
             )
         )
     return hosts

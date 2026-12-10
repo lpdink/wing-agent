@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from .catalog import SettingKind, SettingNode, child_path, item_template
+from .catalog import SettingKind, SettingNode, child_path, item_template, map_value_path
 
 if TYPE_CHECKING:
     from .document import ExtraKey
@@ -359,6 +359,28 @@ def _emit_value(
                 path,
                 commented=commented,
                 allow_defaults=allow_defaults,
+            )
+        return
+    if (
+        node.kind is SettingKind.MAP
+        and node.element is not None
+        and isinstance(value, dict)
+    ):
+        if not value:
+            _line(out, indent, f"{key}: {{}}", commented)
+            return
+        _line(out, indent, f"{key}:", commented)
+        for alias, item in value.items():
+            name = str(alias)
+            _emit_value(
+                out,
+                extras,
+                node.element.model_copy(update={"key": name}),
+                map_value_path(path, name),
+                item,
+                indent + 2,
+                commented=commented,
+                allow_defaults=False,
             )
         return
     if node.kind is SettingKind.LIST and isinstance(value, list):

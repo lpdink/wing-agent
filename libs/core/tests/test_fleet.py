@@ -6,6 +6,7 @@ import pytest
 
 from wing.config import FleetConfig, FleetHostConfig, build_catalog
 from wing.config.document import (
+    node_at_path,
     SparseDocument,
     mask_secrets,
     resolve_secrets,
@@ -55,12 +56,46 @@ def test_ssh_discovery_includes_host_defaults_and_never_evaluates_match(tmp_path
     assert (dev.hostname_override, dev.user_override) == (None, None)
 
 
+def test_ssh_environment_include_and_static_match(tmp_path, monkeypatch):
+    included = tmp_path / "hosts with spaces"
+    included.write_text("Host imported\nHostName imported.example\n")
+    marker = tmp_path / "unexpected-exec"
+    monkeypatch.setenv("FLEET_TEST_INCLUDE", str(included))
+    config = tmp_path / "config"
+    config.write_text(
+        'Include "${FLEET_TEST_INCLUDE}"\n'
+        "Match host matched\nHostName matched.example\n"
+        "Match originalhost original\nHostName original.example\n"
+        "Match all\nUser common\n"
+        f'Match exec "touch {marker}"\nHostName dynamic.example\n'
+        "Host matched original dynamic\nUser later\n"
+    )
+    assert [
+        (host.alias, host.hostname, host.user)
+        for host in discover_hosts(config, FleetConfig())
+    ] == [
+        ("imported", "imported.example", "common"),
+        ("matched", "matched.example", "common"),
+        ("original", "original.example", "common"),
+    ]
+    assert not marker.exists()
+
+
 def test_fleet_settings_map_masks_and_restores_keys_by_alias():
     catalog = build_catalog()
+    for path in (
+        'fleet.hosts["dev.one"].api_key',
+        "fleet.hosts.dev.api_key",
+        "fleet.hosts[].api_key",
+    ):
+        node = node_at_path(catalog, path)
+        assert node is not None and node.secret
     current = SparseDocument({"fleet": {"hosts": {"dev.one": {"api_key": "private"}}}})
     masked = mask_secrets(current, catalog)
     assert masked == {"fleet": {"hosts": {"dev.one": {"api_key": None}}}}
-    assert secret_states(current, catalog)["fleet.hosts.dev.one.api_key"].state == "set"
+    assert (
+        secret_states(current, catalog)['fleet.hosts["dev.one"].api_key'].state == "set"
+    )
     assert (
         resolve_secrets(SparseDocument(masked), current, catalog).document.data
         == current.data
@@ -158,6 +193,23 @@ async def test_supervisor_retry_refresh_reconcile_and_cleanup(tmp_path, monkeypa
         assert third.closed.is_set()
         assert fleet.target("dev") == (False, None)
         assert fleet.hosts()[0].alias == "other"
+        config.include = []
+        await fleet.refresh(config)
+        unchanged = fleet.target("dev")[1]
+        replaced = fleet.target("other")[1]
+        assert unchanged is not None and replaced is not None
+        config_file.write_text(
+            config_file.read_text().replace("other.example", "moved.example")
+        )
+        await fleet.refresh(config)
+        assert fleet.target("dev")[1] is unchanged
+        assert fleet.target("other")[1] is not replaced
+        assert (
+            isinstance(replaced.tunnel, FakeTunnel) and replaced.tunnel.closed.is_set()
+        )
+        config_file.write_text("Port 2222\n" + config_file.read_text())
+        await fleet.refresh(config)
+        assert fleet.target("dev")[1] is not unchanged
     finally:
         await fleet.stop()
     assert all(tunnel.closed.is_set() for tunnel in opened)

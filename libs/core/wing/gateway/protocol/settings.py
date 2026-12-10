@@ -103,7 +103,7 @@ class SettingNodeProto(BaseModel):
         default_factory=list, description="object 的子字段"
     )
     element: "SettingNodeProto | None" = Field(
-        default=None, description="list 的单一元素类型模板"
+        default=None, description="单一列表元素或有类型的 map 值模板"
     )
     variants: list["SettingNodeProto"] | None = Field(
         default=None, description="list 的元素是 union 时的候选形态（如 models）"

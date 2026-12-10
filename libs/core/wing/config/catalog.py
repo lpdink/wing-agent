@@ -11,11 +11,12 @@
 - 纯逻辑：不读文件、不 import gateway / runtime / event_bus。每次 ``build_catalog()`` 现建，
   **不缓存**——配置量级是几十个节点，缓存只换来失效问题。
 - ``parse_path()`` 是路径文法的**唯一实现**（Rust 侧 ``wing-api-client`` 有同构的一份，
-  跨语言无法共享代码，两侧用同一批用例各自单测）。
+  跨语言无法共享代码，共同文法通过同一批用例验证；Python 另支持带引号的 map 键）。
 """
 
 from __future__ import annotations
 
+import json
 import re
 import types
 from dataclasses import dataclass
@@ -188,52 +189,53 @@ class Element:
     """``[]``：列表元素模板。不是「第 0 个」——模板 → 具体是一对多展开。"""
 
 
-PathStep = Key | Index | Element
-"""规范路径的一段（K·I·E 三变体，文法见 :func:`parse_path`）。"""
+@dataclass(frozen=True, slots=True)
+class MapKey:
+    """A quoted map key, including aliases that contain dots or hyphens."""
+
+    name: str
+
+
+PathStep = Key | Index | Element | MapKey
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_INDEX_RE = re.compile(r"[0-9]+")
+_SEGMENT_RE = re.compile(
+    r'([A-Za-z_][A-Za-z0-9_]*)(?:\[([0-9]*|"(?:[^"\\]|\\.)*")\])?(?:\.|$)'
+)
 _INDEX_MAX = 2**64 - 1
-"""下标上界（与 Rust 侧 ``usize`` 对齐；Python 整数无界，溢出要显式判）。"""
 
 
 def parse_path(path: str) -> list[PathStep] | None:
-    """解析规范路径；非法返回 ``None``（**不抛异常**）。
+    """Parse field names, list indexes, element templates and quoted map keys.
 
-    文法::
-
-        path    := segment ("." segment)*
-        segment := name | name "[" idx "]" | name "[]"
-        name    := [A-Za-z_][A-Za-z0-9_]*
-        idx     := 非负整数（<= 2**64-1）
-
-    空串非法（与 Rust 侧 ``parse_path("") == Some([])`` 有意不同——空路径在 Python 侧只可能来自
-    代码 bug，判非法更安全）。下标不查界（catalog 不知道文档有多长）。
+    ``fleet.hosts["dev.one"].port`` addresses one literal alias. ``[]`` addresses
+    the value template of a typed map or the element template of a list.
     """
-    if not path:
+    if not path or path.endswith("."):
         return None
     steps: list[PathStep] = []
-    for segment in path.split("."):
-        bracket = segment.find("[")
-        if bracket < 0:
-            name, index = segment, None
-        else:
-            name = segment[:bracket]
-            tail = segment[bracket + 1 :]
-            if not tail.endswith("]"):
-                return None
-            index = tail[:-1]
-        if _NAME_RE.fullmatch(name) is None:
+    position = 0
+    while position < len(path):
+        match = _SEGMENT_RE.match(path, position)
+        if match is None:
             return None
+        position = match.end()
+        name, subscript = match.groups()
         steps.append(Key(name))
-        if index is None:
+        if subscript is None:
             continue
-        if index == "":
+        if subscript == "":
             steps.append(Element())
-        elif _INDEX_RE.fullmatch(index) is None or int(index) > _INDEX_MAX:
-            return None
+        elif subscript.startswith('"'):
+            try:
+                steps.append(MapKey(json.loads(subscript)))
+            except ValueError:
+                return None
         else:
-            steps.append(Index(int(index)))
+            digits = subscript.lstrip("0") or "0"
+            if len(digits) > 20 or int(digits) > _INDEX_MAX:
+                return None
+            steps.append(Index(int(digits)))
     return steps
 
 
@@ -310,6 +312,19 @@ def child_path(prefix: str, key: str) -> str:
     return f"{prefix}.{key}" if prefix else key
 
 
+def map_value_path(prefix: str, key: str) -> str:
+    return (
+        child_path(prefix, key)
+        if _NAME_RE.fullmatch(key)
+        else f"{prefix}[{json.dumps(key)}]"
+    )
+
+
+def _map_template(annotation: Any, path: str) -> SettingNode | None:
+    args = get_args(annotation)
+    return _type_node(args[1], f"{path}[]", 0) if len(args) == 2 else None
+
+
 def item_template(node: SettingNode, item: Any) -> SettingNode | None:
     """按文档实际值的 JSON 形状选元素形态（与 Rust 侧 ``select_variant`` 同口径）。"""
     if node.element is not None:
@@ -352,8 +367,8 @@ def _field_node(name: str, field: FieldInfo, order: int, path: str) -> SettingNo
     variants: list[SettingNode] | None = None
     if kind is SettingKind.OBJECT:
         children = _children_of(inner, path)
-    elif kind is SettingKind.MAP and len(get_args(inner)) == 2:
-        element = _type_node(get_args(inner)[1], child_path(path, "*"), 0)
+    elif kind is SettingKind.MAP:
+        element = _map_template(inner, path)
     elif kind is SettingKind.LIST:
         element, variants = _list_shape(inner, path)
         if element is not None and element.kind not in (
@@ -413,8 +428,8 @@ def _type_node(annotation: Any, path: str, order: int) -> SettingNode:
     variants: list[SettingNode] | None = None
     if kind is SettingKind.OBJECT:
         children = _children_of(inner, path)
-    elif kind is SettingKind.MAP and len(get_args(inner)) == 2:
-        element = _type_node(get_args(inner)[1], child_path(path, "*"), 0)
+    elif kind is SettingKind.MAP:
+        element = _map_template(inner, path)
     elif kind is SettingKind.LIST:
         element, variants = _list_shape(inner, path)
     node = SettingNode(
@@ -600,6 +615,7 @@ __all__ = [
     "Element",
     "Index",
     "Key",
+    "MapKey",
     "PathStep",
     "ROOT_DOC",
     "ROOT_KEY",
@@ -610,5 +626,6 @@ __all__ = [
     "build_catalog",
     "child_path",
     "item_template",
+    "map_value_path",
     "parse_path",
 ]

@@ -6,6 +6,7 @@ import json
 import shlex
 import sys
 from collections.abc import AsyncIterator
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -51,6 +52,10 @@ class _Hub(ProbeEnv):
             "hosts": {
                 "working": {"api_key": "fleet-remote-key"},
                 "dead": {"port": offline_port},
+                "spare.one": {
+                    "api_key": "spare-remote-key",
+                    "future_field": {"keep": True},
+                },
             },
         }
 
@@ -141,8 +146,25 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
         assert response.status_code == 200
         chunks = response.aiter_raw()
         assert await anext(chunks) == b"first\x00\xfflast"
+        refreshed = await client.post("/api/fleet/refresh")
+        assert refreshed.status_code == 200
+        assert (
+            next(
+                host for host in refreshed.json()["hosts"] if host["alias"] == "working"
+            )["status"]
+            == "online"
+        )
         (remote.root / "release-response").touch()
         assert b"".join([chunk async for chunk in chunks]) == b"\x00\xffsecond"
+
+    waiting = asyncio.create_task(client.get("/m/working/probe/wait-headers"))
+    try:
+        assert await _file_contents(remote.root / "waiting-for-headers") == b"ready"
+    finally:
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    assert await _file_contents(remote.root / "upstream-disconnected") == b"closed"
 
 
 async def _check_websockets(
@@ -266,12 +288,13 @@ async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
         assert result.status_code == 200, result.text
         assert set(result.json()) == {"hosts"}
         hub_host, dead, working = result.json()["hosts"]
+        assert hub_host["health"].pop("uptime") >= local["uptime"]
         assert hub_host == {
             "alias": "local",
             "hostname": None,
             "user": None,
             "status": "online",
-            "health": {key: local[key] for key in ("version", "commit", "uptime")},
+            "health": {key: local[key] for key in ("version", "commit")},
             "last_probe": None,
             "error": None,
         }
@@ -341,10 +364,10 @@ async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
         assert (await client.get("/api/fleet/hosts")).json()["hosts"][-1][
             "status"
         ] == "offline"
-        await _disable_from_settings(client)
+        await _disable_from_settings(client, hub)
 
 
-async def _disable_from_settings(client: httpx.AsyncClient) -> None:
+async def _disable_from_settings(client: httpx.AsyncClient, hub: ProbeEnv) -> None:
     settings = (await client.get("/api/settings/schema")).json()
     assert next(group for group in settings["groups"] if group["id"] == "fleet")[
         "members"
@@ -352,6 +375,21 @@ async def _disable_from_settings(client: httpx.AsyncClient) -> None:
     state: dict[str, Any] = (await client.get("/api/settings/get")).json()
     assert state["values"]["fleet"]["hosts"]["working"]["api_key"] is None
     assert state["secrets"]["fleet.hosts.working.api_key"]["state"] == "set"
+    spare = state["values"]["fleet"]["hosts"]["spare.one"]
+    assert spare == {"api_key": None}
+    assert state["secrets"]['fleet.hosts["spare.one"].api_key']["state"] == "set"
+    invalid = deepcopy(state["values"])
+    invalid["fleet"]["hosts"]["working"]["port"] = 0
+    invalid["fleet"]["hosts"]["spare.one"]["hostname"] = ""
+    errors = await client.post(
+        "/api/settings/set", json={"base": state["fingerprint"], "document": invalid}
+    )
+    assert errors.status_code == 200 and not errors.json()["ok"]
+    assert {problem["path"] for problem in errors.json()["problems"]} == {
+        "fleet.hosts.working.port",
+        'fleet.hosts["spare.one"].hostname',
+    }
+    spare["port"] = 8000
     state["values"]["fleet"]["enabled"] = False
     saved = await client.post(
         "/api/settings/set",
@@ -359,6 +397,16 @@ async def _disable_from_settings(client: httpx.AsyncClient) -> None:
     )
     assert saved.json()["ok"], saved.text
     assert saved.json()["restart_required"] == []
+    assert set(saved.json()["changed"]) == {
+        "fleet.enabled",
+        'fleet.hosts["spare.one"].port',
+    }
+    document = yaml.safe_load(hub.config_path.read_text())
+    assert document["fleet"]["hosts"]["spare.one"] == {
+        "api_key": "spare-remote-key",
+        "port": 8000,
+        "future_field": {"keep": True},
+    }
     assert [
         host["alias"] for host in (await client.get("/api/fleet/hosts")).json()["hosts"]
     ] == ["local"]

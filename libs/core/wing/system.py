@@ -16,11 +16,12 @@ handler，把声明的 ``log.level: hot`` 兑现到运行期。
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from wing.config import Config
     from wing.session import SessionManager
 
 # ============================================================
@@ -74,7 +75,12 @@ def record_step(
 # ============================================================
 
 
-async def reload_system(sm: SessionManager) -> ReloadResult:
+type ConfigReloadHook = Callable[[Config], Awaitable[None]]
+
+
+async def reload_system(
+    sm: SessionManager, *, on_config_reload: ConfigReloadHook | None = None
+) -> ReloadResult:
     """热重载全局配置、hooks、prompt commands、provider、skills & rules、log level。
 
     config 加载失败时立即中止。其余项失败时继续。
@@ -92,6 +98,8 @@ async def reload_system(sm: SessionManager) -> ReloadResult:
         # 不另立 ReloadResultItem——逐项名字序是对外契约，且 config 加载成功
         # 而模板重建失败在逻辑上不可达（加载期已强制 agents[].model ∈ id 空间）。
         sm.reload_templates()
+        if on_config_reload is not None:
+            await on_config_reload(config)
         items.append(ReloadResultItem(name="config.yaml", ok=True))
     except Exception as e:
         items.append(ReloadResultItem(name="config.yaml", ok=False, detail=str(e)))
@@ -113,7 +121,7 @@ async def reload_system(sm: SessionManager) -> ReloadResult:
     # 原样）；旧实例退场（在途请求跑完后自动关闭，reload 对会话透明）。会话不再
     # 逐一重建：实例经池按 name 实时解析，新请求立即用新配置；会话级开关住
     # agent，不随实例更替漂移，无需重贴。
-    # provider 是唯一需要 await 的一步，因此不走 `record_step`（它只接同步 fn）。
+    # provider 池重建需要 await，因此不走 `record_step`（它只接同步 fn）。
     try:
         from wing.provider.pool import reset_providers
 

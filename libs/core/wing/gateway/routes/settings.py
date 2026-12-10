@@ -222,6 +222,4 @@ async def settings_set(
         raise HTTPException(
             status_code=500, detail=f"failed to write config.yaml: {exc}"
         )
-    if result.reload is not None:
-        await server.reconcile_fleet(result.reload)
     return build_settings_apply_response(result)

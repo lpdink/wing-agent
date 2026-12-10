@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from urllib.parse import quote, unquote_to_bytes
 
@@ -24,6 +25,7 @@ from websockets.exceptions import (
 
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
 from wing.gateway.protocol import error_response
+from wing.gateway.routes._common import get_server
 from wing.gateway.routes.health import gateway_health
 
 from .protocol import FleetHealth, FleetHost, FleetHostsResponse
@@ -53,11 +55,14 @@ _WS_HANDSHAKE_HEADERS = {
 
 
 def _hosts(request: Request) -> FleetHostsResponse:
-    server = request.app.state.server
+    server = get_server(request)
+    health = gateway_health(server)
     local = FleetHost(
         alias=LOCAL_ALIAS,
         status="online",
-        health=FleetHealth.model_validate(gateway_health(server).model_dump()),
+        health=FleetHealth(
+            version=health.version, commit=health.commit, uptime=health.uptime
+        ),
     )
     return FleetHostsResponse(hosts=[local, *server.fleet.hosts()])
 
@@ -69,7 +74,7 @@ async def hosts(request: Request) -> FleetHostsResponse:
 
 @router.post("/api/fleet/refresh")
 async def refresh(request: Request) -> FleetHostsResponse:
-    await request.app.state.server.refresh_fleet()
+    await get_server(request).refresh_fleet()
     return _hosts(request)
 
 
@@ -171,6 +176,59 @@ class _ProxyResponse(StreamingResponse):
             await self._upstream.aclose()
 
 
+async def _send_until_disconnect(
+    request: Request,
+    client: httpx.AsyncClient,
+    url: httpx.URL,
+    headers: list[tuple[bytes, bytes]],
+) -> httpx.Response | None:
+    uploaded = asyncio.Event()
+
+    async def body() -> AsyncIterator[bytes]:
+        async for chunk in request.stream():
+            yield chunk
+        uploaded.set()
+
+    async def wait_disconnected() -> None:
+        # Once the upload ends, this task owns ASGI receive until response headers arrive.
+        await uploaded.wait()
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    has_body = (
+        "content-length" in request.headers or "transfer-encoding" in request.headers
+    )
+    if not has_body:
+        uploaded.set()
+    upstream = httpx.Request(
+        request.method,
+        client.base_url,
+        headers=headers,
+        content=body() if has_body else None,
+    )
+    upstream.url = url
+    headers_task = asyncio.create_task(client.send(upstream, stream=True))
+    disconnect_task = asyncio.create_task(wait_disconnected())
+    response = None
+    try:
+        done, _ = await asyncio.wait(
+            {headers_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if disconnect_task in done:
+            disconnect_task.result()
+        else:
+            response = headers_task.result()
+        return response
+    finally:
+        headers_task.cancel()
+        disconnect_task.cancel()
+        result, _ = await asyncio.gather(
+            headers_task, disconnect_task, return_exceptions=True
+        )
+        if isinstance(result, httpx.Response) and result is not response:
+            await result.aclose()
+
+
 class _HTTPProxy:
     """ASGI route so arbitrary HTTP methods use the same streaming path."""
 
@@ -188,19 +246,10 @@ class _HTTPProxy:
                 404, "Invalid Fleet proxy path", error="fleet_unknown_host"
             )
         headers = _upstream_headers(request.headers.raw, target.api_key)
-        has_body = (
-            "content-length" in request.headers
-            or "transfer-encoding" in request.headers
-        )
-        upstream = httpx.Request(
-            request.method,
-            target.client.base_url,
-            headers=headers,
-            content=request.stream() if has_body else None,
-        )
-        upstream.url = _ProxyURL(target.client.base_url, raw)
         try:
-            response = await target.client.send(upstream, stream=True)
+            response = await _send_until_disconnect(
+                request, target.client, _ProxyURL(target.client.base_url, raw), headers
+            )
         except ClientDisconnect:
             return Response(status_code=499)
         except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.TimeoutException):
@@ -210,7 +259,11 @@ class _HTTPProxy:
             if not target.client.is_closed:
                 raise
             return _offline(alias)
-        return _ProxyResponse(response, target.lost)
+        return (
+            Response(status_code=499)
+            if response is None
+            else _ProxyResponse(response, target.lost)
+        )
 
 
 async def _ws_to_remote(
