@@ -93,6 +93,8 @@ async def test_invalid_sender_is_rejected_before_post_side_effects(
     waiter = agent._inbox.register_waiter("ask-id")
     events: list[Any] = []
     event_bus.subscribe(events.append)
+    before = session.store.load_metadata(session.session_id)
+    assert before is not None
     if entry == "runtime":
         post = runtime.post
         target = {"session_id": session.session_id}
@@ -110,10 +112,9 @@ async def test_invalid_sender_is_rejected_before_post_side_effects(
                 **target,
             )
         assert not any(isinstance(event, DeliveredEvent) for event in events)
-        assert not session.materialized
         assert session.session_name is None
         assert session.last_interaction is None
-        assert session.store.load_metadata(session.session_id) is None
+        assert session.store.load_metadata(session.session_id) == before
         assert not agent.has_pending_input
         assert not waiter.done()
     finally:

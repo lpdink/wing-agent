@@ -123,7 +123,7 @@ async def test_filters_select_a_subsequence_of_the_full_list(probe: Probe) -> No
     await _tag(http, both.session_id, ["crew", "pin"])
 
     # 一条退到盘上（inactive）：过滤要能穿过 active / inactive 分组。
-    # 先跑一轮把它物化（空会话不落盘、也就列不出来——过滤不会凭空造行）。
+    # 先跑一轮取得标题，使无标签会话进入列表。
     released = await probe.session(model=FILTER_MODEL)
     await released.chat("c")
     await _tag(http, released.session_id, ["crew"])
@@ -187,9 +187,10 @@ async def test_active_filters_follow_store_ownership_and_lifecycle(
         assert (await session.chat(f"{backend} title")).data["subtype"] == "success"
         await _tag(http, session_id, ["crew", "pin"])
 
-    draft = await probe.session(model=FILTER_MODEL)
-    await _tag(http, draft.session_id, ["crew", "pin"])
-    assert not probe.env.session_dir(draft.session_id).exists()
+    empty = await probe.session(model=FILTER_MODEL)
+    assert empty.session_id not in _ids(await _list(http))
+    await _tag(http, empty.session_id, ["crew", "pin"])
+    assert (empty.session_dir / "metadata.json").is_file()
 
     # A disk record with the same ID must not shadow a loaded memory session.
     # A persisted tag-only record also retains its visibility after it is loaded.
@@ -204,11 +205,13 @@ async def test_active_filters_follow_store_ownership_and_lifecycle(
     await probe.resume(unnamed_id)
 
     full = await _list(http)
-    assert set(_ids(full)) == {file_id, memory_id, unnamed_id}
+    assert set(_ids(full)) == {file_id, memory_id, unnamed_id, empty.session_id}
     assert await _list(http, status=ACTIVE_STATUSES) == full
     by_id = {row["id"]: row for row in full}
     assert by_id[memory_id]["name"] == "memory title"
     assert by_id[unnamed_id]["name"] is None
+    assert by_id[empty.session_id]["name"] is None
+    assert by_id[empty.session_id]["tags"] == ["crew", "pin"]
     assert by_id[file_id]["last_turn_subtype"] == "success"
     assert by_id[file_id]["last_turn_end"]
     assert by_id[file_id]["tag_meta"]
@@ -252,43 +255,42 @@ async def test_active_filters_follow_store_ownership_and_lifecycle(
 @pytest.mark.probe_env(models=[FILTER_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_active_filters_use_exact_directory_keys_for_draft_aliases(
+async def test_active_filters_use_exact_directory_keys_for_aliases(
     probe: Probe,
 ) -> None:
     probe.register(
-        FILTER_MODEL, Turn.of(text="draft reply"), Turn.of(text="alias reply")
+        FILTER_MODEL, Turn.of(text="original reply"), Turn.of(text="alias reply")
     )
     driver = probe.driver_required
     http = driver.http
-    for _ in range(5):
-        draft = await probe.session(model=FILTER_MODEL)
-        alias_id = draft.session_id.upper()
-        if alias_id != draft.session_id:
-            break
-    else:
-        pytest.skip("Generated IDs have no case variants")
-
-    draft_dir = probe.env.session_dir(draft.session_id)
-    assert not draft_dir.exists()
+    created = await http.request(
+        "POST",
+        "/api/session/create",
+        body={"session_id": "Case-Variant", "agent": {"model_id": FILTER_MODEL}},
+    )
+    original = await driver.attach(created["session_id"])
+    alias_id = original.session_id.lower()
+    shares_directory = probe.env.session_dir(alias_id).is_dir()
+    assert (original.session_dir / "metadata.json").is_file()
     created = await http.request(
         "POST",
         "/api/session/create",
         body={"session_id": alias_id, "agent": {"model_id": FILTER_MODEL}},
     )
-    assert created["session_id"] == alias_id
-    shares_directory = draft_dir.is_dir()
+    canonical_id = original.session_id if shares_directory else alias_id
+    assert created["session_id"] == canonical_id
 
-    assert (await draft.chat("first draft turn")).data["subtype"] == "success"
+    assert (await original.chat("original turn")).data["subtype"] == "success"
     full = await _list(http)
-    assert _ids(full) == [alias_id if shares_directory else draft.session_id]
+    assert _ids(full) == [original.session_id]
     assert await _list(http, status=ACTIVE_STATUSES) == full
 
-    alias = await driver.attach(alias_id)
-    assert (await alias.chat("first alias turn")).data["subtype"] == "success"
-    await evict_and_wait_inactive(probe, alias_id)
+    alias = original if shares_directory else await driver.attach(canonical_id)
+    assert (await alias.chat("alias turn")).data["subtype"] == "success"
+    await evict_and_wait_inactive(probe, canonical_id)
     full = await _list(http)
     assert _ids(full) == (
-        [alias_id] if shares_directory else [draft.session_id, alias_id]
+        [original.session_id] if shares_directory else [original.session_id, alias_id]
     )
     assert await _list(http, status=ACTIVE_STATUSES) == full[:-1]
 
@@ -301,12 +303,18 @@ async def test_active_filters_skip_a_symlink_loop(probe: Probe) -> None:
     http = probe.driver_required.http
     loop = probe.env.session_dir("loop-key")
     loop.symlink_to(loop.name, target_is_directory=True)
-    created = await http.request(
-        "POST",
-        "/api/session/create",
-        body={"session_id": loop.name, "agent": {"model_id": FILTER_MODEL}},
-    )
-    assert created["session_id"] == loop.name
+    async with _observer(probe) as client:
+        with pytest.raises(DriverHttpError) as failure:
+            await client.request(
+                "POST",
+                "/api/session/create",
+                body={"session_id": loop.name, "agent": {"model_id": FILTER_MODEL}},
+            )
+    assert failure.value.status == 500
+    with pytest.raises(DriverHttpError) as missing:
+        await http.get_session_info(loop.name)
+    assert missing.value.status == 404
+    assert loop.is_symlink()
 
     healthy = await probe.session(model=FILTER_MODEL)
     assert (await healthy.chat("healthy turn")).data["subtype"] == "success"
@@ -359,7 +367,7 @@ async def test_status_filter_observes_transitions_without_subscription(
     session = await probe.session(model=RAIL_MODEL)
 
     async with _observer(probe) as observer:
-        # 发第一条消息：物化（落盘）+ 起一轮，未订阅的观察者据此看到 working → idle。
+        # 首条消息写入标题并启动一轮，列表观察者据此看到 working → idle。
         with probe.provider.hold_first_content(RAIL_MODEL) as reached:
             # 启动和状态观察合计 28 秒，先于 Provider 的 30 秒兜底。
             try:
@@ -378,7 +386,7 @@ async def test_status_filter_observes_transitions_without_subscription(
         result = await session.watch.expect("turn_result", within=20.0)
         assert result.data["subtype"] == "success", result.data
         assert await _wait_status(observer, session.session_id, "idle") == "idle"
-        # 物化之后它在活跃投影里（有标题的会话，不靠标签也能列出来）。
+        # 会话有标题后进入活跃列表。
         assert session.session_id in _ids(await _list(observer, status=ACTIVE_STATUSES))
 
 

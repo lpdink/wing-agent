@@ -84,7 +84,7 @@ class WakeCycleError(RuntimeError):
     """``cycle_guard`` 登记会在唤醒图上闭环（路由回 409 ``wake_cycle``）。
 
     只可能发生在**指向自己的登记**（`wing run` 目标为调用者自身）上：指向别的
-    会话的显式创建不带 guard，明确意图照单全收。拒绝不落库、不物化草稿——
+    会话的显式创建不带 guard。拒绝的登记不写入触发器。
     `wing run` 把它降级成 ``notify_off`` 一行说明，prompt 照发（子会话向父传
     消息的能力不受影响）。
     """
@@ -243,16 +243,9 @@ class WakeService:
             next_fire_at_ms = first_fire_at_ms(parsed, self._clock())
             spec_text = parsed.text
 
-        # 防环是校验的一部分：放在物化 / 刷新之前——被拒的指向自己的登记不留下任何痕迹
-        # （不物化草稿，也不把既有订阅的配额刷新一遍）。
+        # 防环须先于刷新，拒绝时保留原触发器的配额。
         if kind == KIND_SESSION and cycle_guard:
             self._reject_if_cyclic(source=str(source), target=target)
-
-        # 到这里请求已全部合法：登记唤醒 = 持久性承诺，草稿就地物化
-        # （放在校验之后：非法请求不该在磁盘上留下任何东西）。
-        self._ports.ensure_durable(target)
-        if kind == KIND_SESSION:
-            self._ports.ensure_durable(str(source))
 
         prompt_text = prompt if prompt and prompt.strip() else None
         if kind == KIND_SESSION:

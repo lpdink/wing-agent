@@ -2827,14 +2827,6 @@ class TestRealRuntimeGates:
         client, sessions_root = real_client
         created = client.post("/api/session/create", json={"session_id": "M-1"})
         assert created.status_code == 200, created.text
-        # 物化（第一条用户消息）之后 metadata 才落盘：本用例断言的是显式动作的
-        # 持久化，所以先把会话推到「存在」。
-        assert (
-            client.post(
-                "/api/session/send", json={"session_id": "M-1", "content": "hi"}
-            ).status_code
-            == 200
-        )
 
         info = client.get("/api/session/info", params={"session_id": "M-1"})
         assert info.status_code == 200, info.text
@@ -2931,6 +2923,9 @@ class TestRealRuntimeGates:
         before = client.get("/api/session/get", params={"session_id": "A-1"}).json()
         assert before["template_name"] == "default"
 
+        metadata_path = sessions_root / "A-1" / "metadata.json"
+        before_metadata = metadata_path.read_bytes()
+
         resp = client.post(
             "/api/session/update",
             json={"session_id": "A-1", "agent": "coder", "model_id": "nope"},
@@ -2941,11 +2936,7 @@ class TestRealRuntimeGates:
         after = client.get("/api/session/get", params={"session_id": "A-1"}).json()
         assert after["template_name"] == "default"  # 模板未切换
         assert after["agent"]["model_id"] == before["agent"]["model_id"] == "a-name"
-        metadata_path = sessions_root / "A-1" / "metadata.json"
-        if metadata_path.exists():
-            raw = json.loads(metadata_path.read_text(encoding="utf-8"))
-            assert "template_name" not in raw, raw
-            assert "model_id" not in raw and "model_name" not in raw, raw
+        assert metadata_path.read_bytes() == before_metadata
 
         # 观察点有效：合法请求确实能把模板切过去（不是把功能一起锁死）
         assert (

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from _support import materialize, seed_messages
+from _support import seed_messages
 from wing.schema import Message
 from wing.session import SessionManager
 from wing.store import FileSessionStore, MemorySessionStore
@@ -29,7 +29,7 @@ class TestForkCarriesEvents:
         """fork 拷贝混合链前缀：事件节点随链拷贝，重放视图在新 session 可见。"""
         from wing.event import DiffContentEvent
 
-        source = materialize(file_sm.create_session())
+        source = file_sm.create_session()
         cm = source.context_manager
         seed_messages(source, "hello", "hi")
         # 在 fork 点之前落盘事件节点（模拟工具执行期间的 diff）
@@ -72,10 +72,11 @@ class TestForkMetadata:
         """fork 一次性持久化 workspace/forked_from/template_name/last_interaction。"""
         ws = tmp_path / "ws"
         ws.mkdir()
-        source = materialize(file_sm.create_session(workspace=str(ws)))
+        source = file_sm.create_session(workspace=str(ws))
         seed_messages(source, "hello", "hi", "question")
 
         last_uuid = source.context_manager.get_context_window()[-1].uuid
+        assert last_uuid is not None
         forked = file_sm.fork_session(source.session_id, last_uuid)
         assert forked is not None
         new_session, draft = forked
@@ -95,10 +96,11 @@ class TestForkMetadata:
         """模拟重启（新 SM 实例）后 resume forked session，workspace 与模板恢复。"""
         ws = tmp_path / "ws"
         ws.mkdir()
-        source = materialize(file_sm.create_session(workspace=str(ws)))
+        source = file_sm.create_session(workspace=str(ws))
         seed_messages(source, "hello", "hi")
 
         last_uuid = source.context_manager.get_context_window()[-1].uuid
+        assert last_uuid is not None
         forked = file_sm.fork_session(source.session_id, last_uuid)
         assert forked is not None
         new_session, _ = forked
@@ -122,17 +124,16 @@ class TestForkMetadata:
         """forked session 首条消息获得标题，forked_from/workspace 不被覆盖。"""
         ws = tmp_path / "ws"
         ws.mkdir()
-        source = materialize(file_sm.create_session(workspace=str(ws)))
+        source = file_sm.create_session(workspace=str(ws))
         seed_messages(source, "hello", "hi")
 
         last_uuid = source.context_manager.get_context_window()[-1].uuid
+        assert last_uuid is not None
         forked = file_sm.fork_session(source.session_id, last_uuid)
         assert forked is not None
         new_session, _ = forked
 
-        # 首条消息走真实 `post`（停掉 worker：不跑 turn）：子会话生来已物化，
-        # 标题与 last_interaction 必须在 `post` 里直接落盘（回归：物化闸门不得
-        # 把既有会话的每消息落盘也挡掉）。
+        # 子会话的首条消息直接保存标题与互动时间。
         new_session.agent._worker.cancel()
         await new_session.post("my new question")
 
@@ -147,11 +148,12 @@ class TestForkMetadata:
         self, file_sm: SessionManager, tmp_path: Path
     ):
         """fork 不污染源 session：uuid 不变，链状态完好，可再次 fork。"""
-        source = materialize(file_sm.create_session())
+        source = file_sm.create_session()
         seed_messages(source, "hello", "hi", "world")
 
         uuids_before = [m.uuid for m in source.context_manager.get_context_window()]
         target = uuids_before[-1]
+        assert target is not None
 
         file_sm.fork_session(source.session_id, target)
 
@@ -167,10 +169,11 @@ class TestForkMetadata:
     async def test_fork_inherits_memory_backend(self):
         """memory session fork 出 memory session。"""
         sm = SessionManager({"memory": MemorySessionStore()}, default_backend="memory")
-        source = materialize(sm.create_session())
+        source = sm.create_session()
         seed_messages(source, "hello", "hi")
 
         last_uuid = source.context_manager.get_context_window()[-1].uuid
+        assert last_uuid is not None
         forked = sm.fork_session(source.session_id, last_uuid)
         assert forked is not None
         new_session, _ = forked
@@ -190,7 +193,7 @@ class TestResumeTemplate:
         coder = AgentTemplate(name="coder", model="gpt-4", provider_name="default")
         sm._template_manager._templates["coder"] = coder
 
-        session = materialize(sm.create_session(template_name="coder"))
+        session = sm.create_session(template_name="coder")
         seed_messages(session, "hello")
         sid = session.session_id
 
@@ -208,7 +211,7 @@ class TestResumeTemplate:
         """
         store = FileSessionStore(tmp_path / "sessions")
         sm = SessionManager({"file": store})
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         seed_messages(session, "hello")
 
         with pytest.raises(TypeError):
@@ -224,9 +227,8 @@ class TestResumeTemplate:
         """没有 template_name 的 metadata 回退默认模板。"""
         store = FileSessionStore(tmp_path / "sessions")
         sm = SessionManager({"file": store})
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         seed_messages(session, "hello")
-        materialize(session)
         # 抹掉 template_name（从未显式选过模板）
         meta = store.load_metadata(session.session_id)
         assert meta is not None

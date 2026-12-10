@@ -119,7 +119,7 @@ async def test_archive_of_a_non_listed_directory_is_a_no_op(probe: Probe) -> Non
         "changed": False,
         "detail": "nothing to archive",
     }, response
-    # 空动作没有移动任何东西：目录仍在 live 区（草稿的目录由认领建出）。
+    # 空动作后会话目录仍在 live 区。
     assert not (_archive_root(probe) / session.session_id).exists()
 
 

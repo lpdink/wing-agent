@@ -88,7 +88,7 @@ async def test_gateway_client_drives_a_full_session(
         assert turn.data["subtype"] == "success", turn.data
         assert turn.data["result"] == "first reply", turn.data
 
-        # 列表面：首条消息之后会话才物化进 store（创建即列出的旧行为已退役）。
+        # 首条消息为无标签会话设置标题，使它进入列表。
         listing = await client.list_sessions()
         assert session_id in [item["id"] for item in listing["sessions"]], listing
 

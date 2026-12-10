@@ -208,7 +208,7 @@ async def test_release_evicts_idle_session(probe: Probe) -> None:
 )
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_disabled_eviction_keeps_sessions_materialized(probe: Probe) -> None:
+async def test_disabled_eviction_keeps_sessions_loaded(probe: Probe) -> None:
     """逐出开关：关着就不扫（会话保持 idle），热重载打开后按 TTL 逐出。
 
     WHEN `sessions.eviction.enabled=false` + TTL 1s：把会话从订阅表里摘掉，等过两个

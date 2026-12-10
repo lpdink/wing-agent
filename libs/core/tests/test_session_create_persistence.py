@@ -1,20 +1,9 @@
-"""会话物化（materialization）：第一条用户消息之前，磁盘上零痕迹。
-
-不变量（会话物化引入的那组）：
-
-- 新建会话在第一条用户消息到来前**只是内存草稿**：不建目录、不写
-  ``metadata.json`` / ``history.jsonl``，也不写用量目录（``session_catalog``）；
-- 创建期的 hook 注入 / 覆盖 / 打标 / 模型切换都留在草稿里，随第一条消息
-  一次落盘（整份 metadata，一次写）；
-- 既有会话（resume / fork 的子会话）构造时已在盘上，显式动作照常立即落盘；
-- 显式 id 的「认领目录」（别名归一）仍然发生，但空目录不是会话。
-
-TUI 开了不用的空会话因此不再出现在磁盘与用量统计里 —— 这是本文件存在的理由。
-"""
+"""创建持久化、首条消息与摘除的存储边界。"""
 
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +13,7 @@ from _support import seed_messages
 from wing.db import get_database
 from wing.hooks import hooks
 from wing.session import AgentOverride, SessionManager
-from wing.store import FileSessionStore
+from wing.store import FileSessionStore, MemorySessionStore
 
 # ============================================================
 # fixtures
@@ -62,37 +51,61 @@ def _catalog_rows() -> list[Any]:
 
 
 # ============================================================
-# 第一条消息之前：零痕迹
+# 创建时持久化
 # ============================================================
 
 
-class TestNothingBeforeTheFirstMessage:
+class TestCreation:
     @pytest.mark.asyncio
-    async def test_create_leaves_no_trace(self, sm: SessionManager, root: Path) -> None:
-        """自生成 id 的会话：连目录都不建（没有认领动作）。"""
-        session = sm.create_session()
-
-        assert not (root / session.session_id).exists()
-        assert sm.list_sessions() == []
-        assert _catalog_rows() == []
-
-    @pytest.mark.asyncio
-    async def test_explicit_id_claims_the_dir_but_is_not_a_session(
+    async def test_create_persists_an_unlisted_session(
         self, sm: SessionManager, root: Path
     ) -> None:
-        """显式 id 会认领目录（别名归一的机制），但空目录不是会话。"""
+        """自动 id 的空会话当场写入元数据和用量目录。"""
+        session = sm.create_session()
+
+        sid = session.session_id
+        assert _raw(root, sid) == {"template_name": "default"}
+        assert not (root / sid / "history.jsonl").exists()
+        assert sm.list_sessions() == []
+        assert [row["session_id"] for row in _catalog_rows()] == [sid]
+
+    @pytest.mark.asyncio
+    async def test_explicit_id_persists_and_resumes_empty_session(
+        self, sm: SessionManager, root: Path
+    ) -> None:
+        """显式 ID 的空会话可以由新 manager 恢复。"""
         session = sm.create_session(session_id="20250102-030405-abcdef")
 
         assert (root / session.session_id).is_dir()
-        assert not (root / session.session_id / "metadata.json").exists()
-        assert FileSessionStore(root).exists(session.session_id) is False
+        assert _raw(root, session.session_id) == {"template_name": "default"}
+        assert FileSessionStore(root).exists(session.session_id)
+        assert (
+            _restart(root).resume_session(session.session_id).session_id
+            == session.session_id
+        )
         assert sm.list_sessions() == []
 
     @pytest.mark.asyncio
-    async def test_hook_injection_waits_for_the_first_message(
+    async def test_memory_backend_saves_metadata_at_creation(self) -> None:
+        store = MemorySessionStore()
+        manager = SessionManager({"memory": store}, default_backend="memory")
+        session = manager.create_session(tags=["crew"], thinking=False)
+
+        sid = session.session_id
+        assert store.exists(sid)
+        metadata = store.load_metadata(sid)
+        assert metadata is not None
+        assert metadata.template_name == "default"
+        assert metadata.tags == ["crew"]
+        assert metadata.thinking is False
+        assert metadata.last_interaction is None
+        assert list(store.open_log(sid).iter_all()) == []
+
+    @pytest.mark.asyncio
+    async def test_hook_injection_persists_at_creation(
         self, sm: SessionManager, root: Path
     ) -> None:
-        """hook 注入的追加系统提示词是草稿：首条消息之前不落盘。"""
+        """创建 hook 注入的追加系统提示词在首条消息前已经保存。"""
 
         def hook_inject(session: Any, **ctx: Any) -> None:  # noqa: ANN401
             session.context_manager.append_to_system_prompt("<os>probe</os>")
@@ -101,46 +114,38 @@ class TestNothingBeforeTheFirstMessage:
         try:
             session = sm.create_session()
             sid = session.session_id
-            assert not (root / sid).exists()
-
-            await _post(session)
-
             assert _raw(root, sid)["append_system_prompt"] == "<os>probe</os>"
         finally:
             assert hooks.off("before_session_start", hook_inject)
 
     @pytest.mark.asyncio
-    async def test_explicit_actions_before_the_first_message_stay_draft(
+    async def test_explicit_actions_before_the_first_message_persist(
         self, sm: SessionManager, root: Path
     ) -> None:
-        """覆盖 / 打标 / 模型切换都留在内存：会话仍是草稿，磁盘零痕迹。"""
+        """覆盖、标签和模型切换均在首条消息前持久化。"""
         session = sm.create_session(
-            agent_override=AgentOverride(model_id="qwen3-max"), tags=["draft"]
+            agent_override=AgentOverride(model_id="qwen3-max"), tags=["crew"]
         )
         sid = session.session_id
+        created = _raw(root, sid)
+        assert created["model_id"] == "qwen3-max"
+        assert created["tags"] == ["crew"]
+
         await session.update_state(model_id="gpt-4o-mini")
-
-        assert not (root / sid).exists()
-        assert _catalog_rows() == []
-
-        await _post(session, "hi")
 
         raw = _raw(root, sid)
         assert raw["model_id"] == "gpt-4o-mini"
-        assert raw["tags"] == ["draft"]
-        assert raw["session_name"] == "hi"
+        assert raw["tags"] == ["crew"]
+        assert "session_name" not in raw
+        assert _catalog_rows()[0]["model_id"] == "qwen3-max"
 
     @pytest.mark.asyncio
-    async def test_catalog_row_waits_for_the_first_message(
-        self, sm: SessionManager
-    ) -> None:
-        """用量目录（派生投影）跟着物化走：空会话不写行。"""
+    async def test_catalog_row_is_written_once(self, sm: SessionManager) -> None:
+        """创建时登记血缘，首条消息保留原目录行。"""
         session = sm.create_session(parent_session_id="root-a")
-        assert _catalog_rows() == []
-
-        await _post(session, "hi")
-
         rows = _catalog_rows()
+        await _post(session, "hi")
+        assert _catalog_rows() == rows
         assert [row["session_id"] for row in rows] == [session.session_id]
         assert rows[0]["parent_session_id"] == "root-a"
 
@@ -150,7 +155,7 @@ class TestNothingBeforeTheFirstMessage:
 # ============================================================
 
 
-class TestTheFirstMessageMaterializes:
+class TestTheFirstMessage:
     @pytest.mark.asyncio
     async def test_one_write_carries_title_lineage_and_template(
         self, sm: SessionManager, root: Path, monkeypatch: pytest.MonkeyPatch
@@ -196,110 +201,112 @@ class TestTheFirstMessageMaterializes:
 
 
 # ============================================================
-# 写失败 / 摘除：闸门必须可重试、不许留下第四条写路径
+# 写失败与摘除
 # ============================================================
 
 
-class TestTheGateIsFailSafe:
+class TestWriteFailures:
     @pytest.mark.asyncio
-    async def test_a_failed_first_write_keeps_the_session_a_draft(
-        self, sm: SessionManager, root: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_failed_create_can_retry(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """首条消息落盘失败 → 仍是草稿（下一次 post 重试，catalog 不提前登记）。"""
-        session = sm.create_session()
-        sid = session.session_id
-        session.agent._worker.cancel()
+        store = FileSessionStore(root)
+        sm = SessionManager({"file": store})
+        sid = "retry-create"
 
-        original = session.store.save_metadata
-        failures = {"left": 1}
+        def fail(session_id: str, metadata: Any) -> None:
+            raise OSError("simulated disk full")
 
-        def flaky(session_id: str, metadata: Any) -> None:
-            if failures["left"]:
-                failures["left"] -= 1
-                raise OSError("simulated disk full")
-            original(session_id, metadata)
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "save_metadata", fail)
+            with pytest.raises(OSError, match="disk full"):
+                sm.create_session(session_id=sid, tags=["crew"], thinking=True)
 
-        monkeypatch.setattr(session.store, "save_metadata", flaky)
-
-        with pytest.raises(OSError):
-            await session.post("first")
-        assert session.materialized is False
-        assert not (root / sid / "metadata.json").exists()
+        await sm.wait_teardowns()
+        assert sm.iter_sessions() == []
+        assert sm.list_sessions() == []
+        assert not store.exists(sid)
         assert _catalog_rows() == []
 
-        await session.post("again")
-
-        assert session.materialized is True
-        # 没送出去的那条不该留下标题：标题跟着真正让会话出生的消息走。
-        assert _raw(root, sid)["session_name"] == "again"
+        session = sm.create_session(session_id=sid, tags=["crew"], thinking=True)
+        assert session.session_id == sid
+        assert _raw(root, sid)["tags"] == ["crew"]
+        assert _raw(root, sid)["thinking"] is True
         assert [row["session_id"] for row in _catalog_rows()] == [sid]
 
     @pytest.mark.asyncio
-    async def test_a_detached_session_never_materializes(
-        self, sm: SessionManager, root: Path
+    async def test_failed_tag_update_can_retry(
+        self, sm: SessionManager, root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """摘除后 `post` 不写 metadata、也不写 catalog（第四条写路径被封住）。"""
+        session = sm.create_session(tags=["original"])
+        sid = session.session_id
+        before = _raw(root, sid)
+
+        def fail(session_id: str, metadata: Any) -> None:
+            raise OSError("simulated disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session.store, "save_metadata", fail)
+            with pytest.raises(OSError, match="disk full"):
+                sm.set_session_tags(sid, add=["new"], remove=["original"])
+
+        assert session.tags == ["original"]
+        assert _raw(root, sid) == before
+        mutation = sm.set_session_tags(sid, add=["new"], remove=["original"])
+        assert mutation.tags == ["new"]
+        assert _raw(root, sid)["tags"] == ["new"]
+        assert set(_raw(root, sid)["tag_meta"]) == {"new"}
+
+    @pytest.mark.asyncio
+    async def test_failed_post_leaves_the_empty_session_intact(
+        self, sm: SessionManager, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         session = sm.create_session()
         sid = session.session_id
         session.agent._worker.cancel()
+        before = _raw(root, sid)
+        rows = _catalog_rows()
+
+        def fail(session_id: str, metadata: Any) -> None:
+            raise OSError("simulated disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session.store, "save_metadata", fail)
+            with pytest.raises(OSError, match="disk full"):
+                await session.post("first")
+
+        assert _raw(root, sid) == before
+        assert session.last_interaction is None
+        assert session.session_name is None
+        assert not session.agent.has_pending_input
+        await session.post("again")
+
+        assert _raw(root, sid)["session_name"] == "again"
+        assert _catalog_rows() == rows
+
+    @pytest.mark.asyncio
+    async def test_detached_session_cannot_recreate_storage(
+        self, sm: SessionManager, root: Path
+    ) -> None:
+        session = sm.create_session()
+        sid = session.session_id
+        rows = _catalog_rows()
+        session.agent._worker.cancel()
         session.detach()
+        shutil.rmtree(root / sid)
 
         await session.post("too late")
 
-        assert session.materialized is False
         assert not (root / sid).exists()
-        assert _catalog_rows() == []
+        assert _catalog_rows() == rows
 
 
-# ============================================================
-# 持久消费者的显式承诺
-# ============================================================
-
-
-class TestDurableConsumers:
-    @pytest.mark.asyncio
-    async def test_ensure_durable_materializes_a_draft(
-        self, sm: SessionManager, root: Path
-    ) -> None:
-        """登记唤醒 = 对「活到重启之后」的承诺：草稿就地物化（不是拒绝、不是空转）。"""
-        session = sm.create_session(parent_session_id="root-a")
-        sid = session.session_id
-        assert not (root / sid).exists()
-
-        sm.ensure_durable(sid)
-
-        assert session.materialized is True
-        raw = _raw(root, sid)
-        assert raw["template_name"] == "default"
-        assert raw["parent_session_id"] == "root-a"
-        # 第一条消息还没来：没有标题 / 互动时间（不发明事实）。
-        assert "session_name" not in raw
-        assert "last_interaction" not in raw
-        assert [row["session_id"] for row in _catalog_rows()] == [sid]
-
-        # 幂等：第二次是 no-op。
-        sm.ensure_durable(sid)
-        assert len(_catalog_rows()) == 1
-
-    @pytest.mark.asyncio
-    async def test_ensure_durable_on_an_unknown_session_raises(
-        self, sm: SessionManager
-    ) -> None:
-        with pytest.raises(LookupError):
-            sm.ensure_durable("no-such-session")
-
-
-# ============================================================
-# 既有会话不受闸门影响
-# ============================================================
-
-
-class TestExistingSessionsPassTheGate:
+class TestExistingSessions:
     @pytest.mark.asyncio
     async def test_resume_writes_explicit_actions_immediately(
         self, sm: SessionManager, root: Path
     ) -> None:
-        """resume 回来的会话已物化：显式动作照常立即落盘（跨重启不丢）。"""
+        """恢复会话后显式动作仍立即落盘。"""
         session = sm.create_session()
         await _post(session)
         sid = session.session_id
@@ -311,7 +318,7 @@ class TestExistingSessionsPassTheGate:
         assert raw["model_id"] == "qwen3-max"
 
     @pytest.mark.asyncio
-    async def test_fork_child_is_born_materialized(
+    async def test_fork_child_persists_model_and_title(
         self, sm: SessionManager, root: Path
     ) -> None:
         """fork 的子会话生来带着历史：显式动作与首条消息都立即落盘。"""
@@ -331,8 +338,7 @@ class TestExistingSessionsPassTheGate:
         await child.update_state(model_id="qwen3-max")
         assert _raw(root, child.session_id)["model_id"] == "qwen3-max"
 
-        # 子会话没有「草稿期」：首条消息的标题与互动时间在 post 里直接落盘
-        # （`materialize` 对它是 no-op，回归面见 fork 的标题测试）。
+        # 子会话首条消息写入标题，保留 fork 来源。
         child.agent._worker.cancel()
         await child.post("child first words")
         raw = _raw(root, child.session_id)

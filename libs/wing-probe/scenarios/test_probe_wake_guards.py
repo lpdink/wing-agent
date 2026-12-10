@@ -6,7 +6,7 @@
   `session` 必须有 source、不带 spec；`timer` 不带 source、必须给 prompt 与 spec；
   `times` 只对周期型 spec 合法且必须 ≥ 1；目标 / 来源都不得解析不到——
   不存在回 404「not found」，归档区回 404「archived」（可行动的结论，不是同一句话）；
-- 拒掉的请求**什么都不落库**（校验在物化之前：草稿不会因为一次非法登记被写到磁盘）；
+- 拒掉的请求不写入触发器，也不改会话元数据；
 - 重复登记同一条订阅 = 刷新（`created=false`，id 不变），且 `times` / `prompt` 是
   三态：**没给 = 保持不变**，不是「重置成缺省」。这是 `wing run -r` 隐式登记不覆盖
   用户显式 `--times` / `-p` 的地方，也是"每登记一次就多一条投递路径"的反面。
@@ -79,6 +79,11 @@ async def test_create_guards_reject_bad_combinations(probe: Probe) -> None:
     target = await probe.session(model=GUARD_MODEL)
     http = probe.driver_required.http
     src, dst = source.session_id, target.session_id
+
+    metadata_paths = [
+        probe.env.session_dir(sid) / "metadata.json" for sid in (src, dst)
+    ]
+    before = [path.read_bytes() for path in metadata_paths]
 
     cases: list[tuple[dict[str, Any], str]] = [
         # session：source 必填、不带 spec
@@ -201,10 +206,8 @@ async def test_create_guards_reject_bad_combinations(probe: Probe) -> None:
             await http.request("POST", "/api/wake/create", body=body)
         assert failure.value.status == 422, (body, failure.value.call.render())
 
-    # 一条都没落库，也没有会话因为非法登记被物化
     assert (await http.list_wakes(all=True))["wakes"] == []
-    for session_id in (src, dst):
-        assert not (probe.env.session_dir(session_id) / "metadata.json").exists()
+    assert [path.read_bytes() for path in metadata_paths] == before
 
 
 @pytest.mark.probe_env(models=[GUARD_MODEL])

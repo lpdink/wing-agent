@@ -3,9 +3,7 @@
 
 写法只有两种，且都是 ``INSERT OR IGNORE``：
 
-- :func:`record_session_created`——新建会话**物化**（第一条用户消息）时写一次（之后永不
-  更新：workspace / 模板 / 父都不变，``model_id`` 是创建期的绑定而不是当前模型，标题由
-  前端 join）；只开不用的空会话不写行——它不是会话；
+- :func:`record_session_created`——显式创建或 fork 时写一次。``model_id`` 保存创建时的绑定。
 - :func:`backfill_catalog`——网关启动后的后台补齐，只处理「磁盘上有、目录里没有」的
   会话（存量会话 + 运行期被拷进来的会话目录）。
 
@@ -61,11 +59,10 @@ def record_session_created(
 ) -> None:
     """登记一个**新建**会话（``INSERT OR IGNORE``：同 id 的既有行不被覆盖）。
 
-    调用点必须是「创建新会话」的那几条分支（新建的**物化** / fork）。create-or-adopt
-    命中既有会话、以及 resume，都**不写**——目录行是创建动作的一次性事实（与「血缘只写
-    一次」同口径），存量会话由 :func:`backfill_catalog` 补齐。
+    显式创建与 fork 登记目录行，收养和恢复沿用已有记录。存量会话由
+    :func:`backfill_catalog` 补齐。
 
-    等锁上限收紧到诊断档：写点（首条用户消息的 ``post`` / fork）在事件循环线程上，
+    等锁上限收紧到诊断档：写点（创建 / fork）在事件循环线程上，
     另一个进程攥着写锁时宁可丢这一行，也不要把事件循环冻在稳态的 5 秒上。丢行不重试——它最迟在下一轮回填时
     按差集补上（连创建时刻都拿不到的那批会话补不了，见 :func:`_created_at`）。
     """

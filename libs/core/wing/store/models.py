@@ -109,9 +109,7 @@ class SessionMetadata(BaseModel):
       在回合收尾、会话释放与进程退出前落盘；还没有产生过用量的会话没有这个记录，读出即零。语义见
       ``SessionUsage``。
     - parent_session_id：创建者会话 id（血缘——谁创建了我）。
-      **弱引用**：创建时只做格式卫生（同 session id 规则），不校验父是否存在；创建时刻写进内存
-      metadata、随**物化**（第一条用户消息）落盘，此后没有修改路径（树是创建时刻的事实）。与 ``forked_from``（内容血统：fork 的源会话）正交——它记录的是
-      **创建动作**。收养（create-or-adopt 命中已存在 id）忽略请求里的 parent，绝不改写既有记录。
+      创建时写入的弱引用，只校验 id 格式。收养沿用既有血缘。``forked_from`` 单独记录内容来源。
     - last_turn_end / last_turn_subtype：最近一次**收口轮次**的结束时刻（本地 naive ISO，与
       ``last_interaction`` 同口径）与该轮的 ``TurnResultEvent.subtype``（``success`` /
       ``error_during_execution`` / ``error_max_turns``，逐字透传不收敛）。写点搭回合收口的 usage

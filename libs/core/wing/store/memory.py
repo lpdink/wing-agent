@@ -161,9 +161,7 @@ class MemorySessionStore(SessionStore):
     def exists(self, session_id: str) -> bool:
         """精确判断 session 是否存在。id 不合规即 ValueError（同 file 后端）。
 
-        判据与文件后端同口径（有 metadata 或已写入消息）：仅 ``open_log`` 而未写
-        任何记录的 session 不可解析。按 id 单点查——不扫全量日志（``Session``
-        构造时每个会话都要问一次）。
+        判据与文件后端一致：有 metadata 或已写入消息。
         """
         validate_session_id(session_id)
         if session_id in self._metadata:
@@ -189,11 +187,10 @@ class MemorySessionStore(SessionStore):
         return validate_session_id(session_id)
 
     def list_summaries(self) -> list[SessionSummary]:
-        """列举 session（存在性判据：有日志记录 **或** 带标签的 metadata）。
+        """列举可用于展示的摘要（有日志记录或带标签的 metadata）。
 
         无名但带标的会话也列出（例如首条消息是纯图）：是否最终进列表由
-        SessionManager 决定（无名且无标的条目会被它过滤）。草稿（第一条用户
-        消息之前）不写 metadata，因此不在这里。
+        SessionManager 根据标题和标签决定。
 
         与 file 后端"目录名不过闸门即跳过"的口径一致：memory 后端的 key 由
         会话层确定（默认自生成，编排方可经 create-or-adopt 指定），天然通过

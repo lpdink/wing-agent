@@ -1353,8 +1353,7 @@ class TestCacheEndpoint:
     def _seed_listed_session(sessions_root: Path, session_id: str) -> None:
         """让会话在盘上存在（归档 / 列表判据 = history **或** 带标签的 metadata）。
 
-        生产上物化由第一条用户消息完成；本类的主角是账本与归档，直接落一份带标
-        metadata 即可（不为此付一次真实 turn）。
+        带标签的 metadata 足以作为归档与账本对账的会话素材。
         """
         from wing.store import SessionMetadata
         from wing.store.file import FileSessionStore

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from _support import materialize, seed_messages
+from _support import seed_messages
 from wing.hooks import hooks
 from wing.session import AgentOverride, SessionManager, tool_refs
 from wing.session.override import non_utf8_override_fields
@@ -73,7 +73,7 @@ class TestCreateWithRequestedId:
 
     @pytest.mark.asyncio
     async def test_id_is_exact_and_lands_on_disk(self, sm: SessionManager, root: Path):
-        session = materialize(sm.create_session(session_id=CUSTOM_ID))
+        session = sm.create_session(session_id=CUSTOM_ID)
         assert session.session_id == CUSTOM_ID
         seed_messages(session, "hello")
         assert (root / CUSTOM_ID / "history.jsonl").exists()
@@ -82,7 +82,7 @@ class TestCreateWithRequestedId:
     @pytest.mark.asyncio
     async def test_absent_id_keeps_backend_generation(self, sm: SessionManager):
         """不给 session_id → 行为不变（自生成形态）。"""
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         assert session.session_id != CUSTOM_ID
         assert session.session_id[:8].isdigit()
 
@@ -111,9 +111,7 @@ class TestCreateWithRequestedId:
         assert _session_dirs(root) == []
 
         # 重试（合法标签）是**新建**，不是收养半成品
-        session = materialize(
-            sm.create_session(session_id=CUSTOM_ID, tags=["favorite"])
-        )
+        session = sm.create_session(session_id=CUSTOM_ID, tags=["favorite"])
         assert session.session_id == CUSTOM_ID
         assert session.tags == ["favorite"]
         seed_messages(session, "hi")
@@ -143,7 +141,7 @@ class TestCreateWithRequestedId:
         # 认领键（mkdir）在纯校验之后 → 零残留，重试是全新会话
         assert _session_dirs(root) == []
 
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
+        created = sm.create_session(session_id=CUSTOM_ID)
         assert created.session_id == CUSTOM_ID
         assert created.template_name == "default"
         assert created.model_id == "gpt-4"
@@ -158,10 +156,10 @@ class TestAdoptExistingSession:
     async def test_in_memory_adopt_returns_same_session(
         self, sm: SessionManager, root: Path
     ):
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
+        created = sm.create_session(session_id=CUSTOM_ID)
         seed_messages(created, "hello")
 
-        adopted = materialize(sm.create_session(session_id=CUSTOM_ID))
+        adopted = sm.create_session(session_id=CUSTOM_ID)
 
         assert adopted is created
         assert _session_dirs(root) == [CUSTOM_ID]  # 不产生第二个会话
@@ -171,11 +169,11 @@ class TestAdoptExistingSession:
     async def test_adopt_after_restart_hydrates_same_history(
         self, sm: SessionManager, root: Path
     ):
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
+        created = sm.create_session(session_id=CUSTOM_ID)
         seed_messages(created, "hello", "world")
 
         restarted = _restart(root)
-        adopted = materialize(restarted.create_session(session_id=CUSTOM_ID))
+        adopted = restarted.create_session(session_id=CUSTOM_ID)
 
         assert adopted.session_id == CUSTOM_ID
         assert _roles(adopted) == ["user", "assistant"]
@@ -208,19 +206,17 @@ class TestAdoptExistingSession:
 
     @pytest.mark.asyncio
     async def test_adopt_applies_tags(self, sm: SessionManager):
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
-        adopted = materialize(
-            sm.create_session(session_id=CUSTOM_ID, tags=["favorite", "task=x"])
-        )
+        created = sm.create_session(session_id=CUSTOM_ID)
+        adopted = sm.create_session(session_id=CUSTOM_ID, tags=["favorite", "task=x"])
         assert adopted is created
         assert adopted.tags == ["favorite", "task=x"]
 
     @pytest.mark.asyncio
     async def test_memory_backend_create_or_adopt(self):
         sm = SessionManager({"memory": MemorySessionStore()}, default_backend="memory")
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
+        created = sm.create_session(session_id=CUSTOM_ID)
         seed_messages(created, "hello")
-        adopted = materialize(sm.create_session(session_id=CUSTOM_ID))
+        adopted = sm.create_session(session_id=CUSTOM_ID)
         assert adopted is created
         assert sm.list_sessions()[0].id == CUSTOM_ID
 
@@ -230,7 +226,7 @@ class TestAdoptAppliesResumeSubset:
 
     @pytest.mark.asyncio
     async def test_applied_fields_take_effect_and_persist(self, sm: SessionManager):
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
+        created = sm.create_session(session_id=CUSTOM_ID)
         adopted = sm.create_session(
             session_id=CUSTOM_ID,
             agent_override=AgentOverride(
@@ -239,7 +235,6 @@ class TestAdoptAppliesResumeSubset:
                 tools=["Read", "Bash"],
             ),
         )
-        materialize(adopted)
 
         assert adopted is created
         assert adopted.agent.model == "gpt-4o-mini"
@@ -256,7 +251,7 @@ class TestAdoptAppliesResumeSubset:
     @pytest.mark.asyncio
     async def test_create_only_fields_are_ignored(self, sm: SessionManager):
         """system_prompt / append_system_prompt / max_turns / yolo 在收养时不生效。"""
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
+        created = sm.create_session(session_id=CUSTOM_ID)
         before_prompt = created.context_manager.setin_system_prompt
         before_max_turns = created.agent.max_turns
         before_yolo = created.agent.yolo
@@ -270,7 +265,6 @@ class TestAdoptAppliesResumeSubset:
                 yolo=True,
             ),
         )
-        materialize(adopted)
 
         assert adopted.context_manager.setin_system_prompt == before_prompt
         assert adopted.context_manager.append_system_prompt == before_prompt
@@ -288,7 +282,7 @@ class TestAdoptAppliesResumeSubset:
     @pytest.mark.asyncio
     async def test_invalid_tools_do_not_apply_model(self, sm: SessionManager):
         """覆盖里的工具 ref 无法解析 → 在任何字段生效之前失败（无半截状态）。"""
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
+        created = sm.create_session(session_id=CUSTOM_ID)
         before_model = created.agent.model
 
         with pytest.raises(ValueError):
@@ -307,7 +301,7 @@ class TestResumeOverrideSubset:
 
     @pytest.mark.asyncio
     async def test_applies_to_in_memory_session(self, sm: SessionManager):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         seed_messages(session, "hello")
 
         resumed = sm.resume_session(
@@ -324,7 +318,7 @@ class TestResumeOverrideSubset:
     async def test_applies_to_hydrated_session_and_persists(
         self, sm: SessionManager, root: Path
     ):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         session_id = session.session_id
         seed_messages(session, "hello")
 
@@ -346,7 +340,7 @@ class TestResumeOverrideSubset:
 
     @pytest.mark.asyncio
     async def test_invalid_tools_do_not_apply_model(self, sm: SessionManager):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         before_model = session.agent.model
         with pytest.raises(ValueError):
             sm.resume_session(
@@ -401,9 +395,9 @@ class TestFilesystemAliases:
 
     @pytest.mark.asyncio
     async def test_case_variant_adopts_the_same_session(self, aliasing: SessionManager):
-        created = materialize(aliasing.create_session(session_id="Team-A", tags=["x"]))
+        created = aliasing.create_session(session_id="Team-A", tags=["x"])
         seed_messages(created, "from A")
-        adopted = materialize(aliasing.create_session(session_id="team-a", tags=["y"]))
+        adopted = aliasing.create_session(session_id="team-a", tags=["y"])
 
         assert adopted is created
         assert adopted.session_id == created.session_id  # 真名，不是请求字符串
@@ -415,7 +409,7 @@ class TestFilesystemAliases:
         """冷路径（不在内存）：变体 resume 归一到同一会话，不得再水合一份。"""
         store = _CaseInsensitiveFileStore(tmp_path / "sessions")
         first = SessionManager({"file": store})
-        created = materialize(first.create_session(session_id="Team-A", tags=["x"]))
+        created = first.create_session(session_id="Team-A", tags=["x"])
         seed_messages(created, "hello")
 
         restarted = SessionManager({"file": store})
@@ -429,27 +423,21 @@ class TestFilesystemAliases:
         self, aliasing: SessionManager, root: Path
     ):
         """两个变体 id 只对应**一个** Session 对象——一份日志只有一个写入者。"""
-        a = materialize(aliasing.create_session(session_id="Team-A", tags=["x"]))
-        b = materialize(aliasing.create_session(session_id="team-a", tags=["y"]))
-        c = materialize(aliasing.create_session(session_id="TEAM-a", tags=["z"]))
+        a = aliasing.create_session(session_id="Team-A", tags=["x"])
+        b = aliasing.create_session(session_id="team-a", tags=["y"])
+        c = aliasing.create_session(session_id="TEAM-a", tags=["z"])
         assert a is b is c
         seed_messages(a, "only")
         assert len(_history_lines(root, "Team-A")) == 1
 
     @pytest.mark.asyncio
-    async def test_empty_alias_converges_before_any_write(
+    async def test_empty_alias_converges_before_the_first_message(
         self, aliasing: SessionManager, root: Path
     ):
-        """两个**空**会话（都还没落盘）也必须归一。
-
-        这是别名最隐蔽的一档：没有 metadata / history，`exists` 不认它，只有
-        "认领键"（mkdir 判据）能看见——不归一的话，两个 Session 的第一次写入会
-        落进同一个目录（静默混合）。
-        """
-        a = materialize(
-            aliasing.create_session(session_id="Team-E")
-        )  # 无 tags：只有认领
-        b = materialize(aliasing.create_session(session_id="team-e"))
+        """别名解析到同一个空会话，首条消息只有一个写入者。"""
+        a = aliasing.create_session(session_id="Team-E")
+        assert a.store.exists("Team-E")
+        b = aliasing.create_session(session_id="team-e")
         assert a is b
         assert list(aliasing._sessions) == ["Team-E"]
         seed_messages(a, "single writer")
@@ -458,8 +446,8 @@ class TestFilesystemAliases:
     @pytest.mark.asyncio
     async def test_new_variant_still_creates(self, aliasing: SessionManager):
         """别名只在**真的命中**时归一：全新 id 照常新建（不得误伤）。"""
-        created = materialize(aliasing.create_session(session_id="Team-A"))
-        fresh = materialize(aliasing.create_session(session_id="Team-B"))
+        created = aliasing.create_session(session_id="Team-A")
+        fresh = aliasing.create_session(session_id="Team-B")
         assert created is not fresh
         assert sorted(aliasing._sessions) == ["Team-A", "Team-B"]
 
@@ -477,13 +465,10 @@ class TestFilesystemAliases:
     async def test_empty_alias_adopts_without_recording_lineage(
         self, aliasing: SessionManager, root: Path, wing_warnings: list[str]
     ):
-        """认领键归一的收养（空会话变体）同样忽略 parent：不认父、不改写、留 warning。
-
-        走的是 `_finish_adoption` 那条分支（`_adopt_session` 看不见它：目录存在但
-        还不是会话，只有"认领键"能把别名变成事实）——血缘是创建时刻的事实，这里
-        既不能补写也不能改写。
-        """
-        created = aliasing.create_session(session_id="Team-E")  # 无 tags：只有认领
+        """经别名收养空会话时保留元数据和血缘，并记录 warning。"""
+        created = aliasing.create_session(session_id="Team-E")
+        metadata = root / "Team-E" / "metadata.json"
+        before = metadata.read_bytes()
         adopted = aliasing.create_session(
             session_id="team-e", parent_session_id="lineage-root"
         )
@@ -492,8 +477,7 @@ class TestFilesystemAliases:
         assert adopted.session_id == "Team-E"
         assert adopted.parent_session_id is None
         assert _session_dirs(root) == ["Team-E"]
-        # 零写盘：收养没有为它写下任何 metadata。
-        assert not (root / "Team-E" / "metadata.json").exists()
+        assert metadata.read_bytes() == before
         assert any("ignores parent session id" in line for line in wing_warnings), (
             wing_warnings
         )
@@ -509,8 +493,8 @@ class TestFilesystemAliases:
         sm = SessionManager({"file": FileSessionStore(root)})
         aliases = _fs_is_case_insensitive(tmp_path)
 
-        created = materialize(sm.create_session(session_id="Team-R", tags=["x"]))
-        second = materialize(sm.create_session(session_id="team-r", tags=["y"]))
+        created = sm.create_session(session_id="Team-R", tags=["x"])
+        second = sm.create_session(session_id="team-r", tags=["y"])
 
         if aliases:
             assert second is created
@@ -533,7 +517,7 @@ class TestIgnoredOverrideWarnings:
     async def test_resume_override_warns_about_ignored_fields(
         self, sm: SessionManager, wing_warnings: list[str]
     ):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sm.resume_session(
             session.session_id,
             agent_override=AgentOverride(
@@ -555,7 +539,7 @@ class TestIgnoredOverrideWarnings:
     async def test_model_id_override_is_silent(
         self, sm: SessionManager, wing_warnings: list[str]
     ):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sm.resume_session(
             session.session_id,
             agent_override=AgentOverride(model_id="gpt-4o-mini"),
@@ -593,14 +577,13 @@ class TestAdoptIgnoresCreateParams:
 
     @pytest.mark.asyncio
     async def test_existing_id_skips_create_param_validation(self, sm: SessionManager):
-        created = materialize(sm.create_session(session_id=CUSTOM_ID))
+        created = sm.create_session(session_id=CUSTOM_ID)
         adopted = sm.create_session(
             session_id=CUSTOM_ID,
             backend="nope",
             template_name="nope",
             workspace="/nope",
         )
-        materialize(adopted)
         assert adopted is created
         assert adopted.template_name == created.template_name
 
@@ -665,7 +648,7 @@ class TestNonUtf8InputGates:
                     model_id="gpt-4o-mini", system_prompt="\ud800"
                 ),
             )
-        session = materialize(sm.create_session(session_id="Ghost-2"))
+        session = sm.create_session(session_id="Ghost-2")
         assert session.session_id == "Ghost-2"
         # 幽灵的痕迹（模板默认提示词之外没有任何覆盖）不存在
         assert not session.context_manager.setin_system_prompt
@@ -689,7 +672,7 @@ class TestNonUtf8InputGates:
     async def test_resume_and_update_gates_leave_state_untouched(
         self, sm: SessionManager
     ):
-        session = materialize(sm.create_session(session_id="K-1"))
+        session = sm.create_session(session_id="K-1")
         before = session.agent.model
 
         with pytest.raises(ValueError):
@@ -717,42 +700,35 @@ class TestParentSessionId:
     """血缘（`parent_session_id`）的创建语义。
 
     这些用例走**真实 manager 路径**（网关侧是 mock、probe 侧是 HTTP 面）：
-    把「物化落盘 / 收养忽略 / 自指闸门 / 直接子过滤」这组不变量钉在单元层。
+    把「创建时持久化 / 收养忽略 / 自指闸门 / 直接子过滤」这组不变量钉在单元层。
     """
 
     @pytest.mark.asyncio
     async def test_auto_generated_id_persists_parent_on_disk_and_reloads(
         self, sm: SessionManager, root: Path
     ):
-        """自动 id（不给 session_id）的带父创建：血缘随**物化**落盘，重启后仍在。
-
-        `wing run`（血缘采集的主力）不暴露 `--session-id`——它走的正是这条
-        不经过认领键的路径：parent 先只进内存 metadata，第一条用户消息到来时
-        随整份 metadata 一次落盘。
-        """
+        """自动 id 的会话创建时保存血缘，空会话跨 manager 重建可恢复。"""
         session = sm.create_session(parent_session_id="root-a")
         assert session.parent_session_id == "root-a"
-        assert not (root / session.session_id).exists(), "未物化：盘上零痕迹"
-
-        materialize(session)
         meta_path = root / session.session_id / "metadata.json"
         assert json.loads(meta_path.read_text(encoding="utf-8"))[
             "parent_session_id"
         ] == ("root-a")
 
         # 新进程等价物：同一存储根、内存归零——resume 读回同一个事实。
-        seed_messages(session, "child work")
         reloaded = _restart(root).resume_session(session.session_id)
         assert reloaded.parent_session_id == "root-a"
 
     @pytest.mark.asyncio
-    async def test_no_parent_writes_nothing(self, sm: SessionManager, root: Path):
-        """无父 = 零字段：未物化的会话连 metadata 文件都不建；带标会话没有该键。"""
+    async def test_no_parent_omits_lineage_field(self, sm: SessionManager, root: Path):
+        """无父会话的元数据省略血缘字段，带标签时也一样。"""
         bare = sm.create_session()
         assert bare.parent_session_id is None
-        assert not (root / bare.session_id / "metadata.json").exists()
+        assert "parent_session_id" not in json.loads(
+            (root / bare.session_id / "metadata.json").read_text(encoding="utf-8")
+        )
 
-        tagged = materialize(sm.create_session(tags=["crew"]))
+        tagged = sm.create_session(tags=["crew"])
         assert tagged.parent_session_id is None
         metadata = json.loads(
             (root / tagged.session_id / "metadata.json").read_text(encoding="utf-8")
@@ -773,7 +749,7 @@ class TestParentSessionId:
         self, sm: SessionManager, root: Path, wing_warnings: list[str]
     ):
         """磁盘收养（真会话、换进程）忽略请求里的 parent：不改写、留 warning。"""
-        first = materialize(sm.create_session(session_id=CUSTOM_ID))
+        first = sm.create_session(session_id=CUSTOM_ID)
         seed_messages(first, "hello")
 
         adopted = _restart(root).create_session(
@@ -794,15 +770,11 @@ class TestParentSessionId:
         self, sm: SessionManager
     ):
         """`list_sessions(parent=...)` = 直接子（不含父自己、不含孙辈）。"""
-        top = materialize(sm.create_session(session_id="root-a"))
+        top = sm.create_session(session_id="root-a")
         seed_messages(top, "root")
-        child = materialize(
-            sm.create_session(session_id="child-b", parent_session_id="root-a")
-        )
+        child = sm.create_session(session_id="child-b", parent_session_id="root-a")
         seed_messages(child, "child")
-        grand = materialize(
-            sm.create_session(session_id="grand-c", parent_session_id="child-b")
-        )
+        grand = sm.create_session(session_id="grand-c", parent_session_id="child-b")
         seed_messages(grand, "grand")
 
         assert [s.id for s in sm.list_sessions(parent="root-a")] == ["child-b"]

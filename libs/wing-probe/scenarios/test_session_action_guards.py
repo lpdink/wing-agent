@@ -93,8 +93,11 @@ async def test_directed_answers_never_become_user_input(
         Turn.of(text="ordinary turn"),
     )
     session = await probe.session(model=MODEL)
+    metadata = session.session_dir / "metadata.json"
+    before = metadata.read_bytes()
     empty_id = await _reject_answer(session, transport, "", "empty-id")
-    assert not (session.session_dir / "metadata.json").exists()
+    assert metadata.read_bytes() == before
+    assert not (session.session_dir / "history.jsonl").exists()
 
     await session.send("start ask")
     ask = await session.watch.expect("ask")

@@ -7,7 +7,7 @@
 - 排期按 kind 换算：`in`/`every` = now + 时长；`at` = 该时刻；`daily` = **下一个本地
   ``hh:mm``**（当天的还没过就是今天，过了就是明天）——这是「每天 07:00 叫我」的唯一
   正确解释，也是最容易写错一天的地方；
-- 非法 spec 一律 400 且**什么都不落库**（校验在物化之前）。
+- 非法 spec 返回 400，触发器库与会话元数据保持原样。
 
 断言的锚：HTTP 响应体的 `spec` / `created_at` / `next_fire_at`（网关宿主的本地 naive ISO）
 与 `/api/wake/list` 的回显一致性。排期一律**相对 `created_at`** 断言，不读测试进程的
@@ -165,6 +165,8 @@ async def test_invalid_specs_are_400_and_persist_nothing(probe: Probe) -> None:
     session = await probe.session(model=SPEC_MODEL)
     http = probe.driver_required.http
     target = session.session_id
+    metadata = probe.env.session_dir(target) / "metadata.json"
+    before = metadata.read_bytes()
 
     cases: list[tuple[dict[str, Any], str]] = [
         # 没有前缀 / 空 body / 未知前缀
@@ -192,7 +194,5 @@ async def test_invalid_specs_are_400_and_persist_nothing(probe: Probe) -> None:
         detail = failure.value.call.response.get("detail", "")
         assert fragment in detail, (overrides, detail)
 
-    # 非法请求不该在库里留下任何东西（校验发生在物化之前）
     assert (await http.list_wakes(all=True))["wakes"] == []
-    # 会话没被物化（草稿仍是草稿：没有 metadata）
-    assert not (probe.env.session_dir(target) / "metadata.json").exists()
+    assert metadata.read_bytes() == before

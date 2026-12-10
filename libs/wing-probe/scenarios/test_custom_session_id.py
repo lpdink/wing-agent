@@ -335,7 +335,7 @@ async def test_case_variant_ids_never_share_one_directory(probe: Probe) -> None:
     for session_id in expected:
         assert (probe.env.sessions_path / session_id).is_dir(), session_id
 
-    # 不变量 2：物化（第一条用户消息）之后，列表与回报的 id 集合一致。
+    # 不变量 2：首条用户消息为会话设置标题后，列表与回报的 ID 集合一致。
     session = await _driver(probe).attach(
         created["session_id"], workspace=probe.workspace
     )

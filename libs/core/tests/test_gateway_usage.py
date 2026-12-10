@@ -27,7 +27,6 @@ from _support import (
     seed_llm_call,
     seed_tool_call,
     seed_user_message,
-    sessions_root,
 )
 
 TODAY = date.today()
@@ -37,22 +36,6 @@ UNTIL = TODAY.isoformat()
 
 #: 线格式里 Row 的「非度量」键（其余键必须正好是 MEASURE_FIELDS 的全集）。
 ROW_EXTRA_KEYS = {"key", "label", "parent_session_id"}
-
-
-def _seed_disk_session(session_id: str) -> None:
-    """给会话一份磁盘 metadata（列表可见性需要它；不是物化时机的断言面）。"""
-    from wing.store import SessionMetadata
-    from wing.store.file import FileSessionStore
-
-    FileSessionStore(sessions_root()).save_metadata(
-        session_id,
-        SessionMetadata(
-            session_name="cold",
-            last_interaction=TODAY.isoformat(),
-            # 列表判据是「有 history **或** 带标签」：这个种子会话没有历史。
-            tags=["usage-probe"],
-        ),
-    )
 
 
 class TestUsageEndpoint:
@@ -72,12 +55,7 @@ class TestUsageEndpoint:
 
     @staticmethod
     def _seed_catalog(session_id: str, **fields: Any) -> None:
-        """登记目录行（血缘 / workspace / 模板的归属素材）。
-
-        生产写入走**物化**（第一条用户消息），这里直接写目录行——这些用例的主角是
-        聚合口径，不是物化时机（后者由 ``test_session_materialization.py`` 与
-        ``test_first_message_writes_the_session_catalog`` 钉住）。
-        """
+        """为用量聚合断言直接写入目录归属。"""
         record_session_created(session_id, **fields)
 
     def test_response_shape(self, client: TestClient) -> None:
@@ -269,15 +247,21 @@ class TestUsageEndpoint:
         assert response.status_code == 200
         assert [row["key"] for row in response.json()["rows"]] == ["shape-1"]
 
-    def test_empty_session_writes_no_catalog_row(self, client: TestClient) -> None:
-        """只建不用 = 零痕迹：目录行跟着**第一条用户消息**（物化）走。"""
+    def test_empty_session_writes_catalog_row(self, client: TestClient) -> None:
+        """空会话创建时登记目录。"""
         self._create(client, session_id="cat-0", workspace="/proj/x")
 
-        assert get_database().query("SELECT * FROM session_catalog") == []
+        rows = get_database().query("SELECT * FROM session_catalog")
+        assert len(rows) == 1
+        assert rows[0]["session_id"] == "cat-0"
+        assert rows[0]["workspace"] == "/proj/x"
 
-    def test_first_message_writes_the_session_catalog(self, client: TestClient) -> None:
-        """第一条用户消息 → 目录行（workspace / 模板 / 模型引用词）。"""
+    def test_first_message_preserves_the_session_catalog(
+        self, client: TestClient
+    ) -> None:
+        """首条用户消息不改写创建时的目录记录。"""
         self._create(client, session_id="cat-1", workspace="/proj/x")
+        before = get_database().query("SELECT * FROM session_catalog")
         sent = client.post(
             "/api/session/send", json={"session_id": "cat-1", "content": "hi"}
         )
@@ -286,6 +270,7 @@ class TestUsageEndpoint:
         rows = get_database().query("SELECT * FROM session_catalog")
         assert len(rows) == 1
         row = rows[0]
+        assert rows == before
         assert row["session_id"] == "cat-1"
         assert row["created_source"] == "create"
         assert row["workspace"] == "/proj/x"
@@ -331,8 +316,6 @@ class TestUsageEndpoint:
     def test_usage_does_not_hydrate_the_session(self, client: TestClient) -> None:
         """只读库：调端点不把已逐出的会话读回内存（``release`` 之后仍 inactive）。"""
         self._create(client, session_id="cold-1", tags=["usage-probe"])
-        # 让会话在盘上存在（本用例的主角是「读端点不水合」，不是物化时机）。
-        _seed_disk_session("cold-1")
         seed_llm_call("cold-1", local_time(YESTERDAY))
         assert (
             client.post(
