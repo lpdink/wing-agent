@@ -12,7 +12,7 @@ import pytest
 from _support import seed_messages
 from wing.db import get_database
 from wing.hooks import hooks
-from wing.session import AgentOverride, SessionManager
+from wing.session import AgentOverride, Session, SessionManager, TagMutation
 from wing.store import FileSessionStore, MemorySessionStore
 
 # ============================================================
@@ -119,6 +119,53 @@ class TestCreation:
             assert hooks.off("before_session_start", hook_inject)
 
     @pytest.mark.asyncio
+    async def test_creation_hook_cannot_reenter_initialization(
+        self, sm: SessionManager, root: Path
+    ) -> None:
+        attempts: list[str] = []
+
+        def reenter(session: Session, **_: object) -> None:
+            assert attempts == []
+            attempts.append(session.session_id)
+            with pytest.raises(RuntimeError, match="creation is already in progress"):
+                session.initialize_creation(
+                    parent_session_id="other-parent",
+                    tags=TagMutation(tags=["unexpected"]),
+                    agent_override=None,
+                    thinking=True,
+                )
+            session.set_title("Title from the original hook")
+
+        hooks.on("before_session_start")(reenter)
+        try:
+            session = sm.create_session(
+                parent_session_id="original-parent", thinking=False
+            )
+        finally:
+            assert hooks.off("before_session_start", reenter)
+
+        sid = session.session_id
+        assert attempts == [sid]
+        original = _raw(root, sid)
+        assert original["parent_session_id"] == "original-parent"
+        assert original["thinking"] is False
+        assert original["session_name"] == "Title from the original hook"
+        assert "tags" not in original
+
+        with pytest.raises(RuntimeError, match="or registered"):
+            session.initialize_creation(
+                parent_session_id="other-parent",
+                tags=TagMutation(tags=["unexpected"]),
+                agent_override=None,
+                thinking=True,
+            )
+        assert _raw(root, sid) == original
+        (row,) = _catalog_rows()
+        assert (
+            row["session_id"] == sid and row["parent_session_id"] == "original-parent"
+        )
+
+    @pytest.mark.asyncio
     async def test_explicit_actions_before_the_first_message_persist(
         self, sm: SessionManager, root: Path
     ) -> None:
@@ -205,6 +252,41 @@ class TestTheFirstMessage:
 
 
 class TestWriteFailures:
+    @pytest.mark.asyncio
+    async def test_detaching_in_creation_hook_prevents_commit(
+        self, sm: SessionManager, root: Path
+    ) -> None:
+        sid = "detached-during-create"
+        rejected: list[Session] = []
+
+        def detach(session: Session, **_: object) -> None:
+            session.set_title("Aborted title")
+            session.detach()
+            rejected.append(session)
+
+        hooks.on("before_session_start")(detach)
+        try:
+            with pytest.raises(RuntimeError, match="session detached during creation"):
+                sm.create_session(session_id=sid, parent_session_id="aborted-parent")
+        finally:
+            assert hooks.off("before_session_start", detach)
+
+        await sm.wait_teardowns()
+        (aborted,) = rejected
+        assert aborted.agent._worker.done()
+        assert sm.iter_sessions() == []
+        assert not (root / sid / "metadata.json").exists()
+        assert _catalog_rows() == []
+        with pytest.raises(LookupError):
+            _restart(root).resume_session(sid)
+
+        retry = sm.create_session(session_id=sid, parent_session_id="retry-parent")
+        assert retry is not aborted
+        assert _raw(root, sid)["parent_session_id"] == "retry-parent"
+        assert "session_name" not in _raw(root, sid)
+        (row,) = _catalog_rows()
+        assert row["session_id"] == sid and row["parent_session_id"] == "retry-parent"
+
     @pytest.mark.asyncio
     async def test_failed_create_can_retry(
         self, root: Path, monkeypatch: pytest.MonkeyPatch
