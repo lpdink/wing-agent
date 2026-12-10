@@ -83,6 +83,22 @@ impl ApiClientError {
     pub fn is_conflict(&self) -> bool {
         matches!(self, Self::Api { status: 409, .. })
     }
+
+    /// 隐式唤醒登记被防环拒绝（409 + 结构化 `error="wake_cycle"`）。
+    ///
+    /// `wing run` 缺省 notify 的新边会在 active 唤醒图上闭环（子会话给父传消息时
+    /// 反向订阅父的 done）。这不是投递失败：prompt 照发，只是不登记那条唤醒。
+    /// 判定走结构化 `error` 码，不嗅探 detail 文案（同 `is_session_archived`）。
+    pub fn is_wake_cycle(&self) -> bool {
+        matches!(
+            self,
+            Self::Api {
+                status: 409,
+                body: Some(body),
+                ..
+            } if body.error == "wake_cycle"
+        )
+    }
 }
 
 /// 从 reqwest::Response 中提取 ApiClientError::Api。
@@ -172,5 +188,15 @@ mod tests {
         assert!(!api_err(400).is_conflict());
         assert!(!api_err_with_body(503, "setup_mode").is_conflict());
         assert!(!ApiClientError::Connection("reset".into()).is_conflict());
+    }
+
+    #[test]
+    fn is_wake_cycle_requires_409_and_the_error_code() {
+        assert!(api_err_with_body(409, "wake_cycle").is_wake_cycle());
+        // 结构化码是唯一判据：裸 409（无 body）/ 别的码 / 别的状态码都不命中。
+        assert!(!api_err(409).is_wake_cycle());
+        assert!(!api_err_with_body(409, "conflict").is_wake_cycle());
+        assert!(!api_err_with_body(400, "wake_cycle").is_wake_cycle());
+        assert!(!ApiClientError::Connection("reset".into()).is_wake_cycle());
     }
 }

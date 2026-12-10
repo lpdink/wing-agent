@@ -1250,6 +1250,7 @@ mod tests {
                 spec: None,
                 prompt: None,
                 times: None,
+                cycle_guard: None,
             })
             .await
             .unwrap();
@@ -1271,6 +1272,30 @@ mod tests {
             }),
             "没设的字段不上 wire（缺省值由网关补齐）"
         );
+    }
+
+    #[tokio::test]
+    async fn create_wake_carries_the_cycle_guard_when_set() {
+        let server = MockGateway::start(vec![("/api/wake/create", 200, WAKE_INFO_BODY)]).await;
+        let client = GatewayClient::new(server.url.clone(), None).unwrap();
+
+        client
+            .create_wake(&WakeCreateRequest {
+                kind: "session".into(),
+                target_session_id: "parent".into(),
+                source_session_id: Some("child".into()),
+                on_events: None,
+                spec: None,
+                prompt: None,
+                times: None,
+                cycle_guard: Some(true),
+            })
+            .await
+            .unwrap();
+
+        let recorded = server.recorded();
+        let body: serde_json::Value = serde_json::from_str(&recorded[0].body).unwrap();
+        assert_eq!(body["cycle_guard"], true, "隐式登记的防环旗标要上 wire");
     }
 
     #[tokio::test]

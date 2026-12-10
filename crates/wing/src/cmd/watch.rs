@@ -23,7 +23,8 @@
 //! - `done` 信封送达即消耗一次 done 配额，配额归零 → 整条触发器终结（缺省配额 1）；
 //! - `ask` 唤醒**不**消耗配额（"一直帮我盯着它提问"），且永远立即送达；
 //! - 目标或源会话进归档区 → 触发器自动取消；
-//! - 不做防环：source == target 会被网关 400 拦下。
+//! - 不做防环（显式意图照单全收；`wing run` 的隐式 notify 另有防环）：
+//!   source == target 会被网关 400 拦下。
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -103,6 +104,8 @@ impl WatchArgs {
                 .filter(|value| !value.is_empty())
                 .map(str::to_string),
             times: self.times,
+            // `wing watch` 是显式订阅：不做防环（明确意图照单全收）。
+            cycle_guard: None,
         })
     }
 }

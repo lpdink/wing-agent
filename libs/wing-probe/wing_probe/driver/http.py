@@ -248,11 +248,13 @@ class DriverHttp(GatewayClient):
         spec: str | None = None,
         prompt: str | None = None,
         times: int | None = None,
+        cycle_guard: bool | None = None,
     ) -> dict:
         """``POST /api/wake/create``（注册唤醒触发器；响应 ``{wake: …}``）。
 
         只发非 ``None`` 的字段：wire 上「缺席」与「null」的语义不同（缺省值由网关补齐）。
-        校验失败（400）/ 会话不存在（404）由 ``DriverHttpError`` 带出。
+        校验失败（400）/ 会话不存在（404）/ 隐式登记闭环（409 ``wake_cycle``）由
+        ``DriverHttpError`` 带出。
         """
         body: dict[str, Any] = {"kind": kind, "target_session_id": target_session_id}
         optional = {
@@ -261,6 +263,7 @@ class DriverHttp(GatewayClient):
             "spec": spec,
             "prompt": prompt,
             "times": times,
+            "cycle_guard": cycle_guard,
         }
         body.update(
             {key: value for key, value in optional.items() if value is not None}

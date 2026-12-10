@@ -6,23 +6,27 @@ route handler 只做「参数校验 → 调 runtime.wake → 投影」。错误�
 
 - ``LookupError`` → 404（源 / 目标会话不存在或已归档；cancel 的 id 不存在）；
 - ``ValueError`` → 400（kind / spec / on_events / 自指 / times 组合非法）；
+- ``WakeCycleError`` → 409 ``wake_cycle``（隐式登记的防环，结构化错误码）；
 - ``WakeUnavailableError`` → 503（``wing.db`` 不可用，唤醒整体未武装）。
 """
 
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from starlette.responses import JSONResponse
 
 from wing.gateway.protocol import (
+    ErrorResponse,
     WakeCancelRequest,
     WakeCancelResponse,
     WakeCreateRequest,
     WakeCreateResponse,
     WakeListResponse,
+    error_response,
 )
 from wing.gateway.projection import build_wake_info
 from wing.gateway.routes._common import get_server
-from wing.wake import WakeUnavailableError
+from wing.wake import WakeCycleError, WakeUnavailableError
 
 router = APIRouter(tags=["wake"])
 
@@ -30,13 +34,19 @@ router = APIRouter(tags=["wake"])
 @router.post(
     "/api/wake/create",
     response_model=WakeCreateResponse,
+    responses={
+        409: {"model": ErrorResponse, "description": "隐式登记会闭环（wake_cycle）"}
+    },
     summary="注册一条唤醒触发器",
 )
-async def create_wake(body: WakeCreateRequest, request: Request) -> WakeCreateResponse:
+async def create_wake(
+    body: WakeCreateRequest, request: Request
+) -> WakeCreateResponse | JSONResponse:
     """注册唤醒：``session`` 型订阅 source 的事件，``timer`` 型按 spec 定时。
 
     创建期校验（不水合任何会话）：source / target 都必须可解析、不得自指，
-    ``--in/--at`` 类一次性 spec 不接受 ``times``。
+    ``--in/--at`` 类一次性 spec 不接受 ``times``。``cycle_guard=true``（隐式登记）
+    额外做防环：新边会闭环 → 409 ``wake_cycle``，不落库；显式创建不做防环。
     """
     server = get_server(request)
     try:
@@ -49,11 +59,14 @@ async def create_wake(body: WakeCreateRequest, request: Request) -> WakeCreateRe
             prompt=body.prompt,
             times=body.times,
             created_by="gateway",
+            cycle_guard=body.cycle_guard,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except WakeUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+    except WakeCycleError as exc:
+        return error_response(409, str(exc), error="wake_cycle")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return WakeCreateResponse(

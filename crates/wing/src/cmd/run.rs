@@ -25,6 +25,15 @@
 //! absent and no `--notify-to`) it is silently off — a root shell has nobody to
 //! notify.
 //!
+//! The **implicit** registration (target resolved from `WING_SESSION_ID`) is
+//! cycle-guarded: a child reporting back with `wing run -r <parent> -p "..."`
+//! would otherwise subscribe the parent's settle back to itself while the
+//! dispatch-time trigger (child settles → wake parent) is still armed — the two
+//! would wake each other forever. The gateway rejects such a registration
+//! (409 `wake_cycle`); the prompt is still delivered and the receipt says
+//! `notify: off (wake cycle: ...)`. Explicit intent — `--notify-to`, `wing
+//! watch`, `wing wake` — is never cycle-checked.
+//!
 //! # Sender attribution (inside an agent's shell)
 //!
 //! A `wing run` issued from a session reports the caller as `origin_session_id`
@@ -53,6 +62,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use serde::Serialize;
+use wing_api_client::ApiClientError;
 use wing_api_client::GatewayClient as GatewayApiClient;
 use wing_api_client::models::{AgentOverride, CreateSessionRequest, WakeCreateRequest};
 
@@ -92,7 +102,8 @@ struct RunOutput {
     /// 唤醒登记（成功时）；`None` = 没登记（见 `notify_off`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     notify: Option<NotifyOutput>,
-    /// 没登记的原因（`off (no parent session)` / `off (--no-notify)` / 失败文案）。
+    /// 没登记的原因（`off (no parent session)` / `off (--no-notify)` /
+    /// `off (wake cycle: ...)` / 失败文案）。
     #[serde(skip_serializing_if = "Option::is_none")]
     notify_off: Option<String>,
 }
@@ -110,8 +121,9 @@ struct NotifyOutput {
 /// notify 的决策（纯逻辑，单测覆盖）。
 #[derive(Debug, PartialEq, Eq)]
 enum NotifyPlan {
-    /// 要登记，目标会话是它。
-    Register(String),
+    /// 要登记，目标会话是它。`implicit` = 目标来自 `WING_SESSION_ID` 的缺省解析
+    /// （不是用户点名的 `--notify-to`）——只有这种登记带防环（`cycle_guard`）。
+    Register { target: String, implicit: bool },
     /// 不登记，原因是这一句（单行，进文本输出的 `notify:` 行）。
     Off(String),
 }
@@ -133,12 +145,32 @@ fn plan_notify(
         );
     }
     if let Some(target) = notify_to.map(str::trim).filter(|value| !value.is_empty()) {
-        return NotifyPlan::Register(target.to_string());
+        return NotifyPlan::Register {
+            target: target.to_string(),
+            implicit: false,
+        };
     }
     match parent.filter(|value| !value.is_empty()) {
-        Some(target) => NotifyPlan::Register(target.to_string()),
+        Some(target) => NotifyPlan::Register {
+            target: target.to_string(),
+            implicit: true,
+        },
         None => NotifyPlan::Off("off (no parent session)".to_string()),
     }
+}
+
+/// 登记失败 → `notify_off` 的一行（纯逻辑，单测覆盖）。
+///
+/// 防环拒绝（409 `wake_cycle`）是隐式登记的**预期结局**，不是事故：单说原因，
+/// 不与网络 / 校验失败混进同一句 "registration failed"。
+fn notify_failure_reason(error: &anyhow::Error) -> String {
+    if let Some(api) = error.downcast_ref::<ApiClientError>()
+        && api.is_wake_cycle()
+        && let ApiClientError::Api { detail, .. } = api
+    {
+        return format!("off (wake cycle: {detail})");
+    }
+    format!("off (registration failed: {error})")
 }
 
 /// Entry point for `wing run`.
@@ -255,13 +287,15 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         parent.as_deref(),
     ) {
         NotifyPlan::Off(reason) => (None, Some(reason)),
-        NotifyPlan::Register(target) => {
-            match register_notify(&http, &args, &session_id, &target).await {
+        NotifyPlan::Register { target, implicit } => {
+            match register_notify(&http, &args, &session_id, &target, implicit).await {
                 Ok((notify, created)) => {
                     created_by_us = created;
                     (Some(notify), None)
                 }
-                Err(e) => (None, Some(format!("off (registration failed: {e})"))),
+                // 防环拒绝是**预期结局**（子会话给父传消息时反向订阅会成环）：
+                // 单说原因，不混进"registration failed"的事故文案。prompt 照发。
+                Err(e) => (None, Some(notify_failure_reason(&e))),
             }
         }
     };
@@ -359,11 +393,15 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
 
 /// 注册唤醒登记（失败只回错误，由调用方降级为警告）。
 /// 注册唤醒；返回值里的 `bool` 是"本次新建"（`CreateWake.created`）。
+///
+/// `implicit` = 目标来自 env 缺省解析：只有这种登记带 `cycle_guard`（防环），
+/// 用户点名的 `--notify-to` 是显式意图，不做防环。
 async fn register_notify(
     http: &GatewayApiClient,
     args: &RunArgs,
     session_id: &str,
     target: &str,
+    implicit: bool,
 ) -> Result<(NotifyOutput, bool)> {
     let on_events = match args.notify_on.as_deref() {
         Some(raw) => Some(wake::parse_on_events(raw)?),
@@ -382,6 +420,7 @@ async fn register_notify(
             .filter(|value| !value.is_empty())
             .map(str::to_string),
         times: None,
+        cycle_guard: implicit.then_some(true),
     };
     let resp = http.create_wake(&request).await?;
     Ok((
@@ -442,20 +481,58 @@ fn print_text(output: &RunOutput) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use wing_api_client::models::ErrorResponse;
 
     #[test]
     fn notify_defaults_to_the_parent_session() {
+        // env 缺省解析 = 隐式登记（带防环）。
         assert_eq!(
             plan_notify(false, false, None, Some("parent-1")),
-            NotifyPlan::Register("parent-1".into())
+            NotifyPlan::Register {
+                target: "parent-1".into(),
+                implicit: true
+            }
         );
     }
 
     #[test]
     fn notify_to_wins_over_the_parent() {
+        // 用户点名的目标 = 显式意图（不带防环）。
         assert_eq!(
             plan_notify(false, false, Some("  other  "), Some("parent-1")),
-            NotifyPlan::Register("other".into())
+            NotifyPlan::Register {
+                target: "other".into(),
+                implicit: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_cycle_rejection_reads_as_an_expected_outcome() {
+        // 409 + wake_cycle：预期结局，单说原因（prompt 照发，不是事故）。
+        let cycle = ApiClientError::Api {
+            status: 409,
+            detail: "active wakes already lead child back to parent".into(),
+            body: Some(ErrorResponse {
+                error: "wake_cycle".into(),
+                detail: None,
+                session_id: None,
+                uuid: None,
+            }),
+        };
+        assert_eq!(
+            notify_failure_reason(&anyhow::Error::new(cycle)),
+            "off (wake cycle: active wakes already lead child back to parent)"
+        );
+        // 其余失败如实报（含无结构化码的裸 409——不嗅探状态码猜语义）。
+        let other = ApiClientError::Api {
+            status: 409,
+            detail: "conflict".into(),
+            body: None,
+        };
+        assert!(
+            notify_failure_reason(&anyhow::Error::new(other))
+                .starts_with("off (registration failed:")
         );
     }
 
@@ -477,7 +554,10 @@ mod tests {
         // 会话 id 合法地可含空格：env 读出的值原样当目标，不 trim。
         assert_eq!(
             plan_notify(false, false, None, Some("  ")),
-            NotifyPlan::Register("  ".into())
+            NotifyPlan::Register {
+                target: "  ".into(),
+                implicit: true
+            }
         );
     }
 
@@ -550,7 +630,10 @@ mod tests {
         // 所以重复登记是幂等的，`run` 照旧登记。
         assert_eq!(
             plan_notify(false, false, None, Some("parent-1")),
-            NotifyPlan::Register("parent-1".into())
+            NotifyPlan::Register {
+                target: "parent-1".into(),
+                implicit: true
+            }
         );
     }
 }
