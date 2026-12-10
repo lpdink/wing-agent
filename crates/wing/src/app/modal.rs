@@ -660,11 +660,13 @@ impl App {
             self.input.clear();
             return false;
         }
-        self.push_intent(AppIntent::InterruptSession);
-        self.show_toast(Toast::info(
-            "Interrupting agent...",
-            std::time::Duration::from_secs(2),
-        ));
+        if self.session_id().is_some() {
+            self.push_intent(AppIntent::InterruptSession);
+            self.show_toast(Toast::info(
+                "Interrupting agent...",
+                std::time::Duration::from_secs(2),
+            ));
+        }
         false
     }
 
@@ -865,7 +867,9 @@ impl App {
                 self.popup.level_view.enter(&id);
                 self.update_popup();
                 // 进入一层：光标落在当前会话那一行（不在本层则停在第一行）。
-                self.popup.active.reselect(&self.session_id);
+                if let Some(id) = self.view.session_id() {
+                    self.popup.active.reselect(id);
+                }
             }
             SessionLevelAction::Back => {
                 let Some(left) = self.popup.level_view.back() else {

@@ -10,9 +10,11 @@
 
 use tokio::sync::mpsc;
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use crate::app::draft::{DraftCreation, SessionView};
 use crate::app::intent::{AppIntent, FetchPayload, FetchResult, SendOutcome, SessionUpdate};
 use crate::app::settings::GatewaySaveReport;
 use crate::app::settings::InterfaceSaveReport;
@@ -21,6 +23,7 @@ use crate::app::settings::changed_leaf_paths;
 use crate::app::transport::Transport;
 use crate::app::transport::{GatewayEndpoint, Recovery};
 use crate::gateway::client::MessageWriteError;
+use crate::gateway::draft::DraftHttp;
 use crate::protocol::{ClientRequest, MediaRef};
 use crate::shared::pinning::{is_pinned, pin_tag_ops};
 use crate::tui::WingTerminal;
@@ -126,7 +129,7 @@ pub async fn execute_intent(
             // 结果属于 composer 而不是会话，`session_id` 只是 `FetchResult` 的形状要求。
             // 在飞闸门已在分派点认领（`claim_clipboard_read`）。
             let tx = fetch_tx.clone();
-            let session_id = app.session_id.clone();
+            let session_id = app.session_id().unwrap_or_default().to_owned();
             tokio::spawn(async move {
                 let result = crate::util::clipboard_paste::read_clipboard().await;
                 // 先开闸、再把回执送回去（成功或失败都开）：App 处理回执时闸门必须已经
@@ -145,9 +148,9 @@ pub async fn execute_intent(
             // 通用标签端点：加 `pin` / 删 `pin`，幂等——重复点击不会累积。
             // 目标状态 → 请求体的映射是纯函数（`pin_tag_ops`），有单测锚定：
             // 翻反了只会"点了没反应"（幂等 + 回读纠正），现场没有报错。
-            if let Some(t) = transport {
+            if let (Some(t), Some(session_id)) = (transport.as_ref(), app.session_id()) {
                 let http = t.http.clone();
-                let session_id = app.session_id.clone();
+                let session_id = session_id.to_owned();
                 let (add, remove) = pin_tag_ops(pinned);
                 match http.tag_session(&session_id, add, remove).await {
                     Ok(resp) => {
@@ -187,19 +190,32 @@ pub async fn execute_intent(
             request_id,
             images,
         } => {
-            dispatch_send_message(
-                app,
-                transport.as_ref(),
-                send_chain,
-                OutgoingMessage {
-                    session_id: app.session_id.clone(),
+            if app.subscription_target().is_none() {
+                send_from_draft(
+                    app,
+                    transport.as_ref(),
+                    send_chain,
                     content,
-                    tool_call_id,
                     request_id,
                     images,
-                },
-                fetch_tx.clone(),
-            );
+                    fetch_tx.clone(),
+                )
+                .await;
+            } else {
+                dispatch_send_message(
+                    app,
+                    transport.as_ref(),
+                    send_chain,
+                    OutgoingMessage {
+                        session_id: app.session_id().unwrap_or_default().to_owned(),
+                        content,
+                        tool_call_id,
+                        request_id,
+                        images,
+                    },
+                    fetch_tx.clone(),
+                );
+            }
         }
         AppIntent::CompressClipboardImage {
             target,
@@ -209,7 +225,7 @@ pub async fn execute_intent(
             let tx = fetch_tx.clone();
             // 结果属于 composer 而不是会话（`handle_fetch_result` 不看会话守卫），
             // 这里的 session_id 只是 `FetchResult` 的形状要求。
-            let session_id = app.session_id.clone();
+            let session_id = app.session_id().unwrap_or_default().to_owned();
             tokio::spawn(async move {
                 let result = compress_clipboard_image(bytes, options).await;
                 let _ = tx
@@ -221,7 +237,9 @@ pub async fn execute_intent(
             });
         }
         AppIntent::FetchInfo => {
-            let session_id = app.session_id.clone();
+            let Some(session_id) = app.session_id().map(str::to_owned) else {
+                return;
+            };
             let request_sid = session_id.clone();
             spawn_fetch(
                 transport.as_ref(),
@@ -245,7 +263,7 @@ pub async fn execute_intent(
         }
         AppIntent::FetchCommands => spawn_fetch(
             transport.as_ref(),
-            app.session_id.clone(),
+            app.session_id().unwrap_or_default().to_owned(),
             fetch_tx,
             "get commands",
             |http| async move { http.get_commands().await },
@@ -253,14 +271,16 @@ pub async fn execute_intent(
         ),
         AppIntent::FetchModels => spawn_fetch(
             transport.as_ref(),
-            app.session_id.clone(),
+            app.session_id().unwrap_or_default().to_owned(),
             fetch_tx,
             "get models",
             |http| async move { http.get_models().await },
             FetchPayload::Models,
         ),
         AppIntent::FetchBranches => {
-            let session_id = app.session_id.clone();
+            let Some(session_id) = app.session_id().map(str::to_owned) else {
+                return;
+            };
             let request_sid = session_id.clone();
             spawn_fetch(
                 transport.as_ref(),
@@ -273,16 +293,18 @@ pub async fn execute_intent(
         }
         AppIntent::FetchAgents => spawn_fetch(
             transport.as_ref(),
-            app.session_id.clone(),
+            app.session_id().unwrap_or_default().to_owned(),
             fetch_tx,
             "get agents",
             |http| async move { http.get_agents().await },
             FetchPayload::Agents,
         ),
         AppIntent::UpdateSession(update) => {
-            if let Some(t) = transport {
+            if app.subscription_target().is_none() {
+                update_draft(app, transport.as_ref(), update).await;
+            } else if let (Some(t), Some(id)) = (transport.as_ref(), app.session_id()) {
                 let req = wing_api_client::models::UpdateSessionRequest {
-                    session_id: app.session_id.clone(),
+                    session_id: id.to_owned(),
                     model_id: update.model_id.clone(),
                     agent: update.agent.clone(),
                     title: update.title.clone(),
@@ -305,31 +327,12 @@ pub async fn execute_intent(
                 }
             }
         }
-        AppIntent::CreateSession { workspace } => {
-            if let Some(t) = transport {
-                let old_session_id = app.subscription_target().to_owned();
-                let req = wing_api_client::models::CreateSessionRequest {
-                    workspace: workspace.clone(),
-                    // 血缘（软信号）：TUI 被 agent 拉起时（env 里有
-                    // `WING_SESSION_ID`），它创建的每个会话都记下创建者；
-                    // 用户自己的 shell 里没有这个变量 = 根会话。
-                    parent_session_id: crate::cmd::common::session_id_from_env(),
-                    ..Default::default()
-                };
-                match t.http.create_session(&req).await {
-                    Ok(resp) => {
-                        adopt_new_session(app, t, old_session_id, resp.session_id, Switch::Create)
-                            .await
-                    }
-                    Err(e) => report_switch_failure(app, Switch::Create, e),
-                }
-            }
-        }
+        AppIntent::NewDraft => new_draft(app, transport.as_ref()).await,
         AppIntent::ResumeSession {
             session_id: target_id,
         } => {
             if let Some(t) = transport {
-                let old_session_id = app.subscription_target().to_owned();
+                let old_session_id = app.subscription_target().map(str::to_owned);
                 match t.http.resume_session(&target_id).await {
                     Ok(resp) => {
                         adopt_new_session(app, t, old_session_id, resp.session_id, Switch::Resume)
@@ -340,12 +343,23 @@ pub async fn execute_intent(
             }
         }
         AppIntent::ForkSession { target_uuid } => {
-            if let Some(t) = transport.as_ref().filter(|_| app.user_input_ready()) {
-                let old_session_id = app.session_id.clone();
+            if app.subscription_target().is_none() {
+                report_no_session(app);
+                return;
+            }
+            if let Some(t) = transport.as_ref().filter(|_| app.user_input_ready())
+                && let Some(old_session_id) = app.session_id().map(str::to_owned)
+            {
                 match t.http.fork_session(&old_session_id, &target_uuid).await {
                     Ok(resp) => {
-                        adopt_new_session(app, t, old_session_id, resp.session_id, Switch::Fork)
-                            .await
+                        adopt_new_session(
+                            app,
+                            t,
+                            Some(old_session_id),
+                            resp.session_id,
+                            Switch::Fork,
+                        )
+                        .await
                     }
                     Err(e) => report_switch_failure(app, Switch::Fork, e),
                 }
@@ -355,24 +369,35 @@ pub async fn execute_intent(
             app.finish_sidebar_width_save(save_sidebar_width(width));
         }
         AppIntent::CompactSession { instruction } => {
+            let Some(id) = app.session_id() else {
+                app.finish_compaction();
+                report_no_session(app);
+                return;
+            };
             dispatch_compact(
                 transport.as_ref().map(|t| t.http.clone()),
-                app.session_id.clone(),
+                id.to_owned(),
                 instruction,
                 fetch_tx.clone(),
             )
             .await;
         }
         AppIntent::InterruptSession => {
-            if let Some(t) = transport
-                && let Err(e) = t.http.interrupt_session(&app.session_id).await
+            if let (Some(t), Some(id)) = (transport.as_ref(), app.session_id())
+                && let Err(e) = t.http.interrupt_session(id).await
             {
                 tracing::warn!("interrupt failed: {e}");
             }
         }
         AppIntent::RewindSession { target_uuid } => {
-            if let Some(t) = transport.as_ref().filter(|_| app.user_input_ready()) {
-                match t.http.rewind_session(&app.session_id, &target_uuid).await {
+            if app.subscription_target().is_none() {
+                report_no_session(app);
+                return;
+            }
+            if let Some(t) = transport.as_ref().filter(|_| app.user_input_ready())
+                && let Some(id) = app.session_id()
+            {
+                match t.http.rewind_session(id, &target_uuid).await {
                     Ok(_) => {
                         app.show_toast(Toast::info(
                             "Session rewound",
@@ -424,9 +449,13 @@ pub async fn execute_intent(
             }
         }
         AppIntent::ShowContextInfo => {
-            if let Some(t) = transport {
+            if app.subscription_target().is_none() && app.show_draft_details(false) {
+                return;
+            }
+            if let (Some(t), Some(session_id)) =
+                (transport.as_ref(), app.session_id().map(str::to_owned))
+            {
                 let http = t.http.clone();
-                let session_id = app.session_id.clone();
                 let tx = fetch_tx.clone();
                 let sid = session_id.clone();
                 tokio::spawn(async move {
@@ -465,9 +494,13 @@ pub async fn execute_intent(
             }
         }
         AppIntent::ShowSkillsInfo => {
-            if let Some(t) = transport {
+            if app.subscription_target().is_none() && app.show_draft_details(true) {
+                return;
+            }
+            if let (Some(t), Some(session_id)) =
+                (transport.as_ref(), app.session_id().map(str::to_owned))
+            {
                 let http = t.http.clone();
-                let session_id = app.session_id.clone();
                 let tx = fetch_tx.clone();
                 let sid = session_id.clone();
                 tokio::spawn(async move {
@@ -522,7 +555,7 @@ pub async fn execute_intent(
         AppIntent::FetchSettings | AppIntent::ReloadSettings => {
             if let Some(t) = transport {
                 let http = t.http.clone();
-                let session_id = app.session_id.clone();
+                let session_id = app.session_id().unwrap_or_default().to_owned();
                 let tx = fetch_tx.clone();
                 tokio::spawn(async move {
                     // schema 是静态目录、get 是当前文档：并发两个请求一次回齐
@@ -590,7 +623,7 @@ pub async fn execute_intent(
             if gateway_dirty {
                 if let Some(t) = transport.as_ref() {
                     let http = t.http.clone();
-                    let session_id = app.session_id.clone();
+                    let session_id = app.session_id().unwrap_or_default().to_owned();
                     let tx = fetch_tx.clone();
                     let request = wing_api_client::models::SettingsSetRequest {
                         base: Some(base),
@@ -629,11 +662,10 @@ pub async fn execute_intent(
 }
 
 /// Upload every attachment before handing the complete request to the writer.
-async fn deliver_user_message(
+async fn prepare_user_message(
     http: &wing_api_client::GatewayClient,
-    ws: &crate::gateway::RequestSender,
     message: &mut OutgoingMessage,
-) -> Result<(), MessageWriteError> {
+) -> Result<ClientRequest, MessageWriteError> {
     let media = if message.images.is_empty() {
         None
     } else {
@@ -647,7 +679,7 @@ async fn deliver_user_message(
                 })?,
         )
     };
-    ws.send_confirmed(ClientRequest {
+    Ok(ClientRequest {
         session_id: message.session_id.clone(),
         content: std::mem::take(&mut message.content),
         tool_call_id: message.tool_call_id.take(),
@@ -656,13 +688,20 @@ async fn deliver_user_message(
         // 人在 TUI 里打字：不声明来源（见 `protocol::client_request` 的字段文档）。
         origin_session_id: None,
     })
-    .await
-    .map_err(|error| match error {
-        MessageWriteError::Unsent(reason) => {
-            MessageWriteError::Unsent(format!("Send failed: {reason}"))
-        }
-        other => other,
-    })
+}
+
+async fn deliver_user_message(
+    ws: &crate::gateway::RequestSender,
+    request: ClientRequest,
+) -> Result<(), MessageWriteError> {
+    ws.send_confirmed(request)
+        .await
+        .map_err(|error| match error {
+            MessageWriteError::Unsent(reason) => {
+                MessageWriteError::Unsent(format!("Send failed: {reason}"))
+            }
+            other => other,
+        })
 }
 
 /// 一条待发消息的载荷：`SendMessage` 的字段 + 目标会话，总是整体传递（也把下面几个
@@ -703,7 +742,7 @@ pub(super) fn dispatch_session_list_watch(
     let token = token.to_owned();
     spawn_fetch_result(
         http.clone(),
-        app.session_id.clone(),
+        app.session_id().unwrap_or_default().to_owned(),
         fetch_tx,
         move |http| async move {
             http.subscribe_session_list(&client_id, generation, &token)
@@ -767,28 +806,247 @@ fn spawn_fetch_result<T, F, Fut>(
     });
 }
 
-/// 三个「换会话」意图（新建 / 恢复 / fork）的差别只在文案。
+pub(super) async fn resolve_draft(app: &mut App, transport: &Transport) -> anyhow::Result<()> {
+    if let Some(draft) = app.draft_mut().filter(|draft| draft.creation.is_none()) {
+        let request = draft.request.clone();
+        let agent = transport.draft_http.resolve(&request).await?;
+        app.apply_resolved_draft(request, agent);
+    }
+    Ok(())
+}
+
+pub(super) async fn new_draft(app: &mut App, transport: Option<&Transport>) {
+    let old_id = app.subscription_target().map(str::to_owned);
+    app.reset_to_draft();
+    if let Some(transport) = transport {
+        if let Some(id) = old_id
+            && let Err(error) = transport.http.unsubscribe(&id, &transport.client_id).await
+        {
+            tracing::warn!(session_id = %id, "unsubscribe failed: {error}");
+        }
+        if let Err(error) = resolve_draft(app, transport).await {
+            report_draft_error(app, "Resolve", &error);
+        }
+    }
+}
+
+pub(super) async fn update_draft(
+    app: &mut App,
+    transport: Option<&Transport>,
+    update: SessionUpdate,
+) {
+    let Some(draft) = app.draft_mut() else {
+        return;
+    };
+    if update.title.is_some() {
+        report_no_session(app);
+        return;
+    }
+    if draft.creation.is_some() {
+        report_draft_error(
+            app,
+            "Update",
+            "submit the first message again to finish opening the session",
+        );
+        return;
+    }
+    if let Some(workspace) = update.workspace {
+        draft.workspace = Some(workspace.clone());
+        app.status.workdir = Some(workspace);
+        app.refresh_title();
+        return;
+    }
+    let Some(transport) = transport else {
+        report_draft_error(app, "Update", "gateway disconnected");
+        return;
+    };
+    let request = draft.updated_request(&update);
+    match transport.draft_http.resolve(&request).await {
+        Ok(agent) => app.apply_resolved_draft(request, agent),
+        Err(error) => report_draft_error(app, "Resolve", error),
+    }
+}
+
+fn report_no_session(app: &mut App) {
+    app.show_toast(Toast::info(
+        "Send a message to start a session",
+        std::time::Duration::from_secs(3),
+    ));
+}
+
+fn report_draft_error(app: &mut App, action: &str, error: impl std::fmt::Display) {
+    app.show_toast(Toast::warning(
+        format!("{action} failed: {error}"),
+        std::time::Duration::from_secs(5),
+    ));
+}
+
+pub(super) async fn send_from_draft(
+    app: &mut App,
+    transport: Option<&Transport>,
+    send_chain: &mut Option<tokio::task::JoinHandle<()>>,
+    content: String,
+    request_id: String,
+    images: Vec<CompressedImage>,
+    fetch_tx: mpsc::Sender<FetchResult>,
+) {
+    let result = match transport.filter(|_| app.user_input_ready()) {
+        Some(transport) => activate_draft(app, transport)
+            .await
+            .map(|id| (id, transport)),
+        None => Err(anyhow::anyhow!("gateway disconnected")),
+    };
+    let (session_id, transport) = match result {
+        Ok(activated) => activated,
+        Err(error) => {
+            if let Some(submission) = app.chat.take_pending(&request_id) {
+                app.restore_draft(submission);
+            }
+            report_draft_error(app, "First message", format_args!("{error:#}"));
+            return;
+        }
+    };
+    app.track_local_send(&session_id, &request_id);
+    spawn_send_message(
+        transport,
+        send_chain,
+        OutgoingMessage {
+            session_id,
+            content,
+            tool_call_id: None,
+            request_id,
+            images,
+        },
+        fetch_tx,
+        app,
+    );
+}
+
+/// The intent loop awaits activation before draining another input or switch.
+async fn activate_draft(app: &mut App, transport: &Transport) -> anyhow::Result<String> {
+    use anyhow::Context;
+
+    if app
+        .draft_mut()
+        .is_some_and(|draft| draft.resolved.is_none())
+    {
+        resolve_draft(app, transport).await?;
+    }
+    let draft = app
+        .draft_mut()
+        .context("composer is already attached to a session")?;
+    let mut needs_resume = false;
+    let session_id = match &draft.creation {
+        Some(DraftCreation::Created(id)) => {
+            needs_resume = true;
+            id.clone()
+        }
+        requested => {
+            let first_attempt = requested.is_none();
+            let id = match requested {
+                Some(DraftCreation::Requested(id)) => id.clone(),
+                _ => format!(
+                    "{}-{}",
+                    chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+                    uuid::Uuid::new_v4().simple()
+                ),
+            };
+            let request = draft.create_request(id.clone());
+            // Create-or-adopt makes a retry after a lost response use the same ID.
+            draft.creation = Some(DraftCreation::Requested(id));
+            let response = transport
+                .draft_http
+                .create(&request, draft.request.thinking)
+                .await;
+            if first_attempt
+                && matches!(
+                    response.as_ref().map_err(Box::as_ref),
+                    Err(wing_api_client::ApiClientError::Api {
+                        status: 400 | 401 | 403 | 422,
+                        ..
+                    })
+                )
+            {
+                draft.creation = None;
+            }
+            let id = response.context("create session")?.session_id;
+            draft.creation = Some(DraftCreation::Created(id.clone()));
+            id
+        }
+    };
+    let subscribed = transport
+        .draft_http
+        .subscribe(&session_id, &transport.client_id)
+        .await;
+    if needs_resume && subscribed.as_ref().is_err_and(|error| error.is_not_found()) {
+        transport
+            .http
+            .resume_session(&session_id)
+            .await
+            .context("resume created session")?;
+        transport
+            .draft_http
+            .subscribe(&session_id, &transport.client_id)
+            .await
+            .context("subscribe to session")?;
+    } else {
+        subscribed.context("subscribe to session")?;
+    }
+    app.adopt_session_identity(session_id.clone());
+    app.view = SessionView::Session {
+        id: session_id.clone(),
+        first_send: Some(Arc::new(AtomicBool::new(true))),
+    };
+    app.await_session_snapshot(session_id.clone());
+    app.invalidate_session_cache();
+    Ok(session_id)
+}
+
+async fn send_first_message(
+    http: &DraftHttp,
+    request: &ClientRequest,
+) -> Result<(), MessageWriteError> {
+    use wing_api_client::ApiClientError;
+
+    match http.send(request).await {
+        Ok(response) if response.ok && response.request_id == request.request_id => Ok(()),
+        Ok(_) => Err(MessageWriteError::Uncertain(
+            "unexpected send acknowledgement".into(),
+        )),
+        Err(error)
+            if matches!(
+                error.as_ref(),
+                ApiClientError::Api {
+                    status: 400 | 401 | 403 | 404 | 409 | 422,
+                    ..
+                }
+            ) =>
+        {
+            Err(MessageWriteError::Unsent(format!("Send failed: {error}")))
+        }
+        Err(error) => Err(MessageWriteError::Uncertain(error.to_string())),
+    }
+}
+
+/// 恢复和 fork 共用会话订阅切换。
 #[derive(Clone, Copy)]
 pub(super) enum Switch {
-    Create,
     Resume,
     Fork,
 }
 
 impl Switch {
-    /// 日志里"发生过什么"（`session created`）。
+    /// 日志里的动作。
     fn log_message(self) -> &'static str {
         match self {
-            Self::Create => "session created",
             Self::Resume => "session resumed",
             Self::Fork => "session forked",
         }
     }
 
-    /// 失败 toast 里"哪个动作失败了"（`Create failed: …`）。
+    /// 失败 toast 里"哪个动作失败了"。
     fn action(self) -> &'static str {
         match self {
-            Self::Create => "Create",
             Self::Resume => "Resume",
             Self::Fork => "Fork",
         }
@@ -799,11 +1057,11 @@ impl Switch {
 pub(super) async fn adopt_new_session(
     app: &mut App,
     t: &Transport,
-    old_session_id: String,
+    old_session_id: Option<String>,
     new_sid: String,
     switch: Switch,
 ) {
-    if let Err(error) = t.switch_session(&old_session_id, &new_sid).await {
+    if let Err(error) = t.switch_session(old_session_id.as_deref(), &new_sid).await {
         report_switch_failure(app, switch, format_args!("{error:#}"));
         return;
     }
@@ -812,7 +1070,7 @@ pub(super) async fn adopt_new_session(
     // 压缩在飞的是**旧**会话（回执已认不到这个会话），本地标记跟着作废。
     app.finish_compaction();
     tracing::info!(
-        old = old_session_id,
+        old = ?old_session_id,
         new = new_sid,
         "{}",
         switch.log_message()
@@ -823,13 +1081,14 @@ pub(super) async fn recover_subscription(
     app: &mut App,
     transport: &Transport,
 ) -> anyhow::Result<Recovery> {
+    let Some(target) = app.subscription_target() else {
+        resolve_draft(app, transport).await?;
+        app.set_connected(true);
+        return Ok(Recovery::Draft);
+    };
     let replay = !app.recover_live_only;
     let (session_id, recovery) = transport
-        .recover_session_with_replay(
-            app.subscription_target(),
-            app.launch_workspace.as_deref(),
-            replay,
-        )
+        .recover_session_with_replay(target, app.launch_workspace.as_deref(), replay)
         .await?;
     app.recover_live_only = false;
     app.await_session_snapshot(session_id);
@@ -848,7 +1107,12 @@ pub(super) async fn request_session_snapshot(app: &mut App, transport: Option<&T
         ));
         return;
     };
-    let target = app.subscription_target().to_owned();
+    let Some(target) = app.subscription_target().map(str::to_owned) else {
+        if let Err(error) = resolve_draft(app, transport).await {
+            report_draft_error(app, "Resolve", &error);
+        }
+        return;
+    };
     let result = tokio::time::timeout(
         super::SESSION_SNAPSHOT_TIMEOUT,
         transport.http.subscribe(&target, &transport.client_id),
@@ -981,9 +1245,9 @@ pub(super) fn dispatch_send_message(
     message: OutgoingMessage,
     fetch_tx: mpsc::Sender<FetchResult>,
 ) {
-    let Some(transport) = transport
-        .filter(|_| app.user_input_ready() && app.subscription_target() == message.session_id)
-    else {
+    let Some(transport) = transport.filter(|_| {
+        app.user_input_ready() && app.subscription_target() == Some(message.session_id.as_str())
+    }) else {
         // A new socket can exist before recovery subscribes to the session.
         // Keep unsent input in the draft until the event stream is ready.
         // Gateway connection lost — nothing left the client, so the content
@@ -1001,7 +1265,7 @@ pub(super) fn dispatch_send_message(
         return;
     };
     app.track_local_send(&message.session_id, &message.request_id);
-    spawn_send_message(transport, send_chain, message, fetch_tx);
+    spawn_send_message(transport, send_chain, message, fetch_tx, app);
 }
 
 /// 把一条消息的发送挪进后台任务（[`dispatch_send_message`] 的「有连接」分支）。
@@ -1016,8 +1280,18 @@ fn spawn_send_message(
     send_chain: &mut Option<tokio::task::JoinHandle<()>>,
     mut message: OutgoingMessage,
     fetch_tx: mpsc::Sender<FetchResult>,
+    app: &App,
 ) {
     let http = transport.http.clone();
+    let first_send = match &app.view {
+        SessionView::Session {
+            id,
+            first_send: Some(first_send),
+        } if *id == message.session_id && message.tool_call_id.is_none() => {
+            Some((first_send.clone(), transport.draft_http.clone()))
+        }
+        _ => None,
+    };
     let ws = transport.ws.request_sender();
     let previous = send_chain.take();
     let handle = tokio::spawn(async move {
@@ -1026,7 +1300,20 @@ fn spawn_send_message(
             let _ = previous.await;
         }
         let directed = message.tool_call_id.is_some();
-        let outcome = match deliver_user_message(&http, &ws, &mut message).await {
+        let delivery = match prepare_user_message(&http, &mut message).await {
+            Ok(request) => match first_send {
+                Some((pending, http)) if pending.load(Ordering::Acquire) => {
+                    let result = send_first_message(&http, &request).await;
+                    if !matches!(result, Err(MessageWriteError::Unsent(_))) {
+                        pending.store(false, Ordering::Release);
+                    }
+                    result
+                }
+                _ => deliver_user_message(&ws, request).await,
+            },
+            Err(error) => Err(error),
+        };
+        let outcome = match delivery {
             Ok(()) if directed => return,
             Ok(()) => SendOutcome::Written,
             Err(MessageWriteError::Unsent(reason)) => SendOutcome::Unsent(reason),
@@ -1200,11 +1487,16 @@ mod tests {
             .await
             .unwrap();
         (
-            Transport {
-                client_id: ws.client_id().to_owned(),
+            Transport::new(
                 ws,
                 http,
-            },
+                &GatewayEndpoint {
+                    http_base: "http://127.0.0.1".into(),
+                    ws_url: String::new(),
+                    api_key: None,
+                },
+            )
+            .unwrap(),
             peer,
         )
     }

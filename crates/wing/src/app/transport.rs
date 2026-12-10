@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::gateway::GatewayClient;
+use crate::gateway::{GatewayClient, draft::DraftHttp};
 use wing_api_client::GatewayClient as GatewayApiClient;
 use wing_api_client::models::CreateSessionRequest;
 
@@ -25,6 +25,7 @@ pub struct Transport {
     pub ws: GatewayClient,
     /// HTTP API client for session lifecycle operations.
     pub http: GatewayApiClient,
+    pub(crate) draft_http: DraftHttp,
     /// Client ID from the WS handshake (used for subscribe/unsubscribe).
     pub client_id: String,
 }
@@ -32,6 +33,8 @@ pub struct Transport {
 /// 会话恢复的结局（调用方据此决定要不要给用户一句提示）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {
+    /// 草稿只需恢复连接和配置。
+    Draft,
     /// 原会话被 resume 回来了（正常重连）。
     Resumed,
     /// 原 id 在网关上已不存在（从未落盘的空白会话 / 被删）；起了一个新会话。
@@ -56,21 +59,40 @@ impl Recovery {
                 ),
                 Duration::from_secs(10),
             )),
-            Recovery::Resumed | Recovery::Fresh => None,
+            Recovery::Draft | Recovery::Resumed | Recovery::Fresh => None,
         }
     }
 }
 
 impl Transport {
+    pub(crate) fn new(
+        ws: GatewayClient,
+        http: GatewayApiClient,
+        endpoint: &GatewayEndpoint,
+    ) -> Result<Self> {
+        let client_id = ws.client_id().to_owned();
+        let draft_http = DraftHttp::new(&endpoint.http_base, endpoint.api_key.as_deref())?;
+        Ok(Self {
+            ws,
+            http,
+            draft_http,
+            client_id,
+        })
+    }
+
     /// Switch event subscription from an old session to a new one.
     ///
     /// Keep the old subscription until the new one succeeds.
-    pub async fn switch_session(&self, old_session_id: &str, new_session_id: &str) -> Result<()> {
+    pub async fn switch_session(
+        &self,
+        old_session_id: Option<&str>,
+        new_session_id: &str,
+    ) -> Result<()> {
         self.http
             .subscribe(new_session_id, &self.client_id)
             .await
             .context("subscribe new session failed")?;
-        if old_session_id != new_session_id
+        if let Some(old_session_id) = old_session_id.filter(|id| *id != new_session_id)
             && let Err(e) = self.http.unsubscribe(old_session_id, &self.client_id).await
         {
             tracing::warn!("unsubscribe old session failed: {e}");
@@ -103,18 +125,11 @@ pub async fn connect_transport(endpoint: &GatewayEndpoint) -> Result<Transport> 
         .await
         .context("WS connect failed")?;
 
-    // 2. Extract client_id from handshake.
-    let client_id = ws.client_id().to_string();
-
-    // 3. Create HTTP client.
+    // Create the HTTP client after the WS handshake.
     let http = GatewayApiClient::new(&endpoint.http_base, endpoint.api_key.as_deref())
         .context("failed to create HTTP client")?;
 
-    Ok(Transport {
-        ws,
-        http,
-        client_id,
-    })
+    Transport::new(ws, http, endpoint)
 }
 
 impl Transport {
@@ -128,7 +143,7 @@ impl Transport {
     /// A 404 from resume is permanent — the session was never persisted (blank
     /// TUI whose gateway restarted before the first user message) or vanished
     /// from disk. Retrying can never succeed, so instead we silently start a
-    /// fresh session over this same WebSocket, exactly like first launch.
+    /// fresh session over this same WebSocket, so the current TUI can continue.
     ///
     /// Any other failure (network error, 5xx) is transient: returned as `Err`
     /// for the caller to retry with backoff. The WebSocket itself stays

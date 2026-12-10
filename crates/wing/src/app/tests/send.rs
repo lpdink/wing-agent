@@ -78,6 +78,7 @@ struct FakeGateway {
     frames: Arc<Mutex<Vec<String>>>,
     events: broadcast::Sender<Message>,
     session_requests: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    request_paths: Arc<Mutex<Vec<String>>>,
     uploads: Arc<Mutex<Vec<Upload>>>,
     route: Arc<Mutex<UploadRoute>>,
 }
@@ -88,9 +89,22 @@ impl FakeGateway {
     }
 
     async fn start_with_replies(replies: SessionReplies) -> Self {
+        Self::start_with_session_handler(move |target, _| {
+            Some(replies.get(target).map_or_else(
+                || (500, r#"{"error":"unexpected endpoint"}"#.to_owned()),
+                |(status, payload)| (*status, (*payload).to_owned()),
+            ))
+        })
+        .await
+    }
+
+    async fn start_with_session_handler(
+        reply: impl Fn(&str, &serde_json::Value) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> Self {
         let frames: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let (events, _) = broadcast::channel::<Message>(16);
         let session_requests = Arc::new(Mutex::new(Vec::new()));
+        let request_paths = Arc::new(Mutex::new(Vec::new()));
         let uploads: Arc<Mutex<Vec<Upload>>> = Arc::new(Mutex::new(Vec::new()));
         let route = Arc::new(Mutex::new(UploadRoute::Ok));
 
@@ -142,18 +156,21 @@ impl FakeGateway {
             let uploads = Arc::clone(&uploads);
             let route = Arc::clone(&route);
             let session_requests = Arc::clone(&session_requests);
-            let replies = Arc::new(replies);
+            let request_paths = Arc::clone(&request_paths);
+            let reply = Arc::new(reply);
             tokio::spawn(async move {
                 while let Ok((mut stream, _)) = http_listener.accept().await {
                     let uploads = Arc::clone(&uploads);
                     let route = Arc::clone(&route);
                     let session_requests = Arc::clone(&session_requests);
-                    let replies = Arc::clone(&replies);
+                    let request_paths = Arc::clone(&request_paths);
+                    let reply = Arc::clone(&reply);
                     tokio::spawn(async move {
                         let Some((head, body)) = read_request(&mut stream).await else {
                             return;
                         };
                         let target = request_target(&head);
+                        request_paths.lock().unwrap().push(target.clone());
                         let upload = target.starts_with("/api/session/media?");
                         let (status, payload) = if upload {
                             let mut seen = uploads.lock().expect("uploads");
@@ -165,16 +182,16 @@ impl FakeGateway {
                             let route = route.lock().expect("route").clone();
                             upload_reply(&route, seen.len() - 1, body.len())
                         } else {
-                            let request = serde_json::from_slice(&body).unwrap_or_default();
+                            let request: serde_json::Value =
+                                serde_json::from_slice(&body).unwrap_or_default();
                             session_requests
                                 .lock()
                                 .unwrap()
-                                .push((target.clone(), request));
-                            let (status, payload) = replies
-                                .get(target.as_str())
-                                .copied()
-                                .unwrap_or((500, r#"{"error":"unexpected endpoint"}"#));
-                            (status, payload.to_string())
+                                .push((target.clone(), request.clone()));
+                            let Some(response) = reply(&target, &request) else {
+                                return;
+                            };
+                            response
                         };
                         if upload {
                             let wait = route.lock().expect("route").clone();
@@ -206,6 +223,7 @@ impl FakeGateway {
             frames,
             events,
             session_requests,
+            request_paths,
             uploads,
             route,
         }
@@ -572,7 +590,7 @@ fn assert_waits_for_target_snapshot(app: &mut crate::app::App, target: &str) {
     app.input.set_text("next message");
     app.input.insert_image(image(0x01, 10));
     app.handle_event(switch_snapshot("test-session"));
-    assert_eq!(app.session_id, "test-session");
+    assert_eq!(app.session_id(), Some("test-session"));
     assert!(!app.user_input_ready());
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.input.text(), "next message[Image #1 8×8 10B]");
@@ -583,7 +601,7 @@ fn assert_waits_for_target_snapshot(app: &mut crate::app::App, target: &str) {
     );
 
     app.handle_event(switch_snapshot(target));
-    assert_eq!(app.session_id, target);
+    assert_eq!(app.session_id(), Some(target));
     assert!(app.user_input_ready());
     app.handle_key(key(KeyCode::Enter));
     assert!(app.input.is_empty());
@@ -607,7 +625,7 @@ async fn an_explicit_switch_waits_for_the_target_snapshot_before_taking_input() 
     adopt_new_session(
         &mut app,
         &transport,
-        "test-session".into(),
+        Some("test-session".into()),
         "target".into(),
         Switch::Resume,
     )
@@ -652,13 +670,13 @@ async fn an_upload_failure_cannot_restore_the_old_draft_while_the_new_snapshot_i
     adopt_new_session(
         &mut app,
         &transport,
-        "test-session".into(),
+        Some("test-session".into()),
         "target".into(),
         Switch::Resume,
     )
     .await;
-    assert_eq!(app.subscription_target(), "target");
-    assert_eq!(app.session_id, "test-session");
+    assert_eq!(app.subscription_target(), Some("target"));
+    assert_eq!(app.session_id(), Some("test-session"));
     assert_eq!(app.chat.pending_len(), 1);
     app.input.set_text("target draft");
     app.handle_fetch_result(wait_for_receipt(&mut rx).await);
@@ -690,7 +708,7 @@ async fn a_rejected_subscription_keeps_the_current_session_usable() {
     adopt_new_session(
         &mut app,
         &transport,
-        "test-session".into(),
+        Some("test-session".into()),
         "target".into(),
         Switch::Resume,
     )
@@ -706,7 +724,7 @@ async fn a_rejected_subscription_keeps_the_current_session_usable() {
         &["/api/session/subscribe"]
     );
     app.handle_event(switch_snapshot("target"));
-    assert_eq!(app.session_id, "test-session");
+    assert_eq!(app.session_id(), Some("test-session"));
     assert!(app.user_input_ready());
     assert!(
         app.toast
@@ -751,7 +769,7 @@ async fn replacement_recovery_waits_for_the_new_session_snapshot() {
         let mut app = test_app();
         app.set_connected(false);
         let (target, recovery) = transport
-            .recover_session(app.subscription_target(), None)
+            .recover_session(app.subscription_target().unwrap(), None)
             .await
             .unwrap();
         assert_eq!(recovery, expected);
@@ -1111,7 +1129,7 @@ async fn expired_snapshot_uses_only_the_subscribed_target_and_can_retry() {
     adopt_new_session(
         &mut app,
         &transport,
-        "test-session".into(),
+        Some("test-session".into()),
         "target".into(),
         Switch::Resume,
     )
@@ -1126,14 +1144,14 @@ async fn expired_snapshot_uses_only_the_subscribed_target_and_can_retry() {
     assert!(app.drain_intents().is_empty());
 
     app.expire_session_snapshot(deadline);
-    assert_eq!(app.session_id, "target");
+    assert_eq!(app.session_id(), Some("target"));
     assert!(app.user_input_ready());
     assert!(app.snapshot_deadline().is_none());
     assert!(
         matches!(app.chat.cells.as_slice(), [cell] if matches!(cell.cell(), ChatCell::WarningMessage(text) if text.contains("/sync")))
     );
     app.handle_event(switch_snapshot("test-session"));
-    assert_eq!(app.session_id, "target");
+    assert_eq!(app.session_id(), Some("target"));
     app.handle_key(key(KeyCode::Enter));
     let Some(AppIntent::SendMessage {
         content,
@@ -1258,16 +1276,17 @@ async fn oversized_initial_snapshot_reconnects_live_only_and_sync_requests_repla
     )
     .await
     .unwrap();
-    let mut first = Transport {
-        client_id: ws.client_id().into(),
+    let mut first = Transport::new(
         ws,
-        http: wing_api_client::GatewayClient::new(&gateway.http_base, None).unwrap(),
-    };
+        wing_api_client::GatewayClient::new(&gateway.http_base, None).unwrap(),
+        &gateway.endpoint(),
+    )
+    .unwrap();
     let mut app = test_app();
     adopt_new_session(
         &mut app,
         &first,
-        "test-session".into(),
+        Some("test-session".into()),
         "target".into(),
         Switch::Resume,
     )
@@ -1292,12 +1311,12 @@ async fn oversized_initial_snapshot_reconnects_live_only_and_sync_requests_repla
     ));
     app.note_connection_lost(first.ws.close_reason());
     drop(first);
-    assert_eq!(app.session_id, "test-session");
+    assert_eq!(app.session_id(), Some("test-session"));
     assert!(!app.user_input_ready());
 
     let mut second = connect(&gateway).await;
     recover_subscription(&mut app, &second).await.unwrap();
-    assert_eq!(app.session_id, "target");
+    assert_eq!(app.session_id(), Some("target"));
     assert!(app.user_input_ready());
     assert!(app.history_incomplete);
     {
@@ -1357,11 +1376,12 @@ async fn connect_with_backpressure(gateway: &FakeGateway) -> (Transport, tokio::
     let ws = GatewayClient::from_websocket(socket, Limits::default())
         .await
         .unwrap();
-    let transport = Transport {
-        http: wing_api_client::GatewayClient::new(&gateway.http_base, None).unwrap(),
-        client_id: ws.client_id().to_owned(),
+    let transport = Transport::new(
         ws,
-    };
+        wing_api_client::GatewayClient::new(&gateway.http_base, None).unwrap(),
+        &gateway.endpoint(),
+    )
+    .unwrap();
     (transport, peer.into_inner())
 }
 
@@ -1558,8 +1578,8 @@ async fn a_rejected_live_only_subscription_keeps_the_send_gate_closed() {
     assert!(!app.user_input_ready());
     assert!(app.snapshot_deadline().is_none());
     assert!(app.recover_live_only);
-    assert_eq!(app.session_id, "test-session");
-    assert_eq!(app.subscription_target(), "target");
+    assert_eq!(app.session_id(), Some("test-session"));
+    assert_eq!(app.subscription_target(), Some("target"));
     assert_eq!(
         gateway.session_requests.lock().unwrap().last().unwrap().1,
         serde_json::json!({"session_id": "target", "replay": false})
@@ -1592,4 +1612,407 @@ async fn a_connected_socket_does_not_bypass_the_snapshot_send_gate() {
             .contains("waiting for session sync")
     );
     assert_restore_is_pure(&mut app);
+}
+
+const DRAFT_RESOLVE: &str = include_str!("../../../tests/fixtures/draft_resolve.json");
+
+fn draft_app() -> crate::app::App {
+    crate::app::App::with_images(
+        None,
+        crate::config::AppConfig::default(),
+        Some("/launch".into()),
+        crate::app::images::Images::disabled(),
+    )
+}
+
+async fn submit_first_message(
+    app: &mut crate::app::App,
+    transport: &Transport,
+    chain: &mut Option<tokio::task::JoinHandle<()>>,
+) -> (String, mpsc::Receiver<FetchResult>) {
+    use crate::app::{AppIntent, runner::send_from_draft};
+
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
+    let (id, content, images) = app
+        .drain_intents()
+        .into_iter()
+        .find_map(|intent| match intent {
+            AppIntent::SendMessage {
+                request_id,
+                content,
+                images,
+                ..
+            } => Some((request_id, content, images)),
+            _ => None,
+        })
+        .expect("submitting the composer queues a send");
+    let (tx, rx) = mpsc::channel(8);
+    send_from_draft(app, Some(transport), chain, content, id.clone(), images, tx).await;
+    (id, rx)
+}
+
+#[tokio::test]
+async fn draft_edits_render_the_resolved_config_and_reconnect_without_a_session() {
+    use crate::app::transport::Recovery;
+    use crate::app::{
+        AppIntent,
+        runner::{recover_subscription, update_draft},
+    };
+    use ratatui::{Terminal, backend::TestBackend};
+    use serde_json::json;
+
+    let gateway = FakeGateway::start_with_session_handler(|target, request| {
+        assert_eq!(target, "/api/agent/resolve");
+        if request["template"] == "invalid" {
+            return Some((
+                400,
+                r#"{"error":"bad_request","detail":"invalid fixture template"}"#.into(),
+            ));
+        }
+        let mut resolved: serde_json::Value = serde_json::from_str(DRAFT_RESOLVE).unwrap();
+        if let Some(template) = request["template"].as_str() {
+            resolved["template_name"] = json!(template);
+        }
+        if let Some(id) = request["agent"]["model_id"].as_str() {
+            resolved["model"] = json!("second-model-call");
+            resolved["model_id"] = json!(id);
+            resolved["model_display_name"] = json!("Resolved Second Model");
+            resolved["provider_name"] = json!("second-provider");
+        }
+        if let Some(thinking) = request["thinking"].as_bool() {
+            resolved["thinking"] = json!(thinking);
+        }
+        if let Some(effort) = request["agent"]["effort"].as_str() {
+            resolved["reasoning_effort"] = json!(effort);
+        }
+        Some((200, resolved.to_string()))
+    })
+    .await;
+    let transport = connect(&gateway).await;
+    let mut app = crate::app::new_draft_app(
+        &transport,
+        crate::config::AppConfig::default(),
+        Some("/launch".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(app.session_id(), None);
+    assert_eq!(app.subscription_target(), None);
+    assert_eq!(app.status.context_window_tokens, 200_000);
+
+    for command in [
+        "/agents draft-alt",
+        "/think off",
+        "/think high",
+        "/agents invalid",
+    ] {
+        assert!(app.try_frontend_command(command));
+        let update = app
+            .drain_intents()
+            .into_iter()
+            .find_map(|intent| match intent {
+                AppIntent::UpdateSession(update) => Some(update),
+                _ => None,
+            })
+            .unwrap();
+        update_draft(&mut app, Some(&transport), update).await;
+    }
+    assert!(
+        app.toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("invalid fixture template")
+    );
+    let AppIntent::UpdateSession(update) = AppIntent::set_model("second-id".into()) else {
+        unreachable!()
+    };
+    update_draft(&mut app, Some(&transport), update).await;
+    app.input.set_text("Keep this during reconnect");
+    app.set_connected(false);
+    let replacement = connect(&gateway).await;
+    assert_eq!(
+        recover_subscription(&mut app, &replacement).await.unwrap(),
+        Recovery::Draft
+    );
+    assert_eq!(app.subscription_target(), None);
+    assert!(app.user_input_ready());
+    assert_eq!(app.input.text(), "Keep this during reconnect");
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 38)).unwrap();
+    draw(&mut app, &mut terminal);
+    let screen = frame_text(terminal.backend().buffer());
+    for label in [
+        "Resolved Second Model",
+        "second-provider",
+        "think:high",
+        "draft-alt",
+    ] {
+        assert!(screen.contains(label), "missing {label:?} in {screen}");
+    }
+    assert!(app.geometry.status_regions().session_id.is_none());
+    let requests = gateway.session_requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|(path, _)| path == "/api/agent/resolve")
+    );
+    assert_eq!(requests.iter().map(|(_, request)| request).collect::<Vec<_>>(), [
+        json!({}), json!({"template":"draft-alt"}), json!({"template":"draft-alt","thinking":false}),
+        json!({"template":"draft-alt","thinking":true,"agent":{"effort":"high"}}), json!({"template":"invalid"}),
+        json!({"template":"draft-alt","thinking":true,"agent":{"effort":"high","model_id":"second-id"}}),
+        json!({"template":"draft-alt","thinking":true,"agent":{"effort":"high","model_id":"second-id"}}),
+    ].iter().collect::<Vec<_>>());
+}
+
+fn successful_draft_reply(target: &str, request: &serde_json::Value) -> Option<(u16, String)> {
+    use serde_json::json;
+
+    let body = match target {
+        "/api/agent/resolve" => DRAFT_RESOLVE.to_owned(),
+        "/api/session/create" => json!({"session_id":request["session_id"], "template_name":"draft-default", "backend":"file"}).to_string(),
+        "/api/session/subscribe" | "/api/session/unsubscribe" => json!({"ok":true}).to_string(),
+        "/api/session/send" => json!({"ok":true, "request_id":request["request_id"]}).to_string(),
+        _ => panic!("unexpected request {target}"),
+    };
+    Some((200, body))
+}
+
+#[tokio::test]
+async fn draft_submits_once_with_replay_then_uploads_and_returns_to_draft() {
+    use crate::app::{
+        AppIntent,
+        runner::{new_draft, resolve_draft, update_draft},
+    };
+    use crossterm::event::KeyCode;
+    use serde_json::json;
+
+    let gateway = FakeGateway::start_with_session_handler(successful_draft_reply).await;
+    let transport = connect(&gateway).await;
+    let mut app = draft_app();
+    resolve_draft(&mut app, &transport).await.unwrap();
+    for intent in [
+        AppIntent::set_thinking(false, Some("high".into())),
+        AppIntent::set_workdir("/other".into()),
+    ] {
+        let AppIntent::UpdateSession(update) = intent else {
+            unreachable!()
+        };
+        update_draft(&mut app, Some(&transport), update).await;
+    }
+    assert!(
+        gateway
+            .session_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _)| path == "/api/agent/resolve")
+    );
+    app.input.set_text("first message");
+    app.input.insert_image(image(0xAB, 32));
+    let mut chain = None;
+    let (request_id, mut rx) = submit_first_message(&mut app, &transport, &mut chain).await;
+    let id = app.session_id().unwrap().to_owned();
+    assert_eq!(app.subscription_target(), Some(id.as_str()));
+    app.input.set_text("second message");
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.input.text(), "second message");
+    assert!(
+        !app.drain_intents()
+            .iter()
+            .any(|intent| matches!(intent, AppIntent::SendMessage { .. }))
+    );
+    app.handle_event(switch_snapshot(&id));
+    assert!(
+        app.chat.pending_submission(&request_id).is_some(),
+        "replay preserves the optimistic submission"
+    );
+    apply_written_receipt(&mut app, &mut rx).await;
+    chain.take().unwrap().await.unwrap();
+    assert!(gateway.frames().is_empty());
+    {
+        let requests = gateway.session_requests.lock().unwrap();
+        assert_eq!(requests[2].0, "/api/session/create");
+        let create = &requests[2].1;
+        assert_eq!(create["session_id"], id);
+        assert_eq!(create["template_name"], "draft-default");
+        assert_eq!(create["workspace"], "/other");
+        assert_eq!(create["agent"], json!({"effort":"high"}));
+        assert_eq!(create["thinking"], false);
+        assert_eq!(
+            requests[3],
+            (
+                "/api/session/subscribe".into(),
+                json!({"session_id":id,"replay":true})
+            )
+        );
+        let send = &requests[4].1;
+        assert_eq!(requests[4].0, "/api/session/send");
+        assert_eq!(send["request_id"], request_id);
+        assert_eq!(send["session_id"], id);
+        assert_eq!(send["content"], "first message");
+        assert_eq!(send["media"][0]["bytes"], 32);
+        assert_eq!(gateway.uploads()[0].body, vec![0xAB; 32]);
+        assert_eq!(
+            gateway.request_paths.lock().unwrap()[2..],
+            [
+                "/api/session/create".to_string(),
+                "/api/session/subscribe".to_string(),
+                format!("/api/session/media?session_id={id}"),
+                "/api/session/send".to_string(),
+            ]
+        );
+    }
+
+    assert!(app.try_frontend_command("/new"));
+    assert!(
+        app.drain_intents()
+            .iter()
+            .any(|intent| matches!(intent, AppIntent::NewDraft))
+    );
+    new_draft(&mut app, Some(&transport)).await;
+    app.handle_event(switch_snapshot(&id));
+    assert_eq!(app.session_id(), None);
+    assert_eq!(app.subscription_target(), None);
+    assert_eq!(app.status.workdir.as_deref(), Some("/launch"));
+    assert!(app.status.thinking);
+    assert!(app.chat.pending_submission(&request_id).is_none());
+    let requests = gateway.session_requests.lock().unwrap();
+    assert_eq!(
+        requests[5],
+        ("/api/session/unsubscribe".into(), json!({"session_id":id}))
+    );
+    assert_eq!(requests[6], ("/api/agent/resolve".into(), json!({})));
+    assert_eq!(requests.len(), 7);
+}
+
+#[tokio::test]
+async fn retry_reuses_the_draft_id_after_a_lost_create_response_and_failed_subscription() {
+    use crate::app::runner::resolve_draft;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let lose_create = AtomicBool::new(true);
+    let reject_subscription = AtomicBool::new(true);
+    let gateway = FakeGateway::start_with_session_handler(move |target, request| {
+        if target == "/api/session/create" && lose_create.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        if target == "/api/session/subscribe" && reject_subscription.swap(false, Ordering::SeqCst) {
+            return Some((
+                500,
+                r#"{"error":"internal_error","detail":"subscribe once failed"}"#.into(),
+            ));
+        }
+        successful_draft_reply(target, request)
+    })
+    .await;
+    let transport = connect(&gateway).await;
+    let mut app = draft_app();
+    resolve_draft(&mut app, &transport).await.unwrap();
+    let mut chain = None;
+    app.input.set_text("retry me");
+    app.input.insert_image(image(0xCD, 16));
+    for _ in 0..2 {
+        let (_, mut receipt) = submit_first_message(&mut app, &transport, &mut chain).await;
+        assert!(receipt.recv().await.is_none());
+        assert!(app.session_id().is_none());
+        assert!(chain.is_none());
+        assert!(gateway.frames().is_empty());
+        assert!(gateway.uploads().is_empty());
+        assert!(app.input.text().contains("retry me"));
+        assert!(app.input.text().contains("Image #1"));
+    }
+    let (_, mut receipt) = submit_first_message(&mut app, &transport, &mut chain).await;
+    apply_written_receipt(&mut app, &mut receipt).await;
+    chain.take().unwrap().await.unwrap();
+    let requests = gateway.session_requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/api/agent/resolve",
+            "/api/session/create",
+            "/api/session/create",
+            "/api/session/subscribe",
+            "/api/session/subscribe",
+            "/api/session/send",
+        ]
+    );
+    let id = app.session_id().unwrap();
+    assert_eq!(requests[1].1, requests[2].1);
+    for (_, body) in &requests[1..] {
+        assert_eq!(body["session_id"], id);
+    }
+    assert_eq!(requests[5].1["content"], "retry me");
+    assert_eq!(gateway.uploads()[0].body, vec![0xCD; 16]);
+}
+
+#[tokio::test]
+async fn first_upload_failure_retries_http_in_the_created_session_then_uses_live_sends() {
+    use crate::app::runner::{OutgoingMessage, dispatch_send_message, resolve_draft};
+
+    let gateway = FakeGateway::start_with_session_handler(successful_draft_reply).await;
+    gateway.fail_uploads_after(
+        0,
+        400,
+        r#"{"error":"bad_media","detail":"temporary fixture failure"}"#,
+    );
+    let transport = connect(&gateway).await;
+    let mut app = draft_app();
+    resolve_draft(&mut app, &transport).await.unwrap();
+    app.input.set_text("send after uploading");
+    app.input.insert_image(image(0xEF, 16));
+    let mut chain = None;
+    let (_, mut receipt) = submit_first_message(&mut app, &transport, &mut chain).await;
+    let session_id = app.session_id().unwrap().to_owned();
+    app.handle_event(switch_snapshot(&session_id));
+    app.handle_fetch_result(wait_for_receipt(&mut receipt).await);
+    assert!(app.input.text().contains("send after uploading"));
+    assert!(app.input.text().contains("Image #1"));
+    assert!(gateway.frames().is_empty());
+    assert_eq!(gateway.session_requests.lock().unwrap().len(), 3);
+
+    *gateway.route.lock().unwrap() = UploadRoute::Ok;
+    for content in ["send after uploading", "next message"] {
+        app.input.set_text(content);
+        if content == "send after uploading" {
+            app.input.insert_image(image(0xEF, 16));
+        }
+        app.handle_key(key(crossterm::event::KeyCode::Enter));
+        let intent = app
+            .drain_intents()
+            .into_iter()
+            .find_map(|intent| match intent {
+                crate::app::AppIntent::SendMessage {
+                    request_id,
+                    content,
+                    images,
+                    tool_call_id,
+                } => Some(OutgoingMessage {
+                    session_id: session_id.clone(),
+                    content,
+                    images,
+                    request_id,
+                    tool_call_id,
+                }),
+                _ => None,
+            })
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        dispatch_send_message(&mut app, Some(&transport), &mut chain, intent, tx);
+        apply_written_receipt(&mut app, &mut rx).await;
+    }
+    chain.take().unwrap().await.unwrap();
+    let frame: serde_json::Value =
+        serde_json::from_str(&wait_for_frames(&gateway, 1).await[0]).unwrap();
+    assert_eq!(frame["content"], "next message");
+    assert_eq!(frame["session_id"], session_id);
+    let requests = gateway.session_requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].0, "/api/session/send");
+    assert_eq!(requests[3].1["content"], "send after uploading");
+    assert_eq!(requests[3].1["media"][0]["bytes"], 16);
+    assert_eq!(gateway.uploads().len(), 2);
 }

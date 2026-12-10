@@ -1,0 +1,16 @@
+{
+  "template_name": "draft-default",
+  "model": "draft-model-call",
+  "model_id": "draft-model-id",
+  "provider_name": "draft-provider",
+  "model_display_name": "Resolved Draft Model",
+  "api_url": "http://provider.invalid/v1",
+  "thinking": true,
+  "reasoning_effort": "medium",
+  "yolo": false,
+  "tools": ["Read"],
+  "context_window_tokens": 200000,
+  "keep_recent_tokens": 30000,
+  "system_prompt": "Fixture system prompt",
+  "skills_info": "Fixture skills"
+}

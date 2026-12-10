@@ -207,7 +207,7 @@ fn test_model_command_opens_panel_instead_of_direct_switch() {
 // ── /model panel (4.7) ──────────────────────────────────────
 
 fn feed_models(app: &mut App, providers: Vec<wing_api_client::models::ProviderModels>) {
-    let session_id = app.session_id.clone();
+    let session_id = app.session_id().unwrap().to_owned();
     app.handle_fetch_result(crate::app::intent::FetchResult {
         session_id,
         payload: crate::app::intent::FetchPayload::Models(
@@ -438,7 +438,7 @@ fn fetched_commands_keep_wire_defaults_and_local_completions() {
     }))
     .unwrap();
     app.handle_fetch_result(FetchResult {
-        session_id: app.session_id.clone(),
+        session_id: app.session_id().unwrap().to_owned(),
         payload: FetchPayload::Commands(response),
     });
     let cached: &[crate::protocol::CommandInfo] = &app.popup.cache.commands;
@@ -546,7 +546,7 @@ fn test_stale_fetch_results_are_discarded() {
     );
 
     app.handle_fetch_result(FetchResult {
-        session_id: app.session_id.clone(),
+        session_id: app.session_id().unwrap().to_owned(),
         payload: FetchPayload::Toast {
             message: "hello".into(),
             is_error: false,
@@ -580,7 +580,7 @@ fn feed_info_full(
     use wing_api_client::models::ContextStatsInfo;
     use wing_api_client::models::SessionInfoResponse;
 
-    let session_id = app.session_id.clone();
+    let session_id = app.session_id().unwrap().to_owned();
     app.handle_fetch_result(FetchResult {
         session_id,
         payload: FetchPayload::Info(Box::new(SessionInfoResponse {
@@ -1280,7 +1280,7 @@ mod session_list {
     fn test_entering_puts_the_cursor_on_the_current_session_row() {
         // 当前会话是 boss 的一个子会话：进层后光标应当落在它那一行。
         let mut app = app();
-        app.session_id = "kid-07".into();
+        app.view = crate::app::draft::SessionView::session("kid-07".into());
         feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         app.update_popup_from_input();
@@ -1291,7 +1291,7 @@ mod session_list {
     #[test]
     fn test_the_current_session_marks_its_row_and_its_root_ancestor() {
         let mut app = app();
-        app.session_id = "kid-07".into();
+        app.view = crate::app::draft::SessionView::session("kid-07".into());
         feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         let rows = {

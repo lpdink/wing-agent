@@ -1119,7 +1119,7 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
         .ok()
         .map(|p| p.to_string_lossy().to_string());
 
-    // HTTP client（预检与后面的建会话共用同一个；构造位置就在预检之前）。
+    // HTTP client（预检与会话期间共用）。
     let http = GatewayApiClient::new(http_base.clone(), api_key_ref)
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
@@ -1181,58 +1181,24 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
             )
         })?;
 
-    let client_id = gateway.client_id().to_string();
-    tracing::info!(client_id = %client_id, "WS connected");
+    tracing::info!(client_id = %gateway.client_id(), "WS connected");
 
-    // 2. HTTP create session.
-    // 血缘：TUI 自己也是被启动的进程——env 里有 `WING_SESSION_ID`（被 agent 拉起，
-    // 例如让用户接手对话）就记下创建者；用户自己的 shell 里没有这个变量 = 根会话。
-    // 与 `/new` / stdio / acp 同一口径。
-    let create_req = wing_api_client::models::CreateSessionRequest {
-        workspace: workspace.clone(),
-        parent_session_id: common::session_id_from_env(),
-        ..Default::default()
+    let endpoint = crate::app::transport::GatewayEndpoint {
+        ws_url,
+        http_base: http_base.clone(),
+        api_key: api_key.clone(),
     };
-    let session = http
-        .create_session(&create_req)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to create session: {e}"))?;
-
-    let session_id = session.session_id.clone();
-    tracing::info!(session_id = %session_id, "session created");
-
-    // 3. HTTP subscribe.
-    http.subscribe(&session_id, &client_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to subscribe to session: {e}"))?;
-
-    tracing::info!("subscribed to session, entering TUI");
+    let transport = Transport::new(gateway, http, &endpoint)?;
+    let preset = config.colors.preset;
+    let app = crate::app::new_draft_app(&transport, config, workspace).await?;
 
     // Initialize terminal（会话已在向导段开启；这里是第二段，只写进入序列）。
-    let mut terminal = tui::init_terminal(config.colors.preset)?;
+    let mut terminal = tui::init_terminal(preset)?;
 
     // Set up panic hook to restore terminal on panic (see `install_panic_hook`).
     install_panic_hook();
 
-    // Run the app.
-    let transport = Transport {
-        ws: gateway,
-        http,
-        client_id,
-    };
-    let result = run_app(
-        &mut terminal,
-        transport,
-        session_id,
-        crate::app::transport::GatewayEndpoint {
-            ws_url,
-            http_base: http_base.clone(),
-            api_key: api_key.clone(),
-        },
-        config,
-        workspace,
-    )
-    .await;
+    let result = run_app(&mut terminal, transport, app, endpoint).await;
 
     // Restore terminal：屏恢复（离开序列）与会话收尾都要跑，谁都别短路谁。
     let screen = tui::restore_terminal(&mut terminal);

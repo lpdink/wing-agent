@@ -20,7 +20,6 @@
 use super::App;
 use super::AppIntent;
 use super::intent::SendOutcome;
-use super::title;
 use super::{LocalSend, LocalSendState};
 use crate::shared::constants::CLEAR_COMMAND;
 use crate::shared::constants::COPY_COMMAND;
@@ -138,7 +137,7 @@ pub(super) const COMMANDS: &[CommandRoute] = &[
         name: NEW_COMMAND,
         aliases: &[],
         takes_args: false,
-        handler: create_session,
+        handler: new_draft,
     },
     CommandRoute {
         name: TIPS_COMMAND,
@@ -401,10 +400,10 @@ impl App {
             SendOutcome::Unsent(_) => unreachable!(),
         };
         sent.state = LocalSendState::Uncertain;
-        if self.session_id == session_id {
+        if self.session_id() == Some(session_id) {
             self.chat.remove_pending(std::slice::from_ref(&request_id));
         }
-        if self.subscription_target() == session_id {
+        if self.subscription_target() == Some(session_id) {
             self.show_toast(Toast::warning(
                 format!("Message delivery unknown: {reason}. Use /recover to restore the draft."),
                 std::time::Duration::from_secs(8),
@@ -414,7 +413,8 @@ impl App {
 
     pub(super) fn offer_uncertain_recovery(&mut self) {
         if self.local_sends.iter().any(|sent| {
-            sent.session_id == self.session_id && sent.state == LocalSendState::Uncertain
+            Some(sent.session_id.as_str()) == self.session_id()
+                && sent.state == LocalSendState::Uncertain
         }) {
             self.show_toast(Toast::warning(
                 "A submission has uncertain delivery. Use /recover to restore its draft.",
@@ -432,7 +432,7 @@ impl App {
         fallback: Option<std::sync::Arc<Submission>>,
     ) -> bool {
         let pending = self.chat.take_pending(request_id);
-        let submission = if self.subscription_target() == session_id {
+        let submission = if self.subscription_target() == Some(session_id) {
             pending.or_else(|| fallback.map(std::sync::Arc::unwrap_or_clone))
         } else {
             None
@@ -534,7 +534,10 @@ impl App {
         if from_input && !was_session_panel && self.popup.cache.sessions.is_empty() {
             self.apply_watched_session_picker();
         }
-        if let Some(action) = self.popup.update_from_input(&text, &self.session_id) {
+        if let Some(action) = self
+            .popup
+            .update_from_input(&text, self.view.session_id().unwrap_or_default())
+        {
             // 流式守卫**不拦**这一支：`update_from_input` 只在候选缺失时返回
             // action，所以这条 fetch 就是**面板的首帧**（各命令的等待态画不画
             // 得出东西都不一样——`/ss` 的占位列表无行、`/session` 与 `/fork`
@@ -644,7 +647,7 @@ impl App {
         // toast 只在同一个会话里说——否则那句话描述的是别的会话的上下文。
         if let FetchPayload::CompactFailed { message } = payload {
             self.finish_compaction();
-            if session_id == self.session_id {
+            if session_id == self.session_id().unwrap_or_default() {
                 self.show_toast(Toast::error(message, std::time::Duration::from_secs(3)));
             }
             return;
@@ -655,7 +658,7 @@ impl App {
         } = payload
         {
             self.finish_compaction();
-            if session_id == self.session_id {
+            if session_id == self.session_id().unwrap_or_default() {
                 self.show_toast(Toast::info(
                     format!("Compact done: {original} → {compressed} tokens"),
                     std::time::Duration::from_secs(3),
@@ -674,10 +677,10 @@ impl App {
         }
 
         // Session guard: discard results from a previous session.
-        if session_id != self.session_id {
+        if session_id != self.session_id().unwrap_or_default() {
             tracing::debug!(
                 stale = %session_id,
-                current = %self.session_id,
+                current = ?self.session_id(),
                 "discarding stale fetch result"
             );
             return;
@@ -715,15 +718,7 @@ impl App {
                 // pin 星标的唯一数据来源（快照不带标签，见 `apply_sync_session`
                 // 的补取）——以服务端读回的 `pin` 标签为准。
                 self.status.pinned = crate::shared::pinning::is_pinned(&info.tags);
-                // Refresh title so the workdir suffix appears once known.
-                let dir = self.dir_label();
-                let title = if self.turn.working {
-                    title::title_working(self.turn.spinner.frame_str(), dir.as_deref())
-                } else {
-                    title::title_idle(dir.as_deref())
-                };
-                self.turn.last_title = Some(title.clone());
-                self.push_intent(AppIntent::SetTitle(title));
+                self.refresh_title();
                 tracing::info!(model = %self.status.model, model_id = ?self.status.model_id, "session info received");
             }
             FetchPayload::Commands(resp) => {
@@ -835,9 +830,10 @@ fn clear_chat(app: &mut App, _text: &str) -> bool {
 
 /// `/recover` restores the latest uncertain submission for this session into the composer.
 fn recover_submission(app: &mut App, _text: &str) -> bool {
-    if app.subscription_target() == app.session_id
+    if app.subscription_target() == app.session_id()
         && let Some(index) = app.local_sends.iter().rposition(|sent| {
-            sent.session_id == app.session_id && sent.state == LocalSendState::Uncertain
+            Some(sent.session_id.as_str()) == app.session_id()
+                && sent.state == LocalSendState::Uncertain
         })
     {
         let sent = app.local_sends.remove(index);
@@ -870,11 +866,9 @@ fn show_tips(app: &mut App, _text: &str) -> bool {
     true
 }
 
-/// `/new` — create a session in the launch workspace.
-fn create_session(app: &mut App, _text: &str) -> bool {
-    app.push_intent(AppIntent::CreateSession {
-        workspace: app.launch_workspace.clone(),
-    });
+/// `/new` — open a draft in the launch workspace.
+fn new_draft(app: &mut App, _text: &str) -> bool {
+    app.push_intent(AppIntent::NewDraft);
     true
 }
 

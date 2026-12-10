@@ -80,7 +80,7 @@ fn test_concurrent_asks_keep_second_panel_after_first_answer_is_rejected() {
     let mut app = test_app();
     let meta = EventMeta {
         created_at: "2026-01-01T00:00:00+00:00".into(),
-        session_id: Some(app.session_id.clone()),
+        session_id: app.session_id().map(str::to_owned),
         request_id: "start".into(),
     };
     app.handle_event(WingEvent::TurnStarted { meta: meta.clone() });

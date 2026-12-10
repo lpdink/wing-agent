@@ -164,7 +164,7 @@ fn right_sidebar_discloses_children_and_switches_through_the_snapshot_commit() {
     assert!(
         matches!(app.drain_intents().as_slice(), [AppIntent::ResumeSession { session_id }] if session_id == "Waiting")
     );
-    assert_eq!(app.session_id, "test-session");
+    assert_eq!(app.session_id(), Some("test-session"));
     assert_eq!(app.input.text(), "keep this draft");
 
     app.await_session_snapshot("Waiting".into());
@@ -176,7 +176,7 @@ fn right_sidebar_discloses_children_and_switches_through_the_snapshot_commit() {
     }
     app.handle_event(event);
     draw(&mut app, &mut terminal);
-    assert_eq!(app.session_id, "Waiting");
+    assert_eq!(app.session_id(), Some("Waiting"));
     let current = visible_hit(&app, "Waiting", RowAction::Open).unwrap();
     assert_eq!(
         terminal.backend().buffer()[current].bg,

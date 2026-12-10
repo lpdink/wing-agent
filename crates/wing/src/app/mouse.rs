@@ -327,8 +327,8 @@ impl App {
         match self.status_bar_hit(column, row) {
             Some(StatusBarHit::SessionId) => {
                 // 复制的**永远**是完整 ID（窄终端画的是退化形态）。
-                if !self.session_id.is_empty() {
-                    self.push_intent(super::AppIntent::CopyToClipboard(self.session_id.clone()));
+                if let Some(id) = self.session_id() {
+                    self.push_intent(super::AppIntent::CopyToClipboard(id.to_owned()));
                 }
             }
             Some(StatusBarHit::Pin) => {

@@ -333,7 +333,16 @@ impl SessionSidebar {
         }
     }
 
-    fn sync_current(&mut self, current: CurrentSession<'_>, area: Rect, today: NaiveDate) {
+    fn sync_current(&mut self, current: Option<CurrentSession<'_>>, area: Rect, today: NaiveDate) {
+        let Some(current) = current else {
+            if self.current.take().is_some() || self.tree_dirty || self.group_day != Some(today) {
+                self.rebuild(area, today, None);
+                self.tree_dirty = false;
+                self.group_day = Some(today);
+            }
+            self.clamp_offset(area);
+            return;
+        };
         let reveal = self.current.as_ref().is_none_or(|row| row.id != current.id);
         if self.current.as_ref().is_none_or(|row| {
             row.id != current.id
@@ -506,6 +515,7 @@ impl App {
         side: SidebarSide,
         buf: &mut Buffer,
     ) {
+        let session_id = self.view.session_id();
         let sidebar = &mut self.session_sidebar;
         if sidebar.frame.area != area.unwrap_or_default() {
             sidebar.cancel_press();
@@ -517,7 +527,7 @@ impl App {
         let status = if self
             .pending_session_snapshot
             .as_ref()
-            .is_some_and(|pending| pending.session_id == self.session_id)
+            .is_some_and(|pending| Some(pending.session_id.as_str()) == session_id)
         {
             None
         } else if !self.ask_panels.is_empty() {
@@ -528,8 +538,8 @@ impl App {
             Some(SessionStatus::Idle)
         };
         sidebar.sync_current(
-            CurrentSession {
-                id: &self.session_id,
+            session_id.map(|id| CurrentSession {
+                id,
                 title: self
                     .status
                     .session_name
@@ -537,7 +547,7 @@ impl App {
                     .filter(|title| !title.is_empty()),
                 workspace: self.status.workdir.as_deref(),
                 status,
-            },
+            }),
             area,
             Local::now().date_naive(),
         );
@@ -573,7 +583,7 @@ impl App {
                 side,
                 resizing: sidebar.is_resizing(),
                 palette: &self.palette,
-                current_id: &self.session_id,
+                current_id: session_id.unwrap_or_default(),
                 message,
             },
             sidebar.rows.iter().skip(sidebar.offset).map(|row| {
@@ -641,7 +651,9 @@ impl App {
         }
         match action {
             RowAction::ToggleChildren => self.session_sidebar.toggle_children(id),
-            RowAction::Open if id != self.session_id && self.user_input_ready() => {
+            RowAction::Open
+                if Some(id.as_str()) != self.session_id() && self.user_input_ready() =>
+            {
                 self.push_intent(AppIntent::ResumeSession { session_id: id });
             }
             RowAction::Open => return Some(MouseOutcome::Ignored),
@@ -700,10 +712,10 @@ mod tests {
             workspace: None,
             status: Some(SessionStatus::Idle),
         };
-        sidebar.sync_current(current(), area, today);
+        sidebar.sync_current(Some(current()), area, today);
         assert_eq!(sidebar.rows[0].group, SessionAge::Recent);
         assert!(!sidebar.tree_dirty);
-        sidebar.sync_current(current(), area, today.succ_opt().unwrap());
+        sidebar.sync_current(Some(current()), area, today.succ_opt().unwrap());
         assert_eq!(sidebar.rows[0].group, SessionAge::Yesterday);
     }
 }

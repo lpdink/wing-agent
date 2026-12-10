@@ -180,7 +180,7 @@ pub(super) fn app_with_images(
     workspace: Option<&Path>,
 ) -> App {
     let mut app = App::with_images(
-        "test-session".into(),
+        Some("test-session".into()),
         AppConfig::default(),
         workspace.map(|path| path.to_string_lossy().into_owned()),
         Images::new(mode, support, None),
@@ -2144,7 +2144,7 @@ fn a_submitted_picture_draws_before_the_upload_lands() {
     media.name = Some("normalized.jpg".into());
     let meta = crate::protocol::EventMeta {
         created_at: String::new(),
-        session_id: Some(app.session_id.clone()),
+        session_id: app.session_id().map(str::to_owned),
         request_id: "gateway-event".into(),
     };
     app.handle_event(crate::protocol::WingEvent::UserMessageQueued {
@@ -2386,7 +2386,7 @@ fn a_media_receipt_survives_a_session_switch() {
     app.drain_intents();
 
     // 回执在半路，用户切走了会话。
-    app.session_id = "another-session".into();
+    app.view = crate::app::draft::SessionView::session("another-session".into());
     app.handle_fetch_result(crate::app::intent::FetchResult {
         session_id: "test-session".into(),
         payload: crate::app::intent::FetchPayload::MediaBytes {
@@ -2396,7 +2396,7 @@ fn a_media_receipt_survives_a_session_switch() {
     });
 
     // 切回来：字节已经在 lane 里，图立刻能画（不是「永远空盒子」）。
-    app.session_id = "test-session".into();
+    app.view = crate::app::draft::SessionView::session("test-session".into());
     let buf = draw_until(
         &mut app,
         &mut term,

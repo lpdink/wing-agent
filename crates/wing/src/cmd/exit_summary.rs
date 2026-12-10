@@ -67,7 +67,10 @@ pub async fn read_ledger(http_base: &str, api_key: Option<&str>, session_id: &st
 /// 取数在终端恢复**之后**（由 TUI 入口调用）——备用屏已经交还，一个挂着不
 /// 回话的网关只让摘要晚 2 秒、不冻住退出。
 pub async fn print_exit_summary(http_base: &str, api_key: Option<&str>, exit: &TuiExit) {
-    let ledger = read_ledger(http_base, api_key, &exit.session_id).await;
+    let Some(id) = exit.session_id.as_deref() else {
+        return;
+    };
+    let ledger = read_ledger(http_base, api_key, id).await;
     let out = TableOutput::detect();
     // 同进程里探测答案还在：TUI 刚退出，摘要不该换回另一套配色（亮底终端上
     // `Wing.text` 只有 1.21:1，值列会看不见）。
@@ -183,7 +186,7 @@ pub fn render_exit_summary(
     rendered.push('\n');
     rendered.push_str(&format!(
         "session {} · {}\n",
-        crate::cmd::common::single_line(&exit.session_id),
+        crate::cmd::common::single_line(exit.session_id.as_deref().unwrap_or_default()),
         crate::cmd::common::single_line(&exit.model)
     ));
     rendered.push_str(&render_table(&table, palette, out));
@@ -271,7 +274,7 @@ mod tests {
 
     fn exit() -> TuiExit {
         TuiExit {
-            session_id: "20261019-210702-217d85f2".into(),
+            session_id: Some("20261019-210702-217d85f2".into()),
             model: "DeepSeek-Flash".into(),
             wall: Duration::from_secs(754),
             prompt_tokens: 120_500,

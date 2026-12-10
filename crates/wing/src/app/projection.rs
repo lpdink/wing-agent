@@ -67,7 +67,7 @@ impl App {
                         origin_request_ids.iter().map(String::as_str),
                     );
                 }
-                WingEvent::Error { meta, .. } if session_id != self.session_id => {
+                WingEvent::Error { meta, .. } if Some(session_id) != self.session_id() => {
                     self.take_local_send(session_id, &meta.request_id);
                 }
                 _ => {}
@@ -83,14 +83,15 @@ impl App {
                 return;
             }
             WingEvent::SyncSession(snapshot) => {
-                if snapshot.session_id == self.subscription_target() {
+                if Some(snapshot.session_id.as_str()) == self.subscription_target() {
                     self.pending_session_snapshot = None;
                     self.apply_sync_session(snapshot);
                 }
                 return;
             }
             WingEvent::SessionHistoryRefreshed(snapshot) => {
-                if self.pending_session_snapshot.is_none() && snapshot.session_id == self.session_id
+                if self.pending_session_snapshot.is_none()
+                    && Some(snapshot.session_id.as_str()) == self.session_id()
                 {
                     self.apply_sync_session(snapshot);
                 }
@@ -99,12 +100,12 @@ impl App {
             _ => {}
         }
         if let Some(event_sid) = event.session_id()
-            && event_sid != self.session_id
+            && Some(event_sid) != self.session_id()
         {
             tracing::debug!(
                 event_type = %event.event_type(),
                 event_session = event_sid,
-                current_session = %self.session_id,
+                current_session = ?self.session_id(),
                 "skipping event from different session"
             );
             return;
@@ -260,7 +261,7 @@ impl App {
             WingEvent::Error { message, meta, .. } => {
                 // A frame rejection is scoped to its submission. A turn error
                 // may arrive through the same event with an unrelated request ID.
-                let session_id = self.session_id.clone();
+                let session_id = self.session_id().unwrap_or_default().to_owned();
                 let original = self.take_local_send(&session_id, &meta.request_id);
                 let rejected = self.chat.take_pending(&meta.request_id).or_else(|| {
                     original
@@ -275,7 +276,7 @@ impl App {
                 }
                 self.chat.push(ChatCell::ErrorMessage(message.clone()));
                 if let Some(submission) = rejected
-                    && self.subscription_target() == self.session_id
+                    && self.subscription_target() == self.session_id()
                 {
                     // 与发送失败同一条回填路径（内容已经在草稿里，理由在 Error cell / toast 里）。
                     self.restore_draft(submission);
@@ -664,11 +665,11 @@ impl App {
         }
     }
 
-    fn adopt_session_identity(&mut self, session_id: String) -> bool {
-        if self.session_id == session_id {
+    pub(super) fn adopt_session_identity(&mut self, session_id: String) -> bool {
+        if self.session_id() == Some(&session_id) {
             return false;
         }
-        self.session_id = session_id;
+        self.view = super::draft::SessionView::session(session_id);
         self.popup.close_active();
         self.draft_recovery_epoch = self.draft_recovery_epoch.wrapping_add(1);
         self.status.pinned = false;
@@ -757,7 +758,7 @@ impl App {
         // and rebuild the view from it in one step. `preserve_local` keeps the
         // local echoes the snapshot does not know about when the session did not
         // change (a send still in flight); a switch drops them.
-        let session_id = self.session_id.clone();
+        let session_id = self.session_id().unwrap_or_default().to_owned();
         self.settle_local_sends(
             &session_id,
             pending_user_messages

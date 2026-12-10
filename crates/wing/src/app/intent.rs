@@ -171,8 +171,8 @@ pub enum AppIntent {
     /// verbatim — resolution happens in `util::open` on the blocking pool.
     OpenLink(String),
 
-    /// Create a new session via HTTP API.
-    CreateSession { workspace: Option<String> },
+    /// Open a fresh session-free composer.
+    NewDraft,
 
     /// Resume an existing session via HTTP API.
     ResumeSession { session_id: String },

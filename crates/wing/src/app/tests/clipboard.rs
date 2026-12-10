@@ -451,7 +451,7 @@ fn a_compression_result_survives_a_session_switch() {
     let (target, queued, _) = take_compression(&mut app);
 
     // 会话换了（压缩还在飞）。
-    app.session_id = "another-session".into();
+    app.view = crate::app::draft::SessionView::session("another-session".into());
     let compressed = compress(&queued, &options).expect("compress");
     app.handle_fetch_result(crate::app::intent::FetchResult {
         session_id: "test-session".into(),
@@ -797,7 +797,7 @@ fn local_paste_empty_and_failure_speak_up() {
 #[test]
 fn local_paste_result_survives_a_session_switch() {
     let mut app = test_app();
-    app.session_id = "another-session".into();
+    app.view = crate::app::draft::SessionView::session("another-session".into());
     app.handle_fetch_result(crate::app::intent::FetchResult {
         session_id: "test-session".into(),
         payload: crate::app::intent::FetchPayload::ClipboardPaste(Ok(PasteOutcome::Text(
