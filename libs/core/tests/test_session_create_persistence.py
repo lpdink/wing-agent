@@ -10,10 +10,12 @@ from typing import Any
 import pytest
 
 from _support import seed_messages
+from wing.agent import WingAgent
 from wing.db import get_database
 from wing.hooks import hooks
+from wing.runtime import WingRuntime
 from wing.session import AgentOverride, Session, SessionManager, TagMutation
-from wing.store import FileSessionStore, MemorySessionStore
+from wing.store import FileSessionStore, MemorySessionStore, SessionMetadata
 
 # ============================================================
 # fixtures
@@ -105,15 +107,20 @@ class TestCreation:
     async def test_hook_injection_persists_at_creation(
         self, sm: SessionManager, root: Path
     ) -> None:
-        """创建 hook 注入的追加系统提示词在首条消息前已经保存。"""
+        """创建 hook 在注册前修改会话，提交后可查且保留注入结果。"""
+        visibility: list[tuple[Session | None, bool]] = []
 
-        def hook_inject(session: Any, **ctx: Any) -> None:  # noqa: ANN401
+        def hook_inject(session: Session, **_: object) -> None:
+            sid = session.session_id
+            visibility.append((sm.get_session(sid), sm.session_exists(sid)))
             session.context_manager.append_to_system_prompt("<os>probe</os>")
 
         hooks.on("before_session_start")(hook_inject)
         try:
             session = sm.create_session()
             sid = session.session_id
+            assert visibility == [(None, False)]
+            assert sm.get_session(sid) is session and sm.session_exists(sid)
             assert _raw(root, sid)["append_system_prompt"] == "<os>probe</os>"
         finally:
             assert hooks.off("before_session_start", hook_inject)
@@ -252,6 +259,45 @@ class TestTheFirstMessage:
 
 
 class TestWriteFailures:
+    def test_synchronous_create_preserves_the_initialization_failure(
+        self, isolated_runtime: WingRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runtime = isolated_runtime
+        sid = "sync-create-failure"
+        failure = ValueError("initial metadata rejected")
+        sessions: list[Session] = []
+
+        def capture(session: Session, **_: object) -> None:
+            sessions.append(session)
+
+        def reject_metadata(
+            store: FileSessionStore, session_id: str, metadata: SessionMetadata
+        ) -> None:
+            raise failure
+
+        hooks.on("before_session_start")(capture)
+        try:
+            with monkeypatch.context() as patch:
+                # The usual worker needs a loop. Isolate that dependency to test
+                # the real initialization and cleanup paths from a sync caller.
+                patch.setattr(WingAgent, "_spawn_worker", lambda agent: None)
+                patch.setattr(FileSessionStore, "save_metadata", reject_metadata)
+                with pytest.raises(
+                    ValueError, match="initial metadata rejected"
+                ) as caught:
+                    runtime.create_session(session_id=sid)
+        finally:
+            assert hooks.off("before_session_start", capture)
+
+        assert caught.value is failure
+        (session,) = sessions
+        assert session.session_id == sid
+        assert runtime.get_session(sid) is None
+        assert not runtime.session_exists(sid)
+        assert _catalog_rows() == []
+        session.set_title("Late title after failed creation")
+        assert session.store.load_metadata(sid) is None
+
     @pytest.mark.asyncio
     async def test_detaching_in_creation_hook_prevents_commit(
         self, sm: SessionManager, root: Path
@@ -411,9 +457,20 @@ class TestExistingSessions:
         target = window[-1].uuid
         assert target is not None
 
-        forked = sm.fork_session(source.session_id, target)
+        visible: list[tuple[Session | None, bool]] = []
+
+        def inspect_fork(session: Session, **_: object) -> None:
+            sid = session.session_id
+            visible.append((sm.get_session(sid), session.store.exists(sid)))
+
+        hooks.on("before_session_start")(inspect_fork)
+        try:
+            forked = sm.fork_session(source.session_id, target)
+        finally:
+            assert hooks.off("before_session_start", inspect_fork)
         assert forked is not None
         child, _ = forked
+        assert visible == [(child, True)]
         assert (root / child.session_id / "metadata.json").exists()
 
         await child.update_state(model_id="qwen3-max")

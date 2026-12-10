@@ -186,6 +186,28 @@ def test_resolve_reads_provider_defaults_without_populating_the_pool(
     _assert_no_sessions(runtime)
 
 
+@pytest.mark.parametrize("exposes_url", [False, True], ids=["missing", "empty"])
+def test_resolve_uses_active_config_when_provider_has_no_usable_url(
+    agent_gateway: tuple[TestClient, WingRuntime],
+    install_provider,
+    monkeypatch: pytest.MonkeyPatch,
+    exposes_url: bool,
+) -> None:
+    client, runtime = agent_gateway
+    provider = openai_provider("primary", base_url="https://active.example.test/v1/")
+    if exposes_url:
+        monkeypatch.setattr(provider, "base_url", "")
+    else:
+        monkeypatch.delattr(provider, "base_url")
+    install_provider(provider)
+
+    response = client.post(RESOLVE, json={})
+    assert response.status_code == 200, response.text
+    assert response.json()["api_url"] == "https://active.example.test/v1"
+    assert peek_provider("primary") is provider
+    _assert_no_sessions(runtime)
+
+
 @pytest.mark.parametrize(
     ("body", "detail"),
     [

@@ -284,9 +284,7 @@ class AgentTemplateManager:
             model_id=model_id,
             provider_name=provider_name,
             model_display_name=resolve_model_display_name(provider_config, model),
-            api_url=getattr(pooled, "base_url", "unknown")
-            if pooled is not None
-            else active_config.api_url,
+            api_url=getattr(pooled, "base_url", None) or active_config.api_url,
             thinking=thinking,
             reasoning_effort=effort,
             yolo=config.yolo if yolo is None else yolo,

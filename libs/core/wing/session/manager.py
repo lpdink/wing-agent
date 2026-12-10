@@ -17,7 +17,7 @@ wing/session/manager.py — SessionManager
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import time
 from collections.abc import Collection, Generator, Iterable, Sequence
 from datetime import datetime
@@ -412,7 +412,9 @@ class SessionManager:
             )
         except BaseException:
             session.detach()
-            self._schedule_teardown(session)
+            # 同步调用可能没有运行中的事件循环，此时封写后保留原始异常。
+            with suppress(RuntimeError):
+                self._schedule_teardown(session)
             raise
 
         self._record_session_catalog(session, creation)

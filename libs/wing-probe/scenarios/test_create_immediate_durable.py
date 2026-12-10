@@ -165,6 +165,7 @@ async def test_failed_hook_metadata_commit_does_not_leave_an_adoptable_session(
             body={"session_id": sid, "parent_session_id": "failed-parent"},
         )
     assert failure.value.status == 400
+    assert "surrogates not allowed" in failure.value.call.response["detail"]
     assert probe.history(sid).metadata() is None
     assert _catalog_rows(probe) == []
     with pytest.raises(DriverHttpError) as missing:
