@@ -1,0 +1,115 @@
+"""首条消息的公开 create → subscribe(replay=true) → send 流程。"""
+
+import asyncio
+
+import pytest
+from _metrics_helpers import scrape_metrics
+from _session_helpers import evict
+
+from wing_probe import DriverHttpError, Probe, Turn
+
+MODEL = "probe/first-message-flow"
+
+
+@pytest.mark.probe_env(
+    models=[MODEL], provider_extra={"extra_body": {"enable_thinking": True}}
+)
+@pytest.mark.asyncio
+async def test_first_message_receives_snapshot_and_exactly_one_live_turn(
+    probe: Probe,
+) -> None:
+    probe.register(MODEL, Turn.of(text="First answer", chunk=3))
+    driver = probe.driver_required
+    http = driver.http
+    sid = "first-message-session"
+    headers = {"X-Client-Id": driver.client_id}
+    subscribe = {"session_id": sid, "replay": True}
+    message = {
+        "session_id": sid,
+        "content": "First prompt",
+        "request_id": "first-input",
+    }
+
+    # 会话出现前，订阅和发送都无法推进流程。
+    for path, body in (("subscribe", subscribe), ("send", message)):
+        with pytest.raises(DriverHttpError) as caught:
+            await http.request(
+                "POST", f"/api/session/{path}", body=body, headers=headers
+            )
+        assert caught.value.status == 404
+    assert probe.requests.count(MODEL) == 0
+
+    create = {"session_id": sid, "agent": {"model_id": MODEL}, "thinking": False}
+    created = await http.request("POST", "/api/session/create", body=create)
+    assert created["session_id"] == sid
+    adopted = await http.request(
+        "POST", "/api/session/create", body=create | {"thinking": True}
+    )
+    assert adopted == created
+    assert (await scrape_metrics(http)).value("wing_sessions_live", status="idle") == 1
+    assert (await http.get_session_info(sid))["thinking"] is False
+
+    session = await driver.attach(sid, subscribe=False)
+    assert await http.request(
+        "POST", "/api/session/subscribe", body=subscribe, headers=headers
+    ) == {"ok": True}
+
+    # 收到订阅回执即发送。重试同一 request_id 只允许进 inbox 一次。
+    replies = await asyncio.gather(
+        http.request("POST", "/api/session/send", body=message),
+        http.request("POST", "/api/session/send", body=message),
+        return_exceptions=True,
+    )
+    assert [reply for reply in replies if isinstance(reply, dict)] == [
+        {"ok": True, "request_id": "first-input"}
+    ]
+    (duplicate,) = [reply for reply in replies if isinstance(reply, DriverHttpError)]
+    assert duplicate.status == 400
+    assert (
+        duplicate.call.response["detail"] == "request_id already used in this session"
+    )
+
+    snapshot = await session.watch.expect("sync_session")
+    assert snapshot.data["messages"] == []
+    assert snapshot.data["status"] == "idle"
+    result = await session.watch.expect("turn_result")
+    assert result.data["subtype"] == "success"
+    assert result.data["result"] == "First answer"
+    session.watch.assert_ordered(
+        [
+            "sync_session",
+            "user_message_accepted",
+            "turn_started",
+            "text",
+            "assistant_turn",
+            "turn_result",
+        ],
+        since=0,
+    )
+    assert (
+        "".join(event.data["content"] for event in session.watch.events("text"))
+        == "First answer"
+    )
+    assert len(session.watch.events("user_message_committed")) == 1
+    assert len(session.watch.events("turn_result")) == 1
+    session.watch.assert_never("error")
+    assert probe.requests.count(MODEL) == 1
+    assert probe.request(MODEL).body["enable_thinking"] is False
+
+    # 同一订阅重放已提交的首轮快照，保持一份历史。
+    assert await http.request(
+        "POST", "/api/session/subscribe", body=subscribe, headers=headers
+    ) == {"ok": True}
+    replay = await session.watch.expect("sync_session")
+    assert replay.data["messages"] == (await session.get())["messages"]
+    assert [(msg["role"], msg["content"]) for msg in replay.data["messages"]] == [
+        ("user", "First prompt"),
+        ("assistant", "First answer"),
+    ]
+    assert [row["id"] for row in (await http.list_sessions())["sessions"]] == [sid]
+    metadata = probe.history(session).metadata()
+    assert metadata is not None and metadata["thinking"] is False
+
+    await evict(probe, sid)
+    await driver.resume(sid, subscribe=False)
+    assert (await http.get_session_info(sid))["thinking"] is False

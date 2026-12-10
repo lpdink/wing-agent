@@ -290,6 +290,8 @@ class SessionManager:
         tags: Iterable[str] | None = None,
         session_id: str | None = None,
         parent_session_id: str | None = None,
+        *,
+        thinking: bool | None = None,
     ) -> Session:
         """创建（或按 id 收养）session。
 
@@ -316,6 +318,7 @@ class SessionManager:
             tags: 创建即打标 / 收养时并入（经 :meth:`set_session_tags` 同一套校验）
             session_id: 指定 session id（create-or-adopt）；None = 自生成
             parent_session_id: 创建者会话 id（血缘）；None = 根会话（用户直接创建）
+            thinking: 新会话的显式 thinking 覆盖（None 跟随 provider）
 
         Raises:
             ValueError: session_id / parent_session_id 不合规（含自指）/ 模板不存在 /
@@ -372,15 +375,7 @@ class SessionManager:
         if workspace is not None:
             require_utf8(workspace, field="workspace")
 
-        if template_name is not None:
-            template = self._template_manager.get(template_name)
-            if template is None:
-                raise ValueError(
-                    f"Agent 模板 '{template_name}' 不存在。"
-                    f"可用模板: {self._template_manager.all_names}"
-                )
-        else:
-            template = self._template_manager.default
+        template = self._template_manager.require(template_name)
 
         # 指定 id 时它就是最终 id；否则自生成（默认策略）。
         #
@@ -429,6 +424,8 @@ class SessionManager:
         # agent override 需在 session 完全构建后应用
         if agent_override is not None:
             session.apply_agent_override(agent_override)
+        if thinking is not None:
+            session.set_thinking(thinking)
 
         # 创建即打标（原子语义：校验在写盘前完成，非法标签此刻 raise——
         # 会话尚未注册、磁盘零痕迹）。未物化时只改内存对象，随首条消息落盘。

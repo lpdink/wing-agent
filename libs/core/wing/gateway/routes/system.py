@@ -12,7 +12,7 @@ import os
 import signal
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 
 from wing.event import CommandInfo
 from wing.gateway.protocol import (
@@ -22,10 +22,12 @@ from wing.gateway.protocol import (
     ModelDetail,
     ModelsResponse,
     ReloadResponse,
+    ResolveAgentRequest,
+    ResolvedAgent,
     ToolInfo,
     ToolsListResponse,
 )
-from wing.gateway.projection import build_reload_response
+from wing.gateway.projection import build_reload_response, build_resolved_agent
 from wing.gateway.routes._common import get_server
 from wing.commands import magic_registry
 
@@ -111,6 +113,22 @@ async def list_agents(request: Request) -> AgentsResponse:
         agents=tm.all_names,
         default_agent=tm.default_name,
     )
+
+
+@router.post(
+    "/api/agent/resolve",
+    response_model=ResolvedAgent,
+    summary="解析 agent 生效配置",
+)
+async def resolve_agent(body: ResolveAgentRequest, request: Request) -> ResolvedAgent:
+    server = get_server(request)
+    try:
+        template_name, agent = server.runtime.resolve_agent(
+            body.template, body.agent, body.thinking
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return build_resolved_agent(template_name, agent)
 
 
 @router.post(

@@ -136,8 +136,7 @@ def validate_tool_refs(tools: list[str]) -> None:
     from wing.tool_registry import tool_registry
 
     for ref in tools:
-        if tool_registry.resolve(ref) is None:
-            raise ValueError(f"cannot resolve tool reference: '{ref}'")
+        tool_registry.require(ref)
 
 
 def ignored_override_fields(override: "AgentOverride", *, resume: bool) -> list[str]:
@@ -1060,8 +1059,7 @@ class Session:
             self.set_title(title)
 
         if thinking is not None:
-            self.agent.set_thinking(thinking)
-            self._record_state(thinking=thinking)
+            self.set_thinking(thinking)
 
         if reasoning_effort is not None:
             self.agent.set_reasoning_effort(reasoning_effort)
@@ -1073,6 +1071,11 @@ class Session:
 
         if workspace is not None:
             self.set_workspace(workspace)
+
+    def set_thinking(self, thinking: bool) -> None:
+        """设置会话级 thinking 并记录显式覆盖。"""
+        self.agent.set_thinking(thinking)
+        self._record_state(thinking=thinking)
 
     def _record_state(self, **fields: object) -> None:
         """把显式动作产生的会话状态写进 metadata 并落盘。

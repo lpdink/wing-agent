@@ -231,6 +231,11 @@ class ProviderConfig(BaseModel):
         example="https://api.openai.com/v1",
         apply=ApplyScope.HOT,
     )
+
+    @property
+    def api_url(self) -> str:
+        return self.base_url.rstrip("/")
+
     api_key: str = S(
         doc="API 密钥",
         apply=ApplyScope.HOT,

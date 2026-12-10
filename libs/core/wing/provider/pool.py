@@ -39,6 +39,7 @@ __all__ = [
     "close_providers",
     "get_provider",
     "inflight",
+    "peek_provider",
     "reset_providers",
 ]
 
@@ -61,13 +62,17 @@ class ProviderPool:
 
     # ── 解析 ──────────────────────────────────────
 
+    def peek(self, name: str) -> ModelProvider | None:
+        """按 name 查已在场实例，缺失时保持池不变。"""
+        return self._providers.get(name)
+
     def get(self, name: str) -> ModelProvider:
         """按 name 取共享实例；缺失时按当前配置懒创建。
 
         配置中已移除的 name 保留旧实例（钉住它的会话不因 reload 被拆）；
         池中也没有则按当前配置解析并如实报错。
         """
-        provider = self._providers.get(name)
+        provider = self.peek(name)
         if provider is not None:
             return provider
 
@@ -124,6 +129,10 @@ _pool = ProviderPool()
 def get_provider(name: str) -> ModelProvider:
     """按 name 取共享 provider 实例（懒创建；见 `ProviderPool.get`）。"""
     return _pool.get(name)
+
+
+def peek_provider(name: str) -> ModelProvider | None:
+    return _pool.peek(name)
 
 
 def inflight() -> dict[str, int]:

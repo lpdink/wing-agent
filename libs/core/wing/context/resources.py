@@ -54,6 +54,16 @@ def _resolve_patterns(patterns: list[str], workspace: Path | None) -> list[str]:
     return resolved
 
 
+def render_system_prompt(base: str, appended: str, rules: str, skills: str) -> str:
+    """按模型请求的顺序拼接非空提示词片段。"""
+    return "\n\n".join(part for part in (base, appended, rules, skills) if part)
+
+
+def append_prompt(current: str, text: str) -> str:
+    """追加前规整新片段，保持已记录的内容原样。"""
+    return "\n".join(part for part in (current, text.strip()) if part)
+
+
 def rules_prompt(files: list["RuleFile"]) -> tuple[str, list[str]]:
     """把已读到的 rules 文件拼成系统提示词片段；返回 (内容, 文件路径列表)。
 
@@ -83,7 +93,7 @@ class RuleFile:
 
 
 def load_rule_files(
-    rules_patterns: list[str], workspace: Path | None
+    rules_patterns: list[str], workspace: Path | None, *, warn: bool = True
 ) -> list[RuleFile]:
     """按加载顺序返回所有成功读取的 rules 文件（含加载时刻的 mtime / size）。
 
@@ -99,7 +109,8 @@ def load_rule_files(
             try:
                 content = Path(file_path).read_text(encoding="utf-8")
             except Exception as e:
-                log.warning(f"Failed to read rules file {file_path}: {e}")
+                if warn:
+                    log.warning(f"Failed to read rules file {file_path}: {e}")
                 continue
             mtime, size = _file_facts(file_path)
             files.append(
@@ -142,7 +153,7 @@ def _file_facts(path: str) -> tuple[str | None, int | None]:
 
 
 def load_all_skills(
-    skills_patterns: list[str], workspace: Path | None
+    skills_patterns: list[str], workspace: Path | None, *, warn: bool = True
 ) -> dict[str, AgentSkill]:
     """从所有 skills glob patterns 加载技能。
 
@@ -165,15 +176,16 @@ def load_all_skills(
                 continue
 
             skill_dir = skill_md.parent
-            skill = _parse_skill(skill_dir, skill_md)
+            skill = _parse_skill(skill_dir, skill_md, warn=warn)
             if skill is None:
                 continue
 
             if skill.name in seen_names:
-                log.warning(
-                    f"Skill '{skill.name}' already loaded from {seen_names[skill.name]}, "
-                    f"skipping duplicate in {skill_dir}"
-                )
+                if warn:
+                    log.warning(
+                        f"Skill '{skill.name}' already loaded from {seen_names[skill.name]}, "
+                        f"skipping duplicate in {skill_dir}"
+                    )
                 continue
 
             seen_names[skill.name] = str(skill_dir)
@@ -182,12 +194,17 @@ def load_all_skills(
     return all_skills
 
 
-def _parse_skill(skill_dir: Path, skill_md: Path | None = None) -> AgentSkill | None:
+def _parse_skill(
+    skill_dir: Path, skill_md: Path | None = None, *, warn: bool = True
+) -> AgentSkill | None:
     """解析单个 skill 目录的 SKILL.md 文件。"""
     if skill_md is None:
         skill_md = skill_dir / "SKILL.md"
     if not skill_md.is_file():
-        log.warning(f"The skill directory '{skill_dir}' must include a SKILL.md file.")
+        if warn:
+            log.warning(
+                f"The skill directory '{skill_dir}' must include a SKILL.md file."
+            )
         return None
 
     try:
@@ -198,10 +215,11 @@ def _parse_skill(skill_dir: Path, skill_md: Path | None = None) -> AgentSkill | 
         description = post.get("description")
 
         if not name or not description:
-            log.warning(
-                f"The SKILL.md in '{skill_dir}' must have YAML Front Matter "
-                "with 'name' and 'description' fields."
-            )
+            if warn:
+                log.warning(
+                    f"The SKILL.md in '{skill_dir}' must have YAML Front Matter "
+                    "with 'name' and 'description' fields."
+                )
             return None
 
         return AgentSkill(
@@ -210,7 +228,8 @@ def _parse_skill(skill_dir: Path, skill_md: Path | None = None) -> AgentSkill | 
             dir=str(skill_dir),
         )
     except Exception as e:
-        log.warning(f"Failed to parse SKILL.md in '{skill_dir}': {e}")
+        if warn:
+            log.warning(f"Failed to parse SKILL.md in '{skill_dir}': {e}")
         return None
 
 

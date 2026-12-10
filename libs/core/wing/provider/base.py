@@ -37,6 +37,14 @@ if TYPE_CHECKING:
     from wing.media import MediaAccess
 
 
+def configured_thinking(protocol: str, extra_body: Mapping[str, Any]) -> bool:
+    """读取 provider 配置基线，无需构建 provider。"""
+    if protocol == "anthropic":
+        thinking = extra_body.get("thinking")
+        return isinstance(thinking, dict) and thinking.get("type") == "enabled"
+    return bool(extra_body.get("enable_thinking", True))
+
+
 @dataclass(frozen=True)
 class RequestOptions:
     """一次模型调用的会话级参数（provider 无状态化的唯一注入点）。

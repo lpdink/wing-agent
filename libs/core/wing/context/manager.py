@@ -46,11 +46,13 @@ from .compaction import (
 )
 from .resources import (
     RuleFile,
+    append_prompt,
     build_skills_prompt,
     collect_skill_sources,
     load_all_skills,
     load_rule_files,
     render_skills_info,
+    render_system_prompt,
     rules_prompt,
     skill_block,
 )
@@ -193,16 +195,15 @@ class ContextManager:
     @property
     def system_prompt(self) -> Message:
         """构造完整系统提示词，按顺序拼接：system_prompt + append + rules + skills"""
-        parts = []
-        if self.setin_system_prompt:
-            parts.append(self.setin_system_prompt)
-        if self.append_system_prompt:
-            parts.append(self.append_system_prompt)
-        if self._rules_prompt:
-            parts.append(self._rules_prompt)
-        if self._skills_prompt:
-            parts.append(self._skills_prompt)
-        return Message(role="system", content="\n\n".join(parts))
+        return Message(
+            role="system",
+            content=render_system_prompt(
+                self.setin_system_prompt,
+                self.append_system_prompt,
+                self._rules_prompt,
+                self._skills_prompt,
+            ),
+        )
 
     def append_to_system_prompt(self, text: str) -> None:
         """追加系统提示词片段——append_system_prompt 的唯一写入入口。
@@ -215,13 +216,7 @@ class ContextManager:
         直接把持久化值写回 `append_system_prompt`）——还原必须逐字节，不能再
         规整一次，否则落盘值与请求前缀会漂移。新增写入入口请同样走本方法。
         """
-        stripped = text.strip()
-        if not stripped:
-            return
-        if self.append_system_prompt:
-            self.append_system_prompt = f"{self.append_system_prompt}\n{stripped}"
-        else:
-            self.append_system_prompt = stripped
+        self.append_system_prompt = append_prompt(self.append_system_prompt, text)
 
     # ── 工具声明集管理 ─────────────────────────────
 

@@ -21,6 +21,7 @@ from wing.provider.base import (
     PendingToolView,
     RequestOptions,
     StreamAccumulator,
+    configured_thinking,
     parse_tool_args,
     pending_views,
 )
@@ -73,7 +74,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__()
         self._config = config
-        self.base_url = config.base_url.rstrip("/")
+        self.base_url = config.api_url
         self.timeout_first_chunk = config.timeout_first_chunk
         self.timeout_total = config.timeout_total
         self.explicit_cache_mode = config.explicit_cache_mode
@@ -181,7 +182,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         请求会带什么」的口径（会话侧生效值 = 覆盖 ?? 基线，见
         `WingAgent.thinking`）。
         """
-        return bool(self._extra_body.get("enable_thinking", True))
+        return configured_thinking("openai", self._extra_body)
 
     # ─── Request Building ─────────────────────────────────────────
 

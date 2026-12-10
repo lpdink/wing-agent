@@ -87,7 +87,7 @@ from wing.store import (
 )
 
 if TYPE_CHECKING:
-    from wing.session import AgentOverride, AgentTemplateManager
+    from wing.session import AgentConfiguration, AgentOverride, AgentTemplateManager
     from wing.session.manager import SessionListObserver
 
 
@@ -371,6 +371,8 @@ class WingRuntime:
         tags: list[str] | None = None,
         session_id: str | None = None,
         parent_session_id: str | None = None,
+        *,
+        thinking: bool | None = None,
     ) -> Session:
         """创建（或按 id 收养）session。
 
@@ -381,6 +383,7 @@ class WingRuntime:
                 已存在则收养既有会话，语义同 :meth:`resume_session`）。
             parent_session_id: 创建者会话 id（血缘；None = 根会话）。只做格式
                 卫生、不校验存在性；收养路径忽略它。
+            thinking: 新会话的显式 thinking 覆盖（None 跟随 provider）。
 
         Raises:
             ValueError: session_id / parent_session_id 不合规（含自指）/
@@ -394,6 +397,7 @@ class WingRuntime:
             tags=tags,
             session_id=session_id,
             parent_session_id=parent_session_id,
+            thinking=thinking,
         )
 
     def resume_session(
@@ -893,6 +897,17 @@ class WingRuntime:
     # ============================================================
     # 系统操作
     # ============================================================
+
+    def resolve_agent(
+        self,
+        template: str | None,
+        agent_override: AgentOverride | None,
+        thinking: bool | None,
+    ) -> tuple[str, AgentConfiguration]:
+        """解析 agent 配置供草稿界面展示。"""
+        return self.template_manager.resolve(
+            get_config(), template, agent_override, thinking
+        )
 
     def list_models(self) -> list[ModelGroup]:
         """模型目录（按 provider 分组，配置声明序）。

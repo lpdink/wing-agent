@@ -195,6 +195,7 @@ class TestSessionCreate:
             tags=None,
             session_id=None,
             parent_session_id=None,
+            thinking=None,
         )
 
     def test_create_with_template(self, client: TestClient, mock_runtime):
@@ -212,6 +213,7 @@ class TestSessionCreate:
             tags=None,
             session_id=None,
             parent_session_id=None,
+            thinking=None,
         )
 
     def test_create_template_not_found(self, client: TestClient, mock_runtime):
@@ -232,6 +234,7 @@ class TestSessionCreate:
             tags=None,
             session_id=None,
             parent_session_id=None,
+            thinking=None,
         )
 
     def test_create_unknown_backend_returns_400(self, client: TestClient, mock_runtime):
@@ -257,6 +260,7 @@ class TestSessionCreate:
             tags=["scheduler", "task=x"],
             session_id=None,
             parent_session_id=None,
+            thinking=None,
         )
 
         mock_runtime.create_session.side_effect = ValueError("invalid tag: 'bad tag'")
@@ -279,6 +283,7 @@ class TestSessionCreate:
             tags=None,
             session_id="3f2b9d1e-6c1a-4f2b-9d3e-1a2b3c4d5e6f",
             parent_session_id=None,
+            thinking=None,
         )
 
     def test_create_invalid_session_id_is_400(self, client: TestClient, mock_runtime):
@@ -303,6 +308,7 @@ class TestSessionCreate:
             tags=None,
             session_id=None,
             parent_session_id="root-1",
+            thinking=None,
         )
         assert resp.json()["parent_session_id"] == "root-1"
 
@@ -967,6 +973,7 @@ class TestSessionInfo:
         cm = agent.context_manager
         cm.get_context_stats.return_value = (5, 1000)
         cm.context_window_tokens = 128000
+        cm.compactor.keep_recent_tokens = 12000
         agent.model = "gpt-4o"
         agent.model_provider.base_url = "https://api.openai.com"
         agent.tools = [MagicMock(effective_llm_name=name) for name in ("Bash", "Read")]
@@ -974,6 +981,7 @@ class TestSessionInfo:
         agent.reasoning_effort = "high"
         agent.get_status.side_effect = lambda: WingAgent.get_status(agent)
         mock_session.model_id = "gpt-4o"
+        mock_session.template_name = "default"
         mock_session.agent.provider_name = "default"
         mock_session.agent.model_display_name = "GPT-4o Flash"
         mock_session.agent.yolo = False
@@ -998,6 +1006,8 @@ class TestSessionInfo:
         assert resp.status_code == 200
         data = resp.json()
         assert data["model"] == "gpt-4o"
+        assert data["template_name"] == "default"
+        assert data["keep_recent_tokens"] == 12000
         assert data["model_id"] == "gpt-4o"
         assert data["provider_name"] == "default"
         assert data["model_display_name"] == "GPT-4o Flash"
@@ -1033,10 +1043,12 @@ class TestSessionInfo:
             "message_count": 0,
             "total_tokens": 0,
             "context_window_tokens": 128000,
+            "keep_recent_tokens": 12000,
             "thinking": False,
             "reasoning_effort": None,
         }
         mock_session.model_id = "gpt-4o"
+        mock_session.template_name = "default"
         mock_session.agent.provider_name = "default"
         mock_session.agent.model_display_name = None
         mock_session.agent.yolo = False
@@ -1069,10 +1081,12 @@ class TestSessionInfo:
             "message_count": 0,
             "total_tokens": 0,
             "context_window_tokens": 128000,
+            "keep_recent_tokens": 12000,
             "thinking": False,
             "reasoning_effort": None,
         }
         mock_session.model_id = "gpt-4o"
+        mock_session.template_name = "default"
         mock_session.agent.provider_name = "default"
         mock_session.agent.model_display_name = None
         mock_session.agent.yolo = False

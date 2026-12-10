@@ -20,6 +20,7 @@ Rust 侧的 ``crates/wing-api-client/src/models.rs`` 是**手写镜像**（没�
 本 __init__ 是唯一公共入口——消费方 import 保持包根形态。"""
 
 from __future__ import annotations
+from .agent import AgentConfigurationInfo, ResolveAgentRequest, ResolvedAgent
 from .errors import HTTP_ERROR_TYPES, ErrorResponse, error_response
 from .session import (
     ArchiveRequest,
@@ -112,6 +113,7 @@ from .ws import ClientRequest, ConnectResponse, ToolCallRequest, ToolCallResult
 
 
 __all__ = [
+    "AgentConfigurationInfo",
     "AgentsResponse",
     "ArchiveRequest",
     "ArchiveResponse",
@@ -149,6 +151,8 @@ __all__ = [
     "ReloadResponse",
     "ReloadResultItem",
     "RemoteToolSpec",
+    "ResolveAgentRequest",
+    "ResolvedAgent",
     "ResumeSessionRequest",
     "ResumeSessionResponse",
     "RewindRequest",
