@@ -1461,7 +1461,7 @@ pub async fn run_app(
                 &mut app,
                 &mut transport,
                 &mut endpoint,
-                terminal,
+                terminal.backend_mut(),
                 intent,
                 &fetch_tx,
                 &mut send_chain,

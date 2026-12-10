@@ -283,6 +283,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn exiting_a_draft_does_not_request_a_usage_ledger() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let draft = TuiExit {
+            session_id: None,
+            ..exit()
+        };
+        tokio::select! {
+            biased;
+            connection = listener.accept() => panic!("draft exit opened a gateway connection: {connection:?}"),
+            _ = print_exit_summary(&base, None, &draft) => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("draft exit waited for the gateway"),
+        }
+    }
+
     fn sample_usage() -> SessionUsage {
         SessionUsage {
             user_messages: 4,

@@ -9,6 +9,8 @@
 //! 以及任一步失败时"整条不发"。进生产的路径是 `dispatch_send_message`（后台任务 + 失败
 //! 回执），测试按 `run_app` 的接线把回执喂回 `handle_fetch_result`。
 
+mod intents;
+
 use crate::protocol::SessionSnapshot;
 use std::collections::HashMap;
 use std::sync::Arc;

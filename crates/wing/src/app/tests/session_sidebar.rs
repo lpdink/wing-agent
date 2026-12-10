@@ -609,3 +609,24 @@ fn sidebar_watch_discards_invalid_baselines_and_frames_and_fences_disconnect() {
         app.set_connected(true);
     }
 }
+
+#[test]
+fn returning_to_a_draft_removes_only_the_synthetic_current_sidebar_row() {
+    let mut app = test_app();
+    let mut terminal = test_terminal(104, 24);
+    feed(
+        &mut app,
+        vec![row("another-session", None, "idle", "2026-01-01T00:00:00")],
+    );
+    draw(&mut app, &mut terminal);
+    app.toggle_session_sidebar();
+    draw(&mut app, &mut terminal);
+    assert!(visible_hit(&app, "test-session", RowAction::Open).is_some());
+    assert!(visible_hit(&app, "another-session", RowAction::Open).is_some());
+
+    app.reset_to_draft();
+    draw(&mut app, &mut terminal);
+    assert!(app.session_id().is_none());
+    assert!(visible_hit(&app, "test-session", RowAction::Open).is_none());
+    assert!(visible_hit(&app, "another-session", RowAction::Open).is_some());
+}

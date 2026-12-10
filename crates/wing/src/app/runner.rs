@@ -26,7 +26,6 @@ use crate::app::transport::{GatewayEndpoint, Recovery, draft_request};
 use crate::gateway::client::MessageWriteError;
 use crate::protocol::{ClientRequest, MediaRef};
 use crate::shared::pinning::{is_pinned, pin_tag_ops};
-use crate::tui::WingTerminal;
 use crate::ui::toast::Toast;
 use crate::util::image_compress::CompressOptions;
 use crate::util::image_compress::CompressedImage;
@@ -102,7 +101,7 @@ pub async fn execute_intent(
     app: &mut App,
     transport: &mut Option<Transport>,
     endpoint: &mut GatewayEndpoint,
-    terminal: &mut WingTerminal,
+    writer: &mut impl std::io::Write,
     intent: AppIntent,
     fetch_tx: &mpsc::Sender<FetchResult>,
     send_chain: &mut Option<tokio::task::JoinHandle<()>>,
@@ -117,7 +116,7 @@ pub async fn execute_intent(
             // reports a failure instead of freezing the UI).
             let copy = tokio::time::timeout(
                 CLIPBOARD_TIMEOUT,
-                crate::util::clipboard::copy_best_effort(terminal.backend_mut(), &text),
+                crate::util::clipboard::copy_best_effort(writer, &text),
             )
             .await;
             let outcome = match copy {
@@ -559,19 +558,16 @@ pub async fn execute_intent(
             }
         }
         AppIntent::SetTitle(t) => {
-            let writer = terminal.backend_mut();
             if let Err(e) = title::set_title(writer, &t) {
                 tracing::warn!("failed to set terminal title: {e}");
             }
         }
         AppIntent::Notify(message) => {
-            let writer = terminal.backend_mut();
             if let Err(e) = crate::util::osc9::send_notification(writer, &message) {
                 tracing::warn!("failed to send OSC 9 notification: {e}");
             }
         }
         AppIntent::SetProgramStatus(report) => {
-            let writer = terminal.backend_mut();
             if let Err(e) = program_status::write(writer, &report) {
                 tracing::warn!("failed to report program status: {e}");
             }
@@ -1102,8 +1098,7 @@ fn report_switch_failure(app: &mut App, switch: Switch, error: impl std::fmt::Di
 ///
 /// 一张一个任务（lane 已经把并发压在 `MAX_INFLIGHT` 以内）：慢链路上一张慢图不拖住同屏的
 /// 其它图。没有连接就立刻回失败——lane 把它记成「抓不到」，不会把这几张图永远挂在「在飞」上
-/// （重连后内容重建会重新试）。从 `execute_intent` 抽出来是为了可测（同 `spawn_send_message`：
-/// 调用点需要真实终端）。
+/// （重连后内容重建会重新试）。
 pub(super) fn spawn_media_fetch(
     http: Option<wing_api_client::GatewayClient>,
     session_id: String,
@@ -1271,10 +1266,8 @@ fn spawn_send_message(
 
 /// 压缩一张粘贴进来的图片，在阻塞池上（解码 / 缩放 / JPEG 编码都是纯 CPU）。
 ///
-/// 从 `execute_intent` 抽出来是为了可测——`execute_intent` 需要 `WingTerminal`
-/// （真实 stdout），单测造不出来（同 `deliver_user_message` 的抽取理由）。错误在这里
-/// 格式化成给 toast 的文案；`Err(String)` 而不是 `CompressError`，是因为调用点只需要
-/// 一句话（阻塞池的 join 失败也只有这句话能说）。
+/// 错误在这里格式化成给 toast 的文案；`Err(String)` 而不是 `CompressError`，
+/// 是因为调用点只需要一句话（也用于阻塞池的 join 失败）。
 pub(super) async fn compress_clipboard_image(
     bytes: Vec<u8>,
     options: CompressOptions,

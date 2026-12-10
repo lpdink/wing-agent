@@ -2004,8 +2004,7 @@ fn test_a_compaction_receipt_from_another_session_still_clears_the_block() {
 
 // ── /compact 的落地（`dispatch_compact`）──
 //
-// `execute_intent` 需要 `WingTerminal`，所以往返这一段抽成了独立函数
-// （同 `dispatch_send_message`）。这里直接驱动它：无连接、成功、409 三条路径。
+// 直接驱动压缩派发，验证无连接、成功和 409 三条回执路径。
 
 /// 一个只答 `/api/session/compact` 的极简 HTTP 服务：返回给定的状态码与响应体。
 async fn compact_endpoint(status: u16, body: &'static str) -> String {
