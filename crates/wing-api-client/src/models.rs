@@ -1463,7 +1463,7 @@ pub struct SettingNode {
     /// 子节点（`kind == object`）。
     #[serde(default)]
     pub children: Vec<SettingNode>,
-    /// 单一列表元素或有类型的 map 值模板。
+    /// 单一列表元素或有类型的 map 值模板。具体 map 键通过 [`Self::node_at`] 定位到该模板。
     #[serde(default)]
     pub element: Option<Box<SettingNode>>,
     /// 元素形态（`kind == list` 且元素是 **union**，如 `list[A | B]`）：
@@ -1486,42 +1486,49 @@ fn default_true() -> bool {
     true
 }
 
-/// 规范路径的一步（文法：`segment := name | name "[" idx "]" | name "[]"`）。
-///
-/// `Key` 与它的下标总成对出现：下标属于**前一个** `Key`（`a[0].b` → `Key("a"), Index(0), Key("b")`）。
+/// 设置路径的一步。方括号选择器跟在所属字段的 [`PathStep::Key`] 之后。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathStep {
     /// `name`
     Key(String),
-    /// `name[i]` 的**具体**下标（values / problems / changed 里的路径用）。
+    /// `name[i]` 的具体列表下标。
     Index(usize),
-    /// `name[]` 的**元素模板**（catalog 自己的路径用）；模板 → 具体是**一对多**展开，
-    /// 由前端按文档实际长度完成，所以它不是 `Index(0)`。
+    /// `name[]` 的列表元素或 map 值模板。
     Element,
+    /// `name["dev.one"]` 的具体 map 键，按 JSON 字符串解码。
+    MapKey(String),
 }
 
 impl SettingNode {
-    /// 按规范路径查节点（文法：`a.b` / `a[i].b` / `a[].b`）。
+    /// 按设置路径查目录节点。可带根名前缀，空路径返回自身。
     ///
-    /// - 根节点的 `key` 是**可选**前缀：`config.gateway.port` 与 `gateway.port` 等价
-    ///   （仅当首段不命中任何子节点、且等于本节点的 `key` 时吃掉它）；
-    /// - `[i]` / `[]` 走 `element`（单一元素类型）；列表声明的是 `variants`（union 元素）时
-    ///   返回 `None`——元素形态只有**文档里的实际值**才能判定，调用方改用
-    ///   [`Self::select_variant`]；
-    /// - 下标**不查界**（catalog 是模板，不知道文档有多长）：`providers[7]` 与 `providers[0]`
-    ///   解析到同一个元素模板；
-    /// - 空路径 = 自己。
+    /// map 的点式键、引号键和 `[]` 都定位到值模板。列表的 `[i]` 和 `[]` 定位到
+    /// 单一元素模板。目录没有文档值，遇到 union 元素时返回 `None`。
     pub fn node_at(&self, path: &str) -> Option<&SettingNode> {
         let steps = parse_path(path)?;
-        let steps = self.strip_root_prefix(&steps);
         let mut node = self;
-        for step in steps {
-            node = match step {
-                PathStep::Key(name) => node.child(name)?,
-                PathStep::Index(_) | PathStep::Element => node.element.as_deref()?,
-            };
+        for step in self.strip_root_prefix(&steps) {
+            node = node.path_child(step, None)?;
         }
         Some(node)
+    }
+
+    /// 沿一步路径查目录。`value` 是具体列表元素的文档值，用于选择 union 形态。
+    pub fn path_child(
+        &self,
+        step: &PathStep,
+        value: Option<&serde_json::Value>,
+    ) -> Option<&SettingNode> {
+        match (&self.kind, step) {
+            (SettingKind::Map, PathStep::Key(_) | PathStep::MapKey(_) | PathStep::Element)
+            | (SettingKind::List, PathStep::Element) => self.element.as_deref(),
+            (SettingKind::List, PathStep::Index(_)) => self
+                .element
+                .as_deref()
+                .or_else(|| self.select_variant(value?)),
+            (_, PathStep::Key(name)) => self.child(name),
+            _ => None,
+        }
     }
 
     /// 根名是可选的路径前缀：首段等于本节点的 `key`、且没有同名子节点时吃掉它。
@@ -1620,42 +1627,45 @@ impl SettingNode {
     }
 }
 
-/// 解析规范路径；文法之外的输入返回 `None`。
+/// 解析设置路径。路径为空时得到根，非法路径返回 `None`。
 ///
-/// 这是规范路径文法的 Rust 侧实现（Python 侧是 `document.py` 的同名函数）：catalog 寻址
-/// （[`SettingNode::node_at`]）与前端路径工具共用它，避免第二份实现漂移。
-///
-/// 空串是合法路径（= 根自己）。`[i]` 必须是**非负十进制整数**：没有符号位（`a[+1]` / `a[-1]`
-/// 都非法），且超出 `usize` 即非法——注意这与"下标越界"无关，见 [`SettingNode::node_at`]；
-/// `[]` 是元素模板（[`PathStep::Element`]）。
+/// 字段名用点连接。字段可带一个选择器 `[i]`、`[]` 或 `["key"]`，分别表示列表下标、
+/// 元素模板或具体 map 键。引号内按 JSON 解码，键中的点不分段。
 pub fn parse_path(path: &str) -> Option<Vec<PathStep>> {
-    if path.is_empty() {
-        return Some(Vec::new());
-    }
+    let mut remaining = path;
     let mut steps = Vec::new();
-    for segment in path.split('.') {
-        let (name, index) = match segment.find('[') {
-            None => (segment, None),
-            Some(open) => (
-                &segment[..open],
-                Some(segment[open + 1..].strip_suffix(']')?),
-            ),
-        };
+    while !remaining.is_empty() {
+        let name_end = remaining.find(['.', '[']).unwrap_or(remaining.len());
+        let (name, tail) = remaining.split_at(name_end);
         if !is_path_name(name) {
             return None;
         }
         steps.push(PathStep::Key(name.to_owned()));
-        match index {
-            None => {}
-            Some("") => steps.push(PathStep::Element),
-            Some(raw) => {
-                // 规范路径的下标是**非负十进制整数**，没有符号位：`usize::from_str` 会接受
-                // 前导 `+`（`a[+1]`），而 Python 侧按 `str.isdigit()` 会拒 —— 两边同口径。
-                // 溢出仍由 `parse` 的 `Err` 兜住。
-                if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        remaining = tail;
+
+        if let Some(subscript) = remaining.strip_prefix('[') {
+            if subscript.starts_with('"') {
+                let mut key = serde_json::Deserializer::from_str(subscript).into_iter::<String>();
+                steps.push(PathStep::MapKey(key.next()?.ok()?));
+                remaining = subscript[key.byte_offset()..].strip_prefix(']')?;
+            } else {
+                let (index, tail) = subscript.split_once(']')?;
+                let step = if index.is_empty() {
+                    PathStep::Element
+                } else if index.bytes().all(|byte| byte.is_ascii_digit()) {
+                    PathStep::Index(index.parse().ok()?)
+                } else {
                     return None;
-                }
-                steps.push(PathStep::Index(raw.parse().ok()?));
+                };
+                steps.push(step);
+                remaining = tail;
+            }
+        }
+
+        if !remaining.is_empty() {
+            remaining = remaining.strip_prefix('.')?;
+            if remaining.is_empty() {
+                return None;
             }
         }
     }
@@ -2807,6 +2817,14 @@ mod settings_tests {
             parse_path("_a1").unwrap(),
             vec![PathStep::Key("_a1".into())]
         );
+        assert_eq!(
+            parse_path(r#"a["dev\".one]"].port"#).unwrap(),
+            vec![
+                PathStep::Key("a".into()),
+                PathStep::MapKey("dev\".one]".into()),
+                PathStep::Key("port".into()),
+            ]
+        );
         assert_eq!(parse_path("").unwrap(), Vec::new());
         for bad in [
             "a.",
@@ -2815,6 +2833,9 @@ mod settings_tests {
             "a[",
             "a]",
             "a[x]",
+            r#"a["dev.one]"#,
+            r#"a["dev.one"]suffix"#,
+            r#"a["\q"]"#,
             "a[0",
             "a[0]x",
             "a[]]",
@@ -2826,6 +2847,59 @@ mod settings_tests {
         ] {
             assert!(parse_path(bad).is_none(), "{bad} 必须判非法");
         }
+    }
+
+    #[test]
+    fn node_at_resolves_fleet_host_map_paths() {
+        let mut root = schema().root;
+        root.children.push(serde_json::from_value(json!({
+            "key": "fleet", "path": "fleet", "title": "Fleet", "doc": "", "kind": "object",
+            "children": [{
+                "key": "hosts", "path": "fleet.hosts", "title": "Hosts", "doc": "", "kind": "map",
+                "element": {
+                    "key": "[]", "path": "fleet.hosts[]", "title": "Host", "doc": "", "kind": "object",
+                    "children": [
+                        {"key": "hostname", "path": "fleet.hosts[].hostname", "title": "Hostname", "doc": "", "kind": "str"},
+                        {"key": "user", "path": "fleet.hosts[].user", "title": "User", "doc": "", "kind": "str"},
+                        {"key": "port", "path": "fleet.hosts[].port", "title": "Port", "doc": "", "kind": "int"},
+                        {"key": "api_key", "path": "fleet.hosts[].api_key", "title": "API key", "doc": "", "kind": "secret", "secret": true},
+                    ]
+                }
+            }]
+        })).unwrap());
+
+        for (path, template, kind) in [
+            (
+                "fleet.hosts.dev.port",
+                "fleet.hosts[].port",
+                SettingKind::Int,
+            ),
+            (
+                r#"fleet.hosts["dev.one"].port"#,
+                "fleet.hosts[].port",
+                SettingKind::Int,
+            ),
+            (
+                r#"fleet.hosts["dev.one"].api_key"#,
+                "fleet.hosts[].api_key",
+                SettingKind::Secret,
+            ),
+            ("fleet.hosts.dev", "fleet.hosts[]", SettingKind::Object),
+            ("fleet.hosts", "fleet.hosts", SettingKind::Map),
+            ("fleet.hosts[].port", "fleet.hosts[].port", SettingKind::Int),
+        ] {
+            let node = root
+                .node_at(path)
+                .unwrap_or_else(|| panic!("missing node for {path}"));
+            assert_eq!(node.path, template);
+            assert_eq!(node.secret, kind == SettingKind::Secret);
+            assert_eq!(node.kind, kind);
+        }
+        let unknown = r#"fleet.hosts["dev.one"].nope"#;
+        assert!(parse_path(unknown).is_some());
+        assert!(root.node_at(unknown).is_none());
+        assert!(root.node_at("fleet.hosts[0].port").is_none());
+        assert!(root.node_at(r#"gateway["port"]"#).is_none());
     }
 
     #[test]

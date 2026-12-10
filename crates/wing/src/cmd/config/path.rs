@@ -164,37 +164,22 @@ pub(super) fn incoming_json(node: &SettingNode, incoming: Incoming<'_>) -> Resul
 // 路径与目录
 // ============================================================
 
-/// 目录寻址：`Key` 走 `children`；`Index`/`Element` 走 `element`，
-/// union 元素（`variants`）用**文档实际值** + [`SettingNode::select_variant`] 选形态。
-///
-/// 与 [`SettingNode::node_at`] 的分工：`node_at` 在 `variants` 场景按契约返回 `None`（catalog
-/// 无法单独判定元素形态），而 CLI 手里有文档，所以这里补上"用值选形态"这一段；
-/// 路径解析仍走 `parse_path`，选形态仍走 `select_variant`——没有第二份实现。
+/// 沿已规范化的路径同时遍历目录和文档。目录用文档现值选择 union 列表元素，
+/// 用 map 的值模板定位点式键和引号键。
 pub(super) fn resolve_node<'a>(
     root: &'a SettingNode,
     document: &Value,
     steps: &[PathStep],
 ) -> Option<&'a SettingNode> {
-    // `steps` 必须是**已规范化**的（`normalize_steps`）：根前缀容忍是入口的唯一职责，
-    // 这里不再各判一半——否则"目录寻址认这个前缀、文档操作不认"就会重现。
     let mut node = root;
-    let mut value: Option<&Value> = Some(document);
+    let mut value = Some(document);
     for step in steps {
-        match step {
-            PathStep::Key(name) => {
-                node = node.children.iter().find(|child| &child.key == name)?;
-                value = value.and_then(|current| current.get(name));
-            }
-            PathStep::Index(index) => {
-                let item = value.and_then(|current| current.get(*index));
-                node = element_target(node, item)?;
-                value = item;
-            }
-            PathStep::Element => {
-                node = element_target(node, None)?;
-                value = None;
-            }
-        }
+        value = match step {
+            PathStep::Key(name) | PathStep::MapKey(name) => value.and_then(|item| item.get(name)),
+            PathStep::Index(index) => value.and_then(|item| item.get(*index)),
+            PathStep::Element => None,
+        };
+        node = node.path_child(step, value)?;
     }
     Some(node)
 }

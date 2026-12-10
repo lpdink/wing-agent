@@ -33,7 +33,7 @@
 //! [`path_is_within`] / [`get_path`]）与下标重排（[`remap_index`] / [`remove_index_map`] /
 //! [`swap_index_map`]）没有策略：两种语义下它们是同一件事。
 //!
-//! 路径文法冻结，解析器是 [`parse_path`]（三变体 Key / Index / Element，
+//! 路径文法冻结，解析器是 [`parse_path`]（Key / Index / Element / MapKey，
 //! 下标不查界）。本模块只加「用」它的原语，**没有第二份解析**；编辑入口一律收
 //! `&[PathStep]`（已解析的规范路径），字符串入口只留给本来就按字符串存索引的
 //! [`ancestors`] / [`remap_index`]。
@@ -63,7 +63,7 @@ const TEMPLATE_STEP: &str = "模板路径（[]）不能用于写操作";
 // 路径代数
 // ============================================================
 
-/// 规范路径 → 文本（`Key` 用 `.` 连接，`Index` / `Element` 用方括号）。
+/// 规范路径 → 文本（`Key` 用 `.` 连接，`Index` / `Element` / `MapKey` 用方括号）。
 pub fn format_path(steps: &[PathStep]) -> String {
     let mut out = String::new();
     for step in steps {
@@ -80,6 +80,11 @@ pub fn format_path(steps: &[PathStep]) -> String {
                 out.push(']');
             }
             PathStep::Element => out.push_str("[]"),
+            PathStep::MapKey(name) => {
+                out.push('[');
+                out.push_str(&serde_json::to_string(name).expect("JSON string"));
+                out.push(']');
+            }
         }
     }
     out
@@ -91,7 +96,7 @@ pub fn get_path<'a>(doc: &'a Value, steps: &[PathStep]) -> Option<&'a Value> {
     let mut current = doc;
     for step in steps {
         current = match step {
-            PathStep::Key(name) => current.get(name)?,
+            PathStep::Key(name) | PathStep::MapKey(name) => current.get(name)?,
             PathStep::Index(index) => current.get(*index)?,
             PathStep::Element => return None,
         };
@@ -217,7 +222,7 @@ fn set_path_at(
         return Ok(());
     }
     match &steps[at] {
-        PathStep::Key(name) => {
+        PathStep::Key(name) | PathStep::MapKey(name) => {
             if !current.is_object() {
                 match policy {
                     Policy::Strict => {
@@ -298,7 +303,7 @@ pub fn unset_path(doc: &mut Value, steps: &[PathStep], policy: Policy) -> Result
         };
     };
     match first {
-        PathStep::Key(name) => {
+        PathStep::Key(name) | PathStep::MapKey(name) => {
             let Some(object) = doc.as_object_mut() else {
                 return Ok(false);
             };
@@ -509,7 +514,7 @@ fn list_slot<'a>(
     let mut current = doc;
     for step in parents {
         let next = match step {
-            PathStep::Key(name) => current.get_mut(name),
+            PathStep::Key(name) | PathStep::MapKey(name) => current.get_mut(name),
             PathStep::Index(inner) => current.get_mut(*inner),
             PathStep::Element => return Err(TEMPLATE_STEP.to_string()),
         };

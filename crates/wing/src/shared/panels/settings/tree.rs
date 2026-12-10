@@ -36,6 +36,7 @@ use super::edit::ScalarKind;
 use super::edit::editor_kind;
 use super::edit::fmt_f64;
 use super::groups::member_nodes;
+use crate::shared::doc_edit::format_path;
 use crate::shared::doc_edit::index_path;
 use crate::shared::doc_edit::join_path;
 use crate::shared::doc_edit::path_is_within;
@@ -571,23 +572,15 @@ pub(crate) fn concrete_node<'a>(
 ) -> Option<&'a SettingNode> {
     let steps = parse_path(path)?;
     let mut node = catalog;
-    let mut walked = String::new();
-    for step in &steps {
-        match step {
-            PathStep::Key(name) => {
-                node = node.children.iter().find(|child| child.key == *name)?;
-                walked = join_path(&walked, name);
-            }
-            PathStep::Index(index) => {
-                walked = index_path(&walked, *index);
-                node = match (node.element.as_deref(), node.variants.as_deref()) {
-                    (Some(element), _) => element,
-                    (None, Some(_)) => node.select_variant(doc.value(root, &walked)?)?,
-                    _ => return None,
-                };
-            }
+    for (index, step) in steps.iter().enumerate() {
+        let value = match step {
             PathStep::Element => return None,
-        }
+            PathStep::Index(_) if node.variants.is_some() => {
+                doc.value(root, &format_path(&steps[..=index]))
+            }
+            _ => None,
+        };
+        node = node.path_child(step, value)?;
     }
     Some(node)
 }

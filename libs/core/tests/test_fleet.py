@@ -81,6 +81,23 @@ def test_ssh_environment_include_and_static_match(tmp_path, monkeypatch):
     assert not marker.exists()
 
 
+def test_fleet_settings_map_value_paths():
+    catalog = build_catalog()
+    for path, template, kind in (
+        ("fleet.hosts.dev.port", "fleet.hosts[].port", "int"),
+        ('fleet.hosts["dev.one"].port', "fleet.hosts[].port", "int"),
+        ('fleet.hosts["dev.one"].api_key', "fleet.hosts[].api_key", "secret"),
+        ("fleet.hosts.dev", "fleet.hosts[]", "object"),
+        ("fleet.hosts", "fleet.hosts", "map"),
+        ("fleet.hosts[].port", "fleet.hosts[].port", "int"),
+    ):
+        node = node_at_path(catalog, path)
+        assert node is not None and (node.path, node.kind) == (template, kind)
+        assert node.secret == (kind == "secret")
+    assert node_at_path(catalog, 'fleet.hosts["dev.one"].nope') is None
+    assert node_at_path(catalog, "fleet.hosts[0].port") is None
+
+
 def test_fleet_settings_map_masks_and_restores_keys_by_alias():
     catalog = build_catalog()
     for path in (

@@ -30,34 +30,14 @@ use crate::shared::doc_edit::Policy;
 pub(crate) fn nearest_list(catalog: &SettingNode, path: &str) -> Option<String> {
     let steps = parse_path(path)?;
     let mut node = catalog;
-    let mut concrete = String::new();
-    let mut last_list: Option<String> = None;
-    for step in &steps {
-        match step {
-            PathStep::Key(name) => {
-                let Some(child) = node.children.iter().find(|child| child.key == *name) else {
-                    break;
-                };
-                concrete = doc_edit::join_path(&concrete, name);
-                node = child;
-            }
-            PathStep::Index(index) => {
-                let Some(element) = node.element.as_deref() else {
-                    break;
-                };
-                concrete = doc_edit::index_path(&concrete, *index);
-                node = element;
-            }
-            PathStep::Element => {
-                let Some(element) = node.element.as_deref() else {
-                    break;
-                };
-                concrete.push_str("[]");
-                node = element;
-            }
-        }
+    let mut last_list = None;
+    for (index, step) in steps.iter().enumerate() {
+        let Some(child) = node.path_child(step, None) else {
+            break;
+        };
+        node = child;
         if node.kind == SettingKind::List {
-            last_list = Some(concrete.clone());
+            last_list = Some(doc_edit::format_path(&steps[..=index]));
         }
     }
     last_list

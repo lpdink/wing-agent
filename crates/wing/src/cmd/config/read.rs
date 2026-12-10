@@ -413,7 +413,7 @@ pub(super) fn make_row(
         value: if masked || structural {
             None
         } else {
-            value.cloned()
+            value.map(|value| redact_secrets(node, value))
         },
         has_default: node.has_default,
         default: if masked { None } else { node.default.clone() },
@@ -451,7 +451,7 @@ mod tests {
     use crate::cmd::config::ConfigCommand;
     use crate::cmd::config::testkit::*;
     use serde_json::{Value, json};
-    use wing_api_client::models::{SecretPresence, SecretState};
+    use wing_api_client::models::{SecretPresence, SecretState, SettingKind};
 
     // ------------------------------------------------------------
     // 渲染
@@ -687,6 +687,99 @@ mod tests {
         .await;
         let parsed: Value = serde_json::from_str(stdout.trim()).expect("json");
         assert_eq!(parsed["node"]["default"], json!(32523));
+    }
+
+    #[tokio::test]
+    async fn config_commands_address_typed_map_values() {
+        let mut root = catalog();
+        let mut fleet = node("fleet", "fleet", SettingKind::Object);
+        let mut hosts = node("hosts", "fleet.hosts", SettingKind::Map);
+        let mut host = node("[]", "fleet.hosts[]", SettingKind::Object);
+        let mut key = node("api_key", "fleet.hosts[].api_key", SettingKind::Secret);
+        key.secret = true;
+        host.children = vec![node("port", "fleet.hosts[].port", SettingKind::Int), key];
+        hosts.element = Some(Box::new(host));
+        fleet.children = vec![hosts];
+        root.children.push(fleet);
+
+        let mut backend = FakeBackend::healthy(
+            root,
+            json!({"fleet": {"hosts": {
+                "dev": {"port": 3201}, "dev.one": {"port": 3202, "api_key": "synthetic-key"}
+            }}}),
+        );
+        let get = backend.get.as_mut().unwrap();
+        get.secrets.insert(
+            r#"fleet.hosts["dev.one"].api_key"#.to_owned(),
+            SecretState {
+                state: SecretPresence::Set,
+                hint: None,
+            },
+        );
+        get.problems.push(problem(
+            Some(r#"fleet.hosts["dev.one"].port"#),
+            "invalid_value",
+            "test diagnostic",
+            None,
+        ));
+
+        for (path, expected) in [
+            ("fleet.hosts.dev.port", json!(3201)),
+            (r#"fleet.hosts["dev.one"].port"#, json!(3202)),
+            (r#"fleet.hosts["dev.one"].api_key"#, Value::Null),
+            ("fleet.hosts.dev", json!({"port": 3201})),
+            (
+                "fleet.hosts",
+                json!({"dev": {"port": 3201}, "dev.one": {"port": 3202, "api_key": null}}),
+            ),
+        ] {
+            let (code, stdout, stderr) = run_cmd(
+                &backend,
+                ConfigCommand::Get {
+                    path: path.to_owned(),
+                },
+                true,
+            )
+            .await;
+            assert_eq!(code, 0, "{stderr}");
+            let result: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(result["path"], path);
+            assert_eq!(result["value"], expected);
+            if path.ends_with(".api_key") {
+                assert_eq!(result["secret"]["state"], "set");
+            }
+            if path == r#"fleet.hosts["dev.one"].port"# {
+                assert_eq!(result["problem"]["message"], "test diagnostic");
+            }
+        }
+        let (code, _, _) = run_cmd(
+            &backend,
+            ConfigCommand::Get {
+                path: r#"fleet.hosts["dev.one"].nope"#.to_owned(),
+            },
+            true,
+        )
+        .await;
+        assert_eq!(code, 4);
+
+        backend.get.as_mut().unwrap().values["fleet"]["hosts"]["dev.one"]["api_key"] = Value::Null;
+        let (code, _, stderr) = run_cmd(
+            &backend,
+            ConfigCommand::Set {
+                path: r#"config.fleet.hosts["dev.one"].port"#.to_owned(),
+                value: Some("3210".to_owned()),
+                json_value: None,
+                force: false,
+            },
+            true,
+        )
+        .await;
+        assert_eq!(code, 0, "{stderr}");
+        let doc = backend.last_document();
+        assert_eq!(doc["fleet"]["hosts"]["dev.one"]["port"], 3210);
+        assert_eq!(doc["fleet"]["hosts"]["dev"]["port"], 3201);
+        assert!(doc["fleet"]["hosts"]["dev.one"]["api_key"].is_null());
+        assert_eq!(doc["fleet"]["hosts"].as_object().unwrap().len(), 2);
     }
 
     /// `get --json` 是编排器消费的最富形状（含完整 `node`）——钉住字段名与递归结构。

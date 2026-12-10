@@ -5,7 +5,8 @@
 use serde::Serialize;
 use serde_json::Value;
 use wing_api_client::models::{
-    SecretState, SettingNode, SettingProblem, SettingsGetResponse, SettingsSchemaResponse,
+    SecretState, SettingKind, SettingNode, SettingProblem, SettingsGetResponse,
+    SettingsSchemaResponse,
 };
 
 use super::Outcome;
@@ -40,13 +41,17 @@ pub(super) fn redact_secrets(node: &SettingNode, value: &Value) -> Value {
     if node.secret {
         return Value::Null;
     }
-    if !node.children.is_empty() {
+    let map_value = (node.kind == SettingKind::Map)
+        .then_some(node.element.as_deref())
+        .flatten();
+    if !node.children.is_empty() || map_value.is_some() {
         let Value::Object(map) = value else {
             return value.clone();
         };
         let mut redacted = serde_json::Map::new();
         for (key, item) in map {
-            let item = match node.children.iter().find(|child| &child.key == key) {
+            let child = map_value.or_else(|| node.children.iter().find(|child| &child.key == key));
+            let item = match child {
                 Some(child) => redact_secrets(child, item),
                 None => item.clone(),
             };
