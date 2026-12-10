@@ -159,6 +159,7 @@ pub struct App {
     recover_live_only: bool,
     /// Local originals wait here for an exact gateway event or manual recovery.
     local_sends: Vec<LocalSend>,
+    first_sends: std::collections::HashMap<String, Arc<std::sync::Mutex<draft::FirstSend>>>,
     draft_recovery_epoch: u64,
     /// In-app text selection — one gesture, anchored in the *content*
     /// coordinates of the region it started in (chat band or composer), with
@@ -350,6 +351,7 @@ impl App {
             history_incomplete: false,
             recover_live_only: false,
             local_sends: Vec::new(),
+            first_sends: Default::default(),
             draft_recovery_epoch: 0,
             selection: SelectionSession::default(),
             should_quit: false,
@@ -632,6 +634,17 @@ impl App {
     /// Workdir last-component label for the terminal title suffix (e.g. `myproject`).
     fn dir_label(&self) -> Option<String> {
         title::dir_label(self.status.workdir.as_deref())
+    }
+
+    pub(super) fn refresh_title(&mut self) {
+        let dir = self.dir_label();
+        let title = if self.turn.working {
+            title::title_working(self.turn.spinner.frame_str(), dir.as_deref())
+        } else {
+            title::title_idle(dir.as_deref())
+        };
+        self.turn.last_title = Some(title.clone());
+        self.push_intent(AppIntent::SetTitle(title));
     }
 
     /// Notify the user via OSC 9 + attention title when the terminal is not focused.
@@ -1425,10 +1438,8 @@ pub async fn run_app(
     app.push_intent(AppIntent::FetchInfo);
     app.push_intent(AppIntent::FetchCommands);
 
-    // Set initial terminal title (workdir suffix appears once FetchInfo lands).
-    {
-        let writer = terminal.backend_mut();
-        let _ = title::set_title(writer, &title::title_idle(app.dir_label().as_deref()));
+    if app.turn.last_title.is_none() {
+        app.refresh_title();
     }
 
     loop {
@@ -1607,7 +1618,7 @@ pub async fn run_app(
             }
             event = async {
                 transport.as_mut().unwrap().ws.recv_event().await
-            }, if transport.is_some() => {
+            }, if transport.is_some() && !app.draft_opening() => {
                 match event {
                     Some(e) => {
                         app.handle_event(e);
@@ -1761,7 +1772,7 @@ pub async fn run_app(
             }
             // Background fetch results (non-blocking HTTP queries).
             Some(result) = fetch_rx.recv() => {
-                app.handle_fetch_result(result);
+                runner::apply_fetch_result(&mut app, &mut transport, &mut send_chain, &fetch_tx, result);
                 app.chat_dirty = true;
             }
             // Picture freshness: re-`stat` the pictures on screen at the lane's

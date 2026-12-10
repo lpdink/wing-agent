@@ -210,9 +210,12 @@ fn feed_models(app: &mut App, providers: Vec<wing_api_client::models::ProviderMo
     let session_id = app.session_id().unwrap().to_owned();
     app.handle_fetch_result(crate::app::intent::FetchResult {
         session_id,
-        payload: crate::app::intent::FetchPayload::Models(
-            wing_api_client::models::ModelsResponse { providers },
-        ),
+        payload: crate::app::intent::FetchPayload::Directory {
+            client_id: String::new(),
+            directory: crate::app::intent::GatewayDirectory::Models(
+                wing_api_client::models::ModelsResponse { providers },
+            ),
+        },
     });
 }
 
@@ -439,7 +442,10 @@ fn fetched_commands_keep_wire_defaults_and_local_completions() {
     .unwrap();
     app.handle_fetch_result(FetchResult {
         session_id: app.session_id().unwrap().to_owned(),
-        payload: FetchPayload::Commands(response),
+        payload: FetchPayload::Directory {
+            client_id: String::new(),
+            directory: crate::app::intent::GatewayDirectory::Commands(response),
+        },
     });
     let cached: &[crate::protocol::CommandInfo] = &app.popup.cache.commands;
     assert_eq!(cached.len(), 1);

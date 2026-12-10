@@ -45,11 +45,13 @@ impl App {
         if let Some(session_id) = event.session_id() {
             match &event {
                 WingEvent::UserMessageQueued { message, .. } => {
+                    self.confirm_first_send(session_id, &message.origin_request_id);
                     self.take_local_send(session_id, &message.origin_request_id);
                 }
                 WingEvent::UserMessageAccepted {
                     origin_request_id, ..
                 } => {
+                    self.confirm_first_send(session_id, origin_request_id);
                     self.take_local_send(session_id, origin_request_id);
                 }
                 WingEvent::UserMessageCommitted {

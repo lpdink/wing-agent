@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::Request;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use hyper::{Method, Request};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -106,13 +106,74 @@ impl DraftHttp {
             session_id: session_id.to_owned(),
             replay: Some(true),
         };
-        self.post::<serde_json::Value>("/api/session/subscribe", &request, Some(client_id))
-            .await?;
+        let body = serde_json::to_vec(&request).map_err(ApiClientError::from)?;
+        self.request(
+            Method::POST,
+            "/api/session/subscribe",
+            body.into(),
+            Some(client_id),
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn send(&self, request: &ClientRequest) -> DraftHttpResult<SendMessageResponse> {
         self.post("/api/session/send", request, None).await
+    }
+
+    pub async fn validate_workspace(&self, path: &str) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct Root {
+            path: String,
+            kind: String,
+        }
+        #[derive(Deserialize)]
+        struct Roots {
+            roots: Vec<Root>,
+        }
+        #[derive(Deserialize)]
+        struct Directory {
+            path: String,
+        }
+
+        let absolute = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            let (kind, tail) = match path.split_once('/') {
+                Some(("~", tail)) => ("home", tail),
+                _ if path == "~" => ("home", ""),
+                _ if path.starts_with('~') => {
+                    anyhow::bail!("Use an absolute path for another user's home directory")
+                }
+                _ => ("cwd", path),
+            };
+            let roots: Roots = self.get("/api/workspace/roots").await?;
+            let root = roots
+                .roots
+                .iter()
+                .find(|root| root.kind == kind)
+                // The gateway deduplicates its home and working directory.
+                .or_else(|| {
+                    (kind == "cwd")
+                        .then(|| roots.roots.iter().find(|root| root.kind == "home"))
+                        .flatten()
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Gateway {kind} is unavailable; use an absolute path")
+                })?;
+            format!("{}/{tail}", root.path.trim_end_matches('/'))
+        };
+        let query: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &absolute)
+            .append_pair("limit", "1")
+            .finish();
+        let directory: Directory = self.get(&format!("/api/workspace/list?{query}")).await?;
+        Ok(directory.path)
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> DraftHttpResult<T> {
+        let body = self.request(Method::GET, path, Bytes::new(), None).await?;
+        Ok(serde_json::from_slice(&body).map_err(ApiClientError::from)?)
     }
 
     async fn post<T: DeserializeOwned>(
@@ -121,8 +182,25 @@ impl DraftHttp {
         body: &impl Serialize,
         client_id: Option<&str>,
     ) -> DraftHttpResult<T> {
-        let mut request = Request::post(format!("{}{path}", self.base_url))
-            .header(CONTENT_TYPE, "application/json");
+        let body = serde_json::to_vec(body).map_err(ApiClientError::from)?;
+        let body = self
+            .request(Method::POST, path, body.into(), client_id)
+            .await?;
+        Ok(serde_json::from_slice(&body).map_err(ApiClientError::from)?)
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+        client_id: Option<&str>,
+    ) -> DraftHttpResult<Bytes> {
+        let mut request = Request::builder().uri(format!("{}{path}", self.base_url));
+        if method == Method::POST {
+            request = request.header(CONTENT_TYPE, "application/json");
+        }
+        let mut request = request.method(method);
         if let Some(value) = &self.authorization {
             request = request.header(AUTHORIZATION, value.clone());
         }
@@ -130,9 +208,7 @@ impl DraftHttp {
             request = request.header("X-Client-Id", client_id);
         }
         let request = request
-            .body(Full::new(Bytes::from(
-                serde_json::to_vec(body).map_err(ApiClientError::from)?,
-            )))
+            .body(Full::new(body))
             .map_err(|error| ApiClientError::Connection(error.to_string()))?;
         tokio::time::timeout(Duration::from_secs(8), async {
             let response = self
@@ -159,7 +235,7 @@ impl DraftHttp {
                     body: error,
                 }));
             }
-            Ok(serde_json::from_slice(&body).map_err(ApiClientError::from)?)
+            Ok(body)
         })
         .await
         .map_err(|_| ApiClientError::Connection(format!("{path} timed out")))?

@@ -3,6 +3,7 @@
 //! The transport layer is an atomic unit: either fully connected (`Some(Transport)`)
 //! or disconnected (`None`). On reconnect, a new `Transport` replaces the old one.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -26,6 +27,7 @@ pub struct Transport {
     /// HTTP API client for session lifecycle operations.
     pub http: GatewayApiClient,
     pub(crate) draft_http: DraftHttp,
+    pub(super) subscription: Arc<Mutex<Option<String>>>,
     /// Client ID from the WS handshake (used for subscribe/unsubscribe).
     pub client_id: String,
 }
@@ -49,7 +51,7 @@ impl Recovery {
     ///
     /// 归档是唯一"数据还在、但要用命令拿回来"的结局：提示里给出可复制的恢复
     /// 命令（`wing archive --restore`）。Resumed / Fresh 不需要额外解释
-    /// （Fresh = 空白会话/已删除，与首次启动无异）。
+    /// （Fresh = 原会话已不存在）。
     pub fn notice(self, lost_session: &str) -> Option<crate::ui::toast::Toast> {
         match self {
             Recovery::Archived => Some(crate::ui::toast::Toast::warning(
@@ -76,8 +78,17 @@ impl Transport {
             ws,
             http,
             draft_http,
+            subscription: Arc::default(),
             client_id,
         })
+    }
+
+    pub(super) fn remember_subscription(&self, id: String) {
+        *self.subscription.lock().unwrap() = Some(id);
+    }
+
+    pub(super) fn forget_subscription(&self) {
+        self.subscription.lock().unwrap().take();
     }
 
     /// Switch event subscription from an old session to a new one.
@@ -92,6 +103,7 @@ impl Transport {
             .subscribe(new_session_id, &self.client_id)
             .await
             .context("subscribe new session failed")?;
+        self.remember_subscription(new_session_id.to_owned());
         if let Some(old_session_id) = old_session_id.filter(|id| *id != new_session_id)
             && let Err(e) = self.http.unsubscribe(old_session_id, &self.client_id).await
         {
@@ -140,10 +152,8 @@ impl Transport {
     /// 2. `subscribe` — re-establishes event routing; the gateway then pushes
     ///    a SyncSession which updates App state (session_id, chat replay).
     ///
-    /// A 404 from resume is permanent — the session was never persisted (blank
-    /// TUI whose gateway restarted before the first user message) or vanished
-    /// from disk. Retrying can never succeed, so instead we silently start a
-    /// fresh session over this same WebSocket, so the current TUI can continue.
+    /// A 404 from resume means the old session is unavailable. Start a fresh
+    /// session over this WebSocket so the current TUI can continue.
     ///
     /// Any other failure (network error, 5xx) is transient: returned as `Err`
     /// for the caller to retry with backoff. The WebSocket itself stays

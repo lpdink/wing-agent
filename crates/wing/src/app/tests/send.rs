@@ -69,6 +69,7 @@ enum UploadRoute {
     },
 }
 
+type PausedRoutes = Arc<Mutex<HashMap<String, Arc<Notify>>>>;
 type SessionReplies = HashMap<&'static str, (u16, &'static str)>;
 
 /// 进程内假网关（WS + HTTP 两个临时端口）。
@@ -79,6 +80,7 @@ struct FakeGateway {
     events: broadcast::Sender<Message>,
     session_requests: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     request_paths: Arc<Mutex<Vec<String>>>,
+    paused_routes: PausedRoutes,
     uploads: Arc<Mutex<Vec<Upload>>>,
     route: Arc<Mutex<UploadRoute>>,
 }
@@ -105,6 +107,7 @@ impl FakeGateway {
         let (events, _) = broadcast::channel::<Message>(16);
         let session_requests = Arc::new(Mutex::new(Vec::new()));
         let request_paths = Arc::new(Mutex::new(Vec::new()));
+        let paused_routes = PausedRoutes::default();
         let uploads: Arc<Mutex<Vec<Upload>>> = Arc::new(Mutex::new(Vec::new()));
         let route = Arc::new(Mutex::new(UploadRoute::Ok));
 
@@ -158,6 +161,7 @@ impl FakeGateway {
             let session_requests = Arc::clone(&session_requests);
             let request_paths = Arc::clone(&request_paths);
             let reply = Arc::new(reply);
+            let paused_routes = paused_routes.clone();
             tokio::spawn(async move {
                 while let Ok((mut stream, _)) = http_listener.accept().await {
                     let uploads = Arc::clone(&uploads);
@@ -165,6 +169,7 @@ impl FakeGateway {
                     let session_requests = Arc::clone(&session_requests);
                     let request_paths = Arc::clone(&request_paths);
                     let reply = Arc::clone(&reply);
+                    let paused_routes = paused_routes.clone();
                     tokio::spawn(async move {
                         let Some((head, body)) = read_request(&mut stream).await else {
                             return;
@@ -203,6 +208,10 @@ impl FakeGateway {
                                 _ => {}
                             }
                         }
+                        let pause = paused_routes.lock().unwrap().get(&target).cloned();
+                        if let Some(pause) = pause {
+                            pause.notified().await;
+                        }
                         let response = format!(
                             "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\n\
                              content-length: {}\r\nconnection: close\r\n\r\n{payload}",
@@ -224,6 +233,7 @@ impl FakeGateway {
             events,
             session_requests,
             request_paths,
+            paused_routes,
             uploads,
             route,
         }
@@ -249,6 +259,31 @@ impl FakeGateway {
             http_base: self.http_base.clone(),
             api_key: None,
         }
+    }
+
+    fn pause(&self, path: &str) -> Arc<Notify> {
+        let latch = Arc::new(Notify::new());
+        self.paused_routes
+            .lock()
+            .unwrap()
+            .insert(path.into(), latch.clone());
+        latch
+    }
+
+    async fn wait_request(&self, path: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !self
+                .request_paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request == path)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("expected fake HTTP request");
     }
 
     fn frames(&self) -> Vec<String> {
@@ -1627,10 +1662,11 @@ fn draft_app() -> crate::app::App {
 
 async fn submit_first_message(
     app: &mut crate::app::App,
-    transport: &Transport,
+    transport: &mut Option<Transport>,
     chain: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> (String, mpsc::Receiver<FetchResult>) {
-    use crate::app::{AppIntent, runner::send_from_draft};
+    use crate::app::AppIntent;
+    use crate::app::runner::{OutgoingMessage, send_from_draft};
 
     app.handle_key(key(crossterm::event::KeyCode::Enter));
     let (id, content, images) = app
@@ -1646,18 +1682,28 @@ async fn submit_first_message(
             _ => None,
         })
         .expect("submitting the composer queues a send");
-    let (tx, rx) = mpsc::channel(8);
-    send_from_draft(app, Some(transport), chain, content, id.clone(), images, tx).await;
+    let (tx, mut rx) = mpsc::channel(8);
+    send_from_draft(
+        app,
+        transport.as_ref(),
+        OutgoingMessage {
+            session_id: String::new(),
+            content,
+            images,
+            tool_call_id: None,
+            request_id: id.clone(),
+        },
+        &tx,
+    );
+    let receipt = wait_for_receipt(&mut rx).await;
+    crate::app::runner::apply_fetch_result(app, transport, chain, &tx, receipt);
     (id, rx)
 }
 
 #[tokio::test]
 async fn draft_edits_render_the_resolved_config_and_reconnect_without_a_session() {
     use crate::app::transport::Recovery;
-    use crate::app::{
-        AppIntent,
-        runner::{recover_subscription, update_draft},
-    };
+    use crate::app::{AppIntent, runner::recover_subscription};
     use ratatui::{Terminal, backend::TestBackend};
     use serde_json::json;
 
@@ -1688,9 +1734,9 @@ async fn draft_edits_render_the_resolved_config_and_reconnect_without_a_session(
         Some((200, resolved.to_string()))
     })
     .await;
-    let transport = connect(&gateway).await;
+    let mut transport = Some(connect(&gateway).await);
     let mut app = crate::app::new_draft_app(
-        &transport,
+        transport.as_ref().unwrap(),
         crate::config::AppConfig::default(),
         Some("/launch".into()),
     )
@@ -1715,7 +1761,7 @@ async fn draft_edits_render_the_resolved_config_and_reconnect_without_a_session(
                 _ => None,
             })
             .unwrap();
-        update_draft(&mut app, Some(&transport), update).await;
+        apply_draft_update(&mut app, &mut transport, update).await;
     }
     assert!(
         app.toast
@@ -1727,14 +1773,20 @@ async fn draft_edits_render_the_resolved_config_and_reconnect_without_a_session(
     let AppIntent::UpdateSession(update) = AppIntent::set_model("second-id".into()) else {
         unreachable!()
     };
-    update_draft(&mut app, Some(&transport), update).await;
+    apply_draft_update(&mut app, &mut transport, update).await;
     app.input.set_text("Keep this during reconnect");
     app.set_connected(false);
-    let replacement = connect(&gateway).await;
+    transport = Some(connect(&gateway).await);
     assert_eq!(
-        recover_subscription(&mut app, &replacement).await.unwrap(),
+        recover_subscription(&mut app, transport.as_ref().unwrap())
+            .await
+            .unwrap(),
         Recovery::Draft
     );
+    let (tx, mut rx) = mpsc::channel(8);
+    crate::app::runner::refresh_draft(&mut app, transport.as_ref(), &tx);
+    let receipt = wait_for_receipt(&mut rx).await;
+    crate::app::runner::apply_fetch_result(&mut app, &mut transport, &mut None, &tx, receipt);
     assert_eq!(app.subscription_target(), None);
     assert!(app.user_input_ready());
     assert_eq!(app.input.text(), "Keep this during reconnect");
@@ -1765,12 +1817,25 @@ async fn draft_edits_render_the_resolved_config_and_reconnect_without_a_session(
     ].iter().collect::<Vec<_>>());
 }
 
+async fn apply_draft_update(
+    app: &mut crate::app::App,
+    transport: &mut Option<Transport>,
+    update: crate::app::intent::SessionUpdate,
+) {
+    let (tx, mut rx) = mpsc::channel(8);
+    crate::app::runner::update_draft(app, transport.as_ref(), update, &tx);
+    let receipt = wait_for_receipt(&mut rx).await;
+    crate::app::runner::apply_fetch_result(app, transport, &mut None, &tx, receipt);
+}
+
 fn successful_draft_reply(target: &str, request: &serde_json::Value) -> Option<(u16, String)> {
     use serde_json::json;
 
     let body = match target {
         "/api/agent/resolve" => DRAFT_RESOLVE.to_owned(),
+        "/api/workspace/list?path=%2Fother&limit=1" => json!({"path":"/other"}).to_string(),
         "/api/session/create" => json!({"session_id":request["session_id"], "template_name":"draft-default", "backend":"file"}).to_string(),
+        "/api/session/resume" => json!({"session_id":request["session_id"]}).to_string(),
         "/api/session/subscribe" | "/api/session/unsubscribe" => json!({"ok":true}).to_string(),
         "/api/session/send" => json!({"ok":true, "request_id":request["request_id"]}).to_string(),
         _ => panic!("unexpected request {target}"),
@@ -1782,15 +1847,17 @@ fn successful_draft_reply(target: &str, request: &serde_json::Value) -> Option<(
 async fn draft_submits_once_with_replay_then_uploads_and_returns_to_draft() {
     use crate::app::{
         AppIntent,
-        runner::{new_draft, resolve_draft, update_draft},
+        runner::{new_draft, resolve_draft},
     };
     use crossterm::event::KeyCode;
     use serde_json::json;
 
     let gateway = FakeGateway::start_with_session_handler(successful_draft_reply).await;
-    let transport = connect(&gateway).await;
+    let mut transport = Some(connect(&gateway).await);
     let mut app = draft_app();
-    resolve_draft(&mut app, &transport).await.unwrap();
+    resolve_draft(&mut app, transport.as_ref().unwrap())
+        .await
+        .unwrap();
     for intent in [
         AppIntent::set_thinking(false, Some("high".into())),
         AppIntent::set_workdir("/other".into()),
@@ -1798,7 +1865,7 @@ async fn draft_submits_once_with_replay_then_uploads_and_returns_to_draft() {
         let AppIntent::UpdateSession(update) = intent else {
             unreachable!()
         };
-        update_draft(&mut app, Some(&transport), update).await;
+        apply_draft_update(&mut app, &mut transport, update).await;
     }
     assert!(
         gateway
@@ -1806,12 +1873,12 @@ async fn draft_submits_once_with_replay_then_uploads_and_returns_to_draft() {
             .lock()
             .unwrap()
             .iter()
-            .all(|(path, _)| path == "/api/agent/resolve")
+            .all(|(path, _)| !path.starts_with("/api/session/"))
     );
     app.input.set_text("first message");
     app.input.insert_image(image(0xAB, 32));
     let mut chain = None;
-    let (request_id, mut rx) = submit_first_message(&mut app, &transport, &mut chain).await;
+    let (request_id, mut rx) = submit_first_message(&mut app, &mut transport, &mut chain).await;
     let id = app.session_id().unwrap().to_owned();
     assert_eq!(app.subscription_target(), Some(id.as_str()));
     app.input.set_text("second message");
@@ -1832,29 +1899,29 @@ async fn draft_submits_once_with_replay_then_uploads_and_returns_to_draft() {
     assert!(gateway.frames().is_empty());
     {
         let requests = gateway.session_requests.lock().unwrap();
-        assert_eq!(requests[2].0, "/api/session/create");
-        let create = &requests[2].1;
+        assert_eq!(requests[3].0, "/api/session/create");
+        let create = &requests[3].1;
         assert_eq!(create["session_id"], id);
         assert_eq!(create["template_name"], "draft-default");
         assert_eq!(create["workspace"], "/other");
         assert_eq!(create["agent"], json!({"effort":"high"}));
         assert_eq!(create["thinking"], false);
         assert_eq!(
-            requests[3],
+            requests[4],
             (
                 "/api/session/subscribe".into(),
                 json!({"session_id":id,"replay":true})
             )
         );
-        let send = &requests[4].1;
-        assert_eq!(requests[4].0, "/api/session/send");
+        let send = &requests[5].1;
+        assert_eq!(requests[5].0, "/api/session/send");
         assert_eq!(send["request_id"], request_id);
         assert_eq!(send["session_id"], id);
         assert_eq!(send["content"], "first message");
         assert_eq!(send["media"][0]["bytes"], 32);
         assert_eq!(gateway.uploads()[0].body, vec![0xAB; 32]);
         assert_eq!(
-            gateway.request_paths.lock().unwrap()[2..],
+            gateway.request_paths.lock().unwrap()[3..],
             [
                 "/api/session/create".to_string(),
                 "/api/session/subscribe".to_string(),
@@ -1870,7 +1937,10 @@ async fn draft_submits_once_with_replay_then_uploads_and_returns_to_draft() {
             .iter()
             .any(|intent| matches!(intent, AppIntent::NewDraft))
     );
-    new_draft(&mut app, Some(&transport)).await;
+    let (tx, mut rx) = mpsc::channel(8);
+    new_draft(&mut app, transport.as_ref(), &tx);
+    let receipt = wait_for_receipt(&mut rx).await;
+    crate::app::runner::apply_fetch_result(&mut app, &mut transport, &mut None, &tx, receipt);
     app.handle_event(switch_snapshot(&id));
     assert_eq!(app.session_id(), None);
     assert_eq!(app.subscription_target(), None);
@@ -1879,11 +1949,11 @@ async fn draft_submits_once_with_replay_then_uploads_and_returns_to_draft() {
     assert!(app.chat.pending_submission(&request_id).is_none());
     let requests = gateway.session_requests.lock().unwrap();
     assert_eq!(
-        requests[5],
+        requests[6],
         ("/api/session/unsubscribe".into(), json!({"session_id":id}))
     );
-    assert_eq!(requests[6], ("/api/agent/resolve".into(), json!({})));
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests[7], ("/api/agent/resolve".into(), json!({})));
+    assert_eq!(requests.len(), 8);
 }
 
 #[tokio::test]
@@ -1906,14 +1976,16 @@ async fn retry_reuses_the_draft_id_after_a_lost_create_response_and_failed_subsc
         successful_draft_reply(target, request)
     })
     .await;
-    let transport = connect(&gateway).await;
+    let mut transport = Some(connect(&gateway).await);
     let mut app = draft_app();
-    resolve_draft(&mut app, &transport).await.unwrap();
+    resolve_draft(&mut app, transport.as_ref().unwrap())
+        .await
+        .unwrap();
     let mut chain = None;
     app.input.set_text("retry me");
     app.input.insert_image(image(0xCD, 16));
     for _ in 0..2 {
-        let (_, mut receipt) = submit_first_message(&mut app, &transport, &mut chain).await;
+        let (_, mut receipt) = submit_first_message(&mut app, &mut transport, &mut chain).await;
         assert!(receipt.recv().await.is_none());
         assert!(app.session_id().is_none());
         assert!(chain.is_none());
@@ -1922,7 +1994,7 @@ async fn retry_reuses_the_draft_id_after_a_lost_create_response_and_failed_subsc
         assert!(app.input.text().contains("retry me"));
         assert!(app.input.text().contains("Image #1"));
     }
-    let (_, mut receipt) = submit_first_message(&mut app, &transport, &mut chain).await;
+    let (_, mut receipt) = submit_first_message(&mut app, &mut transport, &mut chain).await;
     apply_written_receipt(&mut app, &mut receipt).await;
     chain.take().unwrap().await.unwrap();
     let requests = gateway.session_requests.lock().unwrap();
@@ -1959,13 +2031,15 @@ async fn first_upload_failure_retries_http_in_the_created_session_then_uses_live
         400,
         r#"{"error":"bad_media","detail":"temporary fixture failure"}"#,
     );
-    let transport = connect(&gateway).await;
+    let mut transport = Some(connect(&gateway).await);
     let mut app = draft_app();
-    resolve_draft(&mut app, &transport).await.unwrap();
+    resolve_draft(&mut app, transport.as_ref().unwrap())
+        .await
+        .unwrap();
     app.input.set_text("send after uploading");
     app.input.insert_image(image(0xEF, 16));
     let mut chain = None;
-    let (_, mut receipt) = submit_first_message(&mut app, &transport, &mut chain).await;
+    let (_, mut receipt) = submit_first_message(&mut app, &mut transport, &mut chain).await;
     let session_id = app.session_id().unwrap().to_owned();
     app.handle_event(switch_snapshot(&session_id));
     app.handle_fetch_result(wait_for_receipt(&mut receipt).await);
@@ -2001,7 +2075,7 @@ async fn first_upload_failure_retries_http_in_the_created_session_then_uses_live
             })
             .unwrap();
         let (tx, mut rx) = mpsc::channel(1);
-        dispatch_send_message(&mut app, Some(&transport), &mut chain, intent, tx);
+        dispatch_send_message(&mut app, transport.as_ref(), &mut chain, intent, tx);
         apply_written_receipt(&mut app, &mut rx).await;
     }
     chain.take().unwrap().await.unwrap();
@@ -2015,4 +2089,386 @@ async fn first_upload_failure_retries_http_in_the_created_session_then_uses_live
     assert_eq!(requests[3].1["content"], "send after uploading");
     assert_eq!(requests[3].1["media"][0]["bytes"], 16);
     assert_eq!(gateway.uploads().len(), 2);
+}
+
+#[tokio::test]
+async fn draft_first_send_waits_for_live_subscription_and_suppresses_reentry() {
+    use crate::app::runner::{OutgoingMessage, apply_fetch_result, resolve_draft, send_from_draft};
+
+    let gateway = FakeGateway::start_with_session_handler(successful_draft_reply).await;
+    let hold = gateway.pause("/api/session/subscribe");
+    let mut transport = Some(connect(&gateway).await);
+    let mut app = draft_app();
+    resolve_draft(&mut app, transport.as_ref().unwrap())
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut chain = None;
+    for (id, content) in [("first", "first message"), ("next", "next message")] {
+        app.chat.push_pending(id.into(), Submission::text(content));
+        send_from_draft(
+            &mut app,
+            transport.as_ref(),
+            OutgoingMessage {
+                session_id: String::new(),
+                content: content.into(),
+                request_id: id.into(),
+                tool_call_id: None,
+                images: vec![],
+            },
+            &tx,
+        );
+        gateway.wait_request("/api/session/subscribe").await;
+    }
+    assert!(app.input.text().contains("next message"));
+    assert!(app.draft_opening());
+    // The composer can process another key while the subscription response is held.
+    app.handle_key(key(crossterm::event::KeyCode::Char('x')));
+    assert!(app.input.text().contains('x'));
+    gateway.events.send(Message::Close(None)).unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.as_mut().unwrap().ws.recv_event()
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    hold.notify_one();
+    let receipt = wait_for_receipt(&mut rx).await;
+    apply_fetch_result(&mut app, &mut transport, &mut chain, &tx, receipt);
+    assert!(chain.is_none());
+    assert!(app.session_id().is_none());
+    assert!(app.input.text().contains("first message"));
+    let requests = gateway.session_requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/api/agent/resolve",
+            "/api/session/create",
+            "/api/session/subscribe"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn leaving_a_draft_releases_an_ambiguous_subscription_or_closes_its_socket() {
+    use crate::app::runner::{apply_fetch_result, new_draft, resolve_draft, resume_session};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (resume, fail_release) in [(false, false), (false, true), (true, false)] {
+        let first_sub = AtomicBool::new(true);
+        let remote_id = Arc::new(Mutex::new(None::<String>));
+        let subscribed = remote_id.clone();
+        let gateway = FakeGateway::start_with_session_handler(move |target, request| {
+            if target == "/api/session/subscribe" && first_sub.swap(false, Ordering::SeqCst) {
+                *subscribed.lock().unwrap() = Some(request["session_id"].as_str().unwrap().into());
+                return None;
+            }
+            if target == "/api/session/unsubscribe" {
+                let mut old = subscribed.lock().unwrap();
+                assert_eq!(old.as_deref(), request["session_id"].as_str());
+                if fail_release {
+                    return Some((
+                        503,
+                        r#"{"error":"unavailable","detail":"fixture unsubscribe failed"}"#.into(),
+                    ));
+                }
+                *old = None;
+            }
+            successful_draft_reply(target, request)
+        })
+        .await;
+        let mut transport = Some(connect(&gateway).await);
+        let mut app = draft_app();
+        resolve_draft(&mut app, transport.as_ref().unwrap())
+            .await
+            .unwrap();
+        app.input.set_text("create once");
+        let (_, mut receipt) = submit_first_message(&mut app, &mut transport, &mut None).await;
+        assert!(receipt.recv().await.is_none());
+        assert!(app.session_id().is_none());
+        let socket = transport.as_ref().unwrap().ws.request_sender();
+        assert!(remote_id.lock().unwrap().is_some());
+        if resume {
+            resume_session(&mut app, &mut transport, "existing".into()).await;
+            assert_eq!(app.subscription_target(), Some("existing"));
+        } else {
+            let (tx, mut rx) = mpsc::channel(8);
+            new_draft(&mut app, transport.as_ref(), &tx);
+            let result = wait_for_receipt(&mut rx).await;
+            apply_fetch_result(&mut app, &mut transport, &mut None, &tx, result);
+            assert!(app.subscription_target().is_none());
+        }
+        if fail_release {
+            assert!(transport.is_none());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while socket.is_open() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            assert!(remote_id.lock().unwrap().is_none());
+            assert!(socket.is_open());
+        }
+    }
+}
+
+#[tokio::test]
+async fn draft_uncertain_http_send_holds_later_messages_until_exact_confirmation() {
+    use crate::app::runner::{OutgoingMessage, dispatch_send_message, resolve_draft};
+
+    let gateway = FakeGateway::start_with_session_handler(successful_draft_reply).await;
+    let release = gateway.pause("/api/session/send");
+    let mut transport = Some(connect(&gateway).await);
+    let mut app = draft_app();
+    resolve_draft(&mut app, transport.as_ref().unwrap())
+        .await
+        .unwrap();
+    app.input.set_text("first by HTTP");
+    let mut chain = None;
+    let (first, mut first_receipt) =
+        submit_first_message(&mut app, &mut transport, &mut chain).await;
+    let session_id = app.session_id().unwrap().to_owned();
+    app.handle_event(switch_snapshot(&session_id));
+    let dispatch_second = |app: &mut crate::app::App, chain: &mut _| {
+        let (tx, rx) = mpsc::channel(8);
+        app.chat
+            .push_pending("second".into(), Submission::text("second by WS"));
+        dispatch_send_message(
+            app,
+            transport.as_ref(),
+            chain,
+            OutgoingMessage {
+                session_id: session_id.clone(),
+                content: "second by WS".into(),
+                request_id: "second".into(),
+                tool_call_id: None,
+                images: vec![],
+            },
+            tx,
+        );
+        rx
+    };
+    let mut second = dispatch_second(&mut app, &mut chain);
+    let result = tokio::time::timeout(Duration::from_secs(12), first_receipt.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result.payload,
+        FetchPayload::SendFinished {
+            outcome: SendOutcome::Uncertain(_),
+            ..
+        }
+    ));
+    app.handle_fetch_result(result);
+    let result = wait_for_receipt(&mut second).await;
+    assert!(matches!(
+        result.payload,
+        FetchPayload::SendFinished {
+            outcome: SendOutcome::Unsent(_),
+            ..
+        }
+    ));
+    app.handle_fetch_result(result);
+    assert!(app.input.text().contains("second by WS"));
+    assert!(gateway.frames().is_empty());
+    assert_eq!(
+        gateway
+            .session_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/api/session/send")
+            .count(),
+        1
+    );
+
+    release.notify_one();
+    app.handle_event(serde_json::from_value(serde_json::json!({
+        "type":"user_message_accepted", "content":"first by HTTP", "session_id":session_id, "origin_request_id":first, "request_id": first, "created_at":"",
+    })).unwrap());
+    let mut second = dispatch_second(&mut app, &mut chain);
+    apply_written_receipt(&mut app, &mut second).await;
+    assert_eq!(wait_for_frames(&gateway, 1).await.len(), 1);
+}
+
+#[tokio::test]
+async fn draft_reconnect_keeps_input_and_can_repair_a_removed_template() {
+    use crate::app::runner::{
+        apply_fetch_result, recover_subscription, refresh_draft, resolve_draft,
+    };
+    use crate::app::transport::Recovery;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let removed = Arc::new(AtomicBool::new(false));
+    let remove = removed.clone();
+    let gateway = FakeGateway::start_with_session_handler(move |target, request| {
+        if target == "/api/agent/resolve"
+            && request["template"] == "removed"
+            && remove.load(Ordering::SeqCst)
+        {
+            return Some((
+                400,
+                r#"{"error":"bad_request","detail":"template was removed"}"#.into(),
+            ));
+        }
+        successful_draft_reply(target, request)
+    })
+    .await;
+    let mut transport = Some(connect(&gateway).await);
+    let mut app = draft_app();
+    resolve_draft(&mut app, transport.as_ref().unwrap())
+        .await
+        .unwrap();
+    apply_draft_update(
+        &mut app,
+        &mut transport,
+        crate::app::intent::SessionUpdate {
+            agent: Some("removed".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    app.input.set_text("keep this");
+    removed.store(true, Ordering::SeqCst);
+    app.set_connected(false);
+    transport = Some(connect(&gateway).await);
+    assert_eq!(
+        recover_subscription(&mut app, transport.as_ref().unwrap())
+            .await
+            .unwrap(),
+        Recovery::Draft
+    );
+    let (tx, mut rx) = mpsc::channel(8);
+    refresh_draft(&mut app, transport.as_ref(), &tx);
+    let reply = wait_for_receipt(&mut rx).await;
+    apply_fetch_result(&mut app, &mut transport, &mut None, &tx, reply);
+    assert!(app.user_input_ready());
+    assert!(
+        app.toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("template was removed")
+    );
+    assert!(app.draft_mut().unwrap().resolved.is_none());
+    assert_eq!(app.input.text(), "keep this");
+    apply_draft_update(
+        &mut app,
+        &mut transport,
+        crate::app::intent::SessionUpdate {
+            agent: Some("fixed".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(app.draft_mut().unwrap().resolved.is_some());
+    assert!(
+        gateway
+            .session_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _)| path == "/api/agent/resolve")
+    );
+}
+
+#[tokio::test]
+async fn draft_workdir_validates_on_the_gateway_and_preserves_last_valid_path() {
+    use serde_json::json;
+    let gateway = FakeGateway::start_with_session_handler(|target, request| {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        match path {
+            "/api/workspace/roots" => Some((200, json!({"roots":[{"kind":"home","path":"/remote/home"},{"kind":"cwd","path":"/remote/cwd"}]}).to_string())),
+            "/api/workspace/list" => {
+                let path = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "path").unwrap().1;
+                match path.as_ref() {
+                    "/remote/cwd/project" | "/remote/home/docs" => Some((200, json!({"path":path}).to_string())),
+                    "/missing" => Some((404, r#"{"error":"not_found","detail":"directory not found"}"#.into())),
+                    "/file" => Some((400, r#"{"error":"bad_request","detail":"not a directory"}"#.into())),
+                    _ => panic!("unexpected workspace {path}"),
+                }
+            }
+            _ => successful_draft_reply(target, request),
+        }
+    }).await;
+    let mut transport = Some(connect(&gateway).await);
+    let mut app = draft_app();
+    for (path, effective) in [
+        ("project", "/remote/cwd/project"),
+        ("~/docs", "/remote/home/docs"),
+        ("/missing", "/remote/home/docs"),
+        ("/file", "/remote/home/docs"),
+    ] {
+        apply_draft_update(
+            &mut app,
+            &mut transport,
+            crate::app::intent::SessionUpdate {
+                workspace: Some(path.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(app.status.workdir.as_deref(), Some(effective));
+        assert_eq!(
+            app.draft_mut().unwrap().workspace.as_deref(),
+            Some(effective)
+        );
+    }
+    assert!(
+        app.toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("not a directory")
+    );
+    assert!(gateway.frames().is_empty());
+}
+
+#[tokio::test]
+async fn gateway_directory_reply_survives_draft_activation() {
+    use crate::app::intent::GatewayDirectory;
+    use crate::app::runner::{apply_fetch_result, resolve_draft};
+    use wing_api_client::models::CommandsResponse;
+
+    let gateway = FakeGateway::start_with_session_handler(successful_draft_reply).await;
+    let mut transport = Some(connect(&gateway).await);
+    let client_id = transport.as_ref().unwrap().client_id.clone();
+    let mut app = draft_app();
+    resolve_draft(&mut app, transport.as_ref().unwrap())
+        .await
+        .unwrap();
+    app.input.set_text("first");
+    let mut chain = None;
+    let (_, mut receipt) = submit_first_message(&mut app, &mut transport, &mut chain).await;
+    apply_written_receipt(&mut app, &mut receipt).await;
+    let (tx, _) = mpsc::channel(8);
+    let response: CommandsResponse = serde_json::from_value(
+        serde_json::json!({"commands":[{"name":"reviewlatecmd","description":"Fixture"}]}),
+    )
+    .unwrap();
+    for (id, expected) in [("stale-client".to_owned(), false), (client_id, true)] {
+        apply_fetch_result(
+            &mut app,
+            &mut transport,
+            &mut chain,
+            &tx,
+            FetchResult {
+                session_id: String::new(),
+                payload: FetchPayload::Directory {
+                    client_id: id,
+                    directory: GatewayDirectory::Commands(response.clone()),
+                },
+            },
+        );
+        assert_eq!(!app.popup.cache.commands.is_empty(), expected);
+    }
 }

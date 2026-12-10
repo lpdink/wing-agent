@@ -668,7 +668,7 @@ const RESTART_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// `Ctrl+R`：shutdown → 等不可达 → 重新拉起 → 重连 → 会话恢复。
 ///
-/// 复用既有的两段式连接（[`connect_transport`] + [`Transport::recover_session`]），
+/// 复用既有的两段式连接（[`connect_transport`] + `runner::recover_subscription`），
 /// 不重写任何重连逻辑。两条容易踩的线：
 ///
 /// 1. **端口可能刚被改过**（用户改 `gateway.port` 保存 + `Ctrl+R` 的意义就是这个）：

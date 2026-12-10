@@ -495,6 +495,7 @@ impl GatewayClient {
     pub fn request_sender(&self) -> RequestSender {
         RequestSender {
             tx: self.tx.clone(),
+            close_reason: self.close_reason.clone(),
         }
     }
 
@@ -514,9 +515,14 @@ impl GatewayClient {
 #[derive(Clone)]
 pub struct RequestSender {
     tx: mpsc::Sender<OutboundRequest>,
+    close_reason: Arc<OnceLock<CloseReason>>,
 }
 
 impl RequestSender {
+    pub(crate) fn is_open(&self) -> bool {
+        self.close_reason.get().is_none() && !self.tx.is_closed()
+    }
+
     /// 发送一条用户消息（语义见 [`GatewayClient::send_message`]）。
     pub async fn send_message(
         &self,

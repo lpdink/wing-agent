@@ -10,12 +10,13 @@
 
 use tokio::sync::mpsc;
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use crate::app::draft::{DraftCreation, SessionView};
-use crate::app::intent::{AppIntent, FetchPayload, FetchResult, SendOutcome, SessionUpdate};
+use crate::app::draft::FirstSend;
+use crate::app::intent::{
+    AppIntent, FetchPayload, FetchResult, GatewayDirectory, SendOutcome, SessionUpdate,
+};
 use crate::app::settings::GatewaySaveReport;
 use crate::app::settings::InterfaceSaveReport;
 use crate::app::settings::PendingSettingsSave;
@@ -35,6 +36,25 @@ use crate::util::program_status;
 use crate::util::title;
 
 use super::App;
+
+mod draft;
+pub use draft::DraftReply;
+pub(super) use draft::{new_draft, refresh_draft, resolve_draft, send_from_draft, update_draft};
+
+pub(super) fn apply_fetch_result(
+    app: &mut App,
+    transport: &mut Option<Transport>,
+    send_chain: &mut Option<tokio::task::JoinHandle<()>>,
+    tx: &mpsc::Sender<FetchResult>,
+    result: FetchResult,
+) {
+    match result.payload {
+        FetchPayload::Draft(reply) => draft::apply_reply(app, transport, send_chain, tx, *reply),
+        FetchPayload::Directory { ref client_id, .. }
+            if transport.as_ref().is_none_or(|t| t.client_id != *client_id) => {}
+        _ => app.handle_fetch_result(result),
+    }
+}
 
 /// Upper bound for one clipboard copy as seen from the run loop.
 ///
@@ -190,29 +210,21 @@ pub async fn execute_intent(
             request_id,
             images,
         } => {
+            let message = OutgoingMessage {
+                session_id: app.session_id().unwrap_or_default().to_owned(),
+                content,
+                tool_call_id,
+                request_id,
+                images,
+            };
             if app.subscription_target().is_none() {
-                send_from_draft(
-                    app,
-                    transport.as_ref(),
-                    send_chain,
-                    content,
-                    request_id,
-                    images,
-                    fetch_tx.clone(),
-                )
-                .await;
+                send_from_draft(app, transport.as_ref(), message, fetch_tx);
             } else {
                 dispatch_send_message(
                     app,
                     transport.as_ref(),
                     send_chain,
-                    OutgoingMessage {
-                        session_id: app.session_id().unwrap_or_default().to_owned(),
-                        content,
-                        tool_call_id,
-                        request_id,
-                        images,
-                    },
+                    message,
                     fetch_tx.clone(),
                 );
             }
@@ -261,22 +273,38 @@ pub async fn execute_intent(
                 fetch_tx.clone(),
             );
         }
-        AppIntent::FetchCommands => spawn_fetch(
-            transport.as_ref(),
-            app.session_id().unwrap_or_default().to_owned(),
-            fetch_tx,
-            "get commands",
-            |http| async move { http.get_commands().await },
-            FetchPayload::Commands,
-        ),
-        AppIntent::FetchModels => spawn_fetch(
-            transport.as_ref(),
-            app.session_id().unwrap_or_default().to_owned(),
-            fetch_tx,
-            "get models",
-            |http| async move { http.get_models().await },
-            FetchPayload::Models,
-        ),
+        AppIntent::FetchCommands => {
+            if let Some(t) = transport.as_ref() {
+                let client_id = t.client_id.clone();
+                spawn_fetch(
+                    Some(t),
+                    String::new(),
+                    fetch_tx,
+                    "get commands",
+                    |http| async move { http.get_commands().await },
+                    move |response| FetchPayload::Directory {
+                        client_id,
+                        directory: GatewayDirectory::Commands(response),
+                    },
+                );
+            }
+        }
+        AppIntent::FetchModels => {
+            if let Some(t) = transport.as_ref() {
+                let client_id = t.client_id.clone();
+                spawn_fetch(
+                    Some(t),
+                    String::new(),
+                    fetch_tx,
+                    "get models",
+                    |http| async move { http.get_models().await },
+                    move |response| FetchPayload::Directory {
+                        client_id,
+                        directory: GatewayDirectory::Models(response),
+                    },
+                );
+            }
+        }
         AppIntent::FetchBranches => {
             let Some(session_id) = app.session_id().map(str::to_owned) else {
                 return;
@@ -291,17 +319,25 @@ pub async fn execute_intent(
                 FetchPayload::Branches,
             );
         }
-        AppIntent::FetchAgents => spawn_fetch(
-            transport.as_ref(),
-            app.session_id().unwrap_or_default().to_owned(),
-            fetch_tx,
-            "get agents",
-            |http| async move { http.get_agents().await },
-            FetchPayload::Agents,
-        ),
+        AppIntent::FetchAgents => {
+            if let Some(t) = transport.as_ref() {
+                let client_id = t.client_id.clone();
+                spawn_fetch(
+                    Some(t),
+                    String::new(),
+                    fetch_tx,
+                    "get agents",
+                    |http| async move { http.get_agents().await },
+                    move |response| FetchPayload::Directory {
+                        client_id,
+                        directory: GatewayDirectory::Agents(response),
+                    },
+                );
+            }
+        }
         AppIntent::UpdateSession(update) => {
             if app.subscription_target().is_none() {
-                update_draft(app, transport.as_ref(), update).await;
+                update_draft(app, transport.as_ref(), update, fetch_tx);
             } else if let (Some(t), Some(id)) = (transport.as_ref(), app.session_id()) {
                 let req = wing_api_client::models::UpdateSessionRequest {
                     session_id: id.to_owned(),
@@ -327,20 +363,12 @@ pub async fn execute_intent(
                 }
             }
         }
-        AppIntent::NewDraft => new_draft(app, transport.as_ref()).await,
+        AppIntent::NewDraft => new_draft(app, transport.as_ref(), fetch_tx),
+        AppIntent::ResolveDraft => refresh_draft(app, transport.as_ref(), fetch_tx),
         AppIntent::ResumeSession {
             session_id: target_id,
         } => {
-            if let Some(t) = transport {
-                let old_session_id = app.subscription_target().map(str::to_owned);
-                match t.http.resume_session(&target_id).await {
-                    Ok(resp) => {
-                        adopt_new_session(app, t, old_session_id, resp.session_id, Switch::Resume)
-                            .await
-                    }
-                    Err(e) => report_switch_failure(app, Switch::Resume, e),
-                }
-            }
+            resume_session(app, transport, target_id).await;
         }
         AppIntent::ForkSession { target_uuid } => {
             if app.subscription_target().is_none() {
@@ -413,7 +441,13 @@ pub async fn execute_intent(
                 }
             }
         }
-        AppIntent::RefreshSession => request_session_snapshot(app, transport.as_ref()).await,
+        AppIntent::RefreshSession => {
+            if app.subscription_target().is_none() {
+                refresh_draft(app, transport.as_ref(), fetch_tx);
+            } else {
+                request_session_snapshot(app, transport.as_ref()).await;
+            }
+        }
         AppIntent::ReloadSystem => {
             if let Some(t) = transport {
                 match t.http.reload_system().await {
@@ -656,7 +690,11 @@ pub async fn execute_intent(
             }
         }
         AppIntent::RestartGateway => {
-            super::settings::restart_gateway(app, transport, endpoint).await;
+            if app.draft_switch_blocked() {
+                draft::report_draft_error(app, "Restart", "wait for the current draft operation");
+            } else {
+                super::settings::restart_gateway(app, transport, endpoint).await;
+            }
         }
     }
 }
@@ -764,7 +802,7 @@ fn spawn_fetch<T, F, Fut>(
     fetch_tx: &mpsc::Sender<FetchResult>,
     label: &'static str,
     call: F,
-    wrap: fn(T) -> FetchPayload,
+    wrap: impl FnOnce(T) -> FetchPayload + Send + 'static,
 ) where
     T: Send + 'static,
     F: FnOnce(wing_api_client::GatewayClient) -> Fut + Send + 'static,
@@ -806,200 +844,11 @@ fn spawn_fetch_result<T, F, Fut>(
     });
 }
 
-pub(super) async fn resolve_draft(app: &mut App, transport: &Transport) -> anyhow::Result<()> {
-    if let Some(draft) = app.draft_mut().filter(|draft| draft.creation.is_none()) {
-        let request = draft.request.clone();
-        let agent = transport.draft_http.resolve(&request).await?;
-        app.apply_resolved_draft(request, agent);
-    }
-    Ok(())
-}
-
-pub(super) async fn new_draft(app: &mut App, transport: Option<&Transport>) {
-    let old_id = app.subscription_target().map(str::to_owned);
-    app.reset_to_draft();
-    if let Some(transport) = transport {
-        if let Some(id) = old_id
-            && let Err(error) = transport.http.unsubscribe(&id, &transport.client_id).await
-        {
-            tracing::warn!(session_id = %id, "unsubscribe failed: {error}");
-        }
-        if let Err(error) = resolve_draft(app, transport).await {
-            report_draft_error(app, "Resolve", &error);
-        }
-    }
-}
-
-pub(super) async fn update_draft(
-    app: &mut App,
-    transport: Option<&Transport>,
-    update: SessionUpdate,
-) {
-    let Some(draft) = app.draft_mut() else {
-        return;
-    };
-    if update.title.is_some() {
-        report_no_session(app);
-        return;
-    }
-    if draft.creation.is_some() {
-        report_draft_error(
-            app,
-            "Update",
-            "submit the first message again to finish opening the session",
-        );
-        return;
-    }
-    if let Some(workspace) = update.workspace {
-        draft.workspace = Some(workspace.clone());
-        app.status.workdir = Some(workspace);
-        app.refresh_title();
-        return;
-    }
-    let Some(transport) = transport else {
-        report_draft_error(app, "Update", "gateway disconnected");
-        return;
-    };
-    let request = draft.updated_request(&update);
-    match transport.draft_http.resolve(&request).await {
-        Ok(agent) => app.apply_resolved_draft(request, agent),
-        Err(error) => report_draft_error(app, "Resolve", error),
-    }
-}
-
 fn report_no_session(app: &mut App) {
     app.show_toast(Toast::info(
         "Send a message to start a session",
         std::time::Duration::from_secs(3),
     ));
-}
-
-fn report_draft_error(app: &mut App, action: &str, error: impl std::fmt::Display) {
-    app.show_toast(Toast::warning(
-        format!("{action} failed: {error}"),
-        std::time::Duration::from_secs(5),
-    ));
-}
-
-pub(super) async fn send_from_draft(
-    app: &mut App,
-    transport: Option<&Transport>,
-    send_chain: &mut Option<tokio::task::JoinHandle<()>>,
-    content: String,
-    request_id: String,
-    images: Vec<CompressedImage>,
-    fetch_tx: mpsc::Sender<FetchResult>,
-) {
-    let result = match transport.filter(|_| app.user_input_ready()) {
-        Some(transport) => activate_draft(app, transport)
-            .await
-            .map(|id| (id, transport)),
-        None => Err(anyhow::anyhow!("gateway disconnected")),
-    };
-    let (session_id, transport) = match result {
-        Ok(activated) => activated,
-        Err(error) => {
-            if let Some(submission) = app.chat.take_pending(&request_id) {
-                app.restore_draft(submission);
-            }
-            report_draft_error(app, "First message", format_args!("{error:#}"));
-            return;
-        }
-    };
-    app.track_local_send(&session_id, &request_id);
-    spawn_send_message(
-        transport,
-        send_chain,
-        OutgoingMessage {
-            session_id,
-            content,
-            tool_call_id: None,
-            request_id,
-            images,
-        },
-        fetch_tx,
-        app,
-    );
-}
-
-/// The intent loop awaits activation before draining another input or switch.
-async fn activate_draft(app: &mut App, transport: &Transport) -> anyhow::Result<String> {
-    use anyhow::Context;
-
-    if app
-        .draft_mut()
-        .is_some_and(|draft| draft.resolved.is_none())
-    {
-        resolve_draft(app, transport).await?;
-    }
-    let draft = app
-        .draft_mut()
-        .context("composer is already attached to a session")?;
-    let mut needs_resume = false;
-    let session_id = match &draft.creation {
-        Some(DraftCreation::Created(id)) => {
-            needs_resume = true;
-            id.clone()
-        }
-        requested => {
-            let first_attempt = requested.is_none();
-            let id = match requested {
-                Some(DraftCreation::Requested(id)) => id.clone(),
-                _ => format!(
-                    "{}-{}",
-                    chrono::Utc::now().format("%Y%m%d-%H%M%S"),
-                    uuid::Uuid::new_v4().simple()
-                ),
-            };
-            let request = draft.create_request(id.clone());
-            // Create-or-adopt makes a retry after a lost response use the same ID.
-            draft.creation = Some(DraftCreation::Requested(id));
-            let response = transport
-                .draft_http
-                .create(&request, draft.request.thinking)
-                .await;
-            if first_attempt
-                && matches!(
-                    response.as_ref().map_err(Box::as_ref),
-                    Err(wing_api_client::ApiClientError::Api {
-                        status: 400 | 401 | 403 | 422,
-                        ..
-                    })
-                )
-            {
-                draft.creation = None;
-            }
-            let id = response.context("create session")?.session_id;
-            draft.creation = Some(DraftCreation::Created(id.clone()));
-            id
-        }
-    };
-    let subscribed = transport
-        .draft_http
-        .subscribe(&session_id, &transport.client_id)
-        .await;
-    if needs_resume && subscribed.as_ref().is_err_and(|error| error.is_not_found()) {
-        transport
-            .http
-            .resume_session(&session_id)
-            .await
-            .context("resume created session")?;
-        transport
-            .draft_http
-            .subscribe(&session_id, &transport.client_id)
-            .await
-            .context("subscribe to session")?;
-    } else {
-        subscribed.context("subscribe to session")?;
-    }
-    app.adopt_session_identity(session_id.clone());
-    app.view = SessionView::Session {
-        id: session_id.clone(),
-        first_send: Some(Arc::new(AtomicBool::new(true))),
-    };
-    app.await_session_snapshot(session_id.clone());
-    app.invalidate_session_cache();
-    Ok(session_id)
 }
 
 async fn send_first_message(
@@ -1054,6 +903,39 @@ impl Switch {
 }
 
 /// 换会话成功后的统一收尾：先切订阅，再作废会话缓存（顺序即契约）。
+pub(super) async fn resume_session(
+    app: &mut App,
+    transport: &mut Option<Transport>,
+    target_id: String,
+) {
+    if app.draft_switch_blocked() {
+        draft::report_draft_error(app, "Resume", "wait for the current draft operation");
+        return;
+    }
+    if let Some(t) = transport {
+        let old_session_id = app.subscription_target().map(str::to_owned);
+        if old_session_id.is_none()
+            && let Some(id) = app.possible_subscription_target()
+            && let Err(error) = draft::release(&t.http, id, &t.client_id).await
+        {
+            *transport = None;
+            app.set_connected(false);
+            draft::report_draft_error(
+                app,
+                "Resume",
+                format_args!("{error:#}; retry after reconnecting"),
+            );
+            return;
+        }
+        match t.http.resume_session(&target_id).await {
+            Ok(resp) => {
+                adopt_new_session(app, t, old_session_id, resp.session_id, Switch::Resume).await
+            }
+            Err(e) => report_switch_failure(app, Switch::Resume, e),
+        }
+    }
+}
+
 pub(super) async fn adopt_new_session(
     app: &mut App,
     t: &Transport,
@@ -1082,14 +964,15 @@ pub(super) async fn recover_subscription(
     transport: &Transport,
 ) -> anyhow::Result<Recovery> {
     let Some(target) = app.subscription_target() else {
-        resolve_draft(app, transport).await?;
         app.set_connected(true);
+        app.push_intent(AppIntent::ResolveDraft);
         return Ok(Recovery::Draft);
     };
     let replay = !app.recover_live_only;
     let (session_id, recovery) = transport
         .recover_session_with_replay(target, app.launch_workspace.as_deref(), replay)
         .await?;
+    transport.remember_subscription(session_id.clone());
     app.recover_live_only = false;
     app.await_session_snapshot(session_id);
     app.set_connected(true);
@@ -1108,9 +991,6 @@ pub(super) async fn request_session_snapshot(app: &mut App, transport: Option<&T
         return;
     };
     let Some(target) = app.subscription_target().map(str::to_owned) else {
-        if let Err(error) = resolve_draft(app, transport).await {
-            report_draft_error(app, "Resolve", &error);
-        }
         return;
     };
     let result = tokio::time::timeout(
@@ -1283,15 +1163,9 @@ fn spawn_send_message(
     app: &App,
 ) {
     let http = transport.http.clone();
-    let first_send = match &app.view {
-        SessionView::Session {
-            id,
-            first_send: Some(first_send),
-        } if *id == message.session_id && message.tool_call_id.is_none() => {
-            Some((first_send.clone(), transport.draft_http.clone()))
-        }
-        _ => None,
-    };
+    let first_send = app.first_sends.get(&message.session_id).cloned();
+    let draft_http = transport.draft_http.clone();
+    let subscription = transport.subscription.clone();
     let ws = transport.ws.request_sender();
     let previous = send_chain.take();
     let handle = tokio::spawn(async move {
@@ -1300,18 +1174,48 @@ fn spawn_send_message(
             let _ = previous.await;
         }
         let directed = message.tool_call_id.is_some();
-        let delivery = match prepare_user_message(&http, &mut message).await {
-            Ok(request) => match first_send {
-                Some((pending, http)) if pending.load(Ordering::Acquire) => {
-                    let result = send_first_message(&http, &request).await;
-                    if !matches!(result, Err(MessageWriteError::Unsent(_))) {
-                        pending.store(false, Ordering::Release);
+        let first = first_send.as_ref().filter(|_| !directed);
+        let uncertain =
+            first.is_some_and(|state| matches!(*state.lock().unwrap(), FirstSend::Uncertain(_)));
+        let delivery = if uncertain {
+            Err(MessageWriteError::Unsent(
+                "Waiting for first message confirmation. Use /sync to refresh history".into(),
+            ))
+        } else {
+            match prepare_user_message(&http, &mut message).await {
+                Ok(request) => {
+                    let pending =
+                        first.filter(|state| matches!(*state.lock().unwrap(), FirstSend::Pending));
+                    if let Some(state) = pending {
+                        if ws.is_open()
+                            && subscription.lock().unwrap().as_deref()
+                                == Some(request.session_id.as_str())
+                        {
+                            *state.lock().unwrap() =
+                                FirstSend::Attempting(request.request_id.clone());
+                            let result = send_first_message(&draft_http, &request).await;
+                            let mut state = state.lock().unwrap();
+                            if matches!(*state, FirstSend::Attempting(_)) {
+                                *state = match &result {
+                                    Ok(()) => FirstSend::Confirmed,
+                                    Err(MessageWriteError::Unsent(_)) => FirstSend::Pending,
+                                    Err(MessageWriteError::Uncertain(_)) => {
+                                        FirstSend::Uncertain(request.request_id)
+                                    }
+                                };
+                            }
+                            result
+                        } else {
+                            Err(MessageWriteError::Unsent(
+                                "First message needs an active event subscription".into(),
+                            ))
+                        }
+                    } else {
+                        deliver_user_message(&ws, request).await
                     }
-                    result
                 }
-                _ => deliver_user_message(&ws, request).await,
-            },
-            Err(error) => Err(error),
+                Err(error) => Err(error),
+            }
         };
         let outcome = match delivery {
             Ok(()) if directed => return,

@@ -367,6 +367,7 @@ impl App {
         request_ids: impl IntoIterator<Item = &'a str>,
     ) {
         for id in request_ids {
+            self.confirm_first_send(session_id, id);
             self.take_local_send(session_id, id);
         }
     }
@@ -600,7 +601,7 @@ impl App {
     /// Session-scoped results use the active session guard. The shared session
     /// list tracks its picker waiter independently from the sidebar snapshot.
     pub(super) fn handle_fetch_result(&mut self, result: crate::app::intent::FetchResult) {
-        use crate::app::intent::FetchPayload;
+        use crate::app::intent::{FetchPayload, GatewayDirectory};
 
         let crate::app::intent::FetchResult {
             session_id,
@@ -677,7 +678,9 @@ impl App {
         }
 
         // Session guard: discard results from a previous session.
-        if session_id != self.session_id().unwrap_or_default() {
+        if !matches!(payload, FetchPayload::Directory { .. })
+            && session_id != self.session_id().unwrap_or_default()
+        {
             tracing::debug!(
                 stale = %session_id,
                 current = ?self.session_id(),
@@ -721,11 +724,17 @@ impl App {
                 self.refresh_title();
                 tracing::info!(model = %self.status.model, model_id = ?self.status.model_id, "session info received");
             }
-            FetchPayload::Commands(resp) => {
+            FetchPayload::Directory {
+                directory: GatewayDirectory::Commands(resp),
+                ..
+            } => {
                 self.popup.cache.commands = resp.commands;
                 self.update_popup();
             }
-            FetchPayload::Models(resp) => {
+            FetchPayload::Directory {
+                directory: GatewayDirectory::Models(resp),
+                ..
+            } => {
                 if resp.providers.is_empty() {
                     // Nothing to choose from — tell the user, keep any open
                     // panel as it was.
@@ -766,7 +775,10 @@ impl App {
                     .collect();
                 self.update_popup();
             }
-            FetchPayload::Agents(resp) => {
+            FetchPayload::Directory {
+                directory: GatewayDirectory::Agents(resp),
+                ..
+            } => {
                 self.popup.cache.agents = resp
                     .agents
                     .into_iter()
@@ -801,7 +813,8 @@ impl App {
             }
             // 上面已经分派过（这些回执不属于会话：composer 的压缩 / 本地读取 / pending 的
             // 发送失败 / 内容寻址的媒体字节 / 压缩收口）。
-            FetchPayload::ClipboardImage { .. }
+            FetchPayload::Draft(_)
+            | FetchPayload::ClipboardImage { .. }
             | FetchPayload::ClipboardPaste(_)
             | FetchPayload::SendFinished { .. }
             | FetchPayload::CompactDone { .. }
