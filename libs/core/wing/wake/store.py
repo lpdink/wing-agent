@@ -335,16 +335,20 @@ class WakeStore:
         """
         return self._session_edges(done_only=True, exclude=exclude)
 
-    def active_session_edges(
-        self, *, exclude: frozenset[int] = frozenset()
-    ) -> list[tuple[str, str]]:
+    def active_session_edges(self) -> list[tuple[str, str]]:
         """**所有** active 会话订阅的 ``(source, target)`` 连线（防环判据的输入）。
 
-        与 :meth:`active_done_edges` 的差异是刻意的：``ask`` 常驻订阅也进图——任何一次
-        投递都可能让 target 再跑一轮，防环（``wing/wake/cycles.py``）看的是「谁可能叫醒
-        谁」，不是「谁欠谁一次 done」。``exclude`` 同款：stalled 的线不会再投递，不成环。
+        与 :meth:`active_done_edges` 的差异是刻意的：
+
+        - ``ask`` 常驻订阅也进图——任何一次投递都可能让 target 再跑一轮，防环
+          （``wing/wake/cycles.py``）看的是「谁可能叫醒谁」，不是「谁欠谁一次 done」。
+          这类行不消耗配额，只有取消 / 归档联动才收掉；扫描成本与行数增长同
+          :meth:`active_done_edges` 的说明。
+        - **没有** ``exclude``：stalled 的行仍是库里的 active 行，重启即复活。
+          防环是持久承诺，按持久图判；「本进程不再投递」是运行时事实，只属于
+          静息判据。
         """
-        return self._session_edges(done_only=False, exclude=exclude)
+        return self._session_edges(done_only=False, exclude=frozenset())
 
     def _session_edges(
         self, *, done_only: bool, exclude: frozenset[int]

@@ -22,8 +22,11 @@ def closes_cycle(source: str, target: str, *, edges: Iterable[tuple[str, str]]) 
 
     Args:
         source: 被订阅的会话（它收口 / 提问会叫醒 target）。
-        target: 收到唤醒消息的会话。
+        target: 收到唤醒消息的会话。调用方保证 ``source != target``（自指由
+            ``WakeService.create`` 的 400 拦下，本函数不重复判）。
         edges: ``(source, target)`` 的 active 会话订阅连线（含 ask 常驻订阅）。
+            timer 没有 source 会话，不成「会话之间」的边，不进图——定时自唤醒
+            的环不在本判据的守护范围内。
 
     Returns:
         ``True`` = target 沿既有连线可达 source——新边会接成环，隐式登记应拒绝。
@@ -31,6 +34,9 @@ def closes_cycle(source: str, target: str, *, edges: Iterable[tuple[str, str]]) 
     候选边本身已在图里（同源刷新）不影响判定：从 target 出发的简单路径走到 source
     即返回，不会先展开 source 的出边（那正是候选边），因此不会把「刷新一条无环的
     既有订阅」误判成环。
+
+    遍历结构与 ``quiescence.will_move_again`` 同形（邻接方向与命中判据不同）：
+    改动其一时看一眼另一处。
     """
     callees: dict[str, list[str]] = {}
     for edge_source, edge_target in edges:

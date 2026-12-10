@@ -54,7 +54,7 @@ class TestWillMoveAgain:
         assert _check({"busy"}, edges) is True
 
     def test_a_cycle_terminates(self) -> None:
-        """A 订阅 B、B 订阅 A（防环是刻意不做的）：必须收敛，且按"不会再动"处理。"""
+        """A 订阅 B、B 订阅 A（显式创建不做防环）：必须收敛，且按"不会再动"处理。"""
         assert _check(set(), [("a", "b"), ("b", "a")], session_id="a") is False
 
     def test_a_cycle_with_activity_still_reports_moving(self) -> None:

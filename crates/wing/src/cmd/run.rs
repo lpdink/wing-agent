@@ -293,8 +293,6 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
                     created_by_us = created;
                     (Some(notify), None)
                 }
-                // 防环拒绝是**预期结局**（子会话给父传消息时反向订阅会成环）：
-                // 单说原因，不混进"registration failed"的事故文案。prompt 照发。
                 Err(e) => (None, Some(notify_failure_reason(&e))),
             }
         }

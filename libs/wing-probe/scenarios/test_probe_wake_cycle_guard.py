@@ -13,9 +13,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import time
-
 import pytest
 
 from wing_probe import DriverHttpError, Probe, Turn
@@ -25,20 +22,6 @@ PARENT_MODEL = "probe/wake-cycle-parent"
 
 REPORT = "progress report: parser patched"
 ACK = "ack"
-
-
-async def _wait_user_message(
-    probe: Probe, session_id: str, needle: str, *, within: float = 20.0
-) -> str:
-    """等到落盘链里出现一条含 ``needle`` 的 user 消息，返回正文。"""
-    deadline = time.monotonic() + within
-    while time.monotonic() < deadline:
-        for message in probe.history(session_id).messages():
-            content = message.get("content") or ""
-            if message["role"] == "user" and needle in content:
-                return content
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"{needle!r} never landed in {session_id}")
 
 
 @pytest.mark.probe_env(models=[CHILD_MODEL, PARENT_MODEL])
@@ -115,15 +98,26 @@ async def test_report_is_delivered_and_the_pair_does_not_loop(probe: Probe) -> N
         )
     assert failure.value.status == 409
     await parent.send(REPORT, origin_session_id=child.session_id)
-    assert await _wait_user_message(probe, parent.session_id, REPORT) == REPORT
+    report = await parent.watch.expect(
+        "user_message_accepted",
+        where=lambda e: (e.data.get("content") or "") == REPORT,
+        within=20,
+    )
+    assert report.data["content"] == REPORT
     await parent.watch.expect("turn_result", within=20)
 
     # 子收口 → 派发订阅叫醒父恰好一次（done 配额 1，送达即终结）。
     result = await child.chat("do the thing")
     assert result.data["subtype"] == "success", result.data
-    envelope = await _wait_user_message(
-        probe, parent.session_id, f"[wing] session {child.session_id} finished"
+    done = await parent.watch.expect(
+        "user_message_accepted",
+        where=lambda e: (
+            f"[wing] session {child.session_id} finished"
+            in (e.data.get("content") or "")
+        ),
+        within=20,
     )
+    envelope = done.data["content"]
     assert "Last message:\npatched the parser" in envelope, envelope
     await parent.watch.expect("turn_result", within=20)
 

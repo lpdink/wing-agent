@@ -197,17 +197,6 @@ class TestQueries:
             ("ask", "parent"),
         ]
 
-    def test_active_session_edges_can_exclude_stalled_rows(
-        self, store: WakeStore
-    ) -> None:
-        first = _insert(store, source_session_id="a", target_session_id="parent")
-        _insert(
-            store, source_session_id="b", target_session_id="parent", on_events="ask"
-        )
-        assert store.active_session_edges(exclude=frozenset({first.id})) == [
-            ("b", "parent")
-        ]
-
 
 class TestMutations:
     def test_record_fire_increments_and_reschedules(self, store: WakeStore) -> None:

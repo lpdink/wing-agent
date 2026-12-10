@@ -177,9 +177,9 @@ class WakeService:
         """校验 + 落库（或刷新同源订阅）+ 叫醒调度器。
 
         Args:
-            cycle_guard: 仅 ``kind=session`` 合法。``True`` = 这是一次**隐式登记**
-                （`wing run` 缺省 notify）：若新边会在 active 唤醒图上闭环（target 沿
-                既有连线可达 source）则拒绝，不落库。显式创建不置位——明确意图不做防环。
+            cycle_guard: 仅 ``kind=session`` 合法。``True`` = 隐式登记（`wing run`
+                缺省 notify），会闭环则拒绝（判据原理见 ``cycles.py``）；显式创建
+                不置位——明确意图不做防环。
 
         Returns:
             :class:`CreatedWake`——``created=False`` 表示命中了一条已在武装的同源
@@ -658,10 +658,12 @@ class WakeService:
     def _reject_if_cyclic(self, *, source: str, target: str) -> None:
         """隐式登记的防环：新边 ``source → target`` 会闭环则抛 :class:`WakeCycleError`。
 
-        图 = 所有 active 会话订阅（含 ask 常驻订阅，见 ``cycles.py``）；本进程已
-        stalled 的触发器不再投递，不进图（与静息判据同款排除）。
+        图 = 所有 active 会话订阅（含 ask 常驻订阅，见 ``cycles.py``）。**不排除**
+        本进程 stalled 的触发器：stalled 只是「本进程不再投递」，库里那行仍是
+        active，重启即复活——防环是创建期的持久承诺，必须按持久图判（静息判据
+        排除 stalled 是另一回事：那是运行时事实，不排除会把树挂住）。
         """
-        edges = self._store.active_session_edges(exclude=frozenset(self._stalled))
+        edges = self._store.active_session_edges()
         if not closes_cycle(source, target, edges=edges):
             return
         log.info(
@@ -669,9 +671,7 @@ class WakeService:
         )
         raise WakeCycleError(
             f"active wakes already lead {target} back to {source}; "
-            f"arming {source} → {target} would loop them. Implicit registration "
-            "skipped (explicit `wing wake` / `wing watch` / `--notify-to` bypasses "
-            "this guard)"
+            f"arming {source} → {target} would loop them"
         )
 
     def _stored_spec(self, trigger: WakeTrigger) -> WakeSpec | None:

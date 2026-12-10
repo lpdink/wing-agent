@@ -554,26 +554,28 @@ class TestCycleGuard:
             _timer_trigger(service, cycle_guard=True)
 
     @pytest.mark.asyncio
-    async def test_stalled_edges_do_not_count(
+    async def test_stalled_edges_still_count(
         self,
         service: WakeService,
         ports: FakePorts,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # stalled 的线不会再投递（记账已丢）：不成环，与静息判据同款排除。
-        trigger = _wake_edge(service, CHILD, PARENT)
+        # stalled 只是「本进程不再投递」：库里那行仍是 active，重启即复活。
+        # 防环是持久承诺，必须按持久图判——否则 stall 窗口放行的登记会在
+        # 重启后与复活的边组成活环。
+        _wake_edge(service, CHILD, PARENT)
         monkeypatch.setattr(service._store, "record_fire", lambda *a, **k: False)
         service._on_event(_done())
         await _drain()
         assert len(ports.delivered) == 1  # 投递发生过，但记账丢了 → stalled
 
-        reverse = service.create(
-            kind="session",
-            target_session_id=CHILD,
-            source_session_id=PARENT,
-            cycle_guard=True,
-        ).trigger
-        assert reverse.id != trigger.id
+        with pytest.raises(WakeCycleError):
+            service.create(
+                kind="session",
+                target_session_id=CHILD,
+                source_session_id=PARENT,
+                cycle_guard=True,
+            )
 
 
 # ============================================================
@@ -959,7 +961,7 @@ class TestSettledDone:
     async def test_a_cycle_terminates(
         self, service: WakeService, ports: FakePorts
     ) -> None:
-        """A 订阅 B、B 订阅 A（防环是刻意不做的）：判据必须收敛，不能把唤醒挂死。"""
+        """A 订阅 B、B 订阅 A（显式创建不做防环）：判据必须收敛，不能把唤醒挂死。"""
         _wake_edge(service, CHILD, PARENT)
         _wake_edge(service, PARENT, CHILD)
 
