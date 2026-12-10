@@ -228,11 +228,15 @@ async def _send_until_disconnect(
     )
     if not has_body:
         uploaded.set()
-    # Use the tunnel authority so upstream-generated redirects identify this origin.
+    # The tunnel client supplies Host and the HTTP scheme for upstream redirects.
     upstream = httpx.Request(
         request.method,
         client.base_url,
-        headers=[(name, value) for name, value in headers if name.lower() != b"host"],
+        headers=[
+            (name, value)
+            for name, value in headers
+            if name.lower() not in {b"host", b"x-forwarded-proto"}
+        ],
         content=body() if has_body else None,
     )
     upstream.url = url

@@ -177,15 +177,15 @@ async def _check_redirects(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
     assert remote_models != (await client.get("/api/models")).json()
 
     models_path = "/m/working/api/models"
-    redirected = await client.get(
-        f"{models_path}/?item=%2f&item=+", follow_redirects=True
-    )
-    [redirect] = redirected.history
-    assert redirect.status_code == 307
-    assert redirect.headers["location"] == f"{models_path}?item=%2f&item=+"
-    assert redirected.status_code == 200
-    assert redirected.url.path == models_path
-    assert redirected.json() == remote_models
+    for headers in ({}, {"X-Forwarded-Proto": "https"}):
+        redirect = await client.get(f"{models_path}/?item=%2f&item=+", headers=headers)
+        assert redirect.status_code == 307
+        assert redirect.headers["location"] == f"{models_path}?item=%2f&item=+"
+        assert redirect.next_request is not None
+        redirected = await client.send(redirect.next_request)
+        assert redirected.status_code == 200
+        assert redirected.url.path == models_path
+        assert redirected.json() == remote_models
 
     hub_origin = str(client.base_url).rstrip("/")
     for location, expected in (
