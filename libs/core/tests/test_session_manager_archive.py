@@ -28,7 +28,12 @@ import pytest
 from wing.event_bus import event_bus
 from wing.schema import Message
 from wing.session import SessionArchivedError, SessionManager
-from wing.store import FileSessionStore, MemorySessionStore, SessionMetadata
+from wing.store import (
+    FileSessionStore,
+    MemorySessionStore,
+    SessionCreation,
+    SessionMetadata,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -103,14 +108,14 @@ class TestExplicitArchive:
         assert (root / "old").exists()
         await sm.wait_teardowns()
 
-    async def test_metadata_only_session_is_not_archivable(
+    async def test_unnamed_untagged_session_without_history_is_not_archivable(
         self, root: Path, file_store: FileSessionStore
     ) -> None:
-        """归档索引需要历史或标签，以便重建时能发现该条目。"""
+        """无标题、标签和历史的持久会话归档时返回空动作。"""
         session = SessionManager({"file": file_store}).create_session()
         # 只写 metadata 的会话（工具 / 脚本产物）：直接落一份，不经过会话对象
         file_store.save_metadata(
-            session.session_id, SessionMetadata(session_name="metadata only")
+            session.session_id, SessionMetadata(template_name="default")
         )
         assert (root / session.session_id / "metadata.json").exists()
 
@@ -248,6 +253,33 @@ class TestArchiveSweep:
         assert not file_store.is_archived("old-pinned")
         assert not file_store.is_archived("fresh")
         assert not file_store.is_archived(CUSTOM_ID)
+
+    async def test_sweep_uses_creation_for_titled_empty_sessions(
+        self, root: Path, file_store: FileSessionStore
+    ) -> None:
+        stale = datetime.now() - timedelta(days=90)
+        file_store.save_metadata(
+            CUSTOM_ID,
+            SessionMetadata(
+                session_name="Only a title", creation=SessionCreation(created_at=stale)
+            ),
+        )
+        fresh_id = "20200101-000000-client"
+        file_store.save_metadata(
+            fresh_id,
+            SessionMetadata(
+                session_name="Recently created",
+                creation=SessionCreation(created_at=datetime.now()),
+            ),
+        )
+        sm = SessionManager({"file": file_store})
+
+        assert await sm.archive_stale_sessions(idle_days=30.0) == [CUSTOM_ID]
+        archived = file_store.list_archived()
+        assert [entry.id for entry in archived] == [CUSTOM_ID]
+        assert archived[0].name == "Only a title"
+        assert file_store.exists(fresh_id)
+        assert not (root / ".archive" / CUSTOM_ID / "history.jsonl").exists()
 
     async def test_sweep_disabled_by_non_positive_threshold(
         self, root: Path, file_store: FileSessionStore

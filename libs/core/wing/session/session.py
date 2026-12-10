@@ -692,13 +692,14 @@ class Session:
 
         cm = self._context_manager
         binding = self.model_binding()
+        skills, rules = cm.get_resource_declarations()
         return AgentInfo(
             model_name=binding.model_name,
             model_id=binding.model_id,
             system_prompt=cm.system_prompt.content if cm.system_prompt else None,
             tools=[t.effective_llm_name for t in self._agent.tools],
-            skills=list(cm._skills_cache.keys()),
-            rules=list(cm._rules_files),
+            skills=skills,
+            rules=rules,
             workspace=self._metadata.workspace,
             provider_name=binding.provider_name,
             model_display_name=binding.model_display_name,
@@ -894,7 +895,7 @@ class Session:
         tags: TagMutation,
         agent_override: AgentOverride | None,
         thinking: bool | None,
-    ) -> datetime:
+    ) -> SessionCreation:
         """在注册前执行创建 hook，原子保存参数与 hook 写入的元数据。"""
         if self._initializing_metadata or self.on_list_change is not None:
             raise RuntimeError("session creation is already in progress or registered")
@@ -912,17 +913,17 @@ class Session:
         finally:
             self._initializing_metadata = False
 
-        created_at = datetime.now()
-        self._metadata.creation = SessionCreation(
-            created_at=created_at,
+        creation = SessionCreation(
+            created_at=datetime.now(),
             workspace=self.session_workspace,
             template_name=self.template_name,
             model_id=self.model_id,
         )
         if self._detached:
             raise RuntimeError("session detached during creation")
+        self._metadata.creation = creation
         self._save_metadata()
-        return created_at
+        return creation
 
     def _list_changed(self) -> None:
         if self.on_list_change is not None:

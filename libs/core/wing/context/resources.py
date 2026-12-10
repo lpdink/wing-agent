@@ -61,27 +61,56 @@ def load_context_resources(
     )
 
 
+@dataclass(frozen=True)
+class ContextPreview:
+    system_prompt: str
+    skills_info: str
+    skills: list[str]
+    rules: list[str]
+
+
+def resolve_resource_workspace(workspace: str | None) -> Path | None:
+    """预览和会话构造共用的相对资源路径基准。"""
+    return Path(workspace).resolve() if workspace else None
+
+
+def project_resource_declarations(
+    skills: dict[str, AgentSkill], rule_paths: list[str]
+) -> tuple[list[str], list[str]]:
+    """按加载顺序投影已读取的技能和规则。"""
+    return list(skills), list(rule_paths)
+
+
 def preview_context_prompts(
     system_prompt: str,
     appended: str,
     *,
     skills_patterns: list[str],
     rules_patterns: list[str],
-) -> tuple[str, str]:
-    """在默认目录读取并渲染预览所需的完整系统提示词及资源清单。"""
+    workspace: str | None,
+) -> ContextPreview:
+    """读取并渲染创建前的完整系统提示词及资源清单。"""
     resources = load_context_resources(
-        skills_patterns, rules_patterns, None, warn=False
+        skills_patterns,
+        rules_patterns,
+        resolve_resource_workspace(workspace),
+        warn=False,
     )
-    return (
-        render_system_prompt(
+    skills, rules = project_resource_declarations(
+        resources.skills, resources.rule_paths
+    )
+    return ContextPreview(
+        system_prompt=render_system_prompt(
             system_prompt,
             append_prompt("", appended),
             resources.rules_prompt,
             resources.skills_prompt,
         ),
-        render_skills_info(
+        skills_info=render_skills_info(
             skills_patterns, resources.skills, rules_patterns, resources.rule_paths
         ),
+        skills=skills,
+        rules=rules,
     )
 
 

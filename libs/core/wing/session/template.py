@@ -50,6 +50,8 @@ class AgentConfiguration:
     keep_recent_tokens: int
     system_prompt: str
     skills_info: str
+    skills: list[str]
+    rules: list[str]
 
 
 class AgentTemplate(BaseModel):
@@ -212,8 +214,12 @@ class AgentTemplateManager:
         name: str | None,
         override: AgentOverride | None,
         thinking: bool | None,
+        *,
+        workspace: str | None = None,
     ) -> tuple[str, AgentConfiguration]:
-        """读出模板和覆盖的生效配置，包含默认目录下的 rules/skills。"""
+        """读出模板、覆盖与工作目录资源提供的创建前配置。"""
+        if workspace is not None:
+            require_utf8(workspace, field="workspace")
         if name is not None:
             require_utf8(name, field="template")
         template = self.require(name)
@@ -265,11 +271,12 @@ class AgentTemplateManager:
             if override.system_prompt is None
             else override.system_prompt
         )
-        system_prompt, skills_info = preview_context_prompts(
+        context = preview_context_prompts(
             base_prompt,
             override.append_system_prompt or "",
             skills_patterns=template.skills_patterns,
             rules_patterns=template.rules_patterns,
+            workspace=workspace,
         )
         yolo = template.yolo if override.yolo is None else override.yolo
         return template.name, AgentConfiguration(
@@ -286,8 +293,10 @@ class AgentTemplateManager:
             tools=sorted(tools),
             context_window_tokens=window,
             keep_recent_tokens=keep_recent,
-            system_prompt=system_prompt,
-            skills_info=skills_info,
+            system_prompt=context.system_prompt,
+            skills_info=context.skills_info,
+            skills=context.skills,
+            rules=context.rules,
         )
 
     @property

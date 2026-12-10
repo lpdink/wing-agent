@@ -482,14 +482,14 @@ class FileSessionStore(SessionStore):
             session_dir / FileMessageLog._HISTORY
         ).exists()
 
-    def is_listed_session(self, session_id: str) -> bool:
-        """归档准入判据为有历史或标签。"""
+    def has_archivable_content(self, session_id: str) -> bool:
+        """检查会话是否有标题、历史或标签。"""
         try:
             session_dir = self._session_dir(session_id)
         except ValueError:
             return False
         metadata = self._load_metadata_at(session_dir, session_id)
-        return self._looks_like_session(session_dir, metadata)
+        return self._has_session_content(session_dir, metadata)
 
     def resolve_stored_id(self, session_id: str) -> str | None:
         """该 id 在磁盘上对应的**目录名**；目录不存在返回 None。
@@ -596,9 +596,7 @@ class FileSessionStore(SessionStore):
     def read_summary(self, session_id: str) -> SessionSummary | None:
         session_dir = self._session_dir(session_id)
         metadata = self.load_metadata(session_id) or SessionMetadata()
-        if not metadata.session_name and not self._looks_like_session(
-            session_dir, metadata
-        ):
+        if not self._has_session_content(session_dir, metadata):
             return None
         return SessionSummary(
             id=session_id,
@@ -784,15 +782,11 @@ class FileSessionStore(SessionStore):
         """（内部）收编归档区里索引未登记的目录（按已知真名去重；只读）。"""
         return self._scan_archive_entries(skip=known, adopt=True)
 
-    def _looks_like_session(
+    def _has_session_content(
         self, session_dir: Path, metadata: SessionMetadata | None
     ) -> bool:
-        """归档准入与索引重建的判据为有历史或标签。
-
-        收编（索引在）与重建（索引缺失）共用本判据——否则同一个盘上"两次列表
-        结果不一样"（索引在时收编、索引重建后又消失）。
-        """
-        if metadata is not None and metadata.tags:
+        """归档准入、归档索引重建和列表候选共用此判据。"""
+        if metadata is not None and (metadata.session_name or metadata.tags):
             return True
         return (session_dir / FileMessageLog._HISTORY).exists()
 
@@ -860,7 +854,7 @@ class FileSessionStore(SessionStore):
 
         ``skip`` 是已由索引登记的真名集合（收编路径跳过它们）；``adopt=True`` 时
         为每条新收编的目录多打一行日志。两条路径必须共用同一套"目录 → 条目"判据
-        （含 ``_looks_like_session``）：判据不同就是同一个盘上"两次列表结果不一样"。
+        （含 ``_has_session_content``）：判据不同就是同一个盘上"两次列表结果不一样"。
 
         ``archived_at`` 留空：重建不知道当时的归档时刻，不回填、不发明数字。
         """
@@ -874,7 +868,7 @@ class FileSessionStore(SessionStore):
             if session_dir.name in skip:
                 continue
             metadata = self._load_metadata_at(session_dir, session_dir.name)
-            if not self._looks_like_session(session_dir, metadata):
+            if not self._has_session_content(session_dir, metadata):
                 continue
             if adopt:
                 log.info(f"Archive index: adopting untracked dir '{session_dir.name}'")

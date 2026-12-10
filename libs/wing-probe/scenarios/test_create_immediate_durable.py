@@ -249,3 +249,69 @@ async def test_catalog_backfills_empty_sessions_after_database_contention(
         assert row["workspace"] == creation["workspace"] == str(probe.workspace)
         assert row["template_name"] == creation["template_name"]
         assert row["model_id"] == creation["model_id"] == MODEL
+
+
+FORK_UPDATED_MODEL = "probe/updated-fork"
+
+
+@pytest.mark.probe_env(models=[MODEL, FORK_UPDATED_MODEL])
+@pytest.mark.asyncio
+async def test_catalog_backfills_fork_with_its_initial_workspace_and_model(
+    probe: Probe,
+) -> None:
+    probe.register(MODEL, Turn.of(text="before fork"))
+    source = await probe.session(model=MODEL)
+    assert (await source.chat("fork anchor")).data["subtype"] == "success"
+    anchor = (await source.get())["messages"][0]["uuid"]
+    http = probe.driver_required.http
+    database = probe.env.wing_home / "core" / "wing.db"
+    with closing(sqlite3.connect(database, isolation_level=None)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        fork = await http.request(
+            "POST",
+            "/api/session/fork",
+            body={"source_session_id": source.session_id, "target_uuid": anchor},
+        )
+        child_id = fork["session_id"]
+        assert not blocker.execute(
+            "SELECT 1 FROM session_catalog WHERE session_id = ?", (child_id,)
+        ).fetchone()
+        blocker.execute("ROLLBACK")
+
+    fork_metadata = probe.history(child_id).metadata()
+    assert fork_metadata is not None
+    creation = fork_metadata["creation"]
+    assert creation["workspace"] == str(probe.workspace)
+    assert creation["model_id"] == MODEL
+    assert creation["created_at"] == fork_metadata["last_interaction"]
+    new_workspace = probe.workspace / "after-fork"
+    new_workspace.mkdir()
+    await http.request(
+        "POST",
+        "/api/session/update",
+        body={
+            "session_id": child_id,
+            "workspace": str(new_workspace),
+            "model_id": FORK_UPDATED_MODEL,
+        },
+    )
+
+    await probe.env.kill_gateway()
+    await probe.restart_gateway()
+    async with asyncio.timeout(15):
+        while not (
+            rows := [
+                row for row in _catalog_rows(probe) if row["session_id"] == child_id
+            ]
+        ):
+            await asyncio.sleep(0.05)
+    (row,) = rows
+    assert row["forked_from"] == source.session_id
+    assert row["created_source"] == "create"
+    assert row["created_ts"] == creation["created_at"]
+    assert row["workspace"] == creation["workspace"]
+    assert row["template_name"] == creation["template_name"]
+    assert row["model_id"] == creation["model_id"]
+    info = await (await probe.resume(child_id)).info()
+    assert info["workdir"] == str(new_workspace)
+    assert info["model_id"] == FORK_UPDATED_MODEL

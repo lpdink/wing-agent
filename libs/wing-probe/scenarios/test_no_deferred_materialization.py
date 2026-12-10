@@ -40,6 +40,8 @@ async def test_empty_sessions_are_durable_before_tagging_and_wake(probe: Probe) 
     row = require_session_row(await http.list_sessions(), target)
     disk = probe.history(target).metadata()
     assert disk is not None
+    assert row["created_at"] == disk["creation"]["created_at"]
+    assert row["last_interaction"] is None
     assert tagged["tags"] == row["tags"] == disk["tags"] == ["wake-target"]
     assert tagged["tag_meta"] == row["tag_meta"] == disk["tag_meta"]
     assert "wake-target" in disk["tag_meta"]
@@ -65,6 +67,8 @@ async def test_empty_sessions_are_durable_before_tagging_and_wake(probe: Probe) 
     assert (await scrape_metrics(http)).value("wing_sessions_live", status="idle") == 0
     row = require_session_row(await http.list_sessions(), target)
     assert row["status"] == "inactive"
+    assert row["created_at"] == disk["creation"]["created_at"]
+    assert row["last_interaction"] is None
     assert row["tags"] == disk["tags"] and row["tag_meta"] == disk["tag_meta"]
     assert (await http.list_wakes())["wakes"] == [wake]
 
@@ -107,11 +111,6 @@ async def test_named_empty_session_stays_visible_after_removing_its_last_tag(
     assert not (probe.env.session_dir(sid) / "history.jsonl").exists()
 
     if backend == "file":
-        archived = await http.request(
-            "POST", "/api/session/archive", body={"session_id": sid}
-        )
-        assert archived["archived"] is False
-        assert archived["detail"] == "nothing to archive"
         await probe.restart_gateway()
         row = require_session_row(await probe.driver_required.http.list_sessions(), sid)
         assert row["name"] == "Empty with title"

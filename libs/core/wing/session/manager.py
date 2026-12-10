@@ -59,6 +59,7 @@ from wing.schema import (
 from wing.store import (
     ArchivedSession,
     FileRef,
+    SessionCreation,
     SessionMetadata,
     SessionStore,
     SessionSummary,
@@ -130,11 +131,10 @@ def _warn_alias(requested: str, resolved: str) -> None:
     )
 
 
-def _session_epoch(session_id: str, last_interaction: str | None) -> float | None:
-    """归一化会话的「最后一次交互时间」为可比较的 epoch 秒；未知返回 None。
-
-    「有啥用啥」的三级回退：``metadata.last_interaction``（ISO 字符串或数值）→
-    缺失 / 不可解析时用 session id 前缀（``YYYYMMDD-HHMMSS``）→ 都没有返回 None。
+def _session_epoch(
+    session_id: str, last_interaction: str | None, created_at: datetime | None = None
+) -> float | None:
+    """取会话活动时间，以创建时间和旧会话的 ID 时间依次兜底。
 
     时区口径：naive 的 ISO 字符串（仓库内唯一实际写法，`datetime.now().isoformat()`）
     与 id 前缀回退按**宿主本地时区**折算 epoch，带 `Z` / `+00:00` 的 aware 字符串按
@@ -155,12 +155,12 @@ def _session_epoch(session_id: str, last_interaction: str | None) -> float | Non
                 pass
         elif isinstance(ts, (int, float)):
             return float(ts)
-    stamped = parse_session_id_time(session_id)
+    stamped = created_at or parse_session_id_time(session_id)
     return stamped.timestamp() if stamped is not None else None
 
 
 def session_sort_time(row: SessionInfo) -> float:
-    return _session_epoch(row.id, row.last_interaction) or 0.0
+    return _session_epoch(row.id, row.last_interaction, row.created_at) or 0.0
 
 
 class SessionListObserver(Protocol):
@@ -404,7 +404,7 @@ class SessionManager:
         try:
             # 重建已删除的 ID 时先清掉上一会话的缓存窗口。
             CacheStore(sid).clear()
-            created_at = session.initialize_creation(
+            creation = session.initialize_creation(
                 parent_session_id=parent_session_id,
                 tags=initial_tags,
                 agent_override=agent_override,
@@ -415,7 +415,7 @@ class SessionManager:
             self._schedule_teardown(session)
             raise
 
-        self._record_session_catalog(session, created_at=created_at)
+        self._record_session_catalog(session, creation)
         self._register(session)
 
         log.info(f"Session created: {sid} (template={template.name})")
@@ -434,9 +434,9 @@ class SessionManager:
     def _record_session_catalog(
         self,
         session: Session,
+        creation: SessionCreation,
         *,
         forked_from: str | None = None,
-        created_at: datetime | None = None,
     ) -> None:
         """把**新建**会话登记进用量目录（`wing.metrics.catalog`，写一次即不再更新）。
 
@@ -446,10 +446,10 @@ class SessionManager:
             session.session_id,
             parent_session_id=session.parent_session_id,
             forked_from=forked_from,
-            workspace=session.session_workspace,
-            template_name=session.template_name,
-            model_id=session.model_id,
-            created_at=created_at,
+            workspace=creation.workspace,
+            template_name=creation.template_name,
+            model_id=creation.model_id,
+            created_at=creation.created_at,
         )
 
     def backfill_session_catalog(self) -> int:
@@ -518,11 +518,7 @@ class SessionManager:
         return None
 
     def is_archived(self, session_id: str) -> bool:
-        """该 id 是否在（任一后端的）归档区（纯查询，不涉 live 区）。
-
-        回执用的**真实状态**：显式归档一个空会话是 no-op（它没进归档区），
-        响应里的 ``archived`` 不能照抄请求意图。
-        """
+        """查询该 ID 在任一后端的实际归档状态。"""
         store = self._archived_store(session_id)
         return store is not None and store.is_archived(session_id)
 
@@ -704,13 +700,20 @@ class SessionManager:
         #   （provider 协议默认）固化进记录会让子会话请求体带上源会话没有的显式
         #   配置（前缀身份被破坏），跨协议切模型时更会把一种协议的默认值贴到另一种
         #   协议上。
+        creation = SessionCreation(
+            created_at=datetime.now(),
+            workspace=source.session_workspace,
+            template_name=source.template_name,
+            model_id=source.model_id,
+        )
         store.save_metadata(
             new_session_id,
             SessionMetadata(
-                workspace=source.session_workspace,
+                creation=creation,
+                workspace=creation.workspace,
                 forked_from=session_id,
-                template_name=source.template_name,
-                model_id=source.model_id,
+                template_name=creation.template_name,
+                model_id=creation.model_id,
                 model_name=source.agent.model,
                 provider_name=source.agent.provider_name,
                 system_prompt=source.context_manager.setin_system_prompt or None,
@@ -722,7 +725,7 @@ class SessionManager:
                 reasoning_effort=source.persisted_reasoning_effort,
                 yolo=source.agent.yolo,
                 max_turns=source.agent.max_turns,
-                last_interaction=datetime.now().isoformat(),
+                last_interaction=creation.created_at.isoformat(),
             ),
         )
 
@@ -739,7 +742,7 @@ class SessionManager:
         # 先注册已有存储快照的子会话，使 hook 内发出的事件能投递到它。
         self._register(new_session)
         # 用量目录：fork 同样是新建（`forked_from` 是内容血统，父血缘不写——fork 是根）。
-        self._record_session_catalog(new_session, forked_from=session_id)
+        self._record_session_catalog(new_session, creation, forked_from=session_id)
 
         # fork 也是"创建新 session"（session id 变化）：before_session_start 在子会话
         # 上生效，hook 注入的环境信息属于这个新 session。子会话已继承源的追加内容
@@ -1085,10 +1088,8 @@ class SessionManager:
 
         Returns:
             (archived, detail)：archived=False 是幂等 / 空动作（不是错误）——
-            已在归档区（"already archived"）或**不构成"会话"**的目录（"nothing
-            to archive"：空会话 / 只写过 metadata 未发言未打标 / 只有媒体——
-            按展示判据它们本来就不出现在列表里）；detail ∈ {"archived",
-            "already archived", "nothing to archive"}。
+            已在归档区（"already archived"）或没有标题、历史和标签的会话
+            （"nothing to archive"）。
 
         Raises:
             LookupError: live 区与归档区都没有该会话
@@ -1105,12 +1106,7 @@ class SessionManager:
         if not store.archivable:
             raise RuntimeError(f"store '{store.name}' does not support archiving")
 
-        if not store.is_listed_session(resolved_id):
-            # 归档准入与归档索引重建共用 history 或标签判据。
-            # - 只写过 metadata（模型绑定 / workspace 等）却没发言、没标签的目录：
-            #   归档后会被索引重建忽略；
-            # - 只传过媒体的会话同档（media 目录留在 live 区不动）。
-            # 如实回答空动作，而不是让 store 抛 FileNotFoundError（500）。
+        if not store.has_archivable_content(resolved_id):
             return False, "nothing to archive"
 
         # 双存在预检**先于**任何副作用：否则 evict 之后 store 再抛（双存在 /
@@ -1320,12 +1316,15 @@ class SessionManager:
             if not store.archivable:
                 continue
             for summary in store.list_summaries():
-                epoch = _session_epoch(summary.id, summary.metadata.last_interaction)
+                metadata = summary.metadata
+                epoch = _session_epoch(
+                    summary.id,
+                    metadata.last_interaction,
+                    metadata.creation.created_at if metadata.creation else None,
+                )
                 if epoch is None or epoch >= threshold:
                     continue
-                if PIN_TAG in sanitize_tags(summary.metadata.tags):
-                    continue
-                if not store.is_listed_session(summary.id):
+                if PIN_TAG in sanitize_tags(metadata.tags):
                     continue
                 candidates.append((store, summary.id))
         return candidates
@@ -1353,7 +1352,11 @@ class SessionManager:
             return False  # 已消失（手工删除等）
         if PIN_TAG in sanitize_tags(metadata.tags):
             return False
-        epoch = _session_epoch(session_id, metadata.last_interaction)
+        epoch = _session_epoch(
+            session_id,
+            metadata.last_interaction,
+            metadata.creation.created_at if metadata.creation else None,
+        )
         if epoch is None:
             return False
         return epoch < time.time() - idle_days * 86400.0
@@ -1375,7 +1378,8 @@ class SessionManager:
         （idle/working/waiting）；未 resume → `inactive`。
 
         排序口径（唯一事实来源，前端按原序渲染、不再重排）：① `status != "inactive"` 的（= 已在
-        内存里的工作集）在前，未加载的在后；② 组内按 `_session_epoch`（最后一次交互时间）降序；
+        内存里的工作集）在前，未加载的在后；② 组内按 `_session_epoch` 降序（最后一次交互时间、
+        创建时间、旧 ID 前缀依次兜底）；
         ③ 完全并列（含都取不到时间）时按 session id 升序——**只为定序**，不是优先级：没有它，并列
         项的先后就取决于 store 的枚举顺序（`iterdir()` / SQL 返回序），同一个列表两次请求可能给出
         不同顺序。
@@ -1493,6 +1497,7 @@ class SessionManager:
         return SessionInfo(
             id=summary.id,
             name=name,
+            created_at=metadata.creation.created_at if metadata.creation else None,
             workspace=metadata.workspace,
             parent_session_id=metadata.parent_session_id,
             last_interaction=metadata.last_interaction,

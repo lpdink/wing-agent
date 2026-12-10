@@ -971,6 +971,7 @@ class TestSessionInfo:
         mock_session = MagicMock()
         agent = mock_session.agent
         cm = agent.context_manager
+        cm.get_resource_declarations.return_value = (["skill-a"], ["/tmp/ws/rules.md"])
         cm.get_context_stats.return_value = (5, 1000)
         cm.context_window_tokens = 128000
         cm.compactor.keep_recent_tokens = 12000
@@ -1025,6 +1026,8 @@ class TestSessionInfo:
         assert data["context_stats"]["total_tokens"] == data["total_tokens"]
         cm.get_context_stats.assert_called_once_with()
         assert data["skills_info"] == "skill-a: desc"
+        assert data["skills"] == ["skill-a"]
+        assert data["rules"] == ["/tmp/ws/rules.md"]
         assert data["system_prompt"] == "You are a helpful assistant."
         assert data["last_turn_end"] == "2026-01-01T10:00:00.123456"
         assert data["last_turn_subtype"] == "success"
@@ -1057,6 +1060,10 @@ class TestSessionInfo:
         mock_session.last_turn_end = None
         mock_session.last_turn_subtype = None
         mock_session.status = "idle"
+        mock_session.agent.context_manager.get_resource_declarations.return_value = (
+            [],
+            [],
+        )
         mock_session.agent.context_manager.get_skills_info.return_value = ""
         mock_session.agent.context_manager.system_prompt.content = ""
         mock_session.agent.context_manager.compactor.keep_recent_tokens = 12000
@@ -1095,6 +1102,10 @@ class TestSessionInfo:
         mock_session.last_turn_end = None
         mock_session.last_turn_subtype = None
         mock_session.status = "waiting"
+        mock_session.agent.context_manager.get_resource_declarations.return_value = (
+            [],
+            [],
+        )
         mock_session.agent.context_manager.get_skills_info.return_value = ""
         mock_session.agent.context_manager.system_prompt.content = ""
         mock_session.agent.context_manager.compactor.keep_recent_tokens = 12000

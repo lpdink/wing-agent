@@ -183,7 +183,9 @@ class TestIdleEviction:
         assert session.agent._worker.done() is True
 
     @pytest.mark.asyncio
-    async def test_teardown_survives_shutdown_failure(self):
+    async def test_teardown_survives_shutdown_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """shutdown 抛错（worker 带异常退出）也不能阻断逐出收口。
 
         回归：``Session.aclose`` 曾用 try/finally 保证 aclose_providers 不被
@@ -197,11 +199,11 @@ class TestIdleEviction:
         provider = session.agent.model_provider
         assert isinstance(provider, OpenAICompatProvider)
 
-        async def boom(*, notify: bool = False) -> None:
+        async def boom() -> None:
             raise RuntimeError("worker died")
 
         agent = session.agent
-        agent.shutdown = boom
+        monkeypatch.setattr(agent, "shutdown", boom)
         runtime.sm.evict(session.session_id, reason="test")
         await runtime.sm.wait_teardowns()
 

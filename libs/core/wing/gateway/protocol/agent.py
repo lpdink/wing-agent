@@ -11,6 +11,7 @@ class ResolveAgentRequest(BaseModel):
     template: str | None = Field(default=None, description="默认使用默认 agent 模板")
     agent: AgentOverride | None = Field(default=None, description="Agent 参数覆盖")
     thinking: bool | None = Field(default=None, description="默认跟随 provider 基线")
+    workspace: str | None = Field(default=None, description="默认使用网关工作目录")
 
 
 class AgentConfigurationInfo(BaseModel):
@@ -41,7 +42,9 @@ class AgentConfigurationInfo(BaseModel):
         default=None, description=f"推理力度: {REASONING_EFFORT_VALUES}"
     )
     yolo: bool = Field(description="yolo 模式是否开启")
-    skills_info: str = Field(description="已安装的 skills 信息")
+    skills_info: str = Field(description="供展示的 skills/rules 信息")
+    skills: list[str] = Field(description="已加载的技能名称")
+    rules: list[str] = Field(description="已加载的规则文件路径")
     system_prompt: str = Field(description="完整系统提示词")
 
 

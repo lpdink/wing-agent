@@ -900,10 +900,12 @@ class WingRuntime:
         template: str | None,
         agent_override: AgentOverride | None,
         thinking: bool | None,
+        *,
+        workspace: str | None = None,
     ) -> tuple[str, AgentConfiguration]:
         """解析 agent 配置供草稿界面展示。"""
         return self.template_manager.resolve(
-            get_config(), template, agent_override, thinking
+            get_config(), template, agent_override, thinking, workspace=workspace
         )
 
     def list_models(self) -> list[ModelGroup]:

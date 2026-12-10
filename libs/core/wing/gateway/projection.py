@@ -60,6 +60,8 @@ def _project_agent_configuration(agent: AgentConfiguration) -> dict[str, Any]:
         "keep_recent_tokens": agent.keep_recent_tokens,
         "system_prompt": agent.system_prompt,
         "skills_info": agent.skills_info,
+        "skills": agent.skills,
+        "rules": agent.rules,
     }
 
 
@@ -76,6 +78,7 @@ def build_session_info(session: Session) -> SessionInfoResponse:
     status = session.agent.get_status()
     cm = session.agent.context_manager
     compactor = cm.compactor
+    skills, rules = cm.get_resource_declarations()
     agent = AgentConfiguration(
         model=status["model"],
         model_id=session.model_id,
@@ -90,6 +93,8 @@ def build_session_info(session: Session) -> SessionInfoResponse:
         keep_recent_tokens=compactor.keep_recent_tokens if compactor else 0,
         system_prompt=cm.system_prompt.content or "",
         skills_info=cm.get_skills_info(),
+        skills=skills,
+        rules=rules,
     )
     return SessionInfoResponse(
         **_project_agent_configuration(agent),

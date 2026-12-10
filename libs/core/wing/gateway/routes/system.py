@@ -124,7 +124,7 @@ async def resolve_agent(body: ResolveAgentRequest, request: Request) -> Resolved
     server = get_server(request)
     try:
         template_name, agent = server.runtime.resolve_agent(
-            body.template, body.agent, body.thinking
+            body.template, body.agent, body.thinking, workspace=body.workspace
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e

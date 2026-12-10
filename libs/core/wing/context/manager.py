@@ -46,8 +46,10 @@ from .resources import (
     append_prompt,
     collect_skill_sources,
     load_context_resources,
+    project_resource_declarations,
     render_skills_info,
     render_system_prompt,
+    resolve_resource_workspace,
     skill_block,
 )
 
@@ -107,7 +109,7 @@ class ContextManager:
         self._session_id = session_id
         self._messages = messages
         self.on_history_refresh: Callable[[], None] | None = None
-        self._workspace = Path(workspace).resolve() if workspace else None
+        self._workspace = resolve_resource_workspace(workspace)
 
         self._skills_patterns = skills_patterns or []
         self._rules_patterns = rules_patterns or []
@@ -421,6 +423,10 @@ class ContextManager:
             prompt=usage.prompt_tokens,
             cached=usage.cached_tokens,
         )
+
+    def get_resource_declarations(self) -> tuple[list[str], list[str]]:
+        """返回已加载的技能名称与规则文件路径。"""
+        return project_resource_declarations(self._skills_cache, self._rules_files)
 
     def get_skills_info(self) -> str:
         """返回 skills/rules 信息，用于 /skills 命令显示。"""

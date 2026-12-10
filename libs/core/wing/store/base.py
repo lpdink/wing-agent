@@ -268,10 +268,10 @@ class SessionStore(ABC):
         """
         raise NotImplementedError(f"{self.name} does not support archiving")
 
-    def is_listed_session(self, session_id: str) -> bool:
+    def has_archivable_content(self, session_id: str) -> bool:
         """该会话是否满足归档和归档索引重建的准入判据。
 
-        文件后端要求已有历史或标签，以便索引重建能找回已归档会话。
+        文件后端用标题、历史或标签识别可索引的会话内容。
         默认使用 :meth:`exists`。
         """
         return self.exists(session_id)

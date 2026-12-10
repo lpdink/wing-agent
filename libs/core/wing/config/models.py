@@ -231,7 +231,6 @@ class ProviderConfig(BaseModel):
         example="https://api.openai.com/v1",
         apply=ApplyScope.HOT,
     )
-
     api_key: str = S(
         doc="API 密钥",
         apply=ApplyScope.HOT,
