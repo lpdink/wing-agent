@@ -1,0 +1,384 @@
+"""Two real gateways with a direct TCP tunnel seam and no sshd dependency."""
+
+import asyncio
+import base64
+import json
+import shlex
+import sys
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+import pytest
+import yaml
+from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus
+from websockets.typing import Origin
+
+from wing_probe import ProbeEnv, Script, Turn
+from wing_probe.driver.session import Driver
+from wing_probe.env import reserve_port
+
+_HUB_HEADERS = {"Authorization": "Bearer fleet-hub-key"}
+_HUB_AUTH = {
+    "enabled": True,
+    "keys": [{"key": "fleet-hub-key"}, {"key": "tool-only", "role": "tool_runtime"}],
+}
+_REMOTE_AUTH = {"enabled": True, "keys": [{"key": "fleet-remote-key"}]}
+
+
+class _Hub(ProbeEnv):
+    def __init__(
+        self, root: Path, remote_port: int, offline_port: int, launcher: Path
+    ) -> None:
+        ssh_config = root.parent / "test-ssh-config"
+        ssh_config.write_text(
+            "Host working\n HostName dev.test\n User builder\nHost dead\n HostName dead.test\n"
+        )
+        super().__init__(
+            root,
+            auth=_HUB_AUTH,
+            gateway_bin=launcher,
+            env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": str(ssh_config)},
+        )
+        self.fleet = {
+            "enabled": True,
+            "remote_port": remote_port,
+            "connect_timeout_seconds": 2,
+            "probe_interval_seconds": 300,
+            "hosts": {
+                "working": {"api_key": "fleet-remote-key"},
+                "dead": {"port": offline_port},
+            },
+        }
+
+    def _render_config(self, port: int) -> str:
+        document = yaml.safe_load(super()._render_config(port))
+        document["fleet"] = self.fleet
+        return yaml.safe_dump(document, sort_keys=False)
+
+
+class _ProxiedRemote:
+    def __init__(self, hub: ProbeEnv, remote: ProbeEnv) -> None:
+        self.gateway_url = hub.gateway_url + "/m/working"
+        self.started_at = remote.started_at
+        self.artifacts_path = remote.artifacts_path
+        self._remote = remote
+
+    def session_dir(self, session_id: str) -> Path:
+        return self._remote.session_dir(session_id)
+
+
+async def _file_contents(path: Path) -> bytes:
+    async with asyncio.timeout(5):
+        while not path.exists() or not (data := path.read_bytes()):
+            await asyncio.sleep(0.01)
+        return data
+
+
+def _ws_url(hub: ProbeEnv, path: str) -> str:
+    return hub.gateway_url.replace("http:", "ws:") + path
+
+
+async def _refused(hub: ProbeEnv, path: str, status: int, error: str) -> None:
+    with pytest.raises(InvalidStatus) as caught:
+        async with connect(_ws_url(hub, path), proxy=None):
+            pytest.fail("Fleet upgraded a rejected connection")
+    assert caught.value.response.status_code == status
+    assert json.loads(caught.value.response.body or b"{}")["error"] == error
+
+
+async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
+    path = "/m/working/probe/inspect/a%2fb?arg=a%20b&arg=+&case=%2f"
+    for method in (
+        "GET",
+        "HEAD",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "OPTIONS",
+        "TRACE",
+        "REPORT",
+    ):
+        response = await client.request(
+            method,
+            path,
+            content=b"\x00\xffdata" if method != "HEAD" else None,
+            headers={
+                "Connection": "X-Hop, keep-alive",
+                "X-Hop": "strip",
+                "Content-Type": "application/octet-stream",
+                "X-Client-Id": "probe-fleet",
+            },
+        )
+        assert response.status_code == 207, response.text
+        assert response.headers.get_list("set-cookie") == ["one=1", "two=2"]
+        assert "x-strip" not in response.headers
+        if method == "HEAD":
+            assert response.content == b""
+        else:
+            assert response.json() == {
+                "method": method,
+                "raw_path": "/probe/inspect/a%2fb",
+                "query": "arg=a%20b&arg=+&case=%2f",
+                "body": "00ff64617461",
+                "client_id": "probe-fleet",
+                "type": "application/octet-stream",
+                "hop": None,
+            }
+
+    async def upload() -> AsyncIterator[bytes]:
+        yield b"first\x00"
+        assert await _file_contents(remote.root / "request-received") == b"first\x00"
+        yield b"\xfflast"
+
+    async with client.stream(
+        "POST", "/m/working/probe/stream", content=upload()
+    ) as response:
+        assert response.status_code == 200
+        chunks = response.aiter_raw()
+        assert await anext(chunks) == b"first\x00\xfflast"
+        (remote.root / "release-response").touch()
+        assert b"".join([chunk async for chunk in chunks]) == b"\x00\xffsecond"
+
+
+async def _check_websockets(
+    hub: ProbeEnv, remote: ProbeEnv, client: httpx.AsyncClient
+) -> None:
+    prefix = "/m/working/ws"
+    for close_at in ("upstream-close", "client-close"):
+        path = f"{prefix}?api_key=fleet-hub-key&fleet_echo={close_at}"
+        async with connect(_ws_url(hub, path), proxy=None) as ws:
+            assert await ws.recv() == ' {"type":"_chunk","seq":0,"data":"雪"} '
+            assert await ws.recv() == '{"type":"_chunk","seq":1,"data":"\\u0000"}\n'
+            await ws.send("  ⇄  ")
+            assert await ws.recv() == "  ⇄  "
+            if close_at == "upstream-close":
+                await ws.wait_closed()
+                assert (ws.close_code, ws.close_reason) == (4131, "remote gone 雪")
+            else:
+                await ws.close(4132, "browser gone 雪")
+                assert json.loads(
+                    await _file_contents(remote.root / "ws-close.json")
+                ) == [4132, "browser gone 雪"]
+
+    driver = await Driver.connect(_ProxiedRemote(hub, remote), api_key="fleet-hub-key")
+    try:
+        remote.register(
+            "probe/default", Script(Turn.of(text="From the remote provider", chunk=3))
+        )
+        session = await driver.session(workspace=remote.root)
+        await session.chat("Talk through the hub")
+        assert len(remote.provider.requests.all()) == 1
+        await _check_media(client, session.session_id)
+    finally:
+        await driver.close()
+
+    created = await client.post(
+        "/m/working/api/terminal/create",
+        json={"cwd": str(remote.root), "shell": "/bin/sh", "cols": 80, "rows": 24},
+    )
+    assert created.status_code == 200, created.text
+    terminal_id = created.json()["terminal"]["id"]
+    query = urlencode(
+        {"id": terminal_id, "cols": 80, "rows": 24, "api_key": "fleet-hub-key"}
+    )
+    url = _ws_url(hub, f"{prefix}/term?{query}")
+    # An ordinary non-loopback name exercises the same-origin Host/Origin check.
+    port = hub.port
+    named_url = url.replace("127.0.0.1", "fleet.example", 1)
+    try:
+        async with connect(
+            named_url,
+            host="127.0.0.1",
+            port=port,
+            origin=Origin(f"http://fleet.example:{port}"),
+            proxy=None,
+        ) as term:
+            assert json.loads(await term.recv())["type"] == "attached"
+            assert isinstance(await term.recv(), bytes)
+            await term.send(b"printf 'fleet-%s\\n' works\r")
+            output = bytearray()
+            while b"fleet-works" not in output:
+                frame = await term.recv()
+                assert isinstance(frame, bytes)
+                output.extend(frame)
+            closed = await client.post(
+                "/m/working/api/terminal/close", json={"id": terminal_id}
+            )
+            assert closed.json() == {"ok": True, "closed": True}
+            await term.wait_closed()
+            assert (term.close_code, term.close_reason) == (1000, "terminal closed")
+    finally:
+        await client.post("/m/working/api/terminal/close", json={"id": terminal_id})
+
+
+async def _check_media(client: httpx.AsyncClient, session_id: str) -> None:
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X31sAAAAASUVORK5CYII="
+    )
+    path = "/m/working/api/session/media"
+    uploaded = await client.post(
+        path,
+        params={"session_id": session_id},
+        headers={"Content-Type": "image/png"},
+        content=png,
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    params = {
+        "session_id": session_id,
+        "media_id": uploaded.json()["media"]["id"],
+        "api_key": "fleet-hub-key",
+    }
+    async with httpx.AsyncClient(base_url=client.base_url, trust_env=False) as anon:
+        response = await anon.get(path, params=params)
+        assert response.status_code == 200 and response.content == png
+
+
+@pytest.mark.asyncio
+async def test_fleet_gateway(tmp_path: Path) -> None:
+    entry = Path(__file__).resolve().parents[2] / "core/tests/_fleet_gateway.py"
+    launcher = tmp_path / "gateway"
+    launcher.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(entry))} "$@"\n'
+    )
+    launcher.chmod(0o700)
+    async with ProbeEnv(
+        tmp_path / "remote", gateway_bin=launcher, auth=_REMOTE_AUTH
+    ) as remote:
+        assert remote.port is not None
+        async with _Hub(tmp_path / "hub", remote.port, reserve_port(), launcher) as hub:
+            await _check_fleet(hub, remote)
+
+
+async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
+    async with (
+        httpx.AsyncClient(
+            base_url=hub.gateway_url, headers=_HUB_HEADERS, trust_env=False, timeout=10
+        ) as client,
+        asyncio.timeout(35),
+    ):
+        local = (await client.get("/api/health")).json()
+        result = await client.post("/api/fleet/refresh")
+        assert result.status_code == 200, result.text
+        assert set(result.json()) == {"hosts"}
+        hub_host, dead, working = result.json()["hosts"]
+        assert hub_host == {
+            "alias": "local",
+            "hostname": None,
+            "user": None,
+            "status": "online",
+            "health": {key: local[key] for key in ("version", "commit", "uptime")},
+            "last_probe": None,
+            "error": None,
+        }
+        assert (
+            working["alias"],
+            working["hostname"],
+            working["user"],
+            working["status"],
+            working["error"],
+        ) == ("working", "dev.test", "builder", "online", None)
+        assert set(working["health"]) == {"version", "commit", "uptime"}
+        assert isinstance(working["last_probe"], float)
+        assert (dead["alias"], dead["status"], dead["health"]) == (
+            "dead",
+            "offline",
+            None,
+        )
+        assert dead["error"] and isinstance(dead["last_probe"], float)
+        assert [
+            host["alias"]
+            for host in (await client.get("/api/fleet/hosts")).json()["hosts"]
+        ] == ["local", "dead", "working"]
+        async with httpx.AsyncClient(base_url=hub.gateway_url, trust_env=False) as anon:
+            assert (await anon.get("/api/health")).status_code == 200
+            for path in (
+                "/api/fleet/hosts",
+                "/m/working/api/health",
+                "/m/working/api/models?api_key=fleet-hub-key",
+            ):
+                assert (await anon.get(path)).status_code == 401
+            assert (await anon.post("/api/fleet/refresh")).status_code == 401
+            assert (
+                await anon.get(
+                    "/m/working/api/health", headers={"X-API-Key": "tool-only"}
+                )
+            ).status_code == 403
+            file = remote.root / "bytes.bin"
+            data = bytes(range(256)) * 512
+            file.write_bytes(data)
+            path = "/m/working/api/workspace/read"
+            params = {"api_key": "fleet-hub-key", "path": str(file)}
+            assert (await anon.get(path, params={"path": str(file)})).status_code == 401
+            response = await anon.get(path, params=params)
+            assert response.status_code == 200 and response.content == data
+            response = await anon.get(
+                path, params=params, headers={"Range": "bytes=7-42"}
+            )
+            assert response.status_code == 206 and response.content == data[7:43]
+            assert response.headers["content-range"] == f"bytes 7-42/{len(data)}"
+        for alias, status, error in (
+            ("absent", 404, "fleet_unknown_host"),
+            ("dead", 502, "fleet_host_offline"),
+        ):
+            response = await client.get(f"/m/{alias}/api/models")
+            assert response.status_code == status and response.json()["error"] == error
+            await _refused(hub, f"/m/{alias}/ws?api_key=fleet-hub-key", status, error)
+        await _refused(hub, "/m/working/ws", 401, "unauthorized")
+        await _refused(hub, "/m/working/ws/term?api_key=tool-only", 403, "forbidden")
+        await _check_http(client, remote)
+        await _check_websockets(hub, remote, client)
+        await remote.kill_gateway()
+        response = await client.get("/m/working/api/models")
+        assert (
+            response.status_code == 502
+            and response.json()["error"] == "fleet_host_offline"
+        )
+        assert (await client.get("/api/fleet/hosts")).json()["hosts"][-1][
+            "status"
+        ] == "offline"
+        await _disable_from_settings(client)
+
+
+async def _disable_from_settings(client: httpx.AsyncClient) -> None:
+    settings = (await client.get("/api/settings/schema")).json()
+    assert next(group for group in settings["groups"] if group["id"] == "fleet")[
+        "members"
+    ] == ["fleet"]
+    state: dict[str, Any] = (await client.get("/api/settings/get")).json()
+    assert state["values"]["fleet"]["hosts"]["working"]["api_key"] is None
+    assert state["secrets"]["fleet.hosts.working.api_key"]["state"] == "set"
+    state["values"]["fleet"]["enabled"] = False
+    saved = await client.post(
+        "/api/settings/set",
+        json={"base": state["fingerprint"], "document": state["values"]},
+    )
+    assert saved.json()["ok"], saved.text
+    assert saved.json()["restart_required"] == []
+    assert [
+        host["alias"] for host in (await client.get("/api/fleet/hosts")).json()["hosts"]
+    ] == ["local"]
+    assert (await client.get("/m/working/api/models")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_fleet_stays_disabled_in_setup_mode(tmp_path: Path) -> None:
+    async with ProbeEnv(tmp_path / "setup", config_text="providers: [") as env:
+        async with httpx.AsyncClient(
+            base_url=env.gateway_url, trust_env=False
+        ) as client:
+            for method, path in (
+                ("GET", "/api/fleet/hosts"),
+                ("POST", "/api/fleet/refresh"),
+                ("GET", "/m/dev/api/health"),
+            ):
+                response = await client.request(method, path)
+                assert (
+                    response.status_code == 503
+                    and response.json()["error"] == "setup_mode"
+                )
+        await _refused(env, "/m/dev/ws", 503, "setup_mode")

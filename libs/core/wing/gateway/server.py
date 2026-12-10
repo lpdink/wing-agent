@@ -48,6 +48,7 @@ from wing.telemetry.errors import record_error
 from wing.telemetry.registry import registry
 
 from .app import create_app
+from .fleet.supervisor import FleetSupervisor
 from .frames import HARD_LIMIT_BYTES, Frame, build_frames
 from .remote_tools import RemoteToolManager
 from .setup_guard import SetupModeError
@@ -208,12 +209,14 @@ class GatewayServer:
         port: int = DEFAULT_PORT,
         *,
         boot: BootResult | None = None,
+        fleet: FleetSupervisor | None = None,
     ) -> None:
         """
         Args:
             boot: 已经做过的启动读取（``cli.py`` 传进来避免二次读盘，且
                 ``boot_reason`` 与横幅口径一致）。``None`` ⇒ 自己 ``boot_config()``。
         """
+        self.fleet = fleet if fleet is not None else FleetSupervisor()
         self.host = host
         self.port = port
         self._boot = boot if boot is not None else boot_config()
@@ -515,6 +518,19 @@ class GatewayServer:
     def remote_tools(self) -> RemoteToolManager:
         """远程工具管理器，供 routes（ws / tools）访问。"""
         return self._remote_tools
+
+    async def start_fleet(self) -> None:
+        await self.fleet.start(None if self.in_setup_mode else load_config().fleet)
+
+    async def reconcile_fleet(self, result: ReloadResult) -> None:
+        if any(item.name == "config.yaml" and item.ok for item in result.items):
+            await self.fleet.reconcile(
+                None if self.in_setup_mode else load_config().fleet
+            )
+
+    async def refresh_fleet(self) -> None:
+        if not self.in_setup_mode:
+            await self.fleet.refresh(load_config().fleet)
 
     def start_background(self) -> None:
         """启动后台周期任务（gateway lifespan startup 调用）。

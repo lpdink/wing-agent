@@ -126,6 +126,14 @@ def extract_key_from_ws(ws: WebSocket) -> str | None:
     return _query_key(ws.query_params)
 
 
+def _query_key_path(path: str) -> str:
+    if path.startswith("/m/"):
+        alias, slash, suffix = path[3:].partition("/")
+        if alias and slash:
+            return f"/{suffix}"
+    return path
+
+
 def extract_key_from_request(request: Request) -> str | None:
     """从 HTTP 请求提取 API key。
 
@@ -136,7 +144,7 @@ def extract_key_from_request(request: Request) -> str | None:
     key = extract_key_from_headers(request.headers)
     if key:
         return key
-    if request.url.path not in QUERY_KEY_ALLOWED_PATHS:
+    if _query_key_path(request.url.path) not in QUERY_KEY_ALLOWED_PATHS:
         return None
 
     return _query_key(request.query_params)

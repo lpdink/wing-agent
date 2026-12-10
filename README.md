@@ -100,6 +100,22 @@ wing         # start fresh
 Backend config: `~/.wing/core/config.yaml` — generated on first run from the declaration layer, fully annotated.
 Frontend config: `~/.wing/tui/config.yaml`
 
+### Fleet gateways
+
+A gateway discovers explicit aliases in `~/.ssh/config` and its included files, then
+checks whether each alias has a gateway listening on its loopback interface. Fleet
+attempts SSH connections to every eligible alias by default. It uses BatchMode with
+a short timeout, so discovery never waits for an interactive login. Use
+`fleet.include` and `fleet.exclude` to limit which aliases are contacted, or set
+`fleet.enabled: false` to disable discovery and close existing tunnels.
+
+The hub serves its local gateway at the usual origin and proxies remote aliases at
+`/m/<alias>/`. Keep each remote gateway bound to loopback. Use only trusted SSH
+aliases for Fleet. The hub forwards request headers and query strings to the
+selected gateway. When a remote gateway uses its own key, set
+`fleet.hosts.<alias>.api_key` to send it as the upstream bearer credential.
+`fleet.hosts.<alias>.port` overrides the default remote gateway port of `32523`.
+
 ## Built-in Tools
 
 | Tool | Description |

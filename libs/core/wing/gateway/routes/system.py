@@ -139,7 +139,9 @@ async def resolve_agent(body: ResolveAgentRequest, request: Request) -> Resolved
 async def reload_system(request: Request) -> ReloadResponse:
     """热重载 config.yaml、hooks、prompt commands、OpenAI provider、skills & rules、log level。"""
     server = get_server(request)
-    return build_reload_response(await server.runtime.reload_system())
+    result = await server.runtime.reload_system()
+    await server.reconcile_fleet(result)
+    return build_reload_response(result)
 
 
 @router.post(

@@ -533,6 +533,7 @@ def render_config_yaml(
             "port": gateway_port,
             "auth": dict(auth) if auth is not None else {"enabled": False},
         },
+        "fleet": {"enabled": False},
         "commands": {"paths": []},
     }
     if images is not None:

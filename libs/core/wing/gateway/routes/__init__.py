@@ -8,6 +8,7 @@ from fastapi import FastAPI
 
 
 def register_routes(app: FastAPI) -> None:
+    from ..fleet.routes import register_fleet_routes
     from ..terminal import terminal_router
     from ..workspace import workspace_router
 
@@ -32,3 +33,4 @@ def register_routes(app: FastAPI) -> None:
     app.include_router(workspace_router)
     app.include_router(terminal_router)
     app.include_router(ws_router)
+    register_fleet_routes(app)
