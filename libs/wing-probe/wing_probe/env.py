@@ -533,7 +533,6 @@ def render_config_yaml(
             "port": gateway_port,
             "auth": dict(auth) if auth is not None else {"enabled": False},
         },
-        "fleet": {"enabled": False},
         "commands": {"paths": []},
     }
     if images is not None:
@@ -712,6 +711,7 @@ class ProbeEnv:
                 )
         check_window_knobs(context_window_tokens, keep_recent_tokens)
         self.root = Path(root).expanduser().resolve()
+        self.user_home = self.root / "home"
         self.wing_home = self.root / "wing_home"
         self.sessions_path = self.root / "sessions"
         self.artifacts_path = self.root / "artifacts"
@@ -1074,6 +1074,7 @@ class ProbeEnv:
 
     def _prepare_dirs(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
+        self.user_home.mkdir(parents=True, exist_ok=True)
         self.wing_home.mkdir(parents=True, exist_ok=True)
         self.sessions_path.mkdir(parents=True, exist_ok=True)
         self.artifacts_path.mkdir(parents=True, exist_ok=True)
@@ -1100,6 +1101,8 @@ class ProbeEnv:
         绕开环境 / 系统代理（见 :data:`LOOPBACK_HOSTS`）。
         """
         env = dict(os.environ)
+        # Use an empty user home so SSH discovery and other home-relative lookups stay isolated.
+        env["HOME"] = str(self.user_home)
         env["WING_HOME"] = str(self.wing_home)
         env["WING_SESSIONS_PATH"] = str(self.sessions_path)
         env["PYTHONUNBUFFERED"] = "1"

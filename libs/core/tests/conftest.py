@@ -91,6 +91,7 @@ def _isolate_wing_home(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     home = Path(tempfile.mkdtemp(prefix="wing-test-home-"))
     monkeypatch.setenv("WING_HOME", str(home))
+    monkeypatch.setenv("HOME", str(home))
     reset_database()
     try:
         yield

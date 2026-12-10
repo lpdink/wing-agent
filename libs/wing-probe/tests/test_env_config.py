@@ -144,6 +144,7 @@ def test_env_layout_is_under_root(tmp_path: Path) -> None:
     assert env.session_dir("abc") == env.sessions_path / "abc"
 
     env_vars = env.env_vars()
+    assert env_vars["HOME"] == str(tmp_path.resolve() / "home")
     assert env_vars["WING_HOME"] == str(env.wing_home)
     assert env_vars["WING_SESSIONS_PATH"] == str(env.sessions_path)
     assert env_vars["PATH"]  # 继承外部环境
