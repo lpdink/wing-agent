@@ -732,26 +732,21 @@ pub(super) async fn restart_gateway(
     }
 
     // 5. 重连 + 会话恢复（与 run loop 的 retry 臂同一对原语）。
-    let lost_session = app.subscription_target().map(str::to_owned);
     match connect_transport(endpoint).await {
         Ok(new_transport) => {
-            match super::runner::recover_subscription(app, &new_transport).await {
+            *transport = Some(new_transport);
+            match super::runner::recover_subscription(app, transport).await {
                 Ok(recovery) => {
-                    *transport = Some(new_transport);
                     app.clear_toast();
-                    app.show_toast(
-                        lost_session
-                            .as_deref()
-                            .and_then(|id| recovery.notice(id))
-                            .unwrap_or_else(|| {
-                                let message = if recovery == super::transport::Recovery::Draft {
-                                    "网关已重启"
-                                } else {
-                                    "网关已重启，会话已恢复"
-                                };
-                                Toast::info(message, Duration::from_secs(3))
-                            }),
-                    );
+                    app.show_toast(recovery.notice().unwrap_or_else(|| {
+                        let message = if matches!(recovery, super::transport::Recovery::Resumed(_))
+                        {
+                            "网关已重启，会话已恢复"
+                        } else {
+                            "网关已重启"
+                        };
+                        Toast::info(message, Duration::from_secs(3))
+                    }));
                     app.invalidate_session_cache();
                     // 与既有 recovery 路径同一组刷新（会话快照 + 命令表）。
                     app.push_intent(AppIntent::FetchInfo);

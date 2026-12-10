@@ -120,10 +120,10 @@ pub enum FetchPayload {
 
 /// Result of a background fetch intent, delivered via mpsc channel.
 ///
-/// Carries the `session_id` that was active when the request was spawned,
-/// so the receiver can discard stale results after a session switch.
+/// Session-scoped payloads use `session_id` to reject stale results. Directory
+/// and draft payloads carry their connection or job identifiers separately.
 pub struct FetchResult {
-    /// Session ID at spawn time — used to discard stale results.
+    /// Session ID at spawn time for session-scoped results.
     pub session_id: String,
     /// The actual payload.
     pub payload: FetchPayload,

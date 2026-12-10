@@ -248,6 +248,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
                 template_name: args.agent.clone(),
                 workspace: workspace.clone(),
                 agent: Some(override_),
+                thinking: None,
                 backend: None,
                 // Atomic: the session is born tagged (no dispatch-without-tags window).
                 tags: (!args.tag.is_empty()).then(|| args.tag.clone()),

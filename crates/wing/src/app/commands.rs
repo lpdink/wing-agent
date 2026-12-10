@@ -711,6 +711,7 @@ impl App {
                     provider: info.provider_name.clone(),
                     display_name: model_display_name,
                 });
+                self.status.agent = info.template_name;
                 self.status.total_tokens = info.total_tokens;
                 self.status.context_window_tokens = info.context_window_tokens;
                 self.status.thinking = info.thinking;

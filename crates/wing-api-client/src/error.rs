@@ -38,8 +38,7 @@ pub enum ApiClientError {
 impl ApiClientError {
     /// 服务端明确回答"资源不存在"（404）。
     ///
-    /// 与网络错误或 5xx 不同，404 不会因重试而好转——调用方应停止重试
-    /// 并采取恢复动作（如为丢失的 session 新建一个）。
+    /// 404 由调用方按该端点的资源语义处理。
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::Api { status: 404, .. })
     }

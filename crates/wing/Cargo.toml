@@ -49,10 +49,6 @@ wing-math = { path = "../wing-math" }
 agent-client-protocol = { workspace = true }
 sha2 = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
-bytes = "1"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 
 [dev-dependencies]
 pretty_assertions = "1"
@@ -66,6 +62,9 @@ image = { workspace = true }
 agent-client-protocol = { workspace = true, features = ["process"] }
 # acp_e2e: in-process fake gateway.
 hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
 
 [[bench]]
 name = "stream_render"

@@ -528,6 +528,7 @@ impl SessionHub {
                 model_id: params.model,
                 ..Default::default()
             }),
+            thinking: None,
             backend: None,
             tags: None,
             // ACP 的 `session/new` 没有客户端指定 id 的位置：由网关铸 id，原样回给客户端

@@ -4,21 +4,18 @@
 //! `Transport::recover_session`) exactly as the TUI reconnect loop does:
 //!
 //! 1. `connect_transport` — one WebSocket per gateway episode
-//! 2. `recover_session` — resume the session; a 404 (never persisted —
-//!    blank TUI whose gateway restarted) silently starts a fresh session
-//!    over the same WebSocket
+//! 2. `recover_session` — resume if available, or report an unavailable session
+//!    so the TUI can return to its composer draft.
 //!
 //! Checks:
-//! - recovery of a *lost* session converges (Ok, fresh session created)
+//! - recovery of an unavailable session completes without creating a session
 //! - repeated connect → recover → drop cycles leave the fd count flat
 //!   (regression check for the old leak: every failed resume attempt used
 //!   to abandon a live WebSocket and leak one fd)
 //!
 //! Usage (against a sandbox gateway — see the repro from the bug report):
 //! ```text
-//! # 1. create a session that is never persisted (no user message)
-//! # 2. restart the gateway (session now only existed in the dead process)
-//! # 3. run:
+//! # Pass either an existing session id or a known unavailable id.
 //! cargo run -p wing --example reconnect_flow_verify -- <ws_url> <http_base> <session_id> [cycles]
 //! ```
 //!
@@ -51,9 +48,7 @@ async fn main() -> anyhow::Result<()> {
     let http_base = args
         .next()
         .unwrap_or_else(|| "http://127.0.0.1:32599".to_string());
-    let session_id = args
-        .next()
-        .expect("session_id (lost after gateway restart)");
+    let session_id = args.next().expect("session_id to recover");
     let cycles: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(10);
 
     let endpoint = GatewayEndpoint {
@@ -65,12 +60,12 @@ async fn main() -> anyhow::Result<()> {
     let baseline = fd_count();
     report(format!("baseline client fds: {baseline}"));
 
-    // Cycle: gateway episode (connect) → session recovery (404 → fresh) →
+    // Cycle: gateway episode (connect) → session recovery (404 → draft) →
     // episode ends (drop). Mirrors the TUI loop across gateway flaps.
     for i in 0..cycles {
         let transport: Transport = connect_transport(&endpoint).await?;
-        transport
-            .recover_session(&session_id, None)
+        let recovery = transport
+            .recover_session(&session_id, true)
             .await
             .map_err(|e| anyhow::anyhow!("recovery of lost session failed: {e}"))?;
         // Hold the transport briefly, as the TUI would between flaps.
@@ -78,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
         drop(transport);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         report(format!(
-            "cycle {i}: session recovered (resume, or fresh on 404) · client fds: {} (+{})",
+            "cycle {i}: {recovery:?} · client fds: {} (+{})",
             fd_count(),
             fd_count().saturating_sub(baseline)
         ));

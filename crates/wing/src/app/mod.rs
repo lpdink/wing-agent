@@ -1670,25 +1670,22 @@ pub async fn run_app(
                             );
                         }
                     }
-                } else if let Some(t) = transport.as_ref() {
+                } else {
                     // Phase 2: session recovery over the existing WebSocket.
                     // Existing sessions re-establish their event stream. A draft
                     // only refreshes its resolved configuration.
-                    let lost_session = app.subscription_target().map(str::to_owned);
-                    match runner::recover_subscription(&mut app, t).await {
+                    match runner::recover_subscription(&mut app, &mut transport).await {
                         Ok(recovery) => {
                             recovery_pending = false;
                             app.clear_toast();
-                            // 归档会话：新会话可用，但归档会话要用户自己恢复——
-                            // 提示由 `Recovery::notice` 给出（带可复制的命令）。
-                            app.show_toast(lost_session.as_deref().and_then(|id| recovery.notice(id)).unwrap_or_else(|| {
+                            // Status for both resumed sessions and session-free recovery.
+                            app.show_toast(recovery.notice().unwrap_or_else(|| {
                                 Toast::info("Reconnected!", std::time::Duration::from_secs(2))
                             }));
                             if app.history_incomplete && app.pending_session_snapshot.is_none() {
                                 app.offer_uncertain_recovery();
                             }
-                            // The session may have been silently replaced —
-                            // the popup list must re-fetch.
+                            // Refresh the list after recovery changes the current target.
                             app.invalidate_session_cache();
 
                             // Re-request info and commands via HTTP intents.

@@ -461,9 +461,8 @@ pub enum Command {
 
     /// Create an empty session and print its id.
     ///
-    /// The session is a draft: nothing is persisted until its first user
-    /// message, so the id stops working once the gateway restarts or evicts
-    /// it.
+    /// File-backed sessions are persisted immediately, so their ids can be
+    /// resumed after the gateway restarts.
     New(lifecycle::NewArgs),
 
     /// Load an evicted session back into gateway memory and print its state.
@@ -477,8 +476,8 @@ pub enum Command {
     /// Tags are opaque strings (lowercase recommended; `k=v` is a namespace
     /// convention). Positional args add tags, --remove removes them; both in
     /// one call is applied atomically. Idempotent; never wakes evicted
-    /// sessions; no tags at all = pure read. On an unsent draft (no first
-    /// message yet) tags stay in memory until that message arrives.
+    /// sessions; no tags at all = pure read. File-backed sessions save tag
+    /// changes immediately, including on an empty session.
     Tag {
         /// Session ID (omit when using --list).
         session_id: Option<String>,
@@ -1188,7 +1187,7 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
         http_base: http_base.clone(),
         api_key: api_key.clone(),
     };
-    let transport = Transport::new(gateway, http, &endpoint)?;
+    let transport = Transport::new(gateway, http);
     let preset = config.colors.preset;
     let app = crate::app::new_draft_app(&transport, config, workspace).await?;
 

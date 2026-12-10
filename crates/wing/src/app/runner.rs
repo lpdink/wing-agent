@@ -22,9 +22,8 @@ use crate::app::settings::InterfaceSaveReport;
 use crate::app::settings::PendingSettingsSave;
 use crate::app::settings::changed_leaf_paths;
 use crate::app::transport::Transport;
-use crate::app::transport::{GatewayEndpoint, Recovery};
+use crate::app::transport::{GatewayEndpoint, Recovery, draft_request};
 use crate::gateway::client::MessageWriteError;
-use crate::gateway::draft::DraftHttp;
 use crate::protocol::{ClientRequest, MediaRef};
 use crate::shared::pinning::{is_pinned, pin_tag_ops};
 use crate::tui::WingTerminal;
@@ -387,7 +386,7 @@ pub async fn execute_intent(
                             resp.session_id,
                             Switch::Fork,
                         )
-                        .await
+                        .await;
                     }
                     Err(e) => report_switch_failure(app, Switch::Fork, e),
                 }
@@ -495,16 +494,12 @@ pub async fn execute_intent(
                 tokio::spawn(async move {
                     match http.get_session_info(&session_id).await {
                         Ok(info) => {
-                            let mut text = format!(
-                                "Messages: {}\nTokens: {} / {}\n",
+                            let mut text = super::draft::context_usage(
                                 info.context_stats.message_count,
                                 info.context_stats.total_tokens,
                                 info.context_window_tokens,
                             );
-                            if !info.system_prompt.is_empty() {
-                                text.push_str("\n--- System Prompt ---\n");
-                                text.push_str(&info.system_prompt);
-                            }
+                            super::draft::append_system_prompt(&mut text, &info.system_prompt);
                             let _ = tx
                                 .send(FetchResult {
                                     session_id: sid,
@@ -540,11 +535,7 @@ pub async fn execute_intent(
                 tokio::spawn(async move {
                     match http.get_session_info(&session_id).await {
                         Ok(info) => {
-                            let text = if info.skills_info.is_empty() {
-                                "No skills loaded.".to_string()
-                            } else {
-                                info.skills_info
-                            };
+                            let text = super::draft::skills_details(&info.skills_info);
                             let _ = tx
                                 .send(FetchResult {
                                     session_id: sid,
@@ -852,13 +843,22 @@ fn report_no_session(app: &mut App) {
 }
 
 async fn send_first_message(
-    http: &DraftHttp,
-    request: &ClientRequest,
+    http: &wing_api_client::GatewayClient,
+    request: ClientRequest,
 ) -> Result<(), MessageWriteError> {
-    use wing_api_client::ApiClientError;
+    use wing_api_client::{ApiClientError, models::SendMessageRequest};
 
-    match http.send(request).await {
-        Ok(response) if response.ok && response.request_id == request.request_id => Ok(()),
+    let request_id = request.request_id;
+    let body = SendMessageRequest {
+        session_id: request.session_id,
+        content: request.content,
+        tool_call_id: request.tool_call_id,
+        origin_session_id: request.origin_session_id,
+        request_id: Some(request_id.clone()),
+        media: request.media,
+    };
+    match draft_request(http.send_message_request(&body)).await {
+        Ok(response) if response.ok && response.request_id == request_id => Ok(()),
         Ok(_) => Err(MessageWriteError::Uncertain(
             "unexpected send acknowledgement".into(),
         )),
@@ -912,27 +912,37 @@ pub(super) async fn resume_session(
         draft::report_draft_error(app, "Resume", "wait for the current draft operation");
         return;
     }
-    if let Some(t) = transport {
-        let old_session_id = app.subscription_target().map(str::to_owned);
-        if old_session_id.is_none()
-            && let Some(id) = app.possible_subscription_target()
-            && let Err(error) = draft::release(&t.http, id, &t.client_id).await
-        {
-            *transport = None;
-            app.set_connected(false);
-            draft::report_draft_error(
-                app,
-                "Resume",
-                format_args!("{error:#}; retry after reconnecting"),
-            );
-            return;
-        }
-        match t.http.resume_session(&target_id).await {
-            Ok(resp) => {
-                adopt_new_session(app, t, old_session_id, resp.session_id, Switch::Resume).await
+    let Some(t) = transport.as_ref() else {
+        return;
+    };
+    let old_session_id = app.subscription_target().map(str::to_owned);
+    if old_session_id.is_none()
+        && let Err(error) = t.subscriptions.clear().await
+    {
+        *transport = None;
+        app.set_connected(false);
+        draft::report_draft_error(
+            app,
+            "Resume",
+            format_args!("{error:#}; retry after reconnecting"),
+        );
+        return;
+    }
+    match t.http.resume_session(&target_id).await {
+        Ok(resp) => {
+            let from_draft = old_session_id.is_none();
+            let switched =
+                adopt_new_session(app, t, old_session_id, resp.session_id, Switch::Resume).await;
+            if from_draft
+                && !switched
+                && let Err(error) = t.subscriptions.clear().await
+            {
+                tracing::warn!(%error, "could not clear draft session subscriptions");
+                *transport = None;
+                app.set_connected(false);
             }
-            Err(e) => report_switch_failure(app, Switch::Resume, e),
         }
+        Err(e) => report_switch_failure(app, Switch::Resume, e),
     }
 }
 
@@ -942,10 +952,10 @@ pub(super) async fn adopt_new_session(
     old_session_id: Option<String>,
     new_sid: String,
     switch: Switch,
-) {
+) -> bool {
     if let Err(error) = t.switch_session(old_session_id.as_deref(), &new_sid).await {
         report_switch_failure(app, switch, format_args!("{error:#}"));
-        return;
+        return false;
     }
     app.await_session_snapshot(new_sid.clone());
     app.invalidate_session_cache();
@@ -957,27 +967,47 @@ pub(super) async fn adopt_new_session(
         "{}",
         switch.log_message()
     );
+    true
 }
 
 pub(super) async fn recover_subscription(
     app: &mut App,
-    transport: &Transport,
+    transport: &mut Option<Transport>,
 ) -> anyhow::Result<Recovery> {
-    let Some(target) = app.subscription_target() else {
+    let Some(t) = transport.as_ref() else {
+        anyhow::bail!("transport disconnected");
+    };
+    let Some(target) = app.subscription_target().map(str::to_owned) else {
         app.set_connected(true);
         app.push_intent(AppIntent::ResolveDraft);
         return Ok(Recovery::Draft);
     };
     let replay = !app.recover_live_only;
-    let (session_id, recovery) = transport
-        .recover_session_with_replay(target, app.launch_workspace.as_deref(), replay)
-        .await?;
-    transport.remember_subscription(session_id.clone());
+    let recovery = t.recover_session(&target, replay).await?;
     app.recover_live_only = false;
-    app.await_session_snapshot(session_id);
-    app.set_connected(true);
-    if !replay {
-        app.use_live_session();
+    if let Recovery::Resumed(id) = &recovery {
+        app.await_session_snapshot(id.clone());
+        app.set_connected(true);
+        if !replay {
+            app.use_live_session();
+        }
+    } else {
+        app.reset_to_draft();
+        if recovery == Recovery::Archived {
+            // The restore command should stay readable after the narrow toast expires.
+            app.chat
+                .push(crate::ui::chat_view::ChatCell::WarningMessage(format!(
+                    "Session is archived. Restore it with:\nwing archive --restore {target}"
+                )));
+        }
+        if let Err(error) = t.subscriptions.clear().await {
+            tracing::warn!(%error, "could not clear subscriptions during recovery");
+            *transport = None;
+            app.set_connected(false);
+        } else {
+            app.set_connected(true);
+            app.push_intent(AppIntent::ResolveDraft);
+        }
     }
     Ok(recovery)
 }
@@ -993,18 +1023,12 @@ pub(super) async fn request_session_snapshot(app: &mut App, transport: Option<&T
     let Some(target) = app.subscription_target().map(str::to_owned) else {
         return;
     };
-    let result = tokio::time::timeout(
-        super::SESSION_SNAPSHOT_TIMEOUT,
-        transport.http.subscribe(&target, &transport.client_id),
-    )
-    .await;
-    let warning = match result {
-        Ok(Ok(())) => {
+    let warning = match transport.subscriptions.subscribe(&target, None).await {
+        Ok(()) => {
             app.await_session_snapshot(target);
             return;
         }
-        Ok(Err(error)) => format!("Could not request history: {error}"),
-        Err(_) => "History request timed out. Use /sync to try again.".into(),
+        Err(error) => format!("Could not request history: {error}"),
     };
     app.show_toast(Toast::warning(warning, std::time::Duration::from_secs(4)));
 }
@@ -1164,8 +1188,7 @@ fn spawn_send_message(
 ) {
     let http = transport.http.clone();
     let first_send = app.first_sends.get(&message.session_id).cloned();
-    let draft_http = transport.draft_http.clone();
-    let subscription = transport.subscription.clone();
+    let subscriptions = transport.subscriptions.clone();
     let ws = transport.ws.request_sender();
     let previous = send_chain.take();
     let handle = tokio::spawn(async move {
@@ -1187,20 +1210,17 @@ fn spawn_send_message(
                     let pending =
                         first.filter(|state| matches!(*state.lock().unwrap(), FirstSend::Pending));
                     if let Some(state) = pending {
-                        if ws.is_open()
-                            && subscription.lock().unwrap().as_deref()
-                                == Some(request.session_id.as_str())
-                        {
+                        if ws.is_open() && subscriptions.is_confirmed(&request.session_id) {
                             *state.lock().unwrap() =
                                 FirstSend::Attempting(request.request_id.clone());
-                            let result = send_first_message(&draft_http, &request).await;
+                            let result = send_first_message(&http, request).await;
                             let mut state = state.lock().unwrap();
                             if matches!(*state, FirstSend::Attempting(_)) {
                                 *state = match &result {
                                     Ok(()) => FirstSend::Confirmed,
                                     Err(MessageWriteError::Unsent(_)) => FirstSend::Pending,
                                     Err(MessageWriteError::Uncertain(_)) => {
-                                        FirstSend::Uncertain(request.request_id)
+                                        FirstSend::Uncertain(message.request_id.clone())
                                     }
                                 };
                             }
@@ -1390,19 +1410,7 @@ mod tests {
         let ws = crate::gateway::GatewayClient::from_websocket(socket, Default::default())
             .await
             .unwrap();
-        (
-            Transport::new(
-                ws,
-                http,
-                &GatewayEndpoint {
-                    http_base: "http://127.0.0.1".into(),
-                    ws_url: String::new(),
-                    api_key: None,
-                },
-            )
-            .unwrap(),
-            peer,
-        )
+        (Transport::new(ws, http), peer)
     }
 
     #[tokio::test]

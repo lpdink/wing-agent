@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
-use wing_api_client::{ApiClientError, models::CreateSessionRequest};
+use wing_api_client::models::{CreateSessionRequest, ResolveAgentRequest, ResolvedAgent};
+use wing_api_client::{ApiClientError, GatewayClient};
 
 use crate::app::draft::{DraftCreation, DraftJob, FirstSend};
-use crate::gateway::draft::{DraftHttp, ResolveAgentRequest, ResolvedAgent};
+use crate::app::transport::{SessionSubscriptions, draft_request};
 use crate::ui::chat_view::Submission;
 use crate::ui::toast::Toast;
 
@@ -25,20 +26,22 @@ enum Outcome {
         agent: Result<ResolvedAgent>,
         refresh: bool,
     },
-    Workspace(Result<String>),
     Open {
         creation: Option<DraftCreation>,
         opened: Result<String>,
         message: OutgoingMessage,
     },
-    Reset(Result<ResolvedAgent>),
+    Reset {
+        request: ResolveAgentRequest,
+        agent: Result<ResolvedAgent>,
+    },
     ReleaseFailed(anyhow::Error),
 }
 
 pub(in crate::app) async fn resolve_draft(app: &mut App, transport: &Transport) -> Result<()> {
     if let Some(draft) = app.draft_mut() {
         let request = draft.request.clone();
-        let agent = transport.draft_http.resolve(&request).await?;
+        let agent = draft_request(transport.http.resolve_agent(&request)).await?;
         app.apply_resolved_draft(request, agent);
     }
     Ok(())
@@ -56,9 +59,11 @@ pub(in crate::app) fn refresh_draft(
         let request = draft.request.clone();
         let id = crate::protocol::generate_request_id();
         draft.job = Some(DraftJob::Resolve(id.clone()));
-        let http = transport.draft_http.clone();
+        let http = transport.http.clone();
         spawn(transport, id, tx, async move {
-            let agent = http.resolve(&request).await.map_err(anyhow::Error::from);
+            let agent = draft_request(http.resolve_agent(&request))
+                .await
+                .map_err(anyhow::Error::from);
             Outcome::Resolve {
                 request,
                 agent,
@@ -77,42 +82,25 @@ pub(in crate::app) fn new_draft(
         report_draft_error(app, "New draft", "wait for the current session operation");
         return;
     }
-    let old_id = app.possible_subscription_target().map(str::to_owned);
     app.reset_to_draft();
     if let Some(transport) = transport {
-        transport.forget_subscription();
+        transport.subscriptions.suspend();
         let id = crate::protocol::generate_request_id();
-        app.draft_mut().unwrap().job = Some(DraftJob::Reset(id.clone()));
-        let (http, draft_http, client_id) = (
-            transport.http.clone(),
-            transport.draft_http.clone(),
-            transport.client_id.clone(),
-        );
+        let draft = app.draft_mut().unwrap();
+        draft.job = Some(DraftJob::Reset(id.clone()));
+        let request = draft.request.clone();
+        let http = transport.http.clone();
+        let subscriptions = transport.subscriptions.clone();
         spawn(transport, id, tx, async move {
-            if let Some(id) = old_id
-                && let Err(error) = release(&http, &id, &client_id).await
-            {
+            if let Err(error) = subscriptions.clear().await {
                 return Outcome::ReleaseFailed(error);
             }
-            Outcome::Reset(
-                draft_http
-                    .resolve(&ResolveAgentRequest::default())
-                    .await
-                    .map_err(anyhow::Error::from),
-            )
+            let agent = draft_request(http.resolve_agent(&request))
+                .await
+                .map_err(anyhow::Error::from);
+            Outcome::Reset { request, agent }
         });
     }
-}
-
-pub(super) async fn release(
-    http: &wing_api_client::GatewayClient,
-    id: &str,
-    client_id: &str,
-) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(8), http.unsubscribe(id, client_id))
-        .await
-        .context("unsubscribe timed out")?
-        .context("unsubscribe failed")
 }
 
 pub(in crate::app) fn update_draft(
@@ -138,13 +126,16 @@ pub(in crate::app) fn update_draft(
     };
     let id = crate::protocol::generate_request_id();
     draft.job = Some(DraftJob::Resolve(id.clone()));
-    let request = draft.updated_request(&update);
-    let http = transport.draft_http.clone();
+    let mut request = draft.updated_request(&update);
+    let http = transport.http.clone();
     spawn(transport, id, tx, async move {
-        if let Some(workspace) = update.workspace {
-            return Outcome::Workspace(http.validate_workspace(&workspace).await);
+        let agent = async {
+            if let Some(workspace) = update.workspace {
+                request.workspace = Some(validate_workspace(&http, &workspace).await?);
+            }
+            Ok(draft_request(http.resolve_agent(&request)).await?)
         }
-        let agent = http.resolve(&request).await.map_err(anyhow::Error::from);
+        .await;
         Outcome::Resolve {
             request,
             agent,
@@ -180,36 +171,19 @@ pub(in crate::app) fn send_from_draft(
     }
     let session_id = match &draft.creation {
         Some(DraftCreation::Requested(id) | DraftCreation::Created(id)) => id.clone(),
-        None => format!(
-            "{}-{}",
-            chrono::Utc::now().format("%Y%m%d-%H%M%S"),
-            uuid::Uuid::new_v4().simple()
-        ),
+        None => uuid::Uuid::new_v4().simple().to_string(),
     };
     let request = draft.create_request(session_id.clone());
-    let thinking = draft.request.thinking;
     let previous = draft.creation.clone();
     let job_id = message.request_id.clone();
     draft.job = Some(DraftJob::Open(job_id.clone()));
     message.session_id = session_id;
-    let (http, draft_http, client_id) = (
-        transport.http.clone(),
-        transport.draft_http.clone(),
-        transport.client_id.clone(),
-    );
+    let http = transport.http.clone();
+    let subscriptions = transport.subscriptions.clone();
     let ws = transport.ws.request_sender();
     spawn(transport, job_id, tx, async move {
         let mut creation = previous;
-        let opened = open_session(
-            &http,
-            &draft_http,
-            &ws,
-            &client_id,
-            request,
-            thinking,
-            &mut creation,
-        )
-        .await;
+        let opened = open_session(&http, &subscriptions, &ws, request, &mut creation).await;
         Outcome::Open {
             creation,
             opened,
@@ -219,45 +193,26 @@ pub(in crate::app) fn send_from_draft(
 }
 
 async fn open_session(
-    http: &wing_api_client::GatewayClient,
-    draft_http: &DraftHttp,
+    http: &GatewayClient,
+    subscriptions: &SessionSubscriptions,
     ws: &crate::gateway::RequestSender,
-    client_id: &str,
     request: CreateSessionRequest,
-    thinking: Option<bool>,
     creation: &mut Option<DraftCreation>,
 ) -> Result<String> {
     let needs_resume = matches!(creation, Some(DraftCreation::Created(_)));
     let id = if let Some(DraftCreation::Created(id)) = creation {
         id.clone()
     } else {
-        let first_attempt = creation.is_none();
-        *creation = request.session_id.clone().map(DraftCreation::Requested);
-        let response = draft_http.create(&request, thinking).await;
-        if first_attempt
-            && matches!(
-                response.as_ref().map_err(Box::as_ref),
-                Err(ApiClientError::Api {
-                    status: 400 | 401 | 403 | 422,
-                    ..
-                })
-            )
-        {
-            *creation = None;
-        }
-        let id = response.context("create session")?.session_id;
-        *creation = Some(DraftCreation::Created(id.clone()));
-        id
+        create_or_confirm(http, &request, creation).await?
     };
     anyhow::ensure!(ws.is_open(), "event connection closed before subscription");
-    let subscribed = draft_http.subscribe(&id, client_id).await;
+    let subscribed = subscriptions.subscribe(&id, Some(true)).await;
     if needs_resume && subscribed.as_ref().is_err_and(|error| error.is_not_found()) {
-        tokio::time::timeout(Duration::from_secs(8), http.resume_session(&id))
+        draft_request(http.resume_session(&id))
             .await
-            .context("resume created session timed out")?
             .context("resume created session")?;
-        draft_http
-            .subscribe(&id, client_id)
+        subscriptions
+            .subscribe(&id, Some(true))
             .await
             .context("subscribe to session")?;
     } else {
@@ -265,6 +220,77 @@ async fn open_session(
     }
     anyhow::ensure!(ws.is_open(), "event connection closed during subscription");
     Ok(id)
+}
+
+async fn create_or_confirm(
+    http: &GatewayClient,
+    request: &CreateSessionRequest,
+    creation: &mut Option<DraftCreation>,
+) -> Result<String> {
+    let id = request
+        .session_id
+        .as_ref()
+        .context("missing draft session key")?;
+    let retry = creation.is_some();
+    *creation = Some(DraftCreation::Requested(id.clone()));
+    let result = draft_request(http.create_session(request)).await;
+    let id =
+        match result {
+            Ok(response) => response.session_id,
+            Err(error)
+                if matches!(
+                    error.as_ref(),
+                    ApiClientError::Api {
+                        status: 400 | 401 | 403 | 422,
+                        ..
+                    }
+                ) =>
+            {
+                if retry {
+                    // Resume checks durable storage as well as the work set, without creating a session.
+                    match draft_request(http.resume_session(id)).await {
+                        Ok(response) => {
+                            *creation = Some(DraftCreation::Created(response.session_id.clone()));
+                            return Ok(response.session_id);
+                        }
+                        Err(lookup) if lookup.is_not_found() && !lookup.is_session_archived() => {}
+                        Err(lookup) => return Err(lookup).context(format!(
+                            "could not confirm whether {id} was created after rejection: {error}"
+                        )),
+                    }
+                }
+                *creation = None;
+                return Err(error).context("create session");
+            }
+            Err(error) => return Err(error).context("create session"),
+        };
+    *creation = Some(DraftCreation::Created(id.clone()));
+    Ok(id)
+}
+
+async fn validate_workspace(http: &GatewayClient, path: &str) -> Result<String> {
+    let absolute = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        let (kind, tail) = match path.split_once('/') {
+            Some(("~", tail)) => ("home", tail),
+            _ if path == "~" => ("home", ""),
+            _ if path.starts_with('~') => {
+                anyhow::bail!("Use an absolute path for another user's home directory")
+            }
+            _ => ("cwd", path),
+        };
+        let roots = draft_request(http.workspace_roots()).await?;
+        let find = |kind| roots.iter().find(|root| root.kind == kind);
+        // The gateway deduplicates its home and working directory.
+        let root = find(kind)
+            .or_else(|| if kind == "cwd" { find("home") } else { None })
+            .ok_or_else(|| {
+                anyhow::anyhow!("Gateway {kind} is unavailable; use an absolute path")
+            })?;
+        format!("{}/{tail}", root.path.trim_end_matches('/'))
+    };
+    Ok(draft_request(http.check_workspace_directory(&absolute)).await?)
 }
 
 fn spawn(
@@ -325,7 +351,6 @@ pub(super) fn apply_reply(
             match opened {
                 Ok((id, transport)) => {
                     message.session_id = id.clone();
-                    transport.remember_subscription(id.clone());
                     app.adopt_session_identity(id.clone());
                     app.await_session_snapshot(id.clone());
                     app.invalidate_session_cache();
@@ -361,17 +386,9 @@ pub(super) fn apply_reply(
                 report_draft_error(app, "Resolve", format_args!("{error:#}"));
             }
         },
-        Outcome::Reset(agent) if current.is_some() => match agent {
-            Ok(agent) => app.apply_resolved_draft(ResolveAgentRequest::default(), agent),
+        Outcome::Reset { request, agent } if current.is_some() => match agent {
+            Ok(agent) => app.apply_resolved_draft(request, agent),
             Err(error) => report_draft_error(app, "Resolve", format_args!("{error:#}")),
-        },
-        Outcome::Workspace(result) if current.is_some() => match result {
-            Ok(workspace) => {
-                draft.workspace = Some(workspace.clone());
-                app.status.workdir = Some(workspace);
-                app.refresh_title();
-            }
-            Err(error) => report_draft_error(app, "Workdir", format_args!("{error:#}")),
         },
         _ => {
             if app.connected {

@@ -715,6 +715,7 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
             template_name: args.agent.clone(),
             workspace,
             agent: Some(create_override(&args)),
+            thinking: None,
             backend: None,
             // Atomic: the session is born tagged (no dispatch-without-tags window).
             tags: (!args.tag.is_empty()).then(|| args.tag.clone()),

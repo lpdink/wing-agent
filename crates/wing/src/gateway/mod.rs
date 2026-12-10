@@ -2,7 +2,6 @@
 
 pub mod chunk;
 pub mod client;
-pub(crate) mod draft;
 
 pub use chunk::ChunkEnvelope;
 pub use chunk::Limits;

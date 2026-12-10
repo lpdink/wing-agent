@@ -36,7 +36,7 @@ async fn handle_connection(mut stream: TcpStream, requests: Requests) {
                 assert!(head.starts_with("POST "));
                 assert_eq!(
                     serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-                    serde_json::json!({})
+                    serde_json::json!({"workspace": std::env::current_dir().unwrap()})
                 );
                 // A resolve error ends interactive startup before it touches the tty.
                 let error = r#"{"error":"bad_request","detail":"fixture resolve rejected"}"#;

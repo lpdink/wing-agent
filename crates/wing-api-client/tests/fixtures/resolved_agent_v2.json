@@ -12,5 +12,7 @@
   "context_window_tokens": 200000,
   "keep_recent_tokens": 30000,
   "system_prompt": "Fixture system prompt",
-  "skills_info": "Fixture skills"
+  "skills_info": "Fixture skills",
+  "skills": ["fixture-skill"],
+  "rules": ["/fixture/rules.md"]
 }

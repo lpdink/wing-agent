@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use wing_api_client::models::CreateSessionRequest;
+use wing_api_client::models::{CreateSessionRequest, ResolveAgentRequest, ResolvedAgent};
 
-use crate::gateway::draft::{ResolveAgentRequest, ResolvedAgent};
 use crate::ui::status_bar::{ModelUpdate, StatusData};
 use crate::ui::toast::Toast;
+use crate::ui::welcome::SessionFacts;
 
 use super::{App, intent::SessionUpdate};
 
@@ -56,7 +56,6 @@ pub(super) enum FirstSend {
 #[derive(Default)]
 pub(super) struct Draft {
     pub request: ResolveAgentRequest,
-    pub workspace: Option<String>,
     pub resolved: Option<ResolvedAgent>,
     pub creation: Option<DraftCreation>,
     pub job: Option<DraftJob>,
@@ -65,7 +64,10 @@ pub(super) struct Draft {
 impl Draft {
     pub fn new(workspace: Option<String>) -> Self {
         Self {
-            workspace,
+            request: ResolveAgentRequest {
+                workspace,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -75,6 +77,7 @@ impl Draft {
         let mut request = if let Some(template) = &update.agent {
             ResolveAgentRequest {
                 template: Some(template.clone()),
+                workspace: self.request.workspace.clone(),
                 ..Default::default()
             }
         } else {
@@ -101,7 +104,8 @@ impl Draft {
                 .resolved
                 .as_ref()
                 .map(|agent| agent.template_name.clone()),
-            workspace: self.workspace.clone(),
+            workspace: self.request.workspace.clone(),
+            thinking: self.request.thinking,
             agent: self.request.agent.clone(),
             session_id: Some(session_id),
             parent_session_id: crate::cmd::common::session_id_from_env(),
@@ -156,7 +160,7 @@ impl App {
             return;
         };
         draft.request = request;
-        let workspace = draft.workspace.clone();
+        let workspace = draft.request.workspace.clone();
         let model = ModelUpdate {
             id: agent.model_id.clone(),
             name: agent.model.clone(),
@@ -166,7 +170,12 @@ impl App {
         let window = agent.context_window_tokens;
         let effort = agent.reasoning_effort.clone();
         let (template, thinking, yolo) = (agent.template_name.clone(), agent.thinking, agent.yolo);
+        let facts = SessionFacts {
+            skills: agent.skills.len(),
+            rules: agent.rules.len(),
+        };
         draft.resolved = Some(agent);
+        self.session_facts = Some(facts);
         self.status.set_model(model);
         self.status.agent = Some(template);
         self.status.thinking = thinking;
@@ -189,38 +198,21 @@ impl App {
             return true;
         };
         let text = if skills {
-            if agent.skills_info.is_empty() {
-                "No skills loaded.".into()
-            } else {
-                agent.skills_info.clone()
-            }
+            skills_details(&agent.skills_info)
         } else {
+            let usage = context_usage(0, 0, agent.context_window_tokens);
             let mut text = format!(
-                "Agent: {}\nMessages: 0\nTokens: 0 / {}\nKeep recent tokens: {}\nTools: {}\n",
+                "Agent: {}\n{usage}Keep recent tokens: {}\nTools: {}\n",
                 agent.template_name,
-                agent.context_window_tokens,
                 agent.keep_recent_tokens,
-                agent.tools.join(", ")
+                agent.tools.join(", "),
             );
-            if !agent.system_prompt.is_empty() {
-                text.push_str("\n--- System Prompt ---\n");
-                text.push_str(&agent.system_prompt);
-            }
+            append_system_prompt(&mut text, &agent.system_prompt);
             text
         };
         self.chat
             .push(crate::ui::chat_view::ChatCell::SystemMessage(text));
         true
-    }
-
-    pub(super) fn possible_subscription_target(&self) -> Option<&str> {
-        self.subscription_target().or(match &self.view {
-            SessionView::Draft(draft) => match &draft.creation {
-                Some(DraftCreation::Created(id)) => Some(id.as_str()),
-                _ => None,
-            },
-            SessionView::Session(_) => None,
-        })
     }
 
     pub(super) fn draft_opening(&self) -> bool {
@@ -239,5 +231,24 @@ impl App {
                 *state = FirstSend::Confirmed;
             }
         }
+    }
+}
+
+pub(super) fn skills_details(skills: &str) -> String {
+    if skills.is_empty() {
+        "No skills loaded.".into()
+    } else {
+        skills.into()
+    }
+}
+
+pub(super) fn context_usage(message_count: i64, tokens: i64, window: i64) -> String {
+    format!("Messages: {message_count}\nTokens: {tokens} / {window}\n")
+}
+
+pub(super) fn append_system_prompt(text: &mut String, prompt: &str) {
+    if !prompt.is_empty() {
+        text.push_str("\n--- System Prompt ---\n");
+        text.push_str(prompt);
     }
 }
