@@ -146,7 +146,7 @@ class SettingNode(BaseModel):
     children: list["SettingNode"] = Field(default_factory=list)
     """object 的子字段（声明序）。"""
     element: "SettingNode | None" = None
-    """list 的单一元素类型模板。"""
+    """列表元素或有类型的 map 值模板。"""
     variants: list["SettingNode"] | None = None
     """list 的元素是 union 时的候选形态（声明序）。"""
 
@@ -352,6 +352,8 @@ def _field_node(name: str, field: FieldInfo, order: int, path: str) -> SettingNo
     variants: list[SettingNode] | None = None
     if kind is SettingKind.OBJECT:
         children = _children_of(inner, path)
+    elif kind is SettingKind.MAP and len(get_args(inner)) == 2:
+        element = _type_node(get_args(inner)[1], child_path(path, "*"), 0)
     elif kind is SettingKind.LIST:
         element, variants = _list_shape(inner, path)
         if element is not None and element.kind not in (
@@ -411,6 +413,8 @@ def _type_node(annotation: Any, path: str, order: int) -> SettingNode:
     variants: list[SettingNode] | None = None
     if kind is SettingKind.OBJECT:
         children = _children_of(inner, path)
+    elif kind is SettingKind.MAP and len(get_args(inner)) == 2:
+        element = _type_node(get_args(inner)[1], child_path(path, "*"), 0)
     elif kind is SettingKind.LIST:
         element, variants = _list_shape(inner, path)
     node = SettingNode(

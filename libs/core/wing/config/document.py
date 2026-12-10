@@ -361,6 +361,24 @@ def _resolve(
             if resolved is not _MISSING:
                 out[key] = resolved
         return out
+    if (
+        node.kind is SettingKind.MAP
+        and node.element is not None
+        and isinstance(value, dict)
+    ):
+        template = node.element
+        previous = current if isinstance(current, dict) else {}
+        return {
+            key: _resolve(
+                template,
+                item,
+                previous.get(key, _MISSING),
+                _join(path, key),
+                dropped,
+                positional,
+            )
+            for key, item in value.items()
+        }
     if node.kind is SettingKind.LIST and isinstance(value, list):
         return _resolve_list(node, value, current, path, dropped, positional)
     return value
@@ -608,6 +626,13 @@ def _secret_leaves(
             yield from _secret_leaves(
                 child, value.get(child.key, _MISSING), _join(path, child.key)
             )
+    elif (
+        node.kind is SettingKind.MAP
+        and node.element is not None
+        and isinstance(value, dict)
+    ):
+        for key, item in value.items():
+            yield from _secret_leaves(node.element, item, _join(path, key))
     elif node.kind is SettingKind.LIST and isinstance(value, list):
         for index, item in enumerate(value):
             template = item_template(node, item)
@@ -625,6 +650,13 @@ def _mask(node: SettingNode, value: Any) -> Any:
             child = known.get(key)
             out[key] = _mask(child, item) if child is not None else item
         return out
+    if (
+        node.kind is SettingKind.MAP
+        and node.element is not None
+        and isinstance(value, dict)
+    ):
+        template = node.element
+        return {key: _mask(template, item) for key, item in value.items()}
     if node.kind is SettingKind.LIST and isinstance(value, list):
         out_list: list[Any] = []
         for item in value:

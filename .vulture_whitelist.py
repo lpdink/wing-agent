@@ -83,3 +83,10 @@ get_models
 get_agents
 register_standard_tools
 register_workspace_env_inject
+
+# HTTPX and Starlette consume these overrides through their transport and ASGI APIs.
+raw_path
+raw_headers
+
+# Comparing HostSpec instances includes this OpenSSH config fingerprint.
+ssh_revision

@@ -32,6 +32,7 @@ _EXPECTED_ORDER = [
     "files",
     "sessions",
     "gateway",
+    "fleet",
     "advanced",
 ]
 
@@ -48,6 +49,7 @@ _EXPECTED_MEMBERS = {
     "files": "files",
     "sessions": "sessions",
     "gateway": "gateway",
+    "fleet": "fleet",
     "hooks": "advanced",
     "commands": "advanced",
     "log": "advanced",

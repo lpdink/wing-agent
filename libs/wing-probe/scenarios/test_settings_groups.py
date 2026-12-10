@@ -39,6 +39,7 @@ EXPECTED_GROUPS: list[tuple[str, str, list[str]]] = [
     ("files", "Files", ["files"]),
     ("sessions", "Sessions", ["sessions"]),
     ("gateway", "Gateway", ["gateway"]),
+    ("fleet", "Fleet", ["fleet"]),
     ("advanced", "Advanced", ["hooks", "commands", "log", "user_agent"]),
 ]
 
