@@ -154,7 +154,7 @@ def discover_hosts(path: Path, config: FleetConfig) -> list[HostSpec]:
                 port=override.port or config.remote_port,
                 hostname_override=override.hostname,
                 user_override=override.user,
-                api_key=override.api_key,
+                api_key=override.api_key or None,
                 ssh_revision=revision,
             )
         )

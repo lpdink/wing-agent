@@ -768,6 +768,8 @@ def test_every_list_declaration_defaults_to_empty() -> None:
         "agents.skills",
         "agents.tools",
         "commands.paths",
+        "fleet.exclude",
+        "fleet.include",
         "gateway.auth.keys",
         "gateway.cors.origins",
         "hooks",
