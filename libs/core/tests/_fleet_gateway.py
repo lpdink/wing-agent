@@ -76,6 +76,10 @@ async def _stream(request: Request) -> StreamingResponse:
     return StreamingResponse(respond(), media_type="application/octet-stream")
 
 
+async def _redirect(request: Request) -> Response:
+    return Response(status_code=307, headers={"Location": request.query_params["to"]})
+
+
 async def _wait_headers(request: Request) -> Response:
     Path("waiting-for-headers").write_bytes(b"ready")
     async with asyncio.timeout(8):
@@ -132,6 +136,7 @@ class _ProbeGateway(GatewayServer):
                 ),
                 Route("/probe/stream", _stream, methods=["POST"]),
                 Route("/probe/wait-headers", _wait_headers),
+                Route("/probe/redirect", _redirect),
                 WebSocketRoute("/ws", _ws),
             ]
 

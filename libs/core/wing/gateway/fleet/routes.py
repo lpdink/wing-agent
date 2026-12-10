@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from urllib.parse import quote, unquote_to_bytes
+from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 import httpx
 from fastapi import APIRouter, FastAPI, Request, WebSocket
@@ -159,12 +159,40 @@ class _ProxyURL(httpx.URL):
         return self._target
 
 
+def _rewrite_location(value: bytes, prefix: bytes, origin: httpx.URL) -> bytes:
+    if value.startswith(b"/") and not value.startswith(b"//"):
+        return prefix + value
+
+    scheme_prefix = b"http://"
+    if not value.lower().startswith(scheme_prefix):
+        return value
+    try:
+        destination = urlsplit(value.decode("latin-1"))
+        port = destination.port if destination.port is not None else 80
+        if destination.hostname != origin.host or port != (origin.port or 80):
+            return value
+    except ValueError:
+        return value
+
+    # Keep the upstream path escapes and delimiters when replacing the authority.
+    suffix = value[len(scheme_prefix) + len(destination.netloc) :]
+    return prefix + (suffix if suffix.startswith(b"/") else b"/" + suffix)
+
+
 class _ProxyResponse(StreamingResponse):
-    def __init__(self, upstream: httpx.Response, on_disconnect: asyncio.Event) -> None:
+    def __init__(
+        self, upstream: httpx.Response, alias: str, target: FleetConnection
+    ) -> None:
         super().__init__(upstream.aiter_raw(), status_code=upstream.status_code)
-        self.raw_headers = _end_to_end(upstream.headers.raw)
+        prefix = f"/m/{alias}".encode("ascii")
+        self.raw_headers = [
+            (name, _rewrite_location(value, prefix, target.client.base_url))
+            if name.lower() == b"location"
+            else (name, value)
+            for name, value in _end_to_end(upstream.headers.raw)
+        ]
         self._upstream = upstream
-        self._on_disconnect = on_disconnect
+        self._on_disconnect = target.lost
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
@@ -200,10 +228,11 @@ async def _send_until_disconnect(
     )
     if not has_body:
         uploaded.set()
+    # Use the tunnel authority so upstream-generated redirects identify this origin.
     upstream = httpx.Request(
         request.method,
         client.base_url,
-        headers=headers,
+        headers=[(name, value) for name, value in headers if name.lower() != b"host"],
         content=body() if has_body else None,
     )
     upstream.url = url
@@ -262,7 +291,7 @@ class _HTTPProxy:
         return (
             Response(status_code=499)
             if response is None
-            else _ProxyResponse(response, target.lost)
+            else _ProxyResponse(response, alias, target)
         )
 
 

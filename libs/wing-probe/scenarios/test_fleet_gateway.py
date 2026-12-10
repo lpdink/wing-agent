@@ -167,6 +167,44 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
     assert await _file_contents(remote.root / "upstream-disconnected") == b"closed"
 
 
+async def _check_redirects(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
+    async with httpx.AsyncClient(
+        base_url=remote.gateway_url,
+        headers={"Authorization": "Bearer fleet-remote-key"},
+        trust_env=False,
+    ) as direct:
+        remote_models = (await direct.get("/api/models")).json()
+    assert remote_models != (await client.get("/api/models")).json()
+
+    models_path = "/m/working/api/models"
+    redirected = await client.get(
+        f"{models_path}/?item=%2f&item=+", follow_redirects=True
+    )
+    [redirect] = redirected.history
+    assert redirect.status_code == 307
+    assert redirect.headers["location"] == f"{models_path}?item=%2f&item=+"
+    assert redirected.status_code == 200
+    assert redirected.url.path == models_path
+    assert redirected.json() == remote_models
+
+    hub_origin = str(client.base_url).rstrip("/")
+    for location, expected in (
+        ("/api/models?item=%2f&item=+", f"{models_path}?item=%2f&item=+"),
+        ("../api/models?item=%2f&item=+", "../api/models?item=%2f&item=+"),
+        (
+            "https://example.test/api/models?item=%2f",
+            "https://example.test/api/models?item=%2f",
+        ),
+        (f"{hub_origin}/api/models", f"{hub_origin}/api/models"),
+        ("//example.test/api/models", "//example.test/api/models"),
+    ):
+        response = await client.get(
+            "/m/working/probe/redirect", params={"to": location}
+        )
+        assert response.status_code == 307
+        assert response.headers["location"] == expected
+
+
 async def _check_websockets(
     hub: ProbeEnv, remote: ProbeEnv, client: httpx.AsyncClient
 ) -> None:
@@ -269,7 +307,10 @@ async def test_fleet_gateway(tmp_path: Path) -> None:
     )
     launcher.chmod(0o700)
     async with ProbeEnv(
-        tmp_path / "remote", gateway_bin=launcher, auth=_REMOTE_AUTH
+        tmp_path / "remote",
+        gateway_bin=launcher,
+        auth=_REMOTE_AUTH,
+        models=["probe/remote-only"],
     ) as remote:
         assert remote.port is not None
         async with _Hub(tmp_path / "hub", remote.port, reserve_port(), launcher) as hub:
@@ -354,6 +395,7 @@ async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
         await _refused(hub, "/m/working/ws", 401, "unauthorized")
         await _refused(hub, "/m/working/ws/term?api_key=tool-only", 403, "forbidden")
         await _check_http(client, remote)
+        await _check_redirects(client, remote)
         await _check_websockets(hub, remote, client)
         await remote.kill_gateway()
         response = await client.get("/m/working/api/models")
