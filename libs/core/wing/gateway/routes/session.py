@@ -116,6 +116,7 @@ async def create_session(
             tags=body.tags,
             session_id=body.session_id,
             parent_session_id=body.parent_session_id,
+            thinking=body.thinking,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -926,9 +927,7 @@ async def archive_session(
     return ArchiveResponse(
         ok=True,
         session_id=body.session_id,
-        # 操作**之后**的真实状态（不是请求意图）：空会话的归档是 no-op——它
-        # 既没进归档区也不在 live 区，回执谎报 true 会误导只看 archived 的
-        # 消费方（CLI 只看 changed/detail，不受影响）。
+        # 未满足归档条件的会话仍在 live 区，回执读取操作后的实际状态。
         archived=server.runtime.is_archived(body.session_id),
         changed=changed,
         detail=detail,

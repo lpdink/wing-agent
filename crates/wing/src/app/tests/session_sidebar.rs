@@ -164,7 +164,7 @@ fn right_sidebar_discloses_children_and_switches_through_the_snapshot_commit() {
     assert!(
         matches!(app.drain_intents().as_slice(), [AppIntent::ResumeSession { session_id }] if session_id == "Waiting")
     );
-    assert_eq!(app.session_id, "test-session");
+    assert_eq!(app.session_id(), Some("test-session"));
     assert_eq!(app.input.text(), "keep this draft");
 
     app.await_session_snapshot("Waiting".into());
@@ -176,7 +176,7 @@ fn right_sidebar_discloses_children_and_switches_through_the_snapshot_commit() {
     }
     app.handle_event(event);
     draw(&mut app, &mut terminal);
-    assert_eq!(app.session_id, "Waiting");
+    assert_eq!(app.session_id(), Some("Waiting"));
     let current = visible_hit(&app, "Waiting", RowAction::Open).unwrap();
     assert_eq!(
         terminal.backend().buffer()[current].bg,
@@ -608,4 +608,25 @@ fn sidebar_watch_discards_invalid_baselines_and_frames_and_fences_disconnect() {
         assert!(app.session_sidebar.watch_deadline(false).is_none());
         app.set_connected(true);
     }
+}
+
+#[test]
+fn returning_to_a_draft_removes_only_the_synthetic_current_sidebar_row() {
+    let mut app = test_app();
+    let mut terminal = test_terminal(104, 24);
+    feed(
+        &mut app,
+        vec![row("another-session", None, "idle", "2026-01-01T00:00:00")],
+    );
+    draw(&mut app, &mut terminal);
+    app.toggle_session_sidebar();
+    draw(&mut app, &mut terminal);
+    assert!(visible_hit(&app, "test-session", RowAction::Open).is_some());
+    assert!(visible_hit(&app, "another-session", RowAction::Open).is_some());
+
+    app.reset_to_draft();
+    draw(&mut app, &mut terminal);
+    assert!(app.session_id().is_none());
+    assert!(visible_hit(&app, "test-session", RowAction::Open).is_none());
+    assert!(visible_hit(&app, "another-session", RowAction::Open).is_some());
 }

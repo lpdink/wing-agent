@@ -430,14 +430,9 @@ class WingAgent:
         """
         from wing.tool_registry import tool_registry
 
-        unbound_tools: list[Tool] = []
-        for name in tool_names:
-            tool = tool_registry.resolve(name)
-            if tool is None:
-                raise ValueError(f"cannot resolve tool reference: '{name}'")
-            unbound_tools.append(tool)
-
-        self._tools = self._bind_tools(unbound_tools)
+        self._tools = self._bind_tools(
+            [tool_registry.require(ref) for ref in tool_names]
+        )
         self._executor.set_tools(self._tools)
         self.context_manager.on_tools_changed(self.tools)
         log.info(f"set_tools: {len(self._tools)} tools")
@@ -962,24 +957,11 @@ class WingAgent:
                     self._sink.done()
 
     def _bind_tools(self, tools: list[Tool]) -> dict[str, Tool]:
-        from wing.tool_registry import ToolRef
+        from wing.tool_registry import index_tools_by_llm_name
 
-        seen: dict[str, str] = {}
-        for tool in tools:
-            key = tool.effective_llm_name
-            desc = str(ToolRef(namespace=tool.namespace, name=tool.name))
-            if key in seen:
-                raise ValueError(
-                    f"LLM name collision: '{key}' is claimed by both "
-                    f"{seen[key]} and {desc}"
-                )
-            seen[key] = desc
-
-        bound_map: dict[str, Tool] = {}
-
+        bound_map = index_tools_by_llm_name(tools)
         for tool in tools:
             if not tool.inject_agent_param:
-                bound_map[tool.effective_llm_name] = tool
                 continue
 
             original_fn = tool.function

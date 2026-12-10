@@ -3,7 +3,7 @@
 被守的语义（SessionStore 归档入口 + manager 的归档编排）：
 
 - **双存在**（live 与归档区同名）两个方向都是 409，不猜谁对，两侧都不动字节；
-- **空动作**：从未发言、没标签的会话不在任何列表里 → 归档是 ``changed=false``；
+- **空动作**：无标题、历史和标签的会话保持隐藏 → 归档是 ``changed=false``；
 - **移动失败**（归档区路径被文件占住）→ 409，live 区原样保留（会话仍可水合）。
 """
 
@@ -104,7 +104,7 @@ async def test_archive_and_restore_are_conflicted_by_double_existence(
 
 @pytest.mark.timeout(120)
 async def test_archive_of_a_non_listed_directory_is_a_no_op(probe: Probe) -> None:
-    """从未发言、没标签的会话不在任何列表里 → 归档是空动作（200 + changed=false）。"""
+    """无标题、历史和标签的会话保持隐藏 → 归档是空动作（200 + changed=false）。"""
     probe.register(MODEL, Turn.of(text="reply"))
     session = await probe.session(model=MODEL)
     response = await probe.driver_required.http.request(
@@ -119,8 +119,46 @@ async def test_archive_of_a_non_listed_directory_is_a_no_op(probe: Probe) -> Non
         "changed": False,
         "detail": "nothing to archive",
     }, response
-    # 空动作没有移动任何东西：目录仍在 live 区（草稿的目录由认领建出）。
+    assert probe.env.session_dir(session.session_id).is_dir()
     assert not (_archive_root(probe) / session.session_id).exists()
+
+
+@pytest.mark.timeout(120)
+async def test_titled_empty_session_can_be_archived_and_reindexed(probe: Probe) -> None:
+    http = probe.driver_required.http
+    created = await http.request("POST", "/api/session/create", body={})
+    sid = created["session_id"]
+    assert (await http.list_sessions())["sessions"] == []
+    title = "Named before any messages"
+    await http.request(
+        "POST", "/api/session/update", body={"session_id": sid, "title": title}
+    )
+    (row,) = (await http.list_sessions())["sessions"]
+    assert row["id"] == sid and row["name"] == title and row["tags"] == []
+    session_dir = probe.env.session_dir(sid)
+    assert not (session_dir / "history.jsonl").exists()
+
+    archived = await http.request(
+        "POST", "/api/session/archive", body={"session_id": sid}
+    )
+    assert archived == {
+        "ok": True,
+        "session_id": sid,
+        "archived": True,
+        "changed": True,
+        "detail": "archived",
+    }
+    assert (await http.list_sessions())["sessions"] == []
+    assert not session_dir.exists()
+    assert (_archive_root(probe) / sid / "metadata.json").is_file()
+    assert not (_archive_root(probe) / sid / "history.jsonl").exists()
+
+    _index_path(probe).unlink()
+    (entry,) = (await http.request("GET", "/api/session/archive"))["sessions"]
+    assert entry["id"] == sid and entry["name"] == title
+    assert entry["tags"] == [] and entry["archived_at"] is None
+    rebuilt = json.loads(_index_path(probe).read_text(encoding="utf-8"))
+    assert [row["id"] for row in rebuilt["sessions"]] == [sid]
 
 
 @pytest.mark.timeout(120)

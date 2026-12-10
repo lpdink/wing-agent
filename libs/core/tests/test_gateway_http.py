@@ -195,6 +195,7 @@ class TestSessionCreate:
             tags=None,
             session_id=None,
             parent_session_id=None,
+            thinking=None,
         )
 
     def test_create_with_template(self, client: TestClient, mock_runtime):
@@ -212,6 +213,7 @@ class TestSessionCreate:
             tags=None,
             session_id=None,
             parent_session_id=None,
+            thinking=None,
         )
 
     def test_create_template_not_found(self, client: TestClient, mock_runtime):
@@ -232,6 +234,7 @@ class TestSessionCreate:
             tags=None,
             session_id=None,
             parent_session_id=None,
+            thinking=None,
         )
 
     def test_create_unknown_backend_returns_400(self, client: TestClient, mock_runtime):
@@ -257,6 +260,7 @@ class TestSessionCreate:
             tags=["scheduler", "task=x"],
             session_id=None,
             parent_session_id=None,
+            thinking=None,
         )
 
         mock_runtime.create_session.side_effect = ValueError("invalid tag: 'bad tag'")
@@ -279,6 +283,7 @@ class TestSessionCreate:
             tags=None,
             session_id="3f2b9d1e-6c1a-4f2b-9d3e-1a2b3c4d5e6f",
             parent_session_id=None,
+            thinking=None,
         )
 
     def test_create_invalid_session_id_is_400(self, client: TestClient, mock_runtime):
@@ -303,6 +308,7 @@ class TestSessionCreate:
             tags=None,
             session_id=None,
             parent_session_id="root-1",
+            thinking=None,
         )
         assert resp.json()["parent_session_id"] == "root-1"
 
@@ -965,8 +971,10 @@ class TestSessionInfo:
         mock_session = MagicMock()
         agent = mock_session.agent
         cm = agent.context_manager
+        cm.get_resource_declarations.return_value = (["skill-a"], ["/tmp/ws/rules.md"])
         cm.get_context_stats.return_value = (5, 1000)
         cm.context_window_tokens = 128000
+        cm.compactor.keep_recent_tokens = 12000
         agent.model = "gpt-4o"
         agent.model_provider.base_url = "https://api.openai.com"
         agent.tools = [MagicMock(effective_llm_name=name) for name in ("Bash", "Read")]
@@ -974,6 +982,7 @@ class TestSessionInfo:
         agent.reasoning_effort = "high"
         agent.get_status.side_effect = lambda: WingAgent.get_status(agent)
         mock_session.model_id = "gpt-4o"
+        mock_session.template_name = "default"
         mock_session.agent.provider_name = "default"
         mock_session.agent.model_display_name = "GPT-4o Flash"
         mock_session.agent.yolo = False
@@ -998,6 +1007,8 @@ class TestSessionInfo:
         assert resp.status_code == 200
         data = resp.json()
         assert data["model"] == "gpt-4o"
+        assert data["template_name"] == "default"
+        assert data["keep_recent_tokens"] == 12000
         assert data["model_id"] == "gpt-4o"
         assert data["provider_name"] == "default"
         assert data["model_display_name"] == "GPT-4o Flash"
@@ -1015,6 +1026,8 @@ class TestSessionInfo:
         assert data["context_stats"]["total_tokens"] == data["total_tokens"]
         cm.get_context_stats.assert_called_once_with()
         assert data["skills_info"] == "skill-a: desc"
+        assert data["skills"] == ["skill-a"]
+        assert data["rules"] == ["/tmp/ws/rules.md"]
         assert data["system_prompt"] == "You are a helpful assistant."
         assert data["last_turn_end"] == "2026-01-01T10:00:00.123456"
         assert data["last_turn_subtype"] == "success"
@@ -1037,6 +1050,7 @@ class TestSessionInfo:
             "reasoning_effort": None,
         }
         mock_session.model_id = "gpt-4o"
+        mock_session.template_name = "default"
         mock_session.agent.provider_name = "default"
         mock_session.agent.model_display_name = None
         mock_session.agent.yolo = False
@@ -1046,8 +1060,13 @@ class TestSessionInfo:
         mock_session.last_turn_end = None
         mock_session.last_turn_subtype = None
         mock_session.status = "idle"
+        mock_session.agent.context_manager.get_resource_declarations.return_value = (
+            [],
+            [],
+        )
         mock_session.agent.context_manager.get_skills_info.return_value = ""
         mock_session.agent.context_manager.system_prompt.content = ""
+        mock_session.agent.context_manager.compactor.keep_recent_tokens = 12000
         mock_runtime.get_session.return_value = mock_session
         mock_session.tag_meta = {}
         mock_session.usage = SessionUsage()
@@ -1073,6 +1092,7 @@ class TestSessionInfo:
             "reasoning_effort": None,
         }
         mock_session.model_id = "gpt-4o"
+        mock_session.template_name = "default"
         mock_session.agent.provider_name = "default"
         mock_session.agent.model_display_name = None
         mock_session.agent.yolo = False
@@ -1082,8 +1102,13 @@ class TestSessionInfo:
         mock_session.last_turn_end = None
         mock_session.last_turn_subtype = None
         mock_session.status = "waiting"
+        mock_session.agent.context_manager.get_resource_declarations.return_value = (
+            [],
+            [],
+        )
         mock_session.agent.context_manager.get_skills_info.return_value = ""
         mock_session.agent.context_manager.system_prompt.content = ""
+        mock_session.agent.context_manager.compactor.keep_recent_tokens = 12000
         mock_runtime.get_session.return_value = mock_session
         mock_session.tag_meta = {}
         mock_session.usage = SessionUsage()
@@ -2813,14 +2838,6 @@ class TestRealRuntimeGates:
         client, sessions_root = real_client
         created = client.post("/api/session/create", json={"session_id": "M-1"})
         assert created.status_code == 200, created.text
-        # 物化（第一条用户消息）之后 metadata 才落盘：本用例断言的是显式动作的
-        # 持久化，所以先把会话推到「存在」。
-        assert (
-            client.post(
-                "/api/session/send", json={"session_id": "M-1", "content": "hi"}
-            ).status_code
-            == 200
-        )
 
         info = client.get("/api/session/info", params={"session_id": "M-1"})
         assert info.status_code == 200, info.text
@@ -2917,6 +2934,9 @@ class TestRealRuntimeGates:
         before = client.get("/api/session/get", params={"session_id": "A-1"}).json()
         assert before["template_name"] == "default"
 
+        metadata_path = sessions_root / "A-1" / "metadata.json"
+        before_metadata = metadata_path.read_bytes()
+
         resp = client.post(
             "/api/session/update",
             json={"session_id": "A-1", "agent": "coder", "model_id": "nope"},
@@ -2927,11 +2947,7 @@ class TestRealRuntimeGates:
         after = client.get("/api/session/get", params={"session_id": "A-1"}).json()
         assert after["template_name"] == "default"  # 模板未切换
         assert after["agent"]["model_id"] == before["agent"]["model_id"] == "a-name"
-        metadata_path = sessions_root / "A-1" / "metadata.json"
-        if metadata_path.exists():
-            raw = json.loads(metadata_path.read_text(encoding="utf-8"))
-            assert "template_name" not in raw, raw
-            assert "model_id" not in raw and "model_name" not in raw, raw
+        assert metadata_path.read_bytes() == before_metadata
 
         # 观察点有效：合法请求确实能把模板切过去（不是把功能一起锁死）
         assert (

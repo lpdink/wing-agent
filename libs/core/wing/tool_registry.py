@@ -50,6 +50,22 @@ class ToolRef:
         return f"{self.namespace}.{self.name}"
 
 
+def index_tools_by_llm_name(tools: list[Tool]) -> dict[str, Tool]:
+    """按上游工具名索引，拒绝会让工具调用产生歧义的冲突。"""
+    indexed: dict[str, Tool] = {}
+    for tool in tools:
+        key = tool.effective_llm_name
+        if (previous := indexed.get(key)) is not None:
+            previous_ref = ToolRef(namespace=previous.namespace, name=previous.name)
+            current_ref = ToolRef(namespace=tool.namespace, name=tool.name)
+            raise ValueError(
+                f"LLM name collision: '{key}' is claimed by both "
+                f"{previous_ref} and {current_ref}"
+            )
+        indexed[key] = tool
+    return indexed
+
+
 class ToolRegistry:
     def __init__(self) -> None:
         self._namespaces: dict[str, dict[str, Tool]] = {}
@@ -75,6 +91,12 @@ class ToolRegistry:
         except ValueError:
             return None
         return self.get_tool(parsed.name, parsed.namespace)
+
+    def require(self, ref: str) -> Tool:
+        tool = self.resolve(ref)
+        if tool is None:
+            raise ValueError(f"cannot resolve tool reference: '{ref}'")
+        return tool
 
     def register_tool(self, tool: Tool) -> None:
         """注册一个完全构造好的 Tool——外部工具入口。

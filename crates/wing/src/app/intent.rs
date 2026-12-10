@@ -16,25 +16,30 @@ use wing_api_client::models::{
 use crate::util::image_compress::CompressOptions;
 use crate::util::image_compress::CompressedImage;
 
-/// Socket write outcome. Only `Unsent` confirms that a retry could not duplicate delivery.
+/// Message delivery outcome. Only `Unsent` confirms that a retry could not duplicate delivery.
 pub enum SendOutcome {
     Written,
     Unsent(String),
     Uncertain(String),
 }
 
+pub enum GatewayDirectory {
+    Commands(CommandsResponse),
+    Models(ModelsResponse),
+    Agents(AgentsResponse),
+}
+
 /// Payload of a background fetch result.
 pub enum FetchPayload {
+    Draft(Box<super::runner::DraftReply>),
     /// Session runtime info (model, tokens, thinking, yolo).
     Info(Box<SessionInfoResponse>),
-    /// Available commands list.
-    Commands(CommandsResponse),
-    /// Available model list.
-    Models(ModelsResponse),
+    Directory {
+        client_id: String,
+        directory: GatewayDirectory,
+    },
     /// Branch targets for fork/rewind.
     Branches(BranchesResponse),
-    /// Available agent templates.
-    Agents(AgentsResponse),
     /// Session list.
     SessionListWatch {
         generation: u64,
@@ -45,12 +50,17 @@ pub enum FetchPayload {
     /// Skills info display text.
     SkillsInfo(String),
     /// Compact session completed (original_tokens, compressed_tokens).
-    CompactDone { original: i64, compressed: i64 },
+    CompactDone {
+        original: i64,
+        compressed: i64,
+    },
     /// 手动压缩收口（被拒 / 失败 / 未连上），文案已经面向用户。
     ///
     /// 与 `Toast` 分开是因为它还携带**状态**：压缩在飞时发送被拦下，回执一到
     /// 就必须解除拦截（否则会话永远发不出消息）。因此在会话守卫**之前**分派。
-    CompactFailed { message: String },
+    CompactFailed {
+        message: String,
+    },
     /// 设置目录 + 稀疏文档快照（`GET schema` + `GET get`，并发一次拿回）。
     ///
     /// 装箱：`SettingsSchemaResponse` 带着整棵 catalog，是枚举里最大的一档
@@ -62,7 +72,10 @@ pub enum FetchPayload {
     /// 一次保存的 Gateway 半边回执（`POST /api/settings/set`）。
     SettingsSaved(Box<SettingsSetResponse>),
     /// Gateway 半边失败：`conflict` 区分 409（指纹冲突）与传输 / 协议错误。
-    SettingsSaveError { message: String, conflict: bool },
+    SettingsSaveError {
+        message: String,
+        conflict: bool,
+    },
     /// 一条粘贴图片的压缩回执（[`AppIntent::CompressClipboardImage`]）。
     ///
     /// `Err` 是给 toast 的文案（压缩器错误已格式化）。落点靠 `target` 认领：它是
@@ -93,21 +106,24 @@ pub enum FetchPayload {
             crate::util::clipboard_paste::PasteFailure,
         >,
     ),
-    /// Socket write result for a local user submission.
+    /// Delivery result for a local user submission.
     SendFinished {
         request_id: String,
         outcome: SendOutcome,
     },
     /// Show a toast message (for errors or success feedback from background tasks).
-    Toast { message: String, is_error: bool },
+    Toast {
+        message: String,
+        is_error: bool,
+    },
 }
 
 /// Result of a background fetch intent, delivered via mpsc channel.
 ///
-/// Carries the `session_id` that was active when the request was spawned,
-/// so the receiver can discard stale results after a session switch.
+/// Session-scoped payloads use `session_id` to reject stale results. Directory
+/// and draft payloads carry their connection or job identifiers separately.
 pub struct FetchResult {
-    /// Session ID at spawn time — used to discard stale results.
+    /// Session ID at spawn time for session-scoped results.
     pub session_id: String,
     /// The actual payload.
     pub payload: FetchPayload,
@@ -171,8 +187,14 @@ pub enum AppIntent {
     /// verbatim — resolution happens in `util::open` on the blocking pool.
     OpenLink(String),
 
-    /// Create a new session via HTTP API.
-    CreateSession { workspace: Option<String> },
+    /// Open a fresh session-free composer.
+    NewDraft,
+
+    /// Refresh agent configuration for the current draft.
+    ResolveDraft,
+
+    /// Retry the original first HTTP submission after ambiguous delivery.
+    RetryFirstSend,
 
     /// Resume an existing session via HTTP API.
     ResumeSession { session_id: String },

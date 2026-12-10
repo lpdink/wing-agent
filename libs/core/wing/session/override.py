@@ -1,8 +1,7 @@
 # wing/session/override.py
 """AgentOverride — 会话创建时的 agent 参数覆盖（领域类型）。
 
-从 gateway/protocol.py 迁来的领域类型：Session.apply_agent_override 是唯一
-应用点，HTTP 层只把它当请求体字段的承载。OpenAPI schema 与 Rust client
+创建与配置预览共用这一请求字段。OpenAPI schema 与 Rust client
 （crates/wing-api-client）依赖同一份形状。
 """
 
@@ -13,6 +12,9 @@ from typing import get_args
 from pydantic import BaseModel, Field
 
 from wing.common.utils import is_utf8_encodable
+
+
+REASONING_EFFORT_VALUES = "low|medium|high|xhigh|max"
 
 
 class AgentOverride(BaseModel):
@@ -33,7 +35,7 @@ class AgentOverride(BaseModel):
     tools: list[str] | None = Field(default=None, description="覆盖工具列表")
     max_turns: int | None = Field(default=None, description="Agent loop 最大轮数")
     effort: str | None = Field(
-        default=None, description="Reasoning effort: low|medium|high|xhigh|max"
+        default=None, description=f"Reasoning effort: {REASONING_EFFORT_VALUES}"
     )
     yolo: bool | None = Field(
         default=None, description="跳过危险命令审查（None 表示不覆盖）"

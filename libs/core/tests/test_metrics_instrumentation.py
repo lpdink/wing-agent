@@ -18,7 +18,6 @@ from fastapi.testclient import TestClient
 from _support import (
     gateway_server,
     make_cm,
-    materialize,
     openai_provider,
     png_bytes,
     wait_until_async,
@@ -62,7 +61,7 @@ async def test_session_metrics_count_only_completed_lifecycle_changes(tmp_path: 
     store = FileSessionStore(tmp_path / "sessions")
     manager = SessionManager({"file": store})
     before = _samples()
-    live = materialize(manager.create_session())
+    live = manager.create_session()
     sid = live.session_id
     live.context_manager.add_message(Message(role="user", content="hello"))
     try:

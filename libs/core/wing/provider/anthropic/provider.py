@@ -32,6 +32,7 @@ from wing.provider.base import (
     PendingToolView,
     RequestOptions,
     StreamAccumulator,
+    configured_thinking,
     pending_views,
 )
 from wing.provider.transport import (
@@ -75,7 +76,7 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__()
         self._config = config
-        self.base_url = config.base_url.rstrip("/")
+        self.base_url = config.api_url
         self.timeout_first_chunk = config.timeout_first_chunk
         self.timeout_total = config.timeout_total
         self.explicit_cache_mode = config.explicit_cache_mode
@@ -167,13 +168,7 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         请求会带什么」的口径（会话侧生效值 = 覆盖 ?? 基线，见
         `WingAgent.thinking`）。
         """
-        return self._thinking_enabled(self._extra_body)
-
-    @staticmethod
-    def _thinking_enabled(extra_body: dict) -> bool:
-        """extra_body 是否启用 thinking（Anthropic 官方开关：thinking.type=enabled）。"""
-        tb = extra_body.get("thinking")
-        return isinstance(tb, dict) and tb.get("type") == "enabled"
+        return configured_thinking("anthropic", self._extra_body)
 
     @staticmethod
     def _thinking_override_view(extra_body: dict, override: bool) -> dict:
@@ -216,7 +211,7 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         会话级开关（options.thinking）与配置基线都经此判定，故 MUST NOT 在
         client 创建时固化。
         """
-        enabled = self._thinking_enabled(self._extra_body)
+        enabled = self.thinking
         if options is not None and options.thinking is not None:
             enabled = options.thinking
         if enabled:

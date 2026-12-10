@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from _support import materialize, seed_messages
+from _support import seed_messages
 from wing.session import SessionManager
 from wing.session.tags import (
     MAX_TAG_LENGTH,
@@ -225,7 +225,7 @@ class TestTagTimes:
 class TestManagerSetTags:
     @pytest.mark.asyncio
     async def test_set_tags_on_loaded_session_persists(self, file_sm: SessionManager):
-        session = materialize(file_sm.create_session())
+        session = file_sm.create_session()
         seed_messages(session, "hello")
 
         m = file_sm.set_session_tags(
@@ -240,7 +240,7 @@ class TestManagerSetTags:
     @pytest.mark.asyncio
     async def test_tag_times_ride_the_same_save_as_tags(self, file_sm: SessionManager):
         """打标时间与标签同一次落盘：加记时间、移除即消失（磁盘事实对账）。"""
-        session = materialize(file_sm.create_session())
+        session = file_sm.create_session()
         seed_messages(session, "hello")
         sid = session.session_id
 
@@ -259,7 +259,7 @@ class TestManagerSetTags:
         self, file_sm: SessionManager
     ):
         """逐出会话打标：时间记录同样走 store 直写路径，不把会话换入内存。"""
-        session = materialize(file_sm.create_session())
+        session = file_sm.create_session()
         seed_messages(session, "hello")
         sid = session.session_id
         del file_sm._sessions[sid]
@@ -280,6 +280,8 @@ class TestManagerSetTags:
         session = file_sm.create_session()
         seed_messages(session, "hello")
         sid = session.session_id
+        before = session.store.load_metadata(sid)
+        assert before is not None
         # 逐出（等价于不在内存；evict 的拆解语义与标签路径无关）
         del file_sm._sessions[sid]
 
@@ -291,7 +293,9 @@ class TestManagerSetTags:
         # 磁盘事实：metadata.json 里只有 tags 与必要字段（未创建会话对象）
         meta = session.store.load_metadata(sid)
         assert meta is not None and meta.tags == ["favorite"]
-        assert meta.template_name is None and meta.workspace is None
+        assert meta.model_dump(exclude={"tags", "tag_meta"}) == before.model_dump(
+            exclude={"tags", "tag_meta"}
+        )
 
         # 纯读同样不水合
         read = file_sm.set_session_tags(sid)
@@ -303,7 +307,7 @@ class TestManagerSetTags:
         self, file_sm: SessionManager, monkeypatch: pytest.MonkeyPatch
     ):
         """幂等 no-op（重复添加 / 移除不存在）不产生任何落盘。"""
-        session = materialize(file_sm.create_session())
+        session = file_sm.create_session()
         seed_messages(session, "hello")
         file_sm.set_session_tags(session.session_id, add=["a"])
 
@@ -370,7 +374,7 @@ class TestManagerSetTags:
 
     @pytest.mark.asyncio
     async def test_invalid_tag_raises_before_any_write(self, file_sm: SessionManager):
-        session = materialize(file_sm.create_session())
+        session = file_sm.create_session()
         seed_messages(session, "hello")
         with pytest.raises(ValueError):
             file_sm.set_session_tags(session.session_id, add=["bad tag"])
@@ -437,8 +441,7 @@ class TestStorePathClearLastTag:
 class TestCreateAndProjection:
     @pytest.mark.asyncio
     async def test_create_with_tags(self, file_sm: SessionManager):
-        session = materialize(file_sm.create_session(tags=["scheduler", "task=x"]))
-        seed_messages(session, "hello")  # 列表只收"有标题素材"的会话（既有语义）
+        session = file_sm.create_session(tags=["scheduler", "task=x"])
         assert session.tags == ["scheduler", "task=x"]
 
         infos = {i.id: i for i in file_sm.list_sessions()}
@@ -449,8 +452,7 @@ class TestCreateAndProjection:
         self, file_sm: SessionManager
     ):
         """创建即打标的时间 = 创建时刻（同一 ``apply_tag_ops`` 路径）。"""
-        session = materialize(file_sm.create_session(tags=["pin"]))
-        seed_messages(session, "hello")
+        session = file_sm.create_session(tags=["pin"])
 
         meta = session.tag_meta
         assert meta["pin"].added_at is not None
@@ -463,8 +465,8 @@ class TestCreateAndProjection:
     async def test_tagged_session_without_a_name_is_listed(
         self, file_sm: SessionManager
     ):
-        """物化后无名但有标的会话可被列表找到（如首条消息是纯图）。"""
-        session = materialize(file_sm.create_session(tags=["wing-probe"]))
+        """无名但有标的会话创建时就可被列表找到。"""
+        session = file_sm.create_session(tags=["wing-probe"])
 
         infos = {i.id: i for i in file_sm.list_sessions()}
         entry = infos[session.session_id]
@@ -481,17 +483,18 @@ class TestCreateAndProjection:
     @pytest.mark.asyncio
     async def test_empty_tags_stay_off_disk(self, file_sm: SessionManager):
         """移除干净后 metadata.json 不带 tags 字段（存量文件零变化）。"""
-        session = materialize(file_sm.create_session(tags=["a"]))
+        session = file_sm.create_session(tags=["a"])
         sid = session.session_id
         m = file_sm.set_session_tags(sid, remove=["a"])
         assert m.tags == []
 
+        assert isinstance(session.store, FileSessionStore)
         raw = json.loads((session.store.root / sid / "metadata.json").read_text())
         assert "tags" not in raw
 
     @pytest.mark.asyncio
     async def test_tags_survive_restart(self, file_sm: SessionManager, tmp_path: Path):
-        session = materialize(file_sm.create_session(tags=["favorite"]))
+        session = file_sm.create_session(tags=["favorite"])
         seed_messages(session, "hello")
         sid = session.session_id
 
@@ -506,10 +509,11 @@ class TestCreateAndProjection:
 class TestForkDoesNotInheritTags:
     @pytest.mark.asyncio
     async def test_fork_child_starts_untagged(self, file_sm: SessionManager):
-        source = materialize(file_sm.create_session(tags=["favorite", "task=x"]))
+        source = file_sm.create_session(tags=["favorite", "task=x"])
         seed_messages(source, "hello", "hi")
 
         last_uuid = source.context_manager.get_context_window()[-1].uuid
+        assert last_uuid is not None
         forked = file_sm.fork_session(source.session_id, last_uuid)
         assert forked is not None
         child, _ = forked

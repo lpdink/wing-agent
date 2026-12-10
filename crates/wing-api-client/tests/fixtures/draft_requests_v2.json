@@ -1,0 +1,14 @@
+{
+  "resolve_baseline": {"template": null, "agent": null, "thinking": null, "workspace": null},
+  "resolve_override": {"template": "draft-default", "agent": {"effort": "high"}, "thinking": false, "workspace": "/fixture"},
+  "create_baseline": {"thinking": null, "workspace": null},
+  "create_override": {"template_name": "draft-default", "agent": {"effort": "high"}, "thinking": false, "workspace": "/fixture"},
+  "send": {
+    "session_id": "fixture-session",
+    "content": "first message",
+    "request_id": "fixture-request",
+    "media": [{"id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "mime": "image/jpeg", "bytes": 32, "width": 8, "height": 8, "name": null}]
+  },
+  "resolved_override": {"thinking": false, "reasoning_effort": null, "model_id": null, "provider_name": null, "model_display_name": null},
+  "session_info": {"template_name": null, "total_tokens": 0, "workdir": "/fixture", "status": "idle", "context_stats": {"message_count": 0, "total_tokens": 0}}
+}

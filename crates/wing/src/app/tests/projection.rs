@@ -2087,7 +2087,7 @@ fn history_refresh_cannot_complete_a_pending_subscription() {
             "session_id": "target", "status": "idle", "pending_user_messages": []
         }),
     ));
-    assert_eq!(app.session_id, "test-session");
+    assert_eq!(app.session_id(), Some("test-session"));
     assert!(!app.user_input_ready());
     app.handle_event(user_input_event(
         "sync_session",
@@ -2095,7 +2095,7 @@ fn history_refresh_cannot_complete_a_pending_subscription() {
             "session_id": "target", "status": "idle", "pending_user_messages": []
         }),
     ));
-    assert_eq!(app.session_id, "target");
+    assert_eq!(app.session_id(), Some("target"));
     assert!(app.user_input_ready());
 }
 

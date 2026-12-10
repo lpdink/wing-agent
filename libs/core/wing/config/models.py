@@ -377,6 +377,10 @@ class ProviderConfig(BaseModel):
             raise ValueError(problems[0].render())
         return self
 
+    @property
+    def api_url(self) -> str:
+        return self.base_url.rstrip("/")
+
     def model_specs(self) -> list[ModelSpec]:
         """按声明序返回声明项。"""
         return list(self.models)

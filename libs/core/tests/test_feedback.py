@@ -91,7 +91,6 @@ async def test_feedback_admission_and_resolution_do_not_suspend(
     monkeypatch.setattr(agent, "require_feedback_waiter", expire_on_next_tick)
     await runtime.post("first answer", session_id=session.session_id, tool_call_id="tc")
     assert future.result() == "first answer"
-    assert session.materialized
     before = session.store.load_metadata(session.session_id)
     assert before is not None
 

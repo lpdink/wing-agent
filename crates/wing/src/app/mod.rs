@@ -26,6 +26,7 @@ pub mod turn_state;
 
 mod clipboard;
 mod commands;
+mod draft;
 mod frame;
 mod images;
 mod modal;
@@ -150,7 +151,7 @@ pub struct App {
     welcome: Option<Welcome>,
     pub chat: ChatView,
     pub input: InputArea,
-    pub session_id: String,
+    view: draft::SessionView,
     session_sidebar: session_sidebar::SessionSidebar,
     /// The subscribed session whose view has yet to be applied.
     pending_session_snapshot: Option<PendingSessionSnapshot>,
@@ -158,6 +159,8 @@ pub struct App {
     recover_live_only: bool,
     /// Local originals wait here for an exact gateway event or manual recovery.
     local_sends: Vec<LocalSend>,
+    /// HTTP first-send state belongs to the displayed session only.
+    first_send: Option<Arc<std::sync::Mutex<draft::FirstSend>>>,
     draft_recovery_epoch: u64,
     /// In-app text selection — one gesture, anchored in the *content*
     /// coordinates of the region it started in (chat band or composer), with
@@ -230,7 +233,7 @@ pub struct App {
     palette: ThemePalette,
     /// Whether the gateway connection is active.
     connected: bool,
-    /// TUI 启动时的工作目录，用于 /new 创建 session 时传递 workspace。
+    /// TUI 启动时的工作目录，用于初始化草稿 workspace。
     launch_workspace: Option<String>,
     /// Geometry of the last drawn frame — the contract every input path
     /// (mouse, selection, page keys, composer editing width) reads. Written
@@ -298,13 +301,18 @@ impl App {
     /// the event stream) and costs up to
     /// [`DEFAULT_DETECT_TIMEOUT`](crate::ui::image::DEFAULT_DETECT_TIMEOUT).
     pub fn new(session_id: String, config: AppConfig, launch_workspace: Option<String>) -> Self {
-        Self::with_images(session_id, config, launch_workspace, Images::disabled())
+        Self::with_images(
+            Some(session_id),
+            config,
+            launch_workspace,
+            Images::disabled(),
+        )
     }
 
     /// [`App::new`] with an explicit image lane (the production path, and the
     /// test seam for an injected [`ImageSupport`](crate::ui::image::ImageSupport)).
     pub(crate) fn with_images(
-        session_id: String,
+        session_id: Option<String>,
         config: AppConfig,
         launch_workspace: Option<String>,
         images: Images,
@@ -331,7 +339,12 @@ impl App {
             welcome: Some(welcome),
             chat,
             input: InputArea::with_max_lines("今天构建什么？".into(), max_input_lines),
-            session_id,
+            view: match session_id {
+                Some(id) => draft::SessionView::session(id),
+                None => {
+                    draft::SessionView::Draft(Box::new(draft::Draft::new(launch_workspace.clone())))
+                }
+            },
             session_sidebar: session_sidebar::SessionSidebar::new(
                 config.layout.session_sidebar.default_open,
             ),
@@ -339,6 +352,7 @@ impl App {
             history_incomplete: false,
             recover_live_only: false,
             local_sends: Vec::new(),
+            first_send: None,
             draft_recovery_epoch: 0,
             selection: SelectionSession::default(),
             should_quit: false,
@@ -543,9 +557,11 @@ impl App {
         // immutable and session-scoped, so a batch that is still in flight is simply not
         // asked for again (`media_requests` owns that bookkeeping).
         let wanted = self.images.media_requests();
-        if !wanted.is_empty() {
+        if !wanted.is_empty()
+            && let Some(id) = self.session_id()
+        {
             self.push_intent(AppIntent::LoadMedia {
-                session_id: self.session_id.clone(),
+                session_id: id.to_owned(),
                 media_ids: wanted,
             });
         }
@@ -621,6 +637,17 @@ impl App {
         title::dir_label(self.status.workdir.as_deref())
     }
 
+    pub(super) fn refresh_title(&mut self) {
+        let dir = self.dir_label();
+        let title = if self.turn.working {
+            title::title_working(self.turn.spinner.frame_str(), dir.as_deref())
+        } else {
+            title::title_idle(dir.as_deref())
+        };
+        self.turn.last_title = Some(title.clone());
+        self.push_intent(AppIntent::SetTitle(title));
+    }
+
     /// Notify the user via OSC 9 + attention title when the terminal is not focused.
     fn notify_unfocused(&mut self, message: String, kind: AttentionKind) {
         if !self.focused {
@@ -690,8 +717,7 @@ impl App {
     }
 
     fn await_session_snapshot(&mut self, session_id: String) {
-        let previous = self.subscription_target();
-        if previous != session_id {
+        if let Some(previous) = self.subscription_target().filter(|id| *id != session_id) {
             let previous = previous.to_owned();
             self.mark_send_stream_lost(Some(&previous));
         }
@@ -701,10 +727,15 @@ impl App {
         });
     }
 
-    fn subscription_target(&self) -> &str {
+    pub fn session_id(&self) -> Option<&str> {
+        self.view.session_id()
+    }
+
+    fn subscription_target(&self) -> Option<&str> {
         self.pending_session_snapshot
             .as_ref()
-            .map_or(&self.session_id, |pending| &pending.session_id)
+            .map(|pending| pending.session_id.as_str())
+            .or_else(|| self.session_id())
     }
 
     fn user_input_ready(&self) -> bool {
@@ -854,7 +885,7 @@ impl App {
             frame.render_widget(
                 StatusBar::new(
                     &self.status,
-                    &self.session_id,
+                    self.session_id().unwrap_or_default(),
                     self.is_wide(),
                     &palette,
                     &mut status_regions,
@@ -1307,7 +1338,7 @@ async fn image_freshness_tick(deadline: Option<std::time::Instant>) {
 /// `cmd::exit_summary::read_ledger` 在终端恢复**之后**另取（不响应的网关
 /// 不该让用户对着备用屏等），失败时正是这里的累计值兜底。
 pub struct TuiExit {
-    pub session_id: String,
+    pub session_id: Option<String>,
     /// 展示用模型名（display name ‖ 调用名；与状态栏同一取法）。
     pub model: String,
     /// 进入 TUI → 退出（run_app 本地计时，与网关时钟无关）。
@@ -1322,7 +1353,7 @@ impl TuiExit {
     /// 从退出时刻的 App 取本地素材（服务端账本由 TUI 入口在终端恢复后另取）。
     pub(crate) fn from_app(app: &App, wall: std::time::Duration) -> Self {
         Self {
-            session_id: app.session_id.clone(),
+            session_id: app.session_id().map(str::to_owned),
             model: app.status.model_label().to_string(),
             wall,
             prompt_tokens: app.status.session_prompt_tokens,
@@ -1332,21 +1363,32 @@ impl TuiExit {
     }
 }
 
-/// Run the main application loop.
+/// Resolve the composer before the interactive loop takes over the terminal.
+pub(crate) async fn new_draft_app(
+    transport: &Transport,
+    config: AppConfig,
+    workspace: Option<String>,
+) -> Result<App> {
+    let mut app = App::with_images(None, config, workspace, Images::disabled());
+    runner::resolve_draft(&mut app, transport)
+        .await
+        .map_err(|error| anyhow::anyhow!("Failed to resolve agent configuration: {error:#}"))?;
+    Ok(app)
+}
+
+/// Run the main application loop with a draft or an already subscribed session.
 pub async fn run_app(
     terminal: &mut WingTerminal,
     transport: Transport,
-    session_id: String,
+    mut app: App,
     mut endpoint: GatewayEndpoint,
-    config: AppConfig,
-    launch_workspace: Option<String>,
 ) -> Result<TuiExit> {
     let entered = std::time::Instant::now();
     // Terminal graphics: probe **once**, before `spawn_event_stream` — the
     // query writes to stdout and reads stdin, so starting the event reader
     // first would let the two race for the same file descriptors. `off` skips
     // the probe entirely (no query, no tmux side effects, no startup delay).
-    let image_support = match config.rendering.images {
+    let image_support = match app.config.rendering.images {
         crate::config::rendering::ImagesMode::Off => crate::ui::image::ImageSupport::disabled(),
         crate::config::rendering::ImagesMode::Auto => {
             crate::ui::image::ImageSupport::detect(crate::ui::image::DEFAULT_DETECT_TIMEOUT)
@@ -1360,7 +1402,7 @@ pub async fn run_app(
         let wake = Arc::clone(&image_wake);
         Some(Arc::new(move || wake.notify_one()))
     };
-    let images = Images::new(config.rendering.images, image_support, image_waker);
+    app.images = Images::new(app.config.rendering.images, image_support, image_waker);
 
     // stdin 接驳的探针判定（查询在 `begin_tui_session` 里随 install 发出）：必须收束在
     // `spawn_event_stream` 之前——那是本进程第一次 crossterm poll 的创建点，事件源注册之后
@@ -1369,8 +1411,9 @@ pub async fn run_app(
     // （与上面的图像探测同款取舍）。
     let _ = crate::tui::stdin_proxy::settle_paste_channel();
 
-    let mut app = App::with_images(session_id.clone(), config, launch_workspace, images);
-    app.await_session_snapshot(session_id);
+    if let Some(id) = app.session_id().map(str::to_owned) {
+        app.await_session_snapshot(id);
+    }
     // Initial program-status record: the session starts at rest (a mid-turn
     // resume replaces this with `working` when its SyncSession lands).
     app.set_program_status(State::Idle, None);
@@ -1396,10 +1439,8 @@ pub async fn run_app(
     app.push_intent(AppIntent::FetchInfo);
     app.push_intent(AppIntent::FetchCommands);
 
-    // Set initial terminal title (workdir suffix appears once FetchInfo lands).
-    {
-        let writer = terminal.backend_mut();
-        let _ = title::set_title(writer, &title::title_idle(app.dir_label().as_deref()));
+    if app.turn.last_title.is_none() {
+        app.refresh_title();
     }
 
     loop {
@@ -1421,7 +1462,7 @@ pub async fn run_app(
                 &mut app,
                 &mut transport,
                 &mut endpoint,
-                terminal,
+                terminal.backend_mut(),
                 intent,
                 &fetch_tx,
                 &mut send_chain,
@@ -1578,7 +1619,7 @@ pub async fn run_app(
             }
             event = async {
                 transport.as_mut().unwrap().ws.recv_event().await
-            }, if transport.is_some() => {
+            }, if transport.is_some() && !app.draft_opening() => {
                 match event {
                     Some(e) => {
                         app.handle_event(e);
@@ -1630,27 +1671,22 @@ pub async fn run_app(
                             );
                         }
                     }
-                } else if let Some(t) = transport.as_ref() {
+                } else {
                     // Phase 2: session recovery over the existing WebSocket.
-                    // A resume 404 (session never persisted / deleted) makes
-                    // this silently start a fresh session — like first launch.
-                    // The pushed SyncSession updates App state (session_id,
-                    // chat replay), exactly like the `/new` command.
-                    let lost_session = app.subscription_target().to_owned();
-                    match runner::recover_subscription(&mut app, t).await {
+                    // Existing sessions re-establish their event stream. A draft
+                    // only refreshes its resolved configuration.
+                    match runner::recover_subscription(&mut app, &mut transport).await {
                         Ok(recovery) => {
                             recovery_pending = false;
                             app.clear_toast();
-                            // 归档会话：新会话可用，但归档会话要用户自己恢复——
-                            // 提示由 `Recovery::notice` 给出（带可复制的命令）。
-                            app.show_toast(recovery.notice(&lost_session).unwrap_or_else(|| {
+                            // Status for both resumed sessions and session-free recovery.
+                            app.show_toast(recovery.notice().unwrap_or_else(|| {
                                 Toast::info("Reconnected!", std::time::Duration::from_secs(2))
                             }));
                             if app.history_incomplete && app.pending_session_snapshot.is_none() {
                                 app.offer_uncertain_recovery();
                             }
-                            // The session may have been silently replaced —
-                            // the popup list must re-fetch.
+                            // Refresh the list after recovery changes the current target.
                             app.invalidate_session_cache();
 
                             // Re-request info and commands via HTTP intents.
@@ -1734,7 +1770,7 @@ pub async fn run_app(
             }
             // Background fetch results (non-blocking HTTP queries).
             Some(result) = fetch_rx.recv() => {
-                app.handle_fetch_result(result);
+                runner::apply_fetch_result(&mut app, &mut transport, &mut send_chain, &fetch_tx, result);
                 app.chat_dirty = true;
             }
             // Picture freshness: re-`stat` the pictures on screen at the lane's

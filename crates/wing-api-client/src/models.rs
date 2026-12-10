@@ -113,7 +113,7 @@ pub struct MediaRef {
 // ============================================================
 
 /// Agent 参数覆盖。所有字段可选，`None` 表示不覆盖（保留 template 值）。
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentOverride {
     /// 覆盖模型（引用 `providers[].models` 的 id）；未命中由网关报错（400）。
     /// provider 是运行期事实，随映射而来——不再是覆盖字段。
@@ -133,7 +133,48 @@ pub struct AgentOverride {
     pub yolo: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+/// Resolve the agent configuration for a composer without opening a session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResolveAgentRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// An entry point in the gateway's workspace browser.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkspaceRoot {
+    pub path: String,
+    pub kind: String,
+}
+
+/// Agent configuration preview, before any session creation hooks run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedAgent {
+    pub template_name: String,
+    pub model: String,
+    pub model_id: Option<String>,
+    pub provider_name: Option<String>,
+    pub model_display_name: Option<String>,
+    pub api_url: String,
+    pub thinking: bool,
+    pub reasoning_effort: Option<String>,
+    pub yolo: bool,
+    pub tools: Vec<String>,
+    pub context_window_tokens: i64,
+    pub keep_recent_tokens: i64,
+    pub system_prompt: String,
+    pub skills_info: String,
+    pub skills: Vec<String>,
+    pub rules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template_name: Option<String>,
@@ -141,6 +182,9 @@ pub struct CreateSessionRequest {
     pub workspace: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentOverride>,
+    /// Session thinking override. `None` uses the provider baseline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
     /// Storage backend: "file" (default, durable) | "memory" (ephemeral).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -198,10 +242,16 @@ pub struct UnsubscribeRequest {
 // 消息发送 — Request
 // ============================================================
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendMessageRequest {
     pub session_id: String,
     pub content: String,
+    /// Client correlation ID. The gateway generates one when omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Uploaded media references for this submission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<Vec<MediaRef>>,
     /// When replying to an Ask event, its tool_call_id — routes the message
     /// to the matching feedback waiter instead of the session inbox.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -492,10 +542,15 @@ pub struct SessionInfoResponse {
     /// 当前模型的展示名（未声明为 None，前端回落 `model`）。
     #[serde(default)]
     pub model_display_name: Option<String>,
+    /// The session's current agent template.
+    pub template_name: Option<String>,
     pub api_url: String,
     pub tools: Vec<String>,
     pub total_tokens: i64,
     pub context_window_tokens: i64,
+    /// Effective recent-context budget for compaction.
+    #[serde(default)]
+    pub keep_recent_tokens: i64,
     pub thinking: bool,
     pub reasoning_effort: Option<String>,
     pub yolo: bool,
@@ -510,6 +565,10 @@ pub struct SessionInfoResponse {
     pub context_stats: ContextStatsInfo,
     #[serde(default)]
     pub skills_info: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<String>,
     #[serde(default)]
     pub system_prompt: String,
     /// 会话标签（插入序；无标签为空数组）。
@@ -1849,6 +1908,36 @@ pub struct WakeCancelResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_v2_and_session_info_share_the_wire_projection() {
+        use serde_json::Value;
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/draft_requests_v2.json")).unwrap();
+        let mut preview: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/resolved_agent_v2.json")).unwrap();
+        assert_eq!(preview.as_object().unwrap().len(), 16);
+        preview
+            .as_object_mut()
+            .unwrap()
+            .extend(fixture["resolved_override"].as_object().unwrap().clone());
+        let resolved: ResolvedAgent = serde_json::from_value(preview.clone()).unwrap();
+        assert!(!resolved.thinking);
+        assert_eq!(resolved.model_id, None);
+        assert_eq!(resolved.reasoning_effort, None);
+        assert_eq!(serde_json::to_value(&resolved).unwrap(), preview);
+        let mut wire_info = preview;
+        wire_info
+            .as_object_mut()
+            .unwrap()
+            .extend(fixture["session_info"].as_object().unwrap().clone());
+        let info: SessionInfoResponse = serde_json::from_value(wire_info).unwrap();
+        assert_eq!(info.template_name, None);
+        assert_eq!(info.thinking, resolved.thinking);
+        assert_eq!(info.keep_recent_tokens, resolved.keep_recent_tokens);
+        assert_eq!(info.skills, resolved.skills);
+        assert_eq!(info.rules, resolved.rules);
+    }
 
     #[test]
     fn compact_request_omits_none_instruction() {

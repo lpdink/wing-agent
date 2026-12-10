@@ -11,8 +11,6 @@ Session 是有行为的对象，在构造器中创建 ContextManager 和 WingAge
   - Session 不直接与存储介质打交道——持久状态全部经由 SessionStore
     （metadata 读写、消息日志均委托 store；TrackedList 在第一条消息
     到来时经 MessageLog 创建底层存储）
-  - **物化**：新建会话在第一条用户消息到来前只是内存草稿，磁盘上零痕迹
-    （见 `_materialize`）
 """
 
 from __future__ import annotations
@@ -40,6 +38,7 @@ from wing.event import (
     wire_dump,
 )
 from wing.event_bus import event_bus
+from wing.hooks import hooks
 from wing.media import SUPPORTED_IMAGE_MIMES, MediaAccess
 from wing.schema import (
     NON_USER_TEXT_SENDERS,
@@ -53,6 +52,7 @@ from wing.schema import (
     validate_message_sender,
 )
 from wing.store import (
+    SessionCreation,
     SessionMetadata,
     SessionStore,
     SessionUsage,
@@ -136,8 +136,7 @@ def validate_tool_refs(tools: list[str]) -> None:
     from wing.tool_registry import tool_registry
 
     for ref in tools:
-        if tool_registry.resolve(ref) is None:
-            raise ValueError(f"cannot resolve tool reference: '{ref}'")
+        tool_registry.require(ref)
 
 
 def ignored_override_fields(override: "AgentOverride", *, resume: bool) -> list[str]:
@@ -234,8 +233,7 @@ def validate_media_refs(
     - mime 必须在读图支持列表内（``SUPPORTED_IMAGE_MIMES``）——它原样进线格式
       （``data:{mime};base64`` / anthropic 的 ``media_type``），一个写错的 mime
       会让整次请求被上游 400，在这里挡下比让它烧掉一轮划算；
-    - 对象必须已存在（会话目录或遗留池——``media_exists`` 是**纯查询**，不物化、
-      不写盘）。
+    - 对象必须已存在（会话目录或遗留池——``media_exists`` 是纯查询，不写盘）。
 
     缺任何一条即 ``InvalidInputError``（HTTP 400 语义）：幽灵引用不是"暂时读不到"，
     而是调用方发了不该发的请求——放它进历史只会让后续每一轮请求都渲染一个永远缺失
@@ -294,19 +292,15 @@ class Session:
         agent: "WingAgent",
         store: SessionStore,
         workspace: str | None = None,
-        on_materialize: Callable[["Session"], None] | None = None,
     ) -> None:
         """底层构造器——由 from_template 调用，不建议直接使用。"""
         # 摘除标志（见 `detach`）：封住摘除后的 metadata / 账本落盘。构造期就要
         # 存在——_restore_persisted_model 会在 __init__ 里就写一次 metadata。
         self._detached = False
+        self._initializing_metadata = False
         self._session_id = session_id
         self._messages = messages
         self._store = store
-        # 物化闸门（见 `materialize`）：既有会话（resume / 收养 / fork 的子会话）
-        # 构造时已在盘上，直接放行；新建会话在第一条用户消息到来前零落盘。
-        self._materialized = store.exists(session_id)
-        self._on_materialize = on_materialize
         # 元数据写入成功或运行状态变更后通知列表。在场会话通过这个绑定方法
         # 有意强引用 SessionManager，维持记账分派，直到 detach 解绑。
         self.on_list_change: Callable[[str], None] | None = None
@@ -360,7 +354,6 @@ class Session:
         messages: TrackedList[ChainNode],
         store: SessionStore,
         workspace: str | None = None,
-        on_materialize: Callable[["Session"], None] | None = None,
     ) -> "Session":
         """从模板构建全新 Session。
 
@@ -370,8 +363,6 @@ class Session:
             messages: TrackedList 消息列表
             store: 该 session 所属的 SessionStore
             workspace: 工作目录
-            on_materialize: 会话**物化**（第一条用户消息到来）时的回调；创建路径
-                用它登记用量目录。既有会话构造时已物化，回调永不触发。
         """
         context_manager, agent = _build_runtime(
             template, session_id, messages, store, workspace
@@ -384,7 +375,6 @@ class Session:
             agent=agent,
             store=store,
             workspace=workspace,
-            on_materialize=on_materialize,
         )
         session._template_name = template.name
         session._metadata.template_name = template.name
@@ -628,21 +618,6 @@ class Session:
         """
         return self._metadata.parent_session_id
 
-    def record_parent_session_id(self, parent_session_id: str) -> None:
-        """创建路径专用：把创建者（血缘）写进 metadata——**唯一**写入点。
-
-        由 ``SessionManager.create_session`` 在 Session 构造成功之后调用一次；
-        此后没有任何修改路径（血缘是创建时刻的事实）
-        ——本方法没有第二个调用方，也没有端点 / 命令路由到这里。
-
-        写的是内存对象：会话尚未物化时 ``_save_metadata`` 是 no-op，字段随第一条
-        用户消息的那次落盘一并生效（无父创建的零字段语义不变）。写在构造之后是
-        刻意的：构造期失败不该留下"有 parent 无会话"的记录（那会让同 id 的下一次
-        create 收养到一个幽灵事实）。
-        """
-        self._metadata.parent_session_id = parent_session_id
-        self._save_metadata()
-
     @property
     def tags(self) -> list[str]:
         """当前会话标签（metadata.tags 的投影；插入序，读侧已清洗）。
@@ -717,13 +692,14 @@ class Session:
 
         cm = self._context_manager
         binding = self.model_binding()
+        skills, rules = cm.get_resource_declarations()
         return AgentInfo(
             model_name=binding.model_name,
             model_id=binding.model_id,
             system_prompt=cm.system_prompt.content if cm.system_prompt else None,
             tools=[t.effective_llm_name for t in self._agent.tools],
-            skills=list(cm._skills_cache.keys()),
-            rules=list(cm._rules_files),
+            skills=skills,
+            rules=rules,
             workspace=self._metadata.workspace,
             provider_name=binding.provider_name,
             model_display_name=binding.model_display_name,
@@ -840,13 +816,10 @@ class Session:
         同步落盘（``SessionManager.evict``）是最后一次正确写点。
 
         封的口径 = 三类写口：用量账本（``UsageTracker.seal``）、metadata
-        （``_save_metadata``）、消息日志（``TrackedList.seal`` → 后端实例），外加
-        **物化回调**（置空 ``_on_materialize``，封住迟到 ``post`` 的 ``session_catalog`` 写入）。
-        物化回调与列表通知（``on_list_change``）解绑后，Session 释放对 SessionManager 的引用。
-        三者之外没有第四条落盘路径（``SessionStore`` 是全部持久状态的唯一所有者）。
+        （``_save_metadata``）和消息日志（``TrackedList.seal`` → 后端实例）。
+        列表通知（``on_list_change``）解绑后，Session 释放对 SessionManager 的引用。
         """
         self._detached = True
-        self._on_materialize = None
         self.on_list_change = None
         self._agent.on_status_change = None
         self._usage.seal()
@@ -915,53 +888,56 @@ class Session:
 
     # ── metadata 管理 ──────────────────────────────
 
-    def materialize(self) -> None:
-        """打开落盘闸门——会话**出生**的时刻（幂等）。
+    def initialize_creation(
+        self,
+        *,
+        parent_session_id: str | None,
+        tags: TagMutation,
+        agent_override: AgentOverride | None,
+        thinking: bool | None,
+    ) -> SessionCreation:
+        """在注册前执行创建 hook，原子保存参数与 hook 写入的元数据。"""
+        if self._initializing_metadata or self.on_list_change is not None:
+            raise RuntimeError("session creation is already in progress or registered")
+        self._initializing_metadata = True
+        try:
+            self._metadata.parent_session_id = parent_session_id
+            self._metadata.tags = tags.tags or None
+            self._metadata.tag_meta = tags.tag_meta or None
+            if agent_override is not None:
+                self.apply_agent_override(agent_override)
+            if thinking is not None:
+                self.set_thinking(thinking)
+            hooks.invoke("before_session_start", self)
+            self.sync_append_system_prompt()
+        finally:
+            self._initializing_metadata = False
 
-        触发点是第一条用户消息（``post``）：在此之前会话只是内存里的草稿，
-        任何 metadata 写（hook 注入的追加系统提示词、创建 override、打标、
-        模型切换……）都留在内存里，第一条消息到来时随整份 metadata 一次落盘。
-        TUI 开了不用就退出的空会话因此零痕迹：不写 ``metadata.json``、不写
-        ``history.jsonl``（历史本来就在首条消息时才追加），也不进用量目录
-        （自生成 id 连目录都不建；显式 id 的认领目录见 ``claim_session_id``）。
-
-        **先落盘、后开门**：写失败（磁盘满 / 只读挂载 / 不可编码）时保持草稿并
-        照抛，下一次 ``post`` 会重试——半个会话（有 history 没 metadata、目录行
-        已登记）比一次失败更糟。摘除后的会话不再物化（见 ``detach``）。
-
-        ``on_materialize`` 回调由创建路径挂上（``SessionManager.create_session``
-        用来写 ``session_catalog``）：目录行是**创建动作**的投影，空会话既已不
-        存在，行也不该提前写。
-
-        公开的第二类调用方是**持久消费者**：登记唤醒触发器是对「这个会话要活到
-        重启之后」的显式承诺，``SessionManager.ensure_durable`` 因此会就地物化
-        草稿。
-        """
-        if self._materialized or self._detached:
-            return
-        self._store.save_metadata(self._session_id, self._metadata)
-        self._materialized = True
-        if self._on_materialize is not None:
-            self._on_materialize(self)
-        self._list_changed()
-
-    @property
-    def materialized(self) -> bool:
-        """会话是否已物化（第一条用户消息之后为真；既有会话构造时即为真）。"""
-        return self._materialized
+        creation = SessionCreation(
+            created_at=datetime.now(),
+            workspace=self.session_workspace,
+            template_name=self.template_name,
+            model_id=self.model_id,
+        )
+        if self._detached:
+            raise RuntimeError("session detached during creation")
+        self._metadata.creation = creation
+        self._save_metadata()
+        return creation
 
     def _list_changed(self) -> None:
-        if self._materialized and self.on_list_change is not None:
+        if self.on_list_change is not None:
             self.on_list_change(self._session_id)
 
     def _save_metadata(self, *, list_changed: bool = True) -> None:
-        """将当前 metadata 模型保存到 store（摘除 / 未物化时是 no-op）。"""
+        """将当前 metadata 模型保存到 store（摘除后跳过）。"""
         if self._detached:
             log.warning(
                 f"Session {self._session_id}: metadata write skipped (detached)"
             )
             return
-        if not self._materialized:
+        # 创建 hook 可调用常规 setter。初始化结束时通过一次写入提交其结果。
+        if self._initializing_metadata:
             return
         self._store.save_metadata(self._session_id, self._metadata)
         completion = (self._metadata.last_turn_end, self._metadata.last_turn_subtype)
@@ -970,7 +946,7 @@ class Session:
             self._list_changed()
 
     def set_title(self, title: str) -> None:
-        """设置 session 标题（草稿上只改内存，随首条消息落盘）。
+        """设置并保存 session 标题。
 
         Raises:
             ValueError: 标题不可编码为 UTF-8（落盘就会炸，且失败路径不留半份记录）
@@ -982,7 +958,7 @@ class Session:
     def apply_tag_ops(
         self, *, add: Iterable[str] = (), remove: Iterable[str] = ()
     ) -> TagMutation:
-        """原子应用标签增删（幂等；无实际变化不产生写；草稿上只改内存）。
+        """原子应用标签增删（幂等，无实际变化不写入）。
 
         打标时间随变更一并维护（新增记时间、移除删记录）——整条 metadata
         一次落盘，两个字段不会各自漂移。
@@ -997,9 +973,17 @@ class Session:
             meta=self._metadata.tag_meta,
         )
         if mutation.added or mutation.removed:
+            previous_tags, previous_meta = self._metadata.tags, self._metadata.tag_meta
             self._metadata.tags = mutation.tags or None
             self._metadata.tag_meta = mutation.tag_meta or None
-            self._save_metadata()
+            try:
+                self._save_metadata()
+            except (OSError, UnicodeEncodeError):
+                self._metadata.tags, self._metadata.tag_meta = (
+                    previous_tags,
+                    previous_meta,
+                )
+                raise
         return mutation
 
     async def update_state(
@@ -1060,8 +1044,7 @@ class Session:
             self.set_title(title)
 
         if thinking is not None:
-            self.agent.set_thinking(thinking)
-            self._record_state(thinking=thinking)
+            self.set_thinking(thinking)
 
         if reasoning_effort is not None:
             self.agent.set_reasoning_effort(reasoning_effort)
@@ -1073,6 +1056,11 @@ class Session:
 
         if workspace is not None:
             self.set_workspace(workspace)
+
+    def set_thinking(self, thinking: bool) -> None:
+        """设置会话级 thinking 并记录显式覆盖。"""
+        self.agent.set_thinking(thinking)
+        self._record_state(thinking=thinking)
 
     def _record_state(self, **fields: object) -> None:
         """把显式动作产生的会话状态写进 metadata 并落盘。
@@ -1107,10 +1095,8 @@ class Session:
     def sync_append_system_prompt(self) -> None:
         """把 CM 当前 append_system_prompt 快照进 metadata 并落盘。
 
-        create_session 在 before_session_start hook 跑完后调用——hook 注入的
-        内容（如 workspace / OS 信息）是会话级状态，必须随**物化**落盘（既有的
-        fork 子会话当场落盘），resume / fork 重建 CM 时才能复现同一系统提示词
-        （KV cache 前缀稳定）。
+        创建及 fork 在 before_session_start hook 跑完后调用，以便之后重建 CM
+        时复现同一系统提示词。
         与记录相同（含同为 None）时跳过，不产生写噪声。
         """
         value = self._context_manager.append_system_prompt or None
@@ -1326,9 +1312,7 @@ class Session:
         空 content（纯图消息：内容全在 media）**不写标题**：空串不是 None 语义
         ——写进去会让 `session_name is not None` 永久挡住后续文本消息的自动标题。
 
-        持久化由紧随其后的 ``post`` 逻辑完成：草稿在 ``materialize`` 里一次写全
-        （标题与 last_interaction 合并成首条消息的**唯一**一次落盘），既有会话由
-        ``_save_metadata`` 直接落盘。
+        ``post`` 随后将标题和互动时间一起保存。
         """
         if (
             self._metadata.session_name is not None
@@ -1355,33 +1339,27 @@ class Session:
         ``SessionManager._post`` 校验可兑现）。来源会话 id 可以是客户端声明或
         wake 触发源，随内部 ``sender`` 覆盖值透传给 agent。
 
-        第一条消息是会话的**出生**时刻（见 :meth:`materialize`）：草稿里的全部
-        状态随它一次落盘。已经在盘上的会话（fork 子会话 / resume）没有「草稿期」，
-        每条消息都照旧落盘 ``last_interaction``（列表排序与归档年龄都读它）。
-        校验（UTF-8）在任何副作用之前。
+        每条消息都会保存 ``last_interaction``，供列表排序和归档使用。
+        UTF-8 校验先于元数据更新。
 
         Raises:
             ValueError: 正文不可编码为 UTF-8（它在首条消息时会成为标题，也会进
                 LLM 请求体——两处都在 ``encode("utf-8")`` 处炸）
         """
         # SessionManager._post 的 waiter 准入与 Inbox.resolve 必须在同一事件循环轮次。
-        # 期间若挂起，waiter 可能先失效，导致被拒的答复已修改 metadata 或物化草稿。
+        # 期间若挂起，waiter 可能先失效，导致被拒的答复已修改 metadata。
         validate_message_sender(sender)
         require_utf8(content, field="message content")
         previous_title = self._metadata.session_name
+        previous_interaction = self._metadata.last_interaction
         if tool_call_id is None:
             self._check_first_message_metadata(content, sender)
         self._metadata.last_interaction = datetime.now().isoformat()
         try:
-            if self._materialized:
-                # 既有会话：每条消息的互动时间都要落盘（中断 / 进程退出后仍是事实）。
-                self._save_metadata()
-            else:
-                # 首条消息：标题与 last_interaction 随整份草稿一次写全。
-                self.materialize()
+            self._save_metadata()
         except BaseException:
-            # 没送出去的消息不该留在草稿里当标题：下一次投递重新命名。
             self._metadata.session_name = previous_title
+            self._metadata.last_interaction = previous_interaction
             raise
         await self._agent.post(
             content,

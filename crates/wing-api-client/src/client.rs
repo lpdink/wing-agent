@@ -122,6 +122,14 @@ impl GatewayClient {
     // Session 生命周期
     // ============================================================
 
+    /// Preview agent settings for a workspace without creating a session.
+    pub async fn resolve_agent(
+        &self,
+        request: &ResolveAgentRequest,
+    ) -> Result<ResolvedAgent, ApiClientError> {
+        self.post_json("/api/agent/resolve", request).await
+    }
+
     /// 创建新 session。
     ///
     /// 使用 [`CreateSessionRequest`] 构建请求体，支持 template_name、
@@ -191,7 +199,8 @@ impl GatewayClient {
             .await
     }
 
-    async fn subscribe_with_replay(
+    /// Subscribe with an explicit replay preference or use the gateway default.
+    pub async fn subscribe_with_replay(
         &self,
         session_id: &str,
         client_id: &str,
@@ -241,8 +250,45 @@ impl GatewayClient {
             content: content.to_owned(),
             tool_call_id,
             origin_session_id,
+            request_id: None,
+            media: None,
         };
-        self.post_json("/api/session/send", &body).await
+        self.send_message_request(&body).await
+    }
+
+    /// Send a typed message with optional media and an explicit correlation ID.
+    pub async fn send_message_request(
+        &self,
+        request: &SendMessageRequest,
+    ) -> Result<SendMessageResponse, ApiClientError> {
+        self.post_json("/api/session/send", request).await
+    }
+
+    /// Browse the known home and working-directory roots of the gateway.
+    pub async fn workspace_roots(&self) -> Result<Vec<WorkspaceRoot>, ApiClientError> {
+        #[derive(serde::Deserialize)]
+        struct Roots {
+            roots: Vec<WorkspaceRoot>,
+        }
+
+        let request = self
+            .http
+            .get(format!("{}/api/workspace/roots", self.base_url));
+        Ok(Self::send_json::<Roots>(request).await?.roots)
+    }
+
+    /// Check that an absolute path can be listed as a workspace directory.
+    pub async fn check_workspace_directory(&self, path: &str) -> Result<String, ApiClientError> {
+        #[derive(serde::Deserialize)]
+        struct Directory {
+            path: String,
+        }
+
+        let request = self
+            .http
+            .get(format!("{}/api/workspace/list", self.base_url))
+            .query(&[("path", path), ("limit", "1")]);
+        Ok(Self::send_json::<Directory>(request).await?.path)
     }
 
     // ============================================================
@@ -959,6 +1005,86 @@ mod tests {
         fn recorded(&self) -> Vec<Recorded> {
             self.recorded.lock().unwrap().clone()
         }
+    }
+
+    #[tokio::test]
+    async fn draft_v2_uses_shared_authenticated_http_and_preserves_false_and_media() {
+        use serde_json::{Value, json};
+        const RESOLVED: &str = include_str!("../tests/fixtures/resolved_agent_v2.json");
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/draft_requests_v2.json")).unwrap();
+        let stub = MockGateway::start(vec![
+            ("/api/agent/resolve", 200, RESOLVED),
+            ("/api/session/create", 200, r#"{"session_id":"fixture-session","template_name":"draft-default","backend":"file"}"#),
+            ("/api/session/subscribe", 200, ""),
+            ("/api/session/send", 200, r#"{"ok":true,"request_id":"fixture-request"}"#),
+        ]).await;
+        let client = GatewayClient::new(stub.url.clone(), Some("fixture-key")).unwrap();
+        for key in ["resolve_baseline", "resolve_override"] {
+            let request = serde_json::from_value(fixture[key].clone()).unwrap();
+            let resolved = client.resolve_agent(&request).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(resolved).unwrap(),
+                serde_json::from_str::<Value>(RESOLVED).unwrap()
+            );
+        }
+        for key in ["create_baseline", "create_override"] {
+            let request = serde_json::from_value(fixture[key].clone()).unwrap();
+            assert_eq!(
+                client.create_session(&request).await.unwrap().session_id,
+                "fixture-session"
+            );
+        }
+        client
+            .subscribe_with_replay("fixture-session", "fixture-client", Some(true))
+            .await
+            .unwrap();
+        let request = serde_json::from_value(fixture["send"].clone()).unwrap();
+        assert_eq!(
+            client
+                .send_message_request(&request)
+                .await
+                .unwrap()
+                .request_id,
+            "fixture-request"
+        );
+
+        let requests = stub.recorded();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.authorization.as_deref() == Some("Bearer fixture-key"))
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/api/agent/resolve",
+                "/api/agent/resolve",
+                "/api/session/create",
+                "/api/session/create",
+                "/api/session/subscribe",
+                "/api/session/send",
+            ]
+        );
+        let bodies: Vec<Value> = requests
+            .iter()
+            .map(|request| serde_json::from_str(&request.body).unwrap())
+            .collect();
+        assert_eq!(
+            bodies,
+            [
+                json!({}),
+                fixture["resolve_override"].clone(),
+                json!({}),
+                fixture["create_override"].clone(),
+                json!({"session_id":"fixture-session","replay":true}),
+                fixture["send"].clone()
+            ]
+        );
+        assert_eq!(requests[4].client_id.as_deref(), Some("fixture-client"));
     }
 
     fn find_head_end(buf: &[u8]) -> Option<usize> {

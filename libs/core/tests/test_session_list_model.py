@@ -33,7 +33,6 @@ from wing.event import SessionInfo
 from wing.schema import Message
 from wing.session import SessionManager
 from wing.store import FileSessionStore
-from _support import materialize
 
 
 def _sid(label: str) -> str:
@@ -359,7 +358,7 @@ class TestActiveProjection:
         )
         root = tmp_path / "sessions"
         sm = SessionManager({"file": FileSessionStore(root)})
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         await session.update_state(model_id="ds-flash")
         # 列表的候选判据是"有 history 或有标"——给一条消息让它在列表里成立。
         session.context_manager.add_message(Message(role="user", content="hello"))
@@ -400,7 +399,7 @@ class TestListSurvivesBrokenConfig:
         factory = Mock(side_effect=ImportError("provider factory unavailable"))
         monkeypatch.setattr("wing.provider.pool.create_provider", factory)
         sm = SessionManager({"file": FileSessionStore(tmp_path / "sessions")})
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         session.context_manager.add_message(Message(role="user", content="hello"))
 
         entry = _entry(sm, session.session_id)
@@ -432,7 +431,7 @@ class TestListSurvivesBrokenConfig:
         )
         root = tmp_path / "sessions"
         sm = SessionManager({"file": FileSessionStore(root)})
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         session.context_manager.add_message(Message(role="user", content="hello"))
 
         provider = session.agent.model_provider if provider_loaded else None

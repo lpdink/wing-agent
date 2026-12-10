@@ -233,21 +233,23 @@ class TestArchiveIndexRebuild:
             assert writes == 2
         assert writes == 3
 
-    def test_listed_session_predicate_is_narrower_than_exists(
+    def test_archivable_content_predicate_is_narrower_than_exists(
         self, root: Path, store: FileSessionStore
     ) -> None:
-        """展示判据（history 或带标签 metadata）比 exists（metadata 或 history）窄：
-        只写过 metadata 的目录可解析/可水合，但不算"会话"、不进任何列表。"""
-        store.save_metadata("meta-only", SessionMetadata(session_name="ghost"))
+        """元数据持久化后，标题、标签或历史才使会话具备归档内容。"""
+        store.save_metadata("meta-only", SessionMetadata(template_name="default"))
         assert store.exists("meta-only") is True
-        assert store.is_listed_session("meta-only") is False
+        assert store.has_archivable_content("meta-only") is False
+
+        store.save_metadata("titled", SessionMetadata(session_name="Named"))
+        assert store.has_archivable_content("titled") is True
 
         store.save_metadata("tagged", SessionMetadata(tags=["favorite"]))
-        assert store.is_listed_session("tagged") is True
+        assert store.has_archivable_content("tagged") is True
 
         _seed(store, "chatty")
-        assert store.is_listed_session("chatty") is True
-        assert store.is_listed_session("../escape") is False
+        assert store.has_archivable_content("chatty") is True
+        assert store.has_archivable_content("../escape") is False
 
     def test_sealed_log_drops_writes(self, root: Path) -> None:
         """`MessageLog.seal`：封盘后 append / write_aux 都是 no-op（目录不重建）。"""
@@ -342,15 +344,14 @@ class TestArchiveIndexRebuild:
     def test_untracked_non_session_dir_is_never_adopted(
         self, root: Path, store: FileSessionStore
     ) -> None:
-        """「不是会话」的目录（无 history、无标签）在收编与重建两侧都被跳过——
-        同一盘上两次列表（索引在 / 索引重建后）结果必须一致。"""
+        """无标题、标签和历史的目录在收编和索引重建时都被跳过。"""
         _seed(store, "s1")
         store.archive("s1")
-        # 手工造一个"半成品"目录：只有 metadata，没有 history、没有 tags。
+        # 只含模板元数据的目录没有可归档内容。
         ghost = root / ".archive" / "ghost-dir"
         ghost.mkdir()
         (ghost / "metadata.json").write_text(
-            json.dumps({"session_name": "ghost"}), encoding="utf-8"
+            json.dumps({"template_name": "default"}), encoding="utf-8"
         )
 
         assert [e.id for e in store.list_archived()] == ["s1"]

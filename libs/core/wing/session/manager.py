@@ -17,7 +17,7 @@ wing/session/manager.py — SessionManager
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import time
 from collections.abc import Collection, Generator, Iterable, Sequence
 from datetime import datetime
@@ -59,6 +59,7 @@ from wing.schema import (
 from wing.store import (
     ArchivedSession,
     FileRef,
+    SessionCreation,
     SessionMetadata,
     SessionStore,
     SessionSummary,
@@ -130,11 +131,10 @@ def _warn_alias(requested: str, resolved: str) -> None:
     )
 
 
-def _session_epoch(session_id: str, last_interaction: str | None) -> float | None:
-    """归一化会话的「最后一次交互时间」为可比较的 epoch 秒；未知返回 None。
-
-    「有啥用啥」的三级回退：``metadata.last_interaction``（ISO 字符串或数值）→
-    缺失 / 不可解析时用 session id 前缀（``YYYYMMDD-HHMMSS``）→ 都没有返回 None。
+def _session_epoch(
+    session_id: str, last_interaction: str | None, created_at: datetime | None = None
+) -> float | None:
+    """取会话活动时间，以创建时间和旧会话的 ID 时间依次兜底。
 
     时区口径：naive 的 ISO 字符串（仓库内唯一实际写法，`datetime.now().isoformat()`）
     与 id 前缀回退按**宿主本地时区**折算 epoch，带 `Z` / `+00:00` 的 aware 字符串按
@@ -155,12 +155,12 @@ def _session_epoch(session_id: str, last_interaction: str | None) -> float | Non
                 pass
         elif isinstance(ts, (int, float)):
             return float(ts)
-    stamped = parse_session_id_time(session_id)
+    stamped = created_at or parse_session_id_time(session_id)
     return stamped.timestamp() if stamped is not None else None
 
 
 def session_sort_time(row: SessionInfo) -> float:
-    return _session_epoch(row.id, row.last_interaction) or 0.0
+    return _session_epoch(row.id, row.last_interaction, row.created_at) or 0.0
 
 
 class SessionListObserver(Protocol):
@@ -290,6 +290,8 @@ class SessionManager:
         tags: Iterable[str] | None = None,
         session_id: str | None = None,
         parent_session_id: str | None = None,
+        *,
+        thinking: bool | None = None,
     ) -> Session:
         """创建（或按 id 收养）session。
 
@@ -303,9 +305,8 @@ class SessionManager:
 
         ``parent_session_id`` 是**血缘**（谁创建了我）：
         只做格式卫生（同 session id 规则）、**不校验存在性**（弱引用——幽灵父由展示层降级为根），
-        与 ``session_id`` 同时给出且字面相等（自指）即 400。带父创建时写进内存 metadata，
-        随**物化**（第一条用户消息）落盘（此后没有修改路径）；**收养路径忽略它**（resume 语义：
-        既有会话的记录不被改写）并记 warning。无父创建零字段、零写盘。
+        与 ``session_id`` 同时给出且字面相等（自指）即 400。血缘随创建写入 metadata，
+        此后不会改变。收养请求里的 parent 会被忽略并记 warning。
 
         Args:
             template_name: Agent 模板名称，None 时使用默认模板（仅新会话生效）
@@ -316,6 +317,7 @@ class SessionManager:
             tags: 创建即打标 / 收养时并入（经 :meth:`set_session_tags` 同一套校验）
             session_id: 指定 session id（create-or-adopt）；None = 自生成
             parent_session_id: 创建者会话 id（血缘）；None = 根会话（用户直接创建）
+            thinking: 新会话的显式 thinking 覆盖（None 跟随 provider）
 
         Raises:
             ValueError: session_id / parent_session_id 不合规（含自指）/ 模板不存在 /
@@ -335,17 +337,16 @@ class SessionManager:
                     "parent session id must differ from session id "
                     f"(self-reference: {session_id!r})"
                 )
+        if tags is not None:
+            tags = tuple(tags)
         if session_id is not None:
             adopted = self._adopt_session(
-                session_id, agent_override=agent_override, tags=tags
+                session_id,
+                agent_override=agent_override,
+                tags=tags,
+                parent_session_id=parent_session_id,
             )
             if adopted is not None:
-                if parent_session_id is not None:
-                    log.warning(
-                        f"Session {adopted.session_id}: create-or-adopt ignores "
-                        f"parent session id {parent_session_id!r} "
-                        "(lineage is written once, at creation)"
-                    )
                 return adopted
 
         backend_name = backend if backend is not None else self._default_backend
@@ -361,8 +362,7 @@ class SessionManager:
         # 必须还是干净状态）。全部必须在**认领键**之前——认领会建会话目录。
         # model_id 的查表同理前置：未命中在 `apply_agent_override`（认领之后）才
         # 会 raise，留下一个失败产生的空会话目录。
-        if tags:
-            apply_tag_ops([], add=tags)
+        initial_tags = apply_tag_ops([], add=tags or ())
         if agent_override is not None:
             validate_override_utf8(agent_override)
             if agent_override.tools is not None:
@@ -372,40 +372,25 @@ class SessionManager:
         if workspace is not None:
             require_utf8(workspace, field="workspace")
 
-        if template_name is not None:
-            template = self._template_manager.get(template_name)
-            if template is None:
-                raise ValueError(
-                    f"Agent 模板 '{template_name}' 不存在。"
-                    f"可用模板: {self._template_manager.all_names}"
-                )
-        else:
-            template = self._template_manager.default
+        template = self._template_manager.require(template_name)
 
-        # 指定 id 时它就是最终 id；否则自生成（默认策略）。
-        #
-        # **认领键**（create 路径专用，会建目录）：大小写 / 归一化不敏感的文件系统
-        # 上，"两个只差大小写的 id"在两个会话都还没落盘时看不见别名——`mkdir` 的
-        # 成败把它变成确定事实（EEXIST ⇒ 该路径已解析到某个目录，取真实目录名）。
-        # 认领回来的键若已在内存（空会话变体），走收养而不是新建。自生成的草稿
-        # 延迟建目录，认领时还看不到它尚未落盘的键。
+        # 显式 ID 沿用存储的真实键，覆盖大小写别名和失败写入留下的空目录。
         sid = (
             self._generate_session_id()
             if session_id is None
             else store.claim_session_id(session_id)
         )
-        if session_id is not None:
+        if session_id is not None and sid != session_id:
             _warn_alias(session_id, sid)
-            if sid in self._sessions:
-                if parent_session_id is not None:
-                    log.warning(
-                        f"Session {sid}: create-or-adopt ignores parent session "
-                        f"id {parent_session_id!r} (lineage is written once, "
-                        "at creation)"
-                    )
-                return self._finish_adoption(
-                    sid, agent_override=agent_override, tags=tags
-                )
+            # 空认领目录也可能与另一个后端中的工作集键同名。
+            adopted = self._adopt_session(
+                sid,
+                agent_override=agent_override,
+                tags=tags,
+                parent_session_id=parent_session_id,
+            )
+            if adopted is not None:
+                return adopted
 
         messages: TrackedList[ChainNode] = TrackedList(store.open_log(sid))
 
@@ -415,40 +400,25 @@ class SessionManager:
             messages=messages,
             store=store,
             workspace=workspace,
-            # 用量目录（派生投影）跟着**物化**走：空会话不写。收养 / resume 的
-            # 既有会话在构造时已物化，回调不触发。
-            on_materialize=self._record_session_catalog,
         )
+        try:
+            # 重建已删除的 ID 时先清掉上一会话的缓存窗口。
+            CacheStore(sid).clear()
+            creation = session.initialize_creation(
+                parent_session_id=parent_session_id,
+                tags=initial_tags,
+                agent_override=agent_override,
+                thinking=thinking,
+            )
+        except BaseException:
+            session.detach()
+            # 同步调用可能没有运行中的事件循环，此时封写后保留原始异常。
+            with suppress(RuntimeError):
+                self._schedule_teardown(session)
+            raise
 
-        # 血缘：创建时刻的一次性事实（此后没有修改路径）。先只写进内存对象——
-        # 会话尚未物化（第一条消息还没来）时，``_save_metadata`` 是 no-op；
-        # 物化时随整份 metadata 一次落盘。无 parent 时零字段、零写盘。
-        if parent_session_id is not None:
-            session.record_parent_session_id(parent_session_id)
-
-        # agent override 需在 session 完全构建后应用
-        if agent_override is not None:
-            session.apply_agent_override(agent_override)
-
-        # 创建即打标（原子语义：校验在写盘前完成，非法标签此刻 raise——
-        # 会话尚未注册、磁盘零痕迹）。未物化时只改内存对象，随首条消息落盘。
-        if tags:
-            session.apply_tag_ops(add=tags)
-
-        # 同一个 id 的**上一个化身**在库里可能还有缓存账本行（会话目录被手工删掉后
-        # 重建 / memory 后端重启后用同一 id 重建）。旧实现把账本放在会话目录里，目录
-        # 没了账本就没了；账本搬进进程级库之后要在这一步显式做同一件事，否则新会话的
-        # 第一轮会被旧窗口判成 prefix_broken / hit。收养路径在上面早退，不会清掉
-        # 活会话的账本。
-        CacheStore(sid).clear()
-
+        self._record_session_catalog(session, creation)
         self._register(session)
-
-        # 触发 before_session_start hook，随后把 hook 注入写进内存 metadata
-        # （草稿随首条消息落盘）：resume 重建 CM 时恢复同一系统提示词
-        # （前缀身份不因换入内存而漂移）。
-        hooks.invoke("before_session_start", session)
-        session.sync_append_system_prompt()
 
         log.info(f"Session created: {sid} (template={template.name})")
         return session
@@ -460,31 +430,34 @@ class SessionManager:
         # 总线弱引用 manager，因此无列表观察者时也有意绑定此方法。
         # 移除强引用会让单独保留的会话句柄在 manager 回收后静默停记账。
         session.on_list_change = self._list_changed
-        if session.materialized:
-            self._list_changed(session_id)
+        self._list_changed(session_id)
         self.touch(session_id)
 
     def _record_session_catalog(
-        self, session: Session, *, forked_from: str | None = None
+        self,
+        session: Session,
+        creation: SessionCreation,
+        *,
+        forked_from: str | None = None,
     ) -> None:
         """把**新建**会话登记进用量目录（`wing.metrics.catalog`，写一次即不再更新）。
 
-        两个写点：新建会话的**物化**（第一条用户消息到来，经 ``from_template`` 的
-        ``on_materialize`` 回调）与 fork（子会话生来就带着历史）。收养 / resume 不写
-        ——目录行是创建动作的一次性事实，存量会话由
-        :meth:`backfill_session_catalog` 补齐。只开不用的空会话不写：它不是会话。
+        显式创建与 fork 登记一次，收养和 resume 沿用既有行。
         """
         record_session_created(
             session.session_id,
             parent_session_id=session.parent_session_id,
             forked_from=forked_from,
-            workspace=session.session_workspace,
-            template_name=session.template_name,
-            model_id=session.model_id,
+            workspace=creation.workspace,
+            template_name=creation.template_name,
+            model_id=creation.model_id,
+            created_at=creation.created_at,
         )
 
     def backfill_session_catalog(self) -> int:
         """把磁盘上的存量会话补进用量目录（网关启动后的后台任务，幂等）。
+
+        补齐历史或外部导入的数据，也可补偿统计库暂时不可用时缺失的行。
 
         Returns:
             本次补齐的行数（差集语义：重跑返回 0）。
@@ -504,12 +477,7 @@ class SessionManager:
 
         **存储命中返回真实键**：大小写 / Unicode 归一化不敏感的文件系统上
         （macOS APFS / Windows NTFS），``team-a`` 与 ``Team-A`` 可指向同一目录。
-        回读时以存储枚举出的名字登记，别名命中会留一行 warning。内存命中则
-        返回已登记的键，其中可能包含尚未认领目录的自生成草稿。
-
-        已知边界：在不区分大小写的文件系统上，显式创建一个自生成草稿 ID 的
-        大小写变体时，草稿可能尚未建目录。变体可先认领目录，随后两个已登记
-        的会话都能解析到该目录并将记录追加到同一个 ``history.jsonl``。
+        命中时沿用真实键，别名命中会留一行 warning。
 
         解析失败与闸门拒绝最终都映射为 404，不向客户端区分（不给探测反馈）。
         """
@@ -552,11 +520,7 @@ class SessionManager:
         return None
 
     def is_archived(self, session_id: str) -> bool:
-        """该 id 是否在（任一后端的）归档区（纯查询，不涉 live 区）。
-
-        回执用的**真实状态**：显式归档一个空会话是 no-op（它没进归档区），
-        响应里的 ``archived`` 不能照抄请求意图。
-        """
+        """查询该 ID 在任一后端的实际归档状态。"""
         store = self._archived_store(session_id)
         return store is not None and store.is_archived(session_id)
 
@@ -645,6 +609,7 @@ class SessionManager:
         *,
         agent_override: AgentOverride | None,
         tags: Iterable[str] | None,
+        parent_session_id: str | None,
     ) -> Session | None:
         """create-or-adopt 的「已存在」分支：收养既有会话。
 
@@ -667,29 +632,17 @@ class SessionManager:
             if self._archived_store(session_id) is not None:
                 raise SessionArchivedError(session_id)
             return None
-        return self._finish_adoption(
-            session_id, agent_override=agent_override, tags=tags
-        )
-
-    def _finish_adoption(
-        self,
-        session_id: str,
-        *,
-        agent_override: AgentOverride | None,
-        tags: Iterable[str] | None,
-    ) -> Session:
-        """对**已知存在**的会话应用收养语义（resume + 覆盖子集 + tags）。
-
-        与 :meth:`_adopt_session` 分开，是因为"键已认领但还没成会话"的空会话变体
-        （见 create_session 的认领注释）也要走这条路——那时 ``_resolve_with_store``
-        查不到它（空会话不是会话），但它确实已经在内存里了。
-        """
         # 标签先纯校验：非法标签不得留下"覆盖已应用"的半截状态。
         if tags:
             apply_tag_ops([], add=tags)
         session = self.resume_session(session_id, agent_override=agent_override)
         if tags:
             session.apply_tag_ops(add=tags)
+        if parent_session_id is not None:
+            log.warning(
+                f"Session {session.session_id}: create-or-adopt ignores parent session "
+                f"id {parent_session_id!r} (lineage is written once, at creation)"
+            )
         log.info(f"Session adopted: {session.session_id} (create-or-adopt)")
         return session
 
@@ -749,13 +702,20 @@ class SessionManager:
         #   （provider 协议默认）固化进记录会让子会话请求体带上源会话没有的显式
         #   配置（前缀身份被破坏），跨协议切模型时更会把一种协议的默认值贴到另一种
         #   协议上。
+        creation = SessionCreation(
+            created_at=datetime.now(),
+            workspace=source.session_workspace,
+            template_name=source.template_name,
+            model_id=source.model_id,
+        )
         store.save_metadata(
             new_session_id,
             SessionMetadata(
-                workspace=source.session_workspace,
+                creation=creation,
+                workspace=creation.workspace,
                 forked_from=session_id,
-                template_name=source.template_name,
-                model_id=source.model_id,
+                template_name=creation.template_name,
+                model_id=creation.model_id,
                 model_name=source.agent.model,
                 provider_name=source.agent.provider_name,
                 system_prompt=source.context_manager.setin_system_prompt or None,
@@ -767,7 +727,7 @@ class SessionManager:
                 reasoning_effort=source.persisted_reasoning_effort,
                 yolo=source.agent.yolo,
                 max_turns=source.agent.max_turns,
-                last_interaction=datetime.now().isoformat(),
+                last_interaction=creation.created_at.isoformat(),
             ),
         )
 
@@ -781,11 +741,10 @@ class SessionManager:
             store=store,
             workspace=source.session_workspace,
         )
-        # 先注册 / 刷新计时器再跑 hook（与 create_session 同序）：hook 内 emit 的
-        # 事件能命中 SessionReaper 的 touch 订阅，hook 内查 SM 也能看到子会话。
+        # 先注册已有存储快照的子会话，使 hook 内发出的事件能投递到它。
         self._register(new_session)
         # 用量目录：fork 同样是新建（`forked_from` 是内容血统，父血缘不写——fork 是根）。
-        self._record_session_catalog(new_session, forked_from=session_id)
+        self._record_session_catalog(new_session, creation, forked_from=session_id)
 
         # fork 也是"创建新 session"（session id 变化）：before_session_start 在子会话
         # 上生效，hook 注入的环境信息属于这个新 session。子会话已继承源的追加内容
@@ -810,25 +769,6 @@ class SessionManager:
         """
         return self._resolve_with_store(session_id) is not None
 
-    def ensure_durable(self, session_id: str) -> None:
-        """确保该会话在磁盘上存在（草稿就地**物化**；既有会话 no-op）。
-
-        持久消费者（唤醒触发器）的入口：触发器跨重启，目标与 source 也必须跨重启
-        ——登记在草稿上的触发器重启后投递必然 `LookupError`。把「登记唤醒」视为对
-        会话持久性的显式承诺，因此在这里替它落盘（用户的第一条消息还没来，标题 /
-        last_interaction 留空，metadata 里只有模板等已有事实）。
-
-        Raises:
-            LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
-        """
-        resolved = self._resolve_with_store(session_id)
-        if resolved is None:
-            raise self.missing_session_error(session_id)
-        resolved_id, _store = resolved
-        session = self._sessions.get(resolved_id)
-        if session is not None:
-            session.materialize()
-
     # ── 标签 ─────────────────────────────────
 
     def set_session_tags(
@@ -842,12 +782,7 @@ class SessionManager:
 
         标签是**持久 metadata**（不是运行时状态），因此有两条互斥路径：已在内存 → 经
         ``Session.apply_tag_ops`` 改内存元数据（内存对象是磁盘事实的同一来源，绕开它会被后续
-        save 回写覆盖；**草稿见下方"例外"**）；未加载 / 已逐出 → 直接 store 读改写，**不水合**
-        ——给 inactive 会话打 favorite 不会把它"弄醒"变成 idle（会话保持 inactive，内存零代价）。
-
-        **例外（草稿）**：第一条消息之前的会话还没物化，打标只改内存、随首条消息落盘；
-        若该会话始终没有消息，标签随草稿丢弃（它没有可观察的落点）——响应里的 tags 是
-        **读回内存态**，不是"已持久"的承诺。
+        save 回写覆盖）；未加载 / 已逐出 → 直接 store 读改写，保持 inactive。
 
         打标时间（``tag_meta``）随同一处变更维护：新增记时间、移除删记录，与 tags 一次落盘。
         session id 先过格式闸门（``_resolve_with_store``）：不合规的值按"不存在"处理，绝不触达 store
@@ -1003,7 +938,7 @@ class SessionManager:
             return False
         # 先建任务：无运行中的事件循环时在此抛错，状态未被改动（会话保持
         # 在场），不会留下"已摘除却没拆解"的孤儿对象。
-        task = asyncio.create_task(self._teardown(session, reason))
+        self._schedule_teardown(session, reason)
         # 摘除即封写：最后一次同步落盘 → 封盘 → 摘除（顺序即语义）。此后
         # 迟到的落盘（teardown 收尾 / 节流重试）都是 no-op——否则会把 live
         # 目录写回来（归档场景下的数据分裂红线，见 Session.detach）。
@@ -1012,13 +947,15 @@ class SessionManager:
         self._sessions.pop(session_id, None)
         self._last_active.pop(session_id, None)
         _sessions_evicted.inc(reason=category)
-        self._teardowns.add(task)
-        task.add_done_callback(self._teardowns.discard)
-        if session.materialized:
-            self._list_changed(session_id)
+        self._list_changed(session_id)
         return True
 
-    async def _teardown(self, session: Session, reason: str) -> None:
+    def _schedule_teardown(self, session: Session, reason: str | None = None) -> None:
+        task = asyncio.get_running_loop().create_task(self._teardown(session, reason))
+        self._teardowns.add(task)
+        task.add_done_callback(self._teardowns.discard)
+
+    async def _teardown(self, session: Session, reason: str | None) -> None:
         """拆解会话运行期资源并记一行日志（异常不逃逸）。
 
         拆解跑在独立任务里（reaper sweep / release 端点都不携带上下文）——
@@ -1029,7 +966,8 @@ class SessionManager:
                 await session.aclose()
             except Exception as e:
                 log.error(f"Session teardown failed ({session.session_id}): {e}")
-            log.info(f"Session evicted: {session.session_id} ({reason})")
+            if reason is not None:
+                log.info(f"Session evicted: {session.session_id} ({reason})")
 
     def evict_idle_sessions(
         self, ttl_seconds: float, now: float | None = None
@@ -1152,10 +1090,8 @@ class SessionManager:
 
         Returns:
             (archived, detail)：archived=False 是幂等 / 空动作（不是错误）——
-            已在归档区（"already archived"）或**不构成"会话"**的目录（"nothing
-            to archive"：空会话 / 只写过 metadata 未发言未打标 / 只有媒体——
-            按展示判据它们本来就不出现在列表里）；detail ∈ {"archived",
-            "already archived", "nothing to archive"}。
+            已在归档区（"already archived"）或没有标题、历史和标签的会话
+            （"nothing to archive"）。
 
         Raises:
             LookupError: live 区与归档区都没有该会话
@@ -1172,15 +1108,7 @@ class SessionManager:
         if not store.archivable:
             raise RuntimeError(f"store '{store.name}' does not support archiving")
 
-        if not store.is_listed_session(resolved_id):
-            # 准入判据 = **展示判据**（history 或带标签的 metadata，与列表 /
-            # 归档区重建同一口径）：只有"会出现在 ps 里的会话"才值得归档。
-            # - 内存中的空会话（从未发言 → 磁盘零痕迹）：没有可归档的磁盘状态；
-            # - 只写过 metadata（模型绑定 / workspace 等）却没发言、没标签的目录：
-            #   它本来就不出现在任何列表里，归档它只会造出一个"索引重建后不可
-            #   发现"的归档条目；
-            # - 只传过媒体的会话同档（media 目录留在 live 区不动）。
-            # 如实回答空动作，而不是让 store 抛 FileNotFoundError（500）。
+        if not store.has_archivable_content(resolved_id):
             return False, "nothing to archive"
 
         # 双存在预检**先于**任何副作用：否则 evict 之后 store 再抛（双存在 /
@@ -1390,10 +1318,15 @@ class SessionManager:
             if not store.archivable:
                 continue
             for summary in store.list_summaries():
-                epoch = _session_epoch(summary.id, summary.metadata.last_interaction)
+                metadata = summary.metadata
+                epoch = _session_epoch(
+                    summary.id,
+                    metadata.last_interaction,
+                    metadata.creation.created_at if metadata.creation else None,
+                )
                 if epoch is None or epoch >= threshold:
                     continue
-                if PIN_TAG in sanitize_tags(summary.metadata.tags):
+                if PIN_TAG in sanitize_tags(metadata.tags):
                     continue
                 candidates.append((store, summary.id))
         return candidates
@@ -1421,7 +1354,11 @@ class SessionManager:
             return False  # 已消失（手工删除等）
         if PIN_TAG in sanitize_tags(metadata.tags):
             return False
-        epoch = _session_epoch(session_id, metadata.last_interaction)
+        epoch = _session_epoch(
+            session_id,
+            metadata.last_interaction,
+            metadata.creation.created_at if metadata.creation else None,
+        )
         if epoch is None:
             return False
         return epoch < time.time() - idle_days * 86400.0
@@ -1443,7 +1380,8 @@ class SessionManager:
         （idle/working/waiting）；未 resume → `inactive`。
 
         排序口径（唯一事实来源，前端按原序渲染、不再重排）：① `status != "inactive"` 的（= 已在
-        内存里的工作集）在前，未加载的在后；② 组内按 `_session_epoch`（最后一次交互时间）降序；
+        内存里的工作集）在前，未加载的在后；② 组内按 `_session_epoch` 降序（最后一次交互时间、
+        创建时间、旧 ID 前缀依次兜底）；
         ③ 完全并列（含都取不到时间）时按 session id 升序——**只为定序**，不是优先级：没有它，并列
         项的先后就取决于 store 的枚举顺序（`iterdir()` / SQL 返回序），同一个列表两次请求可能给出
         不同顺序。
@@ -1561,6 +1499,7 @@ class SessionManager:
         return SessionInfo(
             id=summary.id,
             name=name,
+            created_at=metadata.creation.created_at if metadata.creation else None,
             workspace=metadata.workspace,
             parent_session_id=metadata.parent_session_id,
             last_interaction=metadata.last_interaction,

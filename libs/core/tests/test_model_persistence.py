@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from _support import materialize, seed_messages, reset_event_bus
+from _support import seed_messages, reset_event_bus
 from wing.config import ModelCapabilities, ModelSpec
 from wing.event import SessionInitEvent, SessionStateChangedEvent, SyncSessionEvent
 from wing.event_bus import event_bus
@@ -86,7 +86,7 @@ class TestExplicitSwitchPersists:
     @pytest.mark.asyncio
     async def test_switch_model_id_restored_after_restart(self, sm, root):
         """按 id 切换：provider 随映射而来，三元组一次落盘，重启后 id 优先还原。"""
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         assert session.model_id == "gpt-4"  # 模板默认模型的 id
 
@@ -109,7 +109,7 @@ class TestExplicitSwitchPersists:
     async def test_switch_within_provider_keeps_provider(
         self, sm, root, _isolate_config
     ):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         provider_name = session.agent.model_provider.name
 
@@ -137,7 +137,6 @@ class TestCreateOverridePersists:
         session = sm.create_session(
             agent_override=AgentOverride(model_id="gpt-4o-mini")
         )
-        materialize(session)
         sid = session.session_id
 
         meta = _metadata(root, sid)
@@ -158,7 +157,7 @@ class TestTemplateSwitchPersists:
 
     @pytest.mark.asyncio
     async def test_template_switch_overwrites_record(self, sm, root):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         # 先留下一个旧的显式记录，验证会被模板切换覆写
         await session.update_state(model_id="qwen3-max")
@@ -187,7 +186,7 @@ class TestForkSnapshot:
 
     @pytest.mark.asyncio
     async def test_fork_after_switch_records_source_model(self, sm, root):
-        source = materialize(sm.create_session())
+        source = sm.create_session()
         await source.update_state(model_id="qwen3-max")
         seed_messages(source, "hello", "question")
         target = source.context_manager.get_context_window()[-1].uuid
@@ -208,7 +207,7 @@ class TestForkSnapshot:
 
     @pytest.mark.asyncio
     async def test_fork_without_switch_snapshots_effective_model(self, sm, root):
-        source = materialize(sm.create_session())
+        source = sm.create_session()
         seed_messages(source, "hello", "question")
         target = source.context_manager.get_context_window()[-1].uuid
 
@@ -229,7 +228,7 @@ class TestDegradation:
     async def test_unknown_provider_falls_back_and_keeps_record(
         self, sm, root, wing_logs
     ):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         session.store.save_metadata(
             sid,
@@ -259,7 +258,7 @@ class TestDegradation:
             ModelSpec(name="only-this-model"),
         ]
 
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         session.store.save_metadata(
             sid,
@@ -289,7 +288,7 @@ class TestDegradation:
             ),
         ]
 
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         await session.update_state(model_id="obj-model")
 
@@ -311,7 +310,7 @@ class TestDegradation:
             ModelSpec(name="obj-model"),
         ]
 
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         await session.update_state(model_id="obj-model")
 
@@ -326,7 +325,7 @@ class TestDegradation:
 
     @pytest.mark.asyncio
     async def test_partial_record_treated_as_no_record(self, sm, root):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         session.store.save_metadata(sid, SessionMetadata(model_name="half-written"))
 
@@ -344,7 +343,7 @@ class TestPersistFailureIsBestEffort:
         from wing.runtime import WingRuntime
 
         rt = WingRuntime()
-        session = materialize(rt.create_session())
+        session = rt.create_session()
         sid = session.session_id
 
         def _boom(session_id: str, metadata: SessionMetadata) -> None:
@@ -367,7 +366,7 @@ class TestSparseMetadata:
     @pytest.mark.asyncio
     async def test_metadata_without_model_resumes_with_template_model(self, sm, root):
         template_model = sm.template_manager.default.model
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         seed_messages(session, "hello")
 
@@ -381,7 +380,7 @@ class TestSparseMetadata:
 
     @pytest.mark.asyncio
     async def test_untouched_session_writes_no_record(self, sm, root):
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
 
         raw = json.loads((root / sid / "metadata.json").read_text(encoding="utf-8"))
@@ -398,7 +397,7 @@ class TestRestoreEvents:
         from wing.runtime import WingRuntime
 
         rt1 = WingRuntime()
-        session = materialize(rt1.create_session())
+        session = rt1.create_session()
         sid = session.session_id
         await session.update_state(model_id="qwen3-max")
 

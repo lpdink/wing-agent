@@ -3,16 +3,13 @@
 
 写法只有两种，且都是 ``INSERT OR IGNORE``：
 
-- :func:`record_session_created`——新建会话**物化**（第一条用户消息）时写一次（之后永不
-  更新：workspace / 模板 / 父都不变，``model_id`` 是创建期的绑定而不是当前模型，标题由
-  前端 join）；只开不用的空会话不写行——它不是会话；
+- :func:`record_session_created`——显式创建或 fork 时写一次。``model_id`` 保存创建时的绑定。
 - :func:`backfill_catalog`——网关启动后的后台补齐，只处理「磁盘上有、目录里没有」的
   会话（存量会话 + 运行期被拷进来的会话目录）。
 
-创建时刻没有权威来源（系统里从来没有``created_at``），因此按可靠性三档如实标注
-``created_source``：``id``（id 前缀 ``YYYYMMDD-HHMMSS``，秒级）→ ``log``
-（``history.jsonl`` 首条记录的时刻，毫秒）→ ``meta``（``last_interaction``，兜底）。
-三档都拿不到就**跳过**——不发明时间，这一行留给下一次回填。
+回填优先使用元数据中的创建时间及初始配置（``created_source=create``）。旧会话依次
+使用 ID 前缀（``id``）、日志首条记录（``log``）和最后互动时间（``meta``）。无可用
+时间的记录留给以后回填。
 
 创建时刻只是目录自己的溯源事实（``created_source`` / ``created_ts``）：它**不**投影成
 任何产品度量（「建过多少会话」对用户没有意义）。
@@ -32,7 +29,7 @@ from typing import Any
 from wing.common.logger import log
 from wing.common.utils import parse_session_id_time
 from wing.db import DIAGNOSTIC_BUSY_TIMEOUT_MS, Database, get_database
-from wing.store import SessionStore
+from wing.store import SessionMetadata, SessionStore
 
 _INSERT = """
 INSERT OR IGNORE INTO session_catalog (
@@ -57,19 +54,19 @@ def record_session_created(
     workspace: str | None = None,
     template_name: str | None = None,
     model_id: str | None = None,
+    created_at: datetime | None = None,
     database: Database | None = None,
 ) -> None:
     """登记一个**新建**会话（``INSERT OR IGNORE``：同 id 的既有行不被覆盖）。
 
-    调用点必须是「创建新会话」的那几条分支（新建的**物化** / fork）。create-or-adopt
-    命中既有会话、以及 resume，都**不写**——目录行是创建动作的一次性事实（与「血缘只写
-    一次」同口径），存量会话由 :func:`backfill_catalog` 补齐。
+    显式创建与 fork 登记目录行，收养和恢复沿用已有记录。存量会话由
+    :func:`backfill_catalog` 补齐。
 
-    等锁上限收紧到诊断档：写点（首条用户消息的 ``post`` / fork）在事件循环线程上，
+    等锁上限收紧到诊断档：写点（创建 / fork）在事件循环线程上，
     另一个进程攥着写锁时宁可丢这一行，也不要把事件循环冻在稳态的 5 秒上。丢行不重试——它最迟在下一轮回填时
     按差集补上（连创建时刻都拿不到的那批会话补不了，见 :func:`_created_at`）。
     """
-    ts_ms, ts = _stamp(datetime.now())
+    ts_ms, ts = _stamp(created_at or datetime.now())
     db = database if database is not None else get_database()
     try:
         db.execute(
@@ -96,12 +93,7 @@ class _Candidate:
     """磁盘上的一个候选会话（目录行的素材 + 它是不是 live 区里的）。"""
 
     session_id: str
-    parent_session_id: str | None = None
-    forked_from: str | None = None
-    workspace: str | None = None
-    template_name: str | None = None
-    model_id: str | None = None
-    last_interaction: str | None = None
+    metadata: SessionMetadata
     live: bool = True
 
 
@@ -184,23 +176,28 @@ def _backfill_params(
     if created is None:
         return None
     (ts_ms, ts), source = created
+    metadata = candidate.metadata
+    initial = metadata.creation or metadata
     return (
         candidate.session_id,
         ts_ms,
         ts,
         source,
-        candidate.parent_session_id,
-        candidate.forked_from,
-        candidate.workspace,
-        candidate.template_name,
-        candidate.model_id,
+        metadata.parent_session_id,
+        metadata.forked_from,
+        initial.workspace,
+        initial.template_name,
+        initial.model_id,
     )
 
 
 def _created_at(
     store: SessionStore, candidate: _Candidate
 ) -> tuple[tuple[int, str], str] | None:
-    """创建时刻 + 它的精度来源（``id`` / ``log`` / ``meta``）；都没有 → ``None``。"""
+    """解析创建时间与来源。"""
+    metadata = candidate.metadata
+    if metadata.creation is not None:
+        return _stamp(metadata.creation.created_at), "create"
     from_id = parse_session_id_time(candidate.session_id)
     if from_id is not None:
         return _stamp(from_id), "id"
@@ -208,9 +205,9 @@ def _created_at(
         from_log = _log_start(store, candidate.session_id)
         if from_log is not None:
             return _stamp(from_log), "log"
-    if candidate.last_interaction is not None:
+    if metadata.last_interaction is not None:
         try:
-            from_meta = datetime.fromisoformat(candidate.last_interaction)
+            from_meta = datetime.fromisoformat(metadata.last_interaction)
         except ValueError:
             from_meta = None
         if from_meta is not None:
@@ -239,18 +236,10 @@ def _log_start(store: SessionStore, session_id: str) -> datetime | None:
 def _candidates(store: SessionStore, known: set[str]) -> Iterator[_Candidate]:
     """磁盘上的候选会话：live 区（可读 ``metadata`` / 日志）+ 归档区（只读 metadata）。"""
     try:
-        for summary in store.list_summaries():
-            metadata = summary.metadata
-            yield _Candidate(
-                session_id=summary.id,
-                parent_session_id=metadata.parent_session_id,
-                forked_from=metadata.forked_from,
-                workspace=metadata.workspace,
-                template_name=metadata.template_name,
-                model_id=metadata.model_id,
-                last_interaction=metadata.last_interaction,
-                live=True,
-            )
+        for session_id in store.iter_session_ids():
+            if session_id not in known:
+                metadata = store.load_metadata(session_id) or SessionMetadata()
+                yield _Candidate(session_id, metadata)
     except (OSError, ValueError) as exc:  # 一个后端的目录读不动不该中断别的后端
         log.warning(f"session_catalog: cannot list sessions: {exc!r}")
     yield from _archived(store, known)
@@ -268,24 +257,10 @@ def _archived(store: SessionStore, known: set[str]) -> Iterator[_Candidate]:
     for entry in entries:
         if entry.id in known:
             continue
-        metadata = store.load_archived_metadata(entry.id)
-        if metadata is None:
-            yield _Candidate(
-                session_id=entry.id,
-                workspace=entry.workspace,
-                template_name=entry.template_name,
-                model_id=entry.model_id,
-                last_interaction=entry.last_interaction,
-                live=False,
-            )
-            continue
-        yield _Candidate(
-            session_id=entry.id,
-            parent_session_id=metadata.parent_session_id,
-            forked_from=metadata.forked_from,
-            workspace=metadata.workspace,
-            template_name=metadata.template_name,
-            model_id=metadata.model_id,
-            last_interaction=metadata.last_interaction,
-            live=False,
+        metadata = store.load_archived_metadata(entry.id) or SessionMetadata(
+            workspace=entry.workspace,
+            template_name=entry.template_name,
+            model_id=entry.model_id,
+            last_interaction=entry.last_interaction,
         )
+        yield _Candidate(entry.id, metadata, live=False)

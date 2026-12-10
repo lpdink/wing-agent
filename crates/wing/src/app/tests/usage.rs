@@ -94,7 +94,7 @@ fn tui_exit_collects_the_local_exit_material() {
 
     let exit = TuiExit::from_app(&app, std::time::Duration::from_secs(754));
 
-    assert_eq!(exit.session_id, "test-session");
+    assert_eq!(exit.session_id.as_deref(), Some("test-session"));
     assert_eq!(exit.model, "DeepSeek-Flash", "展示名优先于调用名");
     assert_eq!(exit.wall, std::time::Duration::from_secs(754));
     assert_eq!(exit.prompt_tokens, 120_500);
@@ -137,7 +137,7 @@ fn a_switch_without_usage_zeroes_the_counters() {
 
     app.await_session_snapshot("other-session".into());
     app.handle_event(sync_with("other-session", None));
-    assert_eq!(app.session_id, "other-session");
+    assert_eq!(app.session_id(), Some("other-session"));
     assert_eq!(counters(&app), (0, 0, 0), "换会话不夹带上一个会话的累计");
 }
 

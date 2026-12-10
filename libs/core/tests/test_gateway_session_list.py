@@ -195,7 +195,6 @@ async def test_runtime_projects_live_and_cold_rows_and_defers_archive_notificati
     monkeypatch.setenv("WING_SESSIONS_PATH", str(tmp_path / "sessions"))
     runtime = WingRuntime(list_observer=observer)
     first = runtime.create_session(tags=["test"])
-    first.materialize()
     first.set_title("visible")
     sid = first.session_id
 
@@ -231,7 +230,7 @@ async def test_runtime_projects_live_and_cold_rows_and_defers_archive_notificati
     runtime.sm.reload_templates()
     observer.reset.assert_called_once()
     await runtime.sm.wait_teardowns()
-    assert resumed.materialized
+    assert resumed.store.exists(sid)
 
 
 @pytest.mark.asyncio
@@ -247,7 +246,6 @@ async def test_list_snapshot_and_delta_choose_the_same_store_for_duplicate_ids(
     memory_store = runtime.sm._stores["memory"]
     live = runtime.create_session(backend="memory", session_id="present", tags=["live"])
     live.set_title("live memory")
-    live.materialize()
     file_store.save_metadata(
         "present", SessionMetadata(session_name="duplicate file", tags=["file"])
     )

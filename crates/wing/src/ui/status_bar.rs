@@ -398,6 +398,15 @@ impl<'a> StatusBar<'a> {
             ]));
         }
 
+        if self.session_id.is_empty()
+            && let Some(template) = d.agent.as_deref()
+        {
+            segments.push(Segment(vec![
+                (Span::styled(" · ", dim), None),
+                (Span::styled(template.to_owned(), dim), None),
+            ]));
+        }
+
         segments
     }
 

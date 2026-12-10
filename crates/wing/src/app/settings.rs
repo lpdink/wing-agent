@@ -668,7 +668,7 @@ const RESTART_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// `Ctrl+R`：shutdown → 等不可达 → 重新拉起 → 重连 → 会话恢复。
 ///
-/// 复用既有的两段式连接（[`connect_transport`] + [`Transport::recover_session`]），
+/// 复用既有的两段式连接（[`connect_transport`] + `runner::recover_subscription`），
 /// 不重写任何重连逻辑。两条容易踩的线：
 ///
 /// 1. **端口可能刚被改过**（用户改 `gateway.port` 保存 + `Ctrl+R` 的意义就是这个）：
@@ -732,23 +732,20 @@ pub(super) async fn restart_gateway(
     }
 
     // 5. 重连 + 会话恢复（与 run loop 的 retry 臂同一对原语）。
-    let lost_session = app.subscription_target().to_owned();
     match connect_transport(endpoint).await {
         Ok(new_transport) => {
-            let workspace = app.launch_workspace.clone();
-            match new_transport
-                .recover_session(&lost_session, workspace.as_deref())
-                .await
-            {
-                Ok((session_id, recovery)) => {
-                    app.await_session_snapshot(session_id);
-                    *transport = Some(new_transport);
-                    app.set_connected(true);
+            *transport = Some(new_transport);
+            match super::runner::recover_subscription(app, transport).await {
+                Ok(recovery) => {
                     app.clear_toast();
-                    // 归档（重启窗口里被 sweep 收走）→ 起的是新会话：不能对用户
-                    // 说"会话已恢复"，提示由 `Recovery::notice` 给出（带恢复命令）。
-                    app.show_toast(recovery.notice(&lost_session).unwrap_or_else(|| {
-                        Toast::info("网关已重启，会话已恢复", Duration::from_secs(3))
+                    app.show_toast(recovery.notice().unwrap_or_else(|| {
+                        let message = if matches!(recovery, super::transport::Recovery::Resumed(_))
+                        {
+                            "网关已重启，会话已恢复"
+                        } else {
+                            "网关已重启"
+                        };
+                        Toast::info(message, Duration::from_secs(3))
                     }));
                     app.invalidate_session_cache();
                     // 与既有 recovery 路径同一组刷新（会话快照 + 命令表）。

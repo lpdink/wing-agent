@@ -28,8 +28,12 @@ import pytest
 from wing.event_bus import event_bus
 from wing.schema import Message
 from wing.session import SessionArchivedError, SessionManager
-from wing.store import FileSessionStore, MemorySessionStore, SessionMetadata
-from _support import materialize
+from wing.store import (
+    FileSessionStore,
+    MemorySessionStore,
+    SessionCreation,
+    SessionMetadata,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -104,19 +108,14 @@ class TestExplicitArchive:
         assert (root / "old").exists()
         await sm.wait_teardowns()
 
-    async def test_metadata_only_session_is_not_archivable(
+    async def test_unnamed_untagged_session_without_history_is_not_archivable(
         self, root: Path, file_store: FileSessionStore
     ) -> None:
-        """只写过 metadata（未发言、未打标）的目录不算"会话"：归档是空动作。
-
-        它本来就不出现在任何列表里；归档它只会造出一个"索引重建后不可发现"的
-        归档条目（CI review N4）。准入判据 = 展示判据。
-        """
+        """无标题、标签和历史的持久会话归档时返回空动作。"""
         session = SessionManager({"file": file_store}).create_session()
         # 只写 metadata 的会话（工具 / 脚本产物）：直接落一份，不经过会话对象
-        # （`set_title` 在未物化的草稿上不落盘——那是「只打开不用」的语义）。
         file_store.save_metadata(
-            session.session_id, SessionMetadata(session_name="metadata only")
+            session.session_id, SessionMetadata(template_name="default")
         )
         assert (root / session.session_id / "metadata.json").exists()
 
@@ -145,7 +144,7 @@ class TestExplicitArchive:
         self, root: Path, sm: SessionManager, file_store: FileSessionStore
     ) -> None:
         """归档往返是纯移动：链内容逐字一致，恢复后照常 resume（红线）。"""
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         session.context_manager.add_message(Message(role="user", content="hello"))
         before = _history(root, sid)
@@ -196,7 +195,7 @@ class TestExplicitArchive:
         self, root: Path, sm: SessionManager, file_store: FileSessionStore
     ) -> None:
         """被订阅的会话不可归档（钉住条件与 release 同一套）。"""
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         session.context_manager.add_message(Message(role="user", content="hello"))
         event_bus.route_attach("client-1", sid)
@@ -219,7 +218,7 @@ class TestExplicitArchive:
         with pytest.raises(LookupError):
             sm.unarchive_session("no-such-session")
 
-        memory_session = materialize(sm.create_session(backend="memory"))
+        memory_session = sm.create_session(backend="memory")
         with pytest.raises(RuntimeError) as excinfo:
             sm.archive_session(memory_session.session_id)
         assert "does not support archiving" in str(excinfo.value)
@@ -254,6 +253,33 @@ class TestArchiveSweep:
         assert not file_store.is_archived("old-pinned")
         assert not file_store.is_archived("fresh")
         assert not file_store.is_archived(CUSTOM_ID)
+
+    async def test_sweep_uses_creation_for_titled_empty_sessions(
+        self, root: Path, file_store: FileSessionStore
+    ) -> None:
+        stale = datetime.now() - timedelta(days=90)
+        file_store.save_metadata(
+            CUSTOM_ID,
+            SessionMetadata(
+                session_name="Only a title", creation=SessionCreation(created_at=stale)
+            ),
+        )
+        fresh_id = "20200101-000000-client"
+        file_store.save_metadata(
+            fresh_id,
+            SessionMetadata(
+                session_name="Recently created",
+                creation=SessionCreation(created_at=datetime.now()),
+            ),
+        )
+        sm = SessionManager({"file": file_store})
+
+        assert await sm.archive_stale_sessions(idle_days=30.0) == [CUSTOM_ID]
+        archived = file_store.list_archived()
+        assert [entry.id for entry in archived] == [CUSTOM_ID]
+        assert archived[0].name == "Only a title"
+        assert file_store.exists(fresh_id)
+        assert not (root / ".archive" / CUSTOM_ID / "history.jsonl").exists()
 
     async def test_sweep_disabled_by_non_positive_threshold(
         self, root: Path, file_store: FileSessionStore
@@ -388,7 +414,7 @@ class TestEvictedSessionWriteSeal:
     async def test_failed_flush_retry_cannot_resurrect_the_live_dir(
         self, root: Path, sm: SessionManager, file_store: FileSessionStore, monkeypatch
     ) -> None:
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         session.context_manager.add_message(Message(role="user", content="hello"))
 
@@ -423,7 +449,7 @@ class TestEvictedSessionWriteSeal:
         日志 append 是最"深"的一条写路径（worker 直接持有 ContextManager，
         不经 `_sessions` 查找）——封盘必须盖住它，否则它能把归档后的目录重建。
         """
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         sid = session.session_id
         session.context_manager.add_message(Message(role="user", content="hello"))
         assert (root / sid / "history.jsonl").exists()
@@ -441,7 +467,7 @@ class TestEvictedSessionWriteSeal:
         self, root: Path, sm: SessionManager, file_store: FileSessionStore, monkeypatch
     ) -> None:
         """封盘本身：detach 之后 flush_usage / aclose 收尾都不再触达 store。"""
-        session = materialize(sm.create_session())
+        session = sm.create_session()
         session.context_manager.add_message(Message(role="user", content="hello"))
         session.detach()
         session._usage.record_turn()  # 制造脏标记
@@ -534,7 +560,7 @@ class TestArchivedList:
     async def test_entry_carries_tags_and_model(
         self, root: Path, sm: SessionManager
     ) -> None:
-        session = materialize(sm.create_session(tags=["favorite"]))
+        session = sm.create_session(tags=["favorite"])
         sid = session.session_id
         sm.archive_session(sid)
 
@@ -609,7 +635,7 @@ class TestArchiverAndRuntimeEntryPoints:
         from wing.runtime import WingRuntime
 
         runtime = WingRuntime()
-        session = materialize(runtime.create_session())
+        session = runtime.create_session()
         session_id = session.session_id
 
         # 无名且无历史的会话：不满足展示判据，没有可归档的东西 → 幂等空动作。

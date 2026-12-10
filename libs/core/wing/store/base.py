@@ -145,7 +145,7 @@ class SessionStore(ABC):
 
     @abstractmethod
     def list_summaries(self) -> list[SessionSummary]:
-        """列举所有有消息的 session。"""
+        """列举带标题、标签或历史的会话摘要。"""
 
     @abstractmethod
     def read_summary(self, session_id: str) -> SessionSummary | None:
@@ -157,6 +157,10 @@ class SessionStore(ABC):
             summary = self.read_summary(session_id)
             if summary is not None:
                 yield summary
+
+    @abstractmethod
+    def iter_session_ids(self) -> Iterator[str]:
+        """枚举本存储中存在的会话的规范 ID。"""
 
     @abstractmethod
     def exists(self, session_id: str) -> bool:
@@ -264,13 +268,11 @@ class SessionStore(ABC):
         """
         raise NotImplementedError(f"{self.name} does not support archiving")
 
-    def is_listed_session(self, session_id: str) -> bool:
-        """该 id 是否算「会话」（**展示判据**：与 :meth:`list_summaries` 同一口径）。
+    def has_archivable_content(self, session_id: str) -> bool:
+        """该会话是否满足归档和归档索引重建的准入判据。
 
-        比 :meth:`exists`（metadata 或 history；服务解析 / 水合）窄一档：只有
-        "有 history 或带标签的 metadata"的目录会被列出。归档准入用它——归档一个
-        从不出现在任何列表里的目录，只会在索引重建后留下不可发现的条目。
-        默认回落到 :meth:`exists`（后端未区分两者时的安全近似）。
+        文件后端用标题、历史或标签识别可索引的会话内容。
+        默认使用 :meth:`exists`。
         """
         return self.exists(session_id)
 

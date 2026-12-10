@@ -16,12 +16,9 @@ from pydantic import BaseModel, Field
 from wing.event import AgentInfo, SessionInfo
 from wing.event.query_response import BranchTargetInfo
 from wing.schema import HistoryMessage, MediaRef
-from wing.session.override import AgentOverride
+from wing.session.override import AgentOverride, REASONING_EFFORT_VALUES
 
-#: ``reasoning_effort`` 的取值域文本（只服务本文件那两处 ``description``）。
-#: 另有两处独立声明：``session/override.py`` 的字段描述、``config/models.py`` 的
-#: ``choices``（刻意只有 ``low`` / ``medium`` / ``high`` / ``max``，不含 ``xhigh``）。
-_EFFORT_VALUES = "low|medium|high|xhigh|max"
+from .agent import AgentConfigurationInfo
 
 # 与 `wing.event.SessionInfo.tag_meta` 同一记录类型（线格式 = 持久记录形态，
 # 刻意不另立一份：见 `wing/event/base.py` 的同一说明）。ArchivedSession 同理：
@@ -41,6 +38,9 @@ class CreateSessionRequest(BaseModel):
     )
     workspace: str | None = Field(default=None, description="工作目录路径")
     agent: AgentOverride | None = Field(default=None, description="Agent 参数覆盖")
+    thinking: bool | None = Field(
+        default=None, description="新会话的 thinking 覆盖，None 跟随 provider"
+    )
     backend: str | None = Field(
         default=None,
         description=(
@@ -71,7 +71,7 @@ class CreateSessionRequest(BaseModel):
         default=None,
         description=(
             "创建者会话 id（**血缘**：谁创建了我；由 CLI 从 WING_SESSION_ID 填入，"
-            "显式调用方可给任意格式合法的 id）。创建时写进内存 metadata、随物化落盘，此后没有"
+            "显式调用方可给任意格式合法的 id）。创建时随 metadata 持久化，此后没有"
             "修改路径；缺省 = 根会话（零字段）。只做格式卫生（同 session_id 规则）、"
             "**不校验父是否存在**（弱引用）；与 session_id 同时给出且字面相等"
             "（自指）→ 400。**收养路径忽略它**（resume 语义：既有会话的记录不被改写），"
@@ -188,7 +188,7 @@ class UpdateSessionRequest(BaseModel):
     title: str | None = Field(default=None, description="设置 session 名称")
     thinking: bool | None = Field(default=None, description="开关 thinking 模式")
     reasoning_effort: str | None = Field(
-        default=None, description=f"推理力度: {_EFFORT_VALUES}"
+        default=None, description=f"推理力度: {REASONING_EFFORT_VALUES}"
     )
     yolo: bool | None = Field(default=None, description="开关 yolo 模式")
     workspace: str | None = Field(default=None, description="切换工作目录路径")
@@ -398,34 +398,11 @@ class ContextStatsInfo(BaseModel):
     total_tokens: int = Field(description="当前上下文 token 总数")
 
 
-class SessionInfoResponse(BaseModel):
+class SessionInfoResponse(AgentConfigurationInfo):
     """GET /api/session/info 响应——session 运行时状态。"""
 
-    model: str = Field(description="当前模型名称（实际调用名）")
-    model_id: str | None = Field(
-        default=None,
-        description=(
-            "当前模型的引用词（∈ providers[].models 的 id；不可用时 None）。"
-            "前端的选择态 / 文案匹配以它为准。"
-        ),
-    )
-    provider_name: str | None = Field(
-        default=None,
-        description="当前模型的 provider 名（运行期事实；未取到时 None）",
-    )
-    model_display_name: str | None = Field(
-        default=None,
-        description="当前模型的展示名（未声明 / 空串 = None，前端回落 model）",
-    )
-    api_url: str = Field(description="API 基础 URL")
-    tools: list[str] = Field(description="已启用的工具名称列表")
+    template_name: str | None = Field(default=None, description="当前 agent 模板名")
     total_tokens: int = Field(description="当前上下文 token 总数")
-    context_window_tokens: int = Field(description="上下文窗口大小")
-    thinking: bool = Field(description="thinking 模式是否开启")
-    reasoning_effort: str | None = Field(
-        default=None, description=f"推理力度: {_EFFORT_VALUES}"
-    )
-    yolo: bool = Field(description="yolo 模式是否开启")
     session_name: str | None = Field(default=None, description="session 名称")
     workdir: str | None = Field(
         default=None,
@@ -456,8 +433,6 @@ class SessionInfoResponse(BaseModel):
         default="idle", description="运行时状态: inactive|idle|working|waiting"
     )
     context_stats: ContextStatsInfo = Field(description="上下文统计信息")
-    skills_info: str = Field(default="", description="已安装的 skills 信息")
-    system_prompt: str = Field(default="", description="完整系统提示词")
     tags: list[str] = Field(
         default_factory=list, description="会话标签（插入序；无标签为空列表）"
     )
@@ -643,9 +618,8 @@ class TagSessionResponse(BaseModel):
 class ArchiveResponse(BaseModel):
     """POST /api/session/archive 响应——设置归档状态的结果。
 
-    ``archived`` 是**操作后的真实状态**（不是请求意图）：空会话的归档是 no-op，
-    回执如实给 false。``changed`` 说明本次调用是否真的移动了会话（false = 幂等
-    no-op：归档已归档的 / 恢复未归档的 / 归档一个从未落盘的空会话）。
+    ``archived`` 是操作后的实际状态。``changed`` 说明会话是否移动过，重复操作和
+    尝试归档无标题、历史或标签的会话都返回 false。
     ``detail`` ∈ {archived, already archived, restored, not archived,
     nothing to archive}。
     """

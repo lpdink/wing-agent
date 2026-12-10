@@ -7,23 +7,51 @@ AgentTemplateManager: 从 Config.agents 解析模板列表，提供查询接口�
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from wing.common.logger import log
+from wing.common.utils import require_utf8
 from wing.config import (
     DEFAULT_CONTEXT_WINDOW_TOKENS,
     DEFAULT_KEEP_RECENT_TOKENS,
     AgentConfig,
     Config,
+    resolve_model_display_name,
 )
-from wing.context import Compactor
+from wing.context import Compactor, preview_context_prompts
+from wing.provider.base import configured_thinking
+from wing.provider.pool import peek_provider
 from wing.schema import Tool
-from wing.tool_registry import tool_registry
+from wing.tool_registry import index_tools_by_llm_name, tool_registry
+
+from .override import AgentOverride, REASONING_EFFORT_VALUES, validate_override_utf8
 
 if TYPE_CHECKING:
     from wing.agent import WingAgent
+
+
+@dataclass(frozen=True)
+class AgentConfiguration:
+    """用于展示的生效配置，可来自模板预览或在场 agent。"""
+
+    model: str
+    model_id: str | None
+    provider_name: str
+    model_display_name: str | None
+    api_url: str
+    thinking: bool
+    reasoning_effort: str | None
+    yolo: bool
+    tools: list[str]
+    context_window_tokens: int
+    keep_recent_tokens: int
+    system_prompt: str
+    skills_info: str
+    skills: list[str]
+    rules: list[str]
 
 
 class AgentTemplate(BaseModel):
@@ -170,6 +198,104 @@ class AgentTemplateManager:
     def get(self, name: str) -> AgentTemplate | None:
         """按名称查询模板，不存在返回 None。"""
         return self._templates.get(name)
+
+    def require(self, name: str | None) -> AgentTemplate:
+        """取指定模板，或在名称缺省时取默认模板。"""
+        if name is None:
+            return self.default
+        template = self.get(name)
+        if template is None:
+            raise ValueError(f"Agent 模板 '{name}' 不存在。可用模板: {self.all_names}")
+        return template
+
+    def resolve(
+        self,
+        config: Config,
+        name: str | None,
+        override: AgentOverride | None,
+        thinking: bool | None,
+        *,
+        workspace: str | None = None,
+    ) -> tuple[str, AgentConfiguration]:
+        """读出模板、覆盖与工作目录资源提供的创建前配置。"""
+        if workspace is not None:
+            require_utf8(workspace, field="workspace")
+        if name is not None:
+            require_utf8(name, field="template")
+        template = self.require(name)
+        override = override if override is not None else AgentOverride()
+        validate_override_utf8(override)
+        effort = override.effort
+        if effort is not None and effort not in REASONING_EFFORT_VALUES.split("|"):
+            raise ValueError(
+                f"invalid effort '{effort}', expected: {REASONING_EFFORT_VALUES}"
+            )
+
+        model = template.model
+        model_id = template.model_id
+        provider_name = template.provider_name
+        window = template.compactor.context_window_tokens
+        keep_recent = template.compactor.keep_recent_tokens
+        if override.model_id is not None:
+            ref = config.require_model(override.model_id)
+            model, model_id, provider_name = ref.name, ref.id, ref.provider_name
+            window = ref.spec.context_window_tokens
+            keep_recent = ref.spec.keep_recent_tokens
+
+        provider_config = config.get_provider(provider_name)
+        pooled = peek_provider(provider_name)
+        active_config = pooled.config if pooled is not None else provider_config
+        if thinking is None:
+            thinking = (
+                pooled.thinking
+                if pooled is not None
+                else configured_thinking(
+                    active_config.protocol, active_config.extra_body
+                )
+            )
+        if effort is None:
+            effort = active_config.reasoning_effort
+
+        override_tools = (
+            [tool_registry.require(ref) for ref in override.tools]
+            if override.tools is not None
+            else None
+        )
+        # 创建先绑定模板工具，再应用覆盖。
+        tools = index_tools_by_llm_name(template.resolved_tools)
+        if override_tools is not None:
+            tools = index_tools_by_llm_name(override_tools)
+
+        base_prompt = (
+            template.system_prompt
+            if override.system_prompt is None
+            else override.system_prompt
+        )
+        context = preview_context_prompts(
+            base_prompt,
+            override.append_system_prompt or "",
+            skills_patterns=template.skills_patterns,
+            rules_patterns=template.rules_patterns,
+            workspace=workspace,
+        )
+        yolo = template.yolo if override.yolo is None else override.yolo
+        return template.name, AgentConfiguration(
+            model=model,
+            model_id=model_id,
+            provider_name=provider_name,
+            model_display_name=resolve_model_display_name(provider_config, model),
+            api_url=getattr(pooled, "base_url", None) or active_config.api_url,
+            thinking=thinking,
+            reasoning_effort=effort,
+            yolo=config.yolo if yolo is None else yolo,
+            tools=sorted(tools),
+            context_window_tokens=window,
+            keep_recent_tokens=keep_recent,
+            system_prompt=context.system_prompt,
+            skills_info=context.skills_info,
+            skills=context.skills,
+            rules=context.rules,
+        )
 
     @property
     def default(self) -> AgentTemplate:

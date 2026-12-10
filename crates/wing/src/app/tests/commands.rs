@@ -207,12 +207,15 @@ fn test_model_command_opens_panel_instead_of_direct_switch() {
 // ── /model panel (4.7) ──────────────────────────────────────
 
 fn feed_models(app: &mut App, providers: Vec<wing_api_client::models::ProviderModels>) {
-    let session_id = app.session_id.clone();
+    let session_id = app.session_id().unwrap().to_owned();
     app.handle_fetch_result(crate::app::intent::FetchResult {
         session_id,
-        payload: crate::app::intent::FetchPayload::Models(
-            wing_api_client::models::ModelsResponse { providers },
-        ),
+        payload: crate::app::intent::FetchPayload::Directory {
+            client_id: String::new(),
+            directory: crate::app::intent::GatewayDirectory::Models(
+                wing_api_client::models::ModelsResponse { providers },
+            ),
+        },
     });
 }
 
@@ -438,8 +441,11 @@ fn fetched_commands_keep_wire_defaults_and_local_completions() {
     }))
     .unwrap();
     app.handle_fetch_result(FetchResult {
-        session_id: app.session_id.clone(),
-        payload: FetchPayload::Commands(response),
+        session_id: app.session_id().unwrap().to_owned(),
+        payload: FetchPayload::Directory {
+            client_id: String::new(),
+            directory: crate::app::intent::GatewayDirectory::Commands(response),
+        },
     });
     let cached: &[crate::protocol::CommandInfo] = &app.popup.cache.commands;
     assert_eq!(cached.len(), 1);
@@ -546,7 +552,7 @@ fn test_stale_fetch_results_are_discarded() {
     );
 
     app.handle_fetch_result(FetchResult {
-        session_id: app.session_id.clone(),
+        session_id: app.session_id().unwrap().to_owned(),
         payload: FetchPayload::Toast {
             message: "hello".into(),
             is_error: false,
@@ -580,7 +586,7 @@ fn feed_info_full(
     use wing_api_client::models::ContextStatsInfo;
     use wing_api_client::models::SessionInfoResponse;
 
-    let session_id = app.session_id.clone();
+    let session_id = app.session_id().unwrap().to_owned();
     app.handle_fetch_result(FetchResult {
         session_id,
         payload: FetchPayload::Info(Box::new(SessionInfoResponse {
@@ -588,10 +594,12 @@ fn feed_info_full(
             model_id: model_id.map(str::to_string),
             provider_name: provider_name.map(str::to_string),
             model_display_name: display_name.map(str::to_string),
+            template_name: None,
             api_url: "http://x".into(),
             tools: vec![],
             total_tokens: 0,
             context_window_tokens: 0,
+            keep_recent_tokens: 0,
             thinking: false,
             reasoning_effort: None,
             yolo: false,
@@ -604,6 +612,8 @@ fn feed_info_full(
                 total_tokens: 0,
             },
             skills_info: String::new(),
+            skills: vec![],
+            rules: vec![],
             system_prompt: String::new(),
             tags,
             tag_meta: Default::default(),
@@ -1280,7 +1290,7 @@ mod session_list {
     fn test_entering_puts_the_cursor_on_the_current_session_row() {
         // 当前会话是 boss 的一个子会话：进层后光标应当落在它那一行。
         let mut app = app();
-        app.session_id = "kid-07".into();
+        app.view = crate::app::draft::SessionView::session("kid-07".into());
         feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         app.update_popup_from_input();
@@ -1291,7 +1301,7 @@ mod session_list {
     #[test]
     fn test_the_current_session_marks_its_row_and_its_root_ancestor() {
         let mut app = app();
-        app.session_id = "kid-07".into();
+        app.view = crate::app::draft::SessionView::session("kid-07".into());
         feed(&mut app, subs_fixture());
         app.input.set_text("/ss");
         let rows = {
@@ -1994,8 +2004,7 @@ fn test_a_compaction_receipt_from_another_session_still_clears_the_block() {
 
 // ── /compact 的落地（`dispatch_compact`）──
 //
-// `execute_intent` 需要 `WingTerminal`，所以往返这一段抽成了独立函数
-// （同 `dispatch_send_message`）。这里直接驱动它：无连接、成功、409 三条路径。
+// 直接驱动压缩派发，验证无连接、成功和 409 三条回执路径。
 
 /// 一个只答 `/api/session/compact` 的极简 HTTP 服务：返回给定的状态码与响应体。
 async fn compact_endpoint(status: u16, body: &'static str) -> String {

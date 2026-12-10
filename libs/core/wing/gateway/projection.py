@@ -16,6 +16,7 @@ Setting API 的部分同理：``config.SettingNode`` → ``SettingNodeProto``、
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 from wing.config import ConfigProblem, SettingGroup, SettingNode
 from wing.config.document import SecretState as SecretStateDomain
@@ -27,6 +28,7 @@ from wing.gateway.protocol import (
     ContextStatsInfo,
     ReloadResponse,
     ReloadResultItem,
+    ResolvedAgent,
     SecretState as SecretStateProto,
     SessionInfoResponse,
     SettingChoice,
@@ -38,27 +40,66 @@ from wing.gateway.protocol import (
     WakeInfo,
 )
 from wing.runtime import SettingsApplyResult
-from wing.session import Session
+from wing.session import AgentConfiguration, Session
 from wing.system import ReloadResult
 from wing.wake import WakeTrigger
+
+
+def _project_agent_configuration(agent: AgentConfiguration) -> dict[str, Any]:
+    return {
+        "model": agent.model,
+        "model_id": agent.model_id,
+        "provider_name": agent.provider_name,
+        "model_display_name": agent.model_display_name,
+        "api_url": agent.api_url,
+        "thinking": agent.thinking,
+        "reasoning_effort": agent.reasoning_effort,
+        "yolo": agent.yolo,
+        "tools": agent.tools,
+        "context_window_tokens": agent.context_window_tokens,
+        "keep_recent_tokens": agent.keep_recent_tokens,
+        "system_prompt": agent.system_prompt,
+        "skills_info": agent.skills_info,
+        "skills": agent.skills,
+        "rules": agent.rules,
+    }
+
+
+def build_resolved_agent(
+    template_name: str, agent: AgentConfiguration
+) -> ResolvedAgent:
+    return ResolvedAgent(
+        template_name=template_name, **_project_agent_configuration(agent)
+    )
 
 
 def build_session_info(session: Session) -> SessionInfoResponse:
     """GET /api/session/info 响应——session 运行时状态快照。"""
     status = session.agent.get_status()
     cm = session.agent.context_manager
-    return SessionInfoResponse(
+    compactor = cm.compactor
+    skills, rules = cm.get_resource_declarations()
+    agent = AgentConfiguration(
         model=status["model"],
         model_id=session.model_id,
         provider_name=session.agent.provider_name,
         model_display_name=session.agent.model_display_name,
         api_url=status["api_url"],
-        tools=status["tools"],
-        total_tokens=status["total_tokens"],
-        context_window_tokens=status["context_window_tokens"],
         thinking=status["thinking"],
         reasoning_effort=status["reasoning_effort"],
         yolo=session.agent.yolo,
+        tools=status["tools"],
+        context_window_tokens=status["context_window_tokens"],
+        keep_recent_tokens=compactor.keep_recent_tokens if compactor else 0,
+        system_prompt=cm.system_prompt.content or "",
+        skills_info=cm.get_skills_info(),
+        skills=skills,
+        rules=rules,
+    )
+    return SessionInfoResponse(
+        **_project_agent_configuration(agent),
+        template_name=session.template_name,
+        total_tokens=status["total_tokens"],
         session_name=session.session_name,
         workdir=session.session_workspace,
         parent_session_id=session.parent_session_id,
@@ -69,8 +110,6 @@ def build_session_info(session: Session) -> SessionInfoResponse:
             message_count=status["message_count"],
             total_tokens=status["total_tokens"],
         ),
-        skills_info=cm.get_skills_info(),
-        system_prompt=cm.system_prompt.content or "",
         tags=session.tags,
         tag_meta=session.tag_meta,
         usage=session.usage,

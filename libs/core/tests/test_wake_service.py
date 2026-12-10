@@ -58,8 +58,6 @@ class FakePorts:
 
     def __init__(self) -> None:
         self.existing: set[str] = {CHILD, PARENT, OTHER, GRAND, GRAND2}
-        #: 登记唤醒时被要求「持久化」的会话（草稿就地物化）。
-        self.durable: list[str] = []
         self.archived: set[str] = set()
         self.running: set[str] = set()
         """还会再跑一轮的会话（正在跑 / 等回答 / 排队输入；不在表里 = 已静默或未加载）。"""
@@ -68,9 +66,6 @@ class FakePorts:
 
     def session_exists(self, session_id: str) -> bool:
         return session_id in self.existing
-
-    def ensure_durable(self, session_id: str) -> None:
-        self.durable.append(session_id)
 
     def is_archived(self, session_id: str) -> bool:
         return session_id in self.archived
@@ -264,24 +259,15 @@ class TestCreate:
         with pytest.raises(LookupError):
             _session_trigger(service, target_session_id="ghost")
 
-    def test_registration_makes_target_and_source_durable(
-        self, service: WakeService, ports
-    ) -> None:
-        """登记唤醒 = 持久性承诺：source 与 target 都要在盘上（草稿就地物化）。"""
-        _session_trigger(service)
-        assert ports.durable == [PARENT, CHILD], "target 先、source 后各承诺一次"
-
-    def test_an_invalid_request_does_not_materialize_anything(
-        self, service: WakeService, ports
-    ) -> None:
-        """校验不过的请求（非法 on_events / 自指）不在磁盘上留任何东西。"""
+    def test_invalid_requests_do_not_write_triggers(self, service: WakeService) -> None:
+        """非法 on_events 和自指登记都不写入触发器。"""
         with pytest.raises(ValueError):
             _session_trigger(service, on_events="done,error")
         with pytest.raises(ValueError):
             _session_trigger(
                 service, source_session_id=PARENT, target_session_id=PARENT
             )
-        assert ports.durable == []
+        assert service.list_triggers(include_finished=True) == []
 
     def test_timer_defaults(self, service: WakeService, clock: Clock) -> None:
         trigger = _timer_trigger(service)
@@ -450,11 +436,10 @@ class TestCycleGuard:
     """``cycle_guard=True``（`wing run` 目标为调用者自身）才防环；指向别的会话照单全收。"""
 
     def test_rejects_the_reverse_of_an_armed_subscription(
-        self, service: WakeService, ports: FakePorts
+        self, service: WakeService
     ) -> None:
         # 派发：child 收口叫醒 parent。子给父传消息时指向自己的反向登记必须被拒。
         _wake_edge(service, CHILD, PARENT)
-        durable_before = list(ports.durable)
         with pytest.raises(WakeCycleError, match="would loop them") as rejection:
             service.create(
                 kind="session",
@@ -464,9 +449,8 @@ class TestCycleGuard:
             )
         # 本次是新增边（没有既有反向订阅）：文案不带「仍武装」限定。
         assert "stays armed" not in str(rejection.value)
-        # 拒绝不落库、不物化草稿：库里只有派发那一条，物化记录没有增长。
+        # 库里只保留派发时登记的正向边。
         assert len(service.list_triggers(include_finished=True)) == 1
-        assert ports.durable == durable_before
 
     def test_explicit_creation_is_never_guarded(self, service: WakeService) -> None:
         # 明确意图（wing wake / watch / --notify-to）：反向边照建，环由静息判据兜底。

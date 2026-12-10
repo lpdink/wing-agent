@@ -37,6 +37,83 @@ _DEFAULT_AGENT_SKILL_TEMPLATE = """## {name}
 More detail in: "{dir}/SKILL.md" """
 
 
+@dataclass(frozen=True)
+class ContextResources:
+    rule_files: list["RuleFile"]
+    rules_prompt: str
+    rule_paths: list[str]
+    skills: dict[str, AgentSkill]
+    skills_prompt: str
+
+
+def load_context_resources(
+    skills_patterns: list[str],
+    rules_patterns: list[str],
+    workspace: Path | None,
+    *,
+    warn: bool = True,
+) -> ContextResources:
+    rule_files = load_rule_files(rules_patterns, workspace, warn=warn)
+    rules, rule_paths = rules_prompt(rule_files)
+    skills = load_all_skills(skills_patterns, workspace, warn=warn)
+    return ContextResources(
+        rule_files, rules, rule_paths, skills, build_skills_prompt(skills)
+    )
+
+
+@dataclass(frozen=True)
+class ContextPreview:
+    system_prompt: str
+    skills_info: str
+    skills: list[str]
+    rules: list[str]
+
+
+def resolve_resource_workspace(workspace: str | None) -> Path | None:
+    """预览和会话构造共用的相对资源路径基准。"""
+    return Path(workspace).resolve() if workspace else None
+
+
+def project_resource_declarations(
+    skills: dict[str, AgentSkill], rule_paths: list[str]
+) -> tuple[list[str], list[str]]:
+    """按加载顺序投影已读取的技能和规则。"""
+    return list(skills), list(rule_paths)
+
+
+def preview_context_prompts(
+    system_prompt: str,
+    appended: str,
+    *,
+    skills_patterns: list[str],
+    rules_patterns: list[str],
+    workspace: str | None,
+) -> ContextPreview:
+    """读取并渲染创建前的完整系统提示词及资源清单。"""
+    resources = load_context_resources(
+        skills_patterns,
+        rules_patterns,
+        resolve_resource_workspace(workspace),
+        warn=False,
+    )
+    skills, rules = project_resource_declarations(
+        resources.skills, resources.rule_paths
+    )
+    return ContextPreview(
+        system_prompt=render_system_prompt(
+            system_prompt,
+            append_prompt("", appended),
+            resources.rules_prompt,
+            resources.skills_prompt,
+        ),
+        skills_info=render_skills_info(
+            skills_patterns, resources.skills, rules_patterns, resources.rule_paths
+        ),
+        skills=skills,
+        rules=rules,
+    )
+
+
 def _resolve_patterns(patterns: list[str], workspace: Path | None) -> list[str]:
     """将 glob patterns 解析为实际路径列表。
 
@@ -52,6 +129,16 @@ def _resolve_patterns(patterns: list[str], workspace: Path | None) -> list[str]:
         else:
             resolved.append(expanded)
     return resolved
+
+
+def render_system_prompt(base: str, appended: str, rules: str, skills: str) -> str:
+    """按模型请求的顺序拼接非空提示词片段。"""
+    return "\n\n".join(part for part in (base, appended, rules, skills) if part)
+
+
+def append_prompt(current: str, text: str) -> str:
+    """追加前规整新片段，保持已记录的内容原样。"""
+    return "\n".join(part for part in (current, text.strip()) if part)
 
 
 def rules_prompt(files: list["RuleFile"]) -> tuple[str, list[str]]:
@@ -83,7 +170,7 @@ class RuleFile:
 
 
 def load_rule_files(
-    rules_patterns: list[str], workspace: Path | None
+    rules_patterns: list[str], workspace: Path | None, *, warn: bool = True
 ) -> list[RuleFile]:
     """按加载顺序返回所有成功读取的 rules 文件（含加载时刻的 mtime / size）。
 
@@ -99,7 +186,8 @@ def load_rule_files(
             try:
                 content = Path(file_path).read_text(encoding="utf-8")
             except Exception as e:
-                log.warning(f"Failed to read rules file {file_path}: {e}")
+                if warn:
+                    log.warning(f"Failed to read rules file {file_path}: {e}")
                 continue
             mtime, size = _file_facts(file_path)
             files.append(
@@ -142,7 +230,7 @@ def _file_facts(path: str) -> tuple[str | None, int | None]:
 
 
 def load_all_skills(
-    skills_patterns: list[str], workspace: Path | None
+    skills_patterns: list[str], workspace: Path | None, *, warn: bool = True
 ) -> dict[str, AgentSkill]:
     """从所有 skills glob patterns 加载技能。
 
@@ -165,15 +253,16 @@ def load_all_skills(
                 continue
 
             skill_dir = skill_md.parent
-            skill = _parse_skill(skill_dir, skill_md)
+            skill = _parse_skill(skill_dir, skill_md, warn=warn)
             if skill is None:
                 continue
 
             if skill.name in seen_names:
-                log.warning(
-                    f"Skill '{skill.name}' already loaded from {seen_names[skill.name]}, "
-                    f"skipping duplicate in {skill_dir}"
-                )
+                if warn:
+                    log.warning(
+                        f"Skill '{skill.name}' already loaded from {seen_names[skill.name]}, "
+                        f"skipping duplicate in {skill_dir}"
+                    )
                 continue
 
             seen_names[skill.name] = str(skill_dir)
@@ -182,12 +271,17 @@ def load_all_skills(
     return all_skills
 
 
-def _parse_skill(skill_dir: Path, skill_md: Path | None = None) -> AgentSkill | None:
+def _parse_skill(
+    skill_dir: Path, skill_md: Path | None = None, *, warn: bool = True
+) -> AgentSkill | None:
     """解析单个 skill 目录的 SKILL.md 文件。"""
     if skill_md is None:
         skill_md = skill_dir / "SKILL.md"
     if not skill_md.is_file():
-        log.warning(f"The skill directory '{skill_dir}' must include a SKILL.md file.")
+        if warn:
+            log.warning(
+                f"The skill directory '{skill_dir}' must include a SKILL.md file."
+            )
         return None
 
     try:
@@ -198,10 +292,11 @@ def _parse_skill(skill_dir: Path, skill_md: Path | None = None) -> AgentSkill | 
         description = post.get("description")
 
         if not name or not description:
-            log.warning(
-                f"The SKILL.md in '{skill_dir}' must have YAML Front Matter "
-                "with 'name' and 'description' fields."
-            )
+            if warn:
+                log.warning(
+                    f"The SKILL.md in '{skill_dir}' must have YAML Front Matter "
+                    "with 'name' and 'description' fields."
+                )
             return None
 
         return AgentSkill(
@@ -210,7 +305,8 @@ def _parse_skill(skill_dir: Path, skill_md: Path | None = None) -> AgentSkill | 
             dir=str(skill_dir),
         )
     except Exception as e:
-        log.warning(f"Failed to parse SKILL.md in '{skill_dir}': {e}")
+        if warn:
+            log.warning(f"Failed to parse SKILL.md in '{skill_dir}': {e}")
         return None
 
 

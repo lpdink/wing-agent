@@ -13,11 +13,9 @@ from wing.chain import TrackedList
 from wing.common.logger import log
 from wing.provider.base import ModelProvider
 from wing.schema import (
-    AgentSkill,
     CacheObservation,
     CachePart,
     CacheProbe,
-    CacheSource,
     ChainNode,
     LLMResponse,
     LLMUsage,
@@ -45,13 +43,13 @@ from .compaction import (
     resolve_context_tokens,
 )
 from .resources import (
-    RuleFile,
-    build_skills_prompt,
+    append_prompt,
     collect_skill_sources,
-    load_all_skills,
-    load_rule_files,
+    load_context_resources,
+    project_resource_declarations,
     render_skills_info,
-    rules_prompt,
+    render_system_prompt,
+    resolve_resource_workspace,
     skill_block,
 )
 
@@ -111,25 +109,12 @@ class ContextManager:
         self._session_id = session_id
         self._messages = messages
         self.on_history_refresh: Callable[[], None] | None = None
-        self._workspace = Path(workspace).resolve() if workspace else None
+        self._workspace = resolve_resource_workspace(workspace)
 
         self._skills_patterns = skills_patterns or []
         self._rules_patterns = rules_patterns or []
 
-        # _rules_files：实际匹配并成功读取的规则文件路径（load_rule_files 的投影）
-        # _rule_files 同时保存内容与加载时刻的文件事实（缓存账本的 `src`）。
-        self._rule_files: list[RuleFile] = load_rule_files(
-            self._rules_patterns, self._workspace
-        )
-        self._rules_prompt, self._rules_files = rules_prompt(self._rule_files)
-        self._skills_cache: dict[str, AgentSkill] = load_all_skills(
-            self._skills_patterns, self._workspace
-        )
-        self._skills_prompt = build_skills_prompt(self._skills_cache)
-        # skills 的 `src`（path/mtime/size）加载时采集一次，热路径不再 stat。
-        self._skill_sources: dict[str, CacheSource] = collect_skill_sources(
-            self._skills_cache
-        )
+        self._load_resources()
         # 会话级持久状态（metadata.append_system_prompt）：Session 构造时恢复、
         # create/update 后落盘——丢失会让系统提示词变化，碎掉 KV cache 前缀。
         self.append_system_prompt: str = ""
@@ -193,16 +178,15 @@ class ContextManager:
     @property
     def system_prompt(self) -> Message:
         """构造完整系统提示词，按顺序拼接：system_prompt + append + rules + skills"""
-        parts = []
-        if self.setin_system_prompt:
-            parts.append(self.setin_system_prompt)
-        if self.append_system_prompt:
-            parts.append(self.append_system_prompt)
-        if self._rules_prompt:
-            parts.append(self._rules_prompt)
-        if self._skills_prompt:
-            parts.append(self._skills_prompt)
-        return Message(role="system", content="\n\n".join(parts))
+        return Message(
+            role="system",
+            content=render_system_prompt(
+                self.setin_system_prompt,
+                self.append_system_prompt,
+                self._rules_prompt,
+                self._skills_prompt,
+            ),
+        )
 
     def append_to_system_prompt(self, text: str) -> None:
         """追加系统提示词片段——append_system_prompt 的唯一写入入口。
@@ -215,13 +199,7 @@ class ContextManager:
         直接把持久化值写回 `append_system_prompt`）——还原必须逐字节，不能再
         规整一次，否则落盘值与请求前缀会漂移。新增写入入口请同样走本方法。
         """
-        stripped = text.strip()
-        if not stripped:
-            return
-        if self.append_system_prompt:
-            self.append_system_prompt = f"{self.append_system_prompt}\n{stripped}"
-        else:
-            self.append_system_prompt = stripped
+        self.append_system_prompt = append_prompt(self.append_system_prompt, text)
 
     # ── 工具声明集管理 ─────────────────────────────
 
@@ -311,10 +289,18 @@ class ContextManager:
 
     def reload_skills_and_rules(self) -> None:
         """重新加载 skills 和 rules，用于 /reload 命令。"""
-        self._rule_files = load_rule_files(self._rules_patterns, self._workspace)
-        self._rules_prompt, self._rules_files = rules_prompt(self._rule_files)
-        self._skills_cache = load_all_skills(self._skills_patterns, self._workspace)
-        self._skills_prompt = build_skills_prompt(self._skills_cache)
+        self._load_resources()
+
+    def _load_resources(self) -> None:
+        resources = load_context_resources(
+            self._skills_patterns, self._rules_patterns, self._workspace
+        )
+        self._rule_files = resources.rule_files
+        self._rules_prompt = resources.rules_prompt
+        self._rules_files = resources.rule_paths
+        self._skills_cache = resources.skills
+        self._skills_prompt = resources.skills_prompt
+        # skills 的 `src`（path/mtime/size）加载时采集一次，热路径不再 stat。
         self._skill_sources = collect_skill_sources(self._skills_cache)
 
     # ── 缓存账本（探针只观察，绝不改写请求）─────────
@@ -437,6 +423,10 @@ class ContextManager:
             prompt=usage.prompt_tokens,
             cached=usage.cached_tokens,
         )
+
+    def get_resource_declarations(self) -> tuple[list[str], list[str]]:
+        """返回已加载的技能名称与规则文件路径。"""
+        return project_resource_declarations(self._skills_cache, self._rules_files)
 
     def get_skills_info(self) -> str:
         """返回 skills/rules 信息，用于 /skills 命令显示。"""

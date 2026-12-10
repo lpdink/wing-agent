@@ -1,13 +1,13 @@
 """会话生命周期的边角：血缘只写一次、终端按 metadata 找 workspace、
-压缩在飞时不可逐出、唤醒登记会物化它的目标。
+压缩在飞时不可逐出、唤醒登记可指向空会话。
 
 被守的语义（session/manager.py + gateway/terminal/routes.py + wake/service.py）：
 
-- **create-or-adopt 收养内存里的草稿**时忽略 ``parent_session_id``（血缘写一次），
+- **create-or-adopt 收养已创建的空会话**时忽略 ``parent_session_id``（血缘写一次），
   回执里的血缘是**首次创建**的那个值；
 - **终端**为未加载（被逐出 / 冷）会话解析 workspace 时只读 metadata，不水合；
 - **手动压缩在飞**是会话级独占操作：逐出被拒（409，原因是 ``compacting``）；
-- **唤醒触发器登记即持久性承诺**：给草稿登记会就地物化它（触发器跨重启，目标也必须跨重启）。
+- **唤醒登记**可引用已创建的空会话，登记时会话元数据保持原样。
 """
 
 from __future__ import annotations
@@ -38,23 +38,23 @@ async def _poll(
 
 
 @pytest.mark.timeout(120)
-async def test_adopting_a_draft_keeps_the_first_lineage(probe: Probe) -> None:
-    """同一 id 二次 create（收养内存草稿）忽略新的 parent_session_id。"""
+async def test_adopting_an_empty_session_keeps_the_first_lineage(probe: Probe) -> None:
+    """同一 id 二次 create（收养空会话）忽略新的 parent_session_id。"""
     http = probe.driver_required.http
     created = await http.request(
         "POST",
         "/api/session/create",
-        body={"session_id": "draft-with-lineage", "parent_session_id": "creator-a"},
+        body={"session_id": "empty-with-lineage", "parent_session_id": "creator-a"},
     )
     assert created["parent_session_id"] == "creator-a", created
 
-    # 再次 create 会收养内存里的草稿，保留首次创建的血缘。
+    # 再次 create 会收养已创建的空会话，保留首次创建的血缘。
     adopted = await http.request(
         "POST",
         "/api/session/create",
-        body={"session_id": "draft-with-lineage", "parent_session_id": "creator-b"},
+        body={"session_id": "empty-with-lineage", "parent_session_id": "creator-b"},
     )
-    assert adopted["session_id"] == "draft-with-lineage", adopted
+    assert adopted["session_id"] == "empty-with-lineage", adopted
     assert adopted["parent_session_id"] == "creator-a", adopted
 
 
@@ -138,20 +138,21 @@ async def test_release_is_refused_while_a_manual_compact_is_in_flight(
 
 
 @pytest.mark.timeout(120)
-async def test_registering_a_wake_materializes_its_draft_target(probe: Probe) -> None:
-    """触发器要跨重启 ⇒ 目标会话也必须跨重启：给草稿登记唤醒会就地物化它。"""
+async def test_registering_a_wake_leaves_session_metadata_intact(probe: Probe) -> None:
+    """定时唤醒可以登记到空会话，元数据保持原样。"""
     http = probe.driver_required.http
     created = await http.request(
-        "POST", "/api/session/create", body={"session_id": "draft-wake"}
+        "POST", "/api/session/create", body={"session_id": "empty-wake"}
     )
-    assert created["session_id"] == "draft-wake"
-    assert not (probe.env.session_dir("draft-wake") / "metadata.json").exists()
+    assert created["session_id"] == "empty-wake"
+    metadata = probe.env.session_dir("empty-wake") / "metadata.json"
+    before = metadata.read_bytes()
 
     wake = await http.create_wake(
         kind="timer",
-        target_session_id="draft-wake",
+        target_session_id="empty-wake",
         spec="in:1h",
         prompt="wake up please",
     )
-    assert wake["wake"]["target_session_id"] == "draft-wake", wake
-    assert (probe.env.session_dir("draft-wake") / "metadata.json").is_file()
+    assert wake["wake"]["target_session_id"] == "empty-wake", wake
+    assert metadata.read_bytes() == before

@@ -451,7 +451,7 @@ fn a_compression_result_survives_a_session_switch() {
     let (target, queued, _) = take_compression(&mut app);
 
     // 会话换了（压缩还在飞）。
-    app.session_id = "another-session".into();
+    app.view = crate::app::draft::SessionView::session("another-session".into());
     let compressed = compress(&queued, &options).expect("compress");
     app.handle_fetch_result(crate::app::intent::FetchResult {
         session_id: "test-session".into(),
@@ -695,9 +695,7 @@ fn a_settled_image_does_not_block_enter() {
 
 /// runner 的阻塞池那一跳：`compress_clipboard_image` 在真 tokio 运行时里把一张 PNG
 /// 变成 JPEG 产物，错误面转成给 toast 的一句话。
-///
-/// 直接驱动抽出来的函数而不是 `execute_intent`：后者需要 `WingTerminal`（真实
-/// stdout），单测造不出来（同 `deliver_user_message` 的抽取理由）。
+
 #[tokio::test]
 async fn the_runner_compresses_on_the_blocking_pool() {
     let mut app = test_app();
@@ -797,7 +795,7 @@ fn local_paste_empty_and_failure_speak_up() {
 #[test]
 fn local_paste_result_survives_a_session_switch() {
     let mut app = test_app();
-    app.session_id = "another-session".into();
+    app.view = crate::app::draft::SessionView::session("another-session".into());
     app.handle_fetch_result(crate::app::intent::FetchResult {
         session_id: "test-session".into(),
         payload: crate::app::intent::FetchPayload::ClipboardPaste(Ok(PasteOutcome::Text(

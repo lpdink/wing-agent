@@ -27,9 +27,10 @@ from .override import AgentOverride
 from .reaper import SessionReaper
 from .session import Session, serialize_message, tool_refs
 from .tags import TagMutation
-from .template import AgentTemplate, AgentTemplateManager
+from .template import AgentConfiguration, AgentTemplate, AgentTemplateManager
 
 __all__ = [
+    "AgentConfiguration",
     "AgentOverride",
     "AgentTemplate",
     "AgentTemplateManager",

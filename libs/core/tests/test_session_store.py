@@ -483,10 +483,23 @@ class TestListSummaries:
         with pytest.raises(ValueError, match="invalid session id"):
             list(store.read_summaries_for_ids({".."}))
 
-    def test_requires_messages_or_tags(self, store: SessionStore):
-        # 只有 metadata（不带标签）又没有消息 → 不列出
-        store.save_metadata(_sid("meta-only"), SessionMetadata(session_name="x"))
+    def test_empty_sessions_are_enumerated_but_need_a_title_or_tag_to_list(
+        self, store: SessionStore
+    ) -> None:
+        sid = _sid("meta-only")
+        unused = _sid("unwritten")
+        store.claim_session_id(unused)
+        store.open_log(unused)
+        store.save_metadata(sid, SessionMetadata(template_name="default"))
+        assert list(store.iter_session_ids()) == [sid]
         assert store.list_summaries() == []
+
+        store.save_metadata(sid, SessionMetadata(session_name="x"))
+        (summary,) = store.list_summaries()
+        assert summary.id == sid
+        assert summary.metadata.session_name == "x"
+        assert summary.first_user_message is None
+        assert list(store.read_summaries_for_ids({sid})) == [summary]
 
     def test_tagged_session_without_messages_is_listed(self, store: SessionStore):
         """带标签的会话即使还没有首条消息也列出（"创建即打标"的窗口期可查）。"""

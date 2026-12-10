@@ -22,7 +22,6 @@ from wing.schema import LLMUsage, ToolCall
 from wing.session.manager import SessionManager
 from wing.session.usage import UsageTracker
 from wing.store import FileSessionStore, SessionStore, SessionUsage
-from _support import materialize
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
@@ -163,7 +162,7 @@ def runtime():
 
 @pytest.mark.asyncio
 async def test_session_records_usage_from_live_events(runtime):
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
     sink = session.agent.sink
     tc = ToolCall(id="c1", name="Bash", arguments={})
 
@@ -204,7 +203,7 @@ async def test_session_records_usage_from_live_events(runtime):
 
 @pytest.mark.asyncio
 async def test_usage_survives_resume_and_keeps_counting(runtime):
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
     sid = session.session_id
     session.agent.sink.llm_metrics(
         LLMUsage(prompt_tokens=10, completion_tokens=4, cached_tokens=2),
@@ -235,7 +234,7 @@ async def test_usage_survives_resume_and_keeps_counting(runtime):
 
 @pytest.mark.asyncio
 async def test_aclose_flushes_mid_turn_accumulation(runtime):
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
     session.agent.sink.llm_metrics(
         LLMUsage(prompt_tokens=8, completion_tokens=2, cached_tokens=0),
         duration_ms=11,
@@ -251,7 +250,7 @@ async def test_aclose_flushes_mid_turn_accumulation(runtime):
 @pytest.mark.asyncio
 async def test_manager_flush_usage_covers_a_running_turn(runtime):
     """进程退出前的落盘点：回合未收尾的累计也不丢。"""
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
     session.agent.sink.user_message_accepted("hi", "r1")
 
     runtime.sm.flush_usage()
@@ -262,8 +261,8 @@ async def test_manager_flush_usage_covers_a_running_turn(runtime):
 
 @pytest.mark.asyncio
 async def test_events_of_other_sessions_are_ignored(runtime):
-    first = materialize(runtime.create_session())
-    second = materialize(runtime.create_session())
+    first = runtime.create_session()
+    second = runtime.create_session()
 
     event = LLMCallMetricsEvent(
         session_id=first.session_id,
@@ -282,7 +281,7 @@ async def test_events_of_other_sessions_are_ignored(runtime):
 
 @pytest.mark.asyncio
 async def test_session_info_projection_carries_usage(runtime):
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
     session.agent.sink.llm_metrics(
         LLMUsage(prompt_tokens=20, completion_tokens=5, cached_tokens=10),
         duration_ms=100,
@@ -309,7 +308,7 @@ async def test_persist_failure_keeps_the_live_ledger(
     runtime, monkeypatch, wing_warnings
 ):
     """盘写失败只降级：live 账本照常读数，warning 留痕，turn 不被打断。"""
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
 
     def _boom(*args, **kwargs):
         raise OSError("disk full")
@@ -328,7 +327,7 @@ async def test_persist_failure_keeps_the_live_ledger(
 
 @pytest.mark.asyncio
 async def test_failed_resume_stays_out_of_the_working_set(runtime):
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
     sid = session.session_id
     session.set_title("usage-test")
     assert runtime.sm.evict(sid, reason="test")
@@ -345,7 +344,7 @@ async def test_failed_resume_stays_out_of_the_working_set(runtime):
 
 @pytest.mark.asyncio
 async def test_evicted_session_ignores_events_during_teardown(runtime):
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
     sid = session.session_id
     assert runtime.sm.evict(sid, reason="test")
     try:
@@ -357,7 +356,7 @@ async def test_evicted_session_ignores_events_during_teardown(runtime):
 
 @pytest.mark.asyncio
 async def test_retained_resumed_session_keeps_accounting(runtime, tmp_path):
-    original = materialize(runtime.create_session())
+    original = runtime.create_session()
     original.set_title("standalone resume")
     sid = original.session_id
     assert runtime.sm.evict(sid, reason="test")
@@ -379,7 +378,7 @@ async def test_unexecuted_tool_calls_are_not_counted(runtime):
     """参数非法 / 未知工具的短路没有真正执行：不计 tool_calls、不计时长。"""
     from wing.agent.tool_executor import ToolExecutor
 
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
     executor = ToolExecutor(session.agent.sink)
     executor.set_tools({})
 
@@ -398,7 +397,7 @@ async def test_unexecuted_tool_calls_are_not_counted(runtime):
 @pytest.mark.asyncio
 async def test_closed_session_ignores_late_events(runtime):
     """直接关闭的会话即使还在工作集里，也忽略迟到的记账事件。"""
-    session = materialize(runtime.create_session())
+    session = runtime.create_session()
     await session.aclose()
 
     event_bus.emit(
