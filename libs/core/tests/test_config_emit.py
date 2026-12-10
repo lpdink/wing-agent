@@ -900,3 +900,9 @@ def test_emitter_works_on_a_hand_made_catalog() -> None:
     assert yaml.safe_load(text) == {"nested": {"flag": False}, "items": ["x"]}
     assert "# title: hi" in text
     assert "# 标题" not in text
+
+
+def test_empty_typed_map_is_emitted_as_an_empty_object(catalog):
+    text = emit_config_yaml({"fleet": {"hosts": {}}}, catalog)
+    assert yaml.safe_load(text)["fleet"]["hosts"] == {}
+    assert "hosts: {}" in text

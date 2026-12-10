@@ -4,8 +4,11 @@ from dataclasses import dataclass, field
 import httpx
 import pytest
 
-from wing.config import FleetConfig, FleetHostConfig, build_catalog
+from pydantic import BaseModel
+
+from wing.config import S, ApplyScope, FleetConfig, FleetHostConfig, build_catalog
 from wing.config.document import (
+    changed_paths,
     node_at_path,
     SparseDocument,
     mask_secrets,
@@ -96,6 +99,54 @@ def test_fleet_settings_map_value_paths():
         assert node.secret == (kind == "secret")
     assert node_at_path(catalog, 'fleet.hosts["dev.one"].nope') is None
     assert node_at_path(catalog, "fleet.hosts[0].port") is None
+
+
+def test_map_path_validation_and_sparse_diffs():
+    catalog = build_catalog()
+    for invalid in (
+        r'fleet.hosts["dev\q"].port',
+        'fleet["enabled"]',
+        "providers[0].extra_body.some_key",
+    ):
+        assert node_at_path(catalog, invalid) is None
+    old = SparseDocument(
+        {"fleet": {"hosts": {"dev.one": {"port": 3200}, "dev": {"user": "alice"}}}}
+    )
+    new = SparseDocument(
+        {
+            "fleet": {
+                "hosts": {"dev.one": {"port": 3201}, "new": {"hostname": "dev.test"}}
+            }
+        }
+    )
+    assert changed_paths(old, new, catalog) == [
+        "fleet.hosts.dev.user",
+        'fleet.hosts["dev.one"].port',
+        "fleet.hosts.new.hostname",
+    ]
+    invalid_map = SparseDocument({"fleet": {"hosts": []}})
+    assert changed_paths(old, invalid_map, catalog) == ["fleet.hosts"]
+    assert changed_paths(invalid_map, invalid_map, catalog) == []
+
+
+def test_nested_map_catalog_builds_its_value_template():
+    class Nested(BaseModel):
+        aliases: dict[str, dict[str, FleetHostConfig]] = S(
+            doc="Grouped hosts",
+            apply=ApplyScope.HOT,
+            default_factory=dict,
+        )
+
+    [outer] = build_catalog(Nested).children
+    inner = outer.element
+    assert inner is not None and inner.kind == "map"
+    assert inner.element is not None
+    assert [field.key for field in inner.element.children] == [
+        "hostname",
+        "user",
+        "port",
+        "api_key",
+    ]
 
 
 def test_fleet_settings_map_masks_and_restores_keys_by_alias():
@@ -259,3 +310,151 @@ async def test_ssh_retries_a_loopback_bind_collision(tmp_path, monkeypatch):
         "127.0.0.1:11221:127.0.0.1:32523",
         "127.0.0.1:11222:127.0.0.1:32523",
     ]
+
+
+def test_ssh_discovery_ignores_unreadable_or_malformed_includes(
+    tmp_path, monkeypatch, wing_warnings
+):
+    config = tmp_path / "config"
+    (tmp_path / "as-directory").mkdir()
+    monkeypatch.delenv("FLEET_MISSING_TEST_INCLUDE", raising=False)
+    config.write_text(
+        '# comment\nInclude "${FLEET_MISSING_TEST_INCLUDE}"\n'
+        'Include as-directory\nInclude missing-file\nHost "unterminated\n'
+        "Match final\n User late-user\n"
+        "Host dev\n HostName dev.example\n User builder\n"
+    )
+    [dev] = discover_hosts(config, FleetConfig())
+    assert (dev.alias, dev.hostname, dev.user) == ("dev", "dev.example", "builder")
+    assert discover_hosts(tmp_path / "absent", FleetConfig()) == []
+    assert any("as-directory" in message for message in wing_warnings)
+    assert not any("missing-file" in message for message in wing_warnings)
+
+
+@pytest.fixture
+def fleet_probe(tmp_path, monkeypatch):
+    path = tmp_path / "config"
+    path.write_text("Host dev\n HostName dev.example\n")
+    client = httpx.AsyncClient
+
+    def run(handler, tunnel):
+        async def open_tunnel(host, timeout):
+            assert host.alias == "dev"
+            return tunnel
+
+        monkeypatch.setattr(
+            supervisor_module.httpx,
+            "AsyncClient",
+            lambda **kwargs: client(transport=httpx.MockTransport(handler), **kwargs),
+        )
+        return FleetSupervisor(tunnel_factory=open_tunnel, ssh_config=path)
+
+    return run
+
+
+def _healthy_report():
+    return httpx.Response(
+        200,
+        json={
+            "service": "wing-gateway",
+            "status": "ok",
+            "version": "test",
+            "commit": None,
+            "uptime": 1,
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "valid_health, expected_error",
+    [
+        (False, "SSH forwarded port did not report Gateway health"),
+        (True, "SSH tunnel disconnected"),
+    ],
+)
+async def test_supervisor_rejects_wrong_service_or_tunnel_that_died_during_probe(
+    fleet_probe, valid_health, expected_error
+):
+    exit_observed = asyncio.Event()
+
+    class ObservedExit(FakeTunnel):
+        async def wait(self):
+            await super().wait()
+            exit_observed.set()
+
+    tunnel = ObservedExit(43123)
+
+    async def report(request):
+        if not valid_health:
+            return httpx.Response(
+                200, json={"service": "different-service", "status": "ok"}
+            )
+        tunnel.dead.set()
+        await exit_observed.wait()
+        return _healthy_report()
+
+    fleet = fleet_probe(report, tunnel)
+    await fleet.start(FleetConfig())
+    try:
+        async with asyncio.timeout(2):
+            await tunnel.closed.wait()
+        [host] = fleet.hosts()
+        assert (host.status, host.error, host.health) == (
+            "offline",
+            expected_error,
+            None,
+        )
+    finally:
+        await fleet.stop()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_reprobes_at_new_interval_and_joins_cleanup_on_shutdown(
+    fleet_probe,
+):
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    probed = asyncio.Event()
+
+    class SlowClose(FakeTunnel):
+        async def aclose(self):
+            closing.set()
+            await release.wait()
+            await super().aclose()
+
+    def report(request):
+        probed.set()
+        return _healthy_report()
+
+    tunnel = SlowClose(43123)
+    config = FleetConfig()
+    fleet = fleet_probe(report, tunnel)
+    await fleet.start(config)
+    try:
+        async with asyncio.timeout(2):
+            await fleet.refresh(config)
+            _, connection = fleet.target("dev")
+            assert connection is not None
+            probed.clear()
+            await fleet.reconcile(
+                config.model_copy(update={"probe_interval_seconds": 20})
+            )
+            await probed.wait()
+            assert fleet.target("dev")[1] is connection
+            fleet.lost("unregistered", connection)
+            assert fleet.target("dev")[1] is connection
+            fleet.lost("dev", connection)
+            assert fleet.target("dev") == (True, None)
+            await closing.wait()
+            stopping = asyncio.create_task(fleet.stop())
+            while fleet.target("dev")[0]:
+                await asyncio.sleep(0)
+            assert not stopping.done()
+            release.set()
+            await stopping
+            assert tunnel.closed.is_set()
+            assert connection.client.is_closed
+    finally:
+        release.set()
+        await fleet.stop()

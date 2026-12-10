@@ -14,7 +14,7 @@ import contextlib
 import hashlib
 from collections.abc import Generator, Iterator
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import yaml
@@ -388,6 +388,50 @@ class TestSettingsSet:
         assert response.json()["ok"], response.text
         assert observed == [("fleet", False), ("broadcast", ["fleet.enabled"])]
 
+    def test_fleet_host_fields_validate_diff_and_roundtrip(self, tmp_path, monkeypatch):
+        text = (
+            VALID_YAML
+            + """
+fleet:
+  enabled: false
+  hosts:
+    dev.one:
+      port: 4321
+      api_key: secret-test-value
+      future: {flag: true}
+    stage: {user: builder}
+"""
+        )
+        with _gateway(tmp_path, monkeypatch, text=text) as (client, config_path, _):
+            original = config_path.read_bytes()
+            values, fingerprint = _get_doc(client)
+            hosts = values["fleet"]["hosts"]
+            assert hosts["dev.one"] == {"port": 4321, "api_key": None}
+            hosts["dev.one"]["port"] = 0
+            invalid = client.post(
+                "/api/settings/set", json={"base": fingerprint, "document": values}
+            ).json()
+            assert invalid["ok"] is False
+            assert [problem["path"] for problem in invalid["problems"]] == [
+                'fleet.hosts["dev.one"].port'
+            ]
+            assert config_path.read_bytes() == original
+
+            hosts["dev.one"]["port"] = 4322
+            saved = client.post(
+                "/api/settings/set", json={"base": fingerprint, "document": values}
+            ).json()
+            assert saved["ok"] is True
+            assert saved["changed"] == ['fleet.hosts["dev.one"].port']
+            assert saved["restart_required"] == []
+            assert yaml.safe_load(config_path.read_text())["fleet"]["hosts"][
+                "dev.one"
+            ] == {
+                "port": 4322,
+                "api_key": "secret-test-value",
+                "future": {"flag": True},
+            }
+
     def test_set_reports_restart_required_for_leaves(self, gateway):
         client, _, _ = gateway
         values, fingerprint = _get_doc(client)
@@ -725,6 +769,45 @@ class TestReloadSystemContract:
         # 既有五项的 ok 与顺序都不许变
         assert [item["ok"] for item in body["results"][:5]] == [True] * 5
         assert body["results"][3]["detail"] == "rebuilt 1 provider(s)"
+
+    def test_fleet_uses_new_config_on_setup_repair_and_reports_failure(
+        self, tmp_path, monkeypatch
+    ):
+        from wing.gateway.server import GatewayServer
+
+        monkeypatch.setenv("WING_HOME", str(tmp_path))
+        config_path = tmp_path / "core" / "config.yaml"
+        config_path.parent.mkdir()
+        config_path.write_text("providers: [")
+        reset_config()
+        server = GatewayServer()
+        with TestClient(server._app, client=("127.0.0.1", 12345)) as client:
+            assert client.post("/api/fleet/refresh").status_code == 503
+            values = yaml.safe_load(VALID_YAML)
+            values["fleet"] = {"enabled": False, "remote_port": 7011}
+            with patch.object(
+                server.fleet,
+                "reconcile",
+                new=AsyncMock(side_effect=RuntimeError("test fleet failure")),
+            ) as reconcile:
+                response = client.post("/api/settings/set", json={"document": values})
+            assert response.status_code == 200
+            saved = response.json()
+            assert saved["ok"] and saved["setup_mode_exited"]
+            assert saved["reload"]["ok"] is False
+            assert saved["reload"]["results"][-1] == {
+                "name": "fleet",
+                "ok": False,
+                "detail": "test fleet failure",
+            }
+            reconcile.assert_awaited_once()
+            assert reconcile.await_args is not None
+            assert reconcile.await_args.args[0].remote_port == 7011
+            with patch.object(server.fleet, "refresh", new=AsyncMock()) as refresh:
+                result = client.post("/api/fleet/refresh")
+            assert result.status_code == 200
+            assert [host["alias"] for host in result.json()["hosts"]] == ["local"]
+            refresh.assert_awaited_once_with(reconcile.await_args.args[0])
 
 
 # ============================================================
