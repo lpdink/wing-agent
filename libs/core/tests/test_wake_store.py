@@ -173,6 +173,34 @@ class TestQueries:
             ("b", "parent")
         ]
 
+    def test_active_session_edges_include_ask_subscriptions(
+        self, store: WakeStore
+    ) -> None:
+        """防环判据的输入图：**所有** active 会话订阅（ask 常驻订阅也进图）。
+
+        与 ``active_done_edges`` 的差异是刻意的：任何一次投递都可能让 target 再跑
+        一轮。timer / 已终结的行 / 没有 source 的脏行仍然不进图。
+        """
+        _insert(store, source_session_id="both", target_session_id="parent")
+        _insert(
+            store, source_session_id="ask", target_session_id="parent", on_events="ask"
+        )
+        _insert_timer(store, 100)
+        finished = _insert(
+            store, source_session_id="finished", target_session_id="parent"
+        )
+        store.set_state(finished.id, STATE_DONE)
+        canceled = _insert(
+            store, source_session_id="canceled", target_session_id="parent"
+        )
+        store.set_state(canceled.id, STATE_CANCELED)
+        _insert(store, source_session_id=None, target_session_id="parent")
+
+        assert store.active_session_edges() == [
+            ("both", "parent"),
+            ("ask", "parent"),
+        ]
+
 
 class TestMutations:
     def test_record_fire_increments_and_reschedules(self, store: WakeStore) -> None:

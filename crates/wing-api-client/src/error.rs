@@ -44,36 +44,30 @@ impl ApiClientError {
         matches!(self, Self::Api { status: 404, .. })
     }
 
-    /// 网关处于 **setup mode**（配置缺失 / 非法时的降级启动，只服务 settings 端点）。
-    ///
-    /// 判定口径 = `HTTP 503` **且**结构化 `ErrorResponse` 的 `error == "setup_mode"`：
-    /// 不嗅探 `detail` 文案（文案会变，`error` 码才是协议）。body 不可解析时不判定——
-    /// 调用方看到的是一条普通 503，而不是一个可能错误的 setup mode 结论。
-    pub fn is_setup_mode(&self) -> bool {
+    /// 结构化错误码判定：状态码 + `ErrorResponse.error` 双判据，不嗅探 detail
+    /// 文案（文案会变，`error` 码才是协议）。body 不可解析时不判定。
+    fn api_error_is(&self, status: u16, code: &str) -> bool {
         matches!(
             self,
             Self::Api {
-                status: 503,
+                status: actual,
                 body: Some(body),
                 ..
-            } if body.error == "setup_mode"
+            } if *actual == status && body.error == code
         )
+    }
+
+    /// 网关处于 **setup mode**（配置缺失 / 非法时的降级启动，只服务 settings 端点）。
+    pub fn is_setup_mode(&self) -> bool {
+        self.api_error_is(503, "setup_mode")
     }
 
     /// 会话已被归档（404 + 结构化 `error="session_archived"`）。
     ///
     /// 与"真不存在"（404 `not_found`）区分：归档是一条**可行动**的结论
-    /// （恢复它再继续），调用方应给出恢复指引而不是干巴巴的"找不到"。判定
-    /// 走结构化 `error` 码，不嗅探 detail 文案（同 `is_setup_mode`）。
+    /// （恢复它再继续），调用方应给出恢复指引而不是干巴巴的"找不到"。
     pub fn is_session_archived(&self) -> bool {
-        matches!(
-            self,
-            Self::Api {
-                status: 404,
-                body: Some(body),
-                ..
-            } if body.error == "session_archived"
-        )
+        self.api_error_is(404, "session_archived")
     }
 
     /// 保存设置时的**乐观并发冲突**（409：持有指纹与磁盘不一致）。
@@ -82,6 +76,14 @@ impl ApiClientError {
     /// 不做三方合并。
     pub fn is_conflict(&self) -> bool {
         matches!(self, Self::Api { status: 409, .. })
+    }
+
+    /// 隐式唤醒登记被防环拒绝（409 + 结构化 `error="wake_cycle"`）。
+    ///
+    /// `wing run` 缺省 notify 的新边会在 active 唤醒图上闭环（子会话给父传消息时
+    /// 反向订阅父的 done）。这不是投递失败：prompt 照发，只是不登记那条唤醒。
+    pub fn is_wake_cycle(&self) -> bool {
+        self.api_error_is(409, "wake_cycle")
     }
 }
 
@@ -172,5 +174,15 @@ mod tests {
         assert!(!api_err(400).is_conflict());
         assert!(!api_err_with_body(503, "setup_mode").is_conflict());
         assert!(!ApiClientError::Connection("reset".into()).is_conflict());
+    }
+
+    #[test]
+    fn is_wake_cycle_requires_409_and_the_error_code() {
+        assert!(api_err_with_body(409, "wake_cycle").is_wake_cycle());
+        // 结构化码是唯一判据：裸 409（无 body）/ 别的码 / 别的状态码都不命中。
+        assert!(!api_err(409).is_wake_cycle());
+        assert!(!api_err_with_body(409, "conflict").is_wake_cycle());
+        assert!(!api_err_with_body(400, "wake_cycle").is_wake_cycle());
+        assert!(!ApiClientError::Connection("reset".into()).is_wake_cycle());
     }
 }

@@ -109,6 +109,9 @@ struct StubState {
     /// existed — the caller merely refreshed it, so it is not the caller's row
     /// to cancel).
     wake_create_is_refresh: bool,
+    /// `POST /api/wake/create` answers 409 `wake_cycle` (the cycle guard
+    /// rejected a self-directed registration — an expected outcome, not a failure).
+    wake_create_cycle: bool,
 }
 
 impl Default for StubState {
@@ -141,6 +144,7 @@ impl Default for StubState {
             send_status: 200,
             wake_cancel_status: 200,
             wake_create_is_refresh: false,
+            wake_create_cycle: false,
         }
     }
 }
@@ -636,6 +640,17 @@ fn route(
 
         // ── 唤醒触发器（`wing wake` / `wing watch` 的读写面）──
         ("POST", "/api/wake/create") => {
+            if state.wake_create_cycle {
+                return (
+                    409,
+                    json!({
+                        "error": "wake_cycle",
+                        "detail": "active wakes already lead child back to parent; \
+                                   arming parent → child would loop them",
+                    })
+                    .to_string(),
+                );
+            }
             // Echo the row the real gateway would persist: canonical `on_events`
             // (done before ask), and the fields the caller actually sent.
             let kind = request["kind"].as_str().unwrap_or("session");
@@ -2631,6 +2646,100 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     .await;
     assert_ne!(code, 0, "{stdout}{stderr}");
     assert!(stderr.contains("Failed to send prompt"), "{stderr}");
+
+    let _ = std::fs::remove_dir_all(&stub.home);
+}
+
+/// `wing run` 指向自己的 notify 的防环接线：目标为调用者自身（env 缺省或
+/// `--notify-to` 点名自己）的登记才带 `cycle_guard`；
+/// 防环拒绝（409 `wake_cycle`）是预期结局——exit 0、原因进回执、消息照发。
+#[tokio::test]
+async fn run_self_directed_notify_is_cycle_guarded_and_delivery_survives() {
+    let stub = Stub::start("run-notify-cycle").await;
+
+    // 1) 隐式路径（有 WING_SESSION_ID、无 --notify-to）：登记带 cycle_guard。
+    let (code, stdout, stderr) = run_wing_with_env(
+        &["run", "-p", "x", "--json"],
+        &stub.home,
+        &[("WING_SESSION_ID", "env-parent")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let body = body_of(&stub, "/api/wake/create");
+    assert_eq!(body["target_session_id"], "env-parent");
+    assert_eq!(
+        body["cycle_guard"], true,
+        "指向自己的登记必须带防环旗标：{body}"
+    );
+    assert_eq!(
+        json_of(&stdout)["notify"]["target_session_id"],
+        "env-parent"
+    );
+
+    // 2) 对照：env 在场但用户点名 --notify-to → 显式意图不带防环。
+    let (code, _stdout, stderr) = run_wing_with_env(
+        &["run", "-p", "x", "--notify-to", "other", "--json"],
+        &stub.home,
+        &[("WING_SESSION_ID", "env-parent")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let body = body_of(&stub, "/api/wake/create");
+    assert_eq!(body["target_session_id"], "other");
+    assert!(
+        body.get("cycle_guard").is_none(),
+        "显式目标不得带防环旗标：{body}"
+    );
+
+    // 2b) `--notify-to $WING_SESSION_ID`：与缺省写法同一条边 → 同样带防环
+    //（否则等价形状的显式写法一步绕过防环）。
+    let (code, _stdout, stderr) = run_wing_with_env(
+        &["run", "-p", "x", "--notify-to", "env-parent", "--json"],
+        &stub.home,
+        &[("WING_SESSION_ID", "env-parent")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let body = body_of(&stub, "/api/wake/create");
+    assert_eq!(body["target_session_id"], "env-parent");
+    assert_eq!(
+        body["cycle_guard"], true,
+        "指向调用者自己的显式目标同样带防环：{body}"
+    );
+
+    // 3) 防环拒绝：exit 0、notify_off 单说原因、prompt 照发（投递不受影响）。
+    stub.with(|state| state.wake_create_cycle = true);
+    let sends_before = stub.path_hits("/api/session/send").len();
+    let (code, stdout, stderr) = run_wing_with_env(
+        &["run", "-p", "report back", "--json"],
+        &stub.home,
+        &[("WING_SESSION_ID", "env-parent")],
+    )
+    .await;
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let receipt = json_of(&stdout);
+    assert!(receipt.get("notify").is_none(), "{receipt}");
+    let off = receipt["notify_off"].as_str().unwrap_or_default();
+    assert!(off.starts_with("off (wake cycle: "), "{off}");
+    let sends = stub.path_hits("/api/session/send");
+    assert_eq!(sends.len(), sends_before + 1, "防环只拦登记，消息照发");
+    assert_eq!(
+        json_of(&sends.last().unwrap().body)["content"],
+        "report back"
+    );
+
+    // 文本回执说的是同一件事（notify: 行）。
+    let (code, stdout, stderr) = run_wing_with_env(
+        &["run", "-p", "x"],
+        &stub.home,
+        &[("WING_SESSION_ID", "env-parent")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stdout.contains("notify:      off (wake cycle: "),
+        "{stdout}"
+    );
 
     let _ = std::fs::remove_dir_all(&stub.home);
 }

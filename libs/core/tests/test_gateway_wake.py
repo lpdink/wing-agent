@@ -172,6 +172,60 @@ class TestCreate:
         assert resp.status_code == 400
         assert "must differ" in resp.json()["detail"]
 
+    async def test_cycle_guard_rejection_is_409_wake_cycle(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        """指向自己的登记的防环：409 + 结构化 ``error="wake_cycle"``（CLI 靠码判定）。"""
+        armed = await client.post("/api/wake/create", json=_session_body())
+        assert armed.status_code == 200, armed.text
+
+        resp = await client.post(
+            "/api/wake/create",
+            json=_session_body(
+                target_session_id=CHILD,
+                source_session_id=PARENT,
+                cycle_guard=True,
+            ),
+        )
+        assert resp.status_code == 409, resp.text
+        body = resp.json()
+        assert body["error"] == "wake_cycle"
+        assert "would loop them" in body["detail"]
+
+        # 拒绝不落库：库里只有派发那一条。
+        listed = await client.get("/api/wake/list?all=true")
+        assert len(listed.json()["wakes"]) == 1
+
+    async def test_explicit_reverse_edge_is_accepted(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        """显式创建（不带 cycle_guard）不做防环：反向边照建。"""
+        assert (
+            await client.post("/api/wake/create", json=_session_body())
+        ).status_code == 200
+        resp = await client.post(
+            "/api/wake/create",
+            json=_session_body(target_session_id=CHILD, source_session_id=PARENT),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["created"] is True
+
+    async def test_timer_with_cycle_guard_is_400(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        resp = await client.post(
+            "/api/wake/create",
+            json={
+                "kind": "timer",
+                "target_session_id": PARENT,
+                "spec": "every:30m",
+                "prompt": "ping",
+                "cycle_guard": True,
+            },
+        )
+        assert resp.status_code == 400
+        assert "cycle_guard" in resp.json()["detail"]
+
     async def test_bad_spec_is_400(self, client: httpx.AsyncClient) -> None:
         resp = await client.post(
             "/api/wake/create",

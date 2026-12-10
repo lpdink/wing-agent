@@ -333,11 +333,33 @@ class WakeStore:
         所以这里直接按封闭值域取——``ask`` 常驻订阅不进这张图：它不消耗配额，也不代表这
         层还有活没干完。
         """
+        return self._session_edges(done_only=True, exclude=exclude)
+
+    def active_session_edges(self) -> list[tuple[str, str]]:
+        """**所有** active 会话订阅的 ``(source, target)`` 连线（防环判据的输入）。
+
+        与 :meth:`active_done_edges` 的差异是刻意的：
+
+        - ``ask`` 常驻订阅也进图——任何一次投递都可能让 target 再跑一轮，防环
+          （``wing/wake/cycles.py``）看的是「谁可能叫醒谁」，不是「谁欠谁一次 done」。
+          这类行不消耗配额，只有取消 / 归档联动才收掉；扫描成本与行数增长同
+          :meth:`active_done_edges` 的说明。
+        - **没有** ``exclude``：stalled 的行仍是库里的 active 行，重启即复活。
+          防环是持久承诺，按持久图判；「本进程不再投递」是运行时事实，只属于
+          静息判据。
+        """
+        return self._session_edges(done_only=False, exclude=frozenset())
+
+    def _session_edges(
+        self, *, done_only: bool, exclude: frozenset[int]
+    ) -> list[tuple[str, str]]:
         sql = (
             "SELECT source_session_id, target_session_id FROM wake_trigger "
             f"WHERE state = ? AND kind = '{KIND_SESSION}' "
-            "AND source_session_id IS NOT NULL AND on_events IN ('done', 'done,ask')"
+            "AND source_session_id IS NOT NULL"
         )
+        if done_only:
+            sql += " AND on_events IN ('done', 'done,ask')"
         params: list[Any] = [STATE_ACTIVE]
         if exclude:
             sql += f" AND id NOT IN ({_placeholders(len(exclude))})"

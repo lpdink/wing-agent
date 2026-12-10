@@ -1776,6 +1776,12 @@ pub struct WakeCreateRequest {
     pub prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub times: Option<i64>,
+    /// 指向自己的登记的防环（仅 `kind=session` 合法）：`Some(true)` = `wing run`
+    /// 目标为调用者自身（缺省 notify 或 `--notify-to` 点名自己），会闭环时网关回
+    /// 409 `wake_cycle`；指向别的会话置 `None`。契约见网关 `protocol/wake.py`，
+    /// 判据原理见 `wing/wake/cycles.py`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_guard: Option<bool>,
 }
 
 /// 一条唤醒触发器的快照（时间字段是网关本地 naive ISO 字符串）。

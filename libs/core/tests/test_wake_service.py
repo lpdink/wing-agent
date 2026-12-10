@@ -23,7 +23,7 @@ from _support import reset_event_bus
 from wing.db.database import Database
 from wing.event import AskEvent, AskSettledEvent, DoneEvent, TurnResultEvent
 from wing.event_bus import event_bus
-from wing.wake import WakeService, WakeUnavailableError
+from wing.wake import WakeCycleError, WakeService, WakeUnavailableError
 from wing.wake.model import (
     EVENT_DONE,
     STATE_ACTIVE,
@@ -442,6 +442,145 @@ class TestSameSubscriptionUpserts:
 
 
 # ============================================================
+# 指向自己的登记的防环（cycle_guard）
+# ============================================================
+
+
+class TestCycleGuard:
+    """``cycle_guard=True``（`wing run` 目标为调用者自身）才防环；指向别的会话照单全收。"""
+
+    def test_rejects_the_reverse_of_an_armed_subscription(
+        self, service: WakeService, ports: FakePorts
+    ) -> None:
+        # 派发：child 收口叫醒 parent。子给父传消息时指向自己的反向登记必须被拒。
+        _wake_edge(service, CHILD, PARENT)
+        durable_before = list(ports.durable)
+        with pytest.raises(WakeCycleError, match="would loop them") as rejection:
+            service.create(
+                kind="session",
+                target_session_id=CHILD,
+                source_session_id=PARENT,
+                cycle_guard=True,
+            )
+        # 本次是新增边（没有既有反向订阅）：文案不带「仍武装」限定。
+        assert "stays armed" not in str(rejection.value)
+        # 拒绝不落库、不物化草稿：库里只有派发那一条，物化记录没有增长。
+        assert len(service.list_triggers(include_finished=True)) == 1
+        assert ports.durable == durable_before
+
+    def test_explicit_creation_is_never_guarded(self, service: WakeService) -> None:
+        # 明确意图（wing wake / watch / --notify-to）：反向边照建，环由静息判据兜底。
+        _wake_edge(service, CHILD, PARENT)
+        reverse = _wake_edge(service, PARENT, CHILD)
+        assert reverse.active
+        assert len(service.list_triggers()) == 2
+
+    def test_passes_on_an_acyclic_graph(self, service: WakeService) -> None:
+        _wake_edge(service, CHILD, PARENT)
+        trigger = service.create(
+            kind="session",
+            target_session_id=GRAND,
+            source_session_id=PARENT,
+            cycle_guard=True,
+        ).trigger
+        assert trigger.active
+
+    def test_rejects_transitive_cycles(self, service: WakeService) -> None:
+        _wake_edge(service, CHILD, PARENT)
+        _wake_edge(service, PARENT, GRAND)
+        with pytest.raises(WakeCycleError):
+            service.create(
+                kind="session",
+                target_session_id=CHILD,
+                source_session_id=GRAND,
+                cycle_guard=True,
+            )
+
+    def test_ask_only_subscriptions_count(self, service: WakeService) -> None:
+        # ask 常驻订阅也进防环图：任何一次投递都可能让 target 再跑一轮。
+        _wake_edge(service, CHILD, PARENT, on_events="ask")
+        with pytest.raises(WakeCycleError):
+            service.create(
+                kind="session",
+                target_session_id=CHILD,
+                source_session_id=PARENT,
+                cycle_guard=True,
+            )
+
+    def test_canceled_edges_do_not_count(self, service: WakeService) -> None:
+        first = _wake_edge(service, CHILD, PARENT)
+        service.cancel(first.id)
+        trigger = service.create(
+            kind="session",
+            target_session_id=CHILD,
+            source_session_id=PARENT,
+            cycle_guard=True,
+        ).trigger
+        assert trigger.active
+
+    def test_guarded_refresh_of_a_cyclic_edge_is_rejected_untouched(
+        self, service: WakeService
+    ) -> None:
+        # 显式建好的反向订阅（带自定义配额 / 正文）已在环上：指向自己的刷新同样被拒，
+        # 且既有行的配额 / 正文一个字节都不动（拒绝发生在刷新之前）。
+        _wake_edge(service, CHILD, PARENT)
+        explicit = _wake_edge(service, PARENT, CHILD, times=3, prompt="keep me")
+        with pytest.raises(WakeCycleError, match="stays armed"):
+            service.create(
+                kind="session",
+                target_session_id=CHILD,
+                source_session_id=PARENT,
+                cycle_guard=True,
+            )
+        untouched = service.list_triggers()
+        row = next(t for t in untouched if t.id == explicit.id)
+        assert row.remaining_done == 3
+        assert row.prompt == "keep me"
+
+    def test_guarded_refresh_without_a_cycle_still_refreshes(
+        self, service: WakeService
+    ) -> None:
+        # 候选边本身在图里不构成环：无环的同源刷新照常（created=False）。
+        first = _wake_edge(service, CHILD, PARENT)
+        again = service.create(
+            kind="session",
+            target_session_id=PARENT,
+            source_session_id=CHILD,
+            cycle_guard=True,
+        )
+        assert again.trigger.id == first.id
+        assert not again.created
+
+    def test_timer_with_cycle_guard_is_invalid(self, service: WakeService) -> None:
+        with pytest.raises(ValueError, match="cycle_guard only applies to session"):
+            _timer_trigger(service, cycle_guard=True)
+
+    @pytest.mark.asyncio
+    async def test_stalled_edges_still_count(
+        self,
+        service: WakeService,
+        ports: FakePorts,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # stalled 只是「本进程不再投递」：库里那行仍是 active，重启即复活。
+        # 防环是持久承诺，必须按持久图判——否则 stall 窗口放行的登记会在
+        # 重启后与复活的边组成活环。
+        _wake_edge(service, CHILD, PARENT)
+        monkeypatch.setattr(service._store, "record_fire", lambda *a, **k: False)
+        service._on_event(_done())
+        await _drain()
+        assert len(ports.delivered) == 1  # 投递发生过，但记账丢了 → stalled
+
+        with pytest.raises(WakeCycleError):
+            service.create(
+                kind="session",
+                target_session_id=CHILD,
+                source_session_id=PARENT,
+                cycle_guard=True,
+            )
+
+
+# ============================================================
 # cancel / list
 # ============================================================
 
@@ -824,7 +963,7 @@ class TestSettledDone:
     async def test_a_cycle_terminates(
         self, service: WakeService, ports: FakePorts
     ) -> None:
-        """A 订阅 B、B 订阅 A（防环是刻意不做的）：判据必须收敛，不能把唤醒挂死。"""
+        """A 订阅 B、B 订阅 A（显式创建不做防环）：判据必须收敛，不能把唤醒挂死。"""
         _wake_edge(service, CHILD, PARENT)
         _wake_edge(service, PARENT, CHILD)
 

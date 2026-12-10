@@ -313,6 +313,8 @@ pub(crate) fn timer_request(
         spec: Some(spec.to_string()),
         prompt: Some(prompt.to_string()),
         times,
+        // 显式命令（timer 也没有 source 边）：不做防环。
+        cycle_guard: None,
     }
 }
 

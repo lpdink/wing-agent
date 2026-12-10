@@ -30,7 +30,12 @@ from wing.wake.model import (
     parse_on_events,
 )
 from wing.wake.ports import WakePorts
-from wing.wake.service import CreatedWake, WakeService, WakeUnavailableError
+from wing.wake.service import (
+    CreatedWake,
+    WakeCycleError,
+    WakeService,
+    WakeUnavailableError,
+)
 from wing.wake.spec import (
     SpecError,
     WakeSpec,
@@ -53,6 +58,7 @@ __all__ = [
     "STATE_DONE",
     "STATE_FAILED",
     "SpecError",
+    "WakeCycleError",
     "WakePorts",
     "WakeService",
     "WakeSpec",

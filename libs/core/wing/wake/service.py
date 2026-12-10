@@ -2,7 +2,8 @@
 
 三块职责的协调者（存储 / 调度 / 信封在各自模块里，这里只编排）：
 
-  - **创建**：校验（可解析的 source / target、非自指、spec 与 times 的合法组合）→ 落库 → 叫醒调度器；
+  - **创建**：校验（可解析的 source / target、非自指、spec 与 times 的合法组合、
+    指向自己的登记的防环 ``cycle_guard``）→ 落库 → 叫醒调度器；
   - **触发**：事件驱动（``TurnResultEvent`` / ``AskEvent``，**同步 handler 只投递 task**）与时间驱动
     （调度器到点调 :meth:`fire_timer`）；
   - **投递**：``ports.deliver``（新 ``request_id``，会话型带触发源 id）；失败一律 ``state=failed``
@@ -32,6 +33,7 @@ from wing.event_bus import event_bus
 from wing.telemetry.errors import record_error
 from wing.telemetry.registry import registry
 from wing.wake import envelope
+from wing.wake.cycles import closes_cycle
 from wing.wake.model import (
     DEFAULT_ON_EVENTS,
     EVENT_ASK,
@@ -64,6 +66,10 @@ _wake_deliveries = registry.counter(
 _wake_held = registry.counter(
     "wing_wake_held_total", "Done events held by the quiescence check"
 )
+_wake_cycles_rejected = registry.counter(
+    "wing_wake_cycles_rejected_total",
+    "Self-directed wake registrations rejected by the cycle guard",
+)
 
 
 class WakeUnavailableError(RuntimeError):
@@ -71,6 +77,16 @@ class WakeUnavailableError(RuntimeError):
 
     与「不武装」配套：DB 打不开时 ``install()`` 什么都不做（订阅都不装），创建因此必须
     如实失败，而不是返回一条谁也读不到的触发器。
+    """
+
+
+class WakeCycleError(RuntimeError):
+    """``cycle_guard`` 登记会在唤醒图上闭环（路由回 409 ``wake_cycle``）。
+
+    只可能发生在**指向自己的登记**（`wing run` 目标为调用者自身）上：指向别的
+    会话的显式创建不带 guard，明确意图照单全收。拒绝不落库、不物化草稿——
+    `wing run` 把它降级成 ``notify_off`` 一行说明，prompt 照发（子会话向父传
+    消息的能力不受影响）。
     """
 
 
@@ -161,8 +177,14 @@ class WakeService:
         prompt: str | None = None,
         times: int | None = None,
         created_by: str | None = None,
+        cycle_guard: bool = False,
     ) -> CreatedWake:
         """校验 + 落库（或刷新同源订阅）+ 叫醒调度器。
+
+        Args:
+            cycle_guard: 仅 ``kind=session`` 合法。``True`` = 指向调用者自己的登记
+                （`wing run` 缺省 notify 或 `--notify-to` 点名自己），会闭环则拒绝
+                （判据原理见 ``cycles.py``）；指向别的会话不置位——明确意图不做防环。
 
         Returns:
             :class:`CreatedWake`——``created=False`` 表示命中了一条已在武装的同源
@@ -171,6 +193,7 @@ class WakeService:
         Raises:
             ValueError: kind / on_events / spec / times 非法或组合非法（含 target == source）
             LookupError: source 或 target 不可解析（不是会话 / 已归档 / id 不合规）
+            WakeCycleError: ``cycle_guard`` 登记会闭环（指向自己的登记的防环）
             WakeUnavailableError: ``wing.db`` 不可用
         """
         database = self._store.database()
@@ -197,7 +220,7 @@ class WakeService:
             if source == target:
                 raise ValueError(
                     "source_session_id and target_session_id must differ"
-                    "（唤醒自己会立刻再触发一轮，不做防环）"
+                    "（唤醒自己会立刻再触发一轮，一律拒绝）"
                 )
             self._require_session(source, field="source_session_id")
             budget = self._budget(times, default=1)
@@ -206,6 +229,8 @@ class WakeService:
         else:
             if source_session_id:
                 raise ValueError("timer wake does not take source_session_id")
+            if cycle_guard:
+                raise ValueError("cycle_guard only applies to session wakes")
             parsed = self._parse_spec(spec)
             if not (prompt or "").strip():
                 raise ValueError("timer wake requires a prompt")
@@ -217,6 +242,11 @@ class WakeService:
             budget = self._budget(times, default=1 if parsed.one_shot else None)
             next_fire_at_ms = first_fire_at_ms(parsed, self._clock())
             spec_text = parsed.text
+
+        # 防环是校验的一部分：放在物化 / 刷新之前——被拒的指向自己的登记不留下任何痕迹
+        # （不物化草稿，也不把既有订阅的配额刷新一遍）。
+        if kind == KIND_SESSION and cycle_guard:
+            self._reject_if_cyclic(source=str(source), target=target)
 
         # 到这里请求已全部合法：登记唤醒 = 持久性承诺，草稿就地物化
         # （放在校验之后：非法请求不该在磁盘上留下任何东西）。
@@ -630,6 +660,33 @@ class WakeService:
                 raise LookupError(f"{field} {session_id!r} is archived")
             raise LookupError(f"{field} {session_id!r} not found")
 
+    def _reject_if_cyclic(self, *, source: str, target: str) -> None:
+        """指向自己的登记的防环：新边 ``source → target`` 会闭环则抛 :class:`WakeCycleError`。
+
+        图 = 所有 active 会话订阅（含 ask 常驻订阅，见 ``cycles.py``）。**不排除**
+        本进程 stalled 的触发器：stalled 只是「本进程不再投递」，库里那行仍是
+        active，重启即复活——防环是创建期的持久承诺，必须按持久图判（静息判据
+        排除 stalled 是另一回事：那是运行时事实，不排除会把树挂住）。
+        """
+        edges = self._store.active_session_edges()
+        if not closes_cycle(source, target, edges=edges):
+            return
+        _wake_cycles_rejected.inc()
+        log.info(
+            f"wake: cycle-guard rejected self-directed registration {source} → {target}"
+        )
+        # 拒绝的可能是一次**刷新**：那条既有订阅是显式建的，本次拒绝不解除它的
+        # 武装——回执必须说清，否则调用者以为「没人会叫我」改去短轮询。
+        armed = any(
+            trigger.target_session_id == target
+            for trigger in self._store.active_for_source(source)
+        )
+        suffix = "; the existing subscription stays armed" if armed else ""
+        raise WakeCycleError(
+            f"active wakes already lead {target} back to {source}; "
+            f"arming {source} → {target} would loop them{suffix}"
+        )
+
     def _stored_spec(self, trigger: WakeTrigger) -> WakeSpec | None:
         """库里的 spec → ``WakeSpec``；坏 spec 在此一次性落 ``failed`` 并返回 ``None``。
 
@@ -665,4 +722,4 @@ class WakeService:
         return times
 
 
-__all__ = ["CreatedWake", "WakeService", "WakeUnavailableError"]
+__all__ = ["CreatedWake", "WakeCycleError", "WakeService", "WakeUnavailableError"]

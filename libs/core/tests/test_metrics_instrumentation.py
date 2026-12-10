@@ -36,7 +36,7 @@ from wing.schema import LLMResponse, LLMUsage, Message, TextBlock, ToolError
 from wing.session import SessionManager
 from wing.store import FileSessionStore, HistoryWriteUncertain, SessionMetadata
 from wing.telemetry.registry import Registry, registry
-from wing.wake import WakeService
+from wing.wake import WakeCycleError, WakeService
 from wing.wake.ports import WakePorts
 from wing.wake.scheduler import TriggerSource, WakeScheduler
 from wing.wake.store import WakeWriteLost
@@ -363,6 +363,35 @@ async def test_wake_metrics_count_held_events_and_delivery_attempts(tmp_path: Pa
             _delta(before, 'wing_wake_deliveries_total{kind="timer",outcome="failed"}')
             == 1
         )
+    finally:
+        db.close()
+
+
+def test_wake_cycle_guard_rejections_are_counted(tmp_path: Path):
+    """防环拒绝是预期结局但必须可聚合：已知风险（ask 边累积）要能被趋势化观察。"""
+    ports = MagicMock(spec=WakePorts)
+    ports.session_exists.return_value = True
+    ports.is_archived.return_value = False
+    db = Database(tmp_path / "wing.db")
+    try:
+        wake = WakeService(ports, database=db, clock=lambda: 1000)
+        wake.create(
+            kind="session", target_session_id="parent", source_session_id="child"
+        )
+        before = _samples()
+        with pytest.raises(WakeCycleError):
+            wake.create(
+                kind="session",
+                target_session_id="child",
+                source_session_id="parent",
+                cycle_guard=True,
+            )
+        assert _delta(before, "wing_wake_cycles_rejected_total") == 1
+        # 显式创建不做防环：照建，不计数。
+        wake.create(
+            kind="session", target_session_id="child", source_session_id="parent"
+        )
+        assert _delta(before, "wing_wake_cycles_rejected_total") == 1
     finally:
         db.close()
 
