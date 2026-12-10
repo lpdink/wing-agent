@@ -1028,6 +1028,7 @@ class WingRuntime:
 
         # ⑦ 生效（失败不回滚——配置本身合法，回执逐项报告）。
         effect = await self.post_write_effect()
+        warnings.extend(effect.reload.warnings)
 
         # ⑧ 差异 → changed / restart_required（只读叶子路径的 apply）。
         changed = changed_paths(current_doc, incoming, catalog)

@@ -13,6 +13,7 @@ from wing.config.document import (
     SparseDocument,
     mask_secrets,
     resolve_secrets,
+    restart_required_paths,
     secret_states,
 )
 from wing.gateway.fleet import supervisor as supervisor_module
@@ -147,6 +148,35 @@ def test_nested_map_catalog_builds_its_value_template():
         "port",
         "api_key",
     ]
+
+
+def test_map_scalar_values_inherit_restart_scope():
+    class Ports(BaseModel):
+        ports: dict[str, int] = S(
+            doc="Ports", apply=ApplyScope.RESTART, default_factory=dict
+        )
+
+    catalog = build_catalog(Ports)
+    old = SparseDocument({"ports": {"dev": 8000}})
+    new = SparseDocument({"ports": {"dev": 8001, "lab.one": 8002}})
+    assert restart_required_paths(changed_paths(old, new, catalog), catalog) == [
+        "ports.dev",
+        'ports["lab.one"]',
+    ]
+
+
+def test_non_ascii_fleet_host_config_keys_use_literal_unicode_paths():
+    config = FleetConfig(hosts={"开发机": FleetHostConfig(api_key="stored-key")})
+    assert "开发机" in config.hosts
+    document = SparseDocument(
+        {"fleet": {"hosts": {"开发机": {"api_key": config.hosts["开发机"].api_key}}}}
+    )
+    path = 'fleet.hosts["开发机"].api_key'
+    catalog = build_catalog()
+    assert secret_states(document, catalog)[path].state == "set"
+    assert changed_paths(SparseDocument({}), document, catalog) == [path]
+    node = node_at_path(catalog, path)
+    assert node is not None and node.secret
 
 
 def test_fleet_settings_map_masks_and_restores_keys_by_alias():
@@ -457,4 +487,122 @@ async def test_supervisor_reprobes_at_new_interval_and_joins_cleanup_on_shutdown
             assert connection.client.is_closed
     finally:
         release.set()
+        await fleet.stop()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_recovers_when_both_connection_closers_raise(
+    fleet_probe, monkeypatch, wing_warnings
+):
+    class FaultyClose(FakeTunnel):
+        async def aclose(self):
+            await super().aclose()
+            raise RuntimeError("SSH close failed")
+
+    first = FaultyClose(43123)
+    second = FakeTunnel(43124)
+    tunnels = iter((first, second))
+    fleet = fleet_probe(lambda request: _healthy_report(), first)
+
+    async def open_tunnel(host, timeout):
+        return next(tunnels)
+
+    monkeypatch.setattr(fleet, "_open_tunnel", open_tunnel)
+    monkeypatch.setattr(supervisor_module, "_INITIAL_BACKOFF", 0.02)
+    config = FleetConfig()
+    await fleet.start(config)
+    try:
+        async with asyncio.timeout(2):
+            await fleet.refresh(config)
+            _, original = fleet.target("dev")
+            assert original is not None
+            worker = fleet._hosts["dev"].worker
+            close_client = original.client.aclose
+
+            async def fail_close():
+                await close_client()
+                raise RuntimeError("HTTP close failed")
+
+            monkeypatch.setattr(original.client, "aclose", fail_close)
+            fleet.lost("dev", original)
+            assert fleet.target("dev") == (True, None)
+            await fleet.refresh(config)
+            while fleet.target("dev")[1] is None:
+                await asyncio.sleep(0.01)
+
+        _, replacement = fleet.target("dev")
+        assert replacement is not None and replacement.tunnel is second
+        assert fleet._hosts["dev"].worker is worker
+        assert original.client.is_closed and first.closed.is_set()
+        assert any("SSH tunnel cleanup failed" in message for message in wing_warnings)
+        assert any(
+            "HTTP proxy client cleanup failed" in message for message in wing_warnings
+        )
+    finally:
+        await fleet.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer_notification", [False, True])
+async def test_supervisor_restarts_a_failed_worker_with_backoff(
+    fleet_probe, monkeypatch, wing_warnings, defer_notification
+):
+    first = FakeTunnel(43123)
+    second = FakeTunnel(43124)
+    tunnels = iter((first, second))
+    opened = []
+    fail_next = False
+    failed_at = 0.0
+    notified = asyncio.Event()
+
+    async def open_tunnel(host, timeout):
+        opened.append(asyncio.get_running_loop().time())
+        return next(tunnels)
+
+    def report(request):
+        nonlocal fail_next, failed_at
+        if fail_next:
+            fail_next = False
+            failed_at = asyncio.get_running_loop().time()
+            raise RuntimeError("unclassified health failure")
+        return _healthy_report()
+
+    fleet = fleet_probe(report, first)
+    monkeypatch.setattr(fleet, "_open_tunnel", open_tunnel)
+    monkeypatch.setattr(supervisor_module, "_INITIAL_BACKOFF", 0.06)
+    config = FleetConfig()
+    await fleet.start(config)
+    try:
+        async with asyncio.timeout(2):
+            await fleet.refresh(config)
+            worker = fleet._hosts["dev"].worker
+            assert worker is not None
+            if defer_notification:
+                finish = fleet._worker_finished
+
+                def hold_completion(host, task):
+                    assert task is worker
+                    notified.set()
+
+                monkeypatch.setattr(fleet, "_worker_finished", hold_completion)
+            fail_next = True
+            await fleet.refresh(config)
+            if defer_notification:
+                await notified.wait()
+                assert worker.done()
+                monkeypatch.setattr(fleet, "_worker_finished", finish)
+                await fleet.reconcile(config)
+            while fleet.target("dev")[1] is None:
+                await asyncio.sleep(0.005)
+
+        _, replacement = fleet.target("dev")
+        assert replacement is not None and replacement.tunnel is second
+        assert fleet._hosts["dev"].worker is not worker
+        assert worker.done() and isinstance(worker.exception(), RuntimeError)
+        assert first.closed.is_set()
+        assert opened[1] - failed_at >= 0.055
+        assert any(
+            "unclassified health failure" in message for message in wing_warnings
+        )
+    finally:
         await fleet.stop()

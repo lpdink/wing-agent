@@ -171,13 +171,9 @@ class _SetupRuntime(WingRuntime):
         """⑦：转入正常模式（而不是热重载）——``setup_mode_exited`` 因此为真。"""
         reload_result = self._server._enter_operational()
         if reload_result.ok:
-            try:
+            reload_result.add_config_warning(
                 await self._server._apply_fleet_config(load_config())
-            except Exception as exc:
-                reload_result.items.append(
-                    ReloadResultItem(name="fleet", ok=False, detail=str(exc))
-                )
-                reload_result.ok = False
+            )
         return WriteEffectResult(
             reload=reload_result,
             setup_mode_exited=not self._server.in_setup_mode,
@@ -533,8 +529,14 @@ class GatewayServer:
     async def start_fleet(self) -> None:
         await self.fleet.start(None if self.in_setup_mode else load_config().fleet)
 
-    async def _apply_fleet_config(self, config: Config) -> None:
-        await self.fleet.reconcile(config.fleet)
+    async def _apply_fleet_config(self, config: Config) -> str | None:
+        try:
+            await self.fleet.reconcile(config.fleet)
+        except Exception as exc:
+            warning = f"Fleet reconciliation failed: {exc or type(exc).__name__}"
+            log.exception(warning)
+            return warning
+        return None
 
     async def refresh_fleet(self) -> None:
         if not self.in_setup_mode:

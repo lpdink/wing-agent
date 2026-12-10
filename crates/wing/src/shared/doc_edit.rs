@@ -548,6 +548,15 @@ mod tests {
         parse_path(path).unwrap_or_else(|| panic!("测试路径必须合法：{path}"))
     }
 
+    #[test]
+    fn quoted_map_paths_preserve_unicode_keys() {
+        let path = r#"fleet.hosts["开发机"].api_key"#;
+        let steps = steps(path);
+        assert_eq!(format_path(&steps), path);
+        let doc = json!({"fleet": {"hosts": {"开发机": {"api_key": null}}}});
+        assert_eq!(get_path(&doc, &steps), Some(&Value::Null));
+    }
+
     /// 目录节点夹具：只写用例读得到的字段，其余走声明的缺省。
     fn node(key: &str, kind: SettingKind) -> SettingNode {
         serde_json::from_value(json!({

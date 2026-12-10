@@ -124,11 +124,35 @@ class FleetSupervisor:
             self._hosts = wanted
             for host in wanted.values():
                 if host.worker is None:
-                    host.worker = asyncio.create_task(
-                        self._watch(host), name=f"fleet:{host.spec.alias}"
-                    )
+                    self._start_worker(host)
+                elif host.worker.done():
+                    self._worker_finished(host, host.worker)
             if retiring:
                 await asyncio.shield(asyncio.gather(*retiring, return_exceptions=True))
+
+    def _start_worker(self, host: _Host, *, retry: bool = False) -> None:
+        worker = asyncio.create_task(
+            self._watch(host, retry=retry), name=f"fleet:{host.spec.alias}"
+        )
+        host.worker = worker
+        worker.add_done_callback(lambda finished: self._worker_finished(host, finished))
+
+    def _worker_finished(self, host: _Host, worker: asyncio.Task[None]) -> None:
+        error = None if worker.cancelled() else worker.exception()
+        alias = host.spec.alias
+        if (
+            not self._active
+            or self._hosts.get(alias) is not host
+            or host.worker is not worker
+        ):
+            return
+        detail = f"Fleet worker for {alias} stopped unexpectedly"
+        if error is not None:
+            detail = f"{detail}: {error or type(error).__name__}"
+        log.error(detail, exc_info=error)
+        host.offline(detail)
+        host.finish_probe()
+        self._start_worker(host, retry=True)
 
     def hosts(self) -> list[FleetHost]:
         return [self._hosts[alias].snapshot() for alias in sorted(self._hosts)]
@@ -159,9 +183,12 @@ class FleetSupervisor:
             pending.append(asyncio.shield(host.probe_complete))
         await asyncio.gather(*pending)
 
-    async def _watch(self, host: _Host) -> None:
+    async def _watch(self, host: _Host, *, retry: bool = False) -> None:
         try:
+            if retry:
+                await self._backoff(host)
             while True:
+                tunnel = None
                 try:
                     host.probe_requested.clear()
                     host.status = "connecting"
@@ -185,75 +212,102 @@ class FleetSupervisor:
                     )
                     log.debug(f"Fleet host {host.spec.alias}: {detail}")
                     host.offline(detail)
+                except Exception as exc:
+                    host.offline(str(exc) or type(exc).__name__)
+                    raise
                 finally:
-                    connection, host.connection = host.connection, None
-                    if connection is not None:
-                        cleanup = asyncio.create_task(self._close(connection))
+                    if tunnel is not None:
+                        connection, host.connection = host.connection, None
+                        if host.status == "online":
+                            host.offline("SSH tunnel stopped")
+                        cleanup = asyncio.create_task(
+                            self._close(
+                                host.spec.alias,
+                                tunnel,
+                                connection.client if connection else None,
+                            )
+                        )
                         try:
                             await asyncio.shield(cleanup)
                         except asyncio.CancelledError:
                             await cleanup
                             raise
                 host.finish_probe()
-                delay = min(_INITIAL_BACKOFF * 2**host.failures, _MAX_BACKOFF)
-                host.failures = min(host.failures + 1, 16)
-                try:
-                    await asyncio.wait_for(
-                        host.probe_requested.wait(), min(delay, host.interval)
-                    )
-                except TimeoutError:
-                    pass
+                await self._backoff(host)
         finally:
             host.finish_probe()
 
     @staticmethod
-    async def _close(connection: FleetConnection) -> None:
+    async def _backoff(host: _Host) -> None:
+        delay = min(_INITIAL_BACKOFF * 2**host.failures, _MAX_BACKOFF)
+        host.failures = min(host.failures + 1, 16)
         try:
-            await connection.tunnel.aclose()
+            await asyncio.wait_for(
+                host.probe_requested.wait(), min(delay, host.interval)
+            )
+        except TimeoutError:
+            pass
+
+    @staticmethod
+    async def _close(
+        alias: str, tunnel: Tunnel, client: httpx.AsyncClient | None
+    ) -> None:
+        try:
+            await tunnel.aclose()
+        except Exception:
+            log.exception(f"Fleet host {alias}: SSH tunnel cleanup failed")
         finally:
-            await connection.client.aclose()
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    log.exception(
+                        f"Fleet host {alias}: HTTP proxy client cleanup failed"
+                    )
 
     async def _watch_tunnel(self, host: _Host, connection: FleetConnection) -> None:
         exited = asyncio.create_task(connection.tunnel.wait())
         lost = asyncio.create_task(connection.lost.wait())
         try:
-            while True:
-                host.probe_requested.clear()
-                async with asyncio.timeout(host.timeout):
-                    # Health is the same public, keyless endpoint used by local callers.
-                    async with httpx.AsyncClient(trust_env=False) as probe:
+            # Keep health traffic independent of the streaming proxy pool.
+            async with httpx.AsyncClient(trust_env=False) as probe:
+                while True:
+                    host.probe_requested.clear()
+                    async with asyncio.timeout(host.timeout):
                         response = await probe.get(
                             connection.client.base_url.join("/api/health")
                         )
-                response.raise_for_status()
-                data = response.json()
-                if (
-                    not isinstance(data, dict)
-                    or data.get("service") != "wing-gateway"
-                    or data.get("status") != "ok"
-                ):
-                    raise ValueError("SSH forwarded port did not report Gateway health")
-                health = FleetHealth.model_validate(data)
-                if lost.done() or exited.done() or connection.lost.is_set():
-                    raise OSError("SSH tunnel disconnected")
-                host.failures = 0
-                host.health = health
-                host.last_probe = time.time()
-                host.error = None
-                host.status = "online"
-                host.finish_probe()
-                requested = asyncio.create_task(host.probe_requested.wait())
-                try:
-                    done, _ = await asyncio.wait(
-                        {exited, lost, requested},
-                        timeout=host.interval,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    requested.cancel()
-                    await asyncio.gather(requested, return_exceptions=True)
-                if exited in done or lost in done:
-                    raise OSError("SSH tunnel disconnected")
+                    response.raise_for_status()
+                    data = response.json()
+                    if (
+                        not isinstance(data, dict)
+                        or data.get("service") != "wing-gateway"
+                        or data.get("status") != "ok"
+                    ):
+                        raise ValueError(
+                            "SSH forwarded port did not report Gateway health"
+                        )
+                    health = FleetHealth.model_validate(data)
+                    if lost.done() or exited.done() or connection.lost.is_set():
+                        raise OSError("SSH tunnel disconnected")
+                    host.failures = 0
+                    host.health = health
+                    host.last_probe = time.time()
+                    host.error = None
+                    host.status = "online"
+                    host.finish_probe()
+                    requested = asyncio.create_task(host.probe_requested.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {exited, lost, requested},
+                            timeout=host.interval,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        requested.cancel()
+                        await asyncio.gather(requested, return_exceptions=True)
+                    if exited in done or lost in done:
+                        raise OSError("SSH tunnel disconnected")
         finally:
             exited.cancel()
             lost.cancel()

@@ -936,7 +936,10 @@ class FleetConfig(BaseModel):
         allow_inf_nan=False,
     )
     hosts: dict[str, FleetHostConfig] = S(
-        apply=ApplyScope.HOT, doc="按 SSH 别名覆盖主机设置", default_factory=dict
+        apply=ApplyScope.HOT,
+        doc="按 SSH 别名覆盖主机设置",
+        notes="local 是本机保留别名，不参与 SSH 发现。",
+        default_factory=dict,
     )
 
 

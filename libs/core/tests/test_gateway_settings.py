@@ -770,10 +770,37 @@ class TestReloadSystemContract:
         assert [item["ok"] for item in body["results"][:5]] == [True] * 5
         assert body["results"][3]["detail"] == "rebuilt 1 provider(s)"
 
+    def test_fleet_failure_preserves_normal_reload_steps_and_reports_warning(
+        self, gateway
+    ):
+        client, _, server = gateway
+        values, fingerprint = _get_doc(client)
+        values["fleet"] = {"enabled": False}
+        with patch.object(
+            server.fleet,
+            "reconcile",
+            new=AsyncMock(side_effect=RuntimeError("fleet test failure")),
+        ):
+            response = client.post("/api/system/reload")
+            saved = client.post(
+                "/api/settings/set", json={"base": fingerprint, "document": values}
+            ).json()
+
+        warning = "Fleet reconciliation failed: fleet test failure"
+        assert response.status_code == 200
+        assert saved["ok"] and saved["warnings"] == [warning]
+        for receipt in (response.json(), saved["reload"]):
+            assert receipt["ok"] is False
+            assert [item["name"] for item in receipt["results"]] == RELOAD_ITEMS
+            assert all(item["ok"] for item in receipt["results"])
+            assert receipt["results"][0]["detail"] == warning
+            assert receipt["results"][3]["detail"] == "rebuilt 1 provider(s)"
+
     def test_fleet_uses_new_config_on_setup_repair_and_reports_failure(
         self, tmp_path, monkeypatch
     ):
         from wing.gateway.server import GatewayServer
+        from wing.runtime import UNPARSEABLE_CONFIG_WARNING
 
         monkeypatch.setenv("WING_HOME", str(tmp_path))
         config_path = tmp_path / "core" / "config.yaml"
@@ -795,11 +822,19 @@ class TestReloadSystemContract:
             saved = response.json()
             assert saved["ok"] and saved["setup_mode_exited"]
             assert saved["reload"]["ok"] is False
-            assert saved["reload"]["results"][-1] == {
-                "name": "fleet",
-                "ok": False,
-                "detail": "test fleet failure",
-            }
+            items = saved["reload"]["results"]
+            assert [item["name"] for item in items] == [
+                "config.yaml",
+                "log level",
+                "prompt commands",
+                "runtime",
+                "background jobs",
+                "auth",
+            ]
+            assert all(item["ok"] for item in items)
+            warning = "Fleet reconciliation failed: test fleet failure"
+            assert items[0]["detail"] == warning
+            assert saved["warnings"] == [UNPARSEABLE_CONFIG_WARNING, warning]
             reconcile.assert_awaited_once()
             assert reconcile.await_args is not None
             assert reconcile.await_args.args[0].remote_port == 7011

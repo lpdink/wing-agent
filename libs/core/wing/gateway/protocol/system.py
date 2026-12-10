@@ -38,7 +38,7 @@ class ReloadResultItem(BaseModel):
 
     name: str = Field(description="重载项名称")
     ok: bool = Field(description="是否成功")
-    detail: str | None = Field(default=None, description="失败时的错误详情")
+    detail: str | None = Field(default=None, description="步骤详情、错误或后续生效警告")
 
 
 class ReloadResponse(BaseModel):

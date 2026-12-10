@@ -44,6 +44,15 @@ class ReloadResult:
 
     ok: bool
     items: list[ReloadResultItem] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def add_config_warning(self, warning: str | None) -> None:
+        if warning is not None:
+            self.warnings.append(warning)
+            # Keep the config step successful and surface the downstream failure in its detail.
+            if self.items:
+                self.items[0].detail = warning
+            self.ok = False
 
 
 def record_step(
@@ -75,7 +84,7 @@ def record_step(
 # ============================================================
 
 
-type ConfigReloadHook = Callable[[Config], Awaitable[None]]
+type ConfigReloadHook = Callable[[Config], Awaitable[str | None]]
 
 
 async def reload_system(
@@ -98,12 +107,12 @@ async def reload_system(
         # 不另立 ReloadResultItem——逐项名字序是对外契约，且 config 加载成功
         # 而模板重建失败在逻辑上不可达（加载期已强制 agents[].model ∈ id 空间）。
         sm.reload_templates()
-        if on_config_reload is not None:
-            await on_config_reload(config)
         items.append(ReloadResultItem(name="config.yaml", ok=True))
     except Exception as e:
         items.append(ReloadResultItem(name="config.yaml", ok=False, detail=str(e)))
         return ReloadResult(ok=False, items=items)
+
+    warning = await on_config_reload(config) if on_config_reload is not None else None
 
     def _reload_hooks() -> None:
         hooks.clear()
@@ -155,4 +164,6 @@ async def reload_system(
     record_step(items, "log level", _reload_log_level)
 
     all_ok = all(item.ok for item in items)
-    return ReloadResult(ok=all_ok, items=items)
+    result = ReloadResult(ok=all_ok, items=items)
+    result.add_config_warning(warning)
+    return result

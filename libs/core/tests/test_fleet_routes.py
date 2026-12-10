@@ -249,8 +249,8 @@ async def test_http_proxy_handles_bad_raw_alias_and_scope_without_raw_path(gatew
     ):
         invalid = await client.get("/m/dev%2Fapi/models")
         assert (invalid.status_code, invalid.json()["error"]) == (
-            404,
-            "fleet_unknown_host",
+            500,
+            "internal_error",
         )
         assert (await decoded.get("/m/dev/api/雪")).status_code == 204
 
@@ -509,7 +509,8 @@ def test_websocket_applies_setup_auth_and_target_guards_before_dial(
         with pytest.raises(WebSocketDenialResponse) as denied:
             with client.websocket_connect("/m/dev%2Fws?api_key=admin"):
                 pytest.fail("unexpected websocket upgrade")
-        assert denied.value.status_code == 404
+        assert denied.value.status_code == 500
+        assert denied.value.json()["error"] == "internal_error"
     upstream.assert_not_awaited()
 
 

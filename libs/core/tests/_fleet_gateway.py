@@ -138,6 +138,7 @@ class _ProbeGateway(GatewayServer):
                 Route("/probe/wait-headers", _wait_headers),
                 Route("/probe/redirect", _redirect),
                 WebSocketRoute("/ws", _ws),
+                WebSocketRoute("/ws/future", _ws),
             ]
 
 

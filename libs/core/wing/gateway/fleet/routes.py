@@ -223,6 +223,7 @@ async def _send_until_disconnect(
         while (await request.receive())["type"] != "http.disconnect":
             pass
 
+    # Uvicorn's HTTP/1.1 server frames every request body with Content-Length or Transfer-Encoding.
     has_body = (
         "content-length" in request.headers or "transfer-encoding" in request.headers
     )
@@ -275,9 +276,7 @@ class _HTTPProxy:
             return target
         raw = _raw_target(request, alias)
         if raw is None:
-            return error_response(
-                404, "Invalid Fleet proxy path", error="fleet_unknown_host"
-            )
+            return error_response(500, "Could not resolve the Fleet proxy path")
         headers = _upstream_headers(request.headers.raw, target.api_key)
         try:
             response = await _send_until_disconnect(
@@ -378,7 +377,9 @@ async def proxy_ws(ws: WebSocket) -> None:
         return
     raw = _raw_target(ws, alias)
     if raw is None:
-        await ws.send_denial_response(error_response(404, error="fleet_unknown_host"))
+        await ws.send_denial_response(
+            error_response(500, "Could not resolve the Fleet proxy path")
+        )
         return
     headers = [
         (name.decode("ascii"), value.decode("latin-1"))

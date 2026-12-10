@@ -394,6 +394,16 @@ async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
             await _refused(hub, f"/m/{alias}/ws?api_key=fleet-hub-key", status, error)
         await _refused(hub, "/m/working/ws", 401, "unauthorized")
         await _refused(hub, "/m/working/ws/term?api_key=tool-only", 403, "forbidden")
+        async with connect(
+            _ws_url(remote, "/ws/future?api_key=fleet-remote-key"), proxy=None
+        ) as remote_ws:
+            assert json.loads(await remote_ws.recv())["client_id"]
+        with pytest.raises(InvalidStatus) as denied:
+            async with connect(
+                _ws_url(hub, "/m/working/ws/future?api_key=fleet-hub-key"), proxy=None
+            ):
+                pytest.fail("unregistered Fleet WebSocket route was proxied")
+        assert denied.value.response.status_code == 403
         await _check_http(client, remote)
         await _check_redirects(client, remote)
         await _check_websockets(hub, remote, client)
