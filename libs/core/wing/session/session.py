@@ -38,6 +38,7 @@ from wing.event import (
     wire_dump,
 )
 from wing.event_bus import event_bus
+from wing.hooks import hooks
 from wing.media import SUPPORTED_IMAGE_MIMES, MediaAccess
 from wing.schema import (
     NON_USER_TEXT_SENDERS,
@@ -51,6 +52,7 @@ from wing.schema import (
     validate_message_sender,
 )
 from wing.store import (
+    SessionCreation,
     SessionMetadata,
     SessionStore,
     SessionUsage,
@@ -295,6 +297,7 @@ class Session:
         # 摘除标志（见 `detach`）：封住摘除后的 metadata / 账本落盘。构造期就要
         # 存在——_restore_persisted_model 会在 __init__ 里就写一次 metadata。
         self._detached = False
+        self._initializing_metadata = False
         self._session_id = session_id
         self._messages = messages
         self._store = store
@@ -461,8 +464,11 @@ class Session:
         append_system_prompt 追加，两者同时存在时先替换再追加；``model_id`` 是唯一的模型覆盖入口
         （单键查表，命中即切换调用名与 provider，未命中 raise——provider 随映射而来，不再单独下发）。
 
-        覆盖只更新 agent 与待提交的 metadata，由创建路径统一保存。工具 refs 与文本
-        编码先校验。被忽略的字段由 :func:`ignored_override_fields` 决定。
+        每个被应用的字段同步写入 metadata 并落盘——override 是显式动作，其效果必须跨重启（resume）与
+        fork 存活，否则系统提示词 / 工具集 / 开关在重启后变回模板默认，请求前缀与重启前不一致
+        （KV cache 碎裂）。工具 ref 先做纯校验（失败时不落任何字段），文本字段的可编码性同样在应用
+        之前收口（非法 UTF-8 → 落盘就会炸）；被忽略的字段以 :func:`ignored_override_fields` 为统一
+        判据。
         """
         cm = self._context_manager
         agent = self._agent
@@ -479,33 +485,33 @@ class Session:
         if override.tools is not None:
             validate_tool_refs(override.tools)
 
+        # model_id 覆盖走 _apply_model：与运行时切换同一条路径，一并落盘模型记录。
         if override.model_id is not None:
-            self._bind_model(override.model_id)
-            self._sync_model_record()
+            self._apply_model(override.model_id)
 
         if override.system_prompt is not None:
             cm.setin_system_prompt = override.system_prompt
-            self._metadata.system_prompt = override.system_prompt
+            self._record_state(system_prompt=override.system_prompt)
 
         if override.append_system_prompt is not None:
             cm.append_to_system_prompt(override.append_system_prompt)
-            self._metadata.append_system_prompt = cm.append_system_prompt or None
+            self._record_state(append_system_prompt=cm.append_system_prompt or None)
 
         if override.tools is not None:
             agent.set_tools(override.tools)
-            self._metadata.tools = list(override.tools)
+            self._record_state(tools=list(override.tools))
 
         if override.max_turns is not None:
             agent.set_max_turns(override.max_turns)
-            self._metadata.max_turns = override.max_turns
+            self._record_state(max_turns=override.max_turns)
 
         if override.effort is not None:
             agent.set_reasoning_effort(override.effort)
-            self._metadata.reasoning_effort = override.effort
+            self._record_state(reasoning_effort=override.effort)
 
         if override.yolo is not None:
             agent.set_yolo(override.yolo)
-            self._metadata.yolo = override.yolo
+            self._record_state(yolo=override.yolo)
 
         log.info(
             f"Session {self._session_id}: applied agent override "
@@ -881,30 +887,42 @@ class Session:
 
     # ── metadata 管理 ──────────────────────────────
 
-    def prepare_creation(
+    def initialize_creation(
         self,
         *,
         parent_session_id: str | None,
         tags: TagMutation,
         agent_override: AgentOverride | None,
         thinking: bool | None,
-    ) -> None:
-        """把创建参数应用到会话，供创建 hook 读取。"""
-        self._metadata.parent_session_id = parent_session_id
-        self._metadata.tags = tags.tags or None
-        self._metadata.tag_meta = tags.tag_meta or None
-        if agent_override is not None:
-            self.apply_agent_override(agent_override)
-        if thinking is not None:
-            self.agent.set_thinking(thinking)
-            self._metadata.thinking = thinking
+    ) -> datetime:
+        """在注册前执行创建 hook，原子保存参数与 hook 写入的元数据。"""
+        if self._initializing_metadata or self.on_list_change is not None:
+            raise RuntimeError("session creation is already in progress or registered")
+        self._initializing_metadata = True
+        try:
+            self._metadata.parent_session_id = parent_session_id
+            self._metadata.tags = tags.tags or None
+            self._metadata.tag_meta = tags.tag_meta or None
+            if agent_override is not None:
+                self.apply_agent_override(agent_override)
+            if thinking is not None:
+                self.set_thinking(thinking)
+            hooks.invoke("before_session_start", self)
+            self.sync_append_system_prompt()
+        finally:
+            self._initializing_metadata = False
 
-    def save_initial_metadata(self) -> None:
-        """保存创建配置与 hook 注入，此写入成功后才注册会话。"""
-        self._metadata.append_system_prompt = (
-            self._context_manager.append_system_prompt or None
+        created_at = datetime.now()
+        self._metadata.creation = SessionCreation(
+            created_at=created_at,
+            workspace=self.session_workspace,
+            template_name=self.template_name,
+            model_id=self.model_id,
         )
+        if self._detached:
+            raise RuntimeError("session detached during creation")
         self._save_metadata()
+        return created_at
 
     def _list_changed(self) -> None:
         if self.on_list_change is not None:
@@ -916,6 +934,9 @@ class Session:
             log.warning(
                 f"Session {self._session_id}: metadata write skipped (detached)"
             )
+            return
+        # 创建 hook 可调用常规 setter。初始化结束时通过一次写入提交其结果。
+        if self._initializing_metadata:
             return
         self._store.save_metadata(self._session_id, self._metadata)
         completion = (self._metadata.last_turn_end, self._metadata.last_turn_subtype)
@@ -1073,8 +1094,8 @@ class Session:
     def sync_append_system_prompt(self) -> None:
         """把 CM 当前 append_system_prompt 快照进 metadata 并落盘。
 
-        fork 在 before_session_start hook 跑完后调用，保存注入的会话级内容，
-        以便 resume / fork 重建 CM 时复现同一系统提示词。
+        创建及 fork 在 before_session_start hook 跑完后调用，以便之后重建 CM
+        时复现同一系统提示词。
         与记录相同（含同为 None）时跳过，不产生写噪声。
         """
         value = self._context_manager.append_system_prompt or None
@@ -1097,18 +1118,10 @@ class Session:
         无关，跨 provider 切换天然保留（不存在实例更替导致的状态归零）；
         agent 级状态（yolo / max_turns）同样不随切换变化。
         """
-        self._bind_model(model_id)
-        self._persist_model()
-
-    def _bind_model(self, model_id: str) -> None:
         ref = get_config().require_model(model_id)
         self.agent.set_model(ref.name, ref.provider_name)
         self._model_id = ref.id
-
-    def _sync_model_record(self) -> None:
-        self._metadata.model_id = self._model_id
-        self._metadata.model_name = self.agent.model
-        self._metadata.provider_name = self.agent.provider_name
+        self._persist_model()
 
     def _persist_model(self) -> None:
         """把模型身份三元组 (model_id, provider_name, model_name) 记入 metadata 并落盘。
@@ -1124,7 +1137,9 @@ class Session:
         正确、重启后回模板默认。不可编码为 UTF-8 的模型名（配置里的非法转义 /
         远端工具宿主注册的名字）同样是"写不进去"，一并按 best-effort 处理。
         """
-        self._sync_model_record()
+        self._metadata.model_id = self._model_id
+        self._metadata.model_name = self.agent.model
+        self._metadata.provider_name = self.agent.provider_name
         try:
             self._save_metadata()
         except (OSError, UnicodeEncodeError) as e:

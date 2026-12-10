@@ -341,15 +341,12 @@ class SessionManager:
             tags = tuple(tags)
         if session_id is not None:
             adopted = self._adopt_session(
-                session_id, agent_override=agent_override, tags=tags
+                session_id,
+                agent_override=agent_override,
+                tags=tags,
+                parent_session_id=parent_session_id,
             )
             if adopted is not None:
-                if parent_session_id is not None:
-                    log.warning(
-                        f"Session {adopted.session_id}: create-or-adopt ignores "
-                        f"parent session id {parent_session_id!r} "
-                        "(lineage is written once, at creation)"
-                    )
                 return adopted
 
         backend_name = backend if backend is not None else self._default_backend
@@ -383,8 +380,17 @@ class SessionManager:
             if session_id is None
             else store.claim_session_id(session_id)
         )
-        if session_id is not None:
+        if session_id is not None and sid != session_id:
             _warn_alias(session_id, sid)
+            # 空认领目录也可能与另一个后端中的工作集键同名。
+            adopted = self._adopt_session(
+                sid,
+                agent_override=agent_override,
+                tags=tags,
+                parent_session_id=parent_session_id,
+            )
+            if adopted is not None:
+                return adopted
 
         messages: TrackedList[ChainNode] = TrackedList(store.open_log(sid))
 
@@ -396,22 +402,20 @@ class SessionManager:
             workspace=workspace,
         )
         try:
-            session.prepare_creation(
+            # 重建已删除的 ID 时先清掉上一会话的缓存窗口。
+            CacheStore(sid).clear()
+            created_at = session.initialize_creation(
                 parent_session_id=parent_session_id,
                 tags=initial_tags,
                 agent_override=agent_override,
                 thinking=thinking,
             )
-            # 重建已删除的 ID 时先清掉上一会话的缓存窗口。
-            CacheStore(sid).clear()
-            hooks.invoke("before_session_start", session)
-            session.save_initial_metadata()
         except BaseException:
             session.detach()
             self._schedule_teardown(session)
             raise
 
-        self._record_session_catalog(session)
+        self._record_session_catalog(session, created_at=created_at)
         self._register(session)
 
         log.info(f"Session created: {sid} (template={template.name})")
@@ -428,7 +432,11 @@ class SessionManager:
         self.touch(session_id)
 
     def _record_session_catalog(
-        self, session: Session, *, forked_from: str | None = None
+        self,
+        session: Session,
+        *,
+        forked_from: str | None = None,
+        created_at: datetime | None = None,
     ) -> None:
         """把**新建**会话登记进用量目录（`wing.metrics.catalog`，写一次即不再更新）。
 
@@ -441,6 +449,7 @@ class SessionManager:
             workspace=session.session_workspace,
             template_name=session.template_name,
             model_id=session.model_id,
+            created_at=created_at,
         )
 
     def backfill_session_catalog(self) -> int:
@@ -602,6 +611,7 @@ class SessionManager:
         *,
         agent_override: AgentOverride | None,
         tags: Iterable[str] | None,
+        parent_session_id: str | None,
     ) -> Session | None:
         """create-or-adopt 的「已存在」分支：收养既有会话。
 
@@ -630,6 +640,11 @@ class SessionManager:
         session = self.resume_session(session_id, agent_override=agent_override)
         if tags:
             session.apply_tag_ops(add=tags)
+        if parent_session_id is not None:
+            log.warning(
+                f"Session {session.session_id}: create-or-adopt ignores parent session "
+                f"id {parent_session_id!r} (lineage is written once, at creation)"
+            )
         log.info(f"Session adopted: {session.session_id} (create-or-adopt)")
         return session
 
@@ -1091,11 +1106,9 @@ class SessionManager:
             raise RuntimeError(f"store '{store.name}' does not support archiving")
 
         if not store.is_listed_session(resolved_id):
-            # 准入判据 = **展示判据**（history 或带标签的 metadata，与列表 /
-            # 归档区重建同一口径）：只有"会出现在 ps 里的会话"才值得归档。
+            # 归档准入与归档索引重建共用 history 或标签判据。
             # - 只写过 metadata（模型绑定 / workspace 等）却没发言、没标签的目录：
-            #   它本来就不出现在任何列表里，归档它只会造出一个"索引重建后不可
-            #   发现"的归档条目；
+            #   归档后会被索引重建忽略；
             # - 只传过媒体的会话同档（media 目录留在 live 区不动）。
             # 如实回答空动作，而不是让 store 抛 FileNotFoundError（500）。
             return False, "nothing to archive"
@@ -1311,6 +1324,8 @@ class SessionManager:
                 if epoch is None or epoch >= threshold:
                     continue
                 if PIN_TAG in sanitize_tags(summary.metadata.tags):
+                    continue
+                if not store.is_listed_session(summary.id):
                     continue
                 candidates.append((store, summary.id))
         return candidates

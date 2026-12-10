@@ -186,22 +186,18 @@ class MemorySessionStore(SessionStore):
         """认领键 = 请求值本身（内存字典没有别名，不存在"两个名字一个键"）。"""
         return validate_session_id(session_id)
 
+    def iter_session_ids(self) -> Iterator[str]:
+        for session_id in self._metadata.keys() | self._logs.keys():
+            if self.exists(session_id):
+                yield session_id
+
     def list_summaries(self) -> list[SessionSummary]:
-        """列举可用于展示的摘要（有日志记录或带标签的 metadata）。
-
-        无名但带标的会话也列出（例如首条消息是纯图）：是否最终进列表由
-        SessionManager 根据标题和标签决定。
-
-        与 file 后端"目录名不过闸门即跳过"的口径一致：memory 后端的 key 由
-        会话层确定（默认自生成，编排方可经 create-or-adopt 指定），天然通过
-        闸门——这里无需再过滤。
-        """
-        result: list[SessionSummary] = []
-        for session_id in set(self._metadata) | set(self._logs):
-            summary = self.read_summary(session_id)
-            if summary is not None:
-                result.append(summary)
-        return result
+        """列举带标题、标签或历史的会话摘要。"""
+        return [
+            summary
+            for session_id in self._metadata.keys() | self._logs.keys()
+            if (summary := self.read_summary(session_id)) is not None
+        ]
 
     def read_summary(self, session_id: str) -> SessionSummary | None:
         metadata = self.load_metadata(session_id) or SessionMetadata()
@@ -209,7 +205,7 @@ class MemorySessionStore(SessionStore):
         has_records = (
             message_log is not None and next(message_log.iter_all(), None) is not None
         )
-        if not has_records and not metadata.tags:
+        if not (has_records or metadata.tags or metadata.session_name):
             return None
         return SessionSummary(
             id=session_id,

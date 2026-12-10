@@ -76,3 +76,89 @@ async def test_empty_sessions_are_durable_before_tagging_and_wake(probe: Probe) 
     assert (await receiver.watch.expect("turn_result", within=20)).data["result"] == (
         "target got wake"
     )
+
+
+@pytest.mark.parametrize("backend", ["file", "memory"])
+async def test_named_empty_session_stays_visible_after_removing_its_last_tag(
+    probe: Probe, backend: str
+) -> None:
+    http = probe.driver_required.http
+    created = await http.request(
+        "POST", "/api/session/create", body={"backend": backend, "tags": ["temporary"]}
+    )
+    sid = created["session_id"]
+    await http.request(
+        "POST",
+        "/api/session/update",
+        body={"session_id": sid, "title": "Empty with title"},
+    )
+    tagged = await http.request(
+        "POST",
+        "/api/session/tag",
+        body={"session_id": sid, "remove": ["temporary"]},
+    )
+    assert tagged["tags"] == []
+    for params in ({}, {"status": "idle"}):
+        row = require_session_row(
+            await http.request("GET", "/api/session/list", params=params), sid
+        )
+        assert row["name"] == "Empty with title"
+        assert row["tags"] == []
+    assert not (probe.env.session_dir(sid) / "history.jsonl").exists()
+
+    if backend == "file":
+        archived = await http.request(
+            "POST", "/api/session/archive", body={"session_id": sid}
+        )
+        assert archived["archived"] is False
+        assert archived["detail"] == "nothing to archive"
+        await probe.restart_gateway()
+        row = require_session_row(await probe.driver_required.http.list_sessions(), sid)
+        assert row["name"] == "Empty with title"
+        assert row["status"] == "inactive"
+
+
+async def test_file_claim_alias_adopts_the_existing_memory_session(
+    probe: Probe,
+) -> None:
+    probe.register(SOURCE_MODEL, Turn.of(text="in memory"))
+    driver = probe.driver_required
+    http = driver.http
+    sid = "Memory-Alias"
+    probe.env.session_dir(sid).mkdir()
+    alias = sid.lower()
+    if not probe.env.session_dir(alias).is_dir():
+        pytest.skip("requires a case-insensitive filesystem")
+    created = await http.request(
+        "POST",
+        "/api/session/create",
+        body={
+            "session_id": sid,
+            "backend": "memory",
+            "parent_session_id": "memory-parent",
+            "tags": ["memory-tag"],
+            "agent": {"model_id": SOURCE_MODEL},
+        },
+    )
+    assert created["backend"] == "memory"
+    session = await driver.attach(sid)
+    assert (await session.chat("original title")).data["result"] == "in memory"
+    before = (await session.get())["messages"]
+    adopted = await http.request(
+        "POST",
+        "/api/session/create",
+        body={
+            "session_id": alias,
+            "backend": "file",
+            "parent_session_id": "ignored-parent",
+            "tags": ["adopted"],
+        },
+    )
+    assert adopted["session_id"] == sid
+    assert adopted["backend"] == "memory"
+    assert adopted["parent_session_id"] == "memory-parent"
+    row = require_session_row(await http.list_sessions(), sid)
+    assert row["name"] == "original title"
+    assert row["tags"] == ["memory-tag", "adopted"]
+    assert (await session.get())["messages"] == before
+    assert probe.history(sid).metadata() is None

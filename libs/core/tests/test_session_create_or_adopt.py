@@ -405,6 +405,41 @@ class TestFilesystemAliases:
         assert adopted.tags == ["x", "y"]
 
     @pytest.mark.asyncio
+    async def test_empty_file_claim_adopts_the_loaded_memory_session(
+        self, tmp_path: Path
+    ) -> None:
+        file_store = _CaseInsensitiveFileStore(tmp_path / "sessions")
+        canonical_id = "Memory-Alias"
+        file_store.claim_session_id(canonical_id)
+        manager = SessionManager({"file": file_store, "memory": MemorySessionStore()})
+        existing = manager.create_session(
+            session_id=canonical_id,
+            backend="memory",
+            parent_session_id="original-parent",
+            tags=["original"],
+        )
+        existing.set_title("original title")
+        seed_messages(existing, "original history")
+
+        adopted = manager.create_session(
+            session_id=canonical_id.lower(),
+            backend="file",
+            parent_session_id="ignored-parent",
+            tags=["adopted"],
+        )
+
+        assert adopted is existing
+        assert existing.store.name == "memory"
+        assert existing.parent_session_id == "original-parent"
+        assert existing.session_name == "original title"
+        assert existing.tags == ["original", "adopted"]
+        assert (
+            existing.context_manager.get_context_window()[0].content
+            == "original history"
+        )
+        assert not file_store.exists(canonical_id)
+
+    @pytest.mark.asyncio
     async def test_alias_resolves_from_disk_too(self, tmp_path: Path):
         """冷路径（不在内存）：变体 resume 归一到同一会话，不得再水合一份。"""
         store = _CaseInsensitiveFileStore(tmp_path / "sessions")

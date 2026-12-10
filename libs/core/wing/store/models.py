@@ -1,13 +1,15 @@
 # wing/store/models.py
 """持久化模型：metadata / 用量账本 / 标签记录 / 列表与归档条目。
 
-这些类是**落盘格式与协议投影的共同事实**（``metadata.json`` 的字段名即响应字段
-名），字段改动同时改变两者。
+这些类定义存储格式。网关从中投影需要公开的字段。
 """
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from datetime import datetime
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator
 
 
 class FileRef(BaseModel):
@@ -68,6 +70,20 @@ class SessionUsage(BaseModel):
     tool_time_ms: int = 0
 
 
+class SessionCreation(BaseModel):
+    """用量目录回填所需的创建时间与初始配置。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    created_at: Annotated[
+        datetime,
+        PlainSerializer(lambda timestamp: timestamp.isoformat(), return_type=str),
+    ]
+    workspace: str | None = None
+    template_name: str | None = None
+    model_id: str | None = None
+
+
 class SessionMetadata(BaseModel):
     """Session 持久元数据。全字段可选，序列化时排除 None。
 
@@ -121,6 +137,7 @@ class SessionMetadata(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    creation: SessionCreation | None = None
     session_name: str | None = None
     workspace: str | None = None
     last_interaction: str | None = None

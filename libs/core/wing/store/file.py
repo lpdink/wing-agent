@@ -483,7 +483,7 @@ class FileSessionStore(SessionStore):
         ).exists()
 
     def is_listed_session(self, session_id: str) -> bool:
-        """展示判据（见基类契约）：``history.jsonl`` 或带标签的 metadata。"""
+        """归档准入判据为有历史或标签。"""
         try:
             session_dir = self._session_dir(session_id)
         except ValueError:
@@ -558,33 +558,24 @@ class FileSessionStore(SessionStore):
                 return name
         return None
 
+    def _iter_session_dir_ids(self) -> Iterator[str]:
+        if self._root.exists():
+            for directory in self._root.iterdir():
+                if is_valid_session_id(directory.name) and directory.is_dir():
+                    yield directory.name
+
+    def iter_session_ids(self) -> Iterator[str]:
+        for session_id in self._iter_session_dir_ids():
+            if self.exists(session_id):
+                yield session_id
+
     def list_summaries(self) -> list[SessionSummary]:
-        """列举可用于展示的摘要（history.jsonl 或带标签的 metadata）。
-
-        无名但带标的会话也列出（例如首条消息是纯图）：是否最终进列表由
-        SessionManager 根据标题和标签决定。
-
-        目录名不过 session id 闸门的一律跳过：它们不是会话（也无法经任何
-        API 寻址——解析闸门同样拒绝），可能只是 root 里的杂物，或是存储
-        自己的点命名空间（``.archive``）。闸门只防穿越与卫生，因此
-        "点开头 / 含 ``..`` / 控制字符 / 超长"之外的名字都可能是合法会话
-        （编排方可自带 UUID 等任意 id）。
-        标题回退从 history.jsonl 提取第一条 user 消息；history.jsonl 不可读
-        时仍列出该 session（first_user_message 为 None）。
-        """
-        if not self._root.exists():
-            return []
-
-        result: list[SessionSummary] = []
-        for session_dir in self._root.iterdir():
-            if not session_dir.is_dir():
-                continue
-            if not is_valid_session_id(session_dir.name):
-                continue
-            summary = self.read_summary(session_dir.name)
-            if summary is not None:
-                result.append(summary)
-        return result
+        """列举带标题、标签或历史的会话摘要。"""
+        return [
+            summary
+            for session_id in self._iter_session_dir_ids()
+            if (summary := self.read_summary(session_id)) is not None
+        ]
 
     def read_summaries_for_ids(self, session_ids: Set[str]) -> Iterator[SessionSummary]:
         valid_ids = {validate_session_id(session_id) for session_id in session_ids}
@@ -605,7 +596,9 @@ class FileSessionStore(SessionStore):
     def read_summary(self, session_id: str) -> SessionSummary | None:
         session_dir = self._session_dir(session_id)
         metadata = self.load_metadata(session_id) or SessionMetadata()
-        if not self._looks_like_session(session_dir, metadata):
+        if not metadata.session_name and not self._looks_like_session(
+            session_dir, metadata
+        ):
             return None
         return SessionSummary(
             id=session_id,
@@ -794,8 +787,7 @@ class FileSessionStore(SessionStore):
     def _looks_like_session(
         self, session_dir: Path, metadata: SessionMetadata | None
     ) -> bool:
-        """归档区「是会话」的判据（与 live 区 ``list_summaries`` 同一口径）：
-        有 ``history.jsonl`` 或带标签的 metadata。
+        """归档准入与索引重建的判据为有历史或标签。
 
         收编（索引在）与重建（索引缺失）共用本判据——否则同一个盘上"两次列表
         结果不一样"（索引在时收编、索引重建后又消失）。

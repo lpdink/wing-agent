@@ -181,7 +181,7 @@ async def test_list_stream_survives_provider_construction_failure(probe: Probe) 
         headers={"X-Client-Id": driver.client_id},
         body={"session_id": sid, "replay": False},
     )
-    await session.send("start the session")
+    await session.send("materialize the session")
     turn = await session.watch.expect("turn_result")
     assert turn.data["subtype"] == "error_during_execution", turn.data
     assert any(err.startswith("InvalidURL:") for err in turn.data["errors"])

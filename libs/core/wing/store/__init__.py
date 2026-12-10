@@ -14,6 +14,7 @@ from wing.store.memory import MemorySessionStore
 from wing.store.models import (
     ArchivedSession,
     FileRef,
+    SessionCreation,
     SessionMetadata,
     SessionSummary,
     SessionUsage,
@@ -27,6 +28,7 @@ __all__ = [
     "FileRef",
     "HistoryWriteUncertain",
     "MessageLog",
+    "SessionCreation",
     "SessionMetadata",
     "SessionStore",
     "SessionSummary",

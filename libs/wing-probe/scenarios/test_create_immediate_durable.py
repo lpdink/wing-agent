@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -18,7 +20,7 @@ _METADATA = "metadata.json"
 
 
 def _catalog_rows(probe: Probe) -> list[dict]:
-    """只读对账 ``session_catalog``（端点之外的第二视角；库还没建 = 没有行）。"""
+    """用只读连接读取 ``session_catalog``。"""
     path = probe.env.wing_home / "core" / "wing.db"
     with closing(read_only_connect(path)) as conn:
         return [
@@ -77,6 +79,7 @@ async def test_empty_session_persists_creation_and_hook_across_restart(
     (catalog,) = _catalog_rows(probe)
     assert catalog["session_id"] == sid
     assert catalog["created_source"] == "create"
+    assert catalog["created_ts"] == metadata["creation"]["created_at"]
     assert catalog["model_id"] == MODEL
 
     # 硬停隔离网关，排除退出时的 flush 对初始持久化的影响。
@@ -129,3 +132,120 @@ async def test_first_message_starts_history_and_updates_metadata(probe: Probe) -
     ]
     user = [record for record in records if record.get("role") == "user"]
     assert user and user[0]["content"] == "hello"
+
+
+@pytest.mark.probe_env(models=[MODEL], hooks=["hooks/*.py"])
+@pytest.mark.asyncio
+async def test_failed_hook_metadata_commit_does_not_leave_an_adoptable_session(
+    probe: Probe,
+) -> None:
+    root = probe.env.root
+    (root / "hooks").mkdir()
+    (root / "hooks" / "set_title.py").write_text(
+        "from pathlib import Path\n"
+        "from wing.hooks import hooks\n"
+        '@hooks.on("before_session_start")\n'
+        "def inject(session, **context):\n"
+        '    session.set_title("Hook title")\n'
+        '    with Path("create-attempts").open("a", encoding="utf-8") as marker:\n'
+        '        marker.write(f"{session.parent_session_id}\\n")\n'
+        '    if session.parent_session_id == "failed-parent":\n'
+        "        session.context_manager.append_to_system_prompt(chr(0xD800))\n"
+        "    else:\n"
+        '        session.context_manager.append_to_system_prompt("Retry hook")\n',
+        encoding="utf-8",
+    )
+    http = probe.driver_required.http
+    assert (await http.reload())["ok"] is True
+    sid = "retry-after-hook"
+    with pytest.raises(DriverHttpError) as failure:
+        await http.request(
+            "POST",
+            "/api/session/create",
+            body={"session_id": sid, "parent_session_id": "failed-parent"},
+        )
+    assert failure.value.status == 400
+    assert probe.history(sid).metadata() is None
+    assert _catalog_rows(probe) == []
+    with pytest.raises(DriverHttpError) as missing:
+        await probe.resume(sid)
+    assert missing.value.status == 404
+
+    created = await http.request(
+        "POST",
+        "/api/session/create",
+        body={
+            "session_id": sid,
+            "parent_session_id": "retry-parent",
+            "thinking": False,
+            "agent": {"model_id": MODEL, "system_prompt": "Retry system prompt"},
+        },
+    )
+    assert created["session_id"] == sid
+    assert created["parent_session_id"] == "retry-parent"
+    metadata = probe.history(sid).metadata()
+    assert metadata is not None
+    assert metadata["session_name"] == "Hook title"
+    assert metadata["system_prompt"] == "Retry system prompt"
+    assert metadata["append_system_prompt"] == "Retry hook"
+    assert metadata["thinking"] is False
+    assert (root / "create-attempts").read_text(encoding="utf-8").splitlines() == [
+        "failed-parent",
+        "retry-parent",
+    ]
+    (row,) = _catalog_rows(probe)
+    assert row["session_id"] == sid and row["parent_session_id"] == "retry-parent"
+
+
+@pytest.mark.probe_env(models=[MODEL])
+@pytest.mark.asyncio
+async def test_catalog_backfills_empty_sessions_after_database_contention(
+    probe: Probe,
+) -> None:
+    http = probe.driver_required.http
+    path = probe.env.wing_home / "core" / "wing.db"
+    expected = {}
+    with closing(sqlite3.connect(path, isolation_level=None)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        for explicit_id, tags in ((None, []), ("external-empty", ["control"])):
+            body = {
+                "session_id": explicit_id,
+                "tags": tags,
+                "workspace": str(probe.workspace),
+                "agent": {"model_id": MODEL},
+            }
+            created = await http.request("POST", "/api/session/create", body=body)
+            sid = created["session_id"]
+            metadata = probe.history(sid).metadata()
+            assert metadata is not None
+            assert not (probe.env.session_dir(sid) / _HISTORY).exists()
+            expected[sid] = metadata["creation"]
+        assert _catalog_rows(probe) == []
+        blocker.execute("ROLLBACK")
+
+    moved = probe.workspace / "moved"
+    moved.mkdir()
+    await http.request(
+        "POST",
+        "/api/session/update",
+        body={"session_id": "external-empty", "workspace": str(moved)},
+    )
+    assert (await http.get_session_info("external-empty"))["workdir"] == str(moved)
+
+    await probe.env.kill_gateway()
+    await probe.restart_gateway()
+    try:
+        async with asyncio.timeout(15):
+            while len(rows := _catalog_rows(probe)) < len(expected):
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail(f"catalog backfill only restored {rows!r}")
+
+    assert {row["session_id"] for row in rows} == set(expected)
+    for row in rows:
+        creation = expected[row["session_id"]]
+        assert row["created_source"] == "create"
+        assert row["created_ts"] == creation["created_at"]
+        assert row["workspace"] == creation["workspace"] == str(probe.workspace)
+        assert row["template_name"] == creation["template_name"]
+        assert row["model_id"] == creation["model_id"] == MODEL

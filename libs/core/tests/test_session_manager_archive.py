@@ -106,11 +106,7 @@ class TestExplicitArchive:
     async def test_metadata_only_session_is_not_archivable(
         self, root: Path, file_store: FileSessionStore
     ) -> None:
-        """只写过 metadata（未发言、未打标）的目录不算"会话"：归档是空动作。
-
-        它本来就不出现在任何列表里；归档它只会造出一个"索引重建后不可发现"的
-        归档条目（CI review N4）。准入判据 = 展示判据。
-        """
+        """归档索引需要历史或标签，以便重建时能发现该条目。"""
         session = SessionManager({"file": file_store}).create_session()
         # 只写 metadata 的会话（工具 / 脚本产物）：直接落一份，不经过会话对象
         file_store.save_metadata(

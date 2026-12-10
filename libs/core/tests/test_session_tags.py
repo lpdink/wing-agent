@@ -442,7 +442,6 @@ class TestCreateAndProjection:
     @pytest.mark.asyncio
     async def test_create_with_tags(self, file_sm: SessionManager):
         session = file_sm.create_session(tags=["scheduler", "task=x"])
-        seed_messages(session, "hello")  # 列表只收"有标题素材"的会话（既有语义）
         assert session.tags == ["scheduler", "task=x"]
 
         infos = {i.id: i for i in file_sm.list_sessions()}
@@ -454,7 +453,6 @@ class TestCreateAndProjection:
     ):
         """创建即打标的时间 = 创建时刻（同一 ``apply_tag_ops`` 路径）。"""
         session = file_sm.create_session(tags=["pin"])
-        seed_messages(session, "hello")
 
         meta = session.tag_meta
         assert meta["pin"].added_at is not None

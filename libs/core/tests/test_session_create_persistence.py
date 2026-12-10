@@ -64,7 +64,7 @@ class TestCreation:
         session = sm.create_session()
 
         sid = session.session_id
-        assert _raw(root, sid) == {"template_name": "default"}
+        assert _raw(root, sid)["template_name"] == "default"
         assert not (root / sid / "history.jsonl").exists()
         assert sm.list_sessions() == []
         assert [row["session_id"] for row in _catalog_rows()] == [sid]
@@ -77,7 +77,7 @@ class TestCreation:
         session = sm.create_session(session_id="20250102-030405-abcdef")
 
         assert (root / session.session_id).is_dir()
-        assert _raw(root, session.session_id) == {"template_name": "default"}
+        assert _raw(root, session.session_id)["template_name"] == "default"
         assert FileSessionStore(root).exists(session.session_id)
         assert (
             _restart(root).resume_session(session.session_id).session_id
@@ -188,16 +188,15 @@ class TestTheFirstMessage:
     async def test_history_appears_with_the_first_message(
         self, sm: SessionManager, root: Path
     ) -> None:
-        """``history.jsonl`` 只在有消息时出现（空会话永远没有它）。"""
+        """第一次追加消息才创建历史文件。"""
         session = sm.create_session()
         sid = session.session_id
         assert not (root / sid / "history.jsonl").exists()
 
-        await _post(session, "hello")
         seed_messages(session, "hello")
 
         lines = (root / sid / "history.jsonl").read_text(encoding="utf-8").splitlines()
-        assert lines, "first message must be durably recorded"
+        assert any(json.loads(line).get("content") == "hello" for line in lines)
 
 
 # ============================================================
