@@ -25,6 +25,7 @@ from .compaction import (
     resolve_context_tokens,
 )
 from .manager import ContextManager, record_manual_compaction_failure
+from .resources import preview_context_prompts
 
 __all__ = [
     "CacheLedger",
@@ -35,6 +36,7 @@ __all__ = [
     "PendingCompact",
     "build_report",
     "pick_cut",
+    "preview_context_prompts",
     "resolve_context_tokens",
     "record_manual_compaction_failure",
     "empty_report",

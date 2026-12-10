@@ -21,16 +21,7 @@ from wing.config import (
     Config,
     resolve_model_display_name,
 )
-from wing.context import Compactor
-from wing.context.resources import (
-    append_prompt,
-    build_skills_prompt,
-    load_all_skills,
-    load_rule_files,
-    render_skills_info,
-    render_system_prompt,
-    rules_prompt,
-)
+from wing.context import Compactor, preview_context_prompts
 from wing.provider.base import configured_thinking
 from wing.provider.pool import peek_provider
 from wing.schema import Tool
@@ -259,19 +250,26 @@ class AgentTemplateManager:
         if effort is None:
             effort = active_config.reasoning_effort
 
-        tools = template.resolved_tools
-        if override.tools is not None:
-            tools = [tool_registry.require(ref) for ref in override.tools]
-        tool_names = sorted(index_tools_by_llm_name(tools))
-
-        rules, rule_files = rules_prompt(
-            load_rule_files(template.rules_patterns, None, warn=False)
+        override_tools = (
+            [tool_registry.require(ref) for ref in override.tools]
+            if override.tools is not None
+            else None
         )
-        skills = load_all_skills(template.skills_patterns, None, warn=False)
+        # 创建先绑定模板工具，再应用覆盖。
+        tools = index_tools_by_llm_name(template.resolved_tools)
+        if override_tools is not None:
+            tools = index_tools_by_llm_name(override_tools)
+
         base_prompt = (
             template.system_prompt
             if override.system_prompt is None
             else override.system_prompt
+        )
+        system_prompt, skills_info = preview_context_prompts(
+            base_prompt,
+            override.append_system_prompt or "",
+            skills_patterns=template.skills_patterns,
+            rules_patterns=template.rules_patterns,
         )
         yolo = template.yolo if override.yolo is None else override.yolo
         return template.name, AgentConfiguration(
@@ -285,21 +283,11 @@ class AgentTemplateManager:
             thinking=thinking,
             reasoning_effort=effort,
             yolo=config.yolo if yolo is None else yolo,
-            tools=tool_names,
+            tools=sorted(tools),
             context_window_tokens=window,
             keep_recent_tokens=keep_recent,
-            system_prompt=render_system_prompt(
-                base_prompt,
-                append_prompt("", override.append_system_prompt or ""),
-                rules,
-                build_skills_prompt(skills),
-            ),
-            skills_info=render_skills_info(
-                template.skills_patterns,
-                skills,
-                template.rules_patterns,
-                rule_files,
-            ),
+            system_prompt=system_prompt,
+            skills_info=skills_info,
         )
 
     @property

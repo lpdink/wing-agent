@@ -37,6 +37,54 @@ _DEFAULT_AGENT_SKILL_TEMPLATE = """## {name}
 More detail in: "{dir}/SKILL.md" """
 
 
+@dataclass(frozen=True)
+class ContextResources:
+    rule_files: list["RuleFile"]
+    rules_prompt: str
+    rule_paths: list[str]
+    skills: dict[str, AgentSkill]
+    skills_prompt: str
+
+
+def load_context_resources(
+    skills_patterns: list[str],
+    rules_patterns: list[str],
+    workspace: Path | None,
+    *,
+    warn: bool = True,
+) -> ContextResources:
+    rule_files = load_rule_files(rules_patterns, workspace, warn=warn)
+    rules, rule_paths = rules_prompt(rule_files)
+    skills = load_all_skills(skills_patterns, workspace, warn=warn)
+    return ContextResources(
+        rule_files, rules, rule_paths, skills, build_skills_prompt(skills)
+    )
+
+
+def preview_context_prompts(
+    system_prompt: str,
+    appended: str,
+    *,
+    skills_patterns: list[str],
+    rules_patterns: list[str],
+) -> tuple[str, str]:
+    """在默认目录读取并渲染预览所需的完整系统提示词及资源清单。"""
+    resources = load_context_resources(
+        skills_patterns, rules_patterns, None, warn=False
+    )
+    return (
+        render_system_prompt(
+            system_prompt,
+            append_prompt("", appended),
+            resources.rules_prompt,
+            resources.skills_prompt,
+        ),
+        render_skills_info(
+            skills_patterns, resources.skills, rules_patterns, resources.rule_paths
+        ),
+    )
+
+
 def _resolve_patterns(patterns: list[str], workspace: Path | None) -> list[str]:
     """将 glob patterns 解析为实际路径列表。
 

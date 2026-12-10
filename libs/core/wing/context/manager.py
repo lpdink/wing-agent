@@ -13,11 +13,9 @@ from wing.chain import TrackedList
 from wing.common.logger import log
 from wing.provider.base import ModelProvider
 from wing.schema import (
-    AgentSkill,
     CacheObservation,
     CachePart,
     CacheProbe,
-    CacheSource,
     ChainNode,
     LLMResponse,
     LLMUsage,
@@ -45,15 +43,11 @@ from .compaction import (
     resolve_context_tokens,
 )
 from .resources import (
-    RuleFile,
     append_prompt,
-    build_skills_prompt,
     collect_skill_sources,
-    load_all_skills,
-    load_rule_files,
+    load_context_resources,
     render_skills_info,
     render_system_prompt,
-    rules_prompt,
     skill_block,
 )
 
@@ -118,20 +112,7 @@ class ContextManager:
         self._skills_patterns = skills_patterns or []
         self._rules_patterns = rules_patterns or []
 
-        # _rules_files：实际匹配并成功读取的规则文件路径（load_rule_files 的投影）
-        # _rule_files 同时保存内容与加载时刻的文件事实（缓存账本的 `src`）。
-        self._rule_files: list[RuleFile] = load_rule_files(
-            self._rules_patterns, self._workspace
-        )
-        self._rules_prompt, self._rules_files = rules_prompt(self._rule_files)
-        self._skills_cache: dict[str, AgentSkill] = load_all_skills(
-            self._skills_patterns, self._workspace
-        )
-        self._skills_prompt = build_skills_prompt(self._skills_cache)
-        # skills 的 `src`（path/mtime/size）加载时采集一次，热路径不再 stat。
-        self._skill_sources: dict[str, CacheSource] = collect_skill_sources(
-            self._skills_cache
-        )
+        self._load_resources()
         # 会话级持久状态（metadata.append_system_prompt）：Session 构造时恢复、
         # create/update 后落盘——丢失会让系统提示词变化，碎掉 KV cache 前缀。
         self.append_system_prompt: str = ""
@@ -306,10 +287,18 @@ class ContextManager:
 
     def reload_skills_and_rules(self) -> None:
         """重新加载 skills 和 rules，用于 /reload 命令。"""
-        self._rule_files = load_rule_files(self._rules_patterns, self._workspace)
-        self._rules_prompt, self._rules_files = rules_prompt(self._rule_files)
-        self._skills_cache = load_all_skills(self._skills_patterns, self._workspace)
-        self._skills_prompt = build_skills_prompt(self._skills_cache)
+        self._load_resources()
+
+    def _load_resources(self) -> None:
+        resources = load_context_resources(
+            self._skills_patterns, self._rules_patterns, self._workspace
+        )
+        self._rule_files = resources.rule_files
+        self._rules_prompt = resources.rules_prompt
+        self._rules_files = resources.rule_paths
+        self._skills_cache = resources.skills
+        self._skills_prompt = resources.skills_prompt
+        # skills 的 `src`（path/mtime/size）加载时采集一次，热路径不再 stat。
         self._skill_sources = collect_skill_sources(self._skills_cache)
 
     # ── 缓存账本（探针只观察，绝不改写请求）─────────

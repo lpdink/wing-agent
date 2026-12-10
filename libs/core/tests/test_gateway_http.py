@@ -1043,7 +1043,6 @@ class TestSessionInfo:
             "message_count": 0,
             "total_tokens": 0,
             "context_window_tokens": 128000,
-            "keep_recent_tokens": 12000,
             "thinking": False,
             "reasoning_effort": None,
         }
@@ -1060,6 +1059,7 @@ class TestSessionInfo:
         mock_session.status = "idle"
         mock_session.agent.context_manager.get_skills_info.return_value = ""
         mock_session.agent.context_manager.system_prompt.content = ""
+        mock_session.agent.context_manager.compactor.keep_recent_tokens = 12000
         mock_runtime.get_session.return_value = mock_session
         mock_session.tag_meta = {}
         mock_session.usage = SessionUsage()
@@ -1081,7 +1081,6 @@ class TestSessionInfo:
             "message_count": 0,
             "total_tokens": 0,
             "context_window_tokens": 128000,
-            "keep_recent_tokens": 12000,
             "thinking": False,
             "reasoning_effort": None,
         }
@@ -1098,6 +1097,7 @@ class TestSessionInfo:
         mock_session.status = "waiting"
         mock_session.agent.context_manager.get_skills_info.return_value = ""
         mock_session.agent.context_manager.system_prompt.content = ""
+        mock_session.agent.context_manager.compactor.keep_recent_tokens = 12000
         mock_runtime.get_session.return_value = mock_session
         mock_session.tag_meta = {}
         mock_session.usage = SessionUsage()

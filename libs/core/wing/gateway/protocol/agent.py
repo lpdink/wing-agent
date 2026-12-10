@@ -41,8 +41,8 @@ class AgentConfigurationInfo(BaseModel):
         default=None, description=f"推理力度: {REASONING_EFFORT_VALUES}"
     )
     yolo: bool = Field(description="yolo 模式是否开启")
-    skills_info: str = Field(default="", description="已安装的 skills 信息")
-    system_prompt: str = Field(default="", description="完整系统提示词")
+    skills_info: str = Field(description="已安装的 skills 信息")
+    system_prompt: str = Field(description="完整系统提示词")
 
 
 class ResolvedAgent(AgentConfigurationInfo):

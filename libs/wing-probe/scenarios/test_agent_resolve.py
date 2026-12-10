@@ -24,9 +24,6 @@ ALT_SPEC = {
 def _disk_snapshot(root: Path) -> dict[Path, tuple[int, int]]:
     snapshot = {}
     for path in root.rglob("*"):
-        # uvicorn access log 与网关业务数据分开观察。
-        if path == root / "gateway.log":
-            continue
         stat = path.stat()
         snapshot[path.relative_to(root)] = (stat.st_size, stat.st_mtime_ns)
     return snapshot
@@ -173,6 +170,7 @@ async def test_resolve_renders_resources_without_invoking_create_hook(
         "---\nname: preview-skill\ndescription: A skill for previews\n---\nSkill body\n",
         encoding="utf-8",
     )
+    (root / "invalid-skill.md").write_text("Missing front matter", encoding="utf-8")
     config_path = probe.env.gateway_config_path()
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     config["providers"][0].update(
@@ -185,9 +183,12 @@ async def test_resolve_renders_resources_without_invoking_create_hook(
             "model": DEFAULT_MODEL,
             "system_prompt": "Template prompt",
             "rules": ["rules.md"],
-            "skills": ["SKILL.md"],
+            "skills": ["SKILL.md", "invalid-skill.md"],
             "tools": ["Bash"],
         }
+    )
+    config["agents"].append(
+        {"name": "collision", "model": DEFAULT_MODEL, "tools": ["Read", "Read"]}
     )
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     assert (await http.reload())["ok"] is True
@@ -206,6 +207,27 @@ async def test_resolve_renders_resources_without_invoking_create_hook(
     assert "preview-skill" in resolved["skills_info"]
     assert "rules.md" in resolved["skills_info"]
     assert _disk_snapshot(root) == before
+    errors = []
+    for endpoint, template_field in (
+        (RESOLVE, "template"),
+        ("/api/session/create", "template_name"),
+    ):
+        with pytest.raises(DriverHttpError) as caught:
+            await http.request(
+                "POST",
+                endpoint,
+                body={template_field: "collision", "agent": {"tools": []}},
+            )
+        assert caught.value.status == 400
+        errors.append(caught.value.call.response)
+    assert (
+        errors[0]
+        == errors[1]
+        == {
+            "error": "bad_request",
+            "detail": "LLM name collision: 'Read' is claimed by both Read and Read",
+        }
+    )
     assert not (root / "create-hook-ran").exists()
     metrics = await scrape_metrics(http)
     assert metrics.value("wing_sessions_live", status="idle") == 0

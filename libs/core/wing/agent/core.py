@@ -902,7 +902,6 @@ class WingAgent:
         不做部分降级：报一个编造的默认值比大声失败更糟。
         """
         count, tokens = self.context_manager.get_context_stats()
-        compactor = self.context_manager.compactor
         return {
             "model": self.model,
             "thinking": self.thinking,
@@ -910,7 +909,6 @@ class WingAgent:
             "message_count": count,
             "total_tokens": tokens,
             "context_window_tokens": self.context_manager.context_window_tokens,
-            "keep_recent_tokens": compactor.keep_recent_tokens if compactor else 0,
             "tools": [t.effective_llm_name for t in self.tools] if self.tools else [],
             "api_url": getattr(self.model_provider, "base_url", "unknown"),
         }

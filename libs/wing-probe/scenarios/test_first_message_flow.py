@@ -11,16 +11,55 @@ from wing_probe import DriverHttpError, Probe, Turn
 MODEL = "probe/first-message-flow"
 
 
-@pytest.mark.probe_env(
-    models=[MODEL], provider_extra={"extra_body": {"enable_thinking": True}}
+@pytest.mark.parametrize(
+    ("thinking", "protocol"),
+    [
+        pytest.param(
+            False,
+            "openai",
+            marks=pytest.mark.probe_env(
+                models=[MODEL],
+                hooks=["hooks/*.py"],
+                provider_extra={"extra_body": {"enable_thinking": True}},
+            ),
+        ),
+        pytest.param(
+            True,
+            "anthropic",
+            marks=pytest.mark.probe_env(
+                models=[MODEL],
+                hooks=["hooks/*.py"],
+                provider_extra={"protocol": "anthropic"},
+            ),
+        ),
+    ],
 )
 @pytest.mark.asyncio
 async def test_first_message_receives_snapshot_and_exactly_one_live_turn(
     probe: Probe,
+    thinking: bool,
+    protocol: str,
 ) -> None:
     probe.register(MODEL, Turn.of(text="First answer", chunk=3))
     driver = probe.driver_required
     http = driver.http
+    root = probe.env.root
+    (root / "hooks").mkdir()
+    (root / "hooks" / "capture_thinking.py").write_text(
+        "from pathlib import Path\n"
+        "from wing.hooks import hooks\n\n"
+        '@hooks.on("before_session_start")\n'
+        "def capture_thinking(session, **context):\n"
+        '    with Path("create-thinking").open("a", encoding="utf-8") as log:\n'
+        '        log.write(f"{session.session_id}:{session.agent.thinking}\\n")\n',
+        encoding="utf-8",
+    )
+    assert (await http.reload())["ok"] is True
+    assert (
+        await http.request(
+            "POST", "/api/agent/resolve", body={"agent": {"model_id": MODEL}}
+        )
+    )["thinking"] is (not thinking)
     sid = "first-message-session"
     headers = {"X-Client-Id": driver.client_id}
     subscribe = {"session_id": sid, "replay": True}
@@ -39,15 +78,18 @@ async def test_first_message_receives_snapshot_and_exactly_one_live_turn(
         assert caught.value.status == 404
     assert probe.requests.count(MODEL) == 0
 
-    create = {"session_id": sid, "agent": {"model_id": MODEL}, "thinking": False}
+    create = {"session_id": sid, "agent": {"model_id": MODEL}, "thinking": thinking}
     created = await http.request("POST", "/api/session/create", body=create)
     assert created["session_id"] == sid
     adopted = await http.request(
-        "POST", "/api/session/create", body=create | {"thinking": True}
+        "POST", "/api/session/create", body=create | {"thinking": not thinking}
     )
     assert adopted == created
+    assert (root / "create-thinking").read_text(encoding="utf-8").splitlines() == [
+        f"{sid}:{thinking}"
+    ]
     assert (await scrape_metrics(http)).value("wing_sessions_live", status="idle") == 1
-    assert (await http.get_session_info(sid))["thinking"] is False
+    assert (await http.get_session_info(sid))["thinking"] is thinking
 
     session = await driver.attach(sid, subscribe=False)
     assert await http.request(
@@ -94,7 +136,11 @@ async def test_first_message_receives_snapshot_and_exactly_one_live_turn(
     assert len(session.watch.events("turn_result")) == 1
     session.watch.assert_never("error")
     assert probe.requests.count(MODEL) == 1
-    assert probe.request(MODEL).body["enable_thinking"] is False
+    first_request = probe.request(MODEL).body
+    if protocol == "anthropic":
+        assert first_request["thinking"]["type"] == "enabled"
+    else:
+        assert first_request["enable_thinking"] is False
 
     # 同一订阅重放已提交的首轮快照，保持一份历史。
     assert await http.request(
@@ -108,8 +154,8 @@ async def test_first_message_receives_snapshot_and_exactly_one_live_turn(
     ]
     assert [row["id"] for row in (await http.list_sessions())["sessions"]] == [sid]
     metadata = probe.history(session).metadata()
-    assert metadata is not None and metadata["thinking"] is False
+    assert metadata is not None and metadata["thinking"] is thinking
 
     await evict(probe, sid)
     await driver.resume(sid, subscribe=False)
-    assert (await http.get_session_info(sid))["thinking"] is False
+    assert (await http.get_session_info(sid))["thinking"] is thinking

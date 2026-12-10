@@ -232,10 +232,6 @@ class ProviderConfig(BaseModel):
         apply=ApplyScope.HOT,
     )
 
-    @property
-    def api_url(self) -> str:
-        return self.base_url.rstrip("/")
-
     api_key: str = S(
         doc="API 密钥",
         apply=ApplyScope.HOT,
@@ -381,6 +377,10 @@ class ProviderConfig(BaseModel):
         if problems:
             raise ValueError(problems[0].render())
         return self
+
+    @property
+    def api_url(self) -> str:
+        return self.base_url.rstrip("/")
 
     def model_specs(self) -> list[ModelSpec]:
         """按声明序返回声明项。"""
