@@ -2354,6 +2354,10 @@ async fn draft_uncertain_http_send_holds_later_messages_until_exact_confirmation
     app.handle_event(serde_json::from_value(serde_json::json!({
         "type":"user_message_accepted", "content":"first by HTTP", "session_id":session_id, "origin_request_id":first, "request_id": first, "created_at":"",
     })).unwrap());
+    assert!(
+        app.first_send.is_none(),
+        "exact stream confirmation releases first-send state"
+    );
     let mut second = dispatch_second(&mut app, &mut chain);
     apply_written_receipt(&mut app, &mut second).await;
     assert_eq!(wait_for_frames(&gateway, 1).await.len(), 1);

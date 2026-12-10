@@ -227,6 +227,9 @@ pub async fn execute_intent(
                 );
             }
         }
+        AppIntent::RetryFirstSend => {
+            retry_first_send(app, transport.as_ref(), send_chain, fetch_tx.clone());
+        }
         AppIntent::CompressClipboardImage {
             target,
             bytes,
@@ -840,24 +843,33 @@ fn report_no_session(app: &mut App) {
 
 async fn send_first_message(
     http: &wing_api_client::GatewayClient,
-    request: ClientRequest,
+    request: &ClientRequest,
+    retry: bool,
 ) -> Result<(), MessageWriteError> {
     use wing_api_client::{ApiClientError, models::SendMessageRequest};
 
-    let request_id = request.request_id;
     let body = SendMessageRequest {
-        session_id: request.session_id,
-        content: request.content,
-        tool_call_id: request.tool_call_id,
-        origin_session_id: request.origin_session_id,
-        request_id: Some(request_id.clone()),
-        media: request.media,
+        session_id: request.session_id.clone(),
+        content: request.content.clone(),
+        tool_call_id: request.tool_call_id.clone(),
+        origin_session_id: request.origin_session_id.clone(),
+        request_id: Some(request.request_id.clone()),
+        media: request.media.clone(),
     };
     match draft_request(http.send_message_request(&body)).await {
-        Ok(response) if response.ok && response.request_id == request_id => Ok(()),
+        Ok(response) if response.ok && response.request_id == request.request_id => Ok(()),
         Ok(_) => Err(MessageWriteError::Uncertain(
             "unexpected send acknowledgement".into(),
         )),
+        // The gateway reports a duplicate ID as a 400 with this exact detail.
+        // Only an exact retry can use that reply as evidence of prior delivery.
+        Err(error)
+            if retry
+                && matches!(error.as_ref(), ApiClientError::Api { status: 400, detail, .. }
+                    if detail == "request_id already used in this session") =>
+        {
+            Ok(())
+        }
         Err(error)
             if matches!(
                 error.as_ref(),
@@ -1182,7 +1194,7 @@ fn spawn_send_message(
     app: &App,
 ) {
     let http = transport.http.clone();
-    let first_send = app.first_sends.get(&message.session_id).cloned();
+    let first_send = app.first_send.clone();
     let subscriptions = transport.subscriptions.clone();
     let ws = transport.ws.request_sender();
     let previous = send_chain.take();
@@ -1197,7 +1209,7 @@ fn spawn_send_message(
             first.is_some_and(|state| matches!(*state.lock().unwrap(), FirstSend::Uncertain(_)));
         let delivery = if uncertain {
             Err(MessageWriteError::Unsent(
-                "Waiting for first message confirmation. Use /sync to refresh history".into(),
+                "Waiting for first message confirmation. Use /recover to retry it".into(),
             ))
         } else {
             match prepare_user_message(&http, &mut message).await {
@@ -1208,18 +1220,7 @@ fn spawn_send_message(
                         if ws.is_open() && subscriptions.is_confirmed(&request.session_id) {
                             *state.lock().unwrap() =
                                 FirstSend::Attempting(request.request_id.clone());
-                            let result = send_first_message(&http, request).await;
-                            let mut state = state.lock().unwrap();
-                            if matches!(*state, FirstSend::Attempting(_)) {
-                                *state = match &result {
-                                    Ok(()) => FirstSend::Confirmed,
-                                    Err(MessageWriteError::Unsent(_)) => FirstSend::Pending,
-                                    Err(MessageWriteError::Uncertain(_)) => {
-                                        FirstSend::Uncertain(message.request_id.clone())
-                                    }
-                                };
-                            }
-                            result
+                            write_first_send(&http, state, request, false).await
                         } else {
                             Err(MessageWriteError::Unsent(
                                 "First message needs an active event subscription".into(),
@@ -1262,6 +1263,90 @@ fn spawn_send_message(
             .await;
     });
     *send_chain = Some(handle);
+}
+
+/// An explicit retry uses the already prepared body and shares the ordinary send chain.
+fn retry_first_send(
+    app: &mut App,
+    transport: Option<&Transport>,
+    send_chain: &mut Option<tokio::task::JoinHandle<()>>,
+    fetch_tx: mpsc::Sender<FetchResult>,
+) {
+    let Some(transport) = transport.filter(|_| app.user_input_ready()) else {
+        app.show_toast(Toast::warning(
+            "First message retry needs an active event subscription. Try /recover when connected.",
+            std::time::Duration::from_secs(4),
+        ));
+        return;
+    };
+    let Some(state) = app.first_send.clone() else {
+        return;
+    };
+    app.clear_toast();
+    let http = transport.http.clone();
+    let subscriptions = transport.subscriptions.clone();
+    let ws = transport.ws.request_sender();
+    let previous = send_chain.take();
+    *send_chain = Some(tokio::spawn(async move {
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        let request = {
+            let mut state = state.lock().unwrap();
+            let FirstSend::Uncertain(request) = &*state else {
+                return;
+            };
+            let request = request.clone();
+            *state = FirstSend::Attempting(request.request_id.clone());
+            request
+        };
+        let session_id = request.session_id.clone();
+        let request_id = request.request_id.clone();
+        let outcome = if ws.is_open() && subscriptions.is_confirmed(&session_id) {
+            match write_first_send(&http, &state, request, true).await {
+                Ok(()) => SendOutcome::Written,
+                Err(MessageWriteError::Unsent(reason) | MessageWriteError::Uncertain(reason)) => {
+                    SendOutcome::Uncertain(reason)
+                }
+            }
+        } else {
+            settle_first_send(&state, FirstSend::Uncertain(request));
+            SendOutcome::Uncertain("First message retry needs an active event subscription".into())
+        };
+        let _ = fetch_tx
+            .send(FetchResult {
+                session_id,
+                payload: FetchPayload::SendFinished {
+                    request_id,
+                    outcome,
+                },
+            })
+            .await;
+    }));
+}
+
+async fn write_first_send(
+    http: &wing_api_client::GatewayClient,
+    state: &std::sync::Mutex<FirstSend>,
+    request: ClientRequest,
+    retry: bool,
+) -> Result<(), MessageWriteError> {
+    let result = send_first_message(http, &request, retry).await;
+    let next = match &result {
+        Ok(()) => FirstSend::Confirmed(request.request_id),
+        Err(MessageWriteError::Unsent(_)) if !retry => FirstSend::Pending,
+        Err(_) => FirstSend::Uncertain(request),
+    };
+    settle_first_send(state, next);
+    result
+}
+
+fn settle_first_send(state: &std::sync::Mutex<FirstSend>, next: FirstSend) {
+    let mut state = state.lock().unwrap();
+    // Exact stream confirmation can arrive before the HTTP reply.
+    if matches!(*state, FirstSend::Attempting(_)) {
+        *state = next;
+    }
 }
 
 /// 压缩一张粘贴进来的图片，在阻塞池上（解码 / 缩放 / JPEG 编码都是纯 CPU）。

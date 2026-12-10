@@ -672,6 +672,7 @@ impl App {
             return false;
         }
         self.view = super::draft::SessionView::session(session_id);
+        self.first_send = None;
         self.popup.close_active();
         self.draft_recovery_epoch = self.draft_recovery_epoch.wrapping_add(1);
         self.status.pinned = false;

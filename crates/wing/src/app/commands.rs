@@ -381,6 +381,12 @@ impl App {
             self.restore_failed_send(session_id, &request_id, &reason, fallback);
             return;
         }
+        if matches!(outcome, SendOutcome::Written)
+            && self.confirm_first_send(session_id, &request_id)
+        {
+            self.take_local_send(session_id, &request_id);
+            return;
+        }
         let Some(sent) = self
             .local_sends
             .iter_mut()
@@ -405,8 +411,13 @@ impl App {
             self.chat.remove_pending(std::slice::from_ref(&request_id));
         }
         if self.subscription_target() == Some(session_id) {
+            let action = if self.has_unconfirmed_first_send(session_id) {
+                "retry the first message"
+            } else {
+                "restore the draft"
+            };
             self.show_toast(Toast::warning(
-                format!("Message delivery unknown: {reason}. Use /recover to restore the draft."),
+                format!("Message delivery unknown: {reason}. Use /recover to {action}."),
                 std::time::Duration::from_secs(8),
             ));
         }
@@ -417,8 +428,16 @@ impl App {
             Some(sent.session_id.as_str()) == self.session_id()
                 && sent.state == LocalSendState::Uncertain
         }) {
+            let action = if self
+                .session_id()
+                .is_some_and(|id| self.has_unconfirmed_first_send(id))
+            {
+                "retry the first message"
+            } else {
+                "restore its draft"
+            };
             self.show_toast(Toast::warning(
-                "A submission has uncertain delivery. Use /recover to restore its draft.",
+                format!("A submission has uncertain delivery. Use /recover to {action}."),
                 std::time::Duration::from_secs(8),
             ));
         }
@@ -842,8 +861,15 @@ fn clear_chat(app: &mut App, _text: &str) -> bool {
     true
 }
 
-/// `/recover` restores the latest uncertain submission for this session into the composer.
+/// `/recover` retries an ambiguous first HTTP send or restores an uncertain WebSocket submission.
 fn recover_submission(app: &mut App, _text: &str) -> bool {
+    if app
+        .session_id()
+        .is_some_and(|id| app.has_unconfirmed_first_send(id))
+    {
+        app.push_intent(AppIntent::RetryFirstSend);
+        return true;
+    }
     if app.subscription_target() == app.session_id()
         && let Some(index) = app.local_sends.iter().rposition(|sent| {
             Some(sent.session_id.as_str()) == app.session_id()

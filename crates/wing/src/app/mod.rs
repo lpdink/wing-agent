@@ -159,7 +159,8 @@ pub struct App {
     recover_live_only: bool,
     /// Local originals wait here for an exact gateway event or manual recovery.
     local_sends: Vec<LocalSend>,
-    first_sends: std::collections::HashMap<String, Arc<std::sync::Mutex<draft::FirstSend>>>,
+    /// HTTP first-send state belongs to the displayed session only.
+    first_send: Option<Arc<std::sync::Mutex<draft::FirstSend>>>,
     draft_recovery_epoch: u64,
     /// In-app text selection — one gesture, anchored in the *content*
     /// coordinates of the region it started in (chat band or composer), with
@@ -351,7 +352,7 @@ impl App {
             history_incomplete: false,
             recover_live_only: false,
             local_sends: Vec::new(),
-            first_sends: Default::default(),
+            first_send: None,
             draft_recovery_epoch: 0,
             selection: SelectionSession::default(),
             should_quit: false,

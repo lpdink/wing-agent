@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use wing_api_client::models::{CreateSessionRequest, ResolveAgentRequest, ResolvedAgent};
 
+use crate::protocol::ClientRequest;
 use crate::ui::status_bar::{ModelUpdate, StatusData};
 use crate::ui::toast::Toast;
 use crate::ui::welcome::SessionFacts;
@@ -49,8 +50,8 @@ impl DraftJob {
 pub(super) enum FirstSend {
     Pending,
     Attempting(String),
-    Uncertain(String),
-    Confirmed,
+    Uncertain(ClientRequest),
+    Confirmed(String),
 }
 
 #[derive(Default)]
@@ -126,6 +127,7 @@ impl App {
         if let Some(id) = self.subscription_target().map(str::to_owned) {
             self.mark_send_stream_lost(Some(&id));
         }
+        self.first_send = None;
         self.pending_session_snapshot = None;
         self.recover_live_only = false;
         self.history_incomplete = false;
@@ -223,14 +225,38 @@ impl App {
         matches!(&self.view, SessionView::Draft(draft) if matches!(draft.job, Some(DraftJob::Open(_) | DraftJob::Reset(_))))
     }
 
-    pub(super) fn confirm_first_send(&mut self, session_id: &str, request_id: &str) {
-        if let Some(state) = self.first_sends.get(session_id) {
-            let mut state = state.lock().unwrap();
-            if matches!(&*state, FirstSend::Attempting(id) | FirstSend::Uncertain(id) if id == request_id)
-            {
-                *state = FirstSend::Confirmed;
-            }
+    pub(super) fn has_unconfirmed_first_send(&self, session_id: &str) -> bool {
+        self.session_id() == Some(session_id)
+            && self.first_send.as_ref().is_some_and(|state| {
+                matches!(
+                    *state.lock().unwrap(),
+                    FirstSend::Attempting(_) | FirstSend::Uncertain(_)
+                )
+            })
+    }
+
+    pub(super) fn confirm_first_send(&mut self, session_id: &str, request_id: &str) -> bool {
+        if self.session_id() != Some(session_id) {
+            return false;
         }
+        let Some(state) = &self.first_send else {
+            return false;
+        };
+        {
+            let mut state = state.lock().unwrap();
+            let id = match &*state {
+                FirstSend::Attempting(id) | FirstSend::Confirmed(id) => id,
+                FirstSend::Uncertain(request) => &request.request_id,
+                FirstSend::Pending => return false,
+            };
+            if id != request_id {
+                return false;
+            }
+            // Queued sends can still hold the shared state after the app releases it.
+            *state = FirstSend::Confirmed(request_id.to_owned());
+        }
+        self.first_send = None;
+        true
     }
 }
 

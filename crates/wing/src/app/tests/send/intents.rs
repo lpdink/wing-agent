@@ -808,3 +808,164 @@ async fn opening_a_draft_holds_session_switches_until_subscription_finishes() {
         ]
     );
 }
+
+#[tokio::test]
+async fn recovering_a_timed_out_first_send_delivers_the_request_that_never_reached_the_inbox() {
+    recover_timed_out_first_send(false).await;
+}
+
+#[tokio::test]
+async fn recovering_a_timed_out_first_send_deduplicates_a_message_already_in_the_inbox() {
+    recover_timed_out_first_send(true).await;
+}
+
+async fn recover_timed_out_first_send(first_was_accepted: bool) {
+    let accepted = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let inbox = accepted.clone();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let gateway = FakeGateway::start_with_session_handler(move |path, request| {
+        if path != "/api/session/send" {
+            if path.starts_with("/api/session/info?") {
+                return Some((
+                    503,
+                    r#"{"error":"unavailable","detail":"query unavailable"}"#.into(),
+                ));
+            }
+            return successful_draft_reply(path, request);
+        }
+        let first = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        if first && !first_was_accepted {
+            return Some((
+                504,
+                r#"{"error":"gateway_timeout","detail":"request did not reach the inbox"}"#.into(),
+            ));
+        }
+        let mut inbox = inbox.lock().unwrap();
+        if inbox.iter().any(|message| {
+            message["session_id"] == request["session_id"]
+                && message["request_id"] == request["request_id"]
+        }) {
+            return Some((
+                400,
+                r#"{"error":"bad_request","detail":"request_id already used in this session"}"#
+                    .into(),
+            ));
+        }
+        inbox.push(request.clone());
+        successful_draft_reply(path, request)
+    })
+    .await;
+    let release = gateway.pause("/api/session/send");
+    let mut runner = Runner::connect(&gateway, draft_app()).await;
+    runner.command("/sync").await;
+    runner.receive().await;
+    runner.app.input.set_text("deliver this first message once");
+    runner.app.input.insert_image(image(0xAB, 22));
+    runner.app.handle_key(key(KeyCode::Enter));
+    runner.flush().await;
+    runner.receive().await;
+    let id = runner.app.session_id().unwrap().to_owned();
+    runner.app.handle_event(switch_snapshot(&id));
+    gateway.wait_request("/api/session/send").await;
+    assert_eq!(
+        accepted.lock().unwrap().len(),
+        usize::from(first_was_accepted)
+    );
+    let result = tokio::time::timeout(Duration::from_secs(12), runner.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&result.payload, FetchPayload::SendFinished {
+        outcome: SendOutcome::Uncertain(reason), ..
+    } if reason.contains("timed out")));
+    runner.app.handle_fetch_result(result);
+    assert!(
+        runner
+            .app
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Use /recover to retry the first message")
+    );
+
+    runner.enter("a different, later message").await;
+    runner.receive().await;
+    assert_eq!(runner.app.input.text(), "a different, later message");
+    assert!(gateway.frames().is_empty());
+    gateway
+        .paused_routes
+        .lock()
+        .unwrap()
+        .remove("/api/session/send");
+    release.notify_one();
+    runner.command("/recover").await;
+    runner.receive().await;
+    assert!(runner.app.first_send.is_none());
+    assert!(runner.app.local_sends.is_empty());
+    assert_eq!(runner.app.input.text(), "a different, later message");
+    assert_eq!(gateway.uploads().len(), 1);
+    {
+        let requests = gateway.session_requests.lock().unwrap();
+        let sends: Vec<_> = requests
+            .iter()
+            .filter(|(path, _)| path == "/api/session/send")
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[0], sends[1]);
+        assert_eq!(sends[0]["session_id"], id);
+        assert_eq!(sends[0]["content"], "deliver this first message once");
+        assert_eq!(sends[0]["media"].as_array().unwrap().len(), 1);
+        assert_eq!(accepted.lock().unwrap().as_slice(), [sends[0].clone()]);
+    }
+
+    runner.app.handle_key(key(KeyCode::Enter));
+    runner.flush().await;
+    runner.receive().await;
+    let frames = wait_for_frames(&gateway, 1).await;
+    let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(frame["session_id"], id);
+    assert_eq!(frame["content"], "a different, later message");
+}
+
+#[tokio::test]
+async fn changing_session_or_resetting_the_draft_discards_unfinished_first_send_state() {
+    let gateway = FakeGateway::start_with_session_handler(|path, request| match path {
+        "/api/session/send" => Some((
+            400,
+            r#"{"error":"bad_request","detail":"input rejected"}"#.into(),
+        )),
+        path if path.starts_with("/api/session/info?") => Some((
+            503,
+            r#"{"error":"unavailable","detail":"query unavailable"}"#.into(),
+        )),
+        _ => successful_draft_reply(path, request),
+    })
+    .await;
+    for next in ["/new", "/session existing"] {
+        let mut runner = Runner::connect(&gateway, draft_app()).await;
+        runner.command("/sync").await;
+        runner.receive().await;
+        runner.enter("rejected input").await;
+        runner.receive().await;
+        let id = runner.app.session_id().unwrap().to_owned();
+        runner.app.handle_event(switch_snapshot(&id));
+        runner.receive().await;
+        assert_eq!(runner.app.input.text(), "rejected input");
+        assert!(matches!(
+            *runner.app.first_send.as_ref().unwrap().lock().unwrap(),
+            crate::app::draft::FirstSend::Pending
+        ));
+
+        runner.command(next).await;
+        if next == "/new" {
+            runner.receive().await;
+            assert!(runner.app.session_id().is_none());
+        } else {
+            runner.app.handle_event(switch_snapshot("existing"));
+            assert_eq!(runner.app.session_id(), Some("existing"));
+        }
+        assert!(runner.app.first_send.is_none());
+    }
+}

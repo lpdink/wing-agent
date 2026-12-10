@@ -193,6 +193,9 @@ pub enum AppIntent {
     /// Refresh agent configuration for the current draft.
     ResolveDraft,
 
+    /// Retry the original first HTTP submission after ambiguous delivery.
+    RetryFirstSend,
+
     /// Resume an existing session via HTTP API.
     ResumeSession { session_id: String },
 

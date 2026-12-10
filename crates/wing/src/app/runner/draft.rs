@@ -354,10 +354,9 @@ pub(super) fn apply_reply(
                     app.adopt_session_identity(id.clone());
                     app.await_session_snapshot(id.clone());
                     app.invalidate_session_cache();
-                    app.first_sends.insert(
-                        id.clone(),
-                        std::sync::Arc::new(std::sync::Mutex::new(FirstSend::Pending)),
-                    );
+                    app.first_send = Some(std::sync::Arc::new(std::sync::Mutex::new(
+                        FirstSend::Pending,
+                    )));
                     app.track_local_send(&id, &message.request_id);
                     super::spawn_send_message(transport, send_chain, message, tx.clone(), app);
                 }
