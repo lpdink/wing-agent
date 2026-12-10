@@ -55,10 +55,10 @@ class WakeCreateRequest(BaseModel):
     cycle_guard: bool = Field(
         default=False,
         description=(
-            "仅 kind=session 合法。true = 隐式登记（wing run 缺省 notify）：若新边会在"
-            " active 唤醒图上闭环（target 沿既有连线可达 source）则以 409 wake_cycle"
-            " 拒绝，不落库。显式创建（wing wake / watch / --notify-to）不置位——"
-            "明确意图不做防环。"
+            "仅 kind=session 合法。true = 指向调用者自己的登记（wing run 缺省 notify，"
+            "或 --notify-to 点名调用者）：若新边会在 active 唤醒图上闭环（target 沿既有"
+            "连线可达 source）则以 409 wake_cycle 拒绝，不落库。指向别的会话的显式创建"
+            "（wing wake / watch / --notify-to <other>）不置位——明确意图不做防环。"
         ),
     )
 

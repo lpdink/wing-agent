@@ -1295,7 +1295,10 @@ mod tests {
 
         let recorded = server.recorded();
         let body: serde_json::Value = serde_json::from_str(&recorded[0].body).unwrap();
-        assert_eq!(body["cycle_guard"], true, "隐式登记的防环旗标要上 wire");
+        assert_eq!(
+            body["cycle_guard"], true,
+            "指向自己的登记的防环旗标要上 wire"
+        );
     }
 
     #[tokio::test]

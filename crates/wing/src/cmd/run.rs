@@ -25,14 +25,16 @@
 //! absent and no `--notify-to`) it is silently off — a root shell has nobody to
 //! notify.
 //!
-//! The **implicit** registration (target resolved from `WING_SESSION_ID`) is
-//! cycle-guarded: a child reporting back with `wing run -r <parent> -p "..."`
-//! would otherwise subscribe the parent's settle back to itself while the
-//! dispatch-time trigger (child settles → wake parent) is still armed — the two
-//! would wake each other forever. The gateway rejects such a registration
-//! (409 `wake_cycle`); the prompt is still delivered and the receipt says
-//! `notify: off (wake cycle: ...)`. Explicit intent — `--notify-to`, `wing
-//! watch`, `wing wake` — is never cycle-checked.
+//! A **self-directed** registration — target is the caller itself, whether
+//! resolved from `WING_SESSION_ID` or named via `--notify-to $WING_SESSION_ID`
+//! — is cycle-guarded: a child reporting back with `wing run -r <parent> -p
+//! "..."` would otherwise subscribe the parent's settle back to itself while
+//! the dispatch-time trigger (child settles → wake parent) is still armed —
+//! the two would wake each other forever. The gateway rejects such a
+//! registration (409 `wake_cycle`); the prompt is still delivered and the
+//! receipt says `notify: off (wake cycle: ...)`. The danger lives in the edge,
+//! not in how it was named. Explicit intent aimed elsewhere — `--notify-to
+//! <other>`, `wing watch`, `wing wake` — is never cycle-checked.
 //!
 //! # Sender attribution (inside an agent's shell)
 //!
@@ -121,9 +123,10 @@ struct NotifyOutput {
 /// notify 的决策（纯逻辑，单测覆盖）。
 #[derive(Debug, PartialEq, Eq)]
 enum NotifyPlan {
-    /// 要登记，目标会话是它。`implicit` = 目标来自 `WING_SESSION_ID` 的缺省解析
-    /// （不是用户点名的 `--notify-to`）——只有这种登记带防环（`cycle_guard`）。
-    Register { target: String, implicit: bool },
+    /// 要登记，目标会话是它。`self_directed` = 目标就是调用者自己（env 缺省解析，
+    /// 或 `--notify-to` 点名自己）——闭环的危险由**边的形状**决定，不由命名方式
+    /// 决定，所以这种登记带防环（`cycle_guard`）；指向别的会话是显式意图，不带。
+    Register { target: String, self_directed: bool },
     /// 不登记，原因是这一句（单行，进文本输出的 `notify:` 行）。
     Off(String),
 }
@@ -146,14 +149,16 @@ fn plan_notify(
     }
     if let Some(target) = notify_to.map(str::trim).filter(|value| !value.is_empty()) {
         return NotifyPlan::Register {
+            // `--notify-to $WING_SESSION_ID` 与缺省写法是同一条边：同样防环，
+            // 否则等价形状的显式写法一步绕过防环，把环原样建回来。
+            self_directed: parent.is_some_and(|caller| caller == target),
             target: target.to_string(),
-            implicit: false,
         };
     }
     match parent.filter(|value| !value.is_empty()) {
         Some(target) => NotifyPlan::Register {
             target: target.to_string(),
-            implicit: true,
+            self_directed: true,
         },
         None => NotifyPlan::Off("off (no parent session)".to_string()),
     }
@@ -161,7 +166,7 @@ fn plan_notify(
 
 /// 登记失败 → `notify_off` 的一行（纯逻辑，单测覆盖）。
 ///
-/// 防环拒绝（409 `wake_cycle`）是隐式登记的**预期结局**，不是事故：单说原因，
+/// 防环拒绝（409 `wake_cycle`）是指向自己的登记的**预期结局**，不是事故：单说原因，
 /// 不与网络 / 校验失败混进同一句 "registration failed"。
 fn notify_failure_reason(error: &anyhow::Error) -> String {
     if let Some(api) = error.downcast_ref::<ApiClientError>()
@@ -287,15 +292,16 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         parent.as_deref(),
     ) {
         NotifyPlan::Off(reason) => (None, Some(reason)),
-        NotifyPlan::Register { target, implicit } => {
-            match register_notify(&http, &args, &session_id, &target, implicit).await {
-                Ok((notify, created)) => {
-                    created_by_us = created;
-                    (Some(notify), None)
-                }
-                Err(e) => (None, Some(notify_failure_reason(&e))),
+        NotifyPlan::Register {
+            target,
+            self_directed,
+        } => match register_notify(&http, &args, &session_id, &target, self_directed).await {
+            Ok((notify, created)) => {
+                created_by_us = created;
+                (Some(notify), None)
             }
-        }
+            Err(e) => (None, Some(notify_failure_reason(&e))),
+        },
     };
 
     // 4. Send prompt (non-blocking — the HTTP call returns immediately,
@@ -392,14 +398,14 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
 /// 注册唤醒登记（失败只回错误，由调用方降级为警告）。
 /// 注册唤醒；返回值里的 `bool` 是"本次新建"（`CreateWake.created`）。
 ///
-/// `implicit` = 目标来自 env 缺省解析：只有这种登记带 `cycle_guard`（防环），
-/// 用户点名的 `--notify-to` 是显式意图，不做防环。
+/// `self_directed` = 目标就是调用者自己（env 缺省解析或 `--notify-to` 点名自己）：
+/// 只有这种登记带 `cycle_guard`（防环）；指向别的会话是显式意图，不做防环。
 async fn register_notify(
     http: &GatewayApiClient,
     args: &RunArgs,
     session_id: &str,
     target: &str,
-    implicit: bool,
+    self_directed: bool,
 ) -> Result<(NotifyOutput, bool)> {
     let on_events = match args.notify_on.as_deref() {
         Some(raw) => Some(wake::parse_on_events(raw)?),
@@ -418,7 +424,7 @@ async fn register_notify(
             .filter(|value| !value.is_empty())
             .map(str::to_string),
         times: None,
-        cycle_guard: implicit.then_some(true),
+        cycle_guard: self_directed.then_some(true),
     };
     let resp = http.create_wake(&request).await?;
     Ok((
@@ -483,24 +489,45 @@ mod tests {
 
     #[test]
     fn notify_defaults_to_the_parent_session() {
-        // env 缺省解析 = 隐式登记（带防环）。
+        // env 缺省解析 = 指向自己（带防环）。
         assert_eq!(
             plan_notify(false, false, None, Some("parent-1")),
             NotifyPlan::Register {
                 target: "parent-1".into(),
-                implicit: true
+                self_directed: true
             }
         );
     }
 
     #[test]
     fn notify_to_wins_over_the_parent() {
-        // 用户点名的目标 = 显式意图（不带防环）。
+        // 点名别的会话 = 显式意图（不带防环）。
         assert_eq!(
             plan_notify(false, false, Some("  other  "), Some("parent-1")),
             NotifyPlan::Register {
                 target: "other".into(),
-                implicit: false
+                self_directed: false
+            }
+        );
+    }
+
+    #[test]
+    fn notify_to_the_caller_itself_is_still_guarded() {
+        // `--notify-to $WING_SESSION_ID` 与缺省写法是同一条边：同样防环，
+        // 否则等价形状的显式写法一步绕过防环。
+        assert_eq!(
+            plan_notify(false, false, Some("parent-1"), Some("parent-1")),
+            NotifyPlan::Register {
+                target: "parent-1".into(),
+                self_directed: true
+            }
+        );
+        // 没有调用者会话时谈不上"指向自己"（root shell 的显式目标照建）。
+        assert_eq!(
+            plan_notify(false, false, Some("parent-1"), None),
+            NotifyPlan::Register {
+                target: "parent-1".into(),
+                self_directed: false
             }
         );
     }
@@ -554,7 +581,7 @@ mod tests {
             plan_notify(false, false, None, Some("  ")),
             NotifyPlan::Register {
                 target: "  ".into(),
-                implicit: true
+                self_directed: true
             }
         );
     }
@@ -630,7 +657,7 @@ mod tests {
             plan_notify(false, false, None, Some("parent-1")),
             NotifyPlan::Register {
                 target: "parent-1".into(),
-                implicit: true
+                self_directed: true
             }
         );
     }

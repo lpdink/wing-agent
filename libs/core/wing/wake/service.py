@@ -3,7 +3,7 @@
 三块职责的协调者（存储 / 调度 / 信封在各自模块里，这里只编排）：
 
   - **创建**：校验（可解析的 source / target、非自指、spec 与 times 的合法组合、
-    隐式登记的防环 ``cycle_guard``）→ 落库 → 叫醒调度器；
+    指向自己的登记的防环 ``cycle_guard``）→ 落库 → 叫醒调度器；
   - **触发**：事件驱动（``TurnResultEvent`` / ``AskEvent``，**同步 handler 只投递 task**）与时间驱动
     （调度器到点调 :meth:`fire_timer`）；
   - **投递**：``ports.deliver``（新 ``request_id``，会话型带触发源 id）；失败一律 ``state=failed``
@@ -66,6 +66,10 @@ _wake_deliveries = registry.counter(
 _wake_held = registry.counter(
     "wing_wake_held_total", "Done events held by the quiescence check"
 )
+_wake_cycles_rejected = registry.counter(
+    "wing_wake_cycles_rejected_total",
+    "Self-directed wake registrations rejected by the cycle guard",
+)
 
 
 class WakeUnavailableError(RuntimeError):
@@ -79,9 +83,10 @@ class WakeUnavailableError(RuntimeError):
 class WakeCycleError(RuntimeError):
     """``cycle_guard`` 登记会在唤醒图上闭环（路由回 409 ``wake_cycle``）。
 
-    只可能发生在**隐式登记**（`wing run` 缺省 notify）上：显式创建不带 guard，
-    明确意图照单全收。拒绝不落库、不物化草稿——`wing run` 把它降级成
-    ``notify_off`` 一行说明，prompt 照发（子会话向父传消息的能力不受影响）。
+    只可能发生在**指向自己的登记**（`wing run` 目标为调用者自身）上：指向别的
+    会话的显式创建不带 guard，明确意图照单全收。拒绝不落库、不物化草稿——
+    `wing run` 把它降级成 ``notify_off`` 一行说明，prompt 照发（子会话向父传
+    消息的能力不受影响）。
     """
 
 
@@ -177,9 +182,9 @@ class WakeService:
         """校验 + 落库（或刷新同源订阅）+ 叫醒调度器。
 
         Args:
-            cycle_guard: 仅 ``kind=session`` 合法。``True`` = 隐式登记（`wing run`
-                缺省 notify），会闭环则拒绝（判据原理见 ``cycles.py``）；显式创建
-                不置位——明确意图不做防环。
+            cycle_guard: 仅 ``kind=session`` 合法。``True`` = 指向调用者自己的登记
+                （`wing run` 缺省 notify 或 `--notify-to` 点名自己），会闭环则拒绝
+                （判据原理见 ``cycles.py``）；指向别的会话不置位——明确意图不做防环。
 
         Returns:
             :class:`CreatedWake`——``created=False`` 表示命中了一条已在武装的同源
@@ -188,7 +193,7 @@ class WakeService:
         Raises:
             ValueError: kind / on_events / spec / times 非法或组合非法（含 target == source）
             LookupError: source 或 target 不可解析（不是会话 / 已归档 / id 不合规）
-            WakeCycleError: ``cycle_guard`` 登记会闭环（隐式登记的防环）
+            WakeCycleError: ``cycle_guard`` 登记会闭环（指向自己的登记的防环）
             WakeUnavailableError: ``wing.db`` 不可用
         """
         database = self._store.database()
@@ -238,7 +243,7 @@ class WakeService:
             next_fire_at_ms = first_fire_at_ms(parsed, self._clock())
             spec_text = parsed.text
 
-        # 防环是校验的一部分：放在物化 / 刷新之前——被拒的隐式登记不留下任何痕迹
+        # 防环是校验的一部分：放在物化 / 刷新之前——被拒的指向自己的登记不留下任何痕迹
         # （不物化草稿，也不把既有订阅的配额刷新一遍）。
         if kind == KIND_SESSION and cycle_guard:
             self._reject_if_cyclic(source=str(source), target=target)
@@ -656,7 +661,7 @@ class WakeService:
             raise LookupError(f"{field} {session_id!r} not found")
 
     def _reject_if_cyclic(self, *, source: str, target: str) -> None:
-        """隐式登记的防环：新边 ``source → target`` 会闭环则抛 :class:`WakeCycleError`。
+        """指向自己的登记的防环：新边 ``source → target`` 会闭环则抛 :class:`WakeCycleError`。
 
         图 = 所有 active 会话订阅（含 ask 常驻订阅，见 ``cycles.py``）。**不排除**
         本进程 stalled 的触发器：stalled 只是「本进程不再投递」，库里那行仍是
@@ -666,12 +671,20 @@ class WakeService:
         edges = self._store.active_session_edges()
         if not closes_cycle(source, target, edges=edges):
             return
+        _wake_cycles_rejected.inc()
         log.info(
-            f"wake: cycle-guard rejected implicit registration {source} → {target}"
+            f"wake: cycle-guard rejected self-directed registration {source} → {target}"
         )
+        # 拒绝的可能是一次**刷新**：那条既有订阅是显式建的，本次拒绝不解除它的
+        # 武装——回执必须说清，否则调用者以为「没人会叫我」改去短轮询。
+        armed = any(
+            trigger.target_session_id == target
+            for trigger in self._store.active_for_source(source)
+        )
+        suffix = "; the existing subscription stays armed" if armed else ""
         raise WakeCycleError(
             f"active wakes already lead {target} back to {source}; "
-            f"arming {source} → {target} would loop them"
+            f"arming {source} → {target} would loop them{suffix}"
         )
 
     def _stored_spec(self, trigger: WakeTrigger) -> WakeSpec | None:

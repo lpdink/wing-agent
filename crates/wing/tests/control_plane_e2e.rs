@@ -110,7 +110,7 @@ struct StubState {
     /// to cancel).
     wake_create_is_refresh: bool,
     /// `POST /api/wake/create` answers 409 `wake_cycle` (the cycle guard
-    /// rejected an implicit registration — an expected outcome, not a failure).
+    /// rejected a self-directed registration — an expected outcome, not a failure).
     wake_create_cycle: bool,
 }
 
@@ -2650,10 +2650,11 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     let _ = std::fs::remove_dir_all(&stub.home);
 }
 
-/// `wing run` 隐式 notify 的防环接线：目标来自 env 的登记才带 `cycle_guard`；
+/// `wing run` 指向自己的 notify 的防环接线：目标为调用者自身（env 缺省或
+/// `--notify-to` 点名自己）的登记才带 `cycle_guard`；
 /// 防环拒绝（409 `wake_cycle`）是预期结局——exit 0、原因进回执、消息照发。
 #[tokio::test]
-async fn run_implicit_notify_is_cycle_guarded_and_delivery_survives() {
+async fn run_self_directed_notify_is_cycle_guarded_and_delivery_survives() {
     let stub = Stub::start("run-notify-cycle").await;
 
     // 1) 隐式路径（有 WING_SESSION_ID、无 --notify-to）：登记带 cycle_guard。
@@ -2666,7 +2667,10 @@ async fn run_implicit_notify_is_cycle_guarded_and_delivery_survives() {
     assert_eq!(code, 0, "stderr: {stderr}");
     let body = body_of(&stub, "/api/wake/create");
     assert_eq!(body["target_session_id"], "env-parent");
-    assert_eq!(body["cycle_guard"], true, "隐式登记必须带防环旗标：{body}");
+    assert_eq!(
+        body["cycle_guard"], true,
+        "指向自己的登记必须带防环旗标：{body}"
+    );
     assert_eq!(
         json_of(&stdout)["notify"]["target_session_id"],
         "env-parent"
@@ -2685,6 +2689,22 @@ async fn run_implicit_notify_is_cycle_guarded_and_delivery_survives() {
     assert!(
         body.get("cycle_guard").is_none(),
         "显式目标不得带防环旗标：{body}"
+    );
+
+    // 2b) `--notify-to $WING_SESSION_ID`：与缺省写法同一条边 → 同样带防环
+    //（否则等价形状的显式写法一步绕过防环）。
+    let (code, _stdout, stderr) = run_wing_with_env(
+        &["run", "-p", "x", "--notify-to", "env-parent", "--json"],
+        &stub.home,
+        &[("WING_SESSION_ID", "env-parent")],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let body = body_of(&stub, "/api/wake/create");
+    assert_eq!(body["target_session_id"], "env-parent");
+    assert_eq!(
+        body["cycle_guard"], true,
+        "指向调用者自己的显式目标同样带防环：{body}"
     );
 
     // 3) 防环拒绝：exit 0、notify_off 单说原因、prompt 照发（投递不受影响）。

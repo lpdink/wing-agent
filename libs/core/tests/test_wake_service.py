@@ -442,26 +442,28 @@ class TestSameSubscriptionUpserts:
 
 
 # ============================================================
-# 隐式登记的防环（cycle_guard）
+# 指向自己的登记的防环（cycle_guard）
 # ============================================================
 
 
 class TestCycleGuard:
-    """``cycle_guard=True``（`wing run` 缺省 notify）才防环；显式创建照单全收。"""
+    """``cycle_guard=True``（`wing run` 目标为调用者自身）才防环；指向别的会话照单全收。"""
 
     def test_rejects_the_reverse_of_an_armed_subscription(
         self, service: WakeService, ports: FakePorts
     ) -> None:
-        # 派发：child 收口叫醒 parent。子给父传消息时的隐式反向登记必须被拒。
+        # 派发：child 收口叫醒 parent。子给父传消息时指向自己的反向登记必须被拒。
         _wake_edge(service, CHILD, PARENT)
         durable_before = list(ports.durable)
-        with pytest.raises(WakeCycleError, match="would loop them"):
+        with pytest.raises(WakeCycleError, match="would loop them") as rejection:
             service.create(
                 kind="session",
                 target_session_id=CHILD,
                 source_session_id=PARENT,
                 cycle_guard=True,
             )
+        # 本次是新增边（没有既有反向订阅）：文案不带「仍武装」限定。
+        assert "stays armed" not in str(rejection.value)
         # 拒绝不落库、不物化草稿：库里只有派发那一条，物化记录没有增长。
         assert len(service.list_triggers(include_finished=True)) == 1
         assert ports.durable == durable_before
@@ -519,11 +521,11 @@ class TestCycleGuard:
     def test_guarded_refresh_of_a_cyclic_edge_is_rejected_untouched(
         self, service: WakeService
     ) -> None:
-        # 显式建好的反向订阅（带自定义配额 / 正文）已在环上：隐式刷新同样被拒，
+        # 显式建好的反向订阅（带自定义配额 / 正文）已在环上：指向自己的刷新同样被拒，
         # 且既有行的配额 / 正文一个字节都不动（拒绝发生在刷新之前）。
         _wake_edge(service, CHILD, PARENT)
         explicit = _wake_edge(service, PARENT, CHILD, times=3, prompt="keep me")
-        with pytest.raises(WakeCycleError):
+        with pytest.raises(WakeCycleError, match="stays armed"):
             service.create(
                 kind="session",
                 target_session_id=CHILD,

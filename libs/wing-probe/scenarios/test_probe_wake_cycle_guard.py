@@ -1,8 +1,8 @@
-"""唤醒场景：隐式登记的防环（``cycle_guard``），投递能力不受影响。
+"""唤醒场景：指向自己的登记的防环（``cycle_guard``），投递能力不受影响。
 
 被守的语义（`POST /api/wake/create` + `wing/wake/cycles.py`）：
 
-- 派发形状的订阅（子收口 → 叫醒父）在武装时，**隐式**反向登记（`cycle_guard=true`，
+- 派发形状的订阅（子收口 → 叫醒父）在武装时，**指向自己**的反向登记（`cycle_guard=true`，
   `wing run -r <父>` 缺省 notify 的形状）被 409 ``wake_cycle`` 拒绝——结构化错误码，
   不落库、不物化草稿；
 - **显式**创建（不带 guard）不做防环：同一条反向边照建（明确意图照单全收）；
@@ -30,12 +30,12 @@ ACK = "ack"
 async def test_guarded_reverse_registration_is_409_and_leaves_nothing(
     probe: Probe,
 ) -> None:
-    """隐式反向登记被拒（409 wake_cycle，不落库）；显式反向登记照建。"""
+    """指向自己的反向登记被拒（409 wake_cycle，不落库）；显式反向登记照建。"""
     parent = await probe.session(model=PARENT_MODEL)
     child = await probe.session(model=CHILD_MODEL)
     http = probe.driver_required.http
 
-    # 派发形状：子收口叫醒父（wing run 的隐式 notify 在空图上登记，guard 放行）。
+    # 派发形状：子收口叫醒父（wing run 的缺省 notify 在空图上登记，guard 放行）。
     dispatch = await http.create_wake(
         kind="session",
         target_session_id=parent.session_id,
@@ -44,7 +44,7 @@ async def test_guarded_reverse_registration_is_409_and_leaves_nothing(
     )
     assert dispatch["created"] is True
 
-    # 子给父传消息时的隐式反向登记：闭环 → 409 + 结构化码。
+    # 子给父传消息时指向自己的反向登记：闭环 → 409 + 结构化码。
     with pytest.raises(DriverHttpError) as failure:
         await http.create_wake(
             kind="session",
@@ -87,7 +87,7 @@ async def test_report_is_delivered_and_the_pair_does_not_loop(probe: Probe) -> N
         cycle_guard=True,
     )
 
-    # 子会话给父汇报（`wing run -r <父> -p "汇报"` 的 HTTP 面）：隐式反向登记
+    # 子会话给父汇报（`wing run -r <父> -p "汇报"` 的 HTTP 面）：指向自己的反向登记
     # 被拒，但消息照发——父收到汇报并真跑一轮。
     with pytest.raises(DriverHttpError) as failure:
         await http.create_wake(

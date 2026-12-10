@@ -190,6 +190,10 @@ class TestQueries:
             store, source_session_id="finished", target_session_id="parent"
         )
         store.set_state(finished.id, STATE_DONE)
+        canceled = _insert(
+            store, source_session_id="canceled", target_session_id="parent"
+        )
+        store.set_state(canceled.id, STATE_CANCELED)
         _insert(store, source_session_id=None, target_session_id="parent")
 
         assert store.active_session_edges() == [

@@ -6,7 +6,7 @@ route handler 只做「参数校验 → 调 runtime.wake → 投影」。错误�
 
 - ``LookupError`` → 404（源 / 目标会话不存在或已归档；cancel 的 id 不存在）；
 - ``ValueError`` → 400（kind / spec / on_events / 自指 / times 组合非法）；
-- ``WakeCycleError`` → 409 ``wake_cycle``（隐式登记的防环，结构化错误码）；
+- ``WakeCycleError`` → 409 ``wake_cycle``（指向自己的登记的防环，结构化错误码）；
 - ``WakeUnavailableError`` → 503（``wing.db`` 不可用，唤醒整体未武装）。
 """
 
@@ -35,7 +35,10 @@ router = APIRouter(tags=["wake"])
     "/api/wake/create",
     response_model=WakeCreateResponse,
     responses={
-        409: {"model": ErrorResponse, "description": "隐式登记会闭环（wake_cycle）"}
+        409: {
+            "model": ErrorResponse,
+            "description": "指向自己的登记会闭环（wake_cycle）",
+        }
     },
     summary="注册一条唤醒触发器",
 )
@@ -45,7 +48,7 @@ async def create_wake(
     """注册唤醒：``session`` 型订阅 source 的事件，``timer`` 型按 spec 定时。
 
     创建期校验（不水合任何会话）：source / target 都必须可解析、不得自指，
-    ``--in/--at`` 类一次性 spec 不接受 ``times``。``cycle_guard=true``（隐式登记）
+    ``--in/--at`` 类一次性 spec 不接受 ``times``。``cycle_guard=true``（指向自己的登记）
     额外做防环：新边会闭环 → 409 ``wake_cycle``，不落库；显式创建不做防环。
     """
     server = get_server(request)

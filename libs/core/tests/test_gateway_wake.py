@@ -175,7 +175,7 @@ class TestCreate:
     async def test_cycle_guard_rejection_is_409_wake_cycle(
         self, client: httpx.AsyncClient
     ) -> None:
-        """隐式登记的防环：409 + 结构化 ``error="wake_cycle"``（CLI 靠码判定）。"""
+        """指向自己的登记的防环：409 + 结构化 ``error="wake_cycle"``（CLI 靠码判定）。"""
         armed = await client.post("/api/wake/create", json=_session_body())
         assert armed.status_code == 200, armed.text
 
