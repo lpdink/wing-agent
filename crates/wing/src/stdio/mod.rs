@@ -636,10 +636,17 @@ async fn run_resident_loop(
                 }
                 Some(text) => {
                     // 转发：网关 inbox 决定 steer（轮到当前）还是排队（成新轮）。
-                    // 没有 tool_call_id（这是普通输入），也不声明发送方（stdio 不承载归属）。
-                    http.send_message(session_id, &text, None, None)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to send message: {e}"))?;
+                    // 没有 tool_call_id（这是普通输入）；agent shell 里照常声明发送方。
+                    http.send_message(
+                        session_id,
+                        &text,
+                        None,
+                        crate::cmd::common::plan_attribution(
+                            crate::cmd::common::session_id_from_env(),
+                        ),
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to send message: {e}"))?;
                     policy.on_message();
                 }
                 None => {
@@ -802,9 +809,15 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         tracing::warn!("empty prompt in resident mode: skipping the initial send");
         false
     } else {
-        // 没有声明发送方：归属只由 `wing run` 报告（stdio 不承载）。
+        // agent shell 里声明发送方（与 `wing run` 同一条规则：精确 ID、
+        // 单行闸门拒绝的值省略并告警）；人类 shell 没有这个环境变量，origin 缺席。
         if let Err(e) = http
-            .send_message(&session_id, &prompt, args.tool_call_id.clone(), None)
+            .send_message(
+                &session_id,
+                &prompt,
+                args.tool_call_id.clone(),
+                crate::cmd::common::plan_attribution(crate::cmd::common::session_id_from_env()),
+            )
             .await
         {
             // 收尾纪律：还没进事件循环就退出——先把 pump 收干净，别把半收尾的

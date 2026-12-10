@@ -17,7 +17,13 @@ from dataclasses import dataclass
 from wing.common.logger import log, log_excerpt
 from wing.common.utils import InvalidInputError
 from wing.event import PendingUserMessage
-from wing.schema import MediaRef, Message
+from wing.schema import (
+    MediaRef,
+    Message,
+    MessageSender,
+    resolve_message_sender,
+    validate_message_sender,
+)
 
 
 class InactiveFeedbackWaiterError(InvalidInputError):
@@ -50,6 +56,7 @@ class Inbound:
             content=self.message.content or "",
             media=self.message.media or [],
             origin_session_id=self.message.origin_session_id,
+            sender=self.message.sender,
         )
 
 
@@ -231,13 +238,16 @@ class Inbox:
         tool_call_id: str | None = None,
         media: list[MediaRef] | None = None,
         origin_session_id: str | None = None,
+        *,
+        sender: MessageSender | None = None,
     ) -> Inbound | None:
         """接收用户消息或 feedback。返回实际入队的输入。
 
         定向答复只承载文本，且要求 tool_call_id 对应仍在等待的 Future。
-        ``origin_session_id`` 随消息入队（发送方事实；定向答复不带——那条路只在
-        waiter 上 resolve，不进历史）。
+        入队的 user 消息优先使用内部调用方指定的 ``sender``，否则根据
+        ``origin_session_id`` 推导。定向答复走文本 waiter。
         """
+        validate_message_sender(sender)
         self.input_request_ids.require_available(request_id)
         if tool_call_id is not None:
             self.resolve(tool_call_id, content)
@@ -249,14 +259,17 @@ class Inbox:
                 )
             return None
 
-        if role == "user" and not (content or media):
-            raise InvalidInputError("message content or media is required")
+        if role == "user":
+            if not (content or media):
+                raise InvalidInputError("message content or media is required")
+            sender = resolve_message_sender(sender, origin_session_id)
         msg = Message(
             # `role` 在这里是 str（inbox 的通用入队口），调用方保证是四种角色之一。
             role=role,  # ty: ignore[invalid-argument-type]
             content=content,
             media=media,
             origin_session_id=origin_session_id,
+            sender=sender,
         )
         item = Inbound(message=msg, request_id=request_id)
         self._enqueue(item)

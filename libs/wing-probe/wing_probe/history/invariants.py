@@ -819,6 +819,12 @@ def assert_compact_transition(
             f"flat summary text), got {compact_node.get('role')!r} "
             f"({describe_record(compact_node, position=compact_position)})"
         )
+    if compact_node.get("sender") != "compaction":
+        problems.append(
+            f"compact node sender must be 'compaction', got "
+            f"{compact_node.get('sender')!r} "
+            f"({describe_record(compact_node, position=compact_position)})"
+        )
     if compact_node.get("content_blocks") is not None:
         problems.append(
             f"compact node must store flat content, not content_blocks "

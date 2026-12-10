@@ -222,6 +222,15 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         ) WITHOUT ROWID;
         """,
     ),
+    (
+        7,
+        """
+        -- sender_kind 记录发送方种类（origin_session_id 为 NULL 不再等于人工）；
+        -- tool_call_id 仅由定向 Ask 答复填写，用量聚合只读它为 NULL 的行。
+        ALTER TABLE audit_user_message ADD COLUMN sender_kind TEXT;
+        ALTER TABLE audit_user_message ADD COLUMN tool_call_id TEXT;
+        """,
+    ),
 )
 
 #: 代码认识的最高 schema 版本（= 最后一个迁移的目标版本）。

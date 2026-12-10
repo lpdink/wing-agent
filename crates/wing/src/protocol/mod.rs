@@ -7,6 +7,7 @@
 //! Session-history records (the Message projection from `wing/session/session.py`)
 //! live in [`history`] and decode through `SessionMessage::from_json`.
 
+pub(crate) mod attribution;
 mod client_request;
 mod connect_response;
 mod events;
@@ -18,6 +19,18 @@ pub use connect_response::ConnectResponse;
 pub use events::*;
 pub use history::*;
 pub use media::{is_media_id, media_id_of, predicted_ref};
+
+/// Sender of a user-role message, as classified by the gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSender {
+    User,
+    Agent,
+    Wake,
+    System,
+    Compaction,
+    Mixed,
+}
 /// 媒体引用（镜像 Python `wing.schema.MediaRef`）。
 ///
 /// 与 `SyncSession.usage` 同一条纪律：同一份线格式只定义一次——本体在

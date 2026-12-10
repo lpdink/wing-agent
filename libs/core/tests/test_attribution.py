@@ -30,7 +30,7 @@ from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.base import RequestOptions
 from wing.provider.openai.provider import OpenAICompatProvider
 from wing.media import MediaAccess
-from wing.schema import MediaRef, Message
+from wing.schema import MediaRef, Message, MessageSender
 from wing.session import SessionManager, serialize_message
 from wing.store import FileSessionStore, SessionMetadata
 
@@ -39,7 +39,9 @@ PROMPT = "fix the widget"
 
 
 def _attributed(content: str = PROMPT) -> Message:
-    return Message(role="user", content=content, origin_session_id=CALLER)
+    return Message(
+        role="user", content=content, origin_session_id=CALLER, sender="agent"
+    )
 
 
 #: 2x2 的"图片"字节（序列化只看元数据，不解码——字节只要求可兑现）。
@@ -74,6 +76,11 @@ class TestPrefix:
         assert ATTRIBUTION_PREFIX == "[wing] comes from wing session: "
         assert attribution_prefix(CALLER) == (
             "[wing] comes from wing session: 20261015-211837-sched\n\n"
+        )
+
+    def test_custom_session_id_renders_in_one_line(self) -> None:
+        assert attribution_prefix("会话\u200dwith\u2028separator") == (
+            r"[wing] comes from wing session: 会话\u200dwith\u2028separator" "\n\n"
         )
 
 
@@ -138,10 +145,12 @@ class TestFactStoredAndProjected:
 
     def test_projection_carries_the_field(self) -> None:
         """resume 路径：`serialize_message` 是前端重放投影的唯一出口。"""
-        assert serialize_message(_attributed())["origin_session_id"] == CALLER
-        assert "origin_session_id" not in serialize_message(
-            Message(role="user", content=PROMPT)
-        )
+        projection = serialize_message(_attributed())
+        assert projection["origin_session_id"] == CALLER
+        assert projection["sender"] == "agent"
+        projection = serialize_message(Message(role="user", content=PROMPT))
+        assert "origin_session_id" not in projection
+        assert "sender" not in projection
 
 
 # ============================================================
@@ -205,14 +214,20 @@ class TestModelRequestRendering:
     @pytest.mark.asyncio
     async def test_openai_text_message_gets_the_line(self) -> None:
         wire = await _openai_wire([_attributed()])
-        assert wire[0]["content"] == f"{attribution_prefix(CALLER)}{PROMPT}"
+        assert wire[0] == {
+            "role": "user",
+            "content": f"{attribution_prefix(CALLER)}{PROMPT}",
+        }
 
     @pytest.mark.asyncio
     async def test_anthropic_text_message_gets_the_line(self) -> None:
         wire = await _anthropic_wire([_attributed()])
-        assert wire[0]["content"] == [
-            {"type": "text", "text": f"{attribution_prefix(CALLER)}{PROMPT}"}
-        ]
+        assert wire[0] == {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": f"{attribution_prefix(CALLER)}{PROMPT}"}
+            ],
+        }
 
     @pytest.mark.asyncio
     async def test_openai_media_only_message_gets_a_leading_text_part(self) -> None:
@@ -345,8 +360,9 @@ async def _routed(
 
 class TestNoSideEffectsOnContent:
     @pytest.mark.asyncio
-    async def test_title_is_the_clean_content(
-        self, sm: SessionManager, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("sender", ["wake", "system", "compaction"])
+    async def test_title_skips_machine_text_and_uses_agent_text(
+        self, sm: SessionManager, monkeypatch: pytest.MonkeyPatch, sender: MessageSender
     ) -> None:
         """带 origin 的首条消息：标题就是正文前 100 字符（没有前缀要剥）。"""
         content = f"{PROMPT} " * 30
@@ -357,6 +373,8 @@ class TestNoSideEffectsOnContent:
             return None
 
         monkeypatch.setattr(session.agent, "post", capture)
+        await sm._post("machine text", session_id=session.session_id, sender=sender)
+        assert session.session_name is None
         await sm._post(content, session_id=session.session_id, origin_session_id=CALLER)
         assert session.session_name == content[:100]
 
@@ -392,22 +410,32 @@ class TestNoSideEffectsOnContent:
         assert ATTRIBUTION_PREFIX not in routed
 
     @pytest.mark.asyncio
-    async def test_origin_reaches_the_message_without_touching_content(
-        self, sm: SessionManager
+    @pytest.mark.parametrize(
+        ("origin", "sender", "expected"),
+        [(None, None, "user"), (CALLER, None, "agent"), (CALLER, "wake", "wake")],
+    )
+    async def test_sender_and_origin_reach_the_queue_without_touching_content(
+        self,
+        sm: SessionManager,
+        origin: str | None,
+        sender: MessageSender | None,
+        expected: MessageSender,
     ) -> None:
-        """字段到得了消息（事实），正文一个字不改（表征留给序列化）。"""
         session = sm.create_session()
         session.agent._worker.cancel()
         await sm._post(
             PROMPT,
             session_id=session.session_id,
             request_id="req-1",
-            origin_session_id=CALLER,
+            origin_session_id=origin,
+            sender=sender,
         )
-        queued = session.agent.pending_user_messages()
-        assert len(queued) == 1, queued
-        assert queued[0].origin_session_id == CALLER
-        assert queued[0].content == PROMPT
+        (queued,) = session.agent.pending_user_messages()
+        assert (queued.origin_session_id, queued.sender, queued.content) == (
+            origin,
+            expected,
+            PROMPT,
+        )
 
     @pytest.mark.asyncio
     async def test_invalid_origin_is_rejected_before_anything_lands(

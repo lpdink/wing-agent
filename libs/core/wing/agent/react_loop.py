@@ -200,6 +200,8 @@ class ReActLoop:
             self._inbox.input_request_ids.release(batch)
             return None
 
+        senders = {msg.sender for msg in users}
+        sender = senders.pop() if len(senders) == 1 else "mixed"
         pending = self._pending_items(batch)
         origin_ids = [item.origin_request_id for item in pending]
         # The drained batch remains visible until the hook and append settle.
@@ -219,6 +221,7 @@ class ReActLoop:
                 content=content,
                 media=media or None,
                 origin_session_id=origin,
+                sender=sender,
             )
             can_call = self._can_call_llm(next_turn_index)
             if steer and not can_call:
@@ -264,7 +267,10 @@ class ReActLoop:
         with self._sink.best_effort():
             for item in pending:
                 self._sink.user_message_accepted(
-                    item.content, item.origin_request_id, item.origin_session_id
+                    item.content,
+                    item.origin_request_id,
+                    item.origin_session_id,
+                    sender=item.sender,
                 )
         if ctx.compaction_applied:
             self._cm.publish_history_refresh()

@@ -1,13 +1,13 @@
 """wing/wake/ports.py — 唤醒服务对外的**窄接口**（组合根注入）。
 
-``wake`` 是 L3：不能 import ``runtime`` / ``gateway``。它需要的四件事全部由这里声明、
+``wake`` 是 L3：不能 import ``runtime`` / ``gateway``。它需要的会话能力全部由这里声明、
 由组合根（``WingRuntime``）实现——与远程工具「普通 Tool + 注入的 dispatch 闭包」同款思路：
 
 - ``session_exists``：创建期校验（纯解析，不水合）；
 - ``ensure_durable``：持久性承诺（草稿就地物化——触发器跨重启，目标也必须跨重启）；
 - ``is_archived``：把「已归档」与「真不存在」的失败文案区分开（两者都是 ``state=failed``）；
 - ``session_will_run_again``：``done`` 静息判据要的运行时事实（``wing/wake/quiescence.py``）；
-- ``deliver``：把一条普通用户消息投进目标会话（实现体是 ``runtime.post``，带 ``request_id``）。
+- ``deliver``：把一条带 ``sender="wake"`` 的消息投进目标会话（由组合根调用 ``runtime.post``）。
 
 窄接口的直接收益：全部生命周期 / 投递路径能用假 ports 在 pytest 里确定性覆盖。
 """
@@ -53,8 +53,15 @@ class WakePorts(Protocol):
         """
         ...
 
-    async def deliver(self, *, session_id: str, content: str, request_id: str) -> None:
-        """投递一条用户消息（``runtime.post`` 的窄投影）。
+    async def deliver(
+        self,
+        *,
+        session_id: str,
+        content: str,
+        request_id: str,
+        origin_session_id: str | None,
+    ) -> None:
+        """投递唤醒消息。会话型触发器提供源会话 id，定时触发器提供 None。
 
         Raises:
             LookupError: 会话不存在

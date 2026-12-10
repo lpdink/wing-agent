@@ -301,7 +301,9 @@ class ContextManager:
             "If you attempt to call a removed tool, you will receive an error."
         )
 
-        self.add_message(Message(role="user", content="\n".join(lines)))
+        self.add_message(
+            Message(role="user", content="\n".join(lines), sender="system")
+        )
 
     def _sync_declared_tools(self, current_tools: list[Tool]) -> None:
         """Compaction 后同步声明集。"""
@@ -684,6 +686,7 @@ class ContextManager:
 
         compact_node = Message(
             role="user",
+            sender="compaction",
             content=pc.compact_content,
             parent_uuid=None,
             unzip_last_uuid=pc.end_uuid,
@@ -805,6 +808,7 @@ class ContextManager:
         last_compressed_uuid = msgs[-1].uuid if msgs else None
         compact_node = Message(
             role="user",
+            sender="compaction",
             content=compacted.content or "",
             parent_uuid=None,
             unzip_last_uuid=last_compressed_uuid,
@@ -1093,9 +1097,8 @@ class ContextManager:
             #
             # 字段清单是**刻意的**（不是压缩 relink 那种"整条复制"）：回退行是
             # 上下文事实行——provider 审计字段（usage / stop_reason / ts）不复制，
-            # **其余消息属性一并照抄**（如 media / tool_call_id / tool_success /
-            # origin_session_id：丢了 last one，模型请求里的发送方归属与前端标注
-            # 都会静默消失）。红线场景 `scenarios/test_rewind.py` 逐键钉住这份清单。
+            # **其余消息属性一并照抄**，包括媒体、工具结果及发送方元数据。
+            # `scenarios/test_rewind.py` 覆盖回退行保留的字段。
             # assistant 的三份扁平字段是 content_blocks 的派生物（不是存储值
             # ——照抄会给它喂重复入参，schema 直接拒绝）。
             stored_flat = parent_msg.role != "assistant"
@@ -1111,6 +1114,7 @@ class ContextManager:
                 tool_success=parent_msg.tool_success,
                 media=parent_msg.media,
                 origin_session_id=parent_msg.origin_session_id,
+                sender=parent_msg.sender,
                 parent_uuid=parent_msg.parent_uuid,
                 unzip_last_uuid=parent_msg.unzip_last_uuid,
             )

@@ -19,7 +19,7 @@
 
 use serde::Deserialize;
 
-use super::MediaRef;
+use super::{MediaRef, MessageSender};
 
 /// One tool call on a history message.
 ///
@@ -76,11 +76,9 @@ pub struct SessionMessage {
     /// pictures", never to a dropped record).
     #[serde(default, deserialize_with = "super::media::user_media_refs")]
     pub media: Vec<MediaRef>,
-    /// Who sent this user message (`wing run` reports the caller session).
-    ///
-    /// Absent = unknown (the user's own shell, an old record, a merged batch of
-    /// mixed senders). The transcript shows it as a label above the bubble; the
-    /// body itself is never modified.
+    #[serde(default)]
+    pub sender: Option<MessageSender>,
+    /// The source session, if known, independent of the sender kind.
     #[serde(default)]
     pub origin_session_id: Option<String>,
 }
@@ -180,6 +178,30 @@ mod tests {
         ] {
             let msg = SessionMessage::from_json(&payload).unwrap();
             assert!(msg.origin_session_id.is_none(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn sender_decodes_all_wire_values_and_defaults_to_none() {
+        for (wire, sender) in [
+            ("user", MessageSender::User),
+            ("agent", MessageSender::Agent),
+            ("wake", MessageSender::Wake),
+            ("system", MessageSender::System),
+            ("compaction", MessageSender::Compaction),
+            ("mixed", MessageSender::Mixed),
+        ] {
+            let message = SessionMessage::from_json(&json!({
+                "role": "user", "content": "body", "sender": wire
+            }))
+            .unwrap();
+            assert_eq!(message.sender, Some(sender));
+        }
+        for message in [
+            json!({"role": "user", "content": "body"}),
+            json!({"role": "user", "content": "body", "sender": null}),
+        ] {
+            assert_eq!(SessionMessage::from_json(&message).unwrap().sender, None);
         }
     }
 

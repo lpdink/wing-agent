@@ -78,7 +78,14 @@ class FakePorts:
     def session_will_run_again(self, session_id: str) -> bool:
         return session_id in self.running
 
-    async def deliver(self, *, session_id: str, content: str, request_id: str) -> None:
+    async def deliver(
+        self,
+        *,
+        session_id: str,
+        content: str,
+        request_id: str,
+        origin_session_id: str | None,
+    ) -> None:
         if self.error is not None:
             raise self.error
         self.delivered.append((session_id, content, request_id))
@@ -1128,11 +1135,16 @@ class TestDeliveryFailure:
         _session_trigger(service)
 
         class FlakyPorts(FakePorts):
-            async def deliver(self, *, session_id, content, request_id):
+            async def deliver(
+                self, *, session_id, content, request_id, origin_session_id
+            ):
                 if session_id == PARENT:
                     raise RuntimeError("boom")
                 await super().deliver(
-                    session_id=session_id, content=content, request_id=request_id
+                    session_id=session_id,
+                    content=content,
+                    request_id=request_id,
+                    origin_session_id=origin_session_id,
                 )
 
         flaky = FlakyPorts()

@@ -5,7 +5,7 @@
   - **创建**：校验（可解析的 source / target、非自指、spec 与 times 的合法组合）→ 落库 → 叫醒调度器；
   - **触发**：事件驱动（``TurnResultEvent`` / ``AskEvent``，**同步 handler 只投递 task**）与时间驱动
     （调度器到点调 :meth:`fire_timer`）；
-  - **投递**：``ports.deliver``（= ``runtime.post``，带新 ``request_id``）；失败一律 ``state=failed``
+  - **投递**：``ports.deliver``（新 ``request_id``，会话型带触发源 id）；失败一律 ``state=failed``
     + 一行 WARN，**异常绝不外溢**——唤醒失败永不影响 source 会话。
 
 不变量：
@@ -271,8 +271,8 @@ class WakeService:
         一条 active 的 session 订阅表达的是「下一次完成时告诉我」这个**状态**，不是队列：
         同一 (source, target, on_events) 上再登记一次，语义只能是「把配额与内容重置成我
         现在要的」。否则每登记一次就多一条投递路径——`ask` 不消耗配额，于是同一个提问 /
-        同一个收口会被投递多次（父会话照着两条信封各答一次时，第二次答复已经找不到
-        waiter，会掉进子会话的 inbox 变成一条普通用户消息，凭空多起一轮）。
+        同一个收口会被投递多次（父会话照着两条信封各答一次时，第二次答复会被网关拒绝：
+        那个 waiter 已经结算失效）。
 
         隐式刷新（`wing run -r` 的 notify 登记）不覆盖**显式意图**，两条不变量同源：
         ``times`` 与 ``prompt`` 在刷新路径上都是三态——``None`` = 保持不变，不是
@@ -563,6 +563,9 @@ class WakeService:
                 session_id=trigger.target_session_id,
                 content=content,
                 request_id=uuid.uuid4().hex,
+                origin_session_id=(
+                    trigger.source_session_id if trigger.kind == KIND_SESSION else None
+                ),
             )
         except Exception as exc:
             if trigger.kind in KINDS:

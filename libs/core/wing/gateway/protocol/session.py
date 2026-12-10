@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from wing.event import AgentInfo, SessionInfo
 from wing.event.query_response import BranchTargetInfo
-from wing.schema import MediaRef
+from wing.schema import HistoryMessage, MediaRef
 from wing.session.override import AgentOverride
 
 #: ``reasoning_effort`` 的取值域文本（只服务本文件那两处 ``description``）。
@@ -139,10 +139,9 @@ class SendMessageRequest(BaseModel):
         default=None,
         description=(
             "发送方会话 id（谁发的：`wing run` 在 agent 的 shell 里填 `WING_SESSION_ID`）。"
-            "只是**事实**：正文一个字都不改，后端在模型请求序列化时前置一行 "
-            "`[wing] comes from wing session: <sid>`。格式卫生同 session id，且不许折行"
-            "（行/段分隔符也拒）：非法值 400。与 `tool_call_id` 同时给出时被忽略"
-            "（定向答复不进历史，只 resolve waiter）"
+            "普通输入在模型请求序列化时前置 `[wing] comes from wing session: <sid>` 一行。"
+            "携带 `tool_call_id` 的定向答复交给 waiter，投递成功后将来源写入审计。"
+            "格式卫生同 session id，且不许折行（行/段分隔符也拒），非法值 400。"
         ),
     )
 
@@ -388,7 +387,7 @@ class SessionGetResponse(BaseModel):
     status: str = Field(
         default="idle", description="运行时状态: inactive|idle|working|waiting"
     )
-    messages: list[dict] = Field(description="消息历史列表")
+    messages: list[HistoryMessage] = Field(description="消息历史列表")
     agent: AgentInfo | None = Field(default=None, description="当前 agent 配置信息")
 
 

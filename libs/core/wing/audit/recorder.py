@@ -1,7 +1,6 @@
-"""wing/audit/recorder.py — 审计记录器：事件 → ``audit_*`` 表的追加行。
+"""wing/audit/recorder.py — 将事件与定向 Ask 答复追加到 ``audit_*`` 表。
 
-一条事件一次 INSERT（同步、自动提交、微秒级），不再有「读整份 JSON → 聚合 → 重写」
-的写放大。记录器只做分发与取值，落库语义（降级 / 迁移）全在 ``wing.db``。
+每条审计事实同步追加一行，使用事实发生时的时间戳。数据库降级与迁移由 ``wing.db`` 处理。
 
 不变量：
   - ``ToolCallResultEvent.duration_ms is None`` = 未真实执行（中断合成 / 参数非法 /
@@ -25,6 +24,7 @@ from wing.event import (
     UserMessageAcceptedEvent,
     WingEvent,
 )
+from wing.schema import MessageSender
 
 _INSERT_LLM_CALL = """
 INSERT INTO audit_llm_call (
@@ -47,25 +47,21 @@ INSERT INTO audit_compaction (
 """
 
 _INSERT_USER_MESSAGE = """
-INSERT INTO audit_user_message (ts_ms, ts, session_id, origin_session_id)
-VALUES (?, ?, ?, ?)
+INSERT INTO audit_user_message (
+    ts_ms, ts, session_id, origin_session_id, sender_kind, tool_call_id
+) VALUES (?, ?, ?, ?, ?, ?)
 """
 
 
-def _stamp(event: WingEvent) -> tuple[int, str]:
-    """事件的创建时刻：``(epoch 毫秒, 本地 naive ISO)``。
-
-    取 ``created_at`` 而不是插入时刻——事件创建才是事实发生的时刻（队列可能有延迟），
-    ISO 口径与 ``last_turn_end`` / 链记录的 ``ts`` 一致（``datetime.now().isoformat()``）。
-    """
-    created: datetime = event.created_at
-    return int(created.timestamp() * 1000), created.isoformat()
+def _stamp(created_at: datetime) -> tuple[int, str]:
+    """事实发生的时刻，保存为 epoch 毫秒与本地 ISO 时间。"""
+    return int(created_at.timestamp() * 1000), created_at.isoformat()
 
 
 class AuditRecorder:
-    """EventBus 订阅者：按事件类型把一行行事实写进 ``wing.db``。
+    """将 EventBus 事件和成功投递的定向答复写入 ``wing.db``。
 
-    ``database`` 缺省时每条事件现取进程单例 ``get_database()``——``reset_database()``
+    ``database`` 缺省时每次写入现取进程单例 ``get_database()``——``reset_database()``
     之后的状态切换对已订阅的记录器透明（测试隔离依赖这一点）。
     """
 
@@ -81,12 +77,17 @@ class AuditRecorder:
             elif isinstance(event, CompactDoneEvent):
                 self._record_compaction(event)
             elif isinstance(event, UserMessageAcceptedEvent):
-                self._record_user_message(event)
+                self.record_user_message(
+                    event.session_id,
+                    created_at=event.created_at,
+                    origin_session_id=event.origin_session_id,
+                    sender=event.sender,
+                )
         except Exception as exc:  # 兜底：审计失败不影响 agent
             log.error(f"audit: failed to record {type(event).__name__}: {exc!r}")
 
     def _record_llm_call(self, event: LLMCallMetricsEvent) -> None:
-        ts_ms, ts = _stamp(event)
+        ts_ms, ts = _stamp(event.created_at)
         self._db().execute(
             _INSERT_LLM_CALL,
             (
@@ -109,7 +110,7 @@ class AuditRecorder:
     def _record_tool_call(self, event: ToolCallResultEvent) -> None:
         if event.duration_ms is None:
             return
-        ts_ms, ts = _stamp(event)
+        ts_ms, ts = _stamp(event.created_at)
         self._db().execute(
             _INSERT_TOOL_CALL,
             (
@@ -127,7 +128,7 @@ class AuditRecorder:
     def _record_compaction(self, event: CompactDoneEvent) -> None:
         if not event.session_id:
             return
-        ts_ms, ts = _stamp(event)
+        ts_ms, ts = _stamp(event.created_at)
         self._db().execute(
             _INSERT_COMPACTION,
             (
@@ -140,14 +141,26 @@ class AuditRecorder:
             ),
         )
 
-    def _record_user_message(self, event: UserMessageAcceptedEvent) -> None:
-        if not event.session_id:
+    def record_user_message(
+        self,
+        session_id: str | None,
+        *,
+        created_at: datetime,
+        origin_session_id: str | None,
+        sender: MessageSender | None,
+        tool_call_id: str | None = None,
+    ) -> None:
+        """记录一条 accepted 输入或成功投递的定向 Ask 答复。"""
+        if not session_id:
             return
-        ts_ms, ts = _stamp(event)
-        self._db().execute(
-            _INSERT_USER_MESSAGE,
-            (ts_ms, ts, event.session_id, event.origin_session_id),
-        )
+        try:
+            ts_ms, ts = _stamp(created_at)
+            self._db().execute(
+                _INSERT_USER_MESSAGE,
+                (ts_ms, ts, session_id, origin_session_id, sender, tool_call_id),
+            )
+        except Exception as exc:
+            log.error(f"audit: failed to record user message for {session_id}: {exc!r}")
 
     # ── 内部 ─────────────────────────────────────
 

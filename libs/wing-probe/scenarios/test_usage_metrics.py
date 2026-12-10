@@ -34,6 +34,7 @@ IDLE_MODEL = "probe/usage-idle"
 #: 可加度量（``sessions`` 是去重计数，单日窗口下才与行相等）。
 ADDITIVE = (
     "user_messages",
+    "human_messages",
     "llm_calls",
     "tool_calls",
     "tool_errors",
@@ -100,6 +101,7 @@ async def test_usage_reports_the_turn_it_just_ran(probe: Probe) -> None:
     assert today["completion_tokens"] == 25
     assert today["cached_tokens"] == 40
     assert today["user_messages"] == 1
+    assert today["human_messages"] == 1
     assert today["sessions"] == 1
     assert today["llm_time_ms"] > 0
     assert today["tool_time_ms"] >= 0
@@ -123,6 +125,7 @@ async def test_usage_reports_the_turn_it_just_ran(probe: Probe) -> None:
     assert len(user_messages) == 1
     assert {row["session_id"] for row in llm} == {session.session_id}
     assert [row["session_id"] for row in user_messages] == [session.session_id]
+    assert user_messages[0]["sender_kind"] == "user"
     assert len(catalog) == 1
     assert catalog[0]["session_id"] == session.session_id
     assert catalog[0]["parent_session_id"] is None

@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import pytest
 
-from wing_probe import Driver, Probe, Session, ToolCall, Turn
+from wing_probe import Driver, Probe, Session, ToolCall, Turn, read_only_connect
 from wing_probe.watch import Event
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 ASK_MODEL = "probe/ask-settlement"
 CANCEL_MODEL = "probe/ask-settlement-cancel"
 INTERRUPT_MODEL = "probe/ask-settlement-interrupt"
+WAKE_ASK_MODEL = "probe/ask-settlement-wake"
 
 #: 前端在确认页点 Cancel 时回写的哨兵（提问协议的一部分，不是展示文案）。
 CANCEL_TOKEN = "__wing_ask_cancelled__"
@@ -128,11 +129,33 @@ async def test_answered_ask_leaves_a_self_contained_settlement(probe: Probe) -> 
         ("ask", "call_ask")
     ], waiting["events"]
 
-    await session.answer(ask, "Flavor: mocha")
+    await session.send(
+        "Flavor: mocha",
+        tool_call_id=ask.data["tool_call_id"],
+        origin_session_id="caller",
+    )
     settled: Event = await session.watch.expect("ask_settled", within=15)
     assert settled.data["tool_call_id"] == "call_ask"
     assert settled.data["answer"] == "Flavor: mocha", settled.data
     assert settled.data["questions"] == ASK_QUESTIONS, "结算记录自包含"
+
+    conn = read_only_connect(probe.env.wing_home / "core" / "wing.db")
+    try:
+        rows = conn.execute(
+            "SELECT origin_session_id, sender_kind, tool_call_id "
+            "FROM audit_user_message WHERE session_id = ? ORDER BY id",
+            (session.session_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert [tuple(row) for row in rows] == [
+        (None, "user", None),
+        ("caller", "agent", "call_ask"),
+    ]
+    assert len(session.watch.events("user_message_accepted")) == 1
+    assert [
+        m["content"] for m in probe.history(session).messages() if m["role"] == "user"
+    ] == ["pick something"]
 
     result = await session.watch.expect("tool_call_result", within=15)
     assert result.data["tool_result"] == "mocha", result.data
@@ -206,6 +229,49 @@ async def test_cancelled_ask_settles_without_the_sentinel(probe: Probe) -> None:
         ("ask_settled", "cancelled", False),
     ], chain
     probe.history(session).assert_chain_invariants()
+
+
+@pytest.mark.probe_env(models=[WAKE_ASK_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_wake_ask_cancel_leaves_title_for_first_ordinary_input(
+    probe: Probe,
+) -> None:
+    probe.register(
+        WAKE_ASK_MODEL, _ask_turn(), Turn.of(text="proceeding"), Turn.of(text="done")
+    )
+    session = await probe.session(model=WAKE_ASK_MODEL)
+    http = probe.driver_required.http
+    await http.create_wake(
+        kind="timer", target_session_id=session.session_id, spec="in:1s", prompt="ask"
+    )
+    ask = await session.watch.expect("ask", within=20)
+    assert (await session.info())["session_name"] is None
+
+    await session.answer(ask.data["tool_call_id"], CANCEL_TOKEN)
+    settled = await session.watch.expect("ask_settled")
+    assert settled.data["state"] == "cancelled"
+    assert "answer" not in settled.data
+    await session.watch.expect("turn_result")
+    assert (await session.info())["session_name"] is None
+
+    report = await http.request(
+        "GET", "/api/usage", params={"since": "all", "session_id": session.session_id}
+    )
+    totals = report["totals"]
+    assert (totals["sessions"], totals["user_messages"], totals["human_messages"]) == (
+        1,
+        1,
+        0,
+    )
+
+    user_words = "first ordinary input"
+    await session.chat(user_words)
+    assert (await session.info())["session_name"] == user_words
+    listing = await http.request("GET", "/api/session/list")
+    assert {row["id"]: row["name"] for row in listing["sessions"]}[
+        session.session_id
+    ] == user_words
 
 
 @pytest.mark.probe_env(models=[INTERRUPT_MODEL])

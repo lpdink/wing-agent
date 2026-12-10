@@ -219,7 +219,7 @@ async def test_second_compact_is_refused_while_one_is_running(probe: Probe) -> N
     compact_nodes = [
         record
         for record in after.active_chain()
-        if (record.get("content") or "").startswith(COMPACT_PREFIX)
+        if record.get("sender") == "compaction"
     ]
     assert len(compact_nodes) == 1, after.describe()
     after.assert_chain_invariants()
@@ -273,8 +273,7 @@ async def test_compaction_failing_at_the_provider_is_counted_and_keeps_the_chain
     after = probe.history(session)
     assert [record["uuid"] for record in after.active_chain()] == before_uuids
     assert all(
-        not (record.get("content") or "").startswith(COMPACT_PREFIX)
-        for record in after.active_chain()
+        record.get("sender") != "compaction" for record in after.active_chain()
     ), after.describe()
     after.assert_chain_invariants()
 

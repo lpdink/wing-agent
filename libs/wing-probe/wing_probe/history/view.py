@@ -10,7 +10,8 @@
 - 写盘语义是「append_detached + set_tip」：新链的最后写入节点即当前 tip，
   自 tip 沿 ``parent_uuid`` 回溯得到活跃链；被移出链的节点仍留在文件里
   （append-only）——``records`` 因此保留全量记录；
-- ``unzip_last_uuid`` 是压缩节点的"被压缩区末端"指针（compact 语义的唯一锚点）；
+- ``unzip_last_uuid`` 是压缩节点的"被压缩区末端"指针（节点身份由 ``sender``
+  判别，指针只定位被压缩区间）；
 - 损坏行（非法 JSON / 非对象行）跳过而非崩溃，与文件后端读盘行为对等。
 
 **快照语义**：构造即读盘一次，此后 ``records`` / ``by_uuid`` 不再变化——
@@ -19,9 +20,9 @@
 
 比较口径（见 :func:`message_semantics`）：``role`` / ``content`` /
 ``reasoning_content`` / ``tool_calls`` / ``tool_call_id`` / ``media`` /
-``content_blocks``。**不含** provider 响应审计字段（``usage`` / ``stop_reason``）
-与工具执行审计字段（``tool_success``）：它们不进入 LLM 请求体，也就不属于上下文
-事实。
+``content_blocks`` / ``sender`` / ``origin_session_id``。**不含** provider 响应
+审计字段（``usage`` / ``stop_reason``）与工具执行审计字段（``tool_success``）：
+它们不进入 LLM 请求体，也就不属于上下文事实。
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ MESSAGE_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"
 #: 事件记录的 role 判别值。
 EVENT_ROLE = "event"
 
-#: 压缩节点内容的语义前缀（``Compactor.do_compact`` 产出的正文以它开头）。
+#: 压缩节点正文的渲染前缀（节点身份判据是 ``sender="compaction"``，前缀只是正文约定）。
 COMPACT_PREFIX = "[Compact]"
 
 #: 回退到根时实现写入的哨兵节点（``ContextManager.rewind`` 的 root 分支）。
@@ -300,13 +301,13 @@ def message_semantics(record: Mapping[str, Any]) -> dict[str, Any]:
 
     参与比较：``role`` / ``content`` / ``reasoning_content`` /
     ``tool_calls``（id/name/arguments/arguments_error）/ ``tool_call_id`` /
-    ``content_blocks``（按 type 补默认字段）/ ``media``（保留引用顺序）。
+    ``content_blocks``（按 type 补默认字段）/ ``media``（保留引用顺序）/
+    ``sender`` / ``origin_session_id``（发送方事实——复制 / 重链接必须携带）。
 
     不参与比较：``uuid`` / ``parent_uuid`` / ``unzip_last_uuid`` /
     ``usage_boundary_uuid`` / ``ts``（链拓扑与写入噪声）、``usage`` /
     ``stop_reason``（provider 响应审计，不属于上下文事实）、``tool_success``
-    （工具执行审计，不进 LLM 请求体；rewind 复制行照抄它）。``origin_session_id``
-    是发送方归属事实——它经 ``attribution`` 进入请求正文，但不在本比较口径内。
+    （工具执行审计，不进 LLM 请求体；rewind 复制行照抄它）。
     ``usage_boundary_uuid`` 是 token 口径的锚点而不是上下文事实，它由
     ``scenarios/test_auto_compact.py`` 与 ``scenarios/test_rewind.py`` 直接对
     **原始记录**断言。
@@ -324,6 +325,8 @@ def message_semantics(record: Mapping[str, Any]) -> dict[str, Any]:
         "tool_call_id": record.get("tool_call_id"),
         "media": record.get("media") or [],
         "content_blocks": None if blocks is None else _normalize_blocks(blocks),
+        "sender": record.get("sender"),
+        "origin_session_id": record.get("origin_session_id"),
     }
 
 

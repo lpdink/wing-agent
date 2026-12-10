@@ -230,14 +230,15 @@ pub fn replay_messages(
             reasoning_content,
             tool_calls,
             tool_call_id,
+            sender,
             origin_session_id,
             ..
         } = msg;
 
         match role.as_str() {
             "user" => {
-                let body =
-                    media::UserMessageBody::new(content, media).from_sender(origin_session_id);
+                let body = media::UserMessageBody::new(content, media)
+                    .with_sender(sender, origin_session_id);
                 chat.push_committed_user_message(uuid, body);
             }
             "assistant" => {
@@ -392,14 +393,14 @@ mod tests {
             Some("20261015-211837-child")
         );
         assert_eq!(
-            theirs.origin_label().as_deref(),
+            theirs.sender_label().as_deref(),
             Some("↳ from 20261015-211837-child")
         );
 
         let ChatCell::UserMessage(mine) = chat.cells[1].cell() else {
             panic!("expected a user message");
         };
-        assert!(mine.origin_label().is_none(), "人自己的消息不标注");
+        assert!(mine.sender_label().is_none(), "人自己的消息不标注");
     }
 
     #[test]

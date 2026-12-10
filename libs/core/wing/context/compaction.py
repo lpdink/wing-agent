@@ -15,7 +15,14 @@ from typing import TYPE_CHECKING
 
 from wing.common.logger import log
 from wing.provider.base import ModelProvider
-from wing.schema import LLMResponse, LLMUsage, Message, Tool, ToolCall
+from wing.schema import (
+    NON_USER_TEXT_SENDERS,
+    LLMResponse,
+    LLMUsage,
+    Message,
+    Tool,
+    ToolCall,
+)
 
 if TYPE_CHECKING:
     from wing.provider.base import RequestOptions
@@ -78,7 +85,7 @@ def _for_summary(message: Message) -> Message:
     无媒体的消息原样返回（同一个对象——请求路径只读）；有媒体的浅拷贝，
     原链消息（含 uuid / media）零改动。``content`` 为空且有 media 的消息
     （user 贴图；正常链路 tool 消息恒有文本）重建为等价消息：正文换成短标记、
-    保留 role 与 tool_call_id（tool 消息在两条协议里都必须携带它）。
+    保留 role、tool_call_id 与发送方元数据。
     """
     if not message.media:
         return message
@@ -89,11 +96,12 @@ def _for_summary(message: Message) -> Message:
         content=COMPACT_IMAGE_MARKER,
         tool_call_id=message.tool_call_id,
         origin_session_id=message.origin_session_id,
+        sender=message.sender,
     )
 
 
 COMPACT_PREFIX = "[Compact]"
-"""压缩节点正文的固定前缀——fork / rewind / 宿主前端与人工识别都依赖它。"""
+"""压缩节点正文的固定渲染前缀。"""
 
 SYSTEM_REMINDER_PREFIX = "[System Reminder]"
 """运行期注入的 user 消息前缀（工具热切换，见 `ContextManager.on_tools_changed`）。
@@ -130,19 +138,8 @@ class FileOps:
 
 
 def is_compact_node(message: Message) -> bool:
-    """压缩节点的**内容**判据（全仓单点定义）：user + ``[Compact]`` 前缀 + 链根。
-
-    链拓扑上还有一套 ``unzip_last_uuid`` 编码（它同时编码被压缩区间的末端），服务的是
-    fork / rewind 候选，不是"这段正文是不是压缩节点"。
-
-    代价：会话**第一条** user 消息同样没有 parent——用户自己以 ``[Compact]`` 开头打字时
-    会被当成节点（不进 last-user 槽）。前缀是保留字，这个误判可以接受。
-    """
-    return (
-        message.role == "user"
-        and message.parent_uuid is None
-        and (message.content or "").startswith(COMPACT_PREFIX)
-    )
+    """按发送方种类识别压缩节点。"""
+    return message.sender == "compaction"
 
 
 def parse_last_user_slot(content: str) -> str | None:
@@ -152,7 +149,7 @@ def parse_last_user_slot(content: str) -> str | None:
     与缩进都是原话的一部分，跨轮继承因此与首次写入逐字节一致。
 
     其余块一律不解析：文件清单随本轮区间替换、不继承。
-    块缺失 / 内容为空 → ``None``（老节点因此自然退化）。
+    块缺失 / 内容为空 → ``None``。
 
     止于**最后一个**闭合标签（贪婪）：原话里行首出现 ``</last-user-message>`` 时，
     非贪婪首次匹配会在那里截断，而截断值会被后续每一轮继续继承（永久扩散）。
@@ -234,19 +231,15 @@ def _compact_block(tag: str, body: str) -> str:
 
 
 def _last_user_text(interval: list[Message]) -> str | None:
-    """区间内最后一条**用户原话**（机器生成的 user 消息不算）。
+    """区间内最后一条可入槽的原话，按发送方及正文是否有文本筛选。
 
-    两类 user 消息跳过：压缩节点（单轮长任务再压一次时区间首条就是上一轮节点，把它当
-    last-user 会把整份摘要抄进槽位、越压越长）与 System Reminder（工具热切换注入的
-    schema 清单）。判据按**正文前缀**：它不依赖链根位置，节点哪天不在链根也不会漏。
-    正文无文本（纯图 / 纯空白）的同样跳过——没有原话可留。
+    user、agent 与缺失 sender 的旧记录可入槽。跳过唤醒、系统提醒、压缩节点
+    与异源合并批（mixed 可能混有机器文本）。
     """
     for message in reversed(interval):
-        if message.role != "user":
+        if message.role != "user" or message.sender in NON_USER_TEXT_SENDERS:
             continue
         content = message.content or ""
-        if content.startswith((COMPACT_PREFIX, SYSTEM_REMINDER_PREFIX)):
-            continue
         if content.strip():
             return content
     return None

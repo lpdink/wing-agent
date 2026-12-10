@@ -135,7 +135,9 @@ class TestForkRecordPrefix:
     @pytest.mark.asyncio
     async def test_fork_at_message_copies_preceding_records(self, sm, root):
         session = sm.create_session()
-        a = Message(role="user", content="alpha")
+        a = Message(
+            role="user", content="alpha", sender="wake", origin_session_id="source"
+        )
         b = Message(role="assistant", content_blocks=[TextBlock(text="reply")])
         c = Message(role="user", content="beta")
         session.context_manager.add_messages([a, b, c])
@@ -149,6 +151,11 @@ class TestForkRecordPrefix:
         # 子记录 = 源记录 [a, b]（逐条语义等价、uuid 重映射）
         child_records = _records(root, child.session_id)
         assert _contents(child_records) == ["alpha", "reply"]
+        assert (child_records[0]["sender"], child_records[0]["origin_session_id"]) == (
+            "wake",
+            "source",
+        )
+        assert child.context_manager.get_context_window()[0].sender == "wake"
         assert [r["uuid"] for r in child_records] != [a.uuid, b.uuid]
         # 子会话活跃链 = [alpha, reply]，draft 由客户端重发
         assert _chain_contents(child.context_manager.get_context_window()) == [

@@ -10,9 +10,15 @@ import uuid as _uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
-from wing.schema import MediaRef, usage_wire
+from wing.schema import MediaRef, MessageSender, usage_wire
 
 from .base import EventTarget, WingEvent
 
@@ -288,12 +294,21 @@ class PendingUserMessage(BaseModel):
     origin_request_id: str
     content: str
     media: list[MediaRef]
+    sender: MessageSender | None = None
     origin_session_id: str | None = None
     """发送方会话 id（谁发的；None = 本会话自己 / 未知）。只作展示标注，正文没动过。
 
     嵌套在 `sync_session` 的列表里，`wire_dump` 的**顶层** null 剥除够不到它，所以快照里
     可能是显式 `null`（与 `ToolExecutionTiming` 同口径）；读侧一律按缺席处理。
     """
+
+    # Pydantic uses the model's field schema when the serializer has no return annotation.
+    @model_serializer(mode="wrap")
+    def _serialize_pending(self, handler: SerializerFunctionWrapHandler):  # noqa: ANN202
+        data = handler(self)
+        if self.sender is None:
+            data.pop("sender", None)
+        return data
 
 
 class UserMessageQueuedEvent(WingEvent, PendingUserMessage):
@@ -309,6 +324,7 @@ class UserMessageCommittedEvent(WingEvent):
     origin_request_ids: list[str]
     content: str
     media: list[MediaRef]
+    sender: MessageSender | None = None
     origin_session_id: str | None = None
     """发送方会话 id（合并批次里来源不一致时为 None，见 ``_commit_user_batch``）。"""
 
@@ -325,8 +341,9 @@ class UserMessageAcceptedEvent(WingEvent):
     type: Literal["user_message_accepted"] = "user_message_accepted"
     content: str
     origin_request_id: str = ""
+    sender: MessageSender | None = None
     origin_session_id: str | None = None
-    """发送方会话 id（谁发的；None = 本会话自己 / 未知）。审计流水据此统计跨会话流量。"""
+    """发送方会话 id（谁发的；None = 未声明 / 未知）。审计流水保留它；流量聚合按 sender_kind。"""
 
 
 class DiffContentEvent(WingEvent):

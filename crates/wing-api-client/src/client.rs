@@ -1546,7 +1546,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 扁平的 row：`key`/`label`/`parent_session_id` + 10 个度量都在同一层。
+        // 扁平的 row：`key`/`label`/`parent_session_id` + 全部度量都在同一层。
         assert_eq!(resp.group_by, "day");
         assert_eq!(resp.range.since, "2026-08-03");
         assert_eq!(resp.range.until, "2026-10-23");
@@ -1606,7 +1606,7 @@ mod tests {
 
         let resp = client.get_usage(&UsageQuery::default()).await.unwrap();
         assert_eq!(resp.range.data_since, None);
-        assert_eq!(resp.totals, UsageMeasures::default(), "10 个度量缺省全 0");
+        assert_eq!(resp.totals, UsageMeasures::default(), "各度量缺省全 0");
         assert!(resp.rows.is_empty());
         assert!(!resp.truncated);
         assert_eq!(server.recorded()[0].path, "/api/usage", "空查询不发 ?");

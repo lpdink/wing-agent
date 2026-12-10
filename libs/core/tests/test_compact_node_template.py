@@ -38,6 +38,7 @@ from wing.schema import (
     LLMUsage,
     MediaRef,
     Message,
+    MessageSender,
     TextBlock,
     ToolUseBlock,
 )
@@ -75,13 +76,14 @@ def _node(summary: str, last_user: str | None = None) -> Message:
         role="user",
         parent_uuid=None,
         content=render_compact_node(summary, last_user, FileOps()),
+        sender="compaction",
     )
     node.uuid = "compact-node"
     return node
 
 
-def _user(text: str) -> Message:
-    return Message(role="user", content=text)
+def _user(text: str, sender: MessageSender | None = "user") -> Message:
+    return Message(role="user", content=text, sender=sender)
 
 
 def _reply(text: str) -> Message:
@@ -198,8 +200,11 @@ class TestStripTags:
 
 
 class TestIsCompactNode:
-    def test_chain_root_user_with_prefix(self):
-        node = Message(role="user", content="[Compact] x", parent_uuid=None)
+    @pytest.mark.parametrize("parent_uuid", [None, "parent"])
+    def test_compaction_sender_identifies_the_node(self, parent_uuid):
+        node = Message(
+            role="user", content="summary", parent_uuid=parent_uuid, sender="compaction"
+        )
         assert is_compact_node(node)
 
     def test_legacy_assistant_node_is_not(self):
@@ -211,10 +216,11 @@ class TestIsCompactNode:
         )
         assert not is_compact_node(node)
 
-    def test_user_with_parent_is_not(self):
-        """正文以 [Compact] 开头的普通 user 消息（用户自己打的字）不是节点。"""
-        node = Message(role="user", content="[Compact] x", parent_uuid="parent")
-        assert not is_compact_node(node)
+    @pytest.mark.parametrize(
+        "sender", ["user", "agent", "wake", "system", "mixed", None]
+    )
+    def test_prefix_does_not_identify_the_node(self, sender):
+        assert not is_compact_node(_user("[Compact] x", sender))
 
     def test_user_without_prefix_is_not(self):
         assert not is_compact_node(
@@ -399,20 +405,14 @@ class TestBuildCompactNode:
         interval = [_node("old summary", "original ask"), _user("later ask")]
         assert parse_last_user_slot(build_compact_node(interval, "s")) == "later ask"
 
-    def test_system_reminder_is_not_a_user_words_slot(self):
-        """工具热切换注入的 System Reminder 是机器文本，不进 last-user 槽。"""
-        interval = [
-            _user("please fix the parser"),
-            _reply("ok"),
-            _user("[System Reminder] Your available tools have changed.\n\n<tools>…"),
-        ]
+    @pytest.mark.parametrize("sender", ["wake", "system", "compaction", "mixed"])
+    def test_machine_text_does_not_fill_the_slot(self, sender):
+        machine = _user("machine text", sender)
+        interval = [_user("please fix the parser"), _reply("ok"), machine]
         assert parse_last_user_slot(build_compact_node(interval, "s")) == (
             "please fix the parser"
         )
-
-    def test_system_reminder_alone_leaves_no_slot(self):
-        interval = [_user("[System Reminder] Your available tools have changed.")]
-        assert build_compact_node(interval, "s") == "[Compact] s"
+        assert build_compact_node([machine], "s") == "[Compact] s"
 
     def test_textless_user_messages_are_skipped(self):
         """纯图（content 空）与纯空白的 user 消息没有原话可留，继续往前找。"""
@@ -428,10 +428,19 @@ class TestBuildCompactNode:
         interval = [Message(role="user", content="")]
         assert build_compact_node(interval, "s") == "[Compact] s"
 
-    def test_compact_looking_user_text_at_head_is_not_quoted(self):
-        """正文以 [Compact] 开头的**用户**消息不进槽位（前缀是保留字）。"""
-        interval = [_user("[Compact] not really a node")]
-        assert build_compact_node(interval, "s") == "[Compact] s"
+    @pytest.mark.parametrize("sender", ["user", "agent", None])
+    @pytest.mark.parametrize("prefix", ["[Compact]", "[System Reminder]", "[wing]"])
+    def test_sender_allows_quoting_original_text_with_any_prefix(self, sender, prefix):
+        text = f"{prefix} original text"
+        assert (
+            parse_last_user_slot(build_compact_node([_user(text, sender)], "s")) == text
+        )
+
+    def test_untagged_summary_like_record_is_quoted_in_full(self):
+        text = render_compact_node("old summary", "original ask", FileOps())
+        assert (
+            parse_last_user_slot(build_compact_node([_user(text, None)], "s")) == text
+        )
 
 
 # ══════════════════════════════════════════════════════════════
@@ -675,8 +684,16 @@ class TestDoCompactSlots:
         这条用例钉住现状，防止它被顺手改成另一副样子而无人察觉。
         """
         media = MediaRef(id="a" * 64, mime="image/png", bytes=3, width=1, height=1)
-        text_with_image = Message(role="user", content="look", media=[media])
-        image_only = Message(role="user", content="", media=[media])
+        text_with_image = Message(
+            role="user", content="look", media=[media], sender="user"
+        )
+        image_only = Message(
+            role="user",
+            content="",
+            media=[media],
+            sender="agent",
+            origin_session_id="source",
+        )
         cm = _make_cm(tmp_dir)
         cm.add_messages([text_with_image, image_only])
         provider, captured = _provider()
@@ -687,6 +704,8 @@ class TestDoCompactSlots:
         assert request[:-1] != [cm.system_prompt, text_with_image, image_only]
         assert [message.media for message in request[:-1]] == [None, None, None]
         assert request[2].content == COMPACT_IMAGE_MARKER
+        assert (request[1].sender, request[2].sender) == ("user", "agent")
+        assert request[2].origin_session_id == "source"
         # 投影只发生在请求副本上：原链消息（含媒体引用）零改动。
         assert text_with_image.media == [media]
         assert image_only.media == [media]

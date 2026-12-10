@@ -13,6 +13,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import Field
 
+from wing.schema import HistoryMessage
 from wing.store import SessionUsage
 
 from .base import AgentInfo, SessionStatus, WingEvent
@@ -55,8 +56,8 @@ class _SessionSnapshot(WingEvent):
 
     persist: ClassVar[bool] = False
     session_id: str
-    messages: list[dict[str, Any]] = Field(default_factory=list)
-    uncommitted: dict[str, Any] | None = None
+    messages: list[HistoryMessage] = Field(default_factory=list)
+    uncommitted: HistoryMessage | None = None
     uncommitted_tools: list[dict[str, Any]] = Field(default_factory=list)
     events: list[dict[str, Any]] = Field(default_factory=list)
     pending_user_messages: list[PendingUserMessage]

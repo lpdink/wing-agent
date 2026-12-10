@@ -105,7 +105,13 @@ FROM audit_tool_call WHERE {audit}
 """
 
 #: 不可归因的度量：工具 / 用户消息行没有 model 列，模型行没有工具名列。
-_NOT_LLM_MEASURES = ("tool_calls", "tool_errors", "tool_time_ms", "user_messages")
+_NOT_LLM_MEASURES = (
+    "tool_calls",
+    "tool_errors",
+    "tool_time_ms",
+    "user_messages",
+    "human_messages",
+)
 _NOT_TOOL_MEASURES = (
     "llm_calls",
     "prompt_tokens",
@@ -113,6 +119,7 @@ _NOT_TOOL_MEASURES = (
     "cached_tokens",
     "llm_time_ms",
     "user_messages",
+    "human_messages",
 )
 
 _BY_MODEL = f"""
@@ -143,7 +150,7 @@ _EARLIEST_DAY = (
     " UNION ALL SELECT (SELECT substr(ts, 1, 10) FROM audit_tool_call"
     " ORDER BY ts_ms LIMIT 1)"
     " UNION ALL SELECT (SELECT substr(ts, 1, 10) FROM audit_user_message"
-    " ORDER BY ts_ms LIMIT 1))"
+    " WHERE tool_call_id IS NULL ORDER BY ts_ms LIMIT 1))"
 )
 
 #: 会话作用域的 404 判据 = 「这几张表里有没有它的任何一行」。表清单是唯一事实：
@@ -209,7 +216,8 @@ def _text(value: Any) -> str | None:
 def _measures(row: sqlite3.Row) -> Measures:
     """一行聚合 → :class:`Measures`（列名即字段名，见 ``_MEASURE_COLUMNS``）。
 
-    键集取自 :data:`MEASURE_FIELDS`（加一个度量只改词表）。
+    键集取自 :data:`MEASURE_FIELDS`；新增度量还要同步 ``_contributions`` 的列
+    与不可归因维度的零填充名单。
     """
     return Measures(**{name: _count(row[name]) for name in MEASURE_FIELDS})
 
@@ -255,23 +263,28 @@ def _contributions(window: Window) -> tuple[str, list[Any]]:
 
     摊平是同一条流上 ``COUNT(DISTINCT session_id)`` 的前提：``sessions`` 必须跨表
     去重（同一会话既调模型又用工具时，两次 ``COUNT(DISTINCT)`` 相加会翻倍）。
+    定向答复行不进用量统计（会话去重与日期桶都不参与）——审计表保留两类行，
+    用量只读 accepted 输入（``tool_call_id IS NULL``）。
     """
     where, params = _audit_predicate(window)
     sql = (
         "SELECT session_id AS session_id, substr(ts, 1, 10) AS day,"
         " 1 AS llm_calls, 0 AS tool_calls, 0 AS tool_errors, 0 AS user_messages,"
-        " prompt_tokens AS prompt_tokens, completion_tokens AS completion_tokens,"
+        " 0 AS human_messages, prompt_tokens AS prompt_tokens,"
+        " completion_tokens AS completion_tokens,"
         " cached_tokens AS cached_tokens, COALESCE(duration_ms, 0) AS llm_time_ms,"
         " 0 AS tool_time_ms"
         f" FROM audit_llm_call WHERE {where}"
         " UNION ALL"
         " SELECT session_id, substr(ts, 1, 10), 0, 1,"
-        " CASE WHEN success = 0 THEN 1 ELSE 0 END, 0, 0, 0, 0, 0,"
+        " CASE WHEN success = 0 THEN 1 ELSE 0 END, 0, 0, 0, 0, 0, 0,"
         " COALESCE(duration_ms, 0)"
         f" FROM audit_tool_call WHERE {where}"
         " UNION ALL"
-        " SELECT session_id, substr(ts, 1, 10), 0, 0, 0, 1, 0, 0, 0, 0, 0"
-        f" FROM audit_user_message WHERE {where}"
+        " SELECT session_id, substr(ts, 1, 10), 0, 0, 0, 1,"
+        " CASE WHEN sender_kind = 'user' THEN 1 ELSE 0 END,"
+        " 0, 0, 0, 0, 0"
+        f" FROM audit_user_message WHERE {where} AND tool_call_id IS NULL"
     )
     return sql, params * 3
 

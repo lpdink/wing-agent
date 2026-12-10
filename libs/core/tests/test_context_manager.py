@@ -265,6 +265,7 @@ class TestRewind:
         compact_node = Message(
             role="user",
             content="[Compact] summary",
+            sender="compaction",
             parent_uuid=None,
         )
         compact_node.uuid = "cu"
@@ -283,6 +284,7 @@ class TestRewind:
         ]
 
         draft = cm.rewind("u2")
+        assert cm.get_context_window()[-1].sender == "compaction"
         assert draft == "first post compact"
 
         rewind_entry = _read_history(tmp_dir / "test-session")[-1]

@@ -207,7 +207,8 @@ class TestToolEvent:
 class TestSerializeMessage:
     def test_media_present_as_references(self):
         msg = Message(role="tool", tool_call_id="c", content="x", media=[_REF])
-        assert serialize_message(msg)["media"] == [_REF.model_dump()]
+        media = serialize_message(msg)["media"]
+        assert [ref.model_dump() for ref in media] == [_REF.model_dump()]
 
     def test_no_media_key_when_absent(self):
         msg = Message(role="tool", tool_call_id="c", content="x")

@@ -3,7 +3,16 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Annotated, Any, Callable, Literal, Union
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Literal,
+    NotRequired,
+    TypedDict,
+    Union,
+    get_args,
+)
 
 from pydantic import (
     BaseModel,
@@ -102,6 +111,74 @@ class MediaRef(BaseModel):
     ——客户端可控字符串，进响应、进 history、进界面，不能无界。"""
 
 
+MessageSender = Literal["user", "agent", "wake", "system", "compaction", "mixed"]
+_MESSAGE_SENDERS = get_args(MessageSender)
+NON_USER_TEXT_SENDERS: tuple[MessageSender, ...] = (
+    "wake",
+    "system",
+    "compaction",
+    "mixed",
+)
+"""发送方种类中，正文不作为标题或压缩槽的用户原话。
+
+mixed 是异源合并批——可能混有 wake/system 的机器文本，整批排除，
+否则「机器文本不入槽、不做标题」在合并场景下不成立。
+"""
+
+
+def resolve_message_sender(
+    sender: MessageSender | None, origin_session_id: str | None
+) -> MessageSender:
+    """投递时优先使用内部盖章，否则按来源会话推导发送方。"""
+    if sender is not None:
+        return sender
+    return "agent" if origin_session_id else "user"
+
+
+def validate_message_sender(sender: MessageSender | None) -> None:
+    """Validate an internal post override before any delivery side effects."""
+    if sender is None:
+        return
+    if not isinstance(sender, str) or sender not in _MESSAGE_SENDERS:
+        raise ValueError(f"invalid message sender: {sender!r}")
+
+
+class HistoryToolCall(TypedDict):
+    """历史条目里 tool_calls 的元素（assistant 派生值的出网子集）。"""
+
+    id: str
+    name: str
+    arguments: dict
+
+
+class HistoryTurnResult(TypedDict):
+    """历史条目附加的轮次收口摘要（serialize_messages 挂在段末消息上）。"""
+
+    is_error: bool
+    duration_ms: int
+
+
+class HistoryMessage(TypedDict):
+    """前端重放的历史条目——``serialize_message`` 的输出形状，HTTP 历史与 WS
+    快照共用，生成 schema 由它声明（含 sender 值域与可缺席性）。
+
+    与存储模型 ``Message`` 分开：这是出网投影——content 恒为字符串、assistant
+    的派生值已展开、缺席键不写。入站请求体没有 sender（发送方由后端推导/盖章）。
+    """
+
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str
+    uuid: NotRequired[str | None]
+    ts: NotRequired[str]
+    reasoning_content: NotRequired[str]
+    tool_calls: NotRequired[list[HistoryToolCall]]
+    tool_call_id: NotRequired[str]
+    media: NotRequired[list[MediaRef]]
+    origin_session_id: NotRequired[str]
+    sender: NotRequired[MessageSender]
+    turn_result: NotRequired[HistoryTurnResult]
+
+
 class Message(ChainNode):
     role: Literal["system", "user", "assistant", "tool"]
     ts: str | None = None
@@ -115,13 +192,17 @@ class Message(ChainNode):
     当前两条链路使用：**user**（用户贴图，WS/HTTP 消息的 media 列表）与
     **tool**（ReadImage 读图结果）；assistant / system 不携带。None = 无媒体——
     落盘时 None 被自然剥除，无媒体消息的 history 记录与引入 media 之前完全一致。"""
-    origin_session_id: str | None = None
-    """发送方会话 id（谁发的：跨会话投递时由调用方声明，仅 user 消息携带）。
+    sender: MessageSender | None = None
+    """user 消息的发送方种类，与来源会话独立。旧记录缺席时读作 ``None``。
 
-    这是**事实**不是正文：它随消息落盘、随投影出网，正文一个字节都不改。表征只有
-    一处——模型请求序列化时前置一行 ``[wing] comes from wing session: <sid>``
-    （见 :mod:`wing.attribution`）。None = 来源未知（用户自己的 shell、旧记录、或
-    多条不同来源的输入被合并成一条）。"""
+    随消息落盘、随会话投影出网。模型请求序列化不读取此字段。
+    """
+    origin_session_id: str | None = None
+    """user 消息的来源会话 id，由跨会话调用方自述或由唤醒服务提供。
+
+    模型请求序列化时据此前置一行 ``[wing] comes from wing session: <sid>``
+    （见 :mod:`wing.attribution`）。None 表示没有可归于整条消息的来源会话。
+    """
     tool_call_id: str | None = None
     tool_success: bool | None = None
     """tool 消息的成功位：``True`` 正常返回；``False`` 失败或未执行（工具抛错 /
@@ -188,6 +269,7 @@ class Message(ChainNode):
         content_blocks: list[ContentBlock] | None = None,
         media: list[MediaRef] | None = None,
         origin_session_id: str | None = None,
+        sender: MessageSender | None = None,
         tool_calls: list[ToolCall] | None = None,
         tool_call_id: str | None = None,
         tool_success: bool | None = None,
@@ -215,6 +297,7 @@ class Message(ChainNode):
                 ("content_blocks", content_blocks),
                 ("media", media),
                 ("origin_session_id", origin_session_id),
+                ("sender", sender),
                 ("tool_calls", tool_calls),
                 ("tool_call_id", tool_call_id),
                 ("tool_success", tool_success),
@@ -258,6 +341,8 @@ class Message(ChainNode):
         tool_calls = data.pop("tool_calls", None)
 
         role = data.get("role")
+        if role != "user" and data.get("sender") is not None:
+            raise ValueError("only user messages carry sender")
         if role == "assistant":
             # 判据是「有没有给」（不是真值）：`content=""` / `tool_calls=[]`
             # 同样是旧形态的入参，不能被静默吞掉。

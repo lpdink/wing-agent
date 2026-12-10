@@ -1,6 +1,6 @@
 """会话用量 / 运行时长聚合——落盘、API 与跨 release / 重启延续。
 
-账本口径（`SessionUsage`）：计数（user_messages / llm_calls / tool_calls /
+账本口径（`SessionUsage`）：计数（user_messages / human_messages / llm_calls / tool_calls /
 turns）+ token（prompt / completion / cached）+ 时长（llm_time_ms /
 tool_time_ms）。本场景锚定四个面：
 
@@ -35,6 +35,7 @@ ROUND_TOKENS = (
 
 COUNTS = (
     "user_messages",
+    "human_messages",
     "llm_calls",
     "tool_calls",
     "turns",
@@ -73,6 +74,7 @@ def _assert_usage(
     assert usage is not None, "usage record missing"
     assert set(usage) == set(COUNTS), usage
     assert usage["user_messages"] == messages, usage
+    assert usage["human_messages"] == messages, usage
     assert usage["llm_calls"] == llm_calls, usage
     assert usage["tool_calls"] == tool_calls, usage
     assert usage["turns"] == turns, usage
@@ -149,8 +151,10 @@ async def test_usage_accumulates_persists_and_survives_release_and_restart(
         event.data for event in session.timeline.events("tool_call_result", since=since)
     ]
     expected = dict(baseline.data["usage"])
-    expected["user_messages"] += len(
-        session.timeline.events("user_message_accepted", since=since)
+    accepted = session.timeline.events("user_message_accepted", since=since)
+    expected["user_messages"] += len(accepted)
+    expected["human_messages"] += sum(
+        event.data["sender"] == "user" for event in accepted
     )
     expected["turns"] += len(session.timeline.events("turn_result", since=since))
     expected["llm_calls"] += len(llm)

@@ -162,33 +162,38 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
             await observer.watch.expect(
                 "user_message_queued", where={"origin_request_id": http_id}
             )
-            mixed_id = await session.send("same", media=[second_media])
+            origin = "agent-source"
+            mixed_id = await session.send(
+                "same", media=[second_media], origin_session_id=origin
+            )
             await observer.watch.expect(
                 "user_message_queued", where={"origin_request_id": mixed_id}
             )
             await session.watch.expect(
                 "user_message_queued", where={"origin_request_id": mixed_id}
             )
-            # 快照里的待处理输入：`origin_session_id` 显式 null（嵌套列表不在
-            # `wire_dump` 的顶层 null 剥除范围内），这些输入都没有发送方声明。
+            # 快照里的待处理输入可带显式 null 的来源会话。
             pending = [
                 {
                     "origin_request_id": text_id,
                     "content": "same",
                     "media": [],
                     "origin_session_id": None,
+                    "sender": "user",
                 },
                 {
                     "origin_request_id": http_id,
                     "content": "",
                     "media": [media],
                     "origin_session_id": None,
+                    "sender": "user",
                 },
                 {
                     "origin_request_id": mixed_id,
                     "content": "same",
                     "media": [second_media],
-                    "origin_session_id": None,
+                    "origin_session_id": origin,
+                    "sender": "agent",
                 },
             ]
             assert len(probe.requests_for(MODEL)) == 1
@@ -204,6 +209,7 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
                             "content",
                             "media",
                             "origin_session_id",
+                            "sender",
                         )
                     }
                     for event in subscriber.watch.events("user_message_queued")
@@ -214,6 +220,7 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
                         "content": "begin",
                         "media": [],
                         "origin_session_id": None,
+                        "sender": "user",
                     },
                     *pending,
                 ]
@@ -245,6 +252,8 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
             assert commit.data["origin_request_ids"] == [text_id, http_id, mixed_id]
             assert commit.data["content"] == "hooked: same\nsame"
             assert commit.data["media"] == [media, second_media]
+            assert commit.data["sender"] == "mixed"
+            assert "origin_session_id" not in commit.data
             await observer.watch.expect("done")
             await session.watch.expect("done")
             for subscriber in (session, observer):
@@ -261,9 +270,18 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
                 assert commits[-1].index < subscriber.watch.events("text")[0].index
                 assert len(subscriber.watch.events("turn_started")) == 1
                 assert [
-                    e.data["origin_request_id"]
+                    (
+                        e.data["origin_request_id"],
+                        e.data["sender"],
+                        e.data.get("origin_session_id"),
+                    )
                     for e in subscriber.watch.events("user_message_accepted")
-                ] == [start_id, text_id, http_id, mixed_id]
+                ] == [
+                    (start_id, "user", None),
+                    (text_id, "user", None),
+                    (http_id, "user", None),
+                    (mixed_id, "agent", origin),
+                ]
                 subscriber.watch.assert_never(["error", "user_messages_dropped"])
 
         # A new connection rebuilds the committed item from history using the same UUID.
@@ -291,10 +309,12 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
                     "content": commit.data["content"],
                     "ts": commit.data["ts"],
                     "media": commit.data["media"],
+                    "sender": "mixed",
                 }
             ]
 
         messages = probe.request(MODEL, 1).body["messages"]
+        assert all("sender" not in message for message in messages)
         if protocol == "anthropic":
             assert probe.request(MODEL, 1).path == "/v1/messages"
             assert [m["role"] for m in messages] == ["user", "assistant", "user"]
@@ -328,6 +348,7 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
         assert [b["text"] for b in blocks if b["type"] == "text"] == [
             commit.data["content"]
         ]
+        assert all("sender" not in block for block in blocks)
         assert [base64.b64decode(image) for image in data] == [PNG, SECOND_PNG]
         view = probe.history(session)
         disk_messages = [
@@ -336,6 +357,8 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
         assert len(disk_messages) == 1
         disk_message = disk_messages[0]
         assert disk_message["role"] == "user"
+        assert disk_message["sender"] == "mixed"
+        assert "origin_session_id" not in disk_message
         assert disk_message["content"] == commit.data["content"]
         assert disk_message["media"] == [
             {k: value for k, value in ref.items() if value is not None}
@@ -489,12 +512,14 @@ async def test_cancel_confirms_preparing_and_queued_input(
                 "content": preparing_content,
                 "media": [],
                 "origin_session_id": None,
+                "sender": "user",
             },
             {
                 "origin_request_id": queued_id,
                 "content": "later",
                 "media": [],
                 "origin_session_id": None,
+                "sender": "user",
             },
         ]
         if replace_agent:

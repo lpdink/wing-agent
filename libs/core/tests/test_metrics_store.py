@@ -21,9 +21,11 @@ from unittest.mock import patch
 
 import pytest
 
+from wing.audit import AuditRecorder
 from wing.config import AgentConfig, Config, ProviderConfig
 from wing.config.models import ModelSpec
 from wing.db import DIAGNOSTIC_BUSY_TIMEOUT_MS, Database, get_database
+from wing.event import UserMessageAcceptedEvent
 from wing.metrics import (
     MEASURE_FIELDS,
     Measures,
@@ -83,7 +85,7 @@ def _row_by_key(report: dict, key: str) -> dict:
 class TestMeasures:
     def test_wire_carries_all_measure_fields(self) -> None:
         assert tuple(Measures().wire()) == MEASURE_FIELDS
-        assert len(MEASURE_FIELDS) == 10
+        assert len(MEASURE_FIELDS) == 11
         # 全零填充：默认值一个都不省略
         assert set(Measures().wire().values()) == {0}
 
@@ -156,6 +158,66 @@ class TestDayDimension:
         # 空天全 0（不是缺行）
         empty = _row_by_key(report, TODAY.isoformat())
         assert all(empty[name] == 0 for name in MEASURE_FIELDS)
+
+    def test_human_messages_counts_explicit_user_inputs(self) -> None:
+        at = local_time(TODAY)
+        recorder = AuditRecorder()
+        for sender in ("user", "agent", "wake", None):
+            recorder.on_event(
+                UserMessageAcceptedEvent(
+                    session_id="s1", content="hi", created_at=at, sender=sender
+                )
+            )
+        recorder.record_user_message(
+            "s1",
+            created_at=at,
+            origin_session_id=None,
+            sender="user",
+            tool_call_id="ask",
+        )
+
+        seed_llm_call("s1", at)
+        seed_tool_call("s1", at)
+        for group in ("day", "session", "workspace", "agent", "origin"):
+            report = _report(group_by=group)
+            assert report["totals"]["user_messages"] == 4
+            assert report["totals"]["human_messages"] == 1
+            assert sum(row["human_messages"] for row in report["rows"]) == 1
+
+        for group, call_measure in (("model", "llm_calls"), ("tool", "tool_calls")):
+            report = _report(group_by=group)
+            (row,) = report["rows"]
+            assert row[call_measure] == 1
+            assert row["human_messages"] == row["user_messages"] == 0
+            assert report["totals"]["human_messages"] == 1
+
+    def test_directed_reply_rows_do_not_count_as_usage_activity(self) -> None:
+        """定向答复行只进审计：不产生会话 / 日期桶，也不把 data_since 往前拉。"""
+        AuditRecorder().record_user_message(
+            "reply-only",
+            created_at=local_time(YESTERDAY),
+            origin_session_id=None,
+            sender="user",
+            tool_call_id="ask",
+        )
+        AuditRecorder().record_user_message(
+            "ordinary",
+            created_at=local_time(TODAY),
+            origin_session_id=None,
+            sender="user",
+            tool_call_id=None,
+        )
+        today = TODAY.isoformat()
+        report = _report(since="all", group_by="session")
+        assert report["range"]["data_since"] == today
+        assert report["totals"]["sessions"] == 1
+        assert report["totals"]["user_messages"] == 1
+        assert report["totals"]["human_messages"] == 1
+        assert [row["key"] for row in report["rows"]] == ["ordinary"]
+
+        yesterday = YESTERDAY.isoformat()
+        day_report = _report(since=yesterday, until=yesterday)
+        assert day_report["totals"] == Measures().wire()
 
     def test_rows_sum_to_totals_except_sessions(self) -> None:
         """可加度量行和 == totals（TOTAL 行可对账的前提）。

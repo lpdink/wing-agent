@@ -166,11 +166,12 @@ fn parse_query(query: &str) -> HashMap<String, String> {
         .collect()
 }
 
-/// 10 个度量的全零填充 + 一组「今天很忙」的数字（值不重要，形状是契约）。
+/// 全部度量的全零填充 + 一组「今天很忙」的数字（值不重要，形状是契约）。
 fn measures(prompt: i64, completion: i64, calls: i64) -> Value {
     json!({
         "sessions": 2,
         "user_messages": 4,
+        "human_messages": 2,
         "llm_calls": calls,
         "tool_calls": 6,
         "tool_errors": 0,
@@ -196,12 +197,12 @@ fn usage_body(group_by: &str, params: &HashMap<String, String>) -> String {
         "origin" => (
             vec![
                 json!({"key": "me", "label": null, "parent_session_id": null,
-                       "sessions": 1, "user_messages": 4,
+                       "sessions": 1, "user_messages": 4, "human_messages": 3,
                        "llm_calls": 3, "tool_calls": 6, "tool_errors": 0,
                        "prompt_tokens": 1200, "completion_tokens": 10,
                        "cached_tokens": 1200, "llm_time_ms": 1000, "tool_time_ms": 500}),
                 json!({"key": "agents", "label": null, "parent_session_id": null,
-                       "sessions": 1, "user_messages": 0,
+                       "sessions": 1, "user_messages": 0, "human_messages": 0,
                        "llm_calls": 0, "tool_calls": 0, "tool_errors": 0,
                        "prompt_tokens": 0, "completion_tokens": 0,
                        "cached_tokens": 0, "llm_time_ms": 0, "tool_time_ms": 0}),
@@ -215,7 +216,7 @@ fn usage_body(group_by: &str, params: &HashMap<String, String>) -> String {
                 "key": params.get("session_id").cloned().unwrap_or_default(),
                 "label": null,
                 "parent_session_id": null,
-                "sessions": 1, "user_messages": 4,
+                "sessions": 1, "user_messages": 4, "human_messages": 3,
                 "llm_calls": 3, "tool_calls": 6, "tool_errors": 0,
                 "prompt_tokens": 1200, "completion_tokens": 10,
                 "cached_tokens": 1200, "llm_time_ms": 1000, "tool_time_ms": 500,
@@ -237,7 +238,7 @@ fn usage_body(group_by: &str, params: &HashMap<String, String>) -> String {
                 "key": "gateway/deepseek-flash",
                 "label": "DeepSeek-Flash",
                 "parent_session_id": null,
-                "sessions": 2, "user_messages": 4,
+                "sessions": 2, "user_messages": 4, "human_messages": 2,
                 "llm_calls": 3, "tool_calls": 0, "tool_errors": 0,
                 "prompt_tokens": 1200, "completion_tokens": 10,
                 "cached_tokens": 1200, "llm_time_ms": 1000, "tool_time_ms": 0,
@@ -254,12 +255,12 @@ fn usage_body(group_by: &str, params: &HashMap<String, String>) -> String {
         _ => (
             vec![
                 json!({"key": "2026-10-22", "label": null, "parent_session_id": null,
-                       "sessions": 1, "user_messages": 1,
+                       "sessions": 1, "user_messages": 1, "human_messages": 1,
                        "llm_calls": 1, "tool_calls": 2, "tool_errors": 0,
                        "prompt_tokens": 500, "completion_tokens": 5,
                        "cached_tokens": 400, "llm_time_ms": 400, "tool_time_ms": 100}),
                 json!({"key": "2026-10-23", "label": null, "parent_session_id": null,
-                       "sessions": 2, "user_messages": 4,
+                       "sessions": 2, "user_messages": 4, "human_messages": 3,
                        "llm_calls": 3, "tool_calls": 6, "tool_errors": 0,
                        "prompt_tokens": 1200, "completion_tokens": 10,
                        "cached_tokens": 1200, "llm_time_ms": 1000, "tool_time_ms": 500}),
@@ -292,7 +293,7 @@ fn session_info_body() -> String {
         "status": "idle",
         "context_stats": {"message_count": 12, "total_tokens": 1234},
         "usage": {"turns": 3, "llm_calls": 5, "tool_calls": 7,
-                  "user_messages": 3, "prompt_tokens": 1200,
+                  "user_messages": 3, "human_messages": 2, "prompt_tokens": 1200,
                   "completion_tokens": 10, "cached_tokens": 900,
                   "llm_time_ms": 1000, "tool_time_ms": 500},
     })

@@ -1,7 +1,7 @@
 //! `wing usage` — 我的使用史：活动热力图、token、会话、子智能体。
 //!
 //! 一条命令回答「我最近干得怎么样」：默认出仪表盘（热力图 + 今天 + 我/我的 AI + 模型），
-//! `--by <维度>` 出明细表。所有数字都来自 `GET /api/usage` 的 10 个整数度量——派生值
+//! `--by <维度>` 出明细表。所有数字都来自 `GET /api/usage` 的 11 个整数度量——派生值
 //! （命中率、工时）在这里算，端点不含派生值。
 //!
 //! ```sh
@@ -297,15 +297,17 @@ impl Dim {
 enum Metric {
     Tokens,
     Messages,
+    HumanMessages,
     Calls,
     Tools,
     Sessions,
 }
 
 impl Metric {
-    const ALL: [Metric; 5] = [
+    const ALL: [Metric; 6] = [
         Metric::Tokens,
         Metric::Messages,
+        Metric::HumanMessages,
         Metric::Calls,
         Metric::Tools,
         Metric::Sessions,
@@ -319,6 +321,7 @@ impl Metric {
         match self {
             Metric::Tokens => "tokens",
             Metric::Messages => "messages",
+            Metric::HumanMessages => "human-messages",
             Metric::Calls => "calls",
             Metric::Tools => "tools",
             Metric::Sessions => "sessions",
@@ -330,6 +333,7 @@ impl Metric {
         match self {
             Metric::Tokens => measures.tokens(),
             Metric::Messages => measures.user_messages,
+            Metric::HumanMessages => measures.human_messages,
             Metric::Calls => measures.llm_calls,
             Metric::Tools => measures.tool_calls,
             Metric::Sessions => measures.sessions,
@@ -1201,6 +1205,7 @@ mod tests {
         UsageMeasures {
             sessions: 1,
             user_messages: 2,
+            human_messages: 1,
             llm_calls: 3,
             tool_calls: 4,
             prompt_tokens: prompt,
@@ -1398,10 +1403,12 @@ mod tests {
         let m = measures(1_200_000, 45_600, 936_000);
         assert_eq!(Metric::Tokens.value(&m), 1_245_600);
         assert_eq!(Metric::Messages.value(&m), 2);
+        assert_eq!(Metric::HumanMessages.value(&m), 1);
         assert_eq!(Metric::Calls.value(&m), 3);
         assert_eq!(Metric::Tools.value(&m), 4);
         assert_eq!(Metric::Sessions.value(&m), 1);
         assert!(Metric::parse("calls").is_some());
+        assert!(Metric::parse("human-messages").is_some());
         assert!(Metric::parse("call").is_none());
     }
 

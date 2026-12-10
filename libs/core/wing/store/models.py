@@ -36,7 +36,8 @@ class SessionUsage(BaseModel):
     字段语义是对外契约，客户端据此推导命中率与工作时长：
 
     - 计数：``user_messages`` 按被消费进上下文的用户消息计（一轮合并输入逐条
-      计）；``llm_calls`` 每次完成的 LLM 调用计一次（含随后被判无效重试的
+      计）；``human_messages`` 只计其中明确标记 ``sender="user"`` 的输入；
+      ``llm_calls`` 每次完成的 LLM 调用计一次（含随后被判无效重试的
       尝试——token 真花掉了），**只覆盖 ReAct 循环内的调用**：上下文压缩
       （compaction）与其它旁路调用不计（它们的 token 也不进本账本）；
       ``tool_calls`` 每次**真实执行**的工具调用计一次——参数非法 / 未知工具
@@ -56,6 +57,7 @@ class SessionUsage(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     user_messages: int = 0
+    human_messages: int = 0
     llm_calls: int = 0
     tool_calls: int = 0
     turns: int = 0

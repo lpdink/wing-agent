@@ -64,9 +64,9 @@ class ClientRequest(BaseModel):
     origin_session_id: str | None = Field(
         default=None,
         description=(
-            "发送方会话 id（HTTP `/api/session/send` 的同名字段）：只是事实，正文不改，"
-            "模型请求序列化时前置 `[wing] comes from wing session: <sid>` 一行。"
-            "与 `tool_call_id` 同时给出时被忽略（定向答复不进历史）"
+            "发送方会话 id（HTTP `/api/session/send` 的同名字段）。普通输入在模型请求"
+            "序列化时前置 `[wing] comes from wing session: <sid>` 一行。携带 `tool_call_id`"
+            " 的定向答复交给 waiter，投递成功后将来源写入审计。"
         ),
     )
 

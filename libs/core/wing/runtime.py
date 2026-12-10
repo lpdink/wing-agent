@@ -68,7 +68,7 @@ from wing.request_context import (
 )
 from collections.abc import Collection, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
-from wing.schema import MediaRef
+from wing.schema import MediaRef, MessageSender
 from wing.session import (
     Session,
     SessionArchiver,
@@ -220,7 +220,7 @@ async def settings_write_effect(sm: SessionManager) -> ReloadResult:
 
 
 class _RuntimeWakePorts:
-    """``wing.wake.ports.WakePorts`` 的实现体：四个方法都只是本 runtime 的窄投影。
+    """``wing.wake.ports.WakePorts`` 的实现体：将唤醒所需能力接到本 runtime。
 
     ``wake`` 是 L3、不得 import ``runtime``，所以投递能力只能由组合根注入（与远程工具的
     「注入 dispatch 闭包」同款）；这里是唯一的接线处——换投递语义只改这一个类。
@@ -247,9 +247,20 @@ class _RuntimeWakePorts:
             return False
         return session.status in BUSY_STATES or session.agent.has_pending_input
 
-    async def deliver(self, *, session_id: str, content: str, request_id: str) -> None:
+    async def deliver(
+        self,
+        *,
+        session_id: str,
+        content: str,
+        request_id: str,
+        origin_session_id: str | None,
+    ) -> None:
         await self._runtime.post(
-            content=content, request_id=request_id, session_id=session_id
+            content=content,
+            request_id=request_id,
+            session_id=session_id,
+            origin_session_id=origin_session_id,
+            sender="wake",
         )
 
 
@@ -323,6 +334,8 @@ class WingRuntime:
         tool_call_id: str | None = None,
         media: list[MediaRef] | None = None,
         origin_session_id: str | None = None,
+        *,
+        sender: MessageSender | None = None,
     ) -> None:
         """唯一入站入口。设置 RequestContext，try/finally 确保恢复。"""
         if request_id is not None:
@@ -340,6 +353,7 @@ class WingRuntime:
                 tool_call_id=tool_call_id,
                 media=media,
                 origin_session_id=origin_session_id,
+                sender=sender,
             )
         finally:
             reset_request_context(token)

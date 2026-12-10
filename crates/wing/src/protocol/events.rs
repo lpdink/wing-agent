@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::MessageSender;
 use super::media::tool_media_refs;
 use wing_api_client::models::SessionUsage;
 use wing_api_client::models::{MediaRef, SessionListDelta};
@@ -172,7 +173,9 @@ pub struct QueuedUserMessage {
     pub content: String,
     #[serde(default, deserialize_with = "super::media::user_media_refs")]
     pub media: Vec<MediaRef>,
-    /// Who sent this input (`None` = this session's own user / unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<MessageSender>,
+    /// The source session, if known.
     #[serde(default)]
     pub origin_session_id: Option<String>,
 }
@@ -478,6 +481,11 @@ pub enum WingEvent {
     UserMessageAccepted {
         content: String,
         origin_request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<MessageSender>,
+        /// The source session of this input (independent of the batch merge).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_session_id: Option<String>,
         #[serde(flatten)]
         meta: EventMeta,
     },
@@ -499,7 +507,9 @@ pub enum WingEvent {
         content: String,
         #[serde(default, deserialize_with = "super::media::user_media_refs")]
         media: Vec<MediaRef>,
-        /// Who sent the committed message (`None` = own user / mixed batch).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<MessageSender>,
+        /// The source session, if shared by all inputs in the batch.
         #[serde(default)]
         origin_session_id: Option<String>,
         #[serde(flatten)]
@@ -1399,6 +1409,94 @@ mod tests {
                 ..
             } => assert_eq!(*cache_expected_tokens, None),
             _ => panic!("expected LlmCallMetrics"),
+        }
+    }
+
+    #[test]
+    fn user_message_events_round_trip_sender() {
+        use serde_json::json;
+
+        for kind in [
+            "user_message_queued",
+            "user_message_accepted",
+            "user_message_committed",
+        ] {
+            let mut frame = json!({
+                "type": kind,
+                "content": "body",
+                "origin_request_id": "req-42",
+                "origin_request_ids": ["req-42"],
+                "message_uuid": "msg",
+                "created_at": "2025-01-01T00:00:00",
+                "request_id": "req-turn",
+            });
+            for (wire, expected) in [
+                (None, None),
+                (Some(serde_json::Value::Null), None),
+                (Some(json!("wake")), Some(MessageSender::Wake)),
+            ] {
+                if let Some(wire) = &wire {
+                    frame["sender"] = wire.clone();
+                }
+                let event: WingEvent = serde_json::from_value(frame.clone()).unwrap();
+                let sender = match &event {
+                    WingEvent::UserMessageQueued { message, .. } => message.sender,
+                    WingEvent::UserMessageAccepted { sender, .. }
+                    | WingEvent::UserMessageCommitted { sender, .. } => *sender,
+                    _ => panic!("unexpected event {event:?}"),
+                };
+                assert_eq!(sender, expected, "{kind}");
+                let encoded = serde_json::to_value(event).unwrap();
+                assert_eq!(
+                    encoded.get("sender"),
+                    wire.as_ref().filter(|value| !value.is_null())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn user_message_events_round_trip_origin_independently_of_sender() {
+        use serde_json::json;
+
+        for kind in [
+            "user_message_queued",
+            "user_message_accepted",
+            "user_message_committed",
+        ] {
+            let frame = json!({
+                "type": kind,
+                "content": "body",
+                "origin_request_id": "req-42",
+                "origin_request_ids": ["req-42"],
+                "message_uuid": "msg",
+                "sender": "wake",
+                "origin_session_id": "source-session",
+                "created_at": "2025-01-01T00:00:00",
+                "request_id": "req-turn",
+            });
+            let event: WingEvent = serde_json::from_value(frame).unwrap();
+            let (sender, origin) = match &event {
+                WingEvent::UserMessageQueued { message, .. } => {
+                    (message.sender, message.origin_session_id.as_deref())
+                }
+                WingEvent::UserMessageAccepted {
+                    sender,
+                    origin_session_id,
+                    ..
+                } => (*sender, origin_session_id.as_deref()),
+                WingEvent::UserMessageCommitted {
+                    sender,
+                    origin_session_id,
+                    ..
+                } => (*sender, origin_session_id.as_deref()),
+                _ => panic!("unexpected event {event:?}"),
+            };
+            assert_eq!(sender, Some(MessageSender::Wake), "{kind}");
+            assert_eq!(origin, Some("source-session"), "{kind}");
+            let encoded = serde_json::to_value(event).unwrap();
+            assert_eq!(encoded["sender"], "wake", "{kind}");
+            assert_eq!(encoded["origin_session_id"], "source-session", "{kind}");
         }
     }
 

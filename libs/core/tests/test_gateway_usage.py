@@ -35,7 +35,7 @@ YESTERDAY = TODAY - timedelta(days=1)
 SINCE = (TODAY - timedelta(days=6)).isoformat()
 UNTIL = TODAY.isoformat()
 
-#: 线格式里 Row 的「非度量」键（其余键必须正好是 10 个度量）。
+#: 线格式里 Row 的「非度量」键（其余键必须正好是 MEASURE_FIELDS 的全集）。
 ROW_EXTRA_KEYS = {"key", "label", "parent_session_id"}
 
 
@@ -98,7 +98,7 @@ class TestUsageEndpoint:
         assert body["group_by"] == "day"
         assert body["truncated"] is False
         assert set(body["totals"]) == set(MEASURE_FIELDS)
-        # day 稠密：窗口内每天都有一行，且每行都带齐 10 个度量
+        # day 稠密：窗口内每天都有一行，且每行都带齐全部度量
         assert [row["key"] for row in body["rows"]] == [
             (date.fromisoformat(SINCE) + timedelta(days=offset)).isoformat()
             for offset in range(7)
