@@ -692,7 +692,11 @@ impl App {
             self.session_sidebar.finish_watch(generation, result);
             // 面板开着就跟着推送走：订阅是唯一的活动行集来源。
             if self.popup.active.session_panel_command().is_some() {
-                self.apply_watched_session_picker();
+                // 订阅活着就填行；还没行集时失败也要刷新占位的同步状态
+                // （加载中 → 更新失败），否则面板停在旧占位上，失败仍不可见。
+                if !self.apply_watched_session_picker() && !self.popup.cache.sessions_fetched {
+                    self.update_popup();
+                }
             }
             return;
         }

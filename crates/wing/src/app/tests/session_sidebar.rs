@@ -661,6 +661,31 @@ fn a_failing_watch_is_visible_in_the_ss_panel_and_recovery_fills_it_without_a_ke
 }
 
 #[test]
+fn an_open_ss_panel_updates_its_status_when_the_watch_fails() {
+    let mut app = test_app();
+    assert_eq!(app.session_sidebar.watch_action(true), Some(1));
+    // 面板先打开：订阅还没产出首帧 → 「加载中」。
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_eq!(header.unwrap().title.as_deref(), Some("会话列表加载中…"));
+
+    // 首帧失败的回执到达：面板原地升级为「更新失败」，无需下一次按键。
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::SessionListWatch {
+            generation: 1,
+            result: Err("decode failed".into()),
+        },
+    });
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_eq!(
+        header.unwrap().title.as_deref(),
+        Some("会话列表更新失败，重试中…")
+    );
+}
+
+#[test]
 fn returning_to_a_draft_removes_only_the_synthetic_current_sidebar_row() {
     let mut app = test_app();
     let mut terminal = test_terminal(104, 24);
