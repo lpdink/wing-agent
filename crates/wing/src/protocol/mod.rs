@@ -49,7 +49,8 @@ pub fn generate_request_id() -> String {
 /// Mirrors `wing/common/utils.py::generate_session_id`: the timestamp prefix
 /// lets users see roughly when a session was created, and the 8 hex chars of
 /// a v4 UUID keep ids unique. Client-generated ids double as the retry
-/// idempotency key for create-or-adopt — the format carries no extra semantics.
+/// idempotency key for create-or-adopt; the retry protocol treats the id as
+/// opaque and never parses its format.
 pub fn generate_session_id() -> String {
     let short_uuid = uuid::Uuid::new_v4().simple().to_string();
     format!(
