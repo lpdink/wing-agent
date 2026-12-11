@@ -1001,6 +1001,8 @@ mod tests {
             workspace: None,
             parent_session_id: None,
             last_interaction: None,
+            last_turn_end: None,
+            last_turn_subtype: None,
             status: status.into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
             tag_meta: Default::default(),

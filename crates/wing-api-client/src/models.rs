@@ -25,6 +25,14 @@ pub struct SessionInfo {
     #[serde(default)]
     pub parent_session_id: Option<String>,
     pub last_interaction: Option<String>,
+    /// 最近一次收口轮次的结束时刻（本地 naive ISO，与 `last_interaction` 同口径）。
+    /// 不透明字符串：前端零消费，镜像 Python `SessionInfo.last_turn_end`。
+    #[serde(default)]
+    pub last_turn_end: Option<String>,
+    /// 最近收口轮次的 subtype（success / error_during_execution / error_max_turns）。
+    /// 不透明字符串：前端零消费，镜像 Python `SessionInfo.last_turn_subtype`。
+    #[serde(default)]
+    pub last_turn_subtype: Option<String>,
     /// 运行时状态: inactive|idle|working|waiting（缺省为空串时，前端降级为 inactive）。
     #[serde(default)]
     pub status: String,

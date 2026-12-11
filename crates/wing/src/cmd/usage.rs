@@ -1167,6 +1167,8 @@ mod tests {
             workspace: None,
             parent_session_id: parent.map(str::to_string),
             last_interaction: None,
+            last_turn_end: None,
+            last_turn_subtype: None,
             status: "idle".into(),
             tags: Vec::new(),
             tag_meta: Default::default(),

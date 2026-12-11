@@ -69,7 +69,7 @@ async def _handle_dangerous_command(
             feedback = await ctx.ask_feedback(
                 AskEvent(
                     session_id=ctx.session_id,
-                    questions=[ask.model_dump(by_alias=True, exclude_none=True)],
+                    questions=[ask.to_wire()],
                 ),
                 timeout=FEEDBACK_TIMEOUT,
             )

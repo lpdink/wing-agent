@@ -200,8 +200,10 @@ class AskOption(BaseModel):
 class AskQuestion(BaseModel):
     """一条提问的形状声明——两个产出方（AskUserQuestion 工具与 Bash 确认）共用。
 
-    ``AskEvent.questions`` 的元素是它的 ``model_dump(by_alias=True)``：``multiSelect``
-    的 camelCase 是 wire 键。事件字段本身保持 ``list[dict]``（wire 直通，不二次编码）。
+    ``AskEvent.questions`` 的元素是它的 :meth:`to_wire`：``multiSelect`` 的
+    camelCase 是 wire 键。事件字段本身保持 ``list[dict]``（wire 直通，不二次编码）。
+    编码选项（``by_alias`` / ``exclude_none``）只此一份——产出方与契约 fixture
+    生成共用，改 dump 选项即改真实 wire，门禁随之红。
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -211,6 +213,10 @@ class AskQuestion(BaseModel):
     question: str
     multi_select: bool = Field(default=False, alias="multiSelect")
     options: list[AskOption] = Field(default_factory=list)
+
+    def to_wire(self) -> dict:
+        """提问 → ``AskEvent.questions`` 的元素（wire 键，剥 None）。"""
+        return self.model_dump(by_alias=True, exclude_none=True)
 
 
 class AskEvent(WingEvent):
