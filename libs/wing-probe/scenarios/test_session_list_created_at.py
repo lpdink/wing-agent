@@ -23,6 +23,7 @@ from datetime import datetime
 
 import pytest
 from websockets.asyncio.client import connect
+from _session_helpers import require_session_row
 
 from wing_probe import Probe, Turn, ws_url
 
@@ -39,13 +40,6 @@ def _assert_naive_local_iso(value: object) -> str:
     return value
 
 
-def _row(rows: list[dict], session_id: str) -> dict:
-    for row in rows:
-        if row.get("id") == session_id:
-            return row
-    raise AssertionError(f"session {session_id} not in rows: {rows}")
-
-
 @pytest.mark.timeout(120)
 async def test_list_created_at_is_non_null_naive_local_iso(probe: Probe) -> None:
     probe.register(MODEL, Turn.of(text="reply one"), Turn.of(text="reply two"))
@@ -56,7 +50,9 @@ async def test_list_created_at_is_non_null_naive_local_iso(probe: Probe) -> None
 
     # ① GET /api/session/list：非 null、naive 本地 ISO。
     listing = await http.request("GET", BASE)
-    created_at = _assert_naive_local_iso(_row(listing["sessions"], sid)["created_at"])
+    created_at = _assert_naive_local_iso(
+        require_session_row(listing, sid)["created_at"]
+    )
 
     # ② watch subscribe 快照 + ③ session_list_changed upsert：同一形态、同一取值。
     async with connect(ws_url(probe.env.gateway_url), proxy=None) as ws:
@@ -70,7 +66,7 @@ async def test_list_created_at_is_non_null_naive_local_iso(probe: Probe) -> None
             body={"generation": 1, "token": hello["session_list_token"]},
         )
         assert snapshot["generation"] == 1 and snapshot["seq"] == 0
-        snap_row = _row(snapshot["sessions"], sid)
+        snap_row = require_session_row(snapshot, sid)
         assert _assert_naive_local_iso(snap_row["created_at"]) == created_at
 
         # 再跑一轮触发状态变化（working → idle），抓本会话的 upsert 行。
@@ -80,9 +76,8 @@ async def test_list_created_at_is_non_null_naive_local_iso(probe: Probe) -> None
                 frame = json.loads(await asyncio.wait_for(ws.recv(), timeout=8))
                 if frame["type"] != "session_list_changed" or frame["generation"] != 1:
                     continue
-                for upsert in frame.get("upsert", []):
-                    if upsert["id"] == sid:
-                        assert (
-                            _assert_naive_local_iso(upsert["created_at"]) == created_at
-                        )
-                        return
+                upserts = frame.get("upsert", [])
+                if any(row["id"] == sid for row in upserts):
+                    row = require_session_row({"sessions": upserts}, sid)
+                    assert _assert_naive_local_iso(row["created_at"]) == created_at
+                    return
