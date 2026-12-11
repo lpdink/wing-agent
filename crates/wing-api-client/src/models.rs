@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 // ============================================================
@@ -14,7 +13,10 @@ use serde::{Deserialize, Serialize};
 pub struct SessionInfo {
     pub id: String,
     pub name: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
+    /// 创建时刻——网关本地 naive ISO 字符串（与 `last_interaction` 同口径，
+    /// 无时区偏移）。客户端零消费，按不透明可选字符串携带：不做时间解析，
+    /// 避免把「无偏移」误判成解码错误而拖垮整张列表。
+    pub created_at: Option<String>,
     pub template_name: Option<String>,
     pub workspace: Option<String>,
     /// 创建该会话的父会话 id（血缘：谁创建了我）；
