@@ -85,18 +85,36 @@ pub struct RichSessionRow {
     pub level: Option<LevelDecor>,
 }
 
-/// 层视图的标题行：当前层的名字（层 ≥ 1 才有）。
+/// 标题行：popup 顶上的一行**事实**，不是候选行。
 ///
 /// **不是候选行**：不参与光标、不响应 `Enter`、不计入可见窗口 —— 只占 popup 的一行。
-/// 只装**事实**（层的名字），词表与键位提示归渲染侧（见 [`render_header_line`]）：窄面板
-/// 上先被截断的永远是名字，而不是提示。
+/// 两种用途：层视图装当前层的名字（可 `←` 回退）；会话列表尚未产出首帧时装同步状态
+/// （加载中 / 更新失败），那不是层级导航。只装**事实**，词表与键位提示归渲染侧
+/// （见 [`render_header_line`]）：窄面板上先被截断的永远是事实，而不是提示。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LevelHeader {
-    /// `Some(当前 scope 的标题，缺失回落到 id)` = 层 ≥ 1；根层不占行。
+    /// `Some(标题)` = 占一行；`None` = 不占行（根层）。
     pub title: Option<String>,
+    /// 标题是否是「可回退的层名」。同步状态行不是层，渲染侧据此不给 back 提示。
+    pub is_level: bool,
 }
 
 impl LevelHeader {
+    /// 层视图标题：当前层的名字（`Some` = 层 ≥ 1，可 `←` 回退；`None` = 根层不占行）。
+    /// `is_level` 随名字派生，构造处不必也不该手填。
+    pub fn level(title: Option<String>) -> Self {
+        let is_level = title.is_some();
+        Self { title, is_level }
+    }
+
+    /// 同步状态行（加载中 / 更新失败）：占一行但不是层级导航，永远不给 back 提示。
+    pub fn status(text: impl Into<String>) -> Self {
+        Self {
+            title: Some(text.into()),
+            is_level: false,
+        }
+    }
+
     /// 占用的终端行数（0 / 1）。
     pub fn height(&self) -> u16 {
         u16::from(self.title.is_some())
@@ -652,7 +670,9 @@ impl Widget for SelectionPopup<'_> {
                 if let Some(fact) = header.title.as_deref()
                     && rows.height > 0
                 {
-                    render_header_line(buf, area, rows.y, fact, BACK_HINT, dim_color);
+                    // 只有可回退的层名才给 back 提示；同步状态行不是层级导航。
+                    let hint = if header.is_level { BACK_HINT } else { "" };
+                    render_header_line(buf, area, rows.y, fact, hint, dim_color);
                     rows.y += 1;
                     rows.height -= 1;
                 }
@@ -1335,6 +1355,7 @@ mod tests {
         let rows = vec![session_row(SessionStatus::Idle, "07-22 21:41", "kid")];
         let header = LevelHeader {
             title: Some("the team".into()),
+            is_level: true,
         };
         let area = Rect::new(0, 0, 40, 3);
         let (buf, lines) = header_frame(&rows, &header, area);
@@ -1347,10 +1368,25 @@ mod tests {
     }
 
     #[test]
+    fn test_a_status_header_has_no_back_hint() {
+        // 同步状态行不是层级导航：只画事实，不给「← back」提示。
+        // （渲染机制用 ASCII 验证；真实中文文案由 popup 单测钉住。）
+        let header = LevelHeader {
+            title: Some("session list sync failed, retrying".into()),
+            is_level: false,
+        };
+        let (buf, lines) = header_frame(&[], &header, Rect::new(0, 0, 40, 1));
+        assert_eq!(lines, ["session list sync failed, retrying"]);
+        assert!(!lines[0].contains("back"), "{lines:?}");
+        assert_eq!(buf[(0, 0)].fg, ThemePalette::default().dim);
+    }
+
+    #[test]
     fn test_a_long_level_name_never_eats_the_key_hint() {
         // 名字先被截断，`· ← back` 永远留着：提示被名字吃掉就白写了。
         let header = LevelHeader {
             title: Some("a very long level title that will not fit".into()),
+            is_level: true,
         };
         let area = Rect::new(0, 0, 24, 2);
         let (_, lines) = header_frame(&[], &header, area);
@@ -1362,6 +1398,7 @@ mod tests {
     fn test_the_header_hint_gives_way_only_when_it_cannot_fit_whole() {
         let header = LevelHeader {
             title: Some("a long level name".into()),
+            is_level: true,
         };
         // 恰好等于提示宽度（` · ← back` 占 9 列）：提示整段留着，事实让到 0 列
         // （不留孤零零的省略号）。
@@ -1380,6 +1417,7 @@ mod tests {
         // 矩形只够标题行：行窗口没有位置，一条不画（不 panic、不越界）。
         let header = LevelHeader {
             title: Some("the team".into()),
+            is_level: true,
         };
         let (_, lines) = header_frame(&[], &header, Rect::new(0, 0, 40, 1));
         assert_eq!(lines, ["the team · ← back"]);
@@ -1391,6 +1429,7 @@ mod tests {
         let rows = rich_rows(12);
         let header = LevelHeader {
             title: Some("the team".into()),
+            is_level: true,
         };
         let (_, lines) = header_frame(&rows, &header, Rect::new(0, 0, 40, 13));
         assert!(lines[0].starts_with("the team"), "{lines:?}");

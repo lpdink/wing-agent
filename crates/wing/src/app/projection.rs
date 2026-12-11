@@ -78,10 +78,12 @@ impl App {
         match event {
             WingEvent::SessionListChanged(delta) => {
                 self.session_sidebar.apply_watch_delta(delta);
+                self.refresh_waiting_session_placeholder();
                 return;
             }
             WingEvent::SessionListReset { generation } => {
                 self.session_sidebar.reset_watch(generation);
+                self.refresh_waiting_session_placeholder();
                 return;
             }
             WingEvent::SyncSession(snapshot) => {

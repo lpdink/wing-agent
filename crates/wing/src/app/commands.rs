@@ -550,8 +550,16 @@ impl App {
         // 面板身份必须在更新**之前**读：进入（上一次不在面板里）才是边沿。
         let was_session_panel = self.popup.active.session_panel_command().is_some();
         let text = self.input.text().to_string();
+        // 订阅的失败状态投影进缓存：等待首帧的会话占位据此给「加载中 / 更新失败」。
+        self.popup.cache.sessions_sync_failed = self.session_sidebar.watch_failing();
+        self.popup.cache.sessions_offline = !self.connected;
         // 打开面板：行集来自订阅，先填缓存让首帧就有行——不发任何请求。
-        if from_input && !was_session_panel && self.popup.cache.sessions.is_empty() {
+        // 「还没有行集」也触发（不限开面板边沿）：占位本身算面板身份，`/rename` 等回执
+        // 会在订阅仍 Live 时失效行集，靠下一次按键把行集补回（自愈），不必关掉重开。
+        if from_input
+            && (!was_session_panel || !self.popup.cache.sessions_fetched)
+            && self.popup.cache.sessions.is_empty()
+        {
             self.apply_watched_session_picker();
         }
         if let Some(action) = self
@@ -559,13 +567,12 @@ impl App {
             .update_from_input(&text, self.view.session_id().unwrap_or_default())
         {
             // 流式守卫**不拦**这一支：`update_from_input` 只在候选缺失时返回
-            // action，所以这条 fetch 就是**面板的首帧**（各命令的等待态画不画
-            // 得出东西都不一样——`/ss` 的占位列表无行、`/session` 与 `/fork`
-            // 会显示一条命令占位行——所以判据不能看画没画出来，只能看是不是
-            // 首帧）。丢掉它面板永远停在占位上：没有任何路径在 turn 结束时补发
-            // （响应路径挂在 fetch 结果上，不挂在 turn 状态上）。它也不打扰
-            // 正在跑的一轮：intent 是 spawn 出去的只读 GET；"打开即刷新"的
-            // 请求另有下文的 `!streaming` 守卫。
+            // action，所以这条 fetch 就是**面板的首帧**（等待态画不画得出东西
+            // 因命令而异——`/fork` / `/agents` 会显示一条命令占位行——所以判据
+            // 不能看画没画出来，只能看是不是首帧）。丢掉它面板永远停在占位上：
+            // 没有任何路径在 turn 结束时补发（响应路径挂在 fetch 结果上，不挂在
+            // turn 状态上）。它也不打扰正在跑的一轮：intent 是 spawn 出去的只读
+            // GET；"打开即刷新"的请求另有下文的 `!streaming` 守卫。
             match action {
                 PopupAction::FetchBranches => {
                     self.push_intent(AppIntent::FetchBranches);
@@ -576,8 +583,12 @@ impl App {
             }
             return;
         }
-        // 刚打开面板（且这次是输入路径）→ 用列表订阅的行集填一次（同步，不发请求）。
-        if from_input && !was_session_panel && self.popup.active.session_panel_command().is_some() {
+        // 刚打开面板、或面板还没有行集（且这次是输入路径）→ 用列表订阅的行集填一次
+        // （同步，不发请求）。后者覆盖「订阅仍 Live 但行集被失效」的按键自愈。
+        if from_input
+            && (!was_session_panel || !self.popup.cache.sessions_fetched)
+            && self.popup.active.session_panel_command().is_some()
+        {
             self.apply_watched_session_picker();
         }
     }
@@ -691,7 +702,11 @@ impl App {
             self.session_sidebar.finish_watch(generation, result);
             // 面板开着就跟着推送走：订阅是唯一的活动行集来源。
             if self.popup.active.session_panel_command().is_some() {
-                self.apply_watched_session_picker();
+                // 订阅活着就填行；还没行集时失败也要刷新占位的同步状态
+                // （加载中 → 更新失败），否则面板停在旧占位上，失败仍不可见。
+                if !self.apply_watched_session_picker() {
+                    self.refresh_waiting_session_placeholder();
+                }
             }
             return;
         }

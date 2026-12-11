@@ -611,6 +611,169 @@ fn sidebar_watch_discards_invalid_baselines_and_frames_and_fences_disconnect() {
 }
 
 #[test]
+fn a_failing_watch_is_visible_in_the_ss_panel_and_recovery_fills_it_without_a_keystroke() {
+    use wing_api_client::models::SessionListSnapshot;
+
+    let mut app = test_app();
+    // 订阅起来，首帧失败（如列表解码失败）→ 退避重试。
+    assert_eq!(app.session_sidebar.watch_action(true), Some(1));
+    app.session_sidebar
+        .finish_watch(1, Err("decode failed".into()));
+    assert!(app.session_sidebar.watch_failing());
+
+    // 打开 /ss：占位给「更新失败」的可见状态，而不是无声的命令占位。
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert_eq!(app.popup.active.session_panel_command(), Some("/ss"));
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_eq!(
+        header.unwrap().title.as_deref(),
+        Some("会话列表更新失败，重试中…")
+    );
+    assert!(!app.popup.cache.sessions_fetched);
+
+    // 重连后新订阅产出首帧：回执路径据面板身份自动填行，占位无需下一次按键
+    // 即升级成真实面板（失败可见，恢复也可见）。
+    app.set_connected(false);
+    app.set_connected(true);
+    assert_eq!(app.session_sidebar.watch_action(true), Some(2));
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::SessionListWatch {
+            generation: 2,
+            result: Ok(SessionListSnapshot {
+                generation: 2,
+                seq: 0,
+                sessions: vec![watched_row("recovered", "idle", 1.0)],
+            }),
+        },
+    });
+    assert!(app.popup.cache.sessions_fetched);
+    assert!(
+        !app.session_sidebar.watch_failing(),
+        "快照成功清零失败计数（归零路径钉住）"
+    );
+    assert!(
+        app.popup
+            .cache
+            .sessions
+            .iter()
+            .any(|row| row.id == "recovered")
+    );
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_eq!(header.unwrap().title, None, "根层不占标题行");
+}
+
+#[test]
+fn an_open_ss_panel_updates_its_status_when_the_watch_fails() {
+    let mut app = test_app();
+    assert_eq!(app.session_sidebar.watch_action(true), Some(1));
+    // 面板先打开：订阅还没产出首帧 → 「加载中」。
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_eq!(header.unwrap().title.as_deref(), Some("会话列表加载中…"));
+
+    // 首帧失败的回执到达：面板原地升级为「更新失败」，无需下一次按键。
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::SessionListWatch {
+            generation: 1,
+            result: Err("decode failed".into()),
+        },
+    });
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_eq!(
+        header.unwrap().title.as_deref(),
+        Some("会话列表更新失败，重试中…")
+    );
+}
+
+#[test]
+fn an_offline_watch_shows_the_offline_status_not_a_lie() {
+    // 断连清掉相位但不清失败计数：离线期间没有订阅在跑，占位给「离线」第三态——
+    // 不得谎报「重试中」或「加载中」，也不得无声（标题行必须可见）。
+    let mut app = test_app();
+    assert_eq!(app.session_sidebar.watch_action(true), Some(1));
+    app.session_sidebar
+        .finish_watch(1, Err("decode failed".into()));
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert!(app.session_sidebar.watch_failing(), "在线且失败 → 重试中");
+
+    app.set_connected(false);
+    assert!(
+        !app.session_sidebar.watch_failing(),
+        "离线无重试在跑，watch_failing 必须为假"
+    );
+    app.update_popup_from_input();
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_eq!(
+        header.unwrap().title.as_deref(),
+        Some("离线，等待重连…"),
+        "离线给第三态文案，占位可见且不谎报"
+    );
+}
+
+#[test]
+fn invalidating_the_cache_while_live_self_heals_on_the_next_keystroke() {
+    // 回归钉住：占位算面板身份后，「订阅仍 Live 但行集被 /rename 等回执失效」
+    // 必须能靠下一次按键补回行集（base 版能力），而不是永久停在「加载中…」占位。
+    let mut app = test_app();
+    feed(
+        &mut app,
+        vec![row("s1", None, "idle", "2026-11-30T12:00:00")],
+    );
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert!(app.popup.cache.sessions_fetched, "前提：面板已有行集");
+    assert!(app.popup.cache.sessions.iter().any(|r| r.id == "s1"));
+
+    // /rename / /workdir 回执失效行集，但订阅相位保持 Live（无重订）。
+    app.invalidate_session_cache();
+    assert!(!app.popup.cache.sessions_fetched);
+    assert!(
+        app.session_sidebar.watch_deadline(true).is_none(),
+        "前提：订阅仍 Live，没有重试在途"
+    );
+
+    // 一次按键 → 行集补回（自愈），不停在占位。
+    app.update_popup_from_input();
+    assert!(app.popup.cache.sessions_fetched, "按键自愈：行集补回");
+    assert!(app.popup.cache.sessions.iter().any(|r| r.id == "s1"));
+    let (rows, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert!(!rows.is_empty(), "画的是真实行集");
+    assert_eq!(header.unwrap().title, None, "不是状态占位");
+}
+
+#[test]
+fn invalidating_the_cache_while_live_self_heals_on_the_next_push() {
+    // 同上，但走推送路径：失效后的一次 SessionListChanged 应填回行集而非画占位。
+    use wing_api_client::models::SessionListDelta;
+
+    let mut app = test_app();
+    feed(
+        &mut app,
+        vec![row("s1", None, "idle", "2026-11-30T12:00:00")],
+    );
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert!(app.popup.cache.sessions_fetched);
+    app.invalidate_session_cache();
+    assert!(!app.popup.cache.sessions_fetched);
+
+    app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+        generation: 1,
+        seq: 1,
+        upsert: vec![watched_row("s1", "idle", 1.0)],
+        remove: Vec::new(),
+        archive_changed: None,
+    }));
+    assert!(app.popup.cache.sessions_fetched, "推送自愈：行集补回");
+    assert!(app.popup.cache.sessions.iter().any(|r| r.id == "s1"));
+}
+
+#[test]
 fn returning_to_a_draft_removes_only_the_synthetic_current_sidebar_row() {
     let mut app = test_app();
     let mut terminal = test_terminal(104, 24);

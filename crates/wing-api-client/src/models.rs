@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 // ============================================================
@@ -14,7 +13,10 @@ use serde::{Deserialize, Serialize};
 pub struct SessionInfo {
     pub id: String,
     pub name: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
+    /// 创建时刻——网关本地 naive ISO 字符串（与 `last_interaction` 同口径，
+    /// 无时区偏移）。客户端零消费，按不透明可选字符串携带：不做时间解析，
+    /// 避免把「无偏移」误判成解码错误而拖垮整张列表。
+    pub created_at: Option<String>,
     pub template_name: Option<String>,
     pub workspace: Option<String>,
     /// 创建该会话的父会话 id（血缘：谁创建了我）；
@@ -2159,6 +2161,51 @@ mod tests {
         assert_eq!(entry.model_id, None);
         assert_eq!(entry.model_name.as_deref(), Some("ghost-upstream"));
         assert_eq!(entry.model_display_name, None);
+    }
+
+    #[test]
+    fn session_list_decodes_the_gateways_naive_local_created_at() {
+        // The gateway stamps `created_at` with `datetime.now()` — a local
+        // naive ISO string without offset (the repo-wide wire convention,
+        // same as `last_interaction`). A non-null value must not sink the
+        // whole list response or the watch snapshot / delta rows.
+        let row = r#"{
+            "id": "20261211-140745-1b2bb8db",
+            "name": "naive-created-at",
+            "created_at": "2026-12-11T14:07:45.123456",
+            "last_interaction": "2026-12-11T14:07:45.123456",
+            "status": "idle",
+            "tags": [],
+            "tag_meta": {}
+        }"#;
+        let info: SessionInfo = serde_json::from_str(row).unwrap();
+        assert_eq!(
+            serde_json::to_value(&info).unwrap()["created_at"],
+            "2026-12-11T14:07:45.123456"
+        );
+
+        let list = format!(r#"{{"sessions":[{row}]}}"#);
+        let resp: SessionListResponse = serde_json::from_str(&list).unwrap();
+        assert_eq!(resp.sessions.len(), 1);
+
+        let mut wire_row: serde_json::Value = serde_json::from_str(row).unwrap();
+        wire_row["sort_time"] = serde_json::json!(1765433265.123456);
+        let snapshot =
+            serde_json::json!({"generation": 1, "seq": 0, "sessions": [wire_row.clone()]});
+        let snap: SessionListSnapshot = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(snap.sessions.len(), 1);
+        let delta = serde_json::json!({
+            "generation": 1, "seq": 1, "upsert": [wire_row], "remove": []
+        });
+        let delta: SessionListDelta = serde_json::from_value(delta).unwrap();
+        assert_eq!(delta.upsert.len(), 1);
+
+        // Null / absent stay legal (sessions without a creation record).
+        let null_row = r#"{"id": "s1", "created_at": null}"#;
+        let info: SessionInfo = serde_json::from_str(null_row).unwrap();
+        assert!(serde_json::to_value(&info).unwrap()["created_at"].is_null());
+        let absent: SessionInfo = serde_json::from_str(r#"{"id": "s1"}"#).unwrap();
+        assert!(serde_json::to_value(&absent).unwrap()["created_at"].is_null());
     }
 
     #[test]

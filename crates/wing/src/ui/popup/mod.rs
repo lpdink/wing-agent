@@ -90,7 +90,7 @@ impl ActivePopup {
             return None;
         };
 
-        // Session commands (`/session`, `/ss`): HTTP-fetched rich candidates.
+        // Session commands (`/session`, `/ss`): rich candidates fed by the list watch stream.
         if is_session_command(cmd) {
             // 缓存只负责"先渲染旧行"：打开面板的那一刻由输入路径补发一次刷新
             // （#147，见 `App::update_popup_from_input`），不再是"有缓存就不
@@ -122,15 +122,23 @@ impl ActivePopup {
                 };
                 return None;
             }
-            // Candidates not cached — trigger HTTP fetch.
-            // Show command popup while waiting.
-            let filter = cmd[1..].to_string();
-            let rows = filter_commands(&cache.commands, &filter);
-            let count = rows.len();
-            *self = Self::Command {
-                filter,
-                rows,
-                state: SelectionState::new(count),
+            // 行集只来自列表订阅流（watch），这一支不发任何请求。还没产出首帧
+            // （含订阅反复失败 / 离线）时给出可见的同步状态，而不是无声的命令占位——
+            // watch 挂掉时用户至少看得到「离线 / 加载中 / 更新失败」，而不是一片空白。
+            // 离线优先（与侧栏同序）：离线期间没有订阅在跑，不得谎报「加载中」。
+            let status = if cache.sessions_offline {
+                "离线，等待重连…"
+            } else if cache.sessions_sync_failed {
+                "会话列表更新失败，重试中…"
+            } else {
+                "会话列表加载中…"
+            };
+            *self = Self::SubCommand {
+                command: cmd.to_string(),
+                filter: args.to_string(),
+                rows: Vec::new(),
+                state: SelectionState::new(0),
+                header: LevelHeader::status(status),
             };
             return None;
         }
@@ -365,7 +373,8 @@ impl ActivePopup {
     ///
     /// 「打开面板即刷新一次」（#147）靠它判断面板的进入 / 离开：**同一个
     /// 面板身份内只刷新一次**，刷新响应原地换行不再次触发。
-    /// 注意等待首帧列表的 `Command` 等待态不算面板本体：行集由列表订阅推送。
+    /// 等待首帧的占位态也算面板本体（同为会话子命令态）：订阅一旦产出首帧，
+    /// 回执路径据此把行集填进来，占位不必等下一次按键才升级成真实面板。
     pub fn session_panel_command(&self) -> Option<&str> {
         match self {
             Self::SubCommand { command, .. } if is_session_command(command) => Some(command),
@@ -641,6 +650,62 @@ mod tests {
             action.is_none(),
             "the list comes from the subscription, not a fetch"
         );
+    }
+
+    #[test]
+    fn test_ss_before_first_frame_shows_a_loading_status_not_silence() {
+        // watch 还没产出首帧：面板给可见的「加载中」占位，而不是无声的命令列表。
+        let mut popup = ActivePopup::default();
+        let cache = CandidateCache::default(); // sessions_fetched = false
+        popup.update_from_input("/ss ", &cache, SessionQuery::default());
+        match &popup {
+            ActivePopup::SubCommand { rows, header, .. } => {
+                assert!(rows.is_empty(), "还没有行集");
+                assert_eq!(header.title.as_deref(), Some("会话列表加载中…"));
+                assert!(!header.is_level, "状态行不是可回退的层");
+            }
+            other => panic!("expected a status SubCommand, got {other:?}"),
+        }
+        // 占位算面板本体：订阅恢复时回执路径据此自动填行（不必等下一次按键）。
+        assert_eq!(popup.session_panel_command(), Some("/ss"));
+    }
+
+    #[test]
+    fn test_ss_with_failing_watch_shows_a_failure_status() {
+        // watch 反复失败（如列表解码失败）：占位升级为「更新失败」，静默失败可见。
+        let mut popup = ActivePopup::default();
+        let cache = CandidateCache {
+            sessions_sync_failed: true,
+            ..CandidateCache::default()
+        };
+        popup.update_from_input("/ss ", &cache, SessionQuery::default());
+        match &popup {
+            ActivePopup::SubCommand { header, .. } => {
+                assert_eq!(header.title.as_deref(), Some("会话列表更新失败，重试中…"));
+                assert!(!header.is_level);
+            }
+            other => panic!("expected a status SubCommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_ss_status_placeholder_gives_way_to_rows_once_fetched() {
+        // 订阅产出首帧后（sessions_fetched=true），同一个输入改画真实行集。
+        let mut popup = ActivePopup::default();
+        let fetched = CandidateCache {
+            sessions: vec![sess("sess-1", "My Session")],
+            sessions_fetched: true,
+            sessions_sync_failed: true, // 即便曾失败，抓到了就画行
+            ..CandidateCache::default()
+        };
+        popup.update_from_input("/ss ", &fetched, SessionQuery::default());
+        match &popup {
+            ActivePopup::SubCommand { rows, header, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(header.title, None, "根层不占标题行");
+            }
+            other => panic!("expected the real panel, got {other:?}"),
+        }
     }
 
     #[test]

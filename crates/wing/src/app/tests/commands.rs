@@ -1825,10 +1825,14 @@ fn test_opening_the_panel_with_an_empty_cache_waits_for_the_subscription() {
 
     app.input.set_text("/ss");
     app.update_popup_from_input();
-    assert!(
-        matches!(app.popup.active, ActivePopup::Command { .. }),
-        "with no rows yet the panel waits on the command list"
-    );
+    // 还没有行集：面板给可见的「加载中」占位（不是无声的命令列表），等订阅推送。
+    match &app.popup.active {
+        ActivePopup::SubCommand { rows, header, .. } => {
+            assert!(rows.is_empty(), "还没有行集");
+            assert_eq!(header.title.as_deref(), Some("会话列表加载中…"));
+        }
+        other => panic!("expected a loading status panel, got {other:?}"),
+    }
     let intents = app.drain_intents();
     assert!(
         intents.is_empty(),
