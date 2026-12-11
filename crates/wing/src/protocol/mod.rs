@@ -44,27 +44,32 @@ pub fn generate_request_id() -> String {
 }
 
 /// Generate a fresh session id in the authoritative format
-/// `{YYYYMMDD-HHMMSS}-{8 hex}` (local naive time).
+/// `{YYYYMMDD-HHMMSS}-{8 hex}`.
 ///
-/// Mirrors `wing/common/utils.py::generate_session_id`: the timestamp prefix
-/// lets users see roughly when a session was created, and the 8 hex chars of
-/// a v4 UUID keep ids unique. Client-generated ids double as the retry
-/// idempotency key for create-or-adopt; the retry protocol treats the id as
-/// opaque and never parses its format.
+/// Mirrors `wing/common/utils.py::generate_session_id`. The prefix is the
+/// **generator's** local naive wall-clock time: users can see roughly when a
+/// session was created, and the gateway reads it only as a creation-time hint
+/// (`parse_session_id_time`) — across machines/zones it may be offset, and it
+/// never takes part in identity or idempotency decisions. The 8 hex chars of a
+/// v4 UUID keep ids unique. The id doubles as the create-or-adopt retry
+/// idempotency key: retries compare it verbatim, never parsing its format.
 pub fn generate_session_id() -> String {
+    session_id_at(chrono::Local::now().fixed_offset())
+}
+
+/// Format the id from an explicit instant. Split out so tests can pin the
+/// wall-clock semantics with a fixed non-zero offset on any host — CI runs
+/// UTC, where `Local` == `Utc` and a now()-based check cannot tell them apart.
+fn session_id_at(now: chrono::DateTime<chrono::FixedOffset>) -> String {
     let short_uuid = uuid::Uuid::new_v4().simple().to_string();
-    format!(
-        "{}-{}",
-        chrono::Local::now().format("%Y%m%d-%H%M%S"),
-        &short_uuid[..8],
-    )
+    format!("{}-{}", now.format("%Y%m%d-%H%M%S"), &short_uuid[..8])
 }
 
 pub(crate) const FEEDBACK_WAITER_INACTIVE: &str = "feedback_waiter_inactive";
 
 #[cfg(test)]
 mod tests {
-    use super::generate_session_id;
+    use super::{generate_session_id, session_id_at};
 
     /// The authoritative format is `{YYYYMMDD-HHMMSS}-{8 hex}` — the same
     /// shape the backend's `generate_session_id` produces.
@@ -74,7 +79,10 @@ mod tests {
         let shape = regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$").unwrap();
         assert!(shape.is_match(&id), "unexpected session id shape: {id}");
 
-        // The prefix is a *local* naive timestamp close to now, not UTC or noise.
+        // Smoke check: the prefix parses and sits close to local now. On a
+        // UTC host (CI) this cannot distinguish Local from Utc — the
+        // wall-clock semantics are pinned deterministically by the
+        // fixed-offset test below.
         let stamp = chrono::NaiveDateTime::parse_from_str(&id[..15], "%Y%m%d-%H%M%S")
             .expect("timestamp prefix parses");
         let drift = (chrono::Local::now().naive_local() - stamp)
@@ -84,5 +92,23 @@ mod tests {
             drift <= 5,
             "timestamp prefix drifted {drift}s from local now: {id}"
         );
+    }
+
+    /// The prefix is the *generator's local wall-clock* time, not UTC: format
+    /// an instant in a fixed +08:00 zone and demand that zone's reading. A
+    /// `naive_utc()`-style regression fails here on any host, including UTC CI.
+    #[test]
+    fn session_id_prefix_is_the_generator_local_wall_clock() {
+        use chrono::TimeZone as _;
+
+        let zone = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 10, 22, 5, 40).unwrap();
+        let id = session_id_at(now);
+        assert!(
+            id.starts_with("20261210-220540-"),
+            "prefix must read the +08:00 wall clock, got: {id}"
+        );
+        let shape = regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$").unwrap();
+        assert!(shape.is_match(&id), "unexpected session id shape: {id}");
     }
 }
