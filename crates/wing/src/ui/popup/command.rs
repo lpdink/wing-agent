@@ -524,14 +524,17 @@ pub struct CandidateCache {
     pub commands: Vec<CommandInfo>,
     /// Session list fed by the list watch stream (rich, two-line render).
     pub sessions: Vec<SessionCandidate>,
-    /// 会话列表**是否已经抓过**——空列表是合法结果（"还没抓"与"抓到了 0 条"
-    /// 必须区分开：混为一谈会让面板在空列表上把"等待首帧"分支反复走一遍，
-    /// 每次刷新响应都再发一次请求）。
+    /// 会话列表**是否已经产出过行集**——空列表是合法结果（"还没产出"与"产出了 0 条"
+    /// 必须区分开：混为一谈会让面板在空列表上反复落回"等待首帧"的占位分支）。
+    /// 行集只由列表订阅流喂，这一支不发任何请求；置假后由订阅推送或下一次按键补回。
     pub sessions_fetched: bool,
-    /// 会话列表订阅是否反复失败（退避重试中）。仅在 `sessions_fetched` 为假时被
+    /// 会话列表订阅是否**正在**失败重试（退避中）。仅在 `sessions_fetched` 为假时被
     /// 面板读取：据此把「等待首帧」占位分成「加载中」与「更新失败」两种可见状态，
     /// 而不是无声的命令占位。事实源是 `SessionSidebar` 的 watch 状态机，App 投影过来。
     pub sessions_sync_failed: bool,
+    /// 网关是否离线（`!connected`，App 投影）。仅在 `sessions_fetched` 为假时被面板
+    /// 读取：离线期间没有订阅在跑，占位给「离线，等待重连…」而非谎报「加载中」。
+    pub sessions_offline: bool,
     /// Branch targets from HTTP GET /api/session/branches or WS BranchTargetsEvent.
     pub branches: Vec<(String, String)>,
     /// Agent list from HTTP GET /api/agents. Description is empty.
@@ -549,7 +552,8 @@ impl CandidateCache {
         self.copies.clear();
     }
 
-    /// 会话候选失效：下次打开面板必须重新抓取（会话切换等动作调用）。
+    /// 会话候选失效：行集作废，等订阅推送或下一次按键从订阅补回（会话切换、
+    /// `/rename` / `/workdir` 回执等调用）。不发请求——行集只由列表订阅流喂。
     pub fn invalidate_sessions(&mut self) {
         self.sessions.clear();
         self.sessions_fetched = false;

@@ -695,15 +695,20 @@ impl App {
         true
     }
 
-    /// 等待首帧的会话占位跟着 watch 状态刷新标签（加载中 / 更新失败）。
-    /// 只在还没有行集时刷新占位；已有行集（`sessions_fetched`）的面板不动，避免光标跳动。
-    /// 回执路径与非回执路径（`SessionListChanged` / `SessionListReset` 触发的 reset_watch）
-    /// 共用这一处，失败标签在所有路径上都精确。
+    /// 会话面板还**没有行集**（`sessions_fetched` 为假）时把它补到最新事实：
+    /// 订阅仍 `Live`（行集被 `/rename` / `/workdir` 回执失效，相位没动）就**先填行**，
+    /// 填不上（订阅未 live）才画同步状态占位（加载中 / 更新失败 / 离线）。
+    /// 已有行集的面板不动，避免光标跳动。回执路径与非回执路径
+    /// （`SessionListChanged` / `SessionListReset` 触发的 reset_watch）共用这一处。
     pub(super) fn refresh_waiting_session_placeholder(&mut self) {
-        if self.popup.active.session_panel_command().is_some() && !self.popup.cache.sessions_fetched
+        if self.popup.active.session_panel_command().is_none() || self.popup.cache.sessions_fetched
         {
-            self.update_popup();
+            return;
         }
+        if self.apply_watched_session_picker() {
+            return;
+        }
+        self.update_popup();
     }
 }
 

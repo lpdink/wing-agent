@@ -552,8 +552,14 @@ impl App {
         let text = self.input.text().to_string();
         // 订阅的失败状态投影进缓存：等待首帧的会话占位据此给「加载中 / 更新失败」。
         self.popup.cache.sessions_sync_failed = self.session_sidebar.watch_failing();
+        self.popup.cache.sessions_offline = !self.connected;
         // 打开面板：行集来自订阅，先填缓存让首帧就有行——不发任何请求。
-        if from_input && !was_session_panel && self.popup.cache.sessions.is_empty() {
+        // 「还没有行集」也触发（不限开面板边沿）：占位本身算面板身份，`/rename` 等回执
+        // 会在订阅仍 Live 时失效行集，靠下一次按键把行集补回（自愈），不必关掉重开。
+        if from_input
+            && (!was_session_panel || !self.popup.cache.sessions_fetched)
+            && self.popup.cache.sessions.is_empty()
+        {
             self.apply_watched_session_picker();
         }
         if let Some(action) = self
@@ -577,8 +583,12 @@ impl App {
             }
             return;
         }
-        // 刚打开面板（且这次是输入路径）→ 用列表订阅的行集填一次（同步，不发请求）。
-        if from_input && !was_session_panel && self.popup.active.session_panel_command().is_some() {
+        // 刚打开面板、或面板还没有行集（且这次是输入路径）→ 用列表订阅的行集填一次
+        // （同步，不发请求）。后者覆盖「订阅仍 Live 但行集被失效」的按键自愈。
+        if from_input
+            && (!was_session_panel || !self.popup.cache.sessions_fetched)
+            && self.popup.active.session_panel_command().is_some()
+        {
             self.apply_watched_session_picker();
         }
     }

@@ -690,8 +690,9 @@ fn an_open_ss_panel_updates_its_status_when_the_watch_fails() {
 }
 
 #[test]
-fn an_offline_watch_does_not_claim_to_be_retrying() {
-    // 断连清掉相位但不清失败计数：离线期间没有重试在跑，占位不得谎报「重试中」。
+fn an_offline_watch_shows_the_offline_status_not_a_lie() {
+    // 断连清掉相位但不清失败计数：离线期间没有订阅在跑，占位给「离线」第三态——
+    // 不得谎报「重试中」或「加载中」，也不得无声（标题行必须可见）。
     let mut app = test_app();
     assert_eq!(app.session_sidebar.watch_action(true), Some(1));
     app.session_sidebar
@@ -707,11 +708,69 @@ fn an_offline_watch_does_not_claim_to_be_retrying() {
     );
     app.update_popup_from_input();
     let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
-    assert_ne!(
+    assert_eq!(
         header.unwrap().title.as_deref(),
-        Some("会话列表更新失败，重试中…"),
-        "离线不得谎报重试中（精确「离线」信号由侧栏承载）"
+        Some("离线，等待重连…"),
+        "离线给第三态文案，占位可见且不谎报"
     );
+}
+
+#[test]
+fn invalidating_the_cache_while_live_self_heals_on_the_next_keystroke() {
+    // 回归钉住：占位算面板身份后，「订阅仍 Live 但行集被 /rename 等回执失效」
+    // 必须能靠下一次按键补回行集（base 版能力），而不是永久停在「加载中…」占位。
+    let mut app = test_app();
+    feed(
+        &mut app,
+        vec![row("s1", None, "idle", "2026-11-30T12:00:00")],
+    );
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert!(app.popup.cache.sessions_fetched, "前提：面板已有行集");
+    assert!(app.popup.cache.sessions.iter().any(|r| r.id == "s1"));
+
+    // /rename / /workdir 回执失效行集，但订阅相位保持 Live（无重订）。
+    app.invalidate_session_cache();
+    assert!(!app.popup.cache.sessions_fetched);
+    assert!(
+        app.session_sidebar.watch_deadline(true).is_none(),
+        "前提：订阅仍 Live，没有重试在途"
+    );
+
+    // 一次按键 → 行集补回（自愈），不停在占位。
+    app.update_popup_from_input();
+    assert!(app.popup.cache.sessions_fetched, "按键自愈：行集补回");
+    assert!(app.popup.cache.sessions.iter().any(|r| r.id == "s1"));
+    let (rows, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert!(!rows.is_empty(), "画的是真实行集");
+    assert_eq!(header.unwrap().title, None, "不是状态占位");
+}
+
+#[test]
+fn invalidating_the_cache_while_live_self_heals_on_the_next_push() {
+    // 同上，但走推送路径：失效后的一次 SessionListChanged 应填回行集而非画占位。
+    use wing_api_client::models::SessionListDelta;
+
+    let mut app = test_app();
+    feed(
+        &mut app,
+        vec![row("s1", None, "idle", "2026-11-30T12:00:00")],
+    );
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert!(app.popup.cache.sessions_fetched);
+    app.invalidate_session_cache();
+    assert!(!app.popup.cache.sessions_fetched);
+
+    app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+        generation: 1,
+        seq: 1,
+        upsert: vec![watched_row("s1", "idle", 1.0)],
+        remove: Vec::new(),
+        archive_changed: None,
+    }));
+    assert!(app.popup.cache.sessions_fetched, "推送自愈：行集补回");
+    assert!(app.popup.cache.sessions.iter().any(|r| r.id == "s1"));
 }
 
 #[test]

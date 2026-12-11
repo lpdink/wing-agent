@@ -123,9 +123,12 @@ impl ActivePopup {
                 return None;
             }
             // 行集只来自列表订阅流（watch），这一支不发任何请求。还没产出首帧
-            // （含订阅反复失败）时给出可见的同步状态，而不是无声的命令占位——
-            // watch 挂掉时用户至少看得到「加载中 / 更新失败」，而不是一片空白。
-            let status = if cache.sessions_sync_failed {
+            // （含订阅反复失败 / 离线）时给出可见的同步状态，而不是无声的命令占位——
+            // watch 挂掉时用户至少看得到「离线 / 加载中 / 更新失败」，而不是一片空白。
+            // 离线优先（与侧栏同序）：离线期间没有订阅在跑，不得谎报「加载中」。
+            let status = if cache.sessions_offline {
+                "离线，等待重连…"
+            } else if cache.sessions_sync_failed {
                 "会话列表更新失败，重试中…"
             } else {
                 "会话列表加载中…"
