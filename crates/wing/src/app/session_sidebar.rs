@@ -328,7 +328,7 @@ impl SessionSidebar {
     /// 必须同时要求 `watch_phase.is_some()`：断连会清掉相位（`connection_changed`）但不清
     /// `consecutive_failures`，离线期间并没有重试在跑（`watch_deadline(false)` 为 None）——
     /// 只看计数会在离线时谎报「重试中」。离线态的精确信号由侧栏「离线」承载；占位离线时
-    /// 回落「加载中…」是已知局限（两态设计，见 design.md D3）。
+    /// 回落「加载中…」是已知局限（两态设计）。
     pub fn watch_failing(&self) -> bool {
         self.consecutive_failures > 0 && self.watch_phase.is_some()
     }
