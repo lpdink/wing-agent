@@ -923,6 +923,8 @@ mod tests {
             workspace: None,
             parent_session_id: None,
             last_interaction: last.map(str::to_string),
+            last_turn_end: None,
+            last_turn_subtype: None,
             status: "idle".into(),
             tags: vec![],
             tag_meta: Default::default(),

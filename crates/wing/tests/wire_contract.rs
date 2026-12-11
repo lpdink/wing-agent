@@ -8,10 +8,19 @@
 //! Event metadata carries a **naive local** `created_at` (no timezone offset),
 //! and the list frames carry the post-#343 non-null `created_at` rows that
 //! broke the `DateTime<Utc>` mirror.
+//!
+//! Beyond decoding, every frame is asserted by **round-trip key set**: the
+//! re-serialized mirror must carry every key the gateway sends (and no extra
+//! non-null key). serde silently drops unknown keys, so a hand-picked field
+//! subset would stay green while the mirror misses a field Python sends; the
+//! round-trip turns that into a red test. `wire_dump` strips top-level nulls, so
+//! null keys are stripped from the mirror output before comparing, and keys the
+//! mirror deliberately does not consume are declared explicitly (a written
+//! decision, not a silent drop).
 
 use wing::protocol::WingEvent;
 
-const FRAMES: &str = include_str!("fixtures/wire_events.json");
+const FRAMES: &str = include_str!("fixtures/wire_events.jsonl");
 
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
@@ -19,7 +28,7 @@ const SESSION: &str = "20260102-030405-a1b2c3d4";
 const REQUEST: &str = "req-contract-0001";
 
 fn frames() -> Vec<String> {
-    serde_json::from_str(FRAMES).unwrap()
+    FRAMES.lines().map(str::to_string).collect()
 }
 
 /// `created_at` asserted through the re-serialized wire value, not the field
@@ -56,6 +65,60 @@ fn every_frame_decodes_to_a_known_variant() {
             !matches!(event, WingEvent::Unknown),
             "unknown frame: {frame}"
         );
+    }
+}
+
+/// Keys the gateway sends but the Rust mirror deliberately does not consume.
+/// A written decision, not a silent drop: if the mirror ever grows a field for
+/// one of these, the round-trip below starts carrying it and this declaration
+/// must be removed (the assertion then enforces the key like any other).
+fn unconsumed_keys(ty: &str) -> &'static [&'static str] {
+    match ty {
+        // The reset frame's seq is the generation's last sequence number; the
+        // client only needs the generation to end the watch, so seq is
+        // sent-but-unconsumed.
+        "session_list_reset" => &["seq"],
+        _ => &[],
+    }
+}
+
+/// The mirror must carry every key the gateway sends (verbatim value) and no
+/// extra non-null key. `wire_dump` strips top-level nulls, so null keys are
+/// stripped from the mirror output first; declared sent-but-unconsumed keys are
+/// exempt. Catches a mirror that misses / renames / retypes a Python field.
+fn assert_frame_round_trips(event: &WingEvent, original: &serde_json::Value) {
+    let ty = original["type"].as_str().unwrap();
+    let mut round = wire(event);
+    if let Some(obj) = round.as_object_mut() {
+        obj.retain(|_, value| !value.is_null());
+    }
+    let round_obj = round.as_object().unwrap();
+    let orig_obj = original.as_object().unwrap();
+    let unconsumed = unconsumed_keys(ty);
+    for (key, value) in orig_obj {
+        if unconsumed.contains(&key.as_str()) {
+            continue;
+        }
+        assert_eq!(
+            round_obj.get(key),
+            Some(value),
+            "{ty}: mirror dropped or changed gateway key {key}"
+        );
+    }
+    for key in round_obj.keys() {
+        assert!(
+            orig_obj.contains_key(key),
+            "{ty}: mirror adds key {key} the gateway never sends"
+        );
+    }
+}
+
+#[test]
+fn every_frame_round_trips_the_gateway_keys() {
+    for frame in frames() {
+        let original: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        let event: WingEvent = serde_json::from_str(&frame).unwrap();
+        assert_frame_round_trips(&event, &original);
     }
 }
 

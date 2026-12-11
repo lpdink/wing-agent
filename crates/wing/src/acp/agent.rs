@@ -1086,6 +1086,8 @@ mod tests {
             workspace: workspace.map(str::to_string),
             parent_session_id: None,
             last_interaction: last_interaction.map(str::to_string),
+            last_turn_end: None,
+            last_turn_subtype: None,
             status: "inactive".to_string(),
             tags: Vec::new(),
             tag_meta: std::collections::HashMap::new(),

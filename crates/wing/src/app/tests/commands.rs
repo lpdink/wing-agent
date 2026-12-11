@@ -777,6 +777,8 @@ mod session_list {
             workspace: Some(ws.into()),
             parent_session_id: None,
             last_interaction: Some(at.into()),
+            last_turn_end: None,
+            last_turn_subtype: None,
             status: status.into(),
             tags,
             tag_meta,

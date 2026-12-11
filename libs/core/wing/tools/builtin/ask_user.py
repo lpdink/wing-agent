@@ -180,9 +180,7 @@ async def ask_user(
         feedback = await ctx.ask_feedback(
             AskEvent(
                 session_id=ctx.session_id,
-                questions=[
-                    q.model_dump(by_alias=True, exclude_none=True) for q in normalized
-                ],
+                questions=[q.to_wire() for q in normalized],
             ),
             timeout=FEEDBACK_TIMEOUT,
         )
