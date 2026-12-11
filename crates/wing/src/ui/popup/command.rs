@@ -219,7 +219,7 @@ pub fn is_must_select_command(name: &str) -> bool {
 }
 
 /// Check if a command is a session command (`/session` or `/ss`).
-/// These are handled via HTTP API instead of WS silent requests.
+/// Their candidates come from the session-list watch stream, not a per-open HTTP fetch.
 pub fn is_session_command(name: &str) -> bool {
     name == "/session" || name == "/ss"
 }
@@ -498,8 +498,7 @@ fn level_header(candidates: &[SessionCandidate], query: SessionQuery<'_>) -> Lev
             // scope 不在候选里（payload 刚变、App 还没回落）：名字就用 id。
             .unwrap_or_else(|| scope.to_string())
     });
-    let is_level = title.is_some();
-    LevelHeader { title, is_level }
+    LevelHeader::level(title)
 }
 
 /// Returns `true` if `args` exactly matches a session candidate id (case-insensitive).

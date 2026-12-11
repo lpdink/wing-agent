@@ -135,10 +135,7 @@ impl ActivePopup {
                 filter: args.to_string(),
                 rows: Vec::new(),
                 state: SelectionState::new(0),
-                header: LevelHeader {
-                    title: Some(status.to_string()),
-                    is_level: false,
-                },
+                header: LevelHeader::status(status),
             };
             return None;
         }

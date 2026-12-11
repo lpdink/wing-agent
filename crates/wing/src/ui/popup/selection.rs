@@ -100,6 +100,21 @@ pub struct LevelHeader {
 }
 
 impl LevelHeader {
+    /// 层视图标题：当前层的名字（`Some` = 层 ≥ 1，可 `←` 回退；`None` = 根层不占行）。
+    /// `is_level` 随名字派生，构造处不必也不该手填。
+    pub fn level(title: Option<String>) -> Self {
+        let is_level = title.is_some();
+        Self { title, is_level }
+    }
+
+    /// 同步状态行（加载中 / 更新失败）：占一行但不是层级导航，永远不给 back 提示。
+    pub fn status(text: impl Into<String>) -> Self {
+        Self {
+            title: Some(text.into()),
+            is_level: false,
+        }
+    }
+
     /// 占用的终端行数（0 / 1）。
     pub fn height(&self) -> u16 {
         u16::from(self.title.is_some())
