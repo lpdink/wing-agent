@@ -23,8 +23,9 @@ impl PopupState {
     pub fn update_from_input(&mut self, text: &str, current: &str) -> Option<PopupAction> {
         let query = self.level_view.query(current);
         let action = self.active.update_from_input(text, &self.cache, query);
-        // 面板不在会话子命令态（关掉了 / 退回了等待首帧 / 换了个命令）→ 层状态归零：
-        // `scope` 不跨面板记忆。搜索态仍算会话子命令态，所以清掉过滤词能回到原来那一层。
+        // 面板不在会话子命令态（关掉了 / 换了个命令）→ 层状态归零：
+        // `scope` 不跨面板记忆。搜索态与等待首帧的占位都仍算会话子命令态，
+        // 所以清掉过滤词 / 订阅恢复能回到原来那一层。
         if self.active.session_panel_command().is_none() {
             self.level_view.reset();
         }

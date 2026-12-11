@@ -550,6 +550,8 @@ impl App {
         // 面板身份必须在更新**之前**读：进入（上一次不在面板里）才是边沿。
         let was_session_panel = self.popup.active.session_panel_command().is_some();
         let text = self.input.text().to_string();
+        // 订阅的失败状态投影进缓存：等待首帧的会话占位据此给「加载中 / 更新失败」。
+        self.popup.cache.sessions_sync_failed = self.session_sidebar.watch_failing();
         // 打开面板：行集来自订阅，先填缓存让首帧就有行——不发任何请求。
         if from_input && !was_session_panel && self.popup.cache.sessions.is_empty() {
             self.apply_watched_session_picker();
@@ -559,13 +561,12 @@ impl App {
             .update_from_input(&text, self.view.session_id().unwrap_or_default())
         {
             // 流式守卫**不拦**这一支：`update_from_input` 只在候选缺失时返回
-            // action，所以这条 fetch 就是**面板的首帧**（各命令的等待态画不画
-            // 得出东西都不一样——`/ss` 的占位列表无行、`/session` 与 `/fork`
-            // 会显示一条命令占位行——所以判据不能看画没画出来，只能看是不是
-            // 首帧）。丢掉它面板永远停在占位上：没有任何路径在 turn 结束时补发
-            // （响应路径挂在 fetch 结果上，不挂在 turn 状态上）。它也不打扰
-            // 正在跑的一轮：intent 是 spawn 出去的只读 GET；"打开即刷新"的
-            // 请求另有下文的 `!streaming` 守卫。
+            // action，所以这条 fetch 就是**面板的首帧**（等待态画不画得出东西
+            // 因命令而异——`/fork` / `/agents` 会显示一条命令占位行——所以判据
+            // 不能看画没画出来，只能看是不是首帧）。丢掉它面板永远停在占位上：
+            // 没有任何路径在 turn 结束时补发（响应路径挂在 fetch 结果上，不挂在
+            // turn 状态上）。它也不打扰正在跑的一轮：intent 是 spawn 出去的只读
+            // GET；"打开即刷新"的请求另有下文的 `!streaming` 守卫。
             match action {
                 PopupAction::FetchBranches => {
                     self.push_intent(AppIntent::FetchBranches);

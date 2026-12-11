@@ -322,6 +322,12 @@ impl SessionSidebar {
         matches!(self.watch_phase, Some(WatchPhase::Live { .. }))
     }
 
+    /// 订阅是否反复失败（退避重试中）。还没产出首帧时，`/ss` 面板据此把占位
+    /// 分成「加载中」与「更新失败」两种可见状态（见 `CandidateCache::sessions_sync_failed`）。
+    pub fn watch_failing(&self) -> bool {
+        self.consecutive_failures > 0
+    }
+
     fn set_snapshot(&mut self, candidates: Vec<SessionCandidate>) {
         if self.snapshot.as_ref() != Some(&candidates) {
             if !self.expanded.is_empty() {

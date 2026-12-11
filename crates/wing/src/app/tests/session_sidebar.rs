@@ -611,6 +611,56 @@ fn sidebar_watch_discards_invalid_baselines_and_frames_and_fences_disconnect() {
 }
 
 #[test]
+fn a_failing_watch_is_visible_in_the_ss_panel_and_recovery_fills_it_without_a_keystroke() {
+    use wing_api_client::models::SessionListSnapshot;
+
+    let mut app = test_app();
+    // 订阅起来，首帧失败（如列表解码失败）→ 退避重试。
+    assert_eq!(app.session_sidebar.watch_action(true), Some(1));
+    app.session_sidebar
+        .finish_watch(1, Err("decode failed".into()));
+    assert!(app.session_sidebar.watch_failing());
+
+    // 打开 /ss：占位给「更新失败」的可见状态，而不是无声的命令占位。
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert_eq!(app.popup.active.session_panel_command(), Some("/ss"));
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_eq!(
+        header.unwrap().title.as_deref(),
+        Some("会话列表更新失败，重试中…")
+    );
+    assert!(!app.popup.cache.sessions_fetched);
+
+    // 重连后新订阅产出首帧：回执路径据面板身份自动填行，占位无需下一次按键
+    // 即升级成真实面板（失败可见，恢复也可见）。
+    app.set_connected(false);
+    app.set_connected(true);
+    assert_eq!(app.session_sidebar.watch_action(true), Some(2));
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::SessionListWatch {
+            generation: 2,
+            result: Ok(SessionListSnapshot {
+                generation: 2,
+                seq: 0,
+                sessions: vec![watched_row("recovered", "idle", 1.0)],
+            }),
+        },
+    });
+    assert!(app.popup.cache.sessions_fetched);
+    assert!(
+        app.popup
+            .cache
+            .sessions
+            .iter()
+            .any(|row| row.id == "recovered")
+    );
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_eq!(header.unwrap().title, None, "根层不占标题行");
+}
+
+#[test]
 fn returning_to_a_draft_removes_only_the_synthetic_current_sidebar_row() {
     let mut app = test_app();
     let mut terminal = test_terminal(104, 24);

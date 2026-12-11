@@ -498,7 +498,8 @@ fn level_header(candidates: &[SessionCandidate], query: SessionQuery<'_>) -> Lev
             // scope 不在候选里（payload 刚变、App 还没回落）：名字就用 id。
             .unwrap_or_else(|| scope.to_string())
     });
-    LevelHeader { title }
+    let is_level = title.is_some();
+    LevelHeader { title, is_level }
 }
 
 /// Returns `true` if `args` exactly matches a session candidate id (case-insensitive).
@@ -522,12 +523,16 @@ pub fn is_exact_session_match(candidates: &[SessionCandidate], args: &str) -> bo
 pub struct CandidateCache {
     /// Dynamic command list from HTTP GET /api/commands.
     pub commands: Vec<CommandInfo>,
-    /// Session list from HTTP GET /api/session/list (rich, two-line render).
+    /// Session list fed by the list watch stream (rich, two-line render).
     pub sessions: Vec<SessionCandidate>,
     /// 会话列表**是否已经抓过**——空列表是合法结果（"还没抓"与"抓到了 0 条"
     /// 必须区分开：混为一谈会让面板在空列表上把"等待首帧"分支反复走一遍，
     /// 每次刷新响应都再发一次请求）。
     pub sessions_fetched: bool,
+    /// 会话列表订阅是否反复失败（退避重试中）。仅在 `sessions_fetched` 为假时被
+    /// 面板读取：据此把「等待首帧」占位分成「加载中」与「更新失败」两种可见状态，
+    /// 而不是无声的命令占位。事实源是 `SessionSidebar` 的 watch 状态机，App 投影过来。
+    pub sessions_sync_failed: bool,
     /// Branch targets from HTTP GET /api/session/branches or WS BranchTargetsEvent.
     pub branches: Vec<(String, String)>,
     /// Agent list from HTTP GET /api/agents. Description is empty.
@@ -703,7 +708,7 @@ mod tests {
         ));
         // /model no longer has popup candidates — it opens the model panel.
         assert!(candidate_request_for("/model").is_none());
-        // /ss and /session removed from CANDIDATE_COMMANDS (Phase 3c: HTTP-fetched).
+        // /ss and /session are fed by the list watch stream, not a popup HTTP fetch.
         assert!(candidate_request_for("/ss").is_none());
         assert!(candidate_request_for("/session").is_none());
         assert!(candidate_request_for("/help").is_none());
