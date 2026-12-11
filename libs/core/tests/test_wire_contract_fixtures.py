@@ -4,9 +4,12 @@
 Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响应解码失败。所有既有
 测试层恰好都绕开新值形态（手写 fixture 全 null / 带偏移）。本文件是根因防线：
 
-- fixture **只能**来自真实协议序列化产物——生成走生产同款表达式（HTTP 响应 =
-  pydantic ``model_dump_json``；WS changed 帧 = ``session_list._send_changes`` 原式；
-  事件帧 = ``json.dumps(wire_dump(event))``，``gateway/server.py`` 原式）。
+- fixture **只能**来自真实协议序列化产物——生成直接走生产代码路径：HTTP 响应 =
+  FastAPI 的真实渲染链（``jsonable_encoder`` → ``JSONResponse``）；列表快照 /
+  changed / reset 帧 = 真实 ``SessionListWatch``（subscribe / _send_changes /
+  _reset_subscription，捕获式假 WS）；事件帧 = ``json.dumps(wire_dump(event))``
+  （``gateway/server.py`` 同款表达式，``wire_dump`` 是生产函数）。序列化表达式
+  漂移（exclude 集合、渲染参数等）会直接改变生成产物 → freshness 门禁红。
 - freshness 门禁：committed fixture 逐字节 == 当前序列化产物。Python 协议形状漂移
   （改字段 / 改时间口径）立刻红，而不是等 Rust 客户端在生产里解码失败。
 - 值形态纪律：关键可空字段必须有**非 null 样本**（恒 null 会掩盖类型分歧），
@@ -17,17 +20,27 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
 重新生成：``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
 
-确定性：时间 / uuid / request_id 全用固定字面量；``sort_time`` 用固定 float——
-``session_sort_time`` 对 naive 串按宿主本地时区折算 epoch，跨机器不确定，排序
-语义另有单测 / probe 覆盖，fixture 只负责 wire 形状。值全 ASCII。
+确定性：时间 / uuid / request_id 全用固定字面量；宿主时区钉 UTC——
+``session_sort_time`` 对 naive 串按宿主本地时区折算 epoch，不钉则跨机器字节漂移。
+值全 ASCII，规避 ensure_ascii 差异。
 """
 
 from __future__ import annotations
 
 import json
+import os
+import time
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from datetime import datetime
+from typing import cast
 
+import pytest
 from _support import REPO_ROOT
+from fastapi.encoders import jsonable_encoder
+from pydantic import BaseModel
+from starlette.responses import JSONResponse
+from starlette.websockets import WebSocket
 from wing.event import (
     AskEvent,
     AskOption,
@@ -40,13 +53,8 @@ from wing.event import (
     TurnResultEvent,
     wire_dump,
 )
-from wing.gateway.protocol import (
-    SessionListChanged,
-    SessionListReset,
-    SessionListResponse,
-    SessionListRow,
-    SessionListSnapshot,
-)
+from wing.gateway.protocol import SessionListResponse, SessionListSnapshot
+from wing.gateway.session_list import SessionListWatch, _list_row
 from wing.store.models import TagMeta
 
 # 固定时间锚点：naive 本地（无偏移），微秒非零——生产 datetime.now() 的真实形态。
@@ -60,6 +68,28 @@ _REQUEST = "req-contract-0001"
 
 API_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_list_wire.json"
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.json"
+
+
+@contextmanager
+def _utc_wire_clock() -> Generator[None]:
+    """钉宿主时区为 UTC：sort_time 按本地时区折算，fixture 必须跨机器字节确定。"""
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "UTC"
+    time.tzset()
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
+
+
+@pytest.fixture(autouse=True)
+def _pinned_clock() -> Iterator[None]:
+    with _utc_wire_clock():
+        yield
 
 
 def _active_info() -> SessionInfo:
@@ -89,42 +119,40 @@ def _legacy_info() -> SessionInfo:
     return SessionInfo(id=_LEGACY_SESSION, name="legacy-no-creation")
 
 
-def _row(info: SessionInfo, sort_time: float) -> SessionListRow:
-    return SessionListRow(**info.model_dump(), sort_time=sort_time)
+def _http_body(model: BaseModel) -> str:
+    """FastAPI response_model 的真实渲染链（路由未设 exclude_* 旗标，取缺省）。"""
+    return bytes(JSONResponse(content=jsonable_encoder(model)).body).decode()
 
 
-def _changed_frame(seq: int, *, archive_dirty: bool) -> str:
-    """与 session_list._send_changes 逐字同款：archive_changed 缺席也是一种形态。"""
-    frame = SessionListChanged(
-        generation=1,
-        seq=seq,
-        upsert=[_row(_active_info(), 1767326706.789012)],
-        remove=[_LEGACY_SESSION],
-        archive_changed=True if archive_dirty else None,
-    )
-    return frame.model_dump_json(
-        ensure_ascii=True, exclude=None if archive_dirty else {"archive_changed"}
-    )
+def _subscribed_watch() -> tuple[
+    SessionListWatch, WebSocket, SessionListSnapshot, list[tuple[str, str]]
+]:
+    """真实 SessionListWatch + 捕获式 send：列表帧走生产编码路径，不手抄表达式。"""
+    sent: list[tuple[str, str]] = []
+
+    def send(ws: WebSocket, type_: str, payload: str) -> bool:
+        sent.append((type_, payload))
+        return True
+
+    watch = SessionListWatch(read_row=lambda session_id: None, send=send)
+    ws = cast("WebSocket", object())
+    watch.attach(ws)
+    snapshot = watch.subscribe(ws, 1, lambda: [_active_info(), _legacy_info()])
+    return watch, ws, snapshot, sent
 
 
 def session_list_payloads() -> dict[str, str]:
-    """HTTP 面：列表响应与订阅快照（FastAPI response_model 同路径的 pydantic 序列化）。"""
+    """HTTP 面：列表响应与订阅快照（快照取真实 subscribe 的返回值）。"""
+    _, _, snapshot, _ = _subscribed_watch()
     response = SessionListResponse(sessions=[_active_info(), _legacy_info()])
-    snapshot = SessionListSnapshot(
-        generation=1,
-        sessions=[
-            _row(_active_info(), 1767326706.789012),
-            _row(_legacy_info(), 0.0),
-        ],
-    )
     return {
-        "list_response": response.model_dump_json(),
-        "snapshot": snapshot.model_dump_json(),
+        "list_response": _http_body(response),
+        "snapshot": _http_body(snapshot),
     }
 
 
 def event_frames() -> list[str]:
-    """WS 下行帧：事件走 wire_dump 原式，列表帧走 _send_changes / reset 原式。"""
+    """WS 下行帧：事件走 wire_dump，列表帧走真实 SessionListWatch 的编码路径。"""
     events = [
         TextEvent(
             content="hello from the gateway",
@@ -167,7 +195,7 @@ def event_frames() -> list[str]:
                         AskOption(label="yes"),
                         AskOption(label="no", description="abort the command"),
                     ],
-                ).model_dump(by_alias=True)
+                ).model_dump(by_alias=True, exclude_none=True)
             ],
             created_at=_CREATED,
             request_id=_REQUEST,
@@ -194,18 +222,17 @@ def event_frames() -> list[str]:
         ),
     ]
     frames = [json.dumps(wire_dump(event)) for event in events]
-    frames.append(_changed_frame(1, archive_dirty=True))
-    frames.append(_changed_frame(2, archive_dirty=False))
-    frames.append(SessionListReset(generation=1, seq=3).model_dump_json())
+    watch, ws, _, sent = _subscribed_watch()
+    upsert = [_list_row(_active_info())]
+    assert watch._send_changes(ws, upsert, [_LEGACY_SESSION], True)
+    assert watch._send_changes(ws, upsert, [_LEGACY_SESSION], False)
+    watch._reset_subscription(ws)
+    frames.extend(payload for _, payload in sent)
     return frames
 
 
-def _render(payloads: dict[str, str]) -> str:
-    return json.dumps(payloads, indent=2, ensure_ascii=True) + "\n"
-
-
-def _render_frames(frames: list[str]) -> str:
-    return json.dumps(frames, indent=2, ensure_ascii=True) + "\n"
+def _render(value: object) -> str:
+    return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
 
 def _assert_naive(value: str, where: str) -> None:
@@ -219,7 +246,7 @@ def test_fixtures_match_real_serialization() -> None:
     """freshness 门禁：committed fixture 必须逐字节等于当前真实序列化产物。"""
     expected = {
         API_FIXTURE: _render(session_list_payloads()),
-        EVENTS_FIXTURE: _render_frames(event_frames()),
+        EVENTS_FIXTURE: _render(event_frames()),
     }
     for path, content in expected.items():
         assert path.read_text() == content, (
@@ -267,7 +294,8 @@ def test_event_frames_carry_non_null_naive_created_at() -> None:
 
 
 if __name__ == "__main__":
-    API_FIXTURE.write_text(_render(session_list_payloads()))
-    EVENTS_FIXTURE.write_text(_render_frames(event_frames()))
+    with _utc_wire_clock():
+        API_FIXTURE.write_text(_render(session_list_payloads()))
+        EVENTS_FIXTURE.write_text(_render(event_frames()))
     print(f"wrote {API_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")

@@ -87,5 +87,6 @@ fn session_list_snapshot_decodes_real_gateway_rows() {
         .iter()
         .find(|r| r.info.id == LEGACY_ID)
         .unwrap();
-    assert_eq!(legacy.sort_time, 0.0);
+    // No interaction / creation record: the gateway falls back to the id prefix.
+    assert_eq!(legacy.sort_time, 1_767_225_599.0);
 }
