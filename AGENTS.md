@@ -14,6 +14,8 @@ make fmt                         # 格式化
 ```
 
 - 改后端行为（`libs/core`）要在 `libs/wing-probe/scenarios/` 加断言场景（真网关 + 假 Provider，经公开 HTTP/WS）。
+- 首次给公开协议字段填非 null 值 = **协议变更**，与新增字段同等审查：值分布变化会激活从未被测过的解码分支。跨语言核对 Python 序列化形状 ↔ Rust 镜像——契约 fixture 由真实 Python 序列化生成（`libs/core/tests/test_wire_contract_fixtures.py`），不许手写 JSON 冒充。
+- 失败可见性：订阅 / 取数失败不得静默死路（永久重试而无信号）；用户可见信号不能只藏在默认折叠的 UI 里。
 - commit message 英文，`type(scope): description` 格式（`.githooks/commit-msg` 强制；
   新克隆先 `git config core.hooksPath .githooks` 启用钩子，PR 标题用同一份判据）。
 - 不留 legacy 兼容分支：0.x.x 阶段不为不一致版本做兼容。
