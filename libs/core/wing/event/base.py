@@ -73,6 +73,10 @@ class SessionInfo(BaseModel):
     无记录为空字典）——当前只有 ``added_at`` 打标时间（本地 naive ISO），
     前端据此做「后 pin 的排在更前面」这类**前端语义**的排序。
 
+    created_at：创建时刻（本地 naive ISO，无时区偏移，与 ``last_interaction``
+    同口径）。来自 ``metadata.creation.created_at``；无创建记录的会话为 None。
+    客户端按不透明可选字符串携带（零消费），不做时间解析。
+
     model_id / model_name / provider_name / model_display_name：会话的生效模型
     四件套（口径与 ``/api/session/info`` / :class:`AgentInfo` 一致）。列表带上它
     是「跨会话选一个接着干」这类能力的素材——用户先看列表就知道每个会话在跑
@@ -163,7 +167,8 @@ class WingEvent(ChainNode):
     TrackedList 活跃链——history.jsonl 的记录级判别靠 role 字段
     （Message 的 role ∈ user/assistant/tool/system，事件恒为 "event"）。
 
-    - created_at：UTC datetime，人类可读，前端可反序列化。
+    - created_at：本地 naive datetime（``datetime.now()``，无时区偏移），人类可读，
+      前端可反序列化。序列化为无偏移的 ISO 串，与 ``last_interaction`` 同一时间口径。
     - type：子类必须覆盖为 Literal 字面量。
     - session_id：可选，某些事件在 session 创建前没有关联 session。
     - request_id：始终存在（自动生成 UUID），前端请求可覆写。

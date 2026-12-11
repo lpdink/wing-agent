@@ -34,7 +34,8 @@ pub struct ToolExecutionTiming {
 /// Common metadata present on every event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventMeta {
-    /// UTC ISO-8601 timestamp string.
+    /// Local naive ISO-8601 timestamp string (no offset; the gateway stamps
+    /// `datetime.now()`). Carried opaquely — the client never parses it.
     pub created_at: String,
     /// Session this event belongs to. `#[serde(default)]` makes the tolerance
     /// explicit: the wire serializer strips null fields, so global events (no
