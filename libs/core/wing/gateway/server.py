@@ -48,6 +48,7 @@ from wing.telemetry.errors import record_error
 from wing.telemetry.registry import registry
 
 from .app import create_app
+from .fleet.supervisor import FleetSupervisor
 from .frames import HARD_LIMIT_BYTES, Frame, build_frames
 from .remote_tools import RemoteToolManager
 from .setup_guard import SetupModeError
@@ -169,6 +170,10 @@ class _SetupRuntime(WingRuntime):
     async def post_write_effect(self) -> WriteEffectResult:
         """⑦：转入正常模式（而不是热重载）——``setup_mode_exited`` 因此为真。"""
         reload_result = self._server._enter_operational()
+        if reload_result.ok:
+            reload_result.add_config_warning(
+                await self._server._apply_fleet_config(load_config())
+            )
         return WriteEffectResult(
             reload=reload_result,
             setup_mode_exited=not self._server.in_setup_mode,
@@ -208,12 +213,14 @@ class GatewayServer:
         port: int = DEFAULT_PORT,
         *,
         boot: BootResult | None = None,
+        fleet: FleetSupervisor | None = None,
     ) -> None:
         """
         Args:
             boot: 已经做过的启动读取（``cli.py`` 传进来避免二次读盘，且
                 ``boot_reason`` 与横幅口径一致）。``None`` ⇒ 自己 ``boot_config()``。
         """
+        self.fleet = fleet if fleet is not None else FleetSupervisor()
         self.host = host
         self.port = port
         self._boot = boot if boot is not None else boot_config()
@@ -332,7 +339,10 @@ class GatewayServer:
 
         # ④ runtime（hooks 随之加载；providers 池按需懒建）。
         try:
-            runtime = WingRuntime(list_observer=self.session_list)
+            runtime = WingRuntime(
+                list_observer=self.session_list,
+                on_config_reload=self._apply_fleet_config,
+            )
         except Exception as e:
             items.append(ReloadResultItem(name="runtime", ok=False, detail=str(e)))
             log.error(f"setup mode: cannot enter operational mode — {e}")
@@ -515,6 +525,22 @@ class GatewayServer:
     def remote_tools(self) -> RemoteToolManager:
         """远程工具管理器，供 routes（ws / tools）访问。"""
         return self._remote_tools
+
+    async def start_fleet(self) -> None:
+        await self.fleet.start(None if self.in_setup_mode else load_config().fleet)
+
+    async def _apply_fleet_config(self, config: Config) -> str | None:
+        try:
+            await self.fleet.reconcile(config.fleet)
+        except Exception as exc:
+            warning = f"Fleet reconciliation failed: {exc or type(exc).__name__}"
+            log.exception(warning)
+            return warning
+        return None
+
+    async def refresh_fleet(self) -> None:
+        if not self.in_setup_mode:
+            await self.fleet.refresh(load_config().fleet)
 
     def start_background(self) -> None:
         """启动后台周期任务（gateway lifespan startup 调用）。

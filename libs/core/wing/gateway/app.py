@@ -105,8 +105,10 @@ def create_app(server: GatewayServer) -> FastAPI:
         server.start_background()
         loop_lag_sampler.start()
         try:
+            await server.start_fleet()
             yield
         finally:
+            await server.fleet.stop()
             await loop_lag_sampler.stop()
             await terminals.shutdown()
             # 在场会话的用量账本先落盘（回合收尾之外的兜底：回合进行中进程

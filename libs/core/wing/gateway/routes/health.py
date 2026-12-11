@@ -5,12 +5,16 @@
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Request
 
 from wing.build_info import get_commit, get_version
 from wing.gateway.protocol import HealthResponse
 from wing.gateway.routes._common import get_server
+
+if TYPE_CHECKING:
+    from wing.gateway.server import GatewayServer
 
 router = APIRouter(tags=["health"])
 
@@ -31,14 +35,7 @@ def _get_version() -> str:
     return "dev"
 
 
-@router.get(
-    "/api/health",
-    response_model=HealthResponse,
-    summary="健康检查",
-)
-async def health(request: Request) -> HealthResponse:
-    """健康检查——返回服务身份、状态、版本、commit hash 和运行时长。"""
-    server = get_server(request)
+def gateway_health(server: GatewayServer) -> HealthResponse:
     return HealthResponse(
         service="wing-gateway",
         status="ok",
@@ -46,3 +43,9 @@ async def health(request: Request) -> HealthResponse:
         commit=get_commit(),
         uptime=server.uptime,
     )
+
+
+@router.get("/api/health", response_model=HealthResponse, summary="健康检查")
+async def health(request: Request) -> HealthResponse:
+    """健康检查——返回服务身份、状态、版本、commit hash 和运行时长。"""
+    return gateway_health(get_server(request))

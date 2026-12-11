@@ -128,7 +128,7 @@ def test_every_declared_model_is_reachable() -> None:
 
 def test_field_count_is_sane() -> None:
     """健全性：字段规模与声明层现状一致（防止遍历器写坏导致假绿）。"""
-    assert len(_ALL_FIELDS) == 79, [path for path, _ in _ALL_FIELDS]
+    assert len(_ALL_FIELDS) == 91, [path for path, _ in _ALL_FIELDS]
 
 
 @pytest.mark.parametrize("path", _FIELD_IDS)
@@ -344,7 +344,11 @@ def test_required_fields_are_declared_without_default() -> None:
 
 def test_secret_declarations_match_spec() -> None:
     secrets = sorted(path for path, _ in _ALL_FIELDS if _meta(path).secret)
-    assert secrets == ["ApiKeyEntry.key", "ProviderConfig.api_key"]
+    assert secrets == [
+        "ApiKeyEntry.key",
+        "FleetHostConfig.api_key",
+        "ProviderConfig.api_key",
+    ]
 
 
 def test_min_items_declarations_match_spec() -> None:

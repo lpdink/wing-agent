@@ -887,6 +887,62 @@ class GatewayConfig(BaseModel):
     )
 
 
+class FleetHostConfig(BaseModel):
+    hostname: str | None = S(
+        apply=ApplyScope.HOT, doc="SSH HostName 覆盖", default=None, min_length=1
+    )
+    user: str | None = S(
+        apply=ApplyScope.HOT, doc="SSH User 覆盖", default=None, min_length=1
+    )
+    port: int | None = S(
+        apply=ApplyScope.HOT, doc="远端 Gateway 端口覆盖", default=None, ge=1, le=65535
+    )
+    api_key: str = S(
+        apply=ApplyScope.HOT,
+        doc="远端 Gateway API 密钥",
+        default="",
+        secret=True,
+        pattern=r"^[ -~]*$",
+    )
+
+
+class FleetConfig(BaseModel):
+    enabled: bool = S(apply=ApplyScope.HOT, doc="启用 SSH Fleet", default=True)
+    include: list[str] = S(
+        apply=ApplyScope.HOT,
+        doc="参与探测的别名 glob（留空探测全部已发现别名）",
+        default_factory=list,
+    )
+    exclude: list[str] = S(
+        apply=ApplyScope.HOT,
+        doc="跳过探测的别名 glob（优先于 include）",
+        default_factory=list,
+    )
+    remote_port: int = S(
+        apply=ApplyScope.HOT, doc="远端 Gateway 默认端口", default=32523, ge=1, le=65535
+    )
+    probe_interval_seconds: float = S(
+        apply=ApplyScope.HOT,
+        doc="在线主机的健康检查间隔（秒）",
+        default=60.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    connect_timeout_seconds: float = S(
+        apply=ApplyScope.HOT,
+        doc="SSH 建连与健康检查各自的超时（秒）",
+        default=5.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    hosts: dict[str, FleetHostConfig] = S(
+        apply=ApplyScope.HOT,
+        doc="按 SSH 别名覆盖主机设置",
+        notes="local 是本机保留别名，不参与 SSH 发现。",
+        default_factory=dict,
+    )
+
+
 class CommandsConfig(BaseModel):
     paths: list[str] = S(
         doc="prompt 命令定义文件的 glob 模式",
@@ -990,6 +1046,11 @@ class Config(BaseModel):
         doc="网关服务配置",
         apply=ApplyScope.RESTART,
         default_factory=GatewayConfig,
+    )
+    fleet: FleetConfig = S(
+        apply=ApplyScope.HOT,
+        doc="通过系统 SSH 发现并连接其他 Gateway",
+        default_factory=FleetConfig,
     )
     # ── Advanced（扩展点 / 日志 / 低层开关）────────
     # 分组的唯一声明处是 config/groups.py 的 SETTING_GROUPS（界面锚点 + YAML 分隔行都来自它）。

@@ -22,18 +22,21 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple, get_args
+from typing import Any, Literal, NamedTuple, get_args, get_origin
 
 import yaml
 from pydantic import BaseModel, ValidationError
 
 from .catalog import (
+    Index,
     Key,
+    MapKey,
     SettingKind,
     SettingNode,
     build_catalog,
     child_path,
     item_template,
+    map_value_path,
     parse_path,
 )
 from .loader import get_config_path
@@ -230,6 +233,16 @@ def _split_known(
             else:
                 out[key] = _split_known(child, item, _join(path, key), extra)
         return out
+    if (
+        node.kind is SettingKind.MAP
+        and node.element is not None
+        and isinstance(value, dict)
+    ):
+        template = node.element
+        return {
+            key: _split_known(template, item, map_value_path(path, str(key)), extra)
+            for key, item in value.items()
+        }
     if node.kind is SettingKind.LIST and isinstance(value, list):
         out_list: list[Any] = []
         for index, item in enumerate(value):
@@ -361,6 +374,24 @@ def _resolve(
             if resolved is not _MISSING:
                 out[key] = resolved
         return out
+    if (
+        node.kind is SettingKind.MAP
+        and node.element is not None
+        and isinstance(value, dict)
+    ):
+        template = node.element
+        previous = current if isinstance(current, dict) else {}
+        return {
+            key: _resolve(
+                template,
+                item,
+                previous.get(key, _MISSING),
+                map_value_path(path, str(key)),
+                dropped,
+                positional,
+            )
+            for key, item in value.items()
+        }
     if node.kind is SettingKind.LIST and isinstance(value, list):
         return _resolve_list(node, value, current, path, dropped, positional)
     return value
@@ -608,6 +639,15 @@ def _secret_leaves(
             yield from _secret_leaves(
                 child, value.get(child.key, _MISSING), _join(path, child.key)
             )
+    elif (
+        node.kind is SettingKind.MAP
+        and node.element is not None
+        and isinstance(value, dict)
+    ):
+        for key, item in value.items():
+            yield from _secret_leaves(
+                node.element, item, map_value_path(path, str(key))
+            )
     elif node.kind is SettingKind.LIST and isinstance(value, list):
         for index, item in enumerate(value):
             template = item_template(node, item)
@@ -625,6 +665,13 @@ def _mask(node: SettingNode, value: Any) -> Any:
             child = known.get(key)
             out[key] = _mask(child, item) if child is not None else item
         return out
+    if (
+        node.kind is SettingKind.MAP
+        and node.element is not None
+        and isinstance(value, dict)
+    ):
+        template = node.element
+        return {key: _mask(template, item) for key, item in value.items()}
     if node.kind is SettingKind.LIST and isinstance(value, list):
         out_list: list[Any] = []
         for item in value:
@@ -794,7 +841,13 @@ def _loc_info(loc: tuple[Any, ...]) -> _LocInfo:
     candidates: tuple[type[BaseModel], ...] = (Config,)
     group: tuple[Any, ...] | None = None
     tag_at: int | None = None
+    map_value: Any = None
     for position, item in enumerate(loc):
+        if map_value is not None:
+            parts[-1] = map_value_path(parts[-1], str(item))
+            candidates = _models_below(map_value)
+            map_value = None
+            continue
         if isinstance(item, int):
             if parts:  # 下标属于前一段（`a[0]`），孤立的 int 段理论上不存在
                 parts[-1] = f"{parts[-1]}[{item}]"
@@ -807,7 +860,10 @@ def _loc_info(loc: tuple[Any, ...]) -> _LocInfo:
             candidates = tuple(m for m in candidates if m.__name__ == item)
             continue
         parts.append(item)
-        candidates = _models_below(model.model_fields[item].annotation)
+        annotation = model.model_fields[item].annotation
+        candidates = _models_below(annotation)
+        if candidates and get_origin(annotation) is dict:
+            map_value = get_args(annotation)[1]
     return _LocInfo(
         path=".".join(parts),
         group=group,
@@ -866,6 +922,22 @@ def _diff(
                 out,
             )
         return
+    if node.kind is SettingKind.MAP and node.element is not None:
+        if not _is_container(old_value, dict) or not _is_container(new_value, dict):
+            if not _same(old_value, new_value):
+                out.append(path)
+            return
+        old_map = old_value if isinstance(old_value, dict) else {}
+        new_map = new_value if isinstance(new_value, dict) else {}
+        for key in sorted(old_map.keys() | new_map.keys(), key=str):
+            _diff(
+                node.element,
+                old_map.get(key, _MISSING),
+                new_map.get(key, _MISSING),
+                map_value_path(path, str(key)),
+                out,
+            )
+        return
     if node.kind is SettingKind.LIST:
         if not _is_container(old_value, list) or not _is_container(new_value, list):
             if not _same(old_value, new_value):
@@ -903,10 +975,10 @@ def _same(left: Any, right: Any) -> bool:
 
 
 def node_at_path(catalog: SettingNode, path: str) -> SettingNode | None:
-    """按规范路径查 catalog 节点（Rust ``SettingNode::node_at`` 的 Python 对偶）。
+    """按规范路径查 catalog 节点。
 
     - 根节点的 ``key`` 是**可选**前缀（``config.gateway.port`` 与 ``gateway.port`` 等价）；
-    - 下标**不查界**（catalog 是模板，不知道文档有多长）；
+    - 下标**不查界**（catalog 是模板，不知道文档有多长）；map 键走值模板。
     - 列表声明的是 ``variants``（union 元素）时返回 ``None``——元素形态只有文档里的
       实际值才能判定（调用方改用 :func:`wing.config.catalog.item_template`）；路径非法同样 ``None``。
     """
@@ -915,7 +987,13 @@ def node_at_path(catalog: SettingNode, path: str) -> SettingNode | None:
         return None
     node = catalog
     for step in steps:
-        if isinstance(step, Key):
+        if node.kind is SettingKind.MAP and not isinstance(step, Index):
+            if node.element is None:
+                return None
+            node = node.element
+        elif isinstance(step, MapKey):
+            return None
+        elif isinstance(step, Key):
             child = next((c for c in node.children if c.key == step.name), None)
             if child is None:
                 if node is catalog and step.name == catalog.key:
@@ -923,7 +1001,7 @@ def node_at_path(catalog: SettingNode, path: str) -> SettingNode | None:
                 return None
             node = child
         else:  # Index / Element：都走元素模板
-            if node.element is None:
+            if node.kind is not SettingKind.LIST or node.element is None:
                 return None
             node = node.element
     return node
@@ -938,7 +1016,11 @@ def restart_required_paths(changed: list[str], catalog: SettingNode) -> list[str
     out: list[str] = []
     for path in changed:
         node = node_at_path(catalog, path)
-        if node is None or node.kind in (SettingKind.OBJECT, SettingKind.LIST):
+        if (
+            node is None
+            or node.kind in (SettingKind.OBJECT, SettingKind.LIST)
+            or (node.kind is SettingKind.MAP and node.element is not None)
+        ):
             continue
         if node.apply is ApplyScope.RESTART:
             out.append(path)

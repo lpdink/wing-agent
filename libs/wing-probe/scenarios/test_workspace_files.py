@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 import pytest
 
@@ -60,8 +59,7 @@ async def test_workspace_file_api(probe: Probe) -> None:
     roots = await http.request("GET", "/api/workspace/roots")
     by_kind = {root["kind"]: root for root in roots["roots"]}
     assert by_kind["cwd"]["path"] == str(probe.env.root), roots
-    # 网关子进程继承测试进程的 HOME（ProbeEnv 只覆盖 WING_HOME / WING_SESSIONS_PATH）。
-    assert by_kind["home"]["path"] == str(Path.home()), roots
+    assert by_kind["home"]["path"] == str(probe.env.user_home), roots
     for root in roots["roots"]:
         assert os.path.isabs(root["path"])
         assert root["name"] == os.path.basename(root["path"])

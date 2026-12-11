@@ -16,11 +16,12 @@ handler，把声明的 ``log.level: hot`` 兑现到运行期。
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from wing.config import Config
     from wing.session import SessionManager
 
 # ============================================================
@@ -43,6 +44,15 @@ class ReloadResult:
 
     ok: bool
     items: list[ReloadResultItem] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def add_config_warning(self, warning: str | None) -> None:
+        if warning is not None:
+            self.warnings.append(warning)
+            # Keep the config step successful and surface the downstream failure in its detail.
+            if self.items:
+                self.items[0].detail = warning
+            self.ok = False
 
 
 def record_step(
@@ -74,7 +84,12 @@ def record_step(
 # ============================================================
 
 
-async def reload_system(sm: SessionManager) -> ReloadResult:
+type ConfigReloadHook = Callable[[Config], Awaitable[str | None]]
+
+
+async def reload_system(
+    sm: SessionManager, *, on_config_reload: ConfigReloadHook | None = None
+) -> ReloadResult:
     """热重载全局配置、hooks、prompt commands、provider、skills & rules、log level。
 
     config 加载失败时立即中止。其余项失败时继续。
@@ -97,6 +112,8 @@ async def reload_system(sm: SessionManager) -> ReloadResult:
         items.append(ReloadResultItem(name="config.yaml", ok=False, detail=str(e)))
         return ReloadResult(ok=False, items=items)
 
+    warning = await on_config_reload(config) if on_config_reload is not None else None
+
     def _reload_hooks() -> None:
         hooks.clear()
         load_hooks(config.hooks)
@@ -113,7 +130,7 @@ async def reload_system(sm: SessionManager) -> ReloadResult:
     # 原样）；旧实例退场（在途请求跑完后自动关闭，reload 对会话透明）。会话不再
     # 逐一重建：实例经池按 name 实时解析，新请求立即用新配置；会话级开关住
     # agent，不随实例更替漂移，无需重贴。
-    # provider 是唯一需要 await 的一步，因此不走 `record_step`（它只接同步 fn）。
+    # provider 池重建需要 await，因此不走 `record_step`（它只接同步 fn）。
     try:
         from wing.provider.pool import reset_providers
 
@@ -147,4 +164,6 @@ async def reload_system(sm: SessionManager) -> ReloadResult:
     record_step(items, "log level", _reload_log_level)
 
     all_ok = all(item.ok for item in items)
-    return ReloadResult(ok=all_ok, items=items)
+    result = ReloadResult(ok=all_ok, items=items)
+    result.add_config_warning(warning)
+    return result

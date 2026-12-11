@@ -93,6 +93,12 @@ SETTING_GROUPS: tuple[SettingGroup, ...] = (
         members=("gateway",),
     ),
     SettingGroup(
+        id="fleet",
+        title="Fleet",
+        doc="SSH 主机发现、隧道与远端网关凭据",
+        members=("fleet",),
+    ),
+    SettingGroup(
         id="advanced",
         title="Advanced",
         doc="扩展点（hooks / prompt 命令）· 日志 · 低层少用开关",

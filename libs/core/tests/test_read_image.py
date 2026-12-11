@@ -10,6 +10,7 @@ from __future__ import annotations
 import builtins
 import hashlib
 import io
+import json
 import os
 import shlex
 import stat as stat_module
@@ -145,11 +146,13 @@ class TestVisionGate:
             (Path, "is_dir"),
         )
 
-        with pytest.MonkeyPatch.context() as mp:
+        # Exercise the diagnostic's JSON encoder and enter pytest before coverage
+        # can resolve either module's source path under the I/O guard.
+        json.dumps("text-model")
+        with pytest.raises(ToolError) as ei, pytest.MonkeyPatch.context() as mp:
             for target, name in forbidden_io:
                 mp.setattr(target, name, _forbidden)
-            with pytest.raises(ToolError) as ei:
-                await read_image(str(image), ctx=_ctx(vision=False, media=spy.access))
+            await read_image(str(image), ctx=_ctx(vision=False, media=spy.access))
 
         assert spy.writes == []
         assert spy.reads == []

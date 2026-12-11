@@ -100,6 +100,26 @@ wing         # start fresh
 Backend config: `~/.wing/core/config.yaml` — generated on first run from the declaration layer, fully annotated.
 Frontend config: `~/.wing/tui/config.yaml`
 
+### Fleet gateways
+
+At startup, Fleet discovers explicit aliases in `~/.ssh/config` and its included
+files. Fleet is enabled by default and attempts a BatchMode SSH connection to
+every discovered alias selected by `fleet.include`. An empty include list
+selects all discovered aliases. OpenSSH can execute `ProxyCommand` and
+`Match exec` from the user's SSH configuration during these attempts. Use
+`fleet.exclude` to skip aliases, or set `fleet.enabled: false` to disable Fleet
+SSH discovery and close existing tunnels. The alias `local` is reserved for
+the hub itself. An SSH `Host local` entry is skipped.
+
+The hub serves its local gateway at the usual origin and automatically proxies
+remote HTTP endpoints at `/m/<alias>/`. WebSocket proxying covers `/ws` and
+`/ws/term`. New remote WebSocket endpoints require registration in the hub.
+Keep each remote gateway bound to loopback. Use only trusted SSH aliases
+for Fleet. The hub forwards request headers and query strings to the
+selected gateway. When a remote gateway uses its own key, set
+`fleet.hosts.<alias>.api_key` to send it as the upstream bearer credential.
+`fleet.hosts.<alias>.port` overrides the default remote gateway port of `32523`.
+
 ## Built-in Tools
 
 | Tool | Description |
