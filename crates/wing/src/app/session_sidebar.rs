@@ -322,10 +322,15 @@ impl SessionSidebar {
         matches!(self.watch_phase, Some(WatchPhase::Live { .. }))
     }
 
-    /// 订阅是否反复失败（退避重试中）。还没产出首帧时，`/ss` 面板据此把占位
+    /// 订阅是否**正在**失败重试（退避中）。还没产出首帧时，`/ss` 面板据此把占位
     /// 分成「加载中」与「更新失败」两种可见状态（见 `CandidateCache::sessions_sync_failed`）。
+    ///
+    /// 必须同时要求 `watch_phase.is_some()`：断连会清掉相位（`connection_changed`）但不清
+    /// `consecutive_failures`，离线期间并没有重试在跑（`watch_deadline(false)` 为 None）——
+    /// 只看计数会在离线时谎报「重试中」。离线态的精确信号由侧栏「离线」承载；占位离线时
+    /// 回落「加载中…」是已知局限（两态设计，见 design.md D3）。
     pub fn watch_failing(&self) -> bool {
-        self.consecutive_failures > 0
+        self.consecutive_failures > 0 && self.watch_phase.is_some()
     }
 
     fn set_snapshot(&mut self, candidates: Vec<SessionCandidate>) {
@@ -574,6 +579,8 @@ impl App {
         let message = if !self.connected {
             Some("离线")
         } else if sidebar.consecutive_failures > 0 {
+            // 「曾失败」状态指示（离线已在上面先判）：与 `watch_failing()` 的「正在重试」
+            // 刻意不同——后者额外要求相位在途，供 /ss 占位用；侧栏这里只要上次失败过就提示。
             Some("更新失败")
         } else if sidebar.snapshot.is_none()
             || matches!(sidebar.watch_phase, Some(WatchPhase::Snapshot { .. }))
@@ -686,6 +693,17 @@ impl App {
         let candidates = self.session_sidebar.snapshot.clone().unwrap_or_default();
         self.apply_popup_sessions(&candidates);
         true
+    }
+
+    /// 等待首帧的会话占位跟着 watch 状态刷新标签（加载中 / 更新失败）。
+    /// 只在还没有行集时刷新占位；已有行集（`sessions_fetched`）的面板不动，避免光标跳动。
+    /// 回执路径与非回执路径（`SessionListChanged` / `SessionListReset` 触发的 reset_watch）
+    /// 共用这一处，失败标签在所有路径上都精确。
+    pub(super) fn refresh_waiting_session_placeholder(&mut self) {
+        if self.popup.active.session_panel_command().is_some() && !self.popup.cache.sessions_fetched
+        {
+            self.update_popup();
+        }
     }
 }
 

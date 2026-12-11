@@ -650,6 +650,10 @@ fn a_failing_watch_is_visible_in_the_ss_panel_and_recovery_fills_it_without_a_ke
     });
     assert!(app.popup.cache.sessions_fetched);
     assert!(
+        !app.session_sidebar.watch_failing(),
+        "快照成功清零失败计数（归零路径钉住）"
+    );
+    assert!(
         app.popup
             .cache
             .sessions
@@ -682,6 +686,31 @@ fn an_open_ss_panel_updates_its_status_when_the_watch_fails() {
     assert_eq!(
         header.unwrap().title.as_deref(),
         Some("会话列表更新失败，重试中…")
+    );
+}
+
+#[test]
+fn an_offline_watch_does_not_claim_to_be_retrying() {
+    // 断连清掉相位但不清失败计数：离线期间没有重试在跑，占位不得谎报「重试中」。
+    let mut app = test_app();
+    assert_eq!(app.session_sidebar.watch_action(true), Some(1));
+    app.session_sidebar
+        .finish_watch(1, Err("decode failed".into()));
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert!(app.session_sidebar.watch_failing(), "在线且失败 → 重试中");
+
+    app.set_connected(false);
+    assert!(
+        !app.session_sidebar.watch_failing(),
+        "离线无重试在跑，watch_failing 必须为假"
+    );
+    app.update_popup_from_input();
+    let (_, _, _, header) = app.popup.active.render_data().expect("panel is open");
+    assert_ne!(
+        header.unwrap().title.as_deref(),
+        Some("会话列表更新失败，重试中…"),
+        "离线不得谎报重试中（精确「离线」信号由侧栏承载）"
     );
 }
 
