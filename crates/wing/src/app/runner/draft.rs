@@ -171,7 +171,7 @@ pub(in crate::app) fn send_from_draft(
     }
     let session_id = match &draft.creation {
         Some(DraftCreation::Requested(id) | DraftCreation::Created(id)) => id.clone(),
-        None => uuid::Uuid::new_v4().simple().to_string(),
+        None => crate::protocol::generate_session_id(),
     };
     let request = draft.create_request(session_id.clone());
     let previous = draft.creation.clone();

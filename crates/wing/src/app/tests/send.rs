@@ -2675,6 +2675,9 @@ async fn rejected_retry_checks_the_original_id_before_unlocking_or_adopting() {
     use crate::app::{intent::SessionUpdate, runner::resolve_draft};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    // The client-generated id follows the authoritative session-id shape
+    // `{YYYYMMDD-HHMMSS}-{8 hex}` (see `protocol::generate_session_id`).
+    let id_shape = regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$").unwrap();
     for committed in [false, true] {
         let first_id = Arc::new(Mutex::new(None::<String>));
         let original = first_id.clone();
@@ -2732,11 +2735,10 @@ async fn rejected_retry_checks_the_original_id_before_unlocking_or_adopting() {
         assert!(receipt.recv().await.is_none());
         assert!(app.draft_mut().unwrap().creation.is_some());
         let original = first_id.lock().unwrap().clone().unwrap();
-        assert_eq!(
-            uuid::Uuid::parse_str(&original).unwrap().get_version_num(),
-            4
+        assert!(
+            id_shape.is_match(&original),
+            "unexpected session id shape: {original}"
         );
-        assert_eq!(original.len(), 32);
         let (_, mut receipt) = submit_first_message(&mut app, &mut transport, &mut chain).await;
         if committed {
             apply_written_receipt(&mut app, &mut receipt).await;

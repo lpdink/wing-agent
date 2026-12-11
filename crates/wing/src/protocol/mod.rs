@@ -43,4 +43,45 @@ pub fn generate_request_id() -> String {
     format!("wing_{}", uuid::Uuid::new_v4().simple())
 }
 
+/// Generate a fresh session id in the authoritative format
+/// `{YYYYMMDD-HHMMSS}-{8 hex}` (local naive time).
+///
+/// Mirrors `wing/common/utils.py::generate_session_id`: the timestamp prefix
+/// lets users see roughly when a session was created, and the 8 hex chars of
+/// a v4 UUID keep ids unique. Client-generated ids double as the retry
+/// idempotency key for create-or-adopt — the format carries no extra semantics.
+pub fn generate_session_id() -> String {
+    let short_uuid = uuid::Uuid::new_v4().simple().to_string();
+    format!(
+        "{}-{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+        &short_uuid[..8],
+    )
+}
+
 pub(crate) const FEEDBACK_WAITER_INACTIVE: &str = "feedback_waiter_inactive";
+
+#[cfg(test)]
+mod tests {
+    use super::generate_session_id;
+
+    /// The authoritative format is `{YYYYMMDD-HHMMSS}-{8 hex}` — the same
+    /// shape the backend's `generate_session_id` produces.
+    #[test]
+    fn session_id_carries_the_timestamp_prefix() {
+        let id = generate_session_id();
+        let shape = regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$").unwrap();
+        assert!(shape.is_match(&id), "unexpected session id shape: {id}");
+
+        // The prefix is a *local* naive timestamp close to now, not UTC or noise.
+        let stamp = chrono::NaiveDateTime::parse_from_str(&id[..15], "%Y%m%d-%H%M%S")
+            .expect("timestamp prefix parses");
+        let drift = (chrono::Local::now().naive_local() - stamp)
+            .num_seconds()
+            .abs();
+        assert!(
+            drift <= 5,
+            "timestamp prefix drifted {drift}s from local now: {id}"
+        );
+    }
+}
