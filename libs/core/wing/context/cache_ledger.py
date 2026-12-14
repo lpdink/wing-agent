@@ -518,7 +518,7 @@ class CacheLedger:
                     fork=fork,
                 )
             )
-            and (True if not advance_head else self._store.save_head(fp, wire))
+            and (self._store.save_head(fp, wire) if advance_head else True)
             and self._store.trim(MAX_CALLS)
         )
         if not landed:

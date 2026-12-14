@@ -47,8 +47,11 @@ class AsideRunner:
           （那是前缀身份的一部分，删工具 = 碎缓存）；工具调用永不执行。
         - 正文以最终 chunk 的权威 `content_blocks` 为准；正文增量只喂 ``on_text``
           （卡片观感），不参与结果组装。
-        - `stop_reason` 任一带非 None 的帧都取值、usage 取最后一个非零帧——与主路径
-          同一条协议知识（出处见 `react_loop._call_llm` 的流消费注释）。
+        - `stop_reason` 任一带非 None 的帧都取值、usage 取**最后一个**非零帧（最终帧是
+          权威值）——与主路径的 `Message.usage` / turn 账同口径（`react_loop._call_llm`
+          取 `last_usage`）。已知差异：主路径给**账本**记的是**第一个**非零帧
+          （`observed` 守卫，一次调用只记一次账）；上游多帧报 usage 时两边的 prompt /
+          cached 可能来自不同帧。标准协议一次调用只有一条非零 usage 帧，因此今天无差。
         - 无权威块数组 → :class:`AsideProtocolError`；正文为空 → :class:`AsideEmpty`
           （只有工具调用时文案点名被尝试的工具）。
 
