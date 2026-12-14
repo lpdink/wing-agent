@@ -3,15 +3,25 @@
 被守的语义（`tools/internal/rg.py` + `tools/builtin/grep.py`）：
 
 - 内建 Grep 的 ripgrep 子进程是**异步流式**的，不再占用所有会话共享的那个事件
-  循环——A 会话扫一次大语料期间，B 会话的 token 流照常一帧一帧吐给客户端。
+  循环——A 会话扫大语料期间，B 会话的 token 流照常一帧一帧吐给客户端。
 
 **断言口径是计数，不是毫秒比值**（#347 的教训：对上百个间隔取极值再比中位数是
 极值统计，CI 的 CPU 争用会把它放大成误报）：
 
-> A 的 Grep 窗口（``tool_call.created_at`` → ``tool_call_result.created_at``，
-> 网关侧时间戳）内 B 的 ``text`` 帧数 ``inside >= max(1, control // 2)``，且
-> ``control >= 1``（夹具自检：流真的在跑）；``control`` = 紧挨窗口之前、**等长**
-> 的那段时间里 B 的 ``text`` 帧数——自归一化，与机器快慢无关。
+> 三次 Grep 的窗口（``tool_call.created_at`` → ``tool_call_result.created_at``，
+> 网关侧时间戳）里 B 的 ``text`` 帧数合计 ``inside >= max(1, expected / 4)``；
+> ``expected`` = **整条流的平均帧率** × 三次窗口的总时长。
+
+两个设计点都来自 CI 的实测：
+
+- **阈值用整条流的平均帧率，不用紧邻窗口的等长对照窗**：CI（2 核跑 3 个 probe
+  worker）上帧会成串投递——网关被抢走 CPU 之后把积压的帧一次性 emit 出来，
+  紧邻窗口的计数会被一个突发放大好几倍（实测过一次 14.6 ms 的对照窗里有 57 帧
+  = 8× 平均帧率），阈值被抬到修复态也过不去。整条流的平均帧率对突发不敏感
+  （总帧数由剧本定死）。
+- **一次 Grep 不够，发三次**：同样在 CI 上，网关会被抢走 CPU 几十到上百毫秒，
+  修复态下**整个窗口**也可能落在这种调度间隙里（一帧都发不出来）。三次窗口
+  分摊了这个风险——被间隙吃掉一次，另外两次仍有帧；破坏态是三次全为 0。
 
 **破坏态（同步 ``subprocess.run``）的 0 是结构性的**：事件循环被按住时没有任何
 ``await`` 能回来，网关根本发不出 ``text`` 事件（``created_at`` 是 emit 时刻）——
@@ -45,14 +55,16 @@ CORPUS_FILES = 1000
 CORPUS_LINE = "lorem ipsum dolor sit amet consectetur adipiscing elit\n"
 CORPUS_REPEATS = (16 * 1024) // len(CORPUS_LINE)
 
-#: B 的流：4 字符一帧、2 ms 一帧 → 600 帧 ≈ 1.2 s 的流（够盖住对照窗 + Grep 窗口，
-#: 且窗口结束时流仍在跑——夹具自检会核对这一点）。
+#: 一轮 Grep 的脚本：一次工具调用 + 一句收尾。
+GREP_ROUNDS = 3
+
+#: B 的流：4 字符一帧、2 ms 一帧 → 600 帧 ≈ 1.2 s 的流（够盖住三次窗口，
+#: 且最后一轮窗口结束时流仍在跑——夹具自检会核对这一点）。
 STREAM_TEXT = "x" * 2400
 STREAM_CHUNK = 4
 STREAM_DELAY = 0.002
 
-#: 发 Grep 之前先让 B 流这么久：对照窗（与 Grep 窗口等长、紧挨在前面）必须整段
-#: 落在流中间，否则破坏态的长窗口会把对照窗推到流开始之前、把它压空。
+#: 发第一轮 Grep 之前先让 B 流这么久：窗口要落在流的中间，不能踩在流的起点上。
 SETTLE_SECONDS = 0.2
 
 
@@ -68,38 +80,69 @@ def _ts(event: Event) -> datetime:
     return datetime.fromisoformat(event.data["created_at"])
 
 
-def _texts_between(session: Session, start: datetime, end: datetime) -> int:
-    """``created_at`` 落在 ``[start, end]`` 里的 ``text`` 帧数。"""
-    return sum(start <= _ts(event) <= end for event in session.watch.events("text"))
+def _texts_between(events: list[Event], start: datetime, end: datetime) -> int:
+    """``created_at`` 落在 ``[start, end]`` 里的帧数。"""
+    return sum(start <= _ts(event) <= end for event in events)
+
+
+def _grep_windows(searcher: Session) -> list[tuple[datetime, datetime]]:
+    """每一轮 Grep 的窗口（``tool_call.created_at`` → ``tool_call_result.created_at``）。"""
+    calls = {
+        str(event.data["tool_call_id"]): event
+        for event in searcher.watch.events("tool_call")
+        if event.data["tool_name"] == "Grep"
+    }
+    results = {
+        str(event.data["tool_call_id"]): event
+        for event in searcher.watch.events("tool_call_result")
+        if event.data["tool_name"] == "Grep"
+    }
+    assert calls.keys() == results.keys(), (sorted(calls), sorted(results))
+    windows: list[tuple[datetime, datetime]] = []
+    for call_id, call in calls.items():
+        result = results[call_id]
+        assert result.data["tool_success"] is True, result.data
+        # 扫完整个语料（没有提前终止）：窗口量的确实是「扫 16 MB」那件事。
+        assert len(str(result.data["tool_result"]).splitlines()) == CORPUS_FILES, (
+            call_id
+        )
+        windows.append((_ts(call), _ts(result)))
+    return sorted(windows)
 
 
 @pytest.mark.probe_env(models=[GREP_MODEL, STREAM_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_grep_window_keeps_another_session_streaming(probe: Probe) -> None:
-    """A 扫 16 MB 语料期间，B 的流式帧照常到达（破坏态恒为 0 帧）。
+    """A 连扫三次 16 MB 语料期间，B 的流式帧照常到达（破坏态恒为 0 帧）。
 
-    WHEN 会话 B 每 2 ms 吐一帧 ``text``，会话 A 在 B 流到中途时发一次 Grep
-    （content 之外的 files_with_matches：扫完 16 MB、回执 ~1000 行）
-    THEN A 的 Grep 窗口内 B 的帧数不少于等长对照窗的一半（且对照窗非空），
-    且 A 拿到的是完整扫完的结果集（1000 个文件，未被 head_limit 截断）。
+    WHEN 会话 B 每 2 ms 吐一帧 ``text``，会话 A 在 B 流到中途时发三次 Grep
+    （files_with_matches：每次扫完 16 MB、回执 1000 行）
+    THEN 三次 Grep 窗口内 B 的帧数合计不少于「整条流平均帧率 × 窗口总时长」的
+    四分之一（且至少 1 帧），且 A 每次都拿到完整扫完的结果集。
     """
     probe.register(
         GREP_MODEL,
-        Turn.of(
-            tool_calls=[
-                ToolCall(
-                    "Grep",
-                    {
-                        "pattern": "needle",
-                        "output_mode": "files_with_matches",
-                        "head_limit": 8000,
-                    },
-                    id="grep_scan",
-                )
-            ]
-        ),
-        Turn.of(text="searched"),
+        *[
+            turn
+            for round_index in range(GREP_ROUNDS)
+            for turn in (
+                Turn.of(
+                    tool_calls=[
+                        ToolCall(
+                            "Grep",
+                            {
+                                "pattern": "needle",
+                                "output_mode": "files_with_matches",
+                                "head_limit": 8000,
+                            },
+                            id=f"grep_scan_{round_index}",
+                        )
+                    ]
+                ),
+                Turn.of(text=f"searched {round_index}"),
+            )
+        ],
     )
     probe.register(
         STREAM_MODEL,
@@ -115,35 +158,33 @@ async def test_grep_window_keeps_another_session_streaming(probe: Probe) -> None
     await streamer.watch.expect("text", within=15)
     await asyncio.sleep(SETTLE_SECONDS)
 
-    await searcher.chat("search the corpus", within=60)
+    for round_index in range(GREP_ROUNDS):
+        await searcher.chat(f"search the corpus ({round_index})", within=60)
     assert (await stream_turn).data["subtype"] == "success"
 
-    # ── 窗口：A 的 tool_call → tool_call_result（网关侧 created_at）──
-    calls = searcher.watch.events("tool_call")
-    results = searcher.watch.events("tool_call_result")
-    assert len(calls) == 1 and len(results) == 1, (calls, results)
-    assert results[0].data["tool_success"] is True, results[0].data
-    # 扫完整个语料（没有提前终止）：窗口量的确实是「扫 16 MB」那件事。
-    assert len(str(results[0].data["tool_result"]).splitlines()) == CORPUS_FILES
+    windows = _grep_windows(searcher)
+    assert len(windows) == GREP_ROUNDS, windows
 
-    start, end = _ts(calls[0]), _ts(results[0])
-    window = end - start
-    inside = _texts_between(streamer, start, end)
-    control = _texts_between(streamer, start - window, start)
-
-    # 夹具自检一：流在窗口**之后**还在跑。窗口里的 0 帧必须归因于 Grep 而不是
-    # 「流早停了」——否则窗口被调度拖晚时 inside 会被低估、control 却仍由流撑满。
     texts = streamer.watch.events("text")
-    assert texts and _ts(texts[-1]) >= end, (
-        "夹具自检失败：B 的流在 Grep 窗口结束前就停了"
-        f"（最后一帧比窗口终点早 {(_ts(texts[-1]) - end).total_seconds() * 1000:.1f} ms）"
+    assert texts, "夹具自检失败：B 一帧 text 都没有"
+    first, last = _ts(texts[0]), _ts(texts[-1])
+    # 夹具自检：B 的流必须盖住全部窗口——窗口落在流的起点之前 / 流尾之后时，
+    # 窗口里的 0 帧说明不了任何事。
+    assert first <= windows[0][0] and last >= windows[-1][1], (
+        "夹具自检失败：B 的流没有盖住全部 Grep 窗口"
+        f"（流 {first.isoformat()} → {last.isoformat()}，"
+        f"窗口 {windows[0][0].isoformat()} → {windows[-1][1].isoformat()}）"
     )
-    # 夹具自检二：等长对照窗不是空的。
-    assert control >= 1, (
-        "夹具自检失败：等长对照窗内一帧 text 都没有（B 的流没跑起来）——"
-        f"Grep 窗口 {window.total_seconds() * 1000:.1f} ms"
-    )
-    assert inside >= max(1, control // 2), (
-        f"Grep 期间另一会话停流了：{window.total_seconds() * 1000:.1f} ms 的窗口里 "
-        f"B 只有 {inside} 帧 text（等长对照窗 {control} 帧）"
+
+    span_ms = (last - first).total_seconds() * 1000
+    rate = len(texts) / span_ms
+    window_ms = sum((end - start).total_seconds() * 1000 for start, end in windows)
+    expected = rate * window_ms
+    counted = [_texts_between(texts, start, end) for start, end in windows]
+    inside = sum(counted)
+
+    assert inside >= max(1, expected / 4), (
+        f"Grep 期间另一会话停流了：{window_ms:.1f} ms 的窗口（{len(windows)} 次）里"
+        f" B 只有 {inside} 帧 text（逐次 {counted}；整条流的平均帧率 {rate:.3f} 帧/ms"
+        f" → 窗口内应有 ~{expected:.1f} 帧）"
     )
