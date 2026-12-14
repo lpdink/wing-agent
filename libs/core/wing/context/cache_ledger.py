@@ -346,7 +346,15 @@ def _int(value: int | None) -> int:
 
 
 def _summary(calls: Sequence[CacheCall]) -> dict[str, Any]:
-    """汇总：三个 rate 的分母都是 Σ prompt；分母为 0 时全 None。"""
+    """汇总：三个 rate 的分母都是 Σ prompt；分母为 0 时全 None。
+
+    **口径**：分母包含账本窗口里的**所有**调用——旁路（`purpose=aside:*`）也在内，
+    因为它确实向 provider 发了那次 prompt、也确实命中了缓存。旁路的 token 不进
+    `metadata.usage`（会话账不计它），所以这里的三个率与 `wing usage` 的总量不是同一
+    个分母：账本是诊断面，会话账是计费面。同理 `wing cache` 头部的 purpose 取**最近
+    一次调用**，连问几句 `/btw` 时它可能是 `aside:btw`——那是"最近发生了什么"，不是
+    "链尖是谁"（链尖看 `cache_head`）。
+    """
     prompt_total = sum(_int(call.prompt) for call in calls)
     cached_total = sum(_int(call.cached) for call in calls)
     expected_total = sum(_int(call.expected) for call in calls)
@@ -536,9 +544,10 @@ class CacheLedger:
     def _chain_tip(calls: Sequence[CacheCall], head_fp: str | None) -> CacheCall | None:
         """分叉对照的那条调用：head 对应的调用（新→旧里最近的一条同 fp 行）。
 
-        head 缺失（会话还没有主调用）时保持旧口径 `calls[0]`；head 有值但不在窗口
-        里（被环形裁剪 / head 指向的行已被归档清理）→ ``None``：没有可用的对照侧就
-        跳过 fork 判据，而不是拿一条旁路叶子或更早的行去比。
+        head 缺失（会话还没有主调用 / 被手工清掉）时保持旧口径 `calls[0]`。head 有值
+        但对应行已被归档清理 → ``None``：没有可用的对照侧就跳过 fork 判据，而不是拿
+        一条旁路叶子或更早的行去比。旁路洪水造成的"挤出窗口"不再是这个分支的来源——
+        `CacheStore.trim` 留住 head 行、`recent` 按 fp 补读它。
         """
         if head_fp is None:
             return calls[0] if calls else None

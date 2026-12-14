@@ -34,6 +34,12 @@ _RECENT = (
     f"SELECT {_COLUMNS} FROM cache_call WHERE session_id = ? ORDER BY id DESC LIMIT ?"
 )
 
+#: 按指纹补读一条（`cache_head` 被挤出窗口时用它把承载前缀的那次调用找回来）。
+_LATEST_BY_FP = (
+    f"SELECT {_COLUMNS} FROM cache_call WHERE session_id = ? AND fp = ? "
+    "ORDER BY id DESC LIMIT ?"
+)
+
 _INSERT_CALL = """
 INSERT INTO cache_call (
     session_id, ts, ts_ms, fp, purpose, model, provider, prompt, cached,
@@ -51,10 +57,18 @@ ON CONFLICT (session_id) DO UPDATE SET fp = excluded.fp, segments = excluded.seg
 WHERE cache_head.fp <> excluded.fp OR cache_head.segments <> excluded.segments
 """
 
-#: 子查询返回 NULL（本会话不超过 keep 条）时整体比较为 NULL，一条都不删。
+#: 环形裁剪：保留最近 `keep` 条，**外加 `cache_head` 对应的那一行**（head 换掉之后它
+#: 自然失去保护）。旁路叶子不推进 head，一串旁路否则会把承载前缀的那次调用挤出窗口，
+#: 下一次主调用就只能拿旁路行当对照侧（或判 cold）。没有 head 时内层子查询为空，
+#: `NOT IN (∅)` 恒真——一条都不多留（不会误留）。
+#: 外层子查询返回 NULL（本会话不超过 keep 条）时整体比较为 NULL，一条都不删。
 _DELETE_RING = """
 DELETE FROM cache_call WHERE session_id = ?1 AND id <= (
     SELECT id FROM cache_call WHERE session_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2
+) AND id NOT IN (
+    SELECT id FROM cache_call
+    WHERE session_id = ?1 AND fp = (SELECT fp FROM cache_head WHERE session_id = ?1)
+    ORDER BY id DESC LIMIT 1
 )
 """
 
@@ -166,15 +180,27 @@ class CacheStore:
     # ── 读 ───────────────────────────────────────
 
     def recent(self, limit: int) -> list[CacheCall]:
-        """最近 `limit` 条调用，**新→旧**（账本的完整事实面）。
+        """最近 `limit` 条调用，**新→旧**；外加 `cache_head` 那一行（若被挤出窗口）。
 
         记账要的就是这一份：参照候选（`prompt > 0` 的行，判「段列表是不是本次的
         前缀」由调用方做）+ 分叉对照的候选（按 `cache_head` 的指纹挑，见
         `CacheLedger._chain_tip`）。会话的行数上界是 `MAX_CALLS`，所以「整份读」在
         这个设计里最多几百行小表数据。
+
+        **head 补读**：旁路叶子不推进 head，一串旁路足以把承载前缀的那次主调用挤出
+        窗口（`trim` 会留住它，但行数上界是 `MAX_CALLS + 1`，窗口仍然容不下）。少了
+        这一行，下一次主调用就会拿最近的旁路行当对照侧、或干脆判 `cold`——而归因的
+        本意是"和承载前缀的那次请求比"。补读的行按原顺序追加在末尾（仍然新→旧）；
+        head 行已在窗口里时不重复读。
         """
         rows = self.database().query(_RECENT, (self._session_id, limit))
-        return [call for call in map(_call, rows) if call is not None]
+        calls = [call for call in map(_call, rows) if call is not None]
+        head = self.head_fp()
+        if head is None or any(call.fp == head for call in calls):
+            return calls
+        extra = self.database().query(_LATEST_BY_FP, (self._session_id, head, 1))
+        calls.extend(call for call in map(_call, extra) if call is not None)
+        return calls
 
     def head_fp(self) -> str | None:
         """本会话 `cache_head` 当前指向的指纹（None = 还没有承载前缀的调用）。
@@ -295,6 +321,12 @@ class CacheStore:
         return self.database().execute(_SAVE_HEAD, (self._session_id, fp, snapshot))
 
     def trim(self, keep: int) -> bool:
+        """环形裁剪到 `keep` 条，**但留住 `cache_head` 对应的那一行**。
+
+        旁路叶子不推进 head：没有这条例外，连续旁路会把承载前缀的那次调用裁掉，下一
+        次主调用的分叉对照就没有对象了。只多留一行，head 换掉之后旧行自然被下一轮裁剪
+        带走；没有 head 时只按 `keep` 裁（不多留）。
+        """
         return self.database().execute(_DELETE_RING, (self._session_id, keep))
 
     def clear(self) -> bool:

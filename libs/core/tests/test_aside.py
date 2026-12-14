@@ -645,24 +645,29 @@ class TestLedgerHeadSemantics:
         assert observation.expected == 100
         assert observation.diverged == ""
 
-    def test_head_outside_the_window_skips_the_fork_judgement(self):
-        """head 有值但对应行已被环形裁剪 → 跳过 fork 判据（不自造分叉）。
+    def test_the_head_survives_an_aside_flood(self):
+        """200 条旁路之后，head 对应的主调用仍在账本里、仍被当作对照侧。
 
-        形态：主调用把 head 写到 A；随后一串旁路（每个都是 A + 一条不同尾消息）把 A
-        挤出窗口——旁路不推进 head，所以 head 仍指向一条已经不在窗口里的行。下一次主
-        调用没有可用的对照侧：venv 判据必须整条跳过（记成 cold），而不是拿某条旁路行
-        去比、凭空长出 `prefix_broken`。
+        形态：主调用把 head 写到 A；随后一串旁路（每个都是 A + 一条不同尾消息）把窗口
+        灌满——旁路不推进 head，所以窗口（`MAX_CALLS`）装不下"200 条旁路 + A"。
+
+        没有保护时：A 被环形裁剪带走 → 下一次主调用拿不到对照侧（判 `cold`），旁路的
+        参照也会退回 `_find_ref`（可能选到另一条旁路行）。两处都按新语义钉住：
+        `trim` 留住 A、`recent` 按 fp 补读 A。
         """
         from wing.context.cache_ledger import MAX_CALLS
+        from wing.context.cache_store import CacheStore
+        from wing.db import get_database
 
-        session_id = "aside-head-evicted"
+        session_id = "aside-head-survives"
         ledger = CacheLedger(session_id)
         base = parts("system:base", "tools:Bash")
         ledger.record(
             base, purpose="main", model="m", provider="p", prompt=1000, cached=0
         )
+        last_aside = None
         for index in range(MAX_CALLS):
-            ledger.record(
+            last_aside = ledger.record(
                 base + parts(f"history:q{index}:user"),
                 purpose=ledger_purpose(PURPOSE_BTW),
                 model="m",
@@ -672,18 +677,42 @@ class TestLedgerHeadSemantics:
                 advance_head=False,
             )
         assert head_of(session_id) is not None, "旁路不推进 head：它仍指向那次主调用"
+
+        # ① trim 留住 head 行：否则补读也找不到东西。
+        head = head_of(session_id)
+        rows = get_database().query(
+            "SELECT COUNT(*) AS n FROM cache_call WHERE session_id = ? AND fp = ?",
+            (session_id, head),
+        )
+        assert rows[0]["n"] >= 1, "环形裁剪必须留住 head 对应的那一行"
+
+        # ② 窗口（`MAX_CALLS`）容不下 head 行时按 fp 补读，顺序仍新→旧。
+        recent = CacheStore(session_id).recent(MAX_CALLS)
+        assert len(recent) == MAX_CALLS + 1, "窗口 + 补读的那一行"
+        assert recent[-1].fp == head, "补读的行追加在末尾（最旧）"
+        assert sum(1 for call in recent if call.fp == head) == 1, "不重复读"
+
+        # ③ 旁路的参照仍是链尖：洪水里最后一条旁路照样按 A 归因。
+        assert last_aside is not None
+        assert last_aside.verdict == "hit", last_aside
+        assert last_aside.expected == 1000, (
+            f"参照必须是链尖（prompt 1000），不是另一条旁路行: {last_aside}"
+        )
+        assert last_aside.diverged == ""
+
+        # ④ 紧接着的主调用仍按 head 归因：命中、无伪分叉、不退化 cold。
         observation = ledger.record(
             base + parts("history:u9:user", "history:a9:assistant"),
             purpose="main",
             model="m",
             provider="p",
             prompt=1400,
-            cached=0,
+            cached=1000,
         )
         assert observation is not None
-        assert observation.diverged == "", "没有对照侧就不该点名分叉"
-        assert observation.verdict != "prefix_broken", observation
-        assert observation.verdict == "cold", observation
+        assert observation.verdict == "hit", observation
+        assert observation.expected == 1000, observation
+        assert observation.diverged == "", "没有对照侧缺失，也不该点名分叉"
         assert ledger.report(limit=1)["forks"] == [], "不得伪造分叉行"
 
     def test_twin_aside_is_a_hit_not_a_fabricated_fork(self):
