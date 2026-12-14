@@ -648,7 +648,7 @@ impl App {
 
     /// Escape ladder: popup → `/btw` card → clear the draft → interrupt.
     ///
-    /// 卡片的这一级**不取决于主 turn**：只要卡片可见，Esc 先关它（只隐藏，不发
+    /// 卡片的这一级**不取决于主 turn**：只要有一张卡片，Esc 先关它（只隐藏，不发
     /// `InterruptSession` —— 那会把还在飞的旁路一起取消，也不是用户按 Esc 时想做的
     /// 事）。turn 在飞时想打断，再按一次就是了（那时已经没有卡片）。
     ///

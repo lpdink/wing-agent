@@ -953,6 +953,9 @@ fn test_a_tiny_terminal_drops_the_card_instead_of_overflowing() {
 
 /// 标题的提示恒为 `Esc close`：主 turn 在飞也一样（有卡片就先关卡片），
 /// `Esc interrupt` 这一档在卡片上不存在。
+///
+/// 同屏的输入卡活动栏也不许再承诺 `Esc to interrupt`：两块连成一体，Esc 此刻只关
+/// 卡片，两个不同的按键结果不能出现在同一帧里。
 #[test]
 fn test_the_card_title_says_escape_closes_even_while_the_turn_runs() {
     let mut app = app_with_running_turn();
@@ -964,6 +967,21 @@ fn test_the_card_title_says_escape_closes_even_while_the_turn_runs() {
     let text = frame_text(terminal.backend().buffer());
     assert!(text.contains("Esc close"), "{text}");
     assert!(!text.contains("Esc interrupt"), "{text}");
+    assert!(
+        !text.contains("Esc to interrupt"),
+        "活动栏不许再承诺打断（Esc 此刻只关卡片）:\n{text}"
+    );
+}
+
+/// 没有卡片时活动栏照旧承诺 `Esc to interrupt`（卡片那一档不存在，Esc 会打断）。
+#[test]
+fn test_without_a_card_the_activity_rail_still_promises_the_interrupt() {
+    let mut app = app_with_running_turn();
+    app.clear_welcome();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("Esc to interrupt"), "{text}");
 }
 
 // ── 滚轮滚动卡片 ────────────────────────────────────────

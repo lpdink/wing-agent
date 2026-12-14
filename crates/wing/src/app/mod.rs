@@ -1030,10 +1030,14 @@ impl App {
             // rows of their own: what the agent is doing (top) and where the
             // session stands — workdir, this turn's usage, scroll position
             // (bottom).
+            // 卡片在场时 Esc 先关卡片（`esc_closes_aside` 是这条判据的唯一出处）：
+            // 活动栏不能同时承诺 `Esc to interrupt`。
+            let esc_interrupts = !self.esc_closes_aside();
             let activity = if self.turn.working {
                 self.turn.started_at.map(|started_at| ActivityRail {
                     spinner: &self.turn.spinner,
                     started_at,
+                    esc_interrupts,
                 })
             } else {
                 None

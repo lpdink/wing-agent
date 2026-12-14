@@ -239,6 +239,12 @@ pub struct ActivityRail<'a> {
     pub spinner: &'a SpinnerState,
     /// When the turn started (elapsed shown next to the label).
     pub started_at: Instant,
+    /// Whether `Esc` currently interrupts the turn.
+    ///
+    /// 一张 `/btw` 卡片在场时 `Esc` 先关卡片（阶梯在 `app::modal`），活动栏就不该
+    /// 再承诺 `Esc to interrupt`：同屏两块（卡片与输入卡连成一体）不能给出两个
+    /// 不同的按键结果。
+    pub esc_interrupts: bool,
 }
 
 /// The card's bottom-border content: where the session is and how big the
@@ -492,7 +498,8 @@ fn fit_str(s: &str, max: usize) -> String {
     out
 }
 
-/// The activity rail's content: `⠋ Working... (12s · Esc to interrupt)`.
+/// The activity rail's content: `⠋ Working... (12s · Esc to interrupt)` —— `Esc` 那一截
+/// 只在它此刻真的会打断 turn 时出现（[`ActivityRail::esc_interrupts`]）。
 fn activity_spans(activity: &ActivityRail<'_>, palette: &ThemePalette) -> Vec<Span<'static>> {
     let dim = Style::default().fg(palette.dim);
     let elapsed = activity.started_at.elapsed().as_secs();
@@ -510,8 +517,10 @@ fn activity_spans(activity: &ActivityRail<'_>, palette: &ThemePalette) -> Vec<Sp
             dim,
         ));
     }
-    spans.push(Span::styled(" · ", dim));
-    spans.push(Span::styled("Esc to interrupt", dim));
+    if activity.esc_interrupts {
+        spans.push(Span::styled(" · ", dim));
+        spans.push(Span::styled("Esc to interrupt", dim));
+    }
     spans
 }
 
@@ -695,6 +704,7 @@ mod tests {
         let activity = ActivityRail {
             spinner: &spinner,
             started_at: Instant::now(),
+            esc_interrupts: true,
         };
         let usage = TurnUsage::default();
         paint(
@@ -716,6 +726,37 @@ mod tests {
         assert_eq!(top.chars().count(), 60, "the rail fills its width: {top}");
     }
 
+    /// 卡片在场时 `Esc` 先关卡片：活动栏不许再承诺 `Esc to interrupt`。
+    #[test]
+    fn the_activity_rail_drops_the_escape_hint_when_escape_is_taken() {
+        let area = Rect::new(0, 0, 60, 3);
+        let mut buf = Buffer::empty(area);
+        let spinner = SpinnerState::new();
+        let activity = ActivityRail {
+            spinner: &spinner,
+            started_at: Instant::now(),
+            esc_interrupts: false,
+        };
+        let usage = TurnUsage::default();
+        paint(
+            &mut buf,
+            area,
+            Chrome::of(area),
+            Some(&activity),
+            &bare(&usage),
+            CardLook {
+                focus: Focus::Empty,
+                connected: false,
+            },
+            &palette(),
+        );
+        let top = row_text(&buf, 0);
+        assert!(top.starts_with("╭─ ⠋ Working... "), "{top}");
+        assert!(!top.contains("Esc to interrupt"), "{top}");
+        assert!(top.ends_with('╮'), "{top}");
+        assert_eq!(top.chars().count(), 60, "the rail fills its width: {top}");
+    }
+
     #[test]
     fn rails_clip_content_instead_of_overflowing() {
         let area = Rect::new(0, 0, 20, 3);
@@ -724,6 +765,7 @@ mod tests {
         let activity = ActivityRail {
             spinner: &spinner,
             started_at: Instant::now(),
+            esc_interrupts: true,
         };
         let usage = TurnUsage::default();
         paint(
@@ -1009,6 +1051,7 @@ mod tests {
         let activity = ActivityRail {
             spinner: &spinner,
             started_at: Instant::now(),
+            esc_interrupts: true,
         };
         let working = top_row(60, Focus::Empty, Some(&activity));
         assert!(

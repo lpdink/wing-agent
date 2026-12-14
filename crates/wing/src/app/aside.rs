@@ -40,6 +40,9 @@ impl App {
     /// 判据只有这一份：`modal` 只调它。关卡片只是隐藏（[`Self::close_aside`]），
     /// 不发 `InterruptSession` —— 那会把还在飞的旁路一起取消，也不是用户按 Esc 时
     /// 想做的事（想打断 turn 再按一次，那时已经没有卡片了）。
+    ///
+    /// 判的是**状态**（卡片在不在），不是「画不画得出来」：窄 / 矮终端把卡片挤掉时
+    /// 它仍然占这一档（再按一次才打断）。Esc 的含义不该随一次 resize 变。
     pub(super) fn esc_closes_aside(&self) -> bool {
         self.aside_card().is_some()
     }
