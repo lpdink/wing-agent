@@ -53,6 +53,10 @@ from wing.event import (
     AskEvent,
     AskOption,
     AskQuestion,
+    AsideDeltaEvent,
+    AsideDoneEvent,
+    AsideFailedEvent,
+    AsideStartedEvent,
     ErrorEvent,
     NoticeEvent,
     SessionInfo,
@@ -73,6 +77,7 @@ _TAGGED_ISO = "2026-01-02T04:00:00.000001"
 _SESSION = "20260102-030405-a1b2c3d4"
 _LEGACY_SESSION = "20251231-235959-ffffffff"
 _REQUEST = "req-contract-0001"
+_ASIDE_REQUEST = "req-contract-aside-1"
 _CLIENT = "contract-client"
 
 API_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_list_wire.json"
@@ -257,6 +262,63 @@ def event_frames() -> list[str]:
     return frames
 
 
+def aside_frames() -> list[str]:
+    """旁路调用（`/btw`）的四条下行帧（同一生产序列化路径）。
+
+    **接线待办（step 2）**：Rust 的 `WingEvent` 枚举加上四个 `aside_*` 变体、且
+    `crates/wing/tests/wire_contract.rs` 的「每帧都解码成已知变体 + 键集往返」两条门禁
+    跟着覆盖它们之后，把本函数接进 `event_frames()` 并重新生成 fixture：
+    ``frames.extend(aside_frames())``——两步必须同一批落，否则 fixture 里的新帧会让
+    Rust 门禁变红（`crates/**` 不归本步骤改）。
+
+    在那之前，跨语言 fixture 保持不含旁路帧；本函数由下面的 `test_aside_frames_*`
+    钉住**完整 wire 形状**（含一条全字段非 null 的 `aside_done`）——Python 侧协议漂移
+    立刻红，不留观察死角。
+    """
+    events = [
+        AsideStartedEvent(
+            purpose="btw",
+            created_at=_CREATED,
+            request_id=_ASIDE_REQUEST,
+            session_id=_SESSION,
+        ),
+        AsideDeltaEvent(
+            purpose="btw",
+            content="because the fixture is stale",
+            created_at=_CREATED,
+            request_id=_ASIDE_REQUEST,
+            session_id=_SESSION,
+        ),
+        # 全字段非 null 的终局样本（值形态纪律：恒 null 会掩盖类型分歧）。
+        AsideDoneEvent(
+            purpose="btw",
+            content="because the fixture is stale",
+            reasoning_content="the fixture is generated",
+            stop_reason="end_turn",
+            prompt_tokens=1200,
+            completion_tokens=80,
+            cached_tokens=1000,
+            tools_ignored=["Bash"],
+            cache_expected_tokens=1000,
+            cache_verdict="hit",
+            duration_ms=1234,
+            model="qwen4-max",
+            created_at=_CREATED,
+            request_id=_ASIDE_REQUEST,
+            session_id=_SESSION,
+        ),
+        # 失败帧：可空字段缺席（`wire_dump` 剥顶层 null）是真实分布的另一半。
+        AsideFailedEvent(
+            purpose="btw",
+            message="model returned no text",
+            created_at=_CREATED,
+            request_id=_ASIDE_REQUEST,
+            session_id=_SESSION,
+        ),
+    ]
+    return [json.dumps(wire_dump(event)) for event in events]
+
+
 def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
@@ -309,6 +371,91 @@ def test_list_rows_carry_non_null_naive_created_at() -> None:
     assert active["last_interaction"] == _INTERACTED_ISO
     assert active["last_turn_end"] == _INTERACTED_ISO
     assert active["tag_meta"]["pin"]["added_at"] == _TAGGED_ISO
+
+
+def test_aside_frames_match_the_frozen_wire_shape() -> None:
+    """旁路四帧的 wire 形状（字段集 / 值 / 空值剥除）——逐键对账，不靠抽样。
+
+    这条门禁是跨语言接线（见 `aside_frames` 的说明）在 Python 侧的对应面：Rust 镜像
+    落下来之前，形状漂移必须在这里变红。
+    """
+    frames = {frame["type"]: frame for frame in map(json.loads, aside_frames())}
+    assert set(frames) == {
+        "aside_started",
+        "aside_delta",
+        "aside_done",
+        "aside_failed",
+    }
+    for frame in frames.values():
+        # wire_dump 剥掉存储专用字段（role / parent_uuid / unzip_last_uuid）
+        assert "role" not in frame and "parent_uuid" not in frame, frame
+        assert frame["created_at"] == _CREATED_ISO
+        assert frame["request_id"] == _ASIDE_REQUEST
+        assert frame["session_id"] == _SESSION
+        assert frame["purpose"] == "btw"
+
+    assert set(frames["aside_started"]) == {
+        "type",
+        "purpose",
+        "created_at",
+        "request_id",
+        "session_id",
+    }
+    assert set(frames["aside_delta"]) == {
+        "type",
+        "purpose",
+        "content",
+        "created_at",
+        "request_id",
+        "session_id",
+    }
+    assert set(frames["aside_failed"]) == {
+        "type",
+        "purpose",
+        "message",
+        "created_at",
+        "request_id",
+        "session_id",
+    }
+    # 全字段非 null 的终局样本：每个键都必须在场（缺一个就说明字段被改名 / 掉了）。
+    done = frames["aside_done"]
+    assert set(done) == {
+        "type",
+        "purpose",
+        "content",
+        "reasoning_content",
+        "stop_reason",
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "tools_ignored",
+        "cache_expected_tokens",
+        "cache_verdict",
+        "duration_ms",
+        "model",
+        "created_at",
+        "request_id",
+        "session_id",
+    }, sorted(done)
+    assert done["tools_ignored"] == ["Bash"]
+    assert done["cache_expected_tokens"] == 1000
+    assert done["cache_verdict"] == "hit"
+    assert done["duration_ms"] == 1234
+
+
+def test_aside_frames_are_broadcast_only() -> None:
+    """四个旁路事件都不落盘：不进 history、不进 resume 重放（FACT_EVENTS）。"""
+    from wing.event import EVENT_TYPES, FACT_EVENTS
+
+    for type_name in (
+        "aside_started",
+        "aside_delta",
+        "aside_done",
+        "aside_failed",
+    ):
+        assert type_name in EVENT_TYPES
+        assert type_name not in FACT_EVENTS
+        assert EVENT_TYPES[type_name].persist is False
 
 
 def test_event_frames_carry_non_null_naive_created_at() -> None:

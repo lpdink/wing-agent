@@ -44,6 +44,7 @@ INSERT INTO cache_call (
 """
 
 _SELECT_HEAD = "SELECT segments FROM cache_head WHERE session_id = ? AND fp = ?"
+_SELECT_HEAD_FP = "SELECT fp FROM cache_head WHERE session_id = ?"
 _SAVE_HEAD = """
 INSERT INTO cache_head (session_id, fp, segments) VALUES (?, ?, ?)
 ON CONFLICT (session_id) DO UPDATE SET fp = excluded.fp, segments = excluded.segments
@@ -174,6 +175,18 @@ class CacheStore:
         rows = self.database().query(_RECENT, (self._session_id, limit))
         return [call for call in map(_call, rows) if call is not None]
 
+    def head_fp(self) -> str | None:
+        """本会话 `cache_head` 当前指向的指纹（None = 还没有承载前缀的调用）。
+
+        head 表示「最近一次**承载会话前缀**的请求」——旁路调用（aside）不推进它，
+        它是请求链（main / compact）的概念，不是「最近一次调用」。读侧据此把分叉
+        对照收敛到链上的那条调用；缺失 / 类型错位一律当作没有 head。
+        """
+        rows = self.database().query(_SELECT_HEAD_FP, (self._session_id,))
+        if not rows:
+            return None
+        return _optional_text(rows[0]["fp"])
+
     def latest_segments(
         self, fp: str
     ) -> tuple[list[SegmentKey], dict[int, CacheSource]] | None:
@@ -264,6 +277,11 @@ class CacheStore:
         )
 
     def save_head(self, fp: str, segments: Sequence[CachePart]) -> bool:
+        """把「最近一次承载会话前缀的请求」记成 head（只有链上的调用该调它）。
+
+        旁路调用（aside）不是链节：它记账但不推进 head，否则下一次主调用会拿旁路的
+        段列表当分叉对照、且「会话第一次调用就是旁路」时会误报 `prefix_broken`。
+        """
         pairs = [part.key for part in segments]
         sources = {
             index: {"path": source.path, "mtime": source.mtime, "size": source.size}

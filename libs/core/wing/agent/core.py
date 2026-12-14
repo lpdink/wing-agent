@@ -48,6 +48,7 @@ from wing.schema import (
 )
 from wing.telemetry.errors import record_error
 
+from .aside import AsideChannel
 from .diagnostics import _worker_frames
 from .event_sink import AgentEventSink
 from .inbox import Inbox, InputRequestIds
@@ -55,6 +56,7 @@ from .react_loop import ReActLoop
 from .tool_executor import ToolExecutor, _current_tool_call_id
 
 if TYPE_CHECKING:
+    from wing.aside import AsideResult, AsideSpec
     from wing.event import PendingUserMessage
     from wing.media import MediaAccess
 
@@ -178,6 +180,17 @@ class WingAgent:
         # 在飞的手动压缩（会话级独占操作，见 `compact`）。它持有 inbox 取出口闸门，
         # 期间 worker 取不到任何输入；interrupt / shutdown 据此取消它。
         self._compact_task: asyncio.Task[tuple[int, int]] | None = None
+        # 旁路调用（`/btw` 的机制面）：与 turn 正交、不走 inbox、不写链。构造参数全是
+        # 零参 callable / 只读面——旁路取的是**调用入口**那一刻的会话事实。
+        self._aside = AsideChannel(
+            session_id=self.session_id,
+            context_manager=context_manager,
+            sink=self._sink,
+            model=lambda: self.model,
+            provider=lambda: self.model_provider,
+            options=self.request_options,
+            closing=lambda: self._closing,
+        )
         self._worker = self._spawn_worker()
 
     # ── ToolContext Protocol 实现 ──
@@ -556,6 +569,26 @@ class WingAgent:
         """是否有手动压缩在飞（会话级独占操作）。"""
         return self._compact_task is not None
 
+    @property
+    def aside_running(self) -> bool:
+        """是否有旁路调用在飞（逐出 / 归档的钉住条件之一）。"""
+        return self._aside.running
+
+    async def aside(
+        self, spec: "AsideSpec", request_id: str | None = None
+    ) -> "AsideResult":
+        """发起一次旁路调用（复用当前请求前缀，恰好一次调用，零副作用）。
+
+        不经 inbox、不排队、不受在飞 turn 影响（可在 turn 飞行中调用）；不写链、
+        不执行工具、不改会话状态——机制只返回一个值（见 `wing.aside`）。
+
+        Raises:
+            AsideInterrupted: 等待期间被 interrupt / shutdown 取消
+            AsideError: 上游失败 / 空响应 / 流未闭合
+            SessionBusyError: 会话正在拆解
+        """
+        return await self._aside.run(spec, request_id)
+
     async def compact(self, instruction: str | None = None) -> tuple[int, int]:
         """手动压缩上下文：会话级**独占**操作（唯一入口）。
 
@@ -678,7 +711,9 @@ class WingAgent:
         ]
         # 手动压缩是会话级独占操作（持有 inbox 取出口闸门）：积压已在入口清掉（不把
         # 锁/取消等待期间新到的消息一起吞掉），这里再收掉在飞的压缩。取消不写链。
+        # 旁路调用同理：Esc 打断主 turn 时不留悬空的旁路请求（有界等待，不阻塞收口）。
         await self._cancel_compaction()
+        await self._aside.cancel_all()
 
         rebuilt = False
         async with self._interrupt_lock:
@@ -728,6 +763,8 @@ class WingAgent:
         ]
         # 在飞的手动压缩同样要收口：它持有取出口闸门，且会在拆解后的链上写。
         await self._cancel_compaction()
+        # 在飞的旁路调用：拆解后它们的事件已经没有订阅者，模型调用也不该继续烧。
+        await self._aside.cancel_all()
         async with self._interrupt_lock:
             self._fire_interrupt_hooks()
             self._cancel_feedback_waiters()

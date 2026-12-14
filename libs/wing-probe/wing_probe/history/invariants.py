@@ -92,6 +92,11 @@ TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
         # event/base.py
         "delivered",
         "notice",
+        # event/aside.py（旁路调用：只广播、永不重放）
+        "aside_started",
+        "aside_delta",
+        "aside_done",
+        "aside_failed",
     }
 )
 

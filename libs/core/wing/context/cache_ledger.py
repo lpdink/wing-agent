@@ -3,6 +3,10 @@
 
 调用窗口保留最近 `MAX_CALLS` 条调用及其分叉证据。只有最新一条调用的分段快照需要
 留给下一次比较。读写失败按 best-effort 降级，SQL 归 `context/cache_store.py`。
+
+**请求链与旁路叶子**：`cache_head` 指向「最近一次承载会话前缀的请求」，只由链上的
+调用（main / compact）推进；旁路调用（`purpose=aside:*`）记一行账但不推进 head
+（`record(advance_head=False)`），分叉对照因此恒为 head 对应的那条调用。
 """
 
 from __future__ import annotations
@@ -395,9 +399,15 @@ class CacheLedger:
         provider: str,
         prompt: int,
         cached: int,
+        advance_head: bool = True,
         now: datetime | None = None,
     ) -> CacheObservation | None:
-        """记一次调用（best-effort：任何失败只 WARN，返回 None）。"""
+        """记一次调用（best-effort：任何失败只 WARN，返回 None）。
+
+        ``advance_head=False`` 是旁路调用（aside）的口径：记一行账（命中证据），但
+        **不推进 head**——它是请求链的叶子，不是链节。head 不存在（会话还没有主
+        调用）时**不记账**：没有可借的前缀，就没有可归因的命中。
+        """
         if not segments:
             return None
         try:
@@ -411,6 +421,7 @@ class CacheLedger:
                     provider=provider,
                     prompt=prompt,
                     cached=cached,
+                    advance_head=advance_head,
                     now=now,
                 )
             if observation is None:
@@ -449,6 +460,7 @@ class CacheLedger:
         provider: str,
         prompt: int,
         cached: int,
+        advance_head: bool,
         now: datetime | None,
     ) -> CacheObservation | None:
         stamp = now or datetime.now()
@@ -457,7 +469,11 @@ class CacheLedger:
         prefixes = _PrefixFingerprints(wire, fp)
 
         calls = self._store.recent(MAX_CALLS)
-        latest = calls[0] if calls else None
+        head_fp = self._store.head_fp()
+        if not advance_head and head_fp is None:
+            # 旁路叶子没有可借的前缀：记一行「cold」只会污染分母，也没有归因可言。
+            return None
+        latest = self._chain_tip(calls, head_fp)
         ref = _find_ref(calls, prefixes)
         fork, ref = self._fork(wire, prefixes, ref, latest)
         verdict, expected = _decide(
@@ -467,7 +483,8 @@ class CacheLedger:
             fork = replace(fork, tokens_lost=_tokens_lost(ref, wire, fork.index))
 
         # 三笔写要么一起落库、要么一起回滚（同一个事务）：没落库就别回一个「账本里
-        # 有」的归因——直播字段与账本必须同源。
+        # 有」的归因——直播字段与账本必须同源。旁路调用（`advance_head=False`）只
+        # 追加调用行：head 表示「最近一次承载会话前缀的请求」，叶子不推进它。
         landed = (
             self._store.insert_call(
                 CacheCall(
@@ -486,7 +503,7 @@ class CacheLedger:
                     fork=fork,
                 )
             )
-            and self._store.save_head(fp, wire)
+            and (True if not advance_head else self._store.save_head(fp, wire))
             and self._store.trim(MAX_CALLS)
         )
         if not landed:
@@ -499,6 +516,21 @@ class CacheLedger:
             verdict=verdict,
             diverged=fork.label if fork is not None else "",
         )
+
+    @staticmethod
+    def _chain_tip(calls: Sequence[CacheCall], head_fp: str | None) -> CacheCall | None:
+        """分叉对照的那条调用：head 对应的调用（新→旧里最近的一条同 fp 行）。
+
+        head 缺失（会话还没有主调用）时保持旧口径 `calls[0]`；head 有值但不在窗口
+        里（被环形裁剪 / head 指向的行已被归档清理）→ ``None``：没有可用的对照侧就
+        跳过 fork 判据，而不是拿一条旁路叶子或更早的行去比。
+        """
+        if head_fp is None:
+            return calls[0] if calls else None
+        for call in calls:
+            if call.fp == head_fp:
+                return call
+        return None
 
     def _fork(
         self,

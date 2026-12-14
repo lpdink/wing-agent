@@ -410,11 +410,15 @@ class ContextManager:
         provider: str,
         prompt: int,
         cached: int,
+        advance_head: bool = True,
     ) -> CacheObservation | None:
         """把一个已完成调用的探针结果记进缓存账本（best-effort，永不抛）。
 
         返回本次调用的归因（理论命中 / verdict / 分叉点），供 `llm_call_metrics`
-        直播字段直接透传——账本记录与直播字段因此永远同源。
+        直播字段直接透传——账本记录与直播字段因此永远同源。旁路调用（aside）
+        传 ``advance_head=False``：它要记账（这是「旁路也命中缓存」的唯一证据面），
+        但它是叶子、不是请求链的一节——不推进 head，下一次主调用才拿得到正确的
+        分叉对照。
 
         走线程池：记账是「查参照 → 判定 → 插一行 + 存一份段列表 → 环形裁剪」的一小串
         SQL，都在同一个写事务里；但不该让任何一次 SQLite 等锁（`busy_timeout` 是秒级）
@@ -430,6 +434,7 @@ class ContextManager:
             provider=provider,
             prompt=prompt,
             cached=cached,
+            advance_head=advance_head,
         )
 
     async def _record_compact_call(
