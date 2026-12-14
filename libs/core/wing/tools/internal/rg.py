@@ -6,9 +6,9 @@
 token 流、Esc / interrupt、HTTP 全部停摆），``communicate()`` 式的全量捕获又会把
 ripgrep 的全部输出读进内存（语料多大就吃多大）。
 
-这里改成逐行读 + 有界 + 可取消：Grep 传 ``max_lines=head_limit``，内存与「模型
-真正拿到的行数」成正比；Glob（``max_lines=None``）要的就是全部命中文件名，行数由
-命中的文件数决定，仍然不再把整份 stdout 缓冲进内存。
+这里改成逐行读 + 可取消：Grep 传 ``max_lines=head_limit``，读满就停，内存与「模型
+真正拿到的行数」成正比；Glob 不设行数上界（它要的就是全部命中路径，内存仍与命中数
+同阶），但同样逐行读、随时可取消，不再一次性 decode / split 整份 stdout。
 """
 
 import asyncio
@@ -18,7 +18,7 @@ from pathlib import Path
 from wing.common.process import kill_process_group
 from wing.schema import ToolError
 
-#: ripgrep 子进程的超时（秒）——与改造前 ``subprocess.run(timeout=60)`` 等价。
+#: 一次 ripgrep 调用的硬上限（秒）：从 spawn 到「进程退出 + stderr 读完」都在内。
 RG_TIMEOUT = 60.0
 
 #: stderr 只保留尾部这么多字节：错误文案只用到结尾几行，全量捕获是无界的。
@@ -51,11 +51,12 @@ async def run_rg(
     """跑一次 ripgrep，逐行读 stdout，最多要 ``max_lines`` 行。
 
     到顶就杀进程（等价于 shell 里的 ``rg … | head -N``）：不再为后面用不到的
-    输出把整棵树扫完。超时与取消都 SIGKILL 整个进程组——读流期间的每个 ``await``
-    都是事件循环的让出点，所以其他会话照常跑，Esc 也能真的打断搜索。
+    输出把整棵树扫完。读流期间的每个 ``await`` 都是事件循环的让出点，所以其他
+    会话照常跑，Esc 也能真的打断搜索。
 
-    **任何**离开本函数的路径（超时 / 取消 / 读流或收尾期间的异常）都先收干净
-    进程组再往外抛：留下仍在跑的 rg 会一直占着管道，是收不回来的孤儿。
+    超时（``RG_TIMEOUT``）与取消都 SIGKILL 整个进程组；**任何**离开本函数的路径
+    （超时 / 取消 / 读流或收尾期间的异常）都先收干净进程组再往外抛：留下仍在跑的
+    rg 会一直占着管道，是收不回来的孤儿。
     """
     try:
         process = await asyncio.create_subprocess_exec(
@@ -80,31 +81,33 @@ async def run_rg(
     lines: list[str] = []
     truncated = False
     try:
-        try:
-            async with asyncio.timeout(RG_TIMEOUT):
-                while raw := await stdout.readline():
-                    line = raw.decode("utf-8", errors="replace").rstrip("\n")
-                    if not line:
-                        continue
-                    if max_lines is not None and len(lines) >= max_lines:
-                        truncated = True
-                        break
-                    lines.append(line)
-        except TimeoutError:
-            raise ToolError("ripgrep command timed out") from None
-        except ValueError:
-            # 单行超过 LINE_LIMIT：``readline()`` 清掉缓冲并抛，后面的字节已经不是
-            # 完整的行了。宁可报错也不交回一份错位的输出（实际参数下到不了这里，
-            # 依据见 LINE_LIMIT）。
-            raise ToolError(
-                f"ripgrep output line exceeded {LINE_LIMIT} bytes"
-            ) from None
-
-        if truncated:
-            kill_process_group(process)
-        await process.wait()
-        stderr_text = await tail_task
-    except BaseException:  # 取消（CancelledError）或上面任何一个异常
+        # 超时包住**整次交互**：读流、收尸、等 stderr 读完。只包读流的话，
+        # 「关了 stdout 却不退出」的 rg 会让 wait() 永久挂住（没有超时，也没有
+        # 任何用户可见的信号）。
+        async with asyncio.timeout(RG_TIMEOUT):
+            while raw := await stdout.readline():
+                # 与文本模式读出来的行同形：行尾的 ``\r``（CRLF 文件）不进回执。
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    continue
+                if max_lines is not None and len(lines) >= max_lines:
+                    truncated = True
+                    break
+                lines.append(line)
+            if truncated:
+                kill_process_group(process)
+            await process.wait()
+            stderr_text = await tail_task
+    except TimeoutError:
+        await _abort(process, tail_task)
+        raise ToolError("ripgrep command timed out") from None
+    except ValueError:
+        # 单行超过 LINE_LIMIT：``readline()`` 清掉缓冲并抛，后面的字节已经不是
+        # 完整的行了。宁可报错也不交回一份错位的输出（实际参数下到不了这里，
+        # 依据见 LINE_LIMIT）。
+        await _abort(process, tail_task)
+        raise ToolError(f"ripgrep output line exceeded {LINE_LIMIT} bytes") from None
+    except BaseException:  # 取消（CancelledError）等：收干净再透传
         await _abort(process, tail_task)
         raise
     return RgRun(

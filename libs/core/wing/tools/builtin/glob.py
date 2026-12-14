@@ -42,7 +42,7 @@ async def glob_files(
 
     run = await run_rg(args, cwd=base)
 
-    if run.returncode != 0 or not run.lines:
+    if run.returncode not in (0, None) or not run.lines:
         return "glob: no matches found"
 
     try:
