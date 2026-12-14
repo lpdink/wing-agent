@@ -999,22 +999,24 @@ impl App {
             // 默认对齐末尾（tail-follow），指针在卡片上滚轮时钉住顶行。它紧贴输入卡时，
             // 输入卡的上边框两个角变成 `├`/`┤`（下面的 `connected_above`），两块连成
             // 一个整体。真实画出来的矩形记进帧几何：指针侧的滚轮命中读它。
+            //
+            // 三条 `let` 串成一条链：卡片状态、排版带、量好的行缺一条就整块跳过 ——
+            // 「画了 = 有卡片 = 记了几何」因此是结构事实，而不是注释里的断言。
             if let Some(rect) = bands.aside
                 && let Some(lines) = aside_lines.as_ref()
+                && let Some(card) = self.aside.as_mut()
             {
                 let card_area = crate::ui::input_area::chrome::card_area(rect);
                 // 滚动锚点在这一帧重新夹紧（`finish`/`fail` 换内容、终端 resize 都走这
                 // 一条）：越过底边就归一成 tail-follow，状态里不留一个用户早已离开的
                 // 位置。可见行数与下面的 `render` 共用同一套行数口径（`ui::aside_card`
                 // 的 `visible_rows` / `max_start`）。
-                if let Some(card) = self.aside.as_mut() {
-                    card.clamp_scroll(lines.len(), card_area.height);
-                }
+                card.clamp_scroll(lines.len(), card_area.height);
                 crate::ui::aside_card::render(
                     frame.buffer_mut(),
                     card_area,
                     lines,
-                    self.aside_card().and_then(|card| card.scroll_top()),
+                    card.scroll_top(),
                     &palette,
                 );
                 // 「记了 = 画了」：带高 ≥ 1 且宽度过了 `fits`（`aside_h` 只在卡片可绘时
