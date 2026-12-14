@@ -15,6 +15,11 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 余量——长压缩在客户端先超时会让前端以为失败，后端却已经把链换成了摘要。
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(1300);
 
+/// 旁路提问（`/btw`）的请求预算：一次模型调用，服务端不设上限。300s 覆盖
+/// 「推理模型 + 长思考」的尾部，又不会让一张卡片在死连接上永久挂住（客户端的默认 60s
+/// 对一次完整调用太短——超时会把还在飞的答案判成失败）。
+const ASIDE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Gateway 默认端口。
 pub const DEFAULT_PORT: u16 = 32523;
 
@@ -524,6 +529,25 @@ impl GatewayClient {
             instruction: instruction.map(str::to_owned),
         };
         self.post_json_with_timeout("/api/session/compact", &body, Some(COMPACT_TIMEOUT))
+            .await
+    }
+
+    /// 旁路提问（`/btw`）：复用会话当前的请求前缀，只追加一条尾消息，做**一次**模型调用。
+    ///
+    /// 不进链、不改会话状态、不执行工具、不写 `metadata.usage`。`request_id` 由调用方
+    /// 生成（与 WS 上的 `aside_*` 事件同一个值）；`None` 时省略这个键，让网关生成。
+    pub async fn aside(
+        &self,
+        session_id: &str,
+        content: &str,
+        request_id: Option<&str>,
+    ) -> Result<AsideResponse, ApiClientError> {
+        let body = AsideRequest {
+            session_id: session_id.to_owned(),
+            content: content.to_owned(),
+            request_id: request_id.map(str::to_owned),
+        };
+        self.post_json_with_timeout("/api/session/aside", &body, Some(ASIDE_TIMEOUT))
             .await
     }
 
