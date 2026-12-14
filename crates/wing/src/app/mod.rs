@@ -1005,7 +1005,8 @@ impl App {
                 let card_area = crate::ui::input_area::chrome::card_area(rect);
                 // 滚动锚点在这一帧重新夹紧（`finish`/`fail` 换内容、终端 resize 都走这
                 // 一条）：越过底边就归一成 tail-follow，状态里不留一个用户早已离开的
-                // 位置。可见行数与下面的 `render` 同一条算术（`ui::aside_card::first_row`）。
+                // 位置。可见行数与下面的 `render` 共用同一套行数口径（`ui::aside_card`
+                // 的 `visible_rows` / `max_start`）。
                 if let Some(card) = self.aside.as_mut() {
                     card.clamp_scroll(lines.len(), card_area.height);
                 }
@@ -1016,6 +1017,8 @@ impl App {
                     self.aside_card().and_then(|card| card.scroll_top()),
                     &palette,
                 );
+                // 「记了 = 画了」：带高 ≥ 1 且宽度过了 `fits`（`aside_h` 只在卡片可绘时
+                // 非 0），所以 `render` 的两道早退在这里都到不了。
                 self.geometry.record_aside(Some(AsideGeometry {
                     rect: card_area,
                     total_lines: lines.len(),

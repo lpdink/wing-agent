@@ -75,8 +75,10 @@ pub struct AsideCard {
     /// 正文顶行的**行号**；`None` = tail-follow（对齐末尾）。
     ///
     /// 只经 [`AsideCard::scroll_up`] / [`AsideCard::scroll_down`] /
-    /// [`AsideCard::clamp_scroll`] 改：越过底边的锚点一律归一成 `None`，所以
-    /// 「钉住」与「tail-follow」在同一个位置不会有两种状态。
+    /// [`AsideCard::clamp_scroll`] 改：三个入口都把越过底边的锚点归一成 `None`，
+    /// 所以「钉住」与「tail-follow」在同一个位置不会有两种状态。每帧 `draw` 还会经
+    /// [`AsideCard::clamp_scroll`] 再夹一次（换内容 / 终端 resize 之后状态因此不会
+    /// 留一个越界的值），而 `render` 读侧用 [`first_row`] 兜底。
     scroll_top: Option<usize>,
 }
 
@@ -156,7 +158,7 @@ impl AsideCard {
     pub fn scroll_up(&mut self, rows: usize, total_lines: usize, card_height: u16) -> bool {
         let cur = first_row(total_lines, card_height, self.scroll_top);
         let next = cur.saturating_sub(rows);
-        self.scroll_top = pinned(next, total_lines, card_height);
+        self.scroll_top = anchor(next, total_lines, card_height);
         next != cur
     }
 
@@ -166,7 +168,7 @@ impl AsideCard {
         let next = cur
             .saturating_add(rows)
             .min(max_start(total_lines, card_height));
-        self.scroll_top = pinned(next, total_lines, card_height);
+        self.scroll_top = anchor(next, total_lines, card_height);
         next != cur
     }
 
@@ -178,7 +180,7 @@ impl AsideCard {
     pub fn clamp_scroll(&mut self, total_lines: usize, card_height: u16) {
         self.scroll_top = self
             .scroll_top
-            .and_then(|top| pinned(top, total_lines, card_height));
+            .and_then(|top| anchor(top, total_lines, card_height));
     }
 
     /// 正文行（含 `Q:` 行与注脚），按内容宽渲染。
@@ -305,18 +307,24 @@ fn visible_rows(card_height: u16) -> usize {
     card_height.saturating_sub(1) as usize
 }
 
-/// 滚动的上限：总行数减掉可见正文行（`0` = 内容装得下，滚不动）。
+/// 滚动的上限：总行数减掉可见正文行（`0` = 滚不动）。
+///
+/// `0` 有两种来源：内容装得下，或者卡片被挤到只剩标题行（一行正文都看不见 —— 这时
+/// "滚"没有任何可见效果，不该逐格改锚点、逐格重绘）。
 fn max_start(total_lines: usize, card_height: u16) -> usize {
-    total_lines.saturating_sub(visible_rows(card_height))
+    match visible_rows(card_height) {
+        0 => 0,
+        visible => total_lines.saturating_sub(visible),
+    }
 }
 
 /// 正文从第几行开始画：`None` = tail-follow（对齐末尾），`Some(top)` 钉住顶行。
 ///
-/// **行数口径只此一处**：[`render`] 的窗口与 [`AsideCard`] 的滚动/夹紧都走它
-/// （`total_lines` 永远是 `AsideCard::lines(…).len()`，`card_height` 永远是卡片真实
-/// 绘制矩形的高）。`top` 越过底边时夹到 `max_start` —— 状态可以滞后一帧，画出来的
-/// 窗口不会越界。
-pub fn first_row(total_lines: usize, card_height: u16, scroll_top: Option<usize>) -> usize {
+/// 行数口径（[`visible_rows`] / [`max_start`]）只此一处，[`render`] 的窗口与
+/// [`AsideCard`] 的滚动 / 夹紧共用它（`total_lines` 永远是 `AsideCard::lines(…).len()`，
+/// `card_height` 永远是卡片真实绘制矩形的高）。`top` 越过底边时夹到 `max_start` ——
+/// 状态可以滞后一帧，画出来的窗口不会越界。
+fn first_row(total_lines: usize, card_height: u16, scroll_top: Option<usize>) -> usize {
     let max = max_start(total_lines, card_height);
     scroll_top.unwrap_or(max).min(max)
 }
@@ -325,15 +333,15 @@ pub fn first_row(total_lines: usize, card_height: u16, scroll_top: Option<usize>
 ///
 /// 「滚到 `max_start` 时回到 `None`」因此是每个入口都成立的一条规则，而不是滚轮
 /// 那一支的特例。
-fn pinned(top: usize, total_lines: usize, card_height: u16) -> Option<usize> {
+fn anchor(top: usize, total_lines: usize, card_height: u16) -> Option<usize> {
     (top < max_start(total_lines, card_height)).then_some(top)
 }
 
 /// 画卡片：标题行、左右两条竖边、正文窗口（tail-follow 或钉在 `scroll_top`）。
 ///
-/// 正文窗口与滚动夹紧走 [`first_row`]（行数口径只此一处），只画窗口里那几行：
+/// 正文窗口走 `first_row`（与滚动 / 夹紧共用同一套行数口径），只画窗口里那几行：
 /// 钉住时 `lines[start..]` 比可见行多，不截会写到 `area.bottom()` 之外。
-/// 标题的 `scroll` 提示只在正文真的溢出时出现（可滚才说滚得动）。
+/// 标题的 `scroll` 提示只在真的滚得动时出现（`max_start` > 0）。
 pub fn render(
     buf: &mut Buffer,
     area: Rect,
@@ -352,7 +360,7 @@ pub fn render(
     buf.set_line(
         area.x,
         area.y,
-        &title_row(area.width, lines.len() > visible, palette),
+        &title_row(area.width, max_start(lines.len(), area.height) > 0, palette),
         area.width,
     );
 
@@ -373,7 +381,7 @@ pub fn render(
 /// 标题行：`BTW` 强调色、提示 dim、边框与填充用卡片墨。
 ///
 /// 提示恒为 `Esc close`（有卡片就先关卡，见 `app::modal` 的阶梯）；`scrollable`
-/// （正文比可见行多）时多带一段 `scroll`。
+/// （正文滚得动）时多带一段 `scroll`。
 fn title_row(width: u16, scrollable: bool, palette: &ThemePalette) -> Line<'static> {
     let ink = Style::default().fg(palette.tool_result);
     let hint = Style::default().fg(palette.dim);
@@ -390,8 +398,8 @@ fn title_row(width: u16, scrollable: bool, palette: &ThemePalette) -> Line<'stat
         " Esc close "
     };
     const FIXED: usize = 2 + 5 + 1; // `╭─` + ` BTW ` + 右角
-    // 提示的宽度按**显示列**算（`·` 两字节一列）：判据与下面 `Span::width` 的
-    // 填充算术是同一把尺子。
+    // 提示的宽度按**显示列**算（`·` 两字节一列），与下面 `Span::width` 的填充
+    // 算术同一个口径。
     if (width as usize) >= FIXED + 1 + unicode_width::UnicodeWidthStr::width(hint_text) {
         spans.push(Span::styled("─", ink));
         spans.push(Span::styled(hint_text, hint));
@@ -792,9 +800,23 @@ mod tests {
         assert_eq!(card.scroll_top(), None);
         assert!(!card.scroll_down(3, 2, 4));
         assert_eq!(card.scroll_top(), None);
-        // 卡片只有标题行（正文 0 行可见）：内容永远溢出，但一滚就停在顶端。
-        assert!(card.scroll_up(3, 2, 1));
-        assert_eq!(card.scroll_top(), Some(0), "0 行可见 → 顶行只能钉在 0");
+    }
+
+    /// 卡片被挤到只剩标题行（可见正文 0 行）：一行正文都看不见，滚轮无事可做 ——
+    /// 不逐格挪锚点、不逐格重绘（`Ignored` 的判据同「内容装得下」）。
+    #[test]
+    fn a_title_only_card_cannot_scroll() {
+        let mut card = long_card();
+        let total = card.lines(content_width(40), &palette()).len();
+        assert!(!card.scroll_up(3, total, 1));
+        assert!(!card.scroll_down(3, total, 1));
+        assert_eq!(card.scroll_top(), None);
+        assert_eq!(first_row(total, 1, None), 0);
+        assert_eq!(
+            first_row(total, 1, Some(3)),
+            0,
+            "没有可见行：顶行只能停在 0，画不出任何正文"
+        );
     }
 
     /// 流式追加内容时，钉住的**顶行**不漂移（钉的是行号，不是"距底行数"）。
@@ -941,6 +963,35 @@ mod tests {
             .map(|x| buf[(x, 0)].symbol().to_owned())
             .collect();
         assert!(title.starts_with("╭─ BTW "), "{title}");
+        assert!(
+            !title.contains("scroll"),
+            "一行正文都看不见就不说滚得动: {title}"
+        );
+    }
+
+    /// `scroll` 提示的边界：`lines.len() == visible`（装得下）不写，恰好隐藏 1 行
+    /// （`lines.len() == area.height`，可达：24 行终端下正文 8 行 / 卡片高 8）就写。
+    #[test]
+    fn the_scroll_hint_starts_at_the_exact_overflow_boundary() {
+        let palette = palette();
+        let area = Rect::new(0, 0, 40, 4); // 1 行标题 + 3 行正文
+        let title = |count: usize| -> String {
+            let lines: Vec<Line<'static>> =
+                (0..count).map(|n| Line::from(format!("row {n}"))).collect();
+            let mut buf = Buffer::empty(area);
+            render(&mut buf, area, &lines, None, &palette);
+            (0..area.width)
+                .map(|x| buf[(x, 0)].symbol().to_owned())
+                .collect()
+        };
+        let fits = title(3);
+        assert!(fits.contains("Esc close"), "{fits}");
+        assert!(!fits.contains("scroll"), "3 行正文装得下 3 行窗口: {fits}");
+        let overflows = title(4);
+        assert!(
+            overflows.contains("Esc close · scroll"),
+            "多出 1 行就该提示滚得动: {overflows}"
+        );
     }
 
     fn unicode_width_of(text: &str) -> usize {

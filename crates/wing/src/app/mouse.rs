@@ -307,14 +307,7 @@ impl App {
     pub(super) fn status_bar_hit(&self, column: u16, row: u16) -> Option<StatusBarHit> {
         let regions = self.geometry.status_regions();
         let within = |rect: Option<ratatui::layout::Rect>| {
-            rect.is_some_and(|rect| {
-                rect.width > 0
-                    && rect.height > 0
-                    && column >= rect.x
-                    && column < rect.right()
-                    && row >= rect.y
-                    && row < rect.bottom()
-            })
+            rect.is_some_and(|rect| rect.contains(Position::new(column, row)))
         };
         if within(regions.session_id) {
             Some(StatusBarHit::SessionId)
@@ -350,9 +343,10 @@ impl App {
 
     /// 滚轮落在 `/btw` 卡片上：只滚卡片正文（[`WHEEL_SCROLL_LINES`](super::WHEEL_SCROLL_LINES) 行）。
     ///
-    /// 视图真的动了才 `Immediate`（一次直接的滚轮动作要立刻出帧）；内容不够滚 /
-    /// 已经到头 → `Ignored`（没变化，不重绘）——两种情况都不把事件交给聊天。
-    /// 卡片刚被关掉、这一帧还没重画时同理（屏幕上矩形还在，但没有可滚的东西）。
+    /// 视图真的动了才 `Immediate`（一次直接的滚轮动作要立刻出帧，与聊天 / 侧栏同一条
+    /// 口径）；内容不够滚 / 已经到头 → `Ignored`（没变化，不重绘）——两种情况都不把
+    /// 事件交给聊天。卡片刚被关掉、这一帧还没重画时同理（屏幕上矩形还在，但没有可滚
+    /// 的东西）。
     fn scroll_aside(&mut self, down: bool, geom: AsideGeometry) -> MouseOutcome {
         let Some(card) = self.aside.as_mut() else {
             return MouseOutcome::Ignored;
@@ -364,7 +358,6 @@ impl App {
             card.scroll_up(rows, geom.total_lines, geom.rect.height)
         };
         if moved {
-            self.mark_dirty();
             MouseOutcome::Immediate
         } else {
             MouseOutcome::Ignored

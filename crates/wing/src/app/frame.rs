@@ -19,12 +19,15 @@
 //! with) is recorded by [`crate::ui::chat_view`] itself and read back through `ChatView::geometry` /
 //! `contains_screen`: one fact, one writer.
 //!
-//! **One draw writes this in three places** — the terminal area at the top of the pass (the
-//! selection fingerprint must see the *new* width), the chat band after the layout, the composer
-//! block when the input widget is rendered (the cancellation path must still see the *old* band
-//! height). A draw that fails halfway therefore leaves a mixed frame; no reader can observe a frame
-//! that was not drawn to completion anyway.
+//! **One draw writes this in several places** — the terminal area at the top of the pass (the
+//! selection fingerprint must see the *new* width), the chat band after the layout, the `/btw`
+//! card when it is painted (and `None` at the top of the pass, so a card that is gone stops
+//! claiming the pointer), the composer block when the input widget is rendered (the cancellation
+//! path must still see the *old* band height), and the status bar's own regions. A draw that fails
+//! halfway therefore leaves a mixed frame; no reader can observe a frame that was not drawn to
+//! completion anyway.
 
+use ratatui::layout::Position;
 use ratatui::layout::Rect;
 
 use crate::ui::scrollbar;
@@ -146,17 +149,13 @@ impl FrameGeometry {
 
     /// The card as a claim on a pointer position: the recorded geometry when
     /// the pointer is inside it, `None` when no card was drawn or the pointer
-    /// missed it. Same "no geometry, no hit" rule as [`Self::composer_contains`].
+    /// missed it. Same "no geometry, no hit" rule as [`Self::composer_contains`]
+    /// (`Rect::contains` is half-open, so the edges and the far corner are out).
     pub(super) fn aside_at(&self, column: u16, row: u16) -> Option<AsideGeometry> {
         let geom = self.aside()?;
-        let area = geom.rect;
-        (area.width > 0
-            && area.height > 0
-            && column >= area.x
-            && column < area.right()
-            && row >= area.y
-            && row < area.bottom())
-        .then_some(geom)
+        geom.rect
+            .contains(Position::new(column, row))
+            .then_some(geom)
     }
 
     /// Record the status bar's pointer regions as they were really drawn.
@@ -205,13 +204,7 @@ impl FrameGeometry {
     /// A zero-sized rect (nothing drawn yet, or a collapsed composer) accepts
     /// nothing — the same "no geometry, no hit" rule the chat band follows.
     pub(super) fn composer_contains(&self, column: u16, row: u16) -> bool {
-        let area = self.composer_rect();
-        area.width > 0
-            && area.height > 0
-            && column >= area.x
-            && column < area.right()
-            && row >= area.y
-            && row < area.bottom()
+        self.composer_rect().contains(Position::new(column, row))
     }
 
     /// Geometry of the overlay scrollbar over the recorded band (`None` =
