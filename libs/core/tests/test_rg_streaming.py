@@ -207,6 +207,50 @@ async def test_exactly_head_limit_lines_is_not_truncated(
 
 
 @pytest.mark.asyncio
+async def test_head_limit_zero_reports_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``head_limit <= 0``：有命中就只回截断标记（不是 ``no matches found``）。"""
+    (tmp_path / "one.txt").write_text("x\n", encoding="utf-8")
+    _install_fake_rg(
+        tmp_path,
+        monkeypatch,
+        {"op": "stdout_lines", "count": 3, "template": "file{i}.txt"},
+    )
+
+    assert await grep_files("x", str(tmp_path), head_limit=0) == (
+        "\n[... truncated at 0 results]"
+    )
+    # 单文件 + count 模式同样不因为 0 行就走进「取第一行」的分支。
+    assert await grep_files(
+        "x", str(tmp_path / "one.txt"), output_mode="count", head_limit=0
+    ) == ("\n[... truncated at 0 results]")
+
+
+@pytest.mark.asyncio
+async def test_overlong_line_is_reported_and_kills_rg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单行超过 ``LINE_LIMIT``：报错而不是交回错位输出，且不留孤儿进程。
+
+    （实际参数下到不了这里：content 模式有 ``--max-columns=200`` 兜底。这条守的
+    是「任何逃出读循环的异常都要先收干净进程组」——不清理，rg 会一直占着管道。）
+    """
+    pid_path = _install_fake_rg(
+        tmp_path,
+        monkeypatch,
+        {"op": "stdout", "text": "x" * (rg_module.LINE_LIMIT + 1)},
+        {"op": "sleep", "seconds": 30},
+        pid_file=True,
+    )
+
+    with pytest.raises(ToolError, match="output line exceeded"):
+        await grep_files("x", str(tmp_path))
+
+    _assert_dead(_read_pid(pid_path))
+
+
+@pytest.mark.asyncio
 async def test_blank_output_lines_are_skipped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

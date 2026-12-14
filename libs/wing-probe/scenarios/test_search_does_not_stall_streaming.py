@@ -45,8 +45,9 @@ CORPUS_FILES = 1000
 CORPUS_LINE = "lorem ipsum dolor sit amet consectetur adipiscing elit\n"
 CORPUS_REPEATS = (16 * 1024) // len(CORPUS_LINE)
 
-#: B 的流：4 字符一帧、2 ms 一帧 → 500 帧 ≈ 1 s 的流（够盖住对照窗 + Grep 窗口）。
-STREAM_TEXT = "x" * 2000
+#: B 的流：4 字符一帧、2 ms 一帧 → 600 帧 ≈ 1.2 s 的流（够盖住对照窗 + Grep 窗口，
+#: 且窗口结束时流仍在跑——夹具自检会核对这一点）。
+STREAM_TEXT = "x" * 2400
 STREAM_CHUNK = 4
 STREAM_DELAY = 0.002
 
@@ -130,6 +131,14 @@ async def test_grep_window_keeps_another_session_streaming(probe: Probe) -> None
     inside = _texts_between(streamer, start, end)
     control = _texts_between(streamer, start - window, start)
 
+    # 夹具自检一：流在窗口**之后**还在跑。窗口里的 0 帧必须归因于 Grep 而不是
+    # 「流早停了」——否则窗口被调度拖晚时 inside 会被低估、control 却仍由流撑满。
+    texts = streamer.watch.events("text")
+    assert texts and _ts(texts[-1]) >= end, (
+        "夹具自检失败：B 的流在 Grep 窗口结束前就停了"
+        f"（最后一帧比窗口终点早 {(_ts(texts[-1]) - end).total_seconds() * 1000:.1f} ms）"
+    )
+    # 夹具自检二：等长对照窗不是空的。
     assert control >= 1, (
         "夹具自检失败：等长对照窗内一帧 text 都没有（B 的流没跑起来）——"
         f"Grep 窗口 {window.total_seconds() * 1000:.1f} ms"

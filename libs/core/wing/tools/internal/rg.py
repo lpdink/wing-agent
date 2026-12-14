@@ -4,8 +4,11 @@
 **必须异步流式**：Grep / Glob 是 ``async def`` 工具，而单进程单事件循环是全部会话
 共用的。同步的 ``subprocess.run`` 会把整个网关按住（一次 Grep 期间别的会话的
 token 流、Esc / interrupt、HTTP 全部停摆），``communicate()`` 式的全量捕获又会把
-ripgrep 的全部输出读进内存（语料多大就吃多大）。这里改成逐行读 + 有界 + 可取消，
-内存与「模型真正拿到的行数」成正比。
+ripgrep 的全部输出读进内存（语料多大就吃多大）。
+
+这里改成逐行读 + 有界 + 可取消：Grep 传 ``max_lines=head_limit``，内存与「模型
+真正拿到的行数」成正比；Glob（``max_lines=None``）要的就是全部命中文件名，行数由
+命中的文件数决定，仍然不再把整份 stdout 缓冲进内存。
 """
 
 import asyncio
@@ -22,8 +25,10 @@ RG_TIMEOUT = 60.0
 STDERR_LIMIT = 64 * 1024
 
 #: ``asyncio.StreamReader.readline()`` 的行长上限。默认 64 KiB 太紧——超长行会抛
-#: ``ValueError``。content 模式的行被 ``--max-columns=200`` 截到 ~230 字符，其它
-#: 模式的行是路径，1 MiB 有几百倍余量。
+#: ``ValueError``。实际输出远小于它：content 模式带 ``--max-columns=200``，ripgrep
+#: 把超长的**匹配行**和**上下文行**都换成占位串（实测：``[Omitted long matching
+#: line]`` / ``[Omitted long context line]``），行里剩下的只有路径 + 行号；其它模式
+#: 的行是路径或计数。1 MiB 对路径长度上限（PATH_MAX 4 KiB）也有 250× 余量。
 LINE_LIMIT = 1 << 20
 
 
@@ -48,6 +53,9 @@ async def run_rg(
     到顶就杀进程（等价于 shell 里的 ``rg … | head -N``）：不再为后面用不到的
     输出把整棵树扫完。超时与取消都 SIGKILL 整个进程组——读流期间的每个 ``await``
     都是事件循环的让出点，所以其他会话照常跑，Esc 也能真的打断搜索。
+
+    **任何**离开本函数的路径（超时 / 取消 / 读流或收尾期间的异常）都先收干净
+    进程组再往外抛：留下仍在跑的 rg 会一直占着管道，是收不回来的孤儿。
     """
     try:
         process = await asyncio.create_subprocess_exec(
@@ -64,35 +72,45 @@ async def run_rg(
         raise ToolError("ripgrep (rg) not found. Please install ripgrep.") from None
 
     stdout, stderr = process.stdout, process.stderr
-    assert stdout is not None and stderr is not None  # PIPE 已指定，读流必存在
+    if stdout is None or stderr is None:  # PIPE 已指定，读流必存在（防御性判空）
+        kill_process_group(process)
+        raise ToolError("ripgrep: subprocess pipes are unavailable")
     tail_task = asyncio.create_task(_read_tail(stderr, STDERR_LIMIT))
 
     lines: list[str] = []
     truncated = False
     try:
-        async with asyncio.timeout(RG_TIMEOUT):
-            while raw := await stdout.readline():
-                line = raw.decode("utf-8", errors="replace").rstrip("\n")
-                if not line:
-                    continue
-                if max_lines is not None and len(lines) >= max_lines:
-                    truncated = True
-                    break
-                lines.append(line)
-    except TimeoutError:
-        await _abort(process, tail_task)
-        raise ToolError("ripgrep command timed out") from None
-    except asyncio.CancelledError:
+        try:
+            async with asyncio.timeout(RG_TIMEOUT):
+                while raw := await stdout.readline():
+                    line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                    if not line:
+                        continue
+                    if max_lines is not None and len(lines) >= max_lines:
+                        truncated = True
+                        break
+                    lines.append(line)
+        except TimeoutError:
+            raise ToolError("ripgrep command timed out") from None
+        except ValueError:
+            # 单行超过 LINE_LIMIT：``readline()`` 清掉缓冲并抛，后面的字节已经不是
+            # 完整的行了。宁可报错也不交回一份错位的输出（实际参数下到不了这里，
+            # 依据见 LINE_LIMIT）。
+            raise ToolError(
+                f"ripgrep output line exceeded {LINE_LIMIT} bytes"
+            ) from None
+
+        if truncated:
+            kill_process_group(process)
+        await process.wait()
+        stderr_text = await tail_task
+    except BaseException:  # 取消（CancelledError）或上面任何一个异常
         await _abort(process, tail_task)
         raise
-
-    if truncated:
-        kill_process_group(process)
-    await process.wait()
     return RgRun(
         lines=lines,
         truncated=truncated,
-        stderr=await tail_task,
+        stderr=stderr_text,
         returncode=None if truncated else process.returncode,
     )
 
@@ -100,7 +118,7 @@ async def run_rg(
 async def _abort(
     process: asyncio.subprocess.Process, tail_task: asyncio.Task[str]
 ) -> None:
-    """超时 / 取消的中止路径：杀掉整个进程组、收尸、把 stderr 读取任务收干净。
+    """统一清理路径：杀掉整个进程组、收尸、把 stderr 读取任务收干净。
 
     不收 ``tail_task`` 会留下 pending task（事件循环关闭时报 "Task was destroyed
     but it is pending"）；进程组已死，stderr 立刻 EOF，所以这里不会挂住。

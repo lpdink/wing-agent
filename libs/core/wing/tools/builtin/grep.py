@@ -83,7 +83,7 @@ async def grep_files(
     if code == 2 and "regex" in stderr.lower():
         raise ToolError(f"grep: invalid regex: {stderr.strip()}")
 
-    if code == 1 or not run.lines:
+    if code == 1 or (not run.lines and not run.truncated):
         return "grep: no matches found"
 
     # 提前终止（code is None）读满 head_limit 就杀了 rg，拿不到退出码：这时只按
@@ -93,6 +93,10 @@ async def grep_files(
         raise ToolError(f"grep: error: {stderr.strip()}")
 
     lines = run.lines
+    if not lines:
+        # 只可能是 head_limit <= 0：rg 有命中、但一条也不要。仍然是「有结果、被
+        # 截断」，不是 no matches——与改造前的回执一致（下同）。
+        return f"\n[... truncated at {head_limit} results]"
 
     # For single file search, rg outputs "line:content" without filename
     # We need to add filename for consistency
