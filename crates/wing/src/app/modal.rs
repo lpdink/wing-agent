@@ -96,7 +96,7 @@ pub(super) enum KeyRoute {
     AskPanel,
     /// The `/model` picker owns the key.
     ModelPicker,
-    /// Escape — the app's own ladder (popup → draft → interrupt).
+    /// Escape — the app's own ladder (popup → `/btw` card → draft → interrupt).
     EscLadder,
     /// Command popup navigation (`Up` / `Down` / `Tab` / `Enter`); keys the
     /// popup does not consume go on to the composer.
@@ -648,9 +648,9 @@ impl App {
 
     /// Escape ladder: popup → `/btw` card → clear the draft → interrupt.
     ///
-    /// 卡片的优先级**取决于主 turn**：turn 在飞时 Esc 的意图是"停下"（卡片是被动观察面，
-    /// 保留），turn 空闲时卡片是最近出现的那个面，先关它 —— 而且**不发 InterruptSession**
-    /// （那会把还在飞的 aside 一起取消，而"关卡片"只是隐藏）。
+    /// 卡片的这一级**不取决于主 turn**：只要卡片可见，Esc 先关它（只隐藏，不发
+    /// `InterruptSession` —— 那会把还在飞的旁路一起取消，也不是用户按 Esc 时想做的
+    /// 事）。turn 在飞时想打断，再按一次就是了（那时已经没有卡片）。
     ///
     /// 判据只有一份：[`App::esc_closes_aside`]。
     ///

@@ -1001,7 +1001,6 @@ impl App {
                     frame.buffer_mut(),
                     crate::ui::input_area::chrome::card_area(rect),
                     lines,
-                    self.esc_closes_aside(),
                     &palette,
                 );
             }

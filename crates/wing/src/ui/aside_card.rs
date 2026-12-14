@@ -254,29 +254,14 @@ pub fn fits(width: u16) -> bool {
 }
 
 /// 画卡片：标题行、左右两条竖边、尾部对齐的正文（tail-follow）。
-///
-/// `esc_closes` 决定标题里的提示：主 turn 空闲时 `Esc` 关卡片，在飞时它先打断
-/// turn（卡片留着）—— 提示必须跟着这个事实走，否则旗舰场景（飞行中提问）的标题
-/// 是一条假承诺。
-pub fn render(
-    buf: &mut Buffer,
-    area: Rect,
-    lines: &[Line<'static>],
-    esc_closes: bool,
-    palette: &ThemePalette,
-) {
+pub fn render(buf: &mut Buffer, area: Rect, lines: &[Line<'static>], palette: &ThemePalette) {
     if !fits(area.width) || area.height == 0 {
         return;
     }
     let ink = Style::default().fg(palette.tool_result);
 
     // 标题行（上边框）：`╭─ BTW ─ Esc close ─…─╮`。
-    buf.set_line(
-        area.x,
-        area.y,
-        &title_row(area.width, esc_closes, palette),
-        area.width,
-    );
+    buf.set_line(area.x, area.y, &title_row(area.width, palette), area.width);
 
     // 左右两条竖边（没有下边框：卡片与输入卡连成一个整体）。
     let bottom = area.bottom();
@@ -295,7 +280,10 @@ pub fn render(
 }
 
 /// 标题行：`BTW` 强调色、提示 dim、边框与填充用卡片墨。
-fn title_row(width: u16, esc_closes: bool, palette: &ThemePalette) -> Line<'static> {
+///
+/// 提示恒为 `Esc close`：有卡片时 Esc 先关卡片，与主 turn 是否在飞无关
+/// （阶梯在 `app::modal`）。
+fn title_row(width: u16, palette: &ThemePalette) -> Line<'static> {
     let ink = Style::default().fg(palette.tool_result);
     let hint = Style::default().fg(palette.dim);
     let brand = Style::default().fg(palette.accent);
@@ -305,16 +293,11 @@ fn title_row(width: u16, esc_closes: bool, palette: &ThemePalette) -> Line<'stat
         Span::styled(" BTW ", brand),
     ];
     // `─` + 提示 + `╭─` + ` BTW ` + 右角：窄卡片放不下时整块丢掉，只留 ` BTW `。
-    let hint_text = if esc_closes {
-        " Esc close "
-    } else {
-        // turn 在飞：Esc 先打断它，卡片留着（Esc 阶梯在 `app::modal`）。
-        " Esc interrupt "
-    };
+    const HINT: &str = " Esc close ";
     const FIXED: usize = 2 + 5 + 1; // `╭─` + ` BTW ` + 右角
-    if (width as usize) >= FIXED + 1 + hint_text.len() {
+    if (width as usize) >= FIXED + 1 + HINT.len() {
         spans.push(Span::styled("─", ink));
-        spans.push(Span::styled(hint_text, hint));
+        spans.push(Span::styled(HINT, hint));
     }
     let used: usize = spans.iter().map(Span::width).sum::<usize>() + 1; // + 右角
     let fill = (width as usize).saturating_sub(used);
@@ -381,25 +364,25 @@ mod tests {
 
     #[test]
     fn the_title_row_states_the_brand_and_the_escape() {
-        let row = text_of(&title_row(60, true, &palette()));
+        let row = text_of(&title_row(60, &palette()));
         assert!(row.starts_with("╭─ BTW ─ Esc close "), "{row}");
         assert!(row.ends_with('╮'), "{row}");
         assert_eq!(unicode_width_of(&row), 60, "the border fills its width");
     }
 
-    /// 主 turn 在飞时 Esc 先打断它（卡片留着）——标题不许写一条假承诺。
+    /// 提示恒为 `Esc close`：有卡片时 Esc 先关卡片，`Esc interrupt` 这一档不存在
+    /// （与主 turn 是否在飞无关，阶梯在 `app::modal`）。
     #[test]
-    fn the_hint_follows_what_escape_will_really_do() {
-        let row = text_of(&title_row(60, false, &palette()));
-        assert!(row.contains(" Esc interrupt "), "{row}");
-        assert!(!row.contains("Esc close"), "{row}");
-        assert_eq!(unicode_width_of(&row), 60);
+    fn the_hint_never_promises_an_interrupt() {
+        let row = text_of(&title_row(60, &palette()));
+        assert!(row.contains(" Esc close "), "{row}");
+        assert!(!row.contains("interrupt"), "{row}");
     }
 
     #[test]
     fn a_narrow_card_drops_the_hint_whole() {
         // 12 列：`╭─ BTW ─╮` 放得下，提示放不下 —— 提示整块消失，不留半截。
-        let row = text_of(&title_row(12, true, &palette()));
+        let row = text_of(&title_row(12, &palette()));
         assert!(row.starts_with("╭─ BTW "), "{row}");
         assert!(!row.contains("Esc"), "{row}");
         assert_eq!(unicode_width_of(&row), 12);
@@ -417,7 +400,6 @@ mod tests {
             &mut buf,
             area,
             &card.lines(content_width(area.width), &palette()),
-            true,
             &palette(),
         );
         // 一个格子都没写（早退）。
@@ -595,7 +577,7 @@ mod tests {
         let width = content_width(area.width);
         let lines = card.lines(width, &palette());
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &lines, true, &palette());
+        render(&mut buf, area, &lines, &palette());
 
         // 上边框 + 左右竖边；最后一行没有下边框（与输入卡相连）。
         let row = |y: u16| -> String {

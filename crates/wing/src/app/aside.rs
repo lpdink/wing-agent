@@ -34,10 +34,14 @@ impl App {
             .is_some_and(|card| card.phase == Phase::Running)
     }
 
-    /// 这一帧的 Esc 会不会关卡片：主 turn 在飞时 Esc 的意图是"停下"（先打断 turn，
-    /// 卡片留着），所以关卡片这一级只在 turn 空闲时成立（见 [`super::modal`] 的阶梯）。
+    /// 这一帧的 Esc 会不会关卡片：**有卡片就关**，与主 turn 是否在飞无关（见
+    /// [`super::modal`] 的阶梯：popup → 卡片 → 清草稿 → interrupt）。
+    ///
+    /// 判据只有这一份：`modal` 只调它。关卡片只是隐藏（[`Self::close_aside`]），
+    /// 不发 `InterruptSession` —— 那会把还在飞的旁路一起取消，也不是用户按 Esc 时
+    /// 想做的事（想打断 turn 再按一次，那时已经没有卡片了）。
     pub(super) fn esc_closes_aside(&self) -> bool {
-        self.aside_card().is_some() && !self.turn.working
+        self.aside_card().is_some()
     }
 
     /// 登记一次新旁路：替换旧卡片（只有一条卡片带）。

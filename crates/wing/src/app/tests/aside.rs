@@ -628,22 +628,37 @@ fn test_esc_closes_the_card_without_interrupting() {
     assert!(app.toast.is_none(), "关卡片不需要解释");
 }
 
-/// 主 turn 在飞时 Esc 仍是 interrupt —— 卡片作为被动观察面留着。
+/// 主 turn 在飞 + 有卡片：**第一次** Esc 只关卡片（不打断 turn），**第二次** Esc
+/// （没有卡片了）才走原阶梯打断。
+///
+/// 有卡片就先关卡，与 turn 是否在飞无关——用户只是顺带问一句，Esc 想把卡片收掉
+/// 继续看活跃轨迹，不是要把 turn 停掉。
 #[test]
-fn test_esc_still_interrupts_while_the_turn_runs() {
+fn test_esc_closes_the_card_before_interrupting_a_running_turn() {
     let mut app = app_with_running_turn();
     app.clear_welcome();
     assert!(app.try_frontend_command("/btw what is this?"));
     app.drain_intents();
 
     app.handle_key(key(KeyCode::Esc));
+    assert!(app.aside_card().is_none(), "有卡片：Esc 先关卡片");
+    assert!(
+        !app.drain_intents()
+            .iter()
+            .any(|intent| matches!(intent, AppIntent::InterruptSession)),
+        "关卡片不许顺手打断在飞的 turn"
+    );
+    assert!(app.turn.working, "turn 仍在跑");
+    assert!(app.toast.is_none(), "关卡片不需要解释");
+
+    // 没有卡片了：这一次 Esc 才走原阶梯（清草稿 → interrupt）。
+    app.handle_key(key(KeyCode::Esc));
     assert!(
         app.drain_intents()
             .iter()
             .any(|intent| matches!(intent, AppIntent::InterruptSession)),
-        "turn 在飞：Esc 先打断 turn"
+        "无卡片的 Esc 才打断 turn"
     );
-    assert!(app.aside_card().is_some(), "卡片保留");
 }
 
 /// 卡片的优先级高于草稿：有卡片时 Esc 先关卡片（草稿原样留着）。
@@ -654,6 +669,21 @@ fn test_esc_closes_the_card_before_clearing_the_draft() {
     app.handle_key(key(KeyCode::Esc));
     assert!(app.aside_card().is_none());
     assert_eq!(app.input.text(), "half typed", "草稿没被动");
+}
+
+/// 阶梯顺序不变：popup 仍排在卡片之前（第一次 Esc 关弹层，卡片留着）。
+#[test]
+fn test_esc_closes_the_popup_before_the_card() {
+    let mut app = app_with_aside("why?");
+    open_session_popup(&mut app, 3);
+    assert!(app.popup.active.is_active(), "the popup is on screen");
+
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.popup.active.is_active(), "弹层先关");
+    assert!(app.aside_card().is_some(), "卡片留着");
+
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.aside_card().is_none(), "第二次 Esc 才关卡片");
 }
 
 // ── /btw 的落地（`dispatch_aside`）──
@@ -917,4 +947,19 @@ fn test_a_tiny_terminal_drops_the_card_instead_of_overflowing() {
     let band = app.geometry.chat_band();
     let composer = app.geometry.composer_rect();
     assert_eq!(composer.y, band.bottom(), "卡片整块让位");
+}
+
+/// 标题的提示恒为 `Esc close`：主 turn 在飞也一样（有卡片就先关卡片），
+/// `Esc interrupt` 这一档在卡片上不存在。
+#[test]
+fn test_the_card_title_says_escape_closes_even_while_the_turn_runs() {
+    let mut app = app_with_running_turn();
+    app.clear_welcome();
+    assert!(app.try_frontend_command("/btw what is this?"));
+    app.drain_intents();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("Esc close"), "{text}");
+    assert!(!text.contains("Esc interrupt"), "{text}");
 }
