@@ -6,7 +6,7 @@ from pathlib import Path
 from wing.agent import ToolContext
 from wing.schema import ToolError
 from wing.tool_registry import tool_registry
-from wing.tools.internal.rg import _run_rg
+from wing.tools.internal.rg import run_rg
 from wing.tools.internal.utils import resolve_path
 
 
@@ -77,18 +77,22 @@ async def grep_files(
 
     args.extend(["-e", pattern, target])
 
-    stdout, stderr, code = _run_rg(args, cwd=work_dir)
+    run = await run_rg(args, work_dir, max_lines=head_limit)
+    stderr, code = run.stderr, run.returncode
 
     if code == 2 and "regex" in stderr.lower():
         raise ToolError(f"grep: invalid regex: {stderr.strip()}")
 
-    if code == 1 or not stdout.strip():
+    if code == 1 or not run.lines:
         return "grep: no matches found"
 
-    if code != 0:
+    # 提前终止（code is None）读满 head_limit 就杀了 rg，拿不到退出码：这时只按
+    # 已经读到的 stderr 判错——rg 在被打断前报过的错（不可读目录等）仍然上报；
+    # 错误发生在截断之后就不再上报（等价 `rg … | head -100`，见 PR 的取舍说明）。
+    if code not in (0, None) or (run.truncated and stderr.strip()):
         raise ToolError(f"grep: error: {stderr.strip()}")
 
-    lines = stdout.strip().split("\n")
+    lines = run.lines
 
     # For single file search, rg outputs "line:content" without filename
     # We need to add filename for consistency
@@ -113,7 +117,7 @@ async def grep_files(
         else:
             lines = [strip_prefix(line) for line in lines]
 
-    if len(lines) > head_limit:
+    if run.truncated:
         return (
             "\n".join(lines[:head_limit]) + f"\n[... truncated at {head_limit} results]"
         )

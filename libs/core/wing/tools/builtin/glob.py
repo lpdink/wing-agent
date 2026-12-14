@@ -1,12 +1,13 @@
 # wing/tools/builtin/glob.py
 """Glob tool: file pattern matching (ripgrep)."""
 
+import asyncio
 from pathlib import Path
 
 from wing.agent import ToolContext
 from wing.schema import ToolError
 from wing.tool_registry import tool_registry
-from wing.tools.internal.rg import _run_rg
+from wing.tools.internal.rg import run_rg
 from wing.tools.internal.utils import resolve_path
 
 
@@ -39,21 +40,17 @@ async def glob_files(
     if not respect_gitignore:
         args.append("--no-ignore")
 
-    stdout, stderr, code = _run_rg(args, cwd=base)
+    run = await run_rg(args, cwd=base)
 
-    if code != 0 or not stdout.strip():
+    if run.returncode != 0 or not run.lines:
         return "glob: no matches found"
 
-    files = [f for f in stdout.strip().split("\n") if f]
-
     try:
-        files_with_mtime = [
-            (f, (base / f).stat().st_mtime) for f in files if (base / f).is_file()
-        ]
-        files_with_mtime.sort(key=lambda x: x[1], reverse=True)
-        files = [f[0] for f in files_with_mtime]
+        # 每个命中文件一次 stat() + 排序：两万个文件是 ~100 ms 的事件循环占用，
+        # 整笔搬进工作线程（不是文件 I/O 的时间长短问题，是不占住循环）。
+        files = await asyncio.to_thread(_newest_first, run.lines, base)
     except OSError:
-        pass
+        files = run.lines
 
     max_results = 100
     if len(files) > max_results:
@@ -63,3 +60,16 @@ async def glob_files(
         )
 
     return "\n".join(files)
+
+
+def _newest_first(files: list[str], base: Path) -> list[str]:
+    """按 mtime 倒序（新→旧）回来；非常规文件（目录 / 消失的条目）剔除。
+
+    同步的 ``stat()``，调用方经 ``asyncio.to_thread`` 跑；任一条目 stat 失败让
+    ``OSError`` 冒出去，由调用方退回未排序的清单。
+    """
+    files_with_mtime = [
+        (f, (base / f).stat().st_mtime) for f in files if (base / f).is_file()
+    ]
+    files_with_mtime.sort(key=lambda x: x[1], reverse=True)
+    return [f[0] for f in files_with_mtime]
