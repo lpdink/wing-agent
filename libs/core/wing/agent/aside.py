@@ -28,11 +28,13 @@ from wing.aside import (
     ledger_purpose,
 )
 from wing.common.logger import log
+from wing.common.utils import InvalidInputError
 from wing.event import (
     AsideDeltaEvent,
     AsideDoneEvent,
     AsideFailedEvent,
     AsideStartedEvent,
+    NoticeEvent,
 )
 from wing.request_context import reset_request_context, set_request_context
 
@@ -46,6 +48,11 @@ if TYPE_CHECKING:
 
 _CANCEL_WAIT_SECONDS = 5.0
 """取消在飞旁路时的单次有界等待（收口绝不被旁路拖死）。"""
+
+_CANCEL_ATTEMPTS = 3
+"""取消重投次数。单次 ``cancel()`` 可能被吸收（CPython 明言 "we may have to cancel it
+again later"）——与 worker 的收口阶梯同一个理由，见 `wing.agent.core._INTERRUPT_MAX_CANCELS`。
+"""
 
 _INTERRUPTED_MESSAGE = "interrupted"
 
@@ -62,6 +69,7 @@ class AsideChannel:
         model: Callable[[], str],
         provider: Callable[[], "ModelProvider"],
         options: Callable[[], "RequestOptions"],
+        stream: Callable[[], bool],
         closing: Callable[[], bool],
     ) -> None:
         """
@@ -70,8 +78,12 @@ class AsideChannel:
             context_manager: 只用到它的只读面——`snapshot()`（前缀快照）与
                 `observe_cache_call()`（账本归因）。
             sink: 事件出口（旁路事件一律 `persist=False`，走 best-effort 窗口）。
-            model / provider / options: 零参 callable——调用**入口**取一次快照，
+            model / options: 零参 callable——调用**入口**取一次（快照要用它算分段），
                 之后与会话后续变化无关。
+            provider: 零参 callable，在**发起调用前一刻**求值（晚解析纪律：解析 →
+                首次迭代之间不得有 await，reload 换新才不会被误判成"已关闭"）。
+            stream: 主调用是否流式——I1 要求旁路的 stream 与主调用相同，所以它跟着
+                会话走，而不是机制写死。
             closing: 会话是否正在拆解（拆解后受理的旁路无处可去）。
         """
         self._session_id = session_id
@@ -80,6 +92,7 @@ class AsideChannel:
         self._model = model
         self._provider = provider
         self._options = options
+        self._stream = stream
         self._closing = closing
         self._tasks: dict[str, asyncio.Task[AsideResult]] = {}
 
@@ -91,33 +104,31 @@ class AsideChannel:
     async def run(self, spec: AsideSpec, request_id: str | None = None) -> AsideResult:
         """发起一次旁路调用并等待结果。
 
-        入口同步取 `options / snapshot / provider / model`（无 await）——快照是冻结
-        的：之后主链怎么变都与本次调用无关。
+        入口同步取 `options / snapshot / model`（无 await）——快照是冻结的：之后主链
+        怎么变都与本次调用无关。provider 与 stream 在子任务里、**紧贴发起调用**求值
+        （晚解析纪律，见 `_run`）。
 
         Raises:
             AsideInterrupted: 子任务被外部取消（interrupt / shutdown）。
             AsideError: 上游失败 / 空响应 / 流未闭合（调用方映射 500）。
             SessionBusyError: 会话正在拆解。
+            InvalidInputError: ``request_id`` 与另一条在飞旁路相同（身份冲突 → 400）。
         """
         if self._closing():
             from wing.agent.core import SessionBusyError
 
             raise SessionBusyError("session is shutting down")
         aside_id = request_id or uuid.uuid4().hex
+        if aside_id in self._tasks:
+            # 同一个 id 不能代表两条在飞请求：覆盖登记会让前一条脱离取消面
+            # （`cancel_all` / 逐出海枯），它的答案也没人认领。
+            raise InvalidInputError("request_id already in flight for an aside")
         options = self._options()
         snapshot = self._cm.snapshot(options)
         model = self._model()
-        provider = self._provider()
 
         task = asyncio.create_task(
-            self._run(
-                aside_id,
-                snapshot,
-                spec,
-                options=options,
-                model=model,
-                provider=provider,
-            )
+            self._run(aside_id, snapshot, spec, options=options, model=model)
         )
         self._tasks[aside_id] = task
         task.add_done_callback(lambda done: self._forget(aside_id, done))
@@ -135,22 +146,45 @@ class AsideChannel:
     async def cancel_all(self) -> None:
         """取消全部在飞旁路（interrupt / shutdown 的收口点）。
 
-        有界等待（≤ ``_CANCEL_WAIT_SECONDS``）：超时只打 WARNING 就放手——收口绝不
-        因为旁路不响应而无限期持锁 / 阻塞拆解。被取消的那一侧会自行发
-        `aside_failed(message="interrupted")`。
+        与 worker / 手动压缩同款的**取消阶梯**：单次 `cancel()` 可能被吸收，所以重投
+        到 task 真的终局；每轮等待都有界（``_CANCEL_WAIT_SECONDS`` ×
+        ``_CANCEL_ATTEMPTS`` 封顶）。被取消的那一侧自行发
+        `aside_failed(message="interrupted")`（模型调用已完成的那一侧改为正常返回 +
+        `aside_done`——答案已经在手里，不该丢）。
+
+        阶梯耗尽仍有 task 在跑时不阻塞收口，但**不留静默**：打 WARNING 并广播一条
+        warning 级 `notice`（会话作用域）。此时 `running` 仍为 True——那是诚实状态
+        （真的还有一次模型调用在飞），逐出因此继续被钉住，由用户可见的信号解释原因。
         """
-        tasks = [task for task in self._tasks.values() if not task.done()]
-        if not tasks:
-            return
-        for task in tasks:
-            task.cancel()
-        done, pending = await asyncio.wait(tasks, timeout=_CANCEL_WAIT_SECONDS)
-        if pending:
-            log.warning(
-                f"aside: {len(pending)} task(s) still running "
-                f"{_CANCEL_WAIT_SECONDS:g}s after cancel "
-                f"(session={self._session_id}); leaving them behind"
+        pending: set[asyncio.Task[AsideResult]] = set()
+        for attempt in range(1, _CANCEL_ATTEMPTS + 1):
+            tasks = [task for task in self._tasks.values() if not task.done()]
+            if not tasks:
+                return
+            for task in tasks:
+                task.cancel()
+            _, pending = await asyncio.wait(tasks, timeout=_CANCEL_WAIT_SECONDS)
+            if not pending:
+                return
+            if attempt < _CANCEL_ATTEMPTS:
+                log.warning(
+                    f"aside: {len(pending)} task(s) still running "
+                    f"{_CANCEL_WAIT_SECONDS:g}s after cancel #{attempt}; "
+                    f"cancelling again (session={self._session_id})"
+                )
+        log.warning(
+            f"aside: {len(pending)} task(s) survived {_CANCEL_ATTEMPTS} cancels "
+            f"(session={self._session_id}); leaving them behind"
+        )
+        self._emit(
+            NoticeEvent(
+                level="warning",
+                message=(
+                    "旁路调用未在取消阶梯内终止（保留在飞）：会话在它结束前不可逐出；"
+                    "如卡住可再次打断"
+                ),
             )
+        )
 
     # ── 内部 ────────────────────────────────────────────────
 
@@ -178,12 +212,20 @@ class AsideChannel:
         *,
         options: "RequestOptions",
         model: str,
-        provider: "ModelProvider",
     ) -> AsideResult:
-        """旁路本体（独立 task：interrupt / shutdown 取消的是它，不是调用方协程）。"""
+        """旁路本体（独立 task：interrupt / shutdown 取消的是它，不是调用方协程）。
+
+        事件面恰好一条终局：模型调用没跑完 → `aside_failed`；跑完了 → `aside_done`
+        （即使此刻被取消——答案已经在手里，账本写不完不该让它消失）。
+
+        provider / stream 在**紧贴发起调用**处求值：晚解析纪律（与 `react_loop.py`
+        的同一条约束）——「解析 → 首次迭代」之间没有 await，reload 换新不会被误判成
+        "实例已关闭"。
+        """
         token = set_request_context(request_id=aside_id, session_id=self._session_id)
         try:
             self._emit(AsideStartedEvent(purpose=spec.purpose))
+            provider = self._provider()
             try:
                 result = await AsideRunner().run(
                     snapshot,
@@ -191,6 +233,7 @@ class AsideChannel:
                     model=model,
                     provider=provider,
                     options=options,
+                    stream=self._stream(),
                     on_text=lambda text: self._emit(
                         AsideDeltaEvent(purpose=spec.purpose, content=text)
                     ),
@@ -208,12 +251,10 @@ class AsideChannel:
                 )
                 raise
 
-            result = replace(
-                result,
-                cache=await self._record_cache_call(
-                    result, spec.purpose, options.cache_probe
-                ),
-            )
+            # 模型调用已经完成。从这里起取消只切断账本等待（线程池里的 SQLite）：
+            # 答案已在手里，丢掉它就成了"静默空答案"。
+            cache = await self._record_cache_call_safely(result, spec, options)
+            result = replace(result, cache=cache)
             self._emit(
                 AsideDoneEvent(
                     purpose=result.purpose,
@@ -238,6 +279,27 @@ class AsideChannel:
         finally:
             reset_request_context(token)
 
+    async def _record_cache_call_safely(
+        self, result: AsideResult, spec: AsideSpec, options: "RequestOptions"
+    ) -> "CacheObservation | None":
+        """账本归因（best-effort）：被取消时放弃这笔记录，**不**放弃已经拿到的答案。
+
+        这是一个真实的 await 点（线程池里的 SQLite）。interrupt / shutdown 的取消
+        正好落在这里时，若让它穿出去，事件面就会停在 `aside_started` + 若干
+        `aside_delta`——一条永不终结的侧问卡片。答案已经拿到，取消只该让它少一行诊断
+        账，不该让它变成失败。
+        """
+        try:
+            return await self._record_cache_call(
+                result, spec.purpose, options.cache_probe
+            )
+        except asyncio.CancelledError:
+            log.info(
+                f"aside: cache ledger write cancelled "
+                f"(session={self._session_id}); answer kept, attribution dropped"
+            )
+            return None
+
     async def _record_cache_call(
         self, result: AsideResult, purpose: str, probe: CacheProbe | None
     ) -> "CacheObservation | None":
@@ -257,7 +319,8 @@ class AsideChannel:
 
     def _emit(self, event: "WingEvent") -> None:
         """旁路事件统一发射口：best-effort（上报面不得掀翻调用）。"""
-        event.session_id = self._session_id
+        if event.session_id is None:
+            event.session_id = self._session_id
         with self._sink.best_effort():
             self._sink.emit(event)
 

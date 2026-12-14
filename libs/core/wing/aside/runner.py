@@ -38,6 +38,7 @@ class AsideRunner:
         model: str,
         provider: ModelProvider,
         options: "RequestOptions | None" = None,
+        stream: bool = True,
         on_text: Callable[[str], None] | None = None,
     ) -> AsideResult:
         """发起一次流式调用并组装结果。
@@ -46,10 +47,14 @@ class AsideRunner:
           （那是前缀身份的一部分，删工具 = 碎缓存）；工具调用永不执行。
         - 正文以最终 chunk 的权威 `content_blocks` 为准；正文增量只喂 ``on_text``
           （卡片观感），不参与结果组装。
+        - `stop_reason` 任一带非 None 的帧都取值、usage 取最后一个非零帧——与主路径
+          同一条协议知识（出处见 `react_loop._call_llm` 的流消费注释）。
         - 无权威块数组 → :class:`AsideProtocolError`；正文为空 → :class:`AsideEmpty`
           （只有工具调用时文案点名被尝试的工具）。
 
         Args:
+            stream: 是否流式——必须与主调用一致（I1 把 ``stream`` 列进"必须相同"的
+                集合，所以它由调用方按会话事实传入，机制不写死）。
             on_text: 正文增量回调（``aside_delta``）。只流正文，不流 reasoning。
         """
         call_options = (
@@ -66,7 +71,7 @@ class AsideRunner:
             messages=snapshot.extend(spec.tail),
             model=model,
             tools=list(snapshot.tools),
-            stream=True,
+            stream=stream,
             options=call_options,
         ):
             if chunk.content:

@@ -121,6 +121,7 @@ class WingAgent:
         self._provider_name = provider_name
         self.context_manager = context_manager
         self.stream = stream
+        """主调用是否流式（I1：旁路必须与主调用相同，所以它是会话事实而不是机制常量）。"""
         self._media = media
         """会话媒体读写窄接口（工具写图 / provider 序列化读图）。
 
@@ -189,6 +190,7 @@ class WingAgent:
             model=lambda: self.model,
             provider=lambda: self.model_provider,
             options=self.request_options,
+            stream=lambda: self.stream,
             closing=lambda: self._closing,
         )
         self._worker = self._spawn_worker()
@@ -711,9 +713,7 @@ class WingAgent:
         ]
         # 手动压缩是会话级独占操作（持有 inbox 取出口闸门）：积压已在入口清掉（不把
         # 锁/取消等待期间新到的消息一起吞掉），这里再收掉在飞的压缩。取消不写链。
-        # 旁路调用同理：Esc 打断主 turn 时不留悬空的旁路请求（有界等待，不阻塞收口）。
         await self._cancel_compaction()
-        await self._aside.cancel_all()
 
         rebuilt = False
         async with self._interrupt_lock:
@@ -740,6 +740,10 @@ class WingAgent:
                 rebuilt = self._worker is not old
             else:
                 self._arm_worker_renewal(old)
+        # 旁路调用同理要收口（Esc 打断主 turn 时不留悬空的旁路请求），但排在主 turn
+        # 的取消阶梯**之后**：旁路不持有任何闸门，没有顺序要求；用户的 Esc 意图是
+        # "停下主 turn"，不该先为旁路多等一轮有界取消。
+        await self._aside.cancel_all()
         log.info(
             f"Agent interrupt complete: session={self.session_id} "
             f"worker_stopped={stopped} consumer_rebuilt={rebuilt} "

@@ -2,7 +2,7 @@
 import asyncio
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -375,7 +375,7 @@ class ContextManager:
         self,
         options: "RequestOptions | None" = None,
         *,
-        window: list[Message] | None = None,
+        window: Sequence[Message] | None = None,
         cache_parts: tuple[CachePart, ...] | None = None,
     ) -> RequestSnapshot:
         """请求前缀的冻结快照——**同步、只读**（唯一构造点）。
@@ -386,6 +386,10 @@ class ContextManager:
         不触发压缩、不应用 pending compact、不写链——旁路永远看「已提交的窗口」；
         下一次主调用若会先应用压缩，那是主调用的事。同一个 tick 内取完所有字段
         （无 await），因此拿到的是一致快照。
+
+        已知的第二处前缀拼装：压缩请求（`Compactor.do_compact` 的 `full_context`）
+        自己拼 `system + 区间`，因为它要的是**子前缀**。将来接入旁路机制时改成
+        「取本快照再截断到某个 uuid」，那时它才会进入这条唯一的构造点。
 
         Args:
             options: 会话级调用参数；探针关闭（或 None）时 `cache_parts` 为空元组

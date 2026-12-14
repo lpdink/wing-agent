@@ -141,7 +141,7 @@ def _optional_text(value: Any) -> str | None:
 
 
 class CacheStore:
-    """按会话读写调用窗口与最近一次调用的分段快照。"""
+    """按会话读写调用窗口与「承载会话前缀的那次调用」（`cache_head`）的分段快照。"""
 
     def __init__(self, session_id: str, database: Database | None = None) -> None:
         self._session_id = session_id
@@ -168,9 +168,10 @@ class CacheStore:
     def recent(self, limit: int) -> list[CacheCall]:
         """最近 `limit` 条调用，**新→旧**（账本的完整事实面）。
 
-        记账要的就是这一份：最近一条（分叉的对照侧）+ 参照候选（`prompt > 0` 的行，
-        判「段列表是不是本次的前缀」由调用方做）。会话的行数上界是 `MAX_CALLS`，
-        所以「整份读」在这个设计里最多几百行小表数据。
+        记账要的就是这一份：参照候选（`prompt > 0` 的行，判「段列表是不是本次的
+        前缀」由调用方做）+ 分叉对照的候选（按 `cache_head` 的指纹挑，见
+        `CacheLedger._chain_tip`）。会话的行数上界是 `MAX_CALLS`，所以「整份读」在
+        这个设计里最多几百行小表数据。
         """
         rows = self.database().query(_RECENT, (self._session_id, limit))
         return [call for call in map(_call, rows) if call is not None]

@@ -612,7 +612,10 @@ class CacheForkRow(BaseModel):
         default=None, description="≈ 丢失的 prompt token（估算；无参照 → null）"
     )
     segments_affected: int = Field(
-        description="最近一条调用（分叉的对照侧）fork 点之后的段数（len(C) - k）"
+        description=(
+            "对照侧（`cache_head` 对应的那条链上调用）fork 点之后的段数"
+            "（len(对照侧) - k）"
+        )
     )
     verdict: str = Field(description="该次调用的缓存判定")
     detail: CacheForkDetail = Field(
@@ -625,7 +628,13 @@ class CacheCallRow(BaseModel):
 
     ts: str = Field(description="调用时刻（本地 naive ISO，毫秒）")
     model: str = Field(default="", description="模型名")
-    purpose: str = Field(default="", description="main | compact")
+    purpose: str = Field(
+        default="",
+        description=(
+            "调用种类：main | compact | aside:<purpose>（旁路调用是请求链的叶子，"
+            "记一行诊断账但不推进 cache_head）"
+        ),
+    )
     prompt: int = Field(default=0, description="prompt_tokens（provider 报告）")
     cached: int = Field(default=0, description="cached_tokens（provider 报告）")
     expected: int | None = Field(
