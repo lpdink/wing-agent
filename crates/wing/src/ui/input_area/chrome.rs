@@ -167,22 +167,6 @@ pub(super) struct CardLook {
     pub connected: bool,
 }
 
-impl CardLook {
-    /// A standalone card wearing `focus`.
-    pub(super) fn new(focus: Focus) -> Self {
-        Self {
-            focus,
-            connected: false,
-        }
-    }
-
-    /// The same look with a `/btw` card directly above.
-    pub(super) fn connected_above(mut self) -> Self {
-        self.connected = true;
-        self
-    }
-}
-
 /// The card's three faces: what the keyboard is doing with it, and whether
 /// anything is waiting there. Orthogonal to a turn running — a card can be
 /// `Empty` while the agent is busy (the rail then belongs to the spinner).
@@ -291,7 +275,6 @@ impl MetaRail<'_> {
 /// Paint the card's frame: the four borders and the two rails. The text rows
 /// are left blank for the widget's own pass — the draft keeps the terminal's
 /// background, like every other line of the UI.
-///
 pub(super) fn paint(
     buf: &mut Buffer,
     area: Rect,
@@ -656,7 +639,10 @@ mod tests {
             Chrome::of(area),
             None,
             &meta,
-            CardLook::new(Focus::Draft),
+            CardLook {
+                focus: Focus::Draft,
+                connected: false,
+            },
             &palette(),
         );
 
@@ -714,7 +700,10 @@ mod tests {
             Chrome::of(area),
             Some(&activity),
             &bare(&usage),
-            CardLook::new(Focus::Empty),
+            CardLook {
+                focus: Focus::Empty,
+                connected: false,
+            },
             &palette(),
         );
         let top = row_text(&buf, 0);
@@ -740,7 +729,10 @@ mod tests {
             Chrome::of(area),
             Some(&activity),
             &bare(&usage),
-            CardLook::new(Focus::Empty),
+            CardLook {
+                focus: Focus::Empty,
+                connected: false,
+            },
             &palette(),
         );
         for y in 0..3 {
@@ -860,7 +852,10 @@ mod tests {
             Chrome::of(area),
             None,
             &bare(&usage),
-            CardLook::new(Focus::Empty).connected_above(),
+            CardLook {
+                focus: Focus::Empty,
+                connected: true,
+            },
             &palette(),
         );
         let top = row_text(&buf, 0);
@@ -883,7 +878,10 @@ mod tests {
             Chrome::of(area),
             None,
             &bare(&usage),
-            CardLook::new(Focus::Empty),
+            CardLook {
+                focus: Focus::Empty,
+                connected: false,
+            },
             &palette(),
         );
         let top = row_text(&buf, 0);
@@ -915,7 +913,10 @@ mod tests {
             Chrome::of(area),
             activity,
             meta,
-            CardLook::new(focus),
+            CardLook {
+                focus,
+                connected: false,
+            },
             palette,
         );
         buf

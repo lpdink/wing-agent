@@ -711,7 +711,13 @@ impl App {
             response,
         } = payload
         {
-            self.aside_done_receipt(&request_id, &response);
+            if !self.aside_done_receipt(&request_id, &response) {
+                // 卡片已关 / 已切会话 / 被快照换掉：结果无处可落，但不能零痕迹。
+                tracing::debug!(
+                    %request_id,
+                    "discarding an aside result whose card is gone"
+                );
+            }
             return;
         }
         if let FetchPayload::AsideFailed {
@@ -719,7 +725,12 @@ impl App {
             message,
         } = payload
         {
-            self.aside_failed_receipt(&request_id, &message);
+            if !self.aside_failed_receipt(&request_id, &message) {
+                tracing::debug!(
+                    %request_id,
+                    "discarding an aside failure whose card is gone"
+                );
+            }
             return;
         }
 

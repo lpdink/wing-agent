@@ -109,17 +109,15 @@ impl ComposerWidget<'_> {
         let focus = Focus::of(self.keyboard_held, has_draft);
 
         // The frame first: the draft is painted into the rows it leaves.
-        let look = CardLook::new(focus);
         chrome::paint(
             buf,
             area,
             chrome,
             self.activity.as_ref(),
             &self.meta,
-            if self.connected_above {
-                look.connected_above()
-            } else {
-                look
+            CardLook {
+                focus,
+                connected: self.connected_above,
             },
             self.palette,
         );

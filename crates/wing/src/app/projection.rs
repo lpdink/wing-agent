@@ -9,7 +9,9 @@
 //! Snapshots target the active subscription. Live events target the displayed session.
 //!
 //! Call directions: the main loop ([`super`]) calls in with every event; projections call out to
-//! [`super::modal`] (ask registration).
+//! [`super::modal`] (ask registration). The `aside_*` family is the one place that delegates its
+//! field unpacking: the card's state machine lives in [`super::aside`], which owns the claim key
+//! (`request_id`) and the terminal-state rules.
 
 use super::App;
 use super::AppIntent;
@@ -767,8 +769,15 @@ impl App {
         } = snapshot;
         let switched = self.adopt_session_identity(session_id);
         self.history_incomplete = false;
-        // 快照是权威的会话视图：旁路卡片不在它的重放材料里（persist=False），
-        // 所以一次完整替换也丢掉卡片 —— 不假装它还在。
+        // 快照是一次完整替换，而旁路卡片不在它的重放材料里（`persist=False`）：一次
+        // sync 就丢掉卡片（不假装它还在）。丢弃要留一条 trace —— 用户可能正等着这张卡
+        // 上的答案，静默消失不可接受。
+        if self.aside_card().is_some() {
+            tracing::debug!(
+                session_id = %self.session_id().unwrap_or_default(),
+                "dropping the aside card on a session snapshot"
+            );
+        }
         self.clear_aside();
 
         // The snapshot states the queue: settle the optimistic sends it covers

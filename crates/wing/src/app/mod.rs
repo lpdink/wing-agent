@@ -455,7 +455,10 @@ impl App {
         now: std::time::Instant,
         composer_rows: &mut VisualRows,
     ) -> Option<(u16, u16)> {
-        if !self.chat.is_empty() || self.welcome.is_none() {
+        // 开屏版式没有旁路卡片带（`frame_layout` 的开屏分支不排它）：只要有一张卡片，
+        // 就按会话版式排 —— 否则 `/clear` 之后（chat 空、welcome 还在）问出的 `/btw`
+        // 会被受理、然后一行都不画（静默死路）。
+        if self.aside_card().is_some() || !self.chat.is_empty() || self.welcome.is_none() {
             return None;
         }
         let rows = match self.splash_probe {
@@ -891,8 +894,14 @@ impl App {
                     card.lines(crate::ui::aside_card::content_width(full_card_w), &palette)
                 })
             };
+            // 画不出来的宽度（< MIN_CARD_WIDTH）就当没有卡片：不占行，也不给输入卡
+            // 画 `├`/`┤`（否则是一块空带 + 一对没有对象的角）。
             let aside_h = aside_lines.as_ref().map_or(0, |lines| {
-                crate::ui::aside_card::height(lines.len(), area.height)
+                if crate::ui::aside_card::fits(full_card_w) {
+                    crate::ui::aside_card::height(lines.len(), area.height)
+                } else {
+                    0
+                }
             });
             let bands = frame_layout(
                 main,
@@ -992,6 +1001,7 @@ impl App {
                     frame.buffer_mut(),
                     crate::ui::input_area::chrome::card_area(rect),
                     lines,
+                    self.esc_closes_aside(),
                     &palette,
                 );
             }

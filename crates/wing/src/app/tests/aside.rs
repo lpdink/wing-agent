@@ -9,6 +9,7 @@ use crate::app::*;
 use crate::protocol::EventMeta;
 use crate::protocol::WingEvent;
 use crate::ui::aside_card::Phase;
+use crate::ui::input_area::SubmitPayload;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
@@ -32,6 +33,26 @@ fn app_with_aside(question: &str) -> App {
     assert!(app.try_frontend_command(&format!("/btw {question}")));
     app.drain_intents();
     app
+}
+
+/// 一条 `aside_done` 事件（最小形态：只有正文；字段全在的形态见
+/// `test_deltas_accumulate_and_done_overwrites`，那里逐字段断言）。
+fn aside_done(request_id: &str, content: &str) -> WingEvent {
+    WingEvent::AsideDone {
+        purpose: "btw".into(),
+        content: content.into(),
+        reasoning_content: None,
+        stop_reason: None,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        tools_ignored: Vec::new(),
+        cache_expected_tokens: None,
+        cache_verdict: String::new(),
+        duration_ms: 0,
+        model: String::new(),
+        meta: meta(request_id),
+    }
 }
 
 fn aside_id(app: &App) -> String {
@@ -147,26 +168,48 @@ fn test_btw_asks_while_the_main_turn_runs() {
     assert_eq!(app.chat.pending_len(), 0);
 }
 
+/// 命令表在 pending / 快照 / 压缩三道押后闸**之前**：`/btw` 不受它们影响。
+///
+/// 这条走 `submit_message`（不是 `try_frontend_command`）：命令被押后闸吃掉时，
+/// 用户看到的是"文字留在草稿里"，而任务的「不排队、不变用户消息」就破了。
+#[test]
+fn test_btw_is_not_held_by_the_deferral_gates() {
+    for (label, prepare) in [
+        (
+            "compacting",
+            Box::new(|app: &mut App| app.compacting = true) as Box<dyn Fn(&mut App)>,
+        ),
+        (
+            "snapshot pending",
+            Box::new(|app: &mut App| {
+                app.pending_session_snapshot = Some(crate::app::PendingSessionSnapshot {
+                    session_id: "test-session".into(),
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                });
+            }),
+        ),
+    ] {
+        let mut app = test_app();
+        prepare(&mut app);
+        assert!(app.submit_message(SubmitPayload::text("/btw why?")));
+        let intents = app.drain_intents();
+        assert!(
+            matches!(&intents[..], [AppIntent::AskAside { .. }]),
+            "{label}: the command must run before the gates, got {intents:?}"
+        );
+        assert_eq!(app.chat.pending_len(), 0, "{label}: never queued");
+        let card = app.aside_card().expect("the card is registered");
+        assert_eq!(card.question, "why?");
+        assert!(app.aside_running());
+    }
+}
+
 /// 上一张卡已经有答案（Done / Failed）：新的 `/btw` 替换它。
 #[test]
 fn test_a_finished_card_is_replaced_by_the_next_btw() {
     let mut app = app_with_aside("first?");
     let request_id = aside_id(&app);
-    app.handle_event(WingEvent::AsideDone {
-        purpose: "btw".into(),
-        content: "answer".into(),
-        reasoning_content: None,
-        stop_reason: None,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        cached_tokens: 0,
-        tools_ignored: Vec::new(),
-        cache_expected_tokens: None,
-        cache_verdict: String::new(),
-        duration_ms: 0,
-        model: String::new(),
-        meta: meta(&request_id),
-    });
+    app.handle_event(aside_done(&request_id, "answer"));
     assert!(!app.aside_running(), "已有答案就不再是 in flight");
 
     assert!(app.try_frontend_command("/btw second?"));
@@ -240,21 +283,7 @@ fn test_events_with_a_foreign_request_id_are_ignored() {
         message: "not mine".into(),
         meta: meta("some-other-request"),
     });
-    app.handle_event(WingEvent::AsideDone {
-        purpose: "btw".into(),
-        content: "not mine".into(),
-        reasoning_content: None,
-        stop_reason: None,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        cached_tokens: 0,
-        tools_ignored: Vec::new(),
-        cache_expected_tokens: None,
-        cache_verdict: String::new(),
-        duration_ms: 0,
-        model: String::new(),
-        meta: meta("some-other-request"),
-    });
+    app.handle_event(aside_done("some-other-request", "not mine"));
 
     let card = app.aside_card().unwrap();
     assert_eq!(card.request_id, request_id);
@@ -356,6 +385,56 @@ fn test_the_http_failure_receipt_fails_the_card() {
     let card = app.aside_card().unwrap();
     assert_eq!(card.phase, Phase::Failed);
     assert_eq!(card.answer, "Aside cancelled: interrupted");
+}
+
+/// 失败文案归一：事件路径带的是后端原文（没有标签）——卡片补**一个**标签。
+#[test]
+fn test_an_event_failure_is_labelled_once() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(WingEvent::AsideFailed {
+        purpose: "btw".into(),
+        message: "model returned no text".into(),
+        meta: meta(&request_id),
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside failed: model returned no text"
+    );
+}
+
+/// 后端 500 的 detail 自己就带 `aside failed: ` 前缀，回执再加一次会叠成两个：
+/// 卡片只显示一个（两条终局的语法不许随"哪条先到"漂移）。
+#[test]
+fn test_a_double_labelled_reason_collapses_to_one_label() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.clone(),
+            message: "Aside failed: aside failed: LLM API error 500".into(),
+        },
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside failed: LLM API error 500"
+    );
+
+    // 409 的标签是 `Aside cancelled`，不许被改写成失败。
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.clone(),
+            message: "Aside cancelled: aside interrupted".into(),
+        },
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside cancelled: aside interrupted"
+    );
 }
 
 /// 卡片被关掉之后回执到达：认领失败 → 丢弃（关卡片只隐藏，请求继续跑）。
@@ -556,21 +635,7 @@ async fn test_dispatch_aside_keeps_the_upstream_reason_on_failure() {
 fn test_the_card_sits_between_the_chat_band_and_the_composer() {
     let mut app = app_with_aside("why is the build broken?");
     let request_id = aside_id(&app);
-    app.handle_event(WingEvent::AsideDone {
-        purpose: "btw".into(),
-        content: "the lockfile drifted".into(),
-        reasoning_content: None,
-        stop_reason: None,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        cached_tokens: 0,
-        tools_ignored: Vec::new(),
-        cache_expected_tokens: None,
-        cache_verdict: String::new(),
-        duration_ms: 0,
-        model: String::new(),
-        meta: meta(&request_id),
-    });
+    app.handle_event(aside_done(&request_id, "the lockfile drifted"));
     let mut terminal = test_terminal(80, 24);
     draw(&mut app, &mut terminal);
 
@@ -605,6 +670,57 @@ fn test_the_card_sits_between_the_chat_band_and_the_composer() {
     );
 }
 
+/// chat 为空（`/clear` 之后、或切到一条空会话）原本是**开屏版式**：卡片带在开屏
+/// 分支里不存在，所以有卡片时必须按会话版式排 —— 否则 `/btw` 会被受理、一行不画。
+#[test]
+fn test_the_card_is_drawn_even_when_the_chat_is_empty() {
+    // `test_app()` 保留欢迎屏、chat 为空：正是开屏版式的判据（`app_with_aside`
+    // 会关掉欢迎屏，那样就测不到这条了）。
+    let mut app = test_app();
+    assert!(app.try_frontend_command("/btw why is the build broken?"));
+    app.drain_intents();
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "the lockfile drifted"));
+
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("BTW"), "the card must be visible:\n{text}");
+    assert!(text.contains("Q: why is the build broken?"), "{text}");
+    assert!(text.contains("the lockfile drifted"), "{text}");
+    assert!(app.geometry.chat_height() > 0, "开屏版式被让位给了会话版式");
+}
+
+/// 窄到画不出卡片（< MIN_CARD_WIDTH）时，卡片带不占行、输入卡也不画 `├`/`┤`。
+#[test]
+fn test_a_card_that_cannot_be_drawn_claims_no_rows() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "answer"));
+    // 13 列 → card_area 后 11 列 < MIN_CARD_WIDTH(12)。
+    let mut terminal = test_terminal(13, 24);
+    draw(&mut app, &mut terminal);
+    let band = app.geometry.chat_band();
+    let composer = app.geometry.composer_rect();
+    assert_eq!(composer.y, band.bottom(), "不可绘的卡片不占行");
+    assert!(app.aside_card().is_some(), "状态还在（关掉由 Esc 负责）");
+}
+
+/// 宽 14 列（card_area 后 12 列 = 刚好可绘）：卡片在场、输入卡连线。
+#[test]
+fn test_the_narrowest_drawable_card_still_connects() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "answer"));
+    let mut terminal = test_terminal(14, 24);
+    draw(&mut app, &mut terminal);
+    let band = app.geometry.chat_band();
+    let composer = app.geometry.composer_rect();
+    assert!(composer.y > band.bottom(), "卡片占了一行以上");
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("BTW"), "{text}");
+}
+
 /// 没有卡片：版面与原来一样（聊天带直接压着输入卡），角标是 `╭`/`╮`。
 #[test]
 fn test_without_a_card_the_layout_is_unchanged() {
@@ -626,24 +742,11 @@ fn test_without_a_card_the_layout_is_unchanged() {
 fn test_a_short_terminal_gives_the_chat_its_minimum() {
     let mut app = app_with_aside("why?");
     let request_id = aside_id(&app);
-    app.handle_event(WingEvent::AsideDone {
-        purpose: "btw".into(),
-        content: (0..40)
-            .map(|n| format!("line {n}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        reasoning_content: None,
-        stop_reason: None,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        cached_tokens: 0,
-        tools_ignored: Vec::new(),
-        cache_expected_tokens: None,
-        cache_verdict: String::new(),
-        duration_ms: 0,
-        model: String::new(),
-        meta: meta(&request_id),
-    });
+    let long: String = (0..40)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.handle_event(aside_done(&request_id, &long));
     let mut terminal = test_terminal(80, 10);
     draw(&mut app, &mut terminal);
 
@@ -665,21 +768,7 @@ fn test_a_short_terminal_gives_the_chat_its_minimum() {
 fn test_a_tiny_terminal_drops_the_card_instead_of_overflowing() {
     let mut app = app_with_aside("why?");
     let request_id = aside_id(&app);
-    app.handle_event(WingEvent::AsideDone {
-        purpose: "btw".into(),
-        content: "answer".into(),
-        reasoning_content: None,
-        stop_reason: None,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        cached_tokens: 0,
-        tools_ignored: Vec::new(),
-        cache_expected_tokens: None,
-        cache_verdict: String::new(),
-        duration_ms: 0,
-        model: String::new(),
-        meta: meta(&request_id),
-    });
+    app.handle_event(aside_done(&request_id, "answer"));
     let mut terminal = test_terminal(80, 5);
     draw(&mut app, &mut terminal);
     let band = app.geometry.chat_band();

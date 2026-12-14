@@ -650,7 +650,9 @@ impl App {
     ///
     /// 卡片的优先级**取决于主 turn**：turn 在飞时 Esc 的意图是"停下"（卡片是被动观察面，
     /// 保留），turn 空闲时卡片是最近出现的那个面，先关它 —— 而且**不发 InterruptSession**
-    /// （那会把还在飞的 aside 一起取消，而 v1 的"关卡片"只是隐藏）。
+    /// （那会把还在飞的 aside 一起取消，而"关卡片"只是隐藏）。
+    ///
+    /// 判据只有一份：[`App::esc_closes_aside`]。
     ///
     /// Returns whether the Escape was one of the front-end layers' alone: those
     /// paths do **not** reach the app's own ladder (interrupt / quit gesture), so
@@ -661,7 +663,7 @@ impl App {
             self.popup.close_active();
             return true;
         }
-        if self.aside_card().is_some() && !self.turn.working {
+        if self.esc_closes_aside() {
             self.close_aside();
             return true;
         }

@@ -29,8 +29,11 @@ use crate::render::markdown::render_markdown_with_width;
 use crate::render::markdown::wrap::wrap_plain_text;
 use crate::util::format;
 
-/// 卡片比这更窄就不画：三列边框加一格正文，再窄只是一根竖线。
-const MIN_CARD_WIDTH: u16 = 12;
+/// 卡片比这更窄就不画：两条竖边加两格空气与一格正文，再窄只是一根竖线。
+///
+/// 版面的调用方也要读它（不可绘的卡片不该占行），所以是 `pub` —— 与
+/// `ui::input_area::chrome` 的 `MIN_CARD_WIDTH` 同值，两张卡因此在同一列上退化。
+pub const MIN_CARD_WIDTH: u16 = 12;
 /// 边框与正文字之间的空气（左右各一格）。
 const PAD: u16 = 1;
 /// `Q: ` 前缀（折行时续行用同样宽的空白缩进，问题的列因此对齐）。
@@ -134,6 +137,13 @@ impl AsideCard {
                     )));
                 }
             }
+            // 已终结但正文为空：绝不能画成「还在等」（会等一个不会来的东西）。
+            Phase::Done if self.answer.trim().is_empty() => {
+                lines.push(Line::from(Span::styled(
+                    "(no answer)",
+                    Style::default().fg(palette.danger),
+                )));
+            }
             _ if self.answer.trim().is_empty() => {
                 let thinking = self.thinking_tail();
                 if thinking.is_empty() {
@@ -213,7 +223,7 @@ pub fn content_width(card_width: u16) -> u16 {
 /// 正文可见行数：随内容增长，上限 `max(1, terminal_rows/3 - 1)`、下限 1。
 ///
 /// 上限是"约终端高度三分之一"的落地：24 行终端最多 7 行正文（卡片共 8 行）。
-pub fn body_rows(body_lines: usize, terminal_rows: u16) -> u16 {
+fn body_rows(body_lines: usize, terminal_rows: u16) -> u16 {
     let cap = terminal_rows.saturating_div(3).saturating_sub(1).max(1) as usize;
     body_lines.clamp(1, cap.max(1)) as u16
 }
@@ -223,15 +233,35 @@ pub fn height(body_lines: usize, terminal_rows: u16) -> u16 {
     1 + body_rows(body_lines, terminal_rows)
 }
 
+/// 这张卡片在 `width` 列上画得出来吗（画不出来就不该占版面）。
+pub fn fits(width: u16) -> bool {
+    width >= MIN_CARD_WIDTH
+}
+
 /// 画卡片：标题行、左右两条竖边、尾部对齐的正文（tail-follow）。
-pub fn render(buf: &mut Buffer, area: Rect, lines: &[Line<'static>], palette: &ThemePalette) {
-    if area.width < MIN_CARD_WIDTH || area.height == 0 {
+///
+/// `esc_closes` 决定标题里的提示：主 turn 空闲时 `Esc` 关卡片，在飞时它先打断
+/// turn（卡片留着）—— 提示必须跟着这个事实走，否则旗舰场景（飞行中提问）的标题
+/// 是一条假承诺。
+pub fn render(
+    buf: &mut Buffer,
+    area: Rect,
+    lines: &[Line<'static>],
+    esc_closes: bool,
+    palette: &ThemePalette,
+) {
+    if !fits(area.width) || area.height == 0 {
         return;
     }
     let ink = Style::default().fg(palette.tool_result);
 
     // 标题行（上边框）：`╭─ BTW ─ Esc close ─…─╮`。
-    buf.set_line(area.x, area.y, &title_row(area.width, palette), area.width);
+    buf.set_line(
+        area.x,
+        area.y,
+        &title_row(area.width, esc_closes, palette),
+        area.width,
+    );
 
     // 左右两条竖边（没有下边框：卡片与输入卡连成一个整体）。
     let bottom = area.bottom();
@@ -250,7 +280,7 @@ pub fn render(buf: &mut Buffer, area: Rect, lines: &[Line<'static>], palette: &T
 }
 
 /// 标题行：`BTW` 强调色、提示 dim、边框与填充用卡片墨。
-fn title_row(width: u16, palette: &ThemePalette) -> Line<'static> {
+fn title_row(width: u16, esc_closes: bool, palette: &ThemePalette) -> Line<'static> {
     let ink = Style::default().fg(palette.tool_result);
     let hint = Style::default().fg(palette.dim);
     let brand = Style::default().fg(palette.accent);
@@ -259,12 +289,17 @@ fn title_row(width: u16, palette: &ThemePalette) -> Line<'static> {
         Span::styled("─", ink),
         Span::styled(" BTW ", brand),
     ];
-    // ` ─ Esc close ` 共 13 列；加上两个填充符与右角，窄卡片放不下时只留 ` BTW `。
-    const REST: usize = 13;
-    let fixed = 2 + 5 + 1; // `╭─` + ` BTW ` + 右角
-    if (width as usize) >= fixed + REST {
+    // `─` + 提示 + `╭─` + ` BTW ` + 右角：窄卡片放不下时整块丢掉，只留 ` BTW `。
+    let hint_text = if esc_closes {
+        " Esc close "
+    } else {
+        // turn 在飞：Esc 先打断它，卡片留着（Esc 阶梯在 `app::modal`）。
+        " Esc interrupt "
+    };
+    const FIXED: usize = 2 + 5 + 1; // `╭─` + ` BTW ` + 右角
+    if (width as usize) >= FIXED + 1 + hint_text.len() {
         spans.push(Span::styled("─", ink));
-        spans.push(Span::styled(" Esc close ", hint));
+        spans.push(Span::styled(hint_text, hint));
     }
     let used: usize = spans.iter().map(Span::width).sum::<usize>() + 1; // + 右角
     let fill = (width as usize).saturating_sub(used);
@@ -331,19 +366,74 @@ mod tests {
 
     #[test]
     fn the_title_row_states_the_brand_and_the_escape() {
-        let row = text_of(&title_row(60, &palette()));
+        let row = text_of(&title_row(60, true, &palette()));
         assert!(row.starts_with("╭─ BTW ─ Esc close "), "{row}");
         assert!(row.ends_with('╮'), "{row}");
         assert_eq!(unicode_width_of(&row), 60, "the border fills its width");
     }
 
+    /// 主 turn 在飞时 Esc 先打断它（卡片留着）——标题不许写一条假承诺。
+    #[test]
+    fn the_hint_follows_what_escape_will_really_do() {
+        let row = text_of(&title_row(60, false, &palette()));
+        assert!(row.contains(" Esc interrupt "), "{row}");
+        assert!(!row.contains("Esc close"), "{row}");
+        assert_eq!(unicode_width_of(&row), 60);
+    }
+
     #[test]
     fn a_narrow_card_drops_the_hint_whole() {
         // 12 列：`╭─ BTW ─╮` 放得下，提示放不下 —— 提示整块消失，不留半截。
-        let row = text_of(&title_row(12, &palette()));
+        let row = text_of(&title_row(12, true, &palette()));
         assert!(row.starts_with("╭─ BTW "), "{row}");
         assert!(!row.contains("Esc"), "{row}");
         assert_eq!(unicode_width_of(&row), 12);
+    }
+
+    /// 画不出来的宽度不许出现在版面上（`app` 的 `aside_h` 读同一个谓词）。
+    #[test]
+    fn a_card_narrower_than_the_minimum_is_not_drawable() {
+        assert!(fits(MIN_CARD_WIDTH));
+        assert!(!fits(MIN_CARD_WIDTH - 1));
+        let card = done_card();
+        let mut buf = Buffer::empty(Rect::new(0, 0, MIN_CARD_WIDTH - 1, 4));
+        let area = Rect::new(0, 0, MIN_CARD_WIDTH - 1, 4);
+        render(
+            &mut buf,
+            area,
+            &card.lines(content_width(area.width), &palette()),
+            true,
+            &palette(),
+        );
+        // 一个格子都没写（早退）。
+        assert!(
+            (0..area.height).all(|y| (0..area.width).all(|x| buf[(x, y)].symbol() == " ")),
+            "an undrawable card must not paint"
+        );
+    }
+
+    /// Done 但正文为空：不许装作还在等（那会等一个不会来的东西）。
+    #[test]
+    fn a_done_card_without_text_does_not_pose_as_waiting() {
+        let mut card = AsideCard::new("req-1", "why?");
+        card.finish(AsideOutcome {
+            content: "",
+            thinking: None,
+            tools_ignored: &[],
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+        });
+        let lines: Vec<String> = card
+            .lines(content_width(40), &palette())
+            .iter()
+            .map(text_of)
+            .collect();
+        assert!(
+            lines.iter().any(|row| row.contains("(no answer)")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|row| row == WAITING), "{lines:?}");
     }
 
     #[test]
@@ -438,7 +528,7 @@ mod tests {
         let width = content_width(area.width);
         let lines = card.lines(width, &palette());
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &lines, &palette());
+        render(&mut buf, area, &lines, true, &palette());
 
         // 上边框 + 左右竖边；最后一行没有下边框（与输入卡相连）。
         let row = |y: u16| -> String {
