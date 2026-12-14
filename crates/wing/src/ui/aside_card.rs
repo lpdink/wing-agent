@@ -13,10 +13,11 @@
 //!
 //! 只画上 / 左 / 右三条边：卡片存在时输入卡上边框的两个角从 `╭`/`╮` 变成 `├`/`┤`
 //! （`ui::input_area::chrome`），两块连成一个整体。高度随内容增长，上限约终端高度的 1/3；
-//! 超出后默认对齐**尾部**（tail-follow）。指针在卡片上时滚轮在卡片窗口里滚正文
-//! （`app::mouse` 路由）：上滚钉住**顶行**（流式追加不漂移），滚回底边恢复 tail-follow；
-//! 没有滚动条可拖。标题提示因此恒为 `Esc close`（有卡片就先关卡，见 `app::modal` 的阶梯），
-//! 内容溢出时再带一段 `scroll`。
+//! 超出后默认对齐**尾部**（tail-follow）。指针在卡片上时滚轮（触摸板同路）在卡片窗口里滚
+//! 正文（`app::mouse` 路由）：上滚钉住**顶行**（流式追加不漂移），滚回底边恢复 tail-follow。
+//! **只有滚轮 / 触摸板这一条入口**：键盘不滚卡片（`PageUp` / `PageDown` 归聊天），也没有
+//! 滚动条可拖 —— 所以标题提示点名的是手势本身（`wheel`），不写一句键盘做不到的话。
+//! 标题恒为 `Esc close`（有卡片就先关卡，见 `app::modal` 的阶梯）。
 //!
 //! 状态与渲染同住一个类型（同 `ui::cells` 的惯例）：[`AsideCard`] 是卡片的样子与当前相，
 //! 状态机（认领事件 / 转相 / 清空）在 `app::aside`。
@@ -177,6 +178,11 @@ impl AsideCard {
     /// `render` 每帧也夹一次（状态可以滞后，画出来的窗口不会越界）；这里是让**状态**
     /// 跟上：越过底边的锚点归一成 `None`，否则「显示着末尾」与「钉在旧位置」会各说各话
     /// （resize 变大再变小就会复活一个用户早已离开的位置）。
+    ///
+    /// **已知限制（与 `finish` 换内容并列）**：夹紧只按行数、因此只对**高度**变化成立。
+    /// 终端宽度变了之后折行整体重排，同一个行号指向的是另一段文字 —— 锚点夹得住（不会
+    /// 越界），但阅读位置会跳到别处，且不会自动归一成 tail-follow。等宽终端里宽度不变
+    /// 就没有这个问题；真要做「按内容锚定」得把锚点换成行内容或字符偏移（本卡片不做）。
     pub fn clamp_scroll(&mut self, total_lines: usize, card_height: u16) {
         self.scroll_top = self
             .scroll_top
@@ -341,7 +347,7 @@ fn anchor(top: usize, total_lines: usize, card_height: u16) -> Option<usize> {
 ///
 /// 正文窗口走 `first_row`（与滚动 / 夹紧共用同一套行数口径），只画窗口里那几行：
 /// 钉住时 `lines[start..]` 比可见行多，不截会写到 `area.bottom()` 之外。
-/// 标题的 `scroll` 提示只在真的滚得动时出现（`max_start` > 0）。
+/// 标题的 `wheel` 提示只在真的滚得动时出现（`max_start` > 0）。
 pub fn render(
     buf: &mut Buffer,
     area: Rect,
@@ -356,7 +362,7 @@ pub fn render(
     let visible = visible_rows(area.height);
     let start = first_row(lines.len(), area.height, scroll_top);
 
-    // 标题行（上边框）：`╭─ BTW ─ Esc close ─…─╮`（正文溢出时多一段 `scroll`）。
+    // 标题行（上边框）：`╭─ BTW ─ Esc close ─…─╮`（正文滚得动时多一段 `wheel`）。
     buf.set_line(
         area.x,
         area.y,
@@ -381,7 +387,8 @@ pub fn render(
 /// 标题行：`BTW` 强调色、提示 dim、边框与填充用卡片墨。
 ///
 /// 提示恒为 `Esc close`（有卡片就先关卡，见 `app::modal` 的阶梯）；`scrollable`
-/// （正文滚得动）时多带一段 `scroll`。
+/// （正文滚得动）时多带一段 `wheel` —— 点名真实手势：卡片只认滚轮 / 触摸板，键盘
+/// 不滚卡片（见模块注记）。
 fn title_row(width: u16, scrollable: bool, palette: &ThemePalette) -> Line<'static> {
     let ink = Style::default().fg(palette.tool_result);
     let hint = Style::default().fg(palette.dim);
@@ -393,7 +400,7 @@ fn title_row(width: u16, scrollable: bool, palette: &ThemePalette) -> Line<'stat
     ];
     // `─` + 提示 + `╭─` + ` BTW ` + 右角：窄卡片放不下时整块丢掉，只留 ` BTW `。
     let hint_text = if scrollable {
-        " Esc close · scroll "
+        " Esc close · wheel "
     } else {
         " Esc close "
     };
@@ -475,34 +482,32 @@ mod tests {
         assert_eq!(unicode_width_of(&row), 60, "the border fills its width");
     }
 
-    /// 内容溢出时提示多一段 `scroll`；不溢出时不写（可滚才说滚得动）。
+    /// 内容滚得动时提示多一段 `wheel`（点名真实手势：卡片只认滚轮 / 触摸板）；
+    /// 不溢出时不写。
     ///
     /// 提示恒为 `Esc close`：有卡片时 Esc 先关卡片，与主 turn 是否在飞无关
     /// （阶梯在 `app::modal`），`Esc interrupt` 这一档不存在。
     #[test]
-    fn the_hint_says_scroll_only_when_the_body_overflows() {
+    fn the_hint_names_the_wheel_only_when_the_body_overflows() {
         let overflowing = text_of(&title_row(60, true, &palette()));
-        assert!(
-            overflowing.contains(" Esc close · scroll "),
-            "{overflowing}"
-        );
+        assert!(overflowing.contains(" Esc close · wheel "), "{overflowing}");
         assert_eq!(unicode_width_of(&overflowing), 60);
 
         let fitting = text_of(&title_row(60, false, &palette()));
         assert!(fitting.contains(" Esc close "), "{fitting}");
-        assert!(!fitting.contains("scroll"), "{fitting}");
+        assert!(!fitting.contains("wheel"), "{fitting}");
         assert!(!fitting.contains("interrupt"), "{fitting}");
     }
 
     #[test]
     fn a_narrow_card_drops_the_hint_whole() {
         // 12 列：`╭─ BTW ─╮` 放得下，提示放不下 —— 提示整块消失，不留半截
-        // （带 `scroll` 的那一份更长，同样整块丢）。
+        // （带 `wheel` 的那一份更长，同样整块丢）。
         for scrollable in [false, true] {
             let row = text_of(&title_row(12, scrollable, &palette()));
             assert!(row.starts_with("╭─ BTW "), "{row}");
             assert!(!row.contains("Esc"), "{row}");
-            assert!(!row.contains("scroll"), "{row}");
+            assert!(!row.contains("wheel"), "{row}");
             assert_eq!(unicode_width_of(&row), 12);
         }
     }
@@ -933,7 +938,7 @@ mod tests {
         let title: String = (0..area.width)
             .map(|x| buf[(x, 0)].symbol().to_owned())
             .collect();
-        assert!(title.contains("Esc close · scroll"), "{title}");
+        assert!(title.contains("Esc close · wheel"), "{title}");
 
         // 越界的锚点夹到底边：画的是尾部（与 tail-follow 一致）。
         let mut buf = Buffer::empty(area);
@@ -964,15 +969,15 @@ mod tests {
             .collect();
         assert!(title.starts_with("╭─ BTW "), "{title}");
         assert!(
-            !title.contains("scroll"),
+            !title.contains("wheel"),
             "一行正文都看不见就不说滚得动: {title}"
         );
     }
 
-    /// `scroll` 提示的边界：`lines.len() == visible`（装得下）不写，恰好隐藏 1 行
+    /// `wheel` 提示的边界：`lines.len() == visible`（装得下）不写，恰好隐藏 1 行
     /// （`lines.len() == area.height`，可达：24 行终端下正文 8 行 / 卡片高 8）就写。
     #[test]
-    fn the_scroll_hint_starts_at_the_exact_overflow_boundary() {
+    fn the_wheel_hint_starts_at_the_exact_overflow_boundary() {
         let palette = palette();
         let area = Rect::new(0, 0, 40, 4); // 1 行标题 + 3 行正文
         let title = |count: usize| -> String {
@@ -986,10 +991,10 @@ mod tests {
         };
         let fits = title(3);
         assert!(fits.contains("Esc close"), "{fits}");
-        assert!(!fits.contains("scroll"), "3 行正文装得下 3 行窗口: {fits}");
+        assert!(!fits.contains("wheel"), "3 行正文装得下 3 行窗口: {fits}");
         let overflows = title(4);
         assert!(
-            overflows.contains("Esc close · scroll"),
+            overflows.contains("Esc close · wheel"),
             "多出 1 行就该提示滚得动: {overflows}"
         );
     }

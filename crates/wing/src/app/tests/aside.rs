@@ -1196,8 +1196,8 @@ fn test_the_wheel_over_the_card_scrolls_the_card_not_the_chat() {
     }
     let text = frame_text(buf);
     assert!(
-        text.contains("Esc close · scroll"),
-        "溢出时标题提示带 scroll:\n{text}"
+        text.contains("Esc close · wheel"),
+        "溢出时标题提示点名真实手势（wheel）:\n{text}"
     );
 
     // 下滚回到底边：恢复 tail-follow，画的是尾部那一段。
@@ -1283,7 +1283,7 @@ fn test_a_card_that_fits_swallows_the_wheel_instead_of_scrolling_the_chat() {
     }
     let text = frame_text(terminal.backend().buffer());
     assert!(text.contains("Esc close"), "{text}");
-    assert!(!text.contains("· scroll"), "不溢出就不写 scroll:\n{text}");
+    assert!(!text.contains("· wheel"), "不溢出就不写 wheel:\n{text}");
 }
 
 /// 卡片关掉之后：旧矩形先吃掉这一次滚轮（屏幕上卡片还在，没有可滚的东西，也不漏给
