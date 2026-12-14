@@ -25,6 +25,9 @@ from .agent import ResolveAgentRequest, ResolvedAgent
 from .errors import HTTP_ERROR_TYPES, ErrorResponse, error_response
 from .session import (
     ArchiveRequest,
+    AsideRequest,
+    AsideResponse,
+    AsideUsage,
     ArchiveResponse,
     ArchivedSessionsResponse,
     BranchesResponse,
@@ -116,6 +119,9 @@ from .ws import ClientRequest, ConnectResponse, ToolCallRequest, ToolCallResult
 __all__ = [
     "AgentsResponse",
     "ArchiveRequest",
+    "AsideRequest",
+    "AsideResponse",
+    "AsideUsage",
     "ArchiveResponse",
     "ArchivedSessionsResponse",
     "BranchesResponse",
