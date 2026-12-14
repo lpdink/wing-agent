@@ -52,6 +52,7 @@ from .resources import (
     resolve_resource_workspace,
     skill_block,
 )
+from .snapshot import RequestSnapshot
 
 if TYPE_CHECKING:
     from wing.event import WingEvent
@@ -370,6 +371,36 @@ class ContextManager:
             cache_parts=self._cache_parts_for(options),
         )
 
+    def snapshot(
+        self,
+        options: "RequestOptions | None" = None,
+        *,
+        window: list[Message] | None = None,
+        cache_parts: tuple[CachePart, ...] | None = None,
+    ) -> RequestSnapshot:
+        """请求前缀的冻结快照——**同步、只读**（唯一构造点）。
+
+        主调用（`get_messages_for_llm`）与旁路调用（`wing.aside`）共用本方法：两条
+        路径的 messages / tools / system 侧分段因此不可能漂移。
+
+        不触发压缩、不应用 pending compact、不写链——旁路永远看「已提交的窗口」；
+        下一次主调用若会先应用压缩，那是主调用的事。同一个 tick 内取完所有字段
+        （无 await），因此拿到的是一致快照。
+
+        Args:
+            options: 会话级调用参数；探针关闭（或 None）时 `cache_parts` 为空元组
+                （零额外计算）。显式给了 `cache_parts` 时不看它。
+            window: 活跃窗口的显式视图（调用方已持有）；None 取当前窗口。
+            cache_parts: 显式 system 侧分段；None 按 options 现算。
+        """
+        parts = self._cache_parts_for(options) if cache_parts is None else cache_parts
+        messages = self.get_context_window() if window is None else window
+        return RequestSnapshot(
+            messages=(self.system_prompt, *messages),
+            tools=tuple(self._declared_tools),
+            cache_parts=tuple(parts),
+        )
+
     async def observe_cache_call(
         self,
         probe: CacheProbe | None,
@@ -468,11 +499,16 @@ class ContextManager:
         cache_parts = self._cache_parts_for(options)
 
         def result(window: list[Message]) -> LLMMessagesResult:
-            """本次调用的输入快照（系统提示词 + 窗口 + 声明集 + 分段）——唯一构造点。"""
+            """本次调用的输入快照（系统提示词 + 窗口 + 声明集 + 分段）——唯一构造点。
+
+            经 `snapshot()` 成型（旁路调用 `wing.aside` 走同一个方法）：两条路径的
+            前缀因此结构性同源，而不是靠纪律同步。
+            """
+            snap = self.snapshot(cache_parts=cache_parts, window=window)
             return LLMMessagesResult(
-                [self.system_prompt] + window,
-                tools=list(self._declared_tools),
-                cache_parts=cache_parts,
+                list(snap.messages),
+                tools=list(snap.tools),
+                cache_parts=snap.cache_parts,
             )
 
         if not self.compactor or compaction_applied:
