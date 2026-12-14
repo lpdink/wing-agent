@@ -231,6 +231,19 @@ class Session:
         """压缩上下文（``instruction`` 为可选侧重指令）。"""
         return await self.driver.http.compact_session(self.session_id, instruction)
 
+    async def aside(self, content: str, *, request_id: str | None = None) -> dict:
+        """旁路提问（``POST /api/session/aside``，即 ``/btw`` 的机制面）。
+
+        复用当前请求前缀、只追加一条尾消息、做恰好一次调用；不进链、不改会话状态、
+        不排队（主 turn 飞行中同样可用）。``request_id`` 缺省由网关生成并回显——
+        事件按它认领，并发场景（``asyncio.gather``）据此区分各自的帧。
+        非 2xx（400 / 404 / 409 / 500）抛 ``DriverHttpError``。
+        """
+        body: dict[str, Any] = {"session_id": self.session_id, "content": content}
+        if request_id is not None:
+            body["request_id"] = request_id
+        return await self.driver.http.request("POST", "/api/session/aside", body=body)
+
     async def set_tools(self, tools: Sequence[str]) -> dict:
         """切换工具集（全量替换，ref 格式：``namespace.name`` 或裸名）。
 
