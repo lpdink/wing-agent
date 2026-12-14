@@ -609,6 +609,13 @@ impl App {
                     yolo,
                 );
             }
+            // ---- 旁路（`/btw`）：卡片的状态机在 `app::aside`，这里只按 request_id 归位。
+            WingEvent::AsideStarted { .. }
+            | WingEvent::AsideDelta { .. }
+            | WingEvent::AsideDone { .. }
+            | WingEvent::AsideFailed { .. } => {
+                self.project_aside_event(event);
+            }
             WingEvent::SettingsChanged { fingerprint, .. } => {
                 // 面板开着 → 指纹比对（相同 = 自己刚保存的那一次；不同 = 别人改了，
                 // 顶部横幅）；关着 → 丢掉设置缓存（见 `note_settings_changed`）。
@@ -680,6 +687,8 @@ impl App {
         self.status.pinned = false;
         self.push_intent(AppIntent::FetchInfo);
         self.finish_compaction();
+        // 旁路卡片属于会话：换会话就没有它（它从未落盘，回不来的诚实代价）。
+        self.clear_aside();
         true
     }
 
@@ -758,6 +767,9 @@ impl App {
         } = snapshot;
         let switched = self.adopt_session_identity(session_id);
         self.history_incomplete = false;
+        // 快照是权威的会话视图：旁路卡片不在它的重放材料里（persist=False），
+        // 所以一次完整替换也丢掉卡片 —— 不假装它还在。
+        self.clear_aside();
 
         // The snapshot states the queue: settle the optimistic sends it covers
         // and rebuild the view from it in one step. `preserve_local` keeps the

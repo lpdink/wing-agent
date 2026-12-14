@@ -203,6 +203,35 @@ pub(super) fn draw(app: &mut App, terminal: &mut ratatui::Terminal<ratatui::back
     app.draw(terminal).expect("draw");
 }
 
+/// A throwaway HTTP server that answers every request with `status` + `body`.
+///
+/// The dispatch tests (`dispatch_compact` / `dispatch_aside`) drive a real
+/// `GatewayClient` against it: the paths under test are the error classification
+/// and the receipt shape, not the transport.
+pub(super) async fn json_endpoint(status: u16, body: &'static str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    base
+}
+
 pub(super) fn mouse_at(
     kind: crossterm::event::MouseEventKind,
     (column, row): (u16, u16),

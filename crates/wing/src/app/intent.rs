@@ -54,6 +54,21 @@ pub enum FetchPayload {
         original: i64,
         compressed: i64,
     },
+    /// 旁路提问（`/btw`）的**权威回执**：WS 上的 `aside_done` 只负责观感，客户端漏帧 /
+    /// 断流时靠它把答案补齐（同一条覆盖语义）。
+    AsideDone {
+        /// 认领键：与卡片登记的 id 比对，不匹配一律丢弃（卡片已关 / 已切会话）。
+        request_id: String,
+        /// 答案全文 + 用量 + 被丢弃的工具调用 + 缓存归因。
+        response: wing_api_client::models::AsideResponse,
+    },
+    /// 旁路失败（上游错误 / 空响应 / 被 interrupt 取消 / 没连上网关）。
+    ///
+    /// `message` 已经面向用户（`aside_failure_message` 分过类），卡片直接显示它。
+    AsideFailed {
+        request_id: String,
+        message: String,
+    },
     /// 手动压缩收口（被拒 / 失败 / 未连上），文案已经面向用户。
     ///
     /// 与 `Toast` 分开是因为它还携带**状态**：压缩在飞时发送被拦下，回执一到
@@ -249,6 +264,14 @@ pub enum AppIntent {
     /// `instruction` is an optional user-directed compaction focus
     /// (parsed from `/compact <instruction>`), appended to the compact prompt.
     CompactSession { instruction: Option<String> },
+
+    /// 旁路提问（`POST /api/session/aside`）：复用当前请求前缀、只追加一条尾消息，
+    /// 做一次模型调用。后台跑，回执走 [`FetchPayload::AsideDone`] /
+    /// [`FetchPayload::AsideFailed`]。`request_id` 由命令侧生成（事件与回执的认领键）。
+    AskAside {
+        request_id: String,
+        question: String,
+    },
 
     /// Interrupt the current agent turn via HTTP API.
     InterruptSession,

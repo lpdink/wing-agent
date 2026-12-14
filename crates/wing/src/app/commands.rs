@@ -219,6 +219,12 @@ pub(super) const COMMANDS: &[CommandRoute] = &[
         handler: compact_session,
     },
     CommandRoute {
+        name: "/btw",
+        aliases: &[],
+        takes_args: true,
+        handler: ask_aside,
+    },
+    CommandRoute {
         name: "/reload",
         aliases: &[],
         takes_args: false,
@@ -698,6 +704,25 @@ impl App {
             return;
         }
 
+        // 旁路的回执同样在会话守卫**之前**、按 `request_id` 认领：卡片自己带认领键，
+        // 关掉卡片 / 换了会话就是"认领不到 → 丢弃"（关卡片只隐藏，请求继续跑）。
+        if let FetchPayload::AsideDone {
+            request_id,
+            response,
+        } = payload
+        {
+            self.aside_done_receipt(&request_id, &response);
+            return;
+        }
+        if let FetchPayload::AsideFailed {
+            request_id,
+            message,
+        } = payload
+        {
+            self.aside_failed_receipt(&request_id, &message);
+            return;
+        }
+
         if let FetchPayload::SessionListWatch { generation, result } = payload {
             self.session_sidebar.finish_watch(generation, result);
             // 面板开着就跟着推送走：订阅是唯一的活动行集来源。
@@ -847,7 +872,7 @@ impl App {
                 });
             }
             // 上面已经分派过（这些回执不属于会话：composer 的压缩 / 本地读取 / pending 的
-            // 发送失败 / 内容寻址的媒体字节 / 压缩收口）。
+            // 发送失败 / 内容寻址的媒体字节 / 压缩收口 / 旁路）。
             FetchPayload::Draft(_)
             | FetchPayload::ClipboardImage { .. }
             | FetchPayload::ClipboardPaste(_)
@@ -855,7 +880,9 @@ impl App {
             | FetchPayload::CompactDone { .. }
             | FetchPayload::CompactFailed { .. }
             | FetchPayload::MediaBytes { .. }
-            | FetchPayload::SessionListWatch { .. } => {}
+            | FetchPayload::SessionListWatch { .. }
+            | FetchPayload::AsideDone { .. }
+            | FetchPayload::AsideFailed { .. } => {}
         }
     }
 }
@@ -868,6 +895,8 @@ impl App {
 fn clear_chat(app: &mut App, _text: &str) -> bool {
     app.draft_recovery_epoch = app.draft_recovery_epoch.wrapping_add(1);
     app.chat.clear();
+    // 旁路卡片是这条视图的一部分：清视图就清掉它（不持久化的同一代价）。
+    app.clear_aside();
     app.refresh_copy_candidates();
     app.show_toast(Toast::info(
         "Chat cleared",
@@ -1127,6 +1156,46 @@ fn compact_session(app: &mut App, text: &str) -> bool {
         ToastKind::Info,
     ));
     app.push_intent(AppIntent::CompactSession { instruction });
+    true
+}
+
+/// `/btw <question>` — ask a side question about the current context.
+///
+/// 旁路在**主 turn 飞行中也能问**：不进 inbox、不排队、不改会话状态、不执行工具；答案
+/// 只画在聊天带与输入卡之间的卡片里（不进 transcript）。命令在提交路径最前面被拦
+/// （`submit_message` 先走命令表），所以「working 时排队」的规则管不到它。
+///
+/// 本地三条判据：
+/// * 空问题 → usage（旁路没有内容可问就什么也不发）；
+/// * 没有会话 → 没有可复用的前缀，拒绝（否则卡片会挂在 Running 等一个不会受理的请求）；
+/// * 已有一条在飞 → 拦下并把整行原文还给草稿（机制允许并发，一条卡片带是 UI 策略）。
+fn ask_aside(app: &mut App, text: &str) -> bool {
+    let question = text.strip_prefix("/btw").unwrap_or_default().trim();
+    if question.is_empty() {
+        app.show_toast(Toast::info(
+            "Usage: /btw <question>",
+            std::time::Duration::from_secs(3),
+        ));
+        return true;
+    }
+    if app.session_id().is_none() {
+        crate::app::runner::report_no_session(app);
+        return true;
+    }
+    if app.aside_running() {
+        app.restore_draft(Submission::text(text));
+        app.show_toast(Toast::warning(
+            "Wait for the current /btw to finish",
+            std::time::Duration::from_secs(3),
+        ));
+        return true;
+    }
+    let request_id = crate::protocol::generate_request_id();
+    app.start_aside(request_id.clone(), question.to_owned());
+    app.push_intent(AppIntent::AskAside {
+        request_id,
+        question: question.to_owned(),
+    });
     true
 }
 

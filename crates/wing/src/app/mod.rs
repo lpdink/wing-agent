@@ -24,6 +24,7 @@ pub mod runner;
 pub mod transport;
 pub mod turn_state;
 
+mod aside;
 mod clipboard;
 mod commands;
 mod draft;
@@ -210,6 +211,11 @@ pub struct App {
     /// `/compact`。后端另有权威判据（非 idle 一律 409）——这里只管"用户看得见、
     /// 不会白等"的交互面。
     compacting: bool,
+    /// `/btw` 的旁路卡片（`None` = 没有卡片，不占版面的任何一行）。
+    ///
+    /// 卡片不持久：`sync_session` / 切会话 / `/clear` 直接丢（见 [`aside`]）；
+    /// 关掉它只是隐藏，在飞请求继续跑，回执认领不到就丢。
+    aside: Option<crate::ui::aside_card::AsideCard>,
     /// Queued ask panels (one per pending ask, built by `AskPanel::new`).
     /// Concurrent asks queue up; the front entry is the active one.
     ask_panels: std::collections::VecDeque<crate::shared::panels::ask::AskPanel>,
@@ -370,6 +376,7 @@ impl App {
             last_tick: std::time::Instant::now(),
             toast: None,
             compacting: false,
+            aside: None,
             ask_panels: std::collections::VecDeque::new(),
             model_panel: None,
             model_sources: Vec::new(),
@@ -874,7 +881,27 @@ impl App {
             };
             let composer_w = splash_plan.map_or(full_card_w, |(_, width)| width);
             let composer_h = self.input.height_with_rows(composer_w, &mut composer_rows);
-            let bands = frame_layout(main, splash, hero_rows, composer_h, self.popup.height());
+            // 旁路卡片：先按内容量出正文行（宽度 = 卡片内容宽），版面据此排一行高度为
+            // `1 + body_rows` 的带（0 = 没有卡片）。开屏版式没有会话 —— `/btw` 在本地就
+            // 被拒了，卡片不可能存在。
+            let aside_lines = if splash {
+                None
+            } else {
+                self.aside_card().map(|card| {
+                    card.lines(crate::ui::aside_card::content_width(full_card_w), &palette)
+                })
+            };
+            let aside_h = aside_lines.as_ref().map_or(0, |lines| {
+                crate::ui::aside_card::height(lines.len(), area.height)
+            });
+            let bands = frame_layout(
+                main,
+                splash,
+                hero_rows,
+                composer_h,
+                aside_h,
+                self.popup.height(),
+            );
 
             // Status bar (model top-left, cumulative usage, connection) — plus
             // the session identity tail (id + pin star), the two pointer
@@ -955,6 +982,20 @@ impl App {
                 self.clear_scrollbar_interaction();
             }
 
+            // 旁路卡片（`/btw`）：聊天带与输入卡之间的一条 dock，只画上 / 左 / 右三条边，
+            // 正文尾部对齐（tail-follow）。它紧贴输入卡时，输入卡的上边框两个角变成
+            // `├`/`┤`（下面的 `connected_above`），两块连成一个整体。
+            if let Some(rect) = bands.aside
+                && let Some(lines) = aside_lines.as_ref()
+            {
+                crate::ui::aside_card::render(
+                    frame.buffer_mut(),
+                    crate::ui::input_area::chrome::card_area(rect),
+                    lines,
+                    &palette,
+                );
+            }
+
             // The composer card — always visible; the rect it is laid out into
             // is recorded in the frame's geometry (the widget keeps its own
             // copy for cursor placement): mouse events arrive between frames,
@@ -994,6 +1035,7 @@ impl App {
             let cursor = self.input.visual_cursor(rows);
             ComposerWidget::new(&mut self.input, &palette, activity, meta)
                 .keyboard_held(keyboard_held)
+                .connected_above(bands.aside.is_some())
                 .render_with_rows(input_rect, frame.buffer_mut(), rows, cursor.0);
 
             // Pop-down command popup — below the composer and floated with it,
@@ -1213,6 +1255,8 @@ const SPLASH_INPUT_MIN: u16 = 48;
 struct FrameLayout {
     status: Rect,
     band: Rect,
+    /// 旁路卡片（`/btw`）的带；没有卡片时为 `None`（不占任何一行）。
+    aside: Option<Rect>,
     /// composer 的**版块**（widget 会自己在这块里留边距，见 `chrome::card_area`）。
     composer: Rect,
     /// 命令弹层（挂在输入卡下面）；不显示时为 `None`。
@@ -1225,12 +1269,19 @@ fn frame_layout(
     splash: bool,
     hero_rows: u16,
     composer_h: u16,
+    aside_h: u16,
     popup_h: u16,
 ) -> FrameLayout {
     if !splash {
+        // 矮终端：先保住 chat 的 min 3（历史比旁路答案重要），剩下的才给旁路卡片。
+        // 这一处夹紧是**唯一**的压缩规则：约束总和因此不可能超出屏高（超了 ratatui
+        // 会去挤 chat 的 `Min`，最后一行聊天被整行裁掉）。
+        let fixed = 1 + composer_h + popup_h;
+        let aside_h = aside_h.min(area.height.saturating_sub(fixed + 3));
         let mut constraints = vec![
             Constraint::Length(1),          // status bar
             Constraint::Min(3),             // chat view (min 3 rows)
+            Constraint::Length(aside_h),    // `/btw` card (0 = absent)
             Constraint::Length(composer_h), // composer card
         ];
         if popup_h > 0 {
@@ -1243,8 +1294,9 @@ fn frame_layout(
         return FrameLayout {
             status: chunks[0],
             band: chunks[1],
-            composer: chunks[2],
-            popup: (popup_h > 0).then(|| chunks[3]),
+            aside: (aside_h > 0).then(|| chunks[2]),
+            composer: chunks[3],
+            popup: (popup_h > 0).then(|| chunks[4]),
         };
     }
 
@@ -1269,9 +1321,12 @@ fn frame_layout(
     // 开屏的弹层是**浮层**，位置由 draw 按输入卡的真实矩形算（见
     // [`splash_popup`]）：它不占排版空间，所以不推动任何东西。
     let _ = popup_h;
+    // 开屏没有会话，`/btw` 在命令层就被拒了 —— 卡片带不存在（也不许占行）。
+    let _ = aside_h;
     FrameLayout {
         status: chunks[0],
         band: chunks[2],
+        aside: None,
         composer: chunks[4],
         popup: None,
     }

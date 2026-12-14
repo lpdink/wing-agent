@@ -138,6 +138,7 @@ impl App {
         self.popup.close_active();
         self.cancel_selection();
         self.chat.clear();
+        self.clear_aside();
         self.session_facts = None;
         self.status = StatusData {
             connected: self.connected,

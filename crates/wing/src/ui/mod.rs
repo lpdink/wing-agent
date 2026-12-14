@@ -1,5 +1,6 @@
 //! UI widgets for the TUI.
 
+pub mod aside_card;
 pub mod cached_cell;
 pub mod cells;
 pub mod chat_view;

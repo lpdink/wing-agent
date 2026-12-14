@@ -155,6 +155,34 @@ impl Chrome {
     }
 }
 
+/// How the card should look this frame: which face it wears, and whether a
+/// `/btw` card sits directly above it.
+///
+/// `connected` = the top border becomes the **middle** row of one taller box
+/// (both corners turn into tees, `├`/`┤`), so the two cards read as a single
+/// block and not as two stacked frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CardLook {
+    pub focus: Focus,
+    pub connected: bool,
+}
+
+impl CardLook {
+    /// A standalone card wearing `focus`.
+    pub(super) fn new(focus: Focus) -> Self {
+        Self {
+            focus,
+            connected: false,
+        }
+    }
+
+    /// The same look with a `/btw` card directly above.
+    pub(super) fn connected_above(mut self) -> Self {
+        self.connected = true;
+        self
+    }
+}
+
 /// The card's three faces: what the keyboard is doing with it, and whether
 /// anything is waiting there. Orthogonal to a turn running — a card can be
 /// `Empty` while the agent is busy (the rail then belongs to the spinner).
@@ -263,15 +291,17 @@ impl MetaRail<'_> {
 /// Paint the card's frame: the four borders and the two rails. The text rows
 /// are left blank for the widget's own pass — the draft keeps the terminal's
 /// background, like every other line of the UI.
+///
 pub(super) fn paint(
     buf: &mut Buffer,
     area: Rect,
     chrome: Chrome,
     activity: Option<&ActivityRail<'_>>,
     meta: &MetaRail<'_>,
-    focus: Focus,
+    look: CardLook,
     palette: &ThemePalette,
 ) {
+    let CardLook { focus, connected } = look;
     if !chrome.card {
         return;
     }
@@ -305,8 +335,8 @@ pub(super) fn paint(
         area,
         top_y,
         RailLine {
-            left_corner: '╭',
-            right_corner: '╮',
+            left_corner: if connected { '├' } else { '╭' },
+            right_corner: if connected { '┤' } else { '╮' },
             items: activity_items,
             right: invite,
             ink: outline,
@@ -626,7 +656,7 @@ mod tests {
             Chrome::of(area),
             None,
             &meta,
-            Focus::Draft,
+            CardLook::new(Focus::Draft),
             &palette(),
         );
 
@@ -684,7 +714,7 @@ mod tests {
             Chrome::of(area),
             Some(&activity),
             &bare(&usage),
-            Focus::Empty,
+            CardLook::new(Focus::Empty),
             &palette(),
         );
         let top = row_text(&buf, 0);
@@ -710,7 +740,7 @@ mod tests {
             Chrome::of(area),
             Some(&activity),
             &bare(&usage),
-            Focus::Empty,
+            CardLook::new(Focus::Empty),
             &palette(),
         );
         for y in 0..3 {
@@ -817,6 +847,31 @@ mod tests {
         );
     }
 
+    /// 卡片与 `/btw` 卡相连时，上边框的两个角变成 `├`/`┤`（一块而不是两块框）：
+    /// 中间行的边框照画，只有两个角换字形。
+    #[test]
+    fn a_connected_card_turns_its_top_corners_into_tees() {
+        let area = Rect::new(0, 0, 40, 3);
+        let mut buf = Buffer::empty(area);
+        let usage = TurnUsage::default();
+        paint(
+            &mut buf,
+            area,
+            Chrome::of(area),
+            None,
+            &bare(&usage),
+            CardLook::new(Focus::Empty).connected_above(),
+            &palette(),
+        );
+        let top = row_text(&buf, 0);
+        assert!(top.starts_with('├'), "{top}");
+        assert!(top.ends_with('┤'), "{top}");
+        // 下边框不动：连线只发生在上沿。
+        let bottom = row_text(&buf, 2);
+        assert!(bottom.starts_with('╰'), "{bottom}");
+        assert!(bottom.ends_with('╯'), "{bottom}");
+    }
+
     #[test]
     fn narrow_cards_keep_their_corners() {
         let area = Rect::new(0, 0, MIN_CARD_WIDTH, 3);
@@ -828,7 +883,7 @@ mod tests {
             Chrome::of(area),
             None,
             &bare(&usage),
-            Focus::Empty,
+            CardLook::new(Focus::Empty),
             &palette(),
         );
         let top = row_text(&buf, 0);
@@ -860,7 +915,7 @@ mod tests {
             Chrome::of(area),
             activity,
             meta,
-            focus,
+            CardLook::new(focus),
             palette,
         );
         buf

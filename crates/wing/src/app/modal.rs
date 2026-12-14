@@ -646,14 +646,23 @@ impl App {
         self.handle_settings_action(action);
     }
 
-    /// Escape ladder: close popup if active, otherwise clear/interrupt.
+    /// Escape ladder: popup → `/btw` card → clear the draft → interrupt.
     ///
-    /// Returns whether the Escape was the popup's alone: that path is the one
-    /// Escape that does **not** reach the app's own ladder, so its caller must
-    /// leave the Ctrl+C gesture alone (pre-lane behaviour, kept verbatim).
+    /// 卡片的优先级**取决于主 turn**：turn 在飞时 Esc 的意图是"停下"（卡片是被动观察面，
+    /// 保留），turn 空闲时卡片是最近出现的那个面，先关它 —— 而且**不发 InterruptSession**
+    /// （那会把还在飞的 aside 一起取消，而 v1 的"关卡片"只是隐藏）。
+    ///
+    /// Returns whether the Escape was one of the front-end layers' alone: those
+    /// paths do **not** reach the app's own ladder (interrupt / quit gesture), so
+    /// the caller must leave the Ctrl+C gesture alone (pre-lane behaviour, kept
+    /// verbatim for the popup and extended to the card).
     fn handle_escape_key(&mut self) -> bool {
         if self.popup.active.is_active() {
             self.popup.close_active();
+            return true;
+        }
+        if self.aside_card().is_some() && !self.turn.working {
+            self.close_aside();
             return true;
         }
         if !self.input.text().is_empty() {
