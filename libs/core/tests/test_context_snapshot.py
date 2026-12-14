@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -39,7 +40,7 @@ def make_cm(
     tmp_path: Path,
     *,
     session_id: str = "snapshot-cm",
-    compactor: Compactor | None = None,
+    compactor: Any = None,
 ) -> ContextManager:
     messages: TrackedList[ChainNode] = TrackedList(
         FileMessageLog(tmp_path / session_id)

@@ -36,7 +36,7 @@ from wing.aside import (
 )
 from wing.aside.spec import PURPOSE_BTW
 from wing.chain import TrackedList
-from wing.context import CacheLedger, Compactor, ContextManager
+from wing.context import CacheLedger, ContextManager
 from wing.context.cache_store import CacheStore
 from wing.context.snapshot import RequestSnapshot
 from wing.event import (
@@ -47,6 +47,7 @@ from wing.event import (
     AsideFailedEvent,
     AsideStartedEvent,
     LLMCallMetricsEvent,
+    WingEvent,
 )
 from wing.event_bus import event_bus
 from wing.provider.base import ModelProvider, RequestOptions
@@ -89,7 +90,7 @@ def make_cm(
     *,
     session_id: str = "aside-cm",
     system_prompt: str = "SYS-PROMPT",
-    compactor: Compactor | None = None,
+    compactor: Any = None,
 ) -> ContextManager:
     messages: TrackedList[ChainNode] = TrackedList(
         FileMessageLog(tmp_path / session_id)
@@ -132,7 +133,7 @@ class _StubProvider(ModelProvider):
         self._calls = [list(chunks) for chunks in calls] or [[]]
         self.seen: dict[str, Any] = {}
 
-    async def _generate(  # ty: ignore[invalid-method-override]
+    async def _generate(
         self,
         messages: list[Message],
         model: str,
@@ -320,7 +321,7 @@ class TestEvents:
         "event_cls",
         [AsideStartedEvent, AsideDeltaEvent, AsideDoneEvent, AsideFailedEvent],
     )
-    def test_events_are_broadcast_only(self, event_cls: type) -> None:
+    def test_events_are_broadcast_only(self, event_cls: type[WingEvent]) -> None:
         assert event_cls.persist is False
         assert event_cls.model_fields["type"].default not in FACT_EVENTS
         assert event_cls.model_fields["type"].default in EVENT_TYPES, (
@@ -555,7 +556,7 @@ class _HangingProvider(ModelProvider):
         super().__init__()
         self.entered = asyncio.Event()
 
-    async def _generate(  # ty: ignore[invalid-method-override]
+    async def _generate(
         self,
         messages: list[Message],
         model: str,

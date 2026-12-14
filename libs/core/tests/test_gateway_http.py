@@ -1831,11 +1831,9 @@ class TestSessionAside:
             "cache_verdict": "hit",
             "duration_ms": 1234,
         }
-        assert mock_runtime.aside_session.await_args.args == (
-            "test-id",
-            "why?",
-            "aside-1",
-        )
+        call = mock_runtime.aside_session.await_args
+        assert call is not None
+        assert call.args == ("test-id", "why?", "aside-1")
 
     def test_aside_generates_the_id_when_absent(self, client: TestClient, mock_runtime):
         """缺省 request_id：网关生成并把实际值回显（与 send 同一口径）。"""
@@ -1847,7 +1845,9 @@ class TestSessionAside:
 
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        generated = mock_runtime.aside_session.await_args.args[2]
+        call = mock_runtime.aside_session.await_args
+        assert call is not None
+        generated = call.args[2]
         assert data["request_id"] == generated
         assert generated and len(generated) == 32
         # 没有账本归因：null / 空串（不是编一个判定）
