@@ -31,9 +31,11 @@ use crate::util::format;
 
 /// 卡片比这更窄就不画：两条竖边加两格空气与一格正文，再窄只是一根竖线。
 ///
-/// 版面的调用方也要读它（不可绘的卡片不该占行），所以是 `pub` —— 与
-/// `ui::input_area::chrome` 的 `MIN_CARD_WIDTH` 同值，两张卡因此在同一列上退化。
-pub const MIN_CARD_WIDTH: u16 = 12;
+/// **同一个常量**是输入卡的（[`crate::ui::input_area::chrome::MIN_CARD_WIDTH`]）：
+/// 两张卡按同一列退化，改一处不会让它们错位。版面的调用方也读它（不可绘的卡片不该
+/// 占行），所以这里 `pub(crate)` 再导出一次。
+pub(crate) use crate::ui::input_area::chrome::MIN_CARD_WIDTH;
+
 /// 边框与正文字之间的空气（左右各一格）。
 const PAD: u16 = 1;
 /// `Q: ` 前缀（折行时续行用同样宽的空白缩进，问题的列因此对齐）。
@@ -120,7 +122,13 @@ impl AsideCard {
     }
 
     /// 失败：文案取代正文（渲染用 error 色），相转 Failed。
+    ///
+    /// **终局单调**：`Done` 是终态，迟到的失败（`aside_done` 先到、HTTP 往返随后
+    /// 超时 / 409）不得把用户正在读的答案换成错误——丢的不是状态，是内容。
     pub fn fail(&mut self, message: impl Into<String>) {
+        if self.phase == Phase::Done {
+            return;
+        }
         self.answer = message.into();
         self.note.clear();
         self.phase = Phase::Failed;
@@ -531,6 +539,23 @@ mod tests {
             .expect("failure message is the body");
         assert_eq!(failure.spans[0].style.fg, Some(palette.danger));
         assert!(card.note.is_empty(), "失败没有注脚（没有用量可说）");
+    }
+
+    /// 终局单调：`Done` 之后的失败（迟到的 HTTP 超时 / 409）不得抹掉答案。
+    ///
+    /// 丢的不是状态，是用户正在读的内容：`aside_done` 先到、回执随后失败时，答案必须
+    /// 留在屏幕上。
+    #[test]
+    fn a_late_failure_does_not_erase_a_done_answer() {
+        let mut card = done_card();
+        let note = card.note.clone();
+        assert_eq!(card.phase, Phase::Done);
+
+        card.fail("Aside failed: HTTP request failed: timed out");
+
+        assert_eq!(card.phase, Phase::Done, "Done 是终态");
+        assert_eq!(card.answer, "the lockfile drifted");
+        assert_eq!(card.note, note, "注脚也保留");
     }
 
     #[test]

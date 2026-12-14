@@ -6,8 +6,7 @@
 
 use super::support::*;
 use crate::app::*;
-use crate::protocol::ASIDE_DELTA_REASONING;
-use crate::protocol::ASIDE_DELTA_TEXT;
+use crate::protocol::AsideDeltaKind;
 use crate::protocol::EventMeta;
 use crate::protocol::WingEvent;
 use crate::ui::aside_card::Phase;
@@ -58,10 +57,10 @@ fn aside_done(request_id: &str, content: &str) -> WingEvent {
 }
 
 /// 一条 `aside_delta`（`kind` 决定它落到哪条通道）。
-fn aside_delta(request_id: &str, kind: &str, content: &str) -> WingEvent {
+fn aside_delta(request_id: &str, kind: AsideDeltaKind, content: &str) -> WingEvent {
     WingEvent::AsideDelta {
         purpose: "btw".into(),
-        kind: kind.into(),
+        kind,
         content: content.into(),
         meta: meta(request_id),
     }
@@ -248,7 +247,7 @@ fn test_deltas_accumulate_and_done_overwrites() {
         meta: meta(&request_id),
     });
     for chunk in ["the build ", "is broken"] {
-        app.handle_event(aside_delta(&request_id, ASIDE_DELTA_TEXT, chunk));
+        app.handle_event(aside_delta(&request_id, AsideDeltaKind::Text, chunk));
     }
     assert_eq!(app.aside_card().unwrap().answer, "the build is broken");
 
@@ -286,19 +285,23 @@ fn test_delta_kinds_land_on_separate_channels() {
 
     app.handle_event(aside_delta(
         &request_id,
-        ASIDE_DELTA_REASONING,
+        AsideDeltaKind::Reasoning,
         "look at the log",
     ));
     app.handle_event(aside_delta(
         &request_id,
-        ASIDE_DELTA_REASONING,
+        AsideDeltaKind::Reasoning,
         " then the lockfile",
     ));
     let card = app.aside_card().unwrap();
     assert_eq!(card.thinking, "look at the log then the lockfile");
     assert!(card.answer.is_empty(), "reasoning 不许进正文");
 
-    app.handle_event(aside_delta(&request_id, ASIDE_DELTA_TEXT, "stale cache"));
+    app.handle_event(aside_delta(
+        &request_id,
+        AsideDeltaKind::Text,
+        "stale cache",
+    ));
     let card = app.aside_card().unwrap();
     assert_eq!(card.answer, "stale cache");
     assert_eq!(
@@ -327,16 +330,23 @@ fn test_delta_kinds_land_on_separate_channels() {
     assert_eq!(card.answer, "stale cache");
 }
 
-/// 缺 `kind` / 空串 / 未知值：一律按正文处理（旧帧与新值都不污染答案）。
+/// 缺 `kind` / 空串 / 未知值的帧在**解码处**就失败：投影没有"未知 kind"这一支。
+///
+/// `aside_delta` 的形态与客户端同批发布，没有兜底分支：把思考静默画进正文（或反过来）
+/// 比一条解码错误难查得多。这条钉住「应用层拿不到坏 kind」这个前提。
 #[test]
-fn test_a_delta_without_a_usable_kind_falls_back_to_text() {
-    for kind in ["", "not-a-kind"] {
-        let mut app = app_with_aside("why?");
-        let request_id = aside_id(&app);
-        app.handle_event(aside_delta(&request_id, kind, "body"));
-        let card = app.aside_card().unwrap();
-        assert_eq!(card.answer, "body", "kind={kind:?}");
-        assert!(card.thinking.is_empty(), "kind={kind:?}");
+fn test_a_delta_without_a_valid_kind_never_reaches_the_app() {
+    for broken in [
+        r#""type": "aside_delta", "purpose": "btw", "content": "x""#,
+        r#""type": "aside_delta", "purpose": "btw", "kind": "", "content": "x""#,
+        r#""type": "aside_delta", "purpose": "btw", "kind": "thinking", "content": "x""#,
+    ] {
+        let frame =
+            format!(r#"{{{broken}, "created_at": "2026-01-02T03:04:05", "request_id": "r"}}"#);
+        assert!(
+            serde_json::from_str::<WingEvent>(&frame).is_err(),
+            "a bad kind must fail to decode: {frame}"
+        );
     }
 }
 
@@ -348,12 +358,12 @@ fn test_events_with_a_foreign_request_id_are_ignored() {
 
     app.handle_event(aside_delta(
         "some-other-request",
-        ASIDE_DELTA_TEXT,
+        AsideDeltaKind::Text,
         "not mine",
     ));
     app.handle_event(aside_delta(
         "some-other-request",
-        ASIDE_DELTA_REASONING,
+        AsideDeltaKind::Reasoning,
         "not mine either",
     ));
     app.handle_event(WingEvent::AsideFailed {
@@ -500,7 +510,8 @@ fn test_a_double_labelled_reason_collapses_to_one_label() {
         "Aside failed: LLM API error 500"
     );
 
-    // 409 的标签是 `Aside cancelled`，不许被改写成失败。
+    // 409 的标签是 `Aside cancelled`，不许被改写成失败；原因里的 `aside` 前缀也归一到
+    // 同一句 `interrupted`（取消的两种后端拼法只留一个动词）。
     let mut app = app_with_aside("why?");
     let request_id = aside_id(&app);
     app.handle_fetch_result(crate::app::intent::FetchResult {
@@ -512,8 +523,61 @@ fn test_a_double_labelled_reason_collapses_to_one_label() {
     });
     assert_eq!(
         app.aside_card().unwrap().answer,
-        "Aside cancelled: aside interrupted"
+        "Aside cancelled: interrupted"
     );
+}
+
+/// 被 interrupt 的两种后端拼法归一到 `Aside cancelled`（事件原文 / 409 回执两条路）。
+#[test]
+fn test_an_interrupted_aside_reads_as_cancelled_on_both_paths() {
+    // 事件路径：后端 `aside_failed(message="interrupted")`。
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(WingEvent::AsideFailed {
+        purpose: "btw".into(),
+        message: "interrupted".into(),
+        meta: meta(&request_id),
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside cancelled: interrupted"
+    );
+
+    // 回执路径：409 的分类文案是 `aside interrupted`（同样归一，且不叠标签）。
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.clone(),
+            message: "Aside cancelled: aside interrupted".into(),
+        },
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside cancelled: interrupted"
+    );
+}
+
+/// 终局单调（回执路径）：`aside_done` 先到、失败回执随后 —— 答案不许被覆写。
+#[test]
+fn test_a_late_failure_receipt_keeps_a_done_answer() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "the answer"));
+    assert_eq!(app.aside_card().unwrap().phase, Phase::Done);
+
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.clone(),
+            message: "Aside failed: HTTP request failed: timed out".into(),
+        },
+    });
+
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.phase, Phase::Done, "Done 是终态");
+    assert_eq!(card.answer, "the answer");
 }
 
 /// 卡片被关掉之后回执到达：认领失败 → 丢弃（关卡片只隐藏，请求继续跑）。

@@ -316,6 +316,11 @@ pub struct AsideUsage {
 }
 
 /// `POST /api/session/aside` 响应——旁路答案的**权威副本**（事件漏帧 / 断流时的兜底）。
+///
+/// 除 `request_id` 外每个字段都带 `#[serde(default)]`：Python 侧改名 / 改类型会让这里
+/// **静默**回落到默认值（`content` 变空串 → 卡片显示 `(no answer)`）。跨语言契约因此
+/// 由真序列化 fixture 钉住：`tests/fixtures/aside_response_wire.json`（每个字段都取
+/// 非默认值）+ `tests/wire_contract.rs` 的逐字段断言。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AsideResponse {
     pub ok: bool,

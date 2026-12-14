@@ -9,6 +9,7 @@ Aside = 当前请求前缀的冻结快照 + 一条追加的尾消息 → 恰好�
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Final, Literal
 
 from wing.schema import CacheObservation, LLMUsage, Message
 from wing.schema.cache import PURPOSE_ASIDE
@@ -16,10 +17,11 @@ from wing.schema.cache import PURPOSE_ASIDE
 PURPOSE_BTW = "btw"
 """`/btw` 的 purpose 词（事件与账本共用；将来 ``dream`` / ``predict`` 平级）。"""
 
-DELTA_TEXT = "text"
-DELTA_REASONING = "reasoning"
+DELTA_TEXT: Final = "text"
+DELTA_REASONING: Final = "reasoning"
 DELTA_KINDS = (DELTA_TEXT, DELTA_REASONING)
-"""增量通道词表（wire 契约的 ``aside_delta.kind``）。
+DeltaKind = Literal["text", "reasoning"]
+"""增量通道词表（wire 契约的 ``aside_delta.kind``）与它的类型。
 
 旁路叶子**不 import 事件层**（R7：它只允许 schema / common / provider / 快照），所以
 机制在这里给自己的两个通道命名；事件层在 ``wing/event/aside.py`` 声明同一组值，channel
@@ -90,6 +92,7 @@ __all__ = [
     "DELTA_KINDS",
     "DELTA_REASONING",
     "DELTA_TEXT",
+    "DeltaKind",
     "PURPOSE_BTW",
     "AsideEmpty",
     "AsideError",

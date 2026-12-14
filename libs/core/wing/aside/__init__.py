@@ -23,6 +23,7 @@ from .spec import (
     AsideProtocolError,
     AsideResult,
     AsideSpec,
+    DeltaKind,
     ledger_purpose,
 )
 
@@ -38,6 +39,7 @@ __all__ = [
     "AsideResult",
     "AsideRunner",
     "AsideSpec",
+    "DeltaKind",
     "btw_spec",
     "ledger_purpose",
 ]

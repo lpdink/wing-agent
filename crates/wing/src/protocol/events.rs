@@ -649,16 +649,16 @@ pub enum WingEvent {
 
     /// 旁路的流式增量：`kind` 说明这一段是正文还是思考。
     ///
-    /// `reasoning` 让等待答案的卡片有东西可显示（最近两行思考）：reasoning 与正文在流里
-    /// 交替出现，客户端按 `kind` 分流。两条流的权威副本都在 [`WingEvent::AsideDone`]。
+    /// `Reasoning` 让等待答案的卡片有东西可显示（最近两行思考）：两条流在不同时刻到达，
+    /// 客户端按 `kind` 分流。两条流的权威副本都在 [`WingEvent::AsideDone`]。
+    ///
+    /// `kind` **必填且封闭**：未知 / 空值一律解码失败——版本不一致要在解码处炸，
+    /// 而不是把思考静默画进正文。
     #[serde(rename = "aside_delta")]
     AsideDelta {
         #[serde(default)]
         purpose: String,
-        /// [`ASIDE_DELTA_TEXT`] 或 [`ASIDE_DELTA_REASONING`]；缺省（旧帧）/ 空串 / 未知值
-        /// 一律按正文处理。
-        #[serde(default = "text_kind")]
-        kind: String,
+        kind: AsideDeltaKind,
         content: String,
         #[serde(flatten)]
         meta: EventMeta,
@@ -808,13 +808,17 @@ pub enum WingEvent {
     Unknown,
 }
 
-/// `aside_delta.kind` 的正文通道（也是缺省值：旧帧没有这个字段）。
-pub const ASIDE_DELTA_TEXT: &str = "text";
-/// `aside_delta.kind` 的思考通道。
-pub const ASIDE_DELTA_REASONING: &str = "reasoning";
-
-fn text_kind() -> String {
-    ASIDE_DELTA_TEXT.to_owned()
+/// `aside_delta.kind` 的通道：正文或思考。
+///
+/// 封闭词表（`snake_case` 线格式）：未知值解码失败——把思考静默画进正文比一条报错难查
+/// 得多。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsideDeltaKind {
+    /// 答案正文（卡片加到 `answer`）。
+    Text,
+    /// 思考增量（卡片加到 `thinking`，等待态显示最近两行）。
+    Reasoning,
 }
 
 fn default_status_code() -> i32 {
@@ -2229,7 +2233,10 @@ mod tests {
         }
     }
 
-    /// `aside_delta`：`kind` 分流正文与思考；**缺 `kind` 的旧帧按正文处理**。
+    /// `aside_delta`：`kind` 是**必填的封闭词表**（`text` / `reasoning`）。
+    ///
+    /// 这个事件形态与镜像同批发布：缺字段 / 空串 / 未知值都是版本不一致，必须在解码处
+    /// 炸——把思考静默画进正文（或反过来）比一条报错难查得多。
     #[test]
     fn deserialize_aside_delta_event() {
         let json = r#"{
@@ -2249,7 +2256,7 @@ mod tests {
                 meta,
                 ..
             } => {
-                assert_eq!(kind, ASIDE_DELTA_REASONING);
+                assert_eq!(*kind, AsideDeltaKind::Reasoning);
                 assert_eq!(content, "look at the lockfile");
                 assert_eq!(meta.request_id, "req-aside-1");
             }
@@ -2257,30 +2264,25 @@ mod tests {
         }
         assert_eq!(event.event_type(), "aside_delta");
 
-        // 旧帧（`kind` 之前的口径）：缺这个键 = 正文。
-        let legacy = r#"{
-            "type": "aside_delta",
-            "purpose": "btw",
-            "content": "because the fixture is stale",
-            "created_at": "2026-01-02T03:04:05.123456",
-            "request_id": "req-aside-1"
-        }"#;
-        match serde_json::from_str::<WingEvent>(legacy) {
-            Ok(WingEvent::AsideDelta { kind, content, .. }) => {
-                assert_eq!(kind, ASIDE_DELTA_TEXT, "缺 kind 按正文处理");
-                assert_eq!(content, "because the fixture is stale");
+        // 正文通道照常解码。
+        let text = json.replace(r#""kind": "reasoning","#, r#""kind": "text","#);
+        match serde_json::from_str::<WingEvent>(&text) {
+            Ok(WingEvent::AsideDelta { kind, .. }) => {
+                assert_eq!(kind, AsideDeltaKind::Text);
             }
             other => panic!("expected AsideDelta, got {other:?}"),
         }
 
-        // 空串同样按正文（wire 契约的容错口径：客户端只把 reasoning 当思考）。
-        let empty_kind = legacy.replace(
-            r#""content": "because the fixture is stale","#,
-            r#""kind": "", "content": "because the fixture is stale","#,
-        );
-        match serde_json::from_str::<WingEvent>(&empty_kind) {
-            Ok(WingEvent::AsideDelta { kind, .. }) => assert!(kind.is_empty()),
-            other => panic!("expected AsideDelta, got {other:?}"),
+        // 缺字段 / 空串 / 未知值：一律解码失败（没有兜底分支）。
+        for broken in [
+            json.replace(r#""kind": "reasoning","#, ""),
+            json.replace(r#""kind": "reasoning","#, r#""kind": "","#),
+            json.replace(r#""kind": "reasoning","#, r#""kind": "thinking","#),
+        ] {
+            assert!(
+                serde_json::from_str::<WingEvent>(&broken).is_err(),
+                "an aside_delta without a valid kind must fail to decode: {broken}"
+            );
         }
     }
 

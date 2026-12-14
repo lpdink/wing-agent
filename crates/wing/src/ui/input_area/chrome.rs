@@ -61,7 +61,10 @@ pub const BORDER_ROWS: u16 = 2;
 /// Below this width the frame would leave nothing for the text: the composer
 /// degrades to a bare text area (no borders, no rails) instead of drawing a
 /// box the draft cannot live in.
-const MIN_CARD_WIDTH: u16 = 12;
+///
+/// `pub(crate)` because the `/btw` card reuses it (`ui::aside_card`): the two
+/// cards must give up their frame at the same column.
+pub(crate) const MIN_CARD_WIDTH: u16 = 12;
 /// Columns of air the floating card keeps on each side of its block.
 pub const CARD_MARGIN: u16 = 1;
 /// Width assumed before the first frame is drawn.

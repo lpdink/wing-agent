@@ -27,6 +27,7 @@ from .spec import (
     AsideProtocolError,
     AsideResult,
     AsideSpec,
+    DeltaKind,
 )
 
 if TYPE_CHECKING:
@@ -46,7 +47,7 @@ class AsideRunner:
         provider: ModelProvider,
         options: "RequestOptions | None" = None,
         stream: bool = True,
-        on_delta: Callable[[str, str], None] | None = None,
+        on_delta: Callable[[DeltaKind, str], None] | None = None,
     ) -> AsideResult:
         """发起一次流式调用并组装结果。
 

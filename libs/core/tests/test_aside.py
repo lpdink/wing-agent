@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from typing import get_args
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,7 @@ from wing.event import (
     LLMCallMetricsEvent,
     WingEvent,
 )
+from wing.event.aside import AsideDeltaKind as ASIDE_DELTA_KIND_LITERAL
 from wing.event_bus import event_bus
 from wing.provider.base import ModelProvider, RequestOptions
 from wing.schema import (
@@ -296,14 +298,16 @@ class TestRunner:
         assert result.reasoning_content == "look at the log then the lockfile"
 
     def test_delta_kinds_match_the_wire_vocabulary(self):
-        """机制自带的两个通道名 == 事件的 wire 词表（改一边就红）。
+        """三处词表 == 同一组事实：机制的、事件的常量、事件的字面量类型。
 
-        `wing/aside/**` 不能 import 事件层（R7 叶子纯净），所以两边各写一份词表；
-        这条把"两份"变成一份事实。
+        `wing/aside/**` 不能 import 事件层（R7 叶子纯净），所以机制自带两个通道名；
+        事件的 `kind` 是必填的封闭词表（`Literal`），构造用的常量是第二处拼写。
+        这条把"三份"钉成一份：任何一处改名，这里立刻红。
         """
         assert DELTA_KINDS == ASIDE_DELTA_KINDS
         assert DELTA_TEXT == ASIDE_DELTA_TEXT
         assert DELTA_REASONING == ASIDE_DELTA_REASONING
+        assert set(get_args(ASIDE_DELTA_KIND_LITERAL)) == set(ASIDE_DELTA_KINDS)
 
     @pytest.mark.asyncio
     async def test_text_with_tool_calls_reports_them_as_ignored(self):
@@ -434,7 +438,11 @@ class TestEvents:
             before = list(cm.get_context_window())
 
             sink.emit(AsideStartedEvent(purpose=PURPOSE_BTW))
-            sink.emit(AsideDeltaEvent(purpose=PURPOSE_BTW, content="hel"))
+            sink.emit(
+                AsideDeltaEvent(
+                    purpose=PURPOSE_BTW, kind=ASIDE_DELTA_TEXT, content="hel"
+                )
+            )
             sink.emit(
                 AsideDoneEvent(
                     purpose=PURPOSE_BTW,

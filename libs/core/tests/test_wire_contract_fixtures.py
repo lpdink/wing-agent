@@ -23,7 +23,12 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``_flush`` 的分批 / ``sub.visible`` 过滤 / archive 脏标记消费等**合并语义**由
 ``test_gateway_session_list.py`` 覆盖，不在本门禁内。
 
-消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面）与
+三份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
+``aside_response_wire.json``（``POST /api/session/aside`` 的 200 响应体，**每个字段都
+是非默认值**——那个镜像除 ``request_id`` 外全带 ``#[serde(default)]``，全默认样本挡不住
+"Python 改名 → Rust 静默回默认"）、``wire_events.jsonl``（WS 事件帧，含旁路四型）。
+
+消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应）与
 ``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
 重新生成：``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
 
@@ -67,6 +72,7 @@ from wing.event import (
     TurnResultEvent,
     wire_dump,
 )
+from wing.gateway.protocol.session import AsideResponse, AsideUsage
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
 from wing.store.models import TagMeta
@@ -83,6 +89,9 @@ _ASIDE_REQUEST = "req-contract-aside-1"
 _CLIENT = "contract-client"
 
 API_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_list_wire.json"
+ASIDE_FIXTURE = (
+    REPO_ROOT / "crates/wing-api-client/tests/fixtures/aside_response_wire.json"
+)
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
 
 
@@ -333,6 +342,35 @@ def aside_frames() -> list[str]:
     return [json.dumps(wire_dump(event)) for event in events]
 
 
+def aside_response_payload() -> dict[str, str]:
+    """`POST /api/session/aside` 的 200 响应体（真实 `AsideResponse` 序列化）。
+
+    **每个字段都取非默认值**：这个镜像除 `request_id` 外全带 `#[serde(default)]`，
+    Python 侧改名 / 改类型会让 Rust 静默落回默认值（卡片显示 `(no answer)`）而测试全
+    绿——一个全默认值的样本挡不住这件事。`model_dump(mode="json")` 与 FastAPI 的
+    `response_model` 渲染同一条路径（无别名、无 exclude）。
+
+    形状与 `session_list_payloads()` 一致（`{键: 响应体字符串}`）：`_render` 因此产出
+    同一形态的 JSON 文件，Rust 侧共用一个 `payload(key)` 读法。
+    """
+    response = AsideResponse(
+        ok=True,
+        request_id=_ASIDE_REQUEST,
+        content="because the fixture is stale",
+        stop_reason="end_turn",
+        tools_ignored=["Bash"],
+        usage=AsideUsage(prompt_tokens=1200, completion_tokens=80, cached_tokens=1000),
+        cache_expected_tokens=1000,
+        cache_verdict="hit",
+        duration_ms=1234,
+    )
+    return {
+        "aside_response": json.dumps(
+            response.model_dump(mode="json"), ensure_ascii=True
+        )
+    }
+
+
 def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
@@ -352,6 +390,7 @@ def test_fixtures_match_real_serialization() -> None:
     """freshness 门禁：committed fixture 必须逐字节等于当前真实序列化产物。"""
     expected = {
         API_FIXTURE: _render(session_list_payloads()),
+        ASIDE_FIXTURE: _render(aside_response_payload()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
     }
     for path, content in expected.items():
@@ -527,6 +566,8 @@ def test_event_frames_carry_non_null_naive_created_at() -> None:
 if __name__ == "__main__":
     with _utc_wire_clock():
         API_FIXTURE.write_text(_render(session_list_payloads()))
+        ASIDE_FIXTURE.write_text(_render(aside_response_payload()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
     print(f"wrote {API_FIXTURE}")
+    print(f"wrote {ASIDE_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")

@@ -18,10 +18,14 @@ from pydantic import Field
 
 from .base import WingEvent
 
-#: ``aside_delta.kind`` 的词表：正文 / 思考。空串或未知值一律按正文处理。
+#: ``aside_delta.kind`` 的封闭词表：正文 / 思考（构造这两个值都用它们）。
 ASIDE_DELTA_TEXT = "text"
 ASIDE_DELTA_REASONING = "reasoning"
 ASIDE_DELTA_KINDS = (ASIDE_DELTA_TEXT, ASIDE_DELTA_REASONING)
+
+AsideDeltaKind = Literal["text", "reasoning"]
+"""通道类型（`kind` 的取值域，与上面两个常量同一组值——`test_aside.py` 钉住相等）。
+未知值 / 空串 / 缺字段一律解码失败：事件与客户端镜像同批发布，没有兜底分支。"""
 
 
 class AsideStartedEvent(WingEvent):
@@ -39,14 +43,13 @@ class AsideDeltaEvent(WingEvent):
     断流时用它们对账）。reasoning 让等待答案的卡片有东西可显示（最近 2 行）而不是干等：
     两条流在不同时刻到达，客户端按 ``kind`` 分流。
 
-    ``kind`` 缺省 ``"text"``：旧帧没有这个字段，按正文处理（Rust 侧
-    ``#[serde(default = "text_kind")]`` 同口径）。
+    ``kind`` **必填**且是封闭词表（[`AsideDeltaKind`]）：事件与客户端镜像同批发布。
     """
 
     type: Literal["aside_delta"] = "aside_delta"
     persist: ClassVar[bool] = False
     purpose: str = ""
-    kind: str = ASIDE_DELTA_TEXT
+    kind: AsideDeltaKind
     content: str = ""
 
 
@@ -85,6 +88,7 @@ __all__ = [
     "ASIDE_DELTA_REASONING",
     "ASIDE_DELTA_TEXT",
     "AsideDeltaEvent",
+    "AsideDeltaKind",
     "AsideDoneEvent",
     "AsideFailedEvent",
     "AsideStartedEvent",

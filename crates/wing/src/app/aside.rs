@@ -15,6 +15,7 @@
 //! 两条路写同一句话（[`failure_line`] 归一文案），所以先后只影响新鲜度，不影响语法。
 
 use super::App;
+use crate::protocol::AsideDeltaKind;
 use crate::protocol::WingEvent;
 use crate::ui::aside_card::AsideCard;
 use crate::ui::aside_card::AsideOutcome;
@@ -123,12 +124,12 @@ impl App {
                 meta,
                 ..
             } => {
-                // 两条通道按 `kind` 分流：只有 `reasoning` 是思考，缺省 / 空串 / 未知值
-                // 都按正文（旧帧与新值都不会污染答案）。
-                if kind == crate::protocol::ASIDE_DELTA_REASONING {
-                    self.on_aside_thinking(&meta.request_id, &content);
-                } else {
-                    self.on_aside_delta(&meta.request_id, &content);
+                // 两条通道按 `kind` 穷尽分流（封闭词表：没有"未知值"这一支）。
+                match kind {
+                    AsideDeltaKind::Text => self.on_aside_delta(&meta.request_id, &content),
+                    AsideDeltaKind::Reasoning => {
+                        self.on_aside_thinking(&meta.request_id, &content);
+                    }
                 }
             }
             WingEvent::AsideDone {
@@ -211,9 +212,13 @@ fn outcome_of(response: &AsideResponse) -> AsideOutcome<'_> {
 /// 失败文案的唯一拼装点：一句 `Aside failed: …`（或 `Aside cancelled: …`）。
 ///
 /// 两个来源都会来：回执（[`super::runner`] 的 `aside_failure_message` 已分过类，自带
-/// 标签）与 `aside_failed` 事件（后端原文，通常没有标签）。后端 500 的 detail 自己就
-/// 是 `aside failed: {e}`，所以"标签 + 原因"会叠出两个前缀；这里剥掉重复的标签，
-/// 让用户看到的语法不随"哪条先到"漂移。
+/// 标签）与 `aside_failed` 事件（后端原文，通常没有标签）。两件归一化都在这里：
+///
+/// * 剥掉重复的标签 —— 后端 500 的 detail 自己就是 `aside failed: {e}`，"标签 + 原因"
+///   会叠出两个前缀；
+/// * **被 interrupt 的原因统一说 cancelled** —— 同一次取消，事件路径拿到的是后端原文
+///   `interrupted`，409 回执拿到的是 `aside interrupted`；不归一的话，用户看到的动词
+///   会随"哪条先到"变。
 fn failure_line(message: &str) -> String {
     let mut reason = message.trim();
     let mut cancelled = false;
@@ -228,6 +233,14 @@ fn failure_line(message: &str) -> String {
             continue;
         }
         break;
+    }
+    // 取消（不是失败）：两种后端拼法归一到同一句。
+    if matches!(
+        reason.to_ascii_lowercase().as_str(),
+        "interrupted" | "aside interrupted"
+    ) {
+        cancelled = true;
+        reason = "interrupted";
     }
     let label = if cancelled {
         "Aside cancelled"

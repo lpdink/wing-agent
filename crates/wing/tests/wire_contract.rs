@@ -18,6 +18,7 @@
 //! mirror deliberately does not consume are declared explicitly (a written
 //! decision, not a silent drop).
 
+use wing::protocol::AsideDeltaKind;
 use wing::protocol::WingEvent;
 
 const FRAMES: &str = include_str!("fixtures/wire_events.jsonl");
@@ -294,14 +295,34 @@ fn aside_frames_decode() {
     assert_eq!(meta.session_id.as_deref(), Some(SESSION));
     assert_eq!(meta.created_at, CREATED_NAIVE);
 
+    // 两条增量：正文与 reasoning 各一条（`kind` 是必填的封闭词表，决定卡片往哪条
+    // 通道追加；未知值在 `events.rs` 的解码处就失败）。
     let WingEvent::AsideDelta {
-        purpose, content, ..
-    } = decode("aside_delta", |_| true)
+        purpose,
+        kind,
+        content,
+        ..
+    } = decode("aside_delta", |raw| raw["kind"] == "text")
     else {
-        panic!("aside_delta frame decoded to the wrong variant");
+        panic!("aside_delta (text) frame decoded to the wrong variant");
     };
     assert_eq!(purpose, "btw");
+    assert_eq!(kind, AsideDeltaKind::Text);
+    assert_eq!(
+        wire(&kind),
+        serde_json::json!("text"),
+        "线格式是 snake_case"
+    );
     assert_eq!(content, "because the fixture is stale");
+
+    let WingEvent::AsideDelta { kind, content, .. } =
+        decode("aside_delta", |raw| raw["kind"] == "reasoning")
+    else {
+        panic!("aside_delta (reasoning) frame decoded to the wrong variant");
+    };
+    assert_eq!(kind, AsideDeltaKind::Reasoning);
+    assert_eq!(wire(&kind), serde_json::json!("reasoning"));
+    assert_eq!(content, "the fixture is generated");
 
     let WingEvent::AsideDone {
         purpose,
