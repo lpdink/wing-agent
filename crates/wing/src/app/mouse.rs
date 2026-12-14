@@ -5,7 +5,8 @@
 //! * [`App::pointer_owner`] walks [`POINTER_PRIORITY`] — the **one** place where the order (scrollbar
 //!   → sidebar → composer → chat band → status bar) is written down. A press is offered to each owner in turn
 //!   and the first claim wins;
-//! * the wheel scrolls the sidebar under the pointer and the chat view elsewhere;
+//! * the wheel scrolls the sidebar under the pointer, the `/btw` card under the pointer, and the
+//!   chat view elsewhere (a pointer over the card never reaches the chat);
 //! * hover belongs to the overlay scrollbar alone (it is the only thing that reacts to motion);
 //! * a drag / release does **not** re-pick an owner: it goes back to the region the press started in
 //!   (see [`super::selection_session`]), so a pointer that wanders out of the region keeps producing
@@ -26,6 +27,7 @@ use crate::ui::selection::SelectionRegion;
 use ratatui::layout::Position;
 
 use super::App;
+use super::frame::AsideGeometry;
 
 /// How a handled mouse event wants the next frame to happen.
 ///
@@ -165,6 +167,11 @@ impl App {
                     } else {
                         MouseOutcome::Ignored
                     };
+                }
+                // `/btw` 卡片：指针在卡片上时滚轮只滚卡片正文（不够滚也把事件吃掉，
+                // 不穿透去滚聊天 —— 指针下是卡片，不是聊天带）。
+                if let Some(geom) = self.geometry.aside_at(mouse.column, mouse.row) {
+                    return self.scroll_aside(down, geom);
                 }
                 if down {
                     self.chat
@@ -339,6 +346,29 @@ impl App {
             None => {}
         }
         MouseOutcome::Ignored
+    }
+
+    /// 滚轮落在 `/btw` 卡片上：只滚卡片正文（[`WHEEL_SCROLL_LINES`](super::WHEEL_SCROLL_LINES) 行）。
+    ///
+    /// 视图真的动了才 `Immediate`（一次直接的滚轮动作要立刻出帧）；内容不够滚 /
+    /// 已经到头 → `Ignored`（没变化，不重绘）——两种情况都不把事件交给聊天。
+    /// 卡片刚被关掉、这一帧还没重画时同理（屏幕上矩形还在，但没有可滚的东西）。
+    fn scroll_aside(&mut self, down: bool, geom: AsideGeometry) -> MouseOutcome {
+        let Some(card) = self.aside.as_mut() else {
+            return MouseOutcome::Ignored;
+        };
+        let rows = super::WHEEL_SCROLL_LINES;
+        let moved = if down {
+            card.scroll_down(rows, geom.total_lines, geom.rect.height)
+        } else {
+            card.scroll_up(rows, geom.total_lines, geom.rect.height)
+        };
+        if moved {
+            self.mark_dirty();
+            MouseOutcome::Immediate
+        } else {
+            MouseOutcome::Ignored
+        }
     }
 
     /// Grab the bar at a pressed row: the track jumps there, and the grip is

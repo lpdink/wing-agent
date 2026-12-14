@@ -144,6 +144,65 @@ fn test_geometry_is_rebuilt_by_every_frame() {
     );
 }
 
+/// 旁路卡片（`/btw`）的命中区是**画出来的那一帧**的记录：帧没画过 / 卡片没画 /
+/// 卡片关掉，都不认领任何位置（旧矩形因此不会继续吃滚轮）。
+#[test]
+fn test_the_aside_card_geometry_is_recorded_by_the_frame_that_drew_it() {
+    let mut app = test_app();
+    app.clear_welcome();
+    // 还没画过帧：没有卡片矩形，任何位置都不认领。
+    assert!(app.geometry.aside().is_none());
+    assert!(app.geometry.aside_at(10, 10).is_none());
+
+    assert!(app.try_frontend_command("/btw why?"));
+    app.drain_intents();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+
+    let geom = app.geometry.aside().expect("the card was drawn");
+    // 记的是卡片自己的矩形（带内留过边距）：紧贴聊天带下面、与输入卡同宽同列。
+    let band = app.geometry.chat_band();
+    let margin = crate::ui::input_area::chrome::CARD_MARGIN;
+    assert_eq!(geom.rect.y, band.bottom(), "the card band follows the chat");
+    assert_eq!(geom.rect.x, margin);
+    assert_eq!(geom.rect.width, 80 - 2 * margin);
+    assert_eq!(
+        geom.rect.height,
+        crate::ui::aside_card::height(geom.total_lines, 24),
+        "the recorded height is the one the layout gave the card"
+    );
+    assert_eq!(
+        geom.rect.bottom(),
+        app.geometry.composer_rect().y,
+        "no gap between the card and the composer"
+    );
+    assert!(geom.total_lines >= 2, "Q 行 + 等待态占位");
+    // 命中：矩形内认领，外面不认领。
+    assert_eq!(app.geometry.aside_at(geom.rect.x, geom.rect.y), Some(geom));
+    assert_eq!(
+        app.geometry
+            .aside_at(geom.rect.right() - 1, geom.rect.bottom() - 1),
+        Some(geom)
+    );
+    assert!(
+        app.geometry
+            .aside_at(geom.rect.x - 1, geom.rect.y)
+            .is_none()
+    );
+    assert!(
+        app.geometry
+            .aside_at(geom.rect.x, geom.rect.bottom())
+            .is_none()
+    );
+
+    // 关掉卡片再画一帧：记录清空，同一个位置不再属于卡片。
+    app.handle_key(key(crossterm::event::KeyCode::Esc));
+    assert!(app.aside_card().is_none());
+    draw(&mut app, &mut terminal);
+    assert!(app.geometry.aside().is_none(), "no card, no rect");
+    assert!(app.geometry.aside_at(geom.rect.x, geom.rect.y).is_none());
+}
+
 /// 会话版式里 popup 占的排版行也会被挤（ratatui 让小 `Length` 段让位给 `Min`），
 /// 列表窗口因此跟着被挤过的矩形收缩：走到末尾时高亮的那一条必须画在帧上。
 #[test]

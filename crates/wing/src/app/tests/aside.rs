@@ -10,10 +10,12 @@ use crate::protocol::AsideDeltaKind;
 use crate::protocol::EventMeta;
 use crate::protocol::WingEvent;
 use crate::ui::aside_card::Phase;
+use crate::ui::chat_view::ChatCell;
 use crate::ui::input_area::SubmitPayload;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
+use crossterm::event::MouseEventKind;
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -962,4 +964,257 @@ fn test_the_card_title_says_escape_closes_even_while_the_turn_runs() {
     let text = frame_text(terminal.backend().buffer());
     assert!(text.contains("Esc close"), "{text}");
     assert!(!text.contains("Esc interrupt"), "{text}");
+}
+
+// ── 滚轮滚动卡片 ────────────────────────────────────────
+
+/// 40 行答案（任何可见窗口都装不下）与一条能滚的聊天消息。
+fn long_answer() -> String {
+    (0..40)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn tall_chat() -> String {
+    (0..30)
+        .map(|n| format!("chat line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 一张正文溢出的卡片 + 一条能滚的聊天（两者的滚动位置可以互相做见证）。
+fn app_with_scrollable_card() -> App {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, &long_answer()));
+    app.chat.push(ChatCell::UserMessage(tall_chat().into()));
+    app
+}
+
+fn line_text(line: &ratatui::text::Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+/// 一帧里某一行的整行文本（含边框）。
+fn row_text(buf: &ratatui::buffer::Buffer, row: u16) -> String {
+    (buf.area.x..buf.area.right())
+        .map(|x| buf[(x, row)].symbol().to_owned())
+        .collect()
+}
+
+/// 卡片正文行画在格子里时两端是竖边与空气，比对内容前先剥掉。
+fn painted(row: &str) -> &str {
+    row.trim_matches(|c| c == '│' || c == ' ')
+}
+
+/// 指针在卡片上滚轮：只滚卡片正文，聊天一动不动；画出来的是钉住的那一段。
+#[test]
+fn test_the_wheel_over_the_card_scrolls_the_card_not_the_chat() {
+    let mut app = app_with_scrollable_card();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+
+    let geom = app.geometry.aside().expect("the card was drawn");
+    let visible = geom.rect.height as usize - 1;
+    assert!(
+        geom.total_lines > visible,
+        "the fixture must overflow: {} lines in {visible} rows",
+        geom.total_lines
+    );
+    let chat_before = app.chat.scroll_position();
+    assert!(chat_before > 0, "the chat has somewhere to scroll");
+    let at = (geom.rect.x + 2, geom.rect.y + 2);
+
+    assert_eq!(
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+        MouseOutcome::Immediate,
+        "滚轮动了卡片 → 立刻出帧"
+    );
+    let pinned = geom.total_lines - visible - WHEEL_SCROLL_LINES;
+    assert_eq!(app.aside_card().unwrap().scroll_top(), Some(pinned));
+    assert_eq!(app.chat.scroll_position(), chat_before, "聊天一动不动");
+
+    // 这一帧画的是钉住的窗口（不是尾部）：每一行正文都是 `lines[pinned + i]`。
+    draw(&mut app, &mut terminal);
+    let body: Vec<String> = app
+        .aside_card()
+        .unwrap()
+        .lines(
+            crate::ui::aside_card::content_width(geom.rect.width),
+            &app.palette(),
+        )
+        .iter()
+        .map(line_text)
+        .collect();
+    let buf = terminal.backend().buffer();
+    for index in 0..visible {
+        let row = row_text(buf, geom.rect.y + 1 + index as u16);
+        assert_eq!(
+            painted(&row),
+            body[pinned + index].trim(),
+            "row {index} should hold lines[{}]\n{}",
+            pinned + index,
+            frame_text(buf)
+        );
+    }
+    let text = frame_text(buf);
+    assert!(
+        text.contains("Esc close · scroll"),
+        "溢出时标题提示带 scroll:\n{text}"
+    );
+
+    // 下滚回到底边：恢复 tail-follow，画的是尾部那一段。
+    let steps = (pinned.div_ceil(WHEEL_SCROLL_LINES)) + 1;
+    for _ in 0..steps {
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollDown, at));
+    }
+    assert_eq!(
+        app.aside_card().unwrap().scroll_top(),
+        None,
+        "到底 = tail-follow"
+    );
+    draw(&mut app, &mut terminal);
+    let buf = terminal.backend().buffer();
+    let max_start = geom.total_lines - visible;
+    for index in 0..visible {
+        let row = row_text(buf, geom.rect.y + 1 + index as u16);
+        assert_eq!(
+            painted(&row),
+            body[max_start + index].trim(),
+            "row {index} should hold the tail lines[{}]\n{}",
+            max_start + index,
+            frame_text(buf)
+        );
+    }
+}
+
+/// 指针在卡片外（聊天带上）滚轮：只滚聊天，卡片的滚动状态不动。
+#[test]
+fn test_the_wheel_off_the_card_still_scrolls_the_chat() {
+    let mut app = app_with_scrollable_card();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let band = app.geometry.chat_band();
+    let at = (band.x + 2, band.y + 1);
+    assert!(
+        app.geometry.aside_at(at.0, at.1).is_none(),
+        "the pointer must be off the card"
+    );
+
+    let chat_before = app.chat.scroll_position();
+    assert!(chat_before >= WHEEL_SCROLL_LINES, "the chat has room");
+    assert_eq!(
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+        MouseOutcome::Immediate
+    );
+    assert_eq!(app.chat.scroll_position(), chat_before - WHEEL_SCROLL_LINES);
+    assert_eq!(app.aside_card().unwrap().scroll_top(), None, "卡片没被滚");
+}
+
+/// 指针在卡片上、但内容不够滚：吃掉事件（不重绘），**不穿透**去滚聊天。
+#[test]
+fn test_a_card_that_fits_swallows_the_wheel_instead_of_scrolling_the_chat() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "short answer"));
+    app.chat.push(ChatCell::UserMessage(tall_chat().into()));
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+
+    let geom = app.geometry.aside().expect("the card was drawn");
+    assert!(
+        geom.total_lines < geom.rect.height as usize,
+        "the fixture must fit: {} lines in {} rows",
+        geom.total_lines,
+        geom.rect.height - 1
+    );
+    let chat_before = app.chat.scroll_position();
+    let at = (geom.rect.x + 2, geom.rect.y + 2);
+
+    for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+        assert_eq!(
+            app.handle_mouse(mouse_at(kind, at)),
+            MouseOutcome::Ignored,
+            "没得滚 → 不重绘"
+        );
+        assert_eq!(
+            app.chat.scroll_position(),
+            chat_before,
+            "{kind:?} 不许穿到聊天"
+        );
+        assert_eq!(app.aside_card().unwrap().scroll_top(), None);
+    }
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("Esc close"), "{text}");
+    assert!(!text.contains("· scroll"), "不溢出就不写 scroll:\n{text}");
+}
+
+/// 卡片关掉之后：旧矩形先吃掉这一次滚轮（屏幕上卡片还在，没有可滚的东西，也不漏给
+/// 聊天），下一帧矩形作废，同一个位置的滚轮回落到聊天。
+#[test]
+fn test_a_closed_card_releases_the_wheel_back_to_the_chat() {
+    let mut app = app_with_scrollable_card();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let geom = app.geometry.aside().expect("the card was drawn");
+    let at = (geom.rect.x + 2, geom.rect.y + 2);
+    let chat_before = app.chat.scroll_position();
+
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.aside_card().is_none(), "Esc 关掉了卡片");
+    assert_eq!(
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+        MouseOutcome::Ignored,
+        "还没重画的旧矩形：没有卡片可滚，也不漏给聊天"
+    );
+    assert_eq!(app.chat.scroll_position(), chat_before);
+
+    draw(&mut app, &mut terminal);
+    assert!(app.geometry.aside().is_none(), "卡片没了，命中区跟着作废");
+    let chat_before = app.chat.scroll_position();
+    assert_eq!(
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+        MouseOutcome::Immediate
+    );
+    assert_eq!(
+        app.chat.scroll_position(),
+        chat_before - WHEEL_SCROLL_LINES,
+        "旧位置上的滚轮回落到聊天"
+    );
+}
+
+/// 卡片画不出来（窄终端 / 矮终端）时旧矩形同样失效：滚轮不再属于卡片。
+#[test]
+fn test_an_undrawable_card_releases_the_wheel_back_to_the_chat() {
+    for (width, height) in [(13u16, 24u16), (80, 5)] {
+        let mut app = app_with_scrollable_card();
+        let mut terminal = test_terminal(80, 24);
+        draw(&mut app, &mut terminal);
+        let geom = app.geometry.aside().expect("drawn at 80x24");
+        let at = (geom.rect.x + 2, geom.rect.y + 2);
+
+        // 终端变成卡片画不出来的尺寸（窄 / 矮）：卡片让位，旧矩形作废。
+        let mut terminal = test_terminal(width, height);
+        draw(&mut app, &mut terminal);
+        assert!(
+            app.geometry.aside().is_none(),
+            "{width}x{height}: the card is not drawn"
+        );
+        assert!(app.aside_card().is_some(), "状态还在，只是画不出来");
+
+        assert_eq!(
+            app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+            MouseOutcome::Immediate,
+            "{width}x{height}: 滚轮归聊天"
+        );
+        assert_eq!(
+            app.aside_card().unwrap().scroll_top(),
+            None,
+            "{width}x{height}: 卡片没被滚"
+        );
+    }
 }
