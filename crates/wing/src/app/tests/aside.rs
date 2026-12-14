@@ -688,6 +688,121 @@ fn test_esc_closes_the_popup_before_the_card() {
     assert!(app.aside_card().is_none(), "第二次 Esc 才关卡片");
 }
 
+/// 所有「Esc 此刻做什么」的提示都读同一条判据（`esc_closes_aside`）：卡片占着 Esc 时
+/// 只能承诺关卡片，`Esc to interrupt` 一句都不许留在屏幕上。
+///
+/// ask 面板的 placeholder 随卡片出现 / 消失更新。
+#[test]
+fn test_the_ask_placeholder_follows_which_escape_will_do() {
+    let mut app = test_app();
+    app.clear_welcome();
+    app.register_ask_panel(single_choice_panel("ask-1", &["one", "two"]));
+    assert_eq!(app.input.placeholder, "Answering above · Esc to interrupt");
+
+    // 卡片出现：placeholder 改说真话（此刻 Esc 只会关卡片）。
+    assert!(app.try_frontend_command("/btw why?"));
+    app.drain_intents();
+    assert_eq!(app.input.placeholder, "Answering above · Esc closes /btw");
+    assert!(!app.input.placeholder.contains("Esc to interrupt"));
+
+    // Esc 把卡片关掉（ask 面板还在）：placeholder 恢复原文案。
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.aside_card().is_none(), "Esc 关掉的是卡片");
+    assert_eq!(app.ask_panels.len(), 1, "ask 面板没被动");
+    assert_eq!(app.input.placeholder, "Answering above · Esc to interrupt");
+}
+
+/// Ctrl+C 第一次的 toast 同样按判据分叉（有卡片时不再说 `Esc to interrupt`）。
+#[test]
+fn test_the_ctrl_c_toast_follows_which_escape_will_do() {
+    let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+    let mut app = app_with_aside("why?");
+    app.handle_key(ctrl_c());
+    let toast = app.toast.as_ref().expect("first press warns");
+    assert_eq!(toast.message, "Press Ctrl+C again to quit, Esc closes /btw");
+
+    // 没有卡片：原文案。
+    let mut app = app_with_aside("why?");
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.aside_card().is_none());
+    app.handle_key(ctrl_c());
+    let toast = app.toast.as_ref().expect("first press warns");
+    assert_eq!(
+        toast.message,
+        "Press Ctrl+C again to quit, Esc to interrupt"
+    );
+}
+
+/// Ask 面板的页脚图例也读那条判据：卡片占着 Esc 时写 `Esc closes /btw`，关掉卡片之后
+/// 回到 `Esc interrupt`。两种到达顺序都要成立（ask 先 / 卡片先）。
+#[test]
+fn test_the_ask_cell_footer_follows_which_escape_will_do() {
+    use crate::ui::cells::ask_msg::AskMessage;
+
+    // ask 先到、卡片后到。
+    let mut app = test_app();
+    app.clear_welcome();
+    let panel = single_choice_panel("ask-1", &["one", "two"]);
+    app.chat.push(ChatCell::Ask(AskMessage::new(panel.clone())));
+    app.register_ask_panel(panel);
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("Esc interrupt"), "{text}");
+
+    assert!(app.try_frontend_command("/btw why?"));
+    app.drain_intents();
+    draw(&mut app, &mut terminal);
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("Esc closes /btw"), "{text}");
+    assert!(!text.contains("Esc interrupt"), "{text}");
+
+    // Esc 关掉卡片：页脚回到原文案（ask 面板还在）。
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.aside_card().is_none(), "Esc 关掉的是卡片");
+    assert_eq!(app.ask_panels.len(), 1);
+    draw(&mut app, &mut terminal);
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("Esc interrupt"), "{text}");
+    assert!(!text.contains("Esc closes /btw"), "{text}");
+
+    // 卡片先到、ask 后到：新推的 ask cell 照当前事实盖章。
+    let mut app = app_with_aside("why?");
+    let panel = single_choice_panel("ask-2", &["one", "two"]);
+    app.chat.push(ChatCell::Ask(AskMessage::new(panel.clone())));
+    app.register_ask_panel(panel);
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("Esc closes /btw"), "{text}");
+    assert!(!text.contains("Esc interrupt"), "{text}");
+}
+
+/// `/compact` 被在飞的 turn 拒掉时，toast 说的是真实步骤：有卡片时先关卡片再打断。
+#[test]
+fn test_the_compact_busy_toast_follows_which_escape_will_do() {
+    let mut app = app_with_running_turn();
+    assert!(app.try_frontend_command("/compact"));
+    let toast = app.toast.as_ref().expect("explains why it was refused");
+    assert_eq!(
+        toast.message,
+        "Session is busy — press Esc to interrupt, then /compact"
+    );
+
+    let mut app = app_with_running_turn();
+    app.clear_welcome();
+    assert!(app.try_frontend_command("/btw what is this?"));
+    app.drain_intents();
+    assert!(app.try_frontend_command("/compact"));
+    let toast = app.toast.as_ref().expect("explains why it was refused");
+    assert_eq!(
+        toast.message,
+        "Session is busy — press Esc to close /btw, then Esc to interrupt, then /compact"
+    );
+    assert!(!app.compacting, "still refused");
+}
+
 // ── /btw 的落地（`dispatch_aside`）──
 //
 // 直接驱动派发，验证无连接、成功、409、500 四条回执路径（错误分类在

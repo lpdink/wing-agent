@@ -37,9 +37,12 @@ impl App {
     /// 这一帧的 Esc 会不会关卡片：**有卡片就关**，与主 turn 是否在飞无关（见
     /// [`super::modal`] 的阶梯：popup → 卡片 → 清草稿 → interrupt）。
     ///
-    /// 判据只有这一份：`modal` 只调它。关卡片只是隐藏（[`Self::close_aside`]），
-    /// 不发 `InterruptSession` —— 那会把还在飞的旁路一起取消，也不是用户按 Esc 时
-    /// 想做的事（想打断 turn 再按一次，那时已经没有卡片了）。
+    /// 判据只有这一份：Esc 阶梯（`modal`）与所有「Esc 此刻做什么」的提示文案都读它 ——
+    /// 活动栏（`mod` 的 `ActivityRail`）、ask 面板的 placeholder 与页脚图例
+    /// （`refresh_ask_placeholder` / `ChatView::set_ask_esc_closes_aside`）、退出与
+    /// `/compact` 的 toast。关卡片只是隐藏（[`Self::close_aside`]），不发
+    /// `InterruptSession` —— 那会把还在飞的旁路一起取消，也不是用户按 Esc 时想做的事
+    /// （想打断 turn 再按一次，那时已经没有卡片了）。
     ///
     /// 判的是**状态**（卡片在不在），不是「画不画得出来」：窄 / 矮终端把卡片挤掉时
     /// 它仍然占这一档（再按一次才打断）。Esc 的含义不该随一次 resize 变。
@@ -50,12 +53,14 @@ impl App {
     /// 登记一次新旁路：替换旧卡片（只有一条卡片带）。
     pub(super) fn start_aside(&mut self, request_id: String, question: String) {
         self.aside = Some(AsideCard::new(request_id, question));
+        self.sync_escape_hints();
         self.mark_dirty();
     }
 
     /// 关卡片（只隐藏；在飞请求继续跑，它的结果无处可落即丢）。
     pub(super) fn close_aside(&mut self) {
         if self.aside.take().is_some() {
+            self.sync_escape_hints();
             self.mark_dirty();
         }
     }
@@ -63,8 +68,22 @@ impl App {
     /// 刷新 / 切会话 / `/clear`：卡片不持久，直接丢。
     pub(super) fn clear_aside(&mut self) {
         if self.aside.take().is_some() {
+            self.sync_escape_hints();
             self.mark_dirty();
         }
+    }
+
+    /// 卡片出现 / 消失之后，把「Esc 此刻做什么」的那些**缓存过的**提示跟上。
+    ///
+    /// 读的是同一条判据 [`Self::esc_closes_aside`]（与 Esc 阶梯、活动栏同一份）：
+    /// * ask 面板的 placeholder（`refresh_ask_placeholder`，可安全重复调用）；
+    /// * transcript 里 ask 面板的页脚图例（`Esc interrupt` ↔ `Esc closes /btw`，
+    ///   `ChatView::set_ask_esc_closes_aside` 自己按值变化作废缓存行）。
+    ///
+    /// 活动栏与 toast 是每帧 / 每次现算的，不需要在这里刷新。
+    fn sync_escape_hints(&mut self) {
+        self.refresh_ask_placeholder();
+        self.chat.set_ask_esc_closes_aside(self.esc_closes_aside());
     }
 
     /// 认领键：事件与回执的 `request_id` 必须就是这张卡的。

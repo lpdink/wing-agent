@@ -44,24 +44,37 @@ pub struct AskMessage {
     /// The normalized panel (render snapshot; interactive state is owned by
     /// the App and mirrored back through `ChatView::update_ask_panel`).
     pub panel: AskPanel,
+    /// Esc 此刻会不会打断 turn：`false` = 一张 `/btw` 卡片占着它（先关卡片）。
+    ///
+    /// 页脚图例跟着它走 —— 卡片在场时不能还写着 `Esc interrupt`。由
+    /// `ChatView::set_ask_esc_closes_aside` 统一写入（它同时作废缓存行）。
+    pub(crate) esc_closes_aside: bool,
 }
 
 impl AskMessage {
     /// Wrap a normalized ask panel into a chat cell.
     pub fn new(panel: AskPanel) -> Self {
-        Self { panel }
+        Self {
+            panel,
+            esc_closes_aside: false,
+        }
     }
 
     /// Render to lines.
     pub fn to_lines(&self, palette: &ThemePalette, width: u16) -> Vec<Line<'static>> {
-        panel_lines(&self.panel, palette, width)
+        panel_lines(&self.panel, palette, width, self.esc_closes_aside)
     }
 }
 
 // ── Panel rendering ─────────────────────────────────────────────
 
 /// Render the panel: tab bar, current page (live) or the Q&A record (settled).
-fn panel_lines(panel: &AskPanel, palette: &ThemePalette, width: u16) -> Vec<Line<'static>> {
+fn panel_lines(
+    panel: &AskPanel,
+    palette: &ThemePalette,
+    width: u16,
+    esc_closes_aside: bool,
+) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     // Tab bar: the questions (plus the confirm page) are the navigation
@@ -99,7 +112,7 @@ fn panel_lines(panel: &AskPanel, palette: &ThemePalette, width: u16) -> Vec<Line
         option_rows(panel, palette, width, &mut lines);
     }
     lines.push(Line::from(""));
-    lines.push(footer(footer_hint(panel), palette));
+    lines.push(footer(&footer_hint(panel, esc_closes_aside), palette));
     lines.push(Line::from(""));
     lines
 }
@@ -627,19 +640,28 @@ fn edit_spans(
 }
 
 /// Footer key hints — variant per interaction state.
-fn footer_hint(panel: &AskPanel) -> &'static str {
-    if panel.on_confirm_page() {
-        "↑↓ select · Enter confirm · ←→ switch · Esc interrupt"
+///
+/// 最后那半句说的是 Esc **此刻**做什么：`esc_closes_aside` 为真时（一张 `/btw`
+/// 卡片占着它）写 `Esc closes /btw`，不写一句这一步做不到的 `Esc interrupt`。
+fn footer_hint(panel: &AskPanel, esc_closes_aside: bool) -> String {
+    let keys = if panel.on_confirm_page() {
+        "↑↓ select · Enter confirm · ←→ switch"
     } else if panel.editing() {
-        "type · Enter confirm · ←→ move cursor · ↑↓ back to list · Esc interrupt"
+        "type · Enter confirm · ←→ move cursor · ↑↓ back to list"
     } else if panel.questions[panel.current].multi_select {
         // 措辞分工：↑↓ 只移动光标，选中由 Space/Tab 完成——曾用
         // `↑↓ select` 与 `Space/Tab toggle` 并列，用户误以为光标
         // 移过去即选中，Enter 推进后零作答提交（#112）。
-        "↑↓ move · Space/Tab select · Enter next · ←→ switch · Esc interrupt"
+        "↑↓ move · Space/Tab select · Enter next · ←→ switch"
     } else {
-        "↑↓ move · Enter next · ←→ switch · Esc interrupt"
-    }
+        "↑↓ move · Enter next · ←→ switch"
+    };
+    let esc = if esc_closes_aside {
+        "Esc closes /btw"
+    } else {
+        "Esc interrupt"
+    };
+    format!("{keys} · {esc}")
 }
 
 // ── Helpers ──────────────────────────────────────────────────────
@@ -751,6 +773,27 @@ mod tests {
         // No synthetic letters anywhere.
         assert!(!out.contains("A."), "{out}");
         assert!(!out.contains("B."), "{out}");
+    }
+
+    /// 页脚最后那半句说的是 Esc 此刻做什么：一张 `/btw` 卡片占着 Esc 时写
+    /// `Esc closes /btw`，不再写 `Esc interrupt`（其余键位不变）。
+    #[test]
+    fn the_footer_follows_which_escape_will_do() {
+        let mut msg = AskMessage::new(multi_panel());
+        let out = text(&msg.to_lines(&p(), 80));
+        assert!(
+            out.contains("↑↓ move · Enter next · ←→ switch · Esc interrupt"),
+            "{out}"
+        );
+        assert!(!out.contains("Esc closes /btw"), "{out}");
+
+        msg.esc_closes_aside = true;
+        let out = text(&msg.to_lines(&p(), 80));
+        assert!(
+            out.contains("↑↓ move · Enter next · ←→ switch · Esc closes /btw"),
+            "{out}"
+        );
+        assert!(!out.contains("Esc interrupt"), "{out}");
     }
 
     #[test]

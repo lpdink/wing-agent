@@ -106,6 +106,12 @@ pub struct ChatView {
     rebuilds: u64,
     /// Queue reconciliation can move or replace bubbles without changing their count.
     pending_revision: u64,
+    /// Esc 此刻会不会打断 turn：`false` = 一张 `/btw` 卡片占着它（先关卡片）。
+    ///
+    /// 帧外的事实（由 App 经 [`ChatView::set_ask_esc_closes_aside`] 写入），只有 ask
+    /// 面板的页脚图例读它：卡片在场时那里写 `Esc closes /btw`，不写 `Esc interrupt`。
+    /// 新插入的 ask cell 也照它盖章（`insert_cell`），所以哪条路径推的格子都一致。
+    ask_esc_closes_aside: bool,
     /// Ctrl+O 的全局展开覆盖（`None` = 跟随 `rendering.thinking` 的默认）。
     ///
     /// 会话级状态、只由 Ctrl+O 写；渲染期经 `CellContext` 下发（整条
@@ -168,6 +174,7 @@ impl ChatView {
             last_total: 0,
             rebuilds: 0,
             pending_revision: 0,
+            ask_esc_closes_aside: false,
             thinking_expanded: None,
             geometry: ChatGeometry::default(),
             frame_links: LinkTable::new(),

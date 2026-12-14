@@ -562,8 +562,14 @@ impl App {
         self.ctrl_c_last = Some(now);
         self.ctrl_c_count += 1;
         if self.ctrl_c_count == 1 {
+            // 提示里的 `Esc …` 说的是此刻真实的下一步：卡片占着 Esc 时先关卡片。
+            let hint = if self.esc_closes_aside() {
+                "Esc closes /btw"
+            } else {
+                "Esc to interrupt"
+            };
             self.show_toast(Toast::warning(
-                "Press Ctrl+C again to quit, Esc to interrupt",
+                format!("Press Ctrl+C again to quit, {hint}"),
                 std::time::Duration::from_secs(2),
             ));
         }
@@ -941,9 +947,17 @@ impl App {
     }
 
     /// Refresh the input placeholder to reflect the active (front) ask state.
+    ///
+    /// 提示里那半句 `Esc …` 说的是 Esc **此刻**会做什么（[`App::esc_closes_aside`]）：
+    /// 一张 `/btw` 卡片占着 Esc 时它只能承诺关卡片，不能承诺打断。卡片出现 / 消失时
+    /// `app::aside` 会再调这里一次（可安全重复调用）。
     pub(super) fn refresh_ask_placeholder(&mut self) {
         if self.ask_panels.front().is_some() {
-            self.input.placeholder = "Answering above · Esc to interrupt".into();
+            self.input.placeholder = if self.esc_closes_aside() {
+                "Answering above · Esc closes /btw".into()
+            } else {
+                "Answering above · Esc to interrupt".into()
+            };
         } else {
             self.input.placeholder = "今天构建什么？".into();
         }
