@@ -18,6 +18,11 @@ from pydantic import Field
 
 from .base import WingEvent
 
+#: ``aside_delta.kind`` 的词表：正文 / 思考。空串或未知值一律按正文处理。
+ASIDE_DELTA_TEXT = "text"
+ASIDE_DELTA_REASONING = "reasoning"
+ASIDE_DELTA_KINDS = (ASIDE_DELTA_TEXT, ASIDE_DELTA_REASONING)
+
 
 class AsideStartedEvent(WingEvent):
     """受理信号：其它订阅者据此知道「有个旁路在跑」。"""
@@ -28,14 +33,20 @@ class AsideStartedEvent(WingEvent):
 
 
 class AsideDeltaEvent(WingEvent):
-    """流式正文增量（只流正文，不流 reasoning）。
+    """流式增量：``kind`` 说明这一段是正文还是思考。
 
-    观感面：`aside_done.content` 才是权威全文（漏帧 / 断流时用它对账）。
+    观感面：`aside_done.content` / `aside_done.reasoning_content` 才是权威副本（漏帧 /
+    断流时用它们对账）。reasoning 让等待答案的卡片有东西可显示（最近 2 行）而不是干等：
+    两条流在不同时刻到达，客户端按 ``kind`` 分流。
+
+    ``kind`` 缺省 ``"text"``：旧帧没有这个字段，按正文处理（Rust 侧
+    ``#[serde(default = "text_kind")]`` 同口径）。
     """
 
     type: Literal["aside_delta"] = "aside_delta"
     persist: ClassVar[bool] = False
     purpose: str = ""
+    kind: str = ASIDE_DELTA_TEXT
     content: str = ""
 
 
@@ -70,6 +81,9 @@ class AsideFailedEvent(WingEvent):
 
 
 __all__ = [
+    "ASIDE_DELTA_KINDS",
+    "ASIDE_DELTA_REASONING",
+    "ASIDE_DELTA_TEXT",
     "AsideDeltaEvent",
     "AsideDoneEvent",
     "AsideFailedEvent",

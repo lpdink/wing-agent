@@ -6,6 +6,8 @@
 
 use super::support::*;
 use crate::app::*;
+use crate::protocol::ASIDE_DELTA_REASONING;
+use crate::protocol::ASIDE_DELTA_TEXT;
 use crate::protocol::EventMeta;
 use crate::protocol::WingEvent;
 use crate::ui::aside_card::Phase;
@@ -51,6 +53,16 @@ fn aside_done(request_id: &str, content: &str) -> WingEvent {
         cache_verdict: String::new(),
         duration_ms: 0,
         model: String::new(),
+        meta: meta(request_id),
+    }
+}
+
+/// 一条 `aside_delta`（`kind` 决定它落到哪条通道）。
+fn aside_delta(request_id: &str, kind: &str, content: &str) -> WingEvent {
+    WingEvent::AsideDelta {
+        purpose: "btw".into(),
+        kind: kind.into(),
+        content: content.into(),
         meta: meta(request_id),
     }
 }
@@ -236,11 +248,7 @@ fn test_deltas_accumulate_and_done_overwrites() {
         meta: meta(&request_id),
     });
     for chunk in ["the build ", "is broken"] {
-        app.handle_event(WingEvent::AsideDelta {
-            purpose: "btw".into(),
-            content: chunk.into(),
-            meta: meta(&request_id),
-        });
+        app.handle_event(aside_delta(&request_id, ASIDE_DELTA_TEXT, chunk));
     }
     assert_eq!(app.aside_card().unwrap().answer, "the build is broken");
 
@@ -267,17 +275,87 @@ fn test_deltas_accumulate_and_done_overwrites() {
     assert!(card.note.contains("cached"), "{}", card.note);
 }
 
+/// `kind` 分流：reasoning 只进 `thinking`，正文只进 `answer`（互不污染）。
+///
+/// WHY：设计稿要求"等待答案时显示最近 2 行 thinking"——它只有在 reasoning 与正文
+/// 分开走两条通道时才成立；混进正文会污染权威全文，混进 thinking 会让卡片显示答案片段。
+#[test]
+fn test_delta_kinds_land_on_separate_channels() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+
+    app.handle_event(aside_delta(
+        &request_id,
+        ASIDE_DELTA_REASONING,
+        "look at the log",
+    ));
+    app.handle_event(aside_delta(
+        &request_id,
+        ASIDE_DELTA_REASONING,
+        " then the lockfile",
+    ));
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.thinking, "look at the log then the lockfile");
+    assert!(card.answer.is_empty(), "reasoning 不许进正文");
+
+    app.handle_event(aside_delta(&request_id, ASIDE_DELTA_TEXT, "stale cache"));
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.answer, "stale cache");
+    assert_eq!(
+        card.thinking, "look at the log then the lockfile",
+        "正文不许进 thinking"
+    );
+
+    // 终局的 reasoning 是权威副本：覆盖流里累积的那一份。
+    app.handle_event(WingEvent::AsideDone {
+        purpose: "btw".into(),
+        content: "stale cache".into(),
+        reasoning_content: Some("authoritative reasoning".into()),
+        stop_reason: Some("end_turn".into()),
+        prompt_tokens: 10,
+        completion_tokens: 1,
+        cached_tokens: 0,
+        tools_ignored: Vec::new(),
+        cache_expected_tokens: None,
+        cache_verdict: String::new(),
+        duration_ms: 1,
+        model: "m".into(),
+        meta: meta(&request_id),
+    });
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.thinking, "authoritative reasoning");
+    assert_eq!(card.answer, "stale cache");
+}
+
+/// 缺 `kind` / 空串 / 未知值：一律按正文处理（旧帧与新值都不污染答案）。
+#[test]
+fn test_a_delta_without_a_usable_kind_falls_back_to_text() {
+    for kind in ["", "not-a-kind"] {
+        let mut app = app_with_aside("why?");
+        let request_id = aside_id(&app);
+        app.handle_event(aside_delta(&request_id, kind, "body"));
+        let card = app.aside_card().unwrap();
+        assert_eq!(card.answer, "body", "kind={kind:?}");
+        assert!(card.thinking.is_empty(), "kind={kind:?}");
+    }
+}
+
 /// 不认识的 `request_id` 一律忽略（会话作用域广播 / 另一个客户端的旁路）。
 #[test]
 fn test_events_with_a_foreign_request_id_are_ignored() {
     let mut app = app_with_aside("why?");
     let request_id = aside_id(&app);
 
-    app.handle_event(WingEvent::AsideDelta {
-        purpose: "btw".into(),
-        content: "not mine".into(),
-        meta: meta("some-other-request"),
-    });
+    app.handle_event(aside_delta(
+        "some-other-request",
+        ASIDE_DELTA_TEXT,
+        "not mine",
+    ));
+    app.handle_event(aside_delta(
+        "some-other-request",
+        ASIDE_DELTA_REASONING,
+        "not mine either",
+    ));
     app.handle_event(WingEvent::AsideFailed {
         purpose: "btw".into(),
         message: "not mine".into(),
@@ -288,6 +366,7 @@ fn test_events_with_a_foreign_request_id_are_ignored() {
     let card = app.aside_card().unwrap();
     assert_eq!(card.request_id, request_id);
     assert!(card.answer.is_empty(), "别条旁路的正文不许落进来");
+    assert!(card.thinking.is_empty(), "别条旁路的思考也不许落进来");
     assert_eq!(card.phase, Phase::Running);
 }
 

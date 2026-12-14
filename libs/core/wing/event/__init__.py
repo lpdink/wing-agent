@@ -10,6 +10,9 @@ query_response（查询响应）。
 """
 
 from .aside import (
+    ASIDE_DELTA_KINDS,
+    ASIDE_DELTA_REASONING,
+    ASIDE_DELTA_TEXT,
     AsideDeltaEvent,
     AsideDoneEvent,
     AsideFailedEvent,
@@ -146,6 +149,9 @@ def wire_dump(event: WingEvent) -> dict:
 
 __all__ = [
     # aside
+    "ASIDE_DELTA_KINDS",
+    "ASIDE_DELTA_REASONING",
+    "ASIDE_DELTA_TEXT",
     "AsideDeltaEvent",
     "AsideDoneEvent",
     "AsideFailedEvent",

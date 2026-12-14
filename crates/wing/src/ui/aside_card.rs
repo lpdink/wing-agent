@@ -92,9 +92,16 @@ impl AsideCard {
         }
     }
 
-    /// `aside_delta`：只追加正文（观感面）。
+    /// `aside_delta` 的正文通道：只追加正文（观感面）。
     pub fn push_delta(&mut self, content: &str) {
         self.answer.push_str(content);
+    }
+
+    /// `aside_delta` 的 reasoning 通道：追加思考（等待态只显示最近两行非空行）。
+    ///
+    /// `aside_done.reasoning_content` 到达时覆盖它（终局是权威副本）。
+    pub fn push_thinking(&mut self, content: &str) {
+        self.thinking.push_str(content);
     }
 
     /// 终局：`content` 是**权威全文**，覆盖本地累积（漏帧兜底）。
@@ -474,6 +481,41 @@ mod tests {
         assert!(
             !lines.iter().any(|row| row == WAITING),
             "thinking 取代等待文案"
+        );
+    }
+
+    /// 流式 reasoning 到达时等待态显示最近两行（答案在它后面到）。
+    #[test]
+    fn streamed_thinking_fills_the_waiting_state() {
+        let mut card = AsideCard::new("req-1", "why?");
+        card.push_thinking("first thought");
+        card.push_thinking("\nsecond thought");
+        let lines: Vec<String> = card
+            .lines(content_width(40), &palette())
+            .iter()
+            .map(text_of)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["Q: why?", "first thought", "second thought"],
+            "等待态：最近两行非空 thinking"
+        );
+        assert!(!lines.iter().any(|row| row == WAITING));
+
+        // 正文到达后思考让位（设计稿：无正文时才显示 thinking）。
+        card.push_delta("the answer");
+        let lines: Vec<String> = card
+            .lines(content_width(40), &palette())
+            .iter()
+            .map(text_of)
+            .collect();
+        assert!(
+            lines.iter().any(|row| row.contains("the answer")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|row| row.contains("first thought")),
+            "正文在场时不渲染思考：{lines:?}"
         );
     }
 

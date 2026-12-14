@@ -45,6 +45,9 @@ SLOW_MODEL = "probe/aside-slow"
 #: 事件序里的旁路簇（顺序断言用）。
 ASIDE_TYPES = ("aside_started", "aside_delta", "aside_done", "aside_failed")
 
+#: 旁路剧本里的 reasoning 原文（`aside_delta.kind=reasoning` 的对账目标）。
+ASIDE_THINKING = "the build is red because the cache is stale"
+
 #: 旁路绝不该触发的 turn 机器事件（"零痕迹"的广播面）。
 TURN_TYPES = (
     "turn_started",
@@ -62,9 +65,15 @@ TURN_TYPES = (
 # ── 剧本与对账工具 ────────────────────────────────────────────────────────
 
 
-def _turn(text: str, prompt: int, *, cached: int = 0) -> Turn:
-    """一轮剧本：正文 + 给定 usage（`cached` 就是 provider 报的实际命中）。"""
+def _turn(
+    text: str, prompt: int, *, cached: int = 0, thinking: str | None = None
+) -> Turn:
+    """一轮剧本：正文 + 给定 usage（`cached` 就是 provider 报的实际命中）。
+
+    `thinking` 让这一轮先流一段 reasoning（`aside_delta.kind=reasoning` 的来源）。
+    """
     return Turn.of(
+        thinking=thinking,
         text=text,
         usage=Usage(prompt_tokens=prompt, completion_tokens=5, cached_tokens=cached),
     )
@@ -211,7 +220,8 @@ async def test_aside_reuses_the_main_request_prefix(probe: Probe) -> None:
     probe.register(
         PREFIX_MODEL,
         _turn("reply one", 1000),
-        _turn("aside answer", 1200, cached=1000),
+        # 旁路这一轮带 reasoning：卡片在答案到达前只显示最近两行思考（设计稿 §4.8）。
+        _turn("aside answer", 1200, cached=1000, thinking=ASIDE_THINKING),
         _turn("reply two", 1400, cached=1200),
     )
     session = await probe.session(model=PREFIX_MODEL)
@@ -267,6 +277,26 @@ async def test_aside_reuses_the_main_request_prefix(probe: Probe) -> None:
     assert {event.get("request_id") for event in events} == {"aside-prefix"}
     assert events[0].get("purpose") == "btw"
     assert events[-1].data["content"] == response["content"], "事件与 HTTP 响应同源"
+
+    # ⑥′ 两条增量通道：reasoning 先到（卡片靠它撑住等待态），正文只带正文，
+    #     两条流的拼合各自与终局一致（reasoning 不进 content）。
+    deltas = [event.data for event in events if event.type == "aside_delta"]
+    kinds = [delta.get("kind") for delta in deltas]
+    assert kinds and all(kind in ("text", "reasoning") for kind in kinds), kinds
+    assert "reasoning" in kinds, f"thinking 必须以 kind=reasoning 的增量到达：{kinds}"
+    first_text = kinds.index("text")
+    assert "reasoning" in kinds[:first_text], f"reasoning 必须写在正文之前：{kinds}"
+    reasoning = "".join(
+        delta["content"] for delta in deltas if delta.get("kind") == "reasoning"
+    )
+    text = "".join(
+        delta["content"] for delta in deltas if delta.get("kind", "text") == "text"
+    )
+    assert reasoning == ASIDE_THINKING, reasoning
+    assert text == "aside answer", text
+    assert events[-1].data["reasoning_content"] == ASIDE_THINKING, (
+        "终局的 reasoning 是权威副本（与流里的拼接一致）"
+    )
 
     # ⑦ 紧接着的主调用仍以「当时的前缀」为前缀（旁路只多一条、不多别的）
     await session.chat("beta")

@@ -13,6 +13,9 @@
 from .prompts import btw_spec
 from .runner import AsideRunner
 from .spec import (
+    DELTA_KINDS,
+    DELTA_REASONING,
+    DELTA_TEXT,
     PURPOSE_BTW,
     AsideEmpty,
     AsideError,
@@ -24,6 +27,9 @@ from .spec import (
 )
 
 __all__ = [
+    "DELTA_KINDS",
+    "DELTA_REASONING",
+    "DELTA_TEXT",
     "PURPOSE_BTW",
     "AsideEmpty",
     "AsideError",

@@ -65,12 +65,21 @@ impl App {
             .is_some_and(|card| card.request_id == request_id)
     }
 
-    /// `aside_delta`：追加正文（只流正文，不流 reasoning）。
+    /// `aside_delta`（`kind = text`）：追加正文。
     pub(super) fn on_aside_delta(&mut self, request_id: &str, content: &str) {
         let Some(card) = self.aside.as_mut().filter(|c| c.request_id == request_id) else {
             return;
         };
         card.push_delta(content);
+        self.mark_dirty();
+    }
+
+    /// `aside_delta`（`kind = reasoning`）：追加思考 —— 等待态显示它的最近两行。
+    pub(super) fn on_aside_thinking(&mut self, request_id: &str, content: &str) {
+        let Some(card) = self.aside.as_mut().filter(|c| c.request_id == request_id) else {
+            return;
+        };
+        card.push_thinking(content);
         self.mark_dirty();
     }
 
@@ -108,8 +117,19 @@ impl App {
                     );
                 }
             }
-            WingEvent::AsideDelta { content, meta, .. } => {
-                self.on_aside_delta(&meta.request_id, &content);
+            WingEvent::AsideDelta {
+                kind,
+                content,
+                meta,
+                ..
+            } => {
+                // 两条通道按 `kind` 分流：只有 `reasoning` 是思考，缺省 / 空串 / 未知值
+                // 都按正文（旧帧与新值都不会污染答案）。
+                if kind == crate::protocol::ASIDE_DELTA_REASONING {
+                    self.on_aside_thinking(&meta.request_id, &content);
+                } else {
+                    self.on_aside_delta(&meta.request_id, &content);
+                }
             }
             WingEvent::AsideDone {
                 content,

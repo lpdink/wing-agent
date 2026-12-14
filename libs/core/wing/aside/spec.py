@@ -16,6 +16,16 @@ from wing.schema.cache import PURPOSE_ASIDE
 PURPOSE_BTW = "btw"
 """`/btw` 的 purpose 词（事件与账本共用；将来 ``dream`` / ``predict`` 平级）。"""
 
+DELTA_TEXT = "text"
+DELTA_REASONING = "reasoning"
+DELTA_KINDS = (DELTA_TEXT, DELTA_REASONING)
+"""增量通道词表（wire 契约的 ``aside_delta.kind``）。
+
+旁路叶子**不 import 事件层**（R7：它只允许 schema / common / provider / 快照），所以
+机制在这里给自己的两个通道命名；事件层在 ``wing/event/aside.py`` 声明同一组值，channel
+原样透传。两边相等由 ``test_aside.py`` 钉住，改一边就红。
+"""
+
 
 def ledger_purpose(purpose: str) -> str:
     """账本行的 purpose：``aside:<purpose>``（旁路叶子与请求链的区分面）。"""
@@ -77,6 +87,9 @@ class AsideInterrupted(AsideError):
 
 
 __all__ = [
+    "DELTA_KINDS",
+    "DELTA_REASONING",
+    "DELTA_TEXT",
     "PURPOSE_BTW",
     "AsideEmpty",
     "AsideError",

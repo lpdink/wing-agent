@@ -234,8 +234,8 @@ class AsideChannel:
                     provider=provider,
                     options=options,
                     stream=self._stream(),
-                    on_text=lambda text: self._emit(
-                        AsideDeltaEvent(purpose=spec.purpose, content=text)
+                    on_delta=lambda kind, text: self._emit(
+                        AsideDeltaEvent(purpose=spec.purpose, kind=kind, content=text)
                     ),
                 )
             except asyncio.CancelledError:

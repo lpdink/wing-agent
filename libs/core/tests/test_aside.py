@@ -25,6 +25,9 @@ from _support import reset_event_bus
 from wing.agent.aside import AsideChannel
 from wing.agent.event_sink import AgentEventSink
 from wing.aside import (
+    DELTA_KINDS,
+    DELTA_REASONING,
+    DELTA_TEXT,
     AsideEmpty,
     AsideInterrupted,
     AsideProtocolError,
@@ -40,6 +43,9 @@ from wing.context import CacheLedger, ContextManager
 from wing.context.cache_store import CacheStore
 from wing.context.snapshot import RequestSnapshot
 from wing.event import (
+    ASIDE_DELTA_KINDS,
+    ASIDE_DELTA_REASONING,
+    ASIDE_DELTA_TEXT,
     EVENT_TYPES,
     FACT_EVENTS,
     AsideDeltaEvent,
@@ -60,6 +66,7 @@ from wing.schema import (
     LLMUsage,
     Message,
     TextBlock,
+    ThinkingBlock,
     Tool,
     ToolParam,
     ToolUseBlock,
@@ -219,7 +226,7 @@ class TestRunner:
     @pytest.mark.asyncio
     async def test_happy_path_keeps_the_prefix_and_streams_text(self):
         provider = _StubProvider(_answer("because the test failed"))
-        deltas: list[str] = []
+        deltas: list[tuple[str, str]] = []
         spec = btw_spec("why?")
 
         result = await AsideRunner().run(
@@ -228,7 +235,7 @@ class TestRunner:
             model="m",
             provider=provider,
             options=RequestOptions(session_id="s"),
-            on_text=deltas.append,
+            on_delta=lambda kind, text: deltas.append((kind, text)),
         )
 
         assert isinstance(result, AsideResult)
@@ -239,7 +246,7 @@ class TestRunner:
         assert result.tools_ignored == ()
         assert result.cache is None, "账本归因由 channel 填（runner 不碰账本）"
         assert result.provider == "stub"
-        assert deltas == ["because the test failed"]
+        assert deltas == [(DELTA_TEXT, "because the test failed")]
 
         # I1：请求体 = 快照前缀 + 一条尾消息，工具声明原样保留
         seen = provider.seen
@@ -247,6 +254,56 @@ class TestRunner:
         assert [t.effective_llm_name for t in seen["tools"]] == ["Bash", "Read"]
         assert seen["stream"] is True
         assert seen["options"].cache_parts == snapshot().cache_parts
+
+    @pytest.mark.asyncio
+    async def test_reasoning_streams_on_its_own_channel(self):
+        """thinking 走 `kind=reasoning`，正文走 `kind=text`；两条都不进对方的通道。
+
+        WHY：等待答案的卡片只显示"最近 2 行 thinking"（设计稿 §4.8），它需要
+        reasoning 在**答案到达之前**就到；reasoning 混进正文则会污染权威全文。
+        """
+        provider = _StubProvider(
+            [
+                LLMResponse(reasoning_content="look at the log", usage=LLMUsage()),
+                LLMResponse(reasoning_content=" then the lockfile", usage=LLMUsage()),
+                LLMResponse(content="stale cache", usage=LLMUsage()),
+                LLMResponse(
+                    content_blocks=[
+                        ThinkingBlock(thinking="look at the log then the lockfile"),
+                        TextBlock(text="stale cache"),
+                    ],
+                    usage=LLMUsage(model="m", stop_reason="stop"),
+                ),
+            ]
+        )
+        deltas: list[tuple[str, str]] = []
+        result = await AsideRunner().run(
+            snapshot(),
+            btw_spec("why?"),
+            model="m",
+            provider=provider,
+            options=RequestOptions(session_id="s"),
+            on_delta=lambda kind, text: deltas.append((kind, text)),
+        )
+
+        assert deltas == [
+            (DELTA_REASONING, "look at the log"),
+            (DELTA_REASONING, " then the lockfile"),
+            (DELTA_TEXT, "stale cache"),
+        ]
+        # 权威副本仍在终局：正文只有正文，reasoning 单独一份。
+        assert result.content == "stale cache"
+        assert result.reasoning_content == "look at the log then the lockfile"
+
+    def test_delta_kinds_match_the_wire_vocabulary(self):
+        """机制自带的两个通道名 == 事件的 wire 词表（改一边就红）。
+
+        `wing/aside/**` 不能 import 事件层（R7 叶子纯净），所以两边各写一份词表；
+        这条把"两份"变成一份事实。
+        """
+        assert DELTA_KINDS == ASIDE_DELTA_KINDS
+        assert DELTA_TEXT == ASIDE_DELTA_TEXT
+        assert DELTA_REASONING == ASIDE_DELTA_REASONING
 
     @pytest.mark.asyncio
     async def test_text_with_tool_calls_reports_them_as_ignored(self):

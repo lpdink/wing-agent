@@ -20,7 +20,14 @@ from typing import TYPE_CHECKING
 
 from wing.schema import ContentBlock, LLMUsage, Message
 
-from .spec import AsideEmpty, AsideProtocolError, AsideResult, AsideSpec
+from .spec import (
+    DELTA_REASONING,
+    DELTA_TEXT,
+    AsideEmpty,
+    AsideProtocolError,
+    AsideResult,
+    AsideSpec,
+)
 
 if TYPE_CHECKING:
     from wing.context.snapshot import RequestSnapshot
@@ -39,14 +46,14 @@ class AsideRunner:
         provider: ModelProvider,
         options: "RequestOptions | None" = None,
         stream: bool = True,
-        on_text: Callable[[str], None] | None = None,
+        on_delta: Callable[[str, str], None] | None = None,
     ) -> AsideResult:
         """发起一次流式调用并组装结果。
 
         - 请求体 = 快照前缀 + ``spec.tail``（唯一差异），工具**保留完整声明集**
           （那是前缀身份的一部分，删工具 = 碎缓存）；工具调用永不执行。
-        - 正文以最终 chunk 的权威 `content_blocks` 为准；正文增量只喂 ``on_text``
-          （卡片观感），不参与结果组装。
+        - 正文以最终 chunk 的权威 `content_blocks` 为准；增量（正文与 reasoning 各走
+          各的 `kind`）只喂 ``on_delta``（卡片观感），不参与结果组装。
         - `stop_reason` 任一带非 None 的帧都取值、usage 取**最后一个**非零帧（最终帧是
           权威值）——与主路径的 `Message.usage` / turn 账同口径（`react_loop._call_llm`
           取 `last_usage`）。已知差异：主路径给**账本**记的是**第一个**非零帧
@@ -58,7 +65,9 @@ class AsideRunner:
         Args:
             stream: 是否流式——必须与主调用一致（I1 把 ``stream`` 列进"必须相同"的
                 集合，所以它由调用方按会话事实传入，机制不写死）。
-            on_text: 正文增量回调（``aside_delta``）。只流正文，不流 reasoning。
+            on_delta: 增量回调 ``(kind, text)``，`kind ∈ {"text", "reasoning"}`
+                （``aside_delta``）。reasoning 让等待答案的卡片有东西可显示；
+                两条流的权威副本都在终局的 ``aside_done`` 里。
         """
         call_options = (
             replace(options, cache_parts=snapshot.cache_parts)
@@ -77,9 +86,12 @@ class AsideRunner:
             stream=stream,
             options=call_options,
         ):
-            if chunk.content:
-                if on_text is not None:
-                    on_text(chunk.content)
+            if on_delta is not None:
+                # reasoning 与正文分开流：卡片在答案到达前显示最近两行思考。
+                if chunk.reasoning_content:
+                    on_delta(DELTA_REASONING, chunk.reasoning_content)
+                if chunk.content:
+                    on_delta(DELTA_TEXT, chunk.content)
             if chunk.usage.stop_reason is not None:
                 stop_reason = chunk.usage.stop_reason
             if chunk.usage.prompt_tokens or chunk.usage.completion_tokens:

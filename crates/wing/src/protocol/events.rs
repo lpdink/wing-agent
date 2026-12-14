@@ -647,11 +647,18 @@ pub enum WingEvent {
         meta: EventMeta,
     },
 
-    /// 旁路的流式正文增量（只流正文，不流 reasoning）。
+    /// 旁路的流式增量：`kind` 说明这一段是正文还是思考。
+    ///
+    /// `reasoning` 让等待答案的卡片有东西可显示（最近两行思考）：reasoning 与正文在流里
+    /// 交替出现，客户端按 `kind` 分流。两条流的权威副本都在 [`WingEvent::AsideDone`]。
     #[serde(rename = "aside_delta")]
     AsideDelta {
         #[serde(default)]
         purpose: String,
+        /// [`ASIDE_DELTA_TEXT`] 或 [`ASIDE_DELTA_REASONING`]；缺省（旧帧）/ 空串 / 未知值
+        /// 一律按正文处理。
+        #[serde(default = "text_kind")]
+        kind: String,
         content: String,
         #[serde(flatten)]
         meta: EventMeta,
@@ -799,6 +806,15 @@ pub enum WingEvent {
     /// when wing adds new event types.
     #[serde(other)]
     Unknown,
+}
+
+/// `aside_delta.kind` 的正文通道（也是缺省值：旧帧没有这个字段）。
+pub const ASIDE_DELTA_TEXT: &str = "text";
+/// `aside_delta.kind` 的思考通道。
+pub const ASIDE_DELTA_REASONING: &str = "reasoning";
+
+fn text_kind() -> String {
+    ASIDE_DELTA_TEXT.to_owned()
 }
 
 fn default_status_code() -> i32 {
@@ -2213,26 +2229,59 @@ mod tests {
         }
     }
 
-    /// `aside_delta`：正文增量（只有正文，没有 reasoning）。
+    /// `aside_delta`：`kind` 分流正文与思考；**缺 `kind` 的旧帧按正文处理**。
     #[test]
     fn deserialize_aside_delta_event() {
         let json = r#"{
             "type": "aside_delta",
             "purpose": "btw",
-            "content": "because the fixture is stale",
+            "kind": "reasoning",
+            "content": "look at the lockfile",
             "created_at": "2026-01-02T03:04:05.123456",
             "session_id": "20260102-030405-a1b2c3d4",
             "request_id": "req-aside-1"
         }"#;
         let event: WingEvent = serde_json::from_str(json).unwrap();
         match &event {
-            WingEvent::AsideDelta { content, meta, .. } => {
-                assert_eq!(content, "because the fixture is stale");
+            WingEvent::AsideDelta {
+                kind,
+                content,
+                meta,
+                ..
+            } => {
+                assert_eq!(kind, ASIDE_DELTA_REASONING);
+                assert_eq!(content, "look at the lockfile");
                 assert_eq!(meta.request_id, "req-aside-1");
             }
             other => panic!("expected AsideDelta, got {other:?}"),
         }
         assert_eq!(event.event_type(), "aside_delta");
+
+        // 旧帧（`kind` 之前的口径）：缺这个键 = 正文。
+        let legacy = r#"{
+            "type": "aside_delta",
+            "purpose": "btw",
+            "content": "because the fixture is stale",
+            "created_at": "2026-01-02T03:04:05.123456",
+            "request_id": "req-aside-1"
+        }"#;
+        match serde_json::from_str::<WingEvent>(legacy) {
+            Ok(WingEvent::AsideDelta { kind, content, .. }) => {
+                assert_eq!(kind, ASIDE_DELTA_TEXT, "缺 kind 按正文处理");
+                assert_eq!(content, "because the fixture is stale");
+            }
+            other => panic!("expected AsideDelta, got {other:?}"),
+        }
+
+        // 空串同样按正文（wire 契约的容错口径：客户端只把 reasoning 当思考）。
+        let empty_kind = legacy.replace(
+            r#""content": "because the fixture is stale","#,
+            r#""kind": "", "content": "because the fixture is stale","#,
+        );
+        match serde_json::from_str::<WingEvent>(&empty_kind) {
+            Ok(WingEvent::AsideDelta { kind, .. }) => assert!(kind.is_empty()),
+            other => panic!("expected AsideDelta, got {other:?}"),
+        }
     }
 
     /// `aside_done`：终局全字段解码；可空字段缺席（`wire_dump` 剥顶层 null）也成立。

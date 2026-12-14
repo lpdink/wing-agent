@@ -50,6 +50,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocket
 from wing.event import (
+    ASIDE_DELTA_REASONING,
+    ASIDE_DELTA_TEXT,
     AskEvent,
     AskOption,
     AskQuestion,
@@ -265,7 +267,10 @@ def event_frames() -> list[str]:
 
 
 def aside_frames() -> list[str]:
-    """旁路调用（`/btw`）的四条下行帧（同一生产序列化路径）。
+    """旁路调用（`/btw`）的五条下行帧（同一生产序列化路径）。
+
+    两条 `aside_delta`：一条正文、一条 reasoning —— 卡片在答案到达前只显示最近两行
+    thinking，所以 reasoning 的 wire 形态必须被跨语言门禁看到（不是只有单测）。
 
     已接进 `event_frames()`（``frames.extend(aside_frames())``）：Rust 镜像
     （`crates/wing/src/protocol/events.rs` 的四个 `aside_*` 变体）与本 fixture 必须**同一批
@@ -283,7 +288,17 @@ def aside_frames() -> list[str]:
         ),
         AsideDeltaEvent(
             purpose="btw",
+            kind=ASIDE_DELTA_TEXT,
             content="because the fixture is stale",
+            created_at=_CREATED,
+            request_id=_ASIDE_REQUEST,
+            session_id=_SESSION,
+        ),
+        # reasoning 增量：全字段非 null 的形态（`kind` 是这条帧存在的理由）。
+        AsideDeltaEvent(
+            purpose="btw",
+            kind=ASIDE_DELTA_REASONING,
+            content="the fixture is generated",
             created_at=_CREATED,
             request_id=_ASIDE_REQUEST,
             session_id=_SESSION,
@@ -378,13 +393,18 @@ def test_aside_frames_match_the_frozen_wire_shape() -> None:
     这条门禁是跨语言接线（见 `aside_frames` 的说明）在 Python 侧的对应面：Rust 镜像
     落下来之前，形状漂移必须在这里变红。
     """
-    frames = {frame["type"]: frame for frame in map(json.loads, aside_frames())}
-    assert set(frames) == {
+    decoded = list(map(json.loads, aside_frames()))
+    assert {frame["type"] for frame in decoded} == {
         "aside_started",
         "aside_delta",
         "aside_done",
         "aside_failed",
     }
+    deltas = [frame for frame in decoded if frame["type"] == "aside_delta"]
+    assert len(deltas) == 2, "一条正文增量 + 一条 reasoning 增量"
+    kinds = {frame["kind"] for frame in deltas}
+    assert kinds == {ASIDE_DELTA_TEXT, ASIDE_DELTA_REASONING}, kinds
+    frames = {frame["type"]: frame for frame in decoded}
     for frame in frames.values():
         # wire_dump 剥掉存储专用字段（role / parent_uuid / unzip_last_uuid）
         assert "role" not in frame and "parent_uuid" not in frame, frame
@@ -400,14 +420,17 @@ def test_aside_frames_match_the_frozen_wire_shape() -> None:
         "request_id",
         "session_id",
     }
-    assert set(frames["aside_delta"]) == {
-        "type",
-        "purpose",
-        "content",
-        "created_at",
-        "request_id",
-        "session_id",
-    }
+    for delta in deltas:
+        # `kind` 必须在场（全字段非 null 的形态）：缺它就无法跨语言钉住分流。
+        assert set(delta) == {
+            "type",
+            "purpose",
+            "kind",
+            "content",
+            "created_at",
+            "request_id",
+            "session_id",
+        }, delta
     assert set(frames["aside_failed"]) == {
         "type",
         "purpose",
@@ -436,6 +459,12 @@ def test_aside_frames_match_the_frozen_wire_shape() -> None:
         "request_id",
         "session_id",
     }, sorted(done)
+    reasoning = next(
+        frame for frame in deltas if frame["kind"] == ASIDE_DELTA_REASONING
+    )
+    assert reasoning["content"] == "the fixture is generated"
+    text = next(frame for frame in deltas if frame["kind"] == ASIDE_DELTA_TEXT)
+    assert text["content"] == "because the fixture is stale"
     assert done["tools_ignored"] == ["Bash"]
     assert done["cache_expected_tokens"] == 1000
     assert done["cache_verdict"] == "hit"
