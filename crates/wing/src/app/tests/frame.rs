@@ -191,6 +191,18 @@ fn test_the_aside_card_geometry_is_recorded_by_the_frame_that_drew_it() {
     );
     assert!(
         app.geometry
+            .aside_at(geom.rect.right(), geom.rect.y)
+            .is_none(),
+        "the right edge is outside (half-open)"
+    );
+    assert!(
+        app.geometry
+            .aside_at(geom.rect.x, geom.rect.y - 1)
+            .is_none(),
+        "the top edge is outside"
+    );
+    assert!(
+        app.geometry
             .aside_at(geom.rect.x, geom.rect.bottom())
             .is_none()
     );

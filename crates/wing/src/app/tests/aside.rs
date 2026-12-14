@@ -1214,6 +1214,12 @@ fn test_an_undrawable_card_releases_the_wheel_back_to_the_chat() {
         draw(&mut app, &mut terminal);
         let geom = app.geometry.aside().expect("drawn at 80x24");
         let at = (geom.rect.x + 2, geom.rect.y + 2);
+        // 先把卡片滚起来：这样下面「卡片没被滚」才不是空断言。
+        assert_eq!(
+            app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+            MouseOutcome::Immediate
+        );
+        let pinned = app.aside_card().unwrap().scroll_top().expect("pinned");
 
         // 终端变成卡片画不出来的尺寸（窄 / 矮）：卡片让位，旧矩形作废。
         let mut terminal = test_terminal(width, height);
@@ -1224,15 +1230,109 @@ fn test_an_undrawable_card_releases_the_wheel_back_to_the_chat() {
         );
         assert!(app.aside_card().is_some(), "状态还在，只是画不出来");
 
+        // 旧卡片的位置（夹到新屏内）：滚轮归聊天，卡片状态一动不动。
+        let inside = (at.0.min(width - 1), at.1.min(height - 1));
+        assert!(
+            app.geometry.aside_at(inside.0, inside.1).is_none(),
+            "{width}x{height}: 旧矩形不再接管"
+        );
+        let chat_before = app.chat.scroll_position();
+        assert!(
+            chat_before >= WHEEL_SCROLL_LINES,
+            "{width}x{height}: the chat has room to scroll"
+        );
         assert_eq!(
-            app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+            app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, inside)),
             MouseOutcome::Immediate,
             "{width}x{height}: 滚轮归聊天"
         );
         assert_eq!(
+            app.chat.scroll_position(),
+            chat_before - WHEEL_SCROLL_LINES,
+            "{width}x{height}: 聊天真的滚了"
+        );
+        assert_eq!(
             app.aside_card().unwrap().scroll_top(),
-            None,
+            Some(pinned),
             "{width}x{height}: 卡片没被滚"
         );
     }
+}
+
+// ── 帧级的滚动夹紧（`draw` 里那一步）──────────────────
+
+/// 终端变高之后卡片装得下（或钉住的锚点越过新底边）：`draw` 把锚点归一成
+/// tail-follow，再变矮回原尺寸也不会「复活」用户早已离开的位置。
+///
+/// 这条守的是 `draw` 里的 `clamp_scroll` 调用点：`AsideCard` 自己的单测只直接调方法。
+#[test]
+fn test_a_taller_frame_reclamps_the_pinned_anchor() {
+    let mut app = app_with_scrollable_card();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let geom = app.geometry.aside().expect("the card was drawn");
+    let at = (geom.rect.x + 2, geom.rect.y + 2);
+
+    // 上滚一格（3 行）：钉在底边以上。
+    assert_eq!(
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+        MouseOutcome::Immediate
+    );
+    assert!(app.aside_card().unwrap().scroll_top().is_some());
+
+    // 终端变高：卡片能装下更多行，旧锚点落到新底边之下 → 归一成 tail-follow。
+    let mut tall = test_terminal(80, 60);
+    draw(&mut app, &mut tall);
+    assert_eq!(
+        app.aside_card().unwrap().scroll_top(),
+        None,
+        "锚点越过新底边 → tail-follow"
+    );
+
+    // 再变矮回来：旧锚点不许复活。
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.scroll_top(), None, "旧位置不复活");
+    let body: Vec<String> = card
+        .lines(
+            crate::ui::aside_card::content_width(geom.rect.width),
+            &app.palette(),
+        )
+        .iter()
+        .map(line_text)
+        .collect();
+    let visible = geom.rect.height as usize - 1;
+    let first_body = row_text(terminal.backend().buffer(), geom.rect.y + 1);
+    assert_eq!(
+        painted(&first_body),
+        body[geom.total_lines - visible].trim(),
+        "画的是尾部（tail-follow），不是原钉住的那一行"
+    );
+}
+
+/// `finish` 换成更短的权威全文：`draw` 夹紧之后锚点回到 tail-follow。
+#[test]
+fn test_a_shorter_answer_reclamps_the_pinned_anchor() {
+    let mut app = app_with_scrollable_card();
+    let request_id = aside_id(&app);
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let geom = app.geometry.aside().expect("the card was drawn");
+    let at = (geom.rect.x + 2, geom.rect.y + 2);
+    assert_eq!(
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+        MouseOutcome::Immediate
+    );
+    assert!(app.aside_card().unwrap().scroll_top().is_some());
+
+    app.handle_event(aside_done(&request_id, "short"));
+    draw(&mut app, &mut terminal);
+    assert_eq!(
+        app.aside_card().unwrap().scroll_top(),
+        None,
+        "短答案装得下 → tail-follow"
+    );
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("short"), "新正文画出来了:\n{text}");
 }
