@@ -130,6 +130,49 @@ class TestSingleSnapshotConstructionPoint:
         assert off.cache_parts == snap.cache_parts
         assert on.cache_parts == probed.cache_parts
 
+    @pytest.mark.asyncio
+    async def test_snapshot_never_triggers_compaction(self, tmp_path: Path):
+        """取快照**不**启动后台压缩——aside 永远看「已提交的窗口」。
+
+        这是 `snapshot()` 与 `get_messages_for_llm()` 的关键差别：后者在超阈值时会起
+        后台压缩任务（那会写链、会烧一次调用），旁路绝不能顺带触发它。把 `snapshot()`
+        "去重"成 `get_messages_for_llm` 的浅包装是很容易发生的改动，这条用例挡住它。
+        """
+        cm = make_cm(
+            tmp_path,
+            compactor=Compactor(context_window_tokens=200, keep_recent_tokens=20),
+        )
+        cm.add_messages(
+            [
+                Message(role="user", content="x" * 400, uuid="u1"),
+                Message(
+                    role="assistant",
+                    content_blocks=[TextBlock(text="y" * 400)],
+                    uuid="a1",
+                ),
+                Message(role="user", content="z" * 400, uuid="u2"),
+            ]
+        )
+        before = [m.uuid for m in cm.get_context_window()]
+
+        snap = cm.snapshot()
+
+        assert cm._pending_compact_task is None, (  # noqa: SLF001
+            "取快照不得启动后台压缩"
+        )
+        assert cm._pending_compact_result is None  # noqa: SLF001
+        assert [m.uuid for m in cm.get_context_window()] == before
+        assert [m.uuid for m in snap.messages[1:]] == before
+
+        # 对照组：主路径在同样的窗口上**会**启动后台压缩（证明上面的空转不是假绿）。
+        main = await main_path(cm, RequestOptions(cache_probe=CacheProbe()))
+        assert [m.uuid for m in main.messages[1:]] == before
+        task = cm._pending_compact_task  # noqa: SLF001
+        assert task is not None, "主路径必须触发后台压缩（阈值已到）"
+        task.cancel()
+        with pytest.raises(BaseException):
+            await task
+
     def test_snapshot_is_frozen_and_never_writes_the_chain(self, tmp_path: Path):
         cm = make_cm(tmp_path)
         cm.add_messages([USER])

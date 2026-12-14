@@ -33,6 +33,8 @@ R5 叶子纯净：``wing/common/**``、``wing/media*``、``wing/schema*`` 不得
    ``{common, media, schema}`` 之外的 wing 包（规则内例外：3 条**函数体内**懒加载，
    见 ``LEAF_LAZY_EXCEPTIONS``）。
 R6 顶层无副作用：``wing/__init__.py`` 不得 import 任何 ``wing.*`` 子模块。
+R7 旁路叶子纯净：``wing/aside/**`` 只允许依赖协议类型 / 通用工具 / provider /
+   ``wing.context.snapshot``（同包内自由）——旁路机制"依赖集里没有写口"的守门。
 
 已知边界：动态导入（``importlib.import_module("wing…")`` / ``__import__`` / 运行时拼接的
 模块名）不在守门范围——静态 AST 不猜运行时才能定名的形态（口径对齐 probe 门禁
@@ -416,6 +418,7 @@ def _r2(ctx: ViolationContext) -> bool:
         "background",
         "session",
         "context",
+        "aside",
         "store",
     }:
         return True
@@ -434,6 +437,7 @@ def _r3(ctx: ViolationContext) -> bool:
         "agent",
         "session",
         "context",
+        "aside",
         "runtime",
         "gateway",
         "tools",
@@ -465,6 +469,31 @@ def _r6(ctx: ViolationContext) -> bool:
     )
 
 
+ASIDE_ALLOWED_TARGETS: tuple[str, ...] = (
+    "wing.schema",
+    "wing.common",
+    "wing.provider",
+    "wing.context.snapshot",
+)
+"""`wing/aside/**` 允许依赖的 wing 目标（同包内的相对 import 另算）。
+
+旁路机制的全部副作用防护是**结构性的**：runner 的依赖集里没有写口，所以「落盘 /
+执行工具 / 进下一轮 / 改状态」不可表达（见 `wing/aside/runner.py` 的文件头）。
+本表把那条声明变成门禁——`wing.context`（除 `snapshot`）/ `wing.agent` /
+`wing.session` / `wing.store` / `wing.chain` / `wing.tools` 一律不许出现在这里。
+"""
+
+
+def _r7(ctx: ViolationContext) -> bool:
+    """R7 旁路叶子纯净：`wing/aside/**` 只能依赖协议类型与前缀快照。"""
+    if ctx.src_family != "aside" or ctx.dst_family == "aside":
+        return False
+    return not any(
+        ctx.dst_module == target or ctx.dst_module.startswith(f"{target}.")
+        for target in ASIDE_ALLOWED_TARGETS
+    )
+
+
 @dataclass(frozen=True)
 class Rule:
     id: str
@@ -479,6 +508,7 @@ RULES: tuple[Rule, ...] = (
     Rule("R4", "存储不反向", _r4),
     Rule("R5", "叶子纯净", _r5),
     Rule("R6", "顶层无副作用", _r6),
+    Rule("R7", "旁路叶子纯净", _r7),
 )
 
 _RULE_BY_ID: dict[str, Rule] = {rule.id: rule for rule in RULES}
@@ -498,6 +528,7 @@ KNOWN_VIOLATIONS: dict[str, set[str]] = {
     "R2": set(),
     "R5": set(),
     "R6": set(),
+    "R7": set(),
 }
 
 
@@ -686,6 +717,11 @@ def test_r6_root_has_no_side_effects() -> None:
     _assert_rule_clean("R6")
 
 
+def test_r7_aside_stays_leafward() -> None:
+    """R7：`wing/aside/**` 只依赖协议类型与前缀快照（I2 的依赖图保证）。"""
+    _assert_rule_clean("R7")
+
+
 def test_import_normalization_shapes() -> None:
     """形态级元测试：各类 import 写法 → ``(目标模块, 符号名)`` 的归一化结果。
 
@@ -812,6 +848,18 @@ def test_bypass_shapes_are_detected() -> None:
             "wing/common/logger.py",
             set(),
         ),
+        # R7：旁路叶子只能依赖协议类型与前缀快照
+        ("from wing.context import ContextManager\n", "wing/aside/runner.py", {"R7"}),
+        ("from wing.agent import WingAgent\n", "wing/aside/runner.py", {"R7"}),
+        ("from wing.store import SessionStore\n", "wing/aside/runner.py", {"R7"}),
+        ("from wing.chain import TrackedList\n", "wing/aside/runner.py", {"R7"}),
+        (
+            "from wing.context.snapshot import RequestSnapshot\n",
+            "wing/aside/runner.py",
+            set(),
+        ),
+        ("from wing.schema import Message\n", "wing/aside/runner.py", set()),
+        ("from .spec import AsideSpec\n", "wing/aside/runner.py", set()),
         # 合法形态不应误报
         ("from wing import schema\n", "wing/common/probe.py", set()),
         ("import os\n", "wing/tools/probe.py", set()),

@@ -71,11 +71,15 @@ def _turn(text: str, prompt: int, *, cached: int = 0) -> Turn:
 
 
 def _fingerprint(view: HistoryView) -> list[str]:
-    """全量记录指纹（零变更红线用：逐条记录逐字段对比）。"""
+    """会话落盘指纹（零变更红线用）：逐条记录逐字段 + metadata 全文。
+
+    metadata 也要看：M3 声称「改 usage / turn 计数 / status」都不该发生，而 usage 与
+    turn 字段住在 ``metadata.json``——只比链的话，把这些数字漏进 metadata 的实现照样绿。
+    """
     return [
         json.dumps(record, ensure_ascii=False, sort_keys=True)
         for record in view.records
-    ]
+    ] + [json.dumps(view.metadata(), ensure_ascii=False, sort_keys=True)]
 
 
 def _strip_cache_control(value: Any) -> Any:
@@ -117,6 +121,25 @@ def _canonical_messages(messages: Sequence[Any]) -> list[Any]:
             }
         canonical.append(stripped)
     return canonical
+
+
+def _cache_control_positions(messages: Sequence[Any]) -> list[int]:
+    """带缓存断点标记（``cache_control``）的消息下标。
+
+    `explicit_cache_mode` 下断点恒落在**本次请求最后一条消息**上；规范化比较会把这个
+    标记剥掉，所以这里单独钉一次「落点正确」（否则旁路请求完全不打标记也会绿）。
+    """
+    positions: list[int] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, Mapping):
+            continue
+        parts = message.get("content")
+        blocks = parts if isinstance(parts, list) else [parts]
+        if any(
+            isinstance(block, Mapping) and "cache_control" in block for block in blocks
+        ):
+            positions.append(index)
+    return positions
 
 
 def _flatten(content: Any) -> str:
@@ -221,15 +244,21 @@ async def test_aside_reuses_the_main_request_prefix(probe: Probe) -> None:
         _canonical_messages(main_prefix)
     )
 
-    # ③ 尾部恰好一条 user 消息，携带用户原话
+    # ③ 缓存断点标记仍在**最后一条消息**上（规范化剥离之前先钉住真实形态）
+    assert _cache_control_positions(aside_messages) == [len(aside_messages) - 1], (
+        "explicit_cache_mode 的断点必须落在本次请求最后一条消息上"
+    )
+    assert _cache_control_positions(main_prefix) == [len(main_prefix) - 1]
+
+    # ④ 尾部恰好一条 user 消息，携带用户原话
     tail = aside_messages[-1]
     assert tail["role"] == "user", tail
     assert "why is the build red?" in _flatten(tail["content"])
 
-    # ④ 零痕迹：链逐条记录逐字段不变
+    # ⑤ 零痕迹：链逐条记录逐字段 + metadata 全文不变
     assert after == before, "旁路不得写链 / 写 metadata / 改 usage"
 
-    # ⑤ 事件序：aside_started → aside_delta* → aside_done，且没有任何 turn 机器事件
+    # ⑥ 事件序：aside_started → aside_delta* → aside_done，且没有任何 turn 机器事件
     assert observed[0] == "aside_started"
     assert observed[-1] == "aside_done"
     assert set(observed) == {"aside_started", "aside_delta", "aside_done"}, observed
@@ -239,7 +268,7 @@ async def test_aside_reuses_the_main_request_prefix(probe: Probe) -> None:
     assert events[0].get("purpose") == "btw"
     assert events[-1].data["content"] == response["content"], "事件与 HTTP 响应同源"
 
-    # ⑥ 紧接着的主调用仍以「当时的前缀」为前缀（旁路只多一条、不多别的）
+    # ⑦ 紧接着的主调用仍以「当时的前缀」为前缀（旁路只多一条、不多别的）
     await session.chat("beta")
     main_next = probe.request(PREFIX_MODEL, 2).body
     next_messages = _messages(main_next)
@@ -447,6 +476,40 @@ async def test_aside_cache_attribution_does_not_poison_the_head(probe: Probe) ->
     )
 
 
+@pytest.mark.probe_env(models=[CACHE_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_repeating_the_same_question_keeps_the_attribution(probe: Probe) -> None:
+    """同一句话连问两次：两次都判 `hit`，不由第二次凭空长出分叉。
+
+    WHY：旁路的段列表比链尖（上次主调用）长，「最近一条调用」的 twin 回退会把上一次
+    旁路当成参照——于是第二次被误判成 `prefix_broken`（并给出一条 `tokens_lost` 的假
+    分叉）。归因是 `/btw` 唯一的省钱证据面，失真会让人去查一个不存在的 bug。
+    """
+    probe.register(
+        CACHE_MODEL,
+        _turn("reply one", 1000),
+        _turn("same answer", 1200, cached=1000),
+        _turn("same answer", 1200, cached=1000),
+    )
+    session = await probe.session(model=CACHE_MODEL)
+    await _chat(session, "alpha")
+
+    first = await session.aside("why?", request_id="aside-twin-1")
+    second = await session.aside("why?", request_id="aside-twin-2")
+
+    assert first["cache_verdict"] == "hit", first
+    assert second["cache_verdict"] == "hit", second
+    assert first["cache_expected_tokens"] == 1000, first
+    assert second["cache_expected_tokens"] == 1000, second
+
+    report = await _ledger(probe, session.session_id)
+    rows = [call for call in report["calls"] if call["purpose"] == "aside:btw"]
+    assert len(rows) == 2, rows
+    assert {row["verdict"] for row in rows} == {"hit"}, rows
+    assert report["forks"] == [], f"同问题连问两次不是分叉: {report['forks']}"
+
+
 # ── 6. 并发与打断 ────────────────────────────────────────────────────────
 
 
@@ -499,7 +562,7 @@ async def test_concurrent_asides_and_interrupt(probe: Probe) -> None:
     )
     slow = await probe.session(model=SLOW_MODEL)
     await _chat(slow, "alpha")
-    before = _fingerprint(probe.history(slow))
+    before_records = probe.history(slow).records
     before_messages = probe.history(slow).messages()
     status_before = (await slow.info())["status"]
     cursor = slow.watch.cursor
@@ -522,9 +585,10 @@ async def test_concurrent_asides_and_interrupt(probe: Probe) -> None:
     # （`interrupted` 是 persist=True 的链上事件，不属于旁路）。
     after = probe.history(slow)
     assert after.messages() == before_messages, "取消不得改变会话消息"
-    assert [record.get("type") for record in after.records[len(before) :]] == [
-        "interrupted"
-    ], [record.get("type") for record in after.records[len(before) :]]
+    new_records = after.records[len(before_records) :]
+    assert [record.get("type") for record in new_records] == ["interrupted"], [
+        record.get("type") for record in new_records
+    ]
     assert (await slow.info())["status"] == status_before
     assert not set(_types_since(slow, cursor)) & set(TURN_TYPES)
 

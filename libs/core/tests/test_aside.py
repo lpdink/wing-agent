@@ -54,6 +54,7 @@ from wing.provider.base import ModelProvider, RequestOptions
 from wing.schema import (
     CachePart,
     CacheProbe,
+    MediaRef,
     ChainNode,
     LLMResponse,
     LLMUsage,
@@ -301,14 +302,52 @@ class TestRunner:
                 snapshot(), btw_spec("why?"), model="m", provider=provider
             )
 
-    def test_runner_has_no_write_capability(self):
-        """I2 的结构性保证：依赖集里没有写口（也没有任何实例状态）。"""
-        runner = AsideRunner()
-        assert vars(runner) == {}, "runner 不持有任何状态对象"
-        # 依赖集只有「构造参数」——类上没有指向 ContextManager / Store / Executor 的属性
-        assert not hasattr(runner, "context_manager")
-        assert not hasattr(runner, "store")
-        assert not hasattr(runner, "tools")
+    @pytest.mark.asyncio
+    async def test_stream_flag_follows_the_caller(self):
+        """I1 把 `stream` 列进"必须与主调用相同"：机制按参数走，不写死。"""
+        provider = _StubProvider(_answer("ok"))
+        await AsideRunner().run(
+            snapshot(), btw_spec("why?"), model="m", provider=provider, stream=False
+        )
+        assert provider.seen["stream"] is False
+
+    @pytest.mark.asyncio
+    async def test_media_is_not_stripped_from_the_prefix(self):
+        """旁路不剥离媒体：共享前缀里的图片必须在请求里原样保留。
+
+        压缩请求会剥媒体（它只摘文本），旁路不行——剥离会让前缀与主调用不同。这里钉住
+        「机制没有动 media 字段」；序列化形态由 provider 决定（与主调用同一个）。
+        """
+        media = MediaRef(
+            id="a" * 64, mime="image/png", bytes=68, width=1, height=1, name="x.png"
+        )
+        window = RequestSnapshot(
+            messages=(
+                Message(role="system", content="SYS"),
+                Message(role="user", content="look", media=[media], uuid="u1"),
+            ),
+            tools=(),
+            cache_parts=(),
+        )
+        provider = _StubProvider(_answer("it is a pixel"))
+        await AsideRunner().run(
+            window, btw_spec("what is this?"), model="m", provider=provider
+        )
+        sent = provider.seen["messages"]
+        assert [ref.id for ref in (sent[1].media or ())] == [media.id], (
+            "共享前缀里的媒体引用必须原样出现在旁路请求里"
+        )
+        assert sent[1].media[0].mime == "image/png"
+
+    def test_runner_has_no_state(self):
+        """I2 的实例面：runner 不持有任何状态对象（只接收参数）。
+
+        依赖面（"runner 拿不到写口"）由 `test_layering.py` 的 R7 守：`wing/aside/**`
+        的出边只允许协议类型与前缀快照。这里只钉"没有实例状态"——它保证调用之间没有
+        可累积的东西（没有 accumulator、没有历史）。
+        """
+        assert vars(AsideRunner()) == {}
+        assert vars(AsideRunner()).get("context_manager") is None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -516,8 +555,8 @@ class TestLedgerHeadSemantics:
         )
         assert observation.diverged == "rules:/r.md"
 
-    def test_missing_head_skips_the_fork_judgement(self, tmp_path: Path):
-        """head 有值但不在窗口里（被环形裁剪）→ 跳过 fork 判据，不误报分叉。"""
+    def test_absent_head_falls_back_to_the_latest_call(self):
+        """head 不存在（被手工清掉 / 从没记过）→ 退回旧口径 `calls[0]` 当对照侧。"""
         from wing.db import get_database
 
         ledger = CacheLedger("aside-nohead")
@@ -540,6 +579,79 @@ class TestLedgerHeadSemantics:
         assert observation.verdict == "hit"
         assert observation.expected == 100
         assert observation.diverged == ""
+
+    def test_head_outside_the_window_skips_the_fork_judgement(self):
+        """head 有值但对应行已被环形裁剪 → 跳过 fork 判据（不自造分叉）。
+
+        形态：主调用把 head 写到 A；随后一串旁路（每个都是 A + 一条不同尾消息）把 A
+        挤出窗口——旁路不推进 head，所以 head 仍指向一条已经不在窗口里的行。下一次主
+        调用没有可用的对照侧：venv 判据必须整条跳过（记成 cold），而不是拿某条旁路行
+        去比、凭空长出 `prefix_broken`。
+        """
+        from wing.context.cache_ledger import MAX_CALLS
+
+        session_id = "aside-head-evicted"
+        ledger = CacheLedger(session_id)
+        base = parts("system:base", "tools:Bash")
+        ledger.record(
+            base, purpose="main", model="m", provider="p", prompt=1000, cached=0
+        )
+        for index in range(MAX_CALLS):
+            ledger.record(
+                base + parts(f"history:q{index}:user"),
+                purpose=ledger_purpose(PURPOSE_BTW),
+                model="m",
+                provider="p",
+                prompt=1200,
+                cached=1000,
+                advance_head=False,
+            )
+        assert head_of(session_id) is not None, "旁路不推进 head：它仍指向那次主调用"
+        observation = ledger.record(
+            base + parts("history:u9:user", "history:a9:assistant"),
+            purpose="main",
+            model="m",
+            provider="p",
+            prompt=1400,
+            cached=0,
+        )
+        assert observation is not None
+        assert observation.diverged == "", "没有对照侧就不该点名分叉"
+        assert observation.verdict != "prefix_broken", observation
+        assert observation.verdict == "cold", observation
+        assert ledger.report(limit=1)["forks"] == [], "不得伪造分叉行"
+
+    def test_twin_aside_is_a_hit_not_a_fabricated_fork(self):
+        """同一句话连问两次：第二次仍判 `hit`（参照 = 链尖，不是上一条旁路）。
+
+        旁路叶子的段列表比链尖长；`_find_ref` 的 twin 回退会把**上一次旁路**选成参照
+        （段数更大），于是「链尖是本次前缀」这件事被误读成"参照没延续"——凭空的
+        `prefix_broken` 与 `tokens_lost`。参照必须收敛到链尖。
+        """
+        session_id = "aside-twin"
+        ledger = CacheLedger(session_id)
+        base = parts("system:base", "tools:Bash")
+        ledger.record(
+            base, purpose="main", model="m", provider="p", prompt=1000, cached=0
+        )
+        for attempt in range(2):
+            observation = ledger.record(
+                base + parts("history:q:user"),
+                purpose=ledger_purpose(PURPOSE_BTW),
+                model="m",
+                provider="p",
+                prompt=1200,
+                cached=1000,
+                advance_head=False,
+            )
+            assert observation is not None
+            assert observation.verdict == "hit", (
+                f"第 {attempt + 1} 次同问题旁路必须判 hit（链尖前缀确实延续）:"
+                f" {observation}"
+            )
+            assert observation.expected == 1000, observation
+            assert observation.diverged == ""
+        assert ledger.report()["forks"] == [], "同问题连问两次不是分叉"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -582,6 +694,7 @@ def make_channel(
         model=lambda: "m",
         provider=lambda: provider,
         options=lambda: RequestOptions(cache_probe=CacheProbe()),
+        stream=lambda: True,
         closing=lambda: False,
     )
     return channel, cm
@@ -712,6 +825,60 @@ class TestChannel:
             assert "no text" in received[-1].message
         finally:
             reset_event_bus()
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_the_ledger_write_keeps_the_answer(
+        self, tmp_path: Path
+    ):
+        """取消落在「模型调用完成 → 账本写完」之间：仍恰好一条终局事件（aside_done）。
+
+        答案已经在手里，账本写不完只该少一行诊断账——若让取消穿出去，事件面会停在
+        `aside_started` + 若干 `aside_delta`（一条永不终结的侧问卡片）。
+        """
+        provider = _StubProvider(_answer("42"))
+        channel, _ = make_channel(tmp_path, provider, session_id="aside-ledger-cancel")
+        entered = asyncio.Event()
+
+        async def _stuck(result: AsideResult, purpose: str, probe: Any):
+            entered.set()
+            await asyncio.sleep(60)
+            return None
+
+        # 卡在账本写入（线程池等待的位置）：取消落在这里。
+        channel._record_cache_call = _stuck
+        received: list[Any] = []
+        event_bus.subscribe(received.append)
+        try:
+            waiter = asyncio.create_task(channel.run(btw_spec("q"), "aside-lc"))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            await channel.cancel_all()
+
+            result = await waiter
+            assert result.content == "42", "答案不该因为账本写入被取消而消失"
+            assert result.cache is None
+            assert [type(e).__name__ for e in received] == [
+                "AsideStartedEvent",
+                "AsideDeltaEvent",
+                "AsideDoneEvent",
+            ], "恰好一条终局事件（且是 done，不是 failed）"
+            assert channel.running is False
+        finally:
+            reset_event_bus()
+
+    @pytest.mark.asyncio
+    async def test_duplicate_request_id_in_flight_is_rejected(self, tmp_path: Path):
+        """同一个 aside id 不能代表两条在飞请求（覆盖登记会让前一条脱离取消面）。"""
+        from wing.common.utils import InvalidInputError
+
+        provider = _HangingProvider()
+        channel, _ = make_channel(tmp_path, provider, session_id="aside-dup")
+        first = asyncio.create_task(channel.run(btw_spec("q1"), "aside-same"))
+        await provider.entered.wait()
+        with pytest.raises(InvalidInputError, match="already in flight"):
+            await channel.run(btw_spec("q2"), "aside-same")
+        await channel.cancel_all()
+        with pytest.raises(AsideInterrupted):
+            await first
 
     @pytest.mark.asyncio
     async def test_closing_session_refuses_new_asides(self, tmp_path: Path):

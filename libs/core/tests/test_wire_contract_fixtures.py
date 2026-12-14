@@ -265,15 +265,16 @@ def event_frames() -> list[str]:
 def aside_frames() -> list[str]:
     """旁路调用（`/btw`）的四条下行帧（同一生产序列化路径）。
 
-    **接线待办（step 2）**：Rust 的 `WingEvent` 枚举加上四个 `aside_*` 变体、且
-    `crates/wing/tests/wire_contract.rs` 的「每帧都解码成已知变体 + 键集往返」两条门禁
-    跟着覆盖它们之后，把本函数接进 `event_frames()` 并重新生成 fixture：
-    ``frames.extend(aside_frames())``——两步必须同一批落，否则 fixture 里的新帧会让
-    Rust 门禁变红（`crates/**` 不归本步骤改）。
+    **接线（与 Rust 镜像同一批）**：`crates/wing/tests/wire_contract.rs` 的两条门禁要求
+    fixture 里**每一帧**都解码成已知 `WingEvent` 变体，而 Rust 侧此刻还没有 `aside_*`
+    变体——所以这些帧暂时不进 `event_frames()`（写进去会让 Rust 门禁变红，而 `crates/**`
+    不归本步骤改）。等镜像落地后把本函数接进 `event_frames()`
+    （``frames.extend(aside_frames())``）并重新生成 fixture。
 
-    在那之前，跨语言 fixture 保持不含旁路帧；本函数由下面的 `test_aside_frames_*`
-    钉住**完整 wire 形状**（含一条全字段非 null 的 `aside_done`）——Python 侧协议漂移
-    立刻红，不留观察死角。
+    这条"同一批落"的交接不是纪律：`test_aside_frames_are_wired_once_rust_declares_them`
+    直接读 Rust 源码，一旦那边声明了变体而 fixture 没跟上（或反过来）立刻红。
+    在那之前，本函数由下面两条 `test_aside_frames_*` 钉住**完整 wire 形状**（含一条
+    全字段非 null 的 `aside_done`）。
     """
     events = [
         AsideStartedEvent(
@@ -441,6 +442,33 @@ def test_aside_frames_match_the_frozen_wire_shape() -> None:
     assert done["cache_expected_tokens"] == 1000
     assert done["cache_verdict"] == "hit"
     assert done["duration_ms"] == 1234
+
+
+def test_aside_frames_are_wired_once_rust_declares_them() -> None:
+    """跨语言 fixture 的接线是**门禁**，不是记性。
+
+    `aside_frames()` 暂不进 `event_frames()`（Rust 镜像此刻没有 aside 变体，写进去会让
+    `crates/wing/tests/wire_contract.rs` 的「每帧都解码成已知变体」变红）。这条用例把
+    「两边必须同一批落」变成可执行断言：Rust 侧声明了 `aside_*` 变体而 fixture 里没有
+    对应帧 → 红（提醒重新生成）；fixture 里有帧而 Rust 侧没声明 → Rust 门禁自己会红，
+    这里也一并挡住。
+    """
+    events_rs = REPO_ROOT / "crates/wing/src/protocol/events.rs"
+    if not events_rs.is_file():
+        pytest.skip("rust crate absent")
+    source = events_rs.read_text(encoding="utf-8")
+    fixture_types = {
+        json.loads(line)["type"] for line in EVENTS_FIXTURE.read_text().splitlines()
+    }
+    for type_name in ("aside_started", "aside_delta", "aside_done", "aside_failed"):
+        declared = f'rename = "{type_name}"' in source
+        wired = type_name in fixture_types
+        assert declared == wired, (
+            f"{type_name}: 跨语言契约两侧必须同一批落 "
+            f"(rust_declared={declared}, in_fixture={wired})——"
+            "要么把 aside_frames() 接进 event_frames() 并重新生成 fixture，"
+            "要么把 Rust 变体撤掉"
+        )
 
 
 def test_aside_frames_are_broadcast_only() -> None:
