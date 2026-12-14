@@ -1139,8 +1139,15 @@ fn compact_session(app: &mut App, text: &str) -> bool {
         return true;
     }
     if app.turn.working {
+        // 提示必须说真实步骤：卡片占着 Esc 时第一次 Esc 只关卡片（单一判据
+        // `esc_closes_aside`），不能承诺一按就打断。
+        let steps = if app.esc_closes_aside() {
+            "press Esc to close /btw, then Esc to interrupt, then /compact"
+        } else {
+            "press Esc to interrupt, then /compact"
+        };
         app.show_toast(Toast::warning(
-            "Session is busy — press Esc to interrupt, then /compact",
+            format!("Session is busy — {steps}"),
             std::time::Duration::from_secs(3),
         ));
         return true;

@@ -257,6 +257,28 @@ impl ChatView {
         }
     }
 
+    /// 告诉 transcript：Esc 此刻不打断 turn，而是先关一张 `/btw` 卡片。
+    ///
+    /// ask 面板的页脚图例跟着换（`Esc interrupt` ↔ `Esc closes /btw`）：状态没变就
+    /// 什么都不做（不碰缓存），变了就把每个 ask cell 的缓存行作废 —— 页脚是新文案。
+    pub fn set_ask_esc_closes_aside(&mut self, closes: bool) {
+        if self.ask_esc_closes_aside == closes {
+            return;
+        }
+        self.ask_esc_closes_aside = closes;
+        for index in 0..self.cells.len() {
+            if !matches!(self.cells[index].cell(), ChatCell::Ask(_)) {
+                continue;
+            }
+            self.cell_heights.invalidate(index);
+            self.cells[index].mutate(|cell| {
+                if let ChatCell::Ask(msg) = cell {
+                    msg.esc_closes_aside = closes;
+                }
+            });
+        }
+    }
+
     /// Replace the interactive panel state on the Ask cell with the given
     /// tool_call_id (render snapshot of the app-owned `AskPanel`).
     ///
@@ -680,6 +702,11 @@ impl ChatView {
 
     fn insert_cell(&mut self, index: usize, cell: ChatCell) {
         self.has_active_thinking |= matches!(&cell, ChatCell::Thinking(block) if block.is_active());
+        // 新插入的 ask 格子照当前的事实盖章（哪条路径推的都一样）。
+        let mut cell = cell;
+        if let ChatCell::Ask(msg) = &mut cell {
+            msg.esc_closes_aside = self.ask_esc_closes_aside;
+        }
         if index < self.cells.len() {
             self.cell_heights.structure_changed(index);
         }

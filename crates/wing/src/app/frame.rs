@@ -1,10 +1,10 @@
 //! The last frame's geometry — the contract every input path reads.
 //!
-//! `draw` **records** what it laid out (the whole terminal area, the chat band and the composer
-//! block); the mouse, the selection, the keyboard's page keys and the composer's editing width
-//! **consume** that record. Nothing else may rely on "which field `draw` happened to fill in" — hit
-//! testing a pointer between frames is a query about the frame the user is pointing at, and that
-//! frame is this value.
+//! `draw` **records** what it laid out (the whole terminal area, the chat band, the composer
+//! block and the `/btw` card); the mouse, the selection, the keyboard's page keys and the
+//! composer's editing width **consume** that record. Nothing else may rely on "which field `draw`
+//! happened to fill in" — hit testing a pointer between frames is a query about the frame the user
+//! is pointing at, and that frame is this value.
 //!
 //! Two kinds of facts, deliberately kept apart:
 //!
@@ -19,12 +19,15 @@
 //! with) is recorded by [`crate::ui::chat_view`] itself and read back through `ChatView::geometry` /
 //! `contains_screen`: one fact, one writer.
 //!
-//! **One draw writes this in three places** — the terminal area at the top of the pass (the
-//! selection fingerprint must see the *new* width), the chat band after the layout, the composer
-//! block when the input widget is rendered (the cancellation path must still see the *old* band
-//! height). A draw that fails halfway therefore leaves a mixed frame; no reader can observe a frame
-//! that was not drawn to completion anyway.
+//! **One draw writes this in several places** — the terminal area at the top of the pass (the
+//! selection fingerprint must see the *new* width), the chat band after the layout, the `/btw`
+//! card when it is painted (and `None` at the top of the pass, so a card that is gone stops
+//! claiming the pointer), the composer block when the input widget is rendered (the cancellation
+//! path must still see the *old* band height), and the status bar's own regions. A draw that fails
+//! halfway therefore leaves a mixed frame; no reader can observe a frame that was not drawn to
+//! completion anyway.
 
+use ratatui::layout::Position;
 use ratatui::layout::Rect;
 
 use crate::ui::scrollbar;
@@ -58,9 +61,24 @@ pub(super) struct FrameGeometry {
     chat_band: Rect,
     /// The composer's card (the floating block's frame) of the last frame.
     composer: Rect,
+    /// `/btw` 卡片上一帧**真实画出来**的矩形与正文总行数；`None` = 没有卡片
+    /// （关掉了 / 不可绘 / 开屏版式）—— 旧矩形就此失效。
+    aside: Option<AsideGeometry>,
     /// 状态栏上两处可点区域（会话 ID / pin 星标）——由状态栏自己在绘制时
     /// 回填（"只有画出来才可点"），随后记录到这里。
     status: crate::ui::status_bar::StatusBarRegions,
+}
+
+/// 上一帧画出来的 `/btw` 卡片：指针命中要的矩形 + 滚轮算步长要的正文总行数。
+///
+/// 行数口径在 `ui::aside_card`（`lines` 量与画是同一个函数）；这里只记「那一帧
+/// 到底有多少行、画在哪」，供指针侧原样回传，不重新推导。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AsideGeometry {
+    /// 卡片自己的矩形（带内留过边距的那块，不是排版带）。
+    pub(super) rect: Rect,
+    /// 正文总行数（`AsideCard::lines(…).len()`）。
+    pub(super) total_lines: usize,
 }
 
 impl Default for FrameGeometry {
@@ -84,6 +102,7 @@ impl Default for FrameGeometry {
             main: Rect::new(0, 0, UNFRAMED_WIDTH, 0),
             chat_band: Rect::default(),
             composer: Rect::default(),
+            aside: None,
             status: crate::ui::status_bar::StatusBarRegions::default(),
         }
     }
@@ -116,6 +135,27 @@ impl FrameGeometry {
     /// Record the composer block this frame laid out.
     pub(super) fn record_composer(&mut self, area: Rect) {
         self.composer = area;
+    }
+
+    /// Record the `/btw` card this frame really drew (`None` = no card).
+    pub(super) fn record_aside(&mut self, aside: Option<AsideGeometry>) {
+        self.aside = aside;
+    }
+
+    /// The `/btw` card of the last frame (`None` = none was drawn).
+    pub(super) fn aside(&self) -> Option<AsideGeometry> {
+        self.aside
+    }
+
+    /// The card as a claim on a pointer position: the recorded geometry when
+    /// the pointer is inside it, `None` when no card was drawn or the pointer
+    /// missed it. Same "no geometry, no hit" rule as [`Self::composer_contains`]
+    /// (`Rect::contains` is half-open, so the edges and the far corner are out).
+    pub(super) fn aside_at(&self, column: u16, row: u16) -> Option<AsideGeometry> {
+        let geom = self.aside()?;
+        geom.rect
+            .contains(Position::new(column, row))
+            .then_some(geom)
     }
 
     /// Record the status bar's pointer regions as they were really drawn.
@@ -164,13 +204,7 @@ impl FrameGeometry {
     /// A zero-sized rect (nothing drawn yet, or a collapsed composer) accepts
     /// nothing — the same "no geometry, no hit" rule the chat band follows.
     pub(super) fn composer_contains(&self, column: u16, row: u16) -> bool {
-        let area = self.composer_rect();
-        area.width > 0
-            && area.height > 0
-            && column >= area.x
-            && column < area.right()
-            && row >= area.y
-            && row < area.bottom()
+        self.composer_rect().contains(Position::new(column, row))
     }
 
     /// Geometry of the overlay scrollbar over the recorded band (`None` =

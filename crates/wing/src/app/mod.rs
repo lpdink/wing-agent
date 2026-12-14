@@ -101,6 +101,7 @@ use program_status::Reporter;
 use program_status::State;
 use title::AttentionKind;
 
+use self::frame::AsideGeometry;
 use self::frame::FrameGeometry;
 use self::mouse::MouseOutcome;
 use self::popup_state::PopupState;
@@ -850,6 +851,9 @@ impl App {
             let area = frame.area();
             let (main, sidebar_area) = self.session_sidebar.layout(area, layout.session_sidebar);
             self.geometry.record_area(area, main);
+            // 上一帧的卡片命中区先作废：只有这一帧真的画了卡片才重新记上（关掉 /
+            // 不可绘 / 开屏版式都不记 —— 旧矩形因此不会继续吃滚轮）。
+            self.geometry.record_aside(None);
 
             // A selection is anchored to *content* coordinates, which only
             // survive while the content is stable: adding / removing /
@@ -992,18 +996,35 @@ impl App {
             }
 
             // 旁路卡片（`/btw`）：聊天带与输入卡之间的一条 dock，只画上 / 左 / 右三条边，
-            // 正文尾部对齐（tail-follow）。它紧贴输入卡时，输入卡的上边框两个角变成
-            // `├`/`┤`（下面的 `connected_above`），两块连成一个整体。
+            // 默认对齐末尾（tail-follow），指针在卡片上滚轮时钉住顶行。它紧贴输入卡时，
+            // 输入卡的上边框两个角变成 `├`/`┤`（下面的 `connected_above`），两块连成
+            // 一个整体。真实画出来的矩形记进帧几何：指针侧的滚轮命中读它。
+            //
+            // 三条 `let` 串成一条链：卡片状态、排版带、量好的行缺一条就整块跳过 ——
+            // 「画了 = 有卡片 = 记了几何」因此是结构事实，而不是注释里的断言。
             if let Some(rect) = bands.aside
                 && let Some(lines) = aside_lines.as_ref()
+                && let Some(card) = self.aside.as_mut()
             {
+                let card_area = crate::ui::input_area::chrome::card_area(rect);
+                // 滚动锚点在这一帧重新夹紧（`finish`/`fail` 换内容、终端 resize 都走这
+                // 一条）：越过底边就归一成 tail-follow，状态里不留一个用户早已离开的
+                // 位置。可见行数与下面的 `render` 共用同一套行数口径（`ui::aside_card`
+                // 的 `visible_rows` / `max_start`）。
+                card.clamp_scroll(lines.len(), card_area.height);
                 crate::ui::aside_card::render(
                     frame.buffer_mut(),
-                    crate::ui::input_area::chrome::card_area(rect),
+                    card_area,
                     lines,
-                    self.esc_closes_aside(),
+                    card.scroll_top(),
                     &palette,
                 );
+                // 「记了 = 画了」：带高 ≥ 1 且宽度过了 `fits`（`aside_h` 只在卡片可绘时
+                // 非 0），所以 `render` 的两道早退在这里都到不了。
+                self.geometry.record_aside(Some(AsideGeometry {
+                    rect: card_area,
+                    total_lines: lines.len(),
+                }));
             }
 
             // The composer card — always visible; the rect it is laid out into
@@ -1014,10 +1035,14 @@ impl App {
             // rows of their own: what the agent is doing (top) and where the
             // session stands — workdir, this turn's usage, scroll position
             // (bottom).
+            // 卡片在场时 Esc 先关卡片（`esc_closes_aside` 是这条判据的唯一出处）：
+            // 活动栏不能同时承诺 `Esc to interrupt`。
+            let esc_interrupts = !self.esc_closes_aside();
             let activity = if self.turn.working {
                 self.turn.started_at.map(|started_at| ActivityRail {
                     spinner: &self.turn.spinner,
                     started_at,
+                    esc_interrupts,
                 })
             } else {
                 None

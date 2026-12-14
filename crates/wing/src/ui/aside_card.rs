@@ -13,7 +13,11 @@
 //!
 //! 只画上 / 左 / 右三条边：卡片存在时输入卡上边框的两个角从 `╭`/`╮` 变成 `├`/`┤`
 //! （`ui::input_area::chrome`），两块连成一个整体。高度随内容增长，上限约终端高度的 1/3；
-//! 超出后只画**尾部**（tail-follow，不做内部滚动条）。
+//! 超出后默认对齐**尾部**（tail-follow）。指针在卡片上时滚轮（触摸板同路）在卡片窗口里滚
+//! 正文（`app::mouse` 路由）：上滚钉住**顶行**（流式追加不漂移），滚回底边恢复 tail-follow。
+//! **只有滚轮 / 触摸板这一条入口**：键盘不滚卡片（`PageUp` / `PageDown` 归聊天），也没有
+//! 滚动条可拖 —— 所以标题提示点名的是手势本身（`wheel`），不写一句键盘做不到的话。
+//! 标题恒为 `Esc close`（有卡片就先关卡，见 `app::modal` 的阶梯）。
 //!
 //! 状态与渲染同住一个类型（同 `ui::cells` 的惯例）：[`AsideCard`] 是卡片的样子与当前相，
 //! 状态机（认领事件 / 转相 / 清空）在 `app::aside`。
@@ -55,7 +59,7 @@ pub enum Phase {
     Failed,
 }
 
-/// 一张侧答案卡片：问题 / 答案 / 相 / 注脚 / 思考预览。
+/// 一张侧答案卡片：问题 / 答案 / 相 / 注脚 / 思考预览 / 滚动锚点。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsideCard {
     /// 认领键：事件与 HTTP 回执按它归位（不匹配的一律忽略）。
@@ -69,6 +73,14 @@ pub struct AsideCard {
     pub note: String,
     /// 等待态最多显示最近两行（`aside_done.reasoning_content`）。
     pub thinking: String,
+    /// 正文顶行的**行号**；`None` = tail-follow（对齐末尾）。
+    ///
+    /// 只经 [`AsideCard::scroll_up`] / [`AsideCard::scroll_down`] /
+    /// [`AsideCard::clamp_scroll`] 改：三个入口都把越过底边的锚点归一成 `None`，
+    /// 所以「钉住」与「tail-follow」在同一个位置不会有两种状态。每帧 `draw` 还会经
+    /// [`AsideCard::clamp_scroll`] 再夹一次（换内容 / 终端 resize 之后状态因此不会
+    /// 留一个越界的值），而 `render` 读侧用 [`first_row`] 兜底。
+    scroll_top: Option<usize>,
 }
 
 /// `aside_done` 与 HTTP 回执进卡片的那一组字段（事件与响应的交集）。
@@ -82,7 +94,7 @@ pub struct AsideOutcome<'a> {
 }
 
 impl AsideCard {
-    /// 一次 `/btw` 的新卡片：问题已定，答案在等。
+    /// 一次 `/btw` 的新卡片：问题已定，答案在等（从 tail-follow 开始）。
     pub fn new(request_id: impl Into<String>, question: impl Into<String>) -> Self {
         Self {
             request_id: request_id.into(),
@@ -91,6 +103,7 @@ impl AsideCard {
             phase: Phase::Running,
             note: String::new(),
             thinking: String::new(),
+            scroll_top: None,
         }
     }
 
@@ -132,6 +145,48 @@ impl AsideCard {
         self.answer = message.into();
         self.note.clear();
         self.phase = Phase::Failed;
+    }
+
+    /// 正文顶行的钉住位置（`None` = tail-follow）—— [`render`] 读它画窗口、滚轮读它算步长。
+    pub fn scroll_top(&self) -> Option<usize> {
+        self.scroll_top
+    }
+
+    /// 向上滚 `rows` 行（离开 tail-follow，钉住新的顶行）。返回视图是否真的动了。
+    ///
+    /// 已经在顶端（`0`）或内容装得下时什么都不变、返回 `false`：滚轮事件因此不会
+    /// 变成一个「没变化的重绘」。
+    pub fn scroll_up(&mut self, rows: usize, total_lines: usize, card_height: u16) -> bool {
+        let cur = first_row(total_lines, card_height, self.scroll_top);
+        let next = cur.saturating_sub(rows);
+        self.scroll_top = anchor(next, total_lines, card_height);
+        next != cur
+    }
+
+    /// 向下滚 `rows` 行；滚到 `max_start` 即回到 tail-follow。返回视图是否真的动了。
+    pub fn scroll_down(&mut self, rows: usize, total_lines: usize, card_height: u16) -> bool {
+        let cur = first_row(total_lines, card_height, self.scroll_top);
+        let next = cur
+            .saturating_add(rows)
+            .min(max_start(total_lines, card_height));
+        self.scroll_top = anchor(next, total_lines, card_height);
+        next != cur
+    }
+
+    /// 换内容（`finish` / `fail`）或终端 resize 之后重新夹紧锚点。
+    ///
+    /// `render` 每帧也夹一次（状态可以滞后，画出来的窗口不会越界）；这里是让**状态**
+    /// 跟上：越过底边的锚点归一成 `None`，否则「显示着末尾」与「钉在旧位置」会各说各话
+    /// （resize 变大再变小就会复活一个用户早已离开的位置）。
+    ///
+    /// **已知限制（与 `finish` 换内容并列）**：夹紧只按行数、因此只对**高度**变化成立。
+    /// 终端宽度变了之后折行整体重排，同一个行号指向的是另一段文字 —— 锚点夹得住（不会
+    /// 越界），但阅读位置会跳到别处，且不会自动归一成 tail-follow。等宽终端里宽度不变
+    /// 就没有这个问题；真要做「按内容锚定」得把锚点换成行内容或字符偏移（本卡片不做）。
+    pub fn clamp_scroll(&mut self, total_lines: usize, card_height: u16) {
+        self.scroll_top = self
+            .scroll_top
+            .and_then(|top| anchor(top, total_lines, card_height));
     }
 
     /// 正文行（含 `Q:` 行与注脚），按内容宽渲染。
@@ -253,28 +308,65 @@ pub fn fits(width: u16) -> bool {
     width >= MIN_CARD_WIDTH
 }
 
-/// 画卡片：标题行、左右两条竖边、尾部对齐的正文（tail-follow）。
+/// 正文的可见行数：卡片总高减掉一行标题。
+fn visible_rows(card_height: u16) -> usize {
+    card_height.saturating_sub(1) as usize
+}
+
+/// 滚动的上限：总行数减掉可见正文行（`0` = 滚不动）。
 ///
-/// `esc_closes` 决定标题里的提示：主 turn 空闲时 `Esc` 关卡片，在飞时它先打断
-/// turn（卡片留着）—— 提示必须跟着这个事实走，否则旗舰场景（飞行中提问）的标题
-/// 是一条假承诺。
+/// `0` 有两种来源：内容装得下，或者卡片被挤到只剩标题行（一行正文都看不见 —— 这时
+/// "滚"没有任何可见效果，不该逐格改锚点、逐格重绘）。
+fn max_start(total_lines: usize, card_height: u16) -> usize {
+    match visible_rows(card_height) {
+        0 => 0,
+        visible => total_lines.saturating_sub(visible),
+    }
+}
+
+/// 正文从第几行开始画：`None` = tail-follow（对齐末尾），`Some(top)` 钉住顶行。
+///
+/// 行数口径（[`visible_rows`] / [`max_start`]）只此一处，[`render`] 的窗口与
+/// [`AsideCard`] 的滚动 / 夹紧共用它（`total_lines` 永远是 `AsideCard::lines(…).len()`，
+/// `card_height` 永远是卡片真实绘制矩形的高）。`top` 越过底边时夹到 `max_start` ——
+/// 状态可以滞后一帧，画出来的窗口不会越界。
+fn first_row(total_lines: usize, card_height: u16, scroll_top: Option<usize>) -> usize {
+    let max = max_start(total_lines, card_height);
+    scroll_top.unwrap_or(max).min(max)
+}
+
+/// 候选顶行归一化后的锚点：越过底边即 `None`（tail-follow）。
+///
+/// 「滚到 `max_start` 时回到 `None`」因此是每个入口都成立的一条规则，而不是滚轮
+/// 那一支的特例。
+fn anchor(top: usize, total_lines: usize, card_height: u16) -> Option<usize> {
+    (top < max_start(total_lines, card_height)).then_some(top)
+}
+
+/// 画卡片：标题行、左右两条竖边、正文窗口（tail-follow 或钉在 `scroll_top`）。
+///
+/// 正文窗口走 `first_row`（与滚动 / 夹紧共用同一套行数口径），只画窗口里那几行：
+/// 钉住时 `lines[start..]` 比可见行多，不截会写到 `area.bottom()` 之外。
+/// 标题的 `wheel` 提示只在真的滚得动时出现（`max_start` > 0）。
 pub fn render(
     buf: &mut Buffer,
     area: Rect,
     lines: &[Line<'static>],
-    esc_closes: bool,
+    scroll_top: Option<usize>,
     palette: &ThemePalette,
 ) {
     if !fits(area.width) || area.height == 0 {
         return;
     }
     let ink = Style::default().fg(palette.tool_result);
+    let visible = visible_rows(area.height);
+    let start = first_row(lines.len(), area.height, scroll_top);
 
-    // 标题行（上边框）：`╭─ BTW ─ Esc close ─…─╮`。
+    // 标题行（上边框）：`╭─ BTW ─ Esc close ─…─╮`（正文滚得动时多一段 `wheel`）。
     buf.set_line(
         area.x,
         area.y,
-        &title_row(area.width, esc_closes, palette),
+        &title_row(area.width, max_start(lines.len(), area.height) > 0, palette),
         area.width,
     );
 
@@ -285,17 +377,19 @@ pub fn render(
         buf.set_span(area.right() - 1, y, &Span::styled("│", ink), 1);
     }
 
-    // 正文尾部对齐：内容超出可见行数时保留下半段（最新的一段与注脚）。
-    let visible = area.height.saturating_sub(1) as usize;
-    let start = lines.len().saturating_sub(visible);
+    // 正文：从 `start` 起的可见行（tail-follow 时就是末尾那几行）。
     let width = content_width(area.width);
-    for (index, line) in lines[start..].iter().enumerate() {
+    for (index, line) in lines[start..].iter().take(visible).enumerate() {
         buf.set_line(area.x + 1 + PAD, area.y + 1 + index as u16, line, width);
     }
 }
 
 /// 标题行：`BTW` 强调色、提示 dim、边框与填充用卡片墨。
-fn title_row(width: u16, esc_closes: bool, palette: &ThemePalette) -> Line<'static> {
+///
+/// 提示恒为 `Esc close`（有卡片就先关卡，见 `app::modal` 的阶梯）；`scrollable`
+/// （正文滚得动）时多带一段 `wheel` —— 点名真实手势：卡片只认滚轮 / 触摸板，键盘
+/// 不滚卡片（见模块注记）。
+fn title_row(width: u16, scrollable: bool, palette: &ThemePalette) -> Line<'static> {
     let ink = Style::default().fg(palette.tool_result);
     let hint = Style::default().fg(palette.dim);
     let brand = Style::default().fg(palette.accent);
@@ -305,14 +399,15 @@ fn title_row(width: u16, esc_closes: bool, palette: &ThemePalette) -> Line<'stat
         Span::styled(" BTW ", brand),
     ];
     // `─` + 提示 + `╭─` + ` BTW ` + 右角：窄卡片放不下时整块丢掉，只留 ` BTW `。
-    let hint_text = if esc_closes {
-        " Esc close "
+    let hint_text = if scrollable {
+        " Esc close · wheel "
     } else {
-        // turn 在飞：Esc 先打断它，卡片留着（Esc 阶梯在 `app::modal`）。
-        " Esc interrupt "
+        " Esc close "
     };
     const FIXED: usize = 2 + 5 + 1; // `╭─` + ` BTW ` + 右角
-    if (width as usize) >= FIXED + 1 + hint_text.len() {
+    // 提示的宽度按**显示列**算（`·` 两字节一列），与下面 `Span::width` 的填充
+    // 算术同一个口径。
+    if (width as usize) >= FIXED + 1 + unicode_width::UnicodeWidthStr::width(hint_text) {
         spans.push(Span::styled("─", ink));
         spans.push(Span::styled(hint_text, hint));
     }
@@ -381,28 +476,40 @@ mod tests {
 
     #[test]
     fn the_title_row_states_the_brand_and_the_escape() {
-        let row = text_of(&title_row(60, true, &palette()));
+        let row = text_of(&title_row(60, false, &palette()));
         assert!(row.starts_with("╭─ BTW ─ Esc close "), "{row}");
         assert!(row.ends_with('╮'), "{row}");
         assert_eq!(unicode_width_of(&row), 60, "the border fills its width");
     }
 
-    /// 主 turn 在飞时 Esc 先打断它（卡片留着）——标题不许写一条假承诺。
+    /// 内容滚得动时提示多一段 `wheel`（点名真实手势：卡片只认滚轮 / 触摸板）；
+    /// 不溢出时不写。
+    ///
+    /// 提示恒为 `Esc close`：有卡片时 Esc 先关卡片，与主 turn 是否在飞无关
+    /// （阶梯在 `app::modal`），`Esc interrupt` 这一档不存在。
     #[test]
-    fn the_hint_follows_what_escape_will_really_do() {
-        let row = text_of(&title_row(60, false, &palette()));
-        assert!(row.contains(" Esc interrupt "), "{row}");
-        assert!(!row.contains("Esc close"), "{row}");
-        assert_eq!(unicode_width_of(&row), 60);
+    fn the_hint_names_the_wheel_only_when_the_body_overflows() {
+        let overflowing = text_of(&title_row(60, true, &palette()));
+        assert!(overflowing.contains(" Esc close · wheel "), "{overflowing}");
+        assert_eq!(unicode_width_of(&overflowing), 60);
+
+        let fitting = text_of(&title_row(60, false, &palette()));
+        assert!(fitting.contains(" Esc close "), "{fitting}");
+        assert!(!fitting.contains("wheel"), "{fitting}");
+        assert!(!fitting.contains("interrupt"), "{fitting}");
     }
 
     #[test]
     fn a_narrow_card_drops_the_hint_whole() {
-        // 12 列：`╭─ BTW ─╮` 放得下，提示放不下 —— 提示整块消失，不留半截。
-        let row = text_of(&title_row(12, true, &palette()));
-        assert!(row.starts_with("╭─ BTW "), "{row}");
-        assert!(!row.contains("Esc"), "{row}");
-        assert_eq!(unicode_width_of(&row), 12);
+        // 12 列：`╭─ BTW ─╮` 放得下，提示放不下 —— 提示整块消失，不留半截
+        // （带 `wheel` 的那一份更长，同样整块丢）。
+        for scrollable in [false, true] {
+            let row = text_of(&title_row(12, scrollable, &palette()));
+            assert!(row.starts_with("╭─ BTW "), "{row}");
+            assert!(!row.contains("Esc"), "{row}");
+            assert!(!row.contains("wheel"), "{row}");
+            assert_eq!(unicode_width_of(&row), 12);
+        }
     }
 
     /// 画不出来的宽度不许出现在版面上（`app` 的 `aside_h` 读同一个谓词）。
@@ -417,7 +524,7 @@ mod tests {
             &mut buf,
             area,
             &card.lines(content_width(area.width), &palette()),
-            true,
+            None,
             &palette(),
         );
         // 一个格子都没写（早退）。
@@ -595,7 +702,7 @@ mod tests {
         let width = content_width(area.width);
         let lines = card.lines(width, &palette());
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &lines, true, &palette());
+        render(&mut buf, area, &lines, None, &palette());
 
         // 上边框 + 左右竖边；最后一行没有下边框（与输入卡相连）。
         let row = |y: u16| -> String {
@@ -612,6 +719,283 @@ mod tests {
         assert!(
             body.iter().any(|line| line.contains("tokens")),
             "the footnote survives: {body:?}"
+        );
+    }
+
+    // ── 滚动 ────────────────────────────────────────────────
+
+    /// 一张长答案的卡片（正文行数远超任何可见窗口）。
+    fn long_card() -> AsideCard {
+        let mut card = AsideCard::new("req-1", "why?");
+        card.finish(AsideOutcome {
+            content: &(0..20)
+                .map(|n| format!("answer line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            thinking: None,
+            tools_ignored: &[],
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+        });
+        card
+    }
+
+    /// 新卡片从 tail-follow 开始；可见窗口的切片是末尾那几行。
+    #[test]
+    fn a_new_card_follows_the_tail_of_the_body() {
+        let card = AsideCard::new("req-1", "why?");
+        assert_eq!(card.scroll_top(), None, "新卡片 = tail-follow");
+        // 10 行内容、4 行高的卡片（3 行正文）：tail-follow 从第 7 行起。
+        assert_eq!(first_row(10, 4, None), 7);
+        assert_eq!(first_row(2, 4, None), 0, "装得下 = 从第 0 行起");
+        assert_eq!(first_row(10, 4, Some(3)), 3, "钉住 = 就是它");
+        assert_eq!(first_row(10, 4, Some(9)), 7, "越界的锚点夹到底边");
+    }
+
+    /// 上滚钉住新的顶行、到顶夹紧；下滚回到底边恢复 tail-follow。
+    ///
+    /// 10 行内容 + 4 行高卡片（3 行正文）→ `max_start = 7`，步长 3 行。
+    #[test]
+    fn scrolling_pins_the_top_row_and_clamps_at_both_edges() {
+        let mut card = long_card();
+        let total = card.lines(content_width(40), &palette()).len();
+        assert!(total > 10, "fixture must overflow: {total}");
+        let (total_lines, height) = (total, 4u16);
+        let visible = visible_rows(height);
+        let bottom = max_start(total_lines, height);
+        assert_eq!(bottom, total_lines - visible);
+
+        // 上滚：钉住底边以上的位置。
+        assert!(card.scroll_up(3, total_lines, height));
+        assert_eq!(card.scroll_top(), Some(bottom - 3));
+        assert_eq!(
+            first_row(total_lines, height, card.scroll_top()),
+            bottom - 3
+        );
+
+        // 一直上滚到顶：到 0 之后不再动（返回 false，状态留在 0）。
+        while card.scroll_top() != Some(0) {
+            assert!(card.scroll_up(3, total_lines, height));
+        }
+        assert!(!card.scroll_up(3, total_lines, height), "已经在顶端");
+        assert_eq!(card.scroll_top(), Some(0));
+
+        // 下滚：一格格往底边走，踩到底边那一步就回到 tail-follow。
+        let mut steps = 0;
+        while card.scroll_top().is_some() {
+            assert!(card.scroll_down(3, total_lines, height));
+            steps += 1;
+            assert!(steps < 100, "must reach the bottom edge");
+        }
+        assert_eq!(
+            first_row(total_lines, height, card.scroll_top()),
+            bottom,
+            "回到末尾 = tail-follow"
+        );
+        assert!(!card.scroll_down(3, total_lines, height), "已经在底端");
+        assert_eq!(card.scroll_top(), None, "底端不重新钉住");
+    }
+
+    /// 内容装得下时不滚（滚轮吃掉事件、不重绘的判据）。
+    #[test]
+    fn a_card_that_fits_does_not_scroll() {
+        let mut card = AsideCard::new("req-1", "why?");
+        assert!(!card.scroll_up(3, 2, 4), "两行内容装得下 3 行正文");
+        assert_eq!(card.scroll_top(), None);
+        assert!(!card.scroll_down(3, 2, 4));
+        assert_eq!(card.scroll_top(), None);
+    }
+
+    /// 卡片被挤到只剩标题行（可见正文 0 行）：一行正文都看不见，滚轮无事可做 ——
+    /// 不逐格挪锚点、不逐格重绘（`Ignored` 的判据同「内容装得下」）。
+    #[test]
+    fn a_title_only_card_cannot_scroll() {
+        let mut card = long_card();
+        let total = card.lines(content_width(40), &palette()).len();
+        assert!(!card.scroll_up(3, total, 1));
+        assert!(!card.scroll_down(3, total, 1));
+        assert_eq!(card.scroll_top(), None);
+        assert_eq!(first_row(total, 1, None), 0);
+        assert_eq!(
+            first_row(total, 1, Some(3)),
+            0,
+            "没有可见行：顶行只能停在 0，画不出任何正文"
+        );
+    }
+
+    /// 流式追加内容时，钉住的**顶行**不漂移（钉的是行号，不是"距底行数"）。
+    #[test]
+    fn streaming_keeps_the_pinned_top_row_in_place() {
+        let mut card = AsideCard::new("req-1", "why?");
+        card.push_delta("line 0\n");
+        for n in 1..30 {
+            card.push_delta(&format!("line {n}\n"));
+        }
+        let total = card.lines(content_width(40), &palette()).len();
+        let height = 4u16;
+        assert!(card.scroll_up(3, total, height));
+        let pinned = card.scroll_top().expect("pinned");
+        assert!(pinned > 0);
+
+        // 流式再追加几段：总行数变多，顶行还是那个行号。
+        for n in 30..45 {
+            card.push_delta(&format!("line {n}\n"));
+        }
+        let grown = card.lines(content_width(40), &palette()).len();
+        assert!(grown > total, "the body grew: {total} → {grown}");
+        assert_eq!(card.scroll_top(), Some(pinned), "锚点没动");
+        assert_eq!(
+            first_row(grown, height, card.scroll_top()),
+            pinned,
+            "画出来的顶行仍是原来那一行（不随流式漂移）"
+        );
+    }
+
+    /// `finish` 换成更短的权威全文：锚点重新夹紧（`clamp_scroll` 归一成 tail-follow，
+    /// `render` 也不越界画）。
+    #[test]
+    fn finishing_with_shorter_content_clamps_the_pin() {
+        let mut card = AsideCard::new("req-1", "why?");
+        for n in 0..20 {
+            card.push_delta(&format!("partial line {n}\n\n"));
+        }
+        let total = card.lines(content_width(40), &palette()).len();
+        let height = 4u16;
+        assert!(
+            total > visible_rows(height),
+            "fixture must overflow: {total}"
+        );
+        assert!(card.scroll_up(3, total, height));
+        assert!(card.scroll_top().is_some(), "pinned above the bottom edge");
+
+        card.finish(AsideOutcome {
+            content: "short",
+            thinking: None,
+            tools_ignored: &[],
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+        });
+        let after = card.lines(content_width(40), &palette()).len();
+        assert!(after <= visible_rows(height), "the new body fits: {after}");
+        // 换内容之后 draw 会调这一条：越过底边的锚点回到 tail-follow。
+        card.clamp_scroll(after, height);
+        assert_eq!(card.scroll_top(), None, "短答案 = tail-follow");
+        assert_eq!(first_row(after, height, card.scroll_top()), 0);
+    }
+
+    /// `clamp_scroll` 在 resize 上也是同一条规则：锚点越过新底边就归一成 tail-follow，
+    /// 否则变大再变小会复活一个用户早已离开的位置。
+    #[test]
+    fn clamping_follows_the_window_height() {
+        let mut card = long_card();
+        let total = card.lines(content_width(40), &palette()).len();
+        // 4 行高（3 行正文）、钉在顶端。
+        assert!(card.scroll_up(total, total, 4));
+        assert_eq!(card.scroll_top(), Some(0));
+
+        // 终端变高：卡片能装下全部内容 —— 锚点归一成 tail-follow。
+        let tall = (total + 1) as u16;
+        card.clamp_scroll(total, tall);
+        assert_eq!(card.scroll_top(), None, "装得下了 → tail-follow");
+
+        // 再变矮回来：tail-follow 不会复活那个旧锚点。
+        card.clamp_scroll(total, 4);
+        assert_eq!(card.scroll_top(), None);
+        assert_eq!(first_row(total, 4, card.scroll_top()), total - 3);
+    }
+
+    /// 滚动后画的是窗口里那一段（不是永远画尾部），且不越出卡片矩形。
+    #[test]
+    fn render_draws_the_pinned_slice_inside_the_card() {
+        let card = long_card();
+        let palette = palette();
+        let area = Rect::new(0, 0, 40, 4);
+        let lines = card.lines(content_width(area.width), &palette);
+        let body: Vec<String> = lines.iter().map(text_of).collect();
+
+        // 钉在第 2 行：卡片正文三行画的就是 lines[2..5]。
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &lines, Some(2), &palette);
+        let drawn: Vec<String> = (1..4)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_owned())
+                    .collect()
+            })
+            .collect();
+        for (index, row) in drawn.iter().enumerate() {
+            let painted = row.trim_matches(|c| c == '│' || c == ' ');
+            assert_eq!(
+                painted,
+                body[2 + index].trim(),
+                "row {index} should hold body[{}]",
+                2 + index
+            );
+        }
+        // 标题带 `scroll`（内容溢出）。
+        let title: String = (0..area.width)
+            .map(|x| buf[(x, 0)].symbol().to_owned())
+            .collect();
+        assert!(title.contains("Esc close · wheel"), "{title}");
+
+        // 越界的锚点夹到底边：画的是尾部（与 tail-follow 一致）。
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &lines, Some(lines.len() + 99), &palette);
+        let last: String = (0..area.width)
+            .map(|x| buf[(x, 3)].symbol().to_owned())
+            .collect();
+        assert!(
+            last.contains(body[body.len() - 1].trim()),
+            "the last visible row holds the last body line: {last:?} / {:?}",
+            body[body.len() - 1]
+        );
+    }
+
+    /// 卡片只有标题行（正文 0 行可见）时不许写到矩形之外：`lines[start..]` 比可见行
+    /// 多，不截就会压到下面那块上。
+    #[test]
+    fn render_never_paints_past_the_card() {
+        let card = long_card();
+        let palette = palette();
+        let area = Rect::new(0, 0, 40, 1);
+        let lines = card.lines(content_width(area.width), &palette);
+        let mut buf = Buffer::empty(area);
+        // 会在越界时 panic（缓冲区只有这一行）。
+        render(&mut buf, area, &lines, Some(3), &palette);
+        let title: String = (0..area.width)
+            .map(|x| buf[(x, 0)].symbol().to_owned())
+            .collect();
+        assert!(title.starts_with("╭─ BTW "), "{title}");
+        assert!(
+            !title.contains("wheel"),
+            "一行正文都看不见就不说滚得动: {title}"
+        );
+    }
+
+    /// `wheel` 提示的边界：`lines.len() == visible`（装得下）不写，恰好隐藏 1 行
+    /// （`lines.len() == area.height`，可达：24 行终端下正文 8 行 / 卡片高 8）就写。
+    #[test]
+    fn the_wheel_hint_starts_at_the_exact_overflow_boundary() {
+        let palette = palette();
+        let area = Rect::new(0, 0, 40, 4); // 1 行标题 + 3 行正文
+        let title = |count: usize| -> String {
+            let lines: Vec<Line<'static>> =
+                (0..count).map(|n| Line::from(format!("row {n}"))).collect();
+            let mut buf = Buffer::empty(area);
+            render(&mut buf, area, &lines, None, &palette);
+            (0..area.width)
+                .map(|x| buf[(x, 0)].symbol().to_owned())
+                .collect()
+        };
+        let fits = title(3);
+        assert!(fits.contains("Esc close"), "{fits}");
+        assert!(!fits.contains("wheel"), "3 行正文装得下 3 行窗口: {fits}");
+        let overflows = title(4);
+        assert!(
+            overflows.contains("Esc close · wheel"),
+            "多出 1 行就该提示滚得动: {overflows}"
         );
     }
 

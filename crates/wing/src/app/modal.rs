@@ -96,7 +96,7 @@ pub(super) enum KeyRoute {
     AskPanel,
     /// The `/model` picker owns the key.
     ModelPicker,
-    /// Escape — the app's own ladder (popup → draft → interrupt).
+    /// Escape — the app's own ladder (popup → `/btw` card → draft → interrupt).
     EscLadder,
     /// Command popup navigation (`Up` / `Down` / `Tab` / `Enter`); keys the
     /// popup does not consume go on to the composer.
@@ -562,8 +562,14 @@ impl App {
         self.ctrl_c_last = Some(now);
         self.ctrl_c_count += 1;
         if self.ctrl_c_count == 1 {
+            // 提示里的 `Esc …` 说的是此刻真实的下一步：卡片占着 Esc 时先关卡片。
+            let hint = if self.esc_closes_aside() {
+                "Esc closes /btw"
+            } else {
+                "Esc to interrupt"
+            };
             self.show_toast(Toast::warning(
-                "Press Ctrl+C again to quit, Esc to interrupt",
+                format!("Press Ctrl+C again to quit, {hint}"),
                 std::time::Duration::from_secs(2),
             ));
         }
@@ -648,9 +654,9 @@ impl App {
 
     /// Escape ladder: popup → `/btw` card → clear the draft → interrupt.
     ///
-    /// 卡片的优先级**取决于主 turn**：turn 在飞时 Esc 的意图是"停下"（卡片是被动观察面，
-    /// 保留），turn 空闲时卡片是最近出现的那个面，先关它 —— 而且**不发 InterruptSession**
-    /// （那会把还在飞的 aside 一起取消，而"关卡片"只是隐藏）。
+    /// 卡片的这一级**不取决于主 turn**：只要有一张卡片，Esc 先关它（只隐藏，不发
+    /// `InterruptSession` —— 那会把还在飞的旁路一起取消，也不是用户按 Esc 时想做的
+    /// 事）。turn 在飞时想打断，再按一次就是了（那时已经没有卡片）。
     ///
     /// 判据只有一份：[`App::esc_closes_aside`]。
     ///
@@ -941,9 +947,17 @@ impl App {
     }
 
     /// Refresh the input placeholder to reflect the active (front) ask state.
+    ///
+    /// 提示里那半句 `Esc …` 说的是 Esc **此刻**会做什么（[`App::esc_closes_aside`]）：
+    /// 一张 `/btw` 卡片占着 Esc 时它只能承诺关卡片，不能承诺打断。卡片出现 / 消失时
+    /// `app::aside` 会再调这里一次（可安全重复调用）。
     pub(super) fn refresh_ask_placeholder(&mut self) {
         if self.ask_panels.front().is_some() {
-            self.input.placeholder = "Answering above · Esc to interrupt".into();
+            self.input.placeholder = if self.esc_closes_aside() {
+                "Answering above · Esc closes /btw".into()
+            } else {
+                "Answering above · Esc to interrupt".into()
+            };
         } else {
             self.input.placeholder = "今天构建什么？".into();
         }
