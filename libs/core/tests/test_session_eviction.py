@@ -327,8 +327,10 @@ class TestBlockedReasonVocabulary:
     """``_blocked_reason`` 的每一种钉住条件都按**行为**钉住。
 
     手动压缩是会话级独占操作，压缩期间 status 仍是 idle——漏了这一条，逐出会把压缩
-    正在改写的链拆掉。每个用例构造一种条件、断言返回的那句原因；新增一类钉住条件时
-    这里没有对应的用例，所以「条件集合变了」必须有人补一条（而不是靠源码文本比对）。
+    正在改写的链拆掉；旁路调用同理（拆解会取消它并让等答案的客户端收到 409，而它的
+    结果本该送达仍在订阅的前端）。每个用例构造一种条件、断言返回的那句原因；新增一类
+    钉住条件时这里没有对应的用例，所以「条件集合变了」必须有人补一条（而不是靠源码
+    文本比对）。
     """
 
     @pytest.mark.asyncio
@@ -342,6 +344,19 @@ class TestBlockedReasonVocabulary:
         assert runtime.sm.evict_idle_sessions(ttl_seconds=0.0) == []
         assert runtime.sm.get_session(sid) is not None
         with pytest.raises(RuntimeError, match="compacting"):
+            runtime.release_session(sid)
+
+    @pytest.mark.asyncio
+    async def test_aside_in_flight_is_pinned(self, monkeypatch):
+        runtime = _runtime()
+        session = runtime.create_session()
+        sid = session.session_id
+        monkeypatch.setattr(WingAgent, "aside_running", property(lambda _self: True))
+
+        assert runtime.sm._blocked_reason(session) == "aside"
+        assert runtime.sm.evict_idle_sessions(ttl_seconds=0.0) == []
+        assert runtime.sm.get_session(sid) is not None
+        with pytest.raises(RuntimeError, match="aside"):
             runtime.release_session(sid)
 
     @pytest.mark.asyncio

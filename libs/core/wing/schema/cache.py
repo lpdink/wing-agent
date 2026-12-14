@@ -45,6 +45,11 @@ VERDICT_COLD_EXPIRED = "cold_expired"
 
 PURPOSE_MAIN = "main"
 PURPOSE_COMPACT = "compact"
+PURPOSE_ASIDE = "aside"
+"""旁路调用（aside）的 purpose 前缀：账本行记作 ``aside:<purpose>``。
+
+旁路是请求链的**叶子**（不推进 `cache_head`），这个前缀是账本里唯一区分它们的面。
+"""
 
 
 def rules_label(path: str) -> str:

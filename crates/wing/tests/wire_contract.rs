@@ -18,6 +18,7 @@
 //! mirror deliberately does not consume are declared explicitly (a written
 //! decision, not a silent drop).
 
+use wing::protocol::AsideDeltaKind;
 use wing::protocol::WingEvent;
 
 const FRAMES: &str = include_str!("fixtures/wire_events.jsonl");
@@ -26,6 +27,8 @@ const FRAMES: &str = include_str!("fixtures/wire_events.jsonl");
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
 const SESSION: &str = "20260102-030405-a1b2c3d4";
 const REQUEST: &str = "req-contract-0001";
+/// 旁路帧的 id（`aside_*` 共用同一个：一个旁路一条 id）。
+const ASIDE_REQUEST: &str = "req-contract-aside-1";
 
 fn frames() -> Vec<String> {
     FRAMES.lines().map(str::to_string).collect()
@@ -278,6 +281,92 @@ fn session_list_changed_without_archive_key_decode() {
     assert_eq!(delta.seq, 2);
     assert_eq!(delta.archive_changed, None);
     assert_eq!(wire(&delta.upsert[0])["created_at"], CREATED_NAIVE);
+}
+
+/// 旁路（`/btw`）四帧：受理 / 增量 / 终局 / 失败。终局样本是全字段非 null 的那一条
+/// （`tools_ignored` / `cache_expected_tokens` 都在），所以「镜像漏字段」在这里就红。
+#[test]
+fn aside_frames_decode() {
+    let WingEvent::AsideStarted { purpose, meta } = decode("aside_started", |_| true) else {
+        panic!("aside_started frame decoded to the wrong variant");
+    };
+    assert_eq!(purpose, "btw");
+    assert_eq!(meta.request_id, ASIDE_REQUEST);
+    assert_eq!(meta.session_id.as_deref(), Some(SESSION));
+    assert_eq!(meta.created_at, CREATED_NAIVE);
+
+    // 两条增量：正文与 reasoning 各一条（`kind` 是必填的封闭词表，决定卡片往哪条
+    // 通道追加；未知值在 `events.rs` 的解码处就失败）。
+    let WingEvent::AsideDelta {
+        purpose,
+        kind,
+        content,
+        ..
+    } = decode("aside_delta", |raw| raw["kind"] == "text")
+    else {
+        panic!("aside_delta (text) frame decoded to the wrong variant");
+    };
+    assert_eq!(purpose, "btw");
+    assert_eq!(kind, AsideDeltaKind::Text);
+    assert_eq!(
+        wire(&kind),
+        serde_json::json!("text"),
+        "线格式是 snake_case"
+    );
+    assert_eq!(content, "because the fixture is stale");
+
+    let WingEvent::AsideDelta { kind, content, .. } =
+        decode("aside_delta", |raw| raw["kind"] == "reasoning")
+    else {
+        panic!("aside_delta (reasoning) frame decoded to the wrong variant");
+    };
+    assert_eq!(kind, AsideDeltaKind::Reasoning);
+    assert_eq!(wire(&kind), serde_json::json!("reasoning"));
+    assert_eq!(content, "the fixture is generated");
+
+    let WingEvent::AsideDone {
+        purpose,
+        content,
+        reasoning_content,
+        stop_reason,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        tools_ignored,
+        cache_expected_tokens,
+        cache_verdict,
+        duration_ms,
+        model,
+        meta,
+    } = decode("aside_done", |_| true)
+    else {
+        panic!("aside_done frame decoded to the wrong variant");
+    };
+    assert_eq!(purpose, "btw");
+    assert_eq!(content, "because the fixture is stale");
+    assert_eq!(
+        reasoning_content.as_deref(),
+        Some("the fixture is generated")
+    );
+    assert_eq!(stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(prompt_tokens, 1200);
+    assert_eq!(completion_tokens, 80);
+    assert_eq!(cached_tokens, 1000);
+    assert_eq!(tools_ignored, vec!["Bash"]);
+    assert_eq!(cache_expected_tokens, Some(1000));
+    assert_eq!(cache_verdict, "hit");
+    assert_eq!(duration_ms, 1234);
+    assert_eq!(model, "qwen4-max");
+    assert_eq!(meta.request_id, ASIDE_REQUEST);
+
+    let WingEvent::AsideFailed {
+        purpose, message, ..
+    } = decode("aside_failed", |_| true)
+    else {
+        panic!("aside_failed frame decoded to the wrong variant");
+    };
+    assert_eq!(purpose, "btw");
+    assert_eq!(message, "model returned no text");
 }
 
 #[test]

@@ -64,7 +64,7 @@ from wing_probe.history.view import (
 DELTA_EVENT_TYPES: frozenset[str] = frozenset({"text", "reasoning", "tool_call_stream"})
 
 #: 扩展黑名单：产品中 ``persist=False`` 的全部事件类型（只读参考
-#: ``libs/core/wing/event/{react,state_change,query_response,base}.py``）。
+#: ``libs/core/wing/event/{react,state_change,query_response,base,aside}.py``）。
 #: ``persist=False`` 的语义是"只广播、不落盘、无 Message 孪生"——出现在
 #: ``history.jsonl`` 里即为持久化语义被破坏（比 spec 的最低要求更严）。
 TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
@@ -92,6 +92,11 @@ TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
         # event/base.py
         "delivered",
         "notice",
+        # event/aside.py（旁路调用：只广播、永不重放）
+        "aside_started",
+        "aside_delta",
+        "aside_done",
+        "aside_failed",
     }
 )
 

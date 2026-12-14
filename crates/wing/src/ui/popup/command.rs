@@ -150,6 +150,12 @@ static TUI_ONLY_COMMANDS: LazyLock<Vec<CommandInfo>> = LazyLock::new(|| {
             params: "[focus]".into(),
         },
         CommandInfo {
+            name: "btw".into(),
+            aliases: vec![],
+            description: "Ask a side question about the current context".into(),
+            params: "<question>".into(),
+        },
+        CommandInfo {
             name: "context".into(),
             aliases: vec![],
             description: "Show context stats and system prompt".into(),

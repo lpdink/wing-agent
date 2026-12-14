@@ -290,6 +290,62 @@ pub struct CompactRequest {
     pub instruction: Option<String>,
 }
 
+/// `POST /api/session/aside` 请求——旁路提问（`/btw`）一次模型调用。
+///
+/// `request_id` 是客户端生成的关联 id（1–64 ASCII 字母数字/下划线/连字符）；缺省由
+/// 网关生成，响应与全部 `aside_*` 事件回显同一个值。`None` 时**省略这个键**（与
+/// `CompactRequest.instruction` 同口径：缺席 = 让服务端决定）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AsideRequest {
+    pub session_id: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// 旁路调用的 token 用量（**不进**会话账本 `metadata.usage`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AsideUsage {
+    #[serde(default)]
+    pub prompt_tokens: i64,
+    #[serde(default)]
+    pub completion_tokens: i64,
+    /// prompt 中被缓存命中的 token 数（provider 报告）。
+    #[serde(default)]
+    pub cached_tokens: i64,
+}
+
+/// `POST /api/session/aside` 响应——旁路答案的**权威副本**（事件漏帧 / 断流时的兜底）。
+///
+/// 除 `request_id` 外每个字段都带 `#[serde(default)]`：Python 侧改名 / 改类型会让这里
+/// **静默**回落到默认值（`content` 变空串 → 卡片显示 `(no answer)`）。跨语言契约因此
+/// 由真序列化 fixture 钉住：`tests/fixtures/aside_response_wire.json`（每个字段都取
+/// 非默认值）+ `tests/wire_contract.rs` 的逐字段断言。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AsideResponse {
+    pub ok: bool,
+    /// 本次旁路的 ID（与请求给出的 `request_id`、全部 `aside_*` 事件同一个值）。
+    pub request_id: String,
+    /// 答案全文。
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    /// 模型试图调用、被丢弃的工具名（旁路永不执行工具）。
+    #[serde(default)]
+    pub tools_ignored: Vec<String>,
+    #[serde(default)]
+    pub usage: AsideUsage,
+    /// 理论可命中 token（没有参照时为 None）。
+    #[serde(default)]
+    pub cache_expected_tokens: Option<i64>,
+    /// 缓存判定词表（空串 = 未记账 / 探针关闭）。
+    #[serde(default)]
+    pub cache_verdict: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InterruptRequest {
     pub session_id: String,
@@ -1971,6 +2027,71 @@ mod tests {
             json.get("instruction").is_none(),
             "None instruction must be omitted, got {json}"
         );
+    }
+
+    /// aside 请求体：`request_id` 为 `None` 时**省略键**（让网关生成），`Some` 时原样发出。
+    #[test]
+    fn aside_request_omits_none_request_id() {
+        let req = AsideRequest {
+            session_id: "s1".into(),
+            content: "why is the build broken?".into(),
+            request_id: None,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["session_id"], "s1");
+        assert_eq!(json["content"], "why is the build broken?");
+        assert!(
+            json.get("request_id").is_none(),
+            "None request_id must be omitted, got {json}"
+        );
+
+        let req = AsideRequest {
+            request_id: Some("wing_abc".into()),
+            ..req
+        };
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["request_id"],
+            "wing_abc"
+        );
+    }
+
+    /// aside 响应：全字段解码 + 缺省字段（`usage` / `cache_*` / `stop_reason` 缺席）
+    /// 按下限降级——事件漏帧时的兜底路径不许因为少一个可空字段就整条丢弃。
+    #[test]
+    fn aside_response_decodes_full_and_minimal_bodies() {
+        let full = r#"{
+            "ok": true,
+            "request_id": "req-aside-1",
+            "content": "because the fixture is stale",
+            "stop_reason": "end_turn",
+            "tools_ignored": ["Bash"],
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 80, "cached_tokens": 1000},
+            "cache_expected_tokens": 1000,
+            "cache_verdict": "hit",
+            "duration_ms": 1234
+        }"#;
+        let resp: AsideResponse = serde_json::from_str(full).unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.request_id, "req-aside-1");
+        assert_eq!(resp.content, "because the fixture is stale");
+        assert_eq!(resp.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(resp.tools_ignored, vec!["Bash"]);
+        assert_eq!(resp.usage.prompt_tokens, 1200);
+        assert_eq!(resp.usage.completion_tokens, 80);
+        assert_eq!(resp.usage.cached_tokens, 1000);
+        assert_eq!(resp.cache_expected_tokens, Some(1000));
+        assert_eq!(resp.cache_verdict, "hit");
+        assert_eq!(resp.duration_ms, 1234);
+
+        let minimal = r#"{"ok": true, "request_id": "req-aside-2", "content": ""}"#;
+        let resp: AsideResponse = serde_json::from_str(minimal).unwrap();
+        assert!(resp.content.is_empty());
+        assert_eq!(resp.stop_reason, None);
+        assert!(resp.tools_ignored.is_empty());
+        assert_eq!(resp.usage, AsideUsage::default());
+        assert_eq!(resp.cache_expected_tokens, None);
+        assert!(resp.cache_verdict.is_empty());
+        assert_eq!(resp.duration_ms, 0);
     }
 
     #[test]

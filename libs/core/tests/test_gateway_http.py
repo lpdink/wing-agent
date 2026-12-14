@@ -1777,6 +1777,132 @@ class TestSessionCompact:
 
 
 # ============================================================
+# Session: Aside
+# ============================================================
+
+
+def _aside_result(**overrides):
+    """`WingAgent.aside()` 的返回值替身（`AsideResult` 字段 + 账本归因）。"""
+    from dataclasses import replace
+
+    from wing.aside import AsideResult
+    from wing.schema import CacheObservation, LLMUsage
+
+    result = AsideResult(
+        purpose="btw",
+        content="because the fixture is stale",
+        reasoning_content=None,
+        usage=LLMUsage(prompt_tokens=1200, completion_tokens=80, cached_tokens=1000),
+        stop_reason="end_turn",
+        tools_ignored=("Bash",),
+        cache=CacheObservation(expected=1000, verdict="hit", diverged=""),
+        model="qwen4-max",
+        provider="main",
+        duration_ms=1234,
+    )
+    return replace(result, **overrides) if overrides else result
+
+
+class TestSessionAside:
+    """POST /api/session/aside 测试（状态码映射 + 响应形状 + id 回显）。"""
+
+    def test_aside_ok_echoes_the_result(self, client: TestClient, mock_runtime):
+        mock_runtime.aside_session = AsyncMock(return_value=_aside_result())
+
+        resp = client.post(
+            "/api/session/aside",
+            json={"session_id": "test-id", "content": "why?", "request_id": "aside-1"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data == {
+            "ok": True,
+            "request_id": "aside-1",
+            "content": "because the fixture is stale",
+            "stop_reason": "end_turn",
+            "tools_ignored": ["Bash"],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 80,
+                "cached_tokens": 1000,
+            },
+            "cache_expected_tokens": 1000,
+            "cache_verdict": "hit",
+            "duration_ms": 1234,
+        }
+        call = mock_runtime.aside_session.await_args
+        assert call is not None
+        assert call.args == ("test-id", "why?", "aside-1")
+
+    def test_aside_generates_the_id_when_absent(self, client: TestClient, mock_runtime):
+        """缺省 request_id：网关生成并把实际值回显（与 send 同一口径）。"""
+        mock_runtime.aside_session = AsyncMock(return_value=_aside_result(cache=None))
+
+        resp = client.post(
+            "/api/session/aside", json={"session_id": "test-id", "content": "why?"}
+        )
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        call = mock_runtime.aside_session.await_args
+        assert call is not None
+        generated = call.args[2]
+        assert data["request_id"] == generated
+        assert generated and len(generated) == 32
+        # 没有账本归因：null / 空串（不是编一个判定）
+        assert data["cache_expected_tokens"] is None
+        assert data["cache_verdict"] == ""
+
+    def test_aside_not_found(self, client: TestClient, mock_runtime):
+        mock_runtime.ensure_loaded.side_effect = LookupError("nope")
+        resp = client.post(
+            "/api/session/aside", json={"session_id": "ghost", "content": "why?"}
+        )
+        assert resp.status_code == 404
+
+    def test_aside_empty_question_is_400(self, client: TestClient, mock_runtime):
+        from wing.common.utils import InvalidInputError
+
+        mock_runtime.aside_session = AsyncMock(
+            side_effect=InvalidInputError("aside question must not be empty")
+        )
+        resp = client.post(
+            "/api/session/aside", json={"session_id": "test-id", "content": "   "}
+        )
+        assert resp.status_code == 400
+        assert "must not be empty" in resp.json()["detail"]
+
+    def test_aside_interrupted_is_409(self, client: TestClient, mock_runtime):
+        from wing.aside import AsideInterrupted
+
+        mock_runtime.aside_session = AsyncMock(
+            side_effect=AsideInterrupted("interrupted")
+        )
+        resp = client.post(
+            "/api/session/aside", json={"session_id": "test-id", "content": "why?"}
+        )
+        assert resp.status_code == 409
+        assert "interrupted" in resp.json()["detail"]
+
+    def test_aside_upstream_failure_is_500(self, client: TestClient, mock_runtime):
+        from wing.aside import AsideEmpty
+
+        mock_runtime.aside_session = AsyncMock(
+            side_effect=AsideEmpty("model returned no text")
+        )
+        resp = client.post(
+            "/api/session/aside", json={"session_id": "test-id", "content": "why?"}
+        )
+        assert resp.status_code == 500
+        assert "model returned no text" in resp.json()["detail"]
+
+    def test_aside_requires_content(self, client: TestClient):
+        resp = client.post("/api/session/aside", json={"session_id": "test-id"})
+        assert resp.status_code == 422
+
+
+# ============================================================
 # Session: Interrupt
 # ============================================================
 

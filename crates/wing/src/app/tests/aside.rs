@@ -1,0 +1,920 @@
+//! `/btw` 旁路卡片：命令、投影、Esc 优先级、版面。
+//!
+//! 卡片是一条**独立于 transcript 的带**（聊天带与输入卡之间），所以这些用例读三类事实：
+//! 命令面（intent / toast / 草稿还原）、状态机（认领、覆盖、失败、清空）、版面（真帧的
+//! 行几何与输入卡角标）。
+
+use super::support::*;
+use crate::app::*;
+use crate::protocol::AsideDeltaKind;
+use crate::protocol::EventMeta;
+use crate::protocol::WingEvent;
+use crate::ui::aside_card::Phase;
+use crate::ui::input_area::SubmitPayload;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn meta(request_id: &str) -> EventMeta {
+    EventMeta {
+        created_at: "2026-01-01T00:00:00+00:00".into(),
+        session_id: Some("test-session".into()),
+        request_id: request_id.into(),
+    }
+}
+
+/// 登记一张卡并使它在飞（与 `/btw` 命令同一条路径）。
+fn app_with_aside(question: &str) -> App {
+    let mut app = test_app();
+    app.clear_welcome();
+    assert!(app.try_frontend_command(&format!("/btw {question}")));
+    app.drain_intents();
+    app
+}
+
+/// 一条 `aside_done` 事件（最小形态：只有正文；字段全在的形态见
+/// `test_deltas_accumulate_and_done_overwrites`，那里逐字段断言）。
+fn aside_done(request_id: &str, content: &str) -> WingEvent {
+    WingEvent::AsideDone {
+        purpose: "btw".into(),
+        content: content.into(),
+        reasoning_content: None,
+        stop_reason: None,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        tools_ignored: Vec::new(),
+        cache_expected_tokens: None,
+        cache_verdict: String::new(),
+        duration_ms: 0,
+        model: String::new(),
+        meta: meta(request_id),
+    }
+}
+
+/// 一条 `aside_delta`（`kind` 决定它落到哪条通道）。
+fn aside_delta(request_id: &str, kind: AsideDeltaKind, content: &str) -> WingEvent {
+    WingEvent::AsideDelta {
+        purpose: "btw".into(),
+        kind,
+        content: content.into(),
+        meta: meta(request_id),
+    }
+}
+
+fn aside_id(app: &App) -> String {
+    app.aside_card().expect("card").request_id.clone()
+}
+
+/// 造一个"turn 在飞"的 app（TurnStarted 是 working 的唯一来源）。
+fn app_with_running_turn() -> App {
+    let mut app = test_app();
+    app.handle_event(WingEvent::TurnStarted { meta: meta("r") });
+    app.drain_intents();
+    app
+}
+
+// ── 命令面 ──────────────────────────────────────────────
+
+/// `/btw <question>` 登记卡片 + 发 intent：不进 pending 队列，也不变成用户消息。
+#[test]
+fn test_btw_registers_a_card_and_asks() {
+    let mut app = test_app();
+    assert!(app.try_frontend_command("/btw why is the build broken?"));
+    let intents = app.drain_intents();
+    let (request_id, question) = match &intents[..] {
+        [
+            AppIntent::AskAside {
+                request_id,
+                question,
+            },
+        ] => (request_id.clone(), question.clone()),
+        other => panic!("expected one AskAside, got {other:?}"),
+    };
+    assert_eq!(question, "why is the build broken?");
+    let card = app.aside_card().expect("the command registers the card");
+    assert_eq!(card.request_id, request_id, "事件与回执的认领键");
+    assert_eq!(card.question, question);
+    assert_eq!(card.phase, Phase::Running);
+    assert!(app.aside_running());
+    assert_eq!(app.chat.pending_len(), 0, "旁路不进 pending 队列");
+    assert!(
+        app.chat
+            .cells
+            .iter()
+            .all(|cell| !matches!(cell.cell(), crate::ui::chat_view::ChatCell::UserMessage(_))),
+        "旁路不变成一条用户消息"
+    );
+}
+
+/// 空问题：usage toast，不发请求、不登记卡片。
+#[test]
+fn test_btw_without_a_question_prints_usage() {
+    for command in ["/btw", "/btw   "] {
+        let mut app = test_app();
+        assert!(app.try_frontend_command(command), "{command} is still ours");
+        assert!(app.drain_intents().is_empty(), "no request for {command}");
+        assert!(app.aside_card().is_none(), "no card for {command}");
+        let toast = app.toast.as_ref().expect("usage");
+        assert_eq!(toast.message, "Usage: /btw <question>");
+        assert_eq!(toast.kind, crate::ui::toast::ToastKind::Info);
+    }
+}
+
+/// 草稿里没有会话：没有可复用的前缀，就地拒绝（否则卡片会挂在 Running 等一个
+/// 永远不会被受理的请求）。文案与其它命令的"先发一条消息"同一句。
+#[test]
+fn test_btw_without_a_session_is_refused() {
+    let mut app = test_app();
+    app.reset_to_draft();
+    app.drain_intents();
+    assert!(app.try_frontend_command("/btw what changed?"));
+    assert!(
+        app.drain_intents().is_empty(),
+        "no request without a session"
+    );
+    assert!(app.aside_card().is_none());
+    let toast = app.toast.as_ref().expect("explains why");
+    assert!(
+        toast.message.contains("Send a message to start a session"),
+        "{}",
+        toast.message
+    );
+}
+
+/// 飞行中第二个 `/btw`：拦下 + 整行原文还给草稿（旧卡片与旧请求都不动）。
+#[test]
+fn test_a_second_btw_while_one_runs_is_refused_and_keeps_the_text() {
+    let mut app = app_with_aside("first question?");
+    let request_id = aside_id(&app);
+
+    assert!(app.try_frontend_command("/btw second question?"));
+    assert!(app.drain_intents().is_empty(), "只有一条卡片带");
+    assert_eq!(app.input.text(), "/btw second question?", "原文回到草稿");
+    let toast = app.toast.as_ref().expect("explains why");
+    assert_eq!(toast.message, "Wait for the current /btw to finish");
+    assert_eq!(toast.kind, crate::ui::toast::ToastKind::Warning);
+    let card = app.aside_card().expect("the first card stays");
+    assert_eq!(card.request_id, request_id);
+    assert_eq!(card.question, "first question?");
+}
+
+/// 主 turn 飞行中也能问 —— 旁路与 turn 正交（不排队、不打断、不进 inbox）。
+#[test]
+fn test_btw_asks_while_the_main_turn_runs() {
+    let mut app = app_with_running_turn();
+    app.clear_welcome();
+    assert!(app.try_frontend_command("/btw what is this repo about?"));
+    let intents = app.drain_intents();
+    assert!(
+        matches!(&intents[..], [AppIntent::AskAside { .. }]),
+        "{intents:?}"
+    );
+    assert!(app.aside_running());
+    assert!(app.turn.working, "旁路不改变主 turn 的状态");
+    assert_eq!(app.chat.pending_len(), 0);
+}
+
+/// 命令表在 pending / 快照 / 压缩三道押后闸**之前**：`/btw` 不受它们影响。
+///
+/// 这条走 `submit_message`（不是 `try_frontend_command`）：命令被押后闸吃掉时，
+/// 用户看到的是"文字留在草稿里"，而任务的「不排队、不变用户消息」就破了。
+#[test]
+fn test_btw_is_not_held_by_the_deferral_gates() {
+    for (label, prepare) in [
+        (
+            "compacting",
+            Box::new(|app: &mut App| app.compacting = true) as Box<dyn Fn(&mut App)>,
+        ),
+        (
+            "snapshot pending",
+            Box::new(|app: &mut App| {
+                app.pending_session_snapshot = Some(crate::app::PendingSessionSnapshot {
+                    session_id: "test-session".into(),
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                });
+            }),
+        ),
+    ] {
+        let mut app = test_app();
+        prepare(&mut app);
+        assert!(app.submit_message(SubmitPayload::text("/btw why?")));
+        let intents = app.drain_intents();
+        assert!(
+            matches!(&intents[..], [AppIntent::AskAside { .. }]),
+            "{label}: the command must run before the gates, got {intents:?}"
+        );
+        assert_eq!(app.chat.pending_len(), 0, "{label}: never queued");
+        let card = app.aside_card().expect("the card is registered");
+        assert_eq!(card.question, "why?");
+        assert!(app.aside_running());
+    }
+}
+
+/// 上一张卡已经有答案（Done / Failed）：新的 `/btw` 替换它。
+#[test]
+fn test_a_finished_card_is_replaced_by_the_next_btw() {
+    let mut app = app_with_aside("first?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "answer"));
+    assert!(!app.aside_running(), "已有答案就不再是 in flight");
+
+    assert!(app.try_frontend_command("/btw second?"));
+    assert!(matches!(
+        &app.drain_intents()[..],
+        [AppIntent::AskAside { .. }]
+    ));
+    let card = app.aside_card().expect("replaced");
+    assert_eq!(card.question, "second?");
+    assert_eq!(card.phase, Phase::Running);
+    assert_ne!(card.request_id, request_id, "新的一次旁路 = 新的 id");
+}
+
+// ── 投影 ────────────────────────────────────────────────
+
+/// `aside_delta` 累积；`aside_done` 用权威全文覆盖（漏帧兜底）；注脚来自用量。
+#[test]
+fn test_deltas_accumulate_and_done_overwrites() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+
+    app.handle_event(WingEvent::AsideStarted {
+        purpose: "btw".into(),
+        meta: meta(&request_id),
+    });
+    for chunk in ["the build ", "is broken"] {
+        app.handle_event(aside_delta(&request_id, AsideDeltaKind::Text, chunk));
+    }
+    assert_eq!(app.aside_card().unwrap().answer, "the build is broken");
+
+    app.handle_event(WingEvent::AsideDone {
+        purpose: "btw".into(),
+        content: "the whole answer".into(),
+        reasoning_content: Some("thought".into()),
+        stop_reason: Some("end_turn".into()),
+        prompt_tokens: 1000,
+        completion_tokens: 40,
+        cached_tokens: 500,
+        tools_ignored: vec!["Bash".into()],
+        cache_expected_tokens: Some(1000),
+        cache_verdict: "hit".into(),
+        duration_ms: 10,
+        model: "m".into(),
+        meta: meta(&request_id),
+    });
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.phase, Phase::Done);
+    assert_eq!(card.answer, "the whole answer", "done 是权威全文");
+    assert_eq!(card.thinking, "thought");
+    assert!(card.note.contains("ignored 1 tool call"), "{}", card.note);
+    assert!(card.note.contains("cached"), "{}", card.note);
+}
+
+/// `kind` 分流：reasoning 只进 `thinking`，正文只进 `answer`（互不污染）。
+///
+/// WHY：设计稿要求"等待答案时显示最近 2 行 thinking"——它只有在 reasoning 与正文
+/// 分开走两条通道时才成立；混进正文会污染权威全文，混进 thinking 会让卡片显示答案片段。
+#[test]
+fn test_delta_kinds_land_on_separate_channels() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+
+    app.handle_event(aside_delta(
+        &request_id,
+        AsideDeltaKind::Reasoning,
+        "look at the log",
+    ));
+    app.handle_event(aside_delta(
+        &request_id,
+        AsideDeltaKind::Reasoning,
+        " then the lockfile",
+    ));
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.thinking, "look at the log then the lockfile");
+    assert!(card.answer.is_empty(), "reasoning 不许进正文");
+
+    app.handle_event(aside_delta(
+        &request_id,
+        AsideDeltaKind::Text,
+        "stale cache",
+    ));
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.answer, "stale cache");
+    assert_eq!(
+        card.thinking, "look at the log then the lockfile",
+        "正文不许进 thinking"
+    );
+
+    // 终局的 reasoning 是权威副本：覆盖流里累积的那一份。
+    app.handle_event(WingEvent::AsideDone {
+        purpose: "btw".into(),
+        content: "stale cache".into(),
+        reasoning_content: Some("authoritative reasoning".into()),
+        stop_reason: Some("end_turn".into()),
+        prompt_tokens: 10,
+        completion_tokens: 1,
+        cached_tokens: 0,
+        tools_ignored: Vec::new(),
+        cache_expected_tokens: None,
+        cache_verdict: String::new(),
+        duration_ms: 1,
+        model: "m".into(),
+        meta: meta(&request_id),
+    });
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.thinking, "authoritative reasoning");
+    assert_eq!(card.answer, "stale cache");
+}
+
+/// 缺 `kind` / 空串 / 未知值的帧在**解码处**就失败：投影没有"未知 kind"这一支。
+///
+/// `aside_delta` 的形态与客户端同批发布，没有兜底分支：把思考静默画进正文（或反过来）
+/// 比一条解码错误难查得多。这条钉住「应用层拿不到坏 kind」这个前提。
+#[test]
+fn test_a_delta_without_a_valid_kind_never_reaches_the_app() {
+    for broken in [
+        r#""type": "aside_delta", "purpose": "btw", "content": "x""#,
+        r#""type": "aside_delta", "purpose": "btw", "kind": "", "content": "x""#,
+        r#""type": "aside_delta", "purpose": "btw", "kind": "thinking", "content": "x""#,
+    ] {
+        let frame =
+            format!(r#"{{{broken}, "created_at": "2026-01-02T03:04:05", "request_id": "r"}}"#);
+        assert!(
+            serde_json::from_str::<WingEvent>(&frame).is_err(),
+            "a bad kind must fail to decode: {frame}"
+        );
+    }
+}
+
+/// 不认识的 `request_id` 一律忽略（会话作用域广播 / 另一个客户端的旁路）。
+#[test]
+fn test_events_with_a_foreign_request_id_are_ignored() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+
+    app.handle_event(aside_delta(
+        "some-other-request",
+        AsideDeltaKind::Text,
+        "not mine",
+    ));
+    app.handle_event(aside_delta(
+        "some-other-request",
+        AsideDeltaKind::Reasoning,
+        "not mine either",
+    ));
+    app.handle_event(WingEvent::AsideFailed {
+        purpose: "btw".into(),
+        message: "not mine".into(),
+        meta: meta("some-other-request"),
+    });
+    app.handle_event(aside_done("some-other-request", "not mine"));
+
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.request_id, request_id);
+    assert!(card.answer.is_empty(), "别条旁路的正文不许落进来");
+    assert!(card.thinking.is_empty(), "别条旁路的思考也不许落进来");
+    assert_eq!(card.phase, Phase::Running);
+}
+
+/// `aside_failed`：相转 Failed，文案进正文（渲染用 error 色）。
+#[test]
+fn test_aside_failed_shows_the_message() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(WingEvent::AsideFailed {
+        purpose: "btw".into(),
+        message: "Aside failed: model returned no text".into(),
+        meta: meta(&request_id),
+    });
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.phase, Phase::Failed);
+    assert_eq!(card.answer, "Aside failed: model returned no text");
+    assert!(!app.aside_running(), "失败的卡片不再拦下一次 /btw");
+}
+
+/// 快照是权威的会话视图（旁路不在它的重放材料里）→ 卡片跟着丢。
+#[test]
+fn test_sync_session_drops_the_card() {
+    let mut app = app_with_aside("why?");
+    assert!(app.aside_card().is_some());
+    app.handle_event(sync_event(vec![], None, vec![], vec![], None));
+    assert!(app.aside_card().is_none(), "sync 清卡");
+}
+
+/// 换会话（adopt 另一条 id）同样丢卡。
+#[test]
+fn test_switching_sessions_drops_the_card() {
+    let mut app = app_with_aside("why?");
+    app.adopt_session_identity("another-session".into());
+    assert!(app.aside_card().is_none());
+}
+
+/// `/clear` 清视图 = 清卡片（它属于这条视图）。
+#[test]
+fn test_clear_command_drops_the_card() {
+    let mut app = app_with_aside("why?");
+    assert!(app.try_frontend_command("/clear"));
+    assert!(app.aside_card().is_none());
+}
+
+// ── HTTP 回执 ───────────────────────────────────────────
+
+fn aside_response(request_id: &str, content: &str) -> wing_api_client::models::AsideResponse {
+    wing_api_client::models::AsideResponse {
+        ok: true,
+        request_id: request_id.into(),
+        content: content.into(),
+        stop_reason: Some("end_turn".into()),
+        tools_ignored: vec!["Bash".into()],
+        usage: wing_api_client::models::AsideUsage {
+            prompt_tokens: 100,
+            completion_tokens: 10,
+            cached_tokens: 50,
+        },
+        cache_expected_tokens: Some(100),
+        cache_verdict: "hit".into(),
+        duration_ms: 12,
+    }
+}
+
+/// 成功回执与 `aside_done` 同一条覆盖语义（漏帧时它就够了）。
+#[test]
+fn test_the_http_receipt_completes_the_card() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideDone {
+            request_id: request_id.clone(),
+            response: aside_response(&request_id, "the answer"),
+        },
+    });
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.phase, Phase::Done);
+    assert_eq!(card.answer, "the answer");
+    assert!(card.note.contains("tokens"), "{}", card.note);
+}
+
+/// 失败回执：文案来自回执（已分过类），相转 Failed。
+#[test]
+fn test_the_http_failure_receipt_fails_the_card() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.clone(),
+            message: "Aside cancelled: interrupted".into(),
+        },
+    });
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.phase, Phase::Failed);
+    assert_eq!(card.answer, "Aside cancelled: interrupted");
+}
+
+/// 失败文案归一：事件路径带的是后端原文（没有标签）——卡片补**一个**标签。
+#[test]
+fn test_an_event_failure_is_labelled_once() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(WingEvent::AsideFailed {
+        purpose: "btw".into(),
+        message: "model returned no text".into(),
+        meta: meta(&request_id),
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside failed: model returned no text"
+    );
+}
+
+/// 后端 500 的 detail 自己就带 `aside failed: ` 前缀，回执再加一次会叠成两个：
+/// 卡片只显示一个（两条终局的语法不许随"哪条先到"漂移）。
+#[test]
+fn test_a_double_labelled_reason_collapses_to_one_label() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.clone(),
+            message: "Aside failed: aside failed: LLM API error 500".into(),
+        },
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside failed: LLM API error 500"
+    );
+
+    // 409 的标签是 `Aside cancelled`，不许被改写成失败；原因里的 `aside` 前缀也归一到
+    // 同一句 `interrupted`（取消的两种后端拼法只留一个动词）。
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.clone(),
+            message: "Aside cancelled: aside interrupted".into(),
+        },
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside cancelled: interrupted"
+    );
+}
+
+/// 被 interrupt 的两种后端拼法归一到 `Aside cancelled`（事件原文 / 409 回执两条路）。
+#[test]
+fn test_an_interrupted_aside_reads_as_cancelled_on_both_paths() {
+    // 事件路径：后端 `aside_failed(message="interrupted")`。
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(WingEvent::AsideFailed {
+        purpose: "btw".into(),
+        message: "interrupted".into(),
+        meta: meta(&request_id),
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside cancelled: interrupted"
+    );
+
+    // 回执路径：409 的分类文案是 `aside interrupted`（同样归一，且不叠标签）。
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.clone(),
+            message: "Aside cancelled: aside interrupted".into(),
+        },
+    });
+    assert_eq!(
+        app.aside_card().unwrap().answer,
+        "Aside cancelled: interrupted"
+    );
+}
+
+/// 终局单调（回执路径）：`aside_done` 先到、失败回执随后 —— 答案不许被覆写。
+#[test]
+fn test_a_late_failure_receipt_keeps_a_done_answer() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "the answer"));
+    assert_eq!(app.aside_card().unwrap().phase, Phase::Done);
+
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.clone(),
+            message: "Aside failed: HTTP request failed: timed out".into(),
+        },
+    });
+
+    let card = app.aside_card().unwrap();
+    assert_eq!(card.phase, Phase::Done, "Done 是终态");
+    assert_eq!(card.answer, "the answer");
+}
+
+/// 卡片被关掉之后回执到达：认领失败 → 丢弃（关卡片只隐藏，请求继续跑）。
+#[test]
+fn test_a_receipt_for_a_closed_card_is_dropped() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.aside_card().is_none(), "Esc 关掉了卡片");
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideDone {
+            request_id: request_id.clone(),
+            response: aside_response(&request_id, "the answer"),
+        },
+    });
+    assert!(app.aside_card().is_none(), "回执不许把卡片复活");
+}
+
+/// 回执来自另一个会话（或另一个 request_id）：同样丢弃。
+#[test]
+fn test_a_receipt_with_a_foreign_id_is_dropped() {
+    let mut app = app_with_aside("why?");
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "an-older-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideDone {
+            request_id: "another-request".into(),
+            response: aside_response("another-request", "elsewhere"),
+        },
+    });
+    assert_eq!(app.aside_card().unwrap().phase, Phase::Running);
+}
+
+// ── Esc 优先级 ──────────────────────────────────────────
+
+/// 空闲时 Esc 关卡片，**不发** interrupt（那会把在飞的旁路一起取消）。
+#[test]
+fn test_esc_closes_the_card_without_interrupting() {
+    let mut app = app_with_aside("why?");
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.aside_card().is_none());
+    assert!(
+        !app.drain_intents()
+            .iter()
+            .any(|intent| matches!(intent, AppIntent::InterruptSession)),
+        "关卡片不是打断 turn"
+    );
+    assert!(app.toast.is_none(), "关卡片不需要解释");
+}
+
+/// 主 turn 在飞时 Esc 仍是 interrupt —— 卡片作为被动观察面留着。
+#[test]
+fn test_esc_still_interrupts_while_the_turn_runs() {
+    let mut app = app_with_running_turn();
+    app.clear_welcome();
+    assert!(app.try_frontend_command("/btw what is this?"));
+    app.drain_intents();
+
+    app.handle_key(key(KeyCode::Esc));
+    assert!(
+        app.drain_intents()
+            .iter()
+            .any(|intent| matches!(intent, AppIntent::InterruptSession)),
+        "turn 在飞：Esc 先打断 turn"
+    );
+    assert!(app.aside_card().is_some(), "卡片保留");
+}
+
+/// 卡片的优先级高于草稿：有卡片时 Esc 先关卡片（草稿原样留着）。
+#[test]
+fn test_esc_closes_the_card_before_clearing_the_draft() {
+    let mut app = app_with_aside("why?");
+    app.input.set_text("half typed");
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.aside_card().is_none());
+    assert_eq!(app.input.text(), "half typed", "草稿没被动");
+}
+
+// ── /btw 的落地（`dispatch_aside`）──
+//
+// 直接驱动派发，验证无连接、成功、409、500 四条回执路径（错误分类在
+// `aside_failure_message`）。
+
+async fn wait_aside_receipt(
+    rx: &mut tokio::sync::mpsc::Receiver<crate::app::intent::FetchResult>,
+) -> crate::app::intent::FetchPayload {
+    tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .expect("回执必须到达")
+        .expect("回执通道还开着")
+        .payload
+}
+
+#[tokio::test]
+async fn test_dispatch_aside_without_a_connection_reports_instead_of_silence() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    crate::app::runner::dispatch_aside(None, "sess".into(), "req-aside".into(), "why?".into(), tx)
+        .await;
+    match wait_aside_receipt(&mut rx).await {
+        crate::app::intent::FetchPayload::AsideFailed {
+            request_id,
+            message,
+        } => {
+            assert_eq!(request_id, "req-aside", "认领键原样回来");
+            assert!(message.contains("not connected"), "{message}");
+        }
+        _ => panic!("expected AsideFailed"),
+    }
+}
+
+#[tokio::test]
+async fn test_dispatch_aside_maps_success_to_the_authoritative_response() {
+    let base = json_endpoint(
+        200,
+        r#"{"ok":true,"request_id":"req-aside","content":"the answer",
+            "stop_reason":"end_turn","tools_ignored":["Bash"],
+            "usage":{"prompt_tokens":1200,"completion_tokens":80,"cached_tokens":1000},
+            "cache_expected_tokens":1000,"cache_verdict":"hit","duration_ms":12}"#,
+    )
+    .await;
+    let http = wing_api_client::GatewayClient::new(&base, None).expect("client");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    crate::app::runner::dispatch_aside(
+        Some(http),
+        "sess".into(),
+        "req-aside".into(),
+        "why?".into(),
+        tx,
+    )
+    .await;
+    match wait_aside_receipt(&mut rx).await {
+        crate::app::intent::FetchPayload::AsideDone {
+            request_id,
+            response,
+        } => {
+            assert_eq!(request_id, "req-aside");
+            assert_eq!(response.content, "the answer");
+            assert_eq!(response.usage.cached_tokens, 1000);
+            assert_eq!(response.tools_ignored, vec!["Bash"]);
+        }
+        _ => panic!("expected AsideDone"),
+    }
+}
+
+#[tokio::test]
+async fn test_dispatch_aside_turns_a_conflict_into_a_cancellation() {
+    // 409 = 等答案期间旁路被 interrupt 取消："重试即可"，不是失败原因。
+    // 网关的错误响应形状是 `ErrorResponse{error, detail}`（不是 FastAPI 的裸 detail）。
+    let base = json_endpoint(409, r#"{"error":"conflict","detail":"aside interrupted"}"#).await;
+    let http = wing_api_client::GatewayClient::new(&base, None).expect("client");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    crate::app::runner::dispatch_aside(
+        Some(http),
+        "sess".into(),
+        "req-aside".into(),
+        "why?".into(),
+        tx,
+    )
+    .await;
+    match wait_aside_receipt(&mut rx).await {
+        crate::app::intent::FetchPayload::AsideFailed { message, .. } => {
+            assert_eq!(message, "Aside cancelled: aside interrupted");
+        }
+        _ => panic!("expected AsideFailed"),
+    }
+}
+
+#[tokio::test]
+async fn test_dispatch_aside_keeps_the_upstream_reason_on_failure() {
+    // 500 的 detail 就是原因（空响应 / 流未闭合 / provider 报错）——不要那句壳子。
+    let base = json_endpoint(
+        500,
+        r#"{"error":"internal","detail":"model returned no text"}"#,
+    )
+    .await;
+    let http = wing_api_client::GatewayClient::new(&base, None).expect("client");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    crate::app::runner::dispatch_aside(
+        Some(http),
+        "sess".into(),
+        "req-aside".into(),
+        "why?".into(),
+        tx,
+    )
+    .await;
+    match wait_aside_receipt(&mut rx).await {
+        crate::app::intent::FetchPayload::AsideFailed { message, .. } => {
+            assert_eq!(message, "Aside failed: model returned no text");
+        }
+        _ => panic!("expected AsideFailed"),
+    }
+}
+
+// ── 版面 ────────────────────────────────────────────────
+
+/// 有卡片：聊天带 / 卡片 / 输入卡自上而下相邻，输入卡的角标变成 `├`/`┤`。
+#[test]
+fn test_the_card_sits_between_the_chat_band_and_the_composer() {
+    let mut app = app_with_aside("why is the build broken?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "the lockfile drifted"));
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+
+    let band = app.geometry.chat_band();
+    let composer = app.geometry.composer_rect();
+    let text = frame_text(terminal.backend().buffer());
+    let rows: Vec<String> = text.lines().map(str::to_owned).collect();
+    let row_of = |needle: &str| {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("no row with {needle:?}:\n{text}"))
+    };
+
+    let title = row_of("BTW");
+    assert_eq!(title, band.bottom() as usize, "卡片紧贴聊天带:\n{text}");
+    let answer = row_of("the lockfile drifted");
+    assert!(answer > title, "答案在标题下面:\n{text}");
+    // 卡片与输入卡之间没有空行；输入卡的上边框两个角变成 `├`/`┤`。
+    let top = rows[composer.y as usize].as_str();
+    assert!(top.contains('├'), "{top}");
+    assert!(top.contains('┤'), "{top}");
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains('╰') && row.contains("BTW")),
+        "卡片没下边框"
+    );
+    assert!(composer.y > title as u16, "输入卡在卡片下面");
+    assert!(
+        rows[composer.y as usize - 1].contains('│'),
+        "卡片一直画到输入卡上面一行（中间没有空行）:\n{text}"
+    );
+}
+
+/// chat 为空（`/clear` 之后、或切到一条空会话）原本是**开屏版式**：卡片带在开屏
+/// 分支里不存在，所以有卡片时必须按会话版式排 —— 否则 `/btw` 会被受理、一行不画。
+#[test]
+fn test_the_card_is_drawn_even_when_the_chat_is_empty() {
+    // `test_app()` 保留欢迎屏、chat 为空：正是开屏版式的判据（`app_with_aside`
+    // 会关掉欢迎屏，那样就测不到这条了）。
+    let mut app = test_app();
+    assert!(app.try_frontend_command("/btw why is the build broken?"));
+    app.drain_intents();
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "the lockfile drifted"));
+
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("BTW"), "the card must be visible:\n{text}");
+    assert!(text.contains("Q: why is the build broken?"), "{text}");
+    assert!(text.contains("the lockfile drifted"), "{text}");
+    assert!(app.geometry.chat_height() > 0, "开屏版式被让位给了会话版式");
+}
+
+/// 窄到画不出卡片（< MIN_CARD_WIDTH）时，卡片带不占行、输入卡也不画 `├`/`┤`。
+#[test]
+fn test_a_card_that_cannot_be_drawn_claims_no_rows() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "answer"));
+    // 13 列 → card_area 后 11 列 < MIN_CARD_WIDTH(12)。
+    let mut terminal = test_terminal(13, 24);
+    draw(&mut app, &mut terminal);
+    let band = app.geometry.chat_band();
+    let composer = app.geometry.composer_rect();
+    assert_eq!(composer.y, band.bottom(), "不可绘的卡片不占行");
+    assert!(app.aside_card().is_some(), "状态还在（关掉由 Esc 负责）");
+}
+
+/// 宽 14 列（card_area 后 12 列 = 刚好可绘）：卡片在场、输入卡连线。
+#[test]
+fn test_the_narrowest_drawable_card_still_connects() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "answer"));
+    let mut terminal = test_terminal(14, 24);
+    draw(&mut app, &mut terminal);
+    let band = app.geometry.chat_band();
+    let composer = app.geometry.composer_rect();
+    assert!(composer.y > band.bottom(), "卡片占了一行以上");
+    let text = frame_text(terminal.backend().buffer());
+    assert!(text.contains("BTW"), "{text}");
+}
+
+/// 没有卡片：版面与原来一样（聊天带直接压着输入卡），角标是 `╭`/`╮`。
+#[test]
+fn test_without_a_card_the_layout_is_unchanged() {
+    let mut app = test_app();
+    app.clear_welcome();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let band = app.geometry.chat_band();
+    let composer = app.geometry.composer_rect();
+    assert_eq!(composer.y, band.bottom(), "没有卡片带，输入卡紧贴聊天带");
+    let text = frame_text(terminal.backend().buffer());
+    let top = text.lines().nth(composer.y as usize).unwrap();
+    assert!(top.contains('╭'), "{top}");
+    assert!(top.contains('╮'), "{top}");
+}
+
+/// 矮终端：先压卡片保 chat 的 min 3（约束总和绝不溢出屏高）。
+#[test]
+fn test_a_short_terminal_gives_the_chat_its_minimum() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    let long: String = (0..40)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.handle_event(aside_done(&request_id, &long));
+    let mut terminal = test_terminal(80, 10);
+    draw(&mut app, &mut terminal);
+
+    let band = app.geometry.chat_band();
+    let composer = app.geometry.composer_rect();
+    assert!(band.height >= 3, "chat 至少 3 行，got {}", band.height);
+    assert_eq!(band.y, 1);
+    assert!(composer.bottom() <= 10, "输入卡不许出屏");
+    assert!(
+        band.bottom() < composer.y,
+        "卡片仍占一行以上（{} vs {}）",
+        band.bottom(),
+        composer.y
+    );
+}
+
+/// 极矮终端（连 chat 的 min 都放不下）：卡片让位，版面不许溢出。
+#[test]
+fn test_a_tiny_terminal_drops_the_card_instead_of_overflowing() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    app.handle_event(aside_done(&request_id, "answer"));
+    let mut terminal = test_terminal(80, 5);
+    draw(&mut app, &mut terminal);
+    let band = app.geometry.chat_band();
+    let composer = app.geometry.composer_rect();
+    assert_eq!(composer.y, band.bottom(), "卡片整块让位");
+}

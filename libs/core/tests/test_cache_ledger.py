@@ -666,9 +666,13 @@ class TestAttribution:
     ):
         """history 分叉 + 参照与本次之间存在 compact 调用 → blame=compact（不可避免）。
 
-        构造：c1 是本次的严格前缀（参照），c2 是夹在中间的压缩调用（最近一条，
+        构造：c1 是本次的严格前缀（参照），c2 是夹在中间的压缩调用（链尖，
         因此分叉点按 c2 算），c3 回落到 c1 分支继续跑 —— 这正是"压缩后换分支"的
-        形状：参照存在、但上一次调用的前缀没能延续。
+        形状：参照存在、但链尖的前缀没能延续。
+
+        本用例里 c2 恰好既是链尖也是「最近一条调用」，所以它不能区分两种口径；
+        链尖 ≠ 最近一条（旁路叶子夹在中间）的形态见
+        `test_aside.py::TestLedgerHeadSemantics`。
         """
         monkeypatch.setattr("wing.context.cache_ledger.MAX_CALLS", 3)
         ledger = CacheLedger("s10")

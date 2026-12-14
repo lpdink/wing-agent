@@ -61,7 +61,10 @@ pub const BORDER_ROWS: u16 = 2;
 /// Below this width the frame would leave nothing for the text: the composer
 /// degrades to a bare text area (no borders, no rails) instead of drawing a
 /// box the draft cannot live in.
-const MIN_CARD_WIDTH: u16 = 12;
+///
+/// `pub(crate)` because the `/btw` card reuses it (`ui::aside_card`): the two
+/// cards must give up their frame at the same column.
+pub(crate) const MIN_CARD_WIDTH: u16 = 12;
 /// Columns of air the floating card keeps on each side of its block.
 pub const CARD_MARGIN: u16 = 1;
 /// Width assumed before the first frame is drawn.
@@ -153,6 +156,18 @@ impl Chrome {
     pub fn height_for(self, text_rows: u16) -> u16 {
         text_rows + if self.card { BORDER_ROWS } else { 0 }
     }
+}
+
+/// How the card should look this frame: which face it wears, and whether a
+/// `/btw` card sits directly above it.
+///
+/// `connected` = the top border becomes the **middle** row of one taller box
+/// (both corners turn into tees, `├`/`┤`), so the two cards read as a single
+/// block and not as two stacked frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CardLook {
+    pub focus: Focus,
+    pub connected: bool,
 }
 
 /// The card's three faces: what the keyboard is doing with it, and whether
@@ -269,9 +284,10 @@ pub(super) fn paint(
     chrome: Chrome,
     activity: Option<&ActivityRail<'_>>,
     meta: &MetaRail<'_>,
-    focus: Focus,
+    look: CardLook,
     palette: &ThemePalette,
 ) {
+    let CardLook { focus, connected } = look;
     if !chrome.card {
         return;
     }
@@ -305,8 +321,8 @@ pub(super) fn paint(
         area,
         top_y,
         RailLine {
-            left_corner: '╭',
-            right_corner: '╮',
+            left_corner: if connected { '├' } else { '╭' },
+            right_corner: if connected { '┤' } else { '╮' },
             items: activity_items,
             right: invite,
             ink: outline,
@@ -626,7 +642,10 @@ mod tests {
             Chrome::of(area),
             None,
             &meta,
-            Focus::Draft,
+            CardLook {
+                focus: Focus::Draft,
+                connected: false,
+            },
             &palette(),
         );
 
@@ -684,7 +703,10 @@ mod tests {
             Chrome::of(area),
             Some(&activity),
             &bare(&usage),
-            Focus::Empty,
+            CardLook {
+                focus: Focus::Empty,
+                connected: false,
+            },
             &palette(),
         );
         let top = row_text(&buf, 0);
@@ -710,7 +732,10 @@ mod tests {
             Chrome::of(area),
             Some(&activity),
             &bare(&usage),
-            Focus::Empty,
+            CardLook {
+                focus: Focus::Empty,
+                connected: false,
+            },
             &palette(),
         );
         for y in 0..3 {
@@ -817,6 +842,34 @@ mod tests {
         );
     }
 
+    /// 卡片与 `/btw` 卡相连时，上边框的两个角变成 `├`/`┤`（一块而不是两块框）：
+    /// 中间行的边框照画，只有两个角换字形。
+    #[test]
+    fn a_connected_card_turns_its_top_corners_into_tees() {
+        let area = Rect::new(0, 0, 40, 3);
+        let mut buf = Buffer::empty(area);
+        let usage = TurnUsage::default();
+        paint(
+            &mut buf,
+            area,
+            Chrome::of(area),
+            None,
+            &bare(&usage),
+            CardLook {
+                focus: Focus::Empty,
+                connected: true,
+            },
+            &palette(),
+        );
+        let top = row_text(&buf, 0);
+        assert!(top.starts_with('├'), "{top}");
+        assert!(top.ends_with('┤'), "{top}");
+        // 下边框不动：连线只发生在上沿。
+        let bottom = row_text(&buf, 2);
+        assert!(bottom.starts_with('╰'), "{bottom}");
+        assert!(bottom.ends_with('╯'), "{bottom}");
+    }
+
     #[test]
     fn narrow_cards_keep_their_corners() {
         let area = Rect::new(0, 0, MIN_CARD_WIDTH, 3);
@@ -828,7 +881,10 @@ mod tests {
             Chrome::of(area),
             None,
             &bare(&usage),
-            Focus::Empty,
+            CardLook {
+                focus: Focus::Empty,
+                connected: false,
+            },
             &palette(),
         );
         let top = row_text(&buf, 0);
@@ -860,7 +916,10 @@ mod tests {
             Chrome::of(area),
             activity,
             meta,
-            focus,
+            CardLook {
+                focus,
+                connected: false,
+            },
             palette,
         );
         buf

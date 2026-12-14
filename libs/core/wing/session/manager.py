@@ -1032,13 +1032,17 @@ class SessionManager:
         后端、有订阅的客户端。前两者是正确性（拆解会打断它们），后两者是
         语义（memory 后端逐出即毁数据；订阅中的会话是用户的工作集）。
 
-        另加一条：**手动压缩在飞**——它是会话级独占操作（`WingAgent.compacting`），
-        status 在压缩期间仍是 idle（压缩不是 turn），拆解会把它正在改写的链拆掉。
+        另加两条（都发生在 status 仍是 idle 的时候）：**手动压缩在飞**——它是会话级
+        独占操作（`WingAgent.compacting`），拆解会把它正在改写的链拆掉；**旁路调用在飞**
+        （`WingAgent.aside_running`）——拆解会取消它并让等在 HTTP 上的调用方收到 409，
+        而它的结果与事件本该送达仍在订阅的前端。
         """
         if session.status != "idle":
             return f"status={session.status}"
         if session.agent.compacting:
             return "compacting"
+        if session.agent.aside_running:
+            return "aside"
         if session.agent.has_pending_input:
             # 消息已入队但 turn 未开始（status 仍 idle）——直接投递
             # `agent.post()` 的路径（工具侧内部投递等）不经过

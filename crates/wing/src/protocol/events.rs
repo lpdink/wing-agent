@@ -633,6 +633,83 @@ pub enum WingEvent {
         meta: EventMeta,
     },
 
+    // ---- aside (`/btw`) ----
+    //
+    // 四个事件都 `persist=False`：只广播、永不重放（不进 history / `get_active_events`），
+    // 客户端按自己发起的 `request_id` 认领。`aside_started` 不带用户原文（隐私面）。
+    /// 旁路调用被受理：其它订阅者据此知道「有个旁路在跑」。
+    #[serde(rename = "aside_started")]
+    AsideStarted {
+        /// 旁路的消费者（`btw` / 将来的 `dream` / `predict`）；空串 = 未声明。
+        #[serde(default)]
+        purpose: String,
+        #[serde(flatten)]
+        meta: EventMeta,
+    },
+
+    /// 旁路的流式增量：`kind` 说明这一段是正文还是思考。
+    ///
+    /// `Reasoning` 让等待答案的卡片有东西可显示（最近两行思考）：两条流在不同时刻到达，
+    /// 客户端按 `kind` 分流。两条流的权威副本都在 [`WingEvent::AsideDone`]。
+    ///
+    /// `kind` **必填且封闭**：未知 / 空值一律解码失败——版本不一致要在解码处炸，
+    /// 而不是把思考静默画进正文。
+    #[serde(rename = "aside_delta")]
+    AsideDelta {
+        #[serde(default)]
+        purpose: String,
+        kind: AsideDeltaKind,
+        content: String,
+        #[serde(flatten)]
+        meta: EventMeta,
+    },
+
+    /// 旁路终局：正文的权威副本 + 用量 + 被丢弃的工具调用 + 缓存归因。
+    #[serde(rename = "aside_done")]
+    AsideDone {
+        #[serde(default)]
+        purpose: String,
+        /// 答案全文（权威副本：客户端漏帧 / 断流时以它为准）。
+        #[serde(default)]
+        content: String,
+        #[serde(default)]
+        reasoning_content: Option<String>,
+        #[serde(default)]
+        stop_reason: Option<String>,
+        #[serde(default)]
+        prompt_tokens: i64,
+        #[serde(default)]
+        completion_tokens: i64,
+        #[serde(default)]
+        cached_tokens: i64,
+        /// 模型试图调用、被丢弃的工具名（旁路永不执行工具）。
+        #[serde(default)]
+        tools_ignored: Vec<String>,
+        /// 理论可命中 token（缓存账本探针；无参照 → None）。
+        #[serde(default)]
+        cache_expected_tokens: Option<i64>,
+        /// 缓存判定词表（空串 = 未记账 / 探针关闭）。
+        #[serde(default)]
+        cache_verdict: String,
+        #[serde(default)]
+        duration_ms: i64,
+        #[serde(default)]
+        model: String,
+        #[serde(flatten)]
+        meta: EventMeta,
+    },
+
+    /// 旁路失败（空响应 / 上游错误 / 被 interrupt 取消）——绝不给静默空答案。
+    #[serde(rename = "aside_failed")]
+    AsideFailed {
+        #[serde(default)]
+        purpose: String,
+        #[serde(default)]
+        message: String,
+        #[serde(flatten)]
+        meta: EventMeta,
+    },
+
     // ---- query_response ----
     /// Context usage statistics.
     #[serde(rename = "context_stats")]
@@ -731,6 +808,19 @@ pub enum WingEvent {
     Unknown,
 }
 
+/// `aside_delta.kind` 的通道：正文或思考。
+///
+/// 封闭词表（`snake_case` 线格式）：未知值解码失败——把思考静默画进正文比一条报错难查
+/// 得多。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsideDeltaKind {
+    /// 答案正文（卡片加到 `answer`）。
+    Text,
+    /// 思考增量（卡片加到 `thinking`，等待态显示最近两行）。
+    Reasoning,
+}
+
 fn default_status_code() -> i32 {
     500
 }
@@ -786,6 +876,10 @@ impl WingEvent {
             Self::SettingsChanged { .. } => "settings_changed",
             Self::Interrupted { .. } => "interrupted",
             Self::CompactDone { .. } => "compact_done",
+            Self::AsideStarted { .. } => "aside_started",
+            Self::AsideDelta { .. } => "aside_delta",
+            Self::AsideDone { .. } => "aside_done",
+            Self::AsideFailed { .. } => "aside_failed",
             Self::ContextStats { .. } => "context_stats",
             Self::BranchTargets { .. } => "branch_targets",
             Self::AssistantTurn { .. } => "assistant_turn",
@@ -824,6 +918,10 @@ impl WingEvent {
             | Self::SettingsChanged { meta, .. }
             | Self::Interrupted { meta, .. }
             | Self::CompactDone { meta, .. }
+            | Self::AsideStarted { meta, .. }
+            | Self::AsideDelta { meta, .. }
+            | Self::AsideDone { meta, .. }
+            | Self::AsideFailed { meta, .. }
             | Self::ContextStats { meta, .. }
             | Self::BranchTargets { meta, .. }
             | Self::AssistantTurn { meta, .. }
@@ -2102,5 +2200,216 @@ mod tests {
         assert_eq!(event.event_type(), "settings_changed");
         // 全局事件：没有 session_id —— 事件路由不按会话过滤它（`session_id()` 为 None）。
         assert_eq!(event.session_id(), None);
+    }
+
+    // ---- aside (`/btw`) ----
+
+    /// `aside_started`：只有 `purpose` + 元数据（不带用户原文）。可空字段缺席也成立。
+    #[test]
+    fn deserialize_aside_started_event() {
+        let json = r#"{
+            "type": "aside_started",
+            "purpose": "btw",
+            "created_at": "2026-01-02T03:04:05.123456",
+            "session_id": "20260102-030405-a1b2c3d4",
+            "request_id": "req-aside-1"
+        }"#;
+        let event: WingEvent = serde_json::from_str(json).unwrap();
+        match &event {
+            WingEvent::AsideStarted { purpose, meta } => {
+                assert_eq!(purpose, "btw");
+                assert_eq!(meta.request_id, "req-aside-1");
+                assert_eq!(meta.session_id.as_deref(), Some("20260102-030405-a1b2c3d4"));
+            }
+            other => panic!("expected AsideStarted, got {other:?}"),
+        }
+        assert_eq!(event.event_type(), "aside_started");
+
+        // `purpose` 缺席 = 未声明，不是协议错误（`#[serde(default)]`）。
+        let bare = json.replace(r#""purpose": "btw","#, "");
+        match serde_json::from_str::<WingEvent>(&bare) {
+            Ok(WingEvent::AsideStarted { purpose, .. }) => assert!(purpose.is_empty()),
+            other => panic!("expected AsideStarted, got {other:?}"),
+        }
+    }
+
+    /// `aside_delta`：`kind` 是**必填的封闭词表**（`text` / `reasoning`）。
+    ///
+    /// 这个事件形态与镜像同批发布：缺字段 / 空串 / 未知值都是版本不一致，必须在解码处
+    /// 炸——把思考静默画进正文（或反过来）比一条报错难查得多。
+    #[test]
+    fn deserialize_aside_delta_event() {
+        let json = r#"{
+            "type": "aside_delta",
+            "purpose": "btw",
+            "kind": "reasoning",
+            "content": "look at the lockfile",
+            "created_at": "2026-01-02T03:04:05.123456",
+            "session_id": "20260102-030405-a1b2c3d4",
+            "request_id": "req-aside-1"
+        }"#;
+        let event: WingEvent = serde_json::from_str(json).unwrap();
+        match &event {
+            WingEvent::AsideDelta {
+                kind,
+                content,
+                meta,
+                ..
+            } => {
+                assert_eq!(*kind, AsideDeltaKind::Reasoning);
+                assert_eq!(content, "look at the lockfile");
+                assert_eq!(meta.request_id, "req-aside-1");
+            }
+            other => panic!("expected AsideDelta, got {other:?}"),
+        }
+        assert_eq!(event.event_type(), "aside_delta");
+
+        // 正文通道照常解码。
+        let text = json.replace(r#""kind": "reasoning","#, r#""kind": "text","#);
+        match serde_json::from_str::<WingEvent>(&text) {
+            Ok(WingEvent::AsideDelta { kind, .. }) => {
+                assert_eq!(kind, AsideDeltaKind::Text);
+            }
+            other => panic!("expected AsideDelta, got {other:?}"),
+        }
+
+        // 缺字段 / 空串 / 未知值：一律解码失败（没有兜底分支）。
+        for broken in [
+            json.replace(r#""kind": "reasoning","#, ""),
+            json.replace(r#""kind": "reasoning","#, r#""kind": "","#),
+            json.replace(r#""kind": "reasoning","#, r#""kind": "thinking","#),
+        ] {
+            assert!(
+                serde_json::from_str::<WingEvent>(&broken).is_err(),
+                "an aside_delta without a valid kind must fail to decode: {broken}"
+            );
+        }
+    }
+
+    /// `aside_done`：终局全字段解码；可空字段缺席（`wire_dump` 剥顶层 null）也成立。
+    #[test]
+    fn deserialize_aside_done_event() {
+        let json = r#"{
+            "type": "aside_done",
+            "purpose": "btw",
+            "content": "because the fixture is stale",
+            "reasoning_content": "the fixture is generated",
+            "stop_reason": "end_turn",
+            "prompt_tokens": 1200,
+            "completion_tokens": 80,
+            "cached_tokens": 1000,
+            "tools_ignored": ["Bash"],
+            "cache_expected_tokens": 1000,
+            "cache_verdict": "hit",
+            "duration_ms": 1234,
+            "model": "qwen4-max",
+            "created_at": "2026-01-02T03:04:05.123456",
+            "session_id": "20260102-030405-a1b2c3d4",
+            "request_id": "req-aside-1"
+        }"#;
+        let event: WingEvent = serde_json::from_str(json).unwrap();
+        match &event {
+            WingEvent::AsideDone {
+                content,
+                reasoning_content,
+                stop_reason,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                tools_ignored,
+                cache_expected_tokens,
+                cache_verdict,
+                duration_ms,
+                model,
+                meta,
+                ..
+            } => {
+                assert_eq!(content, "because the fixture is stale");
+                assert_eq!(
+                    reasoning_content.as_deref(),
+                    Some("the fixture is generated")
+                );
+                assert_eq!(stop_reason.as_deref(), Some("end_turn"));
+                assert_eq!(*prompt_tokens, 1200);
+                assert_eq!(*completion_tokens, 80);
+                assert_eq!(*cached_tokens, 1000);
+                assert_eq!(tools_ignored, &["Bash"]);
+                assert_eq!(*cache_expected_tokens, Some(1000));
+                assert_eq!(cache_verdict, "hit");
+                assert_eq!(*duration_ms, 1234);
+                assert_eq!(model, "qwen4-max");
+                assert_eq!(meta.request_id, "req-aside-1");
+            }
+            other => panic!("expected AsideDone, got {other:?}"),
+        }
+        assert_eq!(event.event_type(), "aside_done");
+
+        // 最小值形态：所有可空字段缺席（探针关闭 / 无工具调用 / 无 reason），
+        // 只剩 `content` 与元数据 —— 不许报错。
+        let minimal = r#"{
+            "type": "aside_done",
+            "content": "",
+            "created_at": "2026-01-02T03:04:05.123456",
+            "request_id": "req-aside-2"
+        }"#;
+        match serde_json::from_str::<WingEvent>(minimal) {
+            Ok(WingEvent::AsideDone {
+                content,
+                reasoning_content,
+                cache_expected_tokens,
+                cache_verdict,
+                tools_ignored,
+                ..
+            }) => {
+                assert!(content.is_empty());
+                assert_eq!(reasoning_content, None);
+                assert_eq!(cache_expected_tokens, None);
+                assert!(cache_verdict.is_empty());
+                assert!(tools_ignored.is_empty());
+            }
+            other => panic!("expected AsideDone, got {other:?}"),
+        }
+    }
+
+    /// `aside_failed`：失败可见（文案必带）；`message` 缺席降级为空串而不是解码失败。
+    #[test]
+    fn deserialize_aside_failed_event() {
+        let json = r#"{
+            "type": "aside_failed",
+            "purpose": "btw",
+            "message": "model returned no text",
+            "created_at": "2026-01-02T03:04:05.123456",
+            "session_id": "20260102-030405-a1b2c3d4",
+            "request_id": "req-aside-1"
+        }"#;
+        let event: WingEvent = serde_json::from_str(json).unwrap();
+        match &event {
+            WingEvent::AsideFailed {
+                purpose, message, ..
+            } => {
+                assert_eq!(purpose, "btw");
+                assert_eq!(message, "model returned no text");
+            }
+            other => panic!("expected AsideFailed, got {other:?}"),
+        }
+        assert_eq!(event.event_type(), "aside_failed");
+    }
+
+    /// 四个 aside 变体与其它事件同一条元数据契约：缺 `request_id` 解码失败
+    /// （没有关联 id 的旁路事件无法被任何客户端认领）。
+    #[test]
+    fn aside_events_require_a_request_id() {
+        for ty in [
+            r#""type": "aside_started""#,
+            r#""type": "aside_delta", "content": "x""#,
+            r#""type": "aside_done", "content": "x""#,
+            r#""type": "aside_failed", "message": "x""#,
+        ] {
+            let json = format!(r#"{{{ty}, "created_at": "2026-01-02T03:04:05.123456"}}"#);
+            assert!(
+                serde_json::from_str::<WingEvent>(&json).is_err(),
+                "an aside event without request_id must fail to decode: {json}"
+            );
+        }
     }
 }

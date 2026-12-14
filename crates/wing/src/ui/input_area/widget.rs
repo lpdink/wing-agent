@@ -13,6 +13,7 @@ use super::InputArea;
 use super::VisualRows;
 use super::chrome;
 use super::chrome::ActivityRail;
+use super::chrome::CardLook;
 use super::chrome::Chrome;
 use super::chrome::Focus;
 use super::chrome::MetaRail;
@@ -32,6 +33,10 @@ pub struct ComposerWidget<'a> {
     meta: MetaRail<'a>,
     /// Whether another layer owns the keyboard (see [`Self::keyboard_held`]).
     keyboard_held: bool,
+    /// Whether a `/btw` card sits directly above the card: the top border's two
+    /// corners turn into tees (`├`/`┤`), so the card and the composer read as
+    /// one block instead of two boxes.
+    connected_above: bool,
 }
 
 impl<'a> ComposerWidget<'a> {
@@ -47,6 +52,7 @@ impl<'a> ComposerWidget<'a> {
             activity,
             meta,
             keyboard_held: false,
+            connected_above: false,
         }
     }
 
@@ -56,6 +62,12 @@ impl<'a> ComposerWidget<'a> {
     /// keystroke it will never get.
     pub fn keyboard_held(mut self, held: bool) -> Self {
         self.keyboard_held = held;
+        self
+    }
+
+    /// A `/btw` card sits directly above (see [`chrome::paint`]'s `connected`).
+    pub fn connected_above(mut self, connected: bool) -> Self {
+        self.connected_above = connected;
         self
     }
 }
@@ -103,7 +115,10 @@ impl ComposerWidget<'_> {
             chrome,
             self.activity.as_ref(),
             &self.meta,
-            focus,
+            CardLook {
+                focus,
+                connected: self.connected_above,
+            },
             self.palette,
         );
 

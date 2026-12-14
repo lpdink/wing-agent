@@ -411,6 +411,31 @@ pub async fn execute_intent(
             )
             .await;
         }
+        AppIntent::AskAside {
+            request_id,
+            question,
+        } => {
+            // 旁路需要会话：草稿里没有可复用的前缀。命令侧已经拦过一次（不然卡片会挂在
+            // Running 等一个不会被受理的请求）；这里再挡一次是给 intent 的另一条生路
+            // （会话在提交与派发之间被换掉）—— 卡片在本地，必须收到回执才落地。
+            let Some(id) = app.session_id().map(str::to_owned) else {
+                report_aside_failure(
+                    fetch_tx,
+                    &request_id,
+                    "Aside failed: no session to ask about",
+                )
+                .await;
+                return;
+            };
+            dispatch_aside(
+                transport.as_ref().map(|t| t.http.clone()),
+                id,
+                request_id,
+                question,
+                fetch_tx.clone(),
+            )
+            .await;
+        }
         AppIntent::InterruptSession => {
             if let (Some(t), Some(id)) = (transport.as_ref(), app.session_id())
                 && let Err(e) = t.http.interrupt_session(id).await
@@ -834,7 +859,7 @@ fn spawn_fetch_result<T, F, Fut>(
     });
 }
 
-fn report_no_session(app: &mut App) {
+pub(super) fn report_no_session(app: &mut App) {
     app.show_toast(Toast::info(
         "Send a message to start a session",
         std::time::Duration::from_secs(3),
@@ -1085,6 +1110,76 @@ pub(super) async fn dispatch_compact(
             })
             .await;
     });
+}
+
+/// `AppIntent::AskAside` 的落地：无连接直接回失败，有连接把往返挪进后台任务。
+///
+/// 无连接这条不是防御性代码：intent 在这儿被静默丢掉的话，卡片会永远停在 Running
+/// （用户看不出"根本没发出去"）。收的是 `http` 而不是 `&Transport`：后者要一条真 WS
+/// 连接，而这条路径只用到 HTTP（同 `dispatch_compact`）。
+pub(super) async fn dispatch_aside(
+    http: Option<wing_api_client::GatewayClient>,
+    session_id: String,
+    request_id: String,
+    question: String,
+    fetch_tx: mpsc::Sender<FetchResult>,
+) {
+    let Some(http) = http else {
+        report_aside_failure(&fetch_tx, &request_id, "Aside failed: not connected").await;
+        return;
+    };
+    tokio::spawn(async move {
+        let payload = match http.aside(&session_id, &question, Some(&request_id)).await {
+            Ok(response) => FetchPayload::AsideDone {
+                request_id,
+                response,
+            },
+            Err(e) => FetchPayload::AsideFailed {
+                request_id,
+                message: aside_failure_message(&e),
+            },
+        };
+        let _ = fetch_tx
+            .send(FetchResult {
+                session_id,
+                payload,
+            })
+            .await;
+    });
+}
+
+/// 一条不走 HTTP 的旁路失败回执（无连接 / 无会话）。
+async fn report_aside_failure(
+    fetch_tx: &mpsc::Sender<FetchResult>,
+    request_id: &str,
+    message: &str,
+) {
+    let _ = fetch_tx
+        .send(FetchResult {
+            // 认领按 `request_id`（卡片自己带 id），会话字段只是回执的形状要求。
+            session_id: String::new(),
+            payload: FetchPayload::AsideFailed {
+                request_id: request_id.to_owned(),
+                message: message.to_owned(),
+            },
+        })
+        .await;
+}
+
+/// 旁路失败的文案：409（等待期间被 interrupt 取消）是可行动的结论，500 / 网络错误是
+/// 失败原因 —— 都不该被包成裸的 "API error (409): …"。
+fn aside_failure_message(error: &wing_api_client::ApiClientError) -> String {
+    match error {
+        wing_api_client::ApiClientError::Api { detail, .. } if error.is_conflict() => {
+            format!("Aside cancelled: {detail}")
+        }
+        // 上游失败（空响应 / 流未闭合 / provider 报错）：服务端的 detail 就是原因，
+        // 它比 "API error (500): …" 这句壳子有用。
+        wing_api_client::ApiClientError::Api { detail, .. } => {
+            format!("Aside failed: {detail}")
+        }
+        _ => format!("Aside failed: {error}"),
+    }
 }
 
 /// 手动压缩失败的文案：409（会话不空闲 / 已有压缩在飞 / 被中断）说的是**可行动**的

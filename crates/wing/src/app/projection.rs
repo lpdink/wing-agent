@@ -9,7 +9,9 @@
 //! Snapshots target the active subscription. Live events target the displayed session.
 //!
 //! Call directions: the main loop ([`super`]) calls in with every event; projections call out to
-//! [`super::modal`] (ask registration).
+//! [`super::modal`] (ask registration). The `aside_*` family is the one place that delegates its
+//! field unpacking: the card's state machine lives in [`super::aside`], which owns the claim key
+//! (`request_id`) and the terminal-state rules.
 
 use super::App;
 use super::AppIntent;
@@ -609,6 +611,13 @@ impl App {
                     yolo,
                 );
             }
+            // ---- 旁路（`/btw`）：卡片的状态机在 `app::aside`，这里只按 request_id 归位。
+            WingEvent::AsideStarted { .. }
+            | WingEvent::AsideDelta { .. }
+            | WingEvent::AsideDone { .. }
+            | WingEvent::AsideFailed { .. } => {
+                self.project_aside_event(event);
+            }
             WingEvent::SettingsChanged { fingerprint, .. } => {
                 // 面板开着 → 指纹比对（相同 = 自己刚保存的那一次；不同 = 别人改了，
                 // 顶部横幅）；关着 → 丢掉设置缓存（见 `note_settings_changed`）。
@@ -680,6 +689,8 @@ impl App {
         self.status.pinned = false;
         self.push_intent(AppIntent::FetchInfo);
         self.finish_compaction();
+        // 旁路卡片属于会话：换会话就没有它（它从未落盘，回不来的诚实代价）。
+        self.clear_aside();
         true
     }
 
@@ -758,6 +769,16 @@ impl App {
         } = snapshot;
         let switched = self.adopt_session_identity(session_id);
         self.history_incomplete = false;
+        // 快照是一次完整替换，而旁路卡片不在它的重放材料里（`persist=False`）：一次
+        // sync 就丢掉卡片（不假装它还在）。丢弃要留一条 trace —— 用户可能正等着这张卡
+        // 上的答案，静默消失不可接受。
+        if self.aside_card().is_some() {
+            tracing::debug!(
+                session_id = %self.session_id().unwrap_or_default(),
+                "dropping the aside card on a session snapshot"
+            );
+        }
+        self.clear_aside();
 
         // The snapshot states the queue: settle the optimistic sends it covers
         // and rebuild the view from it in one step. `preserve_local` keeps the

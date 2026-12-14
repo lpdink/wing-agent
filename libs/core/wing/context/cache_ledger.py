@@ -3,6 +3,12 @@
 
 调用窗口保留最近 `MAX_CALLS` 条调用及其分叉证据。只有最新一条调用的分段快照需要
 留给下一次比较。读写失败按 best-effort 降级，SQL 归 `context/cache_store.py`。
+
+**请求链与旁路叶子**：`cache_head` 指向「最近一次承载会话前缀的请求」，只由链上的
+调用（main / compact）推进；旁路调用（`purpose=aside:*`）记一行账但不推进 head
+（`record(advance_head=False)`），分叉对照因此恒为 head 对应的那条调用。旁路自己的
+参照也取链尖（不是「最近一条旁路行」）：同一问题连问两次时 `_find_ref` 的 twin 回退
+会把上一次旁路选成参照，水位因此偏高、还会凭空长出分叉。
 """
 
 from __future__ import annotations
@@ -131,7 +137,10 @@ def _compute_fork(
     ref_length: int | None,
     latest_ts: str,
 ) -> CacheFork | None:
-    """证据以最近一次调用为对照。公共前缀短于参照时才记分叉，无参照时以对照长度为准。"""
+    """证据以**对照侧**（`cache_head` 对应的那条链上调用）为对照。
+
+    公共前缀短于参照时才记分叉，无参照时以对照长度为准。
+    """
     index = _common_prefix(latest, segments)
     limit = ref_length if ref_length is not None else len(latest)
     if index >= limit:
@@ -337,7 +346,15 @@ def _int(value: int | None) -> int:
 
 
 def _summary(calls: Sequence[CacheCall]) -> dict[str, Any]:
-    """汇总：三个 rate 的分母都是 Σ prompt；分母为 0 时全 None。"""
+    """汇总：三个 rate 的分母都是 Σ prompt；分母为 0 时全 None。
+
+    **口径**：分母包含账本窗口里的**所有**调用——旁路（`purpose=aside:*`）也在内，
+    因为它确实向 provider 发了那次 prompt、也确实命中了缓存。旁路的 token 不进
+    `metadata.usage`（会话账不计它），所以这里的三个率与 `wing usage` 的总量不是同一
+    个分母：账本是诊断面，会话账是计费面。同理 `wing cache` 头部的 purpose 取**最近
+    一次调用**，连问几句 `/btw` 时它可能是 `aside:btw`——那是"最近发生了什么"，不是
+    "链尖是谁"（链尖看 `cache_head`）。
+    """
     prompt_total = sum(_int(call.prompt) for call in calls)
     cached_total = sum(_int(call.cached) for call in calls)
     expected_total = sum(_int(call.expected) for call in calls)
@@ -395,9 +412,15 @@ class CacheLedger:
         provider: str,
         prompt: int,
         cached: int,
+        advance_head: bool = True,
         now: datetime | None = None,
     ) -> CacheObservation | None:
-        """记一次调用（best-effort：任何失败只 WARN，返回 None）。"""
+        """记一次调用（best-effort：任何失败只 WARN，返回 None）。
+
+        ``advance_head=False`` 是旁路调用（aside）的口径：记一行账（命中证据），但
+        **不推进 head**——它是请求链的叶子，不是链节。head 不存在（会话还没有主
+        调用）时**不记账**：没有可借的前缀，就没有可归因的命中。
+        """
         if not segments:
             return None
         try:
@@ -411,6 +434,7 @@ class CacheLedger:
                     provider=provider,
                     prompt=prompt,
                     cached=cached,
+                    advance_head=advance_head,
                     now=now,
                 )
             if observation is None:
@@ -449,6 +473,7 @@ class CacheLedger:
         provider: str,
         prompt: int,
         cached: int,
+        advance_head: bool,
         now: datetime | None,
     ) -> CacheObservation | None:
         stamp = now or datetime.now()
@@ -457,9 +482,23 @@ class CacheLedger:
         prefixes = _PrefixFingerprints(wire, fp)
 
         calls = self._store.recent(MAX_CALLS)
-        latest = calls[0] if calls else None
+        head_fp = self._store.head_fp()
+        if not advance_head and head_fp is None:
+            # 旁路叶子没有可借的前缀：记一行「cold」只会污染分母，也没有归因可言。
+            return None
+        latest = self._chain_tip(calls, head_fp)
         ref = _find_ref(calls, prefixes)
-        fork, ref = self._fork(wire, prefixes, ref, latest)
+        if not advance_head and latest is not None:
+            # 旁路叶子的参照恒为链尖（head 那次链上调用）：它是本次请求的真实前缀，
+            # 也是理论水位的来源。让 `_find_ref` 的 twin 回退把**另一条旁路行**选成
+            # 参照会让水位偏大，并让「同问题连问两次」的第二次凭空长出分叉
+            # （链尖前缀确实延续了）。
+            ref = (
+                latest
+                if self._continues(latest, prefixes) and latest.prompt > 0
+                else ref
+            )
+        fork, ref = self._fork(wire, prefixes, ref, latest, leaf=not advance_head)
         verdict, expected = _decide(
             ref, fork, cached=cached, has_history=latest is not None, now=stamp
         )
@@ -467,7 +506,8 @@ class CacheLedger:
             fork = replace(fork, tokens_lost=_tokens_lost(ref, wire, fork.index))
 
         # 三笔写要么一起落库、要么一起回滚（同一个事务）：没落库就别回一个「账本里
-        # 有」的归因——直播字段与账本必须同源。
+        # 有」的归因——直播字段与账本必须同源。旁路调用（`advance_head=False`）只
+        # 追加调用行：head 表示「最近一次承载会话前缀的请求」，叶子不推进它。
         landed = (
             self._store.insert_call(
                 CacheCall(
@@ -486,7 +526,7 @@ class CacheLedger:
                     fork=fork,
                 )
             )
-            and self._store.save_head(fp, wire)
+            and (self._store.save_head(fp, wire) if advance_head else True)
             and self._store.trim(MAX_CALLS)
         )
         if not landed:
@@ -500,26 +540,57 @@ class CacheLedger:
             diverged=fork.label if fork is not None else "",
         )
 
+    @staticmethod
+    def _chain_tip(calls: Sequence[CacheCall], head_fp: str | None) -> CacheCall | None:
+        """分叉对照的那条调用：head 对应的调用（新→旧里最近的一条同 fp 行）。
+
+        head 缺失（会话还没有主调用 / 被手工清掉）时保持旧口径 `calls[0]`。head 有值
+        但对应行已被归档清理 → ``None``：没有可用的对照侧就跳过 fork 判据，而不是拿
+        一条旁路叶子或更早的行去比。旁路洪水造成的"挤出窗口"不再是这个分支的来源——
+        `CacheStore.trim` 留住 head 行、`recent` 按 fp 补读它。
+        """
+        if head_fp is None:
+            return calls[0] if calls else None
+        for call in calls:
+            if call.fp == head_fp:
+                return call
+        return None
+
+    @staticmethod
+    def _continues(call: CacheCall, prefixes: _PrefixFingerprints) -> bool:
+        """``call`` 的段列表是否是本次请求的（指纹验证过的）前缀。
+
+        一次哈希就能定案：候选的段数 n ≤ 本次段数，且它的指纹等于本次前 n 段的指纹。
+        """
+        return call.segment_count <= prefixes.size and call.fp == prefixes.at(
+            call.segment_count
+        )
+
     def _fork(
         self,
         segments: Sequence[CachePart],
         prefixes: _PrefixFingerprints,
         ref: CacheCall | None,
         latest: CacheCall | None,
+        *,
+        leaf: bool = False,
     ) -> tuple[CacheFork | None, CacheCall | None]:
         """返回分叉与可用于判定的参照，前缀延续时只看指纹。
 
-        「最新一条调用的段列表就是本次的前缀」⟺ 它的指纹等于本次前 n 段的指纹
-        （n = 它的段数）——一次哈希（惰性、多数情况早已算过）就能定案，不必把它的
-        分段快照读出来逐段比对。
+        「对照侧的段列表就是本次的前缀」⟺ 它的指纹等于本次前 n 段的指纹（n = 它的
+        段数）——一次哈希（惰性、多数情况早已算过）就能定案，不必把它的分段快照读
+        出来逐段比对。
+
+        对照侧 ``latest`` 是 head 对应的链上调用（见 `_chain_tip`）。``leaf`` 是旁路
+        调用：它的前缀**就是**链尖（旁路不推进链），因此链尖一旦被验证为本次前缀就
+        没有分叉——不需要再和参照的段数比较（那个守卫是为「链上调用之间的长短交错」
+        准备的）。
         """
         if latest is None:
             return None, ref
         ref_length = ref.segment_count if ref is not None else None
-        if (
-            latest.segment_count <= prefixes.size
-            and latest.fp == prefixes.at(latest.segment_count)
-            and (ref_length is None or latest.segment_count >= ref_length)
+        if self._continues(latest, prefixes) and (
+            leaf or ref_length is None or latest.segment_count >= ref_length
         ):
             # 前缀延续（或是同一条请求的重放）：没有分叉
             return None, ref

@@ -2,7 +2,7 @@
 import asyncio
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -52,6 +52,7 @@ from .resources import (
     resolve_resource_workspace,
     skill_block,
 )
+from .snapshot import RequestSnapshot
 
 if TYPE_CHECKING:
     from wing.event import WingEvent
@@ -370,6 +371,40 @@ class ContextManager:
             cache_parts=self._cache_parts_for(options),
         )
 
+    def snapshot(
+        self,
+        options: "RequestOptions | None" = None,
+        *,
+        window: Sequence[Message] | None = None,
+        cache_parts: tuple[CachePart, ...] | None = None,
+    ) -> RequestSnapshot:
+        """请求前缀的冻结快照——**同步、只读**（唯一构造点）。
+
+        主调用（`get_messages_for_llm`）与旁路调用（`wing.aside`）共用本方法：两条
+        路径的 messages / tools / system 侧分段因此不可能漂移。
+
+        不触发压缩、不应用 pending compact、不写链——旁路永远看「已提交的窗口」；
+        下一次主调用若会先应用压缩，那是主调用的事。同一个 tick 内取完所有字段
+        （无 await），因此拿到的是一致快照。
+
+        已知的第二处前缀拼装：压缩请求（`Compactor.do_compact` 的 `full_context`）
+        自己拼 `system + 区间`，因为它要的是**子前缀**。将来接入旁路机制时改成
+        「取本快照再截断到某个 uuid」，那时它才会进入这条唯一的构造点。
+
+        Args:
+            options: 会话级调用参数；探针关闭（或 None）时 `cache_parts` 为空元组
+                （零额外计算）。显式给了 `cache_parts` 时不看它。
+            window: 活跃窗口的显式视图（调用方已持有）；None 取当前窗口。
+            cache_parts: 显式 system 侧分段；None 按 options 现算。
+        """
+        parts = self._cache_parts_for(options) if cache_parts is None else cache_parts
+        messages = self.get_context_window() if window is None else window
+        return RequestSnapshot(
+            messages=(self.system_prompt, *messages),
+            tools=tuple(self._declared_tools),
+            cache_parts=tuple(parts),
+        )
+
     async def observe_cache_call(
         self,
         probe: CacheProbe | None,
@@ -379,11 +414,15 @@ class ContextManager:
         provider: str,
         prompt: int,
         cached: int,
+        advance_head: bool = True,
     ) -> CacheObservation | None:
         """把一个已完成调用的探针结果记进缓存账本（best-effort，永不抛）。
 
         返回本次调用的归因（理论命中 / verdict / 分叉点），供 `llm_call_metrics`
-        直播字段直接透传——账本记录与直播字段因此永远同源。
+        直播字段直接透传——账本记录与直播字段因此永远同源。旁路调用（aside）
+        传 ``advance_head=False``：它要记账（这是「旁路也命中缓存」的唯一证据面），
+        但它是叶子、不是请求链的一节——不推进 head，下一次主调用才拿得到正确的
+        分叉对照。
 
         走线程池：记账是「查参照 → 判定 → 插一行 + 存一份段列表 → 环形裁剪」的一小串
         SQL，都在同一个写事务里；但不该让任何一次 SQLite 等锁（`busy_timeout` 是秒级）
@@ -399,6 +438,7 @@ class ContextManager:
             provider=provider,
             prompt=prompt,
             cached=cached,
+            advance_head=advance_head,
         )
 
     async def _record_compact_call(
@@ -468,11 +508,16 @@ class ContextManager:
         cache_parts = self._cache_parts_for(options)
 
         def result(window: list[Message]) -> LLMMessagesResult:
-            """本次调用的输入快照（系统提示词 + 窗口 + 声明集 + 分段）——唯一构造点。"""
+            """本次调用的输入快照（系统提示词 + 窗口 + 声明集 + 分段）——唯一构造点。
+
+            经 `snapshot()` 成型（旁路调用 `wing.aside` 走同一个方法）：两条路径的
+            前缀因此结构性同源，而不是靠纪律同步。
+            """
+            snap = self.snapshot(cache_parts=cache_parts, window=window)
             return LLMMessagesResult(
-                [self.system_prompt] + window,
-                tools=list(self._declared_tools),
-                cache_parts=cache_parts,
+                list(snap.messages),
+                tools=list(snap.tools),
+                cache_parts=snap.cache_parts,
             )
 
         if not self.compactor or compaction_applied:

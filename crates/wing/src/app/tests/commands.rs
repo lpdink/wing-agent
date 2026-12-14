@@ -62,6 +62,7 @@ fn test_http_commands_consumed() {
         "/yolo off",
         "/compact",
         "/compact keep architecture decisions",
+        "/btw what changed?",
         "/reload",
         "/fork abc-123",
         "/rewind def-456",
@@ -2012,31 +2013,6 @@ fn test_a_compaction_receipt_from_another_session_still_clears_the_block() {
 //
 // 直接驱动压缩派发，验证无连接、成功和 409 三条回执路径。
 
-/// 一个只答 `/api/session/compact` 的极简 HTTP 服务：返回给定的状态码与响应体。
-async fn compact_endpoint(status: u16, body: &'static str) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let base = format!("http://{}", listener.local_addr().expect("addr"));
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buffer = [0u8; 4096];
-                let _ = stream.read(&mut buffer).await;
-                let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    base
-}
-
 async fn wait_compaction_receipt(
     rx: &mut tokio::sync::mpsc::Receiver<crate::app::intent::FetchResult>,
 ) -> crate::app::intent::FetchPayload {
@@ -2061,7 +2037,7 @@ async fn test_dispatch_compact_without_a_connection_reports_instead_of_silence()
 
 #[tokio::test]
 async fn test_dispatch_compact_maps_success_to_the_token_pair() {
-    let base = compact_endpoint(
+    let base = json_endpoint(
         200,
         r#"{"ok":true,"original_tokens":1000,"compressed_tokens":200}"#,
     )
@@ -2083,7 +2059,7 @@ async fn test_dispatch_compact_maps_success_to_the_token_pair() {
 #[tokio::test]
 async fn test_dispatch_compact_turns_a_409_into_a_refusal_line() {
     // 网关的错误响应形状是 `ErrorResponse{error, detail}`（不是 FastAPI 的裸 detail）。
-    let base = compact_endpoint(
+    let base = json_endpoint(
         409,
         r#"{"error":"conflict","detail":"session is not idle"}"#,
     )

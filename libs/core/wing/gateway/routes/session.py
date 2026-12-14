@@ -22,6 +22,9 @@ from wing.gateway.protocol import (
     ArchiveRequest,
     ArchiveResponse,
     ArchivedSessionsResponse,
+    AsideRequest,
+    AsideResponse,
+    AsideUsage,
     BranchesResponse,
     CompactRequest,
     CompactResponse,
@@ -69,6 +72,7 @@ from wing.context import CompactionAborted, record_manual_compaction_failure
 from wing.event import SessionStatus
 from wing.media import file_too_large_message, sniff_image_mime, too_large_message
 from wing.agent import SessionBusyError
+from wing.aside import AsideInterrupted
 from wing.store import HistoryWriteUncertain
 from wing.request_context import session_context
 from wing.session.tags import validate_tag
@@ -824,6 +828,74 @@ async def compact_session(
         return CompactResponse(
             ok=True, original_tokens=original, compressed_tokens=compressed
         )
+
+
+@router.post(
+    "/api/session/aside",
+    response_model=AsideResponse,
+    summary="旁路提问（/btw）：复用当前请求前缀，只追加一条尾消息",
+)
+async def aside_session(
+    body: AsideRequest,
+    request: Request,
+) -> AsideResponse:
+    """对会话的当前上下文做**一次**旁路提问。
+
+    旁路复用当前请求前缀（system / tools / 模型 / thinking / effort / 缓存亲和键），
+    只追加一条尾消息；不进链、不改会话状态、不执行工具、不写 `metadata.usage`。
+    turn 飞行中同样可用——它不排队、不走 inbox。答案的**权威副本**是本响应，WS 上的
+    `aside_delta` 只负责观感（`aside_done.content` 是同一份全文）。
+
+    状态码：404 session 不存在；400 空问题 / 非法 request_id / 非法 UTF-8；
+    409 等待期间被 interrupt 取消；500 上游失败 / 空响应 / 流未闭合（detail 带原因）。
+    """
+    server = get_server(request)
+    # 旁路是会话级操作：绑定归属，链路日志自动带上 session。
+    with session_context(body.session_id):
+        try:
+            # 被逐出（不在内存）的会话按需水合；磁盘上也没有才 404。
+            server.runtime.ensure_loaded(body.session_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="session not found")
+
+        request_id = (
+            body.request_id if body.request_id is not None else uuid.uuid4().hex
+        )
+        try:
+            result = await server.runtime.aside_session(
+                body.session_id, body.content, request_id
+            )
+        except LookupError:
+            raise HTTPException(status_code=404, detail="session not found")
+        except InvalidInputError as e:
+            # 空问题 / 非法 request_id / 非法 UTF-8：输入问题 → 400，不是 500。
+            raise HTTPException(status_code=400, detail=str(e))
+        except (AsideInterrupted, SessionBusyError) as e:
+            # 409：等答案期间旁路被 interrupt 取消 / 会话正在拆解——"重试即可"，
+            # 不是请求本身的错（与 compact 的 409 语义同款）。
+            raise HTTPException(status_code=409, detail=str(e))
+        except Exception as e:
+            log.error(f"aside failed: {e}")
+            raise HTTPException(status_code=500, detail=f"aside failed: {e}")
+
+    observation = result.cache
+    return AsideResponse(
+        ok=True,
+        request_id=request_id,
+        content=result.content,
+        stop_reason=result.stop_reason,
+        tools_ignored=list(result.tools_ignored),
+        usage=AsideUsage(
+            prompt_tokens=result.usage.prompt_tokens,
+            completion_tokens=result.usage.completion_tokens,
+            cached_tokens=result.usage.cached_tokens,
+        ),
+        cache_expected_tokens=(
+            observation.expected if observation is not None else None
+        ),
+        cache_verdict=observation.verdict if observation is not None else "",
+        duration_ms=result.duration_ms,
+    )
 
 
 @router.post(

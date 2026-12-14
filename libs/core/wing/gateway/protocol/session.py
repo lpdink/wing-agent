@@ -157,6 +157,25 @@ class CompactRequest(BaseModel):
     )
 
 
+class AsideRequest(BaseModel):
+    """旁路调用（`/btw`）的请求体。
+
+    旁路复用该会话当前的请求前缀（system / tools / 模型 / thinking / effort / 缓存
+    亲和键），只追加一条尾消息，做**恰好一次**模型调用：不进链、不改会话状态、不执行
+    工具。它可以在主 turn 飞行中发起（与 turn 正交，不排队）。
+    """
+
+    session_id: str = Field(description="目标 session ID")
+    content: str = Field(description="旁路问题（纯文本；不支持媒体引用）")
+    request_id: str | None = Field(
+        default=None,
+        description=(
+            "客户端生成的唯一请求 ID（1–64 ASCII 字母数字/下划线/连字符）。缺省由网关"
+            "生成，响应与全部 `aside_*` 事件回显同一个值"
+        ),
+    )
+
+
 class InterruptRequest(BaseModel):
     """中断 session 当前任务的请求体。"""
 
@@ -459,6 +478,45 @@ class CompactResponse(BaseModel):
     compressed_tokens: int = Field(default=0, description="压缩后 token 数")
 
 
+class AsideUsage(BaseModel):
+    """旁路调用的 token 用量（**不进**会话账本 `metadata.usage`）。"""
+
+    prompt_tokens: int = Field(default=0, description="prompt token 数")
+    completion_tokens: int = Field(default=0, description="completion token 数")
+    cached_tokens: int = Field(
+        default=0, description="prompt 中被缓存命中的 token 数（provider 报告）"
+    )
+
+
+class AsideResponse(BaseModel):
+    """POST /api/session/aside 响应——**权威结果**（事件漏帧 / 断流时的兜底）。
+
+    ``content`` 是答案全文；``tools_ignored`` 是模型试图调用、被丢弃的工具名
+    （旁路永不执行工具）。``cache_expected_tokens`` / ``cache_verdict`` 是本次调用在
+    缓存账本里的归因（无参照 / 未记账时分别为 null / 空串）。
+    """
+
+    ok: bool = Field(default=True, description="操作是否成功")
+    request_id: str = Field(description="本次旁路的 ID（事件与响应回显同一个值）")
+    content: str = Field(description="答案全文")
+    stop_reason: str | None = Field(
+        default=None, description="终止原因（协议原值，如 end_turn / stop）"
+    )
+    tools_ignored: list[str] = Field(
+        default_factory=list, description="模型试图调用、被丢弃的工具名（永不执行）"
+    )
+    usage: AsideUsage = Field(
+        default_factory=AsideUsage, description="本次旁路的 token 用量"
+    )
+    cache_expected_tokens: int | None = Field(
+        default=None, description="理论可命中 token（没有参照时为 null）"
+    )
+    cache_verdict: str = Field(
+        default="", description="缓存判定（空串 = 未记账 / 探针关闭）"
+    )
+    duration_ms: int = Field(default=0, description="本次旁路耗时（毫秒）")
+
+
 class RewindResponse(BaseModel):
     """POST /api/session/rewind 响应。"""
 
@@ -554,7 +612,10 @@ class CacheForkRow(BaseModel):
         default=None, description="≈ 丢失的 prompt token（估算；无参照 → null）"
     )
     segments_affected: int = Field(
-        description="最近一条调用（分叉的对照侧）fork 点之后的段数（len(C) - k）"
+        description=(
+            "对照侧（`cache_head` 对应的那条链上调用）fork 点之后的段数"
+            "（len(对照侧) - k）"
+        )
     )
     verdict: str = Field(description="该次调用的缓存判定")
     detail: CacheForkDetail = Field(
@@ -567,7 +628,13 @@ class CacheCallRow(BaseModel):
 
     ts: str = Field(description="调用时刻（本地 naive ISO，毫秒）")
     model: str = Field(default="", description="模型名")
-    purpose: str = Field(default="", description="main | compact")
+    purpose: str = Field(
+        default="",
+        description=(
+            "调用种类：main | compact | aside:<purpose>（旁路调用是请求链的叶子，"
+            "记一行诊断账但不推进 cache_head）"
+        ),
+    )
     prompt: int = Field(default=0, description="prompt_tokens（provider 报告）")
     cached: int = Field(default=0, description="cached_tokens（provider 报告）")
     expected: int | None = Field(

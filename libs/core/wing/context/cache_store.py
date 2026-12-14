@@ -34,6 +34,12 @@ _RECENT = (
     f"SELECT {_COLUMNS} FROM cache_call WHERE session_id = ? ORDER BY id DESC LIMIT ?"
 )
 
+#: 按指纹补读一条（`cache_head` 被挤出窗口时用它把承载前缀的那次调用找回来）。
+_LATEST_BY_FP = (
+    f"SELECT {_COLUMNS} FROM cache_call WHERE session_id = ? AND fp = ? "
+    "ORDER BY id DESC LIMIT ?"
+)
+
 _INSERT_CALL = """
 INSERT INTO cache_call (
     session_id, ts, ts_ms, fp, purpose, model, provider, prompt, cached,
@@ -44,16 +50,25 @@ INSERT INTO cache_call (
 """
 
 _SELECT_HEAD = "SELECT segments FROM cache_head WHERE session_id = ? AND fp = ?"
+_SELECT_HEAD_FP = "SELECT fp FROM cache_head WHERE session_id = ?"
 _SAVE_HEAD = """
 INSERT INTO cache_head (session_id, fp, segments) VALUES (?, ?, ?)
 ON CONFLICT (session_id) DO UPDATE SET fp = excluded.fp, segments = excluded.segments
 WHERE cache_head.fp <> excluded.fp OR cache_head.segments <> excluded.segments
 """
 
-#: 子查询返回 NULL（本会话不超过 keep 条）时整体比较为 NULL，一条都不删。
+#: 环形裁剪：保留最近 `keep` 条，**外加 `cache_head` 对应的那一行**（head 换掉之后它
+#: 自然失去保护）。旁路叶子不推进 head，一串旁路否则会把承载前缀的那次调用挤出窗口，
+#: 下一次主调用就只能拿旁路行当对照侧（或判 cold）。没有 head 时内层子查询为空，
+#: `NOT IN (∅)` 恒真——一条都不多留（不会误留）。
+#: 外层子查询返回 NULL（本会话不超过 keep 条）时整体比较为 NULL，一条都不删。
 _DELETE_RING = """
 DELETE FROM cache_call WHERE session_id = ?1 AND id <= (
     SELECT id FROM cache_call WHERE session_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2
+) AND id NOT IN (
+    SELECT id FROM cache_call
+    WHERE session_id = ?1 AND fp = (SELECT fp FROM cache_head WHERE session_id = ?1)
+    ORDER BY id DESC LIMIT 1
 )
 """
 
@@ -140,7 +155,7 @@ def _optional_text(value: Any) -> str | None:
 
 
 class CacheStore:
-    """按会话读写调用窗口与最近一次调用的分段快照。"""
+    """按会话读写调用窗口与「承载会话前缀的那次调用」（`cache_head`）的分段快照。"""
 
     def __init__(self, session_id: str, database: Database | None = None) -> None:
         self._session_id = session_id
@@ -165,14 +180,39 @@ class CacheStore:
     # ── 读 ───────────────────────────────────────
 
     def recent(self, limit: int) -> list[CacheCall]:
-        """最近 `limit` 条调用，**新→旧**（账本的完整事实面）。
+        """最近 `limit` 条调用，**新→旧**；外加 `cache_head` 那一行（若被挤出窗口）。
 
-        记账要的就是这一份：最近一条（分叉的对照侧）+ 参照候选（`prompt > 0` 的行，
-        判「段列表是不是本次的前缀」由调用方做）。会话的行数上界是 `MAX_CALLS`，
-        所以「整份读」在这个设计里最多几百行小表数据。
+        记账要的就是这一份：参照候选（`prompt > 0` 的行，判「段列表是不是本次的
+        前缀」由调用方做）+ 分叉对照的候选（按 `cache_head` 的指纹挑，见
+        `CacheLedger._chain_tip`）。会话的行数上界是 `MAX_CALLS`，所以「整份读」在
+        这个设计里最多几百行小表数据。
+
+        **head 补读**：旁路叶子不推进 head，一串旁路足以把承载前缀的那次主调用挤出
+        窗口（`trim` 会留住它，但行数上界是 `MAX_CALLS + 1`，窗口仍然容不下）。少了
+        这一行，下一次主调用就会拿最近的旁路行当对照侧、或干脆判 `cold`——而归因的
+        本意是"和承载前缀的那次请求比"。补读的行按原顺序追加在末尾（仍然新→旧）；
+        head 行已在窗口里时不重复读。
         """
         rows = self.database().query(_RECENT, (self._session_id, limit))
-        return [call for call in map(_call, rows) if call is not None]
+        calls = [call for call in map(_call, rows) if call is not None]
+        head = self.head_fp()
+        if head is None or any(call.fp == head for call in calls):
+            return calls
+        extra = self.database().query(_LATEST_BY_FP, (self._session_id, head, 1))
+        calls.extend(call for call in map(_call, extra) if call is not None)
+        return calls
+
+    def head_fp(self) -> str | None:
+        """本会话 `cache_head` 当前指向的指纹（None = 还没有承载前缀的调用）。
+
+        head 表示「最近一次**承载会话前缀**的请求」——旁路调用（aside）不推进它，
+        它是请求链（main / compact）的概念，不是「最近一次调用」。读侧据此把分叉
+        对照收敛到链上的那条调用；缺失 / 类型错位一律当作没有 head。
+        """
+        rows = self.database().query(_SELECT_HEAD_FP, (self._session_id,))
+        if not rows:
+            return None
+        return _optional_text(rows[0]["fp"])
 
     def latest_segments(
         self, fp: str
@@ -264,6 +304,11 @@ class CacheStore:
         )
 
     def save_head(self, fp: str, segments: Sequence[CachePart]) -> bool:
+        """把「最近一次承载会话前缀的请求」记成 head（只有链上的调用该调它）。
+
+        旁路调用（aside）不是链节：它记账但不推进 head，否则下一次主调用会拿旁路的
+        段列表当分叉对照、且「会话第一次调用就是旁路」时会误报 `prefix_broken`。
+        """
         pairs = [part.key for part in segments]
         sources = {
             index: {"path": source.path, "mtime": source.mtime, "size": source.size}
@@ -276,6 +321,12 @@ class CacheStore:
         return self.database().execute(_SAVE_HEAD, (self._session_id, fp, snapshot))
 
     def trim(self, keep: int) -> bool:
+        """环形裁剪到 `keep` 条，**但留住 `cache_head` 对应的那一行**。
+
+        旁路叶子不推进 head：没有这条例外，连续旁路会把承载前缀的那次调用裁掉，下一
+        次主调用的分叉对照就没有对象了。只多留一行，head 换掉之后旧行自然被下一轮裁剪
+        带走；没有 head 时只按 `keep` 裁（不多留）。
+        """
         return self.database().execute(_DELETE_RING, (self._session_id, keep))
 
     def clear(self) -> bool:

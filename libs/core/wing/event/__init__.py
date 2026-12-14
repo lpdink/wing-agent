@@ -3,11 +3,22 @@
 """
 WingEvent 统一事件协议。
 
-所有事件均继承 WingEvent 基类，通过 type 字段区分，按域拆分为四个模块：
-base（基类 / 辅助 Schema / 通用系统事件）、react（ReAct 循环事件流）、
-state_change（会话状态变更）、query_response（查询响应）。
+所有事件均继承 WingEvent 基类，通过 type 字段区分，按域拆分为五个模块：
+aside（旁路调用事件流）、base（基类 / 辅助 Schema / 通用系统事件）、
+react（ReAct 循环事件流）、state_change（会话状态变更）、
+query_response（查询响应）。
 """
 
+from .aside import (
+    ASIDE_DELTA_KINDS,
+    ASIDE_DELTA_REASONING,
+    ASIDE_DELTA_TEXT,
+    AsideDeltaEvent,
+    AsideDeltaKind,
+    AsideDoneEvent,
+    AsideFailedEvent,
+    AsideStartedEvent,
+)
 from .base import (
     BUSY_STATES,
     AgentInfo,
@@ -138,6 +149,15 @@ def wire_dump(event: WingEvent) -> dict:
 
 
 __all__ = [
+    # aside
+    "ASIDE_DELTA_KINDS",
+    "ASIDE_DELTA_REASONING",
+    "ASIDE_DELTA_TEXT",
+    "AsideDeltaEvent",
+    "AsideDeltaKind",
+    "AsideDoneEvent",
+    "AsideFailedEvent",
+    "AsideStartedEvent",
     # base
     "WingEvent",
     "EventTarget",

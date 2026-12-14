@@ -117,6 +117,7 @@ const SHARED_FORBIDDEN_CRATES: &[&str] = &["ratatui"];
 /// that stopped early cannot let the rules pass vacuously.
 const UI_ANCHORS: &[&str] = &[
     "ui/panel.rs",
+    "ui/aside_card.rs",
     "ui/chat_view/cell.rs",
     "ui/cells/ask_msg.rs",
     "ui/session_row.rs",

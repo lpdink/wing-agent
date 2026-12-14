@@ -21,6 +21,7 @@ import asyncio
 
 from wing.agent import SessionBusyError
 from wing.agent.event_sink import emit_best_effort
+from wing.aside import AsideResult, btw_spec
 from wing.event import (
     BUSY_STATES,
     BranchTargetInfo,
@@ -738,6 +739,31 @@ class WingRuntime:
         )
         self._emit_context_stats(session)
         return original, compressed
+
+    async def aside_session(
+        self, session_id: str, question: str, request_id: str | None = None
+    ) -> AsideResult:
+        """发起一次旁路调用（`POST /api/session/aside` 的数据源）。
+
+        复用该会话**当前**的请求前缀，追加 `/btw` 的尾消息，做恰好一次模型调用：
+        不进链、不改会话状态、不执行工具、不写 `metadata.usage`——机制只返回一个值
+        （缓存账本另记一行诊断记录）。主 turn 飞行中同样可用（旁路与 turn 正交）。
+
+        Args:
+            question: 旁路问题（纯文本）。空 / 全空白 → ``InvalidInputError``（400）。
+            request_id: 客户端给的旁路 ID（缺省由路由生成）；格式非法 → 400。
+
+        Raises:
+            LookupError: session 不存在（归档命中是 SessionArchivedError，网关单独映射）
+            InvalidInputError: 空问题 / 非法 request_id（400）
+            AsideInterrupted: 等待期间被 interrupt / shutdown 取消（409）
+            AsideError: 上游失败 / 空响应 / 流未闭合（500）
+        """
+        session = self._require_session(session_id)
+        if request_id is not None:
+            validate_request_id(request_id)
+        spec = btw_spec(question)
+        return await session.agent.aside(spec, request_id)
 
     async def interrupt_session(self, session_id: str) -> None:
         """中断 session 当前 agent 任务。

@@ -6,6 +6,7 @@
     from wing.context import CacheLedger, build_report, empty_report
 
 内部模块：``manager``（ContextManager —— 窗口投影 / 声明集 / rewind / 压缩编排）·
+``snapshot``（RequestSnapshot —— 请求前缀的唯一形态：主调用与旁路调用共用同一个构造点）·
 ``compaction``（Compactor —— 压缩策略 + 压缩链路上的数据类；``resolve_context_tokens``
 是 token 口径的唯一实现，压缩阈值与 context stats 共用；``pick_cut`` 是自动压缩
 切点的唯一实现（触发那次测量覆盖的前缀）；压缩节点正文由槽位模板渲染，``is_compact_node``
@@ -26,6 +27,7 @@ from .compaction import (
 )
 from .manager import ContextManager, record_manual_compaction_failure
 from .resources import preview_context_prompts
+from .snapshot import RequestSnapshot
 
 __all__ = [
     "CacheLedger",
@@ -34,6 +36,7 @@ __all__ = [
     "Compactor",
     "LLMMessagesResult",
     "PendingCompact",
+    "RequestSnapshot",
     "build_report",
     "pick_cut",
     "preview_context_prompts",

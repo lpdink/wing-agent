@@ -16,9 +16,14 @@
 //! field Python sends (e.g. `last_turn_end`); the round-trip turns any
 //! missing / extra / renamed / retyped field into a red test.
 
-use wing_api_client::models::{SessionListResponse, SessionListSnapshot};
+use wing_api_client::models::{
+    AsideRequest, AsideResponse, SessionListResponse, SessionListSnapshot,
+};
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
+
+/// `POST /api/session/aside` 的真实 200 响应体（同一个生成器，同一份 freshness 门禁）。
+const ASIDE_WIRE: &str = include_str!("fixtures/aside_response_wire.json");
 
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
@@ -96,4 +101,68 @@ fn session_list_snapshot_decodes_real_gateway_rows() {
         .unwrap();
     // No interaction / creation record: the gateway falls back to the id prefix.
     assert_eq!(legacy.sort_time, 1_767_225_599.0);
+}
+
+// ── `POST /api/session/aside` ─────────────────────────────────────────────
+
+fn aside_payload() -> String {
+    let fixture: serde_json::Value = serde_json::from_str(ASIDE_WIRE).unwrap();
+    fixture["aside_response"].as_str().unwrap().to_string()
+}
+
+/// `AsideResponse` 逐字段严格解码。
+///
+/// 这个镜像除 `request_id` 外每个字段都带 `#[serde(default)]`：Python 侧改名 / 改类型
+/// 时，serde 会**静默**回落到默认值（`content` 变空串 → 卡片显示 `(no answer)`），
+/// Rust 侧仍然全绿。所以每个值都必须断言，且必须是**非默认值**——`0` / `""` / `[]`
+/// 的样本挡不住"字段被改名后回了默认"。
+#[test]
+fn aside_response_decodes_every_field_from_real_gateway_json() {
+    let raw = aside_payload();
+    let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let resp: AsideResponse = serde_json::from_str(&raw).unwrap();
+
+    assert!(resp.ok);
+    assert_eq!(resp.request_id, "req-contract-aside-1");
+    assert_eq!(resp.content, "because the fixture is stale");
+    assert_eq!(resp.stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(resp.tools_ignored, vec!["Bash".to_owned()]);
+    assert_eq!(resp.usage.prompt_tokens, 1200);
+    assert_eq!(resp.usage.completion_tokens, 80);
+    assert_eq!(resp.usage.cached_tokens, 1000);
+    assert_eq!(resp.cache_expected_tokens, Some(1000));
+    assert_eq!(resp.cache_verdict, "hit");
+    assert_eq!(resp.duration_ms, 1234);
+
+    // 逐字段之外再钉一次形状：镜像重序列化必须逐键等于网关那一份（多字段 / 少字段 /
+    // 改名都会让它红）。
+    assert_eq!(wire(&resp), original, "the mirror must round-trip the body");
+}
+
+/// 请求体的两种形状：`request_id` 为 `None` 时**省略键**（让网关生成），`Some` 时原样。
+///
+/// 这两种形状是 `/api/session/aside` 的入口契约：`None` 发成空值会让网关的
+/// `validate_request_id` 拒掉整个请求。
+#[test]
+fn aside_request_omits_or_carries_the_request_id() {
+    let omitted = AsideRequest {
+        session_id: "s1".into(),
+        content: "why is the build red?".into(),
+        request_id: None,
+    };
+    let json = wire(&omitted);
+    assert_eq!(json["session_id"], "s1");
+    assert_eq!(json["content"], "why is the build red?");
+    assert!(
+        json.get("request_id").is_none(),
+        "None must omit the key, got {json}"
+    );
+
+    let carried = AsideRequest {
+        request_id: Some("req-contract-aside-1".into()),
+        ..omitted
+    };
+    let json = wire(&carried);
+    assert_eq!(json["request_id"], "req-contract-aside-1");
+    assert_eq!(json["session_id"], "s1");
 }
