@@ -1,50 +1,20 @@
 """truncate_tool_result hook — 截断过长的 tool result。
 
 超过 MAX_TRUNCATE_LENGTH (50000) 时，前后各保留 KEEP_HEAD_LENGTH (100)
-和 KEEP_TAIL_LENGTH (100) 字符，中间截断标记包含原始长度和临时文件路径。
-原始完整结果写入持久化临时文件，agent 可通过 Read 工具查看。
+和 KEEP_TAIL_LENGTH (100) 字符，中间截断标记包含原始长度和溢写文件路径。
+原始完整结果写入持久化溢写文件（落盘契约见 `wing.spill`：目录 / 命名 / 字节上限 /
+失败降级），agent 可通过 Read 工具查看。
 
 对所有 tool_name 都生效（不限于 Bash）。
 """
 
-import tempfile
-from pathlib import Path
-
 from wing.common.truncate import head_tail_marker
 from wing.hooks import HookRegistry, hooks
+from wing.spill import SpillWriter, spill_dir
 
 MAX_TRUNCATE_LENGTH = 50000
 KEEP_HEAD_LENGTH = 100
 KEEP_TAIL_LENGTH = 100
-
-
-def _ensure_tmp_dir() -> Path:
-    """Resolve and create the temp directory for truncated results.
-
-    Uses ``get_wing_home()`` lazily so WING_HOME env is respected
-    even if it's set after module import.
-    """
-    from wing.config import get_wing_home
-
-    tmp_dir = get_wing_home() / "tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    return tmp_dir
-
-
-def _save_full_result(result: str) -> Path:
-    """将完整结果写入持久化临时文件，返回文件路径。"""
-    tmp_dir = _ensure_tmp_dir()
-    # 使用 NamedTemporaryFile 在指定目录下创建，delete=False 保证持久化
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        suffix=".txt",
-        prefix="wing_truncated_",
-        dir=str(tmp_dir),
-        delete=False,
-        encoding="utf-8",
-    ) as f:
-        f.write(result)
-        return Path(f.name)
 
 
 @hooks.on("after_tool_call")
@@ -54,19 +24,24 @@ def truncate_tool_result(result: str | None, **ctx) -> str | None:
     None 或空字符串 → 返回 None（不修改）
     MAX_TRUNCATE_LENGTH 字符以内 → 返回 None（不修改）
     超过阈值 → 前后各保留 KEEP_HEAD_LENGTH / KEEP_TAIL_LENGTH 字符，截断标记包含
-    原始长度和临时文件路径
+    原始长度和溢写文件路径
     """
     if not result or len(result) <= MAX_TRUNCATE_LENGTH:
         return None
 
-    # 保存完整结果到持久化临时文件
-    full_path = _save_full_result(result)
+    # 落盘走 `wing.spill` 的契约（目录 / 命名 / 上限 / 失败降级都只有那一份）。
+    # `get_wing_home()` 在调用时现取，所以 WING_HOME 在 import 之后再设置也照样生效。
+    from wing.config import get_wing_home
+
+    spill = SpillWriter(spill_dir(get_wing_home()))
+    spill.write(result)
+    spill.close()
 
     return head_tail_marker(
         result,
         keep_head=KEEP_HEAD_LENGTH,
         keep_tail=KEEP_TAIL_LENGTH,
-        note=f"full result saved to: {full_path}. Use Read tool to view it.",
+        note=spill.note(),
     )
 
 

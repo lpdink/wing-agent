@@ -20,11 +20,11 @@ from dataclasses import dataclass, replace
 from functools import partial
 
 from wing.common.logger import log
-from wing.common.truncate import truncate_with_spill
 from wing.config import get_config, get_wing_home
 from wing.event import ToolExecutionTiming
 from wing.hooks import hooks
 from wing.schema import MediaRef, Message, Tool, ToolCall, ToolError, ToolOutput
+from wing.spill import truncate_with_spill
 from wing.telemetry.errors import record_error
 
 from .event_sink import AgentEventSink
@@ -361,8 +361,8 @@ class ToolExecutor:
 def _maybe_truncate(result: str) -> str:
     """Truncate tool result if it exceeds configured threshold.
 
-    Full result is saved to a temp file so the agent can read it
-    back via the Read tool if needed.
+    Full result is spilled to a file (see ``wing.spill``) so the agent can read
+    it back via the Read tool if needed.
     """
     cfg = get_config().tool_result_truncate
     if cfg.max_length is None or cfg.max_length < 0:
@@ -371,5 +371,5 @@ def _maybe_truncate(result: str) -> str:
         result,
         max_length=cfg.max_length,
         keep_chars=cfg.keep_chars,
-        tmp_dir=get_wing_home() / "tmp",
+        wing_home=get_wing_home(),
     )

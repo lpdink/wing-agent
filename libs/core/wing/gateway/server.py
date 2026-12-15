@@ -37,6 +37,7 @@ from wing.config import (
     ConfigProblem,
     GatewayConfig,
     ProblemKind,
+    get_wing_home,
     load_config,
 )
 from wing.config.boot import BootFailure, BootResult, boot_config
@@ -239,7 +240,7 @@ class GatewayServer:
             self._send_session_list_frame,
         )
         # 后台周期任务宿主（job 清单见 wing.background.install_background_jobs：空闲
-        # 会话逐出 / 过期会话自动归档 / 用量目录回填）。interval 在
+        # 会话逐出 / 过期会话自动归档 / 用量目录回填 / 溢写文件保留期）。interval 在
         # **进入正常模式**时读取一次——config 热重载不改变已注册 job 的间隔；
         # 阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
         # setup mode 下没有 reaper 可 attach，job 也不注册。
@@ -357,7 +358,12 @@ class GatewayServer:
         # 这里必须直调 runtime.wake.start()，不能写 self._start_wake()：后者在
         # setup mode 下**早返回**，而模式标志要到本函数尾部才翻转。
         def _start_background_jobs() -> None:
-            install_background_jobs(self._background, config=config, runtime=runtime)
+            install_background_jobs(
+                self._background,
+                config=config,
+                runtime=runtime,
+                wing_home=get_wing_home(),
+            )
             if self._background_requested:
                 runtime.reaper.attach()
                 self._background.start()

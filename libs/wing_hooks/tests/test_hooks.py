@@ -122,7 +122,7 @@ class TestTruncateToolResult:
         assert "truncated" in result
 
     def test_truncation_marker_contains_info_and_file_path(self):
-        """Truncation marker includes original length and temp file path."""
+        """Truncation marker includes original length and spill file path."""
         from wing_hooks.truncate_tool_result import register_truncate_tool_result
 
         registry = HookRegistry()
@@ -135,10 +135,13 @@ class TestTruncateToolResult:
         assert "full result saved to" in result
         assert "Read tool" in result
 
-    def test_full_result_saved_to_temp_file(self):
-        """Full result is saved to a persistent temp file."""
+    def test_full_result_saved_to_spill_file(self):
+        """Full result is saved to a persistent spill file (the shared spill contract)."""
         import re
+        from pathlib import Path
 
+        from wing.config import get_wing_home
+        from wing.spill import spill_dir
         from wing_hooks.truncate_tool_result import register_truncate_tool_result
 
         registry = HookRegistry()
@@ -149,14 +152,14 @@ class TestTruncateToolResult:
 
         match = re.search(r"full result saved to: (.+?\.txt)", result)
         assert match is not None
-        file_path = match.group(1)
+        file_path = Path(match.group(1))
 
-        from pathlib import Path
+        # 落盘目录与命名来自 `wing.spill` 的同一份契约（不是 hook 自己拼的字面量）。
+        assert file_path.parent == spill_dir(get_wing_home())
+        assert file_path.name.startswith("wing_truncated_")
+        assert file_path.read_text(encoding="utf-8") == long_result
 
-        saved_content = Path(file_path).read_text(encoding="utf-8")
-        assert saved_content == long_result
-
-        Path(file_path).unlink()
+        file_path.unlink()
 
     def test_none_result_not_truncated(self):
         """None result 不截断"""

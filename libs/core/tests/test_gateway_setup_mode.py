@@ -473,6 +473,7 @@ class TestEnterOperational:
                 "session-archive",
                 "session-catalog",
                 "db-reclaim",
+                "spill-retention",
             }
             # hooks 已加载（WingRuntime 构造的一部分）+ 后台任务在跑（lifespan 已请求）。
             assert server._background.running is True
