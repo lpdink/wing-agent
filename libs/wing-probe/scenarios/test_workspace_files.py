@@ -52,6 +52,7 @@ async def test_workspace_file_api(probe: Probe) -> None:
     (base / "alpha.md").write_text("# alpha", encoding="utf-8")
     (base / "zebra.txt").write_text("z-last", encoding="utf-8")
     (base / "evil.html").write_text("<script>alert(1)</script>", encoding="utf-8")
+    os.symlink("adir", base / "a-dir-link")
     os.symlink("alpha.md", base / "link.md")
     os.symlink("missing.md", base / "dangling.md")
 
@@ -69,10 +70,11 @@ async def test_workspace_file_api(probe: Probe) -> None:
         "GET", "/api/workspace/list", params={"path": str(base)}
     )
     assert listing["path"] == str(base)
-    assert listing["total"] == 6
+    assert listing["total"] == 7
     assert listing["next_offset"] is None
     assert [(e["name"], e["type"]) for e in listing["entries"]] == [
         ("adir", "dir"),
+        ("a-dir-link", "symlink"),
         ("alpha.md", "file"),
         ("dangling.md", "symlink"),
         ("evil.html", "file"),
@@ -95,18 +97,21 @@ async def test_workspace_file_api(probe: Probe) -> None:
     assert entries["dangling.md"]["broken"] is True
 
     # ── ③ list：分页窗口拼起来 == 全量（翻页稳定性） ────────────
-    windows: list[list[str]] = []
-    offset = 0
+    windows: list[dict[str, object]] = []
+    offset: int | None = 0
     while offset is not None:
         page = await http.request(
             "GET",
             "/api/workspace/list",
             params={"path": str(base), "offset": str(offset), "limit": "2"},
         )
-        assert page["total"] == 6
-        windows.extend(e["name"] for e in page["entries"])
+        assert page["total"] == listing["total"]
+        assert page["next_offset"] == (
+            offset + 2 if offset + 2 < listing["total"] else None
+        )
+        windows.extend(page["entries"])
         offset = page["next_offset"]
-    assert windows == [e["name"] for e in listing["entries"]]
+    assert windows == listing["entries"]
 
     # ── ④ stat：元数据 + 统一 404 形状 ─────────────────────────
     stat = await http.request(

@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import contextlib
 import os
+import stat
 from collections.abc import Generator, Iterator
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
@@ -186,6 +188,14 @@ class TestListDir:
         assert listing.total == 7
         assert listing.next_offset is None
 
+    def test_casefold_tie_uses_original_name(self) -> None:
+        names = ("straße.md", "STRASSE.md")
+        candidates = [service._Candidate(name, stat.S_IFREG, 0, 0.0) for name in names]
+        assert [c.name for c in sorted(candidates, key=service._sort_key)] == [
+            "STRASSE.md",
+            "straße.md",
+        ]
+
     def test_entry_metadata(self, tree: Path) -> None:
         by_name = {e.name: e for e in service.list_dir(str(tree)).entries}
         zebra = by_name["zebra.txt"]
@@ -218,11 +228,92 @@ class TestListDir:
         assert [e.name for e in last.entries] == ["zebra.txt"]
         assert last.next_offset is None
 
-    def test_offset_beyond_total_is_empty(self, tree: Path) -> None:
-        listing = service.list_dir(str(tree), offset=99, limit=10)
-        assert listing.entries == ()
-        assert listing.total == 7
-        assert listing.next_offset is None
+    @pytest.mark.parametrize("offset", [1, 4, 10**30])
+    def test_only_describes_entries_in_page(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int
+    ) -> None:
+        (tmp_path / "a.txt").touch()
+        (tmp_path / "b.txt").touch()
+        (tmp_path / "c").symlink_to("b.txt")
+        (tmp_path / "d").symlink_to("missing")
+        guess_mime = Mock(wraps=service._guess_mime)
+        symlink_target = Mock(wraps=service._symlink_target)
+        monkeypatch.setattr(service, "_guess_mime", guess_mime)
+        monkeypatch.setattr(service, "_symlink_target", symlink_target)
+
+        listing = service.list_dir(str(tmp_path), offset=offset, limit=2)
+
+        assert listing.total == 4
+        if offset == 1:
+            assert [e.name for e in listing.entries] == ["b.txt", "c"]
+            assert listing.next_offset == 3
+            guess_mime.assert_called_once_with("b.txt")
+            symlink_target.assert_called_once_with(str(tmp_path / "c"))
+        else:
+            assert listing.entries == ()
+            assert listing.next_offset is None
+            guess_mime.assert_not_called()
+            symlink_target.assert_not_called()
+
+    def test_lstat_failure_does_not_take_a_page_slot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
+            (tmp_path / name).touch()
+        lstat = os.lstat
+
+        def lstat_with_missing_entry(path: str) -> os.stat_result:
+            if path == str(tmp_path / "b.txt"):
+                raise FileNotFoundError(path)
+            return lstat(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "lstat", lstat_with_missing_entry)
+            listing = service.list_dir(str(tmp_path), limit=2)
+        assert [e.name for e in listing.entries] == ["a.txt", "c.txt"]
+        assert listing.total == 3
+        assert listing.next_offset == 2
+
+    @pytest.mark.parametrize(
+        ("error", "status", "detail"),
+        [
+            (FileNotFoundError, 404, "directory not found"),
+            (NotADirectoryError, 400, "not a directory"),
+            (PermissionError, 403, "permission denied"),
+            (OSError, 400, "cannot list directory"),
+        ],
+    )
+    def test_scan_iteration_failure_closes_scanner(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        error: type[OSError],
+        status: int,
+        detail: str,
+    ) -> None:
+        (tmp_path / "first.txt").touch()
+        scanner = os.scandir(tmp_path)
+        closed = False
+
+        def entries() -> Iterator[os.DirEntry[str]]:
+            yield next(scanner)
+            raise error
+
+        @contextlib.contextmanager
+        def scan_with_error(path: str) -> Generator[Iterator[os.DirEntry[str]]]:
+            nonlocal closed
+            try:
+                yield entries()
+            finally:
+                scanner.close()
+                closed = True
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", scan_with_error)
+            with pytest.raises(service.WorkspaceError) as exc:
+                service.list_dir(str(tmp_path), limit=1)
+        assert (exc.value.status, exc.value.detail) == (status, f"{detail}: {tmp_path}")
+        assert closed
 
     def test_path_echo_is_normalized(self, tree: Path) -> None:
         listing = service.list_dir(str(tree / "bdir" / ".."))
