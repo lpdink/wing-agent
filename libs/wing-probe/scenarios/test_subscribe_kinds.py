@@ -18,9 +18,10 @@
 from __future__ import annotations
 
 import pytest
-from wing_probe import Driver, DriverHttpError, Probe, Turn
+from wing_probe import Driver, DriverHttpError, Probe, ScriptedHTTPError, Turn
 
 NARROW_MODEL = "probe/subscribe-kinds-narrow"
+STDIO_FAILURE_MODEL = "probe/subscribe-kinds-stdio-failure"
 EMPTY_MODEL = "probe/subscribe-kinds-empty"
 UNKNOWN_KIND_MODEL = "probe/subscribe-kinds-unknown"
 
@@ -64,6 +65,44 @@ async def test_kinds_whitelist_narrows_the_live_stream(probe: Probe) -> None:
         # 对照：全量订阅者（场景 driver 自己的连接）这一轮什么都收到了。
         assert session.watch.events("reasoning")
         assert session.watch.events("text")
+    finally:
+        await other.close()
+
+
+@pytest.mark.probe_env(models=[STDIO_FAILURE_MODEL])
+@pytest.mark.asyncio
+async def test_stdio_whitelist_preserves_failure_diagnostics(probe: Probe) -> None:
+    """Route a provider failure through the text/JSON stdio subscription."""
+    diagnostic = "scripted upstream failure"
+    probe.register(
+        STDIO_FAILURE_MODEL,
+        Turn.of(text="previous turn"),
+        Turn.of(http_error=ScriptedHTTPError(400, diagnostic)),
+    )
+    session = await probe.session(model=STDIO_FAILURE_MODEL)
+    await session.chat("seed history")
+    await session.watch.expect("done")
+
+    other = await Driver.connect(probe.env)
+    try:
+        joined = await other.attach(session.session_id, subscribe=False)
+        await subscribe_raw(
+            other,
+            session.session_id,
+            replay=False,
+            kinds=["turn_started", "error", "done", "interrupted", "turn_result"],
+        )
+
+        await session.send("fail this turn")
+        await joined.watch.expect("turn_started")
+        result = await joined.watch.expect("turn_result")
+        assert result.data["is_error"] is True
+        assert result.data["subtype"] == "error_during_execution"
+        assert any(diagnostic in error for error in result.data["errors"])
+        error = await joined.watch.expect("error")
+        assert diagnostic in error.data["message"]
+        await joined.watch.expect("done")
+        joined.watch.assert_never("sync_session")
     finally:
         await other.close()
 

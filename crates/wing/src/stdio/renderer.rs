@@ -16,6 +16,26 @@ use crate::stdio::ndjson::{
 use crate::stdio::stdout::StdoutSink;
 use crate::stdio::stream::StreamState;
 
+pub(super) fn live_kinds(format: &OutputFormat, partial: bool) -> Vec<&'static str> {
+    let mut kinds = vec![
+        "turn_started",
+        "error",
+        "done",
+        "interrupted",
+        "turn_result",
+    ];
+    match format {
+        OutputFormat::Text | OutputFormat::Json => {}
+        OutputFormat::StreamJson => {
+            kinds.extend(["session_init", "assistant_turn", "tool_result_turn"]);
+            if partial {
+                kinds.extend(["text", "reasoning", "tool_call_stream"]);
+            }
+        }
+    }
+    kinds
+}
+
 /// Renders WingEvents to stdout in the specified format.
 pub struct StdioRenderer {
     format: OutputFormat,
@@ -748,6 +768,22 @@ mod tests {
         streaming_renderer as setup_streaming, turn_result, turn_started,
     };
     use serde_json::json;
+
+    #[test]
+    fn partial_messages_do_not_widen_text_or_json_subscriptions() {
+        for format in [OutputFormat::Text, OutputFormat::Json] {
+            assert_eq!(
+                live_kinds(&format, true),
+                [
+                    "turn_started",
+                    "error",
+                    "done",
+                    "interrupted",
+                    "turn_result"
+                ]
+            );
+        }
+    }
 
     #[test]
     fn text_mode_prints_the_final_text_and_exits_zero() {

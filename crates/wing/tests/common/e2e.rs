@@ -234,12 +234,34 @@ pub async fn upgrade_websocket(
 }
 
 pub async fn send_json(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> {
+    send_json_with_status(stream, "200 OK", payload).await
+}
+
+pub async fn send_json_with_status(
+    stream: &mut TcpStream,
+    status: &str,
+    payload: &str,
+) -> std::io::Result<()> {
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
         payload.len(),
     );
     stream.write_all(response.as_bytes()).await
+}
+
+pub fn assert_live_subscription(requests: &[Vec<u8>], session_id: &str, kinds: &[&str]) {
+    assert_eq!(requests.len(), 1, "expected exactly one subscription");
+    let body: serde_json::Value = serde_json::from_slice(&requests[0]).unwrap();
+    assert_eq!(body["session_id"], session_id, "{body}");
+    assert_eq!(body["replay"], false, "{body}");
+
+    let mut actual: Vec<String> = serde_json::from_value(body["kinds"].clone())
+        .unwrap_or_else(|err| panic!("invalid subscription kinds in {body}: {err}"));
+    let mut expected = kinds.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
 pub async fn send_connected(

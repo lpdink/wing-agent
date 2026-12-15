@@ -29,11 +29,21 @@ use tokio_tungstenite::tungstenite::Message;
 mod common;
 
 use common::e2e::{
-    is_websocket_upgrade, read_request, request_path, send_connected, send_json,
-    start_fake_gateway, upgrade_websocket, wing_command,
+    assert_live_subscription, is_websocket_upgrade, read_request, request_path, send_connected,
+    send_json, start_fake_gateway, upgrade_websocket, wing_command,
 };
 
 const SESSION_ID: &str = "20260101-000000-resident";
+const STREAM_KINDS: &[&str] = &[
+    "turn_started",
+    "error",
+    "done",
+    "interrupted",
+    "turn_result",
+    "session_init",
+    "assistant_turn",
+    "tool_result_turn",
+];
 
 /// 单条 stdout 帧 / 进程退出的等待上限（远小于 CI 超时，失败时快速失败）。
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -81,6 +91,7 @@ struct FakeGateway {
     scenario: Scenario,
     /// 每条 `POST /api/session/send` 的正文（按到达顺序）。
     sends: Mutex<Vec<String>>,
+    subscriptions: Mutex<Vec<Vec<u8>>>,
     /// interrupt 请求计数。
     interrupts: AtomicUsize,
     /// HTTP → WS 的通知口（WS 升级后由 WS 任务取走）。
@@ -146,6 +157,10 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
             "/api/session/create" => format!(
                 r#"{{"session_id":"{SESSION_ID}","template_name":"default","workspace":null,"backend":"memory"}}"#
             ),
+            "/api/session/subscribe" => {
+                gateway.subscriptions.lock().unwrap().push(body);
+                r#"{"ok":true}"#.to_string()
+            }
             "/api/session/send" => {
                 let content = serde_json::from_slice::<Value>(&body)
                     .ok()
@@ -601,6 +616,7 @@ async fn start_gateway(scenario: Scenario, tag: &str) -> (PathBuf, Arc<FakeGatew
     let gateway = Arc::new(FakeGateway {
         scenario,
         sends: Mutex::new(Vec::new()),
+        subscriptions: Mutex::default(),
         interrupts: AtomicUsize::new(0),
         notify: Mutex::new(Some(notify_tx)),
         events: Mutex::new(Some(notify_rx)),
@@ -647,6 +663,11 @@ async fn resident_serves_multiple_turns_and_exits_on_eof() {
     wing.close_stdin();
     wing.expect_exit(0).await;
     cleanup(&home);
+    assert_live_subscription(
+        &gateway.subscriptions.lock().unwrap(),
+        SESSION_ID,
+        STREAM_KINDS,
+    );
 }
 
 /// b) EOF 落在轮中：等该轮终态后才退出，迟到的 result 仍然产出。
@@ -842,7 +863,7 @@ async fn resident_with_cli_prompt_keeps_serving_stdin_turns() {
 /// 拼接等于工具入参、快照之后不再有流式帧。
 #[tokio::test]
 async fn resident_streams_partial_messages_when_flagged() {
-    let (home, _gateway, _port) = start_gateway(Scenario::StreamingTurn, "streaming-on").await;
+    let (home, gateway, _port) = start_gateway(Scenario::StreamingTurn, "streaming-on").await;
     let mut wing = WingProcess::spawn_with(&home, &["--include-partial-messages"]).await;
 
     wing.write_line(&user_frame("go")).await;
@@ -982,6 +1003,9 @@ async fn resident_streams_partial_messages_when_flagged() {
     wing.close_stdin();
     wing.expect_exit(0).await;
     cleanup(&home);
+    let mut kinds = STREAM_KINDS.to_vec();
+    kinds.extend(["text", "reasoning", "tool_call_stream"]);
+    assert_live_subscription(&gateway.subscriptions.lock().unwrap(), SESSION_ID, &kinds);
 }
 
 /// 不带 flag：同一条流式轮次零 `stream_event` 帧，快照 id 保持既有形状

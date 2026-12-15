@@ -749,8 +749,8 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         resp.session_id
     };
 
-    // HTTP subscribe.
-    http.subscribe(&session_id, &client_id)
+    let kinds = renderer::live_kinds(&args.output_format, args.include_partial_messages);
+    http.subscribe_live_kinds(&session_id, &client_id, &kinds)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to subscribe to session: {e}"))?;
 
