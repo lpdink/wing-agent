@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from wing.common.fs import atomic_write_bytes, atomic_write_text
+from wing.common.fs import OutOfSpaceError, atomic_write_bytes, atomic_write_text
 from wing.store import FileSessionStore
 
 
@@ -106,6 +106,79 @@ class TestFailureCleanup:
 
         assert target.read_bytes() == b"original"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["blob.bin"]
+
+
+class TestOutOfSpace:
+    """写不进去（ENOSPC / EDQUOT）翻成 OutOfSpaceError；别的 OSError 不翻。
+
+    这一处翻译覆盖所有原子写的调用方（metadata / config / media / runtime…）：
+    网关边界据此回 507 `error="disk_full"`，客户端读得出「重试不会好」。
+    """
+
+    @pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
+    def test_out_of_space_is_translated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+    ):
+        target = tmp_path / "metadata.json"
+        target.write_text("original", encoding="utf-8")
+
+        def boom(src, dst):
+            raise OSError(code, os.strerror(code))
+
+        monkeypatch.setattr(os, "replace", boom)
+
+        with pytest.raises(OutOfSpaceError) as caught:
+            atomic_write_text(target, "half-written")
+
+        exc = caught.value
+        assert exc.errno == code
+        assert exc.strerror == os.strerror(code)
+        # filename 是**目标**路径：tmp 紧接着被 _discard_tmp 删掉，报 tmp 名
+        # 等于让用户去看一个已经不存在的文件（事故日志里就是 tmp.<pid>.<tid>）。
+        assert exc.filename == str(target)
+        assert ".tmp." not in str(exc.filename)
+        # 失败路径的其它语义逐字不变：目标原样不动、tmp 不残留。
+        assert target.read_text(encoding="utf-8") == "original"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["metadata.json"]
+
+    def test_bytes_fsync_out_of_space_is_translated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """写在 fsync 处失败（不只 replace）：同一个翻译、同一份清理。"""
+        target = tmp_path / "blob.bin"
+        target.write_bytes(b"original")
+
+        def boom(_fd):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(os, "fsync", boom)
+
+        with pytest.raises(OutOfSpaceError) as caught:
+            atomic_write_bytes(target, b"half-written")
+
+        assert caught.value.filename == str(target)
+        assert target.read_bytes() == b"original"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["blob.bin"]
+
+    def test_other_oserror_is_not_translated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """别的问题不冒充磁盘满（EACCES 也不是 507），tmp 照样丢弃。"""
+        target = tmp_path / "config.yaml"
+        target.write_text("original", encoding="utf-8")
+
+        def boom(src, dst):
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(dst))
+
+        monkeypatch.setattr(os, "replace", boom)
+
+        with pytest.raises(OSError) as caught:
+            atomic_write_text(target, "half-written")
+
+        assert not isinstance(caught.value, OutOfSpaceError)
+        assert caught.value.errno == errno.EACCES
+        assert target.read_text(encoding="utf-8") == "original"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yaml"]
 
 
 class TestModePreservation:

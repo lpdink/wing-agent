@@ -18,7 +18,12 @@ _KINDS = {
         }
     ),
     "worker": frozenset({"undead", "died", "turn_crash"}),
-    "store": frozenset({"write_uncertain", "sealed_drop", "aux_corrupt"}),
+    # no_space：store 的写路径写不进去（磁盘满 / 配额用尽，ENOSPC / EDQUOT）。
+    # 与 write_uncertain 相邻的同一个组件：事故里前者是 11（回滚失败的账），
+    # 这个数的是「有多少次写入因为磁盘满被打回」——请求路径上的那部分另有
+    # wing_http_requests_total{status="507"} 直读，这个计数器覆盖没有 HTTP
+    # 请求在飞的写（后台 turn / 落盘收尾）。
+    "store": frozenset({"write_uncertain", "sealed_drop", "aux_corrupt", "no_space"}),
     "db": frozenset({"degraded", "busy", "write_failed", "reclaim_failed"}),
     "wake": frozenset({"write_lost", "dispatch_failed"}),
     "ws": frozenset({"invalid_frame", "frame_oversized"}),

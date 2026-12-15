@@ -84,6 +84,15 @@ impl ApiClientError {
     pub fn is_wake_cycle(&self) -> bool {
         self.api_error_is(409, "wake_cycle")
     }
+
+    /// 磁盘写满 / 配额用尽（507 + 结构化 `error="disk_full"`）。
+    ///
+    /// 与「可重试的 5xx」互补：这一类**重试不会成功**（磁盘不会自己空出来），
+    /// 调用方应停手并叫人腾空间，而不是按 3 秒一轮空转。`detail` 里是失败的目标
+    /// 路径与 OS 文案。
+    pub fn is_disk_full(&self) -> bool {
+        self.api_error_is(507, "disk_full")
+    }
 }
 
 /// 从 reqwest::Response 中提取 ApiClientError::Api。
@@ -183,5 +192,19 @@ mod tests {
         assert!(!api_err_with_body(409, "conflict").is_wake_cycle());
         assert!(!api_err_with_body(400, "wake_cycle").is_wake_cycle());
         assert!(!ApiClientError::Connection("reset".into()).is_wake_cycle());
+    }
+
+    #[test]
+    fn is_disk_full_requires_507_and_the_error_code() {
+        // 真信号：507 + error=disk_full（网关把写路径的 ENOSPC / EDQUOT 翻成它）。
+        assert!(api_err_with_body(507, "disk_full").is_disk_full());
+        // 没有结构化 body 就无从判定（不猜 detail 文案）——这正是事故里的形状：
+        // 裸 500 的纯文本 "Internal Server Error" 解析不出 ErrorResponse。
+        assert!(!api_err(507).is_disk_full());
+        assert!(!api_err(500).is_disk_full());
+        // 别的状态码 / 别的 error 码都不算（503 属于 setup_mode）。
+        assert!(!api_err_with_body(503, "disk_full").is_disk_full());
+        assert!(!api_err_with_body(507, "internal_error").is_disk_full());
+        assert!(!ApiClientError::Connection("reset".into()).is_disk_full());
     }
 }

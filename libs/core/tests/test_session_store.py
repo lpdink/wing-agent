@@ -324,6 +324,44 @@ class TestFileLogStreaming:
         log.append([{"content": "later"}])
         assert [record["content"] for record in log.iter_all()] == ["keep", "later"]
 
+    def test_out_of_space_append_is_translated(self, tmp_path, monkeypatch):
+        """写满磁盘：回滚成功 → OutOfSpaceError（网关回 507 disk_full）。
+
+        与 `test_failed_fsync_rolls_back_whole_append` 同一个失败点，只是 errno 是
+        ENOSPC：回滚把盘上那份半批截掉之后，剩下的失败面说的是「写不进去」而不是
+        可重试的瞬时抖动。`filename` 是 history 的**目标**路径。
+        """
+        import errno
+        import os
+
+        from wing.common.fs import OutOfSpaceError
+        from wing.store.file import FileMessageLog
+
+        log = FileMessageLog(tmp_path)
+        log.append([{"role": "user", "content": "keep"}])
+        before = (tmp_path / "history.jsonl").read_bytes()
+
+        fsync = os.fsync
+
+        def fail_fsync(fd):
+            # 只在盘上真的多出字节时失败——回滚那一次 fsync 因此能成功。
+            if os.fstat(fd).st_size > len(before):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            fsync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", fail_fsync)
+            with pytest.raises(OutOfSpaceError) as caught:
+                log.append([{"content": "first"}, {"content": "second"}])
+
+        assert caught.value.errno == errno.ENOSPC
+        assert caught.value.filename == str(tmp_path / "history.jsonl")
+        # 半批已回滚，尾部边界已清（不是 HistoryWriteUncertain 那条"结果未知"的路）
+        assert (tmp_path / "history.jsonl").read_bytes() == before
+        assert not log.requires_recovery()
+        log.append([{"content": "later"}])
+        assert [r["content"] for r in log.iter_all()] == ["keep", "later"]
+
     def test_uncertain_append_limits_shared_reads_until_retry(
         self, tmp_path, monkeypatch
     ):

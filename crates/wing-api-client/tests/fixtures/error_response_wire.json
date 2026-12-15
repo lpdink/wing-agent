@@ -1,0 +1,3 @@
+{
+  "error_response": "{\"error\":\"disk_full\",\"detail\":\"/home/wing/.wing/core/sessions/20260102-030405-a1b2c3d4/metadata.json \u5199\u4e0d\u8fdb\u53bb\uff08No space left on device\uff09\uff1a\u78c1\u76d8\u5df2\u6ee1\u6216\u914d\u989d\u7528\u5c3d\uff0c\u817e\u51fa\u7a7a\u95f4\u540e\u91cd\u8bd5\"}"
+}

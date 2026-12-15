@@ -10,6 +10,7 @@ mock 掉 runtime 就只剩 route 的胶水，证明不了这件事。
 
 from __future__ import annotations
 
+import errno
 import json
 import re
 from datetime import datetime
@@ -3107,6 +3108,53 @@ class TestSendRouteErrorMapping:
             "/api/session/send", json={"session_id": "sid-1", "content": "hi"}
         )
         assert resp.status_code == 404, resp.text
+
+
+class TestDiskFullErrorShape:
+    """写路径写满磁盘：507 + 结构化 `error="disk_full"`，不是纯文本 500。
+
+    事故形状（12-15 15:15–15:27）：`_save_metadata` 的 ENOSPC 没被任何处理器接住，
+    Starlette 的 ServerErrorMiddleware 吐 `text/plain "Internal Server Error"`——
+    Rust 侧 `extract_api_error` 解析不出 `ErrorResponse`（`body: None`），
+    `is_*()` 全 False，调用方只能按 5xx 的默认可重试语义空转。
+    """
+
+    def test_disk_full_is_structured_507(self, client, mock_runtime):
+        from wing.common.fs import OutOfSpaceError
+
+        target = "/home/wing/.wing/core/sessions/sid-1/metadata.json"
+
+        def boom(**_kwargs):
+            raise OutOfSpaceError.from_os_error(
+                OSError(errno.ENOSPC, "No space left on device"), target
+            )
+
+        mock_runtime.post = boom
+        resp = client.post(
+            "/api/session/send", json={"session_id": "sid-1", "content": "hi"}
+        )
+
+        assert resp.status_code == 507, resp.text
+        assert resp.headers["content-type"].startswith("application/json")
+        body = resp.json()
+        assert body["error"] == "disk_full"
+        # detail 点名失败的**目标**路径（不是 tmp 名）+ OS 文案：人话，可行动。
+        assert target in body["detail"], body["detail"]
+        assert "No space left on device" in body["detail"], body["detail"]
+        # 形状是 ErrorResponse：没有 session_id / uuid 这种 null 键漏出来。
+        assert set(body) == {"error", "detail"}
+
+    def test_other_oserror_is_not_relabelled_as_disk_full(self, client, mock_runtime):
+        """只翻「写不进去」：别的 OSError 依旧是 500 带栈，不冒充 507。
+
+        失败路径的可见性：把它说成 507 会让调用方去腾磁盘（白忙），
+        而真正的原因（权限 / EIO）只在日志栈里。
+        """
+        mock_runtime.post = AsyncMock(side_effect=PermissionError("denied"))
+        with pytest.raises(PermissionError):
+            client.post(
+                "/api/session/send", json={"session_id": "sid-1", "content": "hi"}
+            )
 
 
 def test_the_test_client_runs_on_httpx2() -> None:

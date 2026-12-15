@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -23,6 +25,7 @@ from _support import (
     wait_until_async,
 )
 from wing.background import BackgroundScheduler
+from wing.common.fs import OutOfSpaceError
 from wing.context import CompactionAborted, Compactor
 from wing.db import Database
 from wing.event import EventTarget, NoticeEvent, TurnResultEvent, WingEvent
@@ -445,6 +448,53 @@ def test_store_metrics_use_committed_utf8_bytes(tmp_path: Path, monkeypatch):
         _delta(before, 'wing_errors_total{component="store",kind="sealed_drop"}') == 2
     )
     assert _delta(before, "wing_store_append_seconds_count") == 1
+
+
+def test_store_no_space_writes_are_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """写满磁盘有计数器直读：store 的两条写路径（原子写 / history 追加）计同一个 kind。
+
+    事故里「12 分钟里有多少次写入因为磁盘满失败」只能靠日志与 HTTP 状态对账
+    （285 是 /metrics 的请求计数，日志对不上逐条）。加了这一个之后它是
+    ``wing_errors_total{component="store",kind="no_space"}``：与 write_uncertain
+    同一个组件，覆盖没有 HTTP 请求在飞的写（后台 turn / 落盘收尾）。kind 未注册
+    会被 ``record_error`` 静默忽略（只 WARN 一次），所以断言 delta 而不是「有这行」。
+    """
+    sid = "20260102-030405-a1b2c3d4"
+    store = FileSessionStore(tmp_path)
+    before = _samples()
+
+    def no_space(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    # ① metadata.json 的原子写（事故里 285 次 send 走的就是这条）
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", no_space)
+        with pytest.raises(OutOfSpaceError):
+            store.save_metadata(sid, SessionMetadata(workspace="/tmp/ws"))
+    assert _delta(before, 'wing_errors_total{component="store",kind="no_space"}') == 1
+
+    # ② history.jsonl 的追加（fsync 失败，回滚成功 → 同一种结论）
+    log = store.open_log(sid)
+    log.append([{"role": "user", "content": "keep"}])
+    keep_bytes = (tmp_path / sid / "history.jsonl").read_bytes()
+    before = _samples()
+
+    def fail_after_growth(fd: int) -> None:
+        # 只在盘上真的多出字节时失败：回滚那一次 fsync 因此仍能成功。
+        if os.fstat(fd).st_size > len(keep_bytes):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        fsync(fd)
+
+    fsync = os.fsync
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_after_growth)
+        with pytest.raises(OutOfSpaceError):
+            log.append([{"content": "next"}])
+    assert _delta(before, 'wing_errors_total{component="store",kind="no_space"}') == 1
+    # 盘上没有半批（回滚成功），计数器只记「写不进去」那一次。
+    assert (tmp_path / sid / "history.jsonl").read_bytes() == keep_bytes
 
 
 def test_db_failures_and_wake_write_loss(tmp_path: Path, monkeypatch):
