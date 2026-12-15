@@ -1,5 +1,5 @@
-# wing/background.py
-"""BackgroundScheduler — 进程内周期任务宿主。
+# wing/background/scheduler.py
+"""BackgroundScheduler —— 进程内周期任务宿主。
 
 单 asyncio task 顺序驱动多个周期 job。**不是真线程**：job 本身是 async 的
 （如逐出会话要 await provider client 关闭），线程只会把并发推到别处。
@@ -10,10 +10,8 @@
   - **生命周期显式**：start/stop 由进程宿主调用（gateway lifespan），
     不 start 就完全不跑——单测与嵌入式使用零副作用。
 
-现有 job：session 逐出（``SessionReaper``）、自动归档（``SessionArchiver``）、
-用量目录回填（``WingRuntime.backfill_session_catalog``）、wing.db 空间回收
-（``gateway.server._reclaim_db``）；将来的后台机制（dreaming 等）直接
-``add_job`` 复用同一宿主。
+本模块只有宿主，不含任何具体任务：每个任务自己声明名称 / 周期 / 首轮延迟 / 回调 /
+依赖（同级模块，清单见 :func:`wing.background.install_background_jobs`）。
 """
 
 from __future__ import annotations
@@ -21,10 +19,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
+from wing.background.job import JobCallback, PeriodicJob
 from wing.common.logger import log
 from wing.telemetry.registry import registry
 
@@ -44,9 +42,6 @@ _job_last_success = registry.gauge(
     ("job",),
 )
 
-JobCallback = Callable[[], Awaitable[Any] | None]
-"""周期 job 的形态：同步函数或协程函数（返回值忽略）。"""
-
 
 @dataclass
 class _Job:
@@ -62,7 +57,7 @@ class BackgroundScheduler:
     用法::
 
         scheduler = BackgroundScheduler()
-        scheduler.add_job("session-eviction", 300.0, reaper.sweep)
+        scheduler.add_job(PeriodicJob("example", 300.0, callback))
         scheduler.start()
         ...
         await scheduler.stop()
@@ -89,45 +84,50 @@ class BackgroundScheduler:
     def running(self) -> bool:
         return self._task is not None
 
-    def add_job(
-        self,
-        name: str,
-        interval_seconds: float,
-        callback: JobCallback,
-        *,
-        initial_delay_seconds: float | None = None,
-    ) -> None:
-        """注册周期 job（缺省首轮触发在 ``interval_seconds`` 之后）。
+    def add_job(self, job: PeriodicJob) -> None:
+        """注册周期任务（缺省首轮触发在 ``interval_seconds`` 之后）。
 
-        ``initial_delay_seconds`` 给定时改写**首轮**触发时刻（之后仍按
+        ``job.initial_delay_seconds`` 给定时改写**首轮**触发时刻（之后仍按
         ``interval_seconds`` 周期）——「启动过一会先跑一轮、之后按天运行」
         （如自动归档）靠它表达；``0`` = 下一个 tick 立即跑一轮。
 
         Raises:
             ValueError: 间隔非正、首轮延迟为负或名称重复
         """
-        interval = float(interval_seconds)
+        interval = float(job.interval_seconds)
         if interval <= 0:
-            raise ValueError(f"job '{name}': interval must be > 0, got {interval}")
-        if name in self._jobs:
-            raise ValueError(f"job '{name}' is already registered")
+            raise ValueError(f"job '{job.name}': interval must be > 0, got {interval}")
+        if job.name in self._jobs:
+            raise ValueError(f"job '{job.name}' is already registered")
         first_delay = (
-            interval if initial_delay_seconds is None else float(initial_delay_seconds)
+            interval
+            if job.initial_delay_seconds is None
+            else float(job.initial_delay_seconds)
         )
         if first_delay < 0:
             raise ValueError(
-                f"job '{name}': initial delay must be >= 0, got {first_delay}"
+                f"job '{job.name}': initial delay must be >= 0, got {first_delay}"
             )
-        self._jobs[name] = _Job(
-            name=name,
+        self._jobs[job.name] = _Job(
+            name=job.name,
             interval=interval,
-            callback=callback,
+            callback=job.callback,
             next_run=self._clock() + first_delay,
         )
         log.info(
-            f"Background job registered: {name} "
+            f"Background job registered: {job.name} "
             f"(every {interval:.1f}s, first in {first_delay:.1f}s)"
         )
+
+    def replace_job(self, job: PeriodicJob) -> None:
+        """装上一个任务声明（幂等：同名先摘再装 = replace）。
+
+        幂等性是语义的一部分：转入正常模式失败后的重试会拿到一个**新的** runtime
+        （同一份配置、新的 SessionManager），旧 job 若留着就会把回调绑在旧对象上——
+        名字相同，``jobs`` 里始终只有一个。
+        """
+        self.remove_job(job.name)
+        self.add_job(job)
 
     def remove_job(self, name: str) -> None:
         """注销 job（未知名称静默忽略）。"""

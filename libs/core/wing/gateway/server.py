@@ -27,7 +27,7 @@ from typing import Any, Literal
 from fastapi import WebSocket
 import uvicorn
 
-from wing.background import BackgroundScheduler
+from wing.background import BackgroundScheduler, install_background_jobs
 from wing.build_info import get_commit, resolve_version
 from wing.common.logger import log, setup_logger
 from wing.commands import register_prompt_commands
@@ -40,7 +40,6 @@ from wing.config import (
     load_config,
 )
 from wing.config.boot import BootFailure, BootResult, boot_config
-from wing.db import get_database
 from wing.event import ErrorEvent, LLMCallFinishedEvent, WingEvent, wire_dump
 from wing.event_bus import event_bus
 from wing.request_context import get_request_context
@@ -128,33 +127,6 @@ class _EventSender:
     pending_bytes: int = 0
     yield_at: float = 0.0
     recycling: bool = False
-
-
-# 用量目录回填的周期（秒）：首轮在启动后第一个 tick，之后每天一次（差集语义，幂等）。
-CATALOG_BACKFILL_INTERVAL_SECONDS = 86400.0
-
-#: wing.db 空间回收的巡检周期与首轮延迟（秒）。
-#: 每天一轮：门控（``RECLAIM_MIN_FREE_*``）只在真的攒出一大批空页时才命中，平时这
-#: 个 job 的载荷只是三条只读 PRAGMA。首轮排在启动后 15 s——避开开机第一波（会话
-#: 加载 / 列表订阅），那时 VACUUM 的秒级持锁最容易撞上正事。
-DB_RECLAIM_INTERVAL_SECONDS = 86400.0
-DB_RECLAIM_STARTUP_DELAY_SECONDS = 15.0
-
-
-async def _reclaim_db() -> None:
-    """``db-reclaim`` job 的载荷：整条回收路径（含懒打开）都在工作线程里跑。
-
-    取库与 VACUUM 都放进 ``to_thread``：``BackgroundScheduler`` 是**单 asyncio task
-    顺序驱动**，直接在循环线程上调它，连「库还没打开时的迁移重试」（最长 2 s 的
-    ``time.sleep``）都会冻在循环上。首跑会懒打开库并按需建出 schema——一个从没写过
-    一行数据的安装也会因此多出 ``core/wing.db``。
-
-    **注意这不能免除持锁**：``reclaim_free_pages`` 全程在门面锁内（连接跨线程共享），
-    VACUUM 持锁那几秒里事件循环线程上的 DB 访问（审计写入等）仍会等锁——见
-    ``Database.reclaim_free_pages`` 的边界说明。这里是「别让循环陪着 VACUUM 干等」，
-    不是「VACUUM 期间循环一定不卡」。
-    """
-    await asyncio.to_thread(lambda: get_database().reclaim_free_pages())
 
 
 def _check_port_available(host: str, port: int) -> bool:
@@ -266,7 +238,7 @@ class GatewayServer:
             lambda session_id: self.runtime.read_list_session(session_id),
             self._send_session_list_frame,
         )
-        # 后台周期任务宿主（job：空闲会话逐出 + 过期会话自动归档）。interval 在
+        # 后台周期任务宿主（有哪些 job 见 wing.background.build_background_jobs）。interval 在
         # **进入正常模式**时读取一次——config 热重载不改变已注册 job 的间隔；
         # 阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
         # setup mode 下没有 reaper 可 attach，job 也不注册。
@@ -326,7 +298,7 @@ class GatewayServer:
 
     def _enter_operational(self, config: Config | None = None) -> ReloadResult:
         """把网关推进正常模式（六步，**幂等**）：① 配置 ② 日志级别 ③ prompt commands
-        ④ 建 runtime ⑤ 逐出 job + 后台任务 ⑥ auth 锁死警告。
+        ④ 建 runtime ⑤ 装配后台周期任务 ⑥ auth 锁死警告。
 
         任一步失败 ⇒ **停在 setup mode**（``_runtime`` 与 ``_in_setup_mode`` 都不翻转），
         返回 ``ReloadResult(ok=False, items=[…])`` 如实报明细；文件**不回滚**——它是
@@ -379,14 +351,12 @@ class GatewayServer:
             return ReloadResult(ok=False, items=items)
         items.append(ReloadResultItem(name="runtime", ok=True))
 
-        # ⑤ 逐出 job + 归档 job + 后台任务（lifespan 的 startup 已跑过时补启；幂等）。
+        # ⑤ 后台周期任务（lifespan 的 startup 已跑过时补启；幂等）。装配只有这一处——
+        # 有哪些任务、各自的周期 / 首轮延迟 / 回调 / 依赖都在 wing.background 里。
         # 这里必须直调 runtime.wake.start()，不能写 self._start_wake()：后者在
         # setup mode 下**早返回**，而模式标志要到本函数尾部才翻转。
         def _start_background_jobs() -> None:
-            self._install_eviction_job(config, runtime)
-            self._install_archive_job(config, runtime)
-            self._install_catalog_job(runtime)
-            self._install_db_reclaim_job()
+            install_background_jobs(self._background, config=config, runtime=runtime)
             if self._background_requested:
                 runtime.reaper.attach()
                 self._background.start()
@@ -436,67 +406,6 @@ class GatewayServer:
             reason=BootFailure.INVALID,
             path=self._boot.path,
             endpoint=self._boot.endpoint,
-        )
-
-    def _install_eviction_job(self, config: Config, runtime: WingRuntime) -> None:
-        """注册空闲会话逐出 job（幂等：重复调用不会留下两个 job）。
-
-        先摘除同名 job 再注册：转入失败后的重试会拿到一个**新的** runtime
-        （同一份配置、新的 SessionManager），旧 job 若留着会把逐出器绑在旧
-        manager 上——remove + add 是这里的 replace 语义（名字相同，
-        ``jobs`` 里始终只有一个）。
-        """
-        self._background.remove_job("session-eviction")
-        self._background.add_job(
-            "session-eviction",
-            config.sessions.eviction.sweep_interval_seconds,
-            runtime.reap_idle_sessions,
-        )
-
-    def _install_archive_job(self, config: Config, runtime: WingRuntime) -> None:
-        """注册自动归档 job（幂等：同上，remove + add 即 replace）。
-
-        首轮扫描延迟 ``sessions.archive.startup_delay_seconds``（"启动过一会先
-        扫一轮"），之后按 ``sweep_interval_seconds`` 周期运行；阈值每个 sweep
-        现读配置（热重载即时生效）。
-        """
-        self._background.remove_job("session-archive")
-        self._background.add_job(
-            "session-archive",
-            config.sessions.archive.sweep_interval_seconds,
-            runtime.archive_stale_sessions,
-            initial_delay_seconds=config.sessions.archive.startup_delay_seconds,
-        )
-
-    def _install_catalog_job(self, runtime: WingRuntime) -> None:
-        """注册用量目录的回填 job（幂等：remove + add 即 replace）。
-
-        首轮在启动后第一个 tick 跑（``initial_delay_seconds=0``，不阻塞启动），此后
-        每天一轮：回填是差集语义（只补「磁盘上有、目录里没有」的会话），周期跑等同
-        一次自愈——运行期被拷进来的会话目录也能进目录。文件 I/O 在 ``to_thread``
-        里做，不占事件循环。
-        """
-        self._background.remove_job("session-catalog")
-        self._background.add_job(
-            "session-catalog",
-            CATALOG_BACKFILL_INTERVAL_SECONDS,
-            runtime.backfill_session_catalog,
-            initial_delay_seconds=0,
-        )
-
-    def _install_db_reclaim_job(self) -> None:
-        """注册 wing.db 空间回收 job（幂等：remove + add 即 replace）。
-
-        每天一轮、启动后 15 s 首跑；命中门控才真的 VACUUM（平时只是三条只读 PRAGMA）。
-        载荷是 :func:`_reclaim_db`——回收同步阻塞，必须在 ``to_thread`` 里跑（见那里的
-        说明：它保证的不是「循环不卡」，而是「循环不必陪着 VACUUM 干等」）。
-        """
-        self._background.remove_job("db-reclaim")
-        self._background.add_job(
-            "db-reclaim",
-            DB_RECLAIM_INTERVAL_SECONDS,
-            _reclaim_db,
-            initial_delay_seconds=DB_RECLAIM_STARTUP_DELAY_SECONDS,
         )
 
     @property

@@ -1,6 +1,6 @@
 """tests/test_db_maintenance.py — wing.db 的空间回收（阈值门控 + 网关 job）。
 
-被守的语义（``Database.reclaim_free_pages`` / ``gateway.server._reclaim_db``）：
+被守的语义（``Database.reclaim_free_pages`` / ``wing.background.db_reclaim``）：
 
   - **真的把空页还给文件系统**：灌一张大表再 ``DROP``（``auto_vacuum=NONE`` 只把页挂
     回 freelist，文件一字节不还）→ 回收后**文件字节**缩回数据大小、freelist 归零、
@@ -355,7 +355,7 @@ async def test_gateway_registers_the_daily_reclaim_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """转入正常模式的第 ⑤ 步装上 ``db-reclaim``：每天一轮、启动后 15 s 首跑。"""
-    from wing.gateway.server import (
+    from wing.background.db_reclaim import (
         DB_RECLAIM_INTERVAL_SECONDS,
         DB_RECLAIM_STARTUP_DELAY_SECONDS,
     )
@@ -390,7 +390,7 @@ async def test_reclaim_job_does_not_block_the_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """载荷在工作线程里跑：回收阻塞的这段时间，事件循环照常转（ticker 不被冻住）。"""
-    from wing.gateway.server import _reclaim_db
+    from wing.background.db_reclaim import _reclaim_db
 
     monkeypatch.setenv("WING_HOME", str(tmp_path))
     reset_database()

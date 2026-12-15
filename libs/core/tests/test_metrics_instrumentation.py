@@ -22,7 +22,7 @@ from _support import (
     png_bytes,
     wait_until_async,
 )
-from wing.background import BackgroundScheduler
+from wing.background import BackgroundScheduler, PeriodicJob
 from wing.context import CompactionAborted, Compactor
 from wing.db import Database
 from wing.event import EventTarget, NoticeEvent, TurnResultEvent, WingEvent
@@ -500,9 +500,11 @@ async def test_background_job_latest_duration_and_success(monkeypatch):
             raise RuntimeError("failed")
 
     scheduler = BackgroundScheduler(clock=lambda: clock)
-    scheduler.add_job("test-periodic-job", 10, callback, initial_delay_seconds=0)
+    scheduler.add_job(
+        PeriodicJob("test-periodic-job", 10, callback, initial_delay_seconds=0)
+    )
     monkeypatch.setattr(
-        "wing.background.time",
+        "wing.background.scheduler.time",
         MagicMock(
             time=lambda: 1700000000, perf_counter=MagicMock(side_effect=[1, 2, 3, 5])
         ),

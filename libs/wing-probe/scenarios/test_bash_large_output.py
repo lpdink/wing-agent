@@ -34,7 +34,7 @@ OUTPUT_CHARS = 512 * 1024
 #: 够 CI 慢机器，又离 30 s 的破坏态远远的。
 DEADLINE_SECONDS = 5.0
 
-#: 截断标记里的落盘提示（``common/truncate.SpillWriter.note()``）。
+#: 截断标记里的落盘提示（``wing.spill.SpillWriter.note()``）。
 MARKER_RE = re.compile(
     r"\.\.\. \[truncated, original length: (?P<length>\d+) chars, "
     r"full result saved to: (?P<path>\S+?\.txt)\. Use Read tool to view it\.\]"

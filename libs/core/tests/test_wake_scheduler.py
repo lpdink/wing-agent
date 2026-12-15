@@ -3,7 +3,7 @@
 时钟全部注入（推进假时钟），等待只有「让出事件循环」与有界 ``wait_for`` 上限——没有按时间
 sleep 的断言。守的两条坑：
 
-  - ``asyncio.wait_for(timeout<=0)`` 走特例分支**立即超时**（``background.py`` 的同款坑），
+  - ``asyncio.wait_for(timeout<=0)`` 走特例分支**立即超时**（``wing/background/scheduler.py`` 的同款坑），
     所以「现在到期」必须把等待时长抬到 ``_MIN_TICK_SECONDS``；
   - 单个触发失败不影响同一 tick 的其它触发器。
 """
