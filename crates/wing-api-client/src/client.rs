@@ -1111,6 +1111,69 @@ mod tests {
         assert_eq!(requests[4].client_id.as_deref(), Some("fixture-client"));
     }
 
+    /// `/api/health` 的 gzip 版响应体（`gzip -9 -n` 自
+    /// `{"service":"wing-gateway","status":"ok","version":"dev","uptime":1}`）。
+    ///
+    /// 手写字节而不是在测试里压：`flate2` 不是 `wing-api-client` 的依赖，为一条
+    /// 测试引它不划算。
+    const GZIPPED_HEALTH: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x56, 0x2a, 0x4e, 0x2d,
+        0x2a, 0xcb, 0x4c, 0x4e, 0x55, 0xb2, 0x52, 0x2a, 0xcf, 0xcc, 0x4b, 0xd7, 0x4d, 0x4f, 0x2c,
+        0x49, 0x2d, 0x4f, 0xac, 0x54, 0xd2, 0x51, 0x2a, 0x2e, 0x49, 0x2c, 0x29, 0x2d, 0x06, 0x8a,
+        0xe7, 0x67, 0x03, 0x79, 0x65, 0xa9, 0x45, 0xc5, 0x99, 0xf9, 0x79, 0x40, 0x6e, 0x4a, 0x6a,
+        0x19, 0x90, 0x5f, 0x5a, 0x50, 0x92, 0x99, 0x0b, 0xd4, 0x65, 0x58, 0x0b, 0x00, 0xc0, 0xae,
+        0xf3, 0x10, 0x43, 0x00, 0x00, 0x00,
+    ];
+
+    /// 网关按 `Accept-Encoding` 协商 gzip（`GZipMiddleware`）——`Cargo.toml` 里
+    /// reqwest 的 `gzip` feature 一开，客户端自动带 `accept-encoding: gzip` 并透明
+    /// 解码响应体。关掉它这里会拿到 gzip 原始字节 → 反序列化直接失败（网关不协商
+    /// 就回明文，"客户端不协商，网关压了也白压"的那一半）。
+    #[tokio::test]
+    async fn negotiates_and_decodes_gzip_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if n == 0 || find_head_end(&buf).is_some() {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                GZIPPED_HEALTH.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(GZIPPED_HEALTH);
+            stream.write_all(&response).await.unwrap();
+            stream.shutdown().await.unwrap();
+            head
+        });
+
+        let client = GatewayClient::new(base_url, None).unwrap();
+        let health = client.health().await.unwrap();
+        assert_eq!(
+            (health.service.as_str(), health.status.as_str()),
+            ("wing-gateway", "ok")
+        );
+        assert_eq!((health.version.as_str(), health.uptime), ("dev", 1));
+
+        let head = server.await.unwrap();
+        assert_eq!(
+            header_value(&head, "accept-encoding").as_deref(),
+            Some("gzip")
+        );
+    }
+
     fn find_head_end(buf: &[u8]) -> Option<usize> {
         buf.windows(4).position(|window| window == b"\r\n\r\n")
     }
