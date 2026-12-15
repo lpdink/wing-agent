@@ -50,6 +50,7 @@ from wing.gateway.protocol import (
     SessionListResponse,
     SessionListSnapshot,
     SessionListSubscriptionRequest,
+    SessionStatusResponse,
     SubscribeRequest,
     TagSessionRequest,
     TagSessionResponse,
@@ -650,6 +651,30 @@ async def session_info(
     session_id: str = Query(..., description="目标 session ID"),
 ) -> SessionInfoResponse:
     return build_session_info(require_session(get_server(request), session_id))
+
+
+@router.get(
+    "/api/session/status",
+    response_model=SessionStatusResponse,
+    summary="获取 session 运行状态（轻量：仅 status + 最近收口轮次）",
+)
+async def session_status(
+    request: Request,
+    session_id: str = Query(..., description="目标 session ID"),
+) -> SessionStatusResponse:
+    """轻量状态查询：4 个字段，不重建完整快照（`build_session_info` 不在这里）。
+
+    与 `/api/session/info` 同一把 `require_session` 锁、同一套错误面（404 /
+    `session_archived`），只是不问模型 / 上下文 / system_prompt / skills / usage
+    ——1 Hz 状态轮询（`wing wait`）只要「还在不在跑、上一次收口是什么结局」。
+    """
+    session = require_session(get_server(request), session_id)
+    return SessionStatusResponse(
+        session_id=session.session_id,
+        status=session.status,
+        last_turn_end=session.last_turn_end,
+        last_turn_subtype=session.last_turn_subtype,
+    )
 
 
 @router.get(

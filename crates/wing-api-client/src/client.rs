@@ -439,6 +439,21 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
+    /// 获取 session 的运行状态（轻量：4 个字段，给 1 Hz 状态轮询用）。
+    ///
+    /// 与 [`Self::get_session_info`] 同一套存在性语义（不在内存 → 404，归档 →
+    /// 404 + `session_archived`），只是不重建完整快照。
+    pub async fn get_session_status(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionStatusResponse, ApiClientError> {
+        let request = self
+            .http
+            .get(format!("{}{}", self.base_url, "/api/session/status"))
+            .query(&[("session_id", session_id)]);
+        Self::send_json(request).await
+    }
+
     /// 获取 session 的可回退/分叉消息节点列表。
     pub async fn get_branches(&self, session_id: &str) -> Result<BranchesResponse, ApiClientError> {
         let request = self
@@ -1172,6 +1187,59 @@ mod tests {
             header_value(&head, "accept-encoding").as_deref(),
             Some("gzip")
         );
+    }
+
+    /// `GET /api/session/status` 的线形状：路径 / 查询串 / 认证头 + 解码。
+    ///
+    /// 这是 `wing wait` 每秒打一次的端点。路径或查询串写错时网关回 404，而 wait
+    /// 的轮询把 `Err` 当"会话不在内存"跳过——所以参数拼错在生产里是**静默空转**
+    /// （e2e 的端点计数器只能证明"打的是哪个路径"，打对了查询串证明不了）。
+    #[tokio::test]
+    async fn get_session_status_asks_the_light_endpoint_and_decodes_it() {
+        const BODY: &str = r#"{"session_id":"20260102-030405-a1b2c3d4","status":"idle","last_turn_end":"2026-01-02T05:06:07.123456","last_turn_subtype":"error_during_execution"}"#;
+        let stub = MockGateway::start(vec![("/api/session/status", 200, BODY)]).await;
+        let client = GatewayClient::new(stub.url.clone(), Some("fixture-key")).unwrap();
+
+        let status = client
+            .get_session_status("20260102-030405-a1b2c3d4")
+            .await
+            .unwrap();
+        assert_eq!(status.session_id, "20260102-030405-a1b2c3d4");
+        assert_eq!(status.status, "idle");
+        assert_eq!(
+            status.last_turn_end.as_deref(),
+            Some("2026-01-02T05:06:07.123456")
+        );
+        assert_eq!(
+            status.last_turn_subtype.as_deref(),
+            Some("error_during_execution")
+        );
+
+        let requests = stub.recorded();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].path,
+            "/api/session/status?session_id=20260102-030405-a1b2c3d4"
+        );
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer fixture-key")
+        );
+    }
+
+    /// 端点不存在（旧网关）与会话不在内存都是 404：原样交回 `is_not_found()`。
+    ///
+    /// `wing wait` 的**初始检查**据此把那枚会话判成失败（`exit 1`，不重试）；
+    /// 1 Hz 兜底轮询臂则把 `Err` 跳过继续轮询（它没有更早的收场时机——这正是
+    /// 那两个 1,120 次 404 的形状），所以两个调用点读的是同一个错误。
+    #[tokio::test]
+    async fn get_session_status_surfaces_a_404_as_not_found() {
+        // 未声明任何路由 → 全部 404（假网关的兜底）。
+        let stub = MockGateway::start(vec![]).await;
+        let client = GatewayClient::new(stub.url.clone(), None).unwrap();
+        let error = client.get_session_status("ghost").await.unwrap_err();
+        assert!(error.is_not_found(), "{error}");
     }
 
     fn find_head_end(buf: &[u8]) -> Option<usize> {

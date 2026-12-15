@@ -470,6 +470,51 @@ class SessionInfoResponse(AgentConfigurationInfo):
     )
 
 
+class SessionStatusResponse(BaseModel):
+    """GET /api/session/status 响应——session 运行状态（**轻量**，4 个字段）。
+
+    给「只要状态」的状态轮询用（``wing wait`` 的 1 Hz 安全网只问这一个问题）：
+    ``/api/session/info`` 每次都要重建 45 字段的完整快照（含 ``system_prompt`` /
+    ``skills_info`` / ``context_stats``，8 KB 量级），轮询方一个都用不上。本响应
+    只回答「这个会话还在不在跑、上一次收口是什么结局」——字段与
+    ``SessionInfoResponse`` 同源同口径，只是不做投影。
+
+    要完整快照（模型 / 上下文 / skills / usage）继续打 ``/api/session/info``；
+    存在性语义也完全一致（同一个 ``require_session``：不在内存 → 404，归档 →
+    404 + ``session_archived``）。
+
+    注意：``SessionInfoResponse.status`` 的 description 仍写
+    ``inactive|idle|working|waiting``——那是旧措辞（两者都取 ``session.status``，
+    同样不会返回 ``inactive``）。本端点按 ``agent.status`` 的实际三值写实；两处文案
+    的对齐留给后续（一次只动一个模型，不把 ``/api/session/info`` 卷进本改动）。
+    """
+
+    session_id: str = Field(description="session ID")
+    status: str = Field(
+        description=(
+            "运行时状态: idle|working|waiting（`agent.status` 的三值；本端点走 "
+            "require_session，不在内存的会话是 404——列表投影对不在内存会话写的 "
+            "inactive 不会出现在这里）。**必填**、无缺省值：缺省只能是契约断裂，"
+            "而一个 fail-open 的缺省（例如 idle）会让轮询方把在跑的会话判成已收口"
+            "（Rust 镜像同样必填，两侧口径一致）"
+        ),
+    )
+    last_turn_end: str | None = Field(
+        default=None,
+        description=(
+            "最近一次收口轮次的结束时刻（本地 naive ISO，与 last_interaction "
+            "同口径）；还没有收口过（含中断收场——中断不发 turn_result）为 None"
+        ),
+    )
+    last_turn_subtype: str | None = Field(
+        default=None,
+        description=(
+            "该轮 turn_result 的 subtype: success|error_during_execution|"
+            "error_max_turns（逐字透传；与 last_turn_end 同生同灭）"
+        ),
+    )
+
+
 class CompactResponse(BaseModel):
     """POST /api/session/compact 响应。"""
 
