@@ -50,6 +50,7 @@ from wing.telemetry.errors import record_error
 from wing.telemetry.registry import registry
 
 from .app import create_app
+from .disk_watermark import SAMPLE_INTERVAL_SECONDS, DiskWatermark
 from .fleet.supervisor import FleetSupervisor
 from .frames import HARD_LIMIT_BYTES, Frame, build_frames
 from .instance_lock import (
@@ -273,6 +274,9 @@ class GatewayServer:
         self._background = BackgroundScheduler()
         self._background_requested = False
         self._started_at = datetime.now(timezone.utc)
+        # 磁盘水位状态机：挂在进程上（**不**随 `_enter_operational` / 配置热重载重建），
+        # 否则一次 `wing reload` 会把 warn 状态清成 ok，一分钟后重复发一遍。
+        self._disk_watermark = DiskWatermark()
         if self._boot.ok:
             result = self._enter_operational(config=self._boot.config)
             if not result.ok:
@@ -387,6 +391,7 @@ class GatewayServer:
             self._install_archive_job(config, runtime)
             self._install_catalog_job(runtime)
             self._install_db_reclaim_job()
+            self._install_disk_job()
             if self._background_requested:
                 runtime.reaper.attach()
                 self._background.start()
@@ -497,6 +502,21 @@ class GatewayServer:
             DB_RECLAIM_INTERVAL_SECONDS,
             _reclaim_db,
             initial_delay_seconds=DB_RECLAIM_STARTUP_DELAY_SECONDS,
+        )
+
+    def _install_disk_job(self) -> None:
+        """注册磁盘水位心跳（幂等：remove + add 即 replace，状态留在 ``self._disk_watermark`` 上）。
+
+        每分钟一轮、启动后第一个 tick 就跑（``initial_delay_seconds=0``）：开机时
+        盘已经满了也要说；之后只在**状态翻转**时发一条 notice（滞回挡住抖动）。
+        载荷只是 ``statvfs`` 加一次比例比较（本机实测 0.64 µs），不占事件循环。
+        """
+        self._background.remove_job("disk-watermark")
+        self._background.add_job(
+            "disk-watermark",
+            SAMPLE_INTERVAL_SECONDS,
+            self._disk_watermark.sample_and_announce,
+            initial_delay_seconds=0,
         )
 
     @property

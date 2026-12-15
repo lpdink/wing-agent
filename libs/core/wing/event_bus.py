@@ -188,6 +188,13 @@ class EventBus:
             for client_id, (_, sessions) in self._sessions_by_client.items()
         }
 
+    def routed_sessions(self) -> list[str]:
+        """当前有订阅者的 session_id 快照（「发给所有正在看的会话」的信号用）。
+
+        返回副本：遍历时对每个会话 emit 不会改路由表，但快照让这件事不成为前提。
+        """
+        return list(self._clients_by_session)
+
     @property
     def subscriber_count(self) -> int:
         return len(self._subscribers)

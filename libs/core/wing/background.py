@@ -12,8 +12,8 @@
 
 现有 job：session 逐出（``SessionReaper``）、自动归档（``SessionArchiver``）、
 用量目录回填（``WingRuntime.backfill_session_catalog``）、wing.db 空间回收
-（``gateway.server._reclaim_db``）；将来的后台机制（dreaming 等）直接
-``add_job`` 复用同一宿主。
+（``gateway.server._reclaim_db``）、磁盘水位心跳（``gateway.disk_watermark.DiskWatermark``）；
+将来的后台机制（dreaming 等）直接 ``add_job`` 复用同一宿主。
 """
 
 from __future__ import annotations
