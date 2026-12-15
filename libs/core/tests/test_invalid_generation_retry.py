@@ -53,18 +53,19 @@ pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 def retry_delays(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """把 with_retry 的退避睡换成记录器——不依赖 config 的 ``max_retry_delay``。
 
-    替换的是 ``wing.common.with_retry.asyncio.sleep``，即**进程里那个 asyncio
-    模块对象**上的属性（``with_retry`` 里 ``import asyncio`` 拿的是同一个
-    模块）：本文件所有用例的 ``await asyncio.sleep(...)`` 都变成不 yield 的
-    记录器。没人靠真 sleep 让出事件循环（本文件全绿 <0.1s），后续若要在这
-    文件里加靠 ``await asyncio.sleep(0)`` 让出的用例，得先绕开这个 fixture。
+    只替换 ``wing.common.with_retry`` 命名空间里的 ``asyncio`` 名字（换成只有
+    ``sleep`` 的替身，那里唯一的用法就是 ``await asyncio.sleep(delay)``），
+    **不**改进程共享的 ``asyncio`` 模块对象——本文件其它路径的
+    ``await asyncio.sleep(0)`` 让出语义保持原样。
     """
     delays: list[float] = []
 
     async def fake_sleep(delay: float, *a: Any, **k: Any) -> None:
         delays.append(delay)
 
-    monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr(
+        "wing.common.with_retry.asyncio", SimpleNamespace(sleep=fake_sleep)
+    )
     return delays
 
 
@@ -423,17 +424,20 @@ class TestGenerationLadder:
     async def test_ladder_does_not_inherit_the_transport_backoff(self, retry_delays):
         """退避 = min(base * 2**attempt, cap)（1s 起步 / 8s 封顶），不是传输层那套。
 
-        ``max_retry_delay`` 给的是生产值 180s：若这条阶梯跟着传输层走，
-        延迟会是 ``[3.0, 6.0, 12.0]``（旧行为）。次数仍走 ``max_retries``。
+        ``max_retry_delay`` 给的是生产值 180s：若这条阶梯跟着传输层走，延迟会是
+        ``[3.0, 6.0, 12.0, 24.0, 48.0]``（旧行为）。次数仍走 ``max_retries``。
+        重试够多（5 次）才越过 cap：attempt 3 起 8.0 与 16.0 才分得开——只跑到
+        attempt 2 的话 cap 取 8 还是 180 结果相同，``max_delay=`` 那半边接线
+        零覆盖。
         """
-        provider = _FakeProvider([_empty() for _ in range(4)])
+        provider = _FakeProvider([_empty() for _ in range(6)])
         loop = _make_loop(_FakeCM(), provider)
-        loop._config = SimpleNamespace(max_retries=3, max_retry_delay=180.0)
+        loop._config = SimpleNamespace(max_retries=5, max_retry_delay=180.0)
 
         with pytest.raises(InvalidGenerationError):
             await loop._call_llm_validated(_Ctx(), model="m")
 
-        assert provider.calls == 4  # 1 次 + 3 次重试
-        # 字面量是故意的：常量调了必须来改这个用例。
+        assert provider.calls == 6  # 1 次 + 5 次重试
+        # 字面量是故意的：常量调了必须来改这个用例（旧阶梯 [3, 6, 12, 24, 48]）。
         assert (GENERATION_RETRY_BASE_DELAY, GENERATION_RETRY_MAX_DELAY) == (1.0, 8.0)
-        assert retry_delays == [1.0, 2.0, 4.0], retry_delays  # 改前是 [3.0, 6.0, 12.0]
+        assert retry_delays == [1.0, 2.0, 4.0, 8.0, 8.0], retry_delays
