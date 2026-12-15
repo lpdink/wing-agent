@@ -208,6 +208,10 @@ impl GatewayClient {
     /// `kinds` 是事件 `type` 的白名单（网关 `EVENT_TYPES` 里的名字）；空切片 =
     /// 一条实时事件都不收（网关的 `[]` 语义——不是「全部」）。未知名字网关回 400，
     /// 不会被静默吞掉。
+    ///
+    /// 本方法**固定 `replay: false`**（不要会话快照）。要「完整快照 + 收窄增量」时
+    /// 别在这里加参数糊过去：先扩签名或加一个带 `replay` 的平级方法——那是唯一
+    /// 需要自己把 `session_history_refreshed` 写进 `kinds` 的调用形态。
     pub async fn subscribe_live_kinds(
         &self,
         session_id: &str,
