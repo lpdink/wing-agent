@@ -213,9 +213,8 @@ async def subscribe(
     except LookupError:
         raise HTTPException(status_code=404, detail="session not found")
     except InvalidInputError as e:
-        # kinds 里有不是 EVENT_TYPES 的名字——请求的输入问题 → 400，不静默当成
-        # 「这条订阅什么都收不到」。词表校验只有一处（`normalize_event_kinds`，
-        # `runtime.subscribe` 在加载会话之前调用它）；这里只做窄捕获：其它
+        # kinds 里有不是 EVENT_TYPES 的名字——请求的输入问题 → 400，不静默当成「这条订阅什么都收不到」。词表校验
+        # 只有一处（`normalize_event_kinds`，`runtime.subscribe` 在加载会话之前调用它）；这里只做窄捕获：其它
         # ValueError 是内部故障，不该被报成客户端的错。
         raise HTTPException(status_code=400, detail=str(e))
     return OkResponse()
@@ -580,10 +579,9 @@ async def list_sessions(
         parent_filter = _parse_parent_filter(parent)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    # 纯磁盘扫描（每个会话一份 metadata.json + 内容检查 + 行装配；351 会话实测
-    # 16–50 ms）挪进 worker 线程：本 handler 在事件循环上，同步跑会把整条循环
-    # 按住（WS 出口 / 心跳 / 其它请求一起停摆）。线程池里只剩磁盘读 + 纯函数
-    # 投影——内存会话的运行态与 config 都在下面这一行（loop 上）先取好。
+    # 纯磁盘扫描（每个会话一份 metadata.json + 内容检查 + 行装配；351 会话实测 16–50 ms）挪进 worker 线程：
+    # 本 handler 在事件循环上，同步跑会把整条循环按住（WS 出口 / 心跳 / 其它请求一起停摆）。线程池里只剩磁盘读
+    # + 纯函数投影——内存会话的运行态与 config 都在下面这一行（loop 上）先取好。
     sessions = await asyncio.to_thread(
         server.runtime.list_sessions,
         statuses=statuses,

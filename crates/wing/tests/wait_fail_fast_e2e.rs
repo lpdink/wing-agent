@@ -272,27 +272,9 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(request["session_id"], SESSION_ID);
                 assert_eq!(header_value(&head, "x-client-id"), Some("fake"));
-                // `wing wait` reads exactly two things off the socket —
-                // `turn_result` (the turn closed) and `ask` (the turn cannot
-                // close: a session blocked on a question does not reach idle on
-                // this wait's clock) — and nothing else: no `sync_session`
-                // snapshot (up to 2.4 MB), no reasoning / tool_call_stream
-                // increments.
-                //
-                // The two keys are spelled out literally on purpose — the other
-                // half of this cross-language pair is the Python side that accepts
-                // them: `TestSessionSubscribe` in
-                // `libs/core/tests/test_gateway_http.py`. Rename either one and
-                // only that pair goes red.
-                //
-                // The one other shape allowed here is the ask-detail backfill
-                // (`fill_waiting_details`): a `waiting` result that came off the
-                // status probe already knows more waiting will not settle it and
-                // asks once for the snapshot that names the question — a bare
-                // subscribe (`replay` / `kinds` absent). Only the `waiting`
-                // scenarios expect it (any other scenario sending one means the
-                // wait stopped narrowing its subscription, and the assertion in
-                // the `else` below fails).
+                // `wing wait` reads exactly two things off the socket — `turn_result` + `ask` — and nothing else: no
+                // `sync_session` snapshot, no token increments. Keys literal: Python half is `TestSessionSubscribe`
+                // in `libs/core/tests/test_gateway_http.py`. Only other allowed shape: ask-detail backfill.
                 if gateway.scenario.may_backfill() && request.get("kinds").is_none() {
                     backfill_subscribe = true;
                     gateway.backfill_subscribes.fetch_add(1, Ordering::Relaxed);
@@ -1040,9 +1022,8 @@ async fn slow_status_probe_cannot_outrun_the_timeout() {
         elapsed <= Duration::from_secs(2) + Duration::from_millis(1500),
         "`--timeout 2` must end at 2s + cleanup, took {elapsed:?}"
     );
-    // The path this test exists for: the second probe really was issued (and
-    // was still hanging when the deadline dropped it). Without this the case
-    // would silently degrade into a plain "never answered" timeout whenever the
+    // The path this test exists for: the second probe really was issued (and was still hanging when the deadline
+    // dropped it). Without this the case would silently degrade into a plain "never answered" timeout whenever the
     // 1 Hz tick happened to miss the 2 s window.
     assert!(
         gateway.status_calls.load(Ordering::Relaxed) >= 2,

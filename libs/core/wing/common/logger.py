@@ -97,11 +97,9 @@ def log_excerpt(text: str, limit: int) -> str:
     return utf8_safe(text[:limit])
 
 
-#: 源文件路径的渲染 root：**`wing` 包的父目录**。包内文件因此渲染成
-#: ``wing/provider/...py:328`` —— parents 链是 [0]=wing/common、[1]=wing、
-#: [2]=wing 的父目录，dev 的 libs/core 与安装态的 site-packages 都得同一个形态。
-#: （旧实现用 [0]（wing/common）当 root，除 common 自身外全部落入 relative_to
-#: 失败分支、整片回退绝对路径——回归见 test_logger。）
+#: 源文件路径的渲染 root：**`wing` 包的父目录**（parents [0]=wing/common、[1]=wing、[2]=wing 的父目录——
+#: dev 的 libs/core 与安装态 site-packages 都得同一个 ``wing/provider/...py:328`` 形态）。
+#: 旧实现用 [0] 当 root，除 common 自身外全部回退绝对路径（回归见 test_logger）。
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 
 

@@ -479,10 +479,8 @@ class TestFileLogStreaming:
         assert retained == 30, f"保留区只剩 {retained}/30（链 {len(active)} 条）"
         assert len(active) == 31
 
-        # 反事实（钉住动机本身，与崩溃注入无关）：批次只落前 8 条时——基线里
-        # 切在第 8 KB 边界上、被杀在第 2 次 write 的正是这个形状——重启后得到的
-        # 是一条**看起来正常**的压缩结果：链 8 条、保留区 7/30，load 一条告警
-        # 都不打，token 数掉下去正是一次成功压缩该有的样子。
+        # 反事实（钉住动机本身，与崩溃注入无关）：批次只落前 8 条时——基线里切在第 8 KB 边界、被杀在第 2 次
+        # write 的正是这个形状——重启后是一条**看起来正常**的压缩结果：链 8 条、保留区 7/30、load 零告警。
         half = FileMessageLog(tmp_path / "half")
         half.append(batch[:8])
         split = TrackedList.load(FileMessageLog(tmp_path / "half"), Message)

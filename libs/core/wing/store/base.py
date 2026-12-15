@@ -57,12 +57,9 @@ class SessionDirMissing(LookupError):
     """
 
 
-#: 读 history 可能抛出的异常全集（``MessageLog.iter_all`` 的读侧契约）。
-#:
-#: 归档区里的 history 可能是 gzip 形态，损坏时抛的不只有 ``OSError``：截断是
-#: ``EOFError``、deflate 正文损坏是 ``zlib.error``（两者都不是 ``OSError``
-#: 子类）。消费方按「读不到」降级时必须 catch 整组——只 catch ``OSError``
-#: 会让一条坏 ``.gz`` 打挂整个列表。
+#: 读 history 可能抛出的异常全集（``MessageLog.iter_all`` 读侧契约）：归档区 history 是 gzip 形态，截断 →
+#: ``EOFError``、正文损坏 → ``zlib.error``（都不是 ``OSError`` 子类）。消费方按「读不到」降级必须 catch 整组——
+#: 只 catch ``OSError`` 会让一条坏 ``.gz`` 打挂整个列表。
 UNREADABLE_HISTORY_ERRORS = (OSError, EOFError, zlib.error)
 
 #: 归档区压缩回填的每轮文件数预算（``SessionStore.compress_archived`` 的默认

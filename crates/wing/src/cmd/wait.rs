@@ -147,11 +147,9 @@ fn waiting_result(session_id: String, asks: Vec<PendingAsk>) -> SessionResult {
     let hint = match asks.first() {
         None => format!("run `wing asks {session_id}` to see the question"),
         Some(ask) => {
-            // The reply is one `-p` line per question, in order, each prefixed
-            // with that question's tab label (`_answer_text` in
-            // `libs/core/wing/tools/builtin/ask_user.py`). A one-line template
-            // would answer the first question only, so an ask with several
-            // questions names every one of them.
+            // The reply is one `-p` line per question, in order, each prefixed with that question's tab label
+            // (`_answer_text` in `libs/core/wing/tools/builtin/ask_user.py`). A one-line template would answer only
+            // the first question, so an ask with several questions names every one of them.
             let questions = &ask.questions;
             let first = questions.first().map_or_else(
                 || "<header>: <answer>".to_string(),
@@ -262,17 +260,9 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     let http = GatewayApiClient::new(&http_base, api_key_ref)
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
-    // 4. Subscribe to each session.
-    //
-    // `wing wait` reads exactly two things off the socket — `turn_result` (the
-    // turn closed) and `ask` (the turn cannot close: a session blocked on a
-    // question does not reach idle on this wait's clock, so waiting it out is
-    // waiting for nothing) — and it still wants neither a history snapshot nor
-    // the token stream, so it says so in the request: `replay:false` + that
-    // `kinds` list. Anything else was built, serialized and shipped only to be
-    // dropped here.
-    // Widen the `kinds` list whenever `handle_wait_event` starts reading another
-    // variant.
+    // 4. Subscribe to each session. `wing wait` reads exactly two things off the socket — `turn_result` (the turn
+    // closed) and `ask` (the turn cannot close: a session blocked on a question never reaches idle) — and wants
+    // neither a history snapshot nor the token stream: `replay:false` + that `kinds` list. Widen it when needed.
     for sid in session_ids {
         http.subscribe_live_kinds(sid, &client_id, &["turn_result", "ask"])
             .await
@@ -287,36 +277,27 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     // the success that follows a failure, since both halves write one entry.
     let mut last = LastSeen::default();
 
-    // The waiting runs on one budget, taken after the subscriptions and
-    // **before** the first probe: a slow initial check used to run before the
-    // clock even started, so `--timeout 2` returned 17 s later and still called
-    // it a timeout. Setup (steps 1-4) stays outside the budget on purpose —
-    // see the module docs.
+    // The waiting runs on one budget, taken after the subscriptions and **before** the first probe: a slow initial
+    // check used to run before the clock even started, so `--timeout 2` returned 17 s later and still called it a
+    // timeout. Setup (steps 1-4) stays outside the budget on purpose — see the module docs.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
-    // 6. Check initial status — "wait for idle" means idle/inactive → done now.
-    //
-    // Bounded by that same deadline (see `mark_timeouts` for what happens to a
-    // session that is dropped here).
+    // 6. Check initial status — "wait for idle" means idle/inactive → done now. Bounded by that same deadline
+    // (see `mark_timeouts` for what happens to a session that is dropped here).
     let _ = tokio::time::timeout_at(deadline, async {
         for sid in session_ids {
             match http.get_session_status(sid).await {
                 Ok(st) => {
                     if is_idle(&st.status) {
-                        // Already idle — fetch result and mark done.
-                        //
-                        // Push before removing: `idle_result` awaits
-                        // (`fetch_last_result`), and until it returns `sid` is
-                        // still in `pending` — the invariant `mark_timeouts`
-                        // relies on when the deadline drops this block.
+                        // Already idle — fetch result and mark done. Push before removing: `idle_result` awaits
+                        // (`fetch_last_result`), and until it returns `sid` is still in `pending` — the invariant
+                        // `mark_timeouts` relies on when the deadline drops this block.
                         results.push(idle_result(&http, sid, st).await);
                         pending.remove(sid);
                     } else if is_waiting(&st.status) {
-                        // Already blocked on an Ask — no tick needed: this
-                        // session is not going to turn idle on this wait's
-                        // clock. `waiting_result` is synchronous, so the two
-                        // writes below have no await between them (the
-                        // `mark_timeouts` invariant).
+                        // Already blocked on an Ask — no tick needed: it will not turn idle on this wait's clock.
+                        // `waiting_result` is synchronous, so the two writes below have no await between them
+                        // (the `mark_timeouts` invariant).
                         pending.remove(sid);
                         results.push(waiting_result(sid.clone(), Vec::new()));
                     } else {
@@ -369,20 +350,13 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
         }
 
         tokio::select! {
-            // `biased`: arms are polled in order, so a deadline that is already
-            // due wins over an event or tick that is due at the same instant —
-            // "at the deadline" is a timeout, not one more round.
-            //
-            // The cost: under `biased`, `poll_timer` sits behind `recv_event`,
-            // so a continuously ready event stream can starve the 1 Hz poll.
-            // WS is the fast path (an event finishes the wait), and the deadline
-            // arm below is what still guarantees the loop ends.
+            // `biased`: arms are polled in order, so a deadline that is already due wins over an event or tick due
+            // at the same instant — "at the deadline" is a timeout, not one more round. Cost: `poll_timer` sits
+            // behind `recv_event`, so a continuously ready event stream can starve the 1 Hz poll.
             biased;
 
-            // Deadline arm: the loop must not depend on an arm returning to
-            // notice the time. Without this, a poll already in flight (up to
-            // the HTTP client's 60 s request timeout, per pending session) held
-            // the wait open past `--timeout`.
+            // Deadline arm: the loop must not depend on an arm returning to notice the time. Without this, a poll
+            // already in flight (up to the HTTP client's 60 s request timeout) held the wait open past `--timeout`.
             _ = tokio::time::sleep_until(deadline) => break,
 
             // WS event path: fast TurnResult notification.
@@ -398,12 +372,9 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                 }
             }
 
-            // HTTP polling path: safety net (every 1s).
-            // "Wait for idle": if status is idle/inactive → done.
-            // A session blocked on an Ask (`waiting`) is done too — waiting
-            // will not turn it idle; the backfill below names the question.
-            // Only the lightweight endpoint: this runs once per second per
-            // pending session, and it only ever reads `status`.
+            // HTTP polling path: safety net (every 1s). `idle/inactive` → done; a session blocked on an Ask
+            // (`waiting`) is done too — waiting will not turn it idle, the backfill below names the question.
+            // Only the lightweight endpoint: once per second per pending session, and it only reads `status`.
             _ = poll_timer.tick() => {
                 let to_check: Vec<String> = pending.iter().cloned().collect();
                 // The whole sweep shares the leftover budget: deadlines are
@@ -413,38 +384,26 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                     for sid in to_check {
                         match http.get_session_status(&sid).await {
                             Ok(st) if is_idle(&st.status) => {
-                                // Compute first, then write: while `idle_result`
-                                // awaits, `sid` is still in `pending`, so a drop at
-                                // the deadline leaves it for `mark_timeouts` (see
-                                // the invariant there). `pending.remove` before the
+                                // Compute first, then write: while `idle_result` awaits, `sid` is still in `pending`,
+                                // so a drop at the deadline leaves it for `mark_timeouts`. `pending.remove` before the
                                 // await would lose the session outright.
                                 let res = idle_result(&http, &sid, st).await;
                                 pending.remove(&sid);
                                 results.push(res);
                             }
                             Ok(st) if is_waiting(&st.status) => {
-                                // The safety net for an ask this process never saw
-                                // on the socket (the subscription came after the
-                                // question, or the frame was lost): `waiting` alone
-                                // is enough to know more waiting will not settle
-                                // it.
-                                // `waiting_result` is synchronous — no await between
-                                // the two writes, so the sid is always in exactly
-                                // one of pending / results. The detail is filled in
-                                // after the loop (`fill_waiting_details`).
+                                // Safety net for an ask never seen on the socket: `waiting` alone means waiting will
+                                // not settle it. `waiting_result` is synchronous — no await between the two writes, so
+                                // the sid sits in exactly one of pending / results; detail via `fill_waiting_details`.
                                 pending.remove(&sid);
                                 results.push(waiting_result(sid, Vec::new()));
                             }
                             // Still working: record what the probe saw and keep
                             // waiting — this is what a `timeout` row reports.
                             Ok(st) => last.saw_status(&sid, &st.status),
-                            // 404 is a verdict, not a hiccup: the session is not
-                            // in memory and not on disk (deleted / archived /
-                            // another gateway holds this home). Waiting out
-                            // `--timeout` on it used to produce a row that was
-                            // byte-for-byte the one for "still working".
-                            // Synchronous: no await between the two writes (the
-                            // `mark_timeouts` invariant).
+                            // 404 is a verdict, not a hiccup: the session is not in memory and not on disk (deleted /
+                            // archived / another gateway holds this home), so waiting out `--timeout` produced a row
+                            // byte-identical to "still working". Sync: no await between the two writes (mark_timeouts).
                             Err(e) if e.is_not_found() => {
                                 pending.remove(&sid);
                                 results.push(gone_result(&sid, &e));
@@ -468,29 +427,16 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
         mark_timeouts(&mut pending, &mut results, timeout_secs, &last);
     }
 
-    // 7.5 Ask detail backfill (best effort, bounded).
-    //
-    // A `waiting` result that came from the 1 Hz poll (or from the initial
-    // check) knows *that* the session asked but not *what* — the status probe
-    // is the lightweight one. One snapshot per such session fills in the
-    // `tool_call_id` / questions the caller needs to answer it. This runs on
-    // the rare path only: a wait subscribed before the ask ends on the event.
-    // Any failure keeps the detail-less result (whose `result` line then points
-    // at `wing asks <sid>`), so the answer survives a slow or unhappy gateway.
-    //
-    // It also runs on the timeout exit — a waiting result recorded before the
-    // deadline still has detail to fill in — which is why the waiting budget in
-    // the module docs is `N + CLEANUP_CAP + ASK_DETAIL_CAP`.
+    // 7.5 Ask detail backfill (best effort, bounded): a `waiting` result from the 1 Hz poll knows *that* the session
+    // asked but not *what* — one snapshot per such session fills `tool_call_id` / questions. A failure keeps the
+    // detail-less result (pointing at `wing asks <sid>`); runs on timeout exits too (see module docs budget).
     if fatal.is_none() {
         fill_waiting_details(&mut gateway, &http, &client_id, &mut results).await;
     }
 
-    // 8. Unsubscribe (best effort) — runs on both the normal and the fatal path.
-    //
-    // One shared budget for the whole sweep, with every call in flight at once:
-    // `session_ids` is the full input (not just what is still pending), and a
-    // per-session timeout would let a hanging gateway charge the cleanup N
-    // times over — the overshoot would just move from the poll arm to here.
+    // 8. Unsubscribe (best effort) — runs on both the normal and the fatal path. One shared budget for the whole
+    // sweep, with every call in flight at once: `session_ids` is the full input, and a per-session timeout would let
+    // a hanging gateway charge the cleanup N times over.
     let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_CAP;
     let _ = tokio::time::timeout_at(
         cleanup_deadline,
@@ -768,10 +714,9 @@ fn handle_wait_event(
             }
             Ok(())
         }
-        // Other events are ignored: the subscription's `kinds` keeps the live
-        // stream to `turn_result` + `ask` already, and the direct pushes it
-        // cannot filter (`session_init` / `context_stats` from `_push_sync`)
-        // are not wait's business either.
+        // Other events are ignored: the subscription's `kinds` already keeps the live stream to `turn_result` +
+        // `ask`, and the direct pushes it cannot filter (`session_init` / `context_stats` from `_push_sync`) are
+        // not wait's business either.
         Some(_) => Ok(()),
         None => Err(ws_stream_ended_error(close_reason, pending)),
     }
@@ -805,9 +750,8 @@ async fn fill_waiting_details(
             Some(asks) if !asks.is_empty() => {
                 *result = waiting_result(result.session_id.clone(), asks);
             }
-            // The snapshot answered and there is no open ask left: the one the
-            // probe saw was settled in the gap. Claiming "waiting on an Ask" or
-            // pointing at `wing asks` would send the caller to a session with
+            // The snapshot answered and there is no open ask left: the one the probe saw was settled in the gap.
+            // Claiming "waiting on an Ask" or pointing at `wing asks` would send the caller to a session with
             // nothing to answer.
             Some(_) => *result = ask_settled_result(result.session_id.clone()),
             // No snapshot came: keep the detail-less `waiting` result whose
@@ -873,12 +817,9 @@ async fn fetch_pending_asks(
         }) = event
             && session_id == sid
         {
-            // A `kinds`-less subscribe can also deliver other sessions'
-            // events; only this session's snapshot answers the question.
-            // `collect_asks` refuses a known type that does not decode (a
-            // gateway / CLI drift). The detail is best effort: the drift is
-            // reported, not turned into a failed wait that already has its
-            // answer.
+            // A `kinds`-less subscribe can also deliver other sessions' events; only this session's snapshot
+            // answers. `collect_asks` refuses a known type that does not decode (gateway / CLI drift) — best
+            // effort: the drift is reported, not turned into a failed wait that already has its answer.
             return match collect_asks(events) {
                 Ok(asks) => Some(asks),
                 Err(e) => {
@@ -943,9 +884,8 @@ fn print_text(output: &WaitOutput) {
         println!("  subtype:       {}", r.subtype);
         println!("  is_error:      {}", r.is_error);
         println!("  num_messages:  {}", r.num_messages);
-        // The `waiting` outcome's actionable bit: `result` repeats it, but the
-        // line below is truncated at 200 chars and the command sits at its end —
-        // an ask with more than one question would cut it off. Print the ids on
+        // The `waiting` outcome's actionable bit: `result` repeats it, but the line below truncates at 200 chars
+        // and the command sits at its end, so an ask with several questions would cut it off. Print the ids on
         // their own lines so the human surface never loses the handle.
         for ask in &r.pending_asks {
             println!("  tool_call_id:  {}", ask.tool_call_id);

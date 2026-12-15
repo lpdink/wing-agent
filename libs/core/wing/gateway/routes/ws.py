@@ -182,13 +182,9 @@ async def handle_ws(ws: WebSocket) -> None:
                 # request 归属，这里原样带上（request_id 是客户端自己生成、随帧带来的那个），客户端据此把"服务端
                 # 拒绝"关联回刚发出的消息。非 ClientRequest 帧与非法 request_id 都不绑上下文。
                 ctx = get_request_context()
-                # 「请求输入非法」是客户端的问题，不是服务端炸了：与 HTTP 的
-                # 400 同口径（WS 没有状态码，状态码放在错误帧里供脚本分流）。
-                # 分级只有这三种：InvalidInputError → 400（请求输入）、
-                # SessionBusyError → 409（会话正在拆解，与 ``routes/session.py``
-                # 的 send 同口径）、其余 → 500（服务端故障）。HTTP 的 send 另有
-                # 「会话不存在 → 404」（``routes/session.py`` 先 ``ensure_loaded``）；
-                # WS 帧路没有这一档，未知会话仍落到 500 —— 既有不一致，不在本次改动里。
+                # 「请求输入非法」是客户端的问题：与 HTTP 的 400 同口径（WS 无状态码，状态码在错误帧里供脚本
+                # 分流）。分级只有三种：InvalidInputError → 400、SessionBusyError → 409（与 ``routes/session.py``
+                # 的 send 同口径）、其余 → 500；HTTP send 另有「会话不存在 → 404」，WS 帧路没有这一档（既有不一致）。
                 rejected = isinstance(e, InvalidInputError)
                 if rejected:
                     status_code = 400

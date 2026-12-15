@@ -19,9 +19,8 @@ from .pty import Pty
 
 MAX_TERMINALS = 8
 
-#: 无 viewer 的终端静默多久即被回收（秒）。与 ``MAX_TERMINALS`` 一样刻意不做成
-#: 配置项：槽位是「并发」预算而不是历史预算，策略写死在代码里。周期回收
-#: （``terminal-reap`` job）的周期不在这里——那是后台任务的声明，见
+#: 无 viewer 的终端静默多久即被回收（秒）。与 ``MAX_TERMINALS`` 一样刻意不做成配置项：槽位是「并发」预算而不是历史
+#: 预算，策略写死在代码里。周期回收（``terminal-reap`` job）的周期不在这里——那是后台任务的声明，见
 #: ``wing.background.terminal_reap``。
 TERMINAL_IDLE_TTL_SECONDS = 30 * 60
 
@@ -237,9 +236,8 @@ class TerminalService:
         ]
         reaped: list[str] = []
         for terminal in victims:
-            # 快照到真正关闭之间有 await 窗口（前面几个受害者正在 Pty.kill），而
-            # attach 随时可能发生：这里必须复查一次，绝不让刚挂上 viewer 的终端连人
-            # 带 shell 被收掉。复查与 close() 里的 pop / begin_close 之间没有 await，
+            # 快照到真正关闭之间有 await 窗口（前面几个受害者正在 Pty.kill），attach 随时可能发生：必须复查一次，
+            # 绝不让刚挂上 viewer 的终端连人带 shell 被收掉。复查与 close() 里的 pop / begin_close 之间没有 await，
             # 所以 attach 插不进这一格。
             if terminal.has_viewer:
                 continue

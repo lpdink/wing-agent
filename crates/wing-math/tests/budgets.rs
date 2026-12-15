@@ -13,10 +13,9 @@
 use std::time::Duration;
 use wing_math::{render_block, render_display};
 
-// 这个套件量的是**线程 CPU 时间**（`clock_gettime(CLOCK_THREAD_CPUTIME_ID)`，见 `cpu_ms`）。
-// 其它平台没有接上：**宁可编译不过，也不要悄悄回落墙钟**——回落会把并行负载下的假红
-// 原样放回来，而且零信号。当前覆盖 linux（CI：ubuntu-latest）与 macOS（本地）；
-// 其它 unix 在 `cpu_ms` 里另有一道 `compile_error!`。
+// 这个套件量的是**线程 CPU 时间**（`clock_gettime(CLOCK_THREAD_CPUTIME_ID)`，见 `cpu_ms`）。其它平台没有接上：
+// **宁可编译不过，也不要悄悄回落墙钟**——回落会把并行负载下的假红原样放回来，而且零信号。当前覆盖 linux
+// （CI：ubuntu-latest）与 macOS（本地）；其它 unix 在 `cpu_ms` 里另有一道 `compile_error!`。
 #[cfg(not(unix))]
 compile_error!(
     "budgets.rs 的计时口径是线程 CPU 时间（CLOCK_THREAD_CPUTIME_ID）：为这个平台补上 cpu_ms \
@@ -263,11 +262,9 @@ fn cpu_ms() -> f64 {
     };
     // SAFETY: 同上。
     let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    // 失败（−1）时不写 `Timespec` → 所有读数恒为 0 → 断言变成 `0 < 0 * 4` 而红，但文案是
-    // 极具误导性的 `0ns -> 0ns (quadratic?)`。必须在读数之前先炸。
-    //
-    // 不去读 errno：`rc == -1` 只有两种可能（clock id 不认 → EINVAL、指针无效 → EFAULT），
-    // 两者都是上面的常量/栈帧写错了，没有运行期分支可诊断；`assert_eq!` 已经把 rc 打出来。
+    // 失败（−1）时不写 `Timespec` → 所有读数恒为 0 → 断言变成 `0 < 0 * 4` 而红，但文案是极具误导性的
+    // `0ns -> 0ns (quadratic?)`，必须在读数之前先炸。不读 errno：`rc == -1` 只有两种可能（clock id 不认 →
+    // EINVAL、指针无效 → EFAULT），两者都是上面的常量 / 栈帧写错了，没有运行期分支可诊断。
     assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
     ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 / 1e6
 }

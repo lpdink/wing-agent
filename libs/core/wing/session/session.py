@@ -343,11 +343,9 @@ class Session:
             )
 
         self._usage = UsageTracker(self._metadata.usage, persist=self._persist_usage)
-        # 会话状态写与拆解的唯一互斥（issue #339）：`update_state` / `switch_template`
-        # / `aclose` 都跨 `await` 读改 `self._agent`，不串行就会漏 agent——并发两次切
-        # 模板各造一个新 agent（输的那个没人 shutdown），切换中被逐出则在已关闭的会话
-        # 上再装一个没人关的 worker。锁方向唯一：本锁 → agent 的 `_interrupt_lock`
-        # （agent 不反向引用 session，无环）。
+        # 会话状态写与拆解的唯一互斥（issue #339）：`update_state` / `switch_template` / `aclose` 都跨 `await` 读改
+        # `self._agent`，不串行就会漏 agent（并发两次切模板各造一个，输的那个没人 shutdown）。锁方向唯一：
+        # 本锁 → agent 的 `_interrupt_lock`（agent 不反向引用 session，无环）。
         self._state_lock = asyncio.Lock()
         self._closed = False
 
@@ -837,12 +835,9 @@ class Session:
         )
 
     def _publish_history_refresh(self) -> None:
-        # 这里的判据是「有没有人订阅这条会话」（逐出钉住的同一份关系），不是
-        # 「有没有人的 kinds 白名单里收 sync_session / session_history_refreshed」：
-        # 过滤只发生在 EventBus.emit 选收件人那一步，这份快照（含 serialize_messages）
-        # 照旧会被造出来，然后才在 emit 里被筛掉。触发点只有压缩落盘那几条路径
-        # （compaction_applied / HistoryWriteUncertain / pending compact apply），
-        # 量小，先不为它扩表——真成问题再让 subscribers_of 带上 kind 口径。
+        # 判据是「有没有人订阅这条会话」（逐出钉住的同一份关系），不是「谁的 kinds 白名单收了 sync_session /
+        # session_history_refreshed」：过滤只发生在 EventBus.emit 选收件人那一步，这份快照（含 serialize_messages）
+        # 照旧会被造出来再被筛掉。触发点只有压缩落盘那几条路径，量小，先不为它扩表。
         if event_bus.subscribers_of(self.session_id):
             self.agent.emit(
                 self.sync_event(
@@ -1453,10 +1448,9 @@ class Session:
             ValueError: 正文不可编码为 UTF-8（它在首条消息时会成为标题，也会进
                 LLM 请求体——两处都在 ``encode("utf-8")`` 处炸）
         """
-        # SessionManager._post 的 waiter 准入与 Inbox.resolve 必须在同一事件循环轮次。
-        # 期间若挂起，waiter 可能先失效，导致被拒的答复已修改 metadata。
-        # 这里的 require_utf8 与 _post 的送达 ack 前预检重复，但保留：它守的是紧随
-        # 其后的 metadata 改写与落盘——不可编码的正文必须在写盘之前失败。
+        # SessionManager._post 的 waiter 准入与 Inbox.resolve 必须在同一事件循环轮次（期间挂起会让 waiter 先失效，
+        # 被拒的答复已改 metadata）。require_utf8 与 _post 的送达 ack 前预检重复但保留：它守紧随其后的 metadata
+        # 改写与落盘——不可编码的正文必须在写盘之前失败。
         validate_message_sender(sender)
         require_utf8(content, field="message content")
         previous_title = self._metadata.session_name

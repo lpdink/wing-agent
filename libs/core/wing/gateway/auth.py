@@ -49,7 +49,7 @@ QUERY_KEY_ALLOWED_PATHS: set[str] = {"/api/session/media", "/api/workspace/read"
 
 # loopback 主机名：**修复模式**（setup mode）免 key 的判据（HTTP 侧 ``request.client.host``，WS 侧同义复用；
 # 三种拼写覆盖 uvicorn 本机监听的全部常见来源）。另两个消费方：CORS loopback 默认放通（``gateway/cors.py``）
-# 与 WS 握手的来源判据 ``cors.origin_allowed`` rule 4（同一份集合，那边**无条件**放，不带 bound_loopback）。
+# 与 WS 握手的来源判据 ``cors.origin_allowed`` rule 4（同一份集合，那边**无条件**放，不带 ``bound_loopback``）。
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 
 # ── 身份角色 ─────────────────────────────────────────────────

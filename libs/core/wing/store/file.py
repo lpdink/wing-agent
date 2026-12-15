@@ -82,11 +82,9 @@ _COMPRESS_BYTE_BUDGET = 256 * 1024 * 1024
 _COMPRESS_LEVEL = 6
 _COPY_CHUNK_BYTES = 1 << 20
 
-#: 「``.gz`` 读不动」的异常集：截断是 ``EOFError``、头 / CRC 不对是
-#: ``BadGzipFile``（``OSError`` 子类）、deflate 正文坏是 ``zlib.error``。
-#: 这是 ``UNREADABLE_HISTORY_ERRORS`` 里**排除 I/O 失败**后的那一类——写侧的
-#: ``OSError``（ENOSPC / 权限）不是"档案坏了"，该原样抛给调用方，不该记成
-#: ``archive_corrupt``。
+#: 「读不动 ``.gz``」的异常集：截断 ``EOFError``、头 / CRC 不对 ``BadGzipFile``、正文坏 ``zlib.error``——即
+#: ``UNREADABLE_HISTORY_ERRORS`` **排除 I/O 失败**后那类。写侧 ``OSError``（ENOSPC / 权限）不是「档案坏了」，
+#: 该原样抛给调用方，不该记成 ``archive_corrupt``。
 _CORRUPT_HISTORY_ERRORS = (gzip.BadGzipFile, EOFError, zlib.error)
 
 
@@ -466,9 +464,8 @@ class FileSessionStore(SessionStore):
         # 后者 = 归档区 history 形态互斥（压缩 install / `_heal_dual_form` / 解压+rename）；压缩 tmp 写与校验在锁外。
         self._file_lock = threading.Lock()
         self._archive_lock = threading.Lock()
-        # metadata 解析缓存（见 _load_metadata_at）：`会话目录 → (mtime_ns, size,
-        # ino, json.loads 的 dict)`。专用锁只护 dict 操作（锁内不做 I/O、不与
-        # _file_lock 嵌套）——list_summaries 会跑进 asyncio.to_thread 的 worker，
+        # metadata 解析缓存（见 _load_metadata_at）：`会话目录 → (mtime_ns, size, ino, dict)`。专用锁只护 dict 操作
+        # （锁内不做 I/O、不与 _file_lock 嵌套）——list_summaries 跑进 asyncio.to_thread 的 worker，
         # 而 save_metadata 的失效仍在事件循环线程。
         self._metadata_lock = threading.Lock()
         self._metadata_cache: dict[Path, tuple[int, int, int, dict[str, Any]]] = {}
@@ -540,10 +537,9 @@ class FileSessionStore(SessionStore):
                 self._metadata_cache[session_dir] = hit
                 excess = len(self._metadata_cache) - self._METADATA_CACHE_MAX
                 if excess > 0:
-                    # 上界在**插入点**兜：`_trim_metadata_cache` 只看得到 live 一轮
-                    # 扫到的目录，归档区 / 单条读取（`read_summary` / `load_metadata`
-                    # / `load_archived_metadata`）这些「只放不裁」的读者只有这里能约束。
-                    # 淘汰最早插入的（dict 保序），刚写入的条目在末尾不会被自己挤掉。
+                    # 上界在**插入点**兜：`_trim_metadata_cache` 只看得到 live 一轮扫到的目录，归档区 / 单条读取
+                    # （`read_summary` / `load_metadata` / `load_archived_metadata`）这些「只放不裁」的读者只有这里能
+                    # 约束。淘汰最早插入的（dict 保序），刚写入的条目在末尾不会被自己挤掉。
                     for key in list(self._metadata_cache)[:excess]:
                         self._metadata_cache.pop(key, None)
         try:
