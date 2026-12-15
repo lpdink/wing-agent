@@ -17,13 +17,16 @@
 //! missing / extra / renamed / retyped field into a red test.
 
 use wing_api_client::models::{
-    AsideRequest, AsideResponse, SessionListResponse, SessionListSnapshot,
+    AsideRequest, AsideResponse, HealthResponse, SessionListResponse, SessionListSnapshot,
 };
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
 
 /// `POST /api/session/aside` 的真实 200 响应体（同一个生成器，同一份 freshness 门禁）。
 const ASIDE_WIRE: &str = include_str!("fixtures/aside_response_wire.json");
+
+/// `GET /api/health` 的真实 200 响应体（同一个生成器，同一份 freshness 门禁）。
+const HEALTH_WIRE: &str = include_str!("fixtures/health_wire.json");
 
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
@@ -101,6 +104,41 @@ fn session_list_snapshot_decodes_real_gateway_rows() {
         .unwrap();
     // No interaction / creation record: the gateway falls back to the id prefix.
     assert_eq!(legacy.sort_time, 1_767_225_599.0);
+}
+
+// ── `GET /api/health` ─────────────────────────────────────────────────────
+
+fn health_payload() -> String {
+    let fixture: serde_json::Value = serde_json::from_str(HEALTH_WIRE).unwrap();
+    fixture["health_response"].as_str().unwrap().to_string()
+}
+
+/// `home` 是 CLI 认网关的凭据——漏了它就是**静默失效**。
+///
+/// 镜像里 `home` 带 `#[serde(default)]`（老网关没有这个字段）：Python 侧改名 / 改
+/// 类型时 serde 会回落到 `None`，CLI 于是把每个网关都当成「无法确认 WING_HOME」的
+/// 老网关放行，身份判据整个失效，而 Python dict 断言 / Rust 手写 JSON 单测 / probe
+/// 场景（Python 读 Python）全都还是绿的。所以这里断言它**非 null 且等于网关的值**，
+/// 再做一次整条响应的逐键 round-trip。
+#[test]
+fn health_response_decodes_the_gateways_home_from_real_gateway_json() {
+    let raw = health_payload();
+    let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let health: HealthResponse = serde_json::from_str(&raw).unwrap();
+
+    assert_eq!(health.service, "wing-gateway");
+    assert_eq!(health.status, "ok");
+    assert_eq!(
+        health.home.as_deref(),
+        Some("/fixture/wing-home"),
+        "the gateway's own WING_HOME must survive the decode — a None here means the \
+         CLI cannot tell whose gateway it is talking to"
+    );
+    assert_eq!(
+        wire(&health),
+        original,
+        "the mirror must round-trip the body"
+    );
 }
 
 // ── `POST /api/session/aside` ─────────────────────────────────────────────

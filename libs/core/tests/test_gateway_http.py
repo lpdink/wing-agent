@@ -11,6 +11,7 @@ mock 掉 runtime 就只剩 route 的胶水，证明不了这件事。
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,7 @@ from _support import gateway_auth_config
 from wing.agent import SessionBusyError, WingAgent
 from wing.context import CompactionAborted
 from wing.config import ApiKeyEntry, AuthConfig
+from wing.config.loader import get_wing_home
 from wing.event import AgentInfo, SessionInfo
 from wing.session import SessionArchivedError, TagMutation
 from wing.store import ArchivedSession, SessionUsage, TagMeta
@@ -130,6 +132,43 @@ class TestHealth:
         assert data["status"] == "ok"
         assert data["version"]
         assert data["commit"] is None or re.fullmatch(r"[0-9a-f]{7}", data["commit"])
+
+    def test_health_reports_its_wing_home(self, client: TestClient):
+        """``home`` = 网关进程解析后的 WING_HOME 根目录（前端据此认自己的网关）。
+
+        默认端口各 profile 共用：没有这一项，一个空 ``WING_HOME`` 的 CLI 会把隔壁
+        home 的网关认成自己的（`wing ps` 列出别人的任务、`wing stop` 关掉它）。
+        """
+        data = client.get("/api/health").json()
+        assert data["home"] == str(get_wing_home().parent)
+        assert data["home"] == os.environ["WING_HOME"]
+
+    def test_health_home_is_absolute_even_for_a_relative_wing_home(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        """相对的 ``WING_HOME`` 也报绝对路径 —— 否则前端只能按**自己的** cwd 去解。
+
+        网关从 ``/a`` 以 ``WING_HOME=./x`` 起、CLI 从 ``/b`` 也以 ``WING_HOME=./x``
+        跑：报相对值的话两边字面相等，判据会把两个不同目录当成同一份 home。
+        """
+        monkeypatch.setenv("WING_HOME", "./relhome")
+        data = client.get("/api/health").json()
+        assert data["home"] == os.path.abspath("./relhome")
+        assert os.path.isabs(data["home"])
+
+    def test_health_stays_200_for_a_non_utf8_wing_home(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        """非 UTF-8 的 WING_HOME 让 ``home`` 发 null，但端点**不能**变成 500。
+
+        Unix 上 WING_HOME 可以是任意字节（``os.environ`` 用 surrogateescape 解码）：
+        那样的串进不了 JSON。真让它炸的话前端会以为网关没在跑，反而去抢同一个端口。
+        发 null = 老网关语义：前端「无法确认 WING_HOME」，放行。
+        """
+        monkeypatch.setenv("WING_HOME", os.fsdecode(b"/tmp/wing-\xffhome"))
+        resp = client.get("/api/health")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["home"] is None
 
 
 # ============================================================

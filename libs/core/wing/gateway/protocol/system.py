@@ -31,6 +31,13 @@ class HealthResponse(BaseModel):
         default=None, description="构建时注入的 commit hash（短）；未知为 null"
     )
     uptime: int = Field(description="Gateway 运行时长（秒）")
+    home: str | None = Field(
+        default=None,
+        description=(
+            "网关进程解析后的 WING_HOME 根目录（绝对路径）；老网关、"
+            "以及 home 不是合法 UTF-8 的网关为 null"
+        ),
+    )
 
 
 class ReloadResultItem(BaseModel):

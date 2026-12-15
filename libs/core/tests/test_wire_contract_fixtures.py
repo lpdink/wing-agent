@@ -48,6 +48,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 from _support import REPO_ROOT
@@ -73,6 +74,8 @@ from wing.event import (
     wire_dump,
 )
 from wing.gateway.protocol.session import AsideResponse, AsideUsage
+from wing.gateway.routes import health as health_route
+from wing.gateway.routes.health import router as health_router
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
 from wing.store.models import TagMeta
@@ -93,6 +96,10 @@ ASIDE_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/aside_response_wire.json"
 )
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
+HEALTH_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/health_wire.json"
+
+#: 网关进程的 WING_HOME（`home` 字段的字面量：fixture 必须跨机器字节确定）。
+_HEALTH_WING_HOME = "/fixture/wing-home"
 
 
 @contextmanager
@@ -375,6 +382,38 @@ def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
 
+@contextmanager
+def _pinned_health() -> Generator[None]:
+    """钉住构建信息与 WING_HOME：health 响应必须跨机器 / 跨 commit 字节确定。"""
+    with (
+        patch.object(health_route, "resolve_version", lambda: "0.9.1"),
+        patch.object(health_route, "get_commit", lambda: "2ec6d4b"),
+        patch.dict(os.environ, {"WING_HOME": _HEALTH_WING_HOME}),
+    ):
+        yield
+
+
+def health_payload() -> dict[str, str]:
+    """`GET /api/health` 的 200 响应体（真实路由 + 真实 `response_model` 渲染链）。
+
+    `home` 是新加的公开字段，新网关**恒填非 null 值**：Rust 镜像漏了它时
+    `#[serde(default)]` 会静默落回 `None`，CLI 于是把每个网关都当成「无法确认
+    WING_HOME」的老网关放行 —— 身份判据整个失效，而 Python dict 断言 / Rust 手写
+    JSON 单测 / probe 场景（Python 读 Python）**全都还是绿的**。这道门禁就是为这类
+    静默降级存在的。
+
+    只替身数据源（构建信息 / `WING_HOME`）：路由、`response_model` 与 JSON 渲染全走
+    生产路径，形状漂移会直接改变产物。
+    """
+    app = FastAPI()
+    app.state.server = SimpleNamespace(uptime=61)
+    app.include_router(health_router)
+    with _pinned_health():
+        resp = TestClient(app).get("/api/health")
+    assert resp.status_code == 200, resp.text
+    return {"health_response": resp.content.decode()}
+
+
 def _render_jsonl(frames: list[str]) -> str:
     return "\n".join(frames) + "\n"
 
@@ -392,6 +431,7 @@ def test_fixtures_match_real_serialization() -> None:
         API_FIXTURE: _render(session_list_payloads()),
         ASIDE_FIXTURE: _render(aside_response_payload()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
+        HEALTH_FIXTURE: _render(health_payload()),
     }
     for path, content in expected.items():
         assert path.read_text() == content, (
@@ -568,6 +608,8 @@ if __name__ == "__main__":
         API_FIXTURE.write_text(_render(session_list_payloads()))
         ASIDE_FIXTURE.write_text(_render(aside_response_payload()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
+        HEALTH_FIXTURE.write_text(_render(health_payload()))
     print(f"wrote {API_FIXTURE}")
     print(f"wrote {ASIDE_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")
+    print(f"wrote {HEALTH_FIXTURE}")

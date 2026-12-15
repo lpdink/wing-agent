@@ -1,0 +1,3 @@
+{
+  "health_response": "{\"service\":\"wing-gateway\",\"status\":\"ok\",\"version\":\"0.9.1\",\"commit\":\"2ec6d4b\",\"uptime\":61,\"home\":\"/fixture/wing-home\"}"
+}

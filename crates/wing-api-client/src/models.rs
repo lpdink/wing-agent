@@ -538,6 +538,12 @@ pub struct HealthResponse {
     #[serde(default)]
     pub commit: Option<String>,
     pub uptime: i64,
+    /// 网关进程解析后的 `WING_HOME` 根目录；老网关没有该字段时为 None。
+    ///
+    /// 前端拿它和自己的 wing root 比对，判断端点上的网关是不是**本**
+    /// `WING_HOME` 的进程（`crates/wing/src/cmd/gateway_identity.rs`）。
+    #[serde(default)]
+    pub home: Option<String>,
 }
 
 // ============================================================
@@ -2359,6 +2365,33 @@ mod tests {
         }"#;
         let health: HealthResponse = serde_json::from_str(current).unwrap();
         assert_eq!(health.commit.as_deref(), Some("3e6e472"));
+    }
+
+    #[test]
+    fn health_home_optional() {
+        // Old gateways send no `home`: the field must decode as None rather than
+        // fail the whole response (a CLI that cannot read health cannot even say
+        // "not running").
+        let old = r#"{
+            "service": "wing-gateway",
+            "status": "ok",
+            "version": "0.4.1",
+            "uptime": 42
+        }"#;
+        let health: HealthResponse = serde_json::from_str(old).unwrap();
+        assert_eq!(health.home, None);
+
+        // Current gateways report the WING_HOME root the process itself resolved.
+        let current = r#"{
+            "service": "wing-gateway",
+            "status": "ok",
+            "version": "0.9.1",
+            "commit": "3e6e472",
+            "uptime": 42,
+            "home": "/Users/someone/.wing"
+        }"#;
+        let health: HealthResponse = serde_json::from_str(current).unwrap();
+        assert_eq!(health.home.as_deref(), Some("/Users/someone/.wing"));
     }
 
     /// 请求体只发 `model_id`：`model` / `provider` 必须不存在（两者已删）。
