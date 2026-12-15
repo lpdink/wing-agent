@@ -18,7 +18,7 @@ import pytest
 
 from wing.schema import ToolError
 from wing.tool_registry import tool_registry
-from wing.tools.builtin.edit import edit_file
+from wing.tools.builtin.edit import _ambiguous_lines, edit_file
 
 
 class _StubCtx:
@@ -122,12 +122,27 @@ class TestEditErrors:
         with pytest.raises(ToolError, match="old_string not found"):
             await edit_file(str(p), "zzz", "x", ctx=_StubCtx())  # type: ignore[arg-type]
 
+    def test_ambiguous_preview_stops_after_five_overlapping_matches(self):
+        class CountingStr(str):
+            calls = 0
+
+            def find(self, sub: str, start: int = 0, end: int | None = None) -> int:
+                self.calls += 1
+                return super().find(sub, start, end)
+
+        content = CountingStr("aaa\n" * 32)
+        assert _ambiguous_lines(content, "aa") == "1, 1, 2, 2, 3"
+        assert content.calls == 5
+
     @pytest.mark.asyncio
     async def test_ambiguous_hints_replace_all(self, tmp_path: Path):
         p = tmp_path / "f.txt"
-        p.write_text("foo\nfoo\n")
-        with pytest.raises(ToolError, match="use replace_all=True"):
+        p.write_bytes(b"foo\rfoo\r\n")
+        with pytest.raises(ToolError) as exc:
             await edit_file(str(p), "foo", "x", ctx=_StubCtx())  # type: ignore[arg-type]
+        assert str(exc.value) == (
+            "edit: ambiguous (2 matches) at lines: 1, 2 — use replace_all=True"
+        )
 
     @pytest.mark.asyncio
     async def test_empty_old_string_rejected(self, tmp_path: Path):

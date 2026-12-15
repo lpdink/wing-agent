@@ -217,9 +217,11 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
     assert (
         _error(session, "e_empty_file") == "edit: old_string not found (file is empty)"
     )
-    ambiguous = _error(session, "e_ambiguous")
-    assert ambiguous.startswith("edit: ambiguous (7 matches) at lines: "), ambiguous
-    assert ambiguous.endswith("1, 2, 3, 4, 5 — use replace_all=True"), ambiguous
+    assert _error(session, "e_ambiguous") == (
+        "edit: ambiguous (7 matches) at lines: 1, 2, 3, 4, 5 — use replace_all=True"
+    )
+    assert (probe.workspace / "ambig.txt").read_bytes() == STORY.encode()
+    assert not _diffs(session, f"{root}/ambig.txt")
     assert _error(session, "e_empty_old") == "edit: old_string cannot be empty"
     assert _error(session, "e_missing") == f"edit: {root}/nope.txt: No such file"
     assert _error(session, "e_dir") == f"edit: {root}/adir: Is a directory"
