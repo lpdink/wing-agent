@@ -173,6 +173,22 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(request["session_id"], SESSION_ID);
                 assert_eq!(header_value(&head, "x-client-id"), Some("fake"));
+                // `wing wait` reads only `TurnResult`, so its subscription asks for
+                // live events only and narrows the stream to that one type: no
+                // `sync_session` snapshot (up to 2.4 MB), no reasoning /
+                // tool_call_stream increments.
+                //
+                // The two keys are spelled out literally on purpose — the other
+                // half of this cross-language pair is the Python side that accepts
+                // them: `TestSessionSubscribe` in
+                // `libs/core/tests/test_gateway_http.py`. Rename either one and
+                // only that pair goes red.
+                assert_eq!(request["replay"], false, "wait must not replay: {request}");
+                assert_eq!(
+                    request["kinds"],
+                    serde_json::json!(["turn_result"]),
+                    "wait must narrow the live stream to turn_result: {request}"
+                );
                 ("200 OK", "{}".to_string())
             }
             "/api/session/status" => {

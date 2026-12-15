@@ -107,6 +107,19 @@ class SubscribeRequest(BaseModel):
 
     session_id: str = Field(description="要订阅的 session ID")
     replay: bool = Field(default=True, description="订阅时推送完整会话快照")
+    kinds: list[str] | None = Field(
+        default=None,
+        description=(
+            "只投递这些 type 的**实时**事件（EVENT_TYPES 里的名字；未知名字 → 400）。"
+            "null / 缺省 = 全部（现状）。"
+            "筛的是经路由表投递的 scope=session 实时事件：订阅**那一刻**的 sync_session "
+            "快照由 replay 单独控制、不受 kinds 影响；但压缩后重建历史的那份 "
+            "session_history_refreshed 走路由，要它就得把它写进 kinds。"
+            "白名单是硬过滤，ask / ask_settled 这类事件也不例外。"
+            "[] = 一个实时事件都不收（不是「全部」）——订阅关系照旧挂着，"
+            "会话照旧算「被订阅」（钉住不逐出）。"
+        ),
+    )
 
 
 class UnsubscribeRequest(BaseModel):

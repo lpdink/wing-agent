@@ -446,8 +446,14 @@ class TestHydration:
         assert restored is not session and restored.session_id == sid
         assert restored.context_manager.get_context_window() == []
 
+    @pytest.mark.parametrize(
+        "subscribe_kwargs",
+        [{}, {"replay": False, "kinds": ["turn_result"]}],
+        ids=["full-snapshot", "live-turn-result-only"],
+    )
     @pytest.mark.asyncio
-    async def test_runtime_subscribe_hydrates_evicted_session(self):
+    async def test_runtime_subscribe_hydrates_evicted_session(self, subscribe_kwargs):
+        """被逐出的会话照样水合——`replay=False` / `kinds` 只影响「发什么」。"""
         runtime = _runtime()
         session = runtime.create_session()
         _seed(session, "hello")
@@ -456,9 +462,11 @@ class TestHydration:
         runtime.sm.evict(sid, reason="test")
         await runtime.sm.wait_teardowns()
 
-        runtime.subscribe("client-x", sid)
+        runtime.subscribe("client-x", sid, **subscribe_kwargs)
         try:
             assert runtime.sm.get_session(sid) is not None
+            # 收窄事件流不等于取消订阅：逐出钉住的判据照旧认它。
+            assert event_bus.subscribers_of(sid) == {"client-x"}
         finally:
             runtime.unsubscribe("client-x", sid)
 

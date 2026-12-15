@@ -49,7 +49,9 @@ OPENAPI_METADATA: dict = {
         "\n"
         "1. 客户端建立 WS 连接，获取 `client_id`\n"
         "2. 通过 HTTP `POST /api/session/create` 创建 session\n"
-        "3. 通过 HTTP `POST /api/session/subscribe`（携带 `X-Client-Id` header）订阅 session 事件\n"
+        "3. 通过 HTTP `POST /api/session/subscribe`（携带 `X-Client-Id` header）订阅 session 事件："
+        "请求体的 `replay` 决定要不要订阅那一刻的会话快照，`kinds` 是这之后实时事件的 "
+        "type 白名单（缺省 = 全部，`[]` = 一条都不收）\n"
         "4. 一个 WS 连接可以订阅多个 session\n"
     ),
     "version": OPENAPI_VERSION,
