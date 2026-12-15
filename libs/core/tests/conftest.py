@@ -83,6 +83,20 @@ _TEST_SESSIONS_DIR = tempfile.mkdtemp(prefix="wing-test-sessions-")
 os.environ["WING_SESSIONS_PATH"] = _TEST_SESSIONS_DIR
 
 
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: pytest.ExitCode) -> None:
+    """删掉本进程 ``mkdtemp`` 出来的 session 根；非全绿时保留现场并打印路径。
+
+    对齐 `tmp_path` 的口径：只删自己建的那一个绝对路径，不 glob、不碰父目录。
+    xdist 的每个 worker / controller 都是独立进程、各自建一枚，拿到的 `exitstatus`
+    也是它自己的分片结果——绿的分片删自己那份，红的那份留着可查。
+    """
+    if exitstatus == pytest.ExitCode.OK:
+        shutil.rmtree(_TEST_SESSIONS_DIR, ignore_errors=True)
+    else:
+        print(f"\nwing-test-sessions kept for inspection: {_TEST_SESSIONS_DIR}")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _install_wing() -> None:
     """显式安装内置能力——测试侧的组合根等价物。
