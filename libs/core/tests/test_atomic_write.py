@@ -187,6 +187,23 @@ class TestOutOfSpace:
         assert caught.value.errno == errno.ENOSPC
         assert not target.parent.exists()
 
+    def test_missing_parent_directory_other_oserror_is_not_translated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """建目录失败的别的 errno（只读挂载 / 权限）不冒充磁盘满。"""
+        target = tmp_path / "sessions" / "sid-1" / "metadata.json"
+
+        def boom(self, *_args, **_kwargs):
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(self))
+
+        monkeypatch.setattr(Path, "mkdir", boom)
+
+        with pytest.raises(OSError) as caught:
+            atomic_write_text(target, "x")
+
+        assert not isinstance(caught.value, OutOfSpaceError)
+        assert caught.value.errno == errno.EACCES
+
     @pytest.mark.parametrize(
         "raw", [OSError(errno.ENOSPC), OSError(errno.ENOSPC, None)], ids=str
     )
