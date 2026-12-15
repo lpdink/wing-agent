@@ -23,7 +23,7 @@ from wing.gateway import metrics as gateway_metrics
 from wing.gateway.auth import AuthMiddleware, LOOPBACK_HOSTS
 from wing.gateway.cors import install_cors
 from wing.gateway.openapi import OPENAPI_METADATA
-from wing.gateway.protocol import error_response
+from wing.gateway.protocol import disk_full_detail, error_response
 from wing.gateway.routes import register_routes
 from wing.gateway.setup_guard import (
     SetupGuardMiddleware,
@@ -35,17 +35,6 @@ from wing.session import SessionArchivedError
 
 if TYPE_CHECKING:
     from wing.gateway.server import GatewayServer
-
-
-def disk_full_detail(exc: OutOfSpaceError) -> str:
-    """507 的 detail：失败的是**哪个文件**（目标路径，不是 tmp 名）+ OS 文案 + 下一步。
-
-    ``filename`` 由 :meth:`OutOfSpaceError.from_os_error` 钉成目标路径——报 tmp 名
-    等于让用户去看一个紧接着就被 ``_discard_tmp`` 删掉的文件。
-    """
-    reason = exc.strerror or "No space left on device"
-    where = exc.filename or "wing 数据目录"
-    return f"{where} 写不进去（{reason}）：磁盘已满或配额用尽，腾出空间后重试"
 
 
 def _register_error_handlers(app: FastAPI) -> None:

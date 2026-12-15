@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,6 +24,7 @@ from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 
 from _support import gateway_auth_config
+from wing.common.fs import out_of_space_error
 from wing.common.utils import InvalidInputError
 from wing.config import ApiKeyEntry
 
@@ -144,6 +146,36 @@ class TestErrorFrameCorrelation:
         assert "session_id" not in error, error
         assert error["request_id"] != REQUEST, error
         server.runtime.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_disk_full_carries_507_and_the_error_code(self):
+        """磁盘写不进去：错误帧带 507 + `disk_full`（与 HTTP 同口径）。
+
+        TUI 的普通发送走的是这条 WS 通道，不是 `POST /api/session/send`——只给
+        HTTP 一个 507 的话，主用户面上这一类失败仍是无码的 500。
+        """
+        server = _make_server()
+        target = "/home/wing/.wing/core/sessions/" + SESSION + "/metadata.json"
+        server.runtime.post = AsyncMock(
+            side_effect=out_of_space_error(
+                OSError(errno.ENOSPC, "No space left on device"), target
+            )
+        )
+
+        ws = await _drive(
+            server,
+            [{"request_id": REQUEST, "session_id": SESSION, "content": "hi"}],
+        )
+
+        errors = ws.errors()
+        assert len(errors) == 1, ws.sent
+        error = errors[0]
+        assert error["request_id"] == REQUEST, error
+        assert error["session_id"] == SESSION, error
+        assert error["status_code"] == 507, error
+        assert error["error_code"] == "disk_full", error
+        assert target in error["message"], error
+        assert "No space left on device" in error["message"], error
 
     @pytest.mark.asyncio
     async def test_server_error_after_frame_context_keeps_session(self):

@@ -201,7 +201,7 @@ fn disk_full_error_body_decodes_into_the_structured_mirror() {
     // Python 侧 `exclude_none=True`：这两个键缺席 → None（不是空串）。
     assert!(body.session_id.is_none());
     assert!(body.uuid.is_none());
-    // 线上真是这两个键（多一个字段就会在这里显形；serde_json 的 Map 按 key 排序）。
+    // 线上真是这两个键（多一个字段就会在这里显形）。
     let mut keys: Vec<&str> = original
         .as_object()
         .unwrap()

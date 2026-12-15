@@ -35,6 +35,7 @@ from wing.common.fs import (
     atomic_write_bytes,
     atomic_write_json,
     is_out_of_space,
+    out_of_space_error,
 )
 from wing.common.logger import log
 from wing.common.utils import is_valid_session_id, validate_session_id
@@ -204,8 +205,18 @@ class FileMessageLog(MessageLog):
             return
         started = perf_counter()
         blobs = [json.dumps(r, ensure_ascii=False).encode("utf-8") for r in records]
-        self._path.mkdir(parents=True, exist_ok=True)
-        with open(self._path / self._HISTORY, "ab") as f:
+        hist = self._path / self._HISTORY
+        try:
+            self._path.mkdir(parents=True, exist_ok=True)
+            handle = open(hist, "ab")
+        except OSError as exc:
+            # 建目录 / 建文件同样要写盘（新会话的第一次追加）：满盘时这里就是
+            # ENOSPC，与写入那一步同一次翻译。
+            if is_out_of_space(exc):
+                record_error("store", "no_space")
+                raise out_of_space_error(exc, hist) from exc
+            raise
+        with handle as f:
             with self._tails.lock:
                 previous = self._tails.offsets.get(self._path)
                 start = f.tell() if previous is None else previous
@@ -230,9 +241,15 @@ class FileMessageLog(MessageLog):
                     self._restore_tail(f, start)
                 except OSError as rollback_error:
                     record_error("store", "write_uncertain")
+                    # 满盘时这条路才是**真实**落点：`_restore_tail` 第一行就是
+                    # ``f.flush()``，写不进去的那批字节再 flush 一次必然再 ENOSPC。
+                    # 语义仍是「写入结果未知」（不发 507：盘上可能留了半批，要
+                    # 走恢复），但盘满这个事实要留下来——计数 + 消息里点名。
+                    if is_out_of_space(exc) or is_out_of_space(rollback_error):
+                        record_error("store", "no_space")
                     raise HistoryWriteUncertain(
                         f"history append could not be rolled back at offset {start} "
-                        "(write outcome unknown)"
+                        f"(write outcome unknown; target {hist}): {exc}"
                     ) from rollback_error
                 with self._tails.lock:
                     self._tails.offsets.pop(self._path)
@@ -242,9 +259,7 @@ class FileMessageLog(MessageLog):
                     # OutOfSpaceError 让网关回 507 disk_full（`_write_atomically`
                     # 那处是同一个翻译）。
                     record_error("store", "no_space")
-                    raise OutOfSpaceError.from_os_error(
-                        exc, self._path / self._HISTORY
-                    ) from exc
+                    raise out_of_space_error(exc, hist) from exc
                 # 其余 OSError 原样抛出：瞬时 I/O 失败不该被误报成写满。
                 # `HistoryWriteUncertain`（回滚也失败时从上一个 except 抛出）不在
                 # 此列：它是"写入结果未知"的独立结论，errno 是 None，天然不参与

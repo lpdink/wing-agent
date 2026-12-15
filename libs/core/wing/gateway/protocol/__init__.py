@@ -22,7 +22,12 @@ Rust 侧的 ``crates/wing-api-client/src/models.rs`` 是**手写镜像**（没�
 
 from __future__ import annotations
 from .agent import ResolveAgentRequest, ResolvedAgent
-from .errors import HTTP_ERROR_TYPES, ErrorResponse, error_response
+from .errors import (
+    HTTP_ERROR_TYPES,
+    ErrorResponse,
+    disk_full_detail,
+    error_response,
+)
 from .session import (
     ArchiveRequest,
     AsideRequest,
@@ -205,5 +210,6 @@ __all__ = [
     "WakeCreateResponse",
     "WakeInfo",
     "WakeListResponse",
+    "disk_full_detail",
     "error_response",
 ]

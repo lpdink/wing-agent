@@ -27,6 +27,7 @@ import uuid
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
+from wing.common.fs import OutOfSpaceError
 from wing.common.logger import log
 from wing.common.utils import InvalidInputError, validate_request_id
 from wing.event import ErrorEvent
@@ -37,7 +38,13 @@ from wing.request_context import (
 )
 
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
-from wing.gateway.protocol import ClientRequest, ConnectResponse, ToolCallResult
+from wing.gateway.protocol import (
+    HTTP_ERROR_TYPES,
+    ClientRequest,
+    ConnectResponse,
+    ToolCallResult,
+    disk_full_detail,
+)
 from wing.telemetry.errors import record_error
 from wing.tool_registry import DEFAULT_NAMESPACE
 
@@ -176,12 +183,20 @@ async def handle_ws(ws: WebSocket) -> None:
                 # 「请求输入非法」是客户端的问题，不是服务端炸了：与 HTTP 的
                 # 400 同口径（WS 没有状态码，状态码放在错误帧里供脚本分流）。
                 rejected = isinstance(e, InvalidInputError)
+                # 写不进去（磁盘满 / 配额用尽）：与 HTTP 的 507 同口径——TUI 的普通
+                # 发送走的就是这条通道（不是 POST /api/session/send），不给它码的话
+                # 主用户面上这一类失败仍是无码的 500。
+                disk_full = isinstance(e, OutOfSpaceError)
                 error = ErrorEvent(
-                    message=str(e),
+                    message=disk_full_detail(e) if disk_full else str(e),
                     session_id=ctx.session_id,
                     request_id=ctx.request_id or uuid.uuid4().hex,
-                    status_code=400 if rejected else 500,
-                    error_code=getattr(e, "code", None) if rejected else None,
+                    status_code=400 if rejected else (507 if disk_full else 500),
+                    error_code=(
+                        getattr(e, "code", None)
+                        if rejected
+                        else (HTTP_ERROR_TYPES[507] if disk_full else None)
+                    ),
                 )
                 await server.send_ws_error(ws, error)
             finally:

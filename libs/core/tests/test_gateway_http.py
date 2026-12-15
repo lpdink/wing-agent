@@ -1711,6 +1711,26 @@ class TestSessionCompact:
         assert resp.status_code == 409
         assert "not idle" in resp.json()["detail"]
 
+    def test_compact_disk_full_returns_507(self, client: TestClient, mock_runtime):
+        """压缩是写链操作：磁盘写不进去 → 507 disk_full，不是被 `except Exception`
+        折成的 500（那正是本 PR 要消灭的形状）。"""
+        from wing.common.fs import out_of_space_error
+
+        target = "/home/wing/.wing/core/sessions/test-id/history.jsonl"
+        mock_runtime.compact_session = AsyncMock(
+            side_effect=out_of_space_error(
+                OSError(errno.ENOSPC, "No space left on device"), target
+            )
+        )
+
+        resp = client.post("/api/session/compact", json={"session_id": "test-id"})
+
+        assert resp.status_code == 507, resp.text
+        body = resp.json()
+        assert body["error"] == "disk_full"
+        assert target in body["detail"], body
+        assert "No space left on device" in body["detail"], body
+
     def test_compact_forwards_instruction(self, client: TestClient, mock_runtime):
         """instruction 随请求体透传给 runtime.compact_session。"""
         mock_runtime.compact_session = AsyncMock(return_value=(1000, 200))
@@ -3120,12 +3140,12 @@ class TestDiskFullErrorShape:
     """
 
     def test_disk_full_is_structured_507(self, client, mock_runtime):
-        from wing.common.fs import OutOfSpaceError
+        from wing.common.fs import out_of_space_error
 
         target = "/home/wing/.wing/core/sessions/sid-1/metadata.json"
 
         def boom(**_kwargs):
-            raise OutOfSpaceError.from_os_error(
+            raise out_of_space_error(
                 OSError(errno.ENOSPC, "No space left on device"), target
             )
 

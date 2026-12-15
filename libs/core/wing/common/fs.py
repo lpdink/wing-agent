@@ -15,6 +15,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from wing.common.logger import log
+
 
 def _tmp_path(path: Path) -> Path:
     """落盘临时文件名：pid + 线程 id 双层唯一。
@@ -80,15 +82,26 @@ class OutOfSpaceError(OSError):
     ``_discard_tmp`` 删掉，报它等于让用户去看一个已经不存在的文件。
     """
 
-    @classmethod
-    def from_os_error(cls, err: OSError, target: Path | str) -> OutOfSpaceError:
-        """从写失败的原生 OSError 构造：errno 保留，``filename`` 钉成目标路径。
 
-        ``strerror`` 按 errno 兜底（``OSError(errno)`` 单参构造的 ``strerror`` 是
-        None，原样塞进 detail 会变成 "None"）。
-        """
-        reason = err.strerror or os.strerror(err.errno or errno.ENOSPC)
-        return cls(err.errno, reason, str(target))
+def out_of_space_error(err: OSError, target: Path | str) -> OutOfSpaceError:
+    """把一次「写不进去」的 OSError 翻成 ``OutOfSpaceError``（调用方 ``raise``）。
+
+    ``filename`` 钉成**目标**路径（不是 tmp 名）。errno / ``strerror`` 都兜底：
+    ``OSError(errno)`` 单参构造的 errno 与 ``strerror`` 都是 None
+    （``OSError(28, None)`` 只有后者是 None），原样塞进 detail 会变成
+    "None 写不进去" 或 "[Errno None]"。
+
+    这里同时打一行 WARNING——`str(exc)` 的形状是
+    ``[Errno 28] No space left on device: '<目标路径>'``，与事故日志同款（写满
+    事故的复盘就是靠 ``grep "No space left"`` 拉出窗口的）。日志放在翻译点
+    而不是网关边界：写满会从 HTTP / WS / 后台 turn / 工具面四条路炸出来，
+    只在其中一个面上记录会让另外三条只剩计数器。
+    """
+    code = err.errno if err.errno is not None else errno.ENOSPC
+    reason = err.strerror or os.strerror(code)
+    error = OutOfSpaceError(code, reason, str(target))
+    log.warning(f"write failed: {error}")
+    return error
 
 
 def _write_atomically(
@@ -115,6 +128,12 @@ def _write_atomically(
         path.parent.mkdir(parents=True, exist_ok=True)
     except FileExistsError as exc:
         raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(path)) from exc
+    except OSError as exc:
+        # 建目录本身也要写盘（新会话第一次落盘先建 `<root>/<sid>/`）：满盘时
+        # 这里就是 ENOSPC。同一次翻译——不翻的话它就是一条逃出网关的纯文本 500。
+        if is_out_of_space(exc):
+            raise out_of_space_error(exc, path) from exc
+        raise
 
     tmp = _tmp_path(path)
     mode = _target_mode(path)
@@ -145,7 +164,7 @@ def _write_atomically(
             # 网关边界据此回 507 disk_full（而不是一句无码的纯文本 500）。
             # 计数不在这里做：`common` 是叶子层，不能依赖 telemetry（R5 分层
             # 守门）——写它的调用方（如 store）在自己那一层计。
-            raise OutOfSpaceError.from_os_error(exc, path) from exc
+            raise out_of_space_error(exc, path) from exc
         # 其余 OSError（EACCES / EIO / ENOTDIR…）原样抛出：它们是别的问题，
         # 不该被误报成磁盘满。
         raise

@@ -6,7 +6,7 @@ RPC 风格（不是 RESTful）：目录、取值、状态、保存各自一个�
 
 - **校验失败走 HTTP 200 + ``ok=false`` + problems**：
   请求本身合法，是用户填的内容不合法——这是业务结果不是协议错误。HTTP 错误码只留给
-  协议级失败：409（指纹不匹配）/ 401·403（鉴权）/ 500（写盘失败）。
+  协议级失败：409（指纹不匹配）/ 401·403（鉴权）/ 507（磁盘写满）/ 500（其它写盘失败）。
 - **读端点不经过 ``server.runtime``**：setup mode 下 ``server.runtime`` 抛
   ``SetupModeError``，而 ``schema`` / ``get`` / ``status`` 必须仍可用（守门白名单）。
   它们由 ``config.document`` 的纯函数 + 投影组合而成；写路径（保存事务）仍住 runtime。
@@ -25,6 +25,7 @@ from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import JSONResponse
 
 from wing.build_info import resolve_version
+from wing.common.fs import OutOfSpaceError
 from wing.config import (
     ConfigProblem,
     build_catalog,
@@ -46,6 +47,7 @@ from wing.gateway.protocol import (
     SettingsSetRequest,
     SettingsSetResponse,
     SettingsStatusResponse,
+    disk_full_detail,
     error_response,
 )
 from wing.gateway.projection import (
@@ -199,7 +201,13 @@ async def settings_status(request: Request) -> SettingsStatusResponse:
 @router.post(
     "/api/settings/set",
     response_model=SettingsSetResponse,
-    responses={409: {"model": ErrorResponse, "description": "指纹不匹配（乐观并发）"}},
+    responses={
+        409: {"model": ErrorResponse, "description": "指纹不匹配（乐观并发）"},
+        507: {
+            "model": ErrorResponse,
+            "description": "磁盘写满 / 配额用尽（disk_full）",
+        },
+    },
     summary="保存配置（校验 → 备份 → 原子写 → 热重载）",
 )
 async def settings_set(
@@ -209,7 +217,9 @@ async def settings_set(
 
     - 校验失败 → **200 + ``ok=false`` + problems**（文件一个字节都没写）；
     - 指纹不匹配 → **409**（乐观并发；文件未被触碰）；
-    - 写盘失败 → **500**（``OSError``：磁盘满 / 权限）。
+    - 磁盘写不进去 → **507**（``OutOfSpaceError``：ENOSPC / EDQUOT + ``disk_full``，
+      与其它写路径同一个口径——重试不会好，别混进 500）；
+    - 其它写盘失败 → **500**（``OSError``：权限等）。
     """
     server = get_server(request)
     try:
@@ -218,6 +228,11 @@ async def settings_set(
         )
     except SettingsConflictError as exc:
         return error_response(409, str(exc), error="conflict")
+    except OutOfSpaceError as exc:
+        # `config.yaml` / `.bak` 的原子写就在这里。OutOfSpaceError 是 OSError 子类
+        # ——不先接住它就会被下面那句折成 500 internal_error，客户端仍然判不出
+        # 「重试不会好」（本路由的 507 与 app.py 的兜底 handler 同一个形状）。
+        raise HTTPException(status_code=507, detail=disk_full_detail(exc))
     except OSError as exc:
         raise HTTPException(
             status_code=500, detail=f"failed to write config.yaml: {exc}"
