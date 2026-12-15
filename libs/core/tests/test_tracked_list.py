@@ -8,6 +8,8 @@
 5. find: 按 uuid 查找
 6. load: 从 history.jsonl 恢复混合链（Message + 事件记录按 role 分发）
 7. 混合链：事件节点与 Message 同链，rewind/fork 凭链序工作
+8. walk_full_chain / 内存 full chain map
+9. 加载期拓扑占位：读不回来的记录不吞掉它之前的整段会话（issue #318）
 """
 
 import json
@@ -1011,7 +1013,11 @@ class TestMixedChain:
         assert fc[2].parent_uuid == fc[1].uuid
 
     def test_load_skips_unknown_event_type(self, tmp_dir):
-        """未知事件 type 的记录被跳过（前向容忍），其余节点照常恢复。"""
+        """未知事件 type 的记录不成为节点（前向容忍），但链上留一个拓扑占位。
+
+        它和校验失败的记录同口径：不进窗口、不 WARN，但它是链上的断点，不占位
+        就会连带吞掉它之前的整段会话。
+        """
         tl: TrackedList[Message] = TrackedList(FileMessageLog(tmp_dir))
         tl.append(Message(role="user", content="hi"))
 
@@ -1030,8 +1036,11 @@ class TestMixedChain:
             )
 
         tl2 = TrackedList.load(FileMessageLog(tmp_dir), Message)
-        assert len(tl2.active_chain) == 1
-        assert tl2.active_chain[0].content == "hi"
+        chain = tl2.active_chain
+        assert [node.uuid for node in chain] == [tl[0].uuid, "ev-1"]
+        assert chain[0].content == "hi"
+        assert isinstance(chain[1], UnreadableRecord)
+        assert chain[1].kind == "from_the_future"
 
     def test_persist_shrink_and_turn_result_disk_exclude(self, tmp_dir):
         """落盘集合收缩 + turn_result.result 字段级排除（经 sink 分流到存储边界）。
@@ -1238,10 +1247,15 @@ class TestUnreadablePlaceholder:
         (placeholder,) = [
             n for n in loaded.active_chain if isinstance(n, UnreadableRecord)
         ]
+        assert placeholder.role == "unreadable"
         assert not isinstance(placeholder, Message)
         assert not isinstance(placeholder, WingEvent)
         assert placeholder not in cm.get_context_window()
         assert placeholder not in cm.get_active_events(pending_ask_ids={"call-1"})
+        # /rewind 候选是完整链上的 user 消息——占位不在其中
+        assert placeholder.uuid not in {
+            target["uuid"] for target in cm.get_branch_targets()
+        }
 
     def test_record_without_uuid_leaves_no_placeholder(self, tmp_dir, wing_warnings):
         """没有 uuid 的记录桥接不了（不可能是谁的 parent_uuid）→ 跳过不变。"""
@@ -1366,3 +1380,176 @@ class TestUnreadablePlaceholder:
         assert isinstance(head, Message)
         assert head.content == "hi"
         assert isinstance(loaded.find("u2"), UnreadableRecord)
+
+    def test_unknown_event_in_the_middle_keeps_the_prefix(self, tmp_dir):
+        """未知事件 type 在链中间：前向容忍（不进窗口）但同样不吞前缀。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hi", "uuid": "u1"},
+                {
+                    "role": "event",
+                    "type": "from_the_future",
+                    "uuid": "e1",
+                    "parent_uuid": "u1",
+                },
+                {
+                    "role": "assistant",
+                    "uuid": "a1",
+                    "parent_uuid": "e1",
+                    "content_blocks": [{"type": "text", "text": "done"}],
+                },
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        chain = loaded.active_chain
+        assert [node.uuid for node in chain] == ["u1", "e1", "a1"]
+        assert isinstance(chain[1], UnreadableRecord)
+        assert chain[1].kind == "from_the_future"
+        assert [m.content for m in _cm(loaded).get_context_window()] == ["hi", "done"]
+
+    def test_unreadable_first_record_is_a_root_placeholder(self, tmp_dir):
+        """坏记录是第一条：占位是链的根，后面的记录照常接在它身上。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {
+                    "role": "user",
+                    "uuid": "u0",
+                    "content_blocks": [{"type": "text", "text": "bad"}],
+                },
+                {"role": "user", "content": "hi", "uuid": "u1", "parent_uuid": "u0"},
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        chain = loaded.active_chain
+        assert [node.uuid for node in chain] == ["u0", "u1"]
+        assert isinstance(chain[0], UnreadableRecord)
+        assert chain[0].parent_uuid is None
+        assert [m.content for m in _cm(loaded).get_context_window()] == ["hi"]
+
+    @pytest.mark.parametrize("bad_uuid", ["", 7, None])
+    def test_uuid_that_cannot_be_bridged_is_skipped(self, tmp_dir, bad_uuid):
+        """空串 / 非字符串 / 缺席的 uuid 桥接不了（没人能指着它）→ 不建占位。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hi", "uuid": "u1"},
+                {
+                    "role": "user",
+                    "uuid": bad_uuid,
+                    "parent_uuid": "u1",
+                    "content_blocks": [{"type": "text", "text": "bad"}],
+                },
+                {"role": "user", "content": "after", "uuid": "u3", "parent_uuid": "u1"},
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        assert [node.uuid for node in loaded.active_chain] == ["u1", "u3"]
+        assert not any(isinstance(n, UnreadableRecord) for n in loaded.active_chain)
+
+    def test_placeholder_cannot_be_persisted(self, tmp_dir):
+        """写路径拒绝占位节点：它永远不会被写进 history.jsonl（自我污染）。
+
+        load 只读：占位活在内存链上，落盘侧一个字节不变。
+        """
+        FileMessageLog(tmp_dir).append(self.PREFIX)
+        history = tmp_dir / "history.jsonl"
+        before = history.read_bytes()
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+        (placeholder,) = [
+            n for n in loaded.active_chain if isinstance(n, UnreadableRecord)
+        ]
+        assert history.read_bytes() == before
+
+        tl: TrackedList[ChainNode] = TrackedList(FileMessageLog(tmp_dir))
+        for write in (tl.append, tl.append_detached):
+            with pytest.raises(TypeError, match="load-only"):
+                write(placeholder)
+        with pytest.raises(TypeError, match="load-only"):
+            tl.extend_detached([placeholder])
+        assert history.read_bytes() == before
+
+    def test_reload_round_trip_after_appending_to_a_placeholder_tip(self, tmp_dir):
+        """占位链尖上续写 → 重新加载：占位与续写都在，拓扑连得上。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hi", "uuid": "u1"},
+                {
+                    "role": "user",
+                    "uuid": "u2",
+                    "parent_uuid": "u1",
+                    "content_blocks": [{"type": "text", "text": "bad"}],
+                },
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+        tail = Message(role="assistant", content_blocks=[TextBlock(text="next")])
+        loaded.append(tail)
+
+        reloaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+        chain = reloaded.active_chain
+        assert [node.uuid for node in chain] == ["u1", "u2", tail.uuid]
+        assert isinstance(chain[1], UnreadableRecord)
+        # 落盘记录里没有占位节点（写路径只写了续写的那条）
+        assert [r["role"] for r in _read_history(tmp_dir)] == [
+            "user",
+            "user",
+            "assistant",
+        ]
+
+    @pytest.mark.parametrize(
+        "records",
+        [
+            pytest.param(
+                [
+                    {
+                        "role": "user",
+                        "uuid": "u1",
+                        "parent_uuid": "u1",  # 自环
+                        "content_blocks": [{"type": "text", "text": "bad"}],
+                    }
+                ],
+                id="self-loop",
+            ),
+            pytest.param(
+                [
+                    {
+                        "role": "user",
+                        "uuid": "a",
+                        "parent_uuid": "b",
+                        "content_blocks": [{"type": "text", "text": "bad"}],
+                    },
+                    {"role": "user", "content": "b", "uuid": "b", "parent_uuid": "a"},
+                ],
+                id="two-node-cycle",
+            ),
+        ],
+    )
+    def test_cyclic_topology_terminates(self, tmp_dir, records):
+        """拓扑成环的损坏日志：截断链而不是挂死（占位会把坏拓扑接进内存 map）。"""
+        FileMessageLog(tmp_dir).append(records)
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        assert loaded.active_chain
+        assert loaded.walk_full_chain()

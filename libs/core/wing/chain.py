@@ -31,46 +31,25 @@ T = TypeVar("T", bound=ChainNode)
 
 
 class UnreadableRecord(ChainNode):
-    """读不回来的历史记录在链上的拓扑替身——**只在加载期存在**。
+    """读不回来的历史记录在内存链上的拓扑替身——加载期构造，不下沉到任何出口。
 
     跳过的记录会切断它之前的链前缀（链是沿 ``parent_uuid`` 从叶回溯重建的），
     所以加载期为它按自己的 uuid / parent_uuid 放一个占位，把链接回去。
 
     它**不是** Message、也**不是** WingEvent：消费方全部按 ``isinstance`` 过滤
     （上下文窗口 / 前端重放 / 历史投影 / /rewind 候选），因此它不进窗口、不下发、
-    不落盘——写路径从不构造它，``history.jsonl`` 一个字节不变。
+    不落盘——写路径拒绝它（见 ``TrackedList._require_node``），``history.jsonl``
+    一个字节不变。
+
+    已知边界：占位只接拓扑，不修 tool 配对——坏记录若是 tool 结果（或 ``tool_use``
+    的宿主），窗口里那一对仍然是断的（见 issue #318 的后续：请求期兜底）。
     """
 
     role: str = "unreadable"
     kind: str | None = None
     """原记录的判别词：事件 type 或消息 role（只做诊断）。"""
     error: str = ""
-    """校验失败的首行（截 200 字符，只做诊断）。"""
-
-
-def _unreadable_placeholder(record: dict, error: Exception) -> UnreadableRecord | None:
-    """为一条读不回来的记录构造拓扑占位节点；桥接不了时返回 None。
-
-    没有 ``uuid`` 的记录不可能被谁当作 ``parent_uuid`` 指着，它不可能是断点，
-    跳过即可（链与基线同形）。``parent_uuid`` / ``unzip_last_uuid`` 原样带上：
-    前者把链接回前缀，后者让 ``walk_full_chain`` 能跨过坏掉的压缩节点。
-    """
-    node_uuid = record.get("uuid")
-    if not isinstance(node_uuid, str) or not node_uuid:
-        return None
-
-    def _link(key: str) -> str | None:
-        value = record.get(key)
-        return value if isinstance(value, str) and value else None
-
-    kind = record.get("type") if record.get("role") == "event" else record.get("role")
-    return UnreadableRecord(
-        uuid=node_uuid,
-        parent_uuid=_link("parent_uuid"),
-        unzip_last_uuid=_link("unzip_last_uuid"),
-        kind=kind if isinstance(kind, str) else None,
-        error=str(error).partition("\n")[0][:200],
-    )
+    """读不回来的原因首行（校验失败的首行，截 200 字符，只做诊断）。"""
 
 
 class TrackedList(Generic[T]):
@@ -107,7 +86,17 @@ class TrackedList(Generic[T]):
 
     @staticmethod
     def _require_node(item: object) -> None:
-        """ChainNode 家族约束（Message 与 WingEvent 可任意混排）；违者 TypeError。"""
+        """ChainNode 家族约束（Message 与 WingEvent 可任意混排）；违者 TypeError。
+
+        ``UnreadableRecord`` 是加载期的拓扑占位，不是可落盘的记录——写路径一律
+        拒绝它（否则它会以 ``role="unreadable"`` 被写进 history.jsonl，下次加载又是
+        一条读不回来的记录，自我污染）。
+        """
+        if isinstance(item, UnreadableRecord):
+            raise TypeError(
+                "UnreadableRecord is load-only: it stands in for a record that could"
+                " not be read and must never be persisted"
+            )
         if not isinstance(item, ChainNode):
             raise TypeError(
                 f"expected ChainNode (Message or WingEvent), got {type(item).__name__}"
@@ -213,6 +202,37 @@ class TrackedList(Generic[T]):
 
     # ── 静态恢复接口 ──────────────────────────
 
+    def _place_unreadable(self, record: dict, error: str = "") -> None:
+        """给一条读不回来的记录在链上放拓扑占位节点；桥接不了时什么也不做。
+
+        没有 ``uuid`` 的记录不可能被谁当作 ``parent_uuid`` 指着，它不可能是断点，
+        跳过即可（链与基线同形）。``parent_uuid`` / ``unzip_last_uuid`` 原样带上：
+        前者把链接回前缀，后者让 ``walk_full_chain`` 能跨过坏掉的压缩节点。
+        同 uuid 的好节点已经在链上时不覆盖它——重复 uuid 的日志里，坏记录不该抹掉
+        一条活消息。
+        """
+        node_uuid = record.get("uuid")
+        if not isinstance(node_uuid, str) or not node_uuid:
+            return
+        if self.find(node_uuid) is not None:
+            return
+
+        def _link(key: str) -> str | None:
+            value = record.get(key)
+            return value if isinstance(value, str) and value else None
+
+        kind = (
+            record.get("type") if record.get("role") == "event" else record.get("role")
+        )
+        placeholder = UnreadableRecord(
+            uuid=node_uuid,
+            parent_uuid=_link("parent_uuid"),
+            unzip_last_uuid=_link("unzip_last_uuid"),
+            kind=kind if isinstance(kind, str) else None,
+            error=error[:200],
+        )
+        self._update_memory(placeholder)  # ty: ignore[invalid-argument-type]
+
     @classmethod
     def load(cls, log: MessageLog, item_type: Type[T]) -> TrackedList[T]:
         """从 MessageLog 完全恢复状态（冷启动）。
@@ -226,10 +246,11 @@ class TrackedList(Generic[T]):
         2. 从内存 map 重建活跃链（trace_chain）——事件节点与消息同链
 
         记录按流式消费（``MessageLog.iter_all``）：raw dict 列表与类型化对象
-        不同时整份在世——MiB 级历史的装载峰值因此显著下降。逐条容错：未知事件
-        type 静默跳过（前向容忍）；校验失败的记录跳过 + 留一行 WARN，并在链上留
-        一个 :class:`UnreadableRecord` 占位节点（按它自己的 uuid / parent_uuid
-        接回前缀——不占位的话，跳过的这条会连带吞掉它之前的整段会话）。
+        不同时整份在世——MiB 级历史的装载峰值因此显著下降。逐条容错分两种：
+        未知事件 type 走静默跳过（前向容忍），校验失败的记录跳过 + 留一行 WARN；
+        两种都在链上留一个 :class:`UnreadableRecord` 占位节点（按它自己的
+        uuid / parent_uuid 接回前缀——不占位的话，跳过的这条会连带吞掉它之前的
+        整段会话，窗口首条成了孤儿 tool，此后每轮 400）。
         """
         from wing.event import EVENT_TYPES
 
@@ -240,29 +261,28 @@ class TrackedList(Generic[T]):
                 if record.get("role") == "event":
                     event_cls = EVENT_TYPES.get(record.get("type", ""))
                     if event_cls is None:
+                        # 未知事件 type：不 WARN、不进窗口，但它和坏记录一样是
+                        # 链上的断点。
+                        tl._place_unreadable(record)
                         continue
                     item: ChainNode = event_cls.model_validate(record)
                 else:
                     item = item_type.model_validate(record)
             except Exception as e:
-                # 留一行可 grep 的 WARN（未知事件 type 走上面的静默跳过，前向
-                # 容忍），再在链上放一个拓扑占位节点：只少这一条记录，不连带它
-                # 之前的整段会话。
+                # 留一行可 grep 的 WARN，再在链上放一个拓扑占位节点：只少这一条
+                # 记录，不连带它之前的整段会话。
                 kind = (
                     f" type={record.get('type')!r}"
                     if record.get("role") == "event"
                     else ""
                 )
+                detail = str(e).splitlines()[0]
                 logger.warning(
                     f"history record skipped (unreadable):"
                     f" role={record.get('role')!r} uuid={record.get('uuid')!r}{kind}:"
-                    f" {str(e).splitlines()[0]}"
+                    f" {detail}"
                 )
-                placeholder = _unreadable_placeholder(record, e)
-                # 同 uuid 的好节点已经在链上时不覆盖它（重复 uuid 的日志里，占位
-                # 不该抹掉一条活消息）；其余情况在链上留一个拓扑占位，把链接回去。
-                if placeholder is not None and tl.find(record["uuid"]) is None:
-                    tl._update_memory(placeholder)  # ty: ignore[invalid-argument-type]
+                tl._place_unreadable(record, detail)
                 continue
             # 恢复路径把事件与消息混排进同一条链（T 在此退化为 ChainNode）
             tl._update_memory(item)  # ty: ignore[invalid-argument-type]
@@ -367,10 +387,16 @@ class TrackedList(Generic[T]):
 
         current_uuid = from_uuid if from_uuid is not None else self._leaf_uuid()
         chain: list[T] = []
+        seen: set[str] = set()
         while current_uuid:
+            if current_uuid in seen:
+                # 环（损坏日志里的 parent 指回自己 / 互相指）：截断链，别挂死。
+                # 加载期占位节点会把坏拓扑接进内存 map，这条防线因此更必要。
+                break
             item = self._all_items.get(current_uuid)
             if not item:
                 break
+            seen.add(current_uuid)
             chain.append(item)
             current_uuid = item.parent_uuid
             if current_uuid is None and across_compact:

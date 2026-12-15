@@ -17,6 +17,9 @@
 基线：链从 u4 起（u1/u2/u3 全丢）→ 请求体首条消息是孤儿 tool → 配对断言红。
 修复：u3 在链上留一个拓扑占位节点（不是 Message、不进窗口、不下发、不落盘）→
 请求体是合法的 ``tool_use`` → ``tool`` 序列，被吞掉的前缀也回来了。
+
+与 ``libs/core/tests/test_tracked_list.py::TestUnreadablePlaceholder.PREFIX`` 是同一份
+fixture（跨包不能共享，改一边请同步另一边）。
 """
 
 from __future__ import annotations
@@ -104,3 +107,8 @@ async def test_unreadable_record_keeps_the_chain_prefix(probe: Probe) -> None:
     roles = ctx.role_sequence()
     assert roles == ["user", "assistant", "tool", "assistant", "user"], roles
     assert "PREFIX-USER-TEXT" in ctx.texts("user"), ctx.texts("user")
+
+    # 占位只活在内存链上：history.jsonl 里没有它，坏记录原样留着（只追加）
+    records = probe.history(SEEDED).records
+    assert not [r for r in records if r.get("role") == "unreadable"], records
+    assert records[: len(HISTORY)] == HISTORY, records[: len(HISTORY)]
