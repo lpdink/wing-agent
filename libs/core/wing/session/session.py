@@ -59,6 +59,7 @@ from wing.store import (
     SessionStore,
     SessionUsage,
     TagMeta,
+    title_line,
     validate_media_id,
 )
 from wing.tool_registry import ToolRef
@@ -978,13 +979,22 @@ class Session:
         tags: TagMutation,
         agent_override: AgentOverride | None,
         thinking: bool | None,
+        title: str | None,
     ) -> SessionCreation:
-        """在注册前执行创建 hook，原子保存参数与 hook 写入的元数据。"""
+        """在注册前执行创建 hook，原子保存参数与 hook 写入的元数据。
+
+        ``title`` 是**创建即带名**（``POST /api/session/create`` 的 ``title``）：
+        与血缘 / 标签同一次 ``_save_metadata()`` 落盘，因此不会出现"会话已经能被
+        ``wing ps`` 看见、名字还是首条消息切片"的窗口。写在 ``before_session_start``
+        **之前**——hook 因此看得到标题，并可用常规 setter（:meth:`set_title`）覆盖。
+        """
         if self._initializing_metadata or self.on_list_change is not None:
             raise RuntimeError("session creation is already in progress or registered")
         self._initializing_metadata = True
         try:
             self._metadata.parent_session_id = parent_session_id
+            if title is not None:
+                self._metadata.session_name = title
             self._metadata.tags = tags.tags or None
             self._metadata.tag_meta = tags.tag_meta or None
             if agent_override is not None:
@@ -1406,8 +1416,12 @@ class Session:
         fork 产生的 session 已有 metadata（forked_from 等），但标题仍为空，
         应正常获得自动标题，且保存时不会覆盖其他字段（模型整体保存）。
 
-        空 content（纯图消息：内容全在 media）**不写标题**：空串不是 None 语义
-        ——写进去会让 `session_name is not None` 永久挡住后续文本消息的自动标题。
+        取法只有一份实现（:func:`wing.store.title_line`）：**第一条非空行 → 折叠
+        空白 → 截 100 字符**。多行提示词模板因此不再把整段模板切片当名字。
+
+        空 content（纯图消息：内容全在 media）与全空白 content **都不写标题**：
+        ``title_line`` 返回 None 时保持 ``session_name is None`` —— 写进空串会让
+        `session_name is not None` 永久挡住后续文本消息的自动标题。
 
         ``post`` 随后将标题和互动时间一起保存。
         """
@@ -1417,7 +1431,9 @@ class Session:
             or sender in NON_USER_TEXT_SENDERS
         ):
             return
-        self._metadata.session_name = content[:100]
+        title = title_line(content)
+        if title is not None:
+            self._metadata.session_name = title
 
     async def post(
         self,

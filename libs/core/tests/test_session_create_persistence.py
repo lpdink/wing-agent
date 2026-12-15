@@ -140,6 +140,7 @@ class TestCreation:
                     tags=TagMutation(tags=["unexpected"]),
                     agent_override=None,
                     thinking=True,
+                    title=None,
                 )
             session.set_title("Title from the original hook")
 
@@ -165,6 +166,7 @@ class TestCreation:
                 tags=TagMutation(tags=["unexpected"]),
                 agent_override=None,
                 thinking=True,
+                title=None,
             )
         assert _raw(root, sid) == original
         (row,) = _catalog_rows()

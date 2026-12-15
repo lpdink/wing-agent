@@ -54,6 +54,13 @@ pub struct NewArgs {
     /// Tags attached at creation (repeatable / comma-separated).
     #[arg(long = "tag", value_delimiter = ',')]
     pub tag: Vec<String>,
+
+    /// Name the session at creation (born named: the title lands in the same
+    /// request as the session, so `wing ps` shows it immediately). Must be a
+    /// single line of at most 100 characters — blank / multi-line / longer /
+    /// non-UTF-8 is a 400 and creates nothing.
+    #[arg(long = "title")]
+    pub title: Option<String>,
 }
 
 /// Output of `wing new`.
@@ -63,6 +70,10 @@ struct NewOutput {
     /// The **recorded** creator of this session (read back; `null` for a root
     /// — a requested parent the gateway dropped is logged, never fatal).
     parent_session_id: Option<String>,
+    /// The **recorded** session title (read back; `null` = the session has no
+    /// name yet — a requested `--title` the gateway dropped is logged, never
+    /// fatal).
+    title: Option<String>,
     template_name: String,
     workspace: Option<String>,
     /// Storage backend ("file" = durable, "memory" = ephemeral).
@@ -107,6 +118,8 @@ async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
         workspace,
         // Atomic: the session is born tagged (no dispatch-without-tags window).
         tags: (!args.tag.is_empty()).then(|| args.tag.clone()),
+        // 出生即带名（同一条"原子"理由：没有"已可见但还没名字"的窗口）。
+        title: args.title.clone(),
         parent_session_id: requested_parent.clone(),
         ..Default::default()
     };
@@ -122,10 +135,13 @@ async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
         requested_parent.as_deref(),
         resp.parent_session_id.as_deref(),
     );
+    // 标题同理（老网关对未知请求字段是 extra='ignore'：会被静默吞掉）。
+    common::warn_if_title_dropped(args.title.as_deref(), resp.title.as_deref());
 
     Ok(NewOutput {
         session_id: resp.session_id,
         parent_session_id: resp.parent_session_id,
+        title: resp.title,
         template_name: resp.template_name,
         workspace: resp.workspace,
         backend: resp.backend,
@@ -137,6 +153,9 @@ fn print_new(output: &NewOutput) {
     println!("session_id:  {}", output.session_id);
     if let Some(parent) = &output.parent_session_id {
         println!("parent:      {parent}");
+    }
+    if let Some(title) = &output.title {
+        println!("title:       {title}");
     }
     println!("template:    {}", output.template_name);
     println!("backend:     {}", output.backend);
@@ -290,5 +309,24 @@ mod tests {
         assert!(!text.contains("status:"), "{text}");
         assert!(text.contains("session_id:  s1"), "{text}");
         assert!(text.contains("messages:    0"), "{text}");
+    }
+
+    /// `wing new` 的文本回执带读回的标题（`title:` 那一行只在有名字时出现）。
+    #[test]
+    fn the_new_receipt_prints_the_read_back_title() {
+        let base = NewOutput {
+            session_id: "s1".into(),
+            parent_session_id: None,
+            title: None,
+            template_name: "default".into(),
+            workspace: None,
+            backend: "file".into(),
+            tags: Vec::new(),
+        };
+        print_new(&base);
+        print_new(&NewOutput {
+            title: Some("p-46 提案".into()),
+            ..base
+        });
     }
 }

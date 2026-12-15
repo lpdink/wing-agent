@@ -22,12 +22,37 @@ IMAGE_ONLY_TITLE = "[image message]"
 """
 
 
+def title_line(content: str) -> str | None:
+    """第一条用户消息 → 会话标题（**唯一实现**）：第一条非空行 → 折叠空白 → 截 100 字符。
+
+    自动标题（``Session._check_first_message_metadata`` 写盘那一份）与列表 / 归档的
+    回退（:func:`first_user_title`）共用同一条规则——它们曾经是同一规则的两份实现。
+
+    规则顺序是契约：
+
+    1. 取**第一条非空行**（``splitlines`` 后逐行 ``strip``；没有非空行 → ``None``）；
+    2. 折叠内部空白（``" ".join(line.split())``）——标题是**一行**，多行提示词模板的
+       原始切片不再把 ``wing info`` 的键值表撑开；
+    3. 截 100 字符（**截断在折叠之后**：前导空白 / 连续空白不占预算）。
+
+    ``None`` 与 ``""`` 是两回事：``None`` = 这条消息没有可用于命名的文本，调用方
+    就**不赋值**（写进空串会让 ``session_name is not None`` 那道守卫永久挡住后续
+    文本消息的自动标题，见 ``Session._check_first_message_metadata``）。
+    """
+    for raw in content.splitlines():
+        line = raw.strip()
+        if line:
+            return " ".join(line.split())[:100]
+    return None
+
+
 def first_user_title(records: Iterator[dict[str, Any]]) -> str | None:
     """会话标题回退：第一条**非空文本** user 记录（截断 100 字符）；没有文本但有
     携带 media 的 user 记录时回退为 ``IMAGE_ONLY_TITLE``；两者都没有 → None。
 
     跳过唤醒、系统提醒、压缩节点与异源合并批。跳过空 content 的 user 记录继续往后找——"图片先行"的会话不该因为第一条
-    用户消息没有文本而在列表里无名。两个后端共用本函数（同一条规则只有一份实现）。
+    用户消息没有文本而在列表里无名。两个后端共用本函数（同一条规则只有一份实现）；
+    取法与自动标题共用 :func:`title_line`。
     """
     image_only = False
     for record in records:
@@ -36,7 +61,7 @@ def first_user_title(records: Iterator[dict[str, Any]]) -> str | None:
             or record.get("sender") in NON_USER_TEXT_SENDERS
         ):
             continue
-        text = str(record.get("content") or "")[:100]
+        text = title_line(str(record.get("content") or ""))
         if text:
             return text
         image_only = image_only or bool(record.get("media"))

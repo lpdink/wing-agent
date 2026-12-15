@@ -122,6 +122,7 @@ async def create_session(
             session_id=body.session_id,
             parent_session_id=body.parent_session_id,
             thinking=body.thinking,
+            title=body.title,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -131,6 +132,7 @@ async def create_session(
         workspace=session.session_workspace,
         backend=session.store.name,
         parent_session_id=session.parent_session_id,
+        title=session.session_name,
     )
 
 

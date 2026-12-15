@@ -1839,6 +1839,35 @@ mod tests {
         }
     }
 
+    /// `wing run --title` / `wing new --title`：创建即带名（`--tag` 的同一条
+    /// "出生即带"语义）。两种传送形式都命中；不给 = 网关自动命名。
+    #[test]
+    fn clap_parses_run_and_new_title() {
+        let cli = Cli::try_parse_from(["wing", "run", "-p", "hi", "--title", "p-46 提案"])
+            .expect("run with title");
+        assert!(
+            matches!(&cli.command, Some(Command::Run(args))
+                if args.title.as_deref() == Some("p-46 提案")),
+            "expected `run --title`, got {:?}",
+            cli.command
+        );
+
+        let cli = Cli::try_parse_from(["wing", "new", "--title=p-47 提案"]).expect("equals form");
+        assert!(
+            matches!(&cli.command, Some(Command::New(args))
+                if args.title.as_deref() == Some("p-47 提案")),
+            "expected `new --title=`, got {:?}",
+            cli.command
+        );
+
+        let cli = Cli::try_parse_from(["wing", "run", "-p", "hi"]).expect("run without");
+        assert!(
+            matches!(&cli.command, Some(Command::Run(args)) if args.title.is_none()),
+            "expected `run` without a title, got {:?}",
+            cli.command
+        );
+    }
+
     /// 两处 stdio 判定必须对同一 argv 给出同一答案：clap 之前的原始 argv 扫描
     /// （`stdio::is_stdio_mode`，决定要不要过滤未知参数）与解析之后的
     /// `Cli::is_stdio_mode`（决定分发）。判定不一致的后果是"该过滤的没过滤"

@@ -61,6 +61,40 @@ def require_utf8(value: str, *, field: str) -> str:
     return value
 
 
+#: 会话标题的**字符**上限（不是字节）。名字是一行展示字段（``wing ps`` 的 NAME 列 /
+#: ``wing info`` 的键值表 / 侧边栏取首行）：自动标题（``wing.store.title_line``）截的
+#: 就是 100 字符，创建期手给的标题同一口径——两条路产出同一形状。
+SESSION_TITLE_MAX_CHARS = 100
+
+
+def validate_session_title(title: str) -> str:
+    """校验创建期标题并**原样**返回；不合规即 ``InvalidInputError``。
+
+    三条判据，都指向「名字是一行、≤ 100 字符的展示字段」：
+
+    - 可编码为 UTF-8（与 ``Session.set_title`` 同口径：落盘才会炸的值在这里就挡）；
+    - 非空 / 非纯空白——写进空串会让 ``session_name is not None`` 的守卫永久挡住
+      自动标题（见 ``Session._check_first_message_metadata``）；
+    - 单行、无控制字符、≤ ``SESSION_TITLE_MAX_CHARS`` 字符——与自动标题同一条形状
+      约束：换行会把 ``wing ps`` 的列与 ``wing info`` 的键值表撑开，超长会把
+      ``/api/session/list`` 的 ``name`` 列（本就占该响应字节的三成）继续推高。
+    """
+    require_utf8(title, field="session title")
+    if not title.strip():
+        raise InvalidInputError("session title must not be blank")
+    if len(title) > SESSION_TITLE_MAX_CHARS:
+        raise InvalidInputError(
+            f"session title must be at most {SESSION_TITLE_MAX_CHARS} characters"
+        )
+    if len(title.splitlines()) > 1 or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in title
+    ):
+        raise InvalidInputError(
+            "session title must be a single line (no line breaks or control characters)"
+        )
+    return title
+
+
 def is_valid_session_id(value: object) -> bool:
     """判断值是否可作为 session id（不抛异常，供解析层做闸门判断）。
 

@@ -201,6 +201,12 @@ pub struct CreateSessionRequest {
     /// Tags attached at creation (validation identical to `/api/session/tag`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    /// Session title attached at creation (born named: same request as the
+    /// create — no "visible but still unnamed" window). Blank / non-UTF-8 is a
+    /// 400; ignored when the request adopts an existing session (rename it with
+    /// `wing update <sid> --title`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// Requested session id — **create-or-adopt**: when the id does not exist
     /// the new session gets exactly this id; when it exists (in memory or in
     /// any store) the existing session is adopted (resume semantics, with the
@@ -457,6 +463,13 @@ pub struct CreateSessionResponse {
     /// reflects the existing record.
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// The **resulting** session title (read back, not echoed): `None` when the
+    /// session has no name yet, so a caller that sent one can tell whether it
+    /// was recorded — an older gateway ignores unknown request fields silently
+    /// and would leave this `None`. On the adopt path this reflects the
+    /// existing record.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

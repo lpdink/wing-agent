@@ -27,7 +27,7 @@ from wing.store.models import (
     TagMeta,
 )
 from wing.store.names import validate_file_name, validate_media_id
-from wing.store.records import canonical_record
+from wing.store.records import canonical_record, title_line
 
 __all__ = [
     "UNREADABLE_HISTORY_ERRORS",
@@ -43,6 +43,7 @@ __all__ = [
     "SessionUsage",
     "TagMeta",
     "canonical_record",
+    "title_line",
     "validate_file_name",
     "validate_media_id",
     "FileSessionStore",

@@ -32,7 +32,7 @@ from wing.provider.openai.provider import OpenAICompatProvider
 from wing.media import MediaAccess
 from wing.schema import MediaRef, Message, MessageSender
 from wing.session import SessionManager, serialize_message
-from wing.store import FileSessionStore, SessionMetadata
+from wing.store import FileSessionStore, SessionMetadata, title_line
 
 CALLER = "20261015-211837-sched"
 PROMPT = "fix the widget"
@@ -364,8 +364,9 @@ class TestNoSideEffectsOnContent:
     async def test_title_skips_machine_text_and_uses_agent_text(
         self, sm: SessionManager, monkeypatch: pytest.MonkeyPatch, sender: MessageSender
     ) -> None:
-        """带 origin 的首条消息：标题就是正文前 100 字符（没有前缀要剥）。"""
-        content = f"{PROMPT} " * 30
+        """带 origin 的首条消息：标题取正文（没有前缀要剥），规则见 ``title_line``。"""
+        # 多行 + 额外空白：钉住「取首行、折叠空白」而不只是前 100 字符的切片。
+        content = f"{PROMPT}\n  {PROMPT} " * 30
         session = sm.create_session()
         session.agent._worker.cancel()
 
@@ -376,7 +377,8 @@ class TestNoSideEffectsOnContent:
         await sm._post("machine text", session_id=session.session_id, sender=sender)
         assert session.session_name is None
         await sm._post(content, session_id=session.session_id, origin_session_id=CALLER)
-        assert session.session_name == content[:100]
+        assert session.session_name == title_line(content)
+        assert session.session_name == PROMPT
 
     def test_list_row_name_comes_from_the_clean_content(self, tmp_path: Path) -> None:
         """投影面：存储里的正文是干净的，标题回退因此就是正文（无需认出 origin）。"""

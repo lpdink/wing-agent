@@ -309,6 +309,26 @@ pub fn warn_if_parent_dropped(requested: Option<&str>, read_back: Option<&str>) 
     }
 }
 
+/// 请求了创建期标题却读回**缺席** → 网关没有记录它。
+///
+/// 判据与 `warn_if_parent_dropped` 同形：只在读回 **None** 时判丢。读回一个**不同**
+/// 的值**不算**丢失——`before_session_start` hook 完全可以在创建窗口里改名（那是
+/// 合法路径，不是网关吞了字段），按「不一致」判会稳定误报。
+pub fn title_was_dropped(requested: Option<&str>, read_back: Option<&str>) -> bool {
+    requested.is_some() && read_back.is_none()
+}
+
+/// `warn_if_parent_dropped` 的同形兄弟：读回缺席就留一条 warning。
+pub fn warn_if_title_dropped(requested: Option<&str>, read_back: Option<&str>) {
+    if title_was_dropped(requested, read_back) {
+        tracing::warn!(
+            title = ?requested,
+            read_back = ?read_back,
+            "gateway did not record the session title"
+        );
+    }
+}
+
 pub(crate) async fn add_resume_tags(
     http: &GatewayApiClient,
     session_id: &str,
@@ -550,6 +570,25 @@ mod tests {
             counts(Some(OsStr::new("  sched  "))),
             "非空就够，好坏归身份闸门"
         );
+    }
+
+    /// 读回校验只在**确实请求了标题**且读回**缺席**时判"丢"。
+    #[test]
+    fn a_title_only_counts_as_dropped_when_it_was_requested_and_absent() {
+        assert!(title_was_dropped(Some("p-46"), None));
+        assert!(!title_was_dropped(Some("p-46"), Some("p-46")));
+        // 读回一个**不同**的值不是丢失：创建 hook 可以在窗口里改名（合法路径），
+        // 按"不一致"判会稳定误报。
+        assert!(!title_was_dropped(Some("p-46"), Some("hook 起的名字")));
+        // 没请求标题：读回什么都正常（自动标题 / 既有名字 / 空）。
+        assert!(!title_was_dropped(None, None));
+        assert!(!title_was_dropped(None, Some("auto title")));
+
+        // 两条 warn 路径都要真的走一遍（读回缺席 / 没丢）。装一个默认 subscriber：
+        // 没有 subscriber 时 tracing 的 callsite 不启用，宏体一行都不会执行。
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
+        warn_if_title_dropped(Some("p-46"), None);
+        warn_if_title_dropped(Some("p-46"), Some("p-46"));
     }
 
     #[test]
