@@ -1033,8 +1033,10 @@ class SessionManager:
         for session in self._sessions.values():
             session.flush_usage()
 
-    def _blocked_reason(self, session: Session) -> str | None:
-        """不可逐出的原因；None = 可以逐出。
+    def _blocked_reason(
+        self, session: Session, *, for_delete: bool = False
+    ) -> str | None:
+        """不可逐出的原因；None = 可以逐出（for_delete=True → 可以删）。
 
         四类：在飞 turn（working / waiting）、inbox 有待处理输入、非持久
         后端、有订阅的客户端。前两者是正确性（拆解会打断它们），后两者是
@@ -1044,6 +1046,11 @@ class SessionManager:
         独占操作（`WingAgent.compacting`），拆解会把它正在改写的链拆掉；**旁路调用在飞**
         （`WingAgent.aside_running`）——拆解会取消它并让等在 HTTP 上的调用方收到 409，
         而它的结果与事件本该送达仍在订阅的前端。
+
+        ``for_delete=True``（显式删除）**跳过** ``non-durable`` 那一支：那是「**逐出**
+        会毁数据」的语义，对显式删除恰恰是相反的意思（用户就是要毁掉它）。其余五条
+        照旧——删一个正在跑 / 被订阅的会话与逐出它一样危险。判定顺序与返回字符串
+        逐字不变（关键字参数而不是拆函数，是为了让既有调用方一行都不用改）。
         """
         if session.status != "idle":
             return f"status={session.status}"
@@ -1056,7 +1063,7 @@ class SessionManager:
             # `agent.post()` 的路径（工具侧内部投递等）不经过
             # SM._post，不会 touch 计时器，只靠 timer 会漏判。
             return "pending input"
-        if not session.store.durable:
+        if not for_delete and not session.store.durable:
             return f"non-durable store '{session.store.name}'"
         if event_bus.subscribers_of(session.session_id):
             return "subscribed"
@@ -1154,6 +1161,84 @@ class SessionManager:
         _sessions_archived.inc(trigger="auto" if automatic else "manual")
         log.info(f"Session archived: {resolved_id}")
         return True, "archived"
+
+    def delete_session(self, session_id: str) -> tuple[bool, str, int]:
+        """**永久**删除一个会话（live 或归档区），返回 (deleted, detail, freed_bytes)。
+
+        与 :meth:`archive_session` 逐行同序：先解析、再预检、然后「逐出（封写）→
+        动磁盘」——顺序即语义。逐出把会话的落盘写口封住（``Session.detach`` →
+        ``TrackedList.seal``），所以迟到的 append 不会把目录写回来（手工 rm -rf
+        会留下只有 history、没有 metadata 的半截鬼魂）。
+
+        钉住条件与归档同一套（:meth:`_blocked_reason`），**但不含「非持久后端」
+        那一条**（``for_delete=True``）：「逐出会毁数据」的语义对显式删除恰恰相反。
+        所以 memory 后端的会话也能删（200 / freed 0）。
+
+        live 与归档区**同时存在** → RuntimeError（不猜谁对，与 archive 同口径）。
+
+        Returns:
+            (deleted, detail, freed_bytes)：deleted 恒为 True（未知 id 走
+            LookupError）；detail ∈ {"deleted", "nothing on disk"}——后者是「会话
+            只在内存里（file 后端的 draft）或后端本就不落盘」；freed_bytes 是从
+            磁盘释放的字节数（只在内存里 = 0）。
+
+        Raises:
+            LookupError: live 区与归档区都没有该会话
+            RuntimeError: 钉住（忙碌 / 压缩 / 旁路 / 待处理输入 / 订阅中）、
+                live 与归档区同时存在、后端不支持删除、或磁盘删除失败
+                （``OSError`` 转写：内存已逐出，目录可能删了一半，无回滚）
+        """
+        live = self._resolve_with_store(session_id)
+        archived: tuple[SessionStore, str] | None = None
+        if is_valid_session_id(session_id):
+            for store in self._stores.values():
+                # 与 unarchive_session 逐字同款：拿**归档区的真名**，不猜。
+                canonical = store.resolve_archived_id(session_id)
+                if canonical is not None:
+                    archived = (store, canonical)
+                    break
+
+        # 双存在预检**先于**任何副作用：否则 evict 之后 store 再抛（双存在 /
+        # rmtree 竞态）会留下"已逐出但没删成"的半截状态（无回滚）——与归档同一句。
+        if live is not None and archived is not None:
+            raise RuntimeError(
+                f"session {session_id!r} exists in both live and archive dirs"
+            )
+        if live is None and archived is None:
+            raise LookupError(f"Session not found: {session_id!r}")
+
+        if archived is not None:
+            store, target_id = archived
+            _warn_alias(session_id, target_id)
+        else:
+            assert live is not None  # 上面两句预检已排除两者皆无
+            target_id, store = live
+            session = self._sessions.get(target_id)
+            if session is not None:
+                blocker = self._blocked_reason(session, for_delete=True)
+                if blocker is not None:
+                    raise RuntimeError(f"session cannot be deleted: {blocker}")
+                self.evict(target_id, reason="deleted", category="other")
+
+        try:
+            freed = store.delete_session(target_id)
+        except OSError as e:
+            # 磁盘删除失败（权限 / IO / 只读挂载）：内存态已摘除——转成
+            # RuntimeError 让路由回 409 而不是 500，并把半副作用说清楚。
+            raise RuntimeError(
+                f"session '{target_id}' could not be deleted: {e} "
+                "(it is already evicted from memory; the directory may be partially "
+                "removed — no rollback, re-run the delete to finish)"
+            ) from e
+
+        # 两个分支都喊一声：观察者（列表 / 归档）都是廉价通知，宁可多喊一声。
+        self._list_changed(target_id)
+        self._archive_changed()
+        # 账本行没人再读得到（会话已消失）；wing.db 的 audit_* / session_catalog
+        # **一行不删**——「这条会话花过多少」是发生过的事实，wing usage 仍归属它。
+        CacheStore(target_id).clear()
+        log.info(f"Session deleted: {target_id} ({freed} bytes)")
+        return True, ("deleted" if freed else "nothing on disk"), freed
 
     def unarchive_session(self, session_id: str) -> tuple[bool, str]:
         """把会话从归档区移回 live 区（幂等）。

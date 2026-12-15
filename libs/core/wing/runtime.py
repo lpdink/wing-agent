@@ -615,6 +615,26 @@ class WingRuntime:
             self.wake.cancel_for_session(session_id)
         return archived, detail
 
+    def delete_session(self, session_id: str) -> tuple[bool, str, int]:
+        """**永久**删除一个会话（不可恢复），返回 (deleted, detail, freed_bytes)。
+
+        Returns:
+            (deleted, detail, freed_bytes)：deleted 恒为 True（未知 id 抛
+            LookupError）；detail ∈ {"deleted", "nothing on disk"}；
+            freed_bytes 是从磁盘释放的字节数（只在内存里 = 0）。
+
+        Raises:
+            LookupError: 两个区都没有该会话
+            RuntimeError: 钉住（忙碌 / 待处理输入 / 订阅中）/ live 与归档区同时
+                存在 / 后端不支持删除 / 磁盘删除失败（已逐出内存，无回滚）
+        """
+        deleted, detail, freed = self.sm.delete_session(session_id)
+        if deleted:
+            # 删除联动：命中该会话的唤醒触发器一并取消（会话没了，再唤醒它只会
+            # 落到 failed）。404（LookupError）走不到这里。
+            self.wake.cancel_for_session(session_id)
+        return deleted, detail, freed
+
     def unarchive_session(self, session_id: str) -> tuple[bool, str]:
         """把会话从归档区移回 live 区（幂等）。
 
