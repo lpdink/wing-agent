@@ -23,7 +23,9 @@ tags: [cli, orchestration, reference, wake, headless]
 ## 唤醒与等待
 
 - `wing run` 默认登记「子会话 done/ask → 唤醒我」，目标 = `$WING_SESSION_ID`（Bash 工具注入）；不在 agent shell 里则静默关闭（`--notify-to` 指定）。收口一律长等：`wing wait <sid...> --timeout 1800`（Bash timeout 1900；`set -e` 脚本用 `|| true` 接住超时退出码再解析 JSON）。`status=timeout` 原样重等（wait 幂等），别的失败先看 `result`/`subtype`。wait 返回只说明这一轮结束（WS 的 TurnResult，或状态已 `idle`/`inactive`），不代表它下面已静息；done 信封才是整支静息的判据，所以通知保持默认开——信封随后到就按它判读，不是重复。
-- **两条出口（WS `TurnResult` / 已 `idle` 的快照）报同一套 `subtype` + `is_error`**：idle 出口读 `/api/session/info` 的 `last_turn_subtype`，所以 error 收口的会话在 idle 出口同样是 `is_error:true` + **退出码 1**（旧版写死 success、exit 0）。idle 出口的 `--json` 额外回显 **`last_turn_end`**（那一次收口的时间戳，本地 naive ISO）——它是「这个结局是不是我等的那一轮」的唯一判据，因为 `wing wait` 不跟踪 turn 身份：**取的是最后一次收口轮次**，中断收场不发 `turn_result`，`last_turn_end` 会比你自己开始等的时刻更早（看到这个就说明那一轮没有收口）。字段缺席（从未收口 / 老网关）时回落到 `subtype=success`。
+- **两条出口报同一套 `subtype` + `is_error`**：WS 的 `TurnResult` 与状态已 `idle`/`inactive` 的快照读同一份收口结论（后者取 `/api/session/info` 的 `last_turn_subtype`）——error 收口的会话在 idle 出口同样是 `is_error:true` + **退出码 1**。
+- **`--json` 的 `last_turn_end` 是那一次收口的时间戳**（本地 naive ISO，只有 idle 出口有）：`wing wait` 不跟踪 turn 身份，取的是**最后一次收口**轮次。拿它和你**派发 prompt 的时刻**比——不晚于那个时刻，说明你这一轮没落 `turn_result`（中断收场），读到的是上一轮的旧账。起手就已 `idle` 的会话照常采纳（那可能就是它正常的结论）。
+- 从未收口过的会话没有这两个字段，`subtype` 回落到 `success`。
 - **done = 整支静息**，不是「本轮说完」：它派出的会话还在跑时这次收口押住不投，等真静息才叫你。ask 永远立即送达。
 - **指向自己的 notify 带防环**：子会话用 `wing run -r <父> -p "汇报"` 给父传消息时，notify 想反向订阅父的收口，会与派发时的订阅成环——网关拒绝这条登记（回执 `notify: off (wake cycle: ...)`），**消息照发**。判据是边的形状：`--notify-to $WING_SESSION_ID` 同样防环；`--notify-to <别的会话>` / `wing wake` / `wing watch` 不做防环。
 - 同一 `(source, target, on_events)` 重复登记 = 刷新那一条订阅，不产生第二条投递路径。
