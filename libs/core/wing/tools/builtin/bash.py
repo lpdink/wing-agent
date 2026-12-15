@@ -452,7 +452,7 @@ def _format_timeout_result(stdout: str, stderr: str, elapsed: int, limit: int) -
     """
     parts = [
         f"Error: Command timed out after {elapsed}s (budget {limit}s).",
-        "The command was killed. Re-run with a larger `timeout` argument "
+        "The process group was killed. Re-run with a larger `timeout` argument "
         "(seconds) if it needs longer, or narrow the command if it scans "
         "a large tree.",
     ]

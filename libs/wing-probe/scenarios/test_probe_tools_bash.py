@@ -139,9 +139,9 @@ async def test_bash_output_shapes_timeout_and_missing_cwd(probe: Probe) -> None:
     assert timed_out.data["tool_success"] is False, timed_out.data
     assert re.fullmatch(
         r"\[exit code: -1\]\nError: Command timed out after \ds \(budget 1s\)\.\n"
-        r"The command was killed\. Re-run with a larger `timeout` argument "
-        r"\(seconds\) if it needs longer, or narrow the command if it scans "
-        r"a large tree\.\n\n"
+        r"The process group was killed\. Re-run with a larger `timeout` "
+        r"argument \(seconds\) if it needs longer, or narrow the command if "
+        r"it scans a large tree\.\n\n"
         r"--- partial stdout ---\npartial\n\n"
         r"--- partial stderr ---\nperr",
         str(timed_out.data["tool_result"]),

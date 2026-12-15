@@ -112,6 +112,9 @@ class TestSchemaSurface:
 
         它与执行侧的默认值是同一处声明（`DEFAULT_TIMEOUT_SECONDS`）；描述里再点一句
         「default 120」，模型不至于只看 `default` 字段而忽略它。
+
+        写成 `async def` 是随本模块的 `pytestmark = pytest.mark.asyncio`：同步用例带
+        这条标记会被 pytest-asyncio 报 PytestWarning（「marked ... but not async」）。
         """
         tool = tool_registry.get_tool("Bash")
         assert tool is not None
@@ -320,12 +323,12 @@ class TestFormatting:
         assert _format_result(1, "", "bad", 1) == "[exit code: 1 | 1s]\n[stderr] bad"
 
     async def test_timeout_result_without_partial_output(self):
-        assert _format_timeout_result("", "", 5, 30) == (
+        assert _format_timeout_result("", "", 5, 120) == (
             "[exit code: -1]\n"
-            "Error: Command timed out after 5s (budget 30s).\n"
-            "The command was killed. Re-run with a larger `timeout` argument "
-            "(seconds) if it needs longer, or narrow the command if it scans "
-            "a large tree."
+            "Error: Command timed out after 5s (budget 120s).\n"
+            "The process group was killed. Re-run with a larger `timeout` "
+            "argument (seconds) if it needs longer, or narrow the command if "
+            "it scans a large tree."
         )
 
     async def test_timeout_result_reports_measured_elapsed_and_budget(self):
@@ -334,13 +337,13 @@ class TestFormatting:
         两个数混成一个，模型分不清「预算给少了」还是「命令真卡住」；不提参数名，
         它不知道该往哪加预算——下一条往往换成别的命令而不是加预算重跑。
         """
-        out = _format_timeout_result("", "", 7, 120)
+        out = _format_timeout_result("", "", 7, 300)
 
-        assert "Command timed out after 7s (budget 120s)." in out
+        assert "Command timed out after 7s (budget 300s)." in out
         assert "`timeout`" in out
 
     async def test_timeout_result_includes_both_streams(self):
-        out = _format_timeout_result("out", "err", 5, 30)
+        out = _format_timeout_result("out", "err", 5, 120)
 
         assert "--- partial stdout ---\nout" in out
         assert "--- partial stderr ---\nerr" in out
