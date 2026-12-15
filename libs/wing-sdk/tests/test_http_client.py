@@ -23,13 +23,6 @@ from wing_sdk.http_client import COMPACT_TIMEOUT, GatewayClient
 pytestmark = pytest.mark.asyncio
 
 
-class _Unset:
-    """「调用方没有传 timeout」这个状态本身（区别于显式传 `None`）。"""
-
-
-_UNSET = _Unset()
-
-
 class _FakeResponse:
     def __init__(self, payload: dict) -> None:
         self._payload = payload
@@ -44,8 +37,9 @@ class _FakeResponse:
 class _RecordingClient:
     """记录请求的最小替身（替代 httpx.AsyncClient）。
 
-    ``timeout`` 用 sentinel 区分「调用方没传」与「显式传了 None」——在 httpx 里后者
-    不是「用 client 默认」而是「关掉全部超时」，两者不能记成同一件事。
+    ``timeout`` 的缺省跟 httpx 一样是 ``USE_CLIENT_DEFAULT``（「用 client 级默认」），
+    只在调用方**显式**给出预算时才记录：显式 `None` 在 httpx 里是「关掉全部超时」，
+    不能与「没给」记成同一件事。
     """
 
     def __init__(self) -> None:
@@ -56,7 +50,7 @@ class _RecordingClient:
         path: str,
         json: dict | None = None,
         headers: dict | None = None,
-        timeout: float | None | _Unset = _UNSET,
+        timeout: Any = httpx.USE_CLIENT_DEFAULT,
     ) -> _FakeResponse:
         entry: dict[str, Any] = {
             "method": "POST",
@@ -64,7 +58,7 @@ class _RecordingClient:
             "json": json,
             "headers": headers or {},
         }
-        if not isinstance(timeout, _Unset):
+        if timeout is not httpx.USE_CLIENT_DEFAULT:
             entry["timeout"] = timeout
         self.calls.append(entry)
         return _FakeResponse({"ok": True})
@@ -317,14 +311,43 @@ async def test_response_payload_returned(client: GatewayClient):
 
 # ── 生效超时预算 ──────────────────────────────────────────────
 
+#: 每个公开出网口 → (调用参数, 期望路径, 四阶段统一预算)。
+#: 预算来自 client 级默认 60 s，只有 compact 自带 `COMPACT_TIMEOUT`。
+_BUDGET_CALLS: list[tuple[str, tuple[str, ...], str, float]] = [
+    ("health", (), "/api/health", 60.0),
+    ("create_session", (), "/api/session/create", 60.0),
+    ("resume_session", ("S-1",), "/api/session/resume", 60.0),
+    ("fork_session", ("S-1", "u-9"), "/api/session/fork", 60.0),
+    ("subscribe", ("S-1", "c-1"), "/api/session/subscribe", 60.0),
+    ("unsubscribe", ("S-1", "c-1"), "/api/session/unsubscribe", 60.0),
+    ("send_message", ("S-1", "hi"), "/api/session/send", 60.0),
+    ("interrupt_session", ("S-1",), "/api/session/interrupt", 60.0),
+    ("compact_session", ("S-1",), "/api/session/compact", COMPACT_TIMEOUT),
+    ("rewind_session", ("S-1", "u-3"), "/api/session/rewind", 60.0),
+    ("update_session", ("S-1",), "/api/session/update", 60.0),
+    ("reload", (), "/api/system/reload", 60.0),
+    ("shutdown", (), "/api/shutdown", 60.0),
+]
 
-async def test_post_without_timeout_inherits_the_client_budget():
-    """不带 `timeout` 的 POST 必须落回 client 默认的 60 s（四个阶段都要）。
+
+@pytest.mark.parametrize(
+    ("method", "args", "path", "budget"),
+    _BUDGET_CALLS,
+    ids=[case[0] for case in _BUDGET_CALLS],
+)
+async def test_effective_time_budget_per_endpoint(
+    method: str,
+    args: tuple[str, ...],
+    path: str,
+    budget: float,
+) -> None:
+    """每个出网口最终生效的超时（`request.extensions["timeout"]`，四个阶段都要）。
 
     只有真 client + `MockTransport` 看得见这一层：记录型替身只看得见「传了什么」，
     看不见「最终生效什么」。`_post` 曾把缺省 `timeout=None` 显式传给 httpx——在
-    httpx 里那是「关掉全部超时」而不是「用默认」——11 个写入口因此没有上限，
-    网关停滞时编排方永久挂起。`compact` 的 `COMPACT_TIMEOUT` 不受影响。
+    httpx 里那是「关掉全部超时」而不是「用默认」——写入口因此没有任何上限，网关
+    停滞时编排方永久挂起。这里把**每个**写入口逐个钉住：新增调用点顺手带上
+    `timeout=None` 就会红。
     """
     seen: list[tuple[str, dict[str, float | None]]] = []
 
@@ -345,36 +368,11 @@ async def test_post_without_timeout_inherits_the_client_budget():
         ),
     )
     try:
-        await c.health()
-        await c.create_session()
-        await c.send_message("S-1", "hi")
-        await c.interrupt_session("S-1")
-        await c.compact_session("S-1")
+        await getattr(c, method)(*args)
     finally:
         await c.close()
 
     assert default_timeout == httpx.Timeout(60.0)
     assert seen == [
-        ("/api/health", {"connect": 60.0, "read": 60.0, "write": 60.0, "pool": 60.0}),
-        (
-            "/api/session/create",
-            {"connect": 60.0, "read": 60.0, "write": 60.0, "pool": 60.0},
-        ),
-        (
-            "/api/session/send",
-            {"connect": 60.0, "read": 60.0, "write": 60.0, "pool": 60.0},
-        ),
-        (
-            "/api/session/interrupt",
-            {"connect": 60.0, "read": 60.0, "write": 60.0, "pool": 60.0},
-        ),
-        (
-            "/api/session/compact",
-            {
-                "connect": COMPACT_TIMEOUT,
-                "read": COMPACT_TIMEOUT,
-                "write": COMPACT_TIMEOUT,
-                "pool": COMPACT_TIMEOUT,
-            },
-        ),
+        (path, {"connect": budget, "read": budget, "write": budget, "pool": budget})
     ]
