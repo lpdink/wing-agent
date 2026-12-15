@@ -4,7 +4,8 @@ use super::InputArea;
 use super::model;
 
 impl InputArea {
-    /// Insert a string at cursor position (used for paste).
+    /// Insert pasted text at the cursor. CR and CRLF become LF, and trailing
+    /// whitespace is trimmed.
     ///
     /// Large pastes (>2 lines or >200 chars) leave a *chip* standing for them
     /// — inserted at the cursor like any other text, so the draft keeps its
@@ -30,7 +31,7 @@ impl InputArea {
         }
     }
 
-    /// Insert text verbatim at the cursor, folding it into a chip when needed.
+    /// Insert text at the cursor, preserving it verbatim in the expanded draft.
     pub(crate) fn insert_literal(&mut self, text: &str) {
         let parts: Vec<&str> = text.split('\n').collect();
         let char_count = text.chars().count();

@@ -113,9 +113,8 @@ fn text_payload_lands_in_the_composer() {
 }
 
 #[test]
-fn text_paste_sources_preserve_line_endings_through_submit() {
+fn text_paste_sources_preserve_line_breaks_through_submit() {
     use crate::app::intent::{FetchPayload, FetchResult};
-    use crate::ui::input_area::{InputAction, SubmitPayload};
 
     #[derive(Debug)]
     enum Source {
@@ -143,14 +142,19 @@ fn text_paste_sources_preserve_line_endings_through_submit() {
             "前[Pasted text #1 +3 lines]后",
             "{source:?}"
         );
-        let action = app
-            .input
-            .handle_key(key(crossterm::event::KeyCode::Enter), app.input.chrome());
-        assert_eq!(
-            action,
-            InputAction::Submit(SubmitPayload::text("前a\nb\nc\nd后")),
-            "{source:?}"
-        );
+        app.handle_key(key(crossterm::event::KeyCode::Enter));
+        let sent = app
+            .drain_intents()
+            .into_iter()
+            .find(|intent| matches!(intent, AppIntent::SendMessage { .. }));
+        let Some(AppIntent::SendMessage {
+            content, images, ..
+        }) = sent
+        else {
+            panic!("{source:?} paste did not submit on Enter");
+        };
+        assert_eq!(content, "前a\nb\nc\nd后", "{source:?}");
+        assert!(images.is_empty(), "{source:?}");
     }
 }
 
