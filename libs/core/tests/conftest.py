@@ -13,7 +13,8 @@ import logging
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,33 +27,46 @@ from wing.provider.base import ModelProvider
 class _CapturingHandler(logging.Handler):
     """捕获 ``wing`` logger 的消息（``propagate=False``，caplog 抓不到）。"""
 
-    def __init__(self) -> None:
-        super().__init__(level=logging.WARNING)
+    def __init__(self, level: int = logging.WARNING) -> None:
+        super().__init__(level=level)
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
         self.messages.append(record.getMessage())
 
 
-@pytest.fixture
-def wing_warnings() -> Iterator[list[str]]:
-    """抓 ``wing`` logger 的 WARNING 消息。
+@contextmanager
+def _capture_wing_logs(level: int) -> Generator[list[str]]:
+    """把捕获 handler 挂到 ``wing`` logger 上。
 
     ``wing/common/logger.py`` 在导入时就把 ``propagate`` 关掉（日志只经显式装配
     的文件 handler 出去），因此 pytest 的 ``caplog``（挂在 root 上）看不到任何一条
-    后端日志——实测 ``caplog.text`` 为空串。这里直接把捕获 handler 挂到 ``wing``
-    logger 上：同一条通道，不依赖 cwd / 配置文件。
+    后端日志——实测 ``caplog.text`` 为空串。这里走同一条通道，不依赖 cwd / 配置文件。
     """
     logger = logging.getLogger("wing")
-    handler = _CapturingHandler()
+    handler = _CapturingHandler(level)
     previous_level = logger.level
     logger.addHandler(handler)
-    logger.setLevel(logging.WARNING)
+    logger.setLevel(level)
     try:
         yield handler.messages
     finally:
         logger.removeHandler(handler)
         logger.setLevel(previous_level)
+
+
+@pytest.fixture
+def wing_warnings() -> Iterator[list[str]]:
+    """抓 ``wing`` logger 的 WARNING 消息。"""
+    with _capture_wing_logs(logging.WARNING) as messages:
+        yield messages
+
+
+@pytest.fixture
+def wing_debug_logs() -> Iterator[list[str]]:
+    """抓 ``wing`` logger 的 DEBUG 及更高级别消息。"""
+    with _capture_wing_logs(logging.DEBUG) as messages:
+        yield messages
 
 
 # 模块级：整个测试 session 共享一个临时目录
