@@ -8,16 +8,18 @@ probe env 拿到同一个端口后，那个端口上听的是别人的网关：`
 
 所以握手有第二道：身份核对（``GET /api/settings/get`` 的 ``config_path`` 与
 ``fingerprint``——应答者读的那份 config.yaml 的路径与 sha256，而那份文件是本 env 刚
-写下的）。本文件钉住四件事：
+写下的）。本文件覆盖以下判据：
 
 1. 别人的网关不会被当成"就绪"（``GatewayPortCollision`` → 换端口重试 → 起不来就抛）；
 2. **同一份 ``config_text``** 的两个 env 也不行（指纹相同，只有路径能分开）；
 3. 干净环境下走到的是**真核对**（不是被跳过），auth 打开时用的是场景自己的 admin key；
-4. ``wait_for_health`` 拿到 200 之后仍会看子进程（它已退出 ⇒ 应答者不是我们）。
+4. ``wait_for_health`` 拿到 200 之后仍会看子进程（它已退出 ⇒ 应答者不是我们）；
+5. 首次 200 才触发身份核对，持续无响应时给出健康超时。
 """
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -50,13 +52,17 @@ def _assert_path_collision(
     expected = victim.gateway_config_path()
     assert actual != expected
     reason = str(error).partition("\n")[0]
+    assert reason.startswith(f"port {neighbour.port} was taken over: ")
     assert reason.endswith(f"reads {actual}, not our {expected}")
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    "exit_before_health", [False, True], ids=["natural", "exit-first"]
+)
 async def test_a_neighbours_gateway_is_never_reported_as_ready(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_before_health: bool
 ) -> None:
     """邻居先就绪，两次真实启动均争用它的端口，末次因路径不符或端口占用被拒绝。"""
     neighbour = await ProbeEnv.start(tmp_path / "neighbour")
@@ -65,6 +71,15 @@ async def test_a_neighbours_gateway_is_never_reported_as_ready(
         fingerprint = config_fingerprint(neighbour.config_path)
         assert fingerprint is not None
         reservations = _pin_reserved_port(monkeypatch, neighbour.port)
+
+        async def _wait_after_exit(url: str, **kwargs: Any) -> None:
+            process = kwargs["process"]
+            assert process is not None
+            await asyncio.to_thread(process.wait, timeout=DEFAULT_HEALTH_TIMEOUT)
+            await wait_for_health(url, **kwargs)
+
+        if exit_before_health:
+            monkeypatch.setattr("wing_probe.env.wait_for_health", _wait_after_exit)
         victim = ProbeEnv(
             tmp_path / "victim",
             health_timeout=5.0,
@@ -81,6 +96,7 @@ async def test_a_neighbours_gateway_is_never_reported_as_ready(
         assert len(reservations) == 2
         error = info.value
         if isinstance(error, GatewayPortCollision):
+            assert not exit_before_health
             _assert_path_collision(error, neighbour, victim)
         else:
             assert type(error) is ProbeEnvError
@@ -296,10 +312,12 @@ async def test_health_runs_identity_only_after_200(
     expected_events: list[str],
     error_type: type[ProbeEnvError],
 ) -> None:
+    """首次 200 才核对身份，并原样传播核对失败或健康超时的原因。"""
     now = 0.0
     remaining = iter(responses)
     seen: list[str] = []
     url = "http://127.0.0.1:1/api/health"
+    # 替换 probe 的模块引用，保留 asyncio 的真实时钟。
     monkeypatch.setattr("wing_probe.env.time", SimpleNamespace(monotonic=lambda: now))
 
     async def _fake_get(self: httpx.AsyncClient, url: str) -> httpx.Response:
