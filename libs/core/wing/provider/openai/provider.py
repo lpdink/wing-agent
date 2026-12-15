@@ -291,13 +291,10 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         log.info("[DONE] openai_compat sync call")
 
         choices = data.get("choices") or []
-        if not choices:
-            # 流式路径逐帧容忍空 choices（跳过该帧）；非流式只有一份响应，没有
-            # choices 就没有 message——抛一条可读的错，而不是 IndexError。
-            raise RuntimeError(
-                f"openai_compat response has no choices (request_id={request_id})"
-            )
-        choice = choices[0]
+        # 空 choices / 缺 message 折成空响应——与 Anthropic 侧 `content: []` 同判据。
+        # 不抛：这类响应本来就没有内容可交付，而抛异常会被 `with_retry(retry_on=None)`
+        # 当成抖动重投 10 次（压缩一次 40 万 token 起）。
+        choice = choices[0] if choices else {}
         message = choice.get("message") or {}
         # 缺字段 / 显式 null 折成空串与空对象，不在解析里抛（与流式路径同一条判据）。
         tool_calls: list[ToolCall] = []

@@ -465,13 +465,33 @@ class TestOpenAISync:
         ) == ("", "", {}, None)
 
     @pytest.mark.asyncio
-    async def test_a_response_without_choices_names_itself_in_the_error(self):
-        """200 + 空 choices 不再裸取 `choices[0]`：错误信息指出是上游没给 choices。"""
+    async def test_a_response_without_choices_yields_an_empty_response(self):
+        """200 但没有 choices / message → 空响应（与 Anthropic 的 `content: []` 同判据）。
+
+        不抛：抛了会被 `with_retry(retry_on=None)` 当抖动重投 10 次，而这一轮本来
+        就没有内容可交付（压缩在 `_extract_compact_result` 处失败一次）。
+        """
         provider = _provider(OpenAICompatProvider)
         await _install(provider, _FakeResponse({"error": {"message": "rate limited"}}))
 
-        with pytest.raises(RuntimeError, match="no choices"):
-            await _sync_items(provider._generate_sync({}, "gpt-x"))
+        items = await _sync_items(provider._generate_sync({}, "gpt-x"))
+        assert items[0].content is None
+        assert items[0].tool_calls is None
+        assert items[0].content_blocks == []
+
+    @pytest.mark.asyncio
+    async def test_a_choice_without_a_message_yields_an_empty_response(self):
+        """`{"choices": [{"finish_reason": "stop"}]}` 与 Anthropic 侧同判据：空响应。"""
+        provider = _provider(OpenAICompatProvider)
+        await _install(
+            provider, _FakeResponse({"choices": [{"finish_reason": "stop"}]})
+        )
+
+        items = await _sync_items(provider._generate_sync({}, "gpt-x"))
+        assert items[0].content is None
+        assert items[0].tool_calls is None
+        assert items[0].content_blocks == []
+        assert items[0].usage.stop_reason == "stop"
 
     @pytest.mark.asyncio
     async def test_http_error_carries_body(self):
