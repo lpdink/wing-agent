@@ -189,6 +189,22 @@ async def test_same_name_never_overwrites_and_same_bytes_is_idempotent(
     second = await upload(probe, sid, b"two", name="report.pdf")
     third = await upload(probe, sid, b"three", name="report.pdf")
 
+    third_path = files_dir(probe, sid) / "report-3.pdf"
+    before = third_path.stat()
+    replayed = await upload(probe, sid, b"three", name="report.pdf")
+    after = third_path.stat()
+
+    assert replayed["ok"] is True, replayed
+    assert (
+        replayed["file"]
+        == third["file"]
+        == {
+            "name": third_path.name,
+            "path": str(third_path),
+            "bytes": 5,
+        }
+    )
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
     assert [item["file"]["name"] for item in (first, second, third)] == [
         "report.pdf",
         "report-2.pdf",

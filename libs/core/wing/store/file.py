@@ -675,8 +675,14 @@ class FileSessionStore(SessionStore):
         return str(rooted if rooted.is_absolute() else Path.cwd() / rooted)
 
     @staticmethod
-    def _on_disk_file_name(directory: Path, name: str) -> str | None:
-        """（内部）``directory`` 下 ``name`` 解析到的**真实文件名**（逐字优先）；无文件返回 None。
+    def _list_file_names(directory: Path) -> dict[str, None]:
+        return dict.fromkeys(os.listdir(directory)) if directory.is_dir() else {}
+
+    @staticmethod
+    def _on_disk_file_name(
+        directory: Path, name: str, entries: dict[str, None]
+    ) -> str | None:
+        """（内部）从有序目录清单解析 ``name`` 的**真实文件名**（逐字优先）；无文件返回 None。
 
         与目录版 :meth:`_on_disk_name` 同一精神：大小写 / Unicode 归一化不敏感的文件
         系统上（macOS APFS / Windows NTFS），请求名会解析到另一个目录项——按请求名做
@@ -687,19 +693,14 @@ class FileSessionStore(SessionStore):
         目录名同名（如 ``files/notes.txt/`` 这种占位物）不算文件：返回 None，由调用方
         按"名字被占"处理。
         """
-        if not directory.is_dir():
-            return None
-        alias: str | None = None
-        for entry in directory.iterdir():
-            if entry.name == name:
-                return name if entry.is_file() else None
-            if (
-                alias is None
-                and entry.is_file()
-                and _is_same_entry(entry, directory / name)
-            ):
-                alias = entry.name
-        return alias
+        target = directory / name
+        if name in entries:
+            return name if target.is_file() else None
+        for entry_name in entries:
+            entry = directory / entry_name
+            if entry.is_file() and _is_same_entry(entry, target):
+                return entry_name
+        return None
 
     def write_file(self, session_id: str, filename: str, data: bytes) -> FileRef:
         """把用户文件写进 ``<root>/<sid>/files/``（见基类契约）。
@@ -728,10 +729,11 @@ class FileSessionStore(SessionStore):
                 # 目录的创建是 create_session 的职责：这里不建目录、不写字节。专用异常（而非裸 LookupError）：
                 # 调用方能把「目录没了」与实现内部的 KeyError 分开，路由按 LookupError 折 404。
                 raise SessionDirMissing(f"session not found: {session_id!r}")
+            entries = self._list_file_names(directory)
             candidate = safe
             index = 2
             while True:
-                real = self._on_disk_file_name(directory, candidate)
+                real = self._on_disk_file_name(directory, candidate, entries)
                 if real is not None:
                     path = directory / real
                     if path.stat().st_size == len(data) and path.read_bytes() == data:
@@ -747,8 +749,14 @@ class FileSessionStore(SessionStore):
                     index += 1
                     continue
                 path = directory / candidate
+                del entries
                 atomic_write_bytes(path, data)
-                written = self._on_disk_file_name(directory, candidate) or candidate
+                written = (
+                    self._on_disk_file_name(
+                        directory, candidate, self._list_file_names(directory)
+                    )
+                    or candidate
+                )
                 return FileRef(
                     name=written,
                     path=self._absolute(directory / written),
