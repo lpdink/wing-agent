@@ -9,14 +9,15 @@
 //! wing find socksio                      # 人类表 + 尾部汇总
 //! wing find 模型 --limit 50              # 最多 50 行（端点契约 1..=50）
 //! wing find socksio --session "$SID"     # 只在这一个会话里找
-//! wing find socksio --json               # 端点响应原样（机器面）
+//! wing find socksio --json               # 端点响应（机器面；经镜像字段重序列化）
 //! ```
 //!
 //! 语义（都在网关侧，见 `GET /api/session/find`）：字面子串、**ASCII 大小写不敏感**
-//! （不是正则——那是 `Grep` 的活）、按行扫 `history.jsonl` 的原始字节、倒序扫 live 区
-//! （早停砍的是最旧的尾巴）。**归档区不在范围内**——尾部那行 `searched N live sessions
-//! (archive not included)` 就是这句实话；`truncated` / 命中行被 `limit` 截了同样在尾部
-//! 如实报出来，绝不静默少给。
+//! （不是正则——那是 `Grep` 的活）、**按行扫 `history.jsonl` 的原始字节**（所以 JSON 的
+//! 键名与工具载荷同样算命中，不只是消息正文）、倒序扫 live 区（早停砍的是最旧的尾巴，
+//! 撞上限的那一份会话整份丢弃——它只读了旧半场）。**归档区不在范围内**——尾部那行
+//! `searched N live sessions (archive not included)` 就是这句实话；`truncated`、命中行被
+//! `limit` 截了、超长被跳过的行、读不动的会话，全都在尾部如实报出来，绝不静默少给。
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -140,10 +141,17 @@ fn format_response(
 ) -> String {
     let mut text = String::new();
     if response.hits.is_empty() {
-        text.push_str(&format!(
-            "No live session history matches \"{}\".\n\n",
-            common::single_line(&response.query)
-        ));
+        // 被命中上限中止时不能反过来说"没找到"——那一轮是没扫完，不是没有。
+        if response.truncated {
+            text.push_str(
+                "The scan stopped at the match cap before finishing a session — no rows to show.\n\n",
+            );
+        } else {
+            text.push_str(&format!(
+                "No live session history matches \"{}\".\n\n",
+                common::single_line(&response.query)
+            ));
+        }
     } else {
         let columns = vec![
             // 会话 id 是逐字复制的句柄（`wing tail` / `wing resume` 收完整 id）：
@@ -175,13 +183,16 @@ fn format_response(
 fn hit_cells(hit: &SessionFindHit, palette: &ThemePalette, now: NaiveDateTime) -> Vec<PlainCell> {
     vec![
         PlainCell::styled(hit.session_id.clone(), Style::new().fg(palette.tool_result)),
-        PlainCell::styled(hit.status.clone(), ps::status_style(&hit.status, palette)),
+        PlainCell::styled(
+            common::single_line(&hit.status),
+            ps::status_style(&hit.status, palette),
+        ),
         PlainCell::styled(
             ps::format_last_interaction(stamp(&hit.ts), now),
             Style::new().fg(palette.dim),
         ),
         PlainCell::styled(
-            present(Some(&hit.role)),
+            common::single_line(&present(Some(&hit.role))),
             Style::new().fg(palette.tool_result),
         ),
         PlainCell::styled(
@@ -217,6 +228,18 @@ fn footer_lines(response: &SessionFindResponse) -> Vec<String> {
             "scan stopped at the match cap after {sessions}/{} sessions — \
              results favour the newest sessions",
             scanned.sessions_total
+        ));
+    }
+    if scanned.skipped_lines > 0 {
+        lines.push(format!(
+            "{} line(s) skipped: longer than the 8 MiB line cap — matches inside them are not counted",
+            format::count(scanned.skipped_lines),
+        ));
+    }
+    if scanned.unreadable > 0 {
+        lines.push(format!(
+            "{} session(s) dropped: their history could not be read (see the gateway log)",
+            format::count(scanned.unreadable),
         ));
     }
     let shown = response.hits.len() as i64;
@@ -281,6 +304,7 @@ mod tests {
                 matches: 58,
                 matched_sessions: hits.len() as i64,
                 skipped_lines: 0,
+                unreadable: 0,
                 bytes: 204_194_605,
                 elapsed_ms: 202,
             },
@@ -351,9 +375,9 @@ mod tests {
     /// 尾部固定一句范围实话（归档不在里面），命中行被 `--limit` 截时如实报数。
     #[test]
     fn the_footer_states_the_scope_and_discloses_the_limit_cut() {
-        let mut response = response(vec![hit("sid-1", None, "inactive", 1, "x")]);
-        response.scanned.matched_sessions = 42;
-        let text = render(&response);
+        let mut many = response(vec![hit("sid-1", None, "inactive", 1, "x")]);
+        many.scanned.matched_sessions = 42;
+        let text = render(&many);
 
         assert!(
             text.contains("searched 260 live sessions (archive not included)"),
@@ -371,14 +395,54 @@ mod tests {
         );
     }
 
+    /// 超长行被跳过、会话读不动时都要在人类视图里说一句（不静默丢）。
+    #[test]
+    fn the_footer_discloses_skipped_lines_and_unreadable_sessions() {
+        let mut dirty = response(vec![hit("sid-1", None, "inactive", 1, "x")]);
+        dirty.scanned.skipped_lines = 3;
+        dirty.scanned.unreadable = 2;
+        let text = render(&dirty);
+
+        assert!(
+            text.contains("3 line(s) skipped: longer than the 8 MiB line cap"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2 session(s) dropped: their history could not be read"),
+            "{text}"
+        );
+        // 干净的一轮不补这两句（没有就不说）。
+        let clean = render(&response(vec![hit("sid-1", None, "inactive", 1, "x")]));
+        assert!(!clean.contains("skipped"), "{clean}");
+        assert!(!clean.contains("dropped"), "{clean}");
+    }
+
+    /// 一轮扫描被上限中止、又一行都没留下：不能说成"没找到"。
+    #[test]
+    fn an_empty_result_from_a_truncated_scan_does_not_claim_no_match() {
+        let mut empty = response(vec![]);
+        empty.truncated = true;
+        empty.scanned.sessions = 0;
+        empty.scanned.matches = 5000;
+        empty.scanned.matched_sessions = 0;
+        let text = render(&empty);
+
+        assert!(text.contains("stopped at the match cap"), "{text}");
+        assert!(!text.contains("No live session history matches"), "{text}");
+        assert!(
+            text.contains("scan stopped at the match cap after 0/260"),
+            "{text}"
+        );
+    }
+
     /// 扫描被命中上限中止：明说是「砍了最旧的尾巴」，不是「只有这些」。
     #[test]
     fn a_truncated_scan_says_it_stopped_at_the_cap() {
-        let mut response = response(vec![hit("sid-1", None, "inactive", 1, "x")]);
-        response.truncated = true;
-        response.scanned.sessions = 12;
-        response.scanned.matched_sessions = 1;
-        let text = render(&response);
+        let mut stopped = response(vec![hit("sid-1", None, "inactive", 1, "x")]);
+        stopped.truncated = true;
+        stopped.scanned.sessions = 12;
+        stopped.scanned.matched_sessions = 1;
+        let text = render(&stopped);
 
         assert!(text.contains("searched 12 live sessions"), "{text}");
         assert!(

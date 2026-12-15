@@ -698,15 +698,24 @@ class SessionFindHit(BaseModel):
 class SessionFindScanned(BaseModel):
     """`GET /api/session/find` 的扫描账——让人一眼看出"扫了什么 / 停在哪"。"""
 
-    sessions: int = Field(description="实际扫过的会话数")
+    sessions: int = Field(
+        description=(
+            "**完整扫过**的会话数（枚举后被归档 / 删除的不计；撞上限被丢弃的那一份"
+            "也不计——它只读了旧半场）"
+        )
+    )
     sessions_total: int = Field(
-        description="范围内一共有多少会话（truncated 时 sessions < 它）"
+        description="范围内一共有多少会话（枚举时刻；truncated 时 sessions < 它）"
     )
     matches: int = Field(description="匹配到的记录条数")
     matched_sessions: int = Field(
         description="命中的会话数（> len(hits) ⇒ 命中行被 limit 截了）"
     )
     skipped_lines: int = Field(description="超过 8 MiB 行上界被跳过的行数（不静默丢）")
+    unreadable: int = Field(
+        default=0,
+        description="读不动（权限 / IO 故障）被整份丢弃的会话数（网关日志有 warning）",
+    )
     bytes: int = Field(description="实际读过的历史字节数")
     elapsed_ms: int = Field(description="扫描耗时（毫秒；只算扫描本身）")
 

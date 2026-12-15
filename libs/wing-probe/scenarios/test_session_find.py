@@ -160,3 +160,46 @@ async def test_find_error_semantics(probe: Probe) -> None:
     # 正常形态仍然成立（上面那些拒绝不是一个坏端点造成的）。
     found = await http.request("GET", "/api/session/find", params={"q": NEEDLE})
     assert [hit["session_id"] for hit in found["hits"]] == [session.session_id]
+
+
+@pytest.mark.probe_env(models=[MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_an_archived_session_is_the_actionable_404(probe: Probe) -> None:
+    """归档的会话不在 live 区（不搜归档）——回的是 404 + `session_archived`。
+
+    这条链只有真网关走得通：错误码是 app 级异常处理器产出、CLI 据它给恢复提示
+    （`crates/wing/tests/find_e2e.rs` 钉 CLI 那一半）。干巴巴的 `not_found` 会把
+    "它还在，只是被归档了"说成"不存在"。
+    """
+    probe.register(MODEL, Turn.of(text="ack"))
+    http = probe.driver_required.http
+    session = await probe.session(model=MODEL)
+    await session.chat(f"a line with {NEEDLE} inside")
+
+    # 归档前搜得到（200）。
+    found = await http.request("GET", "/api/session/find", params={"q": NEEDLE})
+    assert [hit["session_id"] for hit in found["hits"]] == [session.session_id]
+
+    # 归档要求会话不在内存、也没被订阅：先逐出。
+    await evict_and_wait_inactive(probe, session.session_id)
+    archived = await http.request(
+        "POST", "/api/session/archive", body={"session_id": session.session_id}
+    )
+    assert archived["archived"] is True and archived["changed"] is True, archived
+
+    # 归档区不参与内容检索：带 `--session` 找它 → 结构化的 404（不是空结果）。
+    with pytest.raises(DriverHttpError) as caught:
+        await http.request(
+            "GET",
+            "/api/session/find",
+            params={"q": NEEDLE, "session": session.session_id},
+        )
+    assert caught.value.status == 404
+    assert caught.value.call.response["error"] == "session_archived", (
+        caught.value.call.response
+    )
+
+    # 不指定 session 时它自然也不在结果里（只搜 live 区）。
+    after = await http.request("GET", "/api/session/find", params={"q": NEEDLE})
+    assert after["hits"] == []

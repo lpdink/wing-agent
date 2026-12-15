@@ -133,7 +133,6 @@ def test_only_the_matching_lines_are_parsed(
         ("socksio", "SOCKSO here", 0),
         ("socksio", "socksio here", 1),
         ("模型", "这个模型很好用", 1),
-        ("模型", "这个模型".encode().decode(), 1),
         # ASCII 折叠只动 A–Z：非 ASCII 大小写不折叠（É/é 各是各的）。
         ("é", "É", 0),
         ("É", "É", 1),
@@ -293,8 +292,13 @@ def test_the_newest_matching_record_represents_the_session(tmp_path: Path) -> No
     assert "middle NEEDLE" in row.snippet
 
 
-def test_the_match_cap_stops_at_the_oldest_tail(tmp_path: Path) -> None:
-    """`MAX_MATCHES` 早停：倒序扫，砍掉的是**最旧**的会话、保住的是最近的。"""
+def test_the_match_cap_drops_the_half_read_session_and_stops(tmp_path: Path) -> None:
+    """倒序扫 + 命中上限：撞上限的那一份整份丢弃，砍掉的是最旧的尾巴。
+
+    记录是旧→新读的：撞上限意味着只读了那一份的**旧半场**，把它报出来就是「把最旧
+    的命中当成最新命中」。所以它不进结果、也不进 ``sessions``（没被完整扫过）——
+    ``truncated`` 说明为什么，``sessions < sessions_total`` 对得上。
+    """
     records = [{"role": "user", "ts": TS, "content": "NEEDLE"} for _ in range(2)]
     paths = {
         sid: _write_history(tmp_path, sid, records) for sid in (OLDER, MIDDLE, NEWEST)
@@ -302,10 +306,30 @@ def test_the_match_cap_stops_at_the_oldest_tail(tmp_path: Path) -> None:
     outcome = scan_sessions(scan_order(paths), _opener(paths), "NEEDLE", max_matches=2)
 
     assert outcome.truncated is True
-    assert outcome.scan.sessions == 1, "第一个会话就撞上了上限"
+    assert outcome.scan.sessions == 0, "第一个（最新）会话就撞上限 → 它被整份丢弃"
     assert outcome.scan.sessions_total == 3
+    assert outcome.scan.sessions < outcome.scan.sessions_total
     assert outcome.scan.matches == 2
-    assert [match.session_id for match in outcome.matches] == [NEWEST]
+    assert outcome.matches == [], "宁可不给行，也不给一条把最旧命中当最新的错行"
+
+
+def test_the_capped_tail_is_the_oldest_sessions(tmp_path: Path) -> None:
+    """上限落在第三个会话：新→旧扫，前两个（更新的）完整保留，最旧的被砍掉。"""
+
+    def records(marker: str) -> list[dict[str, Any]]:
+        return [{"role": "user", "ts": TS, "content": f"{marker} NEEDLE"}]
+
+    paths = {
+        sid: _write_history(tmp_path, sid, records(sid))
+        for sid in (OLDER, MIDDLE, NEWEST)
+    }
+    outcome = scan_sessions(scan_order(paths), _opener(paths), "NEEDLE", max_matches=3)
+
+    assert outcome.truncated is True
+    assert outcome.scan.sessions == 2
+    assert {match.session_id for match in outcome.matches} == {MIDDLE, NEWEST}
+    assert all(match.count == 1 for match in outcome.matches)
+    assert not any(match.session_id == OLDER for match in outcome.matches)
 
 
 def test_an_oversized_line_is_skipped_and_counted(tmp_path: Path) -> None:
@@ -324,6 +348,42 @@ def test_an_oversized_line_is_skipped_and_counted(tmp_path: Path) -> None:
     assert outcome.scan.skipped_lines == 1
 
 
+def test_an_unreadable_history_is_dropped_and_counted(tmp_path: Path) -> None:
+    """权限 / IO 故障：整份丢弃 + 计入 `unreadable`（并留一条 warning），不静默。"""
+    good = _write_history(
+        tmp_path, SID, [{"role": "user", "ts": TS, "content": "NEEDLE"}]
+    )
+
+    def opener(session_id: str):
+        if session_id == MIDDLE:
+            raise PermissionError("denied")
+        return open(good, "rb")
+
+    outcome = scan_sessions([MIDDLE, SID], opener, "NEEDLE")
+    assert outcome.scan.unreadable == 1
+    assert outcome.scan.sessions == 1, "读不动的那一份不算扫过"
+    assert [match.session_id for match in outcome.matches] == [SID]
+
+
+def test_a_history_that_vanished_mid_scan_is_a_race_not_a_failure(
+    tmp_path: Path,
+) -> None:
+    """枚举后被归档 / 删除：竞态，不计数、不告警、不产生会话行。"""
+    good = _write_history(
+        tmp_path, SID, [{"role": "user", "ts": TS, "content": "NEEDLE"}]
+    )
+
+    def opener(session_id: str):
+        if session_id == MIDDLE:
+            raise FileNotFoundError(session_id)
+        return open(good, "rb")
+
+    outcome = scan_sessions([MIDDLE, SID], opener, "NEEDLE")
+    assert outcome.scan.unreadable == 0
+    assert outcome.scan.sessions == 1
+    assert [match.session_id for match in outcome.matches] == [SID]
+
+
 def test_a_missing_history_file_does_not_break_the_scan(tmp_path: Path) -> None:
     """会话在扫描途中被归档 / 删除：那一份算"没扫出东西"，其它的照扫。"""
     present = _write_history(
@@ -331,7 +391,8 @@ def test_a_missing_history_file_does_not_break_the_scan(tmp_path: Path) -> None:
     )
     paths = {SID: present, MIDDLE: tmp_path / MIDDLE / "history.jsonl"}
     outcome = scan_sessions([MIDDLE, SID], _opener(paths), "NEEDLE")
-    assert outcome.scan.sessions == 2
+    assert outcome.scan.sessions == 1, "消失的那一份不算扫过（也不算故障）"
+    assert outcome.scan.unreadable == 0
     assert [match.session_id for match in outcome.matches] == [SID]
 
 
@@ -478,6 +539,7 @@ def test_the_scan_reports_bytes_and_session_counts(tmp_path: Path) -> None:
     assert scanned["bytes"] > 0
     assert scanned["elapsed_ms"] >= 0
     assert scanned["skipped_lines"] == 0
+    assert scanned["unreadable"] == 0
 
 
 # ── 端点 ──────────────────────────────────────────────────────────────────
@@ -524,6 +586,7 @@ def test_the_endpoint_returns_the_documented_shape(
         "matches": 1,
         "matched_sessions": 1,
         "skipped_lines": 0,
+        "unreadable": 0,
         "bytes": body["scanned"]["bytes"],
         "elapsed_ms": body["scanned"]["elapsed_ms"],
     }

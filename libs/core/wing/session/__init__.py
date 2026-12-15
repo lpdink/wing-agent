@@ -21,7 +21,7 @@
 """
 
 from .archiver import SessionArchiver
-from .manager import SessionArchivedError, SessionManager
+from .manager import SessionArchivedError, SessionManager, SessionNotFound
 from .model_binding import ModelBinding
 from .override import AgentOverride
 from .reaper import SessionReaper
@@ -39,6 +39,7 @@ __all__ = [
     "SessionArchivedError",
     "SessionArchiver",
     "SessionManager",
+    "SessionNotFound",
     "SessionReaper",
     "TagMutation",
     "serialize_message",

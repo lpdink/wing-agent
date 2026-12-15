@@ -865,7 +865,7 @@ pub struct SessionFindHit {
 /// `GET /api/session/find` 的扫描账——一眼看出"扫了什么 / 停在哪"。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionFindScanned {
-    /// 实际扫过的会话数。
+    /// **完整扫过**的会话数（枚举后消失的、撞上限被丢弃的都不计）。
     #[serde(default)]
     pub sessions: i64,
     /// 范围内一共有多少会话（`truncated` 时 `sessions < sessions_total`）。
@@ -880,6 +880,9 @@ pub struct SessionFindScanned {
     /// 超过行上界被跳过的行数（不静默丢）。
     #[serde(default)]
     pub skipped_lines: i64,
+    /// 读不动（权限 / IO 故障）被整份丢弃的会话数（网关日志有 warning）。
+    #[serde(default)]
+    pub unreadable: i64,
     /// 实际读过的历史字节数。
     #[serde(default)]
     pub bytes: u64,

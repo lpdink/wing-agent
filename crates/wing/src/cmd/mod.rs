@@ -507,10 +507,11 @@ pub enum Command {
     /// Find sessions by content: one row per matching session, with the snippet
     /// that matched.
     ///
-    /// Scans the **live** sessions' `history.jsonl` byte-by-byte (no index, no
+    /// Scans the **live** sessions' `history.jsonl` **raw bytes** (no index, no
     /// archive): 260 live sessions / 203 MB takes ~0.2 s. The query is a literal
     /// substring, ASCII case-insensitive — a regex is not a search here (that is
-    /// what `Grep` is for).
+    /// what `Grep` is for). The match is on the raw line, so JSON **key names**
+    /// and tool payloads count as hits too, not just message text.
     ///
     /// Each row is one session, newest matching record first: the session id
     /// (paste it into `wing tail` / `wing resume`), the runtime status, when the
@@ -520,8 +521,9 @@ pub enum Command {
     /// characters, and 44% of sessions share theirs with someone else.
     ///
     /// The footer states how many live sessions were searched; archived sessions
-    /// are **not** included. A scan stopped at the match cap, or a row set cut by
-    /// `--limit`, says so in its own line (never silently fewer rows).
+    /// are **not** included. A scan stopped at the match cap, a row set cut by
+    /// `--limit`, lines skipped over the line-size cap and unreadable sessions each
+    /// get their own line (never silently fewer rows).
     Find {
         /// Literal substring to search for (ASCII case-insensitive).
         query: String,

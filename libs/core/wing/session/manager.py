@@ -117,6 +117,19 @@ class SessionArchivedError(Exception):
         self.session_id = session_id
 
 
+class SessionNotFound(LookupError):
+    """目标会话不存在（live 区找不到、归档区也没有）。
+
+    ``LookupError`` 的子类，所以既有的 ``except LookupError`` 口径一字不改；单列一型
+    是给那些**只认"这个会话不存在"**的端点用的：``LookupError`` 的另一个子类族是
+    ``KeyError`` / ``IndexError``——内部故障不该被折成"调用方写错了 id"。
+    """
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(f"Session not found: {session_id!r}")
+        self.session_id = session_id
+
+
 def _warn_alias(requested: str, resolved: str) -> None:
     """别名（请求 id ≠ 存储键）时说清发生了什么——**不做静默归一**。
 
@@ -527,14 +540,14 @@ class SessionManager:
 
     def missing_session_error(self, session_id: str) -> Exception:
         """构造「会话不存在」的错误：归档区命中 → :class:`SessionArchivedError`，
-        否则普通 ``LookupError``。
+        否则 :class:`SessionNotFound`（``LookupError`` 的子类，文案不变）。
 
         只在**找不到**的路径上探测归档区（每后端一次目录 stat）——正常路径零
         额外成本。id 不合规与真不存在同价（LookupError），不向客户端区分。
         """
         if self._archived_store(session_id) is not None:
             return SessionArchivedError(session_id)
-        return LookupError(f"Session not found: {session_id!r}")
+        return SessionNotFound(session_id)
 
     def resume_session(
         self,
@@ -1557,6 +1570,7 @@ class SessionManager:
                 "matches": outcome.scan.matches,
                 "matched_sessions": outcome.scan.matched_sessions,
                 "skipped_lines": outcome.scan.skipped_lines,
+                "unreadable": outcome.scan.unreadable,
                 "bytes": outcome.scan.bytes,
                 "elapsed_ms": outcome.scan.elapsed_ms,
             },

@@ -77,6 +77,7 @@ from wing.agent import SessionBusyError
 from wing.aside import AsideInterrupted
 from wing.store import HistoryWriteUncertain
 from wing.request_context import session_context
+from wing.session import SessionNotFound
 from wing.session.find import MAX_QUERY_CHARS
 from wing.session.tags import validate_tag
 from wing.store.names import validate_file_name
@@ -833,9 +834,11 @@ async def find_sessions(
             limit=limit,
             session_id=session_filter,
         )
-    except LookupError:
+    except SessionNotFound:
+        # 只认这一种：`KeyError` / `IndexError` 也是 LookupError 的子类，内部故障
+        # 不该被折成"调用方写错了 id"（没有 `?session=` 时更不存在"找不到会话"）。
         # SessionArchivedError 刻意不是 LookupError（app handler 回 404 +
-        # session_archived），所以"归档"与"真不存在"在这里不混。
+        # session_archived），所以"归档"与"真不存在"在这里也不混。
         raise HTTPException(status_code=404, detail="session not found")
     finally:
         gate.release()

@@ -395,6 +395,7 @@ def session_find_payloads() -> dict[str, str]:
         "matches": 5000,
         "matched_sessions": 42,
         "skipped_lines": 3,
+        "unreadable": 2,
         "bytes": 204194605,
         "elapsed_ms": 202,
     }
@@ -509,6 +510,7 @@ def test_find_rows_carry_non_default_values_and_a_chinese_snippet() -> None:
         "matches": 5000,
         "matched_sessions": 42,
         "skipped_lines": 3,
+        "unreadable": 2,
         "bytes": 204194605,
         "elapsed_ms": 202,
     }

@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Any, BinaryIO
 
+from wing.common.logger import log
+
 #: 检索词的长度上限（字符）。再长就不像"找一个词"，而且会把逐行 ``lower()`` 的
 #: 成本推向整份语料。
 MAX_QUERY_CHARS = 256
@@ -76,13 +78,21 @@ class SessionMatch:
 
 @dataclass(frozen=True)
 class FindScan:
-    """扫描的账（响应的 ``scanned``）：让人一眼看出"扫了什么 / 停在哪"。"""
+    """扫描的账（响应的 ``scanned``）：让人一眼看出"扫了什么 / 停在哪"。
+
+    计数口径（三个不变量）：
+    ``sessions`` = **完整扫过**的会话数；``sessions_total`` = 枚举到的会话总数；
+    ``unreadable`` = 打不开 / 读不完的（权限 / IO 故障，日志有 warning）。
+    ``truncated`` ⇒ ``sessions < sessions_total``；``sessions + unreadable ≤
+    sessions_total``。
+    """
 
     sessions: int
     sessions_total: int
     matches: int
     matched_sessions: int
     skipped_lines: int
+    unreadable: int
     bytes: int
     elapsed_ms: int
 
@@ -202,21 +212,25 @@ def scan_sessions(
     """按 ``session_ids`` 的顺序扫历史，返回聚合后的命中会话（按最新命中 ``ts`` 倒序）。
 
     ``open_history`` 是**存储侧读口**（:meth:`wing.store.base.SessionStore.open_history`）：
-    字节从哪来归存储层管，本模块只管"怎么扫"。它在扫描途中抛 ``OSError``（会话被归档
-    / 删除）时那一份算「没扫出东西」，不中断整轮。
+    字节从哪来归存储层管，本模块只管"怎么扫"。
 
     命中但不合解析的行（截断的尾行 / 非 dict）与事件回声记录（``role="event"``）
     不计命中、不产生会话行——它们不是独立的正文。
+
+    **撞上限的那一份会话整份丢弃**：记录是按写入序（旧→新）读的，撞上限意味着我们
+    只读了它的**旧半场**——把它报出来就是「把最旧的命中当成最新命中」。宁可少一行
+    （`truncated` 会说明），也不给一条看起来正经的错行。同理，读不动（权限 / IO 错误）
+    的会话整份丢弃并计入 `unreadable` + 一条 warning（失败可见性）；枚举后被归档 /
+    删除（`FileNotFoundError`）是竞态，既不计数也不告警。
     """
     needle = query.encode("utf-8").lower()
     started = perf_counter()
     per_session: dict[str, SessionMatch] = {}
-    scanned = total_bytes = matches = skipped_lines = 0
+    scanned = total_bytes = matches = skipped_lines = unreadable = 0
     truncated = False
 
     for session_id in session_ids:
-        scanned += 1
-        stopped = False
+        capped = False
         try:
             with open_history(session_id) as stream:
                 for line in iter_bounded_lines(stream, max_line_bytes):
@@ -246,14 +260,23 @@ def scan_sessions(
                         row.role = role
                         row.snippet = snippet_around(record_text(record), query)
                     if matches >= max_matches:
-                        stopped = True
+                        capped = True
                         break
-        except OSError:
-            # 会话在扫描途中被归档 / 删除 / 不可读：这一份没有可扫的字节，不是错误。
-            pass
-        if stopped:
+        except FileNotFoundError:
+            # 枚举与打开之间被归档 / 删除：竞态，不是故障，也不产生会话行。
+            continue
+        except OSError as exc:
+            # 读不动（权限 / IO 故障）：整份丢弃 + 计数 + 告警，不静默（失败可见性）。
+            unreadable += 1
+            per_session.pop(session_id, None)
+            log.warning(f"session find: cannot read history of {session_id!r}: {exc}")
+            continue
+        if capped:
+            # 这一份只读了旧半场：代表行（最新命中的 ts / snippet）会是错的，整份丢。
+            per_session.pop(session_id, None)
             truncated = True
             break
+        scanned += 1
 
     elapsed_ms = int(round((perf_counter() - started) * 1000))
     matches_sorted = sorted(per_session.values(), key=lambda row: row.ts, reverse=True)
@@ -265,6 +288,7 @@ def scan_sessions(
             matches=matches,
             matched_sessions=len(matches_sorted),
             skipped_lines=skipped_lines,
+            unreadable=unreadable,
             bytes=total_bytes,
             elapsed_ms=elapsed_ms,
         ),

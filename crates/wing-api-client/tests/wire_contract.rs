@@ -198,6 +198,7 @@ fn session_find_response_decodes_every_field_from_real_gateway_json() {
     assert_eq!(resp.scanned.matches, 5000);
     assert_eq!(resp.scanned.matched_sessions, 42);
     assert_eq!(resp.scanned.skipped_lines, 3);
+    assert_eq!(resp.scanned.unreadable, 2);
     assert_eq!(resp.scanned.bytes, 204_194_605);
     assert_eq!(resp.scanned.elapsed_ms, 202);
 

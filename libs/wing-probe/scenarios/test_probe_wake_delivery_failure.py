@@ -87,7 +87,8 @@ async def test_delivery_to_a_vanished_target_ends_as_failed(probe: Probe) -> Non
     failed = await _wait_state(probe, wake["id"], "failed")
     assert failed["fire_count"] == 0, failed  # 一次都没成功投递
     assert failed["next_fire_at"] is None, failed  # 终态没有"下一次"
-    assert "LookupError" in (failed["last_error"] or ""), failed
+    # 不钉异常类名：`SessionNotFound`（`LookupError` 的子类）与基类都表达同一件事。
+    assert "Session not found" in (failed["last_error"] or ""), failed
 
     # 终局：不重试（失败不是"待会儿再试一次"）
     await asyncio.sleep(1.5)
