@@ -82,17 +82,20 @@ def _register_error_handlers(app: FastAPI) -> None:
         return error_response(404, str(exc), error="session_archived")
 
 
-def create_app(server: GatewayServer) -> FastAPI:
+def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
     """创建 FastAPI app 并注册所有路由。
 
     Args:
         server: GatewayServer 实例，通过 app.state 注入给 routes
+        terminals: 终端服务（PTY 槽位）。由 ``GatewayServer`` 建好再交进来——
+            ``terminal-reap`` 后台任务装配时要拿走同一个实例（见
+            ``wing.background.terminal_reap``），而装配发生在 ``create_app`` 之前。
+            app 只负责把它挂上 ``app.state`` 并在 lifespan 收尾时 shutdown。
 
     Returns:
         配置好的 FastAPI app
     """
 
-    terminals = TerminalService()
     loop_lag_sampler = gateway_metrics.LoopLagSampler()
 
     @asynccontextmanager

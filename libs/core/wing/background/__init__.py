@@ -21,18 +21,29 @@ from wing.background.session_archive import archive_job
 from wing.background.session_catalog import catalog_job
 from wing.background.session_eviction import eviction_job
 from wing.background.spill_retention import spill_retention_job
+from wing.background.terminal_reap import terminal_reap_job
 from wing.background.usage_rollup import usage_rollup_job
 
 if TYPE_CHECKING:
     from wing.config import Config
+    from wing.gateway.terminal.service import TerminalService
     from wing.runtime import WingRuntime
 
 
-def build_background_jobs(*, config: Config, runtime: WingRuntime) -> list[PeriodicJob]:
+def build_background_jobs(
+    *,
+    config: Config,
+    runtime: WingRuntime,
+    terminals: TerminalService,
+) -> list[PeriodicJob]:
     """本轮启动要装的全部周期任务（唯一一份清单）。
 
     每一项由任务自己的模块给出；这里的显式入参就是它们的依赖（``config`` /
-    ``runtime``）——不需要它们的任务（如只读进程级单例的）就无参。
+    ``runtime`` / ``terminals``）——不需要它们的任务（如只读进程级单例的）就无参。
+
+    ``terminals`` 是 gateway 的终端服务（``app.state.terminals`` 上挂的是同一个
+    实例）：它不挂在 runtime 上，所以在这里显式交进来，``terminal-reap`` 装的那一刻
+    就能拿到（组合根在 ``create_app`` 之前装配）。
     """
     return [
         eviction_job(config, runtime),
@@ -42,6 +53,7 @@ def build_background_jobs(*, config: Config, runtime: WingRuntime) -> list[Perio
         db_reclaim_job(),
         spill_retention_job(),
         usage_rollup_job(runtime),
+        terminal_reap_job(terminals),
     ]
 
 
@@ -50,9 +62,12 @@ def install_background_jobs(
     *,
     config: Config,
     runtime: WingRuntime,
+    terminals: TerminalService,
 ) -> None:
     """把全部周期任务装上宿主（幂等：同名先摘再装 = replace）。"""
-    for job in build_background_jobs(config=config, runtime=runtime):
+    for job in build_background_jobs(
+        config=config, runtime=runtime, terminals=terminals
+    ):
         scheduler.replace_job(job)
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import signal
@@ -10,6 +11,7 @@ import sys
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 import pytest
 from fastapi import WebSocketDisconnect
@@ -21,6 +23,7 @@ from wing.config import ApiKeyEntry, AuthConfig, get_config, reset_config
 from wing.gateway.server import GatewayServer
 from wing.gateway.terminal.history import RESET, TRUNCATED, TerminalHistory
 from wing.gateway.terminal.pty import Pty
+from wing.gateway.terminal.service import MAX_TERMINALS, TerminalService
 from wing.store import SessionMetadata
 from wing.store.file import FileSessionStore
 
@@ -324,6 +327,121 @@ def test_terminal_close_kills_jobs_and_is_idempotent(terminals: TestClient) -> N
         "ok": True,
         "closed": False,
     }
+
+
+def _reap(
+    client: TestClient, server: GatewayServer, *, idle_seconds: float
+) -> list[str]:
+    """在 app 的事件循环里跑一轮 ``TerminalService.reap()``（借 TestClient 的 portal）。"""
+    portal = client.portal
+    assert portal is not None  # 只有 ``with TestClient(...)`` 里才有事件循环
+    service = cast(TerminalService, server._app.state.terminals)
+
+    async def sweep() -> list[str]:
+        return await service.reap(idle_seconds=idle_seconds)
+
+    return portal.call(sweep)
+
+
+def test_terminal_reap_closes_exited_shell_without_viewer(
+    terminal_server: GatewayServer,
+) -> None:
+    """自己退出的 shell 仍占着槽位：reap 把它关掉、槽位还回来。"""
+    service = cast(TerminalService, terminal_server._app.state.terminals)
+    with TestClient(terminal_server._app) as client:
+        terminal = _create(client)
+        id, pid = terminal["id"], terminal["pid"]
+        with client.websocket_connect(_attach(id)) as ws:
+            _replay(ws, id)
+            _command(ws, "exit 0")
+            assert _exit_status(ws)["code"] == 0
+        assert service.terminals[id].alive is False
+        assert _reap(client, terminal_server, idle_seconds=3600) == [id]
+        assert service.terminals == {} and service._closing == {}
+        assert not _running(pid)
+        assert client.get("/api/terminal/list").json() == {"terminals": []}
+        assert (
+            'wing_terminals_reaped_total{reason="exited"}'
+            in client.get("/metrics").text
+        )
+
+
+def test_terminal_reap_respects_viewer_and_ttl(
+    terminal_server: GatewayServer,
+) -> None:
+    service = cast(TerminalService, terminal_server._app.state.terminals)
+    with TestClient(terminal_server._app) as client:
+        watched = _create(client)
+        unwatched = _create(client)
+        # 两个都刚建出来（空闲计时从建起算），大 TTL 一轮一个都不动。
+        assert _reap(client, terminal_server, idle_seconds=1e9) == []
+        with client.websocket_connect(_attach(watched["id"])) as ws:
+            _replay(ws, watched["id"])
+            assert service.terminals[watched["id"]].has_viewer is True
+            # 挂着 viewer 的即使 TTL 为 0 也不回收（正被人用）。
+            assert _reap(client, terminal_server, idle_seconds=0) == [unwatched["id"]]
+            assert watched["id"] in service.terminals
+        # detach 之后空闲计时重新开始：大 TTL 不动它，0 TTL 才回收。
+        assert service.terminals[watched["id"]].has_viewer is False
+        assert _reap(client, terminal_server, idle_seconds=1e9) == []
+        assert _reap(client, terminal_server, idle_seconds=0) == [watched["id"]]
+        assert service.terminals == {} and service._closing == {}
+        # reason 的取值域就这两个（exited / idle），由 reap() 的受害者循环唯一产生。
+        assert (
+            'wing_terminals_reaped_total{reason="idle"}' in client.get("/metrics").text
+        )
+
+
+def test_terminal_create_reaps_before_the_cap(
+    terminal_server: GatewayServer,
+) -> None:
+    """槽位占满时 create 先回收已退出的 shell 再建——不再直接 409。"""
+    with TestClient(terminal_server._app) as client:
+        created = [_create(client) for _ in range(MAX_TERMINALS)]
+        exited = created[0]["id"]
+        with client.websocket_connect(_attach(exited)) as ws:
+            _replay(ws, exited)
+            _command(ws, "exit 0")
+            assert _exit_status(ws)["code"] == 0
+        listed = client.get("/api/terminal/list").json()["terminals"]
+        assert len(listed) == MAX_TERMINALS
+        assert len([t for t in listed if not t["alive"]]) == 1
+
+        replacement = _create(client)
+        assert _running(replacement["pid"])
+        survivors = client.get("/api/terminal/list").json()["terminals"]
+        assert {t["id"] for t in survivors} == {
+            t["id"] for t in created if t["id"] != exited
+        } | {replacement["id"]}
+
+
+def test_terminal_reap_job_fires_on_registered_callback(
+    terminal_server: GatewayServer,
+) -> None:
+    """``_enter_operational`` ⑤ 注册的 ``terminal-reap`` → 真的收掉没人看的终端。
+
+    注册发生在 ``create_app(self, terminals)`` **之前**，所以依赖是**装 job 时显式
+    交进来的**那个终端服务实例（``GatewayServer`` 建好，路由读的
+    ``app.state.terminals`` 是同一个）——这里把「装上就能跑」这条契约钉死。
+    """
+    with TestClient(terminal_server._app) as client:
+        terminal = _create(client)
+        with client.websocket_connect(_attach(terminal["id"])) as ws:
+            _replay(ws, terminal["id"])
+            _command(ws, "exit 0")
+            assert _exit_status(ws)["code"] == 0
+        portal = client.portal
+        assert portal is not None
+        job = terminal_server._background._jobs["terminal-reap"]
+
+        async def fire() -> None:
+            result = job.callback()
+            assert inspect.isawaitable(result)
+            await result
+
+        portal.call(fire)
+        assert terminal_server._app.state.terminals.terminals == {}
+        assert client.get("/api/terminal/list").json() == {"terminals": []}
 
 
 def test_terminal_shutdown_signals_process_group(

@@ -23,6 +23,7 @@ from _support import reset_event_bus
 
 from wing.db.database import Database
 from wing.gateway.app import create_app
+from wing.gateway.terminal.service import TerminalService
 from wing.wake import WakeService
 
 pytestmark = pytest.mark.asyncio
@@ -68,7 +69,7 @@ def _client(wake: WakeService) -> httpx.AsyncClient:
     # 正常模式（否则 SetupGuardMiddleware 对白名单外的路径一律 503）且鉴权关闭
     server.in_setup_mode = False
     server.auth_config = AuthConfig()
-    app = create_app(server)
+    app = create_app(server, TerminalService())
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
     )

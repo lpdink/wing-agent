@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -11,11 +12,24 @@ from uuid import uuid4
 from fastapi import WebSocket, WebSocketDisconnect
 
 from wing.common.logger import log
+from wing.telemetry.registry import registry
 
 from .history import TerminalHistory
 from .pty import Pty
 
 MAX_TERMINALS = 8
+
+#: 无 viewer 的终端静默多久即被回收（秒）。与 ``MAX_TERMINALS`` 一样刻意不做成
+#: 配置项：槽位是「并发」预算而不是历史预算，策略写死在代码里。周期回收
+#: （``terminal-reap`` job）的周期不在这里——那是后台任务的声明，见
+#: ``wing.background.terminal_reap``。
+TERMINAL_IDLE_TTL_SECONDS = 30 * 60
+
+_terminals_reaped = registry.counter(
+    "wing_terminals_reaped_total",
+    "Unwatched terminals reaped, by reason",
+    ("reason",),
+)
 
 
 class TerminalLimitError(Exception):
@@ -49,6 +63,8 @@ class Terminal:
         self.created_at = datetime.now(UTC)
         self.history = TerminalHistory()
         self._viewer: Viewer | None = None
+        # 新建即无 viewer：空闲计时从建起算——否则「建完没人挂」的终端永远不会被回收。
+        self._detached_at: float | None = time.monotonic()
         self._closed = False
         self._lock = asyncio.Lock()
         self._output = asyncio.create_task(self._pump())
@@ -63,6 +79,14 @@ class Terminal:
     @property
     def alive(self) -> bool:
         return self.exit is None
+
+    @property
+    def has_viewer(self) -> bool:
+        return self._viewer is not None
+
+    def idle_for(self, now: float) -> float | None:
+        """无 viewer 已持续多少秒；有 viewer 时是 ``None``。"""
+        return None if self._detached_at is None else now - self._detached_at
 
     def begin_close(self) -> None:
         self._closed = True
@@ -86,6 +110,7 @@ class Terminal:
             if self._closed:
                 return None
             self._viewer = viewer
+            self._detached_at = None
             self._resize(cols, rows)
             self._output = asyncio.create_task(self._pump(viewer))
             return self._output
@@ -94,6 +119,7 @@ class Terminal:
         async with self._lock:
             if self._viewer is viewer:
                 self._viewer = None
+                self._detached_at = time.monotonic()
                 await self._stop_output()
                 if not self._closed:
                     self._output = asyncio.create_task(self._pump())
@@ -165,6 +191,10 @@ class TerminalService:
         cols: int,
         rows: int,
     ) -> Terminal:
+        # 撞上限时才先回收一轮，且放在锁外：reap 会 await 关闭流程（Pty.kill 最坏
+        # 要两个 HANGUP_GRACE_SECONDS），不该占着建终端的锁等。常态路径零开销。
+        if len(self.terminals) + len(self._closing) >= MAX_TERMINALS:
+            await self.reap(idle_seconds=TERMINAL_IDLE_TTL_SECONDS)
         async with self._create_lock:
             if (
                 self._stopping
@@ -187,6 +217,34 @@ class TerminalService:
             terminal = Terminal(id, pty, cwd, shell, cols, rows)
             self.terminals[id] = terminal
             return terminal
+
+    async def reap(self, *, idle_seconds: float, now: float | None = None) -> list[str]:
+        """回收「没人看」的终端：shell 已退出，或无 viewer 已静默超过 ``idle_seconds``。
+
+        有 viewer 的一律不碰（正被人用）。``now`` 可注入，单测据此免等墙钟。
+        返回**真的被这次调用回收掉**的终端 id（并发 close/reap 抢先拿走的那些
+        已经在别人的关闭流程里，不算）。
+        """
+        now = time.monotonic() if now is None else now
+        victims = [
+            terminal
+            for terminal in self.terminals.values()
+            # 不变量：``has_viewer`` 为 False ⇔ ``_detached_at`` 非 None
+            # （``__init__`` 设、``attach`` 清、``detach`` 设），所以下面的 ``or 0.0``
+            # 只是兜底，不是必要条件。
+            if not terminal.has_viewer
+            and (not terminal.alive or (terminal.idle_for(now) or 0.0) >= idle_seconds)
+        ]
+        reaped: list[str] = []
+        for terminal in victims:
+            # ``reason`` 的唯一产生点：``close()`` 会杀掉 shell，判据必须在那之前取。
+            reason = "exited" if not terminal.alive else "idle"
+            if not await self.close(terminal.id):
+                continue
+            _terminals_reaped.inc(reason=reason)
+            log.info(f"terminal reaped: id={terminal.id} reason={reason}")
+            reaped.append(terminal.id)
+        return reaped
 
     async def close(self, id: str) -> bool:
         terminal = self.terminals.pop(id, None)
