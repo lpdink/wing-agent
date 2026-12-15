@@ -119,6 +119,7 @@ class SpillWriter:
         try:
             self._file.write(data)
         except OSError:
+            log.warning("Failed to save truncated tool result to temp file")
             self._discard()
             return
         self._written += len(data)
@@ -141,11 +142,15 @@ class SpillWriter:
         try:
             handle.close()
         except OSError:
+            log.warning("Failed to save truncated tool result to temp file")
             self._discard()
 
+    def discard(self) -> None:
+        """关掉并删掉已经写下的内容——路径不会交给任何人时用（被打断的那次调用）。"""
+        self._discard()
+
     def _discard(self) -> None:
-        """写盘失败：关掉并删掉半截文件，``note()`` 从此只说「存不下来」。"""
-        log.warning("Failed to save truncated tool result to temp file")
+        """关掉并删掉半截文件；``note()`` 从此只说「存不下来」。"""
         handle, self._file = self._file, None
         path, self.path = self.path, None
         if handle is not None:

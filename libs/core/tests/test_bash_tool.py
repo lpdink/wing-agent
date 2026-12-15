@@ -442,6 +442,17 @@ class TestCapture:
         assert "stream cut off after 100 chars;" in text
         assert "full result saved to:" in text
 
+    async def test_discard_removes_the_spill_file(self):
+        """被打断的那次调用路径不会交给任何人：落盘文件也要一起删掉，不留孤儿。"""
+        capture = _capture(max_chars=10, keep_chars=3)
+        capture.feed(b"a" * 100)
+        capture.eof()
+        saved = _spill_path(capture.text())
+
+        capture.discard()
+
+        assert not saved.exists()
+
     async def test_zero_keep_chars_still_truncates(self):
         capture = _capture(max_chars=10, keep_chars=0)
         capture.feed(b"abcdefghijklmno")

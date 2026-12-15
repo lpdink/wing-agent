@@ -246,6 +246,11 @@ class _Capture:
         if self._spill is not None:
             self._spill.close()
 
+    def discard(self) -> None:
+        """这次调用的结果没人要（被打断）：落盘文件一并删掉，不留孤儿。"""
+        if self._spill is not None:
+            self._spill.discard()
+
     def text(self) -> str:
         """已收下的内容：未超限 → 原文；超限 → 头 + 标记 + 尾。"""
         if self._spill is None:
@@ -392,6 +397,9 @@ async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
             for task in readers:
                 task.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
+            # 打断的结果是合成的 interrupted，落盘路径不会交给任何人 → 别留孤儿文件。
+            out.discard()
+            err.discard()
             raise
         finally:
             out.close()
