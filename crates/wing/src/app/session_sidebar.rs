@@ -278,6 +278,7 @@ impl SessionSidebar {
             pending: true,
         });
         self.consecutive_failures = 0;
+        // Publish the validated baseline immediately so it can also serve as the offline snapshot.
         self.flush_watch();
     }
 
@@ -297,13 +298,14 @@ impl SessionSidebar {
                 }
             }
             Some(WatchPhase::Live { seq, rows, pending }) => {
+                let drops_expanded = delta.remove.iter().any(|id| self.expanded.contains(id));
                 let previous = *seq;
                 if !merge_watch_delta(rows, seq, delta) {
                     self.reset_watch(None);
                 } else if *seq != previous {
                     *pending = true;
-                    // An expanded ID can disappear and come back before the next draw.
-                    if !self.expanded.is_empty() {
+                    // Forget the expansion before the same ID can return in a later frame.
+                    if drops_expanded {
                         self.flush_watch();
                     }
                 }
@@ -901,9 +903,15 @@ mod tests {
             ["parent", "child", "first", "second"]
         );
 
-        sidebar.apply_watch_delta(delta(2, vec![], vec!["parent".into()]));
+        sidebar.apply_watch_delta(delta(2, vec![watch_row("first", 10.0)], vec![]));
+        sidebar.apply_watch_delta(delta(1, vec![], vec!["parent".into()]));
+        assert!(sidebar.expanded.contains("parent"));
+        assert_eq!(snapshot_ids(&sidebar)[0], "parent");
+
+        sidebar.apply_watch_delta(delta(3, vec![], vec!["parent".into()]));
         assert!(!sidebar.expanded.contains("parent"));
-        sidebar.apply_watch_delta(delta(3, vec![parent], vec![]));
+        assert_eq!(snapshot_ids(&sidebar), ["first", "child", "second"]);
+        sidebar.apply_watch_delta(delta(4, vec![parent], vec![]));
         sidebar.sync_current(
             None,
             Rect::new(0, 1, 24, 12),

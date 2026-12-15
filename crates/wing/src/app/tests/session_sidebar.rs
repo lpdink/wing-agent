@@ -579,8 +579,13 @@ fn promote_second_session(app: &mut App) {
 }
 
 #[test]
-fn sidebar_and_ss_see_the_latest_rows_in_either_read_order() {
-    for picker_first in [false, true] {
+fn sidebar_and_session_picker_see_the_latest_rows_in_either_read_order() {
+    for (command, picker_first) in [
+        ("/ss", false),
+        ("/ss", true),
+        ("/session", false),
+        ("/session", true),
+    ] {
         let mut app = test_app();
         app.reset_to_draft();
         feed(
@@ -596,9 +601,9 @@ fn sidebar_and_ss_see_the_latest_rows_in_either_read_order() {
         assert!(app.session_sidebar.frame.area.is_empty());
 
         let open_picker = |app: &mut App| {
-            app.input.set_text("/ss");
+            app.input.set_text(command);
             app.update_popup_from_input();
-            assert_eq!(app.popup.active.session_panel_command(), Some("/ss"));
+            assert_eq!(app.popup.active.session_panel_command(), Some(command));
             assert!(app.popup.cache.sessions_fetched);
             let rows = &app.popup.cache.sessions;
             assert_eq!(
