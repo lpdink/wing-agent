@@ -35,7 +35,15 @@ fn assert_not_consumed(text: &str) {
 
 #[test]
 fn test_frontend_commands_consumed() {
-    for cmd in ["/clear", "/new", "/copy", "/copy 1", "/tips"] {
+    for cmd in [
+        "/clear",
+        "/new",
+        "/copy",
+        "/copy 1",
+        "/find",
+        "/find foo",
+        "/tips",
+    ] {
         assert_consumed(cmd);
     }
 }
@@ -108,7 +116,7 @@ fn test_compact_command_parses_instruction() {
 
 #[test]
 fn test_bare_commands_consumed() {
-    for cmd in ["/fork", "/rewind", "/session", "/ss"] {
+    for cmd in ["/find", "/fork", "/rewind", "/session", "/ss"] {
         assert_consumed(cmd);
     }
 }
@@ -2154,4 +2162,229 @@ fn test_finish_compaction_keeps_a_plain_toast() {
         app.toast.as_ref().map(|toast| toast.message.as_str()),
         Some("something else")
     );
+}
+
+// ── /find：在当前 transcript 里跳转 ──────────────────────────────────
+
+/// 提案里钉死的那 31 格 transcript：needle `zebra` 命中 `{3, 7, 11, 20, 30}`。
+///
+/// 第 15 格是 ToolCall（id `tc`），给中段锚定插入当锚点 —— 它在 11 和 20 之间，
+/// 插一格之后 `20 → 21`、`30 → 31`，而 `3 / 7 / 11` 原地不动。
+const FIND_HIT_CELLS: [usize; 5] = [3, 7, 11, 20, 30];
+const FIND_ANCHOR_CELL: usize = 15;
+
+fn app_with_find_transcript() -> App {
+    use crate::ui::cells::tool_call::ToolCallBlock;
+
+    let mut app = test_app();
+    app.clear_welcome();
+    for index in 0..31 {
+        let cell = if index == FIND_ANCHOR_CELL {
+            ChatCell::ToolCall(ToolCallBlock::new(
+                "Bash".into(),
+                serde_json::json!({"command": "pwd"}),
+                "tc".into(),
+            ))
+        } else if FIND_HIT_CELLS.contains(&index) {
+            ChatCell::SystemMessage(format!("zebra at {index}"))
+        } else {
+            ChatCell::SystemMessage(format!("plain {index}"))
+        };
+        app.chat.push(cell);
+    }
+    app
+}
+
+/// 跳到第 `index` 格之后 `scroll_offset` 该落在哪：那一格的顶部行，被 `scroll_to`
+/// 的 `min(max_scroll)` 夹过（跳到最后一屏时会落到底并重新 follow）。
+fn find_expected_scroll(app: &App, index: usize) -> usize {
+    let viewport_h = app.chat.geometry().area.height as usize;
+    let max_scroll = app.chat.content_height().saturating_sub(viewport_h);
+    app.chat
+        .cell_top_line(index)
+        .expect("laid out by the draw")
+        .min(max_scroll)
+}
+
+/// transcript 里所有 `/find` 通知（哨兵前缀），按出现顺序。
+fn find_notices(app: &App) -> Vec<String> {
+    app.chat
+        .cells
+        .iter()
+        .filter_map(|cell| match cell.cell() {
+            ChatCell::SystemMessage(text)
+                if text.starts_with(crate::ui::chat_view::FIND_NOTICE_PREFIX) =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 首次 `/find <text>` 落**最新**的一条命中；之后每次无参 `/find` 往上一条，到顶
+/// 回绕 —— 5 个命中的固定序列是 `30 → 20 → 11 → 7 → 3 → 30`。通知一直是同一格被
+/// 原地改写（不追加），文案跟着命中走。
+#[test]
+fn find_walks_the_hits_backwards_and_wraps() {
+    let mut app = app_with_find_transcript();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let cells_before = app.chat.len();
+
+    assert!(app.try_frontend_command("/find zebra"));
+    assert_eq!(
+        app.chat.scroll_position(),
+        find_expected_scroll(&app, 30),
+        "the newest hit comes first"
+    );
+    // `5/5`：分子是这一条命中在**升序** hits 里的 1 基位置 —— 最新那条排第 5。
+    assert_eq!(find_notices(&app), ["Find 5/5 · #31 system · zebra at 30"]);
+
+    // 30 → 20 → 11 → 7 → 3（第一步就是 `p == len - 1`），第 6 次（`p == 0`）回绕到 30。
+    let hops = [
+        (20usize, "Find 4/5 · #21 system · zebra at 20"),
+        (11, "Find 3/5 · #12 system · zebra at 11"),
+        (7, "Find 2/5 · #8 system · zebra at 7"),
+        (3, "Find 1/5 · #4 system · zebra at 3"),
+        (30, "Find 5/5 · #31 system · zebra at 30"),
+    ];
+    for (cell, notice) in hops {
+        assert!(app.try_frontend_command("/find"));
+        assert_eq!(
+            app.chat.scroll_position(),
+            find_expected_scroll(&app, cell),
+            "should land on cell {cell}"
+        );
+        assert_eq!(find_notices(&app), [notice]);
+        assert_eq!(
+            app.chat.len(),
+            cells_before + 1,
+            "one notice, rewritten in place"
+        );
+    }
+}
+
+/// 只有一个命中时无参 `/find` 原地不动（`p == 0` 回绕到 `hits.last()`，还是它）。
+#[test]
+fn find_with_a_single_hit_stays_on_it() {
+    let mut app = test_app();
+    app.clear_welcome();
+    app.chat.push(ChatCell::SystemMessage("plain".into()));
+    app.chat.push(ChatCell::SystemMessage("zebra once".into()));
+    app.chat.push(ChatCell::SystemMessage("plain tail".into()));
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+
+    assert!(app.try_frontend_command("/find zebra"));
+    let landed = app.chat.scroll_position();
+    assert_eq!(landed, find_expected_scroll(&app, 1));
+    assert!(app.try_frontend_command("/find"));
+    assert_eq!(app.chat.scroll_position(), landed, "still the same hit");
+    assert_eq!(find_notices(&app), ["Find 1/1 · #2 system · zebra once"]);
+}
+
+/// 空命中：toast 一句，滚动位置不动，也不写通知。
+#[test]
+fn find_without_a_match_toasts_and_leaves_the_viewport_alone() {
+    let mut app = app_with_find_transcript();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+
+    let viewport_h = app.chat.geometry().area.height as usize;
+    let before = app.chat.cell_top_line(11).expect("laid out");
+    app.chat.scroll_to(before, viewport_h);
+    let cells_before = app.chat.len();
+
+    assert!(app.try_frontend_command("/find zzz"));
+    assert_eq!(app.chat.scroll_position(), before, "no jump");
+    assert_eq!(app.chat.len(), cells_before, "no notice written");
+    assert!(find_notices(&app).is_empty());
+    let toast = app.toast.as_ref().expect("no-match toast");
+    assert!(toast.message.contains("zzz"), "{}", toast.message);
+}
+
+/// 还没搜过就敲无参 `/find`：给用法提示。
+#[test]
+fn find_without_a_needle_yet_shows_usage() {
+    let mut app = app_with_find_transcript();
+    assert!(app.try_frontend_command("/find"));
+    let toast = app.toast.as_ref().expect("usage toast");
+    assert!(toast.message.contains("/find"), "{}", toast.message);
+}
+
+/// 整份 transcript 被重建（`clear()` bump epoch）→ 通知格和锚都没了，状态丢掉、
+/// 让用户重新 `/find`（不是 bug：通知是本地 cell，不进 history）。
+#[test]
+fn find_is_dropped_when_the_transcript_is_rebuilt() {
+    let mut app = app_with_find_transcript();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    assert!(app.try_frontend_command("/find zebra"));
+
+    app.chat.clear();
+    assert!(app.try_frontend_command("/find"));
+    let toast = app.toast.as_ref().expect("reloaded toast");
+    assert!(toast.message.contains("reload"), "{}", toast.message);
+
+    // 状态已经丢掉：再一条无参 `/find` 走「还没有 needle」那条。
+    app.clear_toast();
+    assert!(app.try_frontend_command("/find"));
+    let toast = app.toast.as_ref().expect("usage toast");
+    assert!(toast.message.contains("/find"), "{}", toast.message);
+}
+
+/// 锚被中段插入顶走之后，无参 `/find` 仍然落在**真命中**格上：取锚之前最靠后的那条
+/// 命中 —— 这里是 `11`（不是被顶到 21 的那格，也不是 20）。
+#[test]
+fn find_stays_on_a_real_hit_after_a_mid_transcript_insert() {
+    let mut app = app_with_find_transcript();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+
+    // 30 → 20：锚落在 20。
+    assert!(app.try_frontend_command("/find zebra"));
+    assert!(app.try_frontend_command("/find"));
+    assert_eq!(app.chat.scroll_position(), find_expected_scroll(&app, 20));
+
+    // 在 20 前面（锚点是第 15 格的 ToolCall）插一格：20 → 21、30 → 31，11 不动。
+    app.chat
+        .insert_after_tool_call("tc", ChatCell::SystemMessage("inserted".into()))
+        .expect("the tool call is the anchor");
+
+    assert!(app.try_frontend_command("/find"));
+    assert_eq!(
+        app.chat.scroll_position(),
+        find_expected_scroll(&app, 11),
+        "a real hit (11), not the shifted cell"
+    );
+    assert_eq!(
+        find_notices(&app).last().map(String::as_str),
+        Some("Find 3/5 · #12 system · zebra at 11")
+    );
+}
+
+/// 锚比所有命中都老（那一格不再命中 / 内容变了）→ 回绕到最新的一条，不越界。
+#[test]
+fn find_wraps_to_the_newest_hit_when_the_anchor_is_older_than_every_hit() {
+    let mut app = app_with_find_transcript();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    assert!(app.try_frontend_command("/find zebra"));
+
+    // 把锚挪到所有命中之前（`/find` 的状态只在 app 内部，白盒一步）。
+    app.find.as_mut().expect("search state").last_cell = Some(0);
+    assert!(app.try_frontend_command("/find"));
+    assert_eq!(app.chat.scroll_position(), find_expected_scroll(&app, 30));
+}
+
+/// 首帧之前高度表还是空的：通知写了、toast 说一句，但**不猜坐标**（不滚动）。
+#[test]
+fn find_before_the_first_frame_writes_the_notice_without_guessing_a_position() {
+    let mut app = app_with_find_transcript();
+    assert!(app.try_frontend_command("/find zebra"));
+    assert_eq!(app.chat.scroll_position(), 0, "no guessed jump");
+    assert_eq!(find_notices(&app), ["Find 5/5 · #31 system · zebra at 30"]);
+    let toast = app.toast.as_ref().expect("not-laid-out toast");
+    assert!(toast.message.contains("not laid out"), "{}", toast.message);
 }

@@ -42,6 +42,14 @@ use crate::ui::cells::tool_call::ToolCallBlock;
 use crate::ui::chat_view::media;
 use crate::ui::chat_view::media::UserMessageBody;
 
+/// `/find` 写的通知行以它开头。
+///
+/// **这是哨兵约定**：以 `Find ` 开头的 `SystemMessage` 一律视为 `/find` 的通知、
+/// 不进搜索面（今天库里没有别的以 `Find ` 开头的系统消息；将来要是有别的，是改
+/// 哨兵、不是放宽判据）。判据按**内容**、不按格的下标 —— 中段插入 / 删除会让下标
+/// 漂，内容不会。
+pub(crate) const FIND_NOTICE_PREFIX: &str = "Find ";
+
 /// A single cell in the chat view.
 ///
 /// `large_enum_variant` 被显式放行：`ToolCallBlock`（352 B）比第二大的 `DiffView`
@@ -157,6 +165,124 @@ impl ChatCell {
                     Style::default().fg(palette.dim),
                 ))])
             }
+        }
+    }
+
+    /// 这一格里**人读得到的文本**，一段一段追加进 `out`（段之间用 `\n` 隔开）。
+    ///
+    /// `/find` 的搜索面：一格一次遍历、`out` 由调用方复用（零 per-cell 分配）。
+    /// 跳过的是没有文本语义的装饰格（`Separator` / `ModelPicker`）、草稿
+    /// （`PendingUserMessage`：它在 `pending` 这个平行结构里、不在 `cells` 里，
+    /// 没有 cell 下标可跳），以及 `/find` 自己写的通知（`FIND_NOTICE_PREFIX` 哨兵）。
+    ///
+    /// `ToolCall` 拼的是 `tool_name` + `tool_args` 里的**字符串叶子** + `result`：
+    /// 命令行原文和路径都在 args 里（搜 `git commit`、`p-32-find.md` 靠它）；不拼
+    /// `serde_json::to_string` 的整串（会带进 `","command":"` 这类语法噪声），也不拼
+    /// `args_buffer`（那只是流式半成品，定稿后已被 `set_final_args` 清空）。
+    pub fn searchable_into(&self, out: &mut String) {
+        fn push(out: &mut String, text: &str) {
+            if text.is_empty() {
+                return;
+            }
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(text);
+        }
+        /// `Value` 里的字符串叶子：不拼 key、不拼数字 / 布尔（那些不是用户要找的词）。
+        fn push_string_leaves(out: &mut String, value: &serde_json::Value) {
+            match value {
+                serde_json::Value::String(text) => push(out, text),
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        push_string_leaves(out, item);
+                    }
+                }
+                serde_json::Value::Object(entries) => {
+                    for value in entries.values() {
+                        push_string_leaves(out, value);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match self {
+            Self::UserMessage(body) | Self::DiscardedUserMessage(body) => {
+                push(out, &body.text);
+                // 附件名是用户会找的词（`Option<String>`，没名字就没有可搜的）。
+                for media in &body.media {
+                    if let Some(name) = &media.name {
+                        push(out, name);
+                    }
+                }
+            }
+            Self::AssistantMessage(text)
+            | Self::WarningMessage(text)
+            | Self::ErrorMessage(text) => push(out, text),
+            Self::SystemMessage(text) => {
+                if !text.starts_with(FIND_NOTICE_PREFIX) {
+                    push(out, text);
+                }
+            }
+            Self::Thinking(block) => push(out, &block.content),
+            Self::ToolCall(block) => {
+                push(out, &block.tool_name);
+                push_string_leaves(out, &block.tool_args);
+                if let Some(result) = &block.result {
+                    push(out, result);
+                }
+            }
+            Self::Diff(view) => {
+                push(out, &view.path);
+                if let Some(old) = &view.old_text {
+                    push(out, old);
+                }
+                push(out, &view.new_text);
+            }
+            Self::Todo(message) => {
+                for item in &message.items {
+                    push(out, &item.content);
+                }
+            }
+            Self::Ask(message) => {
+                for question in &message.panel.questions {
+                    push(out, &question.question);
+                    push(out, &question.header);
+                    for option in &question.options {
+                        push(out, &option.label);
+                        push(out, &option.description);
+                    }
+                }
+                if let Some(answer) = &message.panel.answer {
+                    push(out, answer);
+                }
+            }
+            Self::PendingUserMessage(_) | Self::ModelPicker(_) | Self::Separator => {}
+        }
+    }
+
+    /// 通知行里「这一格是什么」的那一段（`#482 assistant`）。
+    ///
+    /// 静态的几类借出字面量（`Borrowed`）；`ToolCall` 要带工具名、是动态的，所以
+    /// 回 `Owned(format!("tool:{name}"))`。
+    pub fn notice_kind(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        match self {
+            Self::UserMessage(_) => Cow::Borrowed("user"),
+            Self::PendingUserMessage(_) => Cow::Borrowed("pending"),
+            Self::DiscardedUserMessage(_) => Cow::Borrowed("discarded"),
+            Self::AssistantMessage(_) => Cow::Borrowed("assistant"),
+            Self::SystemMessage(_) => Cow::Borrowed("system"),
+            Self::WarningMessage(_) => Cow::Borrowed("warning"),
+            Self::ErrorMessage(_) => Cow::Borrowed("error"),
+            Self::Thinking(_) => Cow::Borrowed("thinking"),
+            Self::ToolCall(block) => Cow::Owned(format!("tool:{}", block.tool_name)),
+            Self::Diff(_) => Cow::Borrowed("diff"),
+            Self::Todo(_) => Cow::Borrowed("todo"),
+            Self::Ask(_) => Cow::Borrowed("ask"),
+            Self::ModelPicker(_) => Cow::Borrowed("model"),
+            Self::Separator => Cow::Borrowed("separator"),
         }
     }
 
@@ -285,6 +411,192 @@ impl Submission {
 mod tests {
     use super::super::test_support::{make_ctx, test_ctx};
     use super::*;
+
+    /// 这一格的可搜文本（`searchable_into` 的输出）。
+    fn searchable(cell: &ChatCell) -> String {
+        let mut out = String::new();
+        cell.searchable_into(&mut out);
+        out
+    }
+
+    fn media_named(name: Option<&str>) -> crate::protocol::MediaRef {
+        crate::protocol::MediaRef {
+            id: "m".into(),
+            mime: "image/png".into(),
+            bytes: 1,
+            width: 1,
+            height: 1,
+            name: name.map(str::to_string),
+        }
+    }
+
+    /// `/find` 的搜索面：每类内容格拼进 `out` 的段（`ToolCall` 的 args 字符串叶子、
+    /// `Diff` 的 path / 两侧正文、`Ask` 的 question + options + answer …）。
+    #[test]
+    fn searchable_into_collects_the_text_of_every_content_cell() {
+        use crate::protocol::AskEndState;
+        use crate::protocol::AskOption;
+        use crate::protocol::AskQuestion;
+        use crate::shared::panels::ask::AskPanel;
+        use crate::ui::cells::todo_msg::TodoItem;
+        use crate::ui::chat_view::media::UserMessageBody;
+
+        let body = UserMessageBody::new("hello text", vec![media_named(Some("shot.png"))]);
+        assert_eq!(
+            searchable(&ChatCell::UserMessage(body.clone())),
+            "hello text\nshot.png"
+        );
+        // 附件没有名字时只拼正文。
+        let unnamed = UserMessageBody::new("only text", vec![media_named(None)]);
+        assert_eq!(searchable(&ChatCell::UserMessage(unnamed)), "only text");
+        assert_eq!(
+            searchable(&ChatCell::DiscardedUserMessage(body)),
+            "hello text\nshot.png"
+        );
+
+        assert_eq!(
+            searchable(&ChatCell::AssistantMessage("reply".into())),
+            "reply"
+        );
+        assert_eq!(
+            searchable(&ChatCell::SystemMessage("system note".into())),
+            "system note"
+        );
+        assert_eq!(
+            searchable(&ChatCell::WarningMessage("careful".into())),
+            "careful"
+        );
+        assert_eq!(searchable(&ChatCell::ErrorMessage("boom".into())), "boom");
+
+        let mut thinking = ThinkingBlock::new();
+        thinking.content = "reasoning".into();
+        assert_eq!(searchable(&ChatCell::Thinking(thinking)), "reasoning");
+
+        // ToolCall: 工具名 + args 里的字符串叶子（不拼 key / 数字）+ result。
+        let mut tool = ToolCallBlock::new(
+            "Bash".into(),
+            serde_json::json!({"command": "git commit -m x", "timeout": 30, "nested": ["a", 7]}),
+            "tc-1".into(),
+        );
+        tool.result = Some("done".into());
+        assert_eq!(
+            searchable(&ChatCell::ToolCall(tool)),
+            "Bash\ngit commit -m x\na\ndone",
+            "tool args contribute only their string leaves"
+        );
+
+        let diff = DiffView::new(
+            "notes.md".into(),
+            Some("old line".into()),
+            "new line".into(),
+            1,
+            1,
+        );
+        assert_eq!(
+            searchable(&ChatCell::Diff(diff)),
+            "notes.md\nold line\nnew line"
+        );
+        // 新文件（没有 old_text）少一段。
+        let added = DiffView::new("fresh.md".into(), None, "added".into(), 1, 1);
+        assert_eq!(searchable(&ChatCell::Diff(added)), "fresh.md\nadded");
+
+        let todo = TodoMessage::new(vec![TodoItem {
+            content: "Check output".into(),
+            status: "done".into(),
+            active_form: Some("Checking".into()),
+        }]);
+        assert_eq!(searchable(&ChatCell::Todo(todo)), "Check output");
+
+        let mut panel = AskPanel::new(
+            "ask-1".into(),
+            vec![AskQuestion {
+                id: "q".into(),
+                header: "Header".into(),
+                question: "Proceed?".into(),
+                multi_select: false,
+                options: vec![AskOption {
+                    label: "Yes".into(),
+                    description: "go ahead".into(),
+                }],
+            }],
+        );
+        panel.settle(AskEndState::Answered, Some("Yes".into()));
+        assert_eq!(
+            searchable(&ChatCell::Ask(AskMessage::new(panel))),
+            "Proceed?\nHeader\nYes\ngo ahead\nYes"
+        );
+
+        // 空段不落进 `out`（不留空行）。
+        assert!(searchable(&ChatCell::AssistantMessage(String::new())).is_empty());
+        // 草稿没有 cell 下标可跳；装饰格没有文本语义：都不进搜索面。
+        assert!(searchable(&ChatCell::PendingUserMessage("draft".into())).is_empty());
+        assert!(searchable(&ChatCell::Separator).is_empty());
+    }
+
+    /// `/find` 自己写的通知不进搜索面 —— 判据是**内容**（哨兵前缀），不是会漂的下标。
+    #[test]
+    fn find_notices_are_excluded_from_the_search_surface() {
+        assert!("Find 1/2 · #3 assistant · hit".starts_with(FIND_NOTICE_PREFIX));
+        assert!(
+            searchable(&ChatCell::SystemMessage(
+                "Find 1/2 · #3 assistant · hit".into()
+            ))
+            .is_empty()
+        );
+        // 只是长得像的其它系统消息照搜不误。
+        assert_eq!(
+            searchable(&ChatCell::SystemMessage("Finding a needle".into())),
+            "Finding a needle"
+        );
+    }
+
+    /// 通知行里「这一格是什么」：静态类借字面量，`ToolCall` 带工具名。
+    #[test]
+    fn notice_kind_labels_the_cell_for_the_notice_line() {
+        use crate::shared::panels::ask::AskPanel;
+        use std::borrow::Cow;
+
+        assert_eq!(ChatCell::UserMessage("u".into()).notice_kind(), "user");
+        assert_eq!(
+            ChatCell::DiscardedUserMessage("u".into()).notice_kind(),
+            "discarded"
+        );
+        assert_eq!(
+            ChatCell::AssistantMessage("a".into()).notice_kind(),
+            "assistant"
+        );
+        assert_eq!(ChatCell::SystemMessage("s".into()).notice_kind(), "system");
+        assert_eq!(
+            ChatCell::WarningMessage("w".into()).notice_kind(),
+            "warning"
+        );
+        assert_eq!(ChatCell::ErrorMessage("e".into()).notice_kind(), "error");
+        assert_eq!(
+            ChatCell::Thinking(ThinkingBlock::new()).notice_kind(),
+            "thinking"
+        );
+        assert_eq!(
+            ChatCell::Diff(DiffView::new("p".into(), None, "n".into(), 1, 1)).notice_kind(),
+            "diff"
+        );
+        assert_eq!(
+            ChatCell::Todo(TodoMessage::new(Vec::new())).notice_kind(),
+            "todo"
+        );
+        assert_eq!(
+            ChatCell::Ask(AskMessage::new(AskPanel::new("ask".into(), Vec::new()))).notice_kind(),
+            "ask"
+        );
+        assert_eq!(ChatCell::Separator.notice_kind(), "separator");
+        // 工具名是动态的，只能 `Owned`。
+        let tool = ChatCell::ToolCall(ToolCallBlock::new(
+            "Bash".into(),
+            serde_json::json!({}),
+            "tc".into(),
+        ));
+        assert!(matches!(tool.notice_kind(), Cow::Owned(_)));
+        assert_eq!(tool.notice_kind(), "tool:Bash");
+    }
 
     #[test]
     fn test_user_message_height() {

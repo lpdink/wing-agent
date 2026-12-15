@@ -166,6 +166,19 @@ impl ChatView {
         self.scroll_offset
     }
 
+    /// 第 `index` 格在内容坐标里的顶部行号（header 之下，0 基）。
+    ///
+    /// 用的是**最近一帧**量到的高度：`CellHeights::refresh` 每帧覆盖到
+    /// `cells.len()`，所以渲染过一帧之后 `start(i)` 就是那一帧的真实行号（宽度变了
+    /// 下一帧自动重算）。两道守卫把「还没量过」挡成 `None`：首帧之前（高度表空）、
+    /// 或刚追加 / 换过还没渲染的格 —— 调用方不猜坐标。
+    pub fn cell_top_line(&self, index: usize) -> Option<usize> {
+        if index >= self.cells.len() || index >= self.cell_heights.len() {
+            return None;
+        }
+        Some(self.header_height() + self.cell_heights.start(index))
+    }
+
     /// 下一帧的绝对截止时刻 —— `None` = 没有活跃块 / 块不在视口里，帧驱动
     /// 就此 park（看不见的动画不花钱，同欢迎屏的 `next_frame`）。
     ///
@@ -1159,5 +1172,34 @@ mod tests {
         // 冻结后 park。
         view.finish_active_thinking(now);
         assert_eq!(view.reasoning_sweep_deadline(now), None, "冻结即 park");
+    }
+
+    /// `cell_top_line` 报的是**最近一帧**量到的位置（含 header 那几行）；首帧之前、
+    /// 以及还没量过的格给 `None` —— 调用方据此不猜坐标。
+    #[test]
+    fn cell_top_line_adds_the_header_and_refuses_unmeasured_cells() {
+        let mut view = ChatView::new();
+        assert_eq!(view.cell_top_line(0), None, "no cells at all");
+
+        view.push(ChatCell::SystemMessage("one".into()));
+        assert_eq!(view.cell_top_line(0), None, "not laid out yet");
+
+        view.push(ChatCell::SystemMessage("two".into()));
+        view.set_header(vec![Line::from("head")]);
+        let _ = render_view(&mut view, 40, 10);
+        assert_eq!(
+            view.cell_top_line(0),
+            Some(1),
+            "one header row above the band"
+        );
+        assert!(
+            view.cell_top_line(1).unwrap() > view.cell_top_line(0).unwrap(),
+            "the second cell starts below the first"
+        );
+        assert_eq!(view.cell_top_line(2), None, "past the last cell");
+
+        // 刚追加、还没渲染的一格：高度表还没覆盖到它 → 仍然 `None`。
+        view.push(ChatCell::SystemMessage("three".into()));
+        assert_eq!(view.cell_top_line(2), None);
     }
 }

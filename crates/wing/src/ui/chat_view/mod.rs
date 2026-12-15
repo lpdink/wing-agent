@@ -42,11 +42,13 @@ mod viewport;
 mod test_support;
 
 pub use cell::ChatCell;
+pub(crate) use cell::FIND_NOTICE_PREFIX;
 pub use cell::PendingMessage;
 pub use cell::Submission;
 pub use image::FrameImage;
 pub use link::FrameLink;
 pub use media::UserMessageBody;
+pub use model::FindHit;
 pub use viewport::ChatGeometry;
 pub use viewport::ChatViewWidget;
 

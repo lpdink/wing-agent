@@ -28,6 +28,7 @@ use crate::ui::cells::tool_call::ToolStatus;
 
 use super::ChatCell;
 use super::ChatView;
+use super::FIND_NOTICE_PREFIX;
 use super::PendingMessage;
 use super::Submission;
 use super::media;
@@ -546,6 +547,66 @@ impl ChatView {
             .nth(n.checked_sub(1)?)
     }
 
+    /// 在已加载的 transcript 里找 `needle`（大小写不敏感的子串），**升序**返回
+    /// （`cell_index` 递增 = 显示顺序）。
+    ///
+    /// 返回顺序是契约的一部分：`/find` 的游标算术（`hits[p - 1]`、`< last_cell`、
+    /// `hits.last()` 当回绕点）只在升序下表示「更老的一条」——降序实现会让
+    /// `hits[p - 1]` 跑向更新的一条，`p == 0` 时还会在 `usize` 上下溢 panic。
+    ///
+    /// **不缓存**：每次调用都重扫一遍（最长会话 2 MB 正文实测 ~3 ms）。中段插删
+    /// （`insert_after_tool_call` / `drop_stale_separators`）会让任何跨调用的下标
+    /// 失效，重算比维护游标便宜。一格至多一条命中（取第一次出现的位置）。
+    pub fn find_hits(&self, needle: &str) -> Vec<FindHit<'_>> {
+        let needle = needle.to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle_chars = needle.chars().count();
+        let mut hits = Vec::new();
+        // 跨格复用的缓冲：一格一次遍历、零 per-cell 分配（小写化的那份仍是新串）。
+        let mut text = String::new();
+        for (cell_index, cached) in self.cells.iter().enumerate() {
+            text.clear();
+            cached.cell().searchable_into(&mut text);
+            if text.is_empty() {
+                continue;
+            }
+            let lower = text.to_lowercase();
+            let Some(offset) = lower.find(&needle) else {
+                continue;
+            };
+            hits.push(FindHit {
+                cell_index,
+                kind: cached.cell().notice_kind(),
+                snippet: find_snippet(&text, &lower, offset, needle_chars),
+            });
+        }
+        hits
+    }
+
+    /// 原位换掉第 `index` 格（不改变格数），并作废它的高度缓存。
+    ///
+    /// `/find` 用它**改写**自己的通知行而不是「删了再推」：turn 还在跑时新 cell 会
+    /// 追加在通知后面，通知不一定在末尾，删了再推会把它挪到最底下。下标越界、或那一
+    /// 格不是 `/find` 通知（`FIND_NOTICE_PREFIX` 哨兵）时返回 `false` —— 调用方
+    /// 退回 [`Self::push`] 一条新的。
+    pub fn replace_cell(&mut self, index: usize, cell: ChatCell) -> bool {
+        let Some(existing) = self.cells.get(index) else {
+            return false;
+        };
+        if !matches!(
+            existing.cell(),
+            ChatCell::SystemMessage(text) if text.starts_with(FIND_NOTICE_PREFIX)
+        ) {
+            return false;
+        }
+        self.cells[index] = CachedCell::new(cell);
+        self.cell_heights.invalidate(index);
+        self.candidates_dirty = true;
+        true
+    }
+
     /// Append text to the last assistant message (for streaming).
     ///
     /// Routes through the incremental `StreamingRender` (stable prefix +
@@ -864,6 +925,45 @@ impl ChatView {
             }
         }
     }
+}
+
+/// 命中片段在命中位置前后各留多少个字符。
+const FIND_SNIPPET_CONTEXT: usize = 40;
+
+/// `/find` 的一条命中：命中的是哪一格、那一格是什么、命中处前后的片段。
+pub struct FindHit<'a> {
+    /// 0-based cell 下标。命中表**升序**：这个字段递增 = 显示顺序（旧 → 新）。
+    pub cell_index: usize,
+    /// 那一格的类别（[`ChatCell::notice_kind`]）—— 只用于通知行。
+    pub kind: std::borrow::Cow<'a, str>,
+    /// 命中位置前后各 `FIND_SNIPPET_CONTEXT` 个字符，换行折叠成空格。
+    pub snippet: String,
+}
+
+/// 命中片段：命中处前后各 [`FIND_SNIPPET_CONTEXT`] 个字符，换行折叠成空格。
+///
+/// `byte_pos` 是命中在 `lower`（原文的小写化）里的字节偏移 —— 先换成**字符**下标
+/// 再回到原文取，个别字符（如 `İ`）小写化后变长时字节偏移才对不上。
+fn find_snippet(text: &str, lower: &str, byte_pos: usize, needle_chars: usize) -> String {
+    let char_pos = lower[..byte_pos].chars().count();
+    let start = char_pos.saturating_sub(FIND_SNIPPET_CONTEXT);
+    let take = char_pos - start + needle_chars + FIND_SNIPPET_CONTEXT;
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    let mut chars = text.chars().skip(start);
+    for _ in 0..take {
+        match chars.next() {
+            Some('\n' | '\r') => snippet.push(' '),
+            Some(c) => snippet.push(c),
+            None => break,
+        }
+    }
+    if chars.next().is_some() {
+        snippet.push('…');
+    }
+    snippet
 }
 
 #[cfg(test)]
@@ -2131,5 +2231,149 @@ mod tests {
                 "stable prefix line {i} changed"
             );
         }
+    }
+
+    // ── /find: 命中扫描 ──────────────────────────────────────────────
+
+    /// 命中表**升序**（`cell_index` 递增 = 显示顺序）：`/find` 的游标算术只在升序下
+    /// 表示「更老的一条」。顺便钉住「一格一条命中（取第一次出现）」与大小写不敏感。
+    #[test]
+    fn find_hits_are_ascending_case_insensitive_and_one_per_cell() {
+        let mut view = ChatView::new();
+        view.push(ChatCell::SystemMessage("nothing here".into()));
+        view.push(ChatCell::SystemMessage(
+            "first ZEBRA and another zebra".into(),
+        ));
+        view.push(ChatCell::AssistantMessage("no match".into()));
+        view.push(ChatCell::AssistantMessage("the needle is here".into()));
+        // 没有可搜文本的格（分隔线）直接跳过。
+        view.push(ChatCell::Separator);
+
+        let hits = view.find_hits("zebra");
+        assert_eq!(
+            hits.iter().map(|h| h.cell_index).collect::<Vec<_>>(),
+            vec![1],
+            "one hit per cell, at its first occurrence"
+        );
+        assert_eq!(hits[0].kind, "system");
+        assert_eq!(hits[0].snippet, "first ZEBRA and another zebra");
+
+        let hits = view.find_hits("needle");
+        assert_eq!(
+            hits.iter().map(|h| h.cell_index).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(hits[0].kind, "assistant");
+
+        // 空 needle / 无命中都是空表。
+        assert!(view.find_hits("").is_empty());
+        assert!(view.find_hits("absent").is_empty());
+    }
+
+    /// 片段：命中处前后各 40 个字符、换行折叠成空格、截断处带省略号。
+    #[test]
+    fn find_hits_snippets_keep_forty_chars_of_context_and_fold_newlines() {
+        let mut view = ChatView::new();
+        let long_before = "a".repeat(100);
+        let long_after = "b".repeat(100);
+        view.push(ChatCell::AssistantMessage(format!(
+            "{long_before}NEEDLE\nmore{long_after}"
+        )));
+        view.push(ChatCell::AssistantMessage("short needle here".into()));
+
+        let hits = view.find_hits("needle");
+        assert_eq!(hits.len(), 2);
+
+        let clipped = &hits[0].snippet;
+        assert!(clipped.starts_with('…'), "{clipped}");
+        assert!(clipped.ends_with('…'), "{clipped}");
+        assert_eq!(
+            clipped.chars().filter(|c| *c == 'a').count(),
+            40,
+            "{clipped}"
+        );
+        assert!(clipped.contains("NEEDLE more"), "{clipped}");
+
+        // 短格：整段留下，两头都不截。
+        assert_eq!(hits[1].snippet, "short needle here");
+    }
+
+    /// `/find` 的通知自己带 needle —— 重算 hits 时不能把自己算成命中。
+    #[test]
+    fn find_hits_skip_the_find_notice_itself() {
+        let mut view = ChatView::new();
+        view.push(ChatCell::AssistantMessage("zebra".into()));
+        view.push(ChatCell::SystemMessage(
+            "Find 1/1 · #1 assistant · zebra".into(),
+        ));
+        let hits = view.find_hits("zebra");
+        assert_eq!(
+            hits.iter().map(|h| h.cell_index).collect::<Vec<_>>(),
+            vec![0]
+        );
+    }
+
+    /// 原位改写通知：格数不变、内容换了、下标越界或那一格不是通知时拒绝（调用方退回
+    /// `push`）。
+    #[test]
+    fn replace_cell_rewrites_a_notice_in_place_and_refuses_anything_else() {
+        let mut view = ChatView::new();
+        view.push(ChatCell::AssistantMessage("content".into()));
+        view.push(ChatCell::SystemMessage(
+            "Find 1/2 · #1 assistant · x".into(),
+        ));
+        let len = view.len();
+
+        assert!(view.replace_cell(
+            1,
+            ChatCell::SystemMessage("Find 2/2 · #1 assistant · x".into())
+        ));
+        assert_eq!(view.len(), len, "in-place: the cell count does not move");
+        assert!(matches!(
+            view.cells[1].cell(),
+            ChatCell::SystemMessage(text) if text == "Find 2/2 · #1 assistant · x"
+        ));
+
+        // 不是通知格 → 拒绝（内容原样不动）。
+        assert!(!view.replace_cell(0, ChatCell::SystemMessage("Find 9/9".into())));
+        assert!(matches!(
+            view.cells[0].cell(),
+            ChatCell::AssistantMessage(text) if text == "content"
+        ));
+        // 越界 → 拒绝。
+        assert!(!view.replace_cell(len, ChatCell::SystemMessage("Find 9/9".into())));
+    }
+
+    /// 计时：**只打印、不断言**（并发 CI 上的计时断言必炸，见 issue #347）。
+    /// `/find` 每步都全量重算一遍 —— 最长会话（约 2 MB 正文）在 `-O` 下实测 ~3 ms。
+    /// 看这行要跑 `cargo test -- --nocapture`。
+    ///
+    /// `println!` 是这条用例的**产物**（读数要能贴进 PR），不是调试残留：libtest 默认
+    /// 捕获它，只有 `--nocapture` 才看得见。
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn find_hits_cost_on_a_long_transcript_is_printed_not_asserted() {
+        let mut view = ChatView::new();
+        let paragraph = "the quick brown fox jumps over the lazy dog. ".repeat(200);
+        for _ in 0..220 {
+            view.push(ChatCell::AssistantMessage(paragraph.clone()));
+        }
+        let cells = view.len();
+        let bytes = view
+            .cells
+            .iter()
+            .map(|c| match c.cell() {
+                ChatCell::AssistantMessage(text) => text.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        let started = std::time::Instant::now();
+        let hits = view.find_hits("lazy dog");
+        println!(
+            "find_hits: {cells} cells / {bytes} bytes -> {:?}, {} hits",
+            started.elapsed(),
+            hits.len()
+        );
+        assert_eq!(hits.len(), cells, "every cell carries the needle");
     }
 }

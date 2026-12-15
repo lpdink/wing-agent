@@ -19,6 +19,7 @@
 
 use super::App;
 use super::AppIntent;
+use super::FindState;
 use super::intent::SendOutcome;
 use super::{LocalSend, LocalSendState};
 use crate::shared::constants::CLEAR_COMMAND;
@@ -30,6 +31,8 @@ use crate::shared::session_list::{SessionCandidate, session_forest};
 use crate::shared::tips::full_text as tips_full_text;
 use crate::ui::cells::tool_call::truncate_by_chars;
 use crate::ui::chat_view::ChatCell;
+use crate::ui::chat_view::FIND_NOTICE_PREFIX;
+use crate::ui::chat_view::FindHit;
 use crate::ui::chat_view::Submission;
 use crate::ui::input_area::ImagePayload;
 use crate::ui::input_area::SubmitPayload;
@@ -150,6 +153,12 @@ pub(super) const COMMANDS: &[CommandRoute] = &[
         aliases: &[],
         takes_args: true,
         handler: copy_assistant_message,
+    },
+    CommandRoute {
+        name: "/find",
+        aliases: &[],
+        takes_args: true,
+        handler: find_in_transcript,
     },
     CommandRoute {
         name: "/recover",
@@ -990,6 +999,124 @@ fn copy_assistant_message(app: &mut App, text: &str) -> bool {
 
     app.push_intent(AppIntent::CopyToClipboard(content));
     true
+}
+
+// ---------------------------------------------------------------------------
+// Handlers — local transcript search
+// ---------------------------------------------------------------------------
+
+/// `/find [text]` — 在当前会话已加载的 transcript 里找子串，跳到命中那条消息。
+///
+/// `/find <text>` 换一次搜索（落点是**最新**的一条命中）；无参数的 `/find` 沿上一次的
+/// needle 往上一条跳、到顶回绕到最新。本地命令：只读 `app.chat`，不走 HTTP。
+///
+/// 步骤顺序是契约：**先**写 / 改写通知，**最后**才 `scroll_to` —— `push` 不动
+/// `scroll_offset`，而 `scroll_to` 会重设 `auto_scroll`，跳转放最后才不会被通知
+/// 的插入破坏落点。
+fn find_in_transcript(app: &mut App, text: &str) -> bool {
+    const TOAST: std::time::Duration = std::time::Duration::from_secs(2);
+
+    let arg = text.strip_prefix("/find").unwrap_or_default().trim();
+    if !arg.is_empty() {
+        // 新 needle：锚清零（下次从最新一条开始）；上一次的通知格沿用，原地改写。
+        let notice = app.find.as_ref().and_then(|state| state.notice);
+        app.find = Some(FindState {
+            needle: arg.to_string(),
+            last_cell: None,
+            notice,
+            epoch: app.chat.structure_epoch(),
+        });
+    }
+    let Some(state) = app.find.as_ref() else {
+        app.show_toast(Toast::warning("Usage: /find <text>", TOAST));
+        return true;
+    };
+    let (needle, last_cell, notice, epoch) = (
+        state.needle.clone(),
+        state.last_cell,
+        state.notice,
+        state.epoch,
+    );
+
+    // 整份 transcript 重建过（`clear()` 会 bump epoch：切会话 / re-sync / rewind /
+    // compaction / `/clear`）→ 通知格和锚都已失效（通知是本地 cell，不进 history）。
+    if epoch != app.chat.structure_epoch() {
+        app.find = None;
+        app.show_toast(Toast::warning(
+            "Transcript reloaded — run /find again",
+            TOAST,
+        ));
+        return true;
+    }
+
+    // 落点永远取自**本次**刚算出来的 hits（见 [`FindState`]）：跨调用的下标会漂。
+    let (cell_index, notice_text) = {
+        let hits = app.chat.find_hits(&needle);
+        if hits.is_empty() {
+            app.show_toast(Toast::warning(format!("No match for \"{needle}\""), TOAST));
+            return true;
+        }
+        let at = next_hit(&hits, last_cell);
+        let hit = &hits[at];
+        let notice = format!(
+            "{FIND_NOTICE_PREFIX}{}/{} · #{} {} · {}",
+            at + 1,
+            hits.len(),
+            hit.cell_index + 1,
+            hit.kind,
+            hit.snippet,
+        );
+        (hit.cell_index, notice)
+    };
+
+    // 通知先落地：原地改写上一次的那一格（不追加，否则长会话会被搜索结果刷屏），
+    // 改不了（被顶走 / 越界）就退回追加一条新的。
+    let notice_index = if let Some(index) = notice
+        && app
+            .chat
+            .replace_cell(index, ChatCell::SystemMessage(notice_text.clone()))
+    {
+        index
+    } else {
+        app.chat.push(ChatCell::SystemMessage(notice_text));
+        app.chat.len().saturating_sub(1)
+    };
+    if let Some(state) = app.find.as_mut() {
+        state.last_cell = Some(cell_index);
+        state.notice = Some(notice_index);
+    }
+
+    // 跳到那一格的顶部行。高度表是**上一帧**量到的：首帧之前、或刚追加还没渲染的
+    // 格给 `None` —— 不猜坐标（通知已经写了，toast 说一句）。
+    let Some(top) = app.chat.cell_top_line(cell_index) else {
+        app.show_toast(Toast::warning(
+            "Find: transcript not laid out yet — /find again",
+            TOAST,
+        ));
+        return true;
+    };
+    let viewport_h = app.chat.geometry().area.height as usize;
+    app.chat.scroll_to(top, viewport_h);
+    true
+}
+
+/// 升序 `hits` 里「从 `last_cell` 往上一条」那一项的下标。`hits` 必须非空。
+///
+/// - 还没跳过一次（`None`）→ 最新的一条（`hits.last()`）；
+/// - 锚还在命中表里（`p`）→ `p == 0` 回绕到最新，否则上一条 `hits[p - 1]`；
+/// - 锚漂移了（那一格被删 / 被中段插入顶走 / 内容变了）→ 取锚之前最靠后的那条命中；
+///   锚比所有命中都老 → 回绕到最新。
+fn next_hit(hits: &[FindHit<'_>], last_cell: Option<usize>) -> usize {
+    let Some(last_cell) = last_cell else {
+        return hits.len() - 1;
+    };
+    if let Some(p) = hits.iter().position(|hit| hit.cell_index == last_cell) {
+        if p == 0 { hits.len() - 1 } else { p - 1 }
+    } else {
+        hits.iter()
+            .rposition(|hit| hit.cell_index < last_cell)
+            .unwrap_or(hits.len() - 1)
+    }
 }
 
 // ---------------------------------------------------------------------------

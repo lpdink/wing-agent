@@ -145,6 +145,24 @@ struct LocalSend {
     state: LocalSendState,
 }
 
+/// `/find` 的搜索状态：当前 needle + 下一次从哪条命中继续。
+///
+/// **命中表不跨调用保存**：每次 `/find`（含无参）都重跑
+/// [`ChatView::find_hits`](crate::ui::chat_view::ChatView::find_hits)（实测 ~3 ms），
+/// 落点永远取自那一份新结果 —— 中段插删（`insert_after_tool_call` /
+/// `drop_stale_separators`）会让任何跨调用的 cell 下标失效，锚只决定「从哪条继续」。
+struct FindState {
+    /// 原样的输入（重算与显示都用它）。
+    needle: String,
+    /// 上一次跳到的 cell 下标 —— 只是「从哪儿继续」的**锚**，**不用于跳转**。
+    /// `None` = 还没跳过一次（新 needle 或无命中），下次从最新的一条开始。
+    last_cell: Option<usize>,
+    /// 上一次写的通知格（替换提示，用前由 [`ChatView::replace_cell`] 校验）。
+    notice: Option<usize>,
+    /// 写 `last_cell` 时的 [`ChatView::structure_epoch`]：整份 rebuild 过就作废。
+    epoch: u64,
+}
+
 /// Application state.
 pub struct App {
     pub status: StatusData,
@@ -300,6 +318,8 @@ pub struct App {
     /// 矮终端可能用开屏宽度量完牌子后退回会话版式。缓存高度可省掉后续帧的重复构建。
     /// 牌子行数只由宽度决定。
     splash_probe: Option<(u16, u16)>,
+    /// `/find` 的搜索状态（`None` = 还没搜过 / 整份重建后作废）。
+    find: Option<FindState>,
 }
 
 impl App {
@@ -406,6 +426,7 @@ impl App {
             settings_save: None,
             welcome_theme_dirty: false,
             splash_probe: None,
+            find: None,
         }
     }
 

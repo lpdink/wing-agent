@@ -72,6 +72,12 @@ static TUI_ONLY_COMMANDS: LazyLock<Vec<CommandInfo>> = LazyLock::new(|| {
             params: "[N]".into(),
         },
         CommandInfo {
+            name: "find".into(),
+            aliases: vec![],
+            description: "Search this transcript and jump to a hit".into(),
+            params: "<text>".into(),
+        },
+        CommandInfo {
             name: "recover".into(),
             aliases: vec![],
             description: "Restore the last submission with uncertain delivery".into(),
