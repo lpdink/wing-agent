@@ -14,14 +14,19 @@ from pathlib import Path
 
 from wing.config import get_wing_home
 from wing.db.database import DIAGNOSTIC_BUSY_TIMEOUT_MS, Database
+from wing.db.maintenance import Footprint, ReclaimResult, footprint, reclaim_free_pages
 
 __all__ = [
     "DIAGNOSTIC_BUSY_TIMEOUT_MS",
     "Database",
+    "Footprint",
+    "ReclaimResult",
     "close_database",
     "database_path",
     "database_ready",
+    "footprint",
     "get_database",
+    "reclaim_free_pages",
     "reset_database",
 ]
 

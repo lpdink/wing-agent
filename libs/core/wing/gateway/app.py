@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
@@ -17,7 +18,8 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
 
-from wing.common.logger import install_loop_exception_logger
+from wing.common.logger import install_loop_exception_logger, log
+from wing.db import database_path, get_database, reclaim_free_pages
 from wing.gateway import metrics as gateway_metrics
 from wing.gateway.auth import AuthMiddleware, LOOPBACK_HOSTS
 from wing.gateway.cors import install_cors
@@ -81,6 +83,29 @@ def _register_error_handlers(app: FastAPI) -> None:
         return error_response(404, str(exc), error="session_archived")
 
 
+async def _reclaim_db_free_pages() -> None:
+    """启动期把 ``wing.db`` 的空闲页还给文件系统（best-effort，一次性）。
+
+    **只能在这一刻做**：``VACUUM`` 独占写锁，这段时间里别的写者要排队（本机实测
+    700 MB 的库 ≈ 1.9 s；读者不受影响）——放进运行期就是冻事件循环。lifespan 启动
+    正好是唯一没有写者的窗口（uvicorn 先跑 ``lifespan.startup()`` 再 ``create_server``）。
+
+    顺序要紧：先 ``get_database()`` 把懒打开的迁移跑完，再谈回收（schema 定形之后）。
+    回收本身跑在工作线程里（不冻事件循环）、失败只留一行 WARNING（``reclaim_free_pages``
+    不抛异常），网关照常起。
+    """
+    get_database()
+    result = await asyncio.to_thread(reclaim_free_pages, database_path())
+    if result.error:
+        log.warning(f"wing.db free-page reclaim failed: {result.error}")
+    elif not result.skipped and result.before is not None and result.after is not None:
+        log.info(
+            f"wing.db reclaimed {result.before.free_bytes / 1e6:.1f} MB of free pages "
+            f"({result.before.file_bytes / 1e6:.1f} → "
+            f"{result.after.file_bytes / 1e6:.1f} MB) in {result.duration_s:.2f}s"
+        )
+
+
 def create_app(server: GatewayServer) -> FastAPI:
     """创建 FastAPI app 并注册所有路由。
 
@@ -102,6 +127,7 @@ def create_app(server: GatewayServer) -> FastAPI:
         单测与嵌入式使用零副作用。
         """
         install_loop_exception_logger()
+        await _reclaim_db_free_pages()
         server.start_background()
         loop_lag_sampler.start()
         try:

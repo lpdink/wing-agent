@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 
 from wing.config import get_config_path, reset_config
 from wing.config.models import ApiKeyEntry, AuthConfig
-from wing.db import close_database, database_path, database_ready
+from wing.db import close_database, database_path, database_ready, get_database
+from wing.db.maintenance import reclaim_free_pages
 from wing.gateway import metrics as gateway_metrics
 from wing.gateway.routes import metrics as metrics_route
 from wing.gateway.server import GatewayServer
@@ -183,6 +184,7 @@ def test_unbound_registry_render_skips_gateway_readouts(server, monkeypatch):
         "wing_sessions_live{",
         "wing_process_open_fds ",
         "wing_db_size_bytes ",
+        "wing_db_free_bytes ",
         "wing_provider_inflight{",
     ):
         assert f"\n{sample}" not in text
@@ -355,6 +357,7 @@ def test_scrape_reads_live_session_backlog_and_database_state(server, monkeypatc
     assert "wing_ws_send_backlog_max_bytes 310\n" in response.text
     assert "wing_db_ready 0\n" in response.text
     assert "wing_db_size_bytes 5\n" in response.text
+    assert "\nwing_db_free_bytes " not in response.text  # 库没开就不为一次 scrape 去开
     assert (
         _sample(response.text, "wing_process_start_time_seconds")
         == server.started_at.timestamp()
@@ -366,6 +369,26 @@ def test_scrape_reads_live_session_backlog_and_database_state(server, monkeypatc
     response = client.get("/metrics")
     assert response.status_code == 200
     assert "wing_db_size_bytes 2\n" in response.text
+
+
+def test_scrape_reports_free_pages_held_inside_the_database(server):
+    """``wing_db_free_bytes`` = freelist_count × page_size：空洞看得见，回收后归零。"""
+    db = get_database()
+    assert db.ready
+    assert db.execute("CREATE TABLE bloat (payload BLOB)")
+    assert db.executemany(
+        "INSERT INTO bloat (payload) VALUES (?)", [(b"x" * 1_000_000,)] * 4
+    )
+    assert db.execute("DROP TABLE bloat")  # 页挂回 freelist，文件一点都不缩
+
+    client = TestClient(server._app)
+    freed = _sample(client.get("/metrics").text, "wing_db_free_bytes")
+    assert freed >= 4 * 1_000_000, freed
+    assert freed % 4096 == 0  # page_size 的整数倍
+
+    result = reclaim_free_pages(db.path, min_free_bytes=0, min_free_ratio=0.25)
+    assert result.error is None and not result.skipped
+    assert "\nwing_db_free_bytes 0\n" in client.get("/metrics").text
 
 
 def test_http_middleware_labels_templates_and_excludes_scrape_and_health(server):

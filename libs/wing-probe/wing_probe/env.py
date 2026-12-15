@@ -687,6 +687,7 @@ class ProbeEnv:
         auth: Mapping[str, Any] | None = None,
         config_text: str | None = None,
         pre_start_dirs: Sequence[str] = (),
+        pre_start: Sequence[Callable[["ProbeEnv"], None]] = (),
     ) -> None:
         if config_text is not None:
             conflicts = conflicting_config_knobs(
@@ -767,6 +768,14 @@ class ProbeEnv:
         产品在启动期就打开的东西（``core/wing.db``）没法在场景体里再改写形态：
         「库打不开」这类降级现场必须在本进程 spawn 之前就摆好。传相对路径，例如
         ``pre_start_dirs=["core/wing.db"]`` = 那个位置先建一个目录（sqlite3 打不开）。
+        """
+
+        self._pre_start = tuple(pre_start)
+        """网关**启动前**要跑的回调（各收一个本 env）。
+
+        ``pre_start_dirs`` 只能摆目录，摆不了**文件内容**：「库里预先躺着一堆空闲页」
+        这类现场得真往 ``core/wing.db`` 里写字节。回调在目录备好之后、子进程 spawn
+        之前跑（见 :meth:`_prepare_dirs`）。
         """
 
         self.provider = FakeProvider(
@@ -1080,6 +1089,8 @@ class ProbeEnv:
         self.artifacts_path.mkdir(parents=True, exist_ok=True)
         for relative in self._pre_start_dirs:
             (self.wing_home / relative).mkdir(parents=True, exist_ok=True)
+        for hook in self._pre_start:
+            hook(self)
 
     def _resolve_binary(self) -> Path:
         if self._gateway_bin is None:

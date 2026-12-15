@@ -15,7 +15,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from wing.build_info import get_commit, get_version
 from wing.config import get_wing_home
-from wing.db import database_path, database_ready
+from wing.db import (
+    DIAGNOSTIC_BUSY_TIMEOUT_MS,
+    database_path,
+    database_ready,
+    get_database,
+)
 from wing.provider import pool
 from wing.telemetry import process
 from wing.telemetry.registry import registry
@@ -207,6 +212,23 @@ def _db_size() -> int | None:
     return main.st_size + (wal.st_size if S_ISREG(wal.st_mode) else 0)
 
 
+def _db_free_bytes() -> int | None:
+    """``wing.db`` 里挂在 freelist 上的字节数（``freelist_count × page_size``）。
+
+    这块是「已经空掉、但还占着文件」的页——``VACUUM`` 之后归零。与
+    ``wing_db_size_bytes`` 并排看才知道文件是「装着东西」还是「只剩空洞」。
+    库没打开就返回 ``None``（不为一次 scrape 去开库，与 ``_db_size`` 的纪律一致）。
+    """
+    if not database_ready():
+        return None
+    db = get_database()
+    free = db.query("PRAGMA freelist_count", busy_timeout_ms=DIAGNOSTIC_BUSY_TIMEOUT_MS)
+    size = db.query("PRAGMA page_size", busy_timeout_ms=DIAGNOSTIC_BUSY_TIMEOUT_MS)
+    if not free or not size:
+        return None
+    return int(free[0][0]) * int(size[0][0])
+
+
 def _provider_inflight() -> Iterable[tuple[tuple[str, ...], int]]:
     return (((name,), count) for name, count in pool.inflight().items())
 
@@ -291,6 +313,11 @@ registry.gauge(
     "wing_db_size_bytes",
     "Database file and WAL size in bytes",
     read=_scrape_only(_db_size),
+)
+registry.gauge(
+    "wing_db_free_bytes",
+    "Free pages held inside the SQLite file, in bytes",
+    read=_scrape_only(_db_free_bytes),
 )
 registry.gauge(
     "wing_sessions_live",
