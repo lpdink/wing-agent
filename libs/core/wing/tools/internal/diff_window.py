@@ -94,9 +94,12 @@ def _clip(
 def _side_windows(
     text: str, starts: Iterable[int], length: int, context: int
 ) -> Iterator[tuple[str, int]]:
+    """Yield whole-line windows around match spans in non-decreasing start order."""
     lines = split_lines(text)
     previous, first = 0, 1
     for start in starts:
+        if start < previous:
+            raise ValueError("match starts must be non-decreasing")
         first += text.count("\n", previous, start)
         previous = start
         # A final newline belongs to the line it terminates. A deletion uses the join point.

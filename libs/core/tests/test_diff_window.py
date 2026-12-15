@@ -203,6 +203,28 @@ def test_replace_all_windows_track_accumulated_line_offsets():
     assert set(split_lines(first.new_text)) >= {"bar", "baz"}
 
 
+def test_adjacent_deletions_keep_separate_windows_at_the_same_new_start():
+    old = "a\nb\nc\nd\nx\nx\ntail\nmore\nlast\n"
+    new = old.replace("x\n", "")
+    positions = find_all(old, "x\n")
+
+    first, second = windows_for_replacements(old, new, len("x\n"), 0, positions)
+
+    assert (first.old_start_line, first.new_start_line) == (2, 2)
+    assert (second.old_start_line, second.new_start_line) == (3, 2)
+    assert first.old_text == "b\nc\nd\nx\nx\ntail\nmore"
+    assert second.old_text == "c\nd\nx\nx\ntail\nmore\nlast"
+    assert first.new_text == second.new_text == "b\nc\nd\ntail\nmore\nlast"
+
+
+def test_windows_for_replacements_rejects_decreasing_starts():
+    old = "a\nx\nb\nx\n"
+    new = old.replace("x", "y")
+
+    with pytest.raises(ValueError, match="match starts must be non-decreasing"):
+        windows_for_replacements(old, new, 1, 1, [6, 2])
+
+
 @pytest.mark.parametrize("repetitions", [0, 32])
 def test_replace_all_window_scan_work_is_linear(repetitions: int):
     class TrackedText(str):
