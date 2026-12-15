@@ -190,8 +190,7 @@ impl GatewayClient {
 
     /// 订阅 session 事件。`client_id` 来自 WS 连接。
     pub async fn subscribe(&self, session_id: &str, client_id: &str) -> Result<(), ApiClientError> {
-        self.subscribe_with_replay(session_id, client_id, None)
-            .await
+        self.subscribe_with(session_id, client_id, None, None).await
     }
 
     /// Subscribe to a session's live events without requesting its history snapshot.
@@ -200,7 +199,26 @@ impl GatewayClient {
         session_id: &str,
         client_id: &str,
     ) -> Result<(), ApiClientError> {
-        self.subscribe_with_replay(session_id, client_id, Some(false))
+        self.subscribe_with(session_id, client_id, Some(false), None)
+            .await
+    }
+
+    /// 订阅 session 的**实时事件**（不带会话快照），且只要 `kinds` 这些 type。
+    ///
+    /// `kinds` 是事件 `type` 的白名单（网关 `EVENT_TYPES` 里的名字）；空切片 =
+    /// 一条实时事件都不收（网关的 `[]` 语义——不是「全部」）。未知名字网关回 400，
+    /// 不会被静默吞掉。
+    ///
+    /// 本方法**固定 `replay: false`**（不要会话快照）。要「完整快照 + 收窄增量」时
+    /// 别在这里加参数糊过去：先扩签名或加一个带 `replay` 的平级方法——那是唯一
+    /// 需要自己把 `session_history_refreshed` 写进 `kinds` 的调用形态。
+    pub async fn subscribe_live_kinds(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        kinds: &[&str],
+    ) -> Result<(), ApiClientError> {
+        self.subscribe_with(session_id, client_id, Some(false), Some(kinds))
             .await
     }
 
@@ -211,9 +229,23 @@ impl GatewayClient {
         client_id: &str,
         replay: Option<bool>,
     ) -> Result<(), ApiClientError> {
+        self.subscribe_with(session_id, client_id, replay, None)
+            .await
+    }
+
+    /// 三个 `subscribe*` 的公共出口：`replay` / `kinds` 只在有值时进请求体
+    /// （两者缺省都回到网关的老语义：完整快照 + 全部事件）。
+    async fn subscribe_with(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        replay: Option<bool>,
+        kinds: Option<&[&str]>,
+    ) -> Result<(), ApiClientError> {
         let body = SubscribeRequest {
             session_id: session_id.to_owned(),
             replay,
+            kinds: kinds.map(|kinds| kinds.iter().map(|k| (*k).to_owned()).collect()),
         };
         self.post_json_with_client_id("/api/session/subscribe", &body, client_id)
             .await
@@ -1234,6 +1266,10 @@ mod tests {
         let client = GatewayClient::new(&server.url, None).unwrap();
         client.subscribe("s1", "ws-1").await.unwrap();
         client.subscribe_live("s1", "ws-1").await.unwrap();
+        client
+            .subscribe_live_kinds("s1", "ws-1", &["turn_result"])
+            .await
+            .unwrap();
         client.unsubscribe("s1", "ws-1").await.unwrap();
         client.shutdown().await.unwrap();
         assert!(matches!(
@@ -1247,11 +1283,18 @@ mod tests {
         ));
 
         let requests = server.recorded();
-        for (request, (path, body)) in requests[..3].iter().zip([
+        for (request, (path, body)) in requests[..4].iter().zip([
             ("/api/session/subscribe", r#"{"session_id":"s1"}"#),
             (
                 "/api/session/subscribe",
                 r#"{"session_id":"s1","replay":false}"#,
+            ),
+            // `kinds` 只在有值时进请求体；键名与 Python 的 `SubscribeRequest`
+            // 同名同义（另一半断言见 `libs/core/tests/test_gateway_http.py` 的
+            // `TestSessionSubscribe` 与 `wait_fail_fast_e2e.rs` 的假网关）。
+            (
+                "/api/session/subscribe",
+                r#"{"session_id":"s1","replay":false,"kinds":["turn_result"]}"#,
             ),
             ("/api/session/unsubscribe", r#"{"session_id":"s1"}"#),
         ]) {

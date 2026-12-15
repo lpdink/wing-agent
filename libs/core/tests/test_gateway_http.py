@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from _support import gateway_auth_config
 from wing.agent import SessionBusyError, WingAgent
+from wing.common.utils import InvalidInputError
 from wing.context import CompactionAborted
 from wing.config import ApiKeyEntry, AuthConfig
 from wing.event import AgentInfo, SessionInfo
@@ -500,8 +501,46 @@ class TestSessionSubscribe:
         assert resp.status_code == 200
         assert resp.json()["ok"] is True
         mock_runtime.subscribe.assert_called_once_with(
-            "test-client-id", "test-session-id", replay=replay is not False
+            "test-client-id",
+            "test-session-id",
+            replay=replay is not False,
+            kinds=None,
         )
+
+    def test_subscribe_kinds_reach_the_runtime(self, client: TestClient, mock_runtime):
+        """`kinds` 原样透传；不填 = None = 收全部（老客户端行为不变）。
+
+        键名 ``kinds`` 是**跨语言的字面量**：请求由 Rust 侧发（`wing wait` 发
+        ``{"session_id": …, "replay": false, "kinds": ["turn_result"]}``），另一
+        半断言在 ``crates/wing/tests/wait_fail_fast_e2e.rs`` 的假网关
+        ``/api/session/subscribe`` 分支（两边各写死一次，任一边改名才会红）。
+        """
+        resp = client.post(
+            "/api/session/subscribe",
+            json={
+                "session_id": "test-session-id",
+                "replay": False,
+                "kinds": ["turn_result"],
+            },
+            headers={"X-Client-Id": "test-client-id"},
+        )
+        assert resp.status_code == 200
+        mock_runtime.subscribe.assert_called_once_with(
+            "test-client-id", "test-session-id", replay=False, kinds=["turn_result"]
+        )
+
+    def test_subscribe_unknown_kind_is_400(self, client: TestClient, mock_runtime):
+        """白名单里有不是 EVENT_TYPES 的名字 → 400（不静默当成「什么都收不到」）。"""
+        mock_runtime.subscribe.side_effect = InvalidInputError(
+            "unknown event kind(s): turn_ressult"
+        )
+        resp = client.post(
+            "/api/session/subscribe",
+            json={"session_id": "test-session-id", "kinds": ["turn_ressult"]},
+            headers={"X-Client-Id": "test-client-id"},
+        )
+        assert resp.status_code == 400
+        assert "turn_ressult" in resp.json()["detail"]
 
     def test_subscribe_missing_header(self, client: TestClient):
         """缺少 X-Client-Id header 返回 400。"""

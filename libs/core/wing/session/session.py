@@ -761,6 +761,12 @@ class Session:
         )
 
     def _publish_history_refresh(self) -> None:
+        # 这里的判据是「有没有人订阅这条会话」（逐出钉住的同一份关系），不是
+        # 「有没有人的 kinds 白名单里收 sync_session / session_history_refreshed」：
+        # 过滤只发生在 EventBus.emit 选收件人那一步，这份快照（含 serialize_messages）
+        # 照旧会被造出来，然后才在 emit 里被筛掉。触发点只有压缩落盘那几条路径
+        # （compaction_applied / HistoryWriteUncertain / pending compact apply），
+        # 量小，先不为它扩表——真成问题再让 subscribers_of 带上 kind 口径。
         if event_bus.subscribers_of(self.session_id):
             self.agent.emit(
                 self.sync_event(

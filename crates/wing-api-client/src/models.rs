@@ -241,6 +241,14 @@ pub struct SubscribeRequest {
     /// Absent uses the gateway default. `false` subscribes to live events only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<bool>,
+    /// Whitelist of **live** event `type` names (the gateway's `EVENT_TYPES`).
+    ///
+    /// Absent = every event type (the gateway default); `Some(vec![])` = none of
+    /// them — not "all". Only filters session-scoped live events: the
+    /// `sync_session` snapshot is governed by `replay` alone. An unknown name is
+    /// a 400 from the gateway, never silently dropped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
