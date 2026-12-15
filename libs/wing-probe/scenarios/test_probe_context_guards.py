@@ -47,8 +47,10 @@ REWIND_MODEL = "probe/context-guard-rewind"
 ROUTE_MODEL = "probe/context-guard-route"
 TRUNCATE_MODEL = "probe/context-guard-truncate"
 
-#: 超限截断的参数：阈值压到百字节级，让一次普通 Bash 输出就超限。
-TRUNCATE_LIMITS = {"max_length": 120, "keep_chars": 20}
+#: 超限截断的参数：阈值压到几百字节级，让一次普通 Bash 输出就超限。
+#: 阈值要**大于**截断后那条消息的长度（`[exit code: …]` 行 + 头尾 + 标记 ≈ 220 字符），
+#: 否则 `_maybe_truncate` 会对着 Bash 已经截断过的字符串再截一刀。
+TRUNCATE_LIMITS = {"max_length": 600, "keep_chars": 20}
 
 #: 关闭截断：`max_length: null`（配置文档里 "null 或负数 = 关闭"）。
 TRUNCATE_OFF = {"max_length": None}
@@ -56,7 +58,7 @@ TRUNCATE_OFF = {"max_length": None}
 #: 长输出的固定形状（头 / 尾各一段可断言的内容，中间是填充）。
 LONG_HEAD = "HEAD-" + "h" * 60
 LONG_TAIL = "t" * 60 + "-TAIL"
-LONG_OUTPUT = f"{LONG_HEAD}{'m' * 240}{LONG_TAIL}"
+LONG_OUTPUT = f"{LONG_HEAD}{'m' * 900}{LONG_TAIL}"
 
 #: 截断标记（`common/truncate.head_tail_marker` 的字节契约）。
 MARKER_RE = re.compile(
@@ -428,10 +430,14 @@ def _bash_cat(path: str) -> Turn:
 async def test_tool_result_truncation_policy_switches_at_runtime(probe: Probe) -> None:
     """截断阈值三个档位：关闭 → 超限 → 落盘失败，各有可观察的产物。
 
-    WHEN ①`max_length: null`（关闭）→ ②`max_length=120 / keep_chars=20`（一次长输出
+    截断发生在 **Bash 自己收流的时候**（`tools/builtin/bash` 的 `_Capture`）：管道里的
+    输出超过阈值就边读边落盘、上下文里只留头尾，`_maybe_truncate` 拿到的是已经短了的
+    字符串（no-op）。
+
+    WHEN ①`max_length: null`（关闭）→ ②`max_length=600 / keep_chars=20`（一次长输出
     必超限）→ ③保持超限但 `$WING_HOME/core/tmp` 被一个文件占住（落盘失败）
     THEN ① tool 消息里是完整输出、没有标记；② tool 消息是「头 + 标记 + 尾」，标记里的
-    原长可解析、落盘文件里是**同一次调用的完整结果**（输出逐字一致）；③ 标记仍在但
+    原长可解析、落盘文件里是**这条流的完整原文**（逐字一致）；③ 标记仍在但
     提示改成「could not be saved to disk」，且没有新文件落盘（`$WING_HOME/core/tmp`
     被一个普通文件占住）。
     """
@@ -463,7 +469,7 @@ async def test_tool_result_truncation_policy_switches_at_runtime(probe: Probe) -
     assert long_output in full_text, full_text
     assert full_text.endswith(LONG_TAIL), full_text
 
-    # ② 打开截断：头 + 标记 + 尾；落盘文件是这一次的完整结果。
+    # ② 打开截断：头 + 标记 + 尾；落盘文件是这条流的完整原文。
     await _set_truncate(http, TRUNCATE_LIMITS)
     second = await session.chat("show me the file again")
     assert second.data["subtype"] == "success", second.data
@@ -477,20 +483,21 @@ async def test_tool_result_truncation_policy_switches_at_runtime(probe: Probe) -
     assert str(tmp_dir) in full_path, full_path
     stored = Path(full_path).read_text(encoding="utf-8")
     assert int(match.group("length")) == len(stored), (match.group("length"), stored)
-    assert stored.endswith(LONG_TAIL), stored
-    assert long_output in stored, stored
-    assert truncated.startswith(stored[:keep]), (truncated, stored[:keep])
-    assert truncated.endswith(stored[-keep:]), (truncated, stored[-keep:])
-    assert stored.startswith("[exit code:"), stored
+    assert stored == long_output, stored
+    header, _, body = truncated.partition("\n")
+    assert header.startswith("[exit code: 0 | "), header
+    assert body.startswith(stored[:keep]), (body, stored[:keep])
+    assert body.endswith(stored[-keep:]), (body, stored[-keep:])
+    # 截断后的那条消息要短于阈值：`_maybe_truncate` 只对**还没截过**的结果动手，
+    # 否则会在标记上再套一层标记（`truncated` 里只应有一个 `[truncated,`）。
+    assert truncated.count("[truncated,") == 1, truncated
+    assert len(truncated) < TRUNCATE_LIMITS["max_length"], len(truncated)
 
-    # 孪生语义的分离点：入链 Message 是截断版，`tool_call_result` 事件带**全量**
-    # （审计与 TUI 直播读事件，截断只对模型请求生效）。
+    # 事件上的 `tool_result` 与入链 Message 是同一份：截断发生在 Bash 收流的时候，
+    # 事件总线因此不再搬运整份巨量原文（今天它是 76 MB 级别的字符串）。
     events = session.watch.events(type="tool_call_result")
     assert events, "工具事件必须在时间线上"
-    event_result = events[-1].data["tool_result"]
-    assert MARKER_RE.search(event_result) is None, event_result
-    assert long_output in event_result, event_result
-    assert len(event_result) > len(truncated), (len(event_result), len(truncated))
+    assert events[-1].data["tool_result"] == truncated
 
     # ③ 落盘目录被一个文件占住：提示降级、结果仍然截断、没有新文件。
     if tmp_dir.exists():
