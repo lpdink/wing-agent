@@ -848,7 +848,9 @@ class CorsConfig(BaseModel):
             "默认不放通，要放就写进这里）；异机前端是**跨源**的，把它的来源写进来\n"
             "（如 https://ui.example.com；写 * 会放开全部来源）。值必须与浏览器 Origin\n"
             "**逐字一致**（带 scheme、无尾斜杠、无路径），否则静默不匹配。\n"
-            "**restart 域**：中间件在网关启动时装配，改完要重启。WebSocket 不受 CORS 约束。"
+            "这份清单同时管 WS（/ws、/ws/term）：WebSocket 不受浏览器 CORS 约束，来源\n"
+            "由网关按同一份清单判。\n"
+            "**restart 域**：中间件在网关启动时装配，改完要重启。"
         ),
         apply=ApplyScope.RESTART,
         default_factory=list,

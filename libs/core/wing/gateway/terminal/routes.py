@@ -10,7 +10,6 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeGuard, cast
-from urllib.parse import urlsplit
 
 from anyio import CancelScope
 from fastapi import (
@@ -28,6 +27,7 @@ from starlette.websockets import WebSocketState
 
 from wing.common.utils import validate_session_id
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
+from wing.gateway.cors import origin_allowed
 from wing.gateway.routes._common import get_server, missing_session
 
 from .service import ExitStatus, Terminal, TerminalLimitError, TerminalService, Viewer
@@ -173,7 +173,7 @@ async def handle_terminal_ws(ws: WebSocket) -> None:
         if role is None or role == ROLE_TOOL_RUNTIME:
             await ws.close(4001, "Unauthorized")
             return
-    if not _allowed_origin(ws):
+    if not origin_allowed(ws.headers, allowed_origins=server.cors_origins):
         await ws.close(4003, "Origin forbidden")
         return
 
@@ -236,40 +236,6 @@ async def _receive(terminal: Terminal, viewer: Viewer) -> None:
                 viewer.close = (4008, "invalid terminal size")
             return
         terminal.resize(viewer, cols, rows)
-
-
-LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
-
-
-def _allowed_origin(ws: WebSocket) -> bool:
-    """Allow loopback, or an Origin whose host:port equals the `Host` header.
-
-    This is a same-origin convenience for LAN / VPN reverse proxies, **not** a
-    DNS-rebinding defence: a rebinding page makes the browser send a matching
-    `Origin` *and* a matching `Host`, so the comparison cannot tell it apart.
-    Terminal execution authority comes from the gateway's admin auth or from
-    access control at the deployment edge — never from this check.
-    """
-    origin = ws.headers.get("origin")
-    if origin is None:
-        return True
-    try:
-        url = urlsplit(origin)
-        if (
-            not url.hostname
-            or url.username is not None
-            or url.path
-            or url.query
-            or url.fragment
-            or url.scheme not in {"http", "https"}
-        ):
-            return False
-        if url.hostname in LOOPBACK:
-            return True
-        host = urlsplit(f"{url.scheme}://{ws.headers.get('host', '')}")
-        return url.hostname == host.hostname and url.port == host.port
-    except ValueError:
-        return False
 
 
 def _valid_dimension(value: object) -> TypeGuard[int]:

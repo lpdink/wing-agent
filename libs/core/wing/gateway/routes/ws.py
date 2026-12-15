@@ -38,6 +38,7 @@ from wing.request_context import (
 )
 
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
+from wing.gateway.cors import origin_allowed
 from wing.gateway.protocol import ClientRequest, ConnectResponse, ToolCallResult
 from wing.telemetry.errors import record_error
 from wing.tool_registry import DEFAULT_NAMESPACE
@@ -67,6 +68,13 @@ async def handle_ws(ws: WebSocket) -> None:
         if role is None:
             await ws.close(code=4001, reason="Unauthorized")
             return
+
+    # 来源闸（**accept 之前**，也在 client_id 登记之前）：浏览器对 WS 不做同源
+    # 约束也不做预检，这条判据就是唯一的来源门槛；被拒的来源不该先占掉一个
+    # client_id（?client_id= 先来先得，占住就是让合法客户端等它断开）。
+    if not origin_allowed(ws.headers, allowed_origins=server.cors_origins):
+        await ws.close(code=4003, reason="Origin forbidden")
+        return
 
     is_tool_host = role == ROLE_TOOL_RUNTIME
     manager = server.remote_tools
