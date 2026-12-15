@@ -13,6 +13,16 @@
 use std::time::Duration;
 use wing_math::{render_block, render_display};
 
+// 这个套件量的是**线程 CPU 时间**（`clock_gettime(CLOCK_THREAD_CPUTIME_ID)`，见 `cpu_ms`）。
+// 其它平台没有接上：**宁可编译不过，也不要悄悄回落墙钟**——回落会把并行负载下的假红
+// 原样放回来，而且零信号。当前覆盖 linux（CI：ubuntu-latest）与 macOS（本地）；
+// 其它 unix 在 `cpu_ms` 里另有一道 `compile_error!`。
+#[cfg(not(unix))]
+compile_error!(
+    "budgets.rs 的计时口径是线程 CPU 时间（CLOCK_THREAD_CPUTIME_ID）：为这个平台补上 cpu_ms \
+     的时钟（见 <time.h>），别回落墙钟"
+);
+
 /// 源码长度上限。
 const MAX_SOURCE_CHARS: usize = 8192;
 /// 花括号嵌套上限（`guard::MAX_BRACE_DEPTH`，与解析器递归闸对齐到 47）。
@@ -188,7 +198,7 @@ fn budget_boundaries_are_fast() {
     );
 }
 
-/// 计时口径：unix 上是**当前线程的 CPU 时间**（见 [`cpu_ms`]），其它平台回落墙钟。
+/// 计时口径：**当前线程的 CPU 时间**（见 [`cpu_ms`]）。
 ///
 /// 为什么不是墙钟 `std::time::Instant`：`make test` 会同时拉起 python / probe / rust
 /// 三组，而「一台机器上并行开几个 worktree 是常态」，每个 worktree 里都有 agent 在跑
@@ -196,46 +206,31 @@ fn budget_boundaries_are_fast() {
 /// 还能挤进一个调度片，大的一侧 ~14 ms 几乎必然被切开）——实测（64 忙线程，load ≈45–100）
 /// 墙钟 **30 次里假红 13 次、最大 40×**（7.04 ms → 282.89 ms）；反向也坏：小的一侧被抢占
 /// 时比值会掉到 1 以下，真的二次方回归反而会被漏掉。线程 CPU 时间只记本线程真正在跑的
-/// 时间：同一档负载下 30 次最大 **2.79×**、0 次触线（提案侧 78 次采样最大 3.23×），
-/// 阈值 4× 不动。
+/// 时间：同一档负载下 30 次最大 **2.79×**、0 次触线，阈值 4× 不动。
 ///
 /// 必须是**线程**级而非进程级：`cargo test` 在同一个进程里并行跑多个测试，
 /// `CLOCK_PROCESS_CPUTIME_ID` 会把别的测试的 CPU 也算进来。
-#[cfg(unix)]
 type Stamp = f64;
-/// 非 unix 平台（本仓的构建矩阵只有 linux / macOS）回落墙钟。
-#[cfg(not(unix))]
-type Stamp = std::time::Instant;
 
 /// 取一个计时起点。
-#[cfg(unix)]
 fn stamp() -> Stamp {
     cpu_ms()
 }
-/// 取一个计时起点。
-#[cfg(not(unix))]
-fn stamp() -> Stamp {
-    std::time::Instant::now()
-}
 
 /// `from` → `to` 的跨度。线程 CPU 时间单调（只增不减），`to >= from` 恒成立。
-#[cfg(unix)]
 fn span(from: Stamp, to: Stamp) -> Duration {
     // 毫秒 f64 → Duration：走 `from_secs_f64` 只做一次换算，不用先截断成整数。
     Duration::from_secs_f64((to - from) / 1000.0)
 }
-/// `from` → `to` 的跨度（墙钟）。
-#[cfg(not(unix))]
-fn span(from: Stamp, to: Stamp) -> Duration {
-    to - from
-}
 
 /// 当前**线程**的 CPU 时间（毫秒），`clock_gettime(CLOCK_THREAD_CPUTIME_ID)`。
 ///
-/// 线程级而非进程级：[`Stamp`] 上写了为什么。若将来还是遇到假红（余量：3.23× vs 4×，
-/// 约 20%），把 `long_flat_formulas_are_not_quadratic` 里的 `best_pair_of(7, …)` 提到
-/// 15 —— 同档负载实测最大 2.77×，代价约 +150 ms/次。
-#[cfg(unix)]
+/// 线程级而非进程级：[`Stamp`] 上写了为什么。
+///
+/// 余量（阈值 4×，都没触线）：7 样本/次最大 3.23×（提案 78 次采样：安静 10 + 48 忙线程
+/// 24 + 20 + 24）/ 2.79×（本 PR 复测 30 次）；把样本提到 15 则最大 2.77×（同档负载，
+/// 代价约 +150 ms/次）。若将来还是遇到假红，旋钮就是 `long_flat_formulas_are_not_quadratic`
+/// 里的 `best_pair_of(7, …)` → 15。
 fn cpu_ms() -> f64 {
     // 与 C 的 `struct timespec` 布局一致：两个 `c_long`（64 位平台上就是 i64，
     // 32 位也对；本仓只构建 aarch64 / x86_64）。
@@ -247,7 +242,7 @@ fn cpu_ms() -> f64 {
     #[cfg(target_vendor = "apple")]
     const CLOCK_THREAD_CPUTIME_ID: i32 = 16; // macOS / iOS
     #[cfg(target_os = "linux")]
-    const CLOCK_THREAD_CPUTIME_ID: i32 = 3; // Linux / Android
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 3; // Linux
     #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
     compile_error!("补上这个 unix 平台的 CLOCK_THREAD_CPUTIME_ID（见 <time.h>）");
 
@@ -266,12 +261,16 @@ fn cpu_ms() -> f64 {
     let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
     // 失败（−1）时不写 `Timespec` → 所有读数恒为 0 → 断言变成 `0 < 0 * 4` 而红，但文案是
     // 极具误导性的 `0ns -> 0ns (quadratic?)`。必须在读数之前先炸。
+    //
+    // 不去读 errno：`rc == -1` 只有两种可能（clock id 不认 → EINVAL、指针无效 → EFAULT），
+    // 两者都是上面的常量/栈帧写错了，没有运行期分支可诊断；`assert_eq!` 已经把 rc 打出来。
     assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
     ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 / 1e6
 }
 
-/// 采样 `samples` 次并返回**最小**耗时：本套件与别的测试二进制并行跑时，单次读数
-/// 会被调度与缓存噪声抬高——最小值是"最干净"的那次，毫秒级上界与耗时比值都该用它。
+/// 采样 `samples` 次并返回**最小**耗时：本套件与别的测试二进制并行跑时，单次读数仍会被
+/// CPU 时间算得进去的争用抬高（缓存 / 内存带宽 / 频率）——最小值是"最干净"的那次，
+/// 毫秒级上界与耗时比值都该用它。
 fn best_of(samples: usize, mut run: impl FnMut()) -> Duration {
     (0..samples)
         .map(|_| {
@@ -286,9 +285,8 @@ fn best_of(samples: usize, mut run: impl FnMut()) -> Duration {
 /// 采样 `samples` 次、每次里**背靠背**跑两个输入，返回两者之和最小的那一对。
 ///
 /// 比分别 [`best_of`] 更稳：两次独立采样可能落在不同的机器状态里（缓存压力 / 内存带宽 /
-/// 频率，被抢占与否只是其中一种），于是"大输入比小输入慢几倍"只反映谁赶上了什么。成对之后
-/// 两个值共享同一段状态，最小那一对是**两侧都最干净**的那次；各取最小也可能是不同状态的
-/// 两条（这正是本套件的比值断言在并行负载下假红的来源）。
+/// 频率），于是"大输入比小输入慢几倍"只反映谁赶上了什么。成对之后两个值共享同一段状态，
+/// 最小那一对是**两侧都最干净**的那次；各取最小也可能是不同状态的两条。
 fn best_pair_of(samples: usize, small: &str, large: &str) -> (Duration, Duration) {
     (0..samples)
         .map(|_| {
