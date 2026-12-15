@@ -33,7 +33,6 @@ from wing.event_bus import event_bus
 from wing.telemetry.errors import record_error
 from wing.telemetry.registry import registry
 from wing.wake import envelope
-from wing.wake.cycles import closes_cycle
 from wing.wake.model import (
     DEFAULT_ON_EVENTS,
     EVENT_ASK,
@@ -184,7 +183,7 @@ class WakeService:
         Args:
             cycle_guard: 仅 ``kind=session`` 合法。``True`` = 指向调用者自己的登记
                 （`wing run` 缺省 notify 或 `--notify-to` 点名自己），会闭环则拒绝
-                （判据原理见 ``cycles.py``）；指向别的会话不置位——明确意图不做防环。
+                （判据见 ``WakeStore.would_close_cycle``）；指向别的会话不置位——明确意图不做防环。
 
         Returns:
             :class:`CreatedWake`——``created=False`` 表示命中了一条已在武装的同源
@@ -654,15 +653,8 @@ class WakeService:
             raise LookupError(f"{field} {session_id!r} not found")
 
     def _reject_if_cyclic(self, *, source: str, target: str) -> None:
-        """指向自己的登记的防环：新边 ``source → target`` 会闭环则抛 :class:`WakeCycleError`。
-
-        图 = 所有 active 会话订阅（含 ask 常驻订阅，见 ``cycles.py``）。**不排除**
-        本进程 stalled 的触发器：stalled 只是「本进程不再投递」，库里那行仍是
-        active，重启即复活——防环是创建期的持久承诺，必须按持久图判（静息判据
-        排除 stalled 是另一回事：那是运行时事实，不排除会把树挂住）。
-        """
-        edges = self._store.active_session_edges()
-        if not closes_cycle(source, target, edges=edges):
+        """指向自己的登记闭环时抛 :class:`WakeCycleError`。"""
+        if not self._store.would_close_cycle(source=source, target=target):
             return
         _wake_cycles_rejected.inc()
         log.info(

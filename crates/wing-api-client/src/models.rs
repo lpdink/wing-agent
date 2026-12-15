@@ -1964,7 +1964,7 @@ pub struct WakeCreateRequest {
     /// 指向自己的登记的防环（仅 `kind=session` 合法）：`Some(true)` = `wing run`
     /// 目标为调用者自身（缺省 notify 或 `--notify-to` 点名自己），会闭环时网关回
     /// 409 `wake_cycle`；指向别的会话置 `None`。契约见网关 `protocol/wake.py`，
-    /// 判据原理见 `wing/wake/cycles.py`。
+    /// 判据见 `wing/wake/store.py` 的 `WakeStore.would_close_cycle`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cycle_guard: Option<bool>,
 }
