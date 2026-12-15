@@ -11,8 +11,7 @@
 - ``model`` / ``tool``：只有一边的度量可归因（工具行没有 model 列、模型行没有工具名），
   另一边恒为 0。
 
-``totals`` 始终汇总整个窗口的用量，因此消费方的
-TOTAL 行永远可对账；行和 ≠ totals 只发生在「不可归因」与「被截断」两种情形。
+``totals`` 汇总整个窗口的用量，也包含不可归因及被 ``limit`` 截断的用量。
 """
 
 from __future__ import annotations
@@ -180,8 +179,7 @@ def _rows(
         )
         rows = _key_rows(metrics, window, dimension)
         return _cut(_rank(rows, by_tokens=True), limit)
-    # `group_by` 已在 `usage_report` 里对 `GROUP_BY_VALUES` 校验过；走到这里说明有人加了
-    # 维度却忘了在这里分支——明确炸掉，而不是静默当成 `agent`。
+    # `origin` 在 usage_report 中同时取明细和总计。这里投影其余维度的明细。
     raise AssertionError(f"unhandled group_by: {group_by!r}")
 
 

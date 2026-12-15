@@ -256,7 +256,7 @@ class TestParity:
             assert rollup == live, (group_by, case)
 
     def test_store_level_reads_agree(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """``MetricsStore`` 的六个读方法（含 ``earliest_day``）两源逐值相同。"""
+        """``MetricsStore`` 的聚合结果和 ``earliest_day`` 在两源间逐值相同。"""
         _seed_mixed()
         window = Window(since=SINCE_DAY, until=TODAY)
         rollup_store = MetricsStore()
@@ -268,6 +268,7 @@ class TestParity:
                 "totals": store.totals(window),
                 "by_day": store.by_day(window),
                 "by_session": store.by_session(window),
+                "by_origin": store.by_origin(window),
                 "by_model": store.by_model(window),
                 "by_tool": store.by_tool(window),
                 "earliest_day": store.earliest_day(),

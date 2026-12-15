@@ -375,7 +375,7 @@ async def test_lineage_splits_me_and_agents(probe: Probe) -> None:
     assert scoped["rows"] == body["rows"]
     assert scoped["totals"] == body["totals"]
     assert scoped["truncated"] is False
-    assert me["sessions"] == agents["sessions"] == 1
+    assert [row["sessions"] for row in scoped["rows"]] == [1, 1]
     assert scoped["totals"]["sessions"] == 2
     for name in ADDITIVE:
         assert scoped["totals"][name] == me[name] + agents[name], name

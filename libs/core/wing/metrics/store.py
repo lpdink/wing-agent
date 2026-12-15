@@ -106,33 +106,18 @@ FROM ({_PER_SESSION}) b
 LEFT JOIN session_catalog cat ON cat.session_id = b.session_id
 """
 
-# 按会话去重并转整数后，分别累加高低位，避免 SQLite 的 64 位 SUM 中间溢出。
-_SUM_BITS = 32
-_SUM_MASK = (1 << _SUM_BITS) - 1
-_SPLIT_SUMS = ", ".join(
-    f"SUM(CAST({name} AS INTEGER) >> {_SUM_BITS}) AS high_{name}, "
-    f"SUM(CAST({name} AS INTEGER) & {_SUM_MASK}) AS {name}"
-    for name in MEASURE_FIELDS
+# 每个非 NULL 会话已经去重。归属保持原先逐会话转整数的口径，总计包含无会话 ID 的用量。
+_ORIGIN_SUMS = ", ".join(
+    f"SUM(CAST({name} AS INTEGER)) AS {name}" for name in MEASURE_FIELDS
 )
-_SUM_NAMES = ", ".join(f"high_{name}, {name}" for name in MEASURE_FIELDS)
-_DIRECT_COLUMNS = ", ".join(f"0, direct.{name}" for name in MEASURE_FIELDS)
-_MEASURE_TYPES = ", ".join(f"typeof({name})" for name in MEASURE_FIELDS)
-
-# 存量 REAL 度量沿用全窗直接求和，避免两级求和改变截断结果。
-# CROSS JOIN 让 SQLite 只在 has_real 为真时执行直接总计。
+_FULL_SUMS = ", ".join(f"SUM({name}) AS {name}" for name in MEASURE_FIELDS)
 _BY_ORIGIN = f"""
-WITH per_session AS ({_PER_SESSION}), window_totals AS (
-    SELECT {_SPLIT_SUMS}, COALESCE(MAX('real' IN ({_MEASURE_TYPES})), 0) AS has_real
-    FROM per_session
-)
-SELECT typeof(cat.parent_session_id) = 'text' AS is_agent, {_SPLIT_SUMS}
+WITH per_session AS ({_PER_SESSION})
+SELECT typeof(cat.parent_session_id) = 'text' AS is_agent, {_ORIGIN_SUMS}
 FROM per_session b LEFT JOIN session_catalog cat ON cat.session_id = b.session_id
 WHERE typeof(b.session_id) = 'text' GROUP BY 1
 UNION ALL
-SELECT NULL, {_SUM_NAMES} FROM window_totals WHERE has_real = 0
-UNION ALL
-SELECT NULL, {_DIRECT_COLUMNS}
-FROM window_totals CROSS JOIN ({_TOTALS}) direct WHERE has_real = 1
+SELECT NULL, {_FULL_SUMS} FROM per_session
 """
 
 #: 模型维度的**单行贡献**：只有 LLM 侧列（工具与用户消息行没有 model 列）。
@@ -495,13 +480,8 @@ class MetricsStore:
         """从同一读快照取出 ``(me, agents, totals)``。"""
         sql, params = self._sources(window).contributions
         buckets = {
-            row["is_agent"]: Measures(
-                **{
-                    name: (_count(row[f"high_{name}"]) << _SUM_BITS) + _count(row[name])
-                    for name in MEASURE_FIELDS
-                }
-            )
-            for row in self._rows(_BY_ORIGIN.format(contributions=sql), params * 2)
+            row["is_agent"]: _measures(row)
+            for row in self._rows(_BY_ORIGIN.format(contributions=sql), params)
         }
         zero = Measures()
         return buckets.get(0, zero), buckets.get(1, zero), buckets.get(None, zero)
