@@ -13,6 +13,7 @@ from wing.store.base import (
     MessageLog,
     SessionDirMissing,
     SessionStore,
+    UNREADABLE_HISTORY_ERRORS,
 )
 from wing.store.file import FileSessionStore
 from wing.store.memory import MemorySessionStore
@@ -29,6 +30,7 @@ from wing.store.names import validate_file_name, validate_media_id
 from wing.store.records import canonical_record
 
 __all__ = [
+    "UNREADABLE_HISTORY_ERRORS",
     "ArchivedSession",
     "FileRef",
     "HistoryWriteUncertain",

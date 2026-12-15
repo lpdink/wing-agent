@@ -1,19 +1,27 @@
-"""归档区（archive）的存储契约：``FileSessionStore`` 的移动 / 索引 / 重建。
+"""归档区（archive）的存储契约：``FileSessionStore`` 的移动 / 索引 / 重建 / 压缩。
 
-被守的语义（``SessionStore.archive / unarchive / list_archived``）：
+被守的语义（``SessionStore.archive / unarchive / list_archived /
+compress_archived``）：
 
 - 归档 = **纯 rename**：目录从 live 区移入 ``.archive/``，字节不变；
+- **冷存储压缩**（后台 job 调 ``compress_archived``）：归档区里仍是 plain 的
+  ``history.jsonl``（≥8 KB）被压成 ``history.jsonl.gz``；读路径透明认两种形态
+  （**plain 优先**），``unarchive`` 解压回原样——**解压后字节与压缩前逐字一致**；
+  中间文件叫 ``history.jsonl.tmp``，不在任何判据 / 读路径里；
 - 索引（``.archive/index.json``）是列表的唯一读取口；缺失 / 损坏 → 按归档目录
   重建（``archived_at`` 留空——重建不知道当时的时刻，不发明数字）；目录已消失
   的条目被剔除并自愈；
 - store 只守「状态机不允许的输入大声失败」：live / 归档双存在 → ``RuntimeError``，
   目录不存在 → ``FileNotFoundError``（幂等由会话层负责，不在这里静默吞）；
+- 坏 ``.gz`` 不静默也不打挂列表：归档读口记 ``archive_corrupt`` 并降级为无标题；
+  ``unarchive`` 解压不成就不动目录（不半恢复）；
 - ``.archive`` 是存储保留命名空间：不可寻址成会话、不进会话列表；
 - memory 后端不具备归档能力（``archivable=False``；方法未被实现）。
 """
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import shutil
@@ -70,6 +78,38 @@ def _index(store: FileSessionStore) -> list[dict]:
     )["sessions"]
 
 
+#: 大于压缩门槛（8 KB）的历史素材：更小的历史压了不省，会被跳过。
+_BIG_CONTENT = "x" * 9_000
+
+
+def _seed_large(
+    store: FileSessionStore, session_id: str, *, name: str | None = None
+) -> None:
+    """写一个 history ≥8 KB 的会话（压缩原语的素材）。"""
+    _seed(
+        store,
+        session_id,
+        name=name,
+        records=[
+            {"role": "user", "content": "hello", "uuid": "u1"},
+            {"role": "assistant", "content": _BIG_CONTENT, "uuid": "u2"},
+        ],
+    )
+
+
+def _archived_dir(root: Path, session_id: str) -> Path:
+    return root / ".archive" / session_id
+
+
+def _archived_history(root: Path, session_id: str) -> bytes:
+    """归档目录里的 history 字节（**形态无关**：plain 在就读 plain，否则解压 .gz）。"""
+    session_dir = _archived_dir(root, session_id)
+    plain = session_dir / "history.jsonl"
+    if plain.exists():
+        return plain.read_bytes()
+    return gzip.decompress((session_dir / "history.jsonl.gz").read_bytes())
+
+
 class TestArchiveRoundtrip:
     def test_archive_moves_dir_and_registers_index(
         self, root: Path, store: FileSessionStore
@@ -81,7 +121,7 @@ class TestArchiveRoundtrip:
         store.archive("s1")
 
         assert not (root / "s1").exists()
-        assert (root / ".archive" / "s1" / "history.jsonl").read_bytes() == before
+        assert _archived_history(root, "s1") == before
         assert store.is_archived("s1") is True
         assert store.resolve_archived_id("s1") == "s1"
 
@@ -520,6 +560,312 @@ class TestArchiveIndexRebuild:
         assert _index(store) == []
 
 
+class TestArchiveCompression:
+    """归档区的冷存储压缩：``compress_archived`` + 读侧两形态 + 恢复解压。"""
+
+    def test_compress_replaces_plain_with_gz_and_reads_the_same_records(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """压缩后盘上只剩 ``.gz``，``iter_all`` 的记录逐条与压缩前一致。"""
+        _seed_large(store, "s1", name="my session")
+        before = list(store.open_log("s1").iter_all())
+        store.archive("s1")
+
+        assert store.compress_archived() == 1
+
+        archived = _archived_dir(root, "s1")
+        assert not (archived / "history.jsonl").exists()
+        assert (archived / "history.jsonl.gz").exists()
+        assert not (archived / "history.jsonl.tmp").exists()
+        assert list(FileMessageLog(archived).iter_all()) == before
+        # 压缩 / 校验不改变 metadata 与索引。
+        metadata = store.load_archived_metadata("s1")
+        assert metadata is not None and metadata.session_name == "my session"
+        assert [e.id for e in store.list_archived()] == ["s1"]
+
+    def test_compress_skips_small_and_already_compressed(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """<8 KB 不压（压了不省）；已压缩是 no-op（幂等）。"""
+        _seed(store, "small")  # ~50 字节
+        _seed_large(store, "big")
+        store.archive("small")
+        store.archive("big")
+
+        assert store.compress_archived() == 1
+        assert (_archived_dir(root, "small") / "history.jsonl").exists()
+        assert not (_archived_dir(root, "small") / "history.jsonl.gz").exists()
+        assert (_archived_dir(root, "big") / "history.jsonl.gz").exists()
+
+        # 幂等：再跑一轮什么都不压。
+        assert store.compress_archived() == 0
+        assert store.compress_archived() == 0
+
+    def test_compress_respects_file_and_byte_budgets(
+        self, root: Path, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """预算先到先停：``limit`` 个文件 / 字节预算，剩下的下一轮继续。"""
+        for session_id in ("a", "b", "c"):
+            _seed_large(store, session_id)
+            store.archive(session_id)
+
+        assert store.compress_archived(limit=2) == 2
+        assert store.compress_archived(limit=2) == 1
+        assert store.compress_archived(limit=2) == 0
+        assert store.compress_archived(limit=0) == 0
+
+        # 字节预算：把预算设为 1 字节，一轮只能吃下第一个文件。
+        monkeypatch.setattr("wing.store.file._COMPRESS_BYTE_BUDGET", 1)
+        _seed_large(store, "d")
+        _seed_large(store, "e")
+        store.archive("d")
+        store.archive("e")
+        assert store.compress_archived(limit=10) == 1
+        assert store.compress_archived(limit=10) == 1
+        assert store.compress_archived(limit=10) == 0
+
+    def test_compress_is_noop_without_archive_dir(self, tmp_path: Path) -> None:
+        """没有归档区（没有归档过任何会话）→ 0，且不创造归档目录。"""
+        store = FileSessionStore(tmp_path / "fresh")
+        assert store.compress_archived() == 0
+        assert not (tmp_path / "fresh" / ".archive").exists()
+
+    def test_validation_failure_keeps_plain_untouched(
+        self, root: Path, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """校验不过（解压字节数不符 / 读不动）→ 只删 tmp，plain 原样保留。"""
+        import wing.store.file as file_store
+
+        _seed_large(store, "size-mismatch")
+        _seed_large(store, "unreadable")
+        store.archive("size-mismatch")
+        store.archive("unreadable")
+        real = file_store._decompressed_size
+
+        def _fake(path: Path) -> int:
+            if "size-mismatch" in str(path):
+                return 1  # 解压字节数对不上原始 plain 的 st_size
+            if "unreadable" in str(path):
+                raise EOFError("truncated gzip stream")
+            return real(path)
+
+        monkeypatch.setattr(file_store, "_decompressed_size", _fake)
+
+        assert store.compress_archived() == 0
+        for session_id in ("size-mismatch", "unreadable"):
+            archived = _archived_dir(root, session_id)
+            assert (archived / "history.jsonl").exists()
+            assert not (archived / "history.jsonl.gz").exists()
+            assert not (archived / "history.jsonl.tmp").exists()
+
+    def test_io_failure_on_one_session_does_not_stop_the_round(
+        self, root: Path, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """一条会话 I/O 失败（并发 unarchive / 写不动）→ 跳过它、其余照压。"""
+        import wing.store.file as file_store
+
+        for session_id in ("gone", "ok"):
+            _seed_large(store, session_id)
+            store.archive(session_id)
+        real = file_store._write_gzip
+
+        def _fake(target: Path, source: Path) -> None:
+            if "gone" in str(target):
+                raise FileNotFoundError("session dir vanished")
+            real(target, source)
+
+        monkeypatch.setattr(file_store, "_write_gzip", _fake)
+
+        assert store.compress_archived() == 1
+        assert (_archived_dir(root, "gone") / "history.jsonl").exists()
+        assert not (_archived_dir(root, "gone") / "history.jsonl.gz").exists()
+        assert (_archived_dir(root, "ok") / "history.jsonl.gz").exists()
+        # 下一轮再试 gone（目录还在的话照常压）。
+        assert store.compress_archived() == 0
+
+    def test_plain_wins_when_both_forms_exist(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """两形态并存（压缩中崩溃的窗口）→ 读 plain（它是唯一事实源）。"""
+        _seed(store, "s1")
+        before = [r for r in store.open_log("s1").iter_all()]
+        store.archive("s1")
+        archived = _archived_dir(root, "s1")
+        (archived / "history.jsonl.gz").write_bytes(
+            gzip.compress(b'{"role": "user", "content": "stale"}\n')
+        )
+
+        assert list(FileMessageLog(archived).iter_all()) == before
+
+    def test_tmp_file_is_not_session_content(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """``history.jsonl.tmp`` 不算内容：exists / 归档准入 / 读路径 / 收编都不认。"""
+        # live 区：只有 tmp 的目录不是会话。
+        store.claim_session_id("s2")
+        (root / "s2" / "history.jsonl.tmp").write_bytes(b'{"role": "user"}\n')
+        assert store.exists("s2") is False
+        assert store.has_archivable_content("s2") is False
+
+        # 归档区：只有 tmp 的目录不被收编、也不产出记录。
+        ghost = _archived_dir(root, "ghost")
+        ghost.mkdir(parents=True)
+        (ghost / "history.jsonl.tmp").write_bytes(b'{"role": "user"}\n')
+        assert store._has_session_content(ghost, SessionMetadata()) is False
+        assert store.list_archived() == []
+        assert list(FileMessageLog(ghost).iter_all()) == []
+
+    def test_exists_and_archivable_content_accept_gz(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """``exists`` / ``has_archivable_content`` 认 ``.gz``（第二个精确名字）。"""
+        session_dir = root / "s3"
+        session_dir.mkdir(parents=True)
+        (session_dir / "history.jsonl.gz").write_bytes(
+            gzip.compress(b'{"role": "user", "content": "hi"}\n')
+        )
+
+        assert store.exists("s3") is True
+        assert store.has_archivable_content("s3") is True
+        assert store.read_summary("s3") is not None
+
+    def test_archivable_content_accepts_compressed_archive_dir(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """归档索引重建的准入判据认压缩形态（无 metadata 的压缩归档仍可列出）。"""
+        _seed_large(store, "s1")
+        store.archive("s1")
+        assert store.compress_archived() == 1
+        (root / ".archive" / "index.json").unlink()
+
+        entries = store.list_archived()
+
+        assert [e.id for e in entries] == ["s1"]
+        assert entries[0].name == "hello"
+
+    def test_unarchive_restores_compressed_history_byte_for_byte(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """``.gz`` → unarchive：live 是 plain、逐字节一致，且能继续 append。"""
+        _seed_large(store, "s1", name="my session")
+        before = _history_bytes(root)
+        store.archive("s1")
+        assert store.compress_archived() == 1
+
+        store.unarchive("s1")
+
+        live = root / "s1"
+        assert (live / "history.jsonl").read_bytes() == before
+        assert not (live / "history.jsonl.gz").exists()
+        assert not (live / "history.jsonl.tmp").exists()
+        # 恢复后照常追加（live 区的尾部恢复契约不受影响）。
+        store.open_log("s1").append(
+            [{"role": "user", "content": "after", "uuid": "u3"}]
+        )
+        assert [r["content"] for r in store.open_log("s1").iter_all()][-1] == "after"
+
+    def test_unarchive_prefers_plain_and_cleans_leftovers(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """plain 与 ``.gz`` 与 ``.tmp`` 都在（崩溃残留）→ plain 胜出，顺手清垃圾。"""
+        _seed_large(store, "s1")
+        before = _history_bytes(root)
+        store.archive("s1")
+        archived = _archived_dir(root, "s1")
+        (archived / "history.jsonl.gz").write_bytes(
+            gzip.compress(b'{"role": "user", "content": "stale"}\n')
+        )
+        (archived / "history.jsonl.tmp").write_bytes(b"half written")
+
+        store.unarchive("s1")
+
+        live = root / "s1"
+        assert (live / "history.jsonl").read_bytes() == before
+        assert not (live / "history.jsonl.gz").exists()
+        assert not (live / "history.jsonl.tmp").exists()
+
+    def test_unarchive_cleans_job_tmp_left_in_archive(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """压缩 job 写到一半的 tmp 跟着目录搬进 live 区 → 顺手清掉（不留垃圾）。"""
+        _seed(store, "s1")
+        store.archive("s1")
+        (_archived_dir(root, "s1") / "history.jsonl.tmp").write_bytes(b"partial")
+
+        store.unarchive("s1")
+
+        assert (root / "s1" / "history.jsonl").exists()
+        assert not (root / "s1" / "history.jsonl.tmp").exists()
+
+    def test_unarchive_refuses_corrupt_gz_without_half_restore(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """坏 ``.gz`` → 不半恢复：目录留在归档区，live 区不出现，错误抛给调用方。"""
+        _seed_large(store, "s1", name="my session")
+        store.archive("s1")
+        archived = _archived_dir(root, "s1")
+        gz = archived / "history.jsonl.gz"
+        gz.write_bytes(gzip.compress((archived / "history.jsonl").read_bytes())[:20])
+        (archived / "history.jsonl").unlink()
+
+        with pytest.raises(OSError):
+            store.unarchive("s1")
+
+        assert store.is_archived("s1") is True
+        assert not (root / "s1").exists()
+        assert gz.exists()
+        assert not (archived / "history.jsonl").exists()
+        assert not (archived / "history.jsonl.tmp").exists()
+
+    def test_rebuild_after_full_compression_keeps_titles(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """全部压缩后删索引 → 重建的 name 与压缩前**逐条一致**（含标题回退）。"""
+        _seed_large(store, "s1")  # 无名：标题要走 .gz 的标题回退
+        _seed_large(store, "s2", name="Title Two")
+        store.archive("s1")
+        store.archive("s2")
+        before = {e.id: e.name for e in store.list_archived()}
+        assert before == {"s1": "hello", "s2": "Title Two"}
+
+        assert store.compress_archived() == 2
+        (root / ".archive" / "index.json").unlink()
+        after = {e.id: e.name for e in store.list_archived()}
+
+        assert after == before
+
+    def test_corrupt_gz_entry_does_not_break_the_listing(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """一条截断的 ``.gz`` 不影响其余条目（重建路径）：它降级为无标题。"""
+        _seed_large(store, "good")
+        _seed_large(store, "bad")
+        store.archive("good")
+        store.archive("bad")
+        assert store.compress_archived() == 2
+        gz = _archived_dir(root, "bad") / "history.jsonl.gz"
+        gz.write_bytes(gz.read_bytes()[:12])
+        (root / ".archive" / "index.json").unlink()
+
+        entries = {e.id: e.name for e in store.list_archived()}
+
+        assert entries == {"good": "hello", "bad": None}
+
+    def test_corrupt_gz_entry_does_not_break_the_adopt_path(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """索引还在、坏条目由收编路径被看见时同样不炸（含已有索引的列表）。"""
+        _seed(store, "s1", name="kept")
+        store.archive("s1")
+        bad = _archived_dir(root, "bad")
+        bad.mkdir(parents=True)
+        (bad / "history.jsonl.gz").write_bytes(gzip.compress(b'{"a": 1}\n')[:12])
+
+        entries = {e.id: e.name for e in store.list_archived()}
+
+        assert entries == {"s1": "kept", "bad": None}
+
+
 class TestMemoryStoreHasNoArchive:
     def test_capability_flag_and_methods(self) -> None:
         memory = MemorySessionStore()
@@ -532,6 +878,8 @@ class TestMemoryStoreHasNoArchive:
             memory.unarchive("s1")
         with pytest.raises(NotImplementedError):
             memory.list_archived()
+        # 冷存储压缩的默认实现是 no-op（memory 后端没有冷存储可压）。
+        assert memory.compress_archived() == 0
 
     def test_archived_session_model_roundtrip(self) -> None:
         """条目模型容忍未知字段（前向兼容：新版本写的索引旧版本能读）。"""
