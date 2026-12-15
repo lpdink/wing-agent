@@ -56,6 +56,7 @@ from wing.gateway.protocol import (
     UnsubscribeRequest,
     UpdateSessionRequest,
     UpdateSessionResponse,
+    disk_full_detail,
 )
 from wing.gateway.projection import build_session_branches, build_session_info
 from wing.gateway.routes._common import (
@@ -65,6 +66,7 @@ from wing.gateway.routes._common import (
     require_session,
     require_session_state,
 )
+from wing.common.fs import OutOfSpaceError
 from wing.common.utils import InvalidInputError, validate_session_id
 from wing.common.logger import log
 from wing.config import get_config
@@ -820,6 +822,12 @@ async def compact_session(
             raise HTTPException(status_code=409, detail=str(e))
         except RuntimeError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        except OutOfSpaceError as e:
+            # 压缩是**写链**操作（新增压缩节点 + 移动 tip）：磁盘写不进去时最先炸
+            # 的就是它。与其它写路径同口径 —— 507 disk_full，不是"可重试"的 500。
+            record_manual_compaction_failure()
+            log.error(f"compact failed (disk full): {e}")
+            raise HTTPException(status_code=507, detail=disk_full_detail(e))
         except Exception as e:
             record_manual_compaction_failure()
             log.error(f"compact failed: {e}")

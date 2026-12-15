@@ -280,6 +280,96 @@ class TestFileLogStreaming:
         log.append([{"content": "later"}])
         assert [r["content"] for r in log.iter_all()] == ["keep", "later"]
 
+    def test_out_of_space_when_creating_the_history_file_is_translated(
+        self, tmp_path, monkeypatch
+    ):
+        """建目录 / 建文件本身也会满盘（新会话的第一次追加）——同一次翻译。
+
+        这一步原来在 try 之外：ENOSPC 从 `open` 逃出去，网关回的还是纯文本 500。
+        """
+        import errno
+
+        from wing.common.fs import OutOfSpaceError
+        from wing.store.file import FileMessageLog
+
+        log = FileMessageLog(tmp_path / "session-dir")
+
+        def boom(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("wing.store.file.open", boom, raising=False)
+            with pytest.raises(OutOfSpaceError) as caught:
+                log.append([{"role": "user", "content": "x"}])
+
+        assert caught.value.filename == str(tmp_path / "session-dir" / "history.jsonl")
+        assert caught.value.errno == errno.ENOSPC
+        # 什么都没写进去：没有尾部边界要恢复。
+        assert not log.requires_recovery()
+
+    def test_full_disk_append_keeps_uncertain_outcome_but_names_the_cause(
+        self, tmp_path, monkeypatch
+    ):
+        """**真满盘**的那条路：flush 失败 → 回滚的 flush 再失败 → HistoryWriteUncertain。
+
+        与上一条（fsync 失败、回滚成功 → OutOfSpaceError/507）是两条不同的路：
+        满盘时 `_restore_tail` 第一行 `f.flush()` 必然再 ENOSPC，于是结论是
+        「写入结果未知」（盘上可能留了半批，要恢复——不发 507）。**盘满这个事实
+        不能丢**：消息里点名 errno 与目标路径，计数器也记（write_uncertain + no_space）。
+        """
+        import errno
+
+        import wing.store.file as file_module
+        from wing.store import HistoryWriteUncertain
+        from wing.store.file import FileMessageLog
+
+        log = FileMessageLog(tmp_path)
+        log.append([{"role": "user", "content": "keep"}])
+        hist = tmp_path / "history.jsonl"
+        real_open = open
+
+        class FullDisk:
+            """写满的盘上的 history 文件：write 照进缓冲，flush 恒 ENOSPC（重试也一样）。"""
+
+            def __init__(self, inner):
+                self._inner = inner
+
+            def write(self, data):
+                return self._inner.write(data)
+
+            def flush(self):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            def fileno(self):
+                return self._inner.fileno()
+
+            def tell(self):
+                return self._inner.tell()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                self._inner.close()
+                return False
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            handle = real_open(path, mode, *args, **kwargs)
+            if str(path).endswith("history.jsonl"):
+                return FullDisk(handle)
+            return handle
+
+        with monkeypatch.context() as patch:
+            patch.setattr(file_module, "open", fake_open, raising=False)
+            with pytest.raises(HistoryWriteUncertain) as caught:
+                log.append([{"role": "user", "content": "next"}])
+
+        message = str(caught.value)
+        assert "No space left on device" in message, message
+        assert str(hist) in message, message
+        # 「结果未知」的语义没变：尾部边界留着，读端只暴露已确认的前缀。
+        assert log.requires_recovery()
+
     def test_uncertain_append_limits_shared_reads_until_retry(
         self, tmp_path, monkeypatch
     ):

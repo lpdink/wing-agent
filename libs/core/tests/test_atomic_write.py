@@ -21,7 +21,12 @@ from pathlib import Path
 
 import pytest
 
-from wing.common.fs import OutOfSpaceError, atomic_write_bytes, atomic_write_text
+from wing.common.fs import (
+    OutOfSpaceError,
+    atomic_write_bytes,
+    atomic_write_text,
+    out_of_space_error,
+)
 from wing.store import FileSessionStore
 
 
@@ -159,6 +164,40 @@ class TestOutOfSpace:
         assert caught.value.filename == str(target)
         assert target.read_bytes() == b"original"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["blob.bin"]
+
+    def test_missing_parent_directory_out_of_space_is_translated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """建目录本身也会写满（新会话第一次落盘先建 `<root>/<sid>/`）。
+
+        这条路径不在原来的 try 里（逃出去就是纯文本 500），所以单独钉一次。
+        """
+        target = tmp_path / "sessions" / "sid-1" / "metadata.json"
+
+        def boom(self, *_args, **_kwargs):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(self))
+
+        monkeypatch.setattr(Path, "mkdir", boom)
+
+        with pytest.raises(OutOfSpaceError) as caught:
+            atomic_write_text(target, "x")
+
+        # 目标路径（不是 tmp 名：tmp 还没建出来）
+        assert caught.value.filename == str(target)
+        assert caught.value.errno == errno.ENOSPC
+        assert not target.parent.exists()
+
+    @pytest.mark.parametrize(
+        "raw", [OSError(errno.ENOSPC), OSError(errno.ENOSPC, None)], ids=str
+    )
+    def test_missing_errno_and_strerror_are_filled(self, tmp_path: Path, raw: OSError):
+        """`OSError(28)` 的 errno / strerror 都是 None（`OSError(28, None)` 只缺后者）——
+        原样进 detail 会变成 "[Errno None]" 或 "None 写不进去"。"""
+        exc = out_of_space_error(raw, tmp_path / "x.json")
+
+        assert exc.errno == errno.ENOSPC
+        assert exc.strerror == os.strerror(errno.ENOSPC)
+        assert exc.filename == str(tmp_path / "x.json")
 
     def test_other_oserror_is_not_translated(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

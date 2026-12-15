@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
+from wing.common.fs import OutOfSpaceError
+
 
 class ErrorResponse(BaseModel):
     """错误响应。"""
@@ -47,6 +49,20 @@ HTTP_ERROR_TYPES: dict[int, str] = {
     # 要有自己的码让调用方停手（Rust 侧 is_disk_full()）。
     507: "disk_full",
 }
+
+
+def disk_full_detail(exc: OutOfSpaceError) -> str:
+    """写不进去（507 ``disk_full``）的 ``detail``：哪个文件 + OS 文案 + 下一步。
+
+    ``filename`` 由 :func:`wing.common.fs.out_of_space_error` 钉成**目标**路径——
+    报 tmp 名等于让用户去看一个紧接着就被丢弃的文件。
+
+    四个出口共用这一份文案（app 的兜底 handler、``/api/settings/set``、
+    ``/api/session/compact``、WS 错误帧）：同一类失败在每个面上说同一句话。
+    """
+    reason = exc.strerror or "No space left on device"
+    where = exc.filename or "wing 数据目录"
+    return f"{where} 写不进去（{reason}）：磁盘已满或配额用尽，腾出空间后重试"
 
 
 def _ascii_safe(text: str) -> str:

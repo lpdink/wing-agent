@@ -11,6 +11,7 @@ WING_HOME 指到 tmp（config.yaml 写在那里），sessions 走 conftest 的�
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 from collections.abc import Generator, Iterator
 from pathlib import Path
@@ -21,6 +22,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from _support import gateway_auth_config
+from wing.common.fs import out_of_space_error
 from wing.config import ApiKeyEntry, Config, reset_config
 from wing.event import EVENT_TYPES, FACT_EVENTS, SettingsChangedEvent, wire_dump
 from wing.event_bus import event_bus
@@ -517,6 +519,35 @@ fleet:
             )
         assert resp.status_code == 500, resp.text
         assert resp.json()["error"] == "internal_error"
+        assert _sha256(config_path) == before
+
+    def test_set_out_of_space_is_507_disk_full(self, gateway):
+        """磁盘写不进去 → 507 + disk_full，不是被 `except OSError` 折成 500。
+
+        `config.yaml` / `.bak` 的原子写就在这条路上；`OutOfSpaceError` 是 `OSError`
+        子类，分支顺序错了这一类失败在设置面上仍然是无码的 500。
+        """
+        client, config_path, _ = gateway
+        before = _sha256(config_path)
+        values, fingerprint = _get_doc(client)
+        values["images"]["max_bytes"] = 33
+
+        def boom(path, *args, **kwargs):
+            raise out_of_space_error(
+                OSError(errno.ENOSPC, "No space left on device"), path
+            )
+
+        with patch("wing.runtime.atomic_write_text", side_effect=boom):
+            resp = client.post(
+                "/api/settings/set", json={"base": fingerprint, "document": values}
+            )
+
+        assert resp.status_code == 507, resp.text
+        body = resp.json()
+        assert body["error"] == "disk_full"
+        assert str(config_path) in body["detail"], body
+        assert "No space left on device" in body["detail"], body
+        # 写失败不落地：配置文件一个字节都没动。
         assert _sha256(config_path) == before
 
     def test_set_requires_document(self, gateway):

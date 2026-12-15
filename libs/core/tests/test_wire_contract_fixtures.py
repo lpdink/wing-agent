@@ -382,8 +382,8 @@ def aside_response_payload() -> dict[str, str]:
 def error_response_payload() -> dict[str, str]:
     """`error_response(507, …)` 的真实响应体（写满磁盘的 507 `error="disk_full"`）。
 
-    走的是**生产**的三段：`OutOfSpaceError.from_os_error`（翻译，filename 钉成目标
-    路径）→ `disk_full_detail`（gateway/app.py 的 detail 模板）→ `error_response`
+    走的是**生产**的三段：`out_of_space_error`（翻译，filename 钉成目标路径）→
+    `disk_full_detail`（507 的 detail 模板，四个出口共用）→ `error_response`
     （唯一出口，含 `HTTP_ERROR_TYPES[507]="disk_full"`）。响应体取 `JSONResponse.body`
     ——线上真发的那串字节，不是手抄的 JSON。
 
@@ -391,11 +391,10 @@ def error_response_payload() -> dict[str, str]:
     """
     import errno
 
-    from wing.common.fs import OutOfSpaceError
-    from wing.gateway.app import disk_full_detail
-    from wing.gateway.protocol import error_response
+    from wing.common.fs import out_of_space_error
+    from wing.gateway.protocol import disk_full_detail, error_response
 
-    exc = OutOfSpaceError.from_os_error(
+    exc = out_of_space_error(
         OSError(errno.ENOSPC, "No space left on device"), _DISK_FULL_PATH
     )
     response = error_response(507, disk_full_detail(exc))
