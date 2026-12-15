@@ -21,7 +21,13 @@ import pytest
 from _support import reset_event_bus
 
 from wing.db.database import Database
-from wing.event import AskEvent, AskSettledEvent, DoneEvent, TurnResultEvent
+from wing.event import (
+    AskEvent,
+    AskSettledEvent,
+    DoneEvent,
+    InterruptedEvent,
+    TurnResultEvent,
+)
 from wing.event_bus import event_bus
 from wing.wake import WakeCycleError, WakeService, WakeUnavailableError
 from wing.wake.model import (
@@ -144,6 +150,15 @@ def _ask(session_id: str = CHILD, **overrides: Any) -> AskEvent:
     }
     payload.update(overrides)
     return AskEvent.model_validate(payload)
+
+
+def _interrupted(session_id: str = CHILD, **overrides: Any) -> InterruptedEvent:
+    payload: dict[str, Any] = {
+        "session_id": session_id,
+        "dropped_request_ids": [],
+    }
+    payload.update(overrides)
+    return InterruptedEvent.model_validate(payload)
 
 
 def _session_trigger(service: WakeService, **overrides: Any):
@@ -642,6 +657,50 @@ class TestEventDispatch:
         # done 送达即终结：不再留 ask 空转
         assert service.list_triggers() == []
 
+    @pytest.mark.parametrize(
+        ("emitter", "dropped_request_ids"),
+        [("interrupt", []), ("template_switch", ["queued-req"])],
+        ids=["interrupt", "template_switch"],
+    )
+    @pytest.mark.asyncio
+    async def test_an_interrupted_settle_wakes_the_trigger(
+        self,
+        service: WakeService,
+        ports: FakePorts,
+        emitter: str,
+        dropped_request_ids: list[str],
+    ) -> None:
+        """中断是收口：它不发 `turn_result`，但会话随后就 idle、不会再自己动。
+
+        两个发射点（`wing interrupt` / 一轮进行中切模板）同一条路，不区分来源（见
+        `service.py` 的分支注释）；`dropped_request_ids` 只是两处各自的载荷形状 ——
+        空闲打断为空、切模板时旧 inbox 还压着输入 —— 判据只看事件类型。
+        """
+        _session_trigger(service)
+        service._on_event(_interrupted(dropped_request_ids=dropped_request_ids))
+        await _drain()
+
+        assert len(ports.delivered) == 1, emitter
+        content = ports.delivered[0][1]
+        assert "[wing] session" in content and "was interrupted" in content
+        assert "subtype=interrupted" in content
+        assert "finished" not in content
+        trigger = service.list_triggers(include_finished=True)[0]
+        assert (trigger.state, trigger.fire_count) == (STATE_DONE, 1)
+
+    @pytest.mark.asyncio
+    async def test_an_ask_only_trigger_is_not_woken_by_an_interrupt(
+        self, service: WakeService, ports: FakePorts
+    ) -> None:
+        """`--on ask` 只认提问：中断映射成 done，落不进这条订阅。"""
+        _session_trigger(service, on_events="ask")
+        service._on_event(_interrupted())
+        await _drain()
+
+        assert ports.delivered == []
+        trigger = service.list_triggers(include_finished=True)[0]
+        assert (trigger.state, trigger.fire_count) == (STATE_ACTIVE, 0)
+
     @pytest.mark.asyncio
     async def test_times_quota_counts_down(
         self, service: WakeService, ports: FakePorts
@@ -809,6 +868,26 @@ class TestSettledDone:
         ports.running.add(GRAND)
 
         service._on_event(_done())
+        await _drain()
+
+        assert ports.delivered == []
+        held = _trigger_of(service, CHILD)
+        assert (held.state, held.fire_count, held.remaining_done) == (
+            STATE_ACTIVE,
+            0,
+            1,
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_interrupted_settle_is_held_while_a_descendant_is_running(
+        self, service: WakeService, ports: FakePorts
+    ) -> None:
+        """静息判据不看事件类型：executor 还在跑 → 中断的收口一样押住、不扣配额。"""
+        _wake_edge(service, CHILD, PARENT)
+        _wake_edge(service, GRAND, CHILD)
+        ports.running.add(GRAND)
+
+        service._on_event(_interrupted())
         await _drain()
 
         assert ports.delivered == []

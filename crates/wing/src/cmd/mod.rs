@@ -534,7 +534,9 @@ pub enum Command {
     /// run again on its own — see below) or asks a question, MY session receives
     /// one ordinary user message — the built-in envelope carries the subtype, turn
     /// count, duration and the last reply (or the question plus the `tool_call_id`
-    /// to answer with). It is the non-blocking alternative to `wing wait`.
+    /// to answer with; an interrupted settle closes no `turn_result`, so its
+    /// envelope carries the subtype only). It is the non-blocking alternative to
+    /// `wing wait`.
     ///
     /// A `done` is held while that session still has work of its own: as long as
     /// sessions it spawned are running (or are themselves owed a wake-up) the

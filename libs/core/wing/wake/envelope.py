@@ -3,9 +3,10 @@
 投递到 target 的是一条**普通用户消息**：目标会话照常把它当输入处理（开着 TUI 的会话会把它渲染成
 用户消息，因为投递带了 ``request_id``）。信封只负责「一眼看懂发生了什么 + 下一条命令怎么拼」。
 
-三种形态：
+四种形态：
 
 - done：source 收口（任意 subtype）；
+- interrupted：source 被中断（不产 ``turn_result``，只有 subtype，没有 turns / 结果文本）；
 - ask：source 提问（带 ``tool_call_id``，回答必须定向回那一个 waiter）；
 - timer：定时唤醒（``prompt`` 原文 + 一行出处）。
 
@@ -54,6 +55,17 @@ def done_envelope(
         f"\n"
         f"Last message:\n"
         f"{body}\n"
+        f"\n"
+        f"Inspect:   wing tail {session_id}\n"
+        f'Continue:  wing run -r {session_id} -p "..."'
+    )
+
+
+def interrupted_envelope(*, session_id: str) -> str:
+    """source 被中断信封（中断不产 ``turn_result``：没有 turns / duration / 最后一条回复）。"""
+    return (
+        f"[wing] session {session_id} was interrupted "
+        f"(subtype=interrupted, it is idle and will not run again on its own)\n"
         f"\n"
         f"Inspect:   wing tail {session_id}\n"
         f'Continue:  wing run -r {session_id} -p "..."'

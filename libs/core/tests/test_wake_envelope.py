@@ -10,6 +10,7 @@ from wing.wake.envelope import (
     MESSAGE_LIMIT,
     ask_envelope,
     done_envelope,
+    interrupted_envelope,
     session_payload,
     timer_envelope,
     truncate,
@@ -93,6 +94,19 @@ class TestDoneEnvelope:
         body = text.split("Last message:\n")[1].split("\n\nInspect:")[0]
         assert len(body) == MESSAGE_LIMIT + 1  # 2000 正文 + 省略号
         assert body.endswith("…")
+
+
+class TestInterruptedEnvelope:
+    def test_exact_shape(self) -> None:
+        """中断不产 `turn_result`：信封只有 subtype，不编造 turns / duration / 最后一条回复。"""
+        text = interrupted_envelope(session_id="20260101-120000-abcd")
+        assert text == (
+            "[wing] session 20260101-120000-abcd was interrupted "
+            "(subtype=interrupted, it is idle and will not run again on its own)\n"
+            "\n"
+            "Inspect:   wing tail 20260101-120000-abcd\n"
+            'Continue:  wing run -r 20260101-120000-abcd -p "..."'
+        )
 
 
 class TestAskEnvelope:

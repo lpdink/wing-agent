@@ -4,7 +4,8 @@
 
   - **创建**：校验（可解析的 source / target、非自指、spec 与 times 的合法组合、
     指向自己的登记的防环 ``cycle_guard``）→ 落库 → 叫醒调度器；
-  - **触发**：事件驱动（``TurnResultEvent`` / ``AskEvent``，**同步 handler 只投递 task**）与时间驱动
+  - **触发**：事件驱动（``TurnResultEvent`` / ``InterruptedEvent`` / ``AskEvent``，**同步
+    handler 只投递 task**）与时间驱动
     （调度器到点调 :meth:`fire_timer`）；
   - **投递**：``ports.deliver``（新 ``request_id``，会话型带触发源 id）；失败一律 ``state=failed``
     + 一行 WARN，**异常绝不外溢**——唤醒失败永不影响 source 会话。
@@ -28,7 +29,7 @@ from typing import Callable
 
 from wing.common.logger import log
 from wing.db import Database
-from wing.event import AskEvent, TurnResultEvent, WingEvent
+from wing.event import AskEvent, InterruptedEvent, TurnResultEvent, WingEvent
 from wing.event_bus import event_bus
 from wing.telemetry.errors import record_error
 from wing.telemetry.registry import registry
@@ -459,6 +460,15 @@ class WakeService:
             return
         if isinstance(event, TurnResultEvent):
             kind = EVENT_DONE
+        elif isinstance(event, InterruptedEvent):
+            # 中断也是收口：它不发 turn_result（core.interrupt / shutdown 都不收口），但会话
+            # 随后就 idle、inbox 已清空 —— 与 done 同一条静息判据（quiescence.py）。
+            # 两个发射点都走这里，且都按 settle 处理（有意，不区分来源）：
+            #   ① runtime.interrupt_session（显式 `wing interrupt` / TUI 的 Esc）
+            #   ② Session.switch_template → old_agent.shutdown(notify=…)（一轮进行中切模板）
+            # 区分来源要给 InterruptedEvent 加字段 = 广播事件的协议变更（跨语言契约 fixture +
+            # Rust 镜像），代价远大于收益；dropped_request_ids 也区分不了（两处都会带）。
+            kind = EVENT_DONE
         elif isinstance(event, AskEvent):
             # 结算是另一支类型（`AskSettledEvent`），不落到这里。
             kind = EVENT_ASK
@@ -506,7 +516,11 @@ class WakeService:
     ) -> None:
         if not trigger.active:
             return
-        if kind == EVENT_DONE:
+        if kind == EVENT_DONE and isinstance(event, InterruptedEvent):
+            envelope_text = envelope.interrupted_envelope(
+                session_id=trigger.source_session_id or "",
+            )
+        elif kind == EVENT_DONE:
             assert isinstance(event, TurnResultEvent)
             envelope_text = envelope.done_envelope(
                 session_id=trigger.source_session_id or "",

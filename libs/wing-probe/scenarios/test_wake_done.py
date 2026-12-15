@@ -9,6 +9,9 @@
 - 投递带 `request_id`（父会话把它当普通用户消息渲染并据此关联排队态）；
 - done 送达后 done 配额归零 → 触发器 `state=done`（整条终结，不再留 ask 空转）。
 
+中断也是收口：`interrupted` 不发 `turn_result`，但那个会话随后就 idle、不会再自己动 ——
+父会话照收一封 interrupted 信封（`test_interrupt_wakes_the_parent`）。
+
 父会话真跑一轮（它是真会话，唤醒消息进 inbox 后照常驱动模型）——断言锚在事件 + 落盘链 +
 `/api/wake/list` 三个面。
 """
@@ -66,14 +69,6 @@ async def _wait_status(probe: Probe, session_id: str, expected: str) -> None:
     raise AssertionError(
         f"session {session_id} stayed {observed!r}, expected {expected!r}"
     )
-
-
-async def _wake_row(probe: Probe, wake_id: int) -> dict[str, Any]:
-    payload = await probe.driver_required.http.list_wakes(all=True)
-    for wake in payload["wakes"]:
-        if wake["id"] == wake_id:
-            return wake
-    raise AssertionError(f"wake #{wake_id} disappeared: {payload['wakes']}")
 
 
 async def _wait_history(
@@ -309,8 +304,13 @@ INTERRUPT_TEXT = (
 @pytest.mark.probe_env(models=[INTERRUPT_CHILD_MODEL, INTERRUPT_PARENT_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_interrupt_does_not_wake_the_parent(probe: Probe) -> None:
-    """source 被 interrupt 不触发唤醒（中断不发射 `turn_result`，既有口径）。"""
+async def test_interrupt_wakes_the_parent(probe: Probe) -> None:
+    """中断也是收口：中断不发射 `turn_result`，但会话随后就 idle、不会再自己动。
+
+    与 done 同一条静息判据（`wake/quiescence.py`）：父会话收到一封 interrupted 信封、
+    配额用完即终结。上一版 `test_interrupt_does_not_wake_the_parent`（#243 的实现形状）
+    钉的是反面的行为，被这一条取代。
+    """
     probe.register(
         INTERRUPT_CHILD_MODEL,
         Turn.of(text=INTERRUPT_TEXT, chunk=4, delay=0.05),
@@ -336,14 +336,13 @@ async def test_interrupt_does_not_wake_the_parent(probe: Probe) -> None:
     assert (await child.interrupt()).get("ok") is True
     await child.watch.expect("interrupted", within=15)
 
-    # 给误投递一个窗口，然后确认父会话什么也没收到、触发器还在武装
-    await asyncio.sleep(1.0)
-    wake_messages = [
-        message
-        for message in probe.history(parent.session_id).messages()
-        if message["role"] == "user"
-        and "[wing] session" in (message.get("content") or "")
-    ]
-    assert wake_messages == [], wake_messages
-    row = await _wake_row(probe, wake["id"])
-    assert (row["state"], row["fire_count"]) == ("active", 0), row
+    # 中断 = 收口：父会话收到一封 interrupted 信封（不是 done 的 "finished"）
+    message = await _wait_history(probe, parent.session_id, "[wing] session", within=25)
+    assert f"[wing] session {child.session_id} was interrupted" in message, message
+    assert "subtype=interrupted" in message, message
+    assert "finished" not in message, message
+
+    row = await _wait_wake(probe, wake["id"], state="done")
+    assert row["fire_count"] == 1, row
+    # done 送达即终结：默认列表（只看 active）里它已经消失
+    assert (await probe.driver_required.http.list_wakes())["wakes"] == []
