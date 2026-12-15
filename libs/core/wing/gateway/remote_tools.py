@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from wing.common.logger import log
@@ -30,12 +31,22 @@ from wing.tool_registry import tool_registry
 from .protocol import RemoteToolSpec, ToolCallRequest
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingCall:
+    future: asyncio.Future[str]
+    deadline: float
+
+
+class _RemoteToolAborted(ToolError):
+    """The gateway disconnected the host while this call was in flight."""
+
+
 class RemoteToolManager:
     """远程工具连接与调用管理器（Gateway 持有单例）。
 
     内部索引：
       - _clients:         client_id → WebSocket
-      - _pending:         call_id → Future[str]（全局，resolve 据此 O(1) 寻址）
+      - _pending:         call_id → _PendingCall（全局，resolve 据此 O(1) 寻址）
       - _client_calls:    client_id → set[call_id]（断连批量 fail + 归属校验）
       - _send_locks:      client_id → Lock（串行化对同一 WS 的并发写）
       - _receives_events: client_id → bool（tool_runtime 为 False，不收事件）
@@ -46,7 +57,7 @@ class RemoteToolManager:
         # 便于热重载；测试可注入固定值。
         self._timeout = timeout
         self._clients: dict[str, Any] = {}
-        self._pending: dict[str, asyncio.Future[str]] = {}
+        self._pending: dict[str, _PendingCall] = {}
         self._client_calls: dict[str, set[str]] = {}
         self._send_locks: dict[str, asyncio.Lock] = {}
         self._receives_events: dict[str, bool] = {}
@@ -157,20 +168,23 @@ class RemoteToolManager:
         call_id = uuid.uuid4().hex
         request = ToolCallRequest(call_id=call_id, name=tool_name, arguments=arguments)
         future: asyncio.Future[str] = loop.create_future()
-        self._pending[call_id] = future
+        self._pending[call_id] = _PendingCall(future, deadline)
         self._client_calls[client_id].add(call_id)
 
+        sent = False
         try:
             async with asyncio.timeout_at(deadline):
                 async with self._send_locks[client_id]:
                     if future.done():
                         return future.result()
+                    # An idle lock and serialization can both run without yielding to the timer.
+                    if loop.time() >= deadline:
+                        raise TimeoutError
                     try:
                         payload = request.model_dump_json()
-                        # Taking an idle lock and serializing may never yield to the timer.
-                        expired = loop.time() >= deadline
-                        if not expired:
+                        if loop.time() < deadline:
                             await ws.send_text(payload)
+                            sent = True
                     except Exception as e:
                         if future.done():
                             return future.result()
@@ -178,10 +192,14 @@ class RemoteToolManager:
                         raise ToolError(
                             f"remote tool '{tool_name}' failed to dispatch: connection error: {e}"
                         ) from e
-                    if expired:
+                    if not sent:
                         raise TimeoutError
                 return await future
         except TimeoutError:
+            # A timely reply or an already settled disconnect can win the timer race.
+            if future.done() and not future.cancelled():
+                if sent or isinstance(future.exception(), _RemoteToolAborted):
+                    return future.result()
             record_error("tool", "remote_timeout")
             raise ToolError(
                 f"remote tool '{tool_name}' timed out after {timeout:.0f}s"
@@ -209,12 +227,17 @@ class RemoteToolManager:
         calls = self._client_calls.get(client_id)
         if calls is None or call_id not in calls:
             return False
-        # 通过归属校验后即从 calls 清除，保持两个索引一致——即使 future 已
-        # done/缺失（早退路径）也不留残留 call_id。
-        calls.discard(call_id)
-        future = self._pending.pop(call_id, None)
-        if future is None or future.done():
+        pending = self._pending.get(call_id)
+        if (
+            pending is not None
+            and asyncio.get_running_loop().time() >= pending.deadline
+        ):
             return False
+        calls.discard(call_id)
+        self._pending.pop(call_id, None)
+        if pending is None or pending.future.done():
+            return False
+        future = pending.future
         if is_error:
             future.set_exception(ToolError(result or "remote tool error"))
         else:
@@ -240,9 +263,11 @@ class RemoteToolManager:
         """
         call_ids = list(self._client_calls.pop(client_id, set()))
         for call_id in call_ids:
-            future = self._pending.pop(call_id, None)
-            if future is not None and not future.done():
-                future.set_exception(ToolError(f"remote tool call aborted: {reason}"))
+            pending = self._pending.pop(call_id, None)
+            if pending is not None and not pending.future.done():
+                pending.future.set_exception(
+                    _RemoteToolAborted(f"remote tool call aborted: {reason}")
+                )
         self._clients.pop(client_id, None)
         self._send_locks.pop(client_id, None)
         self._receives_events.pop(client_id, None)

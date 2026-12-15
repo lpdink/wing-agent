@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from wing.gateway.protocol import RemoteToolSpec
+from wing.gateway.protocol import RemoteToolSpec, ToolCallRequest
 from wing.gateway.remote_tools import RemoteToolManager
 from wing.schema import ToolError
 from wing.tool_registry import tool_registry
@@ -132,16 +132,18 @@ async def test_dispatch_error_result_raises_tool_error(manager: RemoteToolManage
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    ("phase", "cancel"),
+    ("phase", "outcome"),
     [
-        ("queued", False),
-        ("queued", True),
-        ("sending", False),
-        ("sending", True),
-        ("reply", False),
+        ("queued", "timeout"),
+        ("queued", "cancelled"),
+        ("queued", "aborted"),
+        ("sending", "timeout"),
+        ("sending", "cancelled"),
+        ("sending", "aborted"),
+        ("reply", "timeout"),
     ],
 )
-async def test_dispatch_cleans_up_in_each_phase(manager, monkeypatch, phase, cancel):
+async def test_dispatch_cleans_up_in_each_phase(manager, monkeypatch, phase, outcome):
     loop = asyncio.get_running_loop()
     now = loop.time()
     monkeypatch.setattr(loop, "time", lambda: now)
@@ -164,8 +166,8 @@ async def test_dispatch_cleans_up_in_each_phase(manager, monkeypatch, phase, can
     task = asyncio.create_task(manager._dispatch(HOST, "Read", {}))
     await asyncio.sleep(0)  # Dispatch runs up to its first suspension.
     (call_id,) = manager._client_calls[HOST]
-    future = manager._pending[call_id]
-    assert sending.is_set() is not queued
+    future = manager._pending[call_id].future
+    assert sending.is_set() == (not queued)
     assert lock.locked()
     if phase == "reply":
         now += 4
@@ -175,18 +177,23 @@ async def test_dispatch_cleans_up_in_each_phase(manager, monkeypatch, phase, can
         assert not lock.locked()
         assert not task.done()
 
-    if cancel:
+    if outcome == "cancelled":
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
     else:
+        if outcome == "aborted":
+            manager.fail_client(HOST, "connection closed")
+            message = "aborted: connection closed"
+        else:
+            message = "timed out after 5s"
         now += 1 if phase == "reply" else 5
-        with pytest.raises(ToolError, match="timed out after 5s"):
+        with pytest.raises(ToolError, match=message):
             await task
 
     assert not manager._pending
-    assert not manager._client_calls[HOST]
-    assert future.cancelled()
+    assert not manager._client_calls.get(HOST)
+    assert future.cancelled() == (outcome != "aborted")
     assert not manager.resolve_result(HOST, call_id, "late", False)
     assert lock.locked() is queued
     if queued:
@@ -202,8 +209,56 @@ async def test_dispatch_with_exhausted_budget_skips_send(manager, timeout):
     ws = FakeWS()
     manager.attach(HOST, ws)
     with pytest.raises(ToolError, match="timed out"):
+        await manager._dispatch(HOST, "Read", {"path": object()})
+    assert not ws.sent
+    assert not manager._pending
+    assert not manager._client_calls[HOST]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_checks_deadline_after_serialization(manager, monkeypatch):
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+    dump = ToolCallRequest.model_dump_json
+
+    def serialize(request):
+        nonlocal now
+        now += 5
+        return dump(request)
+
+    monkeypatch.setattr(ToolCallRequest, "model_dump_json", serialize)
+    ws = FakeWS()
+    manager.attach(HOST, ws)
+    with pytest.raises(ToolError, match="timed out after 5s"):
         await manager._dispatch(HOST, "Read", {})
     assert not ws.sent
+    assert not manager._pending
+    assert not manager._client_calls[HOST]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("on_time", [False, True])
+async def test_dispatch_checks_deadline_on_receipt(manager, monkeypatch, on_time):
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+    ws = FakeWS()
+    manager.attach(HOST, ws)
+    task = asyncio.create_task(manager._dispatch(HOST, "Read", {}))
+    await asyncio.sleep(0)
+    call_id = ws.last_call_id()
+
+    # Resolve within this event-loop step, before the deadline timer gets to run.
+    now += 4 if on_time else 5
+    assert manager.resolve_result(HOST, call_id, "reply", False) is on_time
+    if on_time:
+        now += 1
+        assert await task == "reply"
+    else:
+        with pytest.raises(ToolError, match="timed out after 5s"):
+            await task
     assert not manager._pending
     assert not manager._client_calls[HOST]
 
