@@ -122,9 +122,9 @@ fn status_payload() -> String {
 
 /// `SessionStatusResponse` 整值 round-trip（lightweight status probe）。
 ///
-/// 三个字段都带 `#[serde(default)]`：Python 侧改名 / 改类型会让它们**静默**落回缺省值
-/// （`status` 变空串 → `wing wait` 永远读不到 `idle`，空转到 `--timeout`），Rust 侧
-/// 仍然全绿。所以既要逐字段断言非默认值，也要整值 round-trip 钉住键集。
+/// `last_turn_*` 是 `Option`（缺省 = `None`，语义合法），`status` 是必填——这份
+/// fixture 的每个值都取非默认值：`status` 一旦被改名 / 改类型，Rust 侧解码就红
+/// （而不是静默空转），而 `last_turn_*` 的改名只会静默变 `None`，所以逐个断言。
 #[test]
 fn session_status_response_round_trips_the_real_gateway_body() {
     let raw = status_payload();
