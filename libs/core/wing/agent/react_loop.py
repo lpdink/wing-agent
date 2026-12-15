@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -25,7 +26,14 @@ from wing.common.with_retry import with_retry
 from wing.config import get_config
 from wing.hooks import hooks
 from wing.request_context import reset_request_context, set_request_context
-from wing.schema import ContentBlock, LLMRetryStage, LLMUsage, Message, usage_wire
+from wing.schema import (
+    ContentBlock,
+    LLMRetryStage,
+    LLMUsage,
+    Message,
+    ToolUseBlock,
+    usage_wire,
+)
 from wing.schema.cache import PURPOSE_MAIN
 from wing.store import HistoryWriteUncertain
 
@@ -84,6 +92,13 @@ class _TurnAccumulator:
 
     def usage_dict(self) -> dict[str, int]:
         return usage_wire(self.usage)
+
+
+def _invalid_tool_call_ids(blocks: list[ContentBlock] | None) -> set[str]:
+    counts = Counter(
+        block.id for block in blocks or [] if isinstance(block, ToolUseBlock)
+    )
+    return {call_id for call_id, count in counts.items() if not call_id or count > 1}
 
 
 def merged_origin(users: list[Message]) -> str | None:
@@ -365,6 +380,14 @@ class ReActLoop:
 
         assistant_msg = await self._call_llm_validated(ctx, model=model)
 
+        invalid_ids = _invalid_tool_call_ids(assistant_msg.content_blocks)
+        if invalid_ids:
+            ctx.record_usage(assistant_msg.usage)
+            reason = (
+                "empty tool_call_id" if "" in invalid_ids else "duplicate tool_call_id"
+            )
+            raise ValueError(f"{reason}：本批工具均未执行")
+
         assistant_msg.stamp()
         self._sink.assistant_turn(assistant_msg, model)
 
@@ -626,7 +649,16 @@ class ReActLoop:
                     # ——两者可能漂移（方向：账本多）。
         except asyncio.CancelledError:
             # 中断补提交：快照当前 accumulator（与 resume 未提交投影同源）。
-            partial_blocks = provider.snapshot_blocks(self._current_acc)
+            partial_blocks = provider.snapshot_blocks(self._current_acc) or []
+            invalid_ids = _invalid_tool_call_ids(partial_blocks)
+            if invalid_ids:
+                log.warning("中断补写已丢弃 ID 为空或重复的工具调用")
+                partial_blocks = [
+                    block
+                    for block in partial_blocks
+                    if not isinstance(block, ToolUseBlock)
+                    or block.id not in invalid_ids
+                ]
             if partial_blocks:
                 partial_msg = Message(
                     role="assistant",

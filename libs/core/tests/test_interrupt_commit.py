@@ -434,6 +434,70 @@ class TestInterruptDuringStreaming:
         await agent.shutdown()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("keep_valid_blocks", [True, False], ids=["mixed", "empty"])
+    async def test_interrupt_filters_unpairable_calls(
+        self, runtime, monkeypatch, keep_valid_blocks
+    ):
+        session = runtime.create_session()
+        agent = session.agent
+        streaming = asyncio.Event()
+        invalid = [
+            ToolUseBlock(id="same", name="Bash", input={"command": "first"}),
+            ToolUseBlock(id="", name="Bash", input={}),
+            ToolUseBlock(id="same", name="Bash", input={"command": "second"}),
+        ]
+        retained = [
+            ThinkingBlock(thinking="partial thought"),
+            ToolUseBlock(id="unique-1", name="Bash", input={}),
+            TextBlock(text="partial text"),
+            ToolUseBlock(id="unique-2", name="Bash", input={}),
+        ]
+        snapshot = (
+            [invalid[0], *retained, *invalid[1:]] if keep_valid_blocks else invalid
+        )
+
+        async def _blocking_generate(*args: Any, **kwargs: Any):
+            streaming.set()
+            await asyncio.Event().wait()
+            yield LLMResponse(content="never")  # pragma: no cover
+
+        monkeypatch.setattr(agent.model_provider, "generate", _blocking_generate)
+        monkeypatch.setattr(
+            agent.model_provider, "snapshot_blocks", lambda acc: snapshot
+        )
+        events: list[Any] = []
+        event_bus.subscribe(events.append)
+
+        _start_turn(agent)
+        await wait_until_async(streaming.is_set)
+        await agent.interrupt()
+
+        chain = agent.context_manager.get_context_window()
+        expected_ids = ["unique-1", "unique-2"] if keep_valid_blocks else []
+        expected_roles = (
+            ["user", "assistant", "tool", "tool"] if keep_valid_blocks else ["user"]
+        )
+        assert [m.role for m in chain] == expected_roles
+        if keep_valid_blocks:
+            assert chain[1].content_blocks == retained
+            assert chain[1].stop_reason == "interrupted"
+        assert [(m.tool_call_id, m.content, m.tool_success) for m in chain[2:]] == [
+            (call_id, _INTERRUPTED_RESULT, False) for call_id in expected_ids
+        ]
+        assert [
+            (e.tool_call_id, e.tool_result, e.tool_success)
+            for e in events
+            if isinstance(e, ToolCallResultEvent)
+        ] == [(call_id, _INTERRUPTED_RESULT, False) for call_id in expected_ids]
+        assert [
+            (e.tool_use_id, e.content, e.is_error)
+            for e in events
+            if isinstance(e, ToolResultTurnEvent)
+        ] == [(call_id, _INTERRUPTED_RESULT, True) for call_id in expected_ids]
+        assert agent._loop.current_acc is None
+        await agent.shutdown()
+
+    @pytest.mark.asyncio
     async def test_interrupt_with_no_partial_content_commits_nothing(
         self, runtime, monkeypatch
     ):

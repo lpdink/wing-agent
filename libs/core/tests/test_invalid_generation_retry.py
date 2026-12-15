@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 from wing.agent.event_sink import AgentEventSink
-from wing.agent.react_loop import InvalidGenerationError, ReActLoop
+from wing.agent.react_loop import InvalidGenerationError, ReActLoop, _TurnAccumulator
 from wing.event import NoticeEvent
 from wing.event_bus import event_bus
 from wing.provider.base import PendingToolView, RequestOptions, StreamAccumulator
@@ -321,6 +321,41 @@ class TestInvalidGenerationRetry:
             for u in ctx.usage_calls
             if u
         ] == [(11, 5, 3)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("call_ids", "reason"),
+        [([""], "empty tool_call_id"), (["t1", "t1"], "duplicate tool_call_id")],
+    )
+    async def test_invalid_call_ids_fail_outside_generation_retry(
+        self, call_ids, reason
+    ):
+        usage = LLMUsage(prompt_tokens=11, completion_tokens=5, cached_tokens=3)
+        provider = _FakeProvider(
+            [
+                _attempt(
+                    [
+                        LLMResponse(
+                            content_blocks=[
+                                ToolUseBlock(id=call_id, name="Bash", input={})
+                                for call_id in call_ids
+                            ],
+                            usage=usage,
+                        )
+                    ]
+                )
+            ]
+        )
+        cm = _FakeCM()
+        loop = _make_loop(cm, provider)
+        ctx = _TurnAccumulator()
+
+        with pytest.raises(ValueError, match=reason):
+            await loop._llm_turn(ctx)
+
+        assert provider.calls == 1
+        assert cm.added == []
+        assert ctx.usage == usage
 
     @pytest.mark.asyncio
     async def test_exhausted_retries_raise(self):
