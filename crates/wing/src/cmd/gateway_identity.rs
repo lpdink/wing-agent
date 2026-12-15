@@ -31,6 +31,12 @@
 //! `ensure_gateway`) and its settings-panel restart (`app/settings.rs` posts
 //! `/api/shutdown` directly).
 //!
+//! What this is **not**: an authentication boundary. `home` is a string any
+//! process that answers `/api/health` on that port can claim, and nothing binds
+//! the answer to the process that later receives the request. The judge stops a
+//! CLI from **claiming the wrong profile** (the default port is shared); it does
+//! not stop a hostile local process from impersonating one.
+//!
 //! Known asymmetry of the two sides' path rules: Python expands `~user`
 //! (`Path.expanduser()`), `util::wing_home` does not (no `getpwnam` in `std`).
 //! `WING_HOME=~other/wing` therefore reads as an absolute path on the gateway
@@ -58,13 +64,13 @@ pub struct ForeignGateway {
 
 impl ForeignGateway {
     /// The refusal line `ensure_gateway` / `start` / `stop` / `reload` share:
-    /// both homes, plus the way out (a free port — in the config, or on the
-    /// command line: `wing start --port`).
+    /// both homes, plus the way out — the config file, because that is the only
+    /// place the CLI reads the endpoint from (`--port` on `start` / `restart` /
+    /// `tui` is a one-off the rest of the commands would not find).
     pub fn refusal(&self) -> String {
         format!(
             "the gateway at {} belongs to WING_HOME {}, not {} — refusing \
-             (set gateway.port in {}/core/config.yaml, or start this home's gateway on a \
-             free port with `wing start --port <port>`)",
+             (set gateway.port in {}/core/config.yaml)",
             self.endpoint,
             escaped(&self.reported),
             self.local,
@@ -197,11 +203,14 @@ pub fn ensure_own(health: &HealthResponse, host: &str, port: u16) -> anyhow::Res
 /// Do the two paths name the same directory?
 ///
 /// Canonicalized first (`/tmp/x` and `/private/tmp/x` are one directory on
-/// macOS; `..` and trailing slashes are spelling), then — when either side
+/// macOS; `..`, `.` and trailing slashes are spelling), then — when either side
 /// cannot be resolved on disk, since the gateway's home need not exist on this
 /// machine — compared as absolute paths, so a relative `$WING_HOME=./x` still
-/// equals the absolute path the gateway reported. Never panics, and never
-/// resolves a relative *gateway* path (that one never reaches here).
+/// equals the absolute path the gateway reported. That fallback only makes the
+/// paths absolute (and drops `.` components): it cannot collapse `..` across a
+/// symlink it never resolved, so `WING_HOME=/a/b/../c` on a missing directory
+/// reads as a different path — a refusal, never a false claim. Never panics,
+/// and never resolves a relative *gateway* path (that one never reaches here).
 fn same_home(reported: &Path, local: &Path) -> bool {
     if let (Ok(gateway), Ok(mine)) = (
         std::fs::canonicalize(reported),
