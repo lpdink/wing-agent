@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -15,6 +18,85 @@ from wing.store import (
     SessionStore,
 )
 from wing.store.records import IMAGE_ONLY_TITLE
+
+
+class _CountingRaw(io.FileIO):
+    """raw 层计数：``write`` 每被调用一次 = 一次 write 系统调用。
+
+    数 buffered 层（``BufferedWriter.write`` 被调几次）对「一批到底提交了几次」
+    不敏感——逐条写 400 次、一批一次写 1 次，看着红绿分明，但一个把 8 KB 拆成
+    两段提交的写法同样能糊过去。数 raw 层量的才是盘上真发生的事。
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.writes = 0
+
+    def write(self, data) -> int:
+        self.writes += 1
+        return super().write(data)
+
+
+class _CrashingRaw(io.FileIO):
+    """第 N 次 raw write 上「进程被杀」——sticky：死了之后一次都不再写。
+
+    sticky 是照 SIGKILL 来的：真实进程死后不会再有 ``with`` 退出时 ``close()``
+    的 flush 补写，一次性注入会多算一块落盘、把「丢了多少」估乐观。
+
+    ``SystemExit`` 绕开 ``except OSError`` 的回滚分支——SIGKILL 不会跑回滚。
+    """
+
+    def __init__(self, *args, crash_at: int, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.crash_at = crash_at
+        self.writes = 0
+        self.dead = False
+
+    def write(self, data) -> int:
+        if self.dead:
+            raise SystemExit("dead: no more writes")
+        self.writes += 1
+        if self.writes == self.crash_at:
+            self.dead = True
+            raise SystemExit("killed mid-batch")
+        return super().write(data)
+
+
+def _patch_open(monkeypatch, raw_factory) -> dict[str, Any]:
+    """把 ``wing.store.file.open`` 换成返回 ``BufferedWriter(<raw>)`` 的工厂。
+
+    注入点在 raw 层（``BufferedWriter`` 底下），``append`` 里的 ``open(hist, "ab")``
+    走的是模块全局名——与 ENOSPC 那几条测试同一手法。
+    """
+    import wing.store.file as file_module
+
+    real_open = open
+    captured: dict[str, Any] = {}
+
+    def fake_open(path, mode="r", *args, **kwargs):
+        if str(path).endswith("history.jsonl") and "a" in mode:
+            raw = raw_factory(str(path), mode)
+            captured["raw"] = raw
+            return io.BufferedWriter(raw)
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(file_module, "open", fake_open, raising=False)
+    return captured
+
+
+def _chained_records(n: int) -> list[dict]:
+    """n 条首尾相接的记录（每条 ~950 B）：一批远超 8 KB 缓冲。"""
+    from wing.chain import TrackedList
+    from wing.schema import Message
+
+    out: list[dict] = []
+    for i in range(n):
+        message = Message(role="user", content=f"m{i} " + "x" * 900)
+        message.uuid = str(uuid.uuid4())
+        if out:
+            message.parent_uuid = out[-1]["uuid"]
+        out.append(TrackedList._to_record(message))
+    return out
 
 
 def _sid(label: str) -> str:
@@ -312,6 +394,101 @@ class TestFileLogStreaming:
         with pytest.raises(TypeError):
             log.append([{"role": "user", "content": {1}}])
         assert not (tmp_path / "fresh" / "history.jsonl").exists()
+
+    def test_append_commits_a_batch_in_one_write(self, tmp_path, monkeypatch):
+        """一批记录 = 一次 write 系统调用（200 条 / ~210 KB，远超 8 KB 缓冲）。
+
+        逐条写时缓冲每满 8 KB 刷一次 → 29 次 raw write；一批一次 write → 1 次。
+        批次于是「整批落盘或整批不落」：进程死亡只发生在系统调用边界上。
+        """
+        from wing.store.file import FileMessageLog
+
+        records = _chained_records(200)
+        captured = _patch_open(monkeypatch, lambda p, m: _CountingRaw(p, m))
+
+        log = FileMessageLog(tmp_path)
+        log.append(records)
+
+        raw = captured.get("raw")
+        assert raw is not None, "append 没走 open(history.jsonl, 'ab') 的写入路径"
+        assert raw.writes == 1, f"一批 200 条被拆成 {raw.writes} 次 write"
+        assert sum(1 for _ in log.iter_all()) == 200
+
+    def test_crashed_batch_never_leaves_a_lone_compaction_root(
+        self, tmp_path, monkeypatch
+    ):
+        """批次被切开时被杀 → 重启后保留区静默消失；整批一次 write 后不存在这个状态。
+
+        压缩换入的批次是 ``[摘要节点, *relink_tail]``：摘要节点的 ``parent_uuid``
+        是 None（新根），叶由「最后一条不是别人 parent 的记录」从盘上推导。半截
+        落盘时叶正是摘要节点 → 活跃链 = 摘要 + 已落盘的那几条保留区，剩下的从未
+        落盘，且没有任何信号（``load`` 的告警一条都不打，token 数掉下去正是压缩
+        该有的样子）。
+
+        注入在 raw 层、sticky（= SIGKILL）；``SystemExit`` 自己接住——逃出测试会被
+        pytest 当 error。修法下它**不该发生**：整批一次 write，批内没有第二个系统
+        调用可供被杀在中间，这正是要断言的东西。
+        """
+        from wing.chain import TrackedList
+        from wing.schema import Message
+        from wing.store.file import FileMessageLog
+
+        session_dir = tmp_path / "sess"
+        log = FileMessageLog(session_dir)
+        chain = TrackedList(log)
+        for i in range(10):
+            chain.append(Message(role="user", content=f"compressed-{i} " + "x" * 900))
+        for i in range(30):
+            chain.append(Message(role="user", content=f"RETAINED-{i} " + "y" * 900))
+
+        # 一次压缩换入的形状：摘要节点（新根）+ 30 条重新挂链的保留区。
+        msgs = chain.active_chain
+        compact = Message(
+            role="user",
+            sender="compaction",
+            content="SUMMARY",
+            parent_uuid=None,
+            unzip_last_uuid=msgs[9].uuid,
+        )
+        compact.uuid = str(uuid.uuid4())
+        previous, relink = compact.uuid, []
+        for message in msgs[10:]:
+            copy = message.model_copy(
+                update={"uuid": str(uuid.uuid4()), "parent_uuid": previous}
+            )
+            relink.append(copy)
+            previous = copy.uuid
+        batch = [TrackedList._to_record(item) for item in [compact, *relink]]
+
+        captured = _patch_open(monkeypatch, lambda p, m: _CrashingRaw(p, m, crash_at=2))
+        crashed = False
+        try:
+            log.append(batch)
+        except SystemExit:
+            crashed = True
+        raw = captured.get("raw")
+        assert raw is not None, "append 没走 open(history.jsonl, 'ab') 的写入路径"
+        assert not crashed, (
+            f"批次被拆成多次 write（死在第 {raw.writes} 次），崩溃点存在于批内"
+        )
+        assert not raw.dead
+
+        reloaded = TrackedList.load(FileMessageLog(session_dir), Message)
+        active = reloaded.active_chain
+        retained = sum(1 for m in active if (m.content or "").startswith("RETAINED-"))
+        assert retained == 30, f"保留区只剩 {retained}/30（链 {len(active)} 条）"
+        assert len(active) == 31
+
+        # 反事实（钉住动机本身，与崩溃注入无关）：批次只落前 8 条时——基线里
+        # 切在第 8 KB 边界上、被杀在第 2 次 write 的正是这个形状——重启后得到的
+        # 是一条**看起来正常**的压缩结果：链 8 条、保留区 7/30，load 一条告警
+        # 都不打，token 数掉下去正是一次成功压缩该有的样子。
+        half = FileMessageLog(tmp_path / "half")
+        half.append(batch[:8])
+        split = TrackedList.load(FileMessageLog(tmp_path / "half"), Message)
+        broken = split.active_chain
+        kept = sum(1 for m in broken if (m.content or "").startswith("RETAINED-"))
+        assert (len(broken), kept) == (8, 7), f"半批形状变了：链 {len(broken)}/{kept}"
 
 
 class TestAux:

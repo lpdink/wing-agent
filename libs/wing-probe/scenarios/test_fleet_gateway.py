@@ -160,7 +160,13 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
         yield b"\xfflast"
 
     async with client.stream(
-        "POST", "/m/working/probe/stream", content=upload()
+        "POST",
+        "/m/working/probe/stream",
+        content=upload(),
+        # 不协商 gzip：这条守的是代理「边收边转」的流式语义（块边界原样送达），
+        # 与压缩无关——httpx 默认会带 `Accept-Encoding: gzip`，那样拿到的是解码后
+        # 的块，断言就不再钉块边界了。
+        headers={"Accept-Encoding": "identity"},
     ) as response:
         assert response.status_code == 200
         chunks = response.aiter_raw()

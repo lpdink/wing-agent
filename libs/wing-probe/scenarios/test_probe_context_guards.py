@@ -61,7 +61,7 @@ LONG_HEAD = "HEAD-" + "h" * 60
 LONG_TAIL = "t" * 60 + "-TAIL"
 LONG_OUTPUT = f"{LONG_HEAD}{'m' * 240}{LONG_TAIL}"
 
-#: 截断标记（`common/truncate.head_tail_marker` 的字节契约）。
+#: 截断标记（`wing.common.truncate.head_tail_marker` 的字节契约）。
 MARKER_RE = re.compile(
     r"\.\.\. \[truncated, original length: (?P<length>\d+) chars, (?P<note>[^\]]*)\]"
 )

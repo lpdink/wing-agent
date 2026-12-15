@@ -4,10 +4,27 @@
 //! becomes `idle` or `inactive`. We do not distinguish "task hasn't
 //! started yet" from "task already finished" — if it's idle, it's done.
 //!
+//! An idle session still reports **which turn** closed it: the idle exits read
+//! `/api/session/status`'s `last_turn_subtype` (success / error_during_execution /
+//! error_max_turns) into `subtype` / `is_error`, and echo `last_turn_end` so the
+//! caller can tell *when* that outcome closed. A session that has never closed a
+//! turn carries neither field and keeps the `success` the idle exits reported
+//! before those fields were mirrored.
+//!
 //! Uses a hybrid approach: subscribes to session events via WebSocket
-//! for fast TurnResult notification, and polls HTTP `/api/session/info`
+//! for fast TurnResult notification, and polls HTTP `/api/session/status`
 //! every 1 second as a safety net (prevents starvation if the WS event
 //! is missed due to subscription timing).
+//!
+//! The poll asks the **lightweight** endpoint: it only ever reads `status`,
+//! and `/api/session/info` rebuilds the whole 45-field snapshot (system
+//! prompt, skills, context stats, ~8 KB) per call — at 1 Hz per pending
+//! session that was ~94% of the gateway's HTTP requests. Both endpoints share
+//! `require_session`, so the error surface (404 / `session_archived`) is the
+//! same. A gateway that predates `/api/session/status` answers 404 to the
+//! initial check below, which reports it as that session's failure (no retry
+//! loop) — there is no fallback to `/api/session/info`; 0.x does not carry
+//! compatibility branches for mismatched versions.
 //!
 //! # Example (orchestrator pattern)
 //!
@@ -27,6 +44,7 @@ use anyhow::Result;
 use serde::Serialize;
 use tokio::time::interval;
 use wing_api_client::GatewayClient as GatewayApiClient;
+use wing_api_client::models::SessionStatusResponse;
 
 use super::common;
 use crate::gateway::CloseReason;
@@ -43,6 +61,11 @@ struct SessionResult {
     is_error: bool,
     result: String,
     num_messages: i64,
+    /// Only the idle exits know when the outcome closed — `last_turn_end` is
+    /// echoed verbatim from `/api/session/info` (an opaque local naive ISO
+    /// string) and omitted from the JSON when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_turn_end: Option<String>,
 }
 
 /// Output of `wing wait`.
@@ -105,32 +128,27 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
 
     // 6. Check initial status — "wait for idle" means idle/inactive → done now.
     for sid in session_ids {
-        match http.get_session_info(sid).await {
-            Ok(info) => {
-                if is_idle(&info.status) {
+        match http.get_session_status(sid).await {
+            Ok(st) => {
+                if is_idle(&st.status) {
                     // Already idle — fetch result and mark done.
-                    let (result_text, num_messages) = fetch_last_result(&http, sid).await;
-                    results.push(SessionResult {
-                        session_id: sid.clone(),
-                        status: info.status,
-                        subtype: "success".into(),
-                        is_error: false,
-                        result: result_text,
-                        num_messages,
-                    });
+                    results.push(idle_result(&http, sid, st).await);
                     pending.remove(sid);
                 }
             }
             Err(e) => {
                 // Session not found or error — treat as done with error.
-                tracing::warn!("Failed to get info for {sid}: {e}");
+                // (A gateway without `/api/session/status` lands here too: 404 →
+                // one failed result per session, never a poll loop.)
+                tracing::warn!("Failed to get status for {sid}: {e}");
                 results.push(SessionResult {
                     session_id: sid.clone(),
                     status: "unknown".into(),
                     subtype: "error".into(),
                     is_error: true,
-                    result: format!("failed to get session info: {e}"),
+                    result: format!("failed to get session status: {e}"),
                     num_messages: 0,
+                    last_turn_end: None,
                 });
                 pending.remove(sid);
             }
@@ -166,6 +184,7 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                     is_error: true,
                     result: format!("timed out after {timeout_secs}s"),
                     num_messages: 0,
+                    last_turn_end: None,
                 });
             }
             break;
@@ -187,23 +206,16 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
 
             // HTTP polling path: safety net (every 1s).
             // "Wait for idle": if status is idle/inactive → done.
+            // Only the lightweight endpoint: this runs once per second per
+            // pending session, and it only ever reads `status`.
             _ = poll_timer.tick() => {
                 let to_check: Vec<String> = pending.iter().cloned().collect();
                 for sid in to_check {
-                    if let Ok(info) = http.get_session_info(&sid).await
-                        && is_idle(&info.status)
+                    if let Ok(st) = http.get_session_status(&sid).await
+                        && is_idle(&st.status)
                     {
                         pending.remove(&sid);
-                        let (result_text, num_messages) =
-                            fetch_last_result(&http, &sid).await;
-                        results.push(SessionResult {
-                            session_id: sid,
-                            status: info.status,
-                            subtype: "success".into(),
-                            is_error: false,
-                            result: result_text,
-                            num_messages,
-                        });
+                        results.push(idle_result(&http, &sid, st).await);
                     }
                 }
             }
@@ -241,6 +253,52 @@ fn is_idle(status: &str) -> bool {
     status == "idle" || status == "inactive"
 }
 
+/// How an idle exit reads the outcome off the status probe.
+///
+/// The verdict is the gateway's own: `last_turn_subtype` is the subtype the
+/// closing `turn_result` carried (success / error_during_execution /
+/// error_max_turns), so `is_error` here matches what the WS exit would report.
+///
+/// A session that has never closed a turn has no `last_turn_subtype`; it stays
+/// on `success`, the value the idle exits reported unconditionally before.
+///
+/// It is the **last closed turn**, not necessarily "the turn you were waiting
+/// for": `wing wait` does not track turn identity, and an interrupted turn
+/// writes no `turn_result` (the fields stay on the previous turn). The echoed
+/// `last_turn_end` is the caller's handle on that — compare it with the moment
+/// you dispatched the prompt: a `last_turn_end` that is not after that moment
+/// means this turn never closed and the subtype is the previous turn's. (A
+/// session that was already idle when the wait started is the normal case: its
+/// `last_turn_end` predates the wait and is still its own verdict.)
+fn idle_outcome(last_turn_subtype: Option<&str>) -> (String, bool) {
+    let subtype = last_turn_subtype.unwrap_or("success").to_string();
+    let is_error = subtype != "success";
+    (subtype, is_error)
+}
+
+/// The result of an idle exit: the gateway's last-turn verdict plus a
+/// best-effort `result` from the session history.
+///
+/// Both idle exits — the initial status check and the 1 Hz poll — end here:
+/// they are the same outcome reached two ways, and a second copy would drift.
+async fn idle_result(
+    http: &GatewayApiClient,
+    sid: &str,
+    st: SessionStatusResponse,
+) -> SessionResult {
+    let (result_text, num_messages) = fetch_last_result(http, sid).await;
+    let (subtype, is_error) = idle_outcome(st.last_turn_subtype.as_deref());
+    SessionResult {
+        session_id: sid.to_string(),
+        status: st.status,
+        subtype,
+        is_error,
+        result: result_text,
+        num_messages,
+        last_turn_end: st.last_turn_end,
+    }
+}
+
 /// Apply one WS event to the wait state.
 ///
 /// `Err` means the event stream is gone: the caller MUST abort the wait
@@ -273,6 +331,7 @@ fn handle_wait_event(
                     is_error,
                     result: result.unwrap_or_default(),
                     num_messages: num_turns,
+                    last_turn_end: None,
                 });
             }
             Ok(())
@@ -328,13 +387,16 @@ async fn fetch_last_result(http: &GatewayApiClient, sid: &str) -> (String, i64) 
 fn print_text(output: &WaitOutput) {
     for r in &output.results {
         println!("session_id:   {}", r.session_id);
-        println!("  status:       {}", r.status);
-        println!("  result:       {}", r.subtype);
-        println!("  is_error:     {}", r.is_error);
-        println!("  num_messages: {}", r.num_messages);
+        println!("  status:        {}", r.status);
+        if let Some(end) = &r.last_turn_end {
+            println!("  last_turn_end: {end}");
+        }
+        println!("  subtype:       {}", r.subtype);
+        println!("  is_error:      {}", r.is_error);
+        println!("  num_messages:  {}", r.num_messages);
         // Truncate long results for display.
         let result_display = common::truncate_chars(&r.result, 200);
-        println!("  last_text:    {result_display}");
+        println!("  last_text:     {result_display}");
         println!();
     }
 }
@@ -364,6 +426,31 @@ mod tests {
 
     fn pending_of(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The idle exits read the gateway's last-turn verdict instead of the
+    /// `success` constant they used to write (an `error_during_execution`
+    /// session reported success + exit 0).
+    #[test]
+    fn idle_outcome_reads_the_last_turn_subtype() {
+        // No field = the session never closed a turn: byte-for-byte the
+        // pre-fix answer.
+        assert_eq!(idle_outcome(None), ("success".to_string(), false));
+        assert_eq!(
+            idle_outcome(Some("success")),
+            ("success".to_string(), false)
+        );
+        // Every non-success subtype in the gateway's value domain is an error —
+        // `wing wait`'s exit code is `any(is_error)`.
+        for subtype in ["error_during_execution", "error_max_turns"] {
+            assert_eq!(
+                idle_outcome(Some(subtype)),
+                (subtype.to_string(), true),
+                "{subtype} must be an error"
+            );
+        }
+        // Verbatim passthrough: an unknown subtype is still not swallowed.
+        assert_eq!(idle_outcome(Some("error")), ("error".to_string(), true));
     }
 
     #[test]

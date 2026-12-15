@@ -20,13 +20,10 @@ from wing.agent import ToolContext
 from wing.agent.tool_context import measure_tool_execution
 from wing.common.logger import log, utf8_safe
 from wing.common.process import kill_process_group
-from wing.common.truncate import (
-    SPILL_CAP_BYTES,
-    SpillWriter,
-    head_tail_marker_parts,
-)
+from wing.common.truncate import head_tail_marker_parts
 from wing.config import get_config, get_wing_home
 from wing.schema import ToolError
+from wing.spill import SPILL_CAP_BYTES, SpillWriter, spill_dir
 from wing.tool_registry import tool_registry
 from wing.event import ASK_CANCEL_TOKEN, UNANSWERED_ANSWER
 from wing.tools.internal.feedback import FEEDBACK_TIMEOUT
@@ -197,7 +194,8 @@ class _Capture:
     字符口径与 ``tool_result_truncate.max_length`` 一致（增量 UTF-8 解码，不是字节）。
 
     ``text()`` 才是模型看到的那份字符串：未超限是原文，超限是「头 + 标记 + 尾」——
-    标记文案与 ``agent/tool_executor`` 的截断共用 ``common/truncate`` 那一份。
+    标记文案与 ``agent/tool_executor`` 的截断共用 ``wing.common.truncate`` 那一份，落盘
+    （目录 / 命名 / 封顶 / 失败降级）共用 ``wing.spill`` 那一份。
     """
 
     def __init__(
@@ -363,8 +361,9 @@ async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
         )
 
         hook_id = ctx.register_interrupt_hook(lambda: kill_process_group(process))
-        # 落盘目录与 `_maybe_truncate` 同一个（同目录、同前缀；目前没有保留期清扫）。
-        tmp_dir = get_wing_home() / "tmp"
+        # 落盘目录与 `_maybe_truncate` 同一个（`wing.spill.spill_dir`；保留期清扫见
+        # `wing.background.spill_retention`）。
+        tmp_dir = spill_dir(get_wing_home())
         out = _Capture(max_chars=max_chars, keep_chars=keep_chars, tmp_dir=tmp_dir)
         err = _Capture(max_chars=max_chars, keep_chars=keep_chars, tmp_dir=tmp_dir)
         # 排空从一开始就与 wait() 并发——这是「>128 KiB 输出死锁」的正解。

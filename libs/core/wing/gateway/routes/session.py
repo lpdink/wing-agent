@@ -50,6 +50,7 @@ from wing.gateway.protocol import (
     SessionListResponse,
     SessionListSnapshot,
     SessionListSubscriptionRequest,
+    SessionStatusResponse,
     SubscribeRequest,
     TagSessionRequest,
     TagSessionResponse,
@@ -653,6 +654,30 @@ async def session_info(
 
 
 @router.get(
+    "/api/session/status",
+    response_model=SessionStatusResponse,
+    summary="获取 session 运行状态（轻量：仅 status + 最近收口轮次）",
+)
+async def session_status(
+    request: Request,
+    session_id: str = Query(..., description="目标 session ID"),
+) -> SessionStatusResponse:
+    """轻量状态查询：4 个字段，不重建完整快照（`build_session_info` 不在这里）。
+
+    与 `/api/session/info` 同一把 `require_session` 锁、同一套错误面（404 /
+    `session_archived`），只是不问模型 / 上下文 / system_prompt / skills / usage
+    ——1 Hz 状态轮询（`wing wait`）只要「还在不在跑、上一次收口是什么结局」。
+    """
+    session = require_session(get_server(request), session_id)
+    return SessionStatusResponse(
+        session_id=session.session_id,
+        status=session.status,
+        last_turn_end=session.last_turn_end,
+        last_turn_subtype=session.last_turn_subtype,
+    )
+
+
+@router.get(
     "/api/session/branches",
     response_model=BranchesResponse,
     summary="获取可回退/分叉的消息节点",
@@ -982,7 +1007,9 @@ async def archive_session(
 
     归档区（``<sessions root>/.archive/``）不参与列表与解析：归档后的会话从
     ``/api/session/list`` 消失，resume / send / tag 等一律 404 +
-    ``error="session_archived"``（提示先恢复）。移动是纯 rename——不改任何字节。
+    ``error="session_archived"``（提示先恢复）。移动是纯 rename——不改任何字节
+    （归档区里的 ``history.jsonl`` 之后由后台 job 压成 ``.gz``，恢复时解压回
+    原样、往返逐字节一致）。
 
     钉住条件与 release 同一套：忙碌 / 有待处理输入 / 被订阅 / 非归档后端一律
     409 拒绝；空闲可收回的会话会先逐出再移动。幂等：归档已归档的会话 /

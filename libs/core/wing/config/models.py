@@ -559,7 +559,9 @@ class SessionsConfig(BaseModel):
     archive: ArchiveConfig = S(
         doc="会话归档（超过 N 天未交互的会话移入 .archive，不再参与列表）",
         notes=(
-            "归档 = 会话目录移入存储根的 .archive/（纯移动，字节不变）；归档后"
+            "归档 = 会话目录移入存储根的 .archive/（纯移动，字节不变）；归档区里的"
+            "history.jsonl 随后由后台 job 压成 history.jsonl.gz（解压后逐字节一致，"
+            "恢复时自动还原）；归档后"
             "从列表消失且不可使用，恢复用 `wing archive --restore <session-id>`。\n"
             "归档区不在 /api/session/list 中（这是 ps 性能的解法），列出用 "
             "`wing archive --list`（读索引，不扫会话目录）。\n"

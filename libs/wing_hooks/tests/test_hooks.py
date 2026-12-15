@@ -122,7 +122,7 @@ class TestTruncateToolResult:
         assert "truncated" in result
 
     def test_truncation_marker_contains_info_and_file_path(self):
-        """Truncation marker includes original length and temp file path."""
+        """Truncation marker includes original length and spill file path."""
         from wing_hooks.truncate_tool_result import register_truncate_tool_result
 
         registry = HookRegistry()
@@ -135,10 +135,13 @@ class TestTruncateToolResult:
         assert "full result saved to" in result
         assert "Read tool" in result
 
-    def test_full_result_saved_to_temp_file(self):
-        """Full result is saved to a persistent temp file."""
+    def test_full_result_saved_to_spill_file(self):
+        """Full result is saved to a persistent spill file (the shared spill contract)."""
         import re
+        from pathlib import Path
 
+        from wing.config import get_wing_home
+        from wing.spill import spill_dir
         from wing_hooks.truncate_tool_result import register_truncate_tool_result
 
         registry = HookRegistry()
@@ -149,14 +152,36 @@ class TestTruncateToolResult:
 
         match = re.search(r"full result saved to: (.+?\.txt)", result)
         assert match is not None
-        file_path = match.group(1)
+        file_path = Path(match.group(1))
 
-        from pathlib import Path
+        # 落盘目录与命名来自 `wing.spill` 的同一份契约（不是 hook 自己拼的字面量）。
+        assert file_path.parent == spill_dir(get_wing_home())
+        assert file_path.name.startswith("wing_truncated_")
+        assert file_path.read_text(encoding="utf-8") == long_result
 
-        saved_content = Path(file_path).read_text(encoding="utf-8")
-        assert saved_content == long_result
+        file_path.unlink()
 
-        Path(file_path).unlink()
+    def test_write_failure_degrades_to_the_unsaved_note(self):
+        """落盘失败只降级：截断照常生效、标记说「存不下来」，hook 不抛也不被跳过。"""
+        from wing.config import get_wing_home
+        from wing.spill import spill_dir
+        from wing_hooks.truncate_tool_result import register_truncate_tool_result
+
+        registry = HookRegistry()
+        register_truncate_tool_result(registry)
+
+        # 溢写目录被一个普通文件占住 ⇒ 落盘 OSError（结构性的失败，不打桩）。
+        occupied = spill_dir(get_wing_home())
+        occupied.parent.mkdir(parents=True, exist_ok=True)
+        occupied.write_text("not a directory", encoding="utf-8")
+
+        long_result = "x" * 55000
+        result = registry.invoke("after_tool_call", long_result, tool_name="Bash")
+
+        assert result is not None and len(result) < len(long_result)
+        assert "original length: 55000 chars" in result
+        assert "full result could not be saved to disk." in result
+        assert occupied.is_file()
 
     def test_none_result_not_truncated(self):
         """None result 不截断"""

@@ -14,19 +14,28 @@ history.jsonl 的混合日志承担，遗留快照文件不读不写不删）：
 
     <root>/.archive/         归档区（点前缀 = 存储保留命名空间，不可寻址成会话）
     ├── index.json           归档索引（条目 = 归档时刻的事实快照；列表的唯一读取口）
-    └── <session_id>/        被归档的会话目录（结构与 live 区一致，字节不变）
+    └── <session_id>/        被归档的会话目录（结构同 live 区）
+
+归档区的冷存储压缩（后台 job 渐进做，`compress_archived`）：归档目录里的
+`history.jsonl` 被压成 `history.jsonl.gz`，读路径透明认两种形态（**plain 优先**），
+unarchive 时解压回原样（解压后字节与压缩前逐字节一致）。中间态一律叫
+`history.jsonl.tmp`——绝不叫 `history.jsonl`（否则"plain 优先"会读到半份）。
 
 """
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
+import shutil
 import threading
+import zlib
 from datetime import datetime
 from pathlib import Path
 from contextlib import contextmanager
-from collections.abc import Collection, Set
+from collections.abc import Collection, Iterable, Set
 from time import perf_counter
 from typing import Any, BinaryIO, Generator, Iterator
 
@@ -34,10 +43,12 @@ from wing.common.fs import atomic_write_bytes, atomic_write_json
 from wing.common.logger import log
 from wing.common.utils import is_valid_session_id, validate_session_id
 from wing.store.base import (
+    ARCHIVE_COMPRESS_LIMIT,
     HistoryWriteUncertain,
     MessageLog,
     SessionDirMissing,
     SessionStore,
+    UNREADABLE_HISTORY_ERRORS,
 )
 from wing.store.models import (
     ArchivedSession,
@@ -61,6 +72,146 @@ _store_append = registry.histogram(
 _store_written_bytes = registry.counter(
     "wing_store_written_bytes_total", "UTF-8 bytes committed to history logs"
 )
+
+#: 归档区压缩的两道门槛：小于这个大小的 history 压了不省（本机 1,397 个文件里
+#: 只有 83 个 <8 KB / 0.3 MB），直接跳过；每轮压缩的**原始字节**预算（先到先停，
+#: 与 `ARCHIVE_COMPRESS_LIMIT` 的文件数预算并集）只做粗粒度兜底。
+_COMPRESS_MIN_BYTES = 8 * 1024
+_COMPRESS_BYTE_BUDGET = 256 * 1024 * 1024
+#: gzip 级别：与提案实测同档。L9 只多 0.6% 比例、慢 45%。
+_COMPRESS_LEVEL = 6
+_COPY_CHUNK_BYTES = 1 << 20
+
+#: 「``.gz`` 读不动」的异常集：截断是 ``EOFError``、头 / CRC 不对是
+#: ``BadGzipFile``（``OSError`` 子类）、deflate 正文坏是 ``zlib.error``。
+#: 这是 ``UNREADABLE_HISTORY_ERRORS`` 里**排除 I/O 失败**后的那一类——写侧的
+#: ``OSError``（ENOSPC / 权限）不是"档案坏了"，该原样抛给调用方，不该记成
+#: ``archive_corrupt``。
+_CORRUPT_HISTORY_ERRORS = (gzip.BadGzipFile, EOFError, zlib.error)
+
+
+class ArchiveCorrupt(OSError):
+    """归档区的 ``history.jsonl.gz`` 解压校验失败（解压不成就不动目录）。
+
+    OSError 子类：调用方（``SessionManager.unarchive_session``）把 store 的
+    OSError 折成「恢复失败」的结构化响应，不半恢复、也不 500。错误文案带
+    归档目录的绝对路径与两条可行动出路：坏文件修不了就删掉它（会话可恢复、
+    只是没有历史），有备份就从备份还原——其余部分原样留在归档区。
+    """
+
+
+def _history_file(session_dir: Path) -> Path | None:
+    """会话目录里的 history（**只认两个精确名字**）：plain 优先，其次 ``.gz``。
+
+    ``history.jsonl.tmp``（压缩 / 解压的中间态）不算——它随时可能被半途删掉，
+    认它等于把一个内部临时文件当成会话内容。plain 优先是崩溃安全的那条规则：
+    plain 还在 = 压缩尚未收尾，plain 是唯一事实源。
+    """
+    plain = session_dir / FileMessageLog._HISTORY
+    if plain.exists():
+        return plain
+    gz = session_dir / FileMessageLog._HISTORY_GZ
+    return gz if gz.exists() else None
+
+
+def _iter_records(lines: Iterable[bytes]) -> Iterator[dict[str, Any]]:
+    """把 JSONL 字节行流式解析成 dict 记录（坏行 / 非 dict 行跳过）。"""
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+def _iter_prefix(f: BinaryIO, remaining: int) -> Iterator[bytes]:
+    """只读 ``f`` 的前 ``remaining`` 字节（按行产出；EOF 即停）。"""
+    while remaining:
+        line = f.readline(remaining)
+        if not line:
+            return
+        remaining -= len(line)
+        yield line
+
+
+def _unpack_tmp(session_dir: Path) -> Path:
+    """恢复方向的中间文件：``history.jsonl.tmp.<pid>.<tid>``。
+
+    与压缩方向那个固定名 ``history.jsonl.tmp`` **刻意不同**：压缩在锁外写
+    tmp，可能与 unarchive（锁内）同时操作同一个会话目录，同名会把彼此的
+    中间文件截断。``pid + tid`` 的写法与 ``wing.common.fs`` 的 tmp 同一约定。
+    """
+    return session_dir / (
+        f"{FileMessageLog._HISTORY_TMP}.{os.getpid()}.{threading.get_ident()}"
+    )
+
+
+def _decompressed_equals(gz: Path, plain: Path) -> bool:
+    """``gz`` 解压后是否与 ``plain`` **逐字节相同**（崩溃残留自愈的判据）。
+
+    两个流各自跑一遍 sha256（不把任何一份读进内存）；坏流照常抛
+    ``UNREADABLE_HISTORY_ERRORS``。
+    """
+    digests = []
+    with gzip.open(gz, "rb") as src, plain.open("rb") as dst:
+        for source, hasher in ((src, hashlib.sha256()), (dst, hashlib.sha256())):
+            while chunk := source.read(_COPY_CHUNK_BYTES):
+                hasher.update(chunk)
+            digests.append(hasher.digest())
+    return digests[0] == digests[1]
+
+
+def _write_gzip(target: Path, source: Path) -> None:
+    """把 ``source`` 的字节 gzip 到 ``target`` 并 fsync（流式，不物化整份）。
+
+    头里的 mtime 写 0、不写源文件名：同样的输入产出同样的字节（可复现）。
+    """
+    with open(source, "rb") as src, open(target, "wb") as dst:
+        with gzip.GzipFile(
+            filename="", mode="wb", fileobj=dst, compresslevel=_COMPRESS_LEVEL, mtime=0
+        ) as gz:
+            shutil.copyfileobj(src, gz, _COPY_CHUNK_BYTES)
+        dst.flush()
+        os.fsync(dst.fileno())
+
+
+def _decompressed_size(path: Path) -> int:
+    """完整解压 ``path`` 并返回解压后的字节数（**读到 EOF 才算校验**）。
+
+    gzip 在流尾核对 CRC32 与长度（ISIZE）：坏流会抛
+    ``UNREADABLE_HISTORY_ERRORS`` 里的某一个（截断 / 正文坏 / CRC 不符）。
+    """
+    total = 0
+    with gzip.open(path, "rb") as f:
+        while chunk := f.read(_COPY_CHUNK_BYTES):
+            total += len(chunk)
+    return total
+
+
+def _fsync_dir(path: Path) -> None:
+    """把目录项变更（rename / unlink）落盘；打不开目录（Windows）时不强求。"""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _discard(path: Path) -> None:
+    """删除中间文件（尽力而为；不存在 / 删不掉都不影响事实源）。"""
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def _is_same_entry(candidate: Path, target: Path) -> bool:
@@ -94,6 +245,8 @@ class FileMessageLog(MessageLog):
     """
 
     _HISTORY = "history.jsonl"
+    _HISTORY_GZ = "history.jsonl.gz"
+    _HISTORY_TMP = "history.jsonl.tmp"
 
     def __init__(self, path: Path | str, tails: _HistoryTails | None = None) -> None:
         self._path = Path(path)
@@ -117,6 +270,12 @@ class FileMessageLog(MessageLog):
     def iter_all(self) -> Iterator[dict[str, Any]]:
         """流式读取 history.jsonl（逐行解析，不物化整份文件）。
 
+        形态二选一（**只认 ``history.jsonl`` 与 ``history.jsonl.gz`` 两个精确
+        名字**）：**plain 在 → 读 plain**（归档区里 plain 还在 = 压缩尚未收尾，
+        plain 是唯一事实源）；plain 不在、``.gz`` 在 → 流式读 ``.gz``。归档会话
+        是冻结的、没有写者，``.gz`` 分支因此不参与 ``_HistoryTails`` 的偏移恢复
+        契约（那条契约只服务 live 区的追加回卷）。
+
         只产出 dict 记录：无法解析的行、以及能解析但不是 dict 的行
         （``123`` / ``"abc"``）一律跳过——契约是"记录是 dict"，放行会让
         消费方（fork 切片 / 标题回退）在 ``record.get`` 上炸掉。
@@ -124,6 +283,7 @@ class FileMessageLog(MessageLog):
         hist = self._path / self._HISTORY
         with self._tails.lock:
             offset = self._tails.offsets.get(self._path)
+            f: BinaryIO | None
             try:
                 f = open(hist, "rb")
             except FileNotFoundError as exc:
@@ -132,31 +292,39 @@ class FileMessageLog(MessageLog):
                     raise HistoryWriteUncertain(
                         "history is missing during recovery"
                     ) from exc
-                return
-            size = os.fstat(f.fileno()).st_size
+                f = None
+            else:
+                size = os.fstat(f.fileno()).st_size
+        if f is None:
+            # plain 不在：可能是压缩过的归档会话（冻结，无写者）。
+            # 注意：yield 必须在锁外——消费方可能在两条记录之间调 append()。
+            yield from self._iter_compressed()
+            return
         with f:
             if offset is not None and size < offset:
                 record_error("store", "write_uncertain")
                 raise HistoryWriteUncertain("history ends before its recovery offset")
             remaining = size if offset is None else offset
             # Freeze the readable prefix before iterating without holding the writer lock.
-            while remaining:
-                line = f.readline(remaining)
-                if not line:
-                    return
-                remaining -= len(line)
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                if isinstance(record, dict):
-                    yield record
+            yield from _iter_records(_iter_prefix(f, remaining))
+
+    def _iter_compressed(self) -> Iterator[dict[str, Any]]:
+        """（内部）流式读压缩形态的 history；``.gz`` 也不在 → 空迭代。
+
+        损坏由 gzip 自己抛（截断 ``EOFError`` / 头或 CRC 不对 ``BadGzipFile`` /
+        deflate 正文坏 ``zlib.error``）——**不吞成"空历史"**：那会让一条坏
+        ``.gz`` 静默变成无标题 / 无记录。降级与记账由调用方
+        （``UNREADABLE_HISTORY_ERRORS`` 的捕获点）决定。
+        """
+        try:
+            f = gzip.open(self._path / self._HISTORY_GZ, "rb")
+        except FileNotFoundError:
+            return
+        with f:
+            yield from _iter_records(f)
 
     def append(self, records: list[dict[str, Any]]) -> None:
-        """追加记录：整批先序列化 + UTF-8 编码，再打开文件逐条写。
+        """追加记录：整批先序列化 + UTF-8 编码，再拼成一个 payload 一次写。
 
         （封盘后的追加被丢弃并留一行 WARNING——见 `seal`。）
 
@@ -166,8 +334,15 @@ class FileMessageLog(MessageLog):
           必须发生在任何写入之前——否则失败的批量追加会在盘上留下半个
           前缀，而 fork 的批量前缀追加失败会留下"有历史没 metadata"的
           幽灵会话（该目录此后会被 list 到）；
-        - **不拼大字符串**：fork/compact 的批量前缀动辄 MiB 级，``join``
-          会把同一份数据再复制一遍。进程崩溃可能留下完整的批次前缀或截断行。
+        - **整批落盘或整批不落**：一批记录拼成一个 payload、只发一次 ``write``
+          ——进程死亡只发生在系统调用边界上。压缩换入的摘要节点是新根，
+          批次被切开就断链（叶从盘上推导，半截保留区静默消失）。
+          代价是这一批的 bytes 在内存里多一份**瞬时**拷贝（`join` 一次分配；
+          fork/compact 的前缀动辄 MiB 级，上限是整份历史）。
+          前提是内核不短写：本地文件系统上超过缓冲的 payload 由 ``write``
+          一次提交；NFS / FUSE 那种短写会让 ``BufferedWriter`` 循环再发一次，
+          窗口原样回来（无异常、无信号）。ENOSPC 仍由下面的 ``except OSError``
+          走 ``_restore_tail`` 回滚，语义不变。
         """
         if self._sealed:
             record_error("store", "sealed_drop")
@@ -192,9 +367,10 @@ class FileMessageLog(MessageLog):
                         "history requires tail recovery"
                     ) from exc
             try:
-                for blob in blobs:
-                    f.write(blob)
-                    f.write(b"\n")
+                # 一批 = 一次 write 系统调用：进程死亡只发生在系统调用边界上。
+                # 尾随一个空 blob 把换行交给 `join` 的分隔符——一次分配（`join + b"\n"`
+                # 会先把整批拷一份、再拷一份），与逐条写 `blob` + `b"\n"` 逐字节等价。
+                f.write(b"\n".join([*blobs, b""]))
                 f.flush()
                 os.fsync(f.fileno())
             except OSError:
@@ -282,27 +458,31 @@ class FileSessionStore(SessionStore):
         self._deferred_index: list[tuple[str, str, ArchivedSession | None]] | None = (
             None
         )
-        # **会话目录的写者互斥**（写 vs 写、写 vs rename）——不是「只给同名上传用」
-        # 的锁：用户文件上传的路由把它放进线程池（`asyncio.to_thread`，大文件 I/O
-        # 不阻塞事件循环），于是 worker 线程的 `write_file` 与 loop 线程的
-        # `archive` / `unarchive` 会真并行，两个方向都要挡：
-        #   - 写 vs 写：两个同名上传双双看到"名字空闲"再互相覆盖（静默丢字节）；
-        #   - 写 vs rename：rename 之后 `atomic_write_bytes` 的
-        #     `mkdir(parents=True)` 会把 live 目录**重建**出来 → live + `.archive`
-        #     双存在（`unarchive` 因此永久 409，自动 sweep 只会跳过它；issue #338）。
-        # 所以 `write_file` 的「复核目录存在 → 扫描 → 写盘」与 `archive` /
-        # `unarchive` 的「全部检查 → rename」都在**同一把锁**里（锁内 = 检查 + 动作）。
+        # 两把锁，锁序固定：`_file_lock` → `_archive_lock`（只有 `unarchive` 同时
+        # 持有两把，没有反向路径，无环）。
         #
-        # 作用域：**同一进程、同一个 FileSessionStore 实例内**——`threading.Lock`
-        # 跨不了进程，本仓库也没有跨进程的文件锁；一个 `WING_HOME` 由一个网关进程
-        # 独占是既有前提（多进程共用同一 sessions 根不在支持范围内，见基类
-        # `archive` 的契约）。别把它当全局不变量。
+        # `_file_lock` = **会话目录写者互斥**（写 vs 写、写 vs rename）：worker 线程
+        # 的 `write_file`（复核目录存在 → 扫描 → 写盘）与 loop 线程的 `archive` /
+        # `unarchive`（全部检查 → rename）互斥。挡的是同名上传互相覆盖，以及 rename
+        # 之后 `atomic_write_bytes` 的 `mkdir(parents=True)` 把 live 目录重建出来
+        # （live + `.archive` 双存在，issue #338）。`write_file` 不建目录：目录不在
+        # 抛 `SessionDirMissing`（创建是 `create_session` 的事）。作用域 = 同一进程、
+        # 同一个 store 实例（没有跨进程文件锁）；`write_media` 在 loop 线程上同步跑
+        # （与 archive 同线程），不需要它。
         #
-        # `write_media` 今天不拿这把锁也安全：媒体上传在 **loop 线程**上同步跑
-        # （`gateway/routes/session.py` 直接调 `upload_media`，与 archive 同线程，
-        # 没有交错点）。谁把它挪进 `asyncio.to_thread`（比如为 64 MiB 图片），这个
-        # 洞就会重开 —— 那时 `write_media` 也必须拿这把锁。
+        # `_archive_lock` = **归档区 history 形态互斥**：`compress_archived` 的
+        # `os.replace(tmp, gz)` + 删 plain（微秒级）与 `_heal_dual_form` 的删 plain
+        # 在锁内，`unarchive` 的解压 + rename 整段也在锁内。挡的是两种静默丢数据：
+        # ①压缩 install 后未删 plain 时 unarchive 删掉新 `.gz`，压缩再删 plain →
+        # 两份都没了；②unarchive 解压后未 rename 时压缩又把 plain 压成 `.gz` →
+        # live 只剩 `.gz`。
+        #
+        # 压缩的写 tmp + 全量解压校验在锁外：事件循环上的 `unarchive` 等
+        # `_archive_lock` 只等微秒级 install，与 history 大小无关；最多是压缩的
+        # worker 线程等一次 `unarchive` 的解压。`unarchive` 等 `_file_lock` 只等另一个
+        # 会话目录写者（write_file / archive），也不等压缩。
         self._file_lock = threading.Lock()
+        self._archive_lock = threading.Lock()
 
     @property
     def root(self) -> Path:
@@ -509,13 +689,17 @@ class FileSessionStore(SessionStore):
     # ── 查询 ──────────────────────────────────
 
     def exists(self, session_id: str) -> bool:
-        """精确判断 session 是否存在（判据：metadata 或 history.jsonl）。"""
+        """精确判断 session 是否存在（判据：metadata 或 history 的**两种形态**）。
+
+        ``history.jsonl.tmp``（压缩 / 解压的中间态）**不算内容**——它随时可能
+        被半途删掉，认它等于把一个内部临时文件当成会话。
+        """
         session_dir = self._session_dir(session_id)
         if not session_dir.is_dir():
             return False
         return (session_dir / self._METADATA).exists() or (
-            session_dir / FileMessageLog._HISTORY
-        ).exists()
+            _history_file(session_dir) is not None
+        )
 
     def has_archivable_content(self, session_id: str) -> bool:
         """检查会话是否有标题、历史或标签。"""
@@ -658,17 +842,31 @@ class FileSessionStore(SessionStore):
         流式：命中即停——标题只用这一条文本，不把整份历史读进内存；解析与
         "跳过损坏行"复用 ``MessageLog.iter_all``，不另写一份。日志不可读
         返回 None（上层按"无标题"处理）。
+
+        异常集用 ``UNREADABLE_HISTORY_ERRORS``：live 区的 history 永远是 plain，
+        压缩形态的专属异常（``EOFError`` / ``zlib.error``）正常不会出现，这里
+        只是与归档读口同一组兜底；记账只在**归档**读口做（见下一个方法）。
         """
         try:
             return first_user_title(self.open_log(session_id).iter_all())
-        except OSError:
+        except UNREADABLE_HISTORY_ERRORS:
             return None
 
     def _first_user_message_at(self, session_dir: Path) -> str | None:
-        """按**目录**取标题回退素材（归档区路径用；live 区走 ``open_log``）。"""
+        """按**目录**取标题回退素材（归档区路径用；live 区走 ``open_log``）。
+
+        归档区的 history 可能是压缩形态：读不动（坏 ``.gz``）时降级为"无标题"
+        ——一条坏归档不该打挂整个归档列表（``list_archived`` 的重建 / 收编路径
+        都走这里）。**只有「档案坏了」那一类**才记 ``archive_corrupt``：权限 /
+        目录刚被删的 ``OSError`` 不是压缩损坏，记成 ``archive_corrupt`` 会把
+        指标指向错误的方向（仍然留一行 WARNING，不静默）。
+        """
         try:
             return first_user_title(FileMessageLog(session_dir).iter_all())
-        except OSError:
+        except UNREADABLE_HISTORY_ERRORS as e:
+            if isinstance(e, _CORRUPT_HISTORY_ERRORS):
+                record_error("store", "archive_corrupt")
+            log.warning(f"Archived history at {session_dir} is unreadable: {e}")
             return None
 
     # ── 归档区 ────────────────────────────────
@@ -783,22 +981,199 @@ class FileSessionStore(SessionStore):
         self._upsert_archive_index(entry)
 
     def unarchive(self, session_id: str) -> None:
-        """移回 live 区 + 删除索引条目（索引失败不回滚移动——目录是事实源）。"""
+        """移回 live 区 + 删除索引条目（索引失败不回滚移动——目录是事实源）。
+
+        归档区可能是压缩形态：先把 ``history.jsonl.gz`` 解压回 ``history.jsonl``
+        再搬（live 区永远是 plain——``append`` 的尾部恢复契约不认压缩文件）。
+        解压校验不过就**不动目录**（不半恢复），错误交给调用方。
+        """
         safe_id = validate_session_id(session_id)
         source = self._archive_root() / safe_id
         target = self._root / safe_id
-        with self._file_lock:
-            # 同上：检查与 rename 不可分。锁外检查会被并发 write_file 穿过——
-            # 它在锁内刚写完就让 target 存在，这里再 rename 撞 ENOTEMPTY；反过来
-            # 在途写也可能落进还没回来的旧路径。
+        with self._file_lock, self._archive_lock:
+            # 两把锁一起拿（锁序见 __init__）：_file_lock 挡 write_file / archive
+            # 穿过检查与 rename，_archive_lock 挡压缩在「解压 → rename」窗口里插手。
             if not source.is_dir():
                 raise FileNotFoundError(f"archived session dir not found: {source}")
             if target.exists():
                 raise RuntimeError(
                     f"session '{safe_id}' exists in both live and archive dirs"
                 )
+            self._decompress_history(source)
             os.rename(source, target)
+            # 压缩的 tmp 写在它那侧锁外：目录被搬走时 tmp 会跟着进 live 区，顺手清掉。
+            _discard(target / FileMessageLog._HISTORY_TMP)
         self._remove_from_archive_index(safe_id)
+
+    def compress_archived(self, limit: int = ARCHIVE_COMPRESS_LIMIT) -> int:
+        """把归档区里仍是纯文本的 ``history.jsonl`` 压成 ``.gz``（幂等、可中断）。
+
+        逐条口径见 :meth:`_compress_session_history`（已压缩 / 没有 plain /
+        <8 KB → 跳过；写 tmp → 完整解压校验 → replace → **才**删 plain）。
+
+        预算两道、先到先停：``limit`` 个文件（默认 256）与
+        ``_COMPRESS_BYTE_BUDGET`` 原始字节——存量摊成多轮，一轮 ≈2.5 s CPU
+        （调用方把它放进 ``to_thread``，不占事件循环）。
+
+        锁（``_archive_lock``）只护每次会话的最后两步（``os.replace`` + 删
+        plain，微秒级）：写 tmp 与全量解压校验都在锁外，所以**事件循环上的
+        unarchive 永远不会等一份 history 的压缩**（详见 ``__init__``）。
+
+        崩溃安全只有一条规则：**plain 还在 → 读 plain；plain 已删 → ``.gz``
+        一定已经过完整解压校验**。中间文件名是 ``history.jsonl.tmp``，不在任何
+        判据与读路径里。
+
+        Returns:
+            本次实际压缩的会话数（剩下的下一轮继续：幂等、可中断）。
+        """
+        if limit <= 0:
+            return 0
+        root = self._archive_root()
+        if not root.is_dir():
+            return 0
+        compressed = 0
+        processed_bytes = 0
+        for session_dir in root.iterdir():
+            if compressed >= limit or processed_bytes >= _COMPRESS_BYTE_BUDGET:
+                break
+            if not session_dir.is_dir() or not is_valid_session_id(session_dir.name):
+                continue
+            try:
+                size = self._compress_session_history(session_dir)
+            except OSError as e:
+                # 并发 unarchive 会把目录（连 tmp）搬走；其余 I/O 错同样只跳过
+                # 这一条、不断整轮——下一轮再看。
+                log.warning(f"Archive compress: skipping '{session_dir.name}': {e}")
+                continue
+            if size is None:
+                continue
+            compressed += 1
+            processed_bytes += size
+        if compressed:
+            log.info(f"Archive compress: {compressed} history file(s) compressed")
+        return compressed
+
+    def _compress_session_history(self, session_dir: Path) -> int | None:
+        """（内部）压一个归档会话的 history；返回其原始字节数（跳过 → None）。
+
+        跳过：plain 不在（无历史）/ ``.gz`` 已在（已压缩）/ 小于
+        ``_COMPRESS_MIN_BYTES``（压了不省）。校验不过只删 tmp、**plain 原样
+        不动**并记一次 ``archive_corrupt``。
+
+        **锁外**做写 tmp + 全量解压校验（耗时与文件大小成正比），**锁内**只做
+        ``os.replace`` + 删 plain（微秒级）——事件循环上的 unarchive 因此不必等
+        一份 history 的压缩（见 ``__init__`` 的 ``_archive_lock``）。
+        """
+        plain = session_dir / FileMessageLog._HISTORY
+        gz = session_dir / FileMessageLog._HISTORY_GZ
+        if not plain.exists():
+            return None
+        if gz.exists():
+            # 已压缩。崩溃在「replace 之后、删 plain 之前」会留下两份（`.gz` 是
+            # 校验过的副本）——逐字节相同就删 plain 自愈，不同就什么都不动。
+            self._heal_dual_form(session_dir, plain, gz)
+            return None
+        size = plain.stat().st_size
+        if size < _COMPRESS_MIN_BYTES:
+            return None
+        tmp = session_dir / FileMessageLog._HISTORY_TMP
+        reason: object | None = None
+        try:
+            _write_gzip(tmp, plain)
+        except BaseException:
+            # 写不动（ENOSPC / 权限 / 目录被并发搬走）：不留半截 tmp 当垃圾。
+            _discard(tmp)
+            raise
+        try:
+            actual = _decompressed_size(tmp)
+        except _CORRUPT_HISTORY_ERRORS as e:
+            reason = e
+        except BaseException:
+            # 读侧的非损坏失败（tmp 路径连不上——目录被并发搬走了）：同样清 tmp。
+            _discard(tmp)
+            raise
+        else:
+            if actual != size:
+                reason = ValueError(f"decompressed {actual} bytes, expected {size}")
+        if reason is not None:
+            record_error("store", "archive_corrupt")
+            log.warning(f"Archive compress: {plain} left uncompressed: {reason}")
+            _discard(tmp)
+            return None
+        # 锁内只保留最后两步（微秒级）：装上新文件，再删旧文件。
+        with self._archive_lock:
+            if gz.exists() or not plain.exists():
+                # 期间被并发恢复搬走了（或别的路径已经压完）：这份 tmp 不要了。
+                _discard(tmp)
+                return None
+            os.replace(tmp, gz)
+            _fsync_dir(session_dir)
+            plain.unlink()
+            _fsync_dir(session_dir)
+        return size
+
+    def _heal_dual_form(self, session_dir: Path, plain: Path, gz: Path) -> None:
+        """（内部）已压缩却两份都在（崩溃残留）→ 内容一致就删 plain 自愈。
+
+        只有**逐字节相同**才删：手工拷进来的无关 ``.gz`` 不该让这里动 plain
+        （plain 优先是读路径的红线）。比较在锁外做（要读完两份），删除在锁内做
+        并重新确认两份都在。
+        """
+        try:
+            same = _decompressed_equals(gz, plain)
+        except UNREADABLE_HISTORY_ERRORS:
+            return
+        if not same:
+            return
+        with self._archive_lock:
+            if plain.exists() and gz.exists():
+                plain.unlink()
+                _fsync_dir(session_dir)
+
+    def _decompress_history(self, session_dir: Path) -> None:
+        """（内部）把归档会话的 ``.gz`` 解压回 ``history.jsonl``（幂等）。
+
+        - plain 已在 → no-op（plain 优先），顺手删掉残留的 ``.gz``（崩溃在"删旧
+          文件"之前留下的副本）；
+        - 只有 ``.gz`` → 解压到 ``history.jsonl.tmp.<pid>.<tid>``（读到 EOF：gzip
+          自己核对 CRC32 + 长度）→ ``os.replace`` 成 plain → 删 ``.gz``；
+        - 解压不成 → 删 tmp、``.gz`` 原样保留、记一次 ``archive_corrupt``、抛
+          :class:`ArchiveCorrupt` 给调用方（**不半恢复**）。
+        """
+        plain = session_dir / FileMessageLog._HISTORY
+        gz = session_dir / FileMessageLog._HISTORY_GZ
+        # 上一次恢复半途崩掉留下的中间文件（只有恢复方向用带后缀的那个名字）：
+        # 顺手清掉，免得越积越多。
+        for stale in session_dir.glob(f"{FileMessageLog._HISTORY_TMP}.*"):
+            _discard(stale)
+        if plain.exists():
+            _discard(gz)
+            return
+        if not gz.exists():
+            return
+        tmp = _unpack_tmp(session_dir)
+        try:
+            with gzip.open(gz, "rb") as src, open(tmp, "wb") as dst:
+                shutil.copyfileobj(src, dst, _COPY_CHUNK_BYTES)
+                dst.flush()
+                os.fsync(dst.fileno())
+        except _CORRUPT_HISTORY_ERRORS as e:
+            record_error("store", "archive_corrupt")
+            _discard(tmp)
+            raise ArchiveCorrupt(
+                f"archived history at {gz} is unreadable: {e} — the session was "
+                "left untouched in the archive; repair or remove the damaged "
+                ".gz there to restore it"
+            ) from e
+        except OSError:
+            # 写侧 I/O 失败（ENOSPC / 权限）：不是"档案坏了"，不记账；但同样不
+            # 留半截 tmp（`.gz` 原样保留，恢复不半途）。
+            _discard(tmp)
+            raise
+        os.replace(tmp, plain)
+        _fsync_dir(session_dir)
+        _discard(gz)
+        _fsync_dir(session_dir)
 
     def load_archived_metadata(self, session_id: str) -> SessionMetadata | None:
         """归档会话的 metadata（不在归档区 → None；坏文件由读取口降级成空对象）。"""
@@ -873,10 +1248,14 @@ class FileSessionStore(SessionStore):
     def _has_session_content(
         self, session_dir: Path, metadata: SessionMetadata | None
     ) -> bool:
-        """归档准入、归档索引重建和列表候选共用此判据。"""
+        """归档准入、归档索引重建和列表候选共用此判据。
+
+        history 认两种形态（plain / ``.gz``），但只认两个精确名字——``.tmp``
+        不算内容（见 ``_history_file``）。
+        """
         if metadata is not None and (metadata.session_name or metadata.tags):
             return True
-        return (session_dir / FileMessageLog._HISTORY).exists()
+        return _history_file(session_dir) is not None
 
     # ── 归档索引（内部）───────────────────────
 

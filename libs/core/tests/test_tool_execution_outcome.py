@@ -75,8 +75,14 @@ async def test_tool_records_carry_the_success_bit(tmp_path: Path) -> None:
 
     assert [m.role for m in results] == ["tool", "tool", "tool"]
     assert [m.tool_success for m in results] == [True, False, False]
-    # 落盘位与直播事件同源（这三个终态里由同一个值产出，不存在两套判定）
-    assert [event["success"] for event in sink.finished] == [True, False, False]
+    # 落盘位与直播事件同源（这三个终态里由同一个值产出，不存在两套判定）。
+    # 按调用 id 比、不按完成顺序：工具调用是并发跑的，Read 的扫描现在经
+    # ``asyncio.to_thread``（提案 p-20），先发起的那次不再是先完成的那次。
+    assert {event["id"]: event["success"] for event in sink.finished} == {
+        "ok": True,
+        "missing": False,
+        "unknown": False,
+    }
     # 失败确实是工具自己报的错，不是执行外壳兜底出来的
     missing_result = results[1].content or ""
     assert missing_result.startswith("read_file:"), missing_result

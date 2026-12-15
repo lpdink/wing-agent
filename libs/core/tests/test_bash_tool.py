@@ -311,7 +311,7 @@ class TestFormatting:
         assert "--- partial stderr ---\nerr" in out
 
 
-#: 落盘路径在标记里的那段话（`common/truncate.SpillWriter.note()`）。
+#: 落盘路径在标记里的那段话（`wing.spill.SpillWriter.note()`）。
 _SPILL_RE = re.compile(r"full result saved to: (?P<path>\S*wing_truncated_\S+?\.txt)")
 
 
