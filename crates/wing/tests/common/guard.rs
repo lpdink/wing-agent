@@ -224,7 +224,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// `needle` 在原文里的全部命中。
+    /// 非空 ASCII `needle` 在原文里的全部命中。
     ///
     /// `whole_word` 开启时两侧都不能是标识符字符（`mycrate::app`、`crate::app_ui`、
     /// `CodeBlockKind::` 都不算命中那个针）；判定读**原文**两侧的字符 —— 白空格压缩只是为了
@@ -273,6 +273,7 @@ pub struct BatchHits<'a> {
 }
 
 impl<'a> BatchHits<'a> {
+    /// 搜索词遵循 [`Scanner::hits`] 的约定。
     pub fn new(
         sources: &[Source],
         needles: impl IntoIterator<Item = &'a str>,

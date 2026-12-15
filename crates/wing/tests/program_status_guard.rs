@@ -135,14 +135,18 @@ fn batch_matches_single_queries_in_source_order() {
     let sources = [
         Source {
             path: "z.rs".into(),
-            text: "// 中文\n    BlockKind ::\n        Auth; BlockKind::Auth; BlockKind::Auth;\nCodeBlockKind::Auth;\nBlockKind::AuthExtra;\n".into(),
+            text: "// 中文\n    BlockKind ::\n        Auth; BlockKind::Auth; BlockKind::Auth;\nCodeBlockKind::Auth;\nBlockKind::AuthExtra;\nBlockKind::Permission;\n".into(),
         },
         Source {
             path: "a.rs".into(),
-            text: "BlockKind::Auth;\n".into(),
+            text: "BlockKind::Auth;\nBlockKind::Permission;\n".into(),
         },
     ];
-    let needles = ["BlockKind::Auth", "BlockKind::Permission"];
+    let needles = [
+        "BlockKind::Auth",
+        "BlockKind::Permission",
+        "BlockKind::Question",
+    ];
     for whole_word in [false, true] {
         let batch = BatchHits::new(&sources, needles, whole_word);
         for needle in needles {
@@ -166,7 +170,8 @@ fn batch_matches_single_queries_in_source_order() {
         assert_eq!(found[0].1.line, 2);
         assert_eq!(found[0].1.text, "BlockKind ::");
         assert_eq!(found.last().unwrap().0, "a.rs");
-        assert!(batch.get("BlockKind::Permission").is_empty());
+        assert_eq!(batch.get("BlockKind::Permission").len(), 2);
+        assert!(batch.get("BlockKind::Question").is_empty());
     }
 }
 

@@ -52,6 +52,8 @@ const APP_FILE: &str = "app/mod.rs";
 /// 向导与 CLI 分发所在文件。
 const CMD_FILE: &str = "cmd/mod.rs";
 
+const PRODUCTION_ANCHORS: &[&str] = &[SESSION_FILE, APP_FILE, CMD_FILE];
+
 /// 一个**测试专用**文件的样本（`app/mod.rs` 的 `#[cfg(test)] mod tests;` 拥有整个目录）：
 /// 门禁必须把它排除，也要证明排除不是"扫漏了"。
 const TEST_ONLY_SAMPLE: &str = "app/tests/mod.rs";
@@ -82,9 +84,10 @@ struct ProductionScan {
 }
 
 fn production_scan() -> &'static ProductionScan {
+    // 锚点检查 panic 后，下一条测试仍能报出缺失文件。
     static SCAN: OnceLock<ProductionScan> = OnceLock::new();
     SCAN.get_or_init(|| {
-        let sources = production_sources(&[SESSION_FILE, APP_FILE, CMD_FILE], &[TEST_ONLY_SAMPLE]);
+        let mut sources = production_sources(PRODUCTION_ANCHORS, &[TEST_ONLY_SAMPLE]);
         let needles = [
             INSTALL_CALL,
             BEGIN_CALL,
@@ -97,6 +100,7 @@ fn production_scan() -> &'static ProductionScan {
             PASTE_EVENTS_BYTES,
         ];
         let hits = BatchHits::new(&sources, needles, WHOLE_WORD);
+        sources.retain(|source| PRODUCTION_ANCHORS.contains(&source.path.as_str()));
         ProductionScan { sources, hits }
     })
 }
