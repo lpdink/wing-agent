@@ -112,6 +112,48 @@ fn text_payload_lands_in_the_composer() {
     assert_eq!(app.input.text(), "hello 图片");
 }
 
+#[test]
+fn text_paste_sources_preserve_line_endings_through_submit() {
+    use crate::app::intent::{FetchPayload, FetchResult};
+    use crate::ui::input_area::{InputAction, SubmitPayload};
+
+    #[derive(Debug)]
+    enum Source {
+        Terminal,
+        Osc,
+        Local,
+    }
+
+    let raw = "a\rb\r\nc\nd";
+    for source in [Source::Terminal, Source::Osc, Source::Local] {
+        let mut app = app_with_draft("前后");
+        app.input.move_left();
+        match source {
+            Source::Terminal => app.handle_paste(raw),
+            Source::Osc => app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
+                raw.into(),
+            ))),
+            Source::Local => app.handle_fetch_result(FetchResult {
+                session_id: "test-session".into(),
+                payload: FetchPayload::ClipboardPaste(Ok(PasteOutcome::Text(raw.into()))),
+            }),
+        }
+        assert_eq!(
+            app.input.text(),
+            "前[Pasted text #1 +3 lines]后",
+            "{source:?}"
+        );
+        let action = app
+            .input
+            .handle_key(key(crossterm::event::KeyCode::Enter), app.input.chrome());
+        assert_eq!(
+            action,
+            InputAction::Submit(SubmitPayload::text("前a\nb\nc\nd后")),
+            "{source:?}"
+        );
+    }
+}
+
 /// 文本走的就是 `handle_paste`：模态挡板的语义自动一致（这里用「模态选择面板开着」
 /// 这条最显眼的挡板），不需要通道各自实现一遍。
 #[test]

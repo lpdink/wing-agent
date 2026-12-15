@@ -506,7 +506,8 @@ impl App {
         } else {
             self.input.move_draft_end();
             if !submission.content.is_empty() {
-                self.input.insert_str(&format!("\n{}", submission.content));
+                self.input
+                    .insert_literal(&format!("\n{}", submission.content));
             }
         }
         for image in submission.images {

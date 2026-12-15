@@ -998,6 +998,44 @@ async fn a_text_only_send_also_gives_the_text_back() {
     assert_eq!(app.input.text(), "hello");
 }
 
+#[test]
+fn failed_send_restores_original_line_endings_and_whitespace() {
+    for raw in ["a\rb\r\nc\nd", "a\rb", "x \r\n"] {
+        for draft in ["", "新稿"] {
+            let mut app = app_with_draft(draft);
+            app.input.move_left();
+            send(&mut app, None, raw, vec![]);
+            assert!(app.chat.pending.is_empty());
+
+            let expected = if draft.is_empty() {
+                raw.to_owned()
+            } else {
+                format!("{draft}\n{raw}")
+            };
+            assert_eq!(
+                app.input.expand_and_get_text(),
+                expected,
+                "restoring {raw:?} into {draft:?}"
+            );
+            assert_eq!(
+                app.input.submit_payload().text,
+                expected.trim(),
+                "resubmitting {raw:?} from {draft:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_image_only_send_adds_no_line_to_an_existing_draft() {
+    let mut app = app_with_draft("新稿");
+    app.input.move_left();
+    send(&mut app, None, "", vec![image(0x01, 10)]);
+
+    assert_eq!(app.input.text(), "新稿[Image #1 8×8 10B]");
+    assert_eq!(app.input.expand_and_get_text(), "新稿");
+}
+
 /// 回填时草稿里已经有东西（用户在消息在飞的那几秒里又打了字）：**不覆盖**——
 /// 失败的消息追加在末尾，草稿里原有的内容（含 chip）一根不动。
 #[tokio::test]
