@@ -23,6 +23,7 @@ Rust 侧的 ``crates/wing-api-client/src/models.rs`` 是**手写镜像**（没�
 from __future__ import annotations
 from .agent import ResolveAgentRequest, ResolvedAgent
 from .errors import (
+    DISK_FULL_ERROR_CODE,
     HTTP_ERROR_TYPES,
     ErrorResponse,
     disk_full_detail,
@@ -139,6 +140,7 @@ __all__ = [
     "CompactRequest",
     "CompactResponse",
     "ConnectResponse",
+    "DISK_FULL_ERROR_CODE",
     "ContextStatsInfo",
     "CreateSessionRequest",
     "CreateSessionResponse",

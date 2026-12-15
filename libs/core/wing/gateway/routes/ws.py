@@ -39,7 +39,7 @@ from wing.request_context import (
 
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
 from wing.gateway.protocol import (
-    HTTP_ERROR_TYPES,
+    DISK_FULL_ERROR_CODE,
     ClientRequest,
     ConnectResponse,
     ToolCallResult,
@@ -195,7 +195,7 @@ async def handle_ws(ws: WebSocket) -> None:
                     error_code=(
                         getattr(e, "code", None)
                         if rejected
-                        else (HTTP_ERROR_TYPES[507] if disk_full else None)
+                        else (DISK_FULL_ERROR_CODE if disk_full else None)
                     ),
                 )
                 await server.send_ws_error(ws, error)

@@ -392,6 +392,56 @@ class TestFileLogStreaming:
         # 「结果未知」的语义没变：尾部边界留着，读端只暴露已确认的前缀。
         assert log.requires_recovery()
 
+    def test_tail_recovery_out_of_space_names_the_cause(self, tmp_path, monkeypatch):
+        """续写前的尾部恢复自己也会满盘（`_restore_tail` 第一行是 `f.flush()`）。
+
+        与「回滚失败」是相邻但不同的分支：语义仍是「先恢复再写」的
+        HistoryWriteUncertain（不是 507），但盘满这个事实要留痕——消息里点名
+        errno 与目标路径，盘上的边界不动（下一次还要重试恢复）。
+        """
+        import errno
+        import os
+
+        from wing.store import HistoryWriteUncertain
+        from wing.store.file import FileMessageLog
+
+        log = FileMessageLog(tmp_path)
+        log.append([{"role": "user", "content": "keep"}])
+        hist = tmp_path / "history.jsonl"
+        inode = hist.stat().st_ino
+        real_fsync = os.fsync
+
+        def fail_fsync(fd):
+            if os.fstat(fd).st_ino == inode:
+                raise OSError("history fsync failed")
+            real_fsync(fd)
+
+        def fail_truncate(*_args):
+            raise OSError("history truncate failed")
+
+        # 先造出「尾部边界还在」的状态（上一次追加的结果未知）
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", fail_fsync)
+            patch.setattr(os, "ftruncate", fail_truncate)
+            with pytest.raises(HistoryWriteUncertain, match="could not be rolled back"):
+                log.append([{"role": "user", "content": "uncertain"}])
+        assert log.requires_recovery()
+
+        def boom(self, f, offset):
+            raise OSError(errno.ENOSPC, "No space left on device", str(hist))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(FileMessageLog, "_restore_tail", boom)
+            with pytest.raises(HistoryWriteUncertain) as caught:
+                log.append([{"role": "user", "content": "later"}])
+
+        message = str(caught.value)
+        assert "requires tail recovery" in message, message
+        assert "No space left on device" in message, message
+        assert str(hist) in message, message
+        assert log.requires_recovery()
+        assert b"later" not in hist.read_bytes()
+
     def test_uncertain_append_limits_shared_reads_until_retry(
         self, tmp_path, monkeypatch
     ):

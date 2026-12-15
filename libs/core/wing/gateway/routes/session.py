@@ -30,6 +30,7 @@ from wing.gateway.protocol import (
     CompactResponse,
     CreateSessionRequest,
     CreateSessionResponse,
+    ErrorResponse,
     FileUploadResponse,
     ForkSessionRequest,
     ForkSessionResponse,
@@ -796,6 +797,12 @@ async def tag_session(
 @router.post(
     "/api/session/compact",
     response_model=CompactResponse,
+    responses={
+        507: {
+            "model": ErrorResponse,
+            "description": "磁盘写满 / 配额用尽（disk_full）",
+        },
+    },
     summary="压缩 session 上下文",
 )
 async def compact_session(

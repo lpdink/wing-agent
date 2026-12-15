@@ -34,6 +34,10 @@ class ErrorResponse(BaseModel):
 # error="setup_mode"（gateway/setup_guard.py 与 app.py 的 SetupModeError 处理器）。
 # 不要把这里写成 "setup_mode"——那会让所有 503（含未来的其它降级态）都被
 # Rust 侧的 is_setup_mode() 误判。
+#: 507 的 ``error`` 码——字面量只写这一次（四个出口共用；WS 错误帧的
+#: ``error_code`` 也是它）。
+DISK_FULL_ERROR_CODE = "disk_full"
+
 HTTP_ERROR_TYPES: dict[int, str] = {
     400: "bad_request",
     401: "unauthorized",
@@ -44,10 +48,11 @@ HTTP_ERROR_TYPES: dict[int, str] = {
     500: "internal_error",
     503: "service_unavailable",
     504: "gateway_timeout",
-    # 507 只有一个产出方（gateway/app.py 的 OutOfSpaceError 处理器）：写路径上
-    # 的 ENOSPC / EDQUOT。它不是可重试的 5xx——重试不会让磁盘多出空间，所以
-    # 要有自己的码让调用方停手（Rust 侧 is_disk_full()）。
-    507: "disk_full",
+    # 写路径写不进去（磁盘满 / 配额用尽，ENOSPC / EDQUOT）。它不是可重试的 5xx
+    # ——重试不会让磁盘多出空间，所以要有自己的码让调用方停手（Rust 侧
+    # is_disk_full()）。与 503 不同：这个码**只有一种**语义，四个出口
+    # （app 的 handler / settings / compact / WS 错误帧）共用它，不各自另起字面量。
+    507: DISK_FULL_ERROR_CODE,
 }
 
 

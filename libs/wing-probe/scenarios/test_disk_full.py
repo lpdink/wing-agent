@@ -152,9 +152,11 @@ async def test_disk_full_writes_surface_as_507_disk_full(probe: Probe) -> None:
     )
 
     # 计数器直读（kind 必须在 `_KINDS` 白名单里，否则 record_error 静默丢弃）：
-    # ① 与 ③ 走的是 store 的写路径（② 是 config，不在 store 里）。
+    # ① 与 ③ 走的是 store 的写路径（② 是 config，不在 store 里）。下界而不是等值
+    # ——hook 装好之后进程里**所有** metadata / config 写入都会失败，任何一次偶然
+    # 落盘都会让等值断言与被测的三条端点无关地变红。
     metrics = await scrape_metrics(http)
-    assert metrics.value("wing_errors_total", component="store", kind="no_space") == 2
+    assert metrics.value("wing_errors_total", component="store", kind="no_space") >= 2
     # 每一次失败都是 507 不是 500：请求计数里也是新状态码。
     for route in ("/api/session/send", "/api/settings/set", "/api/session/create"):
         assert (
@@ -164,7 +166,7 @@ async def test_disk_full_writes_surface_as_507_disk_full(probe: Probe) -> None:
                 route=route,
                 status="507",
             )
-            == 1
+            >= 1
         ), route
     # 事故里那条 grep 的信号没丢：翻译点打了带 errno 与目标路径的 WARNING
     # （12-15 那次的 `grep -c "No space left" = 212` 命中的就是这一行）。

@@ -213,9 +213,15 @@ class FileMessageLog(MessageLog):
                 try:
                     self._restore_tail(f, previous)
                 except OSError as exc:
+                    # 续写前的尾部恢复同样要写盘（`f.flush()` 是它的第一行）：
+                    # 满盘时它自己就会 ENOSPC。语义仍是「先恢复再写」的
+                    # HistoryWriteUncertain（不是 507），但盘满要留痕——计数 +
+                    # 消息里点名 errno 与目标路径。
                     record_error("store", "write_uncertain")
+                    if is_out_of_space(exc):
+                        record_error("store", "no_space")
                     raise HistoryWriteUncertain(
-                        "history requires tail recovery"
+                        f"history requires tail recovery (target {hist}): {exc}"
                     ) from exc
             try:
                 for blob in blobs:
