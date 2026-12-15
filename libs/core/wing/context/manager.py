@@ -584,13 +584,12 @@ class ContextManager:
             [*messages, next_message] if next_message is not None else messages
         )
         compactor = self.compactor
-        if compactor is None:
-            return False
         # 换入判定取「服务端口径」与「本地估算(prospective)」的大者：服务端口径只量到
         # **上一次**调用为止的窗口（`resolve_context_tokens` 在有服务端数字时直接短路掉
         # messages 这一位），这一轮新增的输入 / 工具结果进不了判定——于是每个压缩周期都
         # 会先发出一发越过声明窗口的请求；上游按窗口硬校验时那一发是 400，而没有成功
         # 响应就没有新 usage ⇒ 锚点永远到不了窗口 ⇒ 换入永不触发（会话只能手动 /compact）。
+        # `context_tokens(prospective, None)` 走的是「服务端口径缺失 ⇒ 本地估算」那条分支。
         #
         # 估算按设计高估约 10%（`token_counter.py`），只会让已经算好的摘要**早一点**换入
         # （切点与摘要内容仍由 pending 的 start/end uuid 决定）。它只 sum 消息、不含
@@ -604,9 +603,11 @@ class ContextManager:
         # 不把这个 max 写进 `Compactor.need_apply_compact`：它 doc 与用例的契约是
         # server-wins（`server_tokens overrides local estimation`），而「这一发会不会
         # 越窗」要的是 prospective——只有组装期知道下一发带什么。
-        measured = server_tokens or 0
-        estimated = compactor.context_tokens(prospective, None)  # None → 只要本地估算
-        if max(measured, estimated) < compactor.context_window_tokens:
+        if (
+            compactor is None
+            or max(server_tokens or 0, compactor.context_tokens(prospective, None))
+            < compactor.context_window_tokens
+        ):
             return False
         tools = current_tools()
         self._apply_pending_compact(messages, end_idx, next_message=next_message)
