@@ -8,8 +8,8 @@ head。`_last_prompt_tokens` 是 `resolve_context_tokens` 的唯一来源（压�
 
 - `need_early_trigger` 假阳性 → 起一次多余的后台压缩，链其实已被压小、整窗再被压成
   一条摘要；
-- 那个值同时 ≥ `context_window_tokens` → `need_apply_compact` 也假阳性 → 下一个请求
-  把当时的整条链换成一个摘要节点（用户可感知为「对话被吞掉」）。
+- 那个值同时 ≥ `context_window_tokens` → 换入判定也假阳性 → 下一个请求把当时的整条链
+  换成一个摘要节点（用户可感知为「对话被吞掉」）。
 
 本文件用真实的请求组装路径（`get_messages_for_llm` → `_last_prompt_tokens`）复现这条
 序列，不手工摆私有状态。阈值按千级设置，让 early / apply 在几步内确定性触发。
