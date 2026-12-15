@@ -626,6 +626,15 @@ pub struct SessionInfoResponse {
     /// 创建该会话的父会话 id（血缘）；根会话为 None。
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// 最近一次收口轮次的结束时刻（本地 naive ISO，与 `last_interaction` 同口径）。
+    /// 不透明字符串：客户端不解析，只在 `wing wait` 里原样回显——调用方据此判断这个
+    /// 结局是不是自己等的那一轮（中断收场不发 `turn_result`，字段会停在上一轮）。
+    /// 缺键 = 该会话还没有收口过（`None`）。
+    pub last_turn_end: Option<String>,
+    /// 最近收口轮次的 subtype（success / error_during_execution / error_max_turns）。
+    /// `/api/session/info` 自 #230 起一直在发；这个镜像此前没声明，serde 静默丢掉。
+    /// 缺键 = 还没有收口过（`None`）。
+    pub last_turn_subtype: Option<String>,
     #[serde(default)]
     pub status: String,
     pub context_stats: ContextStatsInfo,
