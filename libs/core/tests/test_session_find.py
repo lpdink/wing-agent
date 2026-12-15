@@ -176,6 +176,34 @@ def test_the_snippet_folds_newlines_into_spaces(tmp_path: Path) -> None:
     assert "second NEEDLE line" in snippet
 
 
+def test_a_corrupt_or_non_dict_line_is_never_a_hit(tmp_path: Path) -> None:
+    """坏行 / 非 dict 的 JSON 行不是记录：不计数，也不产生会话行。"""
+    path = tmp_path / "history.jsonl"
+    path.write_bytes(
+        json.dumps({"role": "user", "ts": TS, "content": "NEEDLE ok"}).encode() + b"\n"
+        b"not json at all NEEDLE\n"
+        b'["NEEDLE", "a list is not a record"]\n'
+    )
+    outcome = scan_sessions([SID], lambda _sid: open(path, "rb"), "NEEDLE")
+    assert outcome.scan.matches == 1
+    assert outcome.matches[0].count == 1
+
+
+def test_malformed_content_blocks_degrade_to_an_empty_snippet(tmp_path: Path) -> None:
+    """`content_blocks` 不是块数组（坏数据）不该把整轮扫描打挂。"""
+    path = _write_history(
+        tmp_path,
+        SID,
+        [
+            {"role": "assistant", "ts": TS, "content_blocks": "NEEDLE"},
+            {"role": "assistant", "ts": TS, "content_blocks": ["NEEDLE plain string"]},
+        ],
+    )
+    outcome = scan_sessions([SID], _opener({SID: path}), "NEEDLE")
+    assert outcome.scan.matches == 2, "两行都命中了（字节层），只是没有正文可摘"
+    assert outcome.matches[0].snippet == ""
+
+
 def test_an_assistant_hit_snippets_its_text_block(tmp_path: Path) -> None:
     """assistant 的正文在 `content_blocks`（`content` 是派生字段、落盘不写）。"""
     path = _write_history(
