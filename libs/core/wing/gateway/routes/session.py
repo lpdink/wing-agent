@@ -211,8 +211,9 @@ async def subscribe(
         raise HTTPException(status_code=404, detail="session not found")
     except InvalidInputError as e:
         # kinds 里有不是 EVENT_TYPES 的名字——请求的输入问题 → 400，不静默当成
-        # 「这条订阅什么都收不到」。白名单的校验在 EventBus 一侧（唯一词表那儿），
-        # 这里只做窄捕获：其它 ValueError 是内部故障，不该被报成客户端的错。
+        # 「这条订阅什么都收不到」。词表校验只有一处（`normalize_event_kinds`，
+        # `runtime.subscribe` 在加载会话之前调用它）；这里只做窄捕获：其它
+        # ValueError 是内部故障，不该被报成客户端的错。
         raise HTTPException(status_code=400, detail=str(e))
     return OkResponse()
 

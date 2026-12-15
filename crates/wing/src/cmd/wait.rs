@@ -286,7 +286,11 @@ fn handle_wait_event(
             }
             Ok(())
         }
-        Some(_) => Ok(()), // ignore other events — the subscription's `kinds` already excludes them
+        // Other events are ignored: the subscription's `kinds` keeps the live
+        // stream to `turn_result` already, and the direct pushes it cannot
+        // filter (`session_init` / `context_stats` from `_push_sync`) are not
+        // wait's business either.
+        Some(_) => Ok(()),
         None => Err(ws_stream_ended_error(close_reason, pending)),
     }
 }

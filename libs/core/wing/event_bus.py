@@ -9,7 +9,8 @@ wing/event_bus.py — 全局事件总线
   - 单例：全局唯一，被所有模块引用
   - 同步 emit：不阻塞 agent，subscriber 自行调度异步
   - scope 由投递者指定：投递者知道事件应该发给谁
-    - scope="session"：发给订阅了该 session_id 的所有 client
+    - scope="session"：发给订阅了该 session_id、且订阅的 kinds 白名单放行这种
+      type 的 client（`route_attach(kinds=…)`；白名单缺省 = 全部）
     - scope="global"：发给所有 client
   - request_id / session_id 由 RequestContext 维护，
     WingRuntime 在协程开头 set_request_context()
@@ -185,10 +186,11 @@ class EventBus:
     ) -> None:
         """把 client 挂到 session 上，并可选地收窄它要收的实时事件。
 
-        ``kinds`` 是这条订阅的白名单（``None`` = 全部，空 = 一条都不收；校验口径
-        见 :func:`normalize_event_kinds`）。同一个 client 重复订阅同一个 session
-        是**刷新**这条订阅：白名单由最后一次覆盖（路由表记的是「最近一次订阅意图」，
-        不是并集），入表序号（决定收件人顺序）保持首次挂上时的那一个。
+        ``kinds`` 是这条订阅的白名单，可以是请求里的原始值，也可以是
+        :func:`normalize_event_kinds` 的结果（幂等）。``None`` = 全部，空 = 一条
+        都不收。同一个 client 重复订阅同一个 session 是**刷新**这条订阅：白名单由
+        最后一次覆盖（路由表记的是「最近一次订阅意图」，不是并集），入表序号
+        （决定收件人顺序）保持首次挂上时的那一个。
         """
         whitelist = normalize_event_kinds(kinds)
         route = self._sessions_by_client.get(client_id)

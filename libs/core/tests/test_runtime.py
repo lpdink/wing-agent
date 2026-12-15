@@ -245,19 +245,30 @@ class TestSubscription:
             runtime.subscribe("client-1", "no-such-session", kinds=["turn_ressult"])
         assert "client-1" not in event_bus.routing_table
 
+    @pytest.mark.parametrize("replay", [True, False])
     @pytest.mark.asyncio
-    async def test_subscribe_kinds_narrow_only_the_live_stream(self, runtime: Any):
-        """``kinds`` 只筛实时事件；``replay=False`` 单独管快照。"""
+    async def test_subscribe_kinds_only_narrows_the_live_stream(
+        self, runtime: Any, replay: bool
+    ):
+        """``kinds`` 只筛实时流；订阅那一刻的快照由 ``replay`` 单独管。
+
+        ``replay=True`` + ``kinds`` 是 ``SubscribeRequest.kinds`` 描述里写死的
+        组合：订阅时照样拿到整份 ``sync_session``（快照不经路由表，kinds 管不着），
+        之后的增量只剩白名单里的那些。
+        """
         session = runtime.create_session()
         sid = session.session_id
         received: list = []
         event_bus.subscribe(lambda e: received.append(e))
 
-        runtime.subscribe("client-1", sid, replay=False, kinds=["turn_result"])
-        # 快照按 replay 走：不推 sync_session，但 session_init / context_stats 照发。
-        assert [e.type for e in received if e.type == "sync_session"] == []
-        assert [e.type for e in received if e.type == "session_init"] == [
-            "session_init"
+        runtime.subscribe("client-1", sid, replay=replay, kinds=["turn_result"])
+        snapshot = [e for e in received if e.type == "sync_session"]
+        assert [e.target.client_ids for e in snapshot] == (
+            [["client-1"]] if replay else []
+        )
+        # session_init / context_stats 是 _push_sync 的直投，kinds 管不着。
+        assert [e.target.client_ids for e in received if e.type == "session_init"] == [
+            ["client-1"]
         ]
         received.clear()
 

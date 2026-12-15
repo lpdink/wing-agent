@@ -7,6 +7,7 @@ from wing.event import (
     DeliveredEvent,
     EventTarget,
     ReasoningEvent,
+    SessionHistoryRefreshedEvent,
     TextEvent,
     TurnResultEvent,
     WingEvent,
@@ -442,6 +443,15 @@ def turn_result() -> TurnResultEvent:
     return TurnResultEvent(session_id="session-1", target=EventTarget(scope="session"))
 
 
+def history_refresh() -> SessionHistoryRefreshedEvent:
+    return SessionHistoryRefreshedEvent(
+        session_id="session-1",
+        pending_user_messages=[],
+        status="idle",
+        target=EventTarget(scope="session"),
+    )
+
+
 class TestKindsWhitelist:
     """route_attach(kinds=…)：实时事件在 emit 里按白名单筛收件人.
 
@@ -496,6 +506,24 @@ class TestKindsWhitelist:
         # 重新挂上是一次全新的订阅：默认收全部事件（旧白名单不能残留）。
         bus.route_attach("client-a", "session-1")
         assert emit_recipients(bus, reasoning()) == ["client-a"]
+
+    def test_history_refresh_is_a_routed_event_so_kinds_filters_it_too(
+        self, bus: EventBus
+    ):
+        """压缩后重建历史的那份快照走路由（scope=session），同样受 kinds 管。
+
+        `SubscribeRequest.kinds` 的描述里写死了这条边界：`replay` 只管订阅那一
+        刻的 `sync_session`，`session_history_refreshed` 要收就得写进白名单。
+        """
+        bus.route_attach("narrow", "session-1", kinds=["turn_result"])
+        bus.route_attach("wide", "session-1")
+
+        assert emit_recipients(bus, history_refresh()) == ["wide"]
+
+        bus.route_attach(
+            "narrow", "session-1", kinds=["turn_result", "session_history_refreshed"]
+        )
+        assert emit_recipients(bus, history_refresh()) == ["narrow", "wide"]
 
     def test_detach_client_forgets_the_whitelist(self, bus: EventBus):
         bus.route_attach("client-a", "session-1", kinds=["turn_result"])
