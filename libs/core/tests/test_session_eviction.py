@@ -7,6 +7,7 @@
 - touch（会话状态变化重置空闲计时器）与 reaper 的 EventBus 触摸通道；
 - 逐出 → ``ensure_loaded`` 水合（链完整、磁盘状态不动、provider 已关闭）；
 - ``release_session`` 的语义（幂等 / 钉住拒绝 / 未知会话）；
+- ``wait_teardowns``：集合里躺着一个已完成的拆解 task 时仍返回（issue #347）。
 
 时钟全部注入（``now=`` 参数与假时钟），不依赖真实等待时长。
 """
@@ -24,6 +25,8 @@ from wing.event import DeliveredEvent
 from wing.event_bus import event_bus
 from wing.runtime import WingRuntime
 from wing.schema import Message
+from wing.session import SessionManager
+from wing.store import MemorySessionStore
 
 
 def _runtime() -> WingRuntime:
@@ -466,3 +469,33 @@ class TestHydration:
             assert event_bus.subscribers_of(sid) == {"client-x"}
         finally:
             runtime.unsubscribe("client-x", sid)
+
+
+class TestWaitTeardowns:
+    """``wait_teardowns`` 的等待语义（issue #347）。"""
+
+    @pytest.mark.timeout(5)  # 回归（集合里有已完成的 task）会挂起，而不是失败
+    @pytest.mark.asyncio
+    async def test_returns_with_a_finished_teardown_still_tracked(self):
+        """已完成但还在集合里的 task 不能让 `wait_teardowns` 空转。
+
+        机制见 ``SessionManager.wait_teardowns``：``evict`` 排下的拆解完成后，
+        清理它的 discard 回调还排在 ready 队列里，这个窗口就是 #347 的现场。
+        """
+        manager = SessionManager(
+            {"memory": MemorySessionStore()}, default_backend="memory"
+        )
+        session = manager.create_session()
+        manager.evict(session.session_id, reason="test", category="released")
+
+        rounds = 0
+        while not any(t.done() for t in manager._teardowns):
+            rounds += 1
+            assert rounds < 50, "没有等到「已完成但仍被跟踪」的那个窗口"
+            await asyncio.sleep(0)
+        assert manager._teardowns and all(t.done() for t in manager._teardowns)
+
+        await manager.wait_teardowns()
+
+        await asyncio.sleep(0)  # 让排队的 discard 落地
+        assert not manager._teardowns

@@ -62,9 +62,12 @@ tracing-appender = "0.2"
 
 # HTTP client
 # `query` 是 reqwest 0.13 起的显式 feature（默认关闭），`.query(...)` 依赖它。
+# 网关按 Accept-Encoding 协商 gzip（GZipMiddleware）——客户端不主动协商就一个字节
+# 都省不下来，`gzip` 让 reqwest 自动发 `Accept-Encoding: gzip` 并透明解码
+# （带 Range 的请求不加、已被解码的响应会移除 Content-Length）。
 # TLS 未启用（只连本地 http://127.0.0.1）；若将来需要 https：0.13 默认
 # rustls + aws-lc-rs（编译需 C 工具链），交叉编译建议改用 rustls-no-provider。
-reqwest = { version = "0.13", default-features = false, features = ["json", "query"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "gzip"] }
 
 # Error handling
 thiserror = "2"

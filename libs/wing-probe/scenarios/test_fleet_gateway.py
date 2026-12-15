@@ -5,6 +5,7 @@ import base64
 import json
 import shlex
 import sys
+import time
 from collections.abc import AsyncIterator
 from copy import deepcopy
 from pathlib import Path
@@ -30,39 +31,58 @@ _HUB_AUTH = {
 _REMOTE_AUTH = {"enabled": True, "keys": [{"key": "fleet-remote-key"}]}
 
 
-class _Hub(ProbeEnv):
+class _FleetEnv(ProbeEnv):
+    """带独立 fleet 配置段的真网关：ssh config 与 fleet 段由场景给定。
+
+    每个 env 一份 ssh config 文件（按 ``root.name`` 区分，同一 ``tmp_path`` 下
+    可以并存多个 env）。
+    """
+
     def __init__(
-        self, root: Path, remote_port: int, offline_port: int, launcher: Path
+        self, root: Path, launcher: Path, *, ssh_config: str, fleet: dict[str, Any]
     ) -> None:
-        ssh_config = root.parent / "test-ssh-config"
-        ssh_config.write_text(
-            "Host working\n HostName dev.test\n User builder\nHost dead\n HostName dead.test\n"
-        )
+        path = root.parent / f"test-ssh-config-{root.name}"
+        path.write_text(ssh_config)
         super().__init__(
             root,
             auth=_HUB_AUTH,
             gateway_bin=launcher,
-            env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": str(ssh_config)},
+            env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": str(path)},
         )
-        self.fleet = {
-            "enabled": True,
-            "remote_port": remote_port,
-            "connect_timeout_seconds": 2,
-            "probe_interval_seconds": 300,
-            "hosts": {
-                "working": {"api_key": "fleet-remote-key"},
-                "dead": {"port": offline_port},
-                "spare.one": {
-                    "api_key": "spare-remote-key",
-                    "future_field": {"keep": True},
-                },
-            },
-        }
+        self.fleet = fleet
 
     def _render_config(self, port: int) -> str:
         document = yaml.safe_load(super()._render_config(port))
         document["fleet"] = self.fleet
         return yaml.safe_dump(document, sort_keys=False)
+
+
+class _Hub(_FleetEnv):
+    def __init__(
+        self, root: Path, remote_port: int, offline_port: int, launcher: Path
+    ) -> None:
+        super().__init__(
+            root,
+            launcher,
+            ssh_config=(
+                "Host working\n HostName dev.test\n User builder\n"
+                "Host dead\n HostName dead.test\n"
+            ),
+            fleet={
+                "enabled": True,
+                "remote_port": remote_port,
+                "connect_timeout_seconds": 2,
+                "probe_interval_seconds": 300,
+                "hosts": {
+                    "working": {"api_key": "fleet-remote-key"},
+                    "dead": {"port": offline_port},
+                    "spare.one": {
+                        "api_key": "spare-remote-key",
+                        "future_field": {"keep": True},
+                    },
+                },
+            },
+        )
 
 
 class _ProxiedRemote:
@@ -141,7 +161,13 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
         yield b"\xfflast"
 
     async with client.stream(
-        "POST", "/m/working/probe/stream", content=upload()
+        "POST",
+        "/m/working/probe/stream",
+        content=upload(),
+        # 不协商 gzip：这条守的是代理「边收边转」的流式语义（块边界原样送达），
+        # 与压缩无关——httpx 默认会带 `Accept-Encoding: gzip`，那样拿到的是解码后
+        # 的块，断言就不再钉块边界了。
+        headers={"Accept-Encoding": "identity"},
     ) as response:
         assert response.status_code == 200
         chunks = response.aiter_raw()
@@ -298,14 +324,19 @@ async def _check_media(client: httpx.AsyncClient, session_id: str) -> None:
         assert response.status_code == 200 and response.content == png
 
 
-@pytest.mark.asyncio
-async def test_fleet_gateway(tmp_path: Path) -> None:
+def _gateway_launcher(tmp_path: Path) -> Path:
     entry = Path(__file__).resolve().parents[2] / "core/tests/_fleet_gateway.py"
     launcher = tmp_path / "gateway"
     launcher.write_text(
         f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(entry))} "$@"\n'
     )
     launcher.chmod(0o700)
+    return launcher
+
+
+@pytest.mark.asyncio
+async def test_fleet_gateway(tmp_path: Path) -> None:
+    launcher = _gateway_launcher(tmp_path)
     async with ProbeEnv(
         tmp_path / "remote",
         gateway_bin=launcher,
@@ -315,6 +346,111 @@ async def test_fleet_gateway(tmp_path: Path) -> None:
         assert remote.port is not None
         async with _Hub(tmp_path / "hub", remote.port, reserve_port(), launcher) as hub:
             await _check_fleet(hub, remote)
+
+
+_THROTTLED_ALIASES = ("dead-a", "dead-b", "dead-c")
+#: 等三台同时停在 ``offline`` 的轮询上界（秒）。得容得下一整个退避周期：退避
+#: 生效后每台 3 s 才重探一次，而一次探测在慢机器上可以占满
+#: ``connect_timeout_seconds=2``（探测期间主机状态是 ``connecting``）。
+_OFFLINE_DEADLINE = 10.0
+
+
+async def _wait_hosts_offline(
+    client: httpx.AsyncClient, aliases: tuple[str, ...], *, within: float
+) -> None:
+    """有界轮询 ``/api/fleet/hosts`` 直到这些 alias 同时停在 ``offline``。
+
+    守门意图是「三台最终都进 offline」，单点采样守不住它：采样点可能正好落在
+    某台的探测窗里（见 ``test_fleet_backoff_throttles_hosts_that_keep_failing``
+    的时间窗说明），那时读到的是 ``connecting``。
+    """
+    deadline = time.monotonic() + within
+    statuses: dict[str, str] = {}
+    while True:
+        hosts = (await client.get("/api/fleet/hosts")).json()["hosts"]
+        statuses = {
+            host["alias"]: host["status"] for host in hosts if host["alias"] in aliases
+        }
+        if statuses == dict.fromkeys(aliases, "offline"):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"hosts did not settle offline within {within:.0f}s: {statuses}"
+            )
+        await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -> None:
+    """一台长期连不上的主机不能每个探活间隔重试一次。
+
+    探活间隔压到 0.1 s，让「退避被 interval 压回」在 4 s 计数窗里显形：退避不生效时
+    ``delay = min(2**f, 60, interval) = interval``，每台在窗里要探二三十次
+    （把 ``_backoff_delay`` 换成恒返 ``interval`` 的破坏态实测 window = 84），越过
+    ``12 × 3 = 36`` 的上界就是这条断言判红的地方；退避生效后连续失败 6 次把上限抬到
+    ``30 × interval = 3 s``，每台 4 s 里只探 7 次（实测 window = 21）。
+
+    「三台最终 offline」用有界轮询等静默点，不单点采样：第 8 次探测最早在第一台首次
+    探测后 3.6 s 发起（6 次 0.1 s 退避 + 3 s 长退避）再加每次探测的固定开销，本地实测
+    ~3.80 s（早于采样点，读到 offline）；开销一旦涨到 0.4 s 上下，探测窗就罩住 4 s
+    采样点，而探测期间状态是 ``connecting``（``_watch`` 开隧道前就写入）——慢机器上
+    单点采样必撞这一下。
+    """
+    launcher = _gateway_launcher(tmp_path)
+    attempts = 0
+
+    async def refuse(
+        _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+
+    backend = await asyncio.start_server(refuse, "127.0.0.1", 0)
+    try:
+        dead_port = backend.sockets[0].getsockname()[1]
+        async with _FleetEnv(
+            tmp_path / "throttle",
+            launcher,
+            ssh_config="".join(
+                f"Host {alias}\n HostName {alias}.test\n"
+                for alias in _THROTTLED_ALIASES
+            ),
+            fleet={
+                "enabled": True,
+                "probe_interval_seconds": 0.1,
+                "connect_timeout_seconds": 2,
+                "hosts": {alias: {"port": dead_port} for alias in _THROTTLED_ALIASES},
+            },
+        ) as hub:
+            async with httpx.AsyncClient(
+                base_url=hub.gateway_url,
+                headers=_HUB_HEADERS,
+                trust_env=False,
+                timeout=10,
+            ) as client:
+                async with asyncio.timeout(10):
+                    while attempts == 0:
+                        await asyncio.sleep(0.01)
+                settled = attempts
+                await asyncio.sleep(4)
+                window = attempts - settled
+                # 结构性判据（不是「慢一点」）：每台最多 12 次，但也不能一次都不探。
+                # 退避坏掉时 window 冲到 84 台次（实测），这里照样红。
+                assert (
+                    len(_THROTTLED_ALIASES) <= window <= 12 * len(_THROTTLED_ALIASES)
+                ), (window, attempts)
+                # 状态断言等静默点，理由见 docstring：单点采样会撞上第 8 次探测。
+                await _wait_hosts_offline(
+                    client, _THROTTLED_ALIASES, within=_OFFLINE_DEADLINE
+                )
+    finally:
+        backend.close()
+        await backend.wait_closed()
 
 
 async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:

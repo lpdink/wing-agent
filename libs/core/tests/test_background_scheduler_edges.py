@@ -12,7 +12,7 @@ import time
 import pytest
 
 from _support import wait_until_async
-from wing.background import BackgroundScheduler
+from wing.background import BackgroundScheduler, PeriodicJob
 
 pytestmark = pytest.mark.asyncio
 
@@ -51,10 +51,12 @@ async def test_empty_scheduler_waits_for_stop():
 async def test_job_not_due_is_skipped():
     scheduler = BackgroundScheduler()
     ran: list[str] = []
-    scheduler.add_job("later", 3600, lambda: ran.append("later"))
+    scheduler.add_job(PeriodicJob("later", 3600, lambda: ran.append("later")))
     # 同一次到期判定里放一个立即到期的 job：证明循环确实跑到了到期判定，
     # 而「还没到期」的那个被过滤掉了——否则「没跑」与「跑了但被跳过」分不清。
-    scheduler.add_job("now", 3600, lambda: ran.append("now"), initial_delay_seconds=0)
+    scheduler.add_job(
+        PeriodicJob("now", 3600, lambda: ran.append("now"), initial_delay_seconds=0)
+    )
     scheduler.start()
     await wait_until_async(lambda: bool(ran), msg="立即到期的 job 必须跑")
 
@@ -70,7 +72,7 @@ async def test_due_job_runs_and_reschedules():
     async def tick() -> None:
         ran.append(1)
 
-    scheduler.add_job("tick", 0.02, tick)
+    scheduler.add_job(PeriodicJob("tick", 0.02, tick))
     scheduler.start()
     assert scheduler.running is True
 
@@ -98,9 +100,13 @@ async def test_failing_job_does_not_kill_loop(wing_warnings, is_async):
         boom()
 
     scheduler.add_job(
-        "boom", 0.02, await_then_fail if is_async else boom, initial_delay_seconds=0
+        PeriodicJob(
+            "boom", 0.02, await_then_fail if is_async else boom, initial_delay_seconds=0
+        )
     )
-    scheduler.add_job("ok", 0.02, lambda: healthy.append(1), initial_delay_seconds=0)
+    scheduler.add_job(
+        PeriodicJob("ok", 0.02, lambda: healthy.append(1), initial_delay_seconds=0)
+    )
     scheduler.start()
     try:
         await wait_until_async(
@@ -126,7 +132,7 @@ async def test_stop_waits_for_running_job():
         await release.wait()
         finished.append("done")
 
-    scheduler.add_job("slow", 0.01, slow)
+    scheduler.add_job(PeriodicJob("slow", 0.01, slow))
     scheduler.start()
     await asyncio.wait_for(entered.wait(), timeout=5.0)  # job 已在执行
 
@@ -156,7 +162,7 @@ async def test_slow_job_does_not_block_stop():
         finished.set()
 
     scheduler = BackgroundScheduler(clock=lambda: now)
-    scheduler.add_job("slow", 1, slow, initial_delay_seconds=0)
+    scheduler.add_job(PeriodicJob("slow", 1, slow, initial_delay_seconds=0))
     scheduler.start()
     await asyncio.wait_for(entered.wait(), timeout=5.0)
     release.set()
@@ -175,7 +181,7 @@ async def test_slow_job_does_not_block_stop():
 async def test_stop_swallows_loop_cancellation(wing_warnings):
     """循环自身被取消（事件循环收尾）→ stop 吞掉，不算错误。"""
     scheduler = BackgroundScheduler()
-    scheduler.add_job("tick", 0.02, lambda: None)
+    scheduler.add_job(PeriodicJob("tick", 0.02, lambda: None))
     scheduler.start()
     task = scheduler._task
     assert task is not None
@@ -194,7 +200,9 @@ async def test_stop_swallows_outer_cancellation_when_loop_cancelled():
         await release.wait()
 
     scheduler = BackgroundScheduler()
-    scheduler.add_job("running", 3600, running_job, initial_delay_seconds=0)
+    scheduler.add_job(
+        PeriodicJob("running", 3600, running_job, initial_delay_seconds=0)
+    )
     scheduler.start()
     loop_task = scheduler._task
     assert loop_task is not None
@@ -229,14 +237,14 @@ async def test_stop_logs_loop_death(wing_warnings):
 
 async def test_add_job_validation():
     scheduler = BackgroundScheduler()
-    scheduler.add_job("a", 1, lambda: None)
+    scheduler.add_job(PeriodicJob("a", 1, lambda: None))
 
     with pytest.raises(ValueError, match="interval must be > 0"):
-        scheduler.add_job("b", 0, lambda: None)
+        scheduler.add_job(PeriodicJob("b", 0, lambda: None))
     with pytest.raises(ValueError, match="already registered"):
-        scheduler.add_job("a", 1, lambda: None)
+        scheduler.add_job(PeriodicJob("a", 1, lambda: None))
     with pytest.raises(ValueError, match="initial delay must be >= 0"):
-        scheduler.add_job("c", 1, lambda: None, initial_delay_seconds=-1)
+        scheduler.add_job(PeriodicJob("c", 1, lambda: None, initial_delay_seconds=-1))
     scheduler.remove_job("a")
     scheduler.remove_job("missing")  # 未知名称静默忽略
     assert scheduler.jobs == []
@@ -247,7 +255,9 @@ async def test_initial_delay_zero_runs_immediately():
     之后仍按 interval 周期——"启动过一会先扫一轮"的机制（自动归档用）。"""
     scheduler = BackgroundScheduler()
     ran: list[int] = []
-    scheduler.add_job("now", 3600, lambda: ran.append(1), initial_delay_seconds=0)
+    scheduler.add_job(
+        PeriodicJob("now", 3600, lambda: ran.append(1), initial_delay_seconds=0)
+    )
     scheduler.start()
 
     await wait_until_async(lambda: bool(ran), timeout=5.0)
@@ -262,7 +272,9 @@ async def test_initial_delay_defers_first_run():
     scheduler = BackgroundScheduler()
     ran: list[int] = []
     started = time.monotonic()  # 起点必须在 add_job 之前：截止时刻由 add_job 内部算
-    scheduler.add_job("later", 0.02, lambda: ran.append(1), initial_delay_seconds=delay)
+    scheduler.add_job(
+        PeriodicJob("later", 0.02, lambda: ran.append(1), initial_delay_seconds=delay)
+    )
     scheduler.start()
 
     await wait_until_async(lambda: bool(ran), timeout=5.0)

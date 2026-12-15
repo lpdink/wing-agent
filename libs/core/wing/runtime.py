@@ -518,6 +518,14 @@ class WingRuntime:
         """
         return await asyncio.to_thread(self.sm.backfill_session_catalog)
 
+    async def compress_archived_sessions(self) -> int:
+        """把归档区里仍是纯文本的 history 压成 ``.gz``（后台 job 入口）。
+
+        压缩 + 全量解压校验是文件 I/O（中位 8 ms/个，一轮 ≈2.5 s），整笔在
+        ``to_thread`` 里跑，不占事件循环。
+        """
+        return await asyncio.to_thread(self.sm.compress_archived_sessions)
+
     def is_archived(self, session_id: str) -> bool:
         """该 id 是否在归档区（归档端点的回执：操作后的真实状态）。"""
         return self.sm.is_archived(session_id)
@@ -542,7 +550,8 @@ class WingRuntime:
 
         Raises:
             LookupError: session 不存在
-            InvalidInputError: 字节不合规（空 / 超 `images.max_bytes` / 非支持格式 / 尺寸不可解析）
+            InvalidInputError: 字节不合规（空 / 超 `images.max_bytes` / 非支持格式 /
+                尺寸不可解析 / 长边超 `images.max_edge`）
         """
         return self.sm.upload_media(session_id, data, name=name)
 

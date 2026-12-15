@@ -1,8 +1,9 @@
 """read-image 链路 probe 场景。
 
-覆盖 14 条：正向读图（默认 followup）/ inline 形态 / 能力门禁 / 换模型降级（红线）/
+覆盖 16 条：正向读图（默认 followup）/ inline 形态 / 能力门禁 / 换模型降级（红线）/
 高水位量子驱逐（红线）/ 压缩剥离（红线）/ fork 后媒体可用 /
 provider `image_max_bytes` 请求期降级 / `images.max_bytes` 读时拒绝（注入覆盖）/
+`images.max_edge` 长边超限读时拒绝（默认档）/ `images.max_edge` 注入（旋钮 + 边界）/
 字节缺失降级（UNAVAILABLE 占位）/ 默认上限读时拒绝（不注入覆盖）/
 计数驱逐默认关闭（红线，不注入覆盖）/ `max_images=0` 同为关闭（红线）/
 字节兜底保留（红线，计数关闭下仍驱逐）。
@@ -103,6 +104,22 @@ BYTE_BACKSTOP_IMAGES: dict[str, Any] = {
 #: 单图字节上限场景的旋钮值：64×64 的 `png()` 输出 197 B —— 超过 cap 且两端都
 #: < 1 KiB（`format_size` 走 "N bytes" 字面形态，断言不依赖 KB 舍入）。
 IMAGE_BYTES_CAP = 100
+
+#: 默认字节上限（`images.max_bytes` 4.5 MiB / 4_718_592 B）——长边场景用它证明
+#: "只有长边越线，字节没越线"（否则拒的是字节闸门，不是这条场景要钉的那道）。
+DEFAULT_MAX_BYTES = 4_718_592
+
+#: 默认长边上限（`images.max_edge` 8000 px）：默认档场景**不注入**这个旋钮，断言里
+#: 出现的就是解析出的默认值。
+DEFAULT_MAX_EDGE = 8000
+
+#: 旋钮档场景注入的长边上限（刻意 ≠ 默认值）：`320x100` 在默认 8000 下会放行、在 300
+#: 下必须被拒——生效的到底是配置还是硬编码 8000，全靠这个差值区分。
+IMAGE_EDGE_KNOB = 300
+
+#: 整页截图的真实形状（长边越线、字节约 135 KB 远在 `images.max_bytes` 之内）。
+IMAGE_TALL_WIDTH = 860
+IMAGE_TALL_HEIGHT = 10514
 
 #: 默认上限场景的文件尺寸：5 MiB —— 超过默认 `images.max_bytes`（4.5 MiB /
 #: 4_718_592 B）且人类可读形态可区分（"5.0 MB exceeds the 4.5 MB per-image limit"）。
@@ -763,6 +780,130 @@ async def test_images_max_bytes_refuses_read_without_writing(probe: Probe) -> No
     for entry in probe.requests_for(VISION_MODEL):
         body = json.dumps(entry.body)
         assert "image_url" not in body, entry.describe()
+        for placeholder in PLACEHOLDERS:
+            assert placeholder not in body, (entry.describe(), placeholder)
+
+
+# ── 场景 10b：images.max_edge 默认档（读时拒绝 + 零写入，不注入） ────
+
+
+@pytest.mark.probe_env(models=[VISION_SPEC])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_images_max_edge_refuses_read_without_writing(probe: Probe) -> None:
+    """`images.max_edge` 默认 8000 px：整页截图 860x10514 在工具层被拒；媒体目录零写入。
+
+    字节远在 `images.max_bytes` 之内（约 135 KB < 4.5 MiB）——越线的只有长边。这条
+    **不注入**配置：断言里的 8000 就是解析出的默认值（与默认字节上限那条同款）。
+    """
+    data = png(IMAGE_TALL_WIDTH, IMAGE_TALL_HEIGHT)
+    assert len(data) < DEFAULT_MAX_BYTES, len(data)  # 只有长边越线，字节没越线
+    write_image(probe, "tall.png", data)
+
+    probe.register(
+        VISION_MODEL,
+        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "tall.png"})]),
+        Turn.of(text="understood"),
+    )
+    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    result = await session.chat("look")
+    assert result.data["subtype"] == "success", result.data
+
+    call_events = session.watch.events(
+        "tool_call_result", where={"tool_name": "ReadImage"}
+    )
+    assert len(call_events) == 1, [event.index for event in call_events]
+    call_event = call_events[0]
+    assert call_event.data["tool_success"] is False, call_event.data
+    message = call_event.data["tool_result"]
+    # 文案把"实际尺寸 / 上限 / 配置键"都点名（模型据此知道自己该缩到多大）。
+    assert (
+        f"{IMAGE_TALL_WIDTH}x{IMAGE_TALL_HEIGHT} exceeds the {DEFAULT_MAX_EDGE} px "
+        f"long-edge limit (config images.max_edge)" in message
+    ), message
+    assert "sips -Z 1568" in message, message
+    assert call_event.data["tool_media"] == [], call_event.data
+
+    # 拒绝发生在入库之前：本会话的媒体目录整个不存在（零写入）。
+    assert not session_media_dir(probe, session.session_id).exists()
+
+    # 请求里也没有 image part / 占位（工具没产出引用，请求链上无任何媒体）。
+    for entry in probe.requests_for(VISION_MODEL):
+        body = json.dumps(entry.body)
+        assert "image_url" not in body, entry.describe()
+        for placeholder in PLACEHOLDERS:
+            assert placeholder not in body, (entry.describe(), placeholder)
+
+
+# ── 场景 10c：images.max_edge 注入（旋钮真被读到 + 边界放行） ─────────
+
+
+@pytest.mark.probe_env(models=[VISION_SPEC], images={"max_edge": IMAGE_EDGE_KNOB})
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_images_max_edge_knob_gates_at_the_configured_edge(probe: Probe) -> None:
+    """注入 `images.max_edge: 300`：越线的 320x100 被拒，贴线的 300x100 照常入库。
+
+    注入值刻意 ≠ 默认 8000：`320x100` 在默认档下会放行，只有真读到配置才会被拒
+    （把 8000 硬编码的实现会让这条变红）；`300x100` 证明闸门是"严格大于"，不误伤。
+    """
+    over = png(IMAGE_EDGE_KNOB + 20, 100, tint=0xAA)
+    at = png(IMAGE_EDGE_KNOB, 100, tint=0xBB)
+    at_path = write_image(probe, "at-knob.png", at)
+    write_image(probe, "over-knob.png", over)
+    at_ref = expected_ref("at-knob.png", at, IMAGE_EDGE_KNOB, 100)
+
+    probe.register(
+        VISION_MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall("ReadImage", {"path": "over-knob.png"}),
+                ToolCall("ReadImage", {"path": "at-knob.png"}),
+            ]
+        ),
+        Turn.of(text="understood"),
+    )
+    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    result = await session.chat("look")
+    assert result.data["subtype"] == "success", result.data
+
+    call_events = session.watch.events(
+        "tool_call_result", where={"tool_name": "ReadImage"}
+    )
+    assert len(call_events) == 2, [event.index for event in call_events]
+    refused, accepted = (event.data for event in call_events)
+    assert refused["tool_success"] is False, refused
+    assert (
+        f"{IMAGE_EDGE_KNOB + 20}x100 exceeds the {IMAGE_EDGE_KNOB} px long-edge "
+        f"limit (config images.max_edge)" in refused["tool_result"]
+    ), refused["tool_result"]
+    # 降采样建议跟着生效上限走（min(1568, 300)）：照抄 1568 会产出一张仍然越界的图。
+    assert f"sips -Z {IMAGE_EDGE_KNOB} " in refused["tool_result"], refused[
+        "tool_result"
+    ]
+    assert refused["tool_media"] == [], refused
+    assert accepted["tool_success"] is True, accepted
+    assert accepted["tool_media"] == [at_ref], accepted["tool_media"]
+
+    # 入库的只有贴线那张：越线的那张在会话媒体目录里查无此物。
+    sid = session.session_id
+    assert [path.name for path in session_media_dir(probe, sid).iterdir()] == [
+        media_id(at)
+    ]
+    assert not media_object_path(probe, sid, media_id(over)).exists()
+
+    # 请求链上唯一的 image part 是贴线那张（越线的从未上链）。
+    context = probe.context(VISION_MODEL, 1)
+    bearers = bearer_messages(context.body)
+    assert len(bearers) == 1, context.describe()
+    assert [image_bytes(part) for part in image_parts(bearers[0][1])] == [at]
+    tools = tool_messages(context.body)
+    assert len(tools) == 2, context.describe()
+    assert content_parts(tools[1])[0]["text"] == envelope_text(
+        at_path, at, IMAGE_EDGE_KNOB, 100
+    )
+    for entry in probe.requests_for(VISION_MODEL):
+        body = json.dumps(entry.body)
         for placeholder in PLACEHOLDERS:
             assert placeholder not in body, (entry.describe(), placeholder)
 

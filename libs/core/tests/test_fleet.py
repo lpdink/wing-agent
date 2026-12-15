@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import httpx
@@ -604,5 +605,201 @@ async def test_supervisor_restarts_a_failed_worker_with_backoff(
         assert any(
             "unclassified health failure" in message for message in wing_warnings
         )
+    finally:
+        await fleet.stop()
+
+
+@pytest.mark.parametrize(
+    ("interval", "expected"),
+    [
+        # 60 s 主机：前 6 次与今天逐字相同，之后由 30 × interval 封顶（30 min）
+        (
+            60,
+            [
+                1,
+                2,
+                4,
+                8,
+                16,
+                32,
+                64,
+                128,
+                256,
+                512,
+                1024,
+                1800,
+                1800,
+                1800,
+                1800,
+                1800,
+                1800,
+            ],
+        ),
+        # interval < _MAX_BACKOFF：前 6 次被 interval 截住，之后由 30 × interval 决定
+        (
+            5,
+            [1, 2, 4, 5, 5, 5, 64, 128, 150, 150, 150, 150, 150, 150, 150, 150, 150],
+        ),
+        # interval > _MAX_BACKOFF：前 6 次被 _MAX_BACKOFF 截住；30 × interval 再大也被
+        # 绝对上限 _MAX_STREAK_BACKOFF 封住——恢复探测延迟不跟着探活间隔一起放大
+        (
+            300,
+            [
+                1,
+                2,
+                4,
+                8,
+                16,
+                32,
+                64,
+                128,
+                256,
+                512,
+                1024,
+                1800,
+                1800,
+                1800,
+                1800,
+                1800,
+                1800,
+            ],
+        ),
+    ],
+)
+def test_backoff_delay_escalates_only_after_a_failure_streak(interval, expected):
+    assert [
+        supervisor_module._backoff_delay(failures, interval)
+        for failures in range(len(expected))
+    ] == expected
+
+
+@pytest.mark.parametrize("interval", [0.1, 5, 60, 300, 3600])
+def test_backoff_delay_never_shrinks_the_wait_and_caps_the_recovery_delay(interval):
+    delays = [
+        supervisor_module._backoff_delay(failures, interval) for failures in range(17)
+    ]
+    assert delays == sorted(delays)
+    assert all(delay > 0 for delay in delays)
+    assert delays[-1] <= supervisor_module._MAX_STREAK_BACKOFF
+
+
+async def _settle(predicate: Callable[[], bool]) -> None:
+    async with asyncio.timeout(10):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_supervisor_logs_a_failure_line_only_when_the_reason_changes(
+    fleet_probe, monkeypatch, wing_debug_logs
+):
+    collapsed = "Host key verification failed. Connection closed by UNKNOWN port 65535"
+    key_failure = (
+        "Host key verification failed.\n  Connection closed by UNKNOWN port 65535\n"
+    )
+    reason: list[str | None] = [key_failure]
+
+    async def open_tunnel(host, _timeout):
+        if reason[0] is not None:
+            raise OSError(reason[0])
+        return FakeTunnel(host.port)
+
+    fleet = fleet_probe(lambda request: _healthy_report(), FakeTunnel(43123))
+    monkeypatch.setattr(fleet, "_open_tunnel", open_tunnel)
+    monkeypatch.setattr(supervisor_module, "_INITIAL_BACKOFF", 0.01)
+    config = FleetConfig()
+
+    def lines() -> list[str]:
+        return [m for m in wing_debug_logs if m.startswith("Fleet host dev: ")]
+
+    await fleet.start(config)
+    try:
+        # 同一个原因连续失败三次：只有一行，且 ssh stderr 的换行折成空格
+        await _settle(lambda: fleet._hosts["dev"].failures >= 3)
+        assert lines() == [f"Fleet host dev: {collapsed}"]
+        # 日志被去重，但公开的失败状态照常更新
+        [host] = fleet.hosts()
+        assert (host.status, host.error) == ("offline", collapsed)
+
+        # 原因变了才写第二行
+        reason[0] = "Connection refused"
+        await _settle(lambda: fleet._hosts["dev"].failures >= 5)
+        assert lines() == [
+            f"Fleet host dev: {collapsed}",
+            "Fleet host dev: Connection refused",
+        ]
+
+        # 通一次之后 reported 清零：同一个原因再出现仍然写一行
+        reason[0] = None
+        await _settle(lambda: fleet.target("dev")[1] is not None)
+        connection = fleet.target("dev")[1]
+        assert connection is not None
+        reason[0] = key_failure
+        fleet.lost("dev", connection)
+        await _settle(lambda: fleet._hosts["dev"].failures >= 2)
+        assert lines() == [
+            f"Fleet host dev: {collapsed}",
+            "Fleet host dev: Connection refused",
+            "Fleet host dev: SSH tunnel disconnected",
+            f"Fleet host dev: {collapsed}",
+        ]
+    finally:
+        await fleet.stop()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_refresh_probes_immediately_while_a_host_is_backed_off(
+    fleet_probe, monkeypatch
+):
+    """长退避只约束自动重试：POST /api/fleet/refresh 仍然立刻重探。"""
+    attempts = 0
+
+    async def open_tunnel(host, _timeout):
+        nonlocal attempts
+        attempts += 1
+        raise OSError("connection refused")
+
+    fleet = fleet_probe(lambda request: _healthy_report(), FakeTunnel(43123))
+    monkeypatch.setattr(fleet, "_open_tunnel", open_tunnel)
+    # 退避倍数放大到 0.1 s 主机也等 64 s：自动重试窗口远长于下面的 1 s 断言，
+    # 断言才不会和自动重试抢跑
+    monkeypatch.setattr(supervisor_module, "_FAILURE_BACKOFF_MULTIPLE", 6000)
+    config = FleetConfig(include=["dev"], probe_interval_seconds=0.1)
+    await fleet.start(config)
+    try:
+        await _settle(lambda: fleet._hosts["dev"].failures >= 7)
+        before = attempts
+        started = asyncio.get_running_loop().time()
+        await fleet.refresh(config)
+        assert asyncio.get_running_loop().time() - started < 1.0
+        assert attempts == before + 1
+        [host] = fleet.hosts()
+        assert (host.status, host.error) == ("offline", "connection refused")
+    finally:
+        await fleet.stop()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_warns_once_when_a_host_becomes_long_unreachable(
+    fleet_probe, monkeypatch, wing_debug_logs
+):
+    async def open_tunnel(host, _timeout):
+        raise OSError("connection refused")
+
+    fleet = fleet_probe(lambda request: _healthy_report(), FakeTunnel(43123))
+    monkeypatch.setattr(fleet, "_open_tunnel", open_tunnel)
+    monkeypatch.setattr(supervisor_module, "_INITIAL_BACKOFF", 0.01)
+    await fleet.start(FleetConfig())
+    try:
+        # 连续失败 6 次把这个主机升级为「长期不可达」：只有那一次写 WARNING，
+        # 之后同一原因仍然只有一行 DEBUG
+        await _settle(lambda: fleet._hosts["dev"].failures >= 8)
+        assert [m for m in wing_debug_logs if m.startswith("Fleet host dev: ")] == [
+            "Fleet host dev: connection refused"
+        ]
+        assert [m for m in wing_debug_logs if not m.startswith("Fleet host dev: ")] == [
+            "Fleet host dev still unreachable after 6 consecutive failures; "
+            "backing off up to 1800s: connection refused"
+        ]
     finally:
         await fleet.stop()

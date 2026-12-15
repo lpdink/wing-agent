@@ -63,7 +63,7 @@ async def test_late_join_during_parallel_bash_calls(probe: Probe) -> None:
             live = event.data["timing"]
             snapshot = running[event.data["tool_call_id"]]
             assert live["running"] and snapshot["running"], (live, snapshot)
-            assert snapshot["timeout_secs"] == live["timeout_secs"] == 30
+            assert snapshot["timeout_secs"] == live["timeout_secs"] == 120
             assert snapshot["elapsed_ms"] >= live["elapsed_ms"]
 
         first.touch()
@@ -71,7 +71,7 @@ async def test_late_join_during_parallel_bash_calls(probe: Probe) -> None:
             TIMING, where={"tool_call_id": CALL_IDS[0]}, within=5
         )
         timing = finished.data["timing"]
-        assert not timing["running"] and timing["timeout_secs"] == 30, timing
+        assert not timing["running"] and timing["timeout_secs"] == 120, timing
         assert 100 <= timing["elapsed_ms"] < (finished.at - turn.at) * 1000 - 500
         result = await session.watch.expect("tool_call_result", within=5)
         assert (

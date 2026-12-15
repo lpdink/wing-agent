@@ -674,7 +674,11 @@ class ContextManager:
                 log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
             except Exception as e:
                 _compactions.inc(mode="auto", outcome="failed")
-                log.warning(f"Background compact failed: {e}")
+                # 异常类型 + traceback：`str(KeyError)` 只有一个键名，定位不到行。
+                log.warning(
+                    f"Background compact failed: {type(e).__name__}: {e}",
+                    exc_info=True,
+                )
 
         self._pending_compact_task = asyncio.create_task(_run())
 
