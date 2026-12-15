@@ -1,24 +1,18 @@
 """非流式解析容错场景：上游漏 ``id`` 的 tool_call 不该压不动。
 
 被守的语义（`provider/openai/provider.py::_generate_sync` +
-`provider/anthropic/provider.py::_generate_sync`）:
+`provider/anthropic/provider.py::_generate_sync`）：缺字段 / 显式 null 折成空串与
+空对象，解析里不抛——压缩是全仓唯一的非流式调用（`compaction.py` 的 `stream=False`），
+上游回一个没有 `id` 的 tool_call 不该让整次压缩作废。
 
-- 压缩是**全仓唯一的非流式调用**（`compaction.py` 的 `stream=False`）——解析路径
-  与主链路（流式）是两条代码。流式按"缺字段 = 空串"兜住（`tc.get("id")` +
-  `PendingCall.id = ""`），非流式此前是**裸取** `tc["id"]` / `tc["function"]["name"]`
-  → 上游回一个没有 `id` 的 tool_call 就是 `KeyError('id')`；
-- `KeyError` 被 `with_retry(retry_on=None)` 当成抖动：同一条确定性解析错被重投 11 次、
-  17 分钟、~470 万 prompt token，压缩一次都没做成，最后只留一行
-  `Background compact failed: 'id'`；
-- 两条协议各有一个场景：`omit_id` 同时作用在 OpenAI 的 `message.tool_calls[]` 与
-  Anthropic 的 `tool_use` 块上（两个 provider 的 `_generate_sync` 是同一天写下的
-  同款裸取）。
+两条协议各一个场景：`omit_id` 同时作用在 OpenAI 的 `message.tool_calls[]` 与
+Anthropic 的 `tool_use` 块上。
 
 确定性来源：`@pytest.mark.probe_env` 声明场景私有 model，剧本第三轮就是那次压缩
 响应——同时带 ``<summary>``（压缩成功）与一个 `omit_id` 的 tool_call（漏字段形态）。
 
-**反面**（修之前会怎样）：同一个剧本下压缩请求抛 `KeyError('id')`，`with_retry`
-把剧本一路吃空（第 2 次起收到 5xx），压缩既不成功、请求数也不是 1。
+反面：解析一抛异常，`with_retry(retry_on=None)` 会把剧本吃空（第 2 次起收到 5xx），
+压缩既不成功、请求数也不是 1。
 """
 
 from __future__ import annotations
