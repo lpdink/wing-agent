@@ -154,14 +154,16 @@ struct LocalSend {
 struct FindState {
     /// 原样的输入（重算与显示都用它）。
     needle: String,
-    /// 上一次跳到的 cell 下标 —— 只是「从哪儿继续」的**锚**，**不用于跳转**。
-    /// `None` = 还没跳过一次（新 needle 或无命中），下次从最新的一条开始。
+    /// 上一次**真的跳到**的 cell 下标 —— 只是「从哪儿继续」的**锚**，**不用于跳转**。
+    /// `None` = 还没跳过一次（新 needle / 无命中 / 上一步没能落点），下次从最新的一条开始。
     last_cell: Option<usize>,
-    /// 上一次写的通知格（替换提示，用前由 [`ChatView::replace_cell`] 校验）。
-    notice: Option<usize>,
     /// 写 `last_cell` 时的 [`ChatView::structure_epoch`]：整份 rebuild 过就作废。
     epoch: u64,
 }
+
+// 通知格的下标**不存**：`insert_after_tool_call` / `remove_ask` /
+// `remove_model_picker` 会在中段插删 cell 而不 bump epoch，下标会漂 ——
+// 每次按内容现找（`ChatView::find_notice_index`）。
 
 /// Application state.
 pub struct App {

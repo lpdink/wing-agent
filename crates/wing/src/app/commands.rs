@@ -24,6 +24,7 @@ use super::intent::SendOutcome;
 use super::{LocalSend, LocalSendState};
 use crate::shared::constants::CLEAR_COMMAND;
 use crate::shared::constants::COPY_COMMAND;
+use crate::shared::constants::FIND_COMMAND;
 use crate::shared::constants::NEW_COMMAND;
 use crate::shared::constants::TIPS_COMMAND;
 use crate::shared::panels::picker::ModelPanel;
@@ -155,7 +156,7 @@ pub(super) const COMMANDS: &[CommandRoute] = &[
         handler: copy_assistant_message,
     },
     CommandRoute {
-        name: "/find",
+        name: FIND_COMMAND,
         aliases: &[],
         takes_args: true,
         handler: find_in_transcript,
@@ -1008,7 +1009,8 @@ fn copy_assistant_message(app: &mut App, text: &str) -> bool {
 /// `/find [text]` — 在当前会话已加载的 transcript 里找子串，跳到命中那条消息。
 ///
 /// `/find <text>` 换一次搜索（落点是**最新**的一条命中）；无参数的 `/find` 沿上一次的
-/// needle 往上一条跳、到顶回绕到最新。本地命令：只读 `app.chat`，不走 HTTP。
+/// needle 往上一条跳、到顶回绕到最新。纯前端命令：不读写网关，只动 `app.chat` 的滚动
+/// 位置和 `/find` 自己的通知格。
 ///
 /// 步骤顺序是契约：**先**写 / 改写通知，**最后**才 `scroll_to` —— `push` 不动
 /// `scroll_offset`，而 `scroll_to` 会重设 `auto_scroll`，跳转放最后才不会被通知
@@ -1016,14 +1018,12 @@ fn copy_assistant_message(app: &mut App, text: &str) -> bool {
 fn find_in_transcript(app: &mut App, text: &str) -> bool {
     const TOAST: std::time::Duration = std::time::Duration::from_secs(2);
 
-    let arg = text.strip_prefix("/find").unwrap_or_default().trim();
+    let arg = text.strip_prefix(FIND_COMMAND).unwrap_or_default().trim();
     if !arg.is_empty() {
-        // 新 needle：锚清零（下次从最新一条开始）；上一次的通知格沿用，原地改写。
-        let notice = app.find.as_ref().and_then(|state| state.notice);
+        // 新 needle：锚清零（下次从最新一条开始）。
         app.find = Some(FindState {
             needle: arg.to_string(),
             last_cell: None,
-            notice,
             epoch: app.chat.structure_epoch(),
         });
     }
@@ -1031,12 +1031,7 @@ fn find_in_transcript(app: &mut App, text: &str) -> bool {
         app.show_toast(Toast::warning("Usage: /find <text>", TOAST));
         return true;
     };
-    let (needle, last_cell, notice, epoch) = (
-        state.needle.clone(),
-        state.last_cell,
-        state.notice,
-        state.epoch,
-    );
+    let (needle, last_cell, epoch) = (state.needle.clone(), state.last_cell, state.epoch);
 
     // 整份 transcript 重建过（`clear()` 会 bump epoch：切会话 / re-sync / rewind /
     // compaction / `/clear`）→ 通知格和锚都已失效（通知是本地 cell，不进 history）。
@@ -1070,35 +1065,41 @@ fn find_in_transcript(app: &mut App, text: &str) -> bool {
     };
 
     // 通知先落地：原地改写上一次的那一格（不追加，否则长会话会被搜索结果刷屏），
-    // 改不了（被顶走 / 越界）就退回追加一条新的。
-    let notice_index = if let Some(index) = notice
-        && app
-            .chat
-            .replace_cell(index, ChatCell::SystemMessage(notice_text.clone()))
-    {
-        index
-    } else {
-        app.chat.push(ChatCell::SystemMessage(notice_text.clone()));
-        app.chat.len().saturating_sub(1)
-    };
-    if let Some(state) = app.find.as_mut() {
-        state.last_cell = Some(cell_index);
-        state.notice = Some(notice_index);
+    // 没有就追加一条新的。**turn 在跑时不写** —— `append_to_last_assistant` /
+    // `append_to_last_thinking` 只在「最后一格就是同类 cell」时续写，尾部多一格
+    // SystemMessage 会把正在流式的回复撕成两格（markdown 从半句处重新起块），`push`
+    // 的 ReAct 分隔线判据也会被这格打断；这一支只发 toast。
+    if !app.turn.working {
+        let replaced = app.chat.find_notice_index().is_some_and(|index| {
+            app.chat
+                .replace_cell(index, ChatCell::SystemMessage(notice_text.clone()))
+        });
+        if !replaced {
+            app.chat.push(ChatCell::SystemMessage(notice_text.clone()));
+        }
     }
 
     // 跳到那一格的顶部行。高度表是**上一帧**量到的：首帧之前、或刚追加还没渲染的
-    // 格给 `None` —— 不猜坐标（通知已经写了，toast 说一句）。
-    let Some(top) = app.chat.cell_top_line(cell_index) else {
+    // 格给 `None`；视口被压成 0 行时也不猜 —— 两处都不滚动、也**不推进锚**（再敲
+    // 一次 `/find` 还是这一条命中）。
+    let viewport_h = app.geometry.chat_height();
+    let Some(top) = app
+        .chat
+        .cell_top_line(cell_index)
+        .filter(|_| viewport_h > 0)
+    else {
         app.show_toast(Toast::warning(
             "Find: transcript not laid out yet — /find again",
             TOAST,
         ));
         return true;
     };
-    let viewport_h = app.chat.geometry().area.height as usize;
     app.chat.scroll_to(top, viewport_h);
-    // 通知格在 transcript 末尾 —— 跳到老命中时它在屏幕外。同一条文案再走一个 toast：
-    // 除了滚动本身，「第几条 / 共几条 + 片段」得当场看得见。
+    if let Some(state) = app.find.as_mut() {
+        state.last_cell = Some(cell_index);
+    }
+    // 通知格在 transcript 末尾 —— 跳到老命中时它在屏幕外（turn 里更是一格都不写）。
+    // 同一条文案再走一个 toast：除了滚动本身，「第几条 / 共几条 + 片段」得当场看得见。
     app.show_toast(Toast::info(notice_text, std::time::Duration::from_secs(3)));
     true
 }

@@ -564,7 +564,7 @@ impl ChatView {
         }
         let needle_chars = needle.chars().count();
         let mut hits = Vec::new();
-        // 跨格复用的缓冲：一格一次遍历、零 per-cell 分配（小写化的那份仍是新串）。
+        // `text` 跨格复用；每次 `/find` 唯一的 per-cell 分配是小写化的那份副本。
         let mut text = String::new();
         for (cell_index, cached) in self.cells.iter().enumerate() {
             text.clear();
@@ -583,6 +583,18 @@ impl ChatView {
             });
         }
         hits
+    }
+
+    /// `/find` 的通知格下标：按**内容**找（`FIND_NOTICE_PREFIX` 哨兵，取最后一条）。
+    ///
+    /// 不缓存下标：`insert_after_tool_call` / `remove_ask` / `remove_model_picker`
+    /// 会在中段插删 cell 而不 bump [`Self::structure_epoch`]，存下来的下标会漂。
+    /// `/find` 本来就每次全量重扫，多扫一遍哨兵的成本可以忽略。
+    pub fn find_notice_index(&self) -> Option<usize> {
+        self.cells.iter().rposition(|cell| {
+            matches!(cell.cell(), ChatCell::SystemMessage(text)
+                if text.starts_with(FIND_NOTICE_PREFIX))
+        })
     }
 
     /// 原位换掉第 `index` 格（不改变格数），并作废它的高度缓存。
@@ -2311,6 +2323,34 @@ mod tests {
             hits.iter().map(|h| h.cell_index).collect::<Vec<_>>(),
             vec![0]
         );
+    }
+
+    /// 通知格按**内容**定位（不存下标）：中段插删之后下标会漂，内容还在。
+    #[test]
+    fn find_notice_index_locates_the_notice_by_content() {
+        let mut view = ChatView::new();
+        assert_eq!(view.find_notice_index(), None, "no notice yet");
+
+        view.push(ChatCell::ToolCall(ToolCallBlock::new(
+            "Bash".into(),
+            serde_json::json!({}),
+            "tc".into(),
+        )));
+        assert_eq!(
+            view.find_notice_index(),
+            None,
+            "a tool call is not a notice"
+        );
+
+        view.push(ChatCell::SystemMessage(
+            "Find 1/1 · #1 tool:Bash · x".into(),
+        ));
+        assert_eq!(view.find_notice_index(), Some(1));
+
+        // 中段插一格（`structure_epoch` 不变）→ 下标漂到 2，按内容仍然找得到。
+        view.insert_after_tool_call("tc", ChatCell::SystemMessage("inserted".into()))
+            .expect("the tool call is the anchor");
+        assert_eq!(view.find_notice_index(), Some(2));
     }
 
     /// 原位改写通知：格数不变、内容换了、下标越界或那一格不是通知时拒绝（调用方退回

@@ -14,6 +14,9 @@ pub const CLEAR_COMMAND: &str = "/clear";
 /// List every startup tip (the welcome block only rotates one of them).
 pub const TIPS_COMMAND: &str = "/tips";
 
+/// Search the loaded transcript and jump to the matching message.
+pub const FIND_COMMAND: &str = "/find";
+
 // ── Session lifecycle commands (handled via HTTP API) ───────────
 
 /// Create a new session.

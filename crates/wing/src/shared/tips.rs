@@ -130,6 +130,10 @@ pub const TIPS: &[Tip] = &[
         group: TipGroup::Commands,
         text: "/clear 只清屏，历史仍在网关",
     },
+    Tip {
+        group: TipGroup::Commands,
+        text: "/find 搜当前会话，跳到命中那条",
+    },
     // ── 工作流 ────────────────────────────────────────────────
     Tip {
         group: TipGroup::Workflow,

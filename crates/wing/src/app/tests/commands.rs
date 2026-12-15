@@ -2363,10 +2363,8 @@ fn find_stays_on_a_real_hit_after_a_mid_transcript_insert() {
         find_expected_scroll(&app, 11),
         "a real hit (11), not the shifted cell"
     );
-    assert_eq!(
-        find_notices(&app).last().map(String::as_str),
-        Some("Find 3/5 · #12 system · zebra at 11")
-    );
+    // 通知格也跟着漂了一格，但它是按**内容**找回来的：仍然只有一条、原地改写。
+    assert_eq!(find_notices(&app), ["Find 3/5 · #12 system · zebra at 11"]);
 }
 
 /// 锚比所有命中都老（那一格不再命中 / 内容变了）→ 回绕到最新的一条，不越界。
@@ -2384,12 +2382,63 @@ fn find_wraps_to_the_newest_hit_when_the_anchor_is_older_than_every_hit() {
 }
 
 /// 首帧之前高度表还是空的：通知写了、toast 说一句，但**不猜坐标**（不滚动）。
+/// 锚也不推进 —— 画出第一帧之后再敲一次 `/find`，落的还是同一条命中（不是上一条）。
 #[test]
 fn find_before_the_first_frame_writes_the_notice_without_guessing_a_position() {
     let mut app = app_with_find_transcript();
     assert!(app.try_frontend_command("/find zebra"));
     assert_eq!(app.chat.scroll_position(), 0, "no guessed jump");
     assert_eq!(find_notices(&app), ["Find 5/5 · #31 system · zebra at 30"]);
+    let toast = app.toast.as_ref().expect("not-laid-out toast");
+    assert!(toast.message.contains("not laid out"), "{}", toast.message);
+
+    // 第一帧画出来了：再敲一次，落点还是刚才通告的那条（30），不是它的上一条（20）。
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    assert!(app.try_frontend_command("/find"));
+    assert_eq!(app.chat.scroll_position(), find_expected_scroll(&app, 30));
+    assert_eq!(find_notices(&app), ["Find 5/5 · #31 system · zebra at 30"]);
+}
+
+/// turn 在跑的时候不往 transcript 追加通知格：尾部多一格 SystemMessage 会把正在流式
+/// 的回复撕成两格、并吃掉 ReAct 分隔线。结果照样跳到命中，toast 里还是那一行。
+#[test]
+fn find_during_a_turn_only_toasts_and_leaves_the_transcript_alone() {
+    let mut app = app_with_find_transcript();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    app.turn.working = true;
+    let cells_before = app.chat.len();
+
+    assert!(app.try_frontend_command("/find zebra"));
+    assert_eq!(app.chat.len(), cells_before, "no cell appended mid-turn");
+    assert!(find_notices(&app).is_empty());
+    assert_eq!(
+        app.chat.scroll_position(),
+        find_expected_scroll(&app, 30),
+        "still jumps"
+    );
+    assert_eq!(
+        app.toast.as_ref().map(|toast| toast.message.as_str()),
+        Some("Find 5/5 · #31 system · zebra at 30")
+    );
+}
+
+/// 视口被压成 0 行（band 折叠）时跟着「还没量过」同一条早退：不猜坐标、不滚动。
+#[test]
+fn find_does_not_guess_a_position_when_the_band_has_no_rows() {
+    let mut app = app_with_find_transcript();
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    set_chat_height(&mut app, 0);
+    app.chat.jump_top();
+
+    assert!(app.try_frontend_command("/find zebra"));
+    assert_eq!(
+        app.chat.scroll_position(),
+        0,
+        "no jump into an invisible band"
+    );
     let toast = app.toast.as_ref().expect("not-laid-out toast");
     assert!(toast.message.contains("not laid out"), "{}", toast.message);
 }
