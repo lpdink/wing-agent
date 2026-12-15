@@ -3,7 +3,7 @@
 """Session 端点协议模型——``/api/session/*`` 的请求与响应。
 
 生命周期（create / resume / fork）、订阅（subscribe / unsubscribe）、消息发送
-（send）、查询（list / get / info / branches）与状态变更（update / compact /
+（send）、查询（list / get / info / branches / find）与状态变更（update / compact /
 interrupt / release / rewind）。字段与文案即线格式：改动等于改协议。
 """
 
