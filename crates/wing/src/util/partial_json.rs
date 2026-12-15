@@ -6,6 +6,7 @@
 //! tool call cards while the model is still generating arguments —
 //! the backend forwards raw args fragments and never parses them.
 
+use memchr::memchr2;
 use serde_json::Value;
 
 // ── Parser ─────────────────────────────────────────────────────
@@ -75,68 +76,75 @@ impl<'a> Parser<'a> {
         self.pos += 1; // skip opening '"'
         let mut out: Vec<u8> = Vec::new();
 
-        while let Some(b) = self.advance() {
-            match b {
-                b'"' => break,
-                b'\\' => {
-                    let Some(esc) = self.advance() else {
-                        break; // trailing backslash at EOF
-                    };
-                    match esc {
-                        b'"' => out.push(b'"'),
-                        b'\\' => out.push(b'\\'),
-                        b'/' => out.push(b'/'),
-                        b'b' => out.push(0x08),
-                        b'f' => out.push(0x0C),
-                        b'n' => out.push(b'\n'),
-                        b'r' => out.push(b'\r'),
-                        b't' => out.push(b'\t'),
-                        b'u' => {
-                            if let Some(cp) = self.try_parse_hex4() {
-                                // Handle UTF-16 surrogate pairs (e.g. \uD83D\uDE00 → 😀)
-                                let codepoint = if (0xD800..=0xDBFF).contains(&cp) {
-                                    // High surrogate — try to read \uDC00-\uDFFF
-                                    if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
-                                        self.pos += 2;
-                                        if let Some(low) = self.try_parse_hex4() {
-                                            if (0xDC00..=0xDFFF).contains(&low) {
-                                                0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
-                                            } else {
-                                                // Not a low surrogate — emit replacement for both
-                                                out.extend_from_slice("\u{FFFD}".as_bytes());
-                                                low
-                                            }
-                                        } else {
-                                            break; // EOF mid low surrogate
-                                        }
+        loop {
+            let rest = &self.bytes[self.pos..];
+            let Some(offset) = memchr2(b'"', b'\\', rest) else {
+                out.extend_from_slice(rest);
+                self.pos = self.bytes.len();
+                break;
+            };
+            out.extend_from_slice(&rest[..offset]);
+            self.pos += offset + 1;
+            if rest[offset] == b'"' {
+                break;
+            }
+
+            let Some(esc) = self.advance() else {
+                break; // trailing backslash at EOF
+            };
+            match esc {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    if let Some(cp) = self.try_parse_hex4() {
+                        // Handle UTF-16 surrogate pairs (e.g. \uD83D\uDE00 → 😀)
+                        let codepoint = if (0xD800..=0xDBFF).contains(&cp) {
+                            // High surrogate — try to read \uDC00-\uDFFF
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                self.pos += 2;
+                                if let Some(low) = self.try_parse_hex4() {
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
                                     } else {
-                                        cp // lone high surrogate
+                                        // Not a low surrogate — emit replacement for both
+                                        out.extend_from_slice("\u{FFFD}".as_bytes());
+                                        low
                                     }
                                 } else {
-                                    cp
-                                };
-                                let mut buf = [0u8; 4];
-                                let s = char::from_u32(codepoint)
-                                    .unwrap_or('\u{FFFD}')
-                                    .encode_utf8(&mut buf);
-                                out.extend_from_slice(s.as_bytes());
+                                    break; // EOF mid low surrogate
+                                }
                             } else {
-                                // Incomplete \uXXXX at EOF — stop
-                                break;
+                                cp // lone high surrogate
                             }
-                        }
-                        _ => {
-                            // Invalid escape: keep backslash + char
-                            out.push(b'\\');
-                            out.push(esc);
-                        }
+                        } else {
+                            cp
+                        };
+                        let mut buf = [0u8; 4];
+                        let s = char::from_u32(codepoint)
+                            .unwrap_or('\u{FFFD}')
+                            .encode_utf8(&mut buf);
+                        out.extend_from_slice(s.as_bytes());
+                    } else {
+                        // Incomplete \uXXXX at EOF — stop
+                        break;
                     }
                 }
-                _ => out.push(b),
+                _ => {
+                    // Invalid escape: keep backslash + char
+                    out.push(b'\\');
+                    out.push(esc);
+                }
             }
         }
 
-        String::from_utf8_lossy(&out).into_owned()
+        String::from_utf8(out)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
     }
 
     /// Try to parse exactly 4 hex digits after \u. Returns None if
@@ -317,12 +325,13 @@ pub fn parse_streaming_json(input: &str) -> Value {
         return Value::Object(serde_json::Map::new());
     }
 
-    // Fast path: try direct parse first (complete JSON)
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    // A complete object must end with '}'. Other top-level values still go through serde first.
+    if (!trimmed.starts_with('{') || trimmed.ends_with('}'))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
         return val;
     }
 
-    // Slow path: single-pass recursive descent with EOF tolerance
     let mut parser = Parser::new(trimmed);
     parser
         .parse_value()
@@ -354,9 +363,23 @@ mod tests {
     }
 
     #[test]
-    fn non_dict_returns_array() {
-        let v = parse("[1, 2, 3]");
-        assert!(v.is_array());
+    fn complete_object_keeps_unsigned_integer_precision() {
+        let v = parse(r#"  {"n":18446744073709551615}  "#);
+        assert_eq!(v, serde_json::json!({"n": u64::MAX}));
+    }
+
+    #[test]
+    fn non_object_top_level_values() {
+        let cases = [
+            ("[18446744073709551615]", serde_json::json!([u64::MAX])),
+            ("18446744073709551615", serde_json::json!(u64::MAX)),
+            (r#""{text""#, serde_json::json!("{text")),
+            ("true", Value::Bool(true)),
+            ("null", Value::Null),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(parse(raw), expected, "{raw:?}");
+        }
     }
 
     #[test]
@@ -391,6 +414,18 @@ mod tests {
     }
 
     #[test]
+    fn partial_object_ending_in_brace() {
+        assert_eq!(
+            parse(r#"{"outer": {"inner": "val"}"#),
+            serde_json::json!({"outer": {"inner": "val"}}),
+        );
+        assert_eq!(
+            parse(r#"{"content": "ends with }"#),
+            serde_json::json!({"content": "ends with }"}),
+        );
+    }
+
+    #[test]
     fn array_incomplete() {
         let v = parse(r#"{"items": ["a", "b"#);
         let items = v.get("items").and_then(|v| v.as_array()).unwrap();
@@ -404,21 +439,18 @@ mod tests {
     }
 
     #[test]
-    fn invalid_escape() {
-        let v = parse(r#"{"path": "C:\docs\file.txt"}"#);
-        assert!(v.is_object());
-    }
-
-    #[test]
-    fn trailing_backslash() {
-        let v = parse(r#"{"cmd": "echo hello\"#);
-        assert!(v.is_object());
-    }
-
-    #[test]
-    fn incomplete_unicode_escape() {
-        let v = parse(r#"{"text": "hello\u00"#);
-        assert!(v.is_object());
+    fn partial_string_escapes() {
+        let cases = [
+            (r#"{"text": "echo hello\"#, "echo hello"),
+            (r#"{"text": "hello\中间"#, r"hello\中间"),
+            (r#"{"text": "hello\u00"#, "hello"),
+            (r#"{"text": "hello\uD83D\uDE"#, "hello"),
+            (r#"{"text": "hello\uD83D\uDE00世界"#, "hello😀世界"),
+            (r#"{"text": "hello\uD800"#, "hello\u{FFFD}"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(parse(raw), serde_json::json!({"text": expected}), "{raw:?}");
+        }
     }
 
     #[test]
@@ -483,13 +515,6 @@ mod tests {
         // 😀 = U+1F600 = \uD83D\uDE00
         let v = parse(r#"{"emoji": "\uD83D\uDE00"}"#);
         assert_eq!(get_str(&v, "emoji"), "😀");
-    }
-
-    #[test]
-    fn lone_surrogate_replacement() {
-        // Lone high surrogate → U+FFFD
-        let v = parse(r#"{"x": "\uD800"}"#);
-        assert_eq!(get_str(&v, "x"), "\u{FFFD}");
     }
 
     #[test]
