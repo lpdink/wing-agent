@@ -18,6 +18,9 @@
 //! mirror deliberately does not consume are declared explicitly (a written
 //! decision, not a silent drop).
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
 use wing::protocol::AsideDeltaKind;
 use wing::protocol::WingEvent;
 
@@ -73,8 +76,9 @@ fn every_frame_decodes_to_a_known_variant() {
 
 /// Keys the gateway sends but the Rust mirror deliberately does not consume.
 /// A written decision, not a silent drop: if the mirror ever grows a field for
-/// one of these, the round-trip below starts carrying it and this declaration
-/// must be removed (the assertion then enforces the key like any other).
+/// one of these, the round-trip below starts carrying it, and the reclamation
+/// assertion at the end of `assert_frame_round_trips` turns red until this
+/// declaration is deleted (at which point the key is enforced like any other).
 fn unconsumed_keys(ty: &str) -> &'static [&'static str] {
     match ty {
         // The reset frame's seq is the generation's last sequence number; the
@@ -100,6 +104,23 @@ fn unconsumed_keys(ty: &str) -> &'static [&'static str] {
         // the message projection (which carries the timestamp when it matters),
         // while this event only settles the local echo / pushes the bubble.
         "user_message_committed" => &["ts"],
+        // Chain-node `uuid`: these are the gateway's persisted events — the
+        // gateway appends them to the session chain **before** broadcasting
+        // (that append is what mints the uuid), so every live frame carries
+        // one. No client consumes node identity: cells anchor by
+        // `tool_call_id`, the ask card by `tool_call_id`, turn results by
+        // type — and `sync_session.events[]` ships the same nodes verbatim
+        // (uuid included) for anyone who ever needs them. Grow a `uuid` field
+        // on one of these variants → delete it from this list.
+        "ask"
+        | "ask_settled"
+        | "compact_done"
+        | "diff_content"
+        | "done"
+        | "error"
+        | "interrupted"
+        | "turn_started"
+        | "user_message_accepted" => &["uuid"],
         _ => &[],
     }
 }
@@ -107,7 +128,10 @@ fn unconsumed_keys(ty: &str) -> &'static [&'static str] {
 /// The mirror must carry every key the gateway sends (verbatim value) and no
 /// extra non-null key. `wire_dump` strips top-level nulls, so null keys are
 /// stripped from the mirror output first; declared sent-but-unconsumed keys are
-/// exempt. Catches a mirror that misses / renames / retypes a Python field.
+/// exempt — but a declaration is a *living* statement: the key must still be on
+/// the wire (`unconsumed` may not rot into a stale entry) and the mirror must
+/// still not carry it (`unconsumed` may not outlive the gap it documents).
+/// Catches a mirror that misses / renames / retypes a Python field.
 fn assert_frame_round_trips(event: &WingEvent, original: &serde_json::Value) {
     let ty = original["type"].as_str().unwrap();
     let mut round = wire(event);
@@ -133,14 +157,40 @@ fn assert_frame_round_trips(event: &WingEvent, original: &serde_json::Value) {
             "{ty}: mirror adds key {key} the gateway never sends"
         );
     }
+    for key in unconsumed {
+        assert!(
+            !round_obj.contains_key(*key),
+            "{ty}: the mirror now carries {key} — delete it from unconsumed_keys so the \
+             round-trip enforces it"
+        );
+    }
 }
 
 #[test]
 fn every_frame_round_trips_the_gateway_keys() {
+    // Collect the key union per type: a type can have several frame shapes
+    // (`error` is both a global frame and a persisted one), so "the gateway
+    // still sends this key" is a property of the type, not of one frame.
+    let mut sent: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for frame in frames() {
         let original: serde_json::Value = serde_json::from_str(&frame).unwrap();
         let event: WingEvent = serde_json::from_str(&frame).unwrap();
         assert_frame_round_trips(&event, &original);
+        let ty = original["type"].as_str().unwrap().to_string();
+        sent.entry(ty)
+            .or_default()
+            .extend(original.as_object().unwrap().keys().cloned());
+    }
+    // A declaration is a living statement about the wire: the key it exempts
+    // must still be sent somewhere, or the entry is stale and must go.
+    for (ty, keys) in &sent {
+        for key in unconsumed_keys(ty) {
+            assert!(
+                keys.contains(*key),
+                "{ty}: unconsumed_keys declares {key}, but the gateway no longer sends it — \
+                 delete the stale declaration"
+            );
+        }
     }
 }
 

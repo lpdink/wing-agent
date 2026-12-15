@@ -131,6 +131,8 @@ _TAGGED_ISO = "2026-01-02T04:00:00.000001"
 _TURN_END_ISO = "2026-01-02T05:06:07.123456"
 _SESSION = "20260102-030405-a1b2c3d4"
 _LEGACY_SESSION = "20251231-235959-ffffffff"
+#: 另一个会话的 id（跨会话来源、父会话）：`origin_session_id` 指**发送方**会话。
+_OTHER_SESSION = "20260101-000000-00000000"
 _REQUEST = "req-contract-0001"
 _ASIDE_REQUEST = "req-contract-aside-1"
 _CLIENT = "contract-client"
@@ -192,7 +194,7 @@ def _active_info() -> SessionInfo:
         created_at=_CREATED,
         template_name="default",
         workspace="/tmp/contract-ws",
-        parent_session_id="20260101-000000-00000000",
+        parent_session_id=_OTHER_SESSION,
         last_interaction=_INTERACTED_ISO,
         last_turn_end=_INTERACTED_ISO,
         last_turn_subtype="success",
@@ -412,6 +414,7 @@ def event_frames() -> list[str]:
             session_id=_SESSION,
         ),
         AskEvent(
+            uuid=_node_uuid(2),
             tool_call_id=_TOOL_CALL_ID,
             questions=_ask_questions(),
             created_at=_CREATED,
@@ -424,8 +427,10 @@ def event_frames() -> list[str]:
             provider_name="qoder",
             model_display_name="Qwen4-Max",
             thinking=True,
+            reasoning_effort="high",
             yolo=False,
             title="contract session",
+            agent="default",
             created_at=_CREATED,
             request_id=_REQUEST,
             session_id=_SESSION,
@@ -436,6 +441,25 @@ def event_frames() -> list[str]:
             message="gateway-level failure",
             created_at=_CREATED,
             request_id=_REQUEST,
+        ),
+        # 「输入被拒」的错误（`gateway/routes/ws.py` 的 `InvalidInputError` 分支）：
+        # 400 + `error_code`。走 `send_ws_error` 直接下发（不经事件链），所以没有 uuid。
+        ErrorEvent(
+            status_code=400,
+            message="feedback waiter is not active",
+            error_code="feedback_waiter_inactive",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        # agent 兜底错误（`AgentEventSink.error()`）：落链后广播，所以带节点 uuid。
+        ErrorEvent(
+            uuid=_node_uuid(3),
+            status_code=500,
+            message="agent turn failed",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
         ),
     ]
     frames = [json.dumps(wire_dump(event)) for event in events]
@@ -465,6 +489,11 @@ def remaining_event_frames() -> list[str]:
 
     这里不放「活网关抓的帧」：`sync_session` 线上实测 1–2 MB，塞进来会把 fixture 从
     几 KB 变成 MB 级、也破坏字节确定性；键集门禁与样本大小无关，样本是构造值。
+
+    带 `uuid` 的帧是**落链事件**（`persist=True`）：网关先 `append_event` 再广播，
+    那次 append 就是节点 uuid 的铸造点（瞬时事件没有）。Rust 侧不消费节点身份，
+    所以这些 `uuid` 在 `crates/wing/tests/wire_contract.rs` 的 `unconsumed_keys()`
+    里是写下来的决定。
     """
     events = [
         # ---- base ----
@@ -535,6 +564,7 @@ def remaining_event_frames() -> list[str]:
         ),
         # 一次 ask 轮次的收场记录（与上面 `ask` 帧同 tool_call_id / 同 questions）。
         AskSettledEvent(
+            uuid=_node_uuid(0x16),
             tool_call_id=_TOOL_CALL_ID,
             questions=_ask_questions(),
             state="answered",
@@ -543,13 +573,24 @@ def remaining_event_frames() -> list[str]:
             request_id=_REQUEST,
             session_id=_SESSION,
         ),
-        DoneEvent(created_at=_CREATED, request_id=_REQUEST, session_id=_SESSION),
-        TurnStartedEvent(created_at=_CREATED, request_id=_REQUEST, session_id=_SESSION),
+        DoneEvent(
+            uuid=_node_uuid(0x14),
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        TurnStartedEvent(
+            uuid=_node_uuid(0x13),
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
         UserMessageAcceptedEvent(
+            uuid=_node_uuid(0x15),
             content="hello from the gateway",
             origin_request_id=_REQUEST,
             sender="user",
-            origin_session_id=_SESSION,
+            origin_session_id=_OTHER_SESSION,
             created_at=_CREATED,
             request_id=_REQUEST,
             session_id=_SESSION,
@@ -559,7 +600,7 @@ def remaining_event_frames() -> list[str]:
             content="queued while the turn runs",
             media=[_MEDIA],
             sender="agent",
-            origin_session_id=_SESSION,
+            origin_session_id=_OTHER_SESSION,
             created_at=_CREATED,
             request_id=_REQUEST,
             session_id=_SESSION,
@@ -571,7 +612,7 @@ def remaining_event_frames() -> list[str]:
             content="hello from the gateway",
             media=[_MEDIA],
             sender="user",
-            origin_session_id=_SESSION,
+            origin_session_id=_OTHER_SESSION,
             created_at=_CREATED,
             request_id=_REQUEST,
             session_id=_SESSION,
@@ -583,6 +624,7 @@ def remaining_event_frames() -> list[str]:
             session_id=_SESSION,
         ),
         DiffContentEvent(
+            uuid=_node_uuid(0x17),
             path="a.py",
             old_text="old line\n",
             new_text="new line\n",
@@ -639,12 +681,12 @@ def remaining_event_frames() -> list[str]:
                     )
                 )
             ],
-            # 未提交 assistant 投影走同一个 `serialize_message`。
+            # 未提交 assistant 投影走同一个 `serialize_message`——`uncommitted_message()`
+            # 从不给这条 Message 赋 uuid，所以真帧是嵌套的 `"uuid": null`。
             uncommitted=serialize_message(
                 Message(
                     role="assistant",
                     content_blocks=[TextBlock(text="partial answer")],
-                    uuid=_node_uuid(0x11),
                 )
             ),
             uncommitted_tools=[
@@ -658,6 +700,7 @@ def remaining_event_frames() -> list[str]:
             events=[
                 wire_dump(
                     DiffContentEvent(
+                        uuid=_node_uuid(0x1A),
                         path="a.py",
                         old_text="old line\n",
                         new_text="new line\n",
@@ -739,12 +782,14 @@ def remaining_event_frames() -> list[str]:
             ),
         ),
         InterruptedEvent(
+            uuid=_node_uuid(0x18),
             dropped_request_ids=[_REQUEST],
             created_at=_CREATED,
             request_id=_REQUEST,
             session_id=_SESSION,
         ),
         CompactDoneEvent(
+            uuid=_node_uuid(0x19),
             original_tokens=400000,
             compressed_tokens=12000,
             model="qwen4-max",

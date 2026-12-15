@@ -43,13 +43,13 @@ pub struct EventMeta {
     /// `Option<T>` to `None`, this documents the intent.
     ///
     /// `skip_serializing_if` is load-bearing, not cosmetic: `EventMeta` is
-    /// `#[serde(flatten)]`-ed into every event, and a snapshot
-    /// ([`SessionSnapshot`]) carries its own **named** `session_id`. serde's
-    /// flatten only sees the leftover keys, so on a snapshot this field decodes
-    /// to `None` — writing it back as `null` would land on the same JSON key
-    /// *after* the named field and overwrite the real id. Skipping the `None`
-    /// also matches `wire_dump`'s top-level null stripping (the wire never
-    /// carries `"session_id": null`).
+    /// `#[serde(flatten)]`-ed into every event that carries event metadata, and
+    /// a snapshot ([`SessionSnapshot`]) carries its own **named** `session_id`.
+    /// serde's flatten only sees the leftover keys, so on a snapshot this field
+    /// decodes to `None` — writing it back as `null` would land on the same
+    /// JSON key *after* the named field and overwrite the real id. Skipping the
+    /// `None` also matches `wire_dump`'s top-level null stripping (the wire
+    /// never carries `"session_id": null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// Unique request correlation id.
