@@ -231,6 +231,49 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         ALTER TABLE audit_user_message ADD COLUMN tool_call_id TEXT;
         """,
     ),
+    (
+        8,
+        """
+        -- 用量卷：三张 audit_* 的派生投影，粒度 (day, session_id, provider, model,
+        -- tool_name)。一格 = 「某天某会话的某模型调用」/「某工具调用」/「用户消息」，
+        -- 与调用次数无关（20.8 万行流水 → 5.7k 行）；读侧 wing/metrics/store.py 按它
+        -- 聚合，写侧 audit/recorder.py 同事务维护，回填见 wing/metrics/usage_rollup.py。
+        --
+        -- 事实源是审计流水：本表随时可以 DELETE 后重建（不变量见
+        -- test_usage_rollup.py）。迁移里**不回填**——冷回填 ~0.55 s，会让并发首开的
+        -- 输家掉进降级（本模块头的「迁移要保持短」）。
+        --
+        -- 空值口径：可空列落 ''（session_id / provider）。session_id 读出时用
+        -- NULLIF(session_id, '') 还原成 NULL（sessions 去重不计空会话，与并集上
+        -- COUNT(DISTINCT session_id) 同值）；model / tool_name 在审计表里 NOT NULL，
+        -- 格子里落 '' 表示「这一格没有这一侧的事实」（只有 LLM / 工具 / 消息格）。
+        CREATE TABLE usage_rollup (
+            day               TEXT    NOT NULL,
+            session_id        TEXT    NOT NULL DEFAULT '',
+            provider          TEXT    NOT NULL DEFAULT '',
+            model             TEXT    NOT NULL DEFAULT '',
+            tool_name         TEXT    NOT NULL DEFAULT '',
+            llm_calls         INTEGER NOT NULL DEFAULT 0,
+            tool_calls        INTEGER NOT NULL DEFAULT 0,
+            tool_errors       INTEGER NOT NULL DEFAULT 0,
+            user_messages     INTEGER NOT NULL DEFAULT 0,
+            human_messages    INTEGER NOT NULL DEFAULT 0,
+            prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens     INTEGER NOT NULL DEFAULT 0,
+            llm_time_ms       INTEGER NOT NULL DEFAULT 0,
+            tool_time_ms      INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, session_id, provider, model, tool_name)
+        ) WITHOUT ROWID;
+
+        -- 卷建好了吗（单行；缺行 = built=0 = 还没建）。只有建成才置 1，
+        -- 与回填的三条 INSERT 在同一事务里。
+        CREATE TABLE usage_rollup_meta (
+            id    INTEGER PRIMARY KEY CHECK (id = 1),
+            built INTEGER NOT NULL DEFAULT 0
+        );
+        """,
+    ),
 )
 
 #: 代码认识的最高 schema 版本（= 最后一个迁移的目标版本）。

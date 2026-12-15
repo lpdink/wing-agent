@@ -385,7 +385,7 @@ def local_time(day: date, hour: int = 12) -> datetime:
 
 
 def seed_llm_call(
-    session_id: str,
+    session_id: str | None,
     at: datetime,
     *,
     model: str = "gpt-4",
@@ -395,7 +395,7 @@ def seed_llm_call(
     cached: int = 40,
     duration_ms: int = 500,
 ) -> None:
-    """写一行 `audit_llm_call`（带使用量的一帧）。"""
+    """写一行 `audit_llm_call`（带使用量的一帧）；`session_id=None` = 无会话的调用行。"""
     AuditRecorder().on_event(
         LLMCallMetricsEvent(
             session_id=session_id,

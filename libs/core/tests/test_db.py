@@ -64,6 +64,8 @@ class TestMigrations:
             "cache_head",
             "audit_user_message",
             "session_catalog",
+            "usage_rollup",
+            "usage_rollup_meta",
         }
         assert {
             "idx_audit_llm_call_ts",
@@ -103,7 +105,10 @@ class TestMigrations:
 
         path = tmp_path / "wing.db"
         with monkeypatch.context() as patch:
-            patch.setattr(db_mod, "MIGRATIONS", MIGRATIONS[:-1])
+            # v6 = 加 `sender_kind` / `tool_call_id`（v7）之前的那一版。别写 `[:-1]`：
+            # 那表达的是「除最后一版外全跑」，加了 v8 之后它就成了 v7 —— 两条新列早在
+            # 第一次打开时就建好了，本用例的断言会变成恒真。
+            patch.setattr(db_mod, "MIGRATIONS", MIGRATIONS[:6])
             patch.setattr(db_mod, "SCHEMA_VERSION", 6)
             previous = Database(path)
             assert previous.execute(
