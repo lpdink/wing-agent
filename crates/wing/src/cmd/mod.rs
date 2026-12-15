@@ -26,6 +26,7 @@ pub mod config;
 pub mod control;
 mod discover;
 mod exit_summary;
+pub mod find;
 pub mod lifecycle;
 pub mod messages;
 pub mod ps;
@@ -503,6 +504,39 @@ pub enum Command {
         session_ids: Vec<String>,
     },
 
+    /// Find sessions by content: one row per matching session, with the snippet
+    /// that matched.
+    ///
+    /// Scans the **live** sessions' `history.jsonl` byte-by-byte (no index, no
+    /// archive): 260 live sessions / 203 MB takes ~0.2 s. The query is a literal
+    /// substring, ASCII case-insensitive — a regex is not a search here (that is
+    /// what `Grep` is for).
+    ///
+    /// Each row is one session, newest matching record first: the session id
+    /// (paste it into `wing tail` / `wing resume`), the runtime status, when the
+    /// newest matching record was written, its role, how many records matched, the
+    /// session name and a ±40-character snippet. **The snippet is what tells
+    /// sessions apart** — the name is the first user text truncated at 100
+    /// characters, and 44% of sessions share theirs with someone else.
+    ///
+    /// The footer states how many live sessions were searched; archived sessions
+    /// are **not** included. A scan stopped at the match cap, or a row set cut by
+    /// `--limit`, says so in its own line (never silently fewer rows).
+    Find {
+        /// Literal substring to search for (ASCII case-insensitive).
+        query: String,
+        /// Maximum number of session rows (1..=50; default 20).
+        #[arg(long, value_name = "N", default_value_t = find::DEFAULT_LIMIT)]
+        limit: u32,
+        /// Search only this one session instead of every live session.
+        ///
+        /// The gateway resolves it on **disk**: a session that was evicted (not
+        /// in gateway memory) is still searchable as long as its history is
+        /// there; one without live history is a 404.
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+    },
+
     /// Archive sessions (cold storage), restore them, or list the archive.
     ///
     /// `wing archive <ids>` moves sessions into the gateway's archive: they
@@ -953,6 +987,11 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             Command::Release { session_ids } => {
                 crate::cmd::release::run(&session_ids, cli.json).await
             }
+            Command::Find {
+                query,
+                limit,
+                session,
+            } => crate::cmd::find::run(&query, limit, session.as_deref(), cli.json).await,
             Command::Archive {
                 session_ids,
                 restore,
@@ -1356,6 +1395,58 @@ mod tests {
         let cli = Cli::try_parse_from(["wing", "cache", "--json"]).expect("parses");
         assert!(cli.json);
         assert!(matches!(cli.command, Some(Command::Cache { .. })));
+    }
+
+    /// `wing find` 的三种形态：位置参数检索词、`--limit` / `--session`、以及 `--json`。
+    /// `--limit` 的取值范围是运行时闸门（`cmd::find::validate_limit`），clap 收下 0 也
+    /// 照样解析成功。
+    #[test]
+    fn clap_parses_find_shapes() {
+        let cli = Cli::try_parse_from(["wing", "find", "socksio"]).expect("parses");
+        match cli.command {
+            Some(Command::Find {
+                query,
+                limit,
+                session,
+            }) => {
+                assert_eq!(query, "socksio");
+                assert_eq!(limit, crate::cmd::find::DEFAULT_LIMIT);
+                assert_eq!(session, None);
+            }
+            other => panic!("expected find, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "wing",
+            "find",
+            "模型",
+            "--limit",
+            "50",
+            "--session",
+            "sid-1",
+        ])
+        .expect("parses");
+        match cli.command {
+            Some(Command::Find {
+                query,
+                limit,
+                session,
+            }) => {
+                assert_eq!(query, "模型");
+                assert_eq!(limit, 50);
+                assert_eq!(session.as_deref(), Some("sid-1"));
+            }
+            other => panic!("expected find, got {other:?}"),
+        }
+
+        // 检索词是位置参数：缺了它 clap 直接报错（不发一次必然 422 的请求）。
+        let err = Cli::try_parse_from(["wing", "find"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        // `--json` 是全局旗标，落在 Cli 上（不在子命令里）。
+        let cli = Cli::try_parse_from(["wing", "find", "socksio", "--json"]).expect("parses");
+        assert!(cli.json);
+        assert!(matches!(cli.command, Some(Command::Find { .. })));
     }
 
     #[test]

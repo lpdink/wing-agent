@@ -809,7 +809,7 @@ fn model_text(session: &SessionInfo) -> String {
 }
 
 /// The one semantic colour per session state.
-fn status_style(status: &str, palette: &ThemePalette) -> Style {
+pub(crate) fn status_style(status: &str, palette: &ThemePalette) -> Style {
     let color = match status {
         "working" => palette.accent,
         "waiting" => palette.warning,
@@ -834,7 +834,7 @@ fn tags_text(tags: &[String]) -> String {
 /// `3h` / `2d`. Unparseable values pass through as written (flattened to one
 /// line first: the table still shows *something* meaningful, and a control
 /// character cannot tear the row apart).
-fn format_last_interaction(ts: Option<&str>, now: NaiveDateTime) -> String {
+pub(crate) fn format_last_interaction(ts: Option<&str>, now: NaiveDateTime) -> String {
     let Some(ts) = ts else {
         return "-".to_string();
     };

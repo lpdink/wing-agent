@@ -832,6 +832,85 @@ pub struct CacheReportResponse {
 }
 
 // ============================================================
+// 内容检索（GET /api/session/find）
+// ============================================================
+
+/// `GET /api/session/find` 的一条命中会话（一个会话一行）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionFindHit {
+    /// 命中的会话 id（可直接喂给 `wing tail` / `wing resume`）。
+    #[serde(default)]
+    pub session_id: String,
+    /// 会话名（第一条 user 文本截断 100 字符）；无名会话（或网关没给）→ None。
+    #[serde(default)]
+    pub name: Option<String>,
+    /// 运行时状态：`inactive` | `idle` | `working` | `waiting`。**只从内存里现存的
+    /// 会话取**（不在内存一律 `inactive`——扫历史绝不水合会话）。
+    #[serde(default)]
+    pub status: String,
+    /// 该会话**最新一条命中记录**的时间（本地 naive ISO）。
+    #[serde(default)]
+    pub ts: String,
+    /// 那条记录的角色：`user` | `assistant` | `tool` | `event`。
+    #[serde(default)]
+    pub role: String,
+    /// 该会话里的命中记录条数。
+    #[serde(default)]
+    pub count: i64,
+    /// 命中处前后各 40 字符（换行折成空格）。
+    #[serde(default)]
+    pub snippet: String,
+}
+
+/// `GET /api/session/find` 的扫描账——一眼看出"扫了什么 / 停在哪"。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionFindScanned {
+    /// 实际扫过的会话数。
+    #[serde(default)]
+    pub sessions: i64,
+    /// 范围内一共有多少会话（`truncated` 时 `sessions < sessions_total`）。
+    #[serde(default)]
+    pub sessions_total: i64,
+    /// 匹配到的记录条数。
+    #[serde(default)]
+    pub matches: i64,
+    /// 命中的会话数（`> hits.len()` ⇒ 命中行被 `limit` 截了）。
+    #[serde(default)]
+    pub matched_sessions: i64,
+    /// 超过行上界被跳过的行数（不静默丢）。
+    #[serde(default)]
+    pub skipped_lines: i64,
+    /// 实际读过的历史字节数。
+    #[serde(default)]
+    pub bytes: u64,
+    /// 扫描耗时（毫秒；只算扫描本身）。
+    #[serde(default)]
+    pub elapsed_ms: i64,
+}
+
+/// `GET /api/session/find` 响应——按内容找回会话。
+///
+/// `truncated` 与 `limit` 是两种不同的截断：`truncated` = 扫描被命中上限（5000
+/// 条）中止、还有会话没扫；`scanned.matched_sessions > hits.len()` = 命中行被
+/// `limit` 截了。扫描顺序是会话**从新到旧**，早停砍掉的是最旧的尾巴。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionFindResponse {
+    /// 检索词（去空白后的字面子串；ASCII 大小写不敏感）。
+    #[serde(default)]
+    pub query: String,
+    /// 命中会话行的上限（`1..=50`）。
+    #[serde(default)]
+    pub limit: u32,
+    /// 扫描被命中上限中止（还有会话没扫）。
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub scanned: SessionFindScanned,
+    #[serde(default)]
+    pub hits: Vec<SessionFindHit>,
+}
+
+// ============================================================
 // 用量统计（GET /api/usage）
 // ============================================================
 

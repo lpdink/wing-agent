@@ -465,6 +465,29 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
+    /// 按内容检索会话历史（`GET /api/session/find`）：字面子串、ASCII 大小写不敏感。
+    ///
+    /// `session` 给定时把范围收敛到那一个会话（网关按**盘上有没有这份历史**判 404，
+    /// 不按"在不在内存"——已逐出的会话照样搜得到）。错误语义：空 / 超长 `q` 与非法
+    /// `session` 400、未知 `session` 404、`limit` 越界 422、第二个并发检索等锁超时 503。
+    pub async fn find_sessions(
+        &self,
+        query: &str,
+        limit: u32,
+        session: Option<&str>,
+    ) -> Result<SessionFindResponse, ApiClientError> {
+        let limit = limit.to_string();
+        let mut params: Vec<(&str, &str)> = vec![("q", query), ("limit", limit.as_str())];
+        if let Some(session) = session {
+            params.push(("session", session));
+        }
+        let request = self
+            .http
+            .get(format!("{}{}", self.base_url, "/api/session/find"))
+            .query(&params);
+        Self::send_json(request).await
+    }
+
     // ============================================================
     // 用量统计（GET /api/usage）
     // ============================================================
@@ -1686,6 +1709,64 @@ mod tests {
         assert_eq!(resp.forks[0].avoidable, None);
         assert_eq!(resp.forks[0].tokens_lost, None, "缺键 → None");
         assert_eq!(resp.forks[0].detail.sha_before, None);
+    }
+
+    // ---- 内容检索（GET /api/session/find） ----
+
+    const FIND_BODY: &str = r#"{
+        "query": "socksio", "limit": 20, "truncated": false,
+        "scanned": {"sessions": 260, "sessions_total": 260, "matches": 58,
+                    "matched_sessions": 20, "skipped_lines": 0,
+                    "bytes": 204194605, "elapsed_ms": 202},
+        "hits": [{"session_id": "sid-1", "name": "find me", "status": "inactive",
+                  "ts": "2026-12-14T23:52:01.123456", "role": "assistant",
+                  "count": 3, "snippet": "the socksio retry"}]
+    }"#;
+
+    #[tokio::test]
+    async fn find_sessions_hits_the_frozen_path_query_and_auth() {
+        let server = MockGateway::start(vec![("/api/session/find", 200, FIND_BODY)]).await;
+        let client = GatewayClient::new(server.url.clone(), Some("secret-key")).unwrap();
+
+        let resp = client.find_sessions("socksio", 20, None).await.unwrap();
+        assert_eq!(resp.query, "socksio");
+        assert_eq!(resp.limit, 20);
+        assert!(!resp.truncated);
+        assert_eq!(resp.scanned.sessions, 260);
+        assert_eq!(resp.scanned.matched_sessions, 20);
+        assert_eq!(resp.scanned.elapsed_ms, 202);
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.hits[0].status, "inactive");
+        assert_eq!(resp.hits[0].count, 3);
+
+        let recorded = server.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "GET");
+        assert_eq!(
+            recorded[0].path, "/api/session/find?q=socksio&limit=20",
+            "q 与 limit 是 query 参数；不给 session 时**不发**这个键"
+        );
+        assert_eq!(
+            recorded[0].authorization.as_deref(),
+            Some("Bearer secret-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn find_sessions_carries_the_session_filter() {
+        let server = MockGateway::start(vec![("/api/session/find", 200, FIND_BODY)]).await;
+        let client = GatewayClient::new(server.url.clone(), None).unwrap();
+
+        client
+            .find_sessions("socksio", 50, Some("sid-1"))
+            .await
+            .unwrap();
+
+        let recorded = server.recorded();
+        assert_eq!(
+            recorded[0].path,
+            "/api/session/find?q=socksio&limit=50&session=sid-1"
+        );
     }
 
     // ---- 用量聚合（GET /api/usage） ----

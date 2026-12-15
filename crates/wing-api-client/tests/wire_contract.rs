@@ -17,13 +17,16 @@
 //! missing / extra / renamed / retyped field into a red test.
 
 use wing_api_client::models::{
-    AsideRequest, AsideResponse, SessionListResponse, SessionListSnapshot,
+    AsideRequest, AsideResponse, SessionFindResponse, SessionListResponse, SessionListSnapshot,
 };
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
 
 /// `POST /api/session/aside` 的真实 200 响应体（同一个生成器，同一份 freshness 门禁）。
 const ASIDE_WIRE: &str = include_str!("fixtures/aside_response_wire.json");
+
+/// `GET /api/session/find` 的真实 200 响应体（同一个生成器，同一份 freshness 门禁）。
+const FIND_WIRE: &str = include_str!("fixtures/session_find_wire.json");
 
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
@@ -165,4 +168,60 @@ fn aside_request_omits_or_carries_the_request_id() {
     let json = wire(&carried);
     assert_eq!(json["request_id"], "req-contract-aside-1");
     assert_eq!(json["session_id"], "s1");
+}
+
+// ── `GET /api/session/find` ───────────────────────────────────────────────
+
+fn find_payload() -> String {
+    let fixture: serde_json::Value = serde_json::from_str(FIND_WIRE).unwrap();
+    fixture["find_response"].as_str().unwrap().to_string()
+}
+
+/// `SessionFindResponse` 逐字段严格解码。
+///
+/// 每个字段都带 `#[serde(default)]`（网关升级先于客户端），所以 Python 侧改名 /
+/// 改类型时 serde 会**静默**回落到默认值，Rust 侧仍然全绿。样本因此每个字段都取
+/// **非默认值**：三处数、七个数、两种状态、`name` 有值与 null 各一条、以及一条
+/// **中文** snippet——后者钉住自由文本的 UTF-8 跨语言 round-trip（外层 fixture 是
+/// ASCII 转义，解码后必须还原成同一个汉字）。
+#[test]
+fn session_find_response_decodes_every_field_from_real_gateway_json() {
+    let raw = find_payload();
+    let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let resp: SessionFindResponse = serde_json::from_str(&raw).unwrap();
+
+    assert_eq!(resp.query, "socksio");
+    assert_eq!(resp.limit, 7);
+    assert!(resp.truncated);
+    assert_eq!(resp.scanned.sessions, 12);
+    assert_eq!(resp.scanned.sessions_total, 260);
+    assert_eq!(resp.scanned.matches, 5000);
+    assert_eq!(resp.scanned.matched_sessions, 42);
+    assert_eq!(resp.scanned.skipped_lines, 3);
+    assert_eq!(resp.scanned.bytes, 204_194_605);
+    assert_eq!(resp.scanned.elapsed_ms, 202);
+
+    assert_eq!(resp.hits.len(), 2);
+    let active = &resp.hits[0];
+    assert_eq!(active.session_id, ACTIVE_ID);
+    assert_eq!(active.name.as_deref(), Some("contract-active"));
+    assert_eq!(active.status, "idle");
+    assert_eq!(active.ts, "2026-01-02T04:05:06.789012");
+    assert_eq!(active.role, "assistant");
+    assert_eq!(active.count, 3);
+    assert!(
+        active.snippet.contains("这个模型"),
+        "中文片段必须原样解出来，got {:?}",
+        active.snippet
+    );
+    let legacy = &resp.hits[1];
+    assert_eq!(legacy.session_id, LEGACY_ID);
+    assert_eq!(legacy.name, None, "无名会话的 null 是真实分布");
+    assert_eq!(legacy.status, "inactive");
+    assert_eq!(legacy.role, "user");
+    assert_eq!(legacy.count, 1);
+
+    // 逐字段之外再钉一次形状：镜像重序列化必须逐键等于网关那一份（多字段 / 少字段 /
+    // 改名 / 改类型都会让它红）。
+    assert_eq!(wire(&resp), original, "the mirror must round-trip the body");
 }
