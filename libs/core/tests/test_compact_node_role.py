@@ -200,3 +200,53 @@ async def test_request_starts_with_the_compact_user_node_anthropic(
         {"type": "text", "text": "next question"},
     ]
     assert [message["role"] for message in body] == ["user"]
+
+
+@pytest.mark.asyncio
+async def test_auto_compact_apply_persists_the_swap_in_as_one_log_batch(tmp_dir):
+    """换入是**一次** ``log.append`` 的 detached 批次：摘要节点打头 + 保留区紧随。
+
+    写盘侧「一批 = 一次 write / 整批落盘或整批不落」只在这一条成立时才覆盖压缩
+    换入：批次若被拆成多次 append，摘要节点（``parent_uuid=None`` 的新根）会先
+    单独落盘，重启后活跃链只剩它 + 已落盘的前缀（实测切在第 8 KB 边界上：链 8
+    条 / 保留区 7/30），剩下的保留区静默消失。
+    """
+    cm = _make_cm(tmp_dir)
+    cm.add_message(Message(role="user", content="alpha"))
+    cm.add_message(
+        Message(role="assistant", content_blocks=[TextBlock(text="reply one")])
+    )
+    cm.add_message(Message(role="user", content="tail question"))
+
+    msgs = _chain_messages(cm)
+    cm._pending_compact_result = PendingCompact(
+        compact_content="[Compact] auto summary",
+        start_uuid=msgs[0].uuid,  # ty: ignore[invalid-argument-type]
+        end_uuid=msgs[1].uuid,  # ty: ignore[invalid-argument-type]
+    )
+    end_idx = cm._verify_snapshot_valid(msgs)
+    assert end_idx == 1, [message.content for message in msgs]
+
+    log = cm._messages._log
+    assert log is not None
+    batches: list[list[dict[str, Any]]] = []
+    real_append = log.append
+
+    def spy(records: list[dict[str, Any]]) -> None:
+        batches.append(records)
+        real_append(records)
+
+    log.append = spy
+    try:
+        cm._apply_pending_compact(msgs, end_idx)
+    finally:
+        log.append = real_append
+
+    assert len(batches) == 1, f"压缩换入被拆成 {len(batches)} 次 append"
+    batch = batches[0]
+    # 摘要节点（新根）：`parent_uuid` 为 None 时被 exclude_none 剥掉 → 键缺失。
+    assert batch[0].get("parent_uuid") is None, "摘要节点（新根）应是批次第一条"
+    assert batch[0]["sender"] == "compaction"
+    # 保留区（"tail question"）跟着摘要节点同批落盘：一条都不许掉队。
+    assert [r["content"] for r in batch[1:]] == ["tail question"]
+    assert batch[1]["parent_uuid"] == batch[0]["uuid"]

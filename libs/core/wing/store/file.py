@@ -156,7 +156,7 @@ class FileMessageLog(MessageLog):
                     yield record
 
     def append(self, records: list[dict[str, Any]]) -> None:
-        """追加记录：整批先序列化 + UTF-8 编码，再打开文件逐条写。
+        """追加记录：整批先序列化 + UTF-8 编码，再拼成一个 payload 一次写。
 
         （封盘后的追加被丢弃并留一行 WARNING——见 `seal`。）
 
@@ -166,8 +166,15 @@ class FileMessageLog(MessageLog):
           必须发生在任何写入之前——否则失败的批量追加会在盘上留下半个
           前缀，而 fork 的批量前缀追加失败会留下"有历史没 metadata"的
           幽灵会话（该目录此后会被 list 到）；
-        - **不拼大字符串**：fork/compact 的批量前缀动辄 MiB 级，``join``
-          会把同一份数据再复制一遍。进程崩溃可能留下完整的批次前缀或截断行。
+        - **整批落盘或整批不落**：一批记录拼成一个 payload、只发一次 ``write``
+          ——进程死亡只发生在系统调用边界上。压缩换入的摘要节点是新根，
+          批次被切开就断链（叶从盘上推导，半截保留区静默消失）。
+          代价是这一批的 bytes 在内存里多一份**瞬时**拷贝（`join` 一次分配；
+          fork/compact 的前缀动辄 MiB 级，上限是整份历史）。
+          前提是内核不短写：本地文件系统上超过缓冲的 payload 由 ``write``
+          一次提交；NFS / FUSE 那种短写会让 ``BufferedWriter`` 循环再发一次，
+          窗口原样回来（无异常、无信号）。ENOSPC 仍由下面的 ``except OSError``
+          走 ``_restore_tail`` 回滚，语义不变。
         """
         if self._sealed:
             record_error("store", "sealed_drop")
@@ -192,9 +199,10 @@ class FileMessageLog(MessageLog):
                         "history requires tail recovery"
                     ) from exc
             try:
-                for blob in blobs:
-                    f.write(blob)
-                    f.write(b"\n")
+                # 一批 = 一次 write 系统调用：进程死亡只发生在系统调用边界上。
+                # 尾随一个空 blob 把换行交给 `join` 的分隔符——一次分配（`join + b"\n"`
+                # 会先把整批拷一份、再拷一份），与逐条写 `blob` + `b"\n"` 逐字节等价。
+                f.write(b"\n".join([*blobs, b""]))
                 f.flush()
                 os.fsync(f.fileno())
             except OSError:

@@ -90,7 +90,18 @@ class MessageLog(ABC):
 
     @abstractmethod
     def append(self, records: list[dict[str, Any]]) -> None:
-        """批量追加记录（append-only，永不修改已有记录）。空列表为 NOP。"""
+        """批量追加记录（append-only，永不修改已有记录）。空列表为 NOP。
+
+        **整批原子**：一批记录要么整批落盘、要么整批不落——进程死亡只发生在
+        一次提交的边界上，不留「批次前缀」这种中间态。压缩换入
+        （``[摘要节点, *保留区]``：摘要节点 ``parent_uuid=None``，是新根）与
+        fork 的前缀批次都依赖它——半批落盘时叶会停在摘要节点上，剩下的保留区
+        静默消失（叶从盘上推导，没有第二个入口走回去）。保证的是进程死亡，
+        不是断电原子性。
+
+        例外只有写入**失败**时（序列化 / 编码 / ENOSPC 等）：那时不得留下半批
+        前缀，失败面按后端既有语义抛出。
+        """
 
     @abstractmethod
     def read_aux(self, key: str) -> dict[str, Any] | None:
