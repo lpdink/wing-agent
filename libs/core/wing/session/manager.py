@@ -1020,12 +1020,11 @@ class SessionManager:
         ``await asyncio.gather(已完成的 task)`` **不挂起**（子 task 全完成时同步
         ``set_result``），``while`` 于是成了一个不让出事件循环的忙转，那个
         discard 被永久饿死、函数永不返回（issue #347）。过滤 ``done()`` 是结构性的：
-        判据只看状态，不赌谁先排队。集合的清理仍由它自己的 discard 回调负责，
-        这里不代劳（不 ``clear()``）。
+        判据只看状态，不赌谁先排队。集合的清理仍由它自己的 discard 回调负责。
 
-        注意：**没有内部 deadline**——真有 teardown task 永远不完成时，这里仍会
-        老实 await 到底（只是不再空转）。测试面由 pytest 的全局 ``timeout = 120``
-        兜住、带栈失败；#347 建议的「``wait_for`` + 超时报出未完成清单」可以另补。
+        残余：**没有内部 deadline**——真有 teardown task 永远不完成时，这里仍会
+        老实 await 到底（只是不再空转）。pytest 跑的测试面由全局 ``timeout = 120``
+        兜住（带栈失败）；#347 建议的「``wait_for`` + 超时报出未完成清单」可以另补。
         """
         while pending := [t for t in self._teardowns if not t.done()]:
             await asyncio.gather(*pending, return_exceptions=True)
