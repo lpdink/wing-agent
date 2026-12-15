@@ -9,7 +9,7 @@ from pathlib import Path
 from wing_sdk.tools._proc import kill_process_group
 from wing_sdk.tools._resolve import resolve_path
 
-_STDERR_LIMIT = 64 * 1024
+_DIAGNOSTIC_TAIL_BYTES = 64 * 1024
 
 
 async def glob(
@@ -172,6 +172,6 @@ async def _run_rg(args: list[str], cwd: str, *, tool: str) -> str:
         return stdout.decode(errors="replace")
     if code == 1:
         return ""
-    diagnostic = stderr[-_STDERR_LIMIT:].decode(errors="replace").strip()
+    diagnostic = stderr[-_DIAGNOSTIC_TAIL_BYTES:].decode(errors="replace").strip()
     diagnostic = diagnostic or f"ripgrep exited with status {code}"
     raise RuntimeError(f"{tool}: error: {diagnostic}")

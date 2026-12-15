@@ -86,7 +86,7 @@ async def grep_files(
 
     # 主动截断时没有退出码，按已读到的 stderr 判错。
     diagnostic = stderr.strip()
-    if code not in (0, 1, None) or (run.truncated and diagnostic):
+    if code not in (0, 1, None) or (code is None and run.truncated and diagnostic):
         diagnostic = diagnostic or f"ripgrep exited with status {code}"
         raise ToolError(f"grep: error: {diagnostic}")
 
