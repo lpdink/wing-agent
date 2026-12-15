@@ -54,6 +54,7 @@ def gateway():
         host="127.0.0.1",
         setup_problems=[],
         auth_config=AuthConfig(),
+        cors_origins=[],
     )
     app = FastAPI()
     app.state.server = server
@@ -511,6 +512,40 @@ def test_websocket_applies_setup_auth_and_target_guards_before_dial(
                 pytest.fail("unexpected websocket upgrade")
         assert denied.value.status_code == 500
         assert denied.value.json()["error"] == "internal_error"
+    upstream.assert_not_awaited()
+
+
+def test_websocket_allows_an_origin_configured_on_the_hub(gateway, monkeypatch):
+    """hub 侧也认**自己**的 ``gateway.cors.origins``（rule 2，远端那份清单另算）。"""
+    app, server = gateway
+    server.cors_origins = ["https://ui.example.com"]
+    _attach(server, lambda _: httpx.Response(200))
+    peer = WebSocketPeer()
+    peer.outbound.put_nowait("ready")
+    upstream = AsyncMock(return_value=peer)
+    monkeypatch.setattr(routes, "connect", upstream)
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            "/m/dev/ws", headers={"Origin": "https://ui.example.com"}
+        ) as ws:
+            assert ws.receive_text() == "ready"
+            ws.close(1000)
+    upstream.assert_awaited_once()
+
+
+def test_websocket_rejects_a_foreign_origin_before_dial(gateway, monkeypatch):
+    """外部来源在 hub 这一层就拒——不为注定被拒的来源先开隧道 / 拨上游。"""
+    app, server = gateway
+    upstream = AsyncMock()
+    monkeypatch.setattr(routes, "connect", upstream)
+    _attach(server, lambda _: httpx.Response(200))
+    with TestClient(app) as client, pytest.raises(WebSocketDenialResponse) as denied:
+        with client.websocket_connect(
+            "/m/dev/ws", headers={"Origin": "https://evil.example.com"}
+        ):
+            pytest.fail("unexpected websocket upgrade")
+    assert denied.value.status_code == 403
+    assert denied.value.json()["detail"] == "Origin forbidden"
     upstream.assert_not_awaited()
 
 

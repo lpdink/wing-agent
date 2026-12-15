@@ -258,6 +258,14 @@ class GatewayServer:
                 # 会静默降级：boot_reason=None、problems 为空、503 说「共 0 条问题」，
                 # 而 status.valid=true（预检把用户送进正常启动链再吃一串 503）。
                 self._record_startup_failure(result)
+        # `gateway.cors.origins` 是 restart 域：HTTP 的 CORS 中间件（`create_app` 装配时
+        # 传入）与 WS 的来源闸（`origin_allowed`）共用这一份**启动期快照**——见
+        # `cors_origins`。必须在 setup mode 判定之后取：配置不可信时是空表。
+        self._cors_origins: list[str] = (
+            []
+            if self._in_setup_mode or self._boot.config is None
+            else list(self._boot.config.gateway.cors.origins)
+        )
         self._app = create_app(self, self._terminals)
 
     # ============================================================
@@ -451,14 +459,16 @@ class GatewayServer:
 
     @property
     def cors_origins(self) -> list[str]:
-        """CORS 额外允许的 origins（``gateway.cors.origins``）。
+        """CORS 额外允许的 origins（``gateway.cors.origins``）——**启动期快照**。
 
-        **app 装配时读一次**（CORS 中间件在进程启动时装配）——改配置要重启网关；
-        setup mode 下配置不可信，返回空列表（只保留 loopback 默认放通）。
+        ``gateway.cors.origins`` 是 restart 域（``ApplyScope.RESTART``）：HTTP 的 CORS
+        中间件（``app.py`` 装配时传入）与 WS 的来源闸（``cors.origin_allowed``：
+        ``/ws``、``/ws/term``、fleet hub）看的是**同一份**快照——``load_config(
+        reload=True)`` 换掉配置单例（``/api/system/reload``）之后两边都不变，否则会
+        出现「改清单 + 热重载」后 WS 按新清单判、HTTP 仍按旧清单的分叉。
+        setup mode 下配置不可信，是空列表（只保留 loopback 默认放通）。
         """
-        if self._in_setup_mode:
-            return []
-        return list(load_config().gateway.cors.origins)
+        return list(self._cors_origins)
 
     def _warn_auth_lockout(self, auth: AuthConfig | None = None) -> str | None:
         """检查 auth 配置，空 keys 锁死时发出警告；返回告警文案（未锁死 = ``None``）。

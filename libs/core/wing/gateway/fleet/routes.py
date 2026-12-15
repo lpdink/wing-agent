@@ -23,7 +23,9 @@ from websockets.exceptions import (
     InvalidURI,
 )
 
+from wing.common.logger import log
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
+from wing.gateway.cors import origin_allowed
 from wing.gateway.protocol import error_response
 from wing.gateway.routes._common import get_server
 from wing.gateway.routes.health import gateway_health
@@ -371,6 +373,17 @@ async def proxy_ws(ws: WebSocket) -> None:
             status = 401 if role is None else 403
             await ws.send_denial_response(error_response(status))
             return
+    # 来源闸：与远端网关共用同一个判据函数，但读的是 **hub 自己** 的
+    # `gateway.cors.origins`——经 hub 接入的浏览器的来源要在 hub 侧登记（HTTP 代理面
+    # 同理）。远端网关转发时会拿它自己的清单再判一次；这一层挡的是「别为一个注定被拒
+    # 的来源先开一条 SSH 隧道 + 一个上游握手」。
+    if not origin_allowed(ws.headers, allowed_origins=server.cors_origins):
+        log.warning(
+            f"Rejected WS handshake on {ws.url.path}: "
+            f"origin={ws.headers.get('origin')!r} host={ws.headers.get('host')!r}"
+        )
+        await ws.send_denial_response(error_response(403, "Origin forbidden"))
+        return
     supervisor, alias, target = _target(ws)
     if isinstance(target, JSONResponse):
         await ws.send_denial_response(target)

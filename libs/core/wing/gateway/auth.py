@@ -56,6 +56,8 @@ QUERY_KEY_ALLOWED_PATHS: set[str] = {"/api/session/media", "/api/workspace/read"
 # 三种拼写覆盖 uvicorn 在本机监听时的全部常见来源（IPv4 / IPv6 / 名字）。
 # 第二个消费方：CORS 的 loopback 默认放通（``gateway/cors.py`` 只在网关自身绑
 # loopback 时启用 host 谓词）——语义同为「这个地址是不是 loopback」。
+# 第三个：WS 握手的来源判据 ``cors.origin_allowed`` 的 rule 4（同一份集合，但那边
+# **无条件**放 loopback，不带 ``bound_loopback`` 条件）。
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 
 # ── 身份角色 ─────────────────────────────────────────────────

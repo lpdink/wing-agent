@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import WebSocket
+from starlette.datastructures import Headers
 from starlette.websockets import WebSocketDisconnect
 
 from _support import gateway_auth_config
@@ -61,6 +62,7 @@ class _FrameWs:
         self._frames = [json.dumps(frame) for frame in frames]
         self.sent: list[dict[str, Any]] = []
         self.query_params: dict[str, str] = {}
+        self.headers: Headers = Headers()  # 无 Origin 头 = 原生客户端
         self.closed: list[tuple[int, str]] = []
         self.app = SimpleNamespace(state=SimpleNamespace(server=None))
 
