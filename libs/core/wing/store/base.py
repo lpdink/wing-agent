@@ -35,12 +35,23 @@ if TYPE_CHECKING:
 __all__ = [
     "HistoryWriteUncertain",
     "MessageLog",
+    "SessionDirMissing",
     "SessionStore",
 ]
 
 
 class HistoryWriteUncertain(OSError):
     """A history write failed and the previous durable tail could not be restored."""
+
+
+class SessionDirMissing(LookupError):
+    """The session's directory is not there (archived / renamed away / never created).
+
+    A dedicated type so callers that turn *any* ``LookupError`` into "session not
+    found" do not also swallow unrelated ``KeyError`` / ``IndexError`` bugs from
+    inside a store implementation; it still sits under ``LookupError`` so the
+    existing 404 mapping keeps working.
+    """
 
 
 class MessageLog(ABC):
@@ -374,6 +385,13 @@ class SessionStore(ABC):
           （不静默截断 stem——那是把用户的标识符悄悄改样）；
         - 字节闸门（非空 / 上限）**不在这一层**：上限来自配置，store 不读配置
           （见 ``SessionManager.upload_file``）；本方法假定 ``data`` 已被放行；
+        - **不建会话目录**（目录的创建是 ``create_session`` 的职责）：file 后端的
+          会话目录不在（已归档 / 刚被 ``archive`` 的 rename 搬走）→ 抛
+          :class:`SessionDirMissing`（``LookupError`` 子类，路由照旧折 404），
+          **不建目录、不写字节**。隐式建目录会把被搬走的 live 目录重建出来，制造
+          live + ``.archive`` 双存在（不可自愈，见 ``FileSessionStore.write_file``）。
+          **memory 后端没有目录、不做这项检查**（它是实例内的键空间，无目录可分裂）
+          ——两边在这条上语义不对称，不是漏了；
         - 返回的 ``FileRef.name`` 是实际落盘名（后缀可能被加过），``path`` 是
           本地绝对路径（memory 后端 None）。
         """
