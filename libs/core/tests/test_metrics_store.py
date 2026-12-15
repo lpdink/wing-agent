@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+import zlib
 from dataclasses import fields
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -946,6 +947,46 @@ class TestBackfill:
         }
         assert rows["20260102-030405-abcdef"]["parent_session_id"] == "root-1"
         assert rows["20260103-030405-abcdef"]["forked_from"] == "src-1"
+
+    def test_unreadable_compressed_history_degrades_the_backfill(
+        self, tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """压缩形态的坏流（``EOFError`` / ``zlib.error``，都不是 ``OSError``）不打断回填。
+
+        归档列表读不动 → 只丢归档那一路（记一行警告）；live 的日志读不动 → 创建
+        时刻退回 metadata（``created_source="meta"``）。
+        """
+        store = _store(tmp_path)
+        store.save_metadata(
+            "20260102-030405-abcdef", SessionMetadata(workspace="/w", tags=LISTED)
+        )
+        store.save_metadata(
+            "custom-log",
+            SessionMetadata(
+                workspace="/w2",
+                last_interaction="2026-04-05T06:07:08",
+                tags=LISTED,
+            ),
+        )
+        _write_history(store, "custom-log", "2026-02-03T04:05:06.789")
+
+        def _archive_boom() -> list:
+            raise EOFError("truncated gzip stream")
+
+        monkeypatch.setattr(store, "list_archived", _archive_boom)
+        log = store.open_log("custom-log")
+
+        def _log_boom():
+            raise zlib.error("damaged deflate stream")
+
+        monkeypatch.setattr(log, "iter_all", _log_boom)
+        monkeypatch.setattr(store, "open_log", lambda session_id: log)
+
+        assert backfill_catalog([store], database=db) == 2
+        rows = {
+            row["session_id"]: row for row in db.query("SELECT * FROM session_catalog")
+        }
+        assert rows["custom-log"]["created_source"] == "meta"
 
     def test_archive_index_repairs_before_filtering_known_ids(
         self, tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch
