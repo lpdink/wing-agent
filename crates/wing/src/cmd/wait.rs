@@ -5,9 +5,10 @@
 //! started yet" from "task already finished" — if it's idle, it's done.
 //!
 //! Uses a hybrid approach: subscribes to session events via WebSocket
-//! for fast TurnResult notification, and polls HTTP `/api/session/info`
-//! every 1 second as a safety net (prevents starvation if the WS event
-//! is missed due to subscription timing).
+//! for fast TurnResult notification (live events only, narrowed to the
+//! `turn_result` kind), and polls HTTP `/api/session/info` every 1 second
+//! as a safety net (prevents starvation if the WS event is missed due to
+//! subscription timing).
 //!
 //! # Example (orchestrator pattern)
 //!
@@ -93,8 +94,16 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
     // 4. Subscribe to each session.
+    //
+    // `wing wait` reads exactly one thing off the socket — `TurnResult` (see the
+    // match in `handle_wait_event`) — so it says so in the request: no history
+    // snapshot (`replay:false`) and only that event type (`kinds`). Anything
+    // else (reasoning / tool_call_stream increments, and up to 2.4 MB of
+    // `sync_session` per subscription) was built, serialized and shipped only
+    // to be dropped here. Widen the `kinds` list whenever `handle_wait_event`
+    // starts reading another variant.
     for sid in session_ids {
-        http.subscribe(sid, &client_id)
+        http.subscribe_live_kinds(sid, &client_id, &["turn_result"])
             .await
             .map_err(|e| anyhow::anyhow!("Failed to subscribe to {sid}: {e}"))?;
     }
@@ -277,7 +286,7 @@ fn handle_wait_event(
             }
             Ok(())
         }
-        Some(_) => Ok(()), // ignore other events
+        Some(_) => Ok(()), // ignore other events — the subscription's `kinds` already excludes them
         None => Err(ws_stream_ended_error(close_reason, pending)),
     }
 }

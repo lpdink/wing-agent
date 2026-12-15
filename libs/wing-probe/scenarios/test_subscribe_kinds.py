@@ -1,0 +1,127 @@
+"""`SubscribeRequest.kinds`：订阅时把实时事件流收窄到「我只要什么」。
+
+`wing wait` 只读 `TurnResult`，却曾经订阅整份会话快照 + 整条 token 流
+（`reasoning` / `tool_call_stream`），收到后一条条丢掉。现在订阅可以声明两件事：
+
+- `replay`：要不要那份 `sync_session` 快照（直投给这个 client，不经路由表）；
+- `kinds`：实时事件（`scope=session`）的 `type` 白名单，在 `EventBus.emit` 选
+  收件人时就筛掉——下游连 `wire_dump` + `json.dumps` 都不做。
+
+三个取值各有明确含义，反了就是静默全量 / 静默全丢：
+
+- `kinds` 缺省 / `null` = 全部（老客户端行为逐字不变）；
+- `kinds: ["turn_result"]` + `replay: false` = 只要收口通知；
+- `kinds: []` = **一个实时事件都不收**（不是「全部」），但订阅关系还在；
+- 未知名 → 400，不静默变成「什么都收不到」。
+"""
+
+from __future__ import annotations
+
+import pytest
+from wing_probe import Driver, DriverHttpError, Probe, Turn
+
+NARROW_MODEL = "probe/subscribe-kinds-narrow"
+EMPTY_MODEL = "probe/subscribe-kinds-empty"
+UNKNOWN_KIND_MODEL = "probe/subscribe-kinds-unknown"
+
+SUBSCRIBE = "/api/session/subscribe"
+
+
+async def subscribe_raw(driver: Driver, session_id: str, /, **body: object) -> None:
+    """按协议字面量发一次订阅（`kinds` / `replay` 的键名就是契约本身）。"""
+    await driver.http.request(
+        "POST",
+        SUBSCRIBE,
+        body={"session_id": session_id, **body},
+        headers={"X-Client-Id": driver.client_id},
+    )
+
+
+@pytest.mark.probe_env(models=[NARROW_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_kinds_whitelist_narrows_the_live_stream(probe: Probe) -> None:
+    """`kinds: ["turn_result"]` + `replay: false` 的订阅者只收到收口事件。"""
+    probe.register(NARROW_MODEL, Turn.of(thinking="hmm", text="narrowed", chunk=1))
+    session = await probe.session(model=NARROW_MODEL)
+    sid = session.session_id
+
+    other = await Driver.connect(probe.env)
+    try:
+        joined = await other.attach(sid, subscribe=False)
+        await subscribe_raw(other, sid, replay=False, kinds=["turn_result"])
+
+        result = await session.chat("hi")
+
+        # 收口照旧送达——与全量订阅者看到的是同一条。
+        assert (await joined.watch.expect("turn_result")).data == result.data
+        # 同一轮里的流式增量（`thinking` → reasoning、`text`）一条都没发给它。
+        assert joined.watch.events("reasoning") == []
+        assert joined.watch.events("text") == []
+        # replay=false：连快照都没要，这条连接上一条 sync_session 都没有。
+        assert joined.watch.events("sync_session") == []
+
+        # 对照：全量订阅者（场景 driver 自己的连接）这一轮什么都收到了。
+        assert session.watch.events("reasoning")
+        assert session.watch.events("text")
+    finally:
+        await other.close()
+
+
+@pytest.mark.probe_env(models=[EMPTY_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_empty_kinds_receives_no_live_event_but_stays_subscribed(
+    probe: Probe,
+) -> None:
+    """`kinds: []` 是一个实时事件都不收——不是「全部」，但订阅关系还在。"""
+    probe.register(EMPTY_MODEL, Turn.of(text="silent"))
+    session = await probe.session(model=EMPTY_MODEL)
+    sid = session.session_id
+
+    other = await Driver.connect(probe.env)
+    try:
+        silent = await other.attach(sid, subscribe=False)
+        await subscribe_raw(other, sid, replay=False, kinds=[])
+
+        result = await session.chat("hi")
+        assert result.data["subtype"] == "success"
+
+        # 连 turn_result 都不发：这条连接这一轮一个实时事件都没有。
+        await silent.watch.expect_none(("turn_result", "text"), within=0.5)
+        assert silent.watch.events("turn_result") == []
+
+        # 但订阅关系没被动过：会话仍被钉住，不许逐出（收窄事件流 ≠ 取消订阅）。
+        driver = probe.driver_required
+        await driver.http.unsubscribe(sid, driver.client_id)
+        with pytest.raises(DriverHttpError) as pinned:
+            await driver.http.release_session(sid)
+        assert pinned.value.status == 409
+        assert "subscribed" in pinned.value.call.response["detail"]
+    finally:
+        await other.close()
+
+
+@pytest.mark.probe_env(models=[UNKNOWN_KIND_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_unknown_kind_is_rejected_with_400(probe: Probe) -> None:
+    """白名单里的错字是 400——不静默变成「这条订阅什么都收不到」。"""
+    probe.register(UNKNOWN_KIND_MODEL, Turn.of(text="rejected"))
+    session = await probe.session(model=UNKNOWN_KIND_MODEL)
+    sid = session.session_id
+
+    other = await Driver.connect(probe.env)
+    try:
+        bystander = await other.attach(sid, subscribe=False)
+        with pytest.raises(DriverHttpError) as refused:
+            await subscribe_raw(other, sid, kinds=["turn_reslt"])
+
+        assert refused.value.status == 400
+        assert "turn_reslt" in refused.value.call.response["detail"]
+
+        # 被拒的请求不留半条订阅：这一轮的事件一条也不会发给它。
+        await session.chat("hi")
+        await bystander.watch.expect_none("turn_result", within=0.5)
+    finally:
+        await other.close()
