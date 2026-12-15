@@ -577,9 +577,18 @@ impl LastSeen {
     }
 
     /// The probe failed (and not with a 404, which is a verdict of its own).
+    ///
+    /// The message is the client's Display, flattened and capped: `detail` on an
+    /// `ApiClientError::Api` is the response body verbatim (a proxy's HTML error
+    /// page can be multi-line and kilobytes long), and the row has to stay one
+    /// line — [`common::single_line`] is what this file already does to foreign
+    /// text (`waiting_result`'s question), and the cap matches the 200 chars the
+    /// text renderer shows.
     fn saw_error(&mut self, sid: &str, error: &ApiClientError) {
+        let sentence = common::single_line(&error.to_string());
+        let sentence = common::truncate_chars(&sentence, 200);
         self.seen
-            .insert(sid.to_string(), format!("last poll error: {error}"));
+            .insert(sid.to_string(), format!("last poll error: {sentence}"));
     }
 
     /// `" (last poll: status=working)"`, or `""` when the probe never answered
@@ -1308,6 +1317,35 @@ mod tests {
                 .starts_with(" (last poll error: failed to deserialize"),
             "a transport-level failure is reported as it reads: {}",
             last.suffix("s1")
+        );
+
+        // The detail of an `Api` error is the response body verbatim: a proxy's
+        // multi-line, kilobyte HTML page must not turn the row into a paragraph.
+        last.saw_error(
+            "s3",
+            &ApiClientError::Api {
+                status: 502,
+                detail: format!("<html>\n<body>{}</body>\n</html>", "x".repeat(500)),
+                body: None,
+            },
+        );
+        let flattened = last.suffix("s3");
+        assert!(
+            flattened.starts_with(" (last poll error: API error (502): <html> "),
+            "newlines are flattened: {flattened}"
+        );
+        assert!(
+            !flattened.contains('\n') && !flattened.contains('\r'),
+            "the row stays one line: {flattened}"
+        );
+        assert!(
+            flattened.ends_with("...)"),
+            "and the message is capped at the 200 chars the text surface shows: {flattened}"
+        );
+        assert!(
+            flattened.chars().count() < 260,
+            "capped, not kilobytes long: {} chars",
+            flattened.chars().count()
         );
     }
 

@@ -104,6 +104,11 @@ enum Scenario {
     /// gateway is unhappy but the session may be fine, so the wait keeps going
     /// and the timeout row says what it last saw.
     GatewayUnhappyAfterFirstProbe,
+    /// `working` at the initial check and another non-terminal status from the
+    /// poll on (`hibernating`: neither `idle` nor `waiting`, so it is recorded
+    /// and the wait keeps going). This is what tells the poll's observation
+    /// apart from the initial check's — both write the same sentence otherwise.
+    PollSeesAnotherStatus,
 }
 
 impl Scenario {
@@ -201,6 +206,10 @@ fn status_payload(scenario: Scenario, first_call: bool) -> String {
         // First check sees the session working; the poll sees it closed.
         Scenario::PollToIdleError if !first_call => ("idle", Some("error_during_execution")),
         Scenario::IdleThenSlowGet if !first_call => ("idle", None),
+        // A status the wait does not know: neither `idle` nor `waiting`, so it
+        // is recorded and the wait keeps going — from the *poll*, which is the
+        // only place this value ever comes from.
+        Scenario::PollSeesAnotherStatus if !first_call => ("hibernating", None),
         scenario if scenario.blocked_on_ask() => ("waiting", None),
         _ => ("working", None),
     };
@@ -296,8 +305,10 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 assert_session_id_query(&head);
                 let first_call = gateway.status_calls.fetch_add(1, Ordering::Relaxed) == 0;
                 match gateway.scenario {
-                    // What a gateway that predates the endpoint answers, on
-                    // every probe: the initial check is what reports it.
+                    // The endpoint is missing on this gateway: it answers 404
+                    // on every probe, so the initial check is what reports it
+                    // and the poll never runs (there is no fallback to
+                    // `/api/session/info`, and no version check to make).
                     Scenario::StatusNotFound => {
                         ("404 Not Found", r#"{"detail":"Not Found"}"#.to_owned())
                     }
@@ -885,9 +896,12 @@ async fn timeout_row_says_what_the_last_poll_saw() {
         result["result"], "timed out after 2s (last poll: status=working)",
         "the row has to say what the probe last saw: {stdout}"
     );
+    // Note: the initial check answers `working` too, so this assertion alone
+    // cannot tell the poll's write from the initial check's —
+    // `timeout_row_reports_the_status_the_poll_saw` is the one that does.
     assert!(
         gateway.status_calls.load(Ordering::Relaxed) >= 2,
-        "the observation has to come off a poll, not the initial check"
+        "the wait has to have polled"
     );
 
     let _ = std::fs::remove_dir_all(&home);
@@ -928,6 +942,36 @@ async fn timeout_row_reports_the_probe_failure_it_last_saw() {
     assert!(
         gateway.status_calls.load(Ordering::Relaxed) >= 2,
         "the 5xx has to have been polled"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// …and the observation has to be the **poll's**, not the initial check's: both
+/// write the same sentence, so a scenario where only the poll sees `hibernating`
+/// is what tells the two apart. (Deleting the poll's `Ok(st) => saw_status(…)`
+/// leaves `timeout_row_says_what_the_last_poll_saw` green — the initial check
+/// answers `working` there too — and turns this one red.)
+#[tokio::test]
+async fn timeout_row_reports_the_status_the_poll_saw() {
+    let (home, _port, gateway) =
+        start_gateway(Scenario::PollSeesAnotherStatus, "wait-timeout-poll-status").await;
+
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "2", "--json"], &home).await;
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(result["status"], "timeout", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        result["result"], "timed out after 2s (last poll: status=hibernating)",
+        "the initial check saw `working`; only the poll can report this one: {stdout}"
+    );
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 2,
+        "the observation has to come off a poll, not the initial check"
     );
 
     let _ = std::fs::remove_dir_all(&home);
