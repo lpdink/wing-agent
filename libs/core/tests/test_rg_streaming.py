@@ -512,11 +512,13 @@ async def test_rg_error_takes_priority_over_stdout(
         tmp_path,
         monkeypatch,
         {"op": "stdout", "text": stdout},
-        {"op": "stderr", "text": "rg: Permission denied\n"},
+        {"op": "stderr", "text": "rg: regex-locked: Permission denied\n"},
         {"op": "exit", "code": 2},
     )
 
-    with pytest.raises(ToolError, match=rf"^{tool}: error: rg: Permission denied$"):
+    with pytest.raises(
+        ToolError, match=rf"^{tool}: error: rg: regex-locked: Permission denied$"
+    ):
         await search("x", str(tmp_path))
 
 

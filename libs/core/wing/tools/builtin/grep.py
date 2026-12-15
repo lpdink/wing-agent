@@ -79,13 +79,13 @@ async def grep_files(
 
     limit = _resolve_head_limit(head_limit)
     run = await run_rg(args, work_dir, max_lines=limit)
-    stderr, code = run.stderr, run.returncode
+    code = run.returncode
+    diagnostic = run.stderr.strip()
 
-    if code == 2 and "regex" in stderr.lower():
-        raise ToolError(f"grep: invalid regex: {stderr.strip()}")
+    if code == 2 and diagnostic.startswith("rg: regex parse error:"):
+        raise ToolError(f"grep: invalid regex: {diagnostic}")
 
     # 主动截断时没有退出码，按已读到的 stderr 判错。
-    diagnostic = stderr.strip()
     if code not in (0, 1, None) or (code is None and run.truncated and diagnostic):
         diagnostic = diagnostic or f"ripgrep exited with status {code}"
         raise ToolError(f"grep: error: {diagnostic}")

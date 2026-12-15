@@ -179,7 +179,7 @@ async def test_grep_output_modes_and_ignore_rules(probe: Probe) -> None:
                 ToolCall("Glob", {"pattern": "*.{txt,md"}, id="glob_bad_pattern"),
                 ToolCall(
                     "Grep",
-                    {"pattern": "alpha", "glob": "*.{txt,md"},
+                    {"pattern": "alpha", "glob": "*.{regex,md"},
                     id="grep_bad_glob",
                 ),
                 ToolCall(
