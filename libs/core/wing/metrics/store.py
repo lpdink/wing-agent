@@ -1,19 +1,36 @@
-# wing/metrics/store.py — 用量聚合的唯一 SQL 处（``audit_*`` + ``session_catalog``）
+# wing/metrics/store.py — 用量聚合的唯一 SQL 处（``audit_*`` / ``usage_rollup`` + ``session_catalog``）
 """``/api/usage`` 的读侧仓储：常量 SQL + 位置绑定 + 行→领域对象的容错。
 
-三条口径决定了这里的 SQL 长成现在这样：
+**读的是「源」**（:class:`_Sources`）：每次读先问一次 ``ensure_usage_rollup()``——
+
+- **卷源**（``_rollup_sources``）：``usage_rollup``（``metrics/usage_rollup.py`` 维护的
+  派生投影，一格 = 日 × 会话 × 模型/工具/消息）。正常路径：按 ``day`` 范围扫 5.7k 行，
+  成本与库龄无关；
+- **现算源**（``_live_sources``）：三张 ``audit_*`` 摊平成一条贡献流。卷没建起来
+  （库降级 / 拿不到写锁 / 事务回滚）时的**回退**——任何情况下都不返回全零；它同时是
+  对拍单测的参照实现（两条源在 7 个维度 × 11 个度量的 ``totals`` 与 ``rows`` 逐值相同）。
+
+两条源的**列形状逐列相同**，所以维度查询本身一字不改（``_TOTALS`` / ``_BY_DAY`` /
+``_BY_SESSION`` / ``_BY_MODEL`` / ``_BY_TOOL`` 都吃一个源子查询）；语义对齐的每一条都
+钉在 ``tests/test_usage_rollup.py`` 的对拍里：
 
 - **「一天」按写盘机的本地日历日**：``substr(ts, 1, 10)``（``ts`` 是
-  ``datetime.now().isoformat()`` 冻结下来的本地墙钟）。``date(ts_ms, 'unixepoch',
-  'localtime')`` 随**读端** ``TZ`` 漂移，因此不用。
-- **窗口过滤走双谓词**：``ts`` 文本判定归属（精确、与分桶同口径），``ts_ms`` 给
-  索引一个略宽的包络（``idx_audit_*_ts`` 的范围扫描）。两者不是同一种投影，读写
-  两端时区不同时窄的 ``ts_ms`` 边界会切掉边缘行，所以包络故意放宽（见
-  ``_TZ_GUARD_DAYS``）。
+  ``datetime.now().isoformat()`` 冻结下来的本地墙钟）。卷的 ``day`` 就是这同一个
+  表达式，读端 ``TZ`` 不参与（不用 ``date(ts_ms, 'unixepoch', 'localtime')``）。
+- **窗口过滤在卷上是一条 ``day`` 范围扫**：``day >= ? AND day < ?``（半开区间，与
+  现算源 ``ts >= ? AND ts < ?`` 同口径）。现算源的**双谓词**（``ts`` 文本判定归属、
+  ``ts_ms`` 给索引一个略宽的包络，见 ``_TZ_GUARD_DAYS``）只活在那条回退路径上。
 - **三张表先摊平成「每行一条贡献向量」再聚合**（``_contributions``）：
   ``sessions`` 是「桶内有 ≥1 条审计事实的不同会话数」，跨表去重只能在同一条流上
   做 ``COUNT(DISTINCT session_id)``——三张表各自的 ``COUNT(DISTINCT)`` 相加会把
-  「既调了模型又用了工具」的会话算两遍。
+  「既调了模型又用了工具」的会话算两遍。卷里每个「日 × 会话」有行，``session_id``
+  经 ``NULLIF(session_id, '')`` 还原成 NULL（空会话不计、``by_session`` 跳过），
+  窗口 distinct 因此与并集上的 CTE 逐值相同。
+
+**加审计写入方必须同事务维护卷**：卷的正确性依赖「``audit_*`` 只有 ``audit/recorder.py``
+一个写入方」（它跟着审计行发 :mod:`wing.metrics.usage_rollup` 里的 upsert）。绕过
+recorder 直插审计表 = 卷少算，且要等下一次重建（``ensure_usage_rollup(force=True)``）
+才暴露。
 
 不判断 ``Database.ready``：库不可用时 ``query`` 返回空列表，聚合因此全零（降级语义
 只在 ``wing.db`` 一处，与 ``audit/recorder.py`` / ``cache_store.py`` 同口径）。
@@ -29,6 +46,7 @@ from typing import Any
 from wing.db import DIAGNOSTIC_BUSY_TIMEOUT_MS, Database, get_database
 
 from .measures import MEASURE_FIELDS, Measures, Window
+from .usage_rollup import ensure_usage_rollup
 
 #: ``ts_ms`` 包络相对本地日期边界放宽的天数。上下界各放宽一次，覆盖读写两端
 #: 时区相差（含 DST）的全部合法情况；只影响扫描范围，归属仍由 ``ts`` 判定。
@@ -125,16 +143,52 @@ _NOT_TOOL_MEASURES = (
 _BY_MODEL = f"""
 SELECT provider, model,
        {_measure_columns(not_attributable=_NOT_LLM_MEASURES)}
-FROM ({_MODEL_CONTRIBUTIONS}) GROUP BY provider, model
+FROM ({{model}}) GROUP BY provider, model
 """
 
 _BY_TOOL = f"""
 SELECT tool_name,
        {_measure_columns(not_attributable=_NOT_TOOL_MEASURES)}
-FROM ({_TOOL_CONTRIBUTIONS}) GROUP BY tool_name
+FROM ({{tool}}) GROUP BY tool_name
 """
 
-#: 「有记录的第一天」= 审计流水（三张 ``audit_*``）最早的一天；无审计行 → NULL。
+# ── 卷源（``usage_rollup``）────────────────────────────────────
+#
+# 三列子查询的**列名/列序与现算源逐列相同**，所以上面那五条维度查询一字不改。
+# 窗口是 ``day`` 上的半开区间（``day`` 就是 ``substr(ts, 1, 10)``，与分桶同表达式），
+# ``_scope_predicate(window)`` 原样拼在后面——``session_id = ?`` 与 ``_SCOPE_TREE``
+# 递归闭包两态都与现算源同形（``wing info <sid>`` 的 since=all + tree 靠它）。
+
+#: 会话（去重计数）与天维度的贡献流：``session_id`` 经 ``NULLIF`` 还原成 NULL
+#: （空会话不计入 ``COUNT(DISTINCT)``、``by_session`` 跳过），与并集上的语义一致。
+_ROLLUP_CONTRIBUTIONS = """
+SELECT NULLIF(session_id, '') AS session_id, day AS day,
+       llm_calls, tool_calls, tool_errors, user_messages, human_messages,
+       prompt_tokens, completion_tokens, cached_tokens, llm_time_ms, tool_time_ms
+FROM usage_rollup WHERE day >= ? AND day < ?{scope}
+"""
+
+#: 模型维度的卷源：只有 LLM 格（``model <> ''``）——工具格与消息格天然带 0 的 token 列，
+#: 但它们的 ``model`` 是 ``''``，会被分进一个不存在的桶。
+_ROLLUP_MODEL_CONTRIBUTIONS = """
+SELECT provider, model, NULLIF(session_id, '') AS session_id, llm_calls,
+       prompt_tokens, completion_tokens, cached_tokens, llm_time_ms
+FROM usage_rollup WHERE day >= ? AND day < ?{scope} AND model <> ''
+"""
+
+#: 工具维度的卷源：只有工具格（``tool_name <> ''``）。
+_ROLLUP_TOOL_CONTRIBUTIONS = """
+SELECT tool_name, NULLIF(session_id, '') AS session_id, tool_calls, tool_errors,
+       tool_time_ms
+FROM usage_rollup WHERE day >= ? AND day < ?{scope} AND tool_name <> ''
+"""
+
+#: 卷上的「有记录的第一天」：主键以 ``day`` 开头，``MIN(day)`` 是一次索引端点扫。
+_ROLLUP_EARLIEST_DAY = "SELECT MIN(day) AS day FROM usage_rollup"
+
+#: 「有记录的第一天」的**现算**口径：审计流水（三张 ``audit_*``）最早的一天；无审计行
+#: → NULL。卷路径用 :data:`_ROLLUP_EARLIEST_DAY`（同一个值，见对拍单测），这条只在
+#: 回退路径里留用。
 #:
 #: 只看流水：``session_catalog`` 是为**归属**（血缘 / workspace / 模板）而写的派生投影，
 #: 它不能把窗口往前拉——早于流水的那段时间没有任何读数（不是 0）。
@@ -232,10 +286,23 @@ def _ms_envelope(window: Window) -> tuple[int, int]:
 
 
 def _scope_predicate(window: Window) -> tuple[str, list[Any]]:
-    """会话作用域谓词（无作用域 = 空串；``tree`` 时是递归闭包）。"""
+    """会话作用域谓词（无作用域 = 空串；``tree`` 时是递归闭包）。
+
+    两条源共用同一份：``_SCOPE_ONE`` / ``_SCOPE_TREE`` 的列名都是 ``session_id``
+    （``audit_*`` 与 ``usage_rollup`` 同名同义）。
+    """
     if window.session_id is None:
         return "", []
     return (_SCOPE_TREE if window.tree else _SCOPE_ONE), [window.session_id]
+
+
+def _day_bounds(window: Window) -> tuple[str, str]:
+    """窗口的日期半开区间 ``[since, until + 1 天)``（ISO 文本，与 ``day`` 同形）。
+
+    与现算源的 ``ts >= ? AND ts < ?`` 同一口径：``day`` 就是 ``substr(ts, 1, 10)``，
+    ``'2026-12-15' < '2026-12-16'`` 覆盖整个 15 日、且不会把 16 日的行捞进来。
+    """
+    return window.since.isoformat(), (window.until + timedelta(days=1)).isoformat()
 
 
 def _audit_predicate(window: Window) -> tuple[str, list[Any]]:
@@ -245,15 +312,10 @@ def _audit_predicate(window: Window) -> tuple[str, list[Any]]:
     与 token），只是进不了任何会话桶——``COUNT(DISTINCT session_id)`` 本来就忽略
     NULL，``by_session`` 再丢掉这类分组。
     """
-    since, until = window.day_strings()
+    since, until_exclusive = _day_bounds(window)
     low, high = _ms_envelope(window)
     sql = "ts >= ? AND ts < ? AND ts_ms >= ? AND ts_ms < ?"
-    params: list[Any] = [
-        since,
-        (window.until + timedelta(days=1)).isoformat(),
-        low,
-        high,
-    ]
+    params: list[Any] = [since, until_exclusive, low, high]
     scope, scope_params = _scope_predicate(window)
     return sql + scope, params + scope_params
 
@@ -289,8 +351,50 @@ def _contributions(window: Window) -> tuple[str, list[Any]]:
     return sql, params * 3
 
 
+@dataclass(frozen=True, slots=True)
+class _Sources:
+    """一次聚合读的三条**源**子查询 + 各自的位置绑定参数。
+
+    卷源与现算源的列形状逐列相同（``contributions`` 12 列、``model`` 8 列、``tool``
+    5 列），所以维度查询本身对两条源一视同仁。
+    """
+
+    contributions: tuple[str, list[Any]]
+    model: tuple[str, list[Any]]
+    tool: tuple[str, list[Any]]
+
+
+def _rollup_sources(window: Window) -> _Sources:
+    """卷源：``usage_rollup`` 上的三条子查询（``day`` 窗口 + 原样的作用域谓词）。"""
+    since, until_exclusive = _day_bounds(window)
+    scope, scope_params = _scope_predicate(window)
+    params = [since, until_exclusive, *scope_params]
+
+    def _one(sql: str) -> tuple[str, list[Any]]:
+        return sql.format(scope=scope), list(params)
+
+    return _Sources(
+        contributions=_one(_ROLLUP_CONTRIBUTIONS),
+        model=_one(_ROLLUP_MODEL_CONTRIBUTIONS),
+        tool=_one(_ROLLUP_TOOL_CONTRIBUTIONS),
+    )
+
+
+def _live_sources(window: Window) -> _Sources:
+    """现算源（卷没建起来时的回退，也是**对拍单测**的参照实现）。
+
+    任何情况下都不返回全零：``ensure_usage_rollup()`` 为 False 时读的是这条路径。
+    """
+    where, params = _audit_predicate(window)
+    return _Sources(
+        contributions=_contributions(window),
+        model=(_MODEL_CONTRIBUTIONS.format(audit=where), params),
+        tool=(_TOOL_CONTRIBUTIONS.format(audit=where), params),
+    )
+
+
 class MetricsStore:
-    """``audit_*`` / ``session_catalog`` 的只读聚合（每次现读库，无缓存）。"""
+    """``audit_*`` / ``usage_rollup`` / ``session_catalog`` 的只读聚合（每次现读库，无缓存）。"""
 
     def __init__(self, database: Database | None = None) -> None:
         self._database = database if database is not None else get_database()
@@ -311,17 +415,27 @@ class MetricsStore:
             sql, params, busy_timeout_ms=DIAGNOSTIC_BUSY_TIMEOUT_MS
         )
 
+    def _sources(self, window: Window) -> _Sources:
+        """本次读用哪套源：卷建好/建起来了就用卷，否则回退现算。
+
+        每个读方法各自问一次（一次 ``/api/usage`` 通常是 ``totals`` + 维度两次），
+        代价是一条 ``SELECT built FROM usage_rollup_meta WHERE id = 1``（µs 级）。
+        """
+        if ensure_usage_rollup(self.database()):
+            return _rollup_sources(window)
+        return _live_sources(window)
+
     # ── 读 ───────────────────────────────────────
 
     def totals(self, window: Window) -> Measures:
         """整段窗口的总量。"""
-        sql, params = _contributions(window)
+        sql, params = self._sources(window).contributions
         rows = self._rows(_TOTALS.format(contributions=sql), params)
         return _measures(rows[0]) if rows else Measures()
 
     def by_day(self, window: Window) -> dict[str, Measures]:
         """按天聚合（只含有数据的天；稠密化归 ``report``）。"""
-        sql, params = _contributions(window)
+        sql, params = self._sources(window).contributions
         return {
             day: _measures(row)
             for row in self._rows(_BY_DAY.format(contributions=sql), params)
@@ -330,7 +444,7 @@ class MetricsStore:
 
     def by_session(self, window: Window) -> list[SessionBucket]:
         """按会话聚合（脏行丢弃：``session_id`` 不是文本就无法归因）。"""
-        sql, params = _contributions(window)
+        sql, params = self._sources(window).contributions
         buckets: list[SessionBucket] = []
         for row in self._rows(_BY_SESSION.format(contributions=sql), params):
             session_id = _text(row["session_id"])
@@ -349,9 +463,9 @@ class MetricsStore:
 
     def by_model(self, window: Window) -> list[ModelBucket]:
         """按 ``(provider, model)`` 聚合（``model`` 是调用名，provider 是承载它的那个）。"""
-        where, params = _audit_predicate(window)
+        sql, params = self._sources(window).model
         buckets: list[ModelBucket] = []
-        for row in self._rows(_BY_MODEL.format(audit=where), params):
+        for row in self._rows(_BY_MODEL.format(model=sql), params):
             model = _text(row["model"])
             if model is None:
                 continue
@@ -366,9 +480,9 @@ class MetricsStore:
 
     def by_tool(self, window: Window) -> list[ToolBucket]:
         """按工具名聚合。"""
-        where, params = _audit_predicate(window)
+        sql, params = self._sources(window).tool
         buckets: list[ToolBucket] = []
-        for row in self._rows(_BY_TOOL.format(audit=where), params):
+        for row in self._rows(_BY_TOOL.format(tool=sql), params):
             tool_name = _text(row["tool_name"])
             if tool_name is None:
                 continue
@@ -376,8 +490,17 @@ class MetricsStore:
         return buckets
 
     def earliest_day(self) -> str | None:
-        """有记录的第一天（三张 ``audit_*`` 的 ``MIN``；库为空 → ``None``）。"""
-        rows = self._rows(_EARLIEST_DAY, ())
+        """有记录的第一天（卷上 ``MIN(day)`` / 回退路径上三张 ``audit_*`` 的 ``MIN``）。
+
+        两条源逐值相同（对拍单测钉住）：卷就是审计流水的投影，``day`` 与
+        ``substr(ts, 1, 10)`` 是同一表达式。库为空 → ``None``。
+        """
+        sql = (
+            _ROLLUP_EARLIEST_DAY
+            if ensure_usage_rollup(self.database())
+            else _EARLIEST_DAY
+        )
+        rows = self._rows(sql, ())
         return _text(rows[0]["day"]) if rows else None
 
     def has_usage_record(self, session_id: str) -> bool:

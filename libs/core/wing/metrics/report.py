@@ -25,6 +25,7 @@ from wing.config import Config, get_config, resolve_model_display_name
 
 from .measures import Measures, Row, Window, sum_measures
 from .store import MetricsStore
+from .usage_rollup import ensure_usage_rollup
 
 #: ``group_by`` 的取值域（顺序即文档与报错文案的顺序）。
 GROUP_BY_VALUES: tuple[str, ...] = (
@@ -83,6 +84,11 @@ def usage_report(
     scope = validate_session_id(session_id) if session_id is not None else None
 
     metrics = MetricsStore()
+    # 读侧兜底：启动后的后台 job（gateway/server.py 的 usage-rollup）还没来得及建卷、
+    # 或上次回填失败时，第一次读自己建一次（端点本来就在线程池里）。
+    # 不看返回值：建不起来时 `MetricsStore` 的每次读都会自己回退到现算源（不会静默
+    # 出全零），逐读决定的事在这里再看一遍同样的答案没有意义。
+    ensure_usage_rollup(metrics.database())
     window = _resolve_window(since, until, scope=scope, tree=tree, metrics=metrics)
     if (
         scope is not None

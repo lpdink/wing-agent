@@ -40,6 +40,7 @@ from wing.common.fs import atomic_write_bytes, atomic_write_text
 from wing.common.logger import log
 from wing.common.utils import validate_request_id
 from wing.context import CacheLedger, empty_report
+from wing.metrics import ensure_usage_rollup as build_usage_rollup
 from wing.metrics import usage_report as build_usage_report
 from wing.event_bus import event_bus, normalize_event_kinds
 from wing.config import (
@@ -525,6 +526,18 @@ class WingRuntime:
         ``to_thread`` 里跑，不占事件循环。
         """
         return await asyncio.to_thread(self.sm.compress_archived_sessions)
+
+    async def ensure_usage_rollup(self) -> bool:
+        """把用量卷（``usage_rollup``）从审计流水建好（网关启动后的后台 job 入口）。
+
+        回填要扫三张 ``audit_*``（温 ~90 ms / 冷 ~0.55 s，700 MB 库）——整笔在
+        ``to_thread`` 里跑（与目录回填同一条纪律：不占事件循环）。``built=1`` 时只是
+        一条 meta 读（幂等短路），所以这个 job 可以按周期跑。
+
+        Returns:
+            卷可用吗（``False`` = 没建起来，读侧会自己回退到现算路径）。
+        """
+        return await asyncio.to_thread(build_usage_rollup)
 
     def is_archived(self, session_id: str) -> bool:
         """该 id 是否在归档区（归档端点的回执：操作后的真实状态）。"""
