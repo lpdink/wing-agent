@@ -288,9 +288,14 @@ pub enum WingEvent {
         level: String,
         #[serde(default)]
         message: String,
-        /// Retry progress (1-based attempt); absent for other notices.
+        /// Progress counter (1-based) of the thing being announced: retry
+        /// attempts for LLM calls, the n-th consecutive **failure** for
+        /// automatic compaction backoff. Absent for notices without a counter.
         #[serde(default)]
         attempt: Option<i64>,
+        /// Retry budget, when there is one. Absent = no bound (automatic
+        /// compaction retries are unbounded, so it sends `attempt` without
+        /// `max_attempts`).
         #[serde(default)]
         max_attempts: Option<i64>,
         /// Backoff before the next attempt, in seconds.

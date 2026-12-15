@@ -157,6 +157,34 @@ fn notice_retry_fields_decode() {
     assert_eq!(meta.created_at, CREATED_NAIVE);
 }
 
+/// The second value distribution of the same fields: `attempt` set with
+/// `max_attempts` **absent** (retries with no bound — what the automatic
+/// compaction backoff sends). The mirror must decode it as `None`, not as a
+/// missing field or a dropped frame.
+#[test]
+fn notice_progress_without_retry_budget_decodes() {
+    let WingEvent::Notice {
+        level,
+        message,
+        attempt,
+        max_attempts,
+        retry_in_s,
+        meta,
+    } = decode("notice", |raw| raw.get("max_attempts").is_none())
+    else {
+        panic!("notice frame decoded to the wrong variant");
+    };
+    assert_eq!(level, "warning");
+    assert_eq!(
+        message,
+        "automatic compaction failed (failure 1), retry in 60s"
+    );
+    assert_eq!(attempt, Some(1));
+    assert_eq!(max_attempts, None);
+    assert_eq!(retry_in_s, Some(60.0));
+    assert_eq!(meta.session_id.as_deref(), Some(SESSION));
+}
+
 #[test]
 fn turn_result_decode() {
     let WingEvent::TurnResult {

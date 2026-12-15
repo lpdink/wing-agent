@@ -211,6 +211,17 @@ def event_frames() -> list[str]:
             request_id=_REQUEST,
             session_id=_SESSION,
         ),
+        # 第二种值分布：`attempt` 有值、`max_attempts` 缺省（重试无次数上限）——
+        # 自动压缩失败退避发的就是这一种（`session.py::compaction_failure_notice`）。
+        NoticeEvent(
+            level="warning",
+            message="automatic compaction failed (failure 1), retry in 60s",
+            attempt=1,
+            retry_in_s=60.0,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
         TurnResultEvent(
             uuid="c0de0000000000000000000000000001",
             subtype="success",
