@@ -303,7 +303,7 @@ def test_fact_events_with_their_own_text_still_count(tmp_path: Path) -> None:
                 "role": "event",
                 "type": "ask_settled",
                 "ts": "2026-01-01T00:00:03",
-                "questions": [{"id": "q1", "question": "run NEEDLE?"}],
+                "questions": ["not a mapping", {"id": "q1", "question": "run NEEDLE?"}],
                 "answer": "yes",
             },
         ],
@@ -599,6 +599,12 @@ def test_a_memory_backend_session_is_searchable_too(tmp_path: Path) -> None:
 
     single = sm.find_sessions("NEEDLE", limit=20, session_id=SID)
     assert [hit["session_id"] for hit in single["hits"]] == [SID]
+
+
+def test_a_memory_store_open_history_without_a_log_is_oserror(tmp_path: Path) -> None:
+    """没有日志句柄（会话不在这个后端）→ 与 file 后端同一个信号：`OSError`。"""
+    with pytest.raises(OSError):
+        MemorySessionStore().open_history(SID)
 
 
 def test_an_empty_memory_session_is_still_not_findable(tmp_path: Path) -> None:
