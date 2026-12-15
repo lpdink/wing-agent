@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 import threading
 import time
@@ -273,6 +274,36 @@ def test_page_report_failure_is_none_not_an_exception(
     assert any("wing.db reclaim skipped" in message for message in wing_warnings)
 
 
+def test_reclaim_survives_a_failed_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wing_warnings: list[str]
+) -> None:
+    """回收成功之后的复检失败：回收照常算成功（文件确实缩了），只是对账数字缺失。"""
+    import wing.db.database as db_mod
+
+    db = Database(tmp_path / "wing.db")
+    _bloat_and_drop(db, bytes_=4 << 20)
+    real = db_mod._read_page_report
+    calls = 0
+
+    def _flaky(conn: sqlite3.Connection) -> FreePageReport:
+        nonlocal calls
+        calls += 1
+        if calls > 1:  # 第一次是门控那读，第二次才是回收后的复检
+            raise sqlite3.OperationalError("database disk image is malformed")
+        return real(conn)
+
+    monkeypatch.setattr(db_mod, "_read_page_report", _flaky)
+
+    result = db.reclaim_free_pages(min_bytes=_MIN_BYTES)
+
+    assert result is not None
+    assert result.freelist_pages_after is None
+    assert result.bytes_after == (tmp_path / "wing.db").stat().st_size
+    assert result.bytes_after < result.bytes_before
+    db.close()
+    assert any("page report is unreadable" in m for m in wing_warnings)
+
+
 def test_file_bytes_falls_back_to_page_accounting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -398,3 +429,5 @@ async def test_reclaim_job_does_not_block_the_event_loop(
     release.set()
     await job
     ticker.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await ticker

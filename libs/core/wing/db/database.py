@@ -25,8 +25,8 @@
 
 **门面内建的秒级持锁入口**只有 :meth:`Database.reclaim_free_pages` 里的 ``VACUUM``
 （量级见 ``RECLAIM_MIN_FREE_*``）：它跨阈值才发生，由调用方排在没人抢库的时刻（网关
-是每天一轮、启动 15 s 后的后台 job），撞上就等于一次事件循环卡顿——这是「几百 MiB
-空页换每日最多一次的秒级停顿」的知情取舍，不是意外。
+是每天一轮、启动 15 s 后的后台 job），撞上就等于一次与活数据量同阶的停顿（几十 MiB
+≈ 1 s，几百 MB 数秒）——这是「几百 MiB 空页换每日最多一次停顿」的知情取舍，不是意外。
 
 写入一律同步 + 自动提交（``isolation_level=None``），单条 INSERT 微秒级：门面不内置
 写队列，多条语句的批处理与原子性都由调用方经 :meth:`Database.transaction` 表达。
@@ -64,14 +64,17 @@ _BUSY_TIMEOUT_MS = 5000
 #: 门面锁按住秒级（进程内所有 DB 访问都会一起排队）。
 DIAGNOSTIC_BUSY_TIMEOUT_MS = 250
 
-#: 空间回收（``Database.reclaim_free_pages``）的两个阈值。
+#: 空间回收（``Database.reclaim_free_pages``）的两个阈值——约束的是**可回收量**，
+#: 不是停顿时长。
 #: 占比 25%：达不到时文件 ≤ 1.33× 数据大小，不值得动一次 VACUUM；
-#: 字节 64 MiB：VACUUM 的持锁成本与数据量同阶（几百 MiB 的库实测 0.8–2.3 s），为一次
-#: ≥ 64 MiB 的收益付一次秒级持锁划算。常态（没有大批量 DELETE / DROP）下两条都不
-#: 命中，巡检成本就只是三条只读 PRAGMA。
-#: 两个前提：VACUUM 需要 ≈ 活数据大小的临时空间（磁盘满就失败——一行 WARNING，
-#: 不降级、不改阈值）；持锁期间门面里的其他访问（含事件循环线程上的审计写入）排队，
-#: 量级就是上面那个秒数，所以它只在跨过阈值时才发生。
+#: 字节 64 MiB：收益太小就不值得付一次整库重写。常态（没有大批量 DELETE / DROP）
+#: 下两条都不命中，巡检成本就只是三条只读 PRAGMA。
+#: 代价（**不由这两个阈值收敛**，由调用方判断什么时候付）：
+#:   - VACUUM 是整库重写，耗时随**活数据量**线性增长（几十 MiB 约 1 s，几百 MB 可达
+#:     数秒）——live 很大而 freelist 也过门槛时就是数秒；
+#:   - 那几秒里 ``Database._lock`` 被占着，门面里的其他访问全部排队（见
+#:     ``Database.reclaim_free_pages`` 的边界说明）；
+#:   - 需要 ≈ 活数据大小的临时空间；磁盘满就失败——一行 WARNING，不降级、不改阈值。
 RECLAIM_MIN_FREE_RATIO = 0.25
 RECLAIM_MIN_FREE_BYTES = 64 << 20
 
@@ -110,12 +113,14 @@ class ReclaimResult:
 
     ``bytes_before`` / ``bytes_after`` 是**文件字节**（``stat`` 的真实尺寸）——用户
     看到的、也是「到底还了多少给文件系统」的那个数，而不是库自报的逻辑页账。
+    ``freelist_pages_after`` 是回收后复检的页数：复检本身失败时为 ``None``（回收已经
+    发生，不回滚，也不算失败）。
     """
 
     bytes_before: int
     bytes_after: int
     freelist_pages_before: int
-    freelist_pages_after: int
+    freelist_pages_after: int | None
     duration_seconds: float
 
 
@@ -537,10 +542,12 @@ class Database:
 
         四条边界：
 
-          - **全程在 ``_lock`` 内**：连接跨线程共享，VACUUM 期间别的线程（**包括事件
-            循环线程上的审计写入**）排队——这是 VACUUM 的固有代价（量级见
-            ``RECLAIM_MIN_FREE_*``），由调用方决定什么时候付（网关是每天一轮、启动
-            15 s 后的后台 job）；
+          - **全程在 ``_lock`` 内**：连接跨线程共享，VACUUM 那几秒里门面里的其他访问
+            全部排队——事件循环线程上的审计写入会直接把循环卡住同等时长；
+            ``asyncio.to_thread`` 里的缓存账本 / 目录回填写入也一样在等锁，并因此占住
+            默认执行器的线程（量大时连带拖住同池里的会话文件 I/O 与用量查询）。停顿
+            上界是 ``O(活数据量)``（见 ``RECLAIM_MIN_FREE_*``），由调用方决定什么时候
+            付（网关是每天一轮、启动 15 s 后的后台 job）；
           - **``busy_timeout`` 临时收到 ``DIAGNOSTIC_BUSY_TIMEOUT_MS``**：另一个连接
             （第二个网关实例 / 只读诊断工具）攥着锁时宁可这一轮放弃，也不要按住门面锁
             5 秒；下一轮巡检会再来；
@@ -602,24 +609,32 @@ class Database:
                 conn.execute("VACUUM")
             # WAL 模式下 VACUUM 不截短主库文件（要等 WAL 重置）——TRUNCATE 让文件当场
             # 缩回数据大小，而不是等到进程退出（见上面 docstring）。
-            busy, pending = self._truncate_wal(conn)
+            busy, wal_frames, checkpointed = self._truncate_wal(conn)
         finally:
             self._restore_busy_timeout(conn, narrowed)
         if busy:
             record_error("db", "busy")
             log.warning(
                 f"wing.db truncate deferred at {self._path}: wal_checkpoint busy"
-                f"（{pending} 帧待落盘，有活跃读者；文件停在 {bytes_before} bytes，"
-                "下一轮巡检再来）"
+                f"（WAL 里 {wal_frames} 帧、已回落 {checkpointed} 帧，有活跃读者；"
+                f"文件停在 {bytes_before} bytes，下一轮巡检再来）"
             )
             return None
         duration = time.perf_counter() - started
-        after = _read_page_report(conn)
+        # 复检只影响对账数字——回收已经发生，这里失败不该把整次回收说成「skipped」。
+        try:
+            after: FreePageReport | None = _read_page_report(conn)
+        except Exception as exc:
+            log.warning(
+                f"wing.db reclaimed, but the page report is unreadable at"
+                f" {self._path}: {exc!r}"
+            )
+            after = None
         result = ReclaimResult(
             bytes_before=bytes_before,
-            bytes_after=self._file_bytes(after),
+            bytes_after=self._file_bytes(after or before),
             freelist_pages_before=before.freelist_count,
-            freelist_pages_after=after.freelist_count,
+            freelist_pages_after=None if after is None else after.freelist_count,
             duration_seconds=duration,
         )
         log.info(
@@ -629,16 +644,16 @@ class Database:
         )
         return result
 
-    def _truncate_wal(self, conn: sqlite3.Connection) -> tuple[int, int]:
-        """``PRAGMA wal_checkpoint(TRUNCATE)``，返回 ``(busy, 待落盘帧数)``。
+    def _truncate_wal(self, conn: sqlite3.Connection) -> tuple[int, int, int]:
+        """``PRAGMA wal_checkpoint(TRUNCATE)`` → ``(busy, WAL 总帧数, 已回落帧数)``。
 
         **它不抛异常**：另一个连接持读快照（或攥着写锁）时返回 ``busy=1``——WAL 没被
         截断、主库文件不会缩。丢掉这个返回值就会在文件一个字节没变的情况下报「已回收」。
         """
         row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         if row is None:
-            return 0, 0
-        return int(row[0]), int(row[1])
+            return 0, 0, 0
+        return int(row[0]), int(row[1]), int(row[2])
 
     def _file_bytes(self, report: FreePageReport) -> int:
         """库文件字节数；``stat`` 失败时退回页账（对账不该因为取尺寸失败而断）。"""
