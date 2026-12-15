@@ -701,11 +701,8 @@ class ContextManager:
                     end_uuid=end_uuid,
                     usage=response.usage,
                 )
-                self._pending_compact_result = result
-                self._persist_pending_compact(result)
-                self._reset_compact_failures()
-                log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
             except Exception as e:
+                # 压缩本身失败（调用 / 记账）：记失败、退避、通知前端。
                 _compactions.inc(mode="auto", outcome="failed")
                 delay = self._record_compact_failure()
                 log.warning(
@@ -715,6 +712,14 @@ class ContextManager:
                 self.publish_compaction_failed(
                     str(e), self._compact_failure_count, delay
                 )
+                return
+
+            # 摘要已产出 = 压缩成功（零点）；落盘失败是另一条链的事实，不得冒充
+            # 「压缩失败」通知用户。
+            self._pending_compact_result = result
+            self._reset_compact_failures()
+            self._persist_pending_compact(result)
+            log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
 
         self._pending_compact_task = asyncio.create_task(_run())
 
@@ -743,11 +748,13 @@ class ContextManager:
         return delay
 
     def _reset_compact_failures(self) -> None:
-        """压缩成功（产出 pending / 换入生效）→ 清掉失败记忆与退避。
+        """压缩成功 → 清掉失败记忆与退避。
 
-        两个零点：`_run` 的成功分支（产出待生效摘要）与 `_apply_pending_compact`
-        （换入落地，水位真的降下来了）。换模板（`switch_template` 重建 CM）与网关
-        重启同样从零开始——那时**立刻**重试一次是预期行为，不是退避失效。
+        三个零点：`_run` 产出摘要、`_apply_pending_compact` 换入落地、以及手动
+        `/compact` 成功（`do_manual_compact`）——手动成功证明这条路走得通，之后
+        的失败不该被算成「连续第 3 次」而升级成 error。换模板（`switch_template`
+        重建 CM）与网关重启同样从零开始——那时**立刻**重试一次是预期行为，不是
+        退避失效。
         """
         self._compact_failure_count = 0
         self._compact_not_before = None
@@ -947,6 +954,7 @@ class ContextManager:
         self._sync_declared_tools(current_tools())
 
         _compactions.inc(mode="manual", outcome="applied")
+        self._reset_compact_failures()
         return compacted.usage.prompt_tokens, compacted.usage.completion_tokens
 
     # ── Pending compact 持久化 ────────────────────
@@ -956,15 +964,19 @@ class ContextManager:
     _PENDING_COMPACT_AUX_KEY = "pending_compact"
 
     def _persist_pending_compact(self, result: PendingCompact) -> None:
-        """持久化 pending compact（经 MessageLog aux 通道）。"""
-        data = {
-            "compact_content": result.compact_content,
-            "start_uuid": result.start_uuid,
-            "end_uuid": result.end_uuid,
-            "usage": result.usage.model_dump() if result.usage else None,
-            "timestamp": result.timestamp,
-        }
+        """持久化 pending compact（经 MessageLog aux 通道）。
+
+        best-effort：载荷构造也算在内——它跑在「摘要已产出」之后，抛出去会
+        变成一条从未被取回的后台 task 异常（内存里的 pending 仍然可换入）。
+        """
         try:
+            data = {
+                "compact_content": result.compact_content,
+                "start_uuid": result.start_uuid,
+                "end_uuid": result.end_uuid,
+                "usage": result.usage.model_dump() if result.usage else None,
+                "timestamp": result.timestamp,
+            }
             self._messages.write_aux(self._PENDING_COMPACT_AUX_KEY, data)
         except Exception as e:
             log.warning(f"Failed to persist pending compact: {e}")

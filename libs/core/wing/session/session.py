@@ -118,10 +118,12 @@ def serialize_message(msg: Message) -> HistoryMessage:
 def compaction_failure_notice(
     reason: str, attempt: int, retry_in_s: float
 ) -> NoticeEvent:
-    """自动压缩失败的 `notice`（复用现成事件：零协议变更）。
+    """自动压缩失败的 `notice`（复用现成字段与事件类型）。
 
     `attempt` 是第 n 次**失败**（不是第 n 次尝试）；重试无次数上限（封顶
     `COMPACT_RETRY_CAP_S` 一直重试），所以 `max_attempts` 留空——不发明一个假的上限。
+    退避只决定**最早**放行时刻：真正重试还要等下一轮 LLM round 且水位仍过线，
+    文案因此写「最早 N s 后于下一轮重试」。
 
     级别：前两次 warning；连续第 `COMPACT_FAILURE_ESCALATION` 次起升级为 error。
     那时上下文大概已经贴在窗口上，文案要指向**走得通**的那条出路：`/rewind`
@@ -131,7 +133,8 @@ def compaction_failure_notice(
         return NoticeEvent(
             level="error",
             message=(
-                f"自动压缩连续失败 {attempt} 次：{reason}；{retry_in_s:.0f}s 后重试。"
+                f"自动压缩连续失败 {attempt} 次：{reason}；"
+                f"最早 {retry_in_s:.0f}s 后于下一轮重试。"
                 "上下文持续超窗时主调用会被拒——请用 /rewind 回退到更早的节点"
                 "（/compact 同样是全上下文，同样超窗）"
             ),
@@ -140,7 +143,10 @@ def compaction_failure_notice(
         )
     return NoticeEvent(
         level="warning",
-        message=f"自动压缩失败（第 {attempt} 次）：{reason}；{retry_in_s:.0f}s 后重试",
+        message=(
+            f"自动压缩失败（第 {attempt} 次）：{reason}；"
+            f"最早 {retry_in_s:.0f}s 后于下一轮重试"
+        ),
         attempt=attempt,
         retry_in_s=retry_in_s,
     )

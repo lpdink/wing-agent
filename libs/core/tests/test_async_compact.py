@@ -619,7 +619,7 @@ class TestCompactionFailureBackoff:
 
     @pytest.mark.asyncio
     async def test_manual_compact_ignores_backoff(self, tmp_dir, clock):
-        """手动 `/compact` 不看退避（用户显式要求「现在压」）。"""
+        """手动 `/compact` 不看退避（用户显式要求「现在压」），成功即清零失败记忆。"""
         cm = _overflowing_cm(tmp_dir)
         provider, calls = _scripted_provider(failures=1)  # 自动那次失败，手动这次成功
 
@@ -636,6 +636,9 @@ class TestCompactionFailureBackoff:
         # 手动压缩的节点落在链尖。
         chain = [node for node in cm._messages if isinstance(node, Message)]
         assert chain[-1].sender == "compaction"
+        # 手动成功证明这条路走得通：之后的失败不得被算成「连续第 3 次」。
+        assert cm._compact_failure_count == 0
+        assert cm._compact_not_before is None
 
     @pytest.mark.asyncio
     async def test_each_failure_notifies_attempt_and_delay(self, tmp_dir, clock):

@@ -228,7 +228,8 @@ async def test_failed_background_compact_backs_off_and_notifies(
     before_trigger = probe.history(session)
     before_uuids = _chain_uuid_sequence(probe, session)
 
-    # ① 失败被计数。
+    # ① 失败被计数。`started` 是后面那条**真实时钟**前提的起点（见 ④）。
+    started = time.monotonic()
     await _wait_non_stream_requests(probe, FAILURE_MODEL, count=1)
     failed = await _metric(
         probe, "wing_compactions_total", mode="auto", outcome="failed"
@@ -242,7 +243,7 @@ async def test_failed_background_compact_backs_off_and_notifies(
     assert len(after_failure.messages()) == len(before_trigger.messages())
     after_failure.assert_chain_invariants()
 
-    # ③ 用户看得见：一条 warning 级 notice（第 1 次失败，60s 后重试，无次数上限）。
+    # ③ 用户看得见：一条 warning 级 notice（第 1 次失败，最早 60s 后重试，无次数上限）。
     notices = await _wait_notices(session, count=1)
     assert len(notices) == 1, [event.type for event in session.timeline.all()]
     notice = notices[0].data
@@ -251,13 +252,22 @@ async def test_failed_background_compact_backs_off_and_notifies(
     assert notice["retry_in_s"] == 60.0, notice
     assert "max_attempts" not in notice, notice
     assert "can't extract summary" in notice["message"], notice
-    assert "60s 后重试" in notice["message"], notice
+    assert "最早 60s 后于下一轮重试" in notice["message"], notice
 
     # ④ 退避窗内：水位仍过线（usage 1200 / 1500 ≥ early 600），但不再发起压缩。
     fourth = await session.chat("delta")
     assert fourth.data["subtype"] == "success", fourth.data
     fifth = await session.chat("epsilon")
     assert fifth.data["subtype"] == "success", fifth.data
+    # 退避用的是**真实** monotonic（BASE=60s，不加配置面）：下面 ⑤ 的「重启后才
+    # 重试」成立的前提是这两轮在 60s 窗内跑完。把这条隐含时限显式断言掉——真超了
+    # 要报的是时限，而不是一句莫名的「压缩请求多了一次」。
+    elapsed = time.monotonic() - started
+    assert elapsed < 60.0, (
+        f"scenario outran the 60s backoff window ({elapsed:.1f}s): the backoff gate "
+        "has expired, so the next round legitimately retries — see the module "
+        "docstring's timing premise"
+    )
     assert len(_compact_requests(probe, FAILURE_MODEL)) == 1, probe.requests.summary()
     assert probe.history(session).aux("pending_compact") is None
     assert _chain_uuid_sequence(probe, session) != before_uuids, "主对话照常落链"

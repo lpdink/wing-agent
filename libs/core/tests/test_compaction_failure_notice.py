@@ -33,7 +33,7 @@ class TestNoticeShape:
             assert event.max_attempts is None, "重试无上限：不发明 max_attempts"
             assert REASON in event.message, event.message
             assert f"第 {attempt} 次" in event.message, event.message
-            assert f"{delay:.0f}s 后重试" in event.message, event.message
+            assert f"最早 {delay:.0f}s 后于下一轮重试" in event.message, event.message
 
     def test_third_consecutive_failure_escalates_to_error(self):
         event = compaction_failure_notice(REASON, 3, 240.0)
@@ -42,7 +42,7 @@ class TestNoticeShape:
         assert event.max_attempts is None, event
         # 可行动提示指向真走得通的那条（撞窗后 `/compact` 也是全上下文）。
         assert "/rewind" in event.message, event.message
-        assert "240s 后重试" in event.message, event.message
+        assert "最早 240s 后于下一轮重试" in event.message, event.message
 
     def test_wire_shape(self):
         payload = wire_dump(compaction_failure_notice(REASON, 1, 60.0))
