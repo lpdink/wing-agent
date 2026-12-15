@@ -924,6 +924,11 @@ class FleetConfig(BaseModel):
     probe_interval_seconds: float = S(
         apply=ApplyScope.HOT,
         doc="在线主机的健康检查间隔（秒）",
+        notes=(
+            "连不上的主机按失败次数退避：连续失败 6 次之后，自动重试间隔抬到本值的 "
+            "30 倍（绝对上限 30 分钟），所以调大它也会拉长离线主机的恢复探测延迟。\n"
+            "POST /api/fleet/refresh 仍然立刻重探。"
+        ),
         default=60.0,
         gt=0,
         allow_inf_nan=False,

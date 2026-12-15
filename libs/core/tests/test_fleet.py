@@ -640,7 +640,8 @@ async def test_supervisor_restarts_a_failed_worker_with_backoff(
             5,
             [1, 2, 4, 5, 5, 5, 64, 128, 150, 150, 150, 150, 150, 150, 150, 150, 150],
         ),
-        # interval > _MAX_BACKOFF：前 6 次被 _MAX_BACKOFF 截住，之后由 30 × interval 决定
+        # interval > _MAX_BACKOFF：前 6 次被 _MAX_BACKOFF 截住；30 × interval 再大也被
+        # 绝对上限 _MAX_STREAK_BACKOFF 封住——恢复探测延迟不跟着探活间隔一起放大
         (
             300,
             [
@@ -655,12 +656,12 @@ async def test_supervisor_restarts_a_failed_worker_with_backoff(
                 256,
                 512,
                 1024,
-                2048,
-                4096,
-                8192,
-                9000,
-                9000,
-                9000,
+                1800,
+                1800,
+                1800,
+                1800,
+                1800,
+                1800,
             ],
         ),
     ],
@@ -672,14 +673,14 @@ def test_backoff_delay_escalates_only_after_a_failure_streak(interval, expected)
     ] == expected
 
 
-def test_backoff_delay_never_shrinks_the_wait_as_failures_pile_up():
-    for interval in (0.1, 5, 60, 300):
-        delays = [
-            supervisor_module._backoff_delay(failures, interval)
-            for failures in range(17)
-        ]
-        assert delays == sorted(delays)
-        assert all(delay > 0 for delay in delays)
+@pytest.mark.parametrize("interval", [0.1, 5, 60, 300, 3600])
+def test_backoff_delay_never_shrinks_the_wait_and_caps_the_recovery_delay(interval):
+    delays = [
+        supervisor_module._backoff_delay(failures, interval) for failures in range(17)
+    ]
+    assert delays == sorted(delays)
+    assert all(delay > 0 for delay in delays)
+    assert delays[-1] <= supervisor_module._MAX_STREAK_BACKOFF
 
 
 async def _settle(predicate: Callable[[], bool]) -> None:
@@ -747,7 +748,7 @@ async def test_supervisor_logs_a_failure_line_only_when_the_reason_changes(
 
 
 @pytest.mark.asyncio
-async def test_supervisor_refresh_probes_a_host_that_is_backed_off_for_minutes(
+async def test_supervisor_refresh_probes_immediately_while_a_host_is_backed_off(
     fleet_probe, monkeypatch
 ):
     """长退避只约束自动重试：POST /api/fleet/refresh 仍然立刻重探。"""
@@ -760,10 +761,12 @@ async def test_supervisor_refresh_probes_a_host_that_is_backed_off_for_minutes(
 
     fleet = fleet_probe(lambda request: _healthy_report(), FakeTunnel(43123))
     monkeypatch.setattr(fleet, "_open_tunnel", open_tunnel)
+    # 退避倍数放大到 0.1 s 主机也等 64 s：自动重试窗口远长于下面的 1 s 断言，
+    # 断言才不会和自动重试抢跑
+    monkeypatch.setattr(supervisor_module, "_FAILURE_BACKOFF_MULTIPLE", 6000)
     config = FleetConfig(include=["dev"], probe_interval_seconds=0.1)
     await fleet.start(config)
     try:
-        # 6 次失败之后退避上限抬到 30 × interval（0.1 s 主机 → 3 s 的自动重试间隔）
         await _settle(lambda: fleet._hosts["dev"].failures >= 7)
         before = attempts
         started = asyncio.get_running_loop().time()
@@ -772,5 +775,31 @@ async def test_supervisor_refresh_probes_a_host_that_is_backed_off_for_minutes(
         assert attempts == before + 1
         [host] = fleet.hosts()
         assert (host.status, host.error) == ("offline", "connection refused")
+    finally:
+        await fleet.stop()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_warns_once_when_a_host_becomes_long_unreachable(
+    fleet_probe, monkeypatch, wing_debug_logs
+):
+    async def open_tunnel(host, _timeout):
+        raise OSError("connection refused")
+
+    fleet = fleet_probe(lambda request: _healthy_report(), FakeTunnel(43123))
+    monkeypatch.setattr(fleet, "_open_tunnel", open_tunnel)
+    monkeypatch.setattr(supervisor_module, "_INITIAL_BACKOFF", 0.01)
+    await fleet.start(FleetConfig())
+    try:
+        # 连续失败 6 次把这个主机升级为「长期不可达」：只有那一次写 WARNING，
+        # 之后同一原因仍然只有一行 DEBUG
+        await _settle(lambda: fleet._hosts["dev"].failures >= 8)
+        assert [m for m in wing_debug_logs if m.startswith("Fleet host dev: ")] == [
+            "Fleet host dev: connection refused"
+        ]
+        assert [m for m in wing_debug_logs if not m.startswith("Fleet host dev: ")] == [
+            "Fleet host dev still unreachable after 6 consecutive failures; "
+            "backing off up to 1800s: connection refused"
+        ]
     finally:
         await fleet.stop()
