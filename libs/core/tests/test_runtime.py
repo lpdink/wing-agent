@@ -20,7 +20,8 @@ from typing import Any
 
 import pytest
 
-from wing.event import DeliveredEvent
+from wing.common.utils import InvalidInputError
+from wing.event import DeliveredEvent, EventTarget, ReasoningEvent, TurnResultEvent
 from wing.event_bus import event_bus
 from wing.request_context import (
     reset_request_context,
@@ -231,6 +232,50 @@ class TestSubscription:
         assert "client-b" in event_bus.routing_table
         assert session.session_id in event_bus.routing_table["client-a"]
         assert session.session_id in event_bus.routing_table["client-b"]
+
+    @pytest.mark.asyncio
+    async def test_subscribe_unknown_kind_raises_before_hydrating(self, runtime: Any):
+        """未知 kind 是输入问题（路由映射成 400），且发生在水合之前。
+
+        用一条不存在的 session 反而钉住了顺序：先验白名单再 ``ensure_loaded``，
+        所以拿到的是 ``InvalidInputError``（400）而不是 ``LookupError``（404），
+        坏请求也不会顺带把会话换进内存。
+        """
+        with pytest.raises(InvalidInputError, match="unknown event kind"):
+            runtime.subscribe("client-1", "no-such-session", kinds=["turn_ressult"])
+        assert "client-1" not in event_bus.routing_table
+
+    @pytest.mark.asyncio
+    async def test_subscribe_kinds_narrow_only_the_live_stream(self, runtime: Any):
+        """``kinds`` 只筛实时事件；``replay=False`` 单独管快照。"""
+        session = runtime.create_session()
+        sid = session.session_id
+        received: list = []
+        event_bus.subscribe(lambda e: received.append(e))
+
+        runtime.subscribe("client-1", sid, replay=False, kinds=["turn_result"])
+        # 快照按 replay 走：不推 sync_session，但 session_init / context_stats 照发。
+        assert [e.type for e in received if e.type == "sync_session"] == []
+        assert [e.type for e in received if e.type == "session_init"] == [
+            "session_init"
+        ]
+        received.clear()
+
+        event_bus.emit(
+            ReasoningEvent(
+                session_id=sid, content="thinking", target=EventTarget(scope="session")
+            )
+        )
+        event_bus.emit(
+            TurnResultEvent(session_id=sid, target=EventTarget(scope="session"))
+        )
+
+        reasoning = [e for e in received if e.type == "reasoning"]
+        turn_result = [e for e in received if e.type == "turn_result"]
+        assert [e.target.client_ids for e in reasoning] == [[]]
+        assert [e.target.client_ids for e in turn_result] == [["client-1"]]
+        # 订阅关系本身没被 kinds 动过（逐出钉住 / history refresh 的判据）。
+        assert event_bus.subscribers_of(sid) == {"client-1"}
 
 
 # ============================================================

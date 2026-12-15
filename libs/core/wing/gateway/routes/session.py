@@ -204,9 +204,16 @@ async def subscribe(
     if x_client_id not in server.clients:
         raise HTTPException(status_code=400, detail="client not connected")
     try:
-        server.runtime.subscribe(x_client_id, body.session_id, replay=body.replay)
+        server.runtime.subscribe(
+            x_client_id, body.session_id, replay=body.replay, kinds=body.kinds
+        )
     except LookupError:
         raise HTTPException(status_code=404, detail="session not found")
+    except InvalidInputError as e:
+        # kinds 里有不是 EVENT_TYPES 的名字——请求的输入问题 → 400，不静默当成
+        # 「这条订阅什么都收不到」。白名单的校验在 EventBus 一侧（唯一词表那儿），
+        # 这里只做窄捕获：其它 ValueError 是内部故障，不该被报成客户端的错。
+        raise HTTPException(status_code=400, detail=str(e))
     return OkResponse()
 
 
