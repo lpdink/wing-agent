@@ -20,15 +20,14 @@ case：
   都跑在**子进程**里，它们的 CPU 不进读数——与真实部署里「模型服务在另一个进程/另一台机器」同形。
 - 全部核数按 `µs/事件 × 目标档事件率 / 1e6` 折算，事件率取目标连接数 × 50 帧/s。
   默认 1000 条目标连接对应 50 000 事件/s，`--conns` 可覆盖连接数。
-- **两类读数不可外推**（下面两条结论正建立在这两条上）：
-  (a) 单连接、低速率的读数是「空闲进程被唤醒一次」的价格（缓存冷）。同一份代码在 1000 连接时
-      每事件只要 1/10；把 N=1 的读数乘上 50k 事件/s 会高估一个数量级。
-  (b) 单连接、一次读吃多帧的读数把「多帧摊一次读」的红利算进去了；50 帧/s/连接时每次读
-      只带回一帧（`reads/event ≈ 1`），这份红利在多连接形态下拿不到。
-- 所以「每事件成本随速率下降」的成因是**进程热起来后每次唤醒的固定开销被摊薄**，
-  不是批量解析本身。`read` case 会同时打印 `reads/event`，让这一点自证。
+- `--repeats` 是每个测量项的计时尝试次数（quick 默认 3、full 默认 4），预热另计。
+  read 会筛掉批量读样本，报告中的样本数可能少于尝试次数。
+- 单连接的唤醒成本和成批解析的收益都依赖负载形态。预算使用目标档实测值，
+  `reads/event` 与该档的成本取自同一轮，便于判断是否发生批量读。
+- 预算把载荷构帧计入 emit。egress 预先组装载荷，只计发送调度和 WebSocket 写入。
+  采样和计费口径发生变化，跨版本比较时请用新口径重跑基线。
 
-退出码：0 = 跑完（门禁通过）；1 = EventBus 规模门禁失败；2 = 环境不满足（fd 上限不足 / 上游没起来）。
+退出码：0 = 跑完（门禁通过）；1 = EventBus 规模门禁失败；2 = 参数无效或环境不满足。
 """
 
 from __future__ import annotations
@@ -37,6 +36,7 @@ import argparse
 import asyncio
 import gc
 import json
+import math
 import os
 import platform
 import resource
@@ -45,19 +45,19 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
 from wing.event import EventTarget, TextEvent, ToolCallResultEvent, WingEvent, wire_dump
 from wing.event_bus import event_bus
-from wing.gateway.frames import build_frames
+from wing.gateway.frames import Frame, build_frames
 from wing.provider.transport import parse_sse_stream
 
 # ── 目标档与常量 ──────────────────────────────────────────────
@@ -85,12 +85,6 @@ def _median(samples: Sequence[float]) -> float:
     return statistics.median(samples)
 
 
-def _pick_stat(samples: Sequence[float], stat: str) -> float:
-    if stat == "min":
-        return min(samples)
-    return _median(samples)
-
-
 def _spread(samples: Sequence[float]) -> float:
     """相对极差 (max-min)/median：判断读数够不够两位有效数字。"""
     med = _median(samples)
@@ -99,7 +93,7 @@ def _spread(samples: Sequence[float]) -> float:
 
 @dataclass(slots=True)
 class Reading:
-    """一条读数：中位数 + 全部样本 + 上下文，`key` 供预算表稳定取用。"""
+    """一条读数：代表值 + 保留样本 + 上下文，`key` 供预算表稳定取用。"""
 
     key: str
     label: str
@@ -325,8 +319,8 @@ async def _read_wakeup(
     再对「每读帧数 → µs/读」做最小二乘，分离出固定项与每帧边际项。
     每档固定写 `writes` 次（而不是固定帧数）：于是每个样本都平均同样多次唤醒，
     高「每读帧数」档不会退化成「只采到三五次唤醒」。
-    不可外推：这是**空闲进程**（两次唤醒之间睡 20 ms）的唤醒价。进程变忙后同一份
-    代码每次唤醒便宜一半以上 —— 见 `_read_scale` 的 1000 连接读数。
+    拟合用的 `us_per_read` 取合格轮次的中位数。这是空闲单连接下的唤醒成本，
+    目标连接数下的成本由 `_read_scale` 实测。
     """
     out: list[Reading] = []
     out_notes: list[str] = []
@@ -335,8 +329,7 @@ async def _read_wakeup(
             await _stream_once(client, farm.url, 20)  # 丢弃：首条连接的初始化
         for group in groups:
             frames = writes * group
-            samples: list[float] = []
-            per_read: list[float] = []
+            accepted: list[tuple[float, float, float]] = []
             dropped = 0
             with SseFarm(frames=frames, group=group, pace=PACE_S) as farm:
                 for _ in range(repeats):
@@ -344,15 +337,12 @@ async def _read_wakeup(
                         client, farm.url, frames
                     )
                     if reads < 0.8 * writes:
-                        # 这一样本里上游的多次写被一次读吃掉了 —— 那不是目标负载
-                        # （每连接 50 帧/s ⇒ 一帧一次读），扔掉而不计入中位数。
                         dropped += 1
                         continue
-                    samples.append(elapsed / events * 1e6)
-                    # 一次 write 不一定等于一次 read（大块会被切成多段到达），
-                    # 所以 µs/读 用实测读次数，而不是 assumed 的每读帧数。
-                    per_read.append(elapsed / max(reads, 1) * 1e6)
-            if not samples:
+                    accepted.append(
+                        (elapsed / events * 1e6, reads / writes, elapsed / reads * 1e6)
+                    )
+            if not accepted:
                 raise RuntimeError(
                     f"group={group}: 全部样本都发生了批量读，本机负载太高，重跑"
                 )
@@ -360,17 +350,20 @@ async def _read_wakeup(
                 out_notes.append(
                     f"group={group}: 丢弃 {dropped} 个「一次读吃多帧」的样本"
                 )
+            cost, reads_per_write, _ = min(accepted, key=lambda sample: sample[0])
             out.append(
                 Reading(
                     key=f"wakeup:{group}",
                     label=f"每次读吃 {group:2d} 帧",
-                    us_per_event=_pick_stat(samples, "min"),
-                    samples=samples,
+                    us_per_event=cost,
+                    samples=[cost for cost, _, _ in accepted],
                     stat="min",
                     extra={
                         "frames_per_write": float(group),
-                        "us_per_read": _median(per_read),
-                        "reads_per_write": reads / frames * group,
+                        "us_per_read": _median(
+                            [per_read for _, _, per_read in accepted]
+                        ),
+                        "reads_per_write": reads_per_write,
                     },
                 )
             )
@@ -425,14 +418,12 @@ async def _read_scale(
 
     测的是：生产读取路径的成本（httpx 栈、批次分行与闲置超时、SSE 解析）。
     折算：`核 = µs/事件 × 50 000 / 1e6`。这一档是预算表里「读 + SSE 解析」的取值来源。
-    不可外推：`reads/event ≈ 1` 说明每次读只带回一帧 —— 多帧摊一次读的优化在这里无处摊；
-    反过来这一档也不能往下推：它已经是「进程忙」的状态，低负载时同一份代码还要更贵。
+    `reads/event` 与成本取自同一轮。接近 1 时，每次读平均带回约一帧。
     """
     out: list[Reading] = []
     notes: list[str] = []
     for conns in levels:
-        samples: list[float] = []
-        reads_per_event = 0.0
+        accepted: list[tuple[float, float]] = []
         dropped = 0
         for _ in range(repeats):
             # 每个重复起一份新上游：屏障只放行一次，复用会让第二次没有同步点。
@@ -443,23 +434,22 @@ async def _read_scale(
                 # 跟不上、事件在 socket 里堆积被成批读走 —— 这一样本不代表目标形态。
                 dropped += 1
                 continue
-            samples.append(us_per_event)
-            reads_per_event = ratio
-        if not samples:
-            samples.append(us_per_event)
+            accepted.append((us_per_event, ratio))
+        if not accepted:
+            accepted.append((us_per_event, ratio))
             notes.append(
                 f"⚠ {conns} 连接档的所有样本都发生了批量读（reads/event < 0.8）："
                 "进程跟不上 50 帧/s/连接，读数偏低，换台安静点的机器重跑"
             )
-            reads_per_event = ratio
         elif dropped:
             notes.append(f"{conns} 连接档丢弃 {dropped} 个批量读样本")
+        cost, reads_per_event = min(accepted, key=lambda sample: sample[0])
         out.append(
             Reading(
                 key=f"scale:{conns}",
                 label=f"{conns} 条连接 × {TARGET_FPS} 帧/s",
-                us_per_event=_pick_stat(samples, "min"),
-                samples=samples,
+                us_per_event=cost,
+                samples=[cost for cost, _ in accepted],
                 stat="min",
                 extra={
                     "conns": float(conns),
@@ -479,13 +469,13 @@ EVENTBUS_MAX_GROWTH = 2.0
 EVENTBUS_EVENT_TYPES = ("text", "tool_call_result")
 
 
-def _emit_samples(event: WingEvent, iterations: int) -> list[float]:
+def _emit_samples(event: WingEvent, iterations: int, repeats: int) -> list[float]:
     scope = EventTarget(scope="session")
     for _ in range(min(1000, iterations)):
         event.target = scope
         event_bus.emit(event)
     samples: list[float] = []
-    for _ in range(3):
+    for _ in range(repeats):
         started = time.process_time()
         for _ in range(iterations):
             event.target = scope
@@ -494,7 +484,9 @@ def _emit_samples(event: WingEvent, iterations: int) -> list[float]:
     return samples
 
 
-async def _measure_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult:
+async def _measure_eventbus(
+    sizes: Sequence[int], iterations: int, repeats: int
+) -> CaseResult:
     from wing.runtime import WingRuntime
 
     runtime = WingRuntime()
@@ -522,7 +514,7 @@ async def _measure_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult
                 ),
             )
             for event in events:
-                samples = _emit_samples(event, iterations)
+                samples = _emit_samples(event, iterations, repeats)
                 result.readings.append(
                     Reading(
                         key=f"{event.type}:{size}",
@@ -543,7 +535,7 @@ async def _measure_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult
     return result
 
 
-def _case_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult:
+def _case_eventbus(sizes: Sequence[int], iterations: int, repeats: int) -> CaseResult:
     from wing.config import Config
     from wing.db import close_database
 
@@ -566,7 +558,7 @@ def _case_eventbus(sizes: Sequence[int], iterations: int) -> CaseResult:
         patch("wing.config.loader._config", config),
     ):
         try:
-            return run_sync(_measure_eventbus(sizes, iterations))
+            return run_sync(_measure_eventbus(sizes, iterations, repeats))
         finally:
             close_database()
             # 回收这次测量的 runtime 引用环及其弱订阅。
@@ -643,16 +635,17 @@ def _selftest_eventbus_check() -> None:
 # ── emit：每个事件的对象与序列化 ────────────────────────────────
 
 
-def _stage(fn: Callable[[], None], n: int) -> list[float]:
+def _stage(fn: Callable[[], None], n: int, repeats: int) -> list[float]:
     samples: list[float] = []
-    for _ in range(3):
+    for _ in range(repeats):
         started = time.process_time()
-        fn()
+        for _ in range(n):
+            fn()
         samples.append((time.process_time() - started) / n * 1e6)
     return samples
 
 
-def _case_emit(n: int) -> CaseResult:
+def _case_emit(n: int, repeats: int) -> CaseResult:
     """`TextEvent(...)` + `wire_dump(...)` + `json.dumps(...)` + `build_frames(...)`。
 
     测的是：网关把「一个事件」变成「一帧 WS 载荷」的纯 CPU（不含 socket）。
@@ -667,46 +660,36 @@ def _case_emit(n: int) -> CaseResult:
     payload = json.dumps(wire_dump(event))
 
     def composite() -> None:
-        for _ in range(n):
-            fresh = TextEvent(
-                session_id=session_id, content="hello world", request_id="req_8f2a"
-            )
-            build_frames(json.dumps(wire_dump(fresh)), "text")
+        fresh = TextEvent(
+            session_id=session_id, content="hello world", request_id="req_8f2a"
+        )
+        build_frames(json.dumps(wire_dump(fresh)), "text")
 
     def dumps_only() -> None:
-        for _ in range(n):
-            json.dumps(wire_dump(event))
+        json.dumps(wire_dump(event))
 
     def frames_only() -> None:
-        for _ in range(n):
-            build_frames(payload, "text")
+        build_frames(payload, "text")
 
     result = CaseResult("emit")
-    result.readings.append(
-        Reading(
-            key="composite",
-            label="TextEvent + wire_dump + json.dumps + build_frames",
-            us_per_event=_median(_stage(composite, n)),
-            samples=_stage(composite, n),
-            extra={"payload_bytes": float(len(payload))},
-        )
+    stages = (
+        ("composite", "TextEvent + wire_dump + json.dumps + build_frames", composite),
+        ("dumps", "  ├ wire_dump + json.dumps", dumps_only),
+        ("frames", "  └ build_frames", frames_only),
     )
-    result.readings.append(
-        Reading(
-            key="dumps",
-            label="  ├ wire_dump + json.dumps",
-            us_per_event=_median(_stage(dumps_only, n)),
-            samples=_stage(dumps_only, n),
+    for key, label, fn in stages:
+        samples = _stage(fn, n, repeats)
+        result.readings.append(
+            Reading(
+                key=key,
+                label=label,
+                us_per_event=_median(samples),
+                samples=samples,
+                extra={"payload_bytes": float(len(payload))}
+                if key == "composite"
+                else {},
+            )
         )
-    )
-    result.readings.append(
-        Reading(
-            key="frames",
-            label="  └ build_frames",
-            us_per_event=_median(_stage(frames_only, n)),
-            samples=_stage(frames_only, n),
-        )
-    )
     return result
 
 
@@ -743,6 +726,32 @@ if __name__ == "__main__":
 WRITE_TIMEOUT_S = 60.0
 
 
+def _egress_batches(payloads: Sequence[str], coalesce: int) -> list[list[Frame]]:
+    return [
+        build_frames(
+            payloads[i]
+            if coalesce == 1
+            else "[" + ",".join(payloads[i : i + coalesce]) + "]",
+            "text",
+        )
+        for i in range(0, len(payloads), coalesce)
+    ]
+
+
+async def _time_egress_send(
+    send_text: Callable[[str], Awaitable[None]], batches: Sequence[Sequence[Frame]]
+) -> float:
+    async def send_frames(frames: Sequence[Frame]) -> None:
+        for frame in frames:
+            await asyncio.wait_for(send_text(frame.text), timeout=WRITE_TIMEOUT_S)
+
+    loop = asyncio.get_running_loop()
+    started = time.process_time()
+    tasks = [loop.create_task(send_frames(frames)) for frames in batches]
+    await asyncio.gather(*tasks)
+    return time.process_time() - started
+
+
 async def _egress_once(events: int, coalesce: int) -> float:
     """起一个真 uvicorn + starlette WS，把 `events` 个事件推给子进程里的接收端。
 
@@ -755,44 +764,24 @@ async def _egress_once(events: int, coalesce: int) -> float:
     from starlette.websockets import WebSocket
 
     session_id = "9f3a1c8e2b7d4a6190abcdef01234567"
+    payloads = [
+        json.dumps(
+            wire_dump(
+                TextEvent(
+                    session_id=session_id,
+                    content="hello world",
+                    request_id="req_8f2a",
+                )
+            )
+        )
+        for _ in range(events)
+    ]
+    batches = _egress_batches(payloads, coalesce)
     state: dict[str, float] = {}
-
-    async def send_frames(ws: WebSocket, frames: list[Any]) -> None:
-        for frame in frames:
-            await asyncio.wait_for(ws.send_text(frame.text), timeout=WRITE_TIMEOUT_S)
 
     async def endpoint(ws: WebSocket) -> None:
         await ws.accept()
-        payloads = [
-            json.dumps(
-                wire_dump(
-                    TextEvent(
-                        session_id=session_id,
-                        content="hello world",
-                        request_id="req_8f2a",
-                    )
-                )
-            )
-            for _ in range(events)
-        ]
-        loop = asyncio.get_running_loop()
-        started = time.process_time()
-        tasks = [
-            loop.create_task(
-                send_frames(
-                    ws,
-                    build_frames(
-                        payloads[i]
-                        if coalesce == 1
-                        else "[" + ",".join(payloads[i : i + coalesce]) + "]",
-                        "text",
-                    ),
-                )
-            )
-            for i in range(0, events, coalesce)
-        ]
-        await asyncio.gather(*tasks)
-        state["cpu"] = time.process_time() - started
+        state["cpu"] = await _time_egress_send(ws.send_text, batches)
 
     fd, script = tempfile.mkstemp(prefix="capacity-ws-", suffix=".py")
     with os.fdopen(fd, "w") as handle:
@@ -812,7 +801,7 @@ async def _egress_once(events: int, coalesce: int) -> float:
             "--port",
             str(port),
             "--frames",
-            str(events // coalesce),
+            str(sum(len(frames) for frames in batches)),
         ],
         stdout=subprocess.PIPE,
         text=True,
@@ -844,14 +833,17 @@ def _egress_warmup(events: int, coalesce: int) -> None:
 def _case_egress(events: int, repeats: int, coalesced: int) -> CaseResult:
     """每事件一次 `create_task` + `wait_for(ws.send_text)`（真 uvicorn + starlette WS）。
 
-    测的是：网关把一个已序列化的帧交给 ASGI/uvicorn 并写进 socket 的固定开销
-    （任务创建、定时器挂/摘、WS 帧构造、写系统调用），不含对端。
-    折算：`核 = µs/事件 × 50 000 / 1e6`；合成 M 帧/次后摊到每事件的就是这条杠杆的上限。
+    测的是：预构帧交给 ASGI/uvicorn 并写入 socket 的 CPU 成本（含任务创建、定时器
+    挂/摘和 WebSocket 协议编码）。单发与合帧都在计时前组装载荷，读数按原事件数摊销。
     不可外推：接收端在本机 loopback 且只收不发；跨网络的写会阻塞（走 `write_timeout` 分支）。
     """
     result = CaseResult("egress")
     result.notes.append(
         "Synthetic baseline sender with one task per WebSocket write; coalescing is experimental."
+    )
+    result.notes.append(
+        "Both modes time sends of prebuilt frames per original event. "
+        "Frame assembly is measured in emit. Rerun older baselines with this script for comparison."
     )
     for coalesce in (1, coalesced):
         _egress_warmup(min(events, 500), coalesce)
@@ -860,7 +852,7 @@ def _case_egress(events: int, repeats: int, coalesced: int) -> CaseResult:
             Reading(
                 key=f"coalesce:{coalesce}",
                 label=f"每 {coalesce:2d} 个事件一帧",
-                us_per_event=_pick_stat(samples, "min"),
+                us_per_event=min(samples),
                 samples=samples,
                 stat="min",
                 extra={"coalesce": float(coalesce)},
@@ -872,9 +864,7 @@ def _case_egress(events: int, repeats: int, coalesced: int) -> CaseResult:
 def _fit_fixed_marginal(readings: Sequence[Reading]) -> tuple[float, float]:
     """对「每读帧数 → µs/读」做最小二乘，返回 (每次唤醒的固定成本, 每帧的边际成本)。
 
-    这两个数就是成本归因的形状：唤醒的固定成本在**空闲进程**上极高（缓存冷），
-    而每帧的边际成本与进程忙闲无关；目标档每连接 50 帧/s ⇒ 唤醒次数 = 帧数，
-    因此付的是「固定 + 边际」，而 1000 连接时同一份代码把固定项摊到几乎为零。
+    拟合使用单连接的读数。目标档的每事件成本和读写比率另行实测。
     """
     points = [(r.extra["frames_per_write"], r.extra["us_per_read"]) for r in readings]
     if len(points) < 2:
@@ -1000,6 +990,229 @@ def _print_budget(budget: dict[str, Any]) -> None:
     )
 
 
+def _selftest_cpu_sampling() -> None:
+    ticks = (0, 2, 2, 6, 6, 14)
+    measure = Mock()
+    with patch.object(time, "process_time", side_effect=ticks) as clock:
+        assert _stage(measure, 2, 2) == [1e6, 2e6]
+    assert measure.call_count == 4 and clock.call_count == 4
+
+    event = TextEvent(session_id="bench", content="hello")
+    with (
+        patch.object(time, "process_time", side_effect=ticks) as clock,
+        patch.object(event_bus, "emit") as dispatch,
+    ):
+        assert _emit_samples(event, 2, 2) == [1e6, 2e6]
+    assert dispatch.call_count == 6 and clock.call_count == 4
+
+    batches = [[base + 4, base + 1, base + 2] for base in range(0, 60, 10)]
+    with patch(f"{__name__}._stage", side_effect=batches) as stage:
+        result = _case_emit(1, 3)
+    assert stage.call_count == 3
+    assert [row.key for row in result.readings] == ["composite", "dumps", "frames"]
+    for row, samples in zip(result.readings, batches[:3], strict=True):
+        assert row.samples == samples
+        assert row.us_per_event == statistics.median(samples)
+        assert ("payload_bytes" in row.extra) == (row.key == "composite")
+
+
+def _selftest_read_sampling() -> None:
+    warmup = (0.0, 20, 20)
+    with patch(f"{__name__}.SseFarm"):
+        with patch(
+            f"{__name__}._stream_once",
+            side_effect=[warmup, (1e-4, 10, 10), (2e-4, 10, 9), (5e-5, 10, 4)],
+        ) as stream:
+            (wakeup,), notes = asyncio.run(_read_wakeup((1,), 10, 3))
+        assert stream.await_count == 4
+        assert wakeup.samples == [10, 20] and wakeup.us_per_event == 10
+        assert wakeup.extra["reads_per_write"] == 1
+        assert math.isclose(wakeup.extra["us_per_read"], (10 + 200 / 9) / 2)
+        assert len(notes) == 1 and "丢弃 1" in notes[0]
+
+        with patch(f"{__name__}._stream_once", side_effect=[warmup, (5e-5, 10, 4)]):
+            try:
+                asyncio.run(_read_wakeup((1,), 10, 1))
+            except RuntimeError as exc:
+                assert "全部样本都发生了批量读" in str(exc)
+            else:
+                raise AssertionError("wakeup must fail when all attempts are dropped")
+
+        with patch(
+            f"{__name__}._run_conns",
+            side_effect=[
+                (4, 1),
+                (9, 0.81),
+                (3, 0.5),
+                (4, 1.1),
+                (4, 0.8),
+                (3, 0.5),
+                (2, 0.4),
+                (3, 0.5),
+                (5, 0.7),
+            ],
+        ):
+            rows, notes = asyncio.run(_read_scale((1, 10, 100), 10, 3))
+        assert [row.samples for row in rows] == [[4, 9], [4, 4], [5]]
+        assert [(row.us_per_event, row.extra["reads_per_event"]) for row in rows] == [
+            (4, 1),
+            (4, 1.1),
+            (5, 0.7),
+        ]
+        assert len(notes) == 3 and "所有样本都发生了批量读" in notes[-1]
+
+
+def _selftest_egress_timing() -> None:
+    for events, coalesce, count, tail in ((8, 1, 8, 1), (500, 16, 32, 4)):
+        trace: list[str] = []
+        ticks = iter((1.0, 3.0))
+        sent: list[str] = []
+        real_build = build_frames
+
+        def build(payload: str, kind: str) -> list[Frame]:
+            trace.append("build")
+            return real_build(payload, kind)
+
+        def clock() -> float:
+            trace.append("clock")
+            return next(ticks)
+
+        async def send(payload: str) -> None:
+            trace.append("send")
+            sent.append(payload)
+
+        with (
+            patch(f"{__name__}.build_frames", side_effect=build),
+            patch.object(time, "process_time", side_effect=clock),
+        ):
+            batches = _egress_batches(["0"] * events, coalesce)
+            assert asyncio.run(_time_egress_send(send, batches)) == 2.0
+        assert trace == ["build"] * count + ["clock"] + ["send"] * count + ["clock"]
+        assert sum(len(batch) for batch in batches) == len(sent) == count
+        if coalesce > 1:
+            assert sorted(len(json.loads(payload)) for payload in sent) == [tail] + [
+                coalesce
+            ] * (count - 1)
+
+
+def _selftest_report() -> None:
+    async def stream(
+        _client: httpx.AsyncClient, _url: str, frames: int
+    ) -> tuple[float, int, int]:
+        return frames * 2e-6, frames, frames
+
+    async def scale(_url: str, conns: int, _frames: int) -> tuple[float, float]:
+        return (4, 0.91) if conns == 100 else (conns + 20, 0.81)
+
+    async def egress(_events: int, coalesce: int) -> float:
+        return 8 if coalesce == 1 else 1
+
+    for flags, repeats in (
+        ((), 3),
+        (("--full",), 4),
+        (("--repeats", "1"), 1),
+        (("--repeats", "2"), 2),
+        (("--full", "--repeats", "2"), 2),
+        (("--repeats", "5"), 5),
+    ):
+        full = "--full" in flags
+        bus_idx, stage_idx = iter(range(1, 9)), iter(range(1, 4))
+
+        def cpu_samples(base: int, attempts: int) -> list[float]:
+            assert attempts == repeats
+            return [base + 4] + [base] * (attempts - 1)
+
+        with (
+            patch(f"{__name__}.limit_fds", return_value=8192),
+            patch(f"{__name__}.SseFarm"),
+            patch(f"{__name__}._stream_once", side_effect=stream),
+            patch(f"{__name__}._run_conns", side_effect=scale) as run_conns,
+            patch(f"{__name__}.EVENTBUS_SCALE", 101),
+            patch(
+                f"{__name__}._emit_samples",
+                side_effect=lambda _event, _n, r: cpu_samples(10 * next(bus_idx), r),
+            ),
+            patch(
+                f"{__name__}._stage",
+                side_effect=lambda _fn, _n, r: cpu_samples(100 * next(stage_idx), r),
+            ),
+            patch(f"{__name__}._egress_once", side_effect=egress) as send,
+            redirect_stdout(StringIO()) as stdout,
+        ):
+            assert main(("--case", "all", "--conns", "100", "--json", *flags)) == 0
+        report = json.loads(stdout.getvalue())
+        assert report["meta"]["repeats"] == repeats
+        assert report["meta"]["mode"] == ("full" if full else "quick")
+        levels = (1, 10, 100) if full else (100,)
+        assert [call.args[1] for call in run_conns.await_args_list] == [
+            size for size in levels for _ in range(repeats)
+        ]
+        events = 20000 if full else 8000
+        assert [call.args for call in send.await_args_list] == [
+            args
+            for coalesce in (1, 16)
+            for args in [(500, coalesce)] + [(events, coalesce)] * repeats
+        ]
+        rows = {}
+        for name, case in report["cases"].items():
+            for row in case["readings"]:
+                assert row["key"] not in rows
+                rows[row["key"]] = row
+                samples = row["samples"]
+                assert len(samples) == repeats
+                median = statistics.median(samples)
+                cost, stat = (
+                    (min(samples), "min")
+                    if name in ("read", "egress")
+                    else (median, "median")
+                )
+                assert (row["us_per_event"], row["stat"]) == (cost, stat)
+                assert row["spread"] == round((max(samples) - min(samples)) / median, 4)
+
+        sources = [
+            rows[key] for key in ("scale:100", "text:100", "composite", "coalesce:1")
+        ]
+        offset = 4 if repeats == 1 else 2 if repeats == 2 else 0
+        expected_costs = [4, 30 + offset, 100 + offset, 8]
+        budget = report["budget"]
+        assert budget["target"] == {"conns": 100, "fps": 50, "events_per_s": 5000}
+        assert (
+            budget["reads_per_event"] == sources[0]["extra"]["reads_per_event"] == 0.91
+        )
+        for row, part, expected in zip(
+            sources, budget["components"], expected_costs, strict=True
+        ):
+            assert row["us_per_event"] == part["us_per_event"] == expected
+            assert row["cores_at_target"] == part["cores"] == round(expected * 0.005, 3)
+        total = sum(expected_costs)
+        assert budget["total"] == {
+            "us_per_event": total,
+            "cores": round(total * 0.005, 3),
+        }
+
+    for value in ("0", "-1"):
+        with (
+            patch(f"{__name__}.limit_fds") as setup,
+            redirect_stderr(StringIO()) as stderr,
+        ):
+            try:
+                main(("--repeats", value))
+            except SystemExit as exc:
+                assert exc.code == 2
+            else:
+                raise AssertionError("nonpositive repeats must fail argument parsing")
+        setup.assert_not_called()
+        assert "--repeats must be positive" in stderr.getvalue()
+
+
+def _selftest() -> None:
+    _selftest_eventbus_check()
+    _selftest_cpu_sampling()
+    _selftest_read_sampling()
+    _selftest_egress_timing()
+    _selftest_report()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="capacity 的入口微基准（每事件 CPU 的数字复现路径）",
@@ -1022,25 +1235,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="更长的驻留与更多档位（数字更稳，耗时数倍）",
     )
     parser.add_argument("--json", action="store_true", help="只打印机器可读结果")
-    parser.add_argument("--repeats", type=int, default=None, help="覆盖重复次数")
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        help="每项计时尝试次数（quick 默认 3、full 默认 4，预热另计，read 可能筛样）",
+    )
     parser.add_argument(
         "--conns", type=int, default=None, help="覆盖目标档连接数（默认 1000）"
     )
     parser.add_argument(
         "--check", action="store_true", help="检查 eventbus 档位的每事件成本增幅"
     )
-    parser.add_argument("--selftest", action="store_true", help="验证规模门禁的退出码")
+    parser.add_argument(
+        "--selftest", action="store_true", help="验证采样、预算与规模门禁"
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.repeats is not None and args.repeats < 1:
+        parser.error("--repeats must be positive")
     if args.selftest:
-        _selftest_eventbus_check()
-        print("EventBus scale check selftest passed")
+        _selftest()
+        print("Capacity microbench selftests passed")
         return 0
     if args.check and args.case != "eventbus":
         parser.error("--check requires --case eventbus")
     if args.conns is not None and args.conns < 1:
         parser.error("--conns must be positive")
 
-    repeats = args.repeats or (4 if args.full else 3)
+    repeats = args.repeats if args.repeats is not None else (4 if args.full else 3)
     conns = args.conns or TARGET_CONNS
     full = args.full
     fd_limit = limit_fds()
@@ -1056,7 +1277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"capacity microbench — python {platform.python_version()}, "
             f"loop={'uvloop' if has_uvloop() else 'asyncio'}, "
-            f"mode={'full' if full else 'quick'}, fd={fd_limit}, "
+            f"mode={'full' if full else 'quick'}, fd={fd_limit}, 每项尝试 {repeats} 次, "
             f"目标档 {conns}×{TARGET_FPS} 帧/s"
         )
 
@@ -1079,21 +1300,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         result.notes += wakeup_notes
         # quick 只跑目标档：单连接的「冷唤醒价」由 read 的第一档给（同一形态、口径一致），
         # 再跑一遍 1 连接会与它互相矛盾（进程已经被前面的档焐热了）。
-        levels = (conns,) if not full else (1, 10, 100, conns)
+        levels = (conns,) if not full else tuple(dict.fromkeys((1, 10, 100, conns)))
         scale, scale_notes = run_sync(
             _read_scale(levels, frames=30 if not full else 100, repeats=repeats)
         )
         result.readings += scale
         result.notes += scale_notes
         fixed, marginal = _fit_fixed_marginal(wakeup)
-        hot = result.by_key(f"scale:{conns}").us_per_event
+        target_read = result.by_key(f"scale:{conns}")
         result.notes.append(
-            f"最小二乘：每次唤醒固定 {fixed:.0f} µs + 每帧 {marginal:.1f} µs；"
-            f"{conns} 连接档每事件 {hot:.1f} µs ≈ 边际项"
+            f"单连接最小二乘：每次唤醒固定 {fixed:.0f} µs + 每帧 {marginal:.1f} µs"
+            "（各档采用合格轮次的 µs/读中位数）"
         )
         result.notes.append(
-            "⇒ 每事件成本随规模下降，是因为**固定项被摊薄**（进程变忙、唤醒变便宜），"
-            "不是批量解析：多连接档 reads/event ≈1，没有第二帧可以并进同一次读"
+            f"{conns} 连接档实测每事件 {target_read.us_per_event:.1f} µs，"
+            f"同轮 reads/event = {target_read.extra['reads_per_event']:.3f}"
         )
         result.notes.append(f"上游每帧 {len(SSE_FRAME)} B，{PACE_S * 1000:.0f} ms/帧")
         cases["read"] = result
@@ -1104,7 +1325,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if full or args.case == "eventbus":
             sizes.add(EVENTBUS_SCALE)
         levels = sorted(sizes)
-        eventbus = _case_eventbus(levels, 8000 if not full else 20000)
+        eventbus = _case_eventbus(levels, 8000 if not full else 20000, repeats)
         cases["eventbus"] = eventbus
         errors = _eventbus_scale_errors(eventbus, levels)
         if args.check and errors:
@@ -1113,7 +1334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             status = 1
 
     if "emit" in wanted:
-        cases["emit"] = _case_emit(50000 if not full else 200000)
+        cases["emit"] = _case_emit(50000 if not full else 200000, repeats)
 
     if "egress" in wanted:
         cases["egress"] = _case_egress(8000 if not full else 20000, repeats, 16)
