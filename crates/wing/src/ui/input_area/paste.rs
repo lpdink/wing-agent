@@ -5,7 +5,7 @@ use super::model;
 
 impl InputArea {
     /// Insert pasted text at the cursor. CR and CRLF become LF, and trailing
-    /// whitespace is trimmed.
+    /// whitespace is trimmed. tmux's default `paste-buffer` sends LF as CR.
     ///
     /// Large pastes (>2 lines or >200 chars) leave a *chip* standing for them
     /// — inserted at the cursor like any other text, so the draft keeps its
@@ -31,7 +31,8 @@ impl InputArea {
         }
     }
 
-    /// Insert text at the cursor, preserving it verbatim in the expanded draft.
+    /// Insert text verbatim at the cursor, including CR and trailing whitespace.
+    /// Text beyond the inline size or line budget is preserved in a paste chip.
     pub(crate) fn insert_literal(&mut self, text: &str) {
         let parts: Vec<&str> = text.split('\n').collect();
         let char_count = text.chars().count();
@@ -132,28 +133,22 @@ mod tests {
 
     #[test]
     fn paste_normalizes_line_endings_before_folding() {
-        for (raw, expected) in [
-            ("a\nb", "a\nb"),
-            ("a\rb", "a\nb"),
-            ("a\r\nb", "a\nb"),
-            ("a\r\nb\rc\nd", "a\nb\nc\nd"),
-            ("a\r\rb", "a\n\nb"),
-            ("a\r\n\r\nb", "a\n\nb"),
-            ("a\rb\r", "a\nb"),
-            ("a\rb\rc", "a\nb\nc"),
-            ("a\nb\nc", "a\nb\nc"),
-            ("a\r\nb\r\nc", "a\nb\nc"),
+        for (raw, display, submitted) in [
+            ("a\nb", "a\nb", "a\nb"),
+            ("a\rb", "a\nb", "a\nb"),
+            ("a\r\nb", "a\nb", "a\nb"),
+            ("a\r\nb\rc\nd", "[Pasted text #1 +3 lines]", "a\nb\nc\nd"),
+            ("a\r\rb", "[Pasted text #1 +2 lines]", "a\n\nb"),
+            ("a\r\n\r\nb", "[Pasted text #1 +2 lines]", "a\n\nb"),
+            ("a\rb\r", "a\nb", "a\nb"),
+            ("a\rb\rc", "[Pasted text #1 +2 lines]", "a\nb\nc"),
+            ("a\nb\nc", "[Pasted text #1 +2 lines]", "a\nb\nc"),
+            ("a\r\nb\r\nc", "[Pasted text #1 +2 lines]", "a\nb\nc"),
         ] {
             let mut input = InputArea::new("");
             input.insert_str(raw);
-            let breaks = expected.matches('\n').count();
-            let display = if breaks > 1 {
-                format!("[Pasted text #1 +{breaks} lines]")
-            } else {
-                expected.to_owned()
-            };
             assert_eq!(input.text(), display, "paste {raw:?}");
-            assert_eq!(input.submit_payload().text, expected, "paste {raw:?}");
+            assert_eq!(input.submit_payload().text, submitted, "paste {raw:?}");
         }
     }
 }
