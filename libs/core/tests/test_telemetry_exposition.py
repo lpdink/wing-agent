@@ -1,7 +1,8 @@
 from collections.abc import Iterator
 from math import inf, nan
+from unittest.mock import patch
 
-from wing.telemetry import Registry, render
+from wing.telemetry import Registry, exposition, render
 from wing.telemetry.registry import Collect
 
 
@@ -42,6 +43,86 @@ latency_seconds_count{side="local"} 4
 temperature -1.5
 """
     )
+
+
+def test_mixed_families_prometheus_text_golden():
+    reg = Registry()
+    counter = reg.counter("requests_total", "Requests", ("src", "dst"))
+    latency = reg.histogram(
+        "latency_seconds", "Latency", ("dst", "src"), buckets=(1, 2)
+    )
+    unlabelled = reg.histogram("queue_seconds", "Queue time", buckets=(0,))
+    reg.histogram("empty_seconds", "No observations", buckets=(1, 2))
+
+    label = '中}"\\\n文'
+    counter.inc(src=label, dst=label)
+    counter.inc(src="other", dst=label)
+    for value in (0.5, 2, 3):
+        latency.observe(value, src=label, dst=label)
+    unlabelled.observe(0)
+    unlabelled.observe(1)
+
+    assert (
+        reg.render()
+        == r"""# HELP wing_metrics_series_dropped_total Series dropped because the metric family reached its limit
+# TYPE wing_metrics_series_dropped_total counter
+# HELP wing_metrics_collector_errors_total Errors while collecting metric samples
+# TYPE wing_metrics_collector_errors_total counter
+# HELP requests_total Requests
+# TYPE requests_total counter
+requests_total{src="中}\"\\\n文",dst="中}\"\\\n文"} 1
+requests_total{src="other",dst="中}\"\\\n文"} 1
+# HELP latency_seconds Latency
+# TYPE latency_seconds histogram
+latency_seconds_bucket{dst="中}\"\\\n文",src="中}\"\\\n文",le="1"} 1
+latency_seconds_bucket{dst="中}\"\\\n文",src="中}\"\\\n文",le="2"} 2
+latency_seconds_bucket{dst="中}\"\\\n文",src="中}\"\\\n文",le="+Inf"} 3
+latency_seconds_sum{dst="中}\"\\\n文",src="中}\"\\\n文"} 5.5
+latency_seconds_count{dst="中}\"\\\n文",src="中}\"\\\n文"} 3
+# HELP queue_seconds Queue time
+# TYPE queue_seconds histogram
+queue_seconds_bucket{le="0"} 1
+queue_seconds_bucket{le="+Inf"} 2
+queue_seconds_sum 1
+queue_seconds_count 2
+# HELP empty_seconds No observations
+# TYPE empty_seconds histogram
+"""
+    )
+
+
+def test_scrapes_reuse_labels_and_format_only_populated_samples():
+    reg = Registry()
+    counter = reg.counter("requests_total", "Requests", ("src", "dst"))
+    latency = reg.histogram(
+        "latency_seconds", "Latency", ("dst", "src"), buckets=(1, 2)
+    )
+    unlabelled = reg.histogram("queue_seconds", "Queue time", buckets=(0,))
+    gauge = reg.gauge("sessions_live", "Live sessions", ("state",))
+    reg.histogram("empty_seconds", "No observations", buckets=(1, 2, 3))
+
+    for count in (1, 2):
+        counter.inc(src="x", dst="x")
+        latency.observe(1, src="x", dst="x")
+        unlabelled.observe(1)
+        gauge.set(count, state="idle")
+        with (
+            patch.object(reg, "_snapshots", wraps=reg._snapshots) as snapshots,
+            patch.object(exposition, "_labels", wraps=exposition._labels) as labels,
+            patch.object(exposition, "_pair", wraps=exposition._pair) as pairs,
+            patch.object(exposition, "_number", wraps=exposition._number) as numbers,
+        ):
+            text = reg.render()
+
+        snapshots.assert_called_once_with()
+        assert labels.call_count == 4
+        assert pairs.call_count == 3
+        assert numbers.call_count == 7
+        assert f'\nrequests_total{{src="x",dst="x"}} {count}\n' in text
+        assert f'\nlatency_seconds_bucket{{dst="x",src="x",le="1"}} {count}\n' in text
+        assert f'\nlatency_seconds_count{{dst="x",src="x"}} {count}\n' in text
+        assert f'\nqueue_seconds_bucket{{le="+Inf"}} {count}\n' in text
+        assert f'\nsessions_live{{state="idle"}} {count}\n' in text
 
 
 def test_callbacks_read_current_values_and_none_is_absent():

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import pytest
+from _metrics_helpers import scrape_metrics
 
 from wing_probe import Probe, ToolCall, Turn, Usage
 
@@ -61,3 +62,10 @@ async def test_tool_call_only_turn_reports_decode_tps(probe: Probe) -> None:
     assert tool_only.data["tokens_per_sec"] > 0, tool_only.data
     assert text_turn.data["completion_tokens"] == 5, text_turn.data
     assert text_turn.data["tokens_per_sec"] > 0, text_turn.data
+
+    scrape = await scrape_metrics(probe.driver_required.http)
+    labels = {"provider": "probe", "model": TPS_MODEL}
+    assert scrape.value(
+        "wing_llm_first_chunk_seconds_bucket", **labels, le="+Inf"
+    ) == len(metrics)
+    assert scrape.value("wing_llm_first_chunk_seconds_count", **labels) == len(metrics)
