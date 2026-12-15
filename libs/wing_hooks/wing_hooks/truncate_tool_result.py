@@ -1,7 +1,7 @@
 """truncate_tool_result hook — 截断过长的 tool result。
 
 超过 MAX_TRUNCATE_LENGTH (50000) 时，前后各保留 KEEP_HEAD_LENGTH (100)
-和 KEEP_TAIL_LENGTH (100) 字符，中间截断标记包含原始长度和临时文件路径。
+和 KEEP_TAIL_LENGTH (100) 字符，中间截断标记包含原始长度和溢写文件路径。
 原始完整结果写入持久化溢写文件（落盘语义与保留期见 `wing.common.spill`），
 agent 可通过 Read 工具查看。
 

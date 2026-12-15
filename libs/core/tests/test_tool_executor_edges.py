@@ -173,7 +173,8 @@ async def test_truncation_survives_unwritable_temp(_isolate_config, wing_warning
 
     assert "could not be saved to disk" in truncated
     assert any(
-        "Failed to save truncated tool result" in message for message in wing_warnings
+        "Failed to save truncated tool result to a spill file" in message
+        for message in wing_warnings
     )
 
 

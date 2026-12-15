@@ -14,9 +14,12 @@
 - **只删自己的**：``tmp`` 目录不是本模块独占的（测试、probe、别处都往里放东西），
   判据是「自己的前缀 + 自己的后缀 + ``S_ISREG``」——子目录、符号链接、别人的文件一个
   都不碰（``tmp`` 本身若是符号链接会跟进去，那是用户自己的选择）；
-- **年龄优先、总量兜底**：mtime 早于 :data:`RETENTION_DAYS` 天的先删（与
+- **年龄优先、总量兜底，且上限是硬限**：mtime 早于 :data:`RETENTION_DAYS` 天的先删（与
   ``wing.common.logger.RETENTION_DAYS`` 同一个数字），余下仍超 :data:`MAX_BYTES` 时
-  最老的先删；
+  最老的先删。**上限赢过年龄**——被撑爆时删的是「最老的」，它可能只有几小时龄，所以
+  **「7 天」是常态保留期而不是承诺**（有界性是这条策略的首要目标：宁可让一次 `Read`
+  404，也不让目录无界增长）。删不掉的路径仍占字节，上限照样要回，所以此时还会继续让位
+  直到回上限或没有可删的文件；
 - **清理从不抛**：删除失败只记 ``failures`` 并留一条 warning（后台清理不能因为它自己
   出错把网关拖垮，也不能失败得无声无息），``FileNotFoundError`` 视为成功（两个进程
   并发扫时对方先删了）；
@@ -45,7 +48,8 @@ SPILL_SUFFIX = ".txt"
 #: 保留期（天）：与 ``wing.common.logger.RETENTION_DAYS`` 同一个数字。
 RETENTION_DAYS = 7
 
-#: 目录总量硬上限（字节）：年龄闸之后的兜底。
+#: 溢写文件总量上限（字节）：年龄闸之后的硬限。只统计本模块自己的溢写文件——外人文件、
+#: 子目录、别的后缀一律不计入，所以它是「溢写文件有界」而不是「整个 tmp 目录有界」。
 MAX_BYTES = 256 * 1024 * 1024
 
 _SECONDS_PER_DAY = 86400.0
@@ -59,9 +63,9 @@ class SweepResult:
     scanned: int = 0
     #: 因超过保留期被删的文件数。
     expired: int = 0
-    #: 因总量超上限被逐出（最老的先删）的文件数。
+    #: 因总量超上限被逐出（最老的先删）的文件数——上限赢过年龄，详见 :func:`sweep_spills`。
     evicted: int = 0
-    #: 删掉的字节总数。
+    #: 不再占盘的字节总数（本进程删掉的 + 并发方已经删掉的）。
     removed_bytes: int = 0
     #: sweep 之后目录里还剩的溢写文件字节数。
     kept_bytes: int = 0
@@ -136,10 +140,14 @@ def sweep_spills(
     先删到回上限（先写的先没人用）；③ 只认自己的前缀 + 后缀 + 普通文件；④ 目录不存在 /
     不是目录 → noop，删不掉读不出 → 记 ``failures`` + warning。**任何 OSError 都不抛出**。
 
+    **上限赢过年龄**：② 不看被删文件的年龄，所以被撑爆时它会把只有几小时龄的溢写文件
+    也删掉（「7 天」是常态保留期，不是承诺）；删不掉的路径仍占字节，于是 ② 会继续让位
+    直到回上限或没有可删的文件。
+
     Args:
         wing_home: ``get_wing_home()`` 的返回值；清理的是它下面的 :func:`spill_dir`。
         retention_days: 保留期（天）；``<= 0`` 关闭年龄闸，只看总量上限。
-        max_bytes: 目录里溢写文件的字节上限。
+        max_bytes: 目录里溢写文件的字节上限（只算本模块自己的溢写文件）。
         now: 判定「过期」的基准时刻（epoch 秒）。缺省取当前时钟——给定时可做确定性
             断言，不必拿真时钟等 7 天。
     """
@@ -216,7 +224,7 @@ def sweep_spills(
         log.info(
             f"spill retention {tmp_dir}: removed {result.removed} of {scanned} "
             f"spill file(s) (expired={expired}, evicted={evicted}), "
-            f"{removed_bytes} bytes freed, {kept_bytes} bytes kept"
+            f"{removed_bytes} bytes no longer on disk, {kept_bytes} bytes kept"
         )
     if failures:
         log.warning(f"spill retention {tmp_dir}: {failures} path(s) could not be swept")

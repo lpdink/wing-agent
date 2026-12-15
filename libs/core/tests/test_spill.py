@@ -198,6 +198,23 @@ def test_sweep_evicts_oldest_spills_until_under_the_cap(tmp_path: Path) -> None:
     )
 
 
+def test_cap_pressure_evicts_even_a_fresh_spill(tmp_path: Path) -> None:
+    """上限赢过年龄：被撑爆时「最老的先删」不看年龄，几小时龄的也会被逐出。
+
+    这是有界的代价：``RETENTION_DAYS`` 是常态保留期、不是承诺（见 `sweep_spills`
+    的契约）——上限是硬限，超了就得让位，哪怕文件才写了 2 小时。
+    """
+    paths = [
+        _spill_file(tmp_path, f"wing_truncated_{name}.txt", age_days=age, size=100)
+        for name, age in (("2h", 2 / 24), ("1h", 1 / 24), ("5m", 5 / 1440))
+    ]
+
+    result = sweep_spills(tmp_path, max_bytes=250)
+
+    assert [path.exists() for path in paths] == [False, True, True]
+    assert (result.expired, result.evicted, result.kept_bytes) == (0, 1, 200)
+
+
 def test_sweep_leaves_the_dir_alone_when_exactly_at_the_cap(tmp_path: Path) -> None:
     """上限是「不超」，不是「小于」：恰好等于上限时一个都不删。"""
     paths = [
@@ -361,7 +378,8 @@ def test_concurrent_sweeps_converge_without_errors(tmp_path: Path) -> None:
     assert errors == []
     assert [path.is_file() for path in expired] == [False] * 10
     remaining = [path for path in fresh if path.is_file()]
-    assert 0 < len(remaining) <= 5  # 500 字节上限 / 每个 100 字节
+    assert remaining, "窗内的文件被连环清空了"
+    assert sum(path.stat().st_size for path in remaining) <= 500
 
 
 # ── 保留策略是常量（不是配置项） ──────────────────────────────

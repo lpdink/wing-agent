@@ -362,8 +362,8 @@ class ToolExecutor:
 def _maybe_truncate(result: str) -> str:
     """Truncate tool result if it exceeds configured threshold.
 
-    Full result is saved to a temp file so the agent can read it
-    back via the Read tool if needed.
+    Full result is spilled to a file (see ``wing.common.spill``) so the agent
+    can read it back via the Read tool if needed.
     """
     cfg = get_config().tool_result_truncate
     if cfg.max_length is None or cfg.max_length < 0:
@@ -377,7 +377,7 @@ def _maybe_truncate(result: str) -> str:
         full_path = write_spill(result, get_wing_home())
         file_note = f"full result saved to: {full_path}. Use Read tool to view it."
     except OSError:
-        log.warning("Failed to save truncated tool result to temp file")
+        log.warning("Failed to save truncated tool result to a spill file")
         file_note = "full result could not be saved to disk."
 
     return head_tail_marker(result, keep_head=keep, keep_tail=keep, note=file_note)
