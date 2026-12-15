@@ -4,7 +4,7 @@
 //! 三份门禁的规则表完全不同，但「怎么读真实 `src/**`」只有一份：白空格处理、测试模块
 //! 与测试专用文件的判定、行号映射这些约定如果各写一遍，修 bug 只会修到一半。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -202,59 +202,106 @@ pub fn production_of(
 // 三份门禁各自再写一遍的话，「整词」这类修正只会修到其中一处——它们**已经**行为不同过。
 
 /// 一条命中：文件内 1 起的行号 + 该行原文（已 trim）。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub line: usize,
     pub text: String,
 }
 
-/// `needle` 在 `text` 里的全部命中。
-///
-/// `whole_word` 开启时两侧都不能是标识符字符（`mycrate::app`、`crate::app_ui`、
-/// `CodeBlockKind::` 都不算命中那个针）；判定读**原文**两侧的字符 —— 白空格压缩只是为了
-/// 让跨行 / 跨空格的写法也能命中，若在压缩串上判左边界，`use std::fs` 压成
-/// `usestd::fs` 后 `use` 的 `e` 会被当成名字的一部分。
-///
-/// 形状型针（`stdin_proxy::install(`、`State::Blocked(BlockKind::`）不需要整词：
-/// 它们的记号本身就不像长名字的前缀。
-pub fn hits(text: &str, needle: &str, whole_word: bool) -> Vec<Hit> {
-    fn ident(ch: char) -> bool {
-        ch.is_alphanumeric() || ch == '_'
-    }
-    let squashed = Squashed::new(text);
-    let original: Vec<&str> = text.lines().collect();
-    let mut out: Vec<Hit> = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = squashed.text[from..].find(needle) {
-        let start = from + offset;
-        let end = start + needle.len();
-        let (first, line) = squashed.origin(start);
-        let (last, _) = squashed.origin(end - 1);
-        // ASCII 针：命中最后一个字符后面一个字节就是边界。
-        let head_ok = !whole_word || !needle.starts_with(ident) || !text[..first].ends_with(ident);
-        let tail_ok =
-            !whole_word || !needle.ends_with(ident) || !text[last + 1..].starts_with(ident);
-        if head_ok && tail_ok && !out.iter().any(|hit| hit.line == line) {
-            out.push(Hit {
-                line,
-                text: original.get(line - 1).unwrap_or(&"").trim().to_owned(),
-            });
-        }
-        from = start + 1;
-    }
-    out
+/// 预处理单份源码，供同一文件的多条规则复用行号映射。
+pub struct Scanner<'a> {
+    text: &'a str,
+    squashed: Squashed,
+    lines: Vec<&'a str>,
 }
 
-/// 逐文件命中（`source.text` 是那份文件要被扫描的正文）。
-pub fn hits_in(sources: &[Source], needle: &str, whole_word: bool) -> Vec<(String, Hit)> {
-    sources
-        .iter()
-        .flat_map(|source| {
-            hits(&source.text, needle, whole_word)
-                .into_iter()
-                .map(move |hit| (source.path.clone(), hit))
-        })
-        .collect()
+impl<'a> Scanner<'a> {
+    pub fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            squashed: Squashed::new(text),
+            lines: text.lines().collect(),
+        }
+    }
+
+    /// `needle` 在原文里的全部命中。
+    ///
+    /// `whole_word` 开启时两侧都不能是标识符字符（`mycrate::app`、`crate::app_ui`、
+    /// `CodeBlockKind::` 都不算命中那个针）；判定读**原文**两侧的字符 —— 白空格压缩只是为了
+    /// 让跨行 / 跨空格的写法也能命中，若在压缩串上判左边界，`use std::fs` 压成
+    /// `usestd::fs` 后 `use` 的 `e` 会被当成名字的一部分。
+    ///
+    /// 形状型针（`stdin_proxy::install(`、`State::Blocked(BlockKind::`）不需要整词：
+    /// 它们的记号本身就不像长名字的前缀。
+    pub fn hits(&self, needle: &str, whole_word: bool) -> Vec<Hit> {
+        fn ident(ch: char) -> bool {
+            ch.is_alphanumeric() || ch == '_'
+        }
+        let mut out: Vec<Hit> = Vec::new();
+        let mut from = 0;
+        while let Some(offset) = self.squashed.text[from..].find(needle) {
+            let start = from + offset;
+            let end = start + needle.len();
+            let (first, line) = self.squashed.origin(start);
+            let (last, _) = self.squashed.origin(end - 1);
+            // ASCII 针：命中最后一个字符后面一个字节就是边界。
+            let head_ok =
+                !whole_word || !needle.starts_with(ident) || !self.text[..first].ends_with(ident);
+            let tail_ok = !whole_word
+                || !needle.ends_with(ident)
+                || !self.text[last + 1..].starts_with(ident);
+            if head_ok && tail_ok && !out.iter().any(|hit| hit.line == line) {
+                out.push(Hit {
+                    line,
+                    text: self.lines.get(line - 1).unwrap_or(&"").trim().to_owned(),
+                });
+            }
+            from = start + 1;
+        }
+        out
+    }
+}
+
+/// 单次匹配，适用于函数体和合成样例。
+pub fn hits(text: &str, needle: &str, whole_word: bool) -> Vec<Hit> {
+    Scanner::new(text).hits(needle, whole_word)
+}
+
+/// 按登记的 needle 保存命中，每条结果保留输入文件与文件内行号顺序。
+pub struct BatchHits<'a> {
+    by_needle: BTreeMap<&'a str, Vec<(String, Hit)>>,
+}
+
+impl<'a> BatchHits<'a> {
+    pub fn new(
+        sources: &[Source],
+        needles: impl IntoIterator<Item = &'a str>,
+        whole_word: bool,
+    ) -> Self {
+        let mut by_needle: BTreeMap<_, Vec<_>> = needles
+            .into_iter()
+            .map(|needle| (needle, Vec::new()))
+            .collect();
+        for source in sources {
+            let scanner = Scanner::new(&source.text);
+            for (needle, found) in &mut by_needle {
+                found.extend(
+                    scanner
+                        .hits(needle, whole_word)
+                        .into_iter()
+                        .map(|hit| (source.path.clone(), hit)),
+                );
+            }
+        }
+        Self { by_needle }
+    }
+
+    /// 已登记但零命中时返回空切片，未登记表示门禁配置出错。
+    pub fn get(&self, needle: &str) -> &[(String, Hit)] {
+        self.by_needle
+            .get(needle)
+            .unwrap_or_else(|| panic!("unregistered guard needle: `{needle}`"))
+    }
 }
 
 /// 命中清单 → 失败报告里的逐行清单（`\n  app/mod.rs:12  <原文>`）。
