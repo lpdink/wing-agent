@@ -73,6 +73,9 @@ async def handle_ws(ws: WebSocket) -> None:
     # 约束也不做预检，这条判据就是唯一的来源门槛；被拒的来源不该先占掉一个
     # client_id（?client_id= 先来先得，占住就是让合法客户端等它断开）。
     if not origin_allowed(ws.headers, allowed_origins=server.cors_origins):
+        # 服务端留痕：浏览器侧只看得到一个失败的握手（4003 是给非浏览器客户端
+        # 与测试的），没有这行日志「为什么连不上」就只能靠猜。
+        log.warning(f"Rejected WS handshake: origin={ws.headers.get('origin')!r}")
         await ws.close(code=4003, reason="Origin forbidden")
         return
 

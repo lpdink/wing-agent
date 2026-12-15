@@ -8,7 +8,7 @@ hub 共用的唯一判据——无 ``Origin`` 放、``gateway.cors.origins`` 里
 放、loopback 放、同 ``host:port`` 放，其余在 **accept 之前**以 4003 拒。
 
 用**真** ``GatewayServer`` + tmp WING_HOME（真 ``load_config``），所以这里钉的是装配
-后的真实行为（含「被拒的来源连终端都不用建」）。
+后的真实行为（被拒的来源不建 viewer、不 attach 终端）。
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 
-from wing.config import reset_config
+from wing.config import load_config, reset_config
 
 #: 合法配置 + 一个显式配置的外部来源（loopback 之外）。
 BASE_YAML = """\
@@ -227,6 +227,31 @@ def test_rejected_origin_does_not_claim_client_id(client: TestClient) -> None:
 
     with client.websocket_connect("/ws?client_id=free-id") as ws:
         assert ws.receive_json()["client_id"] == "free-id"
+
+
+def test_origin_list_is_a_boot_snapshot(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``gateway.cors.origins`` 是 restart 域：换了配置单例，WS 的判决**不变**。
+
+    ``/api/system/reload`` 走 ``load_config(reload=True)`` 换掉单例；HTTP 的 CORS 中间件
+    在 app 装配时就固定了，WS 的来源闸必须看同一份启动期快照——否则「改清单 + 热重载」
+    之后 WS 按新清单判、HTTP 仍按旧清单，两边分叉。
+    """
+    added = "https://added.example.com"
+    rewritten = BASE_YAML.replace(
+        f'origins: ["{CONFIGURED_ORIGIN}"]', f'origins: ["{added}"]'
+    )
+    (tmp_path / "core" / "config.yaml").write_text(rewritten, encoding="utf-8")
+    reset_config()  # 等价于 /api/system/reload：换掉配置单例
+    assert load_config().gateway.cors.origins == [added]
+
+    # HTTP 面：没有 ACAO（中间件是装配期那一份）
+    health = client.get("/api/health", headers={"Origin": added})
+    assert _allow_origin(health) is None
+    # WS 面：同样不放行新来源，也不因换单例丢掉旧来源
+    _assert_rejected(client, "ws", {"Origin": added})
+    _assert_allowed(client, "ws", {"Origin": CONFIGURED_ORIGIN})
 
 
 def test_loopback_origin_stays_allowed_when_bound_elsewhere(

@@ -25,6 +25,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 from starlette.websockets import WebSocketState
 
+from wing.common.logger import log
 from wing.common.utils import validate_session_id
 from wing.gateway.auth import ROLE_TOOL_RUNTIME, extract_key_from_ws
 from wing.gateway.cors import origin_allowed
@@ -174,6 +175,7 @@ async def handle_terminal_ws(ws: WebSocket) -> None:
             await ws.close(4001, "Unauthorized")
             return
     if not origin_allowed(ws.headers, allowed_origins=server.cors_origins):
+        log.warning(f"Rejected WS handshake: origin={ws.headers.get('origin')!r}")
         await ws.close(4003, "Origin forbidden")
         return
 

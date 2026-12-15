@@ -372,9 +372,10 @@ async def proxy_ws(ws: WebSocket) -> None:
             status = 401 if role is None else 403
             await ws.send_denial_response(error_response(status))
             return
-    # 来源闸：与远端网关同一个判据。转发时机把浏览器的 Origin 与 Host 配对原样
-    # 送上去，远端会再判一次；这一层挡的是「别为一个注定被拒的来源先开一条 SSH
-    # 隧道 + 一个上游握手」。
+    # 来源闸：与远端网关共用同一个判据函数，但读的是 **hub 自己** 的
+    # `gateway.cors.origins`——经 hub 接入的浏览器的来源要在 hub 侧登记（HTTP 代理面
+    # 同理）。远端网关转发时会拿它自己的清单再判一次；这一层挡的是「别为一个注定被拒
+    # 的来源先开一条 SSH 隧道 + 一个上游握手」。
     if not origin_allowed(ws.headers, allowed_origins=server.cors_origins):
         await ws.send_denial_response(error_response(403, "Origin forbidden"))
         return

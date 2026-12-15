@@ -101,8 +101,12 @@ def origin_allowed(
     （``allow_origin_regex=LOOPBACK_ORIGIN_REGEX if bound_loopback else None``——绑
     ``0.0.0.0`` 时 HTTP 面不对 loopback 来源回声）；这里**不接** ``bound_loopback``，
     rule 4 无条件放，与抽出前 ``terminal/routes.py`` 的 ``_allowed_origin`` 逐字一致。
-    收紧它会改掉今天 ``/ws/term`` 在非 loopback 绑定下的放通面——那是 CORS 的另一篇
-    议题。``tests/test_gateway_ws_origin.py`` 里 ``host="0.0.0.0"`` 那条用例钉住它。
+    这不是「保留旧行为」那么被动：三处 WS 端点共用这一个函数，就得是同一个判决——
+    ``/ws`` 此前没有判据，这里取与 ``/ws/term`` 一致的无条件 loopback（否则本机页面
+    开得了终端却开不了 ``/ws``）；要收的话是三处一起收，且得连 HTTP 面的
+    ``bound_loopback`` 姿态一起谈（CORS 的另一篇议题）。
+    ``tests/test_gateway_ws_origin.py`` 里 ``host="0.0.0.0"`` 那条用例把「HTTP 关 /
+    WS 开」写成了断言。
 
     这不是 DNS-rebinding 防御：rebinding 页面发的 ``Origin`` 与 ``Host`` 配对一致，
     rule 5 分辨不出来。终端 / 工具权限来自网关鉴权或部署边缘的访问控制，从不来自
