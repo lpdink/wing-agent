@@ -353,6 +353,8 @@ class WakeStore:
 
         调用方已拒绝自指。防环依据持久图，含 ask-only 及本进程 stalled 的 active
         会话订阅；后者在重启后仍可投递。静息判据使用 :meth:`active_done_edges`。
+
+        沿用登记的空图语义：数据库读失败也返回空结果，防环会放行，闭环可能落库。
         """
         # UNION 只按会话 ID 去重，使已有环收敛。
         # CROSS JOIN 让 SQLite 从当前可达节点走 source 索引查出边。

@@ -239,6 +239,8 @@ class TestWouldCloseCycle:
                 target_session_id="unrelated-parent",
             )
 
+        # 1,000 条无关边足以让全图扫描的步数增长超过一个数量级。
+        # 四倍上界留出 SQLite 版本间的指令差异，同时能检出该退化。
         assert 0 < query_steps() <= 4 * before
 
 
