@@ -334,8 +334,9 @@ class TestBackgroundTaskFailure:
             logger.setLevel(previous_level)
 
         record = next(
-            r for r in records if "Background compact failed" in r.getMessage()
+            (r for r in records if "Background compact failed" in r.getMessage()), None
         )
+        assert record is not None, [r.getMessage() for r in records]
         assert "RuntimeError" in record.getMessage()
         assert record.exc_info is not None
 

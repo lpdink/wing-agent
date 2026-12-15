@@ -290,12 +290,17 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         elapsed = time.monotonic() - t0
         log.info("[DONE] openai_compat sync call")
 
-        choice = data["choices"][0]
-        message = choice["message"]
-        # 上游不保证每个字段都在：`id` 缺（部分 OpenAI 兼容网关）或整个 `function`
-        # 缺，裸取就是一次 KeyError 把这轮响应整份丢掉。流式路径早就按「缺就是空串」
-        # 兜（`tc.get("id")` + `PendingCall` 的默认值 + `parse_tool_args` 收坏 JSON），
-        # 这里对齐同一条判据——非流式只有压缩在用，炸了就是一次压缩白烧。
+        choices = data.get("choices") or []
+        if not choices:
+            # 流式路径逐帧容忍空 choices（跳过该帧）；非流式只有一份响应，没有
+            # choices 就没有 message——抛一条可读的错，而不是 IndexError。
+            raise RuntimeError(
+                f"openai_compat response has no choices (request_id={request_id})"
+            )
+        choice = choices[0]
+        message = choice.get("message") or {}
+        # 上游不保证每个字段都在：`id` / `function` 可缺。流式路径按「缺就是空串」兜
+        # （`tc.get("id")` + `PendingCall` 默认值 + `parse_tool_args`），非流式对齐。
         tool_calls = [
             ToolCall(
                 id=tc.get("id") or "",

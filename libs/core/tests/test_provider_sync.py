@@ -179,19 +179,36 @@ class TestAnthropicSync:
 
     @pytest.mark.asyncio
     async def test_a_tool_use_without_an_id_does_not_crash_the_parse(self):
-        """`tool_use` 缺 `id` / `name` 时折成空串（与 OpenAI 非流式同一条判据）。"""
+        """`tool_use` 缺 `id` / `name` / `input` 时折成空串与空对象（与 OpenAI 同判据）。"""
         provider = _provider(AnthropicProvider)
         payload = {
-            "content": [{"type": "tool_use", "input": {"cmd": "ls"}}],
+            "content": [
+                {"type": "tool_use", "input": {"cmd": "ls"}},
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": None},
+            ],
             "usage": {"input_tokens": 1, "output_tokens": 1},
         }
         await _install(provider, _FakeResponse(payload))
 
         items = await _sync_items(provider._generate_sync({}, "claude-x"))
-        (call,) = items[0].tool_calls or []
-        assert (call.id, call.name, call.arguments) == ("", "", {"cmd": "ls"})
-        (block,) = items[0].content_blocks or []
-        assert (block.id, block.name) == ("", "")
+        missing, nulled = items[0].tool_calls or []
+        assert (missing.id, missing.name, missing.arguments) == ("", "", {"cmd": "ls"})
+        assert (nulled.id, nulled.name, nulled.arguments) == (
+            "toolu_1",
+            "Read",
+            {},
+        )
+        blocks = items[0].content_blocks or []
+        assert (blocks[0].id, blocks[0].name, blocks[0].input) == (
+            "",
+            "",
+            {"cmd": "ls"},
+        )
+        assert (blocks[1].id, blocks[1].name, blocks[1].input) == (
+            "toolu_1",
+            "Read",
+            {},
+        )
 
     @pytest.mark.asyncio
     async def test_zero_info_blocks_dropped(self):
@@ -393,7 +410,7 @@ class TestOpenAISync:
 
     @pytest.mark.asyncio
     async def test_a_tool_call_without_an_id_does_not_crash_the_parse(self):
-        """上游不保证带 ``id``：缺字段走与流式同一条容错判据（空串），不抛 KeyError。"""
+        """上游不保证带 ``id`` / ``function`` / ``arguments``：缺字段折成空串（与流式同判据）。"""
         provider = _provider(OpenAICompatProvider)
         payload = {
             "choices": [
@@ -401,7 +418,9 @@ class TestOpenAISync:
                     "message": {
                         "content": None,
                         "tool_calls": [
-                            {"function": {"name": "Bash", "arguments": '{"cmd":"ls"}'}}
+                            {"function": {"name": "Bash", "arguments": '{"cmd":"ls"}'}},
+                            {"id": "call_1"},
+                            {"function": {"arguments": None}},
                         ],
                     },
                     "finish_reason": "tool_calls",
@@ -411,8 +430,33 @@ class TestOpenAISync:
         await _install(provider, _FakeResponse(payload))
 
         items = await _sync_items(provider._generate_sync({}, "gpt-x"))
-        (call,) = items[0].tool_calls or []
-        assert (call.id, call.name, call.arguments) == ("", "Bash", {"cmd": "ls"})
+        missing_id, missing_function, nulled_args = items[0].tool_calls or []
+        assert (
+            missing_id.id,
+            missing_id.name,
+            missing_id.arguments,
+        ) == ("", "Bash", {"cmd": "ls"})
+        assert (
+            missing_function.id,
+            missing_function.name,
+            missing_function.arguments,
+            missing_function.arguments_error,
+        ) == ("call_1", "", {}, None)
+        assert (
+            nulled_args.id,
+            nulled_args.name,
+            nulled_args.arguments,
+            nulled_args.arguments_error,
+        ) == ("", "", {}, None)
+
+    @pytest.mark.asyncio
+    async def test_a_response_without_choices_names_itself_in_the_error(self):
+        """200 + 空 choices 不再裸取 `choices[0]`：错误信息指出是上游没给 choices。"""
+        provider = _provider(OpenAICompatProvider)
+        await _install(provider, _FakeResponse({"error": {"message": "rate limited"}}))
+
+        with pytest.raises(RuntimeError, match="no choices"):
+            await _sync_items(provider._generate_sync({}, "gpt-x"))
 
     @pytest.mark.asyncio
     async def test_http_error_carries_body(self):
