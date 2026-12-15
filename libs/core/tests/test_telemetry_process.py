@@ -115,10 +115,16 @@ class _FakeLimits:
         self.set_calls: list[tuple[int, int]] = []
         self.get_error: Exception | None = None
         self.set_error: Exception | None = None
+        self.reads = 0
+        #: 第 N 次（1-based）读开始失败：`raise_nofile` 回读效值那条路径用。
+        self.fail_reads_from: int | None = None
 
     def getrlimit(self, _which: int) -> tuple[int, int]:
+        self.reads += 1
         if self.get_error is not None:
             raise self.get_error
+        if self.fail_reads_from is not None and self.reads >= self.fail_reads_from:
+            raise OSError("resource unavailable")
         return self.soft, self.hard
 
     def setrlimit(self, _which: int, values: tuple[int, int]) -> None:
@@ -177,6 +183,12 @@ def test_raise_nofile_caps_at_hard_and_never_raises(monkeypatch):
     limits.get_error = OSError("resource unavailable")
     limits.install(monkeypatch)
     assert process.raise_nofile() is None
+
+    # setrlimit 成功、回读失败：同样不抛，按设进去的值报（target <= hard）。
+    limits = _FakeLimits(256, infinity)
+    limits.fail_reads_from = 2
+    limits.install(monkeypatch)
+    assert process.raise_nofile() == (process.NOFILE_FLOOR, infinity)
 
 
 def test_error_vocabulary_filters_unknown_pairs(monkeypatch, caplog):

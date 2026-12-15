@@ -129,6 +129,10 @@ def raise_nofile(target: int) -> tuple[int, int]:
     1000 会话（1000 条 WS + 1000 条上游连接）在默认软限 256 上会秒 ``EMFILE``，
     而 ``EMFILE`` 出现在窗口中途时产出的是一张「好看的空表」。因此调用方必须在
     **起任何子进程之前**抬限；抬不到目标即抛（子进程继承父进程的软限，晚抬没用）。
+
+    与 ``wing.telemetry.process.raise_nofile``（网关启动时抬的那个）**语义不同、
+    不要合并**：那个永不抛、无限软限有意降到有限地板（保住 ``wing_process_max_fds``
+    gauge）；这里的「抬不到就抛」正是本工具不许产出漂亮空表的那条契约。
     """
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft >= target:

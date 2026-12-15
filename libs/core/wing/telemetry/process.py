@@ -1,4 +1,7 @@
-"""Best-effort process and host readings on Linux and macOS."""
+"""Best-effort process and host readings on Linux and macOS.
+
+也包含进程级的一处**写**：网关启动时给自己抬 fd 软限（`raise_nofile`）。
+"""
 
 from __future__ import annotations
 
@@ -47,6 +50,9 @@ def max_fds() -> int | None:
 #: 网关给进程自己的 fd 地板。依据见 ``scripts/capacity/proc.py`` 的 ``nofile_target``
 #: （每会话 4 个 fd + 256 固定余量）：默认容量梯级顶端（100 会话）要 656，
 #: 2000 会话档要 8256 —— 16384 一次盖住。
+#:
+#: 它同时是**上限**：真出现 >16384 个并发 fd 的场景（``nofile_target`` 本身没有上限）
+#: 会撞回 EMFILE —— 那时抬这个常量，现场的线索是启动那行 INFO 里的 ``floor=``。
 NOFILE_FLOOR = 16384
 
 
@@ -87,7 +93,11 @@ def raise_nofile(floor: int = NOFILE_FLOOR) -> tuple[int, int] | None:
     except (OSError, ValueError):
         # 原样返回：无限就是 RLIM_INFINITY 那个大数，format_limit 认得它（不要折成 0）
         return int(soft), int(hard)
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        # 回读失败也算「永不抛」：setrlimit 已经成功了，按我们设的值报（target <= hard）。
+        return target, int(hard)
     return int(soft), int(hard)
 
 

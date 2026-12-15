@@ -210,6 +210,8 @@ class TestBootConfig:
         monkeypatch.setattr(sys, "argv", ["wing-gateway"])
         from wing.gateway import cli
 
+        # 别让 in-process 的 main() 真改进程的 RLIMIT_NOFILE（pytest 进程全局状态）。
+        monkeypatch.setattr(cli, "raise_nofile", lambda: (16384, 16384))
         monkeypatch.setattr(
             cli.GatewayServer,
             "start",
@@ -819,6 +821,8 @@ class TestCliDegradedBanner:
         monkeypatch.setattr(sys, "argv", ["wing-gateway"])
         from wing.gateway import cli
 
+        # 别让 in-process 的 main() 真改进程的 RLIMIT_NOFILE（pytest 进程全局状态）。
+        monkeypatch.setattr(cli, "raise_nofile", lambda: (16384, 16384))
         monkeypatch.setattr(
             cli.GatewayServer,
             "start",
