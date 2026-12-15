@@ -82,9 +82,9 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
     """一轮里把 Read 的分段 / 编码 / 二进制 / 错误面全走一遍。
 
     WHEN workspace 预置文本、BOM、latin-1、图片字节、无扩展名二进制、空文件、目录与
-    权限被拒的文件，剧本一次发出十余个 Read 调用
-    THEN 每个回执的头部与正文都对上结构化事实：分段区间 / 总行数 / 编码 / 截断标记 /
-    越界文案；二进制两条分支（图片指引 / unknown）与三种错误原因串各自成立。
+    权限被拒的文件，剧本一次发出十余个 Read 调用，另读一个设备文件
+    THEN 每个文本回执都对上分段区间、总行数、编码和截断标记；越界、二进制、缺文件、
+    目录、非常规文件和打开期权限被拒均有对应回执。
     """
     probe.register(
         READ_MODEL,
@@ -145,7 +145,7 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
     await session.chat("read everything")
 
     root = str(probe.workspace)
-    # ── 错误面：缺文件 / 目录 / 打开期权限被拒 ──
+    # ── 错误面：缺文件 / 目录 / 非常规文件 / 打开期权限被拒 ──
     assert _error(session, "read_missing") == (
         f"read_file: {root}/missing.txt: No such file"
     )

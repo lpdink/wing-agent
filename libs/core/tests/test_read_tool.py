@@ -86,22 +86,30 @@ class TestReadBasic:
             "\nlinked"
         )
 
-    @pytest.mark.skipif(os.name != "posix", reason="uses a POSIX device file")
+    @pytest.mark.skipif(os.name != "posix", reason="uses a POSIX FIFO")
     @pytest.mark.asyncio
-    async def test_read_rechecks_type_after_open(
+    async def test_read_rejects_fifo_replacement_without_blocking(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         p = tmp_path / "text.txt"
         p.write_text("original\n", encoding="utf-8")
-        link = tmp_path / "device"
-        link.symlink_to(os.devnull)
+        fifo = tmp_path / "fifo"
+        os.mkfifo(fifo)
         real_open = open
+        real_os_open = os.open
 
-        def replace_before_open(*args, **kwargs):
-            os.replace(link, p)
-            return real_open(*args, **kwargs)
+        def replace_before_open(path, mode, *, opener):
+            assert opener is not None
+            os.replace(fifo, p)
+            return real_open(path, mode, opener=opener)
+
+        def require_nonblocking(path, flags, *args, **kwargs):
+            if path == str(p):
+                assert flags & os.O_NONBLOCK
+            return real_os_open(path, flags, *args, **kwargs)
 
         monkeypatch.setattr(read_module, "open", replace_before_open, raising=False)
+        monkeypatch.setattr(read_module.os, "open", require_nonblocking)
         with pytest.raises(
             ToolError, match=f"^read_file: {re.escape(str(p))}: Not a regular file$"
         ):
