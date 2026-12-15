@@ -2359,14 +2359,7 @@ mod tests {
             view.push(ChatCell::AssistantMessage(paragraph.clone()));
         }
         let cells = view.len();
-        let bytes = view
-            .cells
-            .iter()
-            .map(|c| match c.cell() {
-                ChatCell::AssistantMessage(text) => text.len(),
-                _ => 0,
-            })
-            .sum::<usize>();
+        let bytes = cells * paragraph.len();
         let started = std::time::Instant::now();
         let hits = view.find_hits("lazy dog");
         println!(

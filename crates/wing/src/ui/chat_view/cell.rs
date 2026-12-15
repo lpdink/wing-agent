@@ -525,6 +525,18 @@ mod tests {
             searchable(&ChatCell::Ask(AskMessage::new(panel))),
             "Proceed?\nHeader\nYes\ngo ahead\nYes"
         );
+        // 还没回答的卡片没有 answer 那一段。
+        let open = AskPanel::new(
+            "ask-2".into(),
+            vec![AskQuestion {
+                id: "q".into(),
+                header: String::new(),
+                question: "Open?".into(),
+                multi_select: false,
+                options: Vec::new(),
+            }],
+        );
+        assert_eq!(searchable(&ChatCell::Ask(AskMessage::new(open))), "Open?");
 
         // 空段不落进 `out`（不留空行）。
         assert!(searchable(&ChatCell::AssistantMessage(String::new())).is_empty());
@@ -554,9 +566,18 @@ mod tests {
     #[test]
     fn notice_kind_labels_the_cell_for_the_notice_line() {
         use crate::shared::panels::ask::AskPanel;
+        use crate::shared::panels::picker::ModelPanel;
         use std::borrow::Cow;
 
         assert_eq!(ChatCell::UserMessage("u".into()).notice_kind(), "user");
+        assert_eq!(
+            ChatCell::PendingUserMessage("u".into()).notice_kind(),
+            "pending"
+        );
+        assert_eq!(
+            ChatCell::ModelPicker(ModelPanel::new(Vec::new(), None)).notice_kind(),
+            "model"
+        );
         assert_eq!(
             ChatCell::DiscardedUserMessage("u".into()).notice_kind(),
             "discarded"
