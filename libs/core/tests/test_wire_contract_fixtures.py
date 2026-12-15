@@ -496,10 +496,11 @@ def session_status_payload() -> dict[str, str]:
     数据源替身只给 `require_session` 要查的那**一个**会话对象（4 个属性）——
     路由自己不做任何投影，所以响应形状就是 `SessionStatusResponse` 的序列化。
 
-    **每个字段都取非默认值**：Rust 镜像里 `status` / `last_turn_*` 三个字段都带
-    `#[serde(default)]`，Python 侧改名 / 改类型会让它们静默落回缺省值（`""` / `None`）
-    而测试全绿——一个全默认值的样本挡不住这件事。`last_turn_end` 用 naive 本地 ISO
-    字面量（仓库 wire 口径，与 `created_at` / `last_interaction` 同款），全 ASCII。
+    **每个字段都取非默认值**：`last_turn_*` 带 `#[serde(default)]`（缺省 = `None`
+    语义合法），Python 侧改名 / 改类型会让它们静默落回 `None` 而测试全绿——全默认的
+    样本挡不住这件事；`status` 在两端都是**必填**（改名 / 改类型在解码处就红）。
+    `last_turn_end` 用 naive 本地 ISO 字面量（仓库 wire 口径，与 `created_at` /
+    `last_interaction` 同款），全 ASCII。
     """
     session = SimpleNamespace(
         session_id=_SESSION,
