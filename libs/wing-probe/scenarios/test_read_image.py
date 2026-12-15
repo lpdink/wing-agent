@@ -1,11 +1,11 @@
 """read-image 链路 probe 场景。
 
-覆盖 14 条：正向读图（默认 followup）/ inline 形态 / 能力门禁 / 换模型降级（红线）/
+覆盖 15 条：正向读图（默认 followup）/ inline 形态 / 能力门禁 / 换模型降级（红线）/
 高水位量子驱逐（红线）/ 压缩剥离（红线）/ fork 后媒体可用 /
 provider `image_max_bytes` 请求期降级 / `images.max_bytes` 读时拒绝（注入覆盖）/
-字节缺失降级（UNAVAILABLE 占位）/ 默认上限读时拒绝（不注入覆盖）/
-计数驱逐默认关闭（红线，不注入覆盖）/ `max_images=0` 同为关闭（红线）/
-字节兜底保留（红线，计数关闭下仍驱逐）。
+`images.max_edge` 长边超限读时拒绝（注入覆盖）/ 字节缺失降级（UNAVAILABLE 占位）/
+默认上限读时拒绝（不注入覆盖）/ 计数驱逐默认关闭（红线，不注入覆盖）/
+`max_images=0` 同为关闭（红线）/ 字节兜底保留（红线，计数关闭下仍驱逐）。
 
 断言只锚定四个取证面：**事件时间线**（WS 事件 data）、**假 Provider 请求留档**
 （`probe.context` / `probe.request`）、**history.jsonl**（独立解析）、**文件系统**
@@ -103,6 +103,16 @@ BYTE_BACKSTOP_IMAGES: dict[str, Any] = {
 #: 单图字节上限场景的旋钮值：64×64 的 `png()` 输出 197 B —— 超过 cap 且两端都
 #: < 1 KiB（`format_size` 走 "N bytes" 字面形态，断言不依赖 KB 舍入）。
 IMAGE_BYTES_CAP = 100
+
+#: 默认字节上限（`images.max_bytes` 4.5 MiB / 4_718_592 B）——长边场景用它证明
+#: "只有长边越线，字节没越线"（否则拒的是字节闸门，不是这条场景要钉的那道）。
+DEFAULT_MAX_BYTES = 4_718_592
+
+#: 长边上限场景的旋钮值（与配置默认同值）：事故那张整页截图的形状 860x10514 ——
+#: 长边越线、字节（约 135 KB）远在 `max_bytes` 4.5 MiB 之内。
+IMAGE_EDGE_CAP = 8000
+IMAGE_TALL_WIDTH = 860
+IMAGE_TALL_HEIGHT = 10514
 
 #: 默认上限场景的文件尺寸：5 MiB —— 超过默认 `images.max_bytes`（4.5 MiB /
 #: 4_718_592 B）且人类可读形态可区分（"5.0 MB exceeds the 4.5 MB per-image limit"）。
@@ -754,6 +764,58 @@ async def test_images_max_bytes_refuses_read_without_writing(probe: Probe) -> No
         in message
     ), message
     assert "images.max_bytes" in message, message
+    assert call_event.data["tool_media"] == [], call_event.data
+
+    # 拒绝发生在入库之前：本会话的媒体目录整个不存在（零写入）。
+    assert not session_media_dir(probe, session.session_id).exists()
+
+    # 请求里也没有 image part / 占位（工具没产出引用，请求链上无任何媒体）。
+    for entry in probe.requests_for(VISION_MODEL):
+        body = json.dumps(entry.body)
+        assert "image_url" not in body, entry.describe()
+        for placeholder in PLACEHOLDERS:
+            assert placeholder not in body, (entry.describe(), placeholder)
+
+
+# ── 场景 10b：images.max_edge（长边超限读时拒绝 + 零写入） ──────────
+
+
+@pytest.mark.probe_env(models=[VISION_SPEC], images={"max_edge": IMAGE_EDGE_CAP})
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_images_max_edge_refuses_read_without_writing(probe: Probe) -> None:
+    """`images.max_edge`：长图在工具层被拒（字节远在 `max_bytes` 之内）；媒体目录零写入。
+
+    事故形状：860x10514 的整页截图（PNG 约 135 KB，**远低于** 4.5 MiB 字节上限）——
+    字节闸门放行、长边闸门拒绝；拒绝发生在入库之前，请求链上不出现 image part。
+    """
+    data = png(IMAGE_TALL_WIDTH, IMAGE_TALL_HEIGHT)
+    assert len(data) < DEFAULT_MAX_BYTES, len(data)  # 只有长边越线，字节没越线
+    write_image(probe, "tall.png", data)
+
+    probe.register(
+        VISION_MODEL,
+        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "tall.png"})]),
+        Turn.of(text="understood"),
+    )
+    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    result = await session.chat("look")
+    assert result.data["subtype"] == "success", result.data
+
+    call_events = session.watch.events(
+        "tool_call_result", where={"tool_name": "ReadImage"}
+    )
+    assert len(call_events) == 1, [event.index for event in call_events]
+    call_event = call_events[0]
+    assert call_event.data["tool_success"] is False, call_event.data
+    message = call_event.data["tool_result"]
+    # 文案把"实际尺寸 / 上限 / 配置键"都点名（模型据此知道自己该缩到多大）。
+    assert (
+        f"{IMAGE_TALL_WIDTH}x{IMAGE_TALL_HEIGHT} px — the long edge exceeds the "
+        f"{IMAGE_EDGE_CAP} px per-image limit" in message
+    ), message
+    assert "images.max_edge" in message, message
+    assert "sips -Z 1568" in message, message
     assert call_event.data["tool_media"] == [], call_event.data
 
     # 拒绝发生在入库之前：本会话的媒体目录整个不存在（零写入）。

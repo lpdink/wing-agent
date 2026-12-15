@@ -688,6 +688,19 @@ class ImagesConfig(BaseModel):
         default=4_718_592,
         gt=0,
     )
+    max_edge: int = S(
+        doc="单图长边像素上限（默认 8000）",
+        notes=(
+            "两个入口同口径：ReadImage 读时拒绝 + 降采样提示；上传端点"
+            "（POST /api/session/media）超限即 400。\n"
+            "8000 是 Anthropic 视觉文档写明的硬上限（长边超过即被拒）；长图"
+            '（整页截图，如 860x10514）会一次性把会话打进"每个请求都被服务端'
+            '拒成空响应"的状态，而 wing 的重试阶梯试不出差别。'
+        ),
+        apply=ApplyScope.HOT,
+        default=8000,
+        gt=0,
+    )
     max_images: int = S(
         doc="计数高水位（≤0 = 关闭计数驱逐）",
         notes=(

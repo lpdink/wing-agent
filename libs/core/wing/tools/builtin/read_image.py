@@ -10,6 +10,10 @@ history、从不进工具文本——模型在请求期按引用"看到"图片�
   时直接拒绝，不 stat、不读字节、不写媒体——"拒绝不产生副作用"；
 - **失败一律 ``ToolError``**：错误文案回灌给模型（tool_success=false），面向
   "下一步怎么做"（换模型 / 转换格式 / 降采样），不是异常逃逸。
+
+单图两道闸门（字节 ``images.max_bytes`` + 长边 ``images.max_edge``）都在
+``media.write`` 之前：越界图片一旦入链就跟着**每一个**后续请求，上游会把它拒成
+空响应（重试阶梯试不出一张静态图片的差别），所以只能在这里挡。
 """
 
 from __future__ import annotations
@@ -118,6 +122,13 @@ async def read_image(path: str, ctx: ToolContext) -> ToolOutput:
         )
     width, height = dims
 
+    # 长边闸门：越界图片一旦入链就跟着**每一个**后续请求，上游把它拒成空响应——
+    # 重试阶梯试不出一张静态图片的差别，只会把失败拉长。判定在 media.write 之前
+    # （拒绝不产生任何写入）。
+    max_edge = get_config().images.max_edge
+    if max(width, height) > max_edge:
+        raise _too_long_error(resolved, width, height, max_edge)
+
     media = ctx.media
     if media is None:
         raise ToolError(
@@ -155,6 +166,22 @@ def _too_large_error(resolved: str, nbytes: int, max_bytes: int) -> ToolError:
     return ToolError(
         f"ReadImage: {resolved}: {format_size(nbytes)} exceeds the "
         f"{format_size(max_bytes)} per-image limit (config images.max_bytes). "
+        f"Downscale it first, then read the smaller file, e.g.: "
+        f"sips -Z {_DOWNSCALE_MAX_EDGE} {shlex.quote(resolved)} "
+        f"--out {shlex.quote(resolved + '.small.png')}"
+    )
+
+
+def _too_long_error(resolved: str, width: int, height: int, max_edge: int) -> ToolError:
+    """长边超限：实际尺寸 / 上限 / 降采样示例（可复制执行）。
+
+    与 ``_too_large_error`` 同一套骨架（实际值 / 上限 / 配置键 / 可照抄命令 /
+    ``shlex.quote``）；降采样目标复用 ``_DOWNSCALE_MAX_EDGE``——同一条指引只有
+    一份来源。尺寸里的长边与上限都点名，模型才能自己判断该怎么缩。
+    """
+    return ToolError(
+        f"ReadImage: {resolved}: {width}x{height} px — the long edge exceeds the "
+        f"{max_edge} px per-image limit (config images.max_edge). "
         f"Downscale it first, then read the smaller file, e.g.: "
         f"sips -Z {_DOWNSCALE_MAX_EDGE} {shlex.quote(resolved)} "
         f"--out {shlex.quote(resolved + '.small.png')}"

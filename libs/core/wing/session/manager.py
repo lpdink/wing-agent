@@ -825,20 +825,28 @@ class SessionManager:
         写入目标是解析出的**磁盘真名**（别名不另起一份会话目录）。id 由字节现算
         （sha256），``name`` 只作展示素材，不参与寻址。
 
-        校验（``wing.media.upload_image_ref``：非空 / 上限 / 支持格式 / 尺寸可解析）全部
-        发生在落盘**之前**：失败抛 ``InvalidInputError``，存储零副作用（不建目录、不写
-        对象）。上限取生效配置 ``images.max_bytes``（与 ReadImage 同一口径）。
+        校验（``wing.media.upload_image_ref``：非空 / 字节上限 / 支持格式 / 尺寸可解析 /
+        长边上限）全部发生在落盘**之前**：失败抛 ``InvalidInputError``，存储零副作用
+        （不建目录、不写对象）。两道上限取生效配置 ``images.max_bytes`` 与
+        ``images.max_edge``（与 ReadImage 同一口径）。
 
         Raises:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
-            InvalidInputError: 字节不合规（空 / 超上限 / 非支持格式 / 尺寸不可解析）
+            InvalidInputError: 字节不合规（空 / 超上限 / 非支持格式 / 尺寸不可解析 /
+                长边超限）
         """
         resolved = self._resolve_with_store(session_id)
         if resolved is None:
             raise self.missing_session_error(session_id)
         resolved_id, store = resolved
 
-        ref = upload_image_ref(data, max_bytes=get_config().images.max_bytes, name=name)
+        images = get_config().images
+        ref = upload_image_ref(
+            data,
+            max_bytes=images.max_bytes,
+            max_edge=images.max_edge,
+            name=name,
+        )
         store.write_media(resolved_id, ref.id, data)
         return ref
 

@@ -26,6 +26,7 @@ from .facts import (
     media_id,
     sniff_image_mime,
     too_large_message,
+    too_long_message,
     upload_image_ref,
 )
 from .policy import (
@@ -71,5 +72,6 @@ __all__ = [
     "plan_request_media",
     "sniff_image_mime",
     "too_large_message",
+    "too_long_message",
     "upload_image_ref",
 ]

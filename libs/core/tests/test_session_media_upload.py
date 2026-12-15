@@ -2,8 +2,8 @@
 
 各层各测自己那一层的契约：
 
-- ``wing.media.upload_image_ref``：**纯闸门**——五道检查（非空 / 上限 / 展示名长度 /
-  格式 / 尺寸）的顺序与文案、id = sha256、name 归一、返回的事实；
+- ``wing.media.upload_image_ref``：**纯闸门**——六道检查（非空 / 字节上限 / 展示名长度 /
+  格式 / 尺寸 / 长边）的顺序与文案、id = sha256、name 归一、返回的事实；
 - ``MediaRef``：展示名的模型层上限（``max_length``，pydantic 兜底）；
 - ``SessionManager.upload_media``：会话解析（**不水合**）+ 落盘——幂等、拒绝零副作用、
   幽灵会话不建目录、memory 后端、已逐出会话不因上传被唤醒；``session_exists`` 同判据、
@@ -199,6 +199,52 @@ class TestUploadImageRef:
         with pytest.raises(InvalidInputError) as failure:
             upload_image_ref(b"", max_bytes=0)
         assert "empty request body" in str(failure.value)
+
+
+# ── 1a. 长边闸门：upload_image_ref(max_edge=…) ─────────────────
+
+
+class TestUploadLongEdgeGate:
+    """像素尺寸闸门——与 ``ReadImage`` 同一条线（默认 ``images.max_edge`` = 8000）。
+
+    字节闸门挡不住长图（860x10514 的 PNG 只有 1.2 MiB）：长边只能从头部尺寸判。
+    """
+
+    def test_upload_accepts_refuses_same_bound(self) -> None:
+        """长边恰好 8000 收、8001 拒（严格大于），拒绝文案含尺寸与配置键。"""
+        accepted = upload_image_ref(png(8000, 3), max_bytes=1 << 20, max_edge=8000)
+        assert (accepted.width, accepted.height) == (8000, 3)
+
+        with pytest.raises(InvalidInputError) as failure:
+            upload_image_ref(png(860, 8001), max_bytes=1 << 20, max_edge=8000)
+        message = str(failure.value)
+        assert "860x8001" in message
+        assert "8000 px" in message
+        assert "images.max_edge" in message
+
+    def test_upload_gate_is_opt_in_for_callers_without_the_knob(self) -> None:
+        """``max_edge=None``（缺省）：不判长边，老调用方行为逐字不变。"""
+        data = png(860, 10514)
+        ref = upload_image_ref(data, max_bytes=1 << 20)
+        assert (ref.width, ref.height) == (860, 10514)
+
+        # 显式 None 与缺省同价（不是"0 = 全拒"那类陷阱）。
+        assert upload_image_ref(data, max_bytes=1 << 20, max_edge=None).height == 10514
+
+    @pytest.mark.asyncio
+    async def test_manager_applies_the_configured_max_edge_without_writing(
+        self, isolated_runtime: WingRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """会话层把 ``images.max_edge`` 接进闸门：拒绝发生在落盘之前（零写入）。"""
+        session = isolated_runtime.create_session()
+        sid = session.session_id
+        monkeypatch.setattr(get_config().images, "max_edge", 100)
+
+        with pytest.raises(InvalidInputError) as failure:
+            isolated_runtime.upload_media(sid, png(120, 50))
+
+        assert "images.max_edge" in str(failure.value)
+        assert not media_dir(sid).exists(), "拒绝路径在存储上留下了痕迹"
 
 
 # ── 1b. 展示名的长度上限（客户端可控字符串） ────────────────────
@@ -519,6 +565,23 @@ class TestUploadRoute:
 
         assert response.status_code == 400, response.text
         assert "images.max_bytes" in response.json()["detail"]
+        assert not (root / sid / "media").exists()
+
+    def test_oversize_pixels_are_400_against_config_limit(
+        self, real_client, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """HTTP 面同口径：长边超限也是 400（不是 413 / 500），且不留痕。"""
+        client, root = real_client
+        sid = self._create_session(client)
+        monkeypatch.setattr(get_config().images, "max_edge", 100)
+
+        response = client.post(
+            "/api/session/media", params={"session_id": sid}, content=png(120, 50)
+        )
+
+        assert response.status_code == 400, response.text
+        detail = response.json()["detail"]
+        assert "120x50" in detail and "images.max_edge" in detail, detail
         assert not (root / sid / "media").exists()
 
     def test_unknown_session_is_404(self, real_client) -> None:

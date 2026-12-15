@@ -464,6 +464,74 @@ class TestDefaultMaxBytes:
         assert spy.writes == []
 
 
+########## 4b. 长边上限（images.max_edge，默认 8000 px）
+
+
+class TestLongEdgeGate:
+    """像素尺寸闸门：一张 860x10514 的整页截图会把会话打进"每个请求都是空响应"。
+
+    字节闸门管不到它（1.2 MiB 远在 4.5 MiB 之内）——判定只能靠头部尺寸。与字节
+    闸门同一条不变量：拒绝发生在 media.write 之前（零写入）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_tall_screenshot_is_rejected_before_media_write(
+        self, tmp_path: Path, _isolate_config
+    ):
+        """事故那张图的形状：860x10514 → 拒绝、零写入、文案给可照抄的 sips 命令。"""
+        image = tmp_path / "full-page.png"
+        write_image(image, png_bytes(860, 10514))
+        spy = _SpyMedia()
+
+        with pytest.raises(ToolError) as ei:
+            await read_image(str(image), ctx=_ctx(vision=True, media=spy.access))
+
+        msg = str(ei.value)
+        assert "860x10514" in msg
+        assert "8000 px" in msg
+        assert "images.max_edge" in msg
+        # 拒绝在入库之前（"拒绝不产生副作用"）：一次 write 都不能发生。
+        assert spy.writes == []
+        # 降采样指引与字节闸门同源：sips -Z 1568 <path> --out <path>.small.png
+        argv = shlex.split(msg.split("e.g.:", 1)[1].strip())
+        assert argv == [
+            "sips",
+            "-Z",
+            "1568",
+            str(image),
+            "--out",
+            str(image) + ".small.png",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_edge_at_limit_is_accepted(self, tmp_path: Path, _isolate_config):
+        """长边**恰好** 8000 合法（闸门是严格大于，不是大于等于）。"""
+        image = tmp_path / "at-limit.png"
+        data = write_image(image, png_bytes(8000, 3))
+        spy = _SpyMedia()
+
+        out = await read_image(str(image), ctx=_ctx(vision=True, media=spy.access))
+
+        assert out.media[0].width == 8000
+        assert spy.writes[0][1] == data
+
+    @pytest.mark.asyncio
+    async def test_max_edge_is_a_hot_config_knob(self, tmp_path: Path, _isolate_config):
+        """生效值来自配置（不是硬编码）：调小到 100 后 120x50 被拒。"""
+        _isolate_config.images.max_edge = 100
+        image = tmp_path / "wide.png"
+        write_image(image, png_bytes(120, 50))
+        spy = _SpyMedia()
+
+        with pytest.raises(ToolError) as ei:
+            await read_image(str(image), ctx=_ctx(vision=True, media=spy.access))
+
+        msg = str(ei.value)
+        assert "120x50" in msg
+        assert "100 px" in msg
+        assert spy.writes == []
+
+
 ########## 5. 文件 / 格式校验
 
 
