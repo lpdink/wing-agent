@@ -1,5 +1,19 @@
 #!/usr/bin/env python3
-"""核对发布 wheel 的构建提交号、文件集合和下载后的 SHA-256。"""
+"""核对发布 wheel 的构建提交号、文件集合和下载后的 SHA-256。
+
+构建任务使用 --job cli-linux、cli-macos 或 python，按 JOB_WHEELS 检查 dist。
+Linux manylinux 容器从宿主写入的 build_commit 取值，macOS 与网关由环境注入。
+两个 CLI 在原生 runner 执行 --version，网关读取 Hatch 生成的 _build_info.py。
+三份自报值都与本机 HEAD 的前七位比较。元包只参与文件集合和摘要校验。
+
+每个构建写一行 wheels={"head": "<完整 HEAD>", "files": {"<wheel>": "<SHA-256>"}}
+到 GITHUB_OUTPUT。--job verify 读取 CLI_LINUX_WHEELS、CLI_MACOS_WHEELS 与
+PYTHON_WHEELS，分别核对 dist/wheels-cli-linux、dist/wheels-cli-macos 和
+dist/wheels-python 的文件集合及摘要，并核对三个完整 HEAD 与本机 checkout。
+新增平台时要同步发布工作流中的构建、artifact 和下载核对配置。
+
+原生 wheel 校验需要发布工具链和 runner。--selftest 用轻量夹具复测入口与下载布局。
+"""
 
 from __future__ import annotations
 
@@ -243,8 +257,9 @@ def verify_download(dist: Path, head: str) -> None:
                 fail(
                     f"{job}: SHA-256 mismatch for {name}: expected {files[name]}, got {actual}"
                 )
+    wheel_count = sum(map(len, JOB_WHEELS.values()))
     print(
-        f"Verified all four downloaded wheels against build HEAD {head} and SHA-256 digests"
+        f"Verified {wheel_count} downloaded wheels against build HEAD {head} and SHA-256 digests"
     )
 
 
@@ -505,15 +520,25 @@ def selftest() -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument(
         "dist", type=Path, nargs="?", help="wheel or artifact directory"
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--job", choices=[*JOB_WHEELS, "verify"])
-    mode.add_argument("--selftest", action="store_true")
+    mode.add_argument(
+        "--job",
+        choices=[*JOB_WHEELS, "verify"],
+        help="check one build or verify a download",
+    )
+    mode.add_argument(
+        "--selftest", action="store_true", help="exercise the gate with local fixtures"
+    )
     args = parser.parse_args()
     if args.selftest:
+        if not __debug__:
+            fail("--selftest requires Python assertions to be enabled")
         selftest()
         return 0
     if args.dist is None:
