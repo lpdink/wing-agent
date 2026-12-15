@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import pytest
-from wing_probe import Driver, DriverHttpError, Probe, ScriptedHTTPError, Turn
+from wing_probe import Driver, DriverHttpError, Probe, ScriptedHTTPError, ToolCall, Turn
 
 NARROW_MODEL = "probe/subscribe-kinds-narrow"
 STDIO_FAILURE_MODEL = "probe/subscribe-kinds-stdio-failure"
@@ -71,27 +71,45 @@ async def test_kinds_whitelist_narrows_the_live_stream(probe: Probe) -> None:
 
 @pytest.mark.probe_env(models=[STDIO_FAILURE_MODEL])
 @pytest.mark.asyncio
-async def test_stdio_whitelist_preserves_failure_diagnostics(probe: Probe) -> None:
-    """Route a provider failure through the text/JSON stdio subscription."""
+@pytest.mark.parametrize(
+    ("stream", "partial"),
+    [(False, False), (True, False), (True, True)],
+    ids=["text-json", "stream-json", "stream-json-partial"],
+)
+async def test_stdio_whitelists_route_tool_events_and_failure(
+    probe: Probe, stream: bool, partial: bool
+) -> None:
+    """Route a tool call and subsequent provider failure through each stdio subscription."""
     diagnostic = "scripted upstream failure"
+    tool_output = "stdio tool fixture"
+    (probe.workspace / "sample.txt").write_text(tool_output, encoding="utf-8")
     probe.register(
         STDIO_FAILURE_MODEL,
         Turn.of(text="previous turn"),
+        Turn.of(
+            thinking="considering the tool",
+            text="reading the file",
+            chunk=4,
+            tool_calls=[ToolCall("Read", {"path": "sample.txt"}, cut=4)],
+        ),
         Turn.of(http_error=ScriptedHTTPError(400, diagnostic)),
     )
-    session = await probe.session(model=STDIO_FAILURE_MODEL)
+    session = await probe.session(model=STDIO_FAILURE_MODEL, tools=["Read"], yolo=True)
+    kinds = ["turn_started", "error", "done", "interrupted", "turn_result"]
+    message_kinds = ["assistant_turn", "tool_result_turn"]
+    delta_kinds = ["text", "reasoning", "tool_call_stream"]
+    if stream:
+        kinds.extend(["session_init", *message_kinds])
+    if partial:
+        kinds.extend(delta_kinds)
     await session.chat("seed history")
     await session.watch.expect("done")
 
     other = await Driver.connect(probe.env)
     try:
         joined = await other.attach(session.session_id, subscribe=False)
-        await subscribe_raw(
-            other,
-            session.session_id,
-            replay=False,
-            kinds=["turn_started", "error", "done", "interrupted", "turn_result"],
-        )
+        await subscribe_raw(other, session.session_id, replay=False, kinds=kinds)
+        await joined.watch.expect("session_init")
 
         await session.send("fail this turn")
         await joined.watch.expect("turn_started")
@@ -103,6 +121,12 @@ async def test_stdio_whitelist_preserves_failure_diagnostics(probe: Probe) -> No
         assert diagnostic in error.data["message"]
         await joined.watch.expect("done")
         joined.watch.assert_never("sync_session")
+        for kind in [*message_kinds, *delta_kinds]:
+            assert bool(joined.watch.events(kind)) == (kind in kinds), kind
+        if stream:
+            receipt = joined.watch.events("tool_result_turn")[0]
+            assert receipt.data["is_error"] is False
+            assert tool_output in receipt.data["content"]
     finally:
         await other.close()
 

@@ -27,6 +27,7 @@ pub(super) fn live_kinds(format: &OutputFormat, partial: bool) -> Vec<&'static s
     match format {
         OutputFormat::Text | OutputFormat::Json => {}
         OutputFormat::StreamJson => {
+            // The gateway sends initial metadata directly. Keep session-scoped init events too.
             kinds.extend(["session_init", "assistant_turn", "tool_result_turn"]);
             if partial {
                 kinds.extend(["text", "reasoning", "tool_call_stream"]);
