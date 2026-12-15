@@ -361,10 +361,9 @@ fn a_small_picture_reserves_its_own_rows_and_leaves_no_blank_band() {
         "a picture smaller than the box must not reserve the cap"
     );
 
-    // The picture covers the box's rows, top to bottom — the reservation is
-    // the drawing. (The box is the full render width; the picture is 52 of
-    // those columns, left-aligned — the column axis is not part of this
-    // contract.)
+    // The picture covers the box's rows, top to bottom — the reservation is the drawing. (The box is the
+    // full render width; the picture is 52 of those columns, left-aligned — the column axis is not part
+    // of this contract.)
     let painted = placeholder_rect(&buf).expect("placeholders");
     assert_eq!(
         painted.height, frame.area.height,
@@ -1611,17 +1610,9 @@ fn a_hundred_pictures_stay_within_the_cache_budget() {
     let mut painted_any = false;
     for offset in (0..height).step_by(15) {
         app.chat.scroll_to(offset, band.height as usize);
-        // Every anchor the frame recorded must end up drawn: the whole point of
-        // scrolling through a long session is that the picture that is visible
-        // is the picture that gets encoded, whatever the cache did before.
-        //
-        // The step's assertions below read **this** frame (see `draw_until`):
-        // taking one more frame here would re-plan the step's requests, and a
-        // picture that is `Pending` in it — an encode that landed and evicted
-        // the cache entry in between, an anchor whose probe only just answered —
-        // says nothing about the budget under test. The wait demands a
-        // non-empty set as well: `all()` over nothing would return the first
-        // frame and make the step vacuous.
+        // Every anchor the frame recorded must end up drawn: scrolling through a long session is what makes the
+        // visible picture the encoded one. The assertions read **this** frame (`draw_until`): one more frame
+        // would re-plan the step's requests. The wait demands a non-empty set too — `all()` over nothing is vacuous.
         let buf = draw_until(&mut app, &mut term, "the step's pictures", |app, buf| {
             let frames = app.chat.frame_images();
             !frames.is_empty()

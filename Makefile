@@ -128,8 +128,11 @@ test-probe-cov-html:
 	uv run python scripts/ci/probe_coverage.py --out-json coverage-probe.json \
 		--html target/coverage-probe $(PROBE_PYTEST_ARGS)
 
+# 注释块门禁（`scripts/ci/comment_budget.py`）挂在 check-python 里：脚本纯 stdlib（用 python3 直跑，
+# 与 ci.yml 里 patch_coverage 自检同一调用方式）、扫的是 Python + Rust 两种源文件；CI 的 Python Check
+# 跑的就是这条 make，故两种语言都在 PR 检查里。
 check-python:
-	@RUFF_FAILED=0; RUFF_FMT_FAILED=0; TY_FAILED=0; VULTURE_FAILED=0; SELFTEST_FAILED=0; \
+	@RUFF_FAILED=0; RUFF_FMT_FAILED=0; TY_FAILED=0; VULTURE_FAILED=0; COMMENT_FAILED=0; SELFTEST_FAILED=0; \
 	echo "🔍 Running ruff..."; \
 	if ! uv run ruff check libs/ scripts/; then RUFF_FAILED=1; echo "❌ ruff failed"; else echo "✅ ruff passed"; fi; \
 	echo ""; \
@@ -142,11 +145,15 @@ check-python:
 	echo "🔍 Running vulture..."; \
 	if ! uv run vulture; then VULTURE_FAILED=1; echo "❌ vulture failed"; else echo "✅ vulture passed"; fi; \
 	echo ""; \
+	echo "🔍 Running comment budget..."; \
+	if ! python3 scripts/ci/comment_budget.py; then COMMENT_FAILED=1; echo "❌ comment budget failed"; else echo "✅ comment budget passed"; fi; \
+	echo ""; \
 	echo "🔍 Running script selftests..."; \
 	if ! uv run python scripts/test_rust_parallel.py --selftest; then SELFTEST_FAILED=1; echo "❌ rust pool selftest failed"; else echo "✅ rust pool selftest passed"; fi; \
 	if ! uv run python scripts/bench_tests.py --selftest; then SELFTEST_FAILED=1; echo "❌ bench selftest failed"; else echo "✅ bench selftest passed"; fi; \
+	if ! python3 scripts/ci/comment_budget.py --selftest; then SELFTEST_FAILED=1; echo "❌ comment budget selftest failed"; else echo "✅ comment budget selftest passed"; fi; \
 	echo ""; \
-	if [ $$RUFF_FAILED -eq 1 ] || [ $$RUFF_FMT_FAILED -eq 1 ] || [ $$TY_FAILED -eq 1 ] || [ $$VULTURE_FAILED -eq 1 ] || [ $$SELFTEST_FAILED -eq 1 ]; then \
+	if [ $$RUFF_FAILED -eq 1 ] || [ $$RUFF_FMT_FAILED -eq 1 ] || [ $$TY_FAILED -eq 1 ] || [ $$VULTURE_FAILED -eq 1 ] || [ $$COMMENT_FAILED -eq 1 ] || [ $$SELFTEST_FAILED -eq 1 ]; then \
 		echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; \
 		echo "❌ Python check failed"; \
 		exit 1; \

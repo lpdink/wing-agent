@@ -181,10 +181,9 @@ fn test_the_card_keeps_the_terminal_background() {
         }
     }
 
-    // The one fill the card may carry is a keycap on a rail — `ui::chip`'s quiet
-    // band under the empty card's invite, on the top border and nowhere else. The
-    // verb beside the key lies on the terminal's own background: the band is the
-    // *key*, not the sentence. (The float's margins are clear from the loop above.)
+    // The one fill the card may carry is a keycap on a rail — `ui::chip`'s quiet band under the empty card's
+    // invite, on the top border and nowhere else; the verb beside the key lies on the terminal's own
+    // background (the band is the *key*, not the sentence).
     let mut app = app_with_draft("");
     let (buf, composer) = draw_frame(&mut app, 40, 10);
     // Whatever `ui::chip` picks for the quiet band *is* the band: restating the
@@ -244,10 +243,9 @@ fn test_the_edge_follows_the_draft_and_the_held_keyboard() {
         inks
     };
 
-    // Empty: nothing typed yet, so the frame is what says "there is a box to
-    // type into" — and the caret belongs to that box, not to a draft that is
-    // not there (one register for an empty card: the invitation must not read
-    // as content).
+    // Empty: nothing typed yet, so the frame is what says "there is a box to type into" — and the caret
+    // belongs to that box, not to a draft that is not there (one register for an empty card: the invitation
+    // must not read as content).
     let mut app = app_with_draft("");
     let (buf, composer) = draw_frame(&mut app, 40, 10);
     assert_eq!(
@@ -426,9 +424,8 @@ fn test_the_path_stays_under_the_cards_ink() {
         let (background, _) = page_colors(&palette);
         let paper = to_rgb(parse_color(background).expect("the page colour parses"));
 
-        // The meta rail's leading item is the path: the first character on
-        // the bottom row that is not part of the frame. Walk the row's
-        // characters, not byte offsets into it — its box-drawing glyphs are
+        // The meta rail's leading item is the path: the first character on the bottom row that is not part
+        // of the frame. Walk the row's characters, not byte offsets into it — its box-drawing glyphs are
         // three bytes each.
         let bottom = card_row(&buf, composer, composer.bottom() - 1);
         let path_x = bottom

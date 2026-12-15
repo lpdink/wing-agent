@@ -1,4 +1,5 @@
 // ---------------------------------------------------------------------------
+// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // 来源（vendored，逐字内联）
 //   crate   : term-maths 1.0.0 — MIT OR Apache-2.0, Copyright (c) 2026 Jack Geraghty
 //             （原文见 crate 根 LICENSE-MIT / LICENSE-APACHE）
@@ -10,6 +11,8 @@
 // `crate::grid::xxx`；运行过 `cargo fmt`（仓库门禁要求 `cargo fmt --check` 干净 —— 上游文件未经
 // rustfmt 处理故有纯空白差异，已用「先 rustfmt 上游文件、再与本文件逐行 diff」核对）。除上述改动
 // 外与上游逐字一致（含文件内联测试）。
+// 门禁（根 AGENTS.md）：出处头内多一行 `// wing: long-comment-ok` 逃生标记；正文里 2 处上游码位表
+// 注释块各加 1 行同样的标记（原文逐字保留）。均非上游原文，故记在此。
 // ---------------------------------------------------------------------------
 
 //! Unicode Mathematical Alphanumeric Symbols mapping (U+1D400–U+1D7FF).
@@ -54,6 +57,7 @@ fn to_bold(ch: char) -> char {
     }
 }
 
+// wing: long-comment-ok vendored 上游原文的码位表（逐字保留，见文件头「本地改动」）
 // U+1D538 MATHEMATICAL DOUBLE-STRUCK CAPITAL A .. U+1D551
 // Exceptions: C=ℂ, H=ℍ, N=ℕ, P=ℙ, Q=ℚ, R=ℝ, Z=ℤ (in Letterlike Symbols block)
 // U+1D552 MATHEMATICAL DOUBLE-STRUCK SMALL A .. U+1D56B
@@ -76,6 +80,7 @@ fn to_double_struck(ch: char) -> char {
     }
 }
 
+// wing: long-comment-ok vendored 上游原文的码位表（逐字保留，见文件头「本地改动」）
 // U+1D49C MATHEMATICAL SCRIPT CAPITAL A .. U+1D4B5
 // Exceptions: B=ℬ, E=ℰ, F=ℱ, H=ℋ, I=ℐ, L=ℒ, M=ℳ, R=ℛ (Letterlike Symbols)
 // U+1D4B6 MATHEMATICAL SCRIPT SMALL A .. U+1D4CF

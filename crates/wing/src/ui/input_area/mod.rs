@@ -283,10 +283,9 @@ impl InputArea {
     /// Handle a key event, returning the desired action.
     pub fn handle_key(&mut self, key: KeyEvent, chrome: Chrome) -> InputAction {
         let action = self.dispatch_key(key, chrome);
-        // The cursor never rests inside a chip: the arrows step over one and
-        // every edit keeps the position at a segment edge (see [`model`]). A
-        // regression here would let typing corrupt a chip's label, so it is
-        // worth catching at the key that did it rather than in a later test.
+        // The cursor never rests inside a chip: the arrows step over one and every edit keeps the position at a segment
+        // edge (see [`model`]). A regression here would let typing corrupt a chip's label, so it is worth catching at
+        // the key that did it rather than in a later test.
         debug_assert!(
             !model::inside_chip(&self.lines[self.cursor_row], &self.chips, self.cursor_col),
             "cursor at ({}, {}) landed inside a chip",
@@ -338,11 +337,9 @@ impl InputArea {
                 InputAction::Submit(self.submit_payload())
             }
             KeyCode::Esc => InputAction::Escape,
-            // SUPER / META / HYPER 修饰的字符只可能来自终端/系统快捷键路径（如
-            // Ghostty 把图片剪贴板下的 Cmd+V 回传为 `Char('v') + SUPER`），不是
-            // 字面输入 —— 插入它们正是用户实测的「只粘贴了一个 v」。SHIFT 不受
-            // 影响（CSI-u 下大写字母带 SHIFT，照常插入）；Ctrl 的既有例外
-            // （Ctrl+J/M 换行）在上面先匹配。
+            // SUPER / META / HYPER 修饰的字符只可能来自终端/系统快捷键路径（如 Ghostty 把图片剪贴板下的 Cmd+V 回传为
+            // `Char('v') + SUPER`），不是字面输入 —— 插入它们正是用户实测的「只粘贴了一个 v」。SHIFT 不受影响（CSI-u 下
+            // 大写字母带 SHIFT，照常插入）；Ctrl 的既有例外（Ctrl+J/M 换行）在上面先匹配。
             KeyCode::Char(c)
                 if !mods
                     .intersects(KeyModifiers::SUPER | KeyModifiers::META | KeyModifiers::HYPER) =>
@@ -515,10 +512,9 @@ impl InputArea {
             .map(|c| c.width().unwrap_or(0))
             .sum();
 
-        // The cursor lives in the text area: right of the frame's chrome and
-        // inside it — a draft cell can never land on a border. The one column
-        // past the text (the card's right padding) is allowed: a cursor at the
-        // end of a full row sits there instead of jumping a row early.
+        // The cursor lives in the text area: right of the frame's chrome and inside it — a draft cell can never land
+        // on a border. The one column past the text (the card's right padding) is allowed: a cursor at the end of a
+        // full row sits there instead of jumping a row early.
         let text_x = area.x.saturating_add(chrome.text_x);
         let right_edge = area
             .right()

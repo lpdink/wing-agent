@@ -545,10 +545,8 @@ class TestOpenAISync:
 
 
 # ── 上游 HTTP 错误的重试口径（走被装饰的 generate） ─────────────
-#
-# 本文件其余用例直调 `_generate_sync`——那条路**绕过** `@with_retry`，测不到
-# 「这次失败值不值得重试」的判据。判据（`should_retry=is_retryable_error`）挂在
-# `_generate_with_retry`（async generator 包装）上，所以下面一律经 `generate`。
+# 本文件其余用例直调 `_generate_sync`——那条路**绕过** `@with_retry`，测不到「这次失败值不值得重试」的判据。
+# 判据（`should_retry=is_retryable_error`）挂在 `_generate_with_retry`（async generator 包装）上，故一律经 `generate`。
 
 #: 上游 4xx 里仍值得重试的三个：408 请求超时 / 425 Too Early / 429 限流。
 RETRYABLE_4XX = (408, 425, 429)

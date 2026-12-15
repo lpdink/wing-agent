@@ -89,12 +89,9 @@ class ToolCallStreamEvent(WingEvent):
 
 class ToolCallResultEvent(WingEvent):
     type: Literal["tool_call_result"] = "tool_call_result"
-    # tool Message 的孪生：`tool_result` 是工具**返回的原样**结果。入链 Message 是它
-    # 经 `tool_result_truncate` 截断后的版本（head/marker/tail），两者只在「工具自己
-    # 没截、结果又超限」时才分叉：Bash 边收流边截（`tools/builtin/bash` 的 `_Capture`），
-    # 所以它的结果在事件里就已经是截断版（否则事件要扛 76 MB 级的字符串）；其余工具
-    # （Read / Grep / …）的结果在这里仍是全量。不落盘，也没有代码从磁盘读回——事件
-    # 本身保留：审计（audit_tool_call 行）与 TUI 直播路径经 event_bus 消费。
+    # tool Message 的孪生：`tool_result` 是工具**返回的原样**结果。入链 Message 是它经 `tool_result_truncate`
+    # 截断后的版本，两者只在「工具自己没截、结果又超限」时才分叉（Bash 边收流边截，事件里已是截断版；
+    # 其余工具在全量）。不落盘、没有代码从磁盘读回，事件本身保留给审计与 TUI 直播路径。
     persist: ClassVar[bool] = False
     tool_name: str
     tool_args: dict[str, Any]
@@ -138,10 +135,8 @@ class ToolCallResultEvent(WingEvent):
 
 class LLMCallMetricsEvent(WingEvent):
     type: Literal["llm_call_metrics"] = "llm_call_metrics"
-    # token / 性能字段与 Message.usage 逐字段等价；stop_reason 取带内 usage 帧
-    # 的已知值（权威值在 Message.stop_reason——截断审计的落盘位置）。不落盘。
-    # 事件本身保留：audit 经 event_bus 追加进 wing.db 的 audit_llm_call 表，
-    # 直播路径的用量/截断提示依赖它。
+    # token / 性能字段与 Message.usage 逐字段等价；stop_reason 取带内 usage 帧的已知值（权威值在
+    # Message.stop_reason——截断审计的落盘位置）。不落盘；事件本身给 audit_llm_call 表与直播路径的用量提示。
     persist: ClassVar[bool] = False
     model: str = ""
     provider: str = ""
@@ -242,13 +237,9 @@ class AskEvent(WingEvent):
     questions: list[dict]
 
 
-#: 一次 ask 轮次的**收场方式**（结算态）。刻意不含 `pending`：还没收场的那条就是
-#: :class:`AskEvent` 本身——非法状态在类型上不可表示。
-#:
-#: - answered    用户答了（含 Bash 确认答了但选项不认识——那是「这轮 ask 结束了」）
-#: - cancelled   用户点了取消（``ASK_CANCEL_TOKEN`` 哨兵，原文不外泄）
-#: - expired     等到 ``FEEDBACK_TIMEOUT`` 超时
-#: - interrupted 轮次被打断 / waiter 被丢弃
+#: 一次 ask 轮次的**收场方式**（结算态）。刻意不含 `pending`：还没收场的那条就是 :class:`AskEvent` 本身。
+#: answered = 用户答了（含 Bash 确认选项不认识）；cancelled = 用户取消（``ASK_CANCEL_TOKEN`` 哨兵）；
+#: expired = 等到 ``FEEDBACK_TIMEOUT``；interrupted = 轮次被打断 / waiter 被丢弃。
 AskEndState = Literal["answered", "cancelled", "expired", "interrupted"]
 
 
@@ -387,11 +378,9 @@ class DiffContentEvent(WingEvent):
 # stdio frontends consume them to produce Claude-compatible NDJSON output.
 
 
-#: Message.stop_reason（协议原值）→ Claude 兼容词汇（stdio 帧的契约）。
-#: OpenAI 兼容侧的值（stop / length / tool_calls / function_call /
-#: content_filter）在这里翻译，Anthropic 原值原样通过——两个协议都收敛到
-#: 同一套词表；认不出的值（如 interrupted）交给 ``_claude_stop_reason``
-#: 的兜底合成，绝不把协议外的词透传给消费者。
+#: Message.stop_reason（协议原值）→ Claude 兼容词汇（stdio 帧的契约）。OpenAI 兼容侧的值（stop / length /
+#: tool_calls / function_call / content_filter）在这里翻译，Anthropic 原值原样通过；认不出的值交给
+#: ``_claude_stop_reason`` 兜底合成，绝不把协议外的词透传给消费者。
 _CLAUDE_STOP_REASON: dict[str, str] = {
     # OpenAI 兼容 → Claude 词表
     "stop": "end_turn",

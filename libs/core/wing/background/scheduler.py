@@ -63,10 +63,9 @@ class BackgroundScheduler:
         await scheduler.stop()
     """
 
-    #: 最小等待间隔（秒）。job 时长超过 interval 时，`min(deadlines) - clock()`
-    #: 会 ≤ 0，而 `asyncio.wait_for(timeout<=0)` 走特例分支**立即超时**——
-    #: 连已 set 的停止事件也不观察（循环永远进不了 `except` 之外的分支）。
-    #: 加一个下限，保证每轮都真的等待、都能看到停止信号。
+    #: 最小等待间隔（秒）。job 时长超过 interval 时 `min(deadlines) - clock()` 会 ≤ 0，而
+    #: `asyncio.wait_for(timeout<=0)` 走特例分支**立即超时**、连已 set 的停止事件也不观察——加一个下限，
+    #: 保证每轮都真的等待、都能看到停止信号。
     _MIN_TICK_SECONDS = 0.01
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:

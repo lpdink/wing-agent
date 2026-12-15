@@ -77,13 +77,9 @@ class ChainNode(BaseModel):
     unzip_last_uuid: str | None = None
 
 
-#: 媒体展示名（``MediaRef.name``）的长度上限（**字符**数）。
-#:
-#: name 是客户端可控的展示字符串（上传端点的 ``name`` query、消息 ``media`` 元素），
-#: 只喂界面与提示、不参与寻址（寻址键是内容 sha256），但会进响应、进 history.jsonl：
-#: 给一个与"文件名 basename"用途匹配的上限（POSIX NAME_MAX = 255 字节，字符数只会更
-#: 小），防止无界字符串被夹带进来。写入侧（``wing.media.upload_image_ref``）按同一
-#: 常量拒绝超限值——这里再兜一层，历史文件 / 请求体里的超长值不会静默通过。
+#: 媒体展示名（``MediaRef.name``）的长度上限（**字符**数）。name 是客户端可控的展示字符串，只喂界面与提示、
+#: 不参与寻址（寻址键是内容 sha256），但会进响应、进 history.jsonl：给一个与"文件名 basename"用途匹配的上限
+#: （POSIX NAME_MAX = 255 字节），防止无界字符串被夹带进来。写入侧（``upload_image_ref``）按同一常量拒绝超限值。
 MEDIA_NAME_MAX_LENGTH = 255
 
 
@@ -473,10 +469,8 @@ class Message(ChainNode):
 
     def to_openai(self) -> dict:
         result: dict[str, Any] = {"role": self.role}
-        # wire 契约：content 恒为非 null 字符串。assistant 在 thinking-only 轮
-        # （打断补提交 / max_tokens 截断在 thinking 中途）派生 content 为
-        # None，严格 OpenAI 兼容网关（阿里云 MaaS 等）对「无 tool_calls 且
-        # content 为 null」直接 400。内部 / 磁盘 / 前端保留 None 语义，
+        # wire 契约：content 恒为非 null 字符串。assistant 在 thinking-only 轮派生 content 为 None，严格 OpenAI 兼容
+        # 网关（阿里云 MaaS 等）对「无 tool_calls 且 content 为 null」直接 400。内部 / 磁盘 / 前端保留 None 语义，
         # 仅此处（唯一 wire 投影出口）兜底为空串。
         result["content"] = self.content if self.content is not None else ""
 

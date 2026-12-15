@@ -330,10 +330,8 @@ class Session:
         if self._metadata.workspace:
             self._agent.set_cwd(Path(self._metadata.workspace).resolve())
 
-        # 持久状态还原：模型绑定 / 系统提示词 / 工具集 / 动态开关——构造时
-        # 统一应用，覆盖 resume（重启 / 逐出后水合）与 fork 子会话构造两条
-        # 路径（session id 已是既有的、记录已在磁盘上）。记录存在时优先于
-        # 模板默认。
+        # 持久状态还原：模型绑定 / 系统提示词 / 工具集 / 动态开关——构造时统一应用，覆盖 resume（重启 / 逐出后水合）
+        # 与 fork 子会话构造两条路径。记录存在时优先于模板默认。
         self._restore_persisted_state()
 
         # model id 兜底（无记录 / 记录不可用回落模板默认时）：由 live agent 的
@@ -345,11 +343,9 @@ class Session:
             )
 
         self._usage = UsageTracker(self._metadata.usage, persist=self._persist_usage)
-        # 会话状态写与拆解的唯一互斥（issue #339）：`update_state` / `switch_template`
-        # / `aclose` 都跨 `await` 读改 `self._agent`，不串行就会漏 agent——并发两次切
-        # 模板各造一个新 agent（输的那个没人 shutdown），切换中被逐出则在已关闭的会话
-        # 上再装一个没人关的 worker。锁方向唯一：本锁 → agent 的 `_interrupt_lock`
-        # （agent 不反向引用 session，无环）。
+        # 会话状态写与拆解的唯一互斥（issue #339）：`update_state` / `switch_template` / `aclose` 都跨 `await` 读改
+        # `self._agent`，不串行就会漏 agent（并发两次切模板各造一个，输的那个没人 shutdown）。锁方向唯一：
+        # 本锁 → agent 的 `_interrupt_lock`（agent 不反向引用 session，无环）。
         self._state_lock = asyncio.Lock()
         self._closed = False
 
@@ -839,12 +835,9 @@ class Session:
         )
 
     def _publish_history_refresh(self) -> None:
-        # 这里的判据是「有没有人订阅这条会话」（逐出钉住的同一份关系），不是
-        # 「有没有人的 kinds 白名单里收 sync_session / session_history_refreshed」：
-        # 过滤只发生在 EventBus.emit 选收件人那一步，这份快照（含 serialize_messages）
-        # 照旧会被造出来，然后才在 emit 里被筛掉。触发点只有压缩落盘那几条路径
-        # （compaction_applied / HistoryWriteUncertain / pending compact apply），
-        # 量小，先不为它扩表——真成问题再让 subscribers_of 带上 kind 口径。
+        # 判据是「有没有人订阅这条会话」（逐出钉住的同一份关系），不是「谁的 kinds 白名单收了 sync_session /
+        # session_history_refreshed」：过滤只发生在 EventBus.emit 选收件人那一步，这份快照（含 serialize_messages）
+        # 照旧会被造出来再被筛掉。触发点只有压缩落盘那几条路径，量小，先不为它扩表。
         if event_bus.subscribers_of(self.session_id):
             self.agent.emit(
                 self.sync_event(
@@ -1116,20 +1109,16 @@ class Session:
         # 纯校验：任何字段非法在 mutation 之前退出，避免部分应用
         if tools is not None:
             validate_tool_refs(tools)
-        # 文本字段的可编码性：model_id / effort 先写内存态、再落 metadata 与
-        # LLM 请求体——非 UTF-8（孤立代理字符）会让 `_persist_model` 在
-        # `encode("utf-8")` 处抛错，而这时**内存态已经被污染**（此后 `/info` 序列化
-        # 就炸、该会话所有写操作全失败）。与 set_title / set_workspace 同形：拦在
-        # mutation 之前，不可编码的输入等价于"没发生过"。
+        # 文本字段的可编码性：model_id / effort 先写内存态、再落 metadata 与 LLM 请求体——非 UTF-8（孤立代理
+        # 字符）会让 `_persist_model` 在 `encode("utf-8")` 处抛错，而那时**内存态已被污染**（此后 `/info`
+        # 序列化就炸）。拦在 mutation 之前：不可编码的输入等价于"没发生过"。
         if model_id is not None:
             require_utf8(model_id, field="model_id")
         if reasoning_effort is not None:
             require_utf8(reasoning_effort, field="reasoning_effort")
-        # id 查表同样前置（`_apply_model` 内仍会查一次，二次查表无副作用）：
-        # mutation 是**有序**的（template → model → …），未命中的 model_id 必须与
-        # 其它非法字段同价——否则 `{agent: X, model_id: <未知>}` 会先切模板、落盘
-        # 三元组，再在 `_apply_model` 处 raise：错误响应 + 已生效的变更同时出现，
-        # 请求级留下半截状态（"任何字段非法在 mutation 之前退出"因此破功）。
+        # id 查表同样前置（`_apply_model` 内仍会查一次，二次查表无副作用）：mutation 是**有序**的（template
+        # → model → …），未命中的 model_id 必须与其它非法字段同价——否则会先切模板、落盘三元组，
+        # 再在 `_apply_model` 处 raise：错误响应 + 已生效的变更同时出现。
         if model_id is not None:
             get_config().require_model(model_id)
 
@@ -1459,10 +1448,9 @@ class Session:
             ValueError: 正文不可编码为 UTF-8（它在首条消息时会成为标题，也会进
                 LLM 请求体——两处都在 ``encode("utf-8")`` 处炸）
         """
-        # SessionManager._post 的 waiter 准入与 Inbox.resolve 必须在同一事件循环轮次。
-        # 期间若挂起，waiter 可能先失效，导致被拒的答复已修改 metadata。
-        # 这里的 require_utf8 与 _post 的送达 ack 前预检重复，但保留：它守的是紧随
-        # 其后的 metadata 改写与落盘——不可编码的正文必须在写盘之前失败。
+        # SessionManager._post 的 waiter 准入与 Inbox.resolve 必须在同一事件循环轮次（期间挂起会让 waiter 先失效，
+        # 被拒的答复已改 metadata）。require_utf8 与 _post 的送达 ack 前预检重复但保留：它守紧随其后的 metadata
+        # 改写与落盘——不可编码的正文必须在写盘之前失败。
         validate_message_sender(sender)
         require_utf8(content, field="message content")
         previous_title = self._metadata.session_name

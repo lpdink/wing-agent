@@ -40,10 +40,9 @@ fn test_draw_records_the_frame_it_laid_out() {
     // Whole frame: the terminal it was drawn into.
     assert_eq!(app.geometry.width(), 80);
 
-    // Layout, as an independent fact: status bar row 0, chat band from row 1,
-    // then the composer card — nothing else claims rows. The card's own top
-    // border is the boundary against the chat (the info separator is gone:
-    // its read-out rides the card's bottom border).
+    // Layout, as an independent fact: status bar row 0, chat band from row 1, then the composer card —
+    // nothing else claims rows. The card's own top border is the boundary against the chat (the info
+    // separator is gone: its read-out rides the card's bottom border).
     let band = app.geometry.chat_band();
     let composer = app.geometry.composer_rect();
     assert_eq!(band.y, 1, "the band starts right below the status bar");
@@ -342,10 +341,9 @@ fn test_pointer_priority_is_declared_once_and_in_order() {
     let geom = app.scrollbar_geometry().expect("content overflows");
     let composer = app.input.rendered_area();
 
-    // 1. The bar's own column, inside the band's rows: the bar wins over the
-    //    band it overprints — the position *is* inside the band rect (which
-    //    includes the gutter) and still resolves to the bar, because the
-    //    Scrollbar rung is declared above the Chat one.
+    // 1. The bar's own column, inside the band's rows: the bar wins over the band it overprints — the
+    //    position *is* inside the band rect (which includes the gutter) and still resolves to the bar,
+    //    because the Scrollbar rung is declared above the Chat one.
     assert!(
         band.contains(ratatui::layout::Position::new(geom.column, geom.track_top)),
         "the bar's column belongs to the band rect: {band:?}"
@@ -538,10 +536,9 @@ fn test_the_invalidation_rule_is_one_predicate() {
     );
     assert!(app.drain_intents().is_empty(), "nothing is copied");
 
-    // Chat trigger — the same change landing in the release's own loop
-    // iteration (no frame in between): the release reads the same predicate,
-    // and copies nothing, where the normal path would copy the span. The frame
-    // after the press is what snapshots the rows the copy would read.
+    // Chat trigger — the same change landing in the release's own loop iteration (no frame in between):
+    // the release reads the same predicate and copies nothing, where the normal path would copy the span.
+    // The frame after the press is what snapshots the rows the copy would read.
     let mut app = app_with_tall_message();
     draw(&mut app, &mut terminal);
     app.handle_mouse(press((band.x + 2, band.y + 1)));

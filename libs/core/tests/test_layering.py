@@ -148,10 +148,9 @@ FAMILY_RULES: tuple[tuple[str, str], ...] = (
 # common.token_counter→schema/media），它们都在依赖图最底层，互依不引入上层耦合。
 LEAF_GROUP: frozenset[str] = frozenset({"common", "media", "schema"})
 
-# R5 规则内例外（精确到「源文件 → 目标模块」，且**仅当 import 位于函数体内**时生效）：
-# 三条函数内懒加载是设计选择（import 期无结构依赖、无加载副作用），且无重构步骤负责——
-# 登记为规则的一部分，而不是"待清理违规"。其它任何跨组依赖照常变红：包括模块级的
-# 同类 import（same 文件 → 目标，但位置不满足 → 不豁免），由 `in_function` 维度强制。
+# R5 规则内例外（精确到「源文件 → 目标模块」，且**仅当 import 位于函数体内**时生效）：三条函数内懒加载是
+# 设计选择（import 期无结构依赖、无加载副作用），登记为规则的一部分而不是"待清理违规"。其它跨组依赖照常
+# 变红：包括模块级的同类 import（由 `in_function` 维度强制）。
 LEAF_LAZY_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
     {
         ("wing/common/logger.py", "wing.config"),
@@ -395,10 +394,9 @@ def _r1(ctx: ViolationContext) -> bool:
     }
 
 
-# R2 的 agent 侧窄接口：tools 允许从 wing.agent 包根导入的符号（其余符号一律禁止）。
-# 包根放行是刻意的——agent/__init__ 是 ToolContext / current_tool_call_id 的公共
-# re-export 路径；但 WingAgent / Inbound 这类运行时符号不在此列（它们与
-# `from wing.agent.core import WingAgent` 是同一个越层依赖的两种写法）。
+# R2 的 agent 侧窄接口：tools 允许从 wing.agent 包根导入的符号（其余一律禁止）。包根放行是刻意的——
+# agent/__init__ 是 ToolContext / current_tool_call_id 的公共 re-export 路径；WingAgent / Inbound 这类
+# 运行时符号不在此列（它们与 `from wing.agent.core import WingAgent` 是同一种越层依赖的两种写法）。
 AGENT_NARROW_INTERFACE: frozenset[str] = frozenset(
     {"ToolContext", "current_tool_call_id", "tool_context"}
 )
@@ -520,10 +518,8 @@ FIX_HINT = (
     "若确属过渡期现状，登记进 KNOWN_VIOLATIONS（须注明由哪个步骤清除）。"
 )
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 白名单：已知违规的显式豁免（当前为空——历史违规已在结构重构中清零）。
-# 新增违规须修复或登记；条目失效（行号漂移 / 已清除 / 已迁走）同样判红。
-# ─────────────────────────────────────────────────────────────────────────────
+# 白名单：已知违规的显式豁免（当前为空——历史违规已在结构重构中清零）。新增违规须修复或登记；
+# 条目失效（行号漂移 / 已清除 / 已迁走）同样判红。
 
 KNOWN_VIOLATIONS: dict[str, set[str]] = {
     "R1": set(),

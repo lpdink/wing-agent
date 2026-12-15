@@ -20,10 +20,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from wing.schema import Message
 
-# CJK 区间（唯一的分布声明）：Unified Ideographs / Extension A /
-# Compatibility Ideographs / Radicals Supplement。用 C 层扫描数它，别在 Python
-# 里逐字符判——单次估算要走遍整个上下文窗口。计数走 `subn` 而不是 `findall`：
-# 后者为每个命中的字符造一个字符串对象（中文窗口下是几十 MB 的临时列表）。
+# CJK 区间（唯一的分布声明）：Unified Ideographs / Extension A / Compatibility Ideographs / Radicals
+# Supplement。用 C 层扫描数它（单次估算要走遍整个上下文窗口）。计数走 `subn` 而不是 `findall`：后者为
+# 每个命中的字符造一个字符串对象（中文窗口下是几十 MB 的临时列表）。
 _CJK_PATTERN = re.compile("[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff\u2e80-\u2eff]")
 
 

@@ -130,10 +130,8 @@ class _SerializeMixin:
 
             if msg.role == "assistant":
                 blocks = self._serialize_assistant(msg)
-                # 零块 assistant（存量历史的空记录 / thinking 块被剥离的产物）
-                # MUST NOT 发出 content: []——Anthropic 要求 content 至少一个块，
-                # 否则本次及该 session 后续所有请求 400。丢弃是配对安全的：
-                # 零块即无 tool_use，不会有后续 tool_result 引用本条。
+                # 零块 assistant（存量历史的空记录 / thinking 块被剥离的产物）MUST NOT 发出 content: []——Anthropic 要求
+                # content 至少一个块，否则本次及该 session 后续所有请求 400。丢弃是配对安全的：零块即无 tool_use。
                 if not blocks:
                     continue
                 wire = {"role": "assistant", "content": blocks}
@@ -206,10 +204,8 @@ class _SerializeMixin:
                             parts.append(part)
 
         flush_pending()
-        # 合并连续同角色消息：Anthropic Messages API 要求 user/assistant
-        # 严格交替，连续同角色返回 400。两个真实产生路径：tool 消息序列化为
-        # user（tool_result）后紧跟 steer 注入的 user 消息；无效轮次重试续跑
-        # （截断轮的 content 与重试轮的 tool call 相邻两条 assistant）。
+        # 合并连续同角色消息：Anthropic Messages API 要求 user/assistant 严格交替（连续同角色返回 400）。
+        # 两个真实产生路径：tool 消息（user）后紧跟 steer 注入的 user；无效轮次重试续跑（相邻两条 assistant）。
         merged = self._merge_consecutive_messages(anthropic_msgs)
         return "\n\n".join(system_parts), merged
 

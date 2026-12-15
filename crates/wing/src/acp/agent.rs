@@ -818,23 +818,12 @@ async fn run_turn(
             );
         };
 
-        // Ask 事件：elicitation 表单，或回退成逐题 permission（见 `ask` 模块）；答案经
-        // WS `ClientRequest{content, tool_call_id}` 定向 resolve feedback waiter。
-        //
-        // 就地 await（见 `ask` 模块）：同一会话至多一个在途 agent→client
-        // 请求，后续 ask 留在会话事件缓冲里排队（与 TUI 的 ask 面板 FIFO 同语义）。
-        // 等待期间后端轮次被 feedback waiter 阻塞，不会有事件堆积。
-        //
-        // 等客户端作答时**同时等事件流终止**：WS 一断就用默认答案收口，
-        // 让轮次走到下面 `next_event() == None` 的「gateway event stream ended」错误分支——
-        // 否则 `session/prompt` 会一直卡在这条客户端请求上，只以连接消失告终（无可诊断错误）。
-        // 只有 `ask` 是可应答的交互请求：`ask_settled` 是历史，ACP 侧没有
-        // "历史卡片"，它落到别的分支被忽略。
+        // Ask 事件：elicitation 表单（或逐题 permission，见 `ask`）；答案经 WS `ClientRequest` 定向 resolve
+        // feedback waiter。就地 await（同会话至多一个在途 agent→client 请求，后续 ask 排队）；等作答时**同时
+        // 等事件流终止**：WS 一断就用默认答案收口（否则 `session/prompt` 只以连接消失告终）。
         if let WingEvent::Ask { tool_call_id, .. } = &event {
-            // 三路收口：客户端作答 / 事件流已死（默认答案）/ **本会话已请求取消**。
-            //
-            // 取消请求让事件循环立即恢复消费 `interrupted`，即使客户端仍打开权限卡
-            // 或表单，`session/prompt` 也会以 `cancelled` 收口。
+            // 三路收口：客户端作答 / 事件流已死（默认答案）/ **本会话已请求取消**——取消让事件循环
+            // 立即恢复消费 `interrupted`，即使客户端仍开着权限卡或表单，`session/prompt` 也以 `cancelled` 收口。
             let reply = tokio::select! {
                 // `biased` + 取消臂在前：取消已置位时优先走取消路——取消后丢弃应答永远
                 // 安全（轮次本来要以 `cancelled` 收口），随机挑臂没有语义收益。

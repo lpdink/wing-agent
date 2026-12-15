@@ -82,12 +82,8 @@ async fn handle_conn(mut stream: TcpStream, build: Build) {
         }
     }
 }
-// ============================================================
 // Fixtures
-// ============================================================
-// ============================================================
 // Tests
-// ============================================================
 
 /// Bind a port, publish it in a scratch `WING_HOME`, report `build` there.
 async fn start_gateway(build: Build, tag: &str) -> PathBuf {
@@ -112,10 +108,8 @@ async fn a_skewed_gateway_warns_once_on_stderr() {
     );
 
     let warnings: Vec<&str> = stderr.lines().filter(|l| l.contains("Warning")).collect();
-    // A build without git carries the `unknown` sentinel: it has no hash of its
-    // own to compare, and the contract is silence (the unit tests pin that
-    // rule) — so the fixture asks for a warning only when this binary has a
-    // hash to offer.
+    // A build without git carries the `unknown` sentinel: it has no hash to compare, and the contract is silence
+    // (the unit tests pin that rule) — so the fixture asks for a warning only when this binary has a hash to offer.
     if CLI_COMMIT == "unknown" {
         assert!(warnings.is_empty(), "no hash to compare: {stderr:?}");
         return;

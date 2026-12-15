@@ -10,10 +10,8 @@ from wing.db import get_database
 #: job 名称（宿主里的身份；重装靠它 replace）。
 JOB_NAME = "db-reclaim"
 
-#: wing.db 空间回收的巡检周期与首轮延迟（秒）。
-#: 每天一轮：门控（``RECLAIM_MIN_FREE_*``）只在真的攒出一大批空页时才命中，平时这
-#: 个 job 的载荷只是三条只读 PRAGMA。首轮排在启动后 15 s——避开开机第一波（会话
-#: 加载 / 列表订阅），那时 VACUUM 的秒级持锁最容易撞上正事。
+#: wing.db 空间回收的巡检周期与首轮延迟（秒）：每天一轮（门控 ``RECLAIM_MIN_FREE_*`` 平时只跑三条只读 PRAGMA）。
+#: 首轮排在启动后 15 s——避开开机第一波（会话加载 / 列表订阅），那时 VACUUM 的秒级持锁最容易撞上正事。
 DB_RECLAIM_INTERVAL_SECONDS = 86400.0
 DB_RECLAIM_STARTUP_DELAY_SECONDS = 15.0
 

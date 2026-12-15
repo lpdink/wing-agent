@@ -119,11 +119,9 @@ class _StreamMixin:
             tool_id = block.get("id") or ""
             tool_name = block.get("name") or ""
             if not tool_id:
-                # 没有 id 的 tool_use 无法与 tool_result 配对：`_on_block_stop` 本就按
-                # `not call.id` 跳过它（与 OpenAI 流式同形）。块也不能留在权威块数组
-                # 里——`Message.tool_calls` 由块派生，会把它当成一次真实调用执行并
-                # 落链（参数因为在 stop 处早退而丢成 `{}`）。整块丢弃，并留一行日志：
-                # 模型发起的调用无声消失是最坏的形态。
+                # 没有 id 的 tool_use 无法与 tool_result 配对：`_on_block_stop` 本就按 `not call.id` 跳过它，块也不能
+                # 留在权威块数组里（`Message.tool_calls` 由块派生，会把它当成真实调用执行并落链）。整块丢弃，并留
+                # 一行日志：模型发起的调用无声消失是最坏的形态。
                 log.warning(
                     f"dropping tool_use block without an id (name={tool_name!r})"
                 )

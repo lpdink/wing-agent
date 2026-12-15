@@ -757,18 +757,14 @@ fn dump_config_output(doc: &serde_json::Value, show_secrets: bool) -> String {
 
 /// Dispatch CLI command.
 pub async fn dispatch(cli: Cli) -> ExitCode {
-    // Logging is initialized for **every** path — TUI, stdio and all
-    // orchestration subcommands — from this single entry point. Without it the
-    // CLI failed silently: e.g. a dead WS read task in `wing wait` only left a
-    // tracing event that nobody was subscribed to (no subscriber = no file, no
-    // stderr). Idempotent, so the TUI / stdio paths keep calling it too.
+    // Logging is initialized for **every** path — TUI, stdio and all orchestration subcommands — from this
+    // single entry point. Without it the CLI failed silently: e.g. a dead WS read task in `wing wait` left
+    // a tracing event nobody was subscribed to. Idempotent, so the TUI / stdio paths keep calling it too.
     let _log_guard = init_logging();
 
-    // `--resume-session-at`（Claude Code 的"会话截断回滚"旗标）：wing 未实现，
-    // 且**绝不静默忽略**——消费方会据此认为上下文已回退，与 wing 的实际状态
-    // 错位。检查在任何副作用（起网关 / 建会话 / 发请求）之前，且对**任何**调用
-    // 形态生效（stdio / 无子命令 / "顶层旗标 + 子命令"）：只要 clap 收下了它，
-    // 就一定会被拒绝，不存在被谁静默吃掉的路径。
+    // `--resume-session-at`（Claude Code 的"会话截断回滚"旗标）：wing 未实现，且**绝不静默忽略**——
+    // 消费方会据此认为上下文已回退，与 wing 的实际状态错位。检查在任何副作用之前，且对**任何**调用形态
+    // 生效（stdio / 无子命令 / 顶层旗标 + 子命令）：只要 clap 收下了它，就一定会被拒绝。
     if let Some(value) = cli.resume_session_at.as_deref() {
         eprintln!(
             "wing error: {}",
@@ -782,18 +778,9 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         return dispatch_stdio(cli).await;
     }
 
-    // 五条「放错位置的顶层旗标」闸门，**数组顺序即检查顺序**（多条同时放错时报哪一条
-    // 是有语义的，取最靠近用户输入顺序的那条）。
-    //
-    // 这些旗标只服务 stdio 模式，但必须定义在顶层 `Cli` 上——否则 stdio 的参数过滤器
-    // 会静默丢掉它们。代价是：放在子命令之前 clap 照样接受，却没有任何读者。静默忽略
-    // 会让调用方以为自己指定的值生效了（标签没打上、id 没生效、流没开），所以一律
-    // 响亮拒绝（退出码 1）：
-    // - `--tag`：`wing --tag x run ...`（子命令自己的 --tag 在 RunArgs / Command::Tag 上）；
-    // - `--session-id`：只有 stdio 的 create-or-adopt 读它；
-    // - `--include-partial-messages`：只有 stdio 的 stream-json 输出有增量帧；
-    // - `--tool-call-id` / `--agent`：`wing run` / `new` / `acp` 有自己的同名旗标
-    //   （出现在子命令之后即绑定到子命令，顶层保持 None），这条只拦"放在子命令之前"。
+    // 五条「放错位置的顶层旗标」闸门，**数组顺序即检查顺序**。这些旗标只服务 stdio 模式，但必须定义在
+    // 顶层 `Cli` 上——否则 stdio 的参数过滤器会静默丢掉它们；放在子命令之前 clap 照样接受却没人读，所以
+    // 一律响亮拒绝（退出码 1）：`--tag` / `--session-id` / `--include-partial-messages` 等五条。
     let misplaced = [
         misplaced_global_tag_error(&cli.tag),
         misplaced_session_id_error(cli.session_id.as_deref()),
@@ -819,13 +806,9 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 if dump_config {
-                    // Canonical form of the *current* file (`$WING_HOME/tui/config.yaml`): the
-                    // emitter is catalog-driven and shared with the settings panel's save path,
-                    // so there is exactly one declaration. A broken file is reported instead of
-                    // silently dumped as defaults.
-                    //
-                    // Secret leaves are masked unless `--show-secrets`: this output goes to
-                    // stdout, which shells redirect and CI captures.
+                    // Canonical form of the current file (`$WING_HOME/tui/config.yaml`): emitter is catalog
+                    // driven and shared with the settings panel (one declaration). A broken file is reported;
+                    // secret leaves masked unless `--show-secrets` (stdout gets captured).
                     match crate::config::store::read_interface_doc() {
                         Ok(read) => {
                             print!("{}", dump_config_output(&read.doc, show_secrets));
@@ -1136,12 +1119,9 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
                 http_base: http_base.clone(),
                 api_key: api_key.clone(),
             };
-            // 向导是**同进程两段 TUI** 的第一段：它开进程级会话（接驳必须早于本进程任何
-            // 一次 crossterm 事件源创建）。探针判定在这里收束——向导自己的事件循环
-            // （`TerminalEvents`）马上要 poll，而事件源注册之后 fd 0 就不能再换（阴性拆接驳
-            // 只有这一次机会，见 `stdin_proxy::settle_paste_channel`）。
-            // 判定同步阻塞当前 worker（静默终端等到预算上限：本地 150ms / SSH 600ms）——
-            // 与 `ImageSupport::detect` 的既有阻塞形态同款：一次性、有界，且只发生在启动期。
+            // 向导是**同进程两段 TUI** 的第一段：它开进程级会话（接驳必须早于本进程任何一次 crossterm 事件源
+            // 创建）。探针判定在这里收束——向导自己的事件循环马上要 poll，而事件源注册之后 fd 0 就不能再换。
+            // 判定同步阻塞当前 worker（静默终端等到预算上限：本地 150ms / SSH 600ms）：一次性、有界、只在启动期。
             let mut terminal = tui::init_terminal(config.colors.preset)?;
             tui::stdin_proxy::settle_paste_channel();
             install_panic_hook();

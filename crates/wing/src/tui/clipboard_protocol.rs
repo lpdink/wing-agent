@@ -442,10 +442,8 @@ impl Session {
                         self.queue.push_back(pending);
                         Vec::new()
                     } else {
-                        // 队列满 = 这次粘贴被丢弃。丢弃也要出声（与读失败同一条红线：
-                        // 不出现「粘了但什么都没发生」）——App 侧转成 warning toast。
-                        // **丢的不是在途那条**：它没有 id，也就找不到在途的读，所以按
-                        // 「与读无关」投递，别把正在传的那张图的占位符翻成失败态。
+                        // 队列满 = 这次粘贴被丢弃，丢弃也要出声（不出现「粘了但什么都没发生」）——App 侧转 toast。
+                        // **丢的不是在途那条**：它没有 id，按「与读无关」投递，别把在传那张图翻成失败态。
                         tracing::warn!("clipboard: paste event dropped (queue full)");
                         vec![Effect::PasteRejected(ClipboardFailure::QueueFull)]
                     }

@@ -20,12 +20,9 @@ _INITIAL_BACKOFF = 1.0
 #: 跨越「长期不可达」阈值之前的退避上限（秒）。它不是整体上界——之后的
 #: 上限由 ``_MAX_STREAK_BACKOFF`` 定。
 _MAX_BACKOFF = 60.0
-#: 连续失败到这个数之后，主机被当作「长期不可达」：上限从 ``min(_MAX_BACKOFF,
-#: interval)`` 抬到 ``min(interval * _FAILURE_BACKOFF_MULTIPLE,
-#: _MAX_STREAK_BACKOFF)``。6 = ``log2(_MAX_BACKOFF / _INITIAL_BACKOFF)`` 向上取整，
-#: 也就是 ``_INITIAL_BACKOFF * 2**failures`` 首次越过 ``_MAX_BACKOFF`` 的那一步
-#: （``interval < _MAX_BACKOFF`` 的主机更早被自己的 interval 截住）；改这两个常量
-#: 时要同步此值。
+#: 连续失败到这个数之后主机被当作「长期不可达」：上限从 ``min(_MAX_BACKOFF, interval)`` 抬到
+#: ``min(interval * _FAILURE_BACKOFF_MULTIPLE, _MAX_STREAK_BACKOFF)``。6 = ``log2(_MAX_BACKOFF /
+#: _INITIAL_BACKOFF)`` 向上取整；改那两个常量时要同步此值。
 _FAILURE_STREAK = 6
 _FAILURE_BACKOFF_MULTIPLE = 30
 #: 长期不可达时的退避绝对上限（秒，30 分钟）。恢复探测延迟不跟着

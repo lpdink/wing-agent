@@ -224,10 +224,8 @@ impl ChatView {
         let Some(mut at) = self.tool_call_index(tool_call_id) else {
             return Err(Box::new(cell));
         };
-        // Sibling group = contiguous derived cells anchored to this
-        // ToolCall. NOTE: new anchored derived cell types must be
-        // registered in this matches!, or they will be inserted before
-        // earlier siblings and break emission order.
+        // Sibling group = contiguous derived cells anchored to this ToolCall. NOTE: new anchored derived cell
+        // types must be registered in this matches!, or they sort before earlier siblings and break order.
         while self
             .cells
             .get(at + 1)
@@ -954,10 +952,9 @@ mod tests {
 
     #[test]
     fn test_ask_cells_are_addressed_from_the_tail() {
-        // A tool call may reuse its `tool_call_id` (the Bash confirmation
-        // re-asks after a rejected answer), leaving two Ask cells with the same
-        // id. The mirror and the removal must both address the **newest** one —
-        // the panel the app actually owns — or the stale card is stranded.
+        // A tool call may reuse its `tool_call_id` (the Bash confirmation re-asks after a rejected answer), leaving
+        // two Ask cells with the same id. Mirror and removal must both address the **newest** one — the panel the app
+        // owns — or the stale card is stranded.
         use crate::ui::cells::ask_msg::AskMessage;
 
         let mut view = ChatView::new();
@@ -1306,10 +1303,9 @@ mod tests {
         view.tick_bash_timers();
         assert_eq!(view.cells[idx].generation(), before + 1);
 
-        // Result lands (interrupted turns send a synthesized failure result):
-        // status flips away from Pending and ticks stop touching the cell.
-        // NOTE: 字符串内容与 Python 端 _INTERRUPTED_RESULT 语义对应，但此处
-        // 仅作为"任意失败结果"触发状态翻转，内容本身不影响断言。
+        // Result lands (interrupted turns send a synthesized failure result): status flips away from Pending and
+        // ticks stop touching the cell. 字符串内容与 Python 端 `_INTERRUPTED_RESULT` 语义对应，但这里只当"任意
+        // 失败结果"用来触发状态翻转，内容本身不影响断言。
         view.set_tool_result_by_index(idx, "Tool call interrupted by user.".into(), false);
         let frozen = view.cells[idx].generation();
         view.tick_bash_timers();
@@ -1723,10 +1719,9 @@ mod tests {
 
     #[test]
     fn test_streaming_replayed_prefix_stays_visible() {
-        // Mid-turn resume: the cell is replayed with existing content
-        // (replay_messages → push), then live deltas land on the SAME
-        // cell. The stream must be seeded with the replayed prefix —
-        // the rendered view must contain BOTH prefix and delta.
+        // Mid-turn resume: the cell is replayed with existing content (replay_messages → push), then live deltas land
+        // on the SAME cell. The stream must be seeded with the replayed prefix — the rendered view must contain BOTH
+        // prefix and delta.
         let (p, l) = test_ctx();
         let ctx = make_ctx(&p, &l);
         let mut view = ChatView::new();
@@ -1760,10 +1755,8 @@ mod tests {
 
     #[test]
     fn test_streaming_thinking_hidden_mode_no_leak() {
-        // Hidden thinking mode: the stream keeps accumulating but the
-        // visible lines come from the cell's own renderer (the collapsed
-        // label) — the reasoning content must never leak, neither while
-        // streaming nor after the turn-end finalize.
+        // Hidden thinking mode: the stream keeps accumulating but the visible lines come from the cell's own renderer
+        // (the collapsed label) — the reasoning content must never leak, neither while streaming nor after finalize.
         let (p, l) = test_ctx();
         let ctx = CellContext {
             palette: &p,

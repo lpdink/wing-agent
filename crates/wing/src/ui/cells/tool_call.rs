@@ -342,10 +342,8 @@ impl ToolRenderer {
             Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep | Self::TodoWrite => {
                 ResultStrategy::Hidden
             }
-            // ReadImage: the envelope is a single text line the user should
-            // see (mime / dimensions / size / id). Truncated keeps it visible
-            // whole for short results and still folds head/tail if a future
-            // envelope grows into multiple lines.
+            // ReadImage: the envelope is a single text line the user should see (mime / dimensions / size / id).
+            // Truncated keeps it visible whole for short results and still folds head/tail if a future envelope grows.
             Self::Bash | Self::ReadImage | Self::Fallback => ResultStrategy::Truncated,
         }
     }
@@ -598,10 +596,8 @@ impl ToolCallBlock {
     pub fn to_lines(&self, palette: &ThemePalette, max_output: usize) -> Vec<Line<'static>> {
         let renderer = ToolRenderer::from_name(&self.tool_name);
         let status = self.status;
-        // Three registers on the header line: the bullet carries the status
-        // colour, the name is the anchor (bold, primary text), and args +
-        // timer stay quiet — a full screen of calls reads as names first,
-        // parameters second.
+        // Three registers on the header line: the bullet carries the status colour, the name is the anchor (bold,
+        // primary text), and args + timer stay quiet — a full screen of calls reads as names first, parameters second.
         let name_style = Style::default()
             .fg(palette.text)
             .add_modifier(Modifier::BOLD);
@@ -655,11 +651,9 @@ impl ToolCallBlock {
             }
         }
 
-        // Edit streaming: live diff preview, styled like the final DiffView —
-        // `-` rows on the delete tint, `+` rows on the add tint, with the new
-        // text syntax-highlighted. Bands are text-wide only: this layer has no
-        // width budget (the preview is transient and replaced by the real diff
-        // cell once the tool result lands).
+        // Edit streaming: live diff preview, styled like the final DiffView — `-` rows on the delete tint, `+` rows on
+        // the add tint, the new text syntax-highlighted. Bands are text-wide only: this layer has no width budget (the
+        // preview is transient and replaced by the real diff cell once the tool result lands).
         if status == ToolStatus::Streaming && renderer == ToolRenderer::Edit {
             let dim_style = Style::default().fg(palette.dim);
             let del_tint = Style::default().bg(palette.diff_del_bg);

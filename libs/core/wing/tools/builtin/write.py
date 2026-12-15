@@ -47,19 +47,16 @@ async def write_file(path: str, content: str, ctx: ToolContext) -> str:
             with open(target, "w", encoding="utf-8") as f:
                 f.write(content)
         else:
-            # 原子替换（tmp + os.replace，与 Edit 同语义）：写入中途被杀不会
-            # 留下半截文件（原内容要么完整保留、要么整体被替换），并发读者
-            # 也不会读到部分内容。tmp 与目标同目录（同文件系统）、fsync 先于
-            # rename（断电后不会出现"已改名、内容为空"）。父目录自动创建。
+            # 原子替换（tmp + os.replace，与 Edit 同语义）：写入中途被杀不会留下半截文件，并发读者也不会读到部分内容。
+            # tmp 与目标同目录（同文件系统）、fsync 先于 rename（断电后不会出现"已改名、内容为空"）。父目录自动创建。
             atomic_write_text(target, content)
 
         byte_count = len(content.encode("utf-8"))
         new_lines = len(content.splitlines())
 
-        # Emit DiffContentEvent for frontend diff rendering.
-        # Write keeps the full payload (not windowed): `old_text=None` for a
-        # new file (all green), the whole old content on overwrite. Both
-        # revisions therefore start at line 1.
+        # Emit DiffContentEvent for frontend diff rendering. Write keeps the full payload (not windowed):
+        # `old_text=None` for a new file (all green), the whole old content on overwrite — both revisions
+        # start at line 1.
         ctx.emit(
             DiffContentEvent(
                 session_id=ctx.session_id,

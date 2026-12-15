@@ -95,9 +95,8 @@ impl PointerOwner {
         match self {
             PointerOwner::Scrollbar => app.scrollbar_at(column, row).is_some(),
             PointerOwner::SessionSidebar => app.sidebar_contains(column, row),
-            // The composer sits below the chat band, and it is claimed only
-            // while no modal owns the keyboard: the ask panel / model picker /
-            // visible popup are typing into the draft, and placing a cursor or
+            // The composer sits below the chat band, and it is claimed only while no modal owns the keyboard:
+            // the ask panel / model picker / visible popup are typing into the draft, and placing a cursor or
             // copying a fragment under them would race that flow.
             PointerOwner::Composer => {
                 app.composer_contains(column, row) && !app.composer_pointer_blocked()
@@ -223,21 +222,17 @@ impl App {
         self.session_sidebar.cancel_press();
         self.session_sidebar.cancel_resize();
         let owner = self.pointer_owner(column, row);
-        // The bar first: its column overprints the chat band, so grabbing the
-        // grip under the pointer is the only way to drag it. The claim is
-        // consumed once — the geometry it was made through is the one grabbed —
-        // and a bar that is gone by now (a frame moved under the claim) degrades
-        // to "nothing claimed": this is an event path, not a place to panic.
+        // The bar first: its column overprints the chat band, so grabbing the grip under the pointer is the
+        // only way to drag it. The claim is consumed once, and a bar that is gone by now (a frame moved
+        // under the claim) degrades to "nothing claimed": this is an event path, not a place to panic.
         if owner == Some(PointerOwner::Scrollbar) {
             return match self.scrollbar_at(column, row) {
                 Some(geom) => self.grab_scrollbar(&geom, row),
                 None => MouseOutcome::Ignored,
             };
         }
-        // A press off the bar also drops whatever hover / drag look the bar kept
-        // — the same cleanup a focus loss performs — so the outcome cannot be
-        // the region's alone: the repaint the bar asks for wins over the
-        // selection's "nothing to see" verdict.
+        // A press off the bar also drops whatever hover / drag look the bar kept — the same cleanup a focus
+        // loss performs — so the repaint the bar asks for wins over the selection's "nothing to see" verdict.
         let bar_repaint = self.clear_scrollbar_interaction();
         let outcome = match owner {
             Some(PointerOwner::SessionSidebar) => self.sidebar_press(Position::new(column, row)),

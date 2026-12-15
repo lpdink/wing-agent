@@ -291,11 +291,9 @@ impl Images {
         // picture stops being a *link*, and shrinking the table would flip it
         // back); a rebuild starts a new generation, so it starts empty.
         self.known.clear();
-        // The media half restarts with the new content: the old frame's target set, its
-        // in-flight set and its failure records all belong to the previous generation (a
-        // stale id would otherwise be asked for under the new session id, and a receipt
-        // dropped by a session switch must not leave an id "in flight" forever). The bytes
-        // themselves are content-addressed and stay cached.
+        // The media half restarts with the new content: the old frame's target / in-flight / failure sets
+        // belong to the previous generation (a receipt dropped by a session switch would leave an id
+        // "in flight" forever). The bytes themselves are content-addressed and stay cached.
         self.media.forget_content();
         self.rebuild_opts();
     }
@@ -530,14 +528,9 @@ impl Images {
             if masks.iter().any(|mask| frame.area.intersects(*mask)) {
                 continue;
             }
-            // The picture is painted over its caption — the box's first row *is*
-            // the caption row (`▢ alt · W×H`, truncated to the box). Verifying
-            // that here is the narrow form of "the anchor is where the row
-            // arithmetic says it is": a mismatch (a row metric that drifted from
-            // the renderer) leaves the caption in place instead of covering
-            // someone else's text. Skipped when the box starts above the band —
-            // there the caption row is scrolled away and the check is
-            // unanswerable; the rows we would cover are clipped anyway.
+            // The picture is painted over its caption — the box's first row *is* the caption row (`▢ alt · W×H`).
+            // Verifying it pins "the anchor is where the row arithmetic says", so a drifted row metric leaves the
+            // caption in place instead of covering someone else's text. Skipped when the box starts above the band.
             if frame.offset.1 >= 0 && !caption_at(frame.area, buf) {
                 continue;
             }

@@ -895,9 +895,8 @@ mod tests {
         p.move_page(1);
         assert_eq!(p.cursor_at(0), 1);
 
-        // The tab window covers custom pages: the confirm tab stays inside
-        // the centered window while it is near the active page; on the first
-        // pages it is outside the window (no marker glyphs — the window just
+        // The tab window covers custom pages: the confirm tab stays inside the centered window while it is near
+        // the active page; on the first pages it is outside the window (no marker glyphs — the window just
         // scrolls when the user navigates to it).
         let range = window_range(confirm, p.page_count(), PANEL_WINDOW);
         assert_eq!(range, 2..7, "window keeps the confirm tab visible");

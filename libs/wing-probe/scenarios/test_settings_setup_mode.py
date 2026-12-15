@@ -44,11 +44,9 @@ from wing_probe import (
 #: 场景私有 model 名（修复文档里声明它；剧本按 model 名路由）。
 SETUP_MODEL = "probe/settings-setup"
 
-#: 故意不可用的配置：
-#: - ``providers[0].protocol: grpc`` → 字段级 ``invalid_value``（Literal 校验）；
-#: - ``agents[0].model: nope`` → 跨字段 ``unknown_reference``（不在 id 空间）。
-#: 保留一条合法的模型声明：目录为空时实现不报「未命中」（problems.py 的注释），
-#: 那会把跨字段问题吞掉、少一类断言。
+#: 故意不可用的配置：``providers[0].protocol: grpc`` → 字段级 ``invalid_value``；``agents[0].model: nope`` → 跨字段
+#: ``unknown_reference``。保留一条合法的模型声明：目录为空时实现不报「未命中」（problems.py 的注释），那会把跨字段
+#: 问题吞掉、少一类断言。
 BROKEN_CONFIG = f"""\
 # probe: deliberately unusable config (setup mode money scenario)
 providers:

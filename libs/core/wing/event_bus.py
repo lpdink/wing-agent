@@ -129,10 +129,8 @@ class EventBus:
         if target is None:
             event.target = EventTarget(scope="global", client_ids=[])
         elif target.scope == "session":
-            # 收件人**在这里**就按各自的 kinds 白名单筛掉：GatewayServer 先看
-            # client_ids 是否为空再 `json.dumps(wire_dump(event))`（server._on_event），
-            # 所以筛成空的收益是「连序列化都不做」；在 gateway 层再判一次白名单
-            # 只能是白判——那时 JSON 已经造好了。
+            # 收件人**在这里**就按各自的 kinds 白名单筛掉：GatewayServer 先看 client_ids 是否为空再
+            # `json.dumps(wire_dump(event))`（server._on_event），故筛成空能省掉序列化；在 gateway 层再判是白判。
             # Pydantic 校验 client_ids 时复制列表，保持收件人快照与索引独立。
             event.target = EventTarget(
                 scope="client",

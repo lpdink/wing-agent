@@ -365,12 +365,9 @@ fn wrap_cell(cell: &MarkdownLine, width: usize) -> Vec<Vec<MarkdownSegment>> {
                         continue;
                     }
                     let (head, tail) = split_str_by_width(remaining, space_left);
-                    // Safety valve (same as `wrap::hard_break`): a width-2
-                    // glyph cannot fit a degenerate 1-column budget, so the
-                    // split hands back an empty head. Advance one char
-                    // anyway — the row overflows by the glyph's width, but
-                    // the loop must consume its input (it used to spin and
-                    // grow `lines` without bound on a narrow CJK table).
+                    // Safety valve (same as `wrap::hard_break`): a width-2 glyph cannot fit a 1-column budget,
+                    // so the split hands back an empty head. Advance one char anyway — the row overflows by
+                    // the glyph's width but the loop must consume its input (it used to spin on CJK tables).
                     let (head, tail) = if head.is_empty() {
                         let end = remaining
                             .char_indices()

@@ -266,11 +266,9 @@ impl StdioRenderer {
             self.reset_terminal_ledger();
             return ended;
         }
-        // 被打断的轮次后端**不发** `turn_result`、也**不发** `done`（半截内容作为
-        // partial assistant 提交进链）：前端在这里补一条终态帧，否则编排器永远
-        // 等不到终态——SDK 的 `streamInput` 在 canUseTool/hooks 存在时以「首个
-        // result」门住 `endInput()`，缺了这条帧 stdin 永不关闭、CLI 进程与 WS
-        // 订阅一起滞留。合成帧即轮末（后端不会再来一条 `done`）。
+        // 被打断的轮次后端**不发** `turn_result`、也**不发** `done`（半截内容作为 partial assistant 提交进链）：
+        // 前端在这里补一条终态帧，否则编排器永远等不到终态（SDK 的 `streamInput` 以「首个 result」门住
+        // `endInput()`，缺了这条帧 stdin 永不关闭）。合成帧即轮末（后端不会再来一条 `done`）。
         if matches!(event, WingEvent::Interrupted { .. }) {
             let ended = self.handle_interrupted(event);
             self.reset_terminal_ledger();
@@ -401,10 +399,8 @@ impl StdioRenderer {
             }
 
             // ── 增量帧（`--include-partial-messages`） ──
-            //
-            // wing 的三路流式事件翻译成 Anthropic SSE 事件（见 `stream.rs`）。
-            // **门控在这里**：不开 flag 时这些事件与改造前一样被忽略（既不产
-            // 帧也不喂状态机），输出逐字节不变。
+            // wing 的三路流式事件翻译成 Anthropic SSE 事件（见 `stream.rs`）。**门控在这里**：不开 flag 时这些事件
+            // 与改造前一样被忽略（既不产帧也不喂状态机），输出逐字节不变。
             WingEvent::Text { content, .. } if self.include_partial_messages => {
                 let events = self.stream.text(content);
                 self.emit_stream_events(events);
@@ -450,10 +446,9 @@ impl StdioRenderer {
                     })
                     .collect();
 
-                // 增量帧收口：`--include-partial-messages` 下，这条消息的
-                // `message_start…message_stop` 必须在快照帧**之前**闭合
-                // （SDK 契约：最终完整消息仍会作为独立消息到来）。无在途
-                // 消息时是 no-op（不开 flag / 这条消息没有增量）。
+                // 增量帧收口：`--include-partial-messages` 下，这条消息的 `message_start…message_stop` 必须在快照帧
+                // **之前**闭合（SDK 契约：最终完整消息仍会作为独立消息到来）。无在途消息时是 no-op（不开 flag /
+                // 这条消息没有增量）。
                 self.stream.set_model(model);
                 let stream_id = self.stream.current_id().map(str::to_string);
                 let snapshot_stop_reason = stop_reason
@@ -512,14 +507,9 @@ impl StdioRenderer {
                 meta,
                 ..
             } => {
-                // `content` deliberately lands in two protocol fields:
-                // `message.content[0]` (the tool_result block) and
-                // `tool_use_result` — the SDK's per-tool metadata slot, which
-                // wing fills with its own flat shape rather than the native
-                // CLI's tool-specific payload. Two contract slots, one
-                // rendering: no consumer in this repo reads both.
-                // 合成结果 = 中断收口的痕迹（结果先于 interrupted 事件到达，
-                // 见 `INTERRUPTED_TOOL_RESULT`）。
+                // `content` deliberately lands in two protocol fields: `message.content[0]` (the tool_result block) and
+                // `tool_use_result` — the SDK's per-tool metadata slot, filled with wing's own flat shape. Two contract
+                // slots, one rendering: no consumer in this repo reads both. 合成结果 = 中断收口的痕迹。
                 if *is_error && content == INTERRUPTED_TOOL_RESULT {
                     self.tool_phase_aborted = true;
                 }

@@ -63,28 +63,9 @@ pub enum TermEvent {
     Tick,
 }
 
-// ---------------------------------------------------------------------------
-// Mouse reporting (DECSET 1000 + 1002 + 1006, plus 1003 when hover pays off)
-//
-// Written by hand instead of using `crossterm::event::EnableMouseCapture`:
-// the crossterm helper also enables RXVT coordinates (`?1015`). We only want
-// key press/release plus button-motion (drag) events in SGR encoding, and the
-// full `MouseEvent` (kind / modifiers / 0-based column & row) reaching the
-// app, which is what the text selection and scrollbar changes build on.
-//
-// `?1003` (any-motion / hover) is what lets the scrollbar highlight while the
-// pointer rests on it. It is the *only* place this mode is turned on, and the
-// only mode gated by the environment: a multiplexer forwards every pointer
-// movement with noticeable lag, so under tmux / zellij / screen the bar falls
-// back to button motion — clicks, drags and the wheel are still reported,
-// only the hover enhancement is lost (same trade-off as Pi,
-// `tui-alt-screen.ts:350-363`).
-//
-// Alternate scroll (DECSET 1007) is deliberately NOT used: it makes the
-// terminal translate the wheel into plain Up/Down keys, which are
-// indistinguishable from real arrow keys and therefore get swallowed by any
-// panel that navigates with Up/Down.
-// ---------------------------------------------------------------------------
+// Mouse reporting (DECSET 1000 + 1002 + 1006, plus 1003 when hover pays off): hand-written (not
+// `EnableMouseCapture`, which also enables RXVT `?1015`). ?1003 (any-motion) is enabled only here and
+// gated off under multiplexers (they forward motion with lag); 1007 (alt scroll) is NOT used.
 
 /// Environment variables meaning "pointer events pass through a multiplexer".
 const MULTIPLEXER_ENV: [&str; 3] = ["TMUX", "ZELLIJ", "STY"];
@@ -457,11 +438,9 @@ fn enable_paste_events(w: &mut impl io::Write) -> io::Result<()> {
 /// 必须在 crossterm 事件源首次创建之前调用（fd 0 在此时已经确定：阳性时是 pty slave）。
 pub fn spawn_event_stream() -> mpsc::Receiver<TermEvent> {
     let mut slot = event_task_slot();
-    // 全进程只调一次（真实调用点只有 `app::run_app`）：第二次 spawn 要么覆盖旧 handle
-    // （旧任务永远停不下来），要么（收尾过之后再 spawn）踩上不复位的 `EVENT_STOP`——新流
-    // 在循环顶立即退出，键盘永久哑掉且零日志。常开断言（而不是 debug_assert!）：这个
-    // 不变量被打破时的静默失败比启动路径上响一声坏得多；断言先于任何 spawn，所以失败
-    // 调用什么都不留（`tests/tui_event_stream_once.rs` 钉住拒绝路径）。
+    // 全进程只调一次（真实调用点只有 `app::run_app`）：第二次 spawn 要么覆盖旧 handle（旧任务永远停不下来），
+    // 要么踩上不复位的 `EVENT_STOP`——新流在循环顶立即退出，键盘永久哑掉且零日志。常开断言（不是
+    // debug_assert!）：这种静默失败比启动路径上响一声坏得多；断言先于任何 spawn（`tests/tui_event_stream_once.rs`）。
     assert!(
         slot.is_none() && !EVENT_STOP.load(Ordering::SeqCst),
         "spawn_event_stream must run once per process"
@@ -744,10 +723,9 @@ mod tests {
 
     #[test]
     fn test_sequences_leave_out_forbidden_modes() {
-        // ?1015 is RXVT coordinates (we want SGR / 1006 only) and ?1007
-        // (alternate scroll) turns the wheel into arrow keys. ?1003 is
-        // allowed in the any-motion variant only — the multiplexer variant
-        // and the teardown must never enable it.
+        // ?1015 is RXVT coordinates (we want SGR / 1006 only) and ?1007 (alternate scroll) turns the wheel into arrow
+        // keys. ?1003 is allowed in the any-motion variant only — the multiplexer variant and the teardown must never
+        // enable it.
         for seq in [ENTER_BYTES, ENTER_BYTES_BUTTON_MOTION_ONLY, LEAVE_BYTES] {
             for forbidden in ["?1015", "?1007"] {
                 assert!(
@@ -828,10 +806,9 @@ mod tests {
 
     #[test]
     fn test_disable_order_reverses_enable_order() {
-        // High-bit-first teardown: the terminal must never sit in a state
-        // where motion tracking is still on while SGR encoding is off. The
-        // teardown is shared by both enable variants, so it disables the
-        // union (turning off a mode that was never on is a no-op).
+        // High-bit-first teardown: the terminal must never sit with motion tracking on while SGR encoding is off. The
+        // teardown is shared by both enable variants, so it disables the union (turning off a mode that was never on
+        // is a no-op).
         let mut expected: Vec<(u32, bool)> =
             parse_modes(&ansi_of(EnableMouseReporting { any_motion: true }))
                 .into_iter()
@@ -851,11 +828,9 @@ mod tests {
 
     #[test]
     fn test_term_event_mouse_keeps_coordinates_and_modifiers() {
-        // Type guard only: it fails to compile if the payload stops carrying
-        // the full `MouseEvent` (kind / modifiers / 0-based coords), which is
-        // what selection & scrollbar build on. The actual forwarding in
-        // `spawn_event_stream` is covered end-to-end by
-        // `tests/tui_event_stream_events.rs` (pty-fed real sequences).
+        // Type guard only: it fails to compile if the payload stops carrying the full `MouseEvent` (kind / modifiers /
+        // 0-based coords), which selection & scrollbar build on. The forwarding in `spawn_event_stream` is covered
+        // end-to-end by `tests/tui_event_stream_events.rs` (pty-fed real sequences).
         let event = TermEvent::Mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::ScrollUp,
             column: 42,

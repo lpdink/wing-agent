@@ -572,13 +572,9 @@ impl App {
             .popup
             .update_from_input(&text, self.view.session_id().unwrap_or_default())
         {
-            // 流式守卫**不拦**这一支：`update_from_input` 只在候选缺失时返回
-            // action，所以这条 fetch 就是**面板的首帧**（等待态画不画得出东西
-            // 因命令而异——`/fork` / `/agents` 会显示一条命令占位行——所以判据
-            // 不能看画没画出来，只能看是不是首帧）。丢掉它面板永远停在占位上：
-            // 没有任何路径在 turn 结束时补发（响应路径挂在 fetch 结果上，不挂在
-            // turn 状态上）。它也不打扰正在跑的一轮：intent 是 spawn 出去的只读
-            // GET；"打开即刷新"的请求另有下文的 `!streaming` 守卫。
+            // 流式守卫**不拦**这一支：`update_from_input` 只在候选缺失时返回 action，所以这条 fetch 就是
+            // **面板的首帧**（判据只能看是不是首帧——等待态画不画得出东西因命令而异）。丢掉它面板永远停在
+            // 占位上：没有路径在 turn 结束时补发。它也不打扰在跑的一轮：intent 是 spawn 出去的只读 GET。
             match action {
                 PopupAction::FetchBranches => {
                     self.push_intent(AppIntent::FetchBranches);
@@ -761,14 +757,9 @@ impl App {
 
         match payload {
             FetchPayload::Info(info) => {
-                // The model identity group travels whole: `model_id` is the
-                // reference word, `model` the call name, `provider_name` the
-                // runtime fact (info ships it now — no more "clear the provider
-                // when the model changes" guesswork). The display label falls
-                // back to the local `/api/models` snapshot only when the
-                // gateway did not ship one, so a reconnect does not drop a
-                // label that is already known: by id when there is one, by
-                // call name for id-less sessions (display only).
+                // The model identity group travels whole: `model_id` is the reference word, `model` the
+                // call name, `provider_name` the runtime fact. The display label falls back to the local
+                // `/api/models` snapshot only when the gateway shipped none (by id, else by call name).
                 let model_display_name = info.model_display_name.clone().or_else(|| {
                     match info.model_id.as_deref().filter(|id| !id.trim().is_empty()) {
                         Some(id) => self.model_display_label(id),
@@ -821,10 +812,8 @@ impl App {
                         panel.set_sources(self.model_sources.clone());
                         self.sync_model_panel_cell();
                     } else if self.model_panel_pending {
-                        // The user typed `/model` before the cache was
-                        // available — deliver the panel now that the fetch
-                        // completed.  Clear the flag so a subsequent fetch
-                        // (refresh) does NOT reopen after the user closes it.
+                        // The user typed `/model` before the cache was available — deliver the panel now that the
+                        // fetch completed. Clear the flag so a later refresh does NOT reopen it.
                         self.model_panel_pending = false;
                         let panel =
                             ModelPanel::new(self.model_sources.clone(), self.current_model_id());

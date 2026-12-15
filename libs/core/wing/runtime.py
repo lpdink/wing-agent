@@ -1049,11 +1049,9 @@ class WingRuntime:
         try:
             current_doc, current_fp = read_document(catalog=catalog)
         except ConfigDocumentError as exc:
-            # 文件存在但读不出文档（YAML 语法错 / 顶层不是映射）。**事务照常继续**：
-            # 这正是「配置写坏 ⇒ 开设置面板修」在语法错这条分支上的兑现——
-            # 否则面板保存永远 ok=false、用户只剩手改文件一条路。
-            # 现文档视为**空**：未知键无从保留、旧密钥无从回填（回执里显式警告）。
-            # 指纹仍然算（= 文件字节的 sha256）——乐观并发不因文件坏了而失效。
+            # 文件存在但读不出文档（YAML 语法错 / 顶层不是映射）。**事务照常继续**：这正是「配置写坏 ⇒ 开设置面板修」在
+            # 语法错分支上的兑现——否则面板保存永远 ok=false。现文档视为**空**（未知键无从保留、旧密钥无从回填，回执里
+            # 显式警告）；指纹仍算（文件字节的 sha256）——乐观并发不因文件坏了而失效。
             current_doc = SparseDocument(data={})
             current_fp = ConfigFingerprint(value=exc.fingerprint)
             warnings.append(UNPARSEABLE_CONFIG_WARNING)
@@ -1062,12 +1060,9 @@ class WingRuntime:
         if base is not None and base != current_fp.value:
             raise SettingsConflictError(current_fp.value)
 
-        # ③ 密文回填：null = 保留磁盘现值（真实值只在这里被读、从不回显）。
-        #    列表项按**身份**配对（identity_field）；配不上且长度变化 / 槽位已被认领
-        #    → 宁可不猜：该密钥被丢弃（必填 → problem），并且**必须让用户看见**
-        #    （静默错配是数据损坏级的——A 的密钥写给 B，回执不报告）。
-        #    等长下标回落（(b)）保留下来的值同样**出声**（它和「重命名」在文档里
-        #    不可区分）。
+        # ③ 密文回填：null = 保留磁盘现值（真实值只在这里被读、从不回显）。列表项按**身份**配对（identity_field）；
+        # 配不上且长度变化 / 槽位已被认领 → 宁可不猜：该密钥被丢弃（必填 → problem），并且**必须让用户看见**
+        # （静默错配是数据损坏级的）。等长下标回落保留下来的值同样**出声**。
         resolution = resolve_secrets(
             SparseDocument(data=document), current_doc, catalog
         )

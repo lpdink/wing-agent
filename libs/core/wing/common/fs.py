@@ -80,10 +80,8 @@ def _write_atomically(
     tmp = _tmp_path(path)
     mode = _target_mode(path)
     try:
-        # O_NOFOLLOW：tmp 名可预测（pid + tid），目标目录里若被预置同名符号
-        # 链接，裸 open 会写穿到链接指向的文件并把链接装到目标路径上——拒绝
-        # 打开（失败清理会删掉它）。陈旧普通 tmp 文件仍被 O_TRUNC 复用。
-        # Windows 无该标志（getattr 兜底 0，那里也建不出符号链接的 tmp）。
+        # O_NOFOLLOW：tmp 名可预测（pid + tid），目标目录里若被预置同名符号链接，裸 open 会写穿到链接指向的
+        # 文件并把链接装到目标路径上——拒绝打开（失败清理会删掉它）。Windows 无该标志（getattr 兜底 0）。
         fd = os.open(
             tmp,
             os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),

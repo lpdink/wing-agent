@@ -262,10 +262,8 @@ impl DiffView {
             Some(old) => {
                 let diff = TextDiff::from_lines(old.as_str(), self.new_text.as_str());
 
-                // Absolute line numbers: both counters start one line before
-                // the window, so every row — and the `@@` header `flush_block`
-                // derives from that starting pair — carries the real file line
-                // instead of a window-relative index.
+                // Absolute line numbers: both counters start one line before the window, so every row — and the
+                // `@@` header `flush_block` derives from that pair — carries the real file line, not a window index.
                 let mut old_consumed = self.old_start_line.saturating_sub(1);
                 let mut new_consumed = self.new_start_line.saturating_sub(1);
                 let block_before = (old_consumed, new_consumed);
@@ -346,11 +344,9 @@ fn flush_block(entries: &mut Vec<Entry>, block: &mut Vec<Row>, before: (usize, u
 /// stays continuous. `Paragraph`'s own wrap would break them back to column 0,
 /// sliding the code out from under the numbers and cutting the band short.
 fn render_row(plan: &Plan, row: &Row, palette: &ThemePalette, width: usize) -> Vec<Line<'static>> {
-    // The hanging indent only pays while the code column gets at least as
-    // much width as the gutter itself; below that (or at the gutter's own
-    // width, where nothing is left over) the row renders as a single
-    // over-wide line and the layout's full-width wrap is the better deal —
-    // it keeps more columns of code per row than a wrap glued to the gutter.
+    // The hanging indent only pays while the code column gets at least as much width as the gutter itself; below
+    // that the row renders as a single over-wide line and the layout's full-width wrap is the better deal — it
+    // keeps more columns of code per row than a wrap glued to the gutter.
     let gutter = plan.gutter_width();
     let wrap_limit = width
         .checked_sub(gutter)

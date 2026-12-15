@@ -24,11 +24,9 @@ RG_TIMEOUT = 60.0
 #: stderr 只保留尾部这么多字节：错误文案只用到结尾几行，全量捕获是无界的。
 STDERR_LIMIT = 64 * 1024
 
-#: ``asyncio.StreamReader.readline()`` 的行长上限。默认 64 KiB 太紧——超长行会抛
-#: ``ValueError``。实际输出远小于它：content 模式带 ``--max-columns=200``，ripgrep
-#: 把超长的**匹配行**和**上下文行**都换成占位串（实测：``[Omitted long matching
-#: line]`` / ``[Omitted long context line]``），行里剩下的只有路径 + 行号；其它模式
-#: 的行是路径或计数。1 MiB 对路径长度上限（PATH_MAX 4 KiB）也有 250× 余量。
+#: ``asyncio.StreamReader.readline()`` 的行长上限。默认 64 KiB 太紧（超长行抛 ``ValueError``）。实际输出远小于它：
+#: content 模式带 ``--max-columns=200``，ripgrep 把超长的匹配行和上下文行都换成占位串，行里只剩路径 + 行号；
+#: 其它模式的行是路径或计数。1 MiB 对 PATH_MAX（4 KiB）也有 250× 余量。
 LINE_LIMIT = 1 << 20
 
 

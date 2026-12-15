@@ -125,10 +125,9 @@ fn render_prose_block(text: &str, env: &mut CodeBlockRenderEnv<'_>) -> Vec<Markd
         RenderOpts {
             prose_depth: env.opts.prose_depth - 1,
             trim_trailing_blank: false,
-            // Indented blocks are re-parsed and then spliced in with the
-            // enclosing block's prefix, which shifts every column: an anchor
-            // computed here would be misaligned, so nested renders never
-            // produce one (the image keeps the link path — see `images`).
+            // Indented blocks are re-parsed and then spliced in with the enclosing block's prefix, which shifts
+            // every column: an anchor computed here would be misaligned, so nested renders never produce one (the
+            // image keeps the link path — see `images`).
             images: ImageOpts::off(),
             ..env.opts
         },

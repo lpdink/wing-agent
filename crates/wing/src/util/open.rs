@@ -533,10 +533,9 @@ mod tests {
 
     #[test]
     fn bare_relative_targets_still_have_their_line_suffix_split_off() {
-        // `src/main.rs:10` is classified as a path (no scheme) but never matches
-        // the renderer's "local path" rule, so the gated suffix helper would
-        // leave `:10` glued to the file name and every such link would report
-        // "no such file".
+        // `src/main.rs:10` is classified as a path (no scheme) but never matches the renderer's "local path" rule, so
+        // the gated suffix helper would leave `:10` glued to the file name and every such link would report "no such
+        // file".
         for (raw, path, line, column) in [
             ("src/main.rs:10", "src/main.rs", Some(10), None),
             ("src/main.rs:10:5", "src/main.rs", Some(10), Some(5)),

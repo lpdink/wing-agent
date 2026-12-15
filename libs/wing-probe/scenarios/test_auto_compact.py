@@ -61,10 +61,8 @@ CONTEXT_WINDOW = 1000
 KEEP_RECENT = 400
 COMPACT_WINDOW = CONTEXT_WINDOW - KEEP_RECENT
 
-#: 每一轮服务端回报的 prompt_tokens（**必须增长**）：压缩的两个阈值与 apply 都锚在
-#: 它上面（本地估算只在没有任何可信 usage 时兜底）。300 → 900 → 1200 → 1500：
-#: 第 3 轮组装时 total=900 跨过 early（600），第 4 轮组装时 total=1200 跨过
-#: apply（1000）。
+#: 每一轮服务端回报的 prompt_tokens（**必须增长**）：压缩的两个阈值与 apply 都锚在它上面。300 → 900 → 1200 →
+#: 1500：第 3 轮组装时 total=900 跨过 early（600），第 4 轮组装时 total=1200 跨过 apply（1000）。
 SERVER_TOKENS = (300, 900, 1200, 1500)
 
 #: 压缩产物（假 Provider 的压缩调用返回带 ``<summary>`` 的文本）。

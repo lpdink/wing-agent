@@ -269,20 +269,17 @@ impl Widget for ChatViewWidget<'_> {
             self.view.scroll_offset = max_scroll;
         }
 
-        // Re-enable auto_scroll if scrolled to bottom — unless a drag has the
-        // contract frozen (`unfollow`): "at the bottom" is exactly where such
-        // a drag starts, and re-arming here would let the next streaming delta
-        // yank the view (and the highlighted rows) away.
+        // Re-enable auto_scroll if scrolled to bottom — unless a drag has the contract frozen (`unfollow`): "at the
+        // bottom" is exactly where such a drag starts, and re-arming here would let the next streaming delta yank the
+        // view (and the highlighted rows) away.
         if !self.view.follow_frozen && self.view.scroll_offset >= max_scroll && total > 0 {
             self.view.auto_scroll = true;
         }
 
         let scroll = self.view.scroll_offset;
 
-        // Record the geometry this frame was rendered with. The selection
-        // maps content rows ↔ screen rows through it, so it must be the value
-        // the frame *ended up* using — auto-scroll pinning and the clamp
-        // above may have moved it after the frame started.
+        // Record the geometry this frame was rendered with. The selection maps content rows ↔ screen rows through it,
+        // so it must be the value the frame *ended up* using — auto-scroll pinning and the clamp may have moved it.
         self.view.geometry = ChatGeometry {
             area,
             scroll_offset: scroll,
@@ -298,10 +295,9 @@ impl Widget for ChatViewWidget<'_> {
         // by the app *after* every overlay — see `ui::chat_view::image`.
         let mut frame_images: Vec<FrameImage> = Vec::new();
 
-        // Left padding (columns) of every drawn band row, in row order — the
-        // copy path skips it (`frame_insets`). Recorded by the very walk that
-        // draws the row, like the link and picture tables, so the layout has a
-        // single implementation: a row's padding is what its drawer says it is.
+        // Left padding (columns) of every drawn band row, in row order — the copy path skips it (`frame_insets`).
+        // Recorded by the very walk that draws the row, like the link and picture tables, so a row's padding is what
+        // its drawer says it is.
         let mut frame_insets: Vec<u16> = Vec::with_capacity(visible);
 
         // Virtualized rendering: header + cells.
@@ -332,15 +328,9 @@ impl Widget for ChatViewWidget<'_> {
             }
         }
 
-        // Render cells + pending messages in one virtual coordinate space
-        // (accumulated starts after header). Pending messages extend the
-        // space below all committed cells, so auto-scroll keeps the user's
-        // queued submissions in view while the turn streams on above them.
-        //
-        // Every row this walk draws also appends its left padding to
-        // `frame_insets`; the copy path reads that table instead of replaying
-        // the layout (the test `frame::tests::snapshot_row_insets_match_the_rendered_rows`
-        // compares the table against the columns actually written).
+        // Render cells + pending messages in one virtual coordinate space (accumulated starts after header), pending
+        // extending below all committed cells so auto-scroll keeps queued submissions in view. Every row this walk
+        // draws appends its left padding to `frame_insets`; the copy path reads that table instead of replaying.
         let cell_count = self.view.cell_heights.len();
         let pending_count = self.view.pending_heights.len();
         let first = self
@@ -389,18 +379,13 @@ impl Widget for ChatViewWidget<'_> {
                 cell_visible as u16,
             );
 
-            // User-message bubbles inset their text (2 left, 1 top, 1 bottom) and scroll it
-            // one row ahead of the cell (line 0 lives under the top padding). A picture's
-            // screen row must be derived from **the same two numbers the Paragraph below
-            // uses** — `cell_area.y + top_pad` and `skip - 1` — or a scrolled bubble places
-            // its picture one row above the caption and the paint pass refuses it (the box
-            // stays empty).
+            // User-message bubbles inset their text (2 left, 1 top, 1 bottom) and scroll it one row ahead of the
+            // cell (line 0 lives under the top padding). A picture's screen row must use the same two numbers as
+            // the Paragraph below — `cell_area.y + top_pad` and `skip - 1` — or it lands a row above the caption.
             let user_pads = cached.cell().is_user_bubble().then(|| {
-                // Padding rows only consume visible height while actually on screen:
-                // once the cell top is scrolled past (skip > 0) the top padding is gone,
-                // and the bottom padding only exists when the cell end lies inside the
-                // window. Reserving both unconditionally clipped the last text row
-                // whenever the cell top was scrolled off (big-paste / replay bug).
+                // Padding rows consume visible height only while on screen: once the cell top is scrolled past
+                // (skip > 0) the top padding is gone, and the bottom padding exists only when the cell end lies
+                // inside the window. Reserving both clipped the last text row (big-paste / replay bug).
                 (usize::from(skip == 0), usize::from(cell_end <= view_end))
             });
             let (img_render_y, img_skip, img_visible) = match user_pads {
@@ -425,10 +410,8 @@ impl Widget for ChatViewWidget<'_> {
                 },
             );
 
-            // Pre-wrapped cells (streaming Thinking / AssistantMessage,
-            // before and after their turn-end reconcile): every line is
-            // already ≤ width — blit the visible slice directly, no
-            // Paragraph wrap Composer, no to_vec clone.
+            // Pre-wrapped cells (streaming Thinking / AssistantMessage, before and after their turn-end
+            // reconcile): every line is already ≤ width — blit the visible slice, no Paragraph wrap, no clone.
             let epoch = cached.candidates_epoch();
             let prewrapped = cached.is_prewrapped(content_area.width, &self.ctx);
             let cell = cached.compute_cell_frame(content_area.width, &self.ctx);
@@ -481,14 +464,9 @@ impl Widget for ChatViewWidget<'_> {
                 img_visible,
             );
 
-            // User messages (normal / pending / discarded): fill full-width
-            // background before text rendering.
-            // Line.style(bg) only covers text width (ratatui Paragraph limitation),
-            // so we pre-fill the cell area with the background color.
-            // Text is rendered in an inset area for padding (2 left, 1 top, 1 bottom).
-            //
-            // The inset is `media::LEFT_INSET` (one declaration shared with `frame`'s copy
-            // table and `cached_cell`'s wrap width).
+            // User messages (normal / pending / discarded): fill full-width background before text rendering —
+            // `Line.style(bg)` only covers text width (ratatui limit). Text renders in an inset area (2 left,
+            // 1 top, 1 bottom) whose inset is shared with `frame`'s copy table and `cached_cell`'s wrap width.
             if let Some((top_pad, bottom_pad)) = user_pads {
                 let bg = Style::default().bg(self.ctx.palette.surface);
                 for y in cell_area.y..cell_area.y + cell_area.height {

@@ -398,13 +398,9 @@ mod tests {
         assert_ne!(first, second, "two encodings reused the same image id");
     }
 
-    // ── The limits are re-checked at the read ──────
-    //
-    // `decode` is the only place that reads a file for drawing, and it is
-    // reached a frame or more after the probe that admitted the path. The
-    // budgets therefore have to hold at the read itself: the file on disk may
-    // have been swapped for another one in between (rewriting the same path is
-    // how a model publishes a new picture).
+    // The limits are re-checked at the read: `decode` is the only place that reads a file for drawing, and it is
+    // reached a frame or more after the probe that admitted the path. The budgets must hold at the read itself —
+    // the file may have been swapped in between (rewriting the same path is how a model publishes a new picture).
 
     #[test]
     fn decode_refuses_a_file_that_grew_past_the_byte_budget() {
@@ -460,12 +456,9 @@ mod tests {
         );
     }
 
-    // ── The layout's rows are the encoder's rows ────────────────────
-    //
-    // The contract this step installs: `render::markdown::anchor_rows` reserves
-    // exactly the rows `encode` draws. Both call `fit_cells`, so the two can
-    // only agree — these tests are what makes "only" checkable, and what would
-    // go red if either side went back to its own formula.
+    // The layout's rows are the encoder's rows: `render::markdown::anchor_rows` reserves exactly the rows `encode`
+    // draws. Both call `fit_cells`, so the two can only agree — these tests make "only" checkable, and would go
+    // red if either side went back to its own formula.
 
     /// The acceptance table of the step, end to end: for every (picture, cell,
     /// width) the frame hands the encoder `target = (cols, anchor_rows(…))` and

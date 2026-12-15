@@ -50,11 +50,9 @@ LOCK_FILENAME = "gateway.lock"
 #: 见 ``common.utils.is_valid_session_id``）：它永远不会被当成一个会话 id 枚举出来。
 SESSIONS_LOCK_FILENAME = ".gateway.lock"
 
-#: 进程退出码：同一个数据目录已被另一个活着的网关占着。
-#:
-#: 刻意**不是** 2——argparse 的用法错误与 ``wing`` 的 ``EXIT_CODE_USAGE`` 都是 2，
-#: 读日志的人会把「有人占着」误读成「参数写错了」。75 = sysexits ``EX_TEMPFAIL``：
-#: 临时性失败，等占位者退出后重试。
+#: 进程退出码：同一个数据目录已被另一个活着的网关占着。刻意**不是** 2（argparse 用法错误与 ``wing`` 的
+#: ``EXIT_CODE_USAGE`` 都是 2，会被误读成「参数写错了」）。75 = sysexits ``EX_TEMPFAIL``：临时性失败，等占位者
+#: 退出后重试。
 EXIT_CODE_INSTANCE_LOCKED = 75
 
 #: 读锁文件的上限（字节）：内容是几十字节的 JSON，读到垃圾也不该无界分配。

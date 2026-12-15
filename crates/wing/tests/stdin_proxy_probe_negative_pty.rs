@@ -82,10 +82,9 @@ fn a_negative_probe_drops_the_splice_and_leaves_the_plain_input_path() {
     let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
     assert_eq!(&buf[..n as usize], b"q");
 
-    // 阴性拆解是进程级结论：向导段跑完后主 TUI 的第二次 `init_terminal()` 会再走一遍
-    // `install()`——它必须是个空操作。先模拟向导段的第一次 poll（事件源单例在这里注册，
-    // 此时 fd 0 已是原 tty），再调 install：任何重装都会把 fd 0 从单例底下换走（B1 形态：
-    // 泵吃掉就绪、键盘永久哑掉）。
+    // 阴性拆解是进程级结论：向导段跑完后主 TUI 的第二次 `init_terminal()` 会再走一遍 `install()`——它必须是
+    // 空操作。先模拟向导段的第一次 poll（事件源单例在这里注册，此时 fd 0 已是原 tty），再调 install：任何重装
+    // 都会把 fd 0 从单例底下换走（B1 形态：泵吃掉就绪、键盘永久哑掉）。
     assert!(
         !crossterm::event::poll(Duration::from_millis(1)).expect("wizard poll"),
         "没有输入的 1ms poll 必须超时"

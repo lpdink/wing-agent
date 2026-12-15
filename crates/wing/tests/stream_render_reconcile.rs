@@ -103,20 +103,16 @@ fn shapes() -> Vec<(&'static str, String)> {
             "intro\r\n\r\n```rust\r\nlet x = 1;\r\nlet y = 2;\r\n".into(),
         ),
         // --- streaming/reference reconciliations found on real sessions ---
-        // A blank line right before the closing fence is dropped by the
-        // reference (its body is `trim_end_matches('\n')`d); the code cache
-        // must hold it as provisional until a non-empty line follows, or a
-        // chunk boundary between the blank line and the closer leaves an
-        // extra body line in the resting state.
+        // A blank line right before the closing fence is dropped by the reference (its body is
+        // `trim_end_matches('\n')`d); the code cache must hold it as provisional until a non-empty line follows.
         ("fence_body_ends_blank", "```rust\nlet x = 1;\n\n```\n\nafter\n".into()),
         (
             "fence_body_ends_blanks",
             "intro\n\n```\nline one\n\n\n```\n\nafter\n".into(),
         ),
-        // A BARE fence that interrupts a list slice: the fence line is the
-        // opener and must not be reprocessed as its own closer (it has no
-        // info string, so a closer check matches it), or the splitter
-        // promotes an empty block and renders the body as prose.
+        // A BARE fence that interrupts a list slice: the fence line is the opener and must not be
+        // reprocessed as its own closer (it has no info string, so a closer check matches it), or the
+        // splitter promotes an empty block and renders the body as prose.
         (
             "list_then_bare_fence",
             "- item one\n- item two\n\n```\nlet x = 1;\n```\n\nafter the block\n".into(),
@@ -125,10 +121,8 @@ fn shapes() -> Vec<(&'static str, String)> {
             "list_immediately_then_bare_fence",
             "- item one\n- item two\n```\nlet x = 1;\n```\n\nafter\n".into(),
         ),
-        // An indented block that RESOLVES to nothing (an empty list item):
-        // the tail separator before it must not survive the collapse, and at
-        // the top of a cell the collapsed block's own blank line keeps the
-        // first-line prefix.
+        // An indented block that RESOLVES to nothing (an empty list item): the tail separator before it must
+        // not survive the collapse, and at the top of a cell the collapsed block's blank keeps the prefix.
         ("indented_block_empty_item", "intro\n\n    1.\n\n    2.\n".into()),
         (
             "indented_block_empty_item_first",
@@ -170,9 +164,8 @@ fn shapes() -> Vec<(&'static str, String)> {
             "before\n\n    indented prose line\nimmediately after\n\nend\n".into(),
         ),
         // --- math (LaTeX) shapes ---
-        // The formulas themselves must render (character grids, equal in both
-        // profiles); everything the engine declines must stay the source, and
-        // code / currency must not become math.
+        // The formulas themselves must render (character grids, equal in both profiles); everything the engine declines
+        // must stay the source, and code / currency must not become math.
         (
             "math_inline",
             "Before $x^2 + y^2 = z^2$ and $\\alpha + \\beta$ and $\\mathbb{R}^n$ after.\n\nNext paragraph.".into(),
@@ -233,10 +226,8 @@ fn shapes() -> Vec<(&'static str, String)> {
             "see [a](http://x/\\(y\\)) and [b](http://x/\\(y\\) \"t \\(z\\)\") here\n\nafter".into(),
         ),
         (
-            // NOTE: no `[ref]` USE — a reference-style link resolves at document
-            // scope, so it renders literally while streaming (see the module
-            // header). The destination itself is covered by the unit and
-            // integration tests in `math.rs` / `math_render.rs`.
+            // NOTE: no `[ref]` USE — a reference-style link resolves at document scope, so it renders literally while
+            // streaming (see the module header). The destination itself is covered by `math.rs` / `math_render.rs`.
             "math_reference_definition",
             "[ref]: http://x/\\(y\\) \"title \\(z\\)\"\n\nuse \\(a\\)\n\nafter".into(),
         ),
@@ -303,12 +294,9 @@ fn shapes() -> Vec<(&'static str, String)> {
             "math_quoted_fence_bare_closer_after_quoted",
             "> ~~~\n> a\n\n> b\n~~~\n\nafter\n".into(),
         ),
-        // NOTE: the backtick variant of the shape above is NOT here — a quoted
-        // backtick fence goes through `ensure_fences_on_own_line`, whose
-        // insertion lands differently depending on the chunk boundary. Both
-        // this build and the `a946327` baseline diverge from the reference for
-        // one chunk size (5), so it is pre-existing noise, registered as a known
-        // boundary instead of asserted here.
+        // NOTE: the backtick variant of the shape above is NOT here — a quoted backtick fence goes through
+        // `ensure_fences_on_own_line`, whose insertion lands differently depending on the chunk boundary. Both this
+        // build and the `a946327` baseline diverge for one chunk size (5): pre-existing noise, a known boundary.
         (
             "math_list_fence_prefixed_closer",
             "- ~~~\n  a\n  ~~~\n\nafter\n".into(),
@@ -350,12 +338,9 @@ fn shapes() -> Vec<(&'static str, String)> {
             "- ```\n  \n  \n\n\n  ```\n```\n\n\\(x\\) after\ntext \\(a\\)\n".into(),
         ),
         (
-            // NOTE: `  - ``` … > ``` ` (an item fence followed by a quote +
-            // backtick fence) is NOT here: the backtick fence goes through
-            // `ensure_fences_on_own_line`, whose insertion lands differently
-            // depending on the chunk boundary — both this build and the
-            // `a946327` baseline diverge from the reference for some chunk
-            // sizes (different ones), so it is pre-existing noise.
+            // NOTE: `  - ``` … > ``` ` is NOT here either: the backtick fence goes through `ensure_fences_on_own_line`,
+            // whose insertion lands differently depending on the chunk boundary — both this build and the `a946327`
+            // baseline diverge for some chunk sizes (different ones), pre-existing noise.
             "math_list_fence_then_top_fence",
             // Tilde fences: the backtick variants of these container shapes go
             // through `ensure_fences_on_own_line` (see the NOTE above).
@@ -682,10 +667,8 @@ fn image_shapes() -> Vec<(&'static str, String)> {
             "image_at_the_top",
             "![first](./plots/a.png)\n\ntext after\n".into(),
         ),
-        // The picture is smaller than the box used to be: the box is now the
-        // fitted footprint (52×26 cells at width 120, 20×20 at width 40), so
-        // the anchor block shrinks with the header instead of reserving 36
-        // rows — the case the shared row contract exists for.
+        // The picture is smaller than the box used to be: the box is now the fitted footprint (52×26 cells
+        // at width 120, 20×20 at width 40), so the anchor block shrinks with the header instead of 36 rows.
         (
             "image_smaller_than_the_box",
             "before\n\n![icon](./plots/small.png)\n\nafter\n".into(),
@@ -695,12 +678,8 @@ fn image_shapes() -> Vec<(&'static str, String)> {
             "![a](./plots/a.png)\n\n# Heading\n\nbody\n".into(),
         ),
         // --- a label that spans a soft break ---
-        //
-        // The soft break flushes the line the label opened on, so the saved
-        // segment index outlives the line it was recorded against. The shape
-        // must reconcile on both tiers (it is a link, and it is definitely not
-        // an anchor) and must never panic — on `develop` it did, with ≥ 2
-        // inline segments before the label.
+        // The soft break flushes the line the label opened on, so the saved segment index outlives the line
+        // it was recorded against. The shape must reconcile on both tiers and never panic.
         (
             "image_multiline_alt",
             "foo `bar` ![l1\nl2](./plots/a.png)\n\nafter\n".into(),
@@ -865,11 +844,9 @@ fn reconcile_matrix_images() {
         "the image corpus must produce anchors, got {anchored}"
     );
 
-    // The small picture is the shape this contract exists for: its box is the
-    // *fitted* footprint at every width, not the 36-row reservation an aspect
-    // assumption would have guessed. Asserted against the shared function the
-    // layout and the encoder both call — a stale formula on either side goes
-    // red here as well as in `ui::image::encode`'s own reconciliation.
+    // The small picture is the shape this contract exists for: its box is the *fitted* footprint at every width, not
+    // the 36-row reservation an aspect assumption would have guessed. Asserted against the shared function the layout
+    // and the encoder both call — a stale formula on either side goes red here too.
     let small = "before\n\n![icon](./plots/small.png)\n\nafter\n";
     for &width in WIDTHS {
         let composed = full_render(

@@ -464,10 +464,8 @@ fn message_body_lines(msg: &SessionMessage, filter: Filter) -> Vec<String> {
             Element::Reasoning => push_paragraph(&mut lines, reasoning(msg)),
             Element::ToolCall => {
                 for tc in msg.tool_calls() {
-                    // The call id prints so call and result (`← id`) lines can
-                    // be matched. Absent `arguments` prints as `()`, explicit
-                    // null as `(null)` — the distinction the typed mirror keeps
-                    // on purpose.
+                    // The call id prints so call and result (`← id`) lines can be matched. Absent `arguments` prints as
+                    // `()`, explicit null as `(null)` — the distinction the typed mirror keeps on purpose.
                     let args = tc
                         .arguments
                         .as_ref()
@@ -754,10 +752,9 @@ mod tests {
 
     #[test]
     fn unknown_filter_names_are_rejected_by_the_vocabulary() {
-        // The old module matched unknown values with `_ => true`: `--filter
-        // user,content` (and every typo) silently printed the unfiltered view.
-        // The vocabulary is now closed — clap rejects anything else before the
-        // request (see `tail_filter_e2e` for the process-level proof).
+        // The old module matched unknown values with `_ => true`: `--filter user,content` (and every typo)
+        // silently printed the unfiltered view. The vocabulary is now closed — clap rejects anything else
+        // before the request (see `tail_filter_e2e` for the process-level proof).
         for bogus in ["bogus", "", "user,", "*", "assistant_content"] {
             assert!(
                 FilterArg::from_str(bogus, false).is_err(),
@@ -804,11 +801,9 @@ mod tests {
 
     #[test]
     fn filter_content_includes_tool_call_messages() {
-        // Element-wise selection: carrying tool calls does not disqualify a
-        // message from yielding its text — the old purity rule ("no
-        // tool_calls") silently dropped every tool-call turn's narration.
-        // Tool-only messages still pass no `content`: there is no text to
-        // strip.
+        // Element-wise selection: carrying tool calls does not disqualify a message from yielding its text —
+        // the old purity rule ("no tool_calls") silently dropped every tool-call turn's narration. Tool-only
+        // messages still pass no `content`: there is no text to strip.
         let msgs = rows(vec![
             assistant_msg(),
             json!({"role": "assistant", "content": "plain"}),
@@ -867,12 +862,9 @@ mod tests {
 
     #[test]
     fn mistyped_field_drops_row_from_named_filters() {
-        // One mismatched mirrored field (here `uuid`) fails the whole decode:
-        // the row leaves every element filter — even one unrelated to the bad
-        // field (`--filter user`) — and prints without a body, so `--json`
-        // selection shrinks with it. The old sniffing rendered the readable
-        // fields instead. Out-of-contract payloads only: `serialize_message`
-        // types every field, so the backend never produces this.
+        // One mismatched mirrored field (here `uuid`) fails the whole decode: the row leaves every element
+        // filter — even one unrelated to the bad field — and prints without a body. Out-of-contract payloads
+        // only: `serialize_message` types every field, so the backend never produces this.
         let msgs = rows(vec![
             json!({"role": "user", "content": "hi", "uuid": 5}),
             json!({"role": "user", "content": "real"}),
@@ -973,13 +965,9 @@ mod tests {
 
     #[test]
     fn all_renders_the_text_of_a_row_no_element_owns() {
-        // `all` is "no filter", not just the union of the vocabulary. A row
-        // whose role no element owns carries text that no filter name selects
-        // — the `[rewind_to_root]` sentinel (`role: "system"`, the only node
-        // left on the chain after a rewind to the root) is the one the backend
-        // really writes. Rendering nothing for a selected row is the silent
-        // content loss this module exists to prevent: the pre-element renderer
-        // printed that text, and `--json` (raw payloads) still does.
+        // `all` is "no filter", not just the union of the vocabulary: a row whose role no element owns (the
+        // `[rewind_to_root]` sentinel, `role: "system"`) carries text no filter name selects. Rendering nothing
+        // for a selected row is the silent content loss this module exists to prevent (`--json` still prints it).
         let rows = rows(vec![json!({
             "role": "system",
             "uuid": "u-sys",
@@ -989,9 +977,8 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert!(render(&selected, filter("all")).contains("[rewind_to_root]"));
 
-        // Element filters never select such a row — it carries no element, so
-        // none of them renders its text (which is why the fallback cannot
-        // widen a filtered view). The row reaches the renderer only through
+        // Element filters never select such a row — it carries no element, so none of them renders its text
+        // (which is why the fallback cannot widen a filtered view). The row reaches the renderer only through
         // `all`, and there the fallback is its last section.
         let sentinel = decoded(json!({
             "role": "system",
@@ -1102,11 +1089,9 @@ mod tests {
 
     #[test]
     fn user_content_never_leaks_another_section() {
-        // Regression, user-reported (`20261010-074437-440e10fb`): `--filter
-        // user,content` matched no arm, so `matches_filter`'s `_ => true`
-        // selected every row and the section filter fell back to `All` — the
-        // output was the *unfiltered* view (reasoning, tool calls, tool
-        // results), i.e. a silent degrade.
+        // Regression, user-reported (`20261010-074437-440e10fb`): `--filter user,content` matched no arm, so
+        // `matches_filter`'s `_ => true` selected every row and the section filter fell back to `All` — the
+        // output was the *unfiltered* view (reasoning, tool calls, tool results), i.e. a silent degrade.
         let rows = corpus();
         let parsed = filter("user,content");
         let selected = filter_messages(&rows, parsed);
@@ -1130,11 +1115,9 @@ mod tests {
 
     #[test]
     fn text_and_json_agree_on_the_selected_elements() {
-        // The core contract, once per value of the vocabulary: one filter
-        // yields the same element set in text and in `--json`. Sentinels make
-        // element presence checkable on both sides; the `user`-side cases pin
-        // the foreign-section rule (a user message's reasoning must leak
-        // nowhere).
+        // The core contract, once per value of the vocabulary: one filter yields the same element set in text
+        // and in `--json`. Sentinels make element presence checkable on both sides; the `user`-side cases pin
+        // the foreign-section rule (a user message's reasoning must leak nowhere).
         let cases: &[(&str, Value, &[&str])] = &[
             ("content", assistant_msg(), &["the answer"]),
             ("reasoning", assistant_msg(), &["thinking hard"]),
@@ -1240,9 +1223,8 @@ mod tests {
 
     #[test]
     fn body_lines_all_renders_tool_result_once() {
-        // Regression: the default `all` view printed a tool message's content
-        // twice — once as the text section (full copy) and once as the tool
-        // result. A tool message has no assistant text: its content *is* the
+        // Regression: the default `all` view printed a tool message's content twice — once as the text section
+        // (full copy) and once as the tool result. A tool message has no assistant text: its content *is* the
         // result, so the result element is its only renderer.
         let msg = decoded(tool_result_msg());
         let all = message_body_lines(&msg, filter("all"));
@@ -1261,12 +1243,9 @@ mod tests {
 
     #[test]
     fn body_lines_all_truncates_long_tool_result_once() {
-        // `all` reuses the tool-result rendering verbatim — header/separator
-        // excluded, a tool message is its result element and nothing else
-        // (hence exactly the 3 result lines: blank, `← id`, truncated body).
-        // Pinning the whole body — not just a copy count — is the point: a
-        // second renderer would necessarily add lines. `--json` carries the
-        // stored content in full (the module docs carry the caps).
+        // `all` reuses the tool-result rendering verbatim — a tool message is its result element and nothing
+        // else (hence exactly the 3 result lines: blank, `← id`, truncated body). Pinning the whole body is the
+        // point: a second renderer would add lines. `--json` carries the stored content in full.
         let long = "x".repeat(600);
         let msg = decoded(json!({
             "role": "tool",
@@ -1282,11 +1261,9 @@ mod tests {
 
     #[test]
     fn body_lines_tool_result_is_never_routed_through_the_text_element() {
-        // Element × tool-message matrix: a tool message's `content` is its
-        // result, so only the result element renders it — never the text
-        // element (that is what used to double-print it under `all`). The
-        // regression is invisible under `--filter content` because that filter
-        // selects assistant messages and so never reaches a tool row.
+        // Element × tool-message matrix: a tool message's `content` is its result, so only the result element
+        // renders it — never the text element (that is what used to double-print it under `all`). The
+        // regression is invisible under `--filter content` because that filter never reaches a tool row.
         let msg = decoded(tool_result_msg());
         for element in Element::ALL {
             let joined =

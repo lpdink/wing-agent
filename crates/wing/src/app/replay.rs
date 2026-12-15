@@ -160,10 +160,9 @@ pub fn replay_events(
                 answer,
                 ..
             } => {
-                // The finished half of an ask round: rendered as a read-only card
-                // through the very entry the live lane uses, so live and resume
-                // cannot disagree. It was never an answerable flow, so nothing is
-                // registered; the anchor keeps the card where live drew it.
+                // The finished half of an ask round: rendered as a read-only card through the very entry the live lane
+                // uses, so live and resume cannot disagree. Nothing is registered (it was never answerable); the anchor
+                // keeps the card where live drew it.
                 if questions.is_empty() {
                     // Live answered this one cancelled on the spot and left this
                     // line; the record must leave the same one (nothing else can
@@ -242,19 +241,9 @@ pub fn replay_messages(
                 chat.push_committed_user_message(uuid, body);
             }
             "assistant" => {
-                // Cell order mirrors the live stream (reasoning → text → tool
-                // calls): the model streams its text first and the tool calls
-                // after, and `push` inserts the ReAct separator whenever a
-                // text/thinking cell follows a ToolCall. Pushing the calls
-                // first put every "now doing X" sentence below its own tool
-                // cards and dragged the separator in between the announcement
-                // and the calls.
-                //
-                // Known limitation (needs a projection change to fix): the
-                // payload flattens `content_blocks` into content + tool_calls,
-                // so text emitted *after* a tool_use inside one message cannot
-                // be recovered — this order restores the streaming shape the
-                // projection can still express.
+                // Cell order mirrors the live stream (reasoning → text → tool calls): `push` inserts the ReAct
+                // separator whenever a text/thinking cell follows a ToolCall, so pushing calls first put the
+                // announcement below its own cards. Known limitation: text after a tool_use is not recoverable.
 
                 // Reasoning content (thinking).
                 if let Some(reasoning) = &reasoning_content
@@ -288,12 +277,9 @@ pub fn replay_messages(
                     call_ids.push(tc.id);
                     chat.push(ChatCell::ToolCall(block));
                 }
-                // Where this message's cells end — the ask cards of **any** of its
-                // calls belong there: live pushes a card when the ask event
-                // arrives, i.e. once every call of the message has been drawn.
-                // Any tool can ask (`ctx.ask_feedback` is part of the tool context),
-                // so this is recorded per call rather than only for the one tool
-                // that asks by name; an anchor nothing claims is inert.
+                // Where this message's cells end — the ask cards of **any** of its calls belong there: live pushes a
+                // card when the ask event arrives, i.e. once every call of the message has been drawn. Any tool can
+                // ask, so this is recorded per call; an unclaimed anchor is inert.
                 for tool_call_id in call_ids {
                     anchors.record(&tool_call_id, chat.len());
                 }
@@ -329,12 +315,9 @@ pub fn replay_messages(
                     }
                 });
 
-                // Known limitation: the stored projection carries no failure
-                // flag (`serialize_message` emits role / content / uuid /
-                // reasoning_content / tool_calls / tool_call_id only), so a
-                // replayed result always renders as success — a failed call
-                // that was resumed loses its red state. Honest fix: the
-                // projection carries the fact.
+                // Known limitation: the stored projection carries no failure flag (`serialize_message` emits role /
+                // content / uuid / reasoning_content / tool_calls / tool_call_id only), so a replayed result always
+                // renders as success — a resumed failed call loses its red state. The fix: carry the fact.
                 chat.set_tool_result_by_index(idx, content, true);
 
                 if let Some(cell) = todo_cell {
@@ -499,10 +482,8 @@ mod tests {
 
     #[test]
     fn test_replay_assistant_cell_order_matches_live_stream() {
-        // The live lane renders in stream order: reasoning → text → tool
-        // calls. Replay used to push the calls first (the order its own code
-        // happened to list them in), so a text that announces its tool calls
-        // sat BELOW them.
+        // The live lane renders in stream order: reasoning → text → tool calls. Replay used to push the calls first
+        // (the order its own code happened to list them in), so a text that announces its tool calls sat BELOW them.
         let mut chat = ChatView::new();
         let messages = vec![json!({
             "role": "assistant",
@@ -531,10 +512,9 @@ mod tests {
 
     #[test]
     fn test_replay_react_separator_lands_between_turns_not_inside_a_message() {
-        // Two turns, each announcing its tool calls in text. The only ReAct
-        // separator is the one before the second turn's thinking block — the
-        // buggy call-then-text order grew a second one between each sentence
-        // and the calls it announced.
+        // Two turns, each announcing its tool calls in text. The only ReAct separator is the one before the second
+        // turn's thinking block — the buggy call-then-text order grew a second one between each sentence and the
+        // calls it announced.
         let mut chat = ChatView::new();
         let messages = vec![
             json!({
@@ -882,10 +862,9 @@ mod tests {
 
     #[test]
     fn test_replay_events_event_before_anchor_in_chain_order() {
-        // Chain order places the diff BEFORE the assistant message (events
-        // are persisted during tool execution, ahead of the turn commit).
-        // The two-pass replay (messages first, events second) makes the
-        // anchor exist by the time the diff is applied — order-independent.
+        // Chain order places the diff BEFORE the assistant message (events are persisted during tool execution,
+        // ahead of the turn commit). The two-pass replay (messages first, events second) makes the anchor exist by
+        // the time the diff is applied — order-independent.
         let mut chat = ChatView::new();
         let messages = vec![json!({
             "role": "assistant",
@@ -934,11 +913,9 @@ mod tests {
 
     #[test]
     fn test_replay_events_capability_dispatch_skips_unrenderable() {
-        // Capability dispatch (NOT a policy whitelist): a type with no renderer
-        // here is skipped for forward tolerance. The backend already filters the
-        // chain down to fact events, so twins (tool_call_result) never reach
-        // replay; this asserts the frontend keeps no "twin must not render"
-        // policy of its own — it simply has no renderer for these types.
+        // Capability dispatch (NOT a policy whitelist): a type with no renderer here is skipped for forward
+        // tolerance. The backend already filters the chain down to fact events, so twins never reach replay;
+        // this asserts the frontend keeps no "twin must not render" policy of its own.
         let mut chat = ChatView::new();
         let messages = vec![json!({"role": "user", "content": "hi"})];
         let events = vec![

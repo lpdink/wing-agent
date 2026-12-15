@@ -76,10 +76,9 @@ def _register_error_handlers(app: FastAPI) -> None:
     async def _on_session_archived(
         request: Request, exc: SessionArchivedError
     ) -> JSONResponse:
-        # 404 + 显式 error 码（同 setup_mode 的手法）：状态码与"真不存在"一致
-        # （不给探测反馈），但 error 码让客户端能给出**可行动**的提示而不是
-        # 干巴巴的 "session not found"。SessionArchivedError 刻意不是 LookupError
-        # ——路由的 `except LookupError` 不会把它吞成普通 404，这里才收得到。
+        # 404 + 显式 error 码（同 setup_mode 的手法）：状态码与"真不存在"一致（不给探测反馈），error 码让客户端
+        # 能给出**可行动**的提示。SessionArchivedError 刻意不是 LookupError——路由的 `except LookupError` 不会
+        # 把它吞成普通 404，这里才收得到。
         return error_response(404, str(exc), error="session_archived")
 
 
@@ -148,20 +147,9 @@ def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
     app.state.terminals = terminals
     app.state.loop_lag_sampler = loop_lag_sampler
     gateway_metrics.install()
-    # 客户端协商 gzip 才压缩（Accept-Encoding 命不命中由请求头决定，没有开关）。
-    # 不协商的客户端 body 与 Content-Length 不变，但 ≥minimum_size 的响应会多一条
-    # Vary: Accept-Encoding（identity 也一样——响应随 Accept-Encoding 变化，共享缓存
-    # 靠它区分）。<minimum_size 的响应完全不进这条路径；206 / 已带 Content-Encoding
-    # / 排除表里的类型（text/event-stream、image/png|jpeg|gif|webp|avif、audio/*、
-    # video/*、font/woff*、application/zip|gzip|x-gzip|grpc…）原样透传——排除表是
-    # **显式清单**而不是 `image/*` 通配：`image/svg+xml`、`image/bmp` 照压。
-    # 放最内层：鉴权 / setup 守门的拒绝响应（几十字节）不经压缩。
-    # 压缩在事件循环上做，只有**单条** body message ≥ thread_minimum_size（128 KiB，
-    # Starlette 默认）时才卸载到线程：一次发完的 JSON（session list / archive）整块
-    # 走线程；FileResponse（64 KiB 分块）与 fleet 代理的流式块都小于阈值，仍在 loop 上
-    # （实测 zlib(6)：7 KB 0.12 ms、793 KB 4.86 ms）。
-    # 口径变化：HttpMetricsMiddleware 在最外层，duration 从此**包含**压缩耗时（不含
-    # 卸载到线程那部分的 loop 时间）；不另加指标。
+    # 客户端协商 gzip 才压（无开关）：不协商者 body / Content-Length 不变，≥minimum_size 加 Vary: Accept-Encoding。
+    # <阈值 / 206 / 已带 Content-Encoding / 排除表（显式清单，非 image/* 通配——svg+xml、bmp 照压）透传。
+    # 放最内层（守门拒绝不经它）；loop 上压缩，单条 body ≥128 KiB 才卸载到线程；duration 含压缩（HttpMetrics 最外层）。
     app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
     # Starlette 后 add 的在外层。HTTP 计量在最外层，覆盖预检和鉴权拒绝。
     # CORS 在鉴权外侧应答无凭据预检。鉴权先于 setup 守门检查 loopback。

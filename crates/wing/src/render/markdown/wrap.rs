@@ -114,11 +114,9 @@ pub(crate) fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
             out.push(source.trim_end().to_string());
             continue;
         }
-        // Hanging indent: only spaces are indentation (a tab is not width-stable
-        // across terminals), capped at half the width. The cap keeps a deeply
-        // indented line readable instead of squeezing its body into nothing:
-        // without it `indent ≥ width` leaves one column of body, which the
-        // caller's clamp then cuts back to invisible spaces.
+        // Hanging indent: only spaces are indentation (a tab is not width-stable across terminals), capped at
+        // half the width. The cap keeps a deeply indented line readable: without it `indent ≥ width` leaves one
+        // column of body, which the caller's clamp then cuts back to invisible spaces.
         let indent_width = source.len() - source.trim_start_matches(' ').len();
         let hanging = indent_width.min(width / 2);
         let prefix = " ".repeat(hanging);
@@ -127,10 +125,9 @@ pub(crate) fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
         let before = out.len();
         for (a, b) in wrap_ranges(body, body_width) {
             let row = body[a..b].trim_end();
-            // A hard-broken atom can leave a whitespace-only remainder (the
-            // trailing space of `"word "` becomes a piece of its own) — that
-            // is an artefact of cutting, not content. Emitting it would draw a
-            // stray blank row in a notice (or an empty line in prose).
+            // A hard-broken atom can leave a whitespace-only remainder (the trailing space of `"word "` becomes a
+            // piece of its own) — an artefact of cutting, not content. Emitting it would draw a stray blank row in a
+            // notice (or an empty line in prose).
             if row.is_empty() {
                 continue;
             }
@@ -315,10 +312,9 @@ fn hard_break(flat: &str, cs: usize, ce: usize, width: usize, ranges: &mut Vec<(
         } else {
             head.len()
         };
-        // Whitespace-only pieces never become a row: an over-wide atom like
-        // `"word "` is cut *including* its trailing space, which would land as
-        // a piece of its own — a phantom blank line in prose, a stray rail row
-        // in a notice.
+        // Whitespace-only pieces never become a row: an over-wide atom like `"word "` is cut *including* its
+        // trailing space, which would land as a piece of its own — a phantom blank line in prose, a stray rail
+        // row in a notice.
         if !flat[s..s + hl].trim().is_empty() {
             ranges.push((s, s + hl));
         }

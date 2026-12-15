@@ -559,10 +559,9 @@ impl Widget for StatusBar<'_> {
         // 命中区是**本帧事实**：先清空，画出来才回填（见 [`StatusBarRegions`]）。
         *self.regions = StatusBarRegions::default();
 
-        // Render the left chain — capacity runs out at the right edge of the
-        // band the right cluster leaves; the first segment that does not fit
-        // ends the chain (positions stay stable, nothing jumps around). 左链先
-        // 拿到剩余列数：模型段要在自己那一格里先降级（见 `left_chain`）。
+        // Render the left chain — capacity runs out at the right edge of the band the right cluster leaves; the first
+        // segment that does not fit ends the chain (positions stay stable). 左链先拿到剩余列数：模型段要在自己那一格
+        // 里先降级（见 `left_chain`）。
         let limit = area.right().saturating_sub(right_width + 1);
         let segments = self.left_chain(limit.saturating_sub(area.x));
         let mut x = area.x;
@@ -1214,10 +1213,9 @@ mod tests {
 
     #[test]
     fn the_two_faces_are_the_pin_and_the_model() {
-        // 行里有两块面，都是 `Chip::key` 的安静档：pin 那三列（命中区）与模型段。
-        // 宽度、降级、明暗全在 `ui::chip`，这里钉的是"真的用了它"，不是另一份算式。
-        // （fixture 是 ASCII：宽字形的尾格在 Buffer 里是 reset 格，CJK 模型名会让
-        // `runs` 在每个字形后各切一刀 —— 那是投影的记账方式，不是真机上的缝。）
+        // 行里有两块面，都是 `Chip::key` 的安静档：pin 那三列（命中区）与模型段。宽度、降级、明暗全在
+        // `ui::chip`，这里钉的是"真的用了它"，不是另一份算式。（fixture 是 ASCII：宽字形的尾格在 Buffer 里是
+        // reset 格，CJK 模型名会让 `runs` 在每个字形后各切一刀——那是投影的记账方式，不是真机上的缝。）
         for palette in [ThemePalette::default(), light()] {
             let cells = cells_with(&palette, &busy(), SID, 200);
             let bands = runs(&cells, |cell| cell.bg != Color::Reset);
@@ -1380,10 +1378,9 @@ mod tests {
 
     #[test]
     fn the_mode_outlives_the_provider_when_the_row_runs_out() {
-        // 优先级：模型 → 模式 → provider。132 列 + 满配数据（24 字符 id、累计用量
-        // 全满）时 provider 让出、强调点留下；宽到放得下两者时，模式仍然排在
-        // provider 之前。132（而不是更早的 120）是两位小数记法后的预算：右侧
-        // 累计用量比整数百分比长 7 列，120 列时模式与 provider 都已让出。
+        // 优先级：模型 → 模式 → provider。132 列 + 满配数据时 provider 让出、强调点留下；宽到放得下两者时，模式
+        // 仍排在 provider 之前。132（不是更早的 120）是两位小数记法后的预算：右侧累计用量比整数百分比长 7 列，
+        // 120 列时模式与 provider 都已让出。
         let tight = render_bar(&busy(), SID, 132).0.join("");
         assert!(tight.contains("think:medium"), "{tight:?}");
         assert!(!tight.contains("dashscope"), "{tight:?}");
@@ -1462,10 +1459,9 @@ mod tests {
 
     #[test]
     fn test_the_thinking_label_carries_the_effort_when_known() {
-        // `· think` / `· think:high` —— 中间点与左侧链条同一套分隔符（不然
-        // `DeepSeek-Flash MacMachine think` 读起来是三个连写的词）。模式排在
-        // provider **之前**：它是全行唯一的强调点，被截断吃掉的强调点不成其为强调点
-        // （见 `the_mode_outlives_the_provider_when_the_row_runs_out`）。
+        // `· think` / `· think:high` —— 中间点与左侧链条同一套分隔符（不然 `DeepSeek-Flash MacMachine think`
+        // 读起来是三个连写的词）。模式排在 provider **之前**：它是全行唯一的强调点，被截断吃掉的强调点不成其为
+        // 强调点（见 `the_mode_outlives_the_provider_when_the_row_runs_out`）。
         let data = StatusData {
             model: "m".into(),
             provider: Some("p".into()),

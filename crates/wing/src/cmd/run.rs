@@ -307,11 +307,9 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
             )
         };
 
-    // 3. Register the wake-up BEFORE sending the prompt: a fast child could
-    //    otherwise finish between the send and the registration and we would
-    //    lose the only notification we care about. Failures are warnings —
-    //    notify is a soft mechanism (same posture as lineage), and an explicit
-    //    `--notify-to` mistake is reported verbatim rather than swallowed.
+    // 3. Register the wake-up BEFORE sending the prompt: a fast child could otherwise finish between the
+    //    send and the registration and we would lose the only notification we care about. Failures are
+    //    warnings — notify is a soft mechanism, and an explicit `--notify-to` mistake is reported verbatim.
     let answering = args.tool_call_id.is_some();
     // One read of the caller env feeds both the wake target and attribution.
     let caller = common::session_id_from_env();
@@ -337,14 +335,9 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         },
     };
 
-    // 4. Send prompt (non-blocking — the HTTP call returns immediately,
-    //    the agent processes asynchronously). Always sent, including on
-    //    resume: `wing run -r <sid> -p "next task"` resumes + sends.
-    //    `--tool-call-id` routes the prompt to a pending Ask's feedback
-    //    waiter instead of the session inbox (answering an ask).
-    //
-    //    Inside an agent's shell the request also reports who is sending
-    //    (`origin_session_id`); the prompt itself is sent as given.
+    // 4. Send prompt (non-blocking — the HTTP call returns immediately, the agent processes asynchronously).
+    //    Always sent, including on resume. `--tool-call-id` routes the prompt to a pending Ask's feedback
+    //    waiter instead of the session inbox; inside an agent's shell it also reports `origin_session_id`.
     let attribution = common::plan_attribution(caller);
     if let Err(e) = http
         .send_message(
@@ -355,14 +348,9 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         )
         .await
     {
-        // The prompt never went out: drop the registration instead of leaving a
-        // trigger that would fire on some later completion nobody asked about.
-        //
-        // Only our own row. A registration that merely *refreshed* an existing
-        // subscription (`created == false`) belongs to whoever set it up: cancelling
-        // it would destroy their explicit `wing watch --times N -p "..."` — the very
-        // state this command promises never to overwrite — and leave the child with
-        // nobody to wake.
+        // The prompt never went out: drop the registration instead of leaving a trigger for a later completion
+        // nobody asked about. Only our own row: a registration that merely *refreshed* an existing subscription
+        // (`created == false`) belongs to whoever set it up (e.g. `wing watch --times N -p "..."`).
         if let Some(registered) = notify.as_ref().filter(|_| created_by_us)
             && let Err(cancel_error) = http.cancel_wake(registered.id).await
         {
@@ -371,9 +359,8 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         return Err(anyhow::anyhow!("Failed to send prompt: {e}"));
     }
 
-    // 4. Fetch session info for model/tools/tags display (resulting state —
-    //    on `-r` this includes tags the session already had). The model
-    //    identity comes from the session itself (`model_id` + call name +
+    // 4. Fetch session info for model/tools/tags display (resulting state — on `-r` this includes tags the
+    //    session already had). The model identity comes from the session itself (`model_id` + call name +
     //    provider fact + declared label).
     let (model, model_id, provider, model_display_name, tools_list, tags, info_parent, info_title) =
         match http.get_session_info(&session_id).await {
@@ -388,10 +375,8 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
                 info.session_name,
             ),
             Err(e) => {
-                // Non-fatal: the session was created and the prompt was sent.
-                // The agent is working; we just couldn't get display metadata.
-                // The requested `--model` is the best available identity here
-                // (it is exactly what was sent as `model_id`).
+                // Non-fatal: the session was created and the prompt was sent; we just couldn't get display metadata.
+                // The requested `--model` is the best available identity here (it is what was sent as `model_id`).
                 tracing::warn!("Failed to get session info: {e}");
                 let requested = args.model.clone();
                 (

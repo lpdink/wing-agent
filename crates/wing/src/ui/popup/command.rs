@@ -436,10 +436,9 @@ fn level_panel(candidates: &[SessionCandidate], query: SessionQuery<'_>) -> Sess
     let forest = session_forest(candidates);
     let level = forest.level(query.scope);
 
-    // LAST 列 = 子树最大活跃（内核聚合）。行 1 要的是与今天同格式的文本，所以取内核指出
-    // 的**来源行**原文交给同一个格式化函数：把微秒格式化回来会与 `format_last_active` 的
-    // 口径分叉（RFC3339 手改值会显示成 UTC 时钟），按微秒反查原文的键又是有损的（同一
-    // 时刻的两种书写会互相串行）。
+    // LAST 列 = 子树最大活跃（内核聚合）。行 1 要的是与今天同格式的文本，所以取内核指出的**来源行**原文交给
+    // 同一个格式化函数：把微秒格式化回来会与 `format_last_active` 的口径分叉（RFC3339 手改值会显示成 UTC
+    // 时钟），按微秒反查原文的键又是有损的（同一时刻的两种书写会互相串行）。
     let chain = current_chain(&forest, candidates, query.current);
 
     let rows = level

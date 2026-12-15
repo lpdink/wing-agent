@@ -1221,12 +1221,9 @@ mod tests {
 
     #[test]
     fn a_case_variant_spelling_resolves_like_the_platform_allows() {
-        // The same rule seen from the resolver — the *only* input where it can decide anything is
-        // the `..` fold: the containment check runs on the relative branch, whose prefix is the
-        // workspace's own spelling (byte for byte), so a variant spelling *below* the root is
-        // admitted under both rules. `../WORKSPACE/a.png` under `/workspace` folds back onto a
-        // sibling-looking path that is the same file on a case-insensitive filesystem and a
-        // different one on Linux.
+        // The same rule seen from the resolver — the only input where it can decide anything is the `..` fold:
+        // the containment check runs on the relative branch, whose prefix is the workspace's own spelling, so a
+        // variant spelling *below* the root is admitted under both rules (`../WORKSPACE/a.png` under `/workspace`).
         let w = Some(ws()); // "/workspace"
         let folded = resolve_image_path(w.as_deref(), "../WORKSPACE/a.png");
         if CASE_INSENSITIVE_PATHS {

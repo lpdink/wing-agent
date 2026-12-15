@@ -46,9 +46,7 @@ class SettingGroup:
 
 
 #: 分组表（**顺序即界面顺序**，前端不再自己排序）。
-#:
-#: 与 ``config.yaml`` 的顶层键无对应关系：一个组可以含多个键（``Behavior`` 四个），
-#: 一个键只属于一个组（:func:`build_groups` 的门禁强制）。
+#: 与 ``config.yaml`` 的顶层键无对应关系：一个组可以含多个键（``Behavior`` 四个），一个键只属于一个组。
 SETTING_GROUPS: tuple[SettingGroup, ...] = (
     SettingGroup(
         id="providers",

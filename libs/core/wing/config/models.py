@@ -817,10 +817,9 @@ class AuthConfig(BaseModel):
         notes="enabled=true 且 keys 为空会锁死全部请求（含 reload），启动时告警。",
         apply=ApplyScope.HOT,
         default_factory=list,
-        # 刻意**不**声明 identity_field：元素里唯一的非密文标量是 role（默认 admin，
-        # 多条 key 同 role 是常态——不是身份），key 本身是密文（incoming 侧恰好是 null，
-        # 根本不能当配对键）。无身份的密文列表走「长度相等时安全下标回落 / 否则宁可不猜」
-        # （document.resolve_secrets），删条目时密钥被丢弃 + 回执要求重填。
+        # 刻意**不**声明 identity_field：元素里唯一的非密文标量是 role（默认 admin，多条 key 同 role 是常态
+        # ——不是身份），key 本身是密文（incoming 侧恰好是 null，不能当配对键）。无身份的密文列表走「长度
+        # 相等时安全下标回落 / 否则宁可不猜」（document.resolve_secrets），删条目时密钥被丢弃 + 回执要求重填。
     )
 
     def verify(self, key: str) -> str | None:

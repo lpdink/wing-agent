@@ -40,11 +40,9 @@ fn teardown_rescues_a_reader_holding_a_partial_csi() {
     let rx = wing::tui::spawn_event_stream();
     drop(entered);
 
-    // 半截 CSI（`ESC [` 是粘贴开界的前缀，接驳层最多扣 25ms 后冲给 crossterm）：解析器
-    // 扣住它、不产事件，reader 进入「阻塞 read → 无事件 → 再 read」的卡死形态。
-    // 退化模式（登记）：极慢 runner 上这两个字节可能未及被解析器吃住，本测试会退化成
-    // 「空解析器 + 单次唤醒即产事件」的弱路径——仍绿，但不再钉住重投（无廉价手段观测
-    // 解析器内部状态，现状可接受）。
+    // 半截 CSI（`ESC [` 是粘贴开界的前缀，接驳层最多扣 25ms 后冲给 crossterm）：解析器扣住它、不产事件，reader
+    // 进入「阻塞 read → 无事件 → 再 read」的卡死形态。退化模式（登记）：极慢 runner 上这两个字节可能未及被
+    // 解析器吃住，本测试会退化成弱路径——仍绿，但不再钉住重投。
     write_all(outer_master, b"\x1b[");
     std::thread::sleep(Duration::from_millis(150));
     drop(rx);

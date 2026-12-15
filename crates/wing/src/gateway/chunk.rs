@@ -191,11 +191,9 @@ impl Reassembler {
             };
         }
 
-        // 分片信封靠一处廉价前缀判定进入信封解码：`WingEvent` 是内部标签枚举，
-        // 解析一帧 8 MiB 分片要先缓冲整棵 `Content` 树再丢掉。信封的 head 由网关
-        // 唯一决定（`frames.py::_head`：`type` 是第一个键、值恒为 `_chunk`），
-        // 普通事件不可能以该前缀开头；未命中时逻辑不变（未知类型仍会再试一次信封），
-        // 所以非规范顺序写出的信封也照旧能重组。
+        // 分片信封靠一处廉价前缀判定进入信封解码：`WingEvent` 是内部标签枚举，解析一帧 8 MiB 分片要先缓冲
+        // 整棵 `Content` 树再丢掉。信封 head 由网关唯一决定（`frames.py::_head`：`type` 是第一个键、值恒为
+        // `_chunk`），普通事件不可能以该前缀开头；未命中时逻辑不变，非规范顺序写出的信封照旧能重组。
         if text.starts_with(CHUNK_PREFIX)
             && let Some(env) = ChunkEnvelope::parse(text)
         {

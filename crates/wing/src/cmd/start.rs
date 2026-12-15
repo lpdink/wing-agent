@@ -31,10 +31,9 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Port might be in use by a non-gateway service.
-    // Use a short timeout: on WSL2/container environments, SYN to a closed
-    // port may be silently dropped (no RST), causing connect to block for
-    // the kernel's full TCP retry window (~63s).
+    // Port might be in use by a non-gateway service. Use a short timeout: on WSL2/container environments,
+    // SYN to a closed port may be silently dropped (no RST), causing connect to block for the kernel's
+    // full TCP retry window (~63s).
     let port_in_use = matches!(
         tokio::time::timeout(
             Duration::from_secs(2),

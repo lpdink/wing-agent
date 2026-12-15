@@ -834,10 +834,9 @@ mod tests {
         assert_eq!(grapheme_width("a"), 1);
         assert_eq!(grapheme_width("你"), 2);
         assert_eq!(grapheme_width(" "), 1);
-        // The terminal's measure, not plain `unicode-width`: the buffer holds
-        // `ｶﾞ` in two cells (its sound mark gets one column of its own), so a
-        // walker that calls it one column reads a phantom space next to it and
-        // loses the column of everything after it.
+        // The terminal's measure, not plain `unicode-width`: the buffer holds `ｶﾞ` in two cells (its sound mark gets
+        // one column of its own), so a walker calling it one column reads a phantom space and loses the column of
+        // everything after it.
         assert_eq!(grapheme_width("ｶﾞ"), 2);
         // A zero-width symbol still takes a cell (the walkers must advance).
         assert_eq!(grapheme_width("\u{200b}"), 1);

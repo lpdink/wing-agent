@@ -350,11 +350,9 @@ class SessionManager:
             ValueError: session_id / parent_session_id 不合规（含自指）/ 模板不存在 /
                 backend 未知 / 标签非法 / 标题不合规
         """
-        # 闸门先于一切：不合规的 id 不得触达任何 store（防路径穿越），也必须
-        # 在任何写盘之前失败——否则一个失败的 create 会在磁盘上留下半份
-        # metadata，下一次同 id 的 create 就会"收养"一个幽灵会话。
-        # parent 同属纯校验（血缘是创建动作的事实，脏值即请求错），且**先于收养
-        # 分支**：自指在任何路径上都是 400，不被"已存在 → 收养"吞掉。
+        # 闸门先于一切：不合规的 id 不得触达任何 store（防路径穿越），也必须在任何写盘之前失败——否则失败的 create
+        # 会留下半份 metadata，下一次同 id 的 create 就会"收养"幽灵会话。parent 同属纯校验且**先于收养分支**：
+        # 自指在任何路径上都是 400。
         if session_id is not None:
             validate_session_id(session_id)
         if parent_session_id is not None:
@@ -390,11 +388,9 @@ class SessionManager:
                 f"Available: {list(self._stores)}"
             )
 
-        # 标签、覆盖文本与工具 ref 的纯校验提到最前（都不写盘）：任何非法输入在
-        # 任何副作用之前 raise，"失败即零残留"对 create-or-adopt 尤其重要（重试
-        # 必须还是干净状态）。全部必须在**认领键**之前——认领会建会话目录。
-        # model_id 的查表同理前置：未命中在 `apply_agent_override`（认领之后）才
-        # 会 raise，留下一个失败产生的空会话目录。
+        # 标签、覆盖文本与工具 ref 的纯校验提到最前（都不写盘）：任何非法输入在任何副作用之前 raise，"失败即零残留"
+        # 对 create-or-adopt 尤其重要。全部必须在**认领键**（建会话目录）之前；model_id 查表同理前置——未命中在
+        # `apply_agent_override`（认领之后）才 raise 会留下一个空会话目录。
         initial_tags = apply_tag_ops([], add=tags or ())
         if agent_override is not None:
             validate_override_utf8(agent_override)
@@ -637,10 +633,9 @@ class SessionManager:
         messages: TrackedList[ChainNode] = TrackedList.load(
             store.open_log(resolved), Message
         )
-        # workspace 从 metadata 恢复，使 CM 构造时即以正确工作目录加载相对路径的
-        # rules/skills。漏传会让 CM 以 workspace=None 构建、patterns 退化到进程
-        # cwd 展开，把错误文件加载进系统提示词（Session.__init__ 的事后回填救不
-        # 回来——rules/skills 在 CM.__init__ 里就已急切加载并缓存）。
+        # workspace 从 metadata 恢复，使 CM 构造时即以正确工作目录加载相对路径的 rules/skills。漏传会让 CM 以
+        # workspace=None 构建、patterns 退化到进程 cwd 展开，把错误文件加载进系统提示词（`Session.__init__` 的事后回填
+        # 救不回来——rules/skills 在 CM.__init__ 里就已急切加载并缓存）。
         session = Session.from_template(
             template=tpl,
             session_id=resolved,
@@ -750,20 +745,9 @@ class SessionManager:
         # 用加载路径构造内存态（同 resume）：活跃链 = tip 回溯，压缩区间不进链
         new_messages: TrackedList[ChainNode] = TrackedList.load(child_log, Message)
 
-        # 一次写全元数据——模型 / 提示词 / 工具集 / yolo / max_turns 都是**快照**：
-        # 子会话的 agent 由源 agent 反向抽取模板构造（生效模型 = 源此刻模型），
-        # metadata 记录同一对值，重启后 resume 才不会偏离 fork 时用户看到的值。
-        # 注意 fork 不承诺与源会话的前缀身份：session id 变化 +
-        # before_session_start 在新会话上重跑（见下）。口径分两类：
-        # - 提示词 / 工具集 / yolo / max_turns 取 **live 有效值**：agent 由
-        #   AgentTemplate.from_agent 按 live 构造，记录必须与之一致，否则子会话
-        #   live 与 resume 分叉。append_system_prompt 先按 live 值写入（子会话
-        #   构造时继承，也兼容 hook 注入只存在于内存的存量会话），随后
-        #   before_session_start 在子会话上生效、sync 把注入后的结果覆盖落盘。
-        # - thinking / reasoning_effort 取**显式记录**（可能为 None）：派生默认值
-        #   （provider 协议默认）固化进记录会让子会话请求体带上源会话没有的显式
-        #   配置（前缀身份被破坏），跨协议切模型时更会把一种协议的默认值贴到另一种
-        #   协议上。
+        # 一次写全元数据——模型 / 提示词 / 工具集 / yolo / max_turns 都是**快照**（子会话 agent 由源 agent 反向抽取模板
+        # 构造，记录同一对值，resume 才不会偏离 fork 时用户看到的值）。提示词 / 工具集 / yolo / max_turns 取 **live 有效
+        # 值**，thinking / reasoning_effort 取**显式记录**（固化协议默认值会破坏前缀身份）。
         creation = SessionCreation(
             created_at=datetime.now(),
             workspace=source.session_workspace,
@@ -808,11 +792,9 @@ class SessionManager:
         # 用量目录：fork 同样是新建（`forked_from` 是内容血统，父血缘不写——fork 是根）。
         self._record_session_catalog(new_session, creation, forked_from=session_id)
 
-        # fork 也是"创建新 session"（session id 变化）：before_session_start 在子会话
-        # 上生效，hook 注入的环境信息属于这个新 session。子会话已继承源的追加内容
-        # （上面的 metadata 快照 + 构造时还原），不自幂等的 hook 会在其上再叠一层
-        # （钩子自身的问题，钩子系统重做时收口，见 issue #131）；session id 变化本就
-        # 让上游缓存无法复用。
+        # fork 也是"创建新 session"（session id 变化）：before_session_start 在子会话上生效，hook 注入的环境信息属于这个
+        # 新 session。子会话已继承源的追加内容，不自幂等的 hook 会在其上再叠一层（钩子自身的问题，见 issue #131）；
+        # session id 变化本就让上游缓存无法复用。
         hooks.invoke("before_session_start", new_session)
 
         # 记录对齐（hook 注入后的 append + **实际生效**的工具集：按 ref 还原可能
@@ -966,11 +948,9 @@ class SessionManager:
         try:
             return store.write_file(resolved_id, name, data)
         except SessionDirMissing:
-            # 解析与上锁之间会话被归档（worker 线程与 loop 线程的并发窗口）：按
-            # 「会话不在了」的同一口径回复（归档命中 → SessionArchivedError →
-            # 404 + session_archived），与归档之后才发起的上传逐字一致。
-            # 只捕 SessionDirMissing：实现内部的 KeyError 之类（同属 LookupError）
-            # 是服务端故障，不能折成 404。
+            # 解析与上锁之间会话被归档（worker 线程与 loop 线程的并发窗口）：按「会话不在了」的同一口径回复（404 +
+            # session_archived），与归档之后才发起的上传逐字一致。只捕 SessionDirMissing：实现内部的 KeyError 之类（同属
+            # LookupError）是服务端故障，不能折成 404。
             raise self.missing_session_error(resolved_id) from None
 
     # ============================================================
@@ -1287,10 +1267,8 @@ class SessionManager:
                     f"session '{canonical}' could not be moved back from the "
                     f"archive: {e}"
                 ) from e
-            # 恢复是显式动作 = 兴趣信号：刷新 last_interaction，否则自动 sweep
-            # 下一轮（启动 +startup_delay 或每天）会按旧年龄把它立刻收回去，
-            # 用户"刚恢复的会话又消失"。落盘失败只 WARN——移动已完成，
-            # 报错只会让调用方以为没恢复（脏状态自愈路径：下一轮 sweep 再看）。
+            # 恢复是显式动作 = 兴趣信号：刷新 last_interaction，否则自动 sweep 下一轮会按旧年龄把它立刻收回。
+            # 落盘失败只 WARN——移动已完成，报错只会让调用方以为没恢复。
             self._refresh_last_interaction(store, canonical)
             self._list_changed(canonical)
             self._archive_changed()
@@ -1390,10 +1368,8 @@ class SessionManager:
                 except OSError as e:
                     log.error(f"Archive sweep: {session_id!r} failed: {e}")
                 finally:
-                    # 批量 sweep 的候选可能上千（老用户升级后的第一轮）：候选之间
-                    # 让出事件循环，否则整批是一个同步长块——所有会话的流式输出与
-                    # 请求全停。单条候选内部（终检 → 逐出 → rename）仍是同一轮次，
-                    # 原子性不受影响。
+                    # 批量 sweep 的候选可能上千（老用户升级后的第一轮）：候选之间让出事件循环，否则整批是一个同步长
+                    # 块——所有会话的流式输出与请求全停。单条候选内部（终检 → 逐出 → rename）仍是同一轮次。
                     await asyncio.sleep(0)
         return archived
 

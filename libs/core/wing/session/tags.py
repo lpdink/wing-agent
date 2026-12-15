@@ -74,10 +74,8 @@ def validate_tag(tag: str) -> str:
             "(lone surrogates are not valid UTF-8)"
         )
     for ch in tag:
-        # Cc = C0 控制符（\n \t 等先被 isspace 命中）+ DEL + **C1**
-        # （U+0080–U+009F：识别 8-bit 转义序列的终端会把它们当成 CSI/DCS
-        # 前导——标签会被原样回显到 `wing ps` / `tag` / `info` 的输出里，
-        # 注入面必须在这层关掉）。
+        # Cc = C0 控制符（\n \t 等先被 isspace 命中）+ DEL + **C1**（U+0080–U+009F：识别 8-bit 转义序列的终端会把
+        # 它们当成 CSI/DCS 前导——标签会被原样回显到 `wing ps` / `tag` / `info` 的输出里，注入面必须在这层关掉）。
         if ch.isspace() or ch == "," or unicodedata.category(ch) == "Cc":
             raise ValueError(
                 f"invalid tag {tag!r}: contains forbidden character {ch!r} "

@@ -213,9 +213,8 @@ async fn a_non_utf8_home_is_used_as_it_is() {
 
 #[tokio::test]
 async fn an_empty_home_falls_back_to_the_environment_home() {
-    // `$WING_HOME=""` means "unset" (the backend's `get_wing_home()` reads it the
-    // same way). Without that, the value used to be taken literally and the
-    // config path became a *relative* `core/config.yaml` under the cwd — while
+    // `$WING_HOME=""` means "unset" (the backend's `get_wing_home()` reads it the same way). Without that the value
+    // used to be taken literally and the config path became a *relative* `core/config.yaml` under the cwd — while
     // the backend happily used `~/.wing`.
     let home = ScratchHome::new("empty", b"");
     let home_env = home.os();

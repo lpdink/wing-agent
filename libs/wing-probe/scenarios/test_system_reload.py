@@ -230,10 +230,9 @@ async def test_reload_rereads_provider_config_from_disk(probe: Probe) -> None:
 @pytest.mark.probe_env(
     models=[HOOK_MODEL],
     hooks=["hooks/*.py"],
-    # 不让 importlib 写 pyc：`load_hooks` 用 spec_from_file_location +
-    # exec_module，字节码缓存按「mtime 取整到秒 + 文件大小」校验——场景在同一秒内
-    # 等长改写 hook 文件，缓存判为有效就会读到旧代码（真实产品行为，见最终消息
-    # 「观察到但未修」）。关掉写字节码后每次 exec 都真读源文件，替换语义可断言。
+    # 不让 importlib 写 pyc：`load_hooks` 用 spec_from_file_location + exec_module，字节码缓存按「mtime 取整到秒 +
+    # 文件大小」校验——场景在同一秒内等长改写 hook 文件，缓存判为有效就会读到旧代码。关掉写字节码后每次 exec 都
+    # 真读源文件。
     env_overrides={"PYTHONDONTWRITEBYTECODE": "1"},
 )
 @pytest.mark.timeout(120)
@@ -278,10 +277,8 @@ async def test_reload_replaces_hook_registrations(probe: Probe) -> None:
     )
 
 
-#: 在途 reload 场景的慢速流（分片 4 字符 + 30ms 帧间隔 → 约 0.9s 的流）。
-#: 窗口必须显著大于「reload 往返 + 调度抖动」，否则 reload 可能在流结束后
-#: 才落地——测试静默失去在途语义（旧代码也能过）。断言点见场景正文的
-#: 「reload 返回时该轮尚未收尾」。
+#: 在途 reload 场景的慢速流（分片 4 字符 + 30ms 帧间隔 → 约 0.9s 的流）。窗口必须显著大于「reload 往返 + 调度抖动」，
+#: 否则 reload 可能在流结束后才落地——测试静默失去在途语义。
 INFLIGHT_MODEL = "probe/reload-inflight"
 INFLIGHT_TEXT = (
     "reload-me-while-i-stream the-request-is-long-enough-to-keep-the-window-"

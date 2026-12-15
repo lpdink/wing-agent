@@ -194,25 +194,9 @@ fn the_neutral_layer_never_reaches_up() {
     assert_clean("shared", &sources, &needles);
 }
 
-// ── The frame entry point ───────────────────────────────────────
-//
-// `ui::emoji_width` normalizes a finished frame before ratatui diffs it, and
-// `tui::draw_frame` is the one function that does both. A *second* draw path
-// calling `Terminal::draw` itself loses that silently: the emoji drift (#181)
-// comes back, and nothing shows it — `TestBackend` copies cells instead of
-// modelling a cursor, so no test sees it, and on screen the damage is
-// intermittent and lives only on the terminal (the buffer, and therefore the
-// copy, stays right). The rule below is about *who may draw a frame*: only
-// `tui/mod.rs`.
-//
-// It is a text scan, not a type check, and it leans on two of the tree's
-// conventions: a test module is the file tail (`#[cfg(test)]` + `mod`), and a
-// test-only file is declared as such (`#[cfg(test)] mod tests;`, which owns a
-// whole directory). It can under-report — a call in a file that breaks either
-// convention, or a call whose receiver and argument carry neither of the
-// signals `draws_a_frame` reads — and then the fix is to make the file (or the
-// call) say what it is, not to widen this rule until it stops meaning
-// anything.
+// The frame entry point: `ui::emoji_width` normalizes a finished frame before ratatui diffs it, and
+// `tui::draw_frame` is the one function that does both. A second path calling `Terminal::draw` loses
+// that silently (emoji drift #181; `TestBackend` copies cells). Rule: only `tui/mod.rs`; text scan.
 
 /// The one file allowed to hand a frame to a terminal.
 const FRAME_ENTRY_POINT: &str = "tui/mod.rs";

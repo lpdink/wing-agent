@@ -430,13 +430,9 @@ def cross_field_problems(config: Config) -> list[ConfigProblem]:
             _model_window_problems(provider, path_prefix=f"providers[{index}].")
         )
 
-    # ⑧ agents[].model 必须落在 id 空间内（未命中即配置错误——文案即 C7：available ids
-    # + 调用名提示，外部编排方据此一次改对）。校验与解析共用同一 trim 语义：
-    # find_model() 能命中的值，加载期就放行——「加载说合法 ⇔ 解析能命中」由构造保证。
-    #
-    # 目录为空（一条合法声明都没有）时不报「未命中」：目录本身已经被报成问题
-    # （无模型 / 声明非法），此时 available ids 是空列表，报未命中没有信息量。
-    # 加载期不会走到这里——那条路径在 ⑥ 就 raise 了。
+    # ⑧ agents[].model 必须落在 id 空间内（未命中即配置错误——文案即 C7：available ids + 调用名提示）。
+    # 校验与解析共用同一 trim 语义：find_model() 能命中的值加载期就放行（「加载说合法 ⇔ 解析能命中」）。
+    # 目录为空（一条合法声明都没有）时不报「未命中」：目录本身已被报成问题，available ids 是空列表没信息量。
     refs = list(iter_model_refs(providers))
     if refs:
         for index, agent in enumerate(agents):

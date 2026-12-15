@@ -103,10 +103,9 @@ fn bench_engine(c: &mut Criterion, engine: Engine) {
         Engine::Incremental => "incremental",
     };
     for &scenario in SCENARIOS {
-        // The baseline re-renders the whole text per frame regardless of
-        // fence structure, so `giant_fence` only measures the incremental
-        // engine's O(new lines) behavior — `code_block` already covers the
-        // baseline's cost (and would take minutes on a 512 KB single fence).
+        // The baseline re-renders the whole text per frame regardless of fence structure, so
+        // `giant_fence` only measures the incremental engine's O(new lines) behavior — `code_block`
+        // already covers the baseline's cost (and would take minutes on a 512 KB single fence).
         if engine == Engine::Baseline && scenario == "giant_fence" {
             continue;
         }

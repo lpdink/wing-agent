@@ -83,11 +83,9 @@ pub(crate) fn inline(src: &str, ctx: &mut MarkdownContext<'_>) {
     // desynchronize the row accumulation.
     let text = match wing_math::render_inline(src) {
         Some(rendered) if fits_line(&rendered, ctx) => rendered,
-        // Either the engine would not render it, or what it produced is wider
-        // than the line can hold: show the source. Half a formula (what the
-        // compose's hard wrap would make of an over-wide segment) is never an
-        // option; the source flows through the ordinary prose wrap like any
-        // other text.
+        // Either the engine would not render it, or what it produced is wider than the line can hold: show the
+        // source. Half a formula (what the compose's hard wrap would make of an over-wide segment) is never an
+        // option; the source flows through the ordinary prose wrap like any other text.
         _ => format!("${src}$"),
     };
     if ctx.active_table.is_some() {
@@ -370,20 +368,14 @@ impl<'a> Scan<'a> {
             }
             let (line_end, next) = self.line_bounds(i);
             if i == line_start {
-                // Line-level state: fences, indented blocks and HTML blocks
-                // are opaque, blank lines reset the per-block scan.
-                //
-                // Every shape decision is made on the line's CONTENT — the
-                // prefixes pulldown resolves first (`> ` chains, list markers)
-                // do not change what the line is: `> ~~~` is a fence and
-                // `>     x` is an indented block.
+                // Line-level state: fences, indented blocks and HTML blocks are opaque, blank lines reset the per-block
+                // scan. Every shape decision is made on the line's CONTENT — the prefixes pulldown resolves first
+                // (`> ` chains, list markers) do not change what the line is: `> ~~~` is a fence, `>     x` is code.
                 let line = &self.text[i..line_end];
                 let content = &line[content_start(line)..];
                 if let Some(track) = self.fence {
-                    // Which lines are code is decided by the SHARED fence
-                    // state machine (`FenceTrack::step`) — the same one the
-                    // streaming splitter drives, so the slice boundaries and
-                    // this scanner cannot disagree about a fence again.
+                    // Which lines are code is decided by the SHARED fence state machine (`FenceTrack::step`) — the same
+                    // one the streaming splitter drives, so slices and this scanner cannot disagree about a fence.
                     let (track_next, step) = track.step(line);
                     match step {
                         FenceStep::Closes => {
@@ -415,11 +407,8 @@ impl<'a> Scan<'a> {
                         continue;
                     }
                     if !container.holds(&prefix(line)) {
-                        // The container ended: the block is over and THIS line
-                        // is markdown again (`> <div>` + `~~~` opens a fence).
-                        // A line that merely *carries a prefix* (`- a` inside a
-                        // top-level block) does not end anything — HTML block
-                        // content is verbatim.
+                        // The container ended: the block is over and THIS line is markdown again (`> <div>` +
+                        // `~~~` opens a fence). A line that merely *carries a prefix* (`- a`) ends nothing.
                         self.in_html_block = None;
                     } else {
                         i = next;
@@ -439,15 +428,9 @@ impl<'a> Scan<'a> {
                     continue;
                 }
                 if self.ref_def_lines > 0 {
-                    // The destination and/or the title of the definition above: markdown is not
-                    // parsed here either (the destination is a URL — rewriting it would change what
-                    // a click opens).
-                    //
-                    // Only lines the definition can actually absorb count (CommonMark §4.7): a fence
-                    // line interrupts the definition, and a title is `"…"` / `'…'` / `(…)` —
-                    // otherwise the definition ended and the line is parsed (`[ref]: http://x` +
-                    // `  ~~~` used to swallow the fence opener, so the scanner rewrote the code the
-                    // fence opened).
+                    // The destination / title of the definition above: markdown is not parsed here either (the
+                    // destination is a URL). Only lines the definition can absorb count (CommonMark §4.7): a
+                    // fence interrupts it, a title is `"…"` / `'…'` / `(…)` — else `~~~` gets swallowed.
                     if self.ref_def_continuation(line) {
                         i = next;
                         line_start = next;
@@ -478,10 +461,8 @@ impl<'a> Scan<'a> {
                     continue;
                 }
                 if let Some(block) = html_block_start(content, self.at_block_start) {
-                    // `<div>`, `<!-- … -->`, `<?… ?>` …: markdown is not
-                    // parsed inside the block (CommonMark §4.6, `HtmlBlock`).
-                    // Types 2–5 can end on the very line that opens them
-                    // (`<!-- c -->`), in which case the block is that line.
+                    // `<div>`, `<!-- … -->`, `<?… ?>` …: markdown is not parsed inside the block (CommonMark §4.6,
+                    // `HtmlBlock`). Types 2–5 can end on the very line that opens them (`<!-- c -->`).
                     if !html_block_ends(block, content) {
                         self.in_html_block = Some((block, HtmlContainer::of(&prefix(line))));
                     }
@@ -490,10 +471,8 @@ impl<'a> Scan<'a> {
                     continue;
                 }
                 if let Some(dest_missing) = reference_definition(content) {
-                    // `[label]: url "title"` — the destination is a URL, not
-                    // prose: rewriting it would change what a click opens. The
-                    // destination and the title may continue on the next line
-                    // (indented, or — for a missing destination — not).
+                    // `[label]: url "title"` — the destination is a URL, not prose: rewriting it would change what a
+                    // click opens. The destination and the title may continue on the next line.
                     self.ref_def_dest_missing = dest_missing;
                     self.ref_def_lines = if dest_missing { 2 } else { 1 };
                     i = next;
@@ -610,9 +589,8 @@ impl<'a> Scan<'a> {
         }
         let inner_start = at + open.len();
         let close_at = self.find_closer(inner_start, close, true)?;
-        // Edge whitespace is trimmed because pulldown only pairs `$` against
-        // non-whitespace: `\(a \)` rewritten verbatim (`$a $`) would not be
-        // math at all — the delimiters would leak into the text. Math-wise the
+        // Edge whitespace is trimmed because pulldown only pairs `$` against non-whitespace: `\(a \)` rewritten
+        // verbatim (`$a $`) would not be math at all — the delimiters would leak into the text. Math-wise the
         // spaces are meaningless (the engine trims too).
         let inner = self.text[inner_start..close_at].trim();
         if inner.is_empty() {

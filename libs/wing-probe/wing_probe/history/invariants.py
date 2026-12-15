@@ -63,10 +63,8 @@ from wing_probe.history.view import (
 #: spec 硬要求的最小黑名单：流式 delta 形态（正文 / 推理 / 工具参数增量）。
 DELTA_EVENT_TYPES: frozenset[str] = frozenset({"text", "reasoning", "tool_call_stream"})
 
-#: 扩展黑名单：产品中 ``persist=False`` 的全部事件类型（只读参考
-#: ``libs/core/wing/event/{react,state_change,query_response,base,aside}.py``）。
-#: ``persist=False`` 的语义是"只广播、不落盘、无 Message 孪生"——出现在
-#: ``history.jsonl`` 里即为持久化语义被破坏（比 spec 的最低要求更严）。
+#: 扩展黑名单：产品中 ``persist=False`` 的全部事件类型（只读参考 ``libs/core/wing/event/*.py``）。语义是"只广播、
+#: 不落盘、无 Message 孪生"——出现在 ``history.jsonl`` 里即为持久化语义被破坏（比 spec 的最低要求更严）。
 TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
     {
         # event/react.py
@@ -100,9 +98,7 @@ TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
     }
 )
 
-#: fork 的 metadata 快照必需字段。
-#:
-#: ``model_id`` / ``model_name`` / ``provider_name`` 是模型的**身份三元组**
+#: fork 的 metadata 快照必需字段：``model_id`` / ``model_name`` / ``provider_name`` 是模型的**身份三元组**
 #: （引用词 + 运行期事实快照）：fork 快照必须一次写全，resume 才不丢身份。
 FORK_METADATA_FIELDS: tuple[str, ...] = (
     "forked_from",
@@ -113,16 +109,9 @@ FORK_METADATA_FIELDS: tuple[str, ...] = (
     "provider_name",
 )
 
-#: 与源 session 的**当前** metadata 交叉对账的快照字段（`forked_from` 恒校验）。
-#:
-#: 收录口径：fork 写入子记录时**必然**等于源侧记录（或源侧无记录 → 跳过对账，
-#: 见 ``unverifiable_metadata_fields``）的字段。刻意不收：
-#: - `append_system_prompt`：fork 是"创建新 session"，`before_session_start`
-#:   在子会话上生效——子记录 = 继承的源 append + 本次 hook 注入，与源记录
-#:   合法不同（hook 不自幂等时会带重复内容）；
-#: - `tools` / `yolo`：子记录取源会话的 **live 有效值**，而源侧存在不落记录
-#:   的 live 变更路径（远程工具 ref 失效降级、Bash 工具的 "always allow"
-#:   打开 yolo）——live 与记录合法漂移，纳入对账会制造假红。
+#: 与源 session 的**当前** metadata 交叉对账的快照字段（`forked_from` 恒校验）。收录口径：fork 写入子记录时**必然**
+#: 等于源侧记录的字段。刻意不收 `append_system_prompt`（子记录 = 继承的源 append + 本次 hook 注入）与 `tools` /
+#: `yolo`（子记录取 **live 有效值**，而源侧存在不落记录的 live 变更路径，live 与记录合法漂移）。
 FORK_SNAPSHOT_FIELDS: tuple[str, ...] = (
     "workspace",
     "template_name",
@@ -1131,9 +1120,7 @@ def assert_rewind_transition(
         )
 
     # ── 新 tip + 前缀链形状 ──
-    #
-    # 事件节点容许跟随在复制行之后（事实上 rewind 路径目前不落任何事件），
-    # 但复制行必须是链上的最后一条 **Message**。
+    # 事件节点容许跟随在复制行之后（rewind 路径目前不落任何事件），但复制行必须是链上的最后一条 **Message**。
     copy_index = None
     for index in range(len(after_chain) - 1, -1, -1):
         if is_message(after_chain[index]):
@@ -1374,10 +1361,8 @@ def assert_fork_of(
     source_uuids = set(source.by_uuid)
 
     # ── 期望前缀（记录口径：append 顺序，镜像 SessionManager._fork_slice） ──
-    # 子会话记录 = 源记录在 fork 点之前的**全部**记录（不含目标自身：它由
-    # 响应里的 draft 重新发送）。被压缩区间、rewind 留下的分叉都在前缀里
-    # ——这是"子会话仍能回到之前的任何 User Message"的前提；压缩节点靠
-    # parent_uuid=None + unzip_last_uuid 表达"活跃链从这里开始"。
+    # 子会话记录 = 源记录在 fork 点之前的**全部**记录（不含目标自身：它由响应里的 draft 重新发送）。被压缩区间、
+    # rewind 留下的分叉都在前缀里 —— 这是"子会话仍能回到之前的任何 User Message"的前提。
     if at_uuid == CURRENT_SENTINEL:
         expected_draft: str | None = ""
         expected = source_records
@@ -1452,14 +1437,9 @@ def assert_fork_of(
             f"child records reuse uuids for distinct source records: {uuid_map} —— "
             "重映射必须是单射"
         )
-    # 链拓扑引用（parent_uuid / unzip_last_uuid / usage_boundary_uuid）必须整体
-    # 重映射到子记录集内部：前缀口径下 parent / unzip 的引用都在前缀里，所以既不该
-    # 悬空、也不该出现跨 session 引用。`usage_boundary_uuid`（usage 边界）
-    # 是唯一可能指向前缀之外的一个（fork 点落在被保留的 tail 中间时，边界在后头）
-    # ——实现把它**钉到前缀末条记录**（= 子会话 fork 时刻的活跃链尖），因此那个键的
-    # 期望值是"重映射后的源引用"或"前缀末条记录"，两者都落在子记录集内部。
-    # 注意用**前缀末条**而不是子记录集末条：子会话 fork 之后继续跑时（allow_trailing）
-    # 末尾是它自己的新记录。
+    # 链拓扑引用（parent_uuid / unzip_last_uuid / usage_boundary_uuid）必须整体重映射到子记录集内部。前缀口径下
+    # parent / unzip 的引用都在前缀里；`usage_boundary_uuid` 是唯一可能指向前缀之外的一个（fork 点落在被保留的 tail
+    # 中间时）——实现把它**钉到前缀末条记录**（注意不是子记录集末条：子会话继续跑时末尾是它自己的新记录）。
     prefix_count = min(len(expected), len(child_records))
     prefix_tip_uuid = (
         record_uuid(child_records[prefix_count - 1]) if prefix_count else None

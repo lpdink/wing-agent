@@ -239,17 +239,15 @@ class GatewayServer:
             lambda session_id: self.runtime.read_list_session(session_id),
             self._send_session_list_frame,
         )
-        # 后台周期任务宿主（有哪些 job 见 wing.background.build_background_jobs）。interval 在
-        # **进入正常模式**时读取一次——config 热重载不改变已注册 job 的间隔；
-        # 阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
+        # 后台周期任务宿主（job 清单见 wing.background.build_background_jobs）。interval 在**进入正常模式**时读取一次，
+        # config 热重载不改变已注册 job 的间隔；阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
         # setup mode 下没有 reaper 可 attach，job 也不注册。
         self._background = BackgroundScheduler()
         self._background_requested = False
         self._started_at = datetime.now(timezone.utc)
-        # 终端服务（PTY 槽位）必须在**转入正常模式之前**就位：⑤ 装配的 ``terminal-reap``
-        # job 在装的那一刻就拿到这个实例，而 ``create_app(self, terminals)`` 要等到本
-        # 函数尾部才跑（``_enter_operational`` 天生早于它）。app 只把它挂上
-        # ``app.state.terminals`` 并负责收尾（lifespan 的 shutdown），实例唯一。
+        # 终端服务（PTY 槽位）必须在**转入正常模式之前**就位：⑤ 装配的 ``terminal-reap`` job 在装的那一刻就拿到
+        # 这个实例，而 ``create_app(self, terminals)`` 要到本函数尾部才跑。app 只把它挂上 ``app.state.terminals``
+        # 并负责收尾（lifespan 的 shutdown），实例唯一。
         self._terminals = TerminalService()
         if self._boot.ok:
             result = self._enter_operational(config=self._boot.config)
@@ -365,10 +363,9 @@ class GatewayServer:
             return ReloadResult(ok=False, items=items)
         items.append(ReloadResultItem(name="runtime", ok=True))
 
-        # ⑤ 后台周期任务（lifespan 的 startup 已跑过时补启；幂等）。装配只有这一处——
-        # 有哪些任务、各自的周期 / 首轮延迟 / 回调 / 依赖都在 wing.background 里。
-        # 这里必须直调 runtime.wake.start()，不能写 self._start_wake()：后者在
-        # setup mode 下**早返回**，而模式标志要到本函数尾部才翻转。
+        # ⑤ 后台周期任务（lifespan 的 startup 已跑过时补启；幂等）。装配只有这一处——有哪些任务、各自的周期 /
+        # 首轮延迟 / 回调 / 依赖都在 wing.background 里。这里必须直调 runtime.wake.start()，不能写
+        # self._start_wake()（后者在 setup mode 下**早返回**，而模式标志要到本函数尾部才翻转）。
         def _start_background_jobs() -> None:
             install_background_jobs(
                 self._background,

@@ -599,12 +599,9 @@ fn none_when_an_environment_row_exceeds_its_capacity() {
 
 #[test]
 fn none_when_a_separator_is_swallowed_as_a_command_argument() {
-    // r3 收尾时 fuzz 找到的同类漏网：`\\` 紧跟在"无花括号参数"的命令后面时，
-    // 上游会把它当成那个命令的**参数**（不再当行分隔符），于是行/列计数与实际消费
-    // 不一致、后面的整段消失（`\begin{cases} 1 &\frac 2 \\ 3 & 4 \end{cases}`
+    // `\\` 紧跟"无花括号参数"的命令时上游会把它当成那个命令的**参数**（不再当行分隔符），
+    // 行/列计数与实际消费不一致、后面的整段消失（`\begin{cases} 1 &\frac 2 \\ 3 & 4 \end{cases}`
     // 的 `4` 就这样没了）。兜底判据是"解析器必须消费完输入"。
-    // 真会丢内容的形态：`cases` 每行只有 2 个槽位，`\\` 被 `\frac` / `\sqrt` 当成
-    // 参数之后，`& 4` 这一段既不是行分隔也不是合法条件 → 整段消失。
     for src in [
         r"\begin{cases} 1 &\frac 2 \\ 3 & 4 \end{cases}",
         r"\begin{cases} 1 & \sqrt \\ 2 & 3 \end{cases}",

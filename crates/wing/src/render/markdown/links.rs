@@ -170,7 +170,9 @@ pub fn symbol_width(symbol: &str) -> u16 {
 
 // ============================================================
 // ComposedLines — rendered lines + their link spans
-// ============================================================/// Rendered cell content: ratatui lines plus, for every line, the side
+// ============================================================
+
+/// Rendered cell content: ratatui lines plus, for every line, the side
 /// channels the ui layer needs — the link spans (OSC8 injection, click hit
 /// testing) and the image anchors (the drawing layer).
 ///
@@ -716,13 +718,9 @@ mod tests {
 
     #[test]
     fn symbol_width_measures_what_the_terminal_advances() {
-        // The halfwidth katakana sound mark is the one symbol where plain
-        // `unicode-width` and the terminal disagree: it is `Grapheme_Extend`
-        // (zero columns for that crate) but a terminal renders it in a column of
-        // its own — which is what ratatui compensates for, and therefore what
-        // `Buffer::set_stringn` lays the cells out with. Anything that walks the
-        // cells or declares a width has to use this measure (see
-        // `ui::emoji_width`).
+        // The halfwidth katakana sound mark is the one symbol where plain `unicode-width` and the terminal
+        // disagree: it is `Grapheme_Extend` (zero columns for that crate) but a terminal renders it in a column
+        // of its own — which is what ratatui compensates for (`Buffer::set_stringn`). See `ui::emoji_width`.
         assert_eq!(symbol_width("ｶ"), 1, "the kana alone");
         assert_eq!(symbol_width("ﾞ"), 1, "the sound mark alone");
         assert_eq!(symbol_width("ｶﾞ"), 2, "the pair: two columns on a terminal");

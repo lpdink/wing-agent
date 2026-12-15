@@ -85,16 +85,13 @@ fn unconsumed_keys(ty: &str) -> &'static [&'static str] {
         // client only needs the generation to end the watch, so seq is
         // sent-but-unconsumed.
         "session_list_reset" => &["seq"],
-        // `ts` is the source Message's timestamp. The only consumer of the
-        // turn-level frames is the stdio renderer, which rebuilds the message
-        // from `uuid` / `content_blocks` / `model` / `stop_reason` / `usage` and
-        // never emits a timestamp; the TUI ignores the turn-level vocabulary
-        // altogether. Grow a `ts` field on the mirror → delete this entry.
+        // `ts` is the source Message's timestamp. The only consumer of the turn-level frames is the stdio renderer,
+        // which rebuilds the message from `uuid` / `content_blocks` / `model` / `stop_reason` / `usage` and never
+        // emits a timestamp; the TUI ignores the vocabulary. Grow a `ts` field on the mirror → delete this entry.
         "assistant_turn" => &["ts"],
-        // Telemetry of one LLM call. `provider` and `duration_ms` feed the
-        // session usage ledger on the Python side (audit rows, `/api/session/
-        // info`); the TUI's status bar takes the token counters, throughput and
-        // cache attribution — never these two. Grow either field → delete it.
+        // Telemetry of one LLM call. `provider` and `duration_ms` feed the session usage ledger on the Python side
+        // (audit rows, `/api/session/info`); the TUI's status bar takes the token counters, throughput and cache
+        // attribution — never these two. Grow either field → delete it.
         "llm_call_metrics" => &["provider", "duration_ms"],
         // The executor's measured tool time. The TUI times its own tool card
         // and takes the authoritative boundaries from `tool_execution_timing`,
@@ -104,14 +101,9 @@ fn unconsumed_keys(ty: &str) -> &'static [&'static str] {
         // the message projection (which carries the timestamp when it matters),
         // while this event only settles the local echo / pushes the bubble.
         "user_message_committed" => &["ts"],
-        // Chain-node `uuid`: these are the gateway's persisted events — the
-        // gateway appends them to the session chain **before** broadcasting
-        // (that append is what mints the uuid), so every live frame carries
-        // one. No client consumes node identity: cells anchor by
-        // `tool_call_id`, the ask card by `tool_call_id`, turn results by
-        // type — and `sync_session.events[]` ships the same nodes verbatim
-        // (uuid included) for anyone who ever needs them. Grow a `uuid` field
-        // on one of these variants → delete it from this list.
+        // Chain-node `uuid`: the gateway appends to the session chain **before** broadcasting (that append mints the
+        // uuid), so every live frame carries one. No client consumes node identity (cells / ask card anchor by
+        // `tool_call_id`, turn results by type); `sync_session.events[]` ships the same nodes. Grow a `uuid` → delete.
         "ask"
         | "ask_settled"
         | "compact_done"

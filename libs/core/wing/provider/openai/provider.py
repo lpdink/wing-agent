@@ -81,10 +81,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         self.explicit_cache_mode = config.explicit_cache_mode
         # 深拷贝：配置里的 extra_body 是共享只读源——任何路径都不得写穿它。
         self._extra_body: dict = copy.deepcopy(config.extra_body)
-        # enable_thinking / preserve_thinking 默认随每个请求发送（用户 extra_body 的
-        # 显式值优先）。preserve_thinking 尤为关键——缺它则多轮工具回合间 thinking
-        # 被服务端剥离。thinking 的会话级覆盖在请求期经 options 注入（per-request
-        # 视图），与 Anthropic 路径同构。
+        # enable_thinking / preserve_thinking 默认随每个请求发送（用户 extra_body 的显式值优先）。preserve_thinking 尤为
+        # 关键——缺它则多轮工具回合间 thinking 被服务端剥离。会话级覆盖在请求期经 options 注入。
         self._extra_body.setdefault("enable_thinking", True)
         self._extra_body.setdefault("preserve_thinking", True)
 
@@ -196,10 +194,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         options: RequestOptions | None = None,
     ) -> dict:
         options = options or RequestOptions()
-        # 缓存探针：只在开启时收集分段（关闭 = 零额外计算，body 逐字节不变）。
-        # cache_control 的断点标记打在本次请求最后一帧上——history 段取打标记
-        # **之前**的序列化形态（断点标记每轮都在移动位置，计入会让内容没变的相邻
-        # 两次调用在末段对不上 → 假 prefix_broken）。
+        # 缓存探针：只在开启时收集分段（关闭 = 零额外计算，body 逐字节不变）。cache_control 的断点标记打在最后一帧上
+        # ——history 段取打标记**之前**的序列化形态（标记每轮都在移动，计入会让内容没变的相邻两次调用在末段对不上）。
         history_parts: list[CachePart] | None = (
             [] if options.cache_probe is not None else None
         )
@@ -244,10 +240,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         if effort:
             body["reasoning_effort"] = effort
 
-        # prompt_cache_key（显式缓存模式）：key 来自调用方注入的会话 id
-        # （缓存亲和的存量行为，option 缺省即不下发）。
-        # 已知限制：key 是**本会话**的 session id——fork 出的子会话用自己的
-        # id，若上游按 key 隔离缓存，父→子无法复用同一前缀的缓存块。
+        # prompt_cache_key（显式缓存模式）：key 来自调用方注入的会话 id（option 缺省即不下发）。已知限制：key 是
+        # **本会话**的 session id——fork 出的子会话用自己的 id，若上游按 key 隔离缓存，父→子无法复用同一前缀。
         if self.explicit_cache_mode and options.session_id:
             body["prompt_cache_key"] = options.session_id
 
@@ -292,10 +286,9 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         log.info("[DONE] openai_compat sync call")
 
         choices = data.get("choices") or []
-        # 空 choices / 缺 message 折成空响应——与 Anthropic 侧 `content: []` 同判据。
-        # 不抛：这类响应本来就没有内容可交付，而抛异常会被 `with_retry(retry_on=None)`
-        # 当成抖动重投 10 次（压缩一次 40 万 token 起）。但错误体会被整条丢掉，留一行
-        # 带 request_id 的日志当现场。
+        # 空 choices / 缺 message 折成空响应——与 Anthropic 侧 `content: []` 同判据。不抛：这类响应本来就没有内容可
+        # 交付，而抛异常会被 `with_retry(retry_on=None)` 当成抖动重投 10 次（压缩一次 40 万 token 起）。但错误体会被
+        # 整条丢掉，留一行带 request_id 的日志当现场。
         choice = choices[0] if choices else {}
         message = choice.get("message") or {}
         if not message:
@@ -400,11 +393,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 if content:
                     state.content_chunks.append(content)
 
-                # 正文 / 思考 / tool 参数增量都是模型解码产出，都要打点：
-                # 纯 tool call 响应（无正文无思考）缺了 tool 分支，decode
-                # TPS 恒为 0。按原始 delta 判断而非解析产物 deltas——首片
-                # 可能只带 id / name、没有 arguments 片段。该时刻同时是
-                # 首 token RT 的计时点（见 ttft_ms）。
+                # 正文 / 思考 / tool 参数增量都是模型解码产出，都要打点：纯 tool call 响应缺了 tool 分支，decode TPS
+                # 恒为 0。按原始 delta 判断而非解析产物（首片可能只带 id / name）；该时刻同时是首 token RT 的计时点。
                 if state.first_token_ts is None and (
                     content or reasoning or delta.get("tool_calls")
                 ):
@@ -436,10 +426,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                     tokens_per_sec=decode_tps,
                     model=model,
                     request_id=request_id,
-                    # 此刻已知的终止原因（标准帧序下 usage 帧在 finish_reason
-                    # 帧之后到达）：带内 usage 帧是 metrics 事件的载荷源，
-                    # 带上它直播路径才看得到 length ≠ stop。帧序反了也不丢
-                    # ——终结帧（流尾）永远携带权威值，取值侧按帧全量捕获。
+                    # 此刻已知的终止原因（标准帧序下 usage 帧在 finish_reason 之后到达）：带上它直播路径才看得到
+                    # length ≠ stop。帧序反了也不丢——终结帧永远携带权威值，取值侧按帧全量捕获。
                     stop_reason=state.stop_reason,
                 )
 
@@ -451,10 +439,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                     usage=chunk_usage,
                 )
 
-            # 流结束：产出权威 content_blocks（ReActLoop 以此为 Message 唯一组装
-            # 依据）。usage 只带零 token 元信息——非零 usage 已由带内 usage chunk
-            # 触发过上游 metrics 发射，此处再附着会造成 token 双计；流无带内
-            # usage 时 Message.usage 仍保留 first_chunk_rt_ms 等元信息。
+            # 流结束：产出权威 content_blocks（ReActLoop 以此为 Message 唯一组装依据）。usage 只带零 token 元
+            # 信息——非零 usage 已由带内 usage chunk 触发过 metrics 发射，此处再附着会造成 token 双计。
             # stop_reason 随最终 usage 传导（截断审计：length ≠ stop）。
             yield LLMResponse(
                 content_blocks=self._build_content_blocks(

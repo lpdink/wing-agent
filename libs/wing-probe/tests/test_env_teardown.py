@@ -217,12 +217,8 @@ async def test_shutdown_is_safe_without_a_running_process(tmp_path: Path) -> Non
 
 
 # ── 外层兜底是**唯一**防线的两条路径 ────────────────
-#
-# `start_gateway` 的失败分支只接 `ProbeEnvError`（超时 / 进程早退），自己会
-# `_terminate_process()`——于是上面那条用例在"去掉 `start()` 的外层兜底"时仍绿。
-# 下面两条让异常**穿过** `start_gateway`（非 `ProbeEnvError` / `BaseException`），
-# 此时 `start()` 的 `except BaseException: await env.stop()` 是唯一的收尸人：
-# 去掉它，进程就泄漏（漏的正是这一层）。
+# `start_gateway` 的失败分支只接 `ProbeEnvError` 并自己 `_terminate_process()`——去掉外层兜底时那条用例仍绿。
+# 下面两条让异常**穿过** `start_gateway`：此时 `except BaseException: await env.stop()` 是唯一收尸人。
 
 
 async def _explode_with(

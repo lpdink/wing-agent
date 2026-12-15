@@ -957,12 +957,8 @@ mod tests {
         assert_eq!(client.unwrap().base_url, "http://127.0.0.1:32523");
     }
 
-    // ============================================================
-    // Settings 端点 — 进程内假网关（手写 HTTP/1.1 应答，零新依赖）
-    // ============================================================
-    //
-    // L1 的真网关此刻还没实现这些端点，这是离线条件下唯一能验证
-    // "4 个端点路径 / 方法 / 认证头 / 请求体写对了"的手段。
+    // Settings 端点 — 进程内假网关（手写 HTTP/1.1 应答，零新依赖）：L1 的真网关此刻还没
+    // 实现这些端点，这是离线条件下唯一能验证 4 个端点路径 / 方法 / 认证头 / 请求体写对了的手段。
 
     /// 假网关收到的一条请求。
     #[derive(Debug, Clone)]
@@ -1333,9 +1329,8 @@ mod tests {
             .subscribe_live_kinds("s1", "ws-1", &["turn_result"])
             .await
             .unwrap();
-        // A multi-element whitelist (`wing wait` asks for `turn_result` + `ask`:
-        // the turn closed, or the turn cannot close). Same shape, one more entry
-        // — the assertion above pins "what it is given is what it sends", this
+        // A multi-element whitelist (`wing wait` asks for `turn_result` + `ask`: the turn closed, or it cannot
+        // close). Same shape, one more entry — the assertion above pins "what it is given is what it sends", this
         // one pins that the list itself is not reordered or truncated.
         client
             .subscribe_live_kinds("s1", "ws-1", &["turn_result", "ask"])

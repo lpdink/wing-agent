@@ -51,10 +51,9 @@ async def handle_ws(ws: WebSocket) -> None:
     """处理 WebSocket 连接。"""
     server = ws.app.state.server
 
-    # 0. setup mode：握手即拒（**accept 之前** close ⇒ 客户端看到的是握手失败，
-    #    而不是「连上了又被断」）。setup mode 下 WS 没有任何可用功能——修复全在
-    #    HTTP 设置端点上（守门白名单），loopback 与非 loopback 一视同仁；
-    #    真正的来源策略由 HTTP 面的 AuthMiddleware 承担。
+    # 0. setup mode：握手即拒（**accept 之前** close ⇒ 客户端看到的是握手失败，而不是「连上了又被断」）。setup
+    #    mode 下 WS 没有任何可用功能（修复全在 HTTP 设置端点上，loopback 与非 loopback 一视同仁）；真正的来源
+    #    策略由 HTTP 面的 AuthMiddleware 承担。
     if server.in_setup_mode:
         await ws.close(code=1013, reason="setup_mode")
         return
@@ -86,10 +85,8 @@ async def handle_ws(ws: WebSocket) -> None:
     manager = server.remote_tools
     declared_id = ws.query_params.get("client_id")
 
-    # 1. 确定 client_id（与权限解耦）：
-    #    - tool_runtime 必须声明（它靠 client_id 注册工具）；
-    #    - 任何角色声明的 client_id 都走同一套唯一性校验（先来先得到）；
-    #    - 未声明者服务端分配 uuid（纯前端，不 attach）。
+    # 1. 确定 client_id（与权限解耦）：tool_runtime 必须声明（它靠 client_id 注册工具）；任何角色声明的
+    #    client_id 都走同一套唯一性校验（先来先得到）；未声明者服务端分配 uuid（纯前端，不 attach）。
     if declared_id:
         if declared_id == DEFAULT_NAMESPACE:
             # 'default' 是内置工具命名空间——若允许占用，断连注销会清空全局
@@ -181,20 +178,13 @@ async def handle_ws(ws: WebSocket) -> None:
                 ):
                     record_error("ws", "invalid_frame")
                 log.error(f"Failed to handle request: {e}")
-                # 错误帧携带**帧层关联上下文**：ClientRequest 帧在上面的
-                # set_request_context 里设过 session / request 归属，这里原样带上
-                # ——客户端据此把"服务端拒绝"关联回刚发出的那条消息（request_id
-                # 是它自己生成、随帧带来的那个）。非 ClientRequest 帧（工具结果等）
-                # 以及非法 request_id 都不绑上下文 → 两字段为 None / 新 uuid，剥除 null 后
-                # 与历史形状一致。
+                # 错误帧携带**帧层关联上下文**：ClientRequest 帧在上面的 set_request_context 里设过 session /
+                # request 归属，这里原样带上（request_id 是客户端自己生成、随帧带来的那个），客户端据此把"服务端
+                # 拒绝"关联回刚发出的消息。非 ClientRequest 帧与非法 request_id 都不绑上下文。
                 ctx = get_request_context()
-                # 「请求输入非法」是客户端的问题，不是服务端炸了：与 HTTP 的
-                # 400 同口径（WS 没有状态码，状态码放在错误帧里供脚本分流）。
-                # 分级只有这三种：InvalidInputError → 400（请求输入）、
-                # SessionBusyError → 409（会话正在拆解，与 ``routes/session.py``
-                # 的 send 同口径）、其余 → 500（服务端故障）。HTTP 的 send 另有
-                # 「会话不存在 → 404」（``routes/session.py`` 先 ``ensure_loaded``）；
-                # WS 帧路没有这一档，未知会话仍落到 500 —— 既有不一致，不在本次改动里。
+                # 「请求输入非法」是客户端的问题：与 HTTP 的 400 同口径（WS 无状态码，状态码在错误帧里供脚本
+                # 分流）。分级只有三种：InvalidInputError → 400、SessionBusyError → 409（与 ``routes/session.py``
+                # 的 send 同口径）、其余 → 500；HTTP send 另有「会话不存在 → 404」，WS 帧路没有这一档（既有不一致）。
                 rejected = isinstance(e, InvalidInputError)
                 if rejected:
                     status_code = 400

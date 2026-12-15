@@ -71,10 +71,9 @@ fn test_ask_panel_key_flow_submits_header_answer() {
 
 #[test]
 fn test_concurrent_asks_keep_second_panel_after_first_answer_is_rejected() {
-    // Two asks in flight (the backend runs tools concurrently, so a turn can
-    // raise a Bash confirmation and an AskUserQuestion at once). The queue is
-    // strict FIFO — the front panel owns the keyboard, and the reply is
-    // addressed to it alone; the other panel waits untouched.
+    // Two asks in flight (the backend runs tools concurrently, so a turn can raise a Bash confirmation
+    // and an AskUserQuestion at once). The queue is strict FIFO — the front panel owns the keyboard and
+    // the reply is addressed to it alone; the other panel waits untouched.
     use crossterm::event::KeyCode;
 
     let mut app = test_app();
@@ -1257,10 +1256,9 @@ fn test_page_keys_still_scroll_the_chat_while_a_popup_is_up() {
 fn test_ctrl_arrows_step_the_chat_only_when_the_popup_declines_them() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    // Pre-lane behaviour, kept verbatim: with candidates on screen the popup
-    // matches the arrow key whatever the modifier, so Ctrl+Down moves the popup
-    // selection; with no candidates the popup declines it and the chat steps
-    // one line down.
+    // Pre-lane behaviour, kept verbatim: with candidates on screen the popup matches the arrow key
+    // whatever the modifier, so Ctrl+Down moves the popup selection; with no candidates the popup
+    // declines it and the chat steps one line down.
     let mut app = app_with_visible_popup();
     set_chat_height(&mut app, 20);
     app.chat.last_total = 100;

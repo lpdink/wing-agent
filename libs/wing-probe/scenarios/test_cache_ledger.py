@@ -55,10 +55,8 @@ BLOCK_SLACK = 128
 RULES_PATTERN = "rules/*.md"
 RULE_FILE = "team.md"
 
-#: 端点 limit 取上界：`summary` 覆盖整本账本，`calls` 也要全量才对得上。
-#: 与 `cache_ledger.MAX_CALLS`（环形上界 200）同值——把上界调大的话这里要跟上，
-#: 否则 `_assert_rates_are_consistent` 的 `summary.calls == len(calls)` 会以
-#: 「端点拿不全」的形式变红。
+#: 端点 limit 取上界：`summary` 覆盖整本账本，`calls` 也要全量才对得上。与 `cache_ledger.MAX_CALLS`（环形上界 200）
+#: 同值——把上界调大的话这里要跟上，否则 `_assert_rates_are_consistent` 的 `summary.calls == len(calls)` 会变红。
 FULL_LIMIT = 200
 
 #: 空账本 summary 的精确形状（无数据 = 计数 0 + 三档 rate 全 null）。
@@ -546,10 +544,9 @@ async def test_rules_change_is_an_external_avoidable_fork(probe: Probe) -> None:
         "cache_diverged 就是分叉处的段 label:"
         f" {live['cache_diverged']!r} vs {fork['label']!r}"
     )
-    # wire 出口剥除值为 null 的字段（`event.wire_dump`）：没有理论水位时该键
-    # **完全不出现**（缓存账本口径「缺省 = 无」）。`is None` 不够——它对「键缺席」
-    # 与「键在、值为 null」都成立，而下发 null 会让按「键是否存在」判定的消费方
-    # 走错分支。
+    # wire 出口剥除值为 null 的字段（`event.wire_dump`）：没有理论水位时该键**完全不出现**（缓存账本口径「缺省 =
+    # 无」）。`is None` 不够——它对「键缺席」与「键在、值为 null」都成立，而下发 null 会让按「键是否存在」判定的
+    # 消费方走错分支。
     assert "cache_expected_tokens" not in live, (
         f"前缀破碎没有理论水位 → 该键必须完全不出现（不是下发 null）: {live}"
     )

@@ -1877,9 +1877,8 @@ fn test_a_panels_first_fetch_survives_a_running_turn() {
 }
 
 // ── 手动压缩的交互守卫（准入 / 压缩中禁发 / 回执收口）──
-//
-// 后端是权威判据（非 idle 一律 409），这里守的是"用户在 TUI 上看到什么"：
-// 不许发、不许重复压、压缩中发的消息原样还回草稿、回执到了就解除拦截。
+// 后端是权威判据（非 idle 一律 409），这里守的是"用户在 TUI 上看到什么"：不许发、不许重复压、
+// 压缩中发的消息原样还回草稿、回执到了就解除拦截。
 
 /// 造一个"turn 在飞"的 app（TurnStarted 是 working 的唯一来源）。
 fn app_with_running_turn() -> App {

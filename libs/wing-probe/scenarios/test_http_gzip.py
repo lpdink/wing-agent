@@ -349,10 +349,9 @@ async def _check_fleet_gzip(hub: ProbeEnv, remote: ProbeEnv) -> None:
     assert hub_compressed.header("content-length") is None, hub_compressed.describe()
     assert gzip.decompress(hub_compressed.body) == data
 
-    # ③ 下游**不**协商 gzip：hub 也不压，且不该替客户端去协商——上游请求由
-    #    `httpx.Client.send(httpx.Request(...))` 原样发出（不合并 client 默认头），
-    #    下游没发的 `Accept-Encoding` 不会冒出来。换成 `build_request()`/`client.get()`
-    #    会静默给上游补上 `Accept-Encoding: gzip`，这条会把那种回归打红。
+    # ③ 下游**不**协商 gzip：hub 也不压，且不该替客户端去协商——上游请求由 `httpx.Client.send(httpx.Request(...))`
+    #    原样发出（不合并 client 默认头），下游没发的 `Accept-Encoding` 不会冒出来。换成 `build_request()` /
+    #    `client.get()` 会静默给上游补上 `Accept-Encoding: gzip`，这条会把那种回归打红。
     silent = await raw_get(hub.gateway_url, "/m/working" + path)
     assert silent.status == 200, silent.describe()
     assert silent.header("content-encoding") is None, silent.describe()

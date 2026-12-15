@@ -62,16 +62,8 @@ if TYPE_CHECKING:
 
 
 # ── 打断收口阶梯 ──
-# worker 的取消可能被吸收（取消计数已增加但 CancelledError 未投递——asyncio
-# 的已知形态；CPython `Task.cancel()` 注释明言 "we may have to cancel it again
-# later"）。对可重投的等待（挂起的 Future/Task），第二次 cancel 会重新投递
-# ——典型吸收形态可被重投击穿；对不可取消的等待（如线程池 future），重投
-# 只能挂账到等待结束——这正是收口必须保持有界的原因。单次等待必须覆盖
-# `tool_executor._INTERRUPT_GATHER_TIMEOUT`（工具收尸的 5s 兜底）再加提交
-# 余量——两个常量联动：重投取消若落在收尸路径内，本轮 partial 提交会整体
-# 丢失（链仍自洽）。最坏 `_INTERRUPT_WAIT_SECONDS × _INTERRUPT_MAX_CANCELS`
-# （默认 ~18s）后放手：保留旧 worker、绝不重建第二个，并登记终局续期（排在
-# 另一个 interrupt 之后的请求，总等待还要叠加前者的收口时间）。
+# 取消可能被吸收（CancelledError 未投递）：可重投的等待再 cancel 会重新投递，线程池 future 只能挂账——故收口
+# 有界（单次等待盖过 `_INTERRUPT_GATHER_TIMEOUT`；最坏 `_INTERRUPT_WAIT_SECONDS × _INTERRUPT_MAX_CANCELS`）。
 _INTERRUPT_WAIT_SECONDS = 6.0
 _INTERRUPT_MAX_CANCELS = 3
 
@@ -169,9 +161,8 @@ class WingAgent:
         self._interrupt_hooks: dict[str, Callable[[], None]] = {}
 
         # ── Worker 生命周期 ──
-        # 当前 turn 的开始时刻（UTC）——working 状态期间有效，供 resume 的
-        # SyncSessionEvent.turn_started_at 取值（前端据此恢复已耗时而非从
-        # resume 时刻重算）。
+        # 当前 turn 的开始时刻（UTC）——working 期间有效，供 resume 的 SyncSessionEvent.turn_started_at 取值
+        # （前端据此恢复已耗时而非从 resume 时刻重算）。
         self._turn_started_at: datetime | None = None
         self._interrupt_lock = asyncio.Lock()
         # shutdown 是一次性的终局：置位后终局续期（见 `_on_worker_done` /
@@ -931,10 +922,8 @@ class WingAgent:
             f"stack=[{_worker_frames(worker)}]"
         )
         if notify:
-            # 错误路径的副作用同样走降级窗口（#187）：notice 今天 persist=false
-            # （窗口在本例上是纯防御——定型 / 广播路径不得外溢），但契约统一：
-            # 错误路径里的副作用一律不得掀翻调用者——这条调用链上还有
-            # interrupt 的收口要完成。
+            # 错误路径的副作用同样走降级窗口（#187）：notice 今天 persist=false（窗口在这里是纯防御），但契约统一：
+            # 错误路径里的副作用一律不得掀翻调用者——这条链上还有 interrupt 的收口要完成。
             with self._sink.best_effort():
                 self._sink.emit(
                     NoticeEvent(

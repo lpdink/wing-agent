@@ -421,12 +421,9 @@ fn test_turn_end_drops_bash_timer_without_result() {
 
 #[test]
 fn test_sync_working_status_with_empty_projections_restores_working() {
-    // The regression: the turn is in flight but nothing is finalized yet — the
-    // first LLM call of a round is still in flight (TTFT / compaction await) or
-    // we are exactly at a round boundary. `uncommitted` / `uncommitted_tools`
-    // are empty in *both* phases, yet the snapshot says `working`; taking
-    // "empty projection" for "idle" left the spinner / title / timer off while
-    // live events kept arriving.
+    // The regression: the turn is in flight but nothing is finalized yet (first LLM call still in flight
+    // or exactly at a round boundary). `uncommitted` / `uncommitted_tools` are empty in *both* phases, yet
+    // the snapshot says `working`; taking "empty projection" for "idle" left the spinner / title off.
     let mut app = test_app();
     let _ = app.drain_intents();
     app.handle_event(sync_event_with_status(
@@ -502,10 +499,9 @@ fn test_sync_idle_status_beats_content_presence() {
 
 #[test]
 fn test_sync_idle_status_clears_the_previous_turns_working_state() {
-    // The mirror image of the regression: a full view replacement under a
-    // running turn (session switch / reconnect) with an idle snapshot. The
-    // previous session's `Done` never arrives (foreign-session events are
-    // filtered), so the snapshot has to clear spinner / elapsed / title.
+    // The mirror image of the regression: a full view replacement under a running turn (session switch /
+    // reconnect) with an idle snapshot. The previous session's `Done` never arrives (foreign-session
+    // events are filtered), so the snapshot has to clear spinner / elapsed / title.
     let mut app = test_app();
     app.handle_event(turn_started_event());
     assert!(app.turn.working, "turn started");
@@ -535,10 +531,9 @@ fn test_sync_idle_status_clears_the_previous_turns_working_state() {
 
 #[test]
 fn test_sync_titles_use_the_new_sessions_workdir() {
-    // The title carries the workdir suffix: when a sync restates the turn state
-    // it must be the *new* session's label — the metadata travels in the same
-    // snapshot and is restored before the title is composed (an idle sync has
-    // no spinner tick to self-correct on).
+    // The title carries the workdir suffix: when a sync restates the turn state it must be the *new*
+    // session's label — the metadata travels in the same snapshot and is restored before the title is
+    // composed (an idle sync has no spinner tick to self-correct on).
     let mut app = test_app();
     app.handle_event(turn_started_event());
     let _ = app.drain_intents();
@@ -778,11 +773,9 @@ fn test_session_state_changed_prefers_display_name_and_tolerates_absent() {
 
 #[test]
 fn test_session_state_changed_falls_back_to_the_local_label_when_omitted() {
-    // `/api/models` already ships the declared label, but an event may arrive
-    // without it. The label the user has already seen (optimistic toast /
-    // status) must not be dropped to the raw call name just because this frame
-    // cannot carry it — and no label may be invented for models the snapshot
-    // does not know.
+    // `/api/models` already ships the declared label, but an event may arrive without it. The label the
+    // user has already seen must not be dropped to the raw call name just because this frame cannot carry
+    // it — and no label may be invented for models the snapshot does not know.
     let mut app = test_app();
     app.status.provider = Some("qoder".into());
     app.model_sources = vec![model_group_with_labels(
@@ -853,11 +846,9 @@ fn test_sync_clock_skew_clamps_elapsed() {
 
 #[test]
 fn test_sync_clears_stale_ask_panels_before_replay() {
-    // Reconnect / session switch while an ask is pending: the
-    // live-registered panel must be cleared before the replayed pending
-    // ask re-registers — otherwise the deque holds a duplicate and a
-    // later answer pops the stale front entry (routed to a dead
-    // tool_call_id, swallowing the next ask's answer).
+    // Reconnect / session switch while an ask is pending: the live-registered panel must be cleared before
+    // the replayed pending ask re-registers — otherwise the deque holds a duplicate and a later answer pops
+    // the stale front entry (routed to a dead tool_call_id, swallowing the next ask's answer).
     let mut app = test_app();
     // Simulate a live ask registered before the disconnect.
     app.ask_panels.push_back(AskPanel::new(
@@ -892,10 +883,9 @@ fn test_sync_clears_stale_ask_panels_before_replay() {
 
 #[test]
 fn test_sync_diff_anchors_to_uncommitted_tool_call() {
-    // 6.12 (P1-1 regression lock): the tool_use that produced a diff is a
-    // *finalized* block → it is in the uncommitted projection → replayed
-    // (step 2) before events (step 4) → the diff anchors AFTER its ToolCall
-    // cell, not at the tail.
+    // (P1-1 regression lock): the tool_use that produced a diff is a *finalized* block → it is in the
+    // uncommitted projection → replayed (step 2) before events (step 4) → the diff anchors AFTER its
+    // ToolCall cell, not at the tail.
     let mut app = test_app();
     let uncommitted = serde_json::json!({
         "role": "assistant",
@@ -1050,11 +1040,9 @@ fn test_sync_three_segment_mixed_order() {
 
 #[test]
 fn test_replay_matches_live_cell_sequence_across_two_rounds() {
-    // Live-vs-replay parity for the common shape: two rounds that each
-    // announce their tool calls in text. The TUI's own tests above assert the
-    // replay sequence; this one drives the *live* handlers as well, so a drift
-    // in the shared `push` rule (separator placement included) cannot slip
-    // through one-sided assertions.
+    // Live-vs-replay parity for the common shape: two rounds that each announce their tool calls in text.
+    // The TUI's own tests above assert the replay sequence; this one drives the *live* handlers as well, so
+    // a drift in the shared `push` rule (separator placement included) cannot slip through.
     let meta = crate::protocol::EventMeta {
         created_at: "2026-01-01T00:00:00".into(),
         session_id: None,
@@ -1141,10 +1129,9 @@ fn test_replay_matches_live_cell_sequence_across_two_rounds() {
 
 #[test]
 fn test_replay_matches_live_cell_sequence_after_an_anchored_diff() {
-    // Replay ≠ live parity for the diff case: resume runs the message pass
-    // (and its ReAct separator) before the events pass anchors the diff, so
-    // the separator is born where live — the diff already sitting on the
-    // tool card when the next round's text arrives — never grows one.
+    // Replay ≠ live parity for the diff case: resume runs the message pass (and its ReAct separator) before
+    // the events pass anchors the diff, so the separator is born where live — the diff already sitting on
+    // the tool card when the next round's text arrives — never grows one.
     let meta = crate::protocol::EventMeta {
         created_at: "2026-01-01T00:00:00".into(),
         session_id: None,
@@ -2184,11 +2171,8 @@ fn only_exact_pending_snapshot_ids_settle_uncertain_originals() {
 }
 
 // ── ask settlement（事件对：pending → settled）─────────────────────
-//
-// A settled ask renders **only** from the event (never from a tool call / tool
-// result correlation): the live lane and the resume replay feed the same entry
-// (`ChatView::settle_ask`), which is what makes "the record looks the same
-// however it arrived" structural rather than two agreeing implementations.
+// A settled ask renders **only** from the event (never from a tool call / tool result correlation): live
+// and resume replay feed the same entry (`ChatView::settle_ask`), making the parity structural.
 
 /// The whole transcript as plain text lines — the byte-for-byte comparison
 /// surface for live-vs-replay parity.
@@ -2247,10 +2231,9 @@ fn settled_ask_event(state: AskEndState, answer: Option<&str>) -> WingEvent {
 
 #[test]
 fn a_settled_ask_renders_identically_live_and_from_replay() {
-    // Live lane: the tool-call events, the pending ask, then the settlement and
-    // the tool result — exactly the frames a running turn emits. The transcript
-    // continues afterwards, which is what makes the card's *position* observable:
-    // an ask appended at the tail would sort after the follow-up text.
+    // Live lane: the tool-call events, the pending ask, then the settlement and the tool result — exactly
+    // the frames a running turn emits. The transcript continues afterwards, which makes the card's
+    // *position* observable: an ask appended at the tail would sort after the follow-up text.
     let mut live = test_app();
     live.handle_event(WingEvent::Text {
         content: "One moment.".into(),
@@ -2458,12 +2441,9 @@ fn app_has_no_panels(app: &App) -> bool {
 
 #[test]
 fn a_reask_resume_registers_only_the_round_that_is_still_pending() {
-    // What the backend dispatches for a Bash confirmation that was answered with
-    // something unparseable and then asked again under the same tool_call_id:
-    // round 1's settlement, then round 2's pending record (round 1's pending
-    // record is superseded and never dispatched). The interactive panel must be
-    // the second card only — registering the settled round would hand the
-    // keyboard to a card nobody can answer any more.
+    // What the backend dispatches for a Bash confirmation answered with something unparseable and then asked
+    // again under the same tool_call_id: round 1's settlement, then round 2's pending record. The interactive
+    // panel must be the second card only — the settled round is a card nobody can answer any more.
     let questions = |text: &str| {
         serde_json::to_value(
             serde_json::from_value::<Vec<AskQuestion>>(serde_json::json!([{
@@ -2752,10 +2732,9 @@ fn a_settled_record_without_a_live_card_draws_its_own_card() {
 
 #[test]
 fn an_ask_without_questions_reads_the_same_live_and_from_replay() {
-    // An empty `ask` is not answerable: live answers it cancelled on the spot and
-    // leaves one warning line. The record that follows carries no questions
-    // either, so a resume must leave that same line — otherwise the same session
-    // reads differently depending on how you got there.
+    // An empty `ask` is not answerable: live answers it cancelled on the spot and leaves one warning line.
+    // The record that follows carries no questions either, so a resume must leave that same line —
+    // otherwise the same session reads differently depending on how you got there.
     let mut live = test_app();
     live.handle_event(WingEvent::Ask {
         tool_call_id: "call_ask".into(),

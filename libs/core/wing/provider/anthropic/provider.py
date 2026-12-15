@@ -357,10 +357,8 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                     )
                 )
             elif btype == "tool_use":
-                # 缺字段 / 显式 null 折成空串与空对象，不在解析里抛（与 OpenAI 的非
-                # 流式同判据）。与流式路径的差别是有意的：流式对空 `id` 整块丢弃，
-                # 这里保留——非流式只有压缩在用，`do_compact` 只读 `content`，响应里
-                # 的 `tool_calls` 不落链、不回放。
+                # 缺字段 / 显式 null 折成空串与空对象，不在解析里抛（与 OpenAI 的非流式同判据）。与流式路径的差别是
+                # 有意的：流式对空 `id` 整块丢弃，这里保留——非流式只有压缩在用，`do_compact` 只读 `content`。
                 tool_id = block.get("id") or ""
                 tool_name = block.get("name") or ""
                 tool_input = block.get("input") or {}

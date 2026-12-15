@@ -92,10 +92,9 @@ impl ActivePopup {
 
         // Session commands (`/session`, `/ss`): rich candidates fed by the list watch stream.
         if is_session_command(cmd) {
-            // 缓存只负责"先渲染旧行"：打开面板的那一刻由输入路径补发一次刷新
-            // （#147，见 `App::update_popup_from_input`），不再是"有缓存就不
-            // 取数"的判据。**空列表也算抓过**——否则"抓到了 0 条"会退回"等待
-            // 首帧"分支，每一次刷新响应都再发一次请求（空列表请求环）。
+            // 缓存只负责"先渲染旧行"：打开面板那一刻由输入路径补发一次刷新（#147，见
+            // `App::update_popup_from_input`），不再是"有缓存就不取数"的判据。**空列表也算抓过**——否则
+            // "抓到了 0 条"会退回"等待首帧"分支，每次刷新响应都再发一次请求（空列表请求环）。
             if cache.sessions_fetched {
                 let candidates = &cache.sessions;
                 // must-select 命令精确匹配时保持 popup 打开（Enter = 确认选择）；
@@ -122,10 +121,9 @@ impl ActivePopup {
                 };
                 return None;
             }
-            // 行集只来自列表订阅流（watch），这一支不发任何请求。还没产出首帧
-            // （含订阅反复失败 / 离线）时给出可见的同步状态，而不是无声的命令占位——
-            // watch 挂掉时用户至少看得到「离线 / 加载中 / 更新失败」，而不是一片空白。
-            // 离线优先（与侧栏同序）：离线期间没有订阅在跑，不得谎报「加载中」。
+            // 行集只来自列表订阅流（watch），这一支不发任何请求。还没产出首帧（含订阅反复失败 / 离线）时给出可见的
+            // 同步状态，而不是无声的命令占位——watch 挂掉时用户至少看得到「离线 / 加载中 / 更新失败」。离线优先
+            // （与侧栏同序）：离线期间没有订阅在跑，不得谎报「加载中」。
             let status = if cache.sessions_offline {
                 "离线，等待重连…"
             } else if cache.sessions_sync_failed {

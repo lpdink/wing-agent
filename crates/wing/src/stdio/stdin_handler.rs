@@ -495,10 +495,9 @@ async fn pump_loop(
     // 是否已投递过 `user` 消息（`MessageDelivery::FirstOnly` 的判据）。
     let mut delivered_first = false;
     loop {
-        // 收尾信号与下一行二选一。`biased` + 读优先：已经到达的控制帧先处理完，
-        // 再执行收尾（`interrupt` 的应答可能正好排在这一行）。`changed()` 只看
-        // 版本号——信号即便在上一轮处理中到达也不会丢（下一次循环立刻命中）；
-        // 万一 stdin 一直有数据、收尾信号迟迟读不到，`finish()` 的有界等待兜底。
+        // 收尾信号与下一行二选一。`biased` + 读优先：已经到达的控制帧先处理完，再执行收尾（`interrupt` 的应答
+        // 可能正好排在这一行）。`changed()` 只看版本号——信号即便在上一轮到达也不会丢；万一 stdin 一直有数据、
+        // 收尾信号迟迟读不到，`finish()` 的有界等待兜底。
         let line = tokio::select! {
             biased;
             line = lines.recv() => match line {
@@ -621,11 +620,9 @@ async fn handle_control_request(req: &ControlRequest, ctx: &StdinPumpContext) {
         }
 
         "set_permission_mode" => {
-            // wing 的 stdio 会话创建即 yolo（该形态没有承接确认弹窗的通道——
-            // 后端确认流程会阻塞等待，等不到人）。权限模式因此不改变 wing 的
-            // 执行路径：如实接受请求，让编排器（T3 Code 等）继续。
-            // 「真正的」监督模式需要 wing 主动向编排器发 `can_use_tool` 请求，
-            // 那是另一个功能；在那之前这里不做任何虚假承诺。
+            // wing 的 stdio 会话创建即 yolo（该形态没有承接确认弹窗的通道——后端确认流程会阻塞等待，等不到人）。
+            // 权限模式因此不改变执行路径：如实接受请求，让编排器（T3 Code 等）继续。「真正的」监督模式需要 wing
+            // 主动向编排器发 `can_use_tool` 请求，那是另一个功能；在那之前这里不做任何虚假承诺。
             let mode = req
                 .request
                 .get("mode")

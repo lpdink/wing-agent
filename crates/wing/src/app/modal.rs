@@ -301,10 +301,8 @@ impl App {
         if is_quit_key(key) {
             return KeyRoute::Quit;
         }
-        // 设置面板：最高优先级，且是**唯一接管应用保留键**的层——
-        // `Esc` 走面板自己的 Esc 阶梯、`PageUp`/`PageDown` 翻面板的树、
-        // `Ctrl+O` 交给面板（面板忽略它，比让它穿透去改看不见的聊天状态安全）。
-        // 必须排在 `app_reserved_key` 与 Ctrl+O 的分支之前。
+        // 设置面板：最高优先级，且是**唯一接管应用保留键**的层 —— `Esc` 走面板自己的 Esc 阶梯、
+        // `PageUp`/`PageDown` 翻面板的树、`Ctrl+O` 交给面板。必须排在 `app_reserved_key` 与 Ctrl+O 分支之前。
         if self.settings_panel.is_some() {
             return KeyRoute::Settings;
         }
@@ -319,10 +317,8 @@ impl App {
         {
             return KeyRoute::ToggleSessionSidebar;
         }
-        // Ctrl+V / super+v 同样是应用保留键（设置浮层除外，早期分支已接管，与 Ctrl+O
-        // 同档）：粘贴手势在其余面板之下也要接住（落点再做挡板），且必须赶在 composer
-        // 之前 —— 否则 super+v 会被当字面 `v` 输入（Ghostty 图片剪贴板回传 super+v
-        // 时的实测行为）。
+        // Ctrl+V / super+v 同样是应用保留键（设置浮层除外，早期分支已接管）：粘贴手势在其余面板之下也要
+        // 接住（落点再做挡板），且必须赶在 composer 之前 —— 否则 super+v 会被当字面 `v` 输入（Ghostty 实测）。
         if is_paste_clipboard_key(key) {
             return KeyRoute::PasteClipboard;
         }
@@ -343,13 +339,9 @@ impl App {
                 _ => {}
             }
         }
-        // The popup's own rungs: Esc closes it, the navigation keys are the
-        // popup's, and the "armed but empty" case gets its own route so its
-        // Enter refusal stays explicit. Scroll keys are *not* taken here — the
-        // rungs below the popup handle them via `handle_scroll_or_composer_key`.
-        //
-        // 会话面板的层视图先说话：`→/←/Ctrl+D/Ctrl+U` 与层 ≥ 1 的 `Esc` 归面板。位置
-        // 有讲究——必须在 Esc rung（否则 Esc 先被阶梯吃掉）与 popup rung 之前。
+        // The popup's own rungs: Esc closes it, the navigation keys are the popup's, and the "armed but empty" case
+        // gets its own route so its Enter refusal stays explicit. Scroll keys are *not* taken here — the rungs
+        // below handle them. 会话面板的层视图先说话：`→/←` 与层 ≥ 1 的 `Esc` 归面板（必须在 Esc rung 之前）。
         if self.popup.active.session_level_view() {
             let depth = self.popup.level_view.depth();
             if let Some(action) = session_level_key(key, depth) {
@@ -453,10 +445,8 @@ impl App {
             }
             KeyRoute::PasteClipboard => {
                 self.reset_quit_counter();
-                // 在飞合并：第一次读取落地前连按只算一次（同
-                // `clipboard_compress_in_flight` 的纪律）——最坏 ~23 s 的读取窗口里
-                // 堆 N 条子进程链只会换来 N 倍 churn 与 N 个收尾 toast。落地（成功
-                // 或失败）由 runner 的开闸恢复可读。
+                // 在飞合并：第一次读取落地前连按只算一次（同 `clipboard_compress_in_flight` 的纪律）—— 最坏 ~23 s
+                // 的读取窗口里堆 N 条子进程链只换来 N 倍 churn 与 N 个收尾 toast。落地（成功或失败）由 runner 开闸。
                 if crate::app::runner::claim_clipboard_read() {
                     self.push_intent(AppIntent::ReadClipboard);
                 }
@@ -482,11 +472,8 @@ impl App {
             }
             KeyRoute::PopupEmpty => {
                 self.reset_quit_counter();
-                // 例外：must-select 命令保持 popup——Enter 给显式"无匹配候选"反馈，
-                // 绝不落到自由文本发送（参数必须来自候选）。层视图的空层不是这个意思
-                // （那里没有参数可改，`←` 才是出口）：Enter 什么都不做，也不劝人改参数。
-                // 空层可达：进层之后本层直接子全被归档 / 删除（`LevelView` 只校验路径上的
-                // id 还在不在）。
+                // 例外：must-select 命令保持 popup —— Enter 给显式"无匹配候选"反馈，绝不落到自由文本发送（参数必须
+                // 来自候选）。层视图的空层不是这个意思（没有参数可改，`←` 才是出口）：Enter 什么都不做。
                 if self.popup.active.is_must_select_empty() {
                     if key.code == crossterm::event::KeyCode::Enter {
                         if !self.popup.active.session_level_view() {
@@ -722,10 +709,8 @@ impl App {
                 // Submitting a message pins the view to the bottom so the
                 // sent message and the agent's reply come into view.
                 self.chat.jump_bottom();
-                // must-select 命令：参数必须来自候选选择。popup 若被关闭
-                //（如 Esc），重开 popup 而非发送自由文本——消灭未定义请求
-                //（如 /fork 携带未经验证的 uuid）。草稿被整体换回文本：图片
-                // 没有文本形态，因此这条路会丢图（`set_text` 的既定语义）。
+                // must-select 命令：参数必须来自候选选择。popup 若被关闭（如 Esc），重开 popup 而非发送自由文本 ——
+                // 消灭未定义请求（如 /fork 携带未经验证的 uuid）。草稿整体换回文本，图片因此会丢（`set_text` 语义）。
                 if let Some((cmd, _)) = parse_slash_input(&payload.text)
                     && is_must_select_command(cmd)
                 {
@@ -813,11 +798,8 @@ impl App {
                             let row = &rows[state.selected];
                             let typed_cmd = format!("/{}", filter);
                             if typed_cmd != row.name {
-                                // The draft is rewritten, so its *expanded*
-                                // text is what has to survive: a chip in the
-                                // arguments stands for the pasted text, not
-                                // for its label (the label would be sent as
-                                // the command's argument).
+                                // The draft is rewritten, so its *expanded* text must survive: a chip stands for the
+                                // pasted text, not its label (the label would be sent as the argument).
                                 let original = self.input.expand_and_get_text();
                                 let args = original.find(' ').map(|p| &original[p..]).unwrap_or("");
                                 self.input.set_text(&format!("{}{}", row.name, args));

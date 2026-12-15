@@ -60,20 +60,15 @@ FULL_SECONDS = 10.0
 QUICK_REPEATS = 1
 FULL_REPEATS = 3
 MARKER_EVERY = 400
-#: 首击后这么久 provider 还是零帧（emit log 为空）→ 补发同一句 prompt（「启动竞态」：
-#: TUI 启动期的终端查询阶段会冲掉先到的按键）。守卫是"provider 零帧"这个
-#: 代理信号，不是"prompt 未被消费"的直接证据——首帧一出来就停止补发（实测"网关开始路由 →
-#: provider 首帧"约 60ms，余量 10x+）。只给本套件开；CLI 的默认行为不变
-#: （`latency.run_rate` 的 `resend_after=None`）。
+#: 首击后这么久 provider 还是零帧（emit log 为空）→ 补发同一句 prompt（「启动竞态」：TUI 启动期的终端查询阶段会冲掉
+#: 先到的按键）。守卫是"provider 零帧"这个代理信号，首帧一出来就停止补发（实测约 60ms，余量 10x+）。只给本套件开。
 RESEND_AFTER = 0.7
 #: 命中率低于它 → meta.notes 标注"低置信"（指标照常输出；与 latency.py 表格里的
 #: MIN_COVERAGE=0.4「样本不足」是两件事：一个管套件置信，一个管人类的终端读数）。
 LOW_COVERAGE = 0.6
-#: 一次测量的**可用样本**判据：这一轮没有任何有限 lag 值（`min/p50/p99/max` 全 NaN）。
-#: 两种成因都算：provider 没发帧（prompt 没送进去）与 provider 发了帧但 TUI 一个标记都没
-#: 渲染出来（coverage=0）——都是"这一轮没有可用的显示延迟样本"，不是性能信号（pty fork →
-#: 首屏在冷启动时可花 4s+）。同一次测量最多尝试 `MAX_ATTEMPTS` 次
-#: （= 1 次重跑）；仍然没有样本才作废（quick 档没有备用测量 → suite 失败）。
+#: 一次测量的**可用样本**判据：这一轮没有任何有限 lag 值（`min/p50/p99/max` 全 NaN）。两种成因都算：provider 没发帧
+#: 与 TUI 一个标记都没渲染出来（coverage=0）——都表示"这一轮没有可用的显示延迟样本"。同一次测量最多尝试
+#: `MAX_ATTEMPTS` 次；仍然没有样本才作废。
 MAX_ATTEMPTS = 2
 
 #: row 字段 → (metric id, 换算系数)：秒 → µs；cpu 百分数 → ratio。

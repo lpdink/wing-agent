@@ -89,6 +89,12 @@
     `&` `\\` / 标点时照旧吃掉，否则 `\pi ^2` 会渲染成 `π ²`、`x^{\top }` 会掉回源码、
     `\left( \alpha \right)` 会多一列、`cases` 单元格会多占一列。
 
+17. **注释块门禁标记行**（全部门禁射程内的内联文件 + 两个迁移测试）：出处头块内插 1 行
+    `// wing: long-comment-ok …`（根 `AGENTS.md` 的注释块长度门禁的逃生标记，不是上游原文）；
+    上游原文注释块（`layout.rs` 3 处、`mathfont.rs` 2 处）只在其块内各加 1 行同样的标记，原文
+    逐字保留；另把我们自己写的「本地改动」注记压缩到 ≤3 行 × ≤120 列（`layout.rs` 3 处、
+    `parser.rs` 4 处，只改措辞，语义未变）。
+
 ## 内联保真度（如何复核"除上述改动外逐字一致"）
 
 `layout.rs` 为例（其余文件同形；**口径写死在这里**，上表的数字都用这条命令量，
@@ -113,19 +119,20 @@ diff /tmp/term-maths-1.0.0/src/layout.rs /tmp/ours.rs | grep -c '^[<>]'
 
 | 内联文件 | 差异行数 | 差异内容 |
 |---|---|---|
-| `src/grid/rendered_block.rs` | **0** | 逐字一致 |
+| `src/grid/rendered_block.rs` | 4（旧表写 0） | 1 处 clippy 折叠（`for r in 0..h` → `cells.iter().take(h)`）+ 尾部空行；注释精简未动它 |
 | `src/latex/mod.rs` | 5 | 模块路径 |
 | `src/latex/ast.rs` | 4 | 模块路径 + doc 示例路径 |
-| `src/grid/mathfont.rs` | 2 | 模块路径 |
+| `src/grid/mathfont.rs` | 2 → **4** | 模块路径 + 2 处上游码位表块的标记行（改动 17） |
 | `src/grid/renderer.rs` | 6 | 模块路径 |
 | `src/grid/latex_renderer.rs` | 8 | 模块路径 |
 | `src/grid/mod.rs` | 23 | 模块路径 + 移除三个未内联后端 |
-| `src/grid/layout.rs` | 74 → **177** | 模块路径 + `center_accent` + `build_delimiter` 提权 + `layout_seq` 一次性拼装 + `layout_binom` 修正 + `layout_sqrt` 空被开方数 + 上标字形表（改动 14） |
-| `src/latex/parser.rs` | 183 → **260** | 模块路径 + 4 处 `collapsible_if` + `·` / 带圈算子间距（改动 8、15）+ 命名算子与符号命令的空格（改动 9、16，含收窄判据）+ `parse_group_atom` 跳空白 + 递归深度闸 + 符号表补 `⊤`/`⊙`（改动 15） |
+| `src/grid/layout.rs` | 177 → **171** | 上一行 + 3 处上游注释块的标记行 + 3 处本地注记压缩（改动 17） |
+| `src/latex/parser.rs` | 260 → **252** | 上一行 + 4 处本地注记压缩（改动 17） |
 
-步骤 02 复测：`74 → 177` / `183 → 260` 是**同一脚本**量到的改动前 / 改动后值（改动前的
-74 / 183 与上表原本公布的数字逐字一致，即口径没变）。行数只表示"改动量级"，逐条内容以
-上面的索引为准。
+步骤 02 复测：`177 → 171` / `260 → 252` 是**同一脚本**量到的改动前 / 改动后值（注释块门禁那一轮
+之前 / 之后）。行数只表示"改动量级"，逐条内容以上面的索引为准。**量法对 rustfmt 版本敏感**：
+上表用 rustfmt 1.11.0-stable 重测，`rendered_block.rs`（4 行）与 `parser.rs`（+3 行）在注释精简
+之前就已与旧表数字不同 —— 那是格式化差异，不是本地改动，换 rustfmt 版本时先按本命令重测再对比。
 
 上游测试随源码内联（`parser.rs` / `rendered_block.rs` / `mathfont.rs` 文件内的
 `#[cfg(test)] mod tests`），两个集成测试也整体迁移到 `tests/upstream_robustness.rs`

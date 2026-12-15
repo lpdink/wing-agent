@@ -126,10 +126,9 @@ impl ComposerWidget<'_> {
         // chat draws text that is not active (dim), so the state is visible
         // without a word of explanation.
         let ghosted = matches!(focus, Focus::Ghost);
-        // The body ink of a *draft*. An empty card has no body: its invitation
-        // is a hint, so it wears the card's own ink (the frame's, see
-        // `chrome::card_ink`) — the same brightness as a draft's text is what
-        // made an empty card read as "there is already something here".
+        // The body ink of a *draft*. An empty card has no body: its invitation is a hint, so it wears the card's own
+        // ink (`chrome::card_ink`) — the same brightness as a draft's text is what made an empty card read as
+        // "there is already something here".
         let body_ink = if ghosted {
             self.palette.dim
         } else {
@@ -146,16 +145,9 @@ impl ComposerWidget<'_> {
             let y = first_row_y + display_idx as u16;
             let vr = &vis_rows[vis_idx];
 
-            // The prompt glyph opens the draft — first visual row of the first
-            // logical line only; every other row keeps the text alignment.
-            //
-            // It is the pointer at the place typing lands, so it follows the
-            // draft: `accent` while something actually waits there (the caret
-            // and the pasted chips are the row's saturated inks), the card's
-            // own ink while the card is still empty — an empty card carries
-            // one register, and the point of it is that the invitation must
-            // not look like content. A card whose keys another layer holds
-            // keeps the ghost's `dim` (which is what the card's ink is then).
+            // The prompt glyph opens the draft — first visual row of the first logical line only. It is the
+            // pointer at the place typing lands, so it follows the draft: `accent` while something waits there,
+            // the card's own ink while empty (invitation must not look like content), the ghost's `dim` when held.
             if chrome.card && vr.logical_line == 0 && vr.char_start == 0 {
                 let ink = match focus {
                     Focus::Draft => self.palette.accent,
@@ -173,10 +165,8 @@ impl ComposerWidget<'_> {
 
             let text_x = area.x + chrome.text_x;
 
-            // Empty first line → show the placeholder, in the card's own ink: it
-            // is a sentence that tells you what could go here, not something you
-            // wrote, so it stays one notch under the body. A ghosted card drops
-            // it to `dim` with its draft — the card promises nothing right now.
+            // Empty first line → show the placeholder, in the card's own ink: it is a sentence that tells you
+            // what could go here, not something you wrote. A ghosted card drops it to `dim` with its draft.
             if vr.logical_line == 0 && vr.char_start == 0 && !has_draft {
                 let placeholder_w = self.input.placeholder.width();
                 let placeholder = if placeholder_w > text_area_w {

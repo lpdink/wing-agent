@@ -775,10 +775,9 @@ def _translate_errors(
             )
         )
 
-    # union 分支试错（loc 末段是成员标签）只在**该分支没有更精确的错误**时才保留：
-    # 否则每个对象形态的字段错误都会附赠一条「Input should be a valid string」
-    # （str 分支试错）。反过来，两条都是分支错误时（如 ``models: [123]``）必须保留
-    # 至少一条——「problems 为空 ⇒ Config(**raw) 通过」是保存事务的硬不变量。
+    # union 分支试错（loc 末段是成员标签）只在**该分支没有更精确的错误**时才保留：否则每个对象形态的字段
+    # 错误都会附赠一条「Input should be a valid string」（str 分支试错）。两条都是分支错误时（如
+    # ``models: [123]``）必须保留至少一条——「problems 为空 ⇒ Config(**raw) 通过」是保存事务的硬不变量。
     precise_groups = {
         info.group
         for info, _ in translated

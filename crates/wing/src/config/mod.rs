@@ -573,11 +573,9 @@ impl ThemePalette {
         let base = cfg.resolved_preset(detected).base();
         let text = resolve(cfg.text.as_deref(), base.text);
         let heading = resolve(cfg.heading.as_deref(), base.heading);
-        // The level-1 rung is a preset value, unless the user replaced
-        // `heading` itself: then it is derived from the new hue, pushed along
-        // the palette's own direction (a light palette deepens, a dark one
-        // brightens). Reading the direction from `appearance` — not from a
-        // colour slot — keeps a user override of `text` from flipping it.
+        // The level-1 rung is a preset value, unless the user replaced `heading` itself: then it is derived from
+        // the new hue, pushed along the palette's own direction (a light palette deepens, a dark one brightens).
+        // Reading the direction from `appearance` — not from a colour slot — keeps a `text` override from flipping it.
         let heading_bright = match (cfg.heading.is_some(), heading) {
             (false, _) => base.heading_bright,
             (true, Color::Rgb(_, _, _)) => stretch(heading, base.appearance),

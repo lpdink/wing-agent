@@ -77,15 +77,9 @@ ON CONFLICT(day, session_id, provider, model, tool_name) DO UPDATE SET
     human_messages = human_messages + excluded.human_messages
 """
 
-# ── 回填（三张审计表 → 卷）────────────────────────────────────
-#
-# 三条语句与上面的 upsert 同一口径（同一列 → 同一度量），差别只是从「一条事件」
-# 变成「全表按格分组」。回填前 :data:`_CLEAR_ROLLUP` 先把卷清空：审计流水是事实源，
-# 写侧 upsert 出来的那部分行会被重建覆盖——**叠加**会让同一条事实算两遍。
-#
-# `ON CONFLICT ... DO UPDATE SET x = x + excluded.x` 与 upsert 同形：一条 ``model``/``provider``
-# 为空的 LLM 行（或 ``tool_name`` 为空的工具行）与消息格同键，写侧会把它们累加进同一格，
-# 回填也必须合并——否则这里撞主键、整笔回滚，`built` 永远置不上（确定性失败）。
+# ── 回填（三张审计表 → 卷）：三条语句与上面的 upsert 同一口径，差别只是「一条事件」变成「全表按格分组」；回填前
+# :data:`_CLEAR_ROLLUP` 先清空卷（审计流水是事实源，写侧 upsert 的行会被重建覆盖——叠加会算两遍）。`ON CONFLICT DO
+# UPDATE SET x = x + excluded.x` 与 upsert 同形：空 model/provider 的 LLM 格同键，回填必须合并，否则撞主键整笔回滚。
 
 _BACKFILL_LLM_CALL = """
 INSERT INTO usage_rollup (
