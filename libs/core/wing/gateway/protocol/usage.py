@@ -13,7 +13,7 @@
 
 ``UsageMeasures`` 的整数**永远全在**（全零填充、永不省略）。某个维度上不可归因的
 度量也填 0（例如 ``group_by=model`` 的 ``tool_calls``——工具行没有 model 列）。
-``totals`` 永远由独立的全量查询给出。
+``totals`` 汇总整个窗口的用量，``origin`` 维度的明细与总计共享读快照。
 """
 
 from __future__ import annotations
@@ -84,7 +84,10 @@ class UsageResponse(BaseModel):
     range: UsageRange = Field(description="统计窗口")
     group_by: str = Field(description="本次的维度（回显请求值）")
     totals: UsageMeasures = Field(
-        description="整个窗口的总量（独立查询，不随 `limit` 截断；对账基准）"
+        description=(
+            "整个窗口的总量，含不可归因及被 `limit` 截断的用量。"
+            "`origin` 维度的明细与总计共享读快照"
+        )
     )
     rows: list[UsageRow] = Field(
         description="按维度的行（`day` 稠密；`origin` 恰两行）"

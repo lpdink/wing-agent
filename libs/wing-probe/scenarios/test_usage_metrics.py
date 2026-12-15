@@ -106,7 +106,7 @@ async def test_usage_reports_the_turn_it_just_ran(probe: Probe) -> None:
     assert today["llm_time_ms"] > 0
     assert today["tool_time_ms"] >= 0
 
-    # totals 是独立的全量查询：单日窗口下与行逐字段相等（可加度量）
+    # 场景的全部用量都在今天，窗口总计与今日行相等。
     for name in ADDITIVE:
         assert body["totals"][name] == today[name], name
     assert body["totals"]["sessions"] == 1

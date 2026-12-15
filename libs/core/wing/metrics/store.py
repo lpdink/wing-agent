@@ -106,7 +106,8 @@ FROM ({_PER_SESSION}) b
 LEFT JOIN session_catalog cat ON cat.session_id = b.session_id
 """
 
-# 每个非 NULL 会话已经去重。归属保持原先逐会话转整数的口径，总计包含无会话 ID 的用量。
+# 按会话分组后，sessions 每组为 1（NULL 组为 0），各度量均可相加。
+# 归属保留逐会话转整数的口径。SQL 的 typeof 对文本的判定与 by_session 的 _text 一致。
 _ORIGIN_SUMS = ", ".join(
     f"SUM(CAST({name} AS INTEGER)) AS {name}" for name in MEASURE_FIELDS
 )

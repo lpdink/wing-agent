@@ -333,19 +333,23 @@ class TestOriginDimension:
             )
         before = _report(group_by="origin")
         read_rows = MetricsStore._rows
+        written = False
 
         def read_then_write(
             store: MetricsStore, sql: str, params: list[Any] | tuple[Any, ...]
         ) -> list[sqlite3.Row]:
+            nonlocal written
             rows = read_rows(store, sql, params)
-            monkeypatch.setattr(MetricsStore, "_rows", read_rows)
-            seed_llm_call("child", at, prompt=900)
-            seed_tool_call("child", at, success=False)
-            seed_user_message("child", at)
+            if not written:
+                written = True
+                seed_llm_call("child", at, prompt=900)
+                seed_tool_call("child", at, success=False)
+                seed_user_message("child", at)
             return rows
 
-        monkeypatch.setattr(MetricsStore, "_rows", read_then_write)
-        during = _report(group_by="origin")
+        with monkeypatch.context() as patch_reads:
+            patch_reads.setattr(MetricsStore, "_rows", read_then_write)
+            during = _report(group_by="origin")
         after = _report(group_by="origin")
 
         root = Measures(

@@ -912,8 +912,8 @@ pub struct UsageRange {
 /// 11 个计数：全零填充、永不省略、**不含派生值**（命中率 / 工时由消费方算）。
 ///
 /// 某一维度上不可归因的度量也填 0（例如 `group_by=model` 的 `tool_calls`——工具行
-/// 没有 model 列）：「0」在这里的含义是「不可归因」，不是「测得 0」。`totals` 永远由
-/// 独立的全量查询给出，是唯一对账基准。
+/// 没有 model 列）：「0」在这里的含义是「不可归因」，不是「测得 0」。
+/// `totals` 汇总整个窗口的用量，`origin` 维度的明细与总计共享读快照。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageMeasures {
     /// 桶内有 ≥1 条审计事实（LLM / 工具 / 用户消息）的不同会话数。
@@ -1012,7 +1012,8 @@ pub struct UsageResponse {
     /// 本次的维度（回显请求值）。
     #[serde(default)]
     pub group_by: String,
-    /// 整个窗口的总量（独立查询，不随 `limit` 截断；对账基准）。
+    /// 整个窗口的总量，含不可归因及被 `limit` 截断的用量。
+    /// `origin` 维度的明细与总计共享读快照。
     #[serde(default)]
     pub totals: UsageMeasures,
     /// 按维度的行（`day` 稠密；`origin` 恰两行）。
