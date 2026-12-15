@@ -476,6 +476,49 @@ class TestStreamPerIndexAndErrors:
         assert blocks[1].input == {"path": "/a"}  # ty: ignore[missing-union-attribute]
 
     @pytest.mark.asyncio
+    async def test_tool_use_block_with_null_id_and_name_streams_as_empty(self):
+        """`tool_use` 块的 `id` / `name` 显式为 null → 折成空串，流不抛。
+
+        与非流式 `_generate_sync` 同一条判据（缺字段 / 显式 null 都是空串）。空 `id`
+        的块不产出 `ToolCall`（`_on_block_stop` 按 `not call.id` 跳过，与 OpenAI
+        流式同形），块本身留在权威块数组里、`input` 为空对象。
+        """
+        events = [
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": None,
+                    "name": None,
+                },
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"cmd":"ls"}'},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_stop"},
+        ]
+        p = _make_anthropic()
+        await p._client.aclose()
+        p._client = _FakeClient(anthropic_sse(events))  # ty: ignore[invalid-assignment]
+
+        calls: list[ToolCall] = []
+        blocks = None
+        async for chunk in p._generate_stream(body={}, model="claude"):
+            calls.extend(chunk.tool_calls or [])
+            if chunk.content_blocks is not None:
+                blocks = chunk.content_blocks
+
+        assert calls == []
+        assert blocks is not None and len(blocks) == 1
+        block = blocks[0]
+        assert isinstance(block, ToolUseBlock)
+        assert (block.id, block.name, block.input) == ("", "", {})
+
+    @pytest.mark.asyncio
     async def test_malformed_tool_input_sets_input_error_not_raises(self):
         """tool input JSON 非法 → 流正常完成，块带 input_error、
         ToolCall 带 arguments_error（与 OpenAI 路径同构，MUST NOT 抛异常）。"""

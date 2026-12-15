@@ -116,8 +116,8 @@ class _StreamMixin:
         elif btype == "text":
             state.blocks_by_index[idx] = TextBlock(text="")
         elif btype == "tool_use":
-            tool_id = block.get("id", "")
-            tool_name = block.get("name", "")
+            tool_id = block.get("id") or ""
+            tool_name = block.get("name") or ""
             state.blocks_by_index[idx] = ToolUseBlock(
                 id=tool_id, name=tool_name, input={}
             )

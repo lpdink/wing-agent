@@ -299,19 +299,19 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
             )
         choice = choices[0]
         message = choice.get("message") or {}
-        # 上游不保证每个字段都在：`id` / `function` 可缺。流式路径按「缺就是空串」兜
-        # （`tc.get("id")` + `PendingCall` 默认值 + `parse_tool_args`），非流式对齐。
-        tool_calls = [
-            ToolCall(
-                id=tc.get("id") or "",
-                name=function.get("name") or "",
-                arguments=args,
-                arguments_error=args_error,
+        # 缺字段 / 显式 null 折成空串与空对象，不在解析里抛（与流式路径同一条判据）。
+        tool_calls: list[ToolCall] = []
+        for tc in message.get("tool_calls") or []:
+            function = tc.get("function") or {}
+            args, args_error = parse_tool_args(function.get("arguments") or "")
+            tool_calls.append(
+                ToolCall(
+                    id=tc.get("id") or "",
+                    name=function.get("name") or "",
+                    arguments=args,
+                    arguments_error=args_error,
+                )
             )
-            for tc in (message.get("tool_calls") or [])
-            for function in [tc.get("function") or {}]
-            for args, args_error in [parse_tool_args(function.get("arguments") or "")]
-        ]
 
         prompt_tokens, completion_tokens, cached_tokens = _usage_of(
             data.get("usage") or {}

@@ -211,6 +211,21 @@ class TestAnthropicSync:
         )
 
     @pytest.mark.asyncio
+    async def test_null_content_and_null_usage_do_not_crash_the_parse(self):
+        """`content: null` / `usage` 字段为 null → 空数组与 0，解析不抛。"""
+        provider = _provider(AnthropicProvider)
+        payload = {
+            "content": None,
+            "usage": {"input_tokens": None, "output_tokens": None},
+        }
+        await _install(provider, _FakeResponse(payload))
+
+        items = await _sync_items(provider._generate_sync({}, "claude-x"))
+        assert items[0].content_blocks == []
+        assert items[0].usage.prompt_tokens == 0
+        assert items[0].usage.completion_tokens == 0
+
+    @pytest.mark.asyncio
     async def test_zero_info_blocks_dropped(self):
         """空 text / 空 thinking 块剔除（与流式、OpenAI 路径对齐）。"""
         provider = _provider(AnthropicProvider)

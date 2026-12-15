@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -296,11 +295,12 @@ class TestBackgroundTaskFailure:
             assert cm._pending_compact_result is None
 
     @pytest.mark.asyncio
-    async def test_the_failure_log_carries_its_type_and_traceback(self, tmp_dir):
-        """一行 `'id'` 不是诊断：失败日志必须带异常类型 + traceback。
+    async def test_the_failure_log_carries_its_type_and_traceback(
+        self, tmp_dir, wing_records
+    ):
+        """后台压缩失败时记一条带异常类型 + traceback 的 WARNING。
 
-        2026-12-14 的生产日志只有 `Background compact failed: 'id'`——三个字符，
-        看不出是哪一行、哪一类异常（实际是 openai 非流式解析里的 `KeyError`）。
+        `str(KeyError)` 只有一个键名，没有类型和 traceback 的失败日志定位不到行。
         """
         compactor = Compactor(context_window_tokens=200, keep_recent_tokens=50)
         cm = _make_cm(tmp_dir, compactor=compactor)
@@ -310,33 +310,17 @@ class TestBackgroundTaskFailure:
         cm.add_message(Message(role="user", content="next question"))
         prov = _failing_provider()
 
-        records: list[logging.LogRecord] = []
-
-        class _Capture(logging.Handler):
-            def emit(self, record: logging.LogRecord) -> None:
-                records.append(record)
-
-        # `wing` logger 的 `propagate = False`（common/logger.py），caplog 在 root
-        # 上收不到——只能把 handler 挂到 `wing` 自己身上。
-        logger = logging.getLogger("wing")
-        handler = _Capture()
-        logger.addHandler(handler)
-        previous_level = logger.level
-        logger.setLevel(logging.WARNING)
-        try:
-            await cm.get_messages_for_llm(
-                model="m", model_provider=prov, current_tools=lambda: []
-            )
-            assert cm._pending_compact_task is not None
-            await cm._pending_compact_task  # 失败在任务内被吞掉（记 warning）
-        finally:
-            logger.removeHandler(handler)
-            logger.setLevel(previous_level)
+        await cm.get_messages_for_llm(
+            model="m", model_provider=prov, current_tools=lambda: []
+        )
+        assert cm._pending_compact_task is not None
+        await cm._pending_compact_task  # 失败在任务内被吞掉（记 warning）
 
         record = next(
-            (r for r in records if "Background compact failed" in r.getMessage()), None
+            (r for r in wing_records if "Background compact failed" in r.getMessage()),
+            None,
         )
-        assert record is not None, [r.getMessage() for r in records]
+        assert record is not None, [r.getMessage() for r in wing_records]
         assert "RuntimeError" in record.getMessage()
         assert record.exc_info is not None
 

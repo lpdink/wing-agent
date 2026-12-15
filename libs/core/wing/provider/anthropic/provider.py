@@ -322,7 +322,7 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         elapsed = time.monotonic() - t0
         log.info("[DONE] anthropic sync call")
 
-        raw_blocks = data.get("content", [])
+        raw_blocks = data.get("content") or []
         blocks: list[TextBlock | ThinkingBlock | ToolUseBlock] = []
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -331,11 +331,11 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         for block in raw_blocks:
             btype = block.get("type")
             if btype == "text":
-                text = block.get("text", "")
+                text = block.get("text") or ""
                 text_parts.append(text)
                 blocks.append(TextBlock(text=text))
             elif btype == "thinking":
-                thinking = block.get("thinking", "")
+                thinking = block.get("thinking") or ""
                 reasoning_parts.append(thinking)
                 blocks.append(
                     ThinkingBlock(thinking=thinking, signature=block.get("signature"))
@@ -344,7 +344,7 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 # 加密 payload 当不透明黑盒，存进 signature，原样回放永不解析
                 blocks.append(
                     ThinkingBlock(
-                        thinking="", signature=block.get("data", ""), redacted=True
+                        thinking="", signature=block.get("data") or "", redacted=True
                     )
                 )
             elif btype == "tool_use":
@@ -363,12 +363,12 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         # 零信息块剔除（与流式路径 / OpenAI 路径对齐）
         blocks = [b for b in blocks if not _is_zero_info_block(b)]
 
-        usage_data = data.get("usage", {})
+        usage_data = data.get("usage") or {}
         log.debug(f"[anthropic usage] sync raw: {usage_data}")
-        prompt_tokens = usage_data.get("input_tokens", 0)
-        completion_tokens = usage_data.get("output_tokens", 0)
-        cached_tokens = usage_data.get("cache_read_input_tokens", 0)
-        cache_creation = usage_data.get("cache_creation_input_tokens", 0)
+        prompt_tokens = usage_data.get("input_tokens") or 0
+        completion_tokens = usage_data.get("output_tokens") or 0
+        cached_tokens = usage_data.get("cache_read_input_tokens") or 0
+        cache_creation = usage_data.get("cache_creation_input_tokens") or 0
         # 与流式路径/OpenAI 路径口径一致：prompt_tokens = 总输入（含缓存）
         prompt_tokens = prompt_tokens + cached_tokens + cache_creation
 
