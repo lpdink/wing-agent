@@ -847,6 +847,9 @@ class TestSessionList:
             params={"status": "idle, working", "tag": "pin, crew", "parent": "root-1"},
         )
         assert resp.status_code == 200
+        # 「一次请求只扫一遍磁盘」是本路由的性能前提——重复扫描会让 351 会话的
+        # 16–50 ms 直接翻倍，且不会有别的断言发现它。
+        assert mock_runtime.list_sessions.call_count == 1
         kwargs = mock_runtime.list_sessions.call_args.kwargs
         assert kwargs["statuses"] == {"idle", "working"}
         assert kwargs["tags"] == ["pin", "crew"]
@@ -857,6 +860,7 @@ class TestSessionList:
     ):
         """缺省 = 不过滤（全量列表；行为与加参数之前逐字一致）。"""
         assert client.get("/api/session/list").status_code == 200
+        assert mock_runtime.list_sessions.call_count == 1
         kwargs = mock_runtime.list_sessions.call_args.kwargs
         assert kwargs["statuses"] is None
         assert kwargs["tags"] == []

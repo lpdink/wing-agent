@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack, contextmanager, suppress
+import threading
 import time
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -223,6 +224,9 @@ class SessionManager:
                 f"default backend '{default_backend}' not in stores: {list(stores)}"
             )
         self._sessions: dict[str, Session] = {}
+        # 谁拥有 ``self._sessions``：列表投影的跨线程入口（``snapshot_live_sessions``）
+        # 只允许在这个线程上取内存态（见那里的 RuntimeError 说明）。
+        self._owner_thread = threading.get_ident()
         self._stores = stores
         self._default_backend = default_backend
         self._list_observer = list_observer
@@ -1533,11 +1537,35 @@ class SessionManager:
 
         在**调用线程**上取：``self._sessions`` 的迭代（逐出 / 载入会改这个 dict）与
         内存会话的运行态都只在这里读一次，worker 线程随后只消费这份不可变数据。
+
+        Raises:
+            RuntimeError: 不在拥有 ``self._sessions`` 的线程上。宿主把事件循环跑在
+                另一个线程时（TestClient 的 portal 线程）那也算——判据是「构造线程
+                **或**正在跑事件循环的线程」。线程池 worker（``asyncio.to_thread``）
+                两条都不满足：在那种地方调 ``list_sessions()`` 却漏传 ``live`` 会
+                迭代一个被别的线程改的 dict（偶发的 ``dictionary changed size
+                during iteration``），这里让它当场炸而不是偶发。
         """
+        if not self._owns_in_memory_state():
+            raise RuntimeError(
+                "snapshot_live_sessions() must run on the manager's thread "
+                f"(thread {self._owner_thread}) or an event loop thread; pass "
+                "live=... explicitly when calling list_sessions() from a worker"
+            )
         return {
             session_id: self._live_state(session)
             for session_id, session in list(self._sessions.items())
         }
+
+    def _owns_in_memory_state(self) -> bool:
+        """当前线程是否拥有 ``self._sessions``（构造线程，或事件循环线程）。"""
+        if threading.get_ident() == self._owner_thread:
+            return True
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
 
     @staticmethod
     def _live_state(session: Session) -> LiveSessionState:

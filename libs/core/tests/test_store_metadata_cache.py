@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import threading
 from pathlib import Path
 from types import ModuleType
@@ -288,12 +289,32 @@ class TestCorruptedMetadata:
 
 
 class TestBoundedCache:
-    """缓存有界：按本轮扫到的目录裁剪，另有硬上界兜底。"""
+    """缓存有界：live 命名空间按本轮扫到的目录裁剪，总数另有插入点的硬上界。"""
 
-    def test_list_summaries_drops_entries_outside_scanned_dirs(
+    def test_list_summaries_drops_live_entries_whose_dir_is_gone(
         self, store: FileSessionStore
     ):
-        """键是会话目录：归档区那条（不在 live 扫描里）被裁剪掉。"""
+        """live 命名空间按本轮扫到的目录裁剪：已经不在的目录条目被清掉。"""
+        kept = _sid("kept")
+        gone = _sid("gone")
+        for sid in (kept, gone):
+            _write_metadata(store, sid, session_name=sid)
+            store.load_metadata(sid)  # 入缓存
+        gone_dir = store._root / gone
+        assert gone_dir in store._metadata_cache
+
+        shutil.rmtree(gone_dir)  # 目录被手工删掉（list_summaries 不会碰它）
+
+        assert [s.id for s in store.list_summaries()] == [kept]
+        assert gone_dir not in store._metadata_cache
+        assert store._root / kept in store._metadata_cache
+
+    def test_list_summaries_keeps_archive_entries(self, store: FileSessionStore):
+        """归档区条目不在 live 扫描的 ``seen`` 里——裁剪不能把它们一并清掉。
+
+        归档列表 / 启动回填（``backfill_catalog``）逐条读归档 metadata：每轮 live
+        列表都把它们清空的话，归档侧每次都要重读重解析。
+        """
         live = _sid("live")
         archived = _sid("archived")
         store.save_metadata(live, SessionMetadata(session_name=live))
@@ -307,20 +328,38 @@ class TestBoundedCache:
 
         assert [s.id for s in summaries] == [live]
         assert store._root / live in store._metadata_cache
-        assert archived_dir not in store._metadata_cache
+        assert archived_dir in store._metadata_cache
 
-    def test_cache_is_capped(
+    def test_cache_is_capped_at_insert(
         self, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
     ):
-        """硬上界兜底：只读路径只往表里放条目，不裁剪就会无界增长。"""
+        """硬上界在**插入点**兜：只放不裁的读者（单条 ``load_metadata``）也有界。
+
+        归档元数据读的正是这条路（``load_archived_metadata`` 逐条读），而它们永远
+        不在 live 扫描的 ``seen`` 里——上界只有插入点能约束。
+        """
         monkeypatch.setattr(FileSessionStore, "_METADATA_CACHE_MAX", 2)
         ids = [_sid(f"cap-{i}") for i in range(5)]
         for sid in ids:
             _write_metadata(store, sid, session_name=sid)
 
-        store.list_summaries()
+        # 只有 load_metadata（没有任何 list_summaries 触发裁剪）
+        names = [_loaded_name(store, sid) for sid in ids]
 
+        assert names == ids
         assert len(store._metadata_cache) == 2
+
+    def test_cap_keeps_the_most_recent_entries(
+        self, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ):
+        """淘汰的是最早插入的条目，刚写入的不会被自己挤掉。"""
+        monkeypatch.setattr(FileSessionStore, "_METADATA_CACHE_MAX", 2)
+        ids = [_sid(f"fifo-{i}") for i in range(3)]
+        for sid in ids:
+            _write_metadata(store, sid, session_name=sid)
+            store.load_metadata(sid)
+
+        assert set(store._metadata_cache) == {store._root / sid for sid in ids[1:]}
 
     def test_concurrent_list_summaries_is_safe(
         self, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch

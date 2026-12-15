@@ -447,8 +447,9 @@ class FileSessionStore(SessionStore):
     _FILES_DIR = "files"
     _ARCHIVE_DIR = ".archive"
     _ARCHIVE_INDEX = "index.json"
-    #: metadata 缓存条目数的硬上界（只在 ``list_summaries`` 之后裁剪，别处只放
-    #: 不裁——351 条目 × ~1 KB 是噪声级，但缓存不该跨会话历史无限增长）。
+    #: metadata 缓存条目数的硬上界（**在插入点**强制：只放不裁的读者——`read_summary`
+    #: / `load_metadata` / `load_archived_metadata`——也受它约束；`list_summaries` 的
+    #: 裁剪只按本轮扫到的目录清 live 命名空间，见 `_trim_metadata_cache`）。
     _METADATA_CACHE_MAX = 4096
 
     def __init__(self, root: Path | str) -> None:
@@ -558,6 +559,14 @@ class FileSessionStore(SessionStore):
             hit = (*key, data)
             with self._metadata_lock:
                 self._metadata_cache[session_dir] = hit
+                excess = len(self._metadata_cache) - self._METADATA_CACHE_MAX
+                if excess > 0:
+                    # 上界在**插入点**兜：`_trim_metadata_cache` 只看得到 live 一轮
+                    # 扫到的目录，归档区 / 单条读取（`read_summary` / `load_metadata`
+                    # / `load_archived_metadata`）这些「只放不裁」的读者只有这里能约束。
+                    # 淘汰最早插入的（dict 保序），刚写入的条目在末尾不会被自己挤掉。
+                    for key in list(self._metadata_cache)[:excess]:
+                        self._metadata_cache.pop(key, None)
         try:
             return SessionMetadata.model_validate(hit[3])
         except Exception as e:
@@ -587,11 +596,17 @@ class FileSessionStore(SessionStore):
             self._metadata_cache.pop(session_dir, None)
 
     def _trim_metadata_cache(self, seen: set[Path]) -> None:
-        """按本轮扫到的目录裁剪缓存（另加一个显式上界兜底）。
+        """按本轮扫到的目录裁剪 **live 命名空间**的缓存条目。
 
         只有 ``list_summaries`` 会调（其它读者——``read_summary`` /
-        ``load_metadata``——只往表里放条目，不触发裁剪）；条目数因此以「扫到的
-        会话目录」为上界，硬上界兜住只增不减的读者路径。
+        ``load_metadata`` / ``load_archived_metadata``——只往表里放条目，不触发
+        裁剪）：live 条目因此以「扫到的会话目录」为上界，总数另由插入点的硬上界
+        ``_METADATA_CACHE_MAX`` 兜住。
+
+        只裁 live 命名空间（``key.parent == self._root``）：归档区条目（
+        ``<root>/.archive/<id>``）永远不在 live 扫描的 ``seen`` 里，一刀切会把它们
+        每轮清空——归档列表 / 启动回填（``backfill_catalog`` 逐条读归档 metadata）
+        于是每次都要重读重解析。归档条目的上界同样交给插入点的硬上界。
 
         ``list(cache)`` 先快照再改：``list_summaries`` 会跑进 ``asyncio.to_thread``
         的 worker，另一个线程一次 ``pop`` 就能让「迭代 + 改」抛
@@ -599,11 +614,7 @@ class FileSessionStore(SessionStore):
         """
         with self._metadata_lock:
             for key in list(self._metadata_cache):
-                if key not in seen:
-                    self._metadata_cache.pop(key, None)
-            excess = len(self._metadata_cache) - self._METADATA_CACHE_MAX
-            if excess > 0:
-                for key in list(self._metadata_cache)[:excess]:
+                if key.parent == self._root and key not in seen:
                     self._metadata_cache.pop(key, None)
 
     def save_metadata(self, session_id: str, metadata: SessionMetadata) -> None:
@@ -885,7 +896,8 @@ class FileSessionStore(SessionStore):
     def list_summaries(self) -> list[SessionSummary]:
         """列举带标题、标签或历史的会话摘要。
 
-        扫完按本轮见过的会话目录裁剪 metadata 缓存（唯一触发裁剪的地方）。
+        扫完按本轮见过的会话目录裁剪 metadata 缓存（唯一触发裁剪的地方；只裁
+        live 命名空间，归档区条目由插入点的硬上界兜）。
         """
         seen: set[Path] = set()
         summaries: list[SessionSummary] = []
