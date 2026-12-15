@@ -21,7 +21,9 @@ from _support import wait_until_async
 from wing.config import get_wing_home
 from wing.schema import ToolError
 from wing.event import ASK_CANCEL_TOKEN, UNANSWERED_ANSWER
+from wing.tool_registry import tool_registry
 from wing.tools.builtin.bash import (
+    DEFAULT_TIMEOUT_SECONDS,
     FEEDBACK_TIMEOUT,
     _Capture,
     _format_result,
@@ -99,6 +101,24 @@ async def _pgrep(pattern: str) -> list[str]:
     )
     out, _ = await proc.communicate()
     return [line for line in out.decode().splitlines() if line.strip()]
+
+
+# ── 对外形状：schema 的默认预算 ────────────────────────────────
+
+
+class TestSchemaSurface:
+    async def test_schema_advertises_default_timeout(self):
+        """schema 的 `default` 从函数签名内省而来：改默认值，模型看到的那份自动跟。
+
+        它与执行侧的默认值是同一处声明（`DEFAULT_TIMEOUT_SECONDS`）；描述里再点一句
+        「default 120」，模型不至于只看 `default` 字段而忽略它。
+        """
+        tool = tool_registry.get_tool("Bash")
+        assert tool is not None
+        properties = tool.to_openai()["function"]["parameters"]["properties"]
+
+        assert properties["timeout"]["default"] == DEFAULT_TIMEOUT_SECONDS == 120
+        assert "default 120" in tool.description
 
 
 # ── 路由：危险命令 / 白名单 ────────────────────────────────────
@@ -300,12 +320,27 @@ class TestFormatting:
         assert _format_result(1, "", "bad", 1) == "[exit code: 1 | 1s]\n[stderr] bad"
 
     async def test_timeout_result_without_partial_output(self):
-        assert _format_timeout_result("", "", 5) == (
-            "[exit code: -1]\nError: Command timed out after 5s"
+        assert _format_timeout_result("", "", 5, 30) == (
+            "[exit code: -1]\n"
+            "Error: Command timed out after 5s (budget 30s).\n"
+            "The command was killed. Re-run with a larger `timeout` argument "
+            "(seconds) if it needs longer, or narrow the command if it scans "
+            "a large tree."
         )
 
+    async def test_timeout_result_reports_measured_elapsed_and_budget(self):
+        """实测耗时与本次预算都写出来，并点名 `timeout` 参数。
+
+        两个数混成一个，模型分不清「预算给少了」还是「命令真卡住」；不提参数名，
+        它不知道该往哪加预算——下一条往往换成别的命令而不是加预算重跑。
+        """
+        out = _format_timeout_result("", "", 7, 120)
+
+        assert "Command timed out after 7s (budget 120s)." in out
+        assert "`timeout`" in out
+
     async def test_timeout_result_includes_both_streams(self):
-        out = _format_timeout_result("out", "err", 5)
+        out = _format_timeout_result("out", "err", 5, 30)
 
         assert "--- partial stdout ---\nout" in out
         assert "--- partial stderr ---\nerr" in out

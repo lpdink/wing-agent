@@ -30,15 +30,24 @@ from wing.tools.internal.feedback import FEEDBACK_TIMEOUT
 from wing.tools.internal.shell_safety import is_dangerous_command
 
 
+#: Bash 的默认超时预算（秒）。绝大多数调用不传 timeout——默认值就是它们的真实
+#: 预算：30 秒把一整档正常命令（du / grep 扫大目录 / pytest 单文件）砍在半路，
+#: 而 120 秒是「模型会自己显式给预算」的分界线（更长的命令模型会自己说）。
+DEFAULT_TIMEOUT_SECONDS = 120
+
+
 @tool_registry.register(name="Bash", add_description=True)
-async def execute_shell(command: str, ctx: ToolContext, timeout: int = 30) -> str:
+async def execute_shell(
+    command: str, ctx: ToolContext, timeout: int = DEFAULT_TIMEOUT_SECONDS
+) -> str:
     """Execute a shell command.
 
     Executed commands see env var `WING_SESSION_ID` = this session's id.
 
     Args:
         command: The command to execute.
-        timeout: Maximum wait time in seconds.
+        timeout: Maximum wait time in seconds (default 120). Pass a larger
+            value explicitly for builds, test suites, or large directory scans.
 
     Returns:
         Command output with exit code.
@@ -381,7 +390,9 @@ async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
                 for task in await _join(list(readers), 0.5):
                     readers[task].cut_short()
                 elapsed = int(time.monotonic() - start_time)
-                raise ToolError(_format_timeout_result(out.text(), err.text(), elapsed))
+                raise ToolError(
+                    _format_timeout_result(out.text(), err.text(), elapsed, timeout)
+                )
 
             for task in await _join(list(readers), 1.0):
                 readers[task].cut_short()
@@ -432,8 +443,19 @@ def _format_result(returncode: int, stdout: str, stderr: str, elapsed: int) -> s
     )
 
 
-def _format_timeout_result(stdout: str, stderr: str, elapsed: int) -> str:
-    parts = [f"Error: Command timed out after {elapsed}s"]
+def _format_timeout_result(stdout: str, stderr: str, elapsed: int, limit: int) -> str:
+    """超时回执：实测耗时与**本次预算**都写出来，并点名可调的 ``timeout`` 参数。
+
+    ``elapsed`` 是实测值、``limit`` 是这次给的预算——两个数放在一起，模型才分得清
+    「预算给少了」还是「命令真卡住」；只说 ``timed out after 30s`` 时模型看不出
+    那是默认值砍的，下一条往往换成别的命令而不是加预算重跑。
+    """
+    parts = [
+        f"Error: Command timed out after {elapsed}s (budget {limit}s).",
+        "The command was killed. Re-run with a larger `timeout` argument "
+        "(seconds) if it needs longer, or narrow the command if it scans "
+        "a large tree.",
+    ]
     if stdout:
         parts.append(f"\n--- partial stdout ---\n{stdout}")
     if stderr:
