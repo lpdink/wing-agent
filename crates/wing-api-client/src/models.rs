@@ -658,6 +658,30 @@ pub struct SessionInfoResponse {
     pub usage: Option<SessionUsage>,
 }
 
+/// GET /api/session/status 响应——session 运行状态（轻量：4 个字段）。
+///
+/// 给「只要状态」的 1 Hz 轮询用（`wing wait` 的安全网）：`/api/session/info` 每次
+/// 都重建 45 字段的完整快照（含 `system_prompt` / `skills_info` / `context_stats`，
+/// 8 KB 量级），轮询方一个字段都用不上。字段与 `SessionInfoResponse` 同源同口径，
+/// 只是不做投影。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStatusResponse {
+    /// 目标会话 id（回显，便于把并发轮询的响应对回请求）。
+    pub session_id: String,
+    /// 运行时状态：`waiting` | `working` | `idle`（`agent.status` 的三值；本端点走
+    /// `require_session`，不在内存的会话是 404——列表投影里的 `inactive` 不会出现）。
+    #[serde(default)]
+    pub status: String,
+    /// 最近一次收口轮次的结束时刻（本地 naive ISO，与 `last_interaction` 同口径）；
+    /// 还没有收口过（含中断收场）为 None。
+    #[serde(default)]
+    pub last_turn_end: Option<String>,
+    /// 该轮 `turn_result` 的 subtype（success / error_during_execution /
+    /// error_max_turns，逐字透传；与 `last_turn_end` 同生同灭）。
+    #[serde(default)]
+    pub last_turn_subtype: Option<String>,
+}
+
 /// POST /api/session/compact 响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactResponse {
