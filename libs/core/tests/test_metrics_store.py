@@ -1,12 +1,7 @@
 """tests/test_metrics_store.py — 用量聚合：度量口径、各维度、树递归、目录回填。
 
-播种一律走**生产写入路径**：审计行经 ``_support.seed_*``（内部走
-``AuditRecorder.on_event``，事件带显式 ``created_at``——时间维度是这些用例的主角），
-目录行经 ``metrics.catalog.record_session_created``。测试不手写 INSERT 造数：那样
-测的是 SQLite，不是采集链路。
-
-窗口一律相对「今天」取（审计行的时间列由 ``created_at`` 显式给出——时间维度是
-这些用例的主角）。
+审计行经 ``_support.seed_*`` 写入，目录行经 ``metrics.catalog.record_session_created`` 写入。
+历史 REAL 度量用例额外恢复存量库的列值。窗口一律相对「今天」取。
 """
 
 from __future__ import annotations
@@ -460,6 +455,54 @@ class TestOriginDimension:
         assert row_counts == [3, 1]  # 聚合结果，随后是 data_since。
         assert [row["sessions"] for row in report["rows"]] == [300, 900]
         assert report["totals"]["sessions"] == 1200
+
+    @pytest.mark.parametrize("rollup", [True, False], ids=["rollup", "live"])
+    def test_session_sum_keeps_large_integers_exact(
+        self, rollup: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        largest = (1 << 63) - 1
+        seed_llm_call("a", local_time(TWO_DAYS_AGO), prompt=largest)
+        seed_llm_call("z", local_time(YESTERDAY), prompt=-1)
+        seed_llm_call("b", local_time(TODAY), prompt=1)
+        assert ensure_usage_rollup()
+        if not rollup:
+            monkeypatch.setattr(
+                "wing.metrics.store.ensure_usage_rollup", lambda _: False
+            )
+
+        report = _report(group_by="origin")
+        assert report["totals"] == MetricsStore().totals(_window()).wire()
+        assert (
+            report["rows"][0]["prompt_tokens"]
+            == report["totals"]["prompt_tokens"]
+            == largest
+        )
+        assert report["rows"][0]["llm_calls"] == report["totals"]["llm_calls"] == 3
+
+    @pytest.mark.parametrize("rollup", [True, False], ids=["rollup", "live"])
+    def test_legacy_real_totals_use_the_original_contributions(
+        self, rollup: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db = get_database()
+        for index, (session_id, duration) in enumerate(
+            (("a", 0.1), ("a", 0.1), ("b", 0.4), ("b", 1.4))
+        ):
+            model = f"model-{index}"
+            seed_llm_call(session_id, local_time(YESTERDAY), model=model)
+            db.execute(
+                "UPDATE audit_llm_call SET duration_ms = ? WHERE model = ?",
+                (duration, model),
+            )
+        assert ensure_usage_rollup(force=True)
+        if not rollup:
+            monkeypatch.setattr(
+                "wing.metrics.store.ensure_usage_rollup", lambda _: False
+            )
+
+        report = _report(group_by="origin")
+        assert report["rows"][0]["llm_time_ms"] == 1
+        assert report["totals"] == MetricsStore().totals(_window()).wire()
+        assert report["totals"]["llm_time_ms"] == 2
 
 
 # ============================================================
