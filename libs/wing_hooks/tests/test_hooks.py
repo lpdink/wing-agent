@@ -161,6 +161,28 @@ class TestTruncateToolResult:
 
         file_path.unlink()
 
+    def test_write_failure_degrades_to_the_unsaved_note(self):
+        """落盘失败只降级：截断照常生效、标记说「存不下来」，hook 不抛也不被跳过。"""
+        from wing.config import get_wing_home
+        from wing.spill import spill_dir
+        from wing_hooks.truncate_tool_result import register_truncate_tool_result
+
+        registry = HookRegistry()
+        register_truncate_tool_result(registry)
+
+        # 溢写目录被一个普通文件占住 ⇒ 落盘 OSError（结构性的失败，不打桩）。
+        occupied = spill_dir(get_wing_home())
+        occupied.parent.mkdir(parents=True, exist_ok=True)
+        occupied.write_text("not a directory", encoding="utf-8")
+
+        long_result = "x" * 55000
+        result = registry.invoke("after_tool_call", long_result, tool_name="Bash")
+
+        assert result is not None and len(result) < len(long_result)
+        assert "original length: 55000 chars" in result
+        assert "full result could not be saved to disk." in result
+        assert occupied.is_file()
+
     def test_none_result_not_truncated(self):
         """None result 不截断"""
         from wing_hooks.truncate_tool_result import register_truncate_tool_result

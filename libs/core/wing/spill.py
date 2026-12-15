@@ -10,8 +10,9 @@
 ``wing.background.spill_retention``——写入侧不依赖它）：
 
 - **目录与名字只有这一处定义**（:func:`spill_dir` + :data:`SPILL_PREFIX` /
-  :data:`SPILL_SUFFIX`）。调用方只交出 ``get_wing_home()``；将来若有第四个溢写点，必须
-  复用 :class:`SpillWriter`——不认这个名字的文件不会被清理方收走；
+  :data:`SPILL_SUFFIX`）：一次性写结果用 :func:`truncate_with_spill`（给 ``wing_home``），
+  自己编排字节流的用 :class:`SpillWriter`（给 ``spill_dir(get_wing_home())``）——将来若
+  有第四个溢写点，必须复用其中之一，不认这个名字的文件不会被清理方收走；
 - **字节上限**：:data:`SPILL_CAP_BYTES`——越过之后只计数不写盘（调用方照常拿到结果，
   标记里说明已经封顶），所以单个溢写文件不会把磁盘写爆；
 - **落盘语义**：0600（``NamedTemporaryFile`` 的权限位——装的是工具原始输出，只本人可读）、

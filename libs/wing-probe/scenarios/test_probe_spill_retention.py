@@ -11,6 +11,9 @@ THEN 过期那个在 10 s 内消失；另两个仍在、字节不变。
 破坏态是**结构性**的：没有那个后台 job，这个目录不会被任何代码碰过——不是「慢一点」，
 是**永远不会删**（``$WING_HOME/core/tmp`` 曾经无界增长就是这么来的）。所以判据是磁盘上
 的结果，不是时间比值。
+
+不经 HTTP / WS 断言：保留策略没有任何观测端点（``/api/metrics`` 只有 job 的成败与耗时，
+不报「删了几个」），磁盘上的文件才是它唯一的对外形状。
 """
 
 from __future__ import annotations
@@ -65,6 +68,10 @@ async def test_spill_retention_sweeps_expired_and_leaves_the_rest(probe: Probe) 
     )
     # 同目录的外人文件：`tmp` 不是溢写模块独占的，它一个字节都不能被动。
     foreign = _plant(tmp_dir, "other.txt", FOREIGN_PAYLOAD, age_days=EXPIRED_DAYS)
+
+    # 播完先确认三个都还在：probe fixture 起的那个网关进程也有 `spill-retention` 的
+    # 第一个 tick，它若抢在播文件之前扫完，下面「过期那个消失了」就不再是重启后的功劳。
+    assert expired.exists(), "首轮 sweep 抢在播文件之前跑完了（场景竞争）"
 
     # 重启 → 新进程的第一个 tick 跑一轮 `spill-retention`。
     await probe.restart_gateway()

@@ -7,17 +7,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-JobCallback = Callable[[], Awaitable[Any] | None]
-"""周期 job 的形态：同步函数或协程函数（返回值忽略）。"""
+JobCallback = Callable[[], Any]
+"""周期 job 的形态：同步函数或协程函数（返回值忽略：可 await 的会被 await）。"""
 
 
 @dataclass(frozen=True)
 class PeriodicJob:
-    """周期任务的声明（host 侧的一切参数都在这一处）。
+    """周期任务的声明（宿主侧的一切参数都在这一处）。
 
     Attributes:
         name: job 名称（宿主里的身份；同名重装 = replace）

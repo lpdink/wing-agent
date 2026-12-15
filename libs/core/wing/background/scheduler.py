@@ -57,7 +57,7 @@ class BackgroundScheduler:
     用法::
 
         scheduler = BackgroundScheduler()
-        scheduler.add_job("example", 300.0, callback)
+        scheduler.add_job(PeriodicJob("example", 300.0, callback))
         scheduler.start()
         ...
         await scheduler.stop()
@@ -84,43 +84,38 @@ class BackgroundScheduler:
     def running(self) -> bool:
         return self._task is not None
 
-    def add_job(
-        self,
-        name: str,
-        interval_seconds: float,
-        callback: JobCallback,
-        *,
-        initial_delay_seconds: float | None = None,
-    ) -> None:
-        """注册周期 job（缺省首轮触发在 ``interval_seconds`` 之后）。
+    def add_job(self, job: PeriodicJob) -> None:
+        """注册周期任务（缺省首轮触发在 ``interval_seconds`` 之后）。
 
-        ``initial_delay_seconds`` 给定时改写**首轮**触发时刻（之后仍按
+        ``job.initial_delay_seconds`` 给定时改写**首轮**触发时刻（之后仍按
         ``interval_seconds`` 周期）——「启动过一会先跑一轮、之后按天运行」
         （如自动归档）靠它表达；``0`` = 下一个 tick 立即跑一轮。
 
         Raises:
             ValueError: 间隔非正、首轮延迟为负或名称重复
         """
-        interval = float(interval_seconds)
+        interval = float(job.interval_seconds)
         if interval <= 0:
-            raise ValueError(f"job '{name}': interval must be > 0, got {interval}")
-        if name in self._jobs:
-            raise ValueError(f"job '{name}' is already registered")
+            raise ValueError(f"job '{job.name}': interval must be > 0, got {interval}")
+        if job.name in self._jobs:
+            raise ValueError(f"job '{job.name}' is already registered")
         first_delay = (
-            interval if initial_delay_seconds is None else float(initial_delay_seconds)
+            interval
+            if job.initial_delay_seconds is None
+            else float(job.initial_delay_seconds)
         )
         if first_delay < 0:
             raise ValueError(
-                f"job '{name}': initial delay must be >= 0, got {first_delay}"
+                f"job '{job.name}': initial delay must be >= 0, got {first_delay}"
             )
-        self._jobs[name] = _Job(
-            name=name,
+        self._jobs[job.name] = _Job(
+            name=job.name,
             interval=interval,
-            callback=callback,
+            callback=job.callback,
             next_run=self._clock() + first_delay,
         )
         log.info(
-            f"Background job registered: {name} "
+            f"Background job registered: {job.name} "
             f"(every {interval:.1f}s, first in {first_delay:.1f}s)"
         )
 
@@ -132,12 +127,7 @@ class BackgroundScheduler:
         名字相同，``jobs`` 里始终只有一个。
         """
         self.remove_job(job.name)
-        self.add_job(
-            job.name,
-            job.interval_seconds,
-            job.callback,
-            initial_delay_seconds=job.initial_delay_seconds,
-        )
+        self.add_job(job)
 
     def remove_job(self, name: str) -> None:
         """注销 job（未知名称静默忽略）。"""
