@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import sys
 from collections import deque
@@ -27,7 +28,7 @@ from fastapi import WebSocket
 import uvicorn
 
 from wing.background import BackgroundScheduler
-from wing.build_info import get_commit
+from wing.build_info import get_commit, resolve_version
 from wing.common.logger import log, setup_logger
 from wing.commands import register_prompt_commands
 from wing.config import (
@@ -50,6 +51,11 @@ from wing.telemetry.registry import registry
 from .app import create_app
 from .fleet.supervisor import FleetSupervisor
 from .frames import HARD_LIMIT_BYTES, Frame, build_frames
+from .instance_lock import (
+    EXIT_CODE_INSTANCE_LOCKED,
+    GatewayInstanceLock,
+    InstanceLockedError,
+)
 from .remote_tools import RemoteToolManager
 from .setup_guard import SetupModeError
 from .session_list import SessionListWatch
@@ -578,24 +584,55 @@ class GatewayServer:
         await self.runtime.wake.stop()
 
     def start(self) -> None:
-        """启动服务器（阻塞）。"""
-        if not _check_port_available(self.host, self.port):
-            print(f"❌ 端口 {self.port} 已被占用，请指定其他端口或释放占用。")
-            sys.exit(1)
+        """启动服务器（阻塞）。
 
-        self._warn_auth_lockout()
+        起服务前先取 ``<wing_home>/gateway.lock`` 的排他锁：**一个 WING_HOME 一个
+        网关**。端口探针管不住这件事——uvicorn 优雅关闭先关监听套接字、再等回合
+        收尾，那段时间端口自由而进程还活着；第二个实例此刻起来就是同一个
+        ``history.jsonl`` 两个 writer（见 ``instance_lock.py``）。
+        """
+        lock = GatewayInstanceLock()
+        try:
+            lock.acquire(self._lock_holder_meta())
+        except InstanceLockedError as exc:
+            print(f"❌ {exc}")
+            sys.exit(EXIT_CODE_INSTANCE_LOCKED)
 
-        event_bus.subscribe(self._on_event)
+        try:
+            if not _check_port_available(self.host, self.port):
+                print(f"❌ 端口 {self.port} 已被占用，请指定其他端口或释放占用。")
+                sys.exit(1)
 
-        print(
-            f"🚀 Gateway 启动于 {self.host}:{self.port} (commit {get_commit() or 'unknown'})"
-        )
-        uvicorn.run(
-            self._app,
-            host=self.host,
-            port=self.port,
-            log_config=None,
-        )
+            self._warn_auth_lockout()
+
+            event_bus.subscribe(self._on_event)
+
+            print(
+                f"🚀 Gateway 启动于 {self.host}:{self.port} "
+                f"(commit {get_commit() or 'unknown'})"
+            )
+            uvicorn.run(
+                self._app,
+                host=self.host,
+                port=self.port,
+                log_config=None,
+            )
+        finally:
+            lock.release()
+
+    def _lock_holder_meta(self) -> dict[str, object]:
+        """写进锁文件的占位者身份（被锁拦住的人读的就是它）。
+
+        ``version`` 与 ``/api/health`` 同一份口径（``build_info.resolve_version``）。
+        """
+        return {
+            "pid": os.getpid(),
+            "host": self.host,
+            "port": self.port,
+            "version": resolve_version(),
+            "commit": get_commit(),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
 
     def _on_event(self, event: WingEvent) -> None:
         """EventBus subscriber callback：根据 EventTarget 路由事件到 ws。
