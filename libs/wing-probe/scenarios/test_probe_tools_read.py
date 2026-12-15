@@ -13,9 +13,12 @@
 - **错误面**：缺文件 / 目录 / 打开期权限被拒各有独立文案（reason_of 的三种原因串），
   都不是异常逃逸；
 - 相对路径按会话 workspace 解析，绝对路径原样使用；
-- **大文件不冻结网关**：``Read`` 的扫描跑在工作线程里（``asyncio.to_thread``），
+- **大文件不冻结网关**：``Read`` 的扫描跑在扫描线程池里（不在事件循环线程上），
   另一会话的流式帧在 Read 窗口内照常到达（见文件末尾的 stall 场景：断言口径是
-  帧计数，不是毫秒比值）。
+  帧计数，不是毫秒比值）；
+- **两条模型可见的上限**：> 64 MiB 的文件被字节闸门拒绝（逐字文案 + 可照抄的
+  ``sed -n`` / ``Grep`` 指引），> 1 MiB 的单行在行内标注截断（行数与 ``total`` 仍
+  是真实值）。
 
 断言面：事件时间线（`tool_call_result` 的模型可见回执 + success 标记）、workspace 文件。
 """
@@ -25,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
 from datetime import datetime
 from pathlib import Path
 
@@ -244,13 +248,15 @@ async def test_read_without_a_workspace_resolves_against_the_gateway_cwd(
     )
 
 
-#: 大文件语料：12 MB、~180 字节一行（≈ 69k 行）—— Read 只取前 20 行。
+#: 大文件语料：32 MB、~180 字节一行（≈ 180k 行）—— Read 只取前 20 行。
+#: 32 MB 而不是 12 MB：流式扫描很快（本机 ~2 MB/ms），文件小了窗口就只有几毫秒，
+#: 三次窗口的帧计数会被 CI 的调度间隙吃掉。
 BIG_LINE = (
     "2026-12-15 00:00:00 - INFO - [sid] - wing/agent/react_loop.py:314 - "
     "run with uuid='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' parent_uuid=None "
     "role='user' ts='2026-12-15T00:00:00.000000' \n"
 )
-BIG_BYTES = 12 * 1024 * 1024
+BIG_BYTES = 32 * 1024 * 1024
 BIG_LINES_PER_BLOCK = 512
 READ_ROUNDS = 3
 
@@ -264,7 +270,7 @@ SETTLE_SECONDS = 0.2
 
 
 def _write_big_log(workspace: Path) -> int:
-    """在 workspace 里铺 12 MB 日志，返回真实行数。"""
+    """在 workspace 里铺 32 MB 日志，返回真实行数。"""
     block = BIG_LINE * BIG_LINES_PER_BLOCK
     with open(workspace / "big.log", "w", encoding="utf-8") as f:
         written = 0
@@ -320,10 +326,10 @@ def _read_windows(reader: Session, total_lines: int) -> list[tuple[datetime, dat
 async def test_large_read_window_keeps_another_session_streaming(
     probe: Probe,
 ) -> None:
-    """A 连读三次 12 MB 文件的前 20 行期间，B 的流式帧照常到达（破坏态恒为 0 帧）。
+    """A 连读三次 32 MB 文件的前 20 行期间，B 的流式帧照常到达（破坏态恒为 0 帧）。
 
     WHEN 会话 B 每 2 ms 吐一帧 ``text``，会话 A 在 B 流到中途时发三次
-    ``Read(offset=1, limit=20)``（每次扫完 12 MB、回执 20 行）
+    ``Read(offset=1, limit=20)``（每次扫完 32 MB、回执 20 行）
     THEN 三次 Read 窗口内 B 的帧数合计不少于「整条流平均帧率 × 窗口总时长」的
     四分之一（且至少 1 帧），且每次回执的头部 ``lines 1-20/TOTAL`` 都是真实行数。
 
@@ -390,8 +396,81 @@ async def test_large_read_window_keeps_another_session_streaming(
     counted = [_texts_between(texts, start, end) for start, end in windows]
     inside = sum(counted)
 
+    print(
+        f"DEBUG inside={inside} expected={expected:.1f} window_ms={window_ms:.1f} counted={counted} rate={rate:.3f}"
+    )
     assert inside >= max(1, expected / 4), (
         f"Read 期间另一会话停流了：{window_ms:.1f} ms 的窗口（{len(windows)} 次）里"
         f" B 只有 {inside} 帧 text（逐次 {counted}；整条流的平均帧率 {rate:.3f} 帧/ms"
         f" → 窗口内应有 ~{expected:.1f} 帧）"
     )
+
+
+#: 单行上限（1 MiB）——模型可见的两条行为变更之一（另一条是 64 MiB 闸门）。
+MAX_LINE_BYTES = 1 << 20
+LONG_LINE_CHARS = 2 * MAX_LINE_BYTES
+
+
+def _write_over_gate_log(workspace: Path) -> Path:
+    """铺一个**恰好** 65 MiB 的文本日志（8 字节一行，整除闸门上限）。"""
+    path = workspace / "over-gate.log"
+    block = "line123\n" * 65536  # 512 KiB
+    with open(path, "w", encoding="utf-8") as f:
+        for _ in range(65 * 1024 * 1024 // len(block)):
+            f.write(block)
+    assert path.stat().st_size == 65 * 1024 * 1024, path.stat().st_size
+    return path
+
+
+@pytest.mark.probe_env(models=[READ_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_read_gate_and_line_cap_are_model_visible(probe: Probe) -> None:
+    """闸门与单行上限的**模型可见**文案在真网关上逐字对得上。
+
+    WHEN workspace 里有一个 65 MiB 的文本日志（> 64 MiB 闸门）和一个 2 MiB 单行的
+    文件（> 1 MiB 单行上限）
+    THEN 前者以闸门文案失败（实际大小 / 上限 / ``sed -n`` 与 ``Grep`` 指引，路径
+    按 shell 引用），后者只回一行、行尾带 ``… [line truncated: +N chars over
+    MAX_LINE_BYTES]``，且 ``lines 1-2/2`` 的 ``total`` 仍是真实行数。
+    """
+    probe.register(
+        READ_MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall("Read", {"path": "over-gate.log"}, id="read_over_gate"),
+                ToolCall(
+                    "Read", {"path": "long-line.log", "limit": 5}, id="read_long_line"
+                ),
+            ]
+        ),
+        Turn.of(text="read limits"),
+    )
+    _write_over_gate_log(probe.workspace)
+    (probe.workspace / "long-line.log").write_text(
+        "y" * LONG_LINE_CHARS + "\ntail\n", encoding="utf-8"
+    )
+
+    session = await probe.session(model=READ_MODEL, tools=["Read"])
+    await session.chat("read the big ones")
+
+    over_gate = probe.workspace / "over-gate.log"
+    quoted = shlex.quote(str(over_gate))
+    assert _error(session, "read_over_gate") == (
+        f"read_file: {over_gate}: 65.0 MB exceeds the 64.0 MB read gate "
+        f"(MAX_READ_BYTES).\n"
+        f"Read a slice instead, e.g.: sed -n '1,20p' {quoted}\n"
+        f"or grep it: Grep with pattern=... path={quoted}"
+    )
+
+    long_line = _text(session, "read_long_line")
+    header, body = long_line.split("\n", 1)
+    assert header.split(" | ")[1] == "lines 1-2/2", header
+    assert body.split("\n") == [
+        "y"
+        * MAX_LINE_BYTES
+        + f"… [line truncated: +{LONG_LINE_CHARS - MAX_LINE_BYTES} chars "
+        "over MAX_LINE_BYTES]",
+        "tail",
+    ], body[:120]
+    session.watch.assert_never("error")

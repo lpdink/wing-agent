@@ -4,7 +4,9 @@
 逐字一致、单行上限、闸门与二进制探测的先后、以及「峰值只跟窗口有关」的资源门。
 """
 
+import os
 import re
+import threading
 import tracemalloc
 from pathlib import Path
 
@@ -289,7 +291,6 @@ class TestReadLineCap:
             header
         )  # total 不变
         assert line == "x" * MAX_LINE_BYTES + _marker(size - MAX_LINE_BYTES)
-        assert len(line) <= MAX_LINE_BYTES + len(_marker(size - MAX_LINE_BYTES))
         assert peak < 16 * 1024 * 1024, f"peak {peak / 1e6:.1f} MB（闸门内应 < 16 MB）"
 
     @pytest.mark.asyncio
@@ -307,9 +308,6 @@ class TestReadLineCap:
         out = body.split("\n")
         assert out[0] == "short one"
         assert out[1] == "y" * MAX_LINE_BYTES + _marker(len(long_line) - MAX_LINE_BYTES)
-        assert len(out[1]) <= MAX_LINE_BYTES + len(
-            _marker(len(long_line) - MAX_LINE_BYTES)
-        )
         assert out[2] == "short two"
         assert peak < 16 * 1024 * 1024, f"peak {peak / 1e6:.1f} MB（闸门内应 < 16 MB）"
 
@@ -332,20 +330,24 @@ class TestReadLineCap:
         ]
 
     @pytest.mark.asyncio
-    async def test_long_line_outside_the_window_does_not_grow_carry(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_long_line_outside_the_window_stays_out_of_memory(
+        self, tmp_path: Path
     ):
-        """窗口外的超长行也不撑 carry（封顶对所有行生效，不只是窗口内的行）。"""
-        monkeypatch.setattr(read_module, "MAX_LINE_BYTES", 16)
-        monkeypatch.setattr(read_module, "READ_CHUNK_BYTES", 64)
-        p = tmp_path / "outside.txt"
-        p.write_text("head\n" + "z" * 4096 + "\ntail\n", encoding="utf-8")
+        """窗口外的一行 32 MB 既不截断也不留：峰值仍 < 16 MB，行数照旧数对。
 
-        result = await read_file(str(p), ctx=None, offset=1, limit=1)  # type: ignore[arg-type]
+        （只断言回执文本的话，把窗口判断删掉这条照样绿——不变量在内存上，就在内存上量。）
+        """
+        p = tmp_path / "outside.txt"
+        p.write_text("head\n" + "z" * (32 * 1024 * 1024) + "\ntail\n", encoding="utf-8")
+
+        result, peak = await _peak_of(
+            read_file(str(p), ctx=None, offset=1, limit=1)  # type: ignore[arg-type]
+        )
 
         header, body = result.split("\n", 1)
         assert header.startswith(f"[file: {p} | lines 1-1/3 | utf-8 |"), header
         assert body == "head\n[... 2 more lines]"
+        assert peak < 16 * 1024 * 1024, f"peak {peak / 1e6:.1f} MB（窗口外不该留内容）"
 
 
 class TestReadGateAndProbeOrder:
@@ -385,6 +387,32 @@ class TestReadGateAndProbeOrder:
         )
 
     @pytest.mark.asyncio
+    async def test_file_that_grows_past_the_gate_after_stat_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """`st_size` 只是扫描之前的事实：扫描途中读过的字节超限同样拒绝（TOCTOU）。"""
+        monkeypatch.setattr(read_module, "MAX_READ_BYTES", 4096)
+        p = tmp_path / "growing.log"
+        p.write_text("line\n" * 2048, encoding="utf-8")  # 实际 10 KB
+        real_stat = os.stat
+
+        def lying_stat(path, *args, **kwargs):  # type: ignore[no-untyped-def]
+            st = real_stat(path, *args, **kwargs)
+            if Path(path) != p:
+                return st
+            # stat 说 10 字节（闸门内），实际文件是 10 KB
+            return os.stat_result((*tuple(st)[:6], 10, *tuple(st)[7:10]))
+
+        monkeypatch.setattr(read_module.os, "stat", lying_stat)
+
+        with pytest.raises(ToolError) as excinfo:
+            await read_file(str(p), ctx=None)  # type: ignore[arg-type]
+
+        assert str(excinfo.value).startswith(
+            f"read_file: {p}: 10.0 KB exceeds the 4.0 KB read gate (MAX_READ_BYTES)."
+        ), str(excinfo.value)
+
+    @pytest.mark.asyncio
     async def test_binary_probe_reads_only_the_head(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
@@ -415,6 +443,29 @@ class TestReadGateAndProbeOrder:
         with pytest.raises(ToolError, match="Binary file"):
             await read_file(str(p), ctx=None)  # type: ignore[arg-type]
         assert reads == [8192]
+
+
+class TestReadOffTheEventLoop:
+    """扫描不在事件循环线程上：专用扫描线程池（`wing-read-*`）。"""
+
+    @pytest.mark.asyncio
+    async def test_scan_runs_in_the_scan_pool(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        p = tmp_path / "x.txt"
+        p.write_text("a\nb\nc\n", encoding="utf-8")
+        seen: list[str] = []
+        real = read_module._scan_stream
+
+        def spy(path: str, start: int, stop: int) -> tuple[int, str, list[str]]:
+            seen.append(threading.current_thread().name)
+            return real(path, start, stop)
+
+        monkeypatch.setattr(read_module, "_scan_stream", spy)
+        result = await read_file(str(p), ctx=None)  # type: ignore[arg-type]
+
+        assert result.split("\n")[1:] == ["a", "b", "c"]
+        assert seen and all(name.startswith("wing-read") for name in seen), seen
 
 
 class TestReadHeaderContract:
