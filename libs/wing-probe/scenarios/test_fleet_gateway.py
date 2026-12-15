@@ -141,14 +141,16 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
         yield b"\xfflast"
 
     async with client.stream(
-        "POST", "/m/working/probe/stream", content=upload()
+        "POST",
+        "/m/working/probe/stream",
+        content=upload(),
+        # 不协商 gzip：这条守的是代理「边收边转」的流式语义（块边界原样送达），
+        # 与压缩无关——httpx 默认会带 `Accept-Encoding: gzip`，那样拿到的是解码后
+        # 的块，断言就不再钉块边界了。
+        headers={"Accept-Encoding": "identity"},
     ) as response:
         assert response.status_code == 200
-        # httpx 默认带 `Accept-Encoding: gzip`：远端网关按块压缩这个流式响应（octet-stream
-        # 不在排除表里），hub 见 upstream 已带 `Content-Encoding` 就原样透传 → 客户端侧
-        # 拿到的是解码后的块。块边界仍逐块到达（Starlette 每块 Z_SYNC_FLUSH），这条断言
-        # 守的是「边收边转」而不是「攒完再发」——所以用 aiter_bytes 而不是 aiter_raw。
-        chunks = response.aiter_bytes()
+        chunks = response.aiter_raw()
         assert await anext(chunks) == b"first\x00\xfflast"
         refreshed = await client.post("/api/fleet/refresh")
         assert refreshed.status_code == 200

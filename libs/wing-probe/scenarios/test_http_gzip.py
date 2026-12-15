@@ -8,7 +8,8 @@
 写了什么就回什么」，包括**一个字节都不发**（``http.client`` 形态）与显式
 ``identity`` 两种不协商的客户端。
 
-七组断言（对应提案 §5.3 的 1 / 2a / 2b / 3 / 4 / 5，外加一条已知语义钉）：
+七组断言（对应提案 §5.3 的 1 / 2a / 2b / 3 / 4 / 5，外加一条已知语义钉）；正文里的
+① ② ④ 是这几组里的分组标号：
 
 1. ≥ ``minimum_size`` 的响应（``/api/settings/schema``，70 KB JSON）带
    ``Accept-Encoding: gzip`` → ``content-encoding: gzip``、``content-length`` 只有
@@ -22,16 +23,21 @@
 3. ``/api/health`` 带 gzip → 无 ``content-encoding``（与 2b 同一组请求）；
 4. ``/api/workspace/read``：``Range`` → 206 不压（``vary`` 也不含）；
    ≥1024 B 的 ``.txt`` → 压且解码 == 文件字节；
-   ``.png``（``image/*`` 排除表）→ 不压且 **``vary`` 不含 ``Accept-Encoding``**
+   ``.png``（排除表里的 ``image/png``）→ 不压且 **``vary`` 不含 ``Accept-Encoding``**
    （排除表 = 完全透传，连 Vary 都不加——``/api/session/media`` 的
    ``ETag + Cache-Control: immutable`` 语义因此原样保留）；
+   ``.svg``（``image/svg+xml`` **不在**排除表里，排除表是显式清单不是
+   ``image/*`` 通配）→ 会压；
    ``.bin``（扩展名猜不出 → ``application/octet-stream``，≥1024 B）→ 会压，解码
    仍等于原字节；
-5. **fleet 代理**（``/m/{alias}/api/*``）两种上游变体：
-   远端已压（AE 透传给远端）→ hub **原样透传、不二次压**（``content-encoding``
-   只有一个 ``gzip``）；
-   远端不压（模拟旧版远端网关：把 ``accept-encoding`` 当 hop-by-hop 剥掉，见下）→
-   hub **边收边压**、``content-length`` 被删，两种情形解码后都与直连远端一致；
+5. **fleet 代理**（``/m/{alias}/api/*``）三种请求形态：
+   下游协商 gzip（AE 透传给远端）→ 远端已压、hub **原样透传、不二次压**
+   （``content-encoding`` 只有一个 ``gzip``）；
+   下游协商 gzip 而**上游回明文**（``Connection: accept-encoding`` 按标准 hop-by-hop
+   语义把这个头剥掉）→ hub **边收边压**、``content-length`` 被删；
+   下游**不**协商 gzip（不发 AE）→ hub 也不压（明文回给客户端）——证明 hub 不会
+   替客户端协商（上游请求没被 httpx 补上默认 ``Accept-Encoding``）；
+   三者解码后都与直连远端一致；
 6. **已知的 Starlette 语义**：``Accept-Encoding: gzip;q=0`` 也会被压——Starlette 只做
    ``"gzip" in headers["Accept-Encoding"]`` 的**子串匹配**，不解析 q 值。今天没有
    客户端发 q 值；这一条把「已知行为」钉成断言，将来谁用 q 值关压缩时先看到它。
@@ -158,7 +164,7 @@ async def test_http_gzip_negotiation(probe: Probe) -> None:
     """协商 gzip、不协商（AE 缺失 / identity）、小响应与文件边界（见文件 docstring）。"""
     base = probe.env.gateway_url
 
-    # ── ① 2a：≥ minimum_size 的 JSON（/api/settings/schema，70 KB） ──────
+    # ── 1 + 2a：≥ minimum_size 的 JSON（/api/settings/schema，70 KB） ────
     plain = await raw_get(base, "/api/settings/schema")
     identity = await raw_get(base, "/api/settings/schema", accept_encoding="identity")
     packed = await raw_get(base, "/api/settings/schema", accept_encoding="gzip")
@@ -166,7 +172,7 @@ async def test_http_gzip_negotiation(probe: Probe) -> None:
     assert (plain.status, identity.status, packed.status) == (200, 200, 200), (
         plain.describe()
     )
-    # ① 协商了才压：content-encoding + 明显更小的 content-length + 解码后逐字节相同
+    # 1）协商了才压：content-encoding + 明显更小的 content-length + 解码后逐字节相同
     assert packed.header("content-encoding") == "gzip", packed.describe()
     assert packed.has_accept_encoding_vary(), packed.describe()
     assert packed.body != plain.body
@@ -186,23 +192,25 @@ async def test_http_gzip_negotiation(probe: Probe) -> None:
         )
         assert response.has_accept_encoding_vary(), response.describe()
 
-    # ── ② 2b + 3：< minimum_size 的 /api/health（~105 B）完全透传 ────────
-    sizes = set()
+    # ── 2b + 3：< minimum_size 的 /api/health（~105 B）完全透传 ──────────
     for accept in (None, "identity", "gzip"):
         health = await raw_get(base, "/api/health", accept_encoding=accept)
         assert health.status == 200, health.describe()
         assert health.header("content-encoding") is None, health.describe()
         assert not health.has_accept_encoding_vary(), health.describe()
-        sizes.add(health.header("content-length"))
-    assert len(sizes) == 1, f"/api/health 的 content-length 随 AE 变了：{sizes}"
+        # body 就是明文的全部字节（没有压缩），且确实在 minimum_size 以下
+        assert health.header("content-length") == str(len(health.body)), (
+            health.describe()
+        )
+        assert len(health.body) < 1024, health.describe()
 
-    # ── ③ 6（已知 Starlette 语义）：gzip;q=0 仍被当成「接受 gzip」 ───────
+    # ── 6（已知 Starlette 语义）：gzip;q=0 仍被当成「接受 gzip」 ────────
     # Starlette 只做 `"gzip" in headers["Accept-Encoding"]` 子串匹配，不解析 q 值。
     # 今天没有客户端发 q 值；将来要修得自己写协商（本提案不做）。
     quoted = await raw_get(base, "/api/settings/schema", accept_encoding="gzip;q=0")
     assert quoted.header("content-encoding") == "gzip", quoted.describe()
 
-    # ── ④ 文件：Range / .txt / .png / .bin ────────────────────────────
+    # ── 4：文件 —— Range / .txt / .png / .svg / .bin ──────────────────
     workspace = probe.workspace
     workspace.mkdir(parents=True, exist_ok=True)
     note = workspace / "note.txt"
@@ -212,6 +220,10 @@ async def test_http_gzip_negotiation(probe: Probe) -> None:
     binary = workspace / "rand.bin"
     binary_bytes = random.Random(15).randbytes(20000)
     binary.write_bytes(binary_bytes)
+    vector = workspace / "pic.svg"
+    vector_bytes = b'<svg xmlns="http://www.w3.org/2000/svg">' + b"<rect/>" * 400
+    vector_bytes += b"</svg>"
+    vector.write_bytes(vector_bytes)
 
     def read_path(target: Path) -> str:
         return "/api/workspace/read?" + urlencode({"path": str(target)})
@@ -236,7 +248,7 @@ async def test_http_gzip_negotiation(probe: Probe) -> None:
 
     png = await raw_get(base, read_path(picture), accept_encoding="gzip")
     assert png.status == 200, png.describe()
-    # 排除表（image/*）= 完全透传：不压，连 Vary 都不加
+    # 被显式列入排除表的内容类型（本例 image/png）= 完全透传：不压，连 Vary 都不加
     assert png.header("content-encoding") is None, png.describe()
     assert not png.has_accept_encoding_vary(), png.describe()
     assert png.body == PNG_BYTES
@@ -245,9 +257,19 @@ async def test_http_gzip_negotiation(probe: Probe) -> None:
     assert octet.header("content-encoding") == "gzip", octet.describe()
     assert gzip.decompress(octet.body) == binary_bytes
 
+    # 排除表是**显式清单**（image/png|jpeg|gif|webp|avif），不是 `image/*` 通配：
+    # image/svg+xml 不在表里 → 照压（`image/*` 只在排除表里真有通配项时才命中）
+    svg = await raw_get(base, read_path(vector), accept_encoding="gzip")
+    assert svg.header("content-encoding") == "gzip", svg.describe()
+    assert gzip.decompress(svg.body) == vector_bytes
+
 
 class _Hub(ProbeEnv):
-    """带 fleet 配置的 hub（远端经 ``WING_PROBE_FLEET_SSH_CONFIG`` 直连隧道）。"""
+    """带 fleet 配置的 hub（远端经 ``WING_PROBE_FLEET_SSH_CONFIG`` 直连隧道）。
+
+    与 ``test_fleet_gateway.py::_Hub`` 同源（都覆写 ``_render_config`` 注入 ``fleet``
+    段）；这里只要一个 host、不带 auth，所以没有抽公共基类。
+    """
 
     def __init__(self, root: Path, remote_port: int, launcher: Path) -> None:
         ssh_config = root.parent / "fleet-ssh-config"
@@ -274,7 +296,7 @@ class _Hub(ProbeEnv):
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_fleet_proxy_gzip(tmp_path: Path) -> None:
-    """经 ``/m/{alias}`` 取回：远端已压 → 透传不二次压；远端不压 → hub 边收边压。"""
+    """经 ``/m/{alias}`` 取回：协商 gzip 透传 / hub 边收边压 / 不协商就不压。"""
     entry = Path(__file__).resolve().parents[2] / "core/tests/_fleet_gateway.py"
     launcher = tmp_path / "gateway"
     launcher.write_text(
@@ -300,7 +322,7 @@ async def _check_fleet_gzip(hub: ProbeEnv, remote: ProbeEnv) -> None:
 
     await _wait_for_fleet_host(hub)
 
-    # ① 远端已压：hub 把 Accept-Encoding 透传给远端，拿到已压的响应后原样透传
+    # ① 下游协商 gzip：hub 把 Accept-Encoding 透传给远端，拿到已压的响应后原样透传
     #    （`_ProxyResponse` 带着 content-encoding，GZipResponder 见 content_encoding_set
     #    即走透传分支）——不能出现「gzip 再套一层 gzip」
     proxied = await raw_get(
@@ -311,19 +333,31 @@ async def _check_fleet_gzip(hub: ProbeEnv, remote: ProbeEnv) -> None:
     assert proxied.has_accept_encoding_vary(), proxied.describe()
     assert gzip.decompress(proxied.body) == data
 
-    # ② 远端不压（旧版远端网关的形态）：`Connection: accept-encoding` 把这个请求头
-    #    按 hop-by-hop 剥掉（`_end_to_end`），于是远端回明文、hub 边收边压，
+    # ② `Accept-Encoding` 被 `Connection` 列为 hop-by-hop（RFC 9110 §7.6.1）→
+    #    `_end_to_end` 把它剥掉，上游请求里没有它 → 远端回明文，hub 于是边收边压，
     #    首块之后 `Content-Length` 被删（流式压缩）。解码后仍与直连一致。
-    legacy = await raw_get(
+    hub_compressed = await raw_get(
         hub.gateway_url,
         "/m/working" + path,
         accept_encoding="gzip",
         connection="accept-encoding, close",
     )
-    assert legacy.status == 200, legacy.describe()
-    assert legacy.values("content-encoding") == ["gzip"], legacy.describe()
-    assert legacy.header("content-length") is None, legacy.describe()
-    assert gzip.decompress(legacy.body) == data
+    assert hub_compressed.status == 200, hub_compressed.describe()
+    assert hub_compressed.values("content-encoding") == ["gzip"], (
+        hub_compressed.describe()
+    )
+    assert hub_compressed.header("content-length") is None, hub_compressed.describe()
+    assert gzip.decompress(hub_compressed.body) == data
+
+    # ③ 下游**不**协商 gzip：hub 也不压，且不该替客户端去协商——上游请求由
+    #    `httpx.Client.send(httpx.Request(...))` 原样发出（不合并 client 默认头），
+    #    下游没发的 `Accept-Encoding` 不会冒出来。换成 `build_request()`/`client.get()`
+    #    会静默给上游补上 `Accept-Encoding: gzip`，这条会把那种回归打红。
+    silent = await raw_get(hub.gateway_url, "/m/working" + path)
+    assert silent.status == 200, silent.describe()
+    assert silent.header("content-encoding") is None, silent.describe()
+    assert silent.has_accept_encoding_vary(), silent.describe()
+    assert silent.body == data
 
 
 async def _wait_for_fleet_host(hub: ProbeEnv) -> None:
