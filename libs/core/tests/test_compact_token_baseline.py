@@ -45,8 +45,16 @@ PRE_COMPACT_TOKENS = 1100
 #: 压缩产物（`do_compact` 产出的内容形状：`[Compact] <summary>` + 槽位）。
 COMPACT_SUMMARY = "[Compact] head summary"
 
+
+def _applied_node(last_user: str) -> str:
+    """换入后的压缩节点正文（区间里最后一条原话进 last-user 槽）。"""
+    return (
+        f"{COMPACT_SUMMARY}\n\n<last-user-message>\n{last_user}\n</last-user-message>"
+    )
+
+
 #: 第一轮自动压缩换入后的节点正文（区间里唯一的 user 原话是 "alpha"）。
-APPLIED_NODE = f"{COMPACT_SUMMARY}\n\n<last-user-message>\nalpha\n</last-user-message>"
+APPLIED_NODE = _applied_node("alpha")
 
 SESSION_ID = "test-compact-tokens"
 
@@ -579,16 +587,24 @@ async def test_append_with_pending_compact_only_writes_when_threshold_is_met(tmp
 #: 换入判定这一轮只剩「这一次请求会不会把窗口顶过去」。
 ANCHOR_INSIDE_WINDOW = 900
 
-#: 顶过窗口的输入：ASCII 估算 0.3 token/char → ~997 token，加上窗口里的两条消息
-#: 合计 1016 > 1000（本地估算，与锚点 900 无关）。
-OVERSIZED_INPUT = "x" * 3300
+#: 压缩区间里的长回复（估算 0.3 token/char ≈ 757 token）：换入把它摘要掉，窗口才真的变小。
+HEAD_TEXT = "x" * 2500
+
+#: 顶过窗口的增量输入（≈ 270 token）：整窗估算 1040 > 1000，换入后只剩 ~320。
+OVERSIZED_INPUT = "z" * 900
 
 
 async def _drive_to_pending_below_apply(cm: ContextManager) -> None:
-    """把链推进到「摘要已算好、锚点仍在窗口内」：900 ≥ early(600) 但 < apply(1000)。"""
+    """把链推进到「摘要已算好、锚点仍在窗口内」：900 ≥ early(600) 但 < apply(1000)。
+
+    区间 = [alpha, 长回复, beta]（切点停在携带 900 的 assistant 之前），保留区 = 那条
+    assistant。窗口估算 ~780 < 1000，所以**小增量**进来时不该换入、**大增量**才该。
+    """
     cm.add_message(Message(role="user", content="alpha"))
-    cm.add_message(_turn_reply("reply one", prompt_tokens=ANCHOR_INSIDE_WINDOW))
-    await _assemble(cm)  # 900 ≥ early(600) → 起后台压缩（区间 = [alpha]）
+    cm.add_message(_turn_reply(HEAD_TEXT, prompt_tokens=20))
+    cm.add_message(Message(role="user", content="beta"))
+    cm.add_message(_turn_reply("reply two", prompt_tokens=ANCHOR_INSIDE_WINDOW))
+    await _assemble(cm)  # 900 ≥ early(600) → 起后台压缩（区间 = [alpha, 长回复, beta]）
     assert cm._pending_compact_task is not None, "early compact 没被触发"
     await cm._pending_compact_task
     assert cm._pending_compact_result is not None
@@ -599,7 +615,7 @@ async def _drive_to_pending_below_apply(cm: ContextManager) -> None:
 async def test_append_with_pending_compact_applies_when_this_request_crosses_the_window(
     tmp_dir,
 ):
-    """锚点在窗口内，但这一发的输入顶过窗口 ⇒ 请求发出前就换入（不冒一发越窗请求）。
+    """锚点在窗口内，但这一发的输入顶过窗口 ⇒ 请求发出前就换入，这一发装得下。
 
     `resolve_context_tokens` 有服务端数字就短路掉 messages，换入判定因此只看得见
     **上一次**调用报的 900（< 窗口 1000）——这一轮新增的输入只有本地估算看得见。
@@ -612,18 +628,20 @@ async def test_append_with_pending_compact_applies_when_this_request_crosses_the
     incoming = Message(role="user", content=OVERSIZED_INPUT)
     compactor = cm.compactor
     assert compactor is not None
-    # 前提：锚点（900）在窗口内，而 prospective 的本地估算顶过窗口。
+    # 前提：锚点 900 在窗口内，而 prospective 的本地估算顶过窗口（且换入救得回来）。
     assert (
         compactor.context_tokens([*cm.get_context_window(), incoming], None)
         >= CONTEXT_WINDOW
     )
     assert cm.append_with_pending_compact(incoming, lambda: []) is True
     assert [m.content for m in cm.get_context_window()] == [
-        APPLIED_NODE,
-        "reply one",
+        _applied_node("beta"),
+        "reply two",
         OVERSIZED_INPUT,
     ], cm.get_context_window()
     assert cm._pending_compact_result is None
+    # 换入把长 head 摘要掉：这一发请求（估算口径）不再越过声明窗口。
+    assert compactor.context_tokens(cm.get_context_window(), None) < CONTEXT_WINDOW
 
 
 @pytest.mark.asyncio
@@ -634,7 +652,7 @@ async def test_append_with_pending_compact_waits_when_this_request_stays_inside(
     cm = _make_cm(tmp_dir)
     await _drive_to_pending_below_apply(cm)
 
-    incoming = Message(role="user", content="beta")
+    incoming = Message(role="user", content="delta")
     compactor = cm.compactor
     assert compactor is not None
     assert (
@@ -642,7 +660,12 @@ async def test_append_with_pending_compact_waits_when_this_request_stays_inside(
         < CONTEXT_WINDOW
     )
     assert cm.append_with_pending_compact(incoming, lambda: []) is False
-    assert [m.content for m in cm.get_context_window()] == ["alpha", "reply one"]
+    assert [m.content for m in cm.get_context_window()] == [
+        "alpha",
+        HEAD_TEXT,
+        "beta",
+        "reply two",
+    ]
     assert cm._pending_compact_result is not None
 
 
@@ -660,5 +683,12 @@ async def test_assembled_request_applies_pending_when_this_turn_crosses_the_wind
 
     cm.add_message(Message(role="tool", tool_call_id="call-1", content=OVERSIZED_INPUT))
     contents = [m.content for m in await _assemble(cm)]
-    assert contents[1:] == [APPLIED_NODE, "reply one", OVERSIZED_INPUT], contents
+    assert contents[1:] == [
+        _applied_node("beta"),
+        "reply two",
+        OVERSIZED_INPUT,
+    ], contents
     assert cm._pending_compact_result is None
+    compactor = cm.compactor
+    assert compactor is not None
+    assert compactor.context_tokens(cm.get_context_window(), None) < CONTEXT_WINDOW

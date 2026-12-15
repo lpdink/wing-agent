@@ -594,14 +594,18 @@ class ContextManager:
         #
         # 估算按设计高估约 10%（`token_counter.py`），只会让已经算好的摘要**早一点**换入
         # （切点与摘要内容仍由 pending 的 start/end uuid 决定）。它只 sum 消息、不含
-        # tools / system prompt：`锚点已跨窗 ⇒ 估算 ≥ 窗口` 因此还依赖
-        # `tools + system ≤ 0.091 × 窗口`（500k 窗口 + 默认工具集显然成立；窗口调小或
-        # 工具变多时这条不变量会松）。
+        # tools / system prompt：锚点还没跨窗、这一发却会跨窗时只能靠估算兜住，所以
+        # 「不漏」需要 `tools + system ≤ 0.091 × 窗口`（500k 窗口显然成立；窗口小到
+        # 几十 k 时 rules / skills 全文在 system prompt 里，这点余量会被吃掉）。
         #
-        # 不动 `need_apply_compact`：它被 test_compactor.py 钉死为 server-wins 契约，
-        # 而「这一轮会不会越窗」是组装期的决策，只有这里知道下一轮要带什么。
+        # 边界：换入只替换被摘要的区间——保留区与本轮输入原样留下，它们自己就 ≥ 窗口时
+        # 这一发仍然越窗（不是这里救得回来的形态）。
+        #
+        # 不把这个 max 写进 `Compactor.need_apply_compact`：它 doc 与用例的契约是
+        # server-wins（`server_tokens overrides local estimation`），而「这一发会不会
+        # 越窗」要的是 prospective——只有组装期知道下一发带什么。
         measured = server_tokens or 0
-        estimated = compactor.context_tokens(prospective, None)
+        estimated = compactor.context_tokens(prospective, None)  # None → 只要本地估算
         if max(measured, estimated) < compactor.context_window_tokens:
             return False
         tools = current_tools()

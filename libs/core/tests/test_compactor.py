@@ -188,8 +188,8 @@ class TestThresholdMethods:
     def test_resolve_context_tokens_stays_server_wins(self):
         """口径本身不动：服务端数字（非零）在场就返回它，本地估算不参与。
 
-        `resolve_context_tokens` 是压缩阈值与 `context_stats` 显示数字的唯一口径；
-        换入判定在 `ContextManager` 里另取 `max(服务端口径, 估算)`，不在这里。
+        `resolve_context_tokens` 是 early 阈值与 `context_stats` 显示数字的唯一口径
+        （换入判定另取 `max`，不在这里）——把它改成取大者会让面板数字与判据一起漂。
         """
         msgs = [Message(role="user", content="x" * 400_000)]  # 估算 ~120K
         assert resolve_context_tokens(msgs, server_tokens=1) == 1
