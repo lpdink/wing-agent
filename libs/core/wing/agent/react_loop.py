@@ -60,9 +60,17 @@ class InvalidGenerationError(RuntimeError):
 
 #: 无效生成重试的退避阶梯（秒）：起步 / 封顶。**刻意**与 provider 传输层的
 #: ``max_retry_delay``（默认 180s）分家：那条阶梯扛的是限流 / 5xx，等一会儿上游
-#: 真的会恢复；这条重试的是「模型答了个空」——同一份请求再抽一次采样，等 3 分钟
-#: 不会让下一次采样更容易出结果，只把抽签速率降到每 3 分钟一次。
-#: 次数仍随 provider 的 ``max_retries``（覆盖不变，见 ``ReActLoop._config``）。
+#: 真的会恢复；这条重试的是「模型答了个空」这类**采样结果**——日志里一次风暴的
+#: 11 次尝试形态完全一致（HTTP 200、SSE 正常走完、14–18s、无 content），同一份
+#: 请求再抽一次采样，等 3 分钟不会让下一次采样更容易出结果，只把抽签速率降到每
+#: 3 分钟一次。次数仍随 provider 的 ``max_retries``（覆盖不变，见 ``ReActLoop._config``）。
+#:
+#: 同一条阶梯也套在 ``_call_llm_validated`` 的另外两类失败上（规则 3：有 content 但
+#: tool call 未收敛 = 流被截断；``_call_llm``：provider 未产出权威块数组）——那两类
+#: 更像传输故障，恢复与等待时长是否相关**没有等价的风暴数据**检验过（上面那份日志
+#: 只覆盖空响应）。仍共用一个阶梯：次数不变，只是把一次风暴的窗口从 ~18 分钟压到
+#: ~4 分钟；若实测表明截断分支需要更长的上游恢复窗口，旋钮是 ``max_retries``
+#: （或另开提案把两类的退避拆开）。
 GENERATION_RETRY_BASE_DELAY = 1.0
 GENERATION_RETRY_MAX_DELAY = 8.0
 

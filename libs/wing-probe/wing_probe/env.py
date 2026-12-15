@@ -99,8 +99,10 @@ DEFAULT_AGENT_TOOLS: tuple[str, ...] = (
 )
 
 #: 网关重试次数：语义重试场景（无效轮次）需要它 >0；保持有界、可数
-#: （一次逻辑调用的剧本消费上界 = 1 + max_retries）。退避压到 1s
-#: （``max_retry_delay``）保证场景快。
+#: （一次逻辑调用的剧本消费上界 = 1 + max_retries）。语义重试的退避是 loop 层
+#: 常量（``react_loop.GENERATION_RETRY_BASE_DELAY`` / ``GENERATION_RETRY_MAX_DELAY``，
+#: 1s 起步 / 8s 封顶），probe **压不动**它——场景耗时只能靠小 ``max_retries`` 收敛。
+#: ``max_retry_delay`` 压到 1s 管的是 provider 传输层那条阶梯（限流 / 5xx）。
 PROBE_MAX_RETRIES = 2
 
 #: 模型声明的上下文窗口 / 保留区默认值（与产品默认同量级）。自动压缩场景用
@@ -394,9 +396,10 @@ def _default_provider_block(
 ) -> dict[str, Any]:
     """provider 条目的公共部分（假 Provider 接线 + 有界重试；两种来源共用）。
 
-    ``max_retries`` / ``max_retry_delay`` 有界且可数：语义重试场景要求
-    ``max_retries > 0``，退避压到 1s 保证场景快（一次逻辑调用的剧本消费上界
-    = ``1 + max_retries``）。
+    ``max_retries`` 有界且可数：语义重试场景要求 ``max_retries > 0``（一次逻辑
+    调用的剧本消费上界 = ``1 + max_retries``）——语义重试（无效生成）的**退避**
+    是 loop 层常量（1s 起步 / 8s 封顶），probe 压不动，场景耗时只能靠小次数收敛。
+    ``max_retry_delay`` 压到 1s 管的只是 provider 传输层那条阶梯（限流 / 5xx）。
     """
     return {
         "name": name,

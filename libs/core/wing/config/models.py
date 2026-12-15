@@ -265,8 +265,9 @@ class ProviderConfig(BaseModel):
     max_retries: int = S(
         doc="LLM 调用失败时的最大重试次数",
         notes=(
-            "两条重试阶梯共用这个次数预算：provider 传输层（限流 / 5xx / 读超时）与 "
-            "loop 层的无效生成重试（模型没产出 content、也没有收敛的 tool call）。\n"
+            "两条重试阶梯**各自**以它为上界（不共享计数器）：provider 传输层（限流 / 5xx / "
+            "读超时）与 loop 层的无效生成重试（无 content 且无收敛 tool call、有 content "
+            "但 tool call 未收敛、流未正常结束无权威块数组）。\n"
             "**退避**不共用：传输层看 `max_retry_delay`；无效生成走固定常量阶梯 "
             "`GENERATION_RETRY_BASE_DELAY` / `GENERATION_RETRY_MAX_DELAY`（1s 起步 / "
             "8s 封顶，见 `wing/agent/react_loop.py`）——空响应是采样结果，等 3 分钟不会让"
