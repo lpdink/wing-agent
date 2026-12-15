@@ -361,6 +361,33 @@ class TestRegisterPromptCommands:
         assert registry.get("ship") is registry.get("go") is None
         assert registry.list_all() == [builtin]
 
+    def test_failed_scan_keeps_the_previous_prompt_batch(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        registry: MagicCommandRegistry,
+    ):
+        review = _write_command(tmp_path / "review.md", "review", "READ", "rv")
+        ship = _write_command(tmp_path / "ship.md", "ship", "SEND", "go")
+        register_prompt_commands([review])
+        previous = registry.get("review")
+        broken = str(tmp_path / "broken" / "*.md")
+        real_glob = glob.glob
+
+        def failing_glob(pattern: str, *, recursive: bool) -> list[str]:
+            if pattern == broken:
+                raise RuntimeError("glob scan failed")
+            return real_glob(pattern, recursive=recursive)
+
+        monkeypatch.setattr(glob, "glob", failing_glob)
+        with pytest.raises(RuntimeError, match="glob scan failed"):
+            register_prompt_commands([ship, broken])
+
+        assert previous is not None
+        assert registry.list_all() == [previous]
+        assert registry.get("review") is registry.get("rv") is previous
+        assert registry.get("ship") is registry.get("go") is None
+
 
 class TestExpandPromptCommand:
     """测试 prompt 命令文本展开。"""

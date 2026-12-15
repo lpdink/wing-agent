@@ -190,7 +190,7 @@ async def test_prompt_command_conflicts_match_directory_and_model_input(
     commands = _commands_dir(probe)
     paths = []
     for name, description, aliases in (
-        ("review", "LEGACY", "old"),
+        ("review", "STALE", "old"),
         ("review", "READ", "rv, check, shared"),
         ("ship", "SEND", "review, shared, go"),
         ("check", "TEST", "ck"),

@@ -335,7 +335,7 @@ async def test_each_reload_step_failure_is_reported_per_item(probe: Probe) -> No
     assert items["prompt commands"]["ok"] is False, items
     assert items["prompt commands"]["detail"], items["prompt commands"]
     assert items["hooks"]["ok"] is True, items
-    # 热重载先撤销旧命令，随后 glob 展开失败。
+    # reload_system 在 glob 展开前移除旧命令。
     listed = await http.request("GET", "/api/commands")
     assert listed["commands"] == [], listed
 

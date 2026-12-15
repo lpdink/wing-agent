@@ -193,7 +193,10 @@ def load_prompt_commands_from_paths(paths: list[str]) -> list[MagicCommand]:
 
 
 def register_prompt_commands(paths: list[str]) -> None:
-    """加载并整批替换全局 registry 中的 prompt 命令。"""
+    """完成扫描和归属计算后，整批替换全局 registry 中的 prompt 命令。
+
+    扫描异常向调用方传播，已有批次保留。系统热重载由 reload_system 在扫描前撤销旧批次。
+    """
     commands = load_prompt_commands_from_paths(paths)
     latest_by_name = {cmd.name: cmd for cmd in commands}
     # 同名替换后仍按各有效定义实际出现的位置分配别名。
@@ -204,7 +207,7 @@ def register_prompt_commands(paths: list[str]) -> None:
         for alias in cmd.aliases
         if alias not in latest_by_name
     }
-    effective_commands = []
+    effective_commands: list[MagicCommand] = []
     for cmd in winners:
         aliases = [
             alias
