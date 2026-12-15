@@ -99,35 +99,38 @@ def check_gateway(wheel: Path, want: str) -> None:
         except (SyntaxError, UnicodeError) as exc:
             fail(f"{wheel.name}: invalid _build_info.py: {exc}")
 
-    assignments = []
+    annotations = {"version": "str", "commit": "str | None"}
+    values: dict[str, ast.expr] = {}
     for node in build_info.body:
-        if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            targets = [node.target]
-        elif isinstance(node, ast.Assign):
-            targets = node.targets
-        else:
-            continue
-        if any(
-            isinstance(name, ast.Name)
-            and name.id == "commit"
-            and isinstance(name.ctx, ast.Store)
-            for target in targets
-            for name in ast.walk(target)
-        ):
-            assignments.append(node)
-    if not assignments:
-        fail(f"{wheel.name}: no commit field in _build_info.py")
-    if len(assignments) != 1:
-        fail(f"{wheel.name}: duplicate commit assignments in _build_info.py")
-    assignment = assignments[0]
-    if not isinstance(assignment, ast.AnnAssign) or assignment.value is None:
-        fail(f"{wheel.name}: expected an annotated commit assignment in _build_info.py")
+        if not isinstance(node, ast.AnnAssign) or not isinstance(node.target, ast.Name):
+            fail(
+                f"{wheel.name}: expected only annotated version and commit assignments in _build_info.py"
+            )
+        name = node.target.id
+        if name in values:
+            fail(f"{wheel.name}: duplicate {name} assignments in _build_info.py")
+        if node.value is None or ast.unparse(node.annotation) != annotations.get(name):
+            fail(f"{wheel.name}: invalid {name} assignment in _build_info.py")
+        values[name] = node.value
+    for name in annotations:
+        if name not in values:
+            fail(f"{wheel.name}: no {name} field in _build_info.py")
 
+    # 运行时同时导入 version 和 commit，缺任一字段都会丢失自报提交号。
+    version = values["version"]
+    if (
+        not isinstance(version, ast.Constant)
+        or not isinstance(version.value, str)
+        or not version.value
+    ):
+        fail(
+            f"{wheel.name}: invalid version literal {ast.unparse(version)!r} in _build_info.py"
+        )
     try:
-        commit = ast.literal_eval(assignment.value)
+        commit = ast.literal_eval(values["commit"])
     except (SyntaxError, ValueError):
         fail(
-            f"{wheel.name}: invalid commit literal {ast.unparse(assignment.value)!r}, expected {want!r}"
+            f"{wheel.name}: invalid commit literal {ast.unparse(values['commit'])!r}, expected {want!r}"
         )
     if commit is None or commit == "":
         fail(f"{wheel.name}: commit not injected ({commit!r}), expected {want!r}")
@@ -272,6 +275,7 @@ def selftest_builds(root: Path, env: dict[str, str], head: str) -> dict[str, str
     duplicate_gateway = gateway.replace("0.9.0", "0.9.1")
     meta = "wing_agent-0.9.0-py3-none-any.whl"
     unknown = "other-0.9.0-py3-none-any.whl"
+    version = "version: str = '0.9.0'\n"
     good = f"commit: str | None = {want!r}\n"
     bad = f"commit: str | None = {wrong!r}\n"
 
@@ -301,7 +305,7 @@ def selftest_builds(root: Path, env: dict[str, str], head: str) -> dict[str, str
         ("python", [g, a, (unknown, "")], "wheel set mismatch"),
         ("python", [g, a, linux_wheel], "wheel set mismatch"),
         ("python", [(gateway, bad), a, linux_wheel], "wheel set mismatch"),
-        ("python", [g, a, (duplicate_gateway, bad)], "wheel set mismatch"),
+        ("python", [g, (duplicate_gateway, bad)], "wheel set mismatch"),
         (
             "python",
             [g, a, (duplicate_gateway, "commit: str | None = None\n")],
@@ -315,7 +319,7 @@ def selftest_builds(root: Path, env: dict[str, str], head: str) -> dict[str, str
         ("python", [(gateway, content), a], error)
         for content, error in [
             (None, "wing/_build_info.py missing"),
-            ("version: str = '0.9.0'\n", "no commit field"),
+            ("", "no commit field"),
             ("commit: str | None = None\n", "commit not injected"),
             ("commit: str | None = ''\n", "commit not injected"),
             (bad, f"commit is {wrong!r}, expected {want!r}"),
@@ -324,9 +328,10 @@ def selftest_builds(root: Path, env: dict[str, str], head: str) -> dict[str, str
             (f"commit: str | None = '{want}\n", "invalid _build_info.py"),
             ("commit: str | None = 1234567\n", "commit is 1234567"),
             (good + bad, "duplicate commit assignments"),
-            (good + f"commit = {wrong!r}\n", "duplicate commit assignments"),
+            (good + f"commit = {wrong!r}\n", "expected only annotated"),
         ]
     )
+    cases.append(("python", [(gateway, good), a], "no version field"))
     manifests: dict[str, str] = {}
     publish = root / "publish" / "dist"
     for index, (job, wheels, error) in enumerate(cases):
@@ -343,6 +348,8 @@ def selftest_builds(root: Path, env: dict[str, str], head: str) -> dict[str, str
                 member = "wing_agent/_version.py"
             with zipfile.ZipFile(dist / name, "w") as archive:
                 if content is not None:
+                    if member == "wing/_build_info.py" and error != "no version field":
+                        content = version + content
                     archive.writestr(member, content)
         output, cli_log = case / "output", case / "cli.log"
         result = run_gate(
@@ -428,8 +435,18 @@ def selftest_downloads(
         result = run_gate(dist, "verify", env)
         assert result.returncode == 1 and error in result.stderr, (name, result)
 
+    valid_macos_manifest = json.loads(manifests["cli-macos"])
     for value, error in [
         (json.dumps(macos_manifest), "HEAD is"),
+        (json.dumps(valid_macos_manifest | {"files": []}), "expected a map"),
+        (json.dumps(valid_macos_manifest | {"files": {}}), "wheel set mismatch"),
+        (
+            json.dumps(
+                valid_macos_manifest
+                | {"files": dict.fromkeys(valid_macos_manifest["files"], 42)}
+            ),
+            "invalid SHA-256",
+        ),
         ("", "missing or invalid CLI_MACOS_WHEELS"),
         ("{", "missing or invalid CLI_MACOS_WHEELS"),
         ("{}", "expected head and files"),

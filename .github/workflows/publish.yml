@@ -151,6 +151,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Self-test the wheel gate
+        run: python scripts/ci/assert_wheel_commit.py --selftest
+
       - name: Install build tools
         run: pip install build hatch-vcs
 
@@ -163,9 +166,6 @@ jobs:
 
       - name: Build wing-agent wheel
         run: python -m build --wheel --outdir dist
-
-      - name: Self-test the wheel gate
-        run: python scripts/ci/assert_wheel_commit.py --selftest
 
       - name: Verify and record the build wheels
         id: gate
