@@ -95,10 +95,11 @@ class _TurnAccumulator:
 
 
 def _invalid_tool_call_ids(blocks: list[ContentBlock] | None) -> set[str]:
+    """按原值比较当前块数组中的工具调用 ID。"""
     counts = Counter(
         block.id for block in blocks or [] if isinstance(block, ToolUseBlock)
     )
-    return {call_id for call_id, count in counts.items() if not call_id or count > 1}
+    return {call_id for call_id, count in counts.items() if call_id == "" or count > 1}
 
 
 def merged_origin(users: list[Message]) -> str | None:
@@ -382,6 +383,8 @@ class ReActLoop:
 
         invalid_ids = _invalid_tool_call_ids(assistant_msg.content_blocks)
         if invalid_ids:
+            # 无法按 ID 配对时立即报告失败，避免自动重发额外消耗 token。
+            # 正文也随批丢弃，避免下轮模型把对本批工具的描述当成已执行的工作。
             ctx.record_usage(assistant_msg.usage)
             reason = (
                 "empty tool_call_id" if "" in invalid_ids else "duplicate tool_call_id"
@@ -443,8 +446,8 @@ class ReActLoop:
         provider：无效重试需要在重试前把已生成的 content 提交进链，provider
         层的整轮重发做不到）：
 
-        1. 有任一已收敛（provider 已终结）的 tool call → 有效，绝不重试；
-           其余未收敛调用随现状剔除，不阻塞自然进入下一轮。
+        1. 有任一已收敛（provider 已终结）的 tool call → 生成无需重试；
+           未收敛调用随现状剔除，已收敛调用的 ID 由 `_llm_turn` 在交付前校验。
         2. 无收敛 tool call 且无 content → 无效（含全空与只有 reasoning 的
            情况——reasoning 不作为收尾依据），不提交任何内容，重试。
         3. 有 content 但存在未收敛的 tool call（流被截断）→ content 提交、
@@ -648,11 +651,15 @@ class ReActLoop:
                     # 成立；若上游多帧报 usage、或传输重试在 usage 帧之后重放，事件账按帧累计而 turn 账 last-wins
                     # ——两者可能漂移（方向：账本多）。
         except asyncio.CancelledError:
-            # 中断补提交：快照当前 accumulator（与 resume 未提交投影同源）。
+            # 停止投影本轮的未提交内容，补写只使用此处取出的快照。
             partial_blocks = provider.snapshot_blocks(self._current_acc) or []
+            self._current_acc = None
             invalid_ids = _invalid_tool_call_ids(partial_blocks)
             if invalid_ids:
-                log.warning("中断补写已丢弃 ID 为空或重复的工具调用")
+                log.warning(
+                    "中断补写已丢弃 ID 为空或重复的工具调用，涉及 %d 个异常 ID",
+                    len(invalid_ids),
+                )
                 partial_blocks = [
                     block
                     for block in partial_blocks
@@ -683,8 +690,6 @@ class ReActLoop:
                     self._sink.tool_finished(
                         tc, INTERRUPTED_RESULT, success=False, model=model
                     )
-                # 补提交完成：内容已进链，未提交投影失效（不再双重渲染）。
-                self._current_acc = None
             raise
 
         if content_blocks is None:

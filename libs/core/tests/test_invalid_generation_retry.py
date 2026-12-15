@@ -325,7 +325,11 @@ class TestInvalidGenerationRetry:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("call_ids", "reason"),
-        [([""], "empty tool_call_id"), (["t1", "t1"], "duplicate tool_call_id")],
+        [
+            ([""], "empty tool_call_id"),
+            (["t1", "t1"], "duplicate tool_call_id"),
+            (["t1", "", "t1"], "empty tool_call_id"),
+        ],
     )
     async def test_invalid_call_ids_fail_outside_generation_retry(
         self, call_ids, reason
