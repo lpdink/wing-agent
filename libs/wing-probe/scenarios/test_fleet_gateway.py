@@ -5,6 +5,7 @@ import base64
 import json
 import shlex
 import sys
+import time
 from collections.abc import AsyncIterator
 from copy import deepcopy
 from pathlib import Path
@@ -348,15 +349,52 @@ async def test_fleet_gateway(tmp_path: Path) -> None:
 
 
 _THROTTLED_ALIASES = ("dead-a", "dead-b", "dead-c")
+#: 等三台同时停在 ``offline`` 的轮询上界（秒）。得容得下一整个退避周期：退避
+#: 生效后每台 3 s 才重探一次，而一次探测在慢机器上可以占满
+#: ``connect_timeout_seconds=2``（探测期间主机状态是 ``connecting``）。
+_OFFLINE_DEADLINE = 10.0
+
+
+async def _wait_hosts_offline(
+    client: httpx.AsyncClient, aliases: tuple[str, ...], *, within: float
+) -> None:
+    """有界轮询 ``/api/fleet/hosts`` 直到这些 alias 同时停在 ``offline``。
+
+    守门意图是「三台最终都进 offline」，单点采样守不住它：采样点可能正好落在
+    某台的探测窗里（见 ``test_fleet_backoff_throttles_hosts_that_keep_failing``
+    的时间窗说明），那时读到的是 ``connecting``。
+    """
+    deadline = time.monotonic() + within
+    statuses: dict[str, str] = {}
+    while True:
+        hosts = (await client.get("/api/fleet/hosts")).json()["hosts"]
+        statuses = {
+            host["alias"]: host["status"] for host in hosts if host["alias"] in aliases
+        }
+        if statuses == dict.fromkeys(aliases, "offline"):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"hosts did not settle offline within {within:.0f}s: {statuses}"
+            )
+        await asyncio.sleep(0.05)
 
 
 @pytest.mark.asyncio
 async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -> None:
     """一台长期连不上的主机不能每个探活间隔重试一次。
 
-    探活间隔压到 0.1 s，让「退避被 interval 压回」在 4 s 窗口里显形：退避不生效时
-    ``delay = min(2**f, 60, interval) = interval``，每台要探 30 次左右；退避生效后
-    连续失败 6 次把上限抬到 ``30 × interval``，每台 ≤ 12 次（实测 7 次）。
+    探活间隔压到 0.1 s，让「退避被 interval 压回」在 4 s 计数窗里显形：退避不生效时
+    ``delay = min(2**f, 60, interval) = interval``，每台在窗里要探二三十次
+    （把 ``_backoff_delay`` 换成恒返 ``interval`` 的破坏态实测 window = 84），越过
+    ``12 × 3 = 36`` 的上界就是这条断言判红的地方；退避生效后连续失败 6 次把上限抬到
+    ``30 × interval = 3 s``，每台 4 s 里只探 7 次（实测 window = 21）。
+
+    「三台最终 offline」用有界轮询等静默点，不单点采样：第 8 次探测最早在第一台首次
+    探测后 3.6 s 发起（6 次 0.1 s 退避 + 3 s 长退避）再加每次探测的固定开销，本地实测
+    ~3.80 s（早于采样点，读到 offline）；开销一旦涨到 0.4 s 上下，探测窗就罩住 4 s
+    采样点，而探测期间状态是 ``connecting``（``_watch`` 开隧道前就写入）——慢机器上
+    单点采样必撞这一下。
     """
     launcher = _gateway_launcher(tmp_path)
     attempts = 0
@@ -401,16 +439,15 @@ async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -
                 settled = attempts
                 await asyncio.sleep(4)
                 window = attempts - settled
-                # 结构性判据（不是「慢一点」）：每台最多 12 次，但也不能一次都不探
+                # 结构性判据（不是「慢一点」）：每台最多 12 次，但也不能一次都不探。
+                # 退避坏掉时 window 冲到 84 台次（实测），这里照样红。
                 assert (
                     len(_THROTTLED_ALIASES) <= window <= 12 * len(_THROTTLED_ALIASES)
                 ), (window, attempts)
-                hosts = (await client.get("/api/fleet/hosts")).json()["hosts"]
-                assert {
-                    host["alias"]: host["status"]
-                    for host in hosts
-                    if host["alias"] in _THROTTLED_ALIASES
-                } == dict.fromkeys(_THROTTLED_ALIASES, "offline")
+                # 状态断言等静默点，理由见 docstring：单点采样会撞上第 8 次探测。
+                await _wait_hosts_offline(
+                    client, _THROTTLED_ALIASES, within=_OFFLINE_DEADLINE
+                )
     finally:
         backend.close()
         await backend.wait_closed()
