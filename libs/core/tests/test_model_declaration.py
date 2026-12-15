@@ -221,6 +221,7 @@ class TestImagesConfig:
         provider = _provider(models=[{"name": "m"}])
         assert _config(provider).images == ImagesConfig(
             max_bytes=4_718_592,
+            max_edge=8000,
             max_images=-1,
             count_quantum=8,
             request_budget_bytes=37_748_736,
@@ -246,6 +247,7 @@ class TestImagesConfig:
         "field",
         [
             "max_bytes",
+            "max_edge",
             "count_quantum",
             "request_budget_bytes",
             "evict_quantum_bytes",
