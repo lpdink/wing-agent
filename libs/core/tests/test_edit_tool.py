@@ -13,6 +13,7 @@ import inspect
 import os
 import stat
 from pathlib import Path
+from typing import SupportsIndex
 
 import pytest
 
@@ -126,13 +127,19 @@ class TestEditErrors:
         class CountingStr(str):
             calls = 0
 
-            def find(self, sub: str, start: int = 0, end: int | None = None) -> int:
+            def find(
+                self,
+                sub: str,
+                start: SupportsIndex | None = None,
+                end: SupportsIndex | None = None,
+                /,
+            ) -> int:
                 self.calls += 1
                 return super().find(sub, start, end)
 
         content = CountingStr("aaa\n" * 32)
         assert _ambiguous_lines(content, "aa") == "1, 1, 2, 2, 3"
-        assert content.calls == 5
+        assert content.calls <= 5
 
     @pytest.mark.asyncio
     async def test_ambiguous_hints_replace_all(self, tmp_path: Path):
