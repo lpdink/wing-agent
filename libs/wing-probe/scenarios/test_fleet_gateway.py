@@ -65,8 +65,10 @@ class _Hub(_FleetEnv):
             root,
             launcher,
             ssh_config=(
-                "Host working\n HostName dev.test\n User builder\n"
+                "Host working\n HostName dev.test\n"
                 "Host dead\n HostName dead.test\n"
+                "Host user-only\n User ignored\n"
+                "Match originalhost working\n User builder\n"
             ),
             fleet={
                 "enabled": True,
@@ -490,10 +492,16 @@ async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
             None,
         )
         assert dead["error"] and isinstance(dead["last_probe"], float)
+        listed = await client.get("/api/fleet/hosts")
+        assert listed.status_code == 200, listed.text
         assert [
-            host["alias"]
-            for host in (await client.get("/api/fleet/hosts")).json()["hosts"]
-        ] == ["local", "dead", "working"]
+            (host["alias"], host["hostname"], host["user"])
+            for host in listed.json()["hosts"]
+        ] == [
+            ("local", None, None),
+            ("dead", "dead.test", None),
+            ("working", "dev.test", "builder"),
+        ]
         async with httpx.AsyncClient(base_url=hub.gateway_url, trust_env=False) as anon:
             assert (await anon.get("/api/health")).status_code == 200
             for path in (

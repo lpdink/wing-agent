@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -17,6 +18,7 @@ from wing.config.document import (
     restart_required_paths,
     secret_states,
 )
+from wing.gateway.fleet import ssh_config
 from wing.gateway.fleet import supervisor as supervisor_module
 from wing.gateway.fleet import transport
 from wing.gateway.fleet.ssh_config import HostSpec, discover_hosts
@@ -84,6 +86,87 @@ def test_ssh_environment_include_and_static_match(tmp_path, monkeypatch):
         ("original", "original.example", "common"),
     ]
     assert not marker.exists()
+
+
+def test_ssh_discovery_keeps_literal_host_and_match_order(tmp_path):
+    config = tmp_path / "config"
+    config.write_text(
+        "Host *\n User first\n"
+        "Host DEV\n HostName %h.example\n"
+        "Host other\n User hidden\n"
+        "Match originalhost DEV\n User second\n"
+        "Host dev\n User last\n"
+    )
+    options = [
+        ("user", ["first"]),
+        ("hostname", ["%h.example"]),
+        ("user", ["second"]),
+        ("user", ["last"]),
+    ]
+    revision = hashlib.sha256(repr(options).encode()).hexdigest()
+    assert discover_hosts(config, FleetConfig()) == [
+        HostSpec("DEV", "DEV.example", "first", 32523, ssh_revision=revision),
+        HostSpec("dev", "dev.example", "first", 32523, ssh_revision=revision),
+    ]
+
+
+def test_ssh_discovery_keeps_conditional_include_order_and_ignores_cycles(tmp_path):
+    config = tmp_path / "config"
+    config.write_text(
+        "Host chosen\n User parent-first\n Include active\n User parent-last\n"
+        "Host unrelated\n Include skipped\n"
+        'Match exec "false"\n Include dynamic\n'
+        "Host skipped dynamic unrelated\n"
+    )
+    (tmp_path / "active").write_text(
+        "User child-first\n Host ignored\n User hidden\n"
+        "Match originalhost chosen\n Include config\n"
+        "HostName %h.child\n User child-last\n"
+    )
+    (tmp_path / "skipped").write_text(
+        "Host chosen skipped\n HostName skipped.example\n"
+    )
+    (tmp_path / "dynamic").write_text(
+        "Host chosen dynamic\n HostName dynamic.example\n"
+    )
+    options = [
+        ("user", ["parent-first"]),
+        ("user", ["child-first"]),
+        ("hostname", ["%h.child"]),
+        ("user", ["child-last"]),
+        ("user", ["parent-last"]),
+        ("match", ["exec", "false"]),
+        ("hostname", ["dynamic.example"]),
+    ]
+    revision = hashlib.sha256(repr(options).encode()).hexdigest()
+    assert discover_hosts(config, FleetConfig()) == [
+        HostSpec(
+            "chosen", "chosen.child", "parent-first", 32523, ssh_revision=revision
+        ),
+    ]
+
+
+def test_ssh_discovery_bounds_literal_host_matching(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    aliases = [f"dev{i:03d}" for i in range(100)]
+    config.write_text(
+        "".join(f"Host {alias}\n HostName %h.example\n" for alias in aliases)
+        + "Host *\n User builder\n"
+    )
+    matches_host = ssh_config._matches_host
+    calls = 0
+
+    def count_matches(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return matches_host(*args, **kwargs)
+
+    monkeypatch.setattr(ssh_config, "_matches_host", count_matches)
+    assert [
+        (host.alias, host.hostname, host.user)
+        for host in discover_hosts(config, FleetConfig())
+    ] == [(alias, f"{alias}.example", "builder") for alias in aliases]
+    assert calls <= 3 * len(aliases)
 
 
 def test_fleet_settings_map_value_paths():

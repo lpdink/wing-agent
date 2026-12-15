@@ -8,8 +8,10 @@ import hashlib
 import os
 import re
 import shlex
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from heapq import merge
 from pathlib import Path
 
 from wing.common.logger import log
@@ -37,21 +39,38 @@ class HostSpec:
 class _Directive:
     name: str
     args: list[str]
-    includes: list[list[_Directive]] = field(default_factory=list)
+    includes: list[_Directives] = field(default_factory=list)
 
 
-def _read(path: Path, root: Path, parents: tuple[Path, ...]) -> list[_Directive]:
+@dataclass
+class _Directives:
+    all: list[_Directive] = field(default_factory=list)
+    common: list[int] = field(default_factory=list)
+    exact: dict[str, list[int]] = field(default_factory=dict)
+
+    def for_alias(self, alias: str) -> Iterable[_Directive]:
+        if not self.exact:
+            return self.all
+        exact = self.exact.get(alias.lower(), ())
+        positions = (
+            merge(self.common, exact) if self.common and exact else self.common or exact
+        )
+        return (self.all[position] for position in positions)
+
+
+def _read(path: Path, root: Path, parents: tuple[Path, ...]) -> _Directives:
+    directives = _Directives()
     try:
         path = path.resolve()
         if path in parents or len(parents) > 16:
-            return []
+            return directives
         text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, RuntimeError) as exc:
         if not isinstance(exc, FileNotFoundError):
             log.warning(f"Could not read SSH config {path}: {exc}")
-        return []
+        return directives
 
-    directives = []
+    positions = directives.common
     for line in text.splitlines():
         match = _DIRECTIVE.fullmatch(line)
         if match is None:
@@ -62,7 +81,16 @@ def _read(path: Path, root: Path, parents: tuple[Path, ...]) -> list[_Directive]
         except ValueError:
             continue
         directive = _Directive(name.lower(), args)
-        if directive.name == "include":
+        # Host and Match recompute activation from the enclosing file's state.
+        if directive.name in {"host", "match"}:
+            positions = directives.common
+            if (
+                directive.name == "host"
+                and len(args) == 1
+                and _ALIAS.fullmatch(args[0])
+            ):
+                positions = directives.exact.setdefault(args[0].lower(), [])
+        elif directive.name == "include":
             for pattern in args:
                 try:
                     expanded = _ENV.sub(lambda m: os.environ[m[1]], pattern)
@@ -74,13 +102,14 @@ def _read(path: Path, root: Path, parents: tuple[Path, ...]) -> list[_Directive]
                     directive.includes.append(
                         _read(Path(included), root, (*parents, path))
                     )
-        directives.append(directive)
+        positions.append(len(directives.all))
+        directives.all.append(directive)
     return directives
 
 
-def _aliases(directives: list[_Directive]) -> set[str]:
+def _aliases(directives: _Directives) -> set[str]:
     aliases: set[str] = set()
-    for directive in directives:
+    for directive in directives.all:
         if directive.name == "host":
             aliases.update(
                 alias
@@ -152,10 +181,10 @@ class _Effective:
     options: list[tuple[str, list[str]]] = field(default_factory=list)
 
     def read(
-        self, directives: list[_Directive], alias: str, enclosing: bool | None = True
+        self, directives: _Directives, alias: str, enclosing: bool | None = True
     ) -> None:
         active = enclosing
-        for directive in directives:
+        for directive in directives.for_alias(alias):
             name, args = directive.name, directive.args
             if name == "host":
                 active = enclosing if _matches_host(alias, args) else False
