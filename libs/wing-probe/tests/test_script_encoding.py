@@ -336,6 +336,46 @@ def test_explicit_call_id_wins() -> None:
     )
 
 
+def test_omit_id_drops_the_wire_field() -> None:
+    """``omit_id``：两条路径的 wire 上都没有 ``id``（"上游漏字段"的形态）。"""
+    turn = Turn.of(text="完成", tool_calls=[ToolCall("Bash", {"command": "ls"})])
+    payload = completion_response(
+        turn, turn_index=1, model=MODEL, completion_id=COMPLETION_ID, created=CREATED
+    )
+    assert payload["choices"][0]["message"]["tool_calls"][0]["id"] == "call_1_0"
+
+    omitted = Turn.of(
+        text="完成", tool_calls=[ToolCall("Bash", {"command": "ls"}, omit_id=True)]
+    )
+    payload = completion_response(
+        omitted, turn_index=1, model=MODEL, completion_id=COMPLETION_ID, created=CREATED
+    )
+    assert payload["choices"][0]["message"]["tool_calls"] == [
+        {
+            "type": "function",
+            "function": {"name": "Bash", "arguments": json.dumps({"command": "ls"})},
+        }
+    ]
+    frames = stream_frames(
+        omitted, turn_index=1, model=MODEL, completion_id=COMPLETION_ID, created=CREATED
+    )
+    entries = [
+        frame.data["choices"][0]["delta"]["tool_calls"][0]
+        for frame in frames
+        if frame.data is not None
+        and frame.data["choices"]
+        and "tool_calls" in frame.data["choices"][0].get("delta", {})
+    ]
+    (entry,) = entries
+    assert "id" not in entry
+    assert entry["function"]["name"] == "Bash"
+
+
+def test_omit_id_and_explicit_id_are_mutually_exclusive() -> None:
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ToolCall("Bash", {}, id="call_fixed", omit_id=True)
+
+
 def test_split_text() -> None:
     assert split_text(None, 2) == []
     assert split_text("", 2) == []

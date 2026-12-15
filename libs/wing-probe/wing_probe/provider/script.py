@@ -97,16 +97,21 @@ class ToolCall:
       多个 ``function.arguments`` 增量帧，拼接仍等于完整参数（非流式恒为
       完整参数，切断只影响流式分帧）；
     - ``id``: 显式 call id；缺省按剧本位置生成（见 ``resolve_call_id``）。
+    - ``omit_id``: wire 上**不带** ``id`` 字段——"上游漏字段"的形态（部分 OpenAI
+      兼容网关的非流式响应如此）。与 ``id`` 互斥（一个指定值、一个要它不在）。
     """
 
     name: str
     arguments: dict[str, Any] | str
     id: str | None = None
     cut: int | Sequence[int] | None = None
+    omit_id: bool = False
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("ToolCall.name must not be empty")
+        if self.omit_id and self.id is not None:
+            raise ValueError("ToolCall.omit_id and ToolCall.id are mutually exclusive")
         points = self.cut_points
         if not points:
             return

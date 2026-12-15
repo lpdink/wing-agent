@@ -476,6 +476,53 @@ class TestStreamPerIndexAndErrors:
         assert blocks[1].input == {"path": "/a"}  # ty: ignore[missing-union-attribute]
 
     @pytest.mark.asyncio
+    async def test_tool_use_block_without_an_id_yields_no_block_and_no_call(
+        self, wing_warnings
+    ):
+        """`tool_use` 的 `id` 缺失 / 显式 null → 流不抛，且既不建块也不产出调用。
+
+        没有 `id` 的调用无法与 `tool_result` 配对（`_on_block_stop` 按 `not call.id`
+        跳过，与 OpenAI 流式同形）。块也不能留在权威块数组里——`Message.tool_calls`
+        由块派生，会把它当成一次参数为空的真实调用执行并落链（回放带 `id: ""`）。
+        本轮因此变成「无内容、无调用」，交给既有的无效轮判据；丢弃动作留一行 WARNING
+        （模型发起的调用无声消失是最坏的形态）。
+        """
+        events = [
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": None,
+                    "name": "Bash",
+                },
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"cmd":"ls"}'},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_stop"},
+        ]
+        p = _make_anthropic()
+        await p._client.aclose()
+        p._client = _FakeClient(anthropic_sse(events))  # ty: ignore[invalid-assignment]
+
+        calls: list[ToolCall] = []
+        blocks = None
+        async for chunk in p._generate_stream(body={}, model="claude"):
+            calls.extend(chunk.tool_calls or [])
+            if chunk.content_blocks is not None:
+                blocks = chunk.content_blocks
+
+        assert calls == []
+        assert blocks == []
+        assert Message(role="assistant", content_blocks=blocks).tool_calls is None
+        (warning,) = [m for m in wing_warnings if "without an id" in m]
+        assert "Bash" in warning, warning
+
+    @pytest.mark.asyncio
     async def test_malformed_tool_input_sets_input_error_not_raises(self):
         """tool input JSON 非法 → 流正常完成，块带 input_error、
         ToolCall 带 arguments_error（与 OpenAI 路径同构，MUST NOT 抛异常）。"""
