@@ -1270,6 +1270,14 @@ mod tests {
             .subscribe_live_kinds("s1", "ws-1", &["turn_result"])
             .await
             .unwrap();
+        // A multi-element whitelist (`wing wait` asks for `turn_result` + `ask`:
+        // the turn closed, or the turn cannot close). Same shape, one more entry
+        // — the assertion above pins "what it is given is what it sends", this
+        // one pins that the list itself is not reordered or truncated.
+        client
+            .subscribe_live_kinds("s1", "ws-1", &["turn_result", "ask"])
+            .await
+            .unwrap();
         client.unsubscribe("s1", "ws-1").await.unwrap();
         client.shutdown().await.unwrap();
         assert!(matches!(
@@ -1283,7 +1291,7 @@ mod tests {
         ));
 
         let requests = server.recorded();
-        for (request, (path, body)) in requests[..4].iter().zip([
+        for (request, (path, body)) in requests[..5].iter().zip([
             ("/api/session/subscribe", r#"{"session_id":"s1"}"#),
             (
                 "/api/session/subscribe",
@@ -1295,6 +1303,10 @@ mod tests {
             (
                 "/api/session/subscribe",
                 r#"{"session_id":"s1","replay":false,"kinds":["turn_result"]}"#,
+            ),
+            (
+                "/api/session/subscribe",
+                r#"{"session_id":"s1","replay":false,"kinds":["turn_result","ask"]}"#,
             ),
             ("/api/session/unsubscribe", r#"{"session_id":"s1"}"#),
         ]) {

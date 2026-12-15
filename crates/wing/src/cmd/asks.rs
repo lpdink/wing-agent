@@ -217,7 +217,7 @@ async fn next_event(gateway: &mut GatewayClient, timeout: Duration) -> Result<Op
 /// exists to report. Silently dropping it would answer "no pending asks" —
 /// with exit 0 — for a session that is blocked on one, so the drift fails the
 /// command instead.
-fn collect_asks(events: Vec<serde_json::Value>) -> Result<Vec<PendingAsk>> {
+pub(crate) fn collect_asks(events: Vec<serde_json::Value>) -> Result<Vec<PendingAsk>> {
     let mut asks = Vec::new();
     for value in events {
         match serde_json::from_value::<WingEvent>(value.clone()) {
@@ -243,7 +243,7 @@ fn collect_asks(events: Vec<serde_json::Value>) -> Result<Vec<PendingAsk>> {
 /// An `ask_settled` record (answered / cancelled / expired / interrupted) is the
 /// **history** of an ask round — reporting it here would hand out a
 /// `tool_call_id` that resolves no waiter.
-fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
+pub(crate) fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
     match event {
         WingEvent::Ask {
             tool_call_id,
@@ -258,7 +258,7 @@ fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
 }
 
 /// The wire spelling of a status (`"waiting"`, …) — one definition, the enum's.
-fn status_str(status: SessionStatus) -> String {
+pub(crate) fn status_str(status: SessionStatus) -> String {
     serde_json::to_value(status)
         .ok()
         .and_then(|value| value.as_str().map(str::to_string))
