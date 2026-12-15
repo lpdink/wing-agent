@@ -182,11 +182,17 @@ class HistoryMessage(TypedDict):
 class Message(ChainNode):
     """一条会话消息（链节点）。
 
-    **入链即只读**：链 append-only，已入链的消息不在原地改写（内容 / 角色 / 媒体
-    一律不改）；改写语义必须产生**新对象 + 新 uuid**（rewind / fork 重映射 / 压缩
-    换入都是如此）。缓存探针的 history 段记忆（`schema.cache.SegmentMemo`）按
-    `(协议, uuid:role)` 记住段摘要，这条不变量是它的前提——破坏它会让账本读到陈旧的
-    段 sha。`model_config` 不是 `frozen`：今天是约定，不是编译器保证。
+    **入链后 wire 字段只读**：链 append-only，已入链的消息不原地改写
+    `role / content / content_blocks / reasoning_content / tool_calls / media /
+    tool_call_id / origin_session_id`；**取值不同的副本必须换 uuid**（rewind /
+    fork 重映射 / 压缩换入都产生新 uuid）。审计字段 `ts / parent_uuid /
+    usage_boundary_uuid` 入链后确实会原地更新——它们不进 wire，不受这条约束。
+
+    缓存探针的 history 段记忆（`schema.cache.SegmentMemo`）按 `(协议, uuid:role)`
+    记住段摘要，「同 uuid ⇔ 同一种 wire」是它的前提。已知的「新对象 + 同 uuid」
+    例外只有 `context.compaction._for_summary` 的媒体剥离投影副本（只在压缩请求里
+    出现，而带媒体的原消息永不查表）。`model_config` 不是 `frozen`：今天是约定，
+    不是编译器保证。
     """
 
     role: Literal["system", "user", "assistant", "tool"]

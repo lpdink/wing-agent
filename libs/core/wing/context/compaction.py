@@ -86,6 +86,13 @@ def _for_summary(message: Message) -> Message:
     原链消息（含 uuid / media）零改动。``content`` 为空且有 media 的消息
     （user 贴图；正常链路 tool 消息恒有文本）重建为等价消息：正文换成短标记、
     保留 role、tool_call_id 与发送方元数据。
+
+    **媒体剥离副本保留原 uuid**——这是 history 段记忆的已知例外（见 `Message` 的
+    类 docstring）：它进表的是「无媒体投影」那一版的摘要，而带媒体的原消息永不
+    查表（`ModelProvider._history_part` 的 `not message.media`），所以主窗口读不到
+    它（回归测试：`test_history_segment_memo.py` 的
+    `test_summary_copy_does_not_poison_the_main_window`）。**新的同 uuid 变体若改了
+    wire，必须换 uuid**。
     """
     if not message.media:
         return message

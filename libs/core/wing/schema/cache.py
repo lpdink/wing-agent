@@ -8,6 +8,9 @@
 **唯一的进程级状态是 `history_segments`**（history 段摘要的有界 LRU 记忆，见 `SegmentMemo`）：
 段摘要在同协议内是「入链即常量」，每轮重算整段历史（`canonical_json` + `sha256` × 窗口里每条
 消息）曾是请求体构造的 82%。它不改任何契约——只是别处算过的同一个 `CachePart` 不再算第二遍。
+清表由 `clear()` 负责：生产路径**不需要**清（键里带消息 uuid，进程内不复用）；测试隔离在
+`libs/core/tests/conftest.py` 的 autouse fixture 里做（只覆盖那一套单测；`libs/wing-probe`
+的场景跑在独立网关进程里，各自一份新表）。
 
 **探针只观察不改写**：`CacheProbe` 由 caller 每次调用新建并挂到
 `RequestOptions.cache_probe`；`None` 表示探针关闭（provider 一个分段都不算）。
@@ -163,11 +166,16 @@ class SegmentMemo:
       `update_state` → `set_model` 对协议没有任何限制）。协议取自 `ModelProvider.protocol`。
     - **label**：`history:<uuid>:<role>`（账本契约，取值不因这层记忆改动）。
 
-    只服务**无媒体**且 `uuid` 非空的 history 段：链 append-only、链上的 `Message` 不在原地
-    修改（入链即只读，见 `Message`）、同协议内无媒体消息的 wire 只由消息自身字段决定 ——
-    段的 `(sha, chars)` 在消息入链之后是常量，没有理由每轮重算。
+    只服务**无媒体**且 `uuid` 非空的 history 段：链 append-only、链上的 `Message` 的
+    wire 字段不在原地改写（见 `Message`）、同协议内无媒体消息的 wire 只由消息自身字段
+    决定 —— 段的 `(sha, chars)` 在消息入链之后是常量，没有理由每轮重算。
+
+    **键的前提：同一个 `(协议, uuid, role)` 只对应一种 wire**。已知例外只有
+    `context.compaction._for_summary` 的媒体剥离副本（见 `Message` 的类 docstring）。
 
     有界（`limit` 条，LRU 淘汰，淘汰即重算）；**不持有消息对象**，不延长任何对象寿命。
+    `limit` 是**整个进程**一份（跨协议、跨会话共享）：350 条/会话 ≈ 23 个并行长会话的
+    窗口，再多就会在会话之间互逐、退回全量重算——不会比没有这层记忆更差。
     锁：模块级可变单例一旦将来被挪进 `to_thread` / 线程池，LRU 的 `move_to_end` + `popitem`
     两步竞态就会露头——整段查改都在锁内（350 次 `get` 的加锁成本 ≈ 0.03 ms）。
     """

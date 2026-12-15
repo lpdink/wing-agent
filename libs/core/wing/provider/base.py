@@ -402,9 +402,14 @@ class ModelProvider(ABC):
         """history 段的探针分段：无媒体 + uuid 非空时按 `(协议, label)` 记忆，否则现算。
 
         键的两维（协议 + label）都只在这里组装——调用方拿不到「忘带协议」的写法；
-        `probe_part` 仍是**唯一**算的地方。记忆的前提是「段摘要在同协议内是入链常量」：
-        链 append-only、链上的 `Message` 不在原地修改（见 `Message`），同协议内无媒体
-        消息的 wire 只由消息自身字段决定。
+        `probe_part` 仍是**唯一**算的地方。
+
+        **键的前提：同一个 `(协议, uuid, role)` 只对应一种 wire**（见 `Message` 的类
+        docstring：wire 字段入链后只读、取值不同的副本必须换 uuid）。今天仓库里唯一
+        「新对象 + 同 uuid」的路径是 `context.compaction._for_summary` 的媒体剥离投影
+        ——它只在压缩请求里出现，进表的是无媒体投影那一版，而带媒体的原消息永不查表
+        （下面的 `not message.media`），两者不会互相读到。**同 uuid 的新 wire 变体
+        必须换 uuid**，否则这里会静默返回陈旧 sha。
 
         不能记的两条：**有媒体**（媒体投影随 `image_delivery` / 保留预算变）；
         **uuid 缺失**（`history:-:<role>` 会撞名）。

@@ -21,6 +21,7 @@ from uuid import uuid4
 import pytest
 
 from wing.config import ModelSpec, ProviderConfig
+from wing.context.compaction import _for_summary
 from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.base import RequestOptions
 from wing.provider.openai.provider import OpenAICompatProvider
@@ -319,10 +320,15 @@ class TestCrossProtocol:
 
         assert second_history == fresh_history  # 跨协议命中 = 0，全是现算的
         assert len(first_history) == len(second_history) == 6
-        # label 撞名是真的（6/6），(label, sha) 相同是假的（0/6）
+        # 夹具前提：这两条协议的 wire 对同一条消息**不得重合**（重合 = 这个夹具
+        # 证明不了跨协议不会串，需要换消息而不是改断言）。
         assert [p.label for p in first_history] == [p.label for p in second_history]
-        assert [p.sha for p in first_history] != [p.sha for p in second_history]
-        assert not [a for a, b in zip(first_history, second_history) if a.sha == b.sha]
+        assert not [
+            a for a, b in zip(first_history, second_history) if a.sha == b.sha
+        ], (
+            "夹具里两个协议产出的 sha 有重合——跨协议碰撞这条断言失去意义",
+            list(zip(first_history, second_history)),
+        )
 
     @pytest.mark.asyncio
     async def test_same_protocol_hits_are_byte_identical(self):
@@ -371,3 +377,44 @@ class TestNoneNotMemoized:
         assert target not in [p.label for p in first.segments]
         assert target in [p.label for p in second.segments]
         assert attempts.count(target) == 2  # 第二次照样重试，没有被 None 钉住
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. 压缩投影副本（新对象 + 同 uuid）不污染主窗口
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestCompactionProjectionCopy:
+    @pytest.mark.asyncio
+    async def test_summary_copy_does_not_poison_the_main_window(self):
+        """`_for_summary` 的媒体剥离副本进表，主窗口照样现算（读不到它）。
+
+        这是记忆键的**已知例外**：`context.compaction._for_summary` 造出的副本是
+        「新对象 + 同 uuid」、wire 变了（媒体引用被剥掉）。今天两者不会互相读到——
+        主窗口那条带媒体（`not message.media` → 永不查表），副本只在压缩请求里出现。
+        本用例把这条巧合钉成契约：改成「带媒体也查表」「副本换 uuid」都会在这里说话。
+        """
+        ref = MediaRef(id="b" * 64, mime="image/png", bytes=16, width=1, height=1)
+        original = Message(role="user", content="look", media=[ref], uuid=str(uuid4()))
+        copy = _for_summary(original)
+        assert (
+            copy is not original and copy.uuid == original.uuid and copy.media is None
+        )
+
+        _, main_first = await probe_build("openai", [original])
+        _, summary = await probe_build("openai", [copy])  # 无媒体 → 写进 memo 那一格
+        _, main_second = await probe_build("openai", [original])
+
+        assert history_parts(main_second) == history_parts(main_first), (
+            "主窗口第二次构建必须还是自己的（带媒体）摘要，不是副本那一版"
+        )
+        assert history_parts(summary)[0].label == history_parts(main_first)[0].label, (
+            "两者的段 label 相同（同一个 uuid）",
+            history_parts(summary),
+            history_parts(main_first),
+        )
+        assert history_parts(summary)[0].sha != history_parts(main_first)[0].sha, (
+            "媒体剥离改了 wire：副本的摘要与主窗口那段本来就不同",
+            history_parts(summary),
+            history_parts(main_first),
+        )
