@@ -775,6 +775,8 @@ fn ungrouped_arguments_match_explicitly_grouped_tokens() {
         (r"x^\sqrt[3]12", r"x^{\sqrt[3]{1}}2"),
         (r"x^\sqrt[3]  .5", r"x^{\sqrt[3]{.}}5"),
         (r"\frac\sqrt[3]12", r"\frac{\sqrt[3]{1}}{2}"),
+        (r"\sqrt[3] {12}", r"\sqrt[3]{12}"),
+        ("\\sqrt[3]\n{12}", r"\sqrt[3]{12}"),
     ] {
         assert_same_rendering(shorthand, grouped);
     }
@@ -856,6 +858,7 @@ fn ungrouped_arguments_respect_existing_rendering_limits() {
         assert!(!exceeded, "{src}");
         assert_eq!(consumed, src.chars().count(), "{src}");
     }
+    // MAX_PARSE_DEPTH is 96, including the outer sequence and innermost atom.
     assert!(render_block(&(r"\sqrt ".repeat(94) + "12")).is_some());
     assert!(render_block(&(r"\sqrt ".repeat(95) + "12")).is_none());
 
@@ -879,6 +882,7 @@ fn ungrouped_arguments_respect_existing_rendering_limits() {
 
 #[test]
 fn missing_script_arguments_keep_environment_separators() {
+    // The baseline renders a blank script row above the two matrix rows.
     let matrix = render_display(r"\begin{matrix}x^  \\y\end{matrix}", 80).unwrap();
     assert_eq!(matrix.lines(), ["", "x", "y"]);
 

@@ -157,6 +157,7 @@ fn strip_preamble(
             Ok((body[next..].to_vec(), cols))
         }
         EnvKind::AlignPairs if takes_count_arg(name) => {
+            // Normalization can wrap a first-cell indexed root in braces.
             if let Some((count, next)) = brace_arg(body, i)
                 && count.trim().parse::<usize>().is_ok()
             {

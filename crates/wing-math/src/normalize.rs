@@ -424,12 +424,12 @@ fn rewrite_nth_root(chars: &[char], i: usize, end: usize) -> Option<(String, usi
     if index.contains('\\') {
         return None;
     }
-    let body_start = j + close + 1;
-    if let Some((body, next)) = brace_arg(chars, body_start) {
+    let start = j + close + 1;
+    let offset = chars[start..end].iter().position(|&c| c != ' ')?;
+    let arg = start + offset;
+    if let Some((body, next)) = brace_arg(chars, arg) {
         return Some((format!("{{}}^{{{index}}}\\sqrt{{{body}}}"), next));
     }
-    let offset = chars[body_start..end].iter().position(|&c| c != ' ')?;
-    let arg = body_start + offset;
     let ch = chars[arg];
     (ch.is_ascii_digit() || ch == '.').then(|| (format!("{{{{}}^{{{index}}}\\sqrt{ch}}}"), arg + 1))
 }
