@@ -81,7 +81,7 @@ struct SessionResult {
     result: String,
     num_messages: i64,
     /// Only the idle exits know when the outcome closed — `last_turn_end` is
-    /// echoed verbatim from `/api/session/info` (an opaque local naive ISO
+    /// echoed verbatim from `/api/session/status` (an opaque local naive ISO
     /// string) and omitted from the JSON when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_turn_end: Option<String>,
@@ -556,6 +556,19 @@ mod tests {
         ids.iter().map(|s| s.to_string()).collect()
     }
 
+    /// A row an idle exit records for a session that finished cleanly.
+    fn idle_row(sid: &str) -> SessionResult {
+        SessionResult {
+            session_id: sid.to_string(),
+            status: "idle".into(),
+            subtype: "success".into(),
+            is_error: false,
+            result: "done".into(),
+            num_messages: 3,
+            last_turn_end: None,
+        }
+    }
+
     /// The idle exits read the gateway's last-turn verdict instead of the
     /// `success` constant they used to write (an `error_during_execution`
     /// session reported success + exit 0).
@@ -729,6 +742,57 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].session_id, "s1");
+    }
+
+    /// A row an idle exit already recorded is not touched, and the pending half
+    /// still gets its timeout: one row per requested session, mixed verdicts.
+    #[test]
+    fn mark_timeouts_keeps_already_recorded_results() {
+        let mut pending = pending_of(&["s2"]);
+        let mut results = vec![idle_row("s1")];
+
+        mark_timeouts(&mut pending, &mut results, 2);
+
+        let mut ids: Vec<&str> = results.iter().map(|r| r.session_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["s1", "s2"], "one row per requested session");
+        let s1 = results.iter().find(|r| r.session_id == "s1").unwrap();
+        assert_eq!(s1.status, "idle", "a recorded verdict stays as recorded");
+        assert_eq!(s1.subtype, "success");
+        assert!(!s1.is_error);
+        let s2 = results.iter().find(|r| r.session_id == "s2").unwrap();
+        assert_eq!(s2.subtype, "timeout");
+    }
+
+    /// The state a `timeout_at` drop actually leaves behind: the sweep recorded
+    /// one session and was dropped mid-way through the next one. Every id is
+    /// still in exactly one of `pending` / `results`, so `mark_timeouts`
+    /// completes the output without losing or duplicating a row.
+    #[tokio::test]
+    async fn a_sweep_dropped_mid_way_leaves_every_session_accounted_for() {
+        let mut pending = pending_of(&["s1", "s2"]);
+        let mut results: Vec<SessionResult> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+
+        let _ = tokio::time::timeout_at(deadline, async {
+            // s1: the probe answered idle — compute then write, synchronously.
+            results.push(idle_row("s1"));
+            pending.remove("s1");
+            // s2: this probe never answers; the deadline drops it here.
+            std::future::pending::<()>().await;
+        })
+        .await;
+
+        // The drop left s1 recorded and s2 still pending — never both, never
+        // neither.
+        assert_eq!(pending, pending_of(&["s2"]));
+        assert_eq!(results.len(), 1);
+
+        mark_timeouts(&mut pending, &mut results, 2);
+
+        let mut ids: Vec<&str> = results.iter().map(|r| r.session_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["s1", "s2"], "one row per requested session");
     }
 
     /// `--timeout 0` is a budget that is already spent: the deadline is past
