@@ -500,6 +500,41 @@ async def test_stderr_is_tail_bounded(
     assert len(message) <= rg_module.STDERR_LIMIT + 64
 
 
+@pytest.mark.parametrize(
+    ("search", "tool", "stdout"),
+    [(grep_files, "grep", ""), (glob_files, "glob", "a.txt\n")],
+)
+@pytest.mark.asyncio
+async def test_rg_error_takes_priority_over_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, search, tool: str, stdout: str
+) -> None:
+    _install_fake_rg(
+        tmp_path,
+        monkeypatch,
+        {"op": "stdout", "text": stdout},
+        {"op": "stderr", "text": "rg: Permission denied\n"},
+        {"op": "exit", "code": 2},
+    )
+
+    with pytest.raises(ToolError, match=rf"^{tool}: error: rg: Permission denied$"):
+        await search("x", str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("search", "tool"), [(grep_files, "grep"), (glob_files, "glob")]
+)
+@pytest.mark.asyncio
+async def test_rg_error_without_stderr_reports_exit_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, search, tool: str
+) -> None:
+    _install_fake_rg(tmp_path, monkeypatch, {"op": "exit", "code": 7})
+
+    with pytest.raises(
+        ToolError, match=rf"^{tool}: error: ripgrep exited with status 7$"
+    ):
+        await search("x", str(tmp_path))
+
+
 @pytest.mark.asyncio
 async def test_error_before_truncation_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

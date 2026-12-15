@@ -42,7 +42,12 @@ async def glob_files(
 
     run = await run_rg(args, cwd=base)
 
-    if run.returncode not in (0, None) or not run.lines:
+    code = run.returncode
+    if code not in (0, 1, None):
+        diagnostic = run.stderr.strip() or f"ripgrep exited with status {code}"
+        raise ToolError(f"glob: error: {diagnostic}")
+
+    if code == 1 or not run.lines:
         return "glob: no matches found"
 
     try:

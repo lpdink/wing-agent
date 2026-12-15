@@ -176,6 +176,12 @@ async def test_grep_output_modes_and_ignore_rules(probe: Probe) -> None:
             tool_calls=[
                 ToolCall("Glob", {"pattern": "**/*.txt"}, id="glob_all"),
                 ToolCall("Glob", {"pattern": "*.nope"}, id="glob_none"),
+                ToolCall("Glob", {"pattern": "*.{txt,md"}, id="glob_bad_pattern"),
+                ToolCall(
+                    "Grep",
+                    {"pattern": "alpha", "glob": "*.{txt,md"},
+                    id="grep_bad_glob",
+                ),
                 ToolCall(
                     "Glob", {"pattern": "**/*.txt", "path": "nope"}, id="glob_no_dir"
                 ),
@@ -287,6 +293,16 @@ async def test_grep_output_modes_and_ignore_rules(probe: Probe) -> None:
     no_dir = _result(session, "glob_no_dir")
     assert no_dir.data["tool_success"] is False, no_dir.data
     assert no_dir.data["tool_result"] == "glob: nope: No such directory", no_dir.data
+
+    for call_id, prefix in (
+        ("glob_bad_pattern", "glob: error: "),
+        ("grep_bad_glob", "grep: error: "),
+    ):
+        failure = _result(session, call_id)
+        assert failure.data["tool_success"] is False, failure.data
+        message = str(failure.data["tool_result"])
+        assert message.startswith(prefix), failure.data
+        assert 0 < len(message.removeprefix(prefix).strip()) <= 64 * 1024, failure.data
 
     session.watch.assert_never("error")
 
