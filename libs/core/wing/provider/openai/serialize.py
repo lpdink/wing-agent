@@ -20,7 +20,6 @@ from wing.provider.media import (
     resolve_image_delivery,
 )
 from wing.schema import CachePart, MediaRef, Message
-from wing.schema.cache import history_label
 
 if TYPE_CHECKING:
     from wing.config import ProviderConfig
@@ -40,6 +39,12 @@ class _SerializeMixin:
 
     位置-only 的 `Callable`：`ModelProvider.probe_part` 的签名同样是位置-only
     （`label, obj, /`），两处必须一起改。
+    """
+
+    _history_part: Callable[[Message, dict], "CachePart | None"]
+    """由 ``ModelProvider`` 提供（history 段摘要 + 按 (协议, label) 记忆，见 base）。
+
+    同样是位置-only：`ModelProvider._history_part` 的签名带 `/`。
     """
 
     def _serialize_messages(
@@ -74,9 +79,7 @@ class _SerializeMixin:
             for message in messages:
                 wire = _with_attribution(message, message.to_openai())
                 if parts is not None and message.role != "system":
-                    part = self.probe_part(
-                        history_label(message.uuid, message.role), wire
-                    )
+                    part = self._history_part(message, wire)
                     if part is not None:
                         parts.append(part)
                 serialized.append(wire)
@@ -136,7 +139,7 @@ class _SerializeMixin:
                     else []
                 ) + extra
             if parts is not None and msg.role != "system":
-                part = self.probe_part(history_label(msg.uuid, msg.role), base)
+                part = self._history_part(msg, base)
                 if part is not None:
                     parts.append(part)
             out.append(base)

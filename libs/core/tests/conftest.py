@@ -122,6 +122,21 @@ def _isolate_provider_pool(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
 
 
+@pytest.fixture(autouse=True)
+def _isolate_history_segment_memo() -> Iterator[None]:
+    """每个测试清空缓存探针的 history 段记忆（进程级单例）。
+
+    段摘要按 ``(协议, uuid:role)`` 记：用例之间若复用同一个 uuid 表示「同一条
+    消息」，前一个用例写进 memo 的段会让后一个用例的第一次构建就命中。清空只让
+    结论现算——不改变任何断言的结果，只拿掉跨用例的喂料。
+    """
+    from wing.schema.cache import history_segments
+
+    history_segments.clear()
+    yield
+    history_segments.clear()
+
+
 @pytest.fixture()
 def install_provider() -> Callable[[ModelProvider], ModelProvider]:
     """把测试自建的 provider 实例登记进共享池（按 provider.name 替换懒建条目）。

@@ -3,8 +3,11 @@
 
 一次 LLM 请求的前缀被切成**有序具名段**；本模块只负责「段落 → 事实」的纯计算：段 label 的
 唯一声明处、确定性规范形、段落 hash、指纹，以及 provider 侧探针（`CacheProbe`）与归因结果
-（`CacheObservation`）的载体。这里不持有状态、不触碰 I/O——账本读写归
-`wing.context.cache_ledger`。
+（`CacheObservation`）的载体。这里不触碰 I/O——账本读写归 `wing.context.cache_ledger`。
+
+**唯一的进程级状态是 `history_segments`**（history 段摘要的有界 LRU 记忆，见 `SegmentMemo`）：
+段摘要在同协议内是「入链即常量」，每轮重算整段历史（`canonical_json` + `sha256` × 窗口里每条
+消息）曾是请求体构造的 82%。它不改任何契约——只是别处算过的同一个 `CachePart` 不再算第二遍。
 
 **探针只观察不改写**：`CacheProbe` 由 caller 每次调用新建并挂到
 `RequestOptions.cache_probe`；`None` 表示探针关闭（provider 一个分段都不算）。
@@ -14,8 +17,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 # ── 段 label（契约的唯一声明处）─────────────────────────────────────────────
@@ -142,6 +147,70 @@ class CachePart:
         """协议序列化段（tools / history / system:wire）：hash 与 chars 都取规范形。"""
         canonical = canonical_json(obj)
         return cls(label=label, sha=_sha_of(canonical), chars=len(canonical), src=src)
+
+
+# ── history 段记忆（模块唯一的进程级状态）─────────────────────────────────
+
+
+class SegmentMemo:
+    """history 段摘要的有界 LRU 记忆（`(协议, label) → CachePart`）。
+
+    **键的两维**：
+
+    - **序列化协议**：`history:<uuid>:<role>` 在 openai / anthropic 两个 serializer 里是
+      **同一个 label 字符串**，但同一条消息产出的 wire dict 完全不同（`sha` / `chars` 都
+      不同）。键里不带协议，跨协议就会命中陈旧摘要——而会话可以中途换协议（`/model` →
+      `update_state` → `set_model` 对协议没有任何限制）。协议取自 `ModelProvider.protocol`。
+    - **label**：`history:<uuid>:<role>`（账本契约，取值不因这层记忆改动）。
+
+    只服务**无媒体**且 `uuid` 非空的 history 段：链 append-only、链上的 `Message` 不在原地
+    修改（入链即只读，见 `Message`）、同协议内无媒体消息的 wire 只由消息自身字段决定 ——
+    段的 `(sha, chars)` 在消息入链之后是常量，没有理由每轮重算。
+
+    有界（`limit` 条，LRU 淘汰，淘汰即重算）；**不持有消息对象**，不延长任何对象寿命。
+    锁：模块级可变单例一旦将来被挪进 `to_thread` / 线程池，LRU 的 `move_to_end` + `popitem`
+    两步竞态就会露头——整段查改都在锁内（350 次 `get` 的加锁成本 ≈ 0.03 ms）。
+    """
+
+    __slots__ = ("_limit", "_lock", "_parts")
+
+    def __init__(self, limit: int = 8192) -> None:
+        self._limit = limit
+        self._lock = threading.Lock()
+        self._parts: OrderedDict[tuple[str, str], CachePart] = OrderedDict()
+
+    def get(self, protocol: str, label: str) -> CachePart | None:
+        key = (protocol, label)
+        with self._lock:
+            part = self._parts.get(key)
+            if part is not None:
+                self._parts.move_to_end(key)
+            return part
+
+    def put(self, protocol: str, label: str, part: CachePart) -> None:
+        key = (protocol, label)
+        with self._lock:
+            self._parts[key] = part
+            self._parts.move_to_end(key)
+            while len(self._parts) > self._limit:
+                self._parts.popitem(last=False)
+
+    def clear(self) -> None:
+        """清空整表（测试隔离用：进程级单例会被前后用例互相喂料）。"""
+        with self._lock:
+            self._parts.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._parts)
+
+
+history_segments = SegmentMemo(limit=8192)
+"""history 段摘要的进程级记忆。
+
+8,192 条上限（350 条/会话 ≈ 23 个会话的窗口，淘汰即重算）。跨会话共享不串：
+label 里带消息 uuid（全局唯一），键里还有协议。
+"""
 
 
 # ── 分叉与归因结果 ────────────────────────────────────────────────────────

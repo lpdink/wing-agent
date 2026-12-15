@@ -31,6 +31,7 @@ from wing.schema import (
     PendingCall,
     Tool,
 )
+from wing.schema.cache import history_label, history_segments
 
 if TYPE_CHECKING:
     from wing.config import ProviderConfig
@@ -394,6 +395,29 @@ class ModelProvider(ABC):
         except Exception as e:
             log.warning(f"Cache probe segment failed ({label}): {e}")
             return None
+
+    def _history_part(
+        self, message: Message, wire: dict[str, Any], /
+    ) -> "CachePart | None":
+        """history 段的探针分段：无媒体 + uuid 非空时按 `(协议, label)` 记忆，否则现算。
+
+        键的两维（协议 + label）都只在这里组装——调用方拿不到「忘带协议」的写法；
+        `probe_part` 仍是**唯一**算的地方。记忆的前提是「段摘要在同协议内是入链常量」：
+        链 append-only、链上的 `Message` 不在原地修改（见 `Message`），同协议内无媒体
+        消息的 wire 只由消息自身字段决定。
+
+        不能记的两条：**有媒体**（媒体投影随 `image_delivery` / 保留预算变）；
+        **uuid 缺失**（`history:-:<role>` 会撞名）。
+        """
+        memoizable = not message.media and bool(message.uuid)
+        label = history_label(message.uuid, message.role)
+        part = history_segments.get(self.protocol, label) if memoizable else None
+        if part is None:
+            part = self.probe_part(label, wire)
+            if part is not None and memoizable:
+                # None 不入表：否则一次瞬时失败会被钉成永久结论
+                history_segments.put(self.protocol, label, part)
+        return part
 
     def publish_cache_segments(
         self, options: "RequestOptions | None", segments: Sequence[CachePart]

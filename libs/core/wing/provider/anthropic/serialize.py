@@ -28,7 +28,6 @@ from wing.schema import (
     Tool,
     ToolUseBlock,
 )
-from wing.schema.cache import history_label
 
 if TYPE_CHECKING:
     from wing.config import ProviderConfig
@@ -49,6 +48,12 @@ class _SerializeMixin:
 
     位置-only 的 `Callable`：`ModelProvider.probe_part` 的签名同样是位置-only
     （`label, obj, /`），两处必须一起改。
+    """
+
+    _history_part: Callable[[Message, dict], "CachePart | None"]
+    """由 ``ModelProvider`` 提供（history 段摘要 + 按 (协议, label) 记忆，见 base）。
+
+    同样是位置-only：`ModelProvider._history_part` 的签名带 `/`。
     """
 
     def _serialize_messages(
@@ -140,7 +145,7 @@ class _SerializeMixin:
                 anthropic_msgs.append(wire)
                 # hash 在这一刻定型（合并 / cache_control 都还没动 wire）
                 if parts is not None:
-                    part = self.probe_part(history_label(msg.uuid, "assistant"), wire)
+                    part = self._history_part(msg, wire)
                     if part is not None:
                         parts.append(part)
 
@@ -173,7 +178,7 @@ class _SerializeMixin:
                 }
                 anthropic_msgs.append(wire)
                 if parts is not None:
-                    part = self.probe_part(history_label(msg.uuid, "tool"), wire)
+                    part = self._history_part(msg, wire)
                     if part is not None:
                         parts.append(part)
 
@@ -201,7 +206,7 @@ class _SerializeMixin:
                     wire = {"role": "user", "content": blocks}
                     anthropic_msgs.append(wire)
                     if parts is not None:
-                        part = self.probe_part(history_label(msg.uuid, "user"), wire)
+                        part = self._history_part(msg, wire)
                         if part is not None:
                             parts.append(part)
 

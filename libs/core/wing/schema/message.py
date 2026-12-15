@@ -180,6 +180,15 @@ class HistoryMessage(TypedDict):
 
 
 class Message(ChainNode):
+    """一条会话消息（链节点）。
+
+    **入链即只读**：链 append-only，已入链的消息不在原地改写（内容 / 角色 / 媒体
+    一律不改）；改写语义必须产生**新对象 + 新 uuid**（rewind / fork 重映射 / 压缩
+    换入都是如此）。缓存探针的 history 段记忆（`schema.cache.SegmentMemo`）按
+    `(协议, uuid:role)` 记住段摘要，这条不变量是它的前提——破坏它会让账本读到陈旧的
+    段 sha。`model_config` 不是 `frozen`：今天是约定，不是编译器保证。
+    """
+
     role: Literal["system", "user", "assistant", "tool"]
     ts: str | None = None
     """消息的历史时间戳。缺席即未知（不落盘）。"""
