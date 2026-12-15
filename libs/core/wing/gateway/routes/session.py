@@ -50,6 +50,7 @@ from wing.gateway.protocol import (
     SessionListResponse,
     SessionListSnapshot,
     SessionListSubscriptionRequest,
+    SessionStatusResponse,
     SubscribeRequest,
     TagSessionRequest,
     TagSessionResponse,
@@ -204,9 +205,17 @@ async def subscribe(
     if x_client_id not in server.clients:
         raise HTTPException(status_code=400, detail="client not connected")
     try:
-        server.runtime.subscribe(x_client_id, body.session_id, replay=body.replay)
+        server.runtime.subscribe(
+            x_client_id, body.session_id, replay=body.replay, kinds=body.kinds
+        )
     except LookupError:
         raise HTTPException(status_code=404, detail="session not found")
+    except InvalidInputError as e:
+        # kinds 里有不是 EVENT_TYPES 的名字——请求的输入问题 → 400，不静默当成
+        # 「这条订阅什么都收不到」。词表校验只有一处（`normalize_event_kinds`，
+        # `runtime.subscribe` 在加载会话之前调用它）；这里只做窄捕获：其它
+        # ValueError 是内部故障，不该被报成客户端的错。
+        raise HTTPException(status_code=400, detail=str(e))
     return OkResponse()
 
 
@@ -648,6 +657,30 @@ async def session_info(
     session_id: str = Query(..., description="目标 session ID"),
 ) -> SessionInfoResponse:
     return build_session_info(require_session(get_server(request), session_id))
+
+
+@router.get(
+    "/api/session/status",
+    response_model=SessionStatusResponse,
+    summary="获取 session 运行状态（轻量：仅 status + 最近收口轮次）",
+)
+async def session_status(
+    request: Request,
+    session_id: str = Query(..., description="目标 session ID"),
+) -> SessionStatusResponse:
+    """轻量状态查询：4 个字段，不重建完整快照（`build_session_info` 不在这里）。
+
+    与 `/api/session/info` 同一把 `require_session` 锁、同一套错误面（404 /
+    `session_archived`），只是不问模型 / 上下文 / system_prompt / skills / usage
+    ——1 Hz 状态轮询（`wing wait`）只要「还在不在跑、上一次收口是什么结局」。
+    """
+    session = require_session(get_server(request), session_id)
+    return SessionStatusResponse(
+        session_id=session.session_id,
+        status=session.status,
+        last_turn_end=session.last_turn_end,
+        last_turn_subtype=session.last_turn_subtype,
+    )
 
 
 @router.get(

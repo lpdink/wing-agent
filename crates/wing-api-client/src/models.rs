@@ -241,6 +241,14 @@ pub struct SubscribeRequest {
     /// Absent uses the gateway default. `false` subscribes to live events only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<bool>,
+    /// Whitelist of **live** event `type` names (the gateway's `EVENT_TYPES`).
+    ///
+    /// Absent = every event type (the gateway default); `Some(vec![])` = none of
+    /// them — not "all". Only filters session-scoped live events: the
+    /// `sync_session` snapshot is governed by `replay` alone. An unknown name is
+    /// a 400 from the gateway, never silently dropped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -626,6 +634,15 @@ pub struct SessionInfoResponse {
     /// 创建该会话的父会话 id（血缘）；根会话为 None。
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// 最近一次收口轮次的结束时刻（本地 naive ISO，与 `last_interaction` 同口径）。
+    /// 不透明字符串：客户端不解析，只在 `wing wait` 里原样回显——调用方据此判断这个
+    /// 结局是不是自己等的那一轮（中断收场不发 `turn_result`，字段会停在上一轮）。
+    /// 缺键 = 该会话还没有收口过（`None`）。
+    pub last_turn_end: Option<String>,
+    /// 最近收口轮次的 subtype（success / error_during_execution / error_max_turns）。
+    /// `/api/session/info` 自 #230 起一直在发；这个镜像此前没声明，serde 静默丢掉。
+    /// 缺键 = 还没有收口过（`None`）。
+    pub last_turn_subtype: Option<String>,
     #[serde(default)]
     pub status: String,
     pub context_stats: ContextStatsInfo,
@@ -647,6 +664,34 @@ pub struct SessionInfoResponse {
     /// 同一语义）。
     #[serde(default)]
     pub usage: Option<SessionUsage>,
+}
+
+/// GET /api/session/status 响应——session 运行状态（轻量：4 个字段）。
+///
+/// 给「只要状态」的 1 Hz 轮询用（`wing wait` 的安全网）：`/api/session/info` 每次
+/// 都重建 45 字段的完整快照（含 `system_prompt` / `skills_info` / `context_stats`，
+/// 8 KB 量级），轮询方一个字段都用不上。字段与 `SessionInfoResponse` 同源同口径，
+/// 只是不做投影。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStatusResponse {
+    /// 目标会话 id（回显，便于把并发轮询的响应对回请求）。
+    pub session_id: String,
+    /// 运行时状态：`waiting` | `working` | `idle`（`agent.status` 的三值；本端点走
+    /// `require_session`，不在内存的会话是 404——列表投影里的 `inactive` 不会出现）。
+    ///
+    /// **必填**（不带 `#[serde(default)]`）：缺键只可能是契约断裂（Python 改名 /
+    /// 改类型），此时解码失败会让 `wing wait` 的初始检查走现成的快速失败路径
+    /// （`failed to get session status: …` + exit 1）。若给了缺省值，`status` 会
+    /// 静默变成空串 → `is_idle("")` 永假 → 一直轮询到 `--timeout`。
+    pub status: String,
+    /// 最近一次收口轮次的结束时刻（本地 naive ISO，与 `last_interaction` 同口径）；
+    /// 还没有收口过（含中断收场）为 None。
+    #[serde(default)]
+    pub last_turn_end: Option<String>,
+    /// 该轮 `turn_result` 的 subtype（success / error_during_execution /
+    /// error_max_turns，逐字透传；与 `last_turn_end` 同生同灭）。
+    #[serde(default)]
+    pub last_turn_subtype: Option<String>,
 }
 
 /// POST /api/session/compact 响应。

@@ -23,13 +23,20 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``_flush`` 的分批 / ``sub.visible`` 过滤 / archive 脏标记消费等**合并语义**由
 ``test_gateway_session_list.py`` 覆盖，不在本门禁内。
 
-三份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
+四份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
 ``aside_response_wire.json``（``POST /api/session/aside`` 的 200 响应体，**每个字段都
 是非默认值**——那个镜像除 ``request_id`` 外全带 ``#[serde(default)]``，全默认样本挡不住
-"Python 改名 → Rust 静默回默认"）、``wire_events.jsonl``（WS 事件帧，含旁路四型）。
+"Python 改名 → Rust 静默回默认"）、``session_info_wire.json``（``GET /api/session/info``
+的 200 响应体，活跃行全字段非 null + 一条「还没收口过」的 legacy null 行——``last_turn_end``
+/ ``last_turn_subtype`` 自 #230 起就在这条响应里，而 Rust 镜像没声明、serde 静默丢掉，
+``wing wait`` 的 idle 出口因此把 error 会话报成 success：**这条响应体此前不在门禁里**）、
+``session_status_wire.json``（``GET /api/session/status`` 的 200 响应体，4 个字段全
+非默认值——同一个道理，那是 ``wing wait`` 1 Hz 轮询的解码目标）、``wire_events.jsonl``
+（WS 事件帧，含旁路四型）。
 
-消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应）与
-``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
+消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
+``/api/session/info`` + 状态响应）与 ``crates/wing/tests/wire_contract.rs``（WS 事件面，
+TUI 真实解码路径）。
 重新生成：``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
 
 确定性：时间 / uuid / request_id 全用固定字面量；宿主时区钉 UTC——
@@ -75,13 +82,15 @@ from wing.event import (
 from wing.gateway.protocol.session import AsideResponse, AsideUsage
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
-from wing.store.models import TagMeta
+from wing.store.models import SessionUsage, TagMeta
 
 # 固定时间锚点：naive 本地（无偏移），微秒非零——生产 datetime.now() 的真实形态。
 _CREATED = datetime(2026, 1, 2, 3, 4, 5, 123456)
 _CREATED_ISO = "2026-01-02T03:04:05.123456"
 _INTERACTED_ISO = "2026-01-02T04:05:06.789012"
 _TAGGED_ISO = "2026-01-02T04:00:00.000001"
+#: 最近一次**收口**轮次的结束时刻（`last_turn_end`；与 created_at 不同值，同口径）。
+_TURN_END_ISO = "2026-01-02T05:06:07.123456"
 _SESSION = "20260102-030405-a1b2c3d4"
 _LEGACY_SESSION = "20251231-235959-ffffffff"
 _REQUEST = "req-contract-0001"
@@ -92,7 +101,13 @@ API_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_list_wi
 ASIDE_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/aside_response_wire.json"
 )
+INFO_FIXTURE = (
+    REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_info_wire.json"
+)
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
+STATUS_FIXTURE = (
+    REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_status_wire.json"
+)
 
 
 @contextmanager
@@ -158,13 +173,25 @@ def _make_watch() -> tuple[SessionListWatch, WebSocket, str, list[tuple[str, str
     return watch, ws, token, sent
 
 
-def _route_client(watch: SessionListWatch, ws: WebSocket) -> TestClient:
+def _route_client(
+    watch: SessionListWatch,
+    ws: WebSocket,
+    sessions: dict[str, object] | None = None,
+) -> TestClient:
     """把真实 session 路由挂到最小 app，只替身数据源——真路由的 response_model
     渲染链因此被行使（路由级 exclude_* / by_alias 漂移会改 body），且无全量
-    GatewayServer 的副作用（不建 runtime / 不起后台 / 不改日志）。"""
+    GatewayServer 的副作用（不建 runtime / 不起后台 / 不改日志）。
+
+    ``sessions`` 是 ``/api/session/info`` 的取数替身（``runtime.get_session``）：
+    会话对象由 :func:`_info_session` 造，属性就是 ``build_session_info`` 的投影输入。
+    """
     rows = [_active_info(), _legacy_info()]
+    by_id = sessions or {}
     server = SimpleNamespace(
-        runtime=SimpleNamespace(list_sessions=lambda **kwargs: rows),
+        runtime=SimpleNamespace(
+            list_sessions=lambda **kwargs: rows,
+            get_session=lambda session_id: by_id.get(session_id),
+        ),
         clients={_CLIENT: ws},
         session_list=watch,
     )
@@ -172,6 +199,66 @@ def _route_client(watch: SessionListWatch, ws: WebSocket) -> TestClient:
     app.state.server = server
     app.include_router(session_router)
     return TestClient(app)
+
+
+def _info_session(
+    *,
+    last_turn_end: str | None,
+    last_turn_subtype: str | None,
+) -> object:
+    """``/api/session/info`` 的 session 替身（``build_session_info`` 只读这些属性）。
+
+    活跃行的投影输入**全字段取非 null / 非默认值**（值形态纪律：恒 null / 全默认
+    会掩盖类型分歧）；legacy 行把 ``last_turn_*`` 留 None——「还没收口过」是真实分布
+    的另一半（旧 metadata 读出的会话）。
+    """
+    context_manager = SimpleNamespace(
+        compactor=SimpleNamespace(keep_recent_tokens=12000),
+        system_prompt=SimpleNamespace(content="you are the contract fixture"),
+        get_resource_declarations=lambda: (["skill-a"], ["/tmp/contract-ws/rules.md"]),
+        get_skills_info=lambda: "skill-a: contract fixture",
+    )
+    agent = SimpleNamespace(
+        context_manager=context_manager,
+        provider_name="qoder",
+        model_display_name="Qwen4-Max",
+        yolo=False,
+        get_status=lambda: {
+            "model": "qwen4-max",
+            "api_url": "http://127.0.0.1:1/v1",
+            "thinking": True,
+            "reasoning_effort": "high",
+            "tools": ["Bash", "Read"],
+            "context_window_tokens": 128000,
+            "total_tokens": 4321,
+            "message_count": 7,
+        },
+    )
+    return SimpleNamespace(
+        agent=agent,
+        model_id="qmodel_latest",
+        template_name="default",
+        session_name="contract-active",
+        session_workspace="/tmp/contract-ws",
+        parent_session_id="20260101-000000-00000000",
+        last_turn_end=last_turn_end,
+        last_turn_subtype=last_turn_subtype,
+        status="idle",
+        tags=["pin"],
+        tag_meta={"pin": TagMeta(added_at=_TAGGED_ISO)},
+        usage=SessionUsage(
+            user_messages=4,
+            human_messages=1,
+            llm_calls=8,
+            tool_calls=7,
+            turns=3,
+            prompt_tokens=123456,
+            completion_tokens=7890,
+            cached_tokens=65536,
+            llm_time_ms=1234567,
+            tool_time_ms=23456,
+        ),
+    )
 
 
 def session_list_payloads() -> dict[str, str]:
@@ -189,6 +276,38 @@ def session_list_payloads() -> dict[str, str]:
     return {
         "list_response": listed.content.decode(),
         "snapshot": subscribed.content.decode(),
+    }
+
+
+def session_info_payloads() -> dict[str, str]:
+    """HTTP 面：TestClient 打真路由 ``/api/session/info``，数据源替身给两条会话。
+
+    这条响应体此前**不在**门禁里：``last_turn_end`` / ``last_turn_subtype`` 自 #230
+    起就在 ``/api/session/info`` 上（``build_session_info`` 逐字段填），而 Rust 的
+    ``SessionInfoResponse`` 没声明 → serde 静默丢掉，``wing wait`` 的 idle 出口只能
+    编一个 ``success``（两个月无人发现）。活跃行给全字段非 null 的一行（含这两个字段、
+    ``usage`` / ``tag_meta`` / ``skills_info`` / ``system_prompt`` 都非空），legacy 行
+    给「还没收口过」的 null 形态——真实值分布的另一半。
+    """
+    watch, ws, _, _ = _make_watch()
+    sessions = {
+        _SESSION: _info_session(
+            last_turn_end=_TURN_END_ISO,
+            last_turn_subtype="error_during_execution",
+        ),
+        _LEGACY_SESSION: _info_session(
+            last_turn_end=None,
+            last_turn_subtype=None,
+        ),
+    }
+    client = _route_client(watch, ws, sessions)
+    active = client.get("/api/session/info", params={"session_id": _SESSION})
+    assert active.status_code == 200, active.text
+    legacy = client.get("/api/session/info", params={"session_id": _LEGACY_SESSION})
+    assert legacy.status_code == 200, legacy.text
+    return {
+        "info_response": active.content.decode(),
+        "info_response_legacy": legacy.content.decode(),
     }
 
 
@@ -371,6 +490,38 @@ def aside_response_payload() -> dict[str, str]:
     }
 
 
+def session_status_payload() -> dict[str, str]:
+    """`GET /api/session/status` 的 200 响应体（真实路由 + 真实 `response_model`）。
+
+    数据源替身只给 `require_session` 要查的那**一个**会话对象（4 个属性）——
+    路由自己不做任何投影，所以响应形状就是 `SessionStatusResponse` 的序列化。
+
+    **每个字段都取非默认值**：`last_turn_*` 带 `#[serde(default)]`（缺省 = `None`
+    语义合法），Python 侧改名 / 改类型会让它们静默落回 `None` 而测试全绿——全默认的
+    样本挡不住这件事；`status` 在两端都是**必填**（改名 / 改类型在解码处就红）。
+    `last_turn_end` 用 naive 本地 ISO 字面量（仓库 wire 口径，与 `created_at` /
+    `last_interaction` 同款），全 ASCII。
+    """
+    session = SimpleNamespace(
+        session_id=_SESSION,
+        status="idle",
+        last_turn_end=_TURN_END_ISO,
+        last_turn_subtype="error_during_execution",
+    )
+
+    def get_session(session_id: str) -> SimpleNamespace:
+        assert session_id == _SESSION, session_id
+        return session
+
+    server = SimpleNamespace(runtime=SimpleNamespace(get_session=get_session))
+    app = FastAPI()
+    app.state.server = server
+    app.include_router(session_router)
+    resp = TestClient(app).get("/api/session/status", params={"session_id": _SESSION})
+    assert resp.status_code == 200, resp.text
+    return {"status_response": resp.content.decode()}
+
+
 def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
@@ -391,6 +542,8 @@ def test_fixtures_match_real_serialization() -> None:
     expected = {
         API_FIXTURE: _render(session_list_payloads()),
         ASIDE_FIXTURE: _render(aside_response_payload()),
+        INFO_FIXTURE: _render(session_info_payloads()),
+        STATUS_FIXTURE: _render(session_status_payload()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
     }
     for path, content in expected.items():
@@ -424,6 +577,57 @@ def test_list_rows_carry_non_null_naive_created_at() -> None:
     assert active["last_interaction"] == _INTERACTED_ISO
     assert active["last_turn_end"] == _INTERACTED_ISO
     assert active["tag_meta"]["pin"]["added_at"] == _TAGGED_ISO
+
+
+def test_info_response_carries_non_null_last_turn_and_a_legacy_null() -> None:
+    """值形态纪律：``last_turn_*`` / ``usage`` / ``tag_meta`` / ``skills_info`` /
+    ``system_prompt`` 都必须有非 null 样本，legacy 行保留「还没收口过」的 null 形态。
+
+    这两个字段是 #230（2026-10-16）加的：活跃行的非 null 样本缺了，「Python 一直在发、
+    Rust 从来没镜像」就会继续无人知道（今天就是）。
+    """
+    payloads = session_info_payloads()
+    active = json.loads(payloads["info_response"])
+    legacy = json.loads(payloads["info_response_legacy"])
+    for key in (
+        "last_turn_end",
+        "last_turn_subtype",
+        "usage",
+        "tag_meta",
+        "skills_info",
+        "system_prompt",
+    ):
+        assert active[key] is not None, (
+            f"/api/session/info 必须带非 null 的 {key} 样本（恒 null 会掩盖类型分歧）"
+        )
+    _assert_naive(active["last_turn_end"], "SessionInfoResponse.last_turn_end")
+    assert active["last_turn_end"] == _TURN_END_ISO
+    # 非默认值：success 是「默认」那一档，error_* 才是这条门禁存在的理由。
+    assert active["last_turn_subtype"] == "error_during_execution"
+    assert active["usage"]["prompt_tokens"] > 0
+    assert active["tag_meta"]["pin"]["added_at"] == _TAGGED_ISO
+    assert legacy["last_turn_end"] is None
+    assert legacy["last_turn_subtype"] is None
+
+
+def test_session_status_wire_shape_is_the_four_light_fields() -> None:
+    """轻量端点的 wire 形状：**恰好** 4 个键 + `last_turn_*` 非 null + naive ISO。
+
+    键集断言是「轻量」这件事本身的门禁：谁把 `system_prompt` / `context_stats`
+    之类的快照字段加回来，`/api/session/info` 那 130 s 的账就跟着回来了。
+    """
+    body = json.loads(session_status_payload()["status_response"])
+    assert set(body) == {
+        "session_id",
+        "status",
+        "last_turn_end",
+        "last_turn_subtype",
+    }, sorted(body)
+    assert body["session_id"] == _SESSION
+    assert body["status"] == "idle"
+    assert body["last_turn_subtype"] == "error_during_execution"
+    assert body["last_turn_end"] == _TURN_END_ISO
+    _assert_naive(body["last_turn_end"], "SessionStatusResponse.last_turn_end")
 
 
 def test_aside_frames_match_the_frozen_wire_shape() -> None:
@@ -567,7 +771,11 @@ if __name__ == "__main__":
     with _utc_wire_clock():
         API_FIXTURE.write_text(_render(session_list_payloads()))
         ASIDE_FIXTURE.write_text(_render(aside_response_payload()))
+        INFO_FIXTURE.write_text(_render(session_info_payloads()))
+        STATUS_FIXTURE.write_text(_render(session_status_payload()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
     print(f"wrote {API_FIXTURE}")
     print(f"wrote {ASIDE_FIXTURE}")
+    print(f"wrote {INFO_FIXTURE}")
+    print(f"wrote {STATUS_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")

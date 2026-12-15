@@ -2,12 +2,17 @@
 
 import pytest
 
+from wing.common.utils import InvalidInputError
 from wing.event import (
-    EventTarget,
     DeliveredEvent,
+    EventTarget,
+    ReasoningEvent,
+    SessionHistoryRefreshedEvent,
     TextEvent,
+    TurnResultEvent,
+    WingEvent,
 )
-from wing.event_bus import EventBus
+from wing.event_bus import EventBus, normalize_event_kinds
 from wing.request_context import (
     reset_request_context,
     set_request_context,
@@ -419,3 +424,124 @@ class TestSessionScopeWithRoutingChanges:
             )
         )
         assert set(received[1].target.client_ids) == {"client-b"}
+
+
+def emit_recipients(bus: EventBus, event: WingEvent) -> list[str]:
+    """emit 一个事件，返回它算出来的收件人（emit 会把 target 注入回事件）."""
+    bus.emit(event)
+    assert event.target is not None
+    return event.target.client_ids
+
+
+def reasoning() -> ReasoningEvent:
+    return ReasoningEvent(
+        session_id="session-1", content="thinking", target=EventTarget(scope="session")
+    )
+
+
+def turn_result() -> TurnResultEvent:
+    return TurnResultEvent(session_id="session-1", target=EventTarget(scope="session"))
+
+
+def history_refresh() -> SessionHistoryRefreshedEvent:
+    return SessionHistoryRefreshedEvent(
+        session_id="session-1",
+        pending_user_messages=[],
+        status="idle",
+        target=EventTarget(scope="session"),
+    )
+
+
+class TestKindsWhitelist:
+    """route_attach(kinds=…)：实时事件在 emit 里按白名单筛收件人.
+
+    三个取值各有明确含义（反了就是静默全量 / 静默全丢）：
+      - None（请求里的 null / 缺省）= 全部事件
+      - [] = 一个实时事件都不收
+      - 其它 = 只收这些 type
+    """
+
+    def test_narrow_subscriber_skips_other_types_and_the_wide_one_keeps_them(
+        self, bus: EventBus
+    ):
+        bus.route_attach("narrow", "session-1", kinds=["turn_result"])
+        bus.route_attach("wide", "session-1")
+
+        assert emit_recipients(bus, reasoning()) == ["wide"]
+        # 白名单放行的那种 type，两条订阅都收得到。
+        assert emit_recipients(bus, turn_result()) == ["narrow", "wide"]
+
+    def test_empty_kinds_means_no_live_event_at_all(self, bus: EventBus):
+        """[] 是「一条都不收」，不是「全部」."""
+        bus.route_attach("silent", "session-1", kinds=[])
+        bus.route_attach("wide", "session-1")
+
+        assert emit_recipients(bus, reasoning()) == ["wide"]
+        assert emit_recipients(bus, turn_result()) == ["wide"]
+
+        bus.route_detach("wide", "session-1")
+        assert emit_recipients(bus, turn_result()) == []
+        # 收窄事件流不是取消订阅：逐出钉住 / _publish_history_refresh 仍认这条关系。
+        assert bus.subscribers_of("session-1") == {"silent"}
+        assert bus.routing_table == {"silent": {"session-1"}}
+
+    def test_reattach_replaces_the_whitelist(self, bus: EventBus):
+        """同一个 client 重复订阅 = 刷新订阅意图：后者覆盖，不是并集."""
+        bus.route_attach("client-a", "session-1")
+        bus.route_attach("client-b", "session-1")
+        assert emit_recipients(bus, reasoning()) == ["client-a", "client-b"]
+
+        bus.route_attach("client-a", "session-1", kinds=["turn_result"])
+        assert emit_recipients(bus, reasoning()) == ["client-b"]
+
+        # 再宽回来（None = 全部）；入表序号没变，收件人顺序照旧。
+        bus.route_attach("client-a", "session-1")
+        assert emit_recipients(bus, reasoning()) == ["client-a", "client-b"]
+
+    def test_detach_forgets_the_whitelist(self, bus: EventBus):
+        bus.route_attach("client-a", "session-1", kinds=["turn_result"])
+        bus.route_detach("client-a", "session-1")
+        assert emit_recipients(bus, turn_result()) == []
+
+        # 重新挂上是一次全新的订阅：默认收全部事件（旧白名单不能残留）。
+        bus.route_attach("client-a", "session-1")
+        assert emit_recipients(bus, reasoning()) == ["client-a"]
+
+    def test_history_refresh_is_a_routed_event_so_kinds_filters_it_too(
+        self, bus: EventBus
+    ):
+        """压缩后重建历史的那份快照走路由（scope=session），同样受 kinds 管。
+
+        `SubscribeRequest.kinds` 的描述里写死了这条边界：`replay` 只管订阅那一
+        刻的 `sync_session`，`session_history_refreshed` 要收就得写进白名单。
+        """
+        bus.route_attach("narrow", "session-1", kinds=["turn_result"])
+        bus.route_attach("wide", "session-1")
+
+        assert emit_recipients(bus, history_refresh()) == ["wide"]
+
+        bus.route_attach(
+            "narrow", "session-1", kinds=["turn_result", "session_history_refreshed"]
+        )
+        assert emit_recipients(bus, history_refresh()) == ["narrow", "wide"]
+
+    def test_detach_client_forgets_the_whitelist(self, bus: EventBus):
+        bus.route_attach("client-a", "session-1", kinds=["turn_result"])
+        bus.route_attach("client-b", "session-1", kinds=["turn_result"])
+        bus.route_detach_client("client-a")
+
+        assert emit_recipients(bus, turn_result()) == ["client-b"]
+        bus.route_attach("client-a", "session-1")
+        assert emit_recipients(bus, reasoning()) == ["client-a"]
+
+    def test_unknown_kind_is_rejected_not_silently_dropped(self, bus: EventBus):
+        with pytest.raises(InvalidInputError, match="unknown event kind"):
+            bus.route_attach("client-a", "session-1", kinds=["turn_ressult"])
+        # 拒绝发生在改动路由表之前：不留半条订阅。
+        assert bus.routing_table == {}
+        assert bus.subscribers_of("session-1") == set()
+
+    def test_normalize_keeps_the_three_meanings_apart(self):
+        assert normalize_event_kinds(None) is None
+        assert normalize_event_kinds([]) == frozenset()
+        assert normalize_event_kinds(["turn_result"]) == frozenset({"turn_result"})

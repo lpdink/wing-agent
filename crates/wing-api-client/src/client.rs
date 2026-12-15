@@ -190,8 +190,7 @@ impl GatewayClient {
 
     /// 订阅 session 事件。`client_id` 来自 WS 连接。
     pub async fn subscribe(&self, session_id: &str, client_id: &str) -> Result<(), ApiClientError> {
-        self.subscribe_with_replay(session_id, client_id, None)
-            .await
+        self.subscribe_with(session_id, client_id, None, None).await
     }
 
     /// Subscribe to a session's live events without requesting its history snapshot.
@@ -200,7 +199,26 @@ impl GatewayClient {
         session_id: &str,
         client_id: &str,
     ) -> Result<(), ApiClientError> {
-        self.subscribe_with_replay(session_id, client_id, Some(false))
+        self.subscribe_with(session_id, client_id, Some(false), None)
+            .await
+    }
+
+    /// 订阅 session 的**实时事件**（不带会话快照），且只要 `kinds` 这些 type。
+    ///
+    /// `kinds` 是事件 `type` 的白名单（网关 `EVENT_TYPES` 里的名字）；空切片 =
+    /// 一条实时事件都不收（网关的 `[]` 语义——不是「全部」）。未知名字网关回 400，
+    /// 不会被静默吞掉。
+    ///
+    /// 本方法**固定 `replay: false`**（不要会话快照）。要「完整快照 + 收窄增量」时
+    /// 别在这里加参数糊过去：先扩签名或加一个带 `replay` 的平级方法——那是唯一
+    /// 需要自己把 `session_history_refreshed` 写进 `kinds` 的调用形态。
+    pub async fn subscribe_live_kinds(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        kinds: &[&str],
+    ) -> Result<(), ApiClientError> {
+        self.subscribe_with(session_id, client_id, Some(false), Some(kinds))
             .await
     }
 
@@ -211,9 +229,23 @@ impl GatewayClient {
         client_id: &str,
         replay: Option<bool>,
     ) -> Result<(), ApiClientError> {
+        self.subscribe_with(session_id, client_id, replay, None)
+            .await
+    }
+
+    /// 三个 `subscribe*` 的公共出口：`replay` / `kinds` 只在有值时进请求体
+    /// （两者缺省都回到网关的老语义：完整快照 + 全部事件）。
+    async fn subscribe_with(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        replay: Option<bool>,
+        kinds: Option<&[&str]>,
+    ) -> Result<(), ApiClientError> {
         let body = SubscribeRequest {
             session_id: session_id.to_owned(),
             replay,
+            kinds: kinds.map(|kinds| kinds.iter().map(|k| (*k).to_owned()).collect()),
         };
         self.post_json_with_client_id("/api/session/subscribe", &body, client_id)
             .await
@@ -435,6 +467,21 @@ impl GatewayClient {
         let request = self
             .http
             .get(format!("{}{}", self.base_url, "/api/session/info"))
+            .query(&[("session_id", session_id)]);
+        Self::send_json(request).await
+    }
+
+    /// 获取 session 的运行状态（轻量：4 个字段，给 1 Hz 状态轮询用）。
+    ///
+    /// 与 [`Self::get_session_info`] 同一套存在性语义（不在内存 → 404，归档 →
+    /// 404 + `session_archived`），只是不重建完整快照。
+    pub async fn get_session_status(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionStatusResponse, ApiClientError> {
+        let request = self
+            .http
+            .get(format!("{}{}", self.base_url, "/api/session/status"))
             .query(&[("session_id", session_id)]);
         Self::send_json(request).await
     }
@@ -1111,6 +1158,59 @@ mod tests {
         assert_eq!(requests[4].client_id.as_deref(), Some("fixture-client"));
     }
 
+    /// `GET /api/session/status` 的线形状：路径 / 查询串 / 认证头 + 解码。
+    ///
+    /// 这是 `wing wait` 每秒打一次的端点。路径或查询串写错时网关回 404，而 wait
+    /// 的轮询把 `Err` 当"会话不在内存"跳过——所以参数拼错在生产里是**静默空转**
+    /// （e2e 的端点计数器只能证明"打的是哪个路径"，打对了查询串证明不了）。
+    #[tokio::test]
+    async fn get_session_status_asks_the_light_endpoint_and_decodes_it() {
+        const BODY: &str = r#"{"session_id":"20260102-030405-a1b2c3d4","status":"idle","last_turn_end":"2026-01-02T05:06:07.123456","last_turn_subtype":"error_during_execution"}"#;
+        let stub = MockGateway::start(vec![("/api/session/status", 200, BODY)]).await;
+        let client = GatewayClient::new(stub.url.clone(), Some("fixture-key")).unwrap();
+
+        let status = client
+            .get_session_status("20260102-030405-a1b2c3d4")
+            .await
+            .unwrap();
+        assert_eq!(status.session_id, "20260102-030405-a1b2c3d4");
+        assert_eq!(status.status, "idle");
+        assert_eq!(
+            status.last_turn_end.as_deref(),
+            Some("2026-01-02T05:06:07.123456")
+        );
+        assert_eq!(
+            status.last_turn_subtype.as_deref(),
+            Some("error_during_execution")
+        );
+
+        let requests = stub.recorded();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].path,
+            "/api/session/status?session_id=20260102-030405-a1b2c3d4"
+        );
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer fixture-key")
+        );
+    }
+
+    /// 端点不存在（旧网关）与会话不在内存都是 404：原样交回 `is_not_found()`。
+    ///
+    /// `wing wait` 的**初始检查**据此把那枚会话判成失败（`exit 1`，不重试）；
+    /// 1 Hz 兜底轮询臂则把 `Err` 跳过继续轮询（它没有更早的收场时机——这正是
+    /// 那两个 1,120 次 404 的形状），所以两个调用点读的是同一个错误。
+    #[tokio::test]
+    async fn get_session_status_surfaces_a_404_as_not_found() {
+        // 未声明任何路由 → 全部 404（假网关的兜底）。
+        let stub = MockGateway::start(vec![]).await;
+        let client = GatewayClient::new(stub.url.clone(), None).unwrap();
+        let error = client.get_session_status("ghost").await.unwrap_err();
+        assert!(error.is_not_found(), "{error}");
+    }
+
     fn find_head_end(buf: &[u8]) -> Option<usize> {
         buf.windows(4).position(|window| window == b"\r\n\r\n")
     }
@@ -1166,6 +1266,10 @@ mod tests {
         let client = GatewayClient::new(&server.url, None).unwrap();
         client.subscribe("s1", "ws-1").await.unwrap();
         client.subscribe_live("s1", "ws-1").await.unwrap();
+        client
+            .subscribe_live_kinds("s1", "ws-1", &["turn_result"])
+            .await
+            .unwrap();
         client.unsubscribe("s1", "ws-1").await.unwrap();
         client.shutdown().await.unwrap();
         assert!(matches!(
@@ -1179,11 +1283,18 @@ mod tests {
         ));
 
         let requests = server.recorded();
-        for (request, (path, body)) in requests[..3].iter().zip([
+        for (request, (path, body)) in requests[..4].iter().zip([
             ("/api/session/subscribe", r#"{"session_id":"s1"}"#),
             (
                 "/api/session/subscribe",
                 r#"{"session_id":"s1","replay":false}"#,
+            ),
+            // `kinds` 只在有值时进请求体；键名与 Python 的 `SubscribeRequest`
+            // 同名同义（另一半断言见 `libs/core/tests/test_gateway_http.py` 的
+            // `TestSessionSubscribe` 与 `wait_fail_fast_e2e.rs` 的假网关）。
+            (
+                "/api/session/subscribe",
+                r#"{"session_id":"s1","replay":false,"kinds":["turn_result"]}"#,
             ),
             ("/api/session/unsubscribe", r#"{"session_id":"s1"}"#),
         ]) {

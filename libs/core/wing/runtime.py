@@ -41,7 +41,7 @@ from wing.common.logger import log
 from wing.common.utils import validate_request_id
 from wing.context import CacheLedger, empty_report
 from wing.metrics import usage_report as build_usage_report
-from wing.event_bus import event_bus
+from wing.event_bus import event_bus, normalize_event_kinds
 from wing.config import (
     ConfigProblem,
     ModelGroup,
@@ -642,17 +642,31 @@ class WingRuntime:
     # ============================================================
 
     def subscribe(
-        self, client_id: str, session_id: str, *, replay: bool = True
+        self,
+        client_id: str,
+        session_id: str,
+        *,
+        replay: bool = True,
+        kinds: Collection[str] | None = None,
     ) -> None:
         """订阅 session 事件。
 
         不在内存的会话按需水合（被逐出的会话重新订阅即恢复直播）。
 
+        ``replay`` 与 ``kinds`` 各管一段、互不替代：``replay`` 决定**要不要那份
+        会话快照**（``_push_sync`` 直投给这个 client，不经过路由表）；``kinds`` 是
+        订阅之后**实时事件**的白名单（``None`` = 全部，空 = 一条都不收）。两只都
+        不要的订阅者（``wing wait`` 只等 ``turn_result``）照样能水合。
+
         Raises:
+            InvalidInputError: ``kinds`` 里有不是 ``EVENT_TYPES`` 的名字（在加载
+                会话之前就拒掉——坏请求不该把会话换进内存）
             LookupError: session 不存在
         """
+        # 先验白名单再水合：非法 kinds 是 400 的输入问题，不该顺带触发一次加载。
+        route_kinds = normalize_event_kinds(kinds)
         session = self.sm.ensure_loaded(session_id)
-        event_bus.route_attach(client_id, session_id)
+        event_bus.route_attach(client_id, session_id, kinds=route_kinds)
         self._push_sync(client_id, session, replay=replay)
 
     def unsubscribe(self, client_id: str, session_id: str) -> None:
