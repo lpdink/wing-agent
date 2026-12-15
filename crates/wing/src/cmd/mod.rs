@@ -26,6 +26,7 @@ pub mod config;
 pub mod control;
 mod discover;
 mod exit_summary;
+mod gateway_identity;
 pub mod lifecycle;
 pub mod messages;
 pub mod ps;

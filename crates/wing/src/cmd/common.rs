@@ -114,11 +114,21 @@ pub fn render_table(
 /// Ensure the gateway is running, returning `(host, port)`.
 ///
 /// Checks the health endpoint first and starts the gateway if needed.
+///
+/// A gateway that answers but reads **another** `WING_HOME` is neither claimed
+/// nor replaced: the port is taken, so a `wing start` here would only fail. The
+/// refusal comes before that, with both homes named.
 pub async fn ensure_gateway() -> Result<(String, u16)> {
     let config = super::backend_config::read_backend_gateway_config();
     let http_base = format!("http://{}:{}", config.host, config.port);
     let already_running = match GatewayApiClient::new(&http_base, None) {
-        Ok(client) => matches!(client.health().await, Ok(h) if h.service == "wing-gateway"),
+        Ok(client) => match client.health().await {
+            Ok(h) if h.service == "wing-gateway" => {
+                super::gateway_identity::ensure_own(&h, &config.host, config.port)?;
+                true
+            }
+            _ => false,
+        },
         Err(_) => false,
     };
     if !already_running {

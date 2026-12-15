@@ -26,6 +26,20 @@ pub async fn show_status() {
 
     match client.health().await {
         Ok(health) if health.service == "wing-gateway" => {
+            use super::gateway_identity::{Identity, identity};
+            match identity(&health, &config.host, config.port) {
+                // 端点上有一个网关，只是它读的是别人的 home：不是「没在跑」（那是谎报），
+                // 更不能报成「在跑」（`wing ps` 列出别人的任务就是这么来的）。
+                // status 是报告，不改退出码。
+                Identity::Foreign(foreign) => {
+                    println!("{}", foreign.report());
+                    return;
+                }
+                Identity::Unknown(unknown) => {
+                    unknown.warn(&format!("{}:{}", config.host, config.port));
+                }
+                Identity::Own => {}
+            }
             println!("Gateway is running");
             println!("  Endpoint: ws://{}:{}/ws", config.host, config.port);
             println!("  Version:  {}", health.version);

@@ -50,7 +50,7 @@ async fn reload_inner() -> Result<ReloadResponse> {
     // process read the config at boot, so the per-item receipt below describes
     // a pipeline that had nothing to re-read. Say that on stderr instead of
     // letting the receipt imply a live config change.
-    let was_running = gateway_responding().await;
+    let was_running = own_gateway_responding().await;
     let (host, port) = common::ensure_gateway().await?;
     if !was_running {
         eprintln!(
@@ -63,15 +63,23 @@ async fn reload_inner() -> Result<ReloadResponse> {
     Ok(http.reload_system().await?)
 }
 
-/// Whether a wing gateway answers on the configured endpoint (a cheap probe;
-/// unlike [`common::ensure_gateway`] it starts nothing).
-async fn gateway_responding() -> bool {
+/// Whether **this** `WING_HOME`'s gateway answers on the configured endpoint (a
+/// cheap probe; unlike [`common::ensure_gateway`] it starts nothing).
+///
+/// Same identity judge as the rest: someone else's gateway is **not** "our
+/// gateway answering" — the `ensure_gateway` right after this probe is what
+/// reports why (with both homes), so this only has to not lie.
+async fn own_gateway_responding() -> bool {
     let gw = super::backend_config::read_backend_gateway_config();
     let base = format!("http://{}:{}", gw.host, gw.port);
     match wing_api_client::GatewayClient::new(&base, None) {
-        Ok(client) => {
-            matches!(client.health().await, Ok(health) if health.service == "wing-gateway")
-        }
+        Ok(client) => match client.health().await {
+            Ok(health) if health.service == "wing-gateway" => !matches!(
+                super::gateway_identity::identity(&health, &gw.host, gw.port),
+                super::gateway_identity::Identity::Foreign(_)
+            ),
+            _ => false,
+        },
         Err(_) => false,
     }
 }

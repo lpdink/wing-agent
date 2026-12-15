@@ -45,6 +45,17 @@ pub async fn stop_gateway() -> anyhow::Result<()> {
 ///
 /// The endpoint is a parameter because `wing restart --host/--port` must stop
 /// the gateway it is about to start, not the one the config points at.
+///
+/// Before posting `/api/shutdown` it asks `/api/health` **who owns that
+/// gateway**: a gateway that reads another `WING_HOME` is refused outright.
+/// This is the one claiming point that never looked at health at all — it went
+/// straight to the shutdown, which is how `wing stop` / `wing restart` under a
+/// fresh `WING_HOME` killed the production gateway.
+///
+/// The probe is **fail-closed**: only "nothing is listening" counts as
+/// [`StopOutcome::NotRunning`]; a gateway that cannot say which home it reads
+/// (timeout, 5xx, a body this CLI cannot decode, an unknown `service`) is not
+/// something to shut down blindly.
 pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOutcome> {
     let http_base = format!("http://{host}:{port}");
 
@@ -55,6 +66,27 @@ pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOut
 
     let client = wing_api_client::GatewayClient::new(&http_base, api_key.as_deref())
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
+
+    match client.health().await {
+        Ok(health) if health.service == "wing-gateway" => {
+            super::gateway_identity::ensure_own(&health, host, port)?;
+        }
+        Ok(health) => {
+            anyhow::bail!(
+                "the service at {host}:{port} answers /api/health as {:?}, not \
+                 wing-gateway — refusing to shut down something this CLI cannot identify",
+                health.service
+            );
+        }
+        // Nothing is listening: the answer `shutdown` would have given anyway,
+        // one round trip earlier.
+        Err(wing_api_client::ApiClientError::Transport(e)) if e.is_connect() => {
+            return Ok(StopOutcome::NotRunning);
+        }
+        Err(e) => {
+            anyhow::bail!("failed to verify the gateway at {host}:{port}: {e}");
+        }
+    }
 
     // Send shutdown request.
     match client.shutdown().await {

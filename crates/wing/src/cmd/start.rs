@@ -12,6 +12,11 @@ use super::discover::find_gateway_executable;
 ///
 /// First checks if a gateway is already running via HTTP health check.
 /// If not, spawns a new gateway process and polls health until ready.
+///
+/// "Already running" only counts for **this** `WING_HOME`'s gateway: one that
+/// belongs to another home is refused (`bail!` → non-zero exit) rather than
+/// reported as running, which is what left a fresh `WING_HOME` without a
+/// gateway of its own.
 pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
     let http_base = format!("http://{host}:{port}");
 
@@ -20,6 +25,7 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         && let Ok(health) = client.health().await
         && health.service == "wing-gateway"
     {
+        super::gateway_identity::ensure_own(&health, host, port)?;
         // 走 stderr：headless 前端（`wing acp` / `wing -p`）的 stdout 只承载协议帧
         // （ACP 的 JSON-RPC / NDJSON），拉起过程的消息插进去就是首行 parse error。
         let _ = writeln!(
@@ -102,15 +108,9 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
             break;
         }
 
-        // Check if health endpoint is responding.
-        if let Ok(health) = client.health().await
-            && health.service == "wing-gateway"
-        {
-            ready = true;
-            break;
-        }
-
-        // Check if the child process exited.
+        // Our own child first: if it is already gone, the health answer below
+        // would be someone else's gateway and "ready" would be a lie (the log
+        // tail is the useful part, and it is only one `bail!` away).
         if let Ok(Some(status)) = child.try_wait() {
             let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
             let last_lines: String = log_content
@@ -120,6 +120,20 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
                 .collect::<Vec<_>>()
                 .join("\n");
             anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
+        }
+
+        // Ready means *our* home's gateway answering: a foreign one that won the
+        // port race answers here too, and claiming it would hand the caller
+        // someone else's gateway (the same trap, on the spawn path).
+        if let Ok(health) = client.health().await
+            && health.service == "wing-gateway"
+            && !matches!(
+                super::gateway_identity::identity(&health, host, port),
+                super::gateway_identity::Identity::Foreign(_)
+            )
+        {
+            ready = true;
+            break;
         }
 
         tokio::time::sleep(poll_interval).await;
