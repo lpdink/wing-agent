@@ -982,7 +982,9 @@ async def archive_session(
 
     归档区（``<sessions root>/.archive/``）不参与列表与解析：归档后的会话从
     ``/api/session/list`` 消失，resume / send / tag 等一律 404 +
-    ``error="session_archived"``（提示先恢复）。移动是纯 rename——不改任何字节。
+    ``error="session_archived"``（提示先恢复）。移动是纯 rename——不改任何字节
+    （归档区里的 ``history.jsonl`` 之后由后台 job 压成 ``.gz``，恢复时解压回
+    原样、往返逐字节一致）。
 
     钉住条件与 release 同一套：忙碌 / 有待处理输入 / 被订阅 / 非归档后端一律
     409 拒绝；空闲可收回的会话会先逐出再移动。幂等：归档已归档的会话 /

@@ -472,6 +472,7 @@ class TestEnterOperational:
                 "session-eviction",
                 "session-archive",
                 "session-catalog",
+                "archive-compress",
                 "db-reclaim",
                 "spill-retention",
             }

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from wing.background.archive_compress import archive_compress_job
 from wing.background.db_reclaim import db_reclaim_job
 from wing.background.job import PeriodicJob
 from wing.background.scheduler import BackgroundScheduler
@@ -36,6 +37,7 @@ def build_background_jobs(*, config: Config, runtime: WingRuntime) -> list[Perio
         eviction_job(config, runtime),
         archive_job(config, runtime),
         catalog_job(runtime),
+        archive_compress_job(runtime),
         db_reclaim_job(),
         spill_retention_job(),
     ]
