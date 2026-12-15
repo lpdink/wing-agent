@@ -21,7 +21,12 @@ from typing import Any
 import pytest
 
 from wing.agent.event_sink import AgentEventSink
-from wing.agent.react_loop import InvalidGenerationError, ReActLoop
+from wing.agent.react_loop import (
+    GENERATION_RETRY_BASE_DELAY,
+    GENERATION_RETRY_MAX_DELAY,
+    InvalidGenerationError,
+    ReActLoop,
+)
 from wing.event import NoticeEvent
 from wing.event_bus import event_bus
 from wing.provider.base import PendingToolView, RequestOptions, StreamAccumulator
@@ -34,11 +39,33 @@ from wing.schema import (
     ToolUseBlock,
 )
 
-#: 重试参数注入：0 退避、小次数（避免真实等待）；生产默认口径为
-#: 10 次、3s 起步指数退避、封顶 180s（见 ReActLoop._config 注释）。
-_NO_WAIT = SimpleNamespace(max_retries=2, max_retry_delay=0.0)
+#: 重试次数注入：小次数（阶梯短、断言可数）。**不再**用 ``max_retry_delay=0.0``
+#: 关等待——无效生成的重试退避是模块常量（``GENERATION_RETRY_BASE_DELAY`` /
+#: ``GENERATION_RETRY_MAX_DELAY``，显式 ``max_delay`` 优先于 ``_config``），
+#: 配置里的 0.0 已经管不到这条路径。关等待由文件级 autouse fixture
+#: ``retry_delays`` 替换 ``asyncio.sleep`` 完成。
+_RETRY_BUDGET = SimpleNamespace(max_retries=2)
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
+
+
+@pytest.fixture(autouse=True)
+def retry_delays(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """把 with_retry 的退避睡换成记录器——不依赖 config 的 ``max_retry_delay``。
+
+    替换的是 ``wing.common.with_retry.asyncio.sleep``，即**进程里那个 asyncio
+    模块对象**上的属性（``with_retry`` 里 ``import asyncio`` 拿的是同一个
+    模块）：本文件所有用例的 ``await asyncio.sleep(...)`` 都变成不 yield 的
+    记录器。没人靠真 sleep 让出事件循环（本文件全绿 <0.1s），后续若要在这
+    文件里加靠 ``await asyncio.sleep(0)`` 让出的用例，得先绕开这个 fixture。
+    """
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float, *a: Any, **k: Any) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", fake_sleep)
+    return delays
 
 
 class _Ctx:
@@ -144,7 +171,7 @@ def _make_loop(cm: _FakeCM, provider: _FakeProvider) -> ReActLoop:
         current_options=lambda: RequestOptions(),
         stream=True,
     )
-    loop._config = _NO_WAIT
+    loop._config = _RETRY_BUDGET
     return loop
 
 
@@ -328,7 +355,7 @@ class TestInvalidGenerationRetry:
         cm = _FakeCM()
         provider = _FakeProvider([_empty(), _empty()])
         loop = _make_loop(cm, provider)
-        loop._config = SimpleNamespace(max_retries=1, max_retry_delay=0.0)
+        loop._config = SimpleNamespace(max_retries=1)
 
         with pytest.raises(InvalidGenerationError):
             await loop._call_llm_validated(_Ctx(), model="m")
@@ -387,3 +414,26 @@ class TestInvalidGenerationRetry:
 
         assert msg.content == "recovered"
         assert second.calls == 1
+
+
+class TestGenerationLadder:
+    """无效生成重试的退避阶梯：不继承传输层的 ``max_retry_delay``。"""
+
+    @pytest.mark.asyncio
+    async def test_ladder_does_not_inherit_the_transport_backoff(self, retry_delays):
+        """退避 = min(base * 2**attempt, cap)（1s 起步 / 8s 封顶），不是传输层那套。
+
+        ``max_retry_delay`` 给的是生产值 180s：若这条阶梯跟着传输层走，
+        延迟会是 ``[3.0, 6.0, 12.0]``（旧行为）。次数仍走 ``max_retries``。
+        """
+        provider = _FakeProvider([_empty() for _ in range(4)])
+        loop = _make_loop(_FakeCM(), provider)
+        loop._config = SimpleNamespace(max_retries=3, max_retry_delay=180.0)
+
+        with pytest.raises(InvalidGenerationError):
+            await loop._call_llm_validated(_Ctx(), model="m")
+
+        assert provider.calls == 4  # 1 次 + 3 次重试
+        # 字面量是故意的：常量调了必须来改这个用例。
+        assert (GENERATION_RETRY_BASE_DELAY, GENERATION_RETRY_MAX_DELAY) == (1.0, 8.0)
+        assert retry_delays == [1.0, 2.0, 4.0], retry_delays  # 改前是 [3.0, 6.0, 12.0]

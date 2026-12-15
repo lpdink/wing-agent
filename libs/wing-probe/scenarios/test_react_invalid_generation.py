@@ -11,7 +11,8 @@
 
 - ``test_empty_generation_retries_then_succeeds``：空响应 → 无效 → 重试成功；
   事件序 ``user_message_accepted → turn_started → notice → text →
-  assistant_turn → turn_result``；notice 带 attempt / max_attempts；空轮不落链；
+  assistant_turn → turn_result``；notice 带 attempt / max_attempts /
+  retry_in_s（退避走无效生成自己的阶梯 1s，不跟传输层的 max_retry_delay）；空轮不落链；
   重试请求上下文与首轮一致（无效轮次没有塞进任何消息）。
 - ``test_truncated_tool_call_keeps_content_and_retries``：未收敛 tool call 被
   截断 → content 提交、tool call 不提交 → 重试（续跑）；补发的 tool call 真实
@@ -29,7 +30,14 @@ EMPTY_MODEL = "probe/react-invalid-empty"
 TRUNCATED_MODEL = "probe/react-invalid-truncated"
 
 
-@pytest.mark.probe_env(models=[EMPTY_MODEL])
+@pytest.mark.probe_env(
+    models=[EMPTY_MODEL],
+    # 退避覆盖成生产值（180s）：probe 默认把 ``max_retry_delay`` 压到 1.0 求快，而
+    # 1.0 恰好与新阶梯的首发延迟撞成同一个数——不覆盖的话 ``retry_in_s`` 在改前
+    # 改后都是 1.0，下面那条断言就白写。覆盖成 180 才分得开「跟传输层走（3.0）」与
+    # 「自己的阶梯（1.0）」。
+    provider_extra={"protocol": "openai", "max_retry_delay": 180.0},
+)
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_empty_generation_retries_then_succeeds(probe: Probe) -> None:
@@ -64,6 +72,9 @@ async def test_empty_generation_retries_then_succeeds(probe: Probe) -> None:
     # 重试口径跟随 provider 配置（probe 配置 max_retries=2）——接线验证：
     # 若未接线，这里会是 with_retry 默认的 10。
     assert notices[0].data["max_attempts"] == 2, notices[0].data
+    # 退避走无效生成自己的阶梯（1s 起步），不是传输层的 max_retry_delay=180
+    # （那会给出 with_retry 默认 base_delay 的 3.0）。
+    assert notices[0].data["retry_in_s"] == 1.0, notices[0].data
     session.watch.assert_never("error")
 
     # 空轮不落链：历史只有正常的 user/assistant。

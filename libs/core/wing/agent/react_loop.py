@@ -58,6 +58,15 @@ class InvalidGenerationError(RuntimeError):
     error_class = "invalid_generation"
 
 
+#: 无效生成重试的退避阶梯（秒）：起步 / 封顶。**刻意**与 provider 传输层的
+#: ``max_retry_delay``（默认 180s）分家：那条阶梯扛的是限流 / 5xx，等一会儿上游
+#: 真的会恢复；这条重试的是「模型答了个空」——同一份请求再抽一次采样，等 3 分钟
+#: 不会让下一次采样更容易出结果，只把抽签速率降到每 3 分钟一次。
+#: 次数仍随 provider 的 ``max_retries``（覆盖不变，见 ``ReActLoop._config``）。
+GENERATION_RETRY_BASE_DELAY = 1.0
+GENERATION_RETRY_MAX_DELAY = 8.0
+
+
 @dataclass
 class _TurnAccumulator:
     """单次 turn 的累计状态（局部对象，不暴露）。"""
@@ -132,9 +141,12 @@ class ReActLoop:
         # 运行时可变配置（由 WingAgent 在构造与 provider 切换时同步）
         self.max_turns: int | None = None
         self.steer: bool = get_config().steer
-        # `with_retry` 参数解析源（装饰器经实例的 `_config` 读取
-        # max_retries / max_retry_delay）——见 `_config` property：
-        # 默认实时跟随当前 provider 配置，测试可注入替身覆盖。
+        # `with_retry` 参数解析源（见 `_config` property：默认实时跟随当前
+        # provider 配置，测试可注入替身覆盖）：由它供给 `max_retries`（次数
+        # 预算，传输层与无效生成重试共用）；`max_retry_delay` 只喂传输层那条
+        # 阶梯——无效生成重试用的是模块常量 `GENERATION_RETRY_BASE_DELAY` /
+        # `GENERATION_RETRY_MAX_DELAY`（显式 `max_delay` 优先于本配置，测试关
+        # 等待要替换 `asyncio.sleep`，注入 `max_retry_delay=0` 已经管不到它）。
         self._config_override: object | None = None
         # 当前一轮 LLM 调用的流累积状态（未提交内容的唯一权威）。
         # _call_llm 入口新建并登记，轮提交/中断补提交/turn 收口后置空。
@@ -148,7 +160,10 @@ class ReActLoop:
 
         实时跟随当前 provider 的配置——池换新（reload）后**无需任何逐会话
         同步**；每次 `_call_llm_validated` 入口解析一次（单条重试阶梯内不
-        中途变更）。测试可经 setter 注入小值替身，避免真实等待。
+        中途变更）。这里供给 `max_retries`（次数预算）与传输层的
+        `max_retry_delay`；无效生成重试的**退避**不走它（模块常量
+        `GENERATION_RETRY_BASE_DELAY` / `GENERATION_RETRY_MAX_DELAY`）。测试可
+        经 setter 注入小值替身缩小次数，关等待则替换 `asyncio.sleep`。
         """
         if self._config_override is not None:
             return self._config_override
@@ -412,6 +427,8 @@ class ReActLoop:
 
     @with_retry(
         label="模型生成",
+        base_delay=GENERATION_RETRY_BASE_DELAY,
+        max_delay=GENERATION_RETRY_MAX_DELAY,
         retry_on=(InvalidGenerationError,),
         observer_subject=LLMRetryStage.GENERATION,
     )
