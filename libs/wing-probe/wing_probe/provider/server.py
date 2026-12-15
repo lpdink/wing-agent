@@ -36,6 +36,7 @@ from aiohttp import web
 
 from wing_probe.provider.request_log import RequestLog
 from wing_probe.provider.script import (
+    HTTPError,
     Script,
     ScriptError,
     ScriptRegistry,
@@ -88,6 +89,13 @@ def _error_response(status: int, message: str, *, code: str) -> web.Response:
     return web.json_response(
         {"error": {"message": message, "type": "probe_error", "code": code}},
         status=status,
+    )
+
+
+def _http_error_response(error: HTTPError) -> web.Response:
+    """剧本指定的上游错误：状态码与 body 原样回给客户端（不解析、不包装）。"""
+    return web.Response(
+        status=error.status, text=error.body, content_type="application/json"
     )
 
 
@@ -288,6 +296,9 @@ class FakeProvider:
             return _error_response(
                 500, f"{exc}\n{self.scripts.describe()}", code=exc.code
             )
+
+        if turn.http_error is not None:
+            return _http_error_response(turn.http_error)
 
         completion_id = f"chatcmpl-probe-{logged.index}"
         created = int(logged.at_wall)

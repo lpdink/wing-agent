@@ -11,6 +11,8 @@
 - **流中 error 事件**（Anthropic）：抛错触发重试，截断轮次绝不作为成功轮提交；
 - **非流式总超时**：``timeout_total`` 到点即失败，压缩不半提交（链零变更）；
 - **无效轮次的重试预算**：持续空响应最终上报错误，不是无限重试；
+- **上游 4xx 是终态**：除 408 / 425 / 429 外的 4xx 一次即抛（不进退避阶梯、不发
+  重试 notice），上游 body 原样上报；**5xx 照旧重试**到预算耗尽；
 - **重试开关与连接池配置**：``max_retries: 0`` 单次尝试即上报，``max_connections:
   null`` 是合法配置（池形态在 HTTP 面不可观测，只钉接受面）。
 """
@@ -23,7 +25,7 @@ from typing import Any
 import pytest
 from _session_helpers import midjoin_snapshot
 
-from wing_probe import Probe, Turn
+from wing_probe import HTTPError, Probe, Turn
 from wing_probe.driver import DriverHttpError
 
 OPENAI_MODEL = "probe/transport-openai"
@@ -35,6 +37,13 @@ EXHAUST_MODEL = "probe/transport-exhaust"
 SINGLE_ATTEMPT_MODEL = "probe/transport-single-attempt"
 UPSTREAM_500_MODEL = "probe/transport-upstream-500"
 UPSTREAM_500_ANTHROPIC_MODEL = "probe/transport-upstream-500-anthropic"
+UPSTREAM_400_MODEL = "probe/transport-upstream-400"
+UPSTREAM_400_ANTHROPIC_MODEL = "probe/transport-upstream-400-anthropic"
+
+#: 上游 4xx 的 body（短：``ProviderHTTPError`` 只截前 1000 字符进错误文本）。
+UPSTREAM_400_BODY = (
+    '{"error":{"message":"model not found","type":"invalid_request_error"}}'
+)
 
 #: 首块超时（秒）：比流内停顿短，于是"响应头都到不了"。
 HEADER_TIMEOUT = 0.2
@@ -378,5 +387,53 @@ async def test_upstream_http_error_is_retried_then_reported_with_its_body(
     assert "500" in message, failure.data
     # 一次逻辑调用的剧本消费上界 = 1 + max_retries(=2)
     assert probe.requests.count(model) == 3, probe.requests.summary()
+    view = probe.history(session)
+    assert [m["role"] for m in view.messages()] == ["user"], view.describe()
+
+
+# ── 上游 4xx（终态） ────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param(
+            UPSTREAM_400_MODEL,
+            marks=pytest.mark.probe_env(
+                models=[UPSTREAM_400_MODEL], provider_extra=protocol_env()
+            ),
+        ),
+        pytest.param(
+            UPSTREAM_400_ANTHROPIC_MODEL,
+            marks=pytest.mark.probe_env(
+                models=[UPSTREAM_400_ANTHROPIC_MODEL],
+                provider_extra=protocol_env(protocol="anthropic"),
+            ),
+        ),
+    ],
+)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_upstream_4xx_is_terminal_and_reported_on_the_first_failure(
+    probe: Probe, model: str
+) -> None:
+    """上游 4xx（model 名写错 / key 过期 / 路径写错）：一发即止，不进退避阶梯。
+
+    与上一个用例（5xx 重试到预算耗尽）成对：4xx 是上游对**请求本身**的终态拒绝，
+    重试不会改变结果——只会把报错时间拖成 11 次尝试 / 909 秒。用户必须立刻看见
+    上游的说法（body 原样上报），而不是一排「x 秒后重试」的 notice。
+    """
+    probe.register(model, Turn.of(http_error=HTTPError(400, UPSTREAM_400_BODY)))
+    session = await probe.session(model=model)
+
+    await session.send("go")
+    failure = await session.watch.expect("error", within=30)
+
+    message = json.dumps(failure.data, ensure_ascii=False)
+    assert "400" in message, failure.data
+    assert "model not found" in message, failure.data
+    # 一发即止：1 次上游请求（对照 5xx 的 1 + max_retries = 3 次）、0 条重试 notice
+    assert probe.requests.count(model) == 1, probe.requests.summary()
+    assert session.watch.events("notice") == []
     view = probe.history(session)
     assert [m["role"] for m in view.messages()] == ["user"], view.describe()

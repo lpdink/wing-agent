@@ -17,6 +17,7 @@ from _fake_provider import (
 )
 
 from wing_probe.provider.script import (
+    HTTPError,
     Script,
     ScriptExhaustedError,
     ScriptRegistry,
@@ -259,6 +260,69 @@ def test_truncated_conflicts_with_finish() -> None:
 def test_turn_describe_mentions_truncated() -> None:
     assert "truncated" in Turn.of(text="x", truncated=True).describe()
     assert "truncated" not in Turn.of(text="x").describe()
+
+
+# ── 剧本指定的上游 HTTP 错误（``Turn.http_error``） ──────────────
+
+
+def test_http_error_status_must_be_an_error_status() -> None:
+    with pytest.raises(ValueError, match="status"):
+        HTTPError(200, "ok")
+    assert HTTPError(400, "nope").status == 400
+
+
+def test_http_error_turn_rejects_content_knobs() -> None:
+    """错误轮没有响应体可流：产出旋钮会被静默忽略，所以构造期就报错。"""
+    with pytest.raises(ValueError, match="text"):
+        Turn.of(text="x", http_error=HTTPError(400, "nope"))
+    with pytest.raises(ValueError, match="tool_calls"):
+        Turn.of(
+            tool_calls=[ToolCall("Bash", {"command": "ls"})],
+            http_error=HTTPError(400, "nope"),
+        )
+    with pytest.raises(ValueError, match="finish"):
+        Turn.of(finish="stop", http_error=HTTPError(400, "nope"))
+    # 只有 http_error 才是合法的错误轮
+    assert Turn.of(http_error=HTTPError(400, "nope")).http_error == HTTPError(
+        400, "nope"
+    )
+
+
+def test_turn_describe_mentions_http_error() -> None:
+    described = Turn.of(http_error=HTTPError(404, '{"error":"not found"}')).describe()
+    assert "http_error=404" in described
+    assert "not found" in described
+    assert "http_error" not in Turn.of(text="x").describe()
+
+
+@pytest.mark.asyncio
+async def test_scripted_http_error_is_returned_verbatim() -> None:
+    """剧本指定的状态码与 body 原样回给客户端（流式与非流式请求同一入口）。"""
+    body = '{"error":{"message":"model not found","type":"invalid_request_error"}}'
+    async with running_provider() as provider:
+        provider.register(
+            MODEL,
+            Script(
+                Turn.of(http_error=HTTPError(400, body)),
+                Turn.of(http_error=HTTPError(404, '{"error":"no such path"}')),
+            ),
+        )
+        async with httpx.AsyncClient(
+            base_url=provider.base_url, timeout=10.0, trust_env=False
+        ) as client:
+            streamed = await client.post("/chat/completions", json=request_body(MODEL))
+            assert streamed.status_code == 400
+            assert streamed.text == body
+
+            non_streamed = await client.post(
+                "/chat/completions", json=request_body(MODEL, stream=False)
+            )
+            assert non_streamed.status_code == 404
+            assert non_streamed.text == '{"error":"no such path"}'
+
+        # 错误轮同样留档（诊断能看出这次请求打到了哪个 model）
+        assert provider.requests.count(MODEL) == 2
+        assert provider.requests.get(MODEL, 0).body["messages"][0]["content"] == "hi"
 
 
 def test_frames_carry_delay_between_chunks() -> None:

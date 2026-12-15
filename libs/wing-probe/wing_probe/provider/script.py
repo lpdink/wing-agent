@@ -146,6 +146,25 @@ class ToolCall:
         return [text[start:end] for start, end in zip(bounds, bounds[1:])]
 
 
+@dataclass(frozen=True)
+class HTTPError:
+    """剧本指定的上游 HTTP 错误（``Turn.http_error``）：状态码 + 响应体。
+
+    ``body`` 原样写出（不解析、不包装）——网关把它整段放进 ``ProviderHTTPError``
+    的错误文本里，所以场景可以直接断言「上游说什么，用户就看见什么」。
+    """
+
+    status: int
+    body: str = ""
+
+    def __post_init__(self) -> None:
+        if not 400 <= self.status <= 599:
+            # 2xx/3xx 不会被 raise_with_body 抛成错误：这个旋钮只表达失败。
+            raise ValueError(
+                f"HTTPError.status must be an error status (400..599), got {self.status}"
+            )
+
+
 @dataclass
 class Turn:
     """剧本中的一轮：模型这一轮吐什么。
@@ -184,6 +203,12 @@ class Turn:
     （对应用户侧的首 token 等待），``header_delay`` 撑开的是"请求在飞、头还没到"
     （对应 provider 的首块超时 ``timeout_first_chunk``）。非流式响应同样遵守
     （那份等待与 ``first_delay`` 取较大者）。
+
+    ``http_error``：这一轮**不产出补全**，直接让假 Provider 回一个上游 HTTP 错误
+    （``HTTPError(status, body)``，body 原样写出）——上游 4xx / 5xx 的重试口径
+    由它驱动（传输层对终态 4xx 一次即抛、5xx 照旧重试）。与内容旋钮（``text`` /
+    ``thinking`` / ``tool_calls`` / ``noise`` / ``truncated`` / ``finish``）互斥：
+    错误轮没有响应体可流，那些旋钮会被静默忽略。
     """
 
     thinking: str | None = None
@@ -201,6 +226,7 @@ class Turn:
     usage_in_delta: bool = False
     noise: tuple[str, ...] = ()
     noise_after: str = "first_frame"
+    http_error: HTTPError | None = None
 
     def __post_init__(self) -> None:
         self.tool_calls = list(self.tool_calls)
@@ -237,6 +263,23 @@ class Turn:
                 "Turn.truncated cannot declare finish "
                 "(a truncated stream is cut before the finish frame)"
             )
+        if self.http_error is not None:
+            # 错误轮没有响应体可流：产出旋钮一律不会被读，静默忽略比报错更贵。
+            content_knobs = {
+                "thinking": bool(self.thinking),
+                "text": bool(self.text),
+                "tool_calls": bool(self.tool_calls),
+                "noise": bool(self.noise),
+                "truncated": self.truncated,
+                "finish": self.finish is not None,
+            }
+            set_knobs = [name for name, on in content_knobs.items() if on]
+            if set_knobs:
+                raise ValueError(
+                    "Turn.http_error cannot be combined with content knobs "
+                    f"({', '.join(set_knobs)}): an error turn answers with an HTTP "
+                    "error instead of a completion, so they would be silently ignored"
+                )
 
     @classmethod
     def of(
@@ -257,6 +300,7 @@ class Turn:
         usage_in_delta: bool = False,
         noise: Sequence[str] = (),
         noise_after: str = "first_frame",
+        http_error: HTTPError | None = None,
     ) -> Turn:
         """关键字形式构造（可读性优先，与 design 示例一致）。"""
         return cls(
@@ -275,6 +319,7 @@ class Turn:
             usage_in_delta=usage_in_delta,
             noise=tuple(noise),
             noise_after=noise_after,
+            http_error=http_error,
         )
 
     @property
@@ -330,6 +375,10 @@ class Turn:
             parts.append(f"noise={list(self.noise)!r}")
             if self.noise_after != "first_frame":
                 parts.append(f"noise_after={self.noise_after}")
+        if self.http_error is not None:
+            parts.append(
+                f"http_error={self.http_error.status} {self.http_error.body!r}"
+            )
         return f"Turn({', '.join(parts)})"
 
 
