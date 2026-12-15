@@ -6,12 +6,12 @@
 
 - ``day``：稠密（窗口内每天都有一行，空天全 0）——热力图直接画，消费方不做日历数学；
 - ``origin``：恰好两行、顺序固定（``me`` / ``agents``），归属按目录里的
-  ``parent_session_id``；目录里没有的会话按 ``me`` 计（不知道就当是自己开的）；
+  ``parent_session_id``，目录里没有的会话按 ``me`` 计；明细与总计共享读快照；
 - ``session`` / ``workspace`` / ``agent``：都来自 per-session 聚合，按桶相加；
 - ``model`` / ``tool``：只有一边的度量可归因（工具行没有 model 列、模型行没有工具名），
   另一边恒为 0。
 
-``totals`` 永远由独立的全量查询给出（不依赖被 ``limit`` 截断的行），因此消费方的
+``totals`` 始终汇总整个窗口的用量，因此消费方的
 TOTAL 行永远可对账；行和 ≠ totals 只发生在「不可归因」与「被截断」两种情形。
 """
 
@@ -96,13 +96,21 @@ def usage_report(
         # 库降级时不判：读不到 ≠ 不存在（端点照常 200 + 全零）。
         raise LookupError(f"session not found: {scope!r}")
 
-    rows, truncated = _rows(metrics, window, group_by, limit)
+    if group_by == "origin":
+        me, agents, totals = metrics.by_origin(window)
+        rows = [
+            Row(key, measures) for key, measures in zip(ORIGIN_VALUES, (me, agents))
+        ]
+        truncated = False
+    else:
+        rows, truncated = _rows(metrics, window, group_by, limit)
+        totals = None
     return {
         # ``data_since`` 是「流水从哪天起」——不是窗口的一部分（``Window.wire`` 不动），
         # 而是随响应一起给出的全局事实，供消费方标注「更早的日子没有读数」。
         "range": {**window.wire(), "data_since": metrics.earliest_day()},
         "group_by": group_by,
-        "totals": metrics.totals(window).wire(),
+        "totals": (metrics.totals(window) if totals is None else totals).wire(),
         "rows": [row.wire() for row in rows],
         "truncated": truncated,
     }
@@ -160,8 +168,6 @@ def _rows(
     """按维度出行；第二个返回值是「行被 ``limit`` 截断了吗」。"""
     if group_by == "day":
         return _day_rows(metrics, window), False
-    if group_by == "origin":
-        return _origin_rows(metrics, window), False
     if group_by == "model":
         return _cut(_rank(_model_rows(metrics, window), by_tokens=True), limit)
     if group_by == "tool":
@@ -184,19 +190,6 @@ def _day_rows(metrics: MetricsStore, window: Window) -> list[Row]:
     measures = metrics.by_day(window)
     return [
         Row(key=day, measures=measures.get(day, Measures())) for day in window.days()
-    ]
-
-
-def _origin_rows(metrics: MetricsStore, window: Window) -> list[Row]:
-    """恰两行、顺序固定：``me``（根会话）在前、``agents``（有父的会话）在后。"""
-    buckets = metrics.by_session(window)
-    me = sum_measures([b.measures for b in buckets if b.parent_session_id is None])
-    agents = sum_measures(
-        [b.measures for b in buckets if b.parent_session_id is not None]
-    )
-    return [
-        Row(key=ORIGIN_VALUES[0], measures=me),
-        Row(key=ORIGIN_VALUES[1], measures=agents),
     ]
 
 

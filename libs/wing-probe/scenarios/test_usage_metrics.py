@@ -369,6 +369,17 @@ async def test_lineage_splits_me_and_agents(probe: Probe) -> None:
     assert agents["sessions"] == 1
     assert body["totals"]["prompt_tokens"] == 100
 
+    scoped = await _usage(
+        probe, group_by="origin", session_id=root.session_id, tree=True, limit=1
+    )
+    assert scoped["rows"] == body["rows"]
+    assert scoped["totals"] == body["totals"]
+    assert scoped["truncated"] is False
+    assert me["sessions"] == agents["sessions"] == 1
+    assert scoped["totals"]["sessions"] == 2
+    for name in ADDITIVE:
+        assert scoped["totals"][name] == me[name] + agents[name], name
+
 
 @pytest.mark.probe_env(
     models=[

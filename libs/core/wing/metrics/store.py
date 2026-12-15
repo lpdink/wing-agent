@@ -10,8 +10,7 @@
   （库降级 / 拿不到写锁 / 事务回滚）时的**回退**——任何情况下都不返回全零；它同时是
   对拍单测的参照实现（两条源在 7 个维度 × 11 个度量的 ``totals`` 与 ``rows`` 逐值相同）。
 
-两条源的**列形状逐列相同**，所以维度查询本身一字不改（``_TOTALS`` / ``_BY_DAY`` /
-``_BY_SESSION`` / ``_BY_MODEL`` / ``_BY_TOOL`` 都吃一个源子查询）；语义对齐的每一条都
+两条源的**列形状逐列相同**，每条聚合查询都使用对应的源子查询。语义对齐的每一条都
 钉在 ``tests/test_usage_rollup.py`` 的对拍里：
 
 - **「一天」按写盘机的本地日历日**：``substr(ts, 1, 10)``（``ts`` 是
@@ -97,12 +96,28 @@ _TOTALS = f"SELECT {_MEASURE_COLUMNS} FROM ({{contributions}})"
 #: 按天：``day`` 来自摊平流，稠密化由 ``report`` 负责（SQL 只出有数据的天）。
 _BY_DAY = f"SELECT day, {_MEASURE_COLUMNS} FROM ({{contributions}}) GROUP BY day"
 
-#: 按会话：一次拿到 7 个维度里 4 个（session / origin / workspace / agent）的全部素材。
+_PER_SESSION = f"SELECT session_id, {_MEASURE_COLUMNS} FROM ({{contributions}}) GROUP BY session_id"
+
+#: 按会话：session / workspace / agent 的共同素材。
 _BY_SESSION = f"""
 SELECT b.*, cat.parent_session_id AS parent_session_id,
        cat.workspace AS workspace, cat.template_name AS template_name
-FROM (SELECT session_id, {_MEASURE_COLUMNS} FROM ({{contributions}}) GROUP BY session_id) b
+FROM ({_PER_SESSION}) b
 LEFT JOIN session_catalog cat ON cat.session_id = b.session_id
+"""
+
+# 每个非 NULL 会话已经去重。归属保持原先逐会话转整数的口径，总计包含无会话 ID 的用量。
+_ORIGIN_SUMS = ", ".join(
+    f"SUM(CAST({name} AS INTEGER)) AS {name}" for name in MEASURE_FIELDS
+)
+_FULL_SUMS = ", ".join(f"SUM({name}) AS {name}" for name in MEASURE_FIELDS)
+_BY_ORIGIN = f"""
+WITH per_session AS ({_PER_SESSION})
+SELECT typeof(cat.parent_session_id) = 'text' AS is_agent, {_ORIGIN_SUMS}
+FROM per_session b LEFT JOIN session_catalog cat ON cat.session_id = b.session_id
+WHERE typeof(b.session_id) = 'text' GROUP BY 1
+UNION ALL
+SELECT NULL, {_FULL_SUMS} FROM per_session
 """
 
 #: 模型维度的**单行贡献**：只有 LLM 侧列（工具与用户消息行没有 model 列）。
@@ -152,7 +167,7 @@ SELECT tool_name,
 FROM ({{tool}}) GROUP BY tool_name
 """
 
-# ── 卷源（``usage_rollup``）：列名/列序与现算源逐列相同，故上面五条维度查询一字不改 ─────
+# ── 卷源（``usage_rollup``）：列名/列序与现算源逐列相同 ─────
 # 窗口是 ``day`` 上的半开区间（同分桶的 ``substr(ts, 1, 10)``），``_scope_predicate(window)`` 原样拼在后面：
 # ``session_id = ?`` / ``_SCOPE_TREE`` 递归闭包两态与现算源同形（``wing info <sid>`` since=all + tree 靠它）。
 
@@ -460,6 +475,16 @@ class MetricsStore:
                 )
             )
         return buckets
+
+    def by_origin(self, window: Window) -> tuple[Measures, Measures, Measures]:
+        """从同一读快照取出 ``(me, agents, totals)``。"""
+        sql, params = self._sources(window).contributions
+        buckets = {
+            row["is_agent"]: _measures(row)
+            for row in self._rows(_BY_ORIGIN.format(contributions=sql), params)
+        }
+        zero = Measures()
+        return buckets.get(0, zero), buckets.get(1, zero), buckets.get(None, zero)
 
     def by_model(self, window: Window) -> list[ModelBucket]:
         """按 ``(provider, model)`` 聚合（``model`` 是调用名，provider 是承载它的那个）。"""
