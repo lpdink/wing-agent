@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -372,7 +373,7 @@ class TestArchiveIndexRebuild:
         monkeypatch.setattr(
             store,
             "resolve_archived_id",
-            lambda sid: "Team-A" if sid == "team-a" else None,
+            lambda sid, **_: "Team-A" if sid == "team-a" else None,
         )
 
         assert [e.id for e in store.list_archived()] == ["Team-A"]
@@ -391,6 +392,90 @@ class TestArchiveIndexRebuild:
 
         assert sorted(e.id for e in store.list_archived()) == ["s2", "s3"]
         assert sorted(e["id"] for e in _index(store)) == ["s2", "s3"]
+
+    def test_list_archived_lists_the_archive_dir_once(
+        self, root: Path, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """归档目录整批只列一次：50 条条目不在对账循环里各列一遍（O(N²) → O(N)）。
+
+        计数预算 ≤ 2 次的构成：1 次快照（``_archive_dir_names``）+ 1 次
+        ``_scan_archive_entries`` 的 ``root.iterdir()``（收编路径；``Path.iterdir``
+        最终落到 ``os.listdir``）。将来把快照传进 ``_scan_archive_entries`` 把上限
+        压到 1 次时，就按这条改断言。
+        """
+        for i in range(50):
+            _seed(store, f"s{i:02d}")
+            store.archive(f"s{i:02d}")
+        archive = store._archive_root()
+        real_listdir = os.listdir
+        calls = 0
+
+        def counting_listdir(path="."):
+            nonlocal calls
+            if Path(path) == archive:  # 只数归档目录；其它路径一律透传
+                calls += 1
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, "listdir", counting_listdir)
+
+        assert len(store.list_archived()) == 50
+        assert calls <= 2, f"listdir({archive}) x{calls}"
+
+    def test_transient_listdir_failure_never_rewrites_archived_at(
+        self, root: Path, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """归档目录瞬时不可读（EMFILE / EIO）→ 与基线同为抛错，索引字节不变。
+
+        绝不能「吞掉错误 → 每条 real=None → 收编路径重新收编 → ``archived_at``
+        全部抹成 None 落盘」：那是不可逆的元数据丢失，基线（逐条 ``os.listdir``
+        没有 try）永远走不到。只有 ``FileNotFoundError`` 可以吞成空集。
+        """
+        for i in range(3):
+            _seed(store, f"s{i}")
+            store.archive(f"s{i}")
+        index = root / ".archive" / "index.json"
+        before = index.read_bytes()
+        archive = store._archive_root()
+        real_listdir = os.listdir
+        failed = False
+
+        def flaky_listdir(path="."):
+            nonlocal failed
+            if Path(path) == archive and not failed:  # 只让归档目录的第一次列目录失败
+                failed = True
+                raise PermissionError(13, "Too many open files")
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, "listdir", flaky_listdir)
+
+        with pytest.raises(OSError):
+            store.list_archived()
+        assert failed
+        assert index.read_bytes() == before
+        assert all(e["archived_at"] is not None for e in _index(store))
+
+    def test_vanished_archive_root_empties_the_list_and_heals_the_index(
+        self, root: Path, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """归档区读索引后消失（``FileNotFoundError``）→ 空列表、索引自愈成空。
+
+        这是 ``_archive_dir_names`` **唯一**吞掉的异常：基线里每条
+        ``target.is_dir()`` 全 False（根本不进 ``os.listdir``），同样剔光条目并写回
+        空索引——逐字同结果。
+        """
+        _seed(store, "s1")
+        store.archive("s1")
+        real_read = store._read_archive_index
+
+        def read_then_remove():
+            entries = real_read()
+            shutil.rmtree(root / ".archive")
+            return entries
+
+        monkeypatch.setattr(store, "_read_archive_index", read_then_remove)
+
+        assert store.list_archived() == []
+        assert _index(store) == []
 
 
 class TestMemoryStoreHasNoArchive:
