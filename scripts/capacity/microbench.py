@@ -321,8 +321,8 @@ async def _read_wakeup(
     再对「每读帧数 → µs/读」做最小二乘，分离出固定项与每帧边际项。
     每档固定写 `writes` 次（而不是固定帧数）：于是每个样本都平均同样多次唤醒，
     高「每读帧数」档不会退化成「只采到三五次唤醒」。
-    拟合用的 `us_per_read` 取合格轮次的中位数。这是空闲单连接下的唤醒成本，
-    目标连接数下的成本由 `_read_scale` 实测。
+    拟合用的 `us_per_read` 取合格轮次的中位数。每事件成本及 `reads_per_write`
+    取同一个最低成本轮次。目标连接数下的成本由 `_read_scale` 实测。
     """
     out: list[Reading] = []
     out_notes: list[str] = []
@@ -441,7 +441,8 @@ async def _read_scale(
                 dropped += 1
                 continue
             accepted.append((us_per_event, ratio))
-        if not accepted:
+        degraded = not accepted
+        if degraded:
             accepted.append((us_per_event, ratio))
             notes.append(
                 f"⚠ {conns} 连接档的所有样本都发生了批量读（reads/event < 0.8）："
@@ -450,6 +451,13 @@ async def _read_scale(
         elif dropped:
             notes.append(f"{conns} 连接档丢弃 {dropped} 个批量读样本")
         cost, reads_per_event = min(accepted, key=lambda sample: sample[0])
+        extra = {
+            "conns": float(conns),
+            "reads_per_event": reads_per_event,
+            "events_per_s": float(conns * TARGET_FPS),
+        }
+        if degraded:
+            extra["degraded"] = 1.0
         out.append(
             Reading(
                 key=f"scale:{conns}",
@@ -457,11 +465,7 @@ async def _read_scale(
                 us_per_event=cost,
                 samples=[cost for cost, _ in accepted],
                 stat="min",
-                extra={
-                    "conns": float(conns),
-                    "reads_per_event": reads_per_event,
-                    "events_per_s": float(conns * TARGET_FPS),
-                },
+                extra=extra,
             )
         )
     return out, notes
@@ -642,6 +646,7 @@ def _selftest_eventbus_check() -> None:
 
 
 def _stage(fn: Callable[[], None], n: int, repeats: int) -> list[float]:
+    """每轮调用 `fn` 处理 `n` 个事件，读数含每个事件的 Python 回调开销。"""
     samples: list[float] = []
     for _ in range(repeats):
         started = time.process_time()
@@ -730,6 +735,7 @@ if __name__ == "__main__":
 
 #: 基线网关的单帧写超时。
 WRITE_TIMEOUT_S = 60.0
+WS_STARTUP_TIMEOUT_S = 10.0
 
 
 def _egress_batches(payloads: Sequence[str], coalesce: int) -> list[list[Frame]]:
@@ -798,12 +804,18 @@ async def _egress_once(events: int, coalesce: int) -> float:
     )
     serving = asyncio.create_task(server.serve())
     try:
-        async with asyncio.timeout(10.0):
-            while not server.started:
-                if serving.done():
-                    serving.result()
-                    raise RuntimeError("WebSocket server exited before startup")
-                await asyncio.sleep(0.01)
+        try:
+            async with asyncio.timeout(WS_STARTUP_TIMEOUT_S):
+                while not server.started:
+                    if serving.done():
+                        serving.result()
+                        raise RuntimeError("WebSocket server exited before startup")
+                    await asyncio.sleep(0.01)
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"WebSocket server did not start within {WS_STARTUP_TIMEOUT_S:g} s "
+                f"(events={events}, coalesce={coalesce})"
+            ) from exc
         port = server.servers[0].sockets[0].getsockname()[1]
         with subprocess.Popen(
             [
@@ -879,7 +891,8 @@ def _case_egress(events: int, repeats: int, coalesced: int) -> CaseResult:
 def _fit_fixed_marginal(readings: Sequence[Reading]) -> tuple[float, float]:
     """对「每读帧数 → µs/读」做最小二乘，返回 (每次唤醒的固定成本, 每帧的边际成本)。
 
-    拟合使用单连接的读数。目标档的每事件成本和读写比率另行实测。
+    拟合使用单连接各档合格轮次的 `us_per_read` 中位数。各档报告的最低每事件成本
+    和对应的读写比率供单独核对。
     """
     points = [(r.extra["frames_per_write"], r.extra["us_per_read"]) for r in readings]
     if len(points) < 2:
@@ -901,7 +914,8 @@ def _budget(cases: dict[str, CaseResult], conns: int) -> dict[str, Any]:
     """把四个 case 拼成目标档预算（µs/事件 → 核）。
 
     读取与 EventBus 取 `conns` 档，对象/序列化取 `emit` 的复合读数，
-    出网取 `egress` 的 `coalesce=1`。
+    出网取 `egress` 的 `coalesce=1`。`degraded` 表示目标档读取尝试全部被剔除，
+    分量及合计包含末次读取的诊断估算。
     """
     read = cases["read"].by_key(f"scale:{conns}")
     eventbus = cases["eventbus"].by_key(f"text:{conns}")
@@ -934,6 +948,7 @@ def _budget(cases: dict[str, CaseResult], conns: int) -> dict[str, Any]:
             "cores": round(cores(total, conns), 3),
         },
         "reads_per_event": round(read.extra.get("reads_per_event", 0.0), 4),
+        "degraded": bool(read.extra.get("degraded")),
     }
 
 
@@ -993,6 +1008,8 @@ def _print_budget(budget: dict[str, Any]) -> None:
         f" = {target['events_per_s']} 事件/s"
         f"（reads/event = {budget['reads_per_event']:.3f}）"
     )
+    if budget["degraded"]:
+        print("  ⚠ 目标档没有合格的读取样本，合计含末次读取的诊断估算。")
     for row in budget["components"]:
         print(
             f"  {row['name']}：{row['us_per_event']:.2f} µs/事件 → {row['cores']:.2f} 核"
@@ -1150,6 +1167,23 @@ def _selftest_egress_receiver() -> None:
         else:
             raise AssertionError("failed WebSocket startup must abort the reading")
 
+    async def wait_to_start() -> None:
+        await asyncio.Future()
+
+    with (
+        patch.object(uvicorn.Server, "serve", side_effect=wait_to_start),
+        patch(f"{__name__}.WS_STARTUP_TIMEOUT_S", 0),
+    ):
+        try:
+            run_sync(_egress_once(500, 16))
+        except RuntimeError as exc:
+            assert (
+                str(exc)
+                == "WebSocket server did not start within 0 s (events=500, coalesce=16)"
+            )
+        else:
+            raise AssertionError("WebSocket startup timeout must abort the reading")
+
     real_popen = subprocess.Popen
 
     def launch_receiver(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
@@ -1168,18 +1202,18 @@ def _selftest_report() -> None:
         return frames * 2e-6, frames, frames
 
     async def scale(_url: str, conns: int, _frames: int) -> tuple[float, float]:
-        return (4, 0.91) if conns == 100 else (conns + 20, 0.81)
+        return (4, target_ratio) if conns == 100 else (conns + 20, 0.81)
 
     async def egress(_events: int, coalesce: int) -> float:
         return 8 if coalesce == 1 else 1
 
-    for flags, repeats in (
-        ((), 3),
-        (("--full",), 4),
-        (("--repeats", "1"), 1),
-        (("--repeats", "2"), 2),
-        (("--full", "--repeats", "2"), 2),
-        (("--repeats", "5"), 5),
+    for flags, repeats, target_ratio in (
+        ((), 3, 0.91),
+        (("--full",), 4, 0.91),
+        (("--repeats", "1"), 1, 0.79999),
+        (("--repeats", "2"), 2, 0.91),
+        (("--full", "--repeats", "2"), 2, 0.91),
+        (("--repeats", "5"), 5, 0.91),
     ):
         full = "--full" in flags
         bus_idx, stage_idx = iter(range(1, 9)), iter(range(1, 4))
@@ -1243,9 +1277,15 @@ def _selftest_report() -> None:
         expected_costs = [4, 30 + offset, 100 + offset, 8]
         budget = report["budget"]
         assert budget["target"] == {"conns": 100, "fps": 50, "events_per_s": 5000}
+        degraded = target_ratio < 0.8
+        expected_ratio = round(target_ratio, 4)
         assert (
-            budget["reads_per_event"] == sources[0]["extra"]["reads_per_event"] == 0.91
+            budget["reads_per_event"]
+            == sources[0]["extra"]["reads_per_event"]
+            == expected_ratio
         )
+        assert budget["degraded"] is degraded
+        assert ("degraded" in sources[0]["extra"]) is degraded
         for row, part, expected in zip(
             sources, budget["components"], expected_costs, strict=True
         ):
