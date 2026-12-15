@@ -317,6 +317,147 @@ class TestRetryOnFilter:
         assert obj.calls == 3
 
 
+class TestShouldRetryFilter:
+    """`should_retry`：逐异常的判据（如「上游 4xx 是终态」）。
+
+    判否 = 终态：立刻抛出，不睡、不重试、不发 notice；observer 仍收一次
+    ``exhausted=True``（与 ``retry_on`` 落空同一条路）。两条 wrapper（协程 /
+    async generator）各测一遍——判据漏传其中一条就等于没生效。
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("generator", [False, True])
+    async def test_rejected_error_is_not_retried(self, generator, monkeypatch):
+        error = RuntimeError("terminal 4xx")
+        observed: list[tuple[str, Exception, bool]] = []
+        sleeps: list[float] = []
+
+        async def record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr(
+            "wing.common.with_retry._retry_observer",
+            lambda subject, exc, exhausted: observed.append((subject, exc, exhausted)),
+        )
+        monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", record_sleep)
+
+        host = Flaky()
+
+        @with_retry(
+            max_retries=5,
+            base_delay=0.01,
+            max_delay=10.0,
+            observer_subject="transport",
+            should_retry=lambda exc: not isinstance(exc, RuntimeError),
+        )
+        async def coroutine(provider):
+            assert provider is host  # provider 位承载 mock host
+            host.attempts += 1
+            raise error
+
+        @with_retry(
+            max_retries=5,
+            base_delay=0.01,
+            max_delay=10.0,
+            observer_subject="transport",
+            should_retry=lambda exc: not isinstance(exc, RuntimeError),
+        )
+        async def stream(provider):
+            assert provider is host  # provider 位承载 mock host
+            host.attempts += 1
+            yield "chunk-1"
+            raise error
+
+        with pytest.raises(RuntimeError) as caught:
+            if generator:
+                async for _ in stream(host):
+                    pass
+            else:
+                await coroutine(host)
+
+        assert caught.value is error
+        assert host.attempts == 1, "判否即终态：不再进入下一次尝试"
+        assert sleeps == [], "不进退避阶梯"
+        assert observed == [("transport", error, True)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("generator", [False, True])
+    async def test_accepted_error_still_retries(self, generator, monkeypatch):
+        """判据放行 = 与现在一致：退避后重试到成功。"""
+        sleeps: list[float] = []
+
+        async def record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", record_sleep)
+
+        host = Flaky()
+
+        @with_retry(
+            max_retries=3,
+            base_delay=0.5,
+            max_delay=10.0,
+            observer_subject="transport",
+            should_retry=lambda exc: isinstance(exc, TimeoutError),
+        )
+        async def coroutine(provider):
+            assert provider is host  # provider 位承载 mock host
+            host.attempts += 1
+            if host.attempts < 3:
+                raise TimeoutError("retryable")
+            return "ok"
+
+        @with_retry(
+            max_retries=3,
+            base_delay=0.5,
+            max_delay=10.0,
+            observer_subject="transport",
+            should_retry=lambda exc: isinstance(exc, TimeoutError),
+        )
+        async def stream(provider):
+            assert provider is host  # provider 位承载 mock host
+            host.attempts += 1
+            if host.attempts < 3:
+                raise TimeoutError("retryable")
+            yield "ok"
+
+        if generator:
+            assert [item async for item in stream(host)] == ["ok"]
+        else:
+            assert await coroutine(host) == "ok"
+        assert host.attempts == 3
+        assert sleeps == [0.5, 1.0]
+
+    @pytest.mark.asyncio
+    async def test_retry_on_and_should_retry_both_have_to_pass(self, monkeypatch):
+        """两道筛子取交集：类型对但判据说否 → 仍不重试。"""
+        sleeps: list[float] = []
+
+        async def record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", record_sleep)
+
+        host = Flaky()
+
+        @with_retry(
+            max_retries=3,
+            base_delay=0.01,
+            max_delay=10.0,
+            retry_on=(ValueError,),
+            should_retry=lambda exc: False,
+        )
+        async def run(provider):
+            assert provider is host  # provider 位承载 mock host
+            host.attempts += 1
+            raise ValueError("typed but terminal")
+
+        with pytest.raises(ValueError, match="typed but terminal"):
+            await run(host)
+        assert host.attempts == 1
+        assert sleeps == []
+
+
 class TestRetryLabel:
     """`label`：通知 / 日志的可读主体名（None 时用函数名）。"""
 

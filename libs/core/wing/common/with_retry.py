@@ -93,9 +93,22 @@ def _resolve_retry_params(
     )
 
 
-def _should_retry(exc: Exception, retry_on: tuple[type[Exception], ...] | None) -> bool:
-    """本次失败是否值得重试：``retry_on`` 为 None 时重试全部 ``Exception``。"""
-    return retry_on is None or isinstance(exc, retry_on)
+def _should_retry(
+    exc: Exception,
+    retry_on: tuple[type[Exception], ...] | None,
+    should_retry: Callable[[Exception], bool] | None = None,
+) -> bool:
+    """本次失败是否值得重试：``retry_on`` 为 None 时重试全部 ``Exception``。
+
+    两道筛子都要过：``retry_on``（异常类型名单）与 ``should_retry``（逐异常的
+    判据，如「上游 4xx 是终态」）。``should_retry`` 只做判定、不得抛异常——
+    它在 ``except`` 块里被直接调用，抛了会顶掉原异常。
+    """
+    if retry_on is not None and not isinstance(exc, retry_on):
+        return False
+    if should_retry is not None and not should_retry(exc):
+        return False
+    return True
 
 
 async def _await_backoff(
@@ -127,6 +140,7 @@ def with_retry(
     label: str | None = None,
     *,
     observer_subject: str | None = None,
+    should_retry: Callable[[Exception], bool] | None = None,
 ) -> Callable:
     """指数退避重试。支持协程、异步生成器和返回异步迭代器的同步工厂。
 
@@ -142,6 +156,11 @@ def with_retry(
         （如 provider 的传输重试）叠加放大重试次数。
     label: 通知 / 日志里的可读主体名（如「模型生成」）；None 时用函数名。
     observer_subject: observer 专用主体，仅显式指定时通知 observer。
+    should_retry: 逐异常的判据（``Callable[[Exception], bool]``）；返回 False
+        表示这次失败是终态——立刻抛出，不睡、不重试、不发重试通知（observer
+        仍收到一次 ``exhausted=True``，与 ``retry_on`` 落空同一条路）。在
+        ``retry_on`` 之外再筛一层：两道都通过才重试。默认 None（不筛）。
+        回调只做判定、不得抛异常（它在 ``except`` 块里被直接调用）。
     """
 
     def decorator(func: Callable) -> Callable:
@@ -161,7 +180,7 @@ def with_retry(
                     try:
                         return await func(*args, **kwargs)
                     except Exception as e:
-                        if not _should_retry(e, retry_on):
+                        if not _should_retry(e, retry_on, should_retry):
                             _notify_retry_observer(observer_subject, e, exhausted=True)
                             raise
                         last_exc = e
@@ -196,7 +215,7 @@ def with_retry(
                         yield item
                     return
                 except Exception as e:
-                    if not _should_retry(e, retry_on):
+                    if not _should_retry(e, retry_on, should_retry):
                         _notify_retry_observer(observer_subject, e, exhausted=True)
                         raise
                     last_exc = e
