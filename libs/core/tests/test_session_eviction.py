@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -24,6 +25,8 @@ from wing.event import DeliveredEvent
 from wing.event_bus import event_bus
 from wing.runtime import WingRuntime
 from wing.schema import Message
+from wing.session import SessionManager
+from wing.store import MemorySessionStore
 
 
 def _runtime() -> WingRuntime:
@@ -458,3 +461,62 @@ class TestHydration:
             assert runtime.sm.get_session(sid) is not None
         finally:
             runtime.unsubscribe("client-x", sid)
+
+
+class TestWaitTeardowns:
+    """``wait_teardowns`` 的等待语义（issue #347）。"""
+
+    def test_ignores_finished_tasks(self):
+        """集合里躺着一个**已完成**的 task 时，`wait_teardowns` 仍必须返回。
+
+        ``_schedule_teardown`` 的清理是 ``task.add_done_callback(_teardowns.discard)``：
+        done callback 只是排进 ready 队列，轮到它之前集合里留着一个 ``done()`` 的
+        task；而 ``await asyncio.gather(已完成的 task)`` **不挂起**（子 task 全完成时
+        同步 ``set_result``）——``while`` 于是成了不让出事件循环的忙转，那个 discard
+        被永久饿死，函数永不返回（#347 的 py-spy 栈就停在 gather 上）。
+
+        等待放在独立线程 + 独立事件循环里：红态靠 ``join(2.0)`` 判定（2 秒的红），
+        不必把整轮 pytest 卡到全局 timeout。自建 manager 而不是复用别人的
+        ——红态线程取消不掉，会一直转下去，残留状态不能漏给后续用例。
+        """
+        manager = SessionManager(
+            {"memory": MemorySessionStore()}, default_backend="memory"
+        )
+        observed: dict[str, int] = {}
+        errors: list[BaseException] = []
+
+        async def exercise() -> None:
+            async def noop() -> None:
+                return None
+
+            task = asyncio.get_running_loop().create_task(noop())
+            manager._teardowns.add(task)
+            task.add_done_callback(manager._teardowns.discard)
+            # 一次 sleep(0) 之后 noop 已完成、discard 排进 ready 队列但还没轮到
+            # ——正是「集合里有一个已完成 task」的那个窗口。
+            await asyncio.sleep(0)
+            assert task.done()
+            assert task in manager._teardowns
+
+            await manager.wait_teardowns()
+            observed["tracked"] = len(manager._teardowns)
+
+            await asyncio.sleep(0)  # 让排队的 discard 落地
+            observed["tracked_after_discard"] = len(manager._teardowns)
+
+        def runner() -> None:
+            try:
+                asyncio.run(exercise())
+            except BaseException as e:  # noqa: BLE001 — 转交给主线程断言
+                errors.append(e)
+
+        thread = threading.Thread(target=runner, daemon=True)
+        thread.start()
+        thread.join(2.0)
+
+        assert not thread.is_alive(), "wait_teardowns 没有返回（忙转 / 挂死）"
+        assert not errors, errors
+        # 清理是 discard 回调的职责，不是 wait_teardowns 的：返回时集合里仍留着
+        # 那个已完成 task（别顺手 clear()，那会打破 _schedule_teardown 的约定）。
+        assert observed["tracked"] == 1
+        assert observed["tracked_after_discard"] == 0
