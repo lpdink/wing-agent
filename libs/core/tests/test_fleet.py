@@ -146,7 +146,7 @@ def test_ssh_discovery_keeps_conditional_include_order_and_ignores_cycles(tmp_pa
     ]
 
 
-def test_ssh_discovery_bounds_literal_host_matching(tmp_path, monkeypatch):
+def test_ssh_discovery_bounds_literal_host_evaluation(tmp_path, monkeypatch):
     config = tmp_path / "config"
     aliases = [f"dev{i:03d}" for i in range(100)]
     config.write_text(
@@ -154,19 +154,42 @@ def test_ssh_discovery_bounds_literal_host_matching(tmp_path, monkeypatch):
         + "Host *\n User builder\n"
     )
     matches_host = ssh_config._matches_host
+    read = ssh_config._read
     calls = 0
+    visits = 0
+
+    class CountingDirectives(list):
+        def __iter__(self):
+            nonlocal visits
+            for directive in super().__iter__():
+                visits += 1
+                yield directive
+
+        def __getitem__(self, index):
+            nonlocal visits
+            result = super().__getitem__(index)
+            visits += len(result) if isinstance(index, slice) else 1
+            return result
+
+    def count_reads(*args, **kwargs):
+        directives = read(*args, **kwargs)
+        directives.all = CountingDirectives(directives.all)
+        return directives
 
     def count_matches(*args, **kwargs):
         nonlocal calls
         calls += 1
         return matches_host(*args, **kwargs)
 
+    monkeypatch.setattr(ssh_config, "_read", count_reads)
     monkeypatch.setattr(ssh_config, "_matches_host", count_matches)
     assert [
         (host.alias, host.hostname, host.user)
         for host in discover_hosts(config, FleetConfig())
     ] == [(alias, f"{alias}.example", "builder") for alias in aliases]
     assert calls <= 3 * len(aliases)
+    # Count both alias collection and indexed evaluation.
+    assert visits <= 7 * len(aliases)
 
 
 def test_fleet_settings_map_value_paths():
