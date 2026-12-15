@@ -584,7 +584,9 @@ mod tests {
         assert!(!title_was_dropped(None, None));
         assert!(!title_was_dropped(None, Some("auto title")));
 
-        // 两条 warn 路径都要真的走一遍（读回缺席 / 没丢）。
+        // 两条 warn 路径都要真的走一遍（读回缺席 / 没丢）。装一个默认 subscriber：
+        // 没有 subscriber 时 tracing 的 callsite 不启用，宏体一行都不会执行。
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
         warn_if_title_dropped(Some("p-46"), None);
         warn_if_title_dropped(Some("p-46"), Some("p-46"));
     }

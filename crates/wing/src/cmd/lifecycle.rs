@@ -310,4 +310,23 @@ mod tests {
         assert!(text.contains("session_id:  s1"), "{text}");
         assert!(text.contains("messages:    0"), "{text}");
     }
+
+    /// `wing new` 的文本回执带读回的标题（`title:` 那一行只在有名字时出现）。
+    #[test]
+    fn the_new_receipt_prints_the_read_back_title() {
+        let base = NewOutput {
+            session_id: "s1".into(),
+            parent_session_id: None,
+            title: None,
+            template_name: "default".into(),
+            workspace: None,
+            backend: "file".into(),
+            tags: Vec::new(),
+        };
+        print_new(&base);
+        print_new(&NewOutput {
+            title: Some("p-46 提案".into()),
+            ..base
+        });
+    }
 }

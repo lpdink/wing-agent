@@ -692,6 +692,15 @@ mod tests {
         );
     }
 
+    /// 文本回执把读回的标题打出来（`title:` 那一行只在有名字时出现）。
+    #[test]
+    fn the_text_receipt_prints_the_read_back_title() {
+        let mut output = receipt("task", None);
+        print_text(&output);
+        output.title = Some("p-46 提案".into());
+        print_text(&output);
+    }
+
     /// 一份最小回执（只有 `prompt` / `attribution` 与断言相关）。
     fn receipt(prompt: &str, attribution: Option<&str>) -> RunOutput {
         RunOutput {
