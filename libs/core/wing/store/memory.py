@@ -7,8 +7,10 @@ wing/store/memory.py — 内存后端（不落盘）。
 
 from __future__ import annotations
 
+import io
+import json
 import threading
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
 
 from wing.common.utils import validate_session_id
 from wing.store.base import MessageLog, SessionStore
@@ -155,6 +157,45 @@ class MemorySessionStore(SessionStore):
                     return FileRef(name=candidate, path=None, bytes=len(data))
                 candidate = disambiguated_file_name(safe, index)
                 index += 1
+
+    # ── 历史原文（内容检索）──────────────────────
+
+    scannable = True
+
+    def _has_records(self, session_id: str) -> bool:
+        message_log = self._logs.get(session_id)
+        return (
+            message_log is not None and next(message_log.iter_all(), None) is not None
+        )
+
+    def iter_history_ids(self) -> Iterator[str]:
+        """有历史记录的内存会话（空壳会话对内容检索没有意义）。"""
+        for session_id in self._logs:
+            if self._has_records(session_id):
+                yield session_id
+
+    def has_history(self, session_id: str) -> bool:
+        """该会话在内存里有历史可扫（内容检索的判据：与 file 后端的「在盘即算」同一个意思）。"""
+        validate_session_id(session_id)
+        return self._has_records(session_id)
+
+    def open_history(self, session_id: str) -> BinaryIO:
+        """把内存里的记录按**落盘形态**串成字节流——内存后端没有文件可扫。
+
+        内容检索只认字节（子串匹配 + 只解析命中行），所以这里现造一份流：每行一条
+        ``json.dumps(..., ensure_ascii=False)``，与 file 后端落盘的行同形（同一个
+        ``append`` 契约的产物）。代价是这一份历史的临时拷贝——内存后端的会话本来就
+        不落盘、活不过重启，这个量级与它的生命周期相称。
+        """
+        validate_session_id(session_id)
+        message_log = self._logs.get(session_id)
+        if message_log is None:
+            raise FileNotFoundError(session_id)
+        payload = b"".join(
+            json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n"
+            for record in message_log.iter_all()
+        )
+        return io.BytesIO(payload)
 
     # ── 查询 ──────────────────────────────────
 

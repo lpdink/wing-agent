@@ -802,9 +802,10 @@ async def find_sessions(
 
     口径：**字面子串 + ASCII 大小写不敏感**（不是正则、不分词）；按行迭代、只解析
     命中的那一行；扫描顺序是会话**从新到旧**，命中总数封顶 ``MAX_MATCHES``（早停砍
-    的是最旧的尾巴）。两种截断分得开：``truncated`` = 扫描被上限中止，
-    ``scanned.matched_sessions > len(hits)`` = 命中行被 ``limit`` 截。范围是 **live
-    区**——归档区（``.archive/``）不搜。
+    的是最旧的尾巴，且上限只在**会话边界**上生效——一份会话要么完整扫完要么不扫）。
+    两种截断分得开：``truncated`` = 扫描被上限中止，``scanned.matched_sessions >
+    len(hits)`` = 命中行被 ``limit`` 截。范围是 **live 区**（file 后端的
+    ``history.jsonl`` + 内存后端的进程内历史）——归档区（``.archive/``）不搜。
 
     **零水合**：整条路径读盘扫字节 + 只查内存里现存的会话状态，不 load / 不 resume
     / 不发事件（``status`` 不在内存一律 ``inactive``）。``session=<id>`` 的 200 判据

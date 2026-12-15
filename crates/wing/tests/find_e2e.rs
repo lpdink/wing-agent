@@ -7,7 +7,7 @@
 //!    `--session` 就不发这个键；
 //! 2. 输出契约：人类表给出可直接复制的会话 id 与片段，尾部固定一句"搜了 N 个 live
 //!    会话（归档不在里面）"，两种截断（命中上限 / `--limit`）各自明说；`--json` 是
-//!    端点响应**原样**；
+//!    端点响应经镜像字段重序列化后的单行 JSON（不是手抄的子集）；
 //! 3. 错误口径：本地先拦空检索词与越界 `--limit`（**不发请求**）；网关的 404 按
 //!    `--session` 分成"这个会话没有 live 历史"与"它被归档了（给恢复出口）"两种说法；
 //!    其它错误原样带出。
@@ -176,7 +176,7 @@ async fn the_human_table_carries_the_id_snippet_and_the_scope_footer() {
 }
 
 #[tokio::test]
-async fn json_prints_the_gateway_response_verbatim() {
+async fn json_is_the_gateway_response_through_the_mirror() {
     let (stub, home) = start("json", 200, payload()).await;
     let (code, stdout, stderr) = run_wing(
         &[

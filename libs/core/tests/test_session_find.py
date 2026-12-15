@@ -34,7 +34,7 @@ from wing.gateway.routes.session import router as session_router
 from wing.session import SessionArchivedError, SessionManager
 from wing.session import find as find_mod
 from wing.session.find import scan_order, scan_sessions
-from wing.store import FileSessionStore
+from wing.store import FileSessionStore, MemorySessionStore
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
@@ -273,6 +273,96 @@ def test_event_echoes_are_not_counted_as_separate_hits(tmp_path: Path) -> None:
     assert row.ts == "2026-01-01T00:00:01"
 
 
+def test_fact_events_with_their_own_text_still_count(tmp_path: Path) -> None:
+    """`error` / `diff_content` / `ask*` 这些落盘事件带**独有正文**，照常算命中。
+
+    只排除 `user_message_accepted`（user 正文的逐字副本）——一刀切排除 `role="event"`
+    会让 Edit 的 diff 上下文、工具报错、提问与答复永远搜不到。
+    """
+    path = _write_history(
+        tmp_path,
+        SID,
+        [
+            {
+                "role": "event",
+                "type": "error",
+                "ts": "2026-01-01T00:00:01",
+                "message": "provider said NEEDLE",
+                "detail": "trace",
+            },
+            {
+                "role": "event",
+                "type": "diff_content",
+                "ts": "2026-01-01T00:00:02",
+                "path": "/tmp/x.py",
+                "old_text": "old line",
+                "new_text": "the NEEDLE line",
+                "new_start_line": 1,
+            },
+            {
+                "role": "event",
+                "type": "ask_settled",
+                "ts": "2026-01-01T00:00:03",
+                "questions": [{"id": "q1", "question": "run NEEDLE?"}],
+                "answer": "yes",
+            },
+        ],
+    )
+    outcome = scan_sessions([SID], _opener({SID: path}), "NEEDLE")
+
+    assert outcome.scan.matches == 3
+    row = outcome.matches[0]
+    assert row.count == 3
+    assert row.role == "event"
+    assert "run NEEDLE?" in row.snippet, row.snippet
+    assert row.ts == "2026-01-01T00:00:03"
+
+
+def test_a_diff_event_snippets_its_new_text(tmp_path: Path) -> None:
+    path = _write_history(
+        tmp_path,
+        SID,
+        [
+            {
+                "role": "event",
+                "type": "diff_content",
+                "ts": TS,
+                "path": "/tmp/x.py",
+                "new_text": "def f():\n    return NEEDLE\n",
+                "new_start_line": 1,
+            }
+        ],
+    )
+    outcome = scan_sessions([SID], _opener({SID: path}), "NEEDLE")
+    assert "return NEEDLE" in outcome.matches[0].snippet
+
+
+def test_the_echo_of_a_user_message_is_the_only_thing_excluded(tmp_path: Path) -> None:
+    """`user_message_accepted` 逐字复制 user 正文 → 排除；别的 event 照算。"""
+    path = _write_history(
+        tmp_path,
+        SID,
+        [
+            {"role": "user", "ts": "2026-01-01T00:00:01", "content": "NEEDLE here"},
+            {
+                "role": "event",
+                "type": "user_message_accepted",
+                "ts": "2026-01-01T00:00:01.000001",
+                "content": "NEEDLE here",
+            },
+            {
+                "role": "event",
+                "type": "error",
+                "ts": "2026-01-01T00:00:02",
+                "message": "NEEDLE",
+            },
+        ],
+    )
+    outcome = scan_sessions([SID], _opener({SID: path}), "NEEDLE")
+    assert outcome.scan.matches == 2, "user 消息 + error 事件；回声不算"
+    assert outcome.matches[0].count == 2
+
+
 def test_the_newest_matching_record_represents_the_session(tmp_path: Path) -> None:
     """一个会话一行：ts / role / snippet 取**最新**命中，count 数全部命中。"""
     path = _write_history(
@@ -292,12 +382,10 @@ def test_the_newest_matching_record_represents_the_session(tmp_path: Path) -> No
     assert "middle NEEDLE" in row.snippet
 
 
-def test_the_match_cap_drops_the_half_read_session_and_stops(tmp_path: Path) -> None:
-    """倒序扫 + 命中上限：撞上限的那一份整份丢弃，砍掉的是最旧的尾巴。
+def test_the_match_cap_stops_at_a_session_boundary(tmp_path: Path) -> None:
+    """上限只在**会话边界**上生效：撞上限的那一份是完整扫完的，不是「读了半场」。
 
-    记录是旧→新读的：撞上限意味着只读了那一份的**旧半场**，把它报出来就是「把最旧
-    的命中当成最新命中」。所以它不进结果、也不进 ``sessions``（没被完整扫过）——
-    ``truncated`` 说明为什么，``sessions < sessions_total`` 对得上。
+    记录是旧→新读的，半途停下会把最旧的命中当成最新命中——所以绝不半途停。
     """
     records = [{"role": "user", "ts": TS, "content": "NEEDLE"} for _ in range(2)]
     paths = {
@@ -306,15 +394,45 @@ def test_the_match_cap_drops_the_half_read_session_and_stops(tmp_path: Path) -> 
     outcome = scan_sessions(scan_order(paths), _opener(paths), "NEEDLE", max_matches=2)
 
     assert outcome.truncated is True
-    assert outcome.scan.sessions == 0, "第一个（最新）会话就撞上限 → 它被整份丢弃"
+    assert outcome.scan.sessions == 1, "第一个（最新）会话扫完就撞上限，更旧的不再扫"
     assert outcome.scan.sessions_total == 3
     assert outcome.scan.sessions < outcome.scan.sessions_total
     assert outcome.scan.matches == 2
-    assert outcome.matches == [], "宁可不给行，也不给一条把最旧命中当最新的错行"
+    assert [match.session_id for match in outcome.matches] == [NEWEST]
+    assert outcome.matches[0].count == 2, "撞上限的那一份被完整读完：count 是真的"
+
+
+def test_a_session_with_exactly_the_cap_is_a_complete_scan(tmp_path: Path) -> None:
+    """命中数恰好等于上限、而会话也正好读完 → 不是截断，行照给。"""
+    records = [{"role": "user", "ts": TS, "content": "NEEDLE"} for _ in range(3)]
+    paths = {OLDER: _write_history(tmp_path, OLDER, records)}
+    outcome = scan_sessions([OLDER], _opener(paths), "NEEDLE", max_matches=3)
+
+    assert outcome.truncated is False, "扫完了，没有会话被漏掉"
+    assert outcome.scan.sessions == outcome.scan.sessions_total == 1
+    assert [match.session_id for match in outcome.matches] == [OLDER]
+    assert outcome.matches[0].count == 3
+
+
+def test_a_single_common_word_session_still_reports_its_row(tmp_path: Path) -> None:
+    """`?session=` + 常见词不会因为上限拿到空结果：那一份会话照样被完整扫完。"""
+    records = [
+        {"role": "user", "ts": f"2026-01-01T00:00:{index:02d}", "content": "NEEDLE"}
+        for index in range(5)
+    ]
+    paths = {SID: _write_history(tmp_path, SID, records)}
+    outcome = scan_sessions([SID], _opener(paths), "NEEDLE", max_matches=2)
+
+    assert outcome.truncated is False, "范围内只有这一份会话，扫完就没什么可截的"
+    assert outcome.scan.sessions == 1
+    (row,) = outcome.matches
+    assert row.session_id == SID
+    assert row.count == 5, "count 数的是全部命中，不是上限那一截"
+    assert row.ts == "2026-01-01T00:00:04", "代表行是**最新**那条命中"
 
 
 def test_the_capped_tail_is_the_oldest_sessions(tmp_path: Path) -> None:
-    """上限落在第三个会话：新→旧扫，前两个（更新的）完整保留，最旧的被砍掉。"""
+    """上限落在更旧的会话上：新→旧扫，最新的两份完整保留，最旧的没被扫。"""
 
     def records(marker: str) -> list[dict[str, Any]]:
         return [{"role": "user", "ts": TS, "content": f"{marker} NEEDLE"}]
@@ -323,13 +441,12 @@ def test_the_capped_tail_is_the_oldest_sessions(tmp_path: Path) -> None:
         sid: _write_history(tmp_path, sid, records(sid))
         for sid in (OLDER, MIDDLE, NEWEST)
     }
-    outcome = scan_sessions(scan_order(paths), _opener(paths), "NEEDLE", max_matches=3)
+    outcome = scan_sessions(scan_order(paths), _opener(paths), "NEEDLE", max_matches=2)
 
     assert outcome.truncated is True
     assert outcome.scan.sessions == 2
     assert {match.session_id for match in outcome.matches} == {MIDDLE, NEWEST}
     assert all(match.count == 1 for match in outcome.matches)
-    assert not any(match.session_id == OLDER for match in outcome.matches)
 
 
 def test_an_oversized_line_is_skipped_and_counted(tmp_path: Path) -> None:
@@ -346,6 +463,7 @@ def test_an_oversized_line_is_skipped_and_counted(tmp_path: Path) -> None:
     )
     assert outcome.scan.matches == 2
     assert outcome.scan.skipped_lines == 1
+    assert outcome.scan.bytes == path.stat().st_size, "被跳过的行也真的读过——字节要算上"
 
 
 def test_an_unreadable_history_is_dropped_and_counted(tmp_path: Path) -> None:
@@ -448,6 +566,50 @@ def test_the_hit_row_carries_the_session_name_and_role(tmp_path: Path) -> None:
     assert hit["role"] == "assistant"
     assert hit["ts"] == "2026-01-01T00:00:02"
     assert hit["count"] == 1
+
+
+def test_a_memory_backend_session_is_searchable_too(tmp_path: Path) -> None:
+    """`backend="memory"` 的会话没有落盘历史，但内存里那份照样搜得到（不是 404）。
+
+    「只扫 `scannable` 的后端」不能变成「静默漏掉内存会话」：它们是公开可选项，
+    `?session=` 更不该回一句没发生过的"session not found"。
+    """
+    memory = MemorySessionStore()
+    memory.open_log(SID).append(
+        [
+            {"role": "user", "ts": TS, "content": "内存里的 NEEDLE"},
+            {
+                "role": "event",
+                "type": "user_message_accepted",
+                "ts": TS,
+                "content": "内存里的 NEEDLE",
+            },
+        ]
+    )
+    sm = SessionManager(
+        {"file": FileSessionStore(tmp_path / "sessions"), "memory": memory}
+    )
+
+    report = sm.find_sessions("NEEDLE", limit=20)
+    assert [hit["session_id"] for hit in report["hits"]] == [SID]
+    assert report["hits"][0]["count"] == 1, "回声不算命中"
+    assert report["hits"][0]["name"] == "内存里的 NEEDLE"
+    assert report["scanned"]["sessions"] == 1
+    assert report["scanned"]["sessions_total"] == 1
+
+    single = sm.find_sessions("NEEDLE", limit=20, session_id=SID)
+    assert [hit["session_id"] for hit in single["hits"]] == [SID]
+
+
+def test_an_empty_memory_session_is_still_not_findable(tmp_path: Path) -> None:
+    """内存后端的空壳会话（还没有任何记录）没有历史可搜 —— 仍是 404。"""
+    memory = MemorySessionStore()
+    memory.open_log(SID)
+    sm = SessionManager(
+        {"file": FileSessionStore(tmp_path / "sessions"), "memory": memory}
+    )
+    with pytest.raises(LookupError):
+        sm.find_sessions("NEEDLE", limit=20, session_id=SID)
 
 
 def test_the_limit_cuts_returned_rows_not_the_scan(tmp_path: Path) -> None:

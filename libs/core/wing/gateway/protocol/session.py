@@ -700,14 +700,19 @@ class SessionFindScanned(BaseModel):
 
     sessions: int = Field(
         description=(
-            "**完整扫过**的会话数（枚举后被归档 / 删除的不计；撞上限被丢弃的那一份"
-            "也不计——它只读了旧半场）"
+            "实际扫过的会话数（一份会话要么完整扫完、要么不扫——命中上限只在会话"
+            "边界上生效）；枚举后被归档 / 删除、或读不动的会话不计"
         )
     )
     sessions_total: int = Field(
         description="范围内一共有多少会话（枚举时刻；truncated 时 sessions < 它）"
     )
-    matches: int = Field(description="匹配到的记录条数")
+    matches: int = Field(
+        description=(
+            "匹配到的记录条数（user 正文的落盘回声 `user_message_accepted` 不重复计；"
+            "撞上限的那一份会话会被读完，所以可能略超上限）"
+        )
+    )
     matched_sessions: int = Field(
         description="命中的会话数（> len(hits) ⇒ 命中行被 limit 截了）"
     )
@@ -716,7 +721,7 @@ class SessionFindScanned(BaseModel):
         default=0,
         description="读不动（权限 / IO 故障）被整份丢弃的会话数（网关日志有 warning）",
     )
-    bytes: int = Field(description="实际读过的历史字节数")
+    bytes: int = Field(description="实际读过的历史字节数（含被跳过的超长行）")
     elapsed_ms: int = Field(description="扫描耗时（毫秒；只算扫描本身）")
 
 

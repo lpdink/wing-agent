@@ -11,15 +11,20 @@
   ``find`` 的语义要可预测，正则留给 ``Grep``。
 - **只解析命中行**：把整份历史 parse 成模型会把 200 ms 变成几秒。
 - **倒序扫描**（会话 id 倒序 = 时间倒序，见 :func:`scan_order`）：``MAX_MATCHES``
-  早停砍掉的是**最旧**的尾巴，保住的是最近的会话。
+  早停砍掉的是**最旧**的尾巴，保住的是最近的会话。上限**只在会话边界上生效**：一份
+  会话要么完整扫完（它的"最新命中"与 ``count`` 都是真的），要么根本不扫——`?session=`
+  因此不会因为常见词而拿到空结果，``matches`` 也可能略超上限（撞上限的那一份被读完）。
 - ``MAX_LINE_BYTES`` 是防御性上界（本机语料最长行 144,687 B，留 58× 余量）：超限的
-  行跳过并计入 ``skipped_lines``（不静默丢）。
-- **事件回声不算命中**：``role="event"`` 的记录（今天只有 ``user_message_accepted``）
-  是消息正文的落盘副本，不是独立的一条正文——同一个词出现一次不该被数两次，也不该让
-  "最新命中记录"显示成 ``event``。
+  行跳过并计入 ``skipped_lines``（不静默丢；字节仍计入 ``bytes``）。
+- **只排除真回声**：``role="event"`` 且 ``type="user_message_accepted"`` 的记录是
+  user 正文的落盘副本——同一个词出现一次不该被数两次，也不该让"最新命中记录"显示成
+  那条回声。其余 ``role="event"`` 的记录（``error`` / ``diff_content`` / ``ask`` /
+  ``ask_settled`` …）带**独有**正文，照常算命中。
 
-本模块只管"怎么扫"（纯函数 + 一个字节源回调）；字节从哪来（``<root>/<sid>/
-history.jsonl``）归存储层（``SessionStore.open_history``），会话名字 / 状态归会话层。
+本模块只管"怎么扫"（纯函数 + 一个字节源回调）；字节从哪来归存储层
+（``SessionStore.open_history``：file 后端是 ``<root>/<sid>/history.jsonl``，内存后端
+把进程内的记录按同一个落盘形态串成流），会话名字 / 状态归会话层。哪些会话参与扫描
+（live 区 + 内存后端；**归档区不参与**）由存储层的 ``scannable`` / ``iter_history_ids`` 决定。
 """
 
 from __future__ import annotations
@@ -50,8 +55,16 @@ SNIPPET_RADIUS = 40
 #: 丢弃超长行剩余部分时的分块大小（只为不吃进内存，值本身没有语义）。
 _DISCARD_CHUNK = 1 << 20
 
-#: 事件记录的 role（消息正文的落盘回声，不参与命中聚合——见模块 docstring）。
+#: 事件记录的 role（reaction 事件 = 事实记录的落盘形态）。
 _EVENT_ROLE = "event"
+
+#: 落盘回声的类型：唯一一条**逐字复制**了别处（user 消息）正文的事件记录。
+_ECHO_TYPE = "user_message_accepted"
+
+#: 事件记录里承载正文的字段（事件各型不同：`error` 的 message/detail、
+#: `diff_content` 的新旧文本、`ask_settled` 的答复…）。`ask*` 的 `questions`
+#: 另收（见 :func:`_event_text`）。
+_EVENT_TEXT_FIELDS = ("message", "detail", "new_text", "old_text", "text", "answer")
 
 
 def scan_order(session_ids: Iterable[str]) -> list[str]:
@@ -107,23 +120,28 @@ class FindOutcome:
     matches: list[SessionMatch]
 
 
-def iter_bounded_lines(stream: BinaryIO, max_line_bytes: int) -> Iterator[bytes | None]:
-    """按行产出 ``stream`` 的原始字节；超 ``max_line_bytes`` 的行产出 ``None``（跳过）。
+def iter_bounded_lines(
+    stream: BinaryIO, max_line_bytes: int
+) -> Iterator[tuple[bytes | None, int]]:
+    """按行产出 ``(原始字节, 这一行读了多少字节)``；超 ``max_line_bytes`` 的行产出 ``(None, …)``。
 
     行边界由 ``readline`` 语义保证（不切行，读缓冲多大都一样）。上界同时限制了单个
     超长行能被物化的字节数：先读 ``max_line_bytes + 1`` 字节，超限就把这一行的剩余
-    部分分块丢弃——一条 1 GB 的坏行不会把 1 GB 吃进内存。
+    部分分块丢弃——一条 1 GB 的坏行不会把 1 GB 吃进内存。被跳过的那一行**读过的
+    字节数照样报出来**（`bytes` 要能解释慢，不能少报最容易解释慢的那部分）。
     """
     while True:
         line = stream.readline(max_line_bytes + 1)
         if not line:
             return
-        if len(line) > max_line_bytes:
+        size = len(line)
+        if size > max_line_bytes:
             while line and not line.endswith(b"\n"):
                 line = stream.readline(_DISCARD_CHUNK)
-            yield None
+                size += len(line)
+            yield None, size
             continue
-        yield line
+        yield line, size
 
 
 def record_text(record: Mapping[str, Any]) -> str:
@@ -138,17 +156,49 @@ def record_text(record: Mapping[str, Any]) -> str:
     if isinstance(content, str) and content:
         return content
     blocks = record.get("content_blocks")
-    if not isinstance(blocks, list):
-        return ""
+    if isinstance(blocks, list):
+        parts: list[str] = []
+        for block in blocks:
+            if not isinstance(block, Mapping):
+                continue
+            for key in ("text", "thinking"):
+                value = block.get(key)
+                if isinstance(value, str) and value:
+                    parts.append(value)
+        if parts:
+            return " ".join(parts)
+    return _event_text(record)
+
+
+def _event_text(record: Mapping[str, Any]) -> str:
+    """事实事件（`error` / `diff_content` / `ask*` …）里承载正文的字段。
+
+    这些事件的正文不在 `content` 上，各型各的字段名——不认它们，命中就只剩一条
+    没有片段的空行。
+    """
     parts: list[str] = []
-    for block in blocks:
-        if not isinstance(block, Mapping):
-            continue
-        for key in ("text", "thinking"):
-            value = block.get(key)
-            if isinstance(value, str) and value:
-                parts.append(value)
+    for key in _EVENT_TEXT_FIELDS:
+        value = record.get(key)
+        if isinstance(value, str) and value:
+            parts.append(value)
+    questions = record.get("questions")
+    if isinstance(questions, list):
+        for item in questions:
+            if not isinstance(item, Mapping):
+                continue
+            question = item.get("question")
+            if isinstance(question, str) and question:
+                parts.append(question)
     return " ".join(parts)
+
+
+def is_echo(record: Mapping[str, Any]) -> bool:
+    """这条记录是不是 user 正文的落盘回声（`user_message_accepted`）。
+
+    只排除**真回声**：其余 `role="event"` 的记录（`error` / `diff_content` /
+    `ask` / `ask_settled` …）带独有正文，照常算命中。
+    """
+    return record.get("role") == _EVENT_ROLE and record.get("type") == _ECHO_TYPE
 
 
 def snippet_around(text: str, needle: str) -> str:
@@ -214,14 +264,17 @@ def scan_sessions(
     ``open_history`` 是**存储侧读口**（:meth:`wing.store.base.SessionStore.open_history`）：
     字节从哪来归存储层管，本模块只管"怎么扫"。
 
-    命中但不合解析的行（截断的尾行 / 非 dict）与事件回声记录（``role="event"``）
-    不计命中、不产生会话行——它们不是独立的正文。
+    命中但不合解析的行（截断的尾行 / 非 dict）与事件回声（``user_message_accepted``
+    ——user 正文的落盘副本，见 :func:`is_echo`）不计命中、不产生会话行；其余事件
+    （`error` / `diff_content` / `ask*` …）带独有正文，照常算命中。
 
-    **撞上限的那一份会话整份丢弃**：记录是按写入序（旧→新）读的，撞上限意味着我们
-    只读了它的**旧半场**——把它报出来就是「把最旧的命中当成最新命中」。宁可少一行
-    （`truncated` 会说明），也不给一条看起来正经的错行。同理，读不动（权限 / IO 错误）
-    的会话整份丢弃并计入 `unreadable` + 一条 warning（失败可见性）；枚举后被归档 /
-    删除（`FileNotFoundError`）是竞态，既不计数也不告警。
+    **上限只在会话边界上生效**：一份会话要么完整扫完、要么根本不扫——记录是按写入序
+    （旧→新）读的，半途停下会把**最旧的**命中当成最新命中。所以撞上限的那一份会被
+    读完（`matches` 因此可能略超上限），之后的更旧会话不再扫；`truncated` 当且仅当
+    确实还有会话没扫（⇒ `sessions < sessions_total`）。
+
+    读不动（权限 / IO 故障）的会话整份丢弃并计入 `unreadable` + 一条 warning
+    （失败可见性）；枚举后被归档 / 删除（`FileNotFoundError`）是竞态，既不计数也不告警。
     """
     needle = query.encode("utf-8").lower()
     started = perf_counter()
@@ -230,23 +283,17 @@ def scan_sessions(
     truncated = False
 
     for session_id in session_ids:
-        capped = False
         try:
             with open_history(session_id) as stream:
-                for line in iter_bounded_lines(stream, max_line_bytes):
+                for line, size in iter_bounded_lines(stream, max_line_bytes):
+                    total_bytes += size
                     if line is None:
                         skipped_lines += 1
                         continue
-                    total_bytes += len(line)
                     if needle not in line.lower():
                         continue
                     record = _parse_line(line)
-                    if record is None:
-                        continue
-                    # 事件回声（`user_message_accepted` 等）是消息正文的副本：
-                    # 它不该把一次出现数成两次，也不该顶掉真正的那条消息。
-                    role = _record_role(record)
-                    if role == _EVENT_ROLE:
+                    if record is None or is_echo(record):
                         continue
                     matches += 1
                     row = per_session.get(session_id)
@@ -257,11 +304,8 @@ def scan_sessions(
                     # 同刻后者胜：文件按写入序，同一条链上靠后的记录更新。
                     if ts >= row.ts:
                         row.ts = ts
-                        row.role = role
+                        row.role = _record_role(record)
                         row.snippet = snippet_around(record_text(record), query)
-                    if matches >= max_matches:
-                        capped = True
-                        break
         except FileNotFoundError:
             # 枚举与打开之间被归档 / 删除：竞态，不是故障，也不产生会话行。
             continue
@@ -271,12 +315,13 @@ def scan_sessions(
             per_session.pop(session_id, None)
             log.warning(f"session find: cannot read history of {session_id!r}: {exc}")
             continue
-        if capped:
-            # 这一份只读了旧半场：代表行（最新命中的 ts / snippet）会是错的，整份丢。
-            per_session.pop(session_id, None)
-            truncated = True
-            break
         scanned += 1
+        # 上限只在**会话边界**上生效：这一份已经完整扫完（代表行是真的最新），
+        # 更旧的会话不再扫。撞上限的那一份不丢——`?session=` 因此不会因为常见词
+        # 拿到空结果，`matches` 也可能略超上限。
+        if matches >= max_matches:
+            truncated = scanned < len(session_ids)
+            break
 
     elapsed_ms = int(round((perf_counter() - started) * 1000))
     matches_sorted = sorted(per_session.values(), key=lambda row: row.ts, reverse=True)

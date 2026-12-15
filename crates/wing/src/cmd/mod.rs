@@ -507,8 +507,9 @@ pub enum Command {
     /// Find sessions by content: one row per matching session, with the snippet
     /// that matched.
     ///
-    /// Scans the **live** sessions' `history.jsonl` **raw bytes** (no index, no
-    /// archive): 260 live sessions / 203 MB takes ~0.2 s. The query is a literal
+    /// Scans the **live** sessions' history — the file backend's `history.jsonl`
+    /// **raw bytes** plus the in-memory backend's records (no index, no archive):
+    /// 260 live sessions / 203 MB takes ~0.2 s. The query is a literal
     /// substring, ASCII case-insensitive — a regex is not a search here (that is
     /// what `Grep` is for). The match is on the raw line, so JSON **key names**
     /// and tool payloads count as hits too, not just message text.
