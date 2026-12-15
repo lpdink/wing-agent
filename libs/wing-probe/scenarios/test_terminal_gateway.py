@@ -175,8 +175,11 @@ async def test_terminal_replays_to_replacement_viewer_and_reports_exit(
                 replay = await second.recv()
                 assert isinstance(replay, bytes)
                 assert b"old-history\r\n" not in replay
-                assert b"history-line-5099\r\n" in replay
-                assert session_line in replay
+                assert b"history-line-0100\r\n" not in replay
+                assert (
+                    b"history-line-5098\r\nhistory-line-5099\r\n" + session_line
+                    in replay
+                )
                 await first.wait_closed()
                 assert (first.close_code, first.close_reason) == (4009, "superseded")
 

@@ -668,6 +668,47 @@ def test_terminal_history_bounds_marker_and_utf8() -> None:
     assert history.replay() == RESET + TRUNCATED + b"ijklmnopq"
 
 
+def test_terminal_history_coalesces_small_chunks_within_byte_limit() -> None:
+    history = TerminalHistory(max_bytes=32_768)
+    data = b"\rprogress: 0000%"
+    for _ in range(4_097):
+        history.append(data)
+
+    assert len(history._chunks) <= 9
+    assert history.replay() == RESET + TRUNCATED + data * 2_048
+
+
+def test_terminal_history_merges_into_cropped_tail_and_preserves_replay() -> None:
+    history = TerminalHistory(max_bytes=5)
+    history.append(b"abcdef")
+    replay = history.replay()
+    assert replay == RESET + TRUNCATED + b"bcdef"
+
+    history.append(b"gh")
+    assert len(history._chunks) == 1
+    assert history.replay() == RESET + TRUNCATED + b"defgh"
+    assert replay == RESET + TRUNCATED + b"bcdef"
+
+
+def test_terminal_history_trims_utf8_and_crlf_across_blocks() -> None:
+    history = TerminalHistory(max_bytes=8_195)
+    for chunk in (b"x" * 8_191, b"\xe4", b"\xbd\xa0"):
+        history.append(chunk)
+    assert len(history._chunks) == 2
+    assert history.replay() == RESET + b"x" * 8_191 + "你".encode()
+
+    large = b"!" * 8_193
+    history.append(large)
+    assert history._chunks[0] is large
+    assert history.replay() == RESET + TRUNCATED + large
+
+    history.append(b"?" * 8_191)
+    history.append(b"\r")
+    assert len(history._chunks[-1]) == 8_192
+    history.append(b"\nnext\n")
+    assert history.replay() == RESET + TRUNCATED + b"next\n"
+
+
 def test_terminal_output_failure_is_logged(
     terminals: TestClient,
     monkeypatch: pytest.MonkeyPatch,
