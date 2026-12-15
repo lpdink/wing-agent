@@ -263,6 +263,7 @@ class ProviderConfig(BaseModel):
     )
     max_retries: int = S(
         doc="LLM 调用失败时的最大重试次数",
+        notes="上游 4xx（除 408 / 425 / 429）是终态：第一次失败就上报，不占用这个预算。",
         apply=ApplyScope.HOT,
         default=10,
     )

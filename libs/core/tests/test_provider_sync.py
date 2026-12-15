@@ -542,3 +542,71 @@ class TestOpenAISync:
         assert items and fake.calls[0]["path"] == "/chat/completions"
         assert fake.calls[0]["json"]["stream"] is False
         assert fake.calls[0]["json"]["enable_thinking"] is True
+
+
+# ── 上游 HTTP 错误的重试口径（走被装饰的 generate） ─────────────
+#
+# 本文件其余用例直调 `_generate_sync`——那条路**绕过** `@with_retry`，测不到
+# 「这次失败值不值得重试」的判据。判据（`should_retry=is_retryable_error`）挂在
+# `_generate_with_retry`（async generator 包装）上，所以下面一律经 `generate`。
+
+#: 上游 4xx 里仍值得重试的三个：408 请求超时 / 425 Too Early / 429 限流。
+RETRYABLE_4XX = (408, 425, 429)
+#: 其余 4xx 是终态：model 名写错、key 过期、URL 写错、上下文超窗。
+TERMINAL_4XX = (400, 401, 403, 404, 422)
+
+
+def _retry_budget_provider():
+    """重试预算真实（默认 max_retries=10）、等待为 0——退避阶梯不花时间。"""
+    return _provider(AnthropicProvider, max_retries=10, max_retry_delay=0.0)
+
+
+class TestUpstreamHttpErrorRetryPolicy:
+    """4xx（除 408/425/429）一次即抛；5xx / 超时 / 限流照旧吃满重试预算。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", TERMINAL_4XX)
+    async def test_terminal_4xx_fails_on_the_first_attempt(self, status_code: int):
+        provider = _retry_budget_provider()
+        fake = await _install(
+            provider, _FakeResponse(status_code=status_code, text='{"error":"nope"}')
+        )
+
+        with pytest.raises(ProviderHTTPError) as excinfo:
+            await _sync_items(
+                provider.generate([Message(role="user", content="hi")], "claude-x")
+            )
+
+        assert excinfo.value.status_code == status_code
+        assert '{"error":"nope"}' in str(excinfo.value), "上游 body 原样上报"
+        assert len(fake.calls) == 1, "终态 4xx 不进重试阶梯"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", RETRYABLE_4XX + (500, 503))
+    async def test_retryable_http_errors_exhaust_the_whole_budget(
+        self, status_code: int
+    ):
+        provider = _retry_budget_provider()
+        fake = await _install(
+            provider, _FakeResponse(status_code=status_code, text="upstream down")
+        )
+
+        with pytest.raises(ProviderHTTPError):
+            await _sync_items(
+                provider.generate([Message(role="user", content="hi")], "claude-x")
+            )
+
+        # 1 次 + max_retries(10)：既没放宽 408/425/429，也没削掉 5xx
+        assert len(fake.calls) == 11
+
+    @pytest.mark.asyncio
+    async def test_timeout_is_still_retried(self):
+        provider = _retry_budget_provider()
+        fake = await _install(provider, error=asyncio.TimeoutError())
+
+        with pytest.raises(TimeoutError, match="LLM request timeout"):
+            await _sync_items(
+                provider.generate([Message(role="user", content="hi")], "claude-x")
+            )
+
+        assert len(fake.calls) == 11, "超时不是 HTTP 4xx：判据一律放行"

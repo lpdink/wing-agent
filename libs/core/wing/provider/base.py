@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Sequence, cast
 
 from wing.common.logger import log
 from wing.common.with_retry import notify_retry_failure, with_retry
+from wing.provider.transport import is_retryable_error
 from wing.schema import (
     CachePart,
     CacheProbe,
@@ -274,7 +275,11 @@ class ModelProvider(ABC):
             if self._retired and self._inflight == 0:
                 await self.aclose()
 
-    @with_retry(label="_generate", observer_subject=LLMRetryStage.TRANSPORT)
+    @with_retry(
+        label="_generate",
+        observer_subject=LLMRetryStage.TRANSPORT,
+        should_retry=is_retryable_error,
+    )
     def _generate_with_retry(
         self,
         messages: list[Message],

@@ -6,6 +6,7 @@
 """
 
 import json
+from collections.abc import Callable
 
 import httpx
 import pytest
@@ -20,6 +21,7 @@ from wing_probe.provider.script import (
     Script,
     ScriptExhaustedError,
     ScriptRegistry,
+    ScriptedHTTPError,
     ToolCall,
     Turn,
     UnregisteredModelError,
@@ -259,6 +261,93 @@ def test_truncated_conflicts_with_finish() -> None:
 def test_turn_describe_mentions_truncated() -> None:
     assert "truncated" in Turn.of(text="x", truncated=True).describe()
     assert "truncated" not in Turn.of(text="x").describe()
+
+
+# ── 剧本指定的上游 HTTP 错误（``Turn.http_error``） ──────────────
+
+
+def test_http_error_status_must_be_an_error_status() -> None:
+    with pytest.raises(ValueError, match="status"):
+        ScriptedHTTPError(200, "ok")
+    assert ScriptedHTTPError(400, "nope").status == 400
+
+
+def test_http_error_turn_rejects_other_knobs() -> None:
+    """错误轮没有补全可流：其余轮次旋钮一律不会被读，所以构造期就报错。
+
+    覆盖面 = 全部轮次旋钮（内容 / 时序 / usage / 噪声 / 截断）：少挡一个，
+    那个旋钮就成了「设了但不生效、``describe()`` 还照样打出来」的假象。
+    """
+    error = ScriptedHTTPError(400, "nope")
+    cases: dict[str, Callable[[], Turn]] = {
+        "text": lambda: Turn.of(text="x", http_error=error),
+        "thinking": lambda: Turn.of(thinking="t", http_error=error),
+        "tool_calls": lambda: Turn.of(
+            tool_calls=[ToolCall("Bash", {"command": "ls"})], http_error=error
+        ),
+        "usage": lambda: Turn.of(usage=Usage(prompt_tokens=1), http_error=error),
+        "finish": lambda: Turn.of(finish="stop", http_error=error),
+        "truncated": lambda: Turn.of(truncated=True, http_error=error),
+        "chunk": lambda: Turn.of(chunk=2, http_error=error),
+        "delay": lambda: Turn.of(delay=0.5, http_error=error),
+        "first_delay": lambda: Turn.of(first_delay=0.5, http_error=error),
+        "header_delay": lambda: Turn.of(header_delay=0.5, http_error=error),
+        "redacted_thinking": lambda: Turn.of(
+            redacted_thinking="blob", http_error=error
+        ),
+        "usage_in_delta": lambda: Turn.of(usage_in_delta=True, http_error=error),
+        "noise": lambda: Turn.of(noise=(": keep-alive\n\n",), http_error=error),
+        "noise_after": lambda: Turn.of(noise_after="first_content", http_error=error),
+    }
+    for knob, build in cases.items():
+        with pytest.raises(ValueError, match=knob):
+            build()
+    # 只有 http_error 才是合法的错误轮
+    assert Turn.of(http_error=error).http_error == error
+
+
+def test_turn_describe_mentions_http_error() -> None:
+    described = Turn.of(
+        http_error=ScriptedHTTPError(404, '{"error":"not found"}')
+    ).describe()
+    assert "http_error=404" in described
+    assert "not found" in described
+    # 错误轮没有补全：派生的 finish=stop 会把它读成「一轮正常补全」
+    assert "finish=" not in described
+    assert "http_error" not in Turn.of(text="x").describe()
+
+
+@pytest.mark.asyncio
+async def test_scripted_http_error_is_returned_verbatim() -> None:
+    """剧本指定的状态码与 body 原样回给客户端（流式与非流式请求同一入口）。"""
+    body = '{"error":{"message":"model not found","type":"invalid_request_error"}}'
+    async with running_provider() as provider:
+        provider.register(
+            MODEL,
+            Script(
+                Turn.of(http_error=ScriptedHTTPError(400, body)),
+                Turn.of(http_error=ScriptedHTTPError(404, '{"error":"no such path"}')),
+            ),
+        )
+        async with httpx.AsyncClient(
+            base_url=provider.base_url, timeout=10.0, trust_env=False
+        ) as client:
+            streamed = await client.post("/chat/completions", json=request_body(MODEL))
+            assert streamed.status_code == 400
+            assert streamed.text == body
+            # 与其它应答同一条留档口径：x-request-id 指向这一发请求
+            assert streamed.headers["x-request-id"] == "probe-0"
+
+            non_streamed = await client.post(
+                "/chat/completions", json=request_body(MODEL, stream=False)
+            )
+            assert non_streamed.status_code == 404
+            assert non_streamed.text == '{"error":"no such path"}'
+            assert non_streamed.headers["x-request-id"] == "probe-1"
+
+        # 错误轮同样留档（诊断能看出这次请求打到了哪个 model）
+        assert provider.requests.count(MODEL) == 2
+        assert provider.requests.get(MODEL, 0).body["messages"][0]["content"] == "hi"
 
 
 def test_frames_carry_delay_between_chunks() -> None:
