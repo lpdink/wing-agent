@@ -714,7 +714,7 @@ def test_ws_invalid_frames_and_media_uploads(tmp_path: Path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_remote_tool_errors_and_host_count():
-    manager = RemoteToolManager(timeout=0)
+    manager = RemoteToolManager(timeout=5.0)
     before = _samples()
     assert manager.host_count == 0
     with pytest.raises(ToolError, match="unavailable"):
@@ -725,6 +725,7 @@ async def test_remote_tool_errors_and_host_count():
     with pytest.raises(ToolError, match="failed to dispatch"):
         await manager._dispatch("host", "tool", {})
     socket.send_text.side_effect = None
+    manager._timeout = 0
     with pytest.raises(ToolError, match="timed out"):
         await manager._dispatch("host", "tool", {})
     manager.fail_client("host", "disconnected")

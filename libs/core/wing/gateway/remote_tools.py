@@ -151,41 +151,48 @@ class RemoteToolManager:
                 f"is not connected"
             )
 
-        # 读一次超时，wait_for 与错误消息共用，避免热重载下两次读取不一致
-        timeout = self._effective_timeout
-
-        call_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
+        timeout = self._effective_timeout
+        deadline = loop.time() + timeout
+        call_id = uuid.uuid4().hex
+        request = ToolCallRequest(call_id=call_id, name=tool_name, arguments=arguments)
         future: asyncio.Future[str] = loop.create_future()
         self._pending[call_id] = future
-        self._client_calls.setdefault(client_id, set()).add(call_id)
-
-        request = ToolCallRequest(call_id=call_id, name=tool_name, arguments=arguments)
-        # per-client 锁串行化对同一 WS 的并发写——agent 并发执行多个远程工具
-        # （asyncio.gather）时，避免对单连接并发 send（ASGI 不保证安全）。
-        lock = self._send_locks.setdefault(client_id, asyncio.Lock())
-        try:
-            async with lock:
-                await ws.send_text(request.model_dump_json())
-        except Exception as e:
-            self._discard_call(client_id, call_id)
-            record_error("tool", "remote_send_failed")
-            raise ToolError(
-                f"remote tool '{tool_name}' failed to dispatch: connection error: {e}"
-            ) from e
+        self._client_calls[client_id].add(call_id)
 
         try:
-            return await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout_at(deadline):
+                async with self._send_locks[client_id]:
+                    if future.done():
+                        return future.result()
+                    try:
+                        payload = request.model_dump_json()
+                        # Taking an idle lock and serializing may never yield to the timer.
+                        expired = loop.time() >= deadline
+                        if not expired:
+                            await ws.send_text(payload)
+                    except Exception as e:
+                        if future.done():
+                            return future.result()
+                        record_error("tool", "remote_send_failed")
+                        raise ToolError(
+                            f"remote tool '{tool_name}' failed to dispatch: connection error: {e}"
+                        ) from e
+                    if expired:
+                        raise TimeoutError
+                return await future
+        except TimeoutError:
             record_error("tool", "remote_timeout")
             raise ToolError(
                 f"remote tool '{tool_name}' timed out after {timeout:.0f}s"
             ) from None
         finally:
-            # 覆盖成功 / 超时 / 取消所有路径：成功时 resolve_result 已清除（幂等），
-            # 取消时（Agent.interrupt()/shutdown() cancel worker，工具跑在 gather 下）
-            # CancelledError 穿过前在此清理，避免 _pending / _client_calls 残留至断连。
             self._discard_call(client_id, call_id)
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                # Disconnect may settle the future just before the task is cancelled.
+                future.exception()
 
     def resolve_result(
         self, client_id: str, call_id: str, result: str, is_error: bool
@@ -196,7 +203,7 @@ class RemoteToolManager:
         结果 resolve host B 的在途调用（多 host 隔离）。call_id 是 uuid 不可
         猜，但归属校验闭合了 RBAC 主题下的这道边界。
 
-        is_error 时以 ToolError 置错——dispatch 侧 wait_for 会抛出它，
+        is_error 时以 ToolError 置错——dispatch 等待 future 时会抛出它，
         agent 据此把结果标记为工具错误。
         """
         calls = self._client_calls.get(client_id)

@@ -130,16 +130,152 @@ async def test_dispatch_error_result_raises_tool_error(manager: RemoteToolManage
 
 
 @pytest.mark.asyncio
-async def test_dispatch_times_out(manager: RemoteToolManager):
-    manager._timeout = 0.05  # 收紧超时以加速测试
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    ("phase", "cancel"),
+    [
+        ("queued", False),
+        ("queued", True),
+        ("sending", False),
+        ("sending", True),
+        ("reply", False),
+    ],
+)
+async def test_dispatch_cleans_up_in_each_phase(manager, monkeypatch, phase, cancel):
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+    sending = asyncio.Event()
+    release_send = asyncio.Event()
+
+    class GatedWS(FakeWS):
+        async def send_text(self, data: str) -> None:
+            sending.set()
+            await release_send.wait()
+            await super().send_text(data)
+
+    ws = GatedWS()
+    manager.attach(HOST, ws)
+    lock = manager._send_locks[HOST]
+    queued = phase == "queued"
+    if queued:
+        await lock.acquire()
+
+    task = asyncio.create_task(manager._dispatch(HOST, "Read", {}))
+    await asyncio.sleep(0)  # Dispatch runs up to its first suspension.
+    (call_id,) = manager._client_calls[HOST]
+    future = manager._pending[call_id]
+    assert sending.is_set() is not queued
+    assert lock.locked()
+    if phase == "reply":
+        now += 4
+        release_send.set()
+        await asyncio.sleep(0)
+        assert ws.last_call_id() == call_id
+        assert not lock.locked()
+        assert not task.done()
+
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        now += 1 if phase == "reply" else 5
+        with pytest.raises(ToolError, match="timed out after 5s"):
+            await task
+
+    assert not manager._pending
+    assert not manager._client_calls[HOST]
+    assert future.cancelled()
+    assert not manager.resolve_result(HOST, call_id, "late", False)
+    assert lock.locked() is queued
+    if queued:
+        lock.release()
+    if phase != "reply":
+        assert not ws.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0.0, -1.0])
+async def test_dispatch_with_exhausted_budget_skips_send(manager, timeout):
+    manager._timeout = timeout
     ws = FakeWS()
     manager.attach(HOST, ws)
-    manager.register_tools(HOST, [_spec("Bash")])
-    tool = tool_registry.resolve(f"{HOST}.Bash")
-    assert tool is not None
-
     with pytest.raises(ToolError, match="timed out"):
-        await tool.function(command="sleep 100")
+        await manager._dispatch(HOST, "Read", {})
+    assert not ws.sent
+    assert not manager._pending
+    assert not manager._client_calls[HOST]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_serialization_failure_cleans_up(manager):
+    ws = FakeWS()
+    manager.attach(HOST, ws)
+    with pytest.raises(ToolError, match="failed to dispatch"):
+        await manager._dispatch(HOST, "Read", {"path": object()})
+    assert not ws.sent
+    assert not manager._pending
+    assert not manager._client_calls[HOST]
+    assert not manager._send_locks[HOST].locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_dispatch_transport_timeout_preserves_failure_cause(manager, disconnect):
+    class FailingWS:
+        async def send_text(self, data: str) -> None:
+            if disconnect:
+                manager.fail_client(HOST, "connection closed")
+            raise TimeoutError("transport timeout")
+
+    manager.attach(HOST, FailingWS())
+    lock = manager._send_locks[HOST]
+    message = (
+        "aborted: connection closed"
+        if disconnect
+        else "failed to dispatch: connection error: transport timeout"
+    )
+    with pytest.raises(ToolError, match=message):
+        await manager._dispatch(HOST, "Read", {})
+    assert not manager._pending
+    assert not manager._client_calls.get(HOST)
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_disconnected_queued_call_skips_send_after_reconnect(manager, cancel):
+    old_ws = FakeWS()
+    manager.attach(HOST, old_ws)
+    old_lock = manager._send_locks[HOST]
+    async with old_lock:
+        stale = asyncio.create_task(manager._dispatch(HOST, "Read", {}))
+        await asyncio.sleep(0)
+        (stale_id,) = manager._client_calls[HOST]
+        manager.fail_client(HOST, "connection closed")
+
+        new_ws = FakeWS()
+        manager.attach(HOST, new_ws)
+        fresh = asyncio.create_task(manager._dispatch(HOST, "Read", {}))
+        await asyncio.sleep(0)
+        fresh_id = new_ws.last_call_id()
+        assert fresh_id != stale_id
+        assert not manager.resolve_result(HOST, stale_id, "late", False)
+        if cancel:
+            stale.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stale
+
+    if not cancel:
+        with pytest.raises(ToolError, match="aborted: connection closed"):
+            await stale
+    assert not old_ws.sent
+    assert manager._client_calls[HOST] == {fresh_id}
+    assert manager.resolve_result(HOST, fresh_id, "fresh", False)
+    assert await fresh == "fresh"
+    assert not manager._pending
+    assert not manager._client_calls[HOST]
 
 
 @pytest.mark.asyncio
