@@ -693,9 +693,11 @@ class ImagesConfig(BaseModel):
         notes=(
             "两个入口同口径：ReadImage 读时拒绝 + 降采样提示；上传端点"
             "（POST /api/session/media）超限即 400。\n"
-            "8000 是 Anthropic 视觉文档写明的硬上限（长边超过即被拒）；长图"
-            '（整页截图，如 860x10514）会一次性把会话打进"每个请求都被服务端'
-            '拒成空响应"的状态，而 wing 的重试阶梯试不出差别。'
+            "只管新入链的图：已入链的越界图（含把上限调小之前的存量）不会被拦，"
+            "出路是 compact / rewind。\n"
+            "8000 是保守档（上游视觉模型的单图尺寸硬上限通常在 8k 像素级）："
+            "长边越线的图会被上游拒成空响应，而 wing 的重试阶梯试不出差别；"
+            "你的 provider 接受更大时可以调大。"
         ),
         apply=ApplyScope.HOT,
         default=8000,

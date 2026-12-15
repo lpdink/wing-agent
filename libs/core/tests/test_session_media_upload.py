@@ -35,6 +35,10 @@ from wing.media import upload_image_ref
 from wing.runtime import WingRuntime
 from wing.schema import MEDIA_NAME_MAX_LENGTH, MediaRef, Message
 
+#: 与长边闸门无关的用例共用的长边上限（= 配置默认 8000 px）：``max_edge`` 是必填参数
+#: （没有"不传就不判"的默认值），这些用例要钉的是别的闸门，小图在上限之内即可。
+MAX_EDGE = 8000
+
 
 # ── 图片工厂（本文件自足：stdlib 造合法头部，不解码像素） ──────────
 
@@ -131,7 +135,9 @@ class TestUploadImageRef:
     def test_facts_for_supported_formats(
         self, data: bytes, mime: str, width: int, height: int
     ) -> None:
-        ref = upload_image_ref(data, max_bytes=1 << 20, name="shot.png")
+        ref = upload_image_ref(
+            data, max_bytes=1 << 20, name="shot.png", max_edge=MAX_EDGE
+        )
         assert ref.id == sha256(data)
         assert ref.mime == mime
         assert ref.bytes == len(data)
@@ -140,18 +146,21 @@ class TestUploadImageRef:
 
     def test_name_defaults_to_none_and_empty_string_is_none(self) -> None:
         data = png()
-        assert upload_image_ref(data, max_bytes=1 << 20).name is None
-        assert upload_image_ref(data, max_bytes=1 << 20, name="").name is None
+        assert upload_image_ref(data, max_bytes=1 << 20, max_edge=MAX_EDGE).name is None
+        assert (
+            upload_image_ref(data, max_bytes=1 << 20, name="", max_edge=MAX_EDGE).name
+            is None
+        )
 
     def test_empty_body_is_rejected(self) -> None:
         with pytest.raises(InvalidInputError) as failure:
-            upload_image_ref(b"", max_bytes=1 << 20)
+            upload_image_ref(b"", max_bytes=1 << 20, max_edge=MAX_EDGE)
         assert "empty request body" in str(failure.value)
 
     def test_oversize_is_rejected_with_sizes(self) -> None:
         data = png()
         with pytest.raises(InvalidInputError) as failure:
-            upload_image_ref(data, max_bytes=len(data) - 1)
+            upload_image_ref(data, max_bytes=len(data) - 1, max_edge=MAX_EDGE)
         message = str(failure.value)
         assert "image too large" in message
         assert "images.max_bytes" in message
@@ -159,12 +168,14 @@ class TestUploadImageRef:
     def test_exact_limit_is_accepted(self) -> None:
         """上限是"不超过"：恰好等于 max_bytes 合法（严格大于才拒）。"""
         data = png()
-        ref = upload_image_ref(data, max_bytes=len(data))
+        ref = upload_image_ref(data, max_bytes=len(data), max_edge=MAX_EDGE)
         assert ref.bytes == len(data)
 
     def test_unsupported_format_lists_supported_ones(self) -> None:
         with pytest.raises(InvalidInputError) as failure:
-            upload_image_ref(b"%PDF-1.4 not an image", max_bytes=1 << 20)
+            upload_image_ref(
+                b"%PDF-1.4 not an image", max_bytes=1 << 20, max_edge=MAX_EDGE
+            )
         message = str(failure.value)
         assert "not a supported image" in message
         assert "gif/jpeg/png/webp" in message
@@ -173,7 +184,7 @@ class TestUploadImageRef:
         """magic bytes 认得、头部截断：报"尺寸不可解析"而不是"格式不支持"。"""
         truncated = png()[:20]
         with pytest.raises(InvalidInputError) as failure:
-            upload_image_ref(truncated, max_bytes=1 << 20)
+            upload_image_ref(truncated, max_bytes=1 << 20, max_edge=MAX_EDGE)
         assert "cannot read png image dimensions" in str(failure.value)
 
     def test_apple_cgbi_png_is_named_as_a_variant_not_as_corruption(self) -> None:
@@ -183,7 +194,7 @@ class TestUploadImageRef:
         入口不同得到两种可诊断性。
         """
         with pytest.raises(InvalidInputError) as failure:
-            upload_image_ref(cgbi_png(), max_bytes=1 << 20)
+            upload_image_ref(cgbi_png(), max_bytes=1 << 20, max_edge=MAX_EDGE)
         message = str(failure.value)
         assert "Apple CgBI PNG variant" in message
         assert "Convert it first" in message
@@ -193,11 +204,11 @@ class TestUploadImageRef:
         """顺序：超限的垃圾字节报"过大"（先 O(1) 检查，不为非法载荷做解析）。"""
         garbage = b"x" * 100
         with pytest.raises(InvalidInputError) as failure:
-            upload_image_ref(garbage, max_bytes=10)
+            upload_image_ref(garbage, max_bytes=10, max_edge=MAX_EDGE)
         assert "image too large" in str(failure.value)
 
         with pytest.raises(InvalidInputError) as failure:
-            upload_image_ref(b"", max_bytes=0)
+            upload_image_ref(b"", max_bytes=0, max_edge=MAX_EDGE)
         assert "empty request body" in str(failure.value)
 
 
@@ -211,25 +222,27 @@ class TestUploadLongEdgeGate:
     """
 
     def test_upload_accepts_refuses_same_bound(self) -> None:
-        """长边恰好 8000 收、8001 拒（严格大于），拒绝文案含尺寸与配置键。"""
+        """长边恰好 8000 收、8001 拒（严格大于）；拒绝文案逐字钉死（400 的 detail）。"""
         accepted = upload_image_ref(png(8000, 3), max_bytes=1 << 20, max_edge=8000)
         assert (accepted.width, accepted.height) == (8000, 3)
 
         with pytest.raises(InvalidInputError) as failure:
             upload_image_ref(png(860, 8001), max_bytes=1 << 20, max_edge=8000)
-        message = str(failure.value)
-        assert "860x8001" in message
-        assert "8000 px" in message
-        assert "images.max_edge" in message
+        # 整句照抄：实际尺寸 / 上限 / 配置键——协议面（400 detail）的锚点。
+        assert str(failure.value) == (
+            "image too large in pixels: 860x8001 exceeds the 8000 px long-edge "
+            "limit (config images.max_edge)"
+        )
 
-    def test_upload_gate_is_opt_in_for_callers_without_the_knob(self) -> None:
-        """``max_edge=None``（缺省）：不判长边，老调用方行为逐字不变。"""
-        data = png(860, 10514)
-        ref = upload_image_ref(data, max_bytes=1 << 20)
-        assert (ref.width, ref.height) == (860, 10514)
+    def test_max_edge_is_a_required_argument(self) -> None:
+        """两个上限都是必填（安全闸门没有"不传就不判"的默认值）。
 
-        # 显式 None 与缺省同价（不是"0 = 全拒"那类陷阱）。
-        assert upload_image_ref(data, max_bytes=1 << 20, max_edge=None).height == 10514
+        漏传一个参数就静默放行越界图片——所以它是 ``TypeError``，不是默认放行。
+        """
+        with pytest.raises(TypeError):
+            upload_image_ref(  # ty: ignore[missing-argument]
+                png(), max_bytes=1 << 20
+            )
 
     @pytest.mark.asyncio
     async def test_manager_applies_the_configured_max_edge_without_writing(
@@ -271,11 +284,17 @@ class TestMediaNameCap:
         data = png()
         longest = "名" * MEDIA_NAME_MAX_LENGTH
         assert (
-            upload_image_ref(data, max_bytes=1 << 20, name=longest).name == longest
+            upload_image_ref(
+                data, max_bytes=1 << 20, name=longest, max_edge=MAX_EDGE
+            ).name
+            == longest
         ), "长度按**字符**数算（多字节字符不提前撞线）"
         with pytest.raises(InvalidInputError) as failure:
             upload_image_ref(
-                data, max_bytes=1 << 20, name="名" * (MEDIA_NAME_MAX_LENGTH + 1)
+                data,
+                max_bytes=1 << 20,
+                name="名" * (MEDIA_NAME_MAX_LENGTH + 1),
+                max_edge=MAX_EDGE,
             )
         message = str(failure.value)
         assert "name too long" in message and str(MEDIA_NAME_MAX_LENGTH) in message

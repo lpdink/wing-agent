@@ -468,7 +468,7 @@ class TestDefaultMaxBytes:
 
 
 class TestLongEdgeGate:
-    """像素尺寸闸门：一张 860x10514 的整页截图会把会话打进"每个请求都是空响应"。
+    """像素尺寸闸门：整页截图（860x10514）这类长图会让会话的每个请求都被拒成空响应。
 
     字节闸门管不到它（1.2 MiB 远在 4.5 MiB 之内）——判定只能靠头部尺寸。与字节
     闸门同一条不变量：拒绝发生在 media.write 之前（零写入）。
@@ -478,7 +478,7 @@ class TestLongEdgeGate:
     async def test_tall_screenshot_is_rejected_before_media_write(
         self, tmp_path: Path, _isolate_config
     ):
-        """事故那张图的形状：860x10514 → 拒绝、零写入、文案给可照抄的 sips 命令。"""
+        """整页截图的真实形状：860x10514 → 拒绝、零写入、文案给可照抄的 sips 命令。"""
         image = tmp_path / "full-page.png"
         write_image(image, png_bytes(860, 10514))
         spy = _SpyMedia()
@@ -487,9 +487,11 @@ class TestLongEdgeGate:
             await read_image(str(image), ctx=_ctx(vision=True, media=spy.access))
 
         msg = str(ei.value)
-        assert "860x10514" in msg
-        assert "8000 px" in msg
-        assert "images.max_edge" in msg
+        # 一条完整的前缀：实际尺寸 / 上限 / 配置键（核心短语与上传侧同一条）。
+        expected = (
+            "860x10514 exceeds the 8000 px long-edge limit (config images.max_edge)"
+        )
+        assert expected in msg, msg
         # 拒绝在入库之前（"拒绝不产生副作用"）：一次 write 都不能发生。
         assert spy.writes == []
         # 降采样指引与字节闸门同源：sips -Z 1568 <path> --out <path>.small.png
