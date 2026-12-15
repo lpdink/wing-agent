@@ -1107,7 +1107,13 @@ class ContextManager:
         # 找到 target 的 parent（沿链回溯跳过事件节点——事件是显示注解，
         # 不是上下文状态，rewind 的"回到 parent"语义只对 Message 有定义）
         parent_uuid = target_msg.parent_uuid
+        seen: set[str] = {target_uuid}
         while parent_uuid is not None:
+            if parent_uuid in seen:
+                # 环（损坏日志的 parent 指回自己 / 互相指）：明确报错而不是死循环
+                # ——本函数跑在同步路径上，挂住就是整个网关事件循环挂住。
+                raise ValueError(f"parent chain loops back to uuid {parent_uuid}")
+            seen.add(parent_uuid)
             parent_node = self._messages.find(parent_uuid)
             if parent_node is None:
                 raise ValueError(f"parent uuid {parent_uuid} not found")

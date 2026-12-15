@@ -52,6 +52,28 @@ class UnreadableRecord(ChainNode):
     """读不回来的原因首行（校验失败的首行，截 200 字符，只做诊断）。"""
 
 
+def _tool_call_ids(record: dict[str, Any]) -> set[str]:
+    """一条原始记录里出现过的 tool call id（现形态 ``content_blocks`` / 旧扁平字段）。"""
+    ids: set[str] = set()
+    calls = record.get("tool_calls")
+    if isinstance(calls, list):
+        ids.update(
+            call["id"]
+            for call in calls
+            if isinstance(call, dict) and isinstance(call.get("id"), str)
+        )
+    blocks = record.get("content_blocks")
+    if isinstance(blocks, list):
+        ids.update(
+            block["id"]
+            for block in blocks
+            if isinstance(block, dict)
+            and block.get("type") == "tool_use"
+            and isinstance(block.get("id"), str)
+        )
+    return ids
+
+
 class TrackedList(Generic[T]):
     """链拓扑引擎 + 可空 MessageLog 委托。log=None 时为纯内存列表。
 
@@ -202,7 +224,7 @@ class TrackedList(Generic[T]):
 
     # ── 静态恢复接口 ──────────────────────────
 
-    def _place_unreadable(self, record: dict, error: str = "") -> None:
+    def _place_unreadable(self, record: dict[str, Any], error: str = "") -> None:
         """给一条读不回来的记录在链上放拓扑占位节点；桥接不了时什么也不做。
 
         没有 ``uuid`` 的记录不可能被谁当作 ``parent_uuid`` 指着，它不可能是断点，
@@ -233,13 +255,58 @@ class TrackedList(Generic[T]):
         )
         self._update_memory(placeholder)  # ty: ignore[invalid-argument-type]
 
+    def _hold_back_unpaired_tools(
+        self, orphan_call_ids: set[str], missing_result_ids: set[str]
+    ) -> None:
+        """tool 配对的两半都读得回来才进窗口：坏记录的另一半同样降级为占位。
+
+        坏记录若是携带 ``tool_calls`` 的 assistant，它后面那条**可读**的 tool 结果
+        就成了孤儿（窗口首条是孤儿 tool → 上游 400）；坏记录若是 ``tool`` 结果，
+        宿主 assistant 的 ``tool_use`` 就没有应答（同样 400）。降级只换掉内存里的
+        节点（拓扑照旧连着），落盘侧一个字节不动。
+        """
+        messages = [m for m in self._all_items.values() if isinstance(m, Message)]
+
+        # 坏 tool 结果 → 宿主 assistant 连同它名下**所有** tool 结果一起降级：
+        # 只摘掉坏的那条，其余配对结果会反过来变成孤儿。
+        held_call_ids = set(orphan_call_ids)
+        for message in messages:
+            if message.role != "assistant":
+                continue
+            calls = message.tool_calls or []
+            if not any(call.id in missing_result_ids for call in calls):
+                continue
+            held_call_ids.update(call.id for call in calls)
+            self._demote(message, reason="its tool result is unreadable")
+
+        for message in messages:
+            if message.role != "tool" or message.tool_call_id not in held_call_ids:
+                continue
+            self._demote(message, reason="its tool call is unreadable")
+
+    def _demote(self, item: Message, *, reason: str) -> None:
+        """把一条已读到的 Message 降级为占位（拓扑不变，只是不再进窗口）。"""
+        uuid = item.uuid
+        assert uuid is not None  # 能进 _all_items 的节点都有 uuid
+        self._all_items[uuid] = UnreadableRecord(  # ty: ignore[invalid-assignment]
+            uuid=uuid,
+            parent_uuid=item.parent_uuid,
+            unzip_last_uuid=item.unzip_last_uuid,
+            kind=item.role,
+            error=f"held back: {reason}",
+        )
+        logger.warning(
+            f"history record held back (broken tool pair):"
+            f" role={item.role!r} uuid={uuid!r} tool_call_id={item.tool_call_id!r}:"
+            f" {reason}"
+        )
+
     @classmethod
     def load(cls, log: MessageLog, item_type: Type[T]) -> TrackedList[T]:
         """从 MessageLog 完全恢复状态（冷启动）。
 
         混合日志按记录级 role 字段分发：
         - role="event" → EVENT_TYPES 注册表按 type 还原事件节点
-          （未知事件 type 跳过——前向容忍；校验失败的记录跳过）
         - 其余 → item_type.model_validate（Message）
 
         1. 将全部记录读入内存 map
@@ -248,13 +315,18 @@ class TrackedList(Generic[T]):
         记录按流式消费（``MessageLog.iter_all``）：raw dict 列表与类型化对象
         不同时整份在世——MiB 级历史的装载峰值因此显著下降。逐条容错分两种：
         未知事件 type 走静默跳过（前向容忍），校验失败的记录跳过 + 留一行 WARN；
-        两种都在链上留一个 :class:`UnreadableRecord` 占位节点（按它自己的
-        uuid / parent_uuid 接回前缀——不占位的话，跳过的这条会连带吞掉它之前的
-        整段会话，窗口首条成了孤儿 tool，此后每轮 400）。
+        两种都**不成为节点**，但在链上留一个 :class:`UnreadableRecord` 占位（按它
+        自己的 uuid / parent_uuid 接回前缀——不占位的话，跳过的这条会连带吞掉它
+        之前的整段会话，窗口首条成了孤儿 tool，此后每轮 400）。tool 配对断掉的
+        另一半同样降级为占位（一对 tool_use / tool 要么都进窗口，要么都不进）。
         """
         from wing.event import EVENT_TYPES
 
         tl = cls(log)
+        # 读不回来的记录牵连到的 tool call id：坏 assistant 名下的调用（其 tool
+        # 结果会成孤儿）与坏 tool 结果自己的 id（宿主 assistant 无应答）。
+        orphan_call_ids: set[str] = set()
+        missing_result_ids: set[str] = set()
 
         for record in log.iter_all():
             try:
@@ -283,9 +355,31 @@ class TrackedList(Generic[T]):
                     f" {detail}"
                 )
                 tl._place_unreadable(record, detail)
+                if record.get("role") == "tool":
+                    tool_call_id = record.get("tool_call_id")
+                    if isinstance(tool_call_id, str):
+                        missing_result_ids.add(tool_call_id)
+                else:
+                    orphan_call_ids.update(_tool_call_ids(record))
                 continue
             # 恢复路径把事件与消息混排进同一条链（T 在此退化为 ChainNode）
             tl._update_memory(item)  # ty: ignore[invalid-argument-type]
+
+        if orphan_call_ids or missing_result_ids:
+            tl._hold_back_unpaired_tools(orphan_call_ids, missing_result_ids)
+
+        for item in tl._all_items.values():
+            # 占位节点的父链接解析不到 → 它在这里成了根（这条链少了一段）
+            if (
+                isinstance(item, UnreadableRecord)
+                and item.parent_uuid
+                and item.parent_uuid not in tl._all_items
+            ):
+                logger.warning(
+                    f"history record skipped (unreadable) breaks the chain:"
+                    f" parent uuid={item.parent_uuid!r} of {item.uuid!r} is not in"
+                    f" this history — the chain roots here"
+                )
 
         tl._data = tl.trace_chain()
 
@@ -347,9 +441,23 @@ class TrackedList(Generic[T]):
 
         这是「活跃链从哪里开始」的唯一规则——`trace_chain` 与 `walk_full_chain`
         共用（两份就是两个口径）。
+
+        占位节点（``UnreadableRecord``）不参与叶选择。它只是断点的桥：一条**尾部**
+        坏记录的 ``parent_uuid`` 缺失 / 悬空时，占位是唯一「不是别人 parent 的节点」，
+        若让它当叶，整段健康会话会从窗口 / 分支候选里消失（悬挂 tip）。没有非占位
+        候选时（整条链只剩占位）才退回占位——优先父链接解析得到的那个。
         """
         for uuid in reversed(self._lines_order):
-            if uuid not in self._all_parent_uuids:
+            if uuid in self._all_parent_uuids:
+                continue
+            if not isinstance(self._all_items.get(uuid), UnreadableRecord):
+                return uuid
+        for uuid in reversed(self._lines_order):
+            item = self._all_items.get(uuid)
+            if (
+                isinstance(item, UnreadableRecord)
+                and item.parent_uuid in self._all_items
+            ):
                 return uuid
         return self._lines_order[-1]
 

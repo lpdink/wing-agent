@@ -1553,3 +1553,230 @@ class TestUnreadablePlaceholder:
 
         assert loaded.active_chain
         assert loaded.walk_full_chain()
+
+    @pytest.mark.parametrize("parent", [None, "ghost-uuid"])
+    def test_tail_bad_record_does_not_hijack_the_tip(self, tmp_dir, parent):
+        """尾部坏记录的 parent 缺失 / 悬空：占位不当叶，健康会话就是整个窗口。
+
+        占位只是断点的桥：让一条没有 parent 链接的尾部占位当叶，会把整段健康
+        会话从窗口 / 分支候选 / 完整链里一起挡掉（悬挂 tip）。
+        """
+        bad: dict = {
+            "role": "user",
+            "uuid": "bad1",
+            "content_blocks": [{"type": "text", "text": "bad"}],
+        }
+        if parent is not None:
+            bad["parent_uuid"] = parent
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hello", "uuid": "u1"},
+                {
+                    "role": "assistant",
+                    "uuid": "u2",
+                    "parent_uuid": "u1",
+                    "content_blocks": [{"type": "text", "text": "reply"}],
+                },
+                bad,
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+        cm = _cm(loaded)
+
+        assert [node.uuid for node in loaded.active_chain] == ["u1", "u2"]
+        assert [m.content for m in cm.get_context_window()] == ["hello", "reply"]
+        assert [target["uuid"] for target in cm.get_branch_targets()] == [
+            "u1",
+            "current",
+        ]
+        assert [node.uuid for node in loaded.walk_full_chain()] == ["u1", "u2"]
+        # 续写接在健康链尖上，而不是占位上
+        tail = Message(role="user", content="next")
+        loaded.append(tail)
+        assert tail.parent_uuid == "u2"
+
+    def test_unreadable_assistant_holds_back_its_tool_result(self, tmp_dir):
+        """坏 assistant（旧扁平形态，带 ``tool_calls``）：其 tool 结果不进窗口。
+
+        占位只接拓扑，不修配对——那条可读的 tool 结果仍是孤儿，所以一并降级
+        （链上仍是占位，拓扑不断）。
+        """
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hello", "uuid": "u1"},
+                {
+                    "role": "assistant",
+                    "content": "flat",
+                    "uuid": "a1",
+                    "parent_uuid": "u1",
+                    "tool_calls": [{"id": "call-1", "name": "Bash", "arguments": "{}"}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "content": "hi",
+                    "uuid": "t1",
+                    "parent_uuid": "a1",
+                },
+                {
+                    "role": "assistant",
+                    "uuid": "a2",
+                    "parent_uuid": "t1",
+                    "content_blocks": [{"type": "text", "text": "done"}],
+                },
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        assert [node.uuid for node in loaded.active_chain] == ["u1", "a1", "t1", "a2"]
+        assert isinstance(loaded.find("t1"), UnreadableRecord)
+        window = _cm(loaded).get_context_window()
+        assert [m.role for m in window] == ["user", "assistant"]
+        assert [m.content for m in window] == ["hello", "done"]
+
+    def test_unreadable_tool_result_holds_back_its_assistant(self, tmp_dir):
+        """坏 tool 结果：宿主 assistant 那一对都不进窗口（不留无应答的 tool_use）。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hello", "uuid": "u1"},
+                {
+                    "role": "assistant",
+                    "uuid": "a1",
+                    "parent_uuid": "u1",
+                    "content_blocks": [
+                        {"type": "text", "text": "running"},
+                        {
+                            "type": "tool_use",
+                            "id": "call-1",
+                            "name": "Bash",
+                            "input": {},
+                        },
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "uuid": "t1",
+                    "parent_uuid": "a1",
+                    "content_blocks": [{"type": "text", "text": "bad"}],
+                },
+                {
+                    "role": "assistant",
+                    "uuid": "a2",
+                    "parent_uuid": "t1",
+                    "content_blocks": [{"type": "text", "text": "done"}],
+                },
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        assert [node.uuid for node in loaded.active_chain] == ["u1", "a1", "t1", "a2"]
+        assert isinstance(loaded.find("a1"), UnreadableRecord)
+        window = _cm(loaded).get_context_window()
+        assert [m.role for m in window] == ["user", "assistant"]
+        assert [m.tool_calls for m in window] == [None, None]
+
+    def test_bad_tool_result_holds_back_every_sibling_tool_result(self, tmp_dir):
+        """一次多调用：一条 tool 结果坏了，那轮 assistant 名下的结果全部降级。
+
+        只摘掉坏的那条，其余配对结果会反过来变成孤儿。
+        """
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hello", "uuid": "u1"},
+                {
+                    "role": "assistant",
+                    "uuid": "a1",
+                    "parent_uuid": "u1",
+                    "content_blocks": [
+                        {
+                            "type": "tool_use",
+                            "id": "call-1",
+                            "name": "Bash",
+                            "input": {},
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "call-2",
+                            "name": "Bash",
+                            "input": {},
+                        },
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "content": "ok",
+                    "uuid": "t1",
+                    "parent_uuid": "a1",
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-2",
+                    "uuid": "t2",
+                    "parent_uuid": "t1",
+                    "content_blocks": [{"type": "text", "text": "bad"}],
+                },
+                {
+                    "role": "assistant",
+                    "uuid": "a2",
+                    "parent_uuid": "t2",
+                    "content_blocks": [{"type": "text", "text": "done"}],
+                },
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        assert [node.uuid for node in loaded.active_chain] == [
+            "u1",
+            "a1",
+            "t1",
+            "t2",
+            "a2",
+        ]
+        assert isinstance(loaded.find("a1"), UnreadableRecord)
+        assert isinstance(loaded.find("t1"), UnreadableRecord)
+        assert isinstance(loaded.find("t2"), UnreadableRecord)
+        window = _cm(loaded).get_context_window()
+        assert [m.role for m in window] == ["user", "assistant"]
+        assert [m.content for m in window] == ["hello", "done"]
+
+    def test_rewind_across_a_cyclic_topology_raises(self, tmp_dir):
+        """环拓扑下的 /rewind：明确报错而不是死循环挂住事件循环。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {
+                    "role": "user",
+                    "uuid": "p1",
+                    "parent_uuid": "p2",
+                    "content_blocks": [{"type": "text", "text": "bad"}],
+                },
+                {
+                    "role": "user",
+                    "uuid": "p2",
+                    "parent_uuid": "p1",
+                    "content_blocks": [{"type": "text", "text": "bad"}],
+                },
+                {"role": "user", "content": "hi", "uuid": "m1", "parent_uuid": "p1"},
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        assert [node.uuid for node in loaded.active_chain] == ["p2", "p1", "m1"]
+        with pytest.raises(ValueError, match="loops back"):
+            _cm(loaded).rewind("m1")

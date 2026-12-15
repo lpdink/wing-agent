@@ -18,8 +18,13 @@
 修复：u3 在链上留一个拓扑占位节点（不是 Message、不进窗口、不下发、不落盘）→
 请求体是合法的 ``tool_use`` → ``tool`` 序列，被吞掉的前缀也回来了。
 
-与 ``libs/core/tests/test_tracked_list.py::TestUnreadablePlaceholder.PREFIX`` 是同一份
-fixture（跨包不能共享，改一边请同步另一边）。
+**tool 配对的另一半也不行**（同一份故障的另两种形态，各一个场景）：占位只接拓扑、
+不修配对，所以当坏记录是携带 ``tool_calls`` 的 assistant（旧扁平形态）时，它后面
+那条可读的 tool 结果会成孤儿；当坏记录正是 tool 结果时，宿主 assistant 的
+``tool_use`` 就没有应答。两种形态下断掉的那一对都不进窗口（链上仍是占位）。
+
+与 ``libs/core/tests/test_tracked_list.py::TestUnreadablePlaceholder`` 的 fixture 同源
+（跨包不能共享，改一边请同步另一边）。
 """
 
 from __future__ import annotations
@@ -32,6 +37,8 @@ from wing_probe import Probe, Turn
 
 MODEL = "probe/unreadable-record"
 SEEDED = "seeded-unreadable-middle"
+SEEDED_BAD_ASSISTANT = "seeded-unreadable-assistant"
+SEEDED_BAD_TOOL = "seeded-unreadable-tool"
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -72,14 +79,76 @@ HISTORY = [
 ]
 
 
-def _seed(probe: Probe) -> None:
-    directory = probe.env.session_dir(SEEDED)
+#: 坏记录是带 ``tool_use`` 的 assistant：其后那条可读的 tool 结果会成孤儿。
+#: （块数组里混进了一个缺必填字段的块——一条记录里坏一块就整条读不回来。）
+BAD_ASSISTANT_HISTORY = [
+    {"role": "user", "content": "PREFIX-USER-TEXT", "uuid": "u1"},
+    {
+        "role": "assistant",
+        "uuid": "a1",
+        "parent_uuid": "u1",
+        "content_blocks": [
+            {"type": "tool_use", "id": "call-1", "name": "Bash", "input": {}},
+            {"type": "text"},
+        ],
+    },
+    {
+        "role": "tool",
+        "content": "hi",
+        "tool_call_id": "call-1",
+        "uuid": "t1",
+        "parent_uuid": "a1",
+    },
+    {
+        "role": "assistant",
+        "uuid": "a2",
+        "parent_uuid": "t1",
+        "content_blocks": [{"type": "text", "text": "done"}],
+    },
+]
+
+#: 坏记录正是 tool 结果：宿主 assistant 的 ``tool_use`` 没有应答。
+BAD_TOOL_HISTORY = [
+    {"role": "user", "content": "PREFIX-USER-TEXT", "uuid": "u1"},
+    {
+        "role": "assistant",
+        "uuid": "a1",
+        "parent_uuid": "u1",
+        "content_blocks": [
+            {"type": "tool_use", "id": "call-1", "name": "Bash", "input": {}}
+        ],
+    },
+    {
+        "role": "tool",
+        "tool_call_id": "call-1",
+        "content": "hi",
+        "uuid": "t1",
+        "parent_uuid": "a1",
+        # 媒体引用缺必填字段（schema 漂移）→ 整条读不回来
+        "media": [{"id": "0" * 64}],
+    },
+    {
+        "role": "assistant",
+        "uuid": "a2",
+        "parent_uuid": "t1",
+        "content_blocks": [{"type": "text", "text": "done"}],
+    },
+]
+
+
+def _seed(probe: Probe, session_id: str = SEEDED) -> None:
+    directory = probe.env.session_dir(session_id)
     directory.mkdir(parents=True, exist_ok=True)
+    records = {
+        SEEDED: HISTORY,
+        SEEDED_BAD_ASSISTANT: BAD_ASSISTANT_HISTORY,
+        SEEDED_BAD_TOOL: BAD_TOOL_HISTORY,
+    }[session_id]
     # 记录里的模型三元组（缺了它就回落到模板 model，脚本注册不到）
     (directory / "metadata.json").write_text(
         json.dumps(
             {
-                "session_name": SEEDED,
+                "session_name": session_id,
                 "model_id": MODEL,
                 "model_name": MODEL,
                 "provider_name": "probe",
@@ -88,7 +157,7 @@ def _seed(probe: Probe) -> None:
         encoding="utf-8",
     )
     (directory / "history.jsonl").write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in HISTORY) + "\n",
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
         encoding="utf-8",
     )
 
@@ -112,3 +181,34 @@ async def test_unreadable_record_keeps_the_chain_prefix(probe: Probe) -> None:
     records = probe.history(SEEDED).records
     assert not [r for r in records if r.get("role") == "unreadable"], records
     assert records[: len(HISTORY)] == HISTORY, records[: len(HISTORY)]
+
+
+#: 坏记录断掉 tool 配对时，窗口里那一对都不出现——前缀仍在，序列里没有孤儿。
+_BROKEN_PAIR_ROLES = ["user", "assistant", "user"]
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    ("session_id", "records"),
+    [
+        pytest.param(SEEDED_BAD_ASSISTANT, BAD_ASSISTANT_HISTORY, id="bad-assistant"),
+        pytest.param(SEEDED_BAD_TOOL, BAD_TOOL_HISTORY, id="bad-tool-result"),
+    ],
+)
+async def test_unreadable_record_never_breaks_a_tool_pair(
+    probe: Probe, session_id: str, records: list[dict]
+) -> None:
+    """坏记录是 tool 配对的一半时，另一半也不进窗口（不留孤儿 tool / 无应答 tool_use）。"""
+    probe.register(MODEL, Turn.of(text="after"))
+    _seed(probe, session_id)
+
+    resumed = await probe.resume(session_id)
+    assert (await resumed.chat("next")).data["result"] == "after"
+
+    ctx = probe.context(MODEL)
+    ctx.assert_tool_pairing()
+    roles = ctx.role_sequence()
+    assert roles == _BROKEN_PAIR_ROLES, roles
+    assert "PREFIX-USER-TEXT" in ctx.texts("user"), ctx.texts("user")
+    # 落盘侧一个字节不动：坏记录与配对记录都还在文件里
+    assert probe.history(session_id).records[: len(records)] == records
