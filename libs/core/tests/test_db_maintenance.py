@@ -34,7 +34,7 @@ _BLOAT_ROWS = 40
 _ROW_BYTES = 1_000_000
 
 
-def _bloated_database(path: Path, *, rows: int = _BLOAT_ROWS) -> None:
+def _bloated_database(path: Path, *, rows: int = _BLOAT_ROWS, wal: bool = True) -> None:
     """建一份「刚被 DROP 掉一张大表」的库：``rows`` 个 1 MB 的行 → 整表删掉。
 
     删完立刻关连接（最后一个连接关闭会把 WAL 回填进主文件），于是主文件里躺着
@@ -43,7 +43,8 @@ def _bloated_database(path: Path, *, rows: int = _BLOAT_ROWS) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, isolation_level=None)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("CREATE TABLE keeper (v TEXT)")
         conn.execute("INSERT INTO keeper (v) VALUES ('keep')")
         conn.execute("CREATE TABLE bloat (id INTEGER PRIMARY KEY, payload BLOB)")
@@ -246,6 +247,19 @@ def test_reclaim_reports_a_lock_conflict_as_an_error(
     # 锁放开之后同一个调用照常成功（幂等：这次没回收成，下一次再来）
     assert reclaim_free_pages(path).error is None
     assert path.stat().st_size < 1024 * 1024
+
+
+def test_reclaim_works_on_a_rollback_journal_database(tmp_path: Path) -> None:
+    """非 WAL 库（``journal_mode=delete``）：没有 WAL 要回填，VACUUM 就地重写并截断。"""
+    path = tmp_path / "wing.db"
+    _bloated_database(path, wal=False)
+
+    result = reclaim_free_pages(path)
+
+    assert result.skipped is False and result.error is None
+    assert result.after is not None and result.after.freelist_count == 0
+    assert path.stat().st_size < 1024 * 1024
+    assert not path.with_name(path.name + "-wal").exists()
 
 
 def test_reclaim_reports_a_file_that_could_not_be_truncated(
