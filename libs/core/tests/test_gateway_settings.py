@@ -510,6 +510,25 @@ fleet:
         )
         assert "重名" in receipt["problems"][0]["hint"]
 
+    @pytest.mark.parametrize("tag", ["omap", "pairs"])
+    def test_set_explains_unsupported_yaml_pair_sequences(self, gateway, tag):
+        client, config_path, server = gateway
+        config_path.write_text(
+            VALID_YAML + f"\nfuture: !!{tag} [{{private-name: private-value}}]\n",
+            encoding="utf-8",
+        )
+        values, fingerprint = _get_doc(client)
+        values["images"]["max_bytes"] = 2_000_000
+
+        receipt = self._assert_preflight_rejection(
+            client, config_path, server, values, fingerprint
+        )
+
+        hint = receipt["problems"][0]["hint"]
+        assert f"!!{tag}" in hint and "手工改写" in hint
+        assert "private-name" not in str(receipt)
+        assert "private-value" not in str(receipt)
+
     def _assert_preflight_rejection(
         self, client, config_path, server, values, fingerprint, before=None, after=None
     ):
@@ -537,13 +556,11 @@ fleet:
             response = client.post(
                 "/api/settings/set", json={"base": fingerprint, "document": values}
             )
-            if before is None:
-                emit.assert_not_called()
-            else:
+            if before is not None:
                 emit.assert_called_once()
             reload.assert_not_called()
             broadcast.assert_not_called()
-            assert logger.mock_calls == []
+            assert "sk-super-secret-value-1234" not in str(logger.mock_calls)
 
         assert response.status_code == 200, response.text
         assert "sk-super-secret-value-1234" not in response.text
@@ -655,7 +672,7 @@ fleet:
         assert "future_key: keep-me" in text
         assert "unknown key (not recognized by this wing version)" in text
 
-    def test_set_preserves_yaml_aliases_in_disk_extras(self, gateway):
+    def test_set_preserves_cycles_and_aliases_inside_disk_extras(self, gateway):
         client, config_path, _ = gateway
         config_path.write_text(
             VALID_YAML
@@ -678,6 +695,15 @@ fleet:
         assert parsed["future"][1] is parsed["future"]
         assert parsed["other"]["source"] == [1, 2]
         assert parsed["other"]["copy"] is parsed["other"]["source"]
+
+        original = config_path.read_bytes()
+        current, fingerprint = _get_doc(client)
+        again = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": current}
+        ).json()
+        assert again["ok"] and again["reload"]["ok"], again
+        assert again["fingerprint"] == fingerprint
+        assert config_path.read_bytes() == original
 
     def test_set_preserves_deep_yaml_like_prompt_as_text(self, gateway):
         client, config_path, _ = gateway

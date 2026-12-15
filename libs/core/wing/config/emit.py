@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 
 _YAML_ESCAPE = re.compile(r"[\x7f-\x9f\u2028\u2029\ufffe\uffff]")
 _SIMPLE_KEY_LIMIT = 1024
+"""PyYAML 扫描器对隐式简单键的字符数上限。"""
 
 _MISSING = object()
 """稀疏文档里的「键缺席」（与显式 ``None`` 区分：``null`` 是用户写下的值）。"""
@@ -152,7 +153,7 @@ def _yaml_scalar(value: Any) -> str:
 
 
 def _raw_dumper() -> type[yaml.SafeDumper]:
-    # Independently dumped fragments share an anchor namespace in the final document.
+    """为拼进同一份文档的原始片段分配唯一锚名。"""
     anchors = count(1)
 
     class RawDumper(yaml.SafeDumper):
@@ -163,7 +164,7 @@ def _raw_dumper() -> type[yaml.SafeDumper]:
 
 
 def _raw_yaml(value: Any, dumper: type[yaml.SafeDumper]) -> str:
-    """任意值的 YAML 载荷（map 的值 / 未知键的值）：块风格、保留键序。"""
+    """以块风格写出原始载荷并保留键序，必要时重写以转义会折叠的 Unicode 换行。"""
     text = yaml.dump(
         value,
         Dumper=dumper,
@@ -192,6 +193,7 @@ def _strip_end(text: str) -> str:
 def _key_line(
     out: list[str], indent: int, key: str, value: str, commented: bool
 ) -> None:
+    """写出键和可选的内联值，超长键用 ``?`` 与 ``:`` 分行表示。"""
     text = _string_scalar(key)
     if len(text) > _SIMPLE_KEY_LIMIT:
         _line(out, indent, f"? {text}", commented)

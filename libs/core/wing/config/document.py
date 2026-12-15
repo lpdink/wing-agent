@@ -279,6 +279,10 @@ def _join(path: str, key: Any) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+class _YamlPairSequenceError(ValueError):
+    """PyYAML 的 !!omap 和 !!pairs 会读成元组序列。"""
+
+
 def prepare_settings_yaml(
     data: dict[str, Any], catalog: SettingNode, extra: list[ExtraKey]
 ) -> str | ConfigProblem:
@@ -296,10 +300,15 @@ def prepare_settings_yaml(
             parent[entry.key] = entry.value
 
         text = emit_config_yaml(data, catalog, extra=extra)
-        text.encode("utf-8")
+        text.encode("utf-8")  # 写盘前检查文本是否可编码为 UTF-8。
         parsed = yaml.safe_load(text)
+        # 保存候选必须显式写出映射，即使读取旧文件时允许空文档。
         if isinstance(parsed, dict) and _same_yaml_value(expected, parsed, set()):
             return text
+    except _YamlPairSequenceError:
+        return _settings_yaml_problem(
+            "请在 config.yaml 中查找 !!omap 或 !!pairs，手工改写为普通 YAML 列表或映射后重试"
+        )
     except (yaml.YAMLError, ValueError, OverflowError, TypeError, RecursionError):
         # YAML errors can include excerpts from the candidate, including secrets.
         pass
@@ -320,6 +329,8 @@ def _yaml_key(value: Any) -> tuple[type, Any]:
 
 
 def _same_yaml_value(left: Any, right: Any, seen: set[tuple[int, int]]) -> bool:
+    if isinstance(left, tuple) and isinstance(right, list):
+        raise _YamlPairSequenceError
     if type(left) is not type(right):
         return False
     if isinstance(left, (dict, list, tuple)):
