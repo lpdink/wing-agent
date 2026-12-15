@@ -420,7 +420,8 @@ async fn drive_ws(mut ws: WebSocketStream<TcpStream>, gateway: Arc<WaitGateway>)
         | Scenario::WaitingThenSettledSnapshot
         | Scenario::PollFindsWaiting
         | Scenario::GoneAfterFirstProbe
-        | Scenario::GatewayUnhappyAfterFirstProbe => None,
+        | Scenario::GatewayUnhappyAfterFirstProbe
+        | Scenario::PollSeesAnotherStatus => None,
     };
     if let Some(frame) = frame {
         let _ = ws.send(Message::Text(frame.into())).await;
