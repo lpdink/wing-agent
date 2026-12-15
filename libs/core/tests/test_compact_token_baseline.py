@@ -3,8 +3,9 @@
 `_apply_pending_compact` 重链接保留区时整条复制消息，`usage` 随行（审计事实，有意保留）。
 于是「换入之后、下一次带真实 usage 的 assistant 落链之前」，链上最后一条带 usage 的
 assistant 携带的是**压缩前**窗口的 `prompt_tokens`——那个窗口里还包含刚被摘要掉的整段
-head。`_last_prompt_tokens` 是 `resolve_context_tokens` 的唯一来源（压缩双阈值 +
-`context_stats` 同源），读到它就等于把压缩前的 window 当成当前 context 大小：
+head。`_last_prompt_tokens` 是 `resolve_context_tokens` 的唯一来源（early 阈值 +
+`context_stats` 同源；换入判定另取 `max(服务端口径, 本地估算)`，见
+`_try_apply_pending_compact`），读到它就等于把压缩前的 window 当成当前 context 大小：
 
 - `need_early_trigger` 假阳性 → 起一次多余的后台压缩，链其实已被压小、整窗再被压成
   一条摘要；
@@ -163,12 +164,16 @@ async def test_apply_drops_pre_compact_prompt_tokens(tmp_dir):
 
     count, tokens = cm.get_context_stats()
     assert tokens < COMPACT_WINDOW, (count, tokens)
-    # 链已经变小：这个口径下两个阈值都不该被跨过。
+    # 链已经变小：这个口径下 early 阈值不该被跨过。
     compactor = cm.compactor
     assert compactor is not None
     window = cm.get_context_window()
     assert not compactor.need_early_trigger(window, cm._last_prompt_tokens())
-    assert not compactor.need_apply_compact(window, cm._last_prompt_tokens())
+    # 真实组装路径：换入判定（`max(服务端口径, 本地估算)`）也不该再换一次、不该起新压缩。
+    contents = [m.content for m in window]
+    assert [m.content for m in await _assemble(cm)][1:] == contents
+    assert cm._pending_compact_task is None
+    assert cm._pending_compact_result is None
 
 
 @pytest.mark.asyncio

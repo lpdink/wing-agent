@@ -591,11 +591,16 @@ class ContextManager:
         # 响应就没有新 usage ⇒ 锚点永远到不了窗口 ⇒ 换入永不触发（会话只能手动 /compact）。
         # `context_tokens(prospective, None)` 走的是「服务端口径缺失 ⇒ 本地估算」那条分支。
         #
-        # 估算按设计高估约 10%（`token_counter.py`），只会让已经算好的摘要**早一点**换入
-        # （切点与摘要内容仍由 pending 的 start/end uuid 决定）。它只 sum 消息、不含
-        # tools / system prompt：锚点还没跨窗、这一发却会跨窗时只能靠估算兜住，所以
-        # 「不漏」需要 `tools + system ≤ 0.091 × 窗口`（500k 窗口显然成立；窗口小到
-        # 几十 k 时 rules / skills 全文在 system prompt 里，这点余量会被吃掉）。
+        # 估算一维的价值取决于 `token_counter.py` 的口径假设（它自己写着「实测比真实值多
+        # 约 10%」）——这只是设计声明，没有用例钉住精度；CJK 取 0.7 token/char 是可能
+        # 低估的方向，真低估时估算成了下界，本判定就退化成今天的行为（仍漏那一发），
+        # 不会更差。它只 sum 消息、不含 tools / system prompt：锚点还没跨窗、这一发却会
+        # 跨窗时只能靠估算兜住，所以「不漏」的前提是 `tools + system ≤ 0.091 × 窗口`
+        # （500k 窗口显然成立；窗口小到几十 k 时 rules / skills 全文在 system prompt 里，
+        # 这点余量会被吃掉）。这两条都是已知边界，不是不变量。
+        #
+        # 估算高估只会让已经算好的摘要**早一点**换入（切点与摘要内容仍由 pending 的
+        # start/end uuid 决定）。
         #
         # 边界：换入只替换被摘要的区间——保留区与本轮输入原样留下，它们自己就 ≥ 窗口时
         # 这一发仍然越窗（不是这里救得回来的形态）。
