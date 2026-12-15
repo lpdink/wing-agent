@@ -32,7 +32,7 @@ from wing.commands import (
 from wing.common.utils import InvalidInputError
 from wing.event import DeliveredEvent
 from wing.event_bus import event_bus
-from wing.schema import MediaRef
+from wing.schema import MediaRef, require_deliverable
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
@@ -114,7 +114,7 @@ class TestLiteralSlashIsNotACommand:
                 queued[0].message.content == "expanded hi <user_input>hi</user_input>"
             )
         finally:
-            magic_registry._commands.pop("cmd-probe", None)
+            magic_registry.remove_by_source("prompt")
 
 
 class TestRejectionHappensBeforeAck:
@@ -131,13 +131,18 @@ class TestRejectionHappensBeforeAck:
         event_bus.subscribe(events.append)
 
         with pytest.raises(InvalidInputError) as excinfo:
-            await runtime.post("", session_id=session.session_id)
+            await runtime.post("", request_id="rid-1", session_id=session.session_id)
 
         assert str(excinfo.value) == REJECTED_EMPTY
         assert _delivered(events) == []
         assert not session.agent.has_pending_input
         assert session.store.load_metadata(session.session_id) == before
         assert session.last_interaction is None
+
+        # 被拒的输入不消费 request_id：同一 id 重发合法正文照常放行。
+        await runtime.post("hello", request_id="rid-1", session_id=session.session_id)
+        assert len(_delivered(events)) == 1
+        assert [i.request_id for i in session.agent._inbox.drain()] == ["rid-1"]
 
     @pytest.mark.asyncio
     async def test_lone_surrogate_is_rejected_before_ack(self, runtime: Any):
@@ -183,7 +188,7 @@ class TestRejectionHappensBeforeAck:
             assert _delivered(events) == []
             assert session.store.load_metadata(session.session_id) == before
         finally:
-            magic_registry._commands.pop("hollow", None)
+            magic_registry.remove_by_source("prompt")
 
     @pytest.mark.asyncio
     async def test_closing_agent_is_rejected_before_ack(self, runtime: Any):
@@ -254,3 +259,46 @@ class TestAcceptedInputsStillDeliver:
 
         assert future.result() == ""
         assert len(_delivered(events)) == 1
+
+    @pytest.mark.asyncio
+    async def test_directed_answer_with_lone_surrogate_is_rejected_before_ack(
+        self, runtime: Any
+    ):
+        """UTF-8 校验无条件：定向答复的空正文放行，但孤代字符照样在 ack 前被拒。"""
+        session = runtime.create_session()
+        agent = session.agent
+        await _stop_worker(agent)
+        future = agent._inbox.register_waiter("tc-surrogate")
+        events: list[Any] = []
+        event_bus.subscribe(events.append)
+
+        with pytest.raises(InvalidInputError) as excinfo:
+            await runtime.post(
+                "\ud800", session_id=session.session_id, tool_call_id="tc-surrogate"
+            )
+
+        assert str(excinfo.value) == REJECTED_UTF8
+        assert _delivered(events) == []
+        assert not future.done()
+
+
+class TestDeliverableGateHasOneJudgement:
+    """空正文判据只有一份，两个落点（`_post` 与 `Inbox.post`）各自受它保护。"""
+
+    def test_require_deliverable_rules(self):
+        require_deliverable("hi", None)
+        require_deliverable("", [_ref(png_bytes(payload=b"pure-image"))])  # 纯图合法
+        for content, media in (("", None), ("", [])):
+            with pytest.raises(InvalidInputError) as excinfo:
+                require_deliverable(content, media)
+            assert str(excinfo.value) == REJECTED_EMPTY
+
+    @pytest.mark.asyncio
+    async def test_inbox_post_keeps_the_fallback_gate(self):
+        """绕过 `SessionManager._post` 直接走 inbox 时仍被同一句判据拒。"""
+        from wing.agent.inbox import Inbox
+
+        with pytest.raises(InvalidInputError) as excinfo:
+            await Inbox().post("")
+
+        assert str(excinfo.value) == REJECTED_EMPTY

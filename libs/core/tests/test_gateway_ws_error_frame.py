@@ -146,8 +146,13 @@ class TestErrorFrameCorrelation:
         server.runtime.post.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_error_frame_status_code_matches_http(self):
-        """错误帧的 status_code 三级：输入 400 / 会话拆解 409（与 HTTP 同口径）/ 其余 500。"""
+    async def test_error_frame_status_code_tiers(self):
+        """错误帧的 status_code 三级：输入 400 / 会话拆解 409（与 HTTP 同口径）/ 其余 500。
+
+        同口径的出处：`routes/session.py` 的 send 把 `SessionBusyError` 映成 409、
+        `InvalidInputError` 映成 400。会话拆解态在 probe 面必然竞态（`switch_template`
+        先 shutdown 再换 agent），所以这条取证落在 handler 单测上。
+        """
         from wing.agent import SessionBusyError
 
         for exc, expected in (

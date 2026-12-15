@@ -23,8 +23,6 @@ from collections.abc import Collection, Generator, Iterable, Sequence
 from datetime import datetime
 from typing import Literal, Protocol, TYPE_CHECKING
 
-from wing.agent import SessionBusyError
-from wing.agent.inbox import require_deliverable
 from wing.attribution import validate_origin_session_id
 from wing.audit import AuditRecorder
 from wing.chain import TrackedList
@@ -55,6 +53,7 @@ from wing.schema import (
     MediaRef,
     Message,
     MessageSender,
+    require_deliverable,
     resolve_message_sender,
     validate_message_sender,
 )
@@ -1542,10 +1541,13 @@ class SessionManager:
         - 不在内存的会话先按需水合（逐出后仍可投递）
         - **所有输入校验（空正文、UTF-8、媒体引用、``request_id``、waiter 准入、
           ``sender``/``origin_session_id``、命令展开）都发生在 DeliveredEvent 之前**
-          —— ack 是「网关收下了」的承诺，被拒的输入不该拿到它。ack 之后只允许
-          I/O 失败（如 ENOSPC，p-24）与状态类失败（``SessionBusyError``：已在 ack
-          前检查 ``Agent.closing``，与 ``Agent.post`` 之间没有 await，剩下的只是
-          别处切模板 / 逐出的竞态窗）。**新增校验一律放 ack 之前。**
+          —— ack 是「网关收下了」的承诺，被拒的输入不该拿到它；输入类拒绝优先于
+          状态类拒绝（同一份输入在会话拆解时报 400 而不是 409）。**新增校验一律
+          放 ack 之前。**
+        - 已知状态类（会话正在拆解，``Agent.closing``）同样在 ack 之前：预检与入队
+          之间**没有挂起点**（同一次事件循环步内完成，``Inbox.post`` 体内无 await），
+          所以这段不许引入真正的 await —— 那会让预检退化成竞态。ack 之后只允许
+          I/O 失败（元数据落盘、审计写入）。
         - 携带的媒体引用先过闸门（id 格式 + 对象存在）——不可兑现即拒（幽灵引用
           不进历史，也没有送达 ack）
         - 客户端自述的 ``origin_session_id`` 必须是可直接放进单行归属提示的 id。
@@ -1558,7 +1560,7 @@ class SessionManager:
             LookupError: 内存与磁盘都没有该会话（调用方负责映射错误面）
             InvalidInputError: 输入校验失败（空正文、不可编码为 UTF-8、媒体引用不可兑现、
                 ``origin_session_id`` 不合格式）或定向答复已无待答的工具调用
-            SessionBusyError: 会话正在拆解（agent closing）——不发送达 ack
+            SessionBusyError: 会话正在拆解（``Agent.require_open``）——不发送达 ack
         """
         assert session_id is not None, "session_id is required by WingRuntime"
 
@@ -1573,8 +1575,8 @@ class SessionManager:
         if tool_call_id is not None:
             session.agent.require_feedback_waiter(tool_call_id)
 
-        # 命令展开也在 ack 之前：展开结果可能是空正文（空模板的 prompt 命令），
-        # 那同样是一条输入校验。空分词不是命令 → 走下面的字面投递。
+        # 命令展开也在 ack 之前：空模板的 prompt 命令会展开成空串，那同样是一条
+        # 输入校验。空分词不是命令 → 走下面的字面投递。
         if content.startswith("/"):
             parts = content.lstrip("/").split(maxsplit=1)
             if parts:
@@ -1584,17 +1586,13 @@ class SessionManager:
                 if expanded is not None:
                     content = expanded
 
-        # 输入校验（便宜的在前）：空正文判据与 Inbox.post 共用同一份；
-        # ``tool_call_id`` 分支不套它（定向答复的空文本是合法提交路径），
-        # 而 UTF-8 无条件——定向答复今天也照管。
+        # 便宜的在前。定向答复（``tool_call_id``）不套空正文判据（空文本是合法提交
+        # 路径），UTF-8 则无条件——定向答复今天也照管。
         if tool_call_id is None:
             require_deliverable(content, media)
         require_utf8(content, field="message content")
 
-        # 已知状态类：会话正在拆解就别发 ack（与 Agent.post 之间没有 await，
-        # 所以这里提前检查后只剩别的任务切模板 / 逐出时张得开的竞态窗）。
-        if session.agent.closing:
-            raise SessionBusyError("session is replacing or shutting down its agent")
+        session.agent.require_open()
 
         event_bus.emit(
             DeliveredEvent(

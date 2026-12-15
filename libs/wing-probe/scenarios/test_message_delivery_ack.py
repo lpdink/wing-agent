@@ -74,6 +74,8 @@ async def test_rejected_input_gets_no_delivered_ack(probe: Probe) -> None:
     assert error.data["session_id"] == session.session_id, error.data
 
     # 三条被拒的输入都没有送达 ack、不进消息、不对会话产生任何副作用。
+    # assert_never 扫的是**已记录的整条时间线**（不是注册未来期望），所以放在下面
+    # 发 `/` 之前调用不会与后面的 delivered 断言打架。
     session.watch.assert_never("delivered")
     session.watch.assert_never(
         ["user_message_queued", "user_message_accepted", "user_message_committed"]

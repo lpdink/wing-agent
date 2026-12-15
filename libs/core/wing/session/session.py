@@ -1348,6 +1348,8 @@ class Session:
         """
         # SessionManager._post 的 waiter 准入与 Inbox.resolve 必须在同一事件循环轮次。
         # 期间若挂起，waiter 可能先失效，导致被拒的答复已修改 metadata。
+        # 这里的 require_utf8 与 _post 的送达 ack 前预检重复，但保留：它守的是紧随
+        # 其后的 metadata 改写与落盘——绕过 _post 的调用方（直接 session.post）仍受它保护。
         validate_message_sender(sender)
         require_utf8(content, field="message content")
         previous_title = self._metadata.session_name
