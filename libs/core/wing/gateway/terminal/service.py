@@ -237,9 +237,21 @@ class TerminalService:
         ]
         reaped: list[str] = []
         for terminal in victims:
+            # 快照到真正关闭之间有 await 窗口（前面几个受害者正在 Pty.kill），而
+            # attach 随时可能发生：这里必须复查一次，绝不让刚挂上 viewer 的终端连人
+            # 带 shell 被收掉。复查与 close() 里的 pop / begin_close 之间没有 await，
+            # 所以 attach 插不进这一格。
+            if terminal.has_viewer:
+                continue
             # ``reason`` 的唯一产生点：``close()`` 会杀掉 shell，判据必须在那之前取。
             reason = "exited" if not terminal.alive else "idle"
-            if not await self.close(terminal.id):
+            try:
+                if not await self.close(terminal.id):
+                    continue
+            except Exception:
+                # 一个受害者关不掉不能吞掉整轮：记下来接着收下一个（create() 撞上限
+                # 那条路也不该把 500/400 带进请求，本该 409 或正常建终端）。
+                log.exception(f"terminal reap failed: id={terminal.id}")
                 continue
             _terminals_reaped.inc(reason=reason)
             log.info(f"terminal reaped: id={terminal.id} reason={reason}")

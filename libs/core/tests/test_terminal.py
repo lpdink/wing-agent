@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import inspect
+import asyncio
 import json
 import os
 import signal
 import shlex
 import sys
 import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
@@ -23,7 +24,12 @@ from wing.config import ApiKeyEntry, AuthConfig, get_config, reset_config
 from wing.gateway.server import GatewayServer
 from wing.gateway.terminal.history import RESET, TRUNCATED, TerminalHistory
 from wing.gateway.terminal.pty import Pty
-from wing.gateway.terminal.service import MAX_TERMINALS, TerminalService
+from wing.gateway.terminal.service import (
+    MAX_TERMINALS,
+    TERMINAL_IDLE_TTL_SECONDS,
+    Terminal,
+    TerminalService,
+)
 from wing.store import SessionMetadata
 from wing.store.file import FileSessionStore
 
@@ -41,10 +47,8 @@ agents:
 """
 
 
-@pytest.fixture
-def terminal_server(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[GatewayServer]:
+def _gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GatewayServer:
+    """测试用网关：临时 ``WING_HOME`` + 固定配置 + ``SHELL=/bin/sh``（真 PTY 用）。"""
     monkeypatch.setenv("WING_HOME", str(tmp_path))
     monkeypatch.setenv("WING_SESSIONS_PATH", str(tmp_path / "sessions"))
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -56,8 +60,15 @@ def terminal_server(
     config.parent.mkdir()
     config.write_text(CONFIG, encoding="utf-8")
     reset_config()
+    return GatewayServer()
+
+
+@pytest.fixture
+def terminal_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[GatewayServer]:
     try:
-        yield GatewayServer()
+        yield _gateway(tmp_path, monkeypatch)
     finally:
         reset_config()
 
@@ -330,7 +341,11 @@ def test_terminal_close_kills_jobs_and_is_idempotent(terminals: TestClient) -> N
 
 
 def _reap(
-    client: TestClient, server: GatewayServer, *, idle_seconds: float
+    client: TestClient,
+    server: GatewayServer,
+    *,
+    idle_seconds: float,
+    now: float | None = None,
 ) -> list[str]:
     """在 app 的事件循环里跑一轮 ``TerminalService.reap()``（借 TestClient 的 portal）。"""
     portal = client.portal
@@ -338,9 +353,18 @@ def _reap(
     service = cast(TerminalService, server._app.state.terminals)
 
     async def sweep() -> list[str]:
-        return await service.reap(idle_seconds=idle_seconds)
+        return await service.reap(idle_seconds=idle_seconds, now=now)
 
     return portal.call(sweep)
+
+
+def _reaped(client: TestClient, reason: str) -> float:
+    """``/metrics`` 上 ``wing_terminals_reaped_total{reason}`` 的当前值。"""
+    selector = f'wing_terminals_reaped_total{{reason="{reason}"}}'
+    for line in client.get("/metrics").text.splitlines():
+        if line.startswith(selector + " "):
+            return float(line.rsplit(" ", 1)[1])
+    return 0.0
 
 
 def test_terminal_reap_closes_exited_shell_without_viewer(
@@ -356,14 +380,14 @@ def test_terminal_reap_closes_exited_shell_without_viewer(
             _command(ws, "exit 0")
             assert _exit_status(ws)["code"] == 0
         assert service.terminals[id].alive is False
+        exited_before, idle_before = _reaped(client, "exited"), _reaped(client, "idle")
         assert _reap(client, terminal_server, idle_seconds=3600) == [id]
         assert service.terminals == {} and service._closing == {}
         assert not _running(pid)
         assert client.get("/api/terminal/list").json() == {"terminals": []}
-        assert (
-            'wing_terminals_reaped_total{reason="exited"}'
-            in client.get("/metrics").text
-        )
+        # 原因由「shell 已退出」判定：exited 加一，idle 一条不加。
+        assert _reaped(client, "exited") - exited_before == 1
+        assert _reaped(client, "idle") - idle_before == 0
 
 
 def test_terminal_reap_respects_viewer_and_ttl(
@@ -373,23 +397,103 @@ def test_terminal_reap_respects_viewer_and_ttl(
     with TestClient(terminal_server._app) as client:
         watched = _create(client)
         unwatched = _create(client)
-        # 两个都刚建出来（空闲计时从建起算），大 TTL 一轮一个都不动。
-        assert _reap(client, terminal_server, idle_seconds=1e9) == []
+        # 两个都刚建出来（空闲计时从建起算）：真实墙钟 + 30 min TTL 一个都不动。
+        assert (
+            _reap(client, terminal_server, idle_seconds=TERMINAL_IDLE_TTL_SECONDS) == []
+        )
+        # 把 now 推过 TTL（可注入的 now 就是干这个的，不必等墙钟）。
+        stale = time.monotonic() + TERMINAL_IDLE_TTL_SECONDS + 1
+        idle_before = _reaped(client, "idle")
         with client.websocket_connect(_attach(watched["id"])) as ws:
             _replay(ws, watched["id"])
-            assert service.terminals[watched["id"]].has_viewer is True
-            # 挂着 viewer 的即使 TTL 为 0 也不回收（正被人用）。
-            assert _reap(client, terminal_server, idle_seconds=0) == [unwatched["id"]]
+            attached = service.terminals[watched["id"]]
+            assert attached.has_viewer is True
+            # 有 viewer 时没有「空闲了多久」这回事。
+            assert attached.idle_for(stale) is None
+            # 无人看的那个被回收；挂着 viewer 的即使过了 TTL 也不动（正被人用）。
+            assert _reap(
+                client,
+                terminal_server,
+                idle_seconds=TERMINAL_IDLE_TTL_SECONDS,
+                now=stale,
+            ) == [unwatched["id"]]
             assert watched["id"] in service.terminals
-        # detach 之后空闲计时重新开始：大 TTL 不动它，0 TTL 才回收。
-        assert service.terminals[watched["id"]].has_viewer is False
-        assert _reap(client, terminal_server, idle_seconds=1e9) == []
-        assert _reap(client, terminal_server, idle_seconds=0) == [watched["id"]]
+        # 两轮 idle 回收各打一次点（不是「这条序列存在」就算数）。
+        assert _reaped(client, "idle") - idle_before == 1
+        # detach 之后空闲计时重新开始：同一个 stale 时刻才轮得到它。
+        detached = service.terminals[watched["id"]]
+        assert detached.has_viewer is False
+        assert detached.idle_for(stale) is not None
+        assert _reap(
+            client, terminal_server, idle_seconds=TERMINAL_IDLE_TTL_SECONDS, now=stale
+        ) == [watched["id"]]
         assert service.terminals == {} and service._closing == {}
-        # reason 的取值域就这两个（exited / idle），由 reap() 的受害者循环唯一产生。
-        assert (
-            'wing_terminals_reaped_total{reason="idle"}' in client.get("/metrics").text
+        assert _reaped(client, "idle") - idle_before == 2
+
+
+def test_terminal_reap_skips_a_terminal_that_gained_a_viewer(
+    terminal_server: GatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """受害者快照到真正关闭之间有 await 窗口：中途挂上 viewer 的不能连人带 shell 收掉。"""
+    service = cast(TerminalService, terminal_server._app.state.terminals)
+    original = TerminalService.close
+
+    async def slow_close(self: TerminalService, id: str) -> bool:
+        await asyncio.sleep(0.5)  # 让 attach 有机会插进这一轮 sweep
+        return await original(self, id)
+
+    with TestClient(terminal_server._app) as client:
+        first, second = _create(client), _create(client)
+        # 只拖慢第一个受害者：第二个在快照里是「无人看」，但 sweep 走到它之前
+        # 已经有 viewer 挂上去了。
+        monkeypatch.setattr(
+            TerminalService,
+            "close",
+            lambda self, id: (
+                slow_close(self, id) if id == first["id"] else original(self, id)
+            ),
         )
+        portal = client.portal
+        assert portal is not None
+        stale = time.monotonic() + TERMINAL_IDLE_TTL_SECONDS + 1
+
+        async def sweep() -> list[str]:
+            return await service.reap(idle_seconds=TERMINAL_IDLE_TTL_SECONDS, now=stale)
+
+        pending = portal.start_task_soon(sweep)
+        with client.websocket_connect(_attach(second["id"])) as ws:
+            _replay(ws, second["id"])
+            assert pending.result(timeout=10) == [first["id"]]
+            assert list(service.terminals) == [second["id"]]
+            assert service.terminals[second["id"]].has_viewer is True
+            _command(ws, "printf '\\nstill-here\\n'")
+            assert b"still-here\r\n" in _until(ws, b"still-here\r\n")
+
+
+def test_terminal_reap_survives_a_failing_close(
+    terminal_server: GatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一个受害者关不掉不能吞掉整轮，也不能把异常带进 create() 撞上限的那个请求。"""
+    service = cast(TerminalService, terminal_server._app.state.terminals)
+    original_stop = Terminal.stop
+
+    with TestClient(terminal_server._app) as client:
+        first, second = _create(client), _create(client)
+        broken = first["id"]
+
+        async def broken_stop(self: Terminal, *, shutdown: bool) -> None:
+            if self.id == broken:
+                raise RuntimeError("close failed")
+            await original_stop(self, shutdown=shutdown)
+
+        monkeypatch.setattr(Terminal, "stop", broken_stop)
+        stale = time.monotonic() + TERMINAL_IDLE_TTL_SECONDS + 1
+        # 第一个受害者关失败，第二个照收；异常不外溢（create() 那条路才不会 500）。
+        assert _reap(
+            client, terminal_server, idle_seconds=TERMINAL_IDLE_TTL_SECONDS, now=stale
+        ) == [second["id"]]
+        assert broken not in service.terminals
+        assert service._closing == {}
 
 
 def test_terminal_create_reaps_before_the_cap(
@@ -415,33 +519,38 @@ def test_terminal_create_reaps_before_the_cap(
         } | {replacement["id"]}
 
 
-def test_terminal_reap_job_fires_on_registered_callback(
-    terminal_server: GatewayServer,
+def test_terminal_reap_job_fires_on_its_own_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``_enter_operational`` ⑤ 注册的 ``terminal-reap`` → 真的收掉没人看的终端。
+    """周期路径本身：调度循环按 interval 到期 → 回调 → 协程被 await → 真的回收。
 
-    注册发生在 ``create_app(self, terminals)`` **之前**，所以依赖是**装 job 时显式
-    交进来的**那个终端服务实例（``GatewayServer`` 建好，路由读的
-    ``app.state.terminals`` 是同一个）——这里把「装上就能跑」这条契约钉死。
+    间隔压到 50 ms（默认 60 s）才在一个用例里看得见它自己开火；注册走的是
+    ``wing.background.build_background_jobs``（组合根在 ``_enter_operational`` ⑤
+    装配，正常启动路径上早于 ``create_app``）——装 job 时终端服务已经就绪，所以
+    这条用例同时钉住「不靠惰性取 ``self._app.state.terminals`` 也能开火」。
     """
-    with TestClient(terminal_server._app) as client:
-        terminal = _create(client)
-        with client.websocket_connect(_attach(terminal["id"])) as ws:
-            _replay(ws, terminal["id"])
-            _command(ws, "exit 0")
-            assert _exit_status(ws)["code"] == 0
-        portal = client.portal
-        assert portal is not None
-        job = terminal_server._background._jobs["terminal-reap"]
-
-        async def fire() -> None:
-            result = job.callback()
-            assert inspect.isawaitable(result)
-            await result
-
-        portal.call(fire)
-        assert terminal_server._app.state.terminals.terminals == {}
-        assert client.get("/api/terminal/list").json() == {"terminals": []}
+    monkeypatch.setattr(
+        "wing.background.terminal_reap.TERMINAL_REAP_INTERVAL_SECONDS", 0.05
+    )
+    server = _gateway(tmp_path, monkeypatch)
+    try:
+        with TestClient(server._app) as client:
+            assert "terminal-reap" in server._background.jobs
+            terminal = _create(client)
+            with client.websocket_connect(_attach(terminal["id"])) as ws:
+                _replay(ws, terminal["id"])
+                _command(ws, "exit 0")
+                assert _exit_status(ws)["code"] == 0
+            # 没人再调 reap()：槽位由周期 job 自己还回来。
+            deadline = time.monotonic() + 5
+            while True:
+                listed = client.get("/api/terminal/list").json()["terminals"]
+                if not listed:
+                    break
+                assert time.monotonic() < deadline, f"reap job never fired: {listed}"
+                time.sleep(0.05)
+    finally:
+        reset_config()
 
 
 def test_terminal_shutdown_signals_process_group(
