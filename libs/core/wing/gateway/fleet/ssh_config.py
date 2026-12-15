@@ -8,7 +8,7 @@ import hashlib
 import os
 import re
 import shlex
-from collections.abc import Iterable
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from heapq import merge
@@ -48,10 +48,11 @@ class _Directives:
     common: list[int] = field(default_factory=list)
     exact: dict[str, list[int]] = field(default_factory=dict)
 
-    def for_alias(self, alias: str) -> Iterable[_Directive]:
+    def for_alias(self, alias: str) -> Iterator[_Directive]:
         if not self.exact:
-            return self.all
+            return iter(self.all)
         exact = self.exact.get(alias.lower(), ())
+        # Bucket positions increase in file order so merge preserves option precedence and ssh_revision.
         positions = (
             merge(self.common, exact) if self.common and exact else self.common or exact
         )
@@ -84,6 +85,7 @@ def _read(path: Path, root: Path, parents: tuple[Path, ...]) -> _Directives:
         # Host and Match recompute activation from the enclosing file's state.
         if directive.name in {"host", "match"}:
             positions = directives.common
+            # _ALIAS excludes glob metacharacters and Host matching compares lowercase aliases.
             if (
                 directive.name == "host"
                 and len(args) == 1
