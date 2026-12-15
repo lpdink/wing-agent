@@ -44,25 +44,31 @@ TMP_BASE="${TMPDIR:-/tmp}"
 # *.log——实测出现过「失败的组被判成通过」
 # （结论块读到了另一轮刚写下的 exit=0）。cksum 是 POSIX，macOS / Linux 都能用。
 ROOT_TAG="$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
-LOG_DIR="${TMP_BASE%/}/wing-${MODE}-logs-${ROOT_TAG}"
+BASE_DIR="${TMP_BASE%/}/wing-${MODE}-logs-${ROOT_TAG}"
+# 每一轮运行独占一个 run 目录：同一个 checkout 里并发两轮 `make test` 时，后起跑的
+# 那一轮的 `rm -f *.code` 与就地截断的 `>*.log` 都不会再碰前一轮的文件——否则
+# 「一轮的失败组」会被「另一轮的 exit=0」覆盖，结论块报出假绿
+# （实测：python 组 exit=1 的那一轮，结论块印「✅ 全部通过」）。
+# 时间戳给人看（与 `ls -lt` 的 mtime 一个时区），pid 拆开同一秒起跑的两轮。
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+LOG_DIR="$BASE_DIR/$RUN_ID"
 # 目录带 tag 之后每个曾经存在过的 checkout 都会留一份：worktree 按纪律收走后
 # 没人回来删它。按目录里记下的 ROOT 判活，已消失的整份清掉。旧的无 tag 目录
 # （`wing-<mode>-logs`）没有 root 记录，不碰。
 for stale in "$TMP_BASE"/wing-*-logs-*; do
-  [ -d "$stale" ] && [ "$stale" != "$LOG_DIR" ] || continue
+  [ -d "$stale" ] && [ "$stale" != "$BASE_DIR" ] || continue
   recorded="$(cat "$stale/root" 2>/dev/null || true)"
   if [ -n "$recorded" ] && [ ! -d "$recorded" ]; then
     rm -rf "$stale"
   fi
 done
-mkdir -p "$LOG_DIR"
-printf '%s\n' "$ROOT" >"$LOG_DIR/root"
+mkdir -p "$BASE_DIR"
+printf '%s\n' "$ROOT" >"$BASE_DIR/root"
 
 # ── 并行执行（组间互不依赖；各自输出入独立日志，避免互相刷屏）──────
 # 串行执行时总耗时 = 各组之和；三组并行后 ≈ 最慢的一组。
 # 需要排查并发干扰时：WING_TEST_SERIAL=1 make test
 SERIAL="${WING_TEST_SERIAL:-0}"
-rm -f "$LOG_DIR"/*.code "$LOG_DIR"/*.dur "$LOG_DIR"/*.ms
 
 # ── 编队预算（唯一的定义处）────────────────────────────────────
 # 三组并行 ⇒ 每组都不独占整机。各自按"我独占"配并行度会把机器压到两倍以上超订
@@ -88,6 +94,21 @@ if [ "$MODE" = "--budget" ]; then
   if [ "$SERIAL" = "1" ]; then echo "(serial: no budget)"; else echo "$SHARE"; fi
   exit 0
 fi
+
+# run 目录按需建：`--budget` 只要一个能记 root 的 BASE_DIR（跨 checkout 判活用），
+# 不产 run 目录。
+mkdir -p "$LOG_DIR"
+# 兜底：RUN_ID 撞车（同一秒起跑 + pid 复用）时本轮只认自己写下的 .code / .dur / .ms。
+rm -f "$LOG_DIR"/*.code "$LOG_DIR"/*.dur "$LOG_DIR"/*.ms
+# 同一个 checkout 只留最近 KEEP_RUNS 轮的现场。目录名以定长时间戳开头，字典序即时间序
+# （按 mtime 判不行：写日志会刷新它）。极端并发（同一 checkout 同时 >KEEP_RUNS 轮）下
+# 被这儿删掉的那一轮随后写不出 .code → 它的结论块按 fail-closed 判成失败：是假红，
+# 不是假绿。只删比本轮更早的目录：时钟回拨时也不会把刚建好的本轮删掉。
+KEEP_RUNS=5
+ls -1d "$BASE_DIR"/*/ 2>/dev/null | sort -r | tail -n +$((KEEP_RUNS + 1)) |
+  while IFS= read -r old; do
+    if [ "$(basename "$old")" \< "$RUN_ID" ]; then rm -rf "$old"; fi
+  done || true
 
 # 亚秒级计时只给机器读的报告用（`WING_TEST_REPORT=<path>`，见 scripts/bench_tests.py）：
 # bash 3.2 没有 EPOCHREALTIME，一次取时要 fork 一个小工具，日常跑没必要为此付费。
@@ -136,14 +157,26 @@ WALL=$((SECONDS - START))
 
 CODES=()
 DURS=()
+NOCODES=()
 for i in "${!LABELS[@]}"; do
   label="${LABELS[$i]}"
-  code=$(cat "$LOG_DIR/${label}.code" 2>/dev/null || echo 1)
+  if [ -f "$LOG_DIR/${label}.code" ]; then
+    code=$(cat "$LOG_DIR/${label}.code")
+    nocode=0
+  else
+    # 本轮没写出 .code：极端并发下被别的轮次清掉，或本轮没跑完（被超时杀掉）。
+    # 按失败记（fail-closed）：宁可假红，不能假绿。与「跑完但失败」区分开报。
+    code=1
+    nocode=1
+  fi
   dur=$(cat "$LOG_DIR/${label}.dur" 2>/dev/null || echo 0)
   CODES+=("$code")
   DURS+=("$dur")
+  NOCODES+=("$nocode")
   if [ "$code" -eq 0 ]; then
     printf '  └ %-6s 完成，用时 %ss\n' "$label" "$dur"
+  elif [ "$nocode" = "1" ]; then
+    printf '  └ %-6s 失败（本轮未写出 .code），用时 %ss\n' "$label" "$dur"
   else
     printf '  └ %-6s 失败（exit=%s），用时 %ss\n' "$label" "$code" "$dur"
   fi
@@ -195,7 +228,11 @@ for i in "${!LABELS[@]}"; do
   [ "${CODES[$i]}" -eq 0 ] && continue
   log="$LOG_DIR/${label}.log"
   echo ""
-  echo "───── ${label} 失败详情（exit=${CODES[$i]}）完整日志：$log ─────"
+  if [ "${NOCODES[$i]}" = "1" ]; then
+    echo "───── ${label} 失败详情（本轮未写出 .code，按失败记）完整日志：$log ─────"
+  else
+    echo "───── ${label} 失败详情（exit=${CODES[$i]}）完整日志：$log ─────"
+  fi
   summary_lines=$(grep -E '^(FAILED|ERROR) ' "$log" 2>/dev/null | head -20)
   if [ -n "$summary_lines" ]; then
     echo "失败用例："
@@ -210,6 +247,9 @@ done
 # ── 结论块（最后一段，永远包含逐组状态与一句话结论）──────────────
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+# 本轮现场落点：被超时杀掉的那一轮也能一眼认领（其余几行是给结论的，这一行是给
+# 「这份日志到底是不是我这一轮的」这个问题的）。
+echo "本轮日志：$LOG_DIR"
 if [ "${#FAILED[@]}" -eq 0 ]; then
   printf '✅ make %s 全部通过（%d 组，总用时 %ss）\n' "$MODE" "${#LABELS[@]}" "$WALL"
 else
@@ -222,6 +262,9 @@ for i in "${!LABELS[@]}"; do
   if [ "${CODES[$i]}" -eq 0 ]; then
     icon="✅"
     note=""
+  elif [ "${NOCODES[$i]}" = "1" ]; then
+    icon="❌"
+    note="  ← 本轮未写出 .code：可能被并发运行清掉 / 本轮没跑完"
   else
     icon="❌"
     note="  ← 详情见上方"
