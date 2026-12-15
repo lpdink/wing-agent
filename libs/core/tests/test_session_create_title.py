@@ -129,8 +129,10 @@ class TestCreateWithTitle:
         hooks.on("before_session_start")(hook)
         try:
             session = sm.create_session(title=TITLE)
-        finally:
-            assert hooks.off("before_session_start", hook)
+        except BaseException:
+            hooks.off("before_session_start", hook)
+            raise
+        assert hooks.off("before_session_start", hook)
 
         assert seen == [TITLE]
         assert session.session_name == "hook 起的名字"
@@ -170,11 +172,38 @@ class TestInvalidTitle:
         self, sm: SessionManager, root: Path
     ):
         """原样写入调用方的字符串——创建期不改写它（折叠是自动标题的事）。"""
-        title = "  p-46 提案  带\n换行  "
+        title = "  p-46 提案   带  空格  "
         session = sm.create_session(title=title)
 
         assert session.session_name == title
         assert _raw(root, session.session_id)["session_name"] == title
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "第一行\n第二行",  # 换行
+            "行尾\r\n",  # CRLF
+            "带制表符\t的名字",  # 控制字符
+            "带\u2028行分隔符",  # Unicode 行分隔符
+        ],
+    )
+    def test_a_multi_line_title_is_rejected(
+        self, sm: SessionManager, root: Path, title: str
+    ):
+        """名字是一行展示字段：换行会把 `wing ps` 的列与 `wing info` 的键值表撑开。"""
+        with pytest.raises(ValueError, match="single line"):
+            sm.create_session(title=title)
+
+        assert _session_dirs(root) == []
+
+    def test_a_title_is_capped_at_the_auto_title_length(
+        self, sm: SessionManager, root: Path
+    ):
+        """与自动标题同一条口径：≤ 100 字符（它已经占 ``/api/session/list`` 的三成字节）。"""
+        with pytest.raises(ValueError, match="at most 100 characters"):
+            sm.create_session(title="x" * 101)
+
+        assert _session_dirs(root) == []
 
 
 # ============================================================

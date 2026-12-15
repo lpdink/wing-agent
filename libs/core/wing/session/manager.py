@@ -35,6 +35,7 @@ from wing.common.utils import (
     parse_session_id_time,
     require_utf8,
     validate_session_id,
+    validate_session_title,
 )
 from wing.config import Config, get_config
 from wing.hooks import hooks
@@ -321,12 +322,13 @@ class SessionManager:
             session_id: 指定 session id（create-or-adopt）；None = 自生成
             parent_session_id: 创建者会话 id（血缘）；None = 根会话（用户直接创建）
             thinking: 新会话的显式 thinking 覆盖（None 跟随 provider）
-            title: 创建即带名（落 ``session_name``，仅新会话生效）。空串 / 纯空白
-                是请求错（写进空串会永久挡住自动标题）；收养路径忽略并记 warning
+            title: 创建即带名（落 ``session_name``，仅新会话生效）。不合规（空 /
+                纯空白 / 多行 / 超 100 字符 / 非 UTF-8）是请求错，见
+                :func:`validate_session_title`；收养路径忽略并记 warning
 
         Raises:
             ValueError: session_id / parent_session_id 不合规（含自指）/ 模板不存在 /
-                backend 未知 / 标签非法 / 标题为空或不可编码为 UTF-8
+                backend 未知 / 标签非法 / 标题不合规
         """
         # 闸门先于一切：不合规的 id 不得触达任何 store（防路径穿越），也必须
         # 在任何写盘之前失败——否则一个失败的 create 会在磁盘上留下半份
@@ -342,13 +344,11 @@ class SessionManager:
                     "parent session id must differ from session id "
                     f"(self-reference: {session_id!r})"
                 )
-        # 标题同属纯校验（先校验、后收养）：空 / 纯空白的标题在任何路径上都是
-        # 请求错——写进空串会永久挡住自动标题（`session_name is not None` 的
-        # 守卫），而且"id 已存在"不该把它吞成 200。
+        # 标题同属纯校验（先校验、后收养）：空 / 纯空白 / 多行 / 超长的标题在任何
+        # 路径上都是请求错——写进空串会永久挡住自动标题（`session_name is not None`
+        # 的守卫），而且"id 已存在"不该把它吞成 200。
         if title is not None:
-            require_utf8(title, field="session title")
-            if not title.strip():
-                raise InvalidInputError("session title must not be blank")
+            validate_session_title(title)
         if tags is not None:
             tags = tuple(tags)
         if session_id is not None:

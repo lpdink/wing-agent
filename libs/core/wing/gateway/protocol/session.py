@@ -55,10 +55,12 @@ class CreateSessionRequest(BaseModel):
     title: str | None = Field(
         default=None,
         description=(
-            "创建即带名（写进 session_name，与 tags 同一条'出生即带'语义——"
-            "没有'会话已可见但名字还是首条消息切片'的窗口）。"
-            "空串 / 纯空白 → 400（写进空串会永久挡住自动标题）；"
-            "**收养路径忽略它**（既有会话的名字是事实，改名走 /api/session/update）。"
+            "创建即带名（与 tags 同一条'出生即带'语义——没有'会话已可见但名字还是"
+            "首条消息切片'的窗口）。**同一个值在协议里有三个名字**：创建时叫 title、"
+            "会话列表里叫 name、info 里叫 session_name——都写进 metadata 的 "
+            "session_name。必须是单行、≤ 100 字符的 UTF-8 文本（空 / 纯空白 / 多行 / "
+            "超长 → 400：写进空串会永久挡住自动标题）；**收养路径忽略它**"
+            "（既有会话的名字是事实，改名走 /api/session/update）。"
         ),
     )
     session_id: str | None = Field(

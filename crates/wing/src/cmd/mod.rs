@@ -1845,22 +1845,27 @@ mod tests {
     fn clap_parses_run_and_new_title() {
         let cli = Cli::try_parse_from(["wing", "run", "-p", "hi", "--title", "p-46 提案"])
             .expect("run with title");
-        match cli.command {
-            Some(Command::Run(args)) => assert_eq!(args.title.as_deref(), Some("p-46 提案")),
-            other => panic!("expected run, got {other:?}"),
-        }
+        assert!(
+            matches!(&cli.command, Some(Command::Run(args))
+                if args.title.as_deref() == Some("p-46 提案")),
+            "expected `run --title`, got {:?}",
+            cli.command
+        );
 
         let cli = Cli::try_parse_from(["wing", "new", "--title=p-47 提案"]).expect("equals form");
-        match cli.command {
-            Some(Command::New(args)) => assert_eq!(args.title.as_deref(), Some("p-47 提案")),
-            other => panic!("expected new, got {other:?}"),
-        }
+        assert!(
+            matches!(&cli.command, Some(Command::New(args))
+                if args.title.as_deref() == Some("p-47 提案")),
+            "expected `new --title=`, got {:?}",
+            cli.command
+        );
 
         let cli = Cli::try_parse_from(["wing", "run", "-p", "hi"]).expect("run without");
-        match cli.command {
-            Some(Command::Run(args)) => assert!(args.title.is_none()),
-            other => panic!("expected run, got {other:?}"),
-        }
+        assert!(
+            matches!(&cli.command, Some(Command::Run(args)) if args.title.is_none()),
+            "expected `run` without a title, got {:?}",
+            cli.command
+        );
     }
 
     /// 两处 stdio 判定必须对同一 argv 给出同一答案：clap 之前的原始 argv 扫描

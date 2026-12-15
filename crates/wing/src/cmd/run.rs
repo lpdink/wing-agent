@@ -79,6 +79,10 @@ struct RunOutput {
     /// The **recorded** creator of this session (read back; `null` for a root
     /// — a requested parent the gateway dropped is logged, never fatal).
     parent_session_id: Option<String>,
+    /// The **recorded** session title (read back: the create response on the
+    /// create path, session info on `-r`; `null` = the session has no name yet
+    /// — a requested `--title` the gateway dropped is logged, never fatal).
+    title: Option<String>,
     template_name: String,
     /// 当前模型的调用名（发给上游的值）。
     model: String,
@@ -182,15 +186,15 @@ fn notify_failure_reason(error: &anyhow::Error) -> String {
 ///
 /// 静默忽略是仓库明令禁止的形状——`--agent`（resume 的会话保持自己的 agent）与
 /// `--title`（名字是创建时写一次的事实）同属这一类，每条都附带可行动的改写路径。
-fn ignored_on_resume_warnings(args: &RunArgs) -> Vec<&'static str> {
+fn ignored_on_resume_warnings(agent: Option<&str>, title: Option<&str>) -> Vec<&'static str> {
     let mut warnings = Vec::new();
-    if args.agent.is_some() {
+    if agent.is_some() {
         warnings.push(
             "--agent is ignored on resume: the resumed session keeps its agent \
              (switch it with `wing update <sid> --agent <name>`)",
         );
     }
-    if args.title.is_some() {
+    if title.is_some() {
         warnings.push(
             "--title is ignored on resume: the resumed session keeps its title \
              (rename it with `wing update <sid> --title <title>`)",
@@ -227,12 +231,13 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
 
     let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-    let (session_id, template_name, resolved_workspace, created_parent) =
+    let (session_id, template_name, resolved_workspace, created_parent, created_title) =
         if let Some(ref resume_id) = args.resume {
             // `--agent` / `--title` 只作用在创建路径：resume 的会话保持自己的
             // agent / 名字。给了没反应必须可诊断（与 stdio 路径的
             // resume-ignored 警告同口径）。
-            for warning in ignored_on_resume_warnings(&args) {
+            for warning in ignored_on_resume_warnings(args.agent.as_deref(), args.title.as_deref())
+            {
                 tracing::warn!("{warning}");
             }
             // 恢复失败（含"已归档"）走统一的会话错误文案：`wing run -r <归档 id>`
@@ -243,10 +248,12 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
                 .map_err(|e| common::session_error(resume_id, &e))?;
             common::add_resume_tags(&http, &resp.session_id, &args.tag).await?;
             // 恢复不是创建：不读 env（既有会话的 parent 是它出生时的事实）。
+            // resume 响应不带标题：这一行的标题下面从 session info 读回。
             (
                 resp.session_id,
                 resp.template_name.unwrap_or_default(),
                 resp.workspace,
+                None,
                 None,
             )
         } else {
@@ -289,14 +296,14 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
                 requested_parent.as_deref(),
                 resp.parent_session_id.as_deref(),
             );
-            // 标题也一样：老网关 `extra='ignore'` 会静默吞掉未知请求字段，
-            // 读回不一致就是那只"失败可见"的眼（只在请求了标题时才比）。
+            // 标题同样读回：请求了却没带回来就是"失败可见"的那只眼。
             common::warn_if_title_dropped(args.title.as_deref(), resp.title.as_deref());
             (
                 resp.session_id,
                 resp.template_name,
                 resp.workspace,
                 resp.parent_session_id,
+                resp.title,
             )
         };
 
@@ -368,7 +375,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     //    on `-r` this includes tags the session already had). The model
     //    identity comes from the session itself (`model_id` + call name +
     //    provider fact + declared label).
-    let (model, model_id, provider, model_display_name, tools_list, tags, info_parent) =
+    let (model, model_id, provider, model_display_name, tools_list, tags, info_parent, info_title) =
         match http.get_session_info(&session_id).await {
             Ok(info) => (
                 info.model,
@@ -378,6 +385,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
                 info.tools,
                 info.tags,
                 info.parent_session_id,
+                info.session_name,
             ),
             Err(e) => {
                 // Non-fatal: the session was created and the prompt was sent.
@@ -394,6 +402,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
                     vec![],
                     args.tag,
                     None,
+                    None,
                 )
             }
         };
@@ -401,10 +410,13 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     // 血缘（读回）：创建路径以 create 响应为准（对账的权威通道，上面已比对）；
     // `-r` 没有 create 响应，取 info 读回的既有事实。
     let parent_session_id = created_parent.or(info_parent);
+    // 标题（读回）：创建路径以 create 响应为准，`-r` 取 info 读回的既有事实。
+    let title = created_title.or(info_title);
 
     Ok(RunOutput {
         session_id,
         parent_session_id,
+        title,
         template_name,
         model,
         model_id,
@@ -469,6 +481,9 @@ fn print_text(output: &RunOutput) {
     if let Some(ref parent) = output.parent_session_id {
         println!("parent:      {parent}");
     }
+    if let Some(ref title) = output.title {
+        println!("title:       {title}");
+    }
     println!("model:       {}", output.model);
     if let Some(ref id) = output.model_id {
         println!("model_id:    {id}");
@@ -517,53 +532,23 @@ mod tests {
     /// 可行动的改写路径（静默忽略是明令禁止的形状）。
     #[test]
     fn create_time_flags_are_announced_on_resume() {
-        use clap::Parser;
+        assert!(ignored_on_resume_warnings(None, None).is_empty());
 
-        let run_args = |argv: &[&str]| match crate::cmd::Cli::try_parse_from(argv)
-            .expect("parses")
-            .command
-        {
-            Some(crate::cmd::Command::Run(args)) => args,
-            other => panic!("expected run, got {other:?}"),
-        };
-
-        let plain = run_args(&["wing", "run", "-r", "sid", "-p", "hi"]);
-        assert!(ignored_on_resume_warnings(&plain).is_empty());
-
-        let titled = run_args(&[
-            "wing",
-            "run",
-            "-r",
-            "sid",
-            "-p",
-            "hi",
-            "--title",
-            "p-46 提案",
-        ]);
-        let warnings = ignored_on_resume_warnings(&titled);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let titled = ignored_on_resume_warnings(None, Some("p-46 提案"));
+        assert_eq!(titled.len(), 1, "{titled:?}");
         assert!(
-            warnings[0].contains("--title is ignored on resume"),
-            "{warnings:?}"
+            titled[0].contains("--title is ignored on resume"),
+            "{titled:?}"
         );
         assert!(
-            warnings[0].contains("wing update <sid> --title"),
-            "{warnings:?}"
+            titled[0].contains("wing update <sid> --title"),
+            "{titled:?}"
         );
 
-        let both = run_args(&[
-            "wing", "run", "-r", "sid", "-p", "hi", "--agent", "executor", "--title", "t",
-        ]);
-        let warnings = ignored_on_resume_warnings(&both);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(
-            warnings[0].contains("--agent is ignored on resume"),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings[1].contains("--title is ignored on resume"),
-            "{warnings:?}"
-        );
+        let both = ignored_on_resume_warnings(Some("executor"), Some("p-46 提案"));
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both[0].contains("--agent is ignored on resume"), "{both:?}");
+        assert!(both[1].contains("--title is ignored on resume"), "{both:?}");
     }
 
     #[test]
@@ -712,6 +697,7 @@ mod tests {
         RunOutput {
             session_id: "sess-1".into(),
             parent_session_id: None,
+            title: None,
             template_name: "default".into(),
             model: "call-name".into(),
             model_id: None,

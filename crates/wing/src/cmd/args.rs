@@ -67,7 +67,8 @@ pub struct RunArgs {
     /// Name the session at creation (born named).
     ///
     /// Create-time only: the title lands in the same request as the session,
-    /// so there is no "visible in `wing ps` but still unnamed" window. Blank /
+    /// so there is no "visible in `wing ps` but still unnamed" window. Must be
+    /// a single line of at most 100 characters — blank / multi-line / longer /
     /// non-UTF-8 is a 400 (nothing is created). With -r the resumed session
     /// keeps its name (rename it with `wing update <sid> --title <title>`).
     #[arg(long = "title")]

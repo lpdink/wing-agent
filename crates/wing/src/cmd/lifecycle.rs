@@ -56,7 +56,8 @@ pub struct NewArgs {
     pub tag: Vec<String>,
 
     /// Name the session at creation (born named: the title lands in the same
-    /// request as the session, so `wing ps` shows it immediately). Blank /
+    /// request as the session, so `wing ps` shows it immediately). Must be a
+    /// single line of at most 100 characters — blank / multi-line / longer /
     /// non-UTF-8 is a 400 and creates nothing.
     #[arg(long = "title")]
     pub title: Option<String>,
@@ -69,6 +70,10 @@ struct NewOutput {
     /// The **recorded** creator of this session (read back; `null` for a root
     /// — a requested parent the gateway dropped is logged, never fatal).
     parent_session_id: Option<String>,
+    /// The **recorded** session title (read back; `null` = the session has no
+    /// name yet — a requested `--title` the gateway dropped is logged, never
+    /// fatal).
+    title: Option<String>,
     template_name: String,
     workspace: Option<String>,
     /// Storage backend ("file" = durable, "memory" = ephemeral).
@@ -136,6 +141,7 @@ async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
     Ok(NewOutput {
         session_id: resp.session_id,
         parent_session_id: resp.parent_session_id,
+        title: resp.title,
         template_name: resp.template_name,
         workspace: resp.workspace,
         backend: resp.backend,
@@ -147,6 +153,9 @@ fn print_new(output: &NewOutput) {
     println!("session_id:  {}", output.session_id);
     if let Some(parent) = &output.parent_session_id {
         println!("parent:      {parent}");
+    }
+    if let Some(title) = &output.title {
+        println!("title:       {title}");
     }
     println!("template:    {}", output.template_name);
     println!("backend:     {}", output.backend);
