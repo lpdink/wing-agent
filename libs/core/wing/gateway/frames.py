@@ -56,29 +56,34 @@ class Frame:
     size: int
 
 
-def _align_back(raw: bytes, end: int, start: int) -> int:
+def _align_back(raw: str | bytes, end: int, start: int) -> int:
     """把字节下标 `end` 回退到 UTF-8 字符边界（不越过 `start`）。"""
-    while start < end < len(raw) and (raw[end] & 0xC0) == 0x80:
-        end -= 1
+    if isinstance(raw, bytes):
+        while start < end < len(raw) and (raw[end] & 0xC0) == 0x80:
+            end -= 1
     return end
 
 
-def _next_boundary(raw: bytes, start: int) -> int:
+def _next_boundary(raw: str | bytes, start: int) -> int:
     """`start` 之后最近的下一个 UTF-8 字符边界（至少前进一个完整字符）。"""
     end = start + 1
-    while end < len(raw) and (raw[end] & 0xC0) == 0x80:
-        end += 1
+    if isinstance(raw, bytes):
+        while end < len(raw) and (raw[end] & 0xC0) == 0x80:
+            end += 1
     return end
 
 
-def _fast_measure(raw: bytes) -> Callable[[int, int], int]:
-    """返回 `measure(start, end) -> 转义后字节数`。
+def _fast_measure(raw: str | bytes) -> Callable[[int, int], int]:
+    """按 UTF-8 字节区间计量 JSON 转义后的正文。`str` 只接受可打印 ASCII。"""
+    if isinstance(raw, str):
 
-    快路径：`json.dumps(piece, ensure_ascii=False)` 只把 `"` 与 `\\` 变长
-    （各 +1 字节），控制字符在载荷里已经是转义形态（载荷是 `json.dumps` 的
-    输出）——因此 span + 两类字符计数即精确值。载荷含裸控制字符时退回逐片
-    `json.dumps(...).encode()` 精确测量。
-    """
+        def measure_ascii(start: int, end: int) -> int:
+            return (
+                (end - start) + raw.count('"', start, end) + raw.count("\\", start, end)
+            )
+
+        return measure_ascii
+
     if _CONTROL_RE.search(raw) is None:
 
         def measure(start: int, end: int) -> int:
@@ -99,14 +104,16 @@ def _fast_measure(raw: bytes) -> Callable[[int, int], int]:
 
 
 def _split_raw(
-    raw: bytes, budget: int, measure: Callable[[int, int], int]
-) -> list[tuple[bytes, int]]:
-    """按转义后预算切分，返回 UTF-8 片段与各自的转义后长度。
+    raw: str | bytes, budget: int, measure: Callable[[int, int], int]
+) -> list[tuple[int, int, int]]:
+    """按转义后预算切分，返回 UTF-8 字节区间 `(start, end)` 和转义后长度。
+
+    切点左闭右开。`str` 只接受可打印 ASCII，字符下标即字节下标。
 
     每片都尽量吃满预算：先按字节预算取候选，转义膨胀时按「当前片的转义密度」
     等比收缩（`span * budget / used`——对 `"` / `\\` 这类等密度膨胀一步收敛）。
     """
-    pieces: list[tuple[bytes, int]] = []
+    cuts: list[tuple[int, int, int]] = []
     start = 0
     total = len(raw)
     while start < total:
@@ -120,9 +127,9 @@ def _split_raw(
         else:  # 预算小到装不下一个字符，仍前进一个完整字符。
             end = _next_boundary(raw, start)
             used = measure(start, end)
-        pieces.append((raw[start:end], used))
+        cuts.append((start, end, used))
         start = end
-    return pieces
+    return cuts
 
 
 # 帧的固定收尾开销：`data` 值两侧的引号 + 信封的收尾 `}`（都是 ASCII）。
@@ -145,7 +152,12 @@ def _head(chunk_id: str, of_type: str, count: int, index: int) -> str:
 
 
 def _frame(
-    chunk_id: str, of_type: str, count: int, index: int, piece: bytes, escaped_len: int
+    chunk_id: str,
+    of_type: str,
+    count: int,
+    index: int,
+    piece: str | bytes,
+    escaped_len: int,
 ) -> Frame:
     """把一段原始载荷包成信封帧（`size` 精确到字节）。
 
@@ -153,9 +165,14 @@ def _frame(
     ``measure`` 给出——因此这里不必再整片 ``encode`` 一遍（大载荷下那是一份多余的
     memcpy）。``text`` 与 ``size`` 的关系仍是 ``len(text.encode())``。
     """
-    dumped = json.dumps(piece.decode("utf-8"), ensure_ascii=False)
     head = _head(chunk_id, of_type, count, index)
-    return Frame(text=head + dumped + "}", size=len(head) + escaped_len + _FRAME_TAIL)
+    text = piece.decode("utf-8") if isinstance(piece, bytes) else piece
+    # JSON 转义只会增加字节数。len(piece) 同时适用于 bytes 和可打印 ASCII。
+    if escaped_len == len(piece):
+        framed = "".join((head, '"', text, '"}'))
+    else:
+        framed = "".join((head, json.dumps(text, ensure_ascii=False), "}"))
+    return Frame(text=framed, size=len(head) + escaped_len + _FRAME_TAIL)
 
 
 def build_frames(payload: str, of_type: str) -> list[Frame]:
@@ -167,7 +184,11 @@ def build_frames(payload: str, of_type: str) -> list[Frame]:
     if length <= SOFT_LIMIT_BYTES and payload.isascii():
         return [Frame(text=payload, size=length)]
 
-    raw = payload.encode("utf-8")
+    raw = (
+        payload
+        if payload.isascii() and payload.isprintable()
+        else payload.encode("utf-8")
+    )
     if len(raw) <= SOFT_LIMIT_BYTES:
         return [Frame(text=payload, size=len(raw))]
 
@@ -180,20 +201,20 @@ def build_frames(payload: str, of_type: str) -> list[Frame]:
 
     reserve = overhead(count_hint)
     for _ in range(4):
-        pieces = _split_raw(raw, max(SOFT_LIMIT_BYTES - reserve, 2), measure)
-        count = len(pieces)
+        cuts = _split_raw(raw, max(SOFT_LIMIT_BYTES - reserve, 2), measure)
+        count = len(cuts)
         # 转义膨胀可能让真实 count 的位宽超过估值，必须缩小预算重切。
         worst = overhead(count)
         fixed = worst - len(str(count - 1))
         if worst <= reserve and all(
             fixed + len(str(index)) + escaped_len <= SOFT_LIMIT_BYTES
-            for index, (_, escaped_len) in enumerate(pieces)
+            for index, (_, _, escaped_len) in enumerate(cuts)
         ):
             break
         reserve = worst
 
     # 极小预算可能装不下一个字符。保留末轮切点，硬上限由发送侧兜底。
     return [
-        _frame(chunk_id, of_type, count, index, piece, escaped_len)
-        for index, (piece, escaped_len) in enumerate(pieces)
+        _frame(chunk_id, of_type, count, index, raw[start:end], escaped_len)
+        for index, (start, end, escaped_len) in enumerate(cuts)
     ]

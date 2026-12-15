@@ -243,6 +243,28 @@ class TestBuildFrames:
             assert frame.size == len(frame.text.encode("utf-8")) <= soft
         assert "".join(json.loads(f.text)["data"] for f in frames) == payload
 
+    @pytest.mark.parametrize(
+        "pieces",
+        [
+            ["a" * 43 + '"', "\\" + "b" * 44, "b" * 46, "b" * 45],
+            ["中" * 15] * 3 + ['中\n\x00"\\' + "🙂" * 7, "🙂" * 5],
+            ["a" * 45 + "\x7f", "b" * 46, "b" * 46, "b" * 8],
+        ],
+        ids=["ascii-escapes-across-cut", "utf8-and-controls", "del"],
+    )
+    def test_frames_keep_exact_cuts_and_json_escaping(self, pieces, monkeypatch):
+        soft = 128
+        monkeypatch.setattr("wing.gateway.frames.SOFT_LIMIT_BYTES", soft)
+        monkeypatch.setattr("wing.gateway.frames._chunk_ids", iter((42,)))
+        frames = build_frames("".join(pieces), "sync_session")
+
+        assert [json.loads(frame.text)["data"] for frame in frames] == pieces
+        for frame, piece in zip(frames, pieces, strict=True):
+            assert frame.text.endswith(
+                f',"data":{json.dumps(piece, ensure_ascii=False)}}}'
+            )
+            assert frame.size == len(frame.text.encode("utf-8")) <= soft
+
     def test_chunk_ids_are_not_reused_across_events(self, monkeypatch):
         soft = 1024
         monkeypatch.setattr("wing.gateway.frames.SOFT_LIMIT_BYTES", soft)
@@ -664,20 +686,19 @@ class TestTinyBudgetBoundaryFallback:
 
         raw = "汉字".encode()  # 每个字符 3 字节
         # budget=1：任何字符都放不下 → 走 _next_boundary 兜底，不能死循环/空片
-        pieces = _split_raw(raw, 1, lambda start, end: end - start)
+        cuts = _split_raw(raw, 1, lambda start, end: end - start)
 
-        assert b"".join(piece for piece, _ in pieces) == raw
-        assert all(piece for piece, _ in pieces)
-        assert [size for _, size in pieces] == [3, 3]
+        assert cuts == [(0, 3, 3), (3, 6, 3)]
+        assert b"".join(raw[start:end] for start, end, _ in cuts) == raw
 
     def test_budget_that_fits_exactly_one_character(self):
         from wing.gateway.frames import _split_raw
 
         raw = ("ab" * 8).encode()
-        pieces = _split_raw(raw, 1, lambda start, end: end - start)
+        cuts = _split_raw(raw, 1, lambda start, end: end - start)
 
-        assert b"".join(piece for piece, _ in pieces) == raw
-        assert [size for _, size in pieces] == [1] * 16
+        assert cuts == [(start, start + 1, 1) for start in range(len(raw))]
+        assert b"".join(raw[start:end] for start, end, _ in cuts) == raw
 
     def test_escaping_expansion_shrinks_within_the_budget(self):
         """转义膨胀（引号/反斜杠各 +1）时要按当前片密度收缩，而不是爆预算。"""
@@ -685,12 +706,11 @@ class TestTinyBudgetBoundaryFallback:
 
         raw = b'"' * 40
         budget = 30
-        fragments = _split_raw(raw, budget, lambda start, end: 2 * (end - start))
-        assert all(size == 2 * len(piece) for piece, size in fragments)
-        pieces = [piece for piece, _ in fragments]
+        cuts = _split_raw(raw, budget, lambda start, end: 2 * (end - start))
 
-        assert b"".join(pieces) == raw
-        assert all(2 * len(p) <= budget for p in pieces)
+        assert cuts == [(0, 15, 30), (15, 30, 30), (30, 40, 20)]
+        assert b"".join(raw[start:end] for start, end, _ in cuts) == raw
+        assert all(size == 2 * (end - start) <= budget for start, end, size in cuts)
 
 
 if __name__ == "__main__":
