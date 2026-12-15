@@ -239,8 +239,8 @@ def is_retryable_error(exc: Exception) -> bool:
     拒绝，重试不会改变结果。5xx、超时、连接错误、流中断以及一切非
     ``ProviderHTTPError`` 都照旧重试。
 
-    只读 ``status_code``、不做任何可能抛的事：它被重试装饰器直接调用，抛异常
-    会顶掉原异常。
+    只读 ``status_code``：这个判据在重试装饰器的 ``except`` 块里被直接调用
+    （装饰器会把抛出的异常收成「终态」，但那既不精确又白记一条日志）。
     """
     if isinstance(exc, ProviderHTTPError) and 400 <= exc.status_code < 500:
         return exc.status_code in _RETRYABLE_HTTP_STATUS

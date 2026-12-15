@@ -98,17 +98,28 @@ def _should_retry(
     retry_on: tuple[type[Exception], ...] | None,
     should_retry: Callable[[Exception], bool] | None = None,
 ) -> bool:
-    """本次失败是否值得重试：``retry_on`` 为 None 时重试全部 ``Exception``。
+    """本次失败是否值得重试。
 
-    两道筛子都要过：``retry_on``（异常类型名单）与 ``should_retry``（逐异常的
-    判据，如「上游 4xx 是终态」）。``should_retry`` 只做判定、不得抛异常——
-    它在 ``except`` 块里被直接调用，抛了会顶掉原异常。
+    两道筛子取交集：``retry_on``（异常类型名单）先短路——落空即不重试、也
+    不会去调用 ``should_retry``；通过后再问 ``should_retry``（逐异常的判据，
+    如「上游 4xx 是终态」）。两者都为 None 时重试全部 ``Exception``（与加
+    ``should_retry`` 之前等价）。
+
+    判据抛异常时按「不重试」处理并记日志：原异常必须原样抛给调用方，而判据
+    坏了意味着我们不知道这次失败是不是终态——放大成整条退避阶梯只会更难查。
     """
     if retry_on is not None and not isinstance(exc, retry_on):
         return False
-    if should_retry is not None and not should_retry(exc):
+    if should_retry is None:
+        return True
+    try:
+        return bool(should_retry(exc))
+    except Exception:
+        log.exception(
+            f"should_retry predicate failed on {type(exc).__name__}; "
+            "treating the failure as terminal"
+        )
         return False
-    return True
 
 
 async def _await_backoff(
@@ -159,8 +170,9 @@ def with_retry(
     should_retry: 逐异常的判据（``Callable[[Exception], bool]``）；返回 False
         表示这次失败是终态——立刻抛出，不睡、不重试、不发重试通知（observer
         仍收到一次 ``exhausted=True``，与 ``retry_on`` 落空同一条路）。在
-        ``retry_on`` 之外再筛一层：两道都通过才重试。默认 None（不筛）。
-        回调只做判定、不得抛异常（它在 ``except`` 块里被直接调用）。
+        ``retry_on`` 之外再筛一层：``retry_on`` 落空时不调用它，两道都通过才
+        重试。默认 None（不筛）。判据抛异常时按「终态」处理并记日志——判据坏了
+        不该把原异常顶掉，也不该把失败放大成整条退避阶梯。
     """
 
     def decorator(func: Callable) -> Callable:

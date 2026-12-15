@@ -429,6 +429,67 @@ class TestShouldRetryFilter:
         assert sleeps == [0.5, 1.0]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("generator", [False, True])
+    async def test_raising_predicate_keeps_the_original_exception(
+        self, generator, monkeypatch
+    ):
+        """判据自己抛了：按终态处理——原异常照抛（不被判据的异常顶掉）、不重试。"""
+        error = RuntimeError("original failure")
+        observed: list[tuple[str, Exception, bool]] = []
+        sleeps: list[float] = []
+
+        async def record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        def broken(exc: Exception) -> bool:
+            raise ValueError("predicate is broken")
+
+        monkeypatch.setattr(
+            "wing.common.with_retry._retry_observer",
+            lambda subject, exc, exhausted: observed.append((subject, exc, exhausted)),
+        )
+        monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", record_sleep)
+
+        host = Flaky()
+
+        @with_retry(
+            max_retries=5,
+            base_delay=0.01,
+            max_delay=10.0,
+            observer_subject="transport",
+            should_retry=broken,
+        )
+        async def coroutine(provider):
+            assert provider is host  # provider 位承载 mock host
+            host.attempts += 1
+            raise error
+
+        @with_retry(
+            max_retries=5,
+            base_delay=0.01,
+            max_delay=10.0,
+            observer_subject="transport",
+            should_retry=broken,
+        )
+        async def stream(provider):
+            assert provider is host  # provider 位承载 mock host
+            host.attempts += 1
+            yield "chunk-1"
+            raise error
+
+        with pytest.raises(RuntimeError) as caught:
+            if generator:
+                async for _ in stream(host):
+                    pass
+            else:
+                await coroutine(host)
+
+        assert caught.value is error, "判据的异常不得顶掉原异常"
+        assert host.attempts == 1
+        assert sleeps == []
+        assert observed == [("transport", error, True)]
+
+    @pytest.mark.asyncio
     async def test_retry_on_and_should_retry_both_have_to_pass(self, monkeypatch):
         """两道筛子取交集：类型对但判据说否 → 仍不重试。"""
         sleeps: list[float] = []
