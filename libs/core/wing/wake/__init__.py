@@ -2,7 +2,8 @@
 
 两块驱动、一个出口：
 
-- **事件驱动**：订阅 ``TurnResultEvent``（source 收口）/ ``AskEvent``（source 提问），把一条普通用户
+- **事件驱动**：订阅 ``TurnResultEvent``（source 收口）/ ``InterruptedEvent``（source 被中断，
+  也是收口）/ ``AskEvent``（source 提问），把一条普通用户
   消息投回 target 会话（``runtime.post``，带新 ``request_id``）；``done`` 只在 source **静息**
   时投递（它还会自己再动就押住，见 ``quiescence.py``），``ask`` 永远立即投递；
 - **时间驱动**：``WakeScheduler`` 睡到最近的 ``next_fire_at_ms``，到点投 ``timer`` 信封（心跳 / 定时
@@ -15,7 +16,12 @@
 
 from __future__ import annotations
 
-from wing.wake.envelope import ask_envelope, done_envelope, timer_envelope
+from wing.wake.envelope import (
+    ask_envelope,
+    done_envelope,
+    interrupted_envelope,
+    timer_envelope,
+)
 from wing.wake.model import (
     DEFAULT_ON_EVENTS,
     EVENT_ASK,
@@ -69,6 +75,7 @@ __all__ = [
     "done_envelope",
     "first_fire_at_ms",
     "format_duration",
+    "interrupted_envelope",
     "parse_duration",
     "parse_on_events",
     "parse_spec",

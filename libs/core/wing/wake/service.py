@@ -65,7 +65,7 @@ _wake_deliveries = registry.counter(
     "wing_wake_deliveries_total", "Wake message delivery attempts", ("kind", "outcome")
 )
 _wake_held = registry.counter(
-    "wing_wake_held_total", "Done events held by the quiescence check"
+    "wing_wake_held_total", "Settle events held by the quiescence check"
 )
 _wake_cycles_rejected = registry.counter(
     "wing_wake_cycles_rejected_total",
@@ -461,13 +461,15 @@ class WakeService:
         if isinstance(event, TurnResultEvent):
             kind = EVENT_DONE
         elif isinstance(event, InterruptedEvent):
-            # 中断也是收口：它不发 turn_result（core.interrupt / shutdown 都不收口），但会话
-            # 随后就 idle、inbox 已清空 —— 与 done 同一条静息判据（quiescence.py）。
-            # 两个发射点都走这里，且都按 settle 处理（有意，不区分来源）：
+            # 中断也是收口：它不发 turn_result（core.interrupt / shutdown 都不收口），而那次
+            # 打断之后会话静息（判据自己会判：还压着输入 / worker 没停住时照样押住）。两个
+            # 发射点都走这里，且都按 settle 处理（有意，不区分来源）：
             #   ① runtime.interrupt_session（显式 `wing interrupt` / TUI 的 Esc）
             #   ② Session.switch_template → old_agent.shutdown(notify=…)（一轮进行中切模板）
             # 区分来源要给 InterruptedEvent 加字段 = 广播事件的协议变更（跨语言契约 fixture +
             # Rust 镜像），代价远大于收益；dropped_request_ids 也区分不了（两处都会带）。
+            # 空转的 interrupt（会话本来就 idle）同样发这个事件、吃掉一格 done 配额：接受 ——
+            # 那一刻它确实不会再自己动（发射侧的事实钉在 tests/test_interrupt_commit.py）。
             kind = EVENT_DONE
         elif isinstance(event, AskEvent):
             # 结算是另一支类型（`AskSettledEvent`），不落到这里。

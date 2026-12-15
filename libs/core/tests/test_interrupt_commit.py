@@ -511,6 +511,26 @@ class TestInterruptDuringStreaming:
         await agent.shutdown()
 
     @pytest.mark.asyncio
+    async def test_an_idle_interrupt_still_emits_interrupted(self, runtime) -> None:
+        """空转的 `wing interrupt` 也发 `InterruptedEvent` —— 有意接受（wake 侧据此收口）。
+
+        发射侧不加「有在途工作才广播」的闸：那一刻会话确实不会再自己动，所以 wake 的
+        done 语义成立；代价是这一格 done 配额被吃掉（`wake/service.py` 的分支注释）。
+        这条钉的是**发射侧**的事实：两边各自的决定都看得见，免得后来有人把它当某侧漏判。
+        """
+        session = runtime.create_session()
+        await runtime.interrupt_session(session.session_id)
+
+        from wing.event import InterruptedEvent
+
+        events = session.context_manager.get_active_events()
+        interrupted = [e for e in events if isinstance(e, InterruptedEvent)]
+        assert interrupted, events
+        assert interrupted[-1].dropped_request_ids == []
+
+        await session.agent.shutdown()
+
+    @pytest.mark.asyncio
     async def test_no_double_commit_after_turn_complete(self, runtime, monkeypatch):
         """turn 正常结束后再打断：不产生额外消息。"""
         session = runtime.create_session()

@@ -302,7 +302,7 @@ class WingRuntime:
         self.archiver = SessionArchiver(self.sm)
         """自动归档器（BackgroundScheduler 的 session-archive job 入口，无订阅）。"""
         self.wake = WakeService(_RuntimeWakePorts(self))
-        """会话唤醒（订阅 TurnResult / Ask + 定时触发 + 内置信封投递）。
+        """会话唤醒（订阅 TurnResult / Interrupted / Ask + 定时触发 + 内置信封投递）。
 
         这里只 ``install()``（订阅 EventBus；无循环依赖），调度循环由 gateway lifespan 的
         ``start()`` 起（与 ``BackgroundScheduler`` 同层）——构造期没有运行中的事件循环。

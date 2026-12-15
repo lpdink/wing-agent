@@ -657,30 +657,20 @@ class TestEventDispatch:
         # done 送达即终结：不再留 ask 空转
         assert service.list_triggers() == []
 
-    @pytest.mark.parametrize(
-        ("emitter", "dropped_request_ids"),
-        [("interrupt", []), ("template_switch", ["queued-req"])],
-        ids=["interrupt", "template_switch"],
-    )
     @pytest.mark.asyncio
     async def test_an_interrupted_settle_wakes_the_trigger(
-        self,
-        service: WakeService,
-        ports: FakePorts,
-        emitter: str,
-        dropped_request_ids: list[str],
+        self, service: WakeService, ports: FakePorts
     ) -> None:
-        """中断是收口：它不发 `turn_result`，但会话随后就 idle、不会再自己动。
+        """中断是收口：它不发 `turn_result`，但会话随后就静息。
 
-        两个发射点（`wing interrupt` / 一轮进行中切模板）同一条路，不区分来源（见
-        `service.py` 的分支注释）；`dropped_request_ids` 只是两处各自的载荷形状 ——
-        空闲打断为空、切模板时旧 inbox 还压着输入 —— 判据只看事件类型。
+        判据只看事件类型（`dropped_request_ids` 不参与）：两个发射点 —— `wing interrupt`
+        与一轮进行中切模板 —— 发的都是这种事件，见 `service.py` 的分支注释。
         """
         _session_trigger(service)
-        service._on_event(_interrupted(dropped_request_ids=dropped_request_ids))
+        service._on_event(_interrupted())
         await _drain()
 
-        assert len(ports.delivered) == 1, emitter
+        assert len(ports.delivered) == 1
         content = ports.delivered[0][1]
         assert "[wing] session" in content and "was interrupted" in content
         assert "subtype=interrupted" in content

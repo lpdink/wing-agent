@@ -22,7 +22,8 @@ STATE_DONE = "done"
 STATE_CANCELED = "canceled"
 STATE_FAILED = "failed"
 
-#: 事件种类（``on_events`` 的取值域；也是 ``TurnResultEvent`` / ``AskEvent`` 的简称）。
+#: 事件种类（``on_events`` 的取值域；也是 ``TurnResultEvent`` / ``InterruptedEvent`` /
+#: ``AskEvent`` 的简称——``done`` 收口两种事件都算，见 ``service.py``）。
 EVENT_DONE = "done"
 EVENT_ASK = "ask"
 EVENT_KINDS: frozenset[str] = frozenset({EVENT_DONE, EVENT_ASK})
