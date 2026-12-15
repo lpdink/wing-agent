@@ -10,8 +10,8 @@
   并如实报出编码（二进制不可读时不假装是文本）；
 - **二进制**：前 8 KiB 有 NUL 即拒绝；能按扩展名认成支持格式的图片时附
   ``use ReadImage to view images`` 指引，其它保持 ``Binary file (<mime>)``；
-- **错误面**：缺文件 / 目录 / 打开期权限被拒各有独立文案（reason_of 的三种原因串），
-  都不是异常逃逸；
+- **错误面**：缺文件、目录、非常规文件和打开期权限被拒各有独立文案；
+- **原子替换**：同轮 Read / Write 的 Read 回执来自一个完整版本，下一轮读到写入结果；
 - 相对路径按会话 workspace 解析，绝对路径原样使用；
 - **大文件不冻结网关**：``Read`` 的扫描跑在扫描线程池里（不在事件循环线程上），
   另一会话的流式帧在 Read 窗口内照常到达（见文件末尾的 stall 场景：断言口径是
@@ -114,6 +114,7 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
                 ToolCall("Read", {"path": "pic.png"}, id="read_png_bytes"),
                 ToolCall("Read", {"path": "blob"}, id="read_blob"),
                 ToolCall("Read", {"path": "locked.txt"}, id="read_locked"),
+                ToolCall("Read", {"path": "/dev/null"}, id="read_device"),
             ]
         ),
         Turn.of(text="read batch"),
@@ -149,6 +150,7 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
         f"read_file: {root}/missing.txt: No such file"
     )
     assert _error(session, "read_dir") == f"read_file: {root}/adir: Is a directory"
+    assert _error(session, "read_device") == "read_file: /dev/null: Not a regular file"
     # root 不受权限位约束（容器里跑测试时这一支会真的读到内容）。
     if os.geteuid() != 0:
         locked_error = _error(session, "read_locked")
@@ -214,6 +216,45 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
     ), absolute
     session.watch.assert_never("error")
     locked.chmod(0o600)
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="atomic replacement of open files on POSIX"
+)
+@pytest.mark.probe_env(models=[READ_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_read_and_write_in_the_same_turn_return_complete_versions(
+    probe: Probe,
+) -> None:
+    path = probe.workspace / "tail.txt"
+    path.write_text("A1\nA2\nA3\nA4\nA5\nA6\n", encoding="utf-8")
+    os.utime(path, (1700000000, 1700000000))
+    new_text = "B1\nB2\n"
+    read_args = {"path": path.name, "offset": -2}
+    probe.register(
+        READ_MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall("Read", read_args, id="read_same_turn"),
+                ToolCall("Write", {"path": path.name, "content": new_text}, id="write"),
+            ]
+        ),
+        Turn.of(text="read and write"),
+        Turn.of(tool_calls=[ToolCall("Read", read_args, id="read_next_turn")]),
+        Turn.of(text="read the result"),
+    )
+
+    session = await probe.session(model=READ_MODEL, tools=["Read", "Write"])
+    await session.chat("read the tail and replace the file")
+    assert _text(session, "write") == "write: ok (overwritten)\n  6 → 2 lines, 6 bytes"
+    assert path.read_text(encoding="utf-8") == new_text
+    old_receipt = f"[file: {path} | lines 5-6/6 | utf-8 | mtime 1700000000]\nA5\nA6"
+    new_receipt = f"[file: {path} | lines 1-2/2 | utf-8 | mtime {int(path.stat().st_mtime)}]\nB1\nB2"
+    assert _text(session, "read_same_turn") in (old_receipt, new_receipt)
+
+    await session.chat("read the tail after replacement")
+    assert _text(session, "read_next_turn") == new_receipt
 
 
 @pytest.mark.probe_env(models=[READ_MODEL])

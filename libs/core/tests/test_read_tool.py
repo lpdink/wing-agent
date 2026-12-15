@@ -9,6 +9,7 @@ import re
 import threading
 import tracemalloc
 from pathlib import Path
+from typing import BinaryIO
 
 import pytest
 
@@ -69,6 +70,41 @@ class TestReadBasic:
         p = tmp_path / "bin.dat"
         p.write_bytes(b"\x00\x01\x02\x03")
         with pytest.raises(ToolError, match="Binary file"):
+            await read_file(str(p), ctx=None)  # type: ignore[arg-type]
+
+    @pytest.mark.skipif(os.name != "posix", reason="uses POSIX symlinks")
+    @pytest.mark.asyncio
+    async def test_read_symlink_to_regular_file(self, tmp_path: Path):
+        target = tmp_path / "target.txt"
+        target.write_text("linked\n", encoding="utf-8")
+        link = tmp_path / "link.txt"
+        link.symlink_to(target)
+
+        result = await read_file(str(link), ctx=None)  # type: ignore[arg-type]
+        assert result == (
+            f"[file: {link} | lines 1-1/1 | utf-8 | mtime {int(target.stat().st_mtime)}]"
+            "\nlinked"
+        )
+
+    @pytest.mark.skipif(os.name != "posix", reason="uses a POSIX device file")
+    @pytest.mark.asyncio
+    async def test_read_rechecks_type_after_open(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        p = tmp_path / "text.txt"
+        p.write_text("original\n", encoding="utf-8")
+        link = tmp_path / "device"
+        link.symlink_to(os.devnull)
+        real_open = open
+
+        def replace_before_open(*args, **kwargs):
+            os.replace(link, p)
+            return real_open(*args, **kwargs)
+
+        monkeypatch.setattr(read_module, "open", replace_before_open, raising=False)
+        with pytest.raises(
+            ToolError, match=f"^read_file: {re.escape(str(p))}: Not a regular file$"
+        ):
             await read_file(str(p), ctx=None)  # type: ignore[arg-type]
 
 
@@ -387,23 +423,24 @@ class TestReadGateAndProbeOrder:
         )
 
     @pytest.mark.asyncio
-    async def test_file_that_grows_past_the_gate_after_stat_is_refused(
+    async def test_file_that_grows_past_the_gate_after_fstat_is_refused(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """`st_size` 只是扫描之前的事实：扫描途中读过的字节超限同样拒绝（TOCTOU）。"""
         monkeypatch.setattr(read_module, "MAX_READ_BYTES", 4096)
         p = tmp_path / "growing.log"
         p.write_text("line\n" * 2048, encoding="utf-8")  # 实际 10 KB
-        real_stat = os.stat
+        target_stat = p.stat()
+        real_fstat = os.fstat
 
-        def lying_stat(path, *args, **kwargs):  # type: ignore[no-untyped-def]
-            st = real_stat(path, *args, **kwargs)
-            if Path(path) != p:
+        def lying_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            if not os.path.samestat(st, target_stat):
                 return st
-            # stat 说 10 字节（闸门内），实际文件是 10 KB
+            # fstat 说 10 字节（闸门内），实际文件是 10 KB
             return os.stat_result((*tuple(st)[:6], 10, *tuple(st)[7:10]))
 
-        monkeypatch.setattr(read_module.os, "stat", lying_stat)
+        monkeypatch.setattr(read_module.os, "fstat", lying_fstat)
 
         with pytest.raises(ToolError) as excinfo:
             await read_file(str(p), ctx=None)  # type: ignore[arg-type]
@@ -426,6 +463,9 @@ class TestReadGateAndProbeOrder:
             def __init__(self, f):
                 self._f = f
 
+            def fileno(self):
+                return self._f.fileno()
+
             def read(self, n=-1):
                 reads.append(n)
                 return self._f.read(n)
@@ -439,7 +479,7 @@ class TestReadGateAndProbeOrder:
         def fake_open(*args, **kwargs):
             return CountingFile(real_open(*args, **kwargs))
 
-        monkeypatch.setattr("builtins.open", fake_open)
+        monkeypatch.setattr(read_module, "open", fake_open, raising=False)
         with pytest.raises(ToolError, match="Binary file"):
             await read_file(str(p), ctx=None)  # type: ignore[arg-type]
         assert reads == [8192]
@@ -457,15 +497,37 @@ class TestReadOffTheEventLoop:
         seen: list[str] = []
         real = read_module._scan_stream
 
-        def spy(path: str, start: int, stop: int) -> tuple[int, str, list[str]]:
+        def spy(f: BinaryIO, start: int, stop: int) -> tuple[int, str, list[str]]:
             seen.append(threading.current_thread().name)
-            return real(path, start, stop)
+            return real(f, start, stop)
 
         monkeypatch.setattr(read_module, "_scan_stream", spy)
         result = await read_file(str(p), ctx=None)  # type: ignore[arg-type]
 
         assert result.split("\n")[1:] == ["a", "b", "c"]
         assert seen and all(name.startswith("wing-read") for name in seen), seen
+
+    @pytest.mark.asyncio
+    async def test_negative_offset_with_latin1_opens_once_in_the_scan_pool(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        p = tmp_path / "latin.txt"
+        p.write_bytes(b"one\ntwo\ncaf\xe9\n")
+        threads: list[str] = []
+        real_open = open
+
+        def spy(*args, **kwargs):
+            threads.append(threading.current_thread().name)
+            return real_open(*args, **kwargs)
+
+        monkeypatch.setattr(read_module, "open", spy, raising=False)
+        result = await read_file(str(p), ctx=None, offset=-2)  # type: ignore[arg-type]
+
+        assert result == (
+            f"[file: {p} | lines 2-3/3 | latin-1 | mtime {int(p.stat().st_mtime)}]"
+            "\ntwo\ncafé"
+        )
+        assert len(threads) == 1 and threads[0].startswith("wing-read"), threads
 
 
 class TestReadHeaderContract:
@@ -515,6 +577,34 @@ class TestReadHeaderContract:
             f"[file: {p} | lines 5-6/6 | utf-8 |"
         ), result
         assert result.split("\n")[1:] == ["5", "6"]
+
+    @pytest.mark.skipif(os.name != "posix", reason="replaces an open file on POSIX")
+    @pytest.mark.asyncio
+    async def test_negative_offset_survives_atomic_replacement(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        p = tmp_path / "tail.txt"
+        replacement = tmp_path / "replacement.txt"
+        p.write_text("A1\nA2\nA3\nA4\nA5\nA6\n", encoding="utf-8")
+        replacement.write_text("B1\nB2\n", encoding="utf-8")
+        os.utime(p, (1700000000, 1700000000))
+        os.utime(replacement, (1700000001, 1700000001))
+        real_scan = read_module._scan_stream
+
+        def replace_after_count(
+            f: BinaryIO, start: int, stop: int
+        ) -> tuple[int, str, list[str]]:
+            scanned = real_scan(f, start, stop)
+            if (start, stop) == (0, 0) and replacement.exists():
+                os.replace(replacement, p)
+            return scanned
+
+        monkeypatch.setattr(read_module, "_scan_stream", replace_after_count)
+
+        first = await read_file(str(p), ctx=None, offset=-2)  # type: ignore[arg-type]
+        assert first == f"[file: {p} | lines 5-6/6 | utf-8 | mtime 1700000000]\nA5\nA6"
+        second = await read_file(str(p), ctx=None, offset=-2)  # type: ignore[arg-type]
+        assert second == f"[file: {p} | lines 1-2/2 | utf-8 | mtime 1700000001]\nB1\nB2"
 
 
 class TestReadMemory:
