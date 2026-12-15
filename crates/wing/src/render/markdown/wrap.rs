@@ -190,7 +190,7 @@ fn wrap_prose_line(line: &MarkdownLine, width: usize) -> Vec<MarkdownLine> {
 /// Compute the byte ranges of each wrapped line of `flat`.
 ///
 /// The half-open ranges are ordered and non-overlapping, with endpoints on
-/// UTF-8 character boundaries. Gaps between ranges are allowed.
+/// UTF-8 character boundaries. Any gaps contain only whitespace.
 ///
 /// Splits `flat` into atomic chunks at every UAX #14 break opportunity, then
 /// greedily fills lines to `width`. A chunk wider than the whole line (e.g. a
@@ -409,11 +409,12 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_preserves_link_fragments_across_boundaries_and_trimmed_spaces() {
+    fn wrapping_preserves_styled_fragments_across_boundaries_and_trimmed_spaces() {
         let text = SegmentKind::Text;
         let link = SegmentKind::Link;
         let plain = Style::new();
         let underlined = plain.underlined();
+        let code_style = plain.italic();
         let first = "https://example.com/first";
         let second = "https://example.com/second";
 
@@ -421,7 +422,8 @@ mod tests {
         line.push_segment_with_link(link, underlined, "甲乙丙丁", Some(first.into()));
         line.push_segment_with_link(link, underlined, "己庚", Some(second.into()));
         line.push_segment(text, plain.bold(), "    ");
-        line.push_segment(text, plain, "尾");
+        line.push_segment(text, plain, "尾 ");
+        line.push_segment(SegmentKind::InlineCode, code_style, "abcdefghijklm");
 
         let rows = wrap_prose_line(&line, 6);
         let fragments: Vec<Vec<_>> = rows
@@ -453,8 +455,31 @@ mod tests {
                 ],
                 vec![("庚", link, underlined, Some(second))],
                 vec![("尾", text, plain, None)],
+                vec![("abcdef", SegmentKind::InlineCode, code_style, None)],
+                vec![("ghijkl", SegmentKind::InlineCode, code_style, None)],
+                vec![("m", SegmentKind::InlineCode, code_style, None)],
             ]
         );
+    }
+
+    #[test]
+    fn wrap_ranges_are_ordered_without_skipping_non_whitespace() {
+        for flat in [
+            "    ",
+            "  中文   abcdefghijklm \n 尾  ",
+            "e\u{301} 👩‍💻\u{200b}next",
+        ] {
+            for width in [1, 2, 3, 6, 16, 80] {
+                let mut previous_end = 0;
+                for (start, end) in wrap_ranges(flat, width) {
+                    assert!(previous_end <= start && start < end && end <= flat.len());
+                    assert!(flat.is_char_boundary(start) && flat.is_char_boundary(end));
+                    assert!(flat[previous_end..start].trim().is_empty());
+                    previous_end = end;
+                }
+                assert!(flat[previous_end..].trim().is_empty());
+            }
+        }
     }
 
     #[test]
