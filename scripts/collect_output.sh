@@ -98,16 +98,27 @@ fi
 # run 目录按需建：`--budget` 只要一个能记 root 的 BASE_DIR（跨 checkout 判活用），
 # 不产 run 目录。
 mkdir -p "$LOG_DIR"
-# 兜底：RUN_ID 撞车（同一秒起跑 + pid 复用）时本轮只认自己写下的 .code / .dur / .ms。
+# 存活标记：清理旧目录时据此跳过还在跑的那一轮（见下）。
+printf '%s\n' "$$" >"$LOG_DIR/pid"
+# RUN_ID 撞车的唯一路径是「同一秒起跑 + pid 复用」（前一轮已结束）：清一次，保证本轮
+# 只读到本轮写下的 .code / .dur / .ms。
 rm -f "$LOG_DIR"/*.code "$LOG_DIR"/*.dur "$LOG_DIR"/*.ms
-# 同一个 checkout 只留最近 KEEP_RUNS 轮的现场。目录名以定长时间戳开头，字典序即时间序
-# （按 mtime 判不行：写日志会刷新它）。极端并发（同一 checkout 同时 >KEEP_RUNS 轮）下
-# 被这儿删掉的那一轮随后写不出 .code → 它的结论块按 fail-closed 判成失败：是假红，
-# 不是假绿。只删比本轮更早的目录：时钟回拨时也不会把刚建好的本轮删掉。
+# 同一个 checkout 只留最近 KEEP_RUNS 个 run 目录。目录名以定长时间戳开头，字典序即时间序
+# （按 mtime 判不行：写日志会刷新它）。三条护栏：
+#   - 还在跑的那一轮不删（`$old/pid` 里的进程活着）：长跑 / 挂起的那一轮正是最需要现场的
+#     ——它跑得越久越容易被后来的轮次挤出窗口（一轮长跑 + 期间顺序跑 5 轮就够，不需要
+#     同时 6 轮并发）；
+#   - 只删名字比本轮小的：run 名用的是本地时间，夏令时回拨那一小时的字典序与真实时间序
+#     不一致，`<` 守卫至少保证本轮目录不会被自己删掉；
+#   - 真被删掉的那一轮随后写不出 .code → 它按 fail-closed 判成失败：假红，不是假绿。
 KEEP_RUNS=5
-ls -1d "$BASE_DIR"/*/ 2>/dev/null | sort -r | tail -n +$((KEEP_RUNS + 1)) |
+ls -1d "$BASE_DIR"/*/ 2>/dev/null | LC_ALL=C sort -r | tail -n +$((KEEP_RUNS + 1)) |
   while IFS= read -r old; do
-    if [ "$(basename "$old")" \< "$RUN_ID" ]; then rm -rf "$old"; fi
+    name="$(basename "$old")"
+    LC_ALL=C [ "$name" \< "$RUN_ID" ] || continue
+    alive="$(cat "$old/pid" 2>/dev/null || true)"
+    if [ -n "$alive" ] && kill -0 "$alive" 2>/dev/null; then continue; fi
+    rm -rf "$old"
   done || true
 
 # 亚秒级计时只给机器读的报告用（`WING_TEST_REPORT=<path>`，见 scripts/bench_tests.py）：
@@ -232,6 +243,13 @@ for i in "${!LABELS[@]}"; do
     echo "───── ${label} 失败详情（本轮未写出 .code，按失败记）完整日志：$log ─────"
   else
     echo "───── ${label} 失败详情（exit=${CODES[$i]}）完整日志：$log ─────"
+  fi
+  # 走这一支时 run 目录往往已经跟着没了（`.code` 缺失的主因就是它）：与其 `tail` 一个
+  # 不存在的文件、往 stderr 抛一条打不开的错误，不如把这件事直接说出来。
+  if [ ! -f "$log" ]; then
+    echo "本轮日志文件也不存在：${log}（run 目录已被清掉 / 本轮没跑完）"
+    echo "───── ${label} 详情结束 ─────"
+    continue
   fi
   summary_lines=$(grep -E '^(FAILED|ERROR) ' "$log" 2>/dev/null | head -20)
   if [ -n "$summary_lines" ]; then
