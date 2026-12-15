@@ -126,6 +126,17 @@ def test_multi_line_change_keeps_per_side_context():
     assert (w.old_start_line, w.new_start_line) == (7, 7)
 
 
+def test_match_ending_in_newline_keeps_three_trailing_context_lines():
+    old = "a\nb\nc\nd\nx\np\nq\nr\ns\n"
+    new = old.replace("x\n", "y\n")
+
+    (w,) = windows_for_replacements(old, new, 2, 2, find_all(old, "x\n"))
+
+    assert (w.old_start_line, w.new_start_line) == (2, 2)
+    assert w.old_text == "b\nc\nd\nx\np\nq\nr"
+    assert w.new_text == "b\nc\nd\ny\np\nq\nr"
+
+
 def test_mid_line_match_expands_to_full_line():
     old = "alpha\nbeta\ngamma"
     new = "alpha\nBETA! x\ngamma"
@@ -198,6 +209,12 @@ def test_replace_all_window_scan_work_is_linear(repetitions: int):
         splits = 0
         scanned = 0
 
+        def __getitem__(self, index):
+            result = super().__getitem__(index)
+            if isinstance(index, slice):
+                self.scanned += len(result)
+            return result
+
         def split(self, sep=None, maxsplit=-1):
             self.splits += 1
             return super().split(sep, maxsplit)
@@ -216,7 +233,7 @@ def test_replace_all_window_scan_work_is_linear(repetitions: int):
 
     assert len(windows) == repetitions
     for text in (old, new):
-        assert text.splits == bool(repetitions)
+        assert text.splits == (1 if positions else 0)
         assert text.scanned <= 2 * len(text)
 
 
