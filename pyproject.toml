@@ -132,6 +132,9 @@ markers = [
 filterwarnings = [
     "ignore::pytest.PytestUnraisableExceptionWarning",
 ]
+# 全绿时删掉本轮 `tmp_path`（默认 `all` 会保留最近 3 轮，几十 MB 一份）；
+# 失败用例的现场照旧保留。
+tmp_path_retention_policy = "failed"
 
 # ── 单测覆盖率（口径）────────────────────────────────────────
 # source 写包名而不是让 coverage 只统计「被导入过的」文件：没被任何测试碰到的

@@ -52,3 +52,6 @@ markers = [
 filterwarnings = [
     "ignore::pytest.PytestUnraisableExceptionWarning",
 ]
+# 与仓库根逐项对齐：全绿时不保留本轮 `tmp_path`（默认 `all` 留最近 3 轮）；
+# 失败用例的现场照旧保留。
+tmp_path_retention_policy = "failed"
