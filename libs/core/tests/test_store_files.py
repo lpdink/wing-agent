@@ -11,6 +11,12 @@
 
 整机链路（端点 → 磁盘 → agent Read 读得动）由 probe 场景
 ``libs/wing-probe/scenarios/test_session_files_upload.py`` 钉住。
+
+**契约收紧（issue #338）**：``write_file`` 不再隐式建会话目录——目录的创建是
+``create_session`` 的职责，目录不在（已归档 / 被 rename 走）→ ``LookupError``、
+零字节零目录。因此 file 后端的用例先种子出会话目录（``store`` fixture 里一行
+``_seed_session_dir``；自己建 store / 写别的会话 id 的用例就地补种子），memory
+后端没有目录、不受影响。
 """
 
 from __future__ import annotations
@@ -118,12 +124,23 @@ class TestFileNameGate:
 # ── 2. file 后端 ───────────────────────────────────────────────
 
 
+SESSION = "store-files-1"
+
+
+def _seed_session_dir(store: FileSessionStore, session_id: str = SESSION) -> None:
+    """种子出一个**已存在**的会话目录（等价于 ``create_session`` 已发生）。
+
+    ``write_file`` 不再隐式建会话目录（契约收紧）：目录不在 → ``LookupError``。
+    """
+    (store.root / session_id).mkdir(parents=True, exist_ok=True)
+
+
 @pytest.fixture
 def store(tmp_path: Path) -> FileSessionStore:
-    return FileSessionStore(tmp_path / "sessions")
-
-
-SESSION = "store-files-1"
+    """file 后端，且 ``SESSION`` 的会话目录**已存在**（见 ``_seed_session_dir``）。"""
+    store = FileSessionStore(tmp_path / "sessions")
+    _seed_session_dir(store)
+    return store
 
 
 def files_dir(store: FileSessionStore, session_id: str = SESSION) -> Path:
@@ -233,6 +250,8 @@ class TestFileStoreWriteFile:
     def test_two_sessions_do_not_share_the_namespace(
         self, store: FileSessionStore
     ) -> None:
+        _seed_session_dir(store, "store-files-a")
+        _seed_session_dir(store, "store-files-b")
         store.write_file("store-files-a", "notes.txt", b"a")
         ref = store.write_file("store-files-b", "notes.txt", b"b")
         assert ref.name == "notes.txt"
@@ -248,6 +267,7 @@ class TestFileStoreWriteFile:
         """
         monkeypatch.chdir(tmp_path)
         relative = FileSessionStore("sessions")
+        _seed_session_dir(relative)
 
         ref = relative.write_file(SESSION, "notes.txt", b"hello")
 
@@ -268,6 +288,9 @@ class TestFileStoreWriteFile:
         monkeypatch.chdir(tmp_path)
         (tmp_path / "link").symlink_to(real / "elsewhere")
         store = FileSessionStore("link/../sessions")
+        # 内核解析后落点是 real/sessions/<sid>（词法折叠会落到 cwd/sessions）——
+        # 种子必须建在**真实落点**，用 store.root 拼会经 link 把 cwd/sessions 也造出来。
+        (real / "sessions" / SESSION).mkdir(parents=True)
 
         ref = store.write_file(SESSION, "notes.txt", b"hello")
 
