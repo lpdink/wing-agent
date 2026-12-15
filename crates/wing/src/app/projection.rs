@@ -91,6 +91,9 @@ impl App {
             WingEvent::SyncSession(snapshot) => {
                 if Some(snapshot.session_id.as_str()) == self.subscription_target() {
                     self.pending_session_snapshot = None;
+                    // 快照重建聊天区：攒着的通知随旧视图一起丢（它们是瞬时信号，
+                    // 不属于快照里的任何一条记录）。
+                    self.deferred_notices.clear();
                     self.apply_sync_session(snapshot);
                 }
                 return;
@@ -99,6 +102,7 @@ impl App {
                 if self.pending_session_snapshot.is_none()
                     && Some(snapshot.session_id.as_str()) == self.session_id()
                 {
+                    self.deferred_notices.clear();
                     self.apply_sync_session(snapshot);
                 }
                 return;
@@ -117,6 +121,15 @@ impl App {
             return;
         }
 
+        // 流式回复期间攒下的 notice 在这里落地（`Text` / `Reasoning` 之外的一切事件
+        // 都是这一段流的边界）。放在会话过滤之后：别的会话的事件不该把本会话的通知
+        // 提前放出来。
+        if !self.deferred_notices.is_empty()
+            && !matches!(event, WingEvent::Text { .. } | WingEvent::Reasoning { .. })
+        {
+            self.flush_deferred_notices();
+        }
+
         tracing::debug!(event_type = %event.event_type(), "handling event");
 
         let Some(event) = self.handle_lifecycle(event) else {
@@ -126,6 +139,27 @@ impl App {
             return;
         };
         self.handle_state(event);
+    }
+
+    /// Is an assistant message still streaming into the last chat cell?
+    ///
+    /// A notice arriving now must not open a cell between the deltas: the next
+    /// delta continues the *last* cell only when that cell is an assistant
+    /// message, so an intervening cell splits one reply into two cards.
+    fn streaming_assistant_open(&self) -> bool {
+        self.ctx.current_assistant == Some(self.chat.len().saturating_sub(1))
+            && matches!(
+                self.chat.cells.last().map(|cell| cell.cell()),
+                Some(ChatCell::AssistantMessage(_))
+            )
+    }
+
+    /// Drop notices held back during a streaming reply into the transcript
+    /// (order preserved).
+    fn flush_deferred_notices(&mut self) {
+        for cell in std::mem::take(&mut self.deferred_notices) {
+            self.chat.push(cell);
+        }
     }
 
     /// 生命周期族：连接 / 轮次边界 / 通知 / 错误。
@@ -248,12 +282,25 @@ impl App {
                 } else {
                     message
                 };
-                if level.eq_ignore_ascii_case("warning") || level.eq_ignore_ascii_case("error") {
-                    self.chat.push(ChatCell::WarningMessage(text));
+                let cell = if level.eq_ignore_ascii_case("warning")
+                    || level.eq_ignore_ascii_case("error")
+                {
+                    ChatCell::WarningMessage(text)
                 } else {
                     // `info` (or a level from a newer gateway we don't know):
                     // degrade to the plain system style rather than guessing.
-                    self.chat.push(ChatCell::SystemMessage(text));
+                    ChatCell::SystemMessage(text)
+                };
+                // A notice can land in the middle of a streaming reply: the
+                // automatic-compaction backoff notice comes from a background
+                // task running alongside the main call. Pushing a cell there
+                // would split one assistant message into two cards (the next
+                // delta only continues a trailing assistant cell). Hold it
+                // until the stream stops — see `settle_deferred_notices`.
+                if self.streaming_assistant_open() {
+                    self.deferred_notices.push(cell);
+                } else {
+                    self.chat.push(cell);
                 }
             }
 

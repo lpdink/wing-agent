@@ -152,6 +152,15 @@ pub struct App {
     /// （测试要一块干净的顶部，见 [`App::clear_welcome`]）。
     welcome: Option<Welcome>,
     pub chat: ChatView,
+    /// Notices that arrived while an assistant message was still streaming.
+    ///
+    /// A notice is an out-of-band signal (background compaction failure, LLM
+    /// retry) and can land between two stream deltas — pushing a cell there
+    /// would split one reply into two assistant cards. They wait here until
+    /// the stream stops, then go into the transcript in order. A session
+    /// snapshot rebuilds the chat and drops them (they are not part of any
+    /// recorded history).
+    deferred_notices: Vec<crate::ui::chat_view::ChatCell>,
     pub input: InputArea,
     view: draft::SessionView,
     session_sidebar: session_sidebar::SessionSidebar,
@@ -345,6 +354,7 @@ impl App {
             status: StatusData::default(),
             welcome: Some(welcome),
             chat,
+            deferred_notices: Vec::new(),
             input: InputArea::with_max_lines("今天构建什么？".into(), max_input_lines),
             view: match session_id {
                 Some(id) => draft::SessionView::session(id),

@@ -104,6 +104,94 @@ fn test_notice_missing_level_degrades_to_system_message() {
     ));
 }
 
+/// 自动压缩失败的 notice：`attempt` 有值、`max_attempts` 缺省（重试无次数上限）。
+/// TUI 只渲染 message（后端已经把「最早 N s 后于下一轮重试」写进正文），缺
+/// `max_attempts` 不少渲东西、也不终结 turn。
+#[test]
+fn test_notice_with_attempt_but_no_budget_renders_message_only() {
+    let mut app = test_app();
+    app.handle_event(turn_started_event());
+    app.handle_event(WingEvent::Notice {
+        level: "warning".into(),
+        message: "automatic compaction failed (failure 1), retry in 60s".into(),
+        attempt: Some(1),
+        max_attempts: None,
+        retry_in_s: Some(60.0),
+        meta: event_meta(),
+    });
+    assert!(app.turn.working, "a notice must not finish the turn");
+    match app.chat.cells.last().map(|cell| cell.cell()) {
+        Some(ChatCell::WarningMessage(text)) => assert_eq!(
+            text,
+            "automatic compaction failed (failure 1), retry in 60s"
+        ),
+        other => panic!("expected WarningMessage, got {other:?}"),
+    }
+}
+
+/// 流式回复期间到达的 notice 不得把一条 assistant 回复劈成两张卡片（后台压缩失败与
+/// 主流式**并发**，这正是本路径的常态）：先攒着，等这一段流结束（下一个非增量事件）
+/// 再落进聊天区，顺序不变。
+#[test]
+fn test_notice_mid_stream_waits_until_the_reply_stops_streaming() {
+    let mut app = test_app();
+    app.handle_event(turn_started_event());
+    app.handle_event(WingEvent::Text {
+        content: "hello ".into(),
+        meta: event_meta(),
+    });
+    app.handle_event(notice_event(
+        Some("warning"),
+        "automatic compaction failed (failure 1), retry in 60s",
+    ));
+    // 通知还被摁着：下一个 delta 仍然续在同一条 assistant cell 上。
+    app.handle_event(WingEvent::Text {
+        content: "world".into(),
+        meta: event_meta(),
+    });
+    assert_eq!(assistant_texts(&app), vec!["hello world".to_string()]);
+    assert!(
+        !app.chat
+            .cells
+            .iter()
+            .any(|cell| matches!(cell.cell(), ChatCell::WarningMessage(_))),
+        "mid-stream notice must not open a cell between two deltas"
+    );
+
+    // 流结束（这段回复收尾）→ 通知落地，排在那条 assistant 之后。
+    app.handle_event(assistant_turn_event());
+    assert_eq!(assistant_texts(&app), vec!["hello world".to_string()]);
+    match app.chat.cells.last().map(|cell| cell.cell()) {
+        Some(ChatCell::WarningMessage(text)) => assert_eq!(
+            text,
+            "automatic compaction failed (failure 1), retry in 60s"
+        ),
+        other => panic!("expected the deferred WarningMessage, got {other:?}"),
+    }
+}
+
+fn assistant_texts(app: &App) -> Vec<String> {
+    app.chat
+        .cells
+        .iter()
+        .filter_map(|cell| match cell.cell() {
+            ChatCell::AssistantMessage(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assistant_turn_event() -> WingEvent {
+    WingEvent::AssistantTurn {
+        uuid: "u1".into(),
+        content_blocks: vec![],
+        model: "test-model".into(),
+        stop_reason: Some("stop".into()),
+        usage: None,
+        meta: event_meta(),
+    }
+}
+
 #[test]
 fn test_notice_without_retry_fields_renders_message_only() {
     let mut app = test_app();
