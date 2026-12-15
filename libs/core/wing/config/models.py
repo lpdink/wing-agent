@@ -8,7 +8,6 @@
 """
 
 import hmac
-import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -573,15 +572,13 @@ class SessionsConfig(BaseModel):
     def resolved_path(self) -> Path:
         """Session storage path.
 
-        Priority: WING_SESSIONS_PATH env > get_wing_home() / "sessions".
+        Priority: WING_SESSIONS_PATH env > get_wing_home() / "sessions"（规则住
+        ``loader.get_sessions_path``，两处共用一份）。
         """
-        env_path = os.environ.get("WING_SESSIONS_PATH")
-        if env_path:
-            return Path(env_path).expanduser()
         # 与 loader 的类型环解环：loader 模块级依赖 models.Config，反向边延迟到调用期。
-        from .loader import get_wing_home
+        from .loader import get_sessions_path
 
-        return get_wing_home() / "sessions"
+        return get_sessions_path()
 
 
 class AgentConfig(BaseModel):
@@ -686,6 +683,23 @@ class ImagesConfig(BaseModel):
         ),
         apply=ApplyScope.HOT,
         default=4_718_592,
+        gt=0,
+    )
+    max_edge: int = S(
+        doc="单图长边像素上限（默认 8000）",
+        notes=(
+            "两个入口同口径：ReadImage 读时拒绝 + 降采样提示；上传端点"
+            "（POST /api/session/media）超限即 400。\n"
+            "只管新入链的图：已入链的越界图（含把上限调小之前的存量）不会被拦，"
+            "出路是 compact / rewind。\n"
+            "判据是**长边**，不是总像素 / 面积：8000x4000 这类面积大但长边在上限内"
+            "的图不拦（面积 / 字节各有自己的闸门口径）。\n"
+            "8000 是保守档（上游视觉模型的单图尺寸硬上限通常在 8k 像素级）："
+            "长边越线的图会被上游拒成空响应，而 wing 的重试阶梯试不出差别；"
+            "你的 provider 接受更大时可以调大。"
+        ),
+        apply=ApplyScope.HOT,
+        default=8000,
         gt=0,
     )
     max_images: int = S(
@@ -924,6 +938,11 @@ class FleetConfig(BaseModel):
     probe_interval_seconds: float = S(
         apply=ApplyScope.HOT,
         doc="在线主机的健康检查间隔（秒）",
+        notes=(
+            "连不上的主机按失败次数退避：连续失败 6 次之后，自动重试间隔抬到本值的 "
+            "30 倍（绝对上限 30 分钟），所以调大它也会拉长离线主机的恢复探测延迟。\n"
+            "POST /api/fleet/refresh 仍然立刻重探。"
+        ),
         default=60.0,
         gt=0,
         allow_inf_nan=False,

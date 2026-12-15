@@ -178,6 +178,57 @@ class TestAnthropicSync:
         assert items[0].reasoning_content is None
 
     @pytest.mark.asyncio
+    async def test_a_tool_use_without_an_id_does_not_crash_the_parse(self):
+        """`tool_use` 缺 `id` / `name` / `input` 时折成空串与空对象（与 OpenAI 同判据）。"""
+        provider = _provider(AnthropicProvider)
+        payload = {
+            "content": [
+                {"type": "tool_use", "input": {"cmd": "ls"}},
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": None},
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        await _install(provider, _FakeResponse(payload))
+
+        items = await _sync_items(provider._generate_sync({}, "claude-x"))
+        missing, nulled = items[0].tool_calls or []
+        assert (missing.id, missing.name, missing.arguments) == ("", "", {"cmd": "ls"})
+        assert (nulled.id, nulled.name, nulled.arguments) == (
+            "toolu_1",
+            "Read",
+            {},
+        )
+        blocks = items[0].content_blocks or []
+        assert (blocks[0].id, blocks[0].name, blocks[0].input) == (
+            "",
+            "",
+            {"cmd": "ls"},
+        )
+        assert (blocks[1].id, blocks[1].name, blocks[1].input) == (
+            "toolu_1",
+            "Read",
+            {},
+        )
+
+    @pytest.mark.asyncio
+    async def test_null_content_and_null_usage_do_not_crash_the_parse(
+        self, wing_warnings
+    ):
+        """`content: null` / `usage` 字段为 null → 空数组与 0，解析不抛（并记一行告警）。"""
+        provider = _provider(AnthropicProvider)
+        payload = {
+            "content": None,
+            "usage": {"input_tokens": None, "output_tokens": None},
+        }
+        await _install(provider, _FakeResponse(payload))
+
+        items = await _sync_items(provider._generate_sync({}, "claude-x"))
+        assert items[0].content_blocks == []
+        assert items[0].usage.prompt_tokens == 0
+        assert items[0].usage.completion_tokens == 0
+        assert [m for m in wing_warnings if "carries no content blocks" in m]
+
+    @pytest.mark.asyncio
     async def test_zero_info_blocks_dropped(self):
         """空 text / 空 thinking 块剔除（与流式、OpenAI 路径对齐）。"""
         provider = _provider(AnthropicProvider)
@@ -374,6 +425,87 @@ class TestOpenAISync:
         assert items[0].tool_calls is None
         assert items[0].usage.prompt_tokens == 0
         assert items[0].usage.stop_reason is None
+
+    @pytest.mark.asyncio
+    async def test_a_tool_call_without_an_id_does_not_crash_the_parse(self):
+        """上游不保证带 ``id`` / ``function`` / ``arguments``：缺字段折成空串（与流式同判据）。"""
+        provider = _provider(OpenAICompatProvider)
+        payload = {
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {"function": {"name": "Bash", "arguments": '{"cmd":"ls"}'}},
+                            {"id": "call_1"},
+                            {"function": {"arguments": None}},
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        }
+        await _install(provider, _FakeResponse(payload))
+
+        items = await _sync_items(provider._generate_sync({}, "gpt-x"))
+        missing_id, missing_function, nulled_args = items[0].tool_calls or []
+        assert (
+            missing_id.id,
+            missing_id.name,
+            missing_id.arguments,
+        ) == ("", "Bash", {"cmd": "ls"})
+        assert (
+            missing_function.id,
+            missing_function.name,
+            missing_function.arguments,
+            missing_function.arguments_error,
+        ) == ("call_1", "", {}, None)
+        assert (
+            nulled_args.id,
+            nulled_args.name,
+            nulled_args.arguments,
+            nulled_args.arguments_error,
+        ) == ("", "", {}, None)
+
+    @pytest.mark.asyncio
+    async def test_a_response_without_choices_yields_an_empty_response(
+        self, wing_warnings
+    ):
+        """200 但没有 choices / message → 空响应 + 一行带现场的 WARNING。
+
+        不抛：抛了会被 `with_retry(retry_on=None)` 当抖动重投 10 次，而这一轮本来
+        就没有内容可交付（压缩在 `_extract_compact_result` 处失败一次）。错误体会被
+        整条丢掉，所以日志里要留 request_id 与错误摘要。
+        """
+        provider = _provider(OpenAICompatProvider)
+        await _install(
+            provider,
+            _FakeResponse(
+                {"error": {"message": "rate limited"}},
+                headers={"x-request-id": "req-err"},
+            ),
+        )
+
+        items = await _sync_items(provider._generate_sync({}, "gpt-x"))
+        assert items[0].content is None
+        assert items[0].tool_calls is None
+        assert items[0].content_blocks == []
+        (warning,) = [m for m in wing_warnings if "carries no message" in m]
+        assert "req-err" in warning and "rate limited" in warning, warning
+
+    @pytest.mark.asyncio
+    async def test_a_choice_without_a_message_yields_an_empty_response(self):
+        """`{"choices": [{"finish_reason": "stop"}]}` 与 Anthropic 侧同判据：空响应。"""
+        provider = _provider(OpenAICompatProvider)
+        await _install(
+            provider, _FakeResponse({"choices": [{"finish_reason": "stop"}]})
+        )
+
+        items = await _sync_items(provider._generate_sync({}, "gpt-x"))
+        assert items[0].content is None
+        assert items[0].tool_calls is None
+        assert items[0].content_blocks == []
+        assert items[0].usage.stop_reason == "stop"
 
     @pytest.mark.asyncio
     async def test_http_error_carries_body(self):

@@ -38,10 +38,14 @@ wing-sdk = { workspace = true }
 # 避免与仓库根配置的 rootdir 歧义。
 #
 # 注意：本目录成为 rootdir 后**根配置不生效**，因此这里与仓库根逐项对齐
-# （`asyncio_mode` 与 `filterwarnings` 同款）——probe 会起 aiohttp / websockets
-# / 网关子进程，asyncio 关闭期的未回收异常不该把场景判红。
+# （`asyncio_mode` / `timeout` 与 `filterwarnings` 同款）——probe 会起 aiohttp /
+# websockets / 网关子进程，asyncio 关闭期的未回收异常不该把场景判红。
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
+# 与仓库根同值的兜底超时。`make test-probe` 另带 `--timeout=120`（命令行优先，
+# 同值故零行为变化）；这一行兜住的是直跑面（`pytest libs/wing-probe/...`、IDE
+# 里单跑一个场景）——否则那里挂死仍是「静默吃掉一轮」。
+timeout = 120
 markers = [
     "probe_env(**kwargs): 覆盖 ProbeEnv 启动参数（libs/wing-probe/conftest.py 的 probe fixture 消费）",
 ]

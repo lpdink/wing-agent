@@ -86,13 +86,14 @@ class TestSessionUpdateState:
 
     @pytest.mark.asyncio
     async def test_template_switch_called(self, sm):
-        """template 不为 None 时调用 switch_template。"""
+        """template 不为 None 时走切换实现（`update_state` 已持 `_state_lock`，
+        内层调的是不持锁的 `_switch_template`——`asyncio.Lock` 不可重入）。"""
         session = sm.create_session()
         mock_template = MagicMock()
-        session.switch_template = AsyncMock()
+        session._switch_template = AsyncMock()
 
         await session.update_state(template=mock_template)
-        session.switch_template.assert_awaited_once_with(mock_template)
+        session._switch_template.assert_awaited_once_with(mock_template)
 
     @pytest.mark.asyncio
     async def test_multiple_fields_updated(self, sm):

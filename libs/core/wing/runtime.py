@@ -542,7 +542,8 @@ class WingRuntime:
 
         Raises:
             LookupError: session 不存在
-            InvalidInputError: 字节不合规（空 / 超 `images.max_bytes` / 非支持格式 / 尺寸不可解析）
+            InvalidInputError: 字节不合规（空 / 超 `images.max_bytes` / 非支持格式 /
+                尺寸不可解析 / 长边超 `images.max_edge`）
         """
         return self.sm.upload_media(session_id, data, name=name)
 

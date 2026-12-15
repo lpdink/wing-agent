@@ -30,39 +30,58 @@ _HUB_AUTH = {
 _REMOTE_AUTH = {"enabled": True, "keys": [{"key": "fleet-remote-key"}]}
 
 
-class _Hub(ProbeEnv):
+class _FleetEnv(ProbeEnv):
+    """带独立 fleet 配置段的真网关：ssh config 与 fleet 段由场景给定。
+
+    每个 env 一份 ssh config 文件（按 ``root.name`` 区分，同一 ``tmp_path`` 下
+    可以并存多个 env）。
+    """
+
     def __init__(
-        self, root: Path, remote_port: int, offline_port: int, launcher: Path
+        self, root: Path, launcher: Path, *, ssh_config: str, fleet: dict[str, Any]
     ) -> None:
-        ssh_config = root.parent / "test-ssh-config"
-        ssh_config.write_text(
-            "Host working\n HostName dev.test\n User builder\nHost dead\n HostName dead.test\n"
-        )
+        path = root.parent / f"test-ssh-config-{root.name}"
+        path.write_text(ssh_config)
         super().__init__(
             root,
             auth=_HUB_AUTH,
             gateway_bin=launcher,
-            env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": str(ssh_config)},
+            env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": str(path)},
         )
-        self.fleet = {
-            "enabled": True,
-            "remote_port": remote_port,
-            "connect_timeout_seconds": 2,
-            "probe_interval_seconds": 300,
-            "hosts": {
-                "working": {"api_key": "fleet-remote-key"},
-                "dead": {"port": offline_port},
-                "spare.one": {
-                    "api_key": "spare-remote-key",
-                    "future_field": {"keep": True},
-                },
-            },
-        }
+        self.fleet = fleet
 
     def _render_config(self, port: int) -> str:
         document = yaml.safe_load(super()._render_config(port))
         document["fleet"] = self.fleet
         return yaml.safe_dump(document, sort_keys=False)
+
+
+class _Hub(_FleetEnv):
+    def __init__(
+        self, root: Path, remote_port: int, offline_port: int, launcher: Path
+    ) -> None:
+        super().__init__(
+            root,
+            launcher,
+            ssh_config=(
+                "Host working\n HostName dev.test\n User builder\n"
+                "Host dead\n HostName dead.test\n"
+            ),
+            fleet={
+                "enabled": True,
+                "remote_port": remote_port,
+                "connect_timeout_seconds": 2,
+                "probe_interval_seconds": 300,
+                "hosts": {
+                    "working": {"api_key": "fleet-remote-key"},
+                    "dead": {"port": offline_port},
+                    "spare.one": {
+                        "api_key": "spare-remote-key",
+                        "future_field": {"keep": True},
+                    },
+                },
+            },
+        )
 
 
 class _ProxiedRemote:
@@ -141,7 +160,13 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
         yield b"\xfflast"
 
     async with client.stream(
-        "POST", "/m/working/probe/stream", content=upload()
+        "POST",
+        "/m/working/probe/stream",
+        content=upload(),
+        # 不协商 gzip：这条守的是代理「边收边转」的流式语义（块边界原样送达），
+        # 与压缩无关——httpx 默认会带 `Accept-Encoding: gzip`，那样拿到的是解码后
+        # 的块，断言就不再钉块边界了。
+        headers={"Accept-Encoding": "identity"},
     ) as response:
         assert response.status_code == 200
         chunks = response.aiter_raw()
@@ -298,14 +323,19 @@ async def _check_media(client: httpx.AsyncClient, session_id: str) -> None:
         assert response.status_code == 200 and response.content == png
 
 
-@pytest.mark.asyncio
-async def test_fleet_gateway(tmp_path: Path) -> None:
+def _gateway_launcher(tmp_path: Path) -> Path:
     entry = Path(__file__).resolve().parents[2] / "core/tests/_fleet_gateway.py"
     launcher = tmp_path / "gateway"
     launcher.write_text(
         f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(entry))} "$@"\n'
     )
     launcher.chmod(0o700)
+    return launcher
+
+
+@pytest.mark.asyncio
+async def test_fleet_gateway(tmp_path: Path) -> None:
+    launcher = _gateway_launcher(tmp_path)
     async with ProbeEnv(
         tmp_path / "remote",
         gateway_bin=launcher,
@@ -315,6 +345,75 @@ async def test_fleet_gateway(tmp_path: Path) -> None:
         assert remote.port is not None
         async with _Hub(tmp_path / "hub", remote.port, reserve_port(), launcher) as hub:
             await _check_fleet(hub, remote)
+
+
+_THROTTLED_ALIASES = ("dead-a", "dead-b", "dead-c")
+
+
+@pytest.mark.asyncio
+async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -> None:
+    """一台长期连不上的主机不能每个探活间隔重试一次。
+
+    探活间隔压到 0.1 s，让「退避被 interval 压回」在 4 s 窗口里显形：退避不生效时
+    ``delay = min(2**f, 60, interval) = interval``，每台要探 30 次左右；退避生效后
+    连续失败 6 次把上限抬到 ``30 × interval``，每台 ≤ 12 次（实测 7 次）。
+    """
+    launcher = _gateway_launcher(tmp_path)
+    attempts = 0
+
+    async def refuse(
+        _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+
+    backend = await asyncio.start_server(refuse, "127.0.0.1", 0)
+    try:
+        dead_port = backend.sockets[0].getsockname()[1]
+        async with _FleetEnv(
+            tmp_path / "throttle",
+            launcher,
+            ssh_config="".join(
+                f"Host {alias}\n HostName {alias}.test\n"
+                for alias in _THROTTLED_ALIASES
+            ),
+            fleet={
+                "enabled": True,
+                "probe_interval_seconds": 0.1,
+                "connect_timeout_seconds": 2,
+                "hosts": {alias: {"port": dead_port} for alias in _THROTTLED_ALIASES},
+            },
+        ) as hub:
+            async with httpx.AsyncClient(
+                base_url=hub.gateway_url,
+                headers=_HUB_HEADERS,
+                trust_env=False,
+                timeout=10,
+            ) as client:
+                async with asyncio.timeout(10):
+                    while attempts == 0:
+                        await asyncio.sleep(0.01)
+                settled = attempts
+                await asyncio.sleep(4)
+                window = attempts - settled
+                # 结构性判据（不是「慢一点」）：每台最多 12 次，但也不能一次都不探
+                assert (
+                    len(_THROTTLED_ALIASES) <= window <= 12 * len(_THROTTLED_ALIASES)
+                ), (window, attempts)
+                hosts = (await client.get("/api/fleet/hosts")).json()["hosts"]
+                assert {
+                    host["alias"]: host["status"]
+                    for host in hosts
+                    if host["alias"] in _THROTTLED_ALIASES
+                } == dict.fromkeys(_THROTTLED_ALIASES, "offline")
+    finally:
+        backend.close()
+        await backend.wait_closed()
 
 
 async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:

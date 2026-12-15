@@ -1,6 +1,6 @@
 """wing/wake/scheduler.py — 定时触发器的调度循环（单 asyncio task）。
 
-形状与 ``wing/background.py`` 同族（单 task、顺序驱动、生命周期显式 start/stop），差别在
+形状与 ``wing.background.scheduler`` 同族（单 task、顺序驱动、生命周期显式 start/stop），差别在
 **没有固定周期**：睡到最近一条 ``next_fire_at_ms``，被 ``notify()`` 打断重算。
 
 两条必须守住的细节：

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import sys
 from collections import deque
@@ -26,8 +27,8 @@ from typing import Any, Literal
 from fastapi import WebSocket
 import uvicorn
 
-from wing.background import BackgroundScheduler
-from wing.build_info import get_commit
+from wing.background import BackgroundScheduler, install_background_jobs
+from wing.build_info import get_commit, resolve_version
 from wing.common.logger import log, setup_logger
 from wing.commands import register_prompt_commands
 from wing.config import (
@@ -50,6 +51,11 @@ from wing.telemetry.registry import registry
 from .app import create_app
 from .fleet.supervisor import FleetSupervisor
 from .frames import HARD_LIMIT_BYTES, Frame, build_frames
+from .instance_lock import (
+    EXIT_CODE_INSTANCE_LOCKED,
+    GatewayInstanceLock,
+    InstanceLockedError,
+)
 from .remote_tools import RemoteToolManager
 from .setup_guard import SetupModeError
 from .session_list import SessionListWatch
@@ -121,10 +127,6 @@ class _EventSender:
     pending_bytes: int = 0
     yield_at: float = 0.0
     recycling: bool = False
-
-
-# 用量目录回填的周期（秒）：首轮在启动后第一个 tick，之后每天一次（差集语义，幂等）。
-CATALOG_BACKFILL_INTERVAL_SECONDS = 86400.0
 
 
 def _check_port_available(host: str, port: int) -> bool:
@@ -236,7 +238,7 @@ class GatewayServer:
             lambda session_id: self.runtime.read_list_session(session_id),
             self._send_session_list_frame,
         )
-        # 后台周期任务宿主（job：空闲会话逐出 + 过期会话自动归档）。interval 在
+        # 后台周期任务宿主（有哪些 job 见 wing.background.build_background_jobs）。interval 在
         # **进入正常模式**时读取一次——config 热重载不改变已注册 job 的间隔；
         # 阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
         # setup mode 下没有 reaper 可 attach，job 也不注册。
@@ -296,7 +298,7 @@ class GatewayServer:
 
     def _enter_operational(self, config: Config | None = None) -> ReloadResult:
         """把网关推进正常模式（六步，**幂等**）：① 配置 ② 日志级别 ③ prompt commands
-        ④ 建 runtime ⑤ 逐出 job + 后台任务 ⑥ auth 锁死警告。
+        ④ 建 runtime ⑤ 装配后台周期任务 ⑥ auth 锁死警告。
 
         任一步失败 ⇒ **停在 setup mode**（``_runtime`` 与 ``_in_setup_mode`` 都不翻转），
         返回 ``ReloadResult(ok=False, items=[…])`` 如实报明细；文件**不回滚**——它是
@@ -349,13 +351,12 @@ class GatewayServer:
             return ReloadResult(ok=False, items=items)
         items.append(ReloadResultItem(name="runtime", ok=True))
 
-        # ⑤ 逐出 job + 归档 job + 后台任务（lifespan 的 startup 已跑过时补启；幂等）。
+        # ⑤ 后台周期任务（lifespan 的 startup 已跑过时补启；幂等）。装配只有这一处——
+        # 有哪些任务、各自的周期 / 首轮延迟 / 回调 / 依赖都在 wing.background 里。
         # 这里必须直调 runtime.wake.start()，不能写 self._start_wake()：后者在
         # setup mode 下**早返回**，而模式标志要到本函数尾部才翻转。
         def _start_background_jobs() -> None:
-            self._install_eviction_job(config, runtime)
-            self._install_archive_job(config, runtime)
-            self._install_catalog_job(runtime)
+            install_background_jobs(self._background, config=config, runtime=runtime)
             if self._background_requested:
                 runtime.reaper.attach()
                 self._background.start()
@@ -405,52 +406,6 @@ class GatewayServer:
             reason=BootFailure.INVALID,
             path=self._boot.path,
             endpoint=self._boot.endpoint,
-        )
-
-    def _install_eviction_job(self, config: Config, runtime: WingRuntime) -> None:
-        """注册空闲会话逐出 job（幂等：重复调用不会留下两个 job）。
-
-        先摘除同名 job 再注册：转入失败后的重试会拿到一个**新的** runtime
-        （同一份配置、新的 SessionManager），旧 job 若留着会把逐出器绑在旧
-        manager 上——remove + add 是这里的 replace 语义（名字相同，
-        ``jobs`` 里始终只有一个）。
-        """
-        self._background.remove_job("session-eviction")
-        self._background.add_job(
-            "session-eviction",
-            config.sessions.eviction.sweep_interval_seconds,
-            runtime.reap_idle_sessions,
-        )
-
-    def _install_archive_job(self, config: Config, runtime: WingRuntime) -> None:
-        """注册自动归档 job（幂等：同上，remove + add 即 replace）。
-
-        首轮扫描延迟 ``sessions.archive.startup_delay_seconds``（"启动过一会先
-        扫一轮"），之后按 ``sweep_interval_seconds`` 周期运行；阈值每个 sweep
-        现读配置（热重载即时生效）。
-        """
-        self._background.remove_job("session-archive")
-        self._background.add_job(
-            "session-archive",
-            config.sessions.archive.sweep_interval_seconds,
-            runtime.archive_stale_sessions,
-            initial_delay_seconds=config.sessions.archive.startup_delay_seconds,
-        )
-
-    def _install_catalog_job(self, runtime: WingRuntime) -> None:
-        """注册用量目录的回填 job（幂等：remove + add 即 replace）。
-
-        首轮在启动后第一个 tick 跑（``initial_delay_seconds=0``，不阻塞启动），此后
-        每天一轮：回填是差集语义（只补「磁盘上有、目录里没有」的会话），周期跑等同
-        一次自愈——运行期被拷进来的会话目录也能进目录。文件 I/O 在 ``to_thread``
-        里做，不占事件循环。
-        """
-        self._background.remove_job("session-catalog")
-        self._background.add_job(
-            "session-catalog",
-            CATALOG_BACKFILL_INTERVAL_SECONDS,
-            runtime.backfill_session_catalog,
-            initial_delay_seconds=0,
         )
 
     @property
@@ -578,24 +533,55 @@ class GatewayServer:
         await self.runtime.wake.stop()
 
     def start(self) -> None:
-        """启动服务器（阻塞）。"""
-        if not _check_port_available(self.host, self.port):
-            print(f"❌ 端口 {self.port} 已被占用，请指定其他端口或释放占用。")
-            sys.exit(1)
+        """启动服务器（阻塞）。
 
-        self._warn_auth_lockout()
+        起服务前先取 ``<wing_home>/gateway.lock`` 的排他锁：**一个 WING_HOME 一个
+        网关**。端口探针管不住这件事——uvicorn 优雅关闭先关监听套接字、再等回合
+        收尾，那段时间端口自由而进程还活着；第二个实例此刻起来就是同一个
+        ``history.jsonl`` 两个 writer（见 ``instance_lock.py``）。
+        """
+        lock = GatewayInstanceLock()
+        try:
+            lock.acquire(self._lock_holder_meta())
+        except InstanceLockedError as exc:
+            print(f"❌ {exc}")
+            sys.exit(EXIT_CODE_INSTANCE_LOCKED)
 
-        event_bus.subscribe(self._on_event)
+        try:
+            if not _check_port_available(self.host, self.port):
+                print(f"❌ 端口 {self.port} 已被占用，请指定其他端口或释放占用。")
+                sys.exit(1)
 
-        print(
-            f"🚀 Gateway 启动于 {self.host}:{self.port} (commit {get_commit() or 'unknown'})"
-        )
-        uvicorn.run(
-            self._app,
-            host=self.host,
-            port=self.port,
-            log_config=None,
-        )
+            self._warn_auth_lockout()
+
+            event_bus.subscribe(self._on_event)
+
+            print(
+                f"🚀 Gateway 启动于 {self.host}:{self.port} "
+                f"(commit {get_commit() or 'unknown'})"
+            )
+            uvicorn.run(
+                self._app,
+                host=self.host,
+                port=self.port,
+                log_config=None,
+            )
+        finally:
+            lock.release()
+
+    def _lock_holder_meta(self) -> dict[str, object]:
+        """写进锁文件的占位者身份（被锁拦住的人读的就是它）。
+
+        ``version`` 与 ``/api/health`` 同一份口径（``build_info.resolve_version``）。
+        """
+        return {
+            "pid": os.getpid(),
+            "host": self.host,
+            "port": self.port,
+            "version": resolve_version(),
+            "commit": get_commit(),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
 
     def _on_event(self, event: WingEvent) -> None:
         """EventBus subscriber callback：根据 EventTarget 路由事件到 ws。

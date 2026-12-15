@@ -33,7 +33,12 @@ from typing import Any, BinaryIO, Generator, Iterator
 from wing.common.fs import atomic_write_bytes, atomic_write_json
 from wing.common.logger import log
 from wing.common.utils import is_valid_session_id, validate_session_id
-from wing.store.base import HistoryWriteUncertain, MessageLog, SessionStore
+from wing.store.base import (
+    HistoryWriteUncertain,
+    MessageLog,
+    SessionDirMissing,
+    SessionStore,
+)
 from wing.store.models import (
     ArchivedSession,
     FileRef,
@@ -151,7 +156,7 @@ class FileMessageLog(MessageLog):
                     yield record
 
     def append(self, records: list[dict[str, Any]]) -> None:
-        """追加记录：整批先序列化 + UTF-8 编码，再打开文件逐条写。
+        """追加记录：整批先序列化 + UTF-8 编码，再拼成一个 payload 一次写。
 
         （封盘后的追加被丢弃并留一行 WARNING——见 `seal`。）
 
@@ -161,8 +166,15 @@ class FileMessageLog(MessageLog):
           必须发生在任何写入之前——否则失败的批量追加会在盘上留下半个
           前缀，而 fork 的批量前缀追加失败会留下"有历史没 metadata"的
           幽灵会话（该目录此后会被 list 到）；
-        - **不拼大字符串**：fork/compact 的批量前缀动辄 MiB 级，``join``
-          会把同一份数据再复制一遍。进程崩溃可能留下完整的批次前缀或截断行。
+        - **整批落盘或整批不落**：一批记录拼成一个 payload、只发一次 ``write``
+          ——进程死亡只发生在系统调用边界上。压缩换入的摘要节点是新根，
+          批次被切开就断链（叶从盘上推导，半截保留区静默消失）。
+          代价是这一批的 bytes 在内存里多一份**瞬时**拷贝（`join` 一次分配；
+          fork/compact 的前缀动辄 MiB 级，上限是整份历史）。
+          前提是内核不短写：本地文件系统上超过缓冲的 payload 由 ``write``
+          一次提交；NFS / FUSE 那种短写会让 ``BufferedWriter`` 循环再发一次，
+          窗口原样回来（无异常、无信号）。ENOSPC 仍由下面的 ``except OSError``
+          走 ``_restore_tail`` 回滚，语义不变。
         """
         if self._sealed:
             record_error("store", "sealed_drop")
@@ -187,9 +199,10 @@ class FileMessageLog(MessageLog):
                         "history requires tail recovery"
                     ) from exc
             try:
-                for blob in blobs:
-                    f.write(blob)
-                    f.write(b"\n")
+                # 一批 = 一次 write 系统调用：进程死亡只发生在系统调用边界上。
+                # 尾随一个空 blob 把换行交给 `join` 的分隔符——一次分配（`join + b"\n"`
+                # 会先把整批拷一份、再拷一份），与逐条写 `blob` + `b"\n"` 逐字节等价。
+                f.write(b"\n".join([*blobs, b""]))
                 f.flush()
                 os.fsync(f.fileno())
             except OSError:
@@ -277,9 +290,26 @@ class FileSessionStore(SessionStore):
         self._deferred_index: list[tuple[str, str, ArchivedSession | None]] | None = (
             None
         )
-        # 用户文件上传的「扫描 + 写」临界区（见 write_file）：路由把它放进线程池
-        # （大文件 I/O 不阻塞事件循环），两个同名上传因此可能真并行——没有锁就会
-        # 双双看到"名字空闲"再互相覆盖（静默丢字节）。
+        # **会话目录的写者互斥**（写 vs 写、写 vs rename）——不是「只给同名上传用」
+        # 的锁：用户文件上传的路由把它放进线程池（`asyncio.to_thread`，大文件 I/O
+        # 不阻塞事件循环），于是 worker 线程的 `write_file` 与 loop 线程的
+        # `archive` / `unarchive` 会真并行，两个方向都要挡：
+        #   - 写 vs 写：两个同名上传双双看到"名字空闲"再互相覆盖（静默丢字节）；
+        #   - 写 vs rename：rename 之后 `atomic_write_bytes` 的
+        #     `mkdir(parents=True)` 会把 live 目录**重建**出来 → live + `.archive`
+        #     双存在（`unarchive` 因此永久 409，自动 sweep 只会跳过它；issue #338）。
+        # 所以 `write_file` 的「复核目录存在 → 扫描 → 写盘」与 `archive` /
+        # `unarchive` 的「全部检查 → rename」都在**同一把锁**里（锁内 = 检查 + 动作）。
+        #
+        # 作用域：**同一进程、同一个 FileSessionStore 实例内**——`threading.Lock`
+        # 跨不了进程，本仓库也没有跨进程的文件锁；一个 `WING_HOME` 由一个网关进程
+        # 独占是既有前提（多进程共用同一 sessions 根不在支持范围内，见基类
+        # `archive` 的契约）。别把它当全局不变量。
+        #
+        # `write_media` 今天不拿这把锁也安全：媒体上传在 **loop 线程**上同步跑
+        # （`gateway/routes/session.py` 直接调 `upload_media`，与 archive 同线程，
+        # 没有交错点）。谁把它挪进 `asyncio.to_thread`（比如为 64 MiB 图片），这个
+        # 洞就会重开 —— 那时 `write_media` 也必须拿这把锁。
         self._file_lock = threading.Lock()
 
     @property
@@ -440,10 +470,23 @@ class FileSessionStore(SessionStore):
 
         调用方可能来自线程池（路由用 ``asyncio.to_thread`` 卸载大文件 I/O）：扫描 +
         写入必须互斥，否则两个同名上传会双双看到"名字空闲"再互相覆盖（静默丢字节）。
+
+        **不建会话目录**（契约收紧，见基类）：目录不存在 —— 已归档 / 刚被
+        ``archive`` 在「解析 → 上锁」之间 rename 走 —— 抛
+        :class:`SessionDirMissing`，不建目录、不写字节。否则
+        ``atomic_write_bytes`` 的 ``mkdir(parents=True)`` 会把 live 目录重建出来，
+        制造 live + ``.archive`` 双存在（不可自愈）。
         """
         safe = validate_file_name(filename)
         directory = self._session_dir(session_id) / self._FILES_DIR
         with self._file_lock:
+            if not self._session_dir(session_id).is_dir():
+                # 目录在「解析 → 上锁」之间被归档 rename 走了（worker 线程与 loop
+                # 线程的并发窗口，见 archive / unarchive 的锁）。目录的创建是
+                # create_session 的职责：这里不建目录、不写字节。
+                # 专用异常（而非裸 LookupError / FileNotFoundError）：调用方能把
+                # 「目录没了」与实现内部的 KeyError 分开，路由按 LookupError 折 404。
+                raise SessionDirMissing(f"session not found: {session_id!r}")
             candidate = safe
             index = 2
             while True:
@@ -538,7 +581,13 @@ class FileSessionStore(SessionStore):
             return safe_id
         return safe_id
 
-    def _on_disk_name(self, target: Path, parent: Path) -> str | None:
+    def _on_disk_name(
+        self,
+        target: Path,
+        parent: Path,
+        *,
+        names: Collection[str] | None = None,
+    ) -> str | None:
         """（内部）``target`` 在 ``parent`` 下解析到的**真实目录名**，逐字优先；
         不是目录返回 None。
 
@@ -546,16 +595,19 @@ class FileSessionStore(SessionStore):
         探测别名的情形；逐字目录项不在时用 ``samefile`` 找别名——别名即"请求路径
         能被解析、但磁盘上的名字是另一个"（大小写 / Unicode 归一化不敏感）。
         live 区与归档区共用本函数（各自传自己的父目录）。
+
+        ``names`` 是调用方**预读**的 ``parent`` 条目（批量解析同一父目录时只列一次
+        目录）；不给就现列——单条解析的语义与成本不变。
         """
         if not target.is_dir():
             return None
-        names = os.listdir(parent)
+        entries = os.listdir(parent) if names is None else names
         name = target.name
-        if name in names:
+        if name in entries:
             return name
-        for name in names:
-            if _is_same_entry(parent / name, target):
-                return name
+        for candidate in entries:
+            if _is_same_entry(parent / candidate, target):
+                return candidate
         return None
 
     def _iter_session_dir_ids(self) -> Iterator[str]:
@@ -635,15 +687,35 @@ class FileSessionStore(SessionStore):
     def _archive_index_path(self) -> Path:
         return self._archive_root() / self._ARCHIVE_INDEX
 
-    def resolve_archived_id(self, session_id: str) -> str | None:
+    def _archive_dir_names(self) -> frozenset[str]:
+        """（内部）归档目录的条目名快照——批量对账只列这一次目录。
+
+        **只吞 ``FileNotFoundError``**（归档区不存在 → 空集：逐条 ``is_dir`` 判据下
+        那也是全部条目被剔除，与基线逐字一致）。
+
+        其它 ``OSError`` **原样抛**：基线里 ``_on_disk_name`` 的 ``os.listdir`` 没有
+        try（抛错 = 路由 500、索引不动）。吞掉会把 N 条条目全判成 real=None，接着
+        ``_adopt_untracked_entries`` 把它们当「未登记目录」重新收编，而重建路径拿不到
+        ``archived_at``（``_scan_archive_entries`` 的既定语义：「不回填、不发明数字」）
+        → 一次瞬时错误（EMFILE / EIO）把全量 ``archived_at`` 写成 None 并落盘。
+        """
+        try:
+            return frozenset(os.listdir(self._archive_root()))
+        except FileNotFoundError:
+            return frozenset()
+
+    def resolve_archived_id(
+        self, session_id: str, *, names: Collection[str] | None = None
+    ) -> str | None:
         """该 id 在归档区里对应的目录名；不在归档区返回 None。
 
         判据与 :meth:`resolve_stored_id` 逐字对齐（目录存在即算、别名逐字比对、
-        真实名过闸门），作用域换成归档区。
+        真实名过闸门），作用域换成归档区。``names`` 是批量对账（见
+        :meth:`_archive_dir_names`）预读的归档目录条目；不给就现列。
         """
         safe_id = validate_session_id(session_id)
         root = self._archive_root()
-        real = self._on_disk_name(root / safe_id, root)
+        real = self._on_disk_name(root / safe_id, root, names=names)
         return real if real is not None and is_valid_session_id(real) else None
 
     @contextmanager
@@ -695,32 +767,45 @@ class FileSessionStore(SessionStore):
         if self.open_log(safe_id).requires_recovery():
             record_error("store", "write_uncertain")
             raise HistoryWriteUncertain("history requires tail recovery before archive")
-        if not live.is_dir():
-            raise FileNotFoundError(f"session dir not found: {live}")
         target = self._archive_root() / safe_id
-        if target.exists():
-            raise RuntimeError(
-                f"session '{safe_id}' exists in both live and archive dirs"
+        with self._file_lock:
+            # 锁内 = 全部检查 + 动作：锁外的 ``is_dir()`` / ``exists()`` 会被并发
+            # 的 ``write_file``（worker 线程）穿过——复核之后目录又没了 / 又回来了。
+            # 与 write_file 同一把锁还保证在途的会话目录写要么整体先发生（字节随
+            # 目录一起进归档区），要么在锁内看见「目录已不在」而失败。
+            # 目录不在仍抛 FileNotFoundError（基类契约）：走到这里的调用方已经解析
+            # 过存在性，这是逻辑错误的防御，不参与 404 折算（与 write_file 的
+            # SessionDirMissing 不同——那条是并发窗口里的正常结局）。
+            if not live.is_dir():
+                raise FileNotFoundError(f"session dir not found: {live}")
+            if target.exists():
+                raise RuntimeError(
+                    f"session '{safe_id}' exists in both live and archive dirs"
+                )
+            # 条目 = 归档时刻的快照（读 metadata / 首条用户消息）：与 rename 同锁。
+            entry = self._archive_entry_at(
+                safe_id, live, archived_at=datetime.now().isoformat()
             )
-        entry = self._archive_entry_at(
-            safe_id, live, archived_at=datetime.now().isoformat()
-        )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.rename(live, target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(live, target)
         self._upsert_archive_index(entry)
 
     def unarchive(self, session_id: str) -> None:
         """移回 live 区 + 删除索引条目（索引失败不回滚移动——目录是事实源）。"""
         safe_id = validate_session_id(session_id)
         source = self._archive_root() / safe_id
-        if not source.is_dir():
-            raise FileNotFoundError(f"archived session dir not found: {source}")
         target = self._root / safe_id
-        if target.exists():
-            raise RuntimeError(
-                f"session '{safe_id}' exists in both live and archive dirs"
-            )
-        os.rename(source, target)
+        with self._file_lock:
+            # 同上：检查与 rename 不可分。锁外检查会被并发 write_file 穿过——
+            # 它在锁内刚写完就让 target 存在，这里再 rename 撞 ENOTEMPTY；反过来
+            # 在途写也可能落进还没回来的旧路径。
+            if not source.is_dir():
+                raise FileNotFoundError(f"archived session dir not found: {source}")
+            if target.exists():
+                raise RuntimeError(
+                    f"session '{safe_id}' exists in both live and archive dirs"
+                )
+            os.rename(source, target)
         self._remove_from_archive_index(safe_id)
 
     def load_archived_metadata(self, session_id: str) -> SessionMetadata | None:
@@ -737,8 +822,18 @@ class FileSessionStore(SessionStore):
           进程恰好死在这里"的窗口）→ 当场收编（读该目录的 metadata 建条目）。
 
         目录是事实源，索引只是读取加速——只信索引会让上面第二类会话永远
-        列不出来。对账成本 = 每个条目一次解析 + 一次 readdir（收编才读
-        metadata），低频路径上可接受。
+        列不出来。对账成本 = 每个条目一次解析 + **一份归档目录快照**
+        （``_archive_dir_names``：整批只列一次目录，不在条目循环里重复 readdir）。
+
+        快照在索引读取**之后**、且只在 ``entries is None`` 的重建分支 return 之后取
+        （重建路径不需要它，别白列一次目录）。快照之后才出现的目录走既有收编路径
+        （下一轮自然出现）。
+
+        **残余（仍是同步 I/O）**：对账成本线性化之后仍整轮跑在调用线程上——网关
+        ``GET /api/session/archive`` 是在 ``async def`` 里直接同步调本方法的，所以
+        线性项（实测 1,400 条 ≈ 24 ms、2,800 条 ≈ 48 ms；归档区只进不出）**仍然
+        按住事件循环**。挪进 ``to_thread`` 是后续项（同文件 ``routes/session.py``
+        已有先例），别把这条 docstring 读成「这条路径不再阻塞事件循环」。
         """
         entries = self._read_archive_index()
         if entries is None:
@@ -749,11 +844,12 @@ class FileSessionStore(SessionStore):
                 self._write_archive_index(entries)
             return entries
 
+        names = self._archive_dir_names()
         alive: list[ArchivedSession] = []
         known: set[str] = set()
         for entry in entries:
             try:
-                real = self.resolve_archived_id(entry.id)
+                real = self.resolve_archived_id(entry.id, names=names)
             except ValueError:
                 # 索引被手改出脏 id：不投影（也无法寻址）
                 log.warning(f"Archive index holds an invalid session id: {entry.id!r}")

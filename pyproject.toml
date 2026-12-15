@@ -120,6 +120,12 @@ ignore_decorators = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
+# 全局兜底超时（秒）：任一用例挂死 → 120 s 内带栈失败，而不是吃掉整轮 `make test`
+# （#347：一次 `make test-python` 无超时地挂了 30 分钟）。probe 组不读这里（它
+# 自己的 rootdir 是 libs/wing-probe），同值的 `timeout` 写在那边。
+# 真有 >120 s 的用例用 `@pytest.mark.timeout(300)` 显式声明（marker 优先于本值）；
+# 交互式调试（pdb / IDE 断点）跑：`pytest --timeout=0`。
+timeout = 120
 markers = [
     "probe_env(**kwargs): 覆盖 ProbeEnv 启动参数（libs/wing-probe/conftest.py 的 probe fixture 消费）",
 ]

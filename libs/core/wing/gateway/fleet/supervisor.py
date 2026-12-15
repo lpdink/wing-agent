@@ -17,7 +17,23 @@ from .ssh_config import HostSpec, discover_hosts
 from .transport import LOOPBACK, Tunnel, TunnelFactory, open_ssh_tunnel
 
 _INITIAL_BACKOFF = 1.0
+#: 跨越「长期不可达」阈值之前的退避上限（秒）。它不是整体上界——之后的
+#: 上限由 ``_MAX_STREAK_BACKOFF`` 定。
 _MAX_BACKOFF = 60.0
+#: 连续失败到这个数之后，主机被当作「长期不可达」：上限从 ``min(_MAX_BACKOFF,
+#: interval)`` 抬到 ``min(interval * _FAILURE_BACKOFF_MULTIPLE,
+#: _MAX_STREAK_BACKOFF)``。6 = ``log2(_MAX_BACKOFF / _INITIAL_BACKOFF)`` 向上取整，
+#: 也就是 ``_INITIAL_BACKOFF * 2**failures`` 首次越过 ``_MAX_BACKOFF`` 的那一步
+#: （``interval < _MAX_BACKOFF`` 的主机更早被自己的 interval 截住）；改这两个常量
+#: 时要同步此值。
+_FAILURE_STREAK = 6
+_FAILURE_BACKOFF_MULTIPLE = 30
+#: 长期不可达时的退避绝对上限（秒，30 分钟）。恢复探测延迟不跟着
+#: ``probe_interval_seconds`` 一起放大：那是「在线主机健康检查间隔」，调大它
+#: （慢链路）不该把一台死主机的重新发现推到几小时之后。
+_MAX_STREAK_BACKOFF = 1800.0
+#: ``failures`` 计数的上界：再失败也不再加长等待（此时已经顶到退避上限）。
+_MAX_FAILURES = 16
 _PROXY_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
 
 
@@ -48,6 +64,9 @@ class _Host:
     probe_requested: asyncio.Event = field(default_factory=asyncio.Event)
     probe_complete: asyncio.Future[None] | None = None
     failures: int = 0
+    #: 上一次已经写进日志的失败原因（同一原因不重复刷屏）。不能复用 ``error``：
+    #: 每次尝试开始时它会被清空（见 ``_watch``）。
+    reported: str | None = None
 
     def snapshot(self) -> FleetHost:
         return FleetHost(
@@ -70,6 +89,26 @@ class _Host:
         if self.probe_complete is not None:
             self.probe_complete.set_result(None)
             self.probe_complete = None
+
+
+def _backoff_cap(failures: int, interval: float) -> float:
+    """连续 ``failures`` 次失败之后的退避上限（秒）。"""
+    cap = min(_MAX_BACKOFF, interval)
+    if failures >= _FAILURE_STREAK:
+        cap = max(cap, min(interval * _FAILURE_BACKOFF_MULTIPLE, _MAX_STREAK_BACKOFF))
+    return cap
+
+
+def _backoff_delay(failures: int, interval: float) -> float:
+    """连续 ``failures`` 次失败之后，下一次探测前等多少秒。
+
+    周期重探 + 失败退避：连不上的主机按失败次数指数退避，连续失败
+    ``_FAILURE_STREAK`` 次之后上限从 ``min(_MAX_BACKOFF, interval)`` 抬到
+    ``interval * _FAILURE_BACKOFF_MULTIPLE``，但不超过 ``_MAX_STREAK_BACKOFF``。
+    退避只约束自动重试：``POST /api/fleet/refresh``，以及换掉 ``_Host`` 或改
+    ``interval`` 的配置变更，仍然立刻重探。
+    """
+    return min(_INITIAL_BACKOFF * 2**failures, _backoff_cap(failures, interval))
 
 
 class FleetSupervisor:
@@ -207,10 +246,12 @@ class FleetSupervisor:
                     )
                     await self._watch_tunnel(host, host.connection)
                 except (OSError, TimeoutError, ValueError, httpx.HTTPError) as exc:
-                    detail = (
-                        str(exc) or "Timed out connecting to the SSH host or Gateway"
+                    detail = " ".join(str(exc).split()) or (
+                        "Timed out connecting to the SSH host or Gateway"
                     )
-                    log.debug(f"Fleet host {host.spec.alias}: {detail}")
+                    if detail != host.reported:
+                        host.reported = detail
+                        log.debug(f"Fleet host {host.spec.alias}: {detail}")
                     host.offline(detail)
                 except Exception as exc:
                     host.offline(str(exc) or type(exc).__name__)
@@ -239,12 +280,18 @@ class FleetSupervisor:
 
     @staticmethod
     async def _backoff(host: _Host) -> None:
-        delay = min(_INITIAL_BACKOFF * 2**host.failures, _MAX_BACKOFF)
-        host.failures = min(host.failures + 1, 16)
-        try:
-            await asyncio.wait_for(
-                host.probe_requested.wait(), min(delay, host.interval)
+        delay = _backoff_delay(host.failures, host.interval)
+        if host.failures == _FAILURE_STREAK:
+            # 「升级为长期不可达」这个状态转移必须在默认可见的级别上留痕：此后到
+            # 恢复之前同一原因只剩一行 DEBUG，而控制台默认是 WARNING。
+            log.warning(
+                f"Fleet host {host.spec.alias} still unreachable after "
+                f"{host.failures} consecutive failures; backing off up to "
+                f"{_backoff_cap(_MAX_FAILURES, host.interval):.0f}s: {host.error}"
             )
+        host.failures = min(host.failures + 1, _MAX_FAILURES)
+        try:
+            await asyncio.wait_for(host.probe_requested.wait(), delay)
         except TimeoutError:
             pass
 
@@ -291,6 +338,7 @@ class FleetSupervisor:
                     if lost.done() or exited.done() or connection.lost.is_set():
                         raise OSError("SSH tunnel disconnected")
                     host.failures = 0
+                    host.reported = None
                     host.health = health
                     host.last_probe = time.time()
                     host.error = None

@@ -295,6 +295,36 @@ class TestBackgroundTaskFailure:
             assert cm._pending_compact_result is None
 
     @pytest.mark.asyncio
+    async def test_the_failure_log_carries_its_type_and_traceback(
+        self, tmp_dir, wing_records
+    ):
+        """后台压缩失败时记一条带异常类型 + traceback 的 WARNING。
+
+        `str(KeyError)` 只有一个键名，没有类型和 traceback 的失败日志定位不到行。
+        """
+        compactor = Compactor(context_window_tokens=200, keep_recent_tokens=50)
+        cm = _make_cm(tmp_dir, compactor=compactor)
+        # 两条消息：切点必须 >0（只给一条 user 时 `pick_cut` 返回 0 → 后台压缩根本
+        # 没启动，断言会空转——同文件里 `test_failed_task_no_result` 就是这样空转的）。
+        cm.add_message(Message(role="user", content="x" * 800))
+        cm.add_message(Message(role="user", content="next question"))
+        prov = _failing_provider()
+
+        await cm.get_messages_for_llm(
+            model="m", model_provider=prov, current_tools=lambda: []
+        )
+        assert cm._pending_compact_task is not None
+        await cm._pending_compact_task  # 失败在任务内被吞掉（记 warning）
+
+        record = next(
+            (r for r in wing_records if "Background compact failed" in r.getMessage()),
+            None,
+        )
+        assert record is not None, [r.getMessage() for r in wing_records]
+        assert "RuntimeError" in record.getMessage()
+        assert record.exc_info is not None
+
+    @pytest.mark.asyncio
     async def test_returns_original_messages_on_failure(self, tmp_dir):
         """When compact fails, original messages are returned."""
         compactor = Compactor(context_window_tokens=200, keep_recent_tokens=50)

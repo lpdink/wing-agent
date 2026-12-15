@@ -471,6 +471,21 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
+    /// 获取 session 的运行状态（轻量：4 个字段，给 1 Hz 状态轮询用）。
+    ///
+    /// 与 [`Self::get_session_info`] 同一套存在性语义（不在内存 → 404，归档 →
+    /// 404 + `session_archived`），只是不重建完整快照。
+    pub async fn get_session_status(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionStatusResponse, ApiClientError> {
+        let request = self
+            .http
+            .get(format!("{}{}", self.base_url, "/api/session/status"))
+            .query(&[("session_id", session_id)]);
+        Self::send_json(request).await
+    }
+
     /// 获取 session 的可回退/分叉消息节点列表。
     pub async fn get_branches(&self, session_id: &str) -> Result<BranchesResponse, ApiClientError> {
         let request = self
@@ -1141,6 +1156,122 @@ mod tests {
             ]
         );
         assert_eq!(requests[4].client_id.as_deref(), Some("fixture-client"));
+    }
+
+    /// `/api/health` 的 gzip 版响应体（`gzip -9 -n` 自
+    /// `{"service":"wing-gateway","status":"ok","version":"dev","uptime":1}`）。
+    ///
+    /// 手写字节而不是在测试里压：`flate2` 不是 `wing-api-client` 的依赖，为一条
+    /// 测试引它不划算。
+    const GZIPPED_HEALTH: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x56, 0x2a, 0x4e, 0x2d,
+        0x2a, 0xcb, 0x4c, 0x4e, 0x55, 0xb2, 0x52, 0x2a, 0xcf, 0xcc, 0x4b, 0xd7, 0x4d, 0x4f, 0x2c,
+        0x49, 0x2d, 0x4f, 0xac, 0x54, 0xd2, 0x51, 0x2a, 0x2e, 0x49, 0x2c, 0x29, 0x2d, 0x06, 0x8a,
+        0xe7, 0x67, 0x03, 0x79, 0x65, 0xa9, 0x45, 0xc5, 0x99, 0xf9, 0x79, 0x40, 0x6e, 0x4a, 0x6a,
+        0x19, 0x90, 0x5f, 0x5a, 0x50, 0x92, 0x99, 0x0b, 0xd4, 0x65, 0x58, 0x0b, 0x00, 0xc0, 0xae,
+        0xf3, 0x10, 0x43, 0x00, 0x00, 0x00,
+    ];
+
+    /// 网关按 `Accept-Encoding` 协商 gzip（`GZipMiddleware`）——`Cargo.toml` 里
+    /// reqwest 的 `gzip` feature 一开，客户端自动带 `accept-encoding: gzip` 并透明
+    /// 解码响应体。关掉它这里会拿到 gzip 原始字节 → 反序列化直接失败（网关不协商
+    /// 就回明文，"客户端不协商，网关压了也白压"的那一半）。
+    #[tokio::test]
+    async fn negotiates_and_decodes_gzip_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if n == 0 || find_head_end(&buf).is_some() {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                GZIPPED_HEALTH.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(GZIPPED_HEALTH);
+            stream.write_all(&response).await.unwrap();
+            stream.shutdown().await.unwrap();
+            head
+        });
+
+        let client = GatewayClient::new(base_url, None).unwrap();
+        let health = client.health().await.unwrap();
+        assert_eq!(
+            (health.service.as_str(), health.status.as_str()),
+            ("wing-gateway", "ok")
+        );
+        assert_eq!((health.version.as_str(), health.uptime), ("dev", 1));
+
+        let head = server.await.unwrap();
+        assert_eq!(
+            header_value(&head, "accept-encoding").as_deref(),
+            Some("gzip")
+        );
+    }
+
+    /// `GET /api/session/status` 的线形状：路径 / 查询串 / 认证头 + 解码。
+    ///
+    /// 这是 `wing wait` 每秒打一次的端点。路径或查询串写错时网关回 404，而 wait
+    /// 的轮询把 `Err` 当"会话不在内存"跳过——所以参数拼错在生产里是**静默空转**
+    /// （e2e 的端点计数器只能证明"打的是哪个路径"，打对了查询串证明不了）。
+    #[tokio::test]
+    async fn get_session_status_asks_the_light_endpoint_and_decodes_it() {
+        const BODY: &str = r#"{"session_id":"20260102-030405-a1b2c3d4","status":"idle","last_turn_end":"2026-01-02T05:06:07.123456","last_turn_subtype":"error_during_execution"}"#;
+        let stub = MockGateway::start(vec![("/api/session/status", 200, BODY)]).await;
+        let client = GatewayClient::new(stub.url.clone(), Some("fixture-key")).unwrap();
+
+        let status = client
+            .get_session_status("20260102-030405-a1b2c3d4")
+            .await
+            .unwrap();
+        assert_eq!(status.session_id, "20260102-030405-a1b2c3d4");
+        assert_eq!(status.status, "idle");
+        assert_eq!(
+            status.last_turn_end.as_deref(),
+            Some("2026-01-02T05:06:07.123456")
+        );
+        assert_eq!(
+            status.last_turn_subtype.as_deref(),
+            Some("error_during_execution")
+        );
+
+        let requests = stub.recorded();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].path,
+            "/api/session/status?session_id=20260102-030405-a1b2c3d4"
+        );
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer fixture-key")
+        );
+    }
+
+    /// 端点不存在（旧网关）与会话不在内存都是 404：原样交回 `is_not_found()`。
+    ///
+    /// `wing wait` 的**初始检查**据此把那枚会话判成失败（`exit 1`，不重试）；
+    /// 1 Hz 兜底轮询臂则把 `Err` 跳过继续轮询（它没有更早的收场时机——这正是
+    /// 那两个 1,120 次 404 的形状），所以两个调用点读的是同一个错误。
+    #[tokio::test]
+    async fn get_session_status_surfaces_a_404_as_not_found() {
+        // 未声明任何路由 → 全部 404（假网关的兜底）。
+        let stub = MockGateway::start(vec![]).await;
+        let client = GatewayClient::new(stub.url.clone(), None).unwrap();
+        let error = client.get_session_status("ghost").await.unwrap_err();
+        assert!(error.is_not_found(), "{error}");
     }
 
     fn find_head_end(buf: &[u8]) -> Option<usize> {

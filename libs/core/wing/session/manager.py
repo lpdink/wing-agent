@@ -60,6 +60,7 @@ from wing.store import (
     ArchivedSession,
     FileRef,
     SessionCreation,
+    SessionDirMissing,
     SessionMetadata,
     SessionStore,
     SessionSummary,
@@ -825,20 +826,28 @@ class SessionManager:
         写入目标是解析出的**磁盘真名**（别名不另起一份会话目录）。id 由字节现算
         （sha256），``name`` 只作展示素材，不参与寻址。
 
-        校验（``wing.media.upload_image_ref``：非空 / 上限 / 支持格式 / 尺寸可解析）全部
-        发生在落盘**之前**：失败抛 ``InvalidInputError``，存储零副作用（不建目录、不写
-        对象）。上限取生效配置 ``images.max_bytes``（与 ReadImage 同一口径）。
+        校验（``wing.media.upload_image_ref``：非空 / 字节上限 / 支持格式 / 尺寸可解析 /
+        长边上限）全部发生在落盘**之前**：失败抛 ``InvalidInputError``，存储零副作用
+        （不建目录、不写对象）。两道上限取生效配置 ``images.max_bytes`` 与
+        ``images.max_edge``（与 ReadImage 同一口径）。
 
         Raises:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
-            InvalidInputError: 字节不合规（空 / 超上限 / 非支持格式 / 尺寸不可解析）
+            InvalidInputError: 字节不合规（空 / 超上限 / 非支持格式 / 尺寸不可解析 /
+                长边超限）
         """
         resolved = self._resolve_with_store(session_id)
         if resolved is None:
             raise self.missing_session_error(session_id)
         resolved_id, store = resolved
 
-        ref = upload_image_ref(data, max_bytes=get_config().images.max_bytes, name=name)
+        images = get_config().images
+        ref = upload_image_ref(
+            data,
+            max_bytes=images.max_bytes,
+            max_edge=images.max_edge,
+            name=name,
+        )
         store.write_media(resolved_id, ref.id, data)
         return ref
 
@@ -872,6 +881,12 @@ class SessionManager:
         校验（名字卫生 / 非空 / ≤ ``files.max_bytes``）全部发生在落盘**之前**：
         失败抛 ``InvalidInputError``，存储零副作用（不建目录、不写字节）。
 
+        并发口径：解析与落盘之间会话被归档（上传在 worker 线程、归档在 loop 线程）
+        → 按「会话不在了」回复（归档命中 → ``SessionArchivedError``）。**已知残留
+        窗口**：写盘整体先于归档完成时上传成功、字节随目录进归档区，但响应里的
+        ``path`` 指向的是已经搬走的 live 路径——那份文件要到恢复之后才在 live 路径
+        上可读（窗口 = 一次写盘，最坏一个 ``files.max_bytes`` 上限）。
+
         Raises:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
             InvalidInputError: 名字不合规 / 空 body / 超 ``files.max_bytes``
@@ -887,7 +902,15 @@ class SessionManager:
             raise InvalidInputError("empty request body: expected file bytes")
         if len(data) > max_bytes:
             raise InvalidInputError(file_too_large_message(len(data), max_bytes))
-        return store.write_file(resolved_id, name, data)
+        try:
+            return store.write_file(resolved_id, name, data)
+        except SessionDirMissing:
+            # 解析与上锁之间会话被归档（worker 线程与 loop 线程的并发窗口）：按
+            # 「会话不在了」的同一口径回复（归档命中 → SessionArchivedError →
+            # 404 + session_archived），与归档之后才发起的上传逐字一致。
+            # 只捕 SessionDirMissing：实现内部的 KeyError 之类（同属 LookupError）
+            # 是服务端故障，不能折成 404。
+            raise self.missing_session_error(resolved_id) from None
 
     # ============================================================
     # 外部方法：逐出（eviction）
@@ -1012,9 +1035,22 @@ class SessionManager:
         return True, "released"
 
     async def wait_teardowns(self) -> None:
-        """等待全部在途拆解完成（测试与收尾路径用）。"""
-        while self._teardowns:
-            await asyncio.gather(*list(self._teardowns), return_exceptions=True)
+        """等待全部在途拆解完成（测试与收尾路径用）。
+
+        只等**未完成**的 task：``_schedule_teardown`` 的清理是
+        ``task.add_done_callback(self._teardowns.discard)``——done callback 只是排进
+        ready 队列，在它轮到之前集合里躺着一个 ``done()`` 的 task；而
+        ``await asyncio.gather(已完成的 task)`` **不挂起**（子 task 全完成时同步
+        ``set_result``），``while`` 于是成了一个不让出事件循环的忙转，那个
+        discard 被永久饿死、函数永不返回（issue #347）。过滤 ``done()`` 是结构性的：
+        判据只看状态，不赌谁先排队。集合的清理仍由它自己的 discard 回调负责。
+
+        残余：**没有内部 deadline**——真有 teardown task 永远不完成时，这里仍会
+        老实 await 到底（只是不再空转）。pytest 跑的测试面由全局兜底超时接住
+        （带栈失败）；#347 建议的「``wait_for`` + 超时报出未完成清单」可以另补。
+        """
+        while pending := [t for t in self._teardowns if not t.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def flush_usage(self) -> None:
         """把所有在场会话的用量账本落盘（进程退出前的最后落盘点）。

@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,14 +25,8 @@ from wing.common.utils import InvalidInputError
 from wing.context import CompactionAborted
 from wing.config import ApiKeyEntry, AuthConfig
 from wing.event import AgentInfo, SessionInfo
-from wing.gateway.routes import health as health_route
 from wing.session import SessionArchivedError, TagMutation
 from wing.store import ArchivedSession, SessionUsage, TagMeta
-
-
-def _raise_package_not_found(name: str) -> str:
-    """替身 version()：任何包名都不存在。"""
-    raise PackageNotFoundError(name)
 
 
 @pytest.fixture
@@ -138,38 +131,6 @@ class TestHealth:
         assert data["status"] == "ok"
         assert data["version"]
         assert data["commit"] is None or re.fullmatch(r"[0-9a-f]{7}", data["commit"])
-
-    def test_version_prefers_build_info(self, monkeypatch: pytest.MonkeyPatch):
-        """版本解析：构建信息（构建时注入）优先于发行包元数据。"""
-        monkeypatch.setattr(
-            health_route, "get_version", lambda: "0.4.1.dev9+g3e6e47256"
-        )
-        monkeypatch.setattr(health_route, "version", _raise_package_not_found)
-        assert health_route._get_version() == "0.4.1.dev9+g3e6e47256"
-
-    def test_version_falls_back_to_dist_metadata(self, monkeypatch: pytest.MonkeyPatch):
-        """无构建信息（旧安装缺生成文件）→ 回落 wing-agent 元数据。"""
-        monkeypatch.setattr(health_route, "get_version", lambda: None)
-        monkeypatch.setattr(health_route, "version", lambda name: "0.4.1")
-        assert health_route._get_version() == "0.4.1"
-
-    def test_version_falls_back_to_gateway_dist(self, monkeypatch: pytest.MonkeyPatch):
-        """没有 wing-agent（如 pip install libs/core）→ 回落 wing-gateway 元数据。"""
-        monkeypatch.setattr(health_route, "get_version", lambda: None)
-
-        def fake_version(name: str) -> str:
-            if name == "wing-agent":
-                raise PackageNotFoundError(name)
-            return "0.4.1"
-
-        monkeypatch.setattr(health_route, "version", fake_version)
-        assert health_route._get_version() == "0.4.1"
-
-    def test_version_unknown_falls_back_to_dev(self, monkeypatch: pytest.MonkeyPatch):
-        """构建信息与元数据都拿不到 → dev。"""
-        monkeypatch.setattr(health_route, "get_version", lambda: None)
-        monkeypatch.setattr(health_route, "version", _raise_package_not_found)
-        assert health_route._get_version() == "dev"
 
 
 # ============================================================
@@ -796,13 +757,18 @@ class TestSessionArchive:
     def test_memory_state_endpoints_keep_the_archived_marker(
         self, client: TestClient, mock_runtime
     ):
-        """内存态查询（get / info / branches）的 404 也区分归档：裸 API 消费方
-        要看得出"它没消失，只是被归档了"。"""
+        """内存态查询（get / info / status / branches）的 404 也区分归档：裸 API
+        消费方要看得出"它没消失，只是被归档了"。"""
         mock_runtime.get_session_state.return_value = None
         mock_runtime.get_session.return_value = None
         mock_runtime.missing_session_error.return_value = SessionArchivedError("old-1")
 
-        for path in ("/api/session/get", "/api/session/info", "/api/session/branches"):
+        for path in (
+            "/api/session/get",
+            "/api/session/info",
+            "/api/session/status",
+            "/api/session/branches",
+        ):
             resp = client.get(f"{path}?session_id=old-1")
             assert resp.status_code == 404, path
             assert resp.json()["error"] == "session_archived", path
@@ -1161,6 +1127,62 @@ class TestSessionInfo:
         mock_runtime.get_session.return_value = None
         resp = client.get("/api/session/info", params={"session_id": "xxx"})
         assert resp.status_code == 404
+
+
+class TestSessionStatus:
+    """GET /api/session/status 测试（轻量状态查询：4 个字段）。"""
+
+    def test_status_returns_only_the_light_fields(
+        self, client: TestClient, mock_runtime
+    ):
+        """只回 4 个字段，且不碰完整快照的素材——便宜是这个端点存在的理由。"""
+        mock_session = MagicMock()
+        mock_session.session_id = "test-id"
+        mock_session.status = "working"
+        mock_session.last_turn_end = "2026-01-01T10:00:00.123456"
+        mock_session.last_turn_subtype = "error_during_execution"
+        mock_runtime.get_session.return_value = mock_session
+
+        resp = client.get("/api/session/status", params={"session_id": "test-id"})
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "session_id": "test-id",
+            "status": "working",
+            "last_turn_end": "2026-01-01T10:00:00.123456",
+            "last_turn_subtype": "error_during_execution",
+        }
+        # `build_session_info` 的素材一个都不该被读（`/api/session/info` 每次
+        # 都付的那笔账：上下文统计 + skills + 资源声明 + 完整 agent 状态）。
+        cm = mock_session.agent.context_manager
+        cm.get_context_stats.assert_not_called()
+        cm.get_skills_info.assert_not_called()
+        cm.get_resource_declarations.assert_not_called()
+        mock_session.agent.get_status.assert_not_called()
+
+    def test_status_null_last_turn_fields(self, client: TestClient, mock_runtime):
+        """还没收口过的会话：两个 last_turn_* 都是 null（与 info 同口径）。"""
+        mock_session = MagicMock()
+        mock_session.session_id = "test-id"
+        mock_session.status = "idle"
+        mock_session.last_turn_end = None
+        mock_session.last_turn_subtype = None
+        mock_runtime.get_session.return_value = mock_session
+
+        resp = client.get("/api/session/status", params={"session_id": "test-id"})
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "session_id": "test-id",
+            "status": "idle",
+            "last_turn_end": None,
+            "last_turn_subtype": None,
+        }
+
+    def test_status_not_found(self, client: TestClient, mock_runtime):
+        """不在内存的会话：404，与 /api/session/info 同一个口径。"""
+        mock_runtime.get_session.return_value = None
+        resp = client.get("/api/session/status", params={"session_id": "xxx"})
+        assert resp.status_code == 404
+        assert resp.json()["error"] == "not_found"
 
 
 # ============================================================

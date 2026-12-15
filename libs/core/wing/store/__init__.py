@@ -8,7 +8,12 @@ MessageLog 是消息日志的耐久语义，TrackedList 组合 MessageLog 做 I/
 ``wing.store.file`` / ``wing.store.memory`` 直达。
 """
 
-from wing.store.base import HistoryWriteUncertain, MessageLog, SessionStore
+from wing.store.base import (
+    HistoryWriteUncertain,
+    MessageLog,
+    SessionDirMissing,
+    SessionStore,
+)
 from wing.store.file import FileSessionStore
 from wing.store.memory import MemorySessionStore
 from wing.store.models import (
@@ -29,6 +34,7 @@ __all__ = [
     "HistoryWriteUncertain",
     "MessageLog",
     "SessionCreation",
+    "SessionDirMissing",
     "SessionMetadata",
     "SessionStore",
     "SessionSummary",

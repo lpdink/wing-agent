@@ -12,21 +12,19 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import tempfile
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
-from pathlib import Path
 
 from wing.common.logger import log
-from wing.common.truncate import head_tail_marker
 from wing.config import get_config, get_wing_home
 from wing.event import ToolExecutionTiming
 from wing.hooks import hooks
 from wing.schema import MediaRef, Message, Tool, ToolCall, ToolError, ToolOutput
+from wing.spill import truncate_with_spill
 from wing.telemetry.errors import record_error
 
 from .event_sink import AgentEventSink
@@ -363,33 +361,15 @@ class ToolExecutor:
 def _maybe_truncate(result: str) -> str:
     """Truncate tool result if it exceeds configured threshold.
 
-    Full result is saved to a temp file so the agent can read it
-    back via the Read tool if needed.
+    Full result is spilled to a file (see ``wing.spill``) so the agent can read
+    it back via the Read tool if needed.
     """
     cfg = get_config().tool_result_truncate
     if cfg.max_length is None or cfg.max_length < 0:
         return result
-    if len(result) <= cfg.max_length:
-        return result
-
-    keep = min(cfg.keep_chars, len(result) // 2)
-
-    try:
-        tmp_dir = get_wing_home() / "tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            suffix=".txt",
-            prefix="wing_truncated_",
-            dir=str(tmp_dir),
-            delete=False,
-            encoding="utf-8",
-        ) as f:
-            f.write(result)
-            full_path = Path(f.name)
-        file_note = f"full result saved to: {full_path}. Use Read tool to view it."
-    except OSError:
-        log.warning("Failed to save truncated tool result to temp file")
-        file_note = "full result could not be saved to disk."
-
-    return head_tail_marker(result, keep_head=keep, keep_tail=keep, note=file_note)
+    return truncate_with_spill(
+        result,
+        max_length=cfg.max_length,
+        keep_chars=cfg.keep_chars,
+        wing_home=get_wing_home(),
+    )
