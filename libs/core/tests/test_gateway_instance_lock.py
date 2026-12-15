@@ -1,11 +1,12 @@
-"""网关实例锁：一个 ``WING_HOME`` 一个 gateway（``<wing_home>/gateway.lock`` 的 flock）。
+"""网关实例锁：一份数据目录一个 gateway（core home 与 sessions 根各一把 flock）。
 
 两半：
 
 - :class:`TestInstanceLock` —— 锁本身的语义（写身份 / 第二个实例被拒并点名占位者 /
   放锁 / **锁跟着进程走**：子进程一死内核就放，没有 stale 判定）；
 - :class:`TestGatewayServerStart` —— ``GatewayServer.start()`` 的接入（已被占用的
-  home 上 ``sys.exit(2)`` 且不动 uvicorn；每条出口都放锁，含 ``SystemExit``）。
+  数据目录上 ``sys.exit(EXIT_CODE_INSTANCE_LOCKED)`` 且不动 uvicorn；每条出口都放锁，
+  含 ``SystemExit``）。
 """
 
 from __future__ import annotations
@@ -20,10 +21,12 @@ from pathlib import Path
 import pytest
 
 from wing.gateway.instance_lock import (
+    EXIT_CODE_INSTANCE_LOCKED,
     LOCK_FILENAME,
+    SESSIONS_LOCK_FILENAME,
     GatewayInstanceLock,
     InstanceLockedError,
-    lock_path,
+    lock_paths,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -89,7 +92,7 @@ class TestInstanceLock:
         lock = GatewayInstanceLock()
         lock.acquire(HOLDER)
         try:
-            assert lock.path == lock_path()
+            assert lock.path == lock.paths[0]
             assert lock.path.name == LOCK_FILENAME
             assert lock.path.parent.name == "core"  # <WING_HOME>/core/gateway.lock
             assert lock.holder() == HOLDER
@@ -105,11 +108,13 @@ class TestInstanceLock:
                 second.acquire({"pid": os.getpid(), "port": 32524})
 
             message = str(excinfo.value)
+            assert str(first.path.parent) in message  # 哪个数据目录
             assert "pid 4321" in message
             assert "127.0.0.1:32523" in message
             assert "0.8.1" in message
+            assert "WING_HOME" in message
             assert excinfo.value.holder == HOLDER
-            assert excinfo.value.path == lock_path()
+            assert excinfo.value.path == first.path
             # 被拒的那次没抢到 fd、也没覆盖占位者写的身份
             assert second.holder() == HOLDER
             assert first.holder() == HOLDER
@@ -164,13 +169,14 @@ class TestInstanceLock:
             holder.wait(timeout=10)
 
         # 锁文件还在磁盘上（进程退出不清理它），但锁已经放开
-        assert lock_path().exists()
+        assert lock_paths()[0].exists()
         _assert_lock_is_free()
 
     async def test_empty_lock_file_is_reported_honestly(self):
         """占位者刚拿到锁还没写身份（或被清空）：照样拒绝，且文案不编造 pid/端口。"""
-        lock_path().parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+        path = lock_paths()[0]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             with pytest.raises(InstanceLockedError) as excinfo:
@@ -181,8 +187,9 @@ class TestInstanceLock:
             os.close(fd)
 
     async def test_garbage_lock_file_is_reported_honestly(self):
-        lock_path().parent.mkdir(parents=True, exist_ok=True)
-        lock_path().write_text("not json at all", encoding="utf-8")
+        path = lock_paths()[0]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("not json at all", encoding="utf-8")
         assert GatewayInstanceLock().holder() is None
 
         _assert_lock_is_free()  # 内容坏了不影响上锁
@@ -190,12 +197,47 @@ class TestInstanceLock:
     async def test_holder_is_none_when_there_is_no_lock_file(self, tmp_path: Path):
         assert GatewayInstanceLock(tmp_path / "nowhere").holder() is None
 
+    async def test_default_layout_needs_only_the_core_lock(self, tmp_path: Path):
+        """默认布局（sessions 就在 core home 里）：一把锁覆盖两片数据，不多写文件。"""
+        assert lock_paths(tmp_path / "core", tmp_path / "core" / "sessions") == [
+            tmp_path / "core" / LOCK_FILENAME
+        ]
+
+    async def test_shared_sessions_root_across_two_wing_homes_is_refused(
+        self, tmp_path: Path
+    ):
+        """``WING_SESSIONS_PATH`` 把会话存储指到 WING_HOME 之外：那个根必须单独上锁。
+
+        否则「两个 WING_HOME + 同一个 sessions 根」照样各起一个网关，把同一份
+        ``history.jsonl`` 写成分叉——正是这把锁要消灭的形态。
+        """
+        sessions = tmp_path / "shared-sessions"
+        first = GatewayInstanceLock(tmp_path / "home-a", sessions)
+        first.acquire(HOLDER)
+        try:
+            second = GatewayInstanceLock(tmp_path / "home-b", sessions)
+            with pytest.raises(InstanceLockedError) as excinfo:
+                second.acquire({"pid": os.getpid(), "port": 32524})
+
+            assert excinfo.value.path == sessions / SESSIONS_LOCK_FILENAME
+            message = str(excinfo.value)
+            assert str(sessions) in message
+            assert "WING_SESSIONS_PATH" in message
+            assert excinfo.value.holder == HOLDER  # 身份在拦人的那个文件里也读得到
+        finally:
+            first.release()
+
+        # 占位者放手后，另一家（home-b）立刻能进
+        handover = GatewayInstanceLock(tmp_path / "home-b", sessions)
+        handover.acquire({"pid": os.getpid(), "port": 32524})
+        handover.release()
+
 
 # ── GatewayServer.start() 的接入 ──────────────────────────────
 
 
 def _server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """tmp WING_HOME + 真 ``GatewayServer``（最小配置 ⇒ 正常模式）。"""
+    """tmp WING_HOME / sessions 根 + 真 ``GatewayServer``（最小配置 ⇒ 正常模式）。"""
     from wing.config import reset_config
 
     monkeypatch.setenv("WING_HOME", str(tmp_path))
@@ -210,7 +252,7 @@ def _server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 class TestGatewayServerStart:
-    async def test_start_exits_2_when_the_home_is_already_locked(
+    async def test_start_exits_locked_when_the_home_is_already_locked(
         self, tmp_path, monkeypatch, capsys
     ):
         server = _server(tmp_path, monkeypatch)
@@ -230,9 +272,10 @@ class TestGatewayServerStart:
             with pytest.raises(SystemExit) as excinfo:
                 server.start()
 
-            assert excinfo.value.code == 2
+            assert excinfo.value.code == EXIT_CODE_INSTANCE_LOCKED
             out = capsys.readouterr().out
             assert "❌" in out
+            assert str(holder.path.parent) in out
             assert "pid 4321" in out
             assert "127.0.0.1:32523" in out
             assert "WING_HOME" in out
@@ -240,6 +283,26 @@ class TestGatewayServerStart:
             holder.release()
         # 被拒的那个 start() 自己没留下锁：占位者一放手，下一个立刻能进
         _assert_lock_is_free()
+
+    async def test_lock_is_checked_before_the_port(self, tmp_path, monkeypatch, capsys):
+        """锁与端口同时被占时给的是「谁占着」，不是误导性的「端口已被占用」。"""
+        server = _server(tmp_path, monkeypatch)
+        holder = GatewayInstanceLock()
+        holder.acquire(HOLDER)
+        try:
+            monkeypatch.setattr(
+                "wing.gateway.server._check_port_available", lambda host, port: False
+            )
+
+            with pytest.raises(SystemExit) as excinfo:
+                server.start()
+
+            assert excinfo.value.code == EXIT_CODE_INSTANCE_LOCKED
+            out = capsys.readouterr().out
+            assert "pid 4321" in out
+            assert "已被占用" not in out
+        finally:
+            holder.release()
 
     async def test_start_holds_the_lock_while_uvicorn_runs(self, tmp_path, monkeypatch):
         server = _server(tmp_path, monkeypatch)

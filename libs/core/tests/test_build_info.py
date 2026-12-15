@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock
@@ -262,3 +263,41 @@ class TestBuildInfoReader:
         """生成文件缺失（未经构建的源码树）→ (None, None)，不抛异常。"""
         monkeypatch.setitem(sys.modules, "wing._build_info", None)
         assert build_info._load_build_info() == (None, None)
+
+
+def _raise_package_not_found(name: str) -> str:
+    """替身 ``version()``：任何包名都不存在。"""
+    raise PackageNotFoundError(name)
+
+
+class TestResolveVersion:
+    """/api/health、设置面板与实例锁共用的版本口径：构建信息 → 元数据 → dev。"""
+
+    def test_prefers_build_info(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(build_info, "get_version", lambda: "0.4.1.dev9+g3e6e47256")
+        monkeypatch.setattr(build_info, "_dist_version", _raise_package_not_found)
+        assert build_info.resolve_version() == "0.4.1.dev9+g3e6e47256"
+
+    def test_falls_back_to_dist_metadata(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """无构建信息（旧安装缺生成文件）→ 回落 wing-agent 元数据。"""
+        monkeypatch.setattr(build_info, "get_version", lambda: None)
+        monkeypatch.setattr(build_info, "_dist_version", lambda name: "0.4.1")
+        assert build_info.resolve_version() == "0.4.1"
+
+    def test_falls_back_to_gateway_dist(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """没有 wing-agent（如 pip install libs/core）→ 回落 wing-gateway 元数据。"""
+        monkeypatch.setattr(build_info, "get_version", lambda: None)
+
+        def fake_version(name: str) -> str:
+            if name == "wing-agent":
+                raise PackageNotFoundError(name)
+            return "0.4.1"
+
+        monkeypatch.setattr(build_info, "_dist_version", fake_version)
+        assert build_info.resolve_version() == "0.4.1"
+
+    def test_unknown_falls_back_to_dev(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """构建信息与元数据都拿不到 → dev。"""
+        monkeypatch.setattr(build_info, "get_version", lambda: None)
+        monkeypatch.setattr(build_info, "_dist_version", _raise_package_not_found)
+        assert build_info.resolve_version() == "dev"

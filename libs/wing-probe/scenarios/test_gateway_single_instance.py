@@ -8,8 +8,8 @@
 本场景经**真网关进程**钉住锁的三面：
 
 1. 探针自己起的网关持锁 → 同一个 ``WING_HOME`` 上再起一个网关（**换一个空闲端口**，
-   把「端口被占用」那条无关出口排除在外）→ 退出码 2，输出点名占位者的 pid 与
-   ``host:port``；
+   把「端口被占用」那条无关出口排除在外）→ 退出码 ``INSTANCE_LOCKED``，输出点名
+   占位者（数据目录 / pid / ``host:port``）；
 2. 被拒的第二个进程不扰动占位者：原网关进程还活着、``/api/health`` 仍 200；
 3. 反向：**另一个 ``WING_HOME``** 的网关照常起——全部 probe 场景都依赖这条（一个
    场景一个临时 home），锁认的是数据目录，不是「全机只许一个网关」。
@@ -28,6 +28,11 @@ from wing_probe.env import DEFAULT_HOST
 #: 被锁拦住的第二个网关必须在启动阶段就退出。它活着（锁没生效）时我们等到超时再
 #: 判失败：正常路径下退出在 1s 上下（解释器 + 导入 + 读配置）。
 LOCKED_OUT_TIMEOUT = 30.0
+
+#: 网关的「同一个数据目录已被占」退出码（``wing.gateway.instance_lock`` 的
+#: ``EXIT_CODE_INSTANCE_LOCKED``）。probe 不能 import wing，这里照抄一份——
+#: 两侧一旦分叉，下面这条场景立刻红。
+INSTANCE_LOCKED = 75
 
 
 async def _run_locked_out_gateway(env: ProbeEnv, port: int) -> tuple[int, str]:
@@ -62,7 +67,9 @@ async def _run_locked_out_gateway(env: ProbeEnv, port: int) -> tuple[int, str]:
 
 
 @pytest.mark.asyncio
-async def test_second_gateway_on_the_same_wing_home_exits_2(probe: Probe) -> None:
+async def test_second_gateway_on_the_same_wing_home_is_locked_out(
+    probe: Probe,
+) -> None:
     env = probe.env
     holder = env.process
     assert holder is not None and holder.pid is not None
@@ -70,7 +77,10 @@ async def test_second_gateway_on_the_same_wing_home_exits_2(probe: Probe) -> Non
 
     code, output = await _run_locked_out_gateway(env, reserve_port())
 
-    assert code == 2, f"expected exit code 2 from the locked-out gateway:\n{output}"
+    assert code == INSTANCE_LOCKED, (
+        f"expected exit code {INSTANCE_LOCKED} from the locked-out gateway:\n{output}"
+    )
+    assert str(env.wing_home / "core") in output, output  # 是哪个数据目录
     assert f"pid {holder.pid}" in output, output
     assert f"{DEFAULT_HOST}:{env.port}" in output, output
     assert "WING_HOME" in output, output

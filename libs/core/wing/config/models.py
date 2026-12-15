@@ -8,7 +8,6 @@
 """
 
 import hmac
-import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -573,15 +572,13 @@ class SessionsConfig(BaseModel):
     def resolved_path(self) -> Path:
         """Session storage path.
 
-        Priority: WING_SESSIONS_PATH env > get_wing_home() / "sessions".
+        Priority: WING_SESSIONS_PATH env > get_wing_home() / "sessions"（规则住
+        ``loader.get_sessions_path``，两处共用一份）。
         """
-        env_path = os.environ.get("WING_SESSIONS_PATH")
-        if env_path:
-            return Path(env_path).expanduser()
         # 与 loader 的类型环解环：loader 模块级依赖 models.Config，反向边延迟到调用期。
-        from .loader import get_wing_home
+        from .loader import get_sessions_path
 
-        return get_wing_home() / "sessions"
+        return get_sessions_path()
 
 
 class AgentConfig(BaseModel):

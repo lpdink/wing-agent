@@ -28,7 +28,7 @@ from fastapi import WebSocket
 import uvicorn
 
 from wing.background import BackgroundScheduler
-from wing.build_info import get_commit
+from wing.build_info import get_commit, resolve_version
 from wing.common.logger import log, setup_logger
 from wing.commands import register_prompt_commands
 from wing.config import (
@@ -51,9 +51,12 @@ from wing.telemetry.registry import registry
 from .app import create_app
 from .fleet.supervisor import FleetSupervisor
 from .frames import HARD_LIMIT_BYTES, Frame, build_frames
-from .instance_lock import GatewayInstanceLock, InstanceLockedError
+from .instance_lock import (
+    EXIT_CODE_INSTANCE_LOCKED,
+    GatewayInstanceLock,
+    InstanceLockedError,
+)
 from .remote_tools import RemoteToolManager
-from .routes.health import _get_version
 from .setup_guard import SetupModeError
 from .session_list import SessionListWatch
 
@@ -593,7 +596,7 @@ class GatewayServer:
             lock.acquire(self._lock_holder_meta())
         except InstanceLockedError as exc:
             print(f"❌ {exc}")
-            sys.exit(2)
+            sys.exit(EXIT_CODE_INSTANCE_LOCKED)
 
         try:
             if not _check_port_available(self.host, self.port):
@@ -618,15 +621,15 @@ class GatewayServer:
             lock.release()
 
     def _lock_holder_meta(self) -> dict[str, object]:
-        """写进 ``gateway.lock`` 的占位者身份（被锁拦住的人读的就是它）。
+        """写进锁文件的占位者身份（被锁拦住的人读的就是它）。
 
-        ``version`` 与 ``/api/health`` 同一份口径（``routes.health._get_version``）。
+        ``version`` 与 ``/api/health`` 同一份口径（``build_info.resolve_version``）。
         """
         return {
             "pid": os.getpid(),
             "host": self.host,
             "port": self.port,
-            "version": _get_version(),
+            "version": resolve_version(),
             "commit": get_commit(),
             "started_at": datetime.now(timezone.utc).isoformat(),
         }

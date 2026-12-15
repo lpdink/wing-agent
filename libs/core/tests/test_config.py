@@ -12,8 +12,10 @@ import yaml
 from wing.config import (
     Config,
     ProviderConfig,
+    SessionsConfig,
     get_config,
     get_config_path,
+    get_sessions_path,
     get_wing_home,
     load_config,
     reset_config,
@@ -181,6 +183,21 @@ class TestLoadConfig:
         with mock.patch.dict(os.environ, {"WING_HOME": "~/my-wing"}, clear=True):
             home = get_wing_home()
             assert home == Path.home() / "my-wing" / "core"
+
+    def test_get_sessions_path_default(self):
+        """Without WING_SESSIONS_PATH: ``$WING_HOME/core/sessions``（规则与配置口径同一份）。"""
+        with mock.patch.dict(os.environ, {"WING_HOME": "/custom/wing"}, clear=True):
+            assert get_sessions_path() == Path("/custom/wing/core/sessions")
+            assert SessionsConfig().resolved_path() == Path(
+                "/custom/wing/core/sessions"
+            )
+
+    def test_get_sessions_path_env_var(self):
+        """WING_SESSIONS_PATH 优先于 WING_HOME（会话存储可指到 core home 之外）。"""
+        env = {"WING_HOME": "/custom/wing", "WING_SESSIONS_PATH": "~/shared-sessions"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            assert get_sessions_path() == Path.home() / "shared-sessions"
+            assert SessionsConfig().resolved_path() == Path.home() / "shared-sessions"
 
     def test_load_config_file_not_found(self):
         """配置文件不存在时创建模板并抛出错误"""
