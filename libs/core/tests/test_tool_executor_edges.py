@@ -145,9 +145,58 @@ async def test_truncation_saves_full_result_to_wing_home(
     assert saved[0].read_text(encoding="utf-8").startswith("HEAD")
 
 
+async def test_truncation_spill_is_capped(_isolate_config, tmp_path, monkeypatch):
+    """落盘也有硬上限：截断出来的巨量结果不会把磁盘写爆。"""
+    import wing.common.truncate as truncate_mod
+    from wing.agent.tool_executor import _maybe_truncate
+
+    monkeypatch.setenv("WING_HOME", str(tmp_path / "wing-home"))
+    monkeypatch.setattr(truncate_mod, "SPILL_CAP_BYTES", 64)
+    _isolate_config.tool_result_truncate.max_length = 50
+    _isolate_config.tool_result_truncate.keep_chars = 5
+
+    truncated = _maybe_truncate("X" * 500)
+
+    saved = list((tmp_path / "wing-home" / "core" / "tmp").glob("wing_truncated_*.txt"))
+    assert len(saved) == 1 and saved[0].stat().st_size == 64
+    assert "capped at the 64 bytes spill cap" in truncated
+
+
+async def test_truncation_survives_spill_write_failure(
+    _isolate_config, tmp_path, monkeypatch
+):
+    """落盘**写**失败（磁盘满）也只降级：工具正文不能变成 Error executing tool。"""
+    import wing.common.truncate as truncate_mod
+    from wing.agent.tool_executor import _maybe_truncate
+
+    class _FullDisk:
+        name = str(tmp_path / "wing-home" / "core" / "tmp" / "wing_truncated_full.txt")
+
+        def write(self, data: bytes) -> int:
+            raise OSError("No space left on device")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setenv("WING_HOME", str(tmp_path / "wing-home"))
+    monkeypatch.setattr(
+        truncate_mod.tempfile, "NamedTemporaryFile", lambda **kwargs: _FullDisk()
+    )
+    _isolate_config.tool_result_truncate.max_length = 50
+    _isolate_config.tool_result_truncate.keep_chars = 5
+
+    truncated = _maybe_truncate("X" * 500)
+
+    assert "could not be saved to disk" in truncated
+    assert not (
+        tmp_path / "wing-home" / "core" / "tmp" / "wing_truncated_full.txt"
+    ).exists()
+
+
 async def test_truncation_survives_unwritable_temp(_isolate_config, monkeypatch):
     """落盘失败只降级为提示：截断后的结果照常回给模型。"""
     import wing.agent.tool_executor as executor_mod
+    import wing.common.truncate as truncate_mod
 
     monkeypatch.setenv("WING_HOME", "/nonexistent-wing-home")
     _isolate_config.tool_result_truncate.max_length = 50
@@ -156,7 +205,7 @@ async def test_truncation_survives_unwritable_temp(_isolate_config, monkeypatch)
     def _boom(*args: Any, **kwargs: Any):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr(executor_mod.tempfile, "NamedTemporaryFile", _boom)
+    monkeypatch.setattr(truncate_mod.tempfile, "NamedTemporaryFile", _boom)
 
     truncated = executor_mod._maybe_truncate("X" * 500)
 
