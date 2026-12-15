@@ -87,12 +87,17 @@ async def _reclaim_db_free_pages() -> None:
     """启动期把 ``wing.db`` 的空闲页还给文件系统（best-effort，一次性）。
 
     **只能在这一刻做**：``VACUUM`` 独占写锁，这段时间里别的写者要排队（本机实测
-    700 MB 的库 ≈ 1.9 s；读者不受影响）——放进运行期就是冻事件循环。lifespan 启动
+    700 MB 的库 ≈ 0.2-1.9 s；读者不受影响）——放进运行期就是冻事件循环。lifespan 启动
     正好是唯一没有写者的窗口（uvicorn 先跑 ``lifespan.startup()`` 再 ``create_server``）。
 
     顺序要紧：先 ``get_database()`` 把懒打开的迁移跑完，再谈回收（schema 定形之后）。
     回收本身跑在工作线程里（不冻事件循环）、失败只留一行 WARNING（``reclaim_free_pages``
     不抛异常），网关照常起。
+
+    **代价（写进 Known Limitations 的那条）**：这段独占写锁的窗口从毫秒级拉长到秒级。
+    另一个进程此刻若需要在打开阶段**写**（有 pending migration，或要把库转成 WAL），
+    它的 ``_OPEN_DEADLINE_S``（2 秒）预算可能不够 → 永久降级（``ready=False``）。
+    只是打开 / 读写的进程不受影响：库已经是 WAL 且 schema 最新时，打开不需要写锁。
     """
     get_database()
     result = await asyncio.to_thread(reclaim_free_pages, database_path())

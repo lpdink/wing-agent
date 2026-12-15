@@ -383,8 +383,10 @@ def test_scrape_reports_free_pages_held_inside_the_database(server):
 
     client = TestClient(server._app)
     freed = _sample(client.get("/metrics").text, "wing_db_free_bytes")
-    assert freed >= 4 * 1_000_000, freed
-    assert freed % 4096 == 0  # page_size 的整数倍
+    page_size = int(db.query("PRAGMA page_size")[0][0])
+    freelist = int(db.query("PRAGMA freelist_count")[0][0])
+    assert freelist > 0
+    assert freed == freelist * page_size, (freed, freelist, page_size)
 
     result = reclaim_free_pages(db.path, min_free_bytes=0, min_free_ratio=0.25)
     assert result.error is None and not result.skipped

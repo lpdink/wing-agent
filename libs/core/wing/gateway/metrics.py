@@ -215,18 +215,21 @@ def _db_size() -> int | None:
 def _db_free_bytes() -> int | None:
     """``wing.db`` 里挂在 freelist 上的字节数（``freelist_count × page_size``）。
 
-    这块是「已经空掉、但还占着文件」的页——``VACUUM`` 之后归零。与
+    这块是「已经空掉、但还是占着文件」的页——``VACUUM`` 之后归零。与
     ``wing_db_size_bytes`` 并排看才知道文件是「装着东西」还是「只剩空洞」。
     库没打开就返回 ``None``（不为一次 scrape 去开库，与 ``_db_size`` 的纪律一致）。
+    两条 PRAGMA 合成一条语句（表值 PRAGMA 函数）：一次加锁、一个快照。
     """
     if not database_ready():
         return None
-    db = get_database()
-    free = db.query("PRAGMA freelist_count", busy_timeout_ms=DIAGNOSTIC_BUSY_TIMEOUT_MS)
-    size = db.query("PRAGMA page_size", busy_timeout_ms=DIAGNOSTIC_BUSY_TIMEOUT_MS)
-    if not free or not size:
+    rows = get_database().query(
+        "SELECT (SELECT freelist_count FROM pragma_freelist_count)"
+        " * (SELECT page_size FROM pragma_page_size)",
+        busy_timeout_ms=DIAGNOSTIC_BUSY_TIMEOUT_MS,
+    )
+    if not rows or rows[0][0] is None:
         return None
-    return int(free[0][0]) * int(size[0][0])
+    return int(rows[0][0])
 
 
 def _provider_inflight() -> Iterable[tuple[tuple[str, ...], int]]:

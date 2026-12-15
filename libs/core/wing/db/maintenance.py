@@ -17,8 +17,15 @@ freelist，文件一毫米都不缩。schema v6 的迁移里删掉了整张 ``ca
    ``VACUUM`` 时长（否则进程内所有 DB 访问、包括事件循环上的审计写，都要跟着排队）。
 
 **只能在启动期调**：``VACUUM`` 独占写锁，这段时间里别的写者要排队（本机实测 700 MB
-的库 ≈ 1.9 s；读者不受影响）。运行期调它会冻住调用方，详见 ``Database`` 模块头的
-「写是同步的」那段代价说明。
+的库：热缓存 0.2-0.7 s、冷读 8 s；读者不受影响）。运行期调它会冻住调用方，详见
+``Database`` 模块头的「写是同步的」那段代价说明。代价还有一条：**另一个进程此刻若
+需要在打开阶段写**（有 pending migration，或要把库转成 WAL），它的
+``_OPEN_DEADLINE_S``（2 秒）预算可能被这段独占吃掉而永久降级——库已经是 WAL 且
+schema 最新时，打开不需要写锁，不受影响。
+
+**WAL 模式下 VACUUM 需要约一倍的额外磁盘**（实测 40 MB 的库：主文件 40 MB + WAL
+40 MB，峰值 ≈ 2×）。磁盘满时 ``VACUUM`` 自己失败（``database or disk is full``），
+落进 ``error``，下一次启动照旧会试（幂等，没有副作用）。
 """
 
 from __future__ import annotations
@@ -41,7 +48,7 @@ _BUSY_TIMEOUT_MS = 5000
 
 @dataclass(frozen=True)
 class Footprint:
-    """一份库文件的页账：总页数 / 空闲页数 / 页大小。"""
+    """一份库文件的**逻辑**页账（PRAGMA 读出来的），不含 WAL 里还没回填的字节。"""
 
     page_count: int
     freelist_count: int
@@ -49,7 +56,11 @@ class Footprint:
 
     @property
     def file_bytes(self) -> int:
-        """库文件的逻辑大小（``page_count × page_size``）。"""
+        """库文件的逻辑大小（``page_count × page_size``）。
+
+        WAL 里还有没回填的页时，磁盘上的主文件可能比它大、也可能比它小——
+        **落盘事实一律用 :func:`_disk_bytes` 量**，别拿这个属性当 ``ls -l`` 的读数。
+        """
         return self.page_count * self.page_size
 
     @property
@@ -62,9 +73,11 @@ class Footprint:
 class ReclaimResult:
     """一次回收尝试的结果。
 
-    ``skipped``：没进门限（含库不存在 / 打不开），**连写连接都没开**。
-    ``error`` 非 None：试过了但失败（结果里 ``after`` 为 None）——`best-effort`，
-    调用方只记一行日志。
+    - ``skipped``：没进门限（含库不存在 / 打不开），**连写连接都没开**。
+    - ``error`` 非 None：这一趟**没达到目的**——``VACUUM`` 自己失败（写锁被别的进程
+      攥着、库损坏、磁盘满），或者页虽然归位了、主文件却没被截断（有读者持快照，
+      WAL 回填不完）。``after`` 仍然反映 ``VACUUM`` 之后的逻辑页账。
+    - 其余：页归还了文件系统，**并且**落盘的字节数已经缩回 ``after.file_bytes``。
     """
 
     skipped: bool
@@ -84,11 +97,21 @@ def _pragma(conn: sqlite3.Connection, name: str) -> int:
     return int(row[0]) if row is not None and row[0] is not None else 0
 
 
+def _disk_bytes(path: Path) -> int:
+    """落盘事实：主文件 + ``-wal`` 的字节数（与 ``wing_db_size_bytes`` 同口径）。"""
+    total = 0
+    for candidate in (path, path.with_name(path.name + "-wal")):
+        try:
+            total += candidate.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
 def footprint(path: Path) -> Footprint | None:
     """只读地问一份库文件的页账；文件不存在 / 打不开 / 不是库 → ``None``。
 
-    不建文件、不迁移、不碰 ``get_database()`` 的单例：``/metrics`` 那条读路径同样
-    受用（一次 scrape 不该把库打开）。
+    不建文件、不迁移、不碰 ``get_database()`` 的单例。
     """
     try:
         conn = sqlite3.connect(_read_only_uri(path), uri=True)
@@ -118,6 +141,22 @@ def _worth_reclaiming(
     return foot.free_bytes / foot.file_bytes >= min_free_ratio
 
 
+def _truncate_wal(conn: sqlite3.Connection) -> int:
+    """``PRAGMA wal_checkpoint(TRUNCATE)``，返回 ``busy``。
+
+    WAL 模式下 ``VACUUM`` 把重写后的整份库先写进 WAL：**不回填、不截断，主文件一毫米
+    都不缩**（进程里还开着 ``Database`` 的单例连接时就是这样——页已经归位、freelist
+    归零，文件还是原尺寸）。TRUNCATE 把 WAL 回填进主文件并把它截断；启动期没有读者，
+    这一步不该等。
+
+    **有读者持快照时它不抛异常**：等满 ``busy_timeout`` 返回 ``busy = 1``，主文件仍是
+    原尺寸。所以返回值必须读回来（调用方拿落盘字节核验），丢掉它就等于静默失败。
+    非 WAL 库返回 0（没有 WAL 要回填，``VACUUM`` 已经就地重写过）。
+    """
+    row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    return int(row[0]) if row is not None and row[0] is not None else 0
+
+
 def reclaim_free_pages(
     path: Path,
     *,
@@ -129,8 +168,11 @@ def reclaim_free_pages(
     门限不满足（含库不存在 / 打不开）→ ``skipped=True``，**连写连接都不开**（干净
     的库上每次启动只多两条 PRAGMA，微秒级）。
 
-    失败不抛：``sqlite3.Error``（写锁被另一个进程攥着、库损坏、磁盘满）落进
-    ``error`` 字段，调用方记一行 WARNING 即可。幂等——这次没回收成，下一次启动再来。
+    成功与否按**落盘事实**判：收尾时量一次主文件 + ``-wal`` 的字节数，只有它缩回
+    ``after.file_bytes`` 才算成。``VACUUM`` 失败（写锁被别的进程攥着、库损坏、磁盘
+    满）落进 ``error``；有读者持快照导致 WAL 回填不完、主文件没被截断，同样落进
+    ``error``（页已经归位、``freelist`` 归零，但文件还占着盘——下一次 checkpoint
+    才会缩）。异常绝不外泄，调用方记一行 WARNING 即可。
     """
     before = footprint(path)
     if before is None or not _worth_reclaiming(before, min_free_bytes, min_free_ratio):
@@ -142,11 +184,7 @@ def reclaim_free_pages(
         try:
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
             conn.execute("VACUUM")
-            # WAL 模式下 VACUUM 把重写后的整份库先写进 WAL：**不 checkpoint，主文件
-            # 一毫米都不缩**（进程里还开着 Database 的单例连接时就是这样——页已经
-            # 归位、freelist 归零，文件还是原尺寸，直到某次 checkpoint 才截断）。
-            # TRUNCATE 把 WAL 回填并截断主文件；启动期没有读者，这一步不该等。
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            busy = _truncate_wal(conn)
         finally:
             conn.close()
     except sqlite3.Error as exc:
@@ -156,9 +194,29 @@ def reclaim_free_pages(
             duration_s=time.monotonic() - started,
             error=f"{exc.__class__.__name__}: {exc}",
         )
+
+    duration_s = time.monotonic() - started
+    after = footprint(path)
+    on_disk = _disk_bytes(path)
+    if after is None:
+        return ReclaimResult(
+            skipped=False,
+            before=before,
+            duration_s=duration_s,
+            error=f"wing.db is gone or unreadable after VACUUM ({path})",
+        )
+    if on_disk > after.file_bytes:
+        return ReclaimResult(
+            skipped=False,
+            before=before,
+            after=after,
+            duration_s=duration_s,
+            error=(
+                f"pages were reclaimed but the file was not truncated: {on_disk} B on "
+                f"disk vs {after.file_bytes} B logical "
+                f"(wal_checkpoint(TRUNCATE) busy={busy})"
+            ),
+        )
     return ReclaimResult(
-        skipped=False,
-        before=before,
-        after=footprint(path),
-        duration_s=time.monotonic() - started,
+        skipped=False, before=before, after=after, duration_s=duration_s
     )

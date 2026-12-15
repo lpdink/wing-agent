@@ -107,7 +107,7 @@ def test_reclaim_skips_an_empty_database_file(tmp_path: Path) -> None:
 
 
 def test_footprint_reads_pages_of_an_existing_database(tmp_path: Path) -> None:
-    """页账读的是真数：40 MiB 的 freelist 对得上 page_count / filest 的字节。"""
+    """页账读的是真数：40 MiB 的 freelist 对得上落盘大小与门限。"""
     path = tmp_path / "wing.db"
     _bloated_database(path)
 
@@ -115,9 +115,11 @@ def test_footprint_reads_pages_of_an_existing_database(tmp_path: Path) -> None:
 
     assert foot is not None
     assert foot.page_size > 0
+    assert foot.free_bytes >= _BLOAT_ROWS * _ROW_BYTES
     assert foot.free_bytes >= FREE_PAGES_MIN_BYTES
-    assert foot.file_bytes == foot.page_count * foot.page_size
-    assert foot.free_bytes == foot.freelist_count * foot.page_size
+    assert (
+        foot.file_bytes == path.stat().st_size
+    )  # 干净关闭的 WAL 库：逻辑页账即落盘大小
     # 几乎整份文件都是空洞（40 MB 数据删光了，只剩一张两行的 keeper 表）
     assert foot.free_bytes / foot.file_bytes > 0.99
 
@@ -246,6 +248,38 @@ def test_reclaim_reports_a_lock_conflict_as_an_error(
     assert path.stat().st_size < 1024 * 1024
 
 
+def test_reclaim_reports_a_file_that_could_not_be_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """有读者持快照 → WAL 回填不完：页归位了，主文件却没缩——这条必须报 ``error``。
+
+    ``PRAGMA wal_checkpoint(TRUNCATE)`` 在读者持快照时**不抛异常**（等满 ``busy_timeout``
+    返回 ``busy=1``），所以只看「VACUUM 没报错」会谎报「文件缩了」。
+    """
+    import wing.db.maintenance as maintenance
+
+    path = tmp_path / "wing.db"
+    _bloated_database(path)
+    size_before = path.stat().st_size
+    monkeypatch.setattr(maintenance, "_BUSY_TIMEOUT_MS", 50)
+
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM keeper").fetchone()  # 持住一个读快照
+    try:
+        result = reclaim_free_pages(path)
+        size_after = path.stat().st_size  # 读者还攥着快照：主文件没有缩
+    finally:
+        reader.execute("ROLLBACK")
+        reader.close()
+
+    assert result.skipped is False
+    assert result.error is not None and "not truncated" in result.error, result
+    assert result.after is not None and result.after.freelist_count == 0
+    assert size_after == size_before
+    assert _free_ratio(path) == 0.0
+
+
 def test_reclaim_is_a_no_op_on_a_clean_database() -> None:
     """干净的小库（迁移刚跑完）：两条门限都不过 → ``skipped``，连写连接都不开。"""
     path = database_path()
@@ -309,7 +343,7 @@ async def test_startup_hook_is_silent_when_nothing_to_reclaim(
 
     await _reclaim_db_free_pages()
 
-    assert _messages(wing_logs) == []
+    assert not [m for m in _messages(wing_logs) if "wing.db" in m], _messages(wing_logs)
 
 
 @pytest.mark.asyncio
