@@ -26,10 +26,13 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 三份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
 ``aside_response_wire.json``（``POST /api/session/aside`` 的 200 响应体，**每个字段都
 是非默认值**——那个镜像除 ``request_id`` 外全带 ``#[serde(default)]``，全默认样本挡不住
-"Python 改名 → Rust 静默回默认"）、``wire_events.jsonl``（WS 事件帧，含旁路四型）。
+"Python 改名 → Rust 静默回默认"）、``wire_events.jsonl``（WS 事件帧，含旁路四型），
+以及 ``error_response_wire.json``（写满磁盘的 507 ``error="disk_full"`` 错误体——
+错误面是第一次进跨语言门禁：``ErrorResponse.error`` 是字符串，`disk_full` 必须能原样
+回读成 Rust 侧的 ``is_disk_full()``）。
 
-消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应）与
-``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
+消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
+错误体）与 ``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
 重新生成：``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
 
 确定性：时间 / uuid / request_id 全用固定字面量；宿主时区钉 UTC——
@@ -87,10 +90,15 @@ _LEGACY_SESSION = "20251231-235959-ffffffff"
 _REQUEST = "req-contract-0001"
 _ASIDE_REQUEST = "req-contract-aside-1"
 _CLIENT = "contract-client"
+#: 507 detail 里的失败路径：固定的**目标**路径（不是 tmp 名），值形态纪律同其它 fixture。
+_DISK_FULL_PATH = f"/home/wing/.wing/core/sessions/{_SESSION}/metadata.json"
 
 API_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_list_wire.json"
 ASIDE_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/aside_response_wire.json"
+)
+ERROR_FIXTURE = (
+    REPO_ROOT / "crates/wing-api-client/tests/fixtures/error_response_wire.json"
 )
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
 
@@ -371,6 +379,29 @@ def aside_response_payload() -> dict[str, str]:
     }
 
 
+def error_response_payload() -> dict[str, str]:
+    """`error_response(507, …)` 的真实响应体（写满磁盘的 507 `error="disk_full"`）。
+
+    走的是**生产**的三段：`OutOfSpaceError.from_os_error`（翻译，filename 钉成目标
+    路径）→ `disk_full_detail`（gateway/app.py 的 detail 模板）→ `error_response`
+    （唯一出口，含 `HTTP_ERROR_TYPES[507]="disk_full"`）。响应体取 `JSONResponse.body`
+    ——线上真发的那串字节，不是手抄的 JSON。
+
+    形状与 `aside_response_payload()` 一致（`{键: 响应体字符串}`）。
+    """
+    import errno
+
+    from wing.common.fs import OutOfSpaceError
+    from wing.gateway.app import disk_full_detail
+    from wing.gateway.protocol import error_response
+
+    exc = OutOfSpaceError.from_os_error(
+        OSError(errno.ENOSPC, "No space left on device"), _DISK_FULL_PATH
+    )
+    response = error_response(507, disk_full_detail(exc))
+    return {"error_response": bytes(response.body).decode("utf-8")}
+
+
 def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
@@ -391,6 +422,7 @@ def test_fixtures_match_real_serialization() -> None:
     expected = {
         API_FIXTURE: _render(session_list_payloads()),
         ASIDE_FIXTURE: _render(aside_response_payload()),
+        ERROR_FIXTURE: _render(error_response_payload()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
     }
     for path, content in expected.items():
@@ -567,7 +599,9 @@ if __name__ == "__main__":
     with _utc_wire_clock():
         API_FIXTURE.write_text(_render(session_list_payloads()))
         ASIDE_FIXTURE.write_text(_render(aside_response_payload()))
+        ERROR_FIXTURE.write_text(_render(error_response_payload()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
     print(f"wrote {API_FIXTURE}")
     print(f"wrote {ASIDE_FIXTURE}")
+    print(f"wrote {ERROR_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")

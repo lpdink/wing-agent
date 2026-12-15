@@ -118,7 +118,7 @@ def test_error_vocabulary_filters_unknown_pairs(monkeypatch, caplog):
             "remote_timeout",
         ),
         "worker": ("undead", "died", "turn_crash"),
-        "store": ("write_uncertain", "sealed_drop", "aux_corrupt"),
+        "store": ("write_uncertain", "sealed_drop", "aux_corrupt", "no_space"),
         "db": ("degraded", "busy", "write_failed"),
         "wake": ("write_lost", "dispatch_failed"),
         "ws": ("invalid_frame", "frame_oversized"),

@@ -42,6 +42,10 @@ HTTP_ERROR_TYPES: dict[int, str] = {
     500: "internal_error",
     503: "service_unavailable",
     504: "gateway_timeout",
+    # 507 只有一个产出方（gateway/app.py 的 OutOfSpaceError 处理器）：写路径上
+    # 的 ENOSPC / EDQUOT。它不是可重试的 5xx——重试不会让磁盘多出空间，所以
+    # 要有自己的码让调用方停手（Rust 侧 is_disk_full()）。
+    507: "disk_full",
 }
 
 

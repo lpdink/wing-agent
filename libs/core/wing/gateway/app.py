@@ -17,6 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
 
+from wing.common.fs import OutOfSpaceError
 from wing.common.logger import install_loop_exception_logger
 from wing.gateway import metrics as gateway_metrics
 from wing.gateway.auth import AuthMiddleware, LOOPBACK_HOSTS
@@ -36,6 +37,17 @@ if TYPE_CHECKING:
     from wing.gateway.server import GatewayServer
 
 
+def disk_full_detail(exc: OutOfSpaceError) -> str:
+    """507 的 detail：失败的是**哪个文件**（目标路径，不是 tmp 名）+ OS 文案 + 下一步。
+
+    ``filename`` 由 :meth:`OutOfSpaceError.from_os_error` 钉成目标路径——报 tmp 名
+    等于让用户去看一个紧接着就被 ``_discard_tmp`` 删掉的文件。
+    """
+    reason = exc.strerror or "No space left on device"
+    where = exc.filename or "wing 数据目录"
+    return f"{where} 写不进去（{reason}）：磁盘已满或配额用尽，腾出空间后重试"
+
+
 def _register_error_handlers(app: FastAPI) -> None:
     """统一所有错误响应为 protocol.ErrorResponse 形状。
 
@@ -47,6 +59,9 @@ def _register_error_handlers(app: FastAPI) -> None:
     - setup mode 下访问 runtime（SetupModeError）也要有 503 + error="setup_mode"
       的形状：守门中间件已经保证这类访问不可达，这里是万一可达时的安全网
       （也让 Rust 侧的 is_setup_mode() 拿到正确的协议形状）。
+    - 写路径的磁盘满（OutOfSpaceError）→ 507 + error="disk_full"：这一类**不是**
+      可重试的抖动（重试不会让磁盘多出空间），没有码的话客户端只能按 5xx 的默认
+      语义空转（事故里 operator 3 秒一轮撞了 12 分钟）。
     """
 
     @app.exception_handler(StarletteHTTPException)
@@ -79,6 +94,12 @@ def _register_error_handlers(app: FastAPI) -> None:
         # 干巴巴的 "session not found"。SessionArchivedError 刻意不是 LookupError
         # ——路由的 `except LookupError` 不会把它吞成普通 404，这里才收得到。
         return error_response(404, str(exc), error="session_archived")
+
+    @app.exception_handler(OutOfSpaceError)
+    async def _on_out_of_space(request: Request, exc: OutOfSpaceError) -> JSONResponse:
+        # 507 的 error 码由 HTTP_ERROR_TYPES 定（"disk_full"）：与 503 的
+        # setup_mode 不同，507 只有一个产出方，不需要调用方另行覆盖。
+        return error_response(507, disk_full_detail(exc))
 
 
 def create_app(server: GatewayServer) -> FastAPI:

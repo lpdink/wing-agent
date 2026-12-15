@@ -54,6 +54,43 @@ def _discard_tmp(tmp: Path) -> None:
         pass
 
 
+#: 写不进去的 errno：磁盘满（ENOSPC）/ 配额用尽（EDQUOT）。
+#: 与可重试的瞬时 I/O 抖动互补——这一类**重试不会好**，所以要有自己的错误面
+#: （网关边界翻成 507 + ``error="disk_full"``，调用方据此停手而不是空转重试）。
+_OUT_OF_SPACE = frozenset({errno.ENOSPC, errno.EDQUOT})
+
+
+def is_out_of_space(err: OSError) -> bool:
+    """这次写失败是不是「写不进去」（磁盘满 / 配额用尽）。
+
+    写路径上需要翻成 :class:`OutOfSpaceError` 的**唯一判据**（两处翻译共用）：
+    errno 白名单而不是嗅探 strerror 文案。
+    """
+    return err.errno in _OUT_OF_SPACE
+
+
+class OutOfSpaceError(OSError):
+    """写不进去：磁盘满 / 配额用尽（errno 原样保留）。
+
+    继承 ``OSError``（与 ``HistoryWriteUncertain`` 同款）：沿途所有
+    ``except OSError``（归档 / sweep / best_effort sink / 工具面 ``reason_of``）
+    行为逐字不变，只有走到网关边界才变成 507。
+
+    ``filename`` 是**目标**路径，不是失败时的 tmp 名——tmp 紧接着会被
+    ``_discard_tmp`` 删掉，报它等于让用户去看一个已经不存在的文件。
+    """
+
+    @classmethod
+    def from_os_error(cls, err: OSError, target: Path | str) -> OutOfSpaceError:
+        """从写失败的原生 OSError 构造：errno 保留，``filename`` 钉成目标路径。
+
+        ``strerror`` 按 errno 兜底（``OSError(errno)`` 单参构造的 ``strerror`` 是
+        None，原样塞进 detail 会变成 "None"）。
+        """
+        reason = err.strerror or os.strerror(err.errno or errno.ENOSPC)
+        return cls(err.errno, reason, str(target))
+
+
 def _write_atomically(
     path: Path, write: Callable[[Any], None], *, binary: bool
 ) -> None:
@@ -63,7 +100,9 @@ def _write_atomically(
       （窗口期与最终落地权限都跟随目标）；
     - 新建：tmp 按 0666 建，受 umask 影响——与就地写的落地权限一致；
     - 失败（写 / swap 任一步）丢弃 tmp，目标原样不动——要么整体可见、要么
-      什么都没发生，不在目标目录留下 `.tmp.<pid>.<tid>` 垃圾。
+      什么都没发生，不在目标目录留下 `.tmp.<pid>.<tid>` 垃圾；
+    - 写不进去（ENOSPC / EDQUOT）翻成 :class:`OutOfSpaceError`（errno 保留、
+      ``filename`` = **目标**路径），其余 OSError 原样抛出。
     """
     if path.parent == path:
         # 文件系统根（"/"、"."）：with_name 会抛 ValueError("empty name")——
@@ -97,6 +136,19 @@ def _write_atomically(
         if mode is not None:
             os.chmod(tmp, mode)
         os.replace(tmp, path)
+    except OSError as exc:
+        # 子类显式在前（OSError 分支必须排在 `except BaseException` 前面）：
+        # 失败路径的第一件事不变——tmp 一律丢弃，然后只翻「写不进去」那一类。
+        _discard_tmp(tmp)
+        if is_out_of_space(exc):
+            # 写不进去不是抖动：重试不会让磁盘多出空间。翻成 OutOfSpaceError，
+            # 网关边界据此回 507 disk_full（而不是一句无码的纯文本 500）。
+            # 计数不在这里做：`common` 是叶子层，不能依赖 telemetry（R5 分层
+            # 守门）——写它的调用方（如 store）在自己那一层计。
+            raise OutOfSpaceError.from_os_error(exc, path) from exc
+        # 其余 OSError（EACCES / EIO / ENOTDIR…）原样抛出：它们是别的问题，
+        # 不该被误报成磁盘满。
+        raise
     except BaseException:
         _discard_tmp(tmp)
         raise

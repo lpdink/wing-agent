@@ -30,7 +30,12 @@ from collections.abc import Collection, Set
 from time import perf_counter
 from typing import Any, BinaryIO, Generator, Iterator
 
-from wing.common.fs import atomic_write_bytes, atomic_write_json
+from wing.common.fs import (
+    OutOfSpaceError,
+    atomic_write_bytes,
+    atomic_write_json,
+    is_out_of_space,
+)
 from wing.common.logger import log
 from wing.common.utils import is_valid_session_id, validate_session_id
 from wing.store.base import HistoryWriteUncertain, MessageLog, SessionStore
@@ -70,6 +75,21 @@ def _is_same_entry(candidate: Path, target: Path) -> bool:
         return os.path.samefile(candidate, target)
     except OSError:
         return False
+
+
+@contextmanager
+def _count_no_space() -> Generator[None, None, None]:
+    """store 的写路径：写不进去（磁盘满 / 配额用尽）计一次，异常原样抛出。
+
+    计数住在 store 这一层而不是 ``wing.common.fs``：``common`` 是叶子层，不能
+    依赖 telemetry（R5 分层守门）。``FileMessageLog.append`` 不走原子写，在它
+    自己的翻译点计同一个 kind。
+    """
+    try:
+        yield
+    except OutOfSpaceError:
+        record_error("store", "no_space")
+        raise
 
 
 class _HistoryTails:
@@ -192,7 +212,7 @@ class FileMessageLog(MessageLog):
                     f.write(b"\n")
                 f.flush()
                 os.fsync(f.fileno())
-            except OSError:
+            except OSError as exc:
                 try:
                     self._restore_tail(f, start)
                 except OSError as rollback_error:
@@ -203,6 +223,19 @@ class FileMessageLog(MessageLog):
                     ) from rollback_error
                 with self._tails.lock:
                     self._tails.offsets.pop(self._path)
+                if is_out_of_space(exc):
+                    # 写不进去（磁盘满 / 配额用尽）：回滚已经成功，盘上没有半批
+                    # 记录，失败面该说「写不进去」而不是可重试的瞬时错误——翻成
+                    # OutOfSpaceError 让网关回 507 disk_full（`_write_atomically`
+                    # 那处是同一个翻译）。
+                    record_error("store", "no_space")
+                    raise OutOfSpaceError.from_os_error(
+                        exc, self._path / self._HISTORY
+                    ) from exc
+                # 其余 OSError 原样抛出：瞬时 I/O 失败不该被误报成写满。
+                # `HistoryWriteUncertain`（回滚也失败时从上一个 except 抛出）不在
+                # 此列：它是"写入结果未知"的独立结论，errno 是 None，天然不参与
+                # 这里的翻译——别把 `except OSError` 见到的 OSError 都翻掉。
                 raise
             with self._tails.lock:
                 self._tails.offsets.pop(self._path)
@@ -242,7 +275,8 @@ class FileMessageLog(MessageLog):
             record_error("store", "sealed_drop")
             log.warning(f"Message log sealed ('{self._path.name}'), dropping write_aux")
             return
-        atomic_write_json(self._aux_path(key), data)
+        with _count_no_space():
+            atomic_write_json(self._aux_path(key), data)
 
     def delete_aux(self, key: str) -> None:
         if self._sealed:
@@ -333,7 +367,8 @@ class FileSessionStore(SessionStore):
         # 静默跳过会让删除在下次读取时"复活"）。
         if not data and not path.exists():
             return
-        atomic_write_json(path, data)
+        with _count_no_space():
+            atomic_write_json(path, data)
 
     # ── log ───────────────────────────────────
 
@@ -365,7 +400,8 @@ class FileSessionStore(SessionStore):
         if path.exists():
             return
         validate_media_content(media_id, data)
-        atomic_write_bytes(path, data)
+        with _count_no_space():
+            atomic_write_bytes(path, data)
 
     def read_media(self, session_id: str, media_id: str) -> bytes | None:
         """读取该会话的媒体字节（缺对象返回 None）。"""
@@ -463,7 +499,8 @@ class FileSessionStore(SessionStore):
                     index += 1
                     continue
                 path = directory / candidate
-                atomic_write_bytes(path, data)
+                with _count_no_space():
+                    atomic_write_bytes(path, data)
                 written = self._on_disk_file_name(directory, candidate) or candidate
                 return FileRef(
                     name=written,
@@ -821,7 +858,8 @@ class FileSessionStore(SessionStore):
         payload = {"sessions": [e.model_dump(exclude_none=True) for e in entries]}
         try:
             self._archive_index_path().parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(self._archive_index_path(), payload)
+            with _count_no_space():
+                atomic_write_json(self._archive_index_path(), payload)
         except OSError as e:
             log.warning(f"Failed to write archive index: {e}")
 

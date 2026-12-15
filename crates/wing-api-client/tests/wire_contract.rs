@@ -16,14 +16,18 @@
 //! field Python sends (e.g. `last_turn_end`); the round-trip turns any
 //! missing / extra / renamed / retyped field into a red test.
 
+use wing_api_client::ApiClientError;
 use wing_api_client::models::{
-    AsideRequest, AsideResponse, SessionListResponse, SessionListSnapshot,
+    AsideRequest, AsideResponse, ErrorResponse, SessionListResponse, SessionListSnapshot,
 };
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
 
 /// `POST /api/session/aside` 的真实 200 响应体（同一个生成器，同一份 freshness 门禁）。
 const ASIDE_WIRE: &str = include_str!("fixtures/aside_response_wire.json");
+
+/// 写满磁盘的 507 错误体（`error="disk_full"`）——错误面第一次进跨语言门禁。
+const ERROR_WIRE: &str = include_str!("fixtures/error_response_wire.json");
 
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
@@ -165,4 +169,60 @@ fn aside_request_omits_or_carries_the_request_id() {
     let json = wire(&carried);
     assert_eq!(json["request_id"], "req-contract-aside-1");
     assert_eq!(json["session_id"], "s1");
+}
+
+// ── 错误面：507 `error="disk_full"` ────────────────────────────────────────
+
+fn error_payload() -> String {
+    let fixture: serde_json::Value = serde_json::from_str(ERROR_WIRE).unwrap();
+    fixture["error_response"].as_str().unwrap().to_string()
+}
+
+/// 写满磁盘的 507 错误体：`ErrorResponse.error` 是字符串，`disk_full` 必须能原样
+/// 回读成 `is_disk_full()`。
+///
+/// 这条门禁钉的是事故里缺的那一半：那次写满磁盘回的是**纯文本** `500 Internal
+/// Server Error`——`extract_api_error` 的 `serde_json::from_str` 解析失败，`body`
+/// 退化成 `None`，客户端一个判据都没有。现在错误体是结构化的，`detail` 里是失败的
+/// **目标**路径（不是 tmp 名）与 OS 文案。
+#[test]
+fn disk_full_error_body_decodes_into_the_structured_mirror() {
+    let raw = error_payload();
+    let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let body: ErrorResponse = serde_json::from_str(&raw).unwrap();
+
+    assert_eq!(body.error, "disk_full");
+    let detail = body.detail.as_deref().unwrap();
+    // 目标路径 + OS 文案都在（detail 是人话，不是一句无信息量的 "Internal Server Error"）。
+    assert!(
+        detail.contains("metadata.json") && detail.contains("No space left on device"),
+        "detail must name the target path and the OS reason, got {detail:?}"
+    );
+    // Python 侧 `exclude_none=True`：这两个键缺席 → None（不是空串）。
+    assert!(body.session_id.is_none());
+    assert!(body.uuid.is_none());
+    // 线上真是这两个键（多一个字段就会在这里显形；serde_json 的 Map 按 key 排序）。
+    let mut keys: Vec<&str> = original
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["detail", "error"]);
+
+    // 客户端判据：507 + error=disk_full（状态码与码双判据，不嗅探 detail 文案）。
+    let err = ApiClientError::Api {
+        status: 507,
+        detail: detail.to_string(),
+        body: Some(body),
+    };
+    assert!(err.is_disk_full(), "{err:?}");
+    // 互补的一侧：同一个 body 挂在别的状态码上不算。
+    let wrong_status = ApiClientError::Api {
+        status: 500,
+        detail: "disk_full".to_string(),
+        body: None,
+    };
+    assert!(!wrong_status.is_disk_full());
 }
