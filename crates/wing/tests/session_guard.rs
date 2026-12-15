@@ -52,6 +52,7 @@ const APP_FILE: &str = "app/mod.rs";
 /// 向导与 CLI 分发所在文件。
 const CMD_FILE: &str = "cmd/mod.rs";
 
+/// 必须留在生产树中、且后续规则需要读取正文的文件。
 const PRODUCTION_ANCHORS: &[&str] = &[SESSION_FILE, APP_FILE, CMD_FILE];
 
 /// 一个**测试专用**文件的样本（`app/mod.rs` 的 `#[cfg(test)] mod tests;` 拥有整个目录）：
@@ -79,10 +80,12 @@ const IMAGE_DETECT_CALL: &str = "ImageSupport::detect(";
 const PASTE_EVENTS_BYTES: &str = r"\x1b[?5522h";
 
 struct ProductionScan {
-    sources: Vec<Source>,
+    anchor_sources: Vec<Source>,
     hits: BatchHits<'static>,
 }
 
+/// 以首访时的生产树为快照，测试进程内源码须保持稳定。
+/// 首访会预扫所有登记词，即使只筛选依赖锚点正文的测试。
 fn production_scan() -> &'static ProductionScan {
     // 锚点检查 panic 后，下一条测试仍能报出缺失文件。
     static SCAN: OnceLock<ProductionScan> = OnceLock::new();
@@ -101,7 +104,10 @@ fn production_scan() -> &'static ProductionScan {
         ];
         let hits = BatchHits::new(&sources, needles, WHOLE_WORD);
         sources.retain(|source| PRODUCTION_ANCHORS.contains(&source.path.as_str()));
-        ProductionScan { sources, hits }
+        ProductionScan {
+            anchor_sources: sources,
+            hits,
+        }
     })
 }
 
@@ -176,7 +182,7 @@ fn the_splice_is_installed_once_by_begin_tui_session() {
     );
     let (path, hit) = &installs[0];
     assert_eq!(path, SESSION_FILE, "安装点必须在 {SESSION_FILE}");
-    let source = production_of(SESSION_FILE);
+    let source = anchor_text(SESSION_FILE);
     assert_eq!(
         enclosing_fn(source, hit.line).as_deref(),
         Some("begin_tui_session"),
@@ -219,7 +225,7 @@ fn the_background_probe_stays_between_raw_mode_and_the_splice() {
     );
     let (path, hit) = &probes[0];
     assert_eq!(path, SESSION_FILE, "探测点必须在 {SESSION_FILE}");
-    let source = production_of(SESSION_FILE);
+    let source = anchor_text(SESSION_FILE);
     assert_eq!(
         enclosing_fn(source, hit.line).as_deref(),
         Some("begin_tui_session"),
@@ -255,7 +261,7 @@ fn the_splice_is_restored_once_by_end_tui_session() {
     );
     let (path, hit) = &restores[0];
     assert_eq!(path, SESSION_FILE, "拆解点必须在 {SESSION_FILE}");
-    let source = production_of(SESSION_FILE);
+    let source = anchor_text(SESSION_FILE);
     assert_eq!(
         enclosing_fn(source, hit.line).as_deref(),
         Some("end_tui_session"),
@@ -276,7 +282,7 @@ fn the_splice_is_restored_once_by_end_tui_session() {
 /// 规则 3：段级屏恢复 `restore_terminal` 永远不碰会话。
 #[test]
 fn restore_terminal_never_touches_the_session() {
-    let source = production_of(SESSION_FILE);
+    let source = anchor_text(SESSION_FILE);
     let body = function_body(source, "restore_terminal");
     for needle in ["stdin_proxy::install", "stdin_proxy::restore"] {
         assert!(
@@ -309,7 +315,7 @@ fn the_image_probe_precedes_the_event_stream() {
     );
     let (path, hit) = &detects[0];
     assert_eq!(path, APP_FILE, "探测点必须在 {APP_FILE}");
-    let app = production_of(APP_FILE);
+    let app = anchor_text(APP_FILE);
     assert_eq!(
         enclosing_fn(app, hit.line).as_deref(),
         Some("run_app"),
@@ -326,13 +332,13 @@ fn the_image_probe_precedes_the_event_stream() {
     );
 }
 
-/// 某文件的生产正文（找不到即 panic：门禁不得空转）。
-fn production_of(path: &str) -> &'static str {
+/// 读取已登记锚点的生产正文。
+fn anchor_text(path: &str) -> &'static str {
     production_scan()
-        .sources
+        .anchor_sources
         .iter()
         .find(|source| source.path == path)
-        .unwrap_or_else(|| panic!("门禁没有扫到 {path}"))
+        .unwrap_or_else(|| panic!("未缓存 {path} 的正文，已登记的生产锚点：{PRODUCTION_ANCHORS:?}"))
         .text
         .as_str()
 }
@@ -358,7 +364,7 @@ fn the_probe_settles_before_the_first_poll_of_each_segment() {
     );
 
     // 主 TUI：位于 `run_app`，且在 `spawn_event_stream()` 之前。
-    let app = production_of(APP_FILE);
+    let app = anchor_text(APP_FILE);
     let (path, hit) = settles
         .iter()
         .find(|(path, _)| path == APP_FILE)
@@ -380,7 +386,7 @@ fn the_probe_settles_before_the_first_poll_of_each_segment() {
     );
 
     // 向导：位于 `run_tui`，且在 `run_setup_tui(`（向导的第一次 poll）之前。
-    let cmd = production_of(CMD_FILE);
+    let cmd = anchor_text(CMD_FILE);
     let (path, hit) = settles
         .iter()
         .find(|(path, _)| path == CMD_FILE)
@@ -405,7 +411,7 @@ fn the_probe_settles_before_the_first_poll_of_each_segment() {
 /// 规则 5：mode 5522 与协议机都门控在探针 verdict 上，且 `?5522h` 全生产只有一处。
 #[test]
 fn the_paste_channel_starts_only_after_a_positive_probe() {
-    let source = production_of(SESSION_FILE);
+    let source = anchor_text(SESSION_FILE);
     let body = function_body(source, "spawn_event_stream");
 
     let verdict = live_hits(&body, VERDICT_READ);

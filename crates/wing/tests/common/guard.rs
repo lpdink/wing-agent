@@ -273,7 +273,7 @@ pub struct BatchHits<'a> {
 }
 
 impl<'a> BatchHits<'a> {
-    /// 搜索词遵循 [`Scanner::hits`] 的约定。
+    /// 搜索词遵循 [`Scanner::hits`] 的约定，整批查询共用一个 `whole_word` 口径。
     pub fn new(
         sources: &[Source],
         needles: impl IntoIterator<Item = &'a str>,

@@ -61,6 +61,7 @@ fn hits(text: &str, needle: &str) -> Vec<Hit> {
 
 /// 全生产树（生产文件的生产正文）里的命中，附文件路径。
 fn hits_in_sources(needle: &str) -> &'static [(String, Hit)] {
+    // 批量命中缓存的是首访时的生产源码快照，测试进程内源码须保持稳定。
     static HITS: OnceLock<BatchHits<'static>> = OnceLock::new();
     HITS.get_or_init(|| {
         let sources = production_sources(&[APP_FILE], &[TEST_FILE]);
@@ -130,6 +131,7 @@ mod tests {
     assert_eq!(hits(text, "BlockKind::Permission").len(), 1);
 }
 
+// 批量扫描器的契约自检在这一套门禁运行一次。
 #[test]
 fn batch_matches_single_queries_in_source_order() {
     let sources = [
