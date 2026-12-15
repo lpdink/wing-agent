@@ -28,7 +28,7 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``_flush`` 的分批 / ``sub.visible`` 过滤 / archive 脏标记消费等**合并语义**由
 ``test_gateway_session_list.py`` 覆盖，不在本门禁内。
 
-四份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
+五份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
 ``aside_response_wire.json``（``POST /api/session/aside`` 的 200 响应体，**每个字段都
 是非默认值**——那个镜像除 ``request_id`` 外全带 ``#[serde(default)]``，全默认样本挡不住
 "Python 改名 → Rust 静默回默认"）、``session_info_wire.json``（``GET /api/session/info``
@@ -36,13 +36,15 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 / ``last_turn_subtype`` 自 #230 起就在这条响应里，而 Rust 镜像没声明、serde 静默丢掉，
 ``wing wait`` 的 idle 出口因此把 error 会话报成 success：**这条响应体此前不在门禁里**）、
 ``session_status_wire.json``（``GET /api/session/status`` 的 200 响应体，4 个字段全
-非默认值——同一个道理，那是 ``wing wait`` 1 Hz 轮询的解码目标）、``wire_events.jsonl``
-（WS 事件帧：``EVENT_TYPES`` 里的**全部**可广播类型 + 两个列表帧 + 旁路四型，一类型
-至少一帧）。
+非默认值——同一个道理，那是 ``wing wait`` 1 Hz 轮询的解码目标）、
+``session_create_wire.json``（``POST /api/session/create`` 的 200 响应体，**``title``
+非 null**——同一条理由：``CreateSessionResponse.title`` 也带 ``#[serde(default)]``）、
+``wire_events.jsonl``（WS 事件帧：``EVENT_TYPES`` 里的**全部**可广播类型 + 两个列表帧 +
+旁路四型，一类型至少一帧）。
 
 消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
-``/api/session/info`` + 状态响应）与 ``crates/wing/tests/wire_contract.rs``（WS 事件面，
-TUI 真实解码路径）。
+``/api/session/info`` + 状态响应 + 创建响应）与 ``crates/wing/tests/wire_contract.rs``
+（WS 事件面，TUI 真实解码路径）。
 重新生成：``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
 
 确定性：时间 / uuid / request_id 全用固定字面量；宿主时区钉 UTC——
@@ -158,10 +160,17 @@ ASIDE_FIXTURE = (
 INFO_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_info_wire.json"
 )
-EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
 STATUS_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_status_wire.json"
 )
+CREATE_FIXTURE = (
+    REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_create_wire.json"
+)
+EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
+
+#: 创建即带名用的标题。ASCII：本文件的值全 ASCII（规避 ensure_ascii 差异），
+#: 但**非 null**——镜像的 `title` 带 `#[serde(default)]`，全 null 样本挡不住改名。
+_CREATE_TITLE = "p-46 proposal title"
 
 
 @contextmanager
@@ -990,6 +999,40 @@ def session_status_payload() -> dict[str, str]:
     return {"status_response": resp.content.decode()}
 
 
+def _create_route_client() -> TestClient:
+    """只替身 `runtime.create_session` 的最小 app——`/api/session/create` 走**真路由**的
+    `response_model` 渲染链（路由级 exclude_* / by_alias 漂移会改 body）。"""
+    session = SimpleNamespace(
+        session_id=_SESSION,
+        template_name="default",
+        session_workspace="/tmp/contract-ws",
+        parent_session_id=None,
+        session_name=_CREATE_TITLE,
+        store=SimpleNamespace(name="file"),
+    )
+    server = SimpleNamespace(
+        runtime=SimpleNamespace(create_session=lambda **kwargs: session),
+    )
+    app = FastAPI()
+    app.state.server = server
+    app.include_router(session_router)
+    return TestClient(app)
+
+
+def create_response_payload() -> dict[str, str]:
+    """`POST /api/session/create` 的 200 响应体（真路由真实序列化）。
+
+    `title` **必须是非 null 样本**：那个镜像带 `#[serde(default)]`，Python 侧改名 /
+    改类型会让 Rust 静默落回 `None`（"网关没记录标题"）而测试全绿。响应里没有时间戳
+    之类的非确定字段（`CreateSessionResponse` 只有 id / 模板 / workspace / backend /
+    父 id / 标题），所以这份样本逐字节确定。
+    """
+    client = _create_route_client()
+    created = client.post("/api/session/create", json={"title": _CREATE_TITLE})
+    assert created.status_code == 200, created.text
+    return {"create_response": created.content.decode()}
+
+
 def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
@@ -1012,6 +1055,7 @@ def test_fixtures_match_real_serialization() -> None:
         ASIDE_FIXTURE: _render(aside_response_payload()),
         INFO_FIXTURE: _render(session_info_payloads()),
         STATUS_FIXTURE: _render(session_status_payload()),
+        CREATE_FIXTURE: _render(create_response_payload()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
     }
     for path, content in expected.items():
@@ -1096,6 +1140,18 @@ def test_session_status_wire_shape_is_the_four_light_fields() -> None:
     assert body["last_turn_subtype"] == "error_during_execution"
     assert body["last_turn_end"] == _TURN_END_ISO
     _assert_naive(body["last_turn_end"], "SessionStatusResponse.last_turn_end")
+
+
+def test_create_response_carries_a_non_null_title() -> None:
+    """值形态纪律：创建响应的 ``title`` 必须是**非 null** 样本。
+
+    那个镜像带 ``#[serde(default)]``：恒 null 的样本挡不住"Python 改名 / 改类型 →
+    Rust 静默回落 None"，而 None 在调用方眼里正是"网关没记录标题"。
+    """
+    body = json.loads(create_response_payload()["create_response"])
+    assert body["title"] == _CREATE_TITLE, body
+    assert body["session_id"] == _SESSION
+    assert body["backend"] == "file"
 
 
 def test_aside_frames_match_the_frozen_wire_shape() -> None:
@@ -1270,9 +1326,11 @@ if __name__ == "__main__":
         ASIDE_FIXTURE.write_text(_render(aside_response_payload()))
         INFO_FIXTURE.write_text(_render(session_info_payloads()))
         STATUS_FIXTURE.write_text(_render(session_status_payload()))
+        CREATE_FIXTURE.write_text(_render(create_response_payload()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
     print(f"wrote {API_FIXTURE}")
     print(f"wrote {ASIDE_FIXTURE}")
     print(f"wrote {INFO_FIXTURE}")
     print(f"wrote {STATUS_FIXTURE}")
+    print(f"wrote {CREATE_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")

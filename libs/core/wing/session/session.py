@@ -979,13 +979,22 @@ class Session:
         tags: TagMutation,
         agent_override: AgentOverride | None,
         thinking: bool | None,
+        title: str | None,
     ) -> SessionCreation:
-        """在注册前执行创建 hook，原子保存参数与 hook 写入的元数据。"""
+        """在注册前执行创建 hook，原子保存参数与 hook 写入的元数据。
+
+        ``title`` 是**创建即带名**（``POST /api/session/create`` 的 ``title``）：
+        与血缘 / 标签同一次 ``_save_metadata()`` 落盘，因此不会出现"会话已经能被
+        ``wing ps`` 看见、名字还是首条消息切片"的窗口。写在 ``before_session_start``
+        **之前**——hook 因此看得到标题，并可用常规 setter（:meth:`set_title`）覆盖。
+        """
         if self._initializing_metadata or self.on_list_change is not None:
             raise RuntimeError("session creation is already in progress or registered")
         self._initializing_metadata = True
         try:
             self._metadata.parent_session_id = parent_session_id
+            if title is not None:
+                self._metadata.session_name = title
             self._metadata.tags = tags.tags or None
             self._metadata.tag_meta = tags.tag_meta or None
             if agent_override is not None:

@@ -52,6 +52,15 @@ class CreateSessionRequest(BaseModel):
         default=None,
         description="创建即打标（校验语义同 /api/session/tag；非法 400）",
     )
+    title: str | None = Field(
+        default=None,
+        description=(
+            "创建即带名（写进 session_name，与 tags 同一条'出生即带'语义——"
+            "没有'会话已可见但名字还是首条消息切片'的窗口）。"
+            "空串 / 纯空白 → 400（写进空串会永久挡住自动标题）；"
+            "**收养路径忽略它**（既有会话的名字是事实，改名走 /api/session/update）。"
+        ),
+    )
     session_id: str | None = Field(
         default=None,
         description=(
@@ -297,6 +306,15 @@ class CreateSessionResponse(BaseModel):
             "None = 该会话无父（根会话），调用方据此对账请求是否"
             "被记录。收养路径请求里的 parent 被忽略（resume 语义），这里反映的是"
             "**既有记录**。"
+        ),
+    )
+    title: str | None = Field(
+        default=None,
+        description=(
+            "**读回的**会话标题（不是请求值的回声）：创建后 ``session_name`` 的实际"
+            "值，None = 该会话此刻没有名字（等首条用户消息自动命名）。"
+            "调用方据此对账请求是否被记录——老网关对未知请求字段是 ``extra='ignore'``，"
+            "会把 title 静默吞掉，读回就成了那只眼。收养路径这里是**既有记录**的名字。"
         ),
     )
 

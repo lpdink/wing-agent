@@ -40,6 +40,8 @@ def mock_runtime():
     mock_session.template_name = "default"
     mock_session.session_workspace = "/tmp"
     mock_session.parent_session_id = None
+    # 响应里读回的是 session_name（不是请求值的回声）。
+    mock_session.session_name = None
     mock_session.store.name = "file"
     runtime.create_session.return_value = mock_session
 
@@ -158,6 +160,7 @@ class TestSessionCreate:
             session_id=None,
             parent_session_id=None,
             thinking=None,
+            title=None,
         )
 
     def test_create_with_template(self, client: TestClient, mock_runtime):
@@ -176,6 +179,7 @@ class TestSessionCreate:
             session_id=None,
             parent_session_id=None,
             thinking=None,
+            title=None,
         )
 
     def test_create_template_not_found(self, client: TestClient, mock_runtime):
@@ -197,6 +201,7 @@ class TestSessionCreate:
             session_id=None,
             parent_session_id=None,
             thinking=None,
+            title=None,
         )
 
     def test_create_unknown_backend_returns_400(self, client: TestClient, mock_runtime):
@@ -223,6 +228,7 @@ class TestSessionCreate:
             session_id=None,
             parent_session_id=None,
             thinking=None,
+            title=None,
         )
 
         mock_runtime.create_session.side_effect = ValueError("invalid tag: 'bad tag'")
@@ -246,6 +252,7 @@ class TestSessionCreate:
             session_id="3f2b9d1e-6c1a-4f2b-9d3e-1a2b3c4d5e6f",
             parent_session_id=None,
             thinking=None,
+            title=None,
         )
 
     def test_create_invalid_session_id_is_400(self, client: TestClient, mock_runtime):
@@ -271,8 +278,45 @@ class TestSessionCreate:
             session_id=None,
             parent_session_id="root-1",
             thinking=None,
+            title=None,
         )
         assert resp.json()["parent_session_id"] == "root-1"
+
+    def test_create_with_title(self, client: TestClient, mock_runtime):
+        """title 透传（创建即带名）；响应是**读回**该记录，不是请求值的回声。"""
+        mock_runtime.create_session.return_value.session_name = "p-46 提案"
+        resp = client.post("/api/session/create", json={"title": "p-46 提案"})
+        assert resp.status_code == 200
+        mock_runtime.create_session.assert_called_once_with(
+            template_name=None,
+            workspace=None,
+            agent_override=None,
+            backend=None,
+            tags=None,
+            session_id=None,
+            parent_session_id=None,
+            thinking=None,
+            title="p-46 提案",
+        )
+        assert resp.json()["title"] == "p-46 提案"
+
+        # 收养路径：请求的 title 被忽略，读回的是既有记录的名字（这里模拟成另一个值）。
+        mock_runtime.create_session.return_value.session_name = "existing name"
+        resp = client.post(
+            "/api/session/create",
+            json={"session_id": "abc", "title": "ignored"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["title"] == "existing name"
+
+    def test_create_blank_title_is_400(self, client: TestClient, mock_runtime):
+        """空标题由 runtime raise ValueError → 400（路由不自己判）。"""
+        mock_runtime.create_session.side_effect = ValueError(
+            "session title must not be blank"
+        )
+        resp = client.post("/api/session/create", json={"title": "  "})
+        assert resp.status_code == 400
+        assert "must not be blank" in resp.json()["detail"]
 
     def test_create_invalid_parent_session_id_is_400(
         self, client: TestClient, mock_runtime

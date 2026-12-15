@@ -294,6 +294,7 @@ class SessionManager:
         parent_session_id: str | None = None,
         *,
         thinking: bool | None = None,
+        title: str | None = None,
     ) -> Session:
         """创建（或按 id 收养）session。
 
@@ -320,10 +321,12 @@ class SessionManager:
             session_id: 指定 session id（create-or-adopt）；None = 自生成
             parent_session_id: 创建者会话 id（血缘）；None = 根会话（用户直接创建）
             thinking: 新会话的显式 thinking 覆盖（None 跟随 provider）
+            title: 创建即带名（落 ``session_name``，仅新会话生效）。空串 / 纯空白
+                是请求错（写进空串会永久挡住自动标题）；收养路径忽略并记 warning
 
         Raises:
             ValueError: session_id / parent_session_id 不合规（含自指）/ 模板不存在 /
-                backend 未知 / 标签非法
+                backend 未知 / 标签非法 / 标题为空或不可编码为 UTF-8
         """
         # 闸门先于一切：不合规的 id 不得触达任何 store（防路径穿越），也必须
         # 在任何写盘之前失败——否则一个失败的 create 会在磁盘上留下半份
@@ -339,6 +342,13 @@ class SessionManager:
                     "parent session id must differ from session id "
                     f"(self-reference: {session_id!r})"
                 )
+        # 标题同属纯校验（先校验、后收养）：空 / 纯空白的标题在任何路径上都是
+        # 请求错——写进空串会永久挡住自动标题（`session_name is not None` 的
+        # 守卫），而且"id 已存在"不该把它吞成 200。
+        if title is not None:
+            require_utf8(title, field="session title")
+            if not title.strip():
+                raise InvalidInputError("session title must not be blank")
         if tags is not None:
             tags = tuple(tags)
         if session_id is not None:
@@ -347,6 +357,7 @@ class SessionManager:
                 agent_override=agent_override,
                 tags=tags,
                 parent_session_id=parent_session_id,
+                title=title,
             )
             if adopted is not None:
                 return adopted
@@ -390,6 +401,7 @@ class SessionManager:
                 agent_override=agent_override,
                 tags=tags,
                 parent_session_id=parent_session_id,
+                title=title,
             )
             if adopted is not None:
                 return adopted
@@ -411,6 +423,7 @@ class SessionManager:
                 tags=initial_tags,
                 agent_override=agent_override,
                 thinking=thinking,
+                title=title,
             )
         except BaseException:
             session.detach()
@@ -630,6 +643,7 @@ class SessionManager:
         agent_override: AgentOverride | None,
         tags: Iterable[str] | None,
         parent_session_id: str | None,
+        title: str | None,
     ) -> Session | None:
         """create-or-adopt 的「已存在」分支：收养既有会话。
 
@@ -637,6 +651,8 @@ class SessionManager:
         - 模板 / workspace 来自 metadata（"创建"参数对既有会话无意义）；
         - `agent_override` 走 resume 子集（model_id/effort/tools）；
         - `tags` 按 add 语义并入（幂等；非法标签在此 ValueError，零写盘）；
+        - `title` / `parent_session_id` 被忽略并记 warning（名字 / 血缘都是创建时
+          写一次的事实；改名走 `wing update --title`）；
         - **不触发 `before_session_start`**：session id 未变，这是"恢复既有
           会话"而非"创建新会话"（该 hook 的语义边界就是"新 session id"）。
 
@@ -662,6 +678,12 @@ class SessionManager:
             log.warning(
                 f"Session {session.session_id}: create-or-adopt ignores parent session "
                 f"id {parent_session_id!r} (lineage is written once, at creation)"
+            )
+        if title is not None:
+            log.warning(
+                f"Session {session.session_id}: create-or-adopt ignores title "
+                f"{title!r} (name is written once, at creation; rename it with "
+                f"`wing update <sid> --title`)"
             )
         log.info(f"Session adopted: {session.session_id} (create-or-adopt)")
         return session

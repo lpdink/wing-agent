@@ -367,6 +367,7 @@ class WingRuntime:
         parent_session_id: str | None = None,
         *,
         thinking: bool | None = None,
+        title: str | None = None,
     ) -> Session:
         """创建（或按 id 收养）session。
 
@@ -378,10 +379,12 @@ class WingRuntime:
             parent_session_id: 创建者会话 id（血缘；None = 根会话）。只做格式
                 卫生、不校验存在性；收养路径忽略它。
             thinking: 新会话的显式 thinking 覆盖（None 跟随 provider）。
+            title: 创建即带名（落 ``session_name``）；空 / 纯空白是请求错 400，
+                收养路径忽略它。
 
         Raises:
             ValueError: session_id / parent_session_id 不合规（含自指）/
-                模板不存在 / backend 未知 / 标签非法
+                模板不存在 / backend 未知 / 标签非法 / 标题为空或非 UTF-8
         """
         return self.sm.create_session(
             template_name=template_name,
@@ -392,6 +395,7 @@ class WingRuntime:
             session_id=session_id,
             parent_session_id=parent_session_id,
             thinking=thinking,
+            title=title,
         )
 
     def resume_session(
