@@ -47,12 +47,8 @@ def max_fds() -> int | None:
         return None
 
 
-#: 网关给进程自己的 fd 地板。依据见 ``scripts/capacity/proc.py`` 的 ``nofile_target``
-#: （每会话 4 个 fd + 256 固定余量）：默认容量梯级顶端（100 会话）要 656，
-#: 2000 会话档要 8256 —— 16384 一次盖住。
-#:
-#: 它同时是**上限**：真出现 >16384 个并发 fd 的场景（``nofile_target`` 本身没有上限）
-#: 会撞回 EMFILE —— 那时抬这个常量，现场的线索是启动那行 INFO 里的 ``floor=``。
+#: 网关 fd 地板（scripts/capacity/proc.py 的 nofile_target：100 会话 656 / 2000 会话 8256）；也是上限——
+#: >16384 并发 fd 会 EMFILE，那时抬它；现场线索是启动 INFO 里的 ``floor=``。
 NOFILE_FLOOR = 16384
 
 
