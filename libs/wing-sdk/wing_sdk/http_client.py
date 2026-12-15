@@ -200,9 +200,12 @@ class GatewayClient:
         *,
         timeout: float | None = None,
     ) -> dict:
-        resp = await self._client.post(
-            path, json=body, headers=headers, timeout=timeout
-        )
+        # 只有调用方真的给了预算（如 compact 的 COMPACT_TIMEOUT）才覆盖 client 默认：
+        # 把 `timeout=None` 显式传给 httpx 不是「用默认」而是「关掉全部超时」。
+        extra: dict[str, Any] = {}
+        if timeout is not None:
+            extra["timeout"] = timeout
+        resp = await self._client.post(path, json=body, headers=headers, **extra)
         resp.raise_for_status()
         return resp.json()
 
