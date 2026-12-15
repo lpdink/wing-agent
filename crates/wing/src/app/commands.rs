@@ -1078,7 +1078,7 @@ fn find_in_transcript(app: &mut App, text: &str) -> bool {
     {
         index
     } else {
-        app.chat.push(ChatCell::SystemMessage(notice_text));
+        app.chat.push(ChatCell::SystemMessage(notice_text.clone()));
         app.chat.len().saturating_sub(1)
     };
     if let Some(state) = app.find.as_mut() {
@@ -1097,6 +1097,9 @@ fn find_in_transcript(app: &mut App, text: &str) -> bool {
     };
     let viewport_h = app.chat.geometry().area.height as usize;
     app.chat.scroll_to(top, viewport_h);
+    // 通知格在 transcript 末尾 —— 跳到老命中时它在屏幕外。同一条文案再走一个 toast：
+    // 除了滚动本身，「第几条 / 共几条 + 片段」得当场看得见。
+    app.show_toast(Toast::info(notice_text, std::time::Duration::from_secs(3)));
     true
 }
 

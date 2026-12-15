@@ -2240,6 +2240,11 @@ fn find_walks_the_hits_backwards_and_wraps() {
     );
     // `5/5`：分子是这一条命中在**升序** hits 里的 1 基位置 —— 最新那条排第 5。
     assert_eq!(find_notices(&app), ["Find 5/5 · #31 system · zebra at 30"]);
+    // 通知格在末尾、跳到老命中时在屏幕外：同一条文案也走 toast，当场看得见。
+    assert_eq!(
+        app.toast.as_ref().map(|toast| toast.message.as_str()),
+        Some("Find 5/5 · #31 system · zebra at 30")
+    );
 
     // 30 → 20 → 11 → 7 → 3（第一步就是 `p == len - 1`），第 6 次（`p == 0`）回绕到 30。
     let hops = [
