@@ -100,8 +100,14 @@ class GatewayClient:
         content: str,
         tool_call_id: str | None = None,
     ) -> dict:
+        """向 session 投递一条消息。
+
+        ``tool_call_id`` 是「与某个 Ask 等待项配对的定向答复」：不答复请传 ``None``
+        （字段整个不发）。显式给出的 ``""`` 会**原样**发给服务端，由服务端判
+        「没有这个等待项」并拒绝（400）——客户端不改写调用方给出的值。
+        """
         body: dict[str, Any] = {"session_id": session_id, "content": content}
-        if tool_call_id:
+        if tool_call_id is not None:
             body["tool_call_id"] = tool_call_id
         return await self._post("/api/session/send", body)
 

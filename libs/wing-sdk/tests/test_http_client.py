@@ -193,6 +193,19 @@ async def test_send_message_with_tool_call_id(client: GatewayClient):
     }
 
 
+async def test_send_message_with_empty_tool_call_id_keeps_the_field(
+    client: GatewayClient,
+):
+    # 显式给出的空串也是「显式值」：原样送到服务端，由服务端判「没有这个等待项」
+    # 并拒绝（400）。客户端吞掉它等于把一次定向答复悄悄改写成一句新话。
+    await client.send_message("S-1", "yes", tool_call_id="")
+    assert _calls(client)[0]["json"] == {
+        "session_id": "S-1",
+        "content": "yes",
+        "tool_call_id": "",
+    }
+
+
 async def test_interrupt_and_compact(client: GatewayClient):
     await client.interrupt_session("S-1")
     await client.compact_session("S-1")
