@@ -5,9 +5,19 @@
 //! started yet" from "task already finished" — if it's idle, it's done.
 //!
 //! Uses a hybrid approach: subscribes to session events via WebSocket
-//! for fast TurnResult notification, and polls HTTP `/api/session/info`
+//! for fast TurnResult notification, and polls HTTP `/api/session/status`
 //! every 1 second as a safety net (prevents starvation if the WS event
 //! is missed due to subscription timing).
+//!
+//! The poll asks the **lightweight** endpoint: it only ever reads `status`,
+//! and `/api/session/info` rebuilds the whole 45-field snapshot (system
+//! prompt, skills, context stats, ~8 KB) per call — at 1 Hz per pending
+//! session that was ~94% of the gateway's HTTP requests. Both endpoints share
+//! `require_session`, so the error surface (404 / `session_archived`) is the
+//! same. A gateway that predates `/api/session/status` answers 404 to the
+//! initial check below, which reports it as that session's failure (no retry
+//! loop) — there is no fallback to `/api/session/info`; 0.x does not carry
+//! compatibility branches for mismatched versions.
 //!
 //! # Example (orchestrator pattern)
 //!
@@ -105,14 +115,14 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
 
     // 6. Check initial status — "wait for idle" means idle/inactive → done now.
     for sid in session_ids {
-        match http.get_session_info(sid).await {
-            Ok(info) => {
-                if is_idle(&info.status) {
+        match http.get_session_status(sid).await {
+            Ok(st) => {
+                if is_idle(&st.status) {
                     // Already idle — fetch result and mark done.
                     let (result_text, num_messages) = fetch_last_result(&http, sid).await;
                     results.push(SessionResult {
                         session_id: sid.clone(),
-                        status: info.status,
+                        status: st.status,
                         subtype: "success".into(),
                         is_error: false,
                         result: result_text,
@@ -123,13 +133,15 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
             }
             Err(e) => {
                 // Session not found or error — treat as done with error.
-                tracing::warn!("Failed to get info for {sid}: {e}");
+                // (A gateway without `/api/session/status` lands here too: 404 →
+                // one failed result per session, never a poll loop.)
+                tracing::warn!("Failed to get status for {sid}: {e}");
                 results.push(SessionResult {
                     session_id: sid.clone(),
                     status: "unknown".into(),
                     subtype: "error".into(),
                     is_error: true,
-                    result: format!("failed to get session info: {e}"),
+                    result: format!("failed to get session status: {e}"),
                     num_messages: 0,
                 });
                 pending.remove(sid);
@@ -187,18 +199,20 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
 
             // HTTP polling path: safety net (every 1s).
             // "Wait for idle": if status is idle/inactive → done.
+            // Only the lightweight endpoint: this runs once per second per
+            // pending session, and it only ever reads `status`.
             _ = poll_timer.tick() => {
                 let to_check: Vec<String> = pending.iter().cloned().collect();
                 for sid in to_check {
-                    if let Ok(info) = http.get_session_info(&sid).await
-                        && is_idle(&info.status)
+                    if let Ok(st) = http.get_session_status(&sid).await
+                        && is_idle(&st.status)
                     {
                         pending.remove(&sid);
                         let (result_text, num_messages) =
                             fetch_last_result(&http, &sid).await;
                         results.push(SessionResult {
                             session_id: sid,
-                            status: info.status,
+                            status: st.status,
                             subtype: "success".into(),
                             is_error: false,
                             result: result_text,

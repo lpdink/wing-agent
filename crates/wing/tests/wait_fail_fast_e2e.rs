@@ -15,7 +15,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures_util::SinkExt;
 use tokio::net::TcpStream;
@@ -44,12 +44,46 @@ enum Scenario {
     OversizedFrame,
     /// Deliver a normal turn completion.
     TurnResult,
+    /// The very first status probe already answers `idle`: `wing wait` ends off
+    /// its initial check and never waits for a WS outcome.
+    IdleAtStart,
 }
 
 struct WaitGateway {
     scenario: Scenario,
     subscription_answered: AtomicBool,
-    info_sent: Notify,
+    /// Fired once the client has probed the session: the WS outcome is only
+    /// delivered after that, so the two paths cannot race.
+    probed: Notify,
+    /// `GET /api/session/status` calls — the lightweight endpoint the 1 Hz
+    /// safety net polls.
+    status_calls: AtomicUsize,
+    /// `GET /api/session/info` calls — must stay 0. Rebuilding the 45-field
+    /// snapshot per pending session per second is exactly what the lightweight
+    /// endpoint exists to stop.
+    info_calls: AtomicUsize,
+}
+
+/// `?session_id=<id>` on the probe — the client must name the session it asks about.
+fn assert_session_id_query(head: &str) {
+    let (_, query) = request_target(head).split_once('?').unwrap_or_default();
+    let session_ids: Vec<_> = url::form_urlencoded::parse(query.as_bytes())
+        .filter_map(|(key, value)| (key == "session_id").then_some(value))
+        .collect();
+    assert_eq!(session_ids, [SESSION_ID], "{head}");
+}
+
+/// The polling really only hit the lightweight endpoint.
+fn assert_light_probes_only(gateway: &WaitGateway) {
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 1,
+        "`wing wait` must probe /api/session/status"
+    );
+    assert_eq!(
+        gateway.info_calls.load(Ordering::Relaxed),
+        0,
+        "`wing wait` must not poll /api/session/info (the full snapshot)"
+    );
 }
 
 async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
@@ -63,39 +97,53 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
             return;
         }
 
-        let payload = match path {
+        let payload: String = match path {
             "/api/health" => {
-                r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#
+                r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#.to_owned()
             }
             "/api/session/subscribe" => {
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(request["session_id"], SESSION_ID);
                 assert_eq!(header_value(&head, "x-client-id"), Some("fake"));
-                "{}"
+                "{}".to_owned()
             }
-            "/api/session/info" => {
+            "/api/session/status" => {
                 assert!(
                     gateway.subscription_answered.load(Ordering::Relaxed),
-                    "session info arrived before the subscription response"
+                    "the status probe arrived before the subscription response"
                 );
-                let (_, query) = request_target(&head).split_once('?').unwrap_or_default();
-                let session_ids: Vec<_> = url::form_urlencoded::parse(query.as_bytes())
-                    .filter_map(|(key, value)| (key == "session_id").then_some(value))
-                    .collect();
-                assert_eq!(session_ids, [SESSION_ID], "{head}");
-                // The session stays pending until the WS outcome arrives.
-                r#"{"model":"test","api_url":"http://x","tools":[],"total_tokens":0,"context_window_tokens":1,"thinking":false,"reasoning_effort":null,"yolo":false,"session_name":null,"status":"working","context_stats":{"message_count":0,"total_tokens":0}}"#
+                assert_session_id_query(&head);
+                gateway.status_calls.fetch_add(1, Ordering::Relaxed);
+                // Working until the WS outcome arrives — except in `IdleAtStart`,
+                // where the wait is over right here (no `last_turn_*`: the fake
+                // session never closed a turn).
+                let status = match gateway.scenario {
+                    Scenario::IdleAtStart => "idle",
+                    _ => "working",
+                };
+                format!(
+                    r#"{{"session_id":"{SESSION_ID}","status":"{status}","last_turn_end":null,"last_turn_subtype":null}}"#
+                )
             }
-            _ => "{}",
+            // Served on purpose: if `wing wait` ever regresses to the full
+            // snapshot the counter assertion fails fast on the spot instead of
+            // the run parking until the timeout.
+            "/api/session/info" => {
+                gateway.info_calls.fetch_add(1, Ordering::Relaxed);
+                r#"{"model":"test","api_url":"http://x","tools":[],"total_tokens":0,"context_window_tokens":1,"thinking":false,"reasoning_effort":null,"yolo":false,"session_name":null,"status":"working","context_stats":{"message_count":0,"total_tokens":0}}"#.to_owned()
+            }
+            _ => "{}".to_owned(),
         };
-        if send_json(&mut stream, payload).await.is_err() {
+        if send_json(&mut stream, &payload).await.is_err() {
             return;
         }
         match path {
             "/api/session/subscribe" => {
                 gateway.subscription_answered.store(true, Ordering::Relaxed)
             }
-            "/api/session/info" => gateway.info_sent.notify_one(),
+            // Either probe releases the WS outcome: a wrong endpoint then shows
+            // up as a failed counter assertion, not as a hang.
+            "/api/session/status" | "/api/session/info" => gateway.probed.notify_one(),
             _ => {}
         }
     }
@@ -105,13 +153,19 @@ async fn drive_ws(mut ws: WebSocketStream<TcpStream>, gateway: Arc<WaitGateway>)
     if send_connected(&mut ws, "fake").await.is_err() {
         return;
     }
-    gateway.info_sent.notified().await;
+    gateway.probed.notified().await;
 
     let frame = match gateway.scenario {
         Scenario::OversizedFrame => "x".repeat(FRAME_LIMIT + 1),
         Scenario::TurnResult => format!(
             r#"{{"type":"turn_result","subtype":"success","is_error":false,"result":"all good","num_turns":1,"duration_ms":12,"session_id":"{SESSION_ID}","created_at":"2026-01-01T00:00:00+00:00","request_id":"r"}}"#
         ),
+        // Already idle on the first probe: there is no outcome to deliver, the
+        // wait ends off the HTTP arm — just wait for it to hang up.
+        Scenario::IdleAtStart => {
+            wait_for_ws_disconnect(ws).await;
+            return;
+        }
     };
     let _ = ws.send(Message::Text(frame.into())).await;
     wait_for_ws_disconnect(ws).await;
@@ -121,18 +175,21 @@ async fn drive_ws(mut ws: WebSocketStream<TcpStream>, gateway: Arc<WaitGateway>)
 // Test harness
 // ============================================================
 /// Bind a port, publish it in a scratch `WING_HOME`, serve `scenario` there.
-async fn start_gateway(scenario: Scenario, tag: &str) -> (PathBuf, u16) {
+async fn start_gateway(scenario: Scenario, tag: &str) -> (PathBuf, u16, Arc<WaitGateway>) {
     let gateway = Arc::new(WaitGateway {
         scenario,
         subscription_answered: AtomicBool::new(false),
-        info_sent: Notify::new(),
+        probed: Notify::new(),
+        status_calls: AtomicUsize::new(0),
+        info_calls: AtomicUsize::new(0),
     });
-    start_fake_gateway("wing-e2e", tag, gateway, handle_conn).await
+    let (home, port) = start_fake_gateway("wing-e2e", tag, gateway.clone(), handle_conn).await;
+    (home, port, gateway)
 }
 
 #[tokio::test]
 async fn wait_fails_fast_with_reason_and_logs_when_stream_dies() {
-    let (home, _port) = start_gateway(Scenario::OversizedFrame, "wait-fail-fast").await;
+    let (home, _port, gateway) = start_gateway(Scenario::OversizedFrame, "wait-fail-fast").await;
 
     let child = wing_command(&["wait", SESSION_ID, "--timeout", "300"], &home)
         .spawn()
@@ -201,13 +258,16 @@ async fn wait_fails_fast_with_reason_and_logs_when_stream_dies() {
         "log must carry the frame-limit numbers: {log}"
     );
 
+    // 4. The initial status check was the lightweight probe, nothing else.
+    assert_light_probes_only(&gateway);
+
     let _ = std::fs::remove_dir_all(&home);
 }
 
 /// Non-regression: a normal `TurnResult` still completes the wait successfully.
 #[tokio::test]
 async fn wait_succeeds_when_turn_result_arrives() {
-    let (home, _port) = start_gateway(Scenario::TurnResult, "wait-success").await;
+    let (home, _port, gateway) = start_gateway(Scenario::TurnResult, "wait-success").await;
 
     let child = wing_command(&["wait", SESSION_ID, "--timeout", "30", "--json"], &home)
         .spawn()
@@ -235,6 +295,47 @@ async fn wait_succeeds_when_turn_result_arrives() {
     );
     let response: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(response["results"][0]["result"], "all good");
+
+    // Every poll in the 1 Hz safety net — and the initial check — asked the
+    // lightweight endpoint; the full snapshot was never rebuilt.
+    assert_light_probes_only(&gateway);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Non-regression for the initial check: a session that is already `idle` on the
+/// very first probe ends the wait right there (no WS outcome, no polling), and
+/// that probe is the lightweight endpoint too.
+#[tokio::test]
+async fn wait_finishes_off_the_initial_status_probe() {
+    let (home, _port, gateway) = start_gateway(Scenario::IdleAtStart, "wait-idle-at-start").await;
+
+    let child = wing_command(&["wait", SESSION_ID, "--timeout", "30", "--json"], &home)
+        .spawn()
+        .unwrap();
+
+    let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("`wing wait` must exit as soon as the session is already idle")
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        output.status.success(),
+        "expected success, got {:?}\nstdout: {stdout}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(response["results"][0]["session_id"], SESSION_ID);
+    assert_eq!(response["results"][0]["status"], "idle");
+    assert_eq!(response["results"][0]["subtype"], "success");
+    assert_eq!(response["results"][0]["is_error"], false);
+    // The fake gateway does not serve `/api/session/get` (`_ => "{}"`): the
+    // best-effort result stays empty and `num_messages` stays 0.
+    assert_eq!(response["results"][0]["result"], "");
+    assert_eq!(response["results"][0]["num_messages"], 0);
+    assert_light_probes_only(&gateway);
 
     let _ = std::fs::remove_dir_all(&home);
 }
