@@ -44,7 +44,9 @@
 //   9. 运行 `cargo fmt`（仓库门禁要求 `cargo fmt --check` 干净）。上游文件未经 rustfmt 处理，
 //      因此有纯空白差异；已用「先 rustfmt 上游文件、再与本文件逐行 diff」核对，除上述改动外
 //      逐字一致（核对脚本见 crate 根 NOTICE 的「内联保真度」一节）。
-//   除以上九点外与上游逐字一致（含文件内联测试）。
+//   10. 数字与点只在表达式操作数中合并。未分组参数跳过前导空格后读取一个记号，
+//       花括号与支持圆括号的入口仍按表达式解析组内内容。
+//   除以上十点外与上游逐字一致（含文件内联测试）。
 // 门禁（根 AGENTS.md）：出处头内多一行 `// wing: long-comment-ok` 逃生标记；另把我们自己写的 4 处
 // 「本地改动」注记压缩到 ≤3 行 × ≤120 列（只改措辞，语义未变）。
 // ---------------------------------------------------------------------------
@@ -157,6 +159,12 @@ pub fn parse_equation_with_depth(input: &str, max_depth: usize) -> (EqNode, bool
     (node, parser.depth_exceeded, parser.pos)
 }
 
+#[derive(Clone, Copy)]
+enum AtomMode {
+    Operand,
+    Argument,
+}
+
 pub struct EqParser {
     chars: Vec<char>,
     pos: usize,
@@ -256,12 +264,12 @@ impl EqParser {
                     } else {
                         EqNode::Text(String::new())
                     };
-                    let denom = self.parse_group_atom();
+                    let denom = self.parse_group_atom(AtomMode::Operand);
                     let denom = self.parse_postfix(denom);
                     nodes.push(EqNode::Frac(Box::new(numer), Box::new(denom)));
                 }
                 _ => {
-                    let atom = self.parse_atom();
+                    let atom = self.parse_atom(AtomMode::Operand);
                     let node = self.parse_postfix(atom);
                     // Context-aware minus: add operator spacing only for binary minus
                     // 本地改动：折叠嵌套 if（`collapsible_if`），语义与上游一致
@@ -324,7 +332,7 @@ impl EqParser {
     /// Parse an atom that treats `(...)` as invisible grouping (no parens shown).
     /// Used by sqrt, frac, and other constructs that take arguments.
     /// Tracks paren nesting so `((3x+3))` correctly distinguishes inner visible parens from grouping parens.
-    fn parse_group_atom(&mut self) -> EqNode {
+    fn parse_group_atom(&mut self, mode: AtomMode) -> EqNode {
         // 本地改动（见文件头）：LaTeX 允许命令参数前有空白（`\frac {a} {b}`），上游不跳空格 →
         // `\frac{X} {Y}` 的分母解析成一个空格、`{Y}` 变成独立分组（分母消失、body 挤到最后一行）；
         // 多行公式折行（`\frac{X}\n{Y}`）经控制字符归一化后正是这个形状，所以必须跳过。
@@ -353,7 +361,7 @@ impl EqParser {
                     Some('}') => break,
                     None => break,
                     _ => {
-                        let atom = self.parse_atom();
+                        let atom = self.parse_atom(AtomMode::Operand);
                         let node = self.parse_postfix(atom);
                         nodes.push(node);
                     }
@@ -368,10 +376,10 @@ impl EqParser {
                 _ => EqNode::Seq(nodes),
             };
         }
-        self.parse_atom()
+        self.parse_atom(mode)
     }
 
-    fn parse_atom(&mut self) -> EqNode {
+    fn parse_atom(&mut self, mode: AtomMode) -> EqNode {
         // 本地改动（见文件头）：递归深度闸（`\hat \hat …` 这类链只走 parse_atom）。
         // 越界时必须**吃掉一个字符**：调用方的 `while pos < len` 循环依赖"每个 atom
         // 至少前进一格"，原地返回会让它死循环。
@@ -379,12 +387,17 @@ impl EqParser {
             self.advance();
             return EqNode::Text(String::new());
         }
-        let node = self.parse_atom_inner();
+        if matches!(mode, AtomMode::Argument) {
+            while self.peek() == Some(' ') {
+                self.advance();
+            }
+        }
+        let node = self.parse_atom_inner(mode);
         self.leave();
         node
     }
 
-    fn parse_atom_inner(&mut self) -> EqNode {
+    fn parse_atom_inner(&mut self, mode: AtomMode) -> EqNode {
         match self.peek() {
             None => EqNode::Text(String::new()),
             Some('{') => {
@@ -402,7 +415,7 @@ impl EqParser {
             Some(ch) if ch.is_ascii_alphabetic() => {
                 // Check for "sqrt" keyword
                 if self.try_keyword("sqrt") {
-                    let arg = self.parse_group_atom();
+                    let arg = self.parse_group_atom(AtomMode::Argument);
                     return EqNode::Sqrt(Box::new(arg));
                 }
                 // Try bare-word big operators (int, sum, prod, etc.)
@@ -415,11 +428,11 @@ impl EqParser {
                             match self.peek() {
                                 Some('^') if upper.is_none() => {
                                     self.advance();
-                                    upper = Some(self.parse_atom());
+                                    upper = Some(self.parse_atom(AtomMode::Argument));
                                 }
                                 Some('_') if lower.is_none() => {
                                     self.advance();
-                                    lower = Some(self.parse_atom());
+                                    lower = Some(self.parse_atom(AtomMode::Argument));
                                 }
                                 _ => break,
                             }
@@ -431,7 +444,7 @@ impl EqParser {
                         };
                         // If followed by (...), consume as the integrand/summand body
                         if self.peek() == Some('(') {
-                            let body = self.parse_group_atom();
+                            let body = self.parse_group_atom(AtomMode::Operand);
                             return EqNode::Seq(vec![op, body]);
                         }
                         return op;
@@ -448,7 +461,7 @@ impl EqParser {
                         let mut lower: Option<EqNode> = None;
                         if self.peek() == Some('_') {
                             self.advance();
-                            lower = Some(self.parse_group_atom());
+                            lower = Some(self.parse_group_atom(AtomMode::Argument));
                         }
                         return EqNode::Limit {
                             name: kw.to_string(),
@@ -464,7 +477,7 @@ impl EqParser {
                 self.advance();
                 EqNode::Text(ch.to_string())
             }
-            Some(ch) if ch.is_ascii_digit() || ch == '.' => {
+            Some(ch) if matches!(mode, AtomMode::Operand) && (ch.is_ascii_digit() || ch == '.') => {
                 let mut s = String::new();
                 while let Some(c) = self.peek() {
                     if c.is_ascii_digit() || c == '.' {
@@ -514,11 +527,11 @@ impl EqParser {
             match self.peek() {
                 Some('^') if sup.is_none() => {
                     self.advance();
-                    sup = Some(self.parse_atom());
+                    sup = Some(self.parse_atom(AtomMode::Argument));
                 }
                 Some('_') if sub.is_none() => {
                     self.advance();
-                    sub = Some(self.parse_atom());
+                    sub = Some(self.parse_atom(AtomMode::Argument));
                 }
                 _ => break,
             }
@@ -675,7 +688,7 @@ impl EqParser {
             "mathtt" => Some(MathFontKind::Monospace),
             _ => None,
         } {
-            let arg = self.parse_atom();
+            let arg = self.parse_atom(AtomMode::Argument);
             return EqNode::MathFont {
                 kind,
                 content: Box::new(arg),
@@ -694,18 +707,18 @@ impl EqParser {
 
         // \binom{n}{k}
         if name == "binom" {
-            let top = self.parse_group_atom();
-            let bot = self.parse_group_atom();
+            let top = self.parse_group_atom(AtomMode::Argument);
+            let bot = self.parse_group_atom(AtomMode::Argument);
             return EqNode::Binom(Box::new(top), Box::new(bot));
         }
 
         // \overbrace{...}^{label}
         if name == "overbrace" {
-            let content = self.parse_atom();
+            let content = self.parse_atom(AtomMode::Argument);
             let mut label = None;
             if self.peek() == Some('^') {
                 self.advance();
-                label = Some(Box::new(self.parse_atom()));
+                label = Some(Box::new(self.parse_atom(AtomMode::Argument)));
             }
             return EqNode::Brace {
                 content: Box::new(content),
@@ -716,11 +729,11 @@ impl EqParser {
 
         // \underbrace{...}_{label}
         if name == "underbrace" {
-            let content = self.parse_atom();
+            let content = self.parse_atom(AtomMode::Argument);
             let mut label = None;
             if self.peek() == Some('_') {
                 self.advance();
-                label = Some(Box::new(self.parse_atom()));
+                label = Some(Box::new(self.parse_atom(AtomMode::Argument)));
             }
             return EqNode::Brace {
                 content: Box::new(content),
@@ -731,8 +744,8 @@ impl EqParser {
 
         // \overset{annotation}{base} and \stackrel{annotation}{base}
         if name == "overset" || name == "stackrel" {
-            let annotation = self.parse_group_atom();
-            let base = self.parse_group_atom();
+            let annotation = self.parse_group_atom(AtomMode::Argument);
+            let base = self.parse_group_atom(AtomMode::Argument);
             return EqNode::StackRel {
                 base: Box::new(base),
                 annotation: Box::new(annotation),
@@ -742,8 +755,8 @@ impl EqParser {
 
         // \underset{annotation}{base}
         if name == "underset" {
-            let annotation = self.parse_group_atom();
-            let base = self.parse_group_atom();
+            let annotation = self.parse_group_atom(AtomMode::Argument);
+            let base = self.parse_group_atom(AtomMode::Argument);
             return EqNode::StackRel {
                 base: Box::new(base),
                 annotation: Box::new(annotation),
@@ -753,14 +766,14 @@ impl EqParser {
 
         // Fractions
         if name == "frac" {
-            let numer = self.parse_group_atom();
-            let denom = self.parse_group_atom();
+            let numer = self.parse_group_atom(AtomMode::Argument);
+            let denom = self.parse_group_atom(AtomMode::Argument);
             return EqNode::Frac(Box::new(numer), Box::new(denom));
         }
 
         // Square root
         if name == "sqrt" {
-            let arg = self.parse_group_atom();
+            let arg = self.parse_group_atom(AtomMode::Argument);
             return EqNode::Sqrt(Box::new(arg));
         }
 
@@ -774,7 +787,7 @@ impl EqParser {
             "vec" => Some(AccentKind::Vec),
             _ => None,
         } {
-            let arg = self.parse_atom();
+            let arg = self.parse_atom(AtomMode::Argument);
             return EqNode::Accent(Box::new(arg), kind);
         }
 
@@ -788,7 +801,7 @@ impl EqParser {
             let mut lower: Option<EqNode> = None;
             if self.peek() == Some('_') {
                 self.advance();
-                lower = Some(self.parse_group_atom());
+                lower = Some(self.parse_group_atom(AtomMode::Argument));
             }
             // 本地改动（见文件头）：上游读完命令名后无条件吃掉一个尾随空格（TeX 控制词惯例），
             // 命名算子（`\log` `\sin` `\det` …）后那个空格在 LaTeX 里是有语义的（算子与参数之间必须有
@@ -814,11 +827,11 @@ impl EqParser {
                 match self.peek() {
                     Some('^') if upper.is_none() => {
                         self.advance();
-                        upper = Some(self.parse_atom());
+                        upper = Some(self.parse_atom(AtomMode::Argument));
                     }
                     Some('_') if lower.is_none() => {
                         self.advance();
-                        lower = Some(self.parse_atom());
+                        lower = Some(self.parse_atom(AtomMode::Argument));
                     }
                     _ => break,
                 }

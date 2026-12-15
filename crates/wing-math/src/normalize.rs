@@ -405,8 +405,9 @@ fn rewrite_delimiter(chars: &[char], i: usize, end: usize) -> (String, usize) {
 ///
 /// 上游把 `[` 当成根号体，`\sqrt[3]{x}` 会渲染成 `√[3]x`（实测）：内容没丢但语义错。
 /// 改写成"上标 `n` + 普通根号"，`³√x` 与手写习惯一致。
+/// 未分组的数字或点只取一个字符，并把改写结果分组，供外层命令作为一个参数读取。
 ///
-/// 不是 nth-root 形态时返回 [`Option::None`]，走原路径。
+/// 不是支持的 nth-root 形态时返回 [`Option::None`]，走原路径。
 fn rewrite_nth_root(chars: &[char], i: usize, end: usize) -> Option<(String, usize)> {
     let mut j = i;
     while j < end && chars[j] == ' ' {
@@ -423,8 +424,14 @@ fn rewrite_nth_root(chars: &[char], i: usize, end: usize) -> Option<(String, usi
     if index.contains('\\') {
         return None;
     }
-    let (body, next) = brace_arg(chars, j + close + 1)?;
-    Some((format!("{{}}^{{{}}}\\sqrt{{{}}}", index, body), next))
+    let body_start = j + close + 1;
+    if let Some((body, next)) = brace_arg(chars, body_start) {
+        return Some((format!("{{}}^{{{index}}}\\sqrt{{{body}}}"), next));
+    }
+    let offset = chars[body_start..end].iter().position(|&c| c != ' ')?;
+    let arg = body_start + offset;
+    let ch = chars[arg];
+    (ch.is_ascii_digit() || ch == '.').then(|| (format!("{{{{}}^{{{index}}}\\sqrt{ch}}}"), arg + 1))
 }
 
 #[cfg(test)]
