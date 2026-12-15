@@ -268,6 +268,22 @@ class SessionStore(ABC):
         """
         raise NotImplementedError(f"{self.name} does not support archiving")
 
+    def delete_session(self, session_id: str) -> int:
+        """**永久**删除该会话的全部字节，返回从磁盘释放的字节数（磁盘上什么都没有 → 0）。
+
+        调用契约：``session_id`` 已经是**真实键**（调用方先经
+        :meth:`resolve_stored_id` / :meth:`resolve_archived_id` 归一）；
+        live 与归档区**同时存在** → ``RuntimeError``（不猜谁对，与 archive 同口径）。
+        后端不支持删除 → ``NotImplementedError``。
+
+        与 media / files 的「只增不减」不冲突：那是**对象粒度**（会话内的媒体 /
+        文件永远不删），本方法是**会话粒度**的删除——整条会话连同它的 media /
+        files 一起走（见下面 files 一节的 scoping 注释）。
+
+        幂等由会话层负责（未知 id → 404）；这里对"磁盘上没有"如实返回 0。
+        """
+        raise NotImplementedError(f"{self.name} does not support deletion")
+
     def has_archivable_content(self, session_id: str) -> bool:
         """该会话是否满足归档和归档索引重建的准入判据。
 
@@ -358,6 +374,10 @@ class SessionStore(ABC):
     # 落点 <root>/<sid>/files/<实际名>——与 media/ 平级，随会话目录一起搬运 / 归档，
     # 会话自包含 doctrine 不变。没有删除 / 列目录 / 读取 API（与媒体同 doctrine：
     # 只增不减，目录本身就是事实源）。
+    #
+    # 粒度 scoping：「只增不减」是**对象粒度**的（会话内的媒体 / 文件没有单删
+    # API）。**会话粒度**另有出口：:meth:`delete_session` 整条会话连它的 media /
+    # files 一起删——那条路不经过这里的任何对象级 API。
 
     @abstractmethod
     def write_file(self, session_id: str, filename: str, data: bytes) -> FileRef:

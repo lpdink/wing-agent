@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -70,6 +71,23 @@ def _is_same_entry(candidate: Path, target: Path) -> bool:
         return os.path.samefile(candidate, target)
     except OSError:
         return False
+
+
+def _tree_bytes(path: Path) -> int:
+    """目录树里普通文件的字节合计（``lstat`` 口径：**不跟随符号链接**）。
+
+    只服务删除回执的 ``freed_bytes``（让收益看得见），不是配额账本：目录自身的
+    块开销不计。符号链接按链接自身算——跟进去会读到会话目录之外的文件，回执
+    会谎报，而且删一个会话不该顺带扫别人的树。
+    """
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+        for name in filenames:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                continue
+    return total
 
 
 class _HistoryTails:
@@ -722,6 +740,36 @@ class FileSessionStore(SessionStore):
             )
         os.rename(source, target)
         self._remove_from_archive_index(safe_id)
+
+    def delete_session(self, session_id: str) -> int:
+        """永久删除会话目录（live 或归档区），返回释放的字节数（磁盘上没有 → 0）。
+
+        两个区**同时存在** → ``RuntimeError``（不猜谁对，与 :meth:`archive` 同一句）。
+        整段在 ``_file_lock`` 里：与 :meth:`write_file` 同一把「会话目录写者互斥」
+        锁——否则并发上传的 ``mkdir(parents=True)`` 会在 ``rmtree`` 之后把目录
+        建回来（删掉的会话复活成只有 history、没有 metadata 的半截鬼魂）。
+        """
+        safe_id = validate_session_id(session_id)
+        with self._file_lock:
+            live = self._on_disk_name(self._session_dir(safe_id), self._root)
+            arch = self._on_disk_name(
+                self._archive_root() / safe_id, self._archive_root()
+            )
+            if live is not None and arch is not None:
+                raise RuntimeError(
+                    f"session '{safe_id}' exists in both live and archive dirs"
+                )
+            if live is not None:
+                target, archived_name = self._root / live, None
+            elif arch is not None:
+                target, archived_name = self._archive_root() / arch, arch
+            else:
+                return 0
+            freed = _tree_bytes(target)
+            shutil.rmtree(target)
+            if archived_name is not None:
+                self._remove_from_archive_index(archived_name)
+        return freed
 
     def load_archived_metadata(self, session_id: str) -> SessionMetadata | None:
         """归档会话的 metadata（不在归档区 → None；坏文件由读取口降级成空对象）。"""

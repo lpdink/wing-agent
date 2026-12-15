@@ -216,3 +216,17 @@ class MemorySessionStore(SessionStore):
                 else None
             ),
         )
+
+    # ── 删除（会话粒度）────────────────────────
+
+    def delete_session(self, session_id: str) -> int:
+        """删除该会话的全部内存态（四张表），恒返回 0（内存后端没有磁盘字节）。
+
+        与 ``write_file`` 同一把 ``_file_lock``：线程池里在飞的上传不能把刚删掉的
+        会话桶再写回来（内存后端没有目录，但同一条不变量成立）。
+        """
+        validate_session_id(session_id)
+        with self._file_lock:
+            for table in (self._metadata, self._logs, self._media, self._files):
+                table.pop(session_id, None)
+        return 0
