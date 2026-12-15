@@ -482,6 +482,11 @@ class SessionStatusResponse(BaseModel):
     要完整快照（模型 / 上下文 / skills / usage）继续打 ``/api/session/info``；
     存在性语义也完全一致（同一个 ``require_session``：不在内存 → 404，归档 →
     404 + ``session_archived``）。
+
+    注意：``SessionInfoResponse.status`` 的 description 仍写
+    ``inactive|idle|working|waiting``——那是旧措辞（两者都取 ``session.status``，
+    同样不会返回 ``inactive``）。本端点按 ``agent.status`` 的实际三值写实；两处文案
+    的对齐留给后续（一次只动一个模型，不把 ``/api/session/info`` 卷进本改动）。
     """
 
     session_id: str = Field(description="session ID")
