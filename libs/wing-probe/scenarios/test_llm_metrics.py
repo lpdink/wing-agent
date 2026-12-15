@@ -6,7 +6,8 @@
   （无正文 / 无思考）的一轮——``llm_call_metrics`` 的 ``completion_tokens``
   等于剧本 usage，且 ``tokens_per_sec`` 为正（首 token 打点覆盖 tool 参数
   增量；回归：唯一打点源缺失导致恒为 0，前端按 ``>0`` 展示时看不到 TPS）；
-  随后的正文轮（对照组）TPS 同样为正。
+  随后的正文轮（对照组）TPS 同样为正。HTTP 抓取的首块耗时 ``+Inf`` 桶
+  和 ``_count`` 与两轮的 WS 指标事件数一致。
 """
 
 from __future__ import annotations

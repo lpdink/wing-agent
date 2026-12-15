@@ -26,9 +26,13 @@ def _labels(names: tuple[str, ...], values: tuple[str, ...], pairs: _LabelPairs)
         return "{" + _pair(names[0], values[0]) + "}"
     parts: list[str] = []
     for pair in zip(names, values, strict=True):
-        text = pairs.get(pair)
-        if text is None:
-            text = pairs[pair] = _pair(*pair)
+        # String subclasses can customize hashing, equality, or escaping.
+        if type(pair[0]) is type(pair[1]) is str:
+            text = pairs.get(pair)
+            if text is None:
+                text = pairs[pair] = _pair(*pair)
+        else:
+            text = _pair(*pair)
         parts.append(text)
     return "{" + ",".join(parts) + "}"
 

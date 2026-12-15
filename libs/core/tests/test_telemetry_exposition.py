@@ -125,6 +125,47 @@ def test_scrapes_reuse_labels_and_format_only_populated_samples():
         assert f'\nsessions_live{{state="idle"}} {count}\n' in text
 
 
+def test_collected_string_subclasses_preserve_label_text():
+    class UnhashableLabel(str):
+        __hash__ = None
+
+    class CaseInsensitiveLabel(str):
+        def __eq__(self, other: object) -> bool:
+            if not isinstance(other, CaseInsensitiveLabel):
+                return NotImplemented
+            return self.casefold() == other.casefold()
+
+        def __hash__(self) -> int:
+            return hash(self.casefold())
+
+    reg = Registry()
+    reg.gauge("healthy", "Healthy", read=lambda: 2)
+    reg.gauge(
+        "upper",
+        "Upper",
+        ("model", "side"),
+        collect=lambda: [((CaseInsensitiveLabel("API"), "local"), 1)],
+    )
+    reg.gauge(
+        "lower",
+        "Lower",
+        ("model", "side"),
+        collect=lambda: [((CaseInsensitiveLabel("api"), "local"), 1)],
+    )
+    reg.gauge(
+        "unhashable",
+        "Unhashable",
+        ("model", "side"),
+        collect=lambda: [((UnhashableLabel("模型"), "local"), 1)],
+    )
+
+    text = reg.render()
+    assert "\nhealthy 2\n" in text
+    assert '\nupper{model="API",side="local"} 1\n' in text
+    assert '\nlower{model="api",side="local"} 1\n' in text
+    assert '\nunhashable{model="模型",side="local"} 1\n' in text
+
+
 def test_callbacks_read_current_values_and_none_is_absent():
     reg = Registry()
     values = iter([None, 0, 1.25])
