@@ -772,6 +772,12 @@ class FileSessionStore(SessionStore):
         快照在索引读取**之后**、且只在 ``entries is None`` 的重建分支 return 之后取
         （重建路径不需要它，别白列一次目录）。快照之后才出现的目录走既有收编路径
         （下一轮自然出现）。
+
+        **残余（仍是同步 I/O）**：对账成本线性化之后仍整轮跑在调用线程上——网关
+        ``GET /api/session/archive`` 是在 ``async def`` 里直接同步调本方法的，所以
+        线性项（实测 1,400 条 ≈ 24 ms、2,800 条 ≈ 48 ms；归档区只进不出）**仍然
+        按住事件循环**。挪进 ``to_thread`` 是后续项（同文件 ``routes/session.py``
+        已有先例），别把这条 docstring 读成「这条路径不再阻塞事件循环」。
         """
         entries = self._read_archive_index()
         if entries is None:
