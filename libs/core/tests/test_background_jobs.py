@@ -4,7 +4,10 @@
 
 - **清单齐全**：每个任务一条声明（见 ``JOB_NAMES``），名称 / 周期 / 首轮延迟 / 回调绑定
   逐项钉住——周期与首轮延迟读的是传进来的那份 config，不是模块里的默认值；
-- **幂等 replace**：重复装同一份清单不会留下第二个 job，回调指向**新的** runtime
+- **依赖显式**：任务要什么就在这里交什么（``config`` / ``runtime`` / ``terminals``）——
+  ``terminal-reap`` 的终端服务不挂在 runtime 上，走的是和 ``config`` / ``runtime``
+  同一条入参路子；
+- **幂等 replace**：重复装同一份清单不会留下第二个 job，回调指向**新的**依赖
   （转入失败后的重试会拿到新的 runtime，旧 job 不能留着）。
 """
 
@@ -28,12 +31,14 @@ from wing.background.db_reclaim import (
 )
 from wing.background.session_catalog import CATALOG_BACKFILL_INTERVAL_SECONDS
 from wing.background.spill_retention import SPILL_SWEEP_INTERVAL_SECONDS
+from wing.background.terminal_reap import TERMINAL_REAP_INTERVAL_SECONDS
 from wing.background.usage_rollup import (
     USAGE_ROLLUP_INTERVAL_SECONDS,
     USAGE_ROLLUP_STARTUP_DELAY_SECONDS,
 )
 from wing.config import AgentConfig, Config, ProviderConfig, SessionsConfig
 from wing.config.models import ArchiveConfig, EvictionConfig
+from wing.gateway.terminal.service import TERMINAL_IDLE_TTL_SECONDS
 
 #: 本文件钉住的全部任务声明（名字是宿主里的身份，也是 ``/api/metrics`` 的 job 标签）。
 JOB_NAMES = [
@@ -44,6 +49,7 @@ JOB_NAMES = [
     "db-reclaim",
     "spill-retention",
     "usage-rollup",
+    "terminal-reap",
 ]
 
 
@@ -64,6 +70,17 @@ class _FakeRuntime:
 
     async def ensure_usage_rollup(self) -> bool:
         return True
+
+
+class _FakeTerminals:
+    """``terminal-reap`` 的依赖：只记下 job 传了什么，不碰真的 PTY。"""
+
+    def __init__(self) -> None:
+        self.reaped: list[float] = []
+
+    async def reap(self, *, idle_seconds: float) -> list[str]:
+        self.reaped.append(idle_seconds)
+        return ["t-reaped"]
 
 
 def _config() -> Config:
@@ -93,6 +110,7 @@ def test_build_background_jobs_declares_every_job() -> None:
     jobs = build_background_jobs(
         config=_config(),
         runtime=runtime,  # ty: ignore[invalid-argument-type]
+        terminals=_FakeTerminals(),  # ty: ignore[invalid-argument-type]
     )
 
     assert [job.name for job in jobs] == JOB_NAMES
@@ -131,17 +149,43 @@ def test_build_background_jobs_declares_every_job() -> None:
     assert rollup.initial_delay_seconds == USAGE_ROLLUP_STARTUP_DELAY_SECONDS == 15.0
     assert rollup.callback == runtime.ensure_usage_rollup
 
+    reap = by_name["terminal-reap"]
+    assert reap.interval_seconds == TERMINAL_REAP_INTERVAL_SECONDS == 60.0
+    # 首轮延迟与周期同一个数字：启动后 60 s 才第一次扫（不是启动即扫）。
+    assert reap.initial_delay_seconds == TERMINAL_REAP_INTERVAL_SECONDS
 
-def test_install_background_jobs_registers_all_and_replaces_on_retry() -> None:
+
+@pytest.mark.asyncio
+async def test_terminal_reap_job_reaps_with_the_service_idle_ttl() -> None:
+    """``terminal-reap`` 的载荷就是 ``TerminalService.reap(idle_seconds=TTL)``。
+
+    TTL 的口径只有一份（``wing.gateway.terminal.service``）：job 不自己抄一遍数字。
+    """
+    terminals = _FakeTerminals()
+    jobs = build_background_jobs(
+        config=_config(),
+        runtime=_FakeRuntime(),  # ty: ignore[invalid-argument-type]
+        terminals=terminals,  # ty: ignore[invalid-argument-type]
+    )
+    by_name = {job.name: job for job in jobs}
+
+    assert await by_name["terminal-reap"].callback() == ["t-reaped"]
+    assert terminals.reaped == [TERMINAL_IDLE_TTL_SECONDS]
+
+
+@pytest.mark.asyncio
+async def test_install_background_jobs_registers_all_and_replaces_on_retry() -> None:
     """一次装配装上全部任务；重装（转入失败后重试）只换回调，不留第二份。"""
     scheduler = BackgroundScheduler()
     config = _config()
     first, second = _FakeRuntime(), _FakeRuntime()
+    first_terminals, second_terminals = _FakeTerminals(), _FakeTerminals()
 
     install_background_jobs(
         scheduler,
         config=config,
         runtime=first,  # ty: ignore[invalid-argument-type]
+        terminals=first_terminals,  # ty: ignore[invalid-argument-type]
     )
     assert set(scheduler.jobs) == set(JOB_NAMES)
 
@@ -149,6 +193,7 @@ def test_install_background_jobs_registers_all_and_replaces_on_retry() -> None:
         scheduler,
         config=config,
         runtime=second,  # ty: ignore[invalid-argument-type]
+        terminals=second_terminals,  # ty: ignore[invalid-argument-type]
     )
 
     assert sorted(scheduler.jobs) == sorted(JOB_NAMES)  # 名字相同，仍各一个
@@ -162,6 +207,11 @@ def test_install_background_jobs_registers_all_and_replaces_on_retry() -> None:
         == second.compress_archived_sessions
     )
     assert scheduler._jobs["usage-rollup"].callback == second.ensure_usage_rollup
+    # ``terminal-reap`` 的回调是闭包（要带 TTL），只能靠"跑一遍看它打谁"来钉 replace：
+    # 它必须落在**新的**终端服务上，旧的收不到任何东西。
+    assert await scheduler._jobs["terminal-reap"].callback() == ["t-reaped"]
+    assert first_terminals.reaped == []
+    assert second_terminals.reaped == [TERMINAL_IDLE_TTL_SECONDS]
 
 
 @pytest.mark.asyncio

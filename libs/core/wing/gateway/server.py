@@ -59,6 +59,7 @@ from .instance_lock import (
 from .remote_tools import RemoteToolManager
 from .setup_guard import SetupModeError
 from .session_list import SessionListWatch
+from .terminal.service import TerminalService
 
 #: 默认监听地址 = 声明层 ``GatewayConfig.host`` / ``port`` 的默认值（不抄第二份字面量）。
 #: 配置不可用时 cli 回落它——两边读同一份文件、同一个默认。
@@ -245,6 +246,11 @@ class GatewayServer:
         self._background = BackgroundScheduler()
         self._background_requested = False
         self._started_at = datetime.now(timezone.utc)
+        # 终端服务（PTY 槽位）必须在**转入正常模式之前**就位：⑤ 装配的 ``terminal-reap``
+        # job 在装的那一刻就拿到这个实例，而 ``create_app(self, terminals)`` 要等到本
+        # 函数尾部才跑（``_enter_operational`` 天生早于它）。app 只把它挂上
+        # ``app.state.terminals`` 并负责收尾（lifespan 的 shutdown），实例唯一。
+        self._terminals = TerminalService()
         if self._boot.ok:
             result = self._enter_operational(config=self._boot.config)
             if not result.ok:
@@ -252,7 +258,7 @@ class GatewayServer:
                 # 会静默降级：boot_reason=None、problems 为空、503 说「共 0 条问题」，
                 # 而 status.valid=true（预检把用户送进正常启动链再吃一串 503）。
                 self._record_startup_failure(result)
-        self._app = create_app(self)
+        self._app = create_app(self, self._terminals)
 
     # ============================================================
     # 运行模式
@@ -356,7 +362,12 @@ class GatewayServer:
         # 这里必须直调 runtime.wake.start()，不能写 self._start_wake()：后者在
         # setup mode 下**早返回**，而模式标志要到本函数尾部才翻转。
         def _start_background_jobs() -> None:
-            install_background_jobs(self._background, config=config, runtime=runtime)
+            install_background_jobs(
+                self._background,
+                config=config,
+                runtime=runtime,
+                terminals=self._terminals,
+            )
             if self._background_requested:
                 runtime.reaper.attach()
                 self._background.start()
