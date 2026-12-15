@@ -348,16 +348,20 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                     )
                 )
             elif btype == "tool_use":
+                # 与流式路径同一条判据：缺字段折成空串，不在解析里抛（见
+                # `openai/provider.py::_generate_sync` 的同一段注释）。
+                tool_id = block.get("id") or ""
+                tool_name = block.get("name") or ""
                 tool_calls.append(
                     ToolCall(
-                        id=block["id"],
-                        name=block["name"],
+                        id=tool_id,
+                        name=tool_name,
                         arguments=block.get("input", {}),
                     )
                 )
                 blocks.append(
                     ToolUseBlock(
-                        id=block["id"], name=block["name"], input=block.get("input", {})
+                        id=tool_id, name=tool_name, input=block.get("input", {})
                     )
                 )
 

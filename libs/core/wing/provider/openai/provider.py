@@ -292,15 +292,20 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
 
         choice = data["choices"][0]
         message = choice["message"]
+        # 上游不保证每个字段都在：`id` 缺（部分 OpenAI 兼容网关）或整个 `function`
+        # 缺，裸取就是一次 KeyError 把这轮响应整份丢掉。流式路径早就按「缺就是空串」
+        # 兜（`tc.get("id")` + `PendingCall` 的默认值 + `parse_tool_args` 收坏 JSON），
+        # 这里对齐同一条判据——非流式只有压缩在用，炸了就是一次压缩白烧。
         tool_calls = [
             ToolCall(
-                id=tc["id"],
-                name=tc["function"]["name"],
+                id=tc.get("id") or "",
+                name=function.get("name") or "",
                 arguments=args,
                 arguments_error=args_error,
             )
             for tc in (message.get("tool_calls") or [])
-            for args, args_error in [parse_tool_args(tc["function"]["arguments"])]
+            for function in [tc.get("function") or {}]
+            for args, args_error in [parse_tool_args(function.get("arguments") or "")]
         ]
 
         prompt_tokens, completion_tokens, cached_tokens = _usage_of(

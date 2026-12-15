@@ -674,7 +674,13 @@ class ContextManager:
                 log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
             except Exception as e:
                 _compactions.inc(mode="auto", outcome="failed")
-                log.warning(f"Background compact failed: {e}")
+                # 类型 + traceback：`f"...: {e}"` 只留下 `'id'` 三个字符——2026-12-14
+                # 那条 `Background compact failed: 'id'` 就是这么来的，从日志上看不出
+                # 是哪一行、哪一类异常，只能靠猜。
+                log.warning(
+                    f"Background compact failed: {type(e).__name__}: {e}",
+                    exc_info=True,
+                )
 
         self._pending_compact_task = asyncio.create_task(_run())
 

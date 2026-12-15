@@ -178,6 +178,22 @@ class TestAnthropicSync:
         assert items[0].reasoning_content is None
 
     @pytest.mark.asyncio
+    async def test_a_tool_use_without_an_id_does_not_crash_the_parse(self):
+        """`tool_use` 缺 `id` / `name` 时折成空串（与 OpenAI 非流式同一条判据）。"""
+        provider = _provider(AnthropicProvider)
+        payload = {
+            "content": [{"type": "tool_use", "input": {"cmd": "ls"}}],
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        await _install(provider, _FakeResponse(payload))
+
+        items = await _sync_items(provider._generate_sync({}, "claude-x"))
+        (call,) = items[0].tool_calls or []
+        assert (call.id, call.name, call.arguments) == ("", "", {"cmd": "ls"})
+        (block,) = items[0].content_blocks or []
+        assert (block.id, block.name) == ("", "")
+
+    @pytest.mark.asyncio
     async def test_zero_info_blocks_dropped(self):
         """空 text / 空 thinking 块剔除（与流式、OpenAI 路径对齐）。"""
         provider = _provider(AnthropicProvider)
@@ -374,6 +390,29 @@ class TestOpenAISync:
         assert items[0].tool_calls is None
         assert items[0].usage.prompt_tokens == 0
         assert items[0].usage.stop_reason is None
+
+    @pytest.mark.asyncio
+    async def test_a_tool_call_without_an_id_does_not_crash_the_parse(self):
+        """上游不保证带 ``id``：缺字段走与流式同一条容错判据（空串），不抛 KeyError。"""
+        provider = _provider(OpenAICompatProvider)
+        payload = {
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {"function": {"name": "Bash", "arguments": '{"cmd":"ls"}'}}
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        }
+        await _install(provider, _FakeResponse(payload))
+
+        items = await _sync_items(provider._generate_sync({}, "gpt-x"))
+        (call,) = items[0].tool_calls or []
+        assert (call.id, call.name, call.arguments) == ("", "Bash", {"cmd": "ls"})
 
     @pytest.mark.asyncio
     async def test_http_error_carries_body(self):
