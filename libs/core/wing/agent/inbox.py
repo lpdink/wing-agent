@@ -21,6 +21,7 @@ from wing.schema import (
     MediaRef,
     Message,
     MessageSender,
+    require_deliverable,
     resolve_message_sender,
     validate_message_sender,
 )
@@ -260,8 +261,7 @@ class Inbox:
             return None
 
         if role == "user":
-            if not (content or media):
-                raise InvalidInputError("message content or media is required")
+            require_deliverable(content, media)
             sender = resolve_message_sender(sender, origin_session_id)
         msg = Message(
             # `role` 在这里是 str（inbox 的通用入队口），调用方保证是四种角色之一。

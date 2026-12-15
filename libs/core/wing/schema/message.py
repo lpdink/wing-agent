@@ -24,6 +24,8 @@ from pydantic import (
     model_validator,
 )
 
+from wing.common.utils import InvalidInputError
+
 
 class TextBlock(BaseModel):
     """assistant content block：普通文本。"""
@@ -141,6 +143,25 @@ def validate_message_sender(sender: MessageSender | None) -> None:
         return
     if not isinstance(sender, str) or sender not in _MESSAGE_SENDERS:
         raise ValueError(f"invalid message sender: {sender!r}")
+
+
+def require_deliverable(content: str, media: list[MediaRef] | None) -> None:
+    """user 消息必须有正文或媒体 —— 空输入不可投递。
+
+    判据只有这一份：``SessionManager._post``（送达 ack 之前的入口闸门）与
+    ``Inbox.post``（兜底：绕过 ``_post`` 的投递方仍受保护）都调它 —— 两处各写
+    一遍就是下一次「ack 已发但输入被拒」的漂移入口。只对 user 正文生效：定向答复
+    （``tool_call_id``）与非 user 角色的豁免由调用方按自己的形状判断。
+
+    判的是**非空**（真值）而不是**非空白**：``"   "`` / ``"\\n"`` 这类纯空白正文
+    照样放行（既有行为）。
+
+    Raises:
+        InvalidInputError: 正文为空且无媒体（文案是协议面：客户端与既有断言按
+            字面量匹配它）
+    """
+    if not (content or media):
+        raise InvalidInputError("message content or media is required")
 
 
 class HistoryToolCall(TypedDict):

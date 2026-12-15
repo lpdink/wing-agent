@@ -53,6 +53,7 @@ from wing.schema import (
     MediaRef,
     Message,
     MessageSender,
+    require_deliverable,
     resolve_message_sender,
     validate_message_sender,
 )
@@ -1594,16 +1595,28 @@ class SessionManager:
         Contextvars 由 WingRuntime.post() 统一管理，此方法不设置/恢复。
 
         - 不在内存的会话先按需水合（逐出后仍可投递）
+        - **所有输入校验（空正文、UTF-8、媒体引用、``request_id``、waiter 准入、
+          ``sender``/``origin_session_id``、命令展开）都发生在 DeliveredEvent 之前**
+          —— ack 是「网关收下了」的承诺，被拒的输入不该拿到它；输入类拒绝优先于
+          状态类拒绝（同一份输入在会话拆解时报 400 而不是 409）。**新增校验一律
+          放 ack 之前。**
+        - 已知状态类（会话正在拆解，``Agent.closing``）同样在 ack 之前：预检与入队
+          之间**没有挂起点**（同一次事件循环步内完成，``Inbox.post`` 体内无 await），
+          所以这段不许引入真正的 await —— 那会让预检退化成竞态。ack 之后只允许
+          I/O 失败（元数据落盘、审计写入）。
         - 携带的媒体引用先过闸门（id 格式 + 对象存在）——不可兑现即拒（幽灵引用
-          不进历史，也**没有**送达 ack：拒绝发生在 DeliveredEvent 之前）
+          不进历史，也没有送达 ack）
         - 客户端自述的 ``origin_session_id`` 必须是可直接放进单行归属提示的 id。
           内部 wake 来源沿用会话 id 的规则，归属提示需要的转义由模型投影完成。
-        - / 开头且匹配 prompt 命令 → 展开为纯文本后投递
+        - / 开头且匹配 prompt 命令 → 展开为纯文本后投递；空分词（``"/"``、``"///"``、
+          ``"/   "``）不是命令，按字面投递
         - 否则 → 直接投递给 session.post()
 
         Raises:
             LookupError: 内存与磁盘都没有该会话（调用方负责映射错误面）
-            InvalidInputError: 输入校验失败或定向答复已无待答的工具调用
+            InvalidInputError: 输入校验失败（空正文、不可编码为 UTF-8、媒体引用不可兑现、
+                ``origin_session_id`` 不合格式）或定向答复已无待答的工具调用
+            SessionBusyError: 会话正在拆解（``Agent.require_open``）——不发送达 ack
         """
         assert session_id is not None, "session_id is required by WingRuntime"
 
@@ -1618,20 +1631,31 @@ class SessionManager:
         if tool_call_id is not None:
             session.agent.require_feedback_waiter(tool_call_id)
 
+        # 命令展开也在 ack 之前：空模板的 prompt 命令会展开成空串，那同样是一条
+        # 输入校验。空分词不是命令 → 走下面的字面投递。
+        if content.startswith("/"):
+            parts = content.lstrip("/").split(maxsplit=1)
+            if parts:
+                cmd_name = parts[0]
+                args = parts[1] if len(parts) > 1 else ""
+                expanded = expand_prompt_command(cmd_name, args)
+                if expanded is not None:
+                    content = expanded
+
+        # 便宜的在前。定向答复（``tool_call_id``）不套空正文判据（空文本是合法提交
+        # 路径），UTF-8 则无条件——定向答复今天也照管。
+        if tool_call_id is None:
+            require_deliverable(content, media)
+        require_utf8(content, field="message content")
+
+        session.agent.require_open()
+
         event_bus.emit(
             DeliveredEvent(
                 session_id=session.session_id,
                 target=EventTarget(scope="session"),
             )
         )
-
-        if content.startswith("/"):
-            parts = content.lstrip("/").split(maxsplit=1)
-            cmd_name = parts[0]
-            args = parts[1] if len(parts) > 1 else ""
-            expanded = expand_prompt_command(cmd_name, args)
-            if expanded is not None:
-                content = expanded
 
         log.info(
             "SM._post: routing '%s' to session.post (session=%s)",

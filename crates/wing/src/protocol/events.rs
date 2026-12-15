@@ -269,6 +269,11 @@ pub enum WingEvent {
     },
 
     /// Request delivered confirmation.
+    ///
+    /// Mirrors `wing/event/base.py::DeliveredEvent`. Input validation and
+    /// known-state checks (a closing agent) all run **before** this event: a
+    /// rejected request gets only `error` under the same `request_id` — never
+    /// both. After it, the only remaining failures are I/O ones.
     #[serde(rename = "delivered")]
     Delivered {
         #[serde(flatten)]
