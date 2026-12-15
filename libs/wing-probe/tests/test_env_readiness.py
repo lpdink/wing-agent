@@ -65,7 +65,12 @@ async def test_a_neighbours_gateway_is_never_reported_as_ready(
         fingerprint = config_fingerprint(neighbour.config_path)
         assert fingerprint is not None
         reservations = _pin_reserved_port(monkeypatch, neighbour.port)
-        victim = ProbeEnv(tmp_path / "victim", health_timeout=5.0, gateway_attempts=2)
+        victim = ProbeEnv(
+            tmp_path / "victim",
+            health_timeout=5.0,
+            gateway_attempts=2,
+            env_overrides={"PYTHONIOENCODING": "utf-8"},
+        )
         try:
             with pytest.raises(ProbeEnvError) as info:
                 await victim.start_gateway()
@@ -79,13 +84,18 @@ async def test_a_neighbours_gateway_is_never_reported_as_ready(
             _assert_path_collision(error, neighbour, victim)
         else:
             assert type(error) is ProbeEnvError
-            reason = str(error).partition("\n")[0]
+            message = str(error)
+            reason = message.partition("\n")[0]
             assert " (attempt 2/2) exited with code 1 " in reason
             assert f"{neighbour.gateway_url}/api/health" in reason
+            occupied = f"端口 {neighbour.port} 已被占用"
+            assert str(victim.log_path) in message
+            assert occupied in message
             log = victim.log_path.read_text(encoding="utf-8")
-            _, marker, last_attempt = log.rpartition("--- probe: starting ")
-            assert marker
-            assert f"端口 {neighbour.port} 已被占用" in last_attempt
+            last_attempt = log.rpartition("--- probe: starting ")[2]
+            header, _, output = last_attempt.partition("\n")
+            assert header.endswith("(attempt 2) ---")
+            assert occupied in output
 
         # 邻居毫发无损：还活着、读的还是自己那份配置（收尾不能误杀别人的进程组）。
         assert neighbour.process is not None
@@ -115,7 +125,6 @@ async def test_same_config_text_is_not_the_same_identity(
         fake_gateway = tmp_path / "fake-gateway"
         fake_gateway.write_text("#!/bin/sh\nexec sleep 300\n", encoding="utf-8")
         fake_gateway.chmod(0o755)
-        monkeypatch.setattr("wing_probe.env.DEFAULT_SHUTDOWN_WAIT", 0.2)
         victim = ProbeEnv(
             tmp_path / "victim",
             config_text=BROKEN_CONFIG,
@@ -123,14 +132,16 @@ async def test_same_config_text_is_not_the_same_identity(
             health_timeout=5.0,
             gateway_attempts=1,
         )
-        try:
-            with pytest.raises(GatewayPortCollision) as info:
-                await victim.start_gateway()
-            assert victim.process is None
-            _assert_path_collision(info.value, neighbour, victim)
-            assert config_fingerprint(victim.gateway_config_path()) == fingerprint
-        finally:
-            await victim.stop()
+        with monkeypatch.context() as victim_patch:
+            victim_patch.setattr("wing_probe.env.DEFAULT_SHUTDOWN_WAIT", 0.2)
+            try:
+                with pytest.raises(GatewayPortCollision) as info:
+                    await victim.start_gateway()
+                assert victim.process is None
+            finally:
+                await victim.stop()
+        _assert_path_collision(info.value, neighbour, victim)
+        assert config_fingerprint(victim.gateway_config_path()) == fingerprint
         assert neighbour.process is not None and neighbour.process.poll() is None
         assert config_fingerprint(neighbour.gateway_config_path()) == fingerprint
     finally:
@@ -258,14 +269,22 @@ async def test_health_200_from_a_dead_child_is_not_ready(
             [(0.0, 200)], ["GET", "identity"], GatewayPortCollision, id="ready"
         ),
         pytest.param(
-            [(6.0, None), (6.0, 200)],
-            ["GET", "GET", "identity"],
+            [
+                (6.0, None),
+                (DEFAULT_HEALTH_TIMEOUT - 0.5, 503),
+                (DEFAULT_HEALTH_TIMEOUT - 0.5, 200),
+            ],
+            ["GET", "GET", "GET", "identity"],
             GatewayPortCollision,
             id="late",
         ),
         pytest.param(
-            [(6.0, None), (DEFAULT_HEALTH_TIMEOUT + 1, None)],
-            ["GET", "GET"],
+            [
+                (6.0, None),
+                (DEFAULT_HEALTH_TIMEOUT - 0.5, None),
+                (DEFAULT_HEALTH_TIMEOUT + 1, None),
+            ],
+            ["GET", "GET", "GET"],
             ProbeEnvError,
             id="no-response",
         ),
