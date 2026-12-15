@@ -44,6 +44,8 @@ struct Health {
     home: Arc<Mutex<Option<String>>>,
     /// When set, `/api/health` fails (500) — a gateway this CLI cannot read.
     broken: Arc<AtomicBool>,
+    /// When set, `/api/health` accepts the connection and never answers.
+    hangs: Arc<AtomicBool>,
     /// Every path the gateway served, in order.
     seen: Arc<Mutex<Vec<String>>>,
 }
@@ -66,6 +68,11 @@ async fn handle_conn(mut stream: TcpStream, health: Health) {
         health.seen.lock().unwrap().push(path.to_owned());
 
         let (status, body) = match path {
+            "/api/health" if health.hangs.load(Ordering::Relaxed) => {
+                // Accept and never answer: the probe has to give up on its own.
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                return;
+            }
             "/api/health" if health.broken.load(Ordering::Relaxed) => (
                 "500 Internal Server Error",
                 r#"{"error":"broken"}"#.to_string(),
@@ -242,6 +249,52 @@ async fn stop_refuses_a_gateway_whose_health_cannot_be_read() {
         !stub.shut_down(),
         "shutdown was posted to a gateway nobody could identify: {:?}",
         stub.requests()
+    );
+}
+
+/// A gateway that accepts the connection and never answers is not shut down
+/// either — and the probe gives up on its own 2s budget, not the client's 60s.
+#[tokio::test]
+async fn stop_refuses_a_gateway_that_never_answers() {
+    let stub = Stub::start("stop-hang").await;
+    stub.health.hangs.store(true, Ordering::Relaxed);
+
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) = run_wing(&["stop"], &stub.home).await;
+
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.starts_with("wing stop error: "), "{stderr}");
+    assert!(
+        stderr.contains("did not answer /api/health within 2s"),
+        "{stderr}"
+    );
+    assert!(!stub.shut_down(), "{:?}", stub.requests());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the probe waited {:?} — the client's 60s timeout is not the budget here",
+        started.elapsed()
+    );
+}
+
+/// `wing config` is the other command that acts on whatever answers the
+/// endpoint — and `settings/set` writes **that** gateway's `config.yaml`.
+#[tokio::test]
+async fn config_refuses_a_foreign_gateway() {
+    let foreign = a_foreign_home();
+    let stub = Stub::start("config").await;
+    stub.reports_home(foreign.clone());
+
+    let (code, stdout, stderr) = run_wing(&["config", "doctor"], &stub.home).await;
+
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.starts_with("wing config error: "), "{stderr}");
+    assert!(stderr.contains("belongs to WING_HOME"), "{stderr}");
+    assert_eq!(
+        stub.requests(),
+        ["/api/health"],
+        "no settings request was sent to a foreign gateway"
     );
 }
 

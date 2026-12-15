@@ -23,13 +23,15 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``_flush`` 的分批 / ``sub.visible`` 过滤 / archive 脏标记消费等**合并语义**由
 ``test_gateway_session_list.py`` 覆盖，不在本门禁内。
 
-三份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
+四份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
 ``aside_response_wire.json``（``POST /api/session/aside`` 的 200 响应体，**每个字段都
 是非默认值**——那个镜像除 ``request_id`` 外全带 ``#[serde(default)]``，全默认样本挡不住
-"Python 改名 → Rust 静默回默认"）、``wire_events.jsonl``（WS 事件帧，含旁路四型）。
+"Python 改名 → Rust 静默回默认"）、``wire_events.jsonl``（WS 事件帧，含旁路四型）、
+``health_wire.json``（``GET /api/health`` 的 200 响应体——``home`` 同样带
+``#[serde(default)]``，漏读它就是身份判据静默失效）。
 
-消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应）与
-``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
+消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
+health）与 ``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
 重新生成：``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
 
 确定性：时间 / uuid / request_id 全用固定字面量；宿主时区钉 UTC——

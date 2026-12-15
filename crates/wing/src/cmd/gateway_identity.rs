@@ -15,16 +15,21 @@
 //! (`libs/core/wing/gateway/routes/health.py`), and every command that would
 //! claim, start or stop that gateway asks [`identity`] first.
 //!
-//! Five claiming points, one judge: the same `service == "wing-gateway"` line
-//! had been copied into four places (`ensure_gateway`, `start_gateway`'s
-//! already-running branch, `status`, `reload`), plus `stop`, which did not even
-//! look at health before posting `/api/shutdown`. Copying the comparison as
-//! well would only move the bug — so all five call [`identity`].
+//! One judge, one place: the same `service == "wing-gateway"` line had been
+//! copied into four places (`ensure_gateway`, `start_gateway`'s already-running
+//! branch, `status`, `reload`), `stop` posted `/api/shutdown` without looking at
+//! health at all, and `config` talked to whoever answered the endpoint — its
+//! `settings/set` writes **that** gateway's `config.yaml`. All of them ask
+//! [`identity`] now, as does `start_gateway`'s readiness poll (it hands the
+//! caller the endpoint it just spawned on).
 //!
 //! Two `health()` calls stay out of it — the post-shutdown poll that only asks
 //! whether the endpoint answers at all (`cmd/stop.rs`) and the TUI's restart
-//! probe (`app/settings.rs`): neither claims a gateway. The TUI's own connection
-//! path is not covered here either (`cmd::mod::run_tui` skips `ensure_gateway`).
+//! probe (`app/settings.rs`): neither claims a gateway.
+//!
+//! Not covered yet: the TUI's own connection path (`cmd::mod::run_tui` skips
+//! `ensure_gateway`) and its settings-panel restart (`app/settings.rs` posts
+//! `/api/shutdown` directly).
 //!
 //! Known asymmetry of the two sides' path rules: Python expands `~user`
 //! (`Path.expanduser()`), `util::wing_home` does not (no `getpwnam` in `std`).
@@ -75,11 +80,15 @@ impl ForeignGateway {
 /// Why a gateway's `WING_HOME` could not be judged at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownHome {
-    /// The gateway sent no `home` (an old gateway), or an empty one.
+    /// No usable `home` in the response: a gateway older than this CLI sent no
+    /// field, or the field is empty, or the gateway could not encode its path (a
+    /// non-UTF-8 `WING_HOME` goes out as `null` — it would not fit in JSON).
     Missing,
     /// The gateway sent a **relative** `home`: it is relative to *its* cwd, which
     /// this CLI cannot see. Resolving it here would name one of our directories
-    /// instead — the way a false claim (or a false refusal) was measured.
+    /// instead — the way a false claim (or a false refusal) was measured. This
+    /// repo's gateway always absolutizes (`os.path.abspath`), so a relative one
+    /// means another implementation — or a regression worth refusing to guess at.
     Relative,
 }
 
@@ -89,7 +98,10 @@ impl UnknownHome {
     /// `wing acp` / `--json` own stdout outright).
     pub fn warn(self, endpoint: &str) {
         let why = match self {
-            Self::Missing => "no `home` in /api/health",
+            Self::Missing => {
+                "no usable `home` in /api/health — an older gateway, or a WING_HOME \
+                 that is not valid UTF-8"
+            }
             Self::Relative => "a relative `home`, whose cwd this CLI cannot see",
         };
         tracing::warn!(

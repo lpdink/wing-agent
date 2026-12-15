@@ -4,6 +4,11 @@ use std::time::Duration;
 
 use super::backend_config::read_backend_gateway_config;
 
+/// The identity probe's own budget. `/api/health` answers from memory, so 2s is
+/// plenty — and the client's 60s default would make `wing stop` hang for a full
+/// minute on a black-hole address (WSL2 / containers drop the SYN).
+const IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// What one stop attempt found.
 ///
 /// [`stop_gateway`] maps each outcome to a human line; `wing restart` calls
@@ -67,11 +72,11 @@ pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOut
     let client = wing_api_client::GatewayClient::new(&http_base, api_key.as_deref())
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
-    match client.health().await {
-        Ok(health) if health.service == "wing-gateway" => {
+    match tokio::time::timeout(IDENTITY_PROBE_TIMEOUT, client.health()).await {
+        Ok(Ok(health)) if health.service == "wing-gateway" => {
             super::gateway_identity::ensure_own(&health, host, port)?;
         }
-        Ok(health) => {
+        Ok(Ok(health)) => {
             anyhow::bail!(
                 "the service at {host}:{port} answers /api/health as {:?}, not \
                  wing-gateway — refusing to shut down something this CLI cannot identify",
@@ -80,11 +85,21 @@ pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOut
         }
         // Nothing is listening: the answer `shutdown` would have given anyway,
         // one round trip earlier.
-        Err(wing_api_client::ApiClientError::Transport(e)) if e.is_connect() => {
+        Ok(Err(wing_api_client::ApiClientError::Transport(e))) if e.is_connect() => {
             return Ok(StopOutcome::NotRunning);
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             anyhow::bail!("failed to verify the gateway at {host}:{port}: {e}");
+        }
+        // No answer in time. Fail-closed: an unresponsive process is not
+        // something to shut down on a guess — stop it by hand, then `wing start`.
+        Err(_) => {
+            anyhow::bail!(
+                "the gateway at {host}:{port} did not answer /api/health within {}s — \
+                 refusing to shut down a gateway this CLI cannot identify (an unresponsive \
+                 process has to be stopped by hand)",
+                IDENTITY_PROBE_TIMEOUT.as_secs()
+            );
         }
     }
 

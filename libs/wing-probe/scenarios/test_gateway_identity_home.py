@@ -41,5 +41,5 @@ async def test_health_reports_the_gateways_own_wing_home(probe: Probe) -> None:
     assert Path(health["home"]) != Path.home() / ".wing", health
 
     # 根目录，不是 `.../core`：与 `get_wing_home().parent` 同一口径。
-    assert not Path(health["home"]).name == "core", health
+    assert Path(health["home"]).name != "core", health
     assert Path(health["home"]).is_absolute(), health

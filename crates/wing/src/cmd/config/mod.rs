@@ -197,6 +197,16 @@ pub async fn run(command: ConfigCommand, json: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // 身份判据（与 `ensure_gateway` / `status` / `stop` 同一份）：这个端点上若是
+    // **别人 home** 的网关，`settings/set` 写的就是别人的 `config.yaml`。`wing config`
+    // 刻意不 `ensure_gateway`（网关起不来时也要能用），但读写的是哪一份配置必须问清楚。
+    if let Ok(health) = client.health().await
+        && health.service == "wing-gateway"
+        && let Err(e) = super::gateway_identity::ensure_own(&health, &gw.host, gw.port)
+    {
+        eprintln!("wing config error: {e}");
+        return ExitCode::from(1);
+    }
     run_with(command, json, &client, &http_base).await
 }
 
