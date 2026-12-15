@@ -25,7 +25,7 @@ tags: [orchestration, scheduler, multi-agent, delivery, headless]
 - 任务文档放 `$WING_HOME/tasks/<task>/`（worktree 之外，不污染 diff）；先记 base commit 再派发（review 范围 = `<base>..HEAD`）。
 - 每个派发的 session 当场登记进 `scheduler_log.md` 并 `--tag`（角色 + `task=<name>`）；执行者自派的 reviewer 靠它的回执补记。别信记忆，信日志。
 - 不设 `--max-turns`；不改模板默认模型。子 agent 没有 AskUserQuestion——契约写明「不确定就自行决策并记录假设」。
-- 等子会话只有一条路，而且必须是长等：`wing wait <sid...> --timeout 1800`（Bash timeout 给 1900；`set -e` 脚本用 `|| true` 接住超时退出码）。超时先 `wing asks` 确认没在等回答（wait 不放行提问中的会话），再原样重等；不要几十秒一轮的短等。唤醒落在工具结果边界，长 sleep 会压住它。
+- 等子会话只有一条路，而且必须是长等：`wing wait <sid...> --timeout 1800`（Bash timeout 给 1900；`set -e` 脚本用 `|| true` 接住超时退出码）。`subtype=ask_pending` 按 `result` 里那行命令答一句再原样重 wait（wait 会放行提问中的会话）——ask 不是暂态，答不了就停下报上来，别拿它转圈（重 wait 只会毫秒级再返回同一个 `ask_pending`）；`status=timeout` 才是真的还没完，原样重等；不要几十秒一轮的短等。唤醒落在工具结果边界，长 sleep 会压住它。
 - 自己的任务不外包；执行者除那一轮 review 外不再派发；reviewer 一次都不派发。
 
 ## 流程

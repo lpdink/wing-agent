@@ -217,7 +217,7 @@ async fn next_event(gateway: &mut GatewayClient, timeout: Duration) -> Result<Op
 /// exists to report. Silently dropping it would answer "no pending asks" —
 /// with exit 0 — for a session that is blocked on one, so the drift fails the
 /// command instead.
-fn collect_asks(events: Vec<serde_json::Value>) -> Result<Vec<PendingAsk>> {
+pub(crate) fn collect_asks(events: Vec<serde_json::Value>) -> Result<Vec<PendingAsk>> {
     let mut asks = Vec::new();
     for value in events {
         match serde_json::from_value::<WingEvent>(value.clone()) {

@@ -22,14 +22,14 @@ tags: [cli, orchestration, reference, wake, headless]
 
 ## 唤醒与等待
 
-- `wing run` 默认登记「子会话 done/ask → 唤醒我」，目标 = `$WING_SESSION_ID`（Bash 工具注入）；不在 agent shell 里则静默关闭（`--notify-to` 指定）。收口一律长等：`wing wait <sid...> --timeout 1800`（Bash timeout 1900；`set -e` 脚本用 `|| true` 接住超时退出码再解析 JSON）。`status=timeout` 原样重等（wait 幂等），别的失败先看 `result`/`subtype`。wait 返回只说明这一轮结束（WS 的 TurnResult，或状态已 `idle`/`inactive`），不代表它下面已静息；done 信封才是整支静息的判据，所以通知保持默认开——信封随后到就按它判读，不是重复。
+- `wing run` 默认登记「子会话 done/ask → 唤醒我」，目标 = `$WING_SESSION_ID`（Bash 工具注入）；不在 agent shell 里则静默关闭（`--notify-to` 指定）。收口一律长等：`wing wait <sid...> --timeout 1800`（Bash timeout 1900；`set -e` 脚本用 `|| true` 接住超时退出码再解析 JSON）。`status=timeout` 原样重等（wait 幂等），别的失败先看 `result`/`subtype`——`subtype=ask_pending` **不是可重试的暂态**：按 `result` 里那行命令答一句，再原样重 wait 一轮；答不了就停下来问，别用 `|| true` 转圈（它毫秒级就返回，循环只是在同一秒里反复建订阅）。wait 返回只说明这一轮结束（WS 的 TurnResult，或状态已 `idle`/`inactive`，或 `waiting` = 有 ask 在挂），不代表它下面已静息；done 信封才是整支静息的判据，所以通知保持默认开——信封随后到就按它判读，不是重复。
 - **两条出口报同一套 `subtype` + `is_error`**：WS 的 `TurnResult` 与状态已 `idle`/`inactive` 的快照读同一份收口结论（后者取 `/api/session/info` 的 `last_turn_subtype`）——error 收口的会话在 idle 出口同样是 `is_error:true` + **退出码 1**。
 - **`--json` 的 `last_turn_end` 是那一次收口的时间戳**（本地 naive ISO，只有 idle 出口有）：`wing wait` 不跟踪 turn 身份，取的是**最后一次收口**轮次。拿它和你**派发 prompt 的时刻**比——不晚于那个时刻，说明你这一轮没落 `turn_result`（中断收场），读到的是上一轮的旧账。起手就已 `idle` 的会话照常采纳（那可能就是它正常的结论）。
 - 从未收口过的会话没有这两个字段，`subtype` 回落到 `success`。
 - **done = 整支静息**，不是「本轮说完」：它派出的会话还在跑时这次收口押住不投，等真静息才叫你。ask 永远立即送达。
 - **指向自己的 notify 带防环**：子会话用 `wing run -r <父> -p "汇报"` 给父传消息时，notify 想反向订阅父的收口，会与派发时的订阅成环——网关拒绝这条登记（回执 `notify: off (wake cycle: ...)`），**消息照发**。判据是边的形状：`--notify-to $WING_SESSION_ID` 同样防环；`--notify-to <别的会话>` / `wing wake` / `wing watch` 不做防环。
 - 同一 `(source, target, on_events)` 重复登记 = 刷新那一条订阅，不产生第二条投递路径。
-- **`wing wait` 不会放行提问中的会话**：它停在 waiting（有在挂的 ask）时既没有 TurnResult、状态也不是 idle，wait 不返回。超时先 `wing asks` 看提问，答完重 wait（wait 幂等）。
+- **`wing wait` 会放行提问中的会话**：停在 `waiting`（有在挂的 ask）的会话不会自己回到 idle（在 `--timeout` 的尺度内——ask 要几分钟才过期，那是调用方的时钟不是 wait 的），所以 wait 一看到提问就返回 `status=waiting` / `subtype=ask_pending`（退出码仍是 1——没静息），`pending_asks[0].tool_call_id` 与能照抄的答复命令都在 `result` 里（多问的 ask 是每题一行，`result` 会点名每一问）。照它答一句，然后原样重 wait（wait 幂等）——**同一个 ask 还挂着时重 wait 只会立刻再返回一次**，所以答不了就到此为止。`result` 里没带提问原文（快照没取到）时它会指路 `wing asks <sid>`；`subtype=ask_settled` 是探到 `waiting` 之后提问已经不在了（已答/取消/过期），这条原样重 wait 即可。
 - 唤醒落在工具结果边界上：长 sleep 会把唤醒压到睡醒才送达。等会话用长 wait，不用 sleep。
 
 ## 回答 ask
