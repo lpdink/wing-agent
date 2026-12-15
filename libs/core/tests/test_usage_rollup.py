@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
@@ -109,6 +110,9 @@ def _seed_mixed() -> None:
       不进任何会话桶，``sessions`` 也不计）；
     - **两类不进用量的行**：带 ``tool_call_id`` 的定向 Ask 答复（审计照写、卷不写）、
       ``duration_ms=None`` 的合成工具结果（审计与卷都不写）；
+    - **退化键**：``model`` / ``provider`` 为空串的 LLM 行 + ``tool_name`` 为空的工具行
+      （``LLMUsage.model`` 缺省就是 ``""``）——它们的格子与消息格同键，所以三侧事实
+      会合并成一行；两条源必须给出同一个桶（`/` 与 `''`），不能把这行过滤掉；
     - 窗口外的一行（``until`` 的次日）：窗口过滤必须把它挡掉。
     """
     record = AuditRecorder()
@@ -180,6 +184,19 @@ def _seed_mixed() -> None:
     seed_llm_call("edge-after", local_time(TODAY + timedelta(days=1), 0), prompt=1)
     # 空会话（NULL session_id）
     seed_llm_call(None, local_time(TODAY, 8), prompt=3, completion=0, cached=0)
+    # 退化键：model / provider 为空串的 LLM 行 + tool_name 为空的工具行 + 一条消息，
+    # 三者同一格（day × session × '' × '' × ''）
+    seed_llm_call(
+        "deg-1",
+        local_time(YESTERDAY, 16),
+        model="",
+        provider="",
+        prompt=2,
+        completion=0,
+        cached=0,
+    )
+    seed_tool_call("deg-1", local_time(YESTERDAY, 16), tool_name="")
+    seed_user_message("deg-1", local_time(YESTERDAY, 16))
     # 定向 Ask 答复：审计照写，用量口径不收
     record.record_user_message(
         "root-1",
@@ -261,6 +278,31 @@ class TestParity:
 
         assert rolled == lived
         assert rolled["earliest_day"] == built == SINCE_DAY.isoformat()
+
+    def test_degenerate_keys_are_merged_not_dropped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``model`` / ``provider`` / ``tool_name`` 为空串的行：与消息格同键，合并后仍可归因。
+
+        用 ``model <> ''`` / ``tool_name <> ''`` 过滤会把这行**整行丢掉**（现算源却有
+        ``/`` 与 ``''`` 两个桶）——按事实列（``llm_calls > 0`` / ``tool_calls > 0``）
+        过滤两条源才同解。
+        """
+        _seed_mixed()
+
+        def _models() -> dict:
+            return usage_report(since=SINCE, until=UNTIL, group_by="model", limit=200)
+
+        def _tools() -> dict:
+            return usage_report(since=SINCE, until=UNTIL, group_by="tool", limit=200)
+
+        rolled_models, lived_models = _models(), _live(monkeypatch, _models)
+        rolled_tools, lived_tools = _tools(), _live(monkeypatch, _tools)
+
+        assert rolled_models == lived_models
+        assert rolled_tools == lived_tools
+        assert "/" in {row["key"] for row in rolled_models["rows"]}
+        assert "" in {row["key"] for row in rolled_tools["rows"]}
 
     def test_empty_session_rows_are_counted_but_never_bucketed(
         self, monkeypatch: pytest.MonkeyPatch
@@ -552,21 +594,51 @@ class TestFallback:
 
 
 # ============================================================
-# 写侧事务性：审计行与卷格要么都在、要么都不在
+# 写侧：审计行与卷格同事务，但事实源优先
 # ============================================================
 
 
 class TestWriteTransaction:
-    def test_audit_row_and_rollup_cell_are_one_transaction(self) -> None:
-        """卷格写不进去 → 审计行也不落（回滚）；修好之后一条事件两处都到。"""
+    def test_rollup_and_audit_row_land_together(self) -> None:
+        """正常情况：一条事件 → 审计行 + 卷格同一个事务，两处都在。"""
+        db = get_database()
+
+        seed_llm_call("s1", local_time(TODAY, 9), prompt=10, completion=1, cached=0)
+
+        assert len(db.query("SELECT * FROM audit_llm_call")) == 1
+        assert _dump() == [
+            (
+                TODAY.isoformat(),
+                "s1",
+                "default",
+                "gpt-4",
+                "",
+                1,
+                0,
+                0,
+                0,
+                0,
+                10,
+                1,
+                0,
+                500,
+                0,
+            )
+        ]
+
+    def test_a_broken_rollup_never_costs_the_audit_row(self) -> None:
+        """卷表缺失（投影坏了）→ 审计行**照样落**（回退成只写审计行），卷格没有。
+
+        事实源的持久性不该依赖一张可随时重建的派生投影：卷少算由下一次重建补回。
+        """
         db = get_database()
         assert db.execute("DROP TABLE usage_rollup")
 
         seed_llm_call("s1", local_time(TODAY, 9), prompt=10, completion=1, cached=0)
 
-        assert db.query("SELECT * FROM audit_llm_call") == []
+        assert len(db.query("SELECT * FROM audit_llm_call")) == 1
 
-        # 表回来了（等价于重新迁移）：下一条事件两处都写
+        # 表回来了（等价于重新迁移）：重建把这条流水补进卷，数值与审计行一致
         assert db.execute(
             "CREATE TABLE usage_rollup ("
             " day TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',"
@@ -585,9 +657,7 @@ class TestWriteTransaction:
             " PRIMARY KEY (day, session_id, provider, model, tool_name)"
             ") WITHOUT ROWID"
         )
-        seed_llm_call("s1", local_time(TODAY, 10), prompt=10, completion=1, cached=0)
-
-        assert len(db.query("SELECT * FROM audit_llm_call")) == 1
+        assert ensure_usage_rollup() is True
         assert _dump() == [
             (
                 TODAY.isoformat(),
@@ -617,14 +687,13 @@ class TestWriteTransaction:
         degraded = Database(blocked)
         recorder = AuditRecorder(degraded)
 
-        seed_recorder = recorder
-        seed_recorder.record_user_message(
+        recorder.record_user_message(
             "s1",
             created_at=local_time(TODAY, 9),
             origin_session_id=None,
             sender="user",
         )
-        seed_recorder.on_event(
+        recorder.on_event(
             ToolCallResultEvent(
                 session_id="s1",
                 request_id="req",
@@ -641,3 +710,49 @@ class TestWriteTransaction:
 
         assert degraded.query("SELECT * FROM audit_user_message") == []
         assert degraded.query("SELECT * FROM audit_tool_call") == []
+
+
+# ============================================================
+# 调用点：读侧每实例只问一次；后台 job 的 runtime 入口
+# ============================================================
+
+
+class TestCallSites:
+    def test_one_report_asks_the_rollup_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """一次 ``/api/usage`` 只触发一次「卷可用吗」——四个读方法不各问一遍。
+
+        ``built=0`` 且建不起来时每次问都要等一次写锁（诊断档 250 ms），四次就是四倍。
+        """
+        _seed_mixed()
+        calls: list[int] = []
+        real = store_module.ensure_usage_rollup
+
+        def _counting(*args: Any, **kwargs: Any) -> bool:
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(store_module, "ensure_usage_rollup", _counting)
+
+        usage_report(since=SINCE, until=UNTIL, group_by="day")
+        assert len(calls) == 1
+
+        calls.clear()
+        usage_report(since="all", until=UNTIL, group_by="session", session_id="root-1")
+        assert len(calls) == 1
+
+    def test_runtime_job_entry_builds_once_and_then_short_circuits(
+        self, isolated_runtime: Any
+    ) -> None:
+        """后台 job 的入口（``WingRuntime.ensure_usage_rollup``）：建一次，之后短路。"""
+        _seed_mixed()
+        assert _built() is None
+
+        assert asyncio.run(isolated_runtime.ensure_usage_rollup()) is True
+        assert _built() == 1
+        before = _dump()
+
+        # 第二次只是 `built=1` 短路（不再 DELETE + 重扫三张审计表）
+        assert asyncio.run(isolated_runtime.ensure_usage_rollup()) is True
+        assert _dump() == before

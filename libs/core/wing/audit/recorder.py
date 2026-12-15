@@ -4,8 +4,10 @@
 
 用量口径的三条（LLM 调用 / 真实执行的工具调用 / accepted 用户消息）在**同一个事务**里
 跟着一行 ``usage_rollup`` 的 upsert（``wing/metrics/usage_rollup.py``）——卷是审计流水的
-派生投影，两者要么都在、要么都不在（不变量：卷的度量和 == 审计行数，见
-``tests/test_usage_rollup.py``）。**加新的审计写入方必须同事务维护卷**。
+派生投影，正常情况下两者同生共死（不变量：卷的度量和 == 审计行数，见
+``tests/test_usage_rollup.py``）。异常时**事实源优先**：卷写不进去就把审计行补写上去
+（见 :meth:`AuditRecorder._append`），卷少算由下一次重建补回。
+**加新的审计写入方必须同事务维护卷**。
 
 不变量：
   - ``ToolCallResultEvent.duration_ms is None`` = 未真实执行（中断合成 / 参数非法 /
@@ -22,6 +24,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from wing.common.logger import log
 from wing.db import Database, get_database
@@ -99,33 +102,50 @@ class AuditRecorder:
         except Exception as exc:  # 兜底：审计失败不影响 agent
             log.error(f"audit: failed to record {type(event).__name__}: {exc!r}")
 
-    def _record_llm_call(self, event: LLMCallMetricsEvent) -> None:
-        ts_ms, ts = _stamp(event.created_at)
+    def _append(
+        self,
+        sql: str,
+        params: tuple[Any, ...],
+        rollup: tuple[str, tuple[Any, ...]] | None = None,
+    ) -> None:
+        """写一条审计行，并在同一个事务里维护它的用量卷格。
+
+        库降级 / ``BEGIN IMMEDIATE`` 没开起来（``txn.live=False``）→ 这一笔**整条**丢掉
+        （审计行也不写）：与今天 ``execute()`` 返回 ``False`` 的 best-effort 语义一致，
+        不是本变更新丢的行。事务真的开着却没提交（块内某条语句失败，比如卷表缺失）→
+        审计行跟着回滚了，这时**补写审计行**：事实源的持久性不该依赖一张可随时重建的
+        派生投影（卷少算由 ``ensure_usage_rollup(force=True)`` 重建补回）。
+        """
         db = self._db()
         with db.transaction() as txn:
             if not txn.live:
-                # 库降级 / BEGIN IMMEDIATE 没开起来：这一笔**整条**丢掉（审计行也不写）
-                # ——与今天 `execute()` 返回 False 的 best-effort 语义一致，不是新丢的。
                 return
-            db.execute(
-                _INSERT_LLM_CALL,
-                (
-                    ts_ms,
-                    ts,
-                    event.session_id,
-                    event.request_id,
-                    event.model,
-                    event.provider,
-                    event.prompt_tokens,
-                    event.completion_tokens,
-                    event.cached_tokens,
-                    event.first_chunk_rt_ms,
-                    event.tokens_per_sec,
-                    event.duration_ms,
-                    event.stop_reason,
-                ),
-            )
-            db.execute(
+            db.execute(sql, params)
+            if rollup is not None:
+                db.execute(rollup[0], rollup[1])
+        if not txn.committed:
+            db.execute(sql, params)
+
+    def _record_llm_call(self, event: LLMCallMetricsEvent) -> None:
+        ts_ms, ts = _stamp(event.created_at)
+        self._append(
+            _INSERT_LLM_CALL,
+            (
+                ts_ms,
+                ts,
+                event.session_id,
+                event.request_id,
+                event.model,
+                event.provider,
+                event.prompt_tokens,
+                event.completion_tokens,
+                event.cached_tokens,
+                event.first_chunk_rt_ms,
+                event.tokens_per_sec,
+                event.duration_ms,
+                event.stop_reason,
+            ),
+            rollup=(
                 UPSERT_LLM_CALL,
                 (
                     ts,
@@ -137,30 +157,26 @@ class AuditRecorder:
                     event.cached_tokens,
                     event.duration_ms,
                 ),
-            )
+            ),
+        )
 
     def _record_tool_call(self, event: ToolCallResultEvent) -> None:
         if event.duration_ms is None:
             return
         ts_ms, ts = _stamp(event.created_at)
-        db = self._db()
-        with db.transaction() as txn:
-            if not txn.live:
-                return  # 库降级：审计行与卷格一起丢（同 `_record_llm_call`）
-            db.execute(
-                _INSERT_TOOL_CALL,
-                (
-                    ts_ms,
-                    ts,
-                    event.session_id,
-                    event.request_id,
-                    event.tool_name,
-                    event.tool_call_id,
-                    1 if event.tool_success else 0,
-                    event.duration_ms,
-                ),
-            )
-            db.execute(
+        self._append(
+            _INSERT_TOOL_CALL,
+            (
+                ts_ms,
+                ts,
+                event.session_id,
+                event.request_id,
+                event.tool_name,
+                event.tool_call_id,
+                1 if event.tool_success else 0,
+                event.duration_ms,
+            ),
+            rollup=(
                 UPSERT_TOOL_CALL,
                 (
                     ts,
@@ -169,7 +185,8 @@ class AuditRecorder:
                     0 if event.tool_success else 1,
                     event.duration_ms,
                 ),
-            )
+            ),
+        )
 
     def _record_compaction(self, event: CompactDoneEvent) -> None:
         if not event.session_id:
@@ -206,19 +223,20 @@ class AuditRecorder:
             return
         try:
             ts_ms, ts = _stamp(created_at)
-            db = self._db()
-            with db.transaction() as txn:
-                if not txn.live:
-                    return  # 库降级：审计行与卷格一起丢（同 `_record_llm_call`）
-                db.execute(
-                    _INSERT_USER_MESSAGE,
-                    (ts_ms, ts, session_id, origin_session_id, sender, tool_call_id),
-                )
-                if tool_call_id is None:
-                    db.execute(
+            self._append(
+                _INSERT_USER_MESSAGE,
+                (ts_ms, ts, session_id, origin_session_id, sender, tool_call_id),
+                # 定向 Ask 答复（带 tool_call_id）不进用量口径：审计照写，卷不写
+                # （与读侧的 `AND tool_call_id IS NULL` 同一个 gate）。
+                rollup=(
+                    (
                         UPSERT_USER_MESSAGE,
                         (ts, session_id, 1 if sender == "user" else 0),
                     )
+                    if tool_call_id is None
+                    else None
+                ),
+            )
         except Exception as exc:
             log.error(f"audit: failed to record user message for {session_id}: {exc!r}")
 

@@ -498,9 +498,10 @@ class WingRuntime:
     ) -> dict[str, Any]:
         """用量聚合报告（`GET /api/usage` 的数据源）——薄转发到 `wing.metrics`。
 
-        整条路径只读 `wing.db`：不水合会话、不发事件、不改状态（与
-        :meth:`cache_report` 同一条纪律）。异常按 service 层惯例：``ValueError``
-        = 输入语义非法，``LookupError`` = 会话在库里没有任何痕迹。
+        不水合会话、不发事件、不改会话状态（与 :meth:`cache_report` 同一条纪律）。
+        唯一的写是派生投影 ``usage_rollup``：没建好时第一次读先建一次
+        （`ensure_usage_rollup`），卷建不起来就回退现算。异常按 service 层惯例：
+        ``ValueError`` = 输入语义非法，``LookupError`` = 会话在库里没有任何痕迹。
         """
         return build_usage_report(
             since=since,
@@ -530,9 +531,11 @@ class WingRuntime:
     async def ensure_usage_rollup(self) -> bool:
         """把用量卷（``usage_rollup``）从审计流水建好（网关启动后的后台 job 入口）。
 
-        回填要扫三张 ``audit_*``（温 ~90 ms / 冷 ~0.55 s，700 MB 库）——整笔在
-        ``to_thread`` 里跑（与目录回填同一条纪律：不占事件循环）。``built=1`` 时只是
-        一条 meta 读（幂等短路），所以这个 job 可以按周期跑。
+        回填要扫三张 ``audit_*``（温 ~90 ms / 冷 ~0.55 s，700 MB 库）——放进
+        ``to_thread``，**调用线程**（事件循环）不等它跑完（与目录回填同一条纪律）。
+        注意：回填事务期间 ``Database`` 的门面锁整段被持有，其它线程的 DB 访问（含
+        事件循环线程上的审计写入）仍会等它——这是它只在 ``built=0`` 的那一次发生的
+        原因（``built=1`` 时只是一条 meta 读，幂等短路）。
 
         Returns:
             卷可用吗（``False`` = 没建起来，读侧会自己回退到现算路径）。

@@ -17,6 +17,13 @@
 事务没提交）时，``wing.metrics.store`` **回退到现算路径**——任何情况下都不返回全零。
 失败同时留一行 WARNING + ``record_error("db", "usage_rollup_build_failed")``。
 
+**回填期间门面锁被整段持有**：`Database.transaction()` 在整个 with 块里握着进程级的
+`_lock`（SQLite 也只有一条写连接、一把写锁）——所以重建期间同进程其它线程的 DB 访问
+（含事件循环线程上的审计写入）会排队等它跑完。`to_thread` 只是不让**调用线程**干等，
+不等于不阻塞事件循环。这正是它只在 ``built=0`` 的那一次发生的原因：后台 job 在启动后
+15 s 触发（不占首屏），读侧每实例只问一次（见 ``MetricsStore.rollup_ready``），此后
+``built=1`` 短路成一条 meta 读。今天的实测：温 ~90 ms / 冷 ~0.55 s（700 MB 库）。
+
 空值口径：源表可空的 ``session_id`` / ``provider`` 落 ``''``（``COALESCE``；DDL 是
 NOT NULL，裸插 NULL 会炸）；``sender_kind`` 可空 → ``CASE WHEN sender_kind='user'``
 （NULL → 0），与读侧现算路径同一表达式。``''`` 因此读作「无会话」（``''`` 不是合法
@@ -75,6 +82,10 @@ ON CONFLICT(day, session_id, provider, model, tool_name) DO UPDATE SET
 # 三条语句与上面的 upsert 同一口径（同一列 → 同一度量），差别只是从「一条事件」
 # 变成「全表按格分组」。回填前 :data:`_CLEAR_ROLLUP` 先把卷清空：审计流水是事实源，
 # 写侧 upsert 出来的那部分行会被重建覆盖——**叠加**会让同一条事实算两遍。
+#
+# `ON CONFLICT ... DO UPDATE SET x = x + excluded.x` 与 upsert 同形：一条 ``model``/``provider``
+# 为空的 LLM 行（或 ``tool_name`` 为空的工具行）与消息格同键，写侧会把它们累加进同一格，
+# 回填也必须合并——否则这里撞主键、整笔回滚，`built` 永远置不上（确定性失败）。
 
 _BACKFILL_LLM_CALL = """
 INSERT INTO usage_rollup (
@@ -86,6 +97,12 @@ SELECT substr(ts, 1, 10), COALESCE(session_id, ''), COALESCE(provider, ''), mode
        SUM(COALESCE(duration_ms, 0))
 FROM audit_llm_call
 GROUP BY substr(ts, 1, 10), COALESCE(session_id, ''), COALESCE(provider, ''), model
+ON CONFLICT(day, session_id, provider, model, tool_name) DO UPDATE SET
+    llm_calls = llm_calls + excluded.llm_calls,
+    prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+    completion_tokens = completion_tokens + excluded.completion_tokens,
+    cached_tokens = cached_tokens + excluded.cached_tokens,
+    llm_time_ms = llm_time_ms + excluded.llm_time_ms
 """
 
 _BACKFILL_TOOL_CALL = """
@@ -97,6 +114,10 @@ SELECT substr(ts, 1, 10), COALESCE(session_id, ''), '', '', tool_name,
        SUM(COALESCE(duration_ms, 0))
 FROM audit_tool_call
 GROUP BY substr(ts, 1, 10), COALESCE(session_id, ''), tool_name
+ON CONFLICT(day, session_id, provider, model, tool_name) DO UPDATE SET
+    tool_calls = tool_calls + excluded.tool_calls,
+    tool_errors = tool_errors + excluded.tool_errors,
+    tool_time_ms = tool_time_ms + excluded.tool_time_ms
 """
 
 _BACKFILL_USER_MESSAGE = """
@@ -108,6 +129,9 @@ SELECT substr(ts, 1, 10), COALESCE(session_id, ''), '', '', '',
 FROM audit_user_message
 WHERE tool_call_id IS NULL
 GROUP BY substr(ts, 1, 10), COALESCE(session_id, '')
+ON CONFLICT(day, session_id, provider, model, tool_name) DO UPDATE SET
+    user_messages = user_messages + excluded.user_messages,
+    human_messages = human_messages + excluded.human_messages
 """
 
 _BACKFILL: tuple[str, ...] = (
@@ -127,9 +151,12 @@ def _built(database: Database) -> bool:
     表还不存在（迁移没跑成）/ 库降级 → 当作「没建」：``Database.query`` 自己吞异常
     返回空列表，这里再兜一层裸异常——一条 meta 读不该把 ``/api/usage`` 打成 500，
     后面的 :func:`ensure_usage_rollup` 事务分支会给出权威答案（拿不到就是回退现算）。
+
+    等锁上限收紧到诊断档（与 ``MetricsStore._rows`` 同一条纪律）：这是每个读方法都
+    会走的一次查询，不该把门面锁按住稳态的 5 秒。
     """
     try:
-        rows = database.query(_BUILT)
+        rows = database.query(_BUILT, busy_timeout_ms=DIAGNOSTIC_BUSY_TIMEOUT_MS)
     except Exception as exc:  # pragma: no cover - query 自己就吞异常，这里是第二道网
         log.warning(f"usage_rollup: cannot read meta: {exc!r}")
         return False
@@ -147,14 +174,16 @@ def ensure_usage_rollup(
 ) -> bool:
     """卷可用吗；不可用（或 ``force``）就从三张审计表重建一次。
 
-    幂等：``built == 1`` 时只读一条 meta（~0.05 ms）直接返回 ``True``——所以每个读
-    方法都可以无脑调它。``force=True`` 跳过这条短路（重建 = 先清空再回填，结果逐值
-    相同，见 ``test_usage_rollup.py``）。
+    幂等：``built == 1`` 时只读一条 meta（µs 级）直接返回 ``True``——所以每个读
+    方法都可以无脑调它（`MetricsStore` 还会把答案缓存在实例上，一次请求只问一次）。
+    ``force=True`` 跳过这条短路（重建 = 先清空再回填，结果逐值相同，见
+    ``test_usage_rollup.py``）。
 
     等锁上限收紧到诊断档：拿不到写锁时宁可这次不建（读侧回退现算、后台 job 明天
     再来），也不要把进程级的库门面锁按住 5 秒。回填本身（温 ~90 ms / 冷 ~0.55 s）
-    在事务里持锁——这就是为什么它只在 ``built=0`` 的那一次发生，且由后台 job 在
-    启动后 15 s 触发（不占首屏）。
+    在事务里持锁——重建期间同进程其它线程的 DB 访问（含事件循环线程上的审计写入）
+    会排队，所以它只在 ``built=0`` 的那一次发生（后台 job 在启动后 15 s 触发 +
+    读侧每实例只问一次，见模块头）。
 
     Returns:
         ``True`` = 卷已建好且提交了（读侧可以读卷）；``False`` = 没建起来（库降级 /

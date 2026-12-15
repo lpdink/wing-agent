@@ -168,19 +168,23 @@ SELECT NULLIF(session_id, '') AS session_id, day AS day,
 FROM usage_rollup WHERE day >= ? AND day < ?{scope}
 """
 
-#: 模型维度的卷源：只有 LLM 格（``model <> ''``）——工具格与消息格天然带 0 的 token 列，
-#: 但它们的 ``model`` 是 ``''``，会被分进一个不存在的桶。
+#: 模型维度的卷源：只有**带 LLM 事实**的格（``llm_calls > 0``）。
+#:
+#: 用 ``llm_calls > 0`` 而不是 ``model <> ''``：``LLMUsage.model`` / ``provider`` 都可以是
+#: 空串（provider 不报模型名时），那样格子的键与消息格同形（``''``/``''``/``''``）——
+#: 过滤列名会把这行**整行丢掉**，而现算源会给出一个 ``provider/model`` 桶。按事实列
+#: 过滤则与现算源同解（合并格里的 LLM 事实仍归 model 维度，消息事实不归它）。
 _ROLLUP_MODEL_CONTRIBUTIONS = """
 SELECT provider, model, NULLIF(session_id, '') AS session_id, llm_calls,
        prompt_tokens, completion_tokens, cached_tokens, llm_time_ms
-FROM usage_rollup WHERE day >= ? AND day < ?{scope} AND model <> ''
+FROM usage_rollup WHERE day >= ? AND day < ?{scope} AND llm_calls > 0
 """
 
-#: 工具维度的卷源：只有工具格（``tool_name <> ''``）。
+#: 工具维度的卷源：只有**带工具事实**的格（``tool_calls > 0``，同上）。
 _ROLLUP_TOOL_CONTRIBUTIONS = """
 SELECT tool_name, NULLIF(session_id, '') AS session_id, tool_calls, tool_errors,
        tool_time_ms
-FROM usage_rollup WHERE day >= ? AND day < ?{scope} AND tool_name <> ''
+FROM usage_rollup WHERE day >= ? AND day < ?{scope} AND tool_calls > 0
 """
 
 #: 卷上的「有记录的第一天」：主键以 ``day`` 开头，``MIN(day)`` 是一次索引端点扫。
@@ -398,6 +402,10 @@ class MetricsStore:
 
     def __init__(self, database: Database | None = None) -> None:
         self._database = database if database is not None else get_database()
+        # 「卷可用吗」在本实例（= 一次请求）内只问一次：`ensure_usage_rollup` 成功时
+        # 是一条 meta 读（µs 级、幂等），但 ``built=0`` 且建不起来时每次问都要等一次
+        # 写锁（诊断档 250 ms）——四个读方法各问一次就是四倍。
+        self._rollup_ready: bool | None = None
 
     def database(self) -> Database:
         """本仓储读的那条连接（``database`` 参数只给测试 / 显式装配用）。"""
@@ -415,13 +423,19 @@ class MetricsStore:
             sql, params, busy_timeout_ms=DIAGNOSTIC_BUSY_TIMEOUT_MS
         )
 
-    def _sources(self, window: Window) -> _Sources:
-        """本次读用哪套源：卷建好/建起来了就用卷，否则回退现算。
+    def rollup_ready(self) -> bool:
+        """卷可用吗（本实例内只问一次）。
 
-        每个读方法各自问一次（一次 ``/api/usage`` 通常是 ``totals`` + 维度两次），
-        代价是一条 ``SELECT built FROM usage_rollup_meta WHERE id = 1``（µs 级）。
+        端点路径上唯一会写库的一次调用：卷没建好就现建一次。建不起来返回 ``False``，
+        此后本实例的每次读都走现算源（``_live_sources``）——不会静默返回全零。
         """
-        if ensure_usage_rollup(self.database()):
+        if self._rollup_ready is None:
+            self._rollup_ready = ensure_usage_rollup(self._database)
+        return self._rollup_ready
+
+    def _sources(self, window: Window) -> _Sources:
+        """本次读用哪套源：卷建好/建起来了就用卷，否则回退现算。"""
+        if self.rollup_ready():
             return _rollup_sources(window)
         return _live_sources(window)
 
@@ -495,11 +509,7 @@ class MetricsStore:
         两条源逐值相同（对拍单测钉住）：卷就是审计流水的投影，``day`` 与
         ``substr(ts, 1, 10)`` 是同一表达式。库为空 → ``None``。
         """
-        sql = (
-            _ROLLUP_EARLIEST_DAY
-            if ensure_usage_rollup(self.database())
-            else _EARLIEST_DAY
-        )
+        sql = _ROLLUP_EARLIEST_DAY if self.rollup_ready() else _EARLIEST_DAY
         rows = self._rows(sql, ())
         return _text(rows[0]["day"]) if rows else None
 
