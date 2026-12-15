@@ -1,6 +1,7 @@
 //! `wing status` — show gateway daemon status via HTTP.
 
 use super::backend_config::read_backend_gateway_config;
+use super::gateway_identity::{Identity, identity};
 
 /// The commit this binary was built from (`build.rs` injects it).
 const CLI_COMMIT: &str = env!("WING_COMMIT_HASH");
@@ -26,7 +27,6 @@ pub async fn show_status() {
 
     match client.health().await {
         Ok(health) if health.service == "wing-gateway" => {
-            use super::gateway_identity::{Identity, identity};
             match identity(&health, &config.host, config.port) {
                 // 端点上有一个网关，只是它读的是别人的 home：不是「没在跑」（那是谎报），
                 // 更不能报成「在跑」（`wing ps` 列出别人的任务就是这么来的）。

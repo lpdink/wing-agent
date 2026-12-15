@@ -21,11 +21,10 @@
 //! look at health before posting `/api/shutdown`. Copying the comparison as
 //! well would only move the bug — so all five call [`identity`].
 //!
-//! Three `health()` calls stay out of it: the post-shutdown poll that only asks
-//! whether the endpoint answers at all (`cmd/stop.rs`), the TUI's restart probe
-//! (`app/settings.rs`) — neither claims a gateway — and the TUI's own connection
-//! path, which is not covered by this step at all and is the next thing to wire
-//! up (`cmd::mod::run_tui` skips `ensure_gateway`).
+//! Two `health()` calls stay out of it — the post-shutdown poll that only asks
+//! whether the endpoint answers at all (`cmd/stop.rs`) and the TUI's restart
+//! probe (`app/settings.rs`): neither claims a gateway. The TUI's own connection
+//! path is not covered here either (`cmd::mod::run_tui` skips `ensure_gateway`).
 //!
 //! Known asymmetry of the two sides' path rules: Python expands `~user`
 //! (`Path.expanduser()`), `util::wing_home` does not (no `getpwnam` in `std`).
