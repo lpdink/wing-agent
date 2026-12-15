@@ -389,6 +389,28 @@ class TestFileLogStreaming:
         # 什么都没写进去：没有尾部边界要恢复。
         assert not log.requires_recovery()
 
+    def test_other_oserror_when_creating_the_history_file_is_not_translated(
+        self, tmp_path, monkeypatch
+    ):
+        """同一处的其它 errno（权限 / 只读挂载）不冒充磁盘满。"""
+        import errno
+
+        from wing.common.fs import OutOfSpaceError
+        from wing.store.file import FileMessageLog
+
+        log = FileMessageLog(tmp_path / "session-dir")
+
+        def boom(*_args, **_kwargs):
+            raise OSError(errno.EACCES, "Permission denied")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("wing.store.file.open", boom, raising=False)
+            with pytest.raises(OSError) as caught:
+                log.append([{"role": "user", "content": "x"}])
+
+        assert not isinstance(caught.value, OutOfSpaceError)
+        assert caught.value.errno == errno.EACCES
+
     def test_full_disk_append_keeps_uncertain_outcome_but_names_the_cause(
         self, tmp_path, monkeypatch
     ):
