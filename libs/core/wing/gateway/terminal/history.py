@@ -29,6 +29,7 @@ class TerminalHistory:
             self._chunks.append(data)
         elif self._chunks and len(self._chunks[-1]) + size <= _BLOCK_BYTES:
             tail = self._chunks[-1]
+            # Immutable blocks are already at least _BLOCK_BYTES long.
             assert isinstance(tail, bytearray)
             tail.extend(data)
         else:

@@ -176,6 +176,8 @@ async def test_terminal_replays_to_replacement_viewer_and_reports_exit(
                 assert isinstance(replay, bytes)
                 assert b"old-history\r\n" not in replay
                 assert b"history-line-0100\r\n" not in replay
+                # The shell prompt can occupy one line of the replay window.
+                assert b"history-line-0102\r\n" in replay
                 assert (
                     b"history-line-5098\r\nhistory-line-5099\r\n" + session_line
                     in replay
