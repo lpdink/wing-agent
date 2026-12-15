@@ -241,8 +241,11 @@ pub enum Command {
     /// Block until specified sessions finish.
     ///
     /// Accepts multiple session IDs. Polls session status via HTTP
-    /// and listens for TurnResult events via WebSocket. Returns when
-    /// all sessions reach a terminal state (idle/inactive).
+    /// and listens for TurnResult and Ask events via WebSocket. Returns
+    /// when all sessions reach a terminal state — idle/inactive (the
+    /// turn closed), waiting (blocked on an Ask, reported as
+    /// `subtype=ask_pending` with the `tool_call_id` that unblocks it) —
+    /// or when `--timeout` runs out.
     Wait {
         /// Session IDs to wait for (space-separated).
         session_ids: Vec<String>,
