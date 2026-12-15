@@ -1,5 +1,5 @@
-# wing/background.py
-"""BackgroundScheduler — 进程内周期任务宿主。
+# wing/background/scheduler.py
+"""BackgroundScheduler —— 进程内周期任务宿主。
 
 单 asyncio task 顺序驱动多个周期 job。**不是真线程**：job 本身是 async 的
 （如逐出会话要 await provider client 关闭），线程只会把并发推到别处。
@@ -10,10 +10,8 @@
   - **生命周期显式**：start/stop 由进程宿主调用（gateway lifespan），
     不 start 就完全不跑——单测与嵌入式使用零副作用。
 
-现有 job：session 逐出（``SessionReaper``）、自动归档（``SessionArchiver``）、
-用量目录回填（``WingRuntime.backfill_session_catalog``）、wing.db 空间回收
-（``gateway.server._reclaim_db``）；将来的后台机制（dreaming 等）直接
-``add_job`` 复用同一宿主。
+本模块只有宿主，不含任何具体任务：每个任务自己声明名称 / 周期 / 首轮延迟 / 回调 /
+依赖（同级模块，清单见 :func:`wing.background.install_background_jobs`）。
 """
 
 from __future__ import annotations
@@ -21,10 +19,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
+from wing.background.job import JobCallback, PeriodicJob
 from wing.common.logger import log
 from wing.telemetry.registry import registry
 
@@ -44,9 +42,6 @@ _job_last_success = registry.gauge(
     ("job",),
 )
 
-JobCallback = Callable[[], Awaitable[Any] | None]
-"""周期 job 的形态：同步函数或协程函数（返回值忽略）。"""
-
 
 @dataclass
 class _Job:
@@ -62,7 +57,7 @@ class BackgroundScheduler:
     用法::
 
         scheduler = BackgroundScheduler()
-        scheduler.add_job("session-eviction", 300.0, reaper.sweep)
+        scheduler.add_job("example", 300.0, callback)
         scheduler.start()
         ...
         await scheduler.stop()
@@ -127,6 +122,21 @@ class BackgroundScheduler:
         log.info(
             f"Background job registered: {name} "
             f"(every {interval:.1f}s, first in {first_delay:.1f}s)"
+        )
+
+    def replace_job(self, job: PeriodicJob) -> None:
+        """装上一个任务声明（幂等：同名先摘再装 = replace）。
+
+        幂等性是语义的一部分：转入正常模式失败后的重试会拿到一个**新的** runtime
+        （同一份配置、新的 SessionManager），旧 job 若留着就会把回调绑在旧对象上——
+        名字相同，``jobs`` 里始终只有一个。
+        """
+        self.remove_job(job.name)
+        self.add_job(
+            job.name,
+            job.interval_seconds,
+            job.callback,
+            initial_delay_seconds=job.initial_delay_seconds,
         )
 
     def remove_job(self, name: str) -> None:
