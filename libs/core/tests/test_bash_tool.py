@@ -315,13 +315,14 @@ class TestFormatting:
 _SPILL_RE = re.compile(r"full result saved to: (?P<path>\S*wing_truncated_\S+?\.txt)")
 
 
+def _tmp_dir() -> Path:
+    """落盘目录：当前 `WING_HOME` 下的 `tmp`（每测试一枚临时目录）。"""
+    return get_wing_home() / "tmp"
+
+
 def _capture(max_chars: int = 100, keep_chars: int = 10, **kwargs) -> _Capture:
-    """收集器替身：落盘目录用当前 `WING_HOME`（每测试一枚临时目录）。"""
     return _Capture(
-        max_chars=max_chars,
-        keep_chars=keep_chars,
-        tmp_dir=get_wing_home() / "tmp",
-        **kwargs,
+        max_chars=max_chars, keep_chars=keep_chars, tmp_dir=_tmp_dir(), **kwargs
     )
 
 
@@ -390,13 +391,14 @@ class TestCapture:
         assert saved.name.startswith("wing_truncated_")
 
     async def test_over_limit_only_keeps_keep_chars_in_memory(self):
-        """内存里只留头尾各 keep_chars 个字符：灌 8 MB 也不涨。"""
+        """内存里只留头尾各 keep_chars 个字符：灌 8 MB，一个字节都不留在 `_raw` 里。"""
         capture = _capture(max_chars=64, keep_chars=7)
 
         for _ in range(128):
             capture.feed(b"a" * 65536)
         capture.eof()
 
+        assert capture._raw == []  # 越过阈值那一批已经倒进落盘文件、不在内存里
         assert len(capture._head) == len(capture._tail) == 7
         text = capture.text()
         assert "original length: 8388608 chars" in text
@@ -415,6 +417,31 @@ class TestCapture:
         assert "capped at the 32 bytes spill cap" in text
         assert "original length: 1000 chars" in text
 
+    async def test_head_keeps_filling_across_chunks(self):
+        """阈值那一批不够填满头（阈值 < keep）：后面的 chunk 接着填，尾一直跟到最后。"""
+        capture = _capture(max_chars=4, keep_chars=6)
+        for char in "abcdefghijkl":
+            capture.feed(char.encode())
+        capture.eof()
+
+        text = capture.text()
+
+        assert text.startswith("abcdef\n"), text
+        assert text.endswith("\nghijkl"), text
+        assert "original length: 12 chars" in text
+
+    async def test_cut_short_stream_says_so_in_the_marker(self):
+        """reader 被取消（join 超时）→ 标记里说明「断了」，N 不冒充完整长度。"""
+        capture = _capture(max_chars=10, keep_chars=3)
+        capture.feed(b"a" * 100)
+        capture.cut_short()
+        capture.eof()
+
+        text = capture.text()
+
+        assert "stream cut off after 100 chars;" in text
+        assert "full result saved to:" in text
+
     async def test_zero_keep_chars_still_truncates(self):
         capture = _capture(max_chars=10, keep_chars=0)
         capture.feed(b"abcdefghijklmno")
@@ -429,6 +456,11 @@ class _FakeStream:
     def __init__(self, chunks: list[bytes], error: Exception | None = None) -> None:
         self._chunks = list(chunks)
         self._error = error
+
+    @property
+    def remaining(self) -> int:
+        """还没被读走的 chunk 数（断言「reader 有没有提前退出」）。"""
+        return len(self._chunks)
 
     async def read(self, n: int) -> bytes:
         if self._error is not None and not self._chunks:
@@ -464,6 +496,20 @@ class TestPump:
 
         assert capture.text() == ""
 
+    async def test_capture_failure_keeps_draining_the_pipe(self):
+        """收集侧抛异常 → 停止收集、**继续排空**（reader 一死，子进程又卡在写管道上）。"""
+
+        class _BoomCapture(_Capture):
+            def feed(self, chunk: bytes) -> None:
+                raise RuntimeError("capture exploded")
+
+        stream = _FakeStream([b"one", b"two", b"three"])
+        capture = _BoomCapture(max_chars=100, keep_chars=10, tmp_dir=_tmp_dir())
+
+        await _pump(_as_stream(stream), capture)
+
+        assert stream.remaining == 0, "reader 提前退出了：管道会被写满"
+
     async def test_read_error_keeps_what_was_already_read(self):
         """管道读取失败（对端已关）当作读完：已收到的字节仍要留下。"""
         capture = _capture()
@@ -480,26 +526,43 @@ class TestJoin:
         capture = _capture()
         task = asyncio.create_task(_pump(_as_stream(_FakeStream([b"out"])), capture))
 
-        await _join([task], timeout=1.0)
+        assert await _join([task], timeout=1.0) == []
 
         assert task.done() and capture.text() == "out"
 
+    async def test_reader_failure_is_logged_not_raised(self, wing_warnings):
+        """reader 自己炸了只记一条 warning——排空失败不该把工具调用一起带走。"""
+
+        async def _boom() -> None:
+            raise ValueError("reader exploded")
+
+        task = asyncio.create_task(_boom())
+
+        assert await _join([task], timeout=1.0) == []
+        assert any("reader exploded" in message for message in wing_warnings)
+
     async def test_pending_readers_are_cancelled_and_awaited(self):
-        """有界等待：hang 住的 reader 到点被取消，不留悬空 task。"""
+        """有界等待：hang 住的 reader 到点被取消、不留悬空 task，并如实报「没读完」。"""
         capture = _capture()
         tasks = [
             asyncio.create_task(_pump(_as_stream(_Never([])), capture))
             for _ in range(2)
         ]
 
-        await _join(tasks, timeout=0.05)
+        cancelled = await _join(tasks, timeout=0.05)
 
+        assert set(cancelled) == set(tasks)
         assert all(task.cancelled() for task in tasks)
 
 
-def _python_out(text: str) -> str:
-    """一条把 `text` 原样写到 stdout 的命令（用当前解释器，不赌 PATH）。"""
-    return f"""{sys.executable} -c "import sys; sys.stdout.write('{text}')" """.strip()
+def _python_out(count: int, char: str = "a") -> str:
+    """一条往 stdout 打 ``count`` 个 ``char`` 的命令（用当前解释器，不赌 PATH）。
+
+    体量走 ``*`` 而不是把字面量拼进命令行：Linux 单条 argv 上限 128 KiB
+    （``MAX_ARG_STRLEN``），把 512 KiB 的字面量塞进 ``-c`` 的引号里会直接
+    ``[Errno 7] Argument list too long``，命令根本没跑（macOS 上不设这个限）。
+    """
+    return f"""{sys.executable} -c "import sys; sys.stdout.write('{char}' * {count})" """.strip()
 
 
 class TestLargeOutput:
@@ -511,7 +574,7 @@ class TestLargeOutput:
         ctx = _StubCtx(yolo=True, cwd=tmp_path)
 
         started = time.monotonic()
-        result = await execute_shell(_python_out(payload), ctx=ctx, timeout=30)
+        result = await execute_shell(_python_out(512 * 1024), ctx=ctx, timeout=30)
         elapsed = time.monotonic() - started
 
         assert elapsed < 5, (
@@ -556,8 +619,56 @@ class TestLargeOutput:
         from wing.agent.tool_executor import _maybe_truncate
 
         ctx = _StubCtx(yolo=True, cwd=tmp_path)
-        result = await execute_shell(_python_out("a" * 524288), ctx=ctx, timeout=30)
+        result = await execute_shell(_python_out(524288), ctx=ctx, timeout=30)
 
+        assert _maybe_truncate(result) == result
+
+    async def test_cut_off_stream_is_marked_in_the_result(
+        self, tmp_path, _isolate_config
+    ):
+        """有进程还攥着管道 → 残流等不到 EOF → 标记说「断了」，不拿已读量冒充全文。
+
+        那个进程得跳出进程组（`os.setsid()`），否则 `kill_process_group` 把它一起收走、
+        管道立刻 EOF，这条路径就走不到。输出只有 200 字符，但 `original length` 若不加
+        说明，模型会以为拿到的是全文。
+        """
+        _isolate_config.tool_result_truncate.max_length = 50
+        _isolate_config.tool_result_truncate.keep_chars = 5
+        ctx = _StubCtx(yolo=True, cwd=tmp_path)
+        escaped = (
+            f"""{sys.executable} -c "import os, time; os.setsid(); time.sleep(10)" """
+        )
+
+        with pytest.raises(ToolError) as excinfo:
+            await execute_shell(
+                f"({escaped.strip()} &); {_python_out(200)}; sleep 30",
+                ctx=ctx,
+                timeout=1,
+            )
+
+        result = str(excinfo.value)
+        assert "Command timed out after" in result, result
+        assert "stream cut off after 200 chars;" in result, result
+        assert _spill_path(result).read_text(encoding="utf-8") == "a" * 200
+
+    async def test_small_threshold_does_not_nest_two_markers(
+        self, tmp_path, _isolate_config
+    ):
+        """阈值小到「信封把截断后的消息顶回阈值之上」也不能再截一刀（标记套标记）。
+
+        `[exit code: …]` 首行 + 标记本身会把 Bash 的截断结果顶过 120 字符，
+        今天这条路上模型会看到两个 `original length`、两个落盘文件。
+        """
+        from wing.agent.tool_executor import _maybe_truncate
+
+        _isolate_config.tool_result_truncate.max_length = 120
+        _isolate_config.tool_result_truncate.keep_chars = 20
+        ctx = _StubCtx(yolo=True, cwd=tmp_path)
+
+        result = await execute_shell(_python_out(360), ctx=ctx, timeout=30)
+
+        assert len(result) > 120, "夹具自检：信封要把它顶回阈值之上"
+        assert result.count("[truncated,") == 1, result
         assert _maybe_truncate(result) == result
 
     async def test_disabled_truncation_still_caps_and_warns_once(
@@ -569,8 +680,8 @@ class TestLargeOutput:
         monkeypatch.setattr("wing.tools.builtin.bash._warned_hard_cap", False)
         ctx = _StubCtx(yolo=True, cwd=tmp_path)
 
-        first = await execute_shell(_python_out("a" * 4096), ctx=ctx, timeout=30)
-        second = await execute_shell(_python_out("a" * 4096), ctx=ctx, timeout=30)
+        first = await execute_shell(_python_out(4096), ctx=ctx, timeout=30)
+        second = await execute_shell(_python_out(4096), ctx=ctx, timeout=30)
 
         assert "original length: 4096 chars" in first
         assert _spill_path(first).read_text(encoding="utf-8") == "a" * 4096

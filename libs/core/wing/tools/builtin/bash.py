@@ -158,10 +158,11 @@ def _parse_feedback(feedback: str) -> str | None:
 #: StreamReader 的缓冲放空，协议随之恢复读，管道不会被反压卡住。
 _READ_CHUNK = 65536
 
-#: 截断被关掉（``tool_result_truncate.max_length`` 为 null / 负数）时仍然兜的字符上限，
-#: 与落盘上限取同一个数。关掉截断不等于允许无限：没有它，``yes`` 就把今天的 6.5 GB
-#: 形态原样留在原地。
-_DISABLED_HARD_CAP_CHARS = SPILL_CAP_BYTES
+#: 截断被关掉（``tool_result_truncate.max_length`` 为 null / 负数）时仍然兜的**字符**上限。
+#: 按字符记账（不是字节，别把它写成 SPILL_CAP_BYTES）：8 M 字符 ≈ 8 MiB 的 ASCII 原文，
+#: ``text()`` 再拼一份、两条流各一份，最坏几十 MiB——关掉截断不该等于把今天的 6.5 GB
+#: 请回来。
+_DISABLED_HARD_CAP_CHARS = 8 * 1024 * 1024
 
 _warned_hard_cap = False
 
@@ -219,6 +220,7 @@ class _Capture:
         self._head = ""
         self._tail = ""
         self._spill: SpillWriter | None = None
+        self._cut_short = False
 
     def feed(self, chunk: bytes) -> None:
         """收一段字节（流还没到 EOF）。"""
@@ -231,17 +233,33 @@ class _Capture:
         """
         self._accept(self._decoder.decode(b"", True))
 
+    def cut_short(self) -> None:
+        """流被掐断（reader 在 join 超时里被取消）：标记里要说清楚。
+
+        不标的话 ``original length: N chars`` 会拿「已读到的量」冒充完整长度，落盘文件
+        也不是全文——§失败可见性：宁可说「断了」，不能让模型以为拿到的是全部。
+        """
+        self._cut_short = True
+
+    def close(self) -> None:
+        """关掉落盘文件（幂等）。``_execute_command`` 的 ``finally`` 里总会调一次。"""
+        if self._spill is not None:
+            self._spill.close()
+
     def text(self) -> str:
         """已收下的内容：未超限 → 原文；超限 → 头 + 标记 + 尾。"""
         if self._spill is None:
             return "".join(self._raw)
-        self._spill.close()
+        self.close()
         keep = min(self._keep, self._total // 2)
+        note = self._spill.note()
+        if self._cut_short:
+            note = f"stream cut off after {self._total} chars; {note}"
         return head_tail_marker_parts(
             self._head[:keep],
             self._tail[-keep:] if keep else "",
             original_length=self._total,
-            note=self._spill.note(),
+            note=note,
         )
 
     def _accept(self, text: str) -> None:
@@ -276,9 +294,14 @@ async def _pump(stream: asyncio.StreamReader | None, capture: _Capture) -> None:
     """把一条管道排空进 ``capture``，直到 EOF 或读失败。
 
     与 ``process.wait()`` 并发跑：子进程写满管道时不会再卡在 ``write(2)`` 上。
+
+    **收集侧出什么事都不能停读**：reader 一死，管道又会被写满，子进程卡回 ``write(2)``
+    ——「早跑完了却报 Command timed out」原样回来（触发条件从「输出 >128 KiB」换成
+    「收集抛了一次」）。所以 ``feed`` 抛异常就停止收集、继续排空。
     """
     if stream is None:
         return
+    collecting = True
     while True:
         try:
             chunk = await stream.read(_READ_CHUNK)
@@ -286,12 +309,21 @@ async def _pump(stream: asyncio.StreamReader | None, capture: _Capture) -> None:
             break
         if not chunk:
             break
-        capture.feed(chunk)
-    capture.eof()
+        if not collecting:
+            continue
+        try:
+            capture.feed(chunk)
+        except Exception as error:  # noqa: BLE001 — 见上：绝不因收集失败停读
+            collecting = False
+            log.warning("pipe capture failed, draining without collecting: %s", error)
+    if collecting:
+        capture.eof()
 
 
-async def _join(readers: list[asyncio.Task[None]], timeout: float) -> None:
-    """有界等残流：超时就把还没读完的 reader 取消掉，不留悬空 task。"""
+async def _join(
+    readers: list[asyncio.Task[None]], timeout: float
+) -> list[asyncio.Task[None]]:
+    """有界等残流。返回被取消（= 没读完）的 reader 清单：调用方据此标「流被掐断」。"""
     done, pending = await asyncio.wait(readers, timeout=timeout)
     for task in pending:
         task.cancel()
@@ -301,6 +333,7 @@ async def _join(readers: list[asyncio.Task[None]], timeout: float) -> None:
         error = task.exception() if not task.cancelled() else None
         if error is not None:
             log.warning("pipe reader failed: %s", error)
+    return list(pending)
 
 
 async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
@@ -325,26 +358,29 @@ async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
         )
 
         hook_id = ctx.register_interrupt_hook(lambda: kill_process_group(process))
-        # 落盘目录与 `_maybe_truncate` 同一个：p-3 的保留期 sweep 覆盖它。
+        # 落盘目录与 `_maybe_truncate` 同一个（同目录、同前缀；目前没有保留期清扫）。
         tmp_dir = get_wing_home() / "tmp"
         out = _Capture(max_chars=max_chars, keep_chars=keep_chars, tmp_dir=tmp_dir)
         err = _Capture(max_chars=max_chars, keep_chars=keep_chars, tmp_dir=tmp_dir)
         # 排空从一开始就与 wait() 并发——这是「>128 KiB 输出死锁」的正解。
-        readers = [
-            asyncio.create_task(_pump(process.stdout, out)),
-            asyncio.create_task(_pump(process.stderr, err)),
-        ]
+        readers = {
+            asyncio.create_task(_pump(process.stdout, out)): out,
+            asyncio.create_task(_pump(process.stderr, err)): err,
+        }
         try:
             try:
                 with measure_tool_execution(timeout):
                     await asyncio.wait_for(process.wait(), timeout=timeout)
             except asyncio.TimeoutError:
                 kill_process_group(process)
-                await _join(readers, 0.5)  # 有界等残流：kill 之后剩下的那一截
+                # 有界等残流：kill 之后剩下的那一截。等不到就标「断了」（见下）。
+                for task in await _join(list(readers), 0.5):
+                    readers[task].cut_short()
                 elapsed = int(time.monotonic() - start_time)
                 raise ToolError(_format_timeout_result(out.text(), err.text(), elapsed))
 
-            await _join(readers, 1.0)
+            for task in await _join(list(readers), 1.0):
+                readers[task].cut_short()
         except asyncio.CancelledError:
             # 被打断：杀进程组（幂等——hook 通常已杀过）后透传取消。兜住
             # 「取消在 hook 之后才到达 / 重投取消」的窗口，绝不留迟到副作用。
@@ -353,11 +389,13 @@ async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
             # 短路会丢掉「组长已死、孤儿仍在」的清理形态，故保留现状——窗口
             # 是 reap → killpg 的微秒级，hook 重放让每次打断最多试 3 次。
             kill_process_group(process)
-            for reader in readers:
-                reader.cancel()
+            for task in readers:
+                task.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
             raise
         finally:
+            out.close()
+            err.close()
             ctx.unregister_interrupt_hook(hook_id)
 
         rc = process.returncode if process.returncode is not None else -1

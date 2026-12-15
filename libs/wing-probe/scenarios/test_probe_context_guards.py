@@ -47,10 +47,11 @@ REWIND_MODEL = "probe/context-guard-rewind"
 ROUTE_MODEL = "probe/context-guard-route"
 TRUNCATE_MODEL = "probe/context-guard-truncate"
 
-#: 超限截断的参数：阈值压到几百字节级，让一次普通 Bash 输出就超限。
-#: 阈值要**大于**截断后那条消息的长度（`[exit code: …]` 行 + 头尾 + 标记 ≈ 220 字符），
-#: 否则 `_maybe_truncate` 会对着 Bash 已经截断过的字符串再截一刀。
-TRUNCATE_LIMITS = {"max_length": 600, "keep_chars": 20}
+#: 超限截断的参数：阈值压到百字节级，让一次普通 Bash 输出就超限。
+#: 阈值**小于**截断后那条消息的长度（`[exit code: …]` 首行 + 头尾 + 标记 ≈ 270 字符）是
+#: 故意的：信封把消息顶回阈值之上，`_maybe_truncate` 若不认得「这已经是我们拆过的」
+#: 就会再拆一刀（标记套标记、两个落盘文件）。
+TRUNCATE_LIMITS = {"max_length": 120, "keep_chars": 20}
 
 #: 关闭截断：`max_length: null`（配置文档里 "null 或负数 = 关闭"）。
 TRUNCATE_OFF = {"max_length": None}
@@ -58,7 +59,7 @@ TRUNCATE_OFF = {"max_length": None}
 #: 长输出的固定形状（头 / 尾各一段可断言的内容，中间是填充）。
 LONG_HEAD = "HEAD-" + "h" * 60
 LONG_TAIL = "t" * 60 + "-TAIL"
-LONG_OUTPUT = f"{LONG_HEAD}{'m' * 900}{LONG_TAIL}"
+LONG_OUTPUT = f"{LONG_HEAD}{'m' * 240}{LONG_TAIL}"
 
 #: 截断标记（`common/truncate.head_tail_marker` 的字节契约）。
 MARKER_RE = re.compile(
@@ -434,12 +435,13 @@ async def test_tool_result_truncation_policy_switches_at_runtime(probe: Probe) -
     输出超过阈值就边读边落盘、上下文里只留头尾，`_maybe_truncate` 拿到的是已经短了的
     字符串（no-op）。
 
-    WHEN ①`max_length: null`（关闭）→ ②`max_length=600 / keep_chars=20`（一次长输出
+    WHEN ①`max_length: null`（关闭）→ ②`max_length=120 / keep_chars=20`（一次长输出
     必超限）→ ③保持超限但 `$WING_HOME/core/tmp` 被一个文件占住（落盘失败）
     THEN ① tool 消息里是完整输出、没有标记；② tool 消息是「头 + 标记 + 尾」，标记里的
-    原长可解析、落盘文件里是**这条流的完整原文**（逐字一致）；③ 标记仍在但
-    提示改成「could not be saved to disk」，且没有新文件落盘（`$WING_HOME/core/tmp`
-    被一个普通文件占住）。
+    原长可解析、落盘文件里是**这条流的完整原文**（逐字一致）——而且只有**一条**标记
+    （信封把它顶回阈值之上，`_maybe_truncate` 认得这已经是拆过的，不会再来一刀）；
+    ③ 标记仍在但提示改成「could not be saved to disk」，且没有新文件落盘
+    （`$WING_HOME/core/tmp` 被一个普通文件占住）。
     """
     long_output = LONG_OUTPUT
     long_path = probe.workspace / "long.txt"
@@ -488,10 +490,10 @@ async def test_tool_result_truncation_policy_switches_at_runtime(probe: Probe) -
     assert header.startswith("[exit code: 0 | "), header
     assert body.startswith(stored[:keep]), (body, stored[:keep])
     assert body.endswith(stored[-keep:]), (body, stored[-keep:])
-    # 截断后的那条消息要短于阈值：`_maybe_truncate` 只对**还没截过**的结果动手，
-    # 否则会在标记上再套一层标记（`truncated` 里只应有一个 `[truncated,`）。
+    # 只有一条标记：信封把截断后的消息顶回了阈值之上，`_maybe_truncate` 若不认得
+    # 「这已经是我们拆过的」就会在标记上再套一层标记。
     assert truncated.count("[truncated,") == 1, truncated
-    assert len(truncated) < TRUNCATE_LIMITS["max_length"], len(truncated)
+    assert len(truncated) > TRUNCATE_LIMITS["max_length"], len(truncated)
 
     # 事件上的 `tool_result` 与入链 Message 是同一份：截断发生在 Bash 收流的时候，
     # 事件总线因此不再搬运整份巨量原文（今天它是 76 MB 级别的字符串）。
