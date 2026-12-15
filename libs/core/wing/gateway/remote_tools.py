@@ -38,7 +38,7 @@ class _PendingCall:
 
 
 class _RemoteToolAborted(ToolError):
-    """The gateway disconnected the host while this call was in flight."""
+    """调用在途时宿主断连。"""
 
 
 class RemoteToolManager:
@@ -177,7 +177,7 @@ class RemoteToolManager:
                 async with self._send_locks[client_id]:
                     if future.done():
                         return future.result()
-                    # An idle lock and serialization can both run without yielding to the timer.
+                    # 获取空闲锁和序列化请求都可能不让出事件循环。
                     if loop.time() >= deadline:
                         raise TimeoutError
                     try:
@@ -196,9 +196,12 @@ class RemoteToolManager:
                         raise TimeoutError
                 return await future
         except TimeoutError:
-            # A timely reply or an already settled disconnect can win the timer race.
+            # 定时回调可能在已结算的 future 唤醒调用前执行。
             if future.done() and not future.cancelled():
-                if sent or isinstance(future.exception(), _RemoteToolAborted):
+                error = future.exception()
+                if isinstance(error, _RemoteToolAborted):
+                    raise error from None
+                if sent:
                     return future.result()
             record_error("tool", "remote_timeout")
             raise ToolError(
@@ -209,7 +212,7 @@ class RemoteToolManager:
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
-                # Disconnect may settle the future just before the task is cancelled.
+                # 任务取消前，断连可能已经给 future 设置了异常。
                 future.exception()
 
     def resolve_result(
@@ -226,13 +229,20 @@ class RemoteToolManager:
         """
         calls = self._client_calls.get(client_id)
         if calls is None or call_id not in calls:
+            log.debug(
+                f"RemoteToolManager: ignored result for untracked call {call_id!r} "
+                f"from {client_id!r}"
+            )
             return False
         pending = self._pending.get(call_id)
-        if (
-            pending is not None
-            and asyncio.get_running_loop().time() >= pending.deadline
-        ):
-            return False
+        if pending is not None:
+            overdue = asyncio.get_running_loop().time() - pending.deadline
+            if overdue >= 0:
+                log.debug(
+                    f"RemoteToolManager: ignored late result for call {call_id!r} "
+                    f"from {client_id!r} ({overdue:.6f}s past deadline)"
+                )
+                return False
         calls.discard(call_id)
         self._pending.pop(call_id, None)
         if pending is None or pending.future.done():
@@ -249,8 +259,9 @@ class RemoteToolManager:
     def fail_client(self, client_id: str, reason: str) -> None:
         """断连时：fail 该 client 所有在途调用 + 注销其全部远程工具。
 
-        断连是首要失败信号——在途调用立即以错误结束，模型敏锐感知；
-        工具从核心 registry 移除，后续新建 agent 不再看到它们。
+        断连立即结算在途调用的 future，并从核心 registry 注销工具。
+        等待回执的调用立即收到断连错误；仍在等写锁或发送的调用会在等待解除
+        或总预算到期时收到该错误。
 
         KV Cache 保护（重要）：本方法**只**清理全局 tool_registry，绝不
         触碰已加载 agent 的 ``_tools``。修改 agent 已绑定的工具集会破坏

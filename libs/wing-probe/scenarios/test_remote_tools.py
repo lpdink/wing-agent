@@ -272,7 +272,7 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
 async def test_remote_tool_timeout_reloads_on_the_same_connection(
     probe: Probe, initial_timeout: float
 ) -> None:
-    config_path = probe.env.config_path
+    config_path = probe.env.gateway_config_path()
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     http = probe.driver_required.http
 
