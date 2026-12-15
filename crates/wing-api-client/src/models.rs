@@ -387,6 +387,25 @@ pub struct ArchiveResponse {
     pub detail: String,
 }
 
+/// `POST /api/session/delete` 请求——**永久**删除一个会话（不可恢复）。
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteRequest {
+    pub session_id: String,
+}
+
+/// `POST /api/session/delete` 响应。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteResponse {
+    pub ok: bool,
+    pub session_id: String,
+    /// 会话是否已被删除（200 = true；未知 id 是 404，钉住 / 磁盘失败是 409）。
+    pub deleted: bool,
+    /// 从磁盘释放的字节数（只在内存里的会话 = 0）。
+    pub freed_bytes: u64,
+    /// 结果说明（deleted / nothing on disk）。
+    pub detail: String,
+}
+
 /// 归档区条目（`GET /api/session/archive`；读索引，不扫会话目录）。
 ///
 /// 字段是**归档时刻的事实快照** + 投影期补全的展示名（模型四件套与

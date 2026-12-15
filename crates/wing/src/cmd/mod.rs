@@ -24,6 +24,7 @@ pub mod cache;
 pub mod common;
 pub mod config;
 pub mod control;
+pub mod delete;
 mod discover;
 mod exit_summary;
 pub mod lifecycle;
@@ -528,6 +529,27 @@ pub enum Command {
         list: bool,
     },
 
+    /// Permanently delete sessions (live or archived; no undo).
+    ///
+    /// `wing archive` only moves a session into cold storage — the bytes stay.
+    /// `wing delete` is the way out: the session directory (history, metadata,
+    /// media, files) is removed for good. The gateway evicts and seals the
+    /// session **before** touching the disk, so a late write cannot resurrect
+    /// it (a manual `rm -rf` can: the next append recreates the directory as a
+    /// half session with history but no metadata).
+    ///
+    /// The pinning rules match `wing archive` (busy / compacting / aside in
+    /// flight / pending input / subscribed → 409) except the non-durable
+    /// backend one: a `memory` session **can** be deleted (`freed_bytes` 0).
+    ///
+    /// Only explicit IDs are accepted (no tag / age based bulk delete). With
+    /// several IDs a failing row (404 unknown / 409 pinned) does not block the
+    /// rest; the exit code carries the failure. Each row reports `freed_bytes`.
+    Delete {
+        /// Session IDs to delete (space-separated).
+        session_ids: Vec<String>,
+    },
+
     /// Wake me when a session settles or asks a question (register / list / cancel).
     ///
     /// `wing watch <SID>` subscribes to that session: when it settles (it will not
@@ -958,6 +980,9 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 restore,
                 list,
             } => crate::cmd::archive::run(&session_ids, restore, list, cli.json).await,
+            Command::Delete { session_ids } => {
+                crate::cmd::delete::run(&session_ids, cli.json).await
+            }
             Command::Watch(args) => crate::cmd::watch::run(args, cli.json).await,
             Command::Wake(args) => crate::cmd::wake::run(args, cli.json).await,
             Command::Config { command } => crate::cmd::config::run(command, cli.json).await,
@@ -1413,6 +1438,19 @@ mod tests {
         assert!(archive::validate(&[] as &[String], true, false).is_err());
         assert!(archive::validate(&["s1".to_string()], false, true).is_err());
         assert!(archive::validate(&[] as &[String], false, true).is_ok());
+    }
+
+    #[test]
+    fn clap_parses_delete_shapes() {
+        let cli = Cli::try_parse_from(["wing", "delete", "s1", "s2"]).expect("ids");
+        let Some(Command::Delete { session_ids }) = cli.command else {
+            panic!("expected delete command");
+        };
+        assert_eq!(session_ids, vec!["s1".to_string(), "s2".to_string()]);
+
+        // 删除只接受显式 id：没有任何形态旗标（不做 --all / --older-than）。
+        assert!(Cli::try_parse_from(["wing", "delete"]).is_ok());
+        assert!(Cli::try_parse_from(["wing", "delete", "s1", "--all"]).is_err());
     }
 
     #[test]

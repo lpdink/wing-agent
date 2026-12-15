@@ -603,6 +603,23 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
+    // ============================================================
+    // Session 删除（delete）
+    // ============================================================
+
+    /// **永久**删除一个会话（live 或归档区，不可恢复）。
+    ///
+    /// 网关先逐出（封写）再动磁盘，钉住条件与归档同一套（忙碌 / 待处理输入 /
+    /// 被订阅 / 压缩在飞 / 旁路在飞）——但**不含「非持久后端」**那一条：memory
+    /// 会话删得掉（`freed_bytes = 0`）。未知 id 是 404；钉住 / 双存在 / 磁盘
+    /// 删除失败是 409（文案里说清半副作用与怎么重跑）。
+    pub async fn delete_session(&self, session_id: &str) -> Result<DeleteResponse, ApiClientError> {
+        let body = DeleteRequest {
+            session_id: session_id.to_owned(),
+        };
+        self.post_json("/api/session/delete", &body).await
+    }
+
     /// 回退 session 到指定消息节点。
     pub async fn rewind_session(
         &self,
@@ -1568,6 +1585,41 @@ mod tests {
         let recorded = server.recorded();
         assert_eq!(recorded[0].method, "GET");
         assert_eq!(recorded[0].path, "/api/session/archive");
+    }
+
+    #[tokio::test]
+    async fn delete_session_posts_the_id_and_parses_the_receipt() {
+        const BODY: &str = r#"{"ok":true,"session_id":"sid-1","deleted":true,
+            "freed_bytes":7241728,"detail":"deleted"}"#;
+        let server = MockGateway::start(vec![("/api/session/delete", 200, BODY)]).await;
+        let client = GatewayClient::new(server.url.clone(), None).unwrap();
+
+        let resp = client.delete_session("sid-1").await.unwrap();
+
+        assert!(resp.ok && resp.deleted);
+        assert_eq!(resp.session_id, "sid-1");
+        assert_eq!(resp.freed_bytes, 7_241_728);
+        assert_eq!(resp.detail, "deleted");
+        let recorded = server.recorded();
+        assert_eq!(recorded[0].method, "POST");
+        assert_eq!(recorded[0].path, "/api/session/delete");
+        let body: serde_json::Value = serde_json::from_str(&recorded[0].body).unwrap();
+        assert_eq!(body, serde_json::json!({"session_id": "sid-1"}));
+    }
+
+    #[tokio::test]
+    async fn delete_session_error_keeps_the_structured_shape() {
+        let server = MockGateway::start(vec![(
+            "/api/session/delete",
+            409,
+            r#"{"error":"error","detail":"session cannot be deleted: status=working"}"#,
+        )])
+        .await;
+        let client = GatewayClient::new(server.url.clone(), None).unwrap();
+
+        let err = client.delete_session("sid-1").await.unwrap_err();
+        assert!(err.to_string().contains("status=working"), "{err}");
+        assert!(!err.is_not_found());
     }
 
     // ============================================================

@@ -29,6 +29,10 @@ session_list_token
 archive_changed
 sort_time
 
+# 删除回执（`POST /api/session/delete`）的 wire 字段：Python 侧只负责填值，
+# 消费方是序列化之后的前端（`wing delete` 把它渲染成 SIZE 列与 freed 汇总）。
+freed_bytes
+
 # 链上事件与工具 schema 字段
 created_at
 error_code

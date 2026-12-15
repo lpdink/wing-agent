@@ -329,7 +329,8 @@ fn route(
     // An archived session: hydration-style endpoints answer the structured
     // 404 the real gateway tags (`error="session_archived"`); plain lookups
     // stay a plain not-found, exactly like the real routes.
-    if session_id == ARCHIVED_ID && path != "/api/session/archive" {
+    if session_id == ARCHIVED_ID && path != "/api/session/archive" && path != "/api/session/delete"
+    {
         return match (method, path) {
             ("POST", "/api/session/resume")
             | ("POST", "/api/session/send")
@@ -405,6 +406,36 @@ fn route(
                     "session_id": sid,
                     "archived": archived,
                     "changed": changed,
+                    "detail": detail,
+                })
+                .to_string(),
+            )
+        }
+
+        // 永久删除（`wing delete` 的唯一端点）。钉住条件与归档同一套；
+        // 归档会话也删得掉（真实网关会走归档分支）。
+        ("POST", "/api/session/delete") => {
+            let sid = request["session_id"]
+                .as_str()
+                .unwrap_or(SESSION_ID)
+                .to_string();
+            if sid == BUSY_ID {
+                return (
+                    409,
+                    json!({"error": "error",
+                           "detail": "session cannot be deleted: status=working"})
+                    .to_string(),
+                );
+            }
+            let freed = if sid == ARCHIVED_ID { 0 } else { 7_241_728 };
+            let detail = if freed == 0 { "nothing on disk" } else { "deleted" };
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "session_id": sid,
+                    "deleted": true,
+                    "freed_bytes": freed,
                     "detail": detail,
                 })
                 .to_string(),
@@ -2072,6 +2103,74 @@ async fn archived_session_gets_the_restore_hint_not_a_plain_404() {
             .unwrap_or_else(|| panic!("no request recorded for {endpoint}"));
         assert_eq!(hit.status, 404, "{endpoint} 应为 404");
     }
+}
+
+// ============================================================
+// 删除（wing delete）
+// ============================================================
+
+/// 删除一条会话：请求体只带 session_id，回执里回显 freed_bytes。
+#[tokio::test]
+async fn delete_removes_the_session_and_reports_the_freed_bytes() {
+    let stub = Stub::start("delete-move").await;
+    let (code, stdout, stderr) = run_wing(&["delete", SESSION_ID], &stub.home).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        body_of(&stub, "/api/session/delete"),
+        json!({"session_id": SESSION_ID}),
+        "删除只接受显式 id 一个字段"
+    );
+    assert!(stdout.contains("deleted"), "{stdout}");
+    assert!(stdout.contains("SESSION ID"), "{stdout}");
+    assert!(stdout.contains("SIZE"), "{stdout}");
+    assert!(stdout.contains("6.9 MB"), "收益要当场看得见：{stdout}");
+    assert!(
+        stdout.contains("1 session deleted · 6.9 MB freed"),
+        "{stdout}"
+    );
+
+    // --json 与文本同源。
+    let (code, stdout, _) = run_wing(&["delete", SESSION_ID, "--json"], &stub.home).await;
+    assert_eq!(code, 0);
+    let parsed = json_of(&stdout);
+    assert_eq!(parsed["results"][0]["session_id"], json!(SESSION_ID));
+    assert_eq!(parsed["results"][0]["deleted"], json!(true));
+    assert_eq!(parsed["results"][0]["freed_bytes"], json!(7_241_728));
+    assert_eq!(parsed["results"][0]["detail"], json!("deleted"));
+    assert_eq!(parsed["results"][0]["is_error"], json!(false));
+}
+
+/// 单会话失败（404 未知 / 409 被钉住）只让它那一行是 error，其余照常，退出码非零。
+#[tokio::test]
+async fn delete_failures_fail_their_row_only() {
+    let stub = Stub::start("delete-conflict").await;
+    let (code, stdout, _) =
+        run_wing(&["delete", BUSY_ID, UNKNOWN_ID, SESSION_ID], &stub.home).await;
+    assert_ne!(code, 0, "失败行必须让退出码非零");
+    assert!(stdout.contains("status=working"), "{stdout}");
+    assert!(stdout.contains("deleted"), "其余行照常处理：{stdout}");
+    assert!(stdout.contains("2 failed"), "{stdout}");
+    assert_eq!(
+        stub.path_hits("/api/session/delete").len(),
+        3,
+        "三个 id 都必须发出（单会话失败不阻断其余）"
+    );
+}
+
+/// 归档会话也删得掉（`freed_bytes=0` 的 nothing-on-disk 行不是错误）；
+/// 不给 id 是用法错误——删除只接受显式 id。
+#[tokio::test]
+async fn delete_archived_session_and_missing_ids() {
+    let stub = Stub::start("delete-archived").await;
+    let (code, stdout, stderr) = run_wing(&["delete", ARCHIVED_ID], &stub.home).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("nothing on disk"), "{stdout}");
+    assert!(stdout.contains("0 B freed"), "{stdout}");
+
+    // 空 id 列表：网关不可达也得先失败（校验在 ensure_gateway 之前）。
+    let (code, _, stderr) = run_wing(&["delete"], &stub.home).await;
+    assert_ne!(code, 0);
+    assert!(stderr.contains("no session IDs"), "{stderr}");
 }
 
 // ============================================================
