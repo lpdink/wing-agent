@@ -147,8 +147,11 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
-class HTTPError:
+class ScriptedHTTPError:
     """剧本指定的上游 HTTP 错误（``Turn.http_error``）：状态码 + 响应体。
+
+    名字刻意不叫 ``HTTPError``：``httpx.HTTPError`` 在 probe 场景里很常见，
+    ``except HTTPError`` 会捕获错类型。
 
     ``body`` 原样写出（不解析、不包装）——网关把它整段放进 ``ProviderHTTPError``
     的错误文本里，所以场景可以直接断言「上游说什么，用户就看见什么」。
@@ -161,7 +164,8 @@ class HTTPError:
         if not 400 <= self.status <= 599:
             # 2xx/3xx 不会被 raise_with_body 抛成错误：这个旋钮只表达失败。
             raise ValueError(
-                f"HTTPError.status must be an error status (400..599), got {self.status}"
+                f"ScriptedHTTPError.status must be an error status (400..599), "
+                f"got {self.status}"
             )
 
 
@@ -205,10 +209,10 @@ class Turn:
     （那份等待与 ``first_delay`` 取较大者）。
 
     ``http_error``：这一轮**不产出补全**，直接让假 Provider 回一个上游 HTTP 错误
-    （``HTTPError(status, body)``，body 原样写出）——上游 4xx / 5xx 的重试口径
-    由它驱动（传输层对终态 4xx 一次即抛、5xx 照旧重试）。与内容旋钮（``text`` /
-    ``thinking`` / ``tool_calls`` / ``noise`` / ``truncated`` / ``finish``）互斥：
-    错误轮没有响应体可流，那些旋钮会被静默忽略。
+    （``ScriptedHTTPError(status, body)``，body 原样写出）——上游 4xx / 5xx 的重试
+    口径由它驱动（传输层对终态 4xx 一次即抛、5xx 照旧重试）。与**其余所有轮次
+    旋钮**（内容 / 时序 / usage / 噪声）互斥：错误轮没有响应体可流，那些旋钮一律
+    不会被读，静默忽略比报错更贵。
     """
 
     thinking: str | None = None
@@ -226,7 +230,7 @@ class Turn:
     usage_in_delta: bool = False
     noise: tuple[str, ...] = ()
     noise_after: str = "first_frame"
-    http_error: HTTPError | None = None
+    http_error: ScriptedHTTPError | None = None
 
     def __post_init__(self) -> None:
         self.tool_calls = list(self.tool_calls)
@@ -264,19 +268,28 @@ class Turn:
                 "(a truncated stream is cut before the finish frame)"
             )
         if self.http_error is not None:
-            # 错误轮没有响应体可流：产出旋钮一律不会被读，静默忽略比报错更贵。
-            content_knobs = {
-                "thinking": bool(self.thinking),
-                "text": bool(self.text),
+            # 错误轮不产出补全：其余轮次旋钮一律不会被读，静默忽略比报错更贵。
+            knobs = {
+                "thinking": self.thinking is not None,
+                "text": self.text is not None,
                 "tool_calls": bool(self.tool_calls),
-                "noise": bool(self.noise),
-                "truncated": self.truncated,
+                "usage": self.usage is not None,
                 "finish": self.finish is not None,
+                "chunk": self.chunk is not None,
+                "delay": self.delay != 0.0,
+                "first_delay": self.first_delay is not None,
+                "truncated": self.truncated,
+                "header_delay": self.header_delay != 0.0,
+                "thinking_signature": self.thinking_signature is not None,
+                "redacted_thinking": self.redacted_thinking is not None,
+                "usage_in_delta": self.usage_in_delta,
+                "noise": bool(self.noise),
+                "noise_after": self.noise_after != "first_frame",
             }
-            set_knobs = [name for name, on in content_knobs.items() if on]
+            set_knobs = [name for name, on in knobs.items() if on]
             if set_knobs:
                 raise ValueError(
-                    "Turn.http_error cannot be combined with content knobs "
+                    "Turn.http_error cannot be combined with completion knobs "
                     f"({', '.join(set_knobs)}): an error turn answers with an HTTP "
                     "error instead of a completion, so they would be silently ignored"
                 )
@@ -300,7 +313,7 @@ class Turn:
         usage_in_delta: bool = False,
         noise: Sequence[str] = (),
         noise_after: str = "first_frame",
-        http_error: HTTPError | None = None,
+        http_error: ScriptedHTTPError | None = None,
     ) -> Turn:
         """关键字形式构造（可读性优先，与 design 示例一致）。"""
         return cls(
@@ -348,7 +361,9 @@ class Turn:
         if self.tool_calls:
             calls = ", ".join(f"{c.name}({c.argument_text})" for c in self.tool_calls)
             parts.append(f"tool_calls=[{calls}]")
-        parts.append(f"finish={self.finish_reason}")
+        if self.http_error is None:
+            # 错误轮没有补全：派生出来的 finish=stop 会读成「一轮正常补全」。
+            parts.append(f"finish={self.finish_reason}")
         if self.usage is not None:
             parts.append(
                 f"usage=({self.usage.prompt_tokens}in/"

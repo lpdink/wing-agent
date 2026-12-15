@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 from _session_helpers import midjoin_snapshot
 
-from wing_probe import HTTPError, Probe, Turn
+from wing_probe import Probe, ScriptedHTTPError, Turn
 from wing_probe.driver import DriverHttpError
 
 OPENAI_MODEL = "probe/transport-openai"
@@ -423,14 +423,15 @@ async def test_upstream_4xx_is_terminal_and_reported_on_the_first_failure(
     重试不会改变结果——只会把报错时间拖成 11 次尝试 / 909 秒。用户必须立刻看见
     上游的说法（body 原样上报），而不是一排「x 秒后重试」的 notice。
     """
-    probe.register(model, Turn.of(http_error=HTTPError(400, UPSTREAM_400_BODY)))
+    probe.register(model, Turn.of(http_error=ScriptedHTTPError(400, UPSTREAM_400_BODY)))
     session = await probe.session(model=model)
 
     await session.send("go")
     failure = await session.watch.expect("error", within=30)
 
     message = json.dumps(failure.data, ensure_ascii=False)
-    assert "400" in message, failure.data
+    # 上游 body 原样进 ProviderHTTPError 的错误文本（截前 1000 字符）
+    assert "LLM API error 400" in message, failure.data
     assert "model not found" in message, failure.data
     # 一发即止：1 次上游请求（对照 5xx 的 1 + max_retries = 3 次）、0 条重试 notice
     assert probe.requests.count(model) == 1, probe.requests.summary()

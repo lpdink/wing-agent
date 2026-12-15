@@ -36,10 +36,10 @@ from aiohttp import web
 
 from wing_probe.provider.request_log import RequestLog
 from wing_probe.provider.script import (
-    HTTPError,
     Script,
     ScriptError,
     ScriptRegistry,
+    ScriptedHTTPError,
     Turn,
 )
 from wing_probe.provider.sse import (
@@ -92,11 +92,15 @@ def _error_response(status: int, message: str, *, code: str) -> web.Response:
     )
 
 
-def _http_error_response(error: HTTPError) -> web.Response:
-    """剧本指定的上游错误：状态码与 body 原样回给客户端（不解析、不包装）。"""
-    return web.Response(
-        status=error.status, text=error.body, content_type="application/json"
-    )
+def _http_error_response(
+    error: ScriptedHTTPError, headers: dict[str, str]
+) -> web.Response:
+    """剧本指定的上游错误：状态码与 body 原样回给客户端（不解析、不包装）。
+
+    不声明 ``application/json``：body 是剧本给的原样文本，网关只读 ``resp.text``
+    不解析它，替它声称一个媒体类型只会是假的。
+    """
+    return web.Response(status=error.status, text=error.body, headers=headers)
 
 
 class FakeProvider:
@@ -298,7 +302,7 @@ class FakeProvider:
             )
 
         if turn.http_error is not None:
-            return _http_error_response(turn.http_error)
+            return _http_error_response(turn.http_error, headers)
 
         completion_id = f"chatcmpl-probe-{logged.index}"
         created = int(logged.at_wall)

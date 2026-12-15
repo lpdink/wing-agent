@@ -9,11 +9,11 @@ from wing_probe.provider.context import (
 )
 from wing_probe.provider.request_log import LoggedRequest, RequestLog
 from wing_probe.provider.script import (
-    HTTPError,
     Script,
     ScriptError,
     ScriptExhaustedError,
     ScriptRegistry,
+    ScriptedHTTPError,
     ToolCall,
     Turn,
     UnregisteredModelError,
@@ -39,7 +39,6 @@ __all__ = [
     "ContextView",
     "FakeProvider",
     "FrameEmit",
-    "HTTPError",
     "LoggedRequest",
     "MessageView",
     "RequestLog",
@@ -48,6 +47,7 @@ __all__ = [
     "ScriptError",
     "ScriptExhaustedError",
     "ScriptRegistry",
+    "ScriptedHTTPError",
     "ToolCall",
     "ToolCallView",
     "Turn",
