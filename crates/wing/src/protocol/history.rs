@@ -70,6 +70,9 @@ pub struct SessionMessage {
     pub tool_calls: Option<Vec<SessionToolCall>>,
     #[serde(default)]
     pub tool_call_id: Option<String>,
+    /// Stored result status for tool messages. Absence means the outcome is unknown.
+    #[serde(default)]
+    pub tool_success: Option<bool>,
     /// The pictures the message carries (`serialize_message` projects
     /// `Message.media`). Always a list — see [`super::media::user_media_refs`] for the decoding
     /// rules (absent / `null` / a malformed entry all degrade to "fewer
@@ -110,6 +113,15 @@ impl SessionMessage {
     pub fn has_tool_calls(&self) -> bool {
         !self.tool_calls().is_empty()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn history_wire_fixture() -> super::WingEvent {
+    include_str!("../../tests/fixtures/wire_events.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("gateway fixture decodes"))
+        .find(|event| matches!(event, super::WingEvent::SyncSession(_)))
+        .expect("fixture has a sync_session frame")
 }
 
 #[cfg(test)]

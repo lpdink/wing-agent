@@ -229,9 +229,9 @@ pub fn replay_messages(
             reasoning_content,
             tool_calls,
             tool_call_id,
+            tool_success,
             sender,
             origin_session_id,
-            ..
         } = msg;
 
         match role.as_str() {
@@ -303,28 +303,16 @@ pub fn replay_messages(
                     continue;
                 };
 
-                // Check if this is a TodoWrite — keep ToolCallBlock,
-                // insert TodoMessage directly after it.
-                let todo_cell = chat.cells.get(idx).and_then(|c| {
-                    if let ChatCell::ToolCall(block) = c.cell()
-                        && block.tool_name == TOOL_TODO
-                    {
-                        TodoMessage::from_tool_args(&block.tool_args).map(ChatCell::Todo)
-                    } else {
-                        None
-                    }
-                });
+                let success = tool_success.unwrap_or(true);
+                chat.set_tool_result_by_index(idx, content, success);
 
-                // Known limitation: the stored projection carries no failure flag (`serialize_message` emits role /
-                // content / uuid / reasoning_content / tool_calls / tool_call_id only), so a replayed result always
-                // renders as success — a resumed failed call loses its red state. The fix: carry the fact.
-                chat.set_tool_result_by_index(idx, content, true);
-
-                if let Some(cell) = todo_cell {
-                    // Cannot fail — the ToolCall cell was located above.
-                    if let Ok(at) = chat.insert_after_tool_call(&tool_call_id, cell) {
-                        anchors.shift(at);
-                    }
+                if success
+                    && let ChatCell::ToolCall(block) = chat.cells[idx].cell()
+                    && block.tool_name == TOOL_TODO
+                    && let Some(todo) = TodoMessage::from_tool_args(&block.tool_args)
+                    && let Ok(at) = chat.insert_after_tool_call(&tool_call_id, ChatCell::Todo(todo))
+                {
+                    anchors.shift(at);
                 }
             }
             _ => {
@@ -685,6 +673,42 @@ mod tests {
         let asks = replay_events(&mut chat, &empty, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0);
         assert!(asks.is_empty());
+    }
+
+    #[test]
+    fn test_replay_tool_outcomes_follow_call_ids() {
+        use crate::ui::cells::tool_call::ToolStatus;
+
+        let WingEvent::SyncSession(snapshot) = crate::protocol::history_wire_fixture() else {
+            panic!("expected sync_session fixture");
+        };
+        let mut chat = ChatView::new();
+        replay_messages(&mut chat, &snapshot.messages, &mut AskAnchors::default());
+
+        let expected = [
+            ("tc-history-a", ToolStatus::Success),
+            ("tc-history-b", ToolStatus::Failed),
+            ("tc-history-c", ToolStatus::Success),
+        ];
+        let calls: Vec<_> = chat
+            .cells
+            .iter()
+            .filter_map(|cell| match cell.cell() {
+                ChatCell::ToolCall(block) => Some(block),
+                ChatCell::Todo(_) => panic!("failed TodoWrite created a todo list"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), expected.len());
+        for (block, (id, status)) in calls.into_iter().zip(expected) {
+            assert_eq!(block.tool_call_id, id);
+            assert_eq!(block.status, status, "{id}");
+            assert_eq!(block.result.as_deref(), Some("fixture tool output"), "{id}");
+            if status == ToolStatus::Failed {
+                assert_eq!(block.tool_name, TOOL_TODO);
+                assert!(TodoMessage::from_tool_args(&block.tool_args).is_some());
+            }
+        }
     }
 
     #[test]

@@ -190,6 +190,7 @@ class HistoryMessage(TypedDict):
     reasoning_content: NotRequired[str]
     tool_calls: NotRequired[list[HistoryToolCall]]
     tool_call_id: NotRequired[str]
+    tool_success: NotRequired[bool]
     media: NotRequired[list[MediaRef]]
     origin_session_id: NotRequired[str]
     sender: NotRequired[MessageSender]
