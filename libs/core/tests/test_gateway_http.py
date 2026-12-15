@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -846,18 +847,56 @@ class TestSessionList:
             params={"status": "idle, working", "tag": "pin, crew", "parent": "root-1"},
         )
         assert resp.status_code == 200
-        mock_runtime.list_sessions.assert_called_once_with(
-            statuses={"idle", "working"}, tags=["pin", "crew"], parent="root-1"
-        )
+        kwargs = mock_runtime.list_sessions.call_args.kwargs
+        assert kwargs["statuses"] == {"idle", "working"}
+        assert kwargs["tags"] == ["pin", "crew"]
+        assert kwargs["parent"] == "root-1"
 
     def test_list_without_params_passes_no_filter(
         self, client: TestClient, mock_runtime
     ):
         """缺省 = 不过滤（全量列表；行为与加参数之前逐字一致）。"""
         assert client.get("/api/session/list").status_code == 200
-        mock_runtime.list_sessions.assert_called_once_with(
-            statuses=None, tags=[], parent=None
-        )
+        kwargs = mock_runtime.list_sessions.call_args.kwargs
+        assert kwargs["statuses"] is None
+        assert kwargs["tags"] == []
+        assert kwargs["parent"] is None
+
+    def test_list_scan_runs_off_the_event_loop(self, client: TestClient, mock_runtime):
+        """磁盘扫描进线程池：投影在 worker 线程里跑，不在事件循环线程上。
+
+        路由 handler 是 ``async def``——同步扫描（351 个会话 16–50 ms，2000 会话
+        按线性外推 ~90 ms）会把整条循环按住（WS 出口 / 心跳 / 并发请求一起停摆）。
+        判据用线程身份而不是时间：``snapshot_live_sessions`` 在 loop 上（路由体），
+        ``list_sessions`` 必须在**另一个**线程里被调到。
+        """
+        threads: dict[str, int] = {}
+
+        def _snapshot() -> dict:
+            threads["snapshot"] = threading.get_ident()
+            return {}
+
+        def _scan(**_kwargs) -> list:
+            threads["scan"] = threading.get_ident()
+            return []
+
+        mock_runtime.snapshot_live_sessions.side_effect = _snapshot
+        mock_runtime.list_sessions.side_effect = _scan
+
+        assert client.get("/api/session/list").status_code == 200
+        assert threads["snapshot"] != threads["scan"]
+
+    def test_list_passes_loop_side_snapshot_and_config(
+        self, client: TestClient, mock_runtime
+    ):
+        """线程池调用方要的两样输入都由路由备好（worker 里不懒加载、不碰内存态）。"""
+        mock_runtime.snapshot_live_sessions.return_value = {"s1": "live-state"}
+
+        assert client.get("/api/session/list").status_code == 200
+        mock_runtime.snapshot_live_sessions.assert_called_once_with()
+        kwargs = mock_runtime.list_sessions.call_args.kwargs
+        assert kwargs["live"] == {"s1": "live-state"}
+        assert kwargs["config"] is not None
 
     @pytest.mark.parametrize("value", ["idle,bogus", "active", "", "idle,"])
     def test_list_rejects_unknown_or_empty_status(

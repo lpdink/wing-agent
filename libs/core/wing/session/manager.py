@@ -19,7 +19,8 @@ from __future__ import annotations
 import asyncio
 from contextlib import ExitStack, contextmanager, suppress
 import time
-from collections.abc import Collection, Generator, Iterable, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, TYPE_CHECKING
 
@@ -44,6 +45,7 @@ from wing.event import (
     DeliveredEvent,
     EventTarget,
     SessionInfo,
+    SessionStatus,
 )
 from wing.event_bus import event_bus
 from wing.commands import expand_prompt_command
@@ -70,7 +72,7 @@ from wing.store import (
 from wing.telemetry.registry import registry
 
 from .fork import _copy_session_media, _fork_slice, _remap_record_uuids
-from .model_binding import resolve_model_binding
+from .model_binding import ModelBinding, resolve_model_binding
 from .override import AgentOverride, validate_override_utf8
 from .session import (
     Session,
@@ -171,6 +173,20 @@ class SessionListObserver(Protocol):
     def changed(self, session_id: str) -> None: ...
     def archive_changed(self) -> None: ...
     def reset(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class LiveSessionState:
+    """已加载会话的不可变运行态快照（列表投影的跨线程输入）。
+
+    列表投影要跑进 worker 线程（磁盘扫描几十毫秒，不能占事件循环），而 worker
+    不能碰内存里的 ``Session``：``_list_row`` 要读的只有下面三样，在 loop 上拍
+    成这份不可变数据，worker 只消费它——线程安全不依赖 GIL 的偶然性。
+    """
+
+    store: SessionStore
+    status: SessionStatus
+    model: ModelBinding
 
 
 class SessionManager:
@@ -1434,6 +1450,8 @@ class SessionManager:
         statuses: Collection[str] | None = None,
         tags: Sequence[str] = (),
         parent: str | None = None,
+        config: Config | None = None,
+        live: Mapping[str, LiveSessionState] | None = None,
     ) -> list[SessionInfo]:
         """列出所有有效 session（跨 stores 聚合），按「活跃优先 + 最后交互时间降序」。
 
@@ -1474,12 +1492,21 @@ class SessionManager:
 
         结果是**全量列表的子序列**（同样的行、同样的相对顺序）。仅查询活跃状态时，
         候选来自当前工作集；查询包含 ``inactive`` 或缺省状态时，候选来自各 store。
+
+        ``config`` / ``live`` 是**给线程池调用方的注入口**（缺省就地取，行为与注入前
+        逐字相同）：本函数整条链只读磁盘 + 纯函数行装配，HTTP 路由因此可以把它放进
+        ``asyncio.to_thread``（不占事件循环）。那两样必须在**调用线程**上先备好：
+        ``get_config()`` 是懒加载单例（首次调用读盘）、``live`` 是 `snapshot_live_sessions`
+        的不可变快照（worker 不碰内存里的 ``Session``，也不迭代 ``self._sessions``）。
         """
-        config = get_config()
+        if config is None:
+            config = get_config()
+        if live is None:
+            live = self.snapshot_live_sessions()
         active_only = statuses is not None and "inactive" not in statuses
         result = []
-        for summary in self._iter_list_summaries(active_only=active_only):
-            row = self._list_row(summary, config)
+        for summary in self._iter_list_summaries(active_only=active_only, live=live):
+            row = self._list_row(summary, config, live)
             if row is not None:
                 result.append(row)
 
@@ -1501,11 +1528,38 @@ class SessionManager:
 
         return result
 
-    def _iter_list_summaries(self, *, active_only: bool) -> Iterable[SessionSummary]:
+    def snapshot_live_sessions(self) -> dict[str, LiveSessionState]:
+        """已加载会话的运行态快照（``session_id → LiveSessionState``）。
+
+        在**调用线程**上取：``self._sessions`` 的迭代（逐出 / 载入会改这个 dict）与
+        内存会话的运行态都只在这里读一次，worker 线程随后只消费这份不可变数据。
+        """
+        return {
+            session_id: self._live_state(session)
+            for session_id, session in list(self._sessions.items())
+        }
+
+    @staticmethod
+    def _live_state(session: Session) -> LiveSessionState:
+        return LiveSessionState(
+            store=session.store,
+            status=session.status,
+            model=session.model_binding(),
+        )
+
+    def _iter_list_summaries(
+        self, *, active_only: bool, live: Mapping[str, LiveSessionState]
+    ) -> Iterable[SessionSummary]:
+        """列表候选（`active_only` = 只从当前工作集取）。
+
+        两条路径都只读 `live` 快照、**不迭代 `self._sessions`**——本函数会被
+        `list_sessions` 带进 worker 线程，那里迭代一个会被别的线程改的 dict 会抛
+        ``dictionary changed size during iteration``。
+        """
         if active_only:
             ids_by_store: dict[SessionStore, set[str]] = {}
-            for session_id, session in self._sessions.items():
-                ids_by_store.setdefault(session.store, set()).add(session_id)
+            for session_id, state in live.items():
+                ids_by_store.setdefault(state.store, set()).add(session_id)
             for store, session_ids in ids_by_store.items():
                 yield from store.read_summaries_for_ids(session_ids)
             return
@@ -1513,9 +1567,9 @@ class SessionManager:
         seen = set()
         for store in self._stores.values():
             for summary in store.list_summaries():
-                loaded = self._sessions.get(summary.id)
+                state = live.get(summary.id)
                 if summary.id in seen or (
-                    loaded is not None and loaded.store is not store
+                    state is not None and state.store is not store
                 ):
                     continue
                 seen.add(summary.id)
@@ -1536,23 +1590,29 @@ class SessionManager:
     def read_list_session(self, session_id: str) -> SessionInfo | None:
         """按规范 ID 投影单行，读取目标会话的存储摘要与现有运行态。"""
         loaded = self._sessions.get(session_id)
+        live = {session_id: self._live_state(loaded)} if loaded is not None else {}
         stores = (loaded.store,) if loaded is not None else self._stores.values()
         for store in stores:
             summary = store.read_summary(session_id)
             if summary is not None:
-                return self._list_row(summary, get_config())
+                return self._list_row(summary, get_config(), live)
         return None
 
-    def _list_row(self, summary: SessionSummary, config: Config) -> SessionInfo | None:
+    def _list_row(
+        self,
+        summary: SessionSummary,
+        config: Config,
+        live: Mapping[str, LiveSessionState],
+    ) -> SessionInfo | None:
         metadata = summary.metadata
         name = metadata.session_name or summary.first_user_message
         tags = sanitize_tags(metadata.tags)
         if not name and not tags:
             return None
-        loaded = self._sessions.get(summary.id)
+        state = live.get(summary.id)
         binding = (
-            loaded.model_binding()
-            if loaded is not None
+            state.model
+            if state is not None
             else resolve_model_binding(
                 metadata, config, self._template_or_default(metadata.template_name)
             )
@@ -1566,7 +1626,7 @@ class SessionManager:
             last_interaction=metadata.last_interaction,
             last_turn_end=metadata.last_turn_end,
             last_turn_subtype=metadata.last_turn_subtype,
-            status=loaded.status if loaded is not None else "inactive",
+            status=state.status if state is not None else "inactive",
             tags=tags,
             tag_meta=sanitize_tag_meta(metadata.tag_meta, tags),
             model_id=binding.model_id,
