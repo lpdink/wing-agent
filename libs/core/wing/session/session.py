@@ -59,6 +59,7 @@ from wing.store import (
     SessionStore,
     SessionUsage,
     TagMeta,
+    title_line,
     validate_media_id,
 )
 from wing.tool_registry import ToolRef
@@ -1406,8 +1407,12 @@ class Session:
         fork 产生的 session 已有 metadata（forked_from 等），但标题仍为空，
         应正常获得自动标题，且保存时不会覆盖其他字段（模型整体保存）。
 
-        空 content（纯图消息：内容全在 media）**不写标题**：空串不是 None 语义
-        ——写进去会让 `session_name is not None` 永久挡住后续文本消息的自动标题。
+        取法只有一份实现（:func:`wing.store.title_line`）：**第一条非空行 → 折叠
+        空白 → 截 100 字符**。多行提示词模板因此不再把整段模板切片当名字。
+
+        空 content（纯图消息：内容全在 media）与全空白 content **都不写标题**：
+        ``title_line`` 返回 None 时保持 ``session_name is None`` —— 写进空串会让
+        `session_name is not None` 永久挡住后续文本消息的自动标题。
 
         ``post`` 随后将标题和互动时间一起保存。
         """
@@ -1417,7 +1422,9 @@ class Session:
             or sender in NON_USER_TEXT_SENDERS
         ):
             return
-        self._metadata.session_name = content[:100]
+        title = title_line(content)
+        if title is not None:
+            self._metadata.session_name = title
 
     async def post(
         self,
