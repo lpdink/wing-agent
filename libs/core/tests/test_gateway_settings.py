@@ -525,7 +525,9 @@ fleet:
             return text.replace(before, after, 1)
 
         with (
-            patch("wing.runtime.emit_config_yaml", side_effect=emit_candidate) as emit,
+            patch(
+                "wing.config.document.emit_config_yaml", side_effect=emit_candidate
+            ) as emit,
             patch.object(
                 server.runtime, "post_write_effect", new_callable=AsyncMock
             ) as reload,
@@ -535,7 +537,10 @@ fleet:
             response = client.post(
                 "/api/settings/set", json={"base": fingerprint, "document": values}
             )
-            emit.assert_called_once()
+            if before is None:
+                emit.assert_not_called()
+            else:
+                emit.assert_called_once()
             reload.assert_not_called()
             broadcast.assert_not_called()
             assert logger.mock_calls == []
@@ -649,6 +654,42 @@ fleet:
         text = config_path.read_text(encoding="utf-8")
         assert "future_key: keep-me" in text
         assert "unknown key (not recognized by this wing version)" in text
+
+    def test_set_preserves_yaml_aliases_in_disk_extras(self, gateway):
+        client, config_path, _ = gateway
+        config_path.write_text(
+            VALID_YAML + "\nfuture: &items [{modes: !!set {fast: null}}, *items]\n",
+            encoding="utf-8",
+        )
+        values, fingerprint = _get_doc(client)
+        values["images"]["max_bytes"] = 2_000_000
+
+        receipt = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": values}
+        ).json()
+
+        assert receipt["ok"], receipt
+        assert receipt["reload"]["ok"], receipt
+        parsed = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        assert parsed["images"]["max_bytes"] == 2_000_000
+        assert parsed["future"][0] == {"modes": {"fast"}}
+        assert parsed["future"][1] is parsed["future"]
+
+    def test_set_ignores_unknown_keys_submitted_by_the_client(self, gateway):
+        client, config_path, _ = gateway
+        config_path.write_text(VALID_YAML + "\nfuture: from-disk\n", encoding="utf-8")
+        values, fingerprint = _get_doc(client)
+        values["future"] = "from-client"
+        values["log"] = {"client_only": "ignore"}
+
+        receipt = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": values}
+        ).json()
+
+        assert receipt["ok"], receipt
+        parsed = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        assert parsed["future"] == "from-disk"
+        assert parsed["log"] == {}
 
 
 # ============================================================

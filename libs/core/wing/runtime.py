@@ -19,8 +19,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import asyncio
 
-import yaml
-
 from wing.agent import SessionBusyError
 from wing.agent.event_sink import emit_best_effort
 from wing.aside import AsideResult, btw_spec
@@ -49,20 +47,17 @@ from wing.config import (
     Config,
     ConfigProblem,
     ModelGroup,
-    ProblemKind,
     build_catalog,
-    emit_config_yaml,
     get_config,
     get_config_path,
 )
 from wing.config.document import (
     ConfigDocumentError,
     ConfigFingerprint,
-    ConfigKeyConflict,
     PositionalSecret,
     SparseDocument,
     changed_paths,
-    check_saved_text,
+    prepare_settings_yaml,
     problems_of,
     read_document,
     resolve_secrets,
@@ -1092,32 +1087,12 @@ class WingRuntime:
                 warnings=warnings,
             )
 
-        try:
-            text = emit_config_yaml(incoming.data, catalog, extra=current_doc.extra)
-            check_saved_text(text, catalog, incoming.data, current_doc.extra)
-        except (
-            yaml.YAMLError,
-            ValueError,
-            OverflowError,
-            TypeError,
-            RecursionError,
-        ) as exc:
-            hint = (
-                "请手工整理 config.yaml 中保存后会重名的未知键，再重试"
-                if isinstance(exc, ConfigKeyConflict)
-                else "请检查本次编辑的值和 config.yaml 的自定义键，再重试"
-            )
+        candidate = prepare_settings_yaml(incoming.data, catalog, current_doc.extra)
+        if isinstance(candidate, ConfigProblem):
             return SettingsApplyResult(
                 ok=False,
                 fingerprint=current_fp.value,
-                problems=[
-                    ConfigProblem(
-                        path=None,
-                        kind=ProblemKind.INVALID_VALUE,
-                        message="设置无法无损写入 YAML，配置文件未修改",
-                        hint=hint,
-                    )
-                ],
+                problems=[candidate],
                 warnings=warnings,
             )
 
@@ -1132,7 +1107,7 @@ class WingRuntime:
             backup_path = str(backup)
 
         # ⑥ 原子写入已经过校验的 YAML。
-        atomic_write_text(config_path, text)
+        atomic_write_text(config_path, candidate)
         _, new_fp = read_document()
 
         # ⑦ 生效（失败不回滚——配置本身合法，回执逐项报告）。

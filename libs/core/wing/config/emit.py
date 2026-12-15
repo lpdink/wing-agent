@@ -227,6 +227,12 @@ def _emit_children(
         _emit_extras(out, extras, prefix, indent)
 
 
+def _has_object_keys(
+    node: SettingNode, data: dict[str, Any], extras: _Extras, path: str
+) -> bool:
+    return extras.pending(path) or any(child.key in data for child in node.children)
+
+
 def _emit_sections(
     out: list[str],
     extras: _Extras,
@@ -359,7 +365,7 @@ def _emit_value(
     """一个字段的取值形态（object / list / map / 标量；``commented`` 时整体注释化）。"""
     key = node.key
     if node.kind is SettingKind.OBJECT and isinstance(value, dict):
-        if not value and not extras.pending(path):
+        if not _has_object_keys(node, value, extras, path):
             # `key:` 后面只有注释 = YAML null，会把 `{}` 读成 None——空容器必须显式写。
             _key_line(out, indent, key, "{}", commented)
         else:
@@ -498,7 +504,7 @@ def _emit_object_item(
 
     不把行提升到 ``- `` 上方：那样后面的项会因为"前一项的行尾"而看起来带着别的项的行。
     """
-    if not item and not extras.pending(item_path):
+    if not _has_object_keys(template, item, extras, item_path):
         _line(out, indent, "- {}", commented)
         return
     body: list[str] = []

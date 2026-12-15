@@ -36,7 +36,13 @@ from wing.config import (
 )
 from wing.config.catalog import SettingNode, map_value_path
 from wing.config.groups import build_groups
-from wing.config.document import ExtraKey, SparseDocument, problems_of, read_document
+from wing.config.document import (
+    ExtraKey,
+    SparseDocument,
+    prepare_settings_yaml,
+    problems_of,
+    read_document,
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # fixtures
@@ -731,21 +737,20 @@ def _typed_yaml(value: Any) -> Any:
 def test_config_yaml_write_preserves_values_and_types(
     where: str, value: Any, config_path: Any, catalog: SettingNode
 ) -> None:
+    provider: dict[str, Any] = {
+        "name": "p",
+        "api_key": "k",
+        "base_url": "https://x",
+        "models": [{"name": "m"}],
+    }
     data: dict[str, Any] = {
         "agents": [{"name": "default", "model": "m"}],
-        "providers": [
-            {
-                "name": "p",
-                "api_key": "k",
-                "base_url": "https://x",
-                "models": [{"name": "m"}],
-            }
-        ],
+        "providers": [provider],
     }
     extra = []
     match where:
         case "freeform":
-            data["providers"][0]["extra_body"] = {"stop": value}
+            provider["extra_body"] = {"stop": value}
         case "prompt":
             data["agents"][0]["system_prompt"] = value
         case "unknown_value":
@@ -777,6 +782,26 @@ def test_long_typed_map_keys_round_trip(
     )
     actual, _ = read_document(catalog=catalog)
     assert actual == SparseDocument(data=data, extra=extra)
+
+
+def test_preview_keeps_extra_in_list_nested_under_a_map_key(config_path: Any) -> None:
+    class Leaf(BaseModel):
+        name: str = S(doc="Name")
+
+    model = create_model("_Matrix", matrix=(dict[str, list[Leaf]], S(doc="Matrix")))
+    catalog = build_catalog(model)
+    config_path.write_text(
+        'matrix: {"a.b": [{name: item, "future.knob": 7}]}\n', encoding="utf-8"
+    )
+    expected, _ = read_document(catalog=catalog)
+
+    text = prepare_settings_yaml(expected.data, catalog, expected.extra)
+
+    assert isinstance(text, str)
+    config_path.write_text(text, encoding="utf-8")
+    actual, _ = read_document(catalog=catalog)
+    assert actual == expected
+    assert actual.extra == [ExtraKey('matrix["a.b"][0]', "future.knob", 7)]
 
 
 @pytest.mark.parametrize("position", ["root", "nested", "list_item"])

@@ -39,6 +39,7 @@ from .catalog import (
     map_value_path,
     parse_path,
 )
+from .emit import emit_config_yaml
 from .loader import get_config_path
 from .models import Config
 from .problems import (
@@ -210,7 +211,11 @@ def read_document(
 
 
 def _split_known(
-    node: SettingNode, value: Any, path: str, extra: list[ExtraKey]
+    node: SettingNode,
+    value: Any,
+    path: str,
+    extra: list[ExtraKey],
+    object_paths: dict[str, dict[str, Any]] | None = None,
 ) -> Any:
     """递归把 schema 之外的键收进 ``extra``（freeform map 的内部键不算未知键）。
 
@@ -225,13 +230,17 @@ def _split_known(
     """
     if node.kind is SettingKind.OBJECT and isinstance(value, dict):
         known = {child.key: child for child in node.children}
-        out: dict[Any, Any] = {}
+        out: dict[str, Any] = {}
+        if object_paths is not None:
+            object_paths[path] = out
         for key, item in value.items():
             child = known.get(key)
             if child is None:
                 extra.append(ExtraKey(parent=path, key=str(key), value=item))
             else:
-                out[key] = _split_known(child, item, _join(path, key), extra)
+                out[key] = _split_known(
+                    child, item, _join(path, key), extra, object_paths
+                )
         return out
     if (
         node.kind is SettingKind.MAP
@@ -240,7 +249,9 @@ def _split_known(
     ):
         template = node.element
         return {
-            key: _split_known(template, item, map_value_path(path, str(key)), extra)
+            key: _split_known(
+                template, item, map_value_path(path, str(key)), extra, object_paths
+            )
             for key, item in value.items()
         }
     if node.kind is SettingKind.LIST and isinstance(value, list):
@@ -251,7 +262,9 @@ def _split_known(
             if template is None:
                 out_list.append(item)
             else:
-                out_list.append(_split_known(template, item, item_path, extra))
+                out_list.append(
+                    _split_known(template, item, item_path, extra, object_paths)
+                )
         return out_list
     return value
 
@@ -261,62 +274,70 @@ def _join(path: str, key: Any) -> str:
     return child_path(path, str(key))
 
 
-class ConfigKeyConflict(ValueError):
-    """Two settings would occupy the same key after restoring disk extras."""
+# ─────────────────────────────────────────────────────────────────────────────
+# 保存预检
+# ─────────────────────────────────────────────────────────────────────────────
 
 
-def check_saved_text(
-    text: str, catalog: SettingNode, data: dict[str, Any], extra: list[ExtraKey]
-) -> None:
-    """Check that the UTF-8 candidate preserves the sparse settings and disk extras."""
-    expected = _split_known(catalog, data, "", [])
-    root_fields = {child.key for child in catalog.children}
-    destinations = [(_extra_parent(expected, entry.parent), entry) for entry in extra]
-    for parent, entry in destinations:
-        if entry.key in parent or (parent is expected and entry.key in root_fields):
-            raise ConfigKeyConflict
-        parent[entry.key] = entry.value
+def prepare_settings_yaml(
+    data: dict[str, Any], catalog: SettingNode, extra: list[ExtraKey]
+) -> str | ConfigProblem:
+    """Return the UTF-8 candidate only if it preserves sparse settings and disk extras."""
+    try:
+        object_paths: dict[str, dict[str, Any]] = {}
+        expected = _split_known(catalog, data, "", [], object_paths)
+        root_fields = {child.key for child in catalog.children}
+        for entry in extra:
+            parent = object_paths.get(entry.parent, expected)
+            if entry.key in parent or (parent is expected and entry.key in root_fields):
+                return _settings_yaml_problem(
+                    "请手工整理 config.yaml 中保存后会重名的未知键，再重试"
+                )
+            parent[entry.key] = entry.value
 
-    text.encode("utf-8")
-    parsed = yaml.safe_load(text)
-    if not isinstance(parsed, dict) or not _same_yaml_value(expected, parsed):
-        raise ValueError("YAML round trip changed the settings document")
+        text = emit_config_yaml(data, catalog, extra=extra)
+        text.encode("utf-8")
+        parsed = yaml.safe_load(text)
+        if isinstance(parsed, dict) and _same_yaml_value(expected, parsed, set()):
+            return text
+    except (yaml.YAMLError, ValueError, OverflowError, TypeError, RecursionError):
+        # YAML errors can include excerpts from the candidate, including secrets.
+        pass
+    return _settings_yaml_problem("请检查本次编辑的值和 config.yaml 的自定义键，再重试")
 
 
-def _extra_parent(root: dict[str, Any], path: str) -> dict[str, Any]:
-    """Resolve the stored parent path, falling back to the root for a removed parent."""
-    parent: Any = root
-    for step in parse_path(path) or []:
-        if isinstance(step, (Key, MapKey)) and isinstance(parent, dict):
-            parent = parent.get(step.name)
-        elif (
-            isinstance(step, Index)
-            and isinstance(parent, list)
-            and step.index < len(parent)
-        ):
-            parent = parent[step.index]
-        else:
-            return root
-    return parent if isinstance(parent, dict) else root
+def _settings_yaml_problem(hint: str) -> ConfigProblem:
+    return ConfigProblem(
+        path=None,
+        kind=ProblemKind.INVALID_VALUE,
+        message="设置无法无损写入 YAML，配置文件未修改",
+        hint=hint,
+    )
 
 
 def _yaml_key(value: Any) -> tuple[type, Any]:
     return type(value), value.hex() if isinstance(value, float) else value
 
 
-def _same_yaml_value(left: Any, right: Any) -> bool:
+def _same_yaml_value(left: Any, right: Any, seen: set[tuple[int, int]]) -> bool:
     if type(left) is not type(right):
         return False
+    if isinstance(left, (dict, list, tuple)):
+        # YAML aliases can share subtrees or reference a container from inside itself.
+        pair = (id(left), id(right))
+        if pair in seen:
+            return True
+        seen.add(pair)
     if isinstance(left, dict):
         right_items = {_yaml_key(key): value for key, value in right.items()}
         return len(left) == len(right) and all(
             (key := _yaml_key(name)) in right_items
-            and _same_yaml_value(value, right_items[key])
+            and _same_yaml_value(value, right_items[key], seen)
             for name, value in left.items()
         )
     if isinstance(left, (list, tuple)):
         return len(left) == len(right) and all(
-            _same_yaml_value(a, b) for a, b in zip(left, right, strict=True)
+            _same_yaml_value(a, b, seen) for a, b in zip(left, right, strict=True)
         )
     if isinstance(left, set):
         return {_yaml_key(value) for value in left} == {
@@ -1094,18 +1115,17 @@ __all__ = [
     "ABSENT_FINGERPRINT",
     "ConfigDocumentError",
     "ConfigFingerprint",
-    "ConfigKeyConflict",
     "ExtraKey",
     "PositionalSecret",
     "SecretResolution",
     "SecretState",
     "SparseDocument",
     "changed_paths",
-    "check_saved_text",
     "locate_problems",
     "mask_secrets",
     "merge_with_defaults",
     "node_at_path",
+    "prepare_settings_yaml",
     "problems_of",
     "read_document",
     "resolve_secrets",
