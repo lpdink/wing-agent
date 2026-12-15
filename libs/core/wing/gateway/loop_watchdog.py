@@ -13,6 +13,10 @@
 漂一两行）；GIL 被别的线程长期占住时看门狗自己也会被饿住，等它醒来循环已经恢复
 ——所以一条里同时给出「迟到起始时刻」与「本窗口 CPU 增量」，读的人据此能分辨
 「当场抓拍」与「迟到后补拍」。
+
+「本窗口」= 自上一次心跳（一次卡顿的第一条）或自上一拍转储（持续卡顿的复报）——
+复报不报整段卡顿的累计值，否则 0.8 / 1.6 / 2.4 s 这种递增数字会被读成「CPU 越来
+越重」的趋势。
 """
 
 from __future__ import annotations
@@ -27,14 +31,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import FrameType
 
-from wing.common.logger import NO_CORRELATION, log
+from wing.common.logger import NO_CORRELATION, log, source_path
 from wing.telemetry.registry import registry
 
 #: 走到 asyncio 的这一步就停：再往外全是 asyncio 自己的调用链。
 _ASYNCIO_DIR = Path(asyncio.__file__).resolve().parent
-#: 包内路径的渲染 root —— `wing` 包的父目录，与 `common/logger.py` 的 `_rel_path`
-#: 同一个口径（`wing/gateway/loop_watchdog.py`）。
-_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 #: 一条栈最多这么长：再往外是框架模板代码，只会把有用的那几行挤掉。
 _MAX_FRAMES = 8
 #: `stop()` 等线程退出的上限。线程每个 poll 周期醒一次看 stop，正常远小于它。
@@ -48,21 +49,15 @@ _dumps = registry.counter(
 )
 
 
-def _rel_path(pathname: str) -> str:
-    """日志里的路径口径：包内文件缩成 ``wing/...``，包外保持绝对路径。"""
-    path = Path(pathname)
-    if not path.is_absolute():
-        return pathname
-    resolved = path.resolve()
-    try:
-        return str(resolved.relative_to(_PACKAGE_ROOT))
-    except ValueError:
-        return str(resolved)
+def _is_asyncio_frame(rendered: str) -> bool:
+    """这一帧是不是 asyncio 自己的调用链（走到它就没信息量了）。
 
-
-def _is_asyncio_frame(pathname: str) -> bool:
-    """这一帧是不是 asyncio 自己的调用链（走到它就没信息量了）。"""
-    return Path(pathname).resolve().is_relative_to(_ASYNCIO_DIR)
+    `rendered` 是 `common.logger.source_path` 的产物：包外的路径已经是 resolve
+    过的绝对路径（asyncio 住在标准库目录、不在 wing 包下），包内的是相对的
+    ``wing/...`` ——所以这里判边界不必再 resolve 一次（一帧只 realpath 一次）。
+    """
+    path = Path(rendered)
+    return path.is_absolute() and path.is_relative_to(_ASYNCIO_DIR)
 
 
 def format_stack(frame: FrameType | None) -> str:
@@ -71,10 +66,10 @@ def format_stack(frame: FrameType | None) -> str:
         return "<no frame>"
     parts: list[str] = []
     while frame is not None and len(parts) < _MAX_FRAMES:
-        pathname = frame.f_code.co_filename
-        if _is_asyncio_frame(pathname):
+        rendered = source_path(frame.f_code.co_filename)
+        if _is_asyncio_frame(rendered):
             break
-        parts.append(f"{_rel_path(pathname)}:{frame.f_lineno}:{frame.f_code.co_name}")
+        parts.append(f"{rendered}:{frame.f_lineno}:{frame.f_code.co_name}")
         frame = frame.f_back
     return " <- ".join(parts) if parts else "<no python frame>"
 
@@ -130,9 +125,14 @@ class _StallGate:
             self._next_at = now
         if self._sent >= self._max_per_stall or now < self._next_at:
             return False
+        if not self._take_slot(now):
+            # 被每分钟上限拒掉的一拍**不占**本段额度、也不推进复报时刻：下一拍
+            # 立刻重试。反过来（先记账再取额度）会让一段长卡顿被 dump 风暴后的
+            # 满额窗口永久钉成静默——恰恰在最需要证据的时候一条都没有。
+            return False
         self._sent += 1
         self._next_at = now + self._repeat_s
-        return self._take_slot(now)
+        return True
 
     def _take_slot(self, now: float) -> bool:
         """每分钟上限（固定窗口，从窗口里那条起算 60 s）。"""
@@ -157,6 +157,8 @@ class LoopWatchdog:
         *,
         threshold_s: float = 0.5,
         beat_interval_s: float = 0.1,
+        #: 看门狗线程的轮询间隔（20 Hz 唤醒）。取舍：检出延迟 = 阈值 + 至多一个
+        #: poll，0.05 s 让最坏延迟贴着 0.5 s 的阈值；空载成本实测 ~1 ms/s。
         poll_interval_s: float = 0.05,
         repeat_s: float = 2.0,
         max_per_stall: int = 5,
@@ -178,6 +180,8 @@ class LoopWatchdog:
         #: (monotonic, 进程 CPU) 成对写成一个元组：单写单读，GIL 下读到的两半
         #: 一定来自同一次心跳，不需要锁。
         self._beat = (0.0, 0.0)
+        #: 上一次转储时的进程 CPU —— 复报只报「距上一拍」的增量。
+        self._dumped_cpu = 0.0
         self._task: asyncio.Task[None] | None = None
         self._thread: threading.Thread | None = None
         self._stop: threading.Event | None = None
@@ -196,11 +200,27 @@ class LoopWatchdog:
         self._beat = (self._clock(), self._cpu_clock())
         stop = threading.Event()
         self._stop = stop
-        self._task = asyncio.create_task(self._beat_loop())
-        self._thread = threading.Thread(
-            target=self._watch, args=(stop,), name="wing-loop-watchdog", daemon=True
-        )
-        self._thread.start()
+        try:
+            self._task = asyncio.create_task(self._beat_loop())
+            self._thread = threading.Thread(
+                target=self._watch, args=(stop,), name="wing-loop-watchdog", daemon=True
+            )
+            self._thread.start()
+        except Exception:  # noqa: BLE001 - 纯归因仪器不得成为网关的启动失败源
+            # 起不来就退回 no-op：落一条日志（不静默），把字段**回滚**干净——否则
+            # 会留下「有 task、没线程」的半死状态，之后的 start() 还会 early-return
+            # 成永久不出转储。
+            stop.set()
+            task, self._task = self._task, None
+            self._thread = self._stop = None
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            log.warning(
+                "事件循环看门狗启动失败，本进程不做卡顿归因",
+                exc_info=True,
+                extra={NO_CORRELATION: True},
+            )
 
     async def stop(self) -> None:
         """置停 → cancel 心跳 → join 线程。可重复调用。"""
@@ -243,12 +263,17 @@ class LoopWatchdog:
             return
         age = now - beat
         started = datetime.now() - timedelta(seconds=age)
+        cpu = self._cpu_clock()
+        # 复报（同一段卡顿的第 2–5 条）报的是「距上一拍转储」的增量：心跳一直没
+        # 更新，直接拿 beat_cpu 会报出递增的累计值，读起来像「CPU 越来越重」。
+        burnt = max(0.0, cpu - max(beat_cpu, self._dumped_cpu))
+        self._dumped_cpu = cpu
         _dumps.inc()
         log.warning(
             "事件循环卡顿 %.2f s（迟到起始 %s，本窗口进程 CPU +%.2f s，load1m %s）：%s",
             age,
             f"{started:%H:%M:%S}.{started.microsecond // 100_000}",
-            max(0.0, self._cpu_clock() - beat_cpu),
+            burnt,
             _load1(),
             format_stack(sys._current_frames().get(self._loop_ident)),
             extra={NO_CORRELATION: True},

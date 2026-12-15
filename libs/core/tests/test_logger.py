@@ -235,6 +235,17 @@ def _production_formatter(logger: logging.Logger):
     )
 
 
+def test_source_path_is_the_one_renderer_for_both_faces() -> None:
+    """`source_path` 是日志行与看门狗卡顿栈共用的路径口径（包内相对 / 包外绝对）。"""
+    from wing.common.logger import source_path
+
+    package_file = Path(__file__).resolve().parents[1] / "wing" / "gateway" / "app.py"
+    assert source_path(str(package_file)) == "wing/gateway/app.py"
+
+    outside = "/nonexistent-hook-dir/hook.py"
+    assert source_path(outside) == str(Path(outside).resolve())
+
+
 def test_package_files_render_relative_to_wing_package(
     tmp_path: Path, _restore_logger: logging.Logger
 ) -> None:

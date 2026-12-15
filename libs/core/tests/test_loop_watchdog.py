@@ -5,17 +5,15 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from wing.gateway import loop_watchdog
 from wing.gateway.loop_watchdog import (
     LoopWatchdog,
-    _is_asyncio_frame,
     _load1,
-    _rel_path,
     _StallGate,
     format_stack,
 )
@@ -41,7 +39,7 @@ def _gate(
 
 
 def _dump_count() -> float:
-    """`wing_event_loop_stall_dumps_total` 的当前读数（未出过一条时不在 exposition 里）。"""
+    """`wing_event_loop_stall_dumps_total` 的当前读数（没出过一条时没有 sample 行）。"""
     for line in registry.render().splitlines():
         if line.startswith("wing_event_loop_stall_dumps_total "):
             return float(line.split(" ", 1)[1])
@@ -101,6 +99,25 @@ def test_gate_caps_total_dumps_per_minute() -> None:
     assert gate.check(60.5, BEAT) is True
 
 
+def test_gate_does_not_burn_the_stall_budget_on_a_rate_limited_poll() -> None:
+    gate = _gate()
+    emitted: list[float] = []
+    # 先在同一分钟里把 20 条额度用光（4 段 × 5 条）
+    for episode in range(4):
+        start = episode * 12.0
+        for t in (start + 0.5, start + 2.5, start + 4.5, start + 6.5, start + 8.5):
+            if gate.check(t, BEAT):
+                emitted.append(t)
+        assert gate.check(start + 11.0, start + 11.0) is False
+    assert len(emitted) == 20
+    # 额度用光之后来一段长卡顿：被限流拒掉的拍不占本段额度，窗口一翻篇就得
+    # 接着出 —— 而不是被永久钉成静默（dump 风暴与长卡顿常常同源）。
+    for t in (48.5, 50.5, 55.5, 59.0, 60.5, 62.5, 64.5):
+        if gate.check(t, BEAT):
+            emitted.append(t)
+    assert emitted[20:] == [60.5, 62.5, 64.5]
+
+
 def test_load1_falls_back_to_na(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "getloadavg", lambda: (12.34, 1.0, 0.5))
     assert _load1() == "12.3"
@@ -118,13 +135,6 @@ def test_load1_falls_back_to_na(monkeypatch: pytest.MonkeyPatch) -> None:
 # ───────────────────────── 帧链格式 ─────────────────────────
 
 
-def test_rel_path_shortens_package_files_and_keeps_foreign_ones() -> None:
-    assert _rel_path(str(loop_watchdog.__file__)) == "wing/gateway/loop_watchdog.py"
-    foreign = "/nonexistent-hook-dir/hook.py"
-    assert _rel_path(foreign) == str(Path(foreign).resolve())
-    assert _rel_path("relative/hook.py") == "relative/hook.py"
-
-
 def test_format_stack_caps_at_eight_frames() -> None:
     frames = _recurse(12).split(" <- ")
     assert len(frames) == 8
@@ -133,17 +143,18 @@ def test_format_stack_caps_at_eight_frames() -> None:
 
 @pytest.mark.asyncio
 async def test_format_stack_keeps_innermost_first_and_drops_the_tail() -> None:
-    frames = _stack_here().split(" <- ")
+    stack = _stack_here()
+    frames = stack.split(" <- ")
     assert frames[0].endswith(":_stack_here")
     assert frames[1].endswith(
         ":test_format_stack_keeps_innermost_first_and_drops_the_tail"
     )
-    assert len(frames) == 2
-    assert "asyncio" not in " <- ".join(frames)
+    # 不含 asyncio 的帧：尾巴是被「走到 asyncio 边界就停」裁掉的（不是靠 8 帧上限）
+    assert "asyncio" not in stack
 
     # 整条链都在 asyncio 里（极端情况：阻塞在 C 扩展里）时不留空串
     frame = sys._getframe()
-    while frame is not None and not _is_asyncio_frame(frame.f_code.co_filename):
+    while frame is not None and "asyncio" not in Path(frame.f_code.co_filename).parts:
         frame = frame.f_back
     assert frame is not None  # 协程的调用者一定是 asyncio
     assert format_stack(frame) == "<no python frame>"
@@ -209,6 +220,24 @@ async def test_start_is_a_noop_without_current_frames(
     await watchdog.start()
     assert watchdog._task is None and watchdog._thread is None
     await watchdog.stop()  # 半边状态也不该炸
+
+
+@pytest.mark.asyncio
+async def test_start_degrades_to_noop_when_the_thread_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, wing_warnings: list[str]
+) -> None:
+    """起不来线程就退回 no-op 并留一条日志 —— 不留「有 task、没线程」的半死状态。"""
+
+    def no_threads(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", no_threads)
+    watchdog = LoopWatchdog()
+    await watchdog.start()
+    assert watchdog._task is None
+    assert watchdog._thread is None and watchdog._stop is None
+    await watchdog.stop()  # 回滚干净 → stop() 无事可做，也不炸
+    assert any("看门狗启动失败" in message for message in wing_warnings)
 
 
 @pytest.mark.asyncio

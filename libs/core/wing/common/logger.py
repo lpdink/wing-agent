@@ -98,6 +98,28 @@ def log_excerpt(text: str, limit: int) -> str:
     return utf8_safe(text[:limit])
 
 
+#: 源文件路径的渲染 root：**`wing` 包的父目录**。包内文件因此渲染成
+#: ``wing/provider/...py:328`` —— parents 链是 [0]=wing/common、[1]=wing、
+#: [2]=wing 的父目录，dev 的 libs/core 与安装态的 site-packages 都得同一个形态。
+#: （旧实现用 [0]（wing/common）当 root，除 common 自身外全部落入 relative_to
+#: 失败分支、整片回退绝对路径——回归见 test_logger。）
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def source_path(pathname: str, *, root: Path = SOURCE_ROOT) -> str:
+    """源文件路径的日志口径：包内缩成 ``wing/...``，包外保持绝对路径。
+
+    日志格式器与事件循环看门狗（`gateway/loop_watchdog.py` 的卡顿栈）共用这一处
+    ——两个面的路径口径必须同源，否则前缀会各自漂移；同一条卡顿里的行号才跟
+    当天日志里别的行对得上。
+    """
+    abs_path = Path(pathname).resolve()
+    try:
+        return str(abs_path.relative_to(root))
+    except ValueError:
+        return str(abs_path)
+
+
 class _PathFormatter(logging.Formatter):
     """行格式：``时间 - 级别 - [关联] - 路径:行号 - 消息``。
 
@@ -131,11 +153,7 @@ class _PathFormatter(logging.Formatter):
         cached = self._rel_paths.get(pathname)
         if cached is not None:
             return cached
-        abs_path = Path(pathname).resolve()
-        try:
-            rel = str(abs_path.relative_to(self._root))
-        except ValueError:
-            rel = str(abs_path)
+        rel = source_path(pathname, root=self._root)
         self._rel_paths[pathname] = rel
         return rel
 
@@ -352,12 +370,9 @@ def setup_logger(
     logger.setLevel(logging.DEBUG)  # Logger captures all, handlers filter
     logger.propagate = False
 
-    # 包内文件相对 **wing 包的父目录** 渲染（``wing/provider/...py:328``）：
-    # parents 链是 [0]=wing/common、[1]=wing、[2]=wing 的父目录——dev 的
-    # libs/core 与安装态的 site-packages 都得同一个 ``wing/...`` 形态。
-    # 旧实现用 [0]（wing/common）当 root，除 common 自身外全部落入
-    # relative_to 失败分支、整片回退绝对路径（回归见 test_logger）。
-    root = Path(__file__).resolve().parents[2]
+    # 包内文件相对 **wing 包的父目录** 渲染（``wing/provider/...py:328``）——
+    # root 只在 `SOURCE_ROOT` 那一处定义（看门狗也读它）。
+    root = SOURCE_ROOT
 
     # Console handler - controlled by config. 只在真正的终端上色：守护进程
     # stdout 落 gateway.log（非 tty）时，色码只会污染按行检索。sys.stdout
