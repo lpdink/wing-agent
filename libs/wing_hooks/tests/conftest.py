@@ -36,6 +36,17 @@ _GLOBAL_HOOKS_SNAPSHOT: dict[str, list[Any]] = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _isolate_wing_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """每个测试一枚临时 ``WING_HOME``。
+
+    hook 把溢写文件写进 ``get_wing_home()/tmp``：不隔离的话测试会在开发者的
+    ``~/.wing/core/tmp`` 里攒文件（有清扫之前没人删）。同理 ``HOME`` 也拨到临时目录。
+    """
+    monkeypatch.setenv("WING_HOME", str(tmp_path / "wing-home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "wing-home"))
+
+
 def _restore_global_hooks() -> None:
     """把全局注册表恢复成快照（原地清空 + 回填，保持 defaultdict 语义）。"""
     registry = _global_hooks._handlers

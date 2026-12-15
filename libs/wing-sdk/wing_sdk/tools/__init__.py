@@ -1,6 +1,11 @@
 """标准远程工具——Bash, Read, Write, Edit, Glob, Grep。
 
-schema 与核心内置工具一致。通过 register_standard_tools() 一键注册到 ToolHost。
+schema 对齐核心内置工具的参数名与类型。通过 register_standard_tools() 一键注册到
+ToolHost。
+
+已知分歧：``Bash`` 的 ``timeout`` 默认值在这边是 30 s，核心内置 Bash 是 120 s
+（``wing/tools/builtin/bash.py`` 的 ``DEFAULT_TIMEOUT_SECONDS``）——挂 tool host 的
+会话里同一个工具名会渲染出两个不同的 ``default``。动任一边都要同时看另一处。
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ from wing_sdk.tools.search import glob, grep
 if TYPE_CHECKING:
     from wing_sdk.host import ToolHost
 
-# ── Schema 定义（与核心 to_openai() 输出一致）──────────────────
+# ── Schema 定义（参数名 / 类型对齐核心 to_openai()；Bash 默认值分歧见模块 docstring）──
 
 _BASH_PARAMS = [
     ToolParam(name="command", type="string", description="The command to execute."),

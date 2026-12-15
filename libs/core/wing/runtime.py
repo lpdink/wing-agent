@@ -40,6 +40,7 @@ from wing.common.fs import atomic_write_bytes, atomic_write_text
 from wing.common.logger import log
 from wing.common.utils import validate_request_id
 from wing.context import CacheLedger, empty_report
+from wing.metrics import ensure_usage_rollup as build_usage_rollup
 from wing.metrics import usage_report as build_usage_report
 from wing.event_bus import event_bus, normalize_event_kinds
 from wing.config import (
@@ -497,9 +498,10 @@ class WingRuntime:
     ) -> dict[str, Any]:
         """用量聚合报告（`GET /api/usage` 的数据源）——薄转发到 `wing.metrics`。
 
-        整条路径只读 `wing.db`：不水合会话、不发事件、不改状态（与
-        :meth:`cache_report` 同一条纪律）。异常按 service 层惯例：``ValueError``
-        = 输入语义非法，``LookupError`` = 会话在库里没有任何痕迹。
+        不水合会话、不发事件、不改会话状态（与 :meth:`cache_report` 同一条纪律）。
+        唯一的写是派生投影 ``usage_rollup``：没建好时第一次读先建一次
+        （`ensure_usage_rollup`），卷建不起来就回退现算。异常按 service 层惯例：
+        ``ValueError`` = 输入语义非法，``LookupError`` = 会话在库里没有任何痕迹。
         """
         return build_usage_report(
             since=since,
@@ -517,6 +519,28 @@ class WingRuntime:
         纪律：job 体是 runtime 的 async 方法，不是 gateway 直接穿透到 SessionManager）。
         """
         return await asyncio.to_thread(self.sm.backfill_session_catalog)
+
+    async def compress_archived_sessions(self) -> int:
+        """把归档区里仍是纯文本的 history 压成 ``.gz``（后台 job 入口）。
+
+        压缩 + 全量解压校验是文件 I/O（中位 8 ms/个，一轮 ≈2.5 s），整笔在
+        ``to_thread`` 里跑，不占事件循环。
+        """
+        return await asyncio.to_thread(self.sm.compress_archived_sessions)
+
+    async def ensure_usage_rollup(self) -> bool:
+        """把用量卷（``usage_rollup``）从审计流水建好（网关启动后的后台 job 入口）。
+
+        回填要扫三张 ``audit_*``（温 ~90 ms / 冷 ~0.55 s，700 MB 库）——放进
+        ``to_thread``，**调用线程**（事件循环）不等它跑完（与目录回填同一条纪律）。
+        注意：回填事务期间 ``Database`` 的门面锁整段被持有，其它线程的 DB 访问（含
+        事件循环线程上的审计写入）仍会等它——这是它只在 ``built=0`` 的那一次发生的
+        原因（``built=1`` 时只是一条 meta 读，幂等短路）。
+
+        Returns:
+            卷可用吗（``False`` = 没建起来，读侧会自己回退到现算路径）。
+        """
+        return await asyncio.to_thread(build_usage_rollup)
 
     def is_archived(self, session_id: str) -> bool:
         """该 id 是否在归档区（归档端点的回执：操作后的真实状态）。"""
@@ -542,7 +566,8 @@ class WingRuntime:
 
         Raises:
             LookupError: session 不存在
-            InvalidInputError: 字节不合规（空 / 超 `images.max_bytes` / 非支持格式 / 尺寸不可解析）
+            InvalidInputError: 字节不合规（空 / 超 `images.max_bytes` / 非支持格式 /
+                尺寸不可解析 / 长边超 `images.max_edge`）
         """
         return self.sm.upload_media(session_id, data, name=name)
 

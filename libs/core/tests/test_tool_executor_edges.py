@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -145,22 +146,84 @@ async def test_truncation_saves_full_result_to_wing_home(
     assert saved[0].read_text(encoding="utf-8").startswith("HEAD")
 
 
-async def test_truncation_survives_unwritable_temp(_isolate_config, monkeypatch):
-    """落盘失败只降级为提示：截断后的结果照常回给模型。"""
-    import wing.agent.tool_executor as executor_mod
+async def test_truncation_spill_is_capped(_isolate_config, tmp_path, monkeypatch):
+    """落盘也有硬上限：截断出来的巨量结果不会把磁盘写爆。"""
+    import wing.spill as spill_mod
+    from wing.agent.tool_executor import _maybe_truncate
 
-    monkeypatch.setenv("WING_HOME", "/nonexistent-wing-home")
+    monkeypatch.setenv("WING_HOME", str(tmp_path / "wing-home"))
+    monkeypatch.setattr(spill_mod, "SPILL_CAP_BYTES", 64)
     _isolate_config.tool_result_truncate.max_length = 50
     _isolate_config.tool_result_truncate.keep_chars = 5
 
-    def _boom(*args: Any, **kwargs: Any):
-        raise OSError("read-only file system")
+    truncated = _maybe_truncate("X" * 500)
 
-    monkeypatch.setattr(executor_mod.tempfile, "NamedTemporaryFile", _boom)
+    saved = list((tmp_path / "wing-home" / "core" / "tmp").glob("wing_truncated_*.txt"))
+    assert len(saved) == 1 and saved[0].stat().st_size == 64
+    assert "capped at the 64 bytes spill cap" in truncated
 
-    truncated = executor_mod._maybe_truncate("X" * 500)
+
+async def test_truncation_survives_spill_write_failure(
+    _isolate_config, tmp_path, monkeypatch
+):
+    """落盘**写**失败（磁盘满）也只降级：工具正文不能变成 Error executing tool。"""
+    import wing.spill as spill_mod
+    from wing.agent.tool_executor import _maybe_truncate
+
+    class _FullDisk:
+        name = str(tmp_path / "wing-home" / "core" / "tmp" / "wing_truncated_full.txt")
+
+        def write(self, data: bytes) -> int:
+            raise OSError("No space left on device")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setenv("WING_HOME", str(tmp_path / "wing-home"))
+    monkeypatch.setattr(
+        spill_mod.tempfile, "NamedTemporaryFile", lambda **kwargs: _FullDisk()
+    )
+    _isolate_config.tool_result_truncate.max_length = 50
+    _isolate_config.tool_result_truncate.keep_chars = 5
+
+    truncated = _maybe_truncate("X" * 500)
 
     assert "could not be saved to disk" in truncated
+    assert not (
+        tmp_path / "wing-home" / "core" / "tmp" / "wing_truncated_full.txt"
+    ).exists()
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root bypasses directory permission bits",
+)
+async def test_truncation_survives_unwritable_temp(_isolate_config, wing_warnings):
+    """落盘失败只降级为提示：截断后的结果照常回给模型，且失败留一条 warning。
+
+    失败是真造出来的（溢写目录存在但不可写 ⇒ ``SpillWriter`` 在
+    ``NamedTemporaryFile`` 这一步 OSError），不是在代码里打断某个符号。
+    """
+    import wing.agent.tool_executor as executor_mod
+    from wing.config import get_wing_home
+    from wing.spill import spill_dir
+
+    _isolate_config.tool_result_truncate.max_length = 50
+    _isolate_config.tool_result_truncate.keep_chars = 5
+
+    tmp_dir = spill_dir(get_wing_home())
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.chmod(0o500)  # 读 + 进入：建得出目录，写不进文件
+    try:
+        truncated = executor_mod._maybe_truncate("X" * 500)
+    finally:
+        tmp_dir.chmod(0o700)
+
+    assert "could not be saved to disk" in truncated
+    assert any(
+        "Failed to save truncated tool result to a spill file" in message
+        for message in wing_warnings
+    )
 
 
 # ── 打断收尸 ──────────────────────────────────────────────────

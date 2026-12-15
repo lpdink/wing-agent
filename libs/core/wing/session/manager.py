@@ -53,6 +53,7 @@ from wing.schema import (
     MediaRef,
     Message,
     MessageSender,
+    require_deliverable,
     resolve_message_sender,
     validate_message_sender,
 )
@@ -60,6 +61,7 @@ from wing.store import (
     ArchivedSession,
     FileRef,
     SessionCreation,
+    SessionDirMissing,
     SessionMetadata,
     SessionStore,
     SessionSummary,
@@ -464,6 +466,24 @@ class SessionManager:
         """
         return backfill_catalog(self._stores.values())
 
+    def compress_archived_sessions(self) -> int:
+        """把归档区里仍是纯文本的 history 压成冷存储形态（后台 job 的线程侧）。
+
+        逐后端转发（能力位 ``archivable`` 的才转）：file 后端把
+        ``.archive/<sid>/history.jsonl`` 压成 ``.gz``，memory 后端天然返回 0。
+        每轮的文件数 / 字节预算由 store 自己的默认值决定（存量摊成多轮）。
+
+        文件 I/O（压缩 / 校验）跑在这里——调用方把它放进 ``to_thread``。
+
+        Returns:
+            本次实际压缩的会话数（幂等：收完之后每轮只是个位数的 listdir）。
+        """
+        return sum(
+            store.compress_archived()
+            for store in self._stores.values()
+            if store.archivable
+        )
+
     # ── resolve ───────────────────────────────
 
     def _resolve_with_store(self, session_id: str) -> tuple[str, SessionStore] | None:
@@ -825,20 +845,28 @@ class SessionManager:
         写入目标是解析出的**磁盘真名**（别名不另起一份会话目录）。id 由字节现算
         （sha256），``name`` 只作展示素材，不参与寻址。
 
-        校验（``wing.media.upload_image_ref``：非空 / 上限 / 支持格式 / 尺寸可解析）全部
-        发生在落盘**之前**：失败抛 ``InvalidInputError``，存储零副作用（不建目录、不写
-        对象）。上限取生效配置 ``images.max_bytes``（与 ReadImage 同一口径）。
+        校验（``wing.media.upload_image_ref``：非空 / 字节上限 / 支持格式 / 尺寸可解析 /
+        长边上限）全部发生在落盘**之前**：失败抛 ``InvalidInputError``，存储零副作用
+        （不建目录、不写对象）。两道上限取生效配置 ``images.max_bytes`` 与
+        ``images.max_edge``（与 ReadImage 同一口径）。
 
         Raises:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
-            InvalidInputError: 字节不合规（空 / 超上限 / 非支持格式 / 尺寸不可解析）
+            InvalidInputError: 字节不合规（空 / 超上限 / 非支持格式 / 尺寸不可解析 /
+                长边超限）
         """
         resolved = self._resolve_with_store(session_id)
         if resolved is None:
             raise self.missing_session_error(session_id)
         resolved_id, store = resolved
 
-        ref = upload_image_ref(data, max_bytes=get_config().images.max_bytes, name=name)
+        images = get_config().images
+        ref = upload_image_ref(
+            data,
+            max_bytes=images.max_bytes,
+            max_edge=images.max_edge,
+            name=name,
+        )
         store.write_media(resolved_id, ref.id, data)
         return ref
 
@@ -872,6 +900,12 @@ class SessionManager:
         校验（名字卫生 / 非空 / ≤ ``files.max_bytes``）全部发生在落盘**之前**：
         失败抛 ``InvalidInputError``，存储零副作用（不建目录、不写字节）。
 
+        并发口径：解析与落盘之间会话被归档（上传在 worker 线程、归档在 loop 线程）
+        → 按「会话不在了」回复（归档命中 → ``SessionArchivedError``）。**已知残留
+        窗口**：写盘整体先于归档完成时上传成功、字节随目录进归档区，但响应里的
+        ``path`` 指向的是已经搬走的 live 路径——那份文件要到恢复之后才在 live 路径
+        上可读（窗口 = 一次写盘，最坏一个 ``files.max_bytes`` 上限）。
+
         Raises:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
             InvalidInputError: 名字不合规 / 空 body / 超 ``files.max_bytes``
@@ -887,7 +921,15 @@ class SessionManager:
             raise InvalidInputError("empty request body: expected file bytes")
         if len(data) > max_bytes:
             raise InvalidInputError(file_too_large_message(len(data), max_bytes))
-        return store.write_file(resolved_id, name, data)
+        try:
+            return store.write_file(resolved_id, name, data)
+        except SessionDirMissing:
+            # 解析与上锁之间会话被归档（worker 线程与 loop 线程的并发窗口）：按
+            # 「会话不在了」的同一口径回复（归档命中 → SessionArchivedError →
+            # 404 + session_archived），与归档之后才发起的上传逐字一致。
+            # 只捕 SessionDirMissing：实现内部的 KeyError 之类（同属 LookupError）
+            # 是服务端故障，不能折成 404。
+            raise self.missing_session_error(resolved_id) from None
 
     # ============================================================
     # 外部方法：逐出（eviction）
@@ -1012,9 +1054,22 @@ class SessionManager:
         return True, "released"
 
     async def wait_teardowns(self) -> None:
-        """等待全部在途拆解完成（测试与收尾路径用）。"""
-        while self._teardowns:
-            await asyncio.gather(*list(self._teardowns), return_exceptions=True)
+        """等待全部在途拆解完成（测试与收尾路径用）。
+
+        只等**未完成**的 task：``_schedule_teardown`` 的清理是
+        ``task.add_done_callback(self._teardowns.discard)``——done callback 只是排进
+        ready 队列，在它轮到之前集合里躺着一个 ``done()`` 的 task；而
+        ``await asyncio.gather(已完成的 task)`` **不挂起**（子 task 全完成时同步
+        ``set_result``），``while`` 于是成了一个不让出事件循环的忙转，那个
+        discard 被永久饿死、函数永不返回（issue #347）。过滤 ``done()`` 是结构性的：
+        判据只看状态，不赌谁先排队。集合的清理仍由它自己的 discard 回调负责。
+
+        残余：**没有内部 deadline**——真有 teardown task 永远不完成时，这里仍会
+        老实 await 到底（只是不再空转）。pytest 跑的测试面由全局兜底超时接住
+        （带栈失败）；#347 建议的「``wait_for`` + 超时报出未完成清单」可以另补。
+        """
+        while pending := [t for t in self._teardowns if not t.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def flush_usage(self) -> None:
         """把所有在场会话的用量账本落盘（进程退出前的最后落盘点）。
@@ -1085,7 +1140,8 @@ class SessionManager:
 
         归档区是**冷存储**：归档后的会话从列表消失、不可解析（resume / send /
         tag 一律"已归档"），恢复必须显式 :meth:`unarchive_session`。移动是纯
-        rename——不改任何字节，归档只是换了位置。
+        rename——不改任何字节，归档只是换了位置（归档区里的 ``history.jsonl``
+        之后由后台 job 压成 ``.gz``，恢复时解压回原样）。
 
         钉住条件与 :meth:`release_session` 同一套（忙碌 / 待处理输入 / 订阅中 /
         非归档后端）；**空闲可收回**的会话会先逐出再移动：归档必然要让它离开
@@ -1152,8 +1208,9 @@ class SessionManager:
 
         恢复会**刷新 last_interaction**（显式动作 = 兴趣信号）：否则自动 sweep
         会按"归档前的旧年龄"在下一轮把它立刻收回去（恢复后只看 tail / ps 的
-        用户会觉得会话又凭空消失）。这是恢复方向的唯一写操作（改一个字段）；
-        归档方向仍是纯 rename（字节零变化）。
+        用户会觉得会话又凭空消失）。这是恢复方向的唯一写操作（改一个字段）。
+        归档方向仍是纯 rename（字节零变化；归档区里的 ``history.jsonl`` 之后
+        由后台 job 压成 ``.gz``，恢复时解压回原样、逐字节一致）。
 
         Returns:
             (restored, detail)：restored=False 表示不在归档区（幂等 no-op——
@@ -1538,16 +1595,28 @@ class SessionManager:
         Contextvars 由 WingRuntime.post() 统一管理，此方法不设置/恢复。
 
         - 不在内存的会话先按需水合（逐出后仍可投递）
+        - **所有输入校验（空正文、UTF-8、媒体引用、``request_id``、waiter 准入、
+          ``sender``/``origin_session_id``、命令展开）都发生在 DeliveredEvent 之前**
+          —— ack 是「网关收下了」的承诺，被拒的输入不该拿到它；输入类拒绝优先于
+          状态类拒绝（同一份输入在会话拆解时报 400 而不是 409）。**新增校验一律
+          放 ack 之前。**
+        - 已知状态类（会话正在拆解，``Agent.closing``）同样在 ack 之前：预检与入队
+          之间**没有挂起点**（同一次事件循环步内完成，``Inbox.post`` 体内无 await），
+          所以这段不许引入真正的 await —— 那会让预检退化成竞态。ack 之后只允许
+          I/O 失败（元数据落盘、审计写入）。
         - 携带的媒体引用先过闸门（id 格式 + 对象存在）——不可兑现即拒（幽灵引用
-          不进历史，也**没有**送达 ack：拒绝发生在 DeliveredEvent 之前）
+          不进历史，也没有送达 ack）
         - 客户端自述的 ``origin_session_id`` 必须是可直接放进单行归属提示的 id。
           内部 wake 来源沿用会话 id 的规则，归属提示需要的转义由模型投影完成。
-        - / 开头且匹配 prompt 命令 → 展开为纯文本后投递
+        - / 开头且匹配 prompt 命令 → 展开为纯文本后投递；空分词（``"/"``、``"///"``、
+          ``"/   "``）不是命令，按字面投递
         - 否则 → 直接投递给 session.post()
 
         Raises:
             LookupError: 内存与磁盘都没有该会话（调用方负责映射错误面）
-            InvalidInputError: 输入校验失败或定向答复已无待答的工具调用
+            InvalidInputError: 输入校验失败（空正文、不可编码为 UTF-8、媒体引用不可兑现、
+                ``origin_session_id`` 不合格式）或定向答复已无待答的工具调用
+            SessionBusyError: 会话正在拆解（``Agent.require_open``）——不发送达 ack
         """
         assert session_id is not None, "session_id is required by WingRuntime"
 
@@ -1562,20 +1631,31 @@ class SessionManager:
         if tool_call_id is not None:
             session.agent.require_feedback_waiter(tool_call_id)
 
+        # 命令展开也在 ack 之前：空模板的 prompt 命令会展开成空串，那同样是一条
+        # 输入校验。空分词不是命令 → 走下面的字面投递。
+        if content.startswith("/"):
+            parts = content.lstrip("/").split(maxsplit=1)
+            if parts:
+                cmd_name = parts[0]
+                args = parts[1] if len(parts) > 1 else ""
+                expanded = expand_prompt_command(cmd_name, args)
+                if expanded is not None:
+                    content = expanded
+
+        # 便宜的在前。定向答复（``tool_call_id``）不套空正文判据（空文本是合法提交
+        # 路径），UTF-8 则无条件——定向答复今天也照管。
+        if tool_call_id is None:
+            require_deliverable(content, media)
+        require_utf8(content, field="message content")
+
+        session.agent.require_open()
+
         event_bus.emit(
             DeliveredEvent(
                 session_id=session.session_id,
                 target=EventTarget(scope="session"),
             )
         )
-
-        if content.startswith("/"):
-            parts = content.lstrip("/").split(maxsplit=1)
-            cmd_name = parts[0]
-            args = parts[1] if len(parts) > 1 else ""
-            expanded = expand_prompt_command(cmd_name, args)
-            if expanded is not None:
-                content = expanded
 
         log.info(
             "SM._post: routing '%s' to session.post (session=%s)",

@@ -3,7 +3,9 @@
 
 语义：超过 ``sessions.archive.idle_days`` 未交互的会话移入归档区
 （``<sessions root>/.archive/``）——不再参与 ``/api/session/list``，恢复必须
-显式 unarchive。磁盘状态只是换了位置，字节不变。
+显式 unarchive。磁盘状态只是换了位置，字节不变（归档区里的 ``history.jsonl``
+随后由后台 job 压成 ``.gz``——读路径透明认两种形态，恢复时解压回原样、往返
+逐字节一致）。
 
 判定（见 ``SessionManager.archive_stale_sessions``）：
 

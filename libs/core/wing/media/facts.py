@@ -3,7 +3,8 @@
 
 纯函数与不可变数据：不依赖 config、不读存储、不做投影决策（投影见 ``policy``）。
 两条上传通道（图片 / 用户文件）的**拒绝文案**同处一份（``too_large_message`` /
-``file_too_large_message``）——同一句模式，各自焊死自己的配置键名。
+``too_long_message`` / ``file_too_large_message``）——同一句模式，各自焊死自己的
+配置键名。
 """
 
 from __future__ import annotations
@@ -268,6 +269,25 @@ def too_large_message(nbytes: int, max_bytes: int) -> str:
     )
 
 
+def long_edge_phrase(width: int, height: int, max_edge: int) -> str:
+    """「长边超限」的核心短语——读图与上传两个入口共用**这一份**。
+
+    两个入口的差别只在前后缀：读图侧（``ReadImage`` 的 ``ToolError``）前面是
+    ``ReadImage: <path>: ``、后面跟可照抄的 ``sips`` 命令；上传侧（400 的 ``detail``）
+    前面是 ``image too large in pixels: ``、没有源文件路径也就给不出命令。核心短语
+    由本函数产出，两侧都调它——同一个拒绝不会退化成两种说法。
+    """
+    return (
+        f"{width}x{height} exceeds the {max_edge} px long-edge limit "
+        f"(config images.max_edge)"
+    )
+
+
+def too_long_message(width: int, height: int, max_edge: int) -> str:
+    """「长边超限」的拒绝理由（400 的 ``detail``）——与 :func:`too_large_message` 并排。"""
+    return f"image too large in pixels: {long_edge_phrase(width, height, max_edge)}"
+
+
 def file_too_large_message(nbytes: int, max_bytes: int) -> str:
     """「文件超限」的拒绝理由（400 的 ``detail``）——与 :func:`too_large_message` 并排。
 
@@ -282,18 +302,22 @@ def file_too_large_message(nbytes: int, max_bytes: int) -> str:
 
 
 def upload_image_ref(
-    data: bytes, *, max_bytes: int, name: str | None = None
+    data: bytes, *, max_bytes: int, max_edge: int, name: str | None = None
 ) -> MediaRef:
-    """上传端点的字节闸门：校验一份原始图片字节并给出引用（**零存储副作用**）。
+    """上传端点的闸门：校验一份原始图片字节并给出引用（**零存储副作用**）。
 
-    检查顺序：非空 → 尺寸上限 → 展示名长度 → magic bytes（``sniff_image_mime``）→
-    头部尺寸（``image_dimensions``）。前三步 O(1)（不为畸形 / 超限载荷做格式解析），
-    格式判定先于尺寸解析（尺寸按格式解析，无 mime 无从下手）。任一不过抛
-    ``InvalidInputError``（HTTP 400 语义）——调用方据此在**任何落盘之前**拒绝，
-    这就是"拒绝不产生副作用"的实现方式：本函数只读入参，不碰文件系统 / 存储。
+    检查顺序：非空 → 字节上限 → 展示名长度 → magic bytes（``sniff_image_mime``）→
+    头部尺寸（``image_dimensions``）→ 长边上限。前三步 O(1)（不为畸形 / 超限载荷做
+    格式解析），格式判定先于尺寸解析（尺寸按格式解析，无 mime 无从下手）；长边判定
+    只能用头部的尺寸，因此排在尺寸解析之后。任一不过抛 ``InvalidInputError``
+    （HTTP 400 语义）——调用方据此在**任何落盘之前**拒绝，这就是"拒绝不产生副作用"
+    的实现方式：本函数只读入参，不碰文件系统 / 存储。
 
-    ``max_bytes`` 由调用方传入（生效值 = 配置的 ``images.max_bytes``）：本模块不依赖
-    config。``name`` 是展示名（空串与缺省同价，归一为 None），不参与寻址——id 是内容
+    ``max_bytes`` / ``max_edge`` 由调用方传入（生效值 = 配置的 ``images.max_bytes`` /
+    ``images.max_edge``）：本模块不依赖 config。两个上限都是**必填**——它们是安全
+    闸门，漏传一个参数就静默放行越界图片（长边超限的图会跟着之后每一个请求走，上游
+    把它拒成空响应），所以调用方必须显式写出自己的取舍，没有"不传就不判"的默认值。
+    ``name`` 是展示名（空串与缺省同价，归一为 None），不参与寻址——id 是内容
     sha256，恒由字节现算，与 ``name`` 无关；但它会进响应与 history，因此长度按
     :data:`~wing.schema.MEDIA_NAME_MAX_LENGTH` 拒绝（与 ``MediaRef`` 字段同一常量，
     超限在构造引用之前就回落成 400，而不是让 pydantic 的 ``ValidationError`` 冒到 500）。
@@ -333,6 +357,8 @@ def upload_image_ref(
             f"(header truncated or corrupt)"
         )
     width, height = dims
+    if max(width, height) > max_edge:
+        raise InvalidInputError(too_long_message(width, height, max_edge))
     return MediaRef(
         id=media_id(data),
         mime=mime,

@@ -15,12 +15,14 @@ from typing import TYPE_CHECKING
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import JSONResponse
 
 from wing.common.logger import install_loop_exception_logger
 from wing.gateway import metrics as gateway_metrics
 from wing.gateway.auth import AuthMiddleware, LOOPBACK_HOSTS
 from wing.gateway.cors import install_cors
+from wing.gateway.loop_watchdog import LoopWatchdog
 from wing.gateway.openapi import OPENAPI_METADATA
 from wing.gateway.protocol import error_response
 from wing.gateway.routes import register_routes
@@ -81,18 +83,22 @@ def _register_error_handlers(app: FastAPI) -> None:
         return error_response(404, str(exc), error="session_archived")
 
 
-def create_app(server: GatewayServer) -> FastAPI:
+def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
     """创建 FastAPI app 并注册所有路由。
 
     Args:
         server: GatewayServer 实例，通过 app.state 注入给 routes
+        terminals: 终端服务（PTY 槽位）。由 ``GatewayServer`` 建好再交进来——
+            ``terminal-reap`` 后台任务装配时要拿走同一个实例（见
+            ``wing.background.terminal_reap``），而装配发生在 ``create_app`` 之前。
+            app 只负责把它挂上 ``app.state`` 并在 lifespan 收尾时 shutdown。
 
     Returns:
         配置好的 FastAPI app
     """
 
-    terminals = TerminalService()
     loop_lag_sampler = gateway_metrics.LoopLagSampler()
+    watchdog = LoopWatchdog()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
@@ -104,12 +110,14 @@ def create_app(server: GatewayServer) -> FastAPI:
         install_loop_exception_logger()
         server.start_background()
         loop_lag_sampler.start()
+        await watchdog.start()
         try:
             await server.start_fleet()
             yield
         finally:
             await server.fleet.stop()
             await loop_lag_sampler.stop()
+            await watchdog.stop()
             await terminals.shutdown()
             # 在场会话的用量账本先落盘（回合收尾之外的兜底：回合进行中进程
             # 退出也不丢最后一次累计）；setup mode 下没有会话（runtime 是替身）。
@@ -140,6 +148,21 @@ def create_app(server: GatewayServer) -> FastAPI:
     app.state.terminals = terminals
     app.state.loop_lag_sampler = loop_lag_sampler
     gateway_metrics.install()
+    # 客户端协商 gzip 才压缩（Accept-Encoding 命不命中由请求头决定，没有开关）。
+    # 不协商的客户端 body 与 Content-Length 不变，但 ≥minimum_size 的响应会多一条
+    # Vary: Accept-Encoding（identity 也一样——响应随 Accept-Encoding 变化，共享缓存
+    # 靠它区分）。<minimum_size 的响应完全不进这条路径；206 / 已带 Content-Encoding
+    # / 排除表里的类型（text/event-stream、image/png|jpeg|gif|webp|avif、audio/*、
+    # video/*、font/woff*、application/zip|gzip|x-gzip|grpc…）原样透传——排除表是
+    # **显式清单**而不是 `image/*` 通配：`image/svg+xml`、`image/bmp` 照压。
+    # 放最内层：鉴权 / setup 守门的拒绝响应（几十字节）不经压缩。
+    # 压缩在事件循环上做，只有**单条** body message ≥ thread_minimum_size（128 KiB，
+    # Starlette 默认）时才卸载到线程：一次发完的 JSON（session list / archive）整块
+    # 走线程；FileResponse（64 KiB 分块）与 fleet 代理的流式块都小于阈值，仍在 loop 上
+    # （实测 zlib(6)：7 KB 0.12 ms、793 KB 4.86 ms）。
+    # 口径变化：HttpMetricsMiddleware 在最外层，duration 从此**包含**压缩耗时（不含
+    # 卸载到线程那部分的 loop 时间）；不另加指标。
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
     # Starlette 后 add 的在外层。HTTP 计量在最外层，覆盖预检和鉴权拒绝。
     # CORS 在鉴权外侧应答无凭据预检。鉴权先于 setup 守门检查 loopback。
     app.add_middleware(SetupGuardMiddleware)

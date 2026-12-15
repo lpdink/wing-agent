@@ -80,6 +80,7 @@ FAMILIES: dict[str, Family] = {
     "media": Family("media", L1),
     "chain": Family("chain", L1),
     "attribution": Family("attribution", L1),
+    "spill": Family("spill", L1),
     "store": Family("store", L2),
     "event": Family("event", L2),
     "hooks": Family("hooks", L2),
@@ -111,6 +112,7 @@ FAMILIES: dict[str, Family] = {
 FAMILY_RULES: tuple[tuple[str, str], ...] = (
     ("wing.chain", "chain"),
     ("wing.attribution", "attribution"),
+    ("wing.spill", "spill"),
     ("wing.common", "common"),
     ("wing.schema", "schema"),
     ("wing.media", "media"),

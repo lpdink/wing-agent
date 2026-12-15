@@ -363,3 +363,62 @@ print(hashlib.sha256(received).hexdigest(), flush=True)
                 output.extend(frame)
     finally:
         await http.request("POST", "/api/terminal/close", body={"id": terminal_id})
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_terminal_capacity_is_a_concurrency_budget(probe: Probe) -> None:
+    """槽位是**并发**预算：自己退出的 shell 不再永久吃掉一个名额。
+
+    建到上限 ⇒ 下一个 create 仍 409（上限语义不变）；其中一个 shell 退出之后，
+    ``create()`` 先回收「没人看且已退出」的终端再建，槽位回到并发语义。
+    """
+    http = probe.driver_required.http
+
+    async def create() -> dict:
+        return (
+            await http.request(
+                "POST",
+                "/api/terminal/create",
+                body={
+                    "cols": 80,
+                    "rows": 24,
+                    "shell": "/bin/sh",
+                    "cwd": str(probe.workspace),
+                },
+            )
+        )["terminal"]
+
+    created: list[dict] = []
+    try:
+        for _ in range(32):
+            try:
+                created.append(await create())
+            except DriverHttpError as failure:
+                assert failure.status == 409, failure.call.response
+                break
+        else:
+            pytest.fail("terminal create never hit the concurrency cap")
+        assert len(created) >= 2
+
+        exited = created[0]
+        os.killpg(exited["pid"], signal.SIGKILL)
+        async with asyncio.timeout(10):
+            while True:
+                listed = await http.request("GET", "/api/terminal/list")
+                found = [t for t in listed["terminals"] if t["id"] == exited["id"]]
+                if found and not found[0]["alive"]:
+                    break
+                await asyncio.sleep(0.05)
+
+        created.append(await create())
+        listed = await http.request("GET", "/api/terminal/list")
+        assert {t["id"] for t in listed["terminals"]} == {
+            t["id"] for t in created if t["id"] != exited["id"]
+        }
+    finally:
+        for terminal in created:
+            with suppress(DriverHttpError):
+                await http.request(
+                    "POST", "/api/terminal/close", body={"id": terminal["id"]}
+                )

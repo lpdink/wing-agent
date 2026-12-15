@@ -514,9 +514,11 @@ pub enum Command {
     /// (restore lives under the same subcommand on purpose — no `unarchive`
     /// sibling); `--list` shows the archive (a gateway-side index read, no
     /// session-directory scan). Archiving is a pure move: session bytes are
-    /// untouched. Restoring refreshes the session's age (an explicit restore
-    /// is an interest signal — the auto-archive sweep must not immediately
-    /// re-archive it).
+    /// untouched at that moment; a background job later compresses each
+    /// archived `history.jsonl` into `history.jsonl.gz` (decompressing gives
+    /// back the exact same bytes — `--restore` decompresses it). Restoring
+    /// refreshes the session's age (an explicit restore is an interest signal
+    /// — the auto-archive sweep must not immediately re-archive it).
     ///
     /// The gateway refuses busy / subscribed / non-archivable-backend
     /// sessions with 409 (same pinning rules as `wing release`).

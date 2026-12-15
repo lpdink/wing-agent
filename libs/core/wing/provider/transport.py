@@ -198,6 +198,19 @@ def parse_json_event(event: SSEEvent) -> dict | None:
 # ── 错误面 ──────────────────────────────────────────────────────
 
 _BODY_SNIPPET_LIMIT = 1000
+_ERROR_SNIPPET_LIMIT = 200
+
+
+def payload_error_snippet(data: dict) -> str:
+    """200 响应里 `error` 字段的摘要（形如 ``": {...}"``；没有则空串）。
+
+    部分兼容网关用 200 回错误体，响应解析于是退化成空响应——这条摘要给告警
+    日志留现场（`ProviderStreamError` 之外，非流式也需要）。
+    """
+    detail = data.get("error")
+    if not detail:
+        return ""
+    return f": {str(detail)[:_ERROR_SNIPPET_LIMIT]}"
 
 
 class ProviderHTTPError(Exception):
@@ -224,6 +237,27 @@ class ProviderStreamError(Exception):
         self.data = data
         err = data.get("error") or {}
         super().__init__(f"LLM stream error: {err.get('message') or data}")
+
+
+#: 4xx 里**还值得重试**的状态码：408 请求超时 / 425 Too Early / 429 限流。
+#: 其余 4xx 是终态——model 名写错、key 过期、URL 写错、上下文超窗，再发十次
+#: 也一样，只是把报错时间拖成整条退避阶梯（11 次尝试 / 909 秒）。
+_RETRYABLE_HTTP_STATUS = frozenset({408, 425, 429})
+
+
+def is_retryable_error(exc: Exception) -> bool:
+    """这次上游失败是否值得重试——``with_retry(should_retry=...)`` 的判据。
+
+    只对 4xx 说「不」：除 408 / 425 / 429 外的 4xx 是上游对请求本身的终态
+    拒绝，重试不会改变结果。5xx、超时、连接错误、流中断以及一切非
+    ``ProviderHTTPError`` 都照旧重试。
+
+    只读 ``status_code``：这个判据在重试装饰器的 ``except`` 块里被直接调用
+    （装饰器会把抛出的异常收成「终态」，但那既不精确又白记一条日志）。
+    """
+    if isinstance(exc, ProviderHTTPError) and 400 <= exc.status_code < 500:
+        return exc.status_code in _RETRYABLE_HTTP_STATUS
+    return True
 
 
 async def raise_with_body(resp: httpx.Response) -> None:

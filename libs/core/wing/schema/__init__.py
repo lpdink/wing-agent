@@ -50,6 +50,7 @@ from .message import (
     ThinkingBlock,
     ToolUseBlock,
     resolve_message_sender,
+    require_deliverable,
     validate_message_sender,
 )
 from .tool import AgentSkill, Tool, ToolError, ToolOutput, ToolParam
@@ -89,5 +90,6 @@ __all__ = [
     "canonical_json",
     "fingerprint",
     "resolve_message_sender",
+    "require_deliverable",
     "validate_message_sender",
 ]

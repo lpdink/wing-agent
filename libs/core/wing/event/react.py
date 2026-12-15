@@ -89,10 +89,12 @@ class ToolCallStreamEvent(WingEvent):
 
 class ToolCallResultEvent(WingEvent):
     type: Literal["tool_call_result"] = "tool_call_result"
-    # tool Message 的孪生：≤ tool_result_truncate.max_length 时逐字节相同，超限时
-    # 事件带全量、入链 Message 是存储截断版（head/marker/tail）。不落盘，也没有
-    # 代码从磁盘读回——事件本身保留：审计（audit_tool_call 行）与 TUI 直播路径经
-    # event_bus 消费。
+    # tool Message 的孪生：`tool_result` 是工具**返回的原样**结果。入链 Message 是它
+    # 经 `tool_result_truncate` 截断后的版本（head/marker/tail），两者只在「工具自己
+    # 没截、结果又超限」时才分叉：Bash 边收流边截（`tools/builtin/bash` 的 `_Capture`），
+    # 所以它的结果在事件里就已经是截断版（否则事件要扛 76 MB 级的字符串）；其余工具
+    # （Read / Grep / …）的结果在这里仍是全量。不落盘，也没有代码从磁盘读回——事件
+    # 本身保留：审计（audit_tool_call 行）与 TUI 直播路径经 event_bus 消费。
     persist: ClassVar[bool] = False
     tool_name: str
     tool_args: dict[str, Any]

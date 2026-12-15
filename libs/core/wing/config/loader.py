@@ -33,6 +33,19 @@ def get_config_path() -> Path:
     return get_wing_home() / "config.yaml"
 
 
+def get_sessions_path() -> Path:
+    """会话存储根：``$WING_SESSIONS_PATH`` > ``get_wing_home() / "sessions"``。
+
+    **唯一**一份规则：``SessionsConfig.resolved_path()``（配置口径）与实例锁
+    （``gateway/instance_lock.py``——同一份 history 只能有一个 writer）都从这里取。
+    这条路径被打散成两份判据，就是「锁说没人、存储说有人在写」那类静默失效。
+    """
+    env_path = os.environ.get("WING_SESSIONS_PATH")
+    if env_path:
+        return Path(env_path).expanduser()
+    return get_wing_home() / "sessions"
+
+
 def _create_config_template(config_path: Path) -> None:
     """Create config file from the generated template (声明 → catalog → emitter)。
 

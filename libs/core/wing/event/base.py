@@ -226,6 +226,12 @@ class DeliveredEvent(WingEvent):
     - sendMessage / sendSteer：DeliveredEvent resolve 主 Promise（仅确认送达）。
     - magic command：DeliveredEvent 仅表示送达，主 Promise 由后续特定事件 resolve。
     - ErrorEvent：reject 主 Promise。
+
+    时序契约：**输入校验（空正文、UTF-8、媒体引用、``request_id``、waiter 准入、
+    发送方 id、命令展开）与已知状态（会话正在拆解）都在本事件之前** —— 被拒的输入
+    只有 ``error``（同一 ``request_id``），不会有 ``delivered``；同一个 ``request_id``
+    不会两者兼得。``delivered`` 之后仍可能到来的失败只剩 I/O 失败（元数据落盘 /
+    审计写入），别再往里加会在 ack 之后才失败的校验。
     """
 
     type: Literal["delivered"] = "delivered"

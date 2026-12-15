@@ -44,6 +44,7 @@ from wing.provider.transport import (
     open_stream,
     parse_json_event,
     parse_sse_stream,
+    payload_error_snippet,
 )
 from wing.schema import (
     CachePart,
@@ -322,7 +323,15 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         elapsed = time.monotonic() - t0
         log.info("[DONE] anthropic sync call")
 
-        raw_blocks = data.get("content", [])
+        raw_blocks = data.get("content") or []
+        if not raw_blocks:
+            # 200 却没有内容块（上游用 200 回错误体时就是这样）：折成空响应、不抛，
+            # 但留一行带 request_id 的现场。
+            log.warning(
+                f"anthropic response carries no content blocks "
+                f"(request_id={request_id}, keys={sorted(data)})"
+                f"{payload_error_snippet(data)}"
+            )
         blocks: list[TextBlock | ThinkingBlock | ToolUseBlock] = []
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -331,11 +340,11 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         for block in raw_blocks:
             btype = block.get("type")
             if btype == "text":
-                text = block.get("text", "")
+                text = block.get("text") or ""
                 text_parts.append(text)
                 blocks.append(TextBlock(text=text))
             elif btype == "thinking":
-                thinking = block.get("thinking", "")
+                thinking = block.get("thinking") or ""
                 reasoning_parts.append(thinking)
                 blocks.append(
                     ThinkingBlock(thinking=thinking, signature=block.get("signature"))
@@ -344,32 +353,33 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 # 加密 payload 当不透明黑盒，存进 signature，原样回放永不解析
                 blocks.append(
                     ThinkingBlock(
-                        thinking="", signature=block.get("data", ""), redacted=True
+                        thinking="", signature=block.get("data") or "", redacted=True
                     )
                 )
             elif btype == "tool_use":
+                # 缺字段 / 显式 null 折成空串与空对象，不在解析里抛（与 OpenAI 的非
+                # 流式同判据）。与流式路径的差别是有意的：流式对空 `id` 整块丢弃，
+                # 这里保留——非流式只有压缩在用，`do_compact` 只读 `content`，响应里
+                # 的 `tool_calls` 不落链、不回放。
+                tool_id = block.get("id") or ""
+                tool_name = block.get("name") or ""
+                tool_input = block.get("input") or {}
                 tool_calls.append(
-                    ToolCall(
-                        id=block["id"],
-                        name=block["name"],
-                        arguments=block.get("input", {}),
-                    )
+                    ToolCall(id=tool_id, name=tool_name, arguments=tool_input)
                 )
                 blocks.append(
-                    ToolUseBlock(
-                        id=block["id"], name=block["name"], input=block.get("input", {})
-                    )
+                    ToolUseBlock(id=tool_id, name=tool_name, input=tool_input)
                 )
 
         # 零信息块剔除（与流式路径 / OpenAI 路径对齐）
         blocks = [b for b in blocks if not _is_zero_info_block(b)]
 
-        usage_data = data.get("usage", {})
+        usage_data = data.get("usage") or {}
         log.debug(f"[anthropic usage] sync raw: {usage_data}")
-        prompt_tokens = usage_data.get("input_tokens", 0)
-        completion_tokens = usage_data.get("output_tokens", 0)
-        cached_tokens = usage_data.get("cache_read_input_tokens", 0)
-        cache_creation = usage_data.get("cache_creation_input_tokens", 0)
+        prompt_tokens = usage_data.get("input_tokens") or 0
+        completion_tokens = usage_data.get("output_tokens") or 0
+        cached_tokens = usage_data.get("cache_read_input_tokens") or 0
+        cache_creation = usage_data.get("cache_creation_input_tokens") or 0
         # 与流式路径/OpenAI 路径口径一致：prompt_tokens = 总输入（含缓存）
         prompt_tokens = prompt_tokens + cached_tokens + cache_creation
 

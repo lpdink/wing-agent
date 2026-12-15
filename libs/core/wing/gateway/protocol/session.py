@@ -253,7 +253,9 @@ class ArchiveRequest(BaseModel):
     """POST /api/session/archive 请求——设置会话的归档状态。
 
     ``archived`` 缺省 true（省略即归档）。归档 = 移入存储根的 ``.archive/``
-    （纯移动，字节不变）；恢复 = 移回 live 区。归档区不参与列表与解析
+    （纯移动，字节不变；归档区里的 ``history.jsonl`` 随后由后台 job 压成
+    ``.gz``，解压后字节一致）；恢复 = 移回 live 区（压缩过就先解压回原样）。
+    归档区不参与列表与解析
     （冻结语义），钉住条件（忙碌 / 排队输入 / 订阅中）命中时 409。
     """
 

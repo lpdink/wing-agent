@@ -191,7 +191,7 @@ class WingAgent:
             provider=lambda: self.model_provider,
             options=self.request_options,
             stream=lambda: self.stream,
-            closing=lambda: self._closing,
+            closing=lambda: self.closing,
         )
         self._worker = self._spawn_worker()
 
@@ -551,8 +551,7 @@ class WingAgent:
 
         ``origin_session_id`` 是发送方自述（谁发的），只带进消息当事实——正文不动。
         """
-        if self._closing:
-            raise SessionBusyError("session is replacing or shutting down its agent")
+        self.require_open()
         item = await self._inbox.post(
             content,
             request_id,
@@ -570,6 +569,20 @@ class WingAgent:
     def compacting(self) -> bool:
         """是否有手动压缩在飞（会话级独占操作）。"""
         return self._compact_task is not None
+
+    @property
+    def closing(self) -> bool:
+        """该 agent 正在拆解（shutdown / 模板切换 / 逐出）——不再接收新输入。"""
+        return self._closing
+
+    def require_open(self) -> None:
+        """还能收输入吗 —— 不能就 ``SessionBusyError``（逐字文案是协议面）。
+
+        拒收的条件、异常与文案只有这一处：``post()`` 与 ``SessionManager._post``
+        的送达 ack 前预检共用它。
+        """
+        if self._closing:
+            raise SessionBusyError("session is replacing or shutting down its agent")
 
     @property
     def aside_running(self) -> bool:

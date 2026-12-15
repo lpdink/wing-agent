@@ -15,6 +15,8 @@ Session 是有行为的对象，在构造器中创建 ContextManager 和 WingAge
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
@@ -342,6 +344,12 @@ class Session:
             )
 
         self._usage = UsageTracker(self._metadata.usage, persist=self._persist_usage)
+        # 会话状态写与拆解的唯一互斥（issue #339）：`update_state` / `switch_template`
+        # / `aclose` 都跨 `await` 读改 `self._agent`，不串行就会漏 agent——并发两次切
+        # 模板各造一个新 agent（输的那个没人 shutdown），切换中被逐出则在已关闭的会话
+        # 上再装一个没人关的 worker。锁方向唯一：本锁 → agent 的 `_interrupt_lock`
+        # （agent 不反向引用 session，无环）。
+        self._state_lock = asyncio.Lock()
         self._closed = False
 
         log.info(f"Session initialized: {session_id}")
@@ -380,8 +388,45 @@ class Session:
         session._metadata.template_name = template.name
         return session
 
+    def _require_writable(self) -> None:
+        """状态写与装新 agent 的前置：会话必须还在场且未关闭。
+
+        两条不变量，一个判据：
+
+        - `_closed`（`aclose` 的终局）：再装 agent 就是漏一个没人关的 worker
+          （它的 worker 落在一个已摘除的会话上，谁都不会再 shutdown）；
+        - `_detached`（`SessionManager.evict` 同步封盘）：metadata / 账本 / 消息
+          日志的写口都封了，此后的状态写只生效在内存、随即随对象一起消失 ——
+          返回成功就是在骗调用方（HTTP 200 + `SessionStateChangedEvent`，而会话
+          下次水合读回的仍是旧模板）。
+
+        可达性：`evict` 之后会话已从 `_sessions` 摘下，HTTP 入口在 `_require_session`
+        就 404 了，**新的**状态写因此进不来（拿锁前没有挂起点）；唯一能撞上的是
+        **在飞的**切换 —— 它已持锁、停在 `await old_agent.shutdown()` 上，这期间
+        被 idle 收割 / release / 归档摘除，恢复后不能装作什么都没发生（那就是
+        「一半 500、一半假 200」）。所以 `_switch_template` 在挂起点**之后**还要
+        再判一次。`RuntimeError` 而不是 `SessionBusyError`：这是调用方不该走到这里
+        的不变量违反（HTTP 面 500），不是在描述一种正常的并发结果。
+        """
+        if self._closed or self._detached:
+            state = "closed" if self._closed else "detached (evicted)"
+            raise RuntimeError(
+                f"session {self._session_id} is {state}; refusing a state write that "
+                "would be silently dropped or leave an agent nobody shuts down"
+            )
+
     async def switch_template(self, template: "AgentTemplate") -> None:
-        """原地替换 agent，保留消息历史。
+        """原地替换 agent，保留消息历史（对外入口）。
+
+        持 `_state_lock` 后交给 `_switch_template`：`asyncio.Lock` 不可重入，而
+        `update_state(template=…)` 已在锁内，内层实现因此单独拆出。
+        """
+        async with self._state_lock:
+            self._require_writable()
+            await self._switch_template(template)
+
+    async def _switch_template(self, template: "AgentTemplate") -> None:
+        """替换 agent 的实现体——**调用方必须已持有 `_state_lock`**。
 
         在同一个 session 内：
         1. await 旧 agent.shutdown() 清空 inbox 并 cancel worker
@@ -389,6 +434,19 @@ class Session:
         3. 用新模板创建新 WingAgent
 
         不产生 session 切换事件，SM 和 TUI 不感知 session 变化。
+
+        `await old_agent.shutdown()` 是本方法唯一的挂起点，且它在装新 agent
+        （`_build_runtime`）**之前**——没有互斥就有两个漏 agent 的出口
+        （issue #339）：并发两次切换各自读到同一个旧 agent、各造一个新 agent，
+        后赋值的赢、输的那个没人 shutdown（孤儿 worker 等循环 GC，回收时落一条
+        无归属的 ERROR）；切换进行中会话被逐出（`aclose` 关掉旧 agent）则会在
+        已关闭的会话上再装一个没人关的 worker。持锁后两个出口分别只剩 1 个 / 0
+        个 worker（`libs/core/tests/test_session_state_lock.py`）。
+
+        调用方（`update_state` / `switch_template`）在锁内先过 `_require_writable`；
+        这里在**唯一的挂起点之后**再判一次：等 `shutdown()` 的这段时间里会话可能
+        已被摘除（idle 收割 / release / 归档），那时再装 agent 既落不了盘、也没人
+        关它。
         """
         # 干净关闭旧 agent 的 worker；provider 实例归共享池，不随 agent 关闭
         # （其他会话可能正在用，且新 agent 多半解析到同一实例）。
@@ -396,6 +454,10 @@ class Session:
         await old_agent.shutdown(
             notify=old_agent.status != "idle" or old_agent.has_pending_input
         )
+
+        # 挂起点之后重判：`shutdown()` 期间会话可能已被摘除 / 关闭（此时
+        # `self._agent` 仍是那个已关闭的旧 agent，新 agent 不该被造出来）。
+        self._require_writable()
 
         self._context_manager, self._agent = _build_runtime(
             template,
@@ -451,10 +513,25 @@ class Session:
 
         关闭后停止记账并做一次防御性的账本落盘，供直接调用 aclose 的路径使用。
         `SessionManager.evict` 已在摘除前同步落盘并封盘。
+
+        与 `update_state` / `switch_template` 共用 `_state_lock`（issue #339）：
+        拆解因此排在在飞的切换**之后**——切换先拿锁，这里关掉的正是它刚装上的新
+        agent；不持锁则这里关掉的是旧 agent，切换随后又装一个没人关的 worker。
+        代价是排队：等锁时长上限 = 一个 `shutdown()` 阶梯（`_stop_worker` 的
+        6 s × 3），通常毫秒级。`SessionManager.evict` 同步返回，release / archive
+        的 HTTP 响应不等这一步，只有 `wait_teardowns()`（测试与收尾路径）会等。
         """
-        await self._agent.shutdown()
-        self._closed = True
-        self.flush_usage()
+        queued = time.monotonic()
+        async with self._state_lock:
+            # 排队可见性：锁被在飞的切换长期持有时，这里是「拆解为什么慢」的唯一
+            # 线索（否则只能看到 wait_teardowns 变慢而无从定位）。
+            log.debug(
+                f"Session {self._session_id}: teardown acquired the state lock "
+                f"after {int((time.monotonic() - queued) * 1000)}ms"
+            )
+            await self._agent.shutdown()
+            self._closed = True
+            self.flush_usage()
 
     def apply_agent_override(self, override: AgentOverride) -> None:
         """应用 AgentOverride 到当前 session 的 agent（创建时调用）。
@@ -1006,6 +1083,16 @@ class Session:
     ) -> None:
         """更新 session 状态。按 template → model → tools → title → thinking → effort → yolo → workspace 顺序执行。
 
+        整段 mutation 持 `_state_lock`（issue #339）：并发两次 `update_state` 串行
+        成「按到达顺序依次生效」，`{agent: X}` 与 `{model_id: Y}` 并发时模型变更
+        也不会落在被换掉的旧 agent 上。校验段全在锁外（纯函数、无副作用），排队
+        不改变「任何字段非法在 mutation 之前退出」。模板切换走不持锁的
+        `_switch_template`（本方法已持锁，`asyncio.Lock` 不可重入）。
+
+        Raises:
+            RuntimeError: 会话已关闭 / 已摘除（`_require_writable`）——那时的状态
+                写只会被静默丢弃，不能返回成功
+
         Args:
             model_id: 切换模型（引用词 = providers[].models 的 id；未命中 raise）
             template: 切换 agent 模板（None 表示不切换）
@@ -1036,32 +1123,36 @@ class Session:
         if model_id is not None:
             get_config().require_model(model_id)
 
-        if template is not None:
-            await self.switch_template(template)
+        async with self._state_lock:
+            # 校验段之后、第一次 mutation 之前：拿锁的这段时间里会话可能已被
+            # 摘除 / 关闭（见 `_require_writable`）。
+            self._require_writable()
+            if template is not None:
+                await self._switch_template(template)
 
-        if model_id is not None:
-            self._apply_model(model_id)
+            if model_id is not None:
+                self._apply_model(model_id)
 
-        if tools is not None:
-            self.agent.set_tools(tools)
-            self._record_state(tools=list(tools))
+            if tools is not None:
+                self.agent.set_tools(tools)
+                self._record_state(tools=list(tools))
 
-        if title is not None:
-            self.set_title(title)
+            if title is not None:
+                self.set_title(title)
 
-        if thinking is not None:
-            self.set_thinking(thinking)
+            if thinking is not None:
+                self.set_thinking(thinking)
 
-        if reasoning_effort is not None:
-            self.agent.set_reasoning_effort(reasoning_effort)
-            self._record_state(reasoning_effort=reasoning_effort)
+            if reasoning_effort is not None:
+                self.agent.set_reasoning_effort(reasoning_effort)
+                self._record_state(reasoning_effort=reasoning_effort)
 
-        if yolo is not None:
-            self.agent.set_yolo(yolo)
-            self._record_state(yolo=yolo)
+            if yolo is not None:
+                self.agent.set_yolo(yolo)
+                self._record_state(yolo=yolo)
 
-        if workspace is not None:
-            self.set_workspace(workspace)
+            if workspace is not None:
+                self.set_workspace(workspace)
 
     def set_thinking(self, thinking: bool) -> None:
         """设置会话级 thinking 并记录显式覆盖。"""
@@ -1354,6 +1445,8 @@ class Session:
         """
         # SessionManager._post 的 waiter 准入与 Inbox.resolve 必须在同一事件循环轮次。
         # 期间若挂起，waiter 可能先失效，导致被拒的答复已修改 metadata。
+        # 这里的 require_utf8 与 _post 的送达 ack 前预检重复，但保留：它守的是紧随
+        # 其后的 metadata 改写与落盘——不可编码的正文必须在写盘之前失败。
         validate_message_sender(sender)
         require_utf8(content, field="message content")
         previous_title = self._metadata.session_name

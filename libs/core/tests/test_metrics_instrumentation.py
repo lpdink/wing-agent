@@ -22,7 +22,7 @@ from _support import (
     png_bytes,
     wait_until_async,
 )
-from wing.background import BackgroundScheduler
+from wing.background import BackgroundScheduler, PeriodicJob
 from wing.context import CompactionAborted, Compactor
 from wing.db import Database
 from wing.event import EventTarget, NoticeEvent, TurnResultEvent, WingEvent
@@ -447,6 +447,32 @@ def test_store_metrics_use_committed_utf8_bytes(tmp_path: Path, monkeypatch):
     assert _delta(before, "wing_store_append_seconds_count") == 1
 
 
+def test_corrupt_archived_history_counts_archive_corrupt(tmp_path: Path):
+    """坏 ``.gz`` 不静默：归档读口记 archive_corrupt，条目降级为无标题（不打挂列表）。"""
+    import gzip
+
+    store = FileSessionStore(tmp_path)
+    bad = tmp_path / ".archive" / "bad"
+    bad.mkdir(parents=True)
+    (bad / "history.jsonl.gz").write_bytes(
+        gzip.compress(b'{"role": "user", "content": "hi"}\n')[:12]
+    )
+    good = tmp_path / ".archive" / "good"
+    good.mkdir(parents=True)
+    (good / "history.jsonl.gz").write_bytes(
+        gzip.compress(b'{"role": "user", "content": "ok"}\n')
+    )
+
+    before = _samples()
+    entries = {entry.id: entry.name for entry in store.list_archived()}
+
+    assert entries == {"bad": None, "good": "ok"}
+    assert (
+        _delta(before, 'wing_errors_total{component="store",kind="archive_corrupt"}')
+        == 1
+    )
+
+
 def test_db_failures_and_wake_write_loss(tmp_path: Path, monkeypatch):
     before = _samples()
     db = Database(tmp_path / "wing.db")
@@ -500,9 +526,11 @@ async def test_background_job_latest_duration_and_success(monkeypatch):
             raise RuntimeError("failed")
 
     scheduler = BackgroundScheduler(clock=lambda: clock)
-    scheduler.add_job("test-periodic-job", 10, callback, initial_delay_seconds=0)
+    scheduler.add_job(
+        PeriodicJob("test-periodic-job", 10, callback, initial_delay_seconds=0)
+    )
     monkeypatch.setattr(
-        "wing.background.time",
+        "wing.background.scheduler.time",
         MagicMock(
             time=lambda: 1700000000, perf_counter=MagicMock(side_effect=[1, 2, 3, 5])
         ),

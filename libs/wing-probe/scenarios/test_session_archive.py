@@ -1,8 +1,10 @@
-"""会话归档（archive）红线场景：往返纯移动 / 冻结 / 幂等 / sweep 与豁免。
+"""会话归档（archive）红线场景：往返不变 / 压缩形态 / 冻结 / 幂等 / sweep 与豁免。
 
 被守的语义（store + session.manager + gateway 路由 + BackgroundScheduler）：
 
-- **纯移动**：归档 → 恢复往返后链逐记录一致、history 逐字节一致（红线）；
+- **往返不变**：归档 → 恢复往返后链逐记录一致、history 逐字节一致（红线）；
+  归档区的 history 之后会被后台 job 压成 ``history.jsonl.gz``——读路径透明认
+  两种形态，恢复时解压回原样（**解压后逐字节一致**）；
   归档后的会话从 ``/api/session/list`` 消失，只出现在归档列表（读索引）；
 - **冻结**：归档区不参与解析——resume / send / create-or-adopt 按其 id 的调用
   一律 404 且带结构化 ``error="session_archived"``（与"真不存在"的
@@ -22,6 +24,7 @@ sweep 场景用「秒级扫描 + 分钟级阈值」（种子时间戳拨到 2020
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import time
 from pathlib import Path
@@ -34,6 +37,7 @@ from wing_probe.driver.session import Driver
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 ROUNDTRIP_MODEL = "probe/archive-roundtrip"
+COMPRESSED_MODEL = "probe/archive-compressed"
 CONFLICT_MODEL = "probe/archive-conflict"
 SWEEP_MODEL = "probe/archive-sweep"
 DISABLED_MODEL = "probe/archive-disabled"
@@ -105,6 +109,19 @@ async def _wait_archived(probe: Probe, session_id: str, *, expected: bool) -> bo
         await asyncio.sleep(POLL_INTERVAL)
 
 
+def _archived_history_bytes(archived_dir: Path) -> bytes:
+    """归档目录里的 history 字节（**形态无关**：plain 在就读 plain，否则解压 .gz）。
+
+    后台 ``archive-compress`` job 会把归档区的 ``history.jsonl`` 压成 ``.gz``
+    （首轮 30 s、之后每 60 s）——红线是「解压后与原字节逐字一致」，不是
+    「盘上还躺着 plain」，所以断言不能假定形态。
+    """
+    plain = archived_dir / "history.jsonl"
+    if plain.exists():
+        return plain.read_bytes()
+    return gzip.decompress((archived_dir / "history.jsonl.gz").read_bytes())
+
+
 def _seed_stale_session(
     probe: Probe, session_id: str, *, tags: list[str] | None = None
 ) -> Path:
@@ -171,10 +188,10 @@ async def test_archive_roundtrip_is_a_pure_move_and_freezes(probe: Probe) -> Non
         "detail": "archived",
     }
 
-    # 纯移动：live 目录消失、归档目录字节不变。
+    # 归档：live 目录消失、归档目录的 history 解压后与 live 字节一致。
     assert not live_dir.exists()
     archived_dir = probe.env.sessions_path / ".archive" / session_id
-    assert (archived_dir / "history.jsonl").read_bytes() == live_bytes
+    assert _archived_history_bytes(archived_dir) == live_bytes
 
     # 列表归属：live 消失、归档列表可见（标题 / 模型 / 归档时间）。
     assert session_id not in await _live_ids(probe)
@@ -207,7 +224,7 @@ async def test_archive_roundtrip_is_a_pure_move_and_freezes(probe: Probe) -> Non
         while not index.is_file():
             await asyncio.sleep(POLL_INTERVAL)
     assert await _archived_entries(probe) == [{**entries[0], "archived_at": None}]
-    assert (archived_dir / "history.jsonl").read_bytes() == live_bytes
+    assert _archived_history_bytes(archived_dir) == live_bytes
 
     # 恢复：字节一致 + 继续对话后链的前缀逐记录一致（红线）。
     restored = await _archive(probe, session_id, archived=False)
@@ -219,7 +236,7 @@ async def test_archive_roundtrip_is_a_pure_move_and_freezes(probe: Probe) -> Non
     after = list(probe.history(resumed).records)
     assert len(after) > len(records_before)
     assert after[: len(records_before)] == records_before, (
-        "归档往返改变了历史记录（红线：纯移动不得改任何字节）"
+        "归档往返改变了历史记录（红线：解压后不得改任何字节）"
     )
 
     # 恢复幂等 + 未知 id 是普通 not_found（不冒充归档）。
@@ -230,6 +247,54 @@ async def test_archive_roundtrip_is_a_pure_move_and_freezes(probe: Probe) -> Non
         await _archive(probe, "no-such-session-id", archived=True)
     assert excinfo.value.status == 404
     assert excinfo.value.call.response.get("error") == "not_found"
+
+
+@pytest.mark.probe_env(models=[COMPRESSED_MODEL], sessions=NO_SWEEP)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_compressed_archive_reads_lists_and_restores_byte_for_byte(
+    probe: Probe,
+) -> None:
+    """压缩形态的归档会话（= 后台 job 压完的样子）：重建 / 列表 / 恢复全程正确。
+
+    场景不等 job（首轮 30 s + 60 s 周期会把 probe 拖长）：直接种盘成压缩形态
+    （该场景本来就种盘，见 ``_seed_stale_session``）。判据是读路径认 ``.gz``
+    ——标题回退、索引重建、恢复解压——**解压后与压缩前逐字节一致**（红线）。
+    """
+    session_id = "20200101-000000-cccccc01"
+    records = [
+        {"role": "user", "content": "compressed title", "uuid": "u-1"},
+        {"role": "assistant", "content": "reply", "uuid": "u-2"},
+    ]
+    plain = (
+        "\n".join(json.dumps(record, ensure_ascii=False) for record in records) + "\n"
+    ).encode()
+    archived_dir = probe.env.sessions_path / ".archive" / session_id
+    archived_dir.mkdir(parents=True)
+    (archived_dir / "metadata.json").write_text(
+        json.dumps({"last_interaction": OLD_TIMESTAMP}), encoding="utf-8"
+    )
+    (archived_dir / "history.jsonl.gz").write_bytes(gzip.compress(plain))
+
+    # 删索引触发重建：条目从目录反推，标题回退必须读 .gz（读不动就是无标题）。
+    (archived_dir.parent / "index.json").unlink(missing_ok=True)
+    async with asyncio.timeout(POLL_DEADLINE):
+        while True:
+            entries = await _archived_entries(probe)
+            if entries:
+                break
+            await asyncio.sleep(POLL_INTERVAL)
+    assert [entry["id"] for entry in entries] == [session_id]
+    assert entries[0]["name"] == "compressed title"
+    assert entries[0]["archived_at"] is None
+
+    # 恢复：.gz 解压回 live 区的 plain——逐字节与压缩前一致，会话回到列表里。
+    restored = await _archive(probe, session_id, archived=False)
+    assert restored["changed"] is True and restored["detail"] == "restored"
+    live_dir = probe.env.session_dir(session_id)
+    assert (live_dir / "history.jsonl").read_bytes() == plain
+    assert not (live_dir / "history.jsonl.gz").exists()
+    assert session_id in await _live_ids(probe)
 
 
 @pytest.mark.probe_env(models=[CONFLICT_MODEL], sessions=NO_SWEEP)

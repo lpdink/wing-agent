@@ -18,6 +18,9 @@
 //! mirror deliberately does not consume are declared explicitly (a written
 //! decision, not a silent drop).
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
 use wing::protocol::AsideDeltaKind;
 use wing::protocol::WingEvent;
 
@@ -73,14 +76,51 @@ fn every_frame_decodes_to_a_known_variant() {
 
 /// Keys the gateway sends but the Rust mirror deliberately does not consume.
 /// A written decision, not a silent drop: if the mirror ever grows a field for
-/// one of these, the round-trip below starts carrying it and this declaration
-/// must be removed (the assertion then enforces the key like any other).
+/// one of these, the round-trip below starts carrying it, and the reclamation
+/// assertion at the end of `assert_frame_round_trips` turns red until this
+/// declaration is deleted (at which point the key is enforced like any other).
 fn unconsumed_keys(ty: &str) -> &'static [&'static str] {
     match ty {
         // The reset frame's seq is the generation's last sequence number; the
         // client only needs the generation to end the watch, so seq is
         // sent-but-unconsumed.
         "session_list_reset" => &["seq"],
+        // `ts` is the source Message's timestamp. The only consumer of the
+        // turn-level frames is the stdio renderer, which rebuilds the message
+        // from `uuid` / `content_blocks` / `model` / `stop_reason` / `usage` and
+        // never emits a timestamp; the TUI ignores the turn-level vocabulary
+        // altogether. Grow a `ts` field on the mirror → delete this entry.
+        "assistant_turn" => &["ts"],
+        // Telemetry of one LLM call. `provider` and `duration_ms` feed the
+        // session usage ledger on the Python side (audit rows, `/api/session/
+        // info`); the TUI's status bar takes the token counters, throughput and
+        // cache attribution — never these two. Grow either field → delete it.
+        "llm_call_metrics" => &["provider", "duration_ms"],
+        // The executor's measured tool time. The TUI times its own tool card
+        // and takes the authoritative boundaries from `tool_execution_timing`,
+        // so this one is sent-but-unconsumed. Grow the field → delete the entry.
+        "tool_call_result" => &["duration_ms"],
+        // Same `ts` as `assistant_turn`: the committed record is rendered from
+        // the message projection (which carries the timestamp when it matters),
+        // while this event only settles the local echo / pushes the bubble.
+        "user_message_committed" => &["ts"],
+        // Chain-node `uuid`: these are the gateway's persisted events — the
+        // gateway appends them to the session chain **before** broadcasting
+        // (that append is what mints the uuid), so every live frame carries
+        // one. No client consumes node identity: cells anchor by
+        // `tool_call_id`, the ask card by `tool_call_id`, turn results by
+        // type — and `sync_session.events[]` ships the same nodes verbatim
+        // (uuid included) for anyone who ever needs them. Grow a `uuid` field
+        // on one of these variants → delete it from this list.
+        "ask"
+        | "ask_settled"
+        | "compact_done"
+        | "diff_content"
+        | "done"
+        | "error"
+        | "interrupted"
+        | "turn_started"
+        | "user_message_accepted" => &["uuid"],
         _ => &[],
     }
 }
@@ -88,7 +128,10 @@ fn unconsumed_keys(ty: &str) -> &'static [&'static str] {
 /// The mirror must carry every key the gateway sends (verbatim value) and no
 /// extra non-null key. `wire_dump` strips top-level nulls, so null keys are
 /// stripped from the mirror output first; declared sent-but-unconsumed keys are
-/// exempt. Catches a mirror that misses / renames / retypes a Python field.
+/// exempt — but a declaration is a *living* statement: the key must still be on
+/// the wire (`unconsumed` may not rot into a stale entry) and the mirror must
+/// still not carry it (`unconsumed` may not outlive the gap it documents).
+/// Catches a mirror that misses / renames / retypes a Python field.
 fn assert_frame_round_trips(event: &WingEvent, original: &serde_json::Value) {
     let ty = original["type"].as_str().unwrap();
     let mut round = wire(event);
@@ -114,14 +157,59 @@ fn assert_frame_round_trips(event: &WingEvent, original: &serde_json::Value) {
             "{ty}: mirror adds key {key} the gateway never sends"
         );
     }
+    for key in unconsumed {
+        assert!(
+            !round_obj.contains_key(*key),
+            "{ty}: the mirror now carries {key} — delete it from unconsumed_keys so the \
+             round-trip enforces it"
+        );
+    }
 }
 
 #[test]
 fn every_frame_round_trips_the_gateway_keys() {
+    // Collect the key union per type: a type can have several frame shapes
+    // (`error` is both a global frame and a persisted one), so "the gateway
+    // still sends this key" is a property of the type, not of one frame.
+    let mut sent: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for frame in frames() {
         let original: serde_json::Value = serde_json::from_str(&frame).unwrap();
         let event: WingEvent = serde_json::from_str(&frame).unwrap();
         assert_frame_round_trips(&event, &original);
+        let ty = original["type"].as_str().unwrap().to_string();
+        sent.entry(ty)
+            .or_default()
+            .extend(original.as_object().unwrap().keys().cloned());
+    }
+    // A declaration is a living statement about the wire: the key it exempts
+    // must still be sent somewhere, or the entry is stale and must go.
+    for (ty, keys) in &sent {
+        for key in unconsumed_keys(ty) {
+            assert!(
+                keys.contains(*key),
+                "{ty}: unconsumed_keys declares {key}, but the gateway no longer sends it — \
+                 delete the stale declaration"
+            );
+        }
+    }
+}
+
+/// `SessionSnapshot.session_id` 与 `#[serde(flatten)] meta: EventMeta` 的
+/// `session_id` 是同一个 JSON 键：反序列化时外层字段先消费掉它，`meta.session_id`
+/// 落 `None`。若 `EventMeta` 再把它当 `null` 写回去（flatten 的键后写、后写的赢），
+/// 快照里那个真实 id 就被覆盖成 `null`——无任何生产后果（客户端不重发快照），但
+/// 一份转发 / 回放的 JSON 会凭空丢掉会话 id。往返键集断言同时会红（剥掉 null 后
+/// 「键丢了」）；这条把它钉成具名不变量。
+#[test]
+fn snapshots_round_trip_keep_their_own_session_id() {
+    for ty in ["sync_session", "session_history_refreshed"] {
+        let event = decode(ty, |_| true);
+        assert_eq!(event.session_id(), Some(SESSION), "{ty}: 读侧");
+        assert_eq!(
+            wire(&event)["session_id"],
+            serde_json::json!(SESSION),
+            "{ty}: 重序列化被 flatten 的 meta 覆盖了"
+        );
     }
 }
 
