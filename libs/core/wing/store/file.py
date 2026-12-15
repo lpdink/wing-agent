@@ -573,7 +573,13 @@ class FileSessionStore(SessionStore):
             return safe_id
         return safe_id
 
-    def _on_disk_name(self, target: Path, parent: Path) -> str | None:
+    def _on_disk_name(
+        self,
+        target: Path,
+        parent: Path,
+        *,
+        names: Collection[str] | None = None,
+    ) -> str | None:
         """（内部）``target`` 在 ``parent`` 下解析到的**真实目录名**，逐字优先；
         不是目录返回 None。
 
@@ -581,16 +587,19 @@ class FileSessionStore(SessionStore):
         探测别名的情形；逐字目录项不在时用 ``samefile`` 找别名——别名即"请求路径
         能被解析、但磁盘上的名字是另一个"（大小写 / Unicode 归一化不敏感）。
         live 区与归档区共用本函数（各自传自己的父目录）。
+
+        ``names`` 是调用方**预读**的 ``parent`` 条目（批量解析同一父目录时只列一次
+        目录）；不给就现列——单条解析的语义与成本不变。
         """
         if not target.is_dir():
             return None
-        names = os.listdir(parent)
+        entries = os.listdir(parent) if names is None else names
         name = target.name
-        if name in names:
+        if name in entries:
             return name
-        for name in names:
-            if _is_same_entry(parent / name, target):
-                return name
+        for candidate in entries:
+            if _is_same_entry(parent / candidate, target):
+                return candidate
         return None
 
     def _iter_session_dir_ids(self) -> Iterator[str]:
@@ -670,15 +679,35 @@ class FileSessionStore(SessionStore):
     def _archive_index_path(self) -> Path:
         return self._archive_root() / self._ARCHIVE_INDEX
 
-    def resolve_archived_id(self, session_id: str) -> str | None:
+    def _archive_dir_names(self) -> frozenset[str]:
+        """（内部）归档目录的条目名快照——批量对账只列这一次目录。
+
+        **只吞 ``FileNotFoundError``**（归档区不存在 → 空集：逐条 ``is_dir`` 判据下
+        那也是全部条目被剔除，与基线逐字一致）。
+
+        其它 ``OSError`` **原样抛**：基线里 ``_on_disk_name`` 的 ``os.listdir`` 没有
+        try（抛错 = 路由 500、索引不动）。吞掉会把 N 条条目全判成 real=None，接着
+        ``_adopt_untracked_entries`` 把它们当「未登记目录」重新收编，而重建路径拿不到
+        ``archived_at``（``_scan_archive_entries`` 的既定语义：「不回填、不发明数字」）
+        → 一次瞬时错误（EMFILE / EIO）把全量 ``archived_at`` 写成 None 并落盘。
+        """
+        try:
+            return frozenset(os.listdir(self._archive_root()))
+        except FileNotFoundError:
+            return frozenset()
+
+    def resolve_archived_id(
+        self, session_id: str, *, names: Collection[str] | None = None
+    ) -> str | None:
         """该 id 在归档区里对应的目录名；不在归档区返回 None。
 
         判据与 :meth:`resolve_stored_id` 逐字对齐（目录存在即算、别名逐字比对、
-        真实名过闸门），作用域换成归档区。
+        真实名过闸门），作用域换成归档区。``names`` 是批量对账（见
+        :meth:`_archive_dir_names`）预读的归档目录条目；不给就现列。
         """
         safe_id = validate_session_id(session_id)
         root = self._archive_root()
-        real = self._on_disk_name(root / safe_id, root)
+        real = self._on_disk_name(root / safe_id, root, names=names)
         return real if real is not None and is_valid_session_id(real) else None
 
     @contextmanager
@@ -785,8 +814,18 @@ class FileSessionStore(SessionStore):
           进程恰好死在这里"的窗口）→ 当场收编（读该目录的 metadata 建条目）。
 
         目录是事实源，索引只是读取加速——只信索引会让上面第二类会话永远
-        列不出来。对账成本 = 每个条目一次解析 + 一次 readdir（收编才读
-        metadata），低频路径上可接受。
+        列不出来。对账成本 = 每个条目一次解析 + **一份归档目录快照**
+        （``_archive_dir_names``：整批只列一次目录，不在条目循环里重复 readdir）。
+
+        快照在索引读取**之后**、且只在 ``entries is None`` 的重建分支 return 之后取
+        （重建路径不需要它，别白列一次目录）。快照之后才出现的目录走既有收编路径
+        （下一轮自然出现）。
+
+        **残余（仍是同步 I/O）**：对账成本线性化之后仍整轮跑在调用线程上——网关
+        ``GET /api/session/archive`` 是在 ``async def`` 里直接同步调本方法的，所以
+        线性项（实测 1,400 条 ≈ 24 ms、2,800 条 ≈ 48 ms；归档区只进不出）**仍然
+        按住事件循环**。挪进 ``to_thread`` 是后续项（同文件 ``routes/session.py``
+        已有先例），别把这条 docstring 读成「这条路径不再阻塞事件循环」。
         """
         entries = self._read_archive_index()
         if entries is None:
@@ -797,11 +836,12 @@ class FileSessionStore(SessionStore):
                 self._write_archive_index(entries)
             return entries
 
+        names = self._archive_dir_names()
         alive: list[ArchivedSession] = []
         known: set[str] = set()
         for entry in entries:
             try:
-                real = self.resolve_archived_id(entry.id)
+                real = self.resolve_archived_id(entry.id, names=names)
             except ValueError:
                 # 索引被手改出脏 id：不投影（也无法寻址）
                 log.warning(f"Archive index holds an invalid session id: {entry.id!r}")
