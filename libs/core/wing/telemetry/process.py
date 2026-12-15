@@ -1,4 +1,7 @@
-"""Best-effort process and host readings on Linux and macOS."""
+"""Best-effort process and host readings on Linux and macOS.
+
+也包含进程级的一处**写**：网关启动时给自己抬 fd 软限（`raise_nofile`）。
+"""
 
 from __future__ import annotations
 
@@ -42,6 +45,60 @@ def max_fds() -> int | None:
         return None if soft_limit == resource.RLIM_INFINITY else soft_limit
     except OSError:
         return None
+
+
+#: 网关给进程自己的 fd 地板。依据见 ``scripts/capacity/proc.py`` 的 ``nofile_target``
+#: （每会话 4 个 fd + 256 固定余量）：默认容量梯级顶端（100 会话）要 656，
+#: 2000 会话档要 8256 —— 16384 一次盖住。
+#:
+#: 它同时是**上限**：真出现 >16384 个并发 fd 的场景（``nofile_target`` 本身没有上限）
+#: 会撞回 EMFILE —— 那时抬这个常量，现场的线索是启动那行 INFO 里的 ``floor=``。
+NOFILE_FLOOR = 16384
+
+
+def format_limit(value: int) -> str:
+    """把 rlimit 数值渲染成日志用的文本：``RLIM_INFINITY`` → ``unlimited``，其余十进制。
+
+    **不要写 ``value < 0``**：macOS 的 ``resource.RLIM_INFINITY`` 是
+    ``9223372036854775807``（正数），Linux 才是 -1 —— 判据必须是等值比较，
+    与 `max_fds()` 同一口径。
+    """
+    return "unlimited" if value == resource.RLIM_INFINITY else str(value)
+
+
+def raise_nofile(floor: int = NOFILE_FLOOR) -> tuple[int, int] | None:
+    """把 fd 软限抬到 ``floor``（封顶硬限），返回生效的 ``(soft, hard)``；读不到返回 None。
+
+    两条分支写死（**不是** ``max(soft, floor)``）：
+
+    - **有限软限**：``target = min(floor, hard)``；``soft >= target`` 时不动（早退）。
+    - **无限软限（``soft == RLIM_INFINITY``）**：**有意降到 ``target``**。无限会让
+      `max_fds()` 返回 None → ``wing_process_max_fds`` 这个 gauge 从 /metrics 整行
+      消失（实测：软限无限时那一行确实没有）；16384 对一个实际持有几十个 fd 的进程
+      是「事实上的无限」，换来的是这件事继续可观测。
+
+    只动软限、不越硬限（不需要任何权限）。**永不抛**：``getrlimit`` / ``setrlimit``
+    都可能失败（受限环境 / 容器），失败时原样返回现状——调用方按 ``soft < floor``
+    自己决定怎么喊。
+    """
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return None
+    target = floor if hard == resource.RLIM_INFINITY else min(floor, int(hard))
+    if soft != resource.RLIM_INFINITY and int(soft) >= target:
+        return int(soft), int(hard)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (OSError, ValueError):
+        # 原样返回：无限就是 RLIM_INFINITY 那个大数，format_limit 认得它（不要折成 0）
+        return int(soft), int(hard)
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        # 回读失败也算「永不抛」：setrlimit 已经成功了，按我们设的值报（target <= hard）。
+        return target, int(hard)
+    return int(soft), int(hard)
 
 
 def threads() -> int:

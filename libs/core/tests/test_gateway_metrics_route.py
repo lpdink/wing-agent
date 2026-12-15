@@ -182,6 +182,7 @@ def test_unbound_registry_render_skips_gateway_readouts(server, monkeypatch):
         "wing_terminals ",
         "wing_sessions_live{",
         "wing_process_open_fds ",
+        "wing_process_max_fds ",
         "wing_db_size_bytes ",
         "wing_provider_inflight{",
     ):
