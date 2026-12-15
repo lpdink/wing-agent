@@ -674,7 +674,7 @@ def test_terminal_history_coalesces_small_chunks_within_byte_limit() -> None:
     for _ in range(4_097):
         history.append(data)
 
-    assert len(history._chunks) <= 9
+    assert len(history._chunks) == 5
     assert history.replay() == RESET + TRUNCATED + data * 2_048
 
 

@@ -27,13 +27,12 @@ class TerminalHistory:
         size = len(data)
         if size >= _BLOCK_BYTES:
             self._chunks.append(data)
-        elif self._chunks and len(self._chunks[-1]) + size <= _BLOCK_BYTES:
-            tail = self._chunks[-1]
-            # Immutable blocks are already at least _BLOCK_BYTES long.
-            assert isinstance(tail, bytearray)
-            tail.extend(data)
         else:
-            self._chunks.append(bytearray(data))
+            tail = self._chunks[-1] if self._chunks else None
+            if isinstance(tail, bytearray) and len(tail) + size <= _BLOCK_BYTES:
+                tail.extend(data)
+            else:
+                self._chunks.append(bytearray(data))
         if data.find(b"\n") >= 0:
             self._newlines.extend(
                 self._end + match.start() for match in _LF.finditer(data)
