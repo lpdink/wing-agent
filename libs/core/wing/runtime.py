@@ -19,6 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import asyncio
 
+import yaml
+
 from wing.agent import SessionBusyError
 from wing.agent.event_sink import emit_best_effort
 from wing.aside import AsideResult, btw_spec
@@ -47,6 +49,7 @@ from wing.config import (
     Config,
     ConfigProblem,
     ModelGroup,
+    ProblemKind,
     build_catalog,
     emit_config_yaml,
     get_config,
@@ -55,9 +58,11 @@ from wing.config import (
 from wing.config.document import (
     ConfigDocumentError,
     ConfigFingerprint,
+    ConfigKeyConflict,
     PositionalSecret,
     SparseDocument,
     changed_paths,
+    check_saved_text,
     problems_of,
     read_document,
     resolve_secrets,
@@ -1029,7 +1034,8 @@ class WingRuntime:
 
         ① 现读磁盘（服务端不缓存文档）→ ② 基线指纹不符 → 409（不写盘）→ ③ 密文三态回填
         （``null`` = 保留磁盘现值）→ ④ 字段级 + 跨字段校验（**全有或全无**：有 problem 时一个字节
-        都不写）→ ⑤ ``config.yaml.bak``（覆盖式，只留最近一份）→ ⑥ 规范形 YAML + 原子写 → ⑦ 生效
+        都不写），并验证拟写 YAML 可以无损读回 → ⑤ ``config.yaml.bak``（覆盖式，只留最近一份）
+        → ⑥ 原子写 → ⑦ 生效
         （:meth:`post_write_effect`；失败不回滚文件）→ ⑧ ``changed`` /
         ``restart_required``（只读叶子的 apply）→ ⑨ 广播 ``SettingsChangedEvent``（global）→
         ⑩ 回执。
@@ -1086,6 +1092,35 @@ class WingRuntime:
                 warnings=warnings,
             )
 
+        try:
+            text = emit_config_yaml(incoming.data, catalog, extra=current_doc.extra)
+            check_saved_text(text, catalog, incoming.data, current_doc.extra)
+        except (
+            yaml.YAMLError,
+            ValueError,
+            OverflowError,
+            TypeError,
+            RecursionError,
+        ) as exc:
+            hint = (
+                "请手工整理 config.yaml 中保存后会重名的未知键，再重试"
+                if isinstance(exc, ConfigKeyConflict)
+                else "请检查本次编辑的值和 config.yaml 的自定义键，再重试"
+            )
+            return SettingsApplyResult(
+                ok=False,
+                fingerprint=current_fp.value,
+                problems=[
+                    ConfigProblem(
+                        path=None,
+                        kind=ProblemKind.INVALID_VALUE,
+                        message="设置无法无损写入 YAML，配置文件未修改",
+                        hint=hint,
+                    )
+                ],
+                warnings=warnings,
+            )
+
         # ⑤ 备份（存在才备份；覆盖式：只留最近一份）。原子写（不是 copyfile）：
         # 进程在拷贝中途被杀不会留下截断的 .bak；字节级复制，
         # 连读不出文档的坏文件也逐字留证（修复现场的唯一凭据）。
@@ -1096,9 +1131,7 @@ class WingRuntime:
             atomic_write_bytes(backup, config_path.read_bytes())
             backup_path = str(backup)
 
-        # ⑥ 规范形 YAML（未知键取自磁盘文档并原样写回；读不出文档时没有未知键可保留）
-        #    + 原子写。
-        text = emit_config_yaml(incoming.data, catalog, extra=current_doc.extra)
+        # ⑥ 原子写入已经过校验的 YAML。
         atomic_write_text(config_path, text)
         _, new_fp = read_document()
 

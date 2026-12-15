@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -42,6 +43,9 @@ from .catalog import SettingKind, SettingNode, child_path, item_template, map_va
 
 if TYPE_CHECKING:
     from .document import ExtraKey
+
+_YAML_ESCAPE = re.compile(r"[\x7f-\x9f\u2028\u2029\ufffe\uffff]")
+_SIMPLE_KEY_LIMIT = 1024
 
 _MISSING = object()
 """稀疏文档里的「键缺席」（与显式 ``None`` 区分：``null`` 是用户写下的值）。"""
@@ -124,9 +128,10 @@ def _scalar_text(value: Any) -> str:
 
 def _string_scalar(text: str) -> str:
     """字符串引号策略（规则 6）：能不加就不加；需要时双引号 + 转义、非 ASCII 原样。"""
-    if _plain_safe(text):
+    if not _YAML_ESCAPE.search(text) and _plain_safe(text):
         return text
-    return json.dumps(text, ensure_ascii=False)
+    quoted = json.dumps(text, ensure_ascii=False)
+    return _YAML_ESCAPE.sub(lambda match: f"\\u{ord(match[0]):04x}", quoted)
 
 
 def _plain_safe(text: str) -> bool:
@@ -135,7 +140,7 @@ def _plain_safe(text: str) -> bool:
         return False
     try:
         loaded = yaml.safe_load(text)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, OverflowError):
         return False
     return isinstance(loaded, str) and loaded == text
 
@@ -147,23 +152,32 @@ def _yaml_scalar(value: Any) -> str:
 
 def _raw_yaml(value: Any) -> str:
     """任意值的 YAML 载荷（map 的值 / 未知键的值）：块风格、保留键序。"""
-    return _strip_end(
-        yaml.safe_dump(
-            value, allow_unicode=True, default_flow_style=False, sort_keys=False
-        )
+    text = yaml.safe_dump(
+        value, allow_unicode=True, default_flow_style=False, sort_keys=False
     )
+    if _YAML_ESCAPE.search(text):
+        text = yaml.safe_dump(
+            value, allow_unicode=False, default_flow_style=False, sort_keys=False
+        )
+    return _strip_end(text)
 
 
 def _strip_end(text: str) -> str:
     """``safe_dump`` 对标量文档会补一行 ``...``（文档结束标记）：去掉。"""
-    if text.endswith("...\n"):
+    if text.endswith("\n...\n"):
         text = text[:-4]
     return text.rstrip("\n")
 
 
-def _key_text(key: str) -> str:
-    """键名文本（与字符串值同一份引号策略：键也可能需要引号）。"""
-    return _string_scalar(key)
+def _key_line(
+    out: list[str], indent: int, key: str, value: str, commented: bool
+) -> None:
+    text = _string_scalar(key)
+    if len(text) > _SIMPLE_KEY_LIMIT:
+        _line(out, indent, f"? {text}", commented)
+        text = ""
+    suffix = f" {value}" if value else ""
+    _line(out, indent, f"{text}:{suffix}", commented)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -316,9 +330,9 @@ def _emit_absent_default(
         _emit_children(body, extras, node, {}, indent + 2, path, commented=True)
         if not body:
             # 子树里没有一个可展示的默认值：`key:` 取消注释是 null，必须显式写 `{}`。
-            _line(out, indent, f"{_key_text(node.key)}: {{}}", True)
+            _key_line(out, indent, node.key, "{}", True)
             return
-        _line(out, indent, f"{_key_text(node.key)}:", True)
+        _key_line(out, indent, node.key, "", True)
         out.extend(body)
         return
     if node.kind is SettingKind.LIST:
@@ -343,13 +357,13 @@ def _emit_value(
     allow_defaults: bool = True,
 ) -> None:
     """一个字段的取值形态（object / list / map / 标量；``commented`` 时整体注释化）。"""
-    key = _key_text(node.key)
+    key = node.key
     if node.kind is SettingKind.OBJECT and isinstance(value, dict):
         if not value and not extras.pending(path):
             # `key:` 后面只有注释 = YAML null，会把 `{}` 读成 None——空容器必须显式写。
-            _line(out, indent, f"{key}: {{}}", commented)
+            _key_line(out, indent, key, "{}", commented)
         else:
-            _line(out, indent, f"{key}:", commented)
+            _key_line(out, indent, key, "", commented)
             _emit_children(
                 out,
                 extras,
@@ -367,9 +381,9 @@ def _emit_value(
         and isinstance(value, dict)
     ):
         if not value:
-            _line(out, indent, f"{key}: {{}}", commented)
+            _key_line(out, indent, key, "{}", commented)
             return
-        _line(out, indent, f"{key}:", commented)
+        _key_line(out, indent, key, "", commented)
         for alias, item in value.items():
             name = str(alias)
             _emit_value(
@@ -385,9 +399,9 @@ def _emit_value(
         return
     if node.kind is SettingKind.LIST and isinstance(value, list):
         if not value:
-            _line(out, indent, f"{key}: []", commented)
+            _key_line(out, indent, key, "[]", commented)
         else:
-            _line(out, indent, f"{key}:", commented)
+            _key_line(out, indent, key, "", commented)
             for index, item in enumerate(value):
                 _emit_list_item(
                     out,
@@ -402,7 +416,7 @@ def _emit_value(
     elif isinstance(value, (dict, list)):
         _emit_keyed_raw(out, node.key, value, indent, commented)
     else:
-        _line(out, indent, f"{key}: {_scalar_text(value)}", commented)
+        _key_line(out, indent, key, _scalar_text(value), commented)
 
 
 def _emit_keyed_raw(
@@ -420,9 +434,9 @@ def _emit_keyed_raw(
     lines = text.split("\n")
     inline = len(lines) == 1 and (not isinstance(value, (dict, list)) or not value)
     if inline:
-        _line(out, indent, f"{_key_text(key)}: {lines[0]}", commented)
+        _key_line(out, indent, key, lines[0], commented)
         return
-    _line(out, indent, f"{_key_text(key)}:", commented)
+    _key_line(out, indent, key, "", commented)
     for line in lines:
         if line:
             _line(out, indent + 2, line, commented)
@@ -484,7 +498,7 @@ def _emit_object_item(
 
     不把行提升到 ``- `` 上方：那样后面的项会因为"前一项的行尾"而看起来带着别的项的行。
     """
-    if not item:
+    if not item and not extras.pending(item_path):
         _line(out, indent, "- {}", commented)
         return
     body: list[str] = []

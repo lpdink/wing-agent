@@ -21,7 +21,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from _support import gateway_auth_config
-from wing.config import ApiKeyEntry, Config, reset_config
+from wing.config import ApiKeyEntry, Config, emit_config_yaml, reset_config
 from wing.event import EVENT_TYPES, FACT_EVENTS, SettingsChangedEvent, wire_dump
 from wing.event_bus import event_bus
 
@@ -464,6 +464,96 @@ fleet:
             ("agents[0].model", "unknown_reference"),
         }
         assert _sha256(config_path) == before
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            pytest.param(
+                "  max_bytes: 1000000",
+                "  max_bytes: [sk-super-secret-value-1234",
+                id="invalid-yaml",
+            ),
+            pytest.param("- 1", "- 2", id="changed-value"),
+            pytest.param("- 1", "- true", id="changed-value-type"),
+            pytest.param("    '1': x", "    true: x", id="changed-key-type"),
+            pytest.param("  flag: 1", "  flag: true", id="changed-unknown-type"),
+            pytest.param(
+                "- 1\n      - second", "- second\n      - 1", id="reordered-list"
+            ),
+            pytest.param("- 1", "- '\ud800'", id="invalid-utf8"),
+        ],
+    )
+    def test_set_rejects_generated_yaml_without_side_effects(
+        self, gateway, before, after
+    ):
+        client, config_path, server = gateway
+        config_path.write_text(VALID_YAML + "\nfuture:\n  flag: 1\n", encoding="utf-8")
+        values, fingerprint = _get_doc(client)
+        values["providers"][0]["extra_body"] = {
+            "stop": [1, "second"],
+            "typed": {"1": "x"},
+        }
+        self._assert_preflight_rejection(
+            client, config_path, server, values, fingerprint, before, after
+        )
+
+    @pytest.mark.parametrize("key", ["future", "log"], ids=["unknown", "declared"])
+    def test_set_rejects_unknown_key_fallback_conflicts(self, gateway, key):
+        client, config_path, server = gateway
+        config_path.write_text(
+            VALID_YAML + f"\nfuture: root\ngateway:\n  {key}: child\n", encoding="utf-8"
+        )
+        values, fingerprint = _get_doc(client)
+        del values["gateway"]
+        receipt = self._assert_preflight_rejection(
+            client, config_path, server, values, fingerprint
+        )
+        assert "重名" in receipt["problems"][0]["hint"]
+
+    def _assert_preflight_rejection(
+        self, client, config_path, server, values, fingerprint, before=None, after=None
+    ):
+        original = config_path.read_bytes()
+        backup = config_path.with_name("config.yaml.bak")
+        backup.write_bytes(b"previous backup")
+
+        def emit_candidate(*args, **kwargs):
+            text = emit_config_yaml(*args, **kwargs)
+            if before is None:
+                return text
+            assert before in text and after is not None
+            return text.replace(before, after, 1)
+
+        with (
+            patch("wing.runtime.emit_config_yaml", side_effect=emit_candidate) as emit,
+            patch.object(
+                server.runtime, "post_write_effect", new_callable=AsyncMock
+            ) as reload,
+            patch("wing.runtime.event_bus.emit") as broadcast,
+            patch("wing.runtime.log") as logger,
+        ):
+            response = client.post(
+                "/api/settings/set", json={"base": fingerprint, "document": values}
+            )
+            emit.assert_called_once()
+            reload.assert_not_called()
+            broadcast.assert_not_called()
+            assert logger.mock_calls == []
+
+        assert response.status_code == 200, response.text
+        assert "sk-super-secret-value-1234" not in response.text
+        receipt = response.json()
+        assert receipt["ok"] is False
+        assert receipt["fingerprint"] == _get_doc(client)[1] == fingerprint
+        assert receipt["reload"] is None
+        assert receipt["backup_path"] is None
+        assert receipt["changed"] == receipt["restart_required"] == []
+        assert [(p["path"], p["kind"]) for p in receipt["problems"]] == [
+            (None, "invalid_value")
+        ]
+        assert config_path.read_bytes() == original
+        assert backup.read_bytes() == b"previous backup"
+        return receipt
 
     def test_set_empty_model_name_points_at_name(self, gateway):
         """P9 走完整链路：`models: [{name: ""}]` 定位到 `.name`。"""

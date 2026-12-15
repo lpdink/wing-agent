@@ -261,6 +261,70 @@ def _join(path: str, key: Any) -> str:
     return child_path(path, str(key))
 
 
+class ConfigKeyConflict(ValueError):
+    """Two settings would occupy the same key after restoring disk extras."""
+
+
+def check_saved_text(
+    text: str, catalog: SettingNode, data: dict[str, Any], extra: list[ExtraKey]
+) -> None:
+    """Check that the UTF-8 candidate preserves the sparse settings and disk extras."""
+    expected = _split_known(catalog, data, "", [])
+    root_fields = {child.key for child in catalog.children}
+    destinations = [(_extra_parent(expected, entry.parent), entry) for entry in extra]
+    for parent, entry in destinations:
+        if entry.key in parent or (parent is expected and entry.key in root_fields):
+            raise ConfigKeyConflict
+        parent[entry.key] = entry.value
+
+    text.encode("utf-8")
+    parsed = yaml.safe_load(text)
+    if not isinstance(parsed, dict) or not _same_yaml_value(expected, parsed):
+        raise ValueError("YAML round trip changed the settings document")
+
+
+def _extra_parent(root: dict[str, Any], path: str) -> dict[str, Any]:
+    """Resolve the stored parent path, falling back to the root for a removed parent."""
+    parent: Any = root
+    for step in parse_path(path) or []:
+        if isinstance(step, (Key, MapKey)) and isinstance(parent, dict):
+            parent = parent.get(step.name)
+        elif (
+            isinstance(step, Index)
+            and isinstance(parent, list)
+            and step.index < len(parent)
+        ):
+            parent = parent[step.index]
+        else:
+            return root
+    return parent if isinstance(parent, dict) else root
+
+
+def _yaml_key(value: Any) -> tuple[type, Any]:
+    return type(value), value.hex() if isinstance(value, float) else value
+
+
+def _same_yaml_value(left: Any, right: Any) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        right_items = {_yaml_key(key): value for key, value in right.items()}
+        return len(left) == len(right) and all(
+            (key := _yaml_key(name)) in right_items
+            and _same_yaml_value(value, right_items[key])
+            for name, value in left.items()
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_yaml_value(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, set):
+        return {_yaml_key(value) for value in left} == {
+            _yaml_key(value) for value in right
+        }
+    return _yaml_key(left) == _yaml_key(right)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 合并默认值
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1030,12 +1094,14 @@ __all__ = [
     "ABSENT_FINGERPRINT",
     "ConfigDocumentError",
     "ConfigFingerprint",
+    "ConfigKeyConflict",
     "ExtraKey",
     "PositionalSecret",
     "SecretResolution",
     "SecretState",
     "SparseDocument",
     "changed_paths",
+    "check_saved_text",
     "locate_problems",
     "mask_secrets",
     "merge_with_defaults",
