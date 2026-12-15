@@ -175,7 +175,10 @@ async def handle_terminal_ws(ws: WebSocket) -> None:
             await ws.close(4001, "Unauthorized")
             return
     if not origin_allowed(ws.headers, allowed_origins=server.cors_origins):
-        log.warning(f"Rejected WS handshake: origin={ws.headers.get('origin')!r}")
+        log.warning(
+            f"Rejected WS handshake on {ws.url.path}: "
+            f"origin={ws.headers.get('origin')!r} host={ws.headers.get('host')!r}"
+        )
         await ws.close(4003, "Origin forbidden")
         return
 
