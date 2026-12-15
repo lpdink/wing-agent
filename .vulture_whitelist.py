@@ -86,3 +86,6 @@ raw_headers
 
 # Comparing HostSpec instances includes this OpenSSH config fingerprint.
 ssh_revision
+
+# PyYAML calls this serializer hook while combining config payloads into one document.
+generate_anchor

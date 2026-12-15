@@ -658,7 +658,9 @@ fleet:
     def test_set_preserves_yaml_aliases_in_disk_extras(self, gateway):
         client, config_path, _ = gateway
         config_path.write_text(
-            VALID_YAML + "\nfuture: &items [{modes: !!set {fast: null}}, *items]\n",
+            VALID_YAML
+            + "\nfuture: &items [{modes: !!set {fast: null}}, *items]\n"
+            + "other: {source: &other [1, 2], copy: *other}\n",
             encoding="utf-8",
         )
         values, fingerprint = _get_doc(client)
@@ -674,6 +676,23 @@ fleet:
         assert parsed["images"]["max_bytes"] == 2_000_000
         assert parsed["future"][0] == {"modes": {"fast"}}
         assert parsed["future"][1] is parsed["future"]
+        assert parsed["other"]["source"] == [1, 2]
+        assert parsed["other"]["copy"] is parsed["other"]["source"]
+
+    def test_set_preserves_deep_yaml_like_prompt_as_text(self, gateway):
+        client, config_path, _ = gateway
+        values, fingerprint = _get_doc(client)
+        prompt = "[" * 600 + "0" + "]" * 600
+        values["agents"][0]["system_prompt"] = prompt
+
+        receipt = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": values}
+        ).json()
+
+        assert receipt["ok"], receipt
+        assert receipt["reload"]["ok"], receipt
+        parsed = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        assert parsed["agents"][0]["system_prompt"] == prompt
 
     def test_set_ignores_unknown_keys_submitted_by_the_client(self, gateway):
         client, config_path, _ = gateway

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import count
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -85,13 +86,13 @@ def emit_config_yaml(
     """
     out: list[str] = [_HEADER]
     out.append("")
-    extras = _Extras(extra)
+    context = _EmitContext(extra)
     body = data if isinstance(data, dict) else {}
-    _emit_children(out, extras, catalog, body, 0, "", top_level=True)
-    for name, value in extras.leftovers():
+    _emit_children(out, context, catalog, body, 0, "", top_level=True)
+    for name, value in context.leftovers():
         out.append("")
         _comment(out, 0, _UNKNOWN_KEY_NOTE)
-        _emit_keyed_raw(out, name, value, 0, commented=False)
+        _emit_keyed_raw(out, context, name, value, 0, commented=False)
     return "\n".join(out).rstrip("\n") + "\n"
 
 
@@ -140,7 +141,7 @@ def _plain_safe(text: str) -> bool:
         return False
     try:
         loaded = yaml.safe_load(text)
-    except (yaml.YAMLError, ValueError, OverflowError):
+    except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
         return False
     return isinstance(loaded, str) and loaded == text
 
@@ -150,14 +151,33 @@ def _yaml_scalar(value: Any) -> str:
     return _strip_end(yaml.safe_dump(value, allow_unicode=True))
 
 
-def _raw_yaml(value: Any) -> str:
+def _raw_dumper() -> type[yaml.SafeDumper]:
+    # Independently dumped fragments share an anchor namespace in the final document.
+    anchors = count(1)
+
+    class RawDumper(yaml.SafeDumper):
+        def generate_anchor(self, node: yaml.Node) -> str:
+            return self.ANCHOR_TEMPLATE % next(anchors)
+
+    return RawDumper
+
+
+def _raw_yaml(value: Any, dumper: type[yaml.SafeDumper]) -> str:
     """任意值的 YAML 载荷（map 的值 / 未知键的值）：块风格、保留键序。"""
-    text = yaml.safe_dump(
-        value, allow_unicode=True, default_flow_style=False, sort_keys=False
+    text = yaml.dump(
+        value,
+        Dumper=dumper,
+        allow_unicode=True,
+        default_flow_style=False,
+        sort_keys=False,
     )
     if _YAML_ESCAPE.search(text):
-        text = yaml.safe_dump(
-            value, allow_unicode=False, default_flow_style=False, sort_keys=False
+        text = yaml.dump(
+            value,
+            Dumper=dumper,
+            allow_unicode=False,
+            default_flow_style=False,
+            sort_keys=False,
         )
     return _strip_end(text)
 
@@ -193,7 +213,7 @@ def _emit_section_banner(out: list[str], node: SettingNode) -> None:
 
 def _emit_children(
     out: list[str],
-    extras: _Extras,
+    context: _EmitContext,
     node: SettingNode,
     data: dict[str, Any],
     indent: int,
@@ -208,13 +228,13 @@ def _emit_children(
     ``allow_defaults=False`` 只用在**非首项的列表项**里：条目级开关不随条目数膨胀。
     """
     if top_level:
-        _emit_sections(out, extras, node, data, prefix, allow_defaults)
+        _emit_sections(out, context, node, data, prefix, allow_defaults)
         return
     for child in node.children:
         raw = data.get(child.key, _MISSING) if isinstance(data, dict) else _MISSING
         _emit_field(
             out,
-            extras,
+            context,
             child,
             child_path(prefix, child.key),
             raw,
@@ -224,18 +244,18 @@ def _emit_children(
         )
     if not commented:
         # 未知键写在父容器末尾（规则 5）；注释态没有文档可承载它们，留给文件末尾兜底。
-        _emit_extras(out, extras, prefix, indent)
+        _emit_extras(out, context, prefix, indent)
 
 
 def _has_object_keys(
-    node: SettingNode, data: dict[str, Any], extras: _Extras, path: str
+    node: SettingNode, data: dict[str, Any], context: _EmitContext, path: str
 ) -> bool:
-    return extras.pending(path) or any(child.key in data for child in node.children)
+    return context.pending(path) or any(child.key in data for child in node.children)
 
 
 def _emit_sections(
     out: list[str],
-    extras: _Extras,
+    context: _EmitContext,
     node: SettingNode,
     data: dict[str, Any],
     prefix: str,
@@ -259,7 +279,7 @@ def _emit_sections(
             raw = data.get(child.key, _MISSING) if isinstance(data, dict) else _MISSING
             _emit_field(
                 body,
-                extras,
+                context,
                 child,
                 child_path(prefix, child.key),
                 raw,
@@ -274,12 +294,12 @@ def _emit_sections(
         if section is not None:
             _emit_section_banner(out, children[start])
         out.extend(body)
-    _emit_extras(out, extras, prefix, 0)
+    _emit_extras(out, context, prefix, 0)
 
 
 def _emit_field(
     out: list[str],
-    extras: _Extras,
+    context: _EmitContext,
     node: SettingNode,
     path: str,
     raw: Any,
@@ -293,7 +313,7 @@ def _emit_field(
         if node.required:
             _emit_value(
                 out,
-                extras,
+                context,
                 node,
                 path,
                 _empty_value(node),
@@ -302,12 +322,12 @@ def _emit_field(
                 allow_defaults=allow_defaults,
             )
         elif node.has_default and allow_defaults:
-            _emit_absent_default(out, extras, node, path, indent, commented=commented)
+            _emit_absent_default(out, context, node, path, indent, commented=commented)
         # 无值、无默认（或默认是 null）、非必填 ⇒ 没有可展示的事实
         return
     _emit_value(
         out,
-        extras,
+        context,
         node,
         path,
         raw,
@@ -319,7 +339,7 @@ def _emit_field(
 
 def _emit_absent_default(
     out: list[str],
-    extras: _Extras,
+    context: _EmitContext,
     node: SettingNode,
     path: str,
     indent: int,
@@ -333,7 +353,7 @@ def _emit_absent_default(
     """
     if node.kind is SettingKind.OBJECT:
         body: list[str] = []
-        _emit_children(body, extras, node, {}, indent + 2, path, commented=True)
+        _emit_children(body, context, node, {}, indent + 2, path, commented=True)
         if not body:
             # 子树里没有一个可展示的默认值：`key:` 取消注释是 null，必须显式写 `{}`。
             _key_line(out, indent, node.key, "{}", True)
@@ -344,16 +364,16 @@ def _emit_absent_default(
     if node.kind is SettingKind.LIST:
         # catalog 里 list 的 default 恒为 None（结构由 element 表达）；声明了非空默认值时照写。
         default = node.default if isinstance(node.default, list) else []
-        _emit_value(out, extras, node, path, default, indent, commented=True)
+        _emit_value(out, context, node, path, default, indent, commented=True)
         return
     if node.default is None:
         return
-    _emit_value(out, extras, node, path, node.default, indent, commented=True)
+    _emit_value(out, context, node, path, node.default, indent, commented=True)
 
 
 def _emit_value(
     out: list[str],
-    extras: _Extras,
+    context: _EmitContext,
     node: SettingNode,
     path: str,
     value: Any,
@@ -365,14 +385,14 @@ def _emit_value(
     """一个字段的取值形态（object / list / map / 标量；``commented`` 时整体注释化）。"""
     key = node.key
     if node.kind is SettingKind.OBJECT and isinstance(value, dict):
-        if not _has_object_keys(node, value, extras, path):
+        if not _has_object_keys(node, value, context, path):
             # `key:` 后面只有注释 = YAML null，会把 `{}` 读成 None——空容器必须显式写。
             _key_line(out, indent, key, "{}", commented)
         else:
             _key_line(out, indent, key, "", commented)
             _emit_children(
                 out,
-                extras,
+                context,
                 node,
                 value,
                 indent + 2,
@@ -394,7 +414,7 @@ def _emit_value(
             name = str(alias)
             _emit_value(
                 out,
-                extras,
+                context,
                 node.element.model_copy(update={"key": name}),
                 map_value_path(path, name),
                 item,
@@ -411,7 +431,7 @@ def _emit_value(
             for index, item in enumerate(value):
                 _emit_list_item(
                     out,
-                    extras,
+                    context,
                     node,
                     item,
                     f"{path}[{index}]",
@@ -420,13 +440,18 @@ def _emit_value(
                     allow_defaults=allow_defaults and index == 0,
                 )
     elif isinstance(value, (dict, list)):
-        _emit_keyed_raw(out, node.key, value, indent, commented)
+        _emit_keyed_raw(out, context, node.key, value, indent, commented)
     else:
         _key_line(out, indent, key, _scalar_text(value), commented)
 
 
 def _emit_keyed_raw(
-    out: list[str], key: str, value: Any, indent: int, commented: bool
+    out: list[str],
+    context: _EmitContext,
+    key: str,
+    value: Any,
+    indent: int,
+    commented: bool,
 ) -> None:
     """键 + 任意 YAML 载荷（freeform map 的值 / 未知键的值）。
 
@@ -436,7 +461,7 @@ def _emit_keyed_raw(
     ScannerError）——这类载荷一律走缩进块。前向兼容承诺「原样写回」，写出一份解析不了的文件
     等于把它弄丢了。
     """
-    text = _raw_yaml(value)
+    text = _raw_yaml(value, context.dumper)
     lines = text.split("\n")
     inline = len(lines) == 1 and (not isinstance(value, (dict, list)) or not value)
     if inline:
@@ -457,7 +482,7 @@ def _emit_keyed_raw(
 
 def _emit_list_item(
     out: list[str],
-    extras: _Extras,
+    context: _EmitContext,
     node: SettingNode,
     item: Any,
     item_path: str,
@@ -475,7 +500,7 @@ def _emit_list_item(
     ):
         _emit_object_item(
             out,
-            extras,
+            context,
             template,
             item,
             item_path,
@@ -484,14 +509,14 @@ def _emit_list_item(
             allow_defaults=allow_defaults,
         )
     elif isinstance(item, (dict, list)):
-        _emit_raw_item(out, item, indent, commented)
+        _emit_raw_item(out, context, item, indent, commented)
     else:
         _line(out, indent, f"- {_scalar_text(item)}", commented)
 
 
 def _emit_object_item(
     out: list[str],
-    extras: _Extras,
+    context: _EmitContext,
     template: SettingNode,
     item: dict[str, Any],
     item_path: str,
@@ -504,13 +529,13 @@ def _emit_object_item(
 
     不把行提升到 ``- `` 上方：那样后面的项会因为"前一项的行尾"而看起来带着别的项的行。
     """
-    if not _has_object_keys(template, item, extras, item_path):
+    if not _has_object_keys(template, item, context, item_path):
         _line(out, indent, "- {}", commented)
         return
     body: list[str] = []
     _emit_children(
         body,
-        extras,
+        context,
         template,
         item,
         indent + 2,
@@ -530,14 +555,16 @@ def _emit_object_item(
         out.append(f"{' ' * indent}{dash}{content}")
 
 
-def _emit_raw_item(out: list[str], item: Any, indent: int, commented: bool) -> None:
+def _emit_raw_item(
+    out: list[str], context: _EmitContext, item: Any, indent: int, commented: bool
+) -> None:
     """没有元素声明（或形状对不上）的列表项：原样写出。
 
     与 ``_emit_keyed_raw`` 不同，这里把载荷首行并进 ``- `` 是**正确**的：
     嵌套序列的紧凑形态 ``- - 1`` 就是 ``[[1]]`` 的合法写法——``yaml.safe_dump([[1]])``
     自己也这么写（实测变异验证：改成分行缩进，解析结果不变）。
     """
-    lines = _raw_yaml(item).split("\n")
+    lines = _raw_yaml(item, context.dumper).split("\n")
     for index, line in enumerate(lines):
         if index == 0:
             _line(out, indent, f"- {line}", commented)
@@ -552,8 +579,8 @@ def _emit_raw_item(out: list[str], item: Any, indent: int, commented: bool) -> N
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-class _Extras:
-    """schema 之外的未知键，按**父容器前缀**归类；``take`` 过的父路径算「已归位」。
+class _EmitContext:
+    """单份 YAML 的锚名分配与未知键归位。``take`` 过的父路径算「已归位」。
 
     消费 ``document.ExtraKey`` 三元组：父前缀在读取时结构性拼接、键名不参与切分
     （键名含点时靠 ``rpartition(".")`` 反推边界会把键挪到错误的名字 /
@@ -561,6 +588,7 @@ class _Extras:
     """
 
     def __init__(self, extra: list[ExtraKey] | None) -> None:
+        self.dumper = _raw_dumper()
         self._by_parent: dict[str, list[tuple[str, Any]]] = {}
         self._consumed: set[str] = set()
         for entry in extra or []:
@@ -586,10 +614,12 @@ class _Extras:
         ]
 
 
-def _emit_extras(out: list[str], extras: _Extras, parent: str, indent: int) -> None:
-    for key, value in extras.take(parent):
+def _emit_extras(
+    out: list[str], context: _EmitContext, parent: str, indent: int
+) -> None:
+    for key, value in context.take(parent):
         _comment(out, indent, _UNKNOWN_KEY_NOTE)
-        _emit_keyed_raw(out, key, value, indent, commented=False)
+        _emit_keyed_raw(out, context, key, value, indent, commented=False)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
