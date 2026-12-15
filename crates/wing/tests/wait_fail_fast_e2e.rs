@@ -104,6 +104,20 @@ enum Scenario {
     /// does not settle on this wait's clock, and the `tool_call_id` to unblock
     /// it arrives with the frame.
     AskWhileWorking,
+    /// `working` on the first probe, **404** on every probe after it: the
+    /// session was there when the wait started and is gone afterwards (deleted,
+    /// archived, or lost by the gateway). The 1 Hz poll is the only path that
+    /// sees it — and a 404 is a verdict, not something to wait out.
+    GoneAfterFirstProbe,
+    /// `working` on the first probe, **503** on every probe after it: the
+    /// gateway is unhappy but the session may be fine, so the wait keeps going
+    /// and the timeout row says what it last saw.
+    GatewayUnhappyAfterFirstProbe,
+    /// `working` at the initial check and another non-terminal status from the
+    /// poll on (`hibernating`: neither `idle` nor `waiting`, so it is recorded
+    /// and the wait keeps going). This is what tells the poll's observation
+    /// apart from the initial check's — both write the same sentence otherwise.
+    PollSeesAnotherStatus,
 }
 
 impl Scenario {
@@ -184,6 +198,10 @@ fn session_status_payload(scenario: Scenario, call: usize) -> String {
         // The session is blocked on an ask (`waiting`, not `idle`): nothing
         // closed a turn, so `last_turn_*` stays null here too.
         Scenario::PollFindsWaiting if call > 1 => ("waiting", OPEN_TURN.to_string()),
+        // A status the wait does not know: neither `idle` nor `waiting`, so it
+        // is recorded and the wait keeps going — from the *poll*, which is the
+        // only place this value ever comes from.
+        Scenario::PollSeesAnotherStatus if call > 1 => ("hibernating", OPEN_TURN.to_string()),
         scenario if scenario.blocked_on_ask() => ("waiting", OPEN_TURN.to_string()),
         _ => ("working", OPEN_TURN.to_string()),
     };
@@ -296,19 +314,35 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 );
                 assert_session_id_query(&head);
                 let calls = gateway.status_calls.fetch_add(1, Ordering::Relaxed) + 1;
-                if matches!(gateway.scenario, Scenario::StatusNotFound) {
-                    // What a gateway that predates the endpoint answers.
-                    (
+                match gateway.scenario {
+                    // What a gateway that predates the endpoint answers, on
+                    // every probe: the initial check is what reports it.
+                    Scenario::StatusNotFound => (
                         "404 Not Found",
                         r#"{"detail":"session not found"}"#.to_string(),
-                    )
-                } else {
-                    if matches!(gateway.scenario, Scenario::SlowStatus) && calls > 1 {
-                        // One hanging probe: `wing wait --timeout 2` used to sit
-                        // here until the client's own 60 s request timeout.
-                        tokio::time::sleep(SLOW_HTTP).await;
+                    ),
+                    // The session was there at the initial check and is gone
+                    // from the next probe on: the 1 Hz poll is where a wait
+                    // learns it.
+                    Scenario::GoneAfterFirstProbe if calls > 1 => (
+                        "404 Not Found",
+                        r#"{"detail":"session not found"}"#.to_string(),
+                    ),
+                    // A gateway that answers 5xx after the first probe: the
+                    // session may still be fine, so the wait keeps polling and
+                    // the timeout row says what it last saw.
+                    Scenario::GatewayUnhappyAfterFirstProbe if calls > 1 => (
+                        "503 Service Unavailable",
+                        r#"{"error":"unavailable","detail":"gateway busy"}"#.to_string(),
+                    ),
+                    _ => {
+                        if matches!(gateway.scenario, Scenario::SlowStatus) && calls > 1 {
+                            // One hanging probe: `wing wait --timeout 2` used to sit
+                            // here until the client's own 60 s request timeout.
+                            tokio::time::sleep(SLOW_HTTP).await;
+                        }
+                        ("200 OK", session_status_payload(gateway.scenario, calls))
                     }
-                    ("200 OK", session_status_payload(gateway.scenario, calls))
                 }
             }
             // Served on purpose: if `wing wait` ever regresses to the full
@@ -384,7 +418,9 @@ async fn drive_ws(mut ws: WebSocketStream<TcpStream>, gateway: Arc<WaitGateway>)
         | Scenario::WaitingStatus
         | Scenario::WaitingThenSnapshot
         | Scenario::WaitingThenSettledSnapshot
-        | Scenario::PollFindsWaiting => None,
+        | Scenario::PollFindsWaiting
+        | Scenario::GoneAfterFirstProbe
+        | Scenario::GatewayUnhappyAfterFirstProbe => None,
     };
     if let Some(frame) = frame {
         let _ = ws.send(Message::Text(frame.into())).await;
@@ -733,6 +769,108 @@ async fn timeout_exit_carries_no_last_turn_end() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The other half of the same row: a session that is still there says so. A
+/// timeout that saw `working` on its last probe names it — before this, "still
+/// working" and "the probe got a 404" produced byte-for-byte the same row.
+#[tokio::test]
+async fn timeout_row_says_what_the_last_poll_saw() {
+    let (home, _port, gateway) =
+        start_gateway(Scenario::NeverFinishes, "wait-timeout-last-seen").await;
+
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "2", "--json"], &home).await;
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(result["status"], "timeout", "{stdout}");
+    assert_eq!(result["subtype"], "timeout", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        result["result"], "timed out after 2s (last poll: status=working)",
+        "the row has to say what the probe last saw: {stdout}"
+    );
+    // Note: the initial check answers `working` too, so this assertion alone
+    // cannot tell the poll's write from the initial check's —
+    // `timeout_row_reports_the_status_the_poll_saw` is the one that does.
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 2,
+        "the wait has to have polled"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A probe that **fails** is not a verdict (that is what 404 is for): a gateway
+/// answering 5xx does not end the wait, but the timeout row says what it last
+/// saw — the failure, verbatim.
+#[tokio::test]
+async fn timeout_row_reports_the_probe_failure_it_last_saw() {
+    let (home, _port, gateway) = start_gateway(
+        Scenario::GatewayUnhappyAfterFirstProbe,
+        "wait-timeout-error",
+    )
+    .await;
+
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "2", "--json"], &home).await;
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(
+        result["status"], "timeout",
+        "a 5xx is not a verdict — the wait runs on: {stdout}"
+    );
+    assert_eq!(result["subtype"], "timeout", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    let result_text = result["result"].as_str().unwrap_or_default();
+    assert!(
+        result_text.starts_with("timed out after 2s (last poll error: "),
+        "the row has to say the probe failed: {result_text}"
+    );
+    assert!(
+        result_text.contains("503"),
+        "and carry the failure verbatim (status code included): {result_text}"
+    );
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 2,
+        "the 5xx has to have been polled"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// …and the observation has to be the **poll's**, not the initial check's: both
+/// write the same sentence, so a scenario where only the poll sees `hibernating`
+/// is what tells the two apart. (Deleting the poll's `Ok(st) => saw_status(…)`
+/// leaves `timeout_row_says_what_the_last_poll_saw` green — the initial check
+/// answers `working` there too — and turns this one red.)
+#[tokio::test]
+async fn timeout_row_reports_the_status_the_poll_saw() {
+    let (home, _port, gateway) =
+        start_gateway(Scenario::PollSeesAnotherStatus, "wait-timeout-poll-status").await;
+
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "2", "--json"], &home).await;
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(result["status"], "timeout", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        result["result"], "timed out after 2s (last poll: status=hibernating)",
+        "the initial check saw `working`; only the poll can report this one: {stdout}"
+    );
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 2,
+        "the observation has to come off a poll, not the initial check"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// The status probe answers 404 (a gateway that predates the endpoint, or a
 /// session that is not in memory). The initial check reports it as that
 /// session's failure — `status: unknown`, no `last_turn_end` — and the process
@@ -815,6 +953,66 @@ fn assert_every_session_accounted_for(
         got, want,
         "the result set must be exactly the requested sessions: {stdout}"
     );
+}
+
+/// A 404 from the **poll** is a verdict, not a hiccup: the session was `working`
+/// at the initial check and is gone one tick later. `--timeout 300` must not be
+/// waited out — `status=gone` / `subtype=not_found` / exit 1, with
+/// `common::session_error`'s sentence in `result` (the same wording
+/// `wing info` / `wing interrupt` print).
+///
+/// Before this, the poll swallowed every probe failure (`let Ok(st) = … else {
+/// continue }`), so a gone session and a working one produced the same row.
+#[tokio::test]
+async fn poll_finding_a_gone_session_ends_the_wait_instead_of_waiting_out_the_clock() {
+    let (home, _port, gateway) = start_gateway(Scenario::GoneAfterFirstProbe, "wait-gone").await;
+
+    let started = tokio::time::Instant::now();
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "300", "--json"], &home).await;
+    let elapsed = started.elapsed();
+
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(
+        result["status"], "gone",
+        "a session that is not there is its own ending: {stdout}"
+    );
+    assert_eq!(result["subtype"], "not_found", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(
+        code, 1,
+        "a gone session is a failed wait\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        result.get("last_turn_end").is_none(),
+        "a gone session has no closed turn: {stdout}"
+    );
+    let result_text = result["result"].as_str().unwrap_or_default();
+    assert!(
+        result_text.contains(&format!("session {SESSION_ID} not found")),
+        "the row names the session and what happened to it: {result_text}"
+    );
+    assert!(
+        result_text.contains("wing ps --all"),
+        "the row carries the way out (`wing ps --all`), not just the fact: {result_text}"
+    );
+    // The point: a 300 s budget is not spent on a session that is gone. What is
+    // left is the best-effort unsubscribe sweep (CLEANUP_CAP, 0.5 s).
+    assert!(
+        elapsed <= Duration::from_secs(5),
+        "`--timeout 300` must end on the 404, not on the clock: took {elapsed:?}"
+    );
+    // The initial probe saw `working` — the very first 1 Hz tick saw the 404.
+    assert_eq!(
+        gateway.status_calls.load(Ordering::Relaxed),
+        2,
+        "one poll round is enough to see the session is gone"
+    );
+    assert_light_probes_only(&gateway);
+
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// `--timeout N` is the whole budget, and the loop must notice the clock even
