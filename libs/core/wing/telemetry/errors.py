@@ -19,7 +19,7 @@ _KINDS = {
     ),
     "worker": frozenset({"undead", "died", "turn_crash"}),
     "store": frozenset({"write_uncertain", "sealed_drop", "aux_corrupt"}),
-    "db": frozenset({"degraded", "busy", "write_failed"}),
+    "db": frozenset({"degraded", "busy", "write_failed", "reclaim_failed"}),
     "wake": frozenset({"write_lost", "dispatch_failed"}),
     "ws": frozenset({"invalid_frame", "frame_oversized"}),
 }

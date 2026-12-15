@@ -40,6 +40,7 @@ from wing.config import (
     load_config,
 )
 from wing.config.boot import BootFailure, BootResult, boot_config
+from wing.db import get_database
 from wing.event import ErrorEvent, LLMCallFinishedEvent, WingEvent, wire_dump
 from wing.event_bus import event_bus
 from wing.request_context import get_request_context
@@ -131,6 +132,29 @@ class _EventSender:
 
 # 用量目录回填的周期（秒）：首轮在启动后第一个 tick，之后每天一次（差集语义，幂等）。
 CATALOG_BACKFILL_INTERVAL_SECONDS = 86400.0
+
+#: wing.db 空间回收的巡检周期与首轮延迟（秒）。
+#: 每天一轮：门控（``RECLAIM_MIN_FREE_*``）只在真的攒出一大批空页时才命中，平时这
+#: 个 job 的载荷只是三条只读 PRAGMA。首轮排在启动后 15 s——避开开机第一波（会话
+#: 加载 / 列表订阅），那时 VACUUM 的秒级持锁最容易撞上正事。
+DB_RECLAIM_INTERVAL_SECONDS = 86400.0
+DB_RECLAIM_STARTUP_DELAY_SECONDS = 15.0
+
+
+async def _reclaim_db() -> None:
+    """``db-reclaim`` job 的载荷：整条回收路径（含懒打开）都在工作线程里跑。
+
+    取库与 VACUUM 都放进 ``to_thread``：``BackgroundScheduler`` 是**单 asyncio task
+    顺序驱动**，直接在循环线程上调它，连「库还没打开时的迁移重试」（最长 2 s 的
+    ``time.sleep``）都会冻在循环上。首跑会懒打开库并按需建出 schema——一个从没写过
+    一行数据的安装也会因此多出 ``core/wing.db``。
+
+    **注意这不能免除持锁**：``reclaim_free_pages`` 全程在门面锁内（连接跨线程共享），
+    VACUUM 持锁那几秒里事件循环线程上的 DB 访问（审计写入等）仍会等锁——见
+    ``Database.reclaim_free_pages`` 的边界说明。这里是「别让循环陪着 VACUUM 干等」，
+    不是「VACUUM 期间循环一定不卡」。
+    """
+    await asyncio.to_thread(lambda: get_database().reclaim_free_pages())
 
 
 def _check_port_available(host: str, port: int) -> bool:
@@ -362,6 +386,7 @@ class GatewayServer:
             self._install_eviction_job(config, runtime)
             self._install_archive_job(config, runtime)
             self._install_catalog_job(runtime)
+            self._install_db_reclaim_job()
             if self._background_requested:
                 runtime.reaper.attach()
                 self._background.start()
@@ -457,6 +482,21 @@ class GatewayServer:
             CATALOG_BACKFILL_INTERVAL_SECONDS,
             runtime.backfill_session_catalog,
             initial_delay_seconds=0,
+        )
+
+    def _install_db_reclaim_job(self) -> None:
+        """注册 wing.db 空间回收 job（幂等：remove + add 即 replace）。
+
+        每天一轮、启动后 15 s 首跑；命中门控才真的 VACUUM（平时只是三条只读 PRAGMA）。
+        载荷是 :func:`_reclaim_db`——回收同步阻塞，必须在 ``to_thread`` 里跑（见那里的
+        说明：它保证的不是「循环不卡」，而是「循环不必陪着 VACUUM 干等」）。
+        """
+        self._background.remove_job("db-reclaim")
+        self._background.add_job(
+            "db-reclaim",
+            DB_RECLAIM_INTERVAL_SECONDS,
+            _reclaim_db,
+            initial_delay_seconds=DB_RECLAIM_STARTUP_DELAY_SECONDS,
         )
 
     @property
