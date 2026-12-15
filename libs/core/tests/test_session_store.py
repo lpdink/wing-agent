@@ -409,7 +409,8 @@ class TestFileLogStreaming:
         log = FileMessageLog(tmp_path)
         log.append(records)
 
-        raw = captured["raw"]
+        raw = captured.get("raw")
+        assert raw is not None, "append 没走 open(history.jsonl, 'ab') 的写入路径"
         assert raw.writes == 1, f"一批 200 条被拆成 {raw.writes} 次 write"
         assert sum(1 for _ in log.iter_all()) == 200
 
@@ -465,17 +466,29 @@ class TestFileLogStreaming:
             log.append(batch)
         except SystemExit:
             crashed = True
+        raw = captured.get("raw")
+        assert raw is not None, "append 没走 open(history.jsonl, 'ab') 的写入路径"
         assert not crashed, (
-            f"批次被拆成多次 write（死在第 {captured['raw'].writes} 次），"
-            "崩溃点存在于批内"
+            f"批次被拆成多次 write（死在第 {raw.writes} 次），崩溃点存在于批内"
         )
-        assert not captured["raw"].dead
+        assert not raw.dead
 
         reloaded = TrackedList.load(FileMessageLog(session_dir), Message)
         active = reloaded.active_chain
         retained = sum(1 for m in active if (m.content or "").startswith("RETAINED-"))
         assert retained == 30, f"保留区只剩 {retained}/30（链 {len(active)} 条）"
         assert len(active) == 31
+
+        # 反事实（钉住动机本身，与崩溃注入无关）：批次只落前 8 条时——基线里
+        # 切在第 8 KB 边界上、被杀在第 2 次 write 的正是这个形状——重启后得到的
+        # 是一条**看起来正常**的压缩结果：链 8 条、保留区 7/30，load 一条告警
+        # 都不打，token 数掉下去正是一次成功压缩该有的样子。
+        half = FileMessageLog(tmp_path / "half")
+        half.append(batch[:8])
+        split = TrackedList.load(FileMessageLog(tmp_path / "half"), Message)
+        broken = split.active_chain
+        kept = sum(1 for m in broken if (m.content or "").startswith("RETAINED-"))
+        assert (len(broken), kept) == (8, 7), f"半批形状变了：链 {len(broken)}/{kept}"
 
 
 class TestAux:
