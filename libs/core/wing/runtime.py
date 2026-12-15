@@ -88,6 +88,7 @@ from wing.store import (
 )
 
 if TYPE_CHECKING:
+    from wing.hooks.loader import HookLoadFailure
     from wing.session import AgentConfiguration, AgentOverride, AgentTemplateManager
     from wing.session.manager import SessionListObserver
 
@@ -296,6 +297,12 @@ class WingRuntime:
             log.error(
                 f"{hook_failure_detail(hook_failures)}（可用 `wing reload` 复查）"
             )
+        self.hook_load_failures: list[HookLoadFailure] = hook_failures
+        """启动时 hook 文件加载失败的清单（空 = 全加载上了）。
+
+        日志之外要留一份可读的：``GatewayServer._enter_operational`` 用它把失败追加进
+        ``ReloadResult.warnings``——setup mode 退出路径没有 reload 的逐项回执，只有这条。
+        """
         # TODO(future): config 驱动的 backend 选择（sessions.backend / dsn）——
         # SQL 后端（SQLite/PG/Supabase）到来时的扩展点。
         stores: dict[str, SessionStore] = {

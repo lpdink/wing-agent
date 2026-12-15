@@ -20,7 +20,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class HookLoadFailure:
-    """一个加载失败的 hook 文件：绝对路径 + 原始异常文本。"""
+    """一个加载失败的 hook 文件：绝对路径 + 失败原因（``异常类名: 消息``）。"""
 
     path: str
     error: str
@@ -77,7 +77,7 @@ def load_hooks(hooks_patterns: list[str]) -> list[HookLoadFailure]:
                 if spec is None or spec.loader is None:
                     log.warning(f"Cannot create import spec for hook file: {file_path}")
                     failures.append(
-                        HookLoadFailure(str(file_path), "cannot create import spec")
+                        HookLoadFailure(str(file_path), "无法创建 import spec")
                     )
                     continue
                 module = importlib.util.module_from_spec(spec)
@@ -85,5 +85,11 @@ def load_hooks(hooks_patterns: list[str]) -> list[HookLoadFailure]:
                 log.info(f"Loaded hook file: {file_path}")
             except Exception as e:
                 log.warning(f"Failed to load hook file {file_path}: {e}")
-                failures.append(HookLoadFailure(str(file_path), str(e)))
+                # 带异常类名：``str(e)`` 可能是空串（``raise RuntimeError()`` /
+                # ``assert False``），只剩 ``path ()`` 就又把原因丢了。
+                message = str(e)
+                error = (
+                    f"{type(e).__name__}: {message}" if message else type(e).__name__
+                )
+                failures.append(HookLoadFailure(str(file_path), error))
     return failures

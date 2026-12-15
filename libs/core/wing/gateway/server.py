@@ -41,6 +41,7 @@ from wing.config import (
 from wing.config.boot import BootFailure, BootResult, boot_config
 from wing.event import ErrorEvent, LLMCallFinishedEvent, WingEvent, wire_dump
 from wing.event_bus import event_bus
+from wing.hooks import hook_failure_detail
 from wing.request_context import get_request_context
 from wing.runtime import WingRuntime, WriteEffectResult
 from wing.system import ReloadResult, ReloadResultItem, record_step
@@ -302,6 +303,10 @@ class GatewayServer:
         返回 ``ReloadResult(ok=False, items=[…])`` 如实报明细；文件**不回滚**——它是
         合法配置（保存事务已校验过），下次保存或重启再试。
 
+        转进成功时 ④ 的 hook 加载失败（``WingRuntime.hook_load_failures``）追加进
+        ``ReloadResult.warnings``：这条路径没有 reload 的 hooks 逐项（项名序是对外契约），
+        而 ``warnings`` 已贯穿到保存回执，是用户唯一能看到坏 hook 的地方。
+
         Args:
             config: 已校验的配置。``None`` ⇒ ``load_config(reload=True)`` 现读磁盘
                 （保存事务刚写完盘，此处必然成功）。
@@ -374,7 +379,14 @@ class GatewayServer:
         log.info(
             "setup mode exited: gateway is operational (config reloaded from disk)"
         )
-        return ReloadResult(ok=True, items=items)
+        result = ReloadResult(ok=True, items=items)
+        # ④ 的 ``WingRuntime(...)`` 里 hook 加载失败只入日志（一行 ERROR），而这条路径
+        # 没有 reload 的逐项回执（项名序是 probe 钉住的对外契约，不能加项）——走
+        # ``warnings``：它已贯穿到 ``SettingsApplyResult.warnings``（CLI 打 ``⚠ …``、
+        # TUI 提示「N 条说明」），用户在 setup mode 修好配置保存后会看到这一条。
+        if runtime.hook_load_failures:
+            result.warnings.append(hook_failure_detail(runtime.hook_load_failures))
+        return result
 
     def _record_startup_failure(self, result: ReloadResult) -> None:
         """启动路径转入正常模式失败：**不静默降级**。

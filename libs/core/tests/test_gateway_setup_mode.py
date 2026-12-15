@@ -477,6 +477,40 @@ class TestEnterOperational:
             with tc.websocket_connect("/ws") as ws:
                 assert ws.receive_json()["client_id"]
 
+    def test_hook_load_failures_surface_in_the_receipt_warnings(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """setup mode 退出路径没有 reload 的 hooks 逐项回执 —— 加载失败走 warnings。
+
+        ④ ``WingRuntime(...)`` 里 hook 失败只有一行 ERROR；用户在 setup mode 修好配置
+        保存、看到「已转入正常模式」时，这一条警告是回执里唯一提到坏 hook 的地方
+        （逐项名字序是 probe 钉住的对外契约，不能加项）。
+        """
+        hooks_dir = tmp_path / "hooks"
+        hooks_dir.mkdir()
+        broken = hooks_dir / "bad_hook.py"
+        broken.write_text("import nonexistent_pkg_xyz\n", encoding="utf-8")
+
+        server = _server(INVALID_YAML, tmp_path, monkeypatch)
+        document = {**GOOD_DOCUMENT, "hooks": [str(hooks_dir / "*.py")]}
+
+        with _client(server) as tc:
+            resp = tc.post(
+                "/api/settings/set", json={"base": None, "document": document}
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+
+        assert body["ok"] is True
+        assert body["setup_mode_exited"] is True
+        assert body["reload"]["ok"] is True
+        assert [item["name"] for item in body["reload"]["results"]] == ENTER_ITEMS
+        warnings = body["warnings"]
+        assert any(
+            "hook 文件加载失败" in warning and str(broken) in warning
+            for warning in warnings
+        ), warnings
+
     def test_transition_failure_keeps_setup_mode(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):

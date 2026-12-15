@@ -104,7 +104,7 @@ class TestLoadHooks:
             load_hooks([f"{tmpdir}/nonexistent/*.py"])
 
     def test_load_hooks_reports_failure_for_broken_file(self):
-        """import 失败的文件进失败清单（绝对路径 + 原始异常），好文件照常加载"""
+        """import 失败的文件进失败清单（绝对路径 + 异常类名: 消息），好文件照常加载"""
         with tempfile.TemporaryDirectory() as tmpdir:
             bad_hook = Path(tmpdir) / "bad_hook.py"
             bad_hook.write_text("import nonexistent_pkg_xyz\n")
@@ -117,6 +117,7 @@ class TestLoadHooks:
             failures = load_hooks([f"{tmpdir}/*.py"])
 
             assert [f.path for f in failures] == [str(bad_hook)], failures
+            assert failures[0].error.startswith("ModuleNotFoundError: "), failures
             assert "nonexistent_pkg_xyz" in failures[0].error, failures
 
             from wing.hooks import hooks as hook_registry
@@ -132,7 +133,18 @@ class TestLoadHooks:
             failures = load_hooks([f"{tmpdir}/*.py"])
 
             assert [f.path for f in failures] == [str(broken)], failures
-            assert "syntax" in failures[0].error.lower(), failures
+            assert failures[0].error.startswith("SyntaxError: "), failures
+
+    def test_load_hooks_failure_keeps_reason_when_exception_has_no_message(self):
+        """``raise RuntimeError()`` / ``assert False``：消息为空也留得住异常类名"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            broken = Path(tmpdir) / "silent_raise.py"
+            broken.write_text("raise RuntimeError()\n")
+
+            failures = load_hooks([f"{tmpdir}/*.py"])
+
+            assert [f.path for f in failures] == [str(broken)], failures
+            assert failures[0].error == "RuntimeError", failures
 
     def test_load_hooks_returns_empty_list_when_all_loaded(self):
         """全部加载成功（含 glob 无匹配）= 空失败清单"""

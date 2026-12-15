@@ -6,11 +6,12 @@ commands → provider → skills & rules → log level，逐项独立 try/except
 （后续项不再尝试），其余项失败继续——**步骤顺序与逐项 detail 是对外契约**
 （probe ``test_system_reload`` 抓名字序与逐项 ok）。``log level`` 是**末项**（其余五项
 的名字与顺序不许动）：``setup_logger`` 幂等重挂 handler，把声明的 ``log.level: hot``
-兑现到运行期。
+兑现到运行期。config 项内部还包含一步 ``sm.reload_templates()``（模板管理器跟随新
+config 重建，见 ``SessionManager.reload_templates``）。
 
-两个自带 detail 的项：``hooks`` 的 ``ok`` / ``detail`` 反映 ``load_hooks`` 交回的失败
-清单（坏 hook 文件不再静默记成 ``ok=True``）；config 项内部包含一步
-``sm.reload_templates()``（模板管理器跟随新 config 重建，见 ``SessionManager.reload_templates``）。
+``hooks`` 项不走 ``record_step``：它的 ``ok`` / ``detail`` 要反映 ``load_hooks`` 交回的
+失败清单（坏 hook 文件不再静默记成 ``ok=True``），写成显式 try/append——``provider``
+项的 ``rebuilt N provider(s)`` 同理（依赖 await，见 ``record_step`` 的 docstring）。
 
 ``ReloadResult`` / ``ReloadResultItem`` 与流程体住这里，``WingRuntime.reload_system()``
 只保留一行委托。函数体内的 import 保持在函数体内（懒加载）——``wing.config.load_config``
