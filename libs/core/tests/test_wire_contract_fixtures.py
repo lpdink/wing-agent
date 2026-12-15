@@ -18,6 +18,11 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 - 值形态纪律：关键可空字段必须有**非 null 样本**（恒 null 会掩盖类型分歧），
   时间串必须是 naive 本地 ISO（仓库 wire 口径，见 ``_session_epoch`` /
   ``TagMeta.added_at``）；同时保留 legacy null 行，反映真实值分布。
+- 覆盖面门禁（``test_every_broadcast_event_type_has_a_fixture_frame``）：
+  ``wire_events.jsonl`` 的事件类型集合与 ``EVENT_TYPES`` 的可广播类型集合**互相
+  包含**——新增事件类型不补帧 → 红，类型被删而帧还留着 → 同样红（唯一的豁免是
+  ``llm_call_finished``，网关在 ``server.py:_on_event`` 里直接 return，永不下发）。
+  没有这条，门禁会因为「下次只补了一半」而悄悄变窄。
 
 边界：列表帧只钉**编码路径**（``_send_changes`` / ``_reset_subscription`` 的序列化）；
 ``_flush`` 的分批 / ``sub.visible`` 过滤 / archive 脏标记消费等**合并语义**由
@@ -32,7 +37,8 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``wing wait`` 的 idle 出口因此把 error 会话报成 success：**这条响应体此前不在门禁里**）、
 ``session_status_wire.json``（``GET /api/session/status`` 的 200 响应体，4 个字段全
 非默认值——同一个道理，那是 ``wing wait`` 1 Hz 轮询的解码目标）、``wire_events.jsonl``
-（WS 事件帧，含旁路四型）。
+（WS 事件帧：``EVENT_TYPES`` 里的**全部**可广播类型 + 两个列表帧 + 旁路四型，一类型
+至少一帧）。
 
 消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
 ``/api/session/info`` + 状态响应）与 ``crates/wing/tests/wire_contract.rs``（WS 事件面，
@@ -64,24 +70,56 @@ from starlette.websockets import WebSocket
 from wing.event import (
     ASIDE_DELTA_REASONING,
     ASIDE_DELTA_TEXT,
+    EVENT_TYPES,
+    AgentInfo,
     AskEvent,
     AskOption,
     AskQuestion,
+    AskSettledEvent,
     AsideDeltaEvent,
     AsideDoneEvent,
     AsideFailedEvent,
     AsideStartedEvent,
+    AssistantTurnEvent,
+    BranchTargetInfo,
+    BranchTargetsEvent,
+    CompactDoneEvent,
+    ContextStatsEvent,
+    DeliveredEvent,
+    DiffContentEvent,
+    DoneEvent,
     ErrorEvent,
+    InterruptedEvent,
+    LLMCallMetricsEvent,
     NoticeEvent,
+    PendingUserMessage,
+    ReasoningEvent,
+    SessionHistoryRefreshedEvent,
     SessionInfo,
+    SessionInitEvent,
     SessionStateChangedEvent,
+    SettingsChangedEvent,
+    SyncSessionEvent,
     TextEvent,
+    ToolCallEvent,
+    ToolCallResultEvent,
+    ToolCallStreamEvent,
+    ToolExecutionTiming,
+    ToolExecutionTimingEvent,
+    ToolResultTurnEvent,
     TurnResultEvent,
+    TurnStartedEvent,
+    UserMessageAcceptedEvent,
+    UserMessageCommittedEvent,
+    UserMessageQueuedEvent,
+    UserMessagesDroppedEvent,
     wire_dump,
 )
 from wing.gateway.protocol.session import AsideResponse, AsideUsage
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
+from wing.schema import MediaRef, Message, TextBlock
+from wing.session.session import serialize_message
 from wing.store.models import SessionUsage, TagMeta
 
 # 固定时间锚点：naive 本地（无偏移），微秒非零——生产 datetime.now() 的真实形态。
@@ -93,9 +131,25 @@ _TAGGED_ISO = "2026-01-02T04:00:00.000001"
 _TURN_END_ISO = "2026-01-02T05:06:07.123456"
 _SESSION = "20260102-030405-a1b2c3d4"
 _LEGACY_SESSION = "20251231-235959-ffffffff"
+#: 另一个会话的 id（跨会话来源、父会话）：`origin_session_id` 指**发送方**会话。
+_OTHER_SESSION = "20260101-000000-00000000"
 _REQUEST = "req-contract-0001"
 _ASIDE_REQUEST = "req-contract-aside-1"
 _CLIENT = "contract-client"
+_TOOL_CALL_ID = "tc-contract-1"
+#: 64 位小写 hex（`MediaRef.id` 是内容的 sha256）。值本身只要跨机器确定。
+_MEDIA_ID = "5f2a" * 16
+
+
+def _node_uuid(n: int) -> str:
+    """固定链节点 uuid（`ChainNode` 的 uuid 默认是 None / uuid4，不钉住字节就会漂）。"""
+    return f"c0de{n:028x}"
+
+
+#: `tool_call_result.tool_media` 与快照 `pending_user_messages[].media` 的图片引用。
+_MEDIA = MediaRef(
+    id=_MEDIA_ID, mime="image/png", bytes=4096, width=640, height=480, name="shot.png"
+)
 
 API_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_list_wire.json"
 ASIDE_FIXTURE = (
@@ -140,7 +194,7 @@ def _active_info() -> SessionInfo:
         created_at=_CREATED,
         template_name="default",
         workspace="/tmp/contract-ws",
-        parent_session_id="20260101-000000-00000000",
+        parent_session_id=_OTHER_SESSION,
         last_interaction=_INTERACTED_ISO,
         last_turn_end=_INTERACTED_ISO,
         last_turn_subtype="success",
@@ -311,6 +365,22 @@ def session_info_payloads() -> dict[str, str]:
     }
 
 
+def _ask_questions() -> list[dict]:
+    """一次提问的 `questions` 载荷（`ask` 与 `ask_settled` 是同一轮次的两条记录）。"""
+    return [
+        AskQuestion(
+            id="q1",
+            header="Confirm",
+            question="Proceed with the risky command?",
+            multi_select=False,
+            options=[
+                AskOption(label="yes"),
+                AskOption(label="no", description="abort the command"),
+            ],
+        ).to_wire()
+    ]
+
+
 def event_frames() -> list[str]:
     """WS 下行帧：事件走 wire_dump，列表帧走真实 SessionListWatch 的编码路径。"""
     events = [
@@ -331,7 +401,7 @@ def event_frames() -> list[str]:
             session_id=_SESSION,
         ),
         TurnResultEvent(
-            uuid="c0de0000000000000000000000000001",
+            uuid=_node_uuid(1),
             subtype="success",
             is_error=False,
             result="done",
@@ -344,19 +414,9 @@ def event_frames() -> list[str]:
             session_id=_SESSION,
         ),
         AskEvent(
-            tool_call_id="tc-contract-1",
-            questions=[
-                AskQuestion(
-                    id="q1",
-                    header="Confirm",
-                    question="Proceed with the risky command?",
-                    multi_select=False,
-                    options=[
-                        AskOption(label="yes"),
-                        AskOption(label="no", description="abort the command"),
-                    ],
-                ).to_wire()
-            ],
+            uuid=_node_uuid(2),
+            tool_call_id=_TOOL_CALL_ID,
+            questions=_ask_questions(),
             created_at=_CREATED,
             request_id=_REQUEST,
             session_id=_SESSION,
@@ -367,8 +427,10 @@ def event_frames() -> list[str]:
             provider_name="qoder",
             model_display_name="Qwen4-Max",
             thinking=True,
+            reasoning_effort="high",
             yolo=False,
             title="contract session",
+            agent="default",
             created_at=_CREATED,
             request_id=_REQUEST,
             session_id=_SESSION,
@@ -379,6 +441,25 @@ def event_frames() -> list[str]:
             message="gateway-level failure",
             created_at=_CREATED,
             request_id=_REQUEST,
+        ),
+        # 「输入被拒」的错误（`gateway/routes/ws.py` 的 `InvalidInputError` 分支）：
+        # 400 + `error_code`。走 `send_ws_error` 直接下发（不经事件链），所以没有 uuid。
+        ErrorEvent(
+            status_code=400,
+            message="feedback waiter is not active",
+            error_code="feedback_waiter_inactive",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        # agent 兜底错误（`AgentEventSink.error()`）：落链后广播，所以带节点 uuid。
+        ErrorEvent(
+            uuid=_node_uuid(3),
+            status_code=500,
+            message="agent turn failed",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
         ),
     ]
     frames = [json.dumps(wire_dump(event)) for event in events]
@@ -391,7 +472,394 @@ def event_frames() -> list[str]:
     frames.extend(payload for _, payload in sent)
     # 旁路（`/btw`）四帧：与 Rust 镜像同一批落（见 `aside_frames` 的说明）。
     frames.extend(aside_frames())
+    # 其余 25 个可广播事件类型：门禁覆盖面本身由下面那条穷尽性断言钉住。
+    frames.extend(remaining_event_frames())
     return frames
+
+
+def remaining_event_frames() -> list[str]:
+    """其余 25 个可广播事件类型的帧——门禁覆盖 10/35 → 35/35。
+
+    与 `aside_frames()` 同一纪律：每帧走生产表达式 `json.dumps(wire_dump(event))`、
+    字段取**非默认值**（全默认样本挡不住「Python 改名 → Rust 静默回默认」）、时间 /
+    uuid / request_id 用固定字面量（freshness 门禁逐字节比对）。加上 `event_frames()`
+    里既有的 6 条，`EVENT_TYPES` 里的**全部**可广播类型都在 fixture 里有一帧，
+    `test_every_broadcast_event_type_has_a_fixture_frame` 双向钉住这件事（新增事件
+    类型不补帧 → 红；类型被删而帧还留着 → 同样红）。
+
+    这里不放「活网关抓的帧」：`sync_session` 线上实测 1–2 MB，塞进来会把 fixture 从
+    几 KB 变成 MB 级、也破坏字节确定性；键集门禁与样本大小无关，样本是构造值。
+
+    带 `uuid` 的帧是**落链事件**（`persist=True`）：网关先 `append_event` 再广播，
+    那次 append 就是节点 uuid 的铸造点（瞬时事件没有）。Rust 侧不消费节点身份，
+    所以这些 `uuid` 在 `crates/wing/tests/wire_contract.rs` 的 `unconsumed_keys()`
+    里是写下来的决定。
+    """
+    events = [
+        # ---- base ----
+        # transport ack：只有事件元数据（无 session 载荷）。
+        DeliveredEvent(created_at=_CREATED, request_id=_REQUEST, session_id=_SESSION),
+        # ---- react ----
+        ReasoningEvent(
+            content="looking at the fixture",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        ToolCallEvent(
+            tool_name="Bash",
+            tool_args={"command": "ls -la", "timeout": 120},
+            tool_call_id=_TOOL_CALL_ID,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        ToolCallStreamEvent(
+            tool_call_id=_TOOL_CALL_ID,
+            tool_name="Bash",
+            args_fragment='{"command": "ls',
+            is_final=True,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        ToolExecutionTimingEvent(
+            tool_call_id=_TOOL_CALL_ID,
+            timing=ToolExecutionTiming(
+                elapsed_ms=1200, running=False, timeout_secs=120.0
+            ),
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        ToolCallResultEvent(
+            tool_name="Bash",
+            tool_args={"command": "ls -la"},
+            tool_call_id=_TOOL_CALL_ID,
+            tool_result="total 0\n",
+            tool_success=True,
+            model="qwen4-max",
+            tool_media=[_MEDIA.model_dump(mode="json")],
+            duration_ms=1200,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        LLMCallMetricsEvent(
+            model="qwen4-max",
+            provider="qoder",
+            prompt_tokens=1200,
+            completion_tokens=340,
+            cached_tokens=900,
+            first_chunk_rt_ms=120.5,
+            tokens_per_sec=33.5,
+            stop_reason="tool_use",
+            duration_ms=1234,
+            cache_expected_tokens=1000,
+            cache_verdict="hit",
+            cache_diverged="skills:pdf-tools",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        # 一次 ask 轮次的收场记录（与上面 `ask` 帧同 tool_call_id / 同 questions）。
+        AskSettledEvent(
+            uuid=_node_uuid(0x16),
+            tool_call_id=_TOOL_CALL_ID,
+            questions=_ask_questions(),
+            state="answered",
+            answer="yes",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        DoneEvent(
+            uuid=_node_uuid(0x14),
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        TurnStartedEvent(
+            uuid=_node_uuid(0x13),
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        UserMessageAcceptedEvent(
+            uuid=_node_uuid(0x15),
+            content="hello from the gateway",
+            origin_request_id=_REQUEST,
+            sender="user",
+            origin_session_id=_OTHER_SESSION,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        UserMessageQueuedEvent(
+            origin_request_id=_REQUEST,
+            content="queued while the turn runs",
+            media=[_MEDIA],
+            sender="agent",
+            origin_session_id=_OTHER_SESSION,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        UserMessageCommittedEvent(
+            message_uuid=_node_uuid(0x20),
+            ts=_CREATED_ISO,
+            origin_request_ids=[_REQUEST],
+            content="hello from the gateway",
+            media=[_MEDIA],
+            sender="user",
+            origin_session_id=_OTHER_SESSION,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        UserMessagesDroppedEvent(
+            origin_request_ids=[_REQUEST],
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        DiffContentEvent(
+            uuid=_node_uuid(0x17),
+            path="a.py",
+            old_text="old line\n",
+            new_text="new line\n",
+            old_start_line=10,
+            new_start_line=10,
+            tool_call_id=_TOOL_CALL_ID,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        AssistantTurnEvent(
+            uuid=_node_uuid(0x21),
+            content_blocks=[
+                {"type": "thinking", "thinking": "weighing the options"},
+                {"type": "text", "text": "hello from the gateway"},
+                {
+                    "type": "tool_use",
+                    "id": _TOOL_CALL_ID,
+                    "name": "Bash",
+                    "input": {"command": "ls -la"},
+                },
+            ],
+            ts=_CREATED_ISO,
+            model="qwen4-max",
+            stop_reason="tool_use",
+            usage={"input_tokens": 1200, "output_tokens": 340},
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        ToolResultTurnEvent(
+            uuid=_node_uuid(0x22),
+            tool_use_id=_TOOL_CALL_ID,
+            tool_name="Bash",
+            content="permission denied",
+            is_error=True,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        # ---- state_change ----
+        # 订阅快照（turn 在飞、全字段非 null）与主动历史刷新（空闲、无在飞投影）
+        # 共用 `_SessionSnapshot` 投影，两帧是同一形状的两半真实分布。
+        SyncSessionEvent(
+            session_id=_SESSION,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            messages=[
+                serialize_message(
+                    Message(
+                        role="user",
+                        content="hello from the fixture",
+                        uuid=_node_uuid(0x10),
+                    )
+                )
+            ],
+            # 未提交 assistant 投影走同一个 `serialize_message`——`uncommitted_message()`
+            # 从不给这条 Message 赋 uuid，所以真帧是嵌套的 `"uuid": null`。
+            uncommitted=serialize_message(
+                Message(
+                    role="assistant",
+                    content_blocks=[TextBlock(text="partial answer")],
+                )
+            ),
+            uncommitted_tools=[
+                {
+                    "tool_call_id": _TOOL_CALL_ID,
+                    "tool_name": "Bash",
+                    "args_fragment": '{"command":',
+                }
+            ],
+            # 活跃链上的事实事件节点（`get_active_events` 的投影 = wire_dump）。
+            events=[
+                wire_dump(
+                    DiffContentEvent(
+                        uuid=_node_uuid(0x1A),
+                        path="a.py",
+                        old_text="old line\n",
+                        new_text="new line\n",
+                        old_start_line=10,
+                        new_start_line=10,
+                        tool_call_id=_TOOL_CALL_ID,
+                        created_at=_CREATED,
+                        request_id=_REQUEST,
+                        session_id=_SESSION,
+                    )
+                )
+            ],
+            pending_user_messages=[
+                PendingUserMessage(
+                    origin_request_id=_REQUEST,
+                    content="queued while the turn runs",
+                    media=[_MEDIA],
+                    sender="user",
+                    origin_session_id=_SESSION,
+                )
+            ],
+            status="working",
+            turn_started_at=_CREATED_ISO,
+            tool_execution_timings={
+                _TOOL_CALL_ID: ToolExecutionTiming(
+                    elapsed_ms=1200, running=False, timeout_secs=120.0
+                )
+            },
+            agent=_agent_info(),
+            name="contract session",
+            draft="half-typed draft",
+            usage=SessionUsage(
+                user_messages=3,
+                human_messages=2,
+                llm_calls=4,
+                tool_calls=5,
+                turns=2,
+                prompt_tokens=1200,
+                completion_tokens=340,
+                cached_tokens=900,
+                llm_time_ms=5600,
+                tool_time_ms=780,
+            ),
+        ),
+        SessionHistoryRefreshedEvent(
+            session_id=_SESSION,
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            messages=[
+                serialize_message(
+                    Message(
+                        role="assistant",
+                        content_blocks=[TextBlock(text="done")],
+                        uuid=_node_uuid(0x12),
+                    )
+                )
+            ],
+            uncommitted=None,
+            uncommitted_tools=[],
+            events=[],
+            pending_user_messages=[],
+            status="idle",
+            turn_started_at=None,
+            tool_execution_timings={},
+            agent=_agent_info(),
+            name="contract session",
+            draft=None,
+            usage=SessionUsage(
+                user_messages=1,
+                human_messages=1,
+                llm_calls=1,
+                tool_calls=0,
+                turns=1,
+                prompt_tokens=300,
+                completion_tokens=40,
+                cached_tokens=200,
+                llm_time_ms=1200,
+                tool_time_ms=0,
+            ),
+        ),
+        InterruptedEvent(
+            uuid=_node_uuid(0x18),
+            dropped_request_ids=[_REQUEST],
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        CompactDoneEvent(
+            uuid=_node_uuid(0x19),
+            original_tokens=400000,
+            compressed_tokens=12000,
+            model="qwen4-max",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        SettingsChangedEvent(
+            changed=["gateway.port", "providers.qoder.models"],
+            restart_required=["gateway.port"],
+            setup_mode_exited=True,
+            fingerprint="fp-contract-1",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        SessionInitEvent(
+            uuid=_node_uuid(0x23),
+            tools=["Bash", "Read", "Edit"],
+            model="qwen4-max",
+            permission_mode="bypassPermissions",
+            cwd="/tmp/contract-ws",
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        # ---- query_response ----
+        ContextStatsEvent(
+            message_count=12,
+            total_tokens=3456,
+            context_window_tokens=500000,
+            system_prompt_parts=["base", "append"],
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+        BranchTargetsEvent(
+            targets=[
+                BranchTargetInfo(
+                    uuid=_node_uuid(0x24),
+                    content="hello from the fixture",
+                    role="user",
+                ),
+                BranchTargetInfo(
+                    uuid=_node_uuid(0x25),
+                    content="another rewind point",
+                    role="assistant",
+                ),
+            ],
+            created_at=_CREATED,
+            request_id=_REQUEST,
+            session_id=_SESSION,
+        ),
+    ]
+    return [json.dumps(wire_dump(event)) for event in events]
+
+
+def _agent_info() -> AgentInfo:
+    """全字段非 null 的 `AgentInfo`（快照的 `agent` 键）。"""
+    return AgentInfo(
+        model_name="qwen4-max",
+        model_id="qmodel_latest",
+        system_prompt="You are wing.",
+        tools=["Bash", "Read", "Edit"],
+        skills=["pdf-tools"],
+        rules=["AGENTS.md"],
+        workspace="/tmp/contract-ws",
+        provider_name="qoder",
+        model_display_name="Qwen4-Max",
+    )
 
 
 def aside_frames() -> list[str]:
@@ -765,6 +1233,35 @@ def test_event_frames_carry_non_null_naive_created_at() -> None:
         assert frame["created_at"] == _CREATED_ISO
     error = next(frame for frame in frames if frame["type"] == "error")
     assert "session_id" not in error, "全局事件不带 session_id 键（顶层 null 被剥除）"
+
+
+#: 网关唯一不下发的事件类型：`gateway/server.py:606` 的 `_on_event` 直接 `return`
+#: （进程内的 stop-reason 信号，随 usage 帧走，永不上线）。
+_NEVER_BROADCAST: frozenset[str] = frozenset({"llm_call_finished"})
+#: 连接作用域的列表更新：不在 `EVENT_TYPES` 里（无事件元数据、无 session 归属）。
+_LIST_FRAME_TYPES: frozenset[str] = frozenset(
+    {"session_list_changed", "session_list_reset"}
+)
+
+
+def test_every_broadcast_event_type_has_a_fixture_frame() -> None:
+    """门禁的覆盖面本身是门禁：fixture 的 type 集合与可广播事件类型集合互相包含。
+
+    双向写——`broadcast ⊆ fixture` 挡住「新增事件类型不补帧」，`fixture ⊆ broadcast
+    ∪ 列表帧` 挡住「事件类型删了帧还留着」（陈旧帧会让往返断言守着一个网关不再发的
+    形状）。这是本门禁不会因为「下次只补了一半」而悄悄变窄的那一半。
+    """
+    fixture_types = {
+        json.loads(line)["type"] for line in EVENTS_FIXTURE.read_text().splitlines()
+    }
+    broadcast = set(EVENT_TYPES) - _NEVER_BROADCAST
+    missing = broadcast - fixture_types
+    assert not missing, (
+        f"这些可广播事件类型没有契约帧：{sorted(missing)}——"
+        "在 event_frames() / remaining_event_frames() 里补一帧真实序列化并重新生成"
+    )
+    stale = fixture_types - broadcast - _LIST_FRAME_TYPES
+    assert not stale, f"fixture 里有网关不再广播的事件类型：{sorted(stale)}"
 
 
 if __name__ == "__main__":

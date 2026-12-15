@@ -35,6 +35,7 @@ from wing.provider.transport import (
     open_stream,
     parse_json_event,
     parse_sse_stream,
+    payload_error_snippet,
 )
 from wing.schema import (
     CachePart,
@@ -290,18 +291,32 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         elapsed = time.monotonic() - t0
         log.info("[DONE] openai_compat sync call")
 
-        choice = data["choices"][0]
-        message = choice["message"]
-        tool_calls = [
-            ToolCall(
-                id=tc["id"],
-                name=tc["function"]["name"],
-                arguments=args,
-                arguments_error=args_error,
+        choices = data.get("choices") or []
+        # 空 choices / 缺 message 折成空响应——与 Anthropic 侧 `content: []` 同判据。
+        # 不抛：这类响应本来就没有内容可交付，而抛异常会被 `with_retry(retry_on=None)`
+        # 当成抖动重投 10 次（压缩一次 40 万 token 起）。但错误体会被整条丢掉，留一行
+        # 带 request_id 的日志当现场。
+        choice = choices[0] if choices else {}
+        message = choice.get("message") or {}
+        if not message:
+            log.warning(
+                f"openai_compat response carries no message "
+                f"(request_id={request_id}, choices={len(choices)}, "
+                f"keys={sorted(data)}){payload_error_snippet(data)}"
             )
-            for tc in (message.get("tool_calls") or [])
-            for args, args_error in [parse_tool_args(tc["function"]["arguments"])]
-        ]
+        # 缺字段 / 显式 null 折成空串与空对象，不在解析里抛（与流式路径同一条判据）。
+        tool_calls: list[ToolCall] = []
+        for tc in message.get("tool_calls") or []:
+            function = tc.get("function") or {}
+            args, args_error = parse_tool_args(function.get("arguments") or "")
+            tool_calls.append(
+                ToolCall(
+                    id=tc.get("id") or "",
+                    name=function.get("name") or "",
+                    arguments=args,
+                    arguments_error=args_error,
+                )
+            )
 
         prompt_tokens, completion_tokens, cached_tokens = _usage_of(
             data.get("usage") or {}

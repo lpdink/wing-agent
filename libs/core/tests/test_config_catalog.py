@@ -454,6 +454,7 @@ def test_images_defaults_are_pinned() -> None:
     ``max_images`` 默认 -1 = 关闭计数驱逐。"""
     catalog = build_catalog()
     assert _by_path(catalog, "images.max_bytes").default == 4_718_592
+    assert _by_path(catalog, "images.max_edge").default == 8000
     assert _by_path(catalog, "images.max_images").default == -1
     assert _by_path(catalog, "images.count_quantum").default == 8
     assert _by_path(catalog, "images.request_budget_bytes").default == 37_748_736
@@ -464,7 +465,7 @@ def test_declared_field_scale_is_pinned() -> None:
     """规模断言：声明字段总数固定（增删一个 ``S(...)`` 字段必须同步这里与
     ``test_config_spec.py::test_field_count_is_sane``）；路径不重复。"""
     declared = _declared(build_catalog())
-    assert len(declared) == 91
+    assert len(declared) == 92
     paths = [node.path for node in declared]
     assert len(set(paths)) == len(paths)
 

@@ -9,9 +9,15 @@
 //!   task's real error (`Space limit exceeded: Message too long: … > 16777216`)
 //!   went nowhere.
 //!
+//! Plus the HTTP arm of the hybrid wait: the initial status probe and the 1 Hz
+//! safety net both ask the lightweight `/api/session/status` (never the
+//! 45-field `/api/session/info` snapshot), and an idle exit reports the last
+//! closed turn's verdict (`last_turn_subtype` / `last_turn_end`).
+//!
 //! These tests drive the real binary against a minimal in-process HTTP + WS
 //! server: one stream dies with an oversized frame (exactly what a >16 MiB
-//! `sync_session` payload does), the other delivers a normal `TurnResult`.
+//! `sync_session` payload does), another delivers a normal `TurnResult`, and the
+//! rest are decided on the HTTP side.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,14 +59,6 @@ enum Scenario {
     OversizedFrame,
     /// Deliver a normal turn completion.
     TurnResult,
-    /// The very first status probe already answers `idle`: `wing wait` ends off
-    /// its initial check and never waits for a WS outcome.
-    IdleAtStart,
-    /// `working` on the first probe, `idle` from the second one on: the wait is
-    /// completed by the 1 Hz safety net alone (no WS outcome is ever sent).
-    PollFindsIdle,
-    /// The status endpoint answers 404 — what a gateway that predates it does.
-    StatusNotFound,
     /// The session is already `idle` and its last closed turn failed:
     /// `/api/session/status` carries `last_turn_subtype: error_during_execution`.
     AlreadyIdleError,
@@ -69,8 +67,15 @@ enum Scenario {
     /// `working` at the initial check, `idle` + an error verdict afterwards — the
     /// 1 Hz poll exit is the only path that can finish this wait (no WS frame).
     PollToIdleError,
+    /// `working` on the first probe, `idle` from the second one on — the wait is
+    /// completed by the 1 Hz safety net alone (no WS outcome is ever sent).
+    PollFindsIdle,
     /// Stays `working` forever with no WS frame: the wait must time out.
     NeverFinishes,
+    /// The status probe answers 404 — what a gateway that predates the endpoint
+    /// does, and what a session that is not in memory looks like: the wait's
+    /// unknown-session error exit.
+    StatusNotFound,
     /// `working` on the first probe, then every later probe hangs for
     /// [`SLOW_HTTP`] before answering — the wait's own deadline has to end it.
     SlowStatus,
@@ -102,15 +107,6 @@ enum Scenario {
 }
 
 impl Scenario {
-    /// Only these scenarios deliver a WS frame; the rest are decided on the
-    /// HTTP side (`wing wait` may close the socket without ever reading a frame).
-    fn sends_ws_frame(self) -> bool {
-        matches!(
-            self,
-            Scenario::OversizedFrame | Scenario::TurnResult | Scenario::AskWhileWorking
-        )
-    }
-
     /// `waiting` on the status probe: the wait ends on it without a WS frame,
     /// and asks once for the snapshot that names the question.
     fn blocked_on_ask(self) -> bool {
@@ -166,6 +162,42 @@ struct WaitGateway {
     backfill_subscribed: Notify,
 }
 
+/// The tail `/api/session/status` carries for a closed turn.
+fn closed_turn(subtype: &str) -> String {
+    format!(r#","last_turn_end":"{IDLE_TURN_END}","last_turn_subtype":"{subtype}""#)
+}
+
+/// The tail for a session that is still working (never closed a turn).
+const OPEN_TURN: &str = r#","last_turn_end":null,"last_turn_subtype":null"#;
+
+/// `/api/session/status` stub: `working` while a WS outcome is still pending, or
+/// `idle` with the last closed turn's `last_turn_subtype` / `last_turn_end`.
+fn session_status_payload(scenario: Scenario, call: usize) -> String {
+    let (status, last_turn) = match scenario {
+        Scenario::AlreadyIdleError => ("idle", closed_turn("error_during_execution")),
+        Scenario::AlreadyIdleSuccess => ("idle", closed_turn("success")),
+        // First check sees the session working; the poll sees it closed.
+        Scenario::PollToIdleError if call > 1 => ("idle", closed_turn("error_during_execution")),
+        // `last_turn_*` stays null: this fake session never closed a turn.
+        Scenario::PollFindsIdle if call > 1 => ("idle", OPEN_TURN.to_string()),
+        Scenario::IdleThenSlowGet if call > 1 => ("idle", OPEN_TURN.to_string()),
+        // The session is blocked on an ask (`waiting`, not `idle`): nothing
+        // closed a turn, so `last_turn_*` stays null here too.
+        Scenario::PollFindsWaiting if call > 1 => ("waiting", OPEN_TURN.to_string()),
+        scenario if scenario.blocked_on_ask() => ("waiting", OPEN_TURN.to_string()),
+        _ => ("working", OPEN_TURN.to_string()),
+    };
+    format!(r#"{{"session_id":"{SESSION_ID}","status":"{status}"{last_turn}}}"#)
+}
+
+/// `/api/session/get` stub: the idle exits call it to pick a best-effort
+/// `result` (the last assistant message with text).
+fn session_get_payload() -> String {
+    format!(
+        r#"{{"session_id":"{SESSION_ID}","name":null,"template_name":null,"workspace":null,"status":"idle","messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":"the last closed turn"}}],"agent":null}}"#
+    )
+}
+
 /// `?session_id=<id>` on the probe — the client must name the session it asks about.
 fn assert_session_id_query(head: &str) {
     let (_, query) = request_target(head).split_once('?').unwrap_or_default();
@@ -186,41 +218,6 @@ fn assert_light_probes_only(gateway: &WaitGateway) {
         0,
         "`wing wait` must not poll /api/session/info (the full snapshot)"
     );
-}
-
-/// The closed-turn tail `/api/session/status` carries: both fields or neither.
-fn closed_turn(subtype: &str) -> (String, String) {
-    (format!("\"{IDLE_TURN_END}\""), format!("\"{subtype}\""))
-}
-
-/// `/api/session/status` stub: `working` while a WS outcome is still pending, or
-/// `idle` with the last closed turn's `last_turn_subtype` / `last_turn_end`.
-fn status_payload(scenario: Scenario, first_call: bool) -> String {
-    let (status, last_turn) = match scenario {
-        Scenario::IdleAtStart => ("idle", None),
-        Scenario::PollFindsIdle if !first_call => ("idle", None),
-        Scenario::AlreadyIdleError => ("idle", Some("error_during_execution")),
-        Scenario::AlreadyIdleSuccess => ("idle", Some("success")),
-        // First check sees the session working; the poll sees it closed.
-        Scenario::PollToIdleError if !first_call => ("idle", Some("error_during_execution")),
-        Scenario::IdleThenSlowGet if !first_call => ("idle", None),
-        Scenario::PollFindsWaiting if !first_call => ("waiting", None),
-        scenario if scenario.blocked_on_ask() => ("waiting", None),
-        _ => ("working", None),
-    };
-    let (last_turn_end, last_turn_subtype) =
-        last_turn.map_or(("null".to_owned(), "null".to_owned()), closed_turn);
-    format!(
-        r#"{{"session_id":"{SESSION_ID}","status":"{status}","last_turn_end":{last_turn_end},"last_turn_subtype":{last_turn_subtype}}}"#
-    )
-}
-
-/// `/api/session/get` stub: the idle exits call it to pick a best-effort
-/// `result` (the last assistant message with text).
-fn session_get_payload() -> String {
-    format!(
-        r#"{{"session_id":"{SESSION_ID}","name":null,"template_name":null,"workspace":null,"status":"idle","messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":"the last closed turn"}}],"agent":null}}"#
-    )
 }
 
 /// `common::e2e::send_json` 固定回 200；这里要带状态行（`StatusNotFound` 的 404）。
@@ -244,14 +241,14 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
             return;
         }
 
-        // 状态行 + body：`Scenario::StatusNotFound` 要一次真实的 404（不在内存的会话）。
+        // 状态行 + body：`StatusNotFound` 要一次真实的 404（不在内存的会话）。
         // 只有回填的裸订阅会把它置真（下面两处要据此通知 / 发快照）。
         let mut backfill_subscribe = false;
         let (status, payload): (&str, String) = match path {
             "/api/health" => (
                 "200 OK",
                 r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#
-                    .to_owned(),
+                    .to_string(),
             ),
             "/api/session/subscribe" => {
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -281,7 +278,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 if gateway.scenario.may_backfill() && request.get("kinds").is_none() {
                     backfill_subscribe = true;
                     gateway.backfill_subscribes.fetch_add(1, Ordering::Relaxed);
-                    ("200 OK", "{}".to_owned())
+                    ("200 OK", "{}".to_string())
                 } else {
                     assert_eq!(request["replay"], false, "wait must not replay: {request}");
                     assert_eq!(
@@ -289,7 +286,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                         serde_json::json!(["turn_result", "ask"]),
                         "wait must narrow the live stream to turn_result + ask: {request}"
                     );
-                    ("200 OK", "{}".to_owned())
+                    ("200 OK", "{}".to_string())
                 }
             }
             "/api/session/status" => {
@@ -298,18 +295,20 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                     "the status probe arrived before the subscription response"
                 );
                 assert_session_id_query(&head);
+                let calls = gateway.status_calls.fetch_add(1, Ordering::Relaxed) + 1;
                 if matches!(gateway.scenario, Scenario::StatusNotFound) {
                     // What a gateway that predates the endpoint answers.
-                    gateway.status_calls.fetch_add(1, Ordering::Relaxed);
-                    ("404 Not Found", r#"{"detail":"Not Found"}"#.to_owned())
+                    (
+                        "404 Not Found",
+                        r#"{"detail":"session not found"}"#.to_string(),
+                    )
                 } else {
-                    let first_call = gateway.status_calls.fetch_add(1, Ordering::Relaxed) == 0;
-                    if matches!(gateway.scenario, Scenario::SlowStatus) && !first_call {
+                    if matches!(gateway.scenario, Scenario::SlowStatus) && calls > 1 {
                         // One hanging probe: `wing wait --timeout 2` used to sit
                         // here until the client's own 60 s request timeout.
                         tokio::time::sleep(SLOW_HTTP).await;
                     }
-                    ("200 OK", status_payload(gateway.scenario, first_call))
+                    ("200 OK", session_status_payload(gateway.scenario, calls))
                 }
             }
             // Served on purpose: if `wing wait` ever regresses to the full
@@ -317,10 +316,11 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
             // the run parking until the timeout.
             "/api/session/info" => {
                 gateway.info_calls.fetch_add(1, Ordering::Relaxed);
-                ("200 OK", r#"{"model":"test","api_url":"http://x","tools":[],"total_tokens":0,"context_window_tokens":1,"thinking":false,"reasoning_effort":null,"yolo":false,"session_name":null,"status":"working","context_stats":{"message_count":0,"total_tokens":0}}"#.to_owned())
+                (
+                    "200 OK",
+                    r#"{"model":"test","api_url":"http://x","tools":[],"total_tokens":0,"context_window_tokens":1,"thinking":false,"reasoning_effort":null,"yolo":false,"session_name":null,"status":"working","context_stats":{"message_count":0,"total_tokens":0}}"#.to_string(),
+                )
             }
-            // The idle exits read the last assistant message off the session
-            // history for their best-effort `result`.
             "/api/session/get" => {
                 assert_session_id_query(&head);
                 gateway.get_calls.fetch_add(1, Ordering::Relaxed);
@@ -331,7 +331,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 }
                 ("200 OK", session_get_payload())
             }
-            _ => ("200 OK", "{}".to_owned()),
+            _ => ("200 OK", "{}".to_string()),
         };
         if send_response(&mut stream, status, &payload).await.is_err() {
             return;
@@ -362,18 +362,31 @@ async fn drive_ws(mut ws: WebSocketStream<TcpStream>, gateway: Arc<WaitGateway>)
 
     // Everything else is decided on the HTTP side: send no frame, let the socket
     // close when `wing wait` exits (`wait_for_ws_disconnect` ends on EOF).
-    if gateway.scenario.sends_ws_frame() {
-        let frame = match gateway.scenario {
-            Scenario::OversizedFrame => "x".repeat(FRAME_LIMIT + 1),
-            Scenario::TurnResult => format!(
-                r#"{{"type":"turn_result","subtype":"success","is_error":false,"result":"all good","num_turns":1,"duration_ms":12,"session_id":"{SESSION_ID}","created_at":"2026-01-01T00:00:00+00:00","request_id":"r"}}"#
-            ),
-            // The `ask` frame the subscription's `kinds` list lets through: the
-            // live event a session blocked on a question sends instead of a
-            // turn result.
-            Scenario::AskWhileWorking => ask_event_json("call_ask"),
-            _ => unreachable!("only the frame scenarios reach this"),
-        };
+    let frame = match gateway.scenario {
+        Scenario::OversizedFrame => Some("x".repeat(FRAME_LIMIT + 1)),
+        Scenario::TurnResult => Some(format!(
+            r#"{{"type":"turn_result","subtype":"success","is_error":false,"result":"all good","num_turns":1,"duration_ms":12,"session_id":"{SESSION_ID}","created_at":"2026-01-01T00:00:00+00:00","request_id":"r"}}"#
+        )),
+        // The `ask` frame the subscription's `kinds` list lets through: the
+        // live event a session blocked on a question sends instead of a turn
+        // result.
+        Scenario::AskWhileWorking => Some(ask_event_json("call_ask")),
+        // No frame of its own: the HTTP status probe decides these. The
+        // `waiting` ones may still get the backfill's snapshot below.
+        Scenario::AlreadyIdleError
+        | Scenario::AlreadyIdleSuccess
+        | Scenario::PollToIdleError
+        | Scenario::PollFindsIdle
+        | Scenario::NeverFinishes
+        | Scenario::StatusNotFound
+        | Scenario::SlowStatus
+        | Scenario::IdleThenSlowGet
+        | Scenario::WaitingStatus
+        | Scenario::WaitingThenSnapshot
+        | Scenario::WaitingThenSettledSnapshot
+        | Scenario::PollFindsWaiting => None,
+    };
+    if let Some(frame) = frame {
         let _ = ws.send(Message::Text(frame.into())).await;
     }
     // The rare path: the wait saw `waiting` on the status probe and asks once
@@ -540,131 +553,8 @@ async fn wait_succeeds_when_turn_result_arrives() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A gateway that predates `/api/session/status` answers 404. The initial check
-/// reports it as that session's failure and the process exits — it must not fall
-/// back to `/api/session/info` and it must not spin on the 1 Hz poll.
-#[tokio::test]
-async fn wait_fails_fast_when_the_gateway_lacks_the_status_endpoint() {
-    let (home, _port, gateway) = start_gateway(Scenario::StatusNotFound, "wait-no-status").await;
-
-    let child = wing_command(&["wait", SESSION_ID, "--timeout", "300", "--json"], &home)
-        .spawn()
-        .unwrap();
-
-    // A 300 s timeout would mean "polled a 404 until the deadline".
-    let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
-        .await
-        .expect("`wing wait` must give up as soon as the probe answers 404")
-        .unwrap();
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    assert!(
-        !output.status.success(),
-        "a 404 probe is a failed wait, got {:?}\nstdout: {stdout}",
-        output.status
-    );
-    let response: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    let result_json = &response["results"][0];
-    assert_eq!(result_json["status"], "unknown", "{stdout}");
-    assert_eq!(result_json["subtype"], "error", "{stdout}");
-    assert_eq!(result_json["is_error"], true, "{stdout}");
-    assert!(
-        result_json.get("last_turn_end").is_none(),
-        "the error exit has no closing timestamp: {stdout}"
-    );
-    let result = result_json["result"].as_str().unwrap();
-    assert!(
-        result.contains("failed to get session status"),
-        "the failure must name what was probed: {result}"
-    );
-    assert!(
-        result.contains("404"),
-        "the failure must carry the status code: {result}"
-    );
-    assert_eq!(
-        gateway.status_calls.load(Ordering::Relaxed),
-        1,
-        "the initial check fails the session once — there is no retry loop"
-    );
-    assert_eq!(gateway.info_calls.load(Ordering::Relaxed), 0);
-
-    let _ = std::fs::remove_dir_all(&home);
-}
-
-/// The 1 Hz safety net alone finishes the wait: `working` at the initial check,
-/// `idle` from the next probe on, and no WS outcome is ever delivered. This is
-/// the starvation protection the cadence exists for.
-#[tokio::test]
-async fn wait_is_completed_by_the_polling_safety_net() {
-    let (home, _port, gateway) = start_gateway(Scenario::PollFindsIdle, "wait-poll-idle").await;
-
-    let child = wing_command(&["wait", SESSION_ID, "--timeout", "30", "--json"], &home)
-        .spawn()
-        .unwrap();
-
-    let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
-        .await
-        .expect("the 1 Hz poll must complete the wait without a WS outcome")
-        .unwrap();
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    assert!(
-        output.status.success(),
-        "expected success, got {:?}\nstdout: {stdout}\nstderr: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let response: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(response["results"][0]["status"], "idle");
-    assert!(
-        gateway.status_calls.load(Ordering::Relaxed) >= 2,
-        "the poll has to see the transition (initial check + at least one tick)"
-    );
-    assert_light_probes_only(&gateway);
-
-    let _ = std::fs::remove_dir_all(&home);
-}
-
-/// Non-regression for the initial check: a session that is already `idle` on the
-/// very first probe ends the wait right there (no WS outcome, no polling), and
-/// that probe is the lightweight endpoint too.
-#[tokio::test]
-async fn wait_finishes_off_the_initial_status_probe() {
-    let (home, _port, gateway) = start_gateway(Scenario::IdleAtStart, "wait-idle-at-start").await;
-
-    let child = wing_command(&["wait", SESSION_ID, "--timeout", "30", "--json"], &home)
-        .spawn()
-        .unwrap();
-
-    let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
-        .await
-        .expect("`wing wait` must exit as soon as the session is already idle")
-        .unwrap();
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    assert!(
-        output.status.success(),
-        "expected success, got {:?}\nstdout: {stdout}\nstderr: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let response: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(response["results"][0]["session_id"], SESSION_ID);
-    assert_eq!(response["results"][0]["status"], "idle");
-    // The fake session never closed a turn: no `last_turn_subtype` to read, so
-    // the idle exit keeps the `success` it reported before the field existed.
-    assert_eq!(response["results"][0]["subtype"], "success");
-    assert_eq!(response["results"][0]["is_error"], false);
-    // The best-effort result comes off the session history (`/api/session/get`).
-    assert_eq!(response["results"][0]["result"], "the last closed turn");
-    assert_eq!(response["results"][0]["num_messages"], 2);
-    assert_light_probes_only(&gateway);
-
-    let _ = std::fs::remove_dir_all(&home);
-}
-
 /// Already-idle + last closed turn failed: the idle exit must read
-/// `last_turn_subtype` off the status probe instead of writing the `success`
+/// `last_turn_subtype` off `/api/session/status` instead of writing the `success`
 /// constant (subtype / is_error / exit code / `last_turn_end` — all four were
 /// red before the mirror carried the field, and the exit code was 0).
 ///
@@ -701,7 +591,6 @@ async fn already_idle_error_session_reports_the_real_outcome() {
     );
     // The best-effort result still comes from the session history.
     assert_eq!(result["result"], "the last closed turn", "{stdout}");
-    assert_light_probes_only(&gateway);
 
     // The human surface carries the same verdict + timestamp (the text renderer
     // is a separate code path from `--json`).
@@ -716,15 +605,18 @@ async fn already_idle_error_session_reports_the_real_outcome() {
         "text output must carry the closing timestamp: {text_out}"
     );
 
+    assert_light_probes_only(&gateway);
+
     let _ = std::fs::remove_dir_all(&home);
 }
 
 /// Non-regression for the other half: an already-idle session whose last closed
-/// turn succeeded still reports `success` and exits 0 (and echoes
-/// `last_turn_end` like every idle exit).
+/// turn succeeded reports `success` and exits 0, echoes `last_turn_end` like
+/// every idle exit, and ends the wait right off the initial status probe (no WS
+/// outcome, no polling).
 #[tokio::test]
 async fn already_idle_success_session_stays_a_success() {
-    let (home, _port, _gateway) =
+    let (home, _port, gateway) =
         start_gateway(Scenario::AlreadyIdleSuccess, "wait-idle-success").await;
 
     let (code, stdout, stderr) =
@@ -735,9 +627,15 @@ async fn already_idle_success_session_stays_a_success() {
     let result = &response["results"][0];
 
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(result["session_id"], SESSION_ID, "{stdout}");
+    assert_eq!(result["status"], "idle", "{stdout}");
     assert_eq!(result["subtype"], "success", "{stdout}");
     assert_eq!(result["is_error"], false, "{stdout}");
     assert_eq!(result["last_turn_end"], IDLE_TURN_END, "{stdout}");
+    // The best-effort result comes from the session history (`/api/session/get`).
+    assert_eq!(result["result"], "the last closed turn", "{stdout}");
+    assert_eq!(result["num_messages"], 2, "{stdout}");
+    assert_light_probes_only(&gateway);
 
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -748,8 +646,7 @@ async fn already_idle_success_session_stays_a_success() {
 /// wait — without this scenario the second copy of the idle logic had no test.
 #[tokio::test]
 async fn polled_idle_session_reports_the_real_outcome() {
-    let (home, _port, _gateway) =
-        start_gateway(Scenario::PollToIdleError, "wait-poll-verdict").await;
+    let (home, _port, gateway) = start_gateway(Scenario::PollToIdleError, "wait-poll-idle").await;
 
     let (code, stdout, stderr) =
         run_wing(&["wait", SESSION_ID, "--timeout", "10", "--json"], &home).await;
@@ -766,6 +663,47 @@ async fn polled_idle_session_reports_the_real_outcome() {
     assert_eq!(result["is_error"], true, "{stdout}");
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(result["last_turn_end"], IDLE_TURN_END, "{stdout}");
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 2,
+        "the poll has to see the transition (initial check + at least one tick)"
+    );
+    assert_light_probes_only(&gateway);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The 1 Hz safety net alone finishes the wait: `working` at the initial check,
+/// `idle` from the next probe on, and no WS outcome is ever delivered. This is
+/// the starvation protection the cadence exists for.
+///
+/// The fake session never closed a turn (`last_turn_*` stays null), so the idle
+/// exit falls back to `success` — the same answer the poll reported before the
+/// last-turn mirror existed.
+#[tokio::test]
+async fn wait_is_completed_by_the_polling_safety_net() {
+    let (home, _port, gateway) =
+        start_gateway(Scenario::PollFindsIdle, "wait-poll-finds-idle").await;
+
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "30", "--json"], &home).await;
+    assert_eq!(
+        code, 0,
+        "the 1 Hz poll must complete the wait without a WS outcome\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let response: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let result = &response["results"][0];
+    assert_eq!(result["status"], "idle", "{stdout}");
+    assert_eq!(result["subtype"], "success", "{stdout}");
+    assert_eq!(result["is_error"], false, "{stdout}");
+    assert!(
+        result.get("last_turn_end").is_none(),
+        "a session that never closed a turn has no last_turn_end: {stdout}"
+    );
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 2,
+        "the poll has to see the transition (initial check + at least one tick)"
+    );
+    assert_light_probes_only(&gateway);
 
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -774,7 +712,7 @@ async fn polled_idle_session_reports_the_real_outcome() {
 /// (the key is absent, not an explicit null: only the idle exits know one).
 #[tokio::test]
 async fn timeout_exit_carries_no_last_turn_end() {
-    let (home, _port, _gateway) = start_gateway(Scenario::NeverFinishes, "wait-timeout").await;
+    let (home, _port, gateway) = start_gateway(Scenario::NeverFinishes, "wait-timeout").await;
 
     let (code, stdout, stderr) =
         run_wing(&["wait", SESSION_ID, "--timeout", "1", "--json"], &home).await;
@@ -790,6 +728,55 @@ async fn timeout_exit_carries_no_last_turn_end() {
         result.get("last_turn_end").is_none(),
         "only the idle exits carry last_turn_end: {stdout}"
     );
+    assert_light_probes_only(&gateway);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The status probe answers 404 (a gateway that predates the endpoint, or a
+/// session that is not in memory). The initial check reports it as that
+/// session's failure — `status: unknown`, no `last_turn_end` — and the process
+/// exits: it must not fall back to `/api/session/info` and it must not spin on
+/// the 1 Hz poll.
+#[tokio::test]
+async fn wait_fails_fast_when_the_gateway_lacks_the_status_endpoint() {
+    let (home, _port, gateway) = start_gateway(Scenario::StatusNotFound, "wait-no-status").await;
+
+    // A 300 s timeout would mean "polled a 404 until the deadline": `run_wing`
+    // panics at 30 s instead.
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "300", "--json"], &home).await;
+    let response: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("wait --json must print one object: {e}\nstdout: {stdout}\nstderr: {stderr}")
+    });
+    let result = &response["results"][0];
+
+    assert_eq!(
+        code, 1,
+        "a 404 probe is a failed wait\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(result["status"], "unknown", "{stdout}");
+    assert_eq!(result["subtype"], "error", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert!(
+        result.get("last_turn_end").is_none(),
+        "the error exit has no closing timestamp: {stdout}"
+    );
+    let detail = result["result"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("failed to get session status"),
+        "the failure must name what was probed: {detail}"
+    );
+    assert!(
+        detail.contains("404"),
+        "the failure must carry the status code: {detail}"
+    );
+    assert_eq!(
+        gateway.status_calls.load(Ordering::Relaxed),
+        1,
+        "the initial check fails the session once — there is no retry loop"
+    );
+    assert_eq!(gateway.info_calls.load(Ordering::Relaxed), 0);
 
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -10,6 +10,9 @@ history、从不进工具文本——模型在请求期按引用"看到"图片�
   时直接拒绝，不 stat、不读字节、不写媒体——"拒绝不产生副作用"；
 - **失败一律 ``ToolError``**：错误文案回灌给模型（tool_success=false），面向
   "下一步怎么做"（换模型 / 转换格式 / 降采样），不是异常逃逸。
+
+单图两道闸门（字节 ``images.max_bytes`` + 长边 ``images.max_edge``）都在
+``media.write`` 之前——"拒绝不产生副作用"对它们同样成立。
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from wing.media import (
     image_dimensions,
     image_mime_label,
     is_apple_cgbi_png,
+    long_edge_phrase,
     media_id,
     sniff_image_mime,
 )
@@ -73,7 +77,10 @@ async def read_image(path: str, ctx: ToolContext) -> ToolOutput:
     if st.st_size == 0:
         raise ToolError(f"ReadImage: {resolved}: empty file (0 bytes)")
 
-    max_bytes = get_config().images.max_bytes
+    # 一次读全 `images`：两道闸门（字节 + 长边）用同一代配置——`/reload` 恰好落在
+    # 两次读取之间时不会一半新一半旧（与 `SessionManager.upload_media` 同款）。
+    images = get_config().images
+    max_bytes = images.max_bytes
     if st.st_size > max_bytes:
         raise _too_large_error(resolved, st.st_size, max_bytes)
 
@@ -118,6 +125,12 @@ async def read_image(path: str, ctx: ToolContext) -> ToolOutput:
         )
     width, height = dims
 
+    # 长边闸门：越界图片一旦入链就跟着**每一个**后续请求，上游把它拒成空响应——
+    # 重试阶梯试不出一张静态图片的差别，只会把失败拉长。判定在 media.write 之前
+    # （拒绝不产生任何写入）。
+    if max(width, height) > images.max_edge:
+        raise _too_long_error(resolved, width, height, images.max_edge)
+
     media = ctx.media
     if media is None:
         raise ToolError(
@@ -157,6 +170,27 @@ def _too_large_error(resolved: str, nbytes: int, max_bytes: int) -> ToolError:
         f"{format_size(max_bytes)} per-image limit (config images.max_bytes). "
         f"Downscale it first, then read the smaller file, e.g.: "
         f"sips -Z {_DOWNSCALE_MAX_EDGE} {shlex.quote(resolved)} "
+        f"--out {shlex.quote(resolved + '.small.png')}"
+    )
+
+
+def _too_long_error(resolved: str, width: int, height: int, max_edge: int) -> ToolError:
+    """长边超限：实际尺寸 / 上限 / 降采样示例（可复制执行）。
+
+    与 ``_too_large_error`` 同一套骨架（实际值 / 上限 / 配置键 / 可照抄命令 /
+    ``shlex.quote``）；核心短语来自 ``wing.media.long_edge_phrase``，与上传侧的
+    400 ``detail`` 同一份（同一个拒绝不该有两种说法）。
+
+    降采样目标取 ``min(_DOWNSCALE_MAX_EDGE, max_edge)``：常规目标是 1568（视觉推荐
+    上限），但 ``images.max_edge`` 是 HOT 旋钮、可以调到 1568 以下——那时照抄 1568
+    得到的图**仍然越界**，模型会被二次拒绝，正好落回这道闸门要消灭的"确定性失败
+    反复重试"。建议值永远不超过生效上限。
+    """
+    target = min(_DOWNSCALE_MAX_EDGE, max_edge)
+    return ToolError(
+        f"ReadImage: {resolved}: {long_edge_phrase(width, height, max_edge)}. "
+        f"Downscale it first, then read the smaller file, e.g.: "
+        f"sips -Z {target} {shlex.quote(resolved)} "
         f"--out {shlex.quote(resolved + '.small.png')}"
     )
 

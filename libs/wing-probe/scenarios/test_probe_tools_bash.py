@@ -4,7 +4,8 @@
 
 - **回执形状**：``[exit code: N | Ts]`` 打头，stdout 原文在下、stderr 加 ``[stderr] `` 前缀；
   非零退出是 `ToolError`（同一份形状，`tool_success=false`）——模型据此分流；
-- **超时**：``timeout`` 秒到点后杀进程组，回执带 ``Error: Command timed out after Ns``
+- **超时**：``timeout`` 秒到点后杀进程组，回执带 ``Error: Command timed out after Ns
+  (budget Ms).`` + 一句「可用更大的 ``timeout`` 重跑」（实测耗时与本次预算都写出来）
   与已读到的 partial stdout / stderr（半截输出不丢）；
 - **执行失败**（cwd 被删）：``[exit code: -1]\\nError executing command: …``；
 - **非 yolo 会话**：未命中 `safe_command_patterns` 的命令一律先问；答复各出口——
@@ -137,7 +138,10 @@ async def test_bash_output_shapes_timeout_and_missing_cwd(probe: Probe) -> None:
     timed_out = _result(session, "b_timeout")
     assert timed_out.data["tool_success"] is False, timed_out.data
     assert re.fullmatch(
-        r"\[exit code: -1\]\nError: Command timed out after \ds\n\n"
+        r"\[exit code: -1\]\nError: Command timed out after \ds \(budget 1s\)\.\n"
+        r"The process group was killed\. Re-run with a larger `timeout` "
+        r"argument \(seconds\) if it needs longer, or narrow the command if "
+        r"it scans a large tree\.\n\n"
         r"--- partial stdout ---\npartial\n\n"
         r"--- partial stderr ---\nperr",
         str(timed_out.data["tool_result"]),

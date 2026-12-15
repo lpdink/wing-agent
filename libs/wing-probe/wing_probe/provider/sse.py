@@ -217,7 +217,8 @@ def stream_frames(
             }
             if piece_index == 0:
                 # 首片携带 id / type / name；后续片只有 index + arguments 增量。
-                entry["id"] = call_id
+                if not call.omit_id:
+                    entry["id"] = call_id
                 entry["type"] = "function"
                 entry["function"]["name"] = call.name
             payloads.append(
@@ -288,14 +289,15 @@ def encode_turn_stream(
 
 def tool_calls_wire(turn: Turn, *, turn_index: int) -> list[dict[str, Any]]:
     """非流式 ``message.tool_calls``（完整参数——切断只影响流式分帧）。"""
-    return [
-        {
-            "id": resolve_call_id(call, turn_index=turn_index, call_index=index),
-            "type": "function",
-            "function": {"name": call.name, "arguments": call.argument_text},
-        }
-        for index, call in enumerate(turn.tool_calls)
-    ]
+    wire: list[dict[str, Any]] = []
+    for index, call in enumerate(turn.tool_calls):
+        entry: dict[str, Any] = {}
+        if not call.omit_id:
+            entry["id"] = resolve_call_id(call, turn_index=turn_index, call_index=index)
+        entry["type"] = "function"
+        entry["function"] = {"name": call.name, "arguments": call.argument_text}
+        wire.append(entry)
+    return wire
 
 
 def anthropic_stream_frames(
@@ -372,17 +374,19 @@ def anthropic_stream_frames(
             add("content_block_stop", index=index)
             index += 1
     for call_index, call in enumerate(turn.tool_calls):
+        start_block: dict[str, Any] = {
+            "type": "tool_use",
+            "input": {},
+            "name": call.name,
+        }
+        if not call.omit_id:
+            start_block["id"] = resolve_call_id(
+                call, turn_index=turn_index, call_index=call_index
+            )
         add(
             "content_block_start",
             index=index,
-            content_block={
-                "type": "tool_use",
-                "input": {},
-                "name": call.name,
-                "id": resolve_call_id(
-                    call, turn_index=turn_index, call_index=call_index
-                ),
-            },
+            content_block=start_block,
         )
         for chunk in call.argument_chunks():
             add(
@@ -477,16 +481,14 @@ def anthropic_message_response(
             parsed = json.loads(call.argument_text)
         except ValueError:
             parsed = {}
-        content.append(
-            {
-                "type": "tool_use",
-                "id": resolve_call_id(
-                    call, turn_index=turn_index, call_index=call_index
-                ),
-                "name": call.name,
-                "input": parsed if isinstance(parsed, dict) else {},
-            }
-        )
+        block: dict[str, Any] = {"type": "tool_use"}
+        if not call.omit_id:
+            block["id"] = resolve_call_id(
+                call, turn_index=turn_index, call_index=call_index
+            )
+        block["name"] = call.name
+        block["input"] = parsed if isinstance(parsed, dict) else {}
+        content.append(block)
     stop_reason = {
         "tool_calls": "tool_use",
         "stop": "end_turn",

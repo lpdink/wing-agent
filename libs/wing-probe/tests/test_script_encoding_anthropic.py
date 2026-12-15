@@ -384,6 +384,31 @@ def test_non_streaming_message_response_tolerates_malformed_arguments() -> None:
     assert payload["content"][0]["input"] == {}
 
 
+def test_tool_use_without_id_omits_the_field_on_both_paths() -> None:
+    """``omit_id``：流式块起点与非流式 ``tool_use`` 都不带 ``id``。"""
+    turn = Turn.of(tool_calls=[ToolCall("Bash", {"command": "ls"}, omit_id=True)])
+    payload = anthropic_message_response(
+        turn, turn_index=0, model=MODEL, message_id=MESSAGE_ID
+    )
+    assert payload["content"] == [
+        {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}
+    ]
+
+    frames = anthropic_stream_frames(
+        turn, turn_index=0, model=MODEL, message_id=MESSAGE_ID
+    )
+    starts = [
+        frame.data["content_block"]
+        for frame in frames
+        if frame.data is not None
+        and frame.data["type"] == "content_block_start"
+        and frame.data["content_block"]["type"] == "tool_use"
+    ]
+    assert len(starts) == 1
+    assert "id" not in starts[0]
+    assert starts[0]["name"] == "Bash"
+
+
 @pytest.mark.asyncio
 async def test_server_answers_anthropic_non_streaming_call() -> None:
     async with running_provider() as provider:

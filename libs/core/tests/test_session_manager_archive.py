@@ -5,7 +5,8 @@ archive_stale_sessions / list_archived_sessions``）：
 
 - **冻结**：归档区不参与解析——resume / tag / release / create-or-adopt 一律
   以「已归档」结束（``SessionArchivedError``，可行动提示），绝不隐式恢复；
-- **纯移动**：归档 → 恢复往返之后链与磁盘字节逐字一致（红线）；
+- **往返不变**：归档 → 恢复往返之后链与磁盘字节逐字一致（红线）——归档区里
+  的 history 之后会被后台 job 压成 ``.gz``，恢复时解压回原样（解压后字节一致）；
 - **先逐出再移动**（显式归档）：内存中的会话归档前先摘除（无活 Session 写旧
   路径）；钉住条件（忙碌 / 排队输入 / 被订阅）命中 → RuntimeError；
 - **sweep 只管不在内存里的会话**：在内存的一律不动（内存回收是逐出 job 的
@@ -18,6 +19,7 @@ archive_stale_sessions / list_archived_sessions``）：
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import shutil
 from datetime import datetime, timedelta
@@ -62,7 +64,20 @@ def _history(root: Path, session_id: str) -> bytes:
 
 
 def _archived_history(root: Path, session_id: str) -> bytes:
-    return (root / ".archive" / session_id / "history.jsonl").read_bytes()
+    """归档目录里的 history 字节（**形态无关**：plain 在就读 plain，否则解压 .gz）。"""
+    session_dir = root / ".archive" / session_id
+    plain = session_dir / "history.jsonl"
+    if plain.exists():
+        return plain.read_bytes()
+    return gzip.decompress((session_dir / "history.jsonl.gz").read_bytes())
+
+
+def _archived_history_exists(root: Path, session_id: str) -> bool:
+    """归档目录里有 history（两种形态任一；``.tmp`` 不算）。"""
+    session_dir = root / ".archive" / session_id
+    return (session_dir / "history.jsonl").exists() or (
+        session_dir / "history.jsonl.gz"
+    ).exists()
 
 
 def _seed_old(
@@ -140,10 +155,30 @@ class TestExplicitArchive:
         # 移动没发生：会话仍在归档区。
         assert file_store.is_archived("old") is True
 
+    async def test_unarchive_of_a_corrupt_compressed_history_is_a_conflict(
+        self, root: Path, sm: SessionManager, file_store: FileSessionStore
+    ) -> None:
+        """坏 ``.gz`` 的恢复失败也是 409（RuntimeError），且不半恢复（红线）。"""
+        _seed_old(file_store, "old", days_ago=1)
+        assert sm.archive_session("old") == (True, "archived")
+        archived = root / ".archive" / "old"
+        gz = gzip.compress((archived / "history.jsonl").read_bytes())[:20]
+        (archived / "history.jsonl.gz").write_bytes(gz)
+        (archived / "history.jsonl").unlink()
+
+        with pytest.raises(RuntimeError, match="moved back"):
+            sm.unarchive_session("old")
+
+        # 目录原样留在归档区：live 区没有半恢复的会话。
+        assert file_store.is_archived("old") is True
+        assert not (root / "old").exists()
+        assert (archived / "history.jsonl.gz").read_bytes() == gz
+        assert not (archived / "history.jsonl.tmp").exists()
+
     async def test_roundtrip_keeps_history_bytes_and_chain(
         self, root: Path, sm: SessionManager, file_store: FileSessionStore
     ) -> None:
-        """归档往返是纯移动：链内容逐字一致，恢复后照常 resume（红线）。"""
+        """归档往返不改字节：链内容逐字一致，恢复后照常 resume（红线）。"""
         session = sm.create_session()
         sid = session.session_id
         session.context_manager.add_message(Message(role="user", content="hello"))
@@ -279,7 +314,7 @@ class TestArchiveSweep:
         assert [entry.id for entry in archived] == [CUSTOM_ID]
         assert archived[0].name == "Only a title"
         assert file_store.exists(fresh_id)
-        assert not (root / ".archive" / CUSTOM_ID / "history.jsonl").exists()
+        assert not _archived_history_exists(root, CUSTOM_ID)
 
     async def test_sweep_disabled_by_non_positive_threshold(
         self, root: Path, file_store: FileSessionStore
@@ -439,7 +474,7 @@ class TestEvictedSessionWriteSeal:
         assert attempts == [sid], "只该发生逐出时那一次（失败的）落盘尝试"
         assert not (root / sid).exists(), "live 目录被收尾落盘写回来了（数据分裂红线）"
         assert file_store.is_archived(sid) is True
-        assert (root / ".archive" / sid / "history.jsonl").exists()
+        assert _archived_history_exists(root, sid)
 
     async def test_detached_session_log_appends_are_sealed(
         self, root: Path, sm: SessionManager, file_store: FileSessionStore
@@ -673,3 +708,59 @@ class TestArchiverAndRuntimeEntryPoints:
 
         # job 入口：走 archiver → 当前配置（默认 90 天）→ 新会话不够老。
         assert await runtime.archive_stale_sessions() == []
+
+    async def test_runtime_forwards_archive_compression(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """压缩 job 入口：runtime → SessionManager → store（file 压 1 个；幂等）。"""
+        monkeypatch.setenv("WING_SESSIONS_PATH", str(tmp_path / "sessions"))
+        from wing.runtime import WingRuntime
+
+        runtime = WingRuntime()
+        session = runtime.create_session()
+        sid = session.session_id
+        session.context_manager.add_message(Message(role="user", content="x" * 9000))
+        assert runtime.archive_session(sid) == (True, "archived")
+
+        archived = tmp_path / "sessions" / ".archive" / sid
+        assert (archived / "history.jsonl").exists()
+        assert await runtime.compress_archived_sessions() == 1
+        assert (archived / "history.jsonl.gz").exists()
+        assert not (archived / "history.jsonl").exists()
+        # 幂等：收完之后每轮都只是 listdir（0）。
+        assert await runtime.compress_archived_sessions() == 0
+
+        # 恢复：解压回原样，会话回到 live 区照常可用。
+        assert runtime.unarchive_session(sid) == (True, "restored")
+        assert (tmp_path / "sessions" / sid / "history.jsonl").exists()
+        assert not (tmp_path / "sessions" / sid / "history.jsonl.gz").exists()
+
+    async def test_registered_archive_compress_job_compresses(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """接线端到端：网关注册进调度器的 ``archive-compress`` job 真压出 ``.gz``。"""
+        from _support import gateway_server
+
+        with gateway_server(tmp_path, monkeypatch) as server:
+            store = FileSessionStore(tmp_path / "sessions")
+            store.open_log("s1").append(
+                [
+                    {"role": "user", "content": "hello", "uuid": "u1"},
+                    {"role": "assistant", "content": "x" * 9000, "uuid": "u2"},
+                ]
+            )
+            store.archive("s1")
+            archived = tmp_path / "sessions" / ".archive" / "s1"
+            assert (archived / "history.jsonl").exists()
+
+            job = server._background._jobs["archive-compress"]
+            assert await job.callback() == 1
+
+            assert (archived / "history.jsonl.gz").exists()
+            assert not (archived / "history.jsonl").exists()
+            # 压完之后列表照常读得到标题（走 .gz），恢复解压回原样。
+            assert [(e.id, e.name) for e in store.list_archived()] == [("s1", "hello")]
+            store.unarchive("s1")
+            live = tmp_path / "sessions" / "s1"
+            assert (live / "history.jsonl").exists()
+            assert not (live / "history.jsonl.gz").exists()

@@ -30,6 +30,7 @@ from .groups import SETTING_GROUPS, SettingGroup, build_groups, group_of
 from .loader import (
     get_config,
     get_config_path,
+    get_sessions_path,
     get_wing_home,
     load_config,
     reset_config,
@@ -103,6 +104,7 @@ __all__ = [
     "emit_config_yaml",
     "get_config",
     "get_config_path",
+    "get_sessions_path",
     "get_headers",
     "get_wing_home",
     "group_of",

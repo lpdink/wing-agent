@@ -146,6 +146,43 @@ class TestErrorFrameCorrelation:
         server.runtime.post.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_error_frame_status_code_tiers(self):
+        """错误帧的 status_code 三级：输入 400 / 会话拆解 409（与 HTTP 同口径）/ 其余 500。
+
+        同口径的出处：`routes/session.py` 的 send 把 `SessionBusyError` 映成 409、
+        `InvalidInputError` 映成 400。会话拆解态在 probe 面必然竞态（`switch_template`
+        先 shutdown 再换 agent），所以这条取证落在 handler 单测上。
+        """
+        from wing.agent import InactiveFeedbackWaiterError, SessionBusyError
+
+        for exc, expected, error_code in (
+            # 带 `code` 的输入非法子类：同时钉住 `error_code` 的透传面。
+            (InactiveFeedbackWaiterError(), 400, "feedback_waiter_inactive"),
+            (InvalidInputError("message content or media is required"), 400, None),
+            (
+                SessionBusyError("session is replacing or shutting down its agent"),
+                409,
+                None,
+            ),
+            (RuntimeError("boom"), 500, None),
+        ):
+            server = _make_server()
+            server.runtime.post = AsyncMock(side_effect=exc)
+
+            ws = await _drive(
+                server,
+                [{"request_id": REQUEST, "session_id": SESSION, "content": "hi"}],
+            )
+
+            errors = ws.errors()
+            assert len(errors) == 1, ws.sent
+            assert errors[0]["status_code"] == expected, errors[0]
+            assert errors[0]["message"] == str(exc), errors[0]
+            assert errors[0]["request_id"] == REQUEST, errors[0]
+            # error_code 只透传「输入非法」那一级（凭异常自己的 `code`）。
+            assert errors[0].get("error_code") == error_code, errors[0]
+
+    @pytest.mark.asyncio
     async def test_server_error_after_frame_context_keeps_session(self):
         """非输入类故障（服务端异常）同样带上下文——归属与错误种类无关。"""
         server = _make_server()

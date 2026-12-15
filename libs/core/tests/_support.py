@@ -49,6 +49,7 @@ from wing.schema import (
     ToolCall,
     ToolParam,
 )
+from wing.spill import spill_dir
 from wing.store.file import FileMessageLog
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -265,7 +266,13 @@ class RecordingSink:
         duration_ms: int | None = None,
     ) -> None:
         self.finished.append(
-            {"name": tc.name, "result": result, "success": success, "media": media}
+            {
+                "id": tc.id,
+                "name": tc.name,
+                "result": result,
+                "success": success,
+                "media": media,
+            }
         )
 
 
@@ -346,6 +353,22 @@ class BodyWatcher:
         ]
 
 
+def spill_file(
+    wing_home: Path, name: str, *, age_days: float = 0.0, size: int = 10
+) -> Path:
+    """在 ``wing_home`` 的溢写目录里造一个溢写文件，mtime 拨到 ``age_days`` 天前。
+
+    ``wing_home`` 是 ``get_wing_home()`` 的返回值；文件落在 ``wing.spill.spill_dir``。
+    """
+    tmp_dir = spill_dir(wing_home)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    path = tmp_dir / name
+    path.write_bytes(b"x" * size)
+    stamp = time.time() - age_days * 86400.0
+    os.utime(path, (stamp, stamp))
+    return path
+
+
 def media_dir(session_id: str) -> Path:
     """会话的媒体对象目录（`<sessions-root>/<sid>/media`）。"""
     return sessions_root() / session_id / "media"
@@ -362,7 +385,7 @@ def local_time(day: date, hour: int = 12) -> datetime:
 
 
 def seed_llm_call(
-    session_id: str,
+    session_id: str | None,
     at: datetime,
     *,
     model: str = "gpt-4",
@@ -372,7 +395,7 @@ def seed_llm_call(
     cached: int = 40,
     duration_ms: int = 500,
 ) -> None:
-    """写一行 `audit_llm_call`（带使用量的一帧）。"""
+    """写一行 `audit_llm_call`（带使用量的一帧）；`session_id=None` = 无会话的调用行。"""
     AuditRecorder().on_event(
         LLMCallMetricsEvent(
             session_id=session_id,

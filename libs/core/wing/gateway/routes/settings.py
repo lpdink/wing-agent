@@ -13,8 +13,8 @@ RPC 风格（不是 RESTful）：目录、取值、状态、保存各自一个�
 - ``setup_mode`` 是**真值**（取自 ``server.in_setup_mode``）：网关是否正以
   降级态运行——面板据此显示徽标；``valid`` 的口径因此是
   ``valid == (not setup_mode and 无 problem)``（降级态恒 false）。
-  另两个字段写死：``version`` 复用 health 的版本解析（单一实现）；``config_path`` 恒为
-  绝对路径（面板标题栏展示）。
+  另两个字段写死：``version`` 取 ``build_info.resolve_version``（与 ``/api/health``
+  同一份口径）；``config_path`` 恒为绝对路径（面板标题栏展示）。
 
 Route handler 只做：读盘 → 调 runtime（仅 set）→ 构造响应。
 """
@@ -24,6 +24,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import JSONResponse
 
+from wing.build_info import resolve_version
 from wing.config import (
     ConfigProblem,
     build_catalog,
@@ -54,7 +55,6 @@ from wing.gateway.projection import (
     build_settings_secret_states,
 )
 from wing.gateway.routes._common import get_server
-from wing.gateway.routes.health import _get_version
 from wing.runtime import SettingsConflictError
 
 from typing import TYPE_CHECKING
@@ -113,7 +113,7 @@ async def settings_schema() -> SettingsSchemaResponse:
     """
     return build_settings_schema(
         build_catalog(),
-        version=_get_version(),
+        version=resolve_version(),
         config_path=str(get_config_path()),
         groups=build_groups(),
     )

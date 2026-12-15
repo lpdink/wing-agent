@@ -464,6 +464,105 @@ class TestDefaultMaxBytes:
         assert spy.writes == []
 
 
+########## 4b. 长边上限（images.max_edge，默认 8000 px）
+
+
+class TestLongEdgeGate:
+    """像素尺寸闸门：整页截图（860x10514）这类长图会让会话的每个请求都被拒成空响应。
+
+    字节闸门管不到它（1.2 MiB 远在 4.5 MiB 之内）——判定只能靠头部尺寸。与字节
+    闸门同一条不变量：拒绝发生在 media.write 之前（零写入）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_tall_screenshot_is_rejected_before_media_write(
+        self, tmp_path: Path, _isolate_config
+    ):
+        """整页截图的真实形状：860x10514 → 拒绝、零写入、文案给可照抄的 sips 命令。"""
+        image = tmp_path / "full-page.png"
+        write_image(image, png_bytes(860, 10514))
+        spy = _SpyMedia()
+
+        with pytest.raises(ToolError) as ei:
+            await read_image(str(image), ctx=_ctx(vision=True, media=spy.access))
+
+        msg = str(ei.value)
+        # 一条完整的前缀：实际尺寸 / 上限 / 配置键（核心短语与上传侧同一条）。
+        expected = (
+            "860x10514 exceeds the 8000 px long-edge limit (config images.max_edge)"
+        )
+        assert expected in msg, msg
+        # 拒绝在入库之前（"拒绝不产生副作用"）：一次 write 都不能发生。
+        assert spy.writes == []
+        # 降采样指引与字节闸门同源：sips -Z 1568 <path> --out <path>.small.png
+        argv = shlex.split(msg.split("e.g.:", 1)[1].strip())
+        assert argv == [
+            "sips",
+            "-Z",
+            "1568",
+            str(image),
+            "--out",
+            str(image) + ".small.png",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_edge_at_limit_is_accepted(self, tmp_path: Path, _isolate_config):
+        """长边**恰好** 8000 合法（闸门是严格大于，不是大于等于）。"""
+        image = tmp_path / "at-limit.png"
+        data = write_image(image, png_bytes(8000, 3))
+        spy = _SpyMedia()
+
+        out = await read_image(str(image), ctx=_ctx(vision=True, media=spy.access))
+
+        assert out.media[0].width == 8000
+        assert spy.writes[0][1] == data
+
+    @pytest.mark.asyncio
+    async def test_max_edge_is_a_hot_config_knob(self, tmp_path: Path, _isolate_config):
+        """生效值来自配置（不是硬编码）：调小到 100 后 120x50 被拒。"""
+        _isolate_config.images.max_edge = 100
+        image = tmp_path / "wide.png"
+        write_image(image, png_bytes(120, 50))
+        spy = _SpyMedia()
+
+        with pytest.raises(ToolError) as ei:
+            await read_image(str(image), ctx=_ctx(vision=True, media=spy.access))
+
+        msg = str(ei.value)
+        assert "120x50" in msg
+        assert "100 px" in msg
+        assert spy.writes == []
+
+    @pytest.mark.parametrize("max_edge", [100, 1568, 4000])
+    @pytest.mark.asyncio
+    async def test_downscale_hint_never_exceeds_the_effective_limit(
+        self, tmp_path: Path, _isolate_config, max_edge: int
+    ):
+        """建议的降采样目标 = ``min(1568, max_edge)``：照抄命令产出的图不再越界。
+
+        ``images.max_edge`` 可以热调到 1568 以下——那时恒写 1568 会让模型照做后被
+        **二次拒绝**（正是这道闸门要消灭的"确定性失败再来一遍"）。
+        """
+        _isolate_config.images.max_edge = max_edge
+        image = tmp_path / "over.png"
+        write_image(image, png_bytes(max_edge + 1, 3))
+
+        with pytest.raises(ToolError) as ei:
+            await read_image(
+                str(image), ctx=_ctx(vision=True, media=_SpyMedia().access)
+            )
+
+        argv = shlex.split(str(ei.value).split("e.g.:", 1)[1].strip())
+        assert argv == [
+            "sips",
+            "-Z",
+            str(min(1568, max_edge)),
+            str(image),
+            "--out",
+            str(image) + ".small.png",
+        ]
+
+
 ########## 5. 文件 / 格式校验
 
 

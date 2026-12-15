@@ -11,6 +11,12 @@
 
 整机链路（端点 → 磁盘 → agent Read 读得动）由 probe 场景
 ``libs/wing-probe/scenarios/test_session_files_upload.py`` 钉住。
+
+**契约收紧（issue #338）**：``write_file`` 不再隐式建会话目录——目录的创建是
+``create_session`` 的职责，目录不在（已归档 / 被 rename 走）→ ``LookupError``、
+零字节零目录。因此 file 后端的用例先种子出会话目录（``store`` fixture 里一行
+``_seed_session_dir``；自己建 store / 写别的会话 id 的用例就地补种子），memory
+后端没有目录、不受影响。
 """
 
 from __future__ import annotations
@@ -20,7 +26,12 @@ from pathlib import Path
 import pytest
 
 from wing.common.utils import InvalidInputError
-from wing.store import FileRef, FileSessionStore, MemorySessionStore
+from wing.store import (
+    FileRef,
+    FileSessionStore,
+    MemorySessionStore,
+    SessionDirMissing,
+)
 from wing.media import file_too_large_message
 from wing.store.names import (
     FILE_NAME_MAX_BYTES,
@@ -118,12 +129,23 @@ class TestFileNameGate:
 # ── 2. file 后端 ───────────────────────────────────────────────
 
 
+SESSION = "store-files-1"
+
+
+def _seed_session_dir(store: FileSessionStore, session_id: str = SESSION) -> None:
+    """种子出一个**已存在**的会话目录（等价于 ``create_session`` 已发生）。
+
+    ``write_file`` 不再隐式建会话目录（契约收紧）：目录不在 → ``LookupError``。
+    """
+    (store.root / session_id).mkdir(parents=True, exist_ok=True)
+
+
 @pytest.fixture
 def store(tmp_path: Path) -> FileSessionStore:
-    return FileSessionStore(tmp_path / "sessions")
-
-
-SESSION = "store-files-1"
+    """file 后端，且 ``SESSION`` 的会话目录**已存在**（见 ``_seed_session_dir``）。"""
+    store = FileSessionStore(tmp_path / "sessions")
+    _seed_session_dir(store)
+    return store
 
 
 def files_dir(store: FileSessionStore, session_id: str = SESSION) -> Path:
@@ -143,6 +165,23 @@ class TestFileStoreWriteFile:
         )
         assert (files_dir(store) / "notes.txt").read_bytes() == b"hello"
         assert sorted(p.name for p in files_dir(store).iterdir()) == ["notes.txt"]
+
+    def test_missing_session_dir_is_rejected_without_creating_it(
+        self, tmp_path: Path
+    ) -> None:
+        """契约收紧：目录的创建是 ``create_session`` 的职责，写入口不代劳。
+
+        目录不在（已归档 / 刚被 rename 走 / 从来没建过）→ ``SessionDirMissing``
+        （``LookupError`` 子类，路由折 404），**零字节零目录**——否则
+        ``atomic_write_bytes`` 的 ``mkdir(parents=True)`` 会把归档搬走的 live 目录
+        重建出来（issue #338 的双存在）。
+        """
+        fresh = FileSessionStore(tmp_path / "sessions")
+
+        with pytest.raises(SessionDirMissing):
+            fresh.write_file(SESSION, "notes.txt", b"hello")
+
+        assert not (fresh.root / SESSION).exists()
 
     def test_same_name_same_bytes_is_idempotent(self, store: FileSessionStore) -> None:
         first = store.write_file(SESSION, "notes.txt", b"same")
@@ -233,6 +272,8 @@ class TestFileStoreWriteFile:
     def test_two_sessions_do_not_share_the_namespace(
         self, store: FileSessionStore
     ) -> None:
+        _seed_session_dir(store, "store-files-a")
+        _seed_session_dir(store, "store-files-b")
         store.write_file("store-files-a", "notes.txt", b"a")
         ref = store.write_file("store-files-b", "notes.txt", b"b")
         assert ref.name == "notes.txt"
@@ -248,6 +289,7 @@ class TestFileStoreWriteFile:
         """
         monkeypatch.chdir(tmp_path)
         relative = FileSessionStore("sessions")
+        _seed_session_dir(relative)
 
         ref = relative.write_file(SESSION, "notes.txt", b"hello")
 
@@ -268,6 +310,9 @@ class TestFileStoreWriteFile:
         monkeypatch.chdir(tmp_path)
         (tmp_path / "link").symlink_to(real / "elsewhere")
         store = FileSessionStore("link/../sessions")
+        # 内核解析后落点是 real/sessions/<sid>（词法折叠会落到 cwd/sessions）——
+        # 种子必须建在**真实落点**，用 store.root 拼会经 link 把 cwd/sessions 也造出来。
+        (real / "sessions" / SESSION).mkdir(parents=True)
 
         ref = store.write_file(SESSION, "notes.txt", b"hello")
 

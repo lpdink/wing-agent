@@ -132,6 +132,95 @@ async def test_usage_reports_the_turn_it_just_ran(probe: Probe) -> None:
     assert catalog[0]["created_source"] == "create"
 
 
+def _rollup_and_audit(probe: Probe) -> tuple[dict, dict, int | None]:
+    """只读 sqlite3 交叉对账：卷的度量和 / 三张审计表的行数与 token 和 / ``built``。"""
+    conn = read_only_connect(probe.env.wing_home / "core" / "wing.db")
+    try:
+        rollup = conn.execute(
+            "SELECT SUM(llm_calls) AS llm_calls, SUM(tool_calls) AS tool_calls,"
+            " SUM(user_messages) AS user_messages,"
+            " SUM(prompt_tokens) AS prompt_tokens,"
+            " SUM(completion_tokens) AS completion_tokens,"
+            " SUM(llm_time_ms) AS llm_time_ms FROM usage_rollup"
+        ).fetchone()
+        audit = conn.execute(
+            "SELECT (SELECT COUNT(*) FROM audit_llm_call) AS llm_calls,"
+            " (SELECT COUNT(*) FROM audit_tool_call) AS tool_calls,"
+            " (SELECT COUNT(*) FROM audit_user_message"
+            "   WHERE tool_call_id IS NULL) AS user_messages,"
+            " (SELECT SUM(prompt_tokens) FROM audit_llm_call) AS prompt_tokens,"
+            " (SELECT SUM(completion_tokens) FROM audit_llm_call)"
+            "   AS completion_tokens,"
+            " (SELECT SUM(COALESCE(duration_ms, 0)) FROM audit_llm_call)"
+            "   AS llm_time_ms"
+        ).fetchone()
+        meta = conn.execute(
+            "SELECT built FROM usage_rollup_meta WHERE id = 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    return dict(rollup), dict(audit), meta["built"] if meta is not None else None
+
+
+@pytest.mark.probe_env(models=[DATA_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_usage_rollup_is_the_projection_of_the_audit_rows(probe: Probe) -> None:
+    """端点读的是 ``usage_rollup``（审计流水的派生投影），而卷不多算也不少算。
+
+    WHEN 一轮带工具调用的对话（LLM 调用 ×2 + 工具 ×1 + 一条用户消息）
+    THEN 端点给出这轮的读数；只读 sqlite3 交叉对账：``usage_rollup`` 的度量和
+    == 三张 ``audit_*`` 的行数与 token 和，``usage_rollup_meta.built = 1``
+    （读侧兜底把卷建好了）。
+    AND 再跑一轮：卷建好之后的新事件仍由**写侧**维护（不是靠再次重建）
+    —— 度量和继续逐字段等于审计行。
+    """
+    probe.register(
+        DATA_MODEL,
+        Turn.of(
+            tool_calls=[ToolCall("Bash", {"command": "echo probe-rollup"})],
+            usage=Usage(prompt_tokens=100, completion_tokens=20, cached_tokens=40),
+            delay=0.02,
+        ),
+        Turn.of(
+            text="done",
+            usage=Usage(prompt_tokens=150, completion_tokens=5),
+            delay=0.02,
+        ),
+        Turn.of(
+            text="again",
+            usage=Usage(prompt_tokens=70, completion_tokens=7),
+            delay=0.02,
+        ),
+    )
+    session = await probe.session(model=DATA_MODEL, yolo=True)
+
+    result = await session.chat("run it")
+    assert result.data["subtype"] == "success", result.data
+
+    body = await _usage(probe, group_by="day")
+    today = _row(body, date.today().isoformat())
+    assert today["llm_calls"] == 2
+    assert today["tool_calls"] == 1
+    assert today["user_messages"] == 1
+    assert today["prompt_tokens"] == 250
+
+    rollup, audit, built = _rollup_and_audit(probe)
+    assert rollup == audit
+    assert built == 1
+
+    # 卷建好之后再写一轮：写侧的 upsert 把新事实加进卷（不再触发重建）
+    assert (await session.chat("once more")).data["subtype"] == "success"
+    body = await _usage(probe, group_by="day")
+    today = _row(body, date.today().isoformat())
+    assert today["llm_calls"] == 3
+    assert today["prompt_tokens"] == 320
+
+    rollup, audit, built = _rollup_and_audit(probe)
+    assert rollup == audit
+    assert built == 1
+
+
 @pytest.mark.probe_env(models=[IDLE_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio

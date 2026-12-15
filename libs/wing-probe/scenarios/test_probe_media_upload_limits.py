@@ -1,12 +1,14 @@
-"""上传端点的尺寸与元数据边界（``images.max_bytes`` / ``name`` / 收包顺序）。
+"""上传端点的尺寸与元数据边界（``images.max_bytes`` / ``images.max_edge`` / ``name`` / 收包顺序）。
 
 被守的语义：
 
 - **不看声明只看真实字节**：``Content-Length`` 缺席（chunked 收包）时预检无从判断，
   字节闸门必须按真实字节兜底——声明值是优化，不是判据；
+- **长边是另一道闸门**：``images.max_edge`` 超限 400（与 ``ReadImage`` 同一口径），
+  贴着上限的图照常入库——字节闸门管不到它（两张都是几百字节）；
 - **``name`` 是展示素材但有条数上限**：超限 400（在构造引用之前），恰好等于上限时
   照常入库；上限按**字符**计（CJK 名合法），不是字节；
-- **拒绝零副作用**：三种拒绝路径都不在会话媒体目录里留对象。
+- **拒绝零副作用**：四条拒绝路径都不在会话媒体目录里留对象。
 
 断言只锚定两个取证面：**HTTP 响应**（状态 + detail 原文）与**文件系统**（媒体目录
 清单）。收包顺序场景用裸 socket，因为"没有 ``Content-Length``"这件事 httpx 表达不了。
@@ -46,6 +48,10 @@ KIB_LIMIT_IMAGES = {"max_bytes": 1500}
 
 #: 名称上限（字符数；`MediaRef.name` 与上传闸门共用同一常量）。
 NAME_MAX_CHARS = 255
+
+#: 长边上限场景的旋钮值（刻意 ≠ 默认 8000）：`320x100` 在默认档下会放行，只有真读到
+#: 配置才被拒——这是"生效的是配置值、不是硬编码"的判别面。
+EDGE_LIMIT_IMAGES = {"max_edge": 300}
 
 #: 裸 socket 场景读响应的上限（拒绝发生在收包之前，响应应当是毫秒级）。
 RAW_WAIT_SECONDS = 10.0
@@ -160,3 +166,41 @@ async def test_name_length_boundary_is_counted_in_characters(probe: Probe) -> No
     assert object_names(probe, session.session_id) == sorted(
         [first["media"]["id"], second["media"]["id"]]
     )
+
+
+########## 场景 4：长边边界（`images.max_edge`，与 ReadImage 同一道闸门）
+
+
+@pytest.mark.probe_env(models=[VISION_SPEC], images=EDGE_LIMIT_IMAGES)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_upload_refuses_long_edge_above_the_configured_bound(
+    probe: Probe,
+) -> None:
+    """``images.max_edge: 300``：320x100 → 400（detail 逐字），300x100 → 200 入库。
+
+    注入值刻意 ≠ 默认 8000：``320x100`` 在默认档下会被放行，被拒就说明**线上生效
+    的是配置里的值**。字节闸门在这里无关（两张都只有几百字节）——这是与
+    ``ReadImage`` 同一个上限的 HTTP 入口（两处同口径，见 ``images.max_edge`` 的 notes）。
+    """
+    session = await probe.session(model=VISION_MODEL)
+    http = probe.driver_required.http
+
+    over = png(320, 100, tint=0x94)
+    with pytest.raises(DriverHttpError) as failure:
+        await http.upload_media(session.session_id, over)
+    call = failure.value.call
+    assert call.status == 400, call.render()
+    assert (call.response or {}).get("detail") == (
+        "image too large in pixels: 320x100 exceeds the 300 px long-edge limit "
+        "(config images.max_edge)"
+    ), call.render()
+    assert not media_dir(probe, session.session_id).exists(), (
+        "长边拒绝的路径在存储上留下了痕迹"
+    )
+
+    # 贴着上限的那张照常入库（边界是"严格大于"，闸门不误伤）。
+    accepted = png(300, 100, tint=0x95)
+    uploaded = await http.upload_media(session.session_id, accepted)
+    assert uploaded["media"]["width"] == 300, uploaded
+    assert object_names(probe, session.session_id) == [sha256(accepted)]

@@ -296,12 +296,14 @@ async def upload_session_media(
 ) -> MediaUploadResponse:
     """上传一份原始图片字节到会话媒体目录，返回可被消息引用的 ``media``。
 
-    body 是**原始字节**（不是 JSON / 不是 multipart），大小上限 = ``images.max_bytes``，
-    格式按 magic bytes 判定（png/jpeg/webp/gif）；id = 字节的 sha256，同字节重复上传返回
-    同一 id（幂等）。会话必须先存在（本端点**不隐式建会话**，也不水合已逐出的会话）。
+    body 是**原始字节**（不是 JSON / 不是 multipart），两道上限 = ``images.max_bytes``
+    与 ``images.max_edge``（长边像素），格式按 magic bytes 判定（png/jpeg/webp/gif）；
+    id = 字节的 sha256，同字节重复上传返回同一 id（幂等）。会话必须先存在（本端点
+    **不隐式建会话**，也不水合已逐出的会话）。
 
-    校验（会话存在 → 字节非空 → 上限 → 格式 → 尺寸）全部发生在落盘之前：失败（400/404）
-    不产生任何存储副作用。响应里的 ``media`` 可直接作为消息的 ``media`` 元素回投。
+    校验（会话存在 → 字节非空 → 上限 → 格式 → 尺寸 → 长边上限）全部发生在落盘之前：
+    失败（400/404）不产生任何存储副作用。响应里的 ``media`` 可直接作为消息的
+    ``media`` 元素回投。
 
     **校验顺序 vs 收包顺序**：``request.body()`` 没有大小上限（Starlette 会先把整个
     body 缓冲进内存），因此这里刻意不先收包——顺序是「会话存在性（404）→
@@ -331,7 +333,7 @@ async def upload_session_media(
         # 预检之后的解析只会在这里再失败于竞态（会话在两步之间消失）——保留映射。
         raise HTTPException(status_code=404, detail="session not found")
     except InvalidInputError as e:
-        # 字节不合规（空 / 超限 / 非支持格式 / 尺寸不可解析）——输入问题 → 400。
+        # 字节不合规（空 / 超限 / 非支持格式 / 尺寸不可解析 / 长边超限）——输入问题 → 400。
         # 与 send 同一条窄捕获：写失败（OSError 等）是服务端故障，不在此拦。
         raise HTTPException(status_code=400, detail=str(e))
     _media_uploads.inc()
@@ -1013,7 +1015,9 @@ async def archive_session(
 
     归档区（``<sessions root>/.archive/``）不参与列表与解析：归档后的会话从
     ``/api/session/list`` 消失，resume / send / tag 等一律 404 +
-    ``error="session_archived"``（提示先恢复）。移动是纯 rename——不改任何字节。
+    ``error="session_archived"``（提示先恢复）。移动是纯 rename——不改任何字节
+    （归档区里的 ``history.jsonl`` 之后由后台 job 压成 ``.gz``，恢复时解压回
+    原样、往返逐字节一致）。
 
     钉住条件与 release 同一套：忙碌 / 有待处理输入 / 被订阅 / 非归档后端一律
     409 拒绝；空闲可收回的会话会先逐出再移动。幂等：归档已归档的会话 /

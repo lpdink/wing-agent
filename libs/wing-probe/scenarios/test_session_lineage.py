@@ -338,7 +338,13 @@ async def test_invalid_parent_is_rejected_without_traces(probe: Probe) -> None:
         await _create(probe, session_id="lineage-self", parent="lineage-self")
     assert failure.value.status == 400, failure.value.call.render()
 
-    assert sorted(entry.name for entry in probe.env.sessions_path.iterdir()) == []
+    # 点开头的是存储自己的命名空间（``.media`` / ``.archive`` / 实例锁 ``.gateway.lock``）：
+    # 「零痕迹」说的是没有任何会话目录，不是「根目录里什么都没有」。
+    assert [
+        entry.name
+        for entry in probe.env.sessions_path.iterdir()
+        if not entry.name.startswith(".")
+    ] == []
     assert await _list(probe) == []
 
     # 弱引用：格式合法但**不存在**的父被接受，创建时保存该 ID。

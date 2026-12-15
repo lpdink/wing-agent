@@ -19,6 +19,7 @@ wing/store/base.py — 持久化层抽象。
 
 from __future__ import annotations
 
+import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Set
 from contextlib import contextmanager
@@ -33,14 +34,40 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "ARCHIVE_COMPRESS_LIMIT",
     "HistoryWriteUncertain",
     "MessageLog",
+    "SessionDirMissing",
     "SessionStore",
+    "UNREADABLE_HISTORY_ERRORS",
 ]
 
 
 class HistoryWriteUncertain(OSError):
     """A history write failed and the previous durable tail could not be restored."""
+
+
+class SessionDirMissing(LookupError):
+    """The session's directory is not there (archived / renamed away / never created).
+
+    A dedicated type so callers that turn *any* ``LookupError`` into "session not
+    found" do not also swallow unrelated ``KeyError`` / ``IndexError`` bugs from
+    inside a store implementation; it still sits under ``LookupError`` so the
+    existing 404 mapping keeps working.
+    """
+
+
+#: 读 history 可能抛出的异常全集（``MessageLog.iter_all`` 的读侧契约）。
+#:
+#: 归档区里的 history 可能是 gzip 形态，损坏时抛的不只有 ``OSError``：截断是
+#: ``EOFError``、deflate 正文损坏是 ``zlib.error``（两者都不是 ``OSError``
+#: 子类）。消费方按「读不到」降级时必须 catch 整组——只 catch ``OSError``
+#: 会让一条坏 ``.gz`` 打挂整个列表。
+UNREADABLE_HISTORY_ERRORS = (OSError, EOFError, zlib.error)
+
+#: 归档区压缩回填的每轮文件数预算（``SessionStore.compress_archived`` 的默认
+#: ``limit``）：存量摊成多轮，一轮 ≈2.5 s CPU（跑在 ``to_thread`` 里）。
+ARCHIVE_COMPRESS_LIMIT = 256
 
 
 class MessageLog(ABC):
@@ -79,7 +106,18 @@ class MessageLog(ABC):
 
     @abstractmethod
     def append(self, records: list[dict[str, Any]]) -> None:
-        """批量追加记录（append-only，永不修改已有记录）。空列表为 NOP。"""
+        """批量追加记录（append-only，永不修改已有记录）。空列表为 NOP。
+
+        **整批原子**：一批记录要么整批落盘、要么整批不落——进程死亡只发生在
+        一次提交的边界上，不留「批次前缀」这种中间态。压缩换入
+        （``[摘要节点, *保留区]``：摘要节点 ``parent_uuid=None``，是新根）与
+        fork 的前缀批次都依赖它——半批落盘时叶会停在摘要节点上，剩下的保留区
+        静默消失（叶从盘上推导，没有第二个入口走回去）。保证的是进程死亡，
+        不是断电原子性。
+
+        例外只有写入**失败**时（序列化 / 编码 / ENOSPC 等）：那时不得留下半批
+        前缀，失败面按后端既有语义抛出。
+        """
 
     @abstractmethod
     def read_aux(self, key: str) -> dict[str, Any] | None:
@@ -211,8 +249,10 @@ class SessionStore(ABC):
     # 归档 = 把会话从 live 区移入后端的「归档区」（file 后端 = <root>/.archive/，
     # 点前缀是存储保留命名空间，永远不可被寻址成会话）。语义是**冷存储**：
     # 归档后的会话不参与列表 / 解析 / 水合，恢复必须显式 unarchive。
-    # 归档只移动目录、不改任何字节；`.archive` 名与 <root> 自身同在，因此
-    # rename 恒在同一文件系统上（原子）。
+    # 归档动作本身只移动目录（不改任何字节）；`.archive` 名与 <root> 自身同在，
+    # 因此 rename 恒在同一文件系统上（原子）。冷存储的**压缩**是另一件事：
+    # 由 `compress_archived` 在后台渐进地做，读路径与 unarchive 透明
+    # 认两种形态（压缩后恢复，解压结果逐字节一致）。
     #
     # 能力位 `archivable` 是调用方（SessionManager）的唯一判据：不具备该能力的
     # 后端（memory）在显式归档时 409 拒绝、在自动 sweep 时被跳过。
@@ -247,8 +287,9 @@ class SessionStore(ABC):
         - live 与归档区**同时存在**（手工拷贝等异常态）→ ``RuntimeError``
           （不猜谁对，交由人裁决）。
 
-        实现契约：目录移动是纯 rename（字节不变）；索引写入失败不阻断归档
-        （目录是事实源，索引缺失时列表按目录重建）。
+        实现契约：目录移动是纯 rename（字节不变；压缩不在本方法里做——由
+        :meth:`compress_archived` 在后台把冷存储压成紧凑形态，恢复时还原）；
+        索引写入失败不阻断归档（目录是事实源，索引缺失时列表按目录重建）。
 
         与 live 区同一假设：sessions 根由**单网关进程**独占。索引是读改写派生
         数据，多进程并发写会互相覆盖（目录移动本身是原子 rename，事实不丢，
@@ -261,6 +302,10 @@ class SessionStore(ABC):
 
         调用契约：``session_id`` 必须是归档区的**真实键**（调用方先经
         :meth:`resolve_archived_id` 归一）且 live 区没有同名会话。
+
+        实现契约：归档区若已压缩，本方法负责还原后再移回——live 区永远是未压缩
+        形态（``append`` 的尾部恢复契约不认压缩文件），还原后的字节与压缩前
+        逐字节一致。还原不成则目录原样留在归档区（**不半恢复**）。
 
         Raises:
             FileNotFoundError: 归档目录不存在（调用方逻辑错误）。
@@ -296,6 +341,19 @@ class SessionStore(ABC):
         窗口）被当场收编。索引整份损坏时按目录重建（``archived_at`` 留空）。
         """
         raise NotImplementedError(f"{self.name} does not support archiving")
+
+    def compress_archived(self, limit: int = ARCHIVE_COMPRESS_LIMIT) -> int:
+        """把归档区里的历史压缩成冷存储形态（幂等、可中断；默认 no-op）。
+
+        冷存储的压缩是**后端的事**：调用方（后台 job）只表达「这一轮最多处理
+        ``limit`` 个」，怎么压、压成什么形态、预算怎么算全由后端定。文件后端
+        把 ``history.jsonl`` 压成 ``history.jsonl.gz``（读路径透明认两种形态，
+        :meth:`unarchive` 解压回原样）；memory 后端没有冷存储可压，返回 0。
+
+        Returns:
+            本次实际压缩的会话数。
+        """
+        return 0
 
     def load_archived_metadata(self, session_id: str) -> SessionMetadata | None:
         """归档会话的 metadata（只读投影；不在归档区 / 不支持归档 → None）。
@@ -374,6 +432,13 @@ class SessionStore(ABC):
           （不静默截断 stem——那是把用户的标识符悄悄改样）；
         - 字节闸门（非空 / 上限）**不在这一层**：上限来自配置，store 不读配置
           （见 ``SessionManager.upload_file``）；本方法假定 ``data`` 已被放行；
+        - **不建会话目录**（目录的创建是 ``create_session`` 的职责）：file 后端的
+          会话目录不在（已归档 / 刚被 ``archive`` 的 rename 搬走）→ 抛
+          :class:`SessionDirMissing`（``LookupError`` 子类，路由照旧折 404），
+          **不建目录、不写字节**。隐式建目录会把被搬走的 live 目录重建出来，制造
+          live + ``.archive`` 双存在（不可自愈，见 ``FileSessionStore.write_file``）。
+          **memory 后端没有目录、不做这项检查**（它是实例内的键空间，无目录可分裂）
+          ——两边在这条上语义不对称，不是漏了；
         - 返回的 ``FileRef.name`` 是实际落盘名（后缀可能被加过），``path`` 是
           本地绝对路径（memory 后端 None）。
         """

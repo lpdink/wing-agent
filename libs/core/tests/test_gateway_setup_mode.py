@@ -467,8 +467,16 @@ class TestEnterOperational:
             assert server.in_setup_mode is False
             assert not isinstance(server.runtime, _SetupRuntime)
             assert get_config().providers[0].name == "p"
-            assert "session-eviction" in server._background.jobs
-            assert "session-archive" in server._background.jobs
+            # 全部周期后台任务都在（清单的唯一一份答案在 wing.background）。
+            assert set(server._background.jobs) == {
+                "session-eviction",
+                "session-archive",
+                "session-catalog",
+                "archive-compress",
+                "db-reclaim",
+                "spill-retention",
+                "usage-rollup",
+            }
             # hooks 已加载（WingRuntime 构造的一部分）+ 后台任务在跑（lifespan 已请求）。
             assert server._background.running is True
 
