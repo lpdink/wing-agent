@@ -11,19 +11,28 @@
 //! the whole list must survive both.
 //!
 //! Each row is asserted by **full-value round-trip**: re-serializing the decoded
-//! mirror must reproduce the gateway's row exactly. serde silently drops unknown
+//! mirror must reproduce the gateway's row verbatim. serde silently drops unknown
 //! keys, so a hand-picked field subset would stay green while the mirror misses a
 //! field Python sends (e.g. `last_turn_end`); the round-trip turns any
 //! missing / extra / renamed / retyped field into a red test.
+//!
+//! `/api/session/info` is covered the same way: its body was the blind spot the
+//! `last_turn_end` / `last_turn_subtype` fields fell through (they have been on
+//! the wire since #230, `SessionInfoResponse` never mirrored them, so `wing wait`
+//! reported a constant `success` for error sessions).
 
 use wing_api_client::models::{
-    AsideRequest, AsideResponse, SessionListResponse, SessionListSnapshot,
+    AsideRequest, AsideResponse, SessionInfoResponse, SessionListResponse, SessionListSnapshot,
 };
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
 
 /// `POST /api/session/aside` 的真实 200 响应体（同一个生成器，同一份 freshness 门禁）。
 const ASIDE_WIRE: &str = include_str!("fixtures/aside_response_wire.json");
+
+/// `GET /api/session/info` 的真实 200 响应体：活跃行（全字段非 null）+ 一条
+/// 「还没收口过」的 legacy null 行（同一个生成器，同一份 freshness 门禁）。
+const INFO_WIRE: &str = include_str!("fixtures/session_info_wire.json");
 
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
@@ -165,4 +174,60 @@ fn aside_request_omits_or_carries_the_request_id() {
     let json = wire(&carried);
     assert_eq!(json["request_id"], "req-contract-aside-1");
     assert_eq!(json["session_id"], "s1");
+}
+
+// ── `GET /api/session/info` ───────────────────────────────────────────────
+
+/// The naive local ISO the fixture stamps on a closed turn (`last_turn_end`); same
+/// convention as `created_at` / `last_interaction`.
+const TURN_END_NAIVE: &str = "2026-01-02T05:06:07.123456";
+
+fn info_payload(key: &str) -> String {
+    let fixture: serde_json::Value = serde_json::from_str(INFO_WIRE).unwrap();
+    fixture[key].as_str().unwrap().to_string()
+}
+
+/// `SessionInfoResponse` 整值 round-trip：网关发的每一个键都要在镜像里有一个同名、
+/// 同值、同类型的字段。
+///
+/// 这条响应体此前不在门禁里——`last_turn_end` / `last_turn_subtype` 自 #230 起就在
+/// `/api/session/info` 上，镜像没声明，serde 静默丢掉（`wing wait` 的 idle 出口因此
+/// 把 error 会话报成 `success` + exit 0）。少一个字段、改一个名、换一个类型都会红。
+#[test]
+fn session_info_response_round_trips_real_gateway_bodies() {
+    for key in ["info_response", "info_response_legacy"] {
+        let raw = info_payload(key);
+        let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let info: SessionInfoResponse = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("{key}: the mirror must decode the gateway body: {e}"));
+        assert_row_round_trips(&info, &original);
+    }
+}
+
+/// The bug-specific shape, spelled out: both last-turn fields survive verbatim on the
+/// active row (non-null), and stay `None` — not dropped, not defaulted — on the
+/// legacy row that never closed a turn.
+#[test]
+fn session_info_response_carries_the_last_turn_fields() {
+    let active: SessionInfoResponse = serde_json::from_str(&info_payload("info_response")).unwrap();
+    assert_eq!(active.last_turn_end.as_deref(), Some(TURN_END_NAIVE));
+    assert_eq!(
+        active.last_turn_subtype.as_deref(),
+        Some("error_during_execution"),
+        "the gateway's verdict is what `wing wait` reports off the idle exit"
+    );
+    // The rest of the optional surface is non-null in the fixture too — a renamed /
+    // retyped field would otherwise fall back to a default and stay green.
+    assert_eq!(active.status, "idle");
+    assert_eq!(active.model_id.as_deref(), Some("qmodel_latest"));
+    assert!(!active.skills.is_empty());
+    assert!(!active.system_prompt.is_empty());
+    assert!(!active.tags.is_empty());
+    assert!(active.usage.is_some());
+    assert_eq!(active.context_stats.message_count, 7);
+
+    let legacy: SessionInfoResponse =
+        serde_json::from_str(&info_payload("info_response_legacy")).unwrap();
+    assert_eq!(legacy.last_turn_end, None);
+    assert_eq!(legacy.last_turn_subtype, None);
 }
