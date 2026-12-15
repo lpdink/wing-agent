@@ -24,11 +24,12 @@ from wing.chain import TrackedList
 from wing.common.utils import InvalidInputError, require_utf8
 from wing.common.logger import log
 from wing.config import get_config
-from wing.context import ContextManager
+from wing.context import COMPACT_FAILURE_ESCALATION, ContextManager
 from wing.event import (
     EventTarget,
     InterruptedEvent,
     LLMCallMetricsEvent,
+    NoticeEvent,
     SessionHistoryRefreshedEvent,
     SyncSessionEvent,
     ToolCallResultEvent,
@@ -112,6 +113,37 @@ def serialize_message(msg: Message) -> HistoryMessage:
     if msg.sender is not None:
         d["sender"] = msg.sender
     return d
+
+
+def compaction_failure_notice(
+    reason: str, attempt: int, retry_in_s: float
+) -> NoticeEvent:
+    """自动压缩失败的 `notice`（复用现成事件：零协议变更）。
+
+    `attempt` 是第 n 次**失败**（不是第 n 次尝试）；重试无次数上限（封顶
+    `COMPACT_RETRY_CAP_S` 一直重试），所以 `max_attempts` 留空——不发明一个假的上限。
+
+    级别：前两次 warning；连续第 `COMPACT_FAILURE_ESCALATION` 次起升级为 error。
+    那时上下文大概已经贴在窗口上，文案要指向**走得通**的那条出路：`/rewind`
+    把链尖退回更早的节点（`/compact` 发的同样是全上下文，同样超窗）。
+    """
+    if attempt >= COMPACT_FAILURE_ESCALATION:
+        return NoticeEvent(
+            level="error",
+            message=(
+                f"自动压缩连续失败 {attempt} 次：{reason}；{retry_in_s:.0f}s 后重试。"
+                "上下文持续超窗时主调用会被拒——请用 /rewind 回退到更早的节点"
+                "（/compact 同样是全上下文，同样超窗）"
+            ),
+            attempt=attempt,
+            retry_in_s=retry_in_s,
+        )
+    return NoticeEvent(
+        level="warning",
+        message=f"自动压缩失败（第 {attempt} 次）：{reason}；{retry_in_s:.0f}s 后重试",
+        attempt=attempt,
+        retry_in_s=retry_in_s,
+    )
 
 
 def tool_refs(tools: list[Tool]) -> list[str]:
@@ -318,7 +350,7 @@ class Session:
 
         self._context_manager = context_manager
         self._agent = agent
-        context_manager.on_history_refresh = self._publish_history_refresh
+        self._bind_context_manager(context_manager)
         agent.on_status_change = self._list_changed
 
         # 将 workspace 注入 agent 作为 Bash 工具的 cwd。
@@ -407,7 +439,7 @@ class Session:
         )
         old_agent.on_status_change = None
         self._agent.on_status_change = self._list_changed
-        self._context_manager.on_history_refresh = self._publish_history_refresh
+        self._bind_context_manager(self._context_manager)
         # 追加系统提示词是会话级内容（hook 注入的环境信息 + 追加指令），
         # 与模板无关：新 CM 上重新挂载持久化值（否则重启/切换后丢失）。
         if self._metadata.append_system_prompt:
@@ -760,6 +792,14 @@ class Session:
             target=target,
         )
 
+    def _bind_context_manager(self, context_manager: ContextManager) -> None:
+        """把 CM 的两个回调挂到本会话（构造 / 换模板两条路径共用）。
+
+        只在这里挂——两处各写一遍的接线漏掉一处，某条路径上的信号就静默消失。
+        """
+        context_manager.on_history_refresh = self._publish_history_refresh
+        context_manager.on_compaction_failed = self._publish_compaction_failed
+
     def _publish_history_refresh(self) -> None:
         if event_bus.subscribers_of(self.session_id):
             self.agent.emit(
@@ -769,6 +809,15 @@ class Session:
                     refresh=True,
                 )
             )
+
+    def _publish_compaction_failed(
+        self, reason: str, attempt: int, retry_in_s: float
+    ) -> None:
+        """自动压缩失败 → 会话作用域的 `notice`（不落盘、不终结 turn）。
+
+        走 agent 的 sink（事件的唯一发射出口，`session_id` / `target` 由它定型）。
+        """
+        self.agent.emit(compaction_failure_notice(reason, attempt, retry_in_s))
 
     @property
     def last_interaction(self) -> str | None:

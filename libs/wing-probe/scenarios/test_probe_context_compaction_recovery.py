@@ -1,11 +1,11 @@
-"""自动 / 手动压缩的**失败与恢复**路径：失败不留痕、下一轮重试、被抢占时让位。
+"""自动 / 手动压缩的**失败与恢复**路径：失败不留痕、退避、被抢占时让位。
 
 既有场景钉住的是成功路径的链形状与切点（`test_auto_compact.py` / `test_compact.py`）；
 本文件钉的是同一条链在"压缩没成功"时的事实：
 
 | 场景 | 契约 |
 |---|---|
-| `test_failed_background_compact_leaves_no_pending_and_retries` | 后台压缩失败 → aux 无 pending、活跃链零变更、`wing_compactions_total{mode="auto",outcome="failed"}` 计数；**下一轮组装重新触发**并成功，随后换入（红线过渡照旧成立） |
+| `test_failed_background_compact_backs_off_and_notifies` | 后台压缩失败 → aux 无 pending、活跃链零变更、`wing_compactions_total{mode="auto",outcome="failed"}` 计数、前端收到一条 warning 级 `notice`（attempt=1 / 60s 后重试 / 无 `max_attempts`）；**退避窗内**水位仍过线也不再发起压缩（压缩请求仍只有 1 次）；网关重启（新 CM，退避记忆是内存态）后立刻重试并成功，随后换入 |
 | `test_manual_compact_discards_a_running_background_compact` | 手动压缩抢占在飞的后台压缩：后台任务被取消且其结果不会换入；手动压缩自己的链形状成立 |
 | `test_tool_switch_during_manual_compact_aborts_the_compaction` | 压缩期间改链（工具集热切换注入 System Reminder）→ 409「session chain changed during compaction; retry」，链上零压缩痕迹、提醒消息保留 |
 | `test_corrupt_pending_compact_is_dropped_on_resume` | aux 里的 pending 载荷坏掉 → 加载期丢弃（删 aux）且会话照常可用，坏载荷绝不换入 |
@@ -13,7 +13,8 @@
 
 时序确定性来自两件事：假 Provider 的**剧本按到达顺序消费**，且非流式压缩响应可以把
 首帧延迟当作"压缩在飞"的窗口（`Turn(first_delay=…)`）。要"等后台压缩真的跑完"时
-用 `wait_pending`（落盘即确定）；要"等它失败"时轮询计数指标，而不是猜时长。
+用 `wait_pending`（落盘即确定）；要"等它失败"时轮询计数指标 + `notice` 事件，而不是
+猜时长。
 """
 
 from __future__ import annotations
@@ -127,6 +128,28 @@ async def _scrape(probe: Probe) -> MetricsText:
     return parse(body.decode("utf-8"))
 
 
+async def _wait_notices(
+    session: Session, *, count: int, deadline: float = 20.0
+) -> list:
+    """等到会话收到第 ``count`` 条 ``notice``（失败在后台 task 里，与主调用并发）。
+
+    等待点选在**事件已到达 WS**：后台压缩的失败时刻不可预测，而「记了 failed 计数」
+    与「notice 帧到达客户端」之间还隔着一次广播。
+    """
+    expires = time.monotonic() + deadline
+    while True:
+        notices = session.watch.events("notice")
+        if len(notices) >= count:
+            return notices
+        if time.monotonic() >= expires:
+            raise AssertionError(
+                f"expected {count} notice event(s) within {deadline:.0f}s, got "
+                f"{len(notices)}; timeline: "
+                f"{[event.type for event in session.timeline.all()]}"
+            )
+        await asyncio.sleep(0.05)
+
+
 async def _metric_or_zero(probe: Probe, name: str, **labels: str) -> float:
     """单次读计数；序列还没出现在暴露面上（KeyError）按 0 算。
 
@@ -151,25 +174,30 @@ def _chain_uuid_sequence(probe: Probe, session: Session) -> list[str]:
 )
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_failed_background_compact_leaves_no_pending_and_retries(
+async def test_failed_background_compact_backs_off_and_notifies(
     probe: Probe,
 ) -> None:
-    """后台压缩失败 → 无 pending、链零变更、计数 +1；下一轮重新触发并成功换入。
+    """后台压缩失败 → 无 pending、链零变更、计数 +1、一条 notice；退避窗内不重发。
 
     WHEN 第 3 轮组装跨过 early 阈值、后台压缩拿到的响应没有 ``<summary>`` 标签
     THEN ① 计数 `mode="auto", outcome="failed"` 为 1；② aux 里没有 pending（失败不
-    落待生效状态）、活跃链逐 uuid 未变；③ 下一轮组装**重新**触发压缩（失败不是
-    终态，任务已收尾），这一次成功 → pending 落盘；④ 再下一轮换入 → 链上出现压缩
-    节点（`assert_compact_transition` 过渡断言照旧成立）。
+    落待生效状态）、活跃链逐 uuid 未变；③ 前端收到一条 warning 级 `notice`
+    （`attempt=1` / `retry_in_s=60` / **没有** `max_attempts`——重试无上限）；④ 退避
+    窗内的下一轮虽然 token 水位仍过线（1200 ≥ 600），**不再**发起压缩请求（压缩
+    请求总数仍是 1）；⑤ 网关重启（新 CM：退避记忆是内存态，不在盘上）后的下一轮
+    立刻重试一次并成功 → pending 落盘，再下一轮换入（红线过渡照旧成立）。
 
-    剧本的第 3、4 轮都写成"无标签正文"、第 5、6 轮都带标签：主调用与压缩请求并发
+    ④ 是本场景的核心：失败没有记忆时，水位过线会让**每一个** round 都重发一次全
+    上下文压缩请求（生产实测 35 个 round → 35 次）。⑤ 顺带把「退避是实例状态，重启
+    即清零」钉成事实——那是预期行为，不是退避失效。
+
+    剧本的第 3、4 轮都写成"无标签正文"、第 7、8 轮都带标签：主调用与压缩请求并发
     到达，谁先消费哪一轮由事件循环决定，结论因此与到达顺序无关（这是既有自动压缩
     场景的同一条纪律）。
 
     剧本长度必须覆盖后台压缩的**每一次**调用：它的失败被 `_run` 的 `except` 吞成一条
-    WARNING（只有计数留痕），少写一轮不会立刻撞红，只会在网关日志里留一条
-    `LLM API error 500`——probe 的「多一次调用就 5xx」纪律在后台路径上失效，只能靠
-    剧本长度自己兜住。
+    WARNING，少写一轮不会立刻撞红，只会在网关日志里留一条 `LLM API error 500`——
+    probe 的「多一次调用就 5xx」纪律在后台路径上失效，只能靠剧本长度自己兜住。
     """
     probe.register(
         FAILURE_MODEL,
@@ -178,12 +206,15 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
         Turn.of(text="reply two", usage=_usage(900)),
         # ② 主调用 / 失败压缩共用：两者都不带 <summary> 标签（压缩那一侧因此提取失败）。
         Turn.of(text=BROKEN_SUMMARY_TEXT, usage=_usage(1200)),
-        Turn.of(text=BROKEN_SUMMARY_TEXT, usage=_usage(1500)),
-        # ③ 主调用 / 重试压缩共用：两者都带标签，重试成功。
+        Turn.of(text=BROKEN_SUMMARY_TEXT, usage=_usage(1200)),
+        # ③ 退避窗内的两轮：只有主调用（压缩请求被退避挡住，不消费剧本）。
+        Turn.of(text="reply three", usage=_usage(1500)),
+        Turn.of(text="reply four", usage=_usage(1800)),
+        # ④ 重启之后：重试压缩 + 并发的主调用共用（都带标签）。
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1800)),
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1800)),
-        # ④ 换入之后的一轮。
-        Turn.of(text="reply five", usage=_usage(2100)),
+        # ⑤ 换入之后的一轮。
+        Turn.of(text="post compact reply", usage=_usage(2100)),
     )
     session = await probe.session(model=FAILURE_MODEL)
 
@@ -197,7 +228,7 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
     before_trigger = probe.history(session)
     before_uuids = _chain_uuid_sequence(probe, session)
 
-    # ① 失败被计数（这是失败路径唯一的对外痕迹）。
+    # ① 失败被计数。
     await _wait_non_stream_requests(probe, FAILURE_MODEL, count=1)
     failed = await _metric(
         probe, "wing_compactions_total", mode="auto", outcome="failed"
@@ -211,21 +242,44 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
     assert len(after_failure.messages()) == len(before_trigger.messages())
     after_failure.assert_chain_invariants()
 
-    # ③ 下一轮重新触发：这一次成功 → pending 落盘。
+    # ③ 用户看得见：一条 warning 级 notice（第 1 次失败，60s 后重试，无次数上限）。
+    notices = await _wait_notices(session, count=1)
+    assert len(notices) == 1, [event.type for event in session.timeline.all()]
+    notice = notices[0].data
+    assert notice["level"] == "warning", notice
+    assert notice["attempt"] == 1, notice
+    assert notice["retry_in_s"] == 60.0, notice
+    assert "max_attempts" not in notice, notice
+    assert "can't extract summary" in notice["message"], notice
+    assert "60s 后重试" in notice["message"], notice
+
+    # ④ 退避窗内：水位仍过线（usage 1200 / 1500 ≥ early 600），但不再发起压缩。
     fourth = await session.chat("delta")
     assert fourth.data["subtype"] == "success", fourth.data
-    pending = await wait_pending(probe, session)
+    fifth = await session.chat("epsilon")
+    assert fifth.data["subtype"] == "success", fifth.data
+    assert len(_compact_requests(probe, FAILURE_MODEL)) == 1, probe.requests.summary()
+    assert probe.history(session).aux("pending_compact") is None
+    assert _chain_uuid_sequence(probe, session) != before_uuids, "主对话照常落链"
+    session.watch.assert_never("error")
+
+    # ⑤ 重启 = 新 CM：退避记忆（内存态）清零 → 立刻重试一次，这一次成功。
+    await probe.restart_gateway()
+    resumed = await probe.resume(session.session_id)
+    sixth = await resumed.chat("zeta")
+    assert sixth.data["subtype"] == "success", sixth.data
+    pending = await wait_pending(probe, resumed)
     assert pending["compact_content"].startswith(COMPACT_PREFIX), pending
     await _wait_non_stream_requests(probe, FAILURE_MODEL, count=2)
 
-    # ④ 换入：红线过渡断言（压缩节点取代被摘要区间、tail 重链接、aux 清空）。
-    before_apply = probe.history(session)
-    fifth = await session.chat("epsilon")
-    assert fifth.data["subtype"] == "success", fifth.data
-    after_apply = probe.history(session)
+    # ⑥ 换入：红线过渡断言（压缩节点取代被摘要区间、tail 重链接、aux 清空）。
+    before_apply = probe.history(resumed)
+    seventh = await resumed.chat("eta")
+    assert seventh.data["subtype"] == "success", seventh.data
+    after_apply = probe.history(resumed)
     material = assert_compact_transition(before_apply, after_apply, allow_trailing=True)
     assert material["compressed_messages"] >= 1, material
-    assert probe.history(session).aux("pending_compact") is None
+    assert probe.history(resumed).aux("pending_compact") is None
     after_apply.assert_chain_invariants()
     after_apply.assert_tool_pairing()
 
@@ -236,7 +290,7 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
         probe, "wing_compactions_total", mode="auto", outcome="applied"
     )
     assert applied == 1, applied
-    session.watch.assert_never("error")
+    resumed.watch.assert_never("error")
 
 
 @pytest.mark.probe_env(

@@ -25,12 +25,17 @@ from .compaction import (
     pick_cut,
     resolve_context_tokens,
 )
-from .manager import ContextManager, record_manual_compaction_failure
+from .manager import (
+    COMPACT_FAILURE_ESCALATION,
+    ContextManager,
+    record_manual_compaction_failure,
+)
 from .resources import preview_context_prompts
 from .snapshot import RequestSnapshot
 
 __all__ = [
     "CacheLedger",
+    "COMPACT_FAILURE_ESCALATION",
     "ContextManager",
     "CompactionAborted",
     "Compactor",

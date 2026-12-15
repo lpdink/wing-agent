@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Literal
 
 from wing.chain import TrackedList
@@ -82,6 +82,25 @@ def _record_compaction_tokens(mode: str, usage: LLMUsage) -> None:
         record_provider_tokens(_compaction_tokens, tokens, mode=mode, kind=kind)
 
 
+COMPACT_RETRY_BASE_S = 60.0
+"""自动压缩失败后的第一次退避（秒）；之后每次失败翻倍，封顶 `COMPACT_RETRY_CAP_S`。
+
+刻意是模块常量而不是配置项（与 `cache_ledger.MAX_CALLS` 同一处理：只观察不干预，
+不新增配置面）。
+"""
+
+COMPACT_RETRY_CAP_S = 900.0
+"""自动压缩失败退避的上限（秒）。重试**无次数上限**：封顶后每 900 s 再试一次。"""
+
+COMPACT_FAILURE_ESCALATION = 3
+"""连续第几次失败起，失败通知升级成 error 级（前几次是 warning）。"""
+
+#: 退避指数最多展开到「已经封顶」为止：长期重试会把失败计数攒到上千，而
+#: `BASE * 2 ** (count - 1)` 在那个量级会溢出 float。4 次翻倍已超过 CAP
+#: （60 × 16 = 960 > 900）。
+_MAX_BACKOFF_DOUBLINGS = 4
+
+
 class ContextManager:
     def __init__(
         self,
@@ -110,6 +129,10 @@ class ContextManager:
         self._session_id = session_id
         self._messages = messages
         self.on_history_refresh: Callable[[], None] | None = None
+        # 自动压缩失败通知：`fn(失败原因, 第 n 次失败, 退避秒数)`。与
+        # `on_history_refresh` 同族——CM 不碰 event_bus，展示口径（notice 的级别 /
+        # 文案）归上层。`attempt` 是第 n 次**失败**，不是第 n 次尝试。
+        self.on_compaction_failed: Callable[[str, int, float], None] | None = None
         self._workspace = resolve_resource_workspace(workspace)
 
         self._skills_patterns = skills_patterns or []
@@ -124,6 +147,11 @@ class ContextManager:
         self._pending_compact_task: asyncio.Task[None] | None = None
         self._pending_compact_result: PendingCompact | None = None
         self._pending_compact_result = self._load_pending_compact()
+        # 自动压缩失败记忆（纯内存：不落盘、不跨 resume）。没有它，失败的自动压缩
+        # 下一轮照样过 `need_early_trigger` 的水位线 → 每个 LLM round 重发一次全文
+        # 上下文请求（见 `_record_compact_failure`）。
+        self._compact_failure_count: int = 0
+        self._compact_not_before: float | None = None  # monotonic() 的退避截止时刻
         # 已就「悬空的 usage 边界」告警过的 uuid（同一个边界只报一次日志）。
         self._usage_trust_warned: str | None = None
 
@@ -491,7 +519,7 @@ class ContextManager:
         异步 compact 三步流程（无同步 fallback）：
         1. 有 pending result + tokens >= context_window_tokens → 尝试 apply
         2. 有 running task → 本次沿用旧窗口
-        3. tokens >= compact_window_tokens → 启动后台 compact task
+        3. tokens >= compact_window_tokens 且不在失败退避期内 → 启动后台 compact task
 
         Returns:
             LLMMessagesResult(messages, tools)——tools 为本次调用应使用的声明集。
@@ -543,7 +571,11 @@ class ContextManager:
                 return result(msgs)
 
         # ── Step 3: 该触发 early compact 了？ ──
-        if self.compactor.need_early_trigger(msgs, server_tokens):
+        # 退避期内不触发：失败没有记忆时水位仍然过线（上下文只增不减），于是每一个
+        # round 都会重发一次全上下文压缩请求。背压只看失败本身，不看水位。
+        if not self._compact_backoff_active() and self.compactor.need_early_trigger(
+            msgs, server_tokens
+        ):
             self._start_background_compact(
                 msgs,
                 model,
@@ -671,12 +703,66 @@ class ContextManager:
                 )
                 self._pending_compact_result = result
                 self._persist_pending_compact(result)
+                self._reset_compact_failures()
                 log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
             except Exception as e:
                 _compactions.inc(mode="auto", outcome="failed")
-                log.warning(f"Background compact failed: {e}")
+                delay = self._record_compact_failure()
+                log.warning(
+                    f"Background compact failed: {e} "
+                    f"(failure #{self._compact_failure_count}, retry in {delay:.0f}s)"
+                )
+                self.publish_compaction_failed(
+                    str(e), self._compact_failure_count, delay
+                )
 
         self._pending_compact_task = asyncio.create_task(_run())
+
+    # ── 自动压缩失败记忆 ────────────────────────
+
+    def _compact_backoff_active(self) -> bool:
+        """退避闸门：上一次自动压缩失败后，未到期前不再发起新的自动压缩。
+
+        只看退避，不看水位——到期之后仍由 `need_early_trigger` 决定（水位已被别处
+        降下来时不白跑一次）。
+        """
+        return (
+            self._compact_not_before is not None
+            and monotonic() < self._compact_not_before
+        )
+
+    def _record_compact_failure(self) -> float:
+        """记一次自动压缩失败：写退避截止时刻并返回本次退避秒数。
+
+        指数退避 `BASE · 2^(n-1)`，封顶 `CAP`；重试无次数上限。
+        """
+        self._compact_failure_count += 1
+        doublings = min(self._compact_failure_count - 1, _MAX_BACKOFF_DOUBLINGS)
+        delay = min(COMPACT_RETRY_BASE_S * 2**doublings, COMPACT_RETRY_CAP_S)
+        self._compact_not_before = monotonic() + delay
+        return delay
+
+    def _reset_compact_failures(self) -> None:
+        """压缩成功（产出 pending / 换入生效）→ 清掉失败记忆与退避。
+
+        两个零点：`_run` 的成功分支（产出待生效摘要）与 `_apply_pending_compact`
+        （换入落地，水位真的降下来了）。换模板（`switch_template` 重建 CM）与网关
+        重启同样从零开始——那时**立刻**重试一次是预期行为，不是退避失效。
+        """
+        self._compact_failure_count = 0
+        self._compact_not_before = None
+
+    def publish_compaction_failed(
+        self, reason: str, attempt: int, retry_in_s: float
+    ) -> None:
+        """把自动压缩失败交给上层（没挂回调时只有日志与指标，保持静默）。"""
+        if self.on_compaction_failed is None:
+            return
+        try:
+            self.on_compaction_failed(reason, attempt, retry_in_s)
+        except Exception as e:
+            # 通知是 best-effort：它自己失败不得把一次压缩失败变成 task 异常。
+            log.debug(f"Failed to deliver compaction failure notice: {e}")
 
     def _verify_snapshot_valid(self, msgs: list[Message]) -> int | None:
         """校验 pending compact 的 start/end UUID 仍在当前消息列表里。
@@ -770,6 +856,7 @@ class ContextManager:
         self._messages.extend_detached([compact_node, *relink_tail])
         self._messages.set_tip(prev_uuid)
         _compactions.inc(mode="auto", outcome="applied")
+        self._reset_compact_failures()
 
         self._pending_compact_task = None
         self._pending_compact_result = None

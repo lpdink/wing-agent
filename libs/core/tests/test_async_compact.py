@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import pytest
 
 from _support import default_compactor, make_cm
 from wing.context import Compactor, ContextManager, PendingCompact
+from wing.context import manager as manager_module
 from wing.schema import LLMResponse, LLMUsage, MediaRef, Message, TextBlock
 
 
@@ -477,3 +478,199 @@ class TestRelinkPreservesTailFacts:
         assert copy.media is not None and copy.media[0].id == "a" * 64
         # 链坐标：parent 指向压缩节点（tail 的第一条）。
         assert copy.parent_uuid == active[0].uuid
+
+
+# ===================================================================
+# 8. 自动压缩失败记忆 + 退避
+# ===================================================================
+
+
+def _scripted_provider(failures: int = 1) -> tuple[Any, list[list[Message]]]:
+    """假 provider：前 `failures` 次调用抛错，之后返回合法摘要；返回 (provider, 调用留档)。"""
+    calls: list[list[Message]] = []
+
+    async def _gen(
+        self,
+        messages: list[Message],
+        model: str,
+        tools: list | None = None,
+        stream: bool = False,
+        options: object = None,
+    ) -> AsyncIterator[LLMResponse]:
+        calls.append(messages)
+        if len(calls) <= failures:
+            raise RuntimeError("LLM call failed")
+        yield LLMResponse(
+            content="<summary>compressed</summary>",
+            usage=LLMUsage(prompt_tokens=5000, completion_tokens=200),
+        )
+
+    return type("ScriptedProvider", (), {"generate": _gen})(), calls
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """注入 `wing.context.manager.monotonic` 的假时钟（推进它来跨过退避窗）。"""
+    now = [10_000.0]
+    monkeypatch.setattr(manager_module, "monotonic", lambda: now[0])
+    return now
+
+
+async def _round(cm: ContextManager, provider: Any) -> None:
+    """一个 LLM round 的组装，并把这一轮发起的后台压缩收完（真实轮次的间隔语义）。"""
+    await cm.get_messages_for_llm(
+        model="m", model_provider=provider, current_tools=lambda: []
+    )
+    task = cm._pending_compact_task
+    if task is not None:
+        await task
+
+
+def _overflowing_cm(tmp_dir: Path) -> ContextManager:
+    """窗口压到 200 / 保留 50（early = 150）：三条消息就跨过触发线（且有可压前缀）。"""
+    cm = _make_cm(
+        tmp_dir, compactor=Compactor(context_window_tokens=200, keep_recent_tokens=50)
+    )
+    cm.add_message(Message(role="user", content="x" * 800))
+    cm.add_message(
+        Message(role="assistant", content_blocks=[TextBlock(text="y" * 800)])
+    )
+    cm.add_message(Message(role="user", content="z" * 100))
+    return cm
+
+
+class TestCompactionFailureBackoff:
+    @pytest.mark.asyncio
+    async def test_failure_blocks_retry_until_backoff_expires(self, tmp_dir, clock):
+        """失败 → 退避窗内下一轮不再发起（水位仍过线也不发）；到期后重试一次。"""
+        cm = _overflowing_cm(tmp_dir)
+        provider, calls = _scripted_provider(failures=99)
+
+        await _round(cm, provider)
+        assert len(calls) == 1
+        assert cm._pending_compact_result is None
+        assert cm._compact_failure_count == 1
+        assert cm._compact_not_before == clock[0] + 60.0
+
+        # 退避窗内：token 水位没变（仍然过线），但这一轮不发起压缩。
+        clock[0] += 59.0
+        await _round(cm, provider)
+        assert cm._pending_compact_task is None
+        assert len(calls) == 1
+
+        # 到期：再试一次；仍失败 → 退避翻倍。
+        clock[0] += 1.0
+        await _round(cm, provider)
+        assert len(calls) == 2
+        assert cm._compact_failure_count == 2
+        assert cm._compact_not_before == clock[0] + 120.0
+
+    @pytest.mark.asyncio
+    async def test_backoff_doubles_then_caps(self, tmp_dir, clock):
+        """连续失败：60 → 120 → 240 → 480 → 900 → 900（封顶后不再增长）。"""
+        cm = _overflowing_cm(tmp_dir)
+        provider, calls = _scripted_provider(failures=99)
+
+        delays: list[float] = []
+        for _ in range(6):
+            await _round(cm, provider)
+            assert cm._compact_not_before is not None
+            delays.append(cm._compact_not_before - clock[0])
+            # 退避到期的时刻恰好放行（判据是 monotonic() < not_before）。
+            clock[0] = cm._compact_not_before
+        assert delays == [60.0, 120.0, 240.0, 480.0, 900.0, 900.0]
+        assert len(calls) == 6
+
+    @pytest.mark.asyncio
+    async def test_success_resets_failure_memory(self, tmp_dir, clock):
+        """成功一次（产出待生效摘要）→ 失败计数与退避一起归零。"""
+        cm = _overflowing_cm(tmp_dir)
+        provider, calls = _scripted_provider(failures=1)  # 第 1 次失败，第 2 次成功
+
+        await _round(cm, provider)
+        assert cm._compact_failure_count == 1 and cm._compact_not_before is not None
+
+        clock[0] += 60.0
+        await _round(cm, provider)
+        assert cm._pending_compact_result is not None
+        assert cm._compact_failure_count == 0
+        assert cm._compact_not_before is None
+
+    @pytest.mark.asyncio
+    async def test_apply_also_clears_failure_memory(self, tmp_dir, clock):
+        """换入落地同样是零点（手塞失败记忆，apply 之后归零）。"""
+        cm = _overflowing_cm(tmp_dir)
+        head = cm._messages[0]
+        cm._compact_failure_count = 3
+        cm._compact_not_before = clock[0] + 900.0
+        cm._pending_compact_result = PendingCompact(
+            compact_content="[Compact] summary",
+            start_uuid=head.uuid,  # ty: ignore[invalid-argument-type]
+            end_uuid=head.uuid,  # ty: ignore[invalid-argument-type]
+        )
+        msgs = [node for node in cm._messages if isinstance(node, Message)]
+        end_idx = cm._verify_snapshot_valid(msgs)
+        assert end_idx is not None
+
+        cm._apply_pending_compact(msgs, end_idx)
+
+        assert cm._compact_failure_count == 0
+        assert cm._compact_not_before is None
+
+    @pytest.mark.asyncio
+    async def test_manual_compact_ignores_backoff(self, tmp_dir, clock):
+        """手动 `/compact` 不看退避（用户显式要求「现在压」）。"""
+        cm = _overflowing_cm(tmp_dir)
+        provider, calls = _scripted_provider(failures=1)  # 自动那次失败，手动这次成功
+
+        await _round(cm, provider)
+        assert cm._compact_failure_count == 1
+
+        clock[0] += 1.0  # 仍在 60s 退避窗内
+        original, compressed = await cm.do_manual_compact(
+            model="m", model_provider=provider, current_tools=lambda: []
+        )
+
+        assert (original, compressed) == (5000, 200)
+        assert len(calls) == 2
+        # 手动压缩的节点落在链尖。
+        chain = [node for node in cm._messages if isinstance(node, Message)]
+        assert chain[-1].sender == "compaction"
+
+    @pytest.mark.asyncio
+    async def test_each_failure_notifies_attempt_and_delay(self, tmp_dir, clock):
+        """回调口径：`(失败原因, 第 n 次失败, 退避秒数)`——n 是失败序号，不是尝试序号。"""
+        cm = _overflowing_cm(tmp_dir)
+        seen: list[tuple[str, int, float]] = []
+        cm.on_compaction_failed = lambda reason, attempt, delay: seen.append(
+            (reason, attempt, delay)
+        )
+        provider, calls = _scripted_provider(failures=99)
+
+        for _ in range(3):
+            await _round(cm, provider)
+            clock[0] = cm._compact_not_before or clock[0]
+
+        assert len(calls) == 3
+        assert [attempt for _, attempt, _ in seen] == [1, 2, 3]
+        assert [delay for _, _, delay in seen] == [60.0, 120.0, 240.0]
+        assert all("LLM call failed" in reason for reason, _, _ in seen)
+
+    @pytest.mark.asyncio
+    async def test_notice_callback_failure_does_not_break_the_task(
+        self, tmp_dir, clock
+    ):
+        """通知是 best-effort：回调抛错不得把一次压缩失败变成后台 task 异常。"""
+        cm = _overflowing_cm(tmp_dir)
+
+        def broken(reason: str, attempt: int, delay: float) -> None:
+            raise RuntimeError("notice sink broke")
+
+        cm.on_compaction_failed = broken
+        provider, calls = _scripted_provider(failures=99)
+
+        await _round(cm, provider)  # callback 抛错会被收住，_round 不会炸
+
+        assert len(calls) == 1
+        assert cm._compact_failure_count == 1
+        assert cm._compact_not_before == clock[0] + 60.0
