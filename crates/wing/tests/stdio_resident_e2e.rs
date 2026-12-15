@@ -18,19 +18,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
 
 mod common;
 
 use common::e2e::{
-    assert_live_subscription, is_websocket_upgrade, read_request, request_path, send_connected,
-    send_json, start_fake_gateway, upgrade_websocket, wing_command,
+    ScriptedEvents, assert_live_subscription, is_websocket_upgrade, read_request, request_path,
+    send_connected, send_json, start_fake_gateway, upgrade_websocket, wing_command,
 };
 
 const SESSION_ID: &str = "20260101-000000-resident";
@@ -91,7 +90,7 @@ struct FakeGateway {
     scenario: Scenario,
     /// 每条 `POST /api/session/send` 的正文（按到达顺序）。
     sends: Mutex<Vec<String>>,
-    subscriptions: Mutex<Vec<Vec<u8>>>,
+    subscriptions: Mutex<Vec<Value>>,
     /// interrupt 请求计数。
     interrupts: AtomicUsize,
     /// HTTP → WS 的通知口（WS 升级后由 WS 任务取走）。
@@ -158,7 +157,8 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
                 r#"{{"session_id":"{SESSION_ID}","template_name":"default","workspace":null,"backend":"memory"}}"#
             ),
             "/api/session/subscribe" => {
-                gateway.subscriptions.lock().unwrap().push(body);
+                let subscription = serde_json::from_slice(&body).unwrap_or_default();
+                gateway.subscriptions.lock().unwrap().push(subscription);
                 r#"{"ok":true}"#.to_string()
             }
             "/api/session/send" => {
@@ -201,50 +201,52 @@ async fn drive_ws(
     loop {
         tokio::select! {
             Some(event) = events.recv() => {
+                let subscription = gateway.subscriptions.lock().unwrap().last().cloned();
+                let mut output = ScriptedEvents { ws: &mut ws, subscription: subscription.as_ref() };
                 match (gateway.scenario, event) {
                     (Scenario::Turns, HttpEvent::Send { seq }) => {
-                        emit_turn(&mut ws, seq).await;
+                        emit_turn(&mut output, seq).await;
                     }
                     (Scenario::HoldFirstTurn, HttpEvent::Send { seq: 1 }) => {
-                        emit(&mut ws, turn_started_event()).await;
-                        emit(&mut ws, assistant_event("slow")).await;
+                        emit(&mut output, turn_started_event()).await;
+                        emit(&mut output, assistant_event("slow")).await;
                     }
                     (Scenario::HoldFirstTurn, HttpEvent::FinishFirstTurn) => {
-                        emit_result(&mut ws, "turn-1", false).await;
+                        emit_result(&mut output, "turn-1", false).await;
                     }
                     (Scenario::Interrupt, HttpEvent::Send { .. }) => {
                         if !started {
                             started = true;
-                            emit(&mut ws, turn_started_event()).await;
-                            emit(&mut ws, assistant_event("cut")).await;
+                            emit(&mut output, turn_started_event()).await;
+                            emit(&mut output, assistant_event("cut")).await;
                         }
                     }
                     (Scenario::Interrupt, HttpEvent::Interrupt) => {
-                        emit(&mut ws, interrupted_event()).await;
+                        emit(&mut output, interrupted_event()).await;
                     }
                     (Scenario::InTurnForward, HttpEvent::Send { seq }) => {
                         if seq == 1 {
-                            emit(&mut ws, turn_started_event()).await;
-                            emit(&mut ws, assistant_event("long")).await;
+                            emit(&mut output, turn_started_event()).await;
+                            emit(&mut output, assistant_event("long")).await;
                         } else {
                             // 第二条消息到达 = 第一轮可以收口了。
-                            emit_result(&mut ws, "turn-1", false).await;
+                            emit_result(&mut output, "turn-1", false).await;
                         }
                     }
                     (Scenario::ErrorThenSuccess, HttpEvent::Send { seq }) => {
-                        emit(&mut ws, turn_started_event()).await;
+                        emit(&mut output, turn_started_event()).await;
                         if seq == 1 {
-                            emit_result(&mut ws, "", true).await;
+                            emit_result(&mut output, "", true).await;
                         } else {
-                            emit_result(&mut ws, &format!("turn-{seq}"), false).await;
+                            emit_result(&mut output, &format!("turn-{seq}"), false).await;
                         }
                     }
                     (Scenario::ErrorTurn, HttpEvent::Send { .. }) => {
-                        emit(&mut ws, turn_started_event()).await;
-                        emit_result(&mut ws, "", true).await;
+                        emit(&mut output, turn_started_event()).await;
+                        emit_result(&mut output, "", true).await;
                     }
                     (Scenario::StreamingTurn, HttpEvent::Send { .. }) => {
-                        emit_streaming_turn(&mut ws).await;
+                        emit_streaming_turn(&mut output).await;
                     }
                     // 其余组合（如 Turns 场景收到 Interrupt）：不推事件。
                     _ => {}
@@ -259,40 +261,44 @@ async fn drive_ws(
     }
 }
 
-async fn emit(ws: &mut WebSocketStream<TcpStream>, event: Value) {
-    let _ = ws.send(Message::Text(event.to_string().into())).await;
+async fn emit(output: &mut ScriptedEvents<'_>, event: Value) {
+    let _ = output.send(event).await;
 }
 
 /// 一轮的完整事件序列（turn_started → assistant → result → done）。
-async fn emit_turn(ws: &mut WebSocketStream<TcpStream>, seq: usize) {
-    emit(ws, turn_started_event()).await;
-    emit(ws, assistant_event(&format!("turn-{seq}"))).await;
-    emit_result(ws, &format!("turn-{seq}"), false).await;
+async fn emit_turn(output: &mut ScriptedEvents<'_>, seq: usize) {
+    emit(output, turn_started_event()).await;
+    emit(output, assistant_event(&format!("turn-{seq}"))).await;
+    emit_result(output, &format!("turn-{seq}"), false).await;
 }
 
 /// 轮末两帧（`turn_result` → `done`）：后端每条收口路径的真实帧序。`done` 是轮末
 /// 信号（前端不得据此多产帧、也不得把它当成新的一轮）。
-async fn emit_result(ws: &mut WebSocketStream<TcpStream>, text: &str, is_error: bool) {
-    emit(ws, result_event(text, is_error)).await;
-    emit(ws, done_event()).await;
+async fn emit_result(output: &mut ScriptedEvents<'_>, text: &str, is_error: bool) {
+    emit(output, result_event(text, is_error)).await;
+    emit(output, done_event()).await;
 }
 
 /// 流式轮次：reasoning → text → tool_use 增量 → 快照 → 工具结果 → result。
 ///
 /// 覆盖三种块（thinking / text / tool_use）与全部收口点（类型切换、
 /// `is_final`、消息收口），是 `--include-partial-messages` e2e 的素材。
-async fn emit_streaming_turn(ws: &mut WebSocketStream<TcpStream>) {
-    emit(ws, turn_started_event()).await;
-    emit(ws, reasoning_delta_event("pon")).await;
-    emit(ws, reasoning_delta_event("der")).await;
-    emit(ws, text_delta_event("Hel")).await;
-    emit(ws, text_delta_event("lo")).await;
-    emit(ws, tool_delta_event("call_1", "Bash", "{\"cmd", false)).await;
-    emit(ws, tool_delta_event("call_1", "Bash", "\": \"ls\"}", false)).await;
-    emit(ws, tool_delta_event("call_1", "Bash", "", true)).await;
-    emit(ws, assistant_with_tool_event()).await;
-    emit(ws, tool_result_turn_event()).await;
-    emit_result(ws, "turn-1", false).await;
+async fn emit_streaming_turn(output: &mut ScriptedEvents<'_>) {
+    emit(output, turn_started_event()).await;
+    emit(output, reasoning_delta_event("pon")).await;
+    emit(output, reasoning_delta_event("der")).await;
+    emit(output, text_delta_event("Hel")).await;
+    emit(output, text_delta_event("lo")).await;
+    emit(output, tool_delta_event("call_1", "Bash", "{\"cmd", false)).await;
+    emit(
+        output,
+        tool_delta_event("call_1", "Bash", "\": \"ls\"}", false),
+    )
+    .await;
+    emit(output, tool_delta_event("call_1", "Bash", "", true)).await;
+    emit(output, assistant_with_tool_event()).await;
+    emit(output, tool_result_turn_event()).await;
+    emit_result(output, "turn-1", false).await;
 }
 
 // ============================================================
@@ -1028,6 +1034,11 @@ async fn resident_emits_no_stream_frames_without_the_flag() {
     assert_eq!(assistant["message"]["id"], "msg_a-1");
     assert_eq!(assistant["message"]["stop_reason"], "tool_use");
     assert_eq!(assistant["message"]["content"][1]["text"], "Hello");
+    assert!(
+        frames
+            .iter()
+            .any(|f| { f["type"] == "user" && f["tool_use_result"]["tool_use_id"] == "call_1" })
+    );
 
     wing.close_stdin();
     wing.expect_exit(0).await;

@@ -16,6 +16,7 @@ use crate::stdio::ndjson::{
 use crate::stdio::stdout::StdoutSink;
 use crate::stdio::stream::StreamState;
 
+// Keep this list in sync with the events consumed by `handle_event` and its format handlers.
 pub(super) fn live_kinds(format: &OutputFormat, partial: bool) -> Vec<&'static str> {
     let mut kinds = vec![
         "turn_started",
@@ -27,7 +28,7 @@ pub(super) fn live_kinds(format: &OutputFormat, partial: bool) -> Vec<&'static s
     match format {
         OutputFormat::Text | OutputFormat::Json => {}
         OutputFormat::StreamJson => {
-            // The gateway sends initial metadata directly. Keep session-scoped init events too.
+            // The gateway currently sends initialization directly, independent of the allowlist.
             kinds.extend(["session_init", "assistant_turn", "tool_result_turn"]);
             if partial {
                 kinds.extend(["text", "reasoning", "tool_call_stream"]);
@@ -783,6 +784,29 @@ mod tests {
                     "turn_result"
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn live_kinds_are_gateway_event_names() {
+        // The Python wire-contract tests tie these generated frames to the gateway registry.
+        let frames: Vec<serde_json::Value> = include_str!("../../tests/fixtures/wire_events.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for format in [
+            OutputFormat::Text,
+            OutputFormat::Json,
+            OutputFormat::StreamJson,
+        ] {
+            for partial in [false, true] {
+                for kind in live_kinds(&format, partial) {
+                    assert!(
+                        frames.iter().any(|frame| frame["type"] == kind),
+                        "{format:?} subscribed to an unknown gateway event: {kind}"
+                    );
+                }
+            }
         }
     }
 

@@ -250,9 +250,39 @@ pub async fn send_json_with_status(
     stream.write_all(response.as_bytes()).await
 }
 
-pub fn assert_live_subscription(requests: &[Vec<u8>], session_id: &str, kinds: &[&str]) {
+/// Filters scripted session events using the request actually received by the fake gateway.
+pub struct ScriptedEvents<'a> {
+    pub ws: &'a mut WebSocketStream<TcpStream>,
+    pub subscription: Option<&'a serde_json::Value>,
+}
+
+impl ScriptedEvents<'_> {
+    pub async fn send(
+        &mut self,
+        event: serde_json::Value,
+    ) -> tokio_tungstenite::tungstenite::Result<()> {
+        let Some(subscription) = self.subscription else {
+            return Ok(());
+        };
+        let allowed = match event["type"].as_str() {
+            Some("session_init" | "context_stats") => true,
+            Some("sync_session") => subscription["replay"] != false,
+            _ => subscription["kinds"]
+                .as_array()
+                .is_none_or(|kinds| kinds.contains(&event["type"])),
+        };
+        if allowed {
+            self.ws
+                .send(Message::Text(event.to_string().into()))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+pub fn assert_live_subscription(requests: &[serde_json::Value], session_id: &str, kinds: &[&str]) {
     assert_eq!(requests.len(), 1, "expected exactly one subscription");
-    let body: serde_json::Value = serde_json::from_slice(&requests[0]).unwrap();
+    let body = &requests[0];
     assert_eq!(body["session_id"], session_id, "{body}");
     assert_eq!(body["replay"], false, "{body}");
 

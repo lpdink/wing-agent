@@ -12,18 +12,16 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use futures_util::SinkExt;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
-use tokio_tungstenite::tungstenite::Message;
 
 mod common;
 
 use common::e2e::{
-    assert_live_subscription, is_websocket_upgrade, read_request, request_path, run_wing,
-    send_connected, send_json, send_json_with_status, start_fake_gateway, upgrade_websocket,
-    wait_for_ws_disconnect,
+    ScriptedEvents, assert_live_subscription, is_websocket_upgrade, read_request, request_path,
+    run_wing, send_connected, send_json, send_json_with_status, start_fake_gateway,
+    upgrade_websocket, wait_for_ws_disconnect,
 };
 
 const SESSION_ID: &str = "20260101-000000-one-shot";
@@ -111,7 +109,7 @@ struct FakeGateway {
 
 #[derive(Default)]
 struct Requests {
-    subscriptions: Vec<Vec<u8>>,
+    subscriptions: Vec<Value>,
     sends: usize,
     sent_before_subscribe: bool,
 }
@@ -131,12 +129,19 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
                 return;
             }
             gateway.prompt_received.notified().await;
+            let subscription = gateway
+                .requests
+                .lock()
+                .unwrap()
+                .subscriptions
+                .last()
+                .cloned();
+            let mut events = ScriptedEvents {
+                ws: &mut ws,
+                subscription: subscription.as_ref(),
+            };
             for frame in (gateway.script)() {
-                if ws
-                    .send(Message::Text(frame.to_string().into()))
-                    .await
-                    .is_err()
-                {
+                if events.send(frame).await.is_err() {
                     return;
                 }
             }
@@ -159,7 +164,13 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
                     .to_string()
             }
             "/api/session/subscribe" => {
-                gateway.requests.lock().unwrap().subscriptions.push(body);
+                let subscription = serde_json::from_slice(&body).unwrap_or_default();
+                gateway
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .subscriptions
+                    .push(subscription);
                 if gateway.reject_subscription {
                     let payload = json!({"detail": SUBSCRIPTION_ERROR}).to_string();
                     if send_json_with_status(&mut stream, "400 Bad Request", &payload)
