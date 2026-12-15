@@ -877,7 +877,9 @@ fn print_session_info(info: &SessionInfoResponse, usage: Option<&InfoUsage>) {
     }
     println!("yolo:                {}", info.yolo);
     if let Some(ref name) = info.session_name {
-        println!("session_name:        {name}");
+        // 历史数据里还有多行标题（自动标题收成一行之前落盘的，老会话不重写盘）：
+        // 键值表不能被一个换行撑成两行。`wing ps` 表体与侧边栏本来就折叠过。
+        println!("session_name:        {}", common::single_line(name));
     }
     if let Some(ref parent) = info.parent_session_id {
         println!("parent:              {parent}");

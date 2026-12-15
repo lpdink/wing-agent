@@ -26,8 +26,8 @@
 //! reported a constant `success` for error sessions).
 
 use wing_api_client::models::{
-    AsideRequest, AsideResponse, SessionInfoResponse, SessionListResponse, SessionListSnapshot,
-    SessionStatusResponse,
+    AsideRequest, AsideResponse, CreateSessionRequest, CreateSessionResponse, SessionInfoResponse,
+    SessionListResponse, SessionListSnapshot, SessionStatusResponse,
 };
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
@@ -42,6 +42,9 @@ const INFO_WIRE: &str = include_str!("fixtures/session_info_wire.json");
 /// `GET /api/session/status` 的真实 200 响应体：`wing wait` 1 Hz 轮询解码的那一份
 /// （同一个生成器，同一份 freshness 门禁）。
 const STATUS_WIRE: &str = include_str!("fixtures/session_status_wire.json");
+
+/// `POST /api/session/create` 的真实 200 响应体（同上；`title` 是非 null 样本）。
+const CREATE_WIRE: &str = include_str!("fixtures/session_create_wire.json");
 
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
@@ -272,4 +275,66 @@ fn session_info_response_carries_the_last_turn_fields() {
         serde_json::from_str(&info_payload("info_response_legacy")).unwrap();
     assert_eq!(legacy.last_turn_end, None);
     assert_eq!(legacy.last_turn_subtype, None);
+}
+
+// ── `POST /api/session/create` ────────────────────────────────────────────
+
+fn create_payload() -> String {
+    let fixture: serde_json::Value = serde_json::from_str(CREATE_WIRE).unwrap();
+    fixture["create_response"].as_str().unwrap().to_string()
+}
+
+/// `CreateSessionResponse` 全值往返（**`title` 是非 null 样本**）。
+///
+/// `title` 与 `parent_session_id` 都带 `#[serde(default)]`：Python 侧改名 / 改类型时
+/// serde 会静默回落 `None`（调用方眼里就是"网关没记录标题"）而测试全绿。所以既断言
+/// 那个值，又走全值往返——多字段 / 少字段 / 改名 / 改类型都会红。
+#[test]
+fn create_session_response_decodes_and_round_trips() {
+    let raw = create_payload();
+    let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let resp: CreateSessionResponse = serde_json::from_str(&raw).unwrap();
+
+    assert_eq!(resp.session_id, "20260102-030405-a1b2c3d4");
+    assert_eq!(resp.template_name, "default");
+    assert_eq!(resp.workspace.as_deref(), Some("/tmp/contract-ws"));
+    assert_eq!(resp.backend, "file");
+    assert_eq!(resp.parent_session_id, None);
+    assert_eq!(resp.title.as_deref(), Some("p-46 proposal title"));
+
+    assert_row_round_trips(&resp, &original);
+}
+
+/// 老网关的响应里**没有** `title` 这个键（它对未知请求字段是 `extra='ignore'`，会把
+/// 请求里的 title 静默吞掉）→ 镜像必须回落 `None`，读回校验才判得出"没记录"。
+///
+/// 样本由真 fixture 删键得来，不是手写 JSON。
+#[test]
+fn a_response_without_the_title_field_still_decodes() {
+    let mut body: serde_json::Value = serde_json::from_str(&create_payload()).unwrap();
+    body.as_object_mut().unwrap().remove("title");
+
+    let resp: CreateSessionResponse = serde_json::from_str(&body.to_string()).unwrap();
+
+    assert_eq!(resp.title, None);
+    assert_eq!(resp.session_id, "20260102-030405-a1b2c3d4");
+}
+
+/// 请求体的两种形状：`title` 为 `None` 时**省略键**（`skip_serializing_if`），`Some`
+/// 时原样带上——空值发出去会被网关的"空标题 400"挡掉整个创建。
+#[test]
+fn create_session_request_omits_or_carries_the_title() {
+    let untitled = CreateSessionRequest::default();
+    let json = wire(&untitled);
+    assert!(
+        json.get("title").is_none(),
+        "None must omit the key, got {json}"
+    );
+
+    let titled = CreateSessionRequest {
+        title: Some("p-46 proposal title".into()),
+        ..Default::default()
+    };
+    let json = wire(&titled);
+    assert_eq!(json["title"], "p-46 proposal title");
 }

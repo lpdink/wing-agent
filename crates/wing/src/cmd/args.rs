@@ -64,6 +64,15 @@ pub struct RunArgs {
     #[arg(long = "tag", value_delimiter = ',')]
     pub tag: Vec<String>,
 
+    /// Name the session at creation (born named).
+    ///
+    /// Create-time only: the title lands in the same request as the session,
+    /// so there is no "visible in `wing ps` but still unnamed" window. Blank /
+    /// non-UTF-8 is a 400 (nothing is created). With -r the resumed session
+    /// keeps its name (rename it with `wing update <sid> --title <title>`).
+    #[arg(long = "title")]
+    pub title: Option<String>,
+
     /// Do not register a wake-up on the new session (the implicit default is on).
     ///
     /// Without this flag `wing run` asks the gateway to wake MY session

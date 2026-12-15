@@ -54,6 +54,12 @@ pub struct NewArgs {
     /// Tags attached at creation (repeatable / comma-separated).
     #[arg(long = "tag", value_delimiter = ',')]
     pub tag: Vec<String>,
+
+    /// Name the session at creation (born named: the title lands in the same
+    /// request as the session, so `wing ps` shows it immediately). Blank /
+    /// non-UTF-8 is a 400 and creates nothing.
+    #[arg(long = "title")]
+    pub title: Option<String>,
 }
 
 /// Output of `wing new`.
@@ -107,6 +113,8 @@ async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
         workspace,
         // Atomic: the session is born tagged (no dispatch-without-tags window).
         tags: (!args.tag.is_empty()).then(|| args.tag.clone()),
+        // 出生即带名（同一条"原子"理由：没有"已可见但还没名字"的窗口）。
+        title: args.title.clone(),
         parent_session_id: requested_parent.clone(),
         ..Default::default()
     };
@@ -122,6 +130,8 @@ async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
         requested_parent.as_deref(),
         resp.parent_session_id.as_deref(),
     );
+    // 标题同理（老网关对未知请求字段是 extra='ignore'：会被静默吞掉）。
+    common::warn_if_title_dropped(args.title.as_deref(), resp.title.as_deref());
 
     Ok(NewOutput {
         session_id: resp.session_id,

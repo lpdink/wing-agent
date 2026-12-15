@@ -719,6 +719,8 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
             backend: None,
             // Atomic: the session is born tagged (no dispatch-without-tags window).
             tags: (!args.tag.is_empty()).then(|| args.tag.clone()),
+            // stdio 路径本次不开 `--title`：标题仍由首条用户消息自动命名。
+            title: None,
             // create-or-adopt：给了 id 就是它（已存在则被收养）。
             session_id: args.session_id.clone(),
             // 血缘（软信号）：`WING_SESSION_ID` 是本进程被谁拉起的证据；收养

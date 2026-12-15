@@ -309,6 +309,26 @@ pub fn warn_if_parent_dropped(requested: Option<&str>, read_back: Option<&str>) 
     }
 }
 
+/// 请求了创建期标题却读回不一致 → 网关没有记录它。
+///
+/// 老网关对未知请求字段是 `extra='ignore'`：`title` 会被**静默吞掉**，会话于是按
+/// 首条用户消息自动命名（撞名的老毛病原样回来）。所以只在**确实请求了标题**时比
+/// ——没请求就没有"丢"可言，读回什么都正常。
+pub fn title_was_dropped(requested: Option<&str>, read_back: Option<&str>) -> bool {
+    requested.is_some() && read_back != requested
+}
+
+/// `warn_if_parent_dropped` 的同形兄弟：读回不一致就留一条 warning。
+pub fn warn_if_title_dropped(requested: Option<&str>, read_back: Option<&str>) {
+    if title_was_dropped(requested, read_back) {
+        tracing::warn!(
+            title = ?requested,
+            read_back = ?read_back,
+            "gateway did not record the session title"
+        );
+    }
+}
+
 pub(crate) async fn add_resume_tags(
     http: &GatewayApiClient,
     session_id: &str,
@@ -550,6 +570,17 @@ mod tests {
             counts(Some(OsStr::new("  sched  "))),
             "非空就够，好坏归身份闸门"
         );
+    }
+
+    /// 读回校验只在**确实请求了标题**时判"丢"：没请求就没有丢可言。
+    #[test]
+    fn a_title_only_counts_as_dropped_when_it_was_requested() {
+        assert!(title_was_dropped(Some("p-46"), None));
+        assert!(title_was_dropped(Some("p-46"), Some("另一个名字")));
+        assert!(!title_was_dropped(Some("p-46"), Some("p-46")));
+        // 没请求标题：读回什么都正常（自动标题 / 既有名字 / 空）。
+        assert!(!title_was_dropped(None, None));
+        assert!(!title_was_dropped(None, Some("auto title")));
     }
 
     #[test]
