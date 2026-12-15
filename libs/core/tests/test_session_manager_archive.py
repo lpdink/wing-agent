@@ -758,3 +758,9 @@ class TestArchiverAndRuntimeEntryPoints:
 
             assert (archived / "history.jsonl.gz").exists()
             assert not (archived / "history.jsonl").exists()
+            # 压完之后列表照常读得到标题（走 .gz），恢复解压回原样。
+            assert [(e.id, e.name) for e in store.list_archived()] == [("s1", "hello")]
+            store.unarchive("s1")
+            live = tmp_path / "sessions" / "s1"
+            assert (live / "history.jsonl").exists()
+            assert not (live / "history.jsonl.gz").exists()
