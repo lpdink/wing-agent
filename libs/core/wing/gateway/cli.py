@@ -62,10 +62,9 @@ def main() -> None:
         context=get_request_context,
     )
 
-    # 抬 fd 软限：网关原样继承启动它的 shell 的软限（macOS 上 256），而
-    # 默认容量梯级顶端（100 并发会话，见 scripts/capacity/proc.py 的 nofile_target）
-    # 就要 656 个 fd。必须早于任何连接建立（否则抬了也已经有一批 fd 分发出去了）。
-    # 抬不上去不阻塞启动：只有一条带可行动命令的 WARNING（失败可见但不打死进程）。
+    # 抬 fd 软限：继承的 shell 软限（macOS 256）< 100 并发会话要的 656
+    # （scripts/capacity/proc.py 的 nofile_target）。须早于任何连接建立；
+    # 抬不上去不阻塞启动，只留一条带可行动命令的 WARNING。
     limits = raise_nofile()
     if limits is None:
         log.warning(
