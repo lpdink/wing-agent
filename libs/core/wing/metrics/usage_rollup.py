@@ -11,7 +11,7 @@
   由 ``audit/recorder.py`` 在**同一个事务**里跟着审计行发（一格一行，冲突则累加）。
   **加新的审计写入方必须同事务维护卷**（否则卷少算，且只在下一次重建时才暴露）。
 - :func:`ensure_usage_rollup`——``built != 1`` 时从三张审计表重建（网关启动后的后台
-  job + 读侧兜底，见 ``gateway/server.py`` 与 ``metrics/report.py``）。
+  job + 读侧兜底，见 ``wing.background.usage_rollup`` 与 ``metrics/report.py``）。
 
 失败语义（读侧的红线）：``ensure_usage_rollup`` 返回 ``False``（库降级 / 拿不到写锁 /
 事务没提交）时，``wing.metrics.store`` **回退到现算路径**——任何情况下都不返回全零。

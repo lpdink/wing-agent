@@ -83,7 +83,7 @@ def usage_report(
     scope = validate_session_id(session_id) if session_id is not None else None
 
     metrics = MetricsStore()
-    # 读侧兜底：启动后的后台 job（gateway/server.py 的 usage-rollup）还没来得及建卷、
+    # 读侧兜底：启动后的后台 job（wing.background.usage_rollup 的 usage-rollup）还没来得及建卷、
     # 或上次回填失败时，第一次读自己建一次（端点本来就在线程池里）。**一次请求只问
     # 一次**（`MetricsStore.rollup_ready()` 记住答案，四个读方法不再各问一遍）。
     # 不看返回值：建不起来时 `MetricsStore` 的每次读都会自己回退到现算源（不会静默

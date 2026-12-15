@@ -21,6 +21,7 @@ from wing.background.session_archive import archive_job
 from wing.background.session_catalog import catalog_job
 from wing.background.session_eviction import eviction_job
 from wing.background.spill_retention import spill_retention_job
+from wing.background.usage_rollup import usage_rollup_job
 
 if TYPE_CHECKING:
     from wing.config import Config
@@ -40,6 +41,7 @@ def build_background_jobs(*, config: Config, runtime: WingRuntime) -> list[Perio
         archive_compress_job(runtime),
         db_reclaim_job(),
         spill_retention_job(),
+        usage_rollup_job(runtime),
     ]
 
 

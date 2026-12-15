@@ -28,6 +28,10 @@ from wing.background.db_reclaim import (
 )
 from wing.background.session_catalog import CATALOG_BACKFILL_INTERVAL_SECONDS
 from wing.background.spill_retention import SPILL_SWEEP_INTERVAL_SECONDS
+from wing.background.usage_rollup import (
+    USAGE_ROLLUP_INTERVAL_SECONDS,
+    USAGE_ROLLUP_STARTUP_DELAY_SECONDS,
+)
 from wing.config import AgentConfig, Config, ProviderConfig, SessionsConfig
 from wing.config.models import ArchiveConfig, EvictionConfig
 
@@ -39,6 +43,7 @@ JOB_NAMES = [
     "archive-compress",
     "db-reclaim",
     "spill-retention",
+    "usage-rollup",
 ]
 
 
@@ -56,6 +61,9 @@ class _FakeRuntime:
 
     async def compress_archived_sessions(self) -> int:
         return 0
+
+    async def ensure_usage_rollup(self) -> bool:
+        return True
 
 
 def _config() -> Config:
@@ -118,6 +126,11 @@ def test_build_background_jobs_declares_every_job() -> None:
     assert spill.interval_seconds == SPILL_SWEEP_INTERVAL_SECONDS == 6 * 3600.0
     assert spill.initial_delay_seconds == 0
 
+    rollup = by_name["usage-rollup"]
+    assert rollup.interval_seconds == USAGE_ROLLUP_INTERVAL_SECONDS == 86400.0
+    assert rollup.initial_delay_seconds == USAGE_ROLLUP_STARTUP_DELAY_SECONDS == 15.0
+    assert rollup.callback == runtime.ensure_usage_rollup
+
 
 def test_install_background_jobs_registers_all_and_replaces_on_retry() -> None:
     """一次装配装上全部任务；重装（转入失败后重试）只换回调，不留第二份。"""
@@ -148,6 +161,7 @@ def test_install_background_jobs_registers_all_and_replaces_on_retry() -> None:
         scheduler._jobs["archive-compress"].callback
         == second.compress_archived_sessions
     )
+    assert scheduler._jobs["usage-rollup"].callback == second.ensure_usage_rollup
 
 
 @pytest.mark.asyncio
