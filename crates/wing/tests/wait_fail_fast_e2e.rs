@@ -16,6 +16,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use futures_util::SinkExt;
 use tokio::io::AsyncWriteExt;
@@ -40,6 +41,10 @@ const SESSION_ID: &str = "20260101-000000-testtest";
 
 /// The naive local ISO the gateway stamps on a closed turn (`last_turn_end`).
 const IDLE_TURN_END: &str = "2026-01-01T00:00:03.000001";
+
+/// How long the "hanging" probes sleep before answering: far past `--timeout 2`
+/// (that is the point) and far inside the client's 60 s request timeout.
+const SLOW_HTTP: Duration = Duration::from_secs(5);
 
 /// What the fake gateway does once the client is subscribed.
 #[derive(Clone, Copy)]
@@ -66,6 +71,13 @@ enum Scenario {
     PollToIdleError,
     /// Stays `working` forever with no WS frame: the wait must time out.
     NeverFinishes,
+    /// `working` on the first probe, then every later probe hangs for
+    /// [`SLOW_HTTP`] before answering — the wait's own deadline has to end it.
+    SlowStatus,
+    /// `working` on the first probe, `idle` afterwards, but the idle exit's
+    /// `GET /api/session/get` hangs for [`SLOW_HTTP`]: the poll sweep is dropped
+    /// inside `idle_result`, and the session must still be accounted for.
+    IdleThenSlowGet,
 }
 
 impl Scenario {
@@ -128,6 +140,7 @@ fn status_payload(scenario: Scenario, first_call: bool) -> String {
         Scenario::AlreadyIdleSuccess => ("idle", Some("success")),
         // First check sees the session working; the poll sees it closed.
         Scenario::PollToIdleError if !first_call => ("idle", Some("error_during_execution")),
+        Scenario::IdleThenSlowGet if !first_call => ("idle", None),
         _ => ("working", None),
     };
     let (last_turn_end, last_turn_subtype) =
@@ -207,6 +220,11 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                     ("404 Not Found", r#"{"detail":"Not Found"}"#.to_owned())
                 } else {
                     let first_call = gateway.status_calls.fetch_add(1, Ordering::Relaxed) == 0;
+                    if matches!(gateway.scenario, Scenario::SlowStatus) && !first_call {
+                        // One hanging probe: `wing wait --timeout 2` used to sit
+                        // here until the client's own 60 s request timeout.
+                        tokio::time::sleep(SLOW_HTTP).await;
+                    }
                     ("200 OK", status_payload(gateway.scenario, first_call))
                 }
             }
@@ -221,6 +239,11 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
             // history for their best-effort `result`.
             "/api/session/get" => {
                 assert_session_id_query(&head);
+                if matches!(gateway.scenario, Scenario::IdleThenSlowGet) {
+                    // Hangs past the deadline: the idle exit reads this inside
+                    // the same `timeout_at(deadline, …)` budget as the probe.
+                    tokio::time::sleep(SLOW_HTTP).await;
+                }
                 ("200 OK", session_get_payload())
             }
             _ => ("200 OK", "{}".to_owned()),
@@ -642,6 +665,137 @@ async fn timeout_exit_carries_no_last_turn_end() {
     assert!(
         result.get("last_turn_end").is_none(),
         "only the idle exits carry last_turn_end: {stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Parse the `--json` object out of a run, or fail with both streams.
+fn wait_output(stdout: &str, stderr: &str) -> serde_json::Value {
+    serde_json::from_str(stdout).unwrap_or_else(|e| {
+        panic!("wait --json must print one object: {e}\nstdout: {stdout}\nstderr: {stderr}")
+    })
+}
+
+/// The common floor for every scenario: **every requested session has a row**,
+/// exactly once. A row that falls out of `results` is worse than a wrong
+/// verdict — `--json` callers index the output by session id.
+fn assert_every_session_accounted_for(
+    response: &serde_json::Value,
+    requested: &[&str],
+    stdout: &str,
+) {
+    let results = response["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("results must be an array: {stdout}"));
+    assert_eq!(
+        results.len(),
+        requested.len(),
+        "one result per requested session: {stdout}"
+    );
+    let mut got: Vec<&str> = results
+        .iter()
+        .map(|r| r["session_id"].as_str().unwrap_or_default())
+        .collect();
+    got.sort_unstable();
+    let mut want = requested.to_vec();
+    want.sort_unstable();
+    assert_eq!(
+        got, want,
+        "the result set must be exactly the requested sessions: {stdout}"
+    );
+}
+
+/// `--timeout N` is the whole budget, and the loop must notice the clock even
+/// while a probe is in flight. A status probe that hangs (here 5 s; the client's
+/// own request timeout is 60 s) used to hold the wait open past `--timeout 2` —
+/// the deadline was only checked between arms.
+#[tokio::test]
+async fn slow_status_probe_cannot_outrun_the_timeout() {
+    let (home, _port, _gateway) = start_gateway(Scenario::SlowStatus, "wait-slow-status").await;
+
+    let started = tokio::time::Instant::now();
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "2", "--json"], &home).await;
+    let elapsed = started.elapsed();
+
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(result["status"], "timeout", "{stdout}");
+    assert_eq!(result["subtype"], "timeout", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        elapsed <= Duration::from_secs(2) + Duration::from_millis(1500),
+        "`--timeout 2` must end at 2s + cleanup, took {elapsed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The poll arm's **cancel point**: the session turns `idle` while the 1 Hz
+/// sweep is running, and the idle exit's `GET /api/session/get` hangs past the
+/// deadline. The sweep runs inside `timeout_at(deadline, …)`, so that future is
+/// dropped mid-`idle_result` — and the session must still show up in `results`:
+/// the id only leaves `pending` *after* the await, so `mark_timeouts` still sees
+/// it. Writing `pending.remove` before the await would drop the session from the
+/// output entirely.
+#[tokio::test]
+async fn idle_exit_dropped_at_the_deadline_still_accounts_for_the_session() {
+    let (home, _port, _gateway) =
+        start_gateway(Scenario::IdleThenSlowGet, "wait-idle-slow-get").await;
+
+    let started = tokio::time::Instant::now();
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "2", "--json"], &home).await;
+    let elapsed = started.elapsed();
+
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(result["session_id"], SESSION_ID, "{stdout}");
+    assert_eq!(result["status"], "timeout", "{stdout}");
+    assert_eq!(result["subtype"], "timeout", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        elapsed <= Duration::from_secs(2) + Duration::from_millis(1500),
+        "`--timeout 2` must end at 2s + cleanup, took {elapsed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `--timeout 0` is a budget that is already spent: the wait answers `timeout`
+/// for every session instead of running the loop (the loop top and the
+/// `sleep_until` arm both see an elapsed deadline), and still accounts for all
+/// of them.
+#[tokio::test]
+async fn zero_timeout_answers_timeout_without_polling() {
+    let (home, _port, gateway) = start_gateway(Scenario::NeverFinishes, "wait-zero-timeout").await;
+
+    let started = tokio::time::Instant::now();
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "0", "--json"], &home).await;
+    let elapsed = started.elapsed();
+
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(result["status"], "timeout", "{stdout}");
+    assert_eq!(result["subtype"], "timeout", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    // At most the probe `timeout_at` polls once before noticing the elapsed
+    // deadline — never a 1 Hz poll loop.
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) <= 1,
+        "a spent budget must not start polling"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(2),
+        "a 0s budget must not wait, took {elapsed:?}"
     );
 
     let _ = std::fs::remove_dir_all(&home);

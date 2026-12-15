@@ -27,6 +27,14 @@
 //! loop) — there is no fallback to `/api/session/info`; 0.x does not carry
 //! compatibility branches for mismatched versions.
 //!
+//! `--timeout N` is a **budget**, not a number of polls: the deadline is taken
+//! before the first status probe, every HTTP await in here is bounded by it
+//! (`tokio::time::timeout_at`), and the loop itself has a deadline arm so a
+//! probe that hangs cannot keep the wait open. The only work that runs after
+//! the deadline is the best-effort unsubscribe sweep, capped at
+//! [`CLEANUP_CAP`] — so `wing wait --timeout N` ends within `N + CLEANUP_CAP`
+//! however slow the gateway is and however many sessions are still pending.
+//!
 //! # Example (orchestrator pattern)
 //!
 //! ```sh
@@ -135,34 +143,50 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     let mut pending: HashSet<String> = session_ids.iter().cloned().collect();
     let mut results: Vec<SessionResult> = Vec::new();
 
+    // The whole wait runs on one budget, taken **before** the first probe: a
+    // slow initial check used to run before the clock even started, so
+    // `--timeout 2` returned 17 s later and still called it a timeout.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+
     // 6. Check initial status — "wait for idle" means idle/inactive → done now.
-    for sid in session_ids {
-        match http.get_session_status(sid).await {
-            Ok(st) => {
-                if is_idle(&st.status) {
-                    // Already idle — fetch result and mark done.
-                    results.push(idle_result(&http, sid, st).await);
+    //
+    // Bounded by that same deadline (see `mark_timeouts` for what happens to a
+    // session that is dropped here).
+    let _ = tokio::time::timeout_at(deadline, async {
+        for sid in session_ids {
+            match http.get_session_status(sid).await {
+                Ok(st) => {
+                    if is_idle(&st.status) {
+                        // Already idle — fetch result and mark done.
+                        //
+                        // Push before removing: `idle_result` awaits
+                        // (`fetch_last_result`), and until it returns `sid` is
+                        // still in `pending` — the invariant `mark_timeouts`
+                        // relies on when the deadline drops this block.
+                        results.push(idle_result(&http, sid, st).await);
+                        pending.remove(sid);
+                    }
+                }
+                Err(e) => {
+                    // Session not found or error — treat as done with error.
+                    // (A gateway without `/api/session/status` lands here too: 404 →
+                    // one failed result per session, never a poll loop.)
+                    tracing::warn!("Failed to get status for {sid}: {e}");
+                    results.push(SessionResult {
+                        session_id: sid.clone(),
+                        status: "unknown".into(),
+                        subtype: "error".into(),
+                        is_error: true,
+                        result: format!("failed to get session status: {e}"),
+                        num_messages: 0,
+                        last_turn_end: None,
+                    });
                     pending.remove(sid);
                 }
             }
-            Err(e) => {
-                // Session not found or error — treat as done with error.
-                // (A gateway without `/api/session/status` lands here too: 404 →
-                // one failed result per session, never a poll loop.)
-                tracing::warn!("Failed to get status for {sid}: {e}");
-                results.push(SessionResult {
-                    session_id: sid.clone(),
-                    status: "unknown".into(),
-                    subtype: "error".into(),
-                    is_error: true,
-                    result: format!("failed to get session status: {e}"),
-                    num_messages: 0,
-                    last_turn_end: None,
-                });
-                pending.remove(sid);
-            }
         }
-    }
+    })
+    .await;
 
     // 7. Hybrid event loop: WS events + HTTP polling.
     //
@@ -178,28 +202,32 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     // First tick fires immediately; skip it.
     poll_timer.tick().await;
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut fatal: Option<anyhow::Error> = None;
 
     while !pending.is_empty() {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            // Timeout — mark remaining as timed out.
-            for sid in pending.drain() {
-                results.push(SessionResult {
-                    session_id: sid,
-                    status: "timeout".into(),
-                    subtype: "timeout".into(),
-                    is_error: true,
-                    result: format!("timed out after {timeout_secs}s"),
-                    num_messages: 0,
-                    last_turn_end: None,
-                });
-            }
+            mark_timeouts(&mut pending, &mut results, timeout_secs);
             break;
         }
 
         tokio::select! {
+            // `biased`: arms are polled in order, so a deadline that is already
+            // due wins over an event or tick that is due at the same instant —
+            // "at the deadline" is a timeout, not one more round.
+            //
+            // The cost: under `biased`, `poll_timer` sits behind `recv_event`,
+            // so a continuously ready event stream can starve the 1 Hz poll.
+            // WS is the fast path (an event finishes the wait), and the deadline
+            // arm below is what still guarantees the loop ends.
+            biased;
+
+            // Deadline arm: the loop must not depend on an arm returning to
+            // notice the time. Without this, a poll already in flight (up to
+            // the HTTP client's 60 s request timeout, per pending session) held
+            // the wait open past `--timeout`.
+            _ = tokio::time::sleep_until(deadline) => break,
+
             // WS event path: fast TurnResult notification.
             event = gateway.recv_event() => {
                 if let Err(e) = handle_wait_event(
@@ -219,22 +247,53 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
             // pending session, and it only ever reads `status`.
             _ = poll_timer.tick() => {
                 let to_check: Vec<String> = pending.iter().cloned().collect();
-                for sid in to_check {
-                    if let Ok(st) = http.get_session_status(&sid).await
-                        && is_idle(&st.status)
-                    {
-                        pending.remove(&sid);
-                        results.push(idle_result(&http, &sid, st).await);
+                // The whole sweep shares the leftover budget: deadlines are
+                // checked per await, so one hanging probe used to add its full
+                // client timeout (× pending sessions) to the wait.
+                let _ = tokio::time::timeout_at(deadline, async {
+                    for sid in to_check {
+                        if let Ok(st) = http.get_session_status(&sid).await
+                            && is_idle(&st.status)
+                        {
+                            // Compute first, then write: while `idle_result`
+                            // awaits, `sid` is still in `pending`, so a drop at
+                            // the deadline leaves it for `mark_timeouts` (see
+                            // the invariant there). `pending.remove` before the
+                            // await would lose the session outright.
+                            let res = idle_result(&http, &sid, st).await;
+                            pending.remove(&sid);
+                            results.push(res);
+                        }
                     }
-                }
+                })
+                .await;
             }
         }
     }
 
-    // 8. Unsubscribe (best effort) — runs on both the normal and the fatal path.
-    for sid in session_ids {
-        let _ = http.unsubscribe(sid, &client_id).await;
+    // Whatever is still pending when the deadline ended the loop is a timeout
+    // (`mark_timeouts` drains `pending`, so this is a no-op on the paths that
+    // already marked them).
+    if fatal.is_none() {
+        mark_timeouts(&mut pending, &mut results, timeout_secs);
     }
+
+    // 8. Unsubscribe (best effort) — runs on both the normal and the fatal path.
+    //
+    // One shared budget for the whole sweep, with every call in flight at once:
+    // `session_ids` is the full input (not just what is still pending), and a
+    // per-session timeout would let a hanging gateway charge the cleanup N
+    // times over — the overshoot would just move from the poll arm to here.
+    let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_CAP;
+    let _ = tokio::time::timeout_at(
+        cleanup_deadline,
+        futures_util::future::join_all(
+            session_ids
+                .iter()
+                .map(|sid| http.unsubscribe(sid, &client_id)),
+        ),
+    )
+    .await;
 
     if let Some(e) = fatal {
         return Err(e);
@@ -260,6 +319,46 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
 /// A session is idle (done) if its status is `idle` or `inactive`.
 fn is_idle(status: &str) -> bool {
     status == "idle" || status == "inactive"
+}
+
+/// Upper bound on the best-effort unsubscribe sweep that ends a wait.
+///
+/// Unsubscribing is best-effort (dropping the connection clears the
+/// subscription anyway), and it is the only work that runs after the deadline:
+/// this cap is what makes `wing wait --timeout N` end within `N + CLEANUP_CAP`
+/// no matter how many sessions are being cleaned up or how slow the gateway is.
+const CLEANUP_CAP: Duration = Duration::from_millis(500);
+
+/// Record every still-pending session as a timeout.
+///
+/// # Invariant
+///
+/// A `timeout_at(deadline, …)` block can be dropped at any await, and when it
+/// is, **every session id is in exactly one of `pending` or `results`**: inside
+/// those blocks a `sid` must never sit in the "removed from `pending`, not yet
+/// pushed to `results`" state across an `await`. That is why the sweeps compute
+/// first and write afterwards (`let res = idle_result(…).await;` then the
+/// synchronous `pending.remove` / `results.push`) — whoever lands here after a
+/// drop can still account for every id.
+///
+/// `pending.drain()` makes this idempotent: the loop top, the deadline arm and
+/// the post-loop sweep all funnel into the same accounting.
+fn mark_timeouts(
+    pending: &mut HashSet<String>,
+    results: &mut Vec<SessionResult>,
+    timeout_secs: u64,
+) {
+    for sid in pending.drain() {
+        results.push(SessionResult {
+            session_id: sid,
+            status: "timeout".into(),
+            subtype: "timeout".into(),
+            is_error: true,
+            result: format!("timed out after {timeout_secs}s"),
+            num_messages: 0,
+            last_turn_end: None,
+        });
+    }
 }
 
 /// How an idle exit reads the outcome off the status probe.
@@ -575,5 +674,74 @@ mod tests {
         .unwrap();
         assert_eq!(pending, pending_of(&["s1"]));
         assert!(results.is_empty());
+    }
+
+    /// Every session still pending when time runs out is accounted for — one
+    /// `timeout` / `is_error` result each, no `last_turn_end` (only an idle exit
+    /// knows when a turn closed), and no session is dropped.
+    #[test]
+    fn mark_timeouts_accounts_for_every_remaining_session() {
+        let mut pending = pending_of(&["s1", "s2"]);
+        let mut results = Vec::new();
+
+        mark_timeouts(&mut pending, &mut results, 2);
+
+        assert!(pending.is_empty(), "nothing may be left pending");
+        assert_eq!(results.len(), 2, "every pending session gets one result");
+        for r in &results {
+            assert_eq!(r.status, "timeout");
+            assert_eq!(r.subtype, "timeout");
+            assert!(r.is_error);
+            assert_eq!(r.result, "timed out after 2s");
+            assert_eq!(r.num_messages, 0);
+            assert!(r.last_turn_end.is_none(), "only the idle exits know one");
+        }
+        let mut ids: Vec<&str> = results.iter().map(|r| r.session_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["s1", "s2"]);
+    }
+
+    /// The loop top, the deadline arm and the post-loop sweep all end here, so
+    /// the second call must be a no-op (no duplicate rows for one session).
+    #[test]
+    fn mark_timeouts_is_idempotent() {
+        let mut pending = pending_of(&["s1"]);
+        let mut results = Vec::new();
+
+        mark_timeouts(&mut pending, &mut results, 1);
+        mark_timeouts(&mut pending, &mut results, 1);
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].session_id, "s1");
+    }
+
+    /// `--timeout 0` is a budget that is already spent: the deadline is past
+    /// before the initial probe can answer, so the wait never runs a poll round
+    /// and every session lands in `mark_timeouts`. (The loop top's
+    /// `remaining.is_zero()` and the `sleep_until` arm agree on this;
+    /// `sleep_until` on an elapsed deadline completes at once.)
+    #[tokio::test]
+    async fn zero_timeout_is_already_spent() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(0);
+        assert!(
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .is_zero(),
+            "a 0s budget leaves no time to probe"
+        );
+        // A probe under that deadline never gets to answer.
+        assert!(
+            tokio::time::timeout_at(deadline, std::future::pending::<()>())
+                .await
+                .is_err(),
+            "an elapsed deadline must fire immediately"
+        );
+
+        let mut pending = pending_of(&["s1", "s2"]);
+        let mut results = Vec::new();
+        mark_timeouts(&mut pending, &mut results, 0);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.subtype == "timeout"));
+        assert!(results[0].result.contains("after 0s"));
     }
 }
