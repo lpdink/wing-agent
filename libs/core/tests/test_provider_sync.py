@@ -211,8 +211,10 @@ class TestAnthropicSync:
         )
 
     @pytest.mark.asyncio
-    async def test_null_content_and_null_usage_do_not_crash_the_parse(self):
-        """`content: null` / `usage` 字段为 null → 空数组与 0，解析不抛。"""
+    async def test_null_content_and_null_usage_do_not_crash_the_parse(
+        self, wing_warnings
+    ):
+        """`content: null` / `usage` 字段为 null → 空数组与 0，解析不抛（并记一行告警）。"""
         provider = _provider(AnthropicProvider)
         payload = {
             "content": None,
@@ -224,6 +226,7 @@ class TestAnthropicSync:
         assert items[0].content_blocks == []
         assert items[0].usage.prompt_tokens == 0
         assert items[0].usage.completion_tokens == 0
+        assert [m for m in wing_warnings if "carries no content blocks" in m]
 
     @pytest.mark.asyncio
     async def test_zero_info_blocks_dropped(self):
@@ -465,19 +468,30 @@ class TestOpenAISync:
         ) == ("", "", {}, None)
 
     @pytest.mark.asyncio
-    async def test_a_response_without_choices_yields_an_empty_response(self):
-        """200 但没有 choices / message → 空响应（与 Anthropic 的 `content: []` 同判据）。
+    async def test_a_response_without_choices_yields_an_empty_response(
+        self, wing_warnings
+    ):
+        """200 但没有 choices / message → 空响应 + 一行带现场的 WARNING。
 
         不抛：抛了会被 `with_retry(retry_on=None)` 当抖动重投 10 次，而这一轮本来
-        就没有内容可交付（压缩在 `_extract_compact_result` 处失败一次）。
+        就没有内容可交付（压缩在 `_extract_compact_result` 处失败一次）。错误体会被
+        整条丢掉，所以日志里要留 request_id 与错误摘要。
         """
         provider = _provider(OpenAICompatProvider)
-        await _install(provider, _FakeResponse({"error": {"message": "rate limited"}}))
+        await _install(
+            provider,
+            _FakeResponse(
+                {"error": {"message": "rate limited"}},
+                headers={"x-request-id": "req-err"},
+            ),
+        )
 
         items = await _sync_items(provider._generate_sync({}, "gpt-x"))
         assert items[0].content is None
         assert items[0].tool_calls is None
         assert items[0].content_blocks == []
+        (warning,) = [m for m in wing_warnings if "carries no message" in m]
+        assert "req-err" in warning and "rate limited" in warning, warning
 
     @pytest.mark.asyncio
     async def test_a_choice_without_a_message_yields_an_empty_response(self):

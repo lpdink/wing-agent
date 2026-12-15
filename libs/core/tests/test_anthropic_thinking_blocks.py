@@ -476,13 +476,16 @@ class TestStreamPerIndexAndErrors:
         assert blocks[1].input == {"path": "/a"}  # ty: ignore[missing-union-attribute]
 
     @pytest.mark.asyncio
-    async def test_tool_use_block_without_an_id_yields_no_block_and_no_call(self):
+    async def test_tool_use_block_without_an_id_yields_no_block_and_no_call(
+        self, wing_warnings
+    ):
         """`tool_use` 的 `id` 缺失 / 显式 null → 流不抛，且既不建块也不产出调用。
 
         没有 `id` 的调用无法与 `tool_result` 配对（`_on_block_stop` 按 `not call.id`
         跳过，与 OpenAI 流式同形）。块也不能留在权威块数组里——`Message.tool_calls`
         由块派生，会把它当成一次参数为空的真实调用执行并落链（回放带 `id: ""`）。
-        本轮因此变成「无内容、无调用」，交给既有的无效轮判据。
+        本轮因此变成「无内容、无调用」，交给既有的无效轮判据；丢弃动作留一行 WARNING
+        （模型发起的调用无声消失是最坏的形态）。
         """
         events = [
             {
@@ -516,6 +519,8 @@ class TestStreamPerIndexAndErrors:
         assert calls == []
         assert blocks == []
         assert Message(role="assistant", content_blocks=blocks).tool_calls is None
+        (warning,) = [m for m in wing_warnings if "without an id" in m]
+        assert "Bash" in warning, warning
 
     @pytest.mark.asyncio
     async def test_malformed_tool_input_sets_input_error_not_raises(self):

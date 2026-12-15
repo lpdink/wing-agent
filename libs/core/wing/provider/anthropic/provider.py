@@ -44,6 +44,7 @@ from wing.provider.transport import (
     open_stream,
     parse_json_event,
     parse_sse_stream,
+    payload_error_snippet,
 )
 from wing.schema import (
     CachePart,
@@ -323,6 +324,14 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         log.info("[DONE] anthropic sync call")
 
         raw_blocks = data.get("content") or []
+        if not raw_blocks:
+            # 200 却没有内容块（上游用 200 回错误体时就是这样）：折成空响应、不抛，
+            # 但留一行带 request_id 的现场。
+            log.warning(
+                f"anthropic response carries no content blocks "
+                f"(request_id={request_id}, keys={sorted(data)})"
+                f"{payload_error_snippet(data)}"
+            )
         blocks: list[TextBlock | ThinkingBlock | ToolUseBlock] = []
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -348,8 +357,10 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                     )
                 )
             elif btype == "tool_use":
-                # 与流式路径同一条判据：缺字段 / 显式 null 折成空串与空对象，不在
-                # 解析里抛（见 `openai/provider.py::_generate_sync` 的同一段）。
+                # 缺字段 / 显式 null 折成空串与空对象，不在解析里抛（与 OpenAI 的非
+                # 流式同判据）。与流式路径的差别是有意的：流式对空 `id` 整块丢弃，
+                # 这里保留——非流式只有压缩在用，`do_compact` 只读 `content`，响应里
+                # 的 `tool_calls` 不落链、不回放。
                 tool_id = block.get("id") or ""
                 tool_name = block.get("name") or ""
                 tool_input = block.get("input") or {}

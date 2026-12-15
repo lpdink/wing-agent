@@ -198,6 +198,19 @@ def parse_json_event(event: SSEEvent) -> dict | None:
 # ── 错误面 ──────────────────────────────────────────────────────
 
 _BODY_SNIPPET_LIMIT = 1000
+_ERROR_SNIPPET_LIMIT = 200
+
+
+def payload_error_snippet(data: dict) -> str:
+    """200 响应里 `error` 字段的摘要（形如 ``": {...}"``；没有则空串）。
+
+    部分兼容网关用 200 回错误体，响应解析于是退化成空响应——这条摘要给告警
+    日志留现场（`ProviderStreamError` 之外，非流式也需要）。
+    """
+    detail = data.get("error")
+    if not detail:
+        return ""
+    return f": {str(detail)[:_ERROR_SNIPPET_LIMIT]}"
 
 
 class ProviderHTTPError(Exception):
