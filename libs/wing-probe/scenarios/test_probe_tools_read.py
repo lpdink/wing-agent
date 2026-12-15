@@ -12,15 +12,21 @@
   ``use ReadImage to view images`` 指引，其它保持 ``Binary file (<mime>)``；
 - **错误面**：缺文件 / 目录 / 打开期权限被拒各有独立文案（reason_of 的三种原因串），
   都不是异常逃逸；
-- 相对路径按会话 workspace 解析，绝对路径原样使用。
+- 相对路径按会话 workspace 解析，绝对路径原样使用；
+- **大文件不冻结网关**：``Read`` 的扫描跑在工作线程里（``asyncio.to_thread``），
+  另一会话的流式帧在 Read 窗口内照常到达（见文件末尾的 stall 场景：断言口径是
+  帧计数，不是毫秒比值）。
 
 断言面：事件时间线（`tool_call_result` 的模型可见回执 + success 标记）、workspace 文件。
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +35,8 @@ from wing_probe.watch import Event
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 READ_MODEL = "probe/tools-read"
+READ_STALL_MODEL = "probe/tools-read-stall"
+READ_STREAM_MODEL = "probe/tools-read-stream"
 
 LINES = "one\ntwo\nthree\nfour\nfive\n"
 BOM_TEXT = "\ufefffirst\nsecond\n"
@@ -233,4 +241,157 @@ async def test_read_without_a_workspace_resolves_against_the_gateway_cwd(
     assert str(result.data["tool_result"]).endswith("\nfrom gateway cwd"), result.data
     assert str(probe.env.root / "marker.txt") in str(result.data["tool_result"]), (
         result.data
+    )
+
+
+#: 大文件语料：12 MB、~180 字节一行（≈ 69k 行）—— Read 只取前 20 行。
+BIG_LINE = (
+    "2026-12-15 00:00:00 - INFO - [sid] - wing/agent/react_loop.py:314 - "
+    "run with uuid='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' parent_uuid=None "
+    "role='user' ts='2026-12-15T00:00:00.000000' \n"
+)
+BIG_BYTES = 12 * 1024 * 1024
+BIG_LINES_PER_BLOCK = 512
+READ_ROUNDS = 3
+
+#: B 的流：4 字符一帧、2 ms 一帧 → 600 帧 ≈ 1.2 s，盖住三次 Read 窗口。
+STREAM_TEXT = "x" * 2400
+STREAM_CHUNK = 4
+STREAM_DELAY = 0.002
+
+#: 发第一轮 Read 之前先让 B 流这么久：窗口要落在流的中间，不能踩在流的起点上。
+SETTLE_SECONDS = 0.2
+
+
+def _write_big_log(workspace: Path) -> int:
+    """在 workspace 里铺 12 MB 日志，返回真实行数。"""
+    block = BIG_LINE * BIG_LINES_PER_BLOCK
+    with open(workspace / "big.log", "w", encoding="utf-8") as f:
+        written = 0
+        while written < BIG_BYTES:
+            f.write(block)
+            written += len(block)
+    return written // len(BIG_LINE)
+
+
+def _ts(event: Event) -> datetime:
+    """网关侧的事件创建时刻（本地 naive ISO，µs 精度）。"""
+    return datetime.fromisoformat(event.data["created_at"])
+
+
+def _texts_between(events: list[Event], start: datetime, end: datetime) -> int:
+    """``created_at`` 落在 ``[start, end]`` 里的帧数。"""
+    return sum(start <= _ts(event) <= end for event in events)
+
+
+def _read_windows(reader: Session, total_lines: int) -> list[tuple[datetime, datetime]]:
+    """每一轮 Read 的窗口（``tool_call.created_at`` → ``tool_call_result.created_at``）。
+
+    顺带逐轮核对回执：头部 ``lines 1-20/TOTAL`` 是真实行数、正文正好 20 行。
+    """
+    calls = {
+        str(event.data["tool_call_id"]): event
+        for event in reader.watch.events("tool_call")
+        if event.data["tool_name"] == "Read"
+    }
+    results = {
+        str(event.data["tool_call_id"]): event
+        for event in reader.watch.events("tool_call_result")
+        if event.data["tool_name"] == "Read"
+    }
+    assert calls.keys() == results.keys(), (sorted(calls), sorted(results))
+    windows: list[tuple[datetime, datetime]] = []
+    for call_id, call in calls.items():
+        result = results[call_id]
+        assert result.data["tool_success"] is True, result.data
+        text = str(result.data["tool_result"])
+        lines = text.split("\n")
+        assert f"| lines 1-20/{total_lines} |" in lines[0], lines[0]
+        assert len(lines) == 1 + 20 + 1, len(lines)
+        # 截断标记的计数同样是真实总行数（`total` 与窗口无关）。
+        assert lines[-1] == f"[... {total_lines - 20} more lines]", lines[-1]
+        windows.append((_ts(call), _ts(result)))
+    return sorted(windows)
+
+
+@pytest.mark.probe_env(models=[READ_STALL_MODEL, READ_STREAM_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_large_read_window_keeps_another_session_streaming(
+    probe: Probe,
+) -> None:
+    """A 连读三次 12 MB 文件的前 20 行期间，B 的流式帧照常到达（破坏态恒为 0 帧）。
+
+    WHEN 会话 B 每 2 ms 吐一帧 ``text``，会话 A 在 B 流到中途时发三次
+    ``Read(offset=1, limit=20)``（每次扫完 12 MB、回执 20 行）
+    THEN 三次 Read 窗口内 B 的帧数合计不少于「整条流平均帧率 × 窗口总时长」的
+    四分之一（且至少 1 帧），且每次回执的头部 ``lines 1-20/TOTAL`` 都是真实行数。
+
+    **断言口径是计数，不是毫秒比值**（与 `test_search_does_not_stall_streaming.py`
+    同一条 CI 教训：对上百个间隔取极值再比中位数是极值统计，CI 的 CPU 争用会把
+    它放大成误报）。破坏态（把整趟扫描放回事件循环）的 0 是结构性的：循环被按住
+    时没有任何 ``await`` 能回来，网关根本发不出 ``text`` 事件。
+    """
+    total_lines = _write_big_log(probe.workspace)
+    probe.register(
+        READ_STALL_MODEL,
+        *[
+            turn
+            for round_index in range(READ_ROUNDS)
+            for turn in (
+                Turn.of(
+                    tool_calls=[
+                        ToolCall(
+                            "Read",
+                            {"path": "big.log", "offset": 1, "limit": 20},
+                            id=f"read_big_{round_index}",
+                        )
+                    ]
+                ),
+                Turn.of(text=f"read {round_index}"),
+            )
+        ],
+    )
+    probe.register(
+        READ_STREAM_MODEL,
+        Turn.of(text=STREAM_TEXT, chunk=STREAM_CHUNK, delay=STREAM_DELAY),
+    )
+
+    streamer = await probe.session(model=READ_STREAM_MODEL)
+    reader = await probe.session(model=READ_STALL_MODEL, tools=["Read"])
+
+    # B 先起流：等到第一帧 text 真的到了再往下走（窗口不能是空转）。
+    stream_turn = asyncio.create_task(streamer.chat("stream something"))
+    await streamer.watch.expect("text", within=15)
+    await asyncio.sleep(SETTLE_SECONDS)
+
+    for round_index in range(READ_ROUNDS):
+        await reader.chat(f"read the big log ({round_index})", within=60)
+    assert (await stream_turn).data["subtype"] == "success"
+
+    windows = _read_windows(reader, total_lines)
+    assert len(windows) == READ_ROUNDS, windows
+
+    texts = streamer.watch.events("text")
+    assert texts, "夹具自检失败：B 一帧 text 都没有"
+    first, last = _ts(texts[0]), _ts(texts[-1])
+    # 夹具自检：B 的流必须盖住全部窗口——窗口落在流的起点之前 / 流尾之后时，
+    # 窗口里的 0 帧说明不了任何事。
+    assert first <= windows[0][0] and last >= windows[-1][1], (
+        "夹具自检失败：B 的流没有盖住全部 Read 窗口"
+        f"（流 {first.isoformat()} → {last.isoformat()}，"
+        f"窗口 {windows[0][0].isoformat()} → {windows[-1][1].isoformat()}）"
+    )
+
+    span_ms = (last - first).total_seconds() * 1000
+    rate = len(texts) / span_ms
+    window_ms = sum((end - start).total_seconds() * 1000 for start, end in windows)
+    expected = rate * window_ms
+    counted = [_texts_between(texts, start, end) for start, end in windows]
+    inside = sum(counted)
+
+    assert inside >= max(1, expected / 4), (
+        f"Read 期间另一会话停流了：{window_ms:.1f} ms 的窗口（{len(windows)} 次）里"
+        f" B 只有 {inside} 帧 text（逐次 {counted}；整条流的平均帧率 {rate:.3f} 帧/ms"
+        f" → 窗口内应有 ~{expected:.1f} 帧）"
     )
