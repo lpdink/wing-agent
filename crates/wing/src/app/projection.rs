@@ -200,11 +200,9 @@ impl App {
                         self.dir_label().as_deref(),
                     )));
                 }
-                // Program status: a turn that ended without reporting a
-                // terminal state (a `turn_result` lost across a reconnect)
-                // must not leave the record claiming work. A record that
-                // already says `done` / `error` — notably the `error` the
-                // `Error` event just wrote — stays until replaced.
+                // Program status: a turn that ended without reporting a terminal state (a `turn_result` lost across
+                // a reconnect) must not leave the record claiming work. A record that already says `done` / `error`
+                // — notably the `error` the `Error` event just wrote — stays until replaced.
                 if self.program_status.is_in_flight() {
                     self.set_program_status(State::Idle, None);
                 }
@@ -232,17 +230,9 @@ impl App {
                 self.set_program_status(State::Idle, None);
             }
             WingEvent::Notice { level, message, .. } => {
-                // Informational only. Deliberately does NOT call finish_turn():
-                // retrying a failed LLM call means the turn is still running —
-                // treating it as an error used to fake an end-of-turn in the UI
-                // while the backend kept working.
-                //
-                // The message is rendered as it arrives. The `attempt` /
-                // `max_attempts` / `retry_in_s` fields stay on the event for
-                // consumers that want them structured, but the body already
-                // spells the retry out (`… (1/11): …, 3s 后重试`) — appending a
-                // second, English copy of the same two facts made one notice
-                // say "6s 后重试" and "retrying in 6.0s" back to back.
+                // Informational only: deliberately does NOT call finish_turn() — retrying a failed LLM call means the turn
+                // is still running. The message is rendered as it arrives; `attempt` / `max_attempts` / `retry_in_s` stay
+                // on the event for structured consumers, but the body already spells the retry out (no second English copy).
                 let text = if message.is_empty() {
                     "notice".to_string()
                 } else {
@@ -425,10 +415,8 @@ impl App {
                 ..
             } => {
                 let diff = DiffView::new(path, old_text, new_text, old_start_line, new_start_line);
-                // Anchor the diff directly after the ToolCall cell that
-                // produced it — concurrent edits complete out of order, so
-                // appending would interleave diffs arbitrarily. Unknown id
-                // (lost ToolCall event) falls back to append.
+                // Anchor the diff directly after the ToolCall cell that produced it — concurrent edits complete out
+                // of order, so appending would interleave diffs arbitrarily. Unknown id falls back to append.
                 if let Err(cell) = self
                     .chat
                     .insert_after_tool_call(&tool_call_id, ChatCell::Diff(diff))
@@ -478,11 +466,9 @@ impl App {
                 ..
             } => {
                 if questions.is_empty() {
-                    // Nothing to ask: an empty form would take the keyboard and
-                    // answer with an empty string (an invalid option that makes
-                    // the backend re-ask). Answer cancelled instead, which is
-                    // what ACP does for the same payload — the waiter is
-                    // resolved either way, so the turn never hangs.
+                    // Nothing to ask: an empty form would take the keyboard and answer with an empty string (an invalid
+                    // option that makes the backend re-ask). Answer cancelled instead, as ACP does for the same payload —
+                    // the waiter is resolved either way, so the turn never hangs.
                     tracing::warn!(
                         tool_call_id = %tool_call_id,
                         "ask event carries no questions; answering as cancelled"
@@ -510,10 +496,8 @@ impl App {
                 // understands why Up/Down now navigate the panel.
                 self.chat.jump_bottom();
             }
-            // ---- Ask settled (the round is over) ----
-            //
-            // 只渲染：不注册交互面板、不抢键盘、不通知。live 与 replay 走同一个
-            // 入口（`ChatView::settle_ask`），所以已结算卡两条路径逐字节一致。
+            // ---- Ask settled (the round is over) ---- 只渲染：不注册交互面板、不抢键盘、不通知。live 与
+            // replay 走同一个入口（`ChatView::settle_ask`），所以已结算卡两条路径逐字节一致。
             WingEvent::AskSettled {
                 tool_call_id,
                 questions,
@@ -580,13 +564,9 @@ impl App {
                 agent,
                 ..
             } => {
-                // A model value without a declared label can mean an **old
-                // gateway** (the field postdates the label that `/api/models`
-                // already ships). Fall back to the local snapshot so a label
-                // the user has already seen is not dropped to the raw call
-                // name — with a current gateway the two agree and this is a
-                // no-op. Lookup by id when there is one, by call name for
-                // id-less sessions (display only, never a resolution).
+                // A model value without a declared label can mean an **old gateway** (the field postdates the label
+                // `/api/models` already ships). Fall back to the local snapshot so a label the user has already seen is not
+                // dropped to the raw call name; lookup by id, else by call name (display only, never a resolution).
                 let model_display_name = match model.as_deref() {
                     Some(m) if model_display_name.is_none() => {
                         match model_id.as_deref().filter(|id| !id.trim().is_empty()) {
@@ -780,10 +760,9 @@ impl App {
         }
         self.clear_aside();
 
-        // The snapshot states the queue: settle the optimistic sends it covers
-        // and rebuild the view from it in one step. `preserve_local` keeps the
-        // local echoes the snapshot does not know about when the session did not
-        // change (a send still in flight); a switch drops them.
+        // The snapshot states the queue: settle the optimistic sends it covers and rebuild the view from it in
+        // one step. `preserve_local` keeps the local echoes the snapshot does not know about when the session
+        // did not change (a send still in flight); a switch drops them.
         let session_id = self.session_id().unwrap_or_default().to_owned();
         self.settle_local_sends(
             &session_id,
@@ -803,18 +782,9 @@ impl App {
         );
         self.ctx.reset();
 
-        // Session facts (skills / rules counts) ride the snapshot straight into
-        // the welcome nameplate's right column — they are *environment* facts,
-        // not transcript content. They used to land in the chat as a system
-        // message ("loaded 2 skills, 1 rules · /skills for details"), which put
-        // a log line under the pixel wordmark on the start screen; the details
-        // themselves stay behind /skills so the sync payload carries lists, not
-        // rendered blobs.
-        //
-        // The same snapshot is the session's own metadata, restored *before*
-        // the turn state below: the terminal title carries the workdir suffix,
-        // and it must already be the new session's label when that title is
-        // composed (a session switch with no tick to self-correct on).
+        // Session facts (skills / rules counts) ride the snapshot straight into the welcome nameplate's right column
+        // — *environment* facts, not transcript content. The same snapshot is the session's own metadata, restored
+        // *before* the turn state below (the terminal title carries the workdir suffix and must use the new label).
         self.session_facts = agent.as_ref().map(|agent_info| SessionFacts {
             skills: agent_info.skills.len(),
             rules: agent_info.rules.len(),
@@ -831,38 +801,26 @@ impl App {
             self.status.workdir = None;
         }
 
-        // 用量基线：快照与快照之后的 live 增量同一条有序 WS 通道——这里的
-        // 三个累计器**赋值**（不是累加），此后每个 `llm_call_metrics` 加增量。
-        // 这正是「resume 后不再从 0 累起」的落点：快照带什么就是什么（不带 →
-        // 零基线，与没有用量同义）。绝不用 HTTP `/api/session/info`
-        // 做基线：两个通道无定序，在途事件会被重复计入。
+        // 用量基线：快照与快照之后的 live 增量走同一条有序 WS 通道 —— 这里的三个累计器**赋值**（不是累加），
+        // 此后每个 `llm_call_metrics` 加增量（这正是「resume 后不再从 0 累起」的落点）。绝不用 HTTP
+        // `/api/session/info` 做基线：两个通道无定序，在途事件会被重复计入。
         let usage = usage.unwrap_or_default();
         self.status.session_prompt_tokens = usage.prompt_tokens;
         self.status.session_completion_tokens = usage.completion_tokens;
         self.status.session_cached_tokens = usage.cached_tokens;
 
-        // Ask flows are session-scoped interactive state, not rendered
-        // history: without this, a reconnect / session switch while an
-        // ask is pending would leave the live-registered flow in the
-        // deque AND re-register it from the replayed pending ask —
-        // the duplicate stale front entry would later swallow the
-        // answer of a subsequent ask (posted to a dead tool_call_id).
+        // Ask flows are session-scoped interactive state, not rendered history: without this, a reconnect while an
+        // ask is pending would leave the live-registered flow in the deque AND re-register it from the replayed
+        // pending ask — the stale front entry would later swallow the answer of a subsequent ask.
         self.clear_ask_state();
         // The model panel targets the previous session (preselect +
         // apply go to its session_id) — a sync means the session
         // changed, so the panel must not survive it.
         self.model_panel = None;
 
-        // Restore working state BEFORE feeding uncommitted content, so
-        // the spinner and terminal title reflect an
-        // in-progress turn (a mid-turn resume). `turn_started_at`
-        // restores the real elapsed instead of recounting from resume.
-        //
-        // The snapshot states the turn state and we read it: no inference, no
-        // fallback. `status` decides in both directions — `working` / `waiting`
-        // enter it, `idle` / `inactive` clear a stale one (the view can be
-        // replaced under a running turn by a switch / reconnect, and the past
-        // turn's `Done` is filtered out as a foreign session's event).
+        // Restore working state BEFORE feeding uncommitted content, so the spinner and terminal title reflect an
+        // in-progress turn (mid-turn resume); `turn_started_at` restores the real elapsed. The snapshot states the
+        // turn state and we read it: `working` / `waiting` enter it, `idle` / `inactive` clear a stale one.
         let turn_instant = turn_started_at
             .as_deref()
             .and_then(turn_state::instant_from_utc_iso);
@@ -882,15 +840,9 @@ impl App {
             )));
         }
 
-        // Replay order: messages → uncommitted → uncommitted_tools →
-        // events. This makes diff anchoring structural: the tool_use
-        // block that produced a diff is a *finalized* block, so it is
-        // built as a ToolCall cell by step 1/2 before step 4 applies
-        // the diff — the anchor always exists first.
-        //
-        // Ask cards land where the `AskUserQuestion` call sat, not at the tail:
-        // the message pass records those positions, the event pass consumes them
-        // (see `replay::AskAnchors`).
+        // Replay order: messages → uncommitted → uncommitted_tools → events, so diff anchoring is structural (the
+        // tool_use block that produced a diff is finalized, its ToolCall cell exists before the diff is applied).
+        // Ask cards land where the `AskUserQuestion` call sat (see `replay::AskAnchors`), not at the tail.
         let mut ask_anchors = replay::AskAnchors::default();
         // 1. Committed Message projections (text/thinking/ToolCall cells).
         replay::replay_messages(&mut self.chat, &messages, &mut ask_anchors);
@@ -909,10 +861,9 @@ impl App {
                 self.chat.set_tool_execution_timing(&call_id, timing);
             }
         }
-        // 3. Unfinished tool calls' raw args fragments — through the
-        //    EXISTING live ToolCallStream branch (client-side partial
-        //    parse via partial_json.rs); zero new rendering logic. The
-        //    subsequent live tool_call_stream deltas append seamlessly.
+        // 3. Unfinished tool calls' raw args fragments — through the EXISTING live ToolCallStream branch
+        //    (client-side partial parse via partial_json.rs); zero new rendering logic, and the later
+        //    live tool_call_stream deltas append seamlessly.
         for tool in &uncommitted_tools {
             let tool_call_id = tool
                 .get("tool_call_id")
@@ -943,11 +894,9 @@ impl App {
                 },
             });
         }
-        // 4. Durable fact events (diff anchored onto cells above; ask
-        //    rendered as an answerable card). replay_events builds the ask
-        //    cells through the same constructor as the live path;
-        //    registering them makes a resumed pending ask answerable
-        //    through the same channel.
+        // 4. Durable fact events (diff anchored onto cells above; ask rendered as an answerable card).
+        //    replay_events builds the ask cells through the same constructor as the live path, so
+        //    registering them makes a resumed pending ask answerable through the same channel.
         for panel in replay::replay_events(&mut self.chat, &events, &mut ask_anchors) {
             self.register_ask_panel(panel);
         }
@@ -976,10 +925,9 @@ impl App {
         // composed).
         self.refresh_copy_candidates();
 
-        // Project the restored view onto the program-status record: a replayed
-        // ask queue is what the agent is blocked on, a live turn is `working`,
-        // an idle snapshot is `idle`. A session switch or reconnect must not
-        // leave the record describing the view that was replaced.
+        // Project the restored view onto the program-status record: a replayed ask queue is what the agent
+        // is blocked on, a live turn is `working`, an idle snapshot is `idle`. A session switch or reconnect
+        // must not leave the record describing the view that was replaced.
         self.sync_program_status();
         self.offer_uncertain_recovery();
     }
@@ -1027,10 +975,9 @@ impl App {
             return;
         }
 
-        // Special handling for TodoWrite — render as TodoMessage cell
-        // anchored directly after its ToolCall cell. Concurrent tool
-        // execution makes results arrive out of order, so appending would
-        // misplace the todo list below unrelated cells.
+        // Special handling for TodoWrite — render as TodoMessage cell anchored directly after its ToolCall cell.
+        // Concurrent tool execution makes results arrive out of order, so appending would misplace the todo list
+        // below unrelated cells.
         if tool_name == TOOL_TODO
             && tool_success
             && let Some(todo) = TodoMessage::from_tool_args(&tool_args)

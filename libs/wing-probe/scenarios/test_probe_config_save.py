@@ -166,11 +166,9 @@ async def test_duplicate_identity_refuses_to_guess_secrets(probe: Probe) -> None
         # 列表里的非映射条目（手写坏文件）：密钥配对时的身份索引直接跳过它。
         assert current["values"]["providers"][2] == 5, current["values"]["providers"]
 
-        # 回传同一份文档（密文哨兵 null）：
-        # - 重名身份在 (a) 阶段就被判为**不可用**，因此连 (b) 的等长下标回落也不许走
-        #   （`document._resolve_list` 的 consumed/unusable 守卫）⇒ 该密钥落 (c) 丢弃，
-        #   回执的措辞是「已移除」而不是「按位置保留」；
-        # - 两条 provider 同名 ⇒ 跨字段检查拒绝保存（一个字节都不写）。
+        # 回传同一份文档（密文哨兵 null）：重名身份在 (a) 阶段就被判为**不可用**，因此连 (b) 的等长下标回落也不许走
+        # （`document._resolve_list` 的 consumed/unusable 守卫）⇒ 该密钥落 (c) 丢弃，回执的措辞是「已移除」；
+        # 两条 provider 同名 ⇒ 跨字段检查拒绝保存（一个字节都不写）。
         document = current["values"]
         receipt = await _save(http, current["fingerprint"], document)
         assert receipt["ok"] is False, receipt

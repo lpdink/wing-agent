@@ -152,12 +152,9 @@ SELECT tool_name,
 FROM ({{tool}}) GROUP BY tool_name
 """
 
-# ── 卷源（``usage_rollup``）────────────────────────────────────
-#
-# 三列子查询的**列名/列序与现算源逐列相同**，所以上面那五条维度查询一字不改。
-# 窗口是 ``day`` 上的半开区间（``day`` 就是 ``substr(ts, 1, 10)``，与分桶同表达式），
-# ``_scope_predicate(window)`` 原样拼在后面——``session_id = ?`` 与 ``_SCOPE_TREE``
-# 递归闭包两态都与现算源同形（``wing info <sid>`` 的 since=all + tree 靠它）。
+# ── 卷源（``usage_rollup``）：列名/列序与现算源逐列相同，故上面五条维度查询一字不改 ─────
+# 窗口是 ``day`` 上的半开区间（同分桶的 ``substr(ts, 1, 10)``），``_scope_predicate(window)`` 原样拼在后面：
+# ``session_id = ?`` / ``_SCOPE_TREE`` 递归闭包两态与现算源同形（``wing info <sid>`` since=all + tree 靠它）。
 
 #: 会话（去重计数）与天维度的贡献流：``session_id`` 经 ``NULLIF`` 还原成 NULL
 #: （空会话不计入 ``COUNT(DISTINCT)``、``by_session`` 跳过），与并集上的语义一致。
@@ -168,12 +165,9 @@ SELECT NULLIF(session_id, '') AS session_id, day AS day,
 FROM usage_rollup WHERE day >= ? AND day < ?{scope}
 """
 
-#: 模型维度的卷源：只有**带 LLM 事实**的格（``llm_calls > 0``）。
-#:
-#: 用 ``llm_calls > 0`` 而不是 ``model <> ''``：``LLMUsage.model`` / ``provider`` 都可以是
-#: 空串（provider 不报模型名时），那样格子的键与消息格同形（``''``/``''``/``''``）——
-#: 过滤列名会把这行**整行丢掉**，而现算源会给出一个 ``provider/model`` 桶。按事实列
-#: 过滤则与现算源同解（合并格里的 LLM 事实仍归 model 维度，消息事实不归它）。
+#: 模型维度的卷源：只有**带 LLM 事实**的格（``llm_calls > 0``）。不能用 ``model <> ''``：``LLMUsage.model`` /
+#: ``provider`` 可以是空串（provider 不报模型名），那样键与消息格同形，过滤列名会把整行丢掉（现算源给出一个桶）。
+#: 按事实列过滤则与现算源同解——合并格里的 LLM 事实仍归 model 维度，消息事实不归它。
 _ROLLUP_MODEL_CONTRIBUTIONS = """
 SELECT provider, model, NULLIF(session_id, '') AS session_id, llm_calls,
        prompt_tokens, completion_tokens, cached_tokens, llm_time_ms
@@ -190,17 +184,9 @@ FROM usage_rollup WHERE day >= ? AND day < ?{scope} AND tool_calls > 0
 #: 卷上的「有记录的第一天」：主键以 ``day`` 开头，``MIN(day)`` 是一次索引端点扫。
 _ROLLUP_EARLIEST_DAY = "SELECT MIN(day) AS day FROM usage_rollup"
 
-#: 「有记录的第一天」的**现算**口径：审计流水（三张 ``audit_*``）最早的一天；无审计行
-#: → NULL。卷路径用 :data:`_ROLLUP_EARLIEST_DAY`（同一个值，见对拍单测），这条只在
-#: 回退路径里留用。
-#:
-#: 只看流水：``session_catalog`` 是为**归属**（血缘 / workspace / 模板）而写的派生投影，
-#: 它不能把窗口往前拉——早于流水的那段时间没有任何读数（不是 0）。
-#:
-#: 每个子查询走 ``ORDER BY ts_ms LIMIT 1``（``idx_audit_*_ts`` 上的索引扫描）而不是
-#: ``MIN(substr(ts, 1, 10))``：后者是每张表的全扫描，且这条路径**每个** ``/api/usage``
-#: 请求都要走一次（实测 100 万行 44ms vs 0.0ms）。``ts`` 与 ``ts_ms`` 同源同刻，
-#: 取最早一刻的那一行得到的日期就是最早的一天。
+#: 「有记录的第一天」的**现算**口径（只留作回退路径；卷路径用 :data:`_ROLLUP_EARLIEST_DAY`，同值见对拍单测）：
+#: 审计流水最早的一天，无审计行 → NULL。只看流水——``session_catalog`` 是派生投影，不能把窗口往前拉。每个子查询走
+#: ``ORDER BY ts_ms LIMIT 1`` 索引扫而非 ``MIN(substr(ts, 1, 10))`` 全表扫（每个 ``/api/usage`` 都走：44ms vs 0.0ms）。
 _EARLIEST_DAY = (
     "SELECT MIN(d) AS day FROM ("
     "SELECT (SELECT substr(ts, 1, 10) FROM audit_llm_call"

@@ -240,11 +240,9 @@ impl ChatView {
         let Some(bounds) = selection.bounds_in(SelectionRegion::Chat) else {
             return;
         };
-        // Iterate the *band* rows (bounded by the terminal height), not the
-        // selection rows: an edge drag can span thousands of content rows,
-        // while only the visible ones can be painted anyway. The band is this
-        // frame's render rect, which already stops short of the scrollbar
-        // gutter (see `ui::scrollbar`), so the highlight cannot reach the bar.
+        // Iterate the *band* rows (bounded by the terminal height), not the selection rows: an edge drag can span
+        // thousands of content rows while only the visible ones can be painted. The band is this frame's render rect,
+        // which stops short of the scrollbar gutter (`ui::scrollbar`), so the highlight cannot reach the bar.
         let width = area.width;
         for row in area.y..area.bottom() {
             let vrow = self.geometry.scroll_offset + (row - area.y) as usize;
@@ -346,10 +344,9 @@ mod tests {
         assert_eq!((point.row, point.col), (2, 5));
         assert!(view.contains_screen(7, 4));
 
-        // Pointer outside the band clamps to the nearest edge instead of
-        // failing — edge drags (and their auto-scroll) depend on this. The
-        // row clamps twice: into the band, then into the content (the blank
-        // rows below a short conversation are not content).
+        // Pointer outside the band clamps to the nearest edge instead of failing — edge drags (and their auto-scroll)
+        // depend on this. The row clamps twice: into the band, then into the content (the blank rows below a short
+        // conversation are not content).
         assert_eq!(view.content_point_at(0, 0).map(|p| p.row), Some(0));
         assert_eq!(view.content_point_at(0, 0).map(|p| p.col), Some(0));
         assert_eq!(view.content_point_at(99, 99).map(|p| p.row), Some(2));
@@ -687,10 +684,9 @@ mod tests {
 
     #[test]
     fn snapshot_row_insets_match_the_rendered_rows() {
-        // The inset table is recorded by the render walk itself
-        // (`ChatView::frame_insets` ← `ChatViewWidget::render`); this compares it
-        // against the columns actually written into the buffer, so a row whose
-        // text starts somewhere other than its recorded inset turns red here.
+        // The inset table is recorded by the render walk itself (`ChatView::frame_insets` ← `ChatViewWidget::render`);
+        // this compares it against the columns actually written into the buffer, so a row whose text starts somewhere
+        // other than its recorded inset turns red here.
         let mut view = ChatView::new();
         view.set_header(vec![Line::from("wing header")]);
         view.push(ChatCell::UserMessage("first question".into()));

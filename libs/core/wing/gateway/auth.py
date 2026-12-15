@@ -42,28 +42,19 @@ _auth_rejections = registry.counter(
 # 免鉴权路径——无论 auth.enabled 如何，这些路径始终开放。
 EXEMPT_PATHS: set[str] = {"/api/health"}
 
-#: 接受 query param ``api_key`` 的 HTTP 路径（**字节直出端点**的 allowlist）。
-#:
-#: query 回退只为一种消费方存在：浏览器发起的子资源请求（``<img>`` / ``<video>`` /
-#: ``<iframe>``）带不了自定义请求头。那些请求都是字节直出的 GET，所以只有这类端点
-#: 登记在此——写面（settings / session 变更）与普通查询没有合法的无头场景
-#: （fetch / XHR 能带请求头），却会把 key 留在 URL 里（浏览器历史 / 中间层日志）。
-#: 新增字节直出端点时在这里登记。WS 侧不受此表约束（``/ws`` 是长连接，既有行为）。
+#: 接受 query param ``api_key`` 的 HTTP 路径（**字节直出端点**的 allowlist）。query 回退只为浏览器发起的
+#: 子资源请求（``<img>`` / ``<video>`` / ``<iframe>``）存在——它们带不了自定义请求头。写面与普通查询没有
+#: 合法的无头场景，却会把 key 留在 URL 里（浏览器历史 / 中间层日志）。新增字节直出端点时在这里登记。
 QUERY_KEY_ALLOWED_PATHS: set[str] = {"/api/session/media", "/api/workspace/read"}
 
-# loopback 主机名：**修复模式**（setup mode）免 key 的判据。HTTP 侧以
-# ``request.client.host`` 判定，WS 侧同义复用（``websocket.client.host``）。
-# 三种拼写覆盖 uvicorn 在本机监听时的全部常见来源（IPv4 / IPv6 / 名字）。
-# 第二个消费方：CORS 的 loopback 默认放通（``gateway/cors.py`` 只在网关自身绑
-# loopback 时启用 host 谓词）——语义同为「这个地址是不是 loopback」。
-# 第三个：WS 握手的来源判据 ``cors.origin_allowed`` 的 rule 4（同一份集合，但那边
-# **无条件**放 loopback，不带 ``bound_loopback`` 条件）。
+# loopback 主机名：**修复模式**（setup mode）免 key 的判据（HTTP 侧 ``request.client.host``，WS 侧同义复用；
+# 三种拼写覆盖 uvicorn 本机监听的全部常见来源）。另两个消费方：CORS loopback 默认放通（``gateway/cors.py``）
+# 与 WS 握手的来源判据 ``cors.origin_allowed`` rule 4（同一份集合，那边**无条件**放，不带 bound_loopback）。
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 
 # ── 身份角色 ─────────────────────────────────────────────────
-# admin（ApiKeyEntry.role 默认值）：全量访问，是隐式的"非受限"角色。
-# tool_runtime：纯工具执行远端，仅允许注册工具——唯一需要显式判定的角色。
-# 既要注册工具又要订阅事件的客户端应持 admin 身份。
+# admin（默认）：全量访问，隐式的"非受限"角色。tool_runtime：纯工具执行远端，仅允许注册工具——唯一需要显式
+# 判定的角色。既要注册工具又要订阅事件的客户端应持 admin 身份。
 ROLE_TOOL_RUNTIME = "tool_runtime"
 
 # tool_runtime 角色允许访问的路径（allowlist）。新增端点默认对其关闭——
@@ -167,17 +158,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
     ) -> Response:
         server = request.app.state.server
 
-        # 修复模式（setup mode）：配置坏掉 ⇒ auth 配置本身不可信（读不出来）。
-        # 修复模式 ≈ 本地控制台访问：**只接受 loopback，不要求 key**。
-        # 这是**收紧不是放松**——正常模式下 auth.enabled=false 时任何人都能访问，
-        # setup mode 下只有本机能（哪怕 auth.enabled=false）。判定必须在读
-        # auth 配置之前（那份配置此刻不可用）。
-        #
-        # **免 key 仅当网关自身绑定 loopback**：只看来访地址不够——
-        # 任何把流量从 127.0.0.1 转发进来的本机进程（无鉴权反代 / 容器 sidecar /
-        # 本地端口转发）都会让远端流量以 loopback 身份到达，而 setup mode 授予的是
-        # **免 key 的整份配置写权限**。绑定地址取自 ``GatewayServer.host``（构造参数，
-        # 已经过「文件里的值优先」解析）——**不在这里重读 config**（它正是不可信的那份）。
+        # 修复模式（setup mode）：配置坏掉 ⇒ auth 配置不可信。**只接受 loopback，不要求 key**（收紧不是放松），且须在读
+        # auth 配置之前判定。**免 key 仅当网关自身绑定 loopback**：只看来访地址不够（本机反代 / sidecar / 端口转发都会
+        # 让远端以 loopback 身份到达，而 setup mode 授予整份配置写权限）；绑定地址取自 ``GatewayServer.host``。
         if server.in_setup_mode:
             client_host = request.client.host if request.client else ""
             if client_host not in LOOPBACK_HOSTS:
@@ -188,10 +171,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     "repair the configuration",
                 )
             if server.host not in LOOPBACK_HOSTS:
-                # 绑到非 loopback（0.0.0.0 / :: / 具体外部地址）⇒ 不提供免 key 访问。
-                # 这里**不是**「要求一把 key」：setup mode 下 auth 配置不可信
-                # （``server.auth_config`` 恒为安全默认、没有可核验的 keys），
-                # 放行一把无法核验的 key 会把写面重新打开——直接拒绝才是安全分支。
+                # 绑到非 loopback（0.0.0.0 / :: / 具体外部地址）⇒ 不提供免 key 访问。这里**不是**「要求一把 key」：
+                # setup mode 下 auth 配置不可信（没有可核验的 keys），放行一把无法核验的 key 会把写面重新打开
+                # ——直接拒绝才是安全分支。
                 _auth_rejections.inc(reason="setup_non_loopback_bind")
                 return error_response(
                     403,

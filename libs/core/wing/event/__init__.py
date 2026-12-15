@@ -77,13 +77,9 @@ from .state_change import (
 )
 
 
-# 事件类型注册表：type 字面量 → 事件类。
-# history.jsonl 加载时按 role="event" + type 在此分发还原事件节点
-# （TrackedList.load）。未知 type 跳过——前向容忍。
-#
-# 从类派生：`type` 的唯一声明处是每个类的字面量字段。新增事件类只要被本模块
-# import 到就自动入表；`tests/test_event_registry.py` 用 AST 扫源码兜住
-# "新类忘了被 import"这条派生看不到的失效。
+# 事件类型注册表：type 字面量 → 事件类。history.jsonl 加载时按 role="event" + type 在这里分发还原事件节点
+# （TrackedList.load），未知 type 跳过（前向容忍）。从类派生：`type` 的唯一声明处是每个类的字面量字段，新增
+# 事件类只要被本模块 import 到就自动入表；`tests/test_event_registry.py` 用 AST 扫源码兜住"忘了 import"。
 def _derived_event_types() -> dict[str, type[WingEvent]]:
     """递归遍历 WingEvent 的全部子类，取 `type` 字段的默认值建表。
 
@@ -106,12 +102,9 @@ EVENT_TYPES: dict[str, type[WingEvent]] = _derived_event_types()
 # 因此也不进 resume 重放。
 
 
-# 事实事件集合：persist=true 且无 Message 孪生的"事实类"事件——resume 时
-# 下发给前端重放（ContextManager.get_active_events 据此过滤）。与 persist
-# 标记同处一文件，过滤策略单点。`ask`（提问）与 `ask_settled`（一次 ask 的收场）
-# 是同一轮次的两条记录，都在这张表里：前者按 waiter 过滤，后者一律下发。
-# 存量日志里已写入的孪生记录
-# （tool_call_result / llm_call_metrics）不在此集合：加载进链但不下发。
+# 事实事件集合：persist=true 且无 Message 孪生的"事实类"事件——resume 时下发给前端重放
+# （ContextManager.get_active_events 据此过滤）。`ask` 与 `ask_settled` 都在表里（前者按 waiter 过滤，后者
+# 一律下发）。存量日志里的孪生记录（tool_call_result / llm_call_metrics）不在此集合：加载进链但不下发。
 FACT_EVENTS: frozenset[str] = frozenset(
     {
         "diff_content",
@@ -122,18 +115,13 @@ FACT_EVENTS: frozenset[str] = frozenset(
         "compact_done",
     }
 )
-# 集合的成员条件（两条同时成立）：事件**落在某个会话的链上**（TrackedList）
-# **且**是读回来仍成立的事实。settings_changed 两条都不满足——它是网关级
-# 时点通知（无 session_id、不进任何链），重连后的正解是重新 GET
-# /api/settings/status，而不是重放一条旧通知。
-#
-# 成员由 `tests/test_event_registry.py` 钉住：本集合 == persist=True 的 type
-# 减去「落盘但不重放」的轮级 / 一次性信号（那张负表也在这个测试里）。
+# 集合的成员条件（两条同时成立）：事件**落在某个会话的链上**（TrackedList）**且**是读回来仍成立的事实。
+# settings_changed 两条都不满足——它是网关级时点通知（无 session_id、不进任何链），重连后的正解是重新 GET
+# /api/settings/status。成员由 `tests/test_event_registry.py` 钉住（那张负表也在这个测试里）。
 
-# wire 帧 / SyncSession 载荷剥除的存储专用字段：parent_uuid / unzip_last_uuid
-# 是链拓扑（仅磁盘记录需要），role 是记录级判别（恒为 "event"，无信息），
-# target 是 EventBus 注入的传输路由元数据（gateway 消费后不进帧）。
-# uuid 保留——AssistantTurnEvent / TurnResultEvent 的 uuid 被 stdio 前端消费。
+# wire 帧 / SyncSession 载荷剥除的存储专用字段：parent_uuid / unzip_last_uuid 是链拓扑，role 是记录级判别
+# （恒为 "event"），target 是 EventBus 注入的传输路由元数据。uuid 保留——AssistantTurnEvent /
+# TurnResultEvent 的 uuid 被 stdio 前端消费。
 _WIRE_EXCLUDE: set[str] = {"target", "parent_uuid", "unzip_last_uuid", "role"}
 
 

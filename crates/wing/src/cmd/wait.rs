@@ -348,16 +348,9 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     })
     .await;
 
-    // 7. Hybrid event loop: WS events + HTTP polling.
-    //
-    // The WS arm is **fail-fast**: a dead event stream is a fatal error, not a
-    // reason to keep looping. `recv_event()` returns `None` as soon as the read
-    // task ends, and a closed tokio channel returns `None` *immediately* — the
-    // old `warn!`-and-continue behavior turned this into a 100% CPU busy loop
-    // until the timeout while the actual cause (frame limit / close frame / IO
-    // error) stayed invisible. Consumers must be able to say why (and to which
-    // sessions) the wait failed, so they can decide whether re-running is
-    // useful at all.
+    // 7. Hybrid event loop: WS events + HTTP polling. The WS arm is **fail-fast**: a dead event stream is a
+    // fatal error, and a closed tokio channel returns `None` immediately — the old `warn!`-and-continue
+    // turned this into a 100% CPU busy loop while the actual cause stayed invisible.
     let mut poll_timer = interval(Duration::from_secs(1));
     // A sweep that ran past a tick must not be followed by a burst of catch-up
     // sweeps: on a slow gateway that multiplies the very HTTP load the sweep is

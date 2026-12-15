@@ -241,11 +241,9 @@ pub(crate) fn render_block_at(src: &str, depth: usize) -> Result<RenderedBlock, 
                 return Err(Reject::TooDeep);
             }
             if consumed < chars.len() {
-                // 解析器提前收工 = 剩下的输入会被静默丢掉（上游在 `&` / `\\` / `}` /
-                // `\right` / `\end` 处 `break`）。这是"内容丢失"的最后一道兜底判据：
-                // 前面的结构自检负责给出更精确的理由，这里保证**没有任何形态能漏网**
-                // （`\frac` 把 `\\` 吃成参数时，行/列计数会与实际消费
-                // 不一致，只有"消费长度"能发现）。
+                // 解析器提前收工 = 剩下的输入会被静默丢掉（上游在 `&` / `\\` / `}` / `\right` / `\end` 处 `break`）。
+                // 这是"内容丢失"的最后一道兜底：结构自检给更精确的理由，这里保证没有形态能漏网
+                // （`\frac` 把 `\\` 吃成参数时，行/列计数与实际消费不一致，只有"消费长度"能发现）。
                 return Err(Reject::UnconsumedInput);
             }
             guard::check_ast(&ast)?;

@@ -57,11 +57,9 @@ ON CONFLICT (session_id) DO UPDATE SET fp = excluded.fp, segments = excluded.seg
 WHERE cache_head.fp <> excluded.fp OR cache_head.segments <> excluded.segments
 """
 
-#: 环形裁剪：保留最近 `keep` 条，**外加 `cache_head` 对应的那一行**（head 换掉之后它
-#: 自然失去保护）。旁路叶子不推进 head，一串旁路否则会把承载前缀的那次调用挤出窗口，
-#: 下一次主调用就只能拿旁路行当对照侧（或判 cold）。没有 head 时内层子查询为空，
-#: `NOT IN (∅)` 恒真——一条都不多留（不会误留）。
-#: 外层子查询返回 NULL（本会话不超过 keep 条）时整体比较为 NULL，一条都不删。
+#: 环形裁剪：保留最近 `keep` 条，**外加 `cache_head` 对应的那一行**（head 换掉之后它自然失去保护）。旁路
+#: 叶子不推进 head，一串旁路否则会把承载前缀的那次调用挤出窗口，下一次主调用就只能拿旁路行当对照侧。
+#: 没有 head 时内层子查询为空（`NOT IN (∅)` 恒真，一条都不多留）；外层返回 NULL（不超 keep 条）时一条不删。
 _DELETE_RING = """
 DELETE FROM cache_call WHERE session_id = ?1 AND id <= (
     SELECT id FROM cache_call WHERE session_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2

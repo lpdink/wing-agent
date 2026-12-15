@@ -347,9 +347,8 @@ def test_sections_follow_the_group_table() -> None:
     for child in catalog.children:
         assert child.section in titles, child.path
     # 每个组的成员在声明序里是**连续的一段**（今天的表就是如此）。
-    # 注意这**不是** emitter 的前提：分隔行按"组的首次出现"发（`emit.py` 的 `banner_for`），
-    # 交错也只是横幅位置跟着首个成员走，不会重复发——所以这里钉的是文件可读性事实，
-    # 不是机制依赖（`runs` 而不是 `seen`：交错会在这里现形）。
+    # 这不是 emitter 的前提（分隔行按"组的首次出现"发，`emit.py` 的 `banner_for`，交错只是横幅跟着首个成员走），
+    # 所以这里钉的是文件可读性事实，不是机制依赖（`runs` 而不是 `seen`：交错会在这里现形）。
     runs: list[str] = []
     for child in catalog.children:
         if not runs or runs[-1] != child.section:

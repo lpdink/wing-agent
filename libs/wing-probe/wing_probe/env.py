@@ -51,10 +51,9 @@ DEFAULT_HEALTH_TIMEOUT = 30.0
 DEFAULT_GATEWAY_ATTEMPTS = 3
 DEFAULT_SHUTDOWN_WAIT = 5.0
 
-#: 覆盖率采集（``scripts/ci/probe_coverage.py`` 设置）：coverage 只在进程退出时落盘，
-#: 而 probe 的收尾是 SIGKILL —— 不先刷盘的话每个网关收集到的数据整份丢掉。
-#: 刷盘信号只发给 leader：网关的 Bash 工具子进程没有 bootstrap，默认处置（终止）
-#: 恰好等于普通 kill，不会挂住收尾；bootstrap 缺席时同理退化成一次 kill。
+#: 覆盖率采集（``scripts/ci/probe_coverage.py`` 设置）：coverage 只在进程退出时落盘，而 probe 的收尾是 SIGKILL——
+#: 不先刷盘的话每个网关收集到的数据整份丢掉。刷盘信号只发给 leader：网关的 Bash 子进程没有 bootstrap，默认处置
+#: （终止）恰好等于普通 kill，不会挂住收尾。
 COVERAGE_ENV = "WING_PROBE_COVERAGE"
 COVERAGE_FLUSH_SIGNAL = signal.SIGUSR1
 #: 等刷盘退出的上限（秒）：超时照旧 SIGKILL，收尾不为覆盖率延期。
@@ -67,9 +66,8 @@ HEALTH_REQUEST_TIMEOUT = 2.0
 LOG_TAIL_LINES = 40
 LOG_TAIL_CHARS = 4000
 
-#: loopback 主机名：probe 的 HTTP 客户端只连本机网关 / 假 Provider，必须绕过
-#: 环境与系统代理——`urllib.request.getproxies()` 会把 macOS 系统代理（scutil）
-#: 喂给 httpx，连 `127.0.0.1` 也被送进代理（表现为 health 502，整组场景假红）。
+#: loopback 主机名：probe 的 HTTP 客户端只连本机网关 / 假 Provider，必须绕过环境与系统代理
+#: （`urllib.request.getproxies()` 会把 macOS 系统代理喂给 httpx，连 `127.0.0.1` 也被送进代理 → health 502）。
 #: 这不是"要不要走外网"的取舍：probe 的语义就是本机闭环。
 LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost")
 
@@ -104,9 +102,8 @@ DEFAULT_AGENT_TOOLS: tuple[str, ...] = (
 PROBE_MAX_RETRIES = 2
 
 #: 模型声明的上下文窗口 / 保留区默认值（与产品默认同量级）。自动压缩场景用
-#: ``@pytest.mark.probe_env(context_window_tokens=…, keep_recent_tokens=…)``
-#: 压小它们（落到 ``providers[].models[]`` 的声明上），让 early trigger / apply
-#: 在几轮对话内确定性触发。
+#: ``@pytest.mark.probe_env(context_window_tokens=…, keep_recent_tokens=…)`` 压小它们（落到
+#: ``providers[].models[]`` 的声明上），让 early trigger / apply 在几轮对话内确定性触发。
 DEFAULT_CONTEXT_WINDOW_TOKENS = 256_000
 DEFAULT_KEEP_RECENT_TOKENS = 50_000
 
@@ -1230,17 +1227,9 @@ class ProbeEnv:
         """注册剧本（转发给假 Provider 的注册表）。"""
         self.provider.register(model, script)
 
-    # ── 停止 ────────────────────────────────────────────────
-    #
-    # 两条路径（快路径 / 优雅路径），判据见下面两个入口。
-    # 一句话：**这条 lane 之后还有没有人观察「停机时发生的事」**——没有就 stop()。
-    #
-    #   stop()      快：SIGKILL，不跑 lifespan。默认（fixture teardown / 失败收尾）。
-    #   shutdown()  优雅：POST /api/shutdown → 等进程自己退。唯一跑 lifespan 的入口。
-    #
-    # 需要观察停机语义（账本兜底落盘 / 后台任务收尾 / provider 与 SQLite 关闭 /
-    # 跨重启补偿）的场景，必须在场景体里显式调 shutdown()——不要指望 teardown 的
-    # 隐式行为。两条路径共用 _shut() 的收尾序，幂等与单向闸门语义相同。
+    # ── 停止 ──────────────────────────────────────────────── 两条路径，判据：**这条 lane 之后还有没有人观察
+    # 「停机时发生的事」**——没有就 stop()（SIGKILL，不跑 lifespan，默认）；有就 shutdown()（POST /api/shutdown →
+    # 等进程自己退，唯一跑 lifespan 的入口）。需要观察停机语义的场景必须在场景体里显式调 shutdown()。
 
     async def stop(self) -> None:
         """**快**收尾：SIGKILL 网关（不跑 lifespan）+ 收假 Provider。

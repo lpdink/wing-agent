@@ -326,20 +326,9 @@ fn long_flat_formulas_are_not_quadratic() {
 
 #[test]
 fn max_depth_inputs_survive_a_small_stack() {
-    // debug 构建 + 小线程栈下，深嵌套会把
-    // 解析器与排版递归到 stack overflow（不可捕获的 abort）。深度闸必须在**解析过程中**
-    // 就置位（不用等排版），让"上限附近 + 远超上限"的输入在小栈里也能跑完。
-    //
-    // 栈尺寸怎么定的（debug、子进程二分实测最小可用栈，见 `api::MAX_PARSE_DEPTH`）：
-    //
-    // | 输入 | 最小可用线程栈 |
-    // |---|---|
-    // | `\frac ` / `\sqrt ` 链 ×1364（最坏闸门路径） | 689 KiB |
-    // | `\hat ` / `\mathbb ` 链 ×1364 | 625 KiB |
-    // | 嵌套分式 ×40（真的渲染） | 353 KiB |
-    //
-    // 取 1.5 MiB ≈ 2.2x 余量：既是有效的回归哨兵（栈需求翻倍就会红），又不会因为
-    // rustc 版本的帧大小微调就抖动。1 MiB 实测也过（1.49x），512 KiB 不行。
+    // debug + 小线程栈下深嵌套会把解析与排版递归到 stack overflow（不可捕获的 abort），深度闸必须在
+    // **解析过程中**就置位。栈取 1.5 MiB ≈2.2x 余量（debug 实测最小可用栈：`\frac`/`\sqrt` 链 ×1364 =
+    // 689 KiB 最坏闸门路径、`\hat`/`\mathbb` 链 ×1364 = 625 KiB、嵌套分式 ×40 = 353 KiB；1 MiB 也过，512 KiB 不行）。
     let handle = std::thread::Builder::new()
         .stack_size(1536 * 1024)
         .spawn(|| {

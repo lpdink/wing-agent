@@ -218,10 +218,8 @@ fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
             let last = panel.questions.len().saturating_sub(1);
             (0..panel.questions.len())
                 .map(|qi| {
-                    // Line *i* belongs to question `min(i, n-1)` — the backend's
-                    // `_answer_text` clamps the overflow into the **last** question
-                    // instead of dropping it, so a multi-line reply the model saw
-                    // in full must not lose its tail here.
+                    // Line *i* belongs to question `min(i, n-1)` — the backend's `_answer_text` clamps the overflow into the
+                    // **last** question instead of dropping it, so a multi-line reply the model saw in full must not lose its tail.
                     let own: &[&str] = if qi == last {
                         lines.get(qi..).unwrap_or_default()
                     } else {

@@ -75,10 +75,9 @@ fn inline_superscripts_cover_every_available_glyph() {
         ('y', 0x02B8, "MODIFIER LETTER SMALL Y"),
         ('z', 0x1DBB, "MODIFIER LETTER SMALL Z"),
     ];
-    // 大写：Unicode 里有上标字形的 19 个。不收的是 `S X Z`（UCD 里没有常规大写修饰
-    // 字形）与 `q` / `Y` / `C` / `F` / `Q`（有码位：U+107A5、U+107B2 MODIFIER LETTER
-    // SMALL CAPITAL Y、U+A7F2 / U+A7F3 / U+A7F4，都在 Latin Extended-F / -D 的补遗里，
-    // Unicode 14 起 —— 字体覆盖差，故不收）。理由详见 `grid/layout.rs` 的注释。
+    // 大写：Unicode 里有上标字形的 19 个。不收 `S X Z`（UCD 无常规大写修饰字形）与
+    // `q` / `Y` / `C F Q`（有码位 U+107A5 / U+107B2 / U+A7F2-4，都在 Latin Extended-F/-D 补遗里、
+    // 字体覆盖差）。理由详见 `grid/layout.rs`。
     let uppercase = [
         ('A', 0x1D2C, "MODIFIER LETTER CAPITAL A"),
         ('B', 0x1D2E, "MODIFIER LETTER CAPITAL B"),
@@ -220,10 +219,9 @@ fn transpose_symbol_is_not_a_binary_operator() {
 
 #[test]
 fn binary_circled_and_star_operators_get_spacing() {
-    // 二元算子两侧各一个空格（`\cdot` 先例）；改前 `a \oplus b` 渲染成 `a ⊕b`。
-    //
-    // 用**紧凑写法**（源里不写空格）做判据：这样断言的是"间距由符号表决定"，而不是
-    // "源里的空格恰好被保留"（后者由 `symbol_command_keeps_its_trailing_space` 覆盖）。
+    // 二元算子两侧各一个空格（`\cdot` 先例）；改前 `a \oplus b` 渲染成 `a ⊕b`。用**紧凑写法**
+    // （源里不写空格）做判据，断言的是"间距由符号表决定"而非"源里的空格恰好被保留"
+    // （后者由 `symbol_command_keeps_its_trailing_space` 覆盖）。
     inline(r"a\odot b", "a ⊙ b");
     inline(r"a\oplus b", "a ⊕ b");
     inline(r"a\otimes b", "a ⊗ b");

@@ -244,18 +244,9 @@ class SessionStore(ABC):
         实现契约：不合规的 id 抛 ``ValueError``；返回值是**能通过闸门的键**。
         """
 
-    # ── 归档区（archive）────────────────────────
-    #
-    # 归档 = 把会话从 live 区移入后端的「归档区」（file 后端 = <root>/.archive/，
-    # 点前缀是存储保留命名空间，永远不可被寻址成会话）。语义是**冷存储**：
-    # 归档后的会话不参与列表 / 解析 / 水合，恢复必须显式 unarchive。
-    # 归档动作本身只移动目录（不改任何字节）；`.archive` 名与 <root> 自身同在，
-    # 因此 rename 恒在同一文件系统上（原子）。冷存储的**压缩**是另一件事：
-    # 由 `compress_archived` 在后台渐进地做，读路径与 unarchive 透明
-    # 认两种形态（压缩后恢复，解压结果逐字节一致）。
-    #
-    # 能力位 `archivable` 是调用方（SessionManager）的唯一判据：不具备该能力的
-    # 后端（memory）在显式归档时 409 拒绝、在自动 sweep 时被跳过。
+    # ── 归档区（archive）──────────────────────── 归档 = 把会话从 live 区移入「归档区」（file 后端 = <root>/.archive/，
+    # 点前缀是存储保留命名空间，永不可寻址成会话）；语义是**冷存储**：不参与列表 / 解析 / 水合，恢复必须显式
+    # unarchive。只移动目录、不改任何字节，且恒同一文件系统（原子）。能力位 `archivable` 是调用方唯一判据。
 
     archivable: bool = False
     """归档能力：True = 支持把会话移入归档区（archive/unarchive/list_archived）。
@@ -365,13 +356,9 @@ class SessionStore(ABC):
         """
         return None
 
-    # ── 媒体字节（内容寻址，**session 私有**）──────
-    #
-    # 媒体对象是会话的私有资产：file 后端落 <root>/<sid>/media/<id>，memory
-    # 后端是"实例内 per-session 键空间"——session 目录**自包含**（整个目录拷贝
-    # 到另一台机器后历史引用全部可用，不依赖任何共享池）。会话消息只持有
-    # MediaRef 引用，字节随会话可恢复性走（durable 后端跨进程存活，memory
-    # 后端重启即消失）。没有任何跨会话的媒体池。
+    # ── 媒体字节（内容寻址，**session 私有**）────── 媒体对象是会话的私有资产：file 后端落
+    # <root>/<sid>/media/<id>，memory 后端是实例内 per-session 键空间——session 目录**自包含**（整目录拷到另一台
+    # 机器后历史引用全部可用）。消息只持有 MediaRef 引用，字节随会话可恢复性走；没有跨会话的媒体池。
 
     @abstractmethod
     def write_media(self, session_id: str, media_id: str, data: bytes) -> None:
@@ -408,14 +395,9 @@ class SessionStore(ABC):
         后端（memory）恒返回 None，调用方自行降级（不带路径的占位文本）。
         """
 
-    # ── 用户文件（按名寻址，**session 私有**）──────
-    #
-    # 与媒体（内容寻址）刻意不同的两点：**按名寻址**（名字本身是给 agent 与用户
-    # 的语义——保留原名，agent 的 Read 才看得懂）与**允许同名多份**（字节不同即
-    # 递增后缀，绝不覆盖：链上的 `[file: …]` 引用指向既有那份，覆盖 = 静默数据损坏）。
-    # 落点 <root>/<sid>/files/<实际名>——与 media/ 平级，随会话目录一起搬运 / 归档，
-    # 会话自包含 doctrine 不变。没有删除 / 列目录 / 读取 API（与媒体同 doctrine：
-    # 只增不减，目录本身就是事实源）。
+    # ── 用户文件（按名寻址，**session 私有**）────── 与媒体刻意不同的两点：**按名寻址**（保留原名，agent 的 Read
+    # 才看得懂）与**允许同名多份**（字节不同即递增后缀，绝不覆盖：链上 `[file: …]` 指向既有那份，覆盖 = 静默数据
+    # 损坏）。落点 <root>/<sid>/files/<实际名>，随会话目录一起搬运 / 归档；没有删除 / 列目录 / 读取 API。
 
     @abstractmethod
     def write_file(self, session_id: str, filename: str, data: bytes) -> FileRef:

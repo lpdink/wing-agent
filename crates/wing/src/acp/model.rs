@@ -253,12 +253,9 @@ pub async fn set_config_option(
         .map_err(update_error)?;
     tracing::info!(session_id, model_id = %model_id, "acp: model switched");
 
-    // 成功 → 全量 options。**重新取**会话状态：网关是权威，不拿请求参数当结果
-    // （网关可能被别的更新覆盖；随后还有一次 `session_state_changed` 中继兜底）。
-    //
-    // 重取失败**不报错**：切换已经生效（上面的 update 成功了），此刻回 JSON-RPC error 会让
-    // 客户端以为没切成——omnigent 还会据此把「本进程不支持模型切换」永久关掉。用请求值
-    // 兜底（下一步的中继会纠正成权威值）+ warn 是这里唯一不撒谎的收口。
+    // 成功 → 全量 options。**重新取**会话状态：网关是权威（随后还有 `session_state_changed` 中继兜底）。
+    // 重取失败**不报错**：切换已生效，回 JSON-RPC error 会让客户端以为没切成（omnigent 还会据此把
+    // 「本进程不支持模型切换」永久关掉）；用请求值兜底 + warn，中继会纠正成权威值。
     let current = match fetch_state(hub, &session_id).await {
         Ok(current) => current,
         Err(err) => {

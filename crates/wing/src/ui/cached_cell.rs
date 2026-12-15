@@ -467,10 +467,9 @@ impl CachedCell {
     /// 行 / 高度缓存都要作废（presentation 不在缓存键里，见 `CellContext`）。
     pub(crate) fn invalidate(&mut self) {
         self.generation += 1;
-        // The lines are rebuilt by `to_lines` — the generic path, which is
-        // not the blit path's uniformly pre-wrapped output (a cell may wrap
-        // inside it, e.g. DiffView): drop the flag here rather than relying
-        // on `update_heights` having refreshed it earlier in the same frame.
+        // The lines are rebuilt by `to_lines` — the generic path, not the blit path's uniformly pre-wrapped output (a
+        // cell may wrap inside it, e.g. DiffView): drop the flag here rather than relying on `update_heights` having
+        // refreshed it earlier in the same frame.
         self.prewrapped_width = None;
     }
 
@@ -503,12 +502,9 @@ impl CachedCell {
             ChatCell::AssistantMessage(_) => Profile::Content,
             _ => return,
         };
-        // Existing text, captured BEFORE this delta lands in the cell —
-        // only the delta that CREATES the stream needs it (replay/resume
-        // path: the cell already carries content that the fresh stream
-        // would otherwise not know about, and the rendered view would drop
-        // the replayed prefix). Later deltas must not pay an O(text) clone
-        // per event, which is why this is not hoisted out of the branch.
+        // Existing text, captured BEFORE this delta lands in the cell — only the delta that CREATES the stream needs
+        // it (replay/resume: the cell already carries content the fresh stream would not know about, and the view
+        // would drop the replayed prefix). Later deltas must not pay an O(text) clone per event.
         let seed = if self.stream.is_none() {
             Some(match &self.cell {
                 ChatCell::Thinking(block) => block.content.clone(),
@@ -697,10 +693,9 @@ impl CachedCell {
                 rendered.images.to_vec(),
             );
             let height = composed.lines().len();
-            // The stream hard-wraps every line to `width`, so this is normally
-            // true; it is measured rather than asserted, because a width that
-            // cannot hold one grapheme (1 column) yields wider lines, and a
-            // lying flag would be a trap for the next reader.
+            // The stream hard-wraps every line to `width`, so this is normally true; it is measured rather than asserted,
+            // because a width that cannot hold one grapheme (1 column) yields wider lines, and a lying flag would be a
+            // trap for the next reader.
             let fits = composed.rows_are_exact(width);
             self.cached_lines = Some(CachedLines {
                 width,
@@ -817,14 +812,9 @@ impl CachedCell {
             } else {
                 width
             };
-            // The row arithmetic is what the link hit boxes and the image
-            // anchors depend on: a line wider than the render area is wrapped
-            // by `Paragraph` into two screen rows, and every link/anchor row
-            // after it would land on the wrong text. Markdown pre-wraps prose,
-            // but code blocks and indented code are exempt
-            // (`wrap::is_prose_line`), so an over-wide code line in the same
-            // cell really does break the mapping — measure and refuse rather
-            // than point a click or a picture at the wrong rows.
+            // The row arithmetic is what the link hit boxes and the image anchors depend on: a line wider than the render
+            // area wraps into two screen rows, and the links/anchors after it land on the wrong text (markdown pre-wraps
+            // prose, but code blocks are exempt — `wrap::is_prose_line`). Measure and refuse rather than mispoint a click.
             let fits = composed.rows_are_exact(content_width);
             let rows_exact = !composed.has_spans() || fits;
             let (rows, wrapped_ends) = measure_rows(
@@ -832,12 +822,9 @@ impl CachedCell {
                 content_width,
                 self.cell.is_user_bubble() || !fits,
             );
-            // The pictures' own row arithmetic: an over-wide line above an
-            // anchor wraps into extra rows and pushes it down, and the widget's
-            // `Paragraph` scroll counts rows — so the anchor's screen row is the
-            // wrapped one, not its line index. Only the inexact case needs the
-            // walk: when every line fits, the index *is* the row
-            // (`CellFrame::image_row` falls back to it).
+            // The pictures' own row arithmetic: an over-wide line above an anchor wraps into extra rows and pushes it
+            // down, and `Paragraph` scroll counts rows — so the anchor's screen row is the wrapped one, not its line
+            // index. Only the inexact case needs the walk; when every line fits, the index *is* the row.
             let needs_row_walk =
                 !rows_exact && composed.images().iter().any(|spans| !spans.is_empty());
             let image_rows = if needs_row_walk {

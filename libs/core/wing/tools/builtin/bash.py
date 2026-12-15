@@ -164,10 +164,9 @@ def _parse_feedback(feedback: str) -> str | None:
 #: StreamReader 的缓冲放空，协议随之恢复读，管道不会被反压卡住。
 _READ_CHUNK = 65536
 
-#: 截断被关掉（``tool_result_truncate.max_length`` 为 null / 负数）时仍然兜的**字符**上限。
-#: 按字符记账（不是字节，别把它写成 SPILL_CAP_BYTES）：8 M 字符 ≈ 8 MiB 的 ASCII 原文，
-#: ``text()`` 再拼一份、两条流各一份，最坏几十 MiB——关掉截断不该等于把今天的 6.5 GB
-#: 请回来。
+#: 截断被关掉（``tool_result_truncate.max_length`` 为 null / 负数）时仍然兜的**字符**上限。按字符记账（不是字节）：
+#: 8 M 字符 ≈ 8 MiB 的 ASCII 原文，``text()`` 再拼一份、两条流各一份，最坏几十 MiB——关掉截断不该等于把今天的
+#: 6.5 GB 请回来。
 _DISABLED_HARD_CAP_CHARS = 8 * 1024 * 1024
 
 _warned_hard_cap = False
@@ -397,12 +396,9 @@ async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
             for task in await _join(list(readers), 1.0):
                 readers[task].cut_short()
         except asyncio.CancelledError:
-            # 被打断：杀进程组（幂等——hook 通常已杀过）后透传取消。兜住
-            # 「取消在 hook 之后才到达 / 重投取消」的窗口，绝不留迟到副作用。
-            # 权衡：进程已被 reap 时 `process.pid` 仍在，`os.killpg` 会对着
-            # 陈旧 pgid 打一枪（通常 ESRCH 无害）；换成 `returncode is None`
-            # 短路会丢掉「组长已死、孤儿仍在」的清理形态，故保留现状——窗口
-            # 是 reap → killpg 的微秒级，hook 重放让每次打断最多试 3 次。
+            # 被打断：杀进程组（幂等——hook 通常已杀过）后透传取消，兜住「取消在 hook 之后才到达 / 重投取消」的窗口。
+            # 权衡：进程已被 reap 时 `os.killpg` 会对着陈旧 pgid 打一枪（通常 ESRCH 无害）；换成 `returncode is None`
+            # 短路会丢掉「组长已死、孤儿仍在」的清理形态，故保留现状——窗口是微秒级。
             kill_process_group(process)
             for task in readers:
                 task.cancel()

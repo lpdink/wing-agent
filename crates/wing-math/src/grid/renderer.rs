@@ -1,3 +1,4 @@
+// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // ---------------------------------------------------------------------------
 // 来源（vendored，逐字内联）
 //   crate   : term-maths 1.0.0 — MIT OR Apache-2.0, Copyright (c) 2026 Jack Geraghty

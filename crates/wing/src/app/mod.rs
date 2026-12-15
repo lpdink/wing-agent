@@ -552,10 +552,9 @@ impl App {
             self.launch_workspace.as_deref(),
         );
         if self.images.set_workspace(workdir.or(launch)) {
-            // The cells' candidate lists were resolved against the *old* root:
-            // feeding them now would put the paths we just dropped straight back
-            // into the table. The render re-derives them (its options changed,
-            // so every cell re-renders) and the frame's second pass feeds those.
+            // The cells' candidate lists were resolved against the *old* root: feeding them now would put the
+            // dropped paths straight back into the table. The render re-derives them (its options changed, so
+            // every cell re-renders) and the frame's second pass feeds those.
             return true;
         }
         // A content rebuild (session switch / compaction / rewind) may name
@@ -563,10 +562,9 @@ impl App {
         self.images.set_structure_epoch(self.chat.structure_epoch());
         let candidates = self.chat.image_candidates();
         let changed = self.images.sync(candidates);
-        // Media pictures: what the frame asked for and the lane does not have becomes one
-        // background fetch (the intent is drained after this draw). Media objects are
-        // immutable and session-scoped, so a batch that is still in flight is simply not
-        // asked for again (`media_requests` owns that bookkeeping).
+        // Media pictures: what the frame asked for and the lane does not have becomes one background fetch
+        // (the intent is drained after this draw). Media objects are immutable and session-scoped, so a
+        // batch still in flight is not asked for again (`media_requests` owns that bookkeeping).
         let wanted = self.images.media_requests();
         if !wanted.is_empty()
             && let Some(id) = self.session_id()
@@ -636,9 +634,8 @@ impl App {
         // 同理，还没落结果的 Bash 卡直接丢弃计时器：完成时刻不可知，任何数值都会
         // 把「执行起点→回合结束」这个上界渲染成精确运行时长（#108 的假超时读法）。
         self.chat.discard_pending_bash_timers();
-        // Turn-end reconcile: install the full reference render for all
-        // streaming cells (converges any incremental drift, frees stream
-        // state). The actual render happens at the next draw, where the
+        // Turn-end reconcile: install the full reference render for all streaming cells (converges any
+        // incremental drift, frees stream state). The actual render happens at the next draw, where the
         // terminal width is known.
         self.chat.finalize_streams();
     }
@@ -826,9 +823,8 @@ impl App {
         if self.needs_full_redraw {
             terminal.clear()?;
             self.needs_full_redraw = false;
-            // The same three triggers mean the terminal may have dropped the
-            // pictures it was showing (a cleared screen, a re-laid-out window,
-            // a tab the compositor forgot): drop every encoding and revoke the
+            // The same three triggers mean the terminal may have dropped the pictures it was showing (cleared
+            // screen, re-laid-out window, a tab the compositor forgot): drop every encoding and revoke the
             // handles, so the next request re-encodes and re-transmits.
             self.images.invalidate();
         }
@@ -855,13 +851,8 @@ impl App {
             // 不可绘 / 开屏版式都不记 —— 旧矩形因此不会继续吃滚轮）。
             self.geometry.record_aside(None);
 
-            // A selection is anchored to *content* coordinates, which only
-            // survive while the content is stable: adding / removing /
-            // promoting cells or changing the width shifts the virtual rows
-            // under a chat anchor, editing the draft moves the text under a
-            // composer anchor. Abort instead of pointing the highlight at
-            // different text. Streamed chat text growth does not (it never
-            // moves an existing row), so it keeps the selection alive.
+            // A selection is anchored to *content* coordinates, which only survive while the content is stable (cell add/remove/promote or a width change shifts the rows under a chat anchor; editing moves the text under a composer anchor) — abort rather than point the highlight at different text.
+            // Streamed chat text growth does not (it never moves an existing row), so it keeps the selection alive.
             if self
                 .selection
                 .needs_abort(|region| self.selection_fingerprint(region))
@@ -869,15 +860,8 @@ impl App {
                 self.cancel_selection();
             }
 
-            // Layout: status (1) | chat (fill) | composer block | [popup]. The composer is a fixed
-            // block below the scrollable chat viewport, so it stays in view whatever the scroll
-            // position. The card carries the frame, the draft and both rails (activity + meta): the
-            // rows the working indicator and the info separator used to take are inside it, so a
-            // running turn costs no row at all. The card *floats* inside its block (see
-            // `chrome::card_area`), so the height is asked for in the columns the card will really
-            // get — the request and the wrapping it produces have to describe the same frame.
-            // 空会话 = 开屏：牌子先建一次（宽度 = 终端整宽，开屏没有滚动条），
-            // 排版才知道它多高 —— 整块与输入卡要一起算光学中心。
+            // Layout: status (1) | chat (fill) | composer block | [popup]: the composer is a fixed block below the scrollable chat viewport, and its card carries frame + draft + both rails (activity / meta) so a running turn costs no row; card height is asked for in the columns it will really get (`chrome::card_area`).
+            // 空会话 = 开屏：牌子先建一次（宽度 = 终端整宽，开屏没有滚动条）排版才知道它多高 —— 整块与输入卡要一起算光学中心。
             let full_card_w = crate::ui::input_area::chrome::card_area(main).width;
             let mut composer_rows = VisualRows::default();
             let splash_plan =
@@ -916,11 +900,9 @@ impl App {
                 self.popup.height(),
             );
 
-            // Status bar (model top-left, cumulative usage, connection) — plus
-            // the session identity tail (id + pin star), the two pointer
-            // targets the bar itself declares. The regions the widget really
-            // drew are recorded here, next to the other frame geometry: a
-            // click between frames must hit what the user was looking at.
+            // Status bar (model top-left, cumulative usage, connection) — plus the session identity tail (id +
+            // pin star), the two pointer targets the bar itself declares. The regions the widget really drew are
+            // recorded here, next to the other frame geometry: a click between frames must hit what was on screen.
             let mut status_regions = crate::ui::status_bar::StatusBarRegions::default();
             frame.render_widget(
                 StatusBar::new(
@@ -938,21 +920,15 @@ impl App {
             );
             self.geometry.record_status_regions(status_regions);
 
-            // Chat view — the scrollable viewport only. The widget is rendered
-            // into the band **minus the scrollbar gutter**, so no cell
-            // (markdown text, user-message background, diff tint, tool output)
-            // can reach the bar's column however its own width arithmetic
-            // works out. The recorded chat band keeps the full width: that is
-            // what the bar's geometry and its hit testing are derived from.
+            // Chat view — the scrollable viewport only. The widget renders into the band **minus the scrollbar
+            // gutter**, so no cell can reach the bar's column whatever its own width arithmetic works out; the
+            // recorded chat band keeps the full width (the bar's geometry and hit testing derive from it).
             chat_height = bands.band.height;
             self.geometry.record_chat_band(bands.band);
 
-            // 欢迎屏 header：版面（宽度档 / 视口高 / 空会话）、姿态、字标变了就
-            // 重建一次 —— 在 chat widget 之前完成，这一帧画的就是新行。宽度按
-            // **内容宽**算：header 与消息渲染在同一个（减掉滚动条 gutter 的）
-            // 矩形里，按终端整宽构建会让最右一列连同省略号被裁掉。
-            // 开屏的 band 就是牌子本身（没有 gutter：没有内容可滚），会话里才
-            // 减掉滚动条 gutter —— header 与消息渲染在同一个矩形里。
+            // 欢迎屏 header：版面（宽度档 / 视口高 / 空会话）、姿态、字标变了就重建一次 —— 在 chat widget 之前完成，
+            // 这一帧画的就是新行。宽度按**内容宽**算（开屏 = 牌子本身，会话里减掉滚动条 gutter）：按终端整宽构建
+            // 会让最右一列连同省略号被裁掉。
             let chat_area = if splash {
                 bands.band
             } else {
@@ -975,42 +951,30 @@ impl App {
             };
             frame.render_widget(ChatViewWidget::new(&mut self.chat, ctx), chat_area);
 
-            // Overlay scrollbar. Painted after the chat widget (so it overprints the gutter's
-            // blank columns) and before the toast (so a toast is never hidden by it). It takes no
-            // layout width: the gutter is reserved unconditionally, so the bar appearing on overflow
-            // never reflows the cells. `self.chat` now holds this frame's content height and the
-            // effective scroll offset (auto-scroll / clamp included).
-            //
-            // 设置面板开着时不画：overlay 是最后写入者，画在它下面只是白费；顺手清掉 hover / drag
-            // 态，免得关掉面板后拖拽态复活。
+            // Overlay scrollbar: painted after the chat widget (overprints the gutter's blank columns) and before
+            // the toast. It takes no layout width — the gutter is reserved unconditionally, so the bar appearing
+            // never reflows cells. 设置面板开着时不画（overlay 是最后写入者），并顺手清掉 hover / drag 态。
             if self.settings_panel.is_some() {
                 self.clear_scrollbar_interaction();
             } else if let Some(geom) = self.scrollbar_geometry() {
                 scrollbar::paint(frame.buffer_mut(), &geom, self.scrollbar, &palette);
             } else {
-                // No bar this frame (content fits, or nothing drawn yet):
-                // drop the interaction state now instead of waiting for the
-                // next mouse event, so a later overflow cannot resurrect a
-                // stale hover / drag look.
+                // No bar this frame (content fits, or nothing drawn yet): drop the interaction state now instead of
+                // waiting for the next mouse event, so a later overflow cannot resurrect a stale hover / drag look.
                 self.clear_scrollbar_interaction();
             }
 
-            // 旁路卡片（`/btw`）：聊天带与输入卡之间的一条 dock，只画上 / 左 / 右三条边，
-            // 默认对齐末尾（tail-follow），指针在卡片上滚轮时钉住顶行。它紧贴输入卡时，
-            // 输入卡的上边框两个角变成 `├`/`┤`（下面的 `connected_above`），两块连成
-            // 一个整体。真实画出来的矩形记进帧几何：指针侧的滚轮命中读它。
-            //
-            // 三条 `let` 串成一条链：卡片状态、排版带、量好的行缺一条就整块跳过 ——
-            // 「画了 = 有卡片 = 记了几何」因此是结构事实，而不是注释里的断言。
+            // 旁路卡片（`/btw`）：聊天带与输入卡之间的一条 dock，只画上 / 左 / 右三条边，默认 tail-follow，指针在卡片上
+            // 滚轮时钉住顶行；紧贴输入卡时输入卡的上边框两角变成 `├`/`┤`（`connected_above`），两块连成整体。
+            // 三条 `let` 串成一条链：卡片状态、排版带、量好的行缺一条就整块跳过 —— 「画了 = 有卡片 = 记了几何」是结构事实。
             if let Some(rect) = bands.aside
                 && let Some(lines) = aside_lines.as_ref()
                 && let Some(card) = self.aside.as_mut()
             {
                 let card_area = crate::ui::input_area::chrome::card_area(rect);
-                // 滚动锚点在这一帧重新夹紧（`finish`/`fail` 换内容、终端 resize 都走这
-                // 一条）：越过底边就归一成 tail-follow，状态里不留一个用户早已离开的
-                // 位置。可见行数与下面的 `render` 共用同一套行数口径（`ui::aside_card`
-                // 的 `visible_rows` / `max_start`）。
+                // 滚动锚点在这一帧重新夹紧（`finish`/`fail` 换内容、终端 resize 都走这一条）：越过底边就归一成
+                // tail-follow，状态里不留一个用户早已离开的位置。可见行数与下面的 `render` 共用同一套口径
+                // （`ui::aside_card` 的 `visible_rows` / `max_start`）。
                 card.clamp_scroll(lines.len(), card_area.height);
                 crate::ui::aside_card::render(
                     frame.buffer_mut(),
@@ -1027,16 +991,9 @@ impl App {
                 }));
             }
 
-            // The composer card — always visible; the rect it is laid out into
-            // is recorded in the frame's geometry (the widget keeps its own
-            // copy for cursor placement): mouse events arrive between frames,
-            // so hit testing works off the last frame's rect — the same
-            // contract as the chat band's. The two rails carry what used to be
-            // rows of their own: what the agent is doing (top) and where the
-            // session stands — workdir, this turn's usage, scroll position
-            // (bottom).
-            // 卡片在场时 Esc 先关卡片（`esc_closes_aside` 是这条判据的唯一出处）：
-            // 活动栏不能同时承诺 `Esc to interrupt`。
+            // The composer card — always visible; its rect is recorded in the frame geometry (mouse events arrive
+            // between frames, so hit testing works off the last frame's rect). Two rails carry what used to be rows:
+            // what the agent is doing (top) and where the session stands (bottom). 卡片在场时 Esc 先关卡片（`esc_closes_aside`）。
             let esc_interrupts = !self.esc_closes_aside();
             let activity = if self.turn.working {
                 self.turn.started_at.map(|started_at| ActivityRail {
@@ -1093,14 +1050,9 @@ impl App {
                 frame.render_widget(popup, area);
             }
 
-            // Position the input cursor *inside* the render pass so ratatui
-            // owns cursor show/hide/move. The previous post-draw
-            // `execute!(Show/Hide, MoveTo)` wrote to the backend out-of-band,
-            // which desyncs ratatui's cursor tracking and is explicitly
-            // discouraged by ratatui.
-            //
-            // 设置面板开着时不定位：面板自己画反显光标，终端光标留在 overlay 上
-            // 就是一个游离的方块（不调用它 = 这一帧隐藏光标）。
+            // Position the input cursor *inside* the render pass so ratatui owns cursor show/hide/move (a post-draw
+            // `execute!(Show/Hide, MoveTo)` writes out-of-band and desyncs ratatui's cursor tracking). 设置面板开着时
+            // 不定位：面板自己画反显光标，终端光标留在 overlay 上就是一个游离的方块（不调用它 = 这一帧隐藏光标）。
             if self.settings_panel.is_none() {
                 let (cursor_x, cursor_y) = self
                     .input
@@ -1168,23 +1120,14 @@ impl App {
                 }
             }
 
-            // Markdown pictures — the last write of the frame (see `ui::image::paint`): every widget
-            // above has already painted, so nothing can land on a placeholder or a sixel anchor
-            // afterwards. Overlays are respected by *not* drawing: a picture whose box the toast would
-            // cover is skipped whole (a partial overdraw would break the image), and a drag selection
-            // keeps the frame text-only — its snapshot copies the visible rows and the row content must
-            // not change under the finger.
-            //
-            // The frame's placement table is recorded before those gates: it is also the freshness
-            // lane's target set, and a picture on screen but suppressed *this* frame is still worth
-            // keeping in step with its file (see `Images::observe_visible`).
+            // Markdown pictures — the last write of the frame (`ui::image::paint`): nothing can land on a sixel anchor afterwards; overlays are respected by *not* drawing (a covered picture is skipped whole — a partial overdraw breaks the image), a drag selection keeps the frame text-only.
+            // The placement table is recorded before those gates: it is also the freshness lane's target set (`Images::observe_visible`).
             let clip = self.chat.geometry().area;
             let recorded = self.chat.frame_images();
             self.images.observe_visible(recorded);
-            // 浮层卡片是"挡一块"而不是"挡全屏"：背景里的图片照常画，被卡片（或 toast）
-            // 压住的那几张由 `paint` 的 masks **整张**跳过（半张覆盖会撕碎图形协议）。
-            // 关面板时 `close_settings_panel` 会 invalidate
-            // 一次，编码与句柄在那里作废。
+            // 浮层卡片是"挡一块"而不是"挡全屏"：背景图片照常画，被卡片（或 toast）压住的那几张由 `paint` 的
+            // masks **整张**跳过（半张覆盖会撕碎图形协议）。关面板时 `close_settings_panel` invalidate 一次，
+            // 编码与句柄在那里作废。
             let mut masks: Vec<Rect> = toast_area.into_iter().collect();
             masks.extend(settings_card);
             if !self.selection.is_press_active() && !self.session_sidebar.is_resizing() {
@@ -1192,19 +1135,8 @@ impl App {
                     .paint(recorded, clip, &masks, frame.buffer_mut());
             }
 
-            // In-app text selection — painted after the toast (the selection sits above every
-            // overlay) and clipped to *this* frame's rect of the region that owns it. It is a pure
-            // `Buffer` patch: merging `REVERSED` into the cell styles the widgets just produced, so no
-            // cell / widget code has to know about selections and the background colors survive.
-            //
-            // The chat pass also snapshots the visible rows: the release event lands between frames,
-            // so the copy must come from the frame the user was actually looking at. The composer
-            // needs no snapshot — its wrapping is ours, so the copy comes from the draft itself.
-            //
-            // 设置面板开着时不画：面板是**模态浮层**，键盘已经被它接管、指针也不再认领背景
-            // （`background_pointer_blocked`），而拖拽坐标落在卡片四周的 chat band 上（选区锚在
-            // 内容坐标）—— 高亮画出来只会和卡片打架（打开面板时已有的选区已被取消，这里挡的是
-            // "面板开着时新起的拖拽"）。
+            // In-app text selection — painted after the toast and clipped to this frame's rect of the owning region; a pure `Buffer` patch that merges `REVERSED` into the cell styles the widgets produced, so no cell code knows about selections.
+            // The chat pass snapshots the visible rows (the release event lands between frames; the copy comes from what the user saw). 设置面板开着时不画：面板是**模态浮层**，键盘与指针都已归它（`background_pointer_blocked`），拖拽坐标落在 chat band 上（选区锚在内容坐标），高亮只会和卡片打架。
             if self.selection.is_press_active() && self.settings_panel.is_none() {
                 match self.selection.region() {
                     Some(SelectionRegion::Chat) => {
@@ -1231,11 +1163,9 @@ impl App {
             self.toast = None;
         }
 
-        // Image half of the frame boundary, second pass: the cells just
-        // rendered discovered their candidates, so probe anything new here —
-        // the worker answering is what wakes the loop (`ImageStoreConfig::waker`).
-        // Anything that landed this late makes the frame that was just drawn
-        // stale, so ask for another one.
+        // Image half of the frame boundary, second pass: the cells just rendered discovered their candidates,
+        // so probe anything new here — the worker answering is what wakes the loop (`ImageStoreConfig::waker`).
+        // Anything that landed this late makes the frame just drawn stale, so ask for another one.
         if self.sync_images() {
             self.mark_dirty();
         }
@@ -1335,10 +1265,9 @@ fn frame_layout(
         };
     }
 
-    // 开屏的空气按**基线**算（单行输入卡 + 间隔）：弹层与草稿长大只吃下面的空气，
-    // 不吃上面那份 —— 否则牌子会跟着往上跳。装不下时先把空气压到 0，**绝不让约束
-    // 总和超出屏高**：超了 ratatui 会去挤牌子（`Length` 也能被压），名牌最后一行
-    // 被整行裁掉、band 还会变得比 header 矮（顺手画出一条滚动条）。
+    // 开屏的空气按**基线**算（单行输入卡 + 间隔）：弹层与草稿长大只吃下面的空气，否则牌子会跟着往上跳。
+    // 装不下时先把空气压到 0，**绝不让约束总和超出屏高**：超了 ratatui 会去挤牌子（`Length` 也能被压），
+    // 名牌最后一行被整行裁掉、band 还会比 header 矮（顺手画出一条滚动条）。
     let pad = crate::ui::welcome::splash_pad(area.height, hero_rows, SPLASH_RESERVE)
         .min(area.height.saturating_sub(1 + hero_rows + 1 + composer_h));
     let chunks = Layout::default()
@@ -1474,10 +1403,9 @@ pub async fn run_app(
     mut endpoint: GatewayEndpoint,
 ) -> Result<TuiExit> {
     let entered = std::time::Instant::now();
-    // Terminal graphics: probe **once**, before `spawn_event_stream` — the
-    // query writes to stdout and reads stdin, so starting the event reader
-    // first would let the two race for the same file descriptors. `off` skips
-    // the probe entirely (no query, no tmux side effects, no startup delay).
+    // Terminal graphics: probe **once**, before `spawn_event_stream` — the query writes to stdout and
+    // reads stdin, so starting the event reader first would let the two race for the same file
+    // descriptors. `off` skips the probe entirely (no query, no tmux side effects, no startup delay).
     let image_support = match app.config.rendering.images {
         crate::config::rendering::ImagesMode::Off => crate::ui::image::ImageSupport::disabled(),
         crate::config::rendering::ImagesMode::Auto => {
@@ -1494,11 +1422,9 @@ pub async fn run_app(
     };
     app.images = Images::new(app.config.rendering.images, image_support, image_waker);
 
-    // stdin 接驳的探针判定（查询在 `begin_tui_session` 里随 install 发出）：必须收束在
-    // `spawn_event_stream` 之前——那是本进程第一次 crossterm poll 的创建点，事件源注册之后
-    // fd 0 就不能再换，阴性拆接驳只有这一次机会。等待预算与上面的图像能力探测重叠，
-    // 正常路径到这里应答早已到达、不再花时间；最坏也只是同步阻塞当前 worker 一次预算
-    // （与上面的图像探测同款取舍）。
+    // stdin 接驳的探针判定（查询在 `begin_tui_session` 里随 install 发出）：必须收束在 `spawn_event_stream`
+    // 之前 —— 那是本进程第一次 crossterm poll 的创建点，事件源注册之后 fd 0 不能再换，阴性拆接驳只有
+    // 这一次机会。等待预算与图像能力探测重叠，正常路径不花时间。
     let _ = crate::tui::stdin_proxy::settle_paste_channel();
 
     if let Some(id) = app.session_id().map(str::to_owned) {
@@ -1543,9 +1469,8 @@ pub async fn run_app(
             app.last_draw = std::time::Instant::now();
         }
 
-        // Execute all pending intents produced during the last event cycle.
-        // Intents may mutate visible state (session switch + replay, popup
-        // status, toasts on failure) — mark dirty uniformly instead of
+        // Execute all pending intents produced during the last event cycle. Intents may mutate visible state
+        // (session switch + replay, popup status, toasts on failure) — mark dirty uniformly instead of
         // relying on each intent remembering to.
         for intent in app.drain_intents() {
             runner::execute_intent(
@@ -1596,15 +1521,9 @@ pub async fn run_app(
                         app.input_dirty = true;
                     }
                     TermEvent::Mouse(mouse) => {
-                        // Discrete gestures (a wheel notch, a press, a
-                        // release) are direct user actions: draw right away,
-                        // bypassing the 16 ms frame gate, like keys do.
-                        // Pointer motion and drags arrive in bursts (~100 Hz
-                        // on a trackpad) and only mark the chat dirty, so the
-                        // frame gate coalesces them. Events that change
-                        // nothing (a hover that stays put, a drag that lands
-                        // on the same position) ask for no redraw at all — so
-                        // their floods never force one.
+                        // Discrete gestures (a wheel notch, a press, a release) are direct user actions: draw right away,
+                        // bypassing the 16 ms frame gate, like keys do. Pointer motion and drags arrive in bursts (~100 Hz) and
+                        // only mark the chat dirty so the gate coalesces them; events that change nothing ask for no redraw.
                         match app.handle_mouse(mouse) {
                             MouseOutcome::Ignored => {}
                             MouseOutcome::Coalesced => app.chat_dirty = true,
@@ -1638,10 +1557,8 @@ pub async fn run_app(
                     TermEvent::Focus(focused) => {
                         app.focused = focused;
                         app.mark_dirty();
-                        // A drag that leaves the window never reports its
-                        // release — drop the in-flight selection so no
-                        // highlight (and no frozen follow state) is left
-                        // behind.
+                        // A drag that leaves the window never reports its release — drop the in-flight selection so no
+                        // highlight (and no frozen follow state) is left behind.
                         if !focused {
                             app.session_sidebar.cancel_press();
                             app.session_sidebar.cancel_resize();
@@ -1649,10 +1566,8 @@ pub async fn run_app(
                         }
                         // On focus regain, restore the correct title.
                         if focused {
-                            // The terminal re-shows its surface on focus
-                            // regain and may have drifted from ratatui's
-                            // buffer (observed: stale glyphs on the status
-                            // bar after switching tabs). Force a full repaint.
+                            // The terminal re-shows its surface on focus regain and may have drifted from ratatui's buffer
+                            // (observed: stale glyphs on the status bar after switching tabs). Force a full repaint.
                             app.needs_full_redraw = true;
                             let dir = app.dir_label();
                             let title = if app.turn.working {
@@ -1665,11 +1580,8 @@ pub async fn run_app(
                             };
                             app.push_intent(AppIntent::SetTitle(title));
                         } else {
-                            // The button-up of an in-flight scrollbar drag may
-                            // be delivered to whatever window took the focus —
-                            // drop the interaction so the bar does not stay
-                            // stuck in its dragged look (and so stray drag
-                            // events stop moving the view).
+                            // The button-up of an in-flight scrollbar drag may be delivered to whatever window took the focus —
+                            // drop the interaction so the bar does not stay stuck in its dragged look.
                             app.clear_scrollbar_interaction();
                         }
                     }
@@ -1697,11 +1609,8 @@ pub async fn run_app(
                             // turn is active (a tool can only be pending mid-turn);
                             // gating here keeps idle sessions from scanning cells.
                             app.chat.tick_bash_timers();
-                            // Spinner animation / tool timers changed the UI —
-                            // ONLY while a turn is active. An idle session's
-                            // ticks draw nothing (idle iterations skip
-                            // drawing entirely); toasts are static (their
-                            // expiry has its own timer arm).
+                            // Spinner animation / tool timers changed the UI — ONLY while a turn is active. An idle session's
+                            // ticks draw nothing; toasts are static (their expiry has its own timer arm).
                             app.chat_dirty = true;
                         }
                     }
@@ -1814,12 +1723,9 @@ pub async fn run_app(
                 // Toast expired — next draw() will lazy-cleanup.
                 app.chat_dirty = true;
             }
-            // Selection edge auto-scroll: one line per *absolute* deadline
-            // (see `selection_autoscroll_tick` — a relative sleep would be
-            // restarted by every incoming event and starve during streaming).
-            // The arm carries no state of its own: the deadline is cleared the
-            // moment the selection ends or hits the content edge, so nothing is
-            // left spinning (and no busy loop when the view cannot move).
+            // Selection edge auto-scroll: one line per *absolute* deadline (`selection_autoscroll_tick` — a relative
+            // sleep would be restarted by every incoming event and starve during streaming). The arm carries no state:
+            // the deadline is cleared the moment the selection ends or hits the content edge.
             _ = selection_autoscroll_tick(app.selection.deadline()) => {
                 if app.tick_selection_autoscroll() {
                     app.input_dirty = true;
@@ -1863,23 +1769,17 @@ pub async fn run_app(
                 runner::apply_fetch_result(&mut app, &mut transport, &mut send_chain, &fetch_tx, result);
                 app.chat_dirty = true;
             }
-            // Picture freshness: re-`stat` the pictures on screen at the lane's
-            // own cadence and drop the store's memo for the ones whose file
-            // changed (see `Images::poll_freshness`). This arm is why a
-            // rewrite is noticed even in a session that draws no frames — the
-            // model's last tool call ends, the loop goes idle, and the check
-            // still runs. Nothing changed → no repaint: the frame is only
-            // marked dirty when a file really moved.
+            // Picture freshness: re-`stat` the pictures on screen at the lane's own cadence and drop the store's
+            // memo for the ones whose file changed (`Images::poll_freshness`). This arm is why a rewrite is
+            // noticed even in a session that draws no frames; nothing changed → no repaint.
             _ = image_freshness_tick(app.images.freshness_deadline(std::time::Instant::now())) => {
                 if app.poll_image_freshness(std::time::Instant::now()) {
                     app.mark_dirty();
                 }
             }
-            // The image worker finished something (a header probe, an encode):
-            // the next draw polls it into place. `chat_dirty` rather than
-            // `input_dirty` — this is content, and the 16 ms frame gate may
-            // coalesce it; the draw itself polls, so a permit consumed early
-            // cannot lose the result (it is in the store's channel).
+            // The image worker finished something (a header probe, an encode): the next draw polls it into place.
+            // `chat_dirty` rather than `input_dirty` — this is content, and the 16 ms frame gate may coalesce it;
+            // the draw itself polls, so a permit consumed early cannot lose the result.
             _ = image_wake.notified() => {
                 app.chat_dirty = true;
             }
@@ -1889,11 +1789,8 @@ pub async fn run_app(
         }
     }
 
-    // Restore the terminal title on exit. The program-status record is left
-    // alone on purpose: the spec's lifetime rules already do the right thing
-    // when the process exits — the terminal drops `working` / `blocked`, and
-    // `done` / `error` survive so the user still finds them. An exit `clear`
-    // would only delete records that are meant to be kept.
+    // Restore the terminal title on exit. The program-status record is left alone on purpose: on exit the
+    // terminal drops `working` / `blocked` while `done` / `error` survive, so the user still finds them.
     {
         let writer = terminal.backend_mut();
         let _ = title::set_title(writer, "");

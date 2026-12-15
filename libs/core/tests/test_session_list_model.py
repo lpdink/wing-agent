@@ -457,10 +457,9 @@ class TestListSurvivesBrokenConfig:
         assert entry.provider_name == "vanishing-provider"
         assert entry.model_display_name is None
 
-        # 同一场景下别的投影也不许倒：`session/get` 与 sync 重放的 agent 快照。
-        # （`/api/session/info` 不在此列：它的素材 `get_status` 还要读 thinking /
-        # reasoning_effort / api_url——那三个同为 provider 派生**且进请求体**，
-        # 不做部分降级是刻意的取舍，见 `WingAgent.get_status`。）
+        # 同一场景下别的投影也不许倒：`session/get` 与 sync 重放的 agent 快照。（`/api/session/info` 不在此列：
+        # 它的素材 `get_status` 还要读 thinking / reasoning_effort / api_url——那三个同为 provider 派生**且进
+        # 请求体**，不做部分降级是刻意的取舍，见 `WingAgent.get_status`。）
         agent_info = session.to_agent_info()
         assert agent_info.model_id == "ds-flash"
         assert agent_info.model_name == "deepseek-flash-2026"

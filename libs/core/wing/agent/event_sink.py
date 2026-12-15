@@ -179,11 +179,9 @@ class AgentEventSink:
         emit_best_effort(event, self._append_event)
 
     def _prepare(self, event: WingEvent) -> None:
-        # 关联元数据定型：在落盘之前完成 request_id 注入，保证磁盘记录
-        # 与广播帧携带同一个值（日志是唯一事实来源——live replay 与
-        # resume replay 不允许对同一事件呈现不同的 request_id）。
-        # 注：request_id 是关联标记（correlation id）而非链拓扑身份——
-        # 身份（uuid/parent_uuid）由 TrackedList 后端生成，与此无关。
+        # 关联元数据定型：在落盘之前完成 request_id 注入，保证磁盘记录与广播帧携带同一个值（live replay 与
+        # resume replay 不允许对同一事件呈现不同的 request_id）。注：request_id 是关联标记（correlation id）
+        # 而非链拓扑身份——身份（uuid/parent_uuid）由 TrackedList 后端生成。
         ctx = get_request_context()
         if ctx.request_id is not None:
             event.request_id = ctx.request_id

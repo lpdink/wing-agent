@@ -102,10 +102,9 @@ async def reload_system(
 
     try:
         config = load_config(reload=True)
-        # 模板是 config 的派生状态（agents[].model 经 id 表解析）：与 config
-        # 一起重建，避免「reload 后新会话用旧模板、resume 用新映射」分叉。
-        # 不另立 ReloadResultItem——逐项名字序是对外契约，且 config 加载成功
-        # 而模板重建失败在逻辑上不可达（加载期已强制 agents[].model ∈ id 空间）。
+        # 模板是 config 的派生状态（agents[].model 经 id 表解析）：与 config 一起重建，避免「reload 后新会话用旧模板、
+        # resume 用新映射」分叉。不另立 ReloadResultItem——逐项名字序是对外契约，且 config 加载成功而模板重建失败在
+        # 逻辑上不可达（加载期已强制 agents[].model ∈ id 空间）。
         sm.reload_templates()
         items.append(ReloadResultItem(name="config.yaml", ok=True))
     except Exception as e:
@@ -126,11 +125,9 @@ async def reload_system(
 
     record_step(items, "prompt commands", _reload_commands)
 
-    # provider 重建：共享池按新配置重建全部实例（先建后换——任一构建失败池保持
-    # 原样）；旧实例退场（在途请求跑完后自动关闭，reload 对会话透明）。会话不再
-    # 逐一重建：实例经池按 name 实时解析，新请求立即用新配置；会话级开关住
-    # agent，不随实例更替漂移，无需重贴。
-    # provider 池重建需要 await，因此不走 `record_step`（它只接同步 fn）。
+    # provider 重建：共享池按新配置重建全部实例（先建后换——任一构建失败池保持原样）；旧实例退场（在途请求跑完后
+    # 自动关闭）。会话不再逐一重建：实例经池按 name 实时解析，新请求立即用新配置。pool 重建需要 await，因此不走
+    # `record_step`（它只接同步 fn）。
     try:
         from wing.provider.pool import reset_providers
 

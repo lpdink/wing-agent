@@ -489,10 +489,9 @@ class CacheLedger:
         latest = self._chain_tip(calls, head_fp)
         ref = _find_ref(calls, prefixes)
         if not advance_head and latest is not None:
-            # 旁路叶子的参照恒为链尖（head 那次链上调用）：它是本次请求的真实前缀，
-            # 也是理论水位的来源。让 `_find_ref` 的 twin 回退把**另一条旁路行**选成
-            # 参照会让水位偏大，并让「同问题连问两次」的第二次凭空长出分叉
-            # （链尖前缀确实延续了）。
+            # 旁路叶子的参照恒为链尖（head 那次链上调用）：它是本次请求的真实前缀，也是理论水位的来源。
+            # 让 `_find_ref` 的 twin 回退把**另一条旁路行**选成参照会让水位偏大，并让「同问题连问两次」的
+            # 第二次凭空长出分叉。
             ref = (
                 latest
                 if self._continues(latest, prefixes) and latest.prompt > 0

@@ -528,14 +528,8 @@ impl<'a> SelectionPopup<'a> {
         let width = area.width as usize;
 
         // ── Line 1: [gutter] + icon + [badges] + workspace + [last_active] + [★] ──
-        // 让位顺序：星标 / 时间标签 → 徽章 → workspace。徽章是这一层的意义所在
-        // （且总宽个位数），workspace 是身份里最长的一段：放不下就左截断，再放不下
-        // 就变空（时间标签与星标不许被它顶出行外）。
-        //
-        // `★` 是 East-Asian *Ambiguous*：终端可以画 1 列也可以画 2 列。这里是
-        // **只读标记**（没有命中区，不认领指针），画宽一格只会让弹窗的这一行多溢
-        // 出一列 —— 与状态栏那个「点不准」的问题不同性质，所以暂不换（状态栏的
-        // pin 用了 Neutral 的 `✦` / `✧`，见 `ui::status_bar` 的模块头）。
+        // 让位顺序：星标 / 时间标签 → 徽章 → workspace（身份里最长的一段：放不下就左截断，再放不下就变空）。
+        // `★` 是 East-Asian *Ambiguous*（可画 1 或 2 列），但这里是**只读标记**（没有命中区），暂不换（状态栏的 pin 用 `✦` / `✧`）。
         let time_tag = if rich.last_active.is_empty() {
             String::new()
         } else {
@@ -694,13 +688,9 @@ impl Widget for SelectionPopup<'_> {
             .unwrap_or(10)
             .min(area.width as usize / 2);
 
-        // 画窗口里的行。`visible_window` 已经保证了每条都装得下（`rows_fitting`
-        // 与 `popup_height` 同一份数学），两个 `bottom` 判断是**矩形栅栏**：
-        // 万一行高不再整齐（混排），宁可少画一条也不许画到矩形外去覆盖邻座
-        // 的控件（`buf.set_line` 只按缓冲区裁剪，不认这个矩形）。
-        //
-        // `selected` 与窗口用同一条夹取口径：过界的陈旧下标两边都按最后一条算，
-        // 否则窗口正常却一条高亮都没有。
+        // 画窗口里的行。`visible_window` 已保证每条都装得下（`rows_fitting` 与 `popup_height` 同一份数学），两个
+        // `bottom` 判断是**矩形栅栏**：万一混排行高不齐，宁可少画一条也不许画到矩形外覆盖邻座（`buf.set_line` 只按
+        // 缓冲区裁剪）。`selected` 与窗口用同一条夹取口径：过界的陈旧下标两边都按最后一条算。
         let selected = self.state.selected.min(self.rows.len().saturating_sub(1));
         let bottom = area.y + area.height;
         let mut y = area.y;

@@ -72,10 +72,9 @@ fn test_composer_navigation_keys_keep_the_selection() {
 
 #[test]
 fn test_drag_freezes_follow_across_frames_and_release_keeps_reading() {
-    // Tall content, so the view is pinned at the bottom edge — which is
-    // exactly where the freeze has to survive: the render re-arms
-    // `auto_scroll` whenever the offset sits at the bottom edge, so the
-    // frame drawn right after the press is the one that used to undo it.
+    // Tall content, so the view is pinned at the bottom edge — which is exactly where the freeze has to
+    // survive: the render re-arms `auto_scroll` whenever the offset sits at the bottom edge, so the frame
+    // drawn right after the press is the one that used to undo it.
     let mut app = app_with_tall_message();
     app.chat
         .push(ChatCell::AssistantMessage("streaming".into()));
@@ -828,11 +827,9 @@ async fn test_selection_autoscroll_timer_fires_only_when_armed() {
 
 #[tokio::test]
 async fn test_selection_autoscroll_deadline_survives_busy_iterations() {
-    // Regression: `select!` rebuilds this arm on every loop iteration, so
-    // a *relative* sleep would restart on each incoming event and, with
-    // streaming events arriving every few milliseconds, would never fire.
-    // The absolute deadline must be reached regardless of how often the
-    // loop turns over.
+    // Regression: `select!` rebuilds this arm on every loop iteration, so a *relative* sleep would restart
+    // on each incoming event and, with streaming events arriving every few milliseconds, would never fire.
+    // The absolute deadline must be reached regardless of how often the loop turns over.
     let deadline = std::time::Instant::now() + SELECTION_AUTOSCROLL_DELAY;
     let mut next = Some(deadline);
     let mut fires = 0;

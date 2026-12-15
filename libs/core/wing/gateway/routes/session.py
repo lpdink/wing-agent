@@ -271,10 +271,8 @@ async def send_message(
     except SessionBusyError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except InvalidInputError as e:
-        # 正文非法（不可编码为 UTF-8）/ 媒体引用不可兑现（幽灵引用 / 非法 id）/
-        # 发送方 id 不合格式（`origin_session_id`）：输入问题 → 400，不是 500。
-        # 只认这一种——链上将来出现的其它 ValueError 是内部故障，不该被报成
-        # "客户端的错"（500 让它带着栈进日志，而不是骗调用方去改请求）。
+        # 正文非法（不可编码为 UTF-8）/ 媒体引用不可兑现 / 发送方 id 不合格式：输入问题 → 400，不是 500。
+        # 只认这一种——链上将来出现的其它 ValueError 是内部故障，不该被报成"客户端的错"。
         raise HTTPException(status_code=400, detail=str(e))
     return SendMessageResponse(ok=True, request_id=request_id)
 
@@ -315,10 +313,8 @@ async def upload_session_media(
     """
     server = get_server(request)
 
-    # 会话存在性先于收包：404 不该以"读完整个 body"为代价（与 send 同序：存在性先于
-    # 内容校验，body 合法或非法都回 404）。归档命中的 SessionArchivedError 刻意
-    # 逃出这个捕获（不是 LookupError）——由 app handler 回 404 + session_archived，
-    # 冻结面在"按 id 解析"的端点上保持一致。
+    # 会话存在性先于收包：404 不该以"读完整个 body"为代价（与 send 同序）。归档命中的 SessionArchivedError
+    # 刻意逃出这个捕获（不是 LookupError）——由 app handler 回 404 + session_archived。
     try:
         server.runtime.require_live_session(session_id)
     except LookupError:

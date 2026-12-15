@@ -56,14 +56,9 @@ assert event_bus.subscriber_count == 1, event_bus.subscriber_count
 print("ok")
 """
 
-# 组合根安装契约（S1）：全新进程走真实入口链（临时 WING_HOME → 写一份合法配置 →
-# load_config → WingRuntime()），断言两件事在构造后成立：
-#   1. 这份配置声明的工具（9 个）能被解析出来 —— 即工具注册确实在
-#      SessionManager/AgentTemplateManager 构造之前完成；
-#   2. 审计、遥测、会话记账与唤醒各订阅一次（逐出器由 gateway 挂载）。
-# 只钉「WingRuntime() 会安装」这一侧：这侧在同进程内不可断言（conftest 已装）。
-# 配置文本是显式写下的（不再用首启模板——模板现在是「providers/agents 空」的天然 problem，
-# 由 setup 向导消费，不是一份能直接跑的配置）。
+# 组合根安装契约（S1）：全新进程走真实入口链（临时 WING_HOME → 写一份合法配置 → load_config →
+# WingRuntime()），断言构造后成立：① 配置声明的工具（9 个）能被解析（工具注册先于 SessionManager/
+# AgentTemplateManager 构造）；② 审计、遥测、会话记账与唤醒各订阅一次。配置文本显式写下，不用首启模板。
 _RUNTIME_PROBE = """
 import os
 import tempfile

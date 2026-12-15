@@ -509,10 +509,9 @@ impl StreamingRender {
         if let Some(code_flat) = self.code_flat.as_mut() {
             code_flat.start = code_flat.start.saturating_sub(1);
         }
-        // 把子弹还给正文首行。优先还暂存的原件（样式逐字节一致）；暂存件可能
-        // 已被 `rebuild`/`finalize` 清掉（引擎整体换过），退化成"就地改写"：
-        // 标题在场时正文首行必然是两列续行前缀，改回 `⦁ ` 即可（Thinking
-        // profile 两套前缀同样式；Content 不用标题）。
+        // 把子弹还给正文首行。优先还暂存的原件（样式逐字节一致）；暂存件可能已被 `rebuild`/`finalize` 清掉，
+        // 退化成"就地改写"：标题在场时正文首行必然是两列续行前缀，改回 `⦁ ` 即可（Thinking profile 两套
+        // 前缀同样式；Content 不用标题）。
         let first_span = self
             .flat_lines
             .lines
@@ -709,11 +708,9 @@ impl StreamingRender {
                 md_lines.pop();
             }
             if md_lines.is_empty() {
-                // The block contributes no lines (e.g. an empty
-                // blockquote renders to just a blank). In doc context its
-                // blank dedups against an already-present separator blank —
-                // replicate that: keep the pending state only when no
-                // separator was emitted for this block.
+                // The block contributes no lines (e.g. an empty blockquote renders to just a blank). In doc context its
+                // blank dedups against an already-present separator blank — replicate that: keep the pending state only
+                // when no separator was emitted for this block.
                 self.pending_sep = sep && !emitted_sep;
                 continue;
             }
@@ -732,10 +729,9 @@ impl StreamingRender {
             // body lines — the block's earlier lines stay in the prefix.
             self.sync_fenced_tail(tail_start, width, palette);
         } else if tail_start < self.buf.len() {
-            // Everything else (paragraphs, lists, quotes, indented code,
-            // diff fences): re-render the tail slice. Diff fences render
-            // through the generic path because their output is whole-block
-            // (file summaries, metadata stripping via `group_diff_by_file`).
+            // Everything else (paragraphs, lists, quotes, indented code, diff fences): re-render the tail slice. Diff
+            // fences render through the generic path because their output is whole-block (file summaries, metadata
+            // stripping via `group_diff_by_file`).
             let md_lines = render_generic(
                 &self.buf[tail_start..],
                 width,
@@ -743,11 +739,9 @@ impl StreamingRender {
                 palette,
                 &self.image_opts,
             );
-            // Emit the pending separator only when the tail actually
-            // renders content (a blank-run tail keeps it pending — the
-            // next block will trigger it). The separator is stable from
-            // the moment it is emitted — fold it into the stable prefix
-            // so the next sync's truncate keeps it.
+            // Emit the pending separator only when the tail actually renders content (a blank-run tail keeps it
+            // pending — the next block triggers it). Once emitted the separator is stable — fold it into the stable
+            // prefix so the next sync's truncate keeps it.
             if !md_lines.is_empty() && self.pending_sep {
                 push_separator(&mut self.flat_lines, width, palette, self.profile);
                 self.pending_sep = false;
@@ -832,12 +826,9 @@ impl StreamingRender {
         // The composed block prefix (border + completed lines) is stable.
         self.stable_len = self.flat_lines.len();
 
-        // Transient: the provisional tail (a trailing blank run and/or the
-        // in-flight partial line — see `fill_code_cache`), rendered through a
-        // highlighter owned by this sync (the committed one must not advance on
-        // lines that may still be retracted; one instance for the whole run also
-        // keeps multi-line constructs closer to their committed colors), then the
-        // bottom border.
+        // Transient: the provisional tail (a trailing blank run and/or the in-flight partial line — see
+        // `fill_code_cache`), rendered through a highlighter owned by this sync (the committed one must not
+        // advance on lines that may still be retracted), then the bottom border.
         let mut pending_hl = cache
             .lang
             .as_deref()
@@ -891,12 +882,9 @@ impl StreamingRender {
         while let Some(rel) = find_sub(&bytes[i..], b"```") {
             let at = i + rel;
             if at + 3 >= bytes.len() {
-                // The fence run touches the buffer end, so the byte that decides
-                // whether this is a fence (or a fence at EOF) has not arrived: stop
-                // and re-examine it on the next push. Deciding now would insert a
-                // newline the full path (which sees the whole text) never would —
-                // e.g. an indented closing fence `  ```  ` split right after its
-                // backticks would be torn out of the code block.
+                // The fence run touches the buffer end, so the byte that decides whether this is a fence (or a fence at
+                // EOF) has not arrived: stop and re-examine on the next push. Deciding now would insert a newline the
+                // full path never would (`  ```  ` split right after its backticks would be torn out of the block).
                 deferred = Some(at);
                 break;
             }
@@ -1062,14 +1050,9 @@ impl StreamingRender {
                 if indent_of(line) == 0
                     && let Some((fc, fl, info)) = fence_open(line)
                 {
-                    // A column-0 fence ends the list (an indented fence stays
-                    // inside the item — pulldown keeps it there, and a slice cut out
-                    // of the item would lose the list continuation prefix). The line
-                    // is the OPENER and is consumed here — returning it to the
-                    // FencedCode mode would make the splitter read it as its own
-                    // closer again (a bare fence has no info string, so
-                    // `is_fence_close` matches it), which promotes an empty block and
-                    // renders the whole body as prose.
+                    // A column-0 fence ends the list (an indented fence stays inside the item). The line is the OPENER and
+                    // is consumed here — returning it to FencedCode would make the splitter read it as its own closer
+                    // (a bare fence matches `is_fence_close`), promoting an empty block and rendering the body as prose.
                     self.close_slice(line_start);
                     self.open_code_cache(fc, fl, info);
                     self.split.mode = Mode::FencedCode(FenceTrack::plain(fc, fl));
@@ -1203,11 +1186,9 @@ impl StreamingRender {
             self.code_tail = None;
             return;
         }
-        // Both profiles highlight: a code block renders the same in
-        // reasoning and assistant content. Only the language-less block
-        // (and a language syntect does not know) falls back to plain.
-        // The highlighter is built by the first `sync_fenced_tail`, where the
-        // palette (and therefore the syntax theme) is available.
+        // Both profiles highlight: a code block renders the same in reasoning and assistant content. Only the
+        // language-less block (or a language syntect does not know) falls back to plain; the highlighter is
+        // built by the first `sync_fenced_tail`, where the palette (and syntax theme) is available.
         let gutter_width = if lang.is_some() { 3 } else { 0 };
         self.code_tail = Some(CodeCache::new(lang, None, gutter_width));
     }
@@ -1240,11 +1221,9 @@ fn compose_into<I>(
     // empty flat buffer — the tail is re-composed every frame, so
     // "first" must be positional (flat empty), not a sticky flag.
     let cell_first_pending = flat.is_empty();
-    // "Did the previous content already end this blank run?" — a markdown
-    // blank line, not an anchor cover row (which is blank-looking but is part
-    // of the anchor block above it). The cover-row exception is structural
-    // (the row is inside an anchor's row range), never a content test: at
-    // narrow widths a hard-wrapped prefix row is a lone space too.
+    // "Did the previous content already end this blank run?" — a markdown blank line, not an anchor cover
+    // row (blank-looking but part of the anchor block). The exception is structural (the row is inside an
+    // anchor's row range), never a content test: at narrow widths a prefix row is a lone space too.
     let flat_ends_blank = match flat.lines.len().checked_sub(1) {
         Some(last) => {
             !row_is_cover_row(&flat.images, last)
@@ -1644,11 +1623,9 @@ fn fill_code_cache<'a>(
     body_trimmed: &'a str,
     theme: &MarkdownTheme,
 ) -> (Vec<&'a str>, usize) {
-    // `trimmed` drops the trailing newline run — exactly the bytes the
-    // reference renderer drops, except that the bytes here are the RAW body
-    // (pulldown hands the reference an LF-normalized copy), so CRLF endings
-    // are trimmed as units. A bare `\r` is content, not an ending: the
-    // reference keeps it (`str::lines` leaves it alone, see `strip_cr`).
+    // `trimmed` drops the trailing newline run — the bytes the reference drops, except they are the RAW
+    // body here (pulldown normalizes to LF), so CRLF endings are trimmed as units. A bare `\r` is content,
+    // not an ending (see `strip_cr`).
     let trimmed = trim_trailing_code_endings(body_trimmed);
     let complete_tail = body_trimmed.ends_with('\n');
     let final_end = final_line_end(body_trimmed, trimmed.len(), complete_tail);
@@ -1682,10 +1659,9 @@ fn fill_code_cache<'a>(
             pending.push(strip_cr(line));
             continue;
         }
-        // The in-flight partial line — pulldown emits no text for an
-        // unterminated trailing line of 1–3 spaces at EOF, so the reference
-        // has no such line either; anything else (a ≥4-space run, tabs, a
-        // lone `\r`) is kept verbatim, un-stripped.
+        // The in-flight partial line — pulldown emits no text for an unterminated trailing line of 1–3 spaces
+        // at EOF, so the reference has no such line either; anything else (a ≥4-space run, tabs, a lone `\r`)
+        // is kept verbatim.
         if !(line.bytes().all(|b| b == b' ') && line.len() < 4) {
             pending.push(line);
         }
@@ -1981,20 +1957,9 @@ impl FenceTrack {
             && !blank
             && indent_columns(line) < item_col
         {
-            // A non-blank line that is not the item's content. Two cases:
-            //
-            // * a LIST ITEM MARKER (`- a`, `1. b`, `  - c`, `1. `): this item ended —
-            //   a nested list would have to be indented at least at this item's
-            //   content column, and the line is less indented than that. The marker
-            //   opens a NEW item, whose own content column governs what follows
-            //   (`1. ~~~` + `  - c` + `   ~~~`: the last line at column 3 is below the
-            //   new item's column 4, so it is a top-level fence, as the parser reads
-            //   it). Adopt it;
-            // * anything else (a paragraph line, a quote, …): the content was
-            //   interrupted, so an indented fence line can no longer be the item's
-            //   closer (see `container_gone`).
-            //
-            // Blank lines are fence body, not content that interrupts the item.
+            // A non-blank line that is not the item's content: a LIST ITEM MARKER (`- a`, `1. b`, `  - c`) ends this
+            // item (it opens a NEW item whose content column governs what follows, so adopt it); anything else
+            // (paragraph, quote) interrupted the content, so an indented fence can no longer close it. Blanks are body.
             if let Some(len) = list_marker_len(line) {
                 let p = prefix(line);
                 self.item_col = p.item.or(Some((item_indent, item_col)));
@@ -2190,10 +2155,9 @@ pub(crate) fn prefix(line: &str) -> Prefix {
     let mut col = 0usize;
     loop {
         let rest = &line[off..];
-        // ≥4 columns of indentation is an indented block: what follows is code
-        // content, never a `>` or a list marker. This is also the only case in
-        // which the two coordinate systems differ by more than nothing at all,
-        // so returning here keeps every slice below on a character boundary.
+        // ≥4 columns of indentation is an indented block: what follows is code content, never a `>` or a list
+        // marker. This is also the only case where the two coordinate systems differ, so returning here keeps
+        // every slice below on a character boundary.
         if indent_columns(rest) >= 4 {
             out.bytes = off;
             out.columns = col;
@@ -2253,11 +2217,9 @@ fn list_marker_bounds(s: &str, col0: usize) -> Option<(usize, usize)> {
         }
         _ => return None,
     };
-    // Padding is measured in COLUMNS with tabs advanced to the next multiple of
-    // 4 (CommonMark §5.2 + tab handling): `-\titem` has 3 columns of padding,
-    // `  - \titem` has 5 and therefore starts its content after one space — a
-    // tab counted as a single byte would put the item's content column in the
-    // wrong place and turn an indented code block into a paragraph.
+    // Padding is measured in COLUMNS with tabs advanced to the next multiple of 4 (CommonMark §5.2):
+    // `-\titem` has 3 columns of padding, `  - \titem` has 5 and starts its content after one space — a tab
+    // counted as a single byte would turn an indented code block into a paragraph.
     let marker_end_col = col0 + marker;
     let mut at = marker;
     let mut col = marker_end_col;
@@ -2555,9 +2517,8 @@ mod tests {
             None,
             "`item` is the item's content, not a fence — but the walk still sees the item"
         );
-        // Columns, not bytes: `" \t"` is 5 COLUMNS of padding, so the content
-        // starts after the first whitespace character (the tab, byte 4) — its
-        // own 4 columns of indent make it an indented code block, exactly as
+        // Columns, not bytes: `" \t"` is 5 COLUMNS of padding, so the content starts after the first whitespace
+        // character (the tab, byte 4) — its own 4 columns of indent make it an indented code block, exactly as
         // the parser reads it.
         assert_eq!(
             prefix("  - \titem"),
@@ -2639,10 +2600,9 @@ mod tests {
 
     #[test]
     fn fill_code_cache_eof_trailing_line_rule() {
-        // The cache must reproduce pulldown's line splitting for an
-        // unterminated trailing line: 1-3 spaces emit nothing (EOF), a
-        // ≥4-space run and any other content are kept as the partial line.
-        // Probed against `full_lines` for each case.
+        // The cache must reproduce pulldown's line splitting for an unterminated trailing line: 1-3 spaces emit
+        // nothing (EOF), a ≥4-space run and any other content are kept as the partial line (probed against
+        // `full_lines`).
         let theme = MarkdownTheme::default();
         let cases: &[(&str, usize, &[&str])] = &[
             ("let x = 1;\n", 1, &[]),
@@ -2654,10 +2614,8 @@ mod tests {
             ("let x = 1;\nlet y = 2;", 1, &["let y = 2;"]),
             ("let x = 1;\n\n", 1, &[]),
             ("let x = 1;\n\nlet y", 1, &["", "let y"]),
-            // CRLF: `\r\n` endings are trimmed as units, and only
-            // newline-terminated lines lose their `\r` — an unterminated
-            // trailing `\r` is content (the reference renders it, probed
-            // against `full_lines`).
+            // CRLF: `\r\n` endings are trimmed as units, and only newline-terminated lines lose their `\r` — an
+            // unterminated trailing `\r` is content (the reference renders it, probed against `full_lines`).
             ("let x = 1;\r\n\r\n", 1, &[]),
             ("let x = 1;\r\n\r\nlet y\r\n", 3, &[]),
             ("let x = 1;\r\nlet y = 2;\r", 1, &["let y = 2;\r"]),
@@ -2666,10 +2624,8 @@ mod tests {
             // `\r` adjacent to the `\n`, so this is one body line `"\r"`.
             ("\r\r\n", 1, &[]),
             ("let x = 1;\r\r\n", 1, &[]),
-            // The trailing blank run is provisional: it is not final until a
-            // non-empty line follows, because the reference renderer trims
-            // it the moment the closing fence arrives (the mid-line "```"
-            // here is what makes the blank line still interior).
+            // The trailing blank run is provisional: not final until a non-empty line follows, because the reference
+            // trims it the moment the closing fence arrives (the mid-line "```" here keeps the blank line interior).
             ("let x = 1;\n\n`", 1, &["", "`"]),
             ("let x = 1;\n\n\n```", 1, &["", "", "```"]),
         ];
@@ -2887,10 +2843,8 @@ mod tests {
         let text = "First para.\n\nSecond para with **bold** and `code`.\n\nThird.";
         for profile in [Profile::Thinking, Profile::Content] {
             let mut sr = StreamingRender::new(profile);
-            // Feed as odd-sized chunks at char boundaries, syncing after
-            // each — the mid-stream output must match the reference full
-            // render at every step (the reconcile matrix covers this more
-            // thoroughly; this is a minimal unit-test guard).
+            // Feed as odd-sized chunks at char boundaries, syncing after each — the mid-stream output must match the
+            // reference full render at every step (the reconcile matrix covers this more thoroughly).
             let mut pos = 0;
             while pos < text.len() {
                 let chunk_end = (pos + 7).min(text.len());

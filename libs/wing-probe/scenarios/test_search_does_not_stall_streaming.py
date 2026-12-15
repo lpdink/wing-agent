@@ -47,10 +47,8 @@ from wing_probe.watch import Event
 GREP_MODEL = "probe/search-stall/grep"
 STREAM_MODEL = "probe/search-stall/stream"
 
-#: 语料：1000 文件 × ~16 KB ≈ 16 MB，每个文件恰好一行命中。
-#: 命中的是**文件数**（files_with_matches）→ 回执只有 ~1000 行，不至于把
-#: 工具结果本身变成瓶颈；而 rg 仍要扫完整个 16 MB（head_limit 远大于命中数，
-#: 提前终止不会把窗口压没）。
+#: 语料：1000 文件 × ~16 KB ≈ 16 MB，每个文件恰好一行命中。命中的是**文件数**（files_with_matches）→ 回执只有
+#: ~1000 行，不至于把工具结果本身变成瓶颈；而 rg 仍要扫完整个 16 MB（head_limit 远大于命中数）。
 CORPUS_FILES = 1000
 CORPUS_LINE = "lorem ipsum dolor sit amet consectetur adipiscing elit\n"
 CORPUS_REPEATS = (16 * 1024) // len(CORPUS_LINE)

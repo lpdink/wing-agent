@@ -131,11 +131,9 @@ class ContextManager:
         # 由 on_tools_changed() 管理。冻结策略：链非空时不动（保护 KV prefix cache），
         # compaction 时自动同步（cache 已碎）。Agent 不持有此状态。
         self._declared_tools: list[Tool] = []
-        # 显式标志区分「未初始化」和「合法为空」。声明集**有意不持久化**：
-        # resume/重建 agent 时新 CM 走 init 路径（_declared_initialized=False）
-        # 直接采用当前可执行集，不会误触热切换注入 reminder。代价是「热切换
-        # 工具后又重启」会改变 tools 声明（前缀碎裂一次）——远程工具与动态
-        # 工具切换尚无系统化设计，先按最简单语义处理（已知限制）。
+        # 显式标志区分「未初始化」和「合法为空」。声明集**有意不持久化**：resume 重建 agent 时新 CM 走 init
+        # 路径（_declared_initialized=False）直接采用当前可执行集，不会误触热切换注入 reminder。代价是「热切换
+        # 工具后又重启」会改变 tools 声明（前缀碎裂一次）——已知限制，先按最简单语义处理。
         self._declared_initialized: bool = False
 
     @property
@@ -736,20 +734,17 @@ class ContextManager:
         relink_tail: list[Message] = []
         prev_uuid: str | None = compact_node.uuid
         for msg in tail:
-            # 整条复制（只换链坐标）：tail 是"未被压缩的保留区"，除
-            # uuid/parent_uuid 外的一切字段都是原消息的事实。手抄字段清单会
-            # 随 schema 漂移——`stop_reason` / `media` 就这样被静默丢掉过
-            # （截断审计在压缩后消失、图片引用从保留区消失）。
+            # 整条复制（只换链坐标）：tail 是"未被压缩的保留区"，除 uuid/parent_uuid 外的一切字段都是原消息的
+            # 事实。手抄字段清单会随 schema 漂移——`stop_reason` / `media` 就这样被静默丢掉过。
             relinked = msg.model_copy(
                 update={"uuid": str(uuid.uuid4()), "parent_uuid": prev_uuid}
             )
             relink_tail.append(relinked)
             prev_uuid = relinked.uuid
 
-        # 整条复制会把保留区自带的窗口边界一起带走（rewind 回退行的自指边界）：
-        # 复制行换了 uuid，边界必须跟着重映射——照抄旧值就指向离链的节点，读侧按
-        # "边界不可解析"一条都不采信，此后落链的真实 usage 全部失效。指到被压缩
-        # 区间（复制行之外）的边界一律清掉（那段窗口已经不存在了）。
+        # 整条复制会把保留区自带的窗口边界一起带走（rewind 回退行的自指边界）：复制行换了 uuid，边界必须跟着
+        # 重映射——照抄旧值就指向离链的节点，读侧一条都不采信，此后落链的真实 usage 全部失效。指到被压缩
+        # 区间的边界一律清掉（那段窗口已经不存在了）。
         relinked_uuids: dict[str, str] = {}
         for msg, copy in zip(tail, relink_tail):
             if msg.uuid is not None and copy.uuid is not None:
@@ -759,10 +754,8 @@ class ContextManager:
             if boundary is not None:
                 copy.usage_boundary_uuid = relinked_uuids.get(boundary)
 
-        # 本次换入的窗口边界 = 换入时刻的链尖：这批保留区（以及它们之前的一切）
-        # 携带的 usage 度量的是**压缩前**窗口（含已被摘要掉的 head），下一轮真实
-        # usage 落链之前不得当作当前 context 大小（否则会对着一个不存在的窗口再压
-        # 一次）。
+        # 本次换入的窗口边界 = 换入时刻的链尖：这批保留区（以及它们之前的一切）携带的 usage 度量的是**压缩前**
+        # 窗口（含已被摘要掉的 head），下一轮真实 usage 落链之前不得当作当前 context 大小。
         if next_message is not None:
             next_message.uuid = str(uuid.uuid4())
             next_message.parent_uuid = prev_uuid
@@ -1130,16 +1123,9 @@ class ContextManager:
             parent_msg = self._messages.find(parent_uuid)
             assert isinstance(parent_msg, Message)
 
-            # 构造回退行——`unzip_last_uuid` 必须跟着走：parent 是压缩节点时，
-            # 它是"被压缩区间在哪"的唯一编码，丢了会让压缩前区间（乃至整段
-            # 历史）从 /rewind、/fork 候选里消失（回退到压缩后第一条消息即触发）。
-            #
-            # 字段清单是**刻意的**（不是压缩 relink 那种"整条复制"）：回退行是
-            # 上下文事实行——provider 审计字段（usage / stop_reason / ts）不复制，
-            # **其余消息属性一并照抄**，包括媒体、工具结果及发送方元数据。
-            # `scenarios/test_rewind.py` 覆盖回退行保留的字段。
-            # assistant 的三份扁平字段是 content_blocks 的派生物（不是存储值
-            # ——照抄会给它喂重复入参，schema 直接拒绝）。
+            # 构造回退行——`unzip_last_uuid` 必须跟着走：parent 是压缩节点时，它是"被压缩区间在哪"的唯一编码，丢了会让
+            # 压缩前区间（乃至整段历史）从 /rewind、/fork 候选里消失。字段清单**刻意**不是"整条复制"：审计字段
+            # （usage / stop_reason / ts）不复制，其余消息属性照抄；assistant 的扁平字段是 content_blocks 派生物（见 test_rewind.py）。
             stored_flat = parent_msg.role != "assistant"
             rewind_msg = Message(
                 role=parent_msg.role,

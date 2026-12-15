@@ -117,10 +117,8 @@ async def _consume(gen, sink: list) -> None:
         sink.append(item)
 
 
-# ============================================================
-# 恢复 #62 的可配置重试测试（事件系统重写本文件时被误删——追加而非替换，
-# 与上方 cancel-passthrough 测试共存）。
-# ============================================================
+# 恢复 #62 的可配置重试测试（事件系统重写本文件时被误删——追加而非替换，与上方 cancel-passthrough
+# 测试共存）。
 
 
 class FakeConfig:
@@ -553,10 +551,8 @@ class TestRetryLabel:
             assert len(notices) == 1
             notice = notices[0]
             assert notice.message.startswith("模型生成 调用失败 (1/1)")
-            # 文案自足（跨组件契约）：前端只渲染 message，不再自行拼重试后缀
-            # —— 所以"第几次 / 多久后重试"必须由正文说全，结构化字段只是同一
-            # 事实的机器可读孪生。TUI 按这条口径渲染，改动这里等于改动它的
-            # 显示文本。
+            # 文案自足（跨组件契约）：前端只渲染 message，不再自行拼重试后缀 —— 所以"第几次 / 多久后重试"必须由
+            # 正文说全，结构化字段只是同一事实的机器可读孪生。改动这里等于改动 TUI 的显示文本。
             assert notice.message.endswith("0s 后重试"), notice.message
             assert notice.attempt == 1
             assert notice.max_attempts == 1

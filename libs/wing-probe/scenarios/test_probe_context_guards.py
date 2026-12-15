@@ -47,10 +47,8 @@ REWIND_MODEL = "probe/context-guard-rewind"
 ROUTE_MODEL = "probe/context-guard-route"
 TRUNCATE_MODEL = "probe/context-guard-truncate"
 
-#: 超限截断的参数：阈值压到百字节级，让一次普通 Bash 输出就超限。
-#: 阈值**小于**截断后那条消息的长度（`[exit code: …]` 首行 + 头尾 + 标记 ≈ 270 字符）是
-#: 故意的：信封把消息顶回阈值之上，`_maybe_truncate` 若不认得「这已经是我们拆过的」
-#: 就会再拆一刀（标记套标记、两个落盘文件）。
+#: 超限截断的参数：阈值压到百字节级，让一次普通 Bash 输出就超限。阈值**小于**截断后那条消息的长度（≈ 270 字符）
+#: 是故意的：信封把消息顶回阈值之上，`_maybe_truncate` 若不认得「这已经是我们拆过的」就会再拆一刀。
 TRUNCATE_LIMITS = {"max_length": 120, "keep_chars": 20}
 
 #: 关闭截断：`max_length: null`（配置文档里 "null 或负数 = 关闭"）。

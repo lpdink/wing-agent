@@ -29,22 +29,18 @@ from starlette.middleware.cors import CORSMiddleware
 
 from wing.gateway.auth import LOOPBACK_HOSTS
 
-#: 默认放通的 loopback 来源：http/https + localhost / 127.0.0.1 / [::1] + 任意端口。
-#: CORS 规范不支持端口通配，所以用 host 谓词匹配、按请求回声具体 origin
-#: （``CORSMiddleware`` 的 ``allow_origin_regex`` 即此语义）。注意 ``file://`` 页面的
-#: Origin 是字面量 ``null``，不在这里面——「本机页面」指本机 http(s) 服务上的页面。
-#: WS 侧的同一口径在 ``origin_allowed`` 的 rule 4（那边**不带** ``bound_loopback``
-#: 条件，是有意的差异，见该函数的 docstring）。
+#: 默认放通的 loopback 来源：http/https + localhost / 127.0.0.1 / [::1] + 任意端口。CORS 规范不支持端口通配，
+#: 故用 host 谓词按请求回声具体 origin（``allow_origin_regex`` 即此语义）；``file://`` 的 Origin 是字面量
+#: ``null``，不在内。WS 侧同一口径在 ``origin_allowed`` rule 4（那边**无条件**放 loopback，是有意的差异）。
 LOOPBACK_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
 
 #: 跨源请求允许的方法 / 请求头（前端最小需求，预检要能应答）。
 CORS_METHODS = ["GET", "POST", "HEAD", "OPTIONS"]
 CORS_HEADERS = ["Authorization", "Content-Type", "X-API-Key", "X-Client-Id"]
 
-#: 跨源前端能读到的响应头：Fetch 规范的 safelist 只有 Cache-Control / Content-Language /
-#: Content-Length / Content-Type / Expires / Last-Modified / Pragma——`read` 的 Range /
-#: inline 文件名素材（Content-Range / Content-Disposition / ETag / Accept-Ranges）
-#: 必须显式 expose，否则 JS 里读到 null。
+#: 跨源前端能读到的响应头：Fetch safelist 只有 Cache-Control / Content-Language / Content-Length /
+#: Content-Type / Expires / Last-Modified / Pragma——`read` 的 Range / inline 文件名素材（Content-Range /
+#: Content-Disposition / ETag / Accept-Ranges）必须显式 expose，否则 JS 里读到 null。
 CORS_EXPOSE_HEADERS = [
     "Content-Range",
     "Content-Disposition",

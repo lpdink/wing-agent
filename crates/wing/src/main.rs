@@ -16,10 +16,9 @@ async fn main() -> ExitCode {
     // 自己的会话期换回 `SIG_IGN`。见 `util::sigpipe`。
     wing::util::sigpipe::restore_default();
 
-    // Collect raw args as OS strings (`argv[1..]`) before anything else: a
-    // non-UTF-8 argument must yield a diagnostic and a documented exit code,
-    // not a panic out of `std::env::args()` — and it must be caught here, ahead
-    // of both the stdio filter and clap, so every path reports it the same way.
+    // Collect raw args as OS strings (`argv[1..]`) before anything else: a non-UTF-8 argument must yield a
+    // diagnostic and a documented exit code, not a panic out of `std::env::args()` — caught here, ahead of
+    // both the stdio filter and clap, so every path reports it the same way.
     let raw_args = match decode_args(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(err) => {

@@ -1,3 +1,4 @@
+// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // ---------------------------------------------------------------------------
 // 来源（vendored）
 //   crate   : term-maths 1.0.0 — MIT OR Apache-2.0, Copyright (c) 2026 Jack Geraghty
@@ -164,6 +165,7 @@ fn to_superscript_char(ch: char) -> Option<char> {
         'U' => Some('ᵁ'), // U+1D41 MODIFIER LETTER CAPITAL U
         'V' => Some('ⱽ'), // U+2C7D MODIFIER LETTER CAPITAL V
         'W' => Some('ᵂ'), // U+1D42 MODIFIER LETTER CAPITAL W
+        // wing: long-comment-ok vendored 上游原文注释（逐字保留，见文件头「本地改动」）
         // ── 特例：转置记号 ──────────────────────────────────────────
         // `\top` 是 ⊤（U+22A4 DOWN TACK）；它在上标位置的行内形态用 ᵀ
         // （U+1D40 MODIFIER LETTER CAPITAL T）—— 也就是 `W^\top` → `Wᵀ`。
@@ -276,10 +278,8 @@ fn layout_seq(children: &[EqNode]) -> RenderedBlock {
     // Flatten nested Seqs so we can handle spacing uniformly.
     let flat = flatten_seq(children);
     // Collapse consecutive whitespace-like nodes into a single space.
-    //
-    // 本地改动（见文件头）：上游这里对每个子节点反复调用 `RenderedBlock::beside`，
-    // 第 k 步都要复制"前 k 块拼出来的整个网格"，长公式退化成 O(n²)（实测 2000 项
-    // 单行公式 release 282 ms）。改成先收集再一次性拼装，语义逐格等价。
+    // 本地改动（见文件头）：上游对每个子节点反复 `beside`（第 k 步复制前 k 块拼出的整个网格，
+    // 长公式 O(n²)，实测 2000 项单行 release 282 ms）；改成先收集再一次性拼装，语义逐格等价。
     let mut parts: Vec<RenderedBlock> = Vec::with_capacity(flat.len());
     let mut prev_was_space = false;
     for child in &flat {
@@ -423,6 +423,7 @@ fn layout_supsub(base: &EqNode, sup: &EqNode, sub: &EqNode) -> RenderedBlock {
     if let (Some(sup_text), Some(sub_text)) = (&sup_inline, &sub_inline) {
         let base_block = layout(base);
         let scripts = format!("{}{}", sup_text, sub_text);
+        // wing: long-comment-ok vendored 上游原文注释（逐字保留，见文件头「本地改动」）
         // Subscript chars go right after superscript chars, all inline
         // Actually stack them: sup on same line, sub on same line
         // For compactness: base followed by sup_text on top row, sub_text on bottom
@@ -596,16 +597,14 @@ fn layout_sqrt(body: &EqNode) -> RenderedBlock {
     let body_h = body_block.height();
     let body_w = body_block.width();
 
-    // 本地改动（见文件头）：空被开方数（`\sqrt{}`）直接返回空块。
-    //
-    // 上游会带着 `body_h == 0` 走进下面的"多行"分支，生成只有一行 overline 的块，
-    // 而基线算成 `1 + 0 = 1` —— **等于高度**，越界。`beside` 按基线对齐时会把整块
-    // 往下推一行，于是 `= \sqrt{}` 渲染成 2 行（首行全空）、`\begin{align} a &= \sqrt{}`
-    // 多出一个空行。空块在 `beside` / `above` 里本来就会被忽略，语义与"没有这一项"一致。
+    // 本地改动（见文件头）：空被开方数（`\sqrt{}`）直接返回空块。上游带 `body_h == 0` 走进
+    // "多行"分支、基线算成 `1 + 0 = 1`（**等于高度**，越界）→ `beside` 把整块下推一行：`= \sqrt{}`
+    // 渲染成 2 行、`align` 多一个空行。空块在 `beside` / `above` 里本就被忽略，语义同"没有这一项"。
     if body_h == 0 {
         return RenderedBlock::empty();
     }
 
+    // wing: long-comment-ok vendored 上游原文 ASCII 图示（逐字保留，见文件头「本地改动」）
     // Single-row body:   ___
     //                   √abc
     //
@@ -1002,13 +1001,9 @@ fn layout_binom(top: &EqNode, bottom: &EqNode) -> RenderedBlock {
     let top_block = layout(top);
     let bot_block = layout(bottom);
 
-    // 本地改动（见文件头）：上游写成
-    //   `let baseline = top_centered.height(); above(&top, &bot, baseline - 1)`
-    // 有两个问题：
-    //   1. `top` 为空块（`\binom{}{}`）时 `height() == 0` → `0 - 1` 下溢 panic（debug）；
-    //   2. 堆叠块的基线与定界符块的基线（`h/2`）不一致，`beside` 会把内容与括号
-    //      错开一行（`\binom{n}{k}` 画成 `⎛ ⎞` / `⎝n⎠` / ` k`）。
-    // 这里改成：先纯上下堆叠（空块自动跳过），再把基线统一放到中线，与定界符对齐。
+    // 本地改动（见文件头）：上游 `baseline = top_centered.height(); above(&top, &bot, baseline - 1)`
+    // 两处错：`top` 为空块（`\binom{}{}`）时 `0 - 1` 下溢 panic（debug）；堆叠基线与定界符基线
+    // （`h/2`）不一致，`\binom{n}{k}` 错位一行。改为纯上下堆叠（空块跳过）+ 基线归中。
     if top_block.is_empty() && bot_block.is_empty() {
         return RenderedBlock::empty();
     }

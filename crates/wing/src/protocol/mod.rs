@@ -79,9 +79,8 @@ mod tests {
         let shape = regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$").unwrap();
         assert!(shape.is_match(&id), "unexpected session id shape: {id}");
 
-        // Smoke check: the prefix parses and sits close to local now. On a
-        // UTC host (CI) this cannot distinguish Local from Utc — the
-        // wall-clock semantics are pinned deterministically by the
+        // Smoke check: the prefix parses and sits close to local now. On a UTC host (CI) this cannot
+        // distinguish Local from Utc — the wall-clock semantics are pinned deterministically by the
         // fixed-offset test below.
         let stamp = chrono::NaiveDateTime::parse_from_str(&id[..15], "%Y%m%d-%H%M%S")
             .expect("timestamp prefix parses");

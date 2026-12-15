@@ -29,10 +29,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-#: 通道标记 → 客户端 delta 事件类型（``sse.FRAME_KINDS`` 里可配对的三类）。
-#:
-#: 这一张表是配对口径的唯一声明：分片按它把到达事件归档，配对按它把发射帧归档。
-#: ``meta``（role / finish / usage / ``[DONE]``）**不产生** delta 事件，故不在此表。
+#: 通道标记 → 客户端 delta 事件类型（``sse.FRAME_KINDS`` 里可配对的三类）。这一张表是配对口径的唯一声明：分片按它
+#: 把到达事件归档，配对按它把发射帧归档。``meta``（role / finish / usage / ``[DONE]``）不产生 delta 事件，不在此表。
 CHANNEL_EVENTS: dict[str, str] = {
     "content": "text",
     "thinking": "reasoning",
@@ -42,12 +40,9 @@ CHANNEL_EVENTS: dict[str, str] = {
 #: 客户端事件类型 → 通道标记（分片侧的归档方向）。
 EVENT_CHANNELS: dict[str, str] = {event: kind for kind, event in CHANNEL_EVENTS.items()}
 
-#: 配对丢弃的原因词汇表（**唯一声明处**）：``reason → "bookkeeping" | "contamination"``。
-#:
-#: 带 ``:<kind>`` 后缀的原因由前缀匹配（见 :func:`drop_reason_family`）。这张表同时被
-#: 生产者（:func:`pair_delivery`）与消费者（``verdict`` 判低置信丢弃率）使用——两处各写
-#: 一份字面量的话，改一个名字只会让真实运行里每一档突然「低置信」，编译器与本目录自测
-#: 都不会响。
+#: 配对丢弃的原因词汇表（**唯一声明处**）：``reason → "bookkeeping" | "contamination"``，带 ``:<kind>`` 后缀的原因
+#: 由前缀匹配（见 :func:`drop_reason_family`）。这张表同时被生产者（:func:`pair_delivery`）与消费者（``verdict`` 判
+#: 低置信丢弃率）使用——两处各写一份字面量的话，改一个名字只会让真实运行里每一档突然「低置信」。
 DROP_REASONS: dict[str, str] = {
     "outside_window": "bookkeeping",
     "in_flight_tail": "bookkeeping",

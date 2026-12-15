@@ -386,10 +386,9 @@ impl Welcome {
                     facts,
                 );
                 let art = gull_lines(pose, accent, palette.appearance);
-                // 右列竖直居中：2x 大字（5 + 7 行 = 12）比盒子矮 1 行，1x（3 + 7 = 10）矮 3 行。
-                // 余数行给**上方**（向上取整）：两档的大字首行因此留在**原位**（2x 盒内第 1 行、
-                // 1x 第 2 行 —— 与名牌加空气之前取整到的地方相同），品牌锁合不动；向下取整会
-                // 把整列上移一行。代价是名牌末行与海鸥的脚共用盒底那一行。
+                // 右列竖直居中：2x 大字（5 + 7 行 = 12）比盒子矮 1 行，1x（3 + 7 = 10）矮 3 行。余数行给**上方**（向上
+                // 取整）：两档的大字首行因此留在原位，品牌锁合不动；向下取整会把整列上移一行。代价是名牌末行与海鸥的脚
+                // 共用盒底那一行。
                 let offset = ART_TERM_ROWS.saturating_sub(column.len()).div_ceil(2);
                 let mut lines = Vec::with_capacity(ART_TERM_ROWS);
                 for (row, art_line) in art.into_iter().enumerate() {
@@ -946,10 +945,9 @@ mod tests {
 
     #[test]
     fn every_line_fits_every_width() {
-        // 核心不变量：任何宽度下都不能有行超出（Paragraph 不换行，超了就是被切）。
-        // 两种版面各跑一遍：**有消息**（左对齐，x_pad = 0）与**空会话**（整块水平
-        // 居中，x_pad > 0）—— 后者正是"块宽"与"每行宽度"分成两个量的地方，
-        // 少测一遍就少了一层保护。
+        // 核心不变量：任何宽度下都不能有行超出（Paragraph 不换行，超了就是被切）。两种版面各跑一遍：**有消息**
+        // （左对齐，x_pad = 0）与**空会话**（整块水平居中，x_pad > 0）—— 后者正是"块宽"与"每行宽度"分成两个量
+        // 的地方。
         let palette = palette();
         let views = |width: u16| [Viewport::width_only(width), Viewport { width, empty: true }];
         for width in 2u16..200 {
@@ -1052,10 +1050,9 @@ mod tests {
                 width_of(row)
             );
         }
-        // 窄档（上面 39 列那一档）丢到只剩品牌也成立 —— 留下的永远是整句的前缀，
-        // 「整段丢、不切词」已经由循环里的两条断言钉住。
-        // 宽到装得下就整句都在 —— 丢尾巴不是默认行为（品牌段的宽度跟版本号走，
-        // 所以判据用整句自己的宽度，不写死品牌宽度）。
+        // 窄档（上面 39 列那一档）丢到只剩品牌也成立 —— 留下的永远是整句的前缀，「整段丢、不切词」已由循环里的
+        // 两条断言钉住。宽到装得下就整句都在 —— 丢尾巴不是默认行为（品牌段宽度跟版本号走，所以判据用整句自己的
+        // 宽度）。
         let (rows, block) = text_column(&palette, 78, wordmark::Frame::SETTLED, "tip", facts(2, 1));
         if full.width() <= block {
             assert_eq!(identity_text(&rows), full, "放得下就得整句");
@@ -1266,13 +1263,9 @@ mod tests {
 
     #[test]
     fn the_nameplate_degrades_by_losing_the_tip_tail_never_by_wrapping() {
-        // 名牌是一行一条的：折行会把下面的东西全推下去（版面契约）。80 列终端
-        // （信息列 38 列）里，键位行与入口行整行放得下；最宽的 tip（池子上限 36 +
-        // `Tip  ` 5 = 41）丢尾巴 —— 它由 `/tips` 兜底。
-        //
-        // 这条线同时也是产品约束：键位 / 入口行文案变长会在这里红（逼一次决定：
-        // 缩文案，还是认了省略）。身份行不在这条线上 —— 它按**段**丢，见
-        // `the_identity_row_never_widens_the_block`。
+        // 名牌是一行一条的：折行会把下面的东西全推下去（版面契约）。80 列终端（信息列 38 列）里，键位行与入口行
+        // 整行放得下；最宽的 tip（池子上限 36 + `Tip  ` 5 = 41）丢尾巴 —— 它由 `/tips` 兜底。这条线也是产品约束：
+        // 键位 / 入口行文案变长会在这里红。身份行不在这条线上（按**段**丢，见 `the_identity_row_never_widens_the_block`）。
         let budget = 80 - 2 - (ART_COLS + ART_GAP);
         let [keys, tip, hints] = action_rows(&palette(), widest_tip(), None);
         // 除 tip 之外每条都过一遍（入口行也不例外：`TIPS_COMMAND` 改名、入口文案加列
@@ -1298,10 +1291,9 @@ mod tests {
 
     #[test]
     fn the_wide_nameplate_needs_no_elision() {
-        // 宽版块宽固定为 `WIDE_TEXT_COLS`（46），键帽行（40 列）与
-        // 最宽的 tip（`Tip` 色块 5 + 气口 1 + 池子上限 36 = 42）整行放得下 —— 操作簇
-        // 那几条不会省略。身份行是另一回事：它由**品牌段 + 整段事实**拼出来，品牌段的
-        // 宽度跟着版本号走（`dev` 20 列 / 发版更长），所以「整句都在」只在放得下时成立。
+        // 宽版块宽固定为 `WIDE_TEXT_COLS`（46），键帽行（40 列）与最宽的 tip（`Tip` 色块 5 + 气口 1 + 池子上限
+        // 36 = 42）整行放得下。身份行是另一回事：它由**品牌段 + 整段事实**拼出来，品牌段宽度跟版本号走（`dev`
+        // 20 列 / 发版更长），所以「整句都在」只在放得下时成立。
         let block = WIDE_TEXT_COLS;
         let facts = Some(SessionFacts {
             skills: 999,
@@ -1450,10 +1442,8 @@ mod tests {
 
     #[test]
     fn the_key_row_ladder_drops_padding_then_the_chips() {
-        // 三档顺序：常规内边距（40）→ 收掉内边距（34）→ 纯文本（38）。2x 档碰不到
-        // 前两档（40 ≤ 46），但降级这件事本身得被钉住 —— 下一个消费者是变量
-        // 宽度的状态栏。纯文本比"收掉内边距"还宽，所以第三档是**样子**的退路
-        // （回到今天的排版），宽度兜底交给 `fit_line`。
+        // 三档顺序：常规内边距（40）→ 收掉内边距（34）→ 纯文本（38）。2x 档碰不到前两档（40 ≤ 46），但降级本身
+        // 得被钉住。纯文本比"收掉内边距"还宽，所以第三档是**样子**的退路，宽度兜底交给 `fit_line`。
         let palette = palette();
         let roomy = keys_line(&palette, Some(WIDE_TEXT_COLS));
         assert!(

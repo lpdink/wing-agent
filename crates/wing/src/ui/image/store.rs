@@ -809,11 +809,9 @@ impl Worker {
         while let Ok(job) = jobs.recv() {
             let generation = job.generation;
             let stale = generation != self.generation.load(Ordering::Relaxed);
-            // A stale *encode* is dropped: the UI thread has already re-requested whatever it
-            // still needs, so encoding this would be wasted work. A stale *probe* is not,
-            // and must never be: it is a pure read whose answer is still the truth, and
-            // `absorb` arbitrates it by sequence — dropping it would leave the path stuck in
-            // `Pending` forever after an `invalidate()` that raced the queue.
+            // A stale *encode* is dropped: the UI thread has already re-requested whatever it still needs. A stale *probe*
+            // is not, and must never be: it is a pure read whose answer is still the truth, and `absorb` arbitrates it by
+            // sequence — dropping it would leave the path stuck in `Pending` forever.
             if stale && matches!(job.kind, JobKind::Encode { .. }) {
                 continue;
             }
@@ -1611,10 +1609,9 @@ mod tests {
 
     #[test]
     fn an_invalidation_does_not_strand_a_queued_probe() {
-        // Regression: a probe waiting behind a long job while the caller
-        // calls `invalidate()` (resize, `terminal.clear()`, font change — all normal) used to
-        // be dropped by the generation gate with nobody left to answer it: the path stayed
-        // `Pending` for the rest of the session.
+        // Regression: a probe waiting behind a long job while the caller calls `invalidate()` (resize,
+        // `terminal.clear()`, font change) used to be dropped by the generation gate with nobody left to answer it:
+        // the path stayed `Pending` for the rest of the session.
         let dir = TempDir::new("store-probe-race");
         let first = fixture(&dir, "first.png", 40, 30);
         let second = fixture(&dir, "second.png", 60, 30);
@@ -1647,13 +1644,9 @@ mod tests {
 
     #[test]
     fn a_refresh_racing_a_queued_probe_still_answers_it() {
-        // Same shape as the invalidation race, driven by `refresh` of an unrelated path.
-        //
-        // Pins the *combination* of both layers —
-        // reviving either layer alone still passes here, which is exactly why it is worth
-        // keeping (it is the user-visible symptom). The single-layer discriminators are
-        // `the_worker_never_skips_a_queued_probe` (probes survive a moved generation) and
-        // `refresh_leaves_unrelated_paths_alone` (refresh does not revoke).
+        // Same shape as the invalidation race, driven by `refresh` of an unrelated path. Pins the *combination* of both
+        // layers (reviving either alone still passes — which is why it is worth keeping). Single-layer discriminators:
+        // `the_worker_never_skips_a_queued_probe` and `refresh_leaves_unrelated_paths_alone`.
         let dir = TempDir::new("store-probe-refresh");
         let first = fixture(&dir, "first.png", 40, 30);
         let second = fixture(&dir, "second.png", 60, 30);

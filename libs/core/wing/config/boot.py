@@ -166,11 +166,9 @@ def _read_boot_config(path: Path) -> BootResult:
             f"config.yaml 顶层必须是映射，实得 {type(parsed).__name__}",
         )
 
-    # 顶层键不是字符串（YAML 把裸数字 / bool / 日期解析成对应类型）：`Config(**parsed)`
-    # 会抛 `TypeError: keywords must be strings`，而 pydantic 的 ValidationError
-    # 路径根本进不去。先给一条**说得清**的问题，而不是让用户看 TypeError。
-    # endpoint 照常取——Rust 侧 serde 对结构体的非字符串键是**跳过**（实测：`1: oops`
-    # 不影响它读到 `gateway.port`），两边必须落在同一个端口上。
+    # 顶层键不是字符串（YAML 把裸数字 / bool / 日期解析成对应类型）：`Config(**parsed)` 会抛
+    # `TypeError: keywords must be strings`，pydantic 的 ValidationError 路径根本进不去——先给一条**说得清**
+    # 的问题。endpoint 照常取：Rust 侧 serde 对结构体的非字符串键是**跳过**，两边必须落在同一个端口上。
     endpoint = _endpoint_of(parsed)
     bad_keys = [key for key in parsed if not isinstance(key, str)]
     if bad_keys:

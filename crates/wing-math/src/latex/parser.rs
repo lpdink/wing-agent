@@ -1,3 +1,4 @@
+// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // ---------------------------------------------------------------------------
 // 来源（vendored，逐字内联）
 //   crate   : rust-latex-parser 0.1.0 — MIT, Copyright (c) 2026 William-Selna
@@ -148,10 +149,9 @@ pub fn parse_equation_with_depth(input: &str, max_depth: usize) -> (EqNode, bool
     let mut parser = EqParser::new(input);
     parser.max_depth = max_depth;
     let node = parser.parse_sequence();
-    // 第三个返回值：解析器**消费掉的字符数**。上游在 `&` / `\\` / `}` / `\right` /
-    // `\end` 处会直接 `break`，剩下的输入被静默丢掉；调用方用它做"输入被完整消费"
-    // 的兜底判据（`\begin{cases} 1 &\frac 2 \\ 3 & 4 \end{cases}`
-    // 里 `\\` 被 `\frac` 当成了第二个参数，`& 4` 整段消失）。
+    // 第三个返回值：解析器**消费掉的字符数**。上游在 `&` / `\\` / `}` / `\right` / `\end` 处 `break`，
+    // 剩下的输入被静默丢掉；调用方用它做"输入被完整消费"的兜底判据（`\begin{cases} 1 &\frac 2 \\ 3 & 4
+    // \end{cases}` 里 `\\` 被 `\frac` 当成第二个参数，`& 4` 整段消失）。
     (node, parser.depth_exceeded, parser.pos)
 }
 
@@ -323,10 +323,9 @@ impl EqParser {
     /// Used by sqrt, frac, and other constructs that take arguments.
     /// Tracks paren nesting so `((3x+3))` correctly distinguishes inner visible parens from grouping parens.
     fn parse_group_atom(&mut self) -> EqNode {
-        // 本地改动（见文件头）：LaTeX 允许命令参数前有空白（`\frac {a} {b}` 合法），
-        // 上游不跳空格，于是 `\frac{X} {Y}` 的分母会被解析成一个空格、`{Y}` 变成
-        // 紧随其后的独立分组，渲染成品里分母消失、body 被挤到最后一行。
-        // 多行公式折行（`\frac{X}\n{Y}`）经控制字符归一化后正好是这个形状，所以必须跳过。
+        // 本地改动（见文件头）：LaTeX 允许命令参数前有空白（`\frac {a} {b}`），上游不跳空格 →
+        // `\frac{X} {Y}` 的分母解析成一个空格、`{Y}` 变成独立分组（分母消失、body 挤到最后一行）；
+        // 多行公式折行（`\frac{X}\n{Y}`）经控制字符归一化后正是这个形状，所以必须跳过。
         while self.peek() == Some(' ') {
             self.advance();
         }
@@ -789,10 +788,9 @@ impl EqParser {
                 self.advance();
                 lower = Some(self.parse_group_atom());
             }
-            // 本地改动（见文件头）：上游在读完命令名后无条件吃掉一个尾随空格
-            // （TeX 控制词的惯例），但命名算子（`\log` `\sin` `\det` …）后面那个空格
-            // 在 LaTeX 里是有语义的：算子与它的参数之间必须有间隔。被吃掉后
-            // `\log p(x)` 会渲染成 `logp(x)`。这里把吃掉的空格补回来。
+            // 本地改动（见文件头）：上游读完命令名后无条件吃掉一个尾随空格（TeX 控制词惯例），
+            // 命名算子（`\log` `\sin` `\det` …）后那个空格在 LaTeX 里是有语义的（算子与参数之间必须有
+            // 间隔），被吃掉后 `\log p(x)` 渲染成 `logp(x)`。这里把它补回来。
             let node = EqNode::Limit {
                 name: name.clone(),
                 lower: lower.map(Box::new),
@@ -832,17 +830,9 @@ impl EqParser {
 
         // Greek letter / symbol lookup
         let symbol = latex_to_unicode(&name).unwrap_or_else(|| format!("\\{}", name));
-        // 本地改动（见文件头）：符号命令后面那个空格在 LaTeX 里是**分隔两个对象**的语义空格
-        // （`\pi x` 该渲染成 `π x`；裸词路径 `pi x` 本来就是这个行为 —— 被吃掉之后同一个式子
-        // 两种写法两种结果）。做法是把吃掉的空格**退回输入流**，而不是塞进返回的节点里：空格留在
-        // 输入里，外层序列会照常把它变成 `EqNode::Text(" ")`（`is_space_like` 视其为空白，与
-        // `Space` 节点的折叠行为一致），于是 `w^\top x` 的上标仍然是干净的 `⊤`（→ `ᵀ`），空格
-        // 落在 `wᵀ` 与 `x` 之间。
-        //
-        // **只在下一位确实是"另一个对象"的起点时才退**：`^` / `_` / 撇号要挂在**前面那个原子**
-        // 上、右定界符与 `&` / `\\` 之后没有对象、标点紧贴前一个对象排版 —— 这些形态下退回空格
-        // 会把本来正确的结果弄坏（`\pi ^2` → `π ²`、`x^{\top }` 整条掉回源码、`cases` 单元格多
-        // 一列）。判据见 [`Self::trailing_space_separates_objects`]。
+        // 本地改动（见文件头）：符号命令后的空格是**分隔两个对象**的语义空格（`\pi x` → `π x`），做法是把它
+        // **退回输入流**（`self.pos -= 1`）让外层序列变成 `EqNode::Text(" ")`；**只在下一位是另一对象的
+        // 起点时才退**（判据见 `trailing_space_separates_objects`；`\pi ^2` / `x^{\top }` / `cases` 单元格 / 标点是反例）。
         if had_trailing_space && self.trailing_space_separates_objects() {
             self.pos -= 1;
         }

@@ -174,10 +174,8 @@ class Gateway:
                 log_path=GATEWAY_LOG,
             )
         except BaseException:
-            # 调用方通常把 start() 放在 try/finally 之外（它们只在 start 成功后才
-            # 有机会 stop）：这里自己收尸，否则孤儿网关占着端口、日志句柄也不关。
-            # 收 Popen/写日志自身的失败、以及 CancelledError（BaseException，不是
-            # Exception）——取消也要收干净。
+            # 调用方通常把 start() 放在 try/finally 之外（只在 start 成功后才有机会 stop）：这里自己收尸，否则孤儿网关
+            # 占着端口、日志句柄也不关。收 Popen/写日志自身的失败、以及 CancelledError（BaseException）——取消也要收干净。
             self.stop()
             raise
 

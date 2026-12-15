@@ -70,9 +70,8 @@ pub fn hit(input: &InputArea, area: Rect, column: u16, row: u16) -> Option<Compo
     let vis_rows = wrap::build_visual_rows(&input.lines, &input.chips, text_width.max(1));
     let last = vis_rows.len().checked_sub(1)?;
 
-    // Rows on the rails and rows off the card both clamp into the text band:
-    // the frame is not text, but a pointer that crosses it still *means* a
-    // position in the draft (a release on the border must not throw the
+    // Rows on the rails and rows off the card both clamp into the text band: the frame is not text, but a
+    // pointer that crosses it still *means* a position in the draft (a release on the border must not throw the
     // selection away).
     let row_in_area = if row < area.y + chrome.top_row() {
         chrome.top_row()
@@ -322,10 +321,8 @@ mod tests {
         let area = composer_area(24, 1);
         let (top, bottom) = (area.y, area.bottom() - 1);
 
-        // The mapping never rejects: a gesture that crosses the frame still
-        // means a position in the draft (a release on the border must not
-        // throw the selection away) — the top rail resolves to the first text
-        // row, the meta rail to the last one.
+        // The mapping never rejects: a gesture that crosses the frame still means a position in the draft — the top
+        // rail resolves to the first text row, the meta rail to the last one.
         let found = hit(&input, area, TEXT_X, top).expect("clamped onto the top rail");
         assert_eq!(found.vis_row, 0);
         assert_eq!(found.point, SelectionPoint::composer(0, 0));

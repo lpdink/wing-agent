@@ -66,10 +66,9 @@ class LogContext(Protocol):
 #: 返回当前协程关联上下文的 provider；无任何上下文时返回 None。
 LogContextProvider = Callable[[], LogContext | None]
 
-#: logging record 属性：置真时该行**跳过关联段**。给「当前上下文不可信」的
-#: 记录方一个声明口——典型是事件循环兜底日志：它在 GC 时机触发，此刻恰好在
-#: 跑的可能是任意无关任务，拿到它的 session/request 标注 = 错误归属（比不标
-#: 注更误导）。用 ``log.error(..., extra={NO_CORRELATION: True})`` 声明。
+#: logging record 属性：置真时该行**跳过关联段**。给「当前上下文不可信」的记录方一个声明口——典型是事件
+#: 循环兜底日志：它在 GC 时机触发，此刻恰好在跑的可能是任意无关任务，拿到它的 session/request 标注 = 错误
+#: 归属（比不标注更误导）。用 ``log.error(..., extra={NO_CORRELATION: True})`` 声明。
 NO_CORRELATION = "wing_no_correlation"
 
 
@@ -374,9 +373,8 @@ def setup_logger(
     # root 只在 `SOURCE_ROOT` 那一处定义（看门狗也读它）。
     root = SOURCE_ROOT
 
-    # Console handler - controlled by config. 只在真正的终端上色：守护进程
-    # stdout 落 gateway.log（非 tty）时，色码只会污染按行检索。sys.stdout
-    # 可能为 None（pythonw / 嵌入式宿主）——`StreamHandler(None)` 本就回落
+    # Console handler - controlled by config. 只在真正的终端上色：守护进程 stdout 落 gateway.log（非 tty）时，
+    # 色码只会污染按行检索。sys.stdout 可能为 None（pythonw / 嵌入式宿主）——`StreamHandler(None)` 本就回落
     # stderr，这里不能把"无 stdout"变成启动崩溃路径。
     console = logging.StreamHandler(sys.stdout)
     console.setLevel(getattr(logging, level.upper(), logging.INFO))

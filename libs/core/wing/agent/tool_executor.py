@@ -280,9 +280,8 @@ class ToolExecutor:
             )
             return _ToolCallOutcome(content=content, success=success, media=media)
 
-        # 参数 JSON 解析失败（provider 已容错并置 arguments_error）：不执行
-        # 工具，把错误现场作为结果回灌给模型自纠——与 unknown-tool 同级的
-        # 正常失败路径，MUST NOT 抛异常（抛了会触发整轮重试，丢弃本轮
+        # 参数 JSON 解析失败（provider 已容错并置 arguments_error）：不执行工具，把错误现场作为结果回灌给模型
+        # 自纠——与 unknown-tool 同级的正常失败路径，MUST NOT 抛异常（抛了会触发整轮重试，丢弃本轮
         # thinking/content/tool call）。
         if tc.arguments_error:
             result = (

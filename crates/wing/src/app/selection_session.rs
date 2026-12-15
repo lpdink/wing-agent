@@ -293,12 +293,9 @@ impl SelectionSession {
 }
 
 impl App {
-    // Two readers, one screen: the *claim* that a press belongs to the composer
-    // reads the frame's geometry (`PointerOwner::Composer`, `mouse.rs`), while
-    // the pointer ↔ text mapping below reads the rect the input widget recorded
-    // for itself (`InputArea::rendered_area`, used for cursor placement too).
-    // Both come from the same laid-out rect and `app::tests::frame` asserts they
-    // are equal, so the two paths cannot describe different frames.
+    // Two readers, one screen: the *claim* that a press belongs to the composer reads the frame's geometry
+    // (`PointerOwner::Composer`, `mouse.rs`), while the pointer ↔ text mapping below reads the rect the
+    // input widget recorded for itself (`InputArea::rendered_area`). `app::tests::frame` asserts they are equal.
 
     /// Left press inside the composer: arm a drag selection.
     ///
@@ -348,12 +345,9 @@ impl App {
             self.cancel_selection();
             return MouseOutcome::Immediate;
         };
-        // The composer decides click vs. drag **positionally**: a motion event
-        // that stayed on the same cell (trackpad jitter inside one character)
-        // is still a click, and dragging away and back onto the anchor is a
-        // zero-width selection, not a one-character copy. The chat band also
-        // ORs in `is_dragged()` because its mapping can snap within a grapheme;
-        // here the character under the pointer is the only thing that matters.
+        // The composer decides click vs. drag **positionally**: a motion event that stayed on the same cell is
+        // still a click, and dragging away and back onto the anchor is a zero-width selection. The character
+        // under the pointer is the only thing that matters here.
         let dragged = self.selection.anchor() != Some(hit.point);
         if !dragged {
             self.cancel_selection();
@@ -389,11 +383,9 @@ impl App {
         let guard = self.selection_fingerprint(SelectionRegion::Chat);
         self.selection.begin(point, guard);
         self.selection.note_link(link);
-        // Freeze follow for the duration of the drag: the render pins the
-        // viewport to the bottom edge and re-arms `auto_scroll` whenever the
-        // offset sits there, so streaming content would otherwise yank the view
-        // (and the highlighted rows) away. Released again by
-        // `chat_selection_release` → `scroll_down(0, …)`.
+        // Freeze follow for the duration of the drag: the render pins the viewport to the bottom edge and
+        // re-arms `auto_scroll` whenever the offset sits there, so streaming content would yank the view away.
+        // Released again by `chat_selection_release` → `scroll_down(0, …)`.
         self.chat.unfollow();
         MouseOutcome::Immediate
     }
@@ -411,10 +403,9 @@ impl App {
         let Some(point) = self.selectable_point_at(column, row) else {
             return false;
         };
-        // The pointer selects the character it rests on (reference behaviour):
-        // snap the focus to the right edge of that grapheme, so the copy takes
-        // it whole. A click never gets here, so "press and release without
-        // moving = no selection" holds.
+        // The pointer selects the character it rests on (reference behaviour): snap the focus to the right
+        // edge of that grapheme so the copy takes it whole. A click never gets here, so "press and release
+        // without moving = no selection" holds.
         self.selection.drag_to(self.chat.snap_focus_right(point));
         let area = self.chat.geometry().area;
         let direction = if row <= area.y {
@@ -437,13 +428,9 @@ impl App {
     /// scroll position, and a non-empty selection is pushed as a clipboard
     /// intent. A zero-width selection (plain click) copies nothing.
     pub(super) fn chat_selection_release(&mut self, column: u16, row: u16) -> MouseOutcome {
-        // A press that never moved is a click: open the link recorded at press
-        // time instead of copying (a click copies nothing anyway — the
-        // selection is zero-width — so this only decides *what* the click
-        // does). A drag keeps the selection semantics. "Never moved" is
-        // checked both ways — no `Drag` event *and* the pointer back on the
-        // anchor — so a click that lost its motion events (tmux, a terminal
-        // that drops `?1002`) cannot open a link the user dragged away from.
+        // A press that never moved is a click: open the link recorded at press time instead of copying. A drag
+        // keeps selection semantics. "Never moved" is checked both ways — no `Drag` event *and* the pointer back
+        // on the anchor — so a click that lost its motion events (tmux, `?1002` drops) cannot open a dragged-away link.
         let release_point = self.selectable_point_at(column, row);
         let clicked_link = self.selection.take_link();
         if let Some(target) = clicked_link
@@ -458,10 +445,9 @@ impl App {
             self.push_intent(AppIntent::OpenLink(target));
             return MouseOutcome::Immediate;
         }
-        // Re-arm the follow state iff the viewport is still at the bottom edge
-        // (`n = 0` only judges — it never moves). This runs for clicks too, so
-        // the `unfollow` from the press cannot leave the view stuck in reading
-        // mode.
+        // Re-arm the follow state iff the viewport is still at the bottom edge (`n = 0` only judges — it never
+        // moves). This runs for clicks too, so the `unfollow` from the press cannot leave the view stuck in
+        // reading mode.
         self.chat.scroll_down(0, self.geometry.chat_height());
         let bounds = match release_point {
             Some(point) => {
@@ -567,10 +553,9 @@ impl App {
             self.selection.stop_edge_scroll();
             return false;
         }
-        // The pointer did not move, but the content under it did: the mapping
-        // still describes the previous frame, so the focus shifts by the same
-        // single line the view just scrolled. (Re-deriving it from the frame
-        // would be stale by exactly one step.)
+        // The pointer did not move, but the content under it did: the mapping still describes the previous
+        // frame, so the focus shifts by the same single line the view just scrolled (re-deriving it from the
+        // frame would be stale by exactly one step).
         if let Some(focus) = self.selection.focus() {
             let vrow = focus
                 .row

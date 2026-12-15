@@ -27,12 +27,9 @@ from wing_probe.provider.script import Turn, Usage, resolve_call_id
 SSE_CONTENT_TYPE = "text/event-stream; charset=utf-8"
 DONE_TEXT = "data: [DONE]\n\n"
 
-#: 帧的通道标记（闭合词表）：这一帧会变成客户端的哪条 delta 通道。
-#:
-#: - ``content``：正文增量（``delta.content``）→ 客户端 ``text`` 事件；
-#: - ``thinking``：推理增量（``delta.reasoning_content``）→ 客户端 ``reasoning`` 事件；
-#: - ``tool_call``：工具参数增量（``delta.tool_calls[]``）→ 客户端 ``tool_call_stream`` 事件；
-#: - ``meta``：不携带增量（role 空帧 / finish_reason 帧 / usage 帧 / ``[DONE]``）→ 无 delta 事件。
+#: 帧的通道标记（闭合词表）：这一帧会变成客户端的哪条 delta 通道。``content`` → 客户端 ``text``；
+#: ``thinking``（``delta.reasoning_content``）→ ``reasoning``；``tool_call``（``delta.tool_calls[]``）→
+#: ``tool_call_stream``；``meta``（role 空帧 / finish_reason / usage / ``[DONE]``）不携带增量 → 无 delta 事件。
 FRAME_KINDS = frozenset({"content", "thinking", "tool_call", "meta"})
 
 

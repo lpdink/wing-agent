@@ -286,9 +286,8 @@ fn assert_clean(probe: &Probe) {
 
 #[test]
 fn an_emoji_arriving_in_text_shifts_the_rest_of_the_row() {
-    // `AB好` → `A⚠️好`: the emoji's trailing cell is re-sent (the cell holds a
-    // CJK head in the previous frame), so the backend skips its `MoveTo` and
-    // `好` is printed one column to the right — a hole in the row, while the
+    // `AB好` → `A⚠️好`: the emoji's trailing cell is re-sent (the cell holds a CJK head in the previous frame), so
+    // the backend skips its `MoveTo` and `好` is printed one column to the right — a hole in the row, while the
     // buffer still holds the text.
     let probe = repaint("AB好", &format!("A{EMOJI}好"));
     assert_drifted(&probe, &format!("A{EMOJI} 好"));
@@ -330,10 +329,8 @@ fn an_emoji_appended_at_the_end_of_a_row_stays_in_step() {
 
 #[test]
 fn an_emoji_that_moves_one_column_shifts_the_rest_of_the_row() {
-    // The emoji in *both* frames, one column apart: its head is re-sent (it
-    // moved) and its trailing cell changed its symbol (from `好`'s head to a
-    // blank), which is the pair of conditions the issue names. The emoji being
-    // there before does not make the repaint safe.
+    // The emoji in *both* frames, one column apart: its head is re-sent (it moved) and its trailing cell changed its
+    // symbol (from `好`'s head to a blank), which is the pair of conditions the issue names.
     let probe = repaint(&format!("A{EMOJI}好"), &format!("AB{EMOJI}好"));
     assert_drifted(&probe, &format!("AB{EMOJI} 好"));
     assert_eq!(probe.drifted.len(), 3, "{}", probe.drifted.join("\n"));

@@ -1352,17 +1352,9 @@ pub struct ToolsListResponse {
     pub tools: Vec<ToolInfo>,
 }
 
-// ============================================================
 // Settings — GET /api/settings/{schema,get,status} · POST /api/settings/set
-// ============================================================
-//
-// 镜像 Python `wing.gateway.protocol.settings`（已冻结）。两条不变量贯穿本节：
-//
-// 1. **前向兼容**：未知 enum 值落 `Unknown(String)`（原样保留拼写，反序列化永不失败）；
-//    多余字段一律忽略（绝不用 `deny_unknown_fields`）；可选字段缺失时按协议声明的默认值补齐。
-//    网关与 TUI 各自升级（`pip install -U` 了后端但没换二进制，或反过来）都必须能用。
-// 2. **值形状照抄**：`values` / `document` / `default` 是任意 JSON（`serde_json::Value`），
-//    其余字段一律 typed——不给下游留"这里是啥"的悬念。
+// 镜像 Python `wing.gateway.protocol.settings`（已冻结）。不变量：未知 enum 值落 `Unknown(String)`
+// （前向兼容，反序列化永不失败，多余字段忽略）；`values` / `document` / `default` 是任意 JSON，其余 typed。
 
 /// 生成一个「wire 字符串枚举 + 未知值兜底」类型。
 ///
@@ -2339,10 +2331,9 @@ mod tests {
         assert_eq!(entry.provider_name, None);
         assert_eq!(entry.model_display_name, None);
 
-        // Reachable gateway degradation: the call name survives while the
-        // reference word is gone (the recorded id was deleted from config).
-        // The display layer falls back on its own — `model_name` alone is
-        // enough to say what the session runs.
+        // Reachable gateway degradation: the call name survives while the reference word is gone
+        // (the recorded id was deleted from config); `model_name` alone is enough to say what the
+        // session runs, so the display layer falls back on its own.
         let degraded = r#"{"id": "s1", "model_name": "ghost-upstream"}"#;
         let entry: SessionInfo = serde_json::from_str(degraded).unwrap();
         assert_eq!(entry.model_id, None);
@@ -2352,10 +2343,9 @@ mod tests {
 
     #[test]
     fn session_list_decodes_the_gateways_naive_local_created_at() {
-        // The gateway stamps `created_at` with `datetime.now()` — a local
-        // naive ISO string without offset (the repo-wide wire convention,
-        // same as `last_interaction`). A non-null value must not sink the
-        // whole list response or the watch snapshot / delta rows.
+        // The gateway stamps `created_at` with `datetime.now()` — a local naive ISO string without
+        // offset (the repo-wide wire convention, same as `last_interaction`). A non-null value must
+        // not sink the whole list response or the watch snapshot / delta rows.
         let row = r#"{
             "id": "20261211-140745-1b2bb8db",
             "name": "naive-created-at",

@@ -142,12 +142,9 @@ pub fn logical_to_visual(vis_rows: &[VisualRow], log_row: usize, log_col: usize)
         if log_col >= vr.char_start && (log_col < vr.char_end || vr.char_end == vr.char_start) {
             return (vi, log_col - vr.char_start);
         }
-        // Fallback: `log_col == char_end` means the cursor sits exactly at the
-        // boundary between two visual rows (end of this row = start of next).
-        // We record this position and keep scanning — if a next visual row exists
-        // for the same logical line, the loop will match it above (log_col == its
-        // char_start) and return early.  If no next row exists (cursor at end of
-        // the logical line), this recorded "row end" position is the correct answer.
+        // Fallback: `log_col == char_end` means the cursor sits exactly at the boundary between two visual rows. We
+        // record this position and keep scanning — a next visual row for the same logical line matches above
+        // (`log_col == its char_start`) and returns early; if none exists, the recorded "row end" is the answer.
         if log_col == vr.char_end && vr.char_end > vr.char_start {
             best_vis_row = vi;
             best_vis_col = vr.char_end - vr.char_start;

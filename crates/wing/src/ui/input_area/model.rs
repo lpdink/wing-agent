@@ -1009,10 +1009,8 @@ mod tests {
     }
 
     // ── Image chips are the same unit ───────────────────────────
-    //
-    // The assertions below mirror the paste-chip ones one for one: they are
-    // the "zero difference" contract stated in a form that fails loudly if the
-    // two kinds ever take different code paths.
+    // The assertions below mirror the paste-chip ones one for one: the "zero difference" contract, stated so it
+    // fails loudly if the two kinds ever take different code paths.
 
     /// A bundle holding one image of `bytes` bytes per entry.
     fn image_registry(sizes: &[usize]) -> Chips {

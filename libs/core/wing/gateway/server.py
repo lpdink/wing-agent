@@ -239,9 +239,8 @@ class GatewayServer:
             lambda session_id: self.runtime.read_list_session(session_id),
             self._send_session_list_frame,
         )
-        # 后台周期任务宿主（有哪些 job 见 wing.background.build_background_jobs）。interval 在
-        # **进入正常模式**时读取一次——config 热重载不改变已注册 job 的间隔；
-        # 阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
+        # 后台周期任务宿主（job 清单见 wing.background.build_background_jobs）。interval 在**进入正常模式**时读取一次，
+        # config 热重载不改变已注册 job 的间隔；阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
         # setup mode 下没有 reaper 可 attach，job 也不注册。
         self._background = BackgroundScheduler()
         self._background_requested = False

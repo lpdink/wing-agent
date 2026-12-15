@@ -804,9 +804,7 @@ fn test_the_compact_busy_toast_follows_which_escape_will_do() {
 }
 
 // ── /btw 的落地（`dispatch_aside`）──
-//
-// 直接驱动派发，验证无连接、成功、409、500 四条回执路径（错误分类在
-// `aside_failure_message`）。
+// 直接驱动派发，验证无连接、成功、409、500 四条回执路径（错误分类在 `aside_failure_message`）。
 
 async fn wait_aside_receipt(
     rx: &mut tokio::sync::mpsc::Receiver<crate::app::intent::FetchResult>,

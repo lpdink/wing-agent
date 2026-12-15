@@ -262,9 +262,8 @@ mod tests {
         // height, which is the number the layout reads.
         assert_eq!(fitted.height, 5);
 
-        // The trigger is "the picture *and* the box are past 65535 px wide",
-        // not "the picture is big": the same 100000x3 picture in a 1000-column
-        // box never reaches it (its fit is bounded by the box), which is the
+        // The trigger is "the picture *and* the box are past 65535 px wide", not "the picture is big": the same
+        // 100000x3 picture in a 1000-column box never reaches it (its fit is bounded by the box), which is the
         // other side of the documented exception.
         assert_eq!(
             fit_cells(100000, 3, Size::new(1000, 36), CELL),

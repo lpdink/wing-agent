@@ -438,11 +438,9 @@ fn title_line(panel: &ModelPanel, width: usize, palette: &ThemePalette) -> Line<
     let head = " Model ";
     let mark = panel.current_mark();
 
-    // `with_provider` marks the full status segment; the short one drops the
-    // provider (the active tab still shows it).
-    //
-    // The fixed prefix is `╭` + `─` + ` Model `, and the closing `╮` is
-    // another column; a status segment only goes in while 3 dashes survive.
+    // `with_provider` marks the full status segment; the short one drops the provider (the active tab still shows
+    // it). The fixed prefix is `╭` + `─` + ` Model ` plus the closing `╮` — a status segment only goes in while
+    // 3 dashes survive.
     let prefix = head.width() + 2;
     const MIN_DASHES: usize = 3;
     let mut chosen: Option<(String, bool)> = None;
@@ -803,10 +801,8 @@ fn rail_lines(panel: &ModelPanel, avail: usize, palette: &ThemePalette) -> Vec<L
         let detail = &models[index];
         let is_cursor = index == cursor;
         let mut row = Row::new();
-        // The narrowest cells show the label alone: first the cursor column
-        // goes, then the badge — each is dropped while the label still has a
-        // column, because a row that overflows would wrap and break the tier's
-        // one promise.
+        // The narrowest cells show the label alone: first the cursor column goes, then the badge — each is dropped
+        // while the label still has a column, because an overflowing row would wrap and break the tier's one promise.
         let marked = committed == Some(index);
         let marker_width = if avail >= CURSOR_WIDTH {
             CURSOR_WIDTH

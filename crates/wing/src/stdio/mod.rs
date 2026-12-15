@@ -417,10 +417,8 @@ pub fn filter_unknown_args(args: Vec<String>) -> Vec<String> {
                     }
                 }
             } else if !arg.contains('=') {
-                // Unknown --flag without =.
-                // Heuristic: if next token starts with '-', this flag is
-                // likely boolean (e.g. --verbose --system-prompt …).
-                // Otherwise it likely takes a value (e.g. --permission-mode bypassPermissions).
+                // Unknown --flag without =: heuristic — if the next token starts with '-', this flag is likely boolean
+                // (e.g. --verbose --system-prompt …); otherwise it likely takes a value (e.g. --permission-mode bypassPermissions).
                 let next_is_flag = args.get(i + 1).is_some_and(|s| s.starts_with('-'));
                 if !next_is_flag {
                     // Skip the value token.
@@ -690,11 +688,8 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
     let client_id = gateway.client_id().to_string();
     tracing::info!(client_id = %client_id, "WS connected");
 
-    // Create, adopt, or resume the session.
-    //
-    // 三条路径的语义差：`-r/--resume` 恢复既有会话（覆盖按 resume 子集）；
-    // `--session-id` 是 create-or-adopt（同一个端点两种结果，覆盖语义由网关
-    // 决定：新建 = 创建语义，收养 = resume 子集）；都不给 = 自生成 id。
+    // Create, adopt, or resume the session. 三条路径的语义差：`-r/--resume` 恢复既有会话（覆盖按 resume
+    // 子集）；`--session-id` 是 create-or-adopt（新建 = 创建语义，收养 = resume 子集）；都不给 = 自生成 id。
     let session_id = if let Some(ref resume_id) = args.resume {
         let resp = http
             .resume_session_with_override(resume_id, resume_override(&args).as_ref())
@@ -803,11 +798,8 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         anyhow::bail!("no prompt provided");
     };
 
-    // Send prompt（首轮）。
-    //
-    // 常驻模式下空文本 prompt 不发：后端对空 content 不起轮（`run_turn` 直接
-    // return、不发任何终态帧），发了就等于挂在这里等一个永不发生的终态。跳过它，
-    // 后续消息照常成轮；一次性路径保持既有行为不动。
+    // Send prompt（首轮）。常驻模式下空文本 prompt 不发：后端对空 content 不起轮（`run_turn` 直接 return、
+    // 不发任何终态帧），发了就等于挂在这里等一个永不发生的终态。跳过它，后续消息照常成轮；一次性路径不变。
     let prompt_sent = if resident && prompt.is_empty() {
         tracing::warn!("empty prompt in resident mode: skipping the initial send");
         false
@@ -839,10 +831,8 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         tracing::info!("prompt sent, entering event loop");
     }
 
-    // Event loop。区别只在退出裁决：
-    //     - 一次性：终态帧结束进程（既有语义）；
-    //     - 常驻（`--input-format stream-json` + `--output-format stream-json`）：
-    //       终态帧只结束当前轮，EOF 收尾（空闲置退 / 在途轮等终态）。
+    // Event loop。区别只在退出裁决：一次性 = 终态帧结束进程；常驻（`--input-format stream-json` +
+    // `--output-format stream-json`）= 终态帧只结束当前轮，EOF 收尾（空闲置退 / 在途轮等终态）。
     let exit_code = if resident {
         let pump = pump
             .as_mut()

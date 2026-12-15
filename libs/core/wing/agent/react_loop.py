@@ -136,10 +136,8 @@ class ReActLoop:
         # max_retries / max_retry_delay）——见 `_config` property：
         # 默认实时跟随当前 provider 配置，测试可注入替身覆盖。
         self._config_override: object | None = None
-        # 当前一轮 LLM 调用的流累积状态（未提交内容的唯一权威）。
-        # _call_llm 入口新建并登记，轮提交/中断补提交/turn 收口后置空。
-        # 未提交投影（uncommitted_message / uncommitted_tools）按需快照它，
-        # 不缓存副本。
+        # 当前一轮 LLM 调用的流累积状态（未提交内容的唯一权威）。`_call_llm` 入口新建并登记，轮提交 / 中断补
+        # 提交 / turn 收口后置空。未提交投影（uncommitted_message / uncommitted_tools）按需快照它，不缓存副本。
         self._current_acc: "StreamAccumulator | None" = None
 
     @property
@@ -456,10 +454,9 @@ class ReActLoop:
             options=self._current_options(),
             compaction_applied=compaction_applied,
         )
-        # 发送时刻重新解析（晚解析纪律）：「解析 → 首次迭代」之间 MUST 无
-        # await（此处到 `_call_llm` 进入流迭代全是同步代码）——池换新与
-        # 在途迭代之间因此不存在竞态窗口（provider/base.py 的退场语义）。
-        # options 同理重解析：会话级开关（thinking / effort）与探针都取发送时刻的值。
+        # 发送时刻重新解析（晚解析纪律）：「解析 → 首次迭代」之间 MUST 无 await（此处到 `_call_llm` 进入流迭代
+        # 全是同步代码）——池换新与在途迭代之间因此没有竞态窗口（provider/base.py 的退场语义）。options 同理
+        # 重解析：会话级开关（thinking / effort）与探针都取发送时刻的值。
         provider = self._current_provider()
         options = self._current_options()
         call_options = (
@@ -584,12 +581,9 @@ class ReActLoop:
                             is_final=delta.is_final,
                         )
 
-                # 终止原因**不随 token 走**：OpenAI 兼容的终结帧只带零 token
-                # 元信息（避免与带内 usage 双计）但携带 stop_reason——若只在
-                # 非零 usage 分支取值，它会被整个跳过，Message.stop_reason
-                # 恒为 null（max_tokens 截断审计失效）。取值与 metrics 发射
-                # 解耦：任一帧给了非 None 值就更新（provider 层传输重试在同一
-                # generate() 内重放流时跨尝试累积，与 last_usage 同构）。
+                # 终止原因**不随 token 走**：OpenAI 兼容的终结帧只带零 token 元信息（避免与带内 usage 双计）但携带
+                # stop_reason——只在非零 usage 分支取值会把它整个跳过，Message.stop_reason 恒为 null（截断审计失效）。
+                # 取值与 metrics 发射解耦：任一帧给了非 None 值就更新（跨尝试累积，与 last_usage 同构）。
                 if chunk.usage.stop_reason is not None:
                     stop_reason = chunk.usage.stop_reason
 
@@ -627,11 +621,9 @@ class ReActLoop:
                             observation.diverged if observation is not None else ""
                         ),
                     )
-                    # 已知边界：标准协议一次调用只有一条非零 usage 帧（末帧），
-                    # 「turn 账 == Σmetrics 事件」于是精确成立；若上游多帧报
-                    # usage、或传输重试在 usage 帧之后重放（with_retry 重启
-                    # 同一 generator 会重放已 yield 的帧），事件账按帧累计而
-                    # turn 账 last-wins——两者可能再次漂移（方向：账本多）。
+                    # 已知边界：标准协议一次调用只有一条非零 usage 帧（末帧），「turn 账 == Σmetrics 事件」于是精确成立；
+                    # 若上游多帧报 usage、或传输重试在 usage 帧之后重放，事件账按帧累计而 turn 账 last-wins——两者可能漂移
+                    # （方向：账本多）。
         except asyncio.CancelledError:
             # 中断补提交：快照当前 accumulator（与 resume 未提交投影同源）。
             partial_blocks = provider.snapshot_blocks(self._current_acc)

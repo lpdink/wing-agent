@@ -1036,10 +1036,8 @@ mod tests {
                 "the band covers the padding ({x})"
             );
         }
-        // The verb is *not* part of the key: it lies on the terminal's own
-        // background, in the ink the nameplate gives a verb.
-        // A CJK glyph leaves a filler cell in this projection: anchor the verb
-        // on its first character.
+        // The verb is *not* part of the key: it lies on the terminal's own background, in the ink the nameplate gives a
+        // verb. A CJK glyph leaves a filler cell in this projection: anchor the verb on its first character.
         let verb = column_of(&top, &SEND_VERB.chars().take(1).collect::<String>()) as u16;
         assert_eq!(buf[(verb, 0)].bg, Color::Reset, "the verb is not a key");
         assert_eq!(buf[(verb, 0)].fg, palette.dim, "verbs are quiet");

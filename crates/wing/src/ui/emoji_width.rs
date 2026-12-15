@@ -82,10 +82,9 @@ fn pin_cell(cell: &mut Cell) -> bool {
     if !matches!(cell.diff_option, CellDiffOption::None) || cell.skip {
         return false;
     }
-    // The escape sequences of a hyperlink ride in the symbol; they are not
-    // columns, and measuring them would make this cell look far wider than it
-    // is. The injection pins its own cells, so this is the belt-and-braces
-    // measure for anything else that ever carries a sequence.
+    // The escape sequences of a hyperlink ride in the symbol; they are not columns, and measuring them would make
+    // this cell look far wider than it is. The injection pins its own cells, so this is the belt-and-braces
+    // measure for anything else that carries a sequence.
     let raw = cell.symbol();
     if !raw.contains(EMOJI_PRESENTATION) {
         return false;
@@ -94,11 +93,9 @@ fn pin_cell(cell: &mut Cell) -> bool {
     if !symbol.contains(EMOJI_PRESENTATION) {
         return false;
     }
-    // Only the wide ones: a narrow symbol advances the terminal by one column
-    // whatever the diff believes, which is precisely what the backend's
-    // shortcut assumes, so there is nothing to pin. The width comes from
-    // ratatui's own measure (`CellWidth`), so pinning changes which branch the
-    // diff takes and never the number it computes.
+    // Only the wide ones: a narrow symbol advances the terminal by one column whatever the diff believes, which is
+    // what the backend's shortcut assumes, so there is nothing to pin. The width comes from ratatui's own measure
+    // (`CellWidth`), so pinning changes which branch the diff takes, never the number it computes.
     let Some(width) = NonZeroU16::new(symbol.cell_width()).filter(|w| w.get() > 1) else {
         return false;
     };

@@ -1,3 +1,4 @@
+// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // ---------------------------------------------------------------------------
 // 来源（vendored，逐字内联）
 //   crate   : term-maths 1.0.0 — MIT OR Apache-2.0, Copyright (c) 2026 Jack Geraghty
@@ -54,6 +55,7 @@ fn to_bold(ch: char) -> char {
     }
 }
 
+// wing: long-comment-ok vendored 上游原文的码位表（逐字保留，见文件头「本地改动」）
 // U+1D538 MATHEMATICAL DOUBLE-STRUCK CAPITAL A .. U+1D551
 // Exceptions: C=ℂ, H=ℍ, N=ℕ, P=ℙ, Q=ℚ, R=ℝ, Z=ℤ (in Letterlike Symbols block)
 // U+1D552 MATHEMATICAL DOUBLE-STRUCK SMALL A .. U+1D56B
@@ -76,6 +78,7 @@ fn to_double_struck(ch: char) -> char {
     }
 }
 
+// wing: long-comment-ok vendored 上游原文的码位表（逐字保留，见文件头「本地改动」）
 // U+1D49C MATHEMATICAL SCRIPT CAPITAL A .. U+1D4B5
 // Exceptions: B=ℬ, E=ℰ, F=ℱ, H=ℋ, I=ℐ, L=ℒ, M=ℳ, R=ℛ (Letterlike Symbols)
 // U+1D4B6 MATHEMATICAL SCRIPT SMALL A .. U+1D4CF

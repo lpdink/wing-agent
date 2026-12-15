@@ -335,10 +335,9 @@ impl CommandRunner for ProcessCommandRunner {
         use std::process::Command;
         use std::process::Stdio;
 
-        // Stdio is piped / null (never inherited): the TUI owns the terminal in
-        // raw mode, and the crate denies direct printing. stderr is discarded
-        // on purpose — an unread stderr pipe can fill up and stall the helper,
-        // and the exit status is what the callers classify.
+        // Stdio is piped / null (never inherited): the TUI owns the terminal in raw mode, and the crate denies direct
+        // printing. stderr is discarded on purpose — an unread stderr pipe can fill up and stall the helper, and the
+        // exit status is what the callers classify.
         let mut command = Command::new(spec.program);
         command
             .args(&spec.args)
@@ -354,13 +353,9 @@ impl CommandRunner for ProcessCommandRunner {
         }
         let mut child = command.spawn()?;
 
-        // stdout must be drained concurrently: a large payload (pictures run to
-        // 64 MiB) fills the pipe buffer and the helper would never exit. The
-        // drain is bounded (`READ_CAP`) and hands the bytes back over a channel:
-        // the timeout path must not join the reader — a grandchild can keep the
-        // write end open indefinitely, and `join` would stretch the deadline
-        // into a hang (the reader thread then finishes on its own once the
-        // process group is killed and the pipe closes).
+        // stdout must be drained concurrently: a large payload (pictures run to 64 MiB) fills the pipe buffer and the
+        // helper would never exit. The drain is bounded (`READ_CAP`) and hands bytes back over a channel; the timeout
+        // path must not join the reader — a grandchild can hold the write end open, and `join` would hang.
         let mut stdout = child.stdout.take().expect("stdout is piped");
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {

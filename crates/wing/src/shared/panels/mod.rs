@@ -388,10 +388,9 @@ mod tests {
 
     #[test]
     fn window_keeps_the_cursor_centered_while_sliding() {
-        // 8 items, window 5: near the top the window is pinned at the start
-        // (the cursor walks its first slots); from the middle on it slides one
-        // item per step so the cursor stays in the middle slot; near the end
-        // it is pinned again (the cursor walks the last slots). No wrap.
+        // 8 items, window 5: near the top the window is pinned at the start (the cursor walks its first slots);
+        // from the middle on it slides one item per step so the cursor stays in the middle slot; near the end it
+        // is pinned again. No wrap.
         assert_eq!(window_range(0, 8, 5), 0..5);
         assert_eq!(window_range(2, 8, 5), 0..5);
         assert_eq!(window_range(3, 8, 5), 1..6);

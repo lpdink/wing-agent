@@ -53,11 +53,9 @@ def main() -> None:
     boot = boot_config()
     config = boot.config if boot.ok else None
 
-    # 初始化日志（控制台级别来自 config；文件日志见 common/logger.py 策略）。
-    # 库代码 import 时不再有日志副作用，网关进程在此显式挂载 handler。
-    # 关联上下文由组合根接线：formatter 逐条从 get_request_context() 读
-    # session / request id（common 是 L0，不能反向 import request_context）。
-    # 配置不可用时用 WARNING：降级启动的横幅与 boot 问题清单必须在终端看得见。
+    # 初始化日志（控制台级别来自 config；文件日志见 common/logger.py 策略）：库代码 import 时不再有日志
+    # 副作用，网关进程在此显式挂载 handler。关联上下文由组合根接线（common 是 L0，不能反向 import
+    # request_context）。配置不可用时用 WARNING：降级启动的横幅与 boot 问题清单必须在终端看得见。
     setup_logger(
         level=config.log.level if config is not None else "WARNING",
         context=get_request_context,
@@ -67,10 +65,8 @@ def main() -> None:
         # 配置不可用时不注册——转入正常模式时由 _enter_operational 的 ③ 补上。
         register_prompt_commands(config.commands.paths)
 
-    # CLI args override config; config provides defaults.
-    # 配置语义不合法（但文件能解析）时仍取文件里的 gateway.host/port——
-    # Rust 侧 backend_config.rs 读同一份文件的同一段，两边必须落在同一个 endpoint 上
-    # （否则 TUI 连不上降级启动的网关）；取不到才回落默认。
+    # CLI args override config; config provides defaults. 配置语义不合法（但文件能解析）时仍取文件里的
+    # gateway.host/port——Rust 侧 backend_config.rs 读同一份文件的同一段，两边必须落在同一个 endpoint 上。
     file_host, file_port = boot.endpoint or (DEFAULT_HOST, DEFAULT_PORT)
     gateway = config.gateway if config is not None else None
     host = (
@@ -86,11 +82,9 @@ def main() -> None:
 
     server = GatewayServer(host=host, port=port, boot=boot)
     if server.in_setup_mode:
-        # 降级横幅：**构造之后**按 server 的真实模式打一次，覆盖两条路径——
-        # ① boot 失败（配置缺失 / 语法错 / 校验不过）；② 配置合法但运行时装配失败
-        # （``_enter_operational`` 失败 ⇒ ``_record_startup_failure`` 的数据面
-        # 已补齐，这里补上终端这条最显眼的通道）。问题清单复用 server 的快照
-        # （② 的那批只存在于 server 上），且只打一次（这里不再有构造前的重复打印）。
+        # 降级横幅：**构造之后**按 server 的真实模式打一次，覆盖两条路径——① boot 失败；② 配置合法但运行时
+        # 装配失败（``_record_startup_failure`` 已补齐数据面，这里补终端这条最显眼的通道）。问题清单复用
+        # server 的快照，且只打一次。
         reason = (
             server.boot_reason.value if server.boot_reason is not None else "unknown"
         )

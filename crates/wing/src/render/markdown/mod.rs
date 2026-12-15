@@ -231,10 +231,9 @@ pub fn render_markdown_lines_with(
 
     let lines = render_markdown_to_lines(&text, base_style, &theme, width, opts);
 
-    // Pre-wrap prose to the available width using UAX #14 line breaking so CJK
-    // runs break at the margin instead of being shoved whole to the next line
-    // by ratatui's whitespace-only word wrap. Code/border lines and lines that
-    // already fit pass through untouched.
+    // Pre-wrap prose to the available width using UAX #14 line breaking so CJK runs break at the margin
+    // instead of being shoved whole to the next line by ratatui's whitespace-only word wrap. Code/border
+    // lines and lines that already fit pass through untouched.
     match width {
         Some(w) => wrap::wrap_prose_lines(lines, w as usize),
         None => lines,
@@ -334,13 +333,9 @@ fn render_markdown_to_lines(
     available_width: Option<u16>,
     opts: RenderOpts<'_>,
 ) -> Vec<MarkdownLine> {
-    // Math delimiters pulldown does not know (`\(…\)`, `\[…\]`, a bare
-    // `\begin{align}…\end{align}`) are rewritten into `$…$` / `$$…$$` before
-    // parsing. Pure text rewrite, so every entry point that shares this
-    // function — the full render, a streaming slice, a re-parsed prose
-    // block — normalizes identically (see `math`). The rule itself belongs
-    // to `Profile` (like the fence and indentation rules); `rendering.math
-    // = off` is the config switch that turns the whole math path off.
+    // Math delimiters pulldown does not know (`\(…\)`, `\[…\]`, a bare `\begin{align}…\end{align}`) are
+    // rewritten into `$…$` / `$$…$$` before parsing — a pure text rewrite, so every entry point normalizes
+    // identically. The rule belongs to `Profile`; `rendering.math = off` turns the whole math path off.
     let math_on = opts.math == MathMode::Text && opts.profile.normalizes_math_delimiters();
     let normalized = if math_on {
         math::normalize_delimiters(source)
@@ -629,10 +624,9 @@ mod tests {
 
     #[test]
     fn profile_thinking_indented_prose_recursion_is_bounded() {
-        // Every nesting level re-parses the block, so the budget caps what a
-        // degenerate stream can cost: past it the block renders as a code
-        // block again (one parser per level would be O(depth × text) per
-        // frame while streaming, and a stack overflow the TUI cannot catch).
+        // Every nesting level re-parses the block, so the budget caps what a degenerate stream can cost: past
+        // it the block renders as a code block again (one parser per level would be O(depth × text) per frame
+        // while streaming, and a stack overflow the TUI cannot catch).
         let depth = usize::from(PROSE_DEPTH_LIMIT) + 4;
         let text = format!("before\n\n{}deep\n", "    ".repeat(depth));
         let pairs = profile_pairs(&text, Profile::Thinking);
@@ -1759,10 +1753,9 @@ mod tests {
 
     #[test]
     fn anchor_does_not_add_ir_lines() {
-        // The IR stays one line per markdown line: the cover rows exist only
-        // after the compose (which is what keeps every line-count-sensitive
-        // rule of this layer — trailing-blank trimming, blank dedup, the
-        // streaming block separators — untouched).
+        // The IR stays one line per markdown line: the cover rows exist only after the compose (which keeps
+        // every line-count-sensitive rule of this layer — trailing-blank trimming, blank dedup, the streaming
+        // block separators — untouched).
         let md = "before\n\n![alt](./plot.png)\n\nafter";
         let off = render_with(md, Some(80), RenderOpts::new(Profile::Content, true));
         let on = render_with(md, Some(80), content_opts(&plot_opts()));
@@ -1875,10 +1868,8 @@ mod tests {
 
     #[test]
     fn a_multi_line_alt_degrades_to_the_link_path() {
-        // A soft break inside the label flushes the line the image started on,
-        // so an anchor would land on the label's last line with only that
-        // line's text as alt (and the earlier lines would stay behind as link
-        // text). The image keeps the link path instead.
+        // A soft break inside the label flushes the line the image started on, so an anchor would land on the
+        // label's last line with only that line's text as alt. The image keeps the link path instead.
         for md in [
             "![l1\nl2](./plot.png)",
             "![l1  \nl2](./plot.png)",
@@ -2056,14 +2047,8 @@ mod tests {
     }
 
     // ── Multi-line alt ─────────────────
-    //
-    // A soft break inside the label flushes the line the label started on
-    // (`Event::SoftBreak` → `flush_line`), so the `label_start_segment_idx`
-    // recorded at `Tag::Image` can point past the end of the *new* line. That
-    // used to be an unchecked slice: `foo \`bar\` ![l1\nl2](a.png)` panicked
-    // with `range start index 3 out of range for slice of length 1`. Every
-    // shape below is a spelling of the same state, and none of them may panic
-    // — or anchor, since the image is no longer alone on its line.
+    // A soft break inside the label flushes the label's line, so `label_start_segment_idx` (recorded at
+    // `Tag::Image`) can point past the new line's end — `foo \`bar\` ![l1\nl2](a.png)` used to panic.
 
     /// Cross-line alts with the number of in-line segments *before* the label
     /// (the crash needed ≥ 2: one segment survives the flush, so `[2..]` and

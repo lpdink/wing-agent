@@ -108,12 +108,9 @@ pub async fn execute_intent(
 ) {
     match intent {
         AppIntent::CopyToClipboard(text) => {
-            // Platform helper first (real system clipboard), OSC52 as the
-            // fallback — see `util::clipboard`. The helper probe runs on the
-            // blocking pool, but this intent is still awaited serially by the
-            // run loop, so bound it: the loop resumes after at most
-            // `CLIPBOARD_TIMEOUT` even when a helper wedges (the copy then
-            // reports a failure instead of freezing the UI).
+            // Platform helper first (real system clipboard), OSC52 as the fallback — see `util::clipboard`. The helper
+            // probe runs on the blocking pool, but this intent is still awaited serially by the run loop, so bound it:
+            // the loop resumes after at most `CLIPBOARD_TIMEOUT` even when a helper wedges.
             let copy = tokio::time::timeout(
                 CLIPBOARD_TIMEOUT,
                 crate::util::clipboard::copy_best_effort(writer, &text),
@@ -142,9 +139,8 @@ pub async fn execute_intent(
             }
         }
         AppIntent::ReadClipboard => {
-            // 本地剪贴板读取（L1）：所有子进程都在模块里的阻塞池上调起，这里只把
-            // "读取 → 回执" 放进后台任务（同 `CompressClipboardImage` 的范式）。
-            // 结果属于 composer 而不是会话，`session_id` 只是 `FetchResult` 的形状要求。
+            // 本地剪贴板读取（L1）：子进程都在模块里的阻塞池上调起，这里只把"读取 → 回执"放进后台任务（同
+            // `CompressClipboardImage`）。结果属于 composer 而不是会话，`session_id` 只是 `FetchResult` 的形状要求；
             // 在飞闸门已在分派点认领（`claim_clipboard_read`）。
             let tx = fetch_tx.clone();
             let session_id = app.session_id().unwrap_or_default().to_owned();
@@ -162,10 +158,8 @@ pub async fn execute_intent(
             });
         }
         AppIntent::SetSessionPin { pinned } => {
-            // pin = 当前会话上的一个普通标签（前端约定，后端零感知）。写走
-            // 通用标签端点：加 `pin` / 删 `pin`，幂等——重复点击不会累积。
-            // 目标状态 → 请求体的映射是纯函数（`pin_tag_ops`），有单测锚定：
-            // 翻反了只会"点了没反应"（幂等 + 回读纠正），现场没有报错。
+            // pin = 当前会话上的一个普通标签（前端约定，后端零感知）。写走通用标签端点：加 / 删 `pin`，幂等 ——
+            // 重复点击不会累积。目标状态 → 请求体是纯函数（`pin_tag_ops`），有单测锚定：翻反了只会"点了没反应"。
             if let (Some(t), Some(session_id)) = (transport.as_ref(), app.session_id()) {
                 let http = t.http.clone();
                 let session_id = session_id.to_owned();
@@ -1254,10 +1248,9 @@ pub(super) fn dispatch_send_message(
     let Some(transport) = transport.filter(|_| {
         app.user_input_ready() && app.subscription_target() == Some(message.session_id.as_str())
     }) else {
-        // A new socket can exist before recovery subscribes to the session.
-        // Keep unsent input in the draft until the event stream is ready.
-        // Gateway connection lost — nothing left the client, so the content
-        // goes back to the composer. 纯本地动作（无 I/O），不必绕后台任务。
+        // A new socket can exist before recovery subscribes to the session; keep unsent input in the draft
+        // until the event stream is ready. Gateway connection lost — the content goes back to the composer
+        // (pure local action, no I/O, so no background task).
         app.restore_failed_send(
             &message.session_id,
             &message.request_id,
@@ -1494,11 +1487,9 @@ fn apply_update_session(app: &mut App, update: SessionUpdate) {
     } = update;
     let on_off = |b: bool| if b { "on" } else { "off" };
 
-    // Optimistic model identity, resolved from the last `/api/models` snapshot
-    // (the panel that produced this switch rendered from it): call name,
-    // provider and display label. When the snapshot does not cover the id
-    // (stale cache), the id itself stands in for the call name — the gateway's
-    // `session_state_changed` right after carries the authoritative values.
+    // Optimistic model identity, resolved from the last `/api/models` snapshot (the panel that produced
+    // this switch rendered from it): call name, provider and display label. When the snapshot does not
+    // cover the id (stale cache), the id stands in for the call name — `session_state_changed` corrects it.
     let model = model_id
         .as_deref()
         .map(|id| match app.model_declaration(id) {

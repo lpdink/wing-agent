@@ -64,17 +64,9 @@ _BUSY_TIMEOUT_MS = 5000
 #: 门面锁按住秒级（进程内所有 DB 访问都会一起排队）。
 DIAGNOSTIC_BUSY_TIMEOUT_MS = 250
 
-#: 空间回收（``Database.reclaim_free_pages``）的两个阈值——约束的是**可回收量**，
-#: 不是停顿时长。
-#: 占比 25%：达不到时文件 ≤ 1.33× 数据大小，不值得动一次 VACUUM；
-#: 字节 64 MiB：收益太小就不值得付一次整库重写。常态（没有大批量 DELETE / DROP）
-#: 下两条都不命中，巡检成本就只是三条只读 PRAGMA。
-#: 代价（**不由这两个阈值收敛**，由调用方判断什么时候付）：
-#:   - VACUUM 是整库重写，耗时随**活数据量**线性增长（几十 MiB 约 1 s，几百 MB 可达
-#:     数秒）——live 很大而 freelist 也过门槛时就是数秒；
-#:   - 那几秒里 ``Database._lock`` 被占着，门面里的其他访问全部排队（见
-#:     ``Database.reclaim_free_pages`` 的边界说明）；
-#:   - 需要 ≈ 活数据大小的临时空间；磁盘满就失败——一行 WARNING，不降级、不改阈值。
+#: 空间回收（``Database.reclaim_free_pages``）的两个阈值——约束的是**可回收量**而不是停顿时长：占比 25%
+#: （否则文件 ≤ 1.33× 数据大小）、字节 64 MiB；常态下都不命中，巡检只是三条只读 PRAGMA。代价不由阈值收敛：
+#: VACUUM 整库重写，耗时随活数据量线性（几十 MiB ~1 s、几百 MB 数秒），期间 ``_lock`` 被占着且需同量临时空间。
 RECLAIM_MIN_FREE_RATIO = 0.25
 RECLAIM_MIN_FREE_BYTES = 64 << 20
 
@@ -285,12 +277,9 @@ class Database:
                 continue
             conn.execute("BEGIN")
             try:
-                # 版本判定必须在事务内重读：并发首开时另一个进程可能刚把这一版迁完
-                # 并提交，此刻本次事务的快照仍是旧的——照旧跑 DDL 会撞
-                # "table … already exists"（不是锁类错误，一次就把库判死）。重读即
-                # 跳过；快照若真的过期，SQLite 拒绝在过期快照上写（database is
-                # locked），落进外层重试。重读同样要复核「版本过新」：外层那次读
-                # 也可能是过期快照（更新的代码刚迁完 v2），放过去就等于用旧 schema 写。
+                # 版本判定必须在事务内重读：并发首开时另一进程可能刚迁完并提交，此刻快照仍是旧的——照旧跑 DDL
+                # 会撞 "table … already exists"（一次就把库判死）。重读还要复核「版本过新」：外层那次读也可能
+                # 是过期快照（更新的代码刚迁完 v2），放过去就等于用旧 schema 写。
                 observed = _user_version(conn)
                 if observed > SCHEMA_VERSION:
                     raise SchemaVersionTooNew(

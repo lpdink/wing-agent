@@ -46,10 +46,9 @@ pub async fn run_reload(json: bool) -> ExitCode {
 }
 
 async fn reload_inner() -> Result<ReloadResponse> {
-    // `ensure_gateway` starts a gateway when none is running — and a fresh
-    // process read the config at boot, so the per-item receipt below describes
-    // a pipeline that had nothing to re-read. Say that on stderr instead of
-    // letting the receipt imply a live config change.
+    // `ensure_gateway` starts a gateway when none is running — and a fresh process read the config at boot,
+    // so the per-item receipt below describes a pipeline that had nothing to re-read. Say that on stderr
+    // instead of letting the receipt imply a live config change.
     let was_running = gateway_responding().await;
     let (host, port) = common::ensure_gateway().await?;
     if !was_running {

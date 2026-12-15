@@ -333,13 +333,9 @@ async def test_compact_failure_leaves_no_trace(probe: Probe) -> None:
     assert [event["type"] for event in recovered.events()] == ["compact_done"]
 
 
-# ===================================================================
 # 手动压缩的准入 / 互斥 / 可中断（会话级独占操作）
-# ===================================================================
-#
-# 判据（`agent/core.py::WingAgent.compact` + `agent/inbox.py` 的取出口闸门）：
-# 非 idle / 有排队输入 / 已有压缩在飞一律 409 拒绝；压缩期间到达的消息留在 inbox，
-# 压缩结束才开始处理；interrupt 取消在飞压缩且链零变更。
+# 判据（`agent/core.py::WingAgent.compact` + `agent/inbox.py` 的取出口闸门）：非 idle / 有排队输入 / 已有压缩在飞
+# 一律 409 拒绝；压缩期间到达的消息留在 inbox，压缩结束才开始处理；interrupt 取消在飞压缩且链零变更。
 
 BUSY_MODEL = "probe/compact-busy"
 REWIND_MODEL = "probe/compact-rewind-gate"

@@ -648,9 +648,8 @@ pub enum WingEvent {
     },
 
     // ---- aside (`/btw`) ----
-    //
-    // 四个事件都 `persist=False`：只广播、永不重放（不进 history / `get_active_events`），
-    // 客户端按自己发起的 `request_id` 认领。`aside_started` 不带用户原文（隐私面）。
+    // 四个事件都 `persist=False`：只广播、永不重放（不进 history / `get_active_events`），客户端按自己发起
+    // 的 `request_id` 认领。`aside_started` 不带用户原文（隐私面）。
     /// 旁路调用被受理：其它订阅者据此知道「有个旁路在跑」。
     #[serde(rename = "aside_started")]
     AsideStarted {
@@ -1735,11 +1734,8 @@ mod tests {
     }
 
     // ── Wire frames after null/storage-field stripping (lean-event-log) ──
-    //
-    // The backend `wire_dump` strips storage-only fields (role / parent_uuid /
-    // unzip_last_uuid / target / persist) and every null-valued field. These
-    // lock that the Rust mirror still parses such frames — missing `Option<T>`
-    // fields fall back to None, and SyncSession's replay materials default.
+    // The backend `wire_dump` strips storage-only fields (role / parent_uuid / unzip_last_uuid / target /
+    // persist) and every null-valued field; these lock that the Rust mirror still parses such frames.
 
     #[test]
     fn deserialize_stripped_text_frame() {
@@ -1820,11 +1816,9 @@ mod tests {
 
     #[test]
     fn deserialize_sync_session_with_all_replay_materials_defaulted() {
-        // The replay materials are optional within one version: a frame
-        // carrying only committed messages (nothing in flight, nothing
-        // anchored) parses and degrades to "replay committed only". `status`
-        // and `pending_user_messages` are not part of that tolerance — both are
-        // required (see `sync_session_status_is_required_and_strict`).
+        // The replay materials are optional within one version: a frame carrying only committed messages parses
+        // and degrades to "replay committed only". `status` and `pending_user_messages` are not part of that
+        // tolerance — both are required (see `sync_session_status_is_required_and_strict`).
         let json = r#"{
             "type": "sync_session",
             "session_id": "s1",
@@ -1860,10 +1854,9 @@ mod tests {
 
     #[test]
     fn sync_session_reports_its_own_session_id() {
-        // `SyncSession` carries `session_id` as a **named** field: serde's
-        // flatten only sees the leftover keys, so the flattened meta never
-        // holds this id. `session_id()` must read the named field — frontends
-        // route the replay snapshot by it (wing acp's `SessionHub::dispatch`).
+        // `SyncSession` carries `session_id` as a **named** field: serde's flatten only sees the leftover keys,
+        // so the flattened meta never holds this id. `session_id()` must read the named field — frontends route
+        // the replay snapshot by it (wing acp's `SessionHub::dispatch`).
         let json = r#"{
             "type": "sync_session",
             "session_id": "s1",
@@ -1936,10 +1929,9 @@ mod tests {
 
     #[test]
     fn sync_session_status_is_required_and_strict() {
-        // The snapshot must *state* the turn state: a payload without the field,
-        // or with a value this build does not know, is a protocol error (CLI and
-        // gateway ship as one version) — it must not silently decode to "idle",
-        // which is exactly the inference this field exists to remove.
+        // The snapshot must *state* the turn state: a payload without the field, or with a value this build
+        // does not know, is a protocol error (CLI and gateway ship as one version) — it must not silently
+        // decode to "idle", which is exactly the inference this field exists to remove.
         let missing = r#"{
             "type": "sync_session",
             "session_id": "s1",

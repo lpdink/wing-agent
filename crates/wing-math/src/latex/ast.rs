@@ -1,3 +1,4 @@
+// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // ---------------------------------------------------------------------------
 // 来源（vendored，逐字内联）
 //   crate   : rust-latex-parser 0.1.0 — MIT, Copyright (c) 2026 William-Selna

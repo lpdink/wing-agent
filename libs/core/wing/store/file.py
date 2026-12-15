@@ -455,36 +455,15 @@ class FileSessionStore(SessionStore):
     def __init__(self, root: Path | str) -> None:
         self._root = Path(root)
         self._history_tails = _HistoryTails()
-        # 批量索引窗口（`index_batch`）：非 None 时索引操作按序攒在这里
-        # （``(kind, id, entry)``，kind ∈ {"upsert", "remove"}），窗口结束按序重放。
-        # **必须有序**：同一个 id 在窗口内可能 archive → unarchive → archive，
-        # 集合式合并（去重 + 删除优先）会丢掉「最后一次操作」或留下重复条目。
+        # 批量索引窗口（`index_batch`）：非 None 时索引操作按序攒在这里（``(kind, id, entry)``，kind ∈
+        # {"upsert", "remove"}），窗口结束按序重放。**必须有序**：同一个 id 在窗口内可能 archive → unarchive → archive，
+        # 集合式合并会丢掉「最后一次操作」或留下重复条目。
         self._deferred_index: list[tuple[str, str, ArchivedSession | None]] | None = (
             None
         )
-        # 两把锁，锁序固定：`_file_lock` → `_archive_lock`（只有 `unarchive` 同时
-        # 持有两把，没有反向路径，无环）。
-        #
-        # `_file_lock` = **会话目录写者互斥**（写 vs 写、写 vs rename）：worker 线程
-        # 的 `write_file`（复核目录存在 → 扫描 → 写盘）与 loop 线程的 `archive` /
-        # `unarchive`（全部检查 → rename）互斥。挡的是同名上传互相覆盖，以及 rename
-        # 之后 `atomic_write_bytes` 的 `mkdir(parents=True)` 把 live 目录重建出来
-        # （live + `.archive` 双存在，issue #338）。`write_file` 不建目录：目录不在
-        # 抛 `SessionDirMissing`（创建是 `create_session` 的事）。作用域 = 同一进程、
-        # 同一个 store 实例（没有跨进程文件锁）；`write_media` 在 loop 线程上同步跑
-        # （与 archive 同线程），不需要它。
-        #
-        # `_archive_lock` = **归档区 history 形态互斥**：`compress_archived` 的
-        # `os.replace(tmp, gz)` + 删 plain（微秒级）与 `_heal_dual_form` 的删 plain
-        # 在锁内，`unarchive` 的解压 + rename 整段也在锁内。挡的是两种静默丢数据：
-        # ①压缩 install 后未删 plain 时 unarchive 删掉新 `.gz`，压缩再删 plain →
-        # 两份都没了；②unarchive 解压后未 rename 时压缩又把 plain 压成 `.gz` →
-        # live 只剩 `.gz`。
-        #
-        # 压缩的写 tmp + 全量解压校验在锁外：事件循环上的 `unarchive` 等
-        # `_archive_lock` 只等微秒级 install，与 history 大小无关；最多是压缩的
-        # worker 线程等一次 `unarchive` 的解压。`unarchive` 等 `_file_lock` 只等另一个
-        # 会话目录写者（write_file / archive），也不等压缩。
+        # 两把锁，锁序固定 `_file_lock` → `_archive_lock`（只有 `unarchive` 同时持两把，无反向路径）。压缩的 tmp 写与
+        # 解压校验都在锁外，故 unarchive 只等微秒级 install。`_file_lock` = 会话目录写者互斥（写 vs 写、写 vs rename，
+        # issue #338）；`_archive_lock` = 归档区 history 形态互斥（compress_archived / _heal_dual_form / unarchive）。
         self._file_lock = threading.Lock()
         self._archive_lock = threading.Lock()
         # metadata 解析缓存（见 _load_metadata_at）：`会话目录 → (mtime_ns, size,
@@ -749,10 +728,8 @@ class FileSessionStore(SessionStore):
         directory = self._session_dir(session_id) / self._FILES_DIR
         with self._file_lock:
             if not self._session_dir(session_id).is_dir():
-                # 目录在「解析 → 上锁」之间被归档 rename 走了（worker 线程与 loop
-                # 线程的并发窗口，见 archive / unarchive 的锁）。目录的创建是
-                # create_session 的职责：这里不建目录、不写字节。
-                # 专用异常（而非裸 LookupError / FileNotFoundError）：调用方能把
+                # 目录在「解析 → 上锁」之间被归档 rename 走了（worker 线程与 loop 线程的并发窗口，见 archive / unarchive 的锁）。
+                # 目录的创建是 create_session 的职责：这里不建目录、不写字节。专用异常（而非裸 LookupError）：调用方能把
                 # 「目录没了」与实现内部的 KeyError 分开，路由按 LookupError 折 404。
                 raise SessionDirMissing(f"session not found: {session_id!r}")
             candidate = safe
@@ -1063,13 +1040,9 @@ class FileSessionStore(SessionStore):
             raise HistoryWriteUncertain("history requires tail recovery before archive")
         target = self._archive_root() / safe_id
         with self._file_lock:
-            # 锁内 = 全部检查 + 动作：锁外的 ``is_dir()`` / ``exists()`` 会被并发
-            # 的 ``write_file``（worker 线程）穿过——复核之后目录又没了 / 又回来了。
-            # 与 write_file 同一把锁还保证在途的会话目录写要么整体先发生（字节随
-            # 目录一起进归档区），要么在锁内看见「目录已不在」而失败。
-            # 目录不在仍抛 FileNotFoundError（基类契约）：走到这里的调用方已经解析
-            # 过存在性，这是逻辑错误的防御，不参与 404 折算（与 write_file 的
-            # SessionDirMissing 不同——那条是并发窗口里的正常结局）。
+            # 锁内 = 全部检查 + 动作：锁外的 ``is_dir()`` / ``exists()`` 会被并发的 ``write_file``（worker 线程）穿过。
+            # 同一把锁还保证在途的会话目录写要么整体先发生，要么在锁内看见「目录已不在」而失败。目录不在仍抛
+            # FileNotFoundError（基类契约）：这是逻辑错误的防御，不参与 404 折算（SessionDirMissing 那条才是正常结局）。
             if not live.is_dir():
                 raise FileNotFoundError(f"session dir not found: {live}")
             if target.exists():

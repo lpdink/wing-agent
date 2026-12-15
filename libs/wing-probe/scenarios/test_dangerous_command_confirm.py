@@ -108,9 +108,8 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
     probe.files.assert_content(APPROVED_FILE, equals="approved")
 
     # ── 归属与落盘：两条 ask 各归各的调用，链上配对完整 ──
-    # 每条 ask 轮次落**两条不同类型**的记录：`ask`（提问）+ `ask_settled`
-    # （answered，带答复原文）。结算复用同一个 tool_call_id（Bash 确认的重问也是），
-    # 所以这里按链序成对核对。
+    # 每条 ask 轮次落**两条不同类型**的记录：`ask`（提问）+ `ask_settled`（answered，带答复原文）。结算复用同一个
+    # tool_call_id，所以这里按链序成对核对。
     live_asks = session.watch.events(type="ask")
     assert [event.data["tool_call_id"] for event in live_asks] == [
         first_call_id,

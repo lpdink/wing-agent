@@ -61,10 +61,9 @@ fn test_non_wheel_mouse_events_are_ignored() {
     app.chat.scroll_offset = 50;
     app.chat.scroll_up(0); // leave the bottom without moving the offset
 
-    // No frame has been drawn, so the chat band has no geometry yet: press
-    // / drag / release cannot start a selection (they only ever do inside
-    // the band — see the text-selection tests) and hover / horizontal
-    // wheel are never a chat gesture at all.
+    // No frame has been drawn, so the chat band has no geometry yet: press / drag / release cannot start
+    // a selection (they only ever do inside the band) and hover / horizontal wheel are never a chat
+    // gesture at all.
     for kind in [
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
         crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),

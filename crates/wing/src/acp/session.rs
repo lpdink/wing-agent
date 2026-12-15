@@ -598,12 +598,9 @@ impl SessionHub {
         if !self.is_current_entry(session_id, &entry) {
             return Err(HubError::UnknownSession(session_id.to_string()));
         }
-        // 拿到 gate 之后、arm 之前检查：WS 事件流是否已经死了。
-        //
-        // 这一步专门收「同会话排队中的 prompt」——`fail_in_flight` 只收得掉已经 armed
-        // 的条目，排队者会在前一轮还回 gate 之后重新 arm：此时泵还没退出、出站队列
-        // 还在，send 会成功，于是它永远等不到事件（客户端只看到连接消失）。粘性标记
-        // 让这种 turn 根本不会被 arm。
+        // 拿到 gate 之后、arm 之前检查 WS 事件流是否已经死了：专门收「同会话排队中的 prompt」——
+        // `fail_in_flight` 只收得掉已 armed 的条目，排队者会在前一轮还回 gate 后重新 arm（泵还没退出、
+        // send 会成功 → 永远等不到事件）。粘性标记让这种 turn 根本不会被 arm。
         if self.stream_dead.load(Ordering::SeqCst) {
             return Err(HubError::Disconnected);
         }
@@ -722,18 +719,16 @@ impl SessionHub {
         }
         let (entry, created) = self.entry_or_register(session_id);
         let gate = Arc::clone(&entry.gate).lock_owned().await;
-        // 拿到 gate 之后再查一次（与 `begin_turn` 同款）：排队期间会话可能被 close 回收 /
-        // 决定回收（拒绝：挂载一个正在关闭的条目会以「快照超时」收场，且回滚判据
-        // `created == false` 会跳过 unsubscribe，把会话钉在网关内存里）。这里不回滚也不需要：
-        // 新建条目不可能被拒（`closing` 只有并发 `close_session` 能置，而它必然 `remove_entry`）。
+        // 拿到 gate 之后再查一次（与 `begin_turn` 同款）：排队期间会话可能被 close 回收/决定回收（拒绝：
+        // 挂载正在关闭的条目会以「快照超时」收场，且回滚判据 `created == false` 会跳过 unsubscribe，把会话
+        // 钉在网关内存里）。新建条目不可能被拒，故这里不需要回滚。
         if !self.is_current_entry(session_id, &entry) {
             return Err(HubError::UnknownSession(session_id.to_string()));
         }
         // 再查一次事件流（与 `begin_turn` 同款）：排队期间泵可能已经退出。
         if self.stream_dead.load(Ordering::SeqCst) {
-            // 本次新建的条目连同卡片记忆一起回滚：死流上不留「在表但
-            // 无人投递」的半截会话。只回收新建条目——既有条目是别的挂载/轮次正在用
-            // 的（与订阅失败的回滚同判据，见 [`SessionHub::attach_and_subscribe`]）。
+            // 本次新建的条目连同卡片记忆一起回滚：死流上不留「在表但无人投递」的半截会话；只回收新建条目
+            // （既有条目是别的挂载/轮次正在用的，判据同 [`SessionHub::attach_and_subscribe`]）。
             // 本路径还没 subscribe，无需撤销网关侧订阅。
             if created {
                 self.remove_entry(session_id);
@@ -781,11 +776,9 @@ impl SessionHub {
                 // 先落「正在关闭」标记（`accepts_new_work` 据此拒绝**之后**拿到 gate 的
                 // 排队者）：回收决定必须早于有界等待，否则「排队者先得 gate」的排序会漏。
                 entry.mark_closing();
-                // （本函数若在中途被 drop——只会发生在进程收尾——条目会带着 `closing`
-                // 留在表里恒拒新工作；后续收尾路径本来就不再服务任何新 prompt。）
-                // ACP：close 必须先当作 `session/cancel` 处理，让**在途轮次**有机会以
-                // `cancelled` 收口（而不是被我们抽掉通道、以内部错误收场）。挂载窗口
-                // 没有后端轮次——不发 interrupt，但仍要等它收口。
+                // ACP：close 必须先当作 `session/cancel` 处理，让**在途轮次**以 `cancelled` 收口（而不是被抽掉
+                // 通道、以内部错误收场）；挂载窗口没有后端轮次——不发 interrupt，但仍要等它收口。
+                // （中途被 drop 只会发生在进程收尾：条目带着 `closing` 留表，此后本就不再服务新 prompt。）
                 if entry.has_turn_in_flight() {
                     self.request_cancel(session_id);
                 }
@@ -1077,12 +1070,9 @@ async fn pump(
         }
     }
     if let Some(hub) = hub.upgrade() {
-        // 收尾四步（顺序是语义的一部分，见 DRAIN_GRACE 与 stream_dead）：
-        // 0. 置「事件流已死」（粘性）：此后新 turn 一律立刻失败，不再 arm；
-        //    在途 ask 的等待也随之醒来（见 [`SessionHub::stream_dead`]）；
-        // 1. 让在途 prompt 立刻失败（接收端关闭）；
-        // 2. 等它们把 JSON-RPC error 交给出站队列（有界）；
-        // 3. 等客户端关连接（有界），再广播 closed 让前台 future 退出（退出码 1）。
+        // 收尾四步，顺序是语义的一部分（见 DRAIN_GRACE 与 stream_dead）：0. 置「事件流已死」（粘性，
+        // 新 turn 立刻失败、在途 ask 醒来）；1. 让在途 prompt 立刻失败（接收端关闭）；2. 等它们把
+        // JSON-RPC error 交给出站队列（有界）；3. 等客户端关连接（有界），再广播 closed 退出。
         hub.mark_stream_dead();
         hub.fail_in_flight();
         if !hub.drain_pending_replies(DRAIN_GRACE).await {

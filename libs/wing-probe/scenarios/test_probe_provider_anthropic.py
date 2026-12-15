@@ -388,10 +388,8 @@ async def test_truncated_tool_stream_retries_and_runs_the_call(probe: Probe) -> 
     session.watch.assert_never("error")
     probe.files.assert_missing("bad.txt")
     probe.files.assert_content("good.txt", equals="ok")
-    # Anthropic 契约：流没有 message_stop ⇒ 不产出权威块数组（不猜"已生成的内容"），
-    # 整轮判无效 → 续跑请求的上下文与首轮**完全一致**（截断内容一个字都不提交）。
-    # 这与 OpenAI 路径不同（那边流尾无条件产出块数组、content 会提交），是协议的
-    # 显式取舍：没有终结信号时宁可重来。
+    # Anthropic 契约：流没有 message_stop ⇒ 不产出权威块数组（不猜"已生成的内容"），整轮判无效 → 续跑请求的上下文
+    # 与首轮**完全一致**。这与 OpenAI 路径不同（那边流尾无条件产出块数组），是协议的显式取舍：没有终结信号时宁可重来。
     retry = probe.context(TRUNCATED_MODEL, 1)
     assert retry.role_sequence() == ["user"], retry.describe()
     assert (

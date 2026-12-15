@@ -52,11 +52,8 @@ class EventTarget(BaseModel):
 # ============================================================
 
 
-# Session 运行时状态（后端为唯一事实源）：
-#   inactive — 在磁盘、未被 resume 进内存
-#   idle     — 已 resume、agent 空闲
-#   working  — agent 正在处理 turn
-#   waiting  — 有工具阻塞在 feedback waiter，等待用户反馈
+# Session 运行时状态（后端为唯一事实源）：inactive（在磁盘、未 resume）/ idle（已 resume、空闲）/
+# working（正在处理 turn）/ waiting（有工具阻塞在 feedback waiter，等待用户反馈）。
 SessionStatus = Literal["inactive", "idle", "working", "waiting"]
 
 #: 「还会再产生轮次」的状态（``idle`` 已收口、``inactive`` 不在内存）。

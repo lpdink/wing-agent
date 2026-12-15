@@ -428,10 +428,8 @@ class TestPlanRequestMedia:
         assert all(not p.kept for p in plans)
 
     def test_two_rules_take_more_aggressive(self):
-        # 计数规则：10 > max_images=8，count_quantum=2 → excess=2 → 丢 2。
-        # 字节规则：10×100B → encoded 136B 各，总 1360 > 1000 → excess=360 →
-        # target=ceil(360/100)*100=400 → 累加 136×3=408 ≥ 400 → 丢 3。
-        # 取更激进者 → 丢 3 张。
+        # 计数规则：10 > max_images=8，count_quantum=2 → excess=2 → 丢 2。字节规则：10×100B → encoded 136B 各，
+        # 总 1360 > 1000 → excess=360 → target=400 → 累加 136×3=408 ≥ 400 → 丢 3。取更激进者 → 丢 3 张。
         policy = MediaPolicy(
             max_images=8,
             count_quantum=2,

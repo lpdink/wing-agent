@@ -52,10 +52,9 @@ fn event_stream_forwards_mouse_paste_focus_resize_and_tick() {
 
     wing::tui::stdin_proxy::install().expect("install stdin proxy");
 
-    // crossterm 的 resize 尺寸取自 **/dev/tty**（不是 fd 0）：不接管会话就取不到我们设的
-    // winsize（会落到 tput 回退——CI 上 TERM 未设时直接报错，把事件任务打断）。这里把
-    // 内层 pty 变成本会话的控制终端，让 /dev/tty 指向它；ctty 挂断会 SIGHUP 本进程，先忽略。
-    // （本文件只有这一个测试，进程级副作用不出这个测试二进制。）
+    // crossterm 的 resize 尺寸取自 **/dev/tty**（不是 fd 0）：不接管会话就取不到我们设的 winsize（会落到 tput
+    // 回退——CI 上 TERM 未设时直接报错，把事件任务打断）。这里把内层 pty 变成本会话的控制终端，让 /dev/tty
+    // 指向它；ctty 挂断会 SIGHUP 本进程，先忽略。
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
         assert!(

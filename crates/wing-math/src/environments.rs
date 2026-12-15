@@ -277,10 +277,9 @@ fn build_grid(
         row_blocks.push(row_block.ok_or(Reject::Empty)?);
     }
 
-    // 5. 竖向堆叠（不留空行）。每个行块在步骤 4 里已被补到网格宽度（单元格补齐 +
-    //    列间距），所以 `above` 只做纯粹的上下拼接；宽度不足时它会自行右补空格。
-    // 网格基线取**首行**的基线：`aligned` 这类环境在正文里是按第一行对齐的，
-    // 这样 `f(x) = \begin{aligned}…` 的前缀会落在第一行而不是中间
+    // 5. 竖向堆叠（不留空行）：行块在步骤 4 已被补到网格宽度，`above` 只做纯拼接（宽度不足时自行右补）。
+    // 网格基线取**首行**的基线——`aligned` 这类环境按第一行对齐，`f(x) = \begin{aligned}…`
+    // 的前缀因此落在第一行而不是中间。
     let baseline = row_blocks[0].baseline();
     let mut iter = row_blocks.into_iter();
     let mut grid = iter.next().ok_or(Reject::Empty)?;

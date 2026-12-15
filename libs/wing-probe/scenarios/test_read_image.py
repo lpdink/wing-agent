@@ -53,9 +53,7 @@ TEXT_SPEC: dict[str, Any] = {
 }
 
 # ── 协议常量（frozen strings；见 wing/media/ 与 wing/provider/media.py） ──
-#
-# 这里按**字面量**断言：AST 门禁（`wing_probe/guard.py`）禁止 probe 侧
-# `import wing`，实现常量不可导入——本文件是外部实现，字面量即线上的事实。
+# 这里按**字面量**断言：AST 门禁（`wing_probe/guard.py`）禁止 probe 侧 `import wing`，实现常量不可导入。
 # 每条与实现逐字节相同；任何漂移（含单字符）都会让本文件变红。
 
 PLACEHOLDER_NO_VISION = "(image omitted: this model does not accept image input)"
@@ -983,10 +981,8 @@ async def test_default_max_bytes_refuses_read_without_writing(probe: Probe) -> N
     session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
     await session.send("look")
 
-    # ① 事件：读时拒绝（tool_success=false、无引用），文案点名实际大小 / 默认上限 /
-    #    配置键——两个大小字符串必须可区分（5.0 MB vs 4.5 MB）。先于轮次结束断言：
-    #    「默认值被放宽」这类变异会以"工具成功"的形态在这里直接变红，而不是绕到
-    #    请求体超限的次生错误上。
+    # ① 事件：读时拒绝（tool_success=false、无引用），文案点名实际大小 / 默认上限 / 配置键——两个大小字符串必须可
+    #    区分（5.0 MB vs 4.5 MB）。先于轮次结束断言：「默认值被放宽」这类变异会直接在这里变红。
     call_event = await session.watch.expect(
         "tool_call_result", where={"tool_name": "ReadImage"}, within=30
     )

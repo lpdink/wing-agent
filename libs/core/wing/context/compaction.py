@@ -514,11 +514,9 @@ class Compactor:
             + instruction_block
             + self._COMPACT_PROMPT_FORMAT
         )
-        # 压缩请求纯文本：剥离消息里的媒体引用（浅拷贝，原链消息零改动——
-        # model_copy 不写 uuid/parent_uuid，也不携带 media 字节）。摘要目标是
-        # 文本，连占位都不需要；图片引用留在原消息里，会话继续可用。
-        # 纯图消息（content 为空、内容全在 media）不能以空 content 出现在请求里
-        # （部分 OpenAI 兼容网关直接 400）——换成短标记（见 `_for_summary`）。
+        # 压缩请求纯文本：剥离消息里的媒体引用（浅拷贝，原链消息零改动——model_copy 不写 uuid/parent_uuid，
+        # 也不携带 media 字节）。纯图消息（content 为空）不能以空 content 出现在请求里（部分 OpenAI 兼容网关
+        # 直接 400）——换成短标记（见 `_for_summary`）。
         request_messages = [_for_summary(m) for m in full_messages]
         messages = request_messages + [Message(role="user", content=prompt)]
 

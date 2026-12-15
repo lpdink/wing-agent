@@ -628,10 +628,9 @@ fn replay(chat: &mut ChatView, payload: &Payload) -> Phases {
     );
     let uncommitted = t.elapsed();
 
-    // 4. Unfinished tool calls, through what the live `ToolCallStream` branch
-    //    does for each entry (`projection.rs:188-218`): settle the active
-    //    thinking block, append to an existing cell, else start a streaming
-    //    one. `is_final` is never set on this path — the args are partial.
+    // 4. Unfinished tool calls, through what the live `ToolCallStream` branch does for each entry
+    //    (`projection.rs:188-218`): settle the active thinking block, append to an existing cell,
+    //    else start a streaming one. `is_final` is never set here — the args are partial.
     let t = Instant::now();
     for tool in &payload.uncommitted_tools {
         chat.finish_active_thinking(Instant::now());
@@ -655,11 +654,9 @@ fn replay(chat: &mut ChatView, payload: &Payload) -> Phases {
     let _ = replay_events(chat, &payload.events, &mut ask_anchors);
     let events = t.elapsed();
 
-    // 6. The copy-candidate refresh that closes the production replay
-    //    (`projection.rs:692`): the App stores the result in its popup cache
-    //    (`commands.rs:306-308`), which is a field assignment here — the
-    //    O(cells) scan below is the whole cost. Black-boxed so the optimizer
-    //    cannot drop the work an App would really do.
+    // 6. The copy-candidate refresh that closes the production replay (`projection.rs:692`): the App
+    //    stores the result in its popup cache (`commands.rs:306-308`), a field assignment here — the
+    //    O(cells) scan below is the whole cost. Black-boxed so the optimizer cannot drop the work.
     let t = Instant::now();
     std::hint::black_box(chat.collect_assistant_messages());
     let copies = t.elapsed();
@@ -766,12 +763,9 @@ fn bench_scroll(c: &mut Criterion) {
         let payload = payload(n);
         let mut view = ChatView::new();
         let mut buf = Buffer::empty(band());
-        // The session is already open: replayed and drawn once, so the caches
-        // are the ones a user has after the first frame. Scrolling is what
-        // they repeat from there — the production PageDown entry,
-        // `page_down(chat_height - 2, chat_height)` (`app/modal.rs:447`),
-        // restarted from the top at the bottom edge (Ctrl+Home,
-        // `jump_top`), so one full pass walks the whole session.
+        // The session is already open: replayed and drawn once, so the caches are what a user has after the first frame.
+        // Scrolling repeats the production PageDown entry `page_down(chat_height - 2, chat_height)` (`app/modal.rs:447`),
+        // restarted from the top at the bottom edge (Ctrl+Home / `jump_top`), so one full pass walks the whole session.
         replay(&mut view, &payload);
         draw_frame(&mut view, &mut buf, &palette, &layout);
         let span = view.content_height().max(1);
@@ -865,11 +859,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// One entry point for the whole suite, so the determinism guard runs exactly
 /// once per process (also under a `-- <filter>` run).
 fn benches(c: &mut Criterion) {
-    // Payload identity is a contract: a bench that measured different content
-    // on every run could not be compared against a baseline, and perf-ci
-    // compares two worktrees side by side. Every size is generated twice and
-    // asserted byte-identical, the fill of the last two replay steps is
-    // asserted, and each fingerprint is printed for the sides to compare.
+    // Payload identity is a contract: a bench measuring different content on every run could not be
+    // compared against a baseline, and perf-ci compares two worktrees side by side. Every size is
+    // generated twice and asserted byte-identical; each fingerprint is printed for the sides.
     for n in SIZES {
         let first = payload(n);
         let again = payload(n);
