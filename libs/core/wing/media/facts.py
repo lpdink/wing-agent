@@ -269,16 +269,23 @@ def too_large_message(nbytes: int, max_bytes: int) -> str:
     )
 
 
-def too_long_message(width: int, height: int, max_edge: int) -> str:
-    """「长边超限」的拒绝理由（400 的 ``detail``）——与 :func:`too_large_message` 并排。
+def long_edge_phrase(width: int, height: int, max_edge: int) -> str:
+    """「长边超限」的核心短语——读图与上传两个入口共用**这一份**。
 
-    长边与上限都点名：与读图路径的 ``_too_long_error`` 同一组事实（尺寸 / 配置键），
-    只是上传端没有源文件路径，给不出可照抄的 ``sips`` 命令。
+    两个入口的差别只在前后缀：读图侧（``ReadImage`` 的 ``ToolError``）前面是
+    ``ReadImage: <path>: ``、后面跟可照抄的 ``sips`` 命令；上传侧（400 的 ``detail``）
+    前面是 ``image too large in pixels: ``、没有源文件路径也就给不出命令。核心短语
+    由本函数产出，两侧都调它——同一个拒绝不会退化成两种说法。
     """
     return (
-        f"image too large in pixels: {width}x{height} exceeds the {max_edge} px "
-        f"long-edge limit (config images.max_edge)"
+        f"{width}x{height} exceeds the {max_edge} px long-edge limit "
+        f"(config images.max_edge)"
     )
+
+
+def too_long_message(width: int, height: int, max_edge: int) -> str:
+    """「长边超限」的拒绝理由（400 的 ``detail``）——与 :func:`too_large_message` 并排。"""
+    return f"image too large in pixels: {long_edge_phrase(width, height, max_edge)}"
 
 
 def file_too_large_message(nbytes: int, max_bytes: int) -> str:

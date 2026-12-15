@@ -877,6 +877,10 @@ async def test_images_max_edge_knob_gates_at_the_configured_edge(probe: Probe) -
         f"{IMAGE_EDGE_KNOB + 20}x100 exceeds the {IMAGE_EDGE_KNOB} px long-edge "
         f"limit (config images.max_edge)" in refused["tool_result"]
     ), refused["tool_result"]
+    # 降采样建议跟着生效上限走（min(1568, 300)）：照抄 1568 会产出一张仍然越界的图。
+    assert f"sips -Z {IMAGE_EDGE_KNOB} " in refused["tool_result"], refused[
+        "tool_result"
+    ]
     assert refused["tool_media"] == [], refused
     assert accepted["tool_success"] is True, accepted
     assert accepted["tool_media"] == [at_ref], accepted["tool_media"]

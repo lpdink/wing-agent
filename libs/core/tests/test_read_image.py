@@ -533,6 +533,35 @@ class TestLongEdgeGate:
         assert "100 px" in msg
         assert spy.writes == []
 
+    @pytest.mark.parametrize("max_edge", [100, 1568, 4000])
+    @pytest.mark.asyncio
+    async def test_downscale_hint_never_exceeds_the_effective_limit(
+        self, tmp_path: Path, _isolate_config, max_edge: int
+    ):
+        """建议的降采样目标 = ``min(1568, max_edge)``：照抄命令产出的图不再越界。
+
+        ``images.max_edge`` 可以热调到 1568 以下——那时恒写 1568 会让模型照做后被
+        **二次拒绝**（正是这道闸门要消灭的"确定性失败再来一遍"）。
+        """
+        _isolate_config.images.max_edge = max_edge
+        image = tmp_path / "over.png"
+        write_image(image, png_bytes(max_edge + 1, 3))
+
+        with pytest.raises(ToolError) as ei:
+            await read_image(
+                str(image), ctx=_ctx(vision=True, media=_SpyMedia().access)
+            )
+
+        argv = shlex.split(str(ei.value).split("e.g.:", 1)[1].strip())
+        assert argv == [
+            "sips",
+            "-Z",
+            str(min(1568, max_edge)),
+            str(image),
+            "--out",
+            str(image) + ".small.png",
+        ]
+
 
 ########## 5. 文件 / 格式校验
 
