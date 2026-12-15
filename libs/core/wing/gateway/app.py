@@ -21,6 +21,7 @@ from wing.common.logger import install_loop_exception_logger
 from wing.gateway import metrics as gateway_metrics
 from wing.gateway.auth import AuthMiddleware, LOOPBACK_HOSTS
 from wing.gateway.cors import install_cors
+from wing.gateway.loop_watchdog import LoopWatchdog
 from wing.gateway.openapi import OPENAPI_METADATA
 from wing.gateway.protocol import error_response
 from wing.gateway.routes import register_routes
@@ -93,6 +94,7 @@ def create_app(server: GatewayServer) -> FastAPI:
 
     terminals = TerminalService()
     loop_lag_sampler = gateway_metrics.LoopLagSampler()
+    watchdog = LoopWatchdog()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
@@ -104,12 +106,14 @@ def create_app(server: GatewayServer) -> FastAPI:
         install_loop_exception_logger()
         server.start_background()
         loop_lag_sampler.start()
+        await watchdog.start()
         try:
             await server.start_fleet()
             yield
         finally:
             await server.fleet.stop()
             await loop_lag_sampler.stop()
+            await watchdog.stop()
             await terminals.shutdown()
             # 在场会话的用量账本先落盘（回合收尾之外的兜底：回合进行中进程
             # 退出也不丢最后一次累计）；setup mode 下没有会话（runtime 是替身）。
