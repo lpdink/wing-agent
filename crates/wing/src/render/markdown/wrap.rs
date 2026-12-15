@@ -189,6 +189,9 @@ fn wrap_prose_line(line: &MarkdownLine, width: usize) -> Vec<MarkdownLine> {
 
 /// Compute the byte ranges of each wrapped line of `flat`.
 ///
+/// The half-open ranges are ordered and non-overlapping, with endpoints on
+/// UTF-8 character boundaries. Gaps between ranges are allowed.
+///
 /// Splits `flat` into atomic chunks at every UAX #14 break opportunity, then
 /// greedily fills lines to `width`. A chunk wider than the whole line (e.g. a
 /// long unbreakable URL) is hard-broken by display width.
