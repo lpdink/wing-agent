@@ -208,6 +208,39 @@ class TestWouldCloseCycle:
         assert not store.would_close_cycle(source="other", target="child")
         assert not store.would_close_cycle(source="other", target="grand")
 
+    def test_query_work_stays_bounded_with_unrelated_edges(
+        self, store: WakeStore
+    ) -> None:
+        _insert(store)
+        _insert(store, source_session_id="parent", target_session_id="grand")
+        connection = store.database()._conn
+        assert connection is not None
+
+        def query_steps() -> int:
+            steps = 0
+
+            def count_step() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            connection.set_progress_handler(count_step, 1)
+            try:
+                assert not store.would_close_cycle(source="other", target="child")
+            finally:
+                connection.set_progress_handler(None, 0)
+            return steps
+
+        before = query_steps()
+        for index in range(1_000):
+            _insert(
+                store,
+                source_session_id=f"unrelated-{index}",
+                target_session_id="unrelated-parent",
+            )
+
+        assert 0 < query_steps() <= 4 * before
+
 
 class TestMutations:
     def test_record_fire_increments_and_reschedules(self, store: WakeStore) -> None:
