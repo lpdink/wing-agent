@@ -100,13 +100,12 @@ def origin_allowed(
     **rule 4 与 HTTP 面故意不同**：``install_cors`` 的 loopback 放通是**有条件**的
     （``allow_origin_regex=LOOPBACK_ORIGIN_REGEX if bound_loopback else None``——绑
     ``0.0.0.0`` 时 HTTP 面不对 loopback 来源回声）；这里**不接** ``bound_loopback``，
-    rule 4 无条件放，与抽出前 ``terminal/routes.py`` 的 ``_allowed_origin`` 逐字一致。
-    这不是「保留旧行为」那么被动：三处 WS 端点共用这一个函数，就得是同一个判决——
-    ``/ws`` 此前没有判据，这里取与 ``/ws/term`` 一致的无条件 loopback（否则本机页面
-    开得了终端却开不了 ``/ws``）；要收的话是三处一起收，且得连 HTTP 面的
-    ``bound_loopback`` 姿态一起谈（CORS 的另一篇议题）。
-    ``tests/test_gateway_ws_origin.py`` 里 ``host="0.0.0.0"`` 那条用例把「HTTP 关 /
-    WS 开」写成了断言。
+    rule 4 无条件放。理由不是「保住旧行为」：三处 WS 端点共用这一个函数，就得是同一个
+    判决——``/ws`` 此前没有判据，这里取与 ``/ws/term`` 一致的无条件 loopback（否则
+    本机页面开得了终端却开不了 ``/ws``），而 ``/ws/term`` 在抽出来之前本来就是无条件
+    放。要收的话是三处一起收，且得连 HTTP 面的 ``bound_loopback`` 姿态一起谈（CORS 的
+    另一篇议题）；``tests/test_gateway_ws_origin.py`` 里 ``host="0.0.0.0"`` 那条用例把
+    「HTTP 关 / WS 开」写成了断言。
 
     这不是 DNS-rebinding 防御：rebinding 页面发的 ``Origin`` 与 ``Host`` 配对一致，
     rule 5 分辨不出来。终端 / 工具权限来自网关鉴权或部署边缘的访问控制，从不来自
