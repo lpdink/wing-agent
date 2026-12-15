@@ -17,6 +17,11 @@ class GatewayClient:
 
     工具注册端点（/api/tools/register）由 ToolHost 内部处理，不在此暴露。
 
+    **超时**：所有出网口默认沿用 client 级的 60 s 预算（`httpx.AsyncClient(timeout=60.0)`
+    的四个阶段）；唯一的例外是 `compact_session`，它自带 1300 s（`COMPACT_TIMEOUT`）。
+    超时由 httpx 抛出 `httpx.ReadTimeout`——此时「对端是否已经执行」是未知的，
+    `send_message` 这类非幂等写入要不要重试由调用方判断（本客户端自身不重试）。
+
     Usage:
         client = GatewayClient("http://127.0.0.1:32523", api_key="secret")
         session = await client.create_session(workspace="/path")
@@ -100,8 +105,15 @@ class GatewayClient:
         content: str,
         tool_call_id: str | None = None,
     ) -> dict:
+        """向 session 投递一条消息。
+
+        ``tool_call_id`` 是「与某个 Ask 等待项配对的定向答复」：不答复请传 ``None``
+        （字段整个不发）。显式给出的 ``""`` 会**原样**发给服务端，由服务端判「没有这个
+        等待项」并拒绝（400 —— 调用方看到的是 ``httpx.HTTPStatusError``）——客户端不改写
+        调用方给出的值。
+        """
         body: dict[str, Any] = {"session_id": session_id, "content": content}
-        if tool_call_id:
+        if tool_call_id is not None:
             body["tool_call_id"] = tool_call_id
         return await self._post("/api/session/send", body)
 
@@ -201,7 +213,12 @@ class GatewayClient:
         timeout: float | None = None,
     ) -> dict:
         resp = await self._client.post(
-            path, json=body, headers=headers, timeout=timeout
+            path,
+            json=body,
+            headers=headers,
+            # 缺省交回 client 级预算（60 s）：显式传 `None` 给 httpx 不是「用默认」
+            # 而是「关掉全部超时」，写入口曾因此没有任何上限。
+            timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
         )
         resp.raise_for_status()
         return resp.json()
