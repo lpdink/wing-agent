@@ -18,8 +18,11 @@ from .transport import LOOPBACK, Tunnel, TunnelFactory, open_ssh_tunnel
 
 _INITIAL_BACKOFF = 1.0
 _MAX_BACKOFF = 60.0
-#: 连续失败到这个数之后，主机被当作「长期不可达」：退避上限从 interval 抬到
-#: ``interval * _FAILURE_BACKOFF_MULTIPLE``（60 s 的主机 → 30 分钟一次探测）。
+#: 连续失败到这个数之后，主机被当作「长期不可达」：上限从 ``min(_MAX_BACKOFF,
+#: interval)`` 抬到 ``interval * _FAILURE_BACKOFF_MULTIPLE``。6 不是拍的——
+#: ``2**6 = 64`` 正是 ``_INITIAL_BACKOFF * 2**failures`` 首次越过 ``_MAX_BACKOFF``
+#: 的那一刻，也就是退避被压回探活间隔的那一步；60 s 的主机从 64、128、256、512、
+#: 1024 s 爬到 30 分钟一次探测。
 _FAILURE_STREAK = 6
 _FAILURE_BACKOFF_MULTIPLE = 30
 _PROXY_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
@@ -52,7 +55,8 @@ class _Host:
     probe_requested: asyncio.Event = field(default_factory=asyncio.Event)
     probe_complete: asyncio.Future[None] | None = None
     failures: int = 0
-    #: 上一次已经写进日志的失败原因（同一原因不重复刷屏）。
+    #: 上一次已经写进日志的失败原因（同一原因不重复刷屏）。不能复用 ``error``：
+    #: 每次尝试开始时它会被清空（见 ``_watch``）。
     reported: str | None = None
 
     def snapshot(self) -> FleetHost:
@@ -79,7 +83,7 @@ class _Host:
 
 
 def _backoff_delay(failures: int, interval: float) -> float:
-    """下一次探测前等多久（秒）。纯函数：单测直接对序列断言，不需要假时钟。"""
+    """连续 ``failures`` 次失败之后，下一次探测前等多少秒。"""
     cap = min(_MAX_BACKOFF, interval)
     if failures >= _FAILURE_STREAK:
         cap = max(cap, interval * _FAILURE_BACKOFF_MULTIPLE)
@@ -221,11 +225,8 @@ class FleetSupervisor:
                     )
                     await self._watch_tunnel(host, host.connection)
                 except (OSError, TimeoutError, ValueError, httpx.HTTPError) as exc:
-                    detail = " ".join(
-                        (
-                            str(exc)
-                            or "Timed out connecting to the SSH host or Gateway"
-                        ).split()
+                    detail = " ".join(str(exc).split()) or (
+                        "Timed out connecting to the SSH host or Gateway"
                     )
                     if detail != host.reported:
                         host.reported = detail

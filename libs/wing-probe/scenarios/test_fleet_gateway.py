@@ -31,7 +31,11 @@ _REMOTE_AUTH = {"enabled": True, "keys": [{"key": "fleet-remote-key"}]}
 
 
 class _FleetEnv(ProbeEnv):
-    """带独立 fleet 配置段的真网关：ssh config 与 fleet 段由场景给定。"""
+    """带独立 fleet 配置段的真网关：ssh config 与 fleet 段由场景给定。
+
+    每个 env 一份 ssh config 文件（按 ``root.name`` 区分，同一 ``tmp_path`` 下
+    可以并存多个 env）。
+    """
 
     def __init__(
         self, root: Path, launcher: Path, *, ssh_config: str, fleet: dict[str, Any]
@@ -344,9 +348,9 @@ _THROTTLED_ALIASES = ("dead-a", "dead-b", "dead-c")
 async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -> None:
     """一台长期连不上的主机不能每个探活间隔重试一次。
 
-    探活间隔压到 0.1 s：退避不生效时 ``delay = min(2**f, 60, interval) = interval``，
-    4 s 窗口里每台要探 40 次（探活间隔成了唯一节拍）；退避生效后 6 次之后抬到
-    ``30 × interval``，每台 ≤ 12 次。
+    探活间隔压到 0.1 s，让「退避被 interval 压回」在 4 s 窗口里显形：退避不生效时
+    ``delay = min(2**f, 60, interval) = interval``，每台要探 30 次左右；退避生效后
+    连续失败 6 次把上限抬到 ``30 × interval``，每台 ≤ 12 次（实测 7 次）。
     """
     launcher = _gateway_launcher(tmp_path)
     attempts = 0
@@ -391,7 +395,10 @@ async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -
                 settled = attempts
                 await asyncio.sleep(4)
                 window = attempts - settled
-                assert window <= 12 * len(_THROTTLED_ALIASES), (window, attempts)
+                # 结构性判据（不是「慢一点」）：每台最多 12 次，但也不能一次都不探
+                assert (
+                    len(_THROTTLED_ALIASES) <= window <= 12 * len(_THROTTLED_ALIASES)
+                ), (window, attempts)
                 hosts = (await client.get("/api/fleet/hosts")).json()["hosts"]
                 assert {
                     host["alias"]: host["status"]
