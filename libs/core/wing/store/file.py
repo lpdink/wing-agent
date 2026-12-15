@@ -277,9 +277,21 @@ class FileSessionStore(SessionStore):
         self._deferred_index: list[tuple[str, str, ArchivedSession | None]] | None = (
             None
         )
-        # 用户文件上传的「扫描 + 写」临界区（见 write_file）：路由把它放进线程池
-        # （大文件 I/O 不阻塞事件循环），两个同名上传因此可能真并行——没有锁就会
-        # 双双看到"名字空闲"再互相覆盖（静默丢字节）。
+        # **会话目录的写者互斥**（写 vs 写、写 vs rename）——不是「只给同名上传用」
+        # 的锁：用户文件上传的路由把它放进线程池（`asyncio.to_thread`，大文件 I/O
+        # 不阻塞事件循环），于是 worker 线程的 `write_file` 与 loop 线程的
+        # `archive` / `unarchive` 会真并行，两个方向都要挡：
+        #   - 写 vs 写：两个同名上传双双看到"名字空闲"再互相覆盖（静默丢字节）；
+        #   - 写 vs rename：rename 之后 `atomic_write_bytes` 的
+        #     `mkdir(parents=True)` 会把 live 目录**重建**出来 → live + `.archive`
+        #     双存在（`unarchive` 因此永久 409，自动 sweep 只会跳过它；issue #338）。
+        # 所以 `write_file` 的「复核目录存在 → 扫描 → 写盘」与 `archive` /
+        # `unarchive` 的「全部检查 → rename」都在**同一把锁**里（锁内 = 检查 + 动作）。
+        #
+        # `write_media` 今天不拿这把锁也安全：媒体上传在 **loop 线程**上同步跑
+        # （`gateway/routes/session.py` 直接调 `upload_media`，与 archive 同线程，
+        # 没有交错点）。谁把它挪进 `asyncio.to_thread`（比如为 64 MiB 图片），这个
+        # 洞就会重开 —— 那时 `write_media` 也必须拿这把锁。
         self._file_lock = threading.Lock()
 
     @property
@@ -440,10 +452,20 @@ class FileSessionStore(SessionStore):
 
         调用方可能来自线程池（路由用 ``asyncio.to_thread`` 卸载大文件 I/O）：扫描 +
         写入必须互斥，否则两个同名上传会双双看到"名字空闲"再互相覆盖（静默丢字节）。
+
+        **不建会话目录**（契约收紧，见基类）：目录不存在 —— 已归档 / 刚被
+        ``archive`` 在「解析 → 上锁」之间 rename 走 —— 抛 ``LookupError``，
+        不建目录、不写字节。否则 ``atomic_write_bytes`` 的 ``mkdir(parents=True)``
+        会把 live 目录重建出来，制造 live + ``.archive`` 双存在（不可自愈）。
         """
         safe = validate_file_name(filename)
         directory = self._session_dir(session_id) / self._FILES_DIR
         with self._file_lock:
+            if not self._session_dir(session_id).is_dir():
+                # 目录在「解析 → 上锁」之间被归档 rename 走了（worker 线程与 loop
+                # 线程的并发窗口，见 archive / unarchive 的锁）。目录的创建是
+                # create_session 的职责：这里不建目录、不写字节。
+                raise LookupError(f"session not found: {session_id!r}")
             candidate = safe
             index = 2
             while True:
@@ -695,32 +717,42 @@ class FileSessionStore(SessionStore):
         if self.open_log(safe_id).requires_recovery():
             record_error("store", "write_uncertain")
             raise HistoryWriteUncertain("history requires tail recovery before archive")
-        if not live.is_dir():
-            raise FileNotFoundError(f"session dir not found: {live}")
         target = self._archive_root() / safe_id
-        if target.exists():
-            raise RuntimeError(
-                f"session '{safe_id}' exists in both live and archive dirs"
+        with self._file_lock:
+            # 锁内 = 全部检查 + 动作：锁外的 ``is_dir()`` / ``exists()`` 会被并发
+            # 的 ``write_file``（worker 线程）穿过——复核之后目录又没了 / 又回来了。
+            # 与 write_file 同一把锁还保证在途的会话目录写要么整体先发生（字节随
+            # 目录一起进归档区），要么在锁内看见「目录已不在」而失败。
+            if not live.is_dir():
+                raise FileNotFoundError(f"session dir not found: {live}")
+            if target.exists():
+                raise RuntimeError(
+                    f"session '{safe_id}' exists in both live and archive dirs"
+                )
+            # 条目 = 归档时刻的快照（读 metadata / 首条用户消息）：与 rename 同锁。
+            entry = self._archive_entry_at(
+                safe_id, live, archived_at=datetime.now().isoformat()
             )
-        entry = self._archive_entry_at(
-            safe_id, live, archived_at=datetime.now().isoformat()
-        )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.rename(live, target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(live, target)
         self._upsert_archive_index(entry)
 
     def unarchive(self, session_id: str) -> None:
         """移回 live 区 + 删除索引条目（索引失败不回滚移动——目录是事实源）。"""
         safe_id = validate_session_id(session_id)
         source = self._archive_root() / safe_id
-        if not source.is_dir():
-            raise FileNotFoundError(f"archived session dir not found: {source}")
         target = self._root / safe_id
-        if target.exists():
-            raise RuntimeError(
-                f"session '{safe_id}' exists in both live and archive dirs"
-            )
-        os.rename(source, target)
+        with self._file_lock:
+            # 同上：检查与 rename 不可分。锁外检查会被并发 write_file 穿过——
+            # 它在锁内刚写完就让 target 存在，这里再 rename 撞 ENOTEMPTY；反过来
+            # 在途写也可能落进还没回来的旧路径。
+            if not source.is_dir():
+                raise FileNotFoundError(f"archived session dir not found: {source}")
+            if target.exists():
+                raise RuntimeError(
+                    f"session '{safe_id}' exists in both live and archive dirs"
+                )
+            os.rename(source, target)
         self._remove_from_archive_index(safe_id)
 
     def load_archived_metadata(self, session_id: str) -> SessionMetadata | None:

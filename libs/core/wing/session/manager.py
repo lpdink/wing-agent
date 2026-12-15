@@ -887,7 +887,13 @@ class SessionManager:
             raise InvalidInputError("empty request body: expected file bytes")
         if len(data) > max_bytes:
             raise InvalidInputError(file_too_large_message(len(data), max_bytes))
-        return store.write_file(resolved_id, name, data)
+        try:
+            return store.write_file(resolved_id, name, data)
+        except LookupError:
+            # 解析与上锁之间会话被归档（worker 线程与 loop 线程的并发窗口）：按
+            # 「会话不在了」的同一口径回复（归档命中 → SessionArchivedError →
+            # 404 + session_archived），与归档之后才发起的上传逐字一致。
+            raise self.missing_session_error(resolved_id) from None
 
     # ============================================================
     # 外部方法：逐出（eviction）
