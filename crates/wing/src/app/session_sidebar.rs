@@ -793,6 +793,9 @@ mod tests {
 
     #[test]
     fn unread_frames_advance_the_sequence_until_the_first_sidebar_read() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new("current".into(), crate::config::AppConfig::default(), None);
         let mut sidebar = live_sidebar();
         for seq in 1..=25 {
             sidebar.apply_watch_delta(delta(
@@ -802,6 +805,12 @@ mod tests {
             ));
         }
         sidebar.apply_watch_delta(delta(24, vec![watch_row("stale", 100.0)], vec![]));
+        app.session_sidebar = sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.input.text(), "h");
+        assert!(!app.popup.cache.sessions_fetched);
+
+        let sidebar = &mut app.session_sidebar;
         assert!(matches!(
             sidebar.watch_phase,
             Some(WatchPhase::Live {
@@ -810,12 +819,12 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(snapshot_ids(&sidebar), ["first", "second"]);
+        assert_eq!(snapshot_ids(sidebar), ["first", "second"]);
 
         let area = Rect::new(0, 1, 24, 12);
         let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
         sidebar.sync_current(None, area, today);
-        assert_eq!(snapshot_ids(&sidebar), ["second", "first"]);
+        assert_eq!(snapshot_ids(sidebar), ["second", "first"]);
         let Some(WatchPhase::Live { pending, rows, .. }) = &mut sidebar.watch_phase else {
             panic!("the watch should still be live");
         };
@@ -823,10 +832,8 @@ mod tests {
         // A sentinel makes a second materialization observable even when set_snapshot deduplicates.
         rows.insert("sentinel".into(), watch_row("sentinel", 100.0));
         sidebar.sync_current(None, area, today);
-        assert_eq!(snapshot_ids(&sidebar), ["second", "first"]);
+        assert_eq!(snapshot_ids(sidebar), ["second", "first"]);
 
-        let mut app = App::new("current".into(), crate::config::AppConfig::default(), None);
-        app.session_sidebar = sidebar;
         app.input.set_text("/ss");
         app.update_popup_from_input();
         assert!(app.popup.cache.sessions_fetched);
