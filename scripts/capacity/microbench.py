@@ -22,6 +22,8 @@ case：
   默认 1000 条目标连接对应 50 000 事件/s，`--conns` 可覆盖连接数。
 - `--repeats` 是每个测量项的计时尝试次数（quick 默认 3、full 默认 4），预热另计。
   read 会筛掉批量读样本，报告中的样本数可能少于尝试次数。
+- JSON 样本保留两位小数，代表值保留三位。用展示样本复算最小值或中位数时，
+  允许 0.0055 µs 的舍入误差。极差和预算使用舍入前的读数。
 - 单连接的唤醒成本和成批解析的收益都依赖负载形态。预算使用目标档实测值，
   `reads/event` 与该档的成本取自同一轮，便于判断是否发生批量读。
 - 预算把载荷构帧计入 emit。egress 预先组装载荷，只计发送调度和 WebSocket 写入。
@@ -395,10 +397,14 @@ async def _run_conns(url: str, conns: int, frames: int) -> tuple[float, float]:
             tally.append((events, reads["n"]))
             await resp.aclose()
 
-        gather = asyncio.gather(*(one(i) for i in range(conns)))
-        await ready.wait()
-        started = time.process_time()
-        await gather
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                for i in range(conns):
+                    tasks.create_task(one(i))
+                await ready.wait()
+                started = time.process_time()
+        except ExceptionGroup as exc:
+            raise RuntimeError(f"{conns} 连接档读取失败：{exc.exceptions[0]}") from exc
         elapsed = time.process_time() - started
 
     events = sum(item[0] for item in tally)
@@ -790,34 +796,43 @@ async def _egress_once(events: int, coalesce: int) -> float:
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error", lifespan="off")
     )
-    serving = asyncio.get_running_loop().create_task(server.serve())
-    while not server.started:
-        await asyncio.sleep(0.01)
-    port = server.servers[0].sockets[0].getsockname()[1]
-    receiver = subprocess.Popen(
-        [
-            sys.executable,
-            script,
-            "--port",
-            str(port),
-            "--frames",
-            str(sum(len(frames) for frames in batches)),
-        ],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
+    serving = asyncio.create_task(server.serve())
     try:
-        assert receiver.stdout is not None
-        line = await asyncio.get_running_loop().run_in_executor(
-            None, receiver.stdout.readline
-        )
-        if line.strip() != "DONE":
-            raise RuntimeError(f"receiver failed: {line!r}")
+        async with asyncio.timeout(10.0):
+            while not server.started:
+                if serving.done():
+                    serving.result()
+                    raise RuntimeError("WebSocket server exited before startup")
+                await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        with subprocess.Popen(
+            [
+                sys.executable,
+                script,
+                "--port",
+                str(port),
+                "--frames",
+                str(sum(len(frames) for frames in batches)),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as receiver:
+            assert receiver.stdout is not None
+            line = await asyncio.get_running_loop().run_in_executor(
+                None, receiver.stdout.readline
+            )
+            if line.strip() != "DONE":
+                raise RuntimeError(f"receiver failed: {line!r}")
     finally:
-        receiver.wait()
-        server.should_exit = True
-        await serving
-        Path(script).unlink(missing_ok=True)
+        try:
+            if server.started:
+                server.should_exit = True
+                await serving
+            else:
+                serving.cancel()
+                await asyncio.gather(serving, return_exceptions=True)
+        finally:
+            Path(script).unlink(missing_ok=True)
     return state["cpu"] / events * 1e6
 
 
@@ -842,7 +857,7 @@ def _case_egress(events: int, repeats: int, coalesced: int) -> CaseResult:
         "Synthetic baseline sender with one task per WebSocket write; coalescing is experimental."
     )
     result.notes.append(
-        "Both modes time sends of prebuilt frames per original event. "
+        "Baseline and coalesced sends use prebuilt frames, with cost reported per original event. "
         "Frame assembly is measured in emit. Rerun older baselines with this script for comparison."
     )
     for coalesce in (1, coalesced):
@@ -895,7 +910,7 @@ def _budget(cases: dict[str, CaseResult], conns: int) -> dict[str, Any]:
     components = [
         ("读 + SSE 解析", read.us_per_event),
         ("EventBus 分派（1 个收件人）", eventbus.us_per_event),
-        ("事件对象 + 序列化", emit.us_per_event),
+        ("事件对象 + 序列化 + 构帧", emit.us_per_event),
         ("WS 出网（基线发送调度）", egress.us_per_event),
     ]
     total = sum(value for _, value in components)
@@ -994,7 +1009,8 @@ def _selftest_cpu_sampling() -> None:
     ticks = (0, 2, 2, 6, 6, 14)
     measure = Mock()
     with patch.object(time, "process_time", side_effect=ticks) as clock:
-        assert _stage(measure, 2, 2) == [1e6, 2e6]
+        samples = _stage(measure, 2, 2)
+    assert samples == [1e6, 2e6]
     assert measure.call_count == 4 and clock.call_count == 4
 
     event = TextEvent(session_id="bench", content="hello")
@@ -1002,7 +1018,8 @@ def _selftest_cpu_sampling() -> None:
         patch.object(time, "process_time", side_effect=ticks) as clock,
         patch.object(event_bus, "emit") as dispatch,
     ):
-        assert _emit_samples(event, 2, 2) == [1e6, 2e6]
+        samples = _emit_samples(event, 2, 2)
+    assert samples == [1e6, 2e6]
     assert dispatch.call_count == 6 and clock.call_count == 4
 
     batches = [[base + 4, base + 1, base + 2] for base in range(0, 60, 10)]
@@ -1014,6 +1031,15 @@ def _selftest_cpu_sampling() -> None:
         assert row.samples == samples
         assert row.us_per_event == statistics.median(samples)
         assert ("payload_bytes" in row.extra) == (row.key == "composite")
+
+
+def _selftest_report_precision() -> None:
+    samples = [0.9939, 1.0084]
+    reading = Reading("composite", "", statistics.median(samples), samples)
+    row = reading.as_dict(100)
+    assert row["us_per_event"] == 1.001 and row["samples"] == [0.99, 1.01]
+    assert abs(row["us_per_event"] - statistics.median(row["samples"])) <= 0.0055
+    assert row["spread"] == round((1.0084 - 0.9939) / 1.00115, 4) == 0.0145
 
 
 def _selftest_read_sampling() -> None:
@@ -1062,6 +1088,21 @@ def _selftest_read_sampling() -> None:
         assert len(notes) == 3 and "所有样本都发生了批量读" in notes[-1]
 
 
+def _selftest_failed_connection() -> None:
+    async def measure() -> None:
+        await asyncio.wait_for(_run_conns("http://127.0.0.1/", 2, 30), timeout=2)
+
+    with patch.object(
+        httpx.AsyncClient, "send", side_effect=httpx.ConnectError("test disconnect")
+    ):
+        try:
+            asyncio.run(measure())
+        except RuntimeError as exc:
+            assert "2 连接档读取失败：test disconnect" in str(exc)
+        else:
+            raise AssertionError("failed connections must abort the reading")
+
+
 def _selftest_egress_timing() -> None:
     for events, coalesce, count, tail in ((8, 1, 8, 1), (500, 16, 32, 4)):
         trace: list[str] = []
@@ -1086,13 +1127,38 @@ def _selftest_egress_timing() -> None:
             patch.object(time, "process_time", side_effect=clock),
         ):
             batches = _egress_batches(["0"] * events, coalesce)
-            assert asyncio.run(_time_egress_send(send, batches)) == 2.0
+            elapsed = asyncio.run(_time_egress_send(send, batches))
+        assert elapsed == 2.0
         assert trace == ["build"] * count + ["clock"] + ["send"] * count + ["clock"]
         assert sum(len(batch) for batch in batches) == len(sent) == count
         if coalesce > 1:
             assert sorted(len(json.loads(payload)) for payload in sent) == [tail] + [
                 coalesce
             ] * (count - 1)
+
+
+def _selftest_egress_receiver() -> None:
+    import uvicorn
+
+    with patch.object(
+        uvicorn.Server, "serve", side_effect=OSError("test startup failure")
+    ):
+        try:
+            run_sync(_egress_once(1, 1))
+        except OSError as exc:
+            assert str(exc) == "test startup failure"
+        else:
+            raise AssertionError("failed WebSocket startup must abort the reading")
+
+    real_popen = subprocess.Popen
+
+    def launch_receiver(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
+        assert args[-2:] == ["--frames", "32"]
+        return real_popen(args, **kwargs)
+
+    with patch.object(subprocess, "Popen", side_effect=launch_receiver) as launch:
+        run_sync(_egress_once(500, 16))
+    launch.assert_called_once()
 
 
 def _selftest_report() -> None:
@@ -1139,7 +1205,8 @@ def _selftest_report() -> None:
             patch(f"{__name__}._egress_once", side_effect=egress) as send,
             redirect_stdout(StringIO()) as stdout,
         ):
-            assert main(("--case", "all", "--conns", "100", "--json", *flags)) == 0
+            status = main(("--case", "all", "--conns", "100", "--json", *flags))
+        assert status == 0
         report = json.loads(stdout.getvalue())
         assert report["meta"]["repeats"] == repeats
         assert report["meta"]["mode"] == ("full" if full else "quick")
@@ -1208,8 +1275,11 @@ def _selftest_report() -> None:
 def _selftest() -> None:
     _selftest_eventbus_check()
     _selftest_cpu_sampling()
+    _selftest_report_precision()
     _selftest_read_sampling()
+    _selftest_failed_connection()
     _selftest_egress_timing()
+    _selftest_egress_receiver()
     _selftest_report()
 
 
