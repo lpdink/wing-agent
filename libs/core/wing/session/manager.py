@@ -1023,8 +1023,8 @@ class SessionManager:
         判据只看状态，不赌谁先排队。集合的清理仍由它自己的 discard 回调负责。
 
         残余：**没有内部 deadline**——真有 teardown task 永远不完成时，这里仍会
-        老实 await 到底（只是不再空转）。pytest 跑的测试面由全局 ``timeout = 120``
-        兜住（带栈失败）；#347 建议的「``wait_for`` + 超时报出未完成清单」可以另补。
+        老实 await 到底（只是不再空转）。pytest 跑的测试面由全局兜底超时接住
+        （带栈失败）；#347 建议的「``wait_for`` + 超时报出未完成清单」可以另补。
         """
         while pending := [t for t in self._teardowns if not t.done()]:
             await asyncio.gather(*pending, return_exceptions=True)
