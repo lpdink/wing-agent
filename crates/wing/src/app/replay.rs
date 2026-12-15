@@ -536,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn test_replay_tool_call_and_result() {
+    fn test_replay_tool_result_without_status_displays_success() {
         let mut chat = ChatView::new();
         let messages = vec![
             json!({
@@ -559,9 +559,6 @@ mod tests {
         if let ChatCell::ToolCall(block) = chat.cells[0].cell() {
             assert_eq!(block.tool_name, "Read");
             assert!(block.result.is_some());
-            // The projection carries no failure flag, so replay always lands
-            // on Success (see the note at the `set_tool_result_by_index`
-            // call) — live is the only lane that can show Failed.
             assert_eq!(
                 block.status,
                 crate::ui::cells::tool_call::ToolStatus::Success
