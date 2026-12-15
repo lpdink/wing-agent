@@ -25,6 +25,8 @@ import gzip
 import json
 import os
 import shutil
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -35,7 +37,7 @@ from wing.store import (
     MemorySessionStore,
     SessionMetadata,
 )
-from wing.store.file import FileMessageLog  # 实现细节：直测耐久语义
+from wing.store.file import ArchiveCorrupt, FileMessageLog  # 实现细节：直测耐久语义
 import wing.store.file as file_module
 
 
@@ -808,7 +810,7 @@ class TestArchiveCompression:
         gz.write_bytes(gzip.compress((archived / "history.jsonl").read_bytes())[:20])
         (archived / "history.jsonl").unlink()
 
-        with pytest.raises(OSError):
+        with pytest.raises(ArchiveCorrupt):
             store.unarchive("s1")
 
         assert store.is_archived("s1") is True
@@ -816,6 +818,104 @@ class TestArchiveCompression:
         assert gz.exists()
         assert not (archived / "history.jsonl").exists()
         assert not (archived / "history.jsonl.tmp").exists()
+
+    def test_unarchive_waits_for_the_compress_in_flight(
+        self, root: Path, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """压缩 job（线程）持锁时 unarchive 必须等——否则会丢数据（红线）。
+
+        没有互斥时的丢法：压缩 `os.replace(tmp→.gz)` 之后、`plain.unlink()` 之前，
+        unarchive 走「plain 已在 → 删残留 .gz」分支删掉刚生成的 `.gz`，压缩线程再
+        删掉 plain → 目录里两份 history 都没了，恢复却仍返回成功。
+        """
+        import wing.store.file as file_store
+
+        _seed_large(store, "s1")
+        before = _history_bytes(root)
+        store.archive("s1")
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_fsync_dir = file_store._fsync_dir
+        calls = {"n": 0}
+
+        def slow_fsync_dir(path: Path) -> None:
+            calls["n"] += 1
+            if calls["n"] == 1:  # replace 之后、plain.unlink() 之前
+                entered.set()
+                release.wait(timeout=10)
+            real_fsync_dir(path)
+
+        monkeypatch.setattr(file_store, "_fsync_dir", slow_fsync_dir)
+        compressed: list[int] = []
+        worker = threading.Thread(
+            target=lambda: compressed.append(store.compress_archived())
+        )
+        worker.start()
+        assert entered.wait(timeout=10)
+
+        restored: list[bool] = []
+        restorer = threading.Thread(
+            target=lambda: (store.unarchive("s1"), restored.append(True))
+        )
+        restorer.start()
+        time.sleep(0.2)
+        assert restorer.is_alive(), "unarchive 必须在归档目录的互斥锁上等待压缩"
+
+        release.set()
+        worker.join(timeout=10)
+        restorer.join(timeout=10)
+
+        assert compressed == [1]
+        assert restored == [True]
+        assert (root / "s1" / "history.jsonl").read_bytes() == before
+        assert not (root / "s1" / "history.jsonl.gz").exists()
+        assert not (root / "s1" / "history.jsonl.tmp").exists()
+
+    def test_compress_cannot_interleave_with_a_restore(
+        self, root: Path, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """unarchive 持锁时压缩线程不得插手——否则 live 区会出现 ``.gz``（红线）。"""
+        import wing.store.file as file_store
+
+        _seed_large(store, "s1")
+        before = _history_bytes(root)
+        store.archive("s1")
+        assert store.compress_archived() == 1
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_discard = file_store._discard
+        paused = {"done": False}
+
+        def slow_discard(path: Path) -> None:
+            real_discard(path)
+            if path.name == "history.jsonl.gz" and not paused["done"]:
+                paused["done"] = True
+                entered.set()
+                release.wait(timeout=10)
+
+        monkeypatch.setattr(file_store, "_discard", slow_discard)
+        restorer = threading.Thread(target=lambda: store.unarchive("s1"))
+        restorer.start()
+        assert entered.wait(timeout=10)
+
+        compressed: list[int] = []
+        worker = threading.Thread(
+            target=lambda: compressed.append(store.compress_archived())
+        )
+        worker.start()
+        time.sleep(0.2)
+        assert worker.is_alive(), "压缩必须在归档目录的互斥锁上等待 unarchive"
+
+        release.set()
+        restorer.join(timeout=10)
+        worker.join(timeout=10)
+
+        assert compressed == [0], "恢复中的会话不该被重新压成 .gz"
+        live = root / "s1"
+        assert (live / "history.jsonl").read_bytes() == before
+        assert not (live / "history.jsonl.gz").exists()
 
     def test_rebuild_after_full_compression_keeps_titles(
         self, root: Path, store: FileSessionStore

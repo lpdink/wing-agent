@@ -449,6 +449,18 @@ class FileSessionStore(SessionStore):
         # 没有交错点）。谁把它挪进 `asyncio.to_thread`（比如为 64 MiB 图片），这个
         # 洞就会重开 —— 那时 `write_media` 也必须拿这把锁。
         self._file_lock = threading.Lock()
+        # 归档目录的写入互斥（`compress_archived` 与 `unarchive`）：压缩 job 跑在
+        # ``to_thread`` 里、unarchive 跑在事件循环上，两者对同一个
+        # ``.archive/<sid>/`` 做多步文件手术（写 tmp → replace → 删旧文件）。没有
+        # 互斥就有两种**静默丢数据**的交错：①压缩写 `.gz` 之后、删 plain 之前，
+        # unarchive 走「plain 已在 → 删残留 `.gz`」分支，随后压缩删掉 plain →
+        # 目录里两份 history 都没了；②unarchive 解压出 plain 并删掉 `.gz`、还没
+        # rename 时，压缩把这份 plain 又压成 `.gz` → 搬进 live 的只有 `.gz`，
+        # 下一次 append 新建的 plain 会把旧历史藏起来。锁按**每次会话**持有：
+        # 压缩一侧（工作线程）至多等一次解压（~8 ms），unarchive 一侧（事件循环）
+        # 至多等一个文件的压缩 + 校验（中位 ~12 ms，最大的 6.4 MB 文件 ~75 ms）——
+        # 存量收完之后每轮只压新归档的少数文件，命中概率极低。
+        self._archive_lock = threading.Lock()
 
     @property
     def root(self) -> Path:
@@ -821,14 +833,18 @@ class FileSessionStore(SessionStore):
     def _first_user_message_at(self, session_dir: Path) -> str | None:
         """按**目录**取标题回退素材（归档区路径用；live 区走 ``open_log``）。
 
-        归档区的 history 可能是压缩形态：读不动（坏 ``.gz``）时记一次
-        ``archive_corrupt`` 再降级为"无标题"——一条坏归档不该打挂整个归档列表
-        （``list_archived`` 的重建 / 收编路径都走这里）。
+        归档区的 history 可能是压缩形态：读不动（坏 ``.gz``）时降级为"无标题"
+        ——一条坏归档不该打挂整个归档列表（``list_archived`` 的重建 / 收编路径
+        都走这里）。**只有「档案坏了」那一类**才记 ``archive_corrupt``：权限 /
+        目录刚被删的 ``OSError`` 不是压缩损坏，记成 ``archive_corrupt`` 会把
+        指标指向错误的方向（仍然留一行 WARNING，不静默）。
         """
         try:
             return first_user_title(FileMessageLog(session_dir).iter_all())
-        except UNREADABLE_HISTORY_ERRORS:
-            record_error("store", "archive_corrupt")
+        except UNREADABLE_HISTORY_ERRORS as e:
+            if isinstance(e, _CORRUPT_HISTORY_ERRORS):
+                record_error("store", "archive_corrupt")
+            log.warning(f"Archived history at {session_dir} is unreadable: {e}")
             return None
 
     # ── 归档区 ────────────────────────────────
@@ -952,10 +968,8 @@ class FileSessionStore(SessionStore):
         safe_id = validate_session_id(session_id)
         source = self._archive_root() / safe_id
         target = self._root / safe_id
-        with self._file_lock:
-            # 同上：检查与 rename 不可分。锁外检查会被并发 write_file 穿过——
-            # 它在锁内刚写完就让 target 存在，这里再 rename 撞 ENOTEMPTY；反过来
-            # 在途写也可能落进还没回来的旧路径。
+        with self._file_lock, self._archive_lock:
+            # 同上：检查与 rename 不可分（_file_lock 挡 write_file / archive）。
             if not source.is_dir():
                 raise FileNotFoundError(f"archived session dir not found: {source}")
             if target.exists():
@@ -964,8 +978,10 @@ class FileSessionStore(SessionStore):
                 )
             self._decompress_history(source)
             os.rename(source, target)
-            # 压缩 job 可能正好在写 history.jsonl.tmp：它写完 tmp、还没 replace
-            # 时目录被搬走的话，那个中间文件会跟着进 live 区躺一辈子——顺手清掉。
+            # 压缩 job 可能正好在写 history.jsonl.tmp（它在锁外做）：目录被搬走
+            # 的话那个中间文件会跟着进 live 区，顺手清掉；_archive_lock 保证此刻
+            # 没有压缩在「replace + 删 plain」的半途。
+            _discard(target / FileMessageLog._HISTORY_TMP)
             _discard(target / FileMessageLog._HISTORY_TMP)
         self._remove_from_archive_index(safe_id)
 
@@ -999,7 +1015,8 @@ class FileSessionStore(SessionStore):
             if not session_dir.is_dir() or not is_valid_session_id(session_dir.name):
                 continue
             try:
-                size = self._compress_session_history(session_dir)
+                with self._archive_lock:
+                    size = self._compress_session_history(session_dir)
             except OSError as e:
                 # 并发 unarchive 会把目录（连 tmp）搬走；其余 I/O 错同样只跳过
                 # 这一条、不断整轮——下一轮再看。
@@ -1028,7 +1045,13 @@ class FileSessionStore(SessionStore):
         if size < _COMPRESS_MIN_BYTES:
             return None
         tmp = session_dir / FileMessageLog._HISTORY_TMP
-        _write_gzip(tmp, plain)
+        try:
+            _write_gzip(tmp, plain)
+        except OSError:
+            # 写不动（ENOSPC / 权限 / 目录被并发搬走）：不留半截 tmp 当垃圾，
+            # 也不用记账——这不是"档案坏了"。
+            _discard(tmp)
+            raise
         reason: object | None = None
         try:
             actual = _decompressed_size(tmp)
@@ -1076,6 +1099,11 @@ class FileSessionStore(SessionStore):
             record_error("store", "archive_corrupt")
             _discard(tmp)
             raise ArchiveCorrupt(f"archived history at {gz} is unreadable: {e}") from e
+        except OSError:
+            # 写侧 I/O 失败（ENOSPC / 权限）：不是"档案坏了"，不记账；但同样不
+            # 留半截 tmp（`.gz` 原样保留，恢复不半途）。
+            _discard(tmp)
+            raise
         os.replace(tmp, plain)
         _fsync_dir(session_dir)
         _discard(gz)

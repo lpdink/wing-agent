@@ -155,6 +155,26 @@ class TestExplicitArchive:
         # 移动没发生：会话仍在归档区。
         assert file_store.is_archived("old") is True
 
+    async def test_unarchive_of_a_corrupt_compressed_history_is_a_conflict(
+        self, root: Path, sm: SessionManager, file_store: FileSessionStore
+    ) -> None:
+        """坏 ``.gz`` 的恢复失败也是 409（RuntimeError），且不半恢复（红线）。"""
+        _seed_old(file_store, "old", days_ago=1)
+        assert sm.archive_session("old") == (True, "archived")
+        archived = root / ".archive" / "old"
+        gz = gzip.compress((archived / "history.jsonl").read_bytes())[:20]
+        (archived / "history.jsonl.gz").write_bytes(gz)
+        (archived / "history.jsonl").unlink()
+
+        with pytest.raises(RuntimeError, match="moved back"):
+            sm.unarchive_session("old")
+
+        # 目录原样留在归档区：live 区没有半恢复的会话。
+        assert file_store.is_archived("old") is True
+        assert not (root / "old").exists()
+        assert (archived / "history.jsonl.gz").read_bytes() == gz
+        assert not (archived / "history.jsonl.tmp").exists()
+
     async def test_roundtrip_keeps_history_bytes_and_chain(
         self, root: Path, sm: SessionManager, file_store: FileSessionStore
     ) -> None:
@@ -714,3 +734,27 @@ class TestArchiverAndRuntimeEntryPoints:
         assert runtime.unarchive_session(sid) == (True, "restored")
         assert (tmp_path / "sessions" / sid / "history.jsonl").exists()
         assert not (tmp_path / "sessions" / sid / "history.jsonl.gz").exists()
+
+    async def test_registered_archive_compress_job_compresses(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """接线端到端：网关注册进调度器的 ``archive-compress`` job 真压出 ``.gz``。"""
+        from _support import gateway_server
+
+        with gateway_server(tmp_path, monkeypatch) as server:
+            store = FileSessionStore(tmp_path / "sessions")
+            store.open_log("s1").append(
+                [
+                    {"role": "user", "content": "hello", "uuid": "u1"},
+                    {"role": "assistant", "content": "x" * 9000, "uuid": "u2"},
+                ]
+            )
+            store.archive("s1")
+            archived = tmp_path / "sessions" / ".archive" / "s1"
+            assert (archived / "history.jsonl").exists()
+
+            job = server._background._jobs["archive-compress"]
+            assert await job.callback() == 1
+
+            assert (archived / "history.jsonl.gz").exists()
+            assert not (archived / "history.jsonl").exists()
