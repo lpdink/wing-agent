@@ -60,6 +60,7 @@ from wing.store import (
     ArchivedSession,
     FileRef,
     SessionCreation,
+    SessionDirMissing,
     SessionMetadata,
     SessionStore,
     SessionSummary,
@@ -872,6 +873,12 @@ class SessionManager:
         校验（名字卫生 / 非空 / ≤ ``files.max_bytes``）全部发生在落盘**之前**：
         失败抛 ``InvalidInputError``，存储零副作用（不建目录、不写字节）。
 
+        并发口径：解析与落盘之间会话被归档（上传在 worker 线程、归档在 loop 线程）
+        → 按「会话不在了」回复（归档命中 → ``SessionArchivedError``）。**已知残留
+        窗口**：写盘整体先于归档完成时上传成功、字节随目录进归档区，但响应里的
+        ``path`` 指向的是已经搬走的 live 路径——那份文件要到恢复之后才在 live 路径
+        上可读（窗口 = 一次写盘，最坏一个 ``files.max_bytes`` 上限）。
+
         Raises:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
             InvalidInputError: 名字不合规 / 空 body / 超 ``files.max_bytes``
@@ -889,10 +896,12 @@ class SessionManager:
             raise InvalidInputError(file_too_large_message(len(data), max_bytes))
         try:
             return store.write_file(resolved_id, name, data)
-        except LookupError:
+        except SessionDirMissing:
             # 解析与上锁之间会话被归档（worker 线程与 loop 线程的并发窗口）：按
             # 「会话不在了」的同一口径回复（归档命中 → SessionArchivedError →
             # 404 + session_archived），与归档之后才发起的上传逐字一致。
+            # 只捕 SessionDirMissing：实现内部的 KeyError 之类（同属 LookupError）
+            # 是服务端故障，不能折成 404。
             raise self.missing_session_error(resolved_id) from None
 
     # ============================================================

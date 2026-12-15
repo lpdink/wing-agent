@@ -26,7 +26,12 @@ from pathlib import Path
 import pytest
 
 from wing.common.utils import InvalidInputError
-from wing.store import FileRef, FileSessionStore, MemorySessionStore
+from wing.store import (
+    FileRef,
+    FileSessionStore,
+    MemorySessionStore,
+    SessionDirMissing,
+)
 from wing.media import file_too_large_message
 from wing.store.names import (
     FILE_NAME_MAX_BYTES,
@@ -160,6 +165,23 @@ class TestFileStoreWriteFile:
         )
         assert (files_dir(store) / "notes.txt").read_bytes() == b"hello"
         assert sorted(p.name for p in files_dir(store).iterdir()) == ["notes.txt"]
+
+    def test_missing_session_dir_is_rejected_without_creating_it(
+        self, tmp_path: Path
+    ) -> None:
+        """契约收紧：目录的创建是 ``create_session`` 的职责，写入口不代劳。
+
+        目录不在（已归档 / 刚被 rename 走 / 从来没建过）→ ``SessionDirMissing``
+        （``LookupError`` 子类，路由折 404），**零字节零目录**——否则
+        ``atomic_write_bytes`` 的 ``mkdir(parents=True)`` 会把归档搬走的 live 目录
+        重建出来（issue #338 的双存在）。
+        """
+        fresh = FileSessionStore(tmp_path / "sessions")
+
+        with pytest.raises(SessionDirMissing):
+            fresh.write_file(SESSION, "notes.txt", b"hello")
+
+        assert not (fresh.root / SESSION).exists()
 
     def test_same_name_same_bytes_is_idempotent(self, store: FileSessionStore) -> None:
         first = store.write_file(SESSION, "notes.txt", b"same")

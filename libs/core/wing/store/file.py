@@ -33,7 +33,12 @@ from typing import Any, BinaryIO, Generator, Iterator
 from wing.common.fs import atomic_write_bytes, atomic_write_json
 from wing.common.logger import log
 from wing.common.utils import is_valid_session_id, validate_session_id
-from wing.store.base import HistoryWriteUncertain, MessageLog, SessionStore
+from wing.store.base import (
+    HistoryWriteUncertain,
+    MessageLog,
+    SessionDirMissing,
+    SessionStore,
+)
 from wing.store.models import (
     ArchivedSession,
     FileRef,
@@ -288,6 +293,11 @@ class FileSessionStore(SessionStore):
         # 所以 `write_file` 的「复核目录存在 → 扫描 → 写盘」与 `archive` /
         # `unarchive` 的「全部检查 → rename」都在**同一把锁**里（锁内 = 检查 + 动作）。
         #
+        # 作用域：**同一进程、同一个 FileSessionStore 实例内**——`threading.Lock`
+        # 跨不了进程，本仓库也没有跨进程的文件锁；一个 `WING_HOME` 由一个网关进程
+        # 独占是既有前提（多进程共用同一 sessions 根不在支持范围内，见基类
+        # `archive` 的契约）。别把它当全局不变量。
+        #
         # `write_media` 今天不拿这把锁也安全：媒体上传在 **loop 线程**上同步跑
         # （`gateway/routes/session.py` 直接调 `upload_media`，与 archive 同线程，
         # 没有交错点）。谁把它挪进 `asyncio.to_thread`（比如为 64 MiB 图片），这个
@@ -454,9 +464,10 @@ class FileSessionStore(SessionStore):
         写入必须互斥，否则两个同名上传会双双看到"名字空闲"再互相覆盖（静默丢字节）。
 
         **不建会话目录**（契约收紧，见基类）：目录不存在 —— 已归档 / 刚被
-        ``archive`` 在「解析 → 上锁」之间 rename 走 —— 抛 ``LookupError``，
-        不建目录、不写字节。否则 ``atomic_write_bytes`` 的 ``mkdir(parents=True)``
-        会把 live 目录重建出来，制造 live + ``.archive`` 双存在（不可自愈）。
+        ``archive`` 在「解析 → 上锁」之间 rename 走 —— 抛
+        :class:`SessionDirMissing`，不建目录、不写字节。否则
+        ``atomic_write_bytes`` 的 ``mkdir(parents=True)`` 会把 live 目录重建出来，
+        制造 live + ``.archive`` 双存在（不可自愈）。
         """
         safe = validate_file_name(filename)
         directory = self._session_dir(session_id) / self._FILES_DIR
@@ -465,7 +476,9 @@ class FileSessionStore(SessionStore):
                 # 目录在「解析 → 上锁」之间被归档 rename 走了（worker 线程与 loop
                 # 线程的并发窗口，见 archive / unarchive 的锁）。目录的创建是
                 # create_session 的职责：这里不建目录、不写字节。
-                raise LookupError(f"session not found: {session_id!r}")
+                # 专用异常（而非裸 LookupError / FileNotFoundError）：调用方能把
+                # 「目录没了」与实现内部的 KeyError 分开，路由按 LookupError 折 404。
+                raise SessionDirMissing(f"session not found: {session_id!r}")
             candidate = safe
             index = 2
             while True:
@@ -723,6 +736,9 @@ class FileSessionStore(SessionStore):
             # 的 ``write_file``（worker 线程）穿过——复核之后目录又没了 / 又回来了。
             # 与 write_file 同一把锁还保证在途的会话目录写要么整体先发生（字节随
             # 目录一起进归档区），要么在锁内看见「目录已不在」而失败。
+            # 目录不在仍抛 FileNotFoundError（基类契约）：走到这里的调用方已经解析
+            # 过存在性，这是逻辑错误的防御，不参与 404 折算（与 write_file 的
+            # SessionDirMissing 不同——那条是并发窗口里的正常结局）。
             if not live.is_dir():
                 raise FileNotFoundError(f"session dir not found: {live}")
             if target.exists():
