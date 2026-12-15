@@ -360,7 +360,7 @@ def aside_response_payload() -> dict[str, str]:
     `response_model` 渲染同一条路径（无别名、无 exclude）。
 
     形状与 `session_list_payloads()` 一致（`{键: 响应体字符串}`）：`_render` 因此产出
-    同一形态的 JSON 文件，Rust 侧共用一个 `payload(key)` 读法。
+    同一形态的 JSON 文件，Rust 侧共用一个 `payload_from(source, key)` 读法。
     """
     response = AsideResponse(
         ok=True,

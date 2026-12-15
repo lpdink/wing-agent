@@ -37,6 +37,14 @@ pub async fn show_status() {
                 }
                 Identity::Unknown(unknown) => {
                     unknown.warn(&format!("{}:{}", config.host, config.port));
+                    // `status` is the report a user reads, so the one case the CLI
+                    // cannot decide is said out loud here (stderr, like the build
+                    // skew warning) instead of only in the log file.
+                    eprintln!(
+                        "note: the gateway at {}:{} could not confirm its WING_HOME — \
+                         it may belong to another WING_HOME",
+                        config.host, config.port
+                    );
                 }
                 Identity::Own => {}
             }

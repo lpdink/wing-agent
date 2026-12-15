@@ -74,10 +74,9 @@ async fn own_gateway_responding() -> bool {
     let base = format!("http://{}:{}", gw.host, gw.port);
     match wing_api_client::GatewayClient::new(&base, None) {
         Ok(client) => match client.health().await {
-            Ok(health) if health.service == "wing-gateway" => !matches!(
-                super::gateway_identity::identity(&health, &gw.host, gw.port),
-                super::gateway_identity::Identity::Foreign(_)
-            ),
+            Ok(health) if health.service == "wing-gateway" => {
+                super::gateway_identity::identity(&health, &gw.host, gw.port).claimable()
+            }
             _ => false,
         },
         Err(_) => false,

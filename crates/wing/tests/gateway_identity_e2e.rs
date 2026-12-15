@@ -46,6 +46,8 @@ struct Health {
     broken: Arc<AtomicBool>,
     /// When set, `/api/health` accepts the connection and never answers.
     hangs: Arc<AtomicBool>,
+    /// The `service` the gateway answers `/api/health` with.
+    service: Arc<Mutex<String>>,
     /// Every path the gateway served, in order.
     seen: Arc<Mutex<Vec<String>>>,
 }
@@ -79,7 +81,7 @@ async fn handle_conn(mut stream: TcpStream, health: Health) {
             ),
             "/api/health" => {
                 let mut answer = serde_json::json!({
-                    "service": "wing-gateway",
+                    "service": *health.service.lock().unwrap(),
                     "status": "ok",
                     "version": "test",
                     "uptime": 61,
@@ -116,6 +118,7 @@ impl Stub {
     /// gateway); call [`Stub::reports_home`] to make it claim one.
     async fn start(tag: &str) -> Self {
         let health = Health::default();
+        *health.service.lock().unwrap() = "wing-gateway".to_string();
         let (home, port) =
             start_fake_gateway("wing-identity-e2e", tag, health.clone(), handle_conn).await;
         Self { home, port, health }
@@ -387,25 +390,50 @@ async fn a_matching_home_is_claimed_as_before() {
 }
 
 /// The gateway resolved its own path; the CLI read its `WING_HOME` from the
-/// environment. On macOS the two spellings differ (`/var/…` vs `/private/var/…`)
-/// for the **same** directory — both sides are canonicalized, so this must
-/// still be claimed.
+/// environment. The two spellings differ for the **same** directory — on macOS
+/// `/var/…` vs `/private/var/…`, and in general through any symlink — and both
+/// sides are canonicalized, so this must still be claimed.
+///
+/// The link is built here rather than borrowed from the platform's temp dir:
+/// on Linux `/tmp` is a real directory, so "the canonical form of the scratch
+/// home" would be the very same string and the case would test nothing.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_home_spelled_through_a_symlink_is_the_same_home() {
     let stub = Stub::start("alias").await;
-    // The scratch home exists on disk, so this is its resolved spelling — on
-    // macOS the `/private` side of the symlink `WING_HOME` names.
-    stub.reports_home(
-        std::fs::canonicalize(&stub.home)
-            .unwrap()
-            .display()
-            .to_string(),
-    );
+    let link = stub.home.with_extension("link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&stub.home, &link).unwrap();
+    assert_ne!(link, stub.home);
+    // The gateway resolves its path through the link; the CLI's `WING_HOME` is
+    // the real directory.
+    stub.reports_home(link.display().to_string());
 
     let (code, stdout, stderr) = run_wing(&["status"], &stub.home).await;
 
+    let _ = std::fs::remove_file(&link);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("Gateway is running"), "{stdout}");
+    assert!(!stdout.contains("belongs to another WING_HOME"), "{stdout}");
+}
+
+/// A gateway whose `/api/health` says it is something else is not shut down
+/// either: `wing stop` only ever stops a `wing-gateway`.
+#[tokio::test]
+async fn stop_refuses_a_service_that_is_not_a_wing_gateway() {
+    let stub = Stub::start("stop-other").await;
+    *stub.health.service.lock().unwrap() = "other-service".to_string();
+
+    let (code, stdout, stderr) = run_wing(&["stop"], &stub.home).await;
+
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.starts_with("wing stop error: "), "{stderr}");
+    assert!(
+        stderr.contains("not wing-gateway") && stderr.contains("other-service"),
+        "{stderr}"
+    );
+    assert!(!stub.shut_down(), "{:?}", stub.requests());
 }
 
 /// A relative `$WING_HOME` names a directory in **this CLI's** cwd, while the
@@ -444,8 +472,9 @@ async fn a_relative_wing_home_is_compared_against_our_own_cwd() {
 }
 
 /// An old gateway (no `home` field) cannot be judged: it is allowed, and the
-/// warning goes to the log file — never onto stdout, where the command's own
-/// output (and `acp` / `--json` frames) live.
+/// warning goes to the log file — plus one `note:` line on stderr, `wing status`
+/// being the report a user reads. stdout stays the report itself (machine
+/// surfaces — `acp`, `--json` — never see either line).
 #[tokio::test]
 async fn an_old_gateway_without_home_is_allowed_with_a_logged_warning() {
     let stub = Stub::start("old").await;
@@ -454,10 +483,14 @@ async fn an_old_gateway_without_home_is_allowed_with_a_logged_warning() {
 
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("Gateway is running"), "{stdout}");
-    assert!(!stdout.contains("WING_HOME"), "{stdout}");
     assert!(
-        !stderr.contains("WING_HOME"),
-        "the warn is a log line, not CLI output: {stderr}"
+        !stdout.contains("WING_HOME"),
+        "stdout is the report: {stdout}"
+    );
+    assert!(
+        stderr.contains("note: the gateway at")
+            && stderr.contains("could not confirm its WING_HOME"),
+        "status says out loud what it could not decide: {stderr}"
     );
 
     let logs = stub.home.join("tui").join("logs");

@@ -127,10 +127,7 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         // someone else's gateway (the same trap, on the spawn path).
         if let Ok(health) = client.health().await
             && health.service == "wing-gateway"
-            && !matches!(
-                super::gateway_identity::identity(&health, host, port),
-                super::gateway_identity::Identity::Foreign(_)
-            )
+            && super::gateway_identity::identity(&health, host, port).claimable()
         {
             ready = true;
             break;

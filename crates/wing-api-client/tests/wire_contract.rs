@@ -33,12 +33,17 @@ const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
 const ACTIVE_ID: &str = "20260102-030405-a1b2c3d4";
 const LEGACY_ID: &str = "20251231-235959-ffffffff";
 
-fn fixture() -> serde_json::Value {
-    serde_json::from_str(WIRE).unwrap()
+fn payload(key: &str) -> String {
+    payload_from(WIRE, key)
 }
 
-fn payload(key: &str) -> String {
-    fixture()[key].as_str().unwrap().to_string()
+/// One response body out of one fixture file — every fixture is a `{键: 响应体字符串}`
+/// map (see the generator), so they all read alike.
+fn payload_from(source: &str, key: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(source).unwrap()[key]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 fn wire<T: serde::Serialize>(value: &T) -> serde_json::Value {
@@ -109,8 +114,7 @@ fn session_list_snapshot_decodes_real_gateway_rows() {
 // ── `GET /api/health` ─────────────────────────────────────────────────────
 
 fn health_payload() -> String {
-    let fixture: serde_json::Value = serde_json::from_str(HEALTH_WIRE).unwrap();
-    fixture["health_response"].as_str().unwrap().to_string()
+    payload_from(HEALTH_WIRE, "health_response")
 }
 
 /// `home` 是 CLI 认网关的凭据——漏了它就是**静默失效**。
@@ -144,8 +148,7 @@ fn health_response_decodes_the_gateways_home_from_real_gateway_json() {
 // ── `POST /api/session/aside` ─────────────────────────────────────────────
 
 fn aside_payload() -> String {
-    let fixture: serde_json::Value = serde_json::from_str(ASIDE_WIRE).unwrap();
-    fixture["aside_response"].as_str().unwrap().to_string()
+    payload_from(ASIDE_WIRE, "aside_response")
 }
 
 /// `AsideResponse` 逐字段严格解码。

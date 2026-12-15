@@ -58,12 +58,17 @@ pub struct ForeignGateway {
 
 impl ForeignGateway {
     /// The refusal line `ensure_gateway` / `start` / `stop` / `reload` share:
-    /// both homes, plus the way out (a free port in the config that was read).
+    /// both homes, plus the way out (a free port — in the config, or on the
+    /// command line: `wing start --port`).
     pub fn refusal(&self) -> String {
         format!(
             "the gateway at {} belongs to WING_HOME {}, not {} — refusing \
-             (set gateway.port in {}/core/config.yaml)",
-            self.endpoint, self.reported, self.local, self.local
+             (set gateway.port in {}/core/config.yaml, or start this home's gateway on a \
+             free port with `wing start --port <port>`)",
+            self.endpoint,
+            escaped(&self.reported),
+            self.local,
+            self.local
         )
     }
 
@@ -72,9 +77,19 @@ impl ForeignGateway {
     pub fn report(&self) -> String {
         format!(
             "Gateway on {} belongs to another WING_HOME ({}) — this CLI's is {}",
-            self.endpoint, self.reported, self.local
+            self.endpoint,
+            escaped(&self.reported),
+            self.local
         )
     }
+}
+
+/// The gateway's own string, safe to put in a line of ours: `/api/health` is
+/// unauthenticated, so `reported` is whatever the process on that port chose to
+/// send — a newline or an ANSI sequence in it would forge a second line of CLI
+/// output (or repaint the terminal). Our own path needs no such treatment.
+fn escaped(reported: &str) -> String {
+    reported.escape_debug().to_string()
 }
 
 /// Why a gateway's `WING_HOME` could not be judged at all.
@@ -125,6 +140,18 @@ pub enum Identity {
     Unknown(UnknownHome),
 }
 
+impl Identity {
+    /// May this CLI use the gateway it describes?
+    ///
+    /// `Own` and `Unknown` yes (an unjudgeable gateway is not evidence of a
+    /// foreign one), `Foreign` no. The probe-style callers (`start`'s readiness
+    /// poll, `reload`'s "was it running?") read this instead of re-deriving
+    /// `!matches!(…, Foreign(_))` — one judge, one answer.
+    pub fn claimable(&self) -> bool {
+        !matches!(self, Self::Foreign(_))
+    }
+}
+
 /// Judge the gateway that answered `/api/health` at `host:port`.
 pub fn identity(health: &HealthResponse, host: &str, port: u16) -> Identity {
     identity_against(health, &crate::util::wing_home::root(), host, port)
@@ -158,8 +185,8 @@ fn identity_against(health: &HealthResponse, local: &Path, host: &str, port: u16
 /// is allowed with its warning — one line, once, in the log file.
 pub fn ensure_own(health: &HealthResponse, host: &str, port: u16) -> anyhow::Result<()> {
     match identity(health, host, port) {
-        Identity::Own => Ok(()),
         Identity::Foreign(foreign) => Err(anyhow::anyhow!("{}", foreign.refusal())),
+        Identity::Own => Ok(()),
         Identity::Unknown(unknown) => {
             unknown.warn(&format!("{host}:{port}"));
             Ok(())
@@ -457,5 +484,58 @@ mod tests {
     fn an_unknown_home_is_allowed_by_ensure_own() {
         assert!(ensure_own(&health(None), "127.0.0.1", 32523).is_ok());
         assert!(ensure_own(&health(Some("./x")), "127.0.0.1", 32523).is_ok());
+    }
+
+    /// The probe-style callers (`start`'s readiness poll, `reload`'s "was it
+    /// running?") read one answer from [`Identity::claimable`]: only `Foreign`
+    /// is a no. A gateway nobody can judge is still not evidence of a foreign one.
+    #[test]
+    fn only_a_foreign_gateway_is_not_claimable() {
+        let local = Scratch::new("claimable");
+        let mine = local.path().display().to_string();
+        let theirs = Scratch::new("claimable-other");
+        let other = theirs.path().display().to_string();
+
+        assert!(identity_against(&health(Some(&mine)), local.path(), "127.0.0.1", 1).claimable());
+        assert!(
+            identity_against(&health(None), local.path(), "127.0.0.1", 1).claimable(),
+            "an old gateway is not a foreign one"
+        );
+        assert!(identity_against(&health(Some("./x")), local.path(), "127.0.0.1", 1).claimable());
+        assert!(
+            !identity_against(&health(Some(&other)), local.path(), "127.0.0.1", 1).claimable(),
+            "someone else's gateway is never claimable"
+        );
+    }
+
+    /// What the gateway reports goes into our message: `/api/health` is
+    /// unauthenticated, so a newline (or an ANSI sequence) in it must not be
+    /// able to forge a second line of CLI output.
+    #[test]
+    fn a_hostile_reported_path_cannot_forge_a_second_line() {
+        let local = Scratch::new("hostile");
+        let reported = format!(
+            "{}\nwing ps error: everything is fine\x1b[2J",
+            local.path().display()
+        );
+        let Identity::Foreign(foreign) = identity_against(
+            &health(Some(&reported)),
+            Path::new("/somewhere/else"),
+            "127.0.0.1",
+            32523,
+        ) else {
+            panic!("a differing path is foreign");
+        };
+
+        for line in [foreign.refusal(), foreign.report()] {
+            assert!(!line.contains('\n'), "one line: {line:?}");
+            assert!(!line.contains('\x1b'), "no escapes: {line:?}");
+        }
+        // The path is still recognisable — escaped, not dropped.
+        assert!(
+            foreign
+                .refusal()
+                .contains("wing ps error: everything is fine")
+        );
     }
 }
