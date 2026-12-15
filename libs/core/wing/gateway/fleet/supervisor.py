@@ -18,6 +18,10 @@ from .transport import LOOPBACK, Tunnel, TunnelFactory, open_ssh_tunnel
 
 _INITIAL_BACKOFF = 1.0
 _MAX_BACKOFF = 60.0
+#: 连续失败到这个数之后，主机被当作「长期不可达」：退避上限从 interval 抬到
+#: ``interval * _FAILURE_BACKOFF_MULTIPLE``（60 s 的主机 → 30 分钟一次探测）。
+_FAILURE_STREAK = 6
+_FAILURE_BACKOFF_MULTIPLE = 30
 _PROXY_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
 
 
@@ -48,6 +52,8 @@ class _Host:
     probe_requested: asyncio.Event = field(default_factory=asyncio.Event)
     probe_complete: asyncio.Future[None] | None = None
     failures: int = 0
+    #: 上一次已经写进日志的失败原因（同一原因不重复刷屏）。
+    reported: str | None = None
 
     def snapshot(self) -> FleetHost:
         return FleetHost(
@@ -70,6 +76,14 @@ class _Host:
         if self.probe_complete is not None:
             self.probe_complete.set_result(None)
             self.probe_complete = None
+
+
+def _backoff_delay(failures: int, interval: float) -> float:
+    """下一次探测前等多久（秒）。纯函数：单测直接对序列断言，不需要假时钟。"""
+    cap = min(_MAX_BACKOFF, interval)
+    if failures >= _FAILURE_STREAK:
+        cap = max(cap, interval * _FAILURE_BACKOFF_MULTIPLE)
+    return min(_INITIAL_BACKOFF * 2**failures, cap)
 
 
 class FleetSupervisor:
@@ -207,10 +221,15 @@ class FleetSupervisor:
                     )
                     await self._watch_tunnel(host, host.connection)
                 except (OSError, TimeoutError, ValueError, httpx.HTTPError) as exc:
-                    detail = (
-                        str(exc) or "Timed out connecting to the SSH host or Gateway"
+                    detail = " ".join(
+                        (
+                            str(exc)
+                            or "Timed out connecting to the SSH host or Gateway"
+                        ).split()
                     )
-                    log.debug(f"Fleet host {host.spec.alias}: {detail}")
+                    if detail != host.reported:
+                        host.reported = detail
+                        log.debug(f"Fleet host {host.spec.alias}: {detail}")
                     host.offline(detail)
                 except Exception as exc:
                     host.offline(str(exc) or type(exc).__name__)
@@ -239,12 +258,10 @@ class FleetSupervisor:
 
     @staticmethod
     async def _backoff(host: _Host) -> None:
-        delay = min(_INITIAL_BACKOFF * 2**host.failures, _MAX_BACKOFF)
+        delay = _backoff_delay(host.failures, host.interval)
         host.failures = min(host.failures + 1, 16)
         try:
-            await asyncio.wait_for(
-                host.probe_requested.wait(), min(delay, host.interval)
-            )
+            await asyncio.wait_for(host.probe_requested.wait(), delay)
         except TimeoutError:
             pass
 
@@ -291,6 +308,7 @@ class FleetSupervisor:
                     if lost.done() or exited.done() or connection.lost.is_set():
                         raise OSError("SSH tunnel disconnected")
                     host.failures = 0
+                    host.reported = None
                     host.health = health
                     host.last_probe = time.time()
                     host.error = None

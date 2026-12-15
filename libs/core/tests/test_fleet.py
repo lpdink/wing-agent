@@ -1,4 +1,6 @@
 import asyncio
+import logging
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 import httpx
@@ -604,5 +606,173 @@ async def test_supervisor_restarts_a_failed_worker_with_backoff(
         assert any(
             "unclassified health failure" in message for message in wing_warnings
         )
+    finally:
+        await fleet.stop()
+
+
+@pytest.mark.parametrize(
+    ("interval", "expected"),
+    [
+        # 60 s 主机：前 6 次与今天逐字相同，之后由 30 × interval 封顶（30 min）
+        (
+            60,
+            [
+                1,
+                2,
+                4,
+                8,
+                16,
+                32,
+                64,
+                128,
+                256,
+                512,
+                1024,
+                1800,
+                1800,
+                1800,
+                1800,
+                1800,
+                1800,
+            ],
+        ),
+        # interval < _MAX_BACKOFF：前 6 次被 interval 截住，之后由 30 × interval 决定
+        (
+            5,
+            [1, 2, 4, 5, 5, 5, 64, 128, 150, 150, 150, 150, 150, 150, 150, 150, 150],
+        ),
+        # interval > _MAX_BACKOFF：前 6 次被 _MAX_BACKOFF 截住，之后由 30 × interval 决定
+        (
+            300,
+            [
+                1,
+                2,
+                4,
+                8,
+                16,
+                32,
+                64,
+                128,
+                256,
+                512,
+                1024,
+                2048,
+                4096,
+                8192,
+                9000,
+                9000,
+                9000,
+            ],
+        ),
+    ],
+)
+def test_backoff_delay_retreats_only_after_a_six_failure_streak(interval, expected):
+    assert [
+        supervisor_module._backoff_delay(failures, interval)
+        for failures in range(len(expected))
+    ] == expected
+
+
+def test_backoff_delay_never_shrinks_the_wait_as_failures_pile_up():
+    for interval in (0.1, 5, 60, 300):
+        delays = [
+            supervisor_module._backoff_delay(failures, interval)
+            for failures in range(17)
+        ]
+        assert delays == sorted(delays)
+        assert all(delay > 0 for delay in delays)
+
+
+class _DebugCapture(logging.Handler):
+    """捕获 ``wing`` logger 的 DEBUG 消息（``propagate=False``，caplog 抓不到）。"""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.fixture
+def fleet_debug_logs() -> Iterator[list[str]]:
+    logger = logging.getLogger("wing")
+    handler = _DebugCapture()
+    previous_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        yield handler.messages
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+
+
+async def _settle(predicate: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_supervisor_logs_a_failure_line_only_when_the_reason_changes(
+    tmp_path, monkeypatch, fleet_debug_logs
+):
+    collapsed = "Host key verification failed. Connection closed by UNKNOWN port 65535"
+    key_failure = (
+        "Host key verification failed.\n  Connection closed by UNKNOWN port 65535\n"
+    )
+    reason: list[str | None] = [key_failure]
+
+    async def open_tunnel(host, _timeout):
+        if reason[0] is not None:
+            raise OSError(reason[0])
+        return FakeTunnel(host.port)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        supervisor_module.httpx,
+        "AsyncClient",
+        lambda **kwargs: client(
+            transport=httpx.MockTransport(lambda request: _healthy_report()), **kwargs
+        ),
+    )
+    monkeypatch.setattr(supervisor_module, "_INITIAL_BACKOFF", 0.01)
+    path = tmp_path / "config"
+    path.write_text("Host dev\n HostName dev.example\n")
+    fleet = FleetSupervisor(tunnel_factory=open_tunnel, ssh_config=path)
+    config = FleetConfig(include=["dev"])
+
+    def lines() -> list[str]:
+        return [m for m in fleet_debug_logs if m.startswith("Fleet host dev: ")]
+
+    await fleet.start(config)
+    try:
+        # 同一个原因连续失败三次：只有一行，且 ssh stderr 的换行折成空格
+        await _settle(lambda: fleet._hosts["dev"].failures >= 3)
+        assert lines() == [f"Fleet host dev: {collapsed}"]
+
+        # 原因变了才写第二行
+        reason[0] = "Connection refused"
+        await _settle(lambda: fleet._hosts["dev"].failures >= 5)
+        assert lines() == [
+            f"Fleet host dev: {collapsed}",
+            "Fleet host dev: Connection refused",
+        ]
+
+        # 通一次之后 reported 清零：同一个原因再出现仍然写一行
+        reason[0] = None
+        await _settle(lambda: fleet.target("dev")[1] is not None)
+        connection = fleet.target("dev")[1]
+        assert connection is not None
+        reason[0] = key_failure
+        fleet.lost("dev", connection)
+        await _settle(lambda: fleet._hosts["dev"].failures >= 2)
+        assert lines() == [
+            f"Fleet host dev: {collapsed}",
+            "Fleet host dev: Connection refused",
+            "Fleet host dev: SSH tunnel disconnected",
+            f"Fleet host dev: {collapsed}",
+        ]
     finally:
         await fleet.stop()
