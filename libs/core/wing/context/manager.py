@@ -583,9 +583,26 @@ class ContextManager:
         prospective = (
             [*messages, next_message] if next_message is not None else messages
         )
-        if self.compactor is None or not self.compactor.need_apply_compact(
-            prospective, server_tokens
-        ):
+        compactor = self.compactor
+        if compactor is None:
+            return False
+        # 换入判定取「服务端口径」与「本地估算(prospective)」的大者：服务端口径只量到
+        # **上一次**调用为止的窗口（`resolve_context_tokens` 在有服务端数字时直接短路掉
+        # messages 这一位），这一轮新增的输入 / 工具结果进不了判定——于是每个压缩周期都
+        # 会先发出一发越过声明窗口的请求；上游按窗口硬校验时那一发是 400，而没有成功
+        # 响应就没有新 usage ⇒ 锚点永远到不了窗口 ⇒ 换入永不触发（会话只能手动 /compact）。
+        #
+        # 估算按设计高估约 10%（`token_counter.py`），只会让已经算好的摘要**早一点**换入
+        # （切点与摘要内容仍由 pending 的 start/end uuid 决定）。它只 sum 消息、不含
+        # tools / system prompt：`锚点已跨窗 ⇒ 估算 ≥ 窗口` 因此还依赖
+        # `tools + system ≤ 0.091 × 窗口`（500k 窗口 + 默认工具集显然成立；窗口调小或
+        # 工具变多时这条不变量会松）。
+        #
+        # 不动 `need_apply_compact`：它被 test_compactor.py 钉死为 server-wins 契约，
+        # 而「这一轮会不会越窗」是组装期的决策，只有这里知道下一轮要带什么。
+        measured = server_tokens or 0
+        estimated = compactor.context_tokens(prospective, None)
+        if max(measured, estimated) < compactor.context_window_tokens:
             return False
         tools = current_tools()
         self._apply_pending_compact(messages, end_idx, next_message=next_message)
@@ -929,8 +946,10 @@ class ContextManager:
     def _last_prompt_tokens(self) -> int | None:
         """服务端回传的真实 context 大小（信任区间里最后一条 assistant 的 usage）。
 
-        这是压缩两个阈值的唯一数字（`need_early_trigger` / `need_apply_compact`），与
-        `context_stats` 同一口径；没有可信 usage 时返回 None（调用方退回本地估算）。
+        early 触发（`need_early_trigger`）与 `context_stats` 的唯一口径；没有可信 usage
+        时返回 None（调用方退回本地估算）。换入判定另取 `max(它, 本地估算(prospective))`
+        ——它只量到**上一次**调用为止的窗口，这一轮新增的输入 / 工具结果看不见
+        （见 `_try_apply_pending_compact`）。
         """
         anchor = self._usage_anchor()
         return None if anchor is None else anchor[1]

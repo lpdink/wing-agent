@@ -320,6 +320,10 @@ class Compactor:
       - Early trigger: tokens >= compact_window_tokens → 后台异步压缩
       - Apply:         tokens >= context_window_tokens → 换入预计算结果
 
+    阈值判断的 `tokens` 走 `context_tokens`（服务端 usage 优先）；Apply 的**决策**在
+    `ContextManager._try_apply_pending_compact` 里另取 `max(服务端口径, 本地估算
+    (prospective))`——服务端口径量不到这一轮新增的输入 / 工具结果。
+
     换入只能替换被摘要过的区间：切点由模块级 `pick_cut` 给出（触发那次测量覆盖的前缀），
     换入时保留区 = 触发之后新增的那段。
     """

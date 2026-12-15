@@ -13,6 +13,11 @@ head。`_last_prompt_tokens` 是 `resolve_context_tokens` 的唯一来源（压�
 
 本文件用真实的请求组装路径（`get_messages_for_llm` → `_last_prompt_tokens`）复现这条
 序列，不手工摆私有状态。阈值按千级设置，让 early / apply 在几步内确定性触发。
+
+文件末尾另有一组用例守换入判定的**另一侧**：服务端口径只量到上一次调用为止，锚点还在
+窗口内、而这一轮新增的输入 / 工具结果把本地估算顶过窗口时，待换入的摘要必须在**这一发
+请求发出之前**换入（`_try_apply_pending_compact` 取 `max(服务端口径, 本地估算)`）——
+否则每个压缩周期都会先发出一发越过声明窗口的请求。
 """
 
 from __future__ import annotations
@@ -567,4 +572,93 @@ async def test_append_with_pending_compact_only_writes_when_threshold_is_met(tmp
         "reply one",
         "beta",
     ], cm.get_context_window()
+    assert cm._pending_compact_result is None
+
+
+#: 锚点在窗口内（< apply = 1000）但已过 early（≥ 600）：后台压缩照样产出 pending，
+#: 换入判定这一轮只剩「这一次请求会不会把窗口顶过去」。
+ANCHOR_INSIDE_WINDOW = 900
+
+#: 顶过窗口的输入：ASCII 估算 0.3 token/char → ~997 token，加上窗口里的两条消息
+#: 合计 1016 > 1000（本地估算，与锚点 900 无关）。
+OVERSIZED_INPUT = "x" * 3300
+
+
+async def _drive_to_pending_below_apply(cm: ContextManager) -> None:
+    """把链推进到「摘要已算好、锚点仍在窗口内」：900 ≥ early(600) 但 < apply(1000)。"""
+    cm.add_message(Message(role="user", content="alpha"))
+    cm.add_message(_turn_reply("reply one", prompt_tokens=ANCHOR_INSIDE_WINDOW))
+    await _assemble(cm)  # 900 ≥ early(600) → 起后台压缩（区间 = [alpha]）
+    assert cm._pending_compact_task is not None, "early compact 没被触发"
+    await cm._pending_compact_task
+    assert cm._pending_compact_result is not None
+    assert cm._last_prompt_tokens() == ANCHOR_INSIDE_WINDOW
+
+
+@pytest.mark.asyncio
+async def test_append_with_pending_compact_applies_when_this_request_crosses_the_window(
+    tmp_dir,
+):
+    """锚点在窗口内，但这一发的输入顶过窗口 ⇒ 请求发出前就换入（不冒一发越窗请求）。
+
+    `resolve_context_tokens` 有服务端数字就短路掉 messages，换入判定因此只看得见
+    **上一次**调用报的 900（< 窗口 1000）——这一轮新增的输入只有本地估算看得见。
+    不取大者就会先发出一发越过声明窗口的请求（上游硬校验时是 400，那一发没有新
+    usage ⇒ 锚点永远到不了窗口 ⇒ 换入永不触发）。
+    """
+    cm = _make_cm(tmp_dir)
+    await _drive_to_pending_below_apply(cm)
+
+    incoming = Message(role="user", content=OVERSIZED_INPUT)
+    compactor = cm.compactor
+    assert compactor is not None
+    # 前提：锚点（900）在窗口内，而 prospective 的本地估算顶过窗口。
+    assert (
+        compactor.context_tokens([*cm.get_context_window(), incoming], None)
+        >= CONTEXT_WINDOW
+    )
+    assert cm.append_with_pending_compact(incoming, lambda: []) is True
+    assert [m.content for m in cm.get_context_window()] == [
+        APPLIED_NODE,
+        "reply one",
+        OVERSIZED_INPUT,
+    ], cm.get_context_window()
+    assert cm._pending_compact_result is None
+
+
+@pytest.mark.asyncio
+async def test_append_with_pending_compact_waits_when_this_request_stays_inside(
+    tmp_dir,
+):
+    """锚点 < 窗口、这一发也顶不过窗口 ⇒ 原样 False，pending 留着（不是「总是早换」）。"""
+    cm = _make_cm(tmp_dir)
+    await _drive_to_pending_below_apply(cm)
+
+    incoming = Message(role="user", content="beta")
+    compactor = cm.compactor
+    assert compactor is not None
+    assert (
+        compactor.context_tokens([*cm.get_context_window(), incoming], None)
+        < CONTEXT_WINDOW
+    )
+    assert cm.append_with_pending_compact(incoming, lambda: []) is False
+    assert [m.content for m in cm.get_context_window()] == ["alpha", "reply one"]
+    assert cm._pending_compact_result is not None
+
+
+@pytest.mark.asyncio
+async def test_assembled_request_applies_pending_when_this_turn_crosses_the_window(
+    tmp_dir,
+):
+    """Step 1 的另一条入口：这一轮的工具结果已落链、估算顶过窗口 ⇒ 组装时就换入。
+
+    `get_messages_for_llm` 的 Step 1 不带 `next_message`——新增的消息（这一轮的工具
+    结果）已经在链上；锚点仍然只量到上一次调用（900 < 1000），本地估算看得见它。
+    """
+    cm = _make_cm(tmp_dir)
+    await _drive_to_pending_below_apply(cm)
+
+    cm.add_message(Message(role="tool", tool_call_id="call-1", content=OVERSIZED_INPUT))
+    contents = [m.content for m in await _assemble(cm)]
+    assert contents[1:] == [APPLIED_NODE, "reply one", OVERSIZED_INPUT], contents
     assert cm._pending_compact_result is None
