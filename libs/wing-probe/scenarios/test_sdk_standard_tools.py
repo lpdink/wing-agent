@@ -410,8 +410,8 @@ async def test_search_tools_glob_and_grep_modes(probe: Probe) -> None:
         assert res["g-baddir"]["tool_result"] == "glob: nope: No such directory"
 
         # ── Grep ────────────────────────────────────────────────
-        # Grep 默认不带 `--glob`，`sub2/.ignore` 真的会把 ignored.txt 藏起来；Glob 恒带 `--glob <pattern>`，ripgrep 的
-        # ignore 规则在那条路径上不生效（实测 rg 15），所以 respect_gitignore 在 Glob 侧不可观测（信号由 `gr-fwm` 承担）。
+        # Grep 默认不带 `--glob`，`sub2/.ignore` 真的会把 ignored.txt 藏起来；Glob 恒带 `--glob <pattern>`，
+        # ripgrep 的 ignore 规则在那条路径上不生效（实测 rg 15），故 Glob 侧不可观测（信号由 `gr-fwm` 承担）。
         assert set(res["gr-fwm"]["tool_result"].splitlines()) == {
             "./ctx.txt",
             "./sub2/keep.txt",

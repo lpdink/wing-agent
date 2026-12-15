@@ -178,9 +178,9 @@ async def handle_ws(ws: WebSocket) -> None:
                 ):
                     record_error("ws", "invalid_frame")
                 log.error(f"Failed to handle request: {e}")
-                # 错误帧携带**帧层关联上下文**：ClientRequest 帧在上面的 set_request_context 里设过 session / request
-                # 归属，这里原样带上（request_id 是客户端自己生成、随帧带来的那个），客户端据此把"服务端拒绝"关联回刚发出
-                # 的消息。非 ClientRequest 帧与非法 request_id 都不绑上下文 → 两字段为 None / 新 uuid。
+                # 错误帧携带**帧层关联上下文**：ClientRequest 帧在上面的 set_request_context 里设过 session /
+                # request 归属，这里原样带上（request_id 是客户端自己生成、随帧带来的那个），客户端据此把"服务端
+                # 拒绝"关联回刚发出的消息。非 ClientRequest 帧与非法 request_id 都不绑上下文。
                 ctx = get_request_context()
                 # 「请求输入非法」是客户端的问题，不是服务端炸了：与 HTTP 的
                 # 400 同口径（WS 没有状态码，状态码放在错误帧里供脚本分流）。

@@ -1050,9 +1050,9 @@ impl StreamingRender {
                 if indent_of(line) == 0
                     && let Some((fc, fl, info)) = fence_open(line)
                 {
-                    // A column-0 fence ends the list (an indented fence stays inside the item). The line is the OPENER and
-                    // is consumed here — returning it to FencedCode would make the splitter read it as its own closer
-                    // (a bare fence matches `is_fence_close`), promoting an empty block and rendering the body as prose.
+                    // A column-0 fence ends the list (an indented fence stays inside the item). The line is the OPENER
+                    // and is consumed here — returning it to FencedCode would make the splitter read it as its own
+                    // closer (a bare fence matches `is_fence_close`), promoting an empty block and rendering prose.
                     self.close_slice(line_start);
                     self.open_code_cache(fc, fl, info);
                     self.split.mode = Mode::FencedCode(FenceTrack::plain(fc, fl));

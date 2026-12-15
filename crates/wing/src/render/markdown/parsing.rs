@@ -505,9 +505,9 @@ pub(crate) fn handle_end_tag(tag: TagEnd, ctx: &mut MarkdownContext<'_>) {
                     is_image,
                     lines_at_start,
                 } = link;
-                // The alt text as written, captured before the destination / location-suffix segments are appended below.
-                // Guarded like that branch: a soft break inside the label flushes the label's line, so the saved index can
-                // point past the new line's end — the slice is empty, and `alt` is only used when no break occurred.
+                // The alt text as written, captured before the destination / location-suffix segments are appended
+                // below. Guarded like that branch: a soft break inside the label flushes the label's line, so the
+                // saved index can point past the new line's end — the slice is empty, and `alt` needs no break.
                 let alt = if is_image {
                     ctx.current_line
                         .segments

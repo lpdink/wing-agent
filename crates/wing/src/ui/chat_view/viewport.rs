@@ -379,13 +379,13 @@ impl Widget for ChatViewWidget<'_> {
                 cell_visible as u16,
             );
 
-            // User-message bubbles inset their text (2 left, 1 top, 1 bottom) and scroll it one row ahead of the cell
-            // (line 0 lives under the top padding). A picture's screen row must use the same two numbers as the Paragraph
-            // below — `cell_area.y + top_pad` and `skip - 1` — or it lands a row above the caption and paint refuses it.
+            // User-message bubbles inset their text (2 left, 1 top, 1 bottom) and scroll it one row ahead of the
+            // cell (line 0 lives under the top padding). A picture's screen row must use the same two numbers as
+            // the Paragraph below — `cell_area.y + top_pad` and `skip - 1` — or it lands a row above the caption.
             let user_pads = cached.cell().is_user_bubble().then(|| {
-                // Padding rows consume visible height only while on screen: once the cell top is scrolled past (skip > 0) the
-                // top padding is gone, and the bottom padding exists only when the cell end lies inside the window. Reserving
-                // both unconditionally clipped the last text row (big-paste / replay bug).
+                // Padding rows consume visible height only while on screen: once the cell top is scrolled past
+                // (skip > 0) the top padding is gone, and the bottom padding exists only when the cell end lies
+                // inside the window. Reserving both clipped the last text row (big-paste / replay bug).
                 (usize::from(skip == 0), usize::from(cell_end <= view_end))
             });
             let (img_render_y, img_skip, img_visible) = match user_pads {
@@ -410,8 +410,8 @@ impl Widget for ChatViewWidget<'_> {
                 },
             );
 
-            // Pre-wrapped cells (streaming Thinking / AssistantMessage, before and after their turn-end reconcile): every
-            // line is already ≤ width — blit the visible slice directly, no Paragraph wrap Composer, no to_vec clone.
+            // Pre-wrapped cells (streaming Thinking / AssistantMessage, before and after their turn-end
+            // reconcile): every line is already ≤ width — blit the visible slice, no Paragraph wrap, no clone.
             let epoch = cached.candidates_epoch();
             let prewrapped = cached.is_prewrapped(content_area.width, &self.ctx);
             let cell = cached.compute_cell_frame(content_area.width, &self.ctx);
@@ -465,8 +465,8 @@ impl Widget for ChatViewWidget<'_> {
             );
 
             // User messages (normal / pending / discarded): fill full-width background before text rendering —
-            // `Line.style(bg)` only covers text width (ratatui limit). Text renders in an inset area (2 left, 1 top,
-            // 1 bottom) whose inset is `media::LEFT_INSET` (shared with `frame`'s copy table and `cached_cell`'s wrap width).
+            // `Line.style(bg)` only covers text width (ratatui limit). Text renders in an inset area (2 left,
+            // 1 top, 1 bottom) whose inset is shared with `frame`'s copy table and `cached_cell`'s wrap width.
             if let Some((top_pad, bottom_pad)) = user_pads {
                 let bg = Style::default().bg(self.ctx.palette.surface);
                 for y in cell_area.y..cell_area.y + cell_area.height {

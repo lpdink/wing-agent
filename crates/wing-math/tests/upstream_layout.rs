@@ -1,5 +1,5 @@
-// wing: long-comment-ok vendored 出处头（内联保真度记录，见 crate 根 NOTICE）
 // ---------------------------------------------------------------------------
+// wing: long-comment-ok vendored 出处头（内联保真度记录，见 crate 根 NOTICE）
 // 来源（迁移的上游集成测试，断言一条未改）
 //   crate   : term-maths
 //   version : 1.0.0
@@ -9,6 +9,7 @@
 //
 // 本地改动（相对上游）：仅 `use term_maths::render;` -> `use wing_math::grid::render;`
 // 与文件头出处注释；测试函数与断言逐字保留。另跑 `cargo fmt`（纯空白差异）。
+// 门禁（根 AGENTS.md）：本出处头块内多一行 `// wing: long-comment-ok` 逃生标记（非上游原文）。
 // ---------------------------------------------------------------------------
 
 use wing_math::grid::render;

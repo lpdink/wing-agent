@@ -621,9 +621,9 @@ class ReActLoop:
                             observation.diverged if observation is not None else ""
                         ),
                     )
-                    # 已知边界：标准协议一次调用只有一条非零 usage 帧（末帧），「turn 账 == Σmetrics 事件」于是精确成立；
-                    # 若上游多帧报 usage、或传输重试在 usage 帧之后重放，事件账按帧累计而 turn 账 last-wins——两者可能漂移
-                    # （方向：账本多）。
+                    # 已知边界：标准协议一次调用只有一条非零 usage 帧（末帧），「turn 账 == Σmetrics 事件」于是精确
+                    # 成立；若上游多帧报 usage、或传输重试在 usage 帧之后重放，事件账按帧累计而 turn 账 last-wins
+                    # ——两者可能漂移（方向：账本多）。
         except asyncio.CancelledError:
             # 中断补提交：快照当前 accumulator（与 resume 未提交投影同源）。
             partial_blocks = provider.snapshot_blocks(self._current_acc)

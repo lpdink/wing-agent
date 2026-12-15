@@ -262,8 +262,8 @@ impl DiffView {
             Some(old) => {
                 let diff = TextDiff::from_lines(old.as_str(), self.new_text.as_str());
 
-                // Absolute line numbers: both counters start one line before the window, so every row — and the `@@` header
-                // `flush_block` derives from that starting pair — carries the real file line, not a window-relative index.
+                // Absolute line numbers: both counters start one line before the window, so every row — and the
+                // `@@` header `flush_block` derives from that pair — carries the real file line, not a window index.
                 let mut old_consumed = self.old_start_line.saturating_sub(1);
                 let mut new_consumed = self.new_start_line.saturating_sub(1);
                 let block_before = (old_consumed, new_consumed);

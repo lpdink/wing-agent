@@ -818,9 +818,9 @@ async fn run_turn(
             );
         };
 
-        // Ask 事件：elicitation 表单（或回退成逐题 permission，见 `ask` 模块）；答案经 WS `ClientRequest` 定向 resolve
-        // feedback waiter。就地 await（同会话至多一个在途 agent→client 请求，后续 ask 排队）；等作答时**同时等事件流
-        // 终止**：WS 一断就用默认答案收口（否则 `session/prompt` 只以连接消失告终）。`ask_settled` 是历史，落到别的分支。
+        // Ask 事件：elicitation 表单（或逐题 permission，见 `ask`）；答案经 WS `ClientRequest` 定向 resolve
+        // feedback waiter。就地 await（同会话至多一个在途 agent→client 请求，后续 ask 排队）；等作答时**同时
+        // 等事件流终止**：WS 一断就用默认答案收口（否则 `session/prompt` 只以连接消失告终）。
         if let WingEvent::Ask { tool_call_id, .. } = &event {
             // 三路收口：客户端作答 / 事件流已死（默认答案）/ **本会话已请求取消**——取消让事件循环
             // 立即恢复消费 `interrupted`，即使客户端仍开着权限卡或表单，`session/prompt` 也以 `cancelled` 收口。

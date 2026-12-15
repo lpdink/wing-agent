@@ -1123,9 +1123,9 @@ class ContextManager:
             parent_msg = self._messages.find(parent_uuid)
             assert isinstance(parent_msg, Message)
 
-            # 构造回退行——`unzip_last_uuid` 必须跟着走：parent 是压缩节点时，它是"被压缩区间在哪"的唯一编码，丢了会让
-            # 压缩前区间（乃至整段历史）从 /rewind、/fork 候选里消失。字段清单**刻意**不是"整条复制"：审计字段
-            # （usage / stop_reason / ts）不复制，其余消息属性照抄；assistant 的扁平字段是 content_blocks 派生物（见 test_rewind.py）。
+            # 构造回退行——`unzip_last_uuid` 必须跟着走：parent 是压缩节点时，它是"被压缩区间在哪"的唯一编码，
+            # 丢了会让压缩前区间（乃至整段历史）从 /rewind、/fork 候选里消失。字段清单**刻意**不是"整条复制"：
+            # 审计字段（usage / stop_reason / ts）不复制，其余消息属性照抄；assistant 的扁平字段是派生物，不抄。
             stored_flat = parent_msg.role != "assistant"
             rewind_msg = Message(
                 role=parent_msg.role,

@@ -194,9 +194,9 @@ fn the_neutral_layer_never_reaches_up() {
     assert_clean("shared", &sources, &needles);
 }
 
-// ── The frame entry point ───────────────────────────────────────
-// `ui::emoji_width` normalizes a finished frame before ratatui diffs it, and `tui::draw_frame` is the one function that does both; a *second* draw path calling `Terminal::draw` itself loses that silently (the emoji drift #181 comes back, and no test sees it: `TestBackend` copies cells instead of modelling a cursor). The rule is about *who may draw a frame*: only `tui/mod.rs`.
-// It is a text scan, not a type check (a test module is the file tail — `#[cfg(test)]` + `mod` — and a test-only file is declared as such): it can under-report, and then the fix is to make the file say what it is, not to widen this rule.
+// The frame entry point: `ui::emoji_width` normalizes a finished frame before ratatui diffs it, and
+// `tui::draw_frame` is the one function that does both. A second path calling `Terminal::draw` loses
+// that silently (emoji drift #181; `TestBackend` copies cells). Rule: only `tui/mod.rs`; text scan.
 
 /// The one file allowed to hand a frame to a terminal.
 const FRAME_ENTRY_POINT: &str = "tui/mod.rs";

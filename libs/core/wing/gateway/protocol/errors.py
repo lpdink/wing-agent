@@ -23,9 +23,9 @@ class ErrorResponse(BaseModel):
     uuid: str | None = Field(default=None, description="关联的消息 UUID")
 
 
-# ErrorResponse 是前后端错误形状的唯一约定，error_response() 是它唯一的序列化出口（exception handler 与
-# 鉴权中间件共用），wing-api-client 因此总能结构化解析。503 是**通用** service_unavailable：setup mode 的
-# 语义由调用方**显式**传 error="setup_mode"——写死在这里会让 Rust 侧的 is_setup_mode() 误判所有 503。
+# ErrorResponse 是前后端错误形状的唯一约定，error_response() 是它唯一的序列化出口（exception handler 与鉴权
+# 中间件共用），wing-api-client 总能结构化解析；仅收录会被产生的状态码。503 是**通用** service_unavailable，
+# setup mode 由调用方**显式**传 error="setup_mode"（setup_guard.py / app.py）——写死会让 is_setup_mode() 误判。
 HTTP_ERROR_TYPES: dict[int, str] = {
     400: "bad_request",
     401: "unauthorized",

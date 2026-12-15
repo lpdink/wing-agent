@@ -92,9 +92,9 @@ impl ActivePopup {
 
         // Session commands (`/session`, `/ss`): rich candidates fed by the list watch stream.
         if is_session_command(cmd) {
-            // 缓存只负责"先渲染旧行"：打开面板的那一刻由输入路径补发一次刷新（#147，见 `App::update_popup_from_input`），
-            // 不再是"有缓存就不取数"的判据。**空列表也算抓过**——否则"抓到了 0 条"会退回"等待首帧"分支，每一次刷新
-            // 响应都再发一次请求（空列表请求环）。
+            // 缓存只负责"先渲染旧行"：打开面板那一刻由输入路径补发一次刷新（#147，见
+            // `App::update_popup_from_input`），不再是"有缓存就不取数"的判据。**空列表也算抓过**——否则
+            // "抓到了 0 条"会退回"等待首帧"分支，每次刷新响应都再发一次请求（空列表请求环）。
             if cache.sessions_fetched {
                 let candidates = &cache.sessions;
                 // must-select 命令精确匹配时保持 popup 打开（Enter = 确认选择）；

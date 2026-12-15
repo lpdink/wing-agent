@@ -230,9 +230,9 @@ impl App {
                 self.set_program_status(State::Idle, None);
             }
             WingEvent::Notice { level, message, .. } => {
-                // Informational only: deliberately does NOT call finish_turn() — retrying a failed LLM call means the turn
-                // is still running. The message is rendered as it arrives; `attempt` / `max_attempts` / `retry_in_s` stay
-                // on the event for structured consumers, but the body already spells the retry out (no second English copy).
+                // Informational only: deliberately does NOT call finish_turn() — retrying a failed LLM call means
+                // the turn is still running. The message is rendered as it arrives; `attempt` / `max_attempts` /
+                // `retry_in_s` stay on the event, but the body already spells the retry out (no second English copy).
                 let text = if message.is_empty() {
                     "notice".to_string()
                 } else {
@@ -467,8 +467,8 @@ impl App {
             } => {
                 if questions.is_empty() {
                     // Nothing to ask: an empty form would take the keyboard and answer with an empty string (an invalid
-                    // option that makes the backend re-ask). Answer cancelled instead, as ACP does for the same payload —
-                    // the waiter is resolved either way, so the turn never hangs.
+                    // option that makes the backend re-ask). Answer cancelled instead, as ACP does for the same payload
+                    // — the waiter is resolved either way, so the turn never hangs.
                     tracing::warn!(
                         tool_call_id = %tool_call_id,
                         "ask event carries no questions; answering as cancelled"
@@ -565,8 +565,8 @@ impl App {
                 ..
             } => {
                 // A model value without a declared label can mean an **old gateway** (the field postdates the label
-                // `/api/models` already ships). Fall back to the local snapshot so a label the user has already seen is not
-                // dropped to the raw call name; lookup by id, else by call name (display only, never a resolution).
+                // `/api/models` ships). Fall back to the local snapshot so a label the user has seen is not dropped
+                // to the raw call name; lookup by id, else by call name (display only, never a resolution).
                 let model_display_name = match model.as_deref() {
                     Some(m) if model_display_name.is_none() => {
                         match model_id.as_deref().filter(|id| !id.trim().is_empty()) {

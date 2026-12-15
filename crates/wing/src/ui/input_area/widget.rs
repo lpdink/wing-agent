@@ -145,9 +145,9 @@ impl ComposerWidget<'_> {
             let y = first_row_y + display_idx as u16;
             let vr = &vis_rows[vis_idx];
 
-            // The prompt glyph opens the draft — first visual row of the first logical line only. It is the pointer at the
-            // place typing lands, so it follows the draft: `accent` while something actually waits there, the card's own
-            // ink while the card is empty (the invitation must not look like content), the ghost's `dim` when keys are held.
+            // The prompt glyph opens the draft — first visual row of the first logical line only. It is the
+            // pointer at the place typing lands, so it follows the draft: `accent` while something waits there,
+            // the card's own ink while empty (invitation must not look like content), the ghost's `dim` when held.
             if chrome.card && vr.logical_line == 0 && vr.char_start == 0 {
                 let ink = match focus {
                     Focus::Draft => self.palette.accent,
@@ -165,8 +165,8 @@ impl ComposerWidget<'_> {
 
             let text_x = area.x + chrome.text_x;
 
-            // Empty first line → show the placeholder, in the card's own ink: it is a sentence that tells you what could
-            // go here, not something you wrote. A ghosted card drops it to `dim` with its draft.
+            // Empty first line → show the placeholder, in the card's own ink: it is a sentence that tells you
+            // what could go here, not something you wrote. A ghosted card drops it to `dim` with its draft.
             if vr.logical_line == 0 && vr.char_start == 0 && !has_draft {
                 let placeholder_w = self.input.placeholder.width();
                 let placeholder = if placeholder_w > text_area_w {

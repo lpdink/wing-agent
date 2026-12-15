@@ -317,9 +317,9 @@ impl GatewayClient {
                     .deadline()
                     .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
                 tokio::select! {
-                    // Zero-traffic shutdown: `event_rx` lives inside GatewayClient, so dropping the client closes the channel
-                    // and wakes us here. Without this branch an idle connection would keep this task and its socket alive
-                    // forever, leaking an fd per abandoned client.
+                    // Zero-traffic shutdown: `event_rx` lives inside GatewayClient, so dropping the client closes the
+                    // channel and wakes us here. Without this branch an idle connection would keep this task and its
+                    // socket alive forever, leaking an fd per abandoned client.
                     _ = event_tx.closed() => break CloseReason::ChannelClosed,
                     _ = tokio::time::sleep_until(reassembly_deadline),
                         if reassembler.is_assembling() =>

@@ -61,9 +61,9 @@ if TYPE_CHECKING:
     from wing.media import MediaAccess
 
 
-# ── 打断收口阶梯 ── 取消可能被吸收（CancelledError 未投递）：可重投的等待再 cancel 一次会重新投递，线程池
-# future 只能挂账——故收口有界：单次等待盖过 `_INTERRUPT_GATHER_TIMEOUT`（5s 工具收尸；重投取消落在收尸窗口
-# 内会丢本轮 partial 提交），最坏 `_INTERRUPT_WAIT_SECONDS × _INTERRUPT_MAX_CANCELS`（~18s）后放手、保留旧 worker。
+# ── 打断收口阶梯 ──
+# 取消可能被吸收（CancelledError 未投递）：可重投的等待再 cancel 会重新投递，线程池 future 只能挂账——故收口
+# 有界（单次等待盖过 `_INTERRUPT_GATHER_TIMEOUT`；最坏 `_INTERRUPT_WAIT_SECONDS × _INTERRUPT_MAX_CANCELS`）。
 _INTERRUPT_WAIT_SECONDS = 6.0
 _INTERRUPT_MAX_CANCELS = 3
 

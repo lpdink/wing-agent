@@ -53,9 +53,9 @@ jobs:
         run: uv sync --locked --no-install-package wing-cli
 
       # 与本地**同一条命令**：ruff 覆盖 libs/ + scripts/、vulture 走 60 档 + 白名单
-      # （判据在 pyproject.toml）。分步调用会让两侧口径再次漂移，
-      # 所以这里只调 make；失败定位靠 make 回显的每条 `uv run`。
-      - name: Static checks (ruff / ty / vulture)
+      # （判据在 pyproject.toml），另有注释块门禁（`scripts/ci/comment_budget.py`，Python + Rust 源文件）
+      # 与脚本自检。分步调用会让两侧口径再次漂移，所以这里只调 make；失败定位靠 make 回显的每条 `uv run`。
+      - name: Static checks (ruff / ty / vulture / comment budget)
         run: make check-python
 
       - name: EventBus scale regression

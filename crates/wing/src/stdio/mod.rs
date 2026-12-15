@@ -417,8 +417,8 @@ pub fn filter_unknown_args(args: Vec<String>) -> Vec<String> {
                     }
                 }
             } else if !arg.contains('=') {
-                // Unknown --flag without =: heuristic — if the next token starts with '-', this flag is likely boolean
-                // (e.g. --verbose --system-prompt …); otherwise it likely takes a value (e.g. --permission-mode bypassPermissions).
+                // Unknown --flag without =: heuristic — if the next token starts with '-', this flag is likely
+                // boolean (e.g. --verbose --system-prompt …); otherwise it likely takes a value.
                 let next_is_flag = args.get(i + 1).is_some_and(|s| s.starts_with('-'));
                 if !next_is_flag {
                     // Skip the value token.

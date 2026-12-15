@@ -798,8 +798,8 @@ impl App {
                             let row = &rows[state.selected];
                             let typed_cmd = format!("/{}", filter);
                             if typed_cmd != row.name {
-                                // The draft is rewritten, so its *expanded* text is what has to survive: a chip in the arguments
-                                // stands for the pasted text, not its label (the label would be sent as the command's argument).
+                                // The draft is rewritten, so its *expanded* text must survive: a chip stands for the
+                                // pasted text, not its label (the label would be sent as the argument).
                                 let original = self.input.expand_and_get_text();
                                 let args = original.find(' ').map(|p| &original[p..]).unwrap_or("");
                                 self.input.set_text(&format!("{}{}", row.name, args));

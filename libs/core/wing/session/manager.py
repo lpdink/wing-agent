@@ -1267,8 +1267,8 @@ class SessionManager:
                     f"session '{canonical}' could not be moved back from the "
                     f"archive: {e}"
                 ) from e
-            # 恢复是显式动作 = 兴趣信号：刷新 last_interaction，否则自动 sweep 下一轮会按旧年龄把它立刻收回去。落盘失败只
-            # WARN——移动已完成，报错只会让调用方以为没恢复（下一轮 sweep 再看）。
+            # 恢复是显式动作 = 兴趣信号：刷新 last_interaction，否则自动 sweep 下一轮会按旧年龄把它立刻收回。
+            # 落盘失败只 WARN——移动已完成，报错只会让调用方以为没恢复。
             self._refresh_last_interaction(store, canonical)
             self._list_changed(canonical)
             self._archive_changed()
@@ -1368,8 +1368,8 @@ class SessionManager:
                 except OSError as e:
                     log.error(f"Archive sweep: {session_id!r} failed: {e}")
                 finally:
-                    # 批量 sweep 的候选可能上千（老用户升级后的第一轮）：候选之间让出事件循环，否则整批是一个同步长块——所有会话的
-                    # 流式输出与请求全停。单条候选内部（终检 → 逐出 → rename）仍是同一轮次。
+                    # 批量 sweep 的候选可能上千（老用户升级后的第一轮）：候选之间让出事件循环，否则整批是一个同步长
+                    # 块——所有会话的流式输出与请求全停。单条候选内部（终检 → 逐出 → rename）仍是同一轮次。
                     await asyncio.sleep(0)
         return archived
 

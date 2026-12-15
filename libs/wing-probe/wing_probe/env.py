@@ -1227,9 +1227,9 @@ class ProbeEnv:
         """注册剧本（转发给假 Provider 的注册表）。"""
         self.provider.register(model, script)
 
-    # ── 停止 ──────────────────────────────────────────────── 两条路径，判据：**这条 lane 之后还有没有人观察
-    # 「停机时发生的事」**——没有就 stop()（SIGKILL，不跑 lifespan，默认）；有就 shutdown()（POST /api/shutdown →
-    # 等进程自己退，唯一跑 lifespan 的入口）。需要观察停机语义的场景必须在场景体里显式调 shutdown()。
+    # ── 停止 ────────────────────────────────────────────────
+    # 判据：**这条 lane 之后还有没有人观察「停机时发生的事」**——没有就 stop()（SIGKILL，不跑 lifespan，默认）；
+    # 有就 shutdown()（POST /api/shutdown → 等进程自己退，唯一跑 lifespan 的入口），场景体里显式调用。
 
     async def stop(self) -> None:
         """**快**收尾：SIGKILL 网关（不跑 lifespan）+ 收假 Provider。

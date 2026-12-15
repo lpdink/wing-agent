@@ -763,9 +763,9 @@ fn bench_scroll(c: &mut Criterion) {
         let payload = payload(n);
         let mut view = ChatView::new();
         let mut buf = Buffer::empty(band());
-        // The session is already open: replayed and drawn once, so the caches are what a user has after the first frame.
-        // Scrolling repeats the production PageDown entry `page_down(chat_height - 2, chat_height)` (`app/modal.rs:447`),
-        // restarted from the top at the bottom edge (Ctrl+Home / `jump_top`), so one full pass walks the whole session.
+        // The session is already open: replayed and drawn once, so the caches are what a user has after the
+        // first frame. Scrolling repeats the production PageDown entry `page_down(chat_height - 2,
+        // chat_height)` (`app/modal.rs:447`), restarted from the top at the bottom edge (Ctrl+Home).
         replay(&mut view, &payload);
         draw_frame(&mut view, &mut buf, &palette, &layout);
         let span = view.content_height().max(1);

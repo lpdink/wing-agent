@@ -241,9 +241,9 @@ pub fn replay_messages(
                 chat.push_committed_user_message(uuid, body);
             }
             "assistant" => {
-                // Cell order mirrors the live stream (reasoning → text → tool calls): `push` inserts the ReAct separator
-                // whenever a text/thinking cell follows a ToolCall, so pushing calls first put the announcement below its
-                // own cards. Known limitation: text emitted *after* a tool_use inside one message is not recoverable.
+                // Cell order mirrors the live stream (reasoning → text → tool calls): `push` inserts the ReAct
+                // separator whenever a text/thinking cell follows a ToolCall, so pushing calls first put the
+                // announcement below its own cards. Known limitation: text after a tool_use is not recoverable.
 
                 // Reasoning content (thinking).
                 if let Some(reasoning) = &reasoning_content
@@ -277,9 +277,9 @@ pub fn replay_messages(
                     call_ids.push(tc.id);
                     chat.push(ChatCell::ToolCall(block));
                 }
-                // Where this message's cells end — the ask cards of **any** of its calls belong there: live pushes a card
-                // when the ask event arrives, i.e. once every call of the message has been drawn. Any tool can ask, so
-                // this is recorded per call rather than only for the tool that asks by name; an unclaimed anchor is inert.
+                // Where this message's cells end — the ask cards of **any** of its calls belong there: live pushes a
+                // card when the ask event arrives, i.e. once every call of the message has been drawn. Any tool can
+                // ask, so this is recorded per call; an unclaimed anchor is inert.
                 for tool_call_id in call_ids {
                     anchors.record(&tool_call_id, chat.len());
                 }
@@ -315,9 +315,9 @@ pub fn replay_messages(
                     }
                 });
 
-                // Known limitation: the stored projection carries no failure flag (`serialize_message` emits role / content
-                // / uuid / reasoning_content / tool_calls / tool_call_id only), so a replayed result always renders as
-                // success — a resumed failed call loses its red state. Honest fix: the projection carries the fact.
+                // Known limitation: the stored projection carries no failure flag (`serialize_message` emits role /
+                // content / uuid / reasoning_content / tool_calls / tool_call_id only), so a replayed result always
+                // renders as success — a resumed failed call loses its red state. The fix: carry the fact.
                 chat.set_tool_result_by_index(idx, content, true);
 
                 if let Some(cell) = todo_cell {

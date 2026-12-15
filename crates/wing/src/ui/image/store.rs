@@ -809,9 +809,9 @@ impl Worker {
         while let Ok(job) = jobs.recv() {
             let generation = job.generation;
             let stale = generation != self.generation.load(Ordering::Relaxed);
-            // A stale *encode* is dropped: the UI thread has already re-requested whatever it still needs. A stale *probe*
-            // is not, and must never be: it is a pure read whose answer is still the truth, and `absorb` arbitrates it by
-            // sequence — dropping it would leave the path stuck in `Pending` forever.
+            // A stale *encode* is dropped: the UI thread has already re-requested whatever it still needs. A
+            // stale *probe* is not, and must never be: it is a pure read whose answer is still the truth, and
+            // `absorb` arbitrates it by sequence — dropping it would leave the path stuck in `Pending`.
             if stale && matches!(job.kind, JobKind::Encode { .. }) {
                 continue;
             }

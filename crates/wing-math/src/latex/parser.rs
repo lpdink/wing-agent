@@ -1,5 +1,5 @@
-// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // ---------------------------------------------------------------------------
+// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // 来源（vendored，逐字内联）
 //   crate   : rust-latex-parser 0.1.0 — MIT, Copyright (c) 2026 William-Selna
 //             （原文见 crate 根 LICENSE-MIT-rust-latex-parser；上游 crate 未随包附 LICENSE 文件）
@@ -45,6 +45,8 @@
 //      因此有纯空白差异；已用「先 rustfmt 上游文件、再与本文件逐行 diff」核对，除上述改动外
 //      逐字一致（核对脚本见 crate 根 NOTICE 的「内联保真度」一节）。
 //   除以上九点外与上游逐字一致（含文件内联测试）。
+// 门禁（根 AGENTS.md）：出处头内多一行 `// wing: long-comment-ok` 逃生标记；另把我们自己写的 4 处
+// 「本地改动」注记压缩到 ≤3 行 × ≤120 列（只改措辞，语义未变）。
 // ---------------------------------------------------------------------------
 
 //! The parser. Turns LaTeX math strings into [`EqNode`] trees.
@@ -832,7 +834,7 @@ impl EqParser {
         let symbol = latex_to_unicode(&name).unwrap_or_else(|| format!("\\{}", name));
         // 本地改动（见文件头）：符号命令后的空格是**分隔两个对象**的语义空格（`\pi x` → `π x`），做法是把它
         // **退回输入流**（`self.pos -= 1`）让外层序列变成 `EqNode::Text(" ")`；**只在下一位是另一对象的
-        // 起点时才退**（判据见 `trailing_space_separates_objects`；`\pi ^2` / `x^{\top }` / `cases` 单元格 / 标点是反例）。
+        // 起点时才退**（判据 `trailing_space_separates_objects`：`\pi ^2`、`x^{\top }`、标点是反例）。
         if had_trailing_space && self.trailing_space_separates_objects() {
             self.pos -= 1;
         }

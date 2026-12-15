@@ -374,8 +374,8 @@ impl<'a> Scan<'a> {
                 let line = &self.text[i..line_end];
                 let content = &line[content_start(line)..];
                 if let Some(track) = self.fence {
-                    // Which lines are code is decided by the SHARED fence state machine (`FenceTrack::step`) — the same one
-                    // the streaming splitter drives, so the slice boundaries and this scanner cannot disagree about a fence.
+                    // Which lines are code is decided by the SHARED fence state machine (`FenceTrack::step`) — the same
+                    // one the streaming splitter drives, so slices and this scanner cannot disagree about a fence.
                     let (track_next, step) = track.step(line);
                     match step {
                         FenceStep::Closes => {
@@ -407,8 +407,8 @@ impl<'a> Scan<'a> {
                         continue;
                     }
                     if !container.holds(&prefix(line)) {
-                        // The container ended: the block is over and THIS line is markdown again (`> <div>` + `~~~` opens a
-                        // fence). A line that merely *carries a prefix* (`- a` inside a top-level block) does not end anything.
+                        // The container ended: the block is over and THIS line is markdown again (`> <div>` +
+                        // `~~~` opens a fence). A line that merely *carries a prefix* (`- a`) ends nothing.
                         self.in_html_block = None;
                     } else {
                         i = next;
@@ -428,9 +428,9 @@ impl<'a> Scan<'a> {
                     continue;
                 }
                 if self.ref_def_lines > 0 {
-                    // The destination and/or the title of the definition above: markdown is not parsed here either (the
-                    // destination is a URL). Only lines the definition can absorb count (CommonMark §4.7): a fence line
-                    // interrupts it, a title is `"…"` / `'…'` / `(…)` — else `[ref]: http://x` + `  ~~~` swallowed the fence.
+                    // The destination / title of the definition above: markdown is not parsed here either (the
+                    // destination is a URL). Only lines the definition can absorb count (CommonMark §4.7): a
+                    // fence interrupts it, a title is `"…"` / `'…'` / `(…)` — else `~~~` gets swallowed.
                     if self.ref_def_continuation(line) {
                         i = next;
                         line_start = next;
@@ -471,8 +471,8 @@ impl<'a> Scan<'a> {
                     continue;
                 }
                 if let Some(dest_missing) = reference_definition(content) {
-                    // `[label]: url "title"` — the destination is a URL, not prose: rewriting it would change what a click
-                    // opens. The destination and the title may continue on the next line.
+                    // `[label]: url "title"` — the destination is a URL, not prose: rewriting it would change what a
+                    // click opens. The destination and the title may continue on the next line.
                     self.ref_def_dest_missing = dest_missing;
                     self.ref_def_lines = if dest_missing { 2 } else { 1 };
                     i = next;

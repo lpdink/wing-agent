@@ -224,8 +224,8 @@ impl ChatView {
         let Some(mut at) = self.tool_call_index(tool_call_id) else {
             return Err(Box::new(cell));
         };
-        // Sibling group = contiguous derived cells anchored to this ToolCall. NOTE: new anchored derived cell types
-        // must be registered in this matches!, or they will be inserted before earlier siblings and break emission order.
+        // Sibling group = contiguous derived cells anchored to this ToolCall. NOTE: new anchored derived cell
+        // types must be registered in this matches!, or they sort before earlier siblings and break order.
         while self
             .cells
             .get(at + 1)

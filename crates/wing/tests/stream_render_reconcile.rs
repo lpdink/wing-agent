@@ -103,16 +103,16 @@ fn shapes() -> Vec<(&'static str, String)> {
             "intro\r\n\r\n```rust\r\nlet x = 1;\r\nlet y = 2;\r\n".into(),
         ),
         // --- streaming/reference reconciliations found on real sessions ---
-        // A blank line right before the closing fence is dropped by the reference (its body is `trim_end_matches('\n')`d);
-        // the code cache must hold it as provisional until a non-empty line follows, or a chunk boundary leaves an extra body line.
+        // A blank line right before the closing fence is dropped by the reference (its body is
+        // `trim_end_matches('\n')`d); the code cache must hold it as provisional until a non-empty line follows.
         ("fence_body_ends_blank", "```rust\nlet x = 1;\n\n```\n\nafter\n".into()),
         (
             "fence_body_ends_blanks",
             "intro\n\n```\nline one\n\n\n```\n\nafter\n".into(),
         ),
-        // A BARE fence that interrupts a list slice: the fence line is the opener and must not be reprocessed as its own
-        // closer (it has no info string, so a closer check matches it), or the splitter promotes an empty block and
-        // renders the body as prose.
+        // A BARE fence that interrupts a list slice: the fence line is the opener and must not be
+        // reprocessed as its own closer (it has no info string, so a closer check matches it), or the
+        // splitter promotes an empty block and renders the body as prose.
         (
             "list_then_bare_fence",
             "- item one\n- item two\n\n```\nlet x = 1;\n```\n\nafter the block\n".into(),
@@ -121,8 +121,8 @@ fn shapes() -> Vec<(&'static str, String)> {
             "list_immediately_then_bare_fence",
             "- item one\n- item two\n```\nlet x = 1;\n```\n\nafter\n".into(),
         ),
-        // An indented block that RESOLVES to nothing (an empty list item): the tail separator before it must not survive
-        // the collapse, and at the top of a cell the collapsed block's own blank line keeps the first-line prefix.
+        // An indented block that RESOLVES to nothing (an empty list item): the tail separator before it must
+        // not survive the collapse, and at the top of a cell the collapsed block's blank keeps the prefix.
         ("indented_block_empty_item", "intro\n\n    1.\n\n    2.\n".into()),
         (
             "indented_block_empty_item_first",
@@ -667,8 +667,8 @@ fn image_shapes() -> Vec<(&'static str, String)> {
             "image_at_the_top",
             "![first](./plots/a.png)\n\ntext after\n".into(),
         ),
-        // The picture is smaller than the box used to be: the box is now the fitted footprint (52×26 cells at width 120,
-        // 20×20 at width 40), so the anchor block shrinks with the header instead of reserving 36 rows.
+        // The picture is smaller than the box used to be: the box is now the fitted footprint (52×26 cells
+        // at width 120, 20×20 at width 40), so the anchor block shrinks with the header instead of 36 rows.
         (
             "image_smaller_than_the_box",
             "before\n\n![icon](./plots/small.png)\n\nafter\n".into(),
@@ -678,8 +678,8 @@ fn image_shapes() -> Vec<(&'static str, String)> {
             "![a](./plots/a.png)\n\n# Heading\n\nbody\n".into(),
         ),
         // --- a label that spans a soft break ---
-        // The soft break flushes the line the label opened on, so the saved segment index outlives the line it was
-        // recorded against. The shape must reconcile on both tiers and never panic (on `develop` it did, with ≥ 2 segments).
+        // The soft break flushes the line the label opened on, so the saved segment index outlives the line
+        // it was recorded against. The shape must reconcile on both tiers and never panic.
         (
             "image_multiline_alt",
             "foo `bar` ![l1\nl2](./plots/a.png)\n\nafter\n".into(),

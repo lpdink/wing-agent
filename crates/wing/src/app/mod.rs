@@ -851,8 +851,9 @@ impl App {
             // 不可绘 / 开屏版式都不记 —— 旧矩形因此不会继续吃滚轮）。
             self.geometry.record_aside(None);
 
-            // A selection is anchored to *content* coordinates, which only survive while the content is stable (cell add/remove/promote or a width change shifts the rows under a chat anchor; editing moves the text under a composer anchor) — abort rather than point the highlight at different text.
-            // Streamed chat text growth does not (it never moves an existing row), so it keeps the selection alive.
+            // A selection is anchored to *content* coordinates, which only survive while the content is stable
+            // (add/remove/promote a cell or change width → rows shift under a chat anchor; editing moves the
+            // draft text): abort rather than highlight other text. Streamed chat growth moves no row, so it stays.
             if self
                 .selection
                 .needs_abort(|region| self.selection_fingerprint(region))
@@ -860,8 +861,9 @@ impl App {
                 self.cancel_selection();
             }
 
-            // Layout: status (1) | chat (fill) | composer block | [popup]: the composer is a fixed block below the scrollable chat viewport, and its card carries frame + draft + both rails (activity / meta) so a running turn costs no row; card height is asked for in the columns it will really get (`chrome::card_area`).
-            // 空会话 = 开屏：牌子先建一次（宽度 = 终端整宽，开屏没有滚动条）排版才知道它多高 —— 整块与输入卡要一起算光学中心。
+            // Layout: status (1) | chat (fill) | composer block | [popup]: the composer is a fixed block below the
+            // scrollable chat viewport; its card carries frame + draft + rails (activity / meta), so a turn costs
+            // no row. 空会话 = 开屏：牌子先按终端整宽建一次才知道多高 —— 整块与输入卡一起算光学中心。
             let full_card_w = crate::ui::input_area::chrome::card_area(main).width;
             let mut composer_rows = VisualRows::default();
             let splash_plan =
@@ -964,9 +966,9 @@ impl App {
                 self.clear_scrollbar_interaction();
             }
 
-            // 旁路卡片（`/btw`）：聊天带与输入卡之间的一条 dock，只画上 / 左 / 右三条边，默认 tail-follow，指针在卡片上
-            // 滚轮时钉住顶行；紧贴输入卡时输入卡的上边框两角变成 `├`/`┤`（`connected_above`），两块连成整体。
-            // 三条 `let` 串成一条链：卡片状态、排版带、量好的行缺一条就整块跳过 —— 「画了 = 有卡片 = 记了几何」是结构事实。
+            // 旁路卡片（`/btw`）：聊天带与输入卡之间的一条 dock，只画上 / 左 / 右三条边，默认 tail-follow，
+            // 指针在卡片上滚轮时钉住顶行；紧贴输入卡时其上边框两角变成 `├`/`┤`（`connected_above`）。
+            // 三条 `let` 串成一条链：缺一条就整块跳过 —— 「画了 = 有卡片 = 记了几何」是结构事实。
             if let Some(rect) = bands.aside
                 && let Some(lines) = aside_lines.as_ref()
                 && let Some(card) = self.aside.as_mut()
@@ -992,8 +994,8 @@ impl App {
             }
 
             // The composer card — always visible; its rect is recorded in the frame geometry (mouse events arrive
-            // between frames, so hit testing works off the last frame's rect). Two rails carry what used to be rows:
-            // what the agent is doing (top) and where the session stands (bottom). 卡片在场时 Esc 先关卡片（`esc_closes_aside`）。
+            // between frames, so hit testing works off the last frame's rect). Rails: what the agent is doing
+            // (top), where the session stands (bottom). 卡片在场时 Esc 先关卡片（`esc_closes_aside`）。
             let esc_interrupts = !self.esc_closes_aside();
             let activity = if self.turn.working {
                 self.turn.started_at.map(|started_at| ActivityRail {
@@ -1120,8 +1122,9 @@ impl App {
                 }
             }
 
-            // Markdown pictures — the last write of the frame (`ui::image::paint`): nothing can land on a sixel anchor afterwards; overlays are respected by *not* drawing (a covered picture is skipped whole — a partial overdraw breaks the image), a drag selection keeps the frame text-only.
-            // The placement table is recorded before those gates: it is also the freshness lane's target set (`Images::observe_visible`).
+            // Markdown pictures — the last write of the frame (`ui::image::paint`): overlays are respected by
+            // *not* drawing (a covered picture is skipped whole; a drag selection keeps the frame text-only).
+            // The placement table is recorded before those gates (it is the freshness lane's target set).
             let clip = self.chat.geometry().area;
             let recorded = self.chat.frame_images();
             self.images.observe_visible(recorded);
@@ -1135,8 +1138,9 @@ impl App {
                     .paint(recorded, clip, &masks, frame.buffer_mut());
             }
 
-            // In-app text selection — painted after the toast and clipped to this frame's rect of the owning region; a pure `Buffer` patch that merges `REVERSED` into the cell styles the widgets produced, so no cell code knows about selections.
-            // The chat pass snapshots the visible rows (the release event lands between frames; the copy comes from what the user saw). 设置面板开着时不画：面板是**模态浮层**，键盘与指针都已归它（`background_pointer_blocked`），拖拽坐标落在 chat band 上（选区锚在内容坐标），高亮只会和卡片打架。
+            // In-app text selection — painted after the toast and clipped to this frame's rect of the owning
+            // region; a pure `Buffer` patch merging `REVERSED` into the cell styles, so no cell code knows about
+            // it. 设置面板开着时不画（模态浮层：键盘与指针都已归它），拖拽坐标落在 chat band 上只会和卡片打架。
             if self.selection.is_press_active() && self.settings_panel.is_none() {
                 match self.selection.region() {
                     Some(SelectionRegion::Chat) => {
@@ -1521,9 +1525,9 @@ pub async fn run_app(
                         app.input_dirty = true;
                     }
                     TermEvent::Mouse(mouse) => {
-                        // Discrete gestures (a wheel notch, a press, a release) are direct user actions: draw right away,
-                        // bypassing the 16 ms frame gate, like keys do. Pointer motion and drags arrive in bursts (~100 Hz) and
-                        // only mark the chat dirty so the gate coalesces them; events that change nothing ask for no redraw.
+                        // Discrete gestures (wheel notch, press, release) are direct user actions: draw right away,
+                        // skipping the 16 ms frame gate, like keys. Motion and drags come in bursts (~100 Hz) and only
+                        // mark the chat dirty (the gate coalesces them); a no-op event asks for no redraw.
                         match app.handle_mouse(mouse) {
                             MouseOutcome::Ignored => {}
                             MouseOutcome::Coalesced => app.chat_dirty = true,
@@ -1566,8 +1570,8 @@ pub async fn run_app(
                         }
                         // On focus regain, restore the correct title.
                         if focused {
-                            // The terminal re-shows its surface on focus regain and may have drifted from ratatui's buffer
-                            // (observed: stale glyphs on the status bar after switching tabs). Force a full repaint.
+                            // The terminal re-shows its surface on focus regain and may drift from ratatui's buffer
+                            // (observed: stale glyphs on the status bar after tab switches). Force a full repaint.
                             app.needs_full_redraw = true;
                             let dir = app.dir_label();
                             let title = if app.turn.working {
@@ -1580,7 +1584,7 @@ pub async fn run_app(
                             };
                             app.push_intent(AppIntent::SetTitle(title));
                         } else {
-                            // The button-up of an in-flight scrollbar drag may be delivered to whatever window took the focus —
+                            // The button-up of an in-flight scrollbar drag may land on whatever window took the focus —
                             // drop the interaction so the bar does not stay stuck in its dragged look.
                             app.clear_scrollbar_interaction();
                         }
@@ -1609,8 +1613,8 @@ pub async fn run_app(
                             // turn is active (a tool can only be pending mid-turn);
                             // gating here keeps idle sessions from scanning cells.
                             app.chat.tick_bash_timers();
-                            // Spinner animation / tool timers changed the UI — ONLY while a turn is active. An idle session's
-                            // ticks draw nothing; toasts are static (their expiry has its own timer arm).
+                            // Spinner animation / tool timers changed the UI — ONLY while a turn is active. Idle ticks
+                            // draw nothing; toasts are static (their expiry has its own timer arm).
                             app.chat_dirty = true;
                         }
                     }

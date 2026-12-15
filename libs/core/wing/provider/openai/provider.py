@@ -393,8 +393,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 if content:
                     state.content_chunks.append(content)
 
-                # 正文 / 思考 / tool 参数增量都是模型解码产出，都要打点：纯 tool call 响应缺了 tool 分支，decode TPS 恒为 0。
-                # 按原始 delta 判断而非解析产物（首片可能只带 id / name）；该时刻同时是首 token RT 的计时点。
+                # 正文 / 思考 / tool 参数增量都是模型解码产出，都要打点：纯 tool call 响应缺了 tool 分支，decode TPS
+                # 恒为 0。按原始 delta 判断而非解析产物（首片可能只带 id / name）；该时刻同时是首 token RT 的计时点。
                 if state.first_token_ts is None and (
                     content or reasoning or delta.get("tool_calls")
                 ):
@@ -426,8 +426,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                     tokens_per_sec=decode_tps,
                     model=model,
                     request_id=request_id,
-                    # 此刻已知的终止原因（标准帧序下 usage 帧在 finish_reason 帧之后到达）：带上它直播路径才看得到 length ≠ stop。
-                    # 帧序反了也不丢——终结帧永远携带权威值，取值侧按帧全量捕获。
+                    # 此刻已知的终止原因（标准帧序下 usage 帧在 finish_reason 之后到达）：带上它直播路径才看得到
+                    # length ≠ stop。帧序反了也不丢——终结帧永远携带权威值，取值侧按帧全量捕获。
                     stop_reason=state.stop_reason,
                 )
 
@@ -439,9 +439,9 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                     usage=chunk_usage,
                 )
 
-            # 流结束：产出权威 content_blocks（ReActLoop 以此为 Message 唯一组装依据）。usage 只带零 token 元信息——非零
-            # usage 已由带内 usage chunk 触发过 metrics 发射，此处再附着会造成 token 双计；流无带内 usage 时 Message.usage
-            # 仍保留 first_chunk_rt_ms 等。stop_reason 随最终 usage 传导（截断审计：length ≠ stop）。
+            # 流结束：产出权威 content_blocks（ReActLoop 以此为 Message 唯一组装依据）。usage 只带零 token 元
+            # 信息——非零 usage 已由带内 usage chunk 触发过 metrics 发射，此处再附着会造成 token 双计。
+            # stop_reason 随最终 usage 传导（截断审计：length ≠ stop）。
             yield LLMResponse(
                 content_blocks=self._build_content_blocks(
                     "".join(state.reasoning_chunks) or None,

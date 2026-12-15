@@ -170,7 +170,9 @@ pub fn symbol_width(symbol: &str) -> u16 {
 
 // ============================================================
 // ComposedLines — rendered lines + their link spans
-// ============================================================/// Rendered cell content: ratatui lines plus, for every line, the side
+// ============================================================
+
+/// Rendered cell content: ratatui lines plus, for every line, the side
 /// channels the ui layer needs — the link spans (OSC8 injection, click hit
 /// testing) and the image anchors (the drawing layer).
 ///

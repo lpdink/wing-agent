@@ -1263,9 +1263,9 @@ mod tests {
 
     #[test]
     fn the_nameplate_degrades_by_losing_the_tip_tail_never_by_wrapping() {
-        // 名牌是一行一条的：折行会把下面的东西全推下去（版面契约）。80 列终端（信息列 38 列）里，键位行与入口行
-        // 整行放得下；最宽的 tip（池子上限 36 + `Tip  ` 5 = 41）丢尾巴 —— 它由 `/tips` 兜底。这条线也是产品约束：
-        // 键位 / 入口行文案变长会在这里红。身份行不在这条线上（按**段**丢，见 `the_identity_row_never_widens_the_block`）。
+        // 名牌是一行一条的：折行会把下面的东西全推下去（版面契约）。80 列终端（信息列 38 列）里，键位行与
+        // 入口行整行放得下；最宽的 tip（池子上限 36 + `Tip  ` 5 = 41）丢尾巴 —— 它由 `/tips` 兜底。这条线
+        // 也是产品约束：文案变长会在这里红。身份行不在这条线上（按**段**丢）。
         let budget = 80 - 2 - (ART_COLS + ART_GAP);
         let [keys, tip, hints] = action_rows(&palette(), widest_tip(), None);
         // 除 tip 之外每条都过一遍（入口行也不例外：`TIPS_COMMAND` 改名、入口文案加列

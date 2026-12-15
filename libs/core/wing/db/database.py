@@ -66,7 +66,7 @@ DIAGNOSTIC_BUSY_TIMEOUT_MS = 250
 
 #: 空间回收（``Database.reclaim_free_pages``）的两个阈值——约束的是**可回收量**而不是停顿时长：占比 25%
 #: （否则文件 ≤ 1.33× 数据大小）、字节 64 MiB；常态下都不命中，巡检只是三条只读 PRAGMA。代价不由阈值收敛：
-#: VACUUM 整库重写，耗时随活数据量线性（几十 MiB ~1 s、几百 MB 数秒），期间 ``_lock`` 被占着且需同量临时空间。
+#: VACUUM 整库重写（耗时随活数据量线性、持 ``_lock``、需同量临时空间；磁盘满即失败，一行 WARNING，不降级）。
 RECLAIM_MIN_FREE_RATIO = 0.25
 RECLAIM_MIN_FREE_BYTES = 64 << 20
 

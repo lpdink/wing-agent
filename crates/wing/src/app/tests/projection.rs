@@ -883,7 +883,7 @@ fn test_sync_clears_stale_ask_panels_before_replay() {
 
 #[test]
 fn test_sync_diff_anchors_to_uncommitted_tool_call() {
-    // 6.12 (P1-1 regression lock): the tool_use that produced a diff is a *finalized* block → it is in the
+    // (P1-1 regression lock): the tool_use that produced a diff is a *finalized* block → it is in the
     // uncommitted projection → replayed (step 2) before events (step 4) → the diff anchors AFTER its
     // ToolCall cell, not at the tail.
     let mut app = test_app();

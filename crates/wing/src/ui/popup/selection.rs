@@ -529,7 +529,7 @@ impl<'a> SelectionPopup<'a> {
 
         // ── Line 1: [gutter] + icon + [badges] + workspace + [last_active] + [★] ──
         // 让位顺序：星标 / 时间标签 → 徽章 → workspace（身份里最长的一段：放不下就左截断，再放不下就变空）。
-        // `★` 是 East-Asian *Ambiguous*（可画 1 或 2 列），但这里是**只读标记**（没有命中区），暂不换（状态栏的 pin 用 `✦` / `✧`）。
+        // `★` 是 East-Asian *Ambiguous*（1 或 2 列），但这里是**只读标记**（无命中区），暂不换。
         let time_tag = if rich.last_active.is_empty() {
             String::new()
         } else {

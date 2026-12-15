@@ -63,9 +63,9 @@ pub enum TermEvent {
     Tick,
 }
 
-// Mouse reporting (DECSET 1000 + 1002 + 1006, plus 1003 when hover pays off): hand-written rather than `crossterm::event::EnableMouseCapture` (which also enables RXVT `?1015`), so we get key press/release + drag in SGR encoding and the full `MouseEvent` (kind / modifiers / 0-based column & row) reaching the app.
-// `?1003` (any-motion) highlights the scrollbar under a resting pointer — enabled only here, and the only mode gated by the environment: a multiplexer forwards motion with lag, so under tmux / zellij / screen the bar falls back to button motion (same trade-off as Pi, `tui-alt-screen.ts:350-363`).
-// Alternate scroll (DECSET 1007) is deliberately NOT used: it turns the wheel into plain Up/Down keys, indistinguishable from real arrows and swallowed by any panel navigating with them.
+// Mouse reporting (DECSET 1000 + 1002 + 1006, plus 1003 when hover pays off): hand-written (not
+// `EnableMouseCapture`, which also enables RXVT `?1015`). ?1003 (any-motion) is enabled only here and
+// gated off under multiplexers (they forward motion with lag); 1007 (alt scroll) is NOT used.
 
 /// Environment variables meaning "pointer events pass through a multiplexer".
 const MULTIPLEXER_ENV: [&str; 3] = ["TMUX", "ZELLIJ", "STY"];

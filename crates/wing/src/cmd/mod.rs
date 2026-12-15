@@ -780,7 +780,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
 
     // 五条「放错位置的顶层旗标」闸门，**数组顺序即检查顺序**。这些旗标只服务 stdio 模式，但必须定义在
     // 顶层 `Cli` 上——否则 stdio 的参数过滤器会静默丢掉它们；放在子命令之前 clap 照样接受却没人读，所以
-    // 一律响亮拒绝（退出码 1）：`--tag` / `--session-id` / `--include-partial-messages` / `--tool-call-id` / `--agent`。
+    // 一律响亮拒绝（退出码 1）：`--tag` / `--session-id` / `--include-partial-messages` 等五条。
     let misplaced = [
         misplaced_global_tag_error(&cli.tag),
         misplaced_session_id_error(cli.session_id.as_deref()),
@@ -806,9 +806,9 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 if dump_config {
-                    // Canonical form of the *current* file (`$WING_HOME/tui/config.yaml`): the emitter is catalog-driven and
-                    // shared with the settings panel's save path, so there is exactly one declaration; a broken file is
-                    // reported. Secret leaves are masked unless `--show-secrets` (stdout is redirected and captured by CI).
+                    // Canonical form of the current file (`$WING_HOME/tui/config.yaml`): emitter is catalog
+                    // driven and shared with the settings panel (one declaration). A broken file is reported;
+                    // secret leaves masked unless `--show-secrets` (stdout gets captured).
                     match crate::config::store::read_interface_doc() {
                         Ok(read) => {
                             print!("{}", dump_config_output(&read.doc, show_secrets));

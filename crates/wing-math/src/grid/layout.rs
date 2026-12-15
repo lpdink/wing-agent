@@ -1,5 +1,5 @@
-// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // ---------------------------------------------------------------------------
+// wing: long-comment-ok vendored 出处与本地改动清单（内联保真度记录，见 crate 根 NOTICE）
 // 来源（vendored）
 //   crate   : term-maths 1.0.0 — MIT OR Apache-2.0, Copyright (c) 2026 Jack Geraghty
 //             （原文见 crate 根 LICENSE-MIT / LICENSE-APACHE）
@@ -30,6 +30,9 @@
 //      逐条的码点与字符名写在函数里。
 //   8. 运行 `cargo fmt`（门禁要求干净；上游文件未经 rustfmt 处理故有纯空白差异，已逐行 diff 核对）。
 //   除以上八点外与上游逐字一致。
+// 门禁（根 AGENTS.md）：出处头内多一行 `// wing: long-comment-ok` 逃生标记；正文里 3 处上游原文注释
+// （含 ASCII 图示）各加 1 行同样的标记（原文逐字保留）；另把我们自己写的 3 处「本地改动」注记压缩到
+// ≤3 行 × ≤120 列（只改措辞，语义未变）。
 // ---------------------------------------------------------------------------
 
 use crate::latex::{AccentKind, EqNode, MathFontKind, MatrixKind};

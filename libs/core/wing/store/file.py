@@ -461,9 +461,9 @@ class FileSessionStore(SessionStore):
         self._deferred_index: list[tuple[str, str, ArchivedSession | None]] | None = (
             None
         )
-        # 两把锁，锁序固定 `_file_lock` → `_archive_lock`（只有 `unarchive` 同时持两把，无反向路径）。压缩的 tmp 写与
-        # 解压校验都在锁外，故 unarchive 只等微秒级 install。`_file_lock` = 会话目录写者互斥（写 vs 写、写 vs rename，
-        # issue #338）；`_archive_lock` = 归档区 history 形态互斥（compress_archived / _heal_dual_form / unarchive）。
+        # 两把锁，锁序 `_file_lock` → `_archive_lock`（仅 `unarchive` 同持两把，无环）。前者 = 会话目录写者互斥：
+        # worker 的 write_file vs loop 的 archive/unarchive（#338 的 live+`.archive` 双存在），仅同进程同实例。
+        # 后者 = 归档区 history 形态互斥（压缩 install / `_heal_dual_form` / 解压+rename）；压缩 tmp 写与校验在锁外。
         self._file_lock = threading.Lock()
         self._archive_lock = threading.Lock()
         # metadata 解析缓存（见 _load_metadata_at）：`会话目录 → (mtime_ns, size,
@@ -728,9 +728,9 @@ class FileSessionStore(SessionStore):
         directory = self._session_dir(session_id) / self._FILES_DIR
         with self._file_lock:
             if not self._session_dir(session_id).is_dir():
-                # 目录在「解析 → 上锁」之间被归档 rename 走了（worker 线程与 loop 线程的并发窗口，见 archive / unarchive 的锁）。
-                # 目录的创建是 create_session 的职责：这里不建目录、不写字节。专用异常（而非裸 LookupError）：调用方能把
-                # 「目录没了」与实现内部的 KeyError 分开，路由按 LookupError 折 404。
+                # 目录在「解析 → 上锁」之间被归档 rename 走了（worker 线程与 loop 线程的并发窗口，见那把锁）。
+                # 目录的创建是 create_session 的职责：这里不建目录、不写字节。专用异常（而非裸 LookupError）：
+                # 调用方能把「目录没了」与实现内部的 KeyError 分开，路由按 LookupError 折 404。
                 raise SessionDirMissing(f"session not found: {session_id!r}")
             candidate = safe
             index = 2

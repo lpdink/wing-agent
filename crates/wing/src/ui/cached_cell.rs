@@ -693,9 +693,9 @@ impl CachedCell {
                 rendered.images.to_vec(),
             );
             let height = composed.lines().len();
-            // The stream hard-wraps every line to `width`, so this is normally true; it is measured rather than asserted,
-            // because a width that cannot hold one grapheme (1 column) yields wider lines, and a lying flag would be a
-            // trap for the next reader.
+            // The stream hard-wraps every line to `width`, so this is normally true; it is measured rather than
+            // asserted, because a width that cannot hold one grapheme (1 column) yields wider lines, and a
+            // lying flag would be a trap for the next reader.
             let fits = composed.rows_are_exact(width);
             self.cached_lines = Some(CachedLines {
                 width,
@@ -812,9 +812,9 @@ impl CachedCell {
             } else {
                 width
             };
-            // The row arithmetic is what the link hit boxes and the image anchors depend on: a line wider than the render
-            // area wraps into two screen rows, and the links/anchors after it land on the wrong text (markdown pre-wraps
-            // prose, but code blocks are exempt — `wrap::is_prose_line`). Measure and refuse rather than mispoint a click.
+            // The row arithmetic is what the link hit boxes and the image anchors depend on: a line wider than
+            // the render area wraps into two screen rows, and the links/anchors after it land on the wrong
+            // text (markdown pre-wraps prose, but code blocks are exempt — `wrap::is_prose_line`).
             let fits = composed.rows_are_exact(content_width);
             let rows_exact = !composed.has_spans() || fits;
             let (rows, wrapped_ends) = measure_rows(

@@ -1114,16 +1114,16 @@ class Session:
         # 纯校验：任何字段非法在 mutation 之前退出，避免部分应用
         if tools is not None:
             validate_tool_refs(tools)
-        # 文本字段的可编码性：model_id / effort 先写内存态、再落 metadata 与 LLM 请求体——非 UTF-8（孤立代理字符）会让
-        # `_persist_model` 在 `encode("utf-8")` 处抛错，而那时**内存态已被污染**（此后 `/info` 序列化就炸）。与 set_title /
-        # set_workspace 同形：拦在 mutation 之前。
+        # 文本字段的可编码性：model_id / effort 先写内存态、再落 metadata 与 LLM 请求体——非 UTF-8（孤立代理
+        # 字符）会让 `_persist_model` 在 `encode("utf-8")` 处抛错，而那时**内存态已被污染**（此后 `/info`
+        # 序列化就炸）。拦在 mutation 之前：不可编码的输入等价于"没发生过"。
         if model_id is not None:
             require_utf8(model_id, field="model_id")
         if reasoning_effort is not None:
             require_utf8(reasoning_effort, field="reasoning_effort")
-        # id 查表同样前置（`_apply_model` 内仍会查一次，二次查表无副作用）：mutation 是**有序**的（template → model → …），
-        # 未命中的 model_id 必须与其它非法字段同价——否则会先切模板、落盘三元组，再在 `_apply_model` 处 raise：错误响应 +
-        # 已生效的变更同时出现。
+        # id 查表同样前置（`_apply_model` 内仍会查一次，二次查表无副作用）：mutation 是**有序**的（template
+        # → model → …），未命中的 model_id 必须与其它非法字段同价——否则会先切模板、落盘三元组，
+        # 再在 `_apply_model` 处 raise：错误响应 + 已生效的变更同时出现。
         if model_id is not None:
             get_config().require_model(model_id)
 
