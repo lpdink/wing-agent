@@ -12,7 +12,8 @@ probe 自己的 driver 继承 `GatewayClient` 但**覆盖了**它的两处出网
   `send_message` 投递（事件由 probe 侧的订阅观测，轮次收尾与 `get_session` /
   `get_session_info` / `get_branches` 的响应逐字段对账）、`update_session` 改标题、
   `unsubscribe` / `resume_session` / `list_sessions`；`get_session` 打不存在的 id 得到
-  `HTTPStatusError`（404），`create_session` 打不存在的模板得到 400 而不是静默建会话。
+  `HTTPStatusError`（404），`create_session` 打不存在的模板得到 400 而不是静默建会话，
+  `send_message(tool_call_id="")` 得到 400 且**不**留下一句普通的用户消息。
 - ``test_gateway_client_shutdown_stops_the_gateway``：`shutdown()` 真的让网关进程退出
   （进程退出码 + 端口不再应答），不是"回个 ok 就完了"。
 """
@@ -154,6 +155,22 @@ async def test_gateway_client_drives_a_full_session(
             bad_template.value.response.text
         )
         assert "template" in bad_template.value.response.text.lower()
+
+        # 定向答复的空串 id：客户端把值原样发出去，服务端按「没有这个等待项」明确拒绝
+        # （400），而不是被客户端吞掉后退化成一句普通用户消息。
+        before_reject = await client.get_session(session_id)
+        with pytest.raises(httpx.HTTPStatusError) as empty_waiter:
+            await client.send_message(session_id, "not a reply", tool_call_id="")
+        assert empty_waiter.value.response.status_code == 400, (
+            empty_waiter.value.response.text
+        )
+        assert "feedback waiter" in empty_waiter.value.response.text
+        # 拒绝发生在投递之前：历史里不会因此多出一句假的用户消息。
+        after_reject = await client.get_session(session_id)
+        assert after_reject["messages"] == before_reject["messages"]
+        assert "not a reply" not in [
+            message["content"] for message in after_reject["messages"]
+        ]
 
     session.watch.assert_never("error")
     assert session_id in [

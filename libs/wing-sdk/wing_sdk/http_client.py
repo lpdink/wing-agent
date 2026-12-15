@@ -109,7 +109,8 @@ class GatewayClient:
 
         ``tool_call_id`` 是「与某个 Ask 等待项配对的定向答复」：不答复请传 ``None``
         （字段整个不发）。显式给出的 ``""`` 会**原样**发给服务端，由服务端判「没有这个
-        等待项」并拒绝（400）——客户端不改写调用方给出的值。
+        等待项」并拒绝（400 —— 调用方看到的是 ``httpx.HTTPStatusError``）——客户端不改写
+        调用方给出的值。
         """
         body: dict[str, Any] = {"session_id": session_id, "content": content}
         if tool_call_id is not None:
