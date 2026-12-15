@@ -103,7 +103,8 @@ class FakeProvider:
     ) -> None:
         self.host = host
         self.path_prefixes = tuple(entry.strip("/") for entry in path_prefixes)
-        """附加 provider 的路径前缀（``<prefix>/v1/chat/completions`` 也指向本 app）。
+        """附加 provider 的路径前缀（``<prefix>/v1/chat/completions`` 与
+        ``<prefix>/v1/messages`` 也指向本 app）。
 
         ``ProbeEnv`` 由 ``extra_providers`` 的 name 生成它们；每个前缀对应配置里
         一个附加 provider 的 base_url，请求留档的 ``path`` 因此能判定归属。
@@ -151,6 +152,7 @@ class FakeProvider:
         app.router.add_post(MESSAGES_PATH, self._handle_completion)
         for prefix in self.path_prefixes:
             app.router.add_post(f"/{prefix}{CHAT_PATH}", self._handle_completion)
+            app.router.add_post(f"/{prefix}{MESSAGES_PATH}", self._handle_completion)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
 

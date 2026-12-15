@@ -547,6 +547,37 @@ def test_env_extra_providers_point_at_fake_provider_prefix(tmp_path: Path) -> No
         env.extra_provider_specs()
 
 
+def test_env_extra_provider_supports_anthropic_protocol(tmp_path: Path) -> None:
+    """附加 provider 可以换协议：base_url 是**根**（不拼 ``/v1``），协议进配置块。
+
+    anthropic 客户端自己拼 ``/v1/messages``——base_url 多写一个 ``/v1`` 会 404。
+    假 Provider 按前缀同时注册两条路由（``/v1/chat/completions`` 与
+    ``/v1/messages``），所以切协议场景不需要第二台假 Provider。
+    缺省（openai）的 spec 形状一个字段都不多：既有场景的逐字段断言不因此改变。
+    """
+    env = ProbeEnv(
+        tmp_path,
+        extra_providers=[
+            {
+                "name": "alt",
+                "protocol": "anthropic",
+                "models": [{"name": "probe/two"}],
+            }
+        ],
+    )
+    assert env.extra_provider_specs() == [
+        {
+            "name": "alt",
+            "protocol": "anthropic",
+            "base_url": f"{env.provider.url}/alt",
+            "models": [{"name": "probe/two"}],
+        }
+    ]
+    config = yaml.safe_load(env._render_config(45124))
+    assert config["providers"][1]["protocol"] == "anthropic"
+    assert config["providers"][1]["base_url"] == f"{env.provider.url}/alt"
+
+
 def test_env_extra_provider_specs_pass_through_api_key(tmp_path: Path) -> None:
     """附加 provider 的 ``api_key`` 选了就透传，缺省同主 provider（A1 回归场景的前提）。
 

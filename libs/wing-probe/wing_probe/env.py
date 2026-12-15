@@ -389,6 +389,16 @@ def bind_model_windows(
     return bound
 
 
+def _prefix_base_url(provider_url: str, name: str, protocol: str) -> str:
+    """附加 provider 的 base_url：假 Provider 的 ``/<name>`` 路径前缀 + 协议后缀。
+
+    openai 兼容的根带 ``/v1``（客户端自己拼 ``/chat/completions``）；anthropic 的
+    base_url 就是根（客户端自己拼 ``/v1/messages``）——多写一个 ``/v1`` 会 404。
+    """
+    suffix = "" if protocol == "anthropic" else "/v1"
+    return f"{provider_url}/{name}{suffix}"
+
+
 def _default_provider_block(
     *, name: str, base_url: str, api_key: str
 ) -> dict[str, Any]:
@@ -451,11 +461,13 @@ def render_config_yaml(
     时为每条未自行声明的模型补键，见 :func:`bind_model_windows`。
 
     ``extra_providers`` 是**附加 provider** 的条目（跨 provider 场景用）：每个
-    条目 ``{"name", "base_url", "models"}``（``api_key`` 可选，缺省同主 provider）
-    ——接线与主 provider 逐字段同形（同一份 :func:`_default_provider_block`）。
-    ``models`` 必填非空：新世界每个 provider 至少声明一个模型，否则配置加载失败。
-    ``ProbeEnv`` 把它的 base_url 指到假 Provider 的第二条路径前缀（见
-    :meth:`ProbeEnv.extra_provider_specs`）。
+    条目 ``{"name", "base_url", "models"}``（``api_key`` 可选，缺省同主 provider；
+    ``protocol`` 可选，缺省 ``openai``）——接线与主 provider 逐字段同形（同一份
+    :func:`_default_provider_block`）。``models`` 必填非空：新世界每个 provider 至少
+    声明一个模型，否则配置加载失败。``ProbeEnv`` 把它的 base_url 指到假 Provider 的
+    第二条路径前缀（见 :meth:`ProbeEnv.extra_provider_specs`）；``protocol`` 换成
+    ``anthropic`` 时 base_url 是**根**（客户端自己拼 ``/v1/messages``），前缀路由也
+    跟着注册（切协议场景的接线，见 scenarios/test_cache_ledger_protocol_switch.py）。
 
     ``images`` 是顶层 ``images:`` 段的原文（None = 不写）。``files`` 同款，对应
     ``files.max_bytes``（None = 用配置默认值 64 MiB；文件上传场景靠它把上限压小）。
@@ -510,6 +522,9 @@ def render_config_yaml(
             api_key=str(spec.get("api_key") or provider_api_key),
         )
         block["models"] = list(extra_models)
+        extra_protocol = spec.get("protocol")
+        if isinstance(extra_protocol, str) and extra_protocol:
+            block["protocol"] = extra_protocol
         providers.append(block)
     config: dict[str, Any] = {
         "providers": providers,
@@ -1000,6 +1015,8 @@ class ProbeEnv:
         base_url = ``<假 Provider 地址>/<name>/v1``——假 Provider 按构造参数
         ``path_prefixes`` 为每个 name 注册同一条 chat completions 路由，于是
         「这次调用打到哪个 provider」由请求留档的 ``path`` 判定。
+        ``protocol: anthropic`` 的条目除外：base_url 是**根**（``<地址>/<name>``，
+        客户端自己拼 ``/v1/messages``），见 :func:`_prefix_base_url`。
 
         ``api_key`` 可选（条目里给了就透传，缺省同主 provider）——这是
         ``render_config_yaml`` 的既有契约（同一份 ``_default_provider_block``），
@@ -1008,17 +1025,24 @@ class ProbeEnv:
         specs: list[dict[str, Any]] = []
         for entry in self.extra_providers or ():
             name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                raise ProbeEnvError(f"extra provider needs a name: {entry!r}")
             models = entry.get("models")
             if not models:
                 raise ProbeEnvError(
                     f"extra provider {name!r} declares no models "
                     "(providers[].models must be non-empty)"
                 )
+            protocol = entry.get("protocol")
+            resolved = protocol if isinstance(protocol, str) and protocol else "openai"
             spec: dict[str, Any] = {
                 "name": name,
-                "base_url": f"{self.provider.url}/{name}/v1",
+                "base_url": _prefix_base_url(self.provider.url, name, resolved),
                 "models": list(models),
             }
+            if resolved != "openai":
+                # 缺省协议不写死：既有场景的 spec 逐字段形状（单测钉住）不因本次扩展开变。
+                spec["protocol"] = resolved
             api_key = entry.get("api_key")
             if isinstance(api_key, str) and api_key:
                 spec["api_key"] = api_key
