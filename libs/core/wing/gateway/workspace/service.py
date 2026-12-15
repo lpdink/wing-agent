@@ -240,9 +240,11 @@ def _process_cwd() -> str | None:
 def list_dir(raw: str, *, offset: int = 0, limit: int = DEFAULT_LIST_LIMIT) -> Listing:
     """列举目录（分页窗口）。
 
-    调用方保证 ``offset >= 0`` 且 ``limit >= 1``。为精确计算 ``total``，扫描所有条目，
-    最多保留 ``offset + limit`` 个候选。单项 ``lstat`` 失败时跳过该条目。
+    为精确计算 ``total``，扫描所有条目，最多保留 ``offset + limit`` 个候选。
+    单项 ``lstat`` 失败时跳过该条目。入页链接的目标在扫描结束后读取。
     """
+    if offset < 0 or limit < 1:
+        raise ValueError("offset must be >= 0 and limit must be >= 1")
     path = normalize_path(raw)
     total = 0
     page_end = offset + limit

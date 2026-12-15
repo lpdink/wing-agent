@@ -98,19 +98,15 @@ async def test_workspace_file_api(probe: Probe) -> None:
 
     # ── ③ list：分页窗口拼起来 == 全量（翻页稳定性） ────────────
     windows: list[dict[str, object]] = []
-    offset: int | None = 0
-    while offset is not None:
+    for offset, next_offset in ((0, 2), (2, 4), (4, 6), (6, None)):
         page = await http.request(
             "GET",
             "/api/workspace/list",
             params={"path": str(base), "offset": str(offset), "limit": "2"},
         )
         assert page["total"] == listing["total"]
-        assert page["next_offset"] == (
-            offset + 2 if offset + 2 < listing["total"] else None
-        )
+        assert page["next_offset"] == next_offset
         windows.extend(page["entries"])
-        offset = page["next_offset"]
     assert windows == listing["entries"]
 
     # ── ④ stat：元数据 + 统一 404 形状 ─────────────────────────

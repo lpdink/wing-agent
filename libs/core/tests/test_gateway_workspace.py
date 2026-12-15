@@ -242,6 +242,15 @@ class TestListDir:
         assert [e.name for e in last.entries] == ["zebra.txt"]
         assert last.next_offset is None
 
+    @pytest.mark.parametrize(("offset", "limit"), [(-5, 3), (0, 0)])
+    def test_invalid_pagination_is_rejected(
+        self, tree: Path, offset: int, limit: int
+    ) -> None:
+        with pytest.raises(
+            ValueError, match="offset must be >= 0 and limit must be >= 1"
+        ):
+            service.list_dir(str(tree), offset=offset, limit=limit)
+
     @pytest.mark.parametrize("offset", [1, 4, 10**30])
     def test_only_describes_entries_in_page(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int
@@ -309,6 +318,7 @@ class TestListDir:
         status: int,
         detail: str,
     ) -> None:
+        """An iteration error is mapped after exiting the scan context."""
         (tmp_path / "first.txt").touch()
         scanner = os.scandir(tmp_path)
         closed = False
