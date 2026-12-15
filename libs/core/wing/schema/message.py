@@ -153,6 +153,9 @@ def require_deliverable(content: str, media: list[MediaRef] | None) -> None:
     一遍就是下一次「ack 已发但输入被拒」的漂移入口。只对 user 正文生效：定向答复
     （``tool_call_id``）与非 user 角色的豁免由调用方按自己的形状判断。
 
+    判的是**非空**（真值）而不是**非空白**：``"   "`` / ``"\\n"`` 这类纯空白正文
+    照样放行（既有行为）。
+
     Raises:
         InvalidInputError: 正文为空且无媒体（文案是协议面：客户端与既有断言按
             字面量匹配它）

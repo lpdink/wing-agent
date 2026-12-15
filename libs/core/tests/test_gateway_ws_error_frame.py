@@ -153,12 +153,18 @@ class TestErrorFrameCorrelation:
         `InvalidInputError` 映成 400。会话拆解态在 probe 面必然竞态（`switch_template`
         先 shutdown 再换 agent），所以这条取证落在 handler 单测上。
         """
-        from wing.agent import SessionBusyError
+        from wing.agent import InactiveFeedbackWaiterError, SessionBusyError
 
-        for exc, expected in (
-            (InvalidInputError("message content or media is required"), 400),
-            (SessionBusyError("session is replacing or shutting down its agent"), 409),
-            (RuntimeError("boom"), 500),
+        for exc, expected, error_code in (
+            # 带 `code` 的输入非法子类：同时钉住 `error_code` 的透传面。
+            (InactiveFeedbackWaiterError(), 400, "feedback_waiter_inactive"),
+            (InvalidInputError("message content or media is required"), 400, None),
+            (
+                SessionBusyError("session is replacing or shutting down its agent"),
+                409,
+                None,
+            ),
+            (RuntimeError("boom"), 500, None),
         ):
             server = _make_server()
             server.runtime.post = AsyncMock(side_effect=exc)
@@ -173,8 +179,8 @@ class TestErrorFrameCorrelation:
             assert errors[0]["status_code"] == expected, errors[0]
             assert errors[0]["message"] == str(exc), errors[0]
             assert errors[0]["request_id"] == REQUEST, errors[0]
-            # error_code 只跟着「输入非法」那一级（SessionBusyError 没有 code）。
-            assert "error_code" not in errors[0], errors[0]
+            # error_code 只透传「输入非法」那一级（凭异常自己的 `code`）。
+            assert errors[0].get("error_code") == error_code, errors[0]
 
     @pytest.mark.asyncio
     async def test_server_error_after_frame_context_keeps_session(self):
