@@ -29,7 +29,7 @@ from typing import Any
 from wing.common.logger import log
 from wing.common.utils import parse_session_id_time
 from wing.db import DIAGNOSTIC_BUSY_TIMEOUT_MS, Database, get_database
-from wing.store import SessionMetadata, SessionStore
+from wing.store import UNREADABLE_HISTORY_ERRORS, SessionMetadata, SessionStore
 
 _INSERT = """
 INSERT OR IGNORE INTO session_catalog (
@@ -219,7 +219,9 @@ def _log_start(store: SessionStore, session_id: str) -> datetime | None:
     """``history.jsonl`` 首条记录的时刻（只读这一条：流的第一个元素就够）。"""
     try:
         first = next(iter(store.open_log(session_id).iter_all()), None)
-    except OSError:
+    except UNREADABLE_HISTORY_ERRORS:
+        # 读不动（含压缩形态的坏 ``.gz``）按"没有日志时间"降级：这一步是回填
+        # 的兜底素材，不该打挂整轮回填。
         return None
     if not isinstance(first, dict):
         return None
@@ -251,7 +253,9 @@ def _archived(store: SessionStore, known: set[str]) -> Iterator[_Candidate]:
         entries = store.list_archived()
     except NotImplementedError:
         return
-    except (OSError, ValueError) as exc:
+    except (*UNREADABLE_HISTORY_ERRORS, ValueError) as exc:
+        # ValueError 是脏 id（不能丢）；其余是归档目录 / 压缩历史读不动
+        # （坏 ``.gz`` 的 EOFError / zlib.error 不是 OSError 子类）。
         log.warning(f"session_catalog: cannot list archived sessions: {exc!r}")
         return
     for entry in entries:

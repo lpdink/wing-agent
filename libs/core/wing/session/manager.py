@@ -465,6 +465,24 @@ class SessionManager:
         """
         return backfill_catalog(self._stores.values())
 
+    def compress_archived_sessions(self) -> int:
+        """把归档区里仍是纯文本的 history 压成冷存储形态（后台 job 的线程侧）。
+
+        逐后端转发（能力位 ``archivable`` 的才转）：file 后端把
+        ``.archive/<sid>/history.jsonl`` 压成 ``.gz``，memory 后端天然返回 0。
+        每轮的文件数 / 字节预算由 store 自己的默认值决定（存量摊成多轮）。
+
+        文件 I/O（压缩 / 校验）跑在这里——调用方把它放进 ``to_thread``。
+
+        Returns:
+            本次实际压缩的会话数（幂等：收完之后每轮只是个位数的 listdir）。
+        """
+        return sum(
+            store.compress_archived()
+            for store in self._stores.values()
+            if store.archivable
+        )
+
     # ── resolve ───────────────────────────────
 
     def _resolve_with_store(self, session_id: str) -> tuple[str, SessionStore] | None:
@@ -1121,7 +1139,8 @@ class SessionManager:
 
         归档区是**冷存储**：归档后的会话从列表消失、不可解析（resume / send /
         tag 一律"已归档"），恢复必须显式 :meth:`unarchive_session`。移动是纯
-        rename——不改任何字节，归档只是换了位置。
+        rename——不改任何字节，归档只是换了位置（归档区里的 ``history.jsonl``
+        之后由后台 job 压成 ``.gz``，恢复时解压回原样）。
 
         钉住条件与 :meth:`release_session` 同一套（忙碌 / 待处理输入 / 订阅中 /
         非归档后端）；**空闲可收回**的会话会先逐出再移动：归档必然要让它离开
@@ -1188,8 +1207,9 @@ class SessionManager:
 
         恢复会**刷新 last_interaction**（显式动作 = 兴趣信号）：否则自动 sweep
         会按"归档前的旧年龄"在下一轮把它立刻收回去（恢复后只看 tail / ps 的
-        用户会觉得会话又凭空消失）。这是恢复方向的唯一写操作（改一个字段）；
-        归档方向仍是纯 rename（字节零变化）。
+        用户会觉得会话又凭空消失）。这是恢复方向的唯一写操作（改一个字段）。
+        归档方向仍是纯 rename（字节零变化；归档区里的 ``history.jsonl`` 之后
+        由后台 job 压成 ``.gz``，恢复时解压回原样、逐字节一致）。
 
         Returns:
             (restored, detail)：restored=False 表示不在归档区（幂等 no-op——
