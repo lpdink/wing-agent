@@ -27,13 +27,23 @@
 //! loop) — there is no fallback to `/api/session/info`; 0.x does not carry
 //! compatibility branches for mismatched versions.
 //!
-//! `--timeout N` is a **budget**, not a number of polls: the deadline is taken
-//! before the first status probe, every HTTP await in here is bounded by it
+//! `--timeout N` is a **budget for the waiting**, not a number of polls: the
+//! deadline is taken right after the subscriptions are in place and before the
+//! first status probe, every HTTP await from there on is bounded by it
 //! (`tokio::time::timeout_at`), and the loop itself has a deadline arm so a
-//! probe that hangs cannot keep the wait open. The only work that runs after
-//! the deadline is the best-effort unsubscribe sweep, capped at
-//! [`CLEANUP_CAP`] — so `wing wait --timeout N` ends within `N + CLEANUP_CAP`
-//! however slow the gateway is and however many sessions are still pending.
+//! probe that hangs cannot keep the wait open. The only work that runs past the
+//! deadline is the best-effort unsubscribe sweep, capped at [`CLEANUP_CAP`]:
+//! once the budget starts, `wing wait --timeout N` ends within
+//! `N + CLEANUP_CAP` however slow the gateway is and however many sessions are
+//! still pending.
+//!
+//! Setup is deliberately outside that budget — gateway discovery, the WS
+//! handshake and the per-session `subscribe` requests all run before it, so a
+//! gateway that needs to boot does not eat the waiting time. They are bounded
+//! only by the HTTP client's 60 s request timeout (the WS handshake by the
+//! connection itself), so a gateway that stops answering *before* the wait
+//! starts can still delay the start of the budget; `--timeout` does not cover
+//! that.
 //!
 //! # Example (orchestrator pattern)
 //!
@@ -143,9 +153,11 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     let mut pending: HashSet<String> = session_ids.iter().cloned().collect();
     let mut results: Vec<SessionResult> = Vec::new();
 
-    // The whole wait runs on one budget, taken **before** the first probe: a
-    // slow initial check used to run before the clock even started, so
-    // `--timeout 2` returned 17 s later and still called it a timeout.
+    // The waiting runs on one budget, taken after the subscriptions and
+    // **before** the first probe: a slow initial check used to run before the
+    // clock even started, so `--timeout 2` returned 17 s later and still called
+    // it a timeout. Setup (steps 1-4) stays outside the budget on purpose —
+    // see the module docs.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
     // 6. Check initial status — "wait for idle" means idle/inactive → done now.
@@ -199,6 +211,10 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     // sessions) the wait failed, so they can decide whether re-running is
     // useful at all.
     let mut poll_timer = interval(Duration::from_secs(1));
+    // A sweep that ran past a tick must not be followed by a burst of catch-up
+    // sweeps: on a slow gateway that multiplies the very HTTP load the sweep is
+    // waiting on. `Delay` pushes the next tick a full interval out instead.
+    poll_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // First tick fires immediately; skip it.
     poll_timer.tick().await;
 

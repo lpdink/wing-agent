@@ -101,6 +101,10 @@ struct WaitGateway {
     /// snapshot per pending session per second is exactly what the lightweight
     /// endpoint exists to stop.
     info_calls: AtomicUsize,
+    /// `GET /api/session/get` calls — the history fetch an idle exit makes. It
+    /// is the await the deadline can drop mid-`idle_result`, so the tests that
+    /// claim to exercise that path have to see it happen.
+    get_calls: AtomicUsize,
 }
 
 /// `?session_id=<id>` on the probe — the client must name the session it asks about.
@@ -239,6 +243,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
             // history for their best-effort `result`.
             "/api/session/get" => {
                 assert_session_id_query(&head);
+                gateway.get_calls.fetch_add(1, Ordering::Relaxed);
                 if matches!(gateway.scenario, Scenario::IdleThenSlowGet) {
                     // Hangs past the deadline: the idle exit reads this inside
                     // the same `timeout_at(deadline, …)` budget as the probe.
@@ -295,6 +300,7 @@ async fn start_gateway(scenario: Scenario, tag: &str) -> (PathBuf, u16, Arc<Wait
         probed: Notify::new(),
         status_calls: AtomicUsize::new(0),
         info_calls: AtomicUsize::new(0),
+        get_calls: AtomicUsize::new(0),
     });
     let (home, port) = start_fake_gateway("wing-e2e", tag, gateway.clone(), handle_conn).await;
     (home, port, gateway)
@@ -712,7 +718,7 @@ fn assert_every_session_accounted_for(
 /// the deadline was only checked between arms.
 #[tokio::test]
 async fn slow_status_probe_cannot_outrun_the_timeout() {
-    let (home, _port, _gateway) = start_gateway(Scenario::SlowStatus, "wait-slow-status").await;
+    let (home, _port, gateway) = start_gateway(Scenario::SlowStatus, "wait-slow-status").await;
 
     let started = tokio::time::Instant::now();
     let (code, stdout, stderr) =
@@ -730,6 +736,14 @@ async fn slow_status_probe_cannot_outrun_the_timeout() {
         elapsed <= Duration::from_secs(2) + Duration::from_millis(1500),
         "`--timeout 2` must end at 2s + cleanup, took {elapsed:?}"
     );
+    // The path this test exists for: the second probe really was issued (and
+    // was still hanging when the deadline dropped it). Without this the case
+    // would silently degrade into a plain "never answered" timeout whenever the
+    // 1 Hz tick happened to miss the 2 s window.
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 2,
+        "the slow probe has to have been in flight"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -743,7 +757,7 @@ async fn slow_status_probe_cannot_outrun_the_timeout() {
 /// output entirely.
 #[tokio::test]
 async fn idle_exit_dropped_at_the_deadline_still_accounts_for_the_session() {
-    let (home, _port, _gateway) =
+    let (home, _port, gateway) =
         start_gateway(Scenario::IdleThenSlowGet, "wait-idle-slow-get").await;
 
     let started = tokio::time::Instant::now();
@@ -762,6 +776,18 @@ async fn idle_exit_dropped_at_the_deadline_still_accounts_for_the_session() {
     assert!(
         elapsed <= Duration::from_secs(2) + Duration::from_millis(1500),
         "`--timeout 2` must end at 2s + cleanup, took {elapsed:?}"
+    );
+    // The path this test exists for: the poll saw `idle` and entered
+    // `idle_result`'s `fetch_last_result` — the await the deadline drops. Skip
+    // the tick and the case would pass without ever reaching that drop.
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 2,
+        "the poll has to have seen the session turn idle"
+    );
+    assert_eq!(
+        gateway.get_calls.load(Ordering::Relaxed),
+        1,
+        "the idle exit's history fetch must have been issued (and then dropped)"
     );
 
     let _ = std::fs::remove_dir_all(&home);
