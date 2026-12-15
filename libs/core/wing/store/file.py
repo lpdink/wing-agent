@@ -749,6 +749,7 @@ class FileSessionStore(SessionStore):
                     index += 1
                     continue
                 path = directory / candidate
+                # 旧清单在写入前释放，避免和写后的清单同时占用内存。
                 del entries
                 atomic_write_bytes(path, data)
                 written = (

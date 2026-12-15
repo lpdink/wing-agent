@@ -305,6 +305,29 @@ class TestFileStoreWriteFile:
         assert list(directory.iterdir()) == [directory / "report.pdf"]
         assert (directory / "report.pdf").read_bytes() == b"one"
 
+    def test_retry_reuses_file_after_post_write_listing_error(
+        self, store: FileSessionStore
+    ) -> None:
+        directory = files_dir(store)
+        directory.mkdir()
+        error = PermissionError("cannot list files after writing")
+
+        with patch.object(file_module.os, "listdir", side_effect=[[], error]):
+            with pytest.raises(PermissionError) as excinfo:
+                store.write_file(SESSION, "report.pdf", b"one")
+
+        assert excinfo.value is error
+        path = directory / "report.pdf"
+        before = path.stat()
+        assert path.read_bytes() == b"one"
+
+        retry = store.write_file(SESSION, "report.pdf", b"one")
+
+        assert retry == FileRef(name=path.name, path=str(path), bytes=3)
+        after = path.stat()
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+        assert list(directory.iterdir()) == [path]
+
     def test_multi_extension_and_extensionless_names(
         self, store: FileSessionStore
     ) -> None:
