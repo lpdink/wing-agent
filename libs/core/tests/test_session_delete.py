@@ -255,7 +255,11 @@ class TestDeleteFailure:
         assert "disk on fire" in message
         assert "already evicted from memory" in message
         assert "no rollback" in message
-        assert "re-run the delete" in message
+        # 文案不许承诺「重跑即可」：rmtree 可能已把 metadata / history 删掉却留下
+        # 别的目录项，那时这个 id 已经解析不到（404）——只能手工清残留。
+        assert "Re-run the delete to retry" in message
+        assert "remove the leftover directory by hand" in message
+        assert "to finish" not in message
         assert sm.get_session(sid) is None, "失败前会话已逐出（无回滚，只能重跑）"
 
     async def test_missing_disk_session_returns_zero_freed_bytes(

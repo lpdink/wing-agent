@@ -94,6 +94,31 @@ class TestFileDelete:
         assert not (root / "Team-A").exists()
         assert [p.name for p in root.iterdir()] == []
 
+    def test_delete_forgets_the_in_process_history_tail(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """删除清掉进程内的 tail 边界：同 id 复用的新会话不会继承「写结果未知」。"""
+        _seed(store, "s1")
+        log = store.open_log("s1")
+        # 一条「写结果未知」的 append 会在 `_history_tails` 里留下以**会话目录**
+        # 为键的边界（生产中由 HistoryWriteUncertain 那条路径留下）。
+        store._history_tails.offsets[log.path] = (
+            root / "s1" / "history.jsonl"
+        ).stat().st_size + 1
+        assert log.requires_recovery() is True
+
+        store.delete_session("s1")
+
+        assert store._history_tails.offsets == {}
+        # 同 id 复用：新会话照常可读可写（不会命中 size < offset 抛
+        # HistoryWriteUncertain，直到进程重启）。
+        _seed(store, "s1")
+        reborn = store.open_log("s1")
+        assert reborn.requires_recovery() is False
+        assert [r["uuid"] for r in reborn.iter_all()] == ["u1"]
+        reborn.append([{"role": "user", "content": "again", "uuid": "u2"}])
+        assert [r["uuid"] for r in store.open_log("s1").iter_all()] == ["u1", "u2"]
+
     def test_archived_session_is_deleted_and_its_index_entry_removed(
         self, root: Path, store: FileSessionStore
     ) -> None:

@@ -1176,11 +1176,19 @@ class SessionManager:
 
         live 与归档区**同时存在** → RuntimeError（不猜谁对，与 archive 同口径）。
 
+        全程同步（**无 await**，与 :meth:`archive_session` 同一口径）：这是刻意的
+        ——「解析 → 预检 → 逐出 → 删盘」之间一旦让出事件循环，并发的 resume /
+        append 就能把目录写回来，我们随后会把那份新数据一起删掉。代价是删一个会话
+        的磁盘工作（一次目录树 walk + ``rmtree``）跑在事件循环上：它是 **O(一个
+        会话)**、毫秒级（7 MB ≈ 0.3 ms / 55 MB ≈ 1.7 ms），换的是这条路径上不存在
+        「已逐出但没删完」的窗口。
+
         Returns:
             (deleted, detail, freed_bytes)：deleted 恒为 True（未知 id 走
-            LookupError）；detail ∈ {"deleted", "nothing on disk"}——后者是「会话
-            只在内存里（file 后端的 draft）或后端本就不落盘」；freed_bytes 是从
-            磁盘释放的字节数（只在内存里 = 0）。
+            LookupError）；detail ∈ {"deleted", "nothing on disk"}——后者是
+            「**一个字节都没释放**」（会话只在内存里 / 后端本就不落盘；磁盘上只剩
+            一个 0 字节的空目录也归这一档——``deleted=true`` + ``freed_bytes=0``
+            已经说清结果）；freed_bytes 是从磁盘释放的字节数（= 0 时同上一档）。
 
         Raises:
             LookupError: live 区与归档区都没有该会话
@@ -1225,10 +1233,14 @@ class SessionManager:
         except OSError as e:
             # 磁盘删除失败（权限 / IO / 只读挂载）：内存态已摘除——转成
             # RuntimeError 让路由回 409 而不是 500，并把半副作用说清楚。
+            # 重跑不一定能收尾：rmtree 可能已经把 metadata / history 删掉却留下
+            # 别的目录项，那时这个 id 已经「解析不到」（404）——只能手工清残留，
+            # 文案不许承诺做不到的事。
             raise RuntimeError(
                 f"session '{target_id}' could not be deleted: {e} "
                 "(it is already evicted from memory; the directory may be partially "
-                "removed — no rollback, re-run the delete to finish)"
+                "removed — no rollback. Re-run the delete to retry; if the session "
+                "no longer resolves, remove the leftover directory by hand)"
             ) from e
 
         # 两个分支都喊一声：观察者（列表 / 归档）都是廉价通知，宁可多喊一声。

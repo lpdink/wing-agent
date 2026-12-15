@@ -804,7 +804,8 @@ class TestSessionDelete:
         mock_runtime.delete_session.side_effect = RuntimeError(
             "session 's' could not be deleted: disk on fire "
             "(it is already evicted from memory; the directory may be partially "
-            "removed — no rollback, re-run the delete to finish)"
+            "removed — no rollback. Re-run the delete to retry; if the session "
+            "no longer resolves, remove the leftover directory by hand)"
         )
         resp = client.post("/api/session/delete", json={"session_id": "s"})
         assert resp.status_code == 409

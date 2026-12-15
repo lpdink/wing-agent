@@ -98,7 +98,7 @@ async fn run_inner(session_ids: &[String], json: bool) -> Result<ExitCode> {
     }
 }
 
-/// 人类可读的字节数：`0 B` / `6.9 MB` / `1.86 GB`（1024 进制，一位小数）。
+/// 人类可读的字节数：`0 B` / `6.9 MB` / `1.7 GB`（1024 进制，一位小数）。
 ///
 /// 保留为纯函数：回执的"收益看得见"是这个命令的存在理由，格式要能单测。
 fn format_bytes(bytes: u64) -> String {
@@ -211,12 +211,12 @@ mod tests {
         assert_eq!(result_label(&ok("s1", 10)), "deleted");
         assert_eq!(result_label(&failed("s1", "boom")), "error");
 
-        let skipped = DeleteResult {
-            deleted: false,
+        // 0 字节（只在内存里）也是成功行，不是 error / skipped。
+        let nothing_on_disk = DeleteResult {
             detail: "nothing on disk".into(),
             ..ok("s1", 0)
         };
-        assert_eq!(result_label(&skipped), "skipped");
+        assert_eq!(result_label(&nothing_on_disk), "deleted");
     }
 
     #[test]

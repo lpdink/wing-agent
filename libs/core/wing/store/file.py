@@ -748,6 +748,11 @@ class FileSessionStore(SessionStore):
         整段在 ``_file_lock`` 里：与 :meth:`write_file` 同一把「会话目录写者互斥」
         锁——否则并发上传的 ``mkdir(parents=True)`` 会在 ``rmtree`` 之后把目录
         建回来（删掉的会话复活成只有 history、没有 metadata 的半截鬼魂）。
+
+        **不做** :meth:`archive` 那道 ``requires_recovery()`` 前置拒绝：那是「带着
+        不确定的尾部落盘会留下半批记录」的顾虑，删除恰恰是把字节毁掉——拒绝只会
+        让一条写坏了的会话永远删不掉。要清的是它留下的**进程内** tail 边界（见
+        :meth:`_forget_history_tail`）。
         """
         safe_id = validate_session_id(session_id)
         with self._file_lock:
@@ -769,7 +774,20 @@ class FileSessionStore(SessionStore):
             shutil.rmtree(target)
             if archived_name is not None:
                 self._remove_from_archive_index(archived_name)
+            self._forget_history_tail(target, self._session_dir(safe_id))
         return freed
+
+    def _forget_history_tail(self, *session_dirs: Path) -> None:
+        """丢掉这些会话目录的**进程内** tail 边界（删除后它不再有意义）。
+
+        ``_history_tails.offsets`` 以会话目录路径为键，只有「写结果未知」的
+        append 会把它留在里面。删了目录却留着键，同 id 复用（create-or-adopt）
+        的新会话第一次读 / 写 history 就会命中「size < offset」抛
+        ``HistoryWriteUncertain``——此后读 / resume / 归档全部失败，直到进程重启。
+        """
+        with self._history_tails.lock:
+            for session_dir in session_dirs:
+                self._history_tails.offsets.pop(session_dir, None)
 
     def load_archived_metadata(self, session_id: str) -> SessionMetadata | None:
         """归档会话的 metadata（不在归档区 → None；坏文件由读取口降级成空对象）。"""

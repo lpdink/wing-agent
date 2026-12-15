@@ -53,6 +53,9 @@ const BUSY_ID: &str = "busy-session";
 /// restoring it is a no-op (`not archived` only applies to live ids, but the
 /// stub reuses this id for the restore-side skip too).
 const SETTLED_ID: &str = "settled-session";
+/// A session that only lives in gateway memory (nothing on disk): deleting it
+/// frees 0 bytes and reports `nothing on disk`.
+const DRAFT_ID: &str = "draft-session";
 
 // ============================================================
 // Stub gateway
@@ -412,8 +415,9 @@ fn route(
             )
         }
 
-        // 永久删除（`wing delete` 的唯一端点）。钉住条件与归档同一套；
-        // 归档会话也删得掉（真实网关会走归档分支）。
+        // 永久删除（`wing delete` 的唯一端点）。钉住条件与归档同一套；归档区
+        // 的会话也删得掉，而且**一样释放字节**（归档只是换抽屉，不是不占地方）：
+        // 只有「只在内存里」的 draft 才是 0 字节 / `nothing on disk`。
         ("POST", "/api/session/delete") => {
             let sid = request["session_id"]
                 .as_str()
@@ -427,7 +431,11 @@ fn route(
                     .to_string(),
                 );
             }
-            let freed = if sid == ARCHIVED_ID { 0 } else { 7_241_728 };
+            let freed = match sid.as_str() {
+                DRAFT_ID => 0,
+                ARCHIVED_ID => 5_242_880,
+                _ => 7_241_728,
+            };
             let detail = if freed == 0 { "nothing on disk" } else { "deleted" };
             (
                 200,
@@ -2157,12 +2165,18 @@ async fn delete_failures_fail_their_row_only() {
     );
 }
 
-/// 归档会话也删得掉（`freed_bytes=0` 的 nothing-on-disk 行不是错误）；
-/// 不给 id 是用法错误——删除只接受显式 id。
+/// 归档会话也删得掉（归档只是换抽屉：一样释放字节）；只在内存里的 draft 才是
+/// 0 字节的 nothing-on-disk 行（不是错误）；不给 id 是用法错误。
 #[tokio::test]
-async fn delete_archived_session_and_missing_ids() {
+async fn delete_archived_and_in_memory_sessions_and_missing_ids() {
     let stub = Stub::start("delete-archived").await;
+
     let (code, stdout, stderr) = run_wing(&["delete", ARCHIVED_ID], &stub.home).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("5.0 MB"), "归档目录一样占地方：{stdout}");
+    assert!(stdout.contains("deleted"), "{stdout}");
+
+    let (code, stdout, stderr) = run_wing(&["delete", DRAFT_ID], &stub.home).await;
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("nothing on disk"), "{stdout}");
     assert!(stdout.contains("0 B freed"), "{stdout}");
