@@ -491,11 +491,12 @@ class SessionStatusResponse(BaseModel):
 
     session_id: str = Field(description="session ID")
     status: str = Field(
-        default="idle",
         description=(
             "运行时状态: idle|working|waiting（`agent.status` 的三值；本端点走 "
             "require_session，不在内存的会话是 404——列表投影对不在内存会话写的 "
-            "inactive 不会出现在这里）"
+            "inactive 不会出现在这里）。**必填**、无缺省值：缺省只能是契约断裂，"
+            "而一个 fail-open 的缺省（例如 idle）会让轮询方把在跑的会话判成已收口"
+            "（Rust 镜像同样必填，两侧口径一致）"
         ),
     )
     last_turn_end: str | None = Field(
