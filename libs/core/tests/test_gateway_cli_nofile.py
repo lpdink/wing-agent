@@ -55,18 +55,20 @@ def run_main(monkeypatch: pytest.MonkeyPatch):
 
 def test_raised_limit_is_reported_at_info(run_main):
     infinity = process.resource.RLIM_INFINITY
-    log = run_main((process.NOFILE_FLOOR, infinity))
-    assert log.infos == [f"fd soft limit: 16384 (hard=unlimited, floor=16384)"]
+    floor = process.NOFILE_FLOOR
+    log = run_main((floor, infinity))
+    assert log.infos == [f"fd soft limit: {floor} (hard=unlimited, floor={floor})"]
     assert log.warnings == []
 
 
 def test_limit_below_floor_warns_with_an_actionable_instruction(run_main):
+    floor = process.NOFILE_FLOOR
     log = run_main((256, process.resource.RLIM_INFINITY))
-    assert log.infos == ["fd soft limit: 256 (hard=unlimited, floor=16384)"]
+    assert log.infos == [f"fd soft limit: 256 (hard=unlimited, floor={floor})"]
     assert len(log.warnings) == 1
     warning = log.warnings[0]
     assert "fd soft limit is 256" in warning
-    assert "below the 16384 floor" in warning
+    assert f"below the {floor} floor" in warning
     assert "launchctl limit maxfiles" in warning
     assert "ulimit -Hn" in warning
     # mac 的 RLIM_INFINITY 是正数大数：必须渲染成 unlimited，不能是 9223372036854775807。
