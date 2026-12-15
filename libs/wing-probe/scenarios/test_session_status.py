@@ -74,7 +74,6 @@ async def test_session_status_is_the_light_probe_with_the_info_error_surface(
     fresh = await _status(probe, sid)
     assert set(fresh) == STATUS_KEYS, sorted(fresh)
     assert fresh["session_id"] == sid
-    assert fresh["status"] in STATUS_DOMAIN, fresh
     assert fresh["status"] == "idle", fresh
     assert fresh["last_turn_end"] is None, fresh
     assert fresh["last_turn_subtype"] is None, fresh

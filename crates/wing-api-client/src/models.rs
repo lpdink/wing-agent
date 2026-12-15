@@ -670,7 +670,11 @@ pub struct SessionStatusResponse {
     pub session_id: String,
     /// 运行时状态：`waiting` | `working` | `idle`（`agent.status` 的三值；本端点走
     /// `require_session`，不在内存的会话是 404——列表投影里的 `inactive` 不会出现）。
-    #[serde(default)]
+    ///
+    /// **必填**（不带 `#[serde(default)]`）：缺键只可能是契约断裂（Python 改名 /
+    /// 改类型），此时解码失败会让 `wing wait` 的初始检查走现成的快速失败路径
+    /// （`failed to get session status: …` + exit 1）。若给了缺省值，`status` 会
+    /// 静默变成空串 → `is_idle("")` 永假 → 一直轮询到 `--timeout`。
     pub status: String,
     /// 最近一次收口轮次的结束时刻（本地 naive ISO，与 `last_interaction` 同口径）；
     /// 还没有收口过（含中断收场）为 None。

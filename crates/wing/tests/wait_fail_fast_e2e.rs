@@ -62,6 +62,9 @@ enum Scenario {
     /// `working` at the initial check, `idle` + an error verdict afterwards — the
     /// 1 Hz poll exit is the only path that can finish this wait (no WS frame).
     PollToIdleError,
+    /// `working` on the first probe, `idle` from the second one on — the wait is
+    /// completed by the 1 Hz safety net alone (no WS outcome is ever sent).
+    PollFindsIdle,
     /// Stays `working` forever with no WS frame: the wait must time out.
     NeverFinishes,
     /// The status probe answers 404 — what a gateway that predates the endpoint
@@ -90,6 +93,9 @@ fn closed_turn(subtype: &str) -> String {
     format!(r#","last_turn_end":"{IDLE_TURN_END}","last_turn_subtype":"{subtype}""#)
 }
 
+/// The tail for a session that is still working (never closed a turn).
+const OPEN_TURN: &str = r#","last_turn_end":null,"last_turn_subtype":null"#;
+
 /// `/api/session/status` stub: `working` while a WS outcome is still pending, or
 /// `idle` with the last closed turn's `last_turn_subtype` / `last_turn_end`.
 fn session_status_payload(scenario: Scenario, call: usize) -> String {
@@ -98,10 +104,9 @@ fn session_status_payload(scenario: Scenario, call: usize) -> String {
         Scenario::AlreadyIdleSuccess => ("idle", closed_turn("success")),
         // First check sees the session working; the poll sees it closed.
         Scenario::PollToIdleError if call > 1 => ("idle", closed_turn("error_during_execution")),
-        _ => (
-            "working",
-            r#","last_turn_end":null,"last_turn_subtype":null"#.to_string(),
-        ),
+        // `last_turn_*` stays null: this fake session never closed a turn.
+        Scenario::PollFindsIdle if call > 1 => ("idle", OPEN_TURN.to_string()),
+        _ => ("working", OPEN_TURN.to_string()),
     };
     format!(r#"{{"session_id":"{SESSION_ID}","status":"{status}"{last_turn}}}"#)
 }
@@ -234,6 +239,7 @@ async fn drive_ws(mut ws: WebSocketStream<TcpStream>, gateway: Arc<WaitGateway>)
         Scenario::AlreadyIdleError
         | Scenario::AlreadyIdleSuccess
         | Scenario::PollToIdleError
+        | Scenario::PollFindsIdle
         | Scenario::NeverFinishes
         | Scenario::StatusNotFound => {
             wait_for_ws_disconnect(ws).await;
@@ -495,6 +501,42 @@ async fn polled_idle_session_reports_the_real_outcome() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The 1 Hz safety net alone finishes the wait: `working` at the initial check,
+/// `idle` from the next probe on, and no WS outcome is ever delivered. This is
+/// the starvation protection the cadence exists for.
+///
+/// The fake session never closed a turn (`last_turn_*` stays null), so the idle
+/// exit falls back to `success` — the same answer the poll reported before the
+/// last-turn mirror existed.
+#[tokio::test]
+async fn wait_is_completed_by_the_polling_safety_net() {
+    let (home, _port, gateway) =
+        start_gateway(Scenario::PollFindsIdle, "wait-poll-finds-idle").await;
+
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "30", "--json"], &home).await;
+    assert_eq!(
+        code, 0,
+        "the 1 Hz poll must complete the wait without a WS outcome\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let response: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let result = &response["results"][0];
+    assert_eq!(result["status"], "idle", "{stdout}");
+    assert_eq!(result["subtype"], "success", "{stdout}");
+    assert_eq!(result["is_error"], false, "{stdout}");
+    assert!(
+        result.get("last_turn_end").is_none(),
+        "a session that never closed a turn has no last_turn_end: {stdout}"
+    );
+    assert!(
+        gateway.status_calls.load(Ordering::Relaxed) >= 2,
+        "the poll has to see the transition (initial check + at least one tick)"
+    );
+    assert_light_probes_only(&gateway);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A wait that never finishes: `status=timeout`, exit 1 — and no `last_turn_end`
 /// (the key is absent, not an explicit null: only the idle exits know one).
 #[tokio::test]
@@ -538,7 +580,10 @@ async fn wait_fails_fast_when_the_gateway_lacks_the_status_endpoint() {
     });
     let result = &response["results"][0];
 
-    assert_eq!(code, 1, "a 404 probe is a failed wait\nstdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        code, 1,
+        "a 404 probe is a failed wait\nstdout: {stdout}\nstderr: {stderr}"
+    );
     assert_eq!(result["status"], "unknown", "{stdout}");
     assert_eq!(result["subtype"], "error", "{stdout}");
     assert_eq!(result["is_error"], true, "{stdout}");
