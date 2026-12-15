@@ -14,6 +14,16 @@
 //! subscription, and its results get their detail filled in afterwards by one
 //! snapshot.
 //!
+//! A `timeout` row says what the last probe saw — `timed out after 1800s
+//! (last poll: status=working)` / `(last poll error: API error (503): …)` — and
+//! stays plain `timed out after 1800s` when there was nothing to report. A
+//! **404** from the poll is not that kind of silence: the session is gone
+//! (deleted, archived, or lost by the gateway), so the wait ends there with
+//! `status=gone` / `subtype=not_found` and [`common::session_error`]'s wording —
+//! the same verdict `wing info` / `wing interrupt` print, and the one the
+//! initial check has always reported as `unknown` / `error`. Every other probe
+//! failure (5xx, transport, 401/403) is recorded and the wait keeps going.
+//!
 //! An idle session still reports **which turn** closed it: the idle exits read
 //! `/api/session/status`'s `last_turn_subtype` (success / error_during_execution /
 //! error_max_turns) into `subtype` / `is_error`, and echo `last_turn_end` so the
@@ -67,6 +77,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -74,6 +85,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Serialize;
 use tokio::time::interval;
+use wing_api_client::ApiClientError;
 use wing_api_client::GatewayClient as GatewayApiClient;
 use wing_api_client::models::SessionStatusResponse;
 
@@ -270,6 +282,10 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     // 5. Initialize tracking state.
     let mut pending: HashSet<String> = session_ids.iter().cloned().collect();
     let mut results: Vec<SessionResult> = Vec::new();
+    // The last thing the probe said about each session — what a `timeout` row
+    // adds to `timed out after Ns` (see [`LastSeen`]). Cleared for a session by
+    // the success that follows a failure, since both halves write one entry.
+    let mut last = LastSeen::default();
 
     // The waiting runs on one budget, taken after the subscriptions and
     // **before** the first probe: a slow initial check used to run before the
@@ -303,6 +319,11 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                         // `mark_timeouts` invariant).
                         pending.remove(sid);
                         results.push(waiting_result(sid.clone(), Vec::new()));
+                    } else {
+                        // Still working: nothing to end the wait on, but a
+                        // timeout that arrives before the first tick must still
+                        // be able to say what the probe saw.
+                        last.saw_status(sid, &st.status);
                     }
                 }
                 Err(e) => {
@@ -350,7 +371,7 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     while !pending.is_empty() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            mark_timeouts(&mut pending, &mut results, timeout_secs);
+            mark_timeouts(&mut pending, &mut results, timeout_secs, &last);
             break;
         }
 
@@ -397,30 +418,48 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                 // client timeout (× pending sessions) to the wait.
                 let _ = tokio::time::timeout_at(deadline, async {
                     for sid in to_check {
-                        let Ok(st) = http.get_session_status(&sid).await else {
-                            continue;
-                        };
-                        if is_idle(&st.status) {
-                            // Compute first, then write: while `idle_result`
-                            // awaits, `sid` is still in `pending`, so a drop at
-                            // the deadline leaves it for `mark_timeouts` (see
-                            // the invariant there). `pending.remove` before the
-                            // await would lose the session outright.
-                            let res = idle_result(&http, &sid, st).await;
-                            pending.remove(&sid);
-                            results.push(res);
-                        } else if is_waiting(&st.status) {
-                            // The safety net for an ask this process never saw
-                            // on the socket (the subscription came after the
-                            // question, or the frame was lost): `waiting` alone
-                            // is enough to know more waiting will not settle
-                            // it.
-                            // `waiting_result` is synchronous — no await between
-                            // the two writes, so the sid is always in exactly
-                            // one of pending / results. The detail is filled in
-                            // after the loop (`fill_waiting_details`).
-                            pending.remove(&sid);
-                            results.push(waiting_result(sid, Vec::new()));
+                        match http.get_session_status(&sid).await {
+                            Ok(st) if is_idle(&st.status) => {
+                                // Compute first, then write: while `idle_result`
+                                // awaits, `sid` is still in `pending`, so a drop at
+                                // the deadline leaves it for `mark_timeouts` (see
+                                // the invariant there). `pending.remove` before the
+                                // await would lose the session outright.
+                                let res = idle_result(&http, &sid, st).await;
+                                pending.remove(&sid);
+                                results.push(res);
+                            }
+                            Ok(st) if is_waiting(&st.status) => {
+                                // The safety net for an ask this process never saw
+                                // on the socket (the subscription came after the
+                                // question, or the frame was lost): `waiting` alone
+                                // is enough to know more waiting will not settle
+                                // it.
+                                // `waiting_result` is synchronous — no await between
+                                // the two writes, so the sid is always in exactly
+                                // one of pending / results. The detail is filled in
+                                // after the loop (`fill_waiting_details`).
+                                pending.remove(&sid);
+                                results.push(waiting_result(sid, Vec::new()));
+                            }
+                            // Still working: record what the probe saw and keep
+                            // waiting — this is what a `timeout` row reports.
+                            Ok(st) => last.saw_status(&sid, &st.status),
+                            // 404 is a verdict, not a hiccup: the session is not
+                            // in memory and not on disk (deleted / archived /
+                            // another gateway holds this home). Waiting out
+                            // `--timeout` on it used to produce a row that was
+                            // byte-for-byte the one for "still working".
+                            // Synchronous: no await between the two writes (the
+                            // `mark_timeouts` invariant).
+                            Err(e) if e.is_not_found() => {
+                                pending.remove(&sid);
+                                results.push(gone_result(&sid, &e));
+                            }
+                            // Every other failure (5xx, transport, 401/403) is
+                            // recorded and the wait keeps going: the session may
+                            // still be fine, and the next probe can say so.
+                            Err(e) => last.saw_error(&sid, &e),
                         }
                     }
                 })
@@ -433,7 +472,7 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     // (`mark_timeouts` drains `pending`, so this is a no-op on the paths that
     // already marked them).
     if fatal.is_none() {
-        mark_timeouts(&mut pending, &mut results, timeout_secs);
+        mark_timeouts(&mut pending, &mut results, timeout_secs, &last);
     }
 
     // 7.5 Ask detail backfill (best effort, bounded).
@@ -512,6 +551,57 @@ fn is_waiting(status: &str) -> bool {
 /// no matter how many sessions are being cleaned up or how slow the gateway is.
 const CLEANUP_CAP: Duration = Duration::from_millis(500);
 
+/// What the last probe said about a session — the sentence a `timeout` row adds
+/// to `timed out after Ns`.
+///
+/// One map, not two halves: a success overwrites the error a previous probe
+/// recorded (the session answered, so the hiccup is not its last word), and a
+/// failure overwrites the status. Whichever happened last is what the timeout
+/// reports, which is the whole point — "still working" and "the gateway could
+/// not answer" used to produce the same row.
+///
+/// Every method is synchronous (formatting only): the poll sweep records into it
+/// inside the `timeout_at(deadline, …)` block, where the write must not sit
+/// across an await (the [`mark_timeouts`] invariant).
+#[derive(Default)]
+struct LastSeen {
+    seen: HashMap<String, String>,
+}
+
+impl LastSeen {
+    /// The probe answered: `last poll: status=working`. Recorded for a status
+    /// that is neither `idle` nor `waiting` — those leave `pending` instead.
+    fn saw_status(&mut self, sid: &str, status: &str) {
+        self.seen
+            .insert(sid.to_string(), format!("last poll: status={status}"));
+    }
+
+    /// The probe failed (and not with a 404, which is a verdict of its own).
+    ///
+    /// The message is the client's Display, flattened and capped: `detail` on an
+    /// `ApiClientError::Api` is the response body verbatim (a proxy's HTML error
+    /// page can be multi-line and kilobytes long), and the row has to stay one
+    /// line — [`common::single_line`] is what this file already does to foreign
+    /// text (`waiting_result`'s question), and the cap matches the 200 chars the
+    /// text renderer shows.
+    fn saw_error(&mut self, sid: &str, error: &ApiClientError) {
+        let sentence = common::single_line(&error.to_string());
+        let sentence = common::truncate_chars(&sentence, 200);
+        self.seen
+            .insert(sid.to_string(), format!("last poll error: {sentence}"));
+    }
+
+    /// `" (last poll: status=working)"`, or `""` when the probe never answered
+    /// and never failed (a `--timeout 0` that spent its budget before the first
+    /// probe). The empty case is the pre-existing wording, byte for byte.
+    fn suffix(&self, sid: &str) -> String {
+        self.seen
+            .get(sid)
+            .map(|sentence| format!(" ({sentence})"))
+            .unwrap_or_default()
+    }
+}
+
 /// Record every still-pending session as a timeout.
 ///
 /// # Invariant
@@ -526,22 +616,57 @@ const CLEANUP_CAP: Duration = Duration::from_millis(500);
 ///
 /// `pending.drain()` makes this idempotent: the loop top, the deadline arm and
 /// the post-loop sweep all funnel into the same accounting.
+///
+/// `last` is what makes the row say *why* it timed out: `timed out after 20s
+/// (last poll: status=working)` / `(last poll error: API error (503): …)`, and
+/// the bare `timed out after 20s` when nothing was observed.
 fn mark_timeouts(
     pending: &mut HashSet<String>,
     results: &mut Vec<SessionResult>,
     timeout_secs: u64,
+    last: &LastSeen,
 ) {
     for sid in pending.drain() {
+        let seen = last.suffix(&sid);
         results.push(SessionResult {
             session_id: sid,
             status: "timeout".into(),
             subtype: "timeout".into(),
             is_error: true,
-            result: format!("timed out after {timeout_secs}s"),
+            result: format!("timed out after {timeout_secs}s{seen}"),
             num_messages: 0,
             last_turn_end: None,
             pending_asks: Vec::new(),
         });
+    }
+}
+
+/// The result of a session the poll found **gone**: the status endpoint answered
+/// 404, so the session is neither in memory nor on disk — waiting out
+/// `--timeout` on it would end in a `timeout` row indistinguishable from a
+/// session that is still working.
+///
+/// `subtype` is one value (`not_found`) for both halves: an archived session is
+/// a 404 tagged `error="session_archived"`, and the difference lives in
+/// `result`, which is [`common::session_error`]'s sentence — the same wording
+/// `wing info` / `wing interrupt` print (`wing archive --restore <sid>` for the
+/// archived one, `wing ps --all` for a session that is simply not there).
+/// Callers that need to tell the two apart read `result`; `status=gone` +
+/// `is_error` is enough to know that waiting again will not help.
+///
+/// Synchronous on purpose: every call site pairs it with `pending.remove(&sid)`,
+/// and the invariant in [`mark_timeouts`] needs those writes to have no await
+/// between them.
+fn gone_result(sid: &str, error: &ApiClientError) -> SessionResult {
+    SessionResult {
+        session_id: sid.to_string(),
+        status: "gone".into(),
+        subtype: "not_found".into(),
+        is_error: true,
+        result: common::session_error(sid, error).to_string(),
+        num_messages: 0,
+        last_turn_end: None,
+        pending_asks: Vec::new(),
     }
 }
 
@@ -1147,6 +1272,165 @@ mod tests {
         assert!(results.is_empty());
     }
 
+    /// The one sentence a timeout row gains: what the last probe said. The empty
+    /// case is the pre-existing wording, byte for byte — a wait that never got
+    /// an answer must not start saying something it did not observe.
+    #[test]
+    fn last_seen_suffix_reports_the_last_observation() {
+        let mut last = LastSeen::default();
+        assert_eq!(last.suffix("s1"), "", "nothing observed → no suffix");
+
+        last.saw_status("s1", "working");
+        assert_eq!(last.suffix("s1"), " (last poll: status=working)");
+        assert_eq!(
+            last.suffix("s2"),
+            "",
+            "one session's observation is its own"
+        );
+
+        // A probe that failed speaks up ...
+        last.saw_error(
+            "s2",
+            &ApiClientError::Api {
+                status: 503,
+                detail: "gateway in setup mode".into(),
+                body: None,
+            },
+        );
+        assert_eq!(
+            last.suffix("s2"),
+            " (last poll error: API error (503): gateway in setup mode)"
+        );
+
+        // ... and a later success overwrites it: the session answered, so the
+        // hiccup is not its last word.
+        last.saw_status("s2", "working");
+        assert_eq!(last.suffix("s2"), " (last poll: status=working)");
+        // The other direction too: the newest failure is the report, whatever
+        // kind of failure it is (a non-API error keeps its own wording).
+        last.saw_error(
+            "s1",
+            &ApiClientError::Deserialize(serde_json::from_str::<i32>("x").unwrap_err()),
+        );
+        assert!(
+            last.suffix("s1")
+                .starts_with(" (last poll error: failed to deserialize"),
+            "a transport-level failure is reported as it reads: {}",
+            last.suffix("s1")
+        );
+
+        // The detail of an `Api` error is the response body verbatim: a proxy's
+        // multi-line, kilobyte HTML page must not turn the row into a paragraph.
+        last.saw_error(
+            "s3",
+            &ApiClientError::Api {
+                status: 502,
+                detail: format!("<html>\n<body>{}</body>\n</html>", "x".repeat(500)),
+                body: None,
+            },
+        );
+        let flattened = last.suffix("s3");
+        assert!(
+            flattened.starts_with(" (last poll error: API error (502): <html> "),
+            "newlines are flattened: {flattened}"
+        );
+        assert!(
+            !flattened.contains('\n') && !flattened.contains('\r'),
+            "the row stays one line: {flattened}"
+        );
+        assert!(
+            flattened.ends_with("...)"),
+            "and the message is capped at the 200 chars the text surface shows: {flattened}"
+        );
+        assert!(
+            flattened.chars().count() < 260,
+            "capped, not kilobytes long: {} chars",
+            flattened.chars().count()
+        );
+    }
+
+    /// A timeout row that has an observation names it; one that has none keeps
+    /// the wording `wing wait` has always printed.
+    #[test]
+    fn timeout_row_carries_the_last_observation() {
+        let mut last = LastSeen::default();
+        last.saw_status("s1", "working");
+
+        let mut pending = pending_of(&["s1", "s2"]);
+        let mut results = Vec::new();
+        mark_timeouts(&mut pending, &mut results, 20, &last);
+
+        let s1 = results.iter().find(|r| r.session_id == "s1").unwrap();
+        assert_eq!(s1.result, "timed out after 20s (last poll: status=working)");
+        assert_eq!(s1.status, "timeout", "the ending itself does not change");
+        assert_eq!(s1.subtype, "timeout");
+        assert!(s1.is_error, "a timeout is still exit 1");
+
+        let s2 = results.iter().find(|r| r.session_id == "s2").unwrap();
+        assert_eq!(
+            s2.result, "timed out after 20s",
+            "no observation → the exact pre-existing sentence"
+        );
+    }
+
+    /// The result of a session the poll found gone: `status=gone` /
+    /// `subtype=not_found` / `is_error`, and `result` is `common::session_error`'s
+    /// sentence — the same wording `wing info` / `wing interrupt` print. An
+    /// archived session is the same verdict with the restore command in `result`
+    /// (one `subtype` for both halves on purpose).
+    #[test]
+    fn gone_result_reuses_the_session_error_wording() {
+        let missing = gone_result(
+            "s1",
+            &ApiClientError::Api {
+                status: 404,
+                detail: "session not found".into(),
+                body: None,
+            },
+        );
+        assert_eq!(missing.session_id, "s1");
+        assert_eq!(missing.status, "gone");
+        assert_eq!(missing.subtype, "not_found");
+        assert!(
+            missing.is_error,
+            "a session that is not there is a failed wait"
+        );
+        assert_eq!(missing.num_messages, 0);
+        assert!(missing.last_turn_end.is_none());
+        assert!(missing.pending_asks.is_empty());
+        assert!(
+            missing.result.contains("not found")
+                && missing.result.contains("wing ps --all")
+                && missing.result.contains("s1"),
+            "the row names the session and the way out: {}",
+            missing.result
+        );
+
+        let archived = gone_result(
+            "s1",
+            &ApiClientError::Api {
+                status: 404,
+                detail: "session archived".into(),
+                body: Some(wing_api_client::models::ErrorResponse {
+                    error: "session_archived".into(),
+                    detail: None,
+                    session_id: None,
+                    uuid: None,
+                }),
+            },
+        );
+        assert_eq!(archived.status, "gone");
+        assert_eq!(
+            archived.subtype, "not_found",
+            "one subtype for both halves — `result` carries which one"
+        );
+        assert!(
+            archived.result.contains("wing archive --restore s1"),
+            "an archived session points at the restore command: {}",
+            archived.result
+        );
+    }
+
     /// Every session still pending when time runs out is accounted for — one
     /// `timeout` / `is_error` result each, no `last_turn_end` (only an idle exit
     /// knows when a turn closed), and no session is dropped.
@@ -1155,7 +1439,7 @@ mod tests {
         let mut pending = pending_of(&["s1", "s2"]);
         let mut results = Vec::new();
 
-        mark_timeouts(&mut pending, &mut results, 2);
+        mark_timeouts(&mut pending, &mut results, 2, &LastSeen::default());
 
         assert!(pending.is_empty(), "nothing may be left pending");
         assert_eq!(results.len(), 2, "every pending session gets one result");
@@ -1179,8 +1463,8 @@ mod tests {
         let mut pending = pending_of(&["s1"]);
         let mut results = Vec::new();
 
-        mark_timeouts(&mut pending, &mut results, 1);
-        mark_timeouts(&mut pending, &mut results, 1);
+        mark_timeouts(&mut pending, &mut results, 1, &LastSeen::default());
+        mark_timeouts(&mut pending, &mut results, 1, &LastSeen::default());
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].session_id, "s1");
@@ -1193,7 +1477,7 @@ mod tests {
         let mut pending = pending_of(&["s2"]);
         let mut results = vec![idle_row("s1")];
 
-        mark_timeouts(&mut pending, &mut results, 2);
+        mark_timeouts(&mut pending, &mut results, 2, &LastSeen::default());
 
         let mut ids: Vec<&str> = results.iter().map(|r| r.session_id.as_str()).collect();
         ids.sort_unstable();
@@ -1230,7 +1514,7 @@ mod tests {
         assert_eq!(pending, pending_of(&["s2"]));
         assert_eq!(results.len(), 1);
 
-        mark_timeouts(&mut pending, &mut results, 2);
+        mark_timeouts(&mut pending, &mut results, 2, &LastSeen::default());
 
         let mut ids: Vec<&str> = results.iter().map(|r| r.session_id.as_str()).collect();
         ids.sort_unstable();
@@ -1261,7 +1545,7 @@ mod tests {
 
         let mut pending = pending_of(&["s1", "s2"]);
         let mut results = Vec::new();
-        mark_timeouts(&mut pending, &mut results, 0);
+        mark_timeouts(&mut pending, &mut results, 0, &LastSeen::default());
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.subtype == "timeout"));
         assert!(results[0].result.contains("after 0s"));
