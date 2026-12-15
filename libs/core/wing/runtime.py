@@ -61,7 +61,7 @@ from wing.config.document import (
     resolve_secrets,
     restart_required_paths,
 )
-from wing.hooks import load_hooks
+from wing.hooks import hook_failure_detail, load_hooks
 from wing.request_context import (
     get_request_context,
     reset_request_context,
@@ -289,7 +289,13 @@ class WingRuntime:
         install_audit()
         install_metrics(identity=_metrics_identity)
 
-        load_hooks(get_config().hooks)
+        # 加载失败的 hook 收成一行可 grep 的 ERROR（不是 N 行散落的 WARNING）；
+        # 不抛异常——坏 hook 不阻断启动，也不把网关卡进 setup mode。
+        hook_failures = load_hooks(get_config().hooks)
+        if hook_failures:
+            log.error(
+                f"{hook_failure_detail(hook_failures)}（可用 `wing reload` 复查）"
+            )
         # TODO(future): config 驱动的 backend 选择（sessions.backend / dsn）——
         # SQL 后端（SQLite/PG/Supabase）到来时的扩展点。
         stores: dict[str, SessionStore] = {

@@ -4,10 +4,13 @@
 ``reload_system(sm)`` 是 ``/api/system/reload`` 的实现体：config → hooks → prompt
 commands → provider → skills & rules → log level，逐项独立 try/except；config 失败立即中止
 （后续项不再尝试），其余项失败继续——**步骤顺序与逐项 detail 是对外契约**
-（probe ``test_system_reload`` 抓名字序与逐项 ok）。config 项内部还包含一步
+（probe ``test_system_reload`` 抓名字序与逐项 ok）。``log level`` 是**末项**（其余五项
+的名字与顺序不许动）：``setup_logger`` 幂等重挂 handler，把声明的 ``log.level: hot``
+兑现到运行期。
+
+两个自带 detail 的项：``hooks`` 的 ``ok`` / ``detail`` 反映 ``load_hooks`` 交回的失败
+清单（坏 hook 文件不再静默记成 ``ok=True``）；config 项内部包含一步
 ``sm.reload_templates()``（模板管理器跟随新 config 重建，见 ``SessionManager.reload_templates``）。
-``log level`` 是**末项**（其余五项的名字与顺序不许动）：``setup_logger`` 幂等重挂
-handler，把声明的 ``log.level: hot`` 兑现到运行期。
 
 ``ReloadResult`` / ``ReloadResultItem`` 与流程体住这里，``WingRuntime.reload_system()``
 只保留一行委托。函数体内的 import 保持在函数体内（懒加载）——``wing.config.load_config``
@@ -22,6 +25,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from wing.config import Config
+    from wing.hooks.loader import HookLoadFailure
     from wing.session import SessionManager
 
 # ============================================================
@@ -67,8 +71,8 @@ def record_step(
 
     本函数不包住三类步骤：产出值（``load_config`` 的 ``Config``、``WingRuntime()``
     的实例）、需要 ``await``（``reset_providers()``）、以及自带 ``detail`` 的
-    （``_warn_auth_lockout`` 的告警文案）——它们写成显式 ``try`` / 显式 append
-    更能看清输出去哪。
+    （``_warn_auth_lockout`` 的告警文案、``reload_system`` 的 hooks 失败清单）——
+    它们写成显式 ``try`` / 显式 append 更能看清输出去哪。
     """
     try:
         fn()
@@ -96,7 +100,7 @@ async def reload_system(
     """
     from wing.commands import magic_registry, register_prompt_commands
     from wing.config import load_config
-    from wing.hooks import hooks, load_hooks
+    from wing.hooks import hook_failure_detail, hooks, load_hooks
 
     items: list[ReloadResultItem] = []
 
@@ -114,11 +118,25 @@ async def reload_system(
 
     warning = await on_config_reload(config) if on_config_reload is not None else None
 
-    def _reload_hooks() -> None:
-        hooks.clear()
-        load_hooks(config.hooks)
+    def _reload_hooks() -> list[HookLoadFailure]:
+        hooks.clear()  # 顺序与原先一致：先清空，再加载
+        return load_hooks(config.hooks)
 
-    record_step(items, "hooks", _reload_hooks)
+    # hooks 的 ok / detail 要反映**加载失败清单**（record_step 只会记「fn 不抛即
+    # ok=True」——失败清单就丢了），因此写成显式 try / append。加载器自身抛异常时
+    # 仍走 ok=False + str(e) 那条路径。
+    try:
+        hook_failures = _reload_hooks()
+    except Exception as e:
+        items.append(ReloadResultItem(name="hooks", ok=False, detail=str(e)))
+    else:
+        items.append(
+            ReloadResultItem(
+                name="hooks",
+                ok=not hook_failures,
+                detail=hook_failure_detail(hook_failures) if hook_failures else None,
+            )
+        )
 
     def _reload_commands() -> None:
         magic_registry.remove_by_source("prompt")

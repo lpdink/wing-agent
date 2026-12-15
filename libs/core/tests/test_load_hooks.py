@@ -3,7 +3,7 @@
 核心行为：
   1. load_hooks 从 glob 规则列表找到 .py 文件
   2. importlib import 每个 .py 文件
-  3. import 失败的文件不 crash，log warning 并跳过
+  3. import 失败的文件不 crash：记进**失败清单**（返回值）并跳过，其余文件照常加载
   4. glob 规则支持 ~ 展开
   5. 无 hooks 配置时不做任何事
 """
@@ -102,3 +102,88 @@ class TestLoadHooks:
         """glob 规则没有匹配到任何文件时不 crash"""
         with tempfile.TemporaryDirectory() as tmpdir:
             load_hooks([f"{tmpdir}/nonexistent/*.py"])
+
+    def test_load_hooks_reports_failure_for_broken_file(self):
+        """import 失败的文件进失败清单（绝对路径 + 原始异常），好文件照常加载"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_hook = Path(tmpdir) / "bad_hook.py"
+            bad_hook.write_text("import nonexistent_pkg_xyz\n")
+            good_hook = Path(tmpdir) / "good_hook.py"
+            good_hook.write_text(
+                "from wing.hooks import hooks\n"
+                "hooks.on('before_user_message')(lambda msg, **ctx: f'[good] {msg}')\n"
+            )
+
+            failures = load_hooks([f"{tmpdir}/*.py"])
+
+            assert [f.path for f in failures] == [str(bad_hook)], failures
+            assert "nonexistent_pkg_xyz" in failures[0].error, failures
+
+            from wing.hooks import hooks as hook_registry
+
+            assert len(hook_registry.handlers("before_user_message")) >= 1
+
+    def test_load_hooks_reports_syntax_error(self):
+        """语法错的 hook 同样只记一条失败，不 crash、不拦后面的文件"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            broken = Path(tmpdir) / "syntax_error_hook.py"
+            broken.write_text("def broken(:\n    pass\n")
+
+            failures = load_hooks([f"{tmpdir}/*.py"])
+
+            assert [f.path for f in failures] == [str(broken)], failures
+            assert "syntax" in failures[0].error.lower(), failures
+
+    def test_load_hooks_returns_empty_list_when_all_loaded(self):
+        """全部加载成功（含 glob 无匹配）= 空失败清单"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            good_hook = Path(tmpdir) / "good_hook.py"
+            good_hook.write_text(
+                "from wing.hooks import hooks\n"
+                "hooks.on('before_user_message')(lambda msg, **ctx: msg)\n"
+            )
+
+            assert load_hooks([f"{tmpdir}/*.py"]) == []
+            assert load_hooks([]) == []
+
+    def test_hook_failure_detail_names_every_file(self):
+        """摘要带个数 + 每条完整路径 + 原始异常（同名不同目录也分得清）"""
+        from wing.hooks import HookLoadFailure, hook_failure_detail
+
+        detail = hook_failure_detail(
+            [
+                HookLoadFailure("/a/hooks/dup.py", "boom"),
+                HookLoadFailure("/b/hooks/dup.py", "No module named 'x'"),
+            ]
+        )
+
+        assert detail == (
+            "2 个 hook 文件加载失败: /a/hooks/dup.py (boom); "
+            "/b/hooks/dup.py (No module named 'x')"
+        )
+
+
+@pytest.mark.usefixtures("cleanup_event_bus")
+def test_startup_logs_hook_load_failures_as_one_error(
+    monkeypatch: pytest.MonkeyPatch,
+    wing_warnings: list[str],
+    tmp_path: Path,
+) -> None:
+    """启动路径：加载失败收成**一行** ERROR（点名文件 + 出口），且不抛异常。"""
+    from wing.hooks import HookLoadFailure
+    from wing.runtime import WingRuntime
+
+    monkeypatch.setenv("WING_SESSIONS_PATH", str(tmp_path / "sessions"))
+    monkeypatch.setattr(
+        "wing.runtime.load_hooks",
+        lambda *a, **kw: [
+            HookLoadFailure("/x/hooks/bad_hook.py", "No module named 'y'")
+        ],
+    )
+
+    WingRuntime()  # 坏 hook 不阻断启动
+
+    errors = [message for message in wing_warnings if "hook 文件加载失败" in message]
+    assert len(errors) == 1, wing_warnings
+    assert "/x/hooks/bad_hook.py" in errors[0]
+    assert "wing reload" in errors[0]

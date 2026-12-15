@@ -247,7 +247,7 @@ hooks.on("before_session_start")(raising_before_session_start)
 hooks.on("before_session_start")(async_before_session_start)
 '''
 
-HOOK_BROKEN = '''"""probe hook：语法错文件——加载失败不拖垮启动。"""
+HOOK_BROKEN = '''"""probe hook：语法错文件——加载失败不拖垮启动，但 hooks 项要变红并点名它。"""
 
 def broken(:
     pass
@@ -260,7 +260,7 @@ HOOK_NOTES = "not a hook: the glob matches it, the loader must skip it\n"
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_hooks_modify_chain_skip_and_survive_broken_files(probe: Probe) -> None:
-    """hooks 管道：改写 / 链式 / 异常跳过 / 同步点上的 async / 坏文件跳过。"""
+    """hooks 管道：改写 / 链式 / 异常跳过 / 同步点上的 async / 坏文件被点名。"""
     probe.register(
         HOOK_MODEL,
         Turn.of(
@@ -276,9 +276,8 @@ async def test_hooks_modify_chain_skip_and_survive_broken_files(probe: Probe) ->
     _write(hooks_dir / "notes.txt", HOOK_NOTES)
 
     reloaded = await http.request("POST", "/api/system/reload")
-    results = {item["name"]: item["ok"] for item in reloaded["results"]}
-    assert results["hooks"] is True, reloaded
-    assert list(results) == [
+    items = {item["name"]: item for item in reloaded["results"]}
+    assert list(items) == [
         "config.yaml",
         "hooks",
         "prompt commands",
@@ -286,6 +285,12 @@ async def test_hooks_modify_chain_skip_and_survive_broken_files(probe: Probe) ->
         "skills & rules",
         "log level",
     ], reloaded
+    # 坏文件不再静默消失：hooks 项变红并点名那个文件，其余项照常 ok
+    # （加载器不抛异常 —— 坏文件不拖垮启动，也不拖垮同目录的其它 hook）。
+    assert reloaded["ok"] is False, reloaded
+    assert items["hooks"]["ok"] is False, items["hooks"]
+    assert "probe_broken.py" in items["hooks"]["detail"], items["hooks"]
+    assert [name for name, item in items.items() if not item["ok"]] == ["hooks"], items
 
     session = await probe.session(model=HOOK_MODEL, yolo=True)
     result = await session.chat("run the tool")

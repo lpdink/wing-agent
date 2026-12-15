@@ -54,6 +54,30 @@ async def test_hooks_failure_is_isolated(manager, monkeypatch):
     assert by_name["log level"] is True  # 后续步骤照常
 
 
+async def test_hook_load_failures_mark_hooks_item_failed(manager, monkeypatch):
+    """load_hooks 不抛、只是交回失败清单时，hooks 项也必须变红并点名文件。"""
+    from wing.hooks import HookLoadFailure
+
+    monkeypatch.setattr("wing.config.load_config", lambda reload=False: _cfg())
+    monkeypatch.setattr(
+        "wing.hooks.load_hooks",
+        lambda *a, **kw: [HookLoadFailure("/tmp/hooks/bad_hook.py", "boom")],
+    )
+
+    result = await reload_system(manager)
+
+    by_name = {item.name: item for item in result.items}
+    assert by_name["hooks"].ok is False
+    assert by_name["hooks"].detail == (
+        "1 个 hook 文件加载失败: /tmp/hooks/bad_hook.py (boom)"
+    )
+    assert result.ok is False
+    # 单点失败不拖累别人：其余项照常 ok 且 detail 保持原样。
+    assert by_name["config.yaml"].ok is True
+    assert by_name["provider"].ok is True
+    assert by_name["log level"].ok is True
+
+
 async def test_prompt_commands_failure_is_isolated(manager, monkeypatch):
     monkeypatch.setattr("wing.config.load_config", lambda reload=False: _cfg())
     monkeypatch.setattr(
