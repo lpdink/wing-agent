@@ -447,6 +447,9 @@ class FileSessionStore(SessionStore):
     _FILES_DIR = "files"
     _ARCHIVE_DIR = ".archive"
     _ARCHIVE_INDEX = "index.json"
+    #: metadata 缓存条目数的硬上界（只在 ``list_summaries`` 之后裁剪，别处只放
+    #: 不裁——351 条目 × ~1 KB 是噪声级，但缓存不该跨会话历史无限增长）。
+    _METADATA_CACHE_MAX = 4096
 
     def __init__(self, root: Path | str) -> None:
         self._root = Path(root)
@@ -483,6 +486,12 @@ class FileSessionStore(SessionStore):
         # 会话目录写者（write_file / archive），也不等压缩。
         self._file_lock = threading.Lock()
         self._archive_lock = threading.Lock()
+        # metadata 解析缓存（见 _load_metadata_at）：`会话目录 → (mtime_ns, size,
+        # ino, json.loads 的 dict)`。专用锁只护 dict 操作（锁内不做 I/O、不与
+        # _file_lock 嵌套）——list_summaries 会跑进 asyncio.to_thread 的 worker，
+        # 而 save_metadata 的失效仍在事件循环线程。
+        self._metadata_lock = threading.Lock()
+        self._metadata_cache: dict[Path, tuple[int, int, int, dict[str, Any]]] = {}
 
     @property
     def root(self) -> Path:
@@ -509,33 +518,109 @@ class FileSessionStore(SessionStore):
     def _load_metadata_at(
         self, session_dir: Path, session_id: str
     ) -> SessionMetadata | None:
-        """按**目录**读取 metadata（live / 归档区共用；session_id 只用于日志）。"""
+        """按**目录**读取 metadata（live / 归档区共用；session_id 只用于日志）。
+
+        解析结果按 ``(mtime_ns, size, ino)`` 键控缓存（**键 = 会话目录**，不是
+        session id：live / 归档区共用本函数，同一个 id 可能在两个区）。metadata
+        只在改名 / 打标 / 记收口等显式动作时被 ``save_metadata`` 原子重写，列表
+        路径 99% 的调用在读与上一次逐字节相同的文件（351 个会话全量 list 里
+        `read_text` + `json.loads` 是大头）。
+
+        缓存里存的是 ``json.loads`` 出来的**纯 dict**，每次调用用
+        ``model_validate`` 造一个新对象——调用方拿到的东西可以随意原地改
+        （``Session._metadata`` 就是 load 回来的那个，之后 set_title /
+        apply_tag_ops / _persist_model 都在改它），**写穿在结构上不可能**：
+        缓存从不交出模型对象。
+
+        ``st_ino`` 在个别文件系统上恒为 0（部分网络 FS）——三元组那时退化成
+        ``mtime_ns + size``，仍覆盖覆盖写与原子替换两种改写。
+        """
         path = session_dir / self._METADATA
-        if not path.exists():
-            return None
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return SessionMetadata.model_validate(data)
+            st = path.stat()
+        except OSError:
+            # 文件不存在 / 不可 stat：与旧的 ``path.exists()`` 同一条出口
+            # （None，不打 warning）。目录被删 / 归档 rename 走了 → 顺手把
+            # 旧条目丢掉（否则那个目录的条目要等下一次 list_summaries 裁剪）。
+            self._forget_metadata(session_dir)
+            return None
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with self._metadata_lock:
+            hit = self._metadata_cache.get(session_dir)
+        if hit is None or hit[:3] != key:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception as e:
+                # 损坏 → **不入缓存**：每次请求重新解析并重新告警（与缓存之前
+                # 逐字相同），不会变成「每进程只警告一次」。
+                self._corrupt_metadata(session_dir, session_id, path, e)
+                return SessionMetadata()
+            hit = (*key, data)
+            with self._metadata_lock:
+                self._metadata_cache[session_dir] = hit
+        try:
+            return SessionMetadata.model_validate(hit[3])
         except Exception as e:
-            # 损坏的 metadata（JSON 解析失败 / schema 不符）统一降级：
-            # warning + 空对象。不抛——损坏数据不能把读取路径打挂（列表 /
-            # TUI / 水合；一个坏目录不该噎死整个会话列表）；也不静默——
-            # 下一次 save 会把它覆盖成当前状态（丢失的字段因此可见于日志）。
-            log.warning(
-                f"Corrupted metadata.json for session '{session_id}' at {path}: {e}. "
-                "Treating as empty; next save will overwrite it."
-            )
+            # schema 不符与 JSON 解析失败同一条降级（旧代码在同一个 except 里）。
+            # 条目可能刚入表（或早在表里）——一律丢掉，坏文件不留在缓存里。
+            self._corrupt_metadata(session_dir, session_id, path, e)
             return SessionMetadata()
+
+    def _corrupt_metadata(
+        self, session_dir: Path, session_id: str, path: Path, error: Exception
+    ) -> None:
+        """损坏的 metadata（JSON 解析失败 / schema 不符）统一降级。
+
+        warning + 空对象；不抛——损坏数据不能把读取路径打挂（列表 / TUI /
+        水合；一个坏目录不该噎死整个会话列表）；也不静默——下一次 save 会把它
+        覆盖成当前状态（丢失的字段因此可见于日志）。同时清掉该目录的缓存条目。
+        """
+        log.warning(
+            f"Corrupted metadata.json for session '{session_id}' at {path}: {error}. "
+            "Treating as empty; next save will overwrite it."
+        )
+        self._forget_metadata(session_dir)
+
+    def _forget_metadata(self, session_dir: Path) -> None:
+        """丢弃某会话目录的 metadata 缓存条目（写路径失效 / 目录消失 / 损坏）。"""
+        with self._metadata_lock:
+            self._metadata_cache.pop(session_dir, None)
+
+    def _trim_metadata_cache(self, seen: set[Path]) -> None:
+        """按本轮扫到的目录裁剪缓存（另加一个显式上界兜底）。
+
+        只有 ``list_summaries`` 会调（其它读者——``read_summary`` /
+        ``load_metadata``——只往表里放条目，不触发裁剪）；条目数因此以「扫到的
+        会话目录」为上界，硬上界兜住只增不减的读者路径。
+
+        ``list(cache)`` 先快照再改：``list_summaries`` 会跑进 ``asyncio.to_thread``
+        的 worker，另一个线程一次 ``pop`` 就能让「迭代 + 改」抛
+        ``dictionary changed size during iteration``。
+        """
+        with self._metadata_lock:
+            for key in list(self._metadata_cache):
+                if key not in seen:
+                    self._metadata_cache.pop(key, None)
+            excess = len(self._metadata_cache) - self._METADATA_CACHE_MAX
+            if excess > 0:
+                for key in list(self._metadata_cache)[:excess]:
+                    self._metadata_cache.pop(key, None)
 
     def save_metadata(self, session_id: str, metadata: SessionMetadata) -> None:
         data = metadata.model_dump(exclude_none=True)
-        path = self._session_dir(session_id) / self._METADATA
+        session_dir = self._session_dir(session_id)
+        path = session_dir / self._METADATA
         # 空数据 + 无现存文件 = 不创造空记录（首次写入语义）；有现存文件则
         # 照写——"清空"必须可持久化（如移除最后一个标签后 metadata 变空，
         # 静默跳过会让删除在下次读取时"复活"）。
         if not data and not path.exists():
             return
-        atomic_write_json(path, data)
+        try:
+            atomic_write_json(path, data)
+        finally:
+            # 写路径显式失效：同进程「写后立刻读」不依赖文件系统时间戳精度。
+            # 失败路径也失效——写失败 = 盘上内容未知。
+            self._forget_metadata(session_dir)
 
     # ── log ───────────────────────────────────
 
@@ -798,12 +883,19 @@ class FileSessionStore(SessionStore):
                 yield session_id
 
     def list_summaries(self) -> list[SessionSummary]:
-        """列举带标题、标签或历史的会话摘要。"""
-        return [
-            summary
-            for session_id in self._iter_session_dir_ids()
-            if (summary := self.read_summary(session_id)) is not None
-        ]
+        """列举带标题、标签或历史的会话摘要。
+
+        扫完按本轮见过的会话目录裁剪 metadata 缓存（唯一触发裁剪的地方）。
+        """
+        seen: set[Path] = set()
+        summaries: list[SessionSummary] = []
+        for session_id in self._iter_session_dir_ids():
+            seen.add(self._session_dir(session_id))
+            summary = self.read_summary(session_id)
+            if summary is not None:
+                summaries.append(summary)
+        self._trim_metadata_cache(seen)
+        return summaries
 
     def read_summaries_for_ids(self, session_ids: Set[str]) -> Iterator[SessionSummary]:
         valid_ids = {validate_session_id(session_id) for session_id in session_ids}
