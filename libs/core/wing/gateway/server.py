@@ -509,7 +509,11 @@ class GatewayServer:
 
         每分钟一轮、启动后第一个 tick 就跑（``initial_delay_seconds=0``）：开机时
         盘已经满了也要说；之后只在**状态翻转**时发一条 notice（滞回挡住抖动）。
-        载荷只是 ``statvfs`` 加一次比例比较（本机实测 0.64 µs），不占事件循环。
+
+        载荷是**事件循环线程上**的一次 ``statvfs``（本机实测 0.64 µs）加一次比例比较
+        ——与 ``/metrics`` 的 ``wing_home_disk_free_bytes`` 同一口径、同一线程
+        （``metrics.render()`` 也是同步读它；Prometheus 15 s 一采，比这里密 4 倍）。
+        所以这里不套 ``asyncio.to_thread``：多一次线程跳的成本高于 statvfs 本身。
         """
         self._background.remove_job("disk-watermark")
         self._background.add_job(

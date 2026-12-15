@@ -14,11 +14,12 @@ from typing import TYPE_CHECKING, cast
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from wing.build_info import get_commit, get_version
-from wing.config import get_wing_home
 from wing.db import database_path, database_ready
 from wing.provider import pool
 from wing.telemetry import process
 from wing.telemetry.registry import registry
+
+from .disk_watermark import home_disk_usage
 
 if TYPE_CHECKING:
     from wing.gateway.server import GatewayServer
@@ -226,10 +227,6 @@ def _host_bytes(reader: Callable[[], dict[str, int] | None], key: str) -> int | 
     return None if values is None else values.get(key)
 
 
-def _home_disk_usage() -> tuple[int, int] | None:
-    return process.disk_usage(get_wing_home())
-
-
 def _pair_value(reader: Callable[[], tuple[int, int] | None], index: int) -> int | None:
     scrape = _scrape.get()
     if scrape is None:
@@ -364,12 +361,12 @@ registry.gauge(
 registry.gauge(
     "wing_home_disk_total_bytes",
     "Total capacity of the Wing home filesystem in bytes",
-    read=lambda: _pair_value(_home_disk_usage, 0),
+    read=lambda: _pair_value(home_disk_usage, 0),
 )
 registry.gauge(
     "wing_home_disk_free_bytes",
     "Bytes available to Wing on its home filesystem",
-    read=lambda: _pair_value(_home_disk_usage, 1),
+    read=lambda: _pair_value(home_disk_usage, 1),
 )
 registry.gauge(
     "wing_event_loop_lag_seconds",
