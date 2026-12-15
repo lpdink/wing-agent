@@ -266,7 +266,13 @@ class RecordingSink:
         duration_ms: int | None = None,
     ) -> None:
         self.finished.append(
-            {"name": tc.name, "result": result, "success": success, "media": media}
+            {
+                "id": tc.id,
+                "name": tc.name,
+                "result": result,
+                "success": success,
+                "media": media,
+            }
         )
 
 
