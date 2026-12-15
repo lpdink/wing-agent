@@ -242,9 +242,10 @@ class GatewayServer:
             lambda session_id: self.runtime.read_list_session(session_id),
             self._send_session_list_frame,
         )
-        # 后台周期任务宿主（job：空闲会话逐出 + 过期会话自动归档）。interval 在
-        # **进入正常模式**时读取一次——config 热重载不改变已注册 job 的间隔；
-        # 阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
+        # 后台周期任务宿主（job：空闲会话逐出 + 过期会话自动归档 + 用量目录回填 +
+        # 溢写文件保留期）。interval 在**进入正常模式**时读取一次——config 热重载不
+        # 改变已注册 job 的间隔；阈值（TTL / idle_days）每个 sweep 都从当前 config
+        # 读，热重载即时生效。
         # setup mode 下没有 reaper 可 attach，job 也不注册。
         self._background = BackgroundScheduler()
         self._background_requested = False
@@ -465,7 +466,7 @@ class GatewayServer:
 
         首轮在启动后第一个 tick 跑（``initial_delay_seconds=0``，不阻塞启动）：上一个
         进程留下的存量在这里被收掉（策略见 ``wing.common.spill``），此后每 6 小时
-        一轮。没有它，``$WING_HOME/tmp`` 里的溢写文件就**永远不会被删**。
+        一轮。没有它，``$WING_HOME/core/tmp`` 里的溢写文件就**永远不会被删**。
         """
         self._background.remove_job("spill-retention")
         self._background.add_job(
@@ -481,7 +482,7 @@ class GatewayServer:
         ``sweep_spills`` 自己吞掉所有 ``OSError``（只记计数与 warning），所以这个 job
         不会因为清理出错把后台循环拖进失败计数。
         """
-        await asyncio.to_thread(sweep_spills, get_wing_home() / "tmp")
+        await asyncio.to_thread(sweep_spills, get_wing_home())
 
     @property
     def started_at(self) -> datetime:

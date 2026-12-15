@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -145,24 +146,35 @@ async def test_truncation_saves_full_result_to_wing_home(
     assert saved[0].read_text(encoding="utf-8").startswith("HEAD")
 
 
-async def test_truncation_survives_unwritable_temp(_isolate_config, monkeypatch):
-    """落盘失败只降级为提示：截断后的结果照常回给模型。"""
-    import wing.agent.tool_executor as executor_mod
-    import wing.common.spill as spill_mod
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root bypasses directory permission bits",
+)
+async def test_truncation_survives_unwritable_temp(_isolate_config, wing_warnings):
+    """落盘失败只降级为提示：截断后的结果照常回给模型，且失败留一条 warning。
 
-    monkeypatch.setenv("WING_HOME", "/nonexistent-wing-home")
+    失败是真造出来的（溢写目录存在但不可写 ⇒ ``write_spill`` 在
+    ``NamedTemporaryFile`` 这一步 OSError），不是在代码里打断某个符号。
+    """
+    import wing.agent.tool_executor as executor_mod
+    from wing.common.spill import spill_dir
+    from wing.config import get_wing_home
+
     _isolate_config.tool_result_truncate.max_length = 50
     _isolate_config.tool_result_truncate.keep_chars = 5
 
-    def _boom(*args: Any, **kwargs: Any):
-        raise OSError("read-only file system")
-
-    # 打点落在唯一落盘实现那一层（`wing.common.spill`），而不是调用点。
-    monkeypatch.setattr(spill_mod.tempfile, "NamedTemporaryFile", _boom)
-
-    truncated = executor_mod._maybe_truncate("X" * 500)
+    tmp_dir = spill_dir(get_wing_home())
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.chmod(0o500)  # 读 + 进入：建得出目录，写不进文件
+    try:
+        truncated = executor_mod._maybe_truncate("X" * 500)
+    finally:
+        tmp_dir.chmod(0o700)
 
     assert "could not be saved to disk" in truncated
+    assert any(
+        "Failed to save truncated tool result" in message for message in wing_warnings
+    )
 
 
 # ── 打断收尸 ──────────────────────────────────────────────────

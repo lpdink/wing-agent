@@ -374,7 +374,7 @@ def _maybe_truncate(result: str) -> str:
     keep = min(cfg.keep_chars, len(result) // 2)
 
     try:
-        full_path = write_spill(result, get_wing_home() / "tmp")
+        full_path = write_spill(result, get_wing_home())
         file_note = f"full result saved to: {full_path}. Use Read tool to view it."
     except OSError:
         log.warning("Failed to save truncated tool result to temp file")

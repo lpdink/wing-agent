@@ -23,7 +23,7 @@ def _save_full_result(result: str) -> Path:
     """将完整结果写入持久化溢写文件，返回文件路径。"""
     from wing.config import get_wing_home
 
-    return write_spill(result, get_wing_home() / "tmp")
+    return write_spill(result, get_wing_home())
 
 
 @hooks.on("after_tool_call")
