@@ -211,6 +211,12 @@ impl EqParser {
         ch
     }
 
+    fn skip_spaces(&mut self) {
+        while self.peek() == Some(' ') {
+            self.advance();
+        }
+    }
+
     fn parse_sequence(&mut self) -> EqNode {
         self.parse_sequence_until(false)
     }
@@ -336,9 +342,7 @@ impl EqParser {
         // 本地改动（见文件头）：LaTeX 允许命令参数前有空白（`\frac {a} {b}`），上游不跳空格 →
         // `\frac{X} {Y}` 的分母解析成一个空格、`{Y}` 变成独立分组（分母消失、body 挤到最后一行）；
         // 多行公式折行（`\frac{X}\n{Y}`）经控制字符归一化后正是这个形状，所以必须跳过。
-        while self.peek() == Some(' ') {
-            self.advance();
-        }
+        self.skip_spaces();
         if self.peek() == Some('(') {
             self.advance();
             // Parse content, but track nested parens so we only stop
@@ -387,9 +391,16 @@ impl EqParser {
             self.advance();
             return EqNode::Text(String::new());
         }
-        if matches!(mode, AtomMode::Argument) {
-            while self.peek() == Some(' ') {
-                self.advance();
+        if matches!(mode, AtomMode::Argument) && self.peek() == Some(' ') {
+            let start = self.pos;
+            self.skip_spaces();
+            // Leave enclosing sequence boundaries to their caller when the argument is missing.
+            if matches!(self.peek(), None | Some('}' | ')' | '&' | '/'))
+                || self.is_row_separator()
+                || self.lookahead_command("right")
+                || self.lookahead_command("end")
+            {
+                self.pos = start;
             }
         }
         let node = self.parse_atom_inner(mode);

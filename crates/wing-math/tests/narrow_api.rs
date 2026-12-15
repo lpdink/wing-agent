@@ -876,3 +876,27 @@ fn ungrouped_arguments_respect_existing_rendering_limits() {
         assert!(render_block(src).is_none(), "{src}");
     }
 }
+
+#[test]
+fn missing_script_arguments_keep_environment_separators() {
+    let matrix = render_display(r"\begin{matrix}x^  \\y\end{matrix}", 80).unwrap();
+    assert_eq!(matrix.lines(), ["", "x", "y"]);
+
+    let cases = render_display(r"\begin{cases}x^ & y \\ z & w\end{cases}", 80).unwrap();
+    assert_eq!(cases.lines(), ["⎧", "⎨x   if  y", "⎩z   if  w"]);
+}
+
+#[test]
+fn alignat_keeps_indexed_roots_when_the_count_is_omitted() {
+    for env in ["alignat", "alignedat"] {
+        let with_count = format!(r"\begin{{{env}}}{{1}}\sqrt[3]12 & y\end{{{env}}}");
+        let without_count = format!(r"\begin{{{env}}}\sqrt[3]12 & y\end{{{env}}}");
+        assert_same_rendering(&without_count, &with_count);
+        let grid = render_display(&without_count, 80).unwrap();
+        assert!(
+            grid.lines()
+                .iter()
+                .any(|line| line.contains("³√12") && line.ends_with('y'))
+        );
+    }
+}

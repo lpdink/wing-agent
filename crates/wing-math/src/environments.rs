@@ -157,12 +157,12 @@ fn strip_preamble(
             Ok((body[next..].to_vec(), cols))
         }
         EnvKind::AlignPairs if takes_count_arg(name) => {
-            if body.get(i) == Some(&'{') {
-                let (_, next) = brace_arg(body, i).ok_or(Reject::UnsupportedEnvironment)?;
-                Ok((body[next..].to_vec(), Vec::new()))
-            } else {
-                Ok((body.to_vec(), Vec::new()))
+            if let Some((count, next)) = brace_arg(body, i)
+                && count.trim().parse::<usize>().is_ok()
+            {
+                return Ok((body[next..].to_vec(), Vec::new()));
             }
+            Ok((body.to_vec(), Vec::new()))
         }
         _ => Ok((body.to_vec(), Vec::new())),
     }
