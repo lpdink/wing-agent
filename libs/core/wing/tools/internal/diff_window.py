@@ -26,7 +26,7 @@ Rust side only re-diffs the two window texts with the same "lines" semantics.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 from wing.event import DiffContentEvent
@@ -80,19 +80,6 @@ class DiffWindow:
     new_start_line: int
 
 
-def _span_lines(text: str, start: int, end: int) -> tuple[int, int]:
-    """1-based inclusive line span covered by ``text[start:end]``.
-
-    The span is expanded to whole lines (a match starting mid-line belongs to
-    that line). A match ending with a newline ends on the line that newline
-    terminates — not on the (empty) next line. An empty span (pure deletion /
-    insertion point) resolves to the line containing ``start``.
-    """
-    first = text.count("\n", 0, start) + 1
-    last = text.count("\n", 0, end - 1) + 1 if end > start else first
-    return first, last
-
-
 def _clip(
     first: int, last: int, total: int, context: int = DIFF_CONTEXT_LINES
 ) -> tuple[int, int]:
@@ -104,37 +91,18 @@ def _clip(
     return max(1, first - context), min(total, last + context)
 
 
-def window_for_replacement(
-    old_content: str,
-    new_content: str,
-    old_start: int,
-    old_len: int,
-    new_start: int,
-    new_len: int,
-    context: int = DIFF_CONTEXT_LINES,
-) -> DiffWindow:
-    """Window around a replacement of ``old_content[old_start:old_start+old_len]``
-    with ``new_content[new_start:new_start+new_len]``.
-
-    Context lines are taken from each revision independently, so a change that
-    adds 20 lines shows 3 trailing context lines on the new side but only its
-    3 old neighbours on the old side — the same shape a git hunk has.
-    """
-    old_lines = split_lines(old_content)
-    new_lines = split_lines(new_content)
-
-    old_first, old_last = _span_lines(old_content, old_start, old_start + old_len)
-    new_first, new_last = _span_lines(new_content, new_start, new_start + new_len)
-
-    old_lo, old_hi = _clip(old_first, old_last, len(old_lines), context)
-    new_lo, new_hi = _clip(new_first, new_last, len(new_lines), context)
-
-    return DiffWindow(
-        old_text="\n".join(old_lines[old_lo - 1 : old_hi]),
-        new_text="\n".join(new_lines[new_lo - 1 : new_hi]),
-        old_start_line=old_lo,
-        new_start_line=new_lo,
-    )
+def _side_windows(
+    text: str, starts: Iterable[int], length: int, context: int
+) -> Iterator[tuple[str, int]]:
+    lines = split_lines(text)
+    previous, first = 0, 1
+    for start in starts:
+        first += text.count("\n", previous, start)
+        previous = start
+        # A final newline belongs to the line it terminates. A deletion uses the join point.
+        last = first + (text.count("\n", start, start + length - 1) if length else 0)
+        lo, hi = _clip(first, last, len(lines), context)
+        yield "\n".join(lines[lo - 1 : hi]), lo
 
 
 def windows_for_replacements(
@@ -147,23 +115,22 @@ def windows_for_replacements(
 ) -> list[DiffWindow]:
     """One window per match position of the same replacement.
 
-    ``positions`` are match starts in ``old_content`` (left to right). Each
-    earlier replacement shifts every later match in the new content by the
-    constant ``new_len - old_len``, which is how the new-side position (and
-    therefore ``new_start_line``) is derived.
+    ``positions`` are match starts in ``old_content``, in ascending order with
+    no overlaps. Each earlier replacement shifts the new-side start by
+    ``new_len - old_len``. Adjacent deletions can share a new-side start.
     """
+    if not positions:
+        return []
+
     delta = new_len - old_len
+    old_windows = _side_windows(old_content, positions, old_len, context)
+    new_starts = (pos + i * delta for i, pos in enumerate(positions))
+    new_windows = _side_windows(new_content, new_starts, new_len, context)
     return [
-        window_for_replacement(
-            old_content,
-            new_content,
-            old_start=pos,
-            old_len=old_len,
-            new_start=pos + i * delta,
-            new_len=new_len,
-            context=context,
+        DiffWindow(old_text, new_text, old_start, new_start)
+        for (old_text, old_start), (new_text, new_start) in zip(
+            old_windows, new_windows, strict=True
         )
-        for i, pos in enumerate(positions)
     ]
 
 

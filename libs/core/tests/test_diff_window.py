@@ -19,7 +19,6 @@ from wing.tools.internal.diff_window import (
     build_diff_events,
     find_all,
     split_lines,
-    window_for_replacement,
     windows_for_replacements,
 )
 
@@ -77,9 +76,9 @@ def test_single_replacement_window_is_change_plus_context():
 
 def test_window_clipped_at_file_start():
     old = numbered_file(10)
-    new = old.replace("line 1", "LINE ONE")
+    new = old.replace("line 1", "LINE ONE", 1)
 
-    w = window_for_replacement(old, new, 0, len("line 1"), 0, len("LINE ONE"))
+    (w,) = windows_for_replacements(old, new, len("line 1"), len("LINE ONE"), [0])
 
     assert w.old_start_line == 1
     assert w.new_start_line == 1
@@ -92,7 +91,7 @@ def test_window_clipped_at_file_end():
     new = old.replace("line 10", "LINE TEN")
     pos = old.rfind("line 10")
 
-    w = window_for_replacement(old, new, pos, len("line 10"), pos, len("LINE TEN"))
+    (w,) = windows_for_replacements(old, new, len("line 10"), len("LINE TEN"), [pos])
 
     assert w.old_start_line == 7
     assert split_lines(w.old_text)[-1] == "line 10"  # nothing after the last line
@@ -103,7 +102,7 @@ def test_window_of_short_file_is_the_whole_file():
     old = "a\nb\nc"
     new = "a\nB\nc"
 
-    w = window_for_replacement(old, new, 2, 1, 2, 1)
+    (w,) = windows_for_replacements(old, new, 1, 1, [2])
 
     assert (w.old_text, w.new_text) == ("a\nb\nc", "a\nB\nc")
     assert (w.old_start_line, w.new_start_line) == (1, 1)
@@ -116,13 +115,8 @@ def test_multi_line_change_keeps_per_side_context():
     new_string = "\n".join(f"NEW {i}" for i in range(20))
     new = old.replace(old_string, new_string)
 
-    w = window_for_replacement(
-        old,
-        new,
-        old.find(old_string),
-        len(old_string),
-        old.find(old_string),
-        len(new_string),
+    (w,) = windows_for_replacements(
+        old, new, len(old_string), len(new_string), [old.find(old_string)]
     )
 
     assert split_lines(w.old_text) == [f"line {i}" for i in range(7, 16)]
@@ -136,7 +130,7 @@ def test_mid_line_match_expands_to_full_line():
     old = "alpha\nbeta\ngamma"
     new = "alpha\nBETA! x\ngamma"
 
-    w = window_for_replacement(old, new, 6, 4, 6, 8)
+    (w,) = windows_for_replacements(old, new, 4, 7, [6])
 
     # The whole "beta" line is the change line (not just its middle 4 chars).
     assert split_lines(w.old_text) == ["alpha", "beta", "gamma"]
@@ -148,7 +142,7 @@ def test_replacement_at_file_start_deleting_first_line():
     old = "drop\nkeep\ntail"
     new = "keep\ntail"
 
-    w = window_for_replacement(old, new, 0, len("drop\n"), 0, 0)
+    (w,) = windows_for_replacements(old, new, len("drop\n"), 0, [0])
 
     assert w.old_text == "drop\nkeep\ntail"
     assert w.new_text == "keep\ntail"
@@ -159,7 +153,7 @@ def test_pure_deletion_window_points_at_the_deleted_line():
     old = "a\nb\nc\nd\ne"
     new = "a\nc\nd\ne"
 
-    w = window_for_replacement(old, new, 2, len("b\n"), 2, 0)
+    (w,) = windows_for_replacements(old, new, len("b\n"), 0, [2])
 
     # old side: the deleted line is the change line; new side: the join point.
     assert (w.old_start_line, w.new_start_line) == (1, 1)
@@ -196,6 +190,34 @@ def test_replace_all_windows_track_accumulated_line_offsets():
     assert first.old_text.count("foo") == 1
     assert second.old_text.count("foo") == 1
     assert set(split_lines(first.new_text)) >= {"bar", "baz"}
+
+
+@pytest.mark.parametrize("repetitions", [0, 32])
+def test_replace_all_window_scan_work_is_linear(repetitions: int):
+    class TrackedText(str):
+        splits = 0
+        scanned = 0
+
+        def split(self, sep=None, maxsplit=-1):
+            self.splits += 1
+            return super().split(sep, maxsplit)
+
+        def count(self, sub, start=None, end=None):
+            if sub == "\n":
+                lo, hi, _ = slice(start, end).indices(len(self))
+                self.scanned += max(0, hi - lo)
+            return super().count(sub, start, end)
+
+    old = TrackedText("keep\nitem\n" * repetitions)
+    new = TrackedText(old.replace("item", "x\ny"))
+    positions = find_all(old, "item")
+
+    windows = windows_for_replacements(old, new, len("item"), len("x\ny"), positions)
+
+    assert len(windows) == repetitions
+    for text in (old, new):
+        assert text.splits == bool(repetitions)
+        assert text.scanned <= 2 * len(text)
 
 
 def test_replace_all_events_share_tool_call_id_and_keep_order():
