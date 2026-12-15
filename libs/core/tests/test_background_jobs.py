@@ -18,6 +18,10 @@ from wing.background import (
     build_background_jobs,
     install_background_jobs,
 )
+from wing.background.archive_compress import (
+    COMPRESS_INTERVAL_SECONDS,
+    COMPRESS_STARTUP_DELAY_SECONDS,
+)
 from wing.background.db_reclaim import (
     DB_RECLAIM_INTERVAL_SECONDS,
     DB_RECLAIM_STARTUP_DELAY_SECONDS,
@@ -32,6 +36,7 @@ JOB_NAMES = [
     "session-eviction",
     "session-archive",
     "session-catalog",
+    "archive-compress",
     "db-reclaim",
     "spill-retention",
 ]
@@ -47,6 +52,9 @@ class _FakeRuntime:
         return []
 
     async def backfill_session_catalog(self) -> int:
+        return 0
+
+    async def compress_archived_sessions(self) -> int:
         return 0
 
 
@@ -97,6 +105,11 @@ def test_build_background_jobs_declares_every_job() -> None:
     assert catalog.initial_delay_seconds == 0
     assert catalog.callback == runtime.backfill_session_catalog
 
+    compress = by_name["archive-compress"]
+    assert compress.interval_seconds == COMPRESS_INTERVAL_SECONDS == 60.0
+    assert compress.initial_delay_seconds == COMPRESS_STARTUP_DELAY_SECONDS == 30.0
+    assert compress.callback == runtime.compress_archived_sessions
+
     db_reclaim = by_name["db-reclaim"]
     assert db_reclaim.interval_seconds == DB_RECLAIM_INTERVAL_SECONDS == 86400.0
     assert db_reclaim.initial_delay_seconds == DB_RECLAIM_STARTUP_DELAY_SECONDS == 15.0
@@ -130,6 +143,10 @@ def test_install_background_jobs_registers_all_and_replaces_on_retry() -> None:
     assert scheduler._jobs["session-archive"].callback == second.archive_stale_sessions
     assert (
         scheduler._jobs["session-catalog"].callback == second.backfill_session_catalog
+    )
+    assert (
+        scheduler._jobs["archive-compress"].callback
+        == second.compress_archived_sessions
     )
 
 

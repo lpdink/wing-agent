@@ -682,8 +682,90 @@ class TestArchiveCompression:
         assert (_archived_dir(root, "gone") / "history.jsonl").exists()
         assert not (_archived_dir(root, "gone") / "history.jsonl.gz").exists()
         assert (_archived_dir(root, "ok") / "history.jsonl.gz").exists()
-        # 下一轮再试 gone（目录还在的话照常压）。
+
+        # 下一轮重试 gone：这次它写得动了，照常压掉。
+        monkeypatch.setattr(file_store, "_write_gzip", real)
+        assert store.compress_archived() == 1
+        assert (_archived_dir(root, "gone") / "history.jsonl.gz").exists()
+        assert not (_archived_dir(root, "gone") / "history.jsonl").exists()
         assert store.compress_archived() == 0
+
+    def test_restore_does_not_wait_for_a_compress_in_progress(
+        self, root: Path, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """恢复不等一份 history 的压缩：写 tmp + 校验在锁外（[S] 判据）。
+
+        压缩的耗时部分（gzip + 全量解压校验）与文件大小成正比；把它放在锁外，
+        事件循环上的 ``unarchive`` 等锁的时间就恒为微秒级。
+        """
+        import wing.store.file as file_store
+
+        _seed_large(store, "s1")
+        before = _history_bytes(root)
+        store.archive("s1")
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_write = file_store._write_gzip
+
+        def slow_write_gzip(target: Path, source: Path) -> None:
+            entered.set()
+            release.wait(timeout=10)
+            real_write(target, source)
+
+        monkeypatch.setattr(file_store, "_write_gzip", slow_write_gzip)
+        compressed: list[int] = []
+        worker = threading.Thread(
+            target=lambda: compressed.append(store.compress_archived())
+        )
+        worker.start()
+        assert entered.wait(timeout=10)
+
+        # 压缩卡在锁外（写 tmp）：恢复必须立刻完成，不等这份 history 压完。
+        store.unarchive("s1")
+        live = root / "s1"
+        assert (live / "history.jsonl").read_bytes() == before
+        assert not (live / "history.jsonl.gz").exists()
+
+        release.set()
+        worker.join(timeout=10)
+        # 压缩线程醒来发现会话已被搬走 → 跳过（旧路径打不开，按 I/O 失败跳过）。
+        assert compressed == [0]
+        assert (live / "history.jsonl").read_bytes() == before
+
+    def test_crashed_dual_form_is_healed_when_the_gz_matches(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """压缩在 replace 与「删 plain」之间崩掉 → 下一轮校验一致就删 plain（自愈）。"""
+        _seed_large(store, "s1")
+        before = _history_bytes(root)
+        store.archive("s1")
+        assert store.compress_archived() == 1
+        archived = _archived_dir(root, "s1")
+        # 复现崩溃残留：两份都在，且 .gz 与原 plain 逐字节相同。
+        (archived / "history.jsonl").write_bytes(before)
+
+        assert store.compress_archived() == 0
+
+        assert not (archived / "history.jsonl").exists()
+        assert gzip.decompress((archived / "history.jsonl.gz").read_bytes()) == before
+
+    def test_dual_form_with_foreign_gz_keeps_plain(
+        self, root: Path, store: FileSessionStore
+    ) -> None:
+        """两形态并存但内容不同（手工拷入的无关 ``.gz``）→ 不动 plain。"""
+        _seed_large(store, "s1")
+        before = _history_bytes(root)
+        store.archive("s1")
+        archived = _archived_dir(root, "s1")
+        (archived / "history.jsonl.gz").write_bytes(
+            gzip.compress(b'{"role": "user", "content": "stale"}\n')
+        )
+
+        assert store.compress_archived() == 0
+
+        assert (archived / "history.jsonl").read_bytes() == before
+        assert (archived / "history.jsonl.gz").exists()
 
     def test_plain_wins_when_both_forms_exist(
         self, root: Path, store: FileSessionStore
@@ -789,15 +871,19 @@ class TestArchiveCompression:
     def test_unarchive_cleans_job_tmp_left_in_archive(
         self, root: Path, store: FileSessionStore
     ) -> None:
-        """压缩 job 写到一半的 tmp 跟着目录搬进 live 区 → 顺手清掉（不留垃圾）。"""
+        """压缩 job / 上一次崩溃留下的中间文件跟着目录搬进 live 区 → 顺手清掉。"""
         _seed(store, "s1")
         store.archive("s1")
-        (_archived_dir(root, "s1") / "history.jsonl.tmp").write_bytes(b"partial")
+        archived = _archived_dir(root, "s1")
+        (archived / "history.jsonl.tmp").write_bytes(b"partial")
+        (archived / "history.jsonl.tmp.99999.99999").write_bytes(b"crashed unpack")
 
         store.unarchive("s1")
 
-        assert (root / "s1" / "history.jsonl").exists()
-        assert not (root / "s1" / "history.jsonl.tmp").exists()
+        live = root / "s1"
+        assert (live / "history.jsonl").exists()
+        assert not (live / "history.jsonl.tmp").exists()
+        assert not (live / "history.jsonl.tmp.99999.99999").exists()
 
     def test_unarchive_refuses_corrupt_gz_without_half_restore(
         self, root: Path, store: FileSessionStore

@@ -1207,8 +1207,9 @@ class SessionManager:
 
         恢复会**刷新 last_interaction**（显式动作 = 兴趣信号）：否则自动 sweep
         会按"归档前的旧年龄"在下一轮把它立刻收回去（恢复后只看 tail / ps 的
-        用户会觉得会话又凭空消失）。这是恢复方向的唯一写操作（改一个字段）；
-        归档方向仍是纯 rename（字节零变化）。
+        用户会觉得会话又凭空消失）。这是恢复方向的唯一写操作（改一个字段）。
+        归档方向仍是纯 rename（字节零变化；归档区里的 ``history.jsonl`` 之后
+        由后台 job 压成 ``.gz``，恢复时解压回原样、逐字节一致）。
 
         Returns:
             (restored, detail)：restored=False 表示不在归档区（幂等 no-op——
