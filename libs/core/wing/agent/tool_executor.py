@@ -12,16 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import tempfile
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
-from pathlib import Path
 
 from wing.common.logger import log
+from wing.common.spill import write_spill
 from wing.common.truncate import head_tail_marker
 from wing.config import get_config, get_wing_home
 from wing.event import ToolExecutionTiming
@@ -375,18 +374,7 @@ def _maybe_truncate(result: str) -> str:
     keep = min(cfg.keep_chars, len(result) // 2)
 
     try:
-        tmp_dir = get_wing_home() / "tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            suffix=".txt",
-            prefix="wing_truncated_",
-            dir=str(tmp_dir),
-            delete=False,
-            encoding="utf-8",
-        ) as f:
-            f.write(result)
-            full_path = Path(f.name)
+        full_path = write_spill(result, get_wing_home() / "tmp")
         file_note = f"full result saved to: {full_path}. Use Read tool to view it."
     except OSError:
         log.warning("Failed to save truncated tool result to temp file")

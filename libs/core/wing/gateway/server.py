@@ -29,6 +29,7 @@ import uvicorn
 from wing.background import BackgroundScheduler
 from wing.build_info import get_commit
 from wing.common.logger import log, setup_logger
+from wing.common.spill import sweep_spills
 from wing.commands import register_prompt_commands
 from wing.config import (
     AuthConfig,
@@ -36,6 +37,7 @@ from wing.config import (
     ConfigProblem,
     GatewayConfig,
     ProblemKind,
+    get_wing_home,
     load_config,
 )
 from wing.config.boot import BootFailure, BootResult, boot_config
@@ -125,6 +127,10 @@ class _EventSender:
 
 # 用量目录回填的周期（秒）：首轮在启动后第一个 tick，之后每天一次（差集语义，幂等）。
 CATALOG_BACKFILL_INTERVAL_SECONDS = 86400.0
+
+# 溢写文件保留策略的巡检周期（秒）：首轮在启动后第一个 tick（上一个进程留下的存量在
+# 那里被收掉），之后每 6 小时一轮。两次之间最多再攒 6 小时的写入量。
+SPILL_SWEEP_INTERVAL_SECONDS = 6 * 3600.0
 
 
 def _check_port_available(host: str, port: int) -> bool:
@@ -356,6 +362,7 @@ class GatewayServer:
             self._install_eviction_job(config, runtime)
             self._install_archive_job(config, runtime)
             self._install_catalog_job(runtime)
+            self._install_spill_job()
             if self._background_requested:
                 runtime.reaper.attach()
                 self._background.start()
@@ -452,6 +459,29 @@ class GatewayServer:
             runtime.backfill_session_catalog,
             initial_delay_seconds=0,
         )
+
+    def _install_spill_job(self) -> None:
+        """注册溢写文件保留期的 job（幂等：remove + add 即 replace）。
+
+        首轮在启动后第一个 tick 跑（``initial_delay_seconds=0``，不阻塞启动）：上一个
+        进程留下的存量在这里被收掉（策略见 ``wing.common.spill``），此后每 6 小时
+        一轮。没有它，``$WING_HOME/tmp`` 里的溢写文件就**永远不会被删**。
+        """
+        self._background.remove_job("spill-retention")
+        self._background.add_job(
+            "spill-retention",
+            SPILL_SWEEP_INTERVAL_SECONDS,
+            self._sweep_spills,
+            initial_delay_seconds=0,
+        )
+
+    async def _sweep_spills(self) -> None:
+        """跑一轮溢写文件保留期清理（文件 I/O 在 ``to_thread`` 里，不占事件循环）。
+
+        ``sweep_spills`` 自己吞掉所有 ``OSError``（只记计数与 warning），所以这个 job
+        不会因为清理出错把后台循环拖进失败计数。
+        """
+        await asyncio.to_thread(sweep_spills, get_wing_home() / "tmp")
 
     @property
     def started_at(self) -> datetime:

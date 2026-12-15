@@ -11,8 +11,9 @@
     不 start 就完全不跑——单测与嵌入式使用零副作用。
 
 现有 job：session 逐出（``SessionReaper``）、自动归档（``SessionArchiver``）、
-用量目录回填（``WingRuntime.backfill_session_catalog``）；将来的后台机制
-（dreaming 等）直接 ``add_job`` 复用同一宿主。
+用量目录回填（``WingRuntime.backfill_session_catalog``）、溢写文件保留期
+（``GatewayServer._sweep_spills``）；将来的后台机制（dreaming 等）直接
+``add_job`` 复用同一宿主。
 """
 
 from __future__ import annotations

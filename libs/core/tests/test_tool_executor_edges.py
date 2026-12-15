@@ -148,6 +148,7 @@ async def test_truncation_saves_full_result_to_wing_home(
 async def test_truncation_survives_unwritable_temp(_isolate_config, monkeypatch):
     """落盘失败只降级为提示：截断后的结果照常回给模型。"""
     import wing.agent.tool_executor as executor_mod
+    import wing.common.spill as spill_mod
 
     monkeypatch.setenv("WING_HOME", "/nonexistent-wing-home")
     _isolate_config.tool_result_truncate.max_length = 50
@@ -156,7 +157,8 @@ async def test_truncation_survives_unwritable_temp(_isolate_config, monkeypatch)
     def _boom(*args: Any, **kwargs: Any):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr(executor_mod.tempfile, "NamedTemporaryFile", _boom)
+    # 打点落在唯一落盘实现那一层（`wing.common.spill`），而不是调用点。
+    monkeypatch.setattr(spill_mod.tempfile, "NamedTemporaryFile", _boom)
 
     truncated = executor_mod._maybe_truncate("X" * 500)
 

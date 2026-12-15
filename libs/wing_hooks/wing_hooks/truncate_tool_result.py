@@ -2,14 +2,15 @@
 
 超过 MAX_TRUNCATE_LENGTH (50000) 时，前后各保留 KEEP_HEAD_LENGTH (100)
 和 KEEP_TAIL_LENGTH (100) 字符，中间截断标记包含原始长度和临时文件路径。
-原始完整结果写入持久化临时文件，agent 可通过 Read 工具查看。
+原始完整结果写入持久化溢写文件（落盘语义与保留期见 `wing.common.spill`），
+agent 可通过 Read 工具查看。
 
 对所有 tool_name 都生效（不限于 Bash）。
 """
 
-import tempfile
 from pathlib import Path
 
+from wing.common.spill import write_spill
 from wing.common.truncate import head_tail_marker
 from wing.hooks import HookRegistry, hooks
 
@@ -18,33 +19,11 @@ KEEP_HEAD_LENGTH = 100
 KEEP_TAIL_LENGTH = 100
 
 
-def _ensure_tmp_dir() -> Path:
-    """Resolve and create the temp directory for truncated results.
-
-    Uses ``get_wing_home()`` lazily so WING_HOME env is respected
-    even if it's set after module import.
-    """
+def _save_full_result(result: str) -> Path:
+    """将完整结果写入持久化溢写文件，返回文件路径。"""
     from wing.config import get_wing_home
 
-    tmp_dir = get_wing_home() / "tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    return tmp_dir
-
-
-def _save_full_result(result: str) -> Path:
-    """将完整结果写入持久化临时文件，返回文件路径。"""
-    tmp_dir = _ensure_tmp_dir()
-    # 使用 NamedTemporaryFile 在指定目录下创建，delete=False 保证持久化
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        suffix=".txt",
-        prefix="wing_truncated_",
-        dir=str(tmp_dir),
-        delete=False,
-        encoding="utf-8",
-    ) as f:
-        f.write(result)
-        return Path(f.name)
+    return write_spill(result, get_wing_home() / "tmp")
 
 
 @hooks.on("after_tool_call")
