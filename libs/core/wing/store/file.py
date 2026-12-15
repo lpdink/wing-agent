@@ -676,6 +676,7 @@ class FileSessionStore(SessionStore):
 
     @staticmethod
     def _list_file_names(directory: Path) -> dict[str, None]:
+        """按枚举顺序保存目录项名称，供逐字查找与别名遍历。"""
         return dict.fromkeys(os.listdir(directory)) if directory.is_dir() else {}
 
     @staticmethod
@@ -729,6 +730,7 @@ class FileSessionStore(SessionStore):
                 # 目录的创建是 create_session 的职责：这里不建目录、不写字节。专用异常（而非裸 LookupError）：
                 # 调用方能把「目录没了」与实现内部的 KeyError 分开，路由按 LookupError 折 404。
                 raise SessionDirMissing(f"session not found: {session_id!r}")
+            # 清单在 _file_lock 内读取，一致性只覆盖持这把锁的写者。
             entries = self._list_file_names(directory)
             candidate = safe
             index = 2

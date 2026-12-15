@@ -276,6 +276,32 @@ class TestFileStoreWriteFile:
         for index, name in enumerate(names, start=1):
             assert (directory / name).read_bytes() == bytes([index])
 
+    @pytest.mark.parametrize("stale_name", ["report.pdf", "report-2.pdf"])
+    def test_candidate_search_tolerates_a_removed_entry(
+        self, store: FileSessionStore, stale_name: str
+    ) -> None:
+        directory = files_dir(store)
+        directory.mkdir()
+        stale = directory / stale_name
+        stale.write_bytes(b"old")
+        list_names = store._list_file_names
+
+        def list_then_remove(parent: Path) -> dict[str, None]:
+            entries = list_names(parent)
+            if scan.call_count == 1:
+                stale.unlink()
+            return entries
+
+        with patch.object(
+            store, "_list_file_names", side_effect=list_then_remove
+        ) as scan:
+            ref = store.write_file(SESSION, "report.pdf", b"new")
+
+        written = directory / "report.pdf"
+        assert ref == FileRef(name=written.name, path=str(written), bytes=3)
+        assert list(directory.iterdir()) == [written]
+        assert written.read_bytes() == b"new"
+
     def test_fills_first_gap_before_matching_a_later_file(
         self, store: FileSessionStore
     ) -> None:
