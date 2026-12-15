@@ -207,6 +207,48 @@ class TestListSessions:
         sig = inspect.signature(SessionManager.list_sessions)
         assert "workspace" not in sig.parameters
 
+    def test_snapshot_from_a_worker_thread_is_refused(self, tmp_path: Path):
+        """`live=None` 的隐式路径不能在 worker 线程里跑：当场 RuntimeError。
+
+        线程池里迭代 `self._sessions`（逐出 / 载入会改那个 dict）是偶发的
+        `dictionary changed size during iteration`；显式传 `live` 才走线程池。
+        """
+        import threading
+
+        sessions_path = tmp_path / "sessions"
+        _write_session_dir(sessions_path, _sid("loaded"), "2025-01-01T00:00:00")
+        sm = _make_manager(sessions_path)
+        _mark_active(sm, _sid("loaded"))
+
+        implicit: list[BaseException] = []
+        explicit: list[BaseException] = []
+        rows: list[list] = []
+
+        live = sm.snapshot_live_sessions()  # 在本线程（所有者）上拍快照
+
+        def _implicit() -> None:
+            try:
+                sm.list_sessions()  # 漏传 live
+            except BaseException as exc:  # noqa: BLE001 — 断言失败形态
+                implicit.append(exc)
+
+        def _explicit() -> None:
+            try:
+                rows.append(sm.list_sessions(live=live))
+            except BaseException as exc:  # noqa: BLE001 — 断言失败形态
+                explicit.append(exc)
+
+        for target in (_implicit, _explicit):
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join(timeout=10)
+
+        assert explicit == []
+        assert [row.id for row in rows[0]] == [_sid("loaded")]
+        assert len(implicit) == 1
+        assert isinstance(implicit[0], RuntimeError)
+        assert "snapshot_live_sessions" in str(implicit[0])
+
     def test_disk_only_session_is_inactive(self, tmp_path: Path):
         sessions_path = tmp_path / "sessions"
         _write_session_dir(sessions_path, _sid("on-disk"), "2025-01-01T00:00:00")

@@ -254,6 +254,9 @@ def _route_client(
         runtime=SimpleNamespace(
             list_sessions=lambda **kwargs: rows,
             get_session=lambda session_id: by_id.get(session_id),
+            # 路由在 loop 上拍 live 快照再进线程池（见 routes/session.py:list_sessions）；
+            # 这里的数据源本身就是固定两行，空快照即可。
+            snapshot_live_sessions=lambda: {},
         ),
         clients={_CLIENT: ws},
         session_list=watch,

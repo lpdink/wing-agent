@@ -44,6 +44,7 @@ from wing.metrics import ensure_usage_rollup as build_usage_rollup
 from wing.metrics import usage_report as build_usage_report
 from wing.event_bus import event_bus, normalize_event_kinds
 from wing.config import (
+    Config,
     ConfigProblem,
     ModelGroup,
     build_catalog,
@@ -68,7 +69,7 @@ from wing.request_context import (
     reset_request_context,
     set_request_context,
 )
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from wing.schema import MediaRef, MessageSender
 from wing.session import (
@@ -90,7 +91,7 @@ from wing.store import (
 
 if TYPE_CHECKING:
     from wing.session import AgentConfiguration, AgentOverride, AgentTemplateManager
-    from wing.session.manager import SessionListObserver
+    from wing.session.manager import LiveSessionState, SessionListObserver
 
 
 # ============================================================
@@ -712,13 +713,24 @@ class WingRuntime:
         statuses: Collection[str] | None = None,
         tags: Sequence[str] = (),
         parent: str | None = None,
+        config: Config | None = None,
+        live: Mapping[str, LiveSessionState] | None = None,
     ) -> list[SessionInfo]:
         """列出所有 session（磁盘上的），按时间降序，携带运行时状态。
 
         ``statuses`` / ``tags`` / ``parent`` 是子集过滤（AND；缺省不过滤），
         口径见 :meth:`SessionManager.list_sessions`——结果是全量列表的子序列。
+
+        ``config`` / ``live`` 是线程池调用方的注入口（缺省就地取）：整条链只读
+        磁盘 + 纯函数投影，路由可把它放进 ``asyncio.to_thread`` 而不占事件循环。
         """
-        return self.sm.list_sessions(statuses=statuses, tags=tags, parent=parent)
+        return self.sm.list_sessions(
+            statuses=statuses, tags=tags, parent=parent, config=config, live=live
+        )
+
+    def snapshot_live_sessions(self) -> dict[str, LiveSessionState]:
+        """已加载会话的运行态快照（给 ``list_sessions`` 的线程池调用方用）。"""
+        return self.sm.snapshot_live_sessions()
 
     def read_list_session(self, session_id: str) -> SessionInfo | None:
         return self.sm.read_list_session(session_id)
