@@ -83,9 +83,17 @@ enum Scenario {
     /// `--timeout`). The fake gateway answers the backfill's snapshot subscribe
     /// with nothing, which is the degraded result (`wing asks <sid>`).
     WaitingStatus,
+    /// Same `waiting` probe, but the backfill's snapshot subscribe is answered
+    /// with a `sync_session` carrying the open ask: the rare path's detail — the
+    /// `tool_call_id` to answer — comes off that snapshot.
+    WaitingThenSnapshot,
+    /// Same `waiting` probe, and the snapshot answers with **no** open ask: the
+    /// ask was settled in the gap (answered / cancelled / expired), so the
+    /// result must not send the caller to answer something that is gone.
+    WaitingThenSettledSnapshot,
     /// `working` at the initial check, then one live `ask` frame: the session
-    /// cannot settle on its own, and the `tool_call_id` to unblock it arrives
-    /// with the frame.
+    /// does not settle on this wait's clock, and the `tool_call_id` to unblock
+    /// it arrives with the frame.
     AskWhileWorking,
 }
 
@@ -96,6 +104,26 @@ impl Scenario {
         matches!(
             self,
             Scenario::OversizedFrame | Scenario::TurnResult | Scenario::AskWhileWorking
+        )
+    }
+
+    /// `waiting` on the status probe: the wait ends on it without a WS frame,
+    /// and asks once for the snapshot that names the question.
+    fn blocked_on_ask(self) -> bool {
+        matches!(
+            self,
+            Scenario::WaitingStatus
+                | Scenario::WaitingThenSnapshot
+                | Scenario::WaitingThenSettledSnapshot
+        )
+    }
+
+    /// The backfill's snapshot subscribe is answered with a `sync_session`
+    /// (the other `waiting` scenario lets it hang, which is the degraded path).
+    fn answers_the_backfill(self) -> bool {
+        matches!(
+            self,
+            Scenario::WaitingThenSnapshot | Scenario::WaitingThenSettledSnapshot
         )
     }
 }
@@ -118,8 +146,12 @@ struct WaitGateway {
     /// claim to exercise that path have to see it happen.
     get_calls: AtomicUsize,
     /// Bare (`replay` / `kinds` absent) subscribes — the ask-detail backfill's
-    /// one snapshot request. Only `WaitingStatus` may ever send one.
+    /// one snapshot request. Only the `waiting` scenarios may ever send one.
     backfill_subscribes: AtomicUsize,
+    /// Fired once the backfill's snapshot subscribe has been answered: the
+    /// snapshot frame is only sent after that (the client is already reading
+    /// for it).
+    backfill_subscribed: Notify,
 }
 
 /// `?session_id=<id>` on the probe — the client must name the session it asks about.
@@ -160,7 +192,7 @@ fn status_payload(scenario: Scenario, first_call: bool) -> String {
         // First check sees the session working; the poll sees it closed.
         Scenario::PollToIdleError if !first_call => ("idle", Some("error_during_execution")),
         Scenario::IdleThenSlowGet if !first_call => ("idle", None),
-        Scenario::WaitingStatus => ("waiting", None),
+        scenario if scenario.blocked_on_ask() => ("waiting", None),
         _ => ("working", None),
     };
     let (last_turn_end, last_turn_subtype) =
@@ -200,6 +232,8 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
         }
 
         // 状态行 + body：`Scenario::StatusNotFound` 要一次真实的 404（不在内存的会话）。
+        // 只有回填的裸订阅会把它置真（下面两处要据此通知 / 发快照）。
+        let mut backfill_subscribe = false;
         let (status, payload): (&str, String) = match path {
             "/api/health" => (
                 "200 OK",
@@ -212,9 +246,10 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 assert_eq!(header_value(&head, "x-client-id"), Some("fake"));
                 // `wing wait` reads exactly two things off the socket —
                 // `turn_result` (the turn closed) and `ask` (the turn cannot
-                // close: a session blocked on a question never becomes idle) —
-                // and nothing else: no `sync_session` snapshot (up to 2.4 MB),
-                // no reasoning / tool_call_stream increments.
+                // close: a session blocked on a question does not reach idle on
+                // this wait's clock) — and nothing else: no `sync_session`
+                // snapshot (up to 2.4 MB), no reasoning / tool_call_stream
+                // increments.
                 //
                 // The two keys are spelled out literally on purpose — the other
                 // half of this cross-language pair is the Python side that accepts
@@ -224,14 +259,14 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 //
                 // The one other shape allowed here is the ask-detail backfill
                 // (`fill_waiting_details`): a `waiting` result that came off the
-                // status probe already knows the session cannot settle and asks
-                // once for the snapshot that names the question — a bare
-                // subscribe (`replay` / `kinds` absent). Only `WaitingStatus`
-                // expects it, and this gateway answers it with no snapshot at
-                // all, which is exactly the degraded result that test pins.
-                if matches!(gateway.scenario, Scenario::WaitingStatus)
-                    && request.get("kinds").is_none()
-                {
+                // status probe already knows more waiting will not settle it and
+                // asks once for the snapshot that names the question — a bare
+                // subscribe (`replay` / `kinds` absent). Only the `waiting`
+                // scenarios expect it (any other scenario sending one means the
+                // wait stopped narrowing its subscription, and the assertion in
+                // the `else` below fails).
+                if gateway.scenario.blocked_on_ask() && request.get("kinds").is_none() {
+                    backfill_subscribe = true;
                     gateway.backfill_subscribes.fetch_add(1, Ordering::Relaxed);
                     ("200 OK", "{}".to_owned())
                 } else {
@@ -289,6 +324,12 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
             return;
         }
         match path {
+            // The backfill's subscribe releases its snapshot (when this
+            // scenario has one to give); the wait's own subscribe is what
+            // unblocks the status probe below.
+            "/api/session/subscribe" if backfill_subscribe => {
+                gateway.backfill_subscribed.notify_one()
+            }
             "/api/session/subscribe" => {
                 gateway.subscription_answered.store(true, Ordering::Relaxed)
             }
@@ -317,14 +358,36 @@ async fn drive_ws(mut ws: WebSocketStream<TcpStream>, gateway: Arc<WaitGateway>)
             // The `ask` frame the subscription's `kinds` list lets through: the
             // live event a session blocked on a question sends instead of a
             // turn result.
-            Scenario::AskWhileWorking => format!(
-                r#"{{"type":"ask","tool_call_id":"call_ask","questions":[{{"id":"flavor","header":"Flavor","question":"Which flavor?","multiSelect":false,"options":[{{"label":"vanilla","description":""}}]}}],"session_id":"{SESSION_ID}","created_at":"2026-01-01T00:00:00+00:00","request_id":"r"}}"#
-            ),
+            Scenario::AskWhileWorking => ask_event_json("call_ask"),
             _ => unreachable!("only the frame scenarios reach this"),
         };
         let _ = ws.send(Message::Text(frame.into())).await;
     }
+    // The rare path: the wait saw `waiting` on the status probe and asks once
+    // for the snapshot that names the question. That snapshot is the only frame
+    // this wait will ever get — the session has no turn outcome to send.
+    if gateway.scenario.answers_the_backfill() {
+        gateway.backfill_subscribed.notified().await;
+        let events = match gateway.scenario {
+            Scenario::WaitingThenSnapshot => format!("[{}]", ask_event_json("call_ask")),
+            // The probe said `waiting`, but by the time the snapshot answered
+            // the ask was settled: nothing is open any more.
+            _ => "[]".to_owned(),
+        };
+        let frame = format!(
+            r#"{{"type":"sync_session","session_id":"{SESSION_ID}","status":"waiting","messages":[],"pending_user_messages":[],"events":{events},"created_at":"2026-01-01T00:00:00+00:00","request_id":"r"}}"#
+        );
+        let _ = ws.send(Message::Text(frame.into())).await;
+    }
     wait_for_ws_disconnect(ws).await;
+}
+
+/// One `ask` fact event — the shape both the live frame and the snapshot's
+/// `events` carry (the two halves of the same record).
+fn ask_event_json(tool_call_id: &str) -> String {
+    format!(
+        r#"{{"type":"ask","tool_call_id":"{tool_call_id}","questions":[{{"id":"flavor","header":"Flavor","question":"Which flavor?","multiSelect":false,"options":[{{"label":"vanilla","description":""}}]}}],"session_id":"{SESSION_ID}","created_at":"2026-01-01T00:00:00+00:00","request_id":"r"}}"#
+    )
 }
 
 // ============================================================
@@ -340,6 +403,7 @@ async fn start_gateway(scenario: Scenario, tag: &str) -> (PathBuf, u16, Arc<Wait
         info_calls: AtomicUsize::new(0),
         get_calls: AtomicUsize::new(0),
         backfill_subscribes: AtomicUsize::new(0),
+        backfill_subscribed: Notify::new(),
     });
     let (home, port) = start_fake_gateway("wing-e2e", tag, gateway.clone(), handle_conn).await;
     (home, port, gateway)
@@ -975,6 +1039,108 @@ async fn ask_event_ends_the_wait_with_the_question() {
         0,
         "an ask with detail must not ask for a snapshot"
     );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The rare path's **success** branch: the status probe says `waiting`, and the
+/// backfill's one snapshot answers with the open ask — so the wait reports the
+/// `tool_call_id` to answer even though no `ask` frame ever reached it. (Without
+/// this scenario the whole snapshot → `collect_asks` → replace path had no
+/// coverage at all.)
+#[tokio::test]
+async fn waiting_session_gets_its_ask_from_the_backfill_snapshot() {
+    let (home, _port, gateway) =
+        start_gateway(Scenario::WaitingThenSnapshot, "wait-waiting-snapshot").await;
+
+    let started = tokio::time::Instant::now();
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "10", "--json"], &home).await;
+    let elapsed = started.elapsed();
+
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(result["status"], "waiting", "{stdout}");
+    assert_eq!(result["subtype"], "ask_pending", "{stdout}");
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        result["pending_asks"][0]["tool_call_id"], "call_ask",
+        "the snapshot is where the id comes from on this path: {stdout}"
+    );
+    assert_eq!(
+        result["pending_asks"][0]["questions"][0]["question"], "Which flavor?",
+        "{stdout}"
+    );
+    let result_text = result["result"].as_str().unwrap_or_default();
+    assert!(
+        result_text.contains("--tool-call-id call_ask"),
+        "the result carries the command that unblocks it: {result_text}"
+    );
+    assert!(
+        !result_text.contains("wing asks"),
+        "the detail came through — no need to point at `wing asks`: {result_text}"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(3),
+        "one snapshot round trip, not the 10s timeout: took {elapsed:?}"
+    );
+    assert_eq!(
+        gateway.backfill_subscribes.load(Ordering::Relaxed),
+        1,
+        "one shared snapshot request for the waiting result"
+    );
+    // The snapshot came with the ask, so the detail is complete — the wait
+    // never had to run a poll round.
+    assert_eq!(gateway.status_calls.load(Ordering::Relaxed), 1);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The race the snapshot can also answer: the probe saw `waiting`, but by the
+/// time the snapshot came back there was no open ask (answered / cancelled /
+/// expired in the gap). The verdict must not claim a pending question or send
+/// the caller to `wing asks` for one that is gone — the move that makes
+/// progress is waiting again.
+#[tokio::test]
+async fn waiting_session_whose_ask_was_settled_does_not_claim_a_question() {
+    let (home, _port, gateway) =
+        start_gateway(Scenario::WaitingThenSettledSnapshot, "wait-ask-settled").await;
+
+    let started = tokio::time::Instant::now();
+    let (code, stdout, stderr) =
+        run_wing(&["wait", SESSION_ID, "--timeout", "10", "--json"], &home).await;
+    let elapsed = started.elapsed();
+
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let result = &response["results"][0];
+    assert_eq!(result["status"], "waiting", "{stdout}");
+    assert_eq!(
+        result["subtype"], "ask_settled",
+        "the ask is gone — `ask_pending` would be a lie: {stdout}"
+    );
+    assert_eq!(result["is_error"], true, "{stdout}");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        result.get("pending_asks").is_none(),
+        "nothing is pending: {stdout}"
+    );
+    let result_text = result["result"].as_str().unwrap_or_default();
+    assert!(
+        !result_text.contains("wing asks"),
+        "there is no question to go look at: {result_text}"
+    );
+    assert!(
+        result_text.contains(&format!("wing wait {SESSION_ID}")),
+        "the move that makes progress is waiting again: {result_text}"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(3),
+        "one snapshot round trip, not the 10s timeout: took {elapsed:?}"
+    );
+    assert_eq!(gateway.backfill_subscribes.load(Ordering::Relaxed), 1);
 
     let _ = std::fs::remove_dir_all(&home);
 }

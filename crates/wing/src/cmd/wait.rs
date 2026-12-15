@@ -5,13 +5,14 @@
 //! started yet" from "task already finished" — if it's idle, it's done.
 //!
 //! `waiting` is the fourth ending. A session blocked on an open Ask is
-//! `waiting`, not `idle`, and no amount of waiting will ever make it idle — so
-//! the wait stops on it instead of running out the clock: `status=waiting` /
-//! `subtype=ask_pending`, with the question and the `tool_call_id` that
-//! unblocks it (see [`waiting_result`]). The live `ask` event is the fast path;
-//! the 1 Hz poll seeing `waiting` is the safety net for an ask that arrived
-//! before the subscription, and its results get their detail filled in
-//! afterwards by one snapshot.
+//! `waiting`, not `idle`, and nothing on the scale of `--timeout` will make it
+//! idle (an ask expires on its own only after minutes) — so the wait stops on
+//! it instead of running out the clock: `status=waiting` / `subtype=ask_pending`,
+//! with the question and the `tool_call_id` that unblocks it (see
+//! [`waiting_result`]). The live `ask` event is the fast path; the 1 Hz poll
+//! seeing `waiting` is the safety net for an ask that arrived before the
+//! subscription, and its results get their detail filled in afterwards by one
+//! snapshot.
 //!
 //! An idle session still reports **which turn** closed it: the idle exits read
 //! `/api/session/status`'s `last_turn_subtype` (success / error_during_execution /
@@ -76,7 +77,7 @@ use tokio::time::interval;
 use wing_api_client::GatewayClient as GatewayApiClient;
 use wing_api_client::models::SessionStatusResponse;
 
-use super::asks::{PendingAsk, collect_asks, status_str};
+use super::asks::{PendingAsk, collect_asks};
 use super::common;
 use crate::gateway::CloseReason;
 use crate::gateway::GatewayClient;
@@ -108,13 +109,19 @@ struct SessionResult {
 /// `subtype` of a wait that stopped because the session asked a question.
 const SUBTYPE_ASK_PENDING: &str = "ask_pending";
 
+/// `subtype` of a `waiting` verdict whose ask was settled in the gap between
+/// the status probe and the snapshot that was going to name it (answered /
+/// cancelled / expired) — there is nothing left to answer.
+const SUBTYPE_ASK_SETTLED: &str = "ask_settled";
+
 /// How long the (rare) ask-detail backfill may take, shared by every `waiting`
 /// session in one wait. The snapshot it fetches is a single round trip on
 /// loopback; this is the cap, not the expectation.
 const ASK_DETAIL_CAP: Duration = Duration::from_millis(1000);
 
-/// The result of a session that cannot finish on its own: it is `waiting` on
-/// an open Ask, so *no* amount of waiting will ever make it idle.
+/// The result of a session that is blocked on an open Ask: waiting cannot carry
+/// it to an idle — not on the scale of `--timeout` (an ask can expire on its
+/// own after minutes, but that is the caller's clock, not this wait's).
 ///
 /// `is_error` stays `true` (and the exit code stays 1) — the session did not
 /// settle, which is what callers already branch on. What changes is *when*
@@ -125,13 +132,36 @@ const ASK_DETAIL_CAP: Duration = Duration::from_millis(1000);
 /// with `pending.remove(&sid)`, and the invariant in [`mark_timeouts`] needs
 /// those writes to have no await between them.
 fn waiting_result(session_id: String, asks: Vec<PendingAsk>) -> SessionResult {
-    let hint = if asks.is_empty() {
-        format!("run `wing asks {session_id}` to see the question")
-    } else {
-        format!(
-            "answer it with `wing run -r {session_id} --tool-call-id {} -p \"<header>: <answer>\"`",
-            asks[0].tool_call_id
-        )
+    let hint = match asks.first() {
+        None => format!("run `wing asks {session_id}` to see the question"),
+        Some(ask) => {
+            // The reply is one `-p` line per question, in order, each prefixed
+            // with that question's tab label (`_answer_text` in
+            // `libs/core/wing/tools/builtin/ask_user.py`). A one-line template
+            // would answer the first question only, so an ask with several
+            // questions names every one of them.
+            let questions = &ask.questions;
+            let first = questions.first().map_or_else(
+                || "<header>: <answer>".to_string(),
+                |q| format!("{}: <answer>", q.tab_label()),
+            );
+            let mut hint = format!(
+                "answer it with `wing run -r {session_id} --tool-call-id {} -p \"{first}\"`",
+                ask.tool_call_id
+            );
+            if questions.len() > 1 {
+                let labels = questions
+                    .iter()
+                    .map(|q| q.tab_label())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                hint.push_str(&format!(
+                    " — {} questions, one line each in this order: {labels}",
+                    questions.len()
+                ));
+            }
+            hint
+        }
     };
     let detail = asks
         .iter()
@@ -146,7 +176,7 @@ fn waiting_result(session_id: String, asks: Vec<PendingAsk>) -> SessionResult {
     };
     SessionResult {
         session_id,
-        status: status_str(SessionStatus::Waiting),
+        status: SessionStatus::Waiting.as_str().to_string(),
         subtype: SUBTYPE_ASK_PENDING.into(),
         is_error: true,
         result,
@@ -154,6 +184,23 @@ fn waiting_result(session_id: String, asks: Vec<PendingAsk>) -> SessionResult {
         last_turn_end: None,
         pending_asks: asks,
     }
+}
+
+/// The `waiting` verdict when the snapshot reports **no** open ask.
+///
+/// The status probe said `waiting`, but by the time the snapshot answered the
+/// ask had been settled (answered / cancelled / expired in that gap). Saying
+/// "waiting on an Ask" and pointing at `wing asks` would send the caller to a
+/// session with nothing to answer, so the result says what happened and names
+/// the command that does make progress: waiting again (wait is idempotent).
+fn ask_settled_result(session_id: String) -> SessionResult {
+    let mut result = waiting_result(session_id.clone(), Vec::new());
+    result.subtype = SUBTYPE_ASK_SETTLED.into();
+    result.result = format!(
+        "session was waiting on an Ask that is no longer pending (answered, cancelled, or expired); \
+         run `wing wait {session_id}` again"
+    );
+    result
 }
 
 /// Output of `wing wait`.
@@ -207,10 +254,11 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     //
     // `wing wait` reads exactly two things off the socket — `turn_result` (the
     // turn closed) and `ask` (the turn cannot close: a session blocked on a
-    // question never becomes idle, so waiting for it to time out is waiting for
-    // nothing) — and it still wants neither a history snapshot nor the token
-    // stream, so it says so in the request: `replay:false` + that `kinds` list.
-    // Anything else was built, serialized and shipped only to be dropped here.
+    // question does not reach idle on this wait's clock, so waiting it out is
+    // waiting for nothing) — and it still wants neither a history snapshot nor
+    // the token stream, so it says so in the request: `replay:false` + that
+    // `kinds` list. Anything else was built, serialized and shipped only to be
+    // dropped here.
     // Widen the `kinds` list whenever `handle_wait_event` starts reading another
     // variant.
     for sid in session_ids {
@@ -249,9 +297,10 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                         pending.remove(sid);
                     } else if is_waiting(&st.status) {
                         // Already blocked on an Ask — no tick needed: this
-                        // session will never become idle. `waiting_result` is
-                        // synchronous, so the two writes below have no await
-                        // between them (the `mark_timeouts` invariant).
+                        // session is not going to turn idle on this wait's
+                        // clock. `waiting_result` is synchronous, so the two
+                        // writes below have no await between them (the
+                        // `mark_timeouts` invariant).
                         pending.remove(sid);
                         results.push(waiting_result(sid.clone(), Vec::new()));
                     }
@@ -337,8 +386,8 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
 
             // HTTP polling path: safety net (every 1s).
             // "Wait for idle": if status is idle/inactive → done.
-            // A session blocked on an Ask (`waiting`) is done too — it can
-            // never become idle; the backfill below names the question.
+            // A session blocked on an Ask (`waiting`) is done too — waiting
+            // will not turn it idle; the backfill below names the question.
             // Only the lightweight endpoint: this runs once per second per
             // pending session, and it only ever reads `status`.
             _ = poll_timer.tick() => {
@@ -364,7 +413,8 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                             // The safety net for an ask this process never saw
                             // on the socket (the subscription came after the
                             // question, or the frame was lost): `waiting` alone
-                            // is enough to know waiting cannot settle it.
+                            // is enough to know more waiting will not settle
+                            // it.
                             // `waiting_result` is synchronous — no await between
                             // the two writes, so the sid is always in exactly
                             // one of pending / results. The detail is filled in
@@ -446,11 +496,12 @@ fn is_idle(status: &str) -> bool {
     status == "idle" || status == "inactive"
 }
 
-/// A session is `waiting` when an Ask is outstanding for it — the one state a
-/// wait can never resolve by waiting. Spelled through the enum's wire name, not
-/// a literal.
+/// A session is `waiting` when an Ask is outstanding for it — the state a wait
+/// does not resolve by waiting. Spelled through the enum's own wire name, not a
+/// literal, and not through a serializer: `is_waiting("")` must stay false even
+/// if some future serialization step returns nothing.
 fn is_waiting(status: &str) -> bool {
-    status == status_str(SessionStatus::Waiting)
+    status == SessionStatus::Waiting.as_str()
 }
 
 /// Upper bound on the best-effort unsubscribe sweep that ends a wait.
@@ -632,8 +683,18 @@ async fn fill_waiting_details(
             break;
         }
         let asks = fetch_pending_asks(gateway, http, client_id, &result.session_id, deadline).await;
-        if let Some(asks) = asks.filter(|asks| !asks.is_empty()) {
-            *result = waiting_result(result.session_id.clone(), asks);
+        match asks {
+            Some(asks) if !asks.is_empty() => {
+                *result = waiting_result(result.session_id.clone(), asks);
+            }
+            // The snapshot answered and there is no open ask left: the one the
+            // probe saw was settled in the gap. Claiming "waiting on an Ask" or
+            // pointing at `wing asks` would send the caller to a session with
+            // nothing to answer.
+            Some(_) => *result = ask_settled_result(result.session_id.clone()),
+            // No snapshot came: keep the detail-less `waiting` result whose
+            // `result` line points at `wing asks <sid>`.
+            None => {}
         }
     }
 }
@@ -645,6 +706,11 @@ async fn fill_waiting_details(
 /// (`replay` absent → snapshot, `kinds` absent → all): the subscription intent
 /// for this session is replaced, which is harmless because the session has just
 /// left `pending` and step 8 unsubscribes from every `session_id` anyway.
+///
+/// `None` means the snapshot never came (budget spent, subscribe refused,
+/// stream gone, or a payload this build cannot decode) — every one of those is
+/// logged, because the caller is about to see a result with no `tool_call_id`
+/// and this is the only place that can say why.
 async fn fetch_pending_asks(
     gateway: &mut GatewayClient,
     http: &GatewayApiClient,
@@ -655,20 +721,35 @@ async fn fetch_pending_asks(
     // The subscribe is inside the same budget: a gateway that stops answering
     // must not charge the client's own request timeout here, or the backfill's
     // 1 s cap would be no cap at all.
-    if tokio::time::timeout_at(deadline, http.subscribe(sid, client_id))
-        .await
-        .ok()? // the shared budget is spent
-        .is_err()
-    {
-        return None;
+    match tokio::time::timeout_at(deadline, http.subscribe(sid, client_id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!("wing wait: ask detail unavailable for {sid}: subscribe failed: {e}");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(
+                "wing wait: ask detail unavailable for {sid}: subscribe spent the ask-detail budget"
+            );
+            return None;
+        }
     }
     loop {
-        // `recv_event()` yields `None` once the read task ends — no snapshot
-        // is coming, and the stream's own fatal path already reported it.
-        let event = tokio::time::timeout_at(deadline, gateway.recv_event())
-            .await
-            .ok()? // the shared budget is spent
-            ?; // the event stream is gone
+        let event = match tokio::time::timeout_at(deadline, gateway.recv_event()).await {
+            Ok(Some(event)) => event,
+            // `recv_event()` yields `None` once the read task ends — no snapshot
+            // is coming, and the stream's own fatal path already reported it.
+            Ok(None) => {
+                tracing::warn!("wing wait: ask detail unavailable for {sid}: event stream closed");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "wing wait: ask detail unavailable for {sid}: no snapshot within the ask-detail budget"
+                );
+                return None;
+            }
+        };
         if let WingEvent::SyncSession(SessionSnapshot {
             session_id, events, ..
         }) = event
@@ -920,7 +1001,11 @@ mod tests {
         for other in ["idle", "inactive", "working", ""] {
             assert!(!is_waiting(other), "{other} must not read as waiting");
         }
-        assert!(is_waiting(&status_str(SessionStatus::Waiting)));
+        // Going through the enum's own accessor (not a serializer that could
+        // answer "") is what keeps the empty string above out of the waiting
+        // branch for good.
+        assert_eq!(SessionStatus::Waiting.as_str(), "waiting");
+        assert!(is_waiting(SessionStatus::Waiting.as_str()));
     }
 
     /// A `waiting` result with no detail still says how to get one.
@@ -932,6 +1017,59 @@ mod tests {
         assert!(
             result.result.contains("wing asks s1"),
             "no detail → the result names the command that has it: {}",
+            result.result
+        );
+    }
+
+    /// The reply is one `-p` line per question, so an ask with several
+    /// questions has to name them all — a one-line template would answer only
+    /// the first one.
+    #[test]
+    fn waiting_result_names_every_question_of_a_multi_question_ask() {
+        let questions = serde_json::from_value(serde_json::json!([
+            {"id": "flavor", "header": "Flavor", "question": "Which flavor?"},
+            {"id": "size", "question": "Which size?"}
+        ]))
+        .unwrap();
+        let result = waiting_result(
+            "s1".into(),
+            vec![PendingAsk {
+                tool_call_id: "call_multi".into(),
+                questions,
+            }],
+        );
+        assert!(
+            result.result.contains("-p \"Flavor: <answer>\""),
+            "the template starts with the first question's label: {}",
+            result.result
+        );
+        assert!(
+            result
+                .result
+                .contains("2 questions, one line each in this order: Flavor, size"),
+            "every question is named (header, or the id when it has none): {}",
+            result.result
+        );
+    }
+
+    /// The snapshot said "no open ask": the `waiting` verdict it was meant to
+    /// detail is stale, and the result must not send the caller to answer a
+    /// question that is gone.
+    #[test]
+    fn settled_ask_does_not_claim_a_pending_question() {
+        let result = ask_settled_result("s1".into());
+        assert_eq!(result.status, "waiting");
+        assert_eq!(result.subtype, "ask_settled");
+        assert!(result.is_error, "the session still did not settle");
+        assert!(result.pending_asks.is_empty());
+        assert!(
+            result.result.contains("wing wait s1"),
+            "the move that makes progress is waiting again: {}",
+            result.result
+        );
+        assert!(
+            !result.result.contains("wing asks"),
+            "there is nothing to answer: {}",
             result.result
         );
     }

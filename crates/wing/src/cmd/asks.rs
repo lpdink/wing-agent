@@ -243,7 +243,7 @@ pub(crate) fn collect_asks(events: Vec<serde_json::Value>) -> Result<Vec<Pending
 /// An `ask_settled` record (answered / cancelled / expired / interrupted) is the
 /// **history** of an ask round — reporting it here would hand out a
 /// `tool_call_id` that resolves no waiter.
-pub(crate) fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
+fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
     match event {
         WingEvent::Ask {
             tool_call_id,
@@ -258,7 +258,7 @@ pub(crate) fn pending_ask(event: &WingEvent) -> Option<PendingAsk> {
 }
 
 /// The wire spelling of a status (`"waiting"`, …) — one definition, the enum's.
-pub(crate) fn status_str(status: SessionStatus) -> String {
+fn status_str(status: SessionStatus) -> String {
     serde_json::to_value(status)
         .ok()
         .and_then(|value| value.as_str().map(str::to_string))
