@@ -240,8 +240,8 @@ def _process_cwd() -> str | None:
 def list_dir(raw: str, *, offset: int = 0, limit: int = DEFAULT_LIST_LIMIT) -> Listing:
     """列举目录（分页窗口）。
 
-    ``total`` 是扫描到的全量有效条目数；``entries`` 是排序后切出的窗口。
-    竞态（扫描后、``lstat`` 前条目消失）即跳过——不把半截数据当条目。
+    调用方保证 ``offset >= 0`` 且 ``limit >= 1``。为精确计算 ``total``，扫描所有条目，
+    最多保留 ``offset + limit`` 个候选。单项 ``lstat`` 失败时跳过该条目。
     """
     path = normalize_path(raw)
     total = 0

@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import contextlib
 import os
-import stat
 from collections.abc import Generator, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -188,13 +188,27 @@ class TestListDir:
         assert listing.total == 7
         assert listing.next_offset is None
 
-    def test_casefold_tie_uses_original_name(self) -> None:
-        names = ("straße.md", "STRASSE.md")
-        candidates = [service._Candidate(name, stat.S_IFREG, 0, 0.0) for name in names]
-        assert [c.name for c in sorted(candidates, key=service._sort_key)] == [
-            "STRASSE.md",
-            "straße.md",
+    def test_casefold_tie_uses_original_name_across_pages(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sample = tmp_path / "sample.md"
+        sample.touch()
+        file_stat = sample.stat()
+        items = [
+            SimpleNamespace(name=name, path=str(tmp_path / name))
+            for name in ("straße.md", "STRASSE.md")
         ]
+        scan = Mock(side_effect=lambda _: contextlib.nullcontext(iter(items)))
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", scan)
+            patch.setattr(os, "lstat", Mock(return_value=file_stat))
+            first = service.list_dir(str(tmp_path), limit=1)
+            second = service.list_dir(str(tmp_path), offset=1, limit=1)
+
+        assert [e.name for e in first.entries] == ["STRASSE.md"]
+        assert [e.name for e in second.entries] == ["straße.md"]
+        assert first.total == second.total == 2
+        assert (first.next_offset, second.next_offset) == (1, None)
 
     def test_entry_metadata(self, tree: Path) -> None:
         by_name = {e.name: e for e in service.list_dir(str(tree)).entries}
@@ -238,10 +252,12 @@ class TestListDir:
         (tmp_path / "d").symlink_to("missing")
         guess_mime = Mock(wraps=service._guess_mime)
         symlink_target = Mock(wraps=service._symlink_target)
-        monkeypatch.setattr(service, "_guess_mime", guess_mime)
-        monkeypatch.setattr(service, "_symlink_target", symlink_target)
-
-        listing = service.list_dir(str(tmp_path), offset=offset, limit=2)
+        exists = Mock(wraps=os.path.exists)
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_guess_mime", guess_mime)
+            patch.setattr(service, "_symlink_target", symlink_target)
+            patch.setattr(os.path, "exists", exists)
+            listing = service.list_dir(str(tmp_path), offset=offset, limit=2)
 
         assert listing.total == 4
         if offset == 1:
@@ -249,11 +265,13 @@ class TestListDir:
             assert listing.next_offset == 3
             guess_mime.assert_called_once_with("b.txt")
             symlink_target.assert_called_once_with(str(tmp_path / "c"))
+            exists.assert_called_once_with(str(tmp_path / "c"))
         else:
             assert listing.entries == ()
             assert listing.next_offset is None
             guess_mime.assert_not_called()
             symlink_target.assert_not_called()
+            exists.assert_not_called()
 
     def test_lstat_failure_does_not_take_a_page_slot(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
