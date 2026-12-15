@@ -1,8 +1,13 @@
 """测试 prompt 类型命令加载器和文本展开."""
 
+import glob
 from pathlib import Path
 
+import pytest
+
 from wing.commands import (
+    MagicCommand,
+    MagicCommandRegistry,
     expand_prompt_command,
     load_prompt_command_from_file,
     load_prompt_commands_from_paths,
@@ -261,45 +266,100 @@ Content
         assert commands[0].name == "test"
 
 
+@pytest.fixture
+def registry(monkeypatch: pytest.MonkeyPatch) -> MagicCommandRegistry:
+    registry = MagicCommandRegistry()
+    monkeypatch.setattr("wing.commands.magic_registry", registry)
+    return registry
+
+
+def _write_command(path: Path, name: str, body: str, aliases: str) -> str:
+    path.write_text(
+        f"---\nname: {name}\ndescription: {body}\naliases: [{aliases}]\n---\n{body}\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
 class TestRegisterPromptCommands:
     """测试命令注册."""
 
-    def test_register_commands(self, tmp_path: Path):
-        """测试注册命令到 registry."""
-        # 创建测试命令
-        cmd_file = tmp_path / "register_test.md"
-        cmd_file.write_text(
-            """---
-name: register-test
-description: Test registration
-aliases:
-  - rt
----
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_primary_name_wins_in_either_order(
+        self, tmp_path: Path, registry: MagicCommandRegistry, reverse: bool
+    ):
+        paths = [
+            _write_command(tmp_path / "review.md", "review", "READ", "review, rv, rv"),
+            _write_command(tmp_path / "ship.md", "ship", "SEND", "review, go"),
+        ]
+        if reverse:
+            paths.reverse()
 
-Content
-""",
-            encoding="utf-8",
-        )
+        register_prompt_commands(paths)
 
-        # 注册
+        listed = {cmd.name: cmd for cmd in registry.list_all()}
+        assert {name: cmd.aliases for name, cmd in listed.items()} == {
+            "review": ["rv"],
+            "ship": ["go"],
+        }
+        assert registry.get("review") is registry.get("rv") is listed["review"]
+        assert registry.get("ship") is registry.get("go") is listed["ship"]
+        assert expand_prompt_command("review", "") == "READ"
 
-        register_prompt_commands([str(tmp_path / "*.md")])
+    def test_replacement_uses_actual_order_of_winning_definitions(
+        self, tmp_path: Path, registry: MagicCommandRegistry
+    ):
+        first = _write_command(tmp_path / "a1.md", "a", "FIRST", "old")
+        other = _write_command(tmp_path / "b.md", "b", "OTHER", "shared, bb")
+        last = _write_command(tmp_path / "a2.md", "a", "LAST", "new, shared")
 
-        # 验证注册成功
-        cmd = magic_registry.get("register-test")
-        assert cmd is not None
-        assert cmd.name == "register-test"
+        register_prompt_commands([first, other, last])
 
-        # 验证别名也注册成功
-        cmd_alias = magic_registry.get("rt")
-        assert cmd_alias is not None
-        assert cmd_alias.name == "register-test"
+        listed = registry.list_all()
+        assert [(cmd.name, cmd.description, cmd.aliases) for cmd in listed] == [
+            ("b", "OTHER", ["bb"]),
+            ("a", "LAST", ["new", "shared"]),
+        ]
+        assert registry.get("a") is registry.get("shared") is listed[1]
+        assert expand_prompt_command("shared", "") == "LAST"
+        assert registry.get("old") is None
 
-        # 清理测试命令
-        if "register-test" in magic_registry._commands:
-            del magic_registry._commands["register-test"]
-        if "rt" in magic_registry._commands:
-            del magic_registry._commands["rt"]
+    def test_glob_matches_are_sorted_and_configured_paths_keep_their_order(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        registry: MagicCommandRegistry,
+    ):
+        first = _write_command(tmp_path / "a.md", "a", "FIRST", "shared")
+        last = _write_command(tmp_path / "z.md", "z", "LAST", "shared")
+        for matches in ([first, last], [last, first]):
+            with monkeypatch.context() as patch:
+                patch.setattr(glob, "glob", lambda *args, **kwargs: matches)
+                register_prompt_commands([str(tmp_path / "*.md")])
+            assert expand_prompt_command("shared", "") == "LAST"
+
+        register_prompt_commands([last, first])
+
+        assert expand_prompt_command("shared", "") == "FIRST"
+        assert [cmd.name for cmd in registry.list_all()] == ["z", "a"]
+
+    def test_registration_replaces_the_prompt_batch(
+        self, tmp_path: Path, registry: MagicCommandRegistry
+    ):
+        review = _write_command(tmp_path / "review.md", "review", "READ", "rv")
+        ship = _write_command(tmp_path / "ship.md", "ship", "SEND", "go")
+        builtin = MagicCommand(name="builtin", source="builtin")
+        registry.register_command(builtin)
+        register_prompt_commands([review, ship])
+        assert expand_prompt_command("rv", "") == "READ"
+
+        register_prompt_commands([ship])
+        assert registry.get("review") is registry.get("rv") is None
+        assert expand_prompt_command("go", "") == "SEND"
+
+        register_prompt_commands([])
+        assert registry.get("ship") is registry.get("go") is None
+        assert registry.list_all() == [builtin]
 
 
 class TestExpandPromptCommand:
@@ -413,8 +473,6 @@ class TestLoadFailures:
 class TestRegistryListing:
     def test_list_all_dedups_by_name(self):
         """同名命令（不同来源）在列举里只出现一次。"""
-        from wing.commands import MagicCommand, MagicCommandRegistry
-
         registry = MagicCommandRegistry()
         first = MagicCommand(name="plan", description="a", source="builtin")
         second = MagicCommand(name="plan", description="b", source="prompt")
@@ -426,8 +484,6 @@ class TestRegistryListing:
         assert listed[0] is first  # 先注册的胜出
 
     def test_remove_by_source_prunes_registry(self):
-        from wing.commands import MagicCommand, MagicCommandRegistry
-
         registry = MagicCommandRegistry()
         registry._commands = {
             "keep": MagicCommand(name="keep", description="", source="builtin"),
@@ -440,8 +496,6 @@ class TestRegistryListing:
         assert [c.name for c in registry.list_all()] == ["keep"]
 
     def test_remove_unknown_source_is_noop(self):
-        from wing.commands import MagicCommandRegistry
-
         registry = MagicCommandRegistry()
 
         assert registry.remove_by_source("prompt") == 0

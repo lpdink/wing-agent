@@ -181,6 +181,61 @@ async def test_prompt_commands_load_expand_and_disappear_on_reload(
     assert [entry["name"] for entry in listed["commands"]] == ["review"], listed
 
 
+@pytest.mark.probe_env(models=[CMD_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_prompt_command_conflicts_match_directory_and_model_input(
+    probe: Probe,
+) -> None:
+    commands = _commands_dir(probe)
+    paths = []
+    for name, description, aliases in (
+        ("review", "LEGACY", "old"),
+        ("review", "READ", "rv, check, shared"),
+        ("ship", "SEND", "review, shared, go"),
+        ("check", "TEST", "ck"),
+    ):
+        path = commands / f"{description}.md"
+        _write(
+            path,
+            f"---\nname: {name}\ndescription: {description}\naliases: [{aliases}]\n---\n{description}\n",
+        )
+        paths.append(str(path))
+
+    http = probe.driver_required.http
+    receipt = await _set_value(http, lambda doc: doc["commands"].update(paths=paths))
+    assert receipt["ok"] is True, receipt
+    assert ("prompt commands", True) in {
+        (item["name"], item["ok"]) for item in receipt["reload"]["results"]
+    }, receipt["reload"]
+
+    listed = await http.request("GET", "/api/commands")
+    assert sorted(
+        (entry["name"], entry["description"], entry["aliases"])
+        for entry in listed["commands"]
+    ) == [
+        ("check", "TEST", ["ck"]),
+        ("review", "READ", ["rv"]),
+        ("ship", "SEND", ["shared", "go"]),
+    ]
+
+    expected = {
+        "/review": "READ",
+        "/rv": "READ",
+        "/ship": "SEND",
+        "/shared": "SEND",
+        "/go": "SEND",
+        "/check": "TEST",
+        "/ck": "TEST",
+        "/old": "/old",
+    }
+    probe.register(CMD_MODEL, *(Turn.of(text=f"handled {key}") for key in expected))
+    session = await probe.session(model=CMD_MODEL)
+    for index, (key, body) in enumerate(expected.items()):
+        await session.chat(key)
+        assert probe.context(CMD_MODEL, index).messages[-1].content == body, key
+
+
 HOOK_MAIN = '''"""probe hook：管道语义（改写 / 链式 / 异常 / 同步点上的 async）。"""
 
 import asyncio

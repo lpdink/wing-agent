@@ -309,23 +309,33 @@ async def test_each_reload_step_failure_is_reported_per_item(probe: Probe) -> No
             body={"base": current["fingerprint"], "document": document},
         )
 
+    command = probe.env.root / "review.md"
+    command.write_text(
+        "---\nname: review\naliases: [rv]\n---\nReview it.\n", encoding="utf-8"
+    )
     # ① hook glob 无法展开（`~user` 不存在）：hooks 项 ok=false + 明细，别的项照常。
-    receipt = await save(hooks=[UNEXPANDABLE_HOOK_GLOB])
+    receipt = await save(
+        hooks=[UNEXPANDABLE_HOOK_GLOB], commands={"paths": [str(command)]}
+    )
     assert receipt["ok"] is True, receipt
     items = {item["name"]: item for item in receipt["reload"]["results"]}
     assert list(items) == RELOAD_ITEMS, receipt["reload"]
     assert items["hooks"]["ok"] is False, items
     assert items["hooks"]["detail"], items["hooks"]
     assert all(items[name]["ok"] for name in RELOAD_ITEMS if name != "hooks"), items
+    listed = await http.request("GET", "/api/commands")
+    assert [(cmd["name"], cmd["aliases"]) for cmd in listed["commands"]] == [
+        ("review", ["rv"])
+    ]
 
     # ② prompt 命令的 glob 同样无法展开：失败项换成它，hooks 已修好。
     receipt = await save(hooks=[], commands={"paths": [UNEXPANDABLE_COMMAND_GLOB]})
     assert receipt["ok"] is True, receipt
     items = {item["name"]: item for item in receipt["reload"]["results"]}
     assert items["prompt commands"]["ok"] is False, items
+    assert items["prompt commands"]["detail"], items["prompt commands"]
     assert items["hooks"]["ok"] is True, items
-    # 这一步**不是**原子的：`remove_by_source("prompt")` 先跑，失败发生在注册阶段，
-    # 因此旧命令已经消失（与 config.yaml 失败即中止是两套语义）。
+    # 热重载先撤销旧命令，随后 glob 展开失败。
     listed = await http.request("GET", "/api/commands")
     assert listed["commands"] == [], listed
 

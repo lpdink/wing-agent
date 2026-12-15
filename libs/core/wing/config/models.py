@@ -971,7 +971,10 @@ class CommandsConfig(BaseModel):
         doc="prompt 命令定义文件的 glob 模式",
         notes=(
             "每个 .md（YAML frontmatter: name/description/aliases；正文用 $ARGUMENTS）"
-            "定义一个斜杠命令。例：~/.wing/commands/*.md"
+            "定义一个斜杠命令。例：~/.wing/commands/*.md\n"
+            "按配置顺序处理各模式，每个 glob 内按匹配路径字符串升序加载。\n"
+            "主名优先于别名。同名命令由最后一个有效定义整份替换，旧别名随之撤销。"
+            "多个有效定义声明同一别名时，加载较晚的定义优先。补全目录只列出生效的别名。"
         ),
         apply=ApplyScope.HOT,
         default_factory=list,
