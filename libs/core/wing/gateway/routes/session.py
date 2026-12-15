@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+import weakref
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from starlette.websockets import WebSocket
@@ -45,6 +46,7 @@ from wing.gateway.protocol import (
     SendMessageRequest,
     SendMessageResponse,
     SessionCacheResponse,
+    SessionFindResponse,
     SessionGetResponse,
     SessionInfoResponse,
     SessionListResponse,
@@ -75,6 +77,7 @@ from wing.agent import SessionBusyError
 from wing.aside import AsideInterrupted
 from wing.store import HistoryWriteUncertain
 from wing.request_context import session_context
+from wing.session.find import MAX_QUERY_CHARS
 from wing.session.tags import validate_tag
 from wing.store.names import validate_file_name
 from wing.telemetry.registry import registry
@@ -527,6 +530,84 @@ def _parse_tag_filter(raw: str | None) -> list[str]:
     return tags
 
 
+def _parse_find_query(raw: str) -> str:
+    """`?q=` → 检索词（去首尾空白）；空 / 超 ``MAX_QUERY_CHARS`` → ValueError（折成 400）。
+
+    检索词是**字面子串**（ASCII 大小写不敏感），不是正则、不做分词：`find` 的语义
+    要可预测，正则留给 `Grep`。``q`` 也**不进日志**——用户搜的可能是敏感词。
+    """
+    query = raw.strip()
+    if not query:
+        raise ValueError("q must not be blank")
+    if len(query) > MAX_QUERY_CHARS:
+        raise ValueError(
+            f"q must be at most {MAX_QUERY_CHARS} characters (got {len(query)})"
+        )
+    return query
+
+
+def _parse_session_filter(raw: str | None) -> str | None:
+    """`?session=<sid>` → 单会话收敛；缺省（None）= 搜整个 live 区。
+
+    **与 ``_parse_parent_filter`` 刻意不同**（别照那个写法改回来）：父过滤是**开放
+    词表**的"这个值存不存在都行"（找不到就是空结果）；``session`` 是**查询主体**
+    ——在哪个会话里找这句话——笔误必须响：**格式合法但盘上没有这份历史 → 404**
+    （不是 ``hits: []``）。词法非法（空 / 路径分隔符 / 控制符 / 点开头 / 超长）
+    同样 400：这类值不可能解析成会话，静默空结果只会掩盖调用方的笔误。
+    """
+    if raw is None:
+        return None
+    return validate_session_id(raw, field="session filter")
+
+
+#: 内容检索的**进程内**串行闸：等锁最多这么久（超时 503 + ``Retry-After: 1``）。
+#: 慢盘上不无限排队——把 203 MB 的顺序读摊给后来的请求，谁也不比谁快。
+FIND_WAIT_SECONDS = 5.0
+
+
+class _LoopGate:
+    """进程内的**单飞**闸（每个事件循环一份 ``Semaphore(1)``）。
+
+    并发的两次 find 不该把 203 MB 读两遍：后来者等前一个结束即可（同一份数据的
+    重复读没有意义）。**仅进程内**——不跨 worker，多网关实例各扫各的。
+
+    Semaphore 按**事件循环**登记：``asyncio.Semaphore`` 一旦被某个循环用过就绑死
+    它（``_LoopBoundMixin`` 的缓存），而测试里每个 TestClient / 每个新事件循环都是
+    一个新循环。
+    """
+
+    def __init__(self) -> None:
+        self._gates: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
+
+    def for_current_loop(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        gate = self._gates.get(loop)
+        if gate is None:
+            gate = asyncio.Semaphore(1)
+            self._gates[loop] = gate
+        return gate
+
+
+_FIND_GATE = _LoopGate()
+
+
+async def _acquire_find_gate() -> asyncio.Semaphore:
+    """拿内容检索的串行闸；等锁超时 → 503 + ``Retry-After: 1``（不无限排队）。"""
+    gate = _FIND_GATE.for_current_loop()
+    try:
+        async with asyncio.timeout(FIND_WAIT_SECONDS):
+            await gate.acquire()
+    except TimeoutError:
+        raise HTTPException(
+            status_code=503,
+            detail="another session search is still running; retry shortly",
+            headers={"Retry-After": "1"},
+        )
+    return gate
+
+
 # ============================================================
 # 查询
 # ============================================================
@@ -694,6 +775,71 @@ def _cache_report_response(
 ) -> SessionCacheResponse:
     """端点的工作体（线程池执行）：读账本 → 投影 → 强类型响应。"""
     return SessionCacheResponse(**server.runtime.cache_report(session_id, limit=limit))
+
+
+@router.get(
+    "/api/session/find",
+    response_model=SessionFindResponse,
+    summary="按内容检索会话历史（live 区；读盘扫字节，不水合）",
+)
+async def find_sessions(
+    request: Request,
+    q: str = Query(
+        ...,
+        description=(
+            "检索词（字面子串；ASCII 大小写不敏感——`É/é` 这类非 ASCII 大小写不"
+            f"折叠；不是正则）。去空白后为空 / 超 {MAX_QUERY_CHARS} 字符 → 400"
+        ),
+    ),
+    limit: int = Query(20, ge=1, le=50, description="命中会话行的上限（1..50）"),
+    session: str | None = Query(
+        None,
+        description=("只搜这一个会话（词法非法 400；格式合法但盘上没有这份历史 404）"),
+    ),
+) -> SessionFindResponse:
+    """按内容找回会话：扫 live 区 ``history.jsonl`` 的原始字节，一个会话返回一行。
+
+    口径：**字面子串 + ASCII 大小写不敏感**（不是正则、不分词）；按行迭代、只解析
+    命中的那一行；扫描顺序是会话**从新到旧**，命中总数封顶 ``MAX_MATCHES``（早停砍
+    的是最旧的尾巴）。两种截断分得开：``truncated`` = 扫描被上限中止，
+    ``scanned.matched_sessions > len(hits)`` = 命中行被 ``limit`` 截。范围是 **live
+    区**——归档区（``.archive/``）不搜。
+
+    **零水合**：整条路径读盘扫字节 + 只查内存里现存的会话状态，不 load / 不 resume
+    / 不发事件（``status`` 不在内存一律 ``inactive``）。``session=<id>`` 的 200 判据
+    是**盘上有这份历史**（哪怕会话已被逐出、不在内存）——刻意不用 ``require_session``
+    那个"不在内存就 404"的判据（那会让已逐出会话搜不到，还会顺手水合）。
+
+    ``?session=`` 与 ``?parent=`` 的差别：父过滤是开放词表（合法但不存在 → 空结果），
+    而 ``session`` 是**查询主体**（在哪个会话里找这句话）——笔误必须响：格式合法但
+    盘上没有这份历史 → **404**（归档命中是 404 + ``session_archived``），不是空结果。
+
+    执行位置：整笔工作进 ``asyncio.to_thread``（203 MB 顺序读留在循环上会按住所有
+    会话的流式帧），外面套进程内 ``Semaphore(1)`` 串行闸（等锁超时 5 s → 503 +
+    ``Retry-After``）。``q`` 不进日志；响应走与其他 session 端点同一把 app 级鉴权。
+    """
+    server = get_server(request)
+    try:
+        query = _parse_find_query(q)
+        session_filter = _parse_session_filter(session)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    gate = await _acquire_find_gate()
+    try:
+        report = await asyncio.to_thread(
+            server.runtime.find_sessions,
+            query,
+            limit=limit,
+            session_id=session_filter,
+        )
+    except LookupError:
+        # SessionArchivedError 刻意不是 LookupError（app handler 回 404 +
+        # session_archived），所以"归档"与"真不存在"在这里不混。
+        raise HTTPException(status_code=404, detail="session not found")
+    finally:
+        gate.release()
+    return SessionFindResponse(query=query, limit=limit, **report)
 
 
 # ============================================================

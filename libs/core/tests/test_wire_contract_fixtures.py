@@ -23,13 +23,15 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``_flush`` 的分批 / ``sub.visible`` 过滤 / archive 脏标记消费等**合并语义**由
 ``test_gateway_session_list.py`` 覆盖，不在本门禁内。
 
-三份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
+四份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
 ``aside_response_wire.json``（``POST /api/session/aside`` 的 200 响应体，**每个字段都
 是非默认值**——那个镜像除 ``request_id`` 外全带 ``#[serde(default)]``，全默认样本挡不住
-"Python 改名 → Rust 静默回默认"）、``wire_events.jsonl``（WS 事件帧，含旁路四型）。
+"Python 改名 → Rust 静默回默认"）、``session_find_wire.json``（``GET
+/api/session/find`` 的 200 响应体，同样**每个字段都是非默认值**，并钉住 ``snippet``
+的中文 UTF-8 round-trip）、``wire_events.jsonl``（WS 事件帧，含旁路四型）。
 
-消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应）与
-``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
+消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
+内容检索响应）与 ``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
 重新生成：``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
 
 确定性：时间 / uuid / request_id 全用固定字面量；宿主时区钉 UTC——
@@ -91,6 +93,9 @@ _CLIENT = "contract-client"
 API_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_list_wire.json"
 ASIDE_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/aside_response_wire.json"
+)
+FIND_FIXTURE = (
+    REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_find_wire.json"
 )
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
 
@@ -371,6 +376,67 @@ def aside_response_payload() -> dict[str, str]:
     }
 
 
+def session_find_payloads() -> dict[str, str]:
+    """`GET /api/session/find` 的 200 响应体（真路由的 `response_model` 渲染链）。
+
+    **每个字段都取非默认值**：一条命中带**中文片段**（`snippet` 是唯一的自由文本
+    字段，也是跨语言 UTF-8 round-trip 的钉子）、一份 `truncated=true`、`scanned`
+    七个数全填、两种 `status`（活跃 / `inactive`）与一条 `name=null`（无名会话）。
+    数据源换成固定样本，路由 / 渲染 / 序列化都是生产路径。
+
+    「值全 ASCII」与中文不冲突：外层 `_render` 是 ``ensure_ascii=True``，所以 fixture
+    文件本身仍是纯 ASCII；内层 body 字符串里是真 UTF-8 中文（Starlette 的
+    `JSONResponse` 是 ``ensure_ascii=False`` 吐原始字节）——Rust 解码后应拿到同一个
+    汉字，这正是要钉的那条缝。
+    """
+    scanned = {
+        "sessions": 12,
+        "sessions_total": 260,
+        "matches": 5000,
+        "matched_sessions": 42,
+        "skipped_lines": 3,
+        "bytes": 204194605,
+        "elapsed_ms": 202,
+    }
+    hits = [
+        {
+            "session_id": _SESSION,
+            "name": "contract-active",
+            "status": "idle",
+            "ts": _INTERACTED_ISO,
+            "role": "assistant",
+            "count": 3,
+            "snippet": "…这个模型在 socksio 重试时才暴露…",
+        },
+        {
+            "session_id": _LEGACY_SESSION,
+            "name": None,
+            "status": "inactive",
+            "ts": _CREATED_ISO,
+            "role": "user",
+            "count": 1,
+            "snippet": "socksio retry logic",
+        },
+    ]
+    server = SimpleNamespace(
+        runtime=SimpleNamespace(
+            find_sessions=lambda *args, **kwargs: {
+                "truncated": True,
+                "scanned": scanned,
+                "hits": hits,
+            }
+        )
+    )
+    app = FastAPI()
+    app.state.server = server
+    app.include_router(session_router)
+    response = TestClient(app).get(
+        "/api/session/find", params={"q": "socksio", "limit": 7}
+    )
+    assert response.status_code == 200, response.text
+    return {"find_response": response.content.decode()}
+
+
 def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
@@ -391,6 +457,7 @@ def test_fixtures_match_real_serialization() -> None:
     expected = {
         API_FIXTURE: _render(session_list_payloads()),
         ASIDE_FIXTURE: _render(aside_response_payload()),
+        FIND_FIXTURE: _render(session_find_payloads()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
     }
     for path, content in expected.items():
@@ -424,6 +491,41 @@ def test_list_rows_carry_non_null_naive_created_at() -> None:
     assert active["last_interaction"] == _INTERACTED_ISO
     assert active["last_turn_end"] == _INTERACTED_ISO
     assert active["tag_meta"]["pin"]["added_at"] == _TAGGED_ISO
+
+
+def test_find_rows_carry_non_default_values_and_a_chinese_snippet() -> None:
+    """值形态纪律：内容检索的每个字段都有**非默认**样本（全默认挡不住改名）。
+
+    中文片段是刻意的：内层 body 里是真 UTF-8（`JSONResponse` 不转义），Rust 解码
+    后必须拿到同一个汉字——这条缝正是跨语言契约门要钉的东西。
+    """
+    body = json.loads(session_find_payloads()["find_response"])
+    assert body["query"] == "socksio"
+    assert body["limit"] == 7
+    assert body["truncated"] is True
+    assert body["scanned"] == {
+        "sessions": 12,
+        "sessions_total": 260,
+        "matches": 5000,
+        "matched_sessions": 42,
+        "skipped_lines": 3,
+        "bytes": 204194605,
+        "elapsed_ms": 202,
+    }
+    assert len(body["hits"]) == 2
+    active, legacy = body["hits"]
+    assert active["session_id"] == _SESSION
+    assert active["name"] == "contract-active"
+    assert active["status"] == "idle"
+    assert active["ts"] == _INTERACTED_ISO
+    assert active["role"] == "assistant"
+    assert active["count"] == 3
+    assert "模型" in active["snippet"], "中文片段必须在（唯一的自由文本字段）"
+    assert legacy["name"] is None, "无名会话的 null 同样是真实分布"
+    assert legacy["status"] == "inactive"
+    assert legacy["role"] == "user"
+    _assert_naive(active["ts"], "SessionFindHit.ts")
+    _assert_naive(legacy["ts"], "SessionFindHit.ts")
 
 
 def test_aside_frames_match_the_frozen_wire_shape() -> None:
@@ -567,7 +669,9 @@ if __name__ == "__main__":
     with _utc_wire_clock():
         API_FIXTURE.write_text(_render(session_list_payloads()))
         ASIDE_FIXTURE.write_text(_render(aside_response_payload()))
+        FIND_FIXTURE.write_text(_render(session_find_payloads()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
     print(f"wrote {API_FIXTURE}")
     print(f"wrote {ASIDE_FIXTURE}")
+    print(f"wrote {FIND_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")

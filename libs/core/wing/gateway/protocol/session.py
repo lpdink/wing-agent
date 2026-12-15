@@ -661,6 +661,76 @@ class SessionCacheResponse(BaseModel):
     )
 
 
+class SessionFindHit(BaseModel):
+    """`GET /api/session/find` 的一条命中会话（一个会话一行，按最新命中记录倒序）。"""
+
+    session_id: str = Field(
+        description="命中的会话 id（可直接喂给 wing tail / resume）"
+    )
+    name: str | None = Field(
+        default=None,
+        description=(
+            "会话名（会话层同一口径：metadata.session_name 或第一条 user 文本截断 "
+            "100 字符）；无名会话为 null"
+        ),
+    )
+    status: str = Field(
+        default="inactive",
+        description=(
+            "运行时状态: inactive|idle|working|waiting —— **只从内存里现存的会话"
+            "取**（不在内存一律 inactive；扫历史绝不水合会话）"
+        ),
+    )
+    ts: str = Field(
+        default="",
+        description="该会话**最新一条命中记录**的时间（本地 naive ISO）",
+    )
+    role: str = Field(
+        default="", description="那条记录的角色: user|assistant|tool|event"
+    )
+    count: int = Field(default=0, description="该会话里的命中记录条数")
+    snippet: str = Field(
+        default="",
+        description="命中处前后各 40 字符（换行折成空格；命中的是结构化载荷时退回正文开头）",
+    )
+
+
+class SessionFindScanned(BaseModel):
+    """`GET /api/session/find` 的扫描账——让人一眼看出"扫了什么 / 停在哪"。"""
+
+    sessions: int = Field(description="实际扫过的会话数")
+    sessions_total: int = Field(
+        description="范围内一共有多少会话（truncated 时 sessions < 它）"
+    )
+    matches: int = Field(description="匹配到的记录条数")
+    matched_sessions: int = Field(
+        description="命中的会话数（> len(hits) ⇒ 命中行被 limit 截了）"
+    )
+    skipped_lines: int = Field(description="超过 8 MiB 行上界被跳过的行数（不静默丢）")
+    bytes: int = Field(description="实际读过的历史字节数")
+    elapsed_ms: int = Field(description="扫描耗时（毫秒；只算扫描本身）")
+
+
+class SessionFindResponse(BaseModel):
+    """GET /api/session/find 响应——按内容找回会话。
+
+    ``truncated`` 与 ``limit`` 是两种不同的截断：``truncated`` = 扫描被命中上限
+    （5000 条）中止、还有会话没扫；``scanned.matched_sessions > len(hits)`` = 命中
+    行被 ``limit`` 截了。扫描顺序是会话**从新到旧**，所以早停砍掉的是最旧的尾巴。
+    """
+
+    query: str = Field(description="检索词（去空白后的字面子串；ASCII 大小写不敏感）")
+    limit: int = Field(description="命中会话行的上限（1..50）")
+    truncated: bool = Field(
+        description="扫描被命中上限中止（sessions < sessions_total，还有会话没扫）"
+    )
+    scanned: SessionFindScanned = Field(description="扫描的账")
+    hits: list[SessionFindHit] = Field(
+        default_factory=list,
+        description="命中会话（按最新命中记录时间倒序，最多 limit 条）",
+    )
+
+
 class TagSessionResponse(BaseModel):
     """POST /api/session/tag 响应——变更后的标签全貌 + 实际增删。"""
 

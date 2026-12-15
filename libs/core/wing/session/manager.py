@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager, suppress
 import time
 from collections.abc import Collection, Generator, Iterable, Sequence
 from datetime import datetime
-from typing import Literal, Protocol, TYPE_CHECKING
+from typing import Any, Literal, Protocol, TYPE_CHECKING
 
 from wing.attribution import validate_origin_session_id
 from wing.audit import AuditRecorder
@@ -67,6 +67,7 @@ from wing.store import (
 )
 from wing.telemetry.registry import registry
 
+from .find import scan_order, scan_sessions
 from .fork import _copy_session_media, _fork_slice, _remap_record_uuids
 from .model_binding import resolve_model_binding
 from .override import AgentOverride, validate_override_utf8
@@ -1485,6 +1486,114 @@ class SessionManager:
             if summary is not None:
                 return self._list_row(summary, get_config())
         return None
+
+    def find_sessions(
+        self, query: str, *, limit: int, session_id: str | None = None
+    ) -> dict[str, Any]:
+        """按内容检索 live 区会话历史（读盘扫字节，**不水合任何会话**）。
+
+        返回 ``{truncated, scanned, hits}``（``query`` / ``limit`` 由路由回显）：
+
+        - ``scanned``：``sessions``（实际扫过）/ ``sessions_total``（范围内共多少）
+          / ``matches``（匹配记录条数）/ ``matched_sessions``（命中会话数，
+          ``> len(hits)`` ⇒ 被 ``limit`` 截了）/ ``skipped_lines`` / ``bytes`` /
+          ``elapsed_ms``。两种截断分得开：``truncated`` = 扫描被命中上限中止
+          （还有会话没扫），``matched_sessions > len(hits)`` = 命中行被 ``limit`` 截。
+        - ``hits``：一个会话一行，按**最新一条命中记录**的 ``ts`` 倒序，最多 ``limit``
+          条；``name`` 取存储摘要（``metadata.session_name`` 或首条 user 文本截断
+          100 字符），``status`` 只从**内存里现存的**会话表取（不在内存 → ``inactive``）。
+
+        零水合：整条路径只读盘扫字节 + 查在册状态，不 load / 不 resume / 不发事件
+        （``runtime.py`` 那一串「不水合」docstring 是同一条红线）。扫描顺序是会话
+        从新到旧（:func:`wing.session.find.scan_order`），命中上限砍掉的是最旧的尾巴。
+
+        ``session_id`` 给定时把范围收敛到这一个会话：按**磁盘存在性**判（live 区有
+        这份历史就算，哪怕会话已逐出），没有 → 抛 :meth:`missing_session_error`
+        （归档命中是 ``SessionArchivedError``）。**不是** ``require_session``——
+        那个"不在内存就 404"的判据会让已逐出的会话搜不到，也会顺手水合。
+
+        Raises:
+            LookupError: ``session_id`` 指定了、但盘上没有这份历史
+            ValueError: ``session_id`` 词法非法（id 闸门）
+        """
+        stores = [store for store in self._stores.values() if store.scannable]
+        owners: dict[str, SessionStore] = {}
+        if session_id is not None:
+            canonical, store = self._resolve_history_session(stores, session_id)
+            owners[canonical] = store
+            ordered = [canonical]
+        else:
+            for store in stores:
+                for stored_id in store.iter_history_ids():
+                    owners.setdefault(stored_id, store)
+            ordered = scan_order(owners)
+
+        outcome = scan_sessions(
+            ordered,
+            lambda stored_id: owners[stored_id].open_history(stored_id),
+            query,
+        )
+        hits: list[dict[str, Any]] = []
+        for match in outcome.matches[:limit]:
+            name, status = self._find_hit_facts(
+                match.session_id, owners[match.session_id]
+            )
+            hits.append(
+                {
+                    "session_id": match.session_id,
+                    "name": name,
+                    "status": status,
+                    "ts": match.ts,
+                    "role": match.role,
+                    "count": match.count,
+                    "snippet": match.snippet,
+                }
+            )
+        return {
+            "truncated": outcome.truncated,
+            "scanned": {
+                "sessions": outcome.scan.sessions,
+                "sessions_total": outcome.scan.sessions_total,
+                "matches": outcome.scan.matches,
+                "matched_sessions": outcome.scan.matched_sessions,
+                "skipped_lines": outcome.scan.skipped_lines,
+                "bytes": outcome.scan.bytes,
+                "elapsed_ms": outcome.scan.elapsed_ms,
+            },
+            "hits": hits,
+        }
+
+    def _resolve_history_session(
+        self, stores: Sequence[SessionStore], session_id: str
+    ) -> tuple[str, SessionStore]:
+        """``find`` 的单会话收敛：返回 (真实键, store)；盘上没有这份历史就抛。
+
+        判据是 :meth:`SessionStore.has_history`（**在盘即算**），不是 ``exists``：
+        只有 metadata 的空壳会话搜不到东西，对 ``--session`` 来说那就是"没有这份
+        历史"。归档区不参与（与 ``resolve_session_id`` 同一冻结语义），命中归档时
+        :meth:`missing_session_error` 给的是可行动的 ``SessionArchivedError``。
+        """
+        for store in stores:
+            canonical = store.resolve_stored_id(session_id)
+            if canonical is not None and store.has_history(canonical):
+                return canonical, store
+        raise self.missing_session_error(session_id)
+
+    def _find_hit_facts(
+        self, session_id: str, store: SessionStore
+    ) -> tuple[str | None, str]:
+        """命中行的会话事实：``(name, status)``——**只读**，不水合。
+
+        名字与 ``_list_row`` 同一口径（``metadata.session_name`` 或首条 user 文本），
+        状态只查内存里现存的会话（不在内存 → ``inactive``）。
+        """
+        loaded = self._sessions.get(session_id)
+        status = loaded.status if loaded is not None else "inactive"
+        summary = store.read_summary(session_id)
+        name = None
+        if summary is not None:
+            name = summary.metadata.session_name or summary.first_user_message
+        return name, status
 
     def _list_row(self, summary: SessionSummary, config: Config) -> SessionInfo | None:
         metadata = summary.metadata

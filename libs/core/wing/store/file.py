@@ -569,6 +569,43 @@ class FileSessionStore(SessionStore):
             if self.exists(session_id):
                 yield session_id
 
+    # ── 历史原文（内容检索）──────────────────────
+
+    scannable = True
+
+    def _history_path(self, session_id: str) -> Path:
+        """``history.jsonl`` 的路径（路径拼接的唯一入口仍是 :meth:`_session_dir`）。"""
+        return self._session_dir(session_id) / FileMessageLog._HISTORY
+
+    def has_history(self, session_id: str) -> bool:
+        """live 区有这份历史——**在盘即算**，哪怕会话已被逐出、不在内存。
+
+        内容检索的 200 判据（会话层据此区分"搜得到、结果为空"与 404）。只看文件
+        在不在，不读 metadata、不建会话。
+        """
+        return self._history_path(session_id).is_file()
+
+    def open_history(self, session_id: str) -> BinaryIO:
+        """以二进制打开 ``history.jsonl``——内容检索的按行字节源（不做解析）。
+
+        缓冲交给 Python 默认的 ``BufferedReader``：``readline`` 语义保证不切行，
+        调用方只管按行迭代。文件不在抛 ``OSError``（会话层/扫描器按"没有可扫的
+        字节"处理）。
+        """
+        return open(self._history_path(session_id), "rb")
+
+    def iter_history_ids(self) -> Iterator[str]:
+        """枚举 live 区里有 ``history.jsonl`` 的会话 id（内容检索的扫描集合）。
+
+        点前缀命名空间（``.archive`` / ``.media``）由 :meth:`_iter_session_dir_ids`
+        的闸门天然排除。判据比 :meth:`iter_session_ids` 多一条"有历史文件"：只有
+        metadata 的空壳会话 / 残留目录对内容检索没有意义（扫它只会多开一次失败的
+        文件）。
+        """
+        for session_id in self._iter_session_dir_ids():
+            if self.has_history(session_id):
+                yield session_id
+
     def list_summaries(self) -> list[SessionSummary]:
         """列举带标题、标签或历史的会话摘要。"""
         return [

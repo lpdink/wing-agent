@@ -680,6 +680,21 @@ class WingRuntime:
     def read_list_session(self, session_id: str) -> SessionInfo | None:
         return self.sm.read_list_session(session_id)
 
+    def find_sessions(
+        self, query: str, *, limit: int, session_id: str | None = None
+    ) -> dict[str, Any]:
+        """按内容检索会话历史（`GET /api/session/find` 的数据源）。
+
+        读盘扫 live 区 ``history.jsonl`` 的**原始字节**、只解析命中行——不水合任何
+        会话、不发事件、不改状态（与 :meth:`cache_report` / :meth:`read_media` 同一条
+        只读纪律）。203 MB 的顺序读必须离开事件循环：调度（``asyncio.to_thread`` +
+        进程内串行闸）在路由，runtime 只做线程池里那笔同步工作。
+
+        语义（截断 / 排序 / 零水合 / ``session_id`` 的磁盘存在性判据）见
+        :meth:`SessionManager.find_sessions`；响应形状见 ``SessionFindResponse``。
+        """
+        return self.sm.find_sessions(query, limit=limit, session_id=session_id)
+
     def get_session_state(self, session_id: str) -> dict | None:
         """获取 session 完整状态。返回 dict 或 None。"""
         session = self.sm.get_session(session_id)

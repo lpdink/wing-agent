@@ -22,7 +22,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Set
 from contextlib import contextmanager
-from typing import Any, Generator, Iterator, TYPE_CHECKING
+from typing import Any, BinaryIO, Generator, Iterator, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from wing.store.models import (
@@ -306,6 +306,37 @@ class SessionStore(ABC):
         调用方不该自己去拼 ``.archive/<sid>/``。
         """
         return None
+
+    # ── 历史原文（内容检索的读口）────────────────
+    #
+    # 内容检索（``GET /api/session/find``）按行扫 ``history.jsonl`` 的**原始字节**、
+    # 只解析命中的那一行——把整份历史 parse 成模型会把 200 ms 变成几秒。三个读口是
+    # 那条路径的存储侧；能力位 `scannable` 是调用方（SessionManager）的唯一判据：
+    # 不具备该能力的后端（memory）不参与扫描（进程内数据没有可扫的历史文件）。
+
+    scannable: bool = False
+    """内容检索能力：True = 支持按行扫描历史原文（iter_history_ids / open_history）。"""
+
+    def iter_history_ids(self) -> Iterator[str]:
+        """枚举**有历史原文**的会话 ID（live 区；内容检索的扫描集合）。"""
+        raise NotImplementedError(f"{self.name} does not support history scanning")
+
+    def has_history(self, session_id: str) -> bool:
+        """该会话是否有可扫的历史原文。
+
+        内容检索的 200 判据：**盘上有这份历史就算**（哪怕会话已被逐出、不在内存）。
+        与 :meth:`exists` 的分工：``exists`` 问"这是不是一个会话"，本方法问"能不能在
+        这里搜内容"——只有 metadata 的空壳会话不该被当成"搜得到、结果为空"。
+        """
+        raise NotImplementedError(f"{self.name} does not support history scanning")
+
+    def open_history(self, session_id: str) -> BinaryIO:
+        """以**二进制**打开历史日志（内容检索的按行字节源；调用方负责关闭）。
+
+        不解析、不过模型：返回的就是落盘的那个字节流。文件不存在时抛 ``OSError``
+        （调用方按"这一份没有可扫的字节"处理）。
+        """
+        raise NotImplementedError(f"{self.name} does not support history scanning")
 
     # ── 媒体字节（内容寻址，**session 私有**）──────
     #
