@@ -21,10 +21,11 @@ from __future__ import annotations
 import argparse
 import sys
 
-from wing.common.logger import setup_logger
+from wing.common.logger import log, setup_logger
 from wing.config.boot import boot_config
 from wing.commands import register_prompt_commands
 from wing.request_context import get_request_context
+from wing.telemetry.process import NOFILE_FLOOR, format_limit, raise_nofile
 
 from .server import DEFAULT_HOST, DEFAULT_PORT, GatewayServer
 
@@ -62,6 +63,31 @@ def main() -> None:
         level=config.log.level if config is not None else "WARNING",
         context=get_request_context,
     )
+
+    # 抬 fd 软限：网关原样继承启动它的 shell 的软限（macOS 上 256），而
+    # 默认容量梯级顶端（100 并发会话，见 scripts/capacity/proc.py 的 nofile_target）
+    # 就要 656 个 fd。必须早于任何连接建立（否则抬了也已经有一批 fd 分发出去了）。
+    # 抬不上去不阻塞启动：只有一条带可行动命令的 WARNING（失败可见但不打死进程）。
+    limits = raise_nofile()
+    if limits is None:
+        log.warning(
+            "cannot read the fd limit (getrlimit failed); fd floor check skipped"
+        )
+    else:
+        soft, hard = limits
+        # INFO 落在 ~/.wing/core/logs/wing_*.log（console 按 config.log.level 筛，
+        # 默认 WARNING）—— 遵守既有分级约定，不为可见性把每次启动变成一条 warning。
+        log.info(
+            f"fd soft limit: {format_limit(soft)} "
+            f"(hard={format_limit(hard)}, floor={NOFILE_FLOOR})"
+        )
+        if soft < NOFILE_FLOOR:
+            log.warning(
+                f"fd soft limit is {format_limit(soft)}, below the {NOFILE_FLOOR} floor "
+                "this gateway budgets for (4 fds per concurrent session + 256 headroom); "
+                f"hard limit is {format_limit(hard)}. On macOS raise it with "
+                "`sudo launchctl limit maxfiles 65536 200000`; on Linux check `ulimit -Hn`."
+            )
 
     if config is not None:
         # 配置不可用时不注册——转入正常模式时由 _enter_operational 的 ③ 补上。

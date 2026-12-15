@@ -81,6 +81,12 @@ async def test_completed_turns_increment_scraped_metrics(probe: Probe) -> None:
         >= 1
     )
     assert ("wing_process_open_fds", ()) in first.samples
+    # 网关启动时把 fd 软限抬到有限地板（封顶硬限）⇒ 这个 gauge 是个正数：
+    # hard < floor → hard；soft 已 ≥ floor → soft；soft == 无限 → floor。
+    # （不断言 == 16384：CI 的 hard/soft 可能不同。软限留成无限时该行会整行消失，
+    # 正是「有限地板」要钉住的回归。）
+    assert ("wing_process_max_fds", ()) in first.samples
+    assert first.value("wing_process_max_fds") > 0
 
     result = await session.chat("Run the same command again.")
     assert result.data["subtype"] == "success", result.data
