@@ -38,8 +38,9 @@ wing-sdk = { workspace = true }
 # 避免与仓库根配置的 rootdir 歧义。
 #
 # 注意：本目录成为 rootdir 后**根配置不生效**，因此这里与仓库根逐项对齐
-# （`asyncio_mode` / `timeout` 与 `filterwarnings` 同款）——probe 会起 aiohttp /
-# websockets / 网关子进程，asyncio 关闭期的未回收异常不该把场景判红。
+# （`asyncio_mode` / `timeout` / `filterwarnings` 与 `tmp_path_retention_policy`
+# 同款）——probe 会起 aiohttp / websockets / 网关子进程，asyncio 关闭期的未回收
+# 异常不该把场景判红。
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
 # 与仓库根同值的兜底超时。`make test-probe` 另带 `--timeout=120`（命令行优先，
@@ -52,3 +53,6 @@ markers = [
 filterwarnings = [
     "ignore::pytest.PytestUnraisableExceptionWarning",
 ]
+# 与仓库根逐项对齐：全绿时不保留本轮 `tmp_path`（默认 `all` 留最近 3 轮）；
+# 失败用例的现场照旧保留。
+tmp_path_retention_policy = "failed"

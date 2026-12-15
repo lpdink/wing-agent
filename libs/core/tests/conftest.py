@@ -12,6 +12,7 @@
 import logging
 import os
 import shutil
+import sys
 import tempfile
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
@@ -81,6 +82,35 @@ def wing_debug_logs() -> Iterator[list[str]]:
 # 模块级：整个测试 session 共享一个临时目录
 _TEST_SESSIONS_DIR = tempfile.mkdtemp(prefix="wing-test-sessions-")
 os.environ["WING_SESSIONS_PATH"] = _TEST_SESSIONS_DIR
+
+
+def _has_evidence(root: Path) -> bool:
+    """目录里有没有东西（不存在 / 空的都算没有）。"""
+    return root.is_dir() and any(root.iterdir())
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: pytest.ExitCode) -> None:
+    """删掉本进程 ``mkdtemp`` 出来的 session 根；留下现场时打印它的路径。
+
+    全绿（``exitstatus == OK``）一律删，和 pytest 自带的 ``tmp_path_retention_policy
+    = "failed"`` 同口径；非全绿（collection error / interrupted / 没收集到用例 5）
+    但目录是**空**的也删——没有现场可看，留着只是多一枚 inode。
+
+    xdist 的每个 worker / controller 都是独立进程、各自建一枚，拿到的 ``exitstatus``
+    也是它自己的分片结果——绿的分片删自己那份，红的那份留着可查。controller 那枚
+    必然是空的（它不跑用例），于是不会被报出来，多行同构输出也就不会让人挑不出该
+    看哪个。
+
+    路径写 stderr：xdist worker 的 fd 1 被 execnet 指向 /dev/null，写 stdout 的提示
+    会**静默消失**（实测 `-n` 下 `print` 一行都看不到），fd 2 是继承的。只删自己建的
+    那一个绝对路径，不 glob、不碰父目录。
+    """
+    root = Path(_TEST_SESSIONS_DIR)
+    if exitstatus == pytest.ExitCode.OK or not _has_evidence(root):
+        shutil.rmtree(root, ignore_errors=True)
+    else:
+        print(f"\nwing-test-sessions kept for inspection: {root}", file=sys.stderr)
 
 
 @pytest.fixture(scope="session", autouse=True)
