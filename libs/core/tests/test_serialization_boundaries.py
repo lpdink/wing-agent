@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from wing.chain import TrackedList
+from wing.chain import TrackedList, UnreadableRecord
 from wing.context import ContextManager
 from wing.event import (
     FACT_EVENTS,
@@ -167,7 +167,7 @@ class TestRecordCanonicalShape:
         assert tool["content"] == ""
 
     def test_flat_only_assistant_record_is_not_loaded(self, tmp_path):
-        """只有扁平字段的 assistant 记录不是本版本的记录形态——加载时跳过。"""
+        """只有扁平字段的 assistant 记录不是本版本的记录形态——加载时不成为 Message。"""
         flat_only = {
             "role": "assistant",
             "content": "hi",
@@ -180,8 +180,15 @@ class TestRecordCanonicalShape:
         (record,) = _read_history(tmp_path)  # 落盘侧原样（写入方已绕过模型）
         assert record["content"] == "hi"
 
-        loaded = TrackedList.load(FileMessageLog(tmp_path), Message)
-        assert loaded.active_chain == []
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_path), Message
+        )
+        # 不可读：不还原成 Message，链上只留一个拓扑占位（它的内容不可信）
+        (placeholder,) = loaded.active_chain
+        assert isinstance(placeholder, UnreadableRecord)
+        assert placeholder.uuid == "u1"
+        assert placeholder.kind == "assistant"
+        assert _make_cm(loaded).get_context_window() == []
 
     def test_nested_nulls_not_written(self, tmp_path):
         """嵌套的 null（exclude_none 覆盖的 model 字段）不落盘，往返语义不变。"""

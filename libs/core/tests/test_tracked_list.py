@@ -17,8 +17,9 @@ import pytest
 from pydantic import BaseModel
 from pydantic.errors import PydanticUserError
 
-from wing.chain import TrackedList
-from wing.event import DiffContentEvent
+from wing.chain import TrackedList, UnreadableRecord
+from wing.context import ContextManager
+from wing.event import DiffContentEvent, WingEvent
 from wing.store.file import FileMessageLog
 from wing.schema import ChainNode, Message, TextBlock
 
@@ -911,7 +912,8 @@ class TestMixedChain:
         """非 assistant 携带块数组的记录读不回来：跳过 + 同一行 WARN。
 
         守卫在 ``Message`` 的存储路由里拒绝它（正文只存扁平 ``content``）；加载侧
-        因此把整条记录当不可读跳过，链从它之后重建——与其它不可读记录同口径。
+        因此把整条记录当不可读跳过——链上留一个拓扑占位（见
+        :class:`~wing.chain.UnreadableRecord`），前缀 u1 因此不再被连带吞掉。
         """
         log = FileMessageLog(tmp_dir)
         log.append(
@@ -929,7 +931,11 @@ class TestMixedChain:
 
         loaded = TrackedList.load(log, Message)
 
-        assert [m.uuid for m in loaded.active_chain] == ["u3"]
+        chain = loaded.active_chain
+        assert [node.uuid for node in chain] == ["u1", "u2", "u3"]
+        # 不可读那条不成为 Message（占位不是消息，只有拓扑）
+        assert isinstance(chain[1], UnreadableRecord)
+        assert [m.content for m in chain if isinstance(m, Message)] == ["hi", "after"]
         assert any(
             "history record skipped (unreadable)" in line
             and "'user'" in line
@@ -1101,3 +1107,262 @@ class TestMixedChain:
         assert "role" not in frame
         assert "persist" not in frame
         assert frame["uuid"]  # uuid 保留
+
+
+# ── 9. 加载期拓扑占位（读不回来的记录）───────
+
+
+def _cm(messages: TrackedList[ChainNode], sid: str = "s") -> ContextManager:
+    """挂在这条链上的 ContextManager（窗口 / 事件 / rewind 三种投影的入口）。"""
+    from wing.context import Compactor
+
+    return ContextManager(
+        session_id=sid,
+        messages=messages,
+        system_prompt="x",
+        compactor=Compactor(context_window_tokens=100_000, keep_recent_tokens=20_000),
+    )
+
+
+class TestUnreadablePlaceholder:
+    """一条读不回来的记录不得吞掉它之前的整段会话（issue #318）。
+
+    链是沿 ``parent_uuid`` 从叶回溯重建的：被跳过的那条记录就是断点，它之前的
+    全部节点随之从活跃链上消失（fixture：5 条只剩 2 条）。占位节点把它接回去。
+    """
+
+    PREFIX = [
+        {"role": "user", "content": "PREFIX-USER-TEXT", "uuid": "u1"},
+        {
+            "role": "assistant",
+            "uuid": "u2",
+            "parent_uuid": "u1",
+            "content_blocks": [
+                {"type": "tool_use", "id": "call-1", "name": "Bash", "input": {}}
+            ],
+        },
+        # 坏记录：ask 少了必填的 questions（schema 收紧 / 老版本写入的形态）
+        {
+            "role": "event",
+            "type": "ask",
+            "uuid": "u3",
+            "parent_uuid": "u2",
+            "tool_call_id": "call-1",
+        },
+        {
+            "role": "tool",
+            "content": "hi",
+            "tool_call_id": "call-1",
+            "uuid": "u4",
+            "parent_uuid": "u3",
+        },
+        {
+            "role": "assistant",
+            "uuid": "u5",
+            "parent_uuid": "u4",
+            "content_blocks": [{"type": "text", "text": "done"}],
+        },
+    ]
+
+    def test_unreadable_event_record_keeps_the_chain_prefix(
+        self, tmp_dir, wing_warnings
+    ):
+        """坏的是事件节点：链 5/5 个节点，窗口与健康链一致（事件本就不进窗口）。"""
+        FileMessageLog(tmp_dir).append(self.PREFIX)
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        chain = loaded.active_chain
+        assert [node.uuid for node in chain] == ["u1", "u2", "u3", "u4", "u5"]
+        (placeholder,) = [n for n in chain if isinstance(n, UnreadableRecord)]
+        # 诊断事实：原记录的判别词 + 校验失败首行（不解析日志也能查到）
+        assert placeholder.kind == "ask"
+        assert placeholder.parent_uuid == "u2"
+        assert placeholder.error
+        # 一行 WARN 照旧（可 grep 的载荷不变）
+        assert any(
+            "history record skipped (unreadable)" in line
+            and "type='ask'" in line
+            and "u3" in line
+            for line in wing_warnings
+        ), wing_warnings
+
+        window = _cm(loaded).get_context_window()
+        assert [m.role for m in window] == ["user", "assistant", "tool", "assistant"]
+        assert window[0].content == "PREFIX-USER-TEXT"
+
+    def test_unreadable_message_record_only_drops_itself(self, tmp_dir):
+        """坏的是 Message：窗口 == 健康窗口去掉那一条（不是只剩尾巴）。"""
+        records = [
+            {"role": "user", "content": "hi", "uuid": "u1"},
+            {"role": "user", "content": "lost", "uuid": "u2", "parent_uuid": "u1"},
+            {
+                "role": "assistant",
+                "uuid": "u3",
+                "parent_uuid": "u2",
+                "content_blocks": [{"type": "text", "text": "after"}],
+            },
+        ]
+        healthy_log = FileMessageLog(tmp_dir / "healthy")
+        healthy_log.append(records)
+        healthy = _cm(TrackedList.load(healthy_log, Message)).get_context_window()
+        assert [m.content for m in healthy] == ["hi", "lost", "after"]
+
+        # 同一份记录，把 u2 写成读不回来的形态（user 带只有 assistant 才有的块数组）
+        broken = [dict(record) for record in records]
+        broken[1]["content_blocks"] = [{"type": "text", "text": "lost"}]
+        broken_log = FileMessageLog(tmp_dir / "broken")
+        broken_log.append(broken)
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(broken_log, Message)
+
+        assert [type(node).__name__ for node in loaded.active_chain] == [
+            "Message",
+            "UnreadableRecord",
+            "Message",
+        ]
+        window = _cm(loaded).get_context_window()
+        assert [m.content for m in window] == ["hi", "after"]
+
+    def test_placeholder_is_neither_message_nor_event(self, tmp_dir):
+        """占位节点不进窗口、不下发前端（两条 isinstance 过滤天然排除它）。"""
+        FileMessageLog(tmp_dir).append(self.PREFIX)
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+        cm = _cm(loaded)
+
+        (placeholder,) = [
+            n for n in loaded.active_chain if isinstance(n, UnreadableRecord)
+        ]
+        assert not isinstance(placeholder, Message)
+        assert not isinstance(placeholder, WingEvent)
+        assert placeholder not in cm.get_context_window()
+        assert placeholder not in cm.get_active_events(pending_ask_ids={"call-1"})
+
+    def test_record_without_uuid_leaves_no_placeholder(self, tmp_dir, wing_warnings):
+        """没有 uuid 的记录桥接不了（不可能是谁的 parent_uuid）→ 跳过不变。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hi", "uuid": "u1"},
+                {"role": "user", "content_blocks": [{"type": "text", "text": "bad"}]},
+                {"role": "user", "content": "after", "uuid": "u3", "parent_uuid": "u1"},
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        assert [node.uuid for node in loaded.active_chain] == ["u1", "u3"]
+        assert not any(isinstance(n, UnreadableRecord) for n in loaded.active_chain)
+        assert any(
+            "history record skipped (unreadable)" in line and "uuid=None" in line
+            for line in wing_warnings
+        ), wing_warnings
+
+    def test_placeholder_tip_stays_appendable_and_is_not_rewindable(self, tmp_dir):
+        """坏记录是最后一条：链尖是占位，续写接在它身上；它不可 rewind。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hi", "uuid": "u1"},
+                {
+                    "role": "user",
+                    "uuid": "u2",
+                    "parent_uuid": "u1",
+                    "content_blocks": [{"type": "text", "text": "bad"}],
+                },
+            ]
+        )
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+        assert isinstance(loaded.active_chain[-1], UnreadableRecord)
+        assert loaded.last_uuid == "u2"
+
+        tail = Message(role="assistant", content_blocks=[TextBlock(text="next")])
+        loaded.append(tail)
+        assert tail.parent_uuid == "u2"
+        assert [m.content for m in _cm(loaded).get_context_window()] == ["hi", "next"]
+
+        # set_tip 到占点上：窗口里没有它（它不是消息），链照常从它回溯
+        loaded.set_tip("u2")
+        cm = _cm(loaded)
+        assert [node.uuid for node in loaded.active_chain] == ["u1", "u2"]
+        assert [m.content for m in cm.get_context_window()] == ["hi"]
+        # 回退目标必须是消息节点——占位节点明确报错而不是静默回退到别处
+        with pytest.raises(ValueError, match="not a message node"):
+            cm.rewind("u2")
+
+    def test_unreadable_compact_node_keeps_unzip_last_uuid(self, tmp_dir):
+        """坏掉的压缩节点：unzip_last_uuid 原样带上 → 仍能回到压缩之前。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "old", "uuid": "u1"},
+                {
+                    "role": "assistant",
+                    "uuid": "u2",
+                    "parent_uuid": "u1",
+                    "content_blocks": [{"type": "text", "text": "old reply"}],
+                },
+                # 压缩节点（user 摘要）读不回来：链上的起点只剩占位
+                {
+                    "role": "user",
+                    "uuid": "cu",
+                    "parent_uuid": None,
+                    "unzip_last_uuid": "u2",
+                    "content_blocks": [{"type": "text", "text": "[Compact] summary"}],
+                },
+                {"role": "user", "content": "tail", "uuid": "rt", "parent_uuid": "cu"},
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        # 活跃链从占位（压缩节点）开始：压缩前区间不在活跃链上
+        assert [node.uuid for node in loaded.active_chain] == ["cu", "rt"]
+        (placeholder,) = [
+            n for n in loaded.active_chain if isinstance(n, UnreadableRecord)
+        ]
+        assert placeholder.unzip_last_uuid == "u2"
+        # 完整链仍能跨过坏掉的压缩节点回溯到压缩前（/rewind、/fork 的候选据此列出）
+        assert [node.uuid for node in loaded.walk_full_chain()] == [
+            "u1",
+            "u2",
+            "cu",
+            "rt",
+        ]
+
+    def test_placeholder_does_not_clobber_an_already_loaded_node(self, tmp_dir):
+        """重复 uuid 的日志：占位不顶掉已经读到的好节点（last-write-wins 不吞消息）。"""
+        FileMessageLog(tmp_dir).append(
+            [
+                {"role": "user", "content": "hi", "uuid": "u1"},
+                {
+                    "role": "user",
+                    "uuid": "u2",
+                    "parent_uuid": "u1",
+                    "content_blocks": [{"type": "text", "text": "bad"}],
+                },
+                {
+                    # 同 uuid 的重复记录——这次是读不回来的那条
+                    "role": "user",
+                    "uuid": "u1",
+                    "content_blocks": [{"type": "text", "text": "bad again"}],
+                },
+            ]
+        )
+
+        loaded: TrackedList[ChainNode] = TrackedList.load(
+            FileMessageLog(tmp_dir), Message
+        )
+
+        head = loaded.find("u1")
+        assert isinstance(head, Message)
+        assert head.content == "hi"
+        assert isinstance(loaded.find("u2"), UnreadableRecord)
