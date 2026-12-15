@@ -572,6 +572,15 @@ class WingAgent:
         return self._compact_task is not None
 
     @property
+    def closing(self) -> bool:
+        """该 agent 正在拆解（shutdown / 模板切换 / 逐出）——不再接收新输入。
+
+        与 ``AsideChannel`` 的 ``closing`` 取同一事实（``_closing``）：``post()``
+        据此拒收，``SessionManager._post`` 据此在送达 ack 之前就拒。
+        """
+        return self._closing
+
+    @property
     def aside_running(self) -> bool:
         """是否有旁路调用在飞（逐出 / 归档的钉住条件之一）。"""
         return self._aside.running

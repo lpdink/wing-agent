@@ -27,6 +27,7 @@ import uuid
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
+from wing.agent import SessionBusyError
 from wing.common.logger import log
 from wing.common.utils import InvalidInputError, validate_request_id
 from wing.event import ErrorEvent
@@ -175,12 +176,21 @@ async def handle_ws(ws: WebSocket) -> None:
                 ctx = get_request_context()
                 # 「请求输入非法」是客户端的问题，不是服务端炸了：与 HTTP 的
                 # 400 同口径（WS 没有状态码，状态码放在错误帧里供脚本分流）。
+                # 分级只有这三种：InvalidInputError → 400（请求输入）、
+                # SessionBusyError → 409（会话正在拆解 / 独占操作在飞，与
+                # HTTP 的 ``routes/session.py`` 同口径）、其余 → 500（服务端故障）。
                 rejected = isinstance(e, InvalidInputError)
+                if rejected:
+                    status_code = 400
+                elif isinstance(e, SessionBusyError):
+                    status_code = 409
+                else:
+                    status_code = 500
                 error = ErrorEvent(
                     message=str(e),
                     session_id=ctx.session_id,
                     request_id=ctx.request_id or uuid.uuid4().hex,
-                    status_code=400 if rejected else 500,
+                    status_code=status_code,
                     error_code=getattr(e, "code", None) if rejected else None,
                 )
                 await server.send_ws_error(ws, error)

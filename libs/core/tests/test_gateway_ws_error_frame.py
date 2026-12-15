@@ -146,6 +146,32 @@ class TestErrorFrameCorrelation:
         server.runtime.post.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_error_frame_status_code_matches_http(self):
+        """错误帧的 status_code 三级：输入 400 / 会话拆解 409（与 HTTP 同口径）/ 其余 500。"""
+        from wing.agent import SessionBusyError
+
+        for exc, expected in (
+            (InvalidInputError("message content or media is required"), 400),
+            (SessionBusyError("session is replacing or shutting down its agent"), 409),
+            (RuntimeError("boom"), 500),
+        ):
+            server = _make_server()
+            server.runtime.post = AsyncMock(side_effect=exc)
+
+            ws = await _drive(
+                server,
+                [{"request_id": REQUEST, "session_id": SESSION, "content": "hi"}],
+            )
+
+            errors = ws.errors()
+            assert len(errors) == 1, ws.sent
+            assert errors[0]["status_code"] == expected, errors[0]
+            assert errors[0]["message"] == str(exc), errors[0]
+            assert errors[0]["request_id"] == REQUEST, errors[0]
+            # error_code 只跟着「输入非法」那一级（SessionBusyError 没有 code）。
+            assert "error_code" not in errors[0], errors[0]
+
+    @pytest.mark.asyncio
     async def test_server_error_after_frame_context_keeps_session(self):
         """非输入类故障（服务端异常）同样带上下文——归属与错误种类无关。"""
         server = _make_server()

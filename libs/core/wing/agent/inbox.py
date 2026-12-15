@@ -33,6 +33,21 @@ class InactiveFeedbackWaiterError(InvalidInputError):
         super().__init__("no active feedback waiter for this tool_call_id")
 
 
+def require_deliverable(content: str, media: list[MediaRef] | None) -> None:
+    """user 消息必须有正文或媒体 —— 空输入不可投递。
+
+    判据只有这一份：``SessionManager._post``（送达 ack 之前的入口闸门）与
+    ``Inbox.post``（兜底，别的调用方直接走 inbox 时仍受保护）都调它。两处各写
+    一遍就是下一次「ack 已发但输入被拒」的漂移入口。
+
+    Raises:
+        InvalidInputError: 正文为空且无媒体（文案是协议面：客户端与既有断言按
+            字面量匹配它）
+    """
+    if not (content or media):
+        raise InvalidInputError("message content or media is required")
+
+
 @dataclass
 class Inbound:
     """进入 agent 的请求，携带消息和上下文元数据。
@@ -260,8 +275,7 @@ class Inbox:
             return None
 
         if role == "user":
-            if not (content or media):
-                raise InvalidInputError("message content or media is required")
+            require_deliverable(content, media)
             sender = resolve_message_sender(sender, origin_session_id)
         msg = Message(
             # `role` 在这里是 str（inbox 的通用入队口），调用方保证是四种角色之一。

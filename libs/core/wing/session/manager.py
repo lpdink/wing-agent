@@ -23,6 +23,8 @@ from collections.abc import Collection, Generator, Iterable, Sequence
 from datetime import datetime
 from typing import Literal, Protocol, TYPE_CHECKING
 
+from wing.agent import SessionBusyError
+from wing.agent.inbox import require_deliverable
 from wing.attribution import validate_origin_session_id
 from wing.audit import AuditRecorder
 from wing.chain import TrackedList
@@ -1538,16 +1540,25 @@ class SessionManager:
         Contextvars 由 WingRuntime.post() 统一管理，此方法不设置/恢复。
 
         - 不在内存的会话先按需水合（逐出后仍可投递）
+        - **所有输入校验（空正文、UTF-8、媒体引用、``request_id``、waiter 准入、
+          ``sender``/``origin_session_id``、命令展开）都发生在 DeliveredEvent 之前**
+          —— ack 是「网关收下了」的承诺，被拒的输入不该拿到它。ack 之后只允许
+          I/O 失败（如 ENOSPC，p-24）与状态类失败（``SessionBusyError``：已在 ack
+          前检查 ``Agent.closing``，与 ``Agent.post`` 之间没有 await，剩下的只是
+          别处切模板 / 逐出的竞态窗）。**新增校验一律放 ack 之前。**
         - 携带的媒体引用先过闸门（id 格式 + 对象存在）——不可兑现即拒（幽灵引用
-          不进历史，也**没有**送达 ack：拒绝发生在 DeliveredEvent 之前）
+          不进历史，也没有送达 ack）
         - 客户端自述的 ``origin_session_id`` 必须是可直接放进单行归属提示的 id。
           内部 wake 来源沿用会话 id 的规则，归属提示需要的转义由模型投影完成。
-        - / 开头且匹配 prompt 命令 → 展开为纯文本后投递
+        - / 开头且匹配 prompt 命令 → 展开为纯文本后投递；空分词（``"/"``、``"///"``、
+          ``"/   "``）不是命令，按字面投递
         - 否则 → 直接投递给 session.post()
 
         Raises:
             LookupError: 内存与磁盘都没有该会话（调用方负责映射错误面）
-            InvalidInputError: 输入校验失败或定向答复已无待答的工具调用
+            InvalidInputError: 输入校验失败（空正文、不可编码为 UTF-8、媒体引用不可兑现、
+                ``origin_session_id`` 不合格式）或定向答复已无待答的工具调用
+            SessionBusyError: 会话正在拆解（agent closing）——不发送达 ack
         """
         assert session_id is not None, "session_id is required by WingRuntime"
 
@@ -1562,20 +1573,35 @@ class SessionManager:
         if tool_call_id is not None:
             session.agent.require_feedback_waiter(tool_call_id)
 
+        # 命令展开也在 ack 之前：展开结果可能是空正文（空模板的 prompt 命令），
+        # 那同样是一条输入校验。空分词不是命令 → 走下面的字面投递。
+        if content.startswith("/"):
+            parts = content.lstrip("/").split(maxsplit=1)
+            if parts:
+                cmd_name = parts[0]
+                args = parts[1] if len(parts) > 1 else ""
+                expanded = expand_prompt_command(cmd_name, args)
+                if expanded is not None:
+                    content = expanded
+
+        # 输入校验（便宜的在前）：空正文判据与 Inbox.post 共用同一份；
+        # ``tool_call_id`` 分支不套它（定向答复的空文本是合法提交路径），
+        # 而 UTF-8 无条件——定向答复今天也照管。
+        if tool_call_id is None:
+            require_deliverable(content, media)
+        require_utf8(content, field="message content")
+
+        # 已知状态类：会话正在拆解就别发 ack（与 Agent.post 之间没有 await，
+        # 所以这里提前检查后只剩别的任务切模板 / 逐出时张得开的竞态窗）。
+        if session.agent.closing:
+            raise SessionBusyError("session is replacing or shutting down its agent")
+
         event_bus.emit(
             DeliveredEvent(
                 session_id=session.session_id,
                 target=EventTarget(scope="session"),
             )
         )
-
-        if content.startswith("/"):
-            parts = content.lstrip("/").split(maxsplit=1)
-            cmd_name = parts[0]
-            args = parts[1] if len(parts) > 1 else ""
-            expanded = expand_prompt_command(cmd_name, args)
-            if expanded is not None:
-                content = expanded
 
         log.info(
             "SM._post: routing '%s' to session.post (session=%s)",
