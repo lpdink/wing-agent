@@ -30,6 +30,8 @@ from wing.gateway.protocol import (
     CompactResponse,
     CreateSessionRequest,
     CreateSessionResponse,
+    DeleteRequest,
+    DeleteResponse,
     FileUploadResponse,
     ForkSessionRequest,
     ForkSessionResponse,
@@ -1004,6 +1006,43 @@ async def archive_session(
         # 未满足归档条件的会话仍在 live 区，回执读取操作后的实际状态。
         archived=server.runtime.is_archived(body.session_id),
         changed=changed,
+        detail=detail,
+    )
+
+
+@router.post(
+    "/api/session/delete",
+    response_model=DeleteResponse,
+    summary="永久删除 session（不可恢复）",
+)
+async def delete_session(
+    body: DeleteRequest,
+    request: Request,
+) -> DeleteResponse:
+    """**永久**删除一个会话（live 或归档区，不可恢复）。
+
+    与归档同一套顺序：先逐出（封写）再动磁盘——迟到的 append 不会把目录写回来
+    （手工 ``rm -rf`` 会把它复活成只有 history、没有 metadata 的半截鬼魂）。
+    钉住条件与归档同一套（忙碌 / 待处理输入 / 被订阅 / 压缩在飞 / 旁路在飞），
+    **但不含「非持久后端」**：memory 会话删得掉（``freed_bytes=0``）。
+
+    未知 id → 404（与 archive / resume 同口径）；钉住 / live 与归档区双存在 /
+    磁盘删除失败 → 409。``wing.db`` 的审计与目录行**一行不删**（删后
+    ``wing usage`` 仍归属到该 id）。
+    """
+    server = get_server(request)
+    try:
+        deleted, detail, freed = server.runtime.delete_session(body.session_id)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="session not found")
+    except RuntimeError as e:
+        # 钉住 / 双存在 / 后端不支持 / rmtree 失败（OSError 已由会话层转写）。
+        raise HTTPException(status_code=409, detail=str(e))
+    return DeleteResponse(
+        ok=True,
+        session_id=body.session_id,
+        deleted=deleted,
+        freed_bytes=freed,
         detail=detail,
     )
 

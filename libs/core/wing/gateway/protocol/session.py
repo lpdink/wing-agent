@@ -250,6 +250,17 @@ class ArchiveRequest(BaseModel):
     )
 
 
+class DeleteRequest(BaseModel):
+    """POST /api/session/delete 请求——**永久**删除一个会话（不可恢复）。
+
+    ``session_id`` 是唯一的输入：删除只接受显式 id（不做按标签 / 时间的批量）。
+    钉住条件与归档同一套（忙碌 / 压缩在飞 / 旁路在飞 / 待处理输入 / 订阅中），
+    **但不含「非持久后端」**那一条——「逐出会毁数据」的语义对显式删除恰恰相反。
+    """
+
+    session_id: str = Field(description="目标 session ID")
+
+
 # ============================================================
 # 响应模型
 # ============================================================
@@ -703,6 +714,21 @@ class ArchiveResponse(BaseModel):
             "nothing to archive）"
         )
     )
+
+
+class DeleteResponse(BaseModel):
+    """POST /api/session/delete 响应——永久删除的结果。
+
+    ``deleted`` 恒为 true（200 就是删掉了；未知 id 是 404，钉住 / 双存在 /
+    磁盘失败是 409）。``freed_bytes`` 是从磁盘释放的字节数——只在内存里的会话
+    （file 后端的 draft、memory 后端）为 0，``detail`` 此时是 ``nothing on disk``。
+    """
+
+    ok: bool = Field(default=True, description="操作是否成功")
+    session_id: str = Field(description="目标 session ID")
+    deleted: bool = Field(description="会话是否已被删除（200 = true）")
+    freed_bytes: int = Field(description="从磁盘释放的字节数（只在内存里 = 0）")
+    detail: str = Field(description="结果说明（deleted / nothing on disk）")
 
 
 class ArchivedSessionsResponse(BaseModel):

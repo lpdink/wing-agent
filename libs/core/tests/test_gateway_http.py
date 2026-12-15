@@ -749,6 +749,140 @@ class TestSessionArchive:
 
 
 # ============================================================
+# 6.7c Session Delete
+# ============================================================
+
+
+class TestSessionDelete:
+    """POST /api/session/delete（永久删除，不可恢复）。"""
+
+    def test_delete_ok(self, client: TestClient, mock_runtime):
+        """删掉磁盘会话 → deleted / freed_bytes / detail 原样回执。"""
+        mock_runtime.delete_session.return_value = (True, "deleted", 7241728)
+        resp = client.post(
+            "/api/session/delete", json={"session_id": "test-session-id"}
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "session_id": "test-session-id",
+            "deleted": True,
+            "freed_bytes": 7241728,
+            "detail": "deleted",
+        }
+        mock_runtime.delete_session.assert_called_once_with("test-session-id")
+
+    def test_delete_nothing_on_disk_still_reports_200(
+        self, client: TestClient, mock_runtime
+    ):
+        """只在内存里（draft / memory 后端）→ 200 + freed 0 + nothing on disk。"""
+        mock_runtime.delete_session.return_value = (True, "nothing on disk", 0)
+        resp = client.post("/api/session/delete", json={"session_id": "draft"})
+        assert resp.status_code == 200
+        assert resp.json()["deleted"] is True
+        assert resp.json()["freed_bytes"] == 0
+        assert resp.json()["detail"] == "nothing on disk"
+
+    def test_delete_unknown_session_404(self, client: TestClient, mock_runtime):
+        """未知 id → 404（与 archive / resume 同口径，不是 2xx 幂等）。"""
+        mock_runtime.delete_session.side_effect = LookupError("Session not found")
+        resp = client.post("/api/session/delete", json={"session_id": "ghost"})
+        assert resp.status_code == 404
+        assert resp.json()["error"] == "not_found"
+
+    def test_delete_pinned_conflict_409(self, client: TestClient, mock_runtime):
+        """钉住条件命中 → 409，附原因（与 archive 同一套判据）。"""
+        mock_runtime.delete_session.side_effect = RuntimeError(
+            "session cannot be deleted: status=working"
+        )
+        resp = client.post("/api/session/delete", json={"session_id": "s"})
+        assert resp.status_code == 409
+        assert "status=working" in resp.json()["detail"]
+
+    def test_delete_disk_failure_is_409_not_500(self, client: TestClient, mock_runtime):
+        """I12：磁盘删除失败（会话层已把 OSError 转写成 RuntimeError）→ 409。"""
+        mock_runtime.delete_session.side_effect = RuntimeError(
+            "session 's' could not be deleted: disk on fire "
+            "(it is already evicted from memory; the directory may be partially "
+            "removed — no rollback, re-run the delete to finish)"
+        )
+        resp = client.post("/api/session/delete", json={"session_id": "s"})
+        assert resp.status_code == 409
+        assert "no rollback" in resp.json()["detail"]
+
+
+class TestSessionDeleteRealRuntime:
+    """真 runtime + 真路由：删完 get 404、归档列表不含它、目录不在磁盘上。
+
+    mock 掉 runtime 只剩路由胶水——这里证明的是「会话层 + store + 路由」整条
+    链路：逐出封写、字节回执、以及 memory 后端删得掉（``freed_bytes=0``）。
+    """
+
+    @pytest.fixture
+    def real_client(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        from wing.gateway.server import GatewayServer
+        from wing.runtime import WingRuntime
+
+        monkeypatch.setenv("WING_SESSIONS_PATH", str(tmp_path / "sessions"))
+        with patch("wing.gateway.server.load_config") as mock_load_config:
+            mock_load_config.return_value = gateway_auth_config()
+            server = GatewayServer()
+        server.runtime = WingRuntime()
+        with TestClient(server._app) as tc:
+            yield tc, tmp_path / "sessions"
+
+    def test_delete_removes_the_dir_and_the_session_is_gone(self, real_client):
+        client, sessions_root = real_client
+        created = client.post("/api/session/create", json={"session_id": "del-me"})
+        assert created.status_code == 200, created.text
+        assert (sessions_root / "del-me").is_dir()
+
+        resp = client.post("/api/session/delete", json={"session_id": "del-me"})
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["ok"] is True and body["deleted"] is True
+        assert body["session_id"] == "del-me"
+        assert body["detail"] == "deleted"
+        assert body["freed_bytes"] > 0
+        assert not (sessions_root / "del-me").exists()
+        # 删完就查不到：get 404、归档列表不含它、live 列表也不含它。
+        assert (
+            client.get("/api/session/get", params={"session_id": "del-me"}).status_code
+            == 404
+        )
+        assert "del-me" not in {
+            e["id"] for e in client.get("/api/session/archive").json()["sessions"]
+        }
+        assert "del-me" not in {
+            e["id"] for e in client.get("/api/session/list").json()["sessions"]
+        }
+
+        # 再删一次是 404（不是 2xx 幂等）。
+        again = client.post("/api/session/delete", json={"session_id": "del-me"})
+        assert again.status_code == 404
+        assert again.json()["error"] == "not_found"
+
+    def test_memory_backend_session_is_deletable_with_zero_bytes(self, real_client):
+        """非持久后端删得掉：200 / freed 0 / nothing on disk。"""
+        client, _ = real_client
+        created = client.post(
+            "/api/session/create", json={"session_id": "mem-1", "backend": "memory"}
+        )
+        assert created.status_code == 200, created.text
+
+        resp = client.post("/api/session/delete", json={"session_id": "mem-1"})
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["freed_bytes"] == 0
+        assert resp.json()["detail"] == "nothing on disk"
+        assert (
+            client.get("/api/session/get", params={"session_id": "mem-1"}).status_code
+            == 404
+        )
+
+
+# ============================================================
 # 6.8 Session List + Get
 # ============================================================
 
