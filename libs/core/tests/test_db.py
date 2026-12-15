@@ -64,6 +64,8 @@ class TestMigrations:
             "cache_head",
             "audit_user_message",
             "session_catalog",
+            "usage_rollup",
+            "usage_rollup_meta",
         }
         assert {
             "idx_audit_llm_call_ts",

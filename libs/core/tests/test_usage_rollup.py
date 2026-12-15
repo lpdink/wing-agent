@@ -1,0 +1,643 @@
+"""tests/test_usage_rollup.py — 用量卷（``usage_rollup``）：对拍、不变量、幂等、失败回退。
+
+卷是审计流水的**派生投影**：写侧由 ``audit/recorder.py`` 在同一个事务里 upsert，
+读侧 ``MetricsStore`` 换源（``ensure_usage_rollup()`` 为 False 时回退现算）。本文件钉四件事：
+
+- **对拍**（核心）：同一批流水，卷源与现算源（回退路径）在 7 个维度 × 11 个度量的
+  ``totals`` / ``rows`` / ``range`` / ``truncated`` 上逐字段相等。流水显式混入：
+  空会话（NULL ``session_id``）、跨天、同会话多模型多工具、窗口边界日（``since`` 当天 /
+  ``until`` 当天）、**带 ``tool_call_id`` 的定向答复**、**``duration_ms=None`` 的合成
+  工具结果**，以及作用域两态（``session_id`` 单点 / ``tree=true``）。
+- **不变量**：卷的度量和 == 审计行数（卷不多算也不少算）。
+- **幂等**：``ensure_usage_rollup`` 重跑不翻倍（``built=1`` 短路）；卷被清空 / ``force``
+  重建结果逐值相同。
+- **失败回退**：库降级 / 写锁被占 / 卷表缺失 → 返回 False → 端点仍给出**非零**且与现算
+  一致的读数（任何情况下都不返回全零）。
+
+播种一律走生产写入路径（``_support.seed_*`` → ``AuditRecorder.on_event`` 或
+``AuditRecorder.record_user_message``），与 ``test_metrics_store.py`` 同一条纪律。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from wing.audit.recorder import AuditRecorder
+from wing.db import Database, get_database
+from wing.event import ToolCallResultEvent
+from wing.metrics import (
+    MEASURE_FIELDS,
+    MetricsStore,
+    Window,
+    record_session_created,
+    usage_report,
+)
+from wing.metrics import store as store_module
+from wing.metrics.report import GROUP_BY_VALUES
+from wing.metrics.usage_rollup import ensure_usage_rollup
+from wing.telemetry.registry import registry
+
+from _support import local_time, seed_llm_call, seed_tool_call, seed_user_message
+
+TODAY = date.today()
+YESTERDAY = TODAY - timedelta(days=1)
+TWO_DAYS_AGO = TODAY - timedelta(days=2)
+#: 窗口起点：落在边界日上的那行流水用它当 ``since``。
+SINCE_DAY = TODAY - timedelta(days=6)
+
+SINCE = SINCE_DAY.isoformat()
+UNTIL = TODAY.isoformat()
+
+
+def _dump() -> list[tuple[Any, ...]]:
+    """卷的全部行（稳定排序）——「重建结果逐值相同」的比较基准。"""
+    return [
+        tuple(row)
+        for row in get_database().query(
+            "SELECT day, session_id, provider, model, tool_name, llm_calls,"
+            " tool_calls, tool_errors, user_messages, human_messages,"
+            " prompt_tokens, completion_tokens, cached_tokens, llm_time_ms,"
+            " tool_time_ms FROM usage_rollup"
+            " ORDER BY day, session_id, provider, model, tool_name"
+        )
+    ]
+
+
+def _built() -> int | None:
+    rows = get_database().query("SELECT built FROM usage_rollup_meta WHERE id = 1")
+    return rows[0]["built"] if rows else None
+
+
+def _delta(before: dict[str, float], sample: str) -> float:
+    now = {
+        key: float(value)
+        for line in registry.render().splitlines()
+        if not line.startswith("#")
+        for key, value in (line.rsplit(" ", 1),)
+    }
+    return now.get(sample, 0) - before.get(sample, 0)
+
+
+def _samples() -> dict[str, float]:
+    return {
+        key: float(value)
+        for line in registry.render().splitlines()
+        if not line.startswith("#")
+        for key, value in (line.rsplit(" ", 1),)
+    }
+
+
+def _live(monkeypatch: pytest.MonkeyPatch, fn: Any) -> Any:
+    """强制走**现算源**跑一次（把「卷可用吗」钉成 False）。"""
+    with monkeypatch.context() as m:
+        m.setattr(store_module, "ensure_usage_rollup", lambda *a, **k: False)
+        return fn()
+
+
+def _seed_mixed() -> None:
+    """一批覆盖各口径的流水（对拍素材）。
+
+    - 血缘树 ``root-1 → child-1 → grand-1`` + 另一棵树 ``other-1``（作用域两态）；
+    - 跨天：``SINCE`` 边界日 / 前天 / 昨天 / 今天（``until`` 边界日）；
+    - 同会话多模型多 provider、多工具、失败的工具调用；
+    - **空会话**：一条 ``session_id=None`` 的 LLM 调用（进 ``llm_calls`` / token，
+      不进任何会话桶，``sessions`` 也不计）；
+    - **两类不进用量的行**：带 ``tool_call_id`` 的定向 Ask 答复（审计照写、卷不写）、
+      ``duration_ms=None`` 的合成工具结果（审计与卷都不写）；
+    - 窗口外的一行（``until`` 的次日）：窗口过滤必须把它挡掉。
+    """
+    record = AuditRecorder()
+    record_session_created("root-1", workspace="/proj/a", template_name="coder")
+    record_session_created(
+        "child-1",
+        parent_session_id="root-1",
+        workspace="/proj/a",
+        template_name="coder",
+    )
+    record_session_created("grand-1", parent_session_id="child-1", workspace="/proj/b")
+    record_session_created("other-1", workspace="/proj/b")
+
+    # 昨天：root-1 两个模型 + 一个工具，child-1 一个失败工具 + 一条消息
+    seed_llm_call(
+        "root-1",
+        local_time(YESTERDAY, 9),
+        model="m1",
+        provider="p1",
+        prompt=100,
+        completion=10,
+        cached=40,
+        duration_ms=500,
+    )
+    seed_llm_call(
+        "root-1",
+        local_time(YESTERDAY, 10),
+        model="m2",
+        provider="p1",
+        prompt=50,
+        completion=5,
+        cached=0,
+        duration_ms=0,
+    )
+    seed_tool_call("root-1", local_time(YESTERDAY, 11), tool_name="Bash")
+    seed_tool_call(
+        "child-1",
+        local_time(YESTERDAY, 11),
+        tool_name="Edit",
+        success=False,
+        duration_ms=7,
+    )
+    seed_user_message("child-1", local_time(YESTERDAY, 12))
+    # 今天：grand-1 用另一个 provider，other-1 一条 wake 发送方的消息
+    seed_llm_call(
+        "grand-1",
+        local_time(TODAY, 9),
+        model="m1",
+        provider="p2",
+        prompt=10,
+        completion=1,
+        cached=0,
+    )
+    seed_tool_call(
+        "other-1", local_time(TWO_DAYS_AGO, 8), tool_name="Bash", duration_ms=30
+    )
+    record.record_user_message(
+        "other-1",
+        created_at=local_time(TODAY, 10),
+        origin_session_id="sched",
+        sender="wake",
+        tool_call_id=None,
+    )
+    # 边界日：since 当天 23:00 与 until 当天 23:00 各一条；until 次日一条（窗口外）
+    seed_llm_call(
+        "edge-since", local_time(SINCE_DAY, 23), prompt=7, completion=0, cached=0
+    )
+    seed_user_message("edge-until", local_time(TODAY, 23))
+    seed_llm_call("edge-after", local_time(TODAY + timedelta(days=1), 0), prompt=1)
+    # 空会话（NULL session_id）
+    seed_llm_call(None, local_time(TODAY, 8), prompt=3, completion=0, cached=0)
+    # 定向 Ask 答复：审计照写，用量口径不收
+    record.record_user_message(
+        "root-1",
+        created_at=local_time(YESTERDAY, 13),
+        origin_session_id=None,
+        sender="user",
+        tool_call_id="ask-1",
+    )
+    # 合成工具结果（未真实执行）：两张表都不写
+    record.on_event(
+        ToolCallResultEvent(
+            session_id="root-1",
+            request_id="req",
+            tool_name="Bash",
+            tool_args={},
+            tool_call_id="tc-synth",
+            tool_result="interrupted",
+            tool_success=False,
+            tool_media=[],
+            duration_ms=None,
+            created_at=local_time(YESTERDAY, 14),
+        )
+    )
+
+
+#: 对拍的窗口 / 作用域矩阵：缺省窗口、单日边界窗、`since=all`、作用域两态、截断。
+_PARITY_CASES: tuple[dict[str, Any], ...] = (
+    {"since": SINCE, "until": UNTIL},
+    {"since": SINCE, "until": UNTIL, "limit": 2},
+    {"since": SINCE_DAY.isoformat(), "until": SINCE_DAY.isoformat()},
+    {"since": TODAY.isoformat(), "until": TODAY.isoformat()},
+    {"since": "all", "until": UNTIL},
+    {"since": SINCE, "until": UNTIL, "session_id": "root-1"},
+    {"since": SINCE, "until": UNTIL, "session_id": "root-1", "tree": True},
+    {"since": "all", "until": UNTIL, "session_id": "child-1", "tree": True},
+)
+
+
+# ============================================================
+# 对拍：卷源 ≡ 现算源
+# ============================================================
+
+
+class TestParity:
+    @pytest.mark.parametrize("group_by", GROUP_BY_VALUES)
+    def test_both_sources_agree_field_by_field(
+        self, group_by: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """7 个维度 × 8 组窗口/作用域，``totals`` / ``rows`` / ``range`` 逐字段相等。"""
+        _seed_mixed()
+
+        for case in _PARITY_CASES:
+            rollup = usage_report(group_by=group_by, **case)
+            live = _live(
+                monkeypatch, lambda c=case: usage_report(group_by=group_by, **c)
+            )
+            assert rollup == live, (group_by, case)
+
+    def test_store_level_reads_agree(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """``MetricsStore`` 的六个读方法（含 ``earliest_day``）两源逐值相同。"""
+        _seed_mixed()
+        window = Window(since=SINCE_DAY, until=TODAY)
+        rollup_store = MetricsStore()
+        built = rollup_store.earliest_day()
+
+        def _reads() -> dict[str, Any]:
+            store = MetricsStore()
+            return {
+                "totals": store.totals(window),
+                "by_day": store.by_day(window),
+                "by_session": store.by_session(window),
+                "by_model": store.by_model(window),
+                "by_tool": store.by_tool(window),
+                "earliest_day": store.earliest_day(),
+            }
+
+        rolled = _reads()
+        lived = _live(monkeypatch, _reads)
+
+        assert rolled == lived
+        assert rolled["earliest_day"] == built == SINCE_DAY.isoformat()
+
+    def test_empty_session_rows_are_counted_but_never_bucketed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``session_id=NULL`` 的调用：进 ``llm_calls`` / token，不进 ``sessions`` 与行。"""
+        seed_llm_call(None, local_time(TODAY, 8), prompt=3, completion=0, cached=0)
+        seed_llm_call("s1", local_time(TODAY, 9), prompt=1, completion=0, cached=0)
+
+        assert ensure_usage_rollup()
+        rows = get_database().query(
+            "SELECT session_id FROM usage_rollup ORDER BY session_id"
+        )
+        assert [row["session_id"] for row in rows] == ["", "s1"]
+
+        rollup = usage_report(since=UNTIL, until=UNTIL, group_by="session")
+        live = _live(
+            monkeypatch,
+            lambda: usage_report(since=UNTIL, until=UNTIL, group_by="session"),
+        )
+        assert rollup == live
+        assert rollup["totals"]["llm_calls"] == 2
+        assert rollup["totals"]["sessions"] == 1
+        assert [row["key"] for row in rollup["rows"]] == ["s1"]
+
+
+# ============================================================
+# 不变量与格子形状
+# ============================================================
+
+
+class TestInvariants:
+    def test_measure_sums_equal_audit_row_counts(self) -> None:
+        """卷的度量和 == 审计行数（含 token / 耗时与两类不进用量的行）。"""
+        _seed_mixed()
+        assert ensure_usage_rollup() is True
+        assert _built() == 1
+
+        db = get_database()
+        rollup = db.query(
+            "SELECT SUM(llm_calls) AS llm_calls, SUM(tool_calls) AS tool_calls,"
+            " SUM(tool_errors) AS tool_errors, SUM(user_messages) AS user_messages,"
+            " SUM(human_messages) AS human_messages,"
+            " SUM(prompt_tokens) AS prompt_tokens,"
+            " SUM(completion_tokens) AS completion_tokens,"
+            " SUM(cached_tokens) AS cached_tokens,"
+            " SUM(llm_time_ms) AS llm_time_ms,"
+            " SUM(tool_time_ms) AS tool_time_ms FROM usage_rollup"
+        )[0]
+        audit = db.query(
+            "SELECT (SELECT COUNT(*) FROM audit_llm_call) AS llm_calls,"
+            " (SELECT COUNT(*) FROM audit_tool_call) AS tool_calls,"
+            " (SELECT COUNT(*) FROM audit_tool_call WHERE success = 0)"
+            "   AS tool_errors,"
+            " (SELECT COUNT(*) FROM audit_user_message"
+            "   WHERE tool_call_id IS NULL) AS user_messages,"
+            " (SELECT COUNT(*) FROM audit_user_message"
+            "   WHERE tool_call_id IS NULL AND sender_kind = 'user')"
+            "   AS human_messages,"
+            " (SELECT SUM(prompt_tokens) FROM audit_llm_call) AS prompt_tokens,"
+            " (SELECT SUM(completion_tokens) FROM audit_llm_call)"
+            "   AS completion_tokens,"
+            " (SELECT SUM(cached_tokens) FROM audit_llm_call) AS cached_tokens,"
+            " (SELECT SUM(COALESCE(duration_ms, 0)) FROM audit_llm_call)"
+            "   AS llm_time_ms,"
+            " (SELECT SUM(COALESCE(duration_ms, 0)) FROM audit_tool_call)"
+            "   AS tool_time_ms"
+        )[0]
+
+        for name in MEASURE_FIELDS:
+            if name == "sessions":
+                continue
+            assert rollup[name] == audit[name], name
+        # 定向答复行没被算进用户消息（两条 tool_call_id 非 NULL 的行在审计里）
+        assert (
+            db.query(
+                "SELECT COUNT(*) AS n FROM audit_user_message"
+                " WHERE tool_call_id IS NOT NULL"
+            )[0]["n"]
+            == 1
+        )
+        assert rollup["user_messages"] == audit["user_messages"]
+
+    def test_cells_are_one_row_per_day_session_model_or_tool(self) -> None:
+        """格子的键：LLM 格 ``tool_name=''``、工具格 ``provider=model=''``、消息格全空。"""
+        _seed_mixed()
+        assert ensure_usage_rollup() is True
+
+        rows = get_database().query(
+            "SELECT * FROM usage_rollup WHERE day = ? AND session_id = 'root-1'"
+            " ORDER BY provider, model, tool_name",
+            (YESTERDAY.isoformat(),),
+        )
+        cells = {(row["provider"], row["model"], row["tool_name"]): row for row in rows}
+        assert set(cells) == {("p1", "m1", ""), ("p1", "m2", ""), ("", "", "Bash")}
+
+        llm = cells[("p1", "m1", "")]
+        assert (llm["llm_calls"], llm["prompt_tokens"], llm["completion_tokens"]) == (
+            1,
+            100,
+            10,
+        )
+        assert (llm["cached_tokens"], llm["llm_time_ms"]) == (40, 500)
+        assert llm["tool_calls"] == llm["user_messages"] == 0
+
+        tool = cells[("", "", "Bash")]
+        assert (tool["tool_calls"], tool["tool_errors"], tool["tool_time_ms"]) == (
+            1,
+            0,
+            30,
+        )
+        assert tool["llm_calls"] == 0
+
+        # 同一个格子的多次事实累加成一行（root-1 昨天两次 Bash 才有第二行；这里用
+        # 直接再写一条同格事件验证累加）
+        seed_llm_call(
+            "root-1",
+            local_time(YESTERDAY, 15),
+            model="m1",
+            provider="p1",
+            prompt=5,
+            completion=1,
+            cached=0,
+        )
+        rows = get_database().query(
+            "SELECT * FROM usage_rollup WHERE day = ? AND session_id = 'root-1'"
+            " AND provider = 'p1' AND model = 'm1' AND tool_name = ''",
+            (YESTERDAY.isoformat(),),
+        )
+        assert len(rows) == 1
+        assert rows[0]["llm_calls"] == 2
+        assert rows[0]["prompt_tokens"] == 105
+
+    def test_gated_rows_do_not_touch_the_rollup(self) -> None:
+        """定向答复（``tool_call_id``）与合成工具结果（``duration_ms=None``）不进卷。"""
+        seed_llm_call("s1", local_time(TODAY, 9), prompt=10, completion=1, cached=0)
+        assert ensure_usage_rollup() is True
+        before = _dump()
+
+        AuditRecorder().record_user_message(
+            "s1",
+            created_at=local_time(TODAY, 10),
+            origin_session_id=None,
+            sender="user",
+            tool_call_id="ask-1",
+        )
+        AuditRecorder().on_event(
+            ToolCallResultEvent(
+                session_id="s1",
+                request_id="req",
+                tool_name="Bash",
+                tool_args={},
+                tool_call_id="tc-synth",
+                tool_result="interrupted",
+                tool_success=False,
+                tool_media=[],
+                duration_ms=None,
+                created_at=local_time(TODAY, 11),
+            )
+        )
+
+        assert _dump() == before
+        totals = usage_report(since=UNTIL, until=UNTIL, group_by="day")["totals"]
+        assert totals["user_messages"] == 0
+        assert totals["human_messages"] == 0
+        assert totals["tool_calls"] == 0
+        assert totals["llm_calls"] == 1
+
+
+# ============================================================
+# 幂等与重建
+# ============================================================
+
+
+class TestBuild:
+    def test_second_call_short_circuits(self) -> None:
+        """``built=1`` 时再调只有一条 meta 读，卷一行不动。"""
+        _seed_mixed()
+        assert ensure_usage_rollup() is True
+        before = _dump()
+
+        assert ensure_usage_rollup() is True
+        assert ensure_usage_rollup() is True
+        assert _dump() == before
+
+    def test_force_rebuild_gives_the_same_rows(self) -> None:
+        """``force=True`` 先清空再回填，结果逐值相同（不翻倍）。"""
+        _seed_mixed()
+        assert ensure_usage_rollup() is True
+        before = _dump()
+
+        assert ensure_usage_rollup(force=True) is True
+
+        assert _dump() == before
+
+    def test_clearing_the_rollup_rebuilds_to_the_same_rows(self) -> None:
+        """卷被清空（+ 标记重置）后重建：与清空前逐值相同。"""
+        _seed_mixed()
+        assert ensure_usage_rollup() is True
+        before = _dump()
+
+        db = get_database()
+        assert db.execute("DELETE FROM usage_rollup")
+        assert db.execute("DELETE FROM usage_rollup_meta")
+        assert _built() is None
+
+        assert ensure_usage_rollup() is True
+        assert _dump() == before
+
+    def test_a_later_write_lands_in_the_already_built_rollup(self) -> None:
+        """卷建好之后的新事件仍走写侧 upsert（不再触发重建）。"""
+        seed_llm_call("s1", local_time(TODAY, 9), prompt=10, completion=1, cached=0)
+        assert ensure_usage_rollup() is True
+
+        seed_llm_call("s2", local_time(TODAY, 10), prompt=20, completion=2, cached=0)
+
+        totals = usage_report(since=UNTIL, until=UNTIL, group_by="day")["totals"]
+        assert totals["llm_calls"] == 2
+        assert totals["prompt_tokens"] == 30
+        assert totals["sessions"] == 2
+
+
+# ============================================================
+# 失败路径：必须回退现算，不许静默全零
+# ============================================================
+
+
+class TestFallback:
+    def test_blocked_write_lock_falls_back_to_live_readings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """另一个连接攥着写锁 → 建不起来（``txn.live=False``）→ 读侧仍给出非零读数。
+
+        并且它 == 现算源的结果（回退路径就是「数字仍然正确，只是慢」）。
+        """
+        _seed_mixed()
+        monkeypatch.setattr("wing.metrics.usage_rollup.DIAGNOSTIC_BUSY_TIMEOUT_MS", 50)
+        db = get_database()
+        before = _samples()
+
+        blocker = sqlite3.connect(db.path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            assert ensure_usage_rollup() is False
+            report = usage_report(since=SINCE, until=UNTIL, group_by="day")
+            assert _built() is None, "半份事务不该留下 built=1"
+        finally:
+            blocker.execute("COMMIT")
+            blocker.close()
+
+        assert report["totals"]["llm_calls"] > 0
+        assert report["totals"]["prompt_tokens"] > 0
+        # 失败可见：每一次「想建没建成」都要留计数（读侧这时会回退现算）
+        assert (
+            _delta(
+                before,
+                'wing_errors_total{component="db",kind="usage_rollup_build_failed"}',
+            )
+            >= 1
+        )
+        live = _live(
+            monkeypatch, lambda: usage_report(since=SINCE, until=UNTIL, group_by="day")
+        )
+        assert report == live
+
+    def test_missing_rollup_tables_fall_back_to_live_readings(self) -> None:
+        """卷表还不存在（迁移没跑成）：``_built`` 当作没建，最后走回退——不是 500。"""
+        _seed_mixed()
+        db = get_database()
+        assert db.execute("DROP TABLE usage_rollup")
+        assert db.execute("DROP TABLE usage_rollup_meta")
+
+        assert ensure_usage_rollup() is False
+        report = usage_report(since=SINCE, until=UNTIL, group_by="day")
+
+        assert report["totals"]["llm_calls"] > 0
+        assert len(report["rows"]) == 7
+
+    def test_degraded_database_builds_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """库打不开（``ready=False``）：``ensure_usage_rollup`` 返回 False，不抛。"""
+        blocked = tmp_path / "wing.db"
+        blocked.mkdir()
+        degraded = Database(blocked)
+        assert not degraded.ready
+
+        assert ensure_usage_rollup(degraded) is False
+        assert ensure_usage_rollup(degraded, force=True) is False
+
+
+# ============================================================
+# 写侧事务性：审计行与卷格要么都在、要么都不在
+# ============================================================
+
+
+class TestWriteTransaction:
+    def test_audit_row_and_rollup_cell_are_one_transaction(self) -> None:
+        """卷格写不进去 → 审计行也不落（回滚）；修好之后一条事件两处都到。"""
+        db = get_database()
+        assert db.execute("DROP TABLE usage_rollup")
+
+        seed_llm_call("s1", local_time(TODAY, 9), prompt=10, completion=1, cached=0)
+
+        assert db.query("SELECT * FROM audit_llm_call") == []
+
+        # 表回来了（等价于重新迁移）：下一条事件两处都写
+        assert db.execute(
+            "CREATE TABLE usage_rollup ("
+            " day TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',"
+            " provider TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',"
+            " tool_name TEXT NOT NULL DEFAULT '',"
+            " llm_calls INTEGER NOT NULL DEFAULT 0,"
+            " tool_calls INTEGER NOT NULL DEFAULT 0,"
+            " tool_errors INTEGER NOT NULL DEFAULT 0,"
+            " user_messages INTEGER NOT NULL DEFAULT 0,"
+            " human_messages INTEGER NOT NULL DEFAULT 0,"
+            " prompt_tokens INTEGER NOT NULL DEFAULT 0,"
+            " completion_tokens INTEGER NOT NULL DEFAULT 0,"
+            " cached_tokens INTEGER NOT NULL DEFAULT 0,"
+            " llm_time_ms INTEGER NOT NULL DEFAULT 0,"
+            " tool_time_ms INTEGER NOT NULL DEFAULT 0,"
+            " PRIMARY KEY (day, session_id, provider, model, tool_name)"
+            ") WITHOUT ROWID"
+        )
+        seed_llm_call("s1", local_time(TODAY, 10), prompt=10, completion=1, cached=0)
+
+        assert len(db.query("SELECT * FROM audit_llm_call")) == 1
+        assert _dump() == [
+            (
+                TODAY.isoformat(),
+                "s1",
+                "default",
+                "gpt-4",
+                "",
+                1,
+                0,
+                0,
+                0,
+                0,
+                10,
+                1,
+                0,
+                500,
+                0,
+            )
+        ]
+
+    def test_degraded_database_drops_the_event_without_raising(
+        self, tmp_path: Path
+    ) -> None:
+        """库降级：整笔 no-op（审计行也不写）——与今天 ``execute()`` 返 False 同口径。"""
+        blocked = tmp_path / "wing.db"
+        blocked.mkdir()
+        degraded = Database(blocked)
+        recorder = AuditRecorder(degraded)
+
+        seed_recorder = recorder
+        seed_recorder.record_user_message(
+            "s1",
+            created_at=local_time(TODAY, 9),
+            origin_session_id=None,
+            sender="user",
+        )
+        seed_recorder.on_event(
+            ToolCallResultEvent(
+                session_id="s1",
+                request_id="req",
+                tool_name="Bash",
+                tool_args={},
+                tool_call_id="tc",
+                tool_result="ok",
+                tool_success=True,
+                tool_media=[],
+                duration_ms=5,
+                created_at=local_time(TODAY, 9),
+            )
+        )
+
+        assert degraded.query("SELECT * FROM audit_user_message") == []
+        assert degraded.query("SELECT * FROM audit_tool_call") == []
