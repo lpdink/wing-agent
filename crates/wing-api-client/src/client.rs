@@ -1126,6 +1126,56 @@ mod tests {
         assert_eq!(requests[4].client_id.as_deref(), Some("fixture-client"));
     }
 
+    /// `GET /api/session/status` 的线形状：路径 / 查询串 / 认证头 + 解码。
+    ///
+    /// 这是 `wing wait` 每秒打一次的端点。路径或查询串写错时网关回 404，而 wait
+    /// 的轮询把 `Err` 当"会话不在内存"跳过——所以参数拼错在生产里是**静默空转**
+    /// （e2e 的端点计数器只能证明"打的是哪个路径"，打对了查询串证明不了）。
+    #[tokio::test]
+    async fn get_session_status_asks_the_light_endpoint_and_decodes_it() {
+        const BODY: &str = r#"{"session_id":"20260102-030405-a1b2c3d4","status":"idle","last_turn_end":"2026-01-02T05:06:07.123456","last_turn_subtype":"error_during_execution"}"#;
+        let stub = MockGateway::start(vec![("/api/session/status", 200, BODY)]).await;
+        let client = GatewayClient::new(stub.url.clone(), Some("fixture-key")).unwrap();
+
+        let status = client
+            .get_session_status("20260102-030405-a1b2c3d4")
+            .await
+            .unwrap();
+        assert_eq!(status.session_id, "20260102-030405-a1b2c3d4");
+        assert_eq!(status.status, "idle");
+        assert_eq!(
+            status.last_turn_end.as_deref(),
+            Some("2026-01-02T05:06:07.123456")
+        );
+        assert_eq!(
+            status.last_turn_subtype.as_deref(),
+            Some("error_during_execution")
+        );
+
+        let requests = stub.recorded();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].path,
+            "/api/session/status?session_id=20260102-030405-a1b2c3d4"
+        );
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer fixture-key")
+        );
+    }
+
+    /// 端点不存在（旧网关）与会话不在内存都是 404：原样交回 `is_not_found()`，
+    /// 调用方据此**快速失败**（不是把它当空状态继续轮询）。
+    #[tokio::test]
+    async fn get_session_status_surfaces_a_404_as_not_found() {
+        // 未声明任何路由 → 全部 404（假网关的兜底）。
+        let stub = MockGateway::start(vec![]).await;
+        let client = GatewayClient::new(stub.url.clone(), None).unwrap();
+        let error = client.get_session_status("ghost").await.unwrap_err();
+        assert!(error.is_not_found(), "{error}");
+    }
+
     fn find_head_end(buf: &[u8]) -> Option<usize> {
         buf.windows(4).position(|window| window == b"\r\n\r\n")
     }
