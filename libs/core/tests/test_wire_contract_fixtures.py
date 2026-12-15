@@ -23,13 +23,15 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``_flush`` 的分批 / ``sub.visible`` 过滤 / archive 脏标记消费等**合并语义**由
 ``test_gateway_session_list.py`` 覆盖，不在本门禁内。
 
-三份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
+四份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
 ``aside_response_wire.json``（``POST /api/session/aside`` 的 200 响应体，**每个字段都
 是非默认值**——那个镜像除 ``request_id`` 外全带 ``#[serde(default)]``，全默认样本挡不住
-"Python 改名 → Rust 静默回默认"）、``wire_events.jsonl``（WS 事件帧，含旁路四型）。
+"Python 改名 → Rust 静默回默认"）、``session_status_wire.json``（``GET
+/api/session/status`` 的 200 响应体，4 个字段全非默认值——同一个道理，那是 ``wing
+wait`` 1 Hz 轮询的解码目标）、``wire_events.jsonl``（WS 事件帧，含旁路四型）。
 
-消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应）与
-``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
+消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
+状态响应）与 ``crates/wing/tests/wire_contract.rs``（WS 事件面，TUI 真实解码路径）。
 重新生成：``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
 
 确定性：时间 / uuid / request_id 全用固定字面量；宿主时区钉 UTC——
@@ -82,6 +84,8 @@ _CREATED = datetime(2026, 1, 2, 3, 4, 5, 123456)
 _CREATED_ISO = "2026-01-02T03:04:05.123456"
 _INTERACTED_ISO = "2026-01-02T04:05:06.789012"
 _TAGGED_ISO = "2026-01-02T04:00:00.000001"
+#: 最近一次**收口**轮次的结束时刻（`last_turn_end`；与 created_at 不同值，同口径）。
+_TURN_END_ISO = "2026-01-02T05:06:07.123456"
 _SESSION = "20260102-030405-a1b2c3d4"
 _LEGACY_SESSION = "20251231-235959-ffffffff"
 _REQUEST = "req-contract-0001"
@@ -93,6 +97,9 @@ ASIDE_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/aside_response_wire.json"
 )
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
+STATUS_FIXTURE = (
+    REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_status_wire.json"
+)
 
 
 @contextmanager
@@ -371,6 +378,37 @@ def aside_response_payload() -> dict[str, str]:
     }
 
 
+def session_status_payload() -> dict[str, str]:
+    """`GET /api/session/status` 的 200 响应体（真实路由 + 真实 `response_model`）。
+
+    数据源替身只给 `require_session` 要查的那**一个**会话对象（4 个属性）——
+    路由自己不做任何投影，所以响应形状就是 `SessionStatusResponse` 的序列化。
+
+    **每个字段都取非默认值**：Rust 镜像里 `status` / `last_turn_*` 三个字段都带
+    `#[serde(default)]`，Python 侧改名 / 改类型会让它们静默落回缺省值（`""` / `None`）
+    而测试全绿——一个全默认值的样本挡不住这件事。`last_turn_end` 用 naive 本地 ISO
+    字面量（仓库 wire 口径，与 `created_at` / `last_interaction` 同款），全 ASCII。
+    """
+    session = SimpleNamespace(
+        session_id=_SESSION,
+        status="idle",
+        last_turn_end=_TURN_END_ISO,
+        last_turn_subtype="error_during_execution",
+    )
+
+    def get_session(session_id: str) -> SimpleNamespace:
+        assert session_id == _SESSION, session_id
+        return session
+
+    server = SimpleNamespace(runtime=SimpleNamespace(get_session=get_session))
+    app = FastAPI()
+    app.state.server = server
+    app.include_router(session_router)
+    resp = TestClient(app).get("/api/session/status", params={"session_id": _SESSION})
+    assert resp.status_code == 200, resp.text
+    return {"status_response": resp.content.decode()}
+
+
 def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
@@ -391,6 +429,7 @@ def test_fixtures_match_real_serialization() -> None:
     expected = {
         API_FIXTURE: _render(session_list_payloads()),
         ASIDE_FIXTURE: _render(aside_response_payload()),
+        STATUS_FIXTURE: _render(session_status_payload()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
     }
     for path, content in expected.items():
@@ -424,6 +463,26 @@ def test_list_rows_carry_non_null_naive_created_at() -> None:
     assert active["last_interaction"] == _INTERACTED_ISO
     assert active["last_turn_end"] == _INTERACTED_ISO
     assert active["tag_meta"]["pin"]["added_at"] == _TAGGED_ISO
+
+
+def test_session_status_wire_shape_is_the_four_light_fields() -> None:
+    """轻量端点的 wire 形状：**恰好** 4 个键 + `last_turn_*` 非 null + naive ISO。
+
+    键集断言是「轻量」这件事本身的门禁：谁把 `system_prompt` / `context_stats`
+    之类的快照字段加回来，`/api/session/info` 那 130 s 的账就跟着回来了。
+    """
+    body = json.loads(session_status_payload()["status_response"])
+    assert set(body) == {
+        "session_id",
+        "status",
+        "last_turn_end",
+        "last_turn_subtype",
+    }, sorted(body)
+    assert body["session_id"] == _SESSION
+    assert body["status"] == "idle"
+    assert body["last_turn_subtype"] == "error_during_execution"
+    assert body["last_turn_end"] == _TURN_END_ISO
+    _assert_naive(body["last_turn_end"], "SessionStatusResponse.last_turn_end")
 
 
 def test_aside_frames_match_the_frozen_wire_shape() -> None:
@@ -567,7 +626,9 @@ if __name__ == "__main__":
     with _utc_wire_clock():
         API_FIXTURE.write_text(_render(session_list_payloads()))
         ASIDE_FIXTURE.write_text(_render(aside_response_payload()))
+        STATUS_FIXTURE.write_text(_render(session_status_payload()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
     print(f"wrote {API_FIXTURE}")
     print(f"wrote {ASIDE_FIXTURE}")
+    print(f"wrote {STATUS_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")

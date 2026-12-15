@@ -470,6 +470,45 @@ class SessionInfoResponse(AgentConfigurationInfo):
     )
 
 
+class SessionStatusResponse(BaseModel):
+    """GET /api/session/status 响应——session 运行状态（**轻量**，4 个字段）。
+
+    给「只要状态」的状态轮询用（``wing wait`` 的 1 Hz 安全网只问这一个问题）：
+    ``/api/session/info`` 每次都要重建 45 字段的完整快照（含 ``system_prompt`` /
+    ``skills_info`` / ``context_stats``，8 KB 量级），轮询方一个都用不上。本响应
+    只回答「这个会话还在不在跑、上一次收口是什么结局」——字段与
+    ``SessionInfoResponse`` 同源同口径，只是不做投影。
+
+    要完整快照（模型 / 上下文 / skills / usage）继续打 ``/api/session/info``；
+    存在性语义也完全一致（同一个 ``require_session``：不在内存 → 404，归档 →
+    404 + ``session_archived``）。
+    """
+
+    session_id: str = Field(description="session ID")
+    status: str = Field(
+        default="idle",
+        description=(
+            "运行时状态: idle|working|waiting（`agent.status` 的三值；本端点走 "
+            "require_session，不在内存的会话是 404——列表投影对不在内存会话写的 "
+            "inactive 不会出现在这里）"
+        ),
+    )
+    last_turn_end: str | None = Field(
+        default=None,
+        description=(
+            "最近一次收口轮次的结束时刻（本地 naive ISO，与 last_interaction "
+            "同口径）；还没有收口过（含中断收场——中断不发 turn_result）为 None"
+        ),
+    )
+    last_turn_subtype: str | None = Field(
+        default=None,
+        description=(
+            "该轮 turn_result 的 subtype: success|error_during_execution|"
+            "error_max_turns（逐字透传；与 last_turn_end 同生同灭）"
+        ),
+    )
+
+
 class CompactResponse(BaseModel):
     """POST /api/session/compact 响应。"""
 

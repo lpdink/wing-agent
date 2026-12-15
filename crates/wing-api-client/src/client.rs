@@ -439,6 +439,21 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
+    /// 获取 session 的运行状态（轻量：4 个字段，给 1 Hz 状态轮询用）。
+    ///
+    /// 与 [`Self::get_session_info`] 同一套存在性语义（不在内存 → 404，归档 →
+    /// 404 + `session_archived`），只是不重建完整快照。
+    pub async fn get_session_status(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionStatusResponse, ApiClientError> {
+        let request = self
+            .http
+            .get(format!("{}{}", self.base_url, "/api/session/status"))
+            .query(&[("session_id", session_id)]);
+        Self::send_json(request).await
+    }
+
     /// 获取 session 的可回退/分叉消息节点列表。
     pub async fn get_branches(&self, session_id: &str) -> Result<BranchesResponse, ApiClientError> {
         let request = self

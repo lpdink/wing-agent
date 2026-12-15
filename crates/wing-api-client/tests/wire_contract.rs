@@ -15,9 +15,13 @@
 //! keys, so a hand-picked field subset would stay green while the mirror misses a
 //! field Python sends (e.g. `last_turn_end`); the round-trip turns any
 //! missing / extra / renamed / retyped field into a red test.
+//!
+//! `GET /api/session/status` is covered the same way: it is what `wing wait`'s
+//! 1 Hz polling decodes, and a mirror that silently falls back to a default
+//! (`status` → `""`) would spin until `--timeout`.
 
 use wing_api_client::models::{
-    AsideRequest, AsideResponse, SessionListResponse, SessionListSnapshot,
+    AsideRequest, AsideResponse, SessionListResponse, SessionListSnapshot, SessionStatusResponse,
 };
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
@@ -25,9 +29,15 @@ const WIRE: &str = include_str!("fixtures/session_list_wire.json");
 /// `POST /api/session/aside` 的真实 200 响应体（同一个生成器，同一份 freshness 门禁）。
 const ASIDE_WIRE: &str = include_str!("fixtures/aside_response_wire.json");
 
+/// `GET /api/session/status` 的真实 200 响应体：`wing wait` 1 Hz 轮询解码的那一份
+/// （同一个生成器，同一份 freshness 门禁）。
+const STATUS_WIRE: &str = include_str!("fixtures/session_status_wire.json");
+
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
 const ACTIVE_ID: &str = "20260102-030405-a1b2c3d4";
+/// The naive local ISO the fixture stamps on the last closed turn (`last_turn_end`).
+const STATUS_TURN_END_NAIVE: &str = "2026-01-02T05:06:07.123456";
 const LEGACY_ID: &str = "20251231-235959-ffffffff";
 
 fn fixture() -> serde_json::Value {
@@ -101,6 +111,37 @@ fn session_list_snapshot_decodes_real_gateway_rows() {
         .unwrap();
     // No interaction / creation record: the gateway falls back to the id prefix.
     assert_eq!(legacy.sort_time, 1_767_225_599.0);
+}
+
+// ── `GET /api/session/status` ─────────────────────────────────────────────
+
+fn status_payload() -> String {
+    let fixture: serde_json::Value = serde_json::from_str(STATUS_WIRE).unwrap();
+    fixture["status_response"].as_str().unwrap().to_string()
+}
+
+/// `SessionStatusResponse` 整值 round-trip（lightweight status probe）。
+///
+/// 三个字段都带 `#[serde(default)]`：Python 侧改名 / 改类型会让它们**静默**落回缺省值
+/// （`status` 变空串 → `wing wait` 永远读不到 `idle`，空转到 `--timeout`），Rust 侧
+/// 仍然全绿。所以既要逐字段断言非默认值，也要整值 round-trip 钉住键集。
+#[test]
+fn session_status_response_round_trips_the_real_gateway_body() {
+    let raw = status_payload();
+    let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let resp: SessionStatusResponse = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("the mirror must decode the gateway body: {e}"));
+
+    assert_eq!(resp.session_id, ACTIVE_ID);
+    assert_eq!(resp.status, "idle");
+    assert_eq!(resp.last_turn_end.as_deref(), Some(STATUS_TURN_END_NAIVE));
+    assert_eq!(
+        resp.last_turn_subtype.as_deref(),
+        Some("error_during_execution")
+    );
+
+    // 键集也是契约：响应只有 4 个字段（轻量是它存在的理由），多一个少一个都要红。
+    assert_eq!(wire(&resp), original, "the mirror must round-trip the body");
 }
 
 // ── `POST /api/session/aside` ─────────────────────────────────────────────
