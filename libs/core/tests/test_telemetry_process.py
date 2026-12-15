@@ -119,7 +119,7 @@ def test_error_vocabulary_filters_unknown_pairs(monkeypatch, caplog):
         ),
         "worker": ("undead", "died", "turn_crash"),
         "store": ("write_uncertain", "sealed_drop", "aux_corrupt"),
-        "db": ("degraded", "busy", "write_failed"),
+        "db": ("degraded", "busy", "write_failed", "reclaim_failed"),
         "wake": ("write_lost", "dispatch_failed"),
         "ws": ("invalid_frame", "frame_oversized"),
     }
