@@ -9,20 +9,26 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import sys
+import time
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 from _support import wait_until_async
+from wing.config import get_wing_home
 from wing.schema import ToolError
 from wing.event import ASK_CANCEL_TOKEN, UNANSWERED_ANSWER
 from wing.tools.builtin.bash import (
     FEEDBACK_TIMEOUT,
-    _drain_pipes,
+    _Capture,
     _format_result,
     _format_timeout_result,
+    _join,
     _parse_feedback,
+    _pump,
     execute_shell,
 )
 
@@ -283,28 +289,140 @@ class TestExecuteCommand:
         assert ctx.hooks == {}
 
 
-# ── 结果格式化 / 管道排空 ─────────────────────────────────────
+# ── 结果格式化 / 输出收集 ─────────────────────────────────────
 
 
 class TestFormatting:
     async def test_result_without_output_is_exit_code_only(self):
-        assert _format_result(0, b"", b"", 2) == "[exit code: 0 | 2s]"
+        assert _format_result(0, "", "", 2) == "[exit code: 0 | 2s]"
 
     async def test_result_with_stderr_only(self):
-        assert _format_result(1, b"", b"bad", 1) == (
-            "[exit code: 1 | 1s]\n[stderr] bad"
-        )
+        assert _format_result(1, "", "bad", 1) == "[exit code: 1 | 1s]\n[stderr] bad"
 
     async def test_timeout_result_without_partial_output(self):
-        assert _format_timeout_result(b"", b"", 5) == (
+        assert _format_timeout_result("", "", 5) == (
             "[exit code: -1]\nError: Command timed out after 5s"
         )
 
     async def test_timeout_result_includes_both_streams(self):
-        out = _format_timeout_result(b"out", b"err", 5)
+        out = _format_timeout_result("out", "err", 5)
 
         assert "--- partial stdout ---\nout" in out
         assert "--- partial stderr ---\nerr" in out
+
+
+#: 落盘路径在标记里的那段话（`common/truncate.SpillWriter.note()`）。
+_SPILL_RE = re.compile(r"full result saved to: (?P<path>\S*wing_truncated_\S+?\.txt)")
+
+
+def _capture(max_chars: int = 100, keep_chars: int = 10, **kwargs) -> _Capture:
+    """收集器替身：落盘目录用当前 `WING_HOME`（每测试一枚临时目录）。"""
+    return _Capture(
+        max_chars=max_chars,
+        keep_chars=keep_chars,
+        tmp_dir=get_wing_home() / "tmp",
+        **kwargs,
+    )
+
+
+def _spill_path(text: str) -> Path:
+    match = _SPILL_RE.search(text)
+    assert match is not None, text
+    return Path(match.group("path"))
+
+
+class TestCapture:
+    """有界收集器：未超限逐字等价、超限头尾 + 落盘、落盘再封顶。"""
+
+    async def test_under_limit_text_is_the_raw_output(self):
+        """未超限 → 原文（与今天的 `bytes.decode` 路径逐字相同）。"""
+        capture = _capture()
+        capture.feed(b"hello ")
+        capture.feed("wörld".encode())
+        capture.eof()
+
+        assert capture.text() == "hello wörld"
+
+    async def test_incremental_decode_matches_one_shot_decode(self):
+        """多字节字符被 chunk 切断也不能散架（字符口径，不是字节口径）。"""
+        payload = "aé漢🙂" * 3
+        capture = _capture(max_chars=1000)
+
+        raw = payload.encode()
+        for index in range(len(raw)):
+            capture.feed(raw[index : index + 1])
+        capture.eof()
+
+        assert capture.text() == payload
+
+    async def test_truncated_utf8_tail_matches_bytes_decode(self):
+        """流尾半截字符按 `replace` 补 U+FFFD——与今天的解码口径差一个字都不行。"""
+        capture = _capture(max_chars=1000)
+        capture.feed(b"ok\xe6")
+        capture.eof()
+
+        assert capture.text() == b"ok\xe6".decode("utf-8", errors="replace")
+
+    async def test_at_exact_max_length_is_not_truncated(self):
+        """阈值口径与 `_maybe_truncate` 共用：`len(result) <= max_length` 不截断。"""
+        capture = _capture(max_chars=8, keep_chars=3)
+        capture.feed(b"12345678")
+        capture.eof()
+
+        assert capture.text() == "12345678"
+
+    async def test_over_limit_keeps_head_and_tail_and_spills_the_whole_stream(self):
+        payload = "HEAD" + "x" * 500 + "TAIL"
+        capture = _capture(max_chars=100, keep_chars=5)
+
+        capture.feed(payload.encode())
+        capture.eof()
+
+        text = capture.text()
+        saved = _spill_path(text)
+        assert text == (
+            f"HEADx\n... [truncated, original length: 508 chars, "
+            f"full result saved to: {saved}. Use Read tool to view it.]\nxTAIL"
+        )
+        # 落盘文件是这一条流的**完整**原文（标记与头尾只对模型可见的字符串生效）。
+        assert saved.read_text(encoding="utf-8") == payload
+        assert saved.parent == get_wing_home() / "tmp"
+        assert saved.name.startswith("wing_truncated_")
+
+    async def test_over_limit_only_keeps_keep_chars_in_memory(self):
+        """内存里只留头尾各 keep_chars 个字符：灌 8 MB 也不涨。"""
+        capture = _capture(max_chars=64, keep_chars=7)
+
+        for _ in range(128):
+            capture.feed(b"a" * 65536)
+        capture.eof()
+
+        assert len(capture._head) == len(capture._tail) == 7
+        text = capture.text()
+        assert "original length: 8388608 chars" in text
+        assert len(text) < 400
+
+    async def test_spill_is_capped_and_counting_continues(self):
+        """落盘封顶：越过上限后只计数不写盘，标记里说明到了上限。"""
+        capture = _capture(max_chars=10, keep_chars=4, spill_cap_bytes=32)
+
+        capture.feed(b"a" * 1000)
+        capture.eof()
+
+        text = capture.text()
+        saved = _spill_path(text)
+        assert saved.read_bytes() == b"a" * 32
+        assert "capped at the 32 bytes spill cap" in text
+        assert "original length: 1000 chars" in text
+
+    async def test_zero_keep_chars_still_truncates(self):
+        capture = _capture(max_chars=10, keep_chars=0)
+        capture.feed(b"abcdefghijklmno")
+        capture.eof()
+
+        text = capture.text()
+        assert "original length: 15 chars" in text
+        assert "abc" not in text and "no\n" not in text
 
 
 class _FakeStream:
@@ -312,59 +430,150 @@ class _FakeStream:
         self._chunks = list(chunks)
         self._error = error
 
-    def at_eof(self) -> bool:
-        return not self._chunks
-
     async def read(self, n: int) -> bytes:
         if self._error is not None and not self._chunks:
             raise self._error
         return self._chunks.pop(0) if self._chunks else b""
 
 
-def _as_process(proc: object) -> "asyncio.subprocess.Process":
-    """假件冒充进程（`_drain_pipes` 只消费 stdout/stderr 两个属性）。"""
-    return cast("asyncio.subprocess.Process", proc)
+class _Never(_FakeStream):
+    """永不到头的流：`read` 一直挂着，直到 reader 被取消。"""
+
+    async def read(self, n: int) -> bytes:
+        await asyncio.sleep(60)
+        return b""
 
 
-class _FakeProcess:
-    def __init__(self, stdout: _FakeStream | None, stderr: _FakeStream | None) -> None:
-        self.stdout = stdout
-        self.stderr = stderr
+def _as_stream(stream: object) -> asyncio.StreamReader:
+    """假件冒充 StreamReader（`_pump` 只消费 `read` 一个方法）。"""
+    return cast("asyncio.StreamReader", stream)
 
 
-class TestDrainPipes:
-    async def test_collects_both_streams(self):
-        proc = _FakeProcess(_FakeStream([b"out"]), _FakeStream([b"err"]))
+class TestPump:
+    async def test_pumps_until_eof(self):
+        capture = _capture()
 
-        stdout, stderr = await _drain_pipes(_as_process(proc))
+        await _pump(_as_stream(_FakeStream([b"out", b"-more"])), capture)
 
-        assert (stdout, stderr) == (b"out", b"err")
+        assert capture.text() == "out-more"
 
-    async def test_missing_streams_are_skipped(self):
-        proc = _FakeProcess(None, None)
+    async def test_missing_stream_is_skipped(self):
+        capture = _capture()
 
-        assert await _drain_pipes(_as_process(proc)) == (b"", b"")
+        await _pump(None, capture)
 
-    async def test_read_error_ends_draining_quietly(self):
-        """管道读取失败（对端已关）当作读完：已收到的字节仍要返回。"""
-        proc = _FakeProcess(
-            _FakeStream([b"first"], error=OSError("closed")), _FakeStream([])
+        assert capture.text() == ""
+
+    async def test_read_error_keeps_what_was_already_read(self):
+        """管道读取失败（对端已关）当作读完：已收到的字节仍要留下。"""
+        capture = _capture()
+
+        await _pump(
+            _as_stream(_FakeStream([b"first"], error=OSError("closed"))), capture
         )
 
-        stdout, stderr = await _drain_pipes(_as_process(proc))
+        assert capture.text() == "first"
 
-        assert stdout == b"first" and stderr == b""
 
-    async def test_slow_stream_times_out_without_raising(self):
-        """整体等待有上限：排空不能变成新的挂起源。"""
+class TestJoin:
+    async def test_waits_for_readers_to_finish(self):
+        capture = _capture()
+        task = asyncio.create_task(_pump(_as_stream(_FakeStream([b"out"])), capture))
 
-        class _Never(_FakeStream):
-            """永不到头的流：`read` 一直挂着，直到排空超时。"""
+        await _join([task], timeout=1.0)
 
-            async def read(self, n: int) -> bytes:
-                await asyncio.sleep(60)
-                return b""
+        assert task.done() and capture.text() == "out"
 
-        proc = _FakeProcess(_Never([]), _Never([]))
+    async def test_pending_readers_are_cancelled_and_awaited(self):
+        """有界等待：hang 住的 reader 到点被取消，不留悬空 task。"""
+        capture = _capture()
+        tasks = [
+            asyncio.create_task(_pump(_as_stream(_Never([])), capture))
+            for _ in range(2)
+        ]
 
-        assert await _drain_pipes(_as_process(proc), timeout=0.05) == (b"", b"")
+        await _join(tasks, timeout=0.05)
+
+        assert all(task.cancelled() for task in tasks)
+
+
+def _python_out(text: str) -> str:
+    """一条把 `text` 原样写到 stdout 的命令（用当前解释器，不赌 PATH）。"""
+    return f"""{sys.executable} -c "import sys; sys.stdout.write('{text}')" """.strip()
+
+
+class TestLargeOutput:
+    """大输出：不起死锁（今天的假超时）、不失控（今天的 6.5 GB）。"""
+
+    async def test_512k_stdout_does_not_wait_for_the_timeout(self, tmp_path):
+        """>128 KiB 的输出曾经死锁在管道上，直到 timeout 才报「超时」。"""
+        payload = "a" * (512 * 1024)
+        ctx = _StubCtx(yolo=True, cwd=tmp_path)
+
+        started = time.monotonic()
+        result = await execute_shell(_python_out(payload), ctx=ctx, timeout=30)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 5, (
+            f"超过 5s 才返回（timeout=30）——管道又被写满了：{elapsed:.1f}s"
+        )
+        assert result.startswith("[exit code: 0 | ")
+        assert "original length: 524288 chars" in result
+        saved = _spill_path(result)
+        assert saved.read_text(encoding="utf-8") == payload
+
+    async def test_large_stderr_does_not_wait_for_the_timeout(self, tmp_path):
+        command = f"""{sys.executable} -c "import sys; sys.stderr.write('e' * 524288)" """.strip()
+        ctx = _StubCtx(yolo=True, cwd=tmp_path)
+
+        started = time.monotonic()
+        result = await execute_shell(command, ctx=ctx, timeout=30)
+
+        assert time.monotonic() - started < 5
+        assert "[stderr] eeee" in result
+        assert "original length: 524288 chars" in result
+
+    async def test_runaway_output_is_bounded_on_the_timeout_path(
+        self, tmp_path, monkeypatch
+    ):
+        """`yes` 类失控输出：结果与落盘都封顶（今天这里把网关吃成 6.5 GB）。"""
+        monkeypatch.setattr("wing.tools.builtin.bash.SPILL_CAP_BYTES", 4096)
+        ctx = _StubCtx(yolo=True, cwd=tmp_path)
+
+        with pytest.raises(ToolError) as excinfo:
+            await execute_shell("yes hello", ctx=ctx, timeout=1)
+
+        text = str(excinfo.value)
+        assert "Command timed out after" in text
+        assert len(text) < 2000, len(text)
+        assert _spill_path(text).stat().st_size == 4096
+        assert "capped at the 4096 bytes spill cap" in text
+
+    async def test_truncated_result_is_not_truncated_again_by_the_executor(
+        self, tmp_path
+    ):
+        """Bash 自己产出标记之后，`_maybe_truncate` 拿到的是已经短了的字符串。"""
+        from wing.agent.tool_executor import _maybe_truncate
+
+        ctx = _StubCtx(yolo=True, cwd=tmp_path)
+        result = await execute_shell(_python_out("a" * 524288), ctx=ctx, timeout=30)
+
+        assert _maybe_truncate(result) == result
+
+    async def test_disabled_truncation_still_caps_and_warns_once(
+        self, tmp_path, monkeypatch, wing_warnings, _isolate_config
+    ):
+        """截断关掉 = 不截断，但仍然兜硬上限（否则 6.5 GB 的形态原样回来）。"""
+        _isolate_config.tool_result_truncate.max_length = None
+        monkeypatch.setattr("wing.tools.builtin.bash._DISABLED_HARD_CAP_CHARS", 500)
+        monkeypatch.setattr("wing.tools.builtin.bash._warned_hard_cap", False)
+        ctx = _StubCtx(yolo=True, cwd=tmp_path)
+
+        first = await execute_shell(_python_out("a" * 4096), ctx=ctx, timeout=30)
+        second = await execute_shell(_python_out("a" * 4096), ctx=ctx, timeout=30)
+
+        assert "original length: 4096 chars" in first
+        assert _spill_path(first).read_text(encoding="utf-8") == "a" * 4096
+        assert "original length: 4096 chars" in second
+        warnings = [m for m in wing_warnings if "still capped at 500 chars" in m]
+        assert len(warnings) == 1, warnings

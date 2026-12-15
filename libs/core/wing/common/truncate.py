@@ -8,9 +8,31 @@
 
 但"头 + 标记 + 尾"的拼装只有这一份：标记文案里的长度与落盘提示是模型可见输出，
 散成两份必然漂移。
+
+落盘（``$WING_HOME/tmp/wing_truncated_<rand>.txt``，p-3 的保留期 sweep 覆盖它）同理：
+Bash 一边排空管道一边写（``tools/builtin/bash`` 的 ``_Capture``），别的工具是拿到已经
+成型的巨量结果后一次写（``truncate_with_spill``）——同一个目录、同一个前缀、同一句提示。
+
+本模块是**叶子**（R5）：目录由调用方给（``$WING_HOME/tmp``），这里不认识配置也不认识
+``WING_HOME``。
 """
 
 from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import IO
+
+from wing.common.logger import log
+
+#: 落盘文件的字节上限：越过就停止写盘（调用方继续排空，只计数不写）。
+#: 取值只是「远大于 100k 阈值、又不至于撑爆盘」——64 MiB ≈ 650 倍阈值。
+SPILL_CAP_BYTES = 64 * 1024 * 1024
+
+
+def marker(original_length: int, note: str) -> str:
+    """截断标记本体（模型可见文案，散成两份必然漂移）。"""
+    return f"... [truncated, original length: {original_length} chars, {note}]"
 
 
 def head_tail_marker(result: str, *, keep_head: int, keep_tail: int, note: str) -> str:
@@ -21,5 +43,84 @@ def head_tail_marker(result: str, *, keep_head: int, keep_tail: int, note: str) 
     """
     head = result[:keep_head] if keep_head > 0 else ""
     tail = result[-keep_tail:] if keep_tail > 0 else ""
-    marker = f"... [truncated, original length: {len(result)} chars, {note}]"
-    return f"{head}\n{marker}\n{tail}"
+    return head_tail_marker_parts(head, tail, original_length=len(result), note=note)
+
+
+def head_tail_marker_parts(
+    head: str, tail: str, *, original_length: int, note: str
+) -> str:
+    """已经切好头尾的版本：流式收集器用（原文从没整份在内存里待过）。"""
+    return f"{head}\n{marker(original_length, note)}\n{tail}"
+
+
+class SpillWriter:
+    """把大结果写进 ``<tmp_dir>/wing_truncated_<rand>.txt``，带字节上限。
+
+    ``write`` 收字符、按 UTF-8 落盘并计数；越过 ``cap_bytes`` 之后只计数不写盘
+    （调用方照常排空，不会被反压）。``note()`` 给出标记括号里那段话——落盘失败 /
+    到了上限 / 正常，三种归宿各有各的说法。
+    """
+
+    def __init__(self, tmp_dir: Path, cap_bytes: int | None = None) -> None:
+        self._cap = SPILL_CAP_BYTES if cap_bytes is None else cap_bytes
+        self._written = 0
+        self._capped = False
+        self._file: IO[bytes] | None = None
+        self.path: Path | None = None
+        try:
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            self._file = tempfile.NamedTemporaryFile(
+                mode="wb",
+                suffix=".txt",
+                prefix="wing_truncated_",
+                dir=str(tmp_dir),
+                delete=False,
+            )
+            self.path = Path(self._file.name)
+        except OSError:
+            log.warning("Failed to save truncated tool result to temp file")
+
+    def write(self, text: str) -> None:
+        if self._file is None or self._capped or not text:
+            return
+        data = text.encode("utf-8", errors="replace")
+        room = self._cap - self._written
+        if len(data) > room:
+            # 截到上限，且不切断多字节字符（落盘文件是给 Read 工具读的纯文本）。
+            data = data[:room].decode("utf-8", errors="ignore").encode("utf-8")
+            self._capped = True
+        self._file.write(data)
+        self._written += len(data)
+
+    def note(self) -> str:
+        """标记括号里那段话。"""
+        if self.path is None:
+            return "full result could not be saved to disk."
+        if self._capped:
+            return (
+                f"full result saved to: {self.path} but capped at the "
+                f"{self._cap} bytes spill cap. Use Read tool to view it."
+            )
+        return f"full result saved to: {self.path}. Use Read tool to view it."
+
+    def close(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+
+def truncate_with_spill(
+    result: str, *, max_length: int, keep_chars: int, tmp_dir: Path
+) -> str:
+    """``result`` 超过 ``max_length`` 就落盘 + 只留头尾。
+
+    ``tool_executor._maybe_truncate`` 的本体：阈值、头尾长度、文件位置、标记文案与
+    抽出来之前逐字一致（落盘多了一个 ``SPILL_CAP_BYTES`` 上限，到顶时标记里说明）。
+    """
+    if len(result) <= max_length:
+        return result
+    keep = min(keep_chars, len(result) // 2)
+    spill = SpillWriter(tmp_dir)
+    spill.write(result)
+    spill.close()
+    return head_tail_marker(result, keep_head=keep, keep_tail=keep, note=spill.note())
