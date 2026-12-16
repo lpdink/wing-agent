@@ -56,6 +56,7 @@ class _StreamState:
         self, idx: int, block: TextBlock | ThinkingBlock | ToolUseBlock
     ) -> None:
         self.text_suffixes.pop(idx, None)
+        # 工具的 pending 记录由 block_stop 结清，重开块仍须保留截断检测。
         self.blocks_by_index[idx] = block
 
     def append_text(self, idx: int, text: str) -> None:

@@ -401,6 +401,11 @@ def test_anthropic_snapshot_then_finalize_interleaved_blocks():
     )
     for idx, kind, _, _ in blocks:
         provider._on_block_start(state, {"index": idx, "content_block": {"type": kind}})
+    expected_prefix = [
+        ThinkingBlock(thinking="", signature=""),
+        TextBlock(text=""),
+        TextBlock(text=""),
+    ]
 
     for step in range(2):
         for idx, kind, field, pieces in blocks:
@@ -413,21 +418,24 @@ def test_anthropic_snapshot_then_finalize_interleaved_blocks():
                 1.0,
             )
             assert frame is not None and getattr(frame, field) == piece
+        assert [state.blocks_by_index[idx] for idx in range(3)] == expected_prefix
         if step == 0:
+            expected_prefix = [
+                ThinkingBlock(thinking="先", signature=""),
+                TextBlock(text="答\r"),
+                TextBlock(text="再"),
+            ]
             for _ in range(2):
-                assert provider.snapshot_blocks(acc) == [
-                    ThinkingBlock(thinking="先", signature=""),
-                    TextBlock(text="答\r"),
-                    TextBlock(text="再"),
-                ]
+                assert provider.snapshot_blocks(acc) == expected_prefix
 
-    final = provider._build_final_response(state, "m", "r", 1.0)
-    assert final.content_blocks == [
+    expected_final = [
         ThinkingBlock(thinking="先想", signature=""),
         TextBlock(text="答\r\n案"),
         TextBlock(text="再见🙂"),
     ]
-    assert provider.snapshot_blocks(acc) == final.content_blocks
+    final = provider._build_final_response(state, "m", "r", 1.0)
+    assert final.content_blocks == expected_final
+    assert provider.snapshot_blocks(acc) == expected_final
 
 
 @pytest.mark.parametrize("ignored_type", ["unknown", "tool_use"])
