@@ -382,8 +382,7 @@ async fn run_messages(
 ) -> ExitCode {
     match fetch_messages(session_id).await {
         Ok(messages) => {
-            let rows = messages.into_iter().map(HistoryRow::new);
-            let selected = select_rows(rows, filter, n, from_head);
+            let selected = select_rows(messages.into_iter(), filter, n, from_head);
 
             if json {
                 common::print_json_compact(&json_payload(&selected, filter));
@@ -415,13 +414,13 @@ async fn fetch_messages(session_id: &str) -> Result<Vec<Value>> {
 
 /// Take up to `n` matches from the requested end, returning them in history order.
 fn select_rows(
-    rows: impl DoubleEndedIterator<Item = HistoryRow> + ExactSizeIterator,
+    rows: impl DoubleEndedIterator<Item = Value> + ExactSizeIterator,
     filter: Filter,
     n: usize,
     from_head: bool,
 ) -> Vec<HistoryRow> {
     let forward = from_head || n >= rows.len();
-    let matched = rows.filter(|row| match &row.view {
+    let matched = rows.map(HistoryRow::new).filter(|row| match &row.view {
         Some(msg) => filter.matches(msg),
         None => matches!(filter, Filter::All),
     });
@@ -652,12 +651,7 @@ mod tests {
     }
 
     fn filter_messages(values: &[Value], filter: Filter) -> Vec<HistoryRow> {
-        select_rows(
-            values.iter().cloned().map(HistoryRow::new),
-            filter,
-            values.len(),
-            true,
-        )
+        select_rows(values.iter().cloned(), filter, values.len(), true)
     }
 
     fn decoded(value: Value) -> SessionMessage {
@@ -902,7 +896,7 @@ mod tests {
         {
             let mut visits = 0;
             let input = rows.iter().cloned().inspect(|_| visits += 1);
-            let selected = select_rows(input.map(HistoryRow::new), filter("user"), 2, from_head);
+            let selected = select_rows(input, filter("user"), 2, from_head);
             assert_eq!(visits, expected_visits, "from_head={from_head}");
             let uuids: Vec<_> = selected
                 .iter()
@@ -931,7 +925,7 @@ mod tests {
             for &(name, n, expected_visits, expected_rows) in cases {
                 let mut visits = 0;
                 let input = rows.iter().cloned().inspect(|_| visits += 1);
-                let selected = select_rows(input.map(HistoryRow::new), filter(name), n, from_head);
+                let selected = select_rows(input, filter(name), n, from_head);
                 assert_eq!(
                     visits, expected_visits,
                     "{name}, n={n}, from_head={from_head}"
@@ -1534,7 +1528,7 @@ mod tests {
         for (from_head, expected) in [(true, &fetched[..2]), (false, &fetched[1..])] {
             let mut visits = 0;
             let input = fetched.iter().cloned().inspect(|_| visits += 1);
-            let selected = select_rows(input.map(HistoryRow::new), Filter::All, 2, from_head);
+            let selected = select_rows(input, Filter::All, 2, from_head);
             assert_eq!(visits, 2, "from_head={from_head}");
             assert_eq!(
                 serde_json::to_vec(&json_payload(&selected, Filter::All)).unwrap(),
