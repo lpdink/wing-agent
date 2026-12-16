@@ -18,6 +18,8 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
@@ -844,6 +846,75 @@ class TestTransactions:
         )
         assert len(db.query("SELECT * FROM audit_compaction")) == 1
         db.close()
+
+    @pytest.mark.parametrize("auto_rollback", [True, False], ids=["rollback", "abort"])
+    def test_primary_key_conflict_respects_sqlite_transaction_state(
+        self, tmp_path: Path, auto_rollback: bool
+    ) -> None:
+        with closing(Database(tmp_path / "wing.db")) as db:
+            conn = db._conn
+            assert conn is not None
+            assert db.execute("CREATE TABLE sample (n INTEGER PRIMARY KEY)")
+            insert = "INSERT INTO sample (n) VALUES (?)"
+            conflict = "ROLLBACK" if auto_rollback else "ABORT"
+            consumed: list[int] = []
+
+            def rows() -> Iterator[tuple[int]]:
+                for value in (3, 4):
+                    consumed.append(value)
+                    yield (value,)
+
+            statements: list[str] = []
+            with db.transaction(busy_timeout_ms=50) as outer:
+                assert outer.live is True
+                assert db.query("PRAGMA busy_timeout")[0][0] == 50
+                assert db.execute(insert, (1,))
+                assert (
+                    db.execute(f"INSERT OR {conflict} INTO sample (n) VALUES (1)")
+                    is False
+                )
+                assert conn.in_transaction is (not auto_rollback)
+
+                conn.set_trace_callback(statements.append)
+                with db.transaction(busy_timeout_ms=100) as inner:
+                    assert inner is outer
+                    assert inner.live is True
+                    executed = db.execute(insert, (2,), busy_timeout_ms=200)
+                    batch_executed = db.executemany(insert, rows())
+                    rowid = db.insert(insert, (5,))
+                    selected = db.query("SELECT 1", busy_timeout_ms=200)
+                conn.set_trace_callback(None)
+
+            assert outer.committed is False
+            with closing(sqlite3.connect(db.path)) as observer:
+                assert observer.execute("SELECT n FROM sample").fetchall() == []
+                if auto_rollback:
+                    assert executed is False
+                    assert batch_executed is False
+                    assert rowid is None
+                    assert selected == []
+                    assert consumed == []
+                    assert statements == []
+                else:
+                    assert executed is True
+                    assert batch_executed is True
+                    assert rowid == 5
+                    assert [tuple(row) for row in selected] == [(1,)]
+                    assert consumed == [3, 4]
+
+                assert db.query("PRAGMA busy_timeout")[0][0] == 5000
+                assert db.execute(insert, (1,))
+                assert observer.execute("SELECT n FROM sample").fetchall() == [(1,)]
+                with db.transaction() as next_txn:
+                    assert next_txn.live is True
+                    assert db.execute(insert, (2,))
+                assert next_txn.committed is True
+                assert observer.execute(
+                    "SELECT n FROM sample ORDER BY n"
+                ).fetchall() == [
+                    (1,),
+                    (2,),
+                ]
 
     def test_an_exception_rolls_back_and_propagates(self, tmp_path: Path) -> None:
         db = Database(tmp_path / "wing.db")

@@ -119,7 +119,7 @@ class ReclaimResult:
 class Transaction:
     """一次事务的句柄（:meth:`Database.transaction` 的产物）。
 
-    ``live``：事务真的开着（``False`` = 库降级 / 开不了事务，块内不必再发语句）。
+    ``live``：进入最外层块时事务已开启（``False`` = 库降级 / 开不了事务，块内不必再发语句）。
     ``committed``：块退出后为 ``True`` 才算落库——块内任一条语句失败、或 ``COMMIT``
     本身失败都会回滚。嵌套块拿到的是同一个句柄，提交结果因此只由最外层决定。
     """
@@ -314,6 +314,15 @@ class Database:
 
     # ── 读 / 写 ───────────────────────────────────
 
+    def _statement_connection(self) -> sqlite3.Connection | None:
+        """调用方持有 ``_lock``。SQLite 自行回滚后，拒绝块内剩余语句，避免自动提交。"""
+        conn = self._conn
+        if not self._ready or conn is None:
+            return None
+        if self._txn is not None and not conn.in_transaction:
+            return None
+        return conn
+
     def execute(
         self,
         sql: str,
@@ -329,8 +338,8 @@ class Database:
         写锁时宁可丢这一笔，也不要让本进程的其它 DB 访问跟着排队。
         """
         with self._lock:
-            conn = self._conn
-            if not self._ready or conn is None:
+            conn = self._statement_connection()
+            if conn is None:
                 return False
             try:
                 narrowed = self._narrow_busy_timeout(conn, busy_timeout_ms)
@@ -353,10 +362,11 @@ class Database:
         （想收紧就包一层事务）。
         """
         with self._lock:
-            if not self._ready or self._conn is None:
+            conn = self._statement_connection()
+            if conn is None:
                 return False
             try:
-                self._conn.executemany(sql, rows)
+                conn.executemany(sql, rows)
             except Exception as exc:
                 self._fail(exc)
                 return False
@@ -370,10 +380,11 @@ class Database:
         状态，不是语句级）。
         """
         with self._lock:
-            if not self._ready or self._conn is None:
+            conn = self._statement_connection()
+            if conn is None:
                 return None
             try:
-                cursor = self._conn.execute(sql, params)
+                cursor = conn.execute(sql, params)
             except Exception as exc:
                 self._fail(exc)
                 return None
@@ -400,8 +411,8 @@ class Database:
         的数据（比如把「读不到历史」记成 `cold`）。所以读失败同样让事务不可提交。
         """
         with self._lock:
-            conn = self._conn
-            if not self._ready or conn is None:
+            conn = self._statement_connection()
+            if conn is None:
                 return []
             try:
                 narrowed = self._narrow_busy_timeout(conn, busy_timeout_ms)
@@ -429,6 +440,7 @@ class Database:
         知道它**真的提交了**（块内任何一次写失败都会回滚，提交本身也可能失败）。只把
         语句的返回值当结论会漏掉这两种回滚。
 
+        SQLite 自行回滚整笔事务后，块内剩余读写直接返回各自的失败值，直到最外层块退出。
         块内抛异常 → 回滚并把异常原样抛出（由调用方决定怎么兜）。
 
         事务期间持锁：同一进程内的其他线程会等到提交/回滚，这正是「读—改—写」需要
