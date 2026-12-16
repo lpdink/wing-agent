@@ -78,7 +78,13 @@ impl<'a> Parser<'a> {
 
         loop {
             let rest = &self.bytes[self.pos..];
-            let Some(offset) = memchr2(b'"', b'\\', rest) else {
+            // Dense escapes benefit from checking nearby delimiters before the bulk scan.
+            let (near, far) = rest.split_at(rest.len().min(8));
+            let delimiter = near
+                .iter()
+                .position(|&b| matches!(b, b'"' | b'\\'))
+                .or_else(|| memchr2(b'"', b'\\', far).map(|offset| near.len() + offset));
+            let Some(offset) = delimiter else {
                 out.extend_from_slice(rest);
                 self.pos = self.bytes.len();
                 break;
@@ -423,6 +429,17 @@ mod tests {
             parse(r#"{"content": "ends with }"#),
             serde_json::json!({"content": "ends with }"}),
         );
+    }
+
+    #[test]
+    fn escaped_json_content_at_brace_and_completion() {
+        let expected = serde_json::json!({"content": r#"{"a":"b"}"#});
+        for raw in [
+            r#"{"content":"{\"a\":\"b\"}"#,
+            r#"{"content":"{\"a\":\"b\"}"}"#,
+        ] {
+            assert_eq!(parse(raw), expected, "{raw:?}");
+        }
     }
 
     #[test]
