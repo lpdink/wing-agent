@@ -73,17 +73,8 @@ def _next_boundary(raw: str | bytes, start: int) -> int:
     return end
 
 
-def _fast_measure(raw: str | bytes) -> Callable[[int, int], int]:
-    """按 UTF-8 字节区间计量 JSON 转义后的正文。`str` 只接受可打印 ASCII。"""
-    if isinstance(raw, str):
-
-        def measure_ascii(start: int, end: int) -> int:
-            return (
-                (end - start) + raw.count('"', start, end) + raw.count("\\", start, end)
-            )
-
-        return measure_ascii
-
+def _fast_measure(raw: bytes) -> Callable[[int, int], int]:
+    """按 UTF-8 字节区间计量 JSON 转义后的正文，裸控制字符走精确测量。"""
     if _CONTROL_RE.search(raw) is None:
 
         def measure(start: int, end: int) -> int:
@@ -123,7 +114,8 @@ def _split_raw(
             if used <= budget:
                 break
             span = end - start
-            end = _align_back(raw, start + max(1, span * budget // used), start)
+            # 允许收缩到 start，让装不下的单字符进入兜底。
+            end = _align_back(raw, start + span * budget // used, start)
         else:  # 预算小到装不下一个字符，仍前进一个完整字符。
             end = _next_boundary(raw, start)
             used = measure(start, end)
@@ -167,7 +159,8 @@ def _frame(
     """
     head = _head(chunk_id, of_type, count, index)
     text = piece.decode("utf-8") if isinstance(piece, bytes) else piece
-    # JSON 转义只会增加字节数。len(piece) 同时适用于 bytes 和可打印 ASCII。
+    # 切分时的精确计量同时决定 Frame.size 和是否需要转义。
+    # 转义只会增加字节数，len(piece) 对 bytes 和可打印 ASCII 都是原始字节数。
     if escaped_len == len(piece):
         framed = "".join((head, '"', text, '"}'))
     else:
@@ -184,16 +177,25 @@ def build_frames(payload: str, of_type: str) -> list[Frame]:
     if length <= SOFT_LIMIT_BYTES and payload.isascii():
         return [Frame(text=payload, size=length)]
 
-    raw = (
-        payload
-        if payload.isascii() and payload.isprintable()
-        else payload.encode("utf-8")
-    )
-    if len(raw) <= SOFT_LIMIT_BYTES:
-        return [Frame(text=payload, size=len(raw))]
+    raw: str | bytes
+    if length > SOFT_LIMIT_BYTES and payload.isascii() and payload.isprintable():
+        raw = ascii_text = payload
+
+        def measure_ascii(start: int, end: int) -> int:
+            return (
+                (end - start)
+                + ascii_text.count('"', start, end)
+                + ascii_text.count("\\", start, end)
+            )
+
+        measure = measure_ascii
+    else:
+        raw = payload.encode("utf-8")
+        if len(raw) <= SOFT_LIMIT_BYTES:
+            return [Frame(text=payload, size=len(raw))]
+        measure = _fast_measure(raw)
 
     chunk_id = str(next(_chunk_ids))
-    measure = _fast_measure(raw)
     count_hint = len(raw) // SOFT_LIMIT_BYTES + 2
 
     def overhead(count: int) -> int:

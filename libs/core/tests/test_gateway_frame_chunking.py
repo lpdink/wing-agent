@@ -253,6 +253,7 @@ class TestBuildFrames:
         ids=["ascii-escapes-across-cut", "utf8-and-controls", "del"],
     )
     def test_frames_keep_exact_cuts_and_json_escaping(self, pieces, monkeypatch):
+        """固定基线切点，切分策略有意调整时需同步更新预期。"""
         soft = 128
         monkeypatch.setattr("wing.gateway.frames.SOFT_LIMIT_BYTES", soft)
         monkeypatch.setattr("wing.gateway.frames._chunk_ids", iter((42,)))
@@ -690,6 +691,14 @@ class TestTinyBudgetBoundaryFallback:
 
         assert cuts == [(0, 3, 3), (3, 6, 3)]
         assert b"".join(raw[start:end] for start, end, _ in cuts) == raw
+
+    @pytest.mark.timeout(10)
+    def test_control_character_over_budget_still_advances(self, monkeypatch):
+        monkeypatch.setattr("wing.gateway.frames.SOFT_LIMIT_BYTES", 1)
+        frames = build_frames("\x00a", "sync_session")
+
+        assert [json.loads(frame.text)["data"] for frame in frames] == ["\x00", "a"]
+        assert all(frame.size == len(frame.text.encode("utf-8")) for frame in frames)
 
     def test_budget_that_fits_exactly_one_character(self):
         from wing.gateway.frames import _split_raw
