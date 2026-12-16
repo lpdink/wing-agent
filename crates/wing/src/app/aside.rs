@@ -11,8 +11,8 @@
 //! 旁路事件是会话作用域广播，别的客户端 / 另一个订阅者发的旁路不该画进这张卡。关卡片只
 //! 隐藏（没有 cancel 面）：请求继续跑，结果回来时认领不到就丢掉。
 //!
-//! **终局**（Done / Failed）都按"后到者定稿"：事件先到、回执随后（HTTP 200 是权威副本）。
-//! 两条路写同一句话（[`failure_line`] 归一文案），所以先后只影响新鲜度，不影响语法。
+//! 增量只追加到 `Running` 卡片。完整成功结果可以更新答案、补全思考，也能恢复 `Failed` 卡片。
+//! 成功后忽略迟到的失败。两条失败路径共用 [`failure_line`] 归一文案。
 
 use super::App;
 use crate::protocol::AsideDeltaKind;
@@ -92,24 +92,6 @@ impl App {
             .is_some_and(|card| card.request_id == request_id)
     }
 
-    /// `aside_delta`（`kind = text`）：追加正文。
-    pub(super) fn on_aside_delta(&mut self, request_id: &str, content: &str) {
-        let Some(card) = self.aside.as_mut().filter(|c| c.request_id == request_id) else {
-            return;
-        };
-        card.push_delta(content);
-        self.mark_dirty();
-    }
-
-    /// `aside_delta`（`kind = reasoning`）：追加思考 —— 等待态显示它的最近两行。
-    pub(super) fn on_aside_thinking(&mut self, request_id: &str, content: &str) {
-        let Some(card) = self.aside.as_mut().filter(|c| c.request_id == request_id) else {
-            return;
-        };
-        card.push_thinking(content);
-        self.mark_dirty();
-    }
-
     /// `aside_done`：终局。`content` 是权威全文 —— 覆盖本地累积（漏帧兜底）。
     pub(super) fn on_aside_done(&mut self, request_id: &str, outcome: AsideOutcome<'_>) {
         let Some(card) = self.aside.as_mut().filter(|c| c.request_id == request_id) else {
@@ -150,13 +132,16 @@ impl App {
                 meta,
                 ..
             } => {
-                // 两条通道按 `kind` 穷尽分流（封闭词表：没有"未知值"这一支）。
+                let Some(card) = self.aside.as_mut().filter(|card| {
+                    card.request_id == meta.request_id && card.phase == Phase::Running
+                }) else {
+                    return;
+                };
                 match kind {
-                    AsideDeltaKind::Text => self.on_aside_delta(&meta.request_id, &content),
-                    AsideDeltaKind::Reasoning => {
-                        self.on_aside_thinking(&meta.request_id, &content);
-                    }
+                    AsideDeltaKind::Text => card.push_delta(&content),
+                    AsideDeltaKind::Reasoning => card.push_thinking(&content),
                 }
+                self.mark_dirty();
             }
             WingEvent::AsideDone {
                 content,

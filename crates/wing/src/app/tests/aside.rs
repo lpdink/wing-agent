@@ -478,6 +478,83 @@ fn test_the_http_failure_receipt_fails_the_card() {
     assert_eq!(card.answer, "Aside cancelled: interrupted");
 }
 
+#[test]
+fn test_late_deltas_leave_http_receipts_intact_until_aside_done() {
+    use crate::app::intent::{FetchPayload, FetchResult};
+    use AsideDeltaKind::{Reasoning, Text};
+
+    let timeout = "Aside failed: HTTP request failed: timed out";
+    for timed_out in [false, true] {
+        for cut in 0..=3 {
+            let mut app = app_with_aside("How many?");
+            let request_id = aside_id(&app);
+            let mut deltas = [(Reasoning, "plan"), (Text, "4"), (Text, "2")].into_iter();
+            for (kind, chunk) in deltas.by_ref().take(cut) {
+                app.handle_event(aside_delta(&request_id, kind, chunk));
+            }
+            let (payload, phase, answer) = if timed_out {
+                (
+                    FetchPayload::AsideFailed {
+                        request_id: request_id.clone(),
+                        message: timeout.into(),
+                    },
+                    Phase::Failed,
+                    timeout,
+                )
+            } else {
+                (
+                    FetchPayload::AsideDone {
+                        request_id: request_id.clone(),
+                        response: aside_response(&request_id, "42"),
+                    },
+                    Phase::Done,
+                    "42",
+                )
+            };
+            app.handle_fetch_result(FetchResult {
+                session_id: "test-session".into(),
+                payload,
+            });
+            let before = app.aside_card().unwrap().clone();
+            assert_eq!((before.phase, before.answer.as_str()), (phase, answer));
+            assert_eq!(before.thinking, if cut == 0 { "" } else { "plan" });
+            for (kind, chunk) in deltas {
+                app.handle_event(aside_delta(&request_id, kind, chunk));
+                assert_eq!(
+                    app.aside_card(),
+                    Some(&before),
+                    "{phase:?} after {cut} deltas changed on {kind:?} {chunk:?}"
+                );
+            }
+
+            let mut terminal = test_terminal(80, 30);
+            draw(&mut app, &mut terminal);
+            let geom = app.geometry.aside().expect("the card was drawn");
+            let buf = terminal.backend().buffer();
+            assert!(
+                (geom.rect.y + 1..geom.rect.bottom()).any(|y| painted(&row_text(buf, y)) == answer),
+                "{phase:?} after {cut} deltas must paint {answer:?}:\n{}",
+                frame_text(buf)
+            );
+
+            let mut done = aside_done(&request_id, "42");
+            if let WingEvent::AsideDone {
+                reasoning_content, ..
+            } = &mut done
+            {
+                *reasoning_content = Some("complete".into());
+            }
+            app.handle_event(done);
+            let card = app.aside_card().unwrap();
+            assert_eq!(
+                (card.phase, card.answer.as_str(), card.thinking.as_str()),
+                (Phase::Done, "42", "complete"),
+                "{phase:?} after {cut} deltas"
+            );
+        }
+    }
+}
+
 /// 失败文案归一：事件路径带的是后端原文（没有标签）——卡片补**一个**标签。
 #[test]
 fn test_an_event_failure_is_labelled_once() {
