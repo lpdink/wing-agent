@@ -22,6 +22,7 @@ tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Already in Cargo.lock via transitive dependencies. Used directly by the streaming preview parser.
 memchr = "2"
 serde_yaml_ng = { workspace = true }
 yaml-edit = { version = "0.3.6", default-features = false }

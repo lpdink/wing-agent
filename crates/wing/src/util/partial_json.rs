@@ -73,13 +73,15 @@ impl<'a> Parser<'a> {
     /// - raw control characters (kept as-is in the Rust String)
     /// - unterminated strings at EOF (returns what we have)
     fn parse_string(&mut self) -> String {
+        // Eight bytes kept dense-escape prefixes near baseline in the Write measurements.
+        const NEAR_SCAN_BYTES: usize = 8;
+
         self.pos += 1; // skip opening '"'
         let mut out: Vec<u8> = Vec::new();
 
         loop {
             let rest = &self.bytes[self.pos..];
-            // Dense escapes benefit from checking nearby delimiters before the bulk scan.
-            let (near, far) = rest.split_at(rest.len().min(8));
+            let (near, far) = rest.split_at(rest.len().min(NEAR_SCAN_BYTES));
             let delimiter = near
                 .iter()
                 .position(|&b| matches!(b, b'"' | b'\\'))
@@ -369,9 +371,15 @@ mod tests {
     }
 
     #[test]
-    fn complete_object_keeps_unsigned_integer_precision() {
-        let v = parse(r#"  {"n":18446744073709551615}  "#);
-        assert_eq!(v, serde_json::json!({"n": u64::MAX}));
+    fn unsigned_integer_is_exact_after_object_closes() {
+        assert_eq!(
+            parse(r#"  {"n":18446744073709551615  "#),
+            serde_json::json!({"n": u64::MAX as f64}),
+        );
+        assert_eq!(
+            parse(r#"  {"n":18446744073709551615}  "#),
+            serde_json::json!({"n": u64::MAX}),
+        );
     }
 
     #[test]
@@ -432,13 +440,38 @@ mod tests {
     }
 
     #[test]
-    fn escaped_json_content_at_brace_and_completion() {
-        let expected = serde_json::json!({"content": r#"{"a":"b"}"#});
-        for raw in [
-            r#"{"content":"{\"a\":\"b\"}"#,
-            r#"{"content":"{\"a\":\"b\"}"}"#,
-        ] {
-            assert_eq!(parse(raw), expected, "{raw:?}");
+    fn escaped_json_content_prefixes() {
+        let parts = [
+            ("{", "{"),
+            (r#"\""#, "\""),
+            ("a", "a"),
+            (r#"\""#, "\""),
+            (":", ":"),
+            (r#"\""#, "\""),
+            ("中", "中"),
+            (r#"\""#, "\""),
+            ("}", "}"),
+        ];
+        // The first escape starts at byte 7, 8, or 9 of the content.
+        for padding in ["界界", "界界a", "界界ab"] {
+            let mut raw = format!(r#"{{"content":"{padding}"#);
+            let mut decoded = padding.to_owned();
+            for (encoded, plain) in parts {
+                for (end, _) in encoded.char_indices() {
+                    let prefix = format!("{raw}{}", &encoded[..end]);
+                    assert_eq!(
+                        parse(&prefix),
+                        serde_json::json!({"content": decoded}),
+                        "{prefix:?}"
+                    );
+                }
+                raw.push_str(encoded);
+                decoded.push_str(plain);
+            }
+            let expected = serde_json::json!({"content": decoded});
+            assert_eq!(parse(&raw), expected);
+            raw.push_str("\"}");
+            assert_eq!(parse(&raw), expected);
         }
     }
 
@@ -458,12 +491,17 @@ mod tests {
     #[test]
     fn partial_string_escapes() {
         let cases = [
+            (
+                r#"{"text": "\"\\\/\b\f\n\r\t\u4e2d"#,
+                "\"\\/\x08\x0c\n\r\t中",
+            ),
             (r#"{"text": "echo hello\"#, "echo hello"),
             (r#"{"text": "hello\中间"#, r"hello\中间"),
             (r#"{"text": "hello\u00"#, "hello"),
             (r#"{"text": "hello\uD83D\uDE"#, "hello"),
             (r#"{"text": "hello\uD83D\uDE00世界"#, "hello😀世界"),
             (r#"{"text": "hello\uD800"#, "hello\u{FFFD}"),
+            (r#"{"text": "hello\uD800\u0041"#, "hello\u{FFFD}A"),
         ];
         for (raw, expected) in cases {
             assert_eq!(parse(raw), serde_json::json!({"text": expected}), "{raw:?}");
