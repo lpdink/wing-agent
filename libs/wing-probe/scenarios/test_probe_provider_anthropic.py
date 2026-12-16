@@ -103,6 +103,7 @@ async def test_thinking_signature_round_trips_verbatim(probe: Probe) -> None:
         THINKING_MODEL,
         Turn.of(
             thinking="先想一步",
+            chunk=1,
             thinking_signature=SIGNATURE,
             text="answer one",
             usage=Usage(prompt_tokens=40, completion_tokens=5),
@@ -125,6 +126,7 @@ async def test_thinking_signature_round_trips_verbatim(probe: Probe) -> None:
     assert [block["type"] for block in blocks] == ["thinking", "text"], blocks
     assert blocks[0]["thinking"] == "先想一步", blocks[0]
     assert blocks[0]["signature"] == SIGNATURE, blocks[0]
+    assert blocks[1]["text"] == "answer one", blocks[1]
 
     # ② 下一轮请求体：thinking 块逐字回放（一个字节都不改），且排在 text 之前。
     await session.chat("again")
@@ -358,6 +360,53 @@ async def test_interrupt_mid_tool_args_keeps_text_and_drops_half_call(
     # 下一轮请求里没有半截 tool_use（块参数不合法会 400）
     replayed = assistant_wire(probe, INTERRUPT_MODEL, 1)
     assert replayed == [{"type": "text", "text": "checking"}], replayed
+
+
+@pytest.mark.probe_env(models=[INTERRUPT_MODEL], provider_extra=ANTHROPIC)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_interrupt_before_text_block_stop_persists_snapshot(probe: Probe) -> None:
+    probe.register(
+        INTERRUPT_MODEL,
+        Turn.of(
+            text="held by the gate",
+            noise=(
+                'data: {"type": "content_block_start", "index": 1,'
+                ' "content_block": {"type": "text", "text": ""}}\n\n',
+                'data: {"type": "content_block_delta", "index": 1,'
+                ' "delta": {"type": "text_delta", "text": "还没"}}\n\n',
+                'data: {"type": "content_block_delta", "index": 1,'
+                ' "delta": {"type": "text_delta", "text": "说完"}}\n\n',
+            ),
+        ),
+        Turn.of(text="after interrupt"),
+    )
+    session = await probe.session(model=INTERRUPT_MODEL)
+
+    # 原样帧只发起块和增量，闸门在剧本正文前暂停上游。
+    with probe.provider.hold_first_content(INTERRUPT_MODEL) as reached:
+        await session.send("start")
+        await asyncio.wait_for(reached.wait(), timeout=15)
+        await session.watch.expect("text", where={"content": "说完"}, within=15)
+        async with midjoin_snapshot(probe, session.session_id) as snapshot:
+            snapshot_text = snapshot["uncommitted"]["content"]
+            assert snapshot_text == "还没说完", snapshot
+        response = await session.interrupt()
+        assert response.get("ok") is True, response
+        await session.watch.expect("interrupted", within=15)
+
+    assert await wait_idle(session) == "idle"
+    assistant = next(
+        message
+        for message in probe.history(session).messages()
+        if message["role"] == "assistant"
+    )
+    assert message_semantics(assistant)["content"] == snapshot_text
+    assert assistant["stop_reason"] == "interrupted", assistant
+    assert (await session.chat("continue")).data["result"] == "after interrupt"
+    assert assistant_wire(probe, INTERRUPT_MODEL, 1) == [
+        {"type": "text", "text": "还没说完"}
+    ]
 
 
 # ── 截断轮 ──────────────────────────────────────────────────────

@@ -389,6 +389,70 @@ class TestAccumulatorBinding:
             await provider.aclose()
 
 
+def test_anthropic_snapshot_then_finalize_interleaved_blocks():
+    provider = AnthropicProvider.__new__(AnthropicProvider)
+    acc = provider.create_accumulator()
+    state = _StreamState()
+    acc.state = state
+    blocks = ((1, "text", "content"), (0, "thinking", "reasoning_content"))
+    for idx, kind, _ in blocks:
+        provider._on_block_start(state, {"index": idx, "content_block": {"type": kind}})
+
+    for piece in ("甲\r", "\n乙🙂"):
+        for idx, kind, field in blocks:
+            frame = provider._on_block_delta(
+                state,
+                {"index": idx, "delta": {"type": f"{kind}_delta", kind: piece}},
+                "m",
+                "r",
+                1.0,
+            )
+            assert frame is not None and getattr(frame, field) == piece
+        if piece == "甲\r":
+            for _ in range(2):
+                assert provider.snapshot_blocks(acc) == [
+                    ThinkingBlock(thinking="甲\r", signature=""),
+                    TextBlock(text="甲\r"),
+                ]
+
+    final = provider._build_final_response(state, "m", "r", 1.0)
+    assert final.content_blocks == [
+        ThinkingBlock(thinking="甲\r\n乙🙂", signature=""),
+        TextBlock(text="甲\r\n乙🙂"),
+    ]
+    assert provider.snapshot_blocks(acc) == final.content_blocks
+
+
+@pytest.mark.parametrize("ignored_type", ["unknown", "tool_use"])
+def test_anthropic_only_valid_block_start_replaces_buffered_text(ignored_type: str):
+    provider = AnthropicProvider.__new__(AnthropicProvider)
+    acc = provider.create_accumulator()
+    state = _StreamState()
+    acc.state = state
+    start = {"index": 0, "content_block": {"type": "text"}}
+
+    def send_text(text: str) -> None:
+        provider._on_block_delta(
+            state,
+            {"index": 0, "delta": {"type": "text_delta", "text": text}},
+            "m",
+            "r",
+            1.0,
+        )
+
+    provider._on_block_start(state, start)
+    send_text("old prefix")
+    provider._on_block_start(
+        state, {"index": 0, "content_block": {"type": ignored_type}}
+    )
+    assert provider.snapshot_blocks(acc) == [TextBlock(text="old prefix")]
+
+    send_text("old suffix")
+    provider._on_block_start(state, start)
+    send_text("new text")
+    assert provider.snapshot_blocks(acc) == [TextBlock(text="new text")]
+
+
 # ─── 空 thinking 块剔除 ──────────────────────────────────────────
 
 
