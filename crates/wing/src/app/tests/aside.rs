@@ -478,6 +478,8 @@ fn test_the_http_failure_receipt_fails_the_card() {
     assert_eq!(card.answer, "Aside cancelled: interrupted");
 }
 
+/// HTTP 回执可能先于或晚于各条 WS 增量被处理。逐条比对整张卡片以覆盖正文和思考，
+/// 再从终端帧验证用户读到的答案或超时文案。
 #[test]
 fn test_late_deltas_leave_http_receipts_intact_until_aside_done() {
     use crate::app::intent::{FetchPayload, FetchResult};

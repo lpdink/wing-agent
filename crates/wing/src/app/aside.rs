@@ -132,6 +132,7 @@ impl App {
                 meta,
                 ..
             } => {
+                // HTTP 回执可能先于增量被处理。两个通道都只接收当前请求在 Running 阶段的片段。
                 let Some(card) = self.aside.as_mut().filter(|card| {
                     card.request_id == meta.request_id && card.phase == Phase::Running
                 }) else {
