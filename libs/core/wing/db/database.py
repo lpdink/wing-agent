@@ -120,6 +120,7 @@ class Transaction:
     """一次事务的句柄（:meth:`Database.transaction` 的产物）。
 
     ``live``：进入最外层块时事务已开启（``False`` = 库降级 / 开不了事务，块内不必再发语句）。
+    SQLite 自行回滚后 ``live`` 仍为 ``True``，后续语句由 :meth:`Database.transaction` 的约定拒绝。
     ``committed``：块退出后为 ``True`` 才算落库——块内任一条语句失败、或 ``COMMIT``
     本身失败都会回滚。嵌套块拿到的是同一个句柄，提交结果因此只由最外层决定。
     """
@@ -320,6 +321,7 @@ class Database:
         if not self._ready or conn is None:
             return None
         if self._txn is not None and not conn.in_transaction:
+            self._txn_failed = True
             return None
         return conn
 
@@ -360,6 +362,9 @@ class Database:
 
         没有 ``busy_timeout_ms``：多条语句的等锁上限归 :meth:`transaction` 管
         （想收紧就包一层事务）。
+
+        ``rows`` 由 SQLite 在执行期间迭代。若生成器或参数适配器会调用本数据库，须在
+        批量调用前完成这些操作。迭代或适配时重入并触发回滚可能让余下行自动提交。
         """
         with self._lock:
             conn = self._statement_connection()

@@ -916,6 +916,22 @@ class TestTransactions:
                     (2,),
                 ]
 
+    def test_detected_rollback_skips_commit_without_a_statement_failure(
+        self, tmp_path: Path
+    ) -> None:
+        with closing(Database(tmp_path / "wing.db")) as db:
+            conn = db._conn
+            assert conn is not None
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            with db.transaction() as txn:
+                assert txn.live is True
+                # 模拟 SQLite 已结束事务、门面尚未收到语句失败的状态。
+                conn.execute("ROLLBACK")
+                assert db.query("SELECT 1") == []
+            assert txn.committed is False
+            assert statements == ["BEGIN IMMEDIATE", "ROLLBACK"]
+
     def test_an_exception_rolls_back_and_propagates(self, tmp_path: Path) -> None:
         db = Database(tmp_path / "wing.db")
         with pytest.raises(RuntimeError):

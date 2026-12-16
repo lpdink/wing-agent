@@ -55,10 +55,17 @@ async def test_audit_rollback_does_not_leave_phantom_usage(probe: Probe) -> None
 
     await _assert_audit_matches_usage(probe, db_path, prompts=[], messages=0)
     with closing(read_only_connect(db_path)) as conn:
-        assert tuple(
-            conn.execute("SELECT built FROM usage_rollup_meta WHERE id = 1").fetchone()
-        ) == (1,)
+        meta = conn.execute(
+            "SELECT built FROM usage_rollup_meta WHERE id = 1"
+        ).fetchone()
+        assert meta is not None and meta[0] == 1, meta
 
+    http = probe.driver_required.http
+    write_failed = (
+        "wing_errors_total",
+        (("component", "db"), ("kind", "write_failed")),
+    )
+    before = (await scrape_metrics(http)).samples.get(write_failed)
     with closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
         conn.execute(
             "CREATE TRIGGER probe_fail_llm BEFORE INSERT ON audit_llm_call "
@@ -69,12 +76,9 @@ async def test_audit_rollback_does_not_leave_phantom_usage(probe: Probe) -> None
             assert failed_audit.data["subtype"] == "success", failed_audit.data
             assert failed_audit.data["usage"]["input_tokens"] == 101
             await _assert_audit_matches_usage(probe, db_path, prompts=[], messages=1)
-            metrics = await scrape_metrics(probe.driver_required.http)
+            after = (await scrape_metrics(http)).samples[write_failed].value
             # 首次写入与块外补写各失败一次，被拦下的汇总语句不增加错误计数。
-            assert (
-                metrics.value("wing_errors_total", component="db", kind="write_failed")
-                == 2
-            )
+            assert after - (before.value if before is not None else 0) == 2
         finally:
             conn.execute("DROP TRIGGER probe_fail_llm")
 
