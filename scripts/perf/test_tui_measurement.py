@@ -6,8 +6,12 @@ import os
 from pathlib import Path
 from unittest.mock import Mock, call
 
+import ab
 import pytest
+import report
 import suite_tui as suite
+
+import stream
 
 
 @pytest.mark.parametrize(
@@ -132,3 +136,82 @@ def test_window(
 )
 def test_invalid_cpu_window(end: tuple[float, float]) -> None:
     assert math.isnan(suite.latency.cpu_percent((1, 0.125), end))
+
+
+def test_emit_timestamp_precedes_socket_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    now = 2.9
+    seen_at = []
+
+    def write(data: bytes) -> None:
+        nonlocal now
+        if "⟦M00000⟧".encode() in data:
+            now = 3.0
+            seen_at.append(now)
+
+    def flush() -> None:
+        nonlocal now
+        now = 3.1
+
+    emit = tmp_path / "emit"
+    with emit.open("w") as handle:
+        monkeypatch.setattr(
+            stream,
+            "STATE",
+            {
+                "tps": 3000,
+                "cpt": 3,
+                "chunk_tokens": 1,
+                "prompt_tokens_hint": 1,
+                "marker_every": 400,
+                "model": "demo",
+                "ttft": 0,
+                "emit": handle,
+            },
+        )
+        monkeypatch.setattr(
+            stream, "time", Mock(perf_counter=lambda: now, time=lambda: 1)
+        )
+        monkeypatch.setattr(stream, "next_turn", lambda: ("", "x"))
+        monkeypatch.setattr(stream.env, "sleep_until", Mock())
+        stream.Handler._stream(Mock(wfile=Mock(write=write, flush=flush)), {})
+
+    assert seen_at == [3.0]
+    assert json.loads(emit.read_text())["sent"] == 2.9
+    assert now == 3.1
+
+
+@pytest.mark.parametrize("quick", [True, False], ids=["quick", "full"])
+def test_report_shows_partial_cpu_sampling(quick: bool) -> None:
+    row = dict.fromkeys(("min", "p50", "p99", "max", "trend"), 0.01)
+    row.update(rate=3000, markers=2, missing=1, coverage=0.5, cpu=5.0)
+    missing = dict(row, cpu=math.nan)
+    results = []
+    for side in ("base", "head"):
+        if quick:
+            rounds = [[row], [missing], [missing]]
+        else:
+            rounds = [[row, row, row]] if side == "base" else [[row, missing, missing]]
+        for number, rows in enumerate(rounds, 1):
+            out = suite.SuiteOutput("tui", side, number, quick=quick)
+            suite.fill_output(out, rows, [], seconds=6 if quick else 10, quick=quick)
+            results.append(ab.SuiteResult.parse(out.payload(), Path("unused.json")))
+
+    comparisons, notes = ab.build_comparisons(results, ab.Thresholds())
+    cpu = next(entry for entry in comparisons if entry["metric"] == "tui.tui_cpu_ratio")
+    assert cpu["base"] == [0.05]
+    assert cpu["head"] == [0.05]
+    assert cpu["verdict"] == "flat"
+    rendered = report.render_comment(
+        {
+            "comparisons": comparisons,
+            "meta": {"notes": notes + ab.suite_notes(results)},
+        }
+    )
+    visible = rendered.split("<details>", 1)[0]
+    base_missing = 2 if quick else 0
+    assert (
+        f"tui.tui_cpu_ratio 采样不完整（base 缺 {base_missing}/3 次、head 缺 2/3 次）"
+        in visible
+    )
