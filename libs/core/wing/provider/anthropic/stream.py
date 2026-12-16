@@ -64,6 +64,17 @@ class _StreamState:
             buf = self.text_suffixes[idx] = StringIO()
         buf.write(text)
 
+    def block_with_current_text(
+        self, idx: int
+    ) -> TextBlock | ThinkingBlock | ToolUseBlock:
+        block = self.blocks_by_index[idx]
+        if (buf := self.text_suffixes.pop(idx, None)) is not None:
+            if isinstance(block, TextBlock):
+                block.text += buf.getvalue()
+            elif isinstance(block, ThinkingBlock):
+                block.thinking += buf.getvalue()
+        return block
+
 
 def _first_token_rt_ms(state: _StreamState, header_rt_ms: float) -> float:
     """首 token RT（毫秒）：请求发出 → 首个正文/思考/tool 增量到达。
@@ -95,22 +106,16 @@ class _StreamMixin:
 
     @staticmethod
     def _ordered_finalized_blocks(state: _StreamState) -> list:
-        """按 index 排序产出已终结的块（跳过仍在 pending 的 tool 块）。
+        """按 index 返回可提交的块，含尚未收到 block_stop 的正文和思考。
 
-        同时服务于 message_stop 的权威块数组产出（max_tokens 截断在
-        tool args 中间时，半截 tool_use 不得进入）与中断快照。零信息块
-        （见 _is_zero_info_block）一并剔除。
+        跳过半截工具块，合并文字后剔除零信息块。返回状态持有的块，后续
+        取块时会在原有对象上合并新增文字。供快照和 message_stop 共用。
         """
         blocks = []
         for idx in sorted(state.blocks_by_index):
             if idx in state.pending_tools:
                 continue
-            block = state.blocks_by_index[idx]
-            if (buf := state.text_suffixes.pop(idx, None)) is not None:
-                if isinstance(block, TextBlock):
-                    block.text += buf.getvalue()
-                elif isinstance(block, ThinkingBlock):
-                    block.thinking += buf.getvalue()
+            block = state.block_with_current_text(idx)
             if _is_zero_info_block(block):
                 continue
             blocks.append(block)

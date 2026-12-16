@@ -394,12 +394,17 @@ def test_anthropic_snapshot_then_finalize_interleaved_blocks():
     acc = provider.create_accumulator()
     state = _StreamState()
     acc.state = state
-    blocks = ((1, "text", "content"), (0, "thinking", "reasoning_content"))
-    for idx, kind, _ in blocks:
+    blocks = (
+        (2, "text", "content", ("再", "见🙂")),
+        (1, "text", "content", ("答\r", "\n案")),
+        (0, "thinking", "reasoning_content", ("先", "想")),
+    )
+    for idx, kind, _, _ in blocks:
         provider._on_block_start(state, {"index": idx, "content_block": {"type": kind}})
 
-    for piece in ("甲\r", "\n乙🙂"):
-        for idx, kind, field in blocks:
+    for step in range(2):
+        for idx, kind, field, pieces in blocks:
+            piece = pieces[step]
             frame = provider._on_block_delta(
                 state,
                 {"index": idx, "delta": {"type": f"{kind}_delta", kind: piece}},
@@ -408,17 +413,19 @@ def test_anthropic_snapshot_then_finalize_interleaved_blocks():
                 1.0,
             )
             assert frame is not None and getattr(frame, field) == piece
-        if piece == "甲\r":
+        if step == 0:
             for _ in range(2):
                 assert provider.snapshot_blocks(acc) == [
-                    ThinkingBlock(thinking="甲\r", signature=""),
-                    TextBlock(text="甲\r"),
+                    ThinkingBlock(thinking="先", signature=""),
+                    TextBlock(text="答\r"),
+                    TextBlock(text="再"),
                 ]
 
     final = provider._build_final_response(state, "m", "r", 1.0)
     assert final.content_blocks == [
-        ThinkingBlock(thinking="甲\r\n乙🙂", signature=""),
-        TextBlock(text="甲\r\n乙🙂"),
+        ThinkingBlock(thinking="先想", signature=""),
+        TextBlock(text="答\r\n案"),
+        TextBlock(text="再见🙂"),
     ]
     assert provider.snapshot_blocks(acc) == final.content_blocks
 

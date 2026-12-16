@@ -365,7 +365,11 @@ async def test_interrupt_mid_tool_args_keeps_text_and_drops_half_call(
 @pytest.mark.probe_env(models=[INTERRUPT_MODEL], provider_extra=ANTHROPIC)
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_interrupt_before_text_block_stop_persists_snapshot(probe: Probe) -> None:
+@pytest.mark.parametrize("take_snapshot", [True, False], ids=["midjoin", "direct"])
+async def test_interrupt_before_text_block_stop_persists_text(
+    probe: Probe, take_snapshot: bool
+) -> None:
+    expected_text = "还没说完"
     probe.register(
         INTERRUPT_MODEL,
         Turn.of(
@@ -388,9 +392,9 @@ async def test_interrupt_before_text_block_stop_persists_snapshot(probe: Probe) 
         await session.send("start")
         await asyncio.wait_for(reached.wait(), timeout=15)
         await session.watch.expect("text", where={"content": "说完"}, within=15)
-        async with midjoin_snapshot(probe, session.session_id) as snapshot:
-            snapshot_text = snapshot["uncommitted"]["content"]
-            assert snapshot_text == "还没说完", snapshot
+        if take_snapshot:
+            async with midjoin_snapshot(probe, session.session_id) as snapshot:
+                assert snapshot["uncommitted"]["content"] == expected_text, snapshot
         response = await session.interrupt()
         assert response.get("ok") is True, response
         await session.watch.expect("interrupted", within=15)
@@ -401,11 +405,11 @@ async def test_interrupt_before_text_block_stop_persists_snapshot(probe: Probe) 
         for message in probe.history(session).messages()
         if message["role"] == "assistant"
     )
-    assert message_semantics(assistant)["content"] == snapshot_text
+    assert message_semantics(assistant)["content"] == expected_text
     assert assistant["stop_reason"] == "interrupted", assistant
     assert (await session.chat("continue")).data["result"] == "after interrupt"
     assert assistant_wire(probe, INTERRUPT_MODEL, 1) == [
-        {"type": "text", "text": "还没说完"}
+        {"type": "text", "text": expected_text}
     ]
 
 
