@@ -605,17 +605,24 @@ def tui_cpu_sampling_notes(results: Sequence[SuiteResult]) -> list[str]:
     for result in results:
         if result.suite != "tui":
             continue
-        runs = _config_of(result).get("runs", [])
+        runs = _config_of(result).get("runs")
+        if not isinstance(runs, list) or not runs:
+            continue
         totals[result.side] = totals.get(result.side, 0) + len(runs)
         missing[result.side] = missing.get(result.side, 0) + sum(
-            run["cpu_ratio"] is None for run in runs
+            not isinstance(run, Mapping) or _as_float(run.get("cpu_ratio")) is None
+            for run in runs
         )
     if not any(missing.values()):
         return []
     counts = "、".join(
-        f"{side} 缺 {missing[side]}/{totals[side]} 次" for side in sorted(missing)
+        f"{side} 缺 {missing[side]}/{totals[side]} 次" for side in sorted(totals)
     )
-    return [f"tui.tui_cpu_ratio 采样不完整（{counts}），CPU 比较仅基于有效样本"]
+    has_both = all(
+        totals.get(side, 0) > missing.get(side, 0) for side in ("base", "head")
+    )
+    detail = "CPU 比较仅基于有效样本" if has_both else "缺少双侧有效样本，无法比较 CPU"
+    return [f"tui.tui_cpu_ratio 采样不完整（{counts}），{detail}"]
 
 
 def build_comparisons(

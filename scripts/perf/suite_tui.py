@@ -4,7 +4,7 @@
 契约（§2 CLI / §3 输出 JSON）见 ``common.py`` 模块头的编号表；口径（指标映射、档位、
 环境隔离与清理）即本文件的实现。真网关（side 的 wing-gateway）+ 真 TUI（side 的
 release wing），假 Provider 按 3000 tok/s 灌语料并每 400 帧插一行
-``⟦M#####⟧`` 标记，``lag = 标记出现在 pty 字节流 − Provider 发射``。
+``⟦M#####⟧`` 标记。``lag`` 从 Provider 开始写 socket 算到 PTY 读到标记，包含 socket 写入等待。
 
 指标只取 3000 tok/s 档（``--quick`` 单次 6s；默认档额外跑一次 30000 tok/s，仅信息性、
 不进指标）；命中率低于 0.6 时照常出指标、但在 meta.notes 标注"低置信"。一次测量若

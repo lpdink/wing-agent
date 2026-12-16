@@ -55,7 +55,7 @@ STATE: dict[str, object] = {}
 
 
 def _log_emit(seq: int, kind: str, chars: int, planned: float, sent: float) -> None:
-    """每帧的计划/实际发射时刻写 JSONL（量显示延迟用；同机 perf_counter 跨进程可比）。"""
+    """成功写出一帧后记下计划时刻和写 socket 前的单调时钟读数。"""
     handle: IO[str] | None = STATE.get("emit")  # type: ignore[assignment]
     if handle is None:
         return

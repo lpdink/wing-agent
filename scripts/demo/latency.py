@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """端到端**显示延迟**水位尺：Provider 每 N 帧插一行 ``⟦M#####⟧``，在真 TUI 的
-pty 字节流里找它首次出现 → ``lag = 出现在终端 − Provider 发射``。
+pty 字节流里找它首次出现。``lag`` 从 Provider 开始写 socket 算到 PTY 读到标记，
+因此包括 socket 写入等待。Provider 和 PTY 同机，使用可跨进程比较的 ``perf_counter()``。
 
 量的是用户真正感受到的那条链：Provider → 网关 → WS → TUI 读任务 → 事件通道 →
 帧闸门(16ms) → 终端写出。标记独占一行（短行不折行），所以字节流里必然连续。
@@ -284,6 +285,7 @@ def run_rate(
                     resends += 1
                     typed_at = time.perf_counter()
                     cpu_start = cpu_sample(pid)
+            # 最后一次 select 即使超时，等待期间仍在观测 PTY。
             read_end = time.perf_counter()
             if cpu_start is not None:
                 cpu_end = cpu_sample(pid)

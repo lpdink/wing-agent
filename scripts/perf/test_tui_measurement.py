@@ -63,11 +63,18 @@ def test_window(
             return final
         return {1: 0.125, 2: 0.15}[now]
 
+    def select_pty(*args: object) -> tuple[list[int], list[int], list[int]]:
+        if now == 2.9:
+            tick(3 - now)
+            return [], [], []
+        return [11], [], []
+
     def read(fd: int, size: int) -> bytes:
-        tick(1)
-        if now < 3:
+        if now < 2:
+            tick(1)
             return b"Esc "
-        emit.write_text('{"seq":0,"sent":2.8}\n{"seq":400,"sent":3}\n')
+        tick(2.9 - now)
+        emit.write_text('{"seq":0,"sent":2.7}\n{"seq":400,"sent":3}\n')
         return "⟦M00000⟧".encode()
 
     def stop() -> None:
@@ -79,7 +86,7 @@ def test_window(
     monkeypatch.setattr(latency, "os", Mock(environ={}, read=read))
     monkeypatch.setattr(latency, "pty", Mock(fork=lambda: (10, 11)))
     monkeypatch.setattr(latency, "fcntl", Mock())
-    monkeypatch.setattr(latency, "select", Mock(select=lambda *args: ([11], [], [])))
+    monkeypatch.setattr(latency, "select", Mock(select=select_pty))
     monkeypatch.setattr(latency, "process_cpu_seconds", sample)
     monkeypatch.setattr(
         latency,
@@ -215,3 +222,23 @@ def test_report_shows_partial_cpu_sampling(quick: bool) -> None:
         f"tui.tui_cpu_ratio 采样不完整（base 缺 {base_missing}/3 次、head 缺 2/3 次）"
         in visible
     )
+
+
+@pytest.mark.parametrize(
+    "base_runs", [[], [{"cpu_ratio": None}]], ids=["no-runs", "no-cpu"]
+)
+def test_report_without_cpu_comparison(
+    base_runs: list[dict[str, float | None]],
+) -> None:
+    results = []
+    for side, runs in (("base", base_runs), ("head", [{"cpu_ratio": None}, {}])):
+        out = suite.SuiteOutput("tui", side, 1)
+        out.setting("runs", runs)
+        results.append(ab.SuiteResult.parse(out.payload(), Path("unused.json")))
+
+    comparisons, notes = ab.build_comparisons(results, ab.Thresholds())
+    assert not comparisons
+    assert len(notes) == 1
+    assert "head 缺 2/2 次" in notes[0]
+    assert "缺少双侧有效样本，无法比较 CPU" in notes[0]
+    assert "0/0" not in notes[0]
