@@ -15,7 +15,7 @@ pty 字节流里找它首次出现 → ``lag = 出现在终端 − Provider 发�
   （上游 TCP 反压会一路传回 Provider，Provider 侧的时间戳也已经漂了）。
 
 ``--json`` 只是给脚本/流水线加的一路**机器可读**输出（``{meta, measurements[]}``，与表格
-同源同口径，非有限值写作 ``null``）；不带它时行为与从前一字不差。perf 的 A/B 套件
+同源同口径，非有限值写作 ``null``）。perf 的 A/B 套件
 （``scripts/perf/suite_tui.py``）在进程内调用 :func:`run_rate`，不经过 CLI。
 
 与 `lag_marker.py`（fast-stream 时代的 CTE 工具）同源；这里接的是本仓库自己的
@@ -47,6 +47,9 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO / "libs" / "wing-probe"))
+
+from wing_probe.procsample import CpuSampleError, process_cpu_seconds  # noqa: E402
 
 import env  # noqa: E402  (scripts/demo 内部共用模块：ready 行解析等)
 
@@ -66,22 +69,33 @@ MIN_COVERAGE = 0.4
 RESEND_LIMIT = 3
 
 
-def cpu_seconds(pid: int) -> float:
-    """进程累计 CPU 时间（秒）。ps 的 time 字段是 mm:ss.ss / hh:mm:ss，手动解析。"""
-    result = subprocess.run(
-        ["ps", "-o", "time=", "-p", str(pid)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    raw = result.stdout.strip()
-    if not raw:
+def cpu_sample(pid: int) -> tuple[float, float] | None:
+    try:
+        value = process_cpu_seconds(pid)
+    except (CpuSampleError, OSError, ValueError, IndexError) as exc:
+        print(f"[latency] CPU sample unavailable: {exc}", file=sys.stderr)
+        return None
+    return time.perf_counter(), value
+
+
+def cpu_percent(
+    start: tuple[float, float] | None, end: tuple[float, float] | None
+) -> float:
+    if start is None or end is None:
         return float("nan")
-    parts = [float(p) for p in raw.split(":")]
-    total = 0.0
-    for part in parts:
-        total = total * 60 + part
-    return total
+    start_wall, start_cpu = start
+    end_wall, end_cpu = end
+    wall_elapsed = end_wall - start_wall
+    cpu_elapsed = end_cpu - start_cpu
+    if (
+        not math.isfinite(wall_elapsed)
+        or not math.isfinite(cpu_elapsed)
+        or wall_elapsed <= 0
+        or cpu_elapsed < 0
+    ):
+        print("[latency] invalid CPU measurement window", file=sys.stderr)
+        return float("nan")
+    return 100 * cpu_elapsed / wall_elapsed
 
 
 def wing_bin() -> Path:
@@ -215,7 +229,7 @@ def run_rate(
         typed_at = 0.0
         resends = 0
         total_bytes = 0
-        cpu_start = cpu_at = float("nan")
+        cpu_start = cpu_end = None
         # 滚动窗口：等 TUI 真的画出首屏（欢迎屏上的提示行）再送 prompt。固定 sleep
         # 会在高负载下抢跑——keystroke 落进还没开始读 stdin 的进程，整档就白测。
         recent = bytearray()
@@ -258,7 +272,7 @@ def run_rate(
                     os.write(fd, b"go\r")
                     typed = True
                     typed_at = time.perf_counter()
-                    cpu_start = cpu_seconds(pid)
+                    cpu_start = cpu_sample(pid)
                 if (
                     resend_after is not None
                     and typed
@@ -269,9 +283,10 @@ def run_rate(
                     os.write(fd, b"go\r")
                     resends += 1
                     typed_at = time.perf_counter()
-                    cpu_start = cpu_seconds(pid)
-                if typed and cpu_start == cpu_start:
-                    cpu_at = cpu_seconds(pid)
+                    cpu_start = cpu_sample(pid)
+            read_end = time.perf_counter()
+            if cpu_start is not None:
+                cpu_end = cpu_sample(pid)
         finally:
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 try:
@@ -298,7 +313,10 @@ def run_rate(
                 continue
             seq = int(record.get("seq", -1))
             if seq >= 0 and seq % marker_every == 0:
-                sent.setdefault(seq // marker_every, float(record["sent"]))
+                # Provider 在 PTY 停读后才关闭，收尾期间发出的标记没有观测机会。
+                sent_at = float(record["sent"])
+                if sent_at <= read_end:
+                    sent.setdefault(seq // marker_every, sent_at)
     if not keep:
         emit.unlink(missing_ok=True)
 
@@ -339,19 +357,11 @@ def run_rate(
         return ordered[min(len(ordered) - 1, int(len(ordered) * q))]
 
     quarter = max(1, len(lag) // 4)
-    window = (
-        0.0
-        if cpu_at != cpu_at or cpu_start != cpu_start
-        else max(0.0, cpu_at - cpu_start)
-    )
-    elapsed = max(0.001, time.perf_counter() - (typed_at or started))
     coverage = len(lag) / len(sent) if sent else 0.0
     return {
         "rate": rate,
         "coverage": coverage,
-        "cpu": 100.0 * window / elapsed
-        if elapsed > 0 and window == window
-        else float("nan"),
+        "cpu": cpu_percent(cpu_start, cpu_end),
         "markers": len(sent),
         "missing": missing,
         "min": min(lag) if lag else float("nan"),
