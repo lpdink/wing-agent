@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from _metrics_helpers import scrape_metrics
 
 from wing_probe import Probe, Turn, Usage, read_only_connect
 
@@ -68,6 +69,12 @@ async def test_audit_rollback_does_not_leave_phantom_usage(probe: Probe) -> None
             assert failed_audit.data["subtype"] == "success", failed_audit.data
             assert failed_audit.data["usage"]["input_tokens"] == 101
             await _assert_audit_matches_usage(probe, db_path, prompts=[], messages=1)
+            metrics = await scrape_metrics(probe.driver_required.http)
+            # 首次写入与块外补写各失败一次，被拦下的汇总语句不增加错误计数。
+            assert (
+                metrics.value("wing_errors_total", component="db", kind="write_failed")
+                == 2
+            )
         finally:
             conn.execute("DROP TRIGGER probe_fail_llm")
 
