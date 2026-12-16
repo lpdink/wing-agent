@@ -413,6 +413,9 @@ async fn fetch_messages(session_id: &str) -> Result<Vec<Value>> {
 }
 
 /// Take up to `n` matches from the requested end, returning them in history order.
+///
+/// If `n` covers the exact input length, `tail` takes every match. Scanning
+/// forward then avoids reversing the results and preserves decode diagnostic order.
 fn select_rows(
     rows: impl DoubleEndedIterator<Item = Value> + ExactSizeIterator,
     filter: Filter,
@@ -886,17 +889,17 @@ mod tests {
         let rows = [
             tool_result_msg(),
             json!({"role": "user", "uuid": "u1", "content": ""}),
-            assistant_msg(),
+            json!({"role": "assistant", "content": "", "reasoning_content": "thinking"}),
+            json!({"role": "assistant", "uuid": "a1", "content": "answer"}),
             json!({"role": "user", "uuid": "u2", "content": ""}),
-            json!({"role": "user", "uuid": "u3", "content": ""}),
             tool_result_msg(),
         ];
         for (from_head, expected_visits, expected_uuids) in
-            [(true, 4, ["u1", "u2"]), (false, 3, ["u2", "u3"])]
+            [(true, 4, ["u1", "a1"]), (false, 3, ["a1", "u2"])]
         {
             let mut visits = 0;
             let input = rows.iter().cloned().inspect(|_| visits += 1);
-            let selected = select_rows(input, filter("user"), 2, from_head);
+            let selected = select_rows(input, filter("user,content"), 2, from_head);
             assert_eq!(visits, expected_visits, "from_head={from_head}");
             let uuids: Vec<_> = selected
                 .iter()
@@ -933,6 +936,23 @@ mod tests {
                 let raw: Vec<_> = selected.into_iter().map(|row| row.raw).collect();
                 assert_eq!(raw, expected_rows, "{name}, n={n}, from_head={from_head}");
             }
+        }
+    }
+
+    #[test]
+    fn tail_scans_forward_when_the_limit_covers_the_input() {
+        let rows = corpus();
+        for n in [rows.len(), usize::MAX] {
+            let mut visited = Vec::new();
+            let input = rows
+                .iter()
+                .enumerate()
+                .inspect(|(index, _)| visited.push(*index))
+                .map(|(_, row)| row.clone());
+            let selected = select_rows(input, filter("user,content"), n, false);
+            assert_eq!(visited, [0, 1, 2], "n={n}");
+            let raw: Vec<_> = selected.into_iter().map(|row| row.raw).collect();
+            assert_eq!(raw, rows[..2], "n={n}");
         }
     }
 
