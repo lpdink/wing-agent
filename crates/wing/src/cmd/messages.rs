@@ -382,8 +382,8 @@ async fn run_messages(
 ) -> ExitCode {
     match fetch_messages(session_id).await {
         Ok(messages) => {
-            let rows: Vec<HistoryRow> = messages.into_iter().map(HistoryRow::new).collect();
-            let selected = select_rows(&rows, filter, n, from_head);
+            let rows = messages.into_iter().map(HistoryRow::new);
+            let selected = select_rows(rows, filter, n, from_head);
 
             if json {
                 common::print_json_compact(&json_payload(&selected, filter));
@@ -413,26 +413,25 @@ async fn fetch_messages(session_id: &str) -> Result<Vec<Value>> {
     Ok(resp.messages)
 }
 
-/// The rows to print: the filter's selection, then the first (`head`) or last
-/// (`tail`) `n` of it.
-fn select_rows(rows: &[HistoryRow], filter: Filter, n: usize, from_head: bool) -> Vec<&HistoryRow> {
-    let selected = filter_messages(rows, filter);
-    if from_head {
-        selected.into_iter().take(n).collect()
+/// Take up to `n` matches from the requested end, returning them in history order.
+fn select_rows(
+    rows: impl DoubleEndedIterator<Item = HistoryRow> + ExactSizeIterator,
+    filter: Filter,
+    n: usize,
+    from_head: bool,
+) -> Vec<HistoryRow> {
+    let forward = from_head || n >= rows.len();
+    let matched = rows.filter(|row| match &row.view {
+        Some(msg) => filter.matches(msg),
+        None => matches!(filter, Filter::All),
+    });
+    if forward {
+        matched.take(n).collect()
     } else {
-        let start = selected.len().saturating_sub(n);
-        selected.into_iter().skip(start).collect()
+        let mut tail: Vec<_> = matched.rev().take(n).collect();
+        tail.reverse();
+        tail
     }
-}
-
-/// Filter rows by element.
-fn filter_messages(rows: &[HistoryRow], filter: Filter) -> Vec<&HistoryRow> {
-    rows.iter()
-        .filter(|row| match &row.view {
-            Some(msg) => filter.matches(msg),
-            None => matches!(filter, Filter::All),
-        })
-        .collect()
 }
 
 /// Body lines of one message under a filter (header/separator excluded).
@@ -511,7 +510,7 @@ fn push_paragraph(lines: &mut Vec<String>, text: &str) {
 
 /// The `--json` payload for the selected rows: stripped element records for an
 /// element filter, raw payloads (verbatim) for `all`.
-fn json_payload(selected: &[&HistoryRow], filter: Filter) -> Vec<Value> {
+fn json_payload(selected: &[HistoryRow], filter: Filter) -> Vec<Value> {
     match filter {
         Filter::All => selected.iter().map(|row| row.raw.clone()).collect(),
         Filter::Elements(selection) => selected
@@ -606,7 +605,7 @@ fn header_line(row: &HistoryRow) -> String {
     format!("[{role}] {uuid}")
 }
 
-fn print_messages(rows: &[&HistoryRow], filter: Filter) {
+fn print_messages(rows: &[HistoryRow], filter: Filter) {
     if rows.is_empty() {
         println!("No messages matching filter '{filter}'.");
         return;
@@ -652,8 +651,13 @@ mod tests {
         })
     }
 
-    fn rows(values: Vec<Value>) -> Vec<HistoryRow> {
-        values.into_iter().map(HistoryRow::new).collect()
+    fn filter_messages(values: &[Value], filter: Filter) -> Vec<HistoryRow> {
+        select_rows(
+            values.iter().cloned().map(HistoryRow::new),
+            filter,
+            values.len(),
+            true,
+        )
     }
 
     fn decoded(value: Value) -> SessionMessage {
@@ -767,10 +771,7 @@ mod tests {
 
     #[test]
     fn filter_by_role() {
-        let msgs = rows(vec![
-            assistant_msg(),
-            json!({"role": "user", "content": "hi"}),
-        ]);
+        let msgs = [assistant_msg(), json!({"role": "user", "content": "hi"})];
         assert_eq!(filter_messages(&msgs, filter("user")).len(), 1);
         assert_eq!(filter_messages(&msgs, filter("assistant")).len(), 1);
         assert_eq!(filter_messages(&msgs, filter("all")).len(), 2);
@@ -779,7 +780,7 @@ mod tests {
     #[test]
     fn filter_reasoning_requires_non_empty_assistant_reasoning() {
         let empty = json!({"role": "assistant", "reasoning_content": ""});
-        let msgs = rows(vec![assistant_msg(), empty]);
+        let msgs = [assistant_msg(), empty];
         // Empty-string reasoning is not a reasoning message.
         assert_eq!(filter_messages(&msgs, filter("reasoning")).len(), 1);
 
@@ -787,7 +788,7 @@ mod tests {
         // another role is not reasoning to select (nor to render — that is the
         // same rule, read once).
         let foreign = json!({"role": "user", "content": "hi", "reasoning_content": "r"});
-        let msgs = rows(vec![foreign.clone()]);
+        let msgs = [foreign.clone()];
         assert!(filter_messages(&msgs, filter("reasoning")).is_empty());
         let msg = decoded(foreign);
         assert!(!Element::Reasoning.carried_by(&msg));
@@ -804,20 +805,20 @@ mod tests {
         // Element-wise selection: carrying tool calls does not disqualify a message from yielding its text —
         // the old purity rule ("no tool_calls") silently dropped every tool-call turn's narration. Tool-only
         // messages still pass no `content`: there is no text to strip.
-        let msgs = rows(vec![
+        let msgs = [
             assistant_msg(),
             json!({"role": "assistant", "content": "plain"}),
             json!({
                 "role": "assistant",
                 "tool_calls": [{"id": "t", "name": "Bash"}]
             }),
-        ]);
+        ];
         assert_eq!(filter_messages(&msgs, filter("content")).len(), 2);
     }
 
     #[test]
     fn filter_tool_result_selects_tool_role() {
-        let msgs = rows(vec![assistant_msg(), tool_result_msg()]);
+        let msgs = [assistant_msg(), tool_result_msg()];
         assert_eq!(filter_messages(&msgs, filter("tool_result")).len(), 1);
         assert_eq!(filter_messages(&msgs, filter("tool_call")).len(), 1);
     }
@@ -829,19 +830,19 @@ mod tests {
         let empty = json!({"role": "assistant", "content": "x", "tool_calls": []});
         let null = json!({"role": "assistant", "content": "x", "tool_calls": null});
         let absent = json!({"role": "assistant", "content": "x"});
-        let msgs = rows(vec![empty, null, absent, assistant_msg()]);
+        let msgs = [empty, null, absent, assistant_msg()];
         assert_eq!(filter_messages(&msgs, filter("tool_call")).len(), 1);
         assert_eq!(filter_messages(&msgs, filter("content")).len(), 4);
     }
 
     #[test]
     fn undecodable_row_only_matches_all() {
-        let msgs = rows(vec![
+        let msgs = [
             json!({"invalid": "message"}),
             json!({"role": "user", "content": "hi"}),
             assistant_msg(),
             tool_result_msg(),
-        ]);
+        ];
         // Element filters keep selecting their real rows, never the undecodable
         // one (the old sniffing had no role to match either).
         assert_eq!(filter_messages(&msgs, filter("user")).len(), 1);
@@ -865,62 +866,88 @@ mod tests {
         // One mismatched mirrored field (here `uuid`) fails the whole decode: the row leaves every element
         // filter — even one unrelated to the bad field — and prints without a body. Out-of-contract payloads
         // only: `serialize_message` types every field, so the backend never produces this.
-        let msgs = rows(vec![
+        let msgs = [
             json!({"role": "user", "content": "hi", "uuid": 5}),
             json!({"role": "user", "content": "real"}),
-        ]);
+        ];
         assert_eq!(filter_messages(&msgs, filter("user")).len(), 1);
         assert_eq!(filter_messages(&msgs, filter("all")).len(), 2);
-        assert_eq!(header_line(&msgs[0]), "[unknown] ");
+        assert_eq!(header_line(&HistoryRow::new(msgs[0].clone())), "[unknown] ");
 
         // The same holds for a feature element when the mistyped field is
         // unrelated to it: bad `tool_calls` kills a `--filter reasoning` match.
-        let msgs = rows(vec![json!({
+        let msgs = [json!({
             "role": "assistant",
             "content": "x",
             "reasoning_content": "r",
             "tool_calls": "oops"
-        })]);
+        })];
         assert_eq!(filter_messages(&msgs, filter("reasoning")).len(), 0);
     }
 
     // ── head / tail slicing over the selection ───────
 
     #[test]
-    fn select_rows_slices_the_filtered_run() {
-        let corpus = rows(vec![
-            json!({"role": "user", "uuid": "u1", "content": "one"}),
+    fn select_rows_stops_at_the_requested_match_from_each_end() {
+        let rows = [
+            tool_result_msg(),
+            json!({"role": "user", "uuid": "u1", "content": ""}),
             assistant_msg(),
-            json!({"role": "user", "uuid": "u2", "content": "two"}),
-        ]);
+            json!({"role": "user", "uuid": "u2", "content": ""}),
+            json!({"role": "user", "uuid": "u3", "content": ""}),
+            tool_result_msg(),
+        ];
+        for (from_head, expected_visits, expected_uuids) in
+            [(true, 4, ["u1", "u2"]), (false, 3, ["u2", "u3"])]
+        {
+            let mut visits = 0;
+            let input = rows.iter().cloned().inspect(|_| visits += 1);
+            let selected = select_rows(input.map(HistoryRow::new), filter("user"), 2, from_head);
+            assert_eq!(visits, expected_visits, "from_head={from_head}");
+            let uuids: Vec<_> = selected
+                .iter()
+                .map(|row| row.raw["uuid"].as_str().unwrap())
+                .collect();
+            assert_eq!(uuids, expected_uuids);
+        }
+    }
 
-        // head / tail take from the *selected* run — `user` skips the middle
-        // assistant row for both.
-        let head = select_rows(&corpus, filter("user"), 1, true);
-        assert_eq!(header_line(head[0]), "[user] u1");
-        let tail = select_rows(&corpus, filter("user"), 1, false);
-        assert_eq!(header_line(tail[0]), "[user] u2");
-
-        // A union keeps the order of the log, so the two endpoints differ the
-        // same way (`user,content` also selects the assistant row).
-        let head = select_rows(&corpus, filter("user,content"), 1, true);
-        assert_eq!(header_line(head[0]), "[user] u1");
-        let tail = select_rows(&corpus, filter("user,content"), 1, false);
-        assert_eq!(header_line(tail[0]), "[user] u2");
-
-        // n over the selection is clamped, not padded — and a selection with
-        // no match stays empty from both ends.
-        assert_eq!(select_rows(&corpus, filter("user"), 99, true).len(), 2);
-        assert_eq!(select_rows(&corpus, filter("user"), 0, false).len(), 0);
-        assert!(select_rows(&corpus, filter("tool_result"), 10, true).is_empty());
+    #[test]
+    fn select_rows_handles_zero_huge_and_unmet_limits() {
+        let rows = [
+            assistant_msg(),
+            tool_result_msg(),
+            json!({"role": "system", "content": "[rewind_to_root]"}),
+        ];
+        let cases: &[(_, _, _, &[Value])] = &[
+            ("all", 0, 0, &[]),
+            ("content", 0, 0, &[]),
+            ("all", usize::MAX, rows.len(), &rows),
+            ("content", 2, rows.len(), &rows[..1]),
+            ("content", usize::MAX, rows.len(), &rows[..1]),
+            ("user", 1, rows.len(), &[]),
+        ];
+        for from_head in [true, false] {
+            for &(name, n, expected_visits, expected_rows) in cases {
+                let mut visits = 0;
+                let input = rows.iter().cloned().inspect(|_| visits += 1);
+                let selected = select_rows(input.map(HistoryRow::new), filter(name), n, from_head);
+                assert_eq!(
+                    visits, expected_visits,
+                    "{name}, n={n}, from_head={from_head}"
+                );
+                let raw: Vec<_> = selected.into_iter().map(|row| row.raw).collect();
+                assert_eq!(raw, expected_rows, "{name}, n={n}, from_head={from_head}");
+            }
+        }
     }
 
     // ── the matrix: no unselected section ever leaks ──
 
     /// One row per element, each carrying a unique sentinel — the whole
     /// vocabulary in one corpus.
-    fn corpus() -> Vec<HistoryRow> {
-        rows(vec![
+    fn corpus() -> [Value; 3] {
+        [
             json!({"role": "user", "uuid": "u-user", "content": "USER-TEXT"}),
             json!({
                 "role": "assistant",
@@ -935,7 +962,7 @@ mod tests {
                 "tool_call_id": "call-1",
                 "content": "RESULT-BODY",
             }),
-        ])
+        ]
     }
 
     /// One sentinel per element, in `Element::ALL` order — text and `--json`
@@ -951,7 +978,7 @@ mod tests {
 
     /// Every rendered line of the selected rows (headers included — they are
     /// part of what the command prints).
-    fn render(rows: &[&HistoryRow], filter: Filter) -> String {
+    fn render(rows: &[HistoryRow], filter: Filter) -> String {
         rows.iter()
             .flat_map(|row| {
                 std::iter::once(header_line(row)).chain(match &row.view {
@@ -968,11 +995,11 @@ mod tests {
         // `all` is "no filter", not just the union of the vocabulary: a row whose role no element owns (the
         // `[rewind_to_root]` sentinel, `role: "system"`) carries text no filter name selects. Rendering nothing
         // for a selected row is the silent content loss this module exists to prevent (`--json` still prints it).
-        let rows = rows(vec![json!({
+        let rows = [json!({
             "role": "system",
             "uuid": "u-sys",
             "content": "[rewind_to_root]"
-        })]);
+        })];
         let selected = filter_messages(&rows, filter("all"));
         assert_eq!(selected.len(), 1);
         assert!(render(&selected, filter("all")).contains("[rewind_to_root]"));
@@ -1004,10 +1031,10 @@ mod tests {
 
     #[test]
     fn a_row_no_element_owns_is_selected_by_all_only() {
-        let rows = rows(vec![
+        let rows = [
             json!({"role": "system", "uuid": "u-sys", "content": "[rewind_to_root]"}),
             json!({"role": "user", "uuid": "u-user", "content": "USER-TEXT"}),
-        ]);
+        ];
         assert_eq!(filter_messages(&rows, filter("all")).len(), 2);
         assert_eq!(filter_messages(&rows, filter("user,content")).len(), 1);
 
@@ -1441,10 +1468,10 @@ mod tests {
 
     #[test]
     fn json_payload_strips_named_filters_and_keeps_all_verbatim() {
-        let msgs = rows(vec![
+        let msgs = [
             assistant_msg(),
             json!({"role": "user", "uuid": "u2", "content": "hi"}),
-        ]);
+        ];
         // Element filters: stripped records — no `role`, no foreign sections.
         assert_eq!(
             json_payload(
@@ -1482,36 +1509,38 @@ mod tests {
     #[test]
     fn header_line_fallbacks() {
         // Missing role (but decodable) → [unknown], like the sniffing era.
-        let no_role = rows(vec![json!({"content": "x"})]);
-        assert_eq!(header_line(&no_role[0]), "[unknown] ");
+        let no_role = HistoryRow::new(json!({"content": "x"}));
+        assert_eq!(header_line(&no_role), "[unknown] ");
 
         // Undecodable payload → [unknown] header as well.
-        let undecodable = rows(vec![json!({"invalid": "message"})]);
-        assert_eq!(header_line(&undecodable[0]), "[unknown] ");
+        let undecodable = HistoryRow::new(json!({"invalid": "message"}));
+        assert_eq!(header_line(&undecodable), "[unknown] ");
 
         // Normal case keeps role + uuid.
-        let normal = rows(vec![assistant_msg()]);
-        assert_eq!(header_line(&normal[0]), "[assistant] u1");
+        let normal = HistoryRow::new(assistant_msg());
+        assert_eq!(header_line(&normal), "[assistant] u1");
         // uuid absent → empty (no "null").
-        let no_uuid = rows(vec![json!({"role": "user", "content": "x"})]);
-        assert_eq!(header_line(&no_uuid[0]), "[user] ");
+        let no_uuid = HistoryRow::new(json!({"role": "user", "content": "x"}));
+        assert_eq!(header_line(&no_uuid), "[user] ");
     }
 
     #[test]
     fn raw_payload_is_kept_verbatim_for_json() {
-        // `--json` under `all` prints the raw payloads, so unknown fields
-        // survive and the serialized array matches the fetched one byte for
-        // byte (element filters build stripped records instead — see above).
-        let fetched = vec![
-            json!({"role": "assistant", "content": "x", "usage": {"in": 1}}),
+        let fetched = [
             json!({"role": "user", "content": "y"}),
+            json!({"role": "assistant", "content": "x", "usage": {"in": 1}}),
+            json!(["undecodable"]),
         ];
-        let fetched_json = serde_json::to_string(&fetched).unwrap();
-
-        let msgs = rows(fetched);
-        let selected = filter_messages(&msgs, filter("all"));
-        let raw = json_payload(&selected, filter("all"));
-        assert_eq!(serde_json::to_string(&raw).unwrap(), fetched_json);
-        assert!(serde_json::to_string(&raw).unwrap().contains("\"usage\""));
+        for (from_head, expected) in [(true, &fetched[..2]), (false, &fetched[1..])] {
+            let mut visits = 0;
+            let input = fetched.iter().cloned().inspect(|_| visits += 1);
+            let selected = select_rows(input.map(HistoryRow::new), Filter::All, 2, from_head);
+            assert_eq!(visits, 2, "from_head={from_head}");
+            assert_eq!(
+                serde_json::to_vec(&json_payload(&selected, Filter::All)).unwrap(),
+                serde_json::to_vec(expected).unwrap(),
+                "from_head={from_head}"
+            );
+        }
     }
 }
