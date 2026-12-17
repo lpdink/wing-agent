@@ -19,9 +19,11 @@
 
 from __future__ import annotations
 
+import heapq
 import mimetypes
 import os
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from .protocol import EntryType
@@ -135,9 +137,17 @@ def _guess_mime(name: str) -> str | None:
     return mimetypes.guess_type(name)[0]
 
 
-def _describe(name: str, path: str, st: os.stat_result) -> Entry:
+@dataclass(frozen=True, slots=True)
+class _Candidate:
+    name: str
+    mode: int
+    size: int
+    mtime: float
+
+
+def _describe(path: str, candidate: _Candidate) -> Entry:
     """``lstat`` 结果 → 条目的公共形状（口径见模块 docstring）。"""
-    mode = st.st_mode
+    name, mode = candidate.name, candidate.mode
     if stat.S_ISLNK(mode):
         target = _symlink_target(path)
         return Entry(
@@ -145,7 +155,7 @@ def _describe(name: str, path: str, st: os.stat_result) -> Entry:
             path=path,
             type="symlink",
             size=None,
-            mtime=st.st_mtime,
+            mtime=candidate.mtime,
             mime=None,
             symlink_target=None if target is None else _wire_text(target),
             broken=not os.path.exists(path),
@@ -156,7 +166,7 @@ def _describe(name: str, path: str, st: os.stat_result) -> Entry:
             path=path,
             type="dir",
             size=None,
-            mtime=st.st_mtime,
+            mtime=candidate.mtime,
             mime=None,
             symlink_target=None,
             broken=False,
@@ -166,8 +176,8 @@ def _describe(name: str, path: str, st: os.stat_result) -> Entry:
             name=name,
             path=path,
             type="file",
-            size=st.st_size,
-            mtime=st.st_mtime,
+            size=candidate.size,
+            mtime=candidate.mtime,
             mime=_guess_mime(name),
             symlink_target=None,
             broken=False,
@@ -177,16 +187,17 @@ def _describe(name: str, path: str, st: os.stat_result) -> Entry:
         path=path,
         type="other",
         size=None,
-        mtime=st.st_mtime,
+        mtime=candidate.mtime,
         mime=None,
         symlink_target=None,
         broken=False,
     )
 
 
-def _sort_key(entry: Entry) -> tuple[int, str, str]:
+def _sort_key(candidate: _Candidate) -> tuple[int, str, str]:
     """目录在前；组内按 ``name.casefold()`` 再按 ``name``——全序，翻页稳定。"""
-    return (0 if entry.type == "dir" else 1, entry.name.casefold(), entry.name)
+    name = candidate.name
+    return (0 if stat.S_ISDIR(candidate.mode) else 1, name.casefold(), name)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -229,13 +240,30 @@ def _process_cwd() -> str | None:
 def list_dir(raw: str, *, offset: int = 0, limit: int = DEFAULT_LIST_LIMIT) -> Listing:
     """列举目录（分页窗口）。
 
-    ``total`` 是扫描到的全量有效条目数；``entries`` 是排序后切出的窗口。
-    竞态（扫描后、``lstat`` 前条目消失）即跳过——不把半截数据当条目。
+    为精确计算 ``total``，扫描所有条目，最多保留 ``offset + limit`` 个候选。
+    单项 ``lstat`` 失败时跳过该条目。入页链接的目标在扫描结束后读取。
     """
+    if offset < 0 or limit < 1:
+        raise ValueError("offset must be >= 0 and limit must be >= 1")
     path = normalize_path(raw)
+    total = 0
+    page_end = offset + limit
+
+    def candidates(items: Iterator[os.DirEntry[str]]) -> Iterator[_Candidate]:
+        nonlocal total
+        for item in items:
+            if _wire_text(item.name) is None:
+                continue
+            try:
+                st = os.lstat(item.path)
+            except OSError:
+                continue
+            total += 1
+            yield _Candidate(item.name, st.st_mode, st.st_size, st.st_mtime)
+
     try:
-        with os.scandir(path) as it:
-            scanned = list(it)
+        with os.scandir(path) as items:
+            prefix = heapq.nsmallest(page_end, candidates(items), key=_sort_key)
     except FileNotFoundError as exc:
         raise WorkspaceError(404, f"directory not found: {path}") from exc
     except NotADirectoryError as exc:
@@ -245,23 +273,9 @@ def list_dir(raw: str, *, offset: int = 0, limit: int = DEFAULT_LIST_LIMIT) -> L
     except OSError as exc:
         raise WorkspaceError(400, f"cannot list directory: {path}") from exc
 
-    entries: list[Entry] = []
-    for item in scanned:
-        if _wire_text(item.name) is None:
-            continue
-        try:
-            st = os.lstat(item.path)
-        except OSError:
-            continue
-        entries.append(_describe(item.name, item.path, st))
-
-    entries.sort(key=_sort_key)
-    total = len(entries)
-    window = entries[offset : offset + limit]
-    next_offset = offset + limit if offset + limit < total else None
-    return Listing(
-        path=path, entries=tuple(window), total=total, next_offset=next_offset
-    )
+    entries = tuple(_describe(os.path.join(path, c.name), c) for c in prefix[offset:])
+    next_offset = page_end if page_end < total else None
+    return Listing(path=path, entries=entries, total=total, next_offset=next_offset)
 
 
 def stat_path(raw: str) -> Entry:
@@ -275,7 +289,8 @@ def stat_path(raw: str) -> Entry:
         raise WorkspaceError(403, f"permission denied: {path}") from exc
     except OSError as exc:
         raise WorkspaceError(400, f"cannot stat: {path}") from exc
-    return _describe(os.path.basename(path) or path, path, st)
+    name = os.path.basename(path) or path
+    return _describe(path, _Candidate(name, st.st_mode, st.st_size, st.st_mtime))
 
 
 def resolve_read(raw: str) -> ReadTarget:
