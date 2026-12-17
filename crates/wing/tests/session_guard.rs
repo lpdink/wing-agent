@@ -35,10 +35,12 @@
 //! 白空格不敏感（`stdin_proxy :: install (` 也算命中，与 `layer_guard` 同一约定）；测试代码
 //! 不算生产源码（文件尾部的 `#[cfg(test)] mod …` 之前的部分才是生产正文）。
 
+use std::sync::OnceLock;
+
 mod common;
 
 use common::guard::{
-    Hit, Source, describe, hits as scan, hits_in as scan_in, production_sources, production_text,
+    BatchHits, Hit, Source, describe, hits as scan, production_sources, production_text,
 };
 
 /// 唯一的安装调用点所在文件。
@@ -49,6 +51,9 @@ const APP_FILE: &str = "app/mod.rs";
 
 /// 向导与 CLI 分发所在文件。
 const CMD_FILE: &str = "cmd/mod.rs";
+
+/// 必须留在生产树中、且后续规则需要读取正文的文件。
+const PRODUCTION_ANCHORS: &[&str] = &[SESSION_FILE, APP_FILE, CMD_FILE];
 
 /// 一个**测试专用**文件的样本（`app/mod.rs` 的 `#[cfg(test)] mod tests;` 拥有整个目录）：
 /// 门禁必须把它排除，也要证明排除不是"扫漏了"。
@@ -74,9 +79,36 @@ const IMAGE_DETECT_CALL: &str = "ImageSupport::detect(";
 /// 源码里的字面量（含转义字节），不是渲染后的 `?5522h`。
 const PASTE_EVENTS_BYTES: &str = r"\x1b[?5522h";
 
-/// 生产源码：`[SESSION_FILE]` 等必须真扫到并留在生产树里；`[TEST_ONLY_SAMPLE]` 必须被排除。
-fn sources() -> Vec<Source> {
-    production_sources(&[SESSION_FILE, APP_FILE, CMD_FILE], &[TEST_ONLY_SAMPLE])
+struct ProductionScan {
+    anchor_sources: Vec<Source>,
+    hits: BatchHits<'static>,
+}
+
+/// 以首访时的生产树为快照，测试进程内源码须保持稳定。
+/// 首访会预扫所有登记词，即使只筛选依赖锚点正文的测试。
+fn production_scan() -> &'static ProductionScan {
+    // 锚点检查 panic 后，下一条测试仍能报出缺失文件。
+    static SCAN: OnceLock<ProductionScan> = OnceLock::new();
+    SCAN.get_or_init(|| {
+        let mut sources = production_sources(PRODUCTION_ANCHORS, &[TEST_ONLY_SAMPLE]);
+        let needles = [
+            INSTALL_CALL,
+            BEGIN_CALL,
+            PROBE_CALL,
+            RAW_MODE_CALL,
+            RESTORE_CALL,
+            END_CALL,
+            IMAGE_DETECT_CALL,
+            SETTLE_CALL,
+            PASTE_EVENTS_BYTES,
+        ];
+        let hits = BatchHits::new(&sources, needles, WHOLE_WORD);
+        sources.retain(|source| PRODUCTION_ANCHORS.contains(&source.path.as_str()));
+        ProductionScan {
+            anchor_sources: sources,
+            hits,
+        }
+    })
 }
 
 /// `needle` 在 `text` 里的全部命中（白空格不敏感，注释也算 —— 引用也是引用）。
@@ -134,8 +166,8 @@ fn function_body(text: &str, name: &str) -> String {
 }
 
 /// 全 `src/**`（生产文件的生产正文）里 `needle` 的命中，附文件路径。
-fn hits_in_sources(needle: &str) -> Vec<(String, Hit)> {
-    scan_in(&sources(), needle, WHOLE_WORD)
+fn hits_in_sources(needle: &str) -> &'static [(String, Hit)] {
+    production_scan().hits.get(needle)
 }
 
 /// 规则 1：接驳的安装点唯一、且在 `begin_tui_session`；会话确实由第一段 `init_terminal*` 开。
@@ -146,28 +178,24 @@ fn the_splice_is_installed_once_by_begin_tui_session() {
         installs.len(),
         1,
         "`{INSTALL_CALL}` 必须恰好一处（安装时序不能有第二个入口）：{}",
-        describe(&installs)
+        describe(installs)
     );
     let (path, hit) = &installs[0];
     assert_eq!(path, SESSION_FILE, "安装点必须在 {SESSION_FILE}");
-    let source = sources()
-        .into_iter()
-        .find(|s| s.path == SESSION_FILE)
-        .expect("session file");
+    let source = anchor_text(SESSION_FILE);
     assert_eq!(
-        enclosing_fn(&source.text, hit.line).as_deref(),
+        enclosing_fn(source, hit.line).as_deref(),
         Some("begin_tui_session"),
         "安装点必须位于 `begin_tui_session`（真实 tty 进 raw 之后、任何 poll 之前）"
     );
 
     // 会话的开启点也唯一：第一段 `init_terminal*` 通过它开，别处不许开。
     let begins: Vec<(String, Hit)> = hits_in_sources(BEGIN_CALL)
-        .into_iter()
+        .iter()
         .filter(|(path, _)| path == SESSION_FILE)
         .filter(|(_, hit)| !hit.text.contains(BEGIN_DEF))
-        .filter(|(_, hit)| {
-            enclosing_fn(&source.text, hit.line).as_deref() != Some("begin_tui_session")
-        })
+        .filter(|(_, hit)| enclosing_fn(source, hit.line).as_deref() != Some("begin_tui_session"))
+        .cloned()
         .collect();
     assert_eq!(
         begins.len(),
@@ -176,7 +204,7 @@ fn the_splice_is_installed_once_by_begin_tui_session() {
         describe(&begins)
     );
     assert_eq!(
-        enclosing_fn(&source.text, begins[0].1.line).as_deref(),
+        enclosing_fn(source, begins[0].1.line).as_deref(),
         Some("init_terminal_with"),
         "`begin_tui_session()` 只能由第一段 `init_terminal*` 调用"
     );
@@ -193,21 +221,18 @@ fn the_background_probe_stays_between_raw_mode_and_the_splice() {
         probes.len(),
         1,
         "`{PROBE_CALL}` 必须恰好一处（探测不能有第二个入口）：{}",
-        describe(&probes)
+        describe(probes)
     );
     let (path, hit) = &probes[0];
     assert_eq!(path, SESSION_FILE, "探测点必须在 {SESSION_FILE}");
-    let source = sources()
-        .into_iter()
-        .find(|s| s.path == SESSION_FILE)
-        .expect("session file");
+    let source = anchor_text(SESSION_FILE);
     assert_eq!(
-        enclosing_fn(&source.text, hit.line).as_deref(),
+        enclosing_fn(source, hit.line).as_deref(),
         Some("begin_tui_session"),
         "探测必须位于 `begin_tui_session`"
     );
     let raw = hits_in_sources(RAW_MODE_CALL)
-        .into_iter()
+        .iter()
         .find(|(path, _)| path == SESSION_FILE)
         .expect("raw mode call");
     assert!(
@@ -215,7 +240,7 @@ fn the_background_probe_stays_between_raw_mode_and_the_splice() {
         "探测必须在 `enable_raw_mode()` 之后（读应答需要非规范模式）"
     );
     let install = hits_in_sources(INSTALL_CALL)
-        .into_iter()
+        .iter()
         .find(|(path, _)| path == SESSION_FILE)
         .expect("install call");
     assert!(
@@ -232,23 +257,20 @@ fn the_splice_is_restored_once_by_end_tui_session() {
         restores.len(),
         1,
         "`{RESTORE_CALL}` 必须恰好一处（段边界绝不许拆接驳）：{}",
-        describe(&restores)
+        describe(restores)
     );
     let (path, hit) = &restores[0];
     assert_eq!(path, SESSION_FILE, "拆解点必须在 {SESSION_FILE}");
-    let source = sources()
-        .into_iter()
-        .find(|s| s.path == SESSION_FILE)
-        .expect("session file");
+    let source = anchor_text(SESSION_FILE);
     assert_eq!(
-        enclosing_fn(&source.text, hit.line).as_deref(),
+        enclosing_fn(source, hit.line).as_deref(),
         Some("end_tui_session"),
         "拆解点必须位于 `end_tui_session`（进程收尾：先还 fd 0 再写回 termios）"
     );
 
     // 收尾必须真的被调用：`cmd/mod.rs` 承载 guard / panic hook / 主路径 / 向导分支。
     let ends_in_cmd = hits_in_sources(END_CALL)
-        .into_iter()
+        .iter()
         .filter(|(path, _)| path == "cmd/mod.rs")
         .count();
     assert!(
@@ -260,11 +282,8 @@ fn the_splice_is_restored_once_by_end_tui_session() {
 /// 规则 3：段级屏恢复 `restore_terminal` 永远不碰会话。
 #[test]
 fn restore_terminal_never_touches_the_session() {
-    let source = sources()
-        .into_iter()
-        .find(|s| s.path == SESSION_FILE)
-        .expect("session file");
-    let body = function_body(&source.text, "restore_terminal");
+    let source = anchor_text(SESSION_FILE);
+    let body = function_body(source, "restore_terminal");
     for needle in ["stdin_proxy::install", "stdin_proxy::restore"] {
         assert!(
             !hits(&body, needle)
@@ -284,8 +303,9 @@ fn restore_terminal_never_touches_the_session() {
 #[test]
 fn the_image_probe_precedes_the_event_stream() {
     let detects = hits_in_sources(IMAGE_DETECT_CALL)
-        .into_iter()
+        .iter()
         .filter(|(_, hit)| !hit.text.starts_with("//"))
+        .cloned()
         .collect::<Vec<_>>();
     assert_eq!(
         detects.len(),
@@ -295,14 +315,14 @@ fn the_image_probe_precedes_the_event_stream() {
     );
     let (path, hit) = &detects[0];
     assert_eq!(path, APP_FILE, "探测点必须在 {APP_FILE}");
-    let app = production_of(APP_FILE);
+    let app = anchor_text(APP_FILE);
     assert_eq!(
-        enclosing_fn(&app, hit.line).as_deref(),
+        enclosing_fn(app, hit.line).as_deref(),
         Some("run_app"),
         "探测必须位于 `run_app`（{APP_FILE}:{}）",
         hit.line
     );
-    let spawns = live_hits(&app, SPAWN_CALL);
+    let spawns = live_hits(app, SPAWN_CALL);
     assert_eq!(spawns.len(), 1, "`{SPAWN_CALL}` 必须恰好一次：{spawns:?}");
     assert!(
         hit.line < spawns[0].line,
@@ -312,13 +332,15 @@ fn the_image_probe_precedes_the_event_stream() {
     );
 }
 
-/// 某文件的生产正文（找不到即 panic：门禁不得空转）。
-fn production_of(path: &str) -> String {
-    sources()
-        .into_iter()
+/// 读取已登记锚点的生产正文。
+fn anchor_text(path: &str) -> &'static str {
+    production_scan()
+        .anchor_sources
+        .iter()
         .find(|source| source.path == path)
-        .unwrap_or_else(|| panic!("门禁没有扫到 {path}"))
+        .unwrap_or_else(|| panic!("未缓存 {path} 的正文，已登记的生产锚点：{PRODUCTION_ANCHORS:?}"))
         .text
+        .as_str()
 }
 
 /// 规则 4：探针判定只在两处，且都赶在各自段的第一次 crossterm `poll` 之前。
@@ -330,8 +352,9 @@ fn production_of(path: &str) -> String {
 #[test]
 fn the_probe_settles_before_the_first_poll_of_each_segment() {
     let settles = hits_in_sources(SETTLE_CALL)
-        .into_iter()
+        .iter()
         .filter(|(_, hit)| !hit.text.starts_with("//"))
+        .cloned()
         .collect::<Vec<_>>();
     assert_eq!(
         settles.len(),
@@ -341,19 +364,19 @@ fn the_probe_settles_before_the_first_poll_of_each_segment() {
     );
 
     // 主 TUI：位于 `run_app`，且在 `spawn_event_stream()` 之前。
-    let app = production_of(APP_FILE);
+    let app = anchor_text(APP_FILE);
     let (path, hit) = settles
         .iter()
         .find(|(path, _)| path == APP_FILE)
         .unwrap_or_else(|| panic!("{APP_FILE} 必须有 settle 调用点：{}", describe(&settles)));
     assert_eq!(path, APP_FILE);
     assert_eq!(
-        enclosing_fn(&app, hit.line).as_deref(),
+        enclosing_fn(app, hit.line).as_deref(),
         Some("run_app"),
         "主 TUI 的判定必须在 `run_app`（{APP_FILE}:{}）",
         hit.line
     );
-    let spawns = hits(&app, SPAWN_CALL);
+    let spawns = hits(app, SPAWN_CALL);
     assert_eq!(spawns.len(), 1, "`{SPAWN_CALL}` 必须恰好一次：{spawns:?}");
     assert!(
         hit.line < spawns[0].line,
@@ -363,19 +386,19 @@ fn the_probe_settles_before_the_first_poll_of_each_segment() {
     );
 
     // 向导：位于 `run_tui`，且在 `run_setup_tui(`（向导的第一次 poll）之前。
-    let cmd = production_of(CMD_FILE);
+    let cmd = anchor_text(CMD_FILE);
     let (path, hit) = settles
         .iter()
         .find(|(path, _)| path == CMD_FILE)
         .unwrap_or_else(|| panic!("{CMD_FILE} 必须有 settle 调用点：{}", describe(&settles)));
     assert_eq!(path, CMD_FILE);
     assert_eq!(
-        enclosing_fn(&cmd, hit.line).as_deref(),
+        enclosing_fn(cmd, hit.line).as_deref(),
         Some("run_tui"),
         "向导的判定必须在 `run_tui`（{CMD_FILE}:{}）",
         hit.line
     );
-    let wizard = hits(&cmd, "run_setup_tui(");
+    let wizard = hits(cmd, "run_setup_tui(");
     assert_eq!(wizard.len(), 1, "向导循环必须恰好启动一次：{wizard:?}");
     assert!(
         hit.line < wizard[0].line,
@@ -388,8 +411,8 @@ fn the_probe_settles_before_the_first_poll_of_each_segment() {
 /// 规则 5：mode 5522 与协议机都门控在探针 verdict 上，且 `?5522h` 全生产只有一处。
 #[test]
 fn the_paste_channel_starts_only_after_a_positive_probe() {
-    let source = production_of(SESSION_FILE);
-    let body = function_body(&source, "spawn_event_stream");
+    let source = anchor_text(SESSION_FILE);
+    let body = function_body(source, "spawn_event_stream");
 
     let verdict = live_hits(&body, VERDICT_READ);
     assert_eq!(
@@ -415,8 +438,9 @@ fn the_paste_channel_starts_only_after_a_positive_probe() {
 
     // 唯一的 5522 开模式字节：整棵生产树只有那一处 `\x1b[?5522h`（测试正文已切掉）。
     let writers = hits_in_sources(PASTE_EVENTS_BYTES)
-        .into_iter()
+        .iter()
         .filter(|(_, hit)| !hit.text.starts_with("//"))
+        .cloned()
         .collect::<Vec<_>>();
     assert_eq!(
         writers.len(),
@@ -425,7 +449,7 @@ fn the_paste_channel_starts_only_after_a_positive_probe() {
         describe(&writers)
     );
     assert_eq!(writers[0].0, SESSION_FILE);
-    let enable_body = function_body(&source, "enable_paste_events");
+    let enable_body = function_body(source, "enable_paste_events");
     assert_eq!(
         live_hits(&enable_body, PASTE_EVENTS_BYTES).len(),
         1,

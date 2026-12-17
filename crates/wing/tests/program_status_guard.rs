@@ -27,10 +27,12 @@
 //!   由 `#[cfg(test)] mod tests;` 拥有的整个目录（`app/tests/`）由 `is_test_file` 排除。
 //!   `util/program_status.rs` 的单测要构造 `Permission` 来验证格式化，那是合法的。
 
+use std::sync::OnceLock;
+
 mod common;
 
 use common::guard::{
-    Hit, Source, describe, hits as scan, hits_in as scan_in, production_sources, production_text,
+    BatchHits, Hit, Source, describe, hits as scan, production_sources, production_text,
 };
 
 /// 唯一允许产生 blocked 记录的文件。
@@ -52,19 +54,21 @@ const PRODUCER: &str = "State::Blocked(BlockKind::";
 /// 已停发的 kind：构造它们就是漂移。
 const RETIRED_KINDS: &[&str] = &["BlockKind::Permission", "BlockKind::Auth"];
 
-/// 全生产树：`[APP_FILE]` 必须留在生产集里，`[TEST_FILE]` 必须被排除。
-fn sources() -> Vec<Source> {
-    production_sources(&[APP_FILE], &[TEST_FILE])
-}
-
 /// `needle` 在 `text` 里的全部命中（整词口径，见 [`common::guard::hits`]）。
 fn hits(text: &str, needle: &str) -> Vec<Hit> {
     scan(text, needle, WHOLE_WORD)
 }
 
 /// 全生产树（生产文件的生产正文）里的命中，附文件路径。
-fn hits_in_sources(needle: &str) -> Vec<(String, Hit)> {
-    scan_in(&sources(), needle, WHOLE_WORD)
+fn hits_in_sources(needle: &str) -> &'static [(String, Hit)] {
+    // 批量命中缓存的是首访时的生产源码快照，测试进程内源码须保持稳定。
+    static HITS: OnceLock<BatchHits<'static>> = OnceLock::new();
+    HITS.get_or_init(|| {
+        let sources = production_sources(&[APP_FILE], &[TEST_FILE]);
+        let needles = std::iter::once(PRODUCER).chain(RETIRED_KINDS.iter().copied());
+        BatchHits::new(&sources, needles, WHOLE_WORD)
+    })
+    .get(needle)
 }
 
 /// 规则 1：`permission` / `auth` 两种 blocked kind 在生产代码里没有生产者。
@@ -76,7 +80,7 @@ fn the_retired_block_kinds_have_no_producer() {
             found.is_empty(),
             "`{kind}` 在生产代码里出现了（构造 / 比较 / 模式匹配都算；wing 没有批准 / 登录\
              流程，报出去的类型是假的）：{}\n继续用 `BlockKind::Question`（ask 面板就是唯一的阻塞来源）。",
-            describe(&found)
+            describe(found)
         );
     }
 }
@@ -89,7 +93,7 @@ fn the_blocked_record_has_exactly_one_producer() {
         producers.len(),
         1,
         "`{PRODUCER}` 必须恰好一处（blocked 记录只有一个生产者）：{}",
-        describe(&producers)
+        describe(producers)
     );
     let (path, hit) = &producers[0];
     assert_eq!(path, APP_FILE, "生产者必须在 {APP_FILE}");
@@ -125,4 +129,57 @@ mod tests {
 ";
     assert!(hits(production_text(text), "BlockKind::Permission").is_empty());
     assert_eq!(hits(text, "BlockKind::Permission").len(), 1);
+}
+
+// 批量扫描器的契约自检在这一套门禁运行一次。
+#[test]
+fn batch_matches_single_queries_in_source_order() {
+    let sources = [
+        Source {
+            path: "z.rs".into(),
+            text: "// 中文\n    BlockKind ::\n        Auth; BlockKind::Auth; BlockKind::Auth;\nCodeBlockKind::Auth;\nBlockKind::AuthExtra;\nBlockKind::Permission;\n".into(),
+        },
+        Source {
+            path: "a.rs".into(),
+            text: "BlockKind::Auth;\nBlockKind::Permission;\n".into(),
+        },
+    ];
+    let needles = [
+        "BlockKind::Auth",
+        "BlockKind::Permission",
+        "BlockKind::Question",
+    ];
+    for whole_word in [false, true] {
+        let batch = BatchHits::new(&sources, needles, whole_word);
+        for needle in needles {
+            let expected: Vec<_> = sources
+                .iter()
+                .flat_map(|source| {
+                    scan(&source.text, needle, whole_word)
+                        .into_iter()
+                        .map(|hit| (source.path.clone(), hit))
+                })
+                .collect();
+            assert_eq!(
+                batch.get(needle),
+                expected,
+                "{needle}, whole_word={whole_word}"
+            );
+        }
+        let found = batch.get("BlockKind::Auth");
+        assert_eq!(found.len(), if whole_word { 3 } else { 5 });
+        assert_eq!(found[0].0, "z.rs");
+        assert_eq!(found[0].1.line, 2);
+        assert_eq!(found[0].1.text, "BlockKind ::");
+        assert_eq!(found.last().unwrap().0, "a.rs");
+        assert_eq!(batch.get("BlockKind::Permission").len(), 2);
+        assert!(batch.get("BlockKind::Question").is_empty());
+    }
+}
+
+#[test]
+#[should_panic(expected = "unregistered guard needle: `BlockKind::Auth`")]
+fn batch_rejects_an_unregistered_query() {
+    let batch = BatchHits::new(&[], [PRODUCER], WHOLE_WORD);
+    batch.get("BlockKind::Auth");
 }

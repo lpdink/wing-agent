@@ -55,8 +55,8 @@ use std::path::PathBuf;
 mod common;
 
 use common::guard::{
-    Hit, SRC, Source, collect, hits as scan, is_test_file, production_sources, production_text,
-    test_only_files,
+    Hit, SRC, Scanner, Source, collect, hits as scan, is_test_file, production_sources,
+    production_text, test_only_files,
 };
 
 /// The layer needles are paths (`crate::app`, `super::ui`): a match must not be
@@ -150,8 +150,9 @@ const SHARED_ANCHORS: &[&str] = &[
 fn assert_clean(layer: &str, sources: &[Source], needles: &[String]) {
     let mut report = String::new();
     for source in sources {
+        let scanner = Scanner::new(&source.text);
         for needle in needles {
-            for offense in hits(&source.text, needle) {
+            for offense in scanner.hits(needle, WHOLE_WORD) {
                 report.push_str(&format!(
                     "\n  {}:{}  `{}`  →  {}",
                     source.path, offense.line, needle, offense.text
