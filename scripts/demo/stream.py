@@ -54,8 +54,8 @@ WS_SRC = Path(__file__).resolve().parent / "workspace"
 STATE: dict[str, object] = {}
 
 
-def _log_emit(seq: int, kind: str, chars: int, planned: float) -> None:
-    """每帧的计划/实际发射时刻写 JSONL（量显示延迟用；同机 perf_counter 跨进程可比）。"""
+def _log_emit(seq: int, kind: str, chars: int, planned: float, sent: float) -> None:
+    """成功写出一帧后记下计划时刻和写 socket 前的单调时钟读数。"""
     handle: IO[str] | None = STATE.get("emit")  # type: ignore[assignment]
     if handle is None:
         return
@@ -66,7 +66,7 @@ def _log_emit(seq: int, kind: str, chars: int, planned: float) -> None:
                 "kind": kind,
                 "chars": chars,
                 "planned": planned,
-                "sent": time.perf_counter(),
+                "sent": sent,
             }
         )
         + "\n"
@@ -224,13 +224,14 @@ class Handler(BaseHTTPRequestHandler):
                             else None
                         ),
                     )
-                    self.wfile.write(
-                        (
-                            "data: " + json.dumps(frame, ensure_ascii=False) + "\n\n"
-                        ).encode()
-                    )
+                    data = (
+                        "data: " + json.dumps(frame, ensure_ascii=False) + "\n\n"
+                    ).encode()
+                    # 下游可能在本线程 flush 返回前已读到该帧。
+                    sent = time.perf_counter()
+                    self.wfile.write(data)
                     self.wfile.flush()
-                    _log_emit(seq, field, len(piece), start + seq * interval)
+                    _log_emit(seq, field, len(piece), start + seq * interval, sent)
                     seq += 1
             tail = chunk_payload(
                 cid=cid,

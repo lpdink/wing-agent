@@ -599,11 +599,37 @@ def ci_width_notes(results: Sequence[SuiteResult]) -> list[str]:
     ]
 
 
+def tui_cpu_sampling_notes(results: Sequence[SuiteResult]) -> list[str]:
+    totals: dict[str, int] = {}
+    missing: dict[str, int] = {}
+    for result in results:
+        if result.suite != "tui":
+            continue
+        runs = _config_of(result).get("runs")
+        if not isinstance(runs, list) or not runs:
+            continue
+        totals[result.side] = totals.get(result.side, 0) + len(runs)
+        missing[result.side] = missing.get(result.side, 0) + sum(
+            not isinstance(run, Mapping) or _as_float(run.get("cpu_ratio")) is None
+            for run in runs
+        )
+    if not any(missing.values()):
+        return []
+    counts = "、".join(
+        f"{side} 缺 {missing[side]}/{totals[side]} 次" for side in sorted(totals)
+    )
+    has_both = all(
+        totals.get(side, 0) > missing.get(side, 0) for side in ("base", "head")
+    )
+    detail = "CPU 比较仅基于有效样本" if has_both else "缺少双侧有效样本，无法比较 CPU"
+    return [f"tui.tui_cpu_ratio 采样不完整（{counts}），{detail}"]
+
+
 def build_comparisons(
     results: Sequence[SuiteResult], thresholds: Thresholds
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """每轮代表值 → 轮间中位数 → delta% → 判定；不可比 / 不判定的也显式留下（verdict=n/a）。"""
-    notes: list[str] = []
+    notes = tui_cpu_sampling_notes(results)
     mismatched = fingerprint_mismatches(results)
     for suite, detail in sorted(mismatched.items()):
         notes.append(
