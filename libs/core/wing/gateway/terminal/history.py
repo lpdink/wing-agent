@@ -7,13 +7,15 @@ MAX_BYTES = 8 * 1024 * 1024
 MAX_LINES = 5_000
 RESET = b"\x1b[0m\x1b[2J\x1b[H"
 TRUNCATED = "\x1b[2m—— 更早的历史已滚出 ——\x1b[0m\r\n".encode()
+_BLOCK_BYTES = 8 * 1024
+_LF = re.compile(rb"\n")
 
 
 class TerminalHistory:
     def __init__(self, max_bytes: int = MAX_BYTES, max_lines: int = MAX_LINES) -> None:
         self._max_bytes = max_bytes
         self._max_lines = max(1, max_lines)
-        self._chunks: deque[bytes] = deque()
+        self._chunks: deque[bytes | bytearray] = deque()
         self._newlines: deque[int] = deque()
         # Absolute offsets keep both deques independent of prefix eviction.
         self._head = self._start = self._end = 0
@@ -22,11 +24,20 @@ class TerminalHistory:
     def append(self, data: bytes) -> None:
         if not data:
             return
-        self._chunks.append(data)
-        self._newlines.extend(
-            self._end + match.start() for match in re.finditer(rb"\n", data)
-        )
-        self._end += len(data)
+        size = len(data)
+        if size >= _BLOCK_BYTES:
+            self._chunks.append(data)
+        else:
+            tail = self._chunks[-1] if self._chunks else None
+            if isinstance(tail, bytearray) and len(tail) + size <= _BLOCK_BYTES:
+                tail.extend(data)
+            else:
+                self._chunks.append(bytearray(data))
+        if data.find(b"\n") >= 0:
+            self._newlines.extend(
+                self._end + match.start() for match in _LF.finditer(data)
+            )
+        self._end += size
 
         start = max(self._start, self._end - self._max_bytes)
         last_removed_newline = -1
