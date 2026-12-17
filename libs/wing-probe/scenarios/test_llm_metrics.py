@@ -6,12 +6,14 @@
   （无正文 / 无思考）的一轮——``llm_call_metrics`` 的 ``completion_tokens``
   等于剧本 usage，且 ``tokens_per_sec`` 为正（首 token 打点覆盖 tool 参数
   增量；回归：唯一打点源缺失导致恒为 0，前端按 ``>0`` 展示时看不到 TPS）；
-  随后的正文轮（对照组）TPS 同样为正。
+  随后的正文轮（对照组）TPS 同样为正。HTTP 抓取的首块耗时 ``+Inf`` 桶
+  和 ``_count`` 与两轮的 WS 指标事件数一致。
 """
 
 from __future__ import annotations
 
 import pytest
+from _metrics_helpers import scrape_metrics
 
 from wing_probe import Probe, ToolCall, Turn, Usage
 
@@ -61,3 +63,10 @@ async def test_tool_call_only_turn_reports_decode_tps(probe: Probe) -> None:
     assert tool_only.data["tokens_per_sec"] > 0, tool_only.data
     assert text_turn.data["completion_tokens"] == 5, text_turn.data
     assert text_turn.data["tokens_per_sec"] > 0, text_turn.data
+
+    scrape = await scrape_metrics(probe.driver_required.http)
+    labels = {"provider": "probe", "model": TPS_MODEL}
+    assert scrape.value(
+        "wing_llm_first_chunk_seconds_bucket", **labels, le="+Inf"
+    ) == len(metrics)
+    assert scrape.value("wing_llm_first_chunk_seconds_count", **labels) == len(metrics)
