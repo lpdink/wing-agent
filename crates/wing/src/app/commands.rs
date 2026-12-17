@@ -33,7 +33,7 @@ use crate::ui::chat_view::ChatCell;
 use crate::ui::chat_view::Submission;
 use crate::ui::input_area::ImagePayload;
 use crate::ui::input_area::SubmitPayload;
-use crate::ui::popup::command::PopupAction;
+use crate::ui::popup::command::{PopupAction, is_session_command, parse_slash_input};
 use crate::ui::status_bar::TurnUsage;
 use crate::ui::toast::Toast;
 use crate::ui::toast::ToastKind;
@@ -566,6 +566,7 @@ impl App {
         if from_input
             && (!was_session_panel || !self.popup.cache.sessions_fetched)
             && self.popup.cache.sessions.is_empty()
+            && parse_slash_input(&text).is_some_and(|(command, _)| is_session_command(command))
         {
             self.apply_watched_session_picker();
         }

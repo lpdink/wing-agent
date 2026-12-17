@@ -98,6 +98,7 @@ enum WatchPhase {
     },
     Live {
         seq: u64,
+        pending: bool,
         rows: HashMap<String, SessionListRow>,
     },
     Retry(Instant),
@@ -152,6 +153,7 @@ pub(super) struct SessionSidebar {
     pub frame: SidebarFrame,
     press: Option<(String, RowAction)>,
     resize: Option<SidebarResize>,
+    // Live rows can be newer until a consumer calls flush_watch.
     snapshot: Option<Vec<SessionCandidate>>,
     consecutive_failures: u32,
     watch_generation: u64,
@@ -197,6 +199,7 @@ impl SessionSidebar {
     pub fn connection_changed(&mut self, connected: bool) {
         self.cancel_press();
         if !connected {
+            self.flush_watch();
             self.watch_phase = None;
         }
     }
@@ -231,6 +234,7 @@ impl SessionSidebar {
         {
             return;
         }
+        self.flush_watch();
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let delay = Duration::from_millis(250 * (1 << self.consecutive_failures.min(5)));
         self.watch_phase = Some(WatchPhase::Retry(Instant::now() + delay));
@@ -257,20 +261,25 @@ impl SessionSidebar {
                 return;
             }
         }
-        let Some(WatchPhase::Snapshot { deltas, .. }) = self.watch_phase.take() else {
+        let Some(WatchPhase::Snapshot { deltas, .. }) = &mut self.watch_phase else {
             unreachable!();
         };
         let mut seq = 0;
-        let valid = deltas
+        if !std::mem::take(deltas)
             .into_iter()
-            .all(|delta| merge_watch_delta(&mut rows, &mut seq, delta));
-        self.watch_phase = Some(WatchPhase::Live { seq, rows });
-        if valid {
-            self.consecutive_failures = 0;
-            self.publish_watch();
-        } else {
+            .all(|delta| merge_watch_delta(&mut rows, &mut seq, delta))
+        {
             self.reset_watch(Some(generation));
+            return;
         }
+        self.watch_phase = Some(WatchPhase::Live {
+            seq,
+            rows,
+            pending: true,
+        });
+        self.consecutive_failures = 0;
+        // Publish the validated baseline immediately so it can also serve as the offline snapshot.
+        self.flush_watch();
     }
 
     pub fn apply_watch_delta(&mut self, delta: SessionListDelta) {
@@ -288,22 +297,30 @@ impl SessionSidebar {
                     deltas.push(delta);
                 }
             }
-            Some(WatchPhase::Live { seq, rows }) => {
+            Some(WatchPhase::Live { seq, rows, pending }) => {
+                let drops_expanded = delta.remove.iter().any(|id| self.expanded.contains(id));
                 let previous = *seq;
                 if !merge_watch_delta(rows, seq, delta) {
                     self.reset_watch(None);
                 } else if *seq != previous {
-                    self.publish_watch();
+                    *pending = true;
+                    // Forget the expansion before the same ID can return in a later frame.
+                    if drops_expanded {
+                        self.flush_watch();
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn publish_watch(&mut self) {
-        let Some(WatchPhase::Live { rows, .. }) = &self.watch_phase else {
+    fn flush_watch(&mut self) {
+        let Some(WatchPhase::Live { rows, pending, .. }) = &mut self.watch_phase else {
             return;
         };
+        if !std::mem::take(pending) {
+            return;
+        }
         let mut rows: Vec<_> = rows.values().collect();
         rows.sort_unstable_by(|a, b| {
             (a.info.status == "inactive")
@@ -345,6 +362,7 @@ impl SessionSidebar {
     }
 
     fn sync_current(&mut self, current: Option<CurrentSession<'_>>, area: Rect, today: NaiveDate) {
+        self.flush_watch();
         let Some(current) = current else {
             if self.current.take().is_some() || self.tree_dirty || self.group_day != Some(today) {
                 self.rebuild(area, today, None);
@@ -478,6 +496,7 @@ impl SessionSidebar {
     }
 
     fn toggle_children(&mut self, id: String) {
+        self.flush_watch();
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);
         }
@@ -690,6 +709,7 @@ impl App {
         if !self.session_sidebar.watching_live() {
             return false;
         }
+        self.session_sidebar.flush_watch();
         let candidates = self.session_sidebar.snapshot.clone().unwrap_or_default();
         self.apply_popup_sessions(&candidates);
         true
@@ -719,6 +739,187 @@ fn session_sidebar_too_small(area: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn watch_row(id: &str, sort_time: f64) -> SessionListRow {
+        SessionListRow {
+            info: serde_json::from_value(serde_json::json!({"id": id, "status": "idle"})).unwrap(),
+            sort_time,
+        }
+    }
+
+    fn delta(seq: u64, upsert: Vec<SessionListRow>, remove: Vec<String>) -> SessionListDelta {
+        SessionListDelta {
+            generation: 1,
+            seq,
+            upsert,
+            remove,
+            archive_changed: None,
+        }
+    }
+
+    fn finish_baseline(
+        sidebar: &mut SessionSidebar,
+        generation: u64,
+        sessions: Vec<SessionListRow>,
+    ) {
+        sidebar.finish_watch(
+            generation,
+            Ok(SessionListSnapshot {
+                generation,
+                seq: 0,
+                sessions,
+            }),
+        );
+    }
+
+    fn live_sidebar() -> SessionSidebar {
+        let mut sidebar = SessionSidebar::new(false);
+        assert_eq!(sidebar.watch_action(true), Some(1));
+        finish_baseline(
+            &mut sidebar,
+            1,
+            vec![watch_row("first", 1.0), watch_row("second", 0.0)],
+        );
+        sidebar
+    }
+
+    fn snapshot_ids(sidebar: &SessionSidebar) -> Vec<&str> {
+        sidebar
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn unread_frames_advance_the_sequence_until_the_first_sidebar_read() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new("current".into(), crate::config::AppConfig::default(), None);
+        let mut sidebar = live_sidebar();
+        for seq in 1..=25 {
+            sidebar.apply_watch_delta(delta(
+                seq,
+                vec![watch_row("second", seq as f64 + 1.0)],
+                vec![],
+            ));
+        }
+        sidebar.apply_watch_delta(delta(24, vec![watch_row("stale", 100.0)], vec![]));
+        app.session_sidebar = sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.input.text(), "h");
+        assert!(!app.popup.cache.sessions_fetched);
+
+        let sidebar = &mut app.session_sidebar;
+        assert!(matches!(
+            sidebar.watch_phase,
+            Some(WatchPhase::Live {
+                seq: 25,
+                pending: true,
+                ..
+            })
+        ));
+        assert_eq!(snapshot_ids(sidebar), ["first", "second"]);
+
+        let area = Rect::new(0, 1, 24, 12);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        sidebar.sync_current(None, area, today);
+        assert_eq!(snapshot_ids(sidebar), ["second", "first"]);
+        let Some(WatchPhase::Live { pending, rows, .. }) = &mut sidebar.watch_phase else {
+            panic!("the watch should still be live");
+        };
+        assert!(!*pending);
+        // A sentinel makes a second materialization observable even when set_snapshot deduplicates.
+        rows.insert("sentinel".into(), watch_row("sentinel", 100.0));
+        sidebar.sync_current(None, area, today);
+        assert_eq!(snapshot_ids(sidebar), ["second", "first"]);
+
+        app.input.set_text("/ss");
+        app.update_popup_from_input();
+        assert!(app.popup.cache.sessions_fetched);
+        assert_eq!(app.popup.cache.sessions.len(), 2);
+    }
+
+    #[test]
+    fn losing_the_watch_retains_the_last_valid_rows() {
+        for stop in ["disconnect", "reset", "gap", "invalid frame"] {
+            let mut sidebar = live_sidebar();
+            sidebar.apply_watch_delta(delta(
+                1,
+                vec![watch_row("latest", 10.0)],
+                vec!["first".into()],
+            ));
+            assert_eq!(snapshot_ids(&sidebar), ["first", "second"]);
+            match stop {
+                "disconnect" => sidebar.connection_changed(false),
+                "reset" => sidebar.reset_watch(Some(1)),
+                "gap" => sidebar.apply_watch_delta(delta(
+                    3,
+                    vec![watch_row("skipped", 20.0)],
+                    vec!["latest".into()],
+                )),
+                "invalid frame" => sidebar.apply_watch_delta(delta(
+                    2,
+                    vec![watch_row("latest", 20.0)],
+                    vec!["latest".into()],
+                )),
+                _ => unreachable!(),
+            }
+            assert!(!sidebar.watching_live(), "{stop}");
+            assert_eq!(sidebar.watch_failing(), stop != "disconnect", "{stop}");
+            assert_eq!(snapshot_ids(&sidebar), ["latest", "second"], "{stop}");
+        }
+    }
+
+    #[test]
+    fn replay_failure_preserves_the_entire_previous_baseline() {
+        let mut sidebar = live_sidebar();
+        sidebar.connection_changed(false);
+        assert_eq!(sidebar.watch_action(true), Some(2));
+        for seq in [1, 3] {
+            sidebar.apply_watch_delta(SessionListDelta {
+                generation: 2,
+                ..delta(seq, vec![watch_row("partial", 20.0)], vec![])
+            });
+        }
+        finish_baseline(&mut sidebar, 2, vec![watch_row("next", 10.0)]);
+        assert!(sidebar.watch_failing());
+        assert_eq!(snapshot_ids(&sidebar), ["first", "second"]);
+    }
+
+    #[test]
+    fn an_expanded_id_stays_folded_after_removal_and_reinsertion_between_draws() {
+        let mut sidebar = live_sidebar();
+        let parent = watch_row("parent", 3.0);
+        let mut child = watch_row("child", 2.0);
+        child.info.parent_session_id = Some("parent".into());
+        sidebar.apply_watch_delta(delta(1, vec![parent.clone(), child], vec![]));
+        sidebar.toggle_children("parent".into());
+        assert!(sidebar.expanded.contains("parent"));
+        assert_eq!(
+            snapshot_ids(&sidebar),
+            ["parent", "child", "first", "second"]
+        );
+
+        sidebar.apply_watch_delta(delta(2, vec![watch_row("first", 10.0)], vec![]));
+        sidebar.apply_watch_delta(delta(1, vec![], vec!["parent".into()]));
+        assert!(sidebar.expanded.contains("parent"));
+        assert_eq!(snapshot_ids(&sidebar)[0], "parent");
+
+        sidebar.apply_watch_delta(delta(3, vec![], vec!["parent".into()]));
+        assert!(!sidebar.expanded.contains("parent"));
+        assert_eq!(snapshot_ids(&sidebar), ["first", "child", "second"]);
+        sidebar.apply_watch_delta(delta(4, vec![parent], vec![]));
+        sidebar.sync_current(
+            None,
+            Rect::new(0, 1, 24, 12),
+            NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        );
+        assert!(sidebar.rows[sidebar.row_position("parent").unwrap()].folded);
+        assert!(sidebar.row_position("child").is_none());
+    }
 
     #[test]
     fn a_new_calendar_day_regroups_an_unchanged_snapshot() {

@@ -2,7 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent
 use ratatui::layout::Position;
 use serde_json::json;
 use tokio::time::Instant;
-use wing_api_client::models::{SessionInfo, SessionListRow, SessionListSnapshot};
+use wing_api_client::models::{SessionInfo, SessionListDelta, SessionListRow, SessionListSnapshot};
 
 use super::support::*;
 use crate::app::mouse::PointerOwner;
@@ -563,6 +563,100 @@ fn sidebar_watch_commits_early_deltas_and_shares_its_rows_with_picker() {
         generation: Some(2),
     });
     assert!(app.session_sidebar.watch_deadline(true).unwrap() > Instant::now());
+}
+
+fn promote_second_session(app: &mut App) {
+    app.handle_event(WingEvent::SessionListChanged(SessionListDelta {
+        generation: 1,
+        seq: 1,
+        upsert: vec![SessionListRow {
+            info: row("second", None, "waiting", "2026-11-30T12:02:00"),
+            sort_time: 2.0,
+        }],
+        remove: Vec::new(),
+        archive_changed: None,
+    }));
+}
+
+#[test]
+fn sidebar_and_session_picker_see_the_latest_rows_in_either_read_order() {
+    for (command, picker_first) in [
+        ("/ss", false),
+        ("/ss", true),
+        ("/session", false),
+        ("/session", true),
+    ] {
+        let mut app = test_app();
+        app.reset_to_draft();
+        feed(
+            &mut app,
+            vec![
+                row("first", None, "idle", "2026-11-30T12:01:00"),
+                row("second", None, "idle", "2026-11-30T12:00:00"),
+            ],
+        );
+        promote_second_session(&mut app);
+        let mut terminal = test_terminal(104, 24);
+        draw(&mut app, &mut terminal);
+        assert!(app.session_sidebar.frame.area.is_empty());
+
+        let open_picker = |app: &mut App| {
+            app.input.set_text(command);
+            app.update_popup_from_input();
+            assert_eq!(app.popup.active.session_panel_command(), Some(command));
+            assert!(app.popup.cache.sessions_fetched);
+            let rows = &app.popup.cache.sessions;
+            assert_eq!(
+                rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                ["second", "first"]
+            );
+            assert_eq!(rows[0].status, "waiting");
+        };
+        if picker_first {
+            open_picker(&mut app);
+        }
+        app.toggle_session_sidebar();
+        for _ in 0..2 {
+            draw(&mut app, &mut terminal);
+            let (x, y) = visible_hit(&app, "second", RowAction::Open).unwrap();
+            assert!(y < visible_hit(&app, "first", RowAction::Open).unwrap().1);
+            assert_eq!(terminal.backend().buffer()[(x + 3, y)].symbol(), "?");
+        }
+        if !picker_first {
+            open_picker(&mut app);
+        }
+        app.input.clear();
+        app.update_popup_from_input();
+        open_picker(&mut app);
+    }
+}
+
+#[test]
+fn a_watch_delta_leaves_the_open_ss_rows_and_selection_in_place() {
+    let mut app = test_app();
+    feed(
+        &mut app,
+        vec![
+            row("first", None, "idle", "2026-11-30T12:01:00"),
+            row("second", None, "idle", "2026-11-30T12:00:00"),
+        ],
+    );
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.popup.active.selected_name(), Some("second"));
+
+    promote_second_session(&mut app);
+    assert_eq!(app.popup.active.selected_name(), Some("second"));
+    assert_eq!(app.popup.cache.sessions[0].id, "first");
+    assert_eq!(app.popup.cache.sessions[1].status, "idle");
+
+    app.input.clear();
+    app.update_popup_from_input();
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    assert_eq!(app.popup.cache.sessions[0].id, "second");
+    assert_eq!(app.popup.cache.sessions[0].status, "waiting");
 }
 
 #[test]
