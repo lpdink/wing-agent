@@ -7,22 +7,32 @@
 //!
 //! harness 与 `stdio_resident_e2e.rs` 同一套：真实 `CARGO_BIN_EXE_wing` +
 //! 进程内最小 HTTP/1.1 + WS 假网关 + 假 `$WING_HOME`（不碰任何真实环境）。
-//! 一次性模式只发一条 prompt，所以帧脚本在握手应答之后**一次推完**——代价是这些
-//! 用例对帧序不敏感（帧序由 `stdio_resident_e2e` 与渲染层单测覆盖）。
+//! 首条 prompt 到达后，假网关推送本轮帧。测试同时核对 prompt 到达前已登记订阅。
 
-use futures_util::SinkExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::sync::Notify;
 
 mod common;
 
 use common::e2e::{
-    is_websocket_upgrade, read_request, request_path, run_wing, send_connected, send_json,
-    start_fake_gateway, upgrade_websocket, wait_for_ws_disconnect,
+    ScriptedEvents, assert_live_subscription, is_websocket_upgrade, read_request, request_path,
+    run_wing, send_connected, send_json, send_json_with_status, start_fake_gateway,
+    upgrade_websocket, wait_for_ws_disconnect,
 };
 
 const SESSION_ID: &str = "20260101-000000-one-shot";
+const TURN_KINDS: &[&str] = &[
+    "turn_started",
+    "error",
+    "done",
+    "interrupted",
+    "turn_result",
+];
+const SUBSCRIPTION_ERROR: &str = "unknown event kind: turn_reslt";
 
 /// 假网关在这一轮里报的错误原文（`_run` 兜底路径上的 `error` 事件）。
 const ERROR_MESSAGE: &str = "处理消息失败：异常：RuntimeError: boom";
@@ -31,7 +41,7 @@ const ERROR_MESSAGE: &str = "处理消息失败：异常：RuntimeError: boom";
 // 假网关：一条连接一次 WS 握手 + 一段脚本化帧
 // ============================================================
 
-/// WS 帧脚本：握手应答（`connected`）之后按顺序推出去的帧
+/// WS 帧脚本：收到 prompt 后按顺序推出去的帧
 /// （帧序取真实后端形状，见各脚本的注释）。
 type Script = fn() -> Vec<Value>;
 
@@ -90,10 +100,24 @@ fn script_success_then_done() -> Vec<Value> {
     vec![turn_started(), turn_result("success", false), done()]
 }
 
-async fn handle_conn(mut stream: TcpStream, script: Script) {
+struct FakeGateway {
+    script: Script,
+    reject_subscription: bool,
+    requests: Mutex<Requests>,
+    prompt_received: Notify,
+}
+
+#[derive(Default)]
+struct Requests {
+    subscriptions: Vec<Value>,
+    sends: usize,
+    sent_before_subscribe: bool,
+}
+
+async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
     let mut buf: Vec<u8> = Vec::new();
     loop {
-        let Some((head, _body)) = read_request(&mut stream, &mut buf).await else {
+        let Some((head, body)) = read_request(&mut stream, &mut buf).await else {
             return;
         };
         let path = request_path(&head);
@@ -104,12 +128,20 @@ async fn handle_conn(mut stream: TcpStream, script: Script) {
             if send_connected(&mut ws, "fake").await.is_err() {
                 return;
             }
-            for frame in script() {
-                if ws
-                    .send(Message::Text(frame.to_string().into()))
-                    .await
-                    .is_err()
-                {
+            gateway.prompt_received.notified().await;
+            let subscription = gateway
+                .requests
+                .lock()
+                .unwrap()
+                .subscriptions
+                .last()
+                .cloned();
+            let mut events = ScriptedEvents {
+                ws: &mut ws,
+                subscription: subscription.as_ref(),
+            };
+            for frame in (gateway.script)() {
+                if events.send(frame).await.is_err() {
                     return;
                 }
             }
@@ -131,7 +163,35 @@ async fn handle_conn(mut stream: TcpStream, script: Script) {
                 r#"{"valid":true,"setup_mode":false,"problems":[],"fingerprint":"fp-1"}"#
                     .to_string()
             }
-            // `send` / `subscribe` 等一律回通用 ok。
+            "/api/session/subscribe" => {
+                let subscription = serde_json::from_slice(&body).unwrap_or_default();
+                gateway
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .subscriptions
+                    .push(subscription);
+                if gateway.reject_subscription {
+                    let payload = json!({"detail": SUBSCRIPTION_ERROR}).to_string();
+                    if send_json_with_status(&mut stream, "400 Bad Request", &payload)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                r#"{"ok":true}"#.to_string()
+            }
+            "/api/session/send" => {
+                {
+                    let mut requests = gateway.requests.lock().unwrap();
+                    requests.sends += 1;
+                    requests.sent_before_subscribe |= requests.subscriptions.is_empty();
+                }
+                gateway.prompt_received.notify_one();
+                r#"{"ok":true,"request_id":"fake-req"}"#.to_string()
+            }
             _ => r#"{"ok":true,"request_id":"fake-req"}"#.to_string(),
         };
         if send_json(&mut stream, &payload).await.is_err() {
@@ -140,10 +200,40 @@ async fn handle_conn(mut stream: TcpStream, script: Script) {
     }
 }
 
-async fn run(script: Script, tag: &str, args: &[&str]) -> (i32, String, String) {
-    let (home, _) = start_fake_gateway("wing-one-shot", tag, script, handle_conn).await;
+async fn start_gateway(
+    script: Script,
+    tag: &str,
+    reject_subscription: bool,
+) -> (PathBuf, Arc<FakeGateway>) {
+    let gateway = Arc::new(FakeGateway {
+        script,
+        reject_subscription,
+        requests: Mutex::default(),
+        prompt_received: Notify::new(),
+    });
+    let (home, _) =
+        start_fake_gateway("wing-one-shot", tag, Arc::clone(&gateway), handle_conn).await;
+    (home, gateway)
+}
+
+async fn run(
+    script: Script,
+    tag: &str,
+    args: &[&str],
+    expected_kinds: Option<&[&str]>,
+) -> (i32, String, String) {
+    let (home, gateway) = start_gateway(script, tag, false).await;
     let output = run_wing(args, &home).await;
     let _ = std::fs::remove_dir_all(home);
+    let requests = gateway.requests.lock().unwrap();
+    assert_eq!(requests.sends, 1, "expected one prompt request");
+    assert!(
+        !requests.sent_before_subscribe,
+        "prompt arrived before subscribe"
+    );
+    if let Some(kinds) = expected_kinds {
+        assert_live_subscription(&requests.subscriptions, SESSION_ID, kinds);
+    }
     output
 }
 
@@ -167,6 +257,7 @@ async fn stream_json_exits_after_error_and_done_without_a_turn_result() {
         script_error_then_done,
         "stream-json",
         &["-p", "hello", "--output-format", "stream-json"],
+        None,
     )
     .await;
 
@@ -195,6 +286,7 @@ async fn json_exits_after_error_and_done_without_a_turn_result() {
         script_error_then_done,
         "json",
         &["-p", "hello", "--output-format", "json"],
+        Some(TURN_KINDS),
     )
     .await;
 
@@ -209,7 +301,13 @@ async fn json_exits_after_error_and_done_without_a_turn_result() {
 /// 默认 text 模式：错误文本走 stderr，stdout 一个字节都不写。
 #[tokio::test]
 async fn text_exits_after_error_and_done_and_keeps_stdout_clean() {
-    let (code, stdout, stderr) = run(script_error_then_done, "text", &["-p", "hello"]).await;
+    let (code, stdout, stderr) = run(
+        script_error_then_done,
+        "text",
+        &["-p", "hello"],
+        Some(TURN_KINDS),
+    )
+    .await;
 
     assert_eq!(code, 1, "stderr: {stderr}");
     assert_eq!(stdout, "", "stdout 是协议通道：错误文本只进 stderr");
@@ -220,10 +318,28 @@ async fn text_exits_after_error_and_done_and_keeps_stdout_clean() {
     assert!(stderr.contains("Error: "), "stderr: {stderr}");
 }
 
+#[tokio::test]
+async fn subscription_rejection_exits_before_sending_the_prompt() {
+    let (home, gateway) = start_gateway(Vec::new, "subscribe-400", true).await;
+    let (code, stdout, stderr) = run_wing(&["-p", "hello"], &home).await;
+    let _ = std::fs::remove_dir_all(home);
+
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("Failed to subscribe to session"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(SUBSCRIPTION_ERROR), "{stderr}");
+    let requests = gateway.requests.lock().unwrap();
+    assert_live_subscription(&requests.subscriptions, SESSION_ID, TURN_KINDS);
+    assert_eq!(requests.sends, 0);
+}
+
 /// 兜底文案：本轮连 `error` 事件都没有时，stderr 仍要说清「没有终态帧」。
 #[tokio::test]
 async fn text_reports_the_missing_terminal_frame_when_no_error_preceded_done() {
-    let (code, stdout, stderr) = run(script_done_only, "no-error", &["-p", "hello"]).await;
+    let (code, stdout, stderr) = run(script_done_only, "no-error", &["-p", "hello"], None).await;
 
     assert_eq!(code, 1, "stderr: {stderr}");
     assert_eq!(stdout, "");
@@ -249,6 +365,7 @@ async fn json_success_emits_a_single_result_frame_before_the_trailing_done() {
         script_success_then_done,
         "success",
         &["-p", "hello", "--output-format", "json"],
+        None,
     )
     .await;
 
@@ -275,13 +392,7 @@ async fn stdio_frames_die_with_sigpipe_when_the_reader_leaves() {
 
     use common::e2e::{RUN_TIMEOUT, closed_stdout, wing_command};
 
-    let (home, _port) = start_fake_gateway(
-        "wing-one-shot",
-        "closed-stdout",
-        script_success_then_done as Script,
-        handle_conn,
-    )
-    .await;
+    let (home, _) = start_gateway(script_success_then_done, "closed-stdout", false).await;
     let child = wing_command(&["-p", "hello", "--output-format", "stream-json"], &home)
         .stdout(closed_stdout())
         .spawn()
