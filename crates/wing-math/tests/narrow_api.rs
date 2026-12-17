@@ -704,3 +704,203 @@ fn array_spec_must_be_understood_or_degrade() {
         assert!(render_block(src).is_some(), "must render: {src}");
     }
 }
+
+#[test]
+fn ungrouped_numbers_leave_trailing_digits_on_the_base_line() {
+    for (src, expected) in [("x^12", "x¹2"), ("x_12", "x₁2"), ("x^  12", "x¹2")] {
+        assert_eq!(render_inline(src).as_deref(), Some(expected), "{src}");
+        assert_eq!(
+            render_display(src, 80).unwrap().lines(),
+            [expected],
+            "{src}"
+        );
+    }
+    assert_eq!(
+        render_display(r"E_k=\frac12mv^2", 80).unwrap().lines(),
+        ["      1", "Eₖ = ───mv²", "      2"]
+    );
+    assert_eq!(
+        render_display(r"\sqrt12", 80).unwrap().lines(),
+        [" ─", "√12"]
+    );
+    assert_eq!(
+        render_display(r"\sqrt[3]12", 80).unwrap().lines(),
+        ["  ─", "³√12"]
+    );
+}
+
+fn assert_same_rendering(shorthand: &str, grouped: &str) {
+    let display =
+        |src| render_display(src, 80).unwrap_or_else(|| panic!("expected grid for {src}"));
+    assert_eq!(
+        display(shorthand),
+        display(grouped),
+        "{shorthand} vs {grouped}"
+    );
+    assert_eq!(
+        render_inline(shorthand),
+        render_inline(grouped),
+        "{shorthand} vs {grouped}"
+    );
+}
+
+#[test]
+fn ungrouped_arguments_match_explicitly_grouped_tokens() {
+    // @ is one argument followed by a digit. # is two successive arguments.
+    for cases in [
+        r"x^@ x_@ x^@_@ x_@^@",
+        r"\sqrt@ \sqrt[3]@",
+        r"\frac# \dfrac# \tfrac# \cfrac# \binom# \overset# \underset# \stackrel#",
+        r"\frac{a}@ \binom{a}@ \overset{a}@ \underset{a}@ \stackrel{a}@",
+        r"\sum^@ \sum_@ \int_0^@ \prod_@ \log_@ \lim_@",
+        r"\hat@ \bar@ \overline@ \dot@ \ddot@ \tilde@ \vec@",
+        r"\mathbf@ \mathbb@ \mathcal@ \mathrm@ \mathfrak@ \mathsf@ \mathtt@",
+        r"\overbrace@ \underbrace@ \overbrace{x}^@ \underbrace{x}_@",
+        r"x^\frac# \sqrt\frac# x^{\sqrt@} \frac{x^@}{\sqrt@} \begin{aligned}x&=\frac#\\y&=\sqrt@\end{aligned}",
+        r"sqrt@ int_0^@ sum_@ log_@ sqrt(x^@)",
+    ] {
+        for template in cases.split_whitespace() {
+            assert_same_rendering(
+                &template.replace(['@', '#'], "12"),
+                &template.replace('@', "{1}2").replace('#', "{1}{2}"),
+            );
+        }
+    }
+    for (shorthand, grouped) in [
+        ("x^2.5", "x^{2}.5"),
+        ("x^.5", "x^{.}5"),
+        (r"x^\alpha2", r"x^{\alpha}2"),
+        (r"\frac 1 23", r"\frac{1}{2}3"),
+        (r"\mathbf  12", r"\mathbf{1}2"),
+        (r"x^\sqrt[3]12", r"x^{\sqrt[3]{1}}2"),
+        (r"x^\sqrt[3]  .5", r"x^{\sqrt[3]{.}}5"),
+        (r"\frac\sqrt[3]12", r"\frac{\sqrt[3]{1}}{2}"),
+        (r"\sqrt[3] {12}", r"\sqrt[3]{12}"),
+        ("\\sqrt[3]\n{12}", r"\sqrt[3]{12}"),
+    ] {
+        assert_same_rendering(shorthand, grouped);
+    }
+}
+
+#[test]
+fn visually_identical_arguments_still_have_separate_trailing_digits() {
+    use wing_math::latex::{EqNode, parse_equation};
+
+    for src in [
+        r"\overset{a}12",
+        r"\underset{a}12",
+        r"\stackrel{a}12",
+        r"\mathcal12",
+        r"\mathrm12",
+        r"\mathfrak12",
+    ] {
+        let tree = parse_equation(src);
+        let EqNode::Seq(nodes) = tree else {
+            panic!("expected outer sequence for {src}, got {tree:?}");
+        };
+        let [argument_owner, EqNode::Text(tail)] = nodes.as_slice() else {
+            panic!("expected command and trailing digit for {src}, got {nodes:?}");
+        };
+        let argument = match argument_owner {
+            EqNode::StackRel { base, .. } => base,
+            EqNode::MathFont { content, .. } => content,
+            other => panic!("expected stack or font command for {src}, got {other:?}"),
+        };
+        assert!(
+            matches!(argument.as_ref(), EqNode::Text(s) if s == "1"),
+            "{src}: {argument:?}"
+        );
+        assert_eq!(tail, "2", "{src}");
+    }
+}
+
+#[test]
+fn operands_and_grouped_arguments_keep_full_numbers() {
+    for (src, expected) in [
+        ("x^{12}", "x¹²"),
+        ("x_{12}", "x₁₂"),
+        (r"\mathbf{12}", "𝟏𝟐"),
+        ("12.34", "12.34"),
+        ("2.5+12", "2.5 + 12"),
+    ] {
+        assert_eq!(render_inline(src).as_deref(), Some(expected), "{src}");
+    }
+    assert_eq!(
+        render_display(r"\sqrt{12}", 80).unwrap().lines(),
+        [" ──", "√12"]
+    );
+    for (src, grouped) in [
+        ("12.5/34.5", r"\frac{12.5}{34.5}"),
+        (r"\frac(12)(34)", r"\frac{12}{34}"),
+        ("sqrt(12)", r"\sqrt{12}"),
+        ("int_0^1(12)", r"\int_0^1{12}"),
+        ("x^pi", r"x^\pi"),
+        ("12/34^56", r"\frac{12}{34^{5}}6"),
+    ] {
+        assert_same_rendering(src, grouped);
+    }
+}
+
+#[test]
+fn ungrouped_arguments_respect_existing_rendering_limits() {
+    use wing_math::latex::parse_equation_with_depth;
+
+    for (src, min_depth) in [
+        ("x^12", 2),
+        ("x_12", 2),
+        (r"\sqrt12", 3),
+        (r"\frac12", 3),
+        (r"\sum_12", 3),
+        (r"\sqrt\frac12", 4),
+    ] {
+        assert!(parse_equation_with_depth(src, min_depth - 1).1, "{src}");
+        let (_, exceeded, consumed) = parse_equation_with_depth(src, min_depth);
+        assert!(!exceeded, "{src}");
+        assert_eq!(consumed, src.chars().count(), "{src}");
+    }
+    // MAX_PARSE_DEPTH is 96, including the outer sequence and innermost atom.
+    assert!(render_block(&(r"\sqrt ".repeat(94) + "12")).is_some());
+    assert!(render_block(&(r"\sqrt ".repeat(95) + "12")).is_none());
+
+    for src in ["x^12", r"\sqrt12", r"\frac12"] {
+        assert_eq!(render_display(src, 2), None, "{src}");
+    }
+    for src in [r"\sqrt12", r"\frac12", r"\binom12", r"\overset12"] {
+        assert_eq!(render_inline(src), None, "{src}");
+    }
+    for src in [
+        r"\unknowncmd12",
+        r"\frac{1}2}",
+        r"\frac12&3",
+        r"\begin{aligned}x&=\unknowncmd12\end{aligned}",
+    ] {
+        assert_eq!(render_inline(src), None, "{src}");
+        assert_eq!(render_display(src, 80), None, "{src}");
+        assert!(render_block(src).is_none(), "{src}");
+    }
+}
+
+#[test]
+fn missing_script_arguments_keep_environment_separators() {
+    // The baseline renders a blank script row above the two matrix rows.
+    let matrix = render_display(r"\begin{matrix}x^  \\y\end{matrix}", 80).unwrap();
+    assert_eq!(matrix.lines(), ["", "x", "y"]);
+
+    let cases = render_display(r"\begin{cases}x^ & y \\ z & w\end{cases}", 80).unwrap();
+    assert_eq!(cases.lines(), ["⎧", "⎨x   if  y", "⎩z   if  w"]);
+}
+
+#[test]
+fn alignat_keeps_indexed_roots_when_the_count_is_omitted() {
+    for env in ["alignat", "alignedat"] {
+        let with_count = format!(r"\begin{{{env}}}{{1}}\sqrt[3]12 & y\end{{{env}}}");
+        let without_count = format!(r"\begin{{{env}}}\sqrt[3]12 & y\end{{{env}}}");
+        assert_same_rendering(&without_count, &with_count);
+        let grid = render_display(&without_count, 80).unwrap();
+        assert!(
+            grid.lines()
+                .iter()
+                .any(|line| line.contains("³√12") && line.ends_with('y'))
+        );
+    }
+}
