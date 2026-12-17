@@ -308,9 +308,10 @@ async def test_glob_ignore_flag_plumbing(tmp_path, monkeypatch):
 
     seen: list[list[str]] = []
 
-    async def _spy(args, cwd):
+    async def _spy(args, cwd, *, tool):
+        assert tool == "glob"
         seen.append(list(args))
-        return ("x/a.py", 0)
+        return "x/a.py"
 
     monkeypatch.setattr(search_mod, "_run_rg", _spy)
     await write("a.py", "", _workspace=str(tmp_path))
@@ -440,55 +441,111 @@ async def test_grep_head_limit_truncation(tmp_path):
     assert out.splitlines()[-1] == "[... 3 more results]"
 
 
-async def test_run_rg_without_ripgrep(monkeypatch):
-    """环境无 rg：返回可读提示而不是抛 FileNotFoundError。"""
+async def test_run_rg_without_ripgrep(tmp_path, monkeypatch):
     import wing_sdk.tools.search as search_mod
 
     async def _no_rg(*args, **kwargs):
         raise FileNotFoundError("rg not found")
 
     monkeypatch.setattr(search_mod.asyncio, "create_subprocess_exec", _no_rg)
-    assert await search_mod._run_rg(["--version"], cwd=".") == (
-        "grep: ripgrep not available in this environment",
-        1,
-    )
+    with pytest.raises(
+        RuntimeError, match="^glob: error: ripgrep not available in this environment$"
+    ):
+        await glob("*.txt", _workspace=str(tmp_path))
 
 
-async def test_run_rg_timeout_kills_process(monkeypatch):
+async def test_run_rg_timeout_kills_process(tmp_path, monkeypatch):
     """超时必须杀进程组，否则 `rg` 会以孤儿身份留在进程表里。"""
+    import signal
+
     import wing_sdk.tools.search as search_mod
 
     class _FakeProc:
-        pid = 2_147_483_646  # 必然不存在的 pid：走 kill() 兜底分支
+        pid = 123
         killed = False
         waited = False
 
         async def communicate(self):
             return (b"", b"")
 
-        def kill(self) -> None:
-            self.killed = True
-
         async def wait(self) -> int:
             assert self.killed
             self.waited = True
-            return 0
+            return -signal.SIGKILL
 
     proc = _FakeProc()
 
     async def _spawn(*args, **kwargs):
+        assert kwargs["start_new_session"] is True
         return proc
+
+    def _killpg(pgid, sig):
+        assert (pgid, sig) == (proc.pid, signal.SIGKILL)
+        proc.killed = True
 
     async def _timeout(coro, timeout=None):
         coro.close()
-        raise asyncio.TimeoutError
+        assert timeout == 30
+        raise TimeoutError
 
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", _killpg)
     monkeypatch.setattr(search_mod.asyncio, "create_subprocess_exec", _spawn)
     monkeypatch.setattr(search_mod.asyncio, "wait_for", _timeout)
 
-    assert await search_mod._run_rg(["--version"], cwd=".") == ("grep: timeout", 1)
+    with pytest.raises(RuntimeError, match="^grep: error: timeout$"):
+        await grep("x", _workspace=str(tmp_path))
     assert proc.killed is True
     assert proc.waited is True
+
+
+@pytest.mark.parametrize(("search", "tool"), [(glob, "glob"), (grep, "grep")])
+async def test_rg_error_discards_partial_stdout_and_bounds_stderr(
+    tmp_path, monkeypatch, search, tool
+):
+    import wing_sdk.tools.search as search_mod
+
+    class _FakeProc:
+        returncode = 2
+
+        async def communicate(self):
+            return b"partial.txt\n", b"e" * 200_000 + b"\nTAIL-MARKER\xff\n"
+
+    async def _spawn(*args, **kwargs):
+        return _FakeProc()
+
+    monkeypatch.setattr(search_mod.asyncio, "create_subprocess_exec", _spawn)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await search("*.txt", _workspace=str(tmp_path))
+    prefix = f"{tool}: error: "
+    message = str(exc_info.value)
+    assert message.startswith(prefix)
+    assert message.endswith("\nTAIL-MARKER\ufffd")
+    assert len(message) <= len(prefix) + 65_536
+
+
+@pytest.mark.parametrize(("search", "tool"), [(glob, "glob"), (grep, "grep")])
+async def test_rg_error_without_stderr_reports_exit_status(
+    tmp_path, monkeypatch, search, tool
+):
+    import wing_sdk.tools.search as search_mod
+
+    class _FakeProc:
+        returncode = -9
+
+        async def communicate(self):
+            return b"", b""
+
+    async def _spawn(*args, **kwargs):
+        return _FakeProc()
+
+    monkeypatch.setattr(search_mod.asyncio, "create_subprocess_exec", _spawn)
+
+    with pytest.raises(
+        RuntimeError, match=rf"^{tool}: error: ripgrep exited with status -9$"
+    ):
+        await search("x", _workspace=str(tmp_path))
 
 
 async def test_kill_process_group_kills_session_leader():

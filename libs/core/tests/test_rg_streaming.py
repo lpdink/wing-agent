@@ -500,6 +500,75 @@ async def test_stderr_is_tail_bounded(
     assert len(message) <= rg_module.STDERR_LIMIT + 64
 
 
+@pytest.mark.parametrize(
+    ("search", "tool", "stdout"),
+    [(grep_files, "grep", ""), (glob_files, "glob", "a.txt\n")],
+)
+@pytest.mark.asyncio
+async def test_rg_error_takes_priority_over_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, search, tool: str, stdout: str
+) -> None:
+    _install_fake_rg(
+        tmp_path,
+        monkeypatch,
+        {"op": "stdout", "text": stdout},
+        {"op": "stderr", "text": "rg: regex-locked: Permission denied\n"},
+        {"op": "exit", "code": 2},
+    )
+
+    with pytest.raises(
+        ToolError, match=rf"^{tool}: error: rg: regex-locked: Permission denied$"
+    ):
+        await search("x", str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("search", "tool"), [(grep_files, "grep"), (glob_files, "glob")]
+)
+@pytest.mark.asyncio
+async def test_rg_error_without_stderr_reports_exit_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, search, tool: str
+) -> None:
+    _install_fake_rg(tmp_path, monkeypatch, {"op": "exit", "code": 7})
+
+    with pytest.raises(
+        ToolError, match=rf"^{tool}: error: ripgrep exited with status 7$"
+    ):
+        await search("x", str(tmp_path))
+
+
+@pytest.mark.parametrize(("code", "stderr"), [(2, ""), (0, "rg: warning\n")])
+@pytest.mark.asyncio
+async def test_grep_keeps_completed_status_when_output_exceeds_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, stderr: str
+) -> None:
+    _install_fake_rg(
+        tmp_path,
+        monkeypatch,
+        {"op": "stdout", "text": "a.txt\nb.txt\n"},
+        {"op": "stderr", "text": stderr},
+        {"op": "exit", "code": code},
+    )
+    spawn = asyncio.create_subprocess_exec
+
+    async def spawn_completed(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        process = await spawn(*args, **kwargs)
+        await process.wait()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_completed)
+
+    if code == 2:
+        with pytest.raises(
+            ToolError, match="^grep: error: ripgrep exited with status 2$"
+        ):
+            await grep_files("x", str(tmp_path), head_limit=1)
+    else:
+        assert await grep_files("x", str(tmp_path), head_limit=1) == (
+            "a.txt\n[... truncated at 1 results]"
+        )
+
+
 @pytest.mark.asyncio
 async def test_error_before_truncation_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

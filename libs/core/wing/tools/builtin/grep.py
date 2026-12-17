@@ -79,19 +79,19 @@ async def grep_files(
 
     limit = _resolve_head_limit(head_limit)
     run = await run_rg(args, work_dir, max_lines=limit)
-    stderr, code = run.stderr, run.returncode
+    code = run.returncode
+    diagnostic = run.stderr.strip()
 
-    if code == 2 and "regex" in stderr.lower():
-        raise ToolError(f"grep: invalid regex: {stderr.strip()}")
+    if code == 2 and diagnostic.startswith("rg: regex parse error:"):
+        raise ToolError(f"grep: invalid regex: {diagnostic}")
+
+    # 主动截断时没有退出码，按已读到的 stderr 判错。
+    if code not in (0, 1, None) or (code is None and run.truncated and diagnostic):
+        diagnostic = diagnostic or f"ripgrep exited with status {code}"
+        raise ToolError(f"grep: error: {diagnostic}")
 
     if code == 1 or (not run.lines and not run.truncated):
         return "grep: no matches found"
-
-    # 提前终止（code is None）时是读满 head_limit 就把 rg 杀掉了，拿不到退出码：于是只按**已经读到的 stderr** 判错
-    # ——rg 在被打断之前报过的错仍然上报，截断之后才发生的错误不再上报（等价于 shell 里 `rg … | head -100`：
-    # head 关掉管道后 rg 被 SIGPIPE，错误也冒不出来）。
-    if code not in (0, None) or (run.truncated and stderr.strip()):
-        raise ToolError(f"grep: error: {stderr.strip()}")
 
     lines = run.lines
     if not lines:

@@ -340,6 +340,7 @@ async def test_search_tools_glob_and_grep_modes(probe: Probe) -> None:
                     ToolCall("Glob", {"pattern": "order/*.txt"}, id="g-order"),
                     ToolCall("Glob", {"pattern": "many/*.txt"}, id="g-many"),
                     ToolCall("Glob", {"pattern": "*.nomatch"}, id="g-nomatch"),
+                    ToolCall("Glob", {"pattern": "*.{txt,md"}, id="g-bad-pattern"),
                     ToolCall(
                         "Glob", {"pattern": "*.txt", "path": "nope"}, id="g-baddir"
                     ),
@@ -374,6 +375,12 @@ async def test_search_tools_glob_and_grep_modes(probe: Probe) -> None:
                         id="gr-head",
                     ),
                     ToolCall("Grep", {"pattern": "zzzz"}, id="gr-nomatch"),
+                    ToolCall("Grep", {"pattern": "[unclosed"}, id="gr-bad-regex"),
+                    ToolCall(
+                        "Grep",
+                        {"pattern": "alpha", "glob": "*.{txt,md"},
+                        id="gr-bad-glob",
+                    ),
                     ToolCall(
                         "Grep",
                         {
@@ -406,6 +413,7 @@ async def test_search_tools_glob_and_grep_modes(probe: Probe) -> None:
         many = res["g-many"]["tool_result"].splitlines()
         assert len(many) == 101, len(many)
         assert many[-1] == "[... 5 more files]", many[-1]
+        assert res["g-nomatch"]["tool_success"] is True
         assert res["g-nomatch"]["tool_result"] == "glob: no matches found"
         assert res["g-baddir"]["tool_result"] == "glob: nope: No such directory"
 
@@ -458,12 +466,24 @@ async def test_search_tools_glob_and_grep_modes(probe: Probe) -> None:
         head = res["gr-head"]["tool_result"].splitlines()
         assert len(head) == 2, head
         assert head[1].startswith("[... ") and head[1].endswith(" more results]"), head
+        assert res["gr-nomatch"]["tool_success"] is True
         assert res["gr-nomatch"]["tool_result"] == "grep: no matches found"
         # 单文件目标：rg 不打印文件名前缀。
         assert res["gr-file"]["tool_result"] == "2:alpha"
         assert (
             res["gr-missing"]["tool_result"] == "grep: nope: No such file or directory"
         )
+
+        for call_id, prefix in (
+            ("g-bad-pattern", "glob: error: "),
+            ("gr-bad-regex", "grep: error: "),
+            ("gr-bad-glob", "grep: error: "),
+        ):
+            failure = res[call_id]
+            assert failure["tool_success"] is False, failure
+            message = str(failure["tool_result"])
+            assert message.startswith(prefix), failure
+            assert 0 < len(message.removeprefix(prefix).strip()) <= 64 * 1024, failure
 
 
 @pytest.mark.probe_env(models=[BASH_MODEL])

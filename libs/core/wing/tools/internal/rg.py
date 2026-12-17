@@ -12,6 +12,7 @@ ripgrep 的全部输出读进内存（语料多大就吃多大）。
 """
 
 import asyncio
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,7 +41,7 @@ class RgRun:
     stderr: str
     """只留尾部 ``STDERR_LIMIT`` 字节。"""
     returncode: int | None
-    """ripgrep 的退出码；``None`` = 读满提前终止（那不是错误）。"""
+    """ripgrep 的退出码；``None`` 表示主动截断发出的 SIGKILL。"""
 
 
 async def run_rg(
@@ -78,6 +79,7 @@ async def run_rg(
 
     lines: list[str] = []
     truncated = False
+    killed_for_limit = False
     try:
         # 超时包住**整次交互**：读流、收尸、等 stderr 读完。只包读流的话，
         # 「关了 stdout 却不退出」的 rg 会让 wait() 永久挂住（没有超时，也没有
@@ -93,8 +95,9 @@ async def run_rg(
                     break
                 lines.append(line)
             if truncated:
+                killed_for_limit = process.returncode is None
                 kill_process_group(process)
-            await process.wait()
+            code = await process.wait()
             stderr_text = await tail_task
     except TimeoutError:
         await _abort(process, tail_task)
@@ -112,7 +115,7 @@ async def run_rg(
         lines=lines,
         truncated=truncated,
         stderr=stderr_text,
-        returncode=None if truncated else process.returncode,
+        returncode=None if killed_for_limit and code == -signal.SIGKILL else code,
     )
 
 

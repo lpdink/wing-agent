@@ -9,6 +9,8 @@ from pathlib import Path
 from wing_sdk.tools._proc import kill_process_group
 from wing_sdk.tools._resolve import resolve_path
 
+_DIAGNOSTIC_TAIL_BYTES = 64 * 1024
+
 
 async def glob(
     pattern: str,
@@ -28,6 +30,9 @@ async def glob(
 
     Returns:
         List of matching file paths, one per line.
+
+    Raises:
+        RuntimeError: If ripgrep is unavailable, times out, or exits with an error.
     """
     base = resolve_path(path, _workspace)
     if not os.path.isdir(base):
@@ -37,8 +42,8 @@ async def glob(
     if not respect_gitignore:
         args.append("--no-ignore")
 
-    stdout, code = await _run_rg(args, cwd=base)
-    if code != 0 or not stdout.strip():
+    stdout = await _run_rg(args, cwd=base, tool="glob")
+    if not stdout.strip():
         return "glob: no matches found"
 
     files = [f for f in stdout.strip().split("\n") if f]
@@ -89,6 +94,9 @@ async def grep(
 
     Returns:
         Search results depending on output_mode.
+
+    Raises:
+        RuntimeError: If ripgrep is unavailable, times out, or exits with an error.
     """
     base = resolve_path(path, _workspace)
     if not os.path.exists(base):
@@ -121,9 +129,9 @@ async def grep(
 
     # -e 防止以 - 开头的 pattern 被当作 flag
     args.extend(["-e", pattern, target])
-    stdout, code = await _run_rg(args, cwd=work_dir)
+    stdout = await _run_rg(args, cwd=work_dir, tool="grep")
 
-    if code != 0 or not stdout.strip():
+    if not stdout.strip():
         return "grep: no matches found"
 
     lines = stdout.strip().split("\n")
@@ -135,7 +143,7 @@ async def grep(
     return stdout.strip()
 
 
-async def _run_rg(args: list[str], cwd: str) -> tuple[str, int]:
+async def _run_rg(args: list[str], cwd: str, *, tool: str) -> str:
     """Run ripgrep。"""
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -146,13 +154,24 @@ async def _run_rg(args: list[str], cwd: str) -> tuple[str, int]:
             cwd=cwd,
             start_new_session=True,  # 新进程组，超时时杀整棵树
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-        return stdout.decode(errors="replace"), proc.returncode or 0
     except FileNotFoundError:
-        return "grep: ripgrep not available in this environment", 1
-    except asyncio.TimeoutError:
-        # wait_for 取消的只是 communicate()——不杀进程组会留下孤儿 rg
-        # （大目录 / 慢网络挂载上 30s 超时是现实场景）
+        raise RuntimeError(
+            f"{tool}: error: ripgrep not available in this environment"
+        ) from None
+
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except TimeoutError:
+        # wait_for 只取消 communicate()，进程组需要另外清理。
         kill_process_group(proc)
         await proc.wait()
-        return "grep: timeout", 1
+        raise RuntimeError(f"{tool}: error: timeout") from None
+
+    code = proc.returncode
+    if code == 0:
+        return stdout.decode(errors="replace")
+    if code == 1:
+        return ""
+    diagnostic = stderr[-_DIAGNOSTIC_TAIL_BYTES:].decode(errors="replace").strip()
+    diagnostic = diagnostic or f"ripgrep exited with status {code}"
+    raise RuntimeError(f"{tool}: error: {diagnostic}")
