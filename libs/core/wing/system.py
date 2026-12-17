@@ -120,6 +120,7 @@ async def reload_system(
     record_step(items, "hooks", _reload_hooks)
 
     def _reload_commands() -> None:
+        # 热重载在扫描前撤销旧批次，确保扫描失败后旧命令也已失效。
         magic_registry.remove_by_source("prompt")
         register_prompt_commands(config.commands.paths)
 

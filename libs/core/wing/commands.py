@@ -177,7 +177,7 @@ def load_prompt_commands_from_paths(paths: list[str]) -> list[MagicCommand]:
 
     for path_pattern in paths:
         expanded_pattern = str(Path(path_pattern).expanduser())
-        matched_files = glob.glob(expanded_pattern, recursive=True)
+        matched_files = sorted(glob.glob(expanded_pattern, recursive=True))
 
         for matched_path in matched_files:
             md_path = Path(matched_path)
@@ -193,10 +193,31 @@ def load_prompt_commands_from_paths(paths: list[str]) -> list[MagicCommand]:
 
 
 def register_prompt_commands(paths: list[str]) -> None:
-    """加载并注册 prompt 类型命令到全局 registry。"""
-    commands = load_prompt_commands_from_paths(paths)
+    """完成扫描和归属计算后，整批替换全局 registry 中的 prompt 命令。
 
-    for cmd in commands:
+    扫描异常向调用方传播，已有批次保留。系统热重载由 reload_system 在扫描前撤销旧批次。
+    """
+    commands = load_prompt_commands_from_paths(paths)
+    latest_by_name = {cmd.name: cmd for cmd in commands}
+    # 同名替换后仍按各有效定义实际出现的位置分配别名。
+    winners = [cmd for cmd in commands if latest_by_name[cmd.name] is cmd]
+    alias_owners = {
+        alias: cmd.name
+        for cmd in winners
+        for alias in cmd.aliases
+        if alias not in latest_by_name
+    }
+    effective_commands: list[MagicCommand] = []
+    for cmd in winners:
+        aliases = [
+            alias
+            for alias in dict.fromkeys(cmd.aliases)
+            if alias_owners.get(alias) == cmd.name
+        ]
+        effective_commands.append(cmd.model_copy(update={"aliases": aliases}))
+
+    magic_registry.remove_by_source("prompt")
+    for cmd in effective_commands:
         magic_registry.register_command(cmd)
         alias_str = f" (aliases: {', '.join(cmd.aliases)})" if cmd.aliases else ""
         log.debug(f"Registered prompt command: /{cmd.name}{alias_str}")
