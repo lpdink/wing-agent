@@ -61,7 +61,7 @@ BLOCK = "abcdefghijklmnop"
 CJK_SEGMENT = "帧" * 1024
 
 #: 尾部哨兵：即使逐字符相等断言被改弱，也能证明"最后一段没被截掉"。
-TAIL_MARKER = "\n<probe-frame-chunking-end/>"
+TAIL_MARKER = '\n<probe-frame-chunking-end path="C:\\tmp"/>'
 
 #: 剧本全文（确定性构造：块重复到目标体量，再补 CJK 段与哨兵）。
 LONG_TEXT = BLOCK * (TEXT_TARGET_BYTES // len(BLOCK)) + CJK_SEGMENT + TAIL_MARKER
@@ -135,20 +135,17 @@ async def test_oversized_event_is_chunked_and_reassembled(probe: Probe) -> None:
     assert "".join(envelope.data for envelope in envelopes) == event.raw, (
         "信封 data 按序拼接必须与事件的原始载荷逐字节相等"
     )
-    # 每个信封帧（含信封与转义开销）≤ 软上限——UTF-8 字节数才是 wire 口径。
-    oversized = [
-        (envelope.index, len(frame.text.encode("utf-8")))
-        for frame, envelope in frames
-        if len(frame.text.encode("utf-8")) > SOFT_LIMIT_BYTES
-    ]
-    assert oversized == [], oversized
-
     result_frames = _event_frames(probe, "turn_result")
     assert len(result_frames) == result.frames > 1
     result_envelopes = [envelope for _, envelope in result_frames]
     assert {envelope.id for envelope in result_envelopes}.isdisjoint({envelopes[0].id})
     assert "".join(envelope.data for envelope in result_envelopes) == result.raw
+    assert result.data["result"] == LONG_TEXT
     assert frames[-1][0].at <= result_frames[0][0].at
+
+    for frame, envelope in frames + result_frames:
+        size = len(frame.text.encode("utf-8"))
+        assert size <= SOFT_LIMIT_BYTES, (envelope.of_type, envelope.index, size)
 
     # ── 落盘：全文进入 assistant 消息（重组的另一份独立证据） ──
     assistant = [
