@@ -1,6 +1,6 @@
 """唤醒场景：指向自己的登记的防环（``cycle_guard``），投递能力不受影响。
 
-被守的语义（`POST /api/wake/create` + `wing/wake/cycles.py`）：
+被守的语义（`POST /api/wake/create`）：
 
 - 派发形状的订阅（子收口 → 叫醒父）在武装时，**指向自己**的反向登记（`cycle_guard=true`，
   `wing run -r <父>` 缺省 notify 的形状）被 409 ``wake_cycle`` 拒绝——结构化错误码，
@@ -132,3 +132,53 @@ async def test_report_is_delivered_and_the_pair_does_not_loop(probe: Probe) -> N
         if message["role"] == "user"
     ]
     assert [m["content"] for m in child_user_messages] == ["do the thing"]
+
+
+@pytest.mark.probe_env(models=[PARENT_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_guard_follows_ask_and_done_edges_until_canceled(probe: Probe) -> None:
+    """A → B（ask）和 B → C（done）武装时，C → A 会闭环。"""
+    a = await probe.session(model=PARENT_MODEL)
+    b = await probe.session(model=PARENT_MODEL)
+    c = await probe.session(model=PARENT_MODEL)
+    http = probe.driver_required.http
+
+    ask = await http.create_wake(
+        kind="session",
+        source_session_id=a.session_id,
+        target_session_id=b.session_id,
+        on_events="ask",
+    )
+    done = await http.create_wake(
+        kind="session",
+        source_session_id=b.session_id,
+        target_session_id=c.session_id,
+        on_events="done",
+    )
+    with pytest.raises(DriverHttpError) as failure:
+        await http.create_wake(
+            kind="session",
+            source_session_id=c.session_id,
+            target_session_id=a.session_id,
+            cycle_guard=True,
+        )
+    assert failure.value.status == 409, failure.value.call.render()
+    assert failure.value.call.response.get("error") == "wake_cycle"
+    assert [wake["id"] for wake in (await http.list_wakes(all=True))["wakes"]] == [
+        done["wake"]["id"],
+        ask["wake"]["id"],
+    ]
+
+    assert (await http.cancel_wake(ask["wake"]["id"]))["canceled"] is True
+    retry = await http.create_wake(
+        kind="session",
+        source_session_id=c.session_id,
+        target_session_id=a.session_id,
+        cycle_guard=True,
+    )
+    assert retry["created"] is True
+    assert [wake["id"] for wake in (await http.list_wakes())["wakes"]] == [
+        retry["wake"]["id"],
+        done["wake"]["id"],
+    ]

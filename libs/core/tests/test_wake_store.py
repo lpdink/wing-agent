@@ -173,33 +173,75 @@ class TestQueries:
             ("b", "parent")
         ]
 
-    def test_active_session_edges_include_ask_subscriptions(
+
+class TestWouldCloseCycle:
+    def test_empty_graph(self, store: WakeStore) -> None:
+        assert not store.would_close_cycle(source="parent", target="child")
+
+    def test_follows_active_session_edges(self, store: WakeStore) -> None:
+        _insert(store, on_events="ask")  # child → parent
+        _insert(store, source_session_id="parent", target_session_id="grand")
+
+        assert store.would_close_cycle(source="parent", target="child")
+        assert store.would_close_cycle(source="grand", target="child")
+        assert not store.would_close_cycle(source="child", target="grand")
+        assert not store.would_close_cycle(source="child", target="parent")
+
+    @pytest.mark.parametrize("state", [STATE_CANCELED, STATE_DONE, STATE_FAILED])
+    def test_ignores_finished_edges(self, store: WakeStore, state: str) -> None:
+        finished = _insert(store)
+        store.set_state(finished.id, state)
+
+        assert not store.would_close_cycle(source="parent", target="child")
+
+    def test_ignores_timer_even_with_a_source(self, store: WakeStore) -> None:
+        _insert(store, kind="timer", spec="in:30s", next_fire_at_ms=100)
+
+        assert not store.would_close_cycle(source="parent", target="child")
+
+    def test_converges_with_an_existing_cycle(self, store: WakeStore) -> None:
+        _insert(store)
+        _insert(store, source_session_id="parent", target_session_id="child")
+        _insert(store, source_session_id="parent", target_session_id="grand")
+
+        assert store.would_close_cycle(source="grand", target="child")
+        assert not store.would_close_cycle(source="other", target="child")
+        assert not store.would_close_cycle(source="other", target="grand")
+
+    def test_query_work_stays_bounded_with_unrelated_edges(
         self, store: WakeStore
     ) -> None:
-        """防环判据的输入图：**所有** active 会话订阅（ask 常驻订阅也进图）。
+        _insert(store)
+        _insert(store, source_session_id="parent", target_session_id="grand")
+        connection = store.database()._conn
+        assert connection is not None
 
-        与 ``active_done_edges`` 的差异是刻意的：任何一次投递都可能让 target 再跑
-        一轮。timer / 已终结的行 / 没有 source 的脏行仍然不进图。
-        """
-        _insert(store, source_session_id="both", target_session_id="parent")
-        _insert(
-            store, source_session_id="ask", target_session_id="parent", on_events="ask"
-        )
-        _insert_timer(store, 100)
-        finished = _insert(
-            store, source_session_id="finished", target_session_id="parent"
-        )
-        store.set_state(finished.id, STATE_DONE)
-        canceled = _insert(
-            store, source_session_id="canceled", target_session_id="parent"
-        )
-        store.set_state(canceled.id, STATE_CANCELED)
-        _insert(store, source_session_id=None, target_session_id="parent")
+        def query_steps() -> int:
+            steps = 0
 
-        assert store.active_session_edges() == [
-            ("both", "parent"),
-            ("ask", "parent"),
-        ]
+            def count_step() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            connection.set_progress_handler(count_step, 1)
+            try:
+                assert not store.would_close_cycle(source="other", target="child")
+            finally:
+                connection.set_progress_handler(None, 0)
+            return steps
+
+        before = query_steps()
+        for index in range(1_000):
+            _insert(
+                store,
+                source_session_id=f"unrelated-{index}",
+                target_session_id="unrelated-parent",
+            )
+
+        # 1,000 条无关边足以让全图扫描的步数增长超过一个数量级。
+        # 四倍上界留出 SQLite 版本间的指令差异，同时能检出该退化。
+        assert 0 < query_steps() <= 4 * before
 
 
 class TestMutations:
