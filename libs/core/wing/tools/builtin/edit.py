@@ -11,6 +11,18 @@ from wing.tools.internal.utils import resolve_path as _resolve_path
 from wing.tools.internal.write_target import resolve_write_target
 
 
+def _ambiguous_lines(content: str, old_string: str) -> str:
+    pos = 0
+    match_lines = []
+    for _ in range(5):
+        pos = content.find(old_string, pos)
+        if pos == -1:
+            break
+        match_lines.append(content.count("\n", 0, pos) + 1)
+        pos += len(old_string)
+    return ", ".join(map(str, match_lines))
+
+
 @tool_registry.register(name="Edit")
 async def edit_file(
     path: str,
@@ -53,17 +65,9 @@ async def edit_file(
             f"edit: old_string not found in {total_lines} lines\nfile starts with:\n{first_lines}"
         )
     if count > 1 and not replace_all:
-        pos = 0
-        match_lines = []
-        while True:
-            pos = content.find(old_string, pos)
-            if pos == -1:
-                break
-            line_no = content[:pos].count("\n") + 1
-            match_lines.append(line_no)
-            pos += 1
+        lines = _ambiguous_lines(content, old_string)
         raise ToolError(
-            f"edit: ambiguous ({count} matches) at lines: {', '.join(map(str, match_lines[:5]))} — use replace_all=True"
+            f"edit: ambiguous ({count} matches) at lines: {lines} — use replace_all=True"
         )
 
     if replace_all:

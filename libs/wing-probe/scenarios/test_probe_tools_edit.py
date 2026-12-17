@@ -3,7 +3,7 @@
 被守的语义（`tools/builtin/edit.py` + `tools/internal/diff_window.py`）：
 
 - **错误面**逐类独立：缺文件 / 目录 / `old_string` 为空 / 找不到（空文件与非空文件
-  文案不同：后者贴出前三行）/ 多处匹配（列出前 5 个行号并提示 `replace_all`）；
+  文案不同：后者贴出前三行）/ 多处匹配（按非重叠匹配计数，列出前 5 个行号并提示 `replace_all`）；
 - **`replace_all`**：回执报替换次数与文件行数变化；`diff_content` **每个匹配位置一条**
   事件（同一 `tool_call_id`、从左到右），每条只带「改动行 ± 3 行上下文」的窗口，
   `old_start_line` / `new_start_line` 是窗口在各自版本里的绝对起始行（文件边界处裁剪，
@@ -69,10 +69,10 @@ def _diffs(session: Session, path: str) -> list[dict]:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
-    """十一个 Edit：六类错误面 + `replace_all` / 连续删除 / 单处 / 跨行的窗口形状。
+    """覆盖六类错误面与 `replace_all`、连续删除、单处和跨行的窗口形状。
 
     WHEN workspace 预置多份素材文件，剧本一次发出这些 Edit
-    THEN 错误类回执逐字对上（含前三行贴出的 not-found、只列 5 个行号的 ambiguous）；
+    THEN 错误类回执逐字对上，多处匹配的总数和前 5 个行号采用非重叠匹配；
     AND `replace_all` 产出 3 条 diff（左→右），窗口在文件头 / 尾按 ±3 行裁剪且
     `old_start_line` / `new_start_line` 是绝对行号；单处替换的行号与窗口对得上；
     连续删除保留新侧起点相同的两条窗口，跨行匹配按整行展开。
@@ -115,6 +115,11 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
                     "Edit",
                     {"path": "ambig.txt", "old_string": "line", "new_string": "row"},
                     id="e_ambiguous",
+                ),
+                ToolCall(
+                    "Edit",
+                    {"path": "overlap.txt", "old_string": "aa", "new_string": "x"},
+                    id="e_overlap",
                 ),
                 ToolCall(
                     "Edit",
@@ -170,6 +175,9 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
     )
     for name in ("story.txt", "story2.txt", "story3.txt", "story4.txt", "ambig.txt"):
         (probe.workspace / name).write_text(STORY, encoding="utf-8")
+    overlap_path = probe.workspace / "overlap.txt"
+    overlap = b"aaa\nskip\naaaa\n"
+    overlap_path.write_bytes(overlap)
     (probe.workspace / "blank.txt").write_text("", encoding="utf-8")
     (probe.workspace / "adir").mkdir()
     (probe.workspace / "multi.txt").write_text(MULTILINE, encoding="utf-8")
@@ -217,9 +225,16 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
     assert (
         _error(session, "e_empty_file") == "edit: old_string not found (file is empty)"
     )
-    ambiguous = _error(session, "e_ambiguous")
-    assert ambiguous.startswith("edit: ambiguous (7 matches) at lines: "), ambiguous
-    assert ambiguous.endswith("1, 2, 3, 4, 5 — use replace_all=True"), ambiguous
+    assert _error(session, "e_ambiguous") == (
+        "edit: ambiguous (7 matches) at lines: 1, 2, 3, 4, 5 — use replace_all=True"
+    )
+    assert (probe.workspace / "ambig.txt").read_bytes() == STORY.encode()
+    assert not _diffs(session, f"{root}/ambig.txt")
+    assert _error(session, "e_overlap") == (
+        "edit: ambiguous (3 matches) at lines: 1, 3, 3 — use replace_all=True"
+    )
+    assert overlap_path.read_bytes() == overlap
+    assert not _diffs(session, str(overlap_path))
     assert _error(session, "e_empty_old") == "edit: old_string cannot be empty"
     assert _error(session, "e_missing") == f"edit: {root}/nope.txt: No such file"
     assert _error(session, "e_dir") == f"edit: {root}/adir: Is a directory"
