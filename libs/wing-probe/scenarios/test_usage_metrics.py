@@ -106,7 +106,7 @@ async def test_usage_reports_the_turn_it_just_ran(probe: Probe) -> None:
     assert today["llm_time_ms"] > 0
     assert today["tool_time_ms"] >= 0
 
-    # totals 是独立的全量查询：单日窗口下与行逐字段相等（可加度量）
+    # 场景的全部用量都在今天，窗口总计与今日行相等。
     for name in ADDITIVE:
         assert body["totals"][name] == today[name], name
     assert body["totals"]["sessions"] == 1
@@ -368,6 +368,17 @@ async def test_lineage_splits_me_and_agents(probe: Probe) -> None:
     assert agents["prompt_tokens"] == 90
     assert agents["sessions"] == 1
     assert body["totals"]["prompt_tokens"] == 100
+
+    scoped = await _usage(
+        probe, group_by="origin", session_id=root.session_id, tree=True, limit=1
+    )
+    assert scoped["rows"] == body["rows"]
+    assert scoped["totals"] == body["totals"]
+    assert scoped["truncated"] is False
+    assert [row["sessions"] for row in scoped["rows"]] == [1, 1]
+    assert scoped["totals"]["sessions"] == 2
+    for name in ADDITIVE:
+        assert scoped["totals"][name] == me[name] + agents[name], name
 
 
 @pytest.mark.probe_env(

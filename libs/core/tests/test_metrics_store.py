@@ -38,6 +38,7 @@ from wing.metrics import (
     sum_measures,
     usage_report,
 )
+from wing.metrics.usage_rollup import ensure_usage_rollup
 from wing.store import SessionMetadata, SessionStore
 from wing.store.file import FileSessionStore
 
@@ -316,6 +317,153 @@ class TestOriginDimension:
             assert sum(row[name] for row in report["rows"]) == report["totals"][name], (
                 name
             )
+
+    @pytest.mark.parametrize("rollup", [True, False], ids=["rollup", "live"])
+    def test_rows_and_totals_share_a_snapshot(
+        self, rollup: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        record_session_created("root")
+        record_session_created("child", parent_session_id="root")
+        at = local_time(YESTERDAY)
+        seed_llm_call("root", at, prompt=100)
+        assert ensure_usage_rollup()
+        if not rollup:
+            monkeypatch.setattr(
+                "wing.metrics.store.ensure_usage_rollup", lambda _: False
+            )
+        before = _report(group_by="origin")
+        read_rows = MetricsStore._rows
+        written = False
+
+        def read_then_write(
+            store: MetricsStore, sql: str, params: list[Any] | tuple[Any, ...]
+        ) -> list[sqlite3.Row]:
+            nonlocal written
+            rows = read_rows(store, sql, params)
+            if not written:
+                written = True
+                seed_llm_call("child", at, prompt=900)
+                seed_tool_call("child", at, success=False)
+                seed_user_message("child", at)
+            return rows
+
+        with monkeypatch.context() as patch_reads:
+            patch_reads.setattr(MetricsStore, "_rows", read_then_write)
+            during = _report(group_by="origin")
+        after = _report(group_by="origin")
+
+        root = Measures(
+            sessions=1,
+            llm_calls=1,
+            prompt_tokens=100,
+            completion_tokens=10,
+            cached_tokens=40,
+            llm_time_ms=500,
+        )
+        child = Measures(
+            sessions=1,
+            user_messages=1,
+            llm_calls=1,
+            tool_calls=1,
+            tool_errors=1,
+            prompt_tokens=900,
+            completion_tokens=10,
+            cached_tokens=40,
+            llm_time_ms=500,
+            tool_time_ms=30,
+        )
+        assert before["rows"] == [
+            Row("me", root).wire(),
+            Row("agents", Measures()).wire(),
+        ]
+        assert before["totals"] == root.wire()
+        assert during == before
+        assert after["rows"] == [Row("me", root).wire(), Row("agents", child).wire()]
+        assert after["totals"] == (root + child).wire()
+
+    @pytest.mark.parametrize("rollup", [True, False], ids=["rollup", "live"])
+    def test_matches_separate_static_reads(
+        self, rollup: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert ensure_usage_rollup()
+        if not rollup:
+            monkeypatch.setattr(
+                "wing.metrics.store.ensure_usage_rollup", lambda _: False
+            )
+        empty = _report(group_by="origin")
+        assert empty["rows"] == [
+            Row(key, Measures()).wire() for key in ("me", "agents")
+        ]
+        assert empty["totals"] == Measures().wire()
+
+        record_session_created("root")
+        record_session_created("child", parent_session_id="root")
+        record_session_created("other")
+        seed_llm_call("root", local_time(TWO_DAYS_AGO), prompt=40)
+        seed_llm_call("root", local_time(YESTERDAY), prompt=60)
+        seed_llm_call("child", local_time(YESTERDAY), prompt=900)
+        seed_llm_call("ghost", local_time(YESTERDAY), prompt=9)
+        seed_llm_call(None, local_time(YESTERDAY), prompt=7)
+        seed_llm_call("other", local_time(YESTERDAY), prompt=21)
+
+        store = MetricsStore()
+        for scope, tree, prompts, sessions in (
+            (None, False, (130, 900, 1037), (3, 1, 4)),
+            ("root", False, (100, 0, 100), (1, 0, 1)),
+            ("root", True, (100, 900, 1000), (1, 1, 2)),
+        ):
+            window = _window(session_id=scope, tree=tree)
+            buckets = store.by_session(window)
+            expected_rows = [
+                Row(
+                    key,
+                    sum_measures(
+                        [
+                            bucket.measures
+                            for bucket in buckets
+                            if (bucket.parent_session_id is not None) == is_agent
+                        ]
+                    ),
+                ).wire()
+                for key, is_agent in (("me", False), ("agents", True))
+            ]
+            report = _report(group_by="origin", session_id=scope, tree=tree)
+            assert report["rows"] == expected_rows
+            assert report["totals"] == store.totals(window).wire()
+            readings = [*report["rows"], report["totals"]]
+            assert tuple(row["prompt_tokens"] for row in readings) == prompts
+            assert tuple(row["sessions"] for row in readings) == sessions
+
+    @pytest.mark.parametrize("rollup", [True, False], ids=["rollup", "live"])
+    def test_large_window_returns_only_origin_aggregates(
+        self, rollup: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        at = local_time(YESTERDAY)
+        for index in range(1200):
+            session_id = f"session-{index}"
+            parent = "session-0" if index % 4 else None
+            record_session_created(session_id, parent_session_id=parent)
+            seed_llm_call(session_id, at)
+        assert ensure_usage_rollup()
+        if not rollup:
+            monkeypatch.setattr(
+                "wing.metrics.store.ensure_usage_rollup", lambda _: False
+            )
+        read_rows = MetricsStore._rows
+        row_counts = []
+
+        def count_rows(
+            store: MetricsStore, sql: str, params: list[Any] | tuple[Any, ...]
+        ) -> list[sqlite3.Row]:
+            rows = read_rows(store, sql, params)
+            row_counts.append(len(rows))
+            return rows
+
+        monkeypatch.setattr(MetricsStore, "_rows", count_rows)
+        report = _report(group_by="origin")
+        assert row_counts == [3, 1]  # 聚合结果，随后是 data_since。
+        assert [row["sessions"] for row in report["rows"]] == [300, 900]
+        assert report["totals"]["sessions"] == 1200
 
 
 # ============================================================
