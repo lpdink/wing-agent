@@ -4340,6 +4340,7 @@ dependencies = [
  "hyper-util",
  "image",
  "libc",
+ "memchr",
  "pretty_assertions",
  "pulldown-cmark",
  "ratatui",
