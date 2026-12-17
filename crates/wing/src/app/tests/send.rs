@@ -998,6 +998,89 @@ async fn a_text_only_send_also_gives_the_text_back() {
     assert_eq!(app.input.text(), "hello");
 }
 
+#[test]
+fn rejected_send_preserves_line_endings_from_a_rewound_draft() {
+    use crate::app::AppIntent;
+    use crate::protocol::{EventMeta, WingEvent};
+    use crossterm::event::KeyCode;
+
+    let mut app = test_app();
+    let original = "a\rb\r\nc\nd";
+    let mut snapshot = sync_event(vec![], None, vec![], vec![], None);
+    let WingEvent::SyncSession(state) = &mut snapshot else {
+        unreachable!("sync_event builds a session snapshot");
+    };
+    state.draft = Some(original.into());
+    app.handle_event(snapshot);
+    app.handle_key(key(KeyCode::Enter));
+    let sent = app
+        .drain_intents()
+        .into_iter()
+        .find_map(|intent| match intent {
+            AppIntent::SendMessage {
+                content,
+                request_id,
+                ..
+            } => Some((content, request_id)),
+            _ => None,
+        });
+    let (content, request_id) = sent.expect("rewound draft can be submitted");
+    assert_eq!(content, original);
+
+    app.handle_paste("新稿");
+    app.handle_event(WingEvent::Error {
+        message: "Session is busy".into(),
+        status_code: 409,
+        error_code: None,
+        detail: None,
+        meta: EventMeta {
+            created_at: "2026-01-01T00:00:00Z".into(),
+            session_id: Some("test-session".into()),
+            request_id,
+        },
+    });
+    assert!(app.chat.pending.is_empty());
+    assert_eq!(app.input.expand_and_get_text(), format!("新稿\n{original}"));
+}
+
+#[test]
+fn failed_send_restores_original_line_endings_and_whitespace() {
+    for raw in ["a\rb\r\nc\nd", "a\rb", "x \r\n"] {
+        for draft in ["", "新稿"] {
+            let mut app = app_with_draft(draft);
+            app.input.move_left();
+            send(&mut app, None, raw, vec![]);
+            assert!(app.chat.pending.is_empty());
+
+            let expected = if draft.is_empty() {
+                raw.to_owned()
+            } else {
+                format!("{draft}\n{raw}")
+            };
+            assert_eq!(
+                app.input.expand_and_get_text(),
+                expected,
+                "restoring {raw:?} into {draft:?}"
+            );
+            assert_eq!(
+                app.input.submit_payload().text,
+                expected.trim(),
+                "resubmitting {raw:?} from {draft:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_image_only_send_adds_no_line_to_an_existing_draft() {
+    let mut app = app_with_draft("新稿");
+    app.input.move_left();
+    send(&mut app, None, "", vec![image(0x01, 10)]);
+
+    assert_eq!(app.input.text(), "新稿[Image #1 8×8 10B]");
+    assert_eq!(app.input.expand_and_get_text(), "新稿");
+}
+
 /// 回填时草稿里已经有东西（用户在消息在飞的那几秒里又打了字）：**不覆盖**——
 /// 失败的消息追加在末尾，草稿里原有的内容（含 chip）一根不动。
 #[tokio::test]

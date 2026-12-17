@@ -4,7 +4,8 @@ use super::InputArea;
 use super::model;
 
 impl InputArea {
-    /// Insert a string at cursor position (used for paste).
+    /// Insert pasted text at the cursor. CR and CRLF become LF, and trailing
+    /// whitespace is trimmed. tmux's default `paste-buffer` sends LF as CR.
     ///
     /// Large pastes (>2 lines or >200 chars) leave a *chip* standing for them
     /// — inserted at the cursor like any other text, so the draft keeps its
@@ -14,21 +15,33 @@ impl InputArea {
     /// whole instead of being cut off.
     /// Multi-line paste preserves line structure for small pastes.
     pub fn insert_str(&mut self, s: &str) {
-        // Sanitize: strip \r, skip pure whitespace.
-        let cleaned: String = s.chars().filter(|&c| c != '\r').collect();
-        let cleaned = cleaned.trim_end();
-        if cleaned.trim().is_empty() {
-            return;
+        let mut normalized = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' {
+                chars.next_if_eq(&'\n');
+                normalized.push('\n');
+            } else {
+                normalized.push(c);
+            }
         }
+        let text = normalized.trim_end();
+        if !text.is_empty() {
+            self.insert_literal(text);
+        }
+    }
 
-        let parts: Vec<&str> = cleaned.split('\n').collect();
-        let char_count = cleaned.chars().count();
+    /// Insert text verbatim at the cursor, including CR and trailing whitespace.
+    /// Text beyond the inline size or line budget is preserved in a paste chip.
+    pub(crate) fn insert_literal(&mut self, text: &str) {
+        let parts: Vec<&str> = text.split('\n').collect();
+        let char_count = text.chars().count();
 
         // Leave a chip for large pastes — and for ones the draft has no room
         // for.
         let fits = parts.len() - 1 <= self.max_lines.saturating_sub(self.lines.len());
         if parts.len() > 2 || char_count > 200 || !fits {
-            self.insert_paste(cleaned.to_string());
+            self.insert_paste(text.to_owned());
             return;
         }
 
@@ -111,5 +124,31 @@ impl InputArea {
             .map(|line| model::expanded(line, &self.chips))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InputArea;
+
+    #[test]
+    fn paste_normalizes_line_endings_before_folding() {
+        for (raw, display, submitted) in [
+            ("a\nb", "a\nb", "a\nb"),
+            ("a\rb", "a\nb", "a\nb"),
+            ("a\r\nb", "a\nb", "a\nb"),
+            ("a\r\nb\rc\nd", "[Pasted text #1 +3 lines]", "a\nb\nc\nd"),
+            ("a\r\rb", "[Pasted text #1 +2 lines]", "a\n\nb"),
+            ("a\r\n\r\nb", "[Pasted text #1 +2 lines]", "a\n\nb"),
+            ("a\rb\r", "a\nb", "a\nb"),
+            ("a\rb\rc", "[Pasted text #1 +2 lines]", "a\nb\nc"),
+            ("a\nb\nc", "[Pasted text #1 +2 lines]", "a\nb\nc"),
+            ("a\r\nb\r\nc", "[Pasted text #1 +2 lines]", "a\nb\nc"),
+        ] {
+            let mut input = InputArea::new("");
+            input.insert_str(raw);
+            assert_eq!(input.text(), display, "paste {raw:?}");
+            assert_eq!(input.submit_payload().text, submitted, "paste {raw:?}");
+        }
     }
 }
