@@ -185,6 +185,19 @@ class TestThresholdMethods:
         assert c.need_apply_compact(msgs, server_tokens=100_000) is True
         assert c.need_apply_compact(msgs, server_tokens=99_999) is False
 
+    def test_resolve_context_tokens_stays_server_wins(self):
+        """口径本身不动：服务端数字（非零）在场就返回它，本地估算不参与。
+
+        `resolve_context_tokens` 是 early 阈值与 `context_stats` 显示数字的唯一口径
+        （换入判定另取 `max`，不在这里）——把它改成取大者会让面板数字与判据一起漂。
+        """
+        msgs = [Message(role="user", content="x" * 400_000)]  # 估算 ~120K
+        assert resolve_context_tokens(msgs, server_tokens=1) == 1
+        assert resolve_context_tokens(msgs, server_tokens=99_999) == 99_999
+        # 0 / None 视同缺失：退回本地估算（口径的既有分支）。
+        assert resolve_context_tokens(msgs, server_tokens=0) > 100_000
+        assert resolve_context_tokens(msgs, server_tokens=None) > 100_000
+
 
 def test_context_estimates_follow_mutable_message_inputs():
     compactor = Compactor(context_window_tokens=800, keep_recent_tokens=200)
