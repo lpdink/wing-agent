@@ -5,9 +5,8 @@
 水合 / 重启之后仍要知道"这次 Read 到底读没读到"。三态：``true`` 成功、
 ``false`` 失败或未执行、键缺席 = 未知（该键缺席的旧记录）。
 
-断言面：``history.jsonl``（独立解析的原始记录）、假 Provider 留档的**请求体**
-（该字段绝不进 LLM 请求）、以及 rewind 的复制行（读盘 → 模型 → 再落盘的往返
-证据，否则"水合后读回"只能证明"文件没被改"）。
+断言面：``history.jsonl``（独立解析的原始记录）、恢复后的 HTTP 详情与 WS 快照、
+假 Provider 留档的**请求体**（请求体省略该字段）及 rewind 的复制行。
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ from wing_probe import (
     assert_rewind_transition,
 )
 
-from _session_helpers import evict
+from _session_helpers import evict, midjoin_snapshot
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 PERSIST_MODEL = "probe/tool-success-persist"
@@ -54,6 +53,21 @@ _MISSING = object()
 def _tool_records(probe: Probe, session: Session) -> list[dict]:
     """落盘的 tool 记录（原始记录，不经任何派生补齐）。"""
     return [r for r in probe.history(session).messages() if r["role"] == "tool"]
+
+
+def _assert_projected_tool_results(messages: list[dict], records: list[dict]) -> None:
+    tools = [message for message in messages if message["role"] == "tool"]
+    assert len(tools) == len(records), tools
+    by_id = {record["tool_call_id"]: record for record in records}
+    assert {tool["tool_call_id"] for tool in tools} == by_id.keys(), tools
+    for tool in tools:
+        stored = by_id[tool["tool_call_id"]]
+        if "tool_success" in stored:
+            assert tool["tool_success"] is stored["tool_success"], tool
+        else:
+            assert "tool_success" not in tool, tool
+        assert tool["content"] == stored["content"], tool
+    assert all("tool_success" not in msg for msg in messages if msg["role"] != "tool")
 
 
 def _reply_after(probe: Probe, session: Session, content: str) -> dict:
@@ -147,6 +161,9 @@ async def test_tool_success_persists_across_release_and_resume(probe: Probe) -> 
     assert [r.get("tool_success") for r in after_resume] == [True, False, False], (
         after_resume
     )
+    _assert_projected_tool_results((await resumed.get())["messages"], after_resume)
+    async with midjoin_snapshot(probe, resumed.session_id) as snapshot:
+        _assert_projected_tool_results(snapshot["messages"], after_resume)
 
     # ── 读回证据：把 tool 消息复制成新链尖（读盘 → 模型 → 再落盘） ──
     # rewind 复制目标消息的最近 Message 祖先 → 目标取紧跟该 tool 消息的 assistant
@@ -193,7 +210,12 @@ async def test_legacy_tool_record_reads_back_unknown(probe: Probe) -> None:
 
     resumed = await probe.resume(session.session_id)
     before = probe.history(resumed)
-    assert "tool_success" not in _tool_records(probe, resumed)[0]
+    after_resume = _tool_records(probe, resumed)
+    assert len(after_resume) == 1, after_resume
+    assert "tool_success" not in after_resume[0]
+    _assert_projected_tool_results((await resumed.get())["messages"], after_resume)
+    async with midjoin_snapshot(probe, resumed.session_id) as snapshot:
+        _assert_projected_tool_results(snapshot["messages"], after_resume)
 
     # 读回证据：复制行必须照样没有这个键（None 不落盘）
     target_uuid = _reply_after(probe, resumed, REPLY_OK)["uuid"]

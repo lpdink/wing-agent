@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use wing::protocol::AsideDeltaKind;
+use wing::protocol::SessionMessage;
 use wing::protocol::WingEvent;
 
 const FRAMES: &str = include_str!("fixtures/wire_events.jsonl");
@@ -202,6 +203,40 @@ fn snapshots_round_trip_keep_their_own_session_id() {
             serde_json::json!(SESSION),
             "{ty}: 重序列化被 flatten 的 meta 覆盖了"
         );
+    }
+}
+
+#[test]
+fn snapshot_history_decodes_the_optional_tool_outcome() {
+    for ty in ["sync_session", "session_history_refreshed"] {
+        let snapshot = match decode(ty, |_| true) {
+            WingEvent::SyncSession(snapshot) | WingEvent::SessionHistoryRefreshed(snapshot) => {
+                snapshot
+            }
+            _ => panic!("{ty}: expected a history snapshot"),
+        };
+        let tools: Vec<_> = snapshot
+            .messages
+            .iter()
+            .filter(|raw| raw["role"] == "tool")
+            .collect();
+        let expected = [
+            ("tc-history-b", Some(false)),
+            ("tc-history-a", Some(true)),
+            ("tc-history-c", None),
+        ];
+        assert_eq!(tools.len(), expected.len(), "{ty}");
+        for (raw, (id, success)) in tools.into_iter().zip(expected) {
+            let message = SessionMessage::from_json(raw).unwrap();
+            assert_eq!(message.tool_call_id.as_deref(), Some(id), "{ty}");
+            assert_eq!(message.tool_success, success, "{ty}: {id}");
+            if success.is_none() {
+                assert!(raw.get("tool_success").is_none(), "{ty}: {raw}");
+            }
+        }
+        for raw in snapshot.messages.iter().filter(|raw| raw["role"] != "tool") {
+            assert!(raw.get("tool_success").is_none(), "{ty}: {raw}");
+        }
     }
 }
 

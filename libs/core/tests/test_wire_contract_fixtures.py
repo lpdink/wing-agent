@@ -120,7 +120,7 @@ from wing.event import (
 from wing.gateway.protocol.session import AsideResponse, AsideUsage
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
-from wing.schema import MediaRef, Message, TextBlock
+from wing.schema import HistoryMessage, MediaRef, Message, TextBlock, ToolUseBlock
 from wing.session.session import serialize_message
 from wing.store.models import SessionUsage, TagMeta
 
@@ -489,6 +489,37 @@ def event_frames() -> list[str]:
     return frames
 
 
+def _tool_history_messages() -> list[HistoryMessage]:
+    calls = Message(
+        role="assistant",
+        content_blocks=[
+            ToolUseBlock(id="tc-history-a", name="Read", input={"path": "a.txt"}),
+            ToolUseBlock(
+                id="tc-history-b",
+                name="TodoWrite",
+                input={"todos": [{"content": "check the result", "status": "pending"}]},
+            ),
+            ToolUseBlock(id="tc-history-c", name="Read", input={"path": "c.txt"}),
+        ],
+        uuid=_node_uuid(0x24),
+    )
+    results = [
+        Message(
+            role="tool",
+            content="fixture tool output",
+            tool_call_id=call_id,
+            tool_success=success,
+            uuid=_node_uuid(node),
+        )
+        for call_id, success, node in (
+            ("tc-history-b", False, 0x25),
+            ("tc-history-a", True, 0x26),
+            ("tc-history-c", None, 0x27),
+        )
+    ]
+    return [serialize_message(message) for message in (calls, *results)]
+
+
 def remaining_event_frames() -> list[str]:
     """其余 25 个可广播事件类型的帧——门禁覆盖 10/35 → 35/35。
 
@@ -507,6 +538,7 @@ def remaining_event_frames() -> list[str]:
     所以这些 `uuid` 在 `crates/wing/tests/wire_contract.rs` 的 `unconsumed_keys()`
     里是写下来的决定。
     """
+    tool_history = _tool_history_messages()
     events = [
         # ---- base ----
         # transport ack：只有事件元数据（无 session 载荷）。
@@ -690,8 +722,10 @@ def remaining_event_frames() -> list[str]:
                         role="user",
                         content="hello from the fixture",
                         uuid=_node_uuid(0x10),
+                        tool_success=False,
                     )
-                )
+                ),
+                *tool_history,
             ],
             # 未提交 assistant 投影走同一个 `serialize_message`——`uncommitted_message()`
             # 从不给这条 Message 赋 uuid，所以真帧是嵌套的 `"uuid": null`。
@@ -768,7 +802,8 @@ def remaining_event_frames() -> list[str]:
                         content_blocks=[TextBlock(text="done")],
                         uuid=_node_uuid(0x12),
                     )
-                )
+                ),
+                *tool_history,
             ],
             uncommitted=None,
             uncommitted_tools=[],

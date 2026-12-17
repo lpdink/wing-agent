@@ -11,7 +11,7 @@
 //! |------|------|
 //! | `role=user` | `UserMessageChunk(Text)` |
 //! | `role=assistant` | `reasoning_content` → `AgentThoughtChunk`；`content` → `AgentMessageChunk`；`tool_calls[]` → `ToolCall`（创建，in_progress） |
-//! | `role=tool` | 该 `tool_call_id` 的 `ToolCallUpdate`（completed + content） |
+//! | `role=tool` | 该 `tool_call_id` 的 `ToolCallUpdate`（completed / failed + content） |
 //! | `role=system` / 其它 / 解码失败 | 跳过（debug） |
 //! | `events` 组的 `diff_content` | 对应卡片的 `ToolCallUpdate`（content 追加 `Diff`） |
 //! | `events` 组的其它事件 | 忽略（debug） |
@@ -20,9 +20,8 @@
 //! title/kind/locations 规则）：回放建好的卡片，后续实时 `tool_call_result` /
 //! `diff_content` 能继续锚定；回放之后出现的 tool_call_id 仍是新卡片。
 //!
-//! 已知口径：历史消息投影没有失败标记（`SessionMessage` 无 `is_error`）→ 回放的工具
-//! 结果一律 `completed`；没有匹配 tool 消息的 tool_call 保持 `in_progress`
-//! （中断轮次的真实状态）。
+//! 有结果但状态未知的工具卡按 `completed` 显示；没有匹配 tool 消息的调用保持
+//! `in_progress`（中断轮次的真实状态）。
 
 use crate::protocol::SessionSnapshot;
 use agent_client_protocol::schema::v1::ContentBlock;
@@ -121,14 +120,17 @@ fn assistant_updates(cards: &mut ToolCards, message: &SessionMessage) -> Vec<Ses
 
 /// tool 消息 → 该卡片的结果收口。
 ///
-/// 历史投影没有失败标记 → 一律 `completed`；没有匹配 cards 记忆的 id 也照发 update
-/// （状态与内容是主信号，客户端会自行补卡片——与实时 `tool_call_result` 同口径）。
+/// 没有匹配 cards 记忆的 id 也照发 update（客户端会自行补卡片，与实时路径一致）。
 fn tool_updates(cards: &mut ToolCards, message: &SessionMessage) -> Vec<SessionUpdate> {
     let Some(tool_call_id) = message.tool_call_id.as_deref().filter(|id| !id.is_empty()) else {
         tracing::debug!("acp: tool history record without tool_call_id; skipped");
         return Vec::new();
     };
-    cards.apply_result(tool_call_id, &message.content, true)
+    cards.apply_result(
+        tool_call_id,
+        &message.content,
+        message.tool_success.unwrap_or(true),
+    )
 }
 
 /// `events` 组（链上的 fact 事件）→ update 序列：**只认 `diff_content`**。
@@ -371,7 +373,37 @@ mod tests {
     // ---- tool（结果收口） ----
 
     #[test]
-    fn tool_message_closes_the_card_as_completed() {
+    fn replay_tool_outcomes_follow_call_ids() {
+        let event = crate::protocol::history_wire_fixture();
+        let updates = replay_updates(&mut ToolCards::default(), &event);
+        let results: Vec<_> = updates
+            .iter()
+            .filter_map(|update| match update {
+                SessionUpdate::ToolCallUpdate(result) => Some(result),
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            ("tc-history-b", ToolCallStatus::Failed),
+            ("tc-history-a", ToolCallStatus::Completed),
+            ("tc-history-c", ToolCallStatus::Completed),
+        ];
+        let output = "fixture tool output";
+        assert_eq!(results.len(), expected.len());
+        for (result, (id, status)) in results.into_iter().zip(expected) {
+            assert_eq!(result.tool_call_id.to_string(), id);
+            assert_eq!(result.fields.status, Some(status), "{id}");
+            assert_eq!(
+                result.fields.content,
+                Some(vec![ToolCallContent::from(output.to_string())]),
+                "{id}"
+            );
+            assert_eq!(result.fields.raw_output, Some(json!(output)), "{id}");
+        }
+    }
+
+    #[test]
+    fn tool_message_without_status_closes_the_card_as_completed() {
         let mut cards = ToolCards::default();
         let updates = replay_updates(
             &mut cards,
@@ -391,11 +423,7 @@ mod tests {
         match &updates[1] {
             SessionUpdate::ToolCallUpdate(update) => {
                 assert_eq!(update.tool_call_id.to_string(), "tc1");
-                assert_eq!(
-                    update.fields.status,
-                    Some(ToolCallStatus::Completed),
-                    "历史投影没有失败标记：一律 completed"
-                );
+                assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
                 assert_eq!(
                     update.fields.content,
                     Some(vec![ToolCallContent::from("file.txt\n".to_string())])

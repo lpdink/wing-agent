@@ -423,6 +423,15 @@ async def test_steer_input_commits_with_compaction_and_replays_the_same_uuid(
             uuid
         ]
         assert sync.data["pending_user_messages"] == []
+        detail = await session.get()
+        for messages in (
+            view.messages(),
+            live.data["messages"],
+            sync.data["messages"],
+            detail["messages"],
+        ):
+            (tool_result,) = [m for m in messages if m.get("tool_call_id") == ask.id]
+            assert tool_result["tool_success"] is True, tool_result
     finally:
         await driver.close()
 
