@@ -19,7 +19,7 @@ def _ambiguous_lines(content: str, old_string: str) -> str:
         if pos == -1:
             break
         match_lines.append(content.count("\n", 0, pos) + 1)
-        pos += 1  # Include overlapping matches in the preview.
+        pos += len(old_string)
     return ", ".join(map(str, match_lines))
 
 

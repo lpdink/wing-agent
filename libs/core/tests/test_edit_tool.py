@@ -123,7 +123,7 @@ class TestEditErrors:
         with pytest.raises(ToolError, match="old_string not found"):
             await edit_file(str(p), "zzz", "x", ctx=_StubCtx())  # type: ignore[arg-type]
 
-    def test_ambiguous_preview_stops_after_five_overlapping_matches(self):
+    def test_ambiguous_preview_stops_after_five_non_overlapping_matches(self):
         class CountingStr(str):
             calls = 0
 
@@ -137,8 +137,8 @@ class TestEditErrors:
                 self.calls += 1
                 return super().find(sub, start, end)
 
-        content = CountingStr("aaa\n" * 32)
-        assert _ambiguous_lines(content, "aa") == "1, 1, 2, 2, 3"
+        content = CountingStr("aaa\naaaa\n" + "aa\n" * 32)
+        assert _ambiguous_lines(content, "aa") == "1, 2, 2, 3, 4"
         assert content.calls <= 5
 
     @pytest.mark.asyncio
