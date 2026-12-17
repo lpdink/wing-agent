@@ -125,11 +125,11 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         return StreamAccumulator()
 
     def snapshot_blocks(self, accumulator: StreamAccumulator | None) -> list | None:
-        """从累积状态提取已生成块——中断补提交路径。
+        """从累积状态提取已生成块，供中途订阅与中断补提交。
 
-        text/thinking 任意长度保留；未被 content_block_stop 终结的 tool
-        块丢弃（半截参数不可解析，且无配对结果会使下轮请求结构非法）。
-        状态从未填充（流未开始/非流式路径）返回 None。
+        在流的事件循环线程原位合并后缀，返回状态持有的块，后续取块可能
+        更新这些引用。活跃流的调用方须在下一次 await 前转换为独立的投影值。
+        未终结的工具块被排除。无可提交块时返回 None。
         """
         state = accumulator.state if accumulator is not None else None
         if not isinstance(state, _StreamState):

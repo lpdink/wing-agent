@@ -355,10 +355,11 @@ class ModelProvider(ABC):
         return StreamAccumulator()
 
     def snapshot_blocks(self, accumulator: "StreamAccumulator | None") -> list | None:
-        """从累积状态提取已生成的内容块（caller 在取消后调用）。
+        """从累积状态提取已生成的内容块，供中途订阅与取消后补提交。
 
-        语义：text/thinking 块任意长度保留；未被流协议终结的 tool 块
-        丢弃（半截参数不可解析，且无配对结果会使下轮请求结构非法）。
+        text/thinking 块任意长度保留；未被流协议终结的 tool 块丢弃。
+        在处理流增量的事件循环线程调用。实现可能原位组装并返回状态持有的块，
+        流仍在运行时，调用方须在下一次 await 前将其转换为独立的投影值。
         基类默认返回 None（无状态可取）。
         """
         return None

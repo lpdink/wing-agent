@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from io import StringIO
 
 from wing.common.logger import log
 from wing.provider.base import parse_tool_args
@@ -36,6 +37,8 @@ class _StreamState:
     blocks_by_index: dict[int, TextBlock | ThinkingBlock | ToolUseBlock] = field(
         default_factory=dict
     )
+    # 块保留上次快照的前缀，缓冲区只存此后新增的正文或思考。
+    text_suffixes: dict[int, StringIO] = field(default_factory=dict)
     pending_tools: dict[int, PendingCall] = field(default_factory=dict)
     # usage 累计
     prompt_tokens: int = 0
@@ -48,6 +51,30 @@ class _StreamState:
     sent_ts: float | None = None
     # 终止原因（message_delta.delta.stop_reason：end_turn/max_tokens/tool_use/…）
     stop_reason: str | None = None
+
+    def start_block(
+        self, idx: int, block: TextBlock | ThinkingBlock | ToolUseBlock
+    ) -> None:
+        self.text_suffixes.pop(idx, None)
+        # 工具的 pending 记录由 block_stop 结清，重开块仍须保留截断检测。
+        self.blocks_by_index[idx] = block
+
+    def append_text(self, idx: int, text: str) -> None:
+        buf = self.text_suffixes.get(idx)
+        if buf is None:
+            buf = self.text_suffixes[idx] = StringIO()
+        buf.write(text)
+
+    def block_with_current_text(
+        self, idx: int
+    ) -> TextBlock | ThinkingBlock | ToolUseBlock:
+        block = self.blocks_by_index[idx]
+        if (buf := self.text_suffixes.pop(idx, None)) is not None:
+            if isinstance(block, TextBlock):
+                block.text += buf.getvalue()
+            elif isinstance(block, ThinkingBlock):
+                block.thinking += buf.getvalue()
+        return block
 
 
 def _first_token_rt_ms(state: _StreamState, header_rt_ms: float) -> float:
@@ -80,17 +107,16 @@ class _StreamMixin:
 
     @staticmethod
     def _ordered_finalized_blocks(state: _StreamState) -> list:
-        """按 index 排序产出已终结的块（跳过仍在 pending 的 tool 块）。
+        """按 index 返回可提交的块，含尚未收到 block_stop 的正文和思考。
 
-        同时服务于 message_stop 的权威块数组产出（max_tokens 截断在
-        tool args 中间时，半截 tool_use 不得进入）与中断快照。零信息块
-        （见 _is_zero_info_block）一并剔除。
+        跳过半截工具块，合并文字后剔除零信息块。返回状态持有的块，后续
+        取块时会在原有对象上合并新增文字。供快照和 message_stop 共用。
         """
         blocks = []
         for idx in sorted(state.blocks_by_index):
             if idx in state.pending_tools:
                 continue
-            block = state.blocks_by_index[idx]
+            block = state.block_with_current_text(idx)
             if _is_zero_info_block(block):
                 continue
             blocks.append(block)
@@ -104,17 +130,20 @@ class _StreamMixin:
         block = data.get("content_block", {})
         btype = block.get("type", "")
         if btype == "thinking":
-            state.blocks_by_index[idx] = ThinkingBlock(thinking="", signature="")
+            state.start_block(idx, ThinkingBlock(thinking="", signature=""))
         elif btype == "redacted_thinking":
             # 加密 payload 当不透明黑盒，存进 signature，redacted=True
-            state.blocks_by_index[idx] = ThinkingBlock(
-                thinking="", signature=block.get("data", ""), redacted=True
+            state.start_block(
+                idx,
+                ThinkingBlock(
+                    thinking="", signature=block.get("data", ""), redacted=True
+                ),
             )
             # payload 是模型产出、且没有后续 delta：块起点打点（同 tool_use 的兜底口径）
             if state.first_token_ts is None:
                 state.first_token_ts = time.monotonic()
         elif btype == "text":
-            state.blocks_by_index[idx] = TextBlock(text="")
+            state.start_block(idx, TextBlock(text=""))
         elif btype == "tool_use":
             tool_id = block.get("id") or ""
             tool_name = block.get("name") or ""
@@ -126,9 +155,7 @@ class _StreamMixin:
                     f"dropping tool_use block without an id (name={tool_name!r})"
                 )
                 return
-            state.blocks_by_index[idx] = ToolUseBlock(
-                id=tool_id, name=tool_name, input={}
-            )
+            state.start_block(idx, ToolUseBlock(id=tool_id, name=tool_name, input={}))
             state.pending_tools[idx] = PendingCall(id=tool_id, name=tool_name)
             # 工具名同样是解码产出，且无参工具的部分服务端不下发
             # input_json_delta（见 parse_tool_args 契约）：块起点打点兜底，
@@ -163,7 +190,7 @@ class _StreamMixin:
                 state.first_token_ts = time.monotonic()
             blk = state.blocks_by_index.get(idx)
             if isinstance(blk, TextBlock):
-                blk.text += text
+                state.append_text(idx, text)
             return LLMResponse(content=text, usage=meta())
 
         if delta_type == "thinking_delta":
@@ -172,7 +199,7 @@ class _StreamMixin:
                 state.first_token_ts = time.monotonic()
             blk = state.blocks_by_index.get(idx)
             if isinstance(blk, ThinkingBlock):
-                blk.thinking += thinking
+                state.append_text(idx, thinking)
             return LLMResponse(reasoning_content=thinking, usage=meta())
 
         if delta_type == "signature_delta":

@@ -389,6 +389,85 @@ class TestAccumulatorBinding:
             await provider.aclose()
 
 
+def test_anthropic_snapshot_then_finalize_interleaved_blocks():
+    provider = AnthropicProvider.__new__(AnthropicProvider)
+    acc = provider.create_accumulator()
+    state = _StreamState()
+    acc.state = state
+    blocks = (
+        (2, "text", "content", ("再", "见🙂")),
+        (1, "text", "content", ("答\r", "\n案")),
+        (0, "thinking", "reasoning_content", ("先", "想")),
+    )
+    for idx, kind, _, _ in blocks:
+        provider._on_block_start(state, {"index": idx, "content_block": {"type": kind}})
+    expected_prefix = [
+        ThinkingBlock(thinking="", signature=""),
+        TextBlock(text=""),
+        TextBlock(text=""),
+    ]
+
+    for step in range(2):
+        for idx, kind, field, pieces in blocks:
+            piece = pieces[step]
+            frame = provider._on_block_delta(
+                state,
+                {"index": idx, "delta": {"type": f"{kind}_delta", kind: piece}},
+                "m",
+                "r",
+                1.0,
+            )
+            assert frame is not None and getattr(frame, field) == piece
+        assert [state.blocks_by_index[idx] for idx in range(3)] == expected_prefix
+        if step == 0:
+            expected_prefix = [
+                ThinkingBlock(thinking="先", signature=""),
+                TextBlock(text="答\r"),
+                TextBlock(text="再"),
+            ]
+            for _ in range(2):
+                assert provider.snapshot_blocks(acc) == expected_prefix
+
+    expected_final = [
+        ThinkingBlock(thinking="先想", signature=""),
+        TextBlock(text="答\r\n案"),
+        TextBlock(text="再见🙂"),
+    ]
+    final = provider._build_final_response(state, "m", "r", 1.0)
+    assert final.content_blocks == expected_final
+    assert provider.snapshot_blocks(acc) == expected_final
+
+
+@pytest.mark.parametrize("ignored_type", ["unknown", "tool_use"])
+def test_anthropic_only_valid_block_start_replaces_buffered_text(ignored_type: str):
+    provider = AnthropicProvider.__new__(AnthropicProvider)
+    acc = provider.create_accumulator()
+    state = _StreamState()
+    acc.state = state
+    start = {"index": 0, "content_block": {"type": "text"}}
+
+    def send_text(text: str) -> None:
+        provider._on_block_delta(
+            state,
+            {"index": 0, "delta": {"type": "text_delta", "text": text}},
+            "m",
+            "r",
+            1.0,
+        )
+
+    provider._on_block_start(state, start)
+    send_text("old prefix")
+    provider._on_block_start(
+        state, {"index": 0, "content_block": {"type": ignored_type}}
+    )
+    assert provider.snapshot_blocks(acc) == [TextBlock(text="old prefix")]
+
+    send_text("old suffix")
+    provider._on_block_start(state, start)
+    send_text("new text")
+    assert provider.snapshot_blocks(acc) == [TextBlock(text="new text")]
+
+
 # ─── 空 thinking 块剔除 ──────────────────────────────────────────
 
 
