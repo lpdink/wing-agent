@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import pytest
@@ -124,4 +125,62 @@ async def test_extra_body_and_reasoning_effort_reach_the_next_request(
         body_before["tools"],
         body_after["tools"],
     )
+    session.watch.assert_never("error")
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        pytest.param(
+            ["END..."],
+            marks=pytest.mark.probe_env(
+                models=[APPLY_MODEL],
+                provider_extra={"extra_body": {"stop": ["END..."]}},
+            ),
+            id="list",
+        ),
+        pytest.param(
+            "Assistant:...",
+            marks=pytest.mark.probe_env(
+                models=[APPLY_MODEL],
+                provider_extra={"extra_body": {"stop": "Assistant:..."}},
+            ),
+            id="string",
+        ),
+    ],
+)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_saving_reasoning_effort_preserves_stop(
+    probe: Probe, stop: str | list[str]
+) -> None:
+    probe.register(APPLY_MODEL, Turn.of(text="before"), Turn.of(text="after"))
+    session = await probe.session(model=APPLY_MODEL)
+    http = probe.driver_required.http
+
+    assert (await session.chat("before the save")).data["subtype"] == "success"
+    assert probe.request(APPLY_MODEL, 0).body["stop"] == stop
+    current = await _settings(http)
+    provider = current["values"]["providers"][0]
+    assert provider["extra_body"]["stop"] == stop
+    provider["reasoning_effort"] = "high"
+
+    receipt = await _save(http, current["fingerprint"], current["values"])
+    assert receipt["ok"] and receipt["reload"]["ok"], receipt
+    assert receipt["problems"] == receipt["restart_required"] == []
+    assert receipt["changed"] == ["providers[0].reasoning_effort"]
+
+    raw = probe.env.config_path.read_bytes()
+    saved = await _settings(http)
+    assert (
+        receipt["fingerprint"]
+        == saved["fingerprint"]
+        == hashlib.sha256(raw).hexdigest()
+    )
+    assert yaml.safe_load(raw)["providers"][0]["extra_body"]["stop"] == stop
+    assert saved["values"]["providers"][0]["extra_body"]["stop"] == stop
+    assert (await session.chat("after the save")).data["subtype"] == "success"
+    request = probe.request(APPLY_MODEL, 1).body
+    assert request["stop"] == stop
+    assert request["reasoning_effort"] == "high"
     session.watch.assert_never("error")

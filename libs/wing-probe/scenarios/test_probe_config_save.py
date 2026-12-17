@@ -130,6 +130,38 @@ async def test_saved_bytes_round_trip_nulls_quotes_and_unknown_keys(
     assert yaml.safe_load(text)["probe_developer_note"] == GATEWAY_NOTE
 
 
+@pytest.mark.probe_env(models=[SAVE_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_unknown_key_collision_rejects_save(probe: Probe) -> None:
+    http = probe.driver_required.http
+    path = probe.env.config_path
+    data = yaml.safe_load(path.read_bytes())
+    data["future"] = "root"
+    data["gateway"]["future"] = "child"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    original = path.read_bytes()
+    backup = path.with_name("config.yaml.bak")
+    backup.write_bytes(b"previous backup")
+
+    current = await _get(http)
+    del current["values"]["gateway"]
+    receipt = await _save(http, current["fingerprint"], current["values"])
+    assert receipt["ok"] is False, receipt
+    assert (
+        receipt["fingerprint"]
+        == (await _get(http))["fingerprint"]
+        == current["fingerprint"]
+    )
+    assert [(p["path"], p["kind"]) for p in receipt["problems"]] == [
+        (None, "invalid_value")
+    ]
+    assert receipt["reload"] is None
+    assert receipt["changed"] == []
+    assert path.read_bytes() == original
+    assert backup.read_bytes() == b"previous backup"
+
+
 AMBIGUOUS_IDENTITY_CONFIG = """\
 providers:
   - name: dup

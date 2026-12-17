@@ -34,9 +34,15 @@ from wing.config import (
     default_document,
     emit_config_yaml,
 )
-from wing.config.catalog import SettingNode
+from wing.config.catalog import SettingNode, map_value_path
 from wing.config.groups import build_groups
-from wing.config.document import ExtraKey, read_document
+from wing.config.document import (
+    ExtraKey,
+    SparseDocument,
+    prepare_settings_yaml,
+    problems_of,
+    read_document,
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # fixtures
@@ -555,18 +561,23 @@ def test_multi_line_container_payload_keeps_its_block_shape(
     assert yaml.safe_load(text)["wat"] == payload
 
 
-def test_commented_container_default_keeps_the_block_shape() -> None:
+@pytest.mark.parametrize(
+    "value", [1, "x\x85z", "x\u2028b", "甲\n\n# 注释\n...\n\n", "end..."]
+)
+def test_commented_container_default_keeps_the_block_shape(value: Any) -> None:
     """注释态同形：缺席 map 的非空默认值整块注释，注释产物仍是合法 YAML。"""
     mini = create_model(
         "_M",
         a_map=(
             dict,
-            S(doc="映射", apply=ApplyScope.HOT, default_factory=lambda: {"a": 1}),
+            S(doc="映射", apply=ApplyScope.HOT, default_factory=lambda: {"a": value}),
         ),
     )
     text = emit_config_yaml({}, build_catalog(mini))
-    assert "# a_map:\n  # a: 1\n" in text
-    assert (yaml.safe_load(text) or {}) == {}
+    assert "# a_map:\n  # a: " in text
+    assert yaml.safe_load(text) is None
+    uncommented = re.sub(r"^( *)# ", r"\1", text[text.index("# a_map:") :], flags=re.M)
+    assert yaml.safe_load(uncommented) == {"a_map": {"a": value}}
 
 
 # A2 回归：键名本身含点（或别的 YAML 边界形态）的未知键 —— `gateway: {foo.bar: 42}` 保存一次后变成顶层
@@ -653,6 +664,146 @@ def config_path(tmp_path, monkeypatch) -> Any:
     return path
 
 
+_MULTILINE = "甲\n\n# 注释？\n  乙  \n...\n\n"
+_WRITE_CASES = {
+    "freeform": [
+        ["END..."],
+        "Assistant:...",
+        [[{"n": "NO..."}]],
+        ["END......"],
+        ["123..."],
+        ["A:..."],
+        ["null..."],
+        "😀\x85字",
+        ["a\n\x85#b"],
+        _MULTILINE,
+        [["x\r\ny", _MULTILINE]],
+        ["x\u2028y", "x\u2029y"],
+        [True, 1, 1.0, -0.0, None, "true", "...", "END..", "END…", {}, []],
+        "x " * 100 + "# tail\n\n",
+    ],
+    "prompt": [
+        "A\x85B",
+        "A\u2028B",
+        "A\u2029B",
+        "A\u2028  B",
+        "A\x7fB",
+        "A\x80B",
+        "A\uffffB",
+        "2025-02-29",
+        _MULTILINE,
+        "a\r\nb",
+        "END...",
+        "中文😀",
+    ],
+    "unknown_value": [
+        {"v": "END..."},
+        ["a\x85b"],
+        "a\x85b",
+        "END...",
+        _MULTILINE,
+        [{"x": _MULTILINE}],
+        {"v": [[True, 1, 1.0, None, "..."]]},
+        42,
+    ],
+    "unknown_key": [
+        "a\x85b",
+        "a\u2028b",
+        "x" * 1025,
+        "2025-02-29",
+        "future.knob",
+        "a\nb",
+    ],
+    "number": [42, 1.25, 1e-8],
+}
+
+
+def _typed_yaml(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {_typed_yaml(key): _typed_yaml(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value), [_typed_yaml(item) for item in value]
+    return type(value), repr(value)
+
+
+@pytest.mark.parametrize(
+    ("where", "value"),
+    [
+        pytest.param(where, value, id=f"{where}-{index}")
+        for where, values in _WRITE_CASES.items()
+        for index, value in enumerate(values, 1)
+    ],
+)
+def test_config_yaml_write_preserves_values_and_types(
+    where: str, value: Any, config_path: Any, catalog: SettingNode
+) -> None:
+    provider: dict[str, Any] = {
+        "name": "p",
+        "api_key": "k",
+        "base_url": "https://x",
+        "models": [{"name": "m"}],
+    }
+    data: dict[str, Any] = {
+        "agents": [{"name": "default", "model": "m"}],
+        "providers": [provider],
+    }
+    extra = []
+    match where:
+        case "freeform":
+            provider["extra_body"] = {"stop": value}
+        case "prompt":
+            data["agents"][0]["system_prompt"] = value
+        case "unknown_value":
+            extra.append(ExtraKey("providers[0]", "future.knob", value))
+        case "unknown_key":
+            extra.append(ExtraKey("providers[0]", value, 1))
+        case "number":
+            data["gateway"] = {"remote_tool_timeout": value}
+
+    assert problems_of(SparseDocument(data=data), catalog=catalog) == []
+    text = emit_config_yaml(data, catalog, extra=extra)
+    config_path.write_text(text, encoding="utf-8")
+    actual, _ = read_document(catalog=catalog)
+    assert _typed_yaml(actual.data) == _typed_yaml(data)
+    assert _typed_yaml(actual.extra) == _typed_yaml(extra)
+    if where == "number":
+        assert yaml.safe_dump(value).endswith("\n...\n")
+        assert "\n...\n" not in text
+
+
+@pytest.mark.parametrize("key", ["x" * 1024, "x" * 1025, "\n" * 600])
+def test_long_typed_map_keys_round_trip(
+    key: str, config_path: Any, catalog: SettingNode
+) -> None:
+    data = {**_VALID_BODY, "fleet": {"hosts": {key: {"port": 4321}}}}
+    extra = [ExtraKey(map_value_path("fleet.hosts", key), "a.b", ["END..."])]
+    config_path.write_text(
+        emit_config_yaml(data, catalog, extra=extra), encoding="utf-8"
+    )
+    actual, _ = read_document(catalog=catalog)
+    assert actual == SparseDocument(data=data, extra=extra)
+
+
+def test_preview_keeps_extra_in_list_nested_under_a_map_key(config_path: Any) -> None:
+    class Leaf(BaseModel):
+        name: str = S(doc="Name")
+
+    model = create_model("_Matrix", matrix=(dict[str, list[Leaf]], S(doc="Matrix")))
+    catalog = build_catalog(model)
+    config_path.write_text(
+        'matrix: {"a.b": [{name: item, "future.knob": 7}]}\n', encoding="utf-8"
+    )
+    expected, _ = read_document(catalog=catalog)
+
+    text = prepare_settings_yaml(expected.data, catalog, expected.extra)
+
+    assert isinstance(text, str)
+    config_path.write_text(text, encoding="utf-8")
+    actual, _ = read_document(catalog=catalog)
+    assert actual == expected
+    assert actual.extra == [ExtraKey('matrix["a.b"][0]', "future.knob", 7)]
+
+
 @pytest.mark.parametrize("position", ["root", "nested", "list_item"])
 @pytest.mark.parametrize("key", _BOUNDARY_UNKNOWN_KEYS)
 @pytest.mark.parametrize(
@@ -721,9 +872,10 @@ def test_list_item_nested_sequence_payload_keeps_depth() -> None:
         kind=SettingKind.OBJECT,
         children=[bare],
     )
-    text = emit_config_yaml({"bare": [[1], [2, 3]]}, root)
+    data = {"bare": [[1], [2, 3], [{"note": _MULTILINE}], {"k": "NO..."}, ["a\x85b"]]}
+    text = emit_config_yaml(data, root)
     assert "  - - 1" in text
-    assert yaml.safe_load(text) == {"bare": [[1], [2, 3]]}
+    assert _typed_yaml(yaml.safe_load(text)) == _typed_yaml(data)
 
 
 def _walk_fields(model: type[BaseModel], prefix: str = "") -> list[tuple[str, Any]]:

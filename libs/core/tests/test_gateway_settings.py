@@ -21,7 +21,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from _support import gateway_auth_config
-from wing.config import ApiKeyEntry, Config, reset_config
+from wing.config import ApiKeyEntry, Config, emit_config_yaml, reset_config
 from wing.event import EVENT_TYPES, FACT_EVENTS, SettingsChangedEvent, wire_dump
 from wing.event_bus import event_bus
 
@@ -465,6 +465,118 @@ fleet:
         }
         assert _sha256(config_path) == before
 
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            pytest.param(
+                "  max_bytes: 1000000",
+                "  max_bytes: [sk-super-secret-value-1234",
+                id="invalid-yaml",
+            ),
+            pytest.param("- 1", "- 2", id="changed-value"),
+            pytest.param("- 1", "- true", id="changed-value-type"),
+            pytest.param("    '1': x", "    true: x", id="changed-key-type"),
+            pytest.param("  flag: 1", "  flag: true", id="changed-unknown-type"),
+            pytest.param(
+                "- 1\n      - second", "- second\n      - 1", id="reordered-list"
+            ),
+            pytest.param("- 1", "- '\ud800'", id="invalid-utf8"),
+        ],
+    )
+    def test_set_rejects_generated_yaml_without_side_effects(
+        self, gateway, before, after
+    ):
+        client, config_path, server = gateway
+        config_path.write_text(VALID_YAML + "\nfuture:\n  flag: 1\n", encoding="utf-8")
+        values, fingerprint = _get_doc(client)
+        values["providers"][0]["extra_body"] = {
+            "stop": [1, "second"],
+            "typed": {"1": "x"},
+        }
+        self._assert_preflight_rejection(
+            client, config_path, server, values, fingerprint, before, after
+        )
+
+    @pytest.mark.parametrize("key", ["future", "log"], ids=["unknown", "declared"])
+    def test_set_rejects_unknown_key_fallback_conflicts(self, gateway, key):
+        client, config_path, server = gateway
+        config_path.write_text(
+            VALID_YAML + f"\nfuture: root\ngateway:\n  {key}: child\n", encoding="utf-8"
+        )
+        values, fingerprint = _get_doc(client)
+        del values["gateway"]
+        receipt = self._assert_preflight_rejection(
+            client, config_path, server, values, fingerprint
+        )
+        assert "重名" in receipt["problems"][0]["hint"]
+
+    @pytest.mark.parametrize("tag", ["omap", "pairs"])
+    def test_set_explains_unsupported_yaml_pair_sequences(self, gateway, tag):
+        client, config_path, server = gateway
+        config_path.write_text(
+            VALID_YAML + f"\nfuture: !!{tag} [{{private-name: private-value}}]\n",
+            encoding="utf-8",
+        )
+        values, fingerprint = _get_doc(client)
+        values["images"]["max_bytes"] = 2_000_000
+
+        receipt = self._assert_preflight_rejection(
+            client, config_path, server, values, fingerprint
+        )
+
+        hint = receipt["problems"][0]["hint"]
+        assert f"!!{tag}" in hint and "手工改写" in hint
+        assert "private-name" not in str(receipt)
+        assert "private-value" not in str(receipt)
+
+    def _assert_preflight_rejection(
+        self, client, config_path, server, values, fingerprint, before=None, after=None
+    ):
+        original = config_path.read_bytes()
+        backup = config_path.with_name("config.yaml.bak")
+        backup.write_bytes(b"previous backup")
+
+        def emit_candidate(*args, **kwargs):
+            text = emit_config_yaml(*args, **kwargs)
+            if before is None:
+                return text
+            assert before in text and after is not None
+            return text.replace(before, after, 1)
+
+        with (
+            patch(
+                "wing.config.document.emit_config_yaml", side_effect=emit_candidate
+            ) as emit,
+            patch.object(
+                server.runtime, "post_write_effect", new_callable=AsyncMock
+            ) as reload,
+            patch("wing.runtime.event_bus.emit") as broadcast,
+            patch("wing.runtime.log") as logger,
+        ):
+            response = client.post(
+                "/api/settings/set", json={"base": fingerprint, "document": values}
+            )
+            if before is not None:
+                emit.assert_called_once()
+            reload.assert_not_called()
+            broadcast.assert_not_called()
+            assert "sk-super-secret-value-1234" not in str(logger.mock_calls)
+
+        assert response.status_code == 200, response.text
+        assert "sk-super-secret-value-1234" not in response.text
+        receipt = response.json()
+        assert receipt["ok"] is False
+        assert receipt["fingerprint"] == _get_doc(client)[1] == fingerprint
+        assert receipt["reload"] is None
+        assert receipt["backup_path"] is None
+        assert receipt["changed"] == receipt["restart_required"] == []
+        assert [(p["path"], p["kind"]) for p in receipt["problems"]] == [
+            (None, "invalid_value")
+        ]
+        assert config_path.read_bytes() == original
+        assert backup.read_bytes() == b"previous backup"
+        return receipt
+
     def test_set_empty_model_name_points_at_name(self, gateway):
         """P9 走完整链路：`models: [{name: ""}]` 定位到 `.name`。"""
         client, _, _ = gateway
@@ -559,6 +671,70 @@ fleet:
         text = config_path.read_text(encoding="utf-8")
         assert "future_key: keep-me" in text
         assert "unknown key (not recognized by this wing version)" in text
+
+    def test_set_preserves_cycles_and_aliases_inside_disk_extras(self, gateway):
+        client, config_path, _ = gateway
+        config_path.write_text(
+            VALID_YAML
+            + "\nfuture: &items [{modes: !!set {fast: null}}, *items]\n"
+            + "other: {source: &other [1, 2], copy: *other}\n",
+            encoding="utf-8",
+        )
+        values, fingerprint = _get_doc(client)
+        values["images"]["max_bytes"] = 2_000_000
+
+        receipt = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": values}
+        ).json()
+
+        assert receipt["ok"], receipt
+        assert receipt["reload"]["ok"], receipt
+        parsed = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        assert parsed["images"]["max_bytes"] == 2_000_000
+        assert parsed["future"][0] == {"modes": {"fast"}}
+        assert parsed["future"][1] is parsed["future"]
+        assert parsed["other"]["source"] == [1, 2]
+        assert parsed["other"]["copy"] is parsed["other"]["source"]
+
+        original = config_path.read_bytes()
+        current, fingerprint = _get_doc(client)
+        again = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": current}
+        ).json()
+        assert again["ok"] and again["reload"]["ok"], again
+        assert again["fingerprint"] == fingerprint
+        assert config_path.read_bytes() == original
+
+    def test_set_preserves_deep_yaml_like_prompt_as_text(self, gateway):
+        client, config_path, _ = gateway
+        values, fingerprint = _get_doc(client)
+        prompt = "[" * 600 + "0" + "]" * 600
+        values["agents"][0]["system_prompt"] = prompt
+
+        receipt = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": values}
+        ).json()
+
+        assert receipt["ok"], receipt
+        assert receipt["reload"]["ok"], receipt
+        parsed = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        assert parsed["agents"][0]["system_prompt"] == prompt
+
+    def test_set_ignores_unknown_keys_submitted_by_the_client(self, gateway):
+        client, config_path, _ = gateway
+        config_path.write_text(VALID_YAML + "\nfuture: from-disk\n", encoding="utf-8")
+        values, fingerprint = _get_doc(client)
+        values["future"] = "from-client"
+        values["log"] = {"client_only": "ignore"}
+
+        receipt = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": values}
+        ).json()
+
+        assert receipt["ok"], receipt
+        parsed = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        assert parsed["future"] == "from-disk"
+        assert parsed["log"] == {}
 
 
 # ============================================================
