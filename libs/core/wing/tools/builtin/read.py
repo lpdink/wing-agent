@@ -20,7 +20,7 @@
 
 顺序写死（顺序反了消息会退化，单测逐条钉住）：
 
-1. ``stat`` + 目录判定 → ``open`` + 读前 8 KiB 探 NUL：命中就报 Binary。一张
+1. ``stat`` 预检 → ``open`` + ``fstat`` 复核常规文件 → 读前 8 KiB 探 NUL：命中就报 Binary。一张
    100 MB 的 PNG 该拿到 ``use ReadImage`` 指引（而且只读 8 KiB 就够），不是闸门的
    ``sed``/``Grep`` 文本建议；
 2. ``st_size > MAX_READ_BYTES``（64 MiB）→ 闸门拒绝，给出可照抄的下一步。
@@ -28,13 +28,12 @@
    ``total`` 里拿到的边际信息近乎为零；
 3. 分块流式扫描。
 
-**已知的取舍**（不在本次范围）：
+**已知的取舍**：
 
-- 负 offset 要先知道 ``total`` 才能算窗口 → 走两趟（先数行、再取窗口），仍是
-  O(1) 内存。两趟之间文件若被改（TOCTOU），窗口可能错位：旧实现的单次
-  ``f.read()`` 本来也没有快照语义，这里只是把窗口放宽了一趟扫描的时长。
-- 线程里的那次扫描在被 ``cancel()`` 之后不会立刻停；闸门把最坏情形压到 64 MiB
-  （≈0.2 s），且读本身没有副作用。
+- 负 offset 先数行、再取窗口。探测、扫描和编码回退共用一个文件描述符，路径被原子替换时
+  仍读取打开的版本。同一文件被原地截短、追加或改写时，两趟可能看到不同内容。
+- 等待被 ``cancel()`` 后，已开始的读取可以继续完成，文件由工作线程关闭。
+  字节闸门仍约束每趟扫描。
 """
 
 from __future__ import annotations
@@ -45,6 +44,7 @@ import os
 import shlex
 import stat
 from concurrent.futures import ThreadPoolExecutor
+from typing import BinaryIO
 
 from wing.agent import ToolContext
 from wing.media import format_size
@@ -82,7 +82,7 @@ def _ends_a_line(part: str) -> bool:
 
 
 class _GateExceeded(Exception):
-    """扫描途中读到的字节数越过闸门（``stat`` 与扫描之间的 TOCTOU）。"""
+    """扫描途中读到的字节数越过闸门（``fstat`` 与扫描之间文件长大）。"""
 
     def __init__(self, nbytes: int) -> None:
         super().__init__(nbytes)
@@ -151,27 +151,52 @@ async def read_file(
     temp file. Only the requested window is held in memory, and the scan runs off
     the event loop.
 
-    Errors: "read_file: PATH: No such file|Is a directory|Permission denied|Binary file"
+    Errors: "read_file: PATH: No such file|Is a directory|Permission denied|Not a regular file|Binary file"
     """
     limit = min(max(limit, 1), MAX_LINES_TO_READ)
     path = _resolve_path(path, ctx)
 
-    try:
-        st = os.stat(path)
-    except (FileNotFoundError, PermissionError) as exc:
-        raise ToolError(f"read_file: {path}: {reason_of(exc)}")
-    if stat.S_ISDIR(st.st_mode):
+    return await asyncio.get_running_loop().run_in_executor(
+        _scan_pool(), _read, path, offset, limit, line_numbers
+    )
+
+
+def _require_regular_file(path: str, mode: int) -> None:
+    if stat.S_ISDIR(mode):
         raise ToolError(f"read_file: {path}: Is a directory")
+    if not stat.S_ISREG(mode):
+        raise ToolError(f"read_file: {path}: Not a regular file")
 
-    # ① 前 8 KiB 探 NUL：命中就报 Binary（图片附 ReadImage 指引），剩下的一个字节
-    #    都不读。这一支必须排在闸门之前——大图片要的是「用 ReadImage」，不是闸门
-    #    给出的 sed / Grep 文本建议。
+
+def _read(path: str, offset: int, limit: int, line_numbers: bool) -> str:
     try:
-        with open(path, "rb") as f:
-            head = f.read(8192)
-    except Exception as e:
-        raise ToolError(f"read_file: {path}: {e}")
+        _require_regular_file(path, os.stat(path).st_mode)
+    except (FileNotFoundError, PermissionError) as exc:
+        raise ToolError(f"read_file: {path}: {reason_of(exc)}") from exc
 
+    try:
+        with open(
+            path,
+            "rb",
+            opener=lambda name, flags: os.open(
+                name, flags | getattr(os, "O_NONBLOCK", 0)
+            ),
+        ) as f:
+            return _read_open_file(f, path, offset, limit, line_numbers)
+    except _GateExceeded as exc:
+        raise _too_large_error(path, exc.nbytes, MAX_READ_BYTES) from exc
+    except OSError as exc:
+        raise ToolError(f"read_file: {path}: {exc}") from exc
+
+
+def _read_open_file(
+    f: BinaryIO, path: str, offset: int, limit: int, line_numbers: bool
+) -> str:
+    st = os.fstat(f.fileno())
+    _require_regular_file(path, st.st_mode)
+
+    # 大图片优先拿到 ReadImage 指引，因此先探 NUL，再检查大小。
+    head = f.read(8192)
     if b"\x00" in head:
         import mimetypes
 
@@ -191,14 +216,14 @@ async def read_file(
     if st.st_size > MAX_READ_BYTES:
         raise _too_large_error(path, st.st_size, MAX_READ_BYTES)
 
-    # ③ 流式扫描（工作线程，不占事件循环）
+    # ③ 流式扫描
     if offset < 0:
         # 负 offset 要先知道 total 才能算窗口 → 两趟（先数行、再取窗口）。
-        total, encoding, window = await _scan(path, 0, 0)
+        total, encoding, window = _scan_stream(f, 0, 0)
         start = max(0, total + offset)
     else:
         start = max(offset - 1, 0)
-        total, encoding, window = await _scan(path, start, start + limit)
+        total, encoding, window = _scan_stream(f, start, start + limit)
 
     if total == 0:
         return f"[file: {path} | empty | {encoding}]"
@@ -211,7 +236,7 @@ async def read_file(
         )
 
     if offset < 0:
-        total, encoding, window = await _scan(path, start, min(start + limit, total))
+        total, encoding, window = _scan_stream(f, start, min(start + limit, total))
 
     end = start + len(window)
 
@@ -231,19 +256,7 @@ async def read_file(
     return "\n".join([header, *window, *tail])
 
 
-async def _scan(path: str, start: int, stop: int) -> tuple[int, str, list[str]]:
-    """把一趟同步扫描搬进工作线程（不占事件循环）。"""
-    try:
-        return await asyncio.get_running_loop().run_in_executor(
-            _scan_pool(), _scan_stream, path, start, stop
-        )
-    except _GateExceeded as exc:
-        raise _too_large_error(path, exc.nbytes, MAX_READ_BYTES)
-    except OSError as exc:
-        raise ToolError(f"read_file: {path}: {exc}")
-
-
-def _scan_stream(path: str, start: int, stop: int) -> tuple[int, str, list[str]]:
+def _scan_stream(f: BinaryIO, start: int, stop: int) -> tuple[int, str, list[str]]:
     """一趟流式扫描：返回 ``(总行数, 编码名, 窗口内各行内容)``。
 
     先按 ``utf-8-sig`` 解；途中最先出现的 ``UnicodeDecodeError``（含收尾
@@ -251,13 +264,13 @@ def _scan_stream(path: str, start: int, stop: int) -> tuple[int, str, list[str]]
     与旧实现「utf-8 不行就 latin-1」同口径，扫描上界被闸门卡住，重来最坏只多一趟。
     """
     try:
-        return _scan_once(path, "utf-8-sig", "utf-8", start, stop)
+        return _scan_once(f, "utf-8-sig", "utf-8", start, stop)
     except UnicodeDecodeError:
-        return _scan_once(path, "latin-1", "latin-1", start, stop)
+        return _scan_once(f, "latin-1", "latin-1", start, stop)
 
 
 def _scan_once(
-    path: str, codec: str, encoding: str, start: int, stop: int
+    f: BinaryIO, codec: str, encoding: str, start: int, stop: int
 ) -> tuple[int, str, list[str]]:
     """一趟扫描（一种编码）。
 
@@ -273,8 +286,9 @@ def _scan_once(
     成行时补一行内标注。
 
     字节数也在这里复核（``st_size`` 只是扫描**之前**的事实）：扫过的字节超过
-    ``MAX_READ_BYTES`` 就抛 ``_GateExceeded``——文件在 stat 与扫描之间长大也过不去。
+    ``MAX_READ_BYTES`` 就抛 ``_GateExceeded``——文件在 fstat 与扫描之间长大也过不去。
     """
+    f.seek(0)
     decoder = codecs.getincrementaldecoder(codec)()
     window: list[str] = []
     index = 0  # 当前正在拼的行（0-based）
@@ -286,59 +300,58 @@ def _scan_once(
     pending_cr = False
     nbytes = 0
 
-    with open(path, "rb") as f:
-        while True:
-            raw = f.read(READ_CHUNK_BYTES)
-            nbytes += len(raw)
-            if nbytes > MAX_READ_BYTES:
-                raise _GateExceeded(nbytes)
+    while True:
+        raw = f.read(READ_CHUNK_BYTES)
+        nbytes += len(raw)
+        if nbytes > MAX_READ_BYTES:
+            raise _GateExceeded(nbytes)
 
-            text = decoder.decode(raw, final=not raw)
-            if text:
-                if pending_cr and text.startswith("\n"):
-                    text = text[1:]
-                pending_cr = text.endswith("\r")
+        text = decoder.decode(raw, final=not raw)
+        if text:
+            if pending_cr and text.startswith("\n"):
+                text = text[1:]
+            pending_cr = text.endswith("\r")
 
-            if text:
-                if pending:
-                    text = pending + text
-                    pending = ""
-                extra = pending_extra  # 这一行在 pending 阶段已经丢掉的字符数
-                pending_extra = 0
+        if text:
+            if pending:
+                text = pending + text
+                pending = ""
+            extra = pending_extra  # 这一行在 pending 阶段已经丢掉的字符数
+            pending_extra = 0
 
-                parts = text.splitlines(keepends=True)
-                if not _ends_a_line(parts[-1]):
-                    tail = parts.pop()
-                    # pending 的 extra 归「pending 的续文落在哪一段」：有完整行时归
-                    # 第一个完整行，否则归这个还没结束的尾段。
-                    tail_extra = 0 if parts else extra
-                    if tail_extra:
-                        extra = 0
-                    if len(tail) > MAX_LINE_BYTES:
-                        pending = tail[:MAX_LINE_BYTES]
-                        pending_extra = tail_extra + len(tail) - MAX_LINE_BYTES
-                    else:
-                        pending = tail
-                        pending_extra = tail_extra
-
-                if index + len(parts) <= start or index >= stop:
-                    # 整块都在窗口之外：只数行数（`total` 要照旧报出来）。
-                    index += len(parts)
+            parts = text.splitlines(keepends=True)
+            if not _ends_a_line(parts[-1]):
+                tail = parts.pop()
+                # pending 的 extra 归「pending 的续文落在哪一段」：有完整行时归
+                # 第一个完整行，否则归这个还没结束的尾段。
+                tail_extra = 0 if parts else extra
+                if tail_extra:
+                    extra = 0
+                if len(tail) > MAX_LINE_BYTES:
+                    pending = tail[:MAX_LINE_BYTES]
+                    pending_extra = tail_extra + len(tail) - MAX_LINE_BYTES
                 else:
-                    for part in parts:
-                        if start <= index < stop:
-                            content = part[:-2] if part.endswith("\r\n") else part[:-1]
-                            line_len = len(content) + extra
-                            if line_len > MAX_LINE_BYTES:
-                                content = content[:MAX_LINE_BYTES] + _truncation_marker(
-                                    line_len - MAX_LINE_BYTES
-                                )
-                            window.append(content)
-                        extra = 0
-                        index += 1
+                    pending = tail
+                    pending_extra = tail_extra
 
-            if not raw:
-                break
+            if index + len(parts) <= start or index >= stop:
+                # 整块都在窗口之外：只数行数（`total` 要照旧报出来）。
+                index += len(parts)
+            else:
+                for part in parts:
+                    if start <= index < stop:
+                        content = part[:-2] if part.endswith("\r\n") else part[:-1]
+                        line_len = len(content) + extra
+                        if line_len > MAX_LINE_BYTES:
+                            content = content[:MAX_LINE_BYTES] + _truncation_marker(
+                                line_len - MAX_LINE_BYTES
+                            )
+                        window.append(content)
+                    extra = 0
+                    index += 1
+
+        if not raw:
+            break
 
     if pending:
         # 文件末尾没有换行的最后一行（空文件 / 以行尾结尾的文件走不到这里）。
