@@ -145,6 +145,7 @@ branch = true
 source = ["wing", "wing_sdk"]
 
 [tool.coverage.report]
+include_namespace_packages = true
 # hatch-vcs 的构建产物：不在 git 里，其内容取决于构建时的 commit
 omit = ["*/_version.py"]
 exclude_also = [
