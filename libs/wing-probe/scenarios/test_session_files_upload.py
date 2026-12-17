@@ -187,8 +187,25 @@ async def test_same_name_never_overwrites_and_same_bytes_is_idempotent(
     ), "同名同字节重写了文件"
 
     second = await upload(probe, sid, b"two", name="report.pdf")
-    third = await upload(probe, sid, b"three", name="report.pdf")
+    third_data = b"three"
+    third = await upload(probe, sid, third_data, name="report.pdf")
 
+    third_path = files_dir(probe, sid) / "report-3.pdf"
+    before = third_path.stat()
+    replayed = await upload(probe, sid, third_data, name="report.pdf")
+    after = third_path.stat()
+
+    assert replayed["ok"] is True, replayed
+    assert (
+        replayed["file"]
+        == third["file"]
+        == {
+            "name": third_path.name,
+            "path": str(third_path),
+            "bytes": len(third_data),
+        }
+    )
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
     assert [item["file"]["name"] for item in (first, second, third)] == [
         "report.pdf",
         "report-2.pdf",
@@ -198,7 +215,7 @@ async def test_same_name_never_overwrites_and_same_bytes_is_idempotent(
         "同名异字节覆盖了首份（链上的 [file: …] 引用会指向另一份字节）"
     )
     assert (files_dir(probe, sid) / "report-2.pdf").read_bytes() == b"two"
-    assert (files_dir(probe, sid) / "report-3.pdf").read_bytes() == b"three"
+    assert third_path.read_bytes() == third_data
     assert file_names(probe, sid) == ["report-2.pdf", "report-3.pdf", "report.pdf"]
 
 

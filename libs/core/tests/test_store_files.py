@@ -22,9 +22,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+import wing.store.file as file_module
 from wing.common.utils import InvalidInputError
 from wing.store import (
     FileRef,
@@ -229,6 +231,129 @@ class TestFileStoreWriteFile:
             "notes.txt",
         ]
 
+    def test_reuses_one_listing_across_exact_candidates(
+        self, store: FileSessionStore
+    ) -> None:
+        directory = files_dir(store)
+        directory.mkdir()
+        names = ["report.pdf", *(f"report-{i}.pdf" for i in range(2, 33))]
+        for index, name in enumerate(names, start=1):
+            (directory / name).write_bytes(bytes([index]))
+        last = directory / names[-1]
+        before = last.stat()
+        last_data = bytes([len(names)])
+        new_data = bytes([len(names) + 1])
+
+        with (
+            patch.object(
+                store, "_list_file_names", wraps=store._list_file_names
+            ) as scan,
+            patch.object(
+                file_module, "_is_same_entry", wraps=file_module._is_same_entry
+            ) as same_entry,
+        ):
+            ref = store.write_file(SESSION, "report.pdf", last_data)
+
+            scan.assert_called_once_with(directory)
+            same_entry.assert_not_called()
+            assert ref == FileRef(name=last.name, path=str(last), bytes=len(last_data))
+            after = last.stat()
+            assert (after.st_ino, after.st_mtime_ns) == (
+                before.st_ino,
+                before.st_mtime_ns,
+            )
+            assert last.read_bytes() == last_data
+            assert {path.name for path in directory.iterdir()} == set(names)
+
+            scan.reset_mock()
+            new = store.write_file(SESSION, "report.pdf", new_data)
+
+            assert scan.call_count == 2
+            assert same_entry.call_count <= len(names)
+
+        assert new.name == "report-33.pdf"
+        assert (directory / new.name).read_bytes() == new_data
+        for index, name in enumerate(names, start=1):
+            assert (directory / name).read_bytes() == bytes([index])
+
+    @pytest.mark.parametrize("stale_name", ["report.pdf", "report-2.pdf"])
+    def test_candidate_search_tolerates_a_removed_entry(
+        self, store: FileSessionStore, stale_name: str
+    ) -> None:
+        directory = files_dir(store)
+        directory.mkdir()
+        stale = directory / stale_name
+        stale.write_bytes(b"old")
+        list_names = store._list_file_names
+
+        def list_then_remove(parent: Path) -> dict[str, None]:
+            entries = list_names(parent)
+            if scan.call_count == 1:
+                stale.unlink()
+            return entries
+
+        with patch.object(
+            store, "_list_file_names", side_effect=list_then_remove
+        ) as scan:
+            ref = store.write_file(SESSION, "report.pdf", b"new")
+
+        written = directory / "report.pdf"
+        assert ref == FileRef(name=written.name, path=str(written), bytes=3)
+        assert list(directory.iterdir()) == [written]
+        assert written.read_bytes() == b"new"
+
+    def test_fills_first_gap_before_matching_a_later_file(
+        self, store: FileSessionStore
+    ) -> None:
+        directory = files_dir(store)
+        directory.mkdir()
+        (directory / "report.pdf").write_bytes(b"one")
+        (directory / "report-3.pdf").write_bytes(b"two")
+
+        ref = store.write_file(SESSION, "report.pdf", b"two")
+
+        assert ref.name == "report-2.pdf"
+        assert (directory / ref.name).read_bytes() == b"two"
+
+    def test_listing_error_leaves_files_untouched(
+        self, store: FileSessionStore
+    ) -> None:
+        directory = files_dir(store)
+        directory.mkdir()
+        (directory / "report.pdf").write_bytes(b"one")
+        error = PermissionError("cannot list files")
+
+        with patch.object(file_module.os, "listdir", side_effect=error):
+            with pytest.raises(PermissionError) as excinfo:
+                store.write_file(SESSION, "report.pdf", b"two")
+
+        assert excinfo.value is error
+        assert list(directory.iterdir()) == [directory / "report.pdf"]
+        assert (directory / "report.pdf").read_bytes() == b"one"
+
+    def test_retry_reuses_file_after_post_write_listing_error(
+        self, store: FileSessionStore
+    ) -> None:
+        directory = files_dir(store)
+        directory.mkdir()
+        error = PermissionError("cannot list files after writing")
+
+        with patch.object(file_module.os, "listdir", side_effect=[[], error]):
+            with pytest.raises(PermissionError) as excinfo:
+                store.write_file(SESSION, "report.pdf", b"one")
+
+        assert excinfo.value is error
+        path = directory / "report.pdf"
+        before = path.stat()
+        assert path.read_bytes() == b"one"
+
+        retry = store.write_file(SESSION, "report.pdf", b"one")
+
+        assert retry == FileRef(name=path.name, path=str(path), bytes=3)
+        after = path.stat()
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+        assert list(directory.iterdir()) == [path]
+
     def test_multi_extension_and_extensionless_names(
         self, store: FileSessionStore
     ) -> None:
@@ -339,8 +464,6 @@ def _fake_insensitive_fs(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     import unicodedata
 
-    import wing.store.file as file_module
-
     real = file_module._is_same_entry
 
     def same_entry(candidate: Path, target: Path) -> bool:
@@ -354,6 +477,41 @@ def _fake_insensitive_fs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestFileStoreAliases:
+    def test_exact_name_wins_over_an_earlier_hard_link(
+        self, store: FileSessionStore
+    ) -> None:
+        directory = files_dir(store)
+        directory.mkdir()
+        exact = directory / "report.pdf"
+        alias = directory / "alias.pdf"
+        exact.write_bytes(b"one")
+        alias.hardlink_to(exact)
+        assert alias.samefile(exact)
+
+        with patch.object(
+            file_module.os, "listdir", return_value=[alias.name, exact.name]
+        ):
+            ref = store.write_file(SESSION, exact.name, b"one")
+
+        assert ref == FileRef(name=exact.name, path=str(exact), bytes=3)
+
+    def test_new_write_resolves_the_name_from_a_fresh_listing(
+        self, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _fake_insensitive_fs(monkeypatch)
+        store.write_file(SESSION, "report.pdf", b"one")
+        atomic_write = file_module.atomic_write_bytes
+
+        def write_with_disk_spelling(path: Path, data: bytes) -> None:
+            atomic_write(path.with_name("Report-2.pdf"), data)
+
+        monkeypatch.setattr(file_module, "atomic_write_bytes", write_with_disk_spelling)
+        ref = store.write_file(SESSION, "report.pdf", b"two")
+
+        written = files_dir(store) / "Report-2.pdf"
+        assert ref == FileRef(name=written.name, path=str(written), bytes=3)
+        assert written.read_bytes() == b"two"
+
     def test_alias_spelling_returns_the_on_disk_name(
         self, store: FileSessionStore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
