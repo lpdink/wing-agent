@@ -13,22 +13,11 @@
 //! and do a thin greedy fill over our `MarkdownLine` IR so each segment's kind/style/link is
 //! preserved through the wrap.
 
-use ratatui::style::Style;
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 use unicode_width::UnicodeWidthStr;
 
 use super::types::{MarkdownLine, SegmentKind};
 use crate::render::table::split_str_by_width;
-
-/// A flattened segment: its byte range within the flattened line text plus the
-/// styling needed to reconstruct it after wrapping.
-struct FlatSeg {
-    start: usize,
-    end: usize,
-    kind: SegmentKind,
-    style: Style,
-    link: Option<String>,
-}
 
 /// Whether a line is prose that should be width-wrapped.
 ///
@@ -145,22 +134,10 @@ pub(crate) fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
 /// Wrap a single prose line into one or more lines, each ≤ `width` display
 /// columns, breaking at UAX #14 opportunities and preserving segment styling.
 fn wrap_prose_line(line: &MarkdownLine, width: usize) -> Vec<MarkdownLine> {
-    // Flatten segment texts into one string, recording byte ranges + styling.
-    let mut flat = String::new();
-    let mut segs: Vec<FlatSeg> = Vec::new();
-    for seg in &line.segments {
-        let start = flat.len();
-        flat.push_str(&seg.text);
-        segs.push(FlatSeg {
-            start,
-            end: flat.len(),
-            kind: seg.kind,
-            style: seg.style,
-            link: seg.link_target.clone(),
-        });
-    }
-
+    let flat = line.to_plain();
     let ranges = wrap_ranges(&flat, width);
+    let mut segments = line.segments.iter().peekable();
+    let mut start = 0;
 
     let mut out = Vec::with_capacity(ranges.len());
     for (i, range) in ranges.iter().enumerate() {
@@ -180,7 +157,28 @@ fn wrap_prose_line(line: &MarkdownLine, width: usize) -> Vec<MarkdownLine> {
             out.push(MarkdownLine::default());
             continue;
         }
-        out.push(slice_segments(&segs, &flat, a, b));
+        let mut row = MarkdownLine::default();
+        // Row ranges are ordered and disjoint. Keep any segment crossing b for the next row.
+        while start < b
+            && let Some(seg) = segments.peek()
+        {
+            let end = start + seg.text.len();
+            let (s, e) = (start.max(a), end.min(b));
+            if s < e {
+                row.push_segment_with_link(
+                    seg.kind,
+                    seg.style,
+                    &flat[s..e],
+                    seg.link_target.clone(),
+                );
+            }
+            if end > b {
+                break;
+            }
+            start = end;
+            segments.next();
+        }
+        out.push(row);
     }
 
     if out.is_empty() {
@@ -189,27 +187,10 @@ fn wrap_prose_line(line: &MarkdownLine, width: usize) -> Vec<MarkdownLine> {
     out
 }
 
-/// Reconstruct a line from the segments overlapping byte range `[a, b)` of the
-/// flattened buffer, splitting a segment if a boundary falls inside it.
-/// Kind/style/link are preserved so downstream element-aware rendering (e.g.
-/// thinking recolor) keeps working.
-fn slice_segments(segs: &[FlatSeg], flat: &str, a: usize, b: usize) -> MarkdownLine {
-    let mut line = MarkdownLine::default();
-    for seg in segs {
-        let s = seg.start.max(a);
-        let e = seg.end.min(b);
-        if s >= e {
-            continue;
-        }
-        // `flat` is the contiguous concatenation of all segment texts, so the
-        // byte slice `[s, e)` is exactly this segment's substring.
-        let text = &flat[s..e];
-        line.push_segment_with_link(seg.kind, seg.style, text, seg.link.clone());
-    }
-    line
-}
-
 /// Compute the byte ranges of each wrapped line of `flat`.
+///
+/// The half-open ranges are ordered and non-overlapping, with endpoints on
+/// UTF-8 character boundaries. Any gaps contain only whitespace.
 ///
 /// Splits `flat` into atomic chunks at every UAX #14 break opportunity, then
 /// greedily fills lines to `width`. A chunk wider than the whole line (e.g. a
@@ -425,6 +406,80 @@ mod tests {
             bold_text, "粗体内容很长需要被折断",
             "bold fragments: {bold_frags:?}"
         );
+    }
+
+    #[test]
+    fn wrapping_preserves_styled_fragments_across_boundaries_and_trimmed_spaces() {
+        let text = SegmentKind::Text;
+        let link = SegmentKind::Link;
+        let plain = Style::new();
+        let underlined = plain.underlined();
+        let code_style = plain.italic();
+        let first = "https://example.com/first";
+        let second = "https://example.com/second";
+
+        let mut line = text_line("前");
+        line.push_segment_with_link(link, underlined, "甲乙丙丁", Some(first.into()));
+        line.push_segment_with_link(link, underlined, "己庚", Some(second.into()));
+        line.push_segment(text, plain.bold(), "    ");
+        line.push_segment(text, plain, "尾 ");
+        line.push_segment(SegmentKind::InlineCode, code_style, "abcdefghijklm");
+
+        let rows = wrap_prose_line(&line, 6);
+        let fragments: Vec<Vec<_>> = rows
+            .iter()
+            .map(|row| {
+                row.segments
+                    .iter()
+                    .map(|seg| {
+                        (
+                            seg.text.as_str(),
+                            seg.kind,
+                            seg.style,
+                            seg.link_target.as_deref(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            fragments,
+            vec![
+                vec![
+                    ("前", text, plain, None),
+                    ("甲乙", link, underlined, Some(first))
+                ],
+                vec![
+                    ("丙丁", link, underlined, Some(first)),
+                    ("己", link, underlined, Some(second))
+                ],
+                vec![("庚", link, underlined, Some(second))],
+                vec![("尾", text, plain, None)],
+                vec![("abcdef", SegmentKind::InlineCode, code_style, None)],
+                vec![("ghijkl", SegmentKind::InlineCode, code_style, None)],
+                vec![("m", SegmentKind::InlineCode, code_style, None)],
+            ]
+        );
+    }
+
+    #[test]
+    fn wrap_ranges_are_ordered_without_skipping_non_whitespace() {
+        for flat in [
+            "    ",
+            "  中文   abcdefghijklm \n 尾  ",
+            "e\u{301} 👩‍💻\u{200b}next",
+        ] {
+            for width in [1, 2, 3, 6, 16, 80] {
+                let mut previous_end = 0;
+                for (start, end) in wrap_ranges(flat, width) {
+                    assert!(previous_end <= start && start < end && end <= flat.len());
+                    assert!(flat.is_char_boundary(start) && flat.is_char_boundary(end));
+                    assert!(flat[previous_end..start].trim().is_empty());
+                    previous_end = end;
+                }
+                assert!(flat[previous_end..].trim().is_empty());
+            }
+        }
     }
 
     #[test]
