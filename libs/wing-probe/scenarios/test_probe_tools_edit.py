@@ -7,7 +7,7 @@
 - **`replace_all`**：回执报替换次数与文件行数变化；`diff_content` **每个匹配位置一条**
   事件（同一 `tool_call_id`、从左到右），每条只带「改动行 ± 3 行上下文」的窗口，
   `old_start_line` / `new_start_line` 是窗口在各自版本里的绝对起始行（文件边界处裁剪，
-  不补空行）；
+  不补空行）；连续删除的新侧窗口可以共享起始行，仍各发一条事件；
 - **单处替换**：回执 `edit: ok @ line N`，窗口同样是 ±3 行裁剪（贴在文件头 / 尾时
   裁到边界）；
 - **跨行匹配**：窗口按整行展开（匹配从行中开始也算整行）。
@@ -69,13 +69,13 @@ def _diffs(session: Session, path: str) -> list[dict]:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
-    """十个 Edit：六类错误面 + `replace_all` / 单处 / 跨行的窗口形状。
+    """十一个 Edit：六类错误面 + `replace_all` / 连续删除 / 单处 / 跨行的窗口形状。
 
     WHEN workspace 预置多份素材文件，剧本一次发出这些 Edit
     THEN 错误类回执逐字对上（含前三行贴出的 not-found、只列 5 个行号的 ambiguous）；
     AND `replace_all` 产出 3 条 diff（左→右），窗口在文件头 / 尾按 ±3 行裁剪且
     `old_start_line` / `new_start_line` 是绝对行号；单处替换的行号与窗口对得上；
-    跨行匹配按整行展开。
+    连续删除保留新侧起点相同的两条窗口，跨行匹配按整行展开。
     """
     probe.register(
         EDIT_MODEL,
@@ -90,6 +90,16 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
                         "replace_all": True,
                     },
                     id="e_replace_all",
+                ),
+                ToolCall(
+                    "Edit",
+                    {
+                        "path": "cut.txt",
+                        "old_string": "x\n",
+                        "new_string": "",
+                        "replace_all": True,
+                    },
+                    id="e_delete_adjacent",
                 ),
                 ToolCall(
                     "Edit",
@@ -155,6 +165,9 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
 
     root = str(probe.workspace)
     (probe.workspace / "marks.txt").write_text(MARKS, encoding="utf-8")
+    (probe.workspace / "cut.txt").write_text(
+        "a\nb\nc\nd\nx\nx\ntail\n", encoding="utf-8"
+    )
     for name in ("story.txt", "story2.txt", "story3.txt", "story4.txt", "ambig.txt"):
         (probe.workspace / name).write_text(STORY, encoding="utf-8")
     (probe.workspace / "blank.txt").write_text("", encoding="utf-8")
@@ -183,6 +196,18 @@ async def test_edit_errors_and_diff_window_math(probe: Probe) -> None:
     assert marks[2]["old_text"] == "beta\ngamma item\ndelta\nepsilon item\nzeta", marks[
         2
     ]
+
+    assert (probe.workspace / "cut.txt").read_text(
+        encoding="utf-8"
+    ) == "a\nb\nc\nd\ntail\n"
+    cuts = _diffs(session, f"{root}/cut.txt")
+    assert [
+        (window["old_start_line"], window["new_start_line"]) for window in cuts
+    ] == [(2, 2), (3, 2)], cuts
+    assert [window["tool_call_id"] for window in cuts] == ["e_delete_adjacent"] * 2, (
+        cuts
+    )
+    assert [window["new_text"] for window in cuts] == ["b\nc\nd\ntail"] * 2, cuts
 
     # ── 错误面 ──
     assert _error(session, "e_not_found") == (
