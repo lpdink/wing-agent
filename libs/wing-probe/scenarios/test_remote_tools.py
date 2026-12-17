@@ -7,7 +7,7 @@
 都只在跨进程真实调用时暴露。本文件用 probe 侧最小 tool host（`wing_probe.toolhost`）
 走公开协议驱动，不 import wing。
 
-两个用例：
+场景：
 
 - ``test_remote_tool_roundtrip_registers_and_returns_result``：注册响应与 `GET /api/tools`
   对账；模型调用远程工具 → `tool_call_result` 事件 + tool 消息进链；**下一轮请求体的工具
@@ -18,6 +18,8 @@
   （KV cache 保护不变量）、再次调用走 "client ... is not connected" 的立即失败路径。
   判别"立即失败 vs 超时兜底"用错误文案（`aborted` / `not connected` vs `timed out after`），
   墙钟只作宽松上界（默认 `remote_tool_timeout` = 1800s）。
+- ``test_remote_tool_timeout_reloads_on_the_same_connection``：零预算调用未送达，
+  正预算调用的逾期回执被丢弃，热重载后同一宿主连接上的新调用成功。
 
 协议事实来源：`libs/core/wing/gateway/protocol/ws.py`（ToolCallRequest / ToolCallResult）与
 `libs/core/wing/gateway/protocol/system.py`（RemoteToolSpec）。
@@ -29,6 +31,7 @@ import asyncio
 import time
 
 import pytest
+import yaml
 
 from wing_probe import Probe, ToolCall, ToolHost, Turn
 
@@ -258,5 +261,86 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
 
         # host 侧只收到过第一次调用（断连后的调用在 gateway 侧就被拒了）。
         assert len(host.calls_named(TOOL_NAME)) == 1, host.calls
+    finally:
+        await host.close()
+
+
+@pytest.mark.probe_env(models=[ROUNDTRIP_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_timeout", [0.0, 2.0], ids=["unsent", "late-reply"])
+async def test_remote_tool_timeout_reloads_on_the_same_connection(
+    probe: Probe, initial_timeout: float
+) -> None:
+    config_path = probe.env.gateway_config_path()
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    http = probe.driver_required.http
+
+    async def reload_timeout(timeout: float) -> None:
+        config["gateway"]["remote_tool_timeout"] = timeout
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        assert (await http.reload())["ok"] is True
+
+    release_reply = asyncio.Event()
+
+    async def echo_after_timeout(token: str) -> str:
+        if token == "expired":
+            await release_reply.wait()
+        return await _echo_note(token)
+
+    host = ToolHost(CLIENT_ID, probe.env.gateway_url, started_at=probe.env.started_at)
+    host.add_tool(TOOL_NAME, echo_after_timeout, params=[TOOL_TOKEN_PARAM])
+    try:
+        await host.start()
+        await reload_timeout(initial_timeout)
+        probe.register(
+            ROUNDTRIP_MODEL,
+            Turn.of(tool_calls=[ToolCall(TOOL_NAME, {"token": "expired"})]),
+            Turn.of(text="after timeout"),
+            Turn.of(tool_calls=[ToolCall(TOOL_NAME, {"token": "fresh"})]),
+            Turn.of(text="after success"),
+        )
+        session = await probe.session(
+            model=ROUNDTRIP_MODEL, tools=[f"{CLIENT_ID}.{TOOL_NAME}"], yolo=True
+        )
+
+        expired = await session.chat("echo expired")
+        assert expired.data["subtype"] == "success", expired.data
+        (first_result,) = session.watch.events(type="tool_call_result")
+        assert first_result.data["tool_success"] is False, first_result.data
+        assert (
+            f"timed out after {initial_timeout:.0f}s"
+            in first_result.data["tool_result"]
+        ), first_result.data
+        release_reply.set()
+
+        await reload_timeout(REMOTE_TOOL_TIMEOUT_S)
+        fresh = await session.chat("echo fresh")
+        assert fresh.data["subtype"] == "success", fresh.data
+        session.watch.assert_ordered(
+            ["tool_call", "tool_call_result", "turn_result"] * 2, since=0
+        )
+        assert not session.watch.events(type="error")
+        _, second_result = session.watch.events(type="tool_call_result")
+        assert second_result.data["tool_success"] is True, second_result.data
+        assert second_result.data["tool_result"] == "echo:fresh", second_result.data
+
+        # The fresh reply confirms the host has read through both turns on this connection.
+        calls = host.calls
+        tokens = ["expired", "fresh"] if initial_timeout > 0 else ["fresh"]
+        assert [(call.name, call.arguments) for call in calls] == [
+            (TOOL_NAME, {"token": token}) for token in tokens
+        ], calls
+        replies = host.sent_results
+        assert len(replies) == len(calls), replies
+        assert {reply["call_id"]: reply for reply in replies} == {
+            call.call_id: {
+                "type": "tool_call_result",
+                "call_id": call.call_id,
+                "result": f"echo:{token}",
+                "is_error": False,
+            }
+            for call, token in zip(calls, tokens, strict=True)
+        }, host.sent_results
     finally:
         await host.close()

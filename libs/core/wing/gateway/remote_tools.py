@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from wing.common.logger import log
@@ -30,12 +31,22 @@ from wing.tool_registry import tool_registry
 from .protocol import RemoteToolSpec, ToolCallRequest
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingCall:
+    future: asyncio.Future[str]
+    deadline: float
+
+
+class _RemoteToolAborted(ToolError):
+    """调用在途时宿主断连。"""
+
+
 class RemoteToolManager:
     """远程工具连接与调用管理器（Gateway 持有单例）。
 
     内部索引：
       - _clients:         client_id → WebSocket
-      - _pending:         call_id → Future[str]（全局，resolve 据此 O(1) 寻址）
+      - _pending:         call_id → _PendingCall（全局，resolve 据此 O(1) 寻址）
       - _client_calls:    client_id → set[call_id]（断连批量 fail + 归属校验）
       - _send_locks:      client_id → Lock（串行化对同一 WS 的并发写）
       - _receives_events: client_id → bool（tool_runtime 为 False，不收事件）
@@ -46,7 +57,7 @@ class RemoteToolManager:
         # 便于热重载；测试可注入固定值。
         self._timeout = timeout
         self._clients: dict[str, Any] = {}
-        self._pending: dict[str, asyncio.Future[str]] = {}
+        self._pending: dict[str, _PendingCall] = {}
         self._client_calls: dict[str, set[str]] = {}
         self._send_locks: dict[str, asyncio.Lock] = {}
         self._receives_events: dict[str, bool] = {}
@@ -151,41 +162,58 @@ class RemoteToolManager:
                 f"is not connected"
             )
 
-        # 读一次超时，wait_for 与错误消息共用，避免热重载下两次读取不一致
-        timeout = self._effective_timeout
-
-        call_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
-        future: asyncio.Future[str] = loop.create_future()
-        self._pending[call_id] = future
-        self._client_calls.setdefault(client_id, set()).add(call_id)
-
+        timeout = self._effective_timeout
+        deadline = loop.time() + timeout
+        call_id = uuid.uuid4().hex
         request = ToolCallRequest(call_id=call_id, name=tool_name, arguments=arguments)
-        # per-client 锁串行化对同一 WS 的并发写——agent 并发执行多个远程工具
-        # （asyncio.gather）时，避免对单连接并发 send（ASGI 不保证安全）。
-        lock = self._send_locks.setdefault(client_id, asyncio.Lock())
-        try:
-            async with lock:
-                await ws.send_text(request.model_dump_json())
-        except Exception as e:
-            self._discard_call(client_id, call_id)
-            record_error("tool", "remote_send_failed")
-            raise ToolError(
-                f"remote tool '{tool_name}' failed to dispatch: connection error: {e}"
-            ) from e
+        future: asyncio.Future[str] = loop.create_future()
+        self._pending[call_id] = _PendingCall(future, deadline)
+        self._client_calls[client_id].add(call_id)
 
+        sent = False
         try:
-            return await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout_at(deadline):
+                async with self._send_locks[client_id]:
+                    if future.done():
+                        return future.result()
+                    # 获取空闲锁和序列化请求都可能不让出事件循环。
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    try:
+                        payload = request.model_dump_json()
+                        if loop.time() < deadline:
+                            await ws.send_text(payload)
+                            sent = True
+                    except Exception as e:
+                        if future.done():
+                            return future.result()
+                        record_error("tool", "remote_send_failed")
+                        raise ToolError(
+                            f"remote tool '{tool_name}' failed to dispatch: connection error: {e}"
+                        ) from e
+                    if not sent:
+                        raise TimeoutError
+                return await future
+        except TimeoutError:
+            # 定时回调可能在已结算的 future 唤醒调用前执行。
+            if future.done() and not future.cancelled():
+                error = future.exception()
+                if isinstance(error, _RemoteToolAborted):
+                    raise error from None
+                if sent:
+                    return future.result()
             record_error("tool", "remote_timeout")
             raise ToolError(
                 f"remote tool '{tool_name}' timed out after {timeout:.0f}s"
             ) from None
         finally:
-            # 覆盖成功 / 超时 / 取消所有路径：成功时 resolve_result 已清除（幂等），
-            # 取消时（Agent.interrupt()/shutdown() cancel worker，工具跑在 gather 下）
-            # CancelledError 穿过前在此清理，避免 _pending / _client_calls 残留至断连。
             self._discard_call(client_id, call_id)
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                # 任务取消前，断连可能已经给 future 设置了异常。
+                future.exception()
 
     def resolve_result(
         self, client_id: str, call_id: str, result: str, is_error: bool
@@ -196,18 +224,30 @@ class RemoteToolManager:
         结果 resolve host B 的在途调用（多 host 隔离）。call_id 是 uuid 不可
         猜，但归属校验闭合了 RBAC 主题下的这道边界。
 
-        is_error 时以 ToolError 置错——dispatch 侧 wait_for 会抛出它，
+        is_error 时以 ToolError 置错——dispatch 等待 future 时会抛出它，
         agent 据此把结果标记为工具错误。
         """
         calls = self._client_calls.get(client_id)
         if calls is None or call_id not in calls:
+            log.debug(
+                f"RemoteToolManager: ignored result for untracked call {call_id!r} "
+                f"from {client_id!r}"
+            )
             return False
-        # 通过归属校验后即从 calls 清除，保持两个索引一致——即使 future 已
-        # done/缺失（早退路径）也不留残留 call_id。
+        pending = self._pending.get(call_id)
+        if pending is not None:
+            overdue = asyncio.get_running_loop().time() - pending.deadline
+            if overdue >= 0:
+                log.debug(
+                    f"RemoteToolManager: ignored late result for call {call_id!r} "
+                    f"from {client_id!r} ({overdue:.6f}s past deadline)"
+                )
+                return False
         calls.discard(call_id)
-        future = self._pending.pop(call_id, None)
-        if future is None or future.done():
+        self._pending.pop(call_id, None)
+        if pending is None or pending.future.done():
             return False
+        future = pending.future
         if is_error:
             future.set_exception(ToolError(result or "remote tool error"))
         else:
@@ -219,8 +259,9 @@ class RemoteToolManager:
     def fail_client(self, client_id: str, reason: str) -> None:
         """断连时：fail 该 client 所有在途调用 + 注销其全部远程工具。
 
-        断连是首要失败信号——在途调用立即以错误结束，模型敏锐感知；
-        工具从核心 registry 移除，后续新建 agent 不再看到它们。
+        断连立即结算在途调用的 future，并从核心 registry 注销工具。
+        等待回执的调用立即收到断连错误；仍在等写锁或发送的调用会在等待解除
+        或总预算到期时收到该错误。
 
         KV Cache 保护（重要）：本方法**只**清理全局 tool_registry，绝不
         触碰已加载 agent 的 ``_tools``。修改 agent 已绑定的工具集会破坏
@@ -233,9 +274,11 @@ class RemoteToolManager:
         """
         call_ids = list(self._client_calls.pop(client_id, set()))
         for call_id in call_ids:
-            future = self._pending.pop(call_id, None)
-            if future is not None and not future.done():
-                future.set_exception(ToolError(f"remote tool call aborted: {reason}"))
+            pending = self._pending.pop(call_id, None)
+            if pending is not None and not pending.future.done():
+                pending.future.set_exception(
+                    _RemoteToolAborted(f"remote tool call aborted: {reason}")
+                )
         self._clients.pop(client_id, None)
         self._send_locks.pop(client_id, None)
         self._receives_events.pop(client_id, None)
