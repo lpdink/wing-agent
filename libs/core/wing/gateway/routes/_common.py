@@ -46,7 +46,7 @@ async def require_client_id(x_client_id: str | None = Header(None)) -> str:
 
 
 def require_session(server: GatewayServer, session_id: str) -> Session:
-    """内存态会话查询；不在内存 → :func:`missing_session` 的结论（404 / 归档）。"""
+    """内存态会话查询，runtime 在内部统一解析 canonical handle。"""
     session = server.runtime.get_session(session_id)
     if session is None:
         raise missing_session(server, session_id)
@@ -54,7 +54,7 @@ def require_session(server: GatewayServer, session_id: str) -> Session:
 
 
 def require_session_state(server: GatewayServer, session_id: str) -> dict:
-    """``require_session`` 的 ``get_session_state`` 版本（同上；返回状态字典）。"""
+    """``require_session`` 的 ``get_session_state`` 版本。"""
     state = server.runtime.get_session_state(session_id)
     if state is None:
         raise missing_session(server, session_id)

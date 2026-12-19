@@ -116,7 +116,7 @@ async def create_terminal(
         if body.session_id is not None:
             validate_session_id(body.session_id, field="session_id")
             server = get_server(request)
-            workspace = server.runtime.sm.read_session_workspace(body.session_id)
+            workspace = server.runtime.read_session_workspace(body.session_id)
             if workspace is None:
                 raise missing_session(server, body.session_id)
             if cwd is None:

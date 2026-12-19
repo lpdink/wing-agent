@@ -252,9 +252,9 @@ async def send_message(
     server = get_server(request)
     request_id = body.request_id if body.request_id is not None else uuid.uuid4().hex
 
-    # 被逐出（不在内存）的会话按需水合；磁盘上也没有才 404。
+    # ensure_loaded 返回的对象携带 canonical ID，后续投递只使用它。
     try:
-        server.runtime.ensure_loaded(body.session_id)
+        session = server.runtime.ensure_loaded(body.session_id)
     except LookupError:
         raise HTTPException(status_code=404, detail="session not found")
 
@@ -262,7 +262,7 @@ async def send_message(
         await server.runtime.post(
             content=body.content,
             request_id=request_id,
-            session_id=body.session_id,
+            session_id=session.session_id,
             tool_call_id=body.tool_call_id,
             media=body.media,
             origin_session_id=body.origin_session_id,
@@ -891,7 +891,7 @@ async def aside_session(
     # 旁路是会话级操作：绑定归属，链路日志自动带上 session。
     with session_context(body.session_id):
         try:
-            # 被逐出（不在内存）的会话按需水合；磁盘上也没有才 404。
+            # ensure_loaded 返回的对象携带 canonical ID。
             server.runtime.ensure_loaded(body.session_id)
         except LookupError:
             raise HTTPException(status_code=404, detail="session not found")

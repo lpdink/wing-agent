@@ -25,6 +25,7 @@ unarchive 时解压回原样（解压后字节与压缩前逐字节一致）。�
 
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import json
@@ -748,16 +749,54 @@ class FileSessionStore(SessionStore):
         )
 
     def write_media(self, session_id: str, media_id: str, data: bytes) -> None:
-        """原子写入会话媒体目录（幂等：内容寻址下已存在即同内容，跳过）。
+        """原子写入媒体，并与归档 / 恢复共享会话目录生命周期锁。"""
+        safe_media_id = validate_media_id(media_id)
+        with self._file_lock:
+            session_dir = self._session_dir(session_id)
+            if (self._archive_root() / session_dir.name).exists():
+                raise SessionDirMissing(f"session not found: {session_id!r}")
+            session_dir.mkdir(parents=True, exist_ok=True)
+            media_dir = session_dir / self._MEDIA_DIR
+            try:
+                media_dir.mkdir(parents=True, exist_ok=True)
+            except FileExistsError as exc:
+                raise NotADirectoryError(
+                    errno.ENOTDIR, "Not a directory", str(media_dir)
+                ) from exc
+            path = media_dir / safe_media_id
+            if path.exists():
+                return
+            validate_media_content(media_id, data)
+            temp_name = f".{safe_media_id}.{uuid4().hex}.tmp"
+            temp = media_dir / temp_name
 
-        首写路径校验 id 与字节一致（内容寻址完整性）——已存在
-        时跳过（对象内容在首写时已校验过，跳过省一次全量哈希）。
-        """
-        path = self._media_path(session_id, media_id)
-        if path.exists():
-            return
-        validate_media_content(media_id, data)
-        atomic_write_bytes(path, data)
+        try:
+            with temp.open("xb") as output:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+        except BaseException:
+            _discard(temp)
+            raise
+
+        with self._file_lock:
+            archive_temp = (
+                self._archive_root() / session_dir.name / self._MEDIA_DIR / temp_name
+            )
+            if (
+                archive_temp.exists()
+                or (self._archive_root() / session_dir.name).exists()
+            ):
+                _discard(temp)
+                _discard(archive_temp)
+                raise SessionDirMissing(f"session not found: {session_id!r}")
+            if not session_dir.is_dir():
+                _discard(temp)
+                raise SessionDirMissing(f"session not found: {session_id!r}")
+            if path.exists():
+                _discard(temp)
+                return
+            os.replace(temp, path)
 
     def read_media(self, session_id: str, media_id: str) -> bytes | None:
         """读取该会话的媒体字节（缺对象返回 None）。"""
@@ -1161,27 +1200,26 @@ class FileSessionStore(SessionStore):
         """移入归档区 + 登记索引（见基类契约；rename 与索引更新同一次调用）。"""
         safe_id = validate_session_id(session_id)
         live = self._root / safe_id
-        if self.open_log(safe_id).requires_recovery():
-            record_error("store", "write_uncertain")
-            raise HistoryWriteUncertain("history requires tail recovery before archive")
         target = self._archive_root() / safe_id
         with self._file_lock:
-            # 锁内 = 全部检查 + 动作：锁外的 ``is_dir()`` / ``exists()`` 会被并发的 ``write_file``（worker 线程）穿过。
-            # 同一把锁还保证在途的会话目录写要么整体先发生，要么在锁内看见「目录已不在」而失败。目录不在仍抛
-            # FileNotFoundError（基类契约）：这是逻辑错误的防御，不参与 404 折算（SessionDirMissing 那条才是正常结局）。
+            if self.open_log(safe_id).requires_recovery():
+                record_error("store", "write_uncertain")
+                raise HistoryWriteUncertain(
+                    "history requires tail recovery before archive"
+                )
+            # 检查、rename 和索引更新在同一生命周期锁内完成，避免恢复读到旧索引。
             if not live.is_dir():
                 raise FileNotFoundError(f"session dir not found: {live}")
             if target.exists():
                 raise RuntimeError(
                     f"session '{safe_id}' exists in both live and archive dirs"
                 )
-            # 条目 = 归档时刻的快照（读 metadata / 首条用户消息）：与 rename 同锁。
             entry = self._archive_entry_at(
                 safe_id, live, archived_at=datetime.now().isoformat()
             )
             target.parent.mkdir(parents=True, exist_ok=True)
             os.rename(live, target)
-        self._upsert_archive_index(entry)
+            self._upsert_archive_index(entry)
 
     def unarchive(self, session_id: str) -> None:
         """移回 live 区 + 删除索引条目（索引失败不回滚移动——目录是事实源）。
@@ -1206,7 +1244,7 @@ class FileSessionStore(SessionStore):
             os.rename(source, target)
             # 压缩的 tmp 写在它那侧锁外：目录被搬走时 tmp 会跟着进 live 区，顺手清掉。
             _discard(target / FileMessageLog._HISTORY_TMP)
-        self._remove_from_archive_index(safe_id)
+            self._remove_from_archive_index(safe_id)
 
     def compress_archived(self, limit: int = ARCHIVE_COMPRESS_LIMIT) -> int:
         """把归档区里仍是纯文本的 ``history.jsonl`` 压成 ``.gz``（幂等、可中断）。

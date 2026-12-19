@@ -193,6 +193,17 @@ class LiveSessionState:
     model: ModelBinding
 
 
+@dataclass(frozen=True)
+class SessionHandle:
+    """一次会话解析得到的生命周期事实。"""
+
+    requested_id: str
+    canonical_id: str
+    store: SessionStore
+    location: Literal["live", "archived"]
+    loaded: Session | None
+
+
 class SessionManager:
     """管理 session 生命周期、消息路由、prompt 命令展开。
 
@@ -528,63 +539,76 @@ class SessionManager:
 
     # ── resolve ───────────────────────────────
 
-    def _resolve_with_store(self, session_id: str) -> tuple[str, SessionStore] | None:
-        """跨 stores 精确解析 session id，返回 (真实键, store)。
+    def resolve_session(
+        self, session_id: str, *, include_archived: bool = False
+    ) -> SessionHandle | None:
+        """把请求 ID解析成一次可传递的会话句柄，不水合也不改变状态。
 
-        优先命中内存中的 session，再按 stores 注册顺序查后端是否存在。
-
-        **闸门在最前**（`is_valid_session_id`）：不合规的值一律按"不存在"处理，
-        绝不允许它进入任何 store 调用——file 后端拿它拼路径，这是路径穿越的
-        唯一入口（gate 在这里，所有网络路径都经过本方法）。
-
-        **存储命中返回真实键**：大小写 / Unicode 归一化不敏感的文件系统上
-        （macOS APFS / Windows NTFS），``team-a`` 与 ``Team-A`` 可指向同一目录。
-        命中时沿用真实键，别名命中会留一行 warning。
-
-        解析失败与闸门拒绝最终都映射为 404，不向客户端区分（不给探测反馈）。
+        解析先检查已加载对象，再按存储注册顺序寻找 live 会话。返回值携带存储真名、
+        位置和已加载对象，调用方不需要重新拿请求 ID猜测这些事实。
         """
         if not is_valid_session_id(session_id):
             return None
-        if session_id in self._sessions:
-            return session_id, self._sessions[session_id].store
+        loaded = self._sessions.get(session_id)
+        if loaded is not None:
+            return SessionHandle(
+                requested_id=session_id,
+                canonical_id=session_id,
+                store=loaded.store,
+                location="live",
+                loaded=loaded,
+            )
         for store in self._stores.values():
             canonical = store.resolve_stored_id(session_id)
             if canonical is None or not store.exists(canonical):
-                # 目录 / 键存在但不是会话（空壳、杂物目录）与"不存在"同价。
                 continue
             _warn_alias(session_id, canonical)
-            return canonical, store
+            return SessionHandle(
+                requested_id=session_id,
+                canonical_id=canonical,
+                store=store,
+                location="live",
+                loaded=self._sessions.get(canonical),
+            )
+        if include_archived:
+            return self.resolve_archived_session(session_id)
+        return None
+
+    def resolve_archived_session(self, session_id: str) -> SessionHandle | None:
+        """解析归档区事实，独立于 live 区查询。"""
+        if not is_valid_session_id(session_id):
+            return None
+        for store in self._stores.values():
+            canonical = store.resolve_archived_id(session_id)
+            if canonical is not None:
+                _warn_alias(session_id, canonical)
+                return SessionHandle(
+                    requested_id=session_id,
+                    canonical_id=canonical,
+                    store=store,
+                    location="archived",
+                    loaded=None,
+                )
         return None
 
     def resolve_session_id(self, session_id: str) -> str | None:
-        """按 id 解析出存储里的**真实键**（纯解析，不水合）；不存在 / 不合规 → None。
-
-        大小写 / Unicode 归一化不敏感的文件系统上，两个不同写法指向同一个会话目录
-        （见 :meth:`_resolve_with_store`）。进程级库里按会话键存的数据（如缓存账本）
-        写的是真名，读路径因此必须先归一——否则 `Team-A` 读不到 `team-a` 的行。
-
-        归档区不参与（冻结语义，与 `_resolve_with_store` 同口径）：归档会话按"不存在"处理。
-        """
-        resolved = self._resolve_with_store(session_id)
-        return resolved[0] if resolved is not None else None
+        """按 id 解析出 live 存储里的真实键（纯解析，不水合）。"""
+        handle = self.resolve_session(session_id)
+        return handle.canonical_id if handle is not None else None
 
     def _archived_store(self, session_id: str) -> SessionStore | None:
         """该 id 落在（任一后端的）归档区时返回其 store；否则 None。
 
-        归档区**不参与** :meth:`_resolve_with_store` 的正常解析（冻结语义）：
+        归档区**不参与** :meth:`resolve_session` 的正常解析（冻结语义）：
         这里的探测只服务"找不到时给一句可行动的提示"。
         """
-        if not is_valid_session_id(session_id):
-            return None
-        for store in self._stores.values():
-            if store.resolve_archived_id(session_id) is not None:
-                return store
-        return None
+        handle = self.resolve_archived_session(session_id)
+        return handle.store if handle is not None else None
 
     def is_archived(self, session_id: str) -> bool:
         """查询该 ID 在任一后端的实际归档状态。"""
-        store = self._archived_store(session_id)
-        return store is not None and store.is_archived(session_id)
+        handle = self.resolve_archived_session(session_id)
+        return handle is not None and handle.store.is_archived(handle.canonical_id)
 
     def missing_session_error(self, session_id: str) -> Exception:
         """构造「会话不存在」的错误：归档区命中 → :class:`SessionArchivedError`，
@@ -622,12 +646,12 @@ class SessionManager:
             LookupError: session 不存在
             ValueError: 覆盖里的 model_id 未命中 id 空间 / 工具引用无法解析
         """
-        result = self._resolve_with_store(session_id)
-        if result is None:
+        handle = self.resolve_session(session_id)
+        if handle is None:
             raise self.missing_session_error(session_id)
-        resolved, store = result
+        resolved, store = handle.canonical_id, handle.store
 
-        existing = self._sessions.get(resolved)
+        existing = handle.loaded
         if existing is not None:
             # 已在内存的早退路径同样要应用覆盖——否则"刚被逐出的会话 resume
             # 时覆盖生效、未逐出的会话覆盖丢失"会成为一个静默分叉。
@@ -694,7 +718,7 @@ class SessionManager:
                 没有例外路径；要接着用先显式 unarchive），也绝不因此新建一个
                 同 id 的 live 会话（两个区同 id 是数据分裂）。
         """
-        if self._resolve_with_store(session_id) is None:
+        if self.resolve_session(session_id) is None:
             if self._archived_store(session_id) is not None:
                 raise SessionArchivedError(session_id)
             return None
@@ -824,11 +848,11 @@ class SessionManager:
     def session_exists(self, session_id: str) -> bool:
         """会话是否存在（纯解析，不水合、不发事件）。
 
-        与 ``upload_media`` / ``set_session_tags`` 走同一个 ``_resolve_with_store``：
+        与 ``upload_media`` / ``set_session_tags`` 走同一个 ``resolve_session``：
         判据（id 形状 + 内存 + 各 store）与它们看到的完全一致——两个调用点对
         「同一个 id 算不算存在」不能有第二套说法。
         """
-        return self._resolve_with_store(session_id) is not None
+        return self.resolve_session(session_id) is not None
 
     # ── 标签 ─────────────────────────────────
 
@@ -846,19 +870,19 @@ class SessionManager:
         save 回写覆盖）；未加载 / 已逐出 → 直接 store 读改写，保持 inactive。
 
         打标时间（``tag_meta``）随同一处变更维护：新增记时间、移除删记录，与 tags 一次落盘。
-        session id 先过格式闸门（``_resolve_with_store``）：不合规的值按"不存在"处理，绝不触达 store
+        session id 先过格式闸门（``resolve_session``）：不合规的值按"不存在"处理，绝不触达 store
         （防路径穿越）。add / remove 皆空 = 纯读（返回当前标签，不产生任何写）。
 
         Raises:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
             ValueError: 标签非法 / 超过单会话上限
         """
-        resolved = self._resolve_with_store(session_id)
-        if resolved is None:
+        handle = self.resolve_session(session_id)
+        if handle is None:
             raise self.missing_session_error(session_id)
-        resolved_id, store = resolved
+        resolved_id, store = handle.canonical_id, handle.store
 
-        session = self._sessions.get(resolved_id)
+        session = handle.loaded
         if session is not None:
             return session.apply_tag_ops(add=add, remove=remove)
 
@@ -881,7 +905,7 @@ class SessionManager:
         """把一份媒体字节写进会话媒体目录并返回引用（内容寻址，幂等）。
 
         上传是"字节 → 存储 → 引用"的用例，落点与 `set_session_tags` 同款：**不水合**
-        会话（``_resolve_with_store`` 纯解析）——被逐出的会话不该因一次上传被换入内存
+        会话（``resolve_session`` 纯解析）——被逐出的会话不该因一次上传被换入内存
         （`/api/session/list` 的「活跃在前」顺序契约与 `inactive` 痕迹都会被搅动）。
         写入目标是解析出的**磁盘真名**（别名不另起一份会话目录）。id 由字节现算
         （sha256），``name`` 只作展示素材，不参与寻址。
@@ -896,10 +920,10 @@ class SessionManager:
             InvalidInputError: 字节不合规（空 / 超上限 / 非支持格式 / 尺寸不可解析 /
                 长边超限）
         """
-        resolved = self._resolve_with_store(session_id)
-        if resolved is None:
+        handle = self.resolve_session(session_id)
+        if handle is None:
             raise self.missing_session_error(session_id)
-        resolved_id, store = resolved
+        resolved_id, store = handle.canonical_id, handle.store
 
         images = get_config().images
         ref = upload_image_ref(
@@ -908,7 +932,10 @@ class SessionManager:
             max_edge=images.max_edge,
             name=name,
         )
-        store.write_media(resolved_id, ref.id, data)
+        try:
+            store.write_media(resolved_id, ref.id, data)
+        except SessionDirMissing:
+            raise self.missing_session_error(resolved_id) from None
         return ref
 
     def read_media(self, session_id: str, media_id: str) -> bytes | None:
@@ -922,11 +949,10 @@ class SessionManager:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
             ValueError: media id 不合规（不是 64 位小写 hex——防路径穿越的闸门）
         """
-        resolved = self._resolve_with_store(session_id)
-        if resolved is None:
+        handle = self.resolve_session(session_id)
+        if handle is None:
             raise self.missing_session_error(session_id)
-        resolved_id, store = resolved
-        return store.read_media(resolved_id, media_id)
+        return handle.store.read_media(handle.canonical_id, media_id)
 
     # ── 用户文件（上行字节） ─────────────────
 
@@ -951,10 +977,10 @@ class SessionManager:
             LookupError: 会话不存在（内存与磁盘都没有；id 格式不合规同价）
             InvalidInputError: 名字不合规 / 空 body / 超 ``files.max_bytes``
         """
-        resolved = self._resolve_with_store(session_id)
-        if resolved is None:
+        handle = self.resolve_session(session_id)
+        if handle is None:
             raise self.missing_session_error(session_id)
-        resolved_id, store = resolved
+        resolved_id, store = handle.canonical_id, handle.store
 
         name = validate_file_name(name)
         max_bytes = get_config().files.max_bytes
@@ -983,19 +1009,21 @@ class SessionManager:
         if session_id in self._sessions:
             self._last_active[session_id] = time.monotonic()
 
-    def ensure_loaded(self, session_id: str) -> Session:
-        """取会话；不在内存时从磁盘水合（复用 resume 路径）。
-
-        逐出后的入口都应经此取会话：被逐出不再是「会话不存在」，
-        只是「不在内存」——磁盘上也没有才 LookupError。
-
-        Raises:
-            LookupError: 内存与磁盘都没有该会话
-        """
-        session = self._sessions.get(session_id)
-        if session is not None:
-            return session
-        return self.resume_session(session_id)
+    def ensure_loaded(self, session_id: str | SessionHandle) -> Session:
+        """按句柄水合会话，字符串入口只负责先解析句柄。"""
+        handle = (
+            session_id
+            if isinstance(session_id, SessionHandle)
+            else self.resolve_session(session_id)
+        )
+        if handle is None or handle.location != "live":
+            requested_id = (
+                handle.requested_id if handle is not None else str(session_id)
+            )
+            raise self.missing_session_error(requested_id)
+        if handle.loaded is not None:
+            return handle.loaded
+        return self.resume_session(handle.canonical_id)
 
     def evict(
         self,
@@ -1083,7 +1111,7 @@ class SessionManager:
         """
         session = self._sessions.get(session_id)
         if session is None:
-            if self._resolve_with_store(session_id) is None:
+            if self.resolve_session(session_id) is None:
                 raise self.missing_session_error(session_id)
             return False, "not loaded"
         blocker = self._blocked_reason(session)
@@ -1216,13 +1244,13 @@ class SessionManager:
             RuntimeError: 钉住（忙碌 / 待处理输入 / 订阅中）、后端不支持归档、
                 或 live 与归档区同时存在（手工拷贝等异常态）
         """
-        resolved = self._resolve_with_store(session_id)
-        if resolved is None:
+        handle = self.resolve_session(session_id)
+        if handle is None:
             if self._archived_store(session_id) is not None:
                 return False, "already archived"
             raise LookupError(f"Session not found: {session_id!r}")
 
-        resolved_id, store = resolved
+        resolved_id, store = handle.canonical_id, handle.store
         if not store.archivable:
             raise RuntimeError(f"store '{store.name}' does not support archiving")
 
@@ -1236,7 +1264,7 @@ class SessionManager:
                 f"session '{resolved_id}' exists in both live and archive dirs"
             )
 
-        session = self._sessions.get(resolved_id)
+        session = handle.loaded
         if session is not None:
             blocker = self._blocked_reason(session)
             if blocker is not None:
@@ -1278,22 +1306,14 @@ class SessionManager:
             LookupError: live 区与归档区都没有该会话
             RuntimeError: live 区已有同名会话（双存在异常态，不覆盖）
         """
-        live = self._resolve_with_store(session_id)
-        archived: tuple[SessionStore, str] | None = None
-        if is_valid_session_id(session_id):
-            for store in self._stores.values():
-                canonical = store.resolve_archived_id(session_id)
-                if canonical is not None:
-                    archived = (store, canonical)
-                    break
-
+        live = self.resolve_session(session_id)
+        archived = self.resolve_archived_session(session_id)
         if archived is not None and live is not None:
             raise RuntimeError(
                 f"session {session_id!r} exists in both live and archive dirs"
             )
         if archived is not None:
-            store, canonical = archived
-            _warn_alias(session_id, canonical)
+            store, canonical = archived.store, archived.canonical_id
             try:
                 store.unarchive(canonical)
             except OSError as e:
@@ -1639,11 +1659,11 @@ class SessionManager:
 
     def read_session_workspace(self, session_id: str) -> str | None:
         """Read workspace metadata without loading the session or its history."""
-        resolved = self._resolve_with_store(session_id)
-        if resolved is None:
+        handle = self.resolve_session(session_id)
+        if handle is None:
             return None
-        canonical, store = resolved
-        loaded = self.get_session(canonical)
+        canonical, store = handle.canonical_id, handle.store
+        loaded = handle.loaded
         if loaded is not None:
             return loaded.session_workspace
         metadata = store.load_metadata(canonical)

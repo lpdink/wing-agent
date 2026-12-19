@@ -21,7 +21,12 @@
 """
 
 from .archiver import SessionArchiver
-from .manager import LiveSessionState, SessionArchivedError, SessionManager
+from .manager import (
+    LiveSessionState,
+    SessionArchivedError,
+    SessionHandle,
+    SessionManager,
+)
 from .model_binding import ModelBinding
 from .override import AgentOverride
 from .reaper import SessionReaper
@@ -38,6 +43,7 @@ __all__ = [
     "ModelBinding",
     "Session",
     "SessionArchivedError",
+    "SessionHandle",
     "SessionArchiver",
     "SessionManager",
     "SessionReaper",
