@@ -689,6 +689,14 @@ class FileSessionStore(SessionStore):
     def open_log(self, session_id: str) -> FileMessageLog:
         return FileMessageLog(self._session_dir(session_id), self._history_tails)
 
+    def history_directory_version(self, *, archived: bool) -> str | None:
+        """Identify changes to the directory entries a history scan covers."""
+        root = self._archive_root() if archived else self._root
+        try:
+            return history_file_key(root.stat())
+        except FileNotFoundError:
+            return None
+
     def iter_history_session_ids(
         self, *, archived: bool
     ) -> Generator[str | None, None, None]:

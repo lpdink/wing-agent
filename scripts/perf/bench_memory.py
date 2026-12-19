@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, dataclass
 from itertools import pairwise, product
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any
@@ -24,9 +25,10 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 import yaml
+from wing.memory.analyzer import index_text
 from wing.memory.service import MemoryService
 from wing.memory.sqlite import SQLiteKernel
-from wing.memory.types import Document, Source
+from wing.memory.types import CONTENT_LIMIT, Document, Source
 from wing.schema import Message
 from wing_probe import Probe, ProbeEnv, Turn
 from wing_probe.env import render_config_yaml
@@ -72,6 +74,7 @@ class Settings:
     frequent_requests: int = 48
     backlog: int = 640
     overlap_seconds: float = 8
+    long_zh: bool = False
 
 
 def document(
@@ -245,7 +248,11 @@ async def quality(
     }
 
 
-def write_backlog(root: Path, label: str, count: int) -> list[str]:
+def han_text(count: int, seed: int) -> str:
+    return "".join(map(chr, Random(seed).choices(range(0x4E00, 0xA000), k=count)))
+
+
+def write_backlog(root: Path, label: str, count: int, *, long_zh: bool) -> list[str]:
     sessions = [f"memory-bench-{label}-{number}" for number in range(4)]
     for number, session in enumerate(sessions):
         path = root / session
@@ -257,12 +264,18 @@ def write_backlog(root: Path, label: str, count: int) -> list[str]:
         with (path / "staged.jsonl").open("w", encoding="utf-8") as staged:
             for index in range(number, count, len(sessions)):
                 identifier = str(uuid5(NAMESPACE_URL, f"{session}/{index}"))
+                marker = f"--benchmark-{label}-{index}"
+                if long_zh:
+                    length = CONTENT_LIMIT - len("User\n") - len(marker) - 1
+                    content = f"{han_text(length, index)}\n{marker}"
+                else:
+                    content = f"backfill progress {index} 队列追赶 {marker} finished with exit 0"
                 record = Message(
                     role="user",
                     sender="user",
                     uuid=identifier,
                     parent_uuid=parent,
-                    content=f"backfill progress {index} 队列追赶 --benchmark-{label}-{index} finished with exit 0",
+                    content=content,
                     ts=TS,
                 )
                 staged.write(
@@ -301,6 +314,24 @@ def distribution(values: list[float]) -> dict[str, Any]:
     }
 
 
+def measure_dense_analyzer() -> dict[str, Any]:
+    durations, token_counts, token_bytes = [], [], []
+    for seed in range(30):
+        text = han_text(CONTENT_LIMIT, seed)
+        started = monotonic()
+        _, words = index_text(None, text)
+        durations.append((monotonic() - started) * 1000)
+        token_counts.append(len(words.split()))
+        token_bytes.append(len(words.encode("utf-8")))
+    return {
+        "han_chars": CONTENT_LIMIT,
+        "tokens_min": min(token_counts),
+        "tokens_max": max(token_counts),
+        "token_bytes_max": max(token_bytes),
+        "latency": distribution(durations),
+    }
+
+
 async def stream(probe: Probe, origin: float) -> dict[str, Any]:
     text = "z" * 2400
     session = await probe.session(tools=[])
@@ -332,7 +363,11 @@ async def measure(
     started = monotonic()
     sessions = (
         await asyncio.to_thread(
-            write_backlog, probe.env.sessions_path, label, settings.backlog
+            write_backlog,
+            probe.env.sessions_path,
+            label,
+            settings.backlog,
+            long_zh=settings.long_zh,
         )
         if catchup
         else []
@@ -452,6 +487,7 @@ async def measure(
 
 async def run(root: Path, settings: Settings) -> dict[str, Any]:
     documents, questions = corpus(settings.records)
+    dense_analyzer = measure_dense_analyzer() if settings.long_zh else None
     reports: dict[str, dict[str, Any]] = {}
     for name, layers in (("l1", 1), ("l1_l2", 2), ("all", 3)):
         rows = [row for row in documents if row.source in SOURCES[:layers]]
@@ -471,6 +507,13 @@ async def run(root: Path, settings: Settings) -> dict[str, Any]:
                 )
                 texts = [question.text for question in questions if question.relevant]
                 ids = [row.id for row in documents[:: max(1, len(documents) // 101)]]
+                workloads = (
+                    ((False, False, 8), (True, False, 8))
+                    if settings.long_zh
+                    else product((False, True), (False, True), (1, 8))
+                )
+                if dense_analyzer is not None:
+                    reports[name]["analyzer_8192_han"] = dense_analyzer
                 reports[name]["windows"] = [
                     await measure(
                         http,
@@ -482,9 +525,7 @@ async def run(root: Path, settings: Settings) -> dict[str, Any]:
                         frequent=frequent,
                         catchup=catchup,
                     )
-                    for catchup, frequent, width in product(
-                        (False, True), (False, True), (1, 8)
-                    )
+                    for catchup, frequent, width in workloads
                 ]
                 assert not probe.check_invariants()
     return reports
@@ -492,10 +533,16 @@ async def run(root: Path, settings: Settings) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument(
         "--quick",
         action="store_true",
         help="run the same Gateway paths with a small synthetic corpus",
+    )
+    profiles.add_argument(
+        "--long-zh",
+        action="store_true",
+        help="measure 8192 Han characters and eight readers during dense trace backfill",
     )
     parser.add_argument(
         "--out",
@@ -504,7 +551,12 @@ def main() -> None:
         help="write the summary and raw samples as JSON",
     )
     args = parser.parse_args()
-    settings = Settings(500, 12, 8, 256, 0.1) if args.quick else Settings()
+    if args.long_zh:
+        settings = Settings(records=500, mixed_requests=12, backlog=48, long_zh=True)
+    elif args.quick:
+        settings = Settings(500, 12, 8, 256, 0.1)
+    else:
+        settings = Settings()
     repo = Path(__file__).resolve().parents[2]
     revision = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"],

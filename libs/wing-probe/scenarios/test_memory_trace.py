@@ -418,3 +418,20 @@ async def test_trace_keeps_bash_memory_cli_output_but_skips_the_memory_tool(
     ), trace
     (detail,) = (await _query(probe, id=trace["id"]))["items"]
     assert command in detail["content"] and note["content"] in detail["content"], detail
+
+
+async def test_trace_warnings_cover_later_directory_growth(probe: Probe) -> None:
+    config = _config(probe)
+    probe.register(MODEL, Turn.of(text="Covered."), Turn.of(text="New evidence."))
+    known = await probe.session()
+    await known.chat("--known-apatite")
+    await _restart(probe, config, enabled=True)
+    await _wait_query(probe, "--known-apatite", warnings=False)
+
+    for index in range(34):
+        probe.env.session_dir(f"coverage-apatite-{index}").mkdir()
+    later = await probe.session()
+    await later.chat("--later-apatite")
+    await _wait_query(probe, "--known-apatite", warnings="轨迹索引尚未追平")
+    (hit,) = (await _wait_query(probe, "--later-apatite", warnings=False))["items"]
+    assert hit["session_id"] == later.session_id

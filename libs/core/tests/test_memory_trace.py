@@ -1209,3 +1209,78 @@ async def test_repairing_truncated_archive_result_finishes_incomplete_group(rig)
         assert memory.trace_warnings == []
     finally:
         await index.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archived", [False, True])
+async def test_later_discovery_warns_until_a_changed_directory_is_covered(
+    rig, monkeypatch, archived
+):
+    store, kernel, _, _ = rig
+    monkeypatch.setattr(trace, "_DISCOVERY_LIMIT", 2)
+    ids = [f"covered-{i}" for i in range(4)]
+    for sid in ids:
+        store.open_log(sid).append([_user(sid, "already covered")])
+        if archived:
+            store.archive(sid)
+
+    def discover(*, archived: bool):
+        if archived == scope:
+            yield from tuple(ids)
+
+    scope = archived
+    monkeypatch.setattr(store, "iter_history_session_ids", discover)
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        assert not memory.trace_warnings
+        await _step(index)
+        assert not memory.trace_warnings
+
+        store.open_log("later").append([_user("later", "new source")])
+        if archived:
+            store.archive("later")
+        ids.append("later")
+        for _ in range(2):
+            await _step(index)
+            assert trace._BACKFILL in (await memory.query(text="source")).warnings
+            assert all(doc.message_uuid != "later" for doc in kernel.docs.values())
+
+        await _steps(index)
+        assert {doc.message_uuid for doc in kernel.docs.values()} == set(ids)
+        for _ in range(5):
+            await _step(index)
+            assert (await memory.query(text="source")).warnings is None
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_dense_documents_share_the_tick_budget_and_rotate_across_sources(rig):
+    store, kernel, path, _ = rig
+    sessions = ("first", "second", "third")
+    body = "字" * (8192 - len("User\n"))
+    for sid in sessions:
+        store.open_log(sid).append([_user(f"{sid}-{i}", body) for i in range(14)])
+    index, memory = _index(rig)
+    try:
+        for tick in range(6):
+            before = len(kernel.attempts)
+            await _step(index)
+            added = kernel.attempts[before:]
+            assert (
+                sum(len(doc.content.encode("utf-8")) for doc in added)
+                <= trace._SAVE_BYTES
+            )
+            if tick == 0:
+                assert len(added) == 10
+                assert all(_cursor(path, sid) is None for sid in sessions)
+                assert trace._BACKFILL in memory.trace_warnings
+            if tick == 2:
+                assert {doc.session_id for doc in kernel.attempts} == set(sessions)
+        assert len(kernel.docs) == 42
+        assert not memory.trace_warnings
+        for sid in sessions:
+            assert _cursor(path, sid)[0] == _history(store, sid).stat().st_size
+    finally:
+        await index.close()
