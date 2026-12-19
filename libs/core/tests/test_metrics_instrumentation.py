@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -23,7 +24,8 @@ from _support import (
     wait_until_async,
 )
 from wing.background import BackgroundScheduler, PeriodicJob
-from wing.context import CompactionAborted, Compactor, PendingCompact
+from wing.chain import TrackedList
+from wing.context import CompactionAborted, Compactor, ContextManager, PendingCompact
 from wing.db import Database
 from wing.event import EventTarget, NoticeEvent, TurnResultEvent, WingEvent
 from wing.event_bus import event_bus
@@ -41,6 +43,7 @@ from wing.schema import (
 )
 from wing.session import SessionManager
 from wing.store import FileSessionStore, HistoryWriteUncertain, SessionMetadata
+from wing.store.file import FileMessageLog
 from wing.telemetry.registry import Registry, registry
 from wing.wake import WakeCycleError, WakeService
 from wing.wake.ports import WakePorts
@@ -317,6 +320,87 @@ def test_manual_compaction_http_failure_mapping(
 
 
 @pytest.mark.asyncio
+async def test_manual_compaction_http_timeout_settles_actual_cancellation(
+    tmp_path, monkeypatch
+):
+    provider_started = asyncio.Event()
+
+    async def limited_wait(awaitable, *, timeout):
+        assert timeout == 1200.0
+        task = asyncio.create_task(awaitable)
+        try:
+            await asyncio.wait_for(provider_started.wait(), timeout=3)
+        except BaseException:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            raise
+        return await asyncio.wait_for(task, timeout=0)
+
+    monkeypatch.setattr(
+        "wing.gateway.routes.session.asyncio",
+        SimpleNamespace(wait_for=limited_wait, TimeoutError=asyncio.TimeoutError),
+    )
+
+    async def hold_response(request):
+        provider_started.set()
+        await asyncio.Future()
+
+    provider = openai_provider("compaction")
+    await provider._client.aclose()
+    async with httpx.AsyncClient(
+        base_url="https://api.example.com", transport=httpx.MockTransport(hold_response)
+    ) as provider_client:
+        provider._client = provider_client
+        with gateway_server(tmp_path, monkeypatch) as server:
+            session = server.runtime.create_session()
+            monkeypatch.setattr(
+                type(session.agent), "model_provider", property(lambda _: provider)
+            )
+            cm = session.context_manager
+            cm.add_message(Message(role="user", content="hello"))
+            chain_before = [message.uuid for message in cm.get_context_window()]
+            before = _samples()
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://testserver",
+                    transport=httpx.ASGITransport(app=server._app),
+                ) as client:
+                    response = await client.post(
+                        "/api/session/compact", json={"session_id": session.session_id}
+                    )
+                assert provider_started.is_set()
+                assert response.status_code == 504
+                assert [
+                    message.uuid for message in cm.get_context_window()
+                ] == chain_before
+                assert not session.agent.compacting
+            finally:
+                server.runtime.sm.release_session(session.session_id)
+                await server.runtime.sm.wait_teardowns()
+
+    assert (
+        _delta(
+            before,
+            'wing_http_requests_total{method="POST",route="/api/session/compact",status="504"}',
+        )
+        == 1
+    )
+    assert _delta(before, 'wing_compaction_started_total{mode="manual"}') == 1
+    assert (
+        _delta(
+            before,
+            'wing_compaction_generation_total{mode="manual",outcome="cancelled"}',
+        )
+        == 1
+    )
+    assert (
+        _delta(before, 'wing_compactions_total{mode="manual",outcome="cancelled"}') == 1
+    )
+    assert _delta(before, 'wing_compactions_total{mode="manual",outcome="failed"}') == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("response", "outcome", "output_format", "throws"),
     [
@@ -476,36 +560,123 @@ async def test_compaction_separates_response_and_chain_outcomes(
     )
 
 
-@pytest.mark.parametrize("failure", ["write", "cleanup"])
-def test_pending_compaction_settles_despite_write_or_cleanup_error(
-    tmp_path, monkeypatch, failure
-):
+def _pending_compaction_on_disk(tmp_path):
     cm = make_cm(tmp_path, compactor=Compactor(200, 50))
-    cm.add_message(Message(role="user", content="hello"))
-    messages = cm.get_context_window()
-    uuid = messages[0].uuid
-    assert uuid is not None
-    cm._pending_compact_result = PendingCompact("[Compact] summary", uuid, uuid)
-    error = OSError("injected error")
-    if failure == "write":
-        monkeypatch.setattr(
-            cm._messages, "extend_detached", MagicMock(side_effect=error)
-        )
-    else:
-        monkeypatch.setattr(cm, "_delete_pending_compact", MagicMock(side_effect=error))
+    cm.add_message(Message(role="user", content="x" * 4000))
+    message_uuid = cm.get_context_window()[0].uuid
+    assert message_uuid is not None
+    pending = PendingCompact("[Compact] summary", message_uuid, message_uuid)
+    cm._pending_compact_result = pending
+    cm._persist_pending_compact(pending)
+    return cm, pending
+
+
+def test_retryable_compaction_write_failure_preserves_pending(tmp_path, monkeypatch):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    log = cm._messages._log
+    assert isinstance(log, FileMessageLog)
+    before = _samples()
+    original_window = cm.get_context_window()
+    error = OSError("injected append error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(log, "append", MagicMock(side_effect=error))
+        with pytest.raises(OSError) as caught:
+            cm.append_with_pending_compact(Message(role="user", content="next"), list)
+        assert caught.value is error
+    assert cm.get_context_window() == original_window
+    assert cm._pending_compact_result == cm._load_pending_compact() == pending
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == 0
+
+    assert cm.append_with_pending_compact(Message(role="user", content="next"), list)
+    assert cm._pending_compact_result is None
+    assert cm._load_pending_compact() is None
+    assert cm.get_context_window()[0].uuid == pending.node_uuid
+    assert _delta(before, 'wing_compaction_started_total{mode="auto"}') == 0
+    assert _delta(before, 'wing_compaction_duration_seconds_count{mode="auto"}') == 0
+    assert (
+        _delta(before, 'wing_compaction_tokens_total{mode="auto",kind="prompt"}') == 0
+    )
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == 0
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="applied"}') == 1
+
+
+def test_set_tip_failure_has_one_final_disposition(tmp_path, monkeypatch):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    error = ValueError("injected tip error")
+    monkeypatch.setattr(cm._messages, "set_tip", MagicMock(side_effect=error))
+    before = _samples()
+    with pytest.raises(ValueError) as caught:
+        cm.append_with_pending_compact(Message(role="user", content="next"), list)
+
+    assert caught.value is error
+    assert cm._messages.find(pending.node_uuid) is not None
+    assert cm._pending_compact_result is None
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == 1
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="applied"}') == 0
+
+
+def test_restored_compaction_does_not_settle_an_applied_candidate_twice(
+    tmp_path, monkeypatch
+):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    log = cm._messages._log
+    assert isinstance(log, FileMessageLog)
+    unlink = Path.unlink
+
+    def fail_pending_unlink(path, *args, **kwargs):
+        if path.name == "pending_compact.json":
+            raise PermissionError("injected cleanup failure")
+        return unlink(path, *args, **kwargs)
 
     before = _samples()
-    with pytest.raises(OSError) as caught:
-        cm._apply_pending_compact(messages, 0)
-    assert caught.value is error
-    assert cm._pending_compact_result is None
-    assert (cm.get_context_window()[0].sender == "compaction") == (failure == "cleanup")
-    assert _delta(before, 'wing_compaction_started_total{mode="auto"}') == 0
-    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == (
-        failure == "write"
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_pending_unlink)
+        assert cm.append_with_pending_compact(
+            Message(role="user", content="next"), list
+        )
+        assert log.read_aux("pending_compact") is not None
+        assert cm._pending_compact_result is None
+        assert cm.get_context_window()[0].uuid == pending.node_uuid
+
+    restored = ContextManager(
+        cm.id, TrackedList.load(log, Message), "system", Compactor(200, 50)
     )
-    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="applied"}') == (
-        failure == "cleanup"
+    assert restored.get_context_window()[0].uuid == pending.node_uuid
+    assert restored._pending_compact_result is None
+    assert log.read_aux("pending_compact") is None
+    assert not restored.append_with_pending_compact(
+        Message(role="user", content="again"), list
+    )
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="applied"}') == 1
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 0
+    )
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == 0
+
+
+def test_discard_settles_only_after_pending_aux_is_removed(tmp_path, monkeypatch):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    log = cm._messages._log
+    assert isinstance(log, FileMessageLog)
+    before = _samples()
+    with monkeypatch.context() as patch:
+        patch.setattr(log, "delete_aux", MagicMock())
+        cm._discard_pending_compact()
+    assert cm._pending_compact_result is None
+    assert cm._load_pending_compact() == pending
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 0
+    )
+
+    restored = ContextManager(
+        cm.id, TrackedList.load(log, Message), "system", Compactor(200, 50)
+    )
+    restored._discard_pending_compact()
+    restored._discard_pending_compact()
+    assert log.read_aux("pending_compact") is None
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 1
     )
 
 

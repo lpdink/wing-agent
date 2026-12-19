@@ -13,6 +13,7 @@ from datetime import datetime
 from enum import StrEnum
 from sys import getsizeof
 from typing import TYPE_CHECKING, Literal
+from uuid import NAMESPACE_OID, uuid5
 
 from wing.common.logger import log
 from wing.provider.base import ModelProvider
@@ -60,6 +61,16 @@ class PendingCompact:
     end_uuid: str
     usage: LLMUsage | None = None
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
+
+    @property
+    def node_uuid(self) -> str:
+        """Stable across hydration even when the applied candidate's aux survives."""
+        return str(
+            uuid5(
+                NAMESPACE_OID,
+                f"wing.compact/{self.start_uuid}/{self.end_uuid}/{self.timestamp}",
+            )
+        )
 
 
 class CompactionAborted(RuntimeError):
@@ -522,7 +533,9 @@ class Compactor:
         无状态化后不再有「实例自带会话状态」可言，compact 请求的缓存亲和
         与开关一致性全靠它。
 
-        ``on_usage`` 在取得最终响应后、校验摘要前同步调用一次。没有响应时不调用。
+        ``on_usage`` 和 ``on_output`` 在取得最终响应后各同步调用一次，即使 Provider 收尾时
+        失败或被取消。``on_provider_error`` 仅在消费 Provider 迭代器抛出普通异常时调用。
+        回调抛出普通异常只记日志。
 
         instruction 是用户通过 /compact <侧重> 下发的压缩侧重指令
         （仅手动压缩传入；后台自动压缩不带）。条件渲染：存在则插入
@@ -561,7 +574,10 @@ class Compactor:
                 response = item
         except Exception:
             if on_provider_error is not None:
-                on_provider_error()
+                try:
+                    on_provider_error()
+                except Exception:
+                    log.exception("Compaction provider error callback failed")
             raise
         finally:
             if response is not None:
@@ -572,7 +588,10 @@ class Compactor:
                         log.exception("Compaction usage callback failed")
                 summary, output_format = self._extract_compact_result(response)
                 if on_output is not None:
-                    on_output(output_format)
+                    try:
+                        on_output(output_format)
+                    except Exception:
+                        log.exception("Compaction output callback failed")
 
         if response is None:
             raise CompactionGenerationError("no_response")

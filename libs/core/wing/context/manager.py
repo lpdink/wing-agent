@@ -122,6 +122,7 @@ class ContextManager:
         self._session_id = session_id
         self._messages = messages
         self.on_history_refresh: Callable[[], None] | None = None
+        self.on_background_compaction_failure: Callable[[], None] | None = None
         self._workspace = resolve_resource_workspace(workspace)
 
         self._skills_patterns = skills_patterns or []
@@ -136,6 +137,7 @@ class ContextManager:
         self._pending_compact_task: asyncio.Task[None] | None = None
         self._pending_compact_result: PendingCompact | None = None
         self._pending_compact_result = self._load_pending_compact()
+        self._reported_background_compaction_failure = False
         # 已就「悬空的 usage 边界」告警过的 uuid（同一个边界只报一次日志）。
         self._usage_trust_warned: str | None = None
 
@@ -716,7 +718,12 @@ class ContextManager:
                     f"Background compact failed: {type(e).__name__}: {e}",
                     exc_info=True,
                 )
+                if not self._reported_background_compaction_failure:
+                    self._reported_background_compaction_failure = True
+                    if self.on_background_compaction_failure is not None:
+                        self.on_background_compaction_failure()
             else:
+                self._reported_background_compaction_failure = False
                 log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
 
         self._pending_compact_task = asyncio.create_task(_run())
@@ -765,12 +772,13 @@ class ContextManager:
         try:
             self._write_pending_compact(pc, msgs, end_idx, next_message)
         except Exception:
-            _compactions.inc(mode="auto", outcome="failed")
+            # A failed append leaves no node in memory. Keep the candidate for the next attempt.
+            if self._messages.find(pc.node_uuid) is not None:
+                _compactions.inc(mode="auto", outcome="failed")
+                self._clear_pending_compact()
             raise
-        else:
-            _compactions.inc(mode="auto", outcome="applied")
-        finally:
-            self._clear_pending_compact()
+        _compactions.inc(mode="auto", outcome="applied")
+        self._clear_pending_compact()
 
     def _write_pending_compact(
         self,
@@ -785,8 +793,8 @@ class ContextManager:
             content=pc.compact_content,
             parent_uuid=None,
             unzip_last_uuid=pc.end_uuid,
+            uuid=pc.node_uuid,
         )
-        compact_node.uuid = str(uuid.uuid4())
 
         tail = msgs[end_idx + 1 :]
         relink_tail: list[Message] = []
@@ -825,18 +833,19 @@ class ContextManager:
         self._messages.extend_detached([compact_node, *relink_tail])
         self._messages.set_tip(prev_uuid)
 
-    def _clear_pending_compact(self) -> None:
+    def _clear_pending_compact(self) -> bool:
         self._pending_compact_task = None
         self._pending_compact_result = None
-        self._delete_pending_compact()
+        return self._delete_pending_compact()
 
     def _discard_pending_compact(self) -> None:
         """丢弃过期的 pending 状态，或为手动压缩清理旧的预计算。"""
         if self._pending_compact_task and not self._pending_compact_task.done():
             self._pending_compact_task.cancel()
-        if self._pending_compact_result is not None:
+        had_pending = self._pending_compact_result is not None
+        cleared = self._clear_pending_compact()
+        if had_pending and cleared:
             _compactions.inc(mode="auto", outcome="discarded")
-        self._clear_pending_compact()
 
     async def do_manual_compact(
         self,
@@ -867,6 +876,7 @@ class ContextManager:
         if not self.compactor:
             raise RuntimeError("compactor not configured")
 
+        # An explicit manual request can generate from the system prompt alone.
         self._discard_pending_compact()
         msgs = self.get_context_window()
         full_context = [self.system_prompt] + msgs
@@ -960,7 +970,7 @@ class ContextManager:
             usage = None
             if data.get("usage"):
                 usage = LLMUsage(**data["usage"])
-            return PendingCompact(
+            pending = PendingCompact(
                 compact_content=data["compact_content"],
                 start_uuid=data["start_uuid"],
                 end_uuid=data["end_uuid"],
@@ -971,10 +981,19 @@ class ContextManager:
             log.warning(f"Failed to load pending compact, deleting: {e}")
             self._delete_pending_compact()
             return None
+        # The append is durable before aux cleanup. A matching node already owns the result.
+        if self._messages.find(pending.node_uuid) is not None:
+            self._delete_pending_compact()
+            return None
+        return pending
 
-    def _delete_pending_compact(self) -> None:
-        """删除 pending compact aux 数据。"""
+    def _delete_pending_compact(self) -> bool:
+        """Report whether cleanup removed the recoverable candidate."""
         self._messages.delete_aux(self._PENDING_COMPACT_AUX_KEY)
+        if self._messages.read_aux(self._PENDING_COMPACT_AUX_KEY) is None:
+            return True
+        log.warning("Pending compaction aux remains after cleanup")
+        return False
 
     def add_message(self, message: Message) -> None:
         self._messages.append(message)

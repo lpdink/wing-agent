@@ -268,10 +268,6 @@ async def test_compaction_failing_at_the_provider_is_counted_and_keeps_the_chain
         failure.value.call.response, ensure_ascii=False
     ), failure.value.call.render()
 
-    failed = await _metric(
-        probe, "wing_compactions_total", mode="manual", outcome="failed"
-    )
-    assert failed == 1, failed
     assert_compaction_delta(
         metrics_before,
         await scrape_metrics(http),

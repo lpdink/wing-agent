@@ -694,3 +694,33 @@ async def test_manual_compact_accepts_noncanonical_output(
     (node,) = probe.history(session).messages()
     assert node["sender"] == "compaction"
     assert node["content"] == compact_node_text(summary, last_user="alpha")
+
+
+@pytest.mark.probe_env(models=[SHAPE_MODEL])
+@pytest.mark.asyncio
+async def test_manual_compact_generates_on_an_empty_session(probe: Probe) -> None:
+    probe.register(SHAPE_MODEL, Turn.of(text=f"<summary>{SUMMARY_TEXT}</summary>"))
+    session = await probe.session(model=SHAPE_MODEL)
+    before = await compaction_metrics(probe)
+
+    assert (await session.compact())["ok"]
+
+    assert_compaction_delta(
+        before,
+        await compaction_metrics(probe),
+        mode="manual",
+        started=1,
+        generation="generated",
+        output_format="valid",
+        disposition="applied",
+    )
+    (node,) = probe.history(session).messages()
+    assert node["sender"] == "compaction"
+    assert node.get("unzip_last_uuid") is None
+    assert node["content"] == compact_node_text(SUMMARY_TEXT)
+    (request,) = probe.requests_for(SHAPE_MODEL)
+    assert not request.stream
+    assert [message.role for message in request.context().all_messages] == [
+        "system",
+        "user",
+    ]
