@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
 from datetime import UTC, datetime
-from enum import Enum, auto
-from typing import Any, Final, Literal, Unpack
+from typing import Any, Literal, Unpack
 
 from wing.common.utils import is_utf8_encodable, is_valid_session_id
 from wing.memory.types import (
     CONTENT_LIMIT,
     DEFAULT_LIMIT,
     DEFAULT_OFFSET,
+    MISSING,
     SOURCES,
     SQLITE_MAX_INTEGER,
     SUMMARY_LIMIT,
@@ -33,6 +33,8 @@ from wing.memory.types import (
     MemorySchemaError,
     MemoryTraceReadOnly,
     MemoryUnavailable,
+    MemoryWriteUnconfirmed,
+    Missing,
     Origin,
     Page,
     PageWindow,
@@ -55,6 +57,7 @@ _WRITE_OPERATIONS = frozenset({"create", "update", "delete", "index_trace"})
 _TRACE_LAGGING = "轨迹索引尚未追平"
 _TRACE_DISABLED = "轨迹采集已关闭，查询使用上次索引快照。"
 _TRACE_PAUSED = "部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+_TRACE_STATUS_UNAVAILABLE = "轨迹索引状态暂不可用。"
 _NOT_FOUND = "Memory not found."
 
 _HITS = registry.counter(
@@ -68,13 +71,6 @@ _READS = registry.counter(
 for _source in SOURCES:
     _HITS.inc(0, source=_source)
     _READS.inc(0, source=_source)
-
-
-class Missing(Enum):
-    VALUE = auto()
-
-
-MISSING: Final = Missing.VALUE
 
 
 def _validate(field: str, value: object, limit: int | None = None) -> None:
@@ -177,6 +173,27 @@ def _receipt(document: Document, operation: str, *, id: int | None = None) -> Re
     return receipt
 
 
+def _unconfirmed(operation: str) -> MemoryWriteUnconfirmed:
+    return MemoryWriteUnconfirmed(
+        f"Memory {operation} could not be confirmed. The write may have committed. "
+        "Check by ID or search before retrying."
+    )
+
+
+def _write_receipt(
+    document: Document, operation: str, *, id: int | None = None
+) -> Receipt:
+    try:
+        return _receipt(document, operation, id=id)
+    except MemoryUnavailable:
+        raise _unconfirmed(operation) from None
+
+
+def _reject_unknown(options: Mapping[str, object], allowed: frozenset[str]) -> None:
+    if unknown := options.keys() - allowed:
+        raise InvalidMemory(f"Unknown memory argument: {min(unknown)}.")
+
+
 def _time_filter(field: str, value: str) -> int:
     try:
         micros = timestamp_us(value)
@@ -187,6 +204,7 @@ def _time_filter(field: str, value: str) -> int:
 
 
 def _browse_request(options: BrowseOptions) -> Browse:
+    _reject_unknown(options, BrowseOptions.__optional_keys__)
     for key, value in options.items():
         if value is None:
             raise InvalidMemory(f"Omit {key} when unused.")
@@ -249,9 +267,13 @@ class MemoryService:
             "create", "browse", "get", "update", "delete", "index_trace", "trace_state"
         ],
         call: Coroutine[Any, Any, T],
+        *,
+        deadline: float | None = None,
     ) -> T:
         writing = operation in _WRITE_OPERATIONS
         timeout = _WRITE_TIMEOUT if writing else _READ_TIMEOUT
+        if deadline is not None:
+            timeout = max(0, deadline - asyncio.get_running_loop().time())
         task = asyncio.create_task(call)
         self._kernel_tasks.add(task)
         task.add_done_callback(self._finish_kernel_call)
@@ -272,6 +294,10 @@ class MemoryService:
             if writing:
                 detail += " This write did not commit."
             raise MemoryBusy(f"{detail} Retry shortly.") from None
+        except MemoryWriteUnconfirmed:
+            if writing:
+                raise _unconfirmed(operation) from None
+            raise MemoryUnavailable("Memory storage is unavailable.") from None
         except TimeoutError:
             detail = "Memory operation timed out."
             if writing:
@@ -331,9 +357,19 @@ class MemoryService:
     async def _create(self, note: ExplicitNote | DreamNote) -> Receipt:
         validate_note(note.summary, note.content)
         document = await self._call_kernel("create", self._kernel.create(note))
-        receipt = _receipt(document, "create")
-        if receipt.source != note.source:
-            raise MemoryUnavailable("Invalid memory create result.")
+        receipt = _write_receipt(document, "create")
+        if (
+            receipt.source != note.source
+            or receipt.ts != note.ts
+            or receipt.updated_at is not None
+            or receipt.session_id != note.session_id
+            or receipt.workspace != note.workspace
+            or receipt.model_name != note.model_name
+            or receipt.message_uuid != note.message_uuid
+            or document.summary != note.summary
+            or document.content != note.content
+        ):
+            raise _unconfirmed("create")
         return receipt
 
     async def index_trace(self, segment: TraceSegment) -> TraceIndexResult:
@@ -352,15 +388,15 @@ class MemoryService:
         result = await self._call_kernel(
             "index_trace", self._kernel.index_trace(segment)
         )
+        if (
+            not isinstance(result, TraceIndexResult)
+            or type(result.inserted) is not bool
+        ):
+            raise _unconfirmed("trace indexing")
         try:
             _validate_id(result.id)
-            if (
-                not isinstance(result, TraceIndexResult)
-                or type(result.inserted) is not bool
-            ):
-                raise InvalidMemory("Unexpected trace index result.")
-        except (AttributeError, InvalidMemory):
-            raise MemoryUnavailable("Invalid trace index result.") from None
+        except InvalidMemory:
+            raise _unconfirmed("trace indexing") from None
         return result
 
     async def query(
@@ -374,7 +410,10 @@ class MemoryService:
 
     async def browse(self, **options: Unpack[BrowseOptions]) -> Page:
         request = _browse_request(options)
-        result = await self._call_kernel("browse", self._kernel.browse(request))
+        deadline = asyncio.get_running_loop().time() + _READ_TIMEOUT
+        result = await self._call_kernel(
+            "browse", self._kernel.browse(request), deadline=deadline
+        )
         if not isinstance(result, tuple) or len(result) != 2:
             raise MemoryUnavailable("Invalid memory browse result.")
         hits, has_more = result
@@ -390,20 +429,35 @@ class MemoryService:
         ):
             raise MemoryUnavailable("Invalid memory browse result.")
         seen: set[int] = set()
+        filters = request.filters
         for hit in hits:
             try:
                 if type(hit) is not Hit:
                     raise InvalidMemory("Expected a memory summary.")
                 _validate_receipt(hit)
                 _validate("summary", hit.summary, SUMMARY_LIMIT)
-                if hit.id in seen or hit.source not in request.filters.sources:
-                    raise InvalidMemory("Unexpected memory ID or source.")
+                if (
+                    hit.id in seen
+                    or hit.source not in filters.sources
+                    or any(
+                        expected is not None and actual != expected
+                        for actual, expected in (
+                            (hit.session_id, filters.session_id),
+                            (hit.workspace, filters.workspace),
+                            (hit.model_name, filters.model_name),
+                            (hit.message_uuid, filters.message_uuid),
+                        )
+                    )
+                ):
+                    raise InvalidMemory("Unexpected memory ID or metadata.")
             except (AttributeError, TypeError, InvalidMemory):
                 raise MemoryUnavailable("Invalid memory browse result.") from None
             seen.add(hit.id)
-        warnings = (
-            await self._warnings() if "trace" in request.filters.sources else None
-        )
+        warnings = None
+        if "trace" in filters.sources:
+            warnings = await self._warnings(
+                deadline, has_trace=any(hit.source == "trace" for hit in hits)
+            )
         page = Page(
             items=hits,
             next_offset=request.page.offset + request.page.limit if has_more else None,
@@ -415,11 +469,18 @@ class MemoryService:
 
     async def get(self, id: int) -> Detail:
         _validate_id(id)
-        document = await self._call_kernel("get", self._kernel.get(id))
+        deadline = asyncio.get_running_loop().time() + _READ_TIMEOUT
+        document = await self._call_kernel(
+            "get", self._kernel.get(id), deadline=deadline
+        )
         if document is None:
             raise MemoryNotFound(_NOT_FOUND)
         receipt = _receipt(document, "get", id=id)
-        warnings = await self._warnings() if receipt.source == "trace" else None
+        warnings = (
+            await self._warnings(deadline, has_trace=True)
+            if receipt.source == "trace"
+            else None
+        )
         detail = Detail(
             **receipt.model_dump(),
             summary=document.summary,
@@ -430,14 +491,25 @@ class MemoryService:
         _READS.inc(source=detail.source)
         return detail
 
-    async def _warnings(self) -> list[str] | None:
+    async def _warnings(self, deadline: float, *, has_trace: bool) -> list[str] | None:
         if self._index_history:
             return self.trace_warnings or None
-        state = await self._call_kernel("trace_state", self._kernel.trace_state())
-        if not isinstance(state, TraceState):
-            raise MemoryUnavailable("Invalid memory trace state.")
-        warnings = []
-        if state.has_trace or state.has_paused_sources:
+        warnings = [_TRACE_DISABLED] if has_trace else []
+        if deadline <= asyncio.get_running_loop().time():
+            return [*warnings, _TRACE_STATUS_UNAVAILABLE]
+        try:
+            state = await self._call_kernel(
+                "trace_state", self._kernel.trace_state(), deadline=deadline
+            )
+        except (MemoryUnavailable, TimeoutError):
+            return [*warnings, _TRACE_STATUS_UNAVAILABLE]
+        if (
+            not isinstance(state, TraceState)
+            or type(state.has_trace) is not bool
+            or type(state.has_paused_sources) is not bool
+        ):
+            return [*warnings, _TRACE_STATUS_UNAVAILABLE]
+        if not has_trace and (state.has_trace or state.has_paused_sources):
             warnings.append(_TRACE_DISABLED)
         if state.has_paused_sources:
             warnings.append(_TRACE_PAUSED)
@@ -446,6 +518,7 @@ class MemoryService:
     async def write(
         self, *, action: str, **options: Unpack[WriteOptions]
     ) -> Receipt | int:
+        _reject_unknown(options, WriteOptions.__optional_keys__)
         if action == "create":
             if "id" in options or "summary" not in options or "content" not in options:
                 raise InvalidMemory(
@@ -477,6 +550,7 @@ class MemoryService:
 
     async def update(self, id: int, **changes: Unpack[PatchOptions]) -> Receipt:
         _validate_id(id)
+        _reject_unknown(changes, PatchOptions.__optional_keys__)
         if not changes:
             raise InvalidMemory(
                 'Supply summary or content, for example MemoryWrite(action="update", id=123, content="…").'
@@ -489,9 +563,15 @@ class MemoryService:
         document = await self._call_kernel("update", self._kernel.update(id, patch))
         if document is None:
             raise MemoryNotFound(_NOT_FOUND)
-        receipt = _receipt(document, "update", id=id)
-        if receipt.source == "trace":
-            raise MemoryUnavailable("Invalid memory update result.")
+        receipt = _write_receipt(document, "update", id=id)
+        if (
+            receipt.source == "trace"
+            or patch.summary is not None
+            and document.summary != patch.summary
+            or patch.content is not None
+            and document.content != patch.content
+        ):
+            raise _unconfirmed("update")
         return receipt
 
     async def delete(self, id: int) -> int:
@@ -500,5 +580,5 @@ class MemoryService:
         if deleted is False:
             raise MemoryNotFound(_NOT_FOUND)
         if deleted is not True:
-            raise MemoryUnavailable("Invalid memory delete result.")
+            raise _unconfirmed("delete")
         return id

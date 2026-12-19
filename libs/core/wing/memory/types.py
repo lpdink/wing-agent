@@ -1,8 +1,10 @@
 """Storage contract and public projections for cross-session memory."""
 
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, ClassVar, Literal, Protocol, TypedDict, get_args
+from enum import Enum, auto
+from typing import Annotated, ClassVar, Final, Literal, Protocol, TypedDict, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -18,10 +20,16 @@ MAX_LIMIT = 100
 LIMIT_DESCRIPTION = (
     f"Number of summaries ({MIN_LIMIT}–{MAX_LIMIT}, default {DEFAULT_LIMIT})."
 )
-OFFSET_DESCRIPTION = f"Number of results to skip (default {DEFAULT_OFFSET})."
+OFFSET_DESCRIPTION = (
+    f"Nonnegative number of results to skip (default {DEFAULT_OFFSET})."
+)
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MICROSECOND = timedelta(microseconds=1)
+_ZONED_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:[.,][0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
+)
 
 
 def _parse_timestamp(value: str) -> datetime:
@@ -32,7 +40,7 @@ def _parse_timestamp(value: str) -> datetime:
 
 def timestamp_us(value: str | None, *, historical: bool = False) -> int | None:
     """Convert ISO time to epoch microseconds, allowing unknown or local history times."""
-    if isinstance(value, str):
+    if isinstance(value, str) and (historical or _ZONED_TIME.fullmatch(value)):
         try:
             instant = _parse_timestamp(value)
             if instant.tzinfo is not None:
@@ -78,6 +86,10 @@ class MemoryBusy(MemoryUnavailable):
 
 class MemoryConflict(MemoryUnavailable):
     """An immutable trace coordinate was replayed with different data."""
+
+
+class MemoryWriteUnconfirmed(MemoryUnavailable):
+    """A write may have committed without a valid confirmation."""
 
 
 class MemorySchemaError(MemoryUnavailable):
@@ -212,6 +224,8 @@ class Patch:
 
 @dataclass(frozen=True, kw_only=True)
 class Filters:
+    """Intersect exact metadata and half-open original-time bounds. Unknown values cannot match an active filter."""
+
     sources: frozenset[Source] = frozenset(SOURCES)
     session_id: str | None = None
     workspace: str | None = None
@@ -242,6 +256,13 @@ class Browse:
     text: str | None = None
     filters: Filters = field(default_factory=Filters)
     page: PageWindow = field(default_factory=PageWindow)
+
+
+class Missing(Enum):
+    VALUE = auto()
+
+
+MISSING: Final = Missing.VALUE
 
 
 class BrowseOptions(TypedDict, total=False):
@@ -290,7 +311,12 @@ class MemoryKernel(Protocol):
         ...
 
     async def browse(self, request: Browse) -> tuple[list[Hit], bool]:
-        """Return the ordered page and whether more matches remain in the read snapshot."""
+        """Filter visible rows before ordering, deduplication and paging in a single read snapshot.
+
+        Lists order by descending ts_us and ID. Search takes the earliest matching stage,
+        then orders by BM25, source priority (explicit, dream, trace), descending ts_us,
+        and ascending ID. Unknown times sort last. The bool reports another matching row.
+        """
         ...
 
     async def get(self, id: int) -> Document | None:
@@ -298,7 +324,11 @@ class MemoryKernel(Protocol):
         ...
 
     async def update(self, id: int, patch: Patch) -> Document | None:
-        """Atomically patch a note and its index. Missing IDs return None. Trace raises MemoryTraceReadOnly."""
+        """Atomically replace the supplied note fields and the corresponding index entries.
+
+        Preserve ID, source, origin and original time. Set updated_at only when text changes.
+        Return None for absent IDs and raise MemoryTraceReadOnly for trace rows.
+        """
         ...
 
     async def delete(self, id: int) -> bool:

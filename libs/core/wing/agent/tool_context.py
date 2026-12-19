@@ -14,14 +14,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, Unpack, runtime_checkable
 
-from wing.memory.service import MISSING
+from wing.memory.types import MISSING
 
 if TYPE_CHECKING:
     from wing.config import ModelCapabilities
     from wing.event import AskEvent, WingEvent
     from wing.media import MediaAccess
-    from wing.memory.service import Missing
-    from wing.memory.types import BrowseOptions, Detail, Page, Receipt, WriteOptions
+    from wing.memory.types import (
+        BrowseOptions,
+        Detail,
+        Missing,
+        Page,
+        Receipt,
+        WriteOptions,
+    )
 
 
 class MemoryAccess(Protocol):

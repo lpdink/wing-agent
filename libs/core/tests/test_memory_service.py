@@ -5,6 +5,7 @@ import time
 import traceback
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -30,6 +31,7 @@ from wing.memory.types import (
     MemorySchemaError,
     MemoryTraceReadOnly,
     MemoryUnavailable,
+    MemoryWriteUnconfirmed,
     Origin,
     PageWindow,
     Patch,
@@ -168,6 +170,12 @@ def test_normalize_aware_timestamps_to_exact_microseconds():
             timestamp_us(value)
     assert timestamp_us("invalid", historical=True) is None
     assert timestamp_us(None, historical=True) is None
+
+
+@pytest.mark.parametrize("offset", ["+00:60", "+2360", "-24:00", "+00:00:00.5"])
+def test_timestamp_rejects_invalid_or_subminute_offsets(offset):
+    with pytest.raises(InvalidMemory, match="UTC offset"):
+        timestamp_us(f"2026-06-01T00:00:00{offset}")
 
 
 def test_local_history_time_uses_first_dst_fold(monkeypatch):
@@ -381,6 +389,35 @@ async def test_write_rejects_incompatible_fields(kernel, args):
 
 
 @pytest.mark.asyncio
+async def test_unknown_arguments_cannot_drop_filters_or_produce_empty_writes(kernel):
+    service = MemoryService(kernel)
+    bad_filter: Any = {"workpace": "/Expected"}
+    bad_patch: Any = {"contnet": "corrected"}
+    bad_create: Any = {"summary": "s", "content": "c", "source": "trace"}
+    for field, call in (
+        ("workpace", service.query(**bad_filter)),
+        ("contnet", service.update(1, **bad_patch)),
+        ("source", service.write(action="create", **bad_create)),
+    ):
+        with pytest.raises(InvalidMemory, match=f"Unknown memory argument: {field}"):
+            await call
+    kernel.browse.assert_not_awaited()
+    kernel.create.assert_not_awaited()
+    kernel.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_service_rejects_hits_that_violate_exact_metadata_filters(kernel):
+    kernel.browse.return_value = ([DREAM_HIT], False)
+    service = MemoryService(kernel)
+    with pytest.raises(MemoryUnavailable, match="browse result"):
+        await service.browse(workspace="/AUDIT/DREAM")
+    with pytest.raises(MemoryUnavailable, match="browse result"):
+        await service.browse(session_id="other-session")
+    assert (await service.browse(workspace="/audit/dream")).items == [DREAM_HIT]
+
+
+@pytest.mark.asyncio
 async def test_browse_compiles_one_plan_for_list_and_search(kernel):
     service = MemoryService(kernel)
     assert (await service.query()).model_dump(exclude_none=True) == {"items": []}
@@ -473,6 +510,41 @@ async def test_trace_collection_state_and_warning_scope(kernel):
         await disabled.get(400)
 
 
+@pytest.mark.parametrize(
+    "diagnostic",
+    [MemorySchemaError("private"), TimeoutError(), "false"],
+)
+@pytest.mark.asyncio
+async def test_trace_diagnostic_failure_preserves_results_and_warns(kernel, diagnostic):
+    kernel.browse.return_value = ([HIT], False)
+    kernel.get.return_value = TRACE
+    if isinstance(diagnostic, Exception):
+        kernel.trace_state.side_effect = diagnostic
+    else:
+        invalid_flags: Any = (diagnostic, diagnostic)
+        kernel.trace_state.return_value = TraceState(*invalid_flags)
+    service = MemoryService(kernel)
+    page = await service.browse()
+    assert page.items == [HIT]
+    assert page.warnings == ["轨迹索引状态暂不可用。"]
+    detail = await service.get(TRACE.id)
+    assert detail.content == TRACE.content
+    assert detail.warnings and "已关闭" in detail.warnings[0]
+    assert detail.warnings[1:] == page.warnings
+
+
+@pytest.mark.asyncio
+async def test_trace_diagnostic_skips_when_read_budget_is_exhausted(
+    kernel, monkeypatch
+):
+    monkeypatch.setattr(memory_module, "_READ_TIMEOUT", 0)
+    kernel.browse.return_value = ([HIT], False)
+    page = await MemoryService(kernel).browse()
+    assert page.items == [HIT]
+    assert page.warnings == ["轨迹索引状态暂不可用。"]
+    kernel.trace_state.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_trace_insert_replay_and_unified_read_only_error(kernel):
     enabled = MemoryService(kernel, index_history=True)
@@ -538,7 +610,7 @@ async def test_metrics_count_only_delivered_hits_and_successful_expansions(kerne
     await service.query(id=TRACE.id)
     with pytest.raises(MemoryNotFound):
         await service.get(99)
-    kernel.update.return_value = DREAM
+    kernel.update.return_value = replace(DREAM, content="new")
     await service.update(DREAM.id, content="new")
     kernel.delete.return_value = True
     await service.delete(DREAM.id)
@@ -586,11 +658,61 @@ async def test_malformed_get_results_fail(kernel, result):
 
 
 @pytest.mark.parametrize(
+    "corruption",
+    [
+        {"id": 0},
+        {"session_id": "different-session"},
+        {"model_name": "different-model"},
+        {"workspace": "/different"},
+        {"message_uuid": "unexpected-message"},
+        {"updated_at": TS},
+        {"ts": TS},
+        {"summary": "changed"},
+        {"content": "changed"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_malformed_post_commit_create_returns_unconfirmed(corruption):
+    kernel = InMemoryKernel()
+    original_create = kernel.create
+
+    async def malformed_create(note):
+        committed = await original_create(note)
+        return replace(committed, **corruption)
+
+    kernel.create = malformed_create
+    origin = Origin(session_id="s", model_name="m", workspace="/audit")
+    service = MemoryService(kernel)
+    with pytest.raises(
+        MemoryWriteUnconfirmed, match="may have committed.*search before retrying"
+    ):
+        await service.create(summary="s", content="c", origin=origin)
+    page = await service.browse(text="c")
+    assert [hit.id for hit in page.items] == [1]
+
+
+@pytest.mark.asyncio
+async def test_other_malformed_write_results_are_unconfirmed(kernel):
+    kernel.update.return_value = DREAM
+    kernel.delete.return_value = None
+    kernel.index_trace.return_value = TraceIndexResult(id=0, inserted=True)
+    service = MemoryService(kernel, index_history=True)
+    for call in (
+        service.update(DREAM.id, content="different text"),
+        service.delete(DREAM.id),
+        service.index_trace(SEGMENT),
+    ):
+        with pytest.raises(MemoryWriteUnconfirmed, match="may have committed"):
+            await call
+
+
+@pytest.mark.parametrize(
     ("error", "expected", "detail"),
     [
         (OSError, MemoryUnavailable, "unavailable"),
         (MemorySchemaError, MemorySchemaError, "back up the entire"),
         (MemoryBusy, MemoryBusy, "did not commit"),
+        (MemoryWriteUnconfirmed, MemoryWriteUnconfirmed, "may have committed"),
         (TimeoutError, TimeoutError, "may have committed"),
     ],
 )
