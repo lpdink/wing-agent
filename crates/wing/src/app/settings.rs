@@ -816,18 +816,19 @@ async fn wait_until_unreachable(endpoint: &GatewayEndpoint, timeout: Duration) -
 /// 端口上还有人在 listen 吗 —— 与 [`crate::cmd::start::start_gateway`] 的占用检查
 /// 同一条判据（连上 = 有人在；拒绝 / 超时 = 空闲）。
 async fn port_listening(endpoint: &GatewayEndpoint) -> bool {
-    let Some((host, port)) = endpoint
-        .http_base
-        .trim_start_matches("http://")
-        .rsplit_once(':')
-        .and_then(|(host, port)| port.parse::<u16>().ok().map(|port| (host, port)))
-    else {
+    let Ok(url) = url::Url::parse(&endpoint.http_base) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let Some(port) = url.port_or_known_default() else {
         return false;
     };
     matches!(
         tokio::time::timeout(
             RESTART_PROBE_TIMEOUT,
-            tokio::net::TcpStream::connect((host, port)),
+            tokio::net::TcpStream::connect(crate::cmd::common::format_host_port(host, port)),
         )
         .await,
         Ok(Ok(_))

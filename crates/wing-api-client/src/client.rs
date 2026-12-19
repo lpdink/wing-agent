@@ -803,7 +803,7 @@ impl GatewayClient {
             return Err(extract_api_error(resp).await);
         }
 
-        let same_url = resp.url().as_str() == request_url;
+        let same_url = reqwest::Url::parse(&request_url).is_ok_and(|url| url == resp.url().clone());
         let expected_port = resp.url().port_or_known_default();
         Ok(resp
             .remote_addr()
@@ -1518,7 +1518,8 @@ mod tests {
     #[tokio::test]
     async fn shutdown_with_peer_returns_the_actual_response_peer() {
         let server = MockGateway::start(vec![("/api/shutdown", 200, "{}")]).await;
-        let client = GatewayClient::new(&server.url, None).unwrap();
+        let normalized_scheme = server.url.replacen("http://", "HTTP://", 1);
+        let client = GatewayClient::new(normalized_scheme, None).unwrap();
 
         let peer = client.shutdown_with_peer().await.unwrap().unwrap();
         let expected_port = server

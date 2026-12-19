@@ -439,7 +439,7 @@ where
 
 /// 连上本机网关的 HTTP client（[`ensure_gateway`] 按需拉起守护进程，再建客户端）。
 ///
-/// 编排子命令的开场白。不在这里返回端点：`wait` / `asks` 要自己拼 `ws://host:port/ws`，
+/// 编排子命令的开场白。不在这里返回端点：`wait` / `asks` 通过公共 helper 构造 WS 地址，
 /// `reload` 要在拉起前后各探活一次（`was_running`），三者仍分开取端点——端点解析只有
 /// 一份，两条路都走 [`ensure_gateway`]。
 pub async fn connect() -> Result<GatewayApiClient> {
