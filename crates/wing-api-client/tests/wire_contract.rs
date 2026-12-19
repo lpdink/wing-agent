@@ -26,9 +26,9 @@
 //! reported a constant `success` for error sessions).
 
 use wing_api_client::models::{
-    AsideRequest, AsideResponse, CreateSessionRequest, CreateSessionResponse, ErrorResponse,
-    MemoryCreateRequest, MemoryDeleteResponse, MemoryDetail, MemoryListRequest, MemoryPage,
-    MemoryReceipt, MemorySearchRequest, MemoryUpdateRequest, SessionInfoResponse,
+    AgentInfo, AsideRequest, AsideResponse, CreateSessionRequest, CreateSessionResponse,
+    ErrorResponse, MemoryCreateRequest, MemoryDeleteResponse, MemoryDetail, MemoryListRequest,
+    MemoryPage, MemoryReceipt, MemorySearchRequest, MemoryUpdateRequest, SessionInfoResponse,
     SessionListResponse, SessionListSnapshot, SessionStatusResponse,
 };
 
@@ -47,6 +47,9 @@ const STATUS_WIRE: &str = include_str!("fixtures/session_status_wire.json");
 
 /// `POST /api/session/create` 的真实 200 响应体（同上；`title` 是非 null 样本）。
 const CREATE_WIRE: &str = include_str!("fixtures/session_create_wire.json");
+
+/// `GET /api/session/agent` 的真实 `AgentInfo` 顶层响应体。
+const AGENT_WIRE: &str = include_str!("fixtures/session_agent_wire.json");
 
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
@@ -277,6 +280,21 @@ fn session_info_response_carries_the_last_turn_fields() {
         serde_json::from_str(&info_payload("info_response_legacy")).unwrap();
     assert_eq!(legacy.last_turn_end, None);
     assert_eq!(legacy.last_turn_subtype, None);
+}
+
+// ── `GET /api/session/agent` ──────────────────────────────────────────────
+
+#[test]
+fn session_agent_decodes_and_round_trips_real_gateway_json() {
+    let original: serde_json::Value = serde_json::from_str(AGENT_WIRE).unwrap();
+    let agent: AgentInfo = serde_json::from_str(AGENT_WIRE)
+        .unwrap_or_else(|e| panic!("the AgentInfo mirror must decode the gateway body: {e}"));
+
+    assert_eq!(agent.model_id.as_deref(), Some("qmodel_latest"));
+    assert_eq!(agent.model_name, "qwen4-max");
+    assert_eq!(agent.provider_name.as_deref(), Some("qoder"));
+    assert_eq!(agent.model_display_name.as_deref(), Some("Qwen4-Max"));
+    assert_row_round_trips(&agent, &original);
 }
 
 // ── `POST /api/session/create` ────────────────────────────────────────────
