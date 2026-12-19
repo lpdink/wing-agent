@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -21,16 +22,20 @@ def _record(summary: str) -> dict[str, str]:
     return {"summary": summary, "content": f"Instructions for {summary}"}
 
 
-@pytest.mark.asyncio
-@pytest.mark.probe_env(models=[MODEL])
-async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
-    probe: Probe,
-) -> None:
+async def _enable_dream(probe: Probe) -> None:
     config_path = probe.env.gateway_config_path()
     config = yaml.safe_load(config_path.read_text())
     config["memory"] = {"dream_idle_seconds": 1}
     probe.env.config_text = yaml.safe_dump(config)
     await probe.restart_gateway()
+
+
+@pytest.mark.asyncio
+@pytest.mark.probe_env(models=[MODEL])
+async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
+    probe: Probe,
+) -> None:
+    await _enable_dream(probe)
     probe.register(
         MODEL,
         Turn.of(text="partial main reply", truncated=True),
@@ -124,3 +129,31 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
         "POST", "/api/memory/query", body={"text": "forbidden halite"}
     )
     assert missing["items"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.probe_env(models=[MODEL])
+async def test_gateway_shuts_down_gracefully_during_a_dream(probe: Probe) -> None:
+    await _enable_dream(probe)
+    probe.register(
+        MODEL,
+        _answer("main 1"),
+        *(_answer(f"main {i}") for i in range(2, 7)),
+        Turn.of(text=json.dumps([_record("interrupted note")]), first_delay=8),
+    )
+    session = await probe.session(model=MODEL)
+    for index in range(1, 7):
+        await session.chat(f"task {index}")
+    await session.watch.expect("aside_started", where=DREAM, within=10)
+    async with asyncio.timeout(10):
+        while len(probe.requests_for(MODEL)) < 7:
+            await asyncio.sleep(0.01)
+    wal = probe.env.wing_home / "core" / "wing.db-wal"
+    assert wal.is_file()
+
+    await probe.shutdown()
+
+    assert not wal.exists()
+    log = probe.env.log_tail(max_lines=200)
+    assert "--- probe: terminate() ---" not in log, log
+    assert "--- probe: kill() ---" not in log, log

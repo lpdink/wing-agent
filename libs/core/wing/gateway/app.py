@@ -132,7 +132,8 @@ def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
                 cleanup.push_async_callback(loop_lag_sampler.stop)
                 cleanup.push_async_callback(server.fleet.stop)
                 if runtime is not None:
-                    await runtime.sm.stop_dreaming()
+                    # LIFO: drain Dream before the provider, memory, and cache dependencies.
+                    cleanup.push_async_callback(runtime.sm.stop_dreaming)
 
     app = FastAPI(
         title=OPENAPI_METADATA["title"],

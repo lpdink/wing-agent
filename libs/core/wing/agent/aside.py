@@ -97,7 +97,8 @@ class AsideChannel:
         self._stream = stream
         self._closing = closing
         self._tasks: dict[str, asyncio.Task[AsideResult]] = {}
-        self._cancellations: set[asyncio.Task[None]] = set()
+        self._cancellations: dict[asyncio.Task[AsideResult], asyncio.Task[None]] = {}
+        self._discarded: set[asyncio.Task[AsideResult]] = set()
 
     @property
     def running(self) -> bool:
@@ -160,10 +161,28 @@ class AsideChannel:
         task.add_done_callback(lambda done: self._forget(aside_id, done))
         return task
 
-    def cancel_in_background(self, task: asyncio.Task[AsideResult]) -> None:
-        cleanup = asyncio.create_task(self._cancel_with_retries((task,)))
-        self._cancellations.add(cleanup)
-        cleanup.add_done_callback(self._cancellations.discard)
+    def cancel_in_background(
+        self, task: asyncio.Task[AsideResult]
+    ) -> asyncio.Task[None]:
+        if not task.done():
+            self._discarded.add(task)
+        if (cleanup := self._cancellations.get(task)) is None:
+            cleanup = asyncio.create_task(self._cancel_with_retries((task,)))
+            self._cancellations[task] = cleanup
+            cleanup.add_done_callback(
+                lambda done: self._forget_cancellation(task, done)
+            )
+        return cleanup
+
+    def _forget_cancellation(
+        self, generation: asyncio.Task[AsideResult], cleanup: asyncio.Task[None]
+    ) -> None:
+        del self._cancellations[generation]
+        if not cleanup.cancelled() and (error := cleanup.exception()) is not None:
+            log.error(
+                f"aside: cancellation cleanup failed (session={self._session_id})",
+                exc_info=error,
+            )
 
     async def cancel_all(self) -> None:
         """取消全部在飞旁路（interrupt / shutdown 的收口点）。
@@ -178,14 +197,24 @@ class AsideChannel:
         warning 级 `notice`（会话作用域）。此时 `running` 仍为 True——那是诚实状态
         （真的还有一次模型调用在飞），逐出因此继续被钉住，由用户可见的信号解释原因。
         """
-        await self._cancel_with_retries(self._tasks.values())
+        await self._cancel_with_retries(self._tasks.values(), skip_background=True)
+        if self._cancellations:
+            await asyncio.wait(tuple(self._cancellations.values()))
 
     async def _cancel_with_retries(
-        self, candidates: Iterable[asyncio.Task[AsideResult]]
+        self,
+        candidates: Iterable[asyncio.Task[AsideResult]],
+        *,
+        skip_background: bool = False,
     ) -> None:
         pending: set[asyncio.Task[AsideResult]] = set()
         for attempt in range(1, _CANCEL_ATTEMPTS + 1):
-            tasks = [task for task in candidates if not task.done()]
+            tasks = [
+                task
+                for task in candidates
+                if not task.done()
+                and not (skip_background and task in self._cancellations)
+            ]
             if not tasks:
                 return
             for task in tasks:
@@ -219,6 +248,7 @@ class AsideChannel:
         """终局摘除登记（同一 id 被新 task 复用时不动新条目）。"""
         if self._tasks.get(aside_id) is task:
             del self._tasks[aside_id]
+        self._discarded.discard(task)
         # 取回异常：调用方可能已被取消（无人 await），不取会以
         # "Task exception was never retrieved" 落到日志里。
         if not task.cancelled():
@@ -282,8 +312,10 @@ class AsideChannel:
 
             # 模型调用已经完成。从这里起取消只切断账本等待（线程池里的 SQLite）：
             # 答案已在手里，丢掉它就成了"静默空答案"。
-            cache = await self._record_cache_call_safely(result, spec, options)
-            result = replace(result, cache=cache)
+            # A discarded generation can outlive the gateway's shutdown budget.
+            if asyncio.current_task() not in self._discarded:
+                cache = await self._record_cache_call_safely(result, spec, options)
+                result = replace(result, cache=cache)
             self._emit(
                 AsideDoneEvent(
                     purpose=result.purpose,

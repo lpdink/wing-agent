@@ -1111,18 +1111,23 @@ class SessionManager:
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def stop_dreaming(self) -> None:
+        settings = self._dream_settings
         self._dream_settings = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
         tasks = [
             task
             for session in self._sessions.values()
             if (task := session.stop_dreaming()) is not None
         ]
         if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=5)
+            _, pending = await asyncio.wait(tasks, timeout=deadline - loop.time())
             if pending:
                 log.warning(
                     f"Dream shutdown: {len(pending)} task(s) survived cancellation"
                 )
+        if settings is not None:
+            await settings.slot.finish_cancellations(timeout=deadline - loop.time())
 
     def flush_usage(self) -> None:
         """把所有在场会话的用量账本落盘（进程退出前的最后落盘点）。

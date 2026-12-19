@@ -986,3 +986,51 @@ async def test_completed_generation_seen_after_deadline_cannot_save(
         for event in run.events
     )
     assert not run.kernel.attempts
+
+
+@pytest.mark.parametrize("provider_exits", [True, False])
+async def test_gateway_shutdown_joins_timed_out_dream_cleanup(
+    harness: Harness, monkeypatch, wing_warnings, provider_exits: bool
+) -> None:
+    run = harness
+    session = run.manager.create_session()
+    channel = session.agent._aside
+    monkeypatch.setattr(dream_module, "_GENERATION_TIMEOUT_SECONDS", 5)
+    monkeypatch.setattr(aside_module, "_CANCEL_WAIT_SECONDS", 10)
+    run.provider.gate = asyncio.Event()
+    run.provider.keep_running_on_cancel = True
+    run.provider.replies.append(notes("discarded during shutdown"))
+    ledger_calls: list[str] = []
+
+    async def record_cache_call(_result, purpose, _probe):
+        ledger_calls.append(purpose)
+        return None
+
+    monkeypatch.setattr(channel, "_record_cache_call", record_cache_call)
+    await run.chat(session, 6)
+    await run.advance(271)
+    await run.until(lambda: bool(run.provider.dreams))
+    await run.advance(6)
+    await run.until(lambda: bool(channel._cancellations))
+    assert session.agent.aside_running
+
+    shutdown = asyncio.create_task(run.manager.stop_dreaming())
+    try:
+        await run.advance(0)
+        assert not shutdown.done()
+        if provider_exits:
+            run.provider.gate.set()
+        else:
+            await run.advance(5.25)
+        await asyncio.wait_for(shutdown, timeout=1)
+        assert not channel._cancellations
+        assert session.agent.aside_running is not provider_exits
+        assert (
+            any("provider still running" in warning for warning in wing_warnings)
+            is not provider_exits
+        )
+    finally:
+        run.provider.gate.set()
+        await run.until(lambda: not session.agent.aside_running)
+    assert not run.kernel.attempts
+    assert not ledger_calls

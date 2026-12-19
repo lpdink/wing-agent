@@ -904,6 +904,65 @@ class TestChannel:
             reset_event_bus()
 
     @pytest.mark.asyncio
+    async def test_cancel_all_joins_existing_background_cleanup(
+        self, tmp_path, monkeypatch
+    ):
+        provider = _HangingProvider()
+        channel, _ = make_channel(tmp_path, provider)
+        finish = asyncio.Event()
+        original = channel._cancel_with_retries
+
+        async def cancel_with_retries(candidates, *, skip_background=False):
+            await original(candidates, skip_background=skip_background)
+            if not skip_background:
+                await finish.wait()
+
+        monkeypatch.setattr(channel, "_cancel_with_retries", cancel_with_retries)
+        generation = channel.start(btw_spec("slow?"), "slow")
+        await provider.entered.wait()
+        cleanup = channel.cancel_in_background(generation)
+        stop = asyncio.create_task(channel.cancel_all())
+        try:
+            await asyncio.wait((generation,))
+            assert generation.cancelled()
+            assert not cleanup.done()
+            assert not stop.done()
+        finally:
+            finish.set()
+            await asyncio.wait_for(stop, timeout=1)
+        assert cleanup.done()
+        assert not channel.running
+        assert not channel._cancellations
+
+    @pytest.mark.asyncio
+    async def test_background_cleanup_failure_is_logged_and_released(
+        self, tmp_path, monkeypatch, wing_records
+    ):
+        provider = _HangingProvider()
+        channel, _ = make_channel(tmp_path, provider)
+        error = RuntimeError("synthetic cleanup failure")
+
+        async def fail(_candidates):
+            raise error
+
+        generation = channel.start(btw_spec("slow?"), "slow")
+        try:
+            await provider.entered.wait()
+            monkeypatch.setattr(channel, "_cancel_with_retries", fail)
+            cleanup = channel.cancel_in_background(generation)
+            await asyncio.wait((cleanup,), timeout=1)
+            assert not channel._cancellations
+            (record,) = [
+                record
+                for record in wing_records
+                if "cancellation cleanup failed" in record.getMessage()
+            ]
+            assert record.exc_info is not None and record.exc_info[1] is error
+        finally:
+            generation.cancel()
+            await asyncio.gather(generation, return_exceptions=True)
+
+    @pytest.mark.asyncio
     async def test_failure_emits_aside_failed_and_reraises(self, tmp_path: Path):
         provider = _StubProvider([LLMResponse(content_blocks=[])])
         channel, _ = make_channel(tmp_path, provider, session_id="aside-fail")
