@@ -139,7 +139,10 @@ async def test_memory_round_trip_and_frozen_tool_batch(probe: Probe) -> None:
     api_key=ADMIN_KEY,
 )
 async def test_memory_http_guards_and_caller_errors(probe: Probe) -> None:
-    note = {"summary": "Use --garnet-probe", "content": "Evidence retained."}
+    note = {
+        "summary": "Use --garnet-probe",
+        "content": "Evidence retained. 回忆可核对。",
+    }
     for key, status in ((None, 401), ("incorrect-probe-key", 401), (RUNTIME_KEY, 403)):
         client = DriverHttp(probe.env.gateway_url, key)
         try:
@@ -170,7 +173,6 @@ async def test_memory_http_guards_and_caller_errors(probe: Probe) -> None:
         (QUERY, {"text": "garnet", "id": "m_unknown"}, 400, "either text or id"),
         (QUERY, {"text": "garnet", "limit": "5"}, 422, "valid integer"),
         (QUERY, {"text": "garnet", "limit": 11}, 400, "limit"),
-        (QUERY, {"text": "忆"}, 400, "searchable words"),
         (QUERY, {"id": "m_unknown"}, 404, "not found"),
     ]
     for path, body, status, detail in cases:
@@ -193,6 +195,15 @@ async def test_memory_http_guards_and_caller_errors(probe: Probe) -> None:
         for _ in range(2)
     ]
     assert first["id"] != second["id"]
+    with pytest.raises(DriverHttpError) as single_han:
+        await http.request("POST", QUERY, body={"text": "忆"})
+    assert single_han.value.status == 400, single_han.value
+    assert single_han.value.call.response == {
+        "error": "bad_request",
+        "detail": "Use a more specific search term or shorten the memory query.",
+    }
+    two_han = await http.request("POST", QUERY, body={"text": "回忆"})
+    assert {hit["id"] for hit in two_han["items"]} == {first["id"], second["id"]}
     assert await http.request("POST", QUERY, body={"id": first["id"]}) == {
         "items": [{**first, **note}]
     }
