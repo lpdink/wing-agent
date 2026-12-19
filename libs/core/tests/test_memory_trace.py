@@ -150,7 +150,8 @@ async def test_projection_attribution_privacy_and_mixed_history(rig):
         _call("grep", "Grep", path="src", pattern="needle"),
         _call("unknown", "Other", payload="unknown-private"),
         _call("internal", "MemoryQuery", text="memory-private"),
-        _call("internal-save", "MemoryWrite", content="memory-save-private"),
+        _call("internal-write", "MemoryWrite", content="memory-write-private"),
+        _call("internal-save", "MemorySave", content="memory-save-private"),
     ]
     store.open_log("one").append(
         [
@@ -186,7 +187,8 @@ async def test_projection_attribution_privacy_and_mixed_history(rig):
             _tool("edit-result", "edit", "edited"),
             _tool("unknown-result", "unknown", "ordinary result"),
             _tool("memory-result", "internal", "retrieved secret", True),
-            _tool("memory-save-result", "internal-save", "stored secret", True),
+            _tool("memory-write-result", "internal-write", "new receipt", True),
+            _tool("memory-save-result", "internal-save", "old receipt", True),
             _assistant(
                 "fallback",
                 TextBlock(text="later"),
@@ -415,14 +417,19 @@ async def test_failures_before_and_after_last_save_leave_replayable_cursor(
     try:
         await _steps(index)
         assert any("暂时不可用" in warning for warning in memory.trace_warnings)
-        assert _cursor(path, "one") is None
+        pending = await index._cursors.load("one")
+        assert pending.offset == 0
+        assert pending.pending_offset == _history(store, "one").stat().st_size
         assert {doc.message_uuid for doc in kernel.docs.values()} == {"one", "other"}
         first_ids = {coordinate: doc.id for coordinate, doc in kernel.docs.items()}
         kernel.fail.clear()
         with monkeypatch.context() as patch:
+            save = index._cursors.save
 
-            def fail_checkpoint(*args):
-                raise sqlite3.OperationalError("injected cursor failure")
+            async def fail_checkpoint(session_id, cursor):
+                if session_id == "one" and not cursor.pending_offset:
+                    raise sqlite3.OperationalError("injected cursor failure")
+                await save(session_id, cursor)
 
             patch.setattr(index._cursors, "save", fail_checkpoint)
             await _steps(index)
@@ -431,7 +438,9 @@ async def test_failures_before_and_after_last_save_leave_replayable_cursor(
                 "two",
                 "other",
             }
-            assert _cursor(path, "one") is None
+            after_failure = await index._cursors.load("one")
+            assert after_failure.offset == pending.offset
+            assert after_failure.pending_prefix == pending.pending_prefix
     finally:
         await index.close()
     restarted, memory = _index(rig)
@@ -870,7 +879,8 @@ async def test_close_drains_a_batch_parked_between_ticks(rig, monkeypatch):
     try:
         await _step(index)
         assert len(kernel.docs) == 1
-        assert _cursor(path, "one") is None
+        cursor = await index._cursors.load("one")
+        assert cursor.offset == 0 < cursor.pending_offset
     finally:
         await index.close()
     assert {doc.message_uuid for doc in kernel.docs.values()} == {"a", "t"}
@@ -1211,14 +1221,18 @@ async def test_removed_source_without_checkpoint_clears_transient_warning(
 
 
 @pytest.mark.asyncio
-async def test_repairing_truncated_archive_result_finishes_incomplete_group(rig):
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("last_tool", ["Bash", "MemoryQuery"])
+async def test_repairing_truncated_archive_result_finishes_incomplete_group(
+    rig, compressed, last_tool
+):
     store, kernel, path, _ = rig
     log = store.open_log("one")
     log.append([_user("previous", "confirmed")])
     previous = _history(store, "one").stat().st_size
     log.append(
         [
-            _assistant("a", _call("first"), _call("last")),
+            _assistant("a", _call("first"), _call("last", last_tool)),
             _tool("first-result", "first", "first tool output"),
         ]
     )
@@ -1228,21 +1242,25 @@ async def test_repairing_truncated_archive_result_finishes_incomplete_group(rig)
         f.write(last[:30])
     store.archive("one")
     archived = store.root / ".archive" / "one" / fp.name
+    truncated = archived.read_bytes()
+    if compressed:
+        archived.unlink()
+        archived = archived.with_suffix(".jsonl.gz")
+        archived.write_bytes(gzip.compress(truncated))
     index, memory = _index(rig)
     try:
         await _steps(index)
         assert _cursor(path, "one")[0] == previous
         assert [doc.message_uuid for doc in kernel.docs.values()] == ["previous"]
         assert any("末条记录损坏" in warning for warning in memory.trace_warnings)
-        with archived.open("ab") as f:
-            f.write(last[30:])
+        complete = truncated + last[30:]
+        archived.write_bytes(gzip.compress(complete) if compressed else complete)
         await _steps(index)
-        assert _cursor(path, "one")[0] == archived.stat().st_size
-        assert {doc.message_uuid for doc in kernel.docs.values()} == {
-            "previous",
-            "first-result",
-            "last-result",
-        }
+        assert _cursor(path, "one")[:4] == (len(complete), 0, 0, 0)
+        expected = {"previous", "first-result"}
+        if last_tool == "Bash":
+            expected.add("last-result")
+        assert {doc.message_uuid for doc in kernel.docs.values()} == expected
         assert memory.trace_warnings == []
     finally:
         await index.close()
@@ -1311,7 +1329,7 @@ async def test_dense_documents_share_the_tick_budget_and_rotate_across_sources(r
             )
             if tick == 0:
                 assert len(added) == 10
-                assert all(_cursor(path, sid) is None for sid in sessions)
+                assert (await index._cursors.load(added[0].session_id)).offset == 0
                 assert trace._BACKFILL in memory.trace_warnings
             if tick == 2:
                 assert {doc.session_id for doc in kernel.attempts} == set(sessions)
@@ -1415,3 +1433,153 @@ async def test_incremental_history_matches_cold_projection_after_relink(
     finally:
         await cold_index.close()
         await cold_cursor_kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_tool_ids_at_live_eof_still_release_valid_evidence(rig):
+    store, kernel, path, _ = rig
+    log = store.open_log("one")
+    log.append(
+        [
+            _assistant(
+                "a", TextBlock(text="visible"), _call("x"), _call("x"), _call("y")
+            ),
+            _tool("paired", "y", "usable result"),
+        ]
+    )
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        assert not kernel.docs and _cursor(path, "one") is None
+        assert memory.trace_warnings == [trace._BACKFILL]
+        log.append(
+            [
+                _tool("x-first", "x", "ambiguous result"),
+                _tool("x-second", "x", "ambiguous result"),
+            ]
+        )
+        await _steps(index)
+        assert {doc.message_uuid for doc in kernel.docs.values()} == {"a", "paired"}
+        assert _cursor(path, "one")[:4] == (
+            _history(store, "one").stat().st_size,
+            0,
+            0,
+            4,
+        )
+        assert (
+            len(memory.trace_warnings) == 1 and "4 条未配对" in memory.trace_warnings[0]
+        )
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("external_change", ["replacement", "missing", "archive"])
+async def test_pending_sqlite_batch_is_verified_across_restart(
+    tmp_path, monkeypatch, external_change
+):
+    path = tmp_path / "memory.db"
+    store = FileSessionStore(tmp_path / "sessions")
+    sid = "first-batch"
+    history_file = _history(store, sid)
+    log = store.open_log(sid)
+    kernel = SQLiteKernel(path)
+    memory = MemoryService(kernel, index_history=True)
+    index = TraceIndexer(store, memory, kernel.trace_cursors(store.root))
+    if external_change == "replacement":
+        log.append([_user("confirmed", "anchorheliodor")])
+    try:
+        await _steps(index)
+        confirmed = history_file.read_bytes() if history_file.exists() else b""
+        log.append([_user("old", "pendingheliodor"), _user("also-old", "pending tail")])
+        original = history_file.read_bytes()
+        save = index._cursors.save
+
+        async def fail_checkpoint(session_id, cursor):
+            if session_id == sid and not cursor.pending_offset:
+                raise OSError("injected cursor failure")
+            await save(session_id, cursor)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(index._cursors, "save", fail_checkpoint)
+            await _steps(index)
+        (old,) = (await memory.browse(text="pendingheliodor")).items
+        cursor = await index._cursors.load(sid)
+        assert (cursor.offset, cursor.pending_offset) == (len(confirmed), len(original))
+    finally:
+        await index.close()
+        await kernel.close()
+
+    if external_change == "replacement":
+        _replace_bytes(
+            history_file,
+            confirmed + _jsonl(_user("new", "replacementheliodor " + "x" * 300)),
+        )
+        assert history_file.stat().st_size > len(original)
+    elif external_change == "missing":
+        history_file.parent.rename(store.root.parent / "removed-first-batch")
+    else:
+        store.archive(sid)
+        archived = store.root / ".archive" / sid / history_file.name
+        archived.with_suffix(".jsonl.gz").write_bytes(
+            gzip.compress(archived.read_bytes())
+        )
+        archived.unlink()
+
+    kernel = SQLiteKernel(path)
+    memory = MemoryService(kernel, index_history=True)
+    index = TraceIndexer(store, memory, kernel.trace_cursors(store.root))
+    try:
+        await _step(index)
+        await _steps(index)
+        if external_change != "archive":
+            cursor = await index._cursors.load(sid)
+            assert cursor.paused and cursor.pending_offset == len(original)
+            page = await memory.browse(session_id=sid)
+            assert not page.items
+            assert page.warnings and any(
+                "已暂停" in warning for warning in page.warnings
+            )
+            with pytest.raises(MemoryNotFound):
+                await memory.get(old.id)
+            history_file.parent.mkdir(exist_ok=True)
+            _replace_bytes(history_file, original)
+            await _steps(index)
+        cursor = await index._cursors.load(sid)
+        assert (cursor.offset, cursor.pending_offset, cursor.paused) == (
+            len(original),
+            0,
+            False,
+        )
+        assert (await memory.get(old.id)).message_uuid == "old"
+        assert (await memory.browse(text="replacementheliodor")).items == []
+        assert memory.trace_warnings == []
+    finally:
+        await index.close()
+        await kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_paused_source_recovers_after_append_restores_the_prefix(rig):
+    store, kernel, path, _ = rig
+    log = store.open_log("one")
+    preserved = _user("original", "evidence")
+    log.append([preserved])
+    file = _history(store, "one")
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        size = file.stat().st_size
+        file.write_bytes(b"")
+        await _steps(index)
+        assert _cursor(path, "one")[:2] == (size, 1)
+        log.append([preserved, _user("after", "more evidence")])
+        await _steps(index)
+        assert _cursor(path, "one")[:2] == (file.stat().st_size, 0)
+        assert {doc.message_uuid for doc in kernel.docs.values()} == {
+            "original",
+            "after",
+        }
+        assert memory.trace_warnings == []
+    finally:
+        await index.close()

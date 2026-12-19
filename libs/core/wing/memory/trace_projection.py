@@ -15,7 +15,8 @@ from wing.memory.types import CONTENT_LIMIT, TraceSegment
 from wing.schema import Message, ToolCall
 from wing.store.history import HistoryLine, HistoryTooLarge
 
-_MEMORY_TOOLS = frozenset({"MemoryQuery", "MemoryWrite"})
+# Old names are still present in archived history.
+_MEMORY_TOOLS = frozenset({"MemoryQuery", "MemorySave", "MemoryWrite"})
 _FILE_TOOLS = frozenset({"Read", "ReadImage", "Write", "Edit"})
 _MAX_TOOL_ROWS = 4096
 _MAX_TOOL_CHARS = 32 * 1024 * 1024
@@ -208,8 +209,9 @@ class TraceProjection:
     @property
     def pending_tools(self) -> bool:
         turn = self._turn
-        return turn is not None and bool(
-            turn.ambiguous or turn.calls.keys() - turn.results.keys()
+        return turn is not None and (
+            turn.unpaired < turn.ambiguous
+            or not turn.calls.keys() <= turn.results.keys()
         )
 
     def consume(self, line: HistoryLine, counts: TraceCounts) -> Iterator[_Evidence]:
@@ -250,9 +252,9 @@ class TraceProjection:
         if self._turn is not None:
             turn = self._turn
             if damaged_tail and (
-                turn.ambiguous
+                self.pending_tools
                 or any(
-                    call.name not in _MEMORY_TOOLS and turn.results.get(call_id) is None
+                    call.name not in _MEMORY_TOOLS and turn.results[call_id] is None
                     for call_id, call in turn.calls.items()
                 )
             ):

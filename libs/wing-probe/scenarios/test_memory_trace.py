@@ -170,7 +170,38 @@ async def test_trace_backfills_archived_history_and_keeps_the_snapshot_when_disa
     await archive.chat(f"Archived user input {ARCHIVED_TOKEN}")
     archived_user = probe.history(archive).messages()[0]
     assert not probe.check_invariants()
-    _compressed_history(await _archive(probe, archive))
+    archived = await _archive(probe, archive)
+    legacy_result_uuid = str(uuid4())
+    history = archived / "history.jsonl"
+    parent = json.loads(history.read_text(encoding="utf-8").splitlines()[-1])["uuid"]
+    legacy_call_uuid = str(uuid4())
+    old_rows = (
+        {
+            "role": "assistant",
+            "uuid": legacy_call_uuid,
+            "parent_uuid": parent,
+            "content_blocks": [
+                {
+                    "type": "tool_use",
+                    "id": "old-save",
+                    "name": "MemorySave",
+                    "input": {},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "uuid": legacy_result_uuid,
+            "parent_uuid": legacy_call_uuid,
+            "tool_call_id": "old-save",
+            "tool_success": True,
+            "content": "Saved oldreceiptberyl",
+        },
+    )
+    with history.open("a", encoding="utf-8") as file:
+        for row in old_rows:
+            file.write(json.dumps(row) + "\n")
+    _compressed_history(archived)
 
     live = await probe.session(tools=["Bash", "MemoryQuery", "MemoryWrite"], yolo=True)
     assert (await live.chat(f"Live user input {LIVE_TOKEN}")).data[
@@ -291,7 +322,21 @@ async def test_trace_backfills_archived_history_and_keeps_the_snapshot_when_disa
         if event.data["tool_call_id"] == "written"
     )
     assert written["tool_success"], written
-    assert await _search(probe, "savedheliodor", sources=["trace"]) == {"items": []}
+    for row in messages:
+        if row.get("tool_call_id") in {"written", "recalled"}:
+            assert await _list(
+                probe,
+                sources=["trace"],
+                session_id=live.session_id,
+                message_uuid=row["uuid"],
+            ) == {"items": []}
+    assert await _list(
+        probe,
+        session_id=archive.session_id,
+        message_uuid=legacy_result_uuid,
+        sources=["trace"],
+    ) == {"items": []}
+    assert await _search(probe, "oldreceiptberyl", sources=["trace"]) == {"items": []}
     (written_note,) = (await _search(probe, "savedheliodor", sources=["explicit"]))[
         "items"
     ]
@@ -405,17 +450,30 @@ async def test_trace_reports_a_replaced_archive_and_recovers_original_prefix(
     original = "--original-sphene"
     modified = "--modified-sphene"
     config = _config(probe)
-    probe.register(MODEL, Turn.of(text="Recorded archive evidence."))
+    probe.register(
+        MODEL,
+        Turn.of(text="Healthy evidence."),
+        Turn.of(text="Recorded archive evidence."),
+    )
+    live = await probe.session()
+    await live.chat("Healthy source")
     session = await probe.session()
     await session.chat(original)
     archive = _compressed_history(await _archive(probe, session))
     healthy = archive.read_bytes()
+    sessions_root = probe.env.sessions_path
     changed = gzip.decompress(healthy).replace(original.encode(), modified.encode())
     assert changed != gzip.decompress(healthy)
 
     await _restart(probe, config, enabled=True)
     indexed = await _wait_query(probe, original, warnings=False)
     (hit,) = indexed["items"]
+    assert (await _list(probe, sources=["trace"], limit=1))["items"][0][
+        "session_id"
+    ] == session.session_id
+    (healthy_first,) = (await _list(probe, session_id=live.session_id, limit=1))[
+        "items"
+    ]
     replacement = archive.with_suffix(".replacement")
     replacement.write_bytes(gzip.compress(changed))
     replacement.replace(archive)
@@ -427,7 +485,11 @@ async def test_trace_reports_a_replaced_archive_and_recovers_original_prefix(
         ), paused
         assert (await _search(probe, modified))["items"] == []
         page = await _list(probe, session_id=session.session_id, limit=1)
-        assert page == paused
+        assert not page["items"] and "next_offset" not in page
+        assert any("已暂停" in warning for warning in page["warnings"])
+        mixed = await _list(probe, sources=["trace"], limit=1)
+        assert mixed["items"] == [healthy_first] and mixed["next_offset"] == 1
+        assert any("已暂停" in warning for warning in mixed["warnings"])
         with pytest.raises(DriverHttpError) as hidden:
             await _get(probe, hit["id"])
         assert hidden.value.status == 404
@@ -436,7 +498,18 @@ async def test_trace_reports_a_replaced_archive_and_recovers_original_prefix(
         assert not stopped["items"]
         assert any("采集已关闭" in warning for warning in stopped["warnings"])
         assert any("已失效并暂停" in warning for warning in stopped["warnings"])
+
+        probe.env.sessions_path = sessions_root.with_name("other-trace-history")
+        await _restart(probe, config, enabled=True)
+        other_root = await _wait_query(probe, original, warnings="暂停", visible=False)
+        assert any("暂停" in warning for warning in other_root["warnings"])
+        listing = await _list(probe, sources=["trace"], session_id=session.session_id)
+        assert not listing["items"] and any(
+            "暂停" in warning for warning in listing["warnings"]
+        )
+        assert await _list(probe, sources=["explicit", "dream"]) == {"items": []}
     finally:
+        probe.env.sessions_path = sessions_root
         replacement.write_bytes(healthy)
         replacement.replace(archive)
         await _restart(probe, config, enabled=True)

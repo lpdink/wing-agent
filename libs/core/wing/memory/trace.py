@@ -76,6 +76,7 @@ class _Work:
     reader: HistoryReader
     cursor: TraceCursor
     projection: TraceProjection
+    verifying_pending: bool = False
     batch: _Batch | None = None
 
     def read(self, root: str, session_id: str) -> _Batch:
@@ -284,7 +285,7 @@ class TraceIndexer:
     async def _visit(self, session_id: str, budget: _SaveBudget | None = None) -> bool:
         work = self._active.get(session_id)
         cursor = work.cursor if work is not None else None
-        rejected = self._reject_version(work.reader) if work is not None else ""
+        rejected = work.reader.key if work is not None else ""
         try:
             if work is None:
                 cursor = await self._cursors.load(session_id)
@@ -292,7 +293,7 @@ class TraceIndexer:
                     self._store.open_history_reader, session_id
                 )
                 if reader is None:
-                    if cursor.offset and not (
+                    if (cursor.offset or cursor.pending_offset) and not (
                         cursor.paused and not cursor.rejected_version
                     ):
                         if session_id in self._missing:
@@ -303,7 +304,7 @@ class TraceIndexer:
                         self._healthy(session_id)
                     return True
                 self._missing.discard(session_id)
-                rejected = self._reject_version(reader)
+                rejected = reader.key
                 same_rejection = cursor.paused and cursor.rejected_version == rejected
                 same_checkpoint = (
                     not cursor.paused
@@ -329,15 +330,24 @@ class TraceIndexer:
                 ):
                     await asyncio.to_thread(reader.close)
                     return False
+                pending = cursor.pending_offset > 0
                 reader.resume(
-                    cursor.offset, cursor.prefix, cursor.version, cursor.lineage
+                    cursor.pending_offset if pending else cursor.offset,
+                    cursor.pending_prefix if pending else cursor.prefix,
+                    cursor.version,
+                    cursor.lineage,
                 )
                 work = _Work(
-                    reader, cursor, TraceProjection(cursor.offset, cursor.prefix)
+                    reader,
+                    cursor,
+                    TraceProjection(cursor.offset, cursor.prefix),
+                    verifying_pending=pending,
                 )
                 self._active[session_id] = work
             await self._advance(session_id, work, budget)
         except (HistoryChanged, HistoryShrank, MemoryConflict) as exc:
+            if work is not None:
+                cursor = work.cursor
             assert cursor is not None
             try:
                 await self._cursors.save(
@@ -364,13 +374,48 @@ class TraceIndexer:
             await self._drop(session_id)
         return True
 
-    @staticmethod
-    def _reject_version(reader: HistoryReader) -> str:
-        return reader.lineage or reader.key
+    async def _verify_pending(self, session_id: str, work: _Work) -> bool:
+        reader = work.reader
+        cursor = work.cursor
+        # Resume checks the pending prefix without consuming additional records.
+        await asyncio.to_thread(reader.read, max_bytes=_READ_BYTES, max_lines=0)
+        if not reader.at_offset(cursor.pending_offset):
+            return False
+        replay = await asyncio.to_thread(self._store.open_history_reader, session_id)
+        if replay is None:
+            raise FileNotFoundError(
+                "history disappeared after pending prefix verification"
+            )
+        same_lineage = reader.lineage is not None and reader.lineage == replay.lineage
+        if replay.key != reader.key and not same_lineage:
+            await asyncio.to_thread(replay.close)
+            raise OSError("history changed after pending prefix verification")
+        replay.resume(cursor.offset, cursor.prefix, reader.key, reader.lineage)
+        work.reader = replay
+        work.verifying_pending = False
+        await asyncio.to_thread(reader.close)
+        return True
+
+    async def _protect_batch(self, session_id: str, work: _Work, batch: _Batch) -> None:
+        if batch.offset <= work.cursor.pending_offset:
+            return
+        # Persist this prefix before any segment can survive a failed checkpoint.
+        cursor = replace(
+            work.cursor,
+            pending_offset=batch.offset,
+            pending_prefix=batch.prefix,
+            version=work.reader.key,
+            lineage=work.reader.lineage,
+            settled=False,
+        )
+        await self._cursors.save(session_id, cursor)
+        work.cursor = cursor
 
     async def _advance(
         self, session_id: str, work: _Work, budget: _SaveBudget | None
     ) -> None:
+        if work.verifying_pending and not await self._verify_pending(session_id, work):
+            return
         if work.batch is None:
             work.batch = await asyncio.to_thread(work.read, self._root, session_id)
         batch = work.batch
@@ -383,17 +428,25 @@ class TraceIndexer:
                 batch.saved >= stop or budget is not None and not budget.take(segment)
             ):
                 return
+            if not batch.saved:
+                await self._protect_batch(session_id, work, batch)
+                if self._closing is not None:
+                    return
             await self._memory.index_trace(segment)
             batch.saved += 1
         advanced = batch.offset != work.cursor.offset
         if advanced or batch.eof:
+            still_pending = work.cursor.pending_offset > batch.offset
             cursor = TraceCursor(
                 offset=batch.offset,
                 prefix=batch.prefix,
                 version=work.reader.key,
                 lineage=work.reader.lineage,
-                settled=batch.eof and not (batch.partial or batch.damaged_tail),
+                settled=batch.eof
+                and not (batch.partial or batch.damaged_tail or still_pending),
                 counts=_add_counts(work.cursor.counts, batch.counts),
+                pending_offset=work.cursor.pending_offset if still_pending else 0,
+                pending_prefix=work.cursor.pending_prefix if still_pending else None,
             )
             if cursor != work.cursor:
                 if cursor.offset or cursor.settled or work.cursor.paused:
@@ -410,6 +463,7 @@ class TraceIndexer:
                 self._recheck[session_id] = None
         elif (
             advanced
+            and not work.cursor.pending_offset
             and not work.reader.compressed
             and work.reader.at_offset(batch.offset)
         ):
