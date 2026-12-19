@@ -530,7 +530,8 @@ mod tests {
         for (p, c) in plain.iter().zip(&colored) {
             assert_eq!(strip_ansi(c), *p);
         }
-        assert!(colored.iter().any(|line| line.contains('\u{1b}')));
+        assert!(colored[3].contains("\u{1b}[38;2;91;100;120m┃"));
+        assert!(colored[4].contains("\u{1b}[38;2;91;100;120m┠"));
     }
 
     #[test]
