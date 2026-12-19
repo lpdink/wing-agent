@@ -56,7 +56,9 @@ _READ_TIMEOUT = 10
 _WRITE_OPERATIONS = frozenset({"create", "update", "delete", "index_trace"})
 _TRACE_LAGGING = "轨迹索引尚未追平"
 _TRACE_DISABLED = "轨迹采集已关闭，查询使用上次索引快照。"
-_TRACE_PAUSED = "部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+_TRACE_PAUSED = (
+    "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+)
 _TRACE_STATUS_UNAVAILABLE = "轨迹索引状态暂不可用。"
 _NOT_FOUND = "Memory not found."
 
@@ -474,6 +476,9 @@ class MemoryService:
             "get", self._kernel.get(id), deadline=deadline
         )
         if document is None:
+            warnings = await self._warnings(deadline, has_trace=True)
+            if warnings and _TRACE_PAUSED in warnings:
+                raise MemoryNotFound(f"{_NOT_FOUND} {_TRACE_PAUSED}")
             raise MemoryNotFound(_NOT_FOUND)
         receipt = _receipt(document, "get", id=id)
         warnings = (
@@ -516,10 +521,7 @@ class MemoryService:
             warnings[_TRACE_DISABLED] = None
         if state is None:
             warnings[_TRACE_STATUS_UNAVAILABLE] = None
-        elif state.has_paused_sources and not any(
-            warning.startswith("轨迹索引已暂停 ") for warning in warnings
-        ):
-            # Keep the indexer's source-specific pause notice when it is already present.
+        elif state.has_paused_sources:
             warnings[_TRACE_PAUSED] = None
         return list(warnings) or None
 

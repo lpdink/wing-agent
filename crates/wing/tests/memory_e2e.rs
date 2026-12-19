@@ -546,8 +546,8 @@ async fn rejects_page_items_with_content_and_invalid_pagination_coordinates() {
         (detail, "error decoding response body"),
         (null_content, "error decoding response body"),
         (bad_id, "unexpected memory ID"),
-        (negative_offset, "next_offset must advance"),
-        (repeated_offset, "next_offset must advance"),
+        (negative_offset, "invalid memory next_offset"),
+        (repeated_offset, "invalid memory next_offset"),
     ];
     let mut replies = Vec::new();
     for _ in 0..2 {
@@ -577,6 +577,51 @@ async fn rejects_page_items_with_content_and_invalid_pagination_coordinates() {
         ]
         .concat(),
     );
+}
+
+#[tokio::test]
+async fn rejects_empty_skipped_and_overflowing_next_offsets() {
+    let empty = json!({"items": [], "next_offset": 100});
+    let mut skipped = WIRE["list_page"].clone();
+    skipped["next_offset"] = 12.into();
+    let mut overflowing = skipped.clone();
+    overflowing["next_offset"] = i64::MAX.into();
+    let cases = [
+        ("10", empty),
+        ("10", skipped),
+        ("9223372036854775807", overflowing),
+    ];
+    let stub = Stub::start(
+        "invalid-next-offset",
+        cases
+            .iter()
+            .map(|(_, body)| Reply {
+                status: "200 OK",
+                body: body.clone(),
+            })
+            .collect(),
+    )
+    .await;
+    for (offset, _) in &cases {
+        let (code, stdout, stderr) = run_wing(
+            &[
+                "memory", "list", "--limit", "1", "--offset", offset, "--json",
+            ],
+            &stub.home,
+        )
+        .await;
+        assert_eq!(code, 1, "stdout={stdout} stderr={stderr}");
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("invalid memory next_offset"), "{stderr}");
+    }
+    stub.assert_requests(&[
+        ("POST /api/memory/list", &json!({"limit": 1, "offset": 10})),
+        ("POST /api/memory/list", &json!({"limit": 1, "offset": 10})),
+        (
+            "POST /api/memory/list",
+            &json!({"limit": 1, "offset": i64::MAX}),
+        ),
+    ]);
 }
 
 #[tokio::test]
@@ -743,6 +788,7 @@ async fn missing_notes_and_read_only_traces_have_distinct_errors() {
         "rejected",
         vec![
             Reply::fixture("404 Not Found", "not_found"),
+            Reply::fixture("404 Not Found", "not_found_with_paused_trace"),
             Reply::fixture("409 Conflict", "trace_read_only"),
             Reply::fixture("409 Conflict", "trace_read_only"),
             Reply::fixture("503 Service Unavailable", "schema_error"),
@@ -751,6 +797,7 @@ async fn missing_notes_and_read_only_traces_have_distinct_errors() {
     .await;
     for (args, key) in [
         (&["get", "1"][..], "not_found"),
+        (&["get", "9007199254740993"], "not_found_with_paused_trace"),
         (
             &["update", "9007199254740993", "--summary", "note"],
             "trace_read_only",
@@ -771,6 +818,7 @@ async fn missing_notes_and_read_only_traces_have_distinct_errors() {
     }
     stub.assert_requests(&[
         ("GET /api/memory/1", &Value::Null),
+        ("GET /api/memory/9007199254740993", &Value::Null),
         (
             "PATCH /api/memory/9007199254740993",
             &json!({"summary": "note"}),

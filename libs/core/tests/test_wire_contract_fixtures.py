@@ -146,6 +146,7 @@ from wing.memory.types import (
     MemoryWriteUnconfirmed,
     Page,
     Receipt,
+    TraceState,
 )
 from wing.schema import (
     HistoryMessage,
@@ -1307,7 +1308,10 @@ def memory_payloads() -> dict[str, object]:
     kernel = Mock(spec=MemoryKernel)
     runtime.memory = MemoryService(kernel)
     kernel.get.return_value = None
+    kernel.trace_state.return_value = TraceState(False, False)
     payloads["not_found"] = capture("GET", f"/{created.id}", 404)
+    kernel.trace_state.return_value = TraceState(True, True)
+    payloads["not_found_with_paused_trace"] = capture("GET", f"/{trace.id}", 404)
     kernel.update.side_effect = MemoryTraceReadOnly
     payloads["trace_read_only"] = capture(
         "PATCH", f"/{trace.id}", 409, "update_content"

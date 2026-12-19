@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from inspect import Parameter
 from pathlib import Path
 
 import httpx
@@ -118,12 +119,14 @@ class _Kernel:
 def test_memory_tool_schema() -> None:
     write = tool_registry.require("MemoryWrite").to_openai()["function"]["parameters"]
     assert write["required"] == ["action"]
+    assert write["additionalProperties"] is False
     assert set(write["properties"]) == {"action", "id", "summary", "content"}
     assert write["properties"]["action"]["enum"] == ["create", "update", "delete"]
     assert write["properties"]["id"]["type"] == "integer"
     assert all("default" not in prop for prop in write["properties"].values())
     query = tool_registry.require("MemoryQuery").to_openai()["function"]["parameters"]
     assert query["required"] == []
+    assert query["additionalProperties"] is False
     props = query["properties"]
     assert set(props) == {
         "text",
@@ -149,7 +152,21 @@ def test_memory_tool_schema() -> None:
     assert "MemorySave" not in {tool.name for tool in tool_registry.tools}
     for name in ("MemoryQuery", "MemoryWrite"):
         for param in tool_registry.require(name).params:
-            assert json.loads(param.model_dump_json())["name"] == param.name
+            payload = json.loads(param.model_dump_json())
+            assert payload["name"] == param.name
+            if param.default is Parameter.empty:
+                assert payload["required"] is False
+
+    query = tool_registry.require("MemoryQuery")
+    restored = query.model_copy(
+        update={
+            "params": [
+                type(param).model_validate_json(param.model_dump_json())
+                for param in query.params
+            ]
+        }
+    )
+    assert restored.to_openai()["function"]["parameters"]["required"] == []
 
 
 @pytest.mark.asyncio

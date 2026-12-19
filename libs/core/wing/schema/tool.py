@@ -3,7 +3,14 @@ from dataclasses import dataclass, field
 from inspect import Parameter
 from typing import Any, Callable, Dict, List, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from .message import MediaRef
 
@@ -52,7 +59,8 @@ class ToolParam(BaseModel):
     type: Literal["string", "integer", "number", "boolean", "array", "object"]
     description: str = ""
     default: Any = None
-    """None marks a required parameter. Parameter.empty omits a schema default for an optional parameter."""
+    """None marks a required parameter. Parameter.empty marks an optional parameter."""
+    required: bool | None = None
     enum: Union[List[str], None] = None
     items: (
         dict
@@ -62,9 +70,19 @@ class ToolParam(BaseModel):
     """数组元素类型（仅 type=array 时使用）。
     简单类型传字符串如 "string"；嵌套 object 传完整 OpenAI schema dict。"""
 
+    @model_validator(mode="after")
+    def _mark_empty_default_optional(self) -> "ToolParam":
+        if self.default is Parameter.empty and self.required is None:
+            self.required = False
+        return self
+
     @field_serializer("default", when_used="json")
     def _json_default(self, value: Any) -> Any:
         return None if value is Parameter.empty else value
+
+    @property
+    def is_required(self) -> bool:
+        return self.required if self.required is not None else self.default is None
 
 
 class Tool(BaseModel):
@@ -119,18 +137,21 @@ class Tool(BaseModel):
                 )
 
             properties[p.name] = prop
-            if p.default is None:
+            if p.is_required:
                 required.append(p.name)
 
+        parameters: dict[str, Any] = {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        }
+        if self.strict_args:
+            parameters["additionalProperties"] = False
         return {
             "type": "function",
             "function": {
                 "name": self.effective_llm_name,
                 "description": self.description,
-                "parameters": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                },
+                "parameters": parameters,
             },
         }

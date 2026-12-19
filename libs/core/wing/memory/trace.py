@@ -520,7 +520,7 @@ class TraceIndexer:
         if self._paused:
             ids = ", ".join(sorted(self._paused)[:5])
             warnings.append(
-                f"轨迹索引已暂停 {len(self._paused)} 个历史来源（{ids}），请恢复原日志前缀或重建轨迹索引"
+                f"当前历史根的轨迹索引已暂停 {len(self._paused)} 个历史来源（{ids}），请恢复原日志前缀或重建轨迹索引"
             )
         if self._counts.bad or self._counts.unmatched:
             warnings.append(
