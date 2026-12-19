@@ -178,14 +178,22 @@ pub fn borderless_overhead(col_count: usize) -> usize {
 fn framed_lines(table: &PlainTable, widths: &[usize], opts: &PlainOpts) -> Vec<String> {
     let col_count = widths.len();
     let skin = TableSkin::framed();
+    let mut outer_v = None;
+    let mut inner_v = None;
+    let mut body_sep = None;
     let mut lines = Vec::with_capacity(table.rows.len() * 2 + 3);
     lines.push(rule_line(&skin.top, widths, opts));
     lines.push(header_line(table, widths, opts, &skin));
     lines.push(rule_line(&skin.header_sep, widths, opts));
     for (row_idx, row) in table.rows.iter().enumerate() {
-        lines.push(body_line(row, col_count, widths, opts, &skin));
+        let outer_v =
+            outer_v.get_or_insert_with(|| paint(opts.frame, &skin.outer_v.to_string(), opts.color));
+        let inner_v =
+            inner_v.get_or_insert_with(|| paint(opts.frame, &skin.inner_v.to_string(), opts.color));
+        lines.push(body_line(row, col_count, widths, opts, outer_v, inner_v));
         if row_idx + 1 < table.rows.len() {
-            lines.push(rule_line(&skin.body_sep, widths, opts));
+            let separator = body_sep.get_or_insert_with(|| rule_line(&skin.body_sep, widths, opts));
+            lines.push(separator.clone());
         }
     }
     lines.push(rule_line(&skin.bottom, widths, opts));
@@ -276,15 +284,17 @@ fn header_line(table: &PlainTable, widths: &[usize], opts: &PlainOpts, skin: &Ta
 }
 
 /// A body row: per-cell ink, cells truncated to their column width.
+/// `outer_v` and `inner_v` must come from this table's `opts` and `skin`.
 fn body_line(
     row: &[PlainCell],
     col_count: usize,
     widths: &[usize],
     opts: &PlainOpts,
-    skin: &TableSkin,
+    outer_v: &str,
+    inner_v: &str,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&paint(opts.frame, &skin.outer_v.to_string(), opts.color));
+    out.push_str(outer_v);
     for (i, &width) in widths.iter().enumerate().take(col_count) {
         match row.get(i) {
             Some(cell) => {
@@ -299,10 +309,10 @@ fn body_line(
             None => out.push_str(&cell_text("", width, Style::new(), opts.color)),
         }
         if i + 1 < col_count {
-            out.push_str(&paint(opts.frame, &skin.inner_v.to_string(), opts.color));
+            out.push_str(inner_v);
         }
     }
-    out.push_str(&paint(opts.frame, &skin.outer_v.to_string(), opts.color));
+    out.push_str(outer_v);
     out
 }
 
@@ -506,6 +516,34 @@ mod tests {
             colored[1].contains("\u{1b}[97;1m"),
             "header carries fg + bold: {:?}",
             colored[1]
+        );
+    }
+
+    #[test]
+    fn colored_multi_row_output_matches_plain_output() {
+        let t = PlainTable {
+            columns: cols(),
+            rows: vec![
+                vec![PlainCell::plain("一🙂"), PlainCell::plain("e\u{301}")],
+                vec![PlainCell::plain("最后")],
+                vec![PlainCell::plain("three"), PlainCell::plain("four")],
+            ],
+        };
+        let plain = render(&t, &opts(40, false));
+        let colored = render(&t, &opts(40, true));
+        assert_eq!(colored.len(), plain.len());
+        for (p, c) in plain.iter().zip(&colored) {
+            assert_eq!(strip_ansi(c), *p);
+        }
+        assert!(colored[3].contains("\u{1b}[38;2;91;100;120m┃"));
+        assert!(colored[4].contains("\u{1b}[38;2;91;100;120m┠"));
+        assert!(
+            colored[6].contains("\u{1b}[38;2;91;100;120m┠"),
+            "reused separator keeps frame ink"
+        );
+        assert!(
+            colored[7].contains("\u{1b}[38;2;91;100;120m│"),
+            "reused inner divider keeps frame ink"
         );
     }
 
